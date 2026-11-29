@@ -37,8 +37,9 @@ async function open(browser: Browser, who: string, clipboard = false) {
 
 const shareMenu = (page: Page) => page.getByRole('dialog', { name: 'Paylaş' });
 const shareRow = (page: Page, name: string) => shareMenu(page).locator(`[data-testid="share-row"][data-name="${name}"]`);
+const paylas = (page: Page) => page.getByTestId('topbar').getByRole('button', { name: 'Paylaş', exact: true });
 async function openShare(page: Page) {
-  await page.getByTestId('topbar').getByRole('button', { name: 'Paylaş', exact: true }).click();
+  await paylas(page).click();
   await expect(shareMenu(page)).toBeVisible();
   // Loaded: the invite box and the people list are there.
   await expect(shareMenu(page).getByTestId('share-list')).toBeVisible();
@@ -72,6 +73,11 @@ test('the owner shares a private page with a member at "Yorum yapabilir"; it sho
   sharedId = pageIdOf(owner);
   await openShare(owner);
   const menu = shareMenu(owner);
+  // Focus starts in the search box; a second press on Paylaş closes the menu and Paylaş keeps focus.
+  await expect(menu.getByRole('combobox', { name: 'Kişi ya da e-posta ekleyin' })).toBeFocused();
+  await paylas(owner).click();
+  await expect(shareMenu(owner)).toHaveCount(0);
+  await openShare(owner);
   // A private page is shared with people only: no "everyone" row, no teamspace suggestions.
   await expect(menu.getByText('Çalışma alanındaki herkes')).toHaveCount(0);
   const box = menu.getByRole('combobox', { name: 'Kişi ya da e-posta ekleyin' });
@@ -79,7 +85,10 @@ test('the owner shares a private page with a member at "Yorum yapabilir"; it sho
   await expect(menu.getByRole('option')).toHaveCount(0);
   // Only its owner is on it so far.
   await expect(menu.locator('[data-testid="share-row"]')).toHaveCount(1);
+  // The caller's own row: "(Siz)", and read-only for a private page's owner.
+  await expect(shareRow(owner, OWNER.name)).toContainText(`${OWNER.name} (Siz)`);
   await expect(shareRow(owner, OWNER.name)).toContainText('Tam erişim');
+  await expect(shareRow(owner, OWNER.name).getByRole('button')).toHaveCount(0);
 
   await box.fill('üye');
   await menu.getByRole('option', { name: new RegExp(MEMBER.name) }).click();
@@ -99,11 +108,21 @@ test('the owner shares a private page with a member at "Yorum yapabilir"; it sho
   await expect(menu.getByTestId('share-inherit')).toContainText('Bu sayfanın kendi izinleri var');
   await owner.keyboard.press('Escape');
   await expect(shareMenu(owner)).toHaveCount(0);
+  await expect(paylas(owner)).toBeFocused();
 
   await expect(section(member, 'shared').locator(`[data-testid="page-row"][data-title="${SHARED}"]`)).toBeVisible({ timeout: 10_000 });
   await row(member, SHARED).locator('> .row').click();
   await expect(titleBox(member)).toHaveText(SHARED);
   await expect(titleBox(member)).toHaveAttribute('contenteditable', 'false');
+  // Read-only menu for the member: the dialog takes focus, their own row has no picker; Escape gives focus back to Paylaş.
+  await openShare(member);
+  await expect(shareMenu(member)).toBeFocused();
+  await expect(shareRow(member, MEMBER.name)).toContainText(`${MEMBER.name} (Siz)`);
+  await expect(shareRow(member, MEMBER.name)).toContainText('Yorum yapabilir');
+  await expect(shareMenu(member).getByRole('button', { name: /izin seviyesi/ })).toHaveCount(0);
+  await member.keyboard.press('Escape');
+  await expect(shareMenu(member)).toHaveCount(0);
+  await expect(paylas(member)).toBeFocused();
 });
 
 test('"Erişim yok" takes the page away from the member at their next tree refresh; its URL shows "Sayfa bulunamadı"', async () => {
@@ -200,10 +219,52 @@ test('a member creates a closed teamspace; another member sees it in the browser
   await settings.getByRole('tab', { name: 'İzinler' }).click();
   await expect(settings.getByTestId('ts-level-owners')).toContainText('Tam erişim');
   await expect(settings.getByTestId('ts-level-everyone')).toContainText('Erişim yok');
+  // The level menu by keyboard: Enter opens it on the checked level, arrows move, Enter picks, focus returns to the trigger.
+  const membersLevel = settings.getByRole('button', { name: 'Teamspace üyeleri: İzin seviyesi' });
+  await membersLevel.focus();
+  await owner.keyboard.press('Enter');
+  const levelMenu = owner.getByRole('menu', { name: 'İzin seviyesi' });
+  await expect(levelMenu.getByRole('menuitemradio', { name: /^Tam erişim/ })).toBeFocused();
+  await owner.keyboard.press('End');
+  await expect(levelMenu.getByRole('menuitemradio', { name: /^Görüntüleyebilir/ })).toBeFocused();
+  await owner.keyboard.press('Home');
+  await owner.keyboard.press('ArrowDown');
+  await expect(levelMenu.getByRole('menuitemradio', { name: /^Düzenleyebilir/ })).toBeFocused();
+  const saved = owner.waitForResponse((r) => r.request().method() === 'PATCH' && r.url().includes('/api/teamspaces/') && r.ok());
+  await owner.keyboard.press('Enter');
+  await saved;
+  await expect(levelMenu).toHaveCount(0);
+  await expect(membersLevel).toBeFocused();
+  await expect(membersLevel).toHaveText('Düzenleyebilir');
+  // Escape on the menu closes only the menu.
+  await owner.keyboard.press('Space');
+  await expect(levelMenu).toBeVisible();
+  await owner.keyboard.press('Escape');
+  await expect(levelMenu).toHaveCount(0);
+  await expect(settings).toBeVisible();
+  await expect(membersLevel).toBeFocused();
+  // aria-modal: Tab and Shift+Tab stay inside the window.
+  const inside = () => owner.evaluate(() => !!document.activeElement?.closest('[role="dialog"][aria-modal="true"]'));
+  for (let i = 0; i < 12; i++) {
+    await owner.keyboard.press('Tab');
+    expect(await inside()).toBe(true);
+  }
+  for (let i = 0; i < 12; i++) {
+    await owner.keyboard.press('Shift+Tab');
+    expect(await inside()).toBe(true);
+  }
   await owner.keyboard.press('Escape');
   await expect(settings).toHaveCount(0);
 
   await expect(teamspaceRow(member2, 'Kapalı Ekip')).toBeVisible({ timeout: 10_000 });
+
+  // Leaving a teamspace from its settings closes the window.
+  await hoverClick(teamspaceRow(member2, 'Açık Kulüp').locator('> .row'), 'Teamspace seçenekleri');
+  await member2.getByRole('menuitem', { name: 'Teamspace ayarları' }).click();
+  const own = member2.getByRole('dialog', { name: 'Açık Kulüp ayarları' });
+  await own.getByRole('tab', { name: 'Üyeler' }).click();
+  await own.getByRole('button', { name: 'Ayrıl' }).click();
+  await expect(own).toHaveCount(0);
 });
 
 test('on a teamspace page the menu shows the groups and "everyone"; a child inherits, customizes and goes back with "Devralmaya dön"', async () => {
@@ -217,6 +278,9 @@ test('on a teamspace page the menu shows the groups and "everyone"; a child inhe
   await expect(menu.locator('[data-testid="share-row"][data-principal="w"]')).toContainText('Çalışma alanındaki herkes');
   await expect(menu.locator('[data-testid="share-row"][data-principal="w"]')).toContainText('Görüntüleyebilir');
   await expect(menu.locator('[data-testid="share-row"][data-name="Genel üyeleri"]')).toContainText('Tam erişim');
+  // The owner reaches it through the teamspace groups: a read-only "(Siz)" row leads the list.
+  await expect(menu.locator('[data-testid="share-row"]').first()).toContainText(`${OWNER.name} (Siz)`);
+  await expect(shareRow(owner, OWNER.name).getByRole('button')).toHaveCount(0);
 
   await menu.getByRole('combobox', { name: 'Kişi ya da e-posta ekleyin' }).fill('ikinci');
   await menu.getByRole('option', { name: new RegExp(MEMBER2.name) }).click();

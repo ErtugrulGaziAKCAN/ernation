@@ -1,6 +1,6 @@
 import { Archive, ArchiveRestore, Check, ChevronDown, X } from 'lucide-react';
-import { useCallback, useEffect, useId, useMemo, useState, type FormEvent, type KeyboardEvent } from 'react';
-import { api, type Level, type Person, type TeamspaceAccess, type TeamspaceDetail, type TeamspacePatch } from '../api';
+import { useCallback, useEffect, useId, useMemo, useRef, useState, type FormEvent, type KeyboardEvent } from 'react';
+import { api, ApiError, type Level, type Person, type TeamspaceAccess, type TeamspaceDetail, type TeamspacePatch } from '../api';
 import { tr } from '../i18n/tr';
 import { LevelPicker } from '../share/LevelPicker';
 import { levelChoices } from '../share/share-model';
@@ -29,13 +29,20 @@ export function TeamspaceSettings({ id, meId, onClose }: { id: string; meId: str
   const [tab, setTab] = useState<Tab>('general');
   const tabsId = useId();
 
+  const loaded = useRef(false);
+  const close = useRef(onClose);
+  close.current = onClose;
+
   const load = useCallback(async () => {
     try {
       const [d, u] = await Promise.all([api.teamspace(id), api.users()]);
       setDetail(d);
       setPeople(u);
+      loaded.current = true;
     } catch (e) {
-      setError((e as Error).message);
+      // Gone from view since it opened (left a private teamspace, removed from it): close instead of showing stale members.
+      if (loaded.current && e instanceof ApiError && e.status === 404) close.current();
+      else setError((e as Error).message);
     }
   }, [id]);
   useEffect(() => {
@@ -90,7 +97,7 @@ export function TeamspaceSettings({ id, meId, onClose }: { id: string; meId: str
         {error && !detail && <p className="form-error">{error}</p>}
         {detail && !detail.teamspace.can_manage && <p className="ts-hint">{tr.teamspace.readOnly}</p>}
         {detail && tab === 'general' && <GeneralTab key={detail.teamspace.name} detail={detail} change={change} />}
-        {detail && tab === 'members' && <MembersTab detail={detail} people={people} meId={meId} change={change} />}
+        {detail && tab === 'members' && <MembersTab detail={detail} people={people} meId={meId} change={change} onLeft={onClose} />}
         {detail && tab === 'permissions' && <PermissionsTab detail={detail} change={change} />}
       </div>
     </Modal>
@@ -166,7 +173,8 @@ function GeneralTab({ detail, change }: { detail: TeamspaceDetail; change: Chang
   );
 }
 
-function MembersTab({ detail, people, meId, change }: { detail: TeamspaceDetail; people: Person[]; meId: string; change: Change }) {
+function MembersTab(props: { detail: TeamspaceDetail; people: Person[]; meId: string; change: Change; onLeft: () => void }) {
+  const { detail, people, meId, change, onLeft } = props;
   const ts = detail.teamspace;
   const manage = ts.can_manage && ts.archived_at === null;
   return (
@@ -193,7 +201,10 @@ function MembersTab({ detail, people, meId, change }: { detail: TeamspaceDetail;
                   className="icon-button"
                   aria-label={me ? tr.teamspace.leave : `${tr.teamspace.removeMember}: ${m.name}`}
                   title={me ? tr.teamspace.leave : tr.teamspace.removeMember}
-                  onClick={() => void change(() => api.removeMember(ts.id, m.id))}
+                  onClick={async () => {
+                    // Leaving closes the window: its member list is no longer theirs to manage.
+                    if ((await change(() => api.removeMember(ts.id, m.id))) && me) onLeft();
+                  }}
                 >
                   <X size={16} />
                 </button>
@@ -299,7 +310,14 @@ function RolePicker({ name, value, onChange }: { name: string; value: 'owner' | 
   const [anchor, setAnchor] = useState<HTMLElement | null>(null);
   return (
     <>
-      <button type="button" className="level-button" aria-label={tr.teamspace.roleOf(name)} aria-haspopup="menu" onClick={(e) => setAnchor(e.currentTarget)}>
+      <button
+        type="button"
+        className="level-button"
+        aria-label={tr.teamspace.roleOf(name)}
+        aria-haspopup="menu"
+        aria-expanded={!!anchor}
+        onClick={(e) => setAnchor(anchor ? null : e.currentTarget)}
+      >
         <span className="level-button-text">{tr.teamspace.roles[value]}</span>
         <ChevronDown size={14} />
       </button>

@@ -13,6 +13,8 @@ let bob: Who;
 let gone: Who;
 let guest: Who;
 let loner: Who;
+let carol: Who;
+let trashable = '';
 let ts = '';
 
 const users = async (who: Who) => {
@@ -35,6 +37,11 @@ beforeAll(async () => {
   const res = await put(alice, page, 'misafir@users.test', 'comment');
   guest = await joinWith(((await res.json()) as { url: string }).url, 'Misafir');
   loner = await newUser(owner, 'loner@users.test', 'guest');
+  // A second page shares the guest with carol; it is trashed in the test below.
+  carol = await newUser(owner, 'carol@users.test', 'member');
+  trashable = await insertPage({ title: 'Çöpe gidecek', createdBy: alice.id, teamspace: ts });
+  expect((await put(alice, trashable, `u:${carol.id}`, 'view')).status).toBe(200);
+  expect((await put(alice, trashable, `u:${guest.id}`, 'view')).status).toBe(200);
 });
 
 describe('GET /api/users', () => {
@@ -46,7 +53,7 @@ describe('GET /api/users', () => {
     for (const who of [owner, alice]) {
       const list = await users(who);
       expect(list.map((u) => u.email).sort()).toEqual(
-        ['alice@users.test', 'bob@users.test', 'loner@users.test', 'misafir@users.test', 'owner@users.test'].sort(),
+        ['alice@users.test', 'bob@users.test', 'carol@users.test', 'loner@users.test', 'misafir@users.test', 'owner@users.test'].sort(),
       );
       expect(list.find((u) => u.id === alice.id)).toEqual({ id: alice.id, name: 'Kişi alice@users.test', email: 'alice@users.test', role: 'member' });
       expect(list.find((u) => u.id === guest.id)?.role).toBe('guest');
@@ -55,8 +62,11 @@ describe('GET /api/users', () => {
     }
   });
 
-  it('a guest sees only the people on the grants of pages shared with them', async () => {
-    // The page's person grants are bob and the guest; alice reaches it through the teamspace groups, which are not people.
+  it('a guest sees only the people on the grants of live pages shared with them', async () => {
+    // The pages' person grants are bob, carol and the guest; alice reaches them through the teamspace groups, which are not people.
+    expect((await users(guest)).map((u) => u.email).sort()).toEqual(['bob@users.test', 'carol@users.test', 'misafir@users.test']);
+    // Once the page they share is in the trash, carol is no longer suggested to the guest (R19).
+    expect((await send('DELETE', `/api/pages/${trashable}`, alice)).status).toBe(200);
     expect((await users(guest)).map((u) => u.email).sort()).toEqual(['bob@users.test', 'misafir@users.test']);
     // A guest with no shared page sees only themselves.
     expect((await users(loner)).map((u) => u.id)).toEqual([loner.id]);

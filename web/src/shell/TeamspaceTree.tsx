@@ -80,9 +80,11 @@ export function TeamspaceTree({ ts, ctx }: { ts: Teamspace; ctx: Omit<TreeContex
             type="button"
             className="row-button"
             aria-label={tr.sidebar.teamspaceMore}
+            aria-haspopup="menu"
+            aria-expanded={!!menu}
             onClick={(e) => {
               e.stopPropagation();
-              setMenu(e.currentTarget);
+              setMenu(menu ? null : e.currentTarget);
             }}
           >
             <MoreHorizontal size={16} />

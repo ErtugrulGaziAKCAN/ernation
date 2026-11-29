@@ -8,7 +8,7 @@ import { Avatar, GroupBadge } from '../ui/Avatar';
 import { Popover, type Anchor } from '../ui/Popover';
 import { toast } from '../ui/toast';
 import { LevelPicker } from './LevelPicker';
-import { groupGrants, isEmail, levelChoices, principalName, suggest, type Grant, type Suggestion } from './share-model';
+import { groupGrants, isEmail, levelChoices, principalName, selfFirst, suggest, type Grant, type Suggestion } from './share-model';
 import './share.css';
 
 // Notion's Paylaş menu under the top bar button: invite people (or a
@@ -38,19 +38,26 @@ export function ShareMenu({ anchor, page, meId, onClose }: { anchor: Anchor; pag
     void load();
   }, [load]);
 
-  /** Run a share change, then show the new state; the server's Turkish error otherwise. */
-  const change = async (run: () => Promise<unknown>) => {
+  /** Run a share change, then show the new state; the server's Turkish error otherwise. True when it worked. */
+  const change = async (run: () => Promise<unknown>): Promise<boolean> => {
+    let ok = true;
     try {
       await run();
     } catch (e) {
+      ok = false;
       toast((e as Error).message || tr.unexpected);
     }
     await Promise.all([load(), refreshTree()]);
+    return ok;
   };
 
   const canShare = !!state && 'pending' in state;
   const database = page.kind === 'database' || page.kind === 'row';
-  const lockedOwner = page.space_kind === 'private' && page.space_id === meId ? `u:${meId}` : null;
+  // A private page's owner keeps full access: their row is read-only, for them and for full sharees.
+  const lockedOwner = state?.owner ?? (page.space_kind === 'private' && page.space_id === meId ? `u:${meId}` : null);
+  const meName = people.find((p) => p.id === meId)?.name;
+  // The caller's row leads ("<Ad> (Siz)"); a stand-in with their level when they reach the page through a group.
+  const listed = state ? selfFirst(groupGrants(state.grants).rows, meId, meName ? { name: meName, level: page.level } : null) : null;
   const email = (principal: string) => people.find((p) => `u:${p.id}` === principal)?.email;
   // A child page inherits through its parent (Notion names the parent, even when the grants start higher up).
   const model = useTree().model;
@@ -69,16 +76,17 @@ export function ShareMenu({ anchor, page, meId, onClose }: { anchor: Anchor; pag
           {canShare && (
             <InviteBox
               people={people}
-              grants={state.grants}
+              grants={listed?.standIn ? [...state.grants, listed.rows[0]!] : state.grants}
               teamspace={state.teamspace ?? null}
               database={database}
               onInvite={async (principal, level) => {
                 let url: string | null = null;
-                await change(async () => {
+                const ok = await change(async () => {
                   const r = await api.putShare(page.id, principal, level);
                   if ('url' in r) url = r.url;
                 });
                 if (url) setInviteUrl(url);
+                return ok;
               }}
             />
           )}
@@ -86,13 +94,13 @@ export function ShareMenu({ anchor, page, meId, onClose }: { anchor: Anchor; pag
           <InheritNote state={state} parentTitle={parent ? parent.title || tr.untitled : null} canShare={canShare} onReset={() => void change(() => api.resetShare(page.id))} />
           <div className="share-section-label">{tr.share.people}</div>
           <div className="share-list" data-testid="share-list" role="list">
-            {groupGrants(state.grants).rows.map((g) => (
+            {listed!.rows.map((g, i) => (
               <GrantRow
                 key={g.principal}
                 grant={g}
                 meId={meId}
                 detail={g.principal.startsWith('u:') ? email(g.principal) : tr.share.groupHint}
-                editable={canShare && g.principal !== lockedOwner}
+                editable={canShare && g.principal !== lockedOwner && !(i === 0 && listed!.standIn)}
                 database={database}
                 onChange={(level) =>
                   void change(() => (level === 'none' && g.principal.startsWith('u:') ? api.deleteShare(page.id, g.principal) : api.putShare(page.id, g.principal, level)))
@@ -132,7 +140,8 @@ function InviteBox(props: {
   grants: Grant[];
   teamspace: { id: string; name: string } | null;
   database: boolean;
-  onInvite: (principal: string, level: Level) => Promise<void>;
+  /** True when the invite went through (the box is then cleared; on an error what was typed stays). */
+  onInvite: (principal: string, level: Level) => Promise<boolean>;
 }) {
   const { people, grants, teamspace, database, onInvite } = props;
   const [query, setQuery] = useState('');
@@ -152,8 +161,9 @@ function InviteBox(props: {
   const send = async () => {
     if (!target || busy) return;
     setBusy(true);
-    await onInvite(target, level);
+    const ok = await onInvite(target, level);
     setBusy(false);
+    if (!ok) return;
     setPicked(null);
     setQuery('');
   };

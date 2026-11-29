@@ -38,6 +38,7 @@ describe('sharing', () => {
       ],
       // Only for full callers: the page's teamspace (what the menu may add) and pending guest invites.
       teamspace: { id: ts, name: 'Ürün', access: 'closed' },
+      owner: null,
       pending: [],
     });
 
@@ -198,6 +199,7 @@ describe('sharing', () => {
     expect(low.status).toBe(200);
     expect(low.body).not.toHaveProperty('pending');
     expect(low.body).not.toHaveProperty('teamspace');
+    expect(low.body).not.toHaveProperty('owner');
     // Once used, an invite is no longer pending; its guest is a grant instead.
     const guest = await joinWith(joiner.url, 'Katılan');
     const after = await share(alice, page);
@@ -253,7 +255,11 @@ describe('share fixes', () => {
     const res = await put(alice, priv, 'ozel-misafir@example.test', 'comment');
     expect(res.status).toBe(200);
     // Its owner's menu: no teamspace to add, the invite pending until it is used.
-    expect((await share(alice, priv)).body).toMatchObject({ teamspace: null, pending: [{ email: 'ozel-misafir@example.test', level: 'comment' }] });
+    expect((await share(alice, priv)).body).toMatchObject({
+      teamspace: null,
+      owner: `u:${alice.id}`,
+      pending: [{ email: 'ozel-misafir@example.test', level: 'comment' }],
+    });
     const guest = await joinWith(((await res.json()) as { url: string }).url, 'Özel misafir');
     expect(await levelOn(env.DB, guest, priv)).toBe('comment');
     expect(await levelOn(env.DB, guest, below)).toBe('comment');

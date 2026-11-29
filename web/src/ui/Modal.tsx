@@ -3,11 +3,14 @@ import { useEffect, useRef, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
 import { tr } from '../i18n/tr';
 import { inLaterLayer, isTopLayer } from './layers';
+import { tabWrap } from './menu-keys';
+import './layers.css';
 import './modal.css';
 
 // A centred window over a dimmed page (teamspace settings, browse, create).
 // Escape and a press on the backdrop close it while it is the topmost layer;
-// focus moves into it when it opens and back where it was when it closes.
+// focus moves into it when it opens, Tab and Shift+Tab wrap inside it (it is
+// aria-modal), and focus goes back where it was when it closes.
 
 export function Modal(props: { label: string; onClose: () => void; className?: string; title?: ReactNode; children: ReactNode }) {
   const { label, onClose, className, title, children } = props;
@@ -18,11 +21,20 @@ export function Modal(props: { label: string; onClose: () => void; className?: s
   useEffect(() => {
     const before = document.activeElement as HTMLElement | null;
     const first = ref.current?.querySelector<HTMLElement>('input, textarea, select, button:not(.modal-close), [tabindex="0"]');
-    (first ?? ref.current)?.focus();
+    (first ?? ref.current?.querySelector<HTMLElement>('[role="dialog"]'))?.focus();
     const key = (e: KeyboardEvent) => {
-      if (e.key === 'Escape' && ref.current && isTopLayer(ref.current)) {
+      const layer = ref.current;
+      if (!layer || !isTopLayer(layer)) return;
+      if (e.key === 'Escape') {
         e.stopPropagation();
         close.current();
+      } else if (e.key === 'Tab') {
+        const dialog = layer.querySelector<HTMLElement>('[role="dialog"]')!;
+        const controls = focusables(dialog);
+        const to = tabWrap(e.shiftKey, controls.indexOf(document.activeElement as HTMLElement), controls.length);
+        if (to === null) return;
+        e.preventDefault();
+        (to < 0 ? dialog : controls[to]!).focus();
       }
     };
     document.addEventListener('keydown', key, true);
@@ -42,7 +54,7 @@ export function Modal(props: { label: string; onClose: () => void; className?: s
         if (e.target === e.currentTarget && ref.current && !inLaterLayer(ref.current, e.target)) onClose();
       }}
     >
-      <div role="dialog" aria-modal="true" aria-label={label} className={`modal ${className ?? ''}`}>
+      <div role="dialog" aria-modal="true" aria-label={label} tabIndex={-1} className={`modal ${className ?? ''}`}>
         <header className="modal-head">
           <div className="modal-title">{title ?? label}</div>
           <button type="button" className="icon-button modal-close" aria-label={tr.teamspace.close} onClick={onClose}>
@@ -54,4 +66,11 @@ export function Modal(props: { label: string; onClose: () => void; className?: s
     </div>,
     document.body,
   );
+}
+
+const FOCUSABLE = 'a[href], button:not(:disabled), input:not(:disabled), textarea:not(:disabled), select:not(:disabled), [tabindex]:not([tabindex="-1"])';
+
+/** The controls Tab reaches inside `el`, in order (hidden ones left out). */
+function focusables(el: HTMLElement): HTMLElement[] {
+  return [...el.querySelectorAll<HTMLElement>(FOCUSABLE)].filter((c) => c.offsetParent !== null || c === document.activeElement);
 }

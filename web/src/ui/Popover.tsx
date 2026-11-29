@@ -1,11 +1,18 @@
 import { Check } from 'lucide-react';
-import { useLayoutEffect, useRef, useState, type ReactNode } from 'react';
+import { useLayoutEffect, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
 import { inLaterLayer, isTopLayer } from './layers';
+import { menuMove } from './menu-keys';
+import './layers.css';
 
 // A floating panel anchored to an element or a rectangle (menus, pickers).
 // Closes on Escape and on a press outside it (only the topmost layer: a menu
 // opened from this popover closes first, and pressing in it keeps this open).
+// A press on its anchor is not "outside": the anchor's own click toggles it.
+// Focus: a menu focuses its checked (else first) item and moves with the
+// arrows, Home and End (Enter/Space select, Tab closes); any other popover
+// focuses itself unless a control in it took focus. On close, focus goes back
+// to the anchor element when it was inside the popover.
 
 export type Anchor = HTMLElement | DOMRect | { x: number; y: number };
 type Placement = 'bottom-start' | 'bottom-end' | 'right-start';
@@ -43,10 +50,43 @@ export function Popover(props: {
     setPos({ left, top });
   }, [anchor, placement]);
 
+  // Focus in on open, back to the anchor on close (layout effects: the popover is still in the page at cleanup).
+  useLayoutEffect(() => {
+    const el = ref.current;
+    if (!el) return;
+    if (!el.contains(document.activeElement)) {
+      const items = menuItems(el);
+      const target = role === 'menu' ? (items.find((i) => i.getAttribute('aria-checked') === 'true') ?? items[0]) : undefined;
+      (target ?? el).focus({ preventScroll: true });
+    }
+    return () => {
+      const active = document.activeElement;
+      const focusWasHere = !active || active === document.body || el.contains(active);
+      if (focusWasHere && anchor instanceof HTMLElement && anchor.isConnected) anchor.focus({ preventScroll: true });
+    };
+    // Once per opening.
+  }, []);
+
+  const onKeyDown = (e: ReactKeyboardEvent<HTMLDivElement>) => {
+    if (role !== 'menu' || !ref.current) return;
+    if (e.key === 'Tab') {
+      e.preventDefault();
+      onClose();
+      return;
+    }
+    const items = menuItems(ref.current);
+    const next = menuMove(e.key, items.indexOf(document.activeElement as HTMLElement), items.length);
+    if (next === null) return;
+    e.preventDefault();
+    items[next]?.focus();
+  };
+
   useLayoutEffect(() => {
     const down = (e: PointerEvent) => {
       const el = ref.current;
-      if (el && !el.contains(e.target as Node) && !inLaterLayer(el, e.target)) onClose();
+      if (!el || el.contains(e.target as Node) || inLaterLayer(el, e.target)) return;
+      if (anchor instanceof HTMLElement && anchor.contains(e.target as Node)) return;
+      onClose();
     };
     const key = (e: KeyboardEvent) => {
       if (e.key === 'Escape' && ref.current && isTopLayer(ref.current)) {
@@ -62,7 +102,7 @@ export function Popover(props: {
       document.removeEventListener('pointerdown', down, true);
       document.removeEventListener('keydown', key, true);
     };
-  }, [onClose]);
+  }, [onClose, anchor]);
 
   return createPortal(
     <div
@@ -70,6 +110,8 @@ export function Popover(props: {
       data-layer=""
       role={role}
       aria-label={label}
+      tabIndex={-1}
+      onKeyDown={onKeyDown}
       className={`popover ${className ?? ''}`}
       style={{ left: pos?.left ?? -9999, top: pos?.top ?? -9999, width }}
     >
@@ -106,6 +148,11 @@ export function MenuItem(props: {
       {kind !== 'item' && <span className="menu-check">{checked && <Check size={16} />}</span>}
     </button>
   );
+}
+
+/** The enabled menu items of a menu, in order. */
+function menuItems(el: HTMLElement): HTMLElement[] {
+  return [...el.querySelectorAll<HTMLElement>('[role^="menuitem"]')].filter((i) => !(i as HTMLButtonElement).disabled);
 }
 
 export const MenuDivider = () => <div className="menu-divider" role="separator" />;

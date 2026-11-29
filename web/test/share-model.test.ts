@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { groupGrants, isEmail, levelChoices, principalName, suggest, type Grant, type Person } from '../src/share/share-model';
+import { groupGrants, isEmail, levelChoices, principalName, selfFirst, suggest, type Grant, type Person } from '../src/share/share-model';
 import { avatarColor, initials } from '../src/ui/avatar-model';
 
 const ME = '11111111-1111-4111-8111-111111111111';
@@ -46,6 +46,25 @@ describe('share model', () => {
     expect(g.rows.map((r) => r.principal)).toEqual([`u:${AYSE}`, `u:${IREM}`, `to:${TS}`]);
     expect(g.everyone).toEqual({ principal: 'w', level: 'view', name: null });
     expect(groupGrants([]).everyone).toBeNull();
+  });
+
+  it("selfFirst: the caller's row leads; without a grant of their own, a stand-in row with their level is added", () => {
+    const rows: Grant[] = [
+      { principal: `u:${AYSE}`, level: 'edit', name: 'Ayşe Yılmaz' },
+      { principal: `u:${ME}`, level: 'full', name: 'Sahip Kişi' },
+      { principal: `to:${TS}`, level: 'full', name: 'Genel' },
+    ];
+    expect(selfFirst(rows, ME, { name: 'Sahip Kişi', level: 'full' })).toEqual({
+      rows: [rows[1], rows[0], rows[2]],
+      standIn: false,
+    });
+    const viaGroup = [rows[0]!, rows[2]!];
+    expect(selfFirst(viaGroup, ME, { name: 'Sahip Kişi', level: 'comment' })).toEqual({
+      rows: [{ principal: `u:${ME}`, level: 'comment', name: 'Sahip Kişi' }, rows[0], rows[2]],
+      standIn: true,
+    });
+    // Unknown own name or level: no stand-in.
+    expect(selfFirst(viaGroup, ME, null)).toEqual({ rows: viaGroup, standIn: false });
   });
 
   it('isEmail accepts plain addresses only', () => {

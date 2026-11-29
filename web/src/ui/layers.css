@@ -1,0 +1,5 @@
+/* Floating layers (popovers, modals) take focus themselves when nothing in them can: no ring for that. */
+[data-layer]:focus,
+[data-layer] [role="dialog"]:focus {
+  outline: none;
+}

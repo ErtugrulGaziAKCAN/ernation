@@ -28,7 +28,7 @@ export function LevelPicker(props: {
         aria-haspopup="menu"
         aria-expanded={!!anchor}
         disabled={disabled}
-        onClick={(e) => setAnchor(e.currentTarget)}
+        onClick={(e) => setAnchor(anchor ? null : e.currentTarget)}
       >
         <span className="level-button-text">{tr.levels[value]}</span>
         {!disabled && <ChevronDown size={14} />}

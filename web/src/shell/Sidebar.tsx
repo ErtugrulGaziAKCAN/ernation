@@ -25,6 +25,8 @@ export function Sidebar(props: { user: User; model: Model; activePageId: string 
   const { user, model, activePageId, floating, onLeave } = props;
   const { width } = sidebarLayout.use();
   const [panel, setPanel] = useState<{ kind: 'workspace' | 'trash' | 'inbox'; anchor: HTMLElement } | null>(null);
+  // A second press on the button that opened a panel closes it.
+  const togglePanel = (kind: 'workspace' | 'trash' | 'inbox', anchor: HTMLElement) => setPanel((p) => (p?.kind === kind ? null : { kind, anchor }));
   const ctx: Omit<TreeContext, 'section'> = { model, activePageId, meId: user.id };
   const privateIds = childrenOf(model, privateKey(user.id)).map((p) => p.id);
   const privateHint = useDropHint('private');
@@ -59,7 +61,7 @@ export function Sidebar(props: { user: User; model: Model; activePageId: string 
             type="button"
             className="workspace-button"
             aria-label={tr.sidebar.workspaceMenu}
-            onClick={(e) => setPanel({ kind: 'workspace', anchor: e.currentTarget })}
+            onClick={(e) => togglePanel('workspace', e.currentTarget)}
           >
             <span className="workspace-avatar" aria-hidden>
               {[...tr.appName][0]}
@@ -91,7 +93,7 @@ export function Sidebar(props: { user: User; model: Model; activePageId: string 
           active={activePageId === null}
           onClick={() => navigate('/')}
         />
-        <NavRow icon={<Inbox size={18} />} label={tr.sidebar.inbox} onClick={(el) => setPanel({ kind: 'inbox', anchor: el })} />
+        <NavRow icon={<Inbox size={18} />} label={tr.sidebar.inbox} onClick={(el) => togglePanel('inbox', el)} />
       </div>
 
       <div className="sidebar-scroll">
@@ -126,7 +128,7 @@ export function Sidebar(props: { user: User; model: Model; activePageId: string 
 
         <div className="sidebar-bottom">
           <NavRow icon={<Settings size={18} />} label={tr.sidebar.settings} disabled title={tr.sidebar.settingsSoon} />
-          <NavRow icon={<Trash2 size={18} />} label={tr.sidebar.trash} onClick={(el) => setPanel({ kind: 'trash', anchor: el })} />
+          <NavRow icon={<Trash2 size={18} />} label={tr.sidebar.trash} onClick={(el) => togglePanel('trash', el)} />
         </div>
       </div>
 

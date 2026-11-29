@@ -52,7 +52,14 @@ export function Topbar(props: { model: Model | null; page: TreePage | null; meId
           >
             <Star size={18} fill={favorite ? 'currentColor' : 'none'} />
           </button>
-          <button type="button" className="icon-button" aria-label={tr.topbar.more} onClick={(e) => setMenu(e.currentTarget)}>
+          <button
+            type="button"
+            className="icon-button"
+            aria-label={tr.topbar.more}
+            aria-haspopup="menu"
+            aria-expanded={!!menu}
+            onClick={(e) => setMenu(menu ? null : e.currentTarget)}
+          >
             <MoreHorizontal size={18} />
           </button>
         </div>

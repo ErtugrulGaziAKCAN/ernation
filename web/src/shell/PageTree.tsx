@@ -154,9 +154,11 @@ function PageNode({ ctx, id, depth, favoritesRoot }: { ctx: TreeContext; id: str
             type="button"
             className="row-button"
             aria-label={tr.sidebar.more}
+            aria-haspopup="menu"
+            aria-expanded={!!menuAt}
             onClick={(e) => {
               e.stopPropagation();
-              setMenuAt(e.currentTarget);
+              setMenuAt(menuAt ? null : e.currentTarget);
             }}
           >
             <MoreHorizontal size={16} />

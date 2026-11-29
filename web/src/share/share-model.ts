@@ -43,6 +43,19 @@ export function groupGrants(grants: Grant[]): { rows: Grant[]; everyone: Grant |
   return { rows: [...people, ...groups], everyone: grants.find((g) => g.principal === 'w') ?? null };
 }
 
+/**
+ * The caller's row first, like Notion ("<Ad> (Siz)"). When they reach the page
+ * only through a group (or below full, where only their own way in is listed),
+ * a stand-in row with their level is put first; `standIn` says so (read-only).
+ */
+export function selfFirst(rows: Grant[], meId: string, me: { name: string; level: Level } | null): { rows: Grant[]; standIn: boolean } {
+  const key = `u:${meId}`;
+  const own = rows.find((g) => g.principal === key);
+  if (own) return { rows: [own, ...rows.filter((g) => g !== own)], standIn: false };
+  if (!me) return { rows, standIn: false };
+  return { rows: [{ principal: key, level: me.level, name: me.name }, ...rows], standIn: true };
+}
+
 export const isEmail = (q: string) => /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(q.trim());
 
 export type Suggestion = { key: string; kind: 'person' | 'group' | 'email'; label: string; principal: string; detail?: string; person?: Person };

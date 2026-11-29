@@ -35,6 +35,8 @@ export type ShareState = {
   inherited_from: { kind: 'teamspace' | 'page' | 'private'; id: string; name: string | null } | null;
   grants: { principal: string; level: Level; name: string | null }[];
   teamspace?: { id: string; name: string; access: 'open' | 'closed' | 'private' } | null;
+  /** `u:<id>` of a private page's owner (always full; their row is read-only), null on teamspace pages. */
+  owner?: string | null;
   pending?: { email: string; level: Level }[];
 };
 export type Person = { id: string; name: string; email: string; role: Role };

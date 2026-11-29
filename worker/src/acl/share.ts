@@ -31,7 +31,7 @@ function inheritedFrom(page: PageInfo): Inherited {
 /**
  * GET …/share: everyone who can see the page sees how it inherits; only `full`
  * sees others' grants, the page's teamspace (what the menu may add: null for a
- * private page) and the page's pending guest invites (unused, unexpired, email
+ * private page), a private page's owner (`u:<id>`, null otherwise) and the page's pending guest invites (unused, unexpired, email
  * still without an account; one per email, its latest). One D1 round trip.
  */
 export async function shareState(db: D1Database, me: AuthUser, pageId: string) {
@@ -51,8 +51,10 @@ export async function shareState(db: D1Database, me: AuthUser, pageId: string) {
   const state = { custom: page.perm_custom === 1, inherited_from: inheritedFrom(page), grants: shown };
   if (level !== 'full') return state;
   const teamspace = page.space_kind === 'teamspace' ? { id: page.space_id, name: page.ts_name, access: page.ts_access } : null;
+  // A private page's owner keeps full access whatever is changed; the menu shows their row read-only.
+  const owner = page.space_kind === 'private' ? `u:${page.space_id}` : null;
   const invites = ((extra[0]?.results ?? []) as { email: string; level: string }[]).map(({ email, level }) => ({ email, level }));
-  return { ...state, teamspace, pending: invites };
+  return { ...state, teamspace, owner, pending: invites };
 }
 
 /** `checkLevel`, and 404 for a page in the trash. */
