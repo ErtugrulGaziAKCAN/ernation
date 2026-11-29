@@ -4,5 +4,11 @@
   "private": true,
   "license": "GPL-3.0-or-later",
   "type": "module",
-  "main": "src/index.ts"
+  "main": "src/index.ts",
+  "scripts": {
+    "test": "vitest run"
+  },
+  "devDependencies": {
+    "vitest": "4.1.12"
+  }
 }

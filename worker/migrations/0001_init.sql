@@ -5,7 +5,7 @@
 
 CREATE TABLE users (
   id TEXT PRIMARY KEY,
-  email TEXT NOT NULL UNIQUE,
+  email TEXT NOT NULL UNIQUE COLLATE NOCASE,
   name TEXT NOT NULL,
   avatar TEXT,
   role TEXT NOT NULL CHECK (role IN ('owner', 'membership_admin', 'member', 'guest')),
@@ -19,7 +19,7 @@ CREATE TABLE users (
 
 CREATE TABLE invites (
   token_hash TEXT PRIMARY KEY,
-  email TEXT NOT NULL,
+  email TEXT NOT NULL COLLATE NOCASE,
   role TEXT NOT NULL CHECK (role IN ('owner', 'membership_admin', 'member', 'guest')),
   page_id TEXT,
   level TEXT CHECK (level IS NULL OR level IN ('none', 'view', 'comment', 'edit_content', 'edit', 'full')),
@@ -70,8 +70,11 @@ CREATE TABLE teamspace_members (
 -- acl_id is 't:<teamspace>', 'p:<user>' or 'c:<page>' (spec section 7).
 -- content_json (BlockNote JSON) is the content source of truth; content_md and
 -- content_text are derived copies (export / search).
+-- rid is a stable rowid alias (FTS join key, survives VACUUM); id is the public key.
+-- search_title / search_body are normalizeForSearch() copies written by the app.
 CREATE TABLE pages (
-  id TEXT PRIMARY KEY,
+  rid INTEGER PRIMARY KEY,
+  id TEXT NOT NULL UNIQUE,
   parent_id TEXT,
   parent_kind TEXT NOT NULL CHECK (parent_kind IN ('teamspace', 'private', 'page', 'database')),
   kind TEXT NOT NULL DEFAULT 'page' CHECK (kind IN ('page', 'database', 'row')),
@@ -89,6 +92,8 @@ CREATE TABLE pages (
   content_json TEXT,
   content_md TEXT,
   content_text TEXT NOT NULL DEFAULT '',
+  search_title TEXT,
+  search_body TEXT,
   created_by TEXT NOT NULL,
   created_at INTEGER NOT NULL,
   edited_by TEXT NOT NULL,
@@ -106,7 +111,7 @@ CREATE TABLE acl_grants (
 
 CREATE TABLE favorites (
   user_id TEXT NOT NULL REFERENCES users (id) ON DELETE CASCADE,
-  page_id TEXT NOT NULL,
+  page_id TEXT NOT NULL REFERENCES pages (id) ON DELETE CASCADE,
   position REAL NOT NULL DEFAULT 0,
   PRIMARY KEY (user_id, page_id)
 );
@@ -193,25 +198,26 @@ CREATE INDEX idx_teamspace_members_user ON teamspace_members (user_id);
 CREATE INDEX idx_sessions_user ON sessions (user_id);
 CREATE INDEX idx_notifications_user_read ON notifications (user_id, read_at);
 
--- Full-text search: external-content table over pages (no second copy of the text),
--- joined by the pages rowid; triggers keep it in sync.
+-- Full-text search: external-content table over pages, joined by the stable rid.
+-- It indexes the Turkish-folded copies (search_title, search_body); the app writes
+-- them with normalizeForSearch() and normalizes queries the same way.
 CREATE VIRTUAL TABLE pages_fts USING fts5 (
-  title,
-  content_text,
+  search_title,
+  search_body,
   content = 'pages',
-  content_rowid = 'rowid',
+  content_rowid = 'rid',
   tokenize = 'unicode61 remove_diacritics 2'
 );
 
 CREATE TRIGGER pages_fts_ai AFTER INSERT ON pages BEGIN
-  INSERT INTO pages_fts (rowid, title, content_text) VALUES (new.rowid, new.title, new.content_text);
+  INSERT INTO pages_fts (rowid, search_title, search_body) VALUES (new.rid, new.search_title, new.search_body);
 END;
 
 CREATE TRIGGER pages_fts_ad AFTER DELETE ON pages BEGIN
-  INSERT INTO pages_fts (pages_fts, rowid, title, content_text) VALUES ('delete', old.rowid, old.title, old.content_text);
+  INSERT INTO pages_fts (pages_fts, rowid, search_title, search_body) VALUES ('delete', old.rid, old.search_title, old.search_body);
 END;
 
-CREATE TRIGGER pages_fts_au AFTER UPDATE OF title, content_text ON pages BEGIN
-  INSERT INTO pages_fts (pages_fts, rowid, title, content_text) VALUES ('delete', old.rowid, old.title, old.content_text);
-  INSERT INTO pages_fts (rowid, title, content_text) VALUES (new.rowid, new.title, new.content_text);
+CREATE TRIGGER pages_fts_au AFTER UPDATE OF search_title, search_body ON pages BEGIN
+  INSERT INTO pages_fts (pages_fts, rowid, search_title, search_body) VALUES ('delete', old.rid, old.search_title, old.search_body);
+  INSERT INTO pages_fts (rowid, search_title, search_body) VALUES (new.rid, new.search_title, new.search_body);
 END;

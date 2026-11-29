@@ -9,7 +9,8 @@
     "typecheck": "tsc -p tsconfig.json"
   },
   "dependencies": {
-    "hono": "4.13.18"
+    "hono": "4.13.18",
+    "@ernation/shared": "0.1.0"
   },
   "devDependencies": {
     "@cloudflare/vitest-pool-workers": "0.23.0",

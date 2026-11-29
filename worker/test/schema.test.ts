@@ -1,4 +1,5 @@
 import { env } from 'cloudflare:test';
+import { normalizeForSearch } from '@ernation/shared';
 import { describe, expect, it } from 'vitest';
 
 const TABLES = [
@@ -14,12 +15,12 @@ async function names(type: string) {
 }
 function page(id: string, title: string, text = '') {
   return env.DB.prepare(
-    `INSERT INTO pages (id, parent_kind, kind, space_kind, space_id, acl_id, title, content_text, created_by, created_at, edited_by, edited_at)
-     VALUES (?, 'teamspace', 'page', 'teamspace', 'ts', 't:ts', ?, ?, ?, 1, ?, 1)`,
-  ).bind(id, title, text, U, U);
+    `INSERT INTO pages (id, parent_kind, kind, space_kind, space_id, acl_id, title, content_text, search_title, search_body, created_by, created_at, edited_by, edited_at)
+     VALUES (?, 'teamspace', 'page', 'teamspace', 'ts', 't:ts', ?, ?, ?, ?, ?, 1, ?, 1)`,
+  ).bind(id, title, text, normalizeForSearch(title), normalizeForSearch(text), U, U);
 }
 async function search(q: string) {
-  const r = await env.DB.prepare('SELECT rowid FROM pages_fts WHERE pages_fts MATCH ?').bind(q).all();
+  const r = await env.DB.prepare('SELECT rowid FROM pages_fts WHERE pages_fts MATCH ?').bind(normalizeForSearch(q)).all();
   return r.results.length;
 }
 
@@ -46,11 +47,16 @@ describe('schema', () => {
 
   it('rejects values outside the enums', async () => {
     const bad = (sql: string, ...b: unknown[]) => env.DB.prepare(sql).bind(...b).run();
-    await expect(bad(`INSERT INTO users (id,email,name,role,created_at) VALUES ('x','a@b.c','n','god',1)`)).rejects.toThrow();
-    await expect(bad(`INSERT INTO teamspaces (id,name,access,created_by,created_at) VALUES ('x','n','secret','u',1)`)).rejects.toThrow();
-    await expect(bad(`INSERT INTO acl_grants (acl_id,principal,level) VALUES ('t:x','w','admin')`)).rejects.toThrow();
-    await expect(page('p-bad', 'x').run().then(() =>
-      bad(`UPDATE pages SET kind='nonsense' WHERE id='p-bad'`))).rejects.toThrow();
+    await expect(bad(`INSERT INTO users (id,email,name,role,created_at) VALUES ('x','a@b.c','n','god',1)`)).rejects.toThrow(/CHECK/);
+    await expect(bad(`INSERT INTO teamspaces (id,name,access,created_by,created_at) VALUES ('x','n','secret','u',1)`)).rejects.toThrow(/CHECK/);
+    await expect(bad(`INSERT INTO acl_grants (acl_id,principal,level) VALUES ('t:x','w','admin')`)).rejects.toThrow(/CHECK/);
+    await page('p-bad', 'x').run();
+    await expect(bad(`UPDATE pages SET kind='nonsense' WHERE id='p-bad'`)).rejects.toThrow(/CHECK/);
+  });
+
+  it('treats emails case-insensitively', async () => {
+    await env.DB.prepare(`INSERT INTO users (id,email,name,role,created_at) VALUES ('u1','Ada@Example.com','A','member',1)`).run();
+    await expect(env.DB.prepare(`INSERT INTO users (id,email,name,role,created_at) VALUES ('u2','ada@example.com','B','member',1)`).run()).rejects.toThrow(/UNIQUE/);
   });
 });
 
@@ -59,21 +65,20 @@ describe('pages_fts', () => {
     await page('p-fts1', 'İş Ağacı 🧪').run();
     expect(await search('"iş ağacı"')).toBeGreaterThan(0);
     expect(await search('iş ağacı')).toBeGreaterThan(0);
+    expect(await search('is agaci')).toBeGreaterThan(0);
+    expect(await search('İŞ AĞACI')).toBeGreaterThan(0);
   });
 
-  it('documents the dotless-i limitation of unicode61 (query side must normalise)', async () => {
+  it('finds Kırmızı by all four Turkish spellings', async () => {
     await page('p-fts3', 'Kırmızı').run();
-    expect(await search('kırmızı')).toBe(1);
-    // U+0131 (ı) is not folded to i: any query spelling it with i or I misses.
-    expect(await search('KIRMIZI')).toBe(0);
-    expect(await search('kirmizi')).toBe(0);
-    expect(await search('KİRMİZİ')).toBe(0);
+    for (const q of ['kırmızı', 'kirmizi', 'KIRMIZI', 'KİRMİZİ']) expect(await search(q), q).toBe(1);
   });
 
   it('stays in sync on update and delete', async () => {
     await page('p-fts2', 'Eski başlık', 'gövde metni').run();
     expect(await search('eski')).toBe(1);
-    await env.DB.prepare(`UPDATE pages SET title='Yeni ad', content_text='başka' WHERE id='p-fts2'`).run();
+    await env.DB.prepare(`UPDATE pages SET title='Yeni ad', content_text='başka', search_title=?, search_body=? WHERE id='p-fts2'`)
+      .bind(normalizeForSearch('Yeni ad'), normalizeForSearch('başka')).run();
     expect(await search('eski')).toBe(0);
     expect(await search('yeni')).toBe(1);
     await env.DB.prepare(`DELETE FROM pages WHERE id='p-fts2'`).run();
