@@ -4,7 +4,10 @@ import type { AppEnv } from '../env';
 import { fromBase64url, randomToken, sha256Hex } from './crypto';
 import { fail, type Role } from './http';
 
+export type AccountStatus = 'active' | 'pending';
 export type User = { id: string; email: string; name: string; role: Role };
+/** A user with the account state the sign-in lookups read. */
+export type StatusUser = User & { status: AccountStatus };
 /**
  * The connection an agent came through (spec §8): `id` is what the change log
  * stores in changes.via (`t:<api_tokens.id>` or `o:<oauth_grants.id>`), `label`
@@ -16,7 +19,7 @@ export type Connection = { id: string; label: string };
  * access token or an OAuth connection of the MCP connector); `tokenLabel` names
  * an access token; `connection` is set for both kinds of agent.
  */
-export type AuthUser = User & { via: 'session' | 'token' | 'oauth'; tokenLabel?: string; connection?: Connection };
+export type AuthUser = StatusUser & { via: 'session' | 'token' | 'oauth'; tokenLabel?: string; connection?: Connection };
 
 /**
  * An agent: an access token or an OAuth connection. Agents cannot mint or
@@ -68,7 +71,7 @@ export function sessionToken(c: Context): string | null {
  * days (and re-sending the cookie) when it was last moved over an hour ago.
  * One D1 round trip. Disabled users and expired sessions give null.
  */
-async function userFromSession(c: Context<AppEnv>, token: string): Promise<User | null> {
+async function userFromSession(c: Context<AppEnv>, token: string): Promise<StatusUser | null> {
   const db = c.env.DB;
   const hash = await sha256Hex(token);
   const now = Date.now();
@@ -79,17 +82,17 @@ async function userFromSession(c: Context<AppEnv>, token: string): Promise<User 
          AND user_id IN (SELECT id FROM users WHERE disabled_at IS NULL)`,
     ).bind(hash, now, now + SESSION_MS, now - SLIDE_AFTER_MS),
     db.prepare(
-      `SELECT u.id, u.email, u.name, u.role FROM sessions s JOIN users u ON u.id = s.user_id
+      `SELECT u.id, u.email, u.name, u.role, u.status FROM sessions s JOIN users u ON u.id = s.user_id
        WHERE s.token_hash = ?1 AND s.expires_at > ?2 AND u.disabled_at IS NULL`,
     ).bind(hash, now),
   ]);
-  const user = (found?.results[0] as User | undefined) ?? null;
+  const user = (found?.results[0] as StatusUser | undefined) ?? null;
   if (user && slide?.meta.changes) setSessionCookie(c, token);
   return user;
 }
 
 /** The signed-in user from the session cookie alone (an Authorization header is ignored), or null. */
-export async function userFromSessionCookie(c: Context<AppEnv>): Promise<User | null> {
+export async function userFromSessionCookie(c: Context<AppEnv>): Promise<StatusUser | null> {
   const token = sessionToken(c);
   return token ? userFromSession(c, token) : null;
 }
@@ -112,11 +115,11 @@ export async function userFromTokenHash(db: D1Database, hash: string): Promise<A
          AND user_id IN (SELECT id FROM users WHERE disabled_at IS NULL)`,
     ).bind(hash, now, now - USED_AFTER_MS),
     db.prepare(
-      `SELECT u.id, u.email, u.name, u.role, t.label, t.id AS token_id FROM api_tokens t JOIN users u ON u.id = t.user_id
+      `SELECT u.id, u.email, u.name, u.role, u.status, t.label, t.id AS token_id FROM api_tokens t JOIN users u ON u.id = t.user_id
        WHERE t.token_hash = ?1 AND t.revoked_at IS NULL AND u.disabled_at IS NULL`,
     ).bind(hash),
   ]);
-  const row = found?.results[0] as (User & { label: string; token_id: string | null }) | undefined;
+  const row = found?.results[0] as (StatusUser & { label: string; token_id: string | null }) | undefined;
   if (!row) return null;
   const { label, token_id, ...user } = row;
   return { ...user, via: 'token', tokenLabel: label, ...(token_id ? { connection: { id: `t:${token_id}`, label } } : {}) };
@@ -132,11 +135,16 @@ const OAUTH_BEARER = /^[Bb][Ee][Aa][Rr][Ee][Rr][\t ]+[^\s:]+:[^\s:]+:[^\s:]+$/;
 /**
  * The caller, or a 401. A well-formed `Authorization: Bearer ern_…` header is
  * the only credential then considered (a bad token never falls back to the
- * cookie); a malformed Authorization header is a 401 too.
+ * cookie); a malformed Authorization header is a 401 too. A pending account
+ * (waiting for the owner's approval) is a 403 `account_pending` unless the
+ * route opts in with `allowPending` (only /auth/me and logout do).
  */
-export async function requireUser(c: Context<AppEnv>): Promise<AuthUser> {
+export async function requireUser(c: Context<AppEnv>, opts: { allowPending?: boolean } = {}): Promise<AuthUser> {
   const cached = c.get('user');
-  if (cached) return cached;
+  if (cached) {
+    if (cached.status === 'pending' && !opts.allowPending) fail(403, 'account_pending');
+    return cached;
+  }
   const header = c.req.header('authorization');
   let user: AuthUser | null = null;
   if (header !== undefined) {
@@ -149,6 +157,7 @@ export async function requireUser(c: Context<AppEnv>): Promise<AuthUser> {
     user = s && { ...s, via: 'session' };
   }
   if (!user) fail(401, 'session_required');
+  if (user.status === 'pending' && !opts.allowPending) fail(403, 'account_pending');
   c.set('user', user);
   return user;
 }

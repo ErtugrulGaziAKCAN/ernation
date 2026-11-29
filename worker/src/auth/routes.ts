@@ -125,12 +125,12 @@ auth.post('/logout', async (c) => {
 // The caller with what the settings window shows (avatar, preferences,
 // whether a password is set). D1 builds the JSON; prefs is stored JSON text.
 auth.get('/me', async (c) => {
-  const me = await requireUser(c);
+  const me = await requireUser(c, { allowPending: true });
   const row = await c.env.DB.prepare(
-    `SELECT json_object('id', id, 'email', email, 'name', name, 'role', ?2, 'avatar', avatar, 'prefs', json(prefs),
+    `SELECT json_object('id', id, 'email', email, 'name', name, 'role', ?2, 'status', ?3, 'avatar', avatar, 'prefs', json(prefs),
        'has_password', json(CASE WHEN pw_hash IS NULL THEN 'false' ELSE 'true' END),
        'has_google', json(CASE WHEN google_sub IS NULL THEN 'false' ELSE 'true' END)) AS user FROM users WHERE id = ?1`,
-  ).bind(me.id, me.role).first<{ user: string }>();
+  ).bind(me.id, me.role, me.status).first<{ user: string }>();
   if (!row) fail(401, 'session_required');
   return c.body(`{"user":${row.user}}`, 200, { 'content-type': 'application/json; charset=UTF-8' });
 });
@@ -138,7 +138,7 @@ auth.get('/me', async (c) => {
 // "Tüm cihazlardan çıkış": every session of the caller ends, this one too.
 // Access tokens are left alone (Erişim anahtarları manages them).
 auth.post('/logout-all', async (c) => {
-  const me = await requireUser(c);
+  const me = await requireUser(c, { allowPending: true });
   if (isAgent(me)) fail(403, 'account_session_required');
   await c.env.DB.prepare('DELETE FROM sessions WHERE user_id = ?').bind(me.id).run();
   clearSessionCookie(c);

@@ -96,6 +96,11 @@ ${both('Bağlantıyı istediğiniz zaman Ayarlar › Bağlantılar’dan kaldır
   );
 }
 
+/** A pending account (waiting for the owner's approval) cannot connect apps. */
+function pendingPage(c: Context<AppEnv>) {
+  return errorPage(c, 403, 'Hesabınız onay bekliyor.', 'Your account is waiting for approval.');
+}
+
 function errorPage(c: Context<AppEnv>, status: 400 | 403, trText: string, enText: string) {
   return c.html(page('ErNation', both(trText, enText, 'h1')), status, PAGE_HEADERS);
 }
@@ -135,6 +140,7 @@ authorize.get('/authorize', async (c) => {
   }
   const user = await userFromSessionCookie(c);
   if (!user) return toLogin(c);
+  if (user.status === 'pending') return pendingPage(c);
   const details = await oauth.describeConsent(request);
   const consent = await oauth.beginConsent(request);
   const headers: Record<string, string> = { 'x-content-type-options': 'nosniff' };
@@ -156,6 +162,7 @@ authorize.post('/authorize', async (c) => {
   }
   const user = await userFromSessionCookie(c);
   if (!user) return toLogin(c);
+  if (user.status === 'pending') return pendingPage(c);
   if (Number(c.req.header('content-length') ?? 0) > MAX_FORM) return expired(c);
   const form = await c.req.formData();
   const handle = String(form.get('handle') ?? '');

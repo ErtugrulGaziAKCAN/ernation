@@ -266,7 +266,7 @@ describe('read cost per tool (spec §12)', () => {
     const someone = (await env.DB.prepare(`SELECT id FROM pages WHERE parent_id = ? LIMIT 1`).bind(lots).first<{ id: string }>())!.id;
     const mine = (await env.DB.prepare(`SELECT id FROM pages WHERE parent_id = ? AND created_by = ? AND trashed_at IS NULL LIMIT 1`).bind(genel, member.id)
       .first<{ id: string }>())!.id;
-    const me: AuthUser = { id: member.id, email: 'member@mcp.test', name: 'Üye', role: 'member', via: 'token', connection: { id: `t:${crypto.randomUUID()}`, label: 'Ölçüm' } };
+    const me: AuthUser = { id: member.id, email: 'member@mcp.test', name: 'Üye', role: 'member', status: 'active', via: 'token', connection: { id: `t:${crypto.randomUUID()}`, label: 'Ölçüm' } };
     const measure = async (name: string, args: Record<string, unknown>) => {
       const counting = countingDb(env.DB);
       const out = await runTool({ db: counting.db, me, origin: ORIGIN }, name, args);
@@ -306,7 +306,7 @@ describe('search is bounded and never crowded out by hidden pages', () => {
               ?3, ?2, ?2, ?3, ?4, ?5 || ' ' || i, lower(?5) || ' ' || i, '', 'a' || printf('%05d', i), ?6, 1, ?6, 1 FROM n`,
     ).bind(count, kind, space, acl, prefix, createdBy).run();
   }
-  const me = (): AuthUser => ({ id: member.id, email: 'member@mcp.test', name: 'Üye', role: 'member', via: 'token', connection: { id: `t:${crypto.randomUUID()}`, label: 'Ölçüm' } });
+  const me = (): AuthUser => ({ id: member.id, email: 'member@mcp.test', name: 'Üye', role: 'member', status: 'active', via: 'token', connection: { id: `t:${crypto.randomUUID()}`, label: 'Ölçüm' } });
 
   it('refuses queries too short to be bounded: one letter, two letters alone, only one-letter words', async () => {
     for (const query of ['a', 'ab', 'İş', 'a b c', '🧪']) expect(await refused(memberToken, 'search', { query }), query).toBe('search_too_short');

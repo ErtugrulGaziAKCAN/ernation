@@ -47,6 +47,7 @@ export const en: Messages = {
     request_too_large: 'The request is too large.',
     json_required: 'The request must be JSON.',
     session_required: 'You need to log in.',
+    account_pending: 'Your account is waiting for approval.',
     forbidden: 'You don’t have permission to do this.',
     too_many_attempts: 'Too many failed attempts. Wait a moment and try again.',
 

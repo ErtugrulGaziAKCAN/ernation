@@ -16,6 +16,7 @@ export const ERRORS = {
   request_too_large: 'İstek çok büyük.',
   json_required: 'İstek JSON olmalı.',
   session_required: 'Oturum açmanız gerekiyor.',
+  account_pending: 'Hesabınız onay bekliyor.',
   forbidden: 'Bu işlem için izniniz yok.',
   too_many_attempts: 'Çok fazla hatalı deneme. Biraz bekleyip yeniden deneyin.',
 

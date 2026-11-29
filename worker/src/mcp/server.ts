@@ -87,9 +87,10 @@ const grantIdOf = (token: unknown) => (typeof token === 'string' ? token.split('
 
 /** The caller behind the props the provider verified, read fresh from D1; null when refused now. */
 async function callerOf(db: D1Database, props: McpProps | undefined, auth: { token?: unknown } | undefined): Promise<AuthUser | null> {
-  if (props?.kind === 'token') return userFromTokenHash(db, props.hash);
-  if (props?.kind === 'oauth') return userFromGrant(db, props.userId, grantIdOf(auth?.token));
-  return null;
+  let user: AuthUser | null = null;
+  if (props?.kind === 'token') user = await userFromTokenHash(db, props.hash);
+  else if (props?.kind === 'oauth') user = await userFromGrant(db, props.userId, grantIdOf(auth?.token));
+  return user?.status === 'pending' ? null : user;
 }
 
 /** 401 that sends the client back to authorization (RFC 6750 / RFC 9728). */
