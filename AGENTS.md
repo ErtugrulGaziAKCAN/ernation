@@ -16,7 +16,7 @@ Conversation with the owner is in Turkish; code, comments, commit messages and t
 | `web/test` | Web unit tests (i18n shape, contrast, models) |
 | `e2e/` | Playwright against `wrangler dev` with a fresh local D1 |
 | `integrations/claude-plugin`, `.claude-plugin/marketplace.json` | Claude Code plugin: the connector + the `ernation` skill |
-| `desktop/` | Electron shell (its own npm package, CommonJS, not an npm workspace): `src/` (main process, `updates.js` updater, URL rules), `test/` (`node --test`), `build/` (icons), `scripts/` (`release.sh`, `next-version.mjs`) |
+| `desktop/` | Electron shell (its own npm package, CommonJS, not an npm workspace): `src/` (main process, `updates.js` updater, URL rules), `test/` (`node --test`), `build/` (icons), `scripts/` (`release.sh` = `release-check.sh` + `release-build.sh mac|win` + `release-publish.sh`, `next-version.mjs`) |
 | `docs/superpowers/specs/2026-11-29-ernation-design.md` | The design spec (the source of truth; read the section you touch) |
 | `docs/superpowers/specs/2026-11-29-ernation-notion-parity.md` | Notion parity list and visual design values |
 | `docs/superpowers/plans/` | Implementation plans and tasks |

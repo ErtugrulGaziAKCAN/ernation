@@ -215,6 +215,8 @@ function createWindow() {
     backgroundColor: nativeTheme.shouldUseDarkColors ? '#191919' : '#ffffff',
     titleBarStyle: isMac ? 'hiddenInset' : 'default',
     autoHideMenuBar: !isMac,
+    // Windows and Linux show it in the title bar and taskbar; macOS takes the bundle's icon.icns.
+    ...(isMac ? {} : { icon: path.join(__dirname, '..', 'build', 'icon.png') }),
     webPreferences: {
       preload: path.join(__dirname, 'preload.js'),
       contextIsolation: true,

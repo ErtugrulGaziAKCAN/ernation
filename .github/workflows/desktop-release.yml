@@ -1,6 +1,12 @@
 # Every push to main that changes desktop/ publishes a new ErNation desktop release;
 # desktop/scripts/next-version.mjs picks the next free version, so nobody bumps
 # package.json by hand. Installed apps find the release, verify its digest and offer to update.
+#
+# Four jobs: `version` runs the tests and the guards (main's tip, the release does not
+# exist yet) and picks the version; `mac` (macos-latest, ad-hoc signed universal zip) and
+# `win` (windows-latest, installer + zip with the exe's icon and metadata, unsigned) build
+# in parallel; `release` downloads both and publishes exactly the three assets.
+# The same steps run locally with `sh desktop/scripts/release.sh`.
 name: Release ErNation desktop
 
 on:
@@ -19,12 +25,16 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  release:
+  version:
     if: github.ref == 'refs/heads/main'
-    runs-on: macos-latest
-    timeout-minutes: 40
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
     env:
       GH_TOKEN: ${{ github.token }}
+      # The tests need no Electron binary.
+      ELECTRON_SKIP_BINARY_DOWNLOAD: '1'
+    outputs:
+      version: ${{ steps.check.outputs.version }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -36,5 +46,80 @@ jobs:
           cache-dependency-path: desktop/package-lock.json
       - run: npm ci --prefix desktop
       - run: npm test --prefix desktop
-      - name: Publish the next version
-        run: sh desktop/scripts/release.sh
+      - id: check
+        name: Pick the version (empty when a newer push will publish)
+        run: sh desktop/scripts/release-check.sh >> "$GITHUB_OUTPUT"
+
+  mac:
+    needs: version
+    if: needs.version.outputs.version != ''
+    runs-on: macos-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+          cache-dependency-path: desktop/package-lock.json
+      - run: npm ci --prefix desktop
+      - name: Build the Mac app
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+        run: sh desktop/scripts/release-build.sh mac "$VERSION"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: desktop-mac
+          path: desktop/dist/ErNation-${{ needs.version.outputs.version }}-mac-universal.zip
+          if-no-files-found: error
+          retention-days: 3
+
+  win:
+    needs: version
+    if: needs.version.outputs.version != ''
+    runs-on: windows-latest
+    timeout-minutes: 40
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+          cache-dependency-path: desktop/package-lock.json
+      - run: npm ci --prefix desktop
+      - name: Build the Windows app
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+        run: sh desktop/scripts/release-build.sh win "$VERSION"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: desktop-win
+          path: |
+            desktop/dist/ErNation-${{ needs.version.outputs.version }}-win-x64.exe
+            desktop/dist/ErNation-${{ needs.version.outputs.version }}-win-x64.zip
+          if-no-files-found: error
+          retention-days: 3
+
+  release:
+    needs: [version, mac, win]
+    if: needs.version.outputs.version != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: desktop-*
+          path: release-assets
+          merge-multiple: true
+      - name: Publish the release
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+        run: sh desktop/scripts/release-publish.sh "$VERSION" release-assets
