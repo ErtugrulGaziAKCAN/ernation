@@ -1,11 +1,12 @@
 import { useSyncExternalStore } from 'react';
 
 // A tiny router (no library): history.pushState + popstate.
-// Routes: /login, /join (token in the fragment), / (home), /p/<pageId>.
+// Routes: /login, /join (token in the fragment), /signup, / (home), /p/<pageId>.
 
 export type Route =
   | { name: 'login'; error: string | null; next: string }
   | { name: 'join' }
+  | { name: 'signup' }
   | { name: 'home' }
   | { name: 'page'; pageId: string };
 
@@ -44,6 +45,7 @@ export function parseRoute(path: string, search: string): Route {
     return { name: 'login', error: q.get('error'), next: safeNext(q.get('next')) };
   }
   if (path === '/join') return { name: 'join' };
+  if (path === '/signup') return { name: 'signup' };
   const m = /^\/p\/([^/]+)\/?$/.exec(path);
   if (m) return { name: 'page', pageId: decodeURIComponent(m[1]!) };
   return { name: 'home' };

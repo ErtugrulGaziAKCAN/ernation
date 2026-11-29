@@ -2,7 +2,8 @@ import { deriveClientKey } from '@ernation/shared';
 import { useState, type FormEvent } from 'react';
 import { api, type User } from '../api';
 import { messages, useT } from '../i18n';
-import { AuthCard, nextPaint } from './AuthCard';
+import { navigate } from '../router';
+import { AuthCard, GoogleMark, LegalLinks, nextPaint } from './AuthCard';
 
 // Sign in with email + password. The password never leaves the browser: it is
 // stretched with PBKDF2 (600k rounds, the user's salt from /auth/salt) and only
@@ -76,7 +77,20 @@ export function LoginPage({ error, next, onSignedIn }: { error: string | null; n
           {busy ? m.login.busy : m.login.submit}
         </button>
       </form>
-      <p className="auth-note">{m.login.inviteOnly}</p>
+      <p className="auth-note">
+        {m.login.noAccount}{' '}
+        <a
+          className="auth-link"
+          href="/signup"
+          onClick={(e) => {
+            e.preventDefault();
+            navigate('/signup');
+          }}
+        >
+          {m.login.createAccount}
+        </a>
+      </p>
+      <LegalLinks />
     </AuthCard>
   );
 }
@@ -86,13 +100,4 @@ function googleMessage(code: string | null): string | null {
   if (!code) return null;
   const texts: Record<string, string> = messages().googleErrors;
   return Object.hasOwn(texts, code) ? texts[code]! : messages().googleErrors['google-hata'];
-}
-
-/** A neutral "G" mark (not Google's logo file). */
-function GoogleMark() {
-  return (
-    <span className="g-mark" aria-hidden>
-      G
-    </span>
-  );
 }

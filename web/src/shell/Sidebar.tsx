@@ -37,6 +37,7 @@ export function Sidebar(props: { user: User; model: Model; activePageId: string 
   const isGuest = user.role === 'guest';
   const recents = visibleRecents(useRecents(user.id), (id) => model.byId.has(id));
   const workspace = useTree().tree?.workspace;
+  const pending = workspace?.pending_signups ?? 0;
 
   const privateDragOver = (e: DragEvent<HTMLDivElement>) => {
     if (!acceptsDrag(e) || isGuest) return;
@@ -137,7 +138,13 @@ export function Sidebar(props: { user: User; model: Model; activePageId: string 
         )}
 
         <div className="sidebar-bottom">
-          <NavRow icon={<Settings size={18} />} label={m.sidebar.settings} onClick={() => openSettings('account')} />
+          <NavRow
+            icon={<Settings size={18} />}
+            label={m.sidebar.settings}
+            badge={pending}
+            title={pending ? m.settings.pendingRequests(pending) : undefined}
+            onClick={() => openSettings('account')}
+          />
           <NavRow icon={<Trash2 size={18} />} label={m.sidebar.trash} onClick={(el) => togglePanel('trash', el)} />
         </div>
       </div>
@@ -150,8 +157,8 @@ export function Sidebar(props: { user: User; model: Model; activePageId: string 
   );
 }
 
-function NavRow(props: { icon: ReactNode; label: string; onClick?: (el: HTMLElement) => void; active?: boolean; disabled?: boolean; title?: string; muted?: boolean }) {
-  const { icon, label, onClick, active, disabled, title, muted } = props;
+function NavRow(props: { icon: ReactNode; label: string; onClick?: (el: HTMLElement) => void; active?: boolean; disabled?: boolean; title?: string; muted?: boolean; badge?: number }) {
+  const { icon, label, onClick, active, disabled, title, muted, badge } = props;
   return (
     <button
       type="button"
@@ -165,6 +172,11 @@ function NavRow(props: { icon: ReactNode; label: string; onClick?: (el: HTMLElem
         <span className="row-icon-glyph">{icon}</span>
       </span>
       <span className="row-title">{label}</span>
+      {!!badge && (
+        <span className="nav-badge" aria-hidden data-testid="nav-badge">
+          {badge}
+        </span>
+      )}
     </button>
   );
 }

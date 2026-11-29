@@ -25,3 +25,18 @@ export function SettingRow({ label, hint, children, htmlFor }: { label: string; 
     </div>
   );
 }
+
+/** Notion's toggle: a checkbox styled as a switch (role=switch). */
+export function Switch({ id, checked, onChange }: { id: string; checked: boolean; onChange: (on: boolean) => void }) {
+  return (
+    <input
+      id={id}
+      type="checkbox"
+      role="switch"
+      className="settings-switch"
+      checked={checked}
+      aria-checked={checked}
+      onChange={(e) => onChange(e.target.checked)}
+    />
+  );
+}

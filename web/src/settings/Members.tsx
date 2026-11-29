@@ -1,6 +1,6 @@
 import { Check, ChevronDown, FileText, KeyRound, MoreHorizontal, Power, PowerOff, Search, X } from 'lucide-react';
 import { useCallback, useEffect, useId, useMemo, useState, type FormEvent, type KeyboardEvent } from 'react';
-import { api, type ManagedPerson, type PendingInvite, type Role, type User } from '../api';
+import { api, type ManagedPerson, type PendingInvite, type Role, type Signup, type User } from '../api';
 import { formatDate, useT } from '../i18n';
 import { navigate, pagePath } from '../router';
 import { reloadMe } from '../me';
@@ -10,6 +10,7 @@ import { Modal } from '../ui/Modal';
 import { MenuItem, Popover } from '../ui/Popover';
 import { toast } from '../ui/toast';
 import { CopyField } from './CopyField';
+import { SignupRequests } from './SignupRequests';
 import { closeSettings } from './settings-ui';
 import { canToggleDisabled, filterPeople, isPeopleAdmin, roleChoices, splitPeople } from './settings-model';
 import { SettingsHeading } from './SettingsParts';
@@ -21,16 +22,17 @@ import { SettingsHeading } from './SettingsParts';
 // link; the owner also makes password-reset links. Others see the lists
 // read-only (no disabled accounts, no invites).
 
-type Tab = 'members' | 'guests' | 'invites';
+type Tab = 'members' | 'guests' | 'invites' | 'requests';
 const date = (ms: number) => formatDate(ms, { dateStyle: 'medium' });
 
 export function Members({ me }: { me: User }) {
   const m = useT();
   const admin = isPeopleAdmin(me.role);
-  const tabs: Tab[] = admin ? ['members', 'guests', 'invites'] : ['members', 'guests'];
+  const tabs: Tab[] = admin ? ['members', 'guests', 'invites', 'requests'] : ['members', 'guests'];
   const [tab, setTab] = useState<Tab>('members');
   const [people, setPeople] = useState<ManagedPerson[] | null>(null);
   const [invites, setInvites] = useState<PendingInvite[]>([]);
+  const [signups, setSignups] = useState<Signup[]>([]);
   const [error, setError] = useState<string | null>(null);
   const [query, setQuery] = useState('');
   const [dialog, setDialog] = useState<{ kind: 'invite' } | { kind: 'link'; title: string; text: string; url: string } | null>(null);
@@ -39,9 +41,10 @@ export function Members({ me }: { me: User }) {
   const load = useCallback(async () => {
     try {
       if (admin) {
-        const [p, i] = await Promise.all([api.managedUsers(), api.invites()]);
+        const [p, i, r] = await Promise.all([api.managedUsers(), api.invites(), api.signups()]);
         setPeople(p);
         setInvites(i);
+        setSignups(r);
       } else {
         setPeople((await api.users()).map((p) => ({ ...p, disabled: false, pages: [] })));
       }
@@ -72,7 +75,7 @@ export function Members({ me }: { me: User }) {
   };
 
   const { members, guests } = useMemo(() => splitPeople(filterPeople(people ?? [], query)), [people, query]);
-  const counts: Record<Tab, number> = { members: members.length, guests: guests.length, invites: invites.length };
+  const counts: Record<Tab, number> = { members: members.length, guests: guests.length, invites: invites.length, requests: signups.length };
   const onTabKey = (e: KeyboardEvent<HTMLDivElement>) => {
     const i = tabs.indexOf(tab);
     const next = e.key === 'ArrowRight' ? tabs[(i + 1) % tabs.length] : e.key === 'ArrowLeft' ? tabs[(i + tabs.length - 1) % tabs.length] : null;
@@ -129,6 +132,7 @@ export function Members({ me }: { me: User }) {
           <PeopleTable rows={guests} me={me} empty={m.settings.noGuests} change={change} guests onResetLink={(p, url) => setDialog({ kind: 'link', title: m.settings.resetLink, text: m.settings.resetReady(p.name), url })} />
         )}
         {admin && tab === 'invites' && <InviteTable rows={invites} meRole={me.role} change={change} />}
+        {admin && tab === 'requests' && <SignupRequests rows={signups} meRole={me.role} change={change} />}
       </div>
       {dialog?.kind === 'invite' && (
         <InviteDialog
@@ -148,7 +152,7 @@ export function Members({ me }: { me: User }) {
   );
 }
 
-type Change = (run: () => Promise<unknown>, done?: string, ownRole?: boolean) => Promise<void>;
+export type Change = (run: () => Promise<unknown>, done?: string, ownRole?: boolean) => Promise<void>;
 
 function PeopleTable(props: { rows: ManagedPerson[]; me: User; empty: string; change: Change; guests?: boolean; onResetLink: (p: ManagedPerson, url: string) => void }) {
   const m = useT();

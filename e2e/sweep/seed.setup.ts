@@ -65,6 +65,13 @@ test('seed the sweep workspace', async ({ browser }) => {
   // A pending workspace invite for Bekleyen davetler; an access token for Bağlantılar.
   await apiIn(owner, 'POST', '/auth/invite', { email: 'bekleyen@ernation.test', role: 'member' });
   await apiIn(owner, 'POST', '/api/tokens', { label: 'Sweep ajanı' });
+  // A sign-up request waiting for approval (Katılma istekleri); the key and salt are random, nobody signs in as them.
+  const strangerCtx = await browser.newContext({ locale: 'tr-TR' });
+  const signup = await strangerCtx.request.post('/auth/signup', {
+    data: { email: 'istek@ernation.test', name: 'İstek Kişi', key: b64url(crypto.getRandomValues(new Uint8Array(32))), salt: b64url(crypto.getRandomValues(new Uint8Array(16))) },
+  });
+  expect(signup.status()).toBe(200);
+  await strangerCtx.close();
 
   // An AI app connected through the consent page (as in mcp.spec.ts), for Bağlı uygulamalar.
   const reg = await owner.request.post('/register', {

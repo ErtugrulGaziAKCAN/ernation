@@ -5,7 +5,7 @@ import { updateMe } from '../me';
 import { setTheme, useThemeChoice, type ThemeChoice } from '../theme';
 import { toast } from '../ui/toast';
 import { browserTimeZone, timeZoneLabel, timeZoneOptions } from './settings-model';
-import { SettingRow, SettingsHeading } from './SettingsParts';
+import { SettingRow, SettingsHeading, Switch } from './SettingsParts';
 
 // Tercihler: theme (light / dark / system), language (Turkish / English),
 // week starts on Monday, time zone (automatic = the browser's, or a chosen
@@ -112,20 +112,5 @@ export function Preferences({ user }: { user: User }) {
         </select>
       </SettingRow>
     </div>
-  );
-}
-
-/** Notion's toggle: a checkbox styled as a switch (role=switch). */
-function Switch({ id, checked, onChange }: { id: string; checked: boolean; onChange: (on: boolean) => void }) {
-  return (
-    <input
-      id={id}
-      type="checkbox"
-      role="switch"
-      className="settings-switch"
-      checked={checked}
-      aria-checked={checked}
-      onChange={(e) => onChange(e.target.checked)}
-    />
   );
 }

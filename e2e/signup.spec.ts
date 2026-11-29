@@ -1,0 +1,136 @@
+import { expect, test, type Browser, type BrowserContext, type Page } from '@playwright/test';
+import { createWatch, signInViaUi } from './helpers';
+
+// Task 4 of plan 2: self sign-up end to end. A stranger creates an account and
+// waits for approval, the owner approves or rejects it under Ayarlar › Kişiler ›
+// Katılma istekleri, closing sign-up shows the closed message, and the privacy and
+// terms pages load without a session. Runs after mcp.spec.ts. settings.spec.ts left the
+// first owner a member and made İkinci Üye (from share.spec.ts) the owner: this spec signs in as that owner.
+const OWNER = { email: 'uye2@ernation.test', name: 'İkinci Üye', password: 'e2e-sifre-uye-2' };
+
+// Deliberate answers: strangers ask /auth/me signed out; a closed sign-up answers 403.
+const { watch, errors, unexpected } = createWatch([/^stranger 401 GET \/auth\/me$/, /^stranger 403 POST \/auth\/signup$/, /^owner 401 GET \/auth\/me$/, /^public 404 GET \/favicon\.ico$/]);
+
+test.describe.configure({ mode: 'serial' });
+
+const PASSWORD = 'e2e-sifre-yabanci-1';
+const person = (n: number) => ({ name: `Yabancı Kişi ${n}`, email: `yabanci${n}@ernation.test`, password: PASSWORD });
+
+let ownerCtx: BrowserContext;
+let owner: Page;
+
+async function stranger(browser: Browser, who: { name: string; email: string; password: string }) {
+  const ctx = await browser.newContext({ locale: 'tr-TR', viewport: { width: 1280, height: 800 } });
+  const page = await ctx.newPage();
+  watch(page, 'stranger');
+  await page.goto('/login');
+  await page.getByRole('link', { name: 'Hesap oluştur' }).click();
+  await expect(page).toHaveURL(/\/signup$/);
+  await fillSignup(page, who);
+  return { ctx, page };
+}
+
+async function fillSignup(page: Page, who: { name: string; email: string; password: string }) {
+  await page.getByLabel('Adınız').fill(who.name);
+  await page.getByLabel('E-posta').fill(who.email);
+  await page.getByLabel('Şifre', { exact: true }).fill(who.password);
+  await page.getByRole('button', { name: 'Hesap oluştur' }).click();
+}
+
+async function requests(page: Page) {
+  await page.getByTestId('sidebar').getByRole('button', { name: 'Ayarlar', exact: true }).click();
+  const win = page.getByRole('dialog', { name: 'Ayarlar' });
+  await win.getByRole('tab', { name: 'Kişiler', exact: true }).click();
+  await win.getByRole('tab', { name: /^Katılma istekleri/ }).click();
+  return win;
+}
+
+test.beforeAll(async ({ browser }) => {
+  ownerCtx = await browser.newContext({ locale: 'tr-TR', viewport: { width: 1280, height: 800 } });
+  owner = await ownerCtx.newPage();
+  watch(owner, 'owner');
+  await signInViaUi(owner, OWNER);
+});
+test.afterAll(async () => {
+  await ownerCtx.close();
+});
+
+test("a stranger signs up, sees the waiting screen, owner approves, stranger's page reload shows the app", async ({ browser }) => {
+  const who = person(1);
+  const { ctx, page } = await stranger(browser, who);
+  await expect(page.getByRole('heading', { name: 'Onay bekleniyor' })).toBeVisible({ timeout: 20_000 });
+  await expect(page.getByTestId('sidebar')).toHaveCount(0);
+
+  // The owner's sidebar learns of the request (a badge on Ayarlar) on its next tree poll.
+  const win = await requests(owner);
+  const row = win.locator('[data-testid="signup-row"]', { hasText: who.email });
+  await expect(row).toBeVisible();
+  await expect(row).toContainText('E-posta doğrulanmadı');
+  await row.getByRole('button', { name: 'Onayla' }).click();
+  await expect(row).toHaveCount(0);
+
+  await page.reload();
+  await expect(page.getByTestId('sidebar')).toBeVisible({ timeout: 15_000 });
+  await ctx.close();
+  await owner.keyboard.press('Escape');
+});
+
+test('owner rejects and the stranger is sent to login', async ({ browser }) => {
+  const who = person(2);
+  const { ctx, page } = await stranger(browser, who);
+  await expect(page.getByRole('heading', { name: 'Onay bekleniyor' })).toBeVisible({ timeout: 20_000 });
+
+  const win = await requests(owner);
+  const row = win.locator('[data-testid="signup-row"]', { hasText: who.email });
+  await row.getByRole('button', { name: 'Reddet' }).click();
+  await owner.getByRole('dialog', { name: 'İstek reddedilsin mi?' }).getByRole('button', { name: 'Reddet' }).click();
+  await expect(row).toHaveCount(0);
+  await expect(win.getByText('Bekleyen istek yok.')).toBeVisible();
+
+  await page.getByRole('button', { name: 'Yeniden dene' }).click();
+  await expect(page).toHaveURL(/\/login/);
+  await ctx.close();
+  await owner.keyboard.press('Escape');
+});
+
+test('closed sign-up shows the closed message', async ({ browser }) => {
+  await owner.keyboard.press('Escape');
+  await owner.getByTestId('sidebar').getByRole('button', { name: 'Ayarlar', exact: true }).click();
+  const win = owner.getByRole('dialog', { name: 'Ayarlar' });
+  await win.getByRole('tab', { name: 'Genel', exact: true }).click();
+  const toggle = win.getByRole('switch', { name: 'Herkes katılma isteği gönderebilir' });
+  await expect(toggle).toBeChecked();
+  await toggle.click();
+  await expect(toggle).not.toBeChecked();
+  await expect(win.getByText('Yalnız davetle katılınır.')).toBeVisible();
+
+  const { ctx, page } = await stranger(browser, person(3));
+  await expect(page.getByRole('alert')).toContainText('yalnız davetle katılım kabul ediyor');
+  await ctx.close();
+
+  await toggle.click();
+  await expect(toggle).toBeChecked();
+});
+
+test('/gizlilik and /kosullar load without a session and contain both languages', async ({ browser }) => {
+  const ctx = await browser.newContext({ locale: 'tr-TR' });
+  const page = await ctx.newPage();
+  watch(page, 'public');
+  for (const [path, tr, en] of [
+    ['/gizlilik', 'Gizlilik', 'Privacy'],
+    ['/kosullar', 'Koşullar', 'Terms'],
+  ] as const) {
+    const res = await page.goto(path);
+    expect(res?.status()).toBe(200);
+    await expect(page.locator('#root')).toHaveCount(0);
+    await expect(page.getByRole('heading', { level: 1, name: new RegExp(tr) })).toBeVisible();
+    await expect(page.getByRole('heading', { level: 1, name: new RegExp(en) })).toBeVisible();
+    await expect(page.locator('a[href="https://github.com/ErtugrulGaziAKCAN/ernation/issues"]').first()).toBeVisible();
+  }
+  await ctx.close();
+});
+
+test('no unexpected errors', () => {
+  expect(errors).toEqual([]);
+  expect(unexpected()).toEqual([]);
+});

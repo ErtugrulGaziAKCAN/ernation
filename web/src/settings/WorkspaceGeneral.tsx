@@ -1,9 +1,9 @@
-import { useState, type FormEvent } from 'react';
+import { useId, useState, type FormEvent } from 'react';
 import { api } from '../api';
 import { useT } from '../i18n';
 import { refreshTree, useTree } from '../shell/tree-store';
 import { toast } from '../ui/toast';
-import { SettingsHeading } from './SettingsParts';
+import { SettingRow, SettingsHeading, Switch } from './SettingsParts';
 import { workspaceLabel } from './settings-model';
 
 // Çalışma alanı > Genel (the owner only, R20): the workspace's name and icon
@@ -15,6 +15,18 @@ export function WorkspaceGeneral() {
   const [name, setName] = useState(ws.name ?? '');
   const [icon, setIcon] = useState(ws.icon ?? '');
   const [busy, setBusy] = useState(false);
+  const signupId = useId();
+  const signupOpen = ws.signup_open !== false;
+
+  // Applies at once (no Save): closing it only affects new requests.
+  const setSignupOpen = async (on: boolean) => {
+    try {
+      await api.patchWorkspace({ signup_open: on });
+      await refreshTree();
+    } catch (err) {
+      toast((err as Error).message);
+    }
+  };
 
   const save = async (e: FormEvent) => {
     e.preventDefault();
@@ -53,6 +65,9 @@ export function WorkspaceGeneral() {
           {m.settings.save}
         </button>
       </div>
+      <SettingRow label={m.settings.signupOpen} hint={signupOpen ? m.settings.signupOpenHint : m.settings.signupClosedHint} htmlFor={signupId}>
+        <Switch id={signupId} checked={signupOpen} onChange={(on) => void setSignupOpen(on)} />
+      </SettingRow>
     </form>
   );
 }

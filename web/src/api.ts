@@ -1,3 +1,4 @@
+import { deriveClientKey, newSalt } from '@ernation/shared';
 import { messages, serverError } from './i18n';
 
 // The web app's only door to the Worker: /auth/* and /api/*. Every error the
@@ -8,7 +9,7 @@ import { messages, serverError } from './i18n';
 export type Role = 'owner' | 'membership_admin' | 'member' | 'guest';
 export type Prefs = { theme?: 'light' | 'dark' | 'system'; week_start?: 'monday' | 'sunday'; time_zone?: string; lang?: 'tr' | 'en' };
 /** The signed-in user; avatar, prefs and has_password come from GET /auth/me (sign-in answers leave them out). */
-export type User = { id: string; email: string; name: string; role: Role; avatar?: string | null; prefs?: Prefs; has_password?: boolean; has_google?: boolean };
+export type User = { id: string; email: string; name: string; role: Role; avatar?: string | null; prefs?: Prefs; has_password?: boolean; has_google?: boolean; status?: 'active' | 'pending' };
 export type Level = 'none' | 'view' | 'comment' | 'edit_content' | 'edit' | 'full';
 
 export type Teamspace = { id: string; name: string; icon: string | null; access: 'open' | 'closed' | 'private'; role: string | null };
@@ -26,6 +27,8 @@ export type TreePage = {
 };
 /** GET /api/tree, with the change log's epoch and seq it was read at (R15). */
 export type Workspace = { name: string | null; icon: string | null; signup_open?: boolean; pending_signups?: number | null };
+/** GET /api/signups rows: people waiting for approval. */
+export type Signup = { id: string; email: string; name: string; via: 'password' | 'google'; created_at: number };
 export type Tree = {
   teamspaces: Teamspace[]; pages: TreePage[]; favorites: string[]; shared: string[]; epoch: string; seq: number; role?: Role; workspace?: Workspace;
 };
@@ -130,6 +133,15 @@ export const api = {
   login: (email: string, key: string) => request<{ user: User }>('POST', '/auth/login', { email, key }).then((r) => r.user),
   join: (token: string, name: string, key: string, salt: string) =>
     request<{ user: User }>('POST', '/auth/join', { token, name, key, salt }).then((r) => r.user),
+  /** Self sign-up: 'active' when a live invite for the address was applied, else 'pending'. The session cookie is set either way. */
+  signup: async (email: string, name: string, password: string) => {
+    const salt = newSalt();
+    const key = await deriveClientKey(password, salt);
+    return request<{ status: 'active' | 'pending' }>('POST', '/auth/signup', { email, name, key, salt }).then((r) => r.status);
+  },
+  signups: () => request<{ signups: Signup[] }>('GET', '/api/signups').then((r) => r.signups),
+  approveSignup: (id: string, role: Role) => request<{ user: { id: string; role: Role } }>('POST', `/api/signups/${id}/approve`, { role }),
+  rejectSignup: (id: string) => request<{ ok: true }>('POST', `/api/signups/${id}/reject`, {}),
   logout: () => request<{ ok: true }>('POST', '/auth/logout', {}),
   googleStart: (next: string) => `/auth/google/start?next=${encodeURIComponent(next)}`,
 
@@ -161,7 +173,7 @@ export const api = {
   revokeInvite: (id: string) => request<{ ok: true }>('DELETE', `/api/invites/${id}`),
   logoutAll: () => request<{ ok: true }>('POST', '/auth/logout-all', {}),
   removePassword: (currentKey: string) => request<{ ok: true }>('POST', '/auth/password/remove', { current_key: currentKey }),
-  patchWorkspace: (fields: Partial<Workspace>) => request<{ workspace: Workspace }>('PATCH', '/api/workspace', fields).then((r) => r.workspace),
+  patchWorkspace: (fields: Partial<Pick<Workspace, 'name' | 'icon' | 'signup_open'>>) => request<{ workspace: Workspace }>('PATCH', '/api/workspace', fields).then((r) => r.workspace),
   changePassword: (body: { current_key?: string; key: string; salt: string }) => request<{ ok: true }>('POST', '/auth/password', body),
   tokens: () => request<AccessToken[]>('GET', '/api/tokens'),
   createToken: (label: string) => request<{ token: string; id: string }>('POST', '/api/tokens', { label }),
