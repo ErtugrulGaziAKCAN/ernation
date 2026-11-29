@@ -1,0 +1,109 @@
+import { api, type After, type ParentRef } from '../api';
+import { tr } from '../i18n/tr';
+import { toast } from '../ui/toast';
+import { tabsStore } from './tabs-store';
+import { patchLocalPage, refreshTree, setLocalFavorite } from './tree-store';
+import { expandRow } from './sidebar-prefs';
+
+// Page actions shared by the sidebar, the top bar and the page header. Each
+// one calls the API, shows the server's Turkish error on failure and refetches
+// the tree on success.
+
+const fail = (e: unknown) => toast((e as Error).message || tr.unexpected);
+
+/** Show a page: in a new tab (⌘-click, middle click) or in the active tab. */
+export function openPage(pageId: string, opts: { newTab?: boolean; title?: string; icon?: string | null } = {}) {
+  tabsStore().open(pageId, opts);
+}
+
+/** A new page under `parent`; it opens in the active tab with its title focused. */
+export async function createPage(parent: ParentRef, opts: { after?: After; expandKey?: string } = {}) {
+  try {
+    const page = await api.createPage(parent, { after: opts.after });
+    if (opts.expandKey) expandRow(opts.expandKey);
+    await refreshTree();
+    focusTitleOf = page.id;
+    openPage(page.id, { title: '' });
+    return page;
+  } catch (e) {
+    fail(e);
+    return null;
+  }
+}
+
+/** The page whose title should take focus when it opens (just created). */
+export let focusTitleOf: string | null = null;
+export const consumeFocusTitle = (id: string) => {
+  if (focusTitleOf !== id) return false;
+  focusTitleOf = null;
+  return true;
+};
+
+export async function renamePage(id: string, title: string) {
+  patchLocalPage(id, { title });
+  try {
+    await api.patchPage(id, { title });
+  } catch (e) {
+    fail(e);
+  }
+  await refreshTree();
+}
+
+export async function setIcon(id: string, icon: string | null) {
+  patchLocalPage(id, { icon });
+  try {
+    await api.patchPage(id, { icon });
+  } catch (e) {
+    fail(e);
+  }
+  await refreshTree();
+}
+
+export async function movePage(id: string, parent: ParentRef, after?: After) {
+  try {
+    await api.movePage(id, parent, after);
+  } catch (e) {
+    fail(e);
+  }
+  await refreshTree();
+}
+
+export async function trashPage(id: string) {
+  try {
+    await api.trashPage(id);
+    toast(tr.rowMenu.trashed, { label: tr.rowMenu.undo, run: () => void restorePage(id) });
+  } catch (e) {
+    fail(e);
+  }
+  await refreshTree();
+}
+
+export async function restorePage(id: string) {
+  try {
+    await api.restorePage(id);
+    toast(tr.trash.restored);
+  } catch (e) {
+    fail(e);
+  }
+  await refreshTree();
+}
+
+export async function setFavorite(id: string, on: boolean, after?: After) {
+  setLocalFavorite(id, on);
+  try {
+    if (on) await api.favorite(id, after);
+    else await api.unfavorite(id);
+  } catch (e) {
+    fail(e);
+  }
+  await refreshTree();
+}
+
+export async function copyLink(id: string) {
+  try {
+    await navigator.clipboard.writeText(`${location.origin}/p/${id}`);
+    toast(tr.rowMenu.linkCopied);
+  } catch {
+    toast(tr.rowMenu.copyFailed);
+  }
+}

@@ -1,0 +1,38 @@
+// Starts the Worker for the e2e tests: a fresh local D1 (migrations applied),
+// a fake BOOTSTRAP_SECRET in a git-ignored .dev.vars under e2e/.state, then
+// `wrangler dev` (which builds web/dist first through the wrangler build command).
+import { spawn, spawnSync } from 'node:child_process';
+import { randomBytes } from 'node:crypto';
+import { mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const root = join(dirname(fileURLToPath(import.meta.url)), '..');
+const state = join(root, 'e2e', '.state');
+const persist = join(state, 'wrangler');
+const vars = join(state, '.dev.vars');
+const config = join(root, 'worker', 'wrangler.jsonc');
+const port = process.env.E2E_PORT ?? '8799';
+const wrangler = join(root, 'node_modules', '.bin', 'wrangler');
+
+rmSync(state, { recursive: true, force: true });
+mkdirSync(state, { recursive: true });
+// A throwaway value for this run only; never committed (e2e/.state and .dev.vars are git-ignored).
+writeFileSync(vars, `BOOTSTRAP_SECRET=e2e-${randomBytes(18).toString('base64url')}\n`);
+
+const migrate = spawnSync(wrangler, ['d1', 'migrations', 'apply', 'DB', '--local', '--persist-to', persist, '--config', config], {
+  cwd: root,
+  stdio: 'inherit',
+  env: { ...process.env, CI: '1' },
+});
+if (migrate.status !== 0) process.exit(migrate.status ?? 1);
+
+const dev = spawn(
+  wrangler,
+  ['dev', '--config', config, '--port', port, '--persist-to', persist, '--env-file', vars, '--show-interactive-dev-session=false'],
+  { cwd: root, stdio: 'inherit', env: { ...process.env, CI: '1' } },
+);
+const stop = () => dev.kill('SIGTERM');
+process.on('SIGTERM', stop);
+process.on('SIGINT', stop);
+dev.on('exit', (code) => process.exit(code ?? 0));

@@ -1,0 +1,42 @@
+import { Plus } from 'lucide-react';
+import type { DragEvent, ReactNode } from 'react';
+import { tr } from '../i18n/tr';
+import { collapsedSections, toggleSection } from './sidebar-prefs';
+
+// A sidebar section (Favoriler, Teamspace'ler, Paylaşılanlar, Özel): a small
+// grey header that collapses the section when clicked, with a hover "+".
+
+export function SidebarSection(props: {
+  id: string;
+  label: string;
+  onAdd?: () => void;
+  /** Dropping a page on the header (e.g. into Private). */
+  onDragOver?: (e: DragEvent<HTMLDivElement>) => void;
+  onDrop?: (e: DragEvent<HTMLDivElement>) => void;
+  dropping?: boolean;
+  children: ReactNode;
+}) {
+  const { id, label, onAdd, onDragOver, onDrop, dropping, children } = props;
+  const collapsed = !!collapsedSections.use()[id];
+  return (
+    <section className="sidebar-section" data-testid={`section-${id}`} aria-label={label}>
+      <div className={`section-header${dropping ? ' drop-inside' : ''}`} onDragOver={onDragOver} onDrop={onDrop}>
+        <button type="button" className="section-title" aria-expanded={!collapsed} onClick={() => toggleSection(id)}>
+          {label}
+        </button>
+        {onAdd && (
+          <span className="row-actions">
+            <button type="button" className="row-button" aria-label={tr.sidebar.addPage} onClick={onAdd}>
+              <Plus size={16} />
+            </button>
+          </span>
+        )}
+      </div>
+      {!collapsed && (
+        <div className="section-body" role="tree" aria-label={label}>
+          {children}
+        </div>
+      )}
+    </section>
+  );
+}

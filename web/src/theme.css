@@ -1,0 +1,184 @@
+/*
+ * ErNation theme: every visual value in one place, as CSS variables.
+ * Source: docs/superpowers/specs/2026-11-29-ernation-notion-parity.md §3
+ * ("Görsel tasarım değerleri"), measured on a real Notion workspace.
+ * Light is the default; dark applies with :root[data-theme='dark'], which
+ * web/src/theme.ts sets from the choice (light, dark or system).
+ */
+
+:root {
+  color-scheme: light;
+
+  /* 3.1 Type */
+  --font-sans: ui-sans-serif, -apple-system, system-ui, 'Segoe UI Variable Display', 'Segoe UI', Helvetica, 'Apple Color Emoji', Arial,
+    sans-serif, 'Segoe UI Emoji', 'Segoe UI Symbol';
+  --font-mono: SFMono-Regular, Menlo, Consolas, 'PT Mono', 'Liberation Mono', Courier, monospace;
+  --body-size: 16px;
+  --body-line: 24px;
+  --body-weight: 400;
+  --title-size: 40px;
+  --title-line: 48px;
+  --title-weight: 700;
+  --title-padding-x: 8px;
+  --h2-size: 24px;
+  --h2-line: 31.2px;
+  --h3-size: 20px;
+  --h3-line: 26px;
+  --sidebar-text-size: 14px;
+  --sidebar-text-weight: 500;
+  --sidebar-section-size: 12px;
+  --sidebar-section-weight: 500;
+  --topbar-text-size: 14px;
+  --ui-small: 12px;
+  --tab-text-size: 13px; /* tahmin */
+  --menu-text-size: 14px;
+
+  /* 3.3 Layout */
+  --sidebar-width: 270px;
+  --sidebar-min-width: 200px;
+  --sidebar-max-width: 480px;
+  --sidebar-row: 30px;
+  --sidebar-row-margin: 8px;
+  --sidebar-row-radius: 6px;
+  --sidebar-icon: 20px;
+  --sidebar-row-padding: 8px;
+  --sidebar-indent: 12px; /* per nesting level (tahmin) */
+  --topbar-height: 44px;
+  --tabs-height: 36px;
+  --tab-max-width: 240px;
+  --share-height: 28px;
+  --share-padding-x: 8px;
+  --content-width: 720px;
+  --full-width-padding: 96px;
+  --content-top: 8px;
+  --page-controls-row: 40px;
+  --page-icon-emoji: 78px;
+  --cover-height: 30vh;
+  --no-cover-top: 80px;
+
+  /* Radii and shadows (parity 2.22) */
+  --radius-control: 6px;
+  --radius-block: 8px;
+  --radius-tag: 4px;
+  --shadow-menu: 0 0 0 1px rgba(15, 15, 15, 0.05), 0 3px 6px rgba(15, 15, 15, 0.1), 0 9px 24px rgba(15, 15, 15, 0.2);
+  --transition-fast: 80ms ease-in;
+
+  /* 3.2 Neutrals (light) */
+  --bg: #ffffff;
+  --sidebar-bg: #f9f8f7;
+  --bg-hover: #f0efed;
+  --text: #2c2c2b;
+  --text-secondary: #7d7a75;
+  --text-tertiary: #a19e99;
+  --border: #e6e5e3;
+  --divider: #f0efed;
+  --icon-secondary: #8e8b86;
+  --accent: #2783de;
+  --accent-text: #ffffff;
+  --sidebar-text: #5f5e59;
+  --sidebar-section: #a19e99;
+  --sidebar-edge: inset -1px 0 0 #f0efed;
+  --table-line: rgba(42, 28, 0, 0.07);
+  --drop-line: #2783de;
+  --drop-inside: rgba(39, 131, 222, 0.14);
+  --tab-strip-bg: #f9f8f7;
+  --tab-active-bg: #ffffff;
+  --menu-bg: #ffffff;
+  --input-bg: #ffffff;
+  --button-hover: rgba(42, 28, 0, 0.06);
+  --toast-bg: #2c2c2b;
+  --toast-text: #ffffff;
+  --danger: #cf5148;
+  --code-bg: rgba(33, 27, 23, 0.05);
+
+  /* 3.2 Colour families: text, background, tertiary background (light) */
+  --gray-text: #7d7a75;
+  --gray-bg: #f0efed;
+  --gray-bg3: #e6e5e3;
+  --brown-text: #9f765a;
+  --brown-bg: #f5ede9;
+  --brown-bg3: #ebdfd7;
+  --orange-text: #d27b2d;
+  --orange-bg: #fbebde;
+  --orange-bg3: #f3ddcb;
+  --yellow-text: #cb9434;
+  --yellow-bg: #f9f3dc;
+  --yellow-bg3: #f2e3b7;
+  --green-text: #50946e;
+  --green-bg: #e8f1ec;
+  --green-bg3: #d7e6dd;
+  --blue-text: #387dc9;
+  --blue-bg: #e5f2fc;
+  --blue-bg3: #cee3f7;
+  --purple-text: #9a6bb4;
+  --purple-bg: #f3ebf9;
+  --purple-bg3: #e8dbf2;
+  --pink-text: #c14c8a;
+  --pink-bg: #fae9f1;
+  --pink-bg3: #f4d8e4;
+  --red-text: #cf5148;
+  --red-bg: #fce9e7;
+  --red-bg3: #f7d9d5;
+  --teal-text: #2c8b9e;
+  --teal-bg: #e0f3f7;
+  --teal-bg3: #cae9f0;
+}
+
+:root[data-theme='dark'] {
+  color-scheme: dark;
+
+  --bg: #191919;
+  --sidebar-bg: #202020;
+  --bg-hover: #383836;
+  --text: #f0efed;
+  --text-secondary: #ada9a3;
+  --text-tertiary: #7d7a75;
+  --border: #383836;
+  --divider: #2c2c2b;
+  --icon-secondary: #ada9a3;
+  --sidebar-text: #ada9a3;
+  --sidebar-section: #7d7a75;
+  --sidebar-edge: inset -1px 0 0 #2c2c2b;
+  --table-line: rgba(255, 255, 255, 0.094);
+  --drop-inside: rgba(39, 131, 222, 0.28);
+  --tab-strip-bg: #202020;
+  --tab-active-bg: #191919;
+  --menu-bg: #252525;
+  --input-bg: #202020;
+  --button-hover: rgba(255, 255, 255, 0.055);
+  --toast-bg: #383836;
+  --toast-text: #f0efed;
+  --code-bg: rgba(255, 255, 255, 0.055);
+  --shadow-menu: 0 0 0 1px rgba(255, 255, 255, 0.094), 0 3px 6px rgba(0, 0, 0, 0.3), 0 9px 24px rgba(0, 0, 0, 0.5);
+
+  --gray-text: #7d7a75;
+  --gray-bg: #383836;
+  --gray-bg3: #5f5e59;
+  --brown-text: #9f765a;
+  --brown-bg: #45362d;
+  --brown-bg3: #6d5340;
+  --orange-text: #d27b2d;
+  --orange-bg: #53361f;
+  --orange-bg3: #88522f;
+  --yellow-text: #cb9434;
+  --yellow-bg: #504425;
+  --yellow-bg3: #836426;
+  --green-text: #50946e;
+  --green-bg: #263d30;
+  --green-bg3: #37674c;
+  --blue-text: #387dc9;
+  --blue-bg: #233850;
+  --blue-bg3: #355f8b;
+  --purple-text: #9a6bb4;
+  --purple-bg: #3c2d47;
+  --purple-bg3: #674d7b;
+  --pink-text: #c14c8a;
+  --pink-bg: #4e2b3c;
+  --pink-bg3: #7b4760;
+  --red-text: #cf5148;
+  --red-bg: #502c29;
+  --red-bg3: #924943;
+  --teal-text: #2c8b9e;
+  --teal-bg: #143d45;
+  --teal-bg3: #226471;
+}

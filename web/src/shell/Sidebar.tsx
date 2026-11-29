@@ -1,0 +1,180 @@
+import { ChevronsLeft, ChevronDown, Home, Inbox, Search, Settings, SquarePen, Trash2 } from 'lucide-react';
+import { useRef, useState, type DragEvent, type ReactNode } from 'react';
+import type { User } from '../api';
+import { tr } from '../i18n/tr';
+import { navigate } from '../router';
+import { createPage, movePage } from './actions';
+import { InboxPanel } from './InboxPanel';
+import { acceptsDrag, PageTree, type TreeContext } from './PageTree';
+import { endDrag, getDragged, setHint, useDropHint } from './drag-state';
+import { clampWidth, SIDEBAR_DEFAULT, sidebarLayout } from './sidebar-prefs';
+import { SidebarSection } from './SidebarSection';
+import { TeamspaceTree } from './TeamspaceTree';
+import { TrashPanel } from './TrashPanel';
+import { childrenOf, privateKey, type Model } from './tree-model';
+import { WorkspaceMenu } from './WorkspaceMenu';
+
+// The Notion-style sidebar, in Notion's order: workspace menu, Ara, Ana sayfa,
+// Gelen Kutusu; sections Favoriler, Teamspace'ler, Paylaşılanlar, Özel; then
+// Ayarlar (opens with Task 13), Çöp kutusu. Şablonlar stays hidden until Plan 3.
+
+export function Sidebar(props: { user: User; model: Model; activePageId: string | null; floating?: boolean; onLeave?: () => void }) {
+  const { user, model, activePageId, floating, onLeave } = props;
+  const { width } = sidebarLayout.use();
+  const [panel, setPanel] = useState<{ kind: 'workspace' | 'trash' | 'inbox'; anchor: HTMLElement } | null>(null);
+  const ctx: Omit<TreeContext, 'section'> = { model, activePageId, meId: user.id };
+  const privateIds = childrenOf(model, privateKey(user.id)).map((p) => p.id);
+  const privateHint = useDropHint('private');
+  const isGuest = user.role === 'guest';
+
+  const privateDragOver = (e: DragEvent<HTMLDivElement>) => {
+    if (!acceptsDrag(e) || isGuest) return;
+    e.preventDefault();
+    setHint({ key: 'private', zone: 'inside' });
+  };
+  const privateDrop = (e: DragEvent<HTMLDivElement>) => {
+    if (!acceptsDrag(e) || isGuest) return;
+    e.preventDefault();
+    const dragged = getDragged()!;
+    endDrag();
+    void movePage(dragged, { kind: 'private', id: user.id });
+  };
+  const newPrivatePage = () => void createPage({ kind: 'private', id: user.id });
+
+  return (
+    <nav
+      className={`sidebar${floating ? ' floating' : ''}`}
+      data-testid="sidebar"
+      aria-label={tr.appName}
+      style={{ width }}
+      onMouseLeave={floating ? onLeave : undefined}
+    >
+      <div className="sidebar-top">
+        <div className="workspace-row">
+          <button
+            type="button"
+            className="workspace-button"
+            aria-label={tr.sidebar.workspaceMenu}
+            onClick={(e) => setPanel({ kind: 'workspace', anchor: e.currentTarget })}
+          >
+            <span className="workspace-avatar" aria-hidden>
+              {[...tr.appName][0]}
+            </span>
+            <span className="workspace-name">{tr.appName}</span>
+            <ChevronDown size={14} className="workspace-caret" />
+          </button>
+          {!floating && (
+            <button
+              type="button"
+              className="icon-button collapse-button"
+              aria-label={tr.sidebar.collapse}
+              title={`${tr.sidebar.collapse} (⌘\\)`}
+              onClick={() => sidebarLayout.set((l) => ({ ...l, collapsed: true }))}
+            >
+              <ChevronsLeft size={18} />
+            </button>
+          )}
+          {!isGuest && (
+            <button type="button" className="icon-button" aria-label={tr.sidebar.newPage} title={tr.sidebar.newPage} onClick={newPrivatePage}>
+              <SquarePen size={18} />
+            </button>
+          )}
+        </div>
+        <NavRow icon={<Search size={18} />} label={tr.sidebar.search} disabled title={tr.sidebar.searchSoon} />
+        <NavRow
+          icon={<Home size={18} />}
+          label={tr.sidebar.home}
+          active={activePageId === null}
+          onClick={() => navigate('/')}
+        />
+        <NavRow icon={<Inbox size={18} />} label={tr.sidebar.inbox} onClick={(el) => setPanel({ kind: 'inbox', anchor: el })} />
+      </div>
+
+      <div className="sidebar-scroll">
+        {model.favorites.length > 0 && (
+          <SidebarSection id="favorites" label={tr.sidebar.favorites}>
+            <PageTree ctx={{ ...ctx, section: 'favorites' }} ids={model.favorites} depth={0} favoritesRoot />
+          </SidebarSection>
+        )}
+        {model.teamspaces.length > 0 && (
+          <SidebarSection id="teamspaces" label={tr.sidebar.teamspaces}>
+            {model.teamspaces.map((ts) => (
+              <TeamspaceTree key={ts.id} ts={ts} ctx={ctx} />
+            ))}
+          </SidebarSection>
+        )}
+        {model.shared.length > 0 && (
+          <SidebarSection id="shared" label={tr.sidebar.shared}>
+            <PageTree ctx={{ ...ctx, section: 'shared' }} ids={model.shared} depth={0} />
+          </SidebarSection>
+        )}
+        {!isGuest && (
+          <SidebarSection id="private" label={tr.sidebar.private} onAdd={newPrivatePage} onDragOver={privateDragOver} onDrop={privateDrop} dropping={privateHint !== null}>
+            <PageTree ctx={{ ...ctx, section: 'private' }} ids={privateIds} depth={0} />
+          </SidebarSection>
+        )}
+
+        <div className="sidebar-bottom">
+          <NavRow icon={<Settings size={18} />} label={tr.sidebar.settings} disabled title={tr.sidebar.settingsSoon} />
+          <NavRow icon={<Trash2 size={18} />} label={tr.sidebar.trash} onClick={(el) => setPanel({ kind: 'trash', anchor: el })} />
+        </div>
+      </div>
+
+      {!floating && <ResizeHandle />}
+      {panel?.kind === 'workspace' && <WorkspaceMenu anchor={panel.anchor} user={user} onClose={() => setPanel(null)} />}
+      {panel?.kind === 'trash' && <TrashPanel anchor={panel.anchor} model={model} onClose={() => setPanel(null)} />}
+      {panel?.kind === 'inbox' && <InboxPanel anchor={panel.anchor} onClose={() => setPanel(null)} />}
+    </nav>
+  );
+}
+
+function NavRow(props: { icon: ReactNode; label: string; onClick?: (el: HTMLElement) => void; active?: boolean; disabled?: boolean; title?: string }) {
+  const { icon, label, onClick, active, disabled, title } = props;
+  return (
+    <button
+      type="button"
+      className={`row nav-row${active ? ' active' : ''}`}
+      disabled={disabled}
+      aria-disabled={disabled}
+      title={title}
+      onClick={(e) => onClick?.(e.currentTarget)}
+    >
+      <span className="row-icon">
+        <span className="row-icon-glyph">{icon}</span>
+      </span>
+      <span className="row-title">{label}</span>
+    </button>
+  );
+}
+
+/** Drag the right edge to change the width; double-click resets it. */
+function ResizeHandle() {
+  const start = useRef<{ x: number; w: number } | null>(null);
+  return (
+    <div
+      className="sidebar-resize"
+      data-testid="sidebar-resize"
+      role="separator"
+      aria-orientation="vertical"
+      aria-label={tr.sidebar.resize}
+      title={tr.sidebar.resize}
+      onPointerDown={(e) => {
+        e.preventDefault();
+        e.currentTarget.setPointerCapture(e.pointerId);
+        start.current = { x: e.clientX, w: sidebarLayout.get().width };
+        document.body.classList.add('resizing');
+      }}
+      onPointerMove={(e) => {
+        if (!start.current) return;
+        const w = clampWidth(start.current.w + e.clientX - start.current.x);
+        sidebarLayout.set((l) => ({ ...l, width: w }));
+      }}
+      onPointerUp={(e) => {
+        start.current = null;
+        e.currentTarget.releasePointerCapture(e.pointerId);
+        document.body.classList.remove('resizing');
+      }}
+      onDoubleClick={() => sidebarLayout.set((l) => ({ ...l, width: SIDEBAR_DEFAULT }))}
+    />
+  );
+}

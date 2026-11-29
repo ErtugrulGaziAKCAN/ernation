@@ -1,0 +1,60 @@
+import { ArrowUpRight, CornerUpRight, Link2, PenLine, Star, StarOff, Trash2 } from 'lucide-react';
+import { useState, type ReactNode } from 'react';
+import type { TreePage } from '../api';
+import { tr } from '../i18n/tr';
+import { MenuDivider, MenuItem, Popover, type Anchor } from '../ui/Popover';
+import { copyLink, openPage, setFavorite, trashPage } from './actions';
+import { MovePicker } from './MovePicker';
+import { RenamePopover } from './RenamePopover';
+import { canEdit, canManage, type Model } from './tree-model';
+
+// The "⋯" menu of a page (sidebar row and top bar): favorite, copy link,
+// rename, move, delete, open in a new tab.
+
+export function RowMenu(props: {
+  anchor: Anchor;
+  page: TreePage;
+  model: Model;
+  meId: string;
+  onClose: () => void;
+  placement?: 'bottom-start' | 'bottom-end';
+  /** Items only the top bar's page menu has (Tam genişlik). */
+  extra?: ReactNode;
+}) {
+  const { anchor, page, model, meId, onClose, placement, extra } = props;
+  const [mode, setMode] = useState<'menu' | 'rename' | 'move'>('menu');
+  const favorite = model.favorites.includes(page.id);
+  const run = (fn: () => void) => () => {
+    onClose();
+    fn();
+  };
+
+  if (mode === 'rename') return <RenamePopover anchor={anchor} page={page} onClose={onClose} />;
+  if (mode === 'move') return <MovePicker anchor={anchor} page={page} model={model} meId={meId} onClose={onClose} />;
+  return (
+    <Popover anchor={anchor} onClose={onClose} role="menu" label={page.title || tr.untitled} width={260} placement={placement}>
+      <MenuItem
+        icon={favorite ? <StarOff size={16} /> : <Star size={16} />}
+        label={favorite ? tr.rowMenu.unfavorite : tr.rowMenu.favorite}
+        onSelect={run(() => void setFavorite(page.id, !favorite))}
+      />
+      <MenuDivider />
+      <MenuItem icon={<Link2 size={16} />} label={tr.rowMenu.copyLink} onSelect={run(() => void copyLink(page.id))} />
+      <MenuItem icon={<PenLine size={16} />} label={tr.rowMenu.rename} disabled={!canEdit(page)} onSelect={() => setMode('rename')} />
+      <MenuItem icon={<CornerUpRight size={16} />} label={tr.rowMenu.moveTo} disabled={!canManage(page)} onSelect={() => setMode('move')} />
+      <MenuItem icon={<Trash2 size={16} />} label={tr.rowMenu.delete} disabled={!canManage(page)} onSelect={run(() => void trashPage(page.id))} />
+      {extra && (
+        <>
+          <MenuDivider />
+          {extra}
+        </>
+      )}
+      <MenuDivider />
+      <MenuItem
+        icon={<ArrowUpRight size={16} />}
+        label={tr.rowMenu.openInNewTab}
+        onSelect={run(() => openPage(page.id, { newTab: true, title: page.title, icon: page.icon }))}
+      />
+    </Popover>
+  );
+}

@@ -4,3 +4,6 @@ dist/
 .dev.vars
 *.log
 .DS_Store
+e2e/.state/
+e2e/.results/
+e2e/.report/

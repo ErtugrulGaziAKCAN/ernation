@@ -14,9 +14,11 @@
     "typecheck": "npm run typecheck --workspaces --if-present",
     "dev": "wrangler dev --config worker/wrangler.jsonc",
     "deploy": "wrangler deploy --config worker/wrangler.jsonc",
-    "build": "npm run build -w web"
+    "build": "npm run build -w web",
+    "e2e": "playwright test"
   },
   "devDependencies": {
+    "@playwright/test": "1.65.1",
     "typescript": "7.0.2",
     "wrangler": "4.162.0"
   }
