@@ -1,6 +1,6 @@
 import { betweenRandom, isPositionKey, MAX_POSITION_KEY, normalizeForSearch, type Level } from '@ernation/shared';
 import { cleanLabel, fail } from '../auth/http';
-import type { ErrorCode } from '../errors';
+import type { ErrorCode } from '@ernation/shared';
 import type { AuthUser } from '../auth/session';
 import {
   checkLevel, hasFullSql, pageAccess, rankOf, rankOnPageSql, teamspaceRankSql, UUID, type PageAccess,

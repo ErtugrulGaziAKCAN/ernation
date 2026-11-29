@@ -2,7 +2,7 @@ import { Hono, type Context } from 'hono';
 import { getCookie } from 'hono/cookie';
 import type { AppEnv } from '../env';
 import { decodeBase64url, fromBase64url, randomToken, sha256, textEqual, toBase64url } from './crypto';
-import type { GoogleRefusal } from '../errors';
+import type { GoogleRefusal } from '@ernation/shared';
 import { cleanName, errorBody, normalizeEmail, type Role } from './http';
 import { BOOTSTRAP, claimInviteForNewUser } from './invites';
 import { newSession, setSessionCookie } from './session';

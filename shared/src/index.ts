@@ -3,3 +3,4 @@ export { normalizeForSearch } from './search';
 export { deriveClientKey, newSalt, KDF_ITERATIONS, KDF_KEY_BYTES, SALT_BYTES } from './kdf';
 export { atLeast, effectiveLevel, isLevel, LEVELS, type Level } from './permissions';
 export { between, betweenRandom, isPositionKey, MAX_POSITION_KEY } from './position';
+export { ERRORS, errorMessage, fillParams, GOOGLE_REFUSALS, type ErrorCode, type ErrorParams, type GoogleRefusal } from './errors';

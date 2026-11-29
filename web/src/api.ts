@@ -73,8 +73,12 @@ export class ApiError extends Error {
   constructor(
     readonly status: number,
     message: string,
-    /** The server's error code (worker/src/errors.ts); null for network and non-JSON failures. */
+    /** The server's error code (shared/src/errors.ts); null for network and non-JSON failures. */
     readonly code: string | null = null,
+    /** The numbers or names the code's text is filled with. */
+    readonly params: Record<string, unknown> | null = null,
+    /** The server's own (Turkish) text, shown for a code this build does not know. */
+    readonly serverText: string | null = null,
   ) {
     super(message);
   }
@@ -106,8 +110,14 @@ async function request<T>(method: string, path: string, body?: unknown): Promise
   }
   if (!res.ok) {
     if (res.status === 401 && path.startsWith('/api/')) onUnauthorized();
-    const code = data && typeof data === 'object' && typeof (data as { code?: unknown }).code === 'string' ? (data as { code: string }).code : null;
-    throw new ApiError(res.status, serverError(data) ?? messages().unexpected, code);
+    const body = (data && typeof data === 'object' ? data : {}) as { error?: unknown; code?: unknown; params?: unknown };
+    throw new ApiError(
+      res.status,
+      serverError(data) ?? messages().unexpected,
+      typeof body.code === 'string' ? body.code : null,
+      body.params && typeof body.params === 'object' ? (body.params as Record<string, unknown>) : null,
+      typeof body.error === 'string' ? body.error : null,
+    );
   }
   return data as T;
 }

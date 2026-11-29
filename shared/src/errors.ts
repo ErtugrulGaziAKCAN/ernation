@@ -4,8 +4,9 @@
 // the code in the user's language (web/src/i18n) and falls back to `error`.
 // {name} in a message is filled from `params`.
 //
-// This file has no imports: the web app reads the table too (its Turkish copy
-// and the type that makes en.ts list every code).
+// It lives in shared so the Worker (fail / errorBody) and the web app (its
+// Turkish copy and the type that makes en.ts list every code) read the same
+// table; neither imports the other's sources.
 
 export const ERRORS = {
   // General

@@ -1,5 +1,5 @@
 import type { Level, Role } from '../api';
-import type { GoogleRefusal } from '../../../worker/src/errors';
+import type { GoogleRefusal } from '@ernation/shared';
 import type { Messages } from './tr';
 
 // Every user-facing string of the web app, in English. The shape is tr.ts's

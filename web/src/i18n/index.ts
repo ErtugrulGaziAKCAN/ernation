@@ -1,5 +1,5 @@
 import { useSyncExternalStore } from 'react';
-import { fillParams, type ErrorCode } from '../../../worker/src/errors';
+import { fillParams, type ErrorCode } from '@ernation/shared';
 import { en } from './en';
 import { tr, type Messages } from './tr';
 
@@ -108,4 +108,18 @@ export function serverError(data: unknown, m: Messages = messages()): string | n
     return fillParams(m.errors[code as ErrorCode], params && typeof params === 'object' ? (params as Record<string, unknown>) : undefined);
   }
   return typeof error === 'string' ? error : null;
+}
+
+/**
+ * The text of a caught error in the current language, read now: an ApiError
+ * by its code (so a text shown after a language change is in the new one),
+ * anything else by its message.
+ */
+export function errorText(e: unknown, m: Messages = messages()): string {
+  const err = (e ?? {}) as { code?: unknown; params?: unknown; serverText?: unknown; message?: unknown };
+  if (typeof err.code === 'string') {
+    const text = serverError({ code: err.code, params: err.params ?? undefined, error: err.serverText ?? err.message }, m);
+    if (text) return text;
+  }
+  return typeof err.message === 'string' && err.message ? err.message : m.unexpected;
 }

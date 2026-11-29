@@ -1,7 +1,7 @@
 import { expect, test, type Browser, type BrowserContext, type Page } from '@playwright/test';
 import { mkdirSync } from 'node:fs';
 import { join } from 'node:path';
-import { ERRORS } from '../worker/src/errors';
+import { ERRORS } from '../shared/src/errors';
 import { apiIn, createWatch, MEMBER, OWNER, section, SHOTS, sidebar, signInViaUi } from './helpers';
 
 // Task 15: the interface in English and Turkish. The owner (a Turkish
@@ -23,6 +23,7 @@ const { watch, errors, unexpected } = createWatch([
   /^owner 404 GET \/api\/pages\/[0-9a-f-]+(\/share)?$/,
   /^member 403 PATCH \/api\/pages\/[0-9a-f-]+$/,
   /^late 410 POST \/auth\/join$/,
+  /^member 400 PATCH \/api\/users\/[0-9a-f-]+$/,
 ]);
 
 test.describe.configure({ mode: 'serial' });
@@ -31,6 +32,7 @@ let contexts: BrowserContext[] = [];
 let owner: Page;
 let browserRef: Browser;
 let sharedId: string;
+let member: Page;
 
 async function open(browser: Browser, who: string, locale: string) {
   const ctx = await browser.newContext({ viewport: { width: 1280, height: 800 }, locale, colorScheme: 'light' });
@@ -126,7 +128,7 @@ test('the share menu is English; a missing page shows the English not-found view
 });
 
 test('an English browser with no saved choice gets English sign-in errors and an English 403 toast', async () => {
-  const member = await open(browserRef, 'member', 'en-US');
+  member = await open(browserRef, 'member', 'en-US');
   await member.goto('/login');
   expect(await lang(member)).toBe('en');
   await member.getByRole('button', { name: 'Continue', exact: true }).click();
@@ -166,6 +168,24 @@ test('an English browser with no saved choice gets English sign-in errors and an
   await expect(member.getByText('You don’t have permission to do this.')).toBeVisible();
   await noTurkishServerText(member);
   await member.unroute('**/api/changes**');
+});
+
+test('a refused language change rolls back to the browser language without a local copy; the error is in that language', async () => {
+  await member.route('**/api/users/**', (route) =>
+    route.request().method() === 'PATCH'
+      ? route.fulfill({ status: 400, json: { error: 'Geçersiz tercihler.', code: 'invalid_prefs' } })
+      : route.fallback(),
+  );
+  await sidebar(member).getByRole('button', { name: 'Settings', exact: true }).click();
+  await settingsDialog(member, 'Settings').getByRole('tab', { name: 'Preferences' }).click();
+  await settingsDialog(member, 'Settings').getByLabel('Language', { exact: true }).selectOption({ label: 'Türkçe' });
+  // Turkish for a moment, then back to English (the browser's) once the server refuses.
+  await expect(member.getByText('Invalid preferences.')).toBeVisible();
+  await expect(settingsDialog(member, 'Settings').getByLabel('Language', { exact: true })).toHaveValue('en');
+  expect(await lang(member)).toBe('en');
+  expect(await member.evaluate(() => localStorage.getItem('ern.lang'))).toBeNull();
+  await member.unroute('**/api/users/**');
+  await member.keyboard.press('Escape');
 });
 
 test('a used invite link answers in English on the join page', async () => {

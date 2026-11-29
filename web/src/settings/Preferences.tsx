@@ -1,6 +1,6 @@
 import { useId, useMemo, useRef } from 'react';
 import { api, type Prefs, type User } from '../api';
-import { LOCALES, messages, setLocale, useLocale, useT, type Locale } from '../i18n';
+import { errorText, LOCALES, messages, setLocale, useLocale, useT, type Locale } from '../i18n';
 import { updateMe } from '../me';
 import { setTheme, useThemeChoice, type ThemeChoice } from '../theme';
 import { toast } from '../ui/toast';
@@ -41,7 +41,8 @@ export function Preferences({ user }: { user: User }) {
     // What to put back for exactly these keys if the server refuses.
     const undo = Object.fromEntries(Object.keys(patch).map((k) => [k, before[k as keyof Prefs] ?? null])) as Partial<Record<keyof Prefs, string | null>>;
     const themeBefore = theme;
-    const localeBefore = locale;
+    // The saved language before this change; none saved means the browser's (no local copy).
+    const langBefore = before.lang ?? null;
     updateMe({ prefs: apply(before, patch) });
     try {
       await api.patchUser(user.id, { prefs: patch });
@@ -49,8 +50,8 @@ export function Preferences({ user }: { user: User }) {
     } catch (e) {
       updateMe({ prefs: apply(latest.current, undo) });
       if ('theme' in patch) setTheme(themeBefore);
-      if ('lang' in patch) setLocale(localeBefore);
-      toast((e as Error).message);
+      if ('lang' in patch) setLocale(langBefore);
+      toast(errorText(e)); // after the rollback: in the restored language
     }
   };
 

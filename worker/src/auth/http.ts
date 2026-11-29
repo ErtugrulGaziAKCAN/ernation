@@ -1,6 +1,6 @@
 import type { Context } from 'hono';
 import { HTTPException } from 'hono/http-exception';
-import { errorMessage, type ErrorCode, type ErrorParams } from '../errors';
+import { errorMessage, type ErrorCode, type ErrorParams } from '@ernation/shared';
 
 /** The JSON body of an error: the Turkish text, its code and the params the text was filled from. */
 export function errorBody(code: ErrorCode, params?: ErrorParams): { error: string; code: ErrorCode; params?: ErrorParams } {

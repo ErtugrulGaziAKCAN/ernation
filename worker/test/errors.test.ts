@@ -1,32 +1,11 @@
 import { beforeAll, describe, expect, it } from 'vitest';
-import { ERRORS, GOOGLE_REFUSALS, errorMessage, type ErrorCode } from '../src/errors';
+import { errorMessage, type ErrorCode } from '@ernation/shared';
 import { bootstrapOwner, send, type Who } from './helpers';
 
 // Task 15: every error answer carries a stable machine `code` next to the
 // Turkish `error` (kept for compatibility). The web app translates the code
-// into the chosen language; the table in src/errors.ts is the only source.
-
-describe('the error table', () => {
-  it('has snake_case codes with a non-empty Turkish message each', () => {
-    const codes = Object.keys(ERRORS);
-    expect(codes.length).toBeGreaterThan(50);
-    for (const code of codes) {
-      expect(code).toMatch(/^[a-z][a-z0-9]*(_[a-z0-9]+)*$/);
-      expect(ERRORS[code as ErrorCode].trim(), code).not.toBe('');
-    }
-    expect(new Set(Object.values(ERRORS)).size, 'two codes with the same text').toBe(codes.length);
-  });
-
-  it('fills {placeholders} from params', () => {
-    expect(errorMessage('title_too_long', { max: 2000 })).toBe('Başlık en fazla 2000 karakter olabilir.');
-    expect(errorMessage('page_not_found')).toBe('Sayfa bulunamadı.');
-  });
-
-  it('lists the Google sign-in refusals the login page translates', () => {
-    expect(GOOGLE_REFUSALS).toContain('davet-yok');
-    expect(GOOGLE_REFUSALS).toContain('google-hata');
-  });
-});
+// into the chosen language; the table in shared/src/errors.ts is the only
+// source (its own tests are in shared/test/errors.test.ts).
 
 describe('error answers', () => {
   let owner: Who;

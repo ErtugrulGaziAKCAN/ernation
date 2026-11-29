@@ -1,10 +1,10 @@
 import type { Level, Role } from '../api';
-import { ERRORS, type GoogleRefusal } from '../../../worker/src/errors';
+import { ERRORS, type GoogleRefusal } from '@ernation/shared';
 
 // Every user-facing string of the web app, in Turkish. This object is the
 // source of the message shape (`Messages`): en.ts has exactly the same keys.
 // Server errors come by code; their Turkish texts are the Worker's own table
-// (worker/src/errors.ts), so the two never drift apart.
+// (shared/src/errors.ts), so the two never drift apart.
 
 export const tr = {
   appName: 'ErNation',

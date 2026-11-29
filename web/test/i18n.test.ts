@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
-import { ERRORS, GOOGLE_REFUSALS, type ErrorCode } from '../../worker/src/errors';
-import { formatDate, resolveLocale, serverError } from '../src/i18n';
+import { ERRORS, GOOGLE_REFUSALS, type ErrorCode } from '@ernation/shared';
+import { ApiError } from '../src/api';
+import { errorText, formatDate, resolveLocale, serverError } from '../src/i18n';
 import { en } from '../src/i18n/en';
 import { tr } from '../src/i18n/tr';
 
@@ -27,7 +28,6 @@ function leaves(v: unknown, path = ''): [string, string][] {
 
 /** Source files as text (Vite reads them; no Node file APIs in the web tests). */
 const WEB_SOURCES = import.meta.glob<string>('../src/**/*.{ts,tsx}', { query: '?raw', import: 'default', eager: true });
-const WORKER_SOURCES = import.meta.glob<string>('../../worker/src/**/*.ts', { query: '?raw', import: 'default', eager: true });
 
 const placeholders = (s: string) => [...s.matchAll(/\{(\w+)\}/g)].map((m) => m[1]).sort();
 
@@ -66,15 +66,6 @@ describe('message files', () => {
     }
     expect(Object.keys(en.googleErrors).sort()).toEqual([...GOOGLE_REFUSALS].sort());
   });
-
-  it('every code in the table is one the Worker answers with', () => {
-    const source = Object.entries(WORKER_SOURCES)
-      .filter(([f]) => !f.endsWith('/errors.ts'))
-      .map(([, text]) => text)
-      .join('\n');
-    const unused = Object.keys(ERRORS).filter((code) => !source.includes(`'${code}'`));
-    expect(unused).toEqual([]);
-  });
 });
 
 describe('language choice', () => {
@@ -103,6 +94,17 @@ describe('server errors on screen', () => {
     const long = serverError({ error: 'Başlık en fazla 2000 karakter olabilir.', code: 'title_too_long', params: { max: 2000 } }, en);
     expect(long).toContain('2000');
     expect(long).not.toMatch(/[çğıöşü]/);
+  });
+
+  it('a caught ApiError is read in the language asked for, by its code', () => {
+    const e = new ApiError(403, 'Bu işlem için izniniz yok.', 'forbidden', null, 'Bu işlem için izniniz yok.');
+    expect(errorText(e, en)).toBe(en.errors.forbidden);
+    expect(errorText(e, tr)).toBe('Bu işlem için izniniz yok.');
+    const long = new ApiError(400, 'x', 'token_label_length', { max: 60 }, 'Anahtar adı 1 ile 60 karakter arasında olmalı.');
+    expect(errorText(long, en)).toBe('The token name must be 1 to 60 characters.');
+    expect(errorText(new ApiError(409, 'Yeni.', 'brand_new_code', null, 'Yeni.'), en)).toBe('Yeni.');
+    expect(errorText(new Error('plain'), en)).toBe('plain');
+    expect(errorText(null, en)).toBe(en.unexpected);
   });
 
   it('fall back to the server text for an unknown or missing code', () => {
