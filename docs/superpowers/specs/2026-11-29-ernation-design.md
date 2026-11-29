@@ -92,7 +92,7 @@ Her şey bir **sayfa**dır (Notion modeli). Veritabanı da bir sayfadır; satır
 İlkeler:
 - **Kimlikler UUID**dir; Notion'dan gelenler aynen korunur.
 - İlişki değişikliği her iki taraftaki `props`'u aynı işlemde günceller (Workspace DO).
-- Formül ve roll-up sonuçları yazma anında `computed`'a yazılır; bağımlı satırlar (ilişki üzerinden) yeniden hesaplanır. Hesap Durable Object'te yapılır (ücretsiz planda istek başına 30 sn işlemci payı ölçüldü, bkz. §17). Saate bağlı formüller (`now()`) istemcide okuma anında da hesaplanır.
+- Formül ve roll-up sonuçları yazma anında `computed`'a yazılır; bağımlı satırlar (ilişki üzerinden) yeniden hesaplanır. Hesap Durable Object'te yapılır (ücretsiz planda istek başına işlemci payı 22–32 sn arası ölçüldü (22 sn geçti, 32,5 sn aşıldı), bkz. §17). Saate bağlı formüller (`now()`) istemcide okuma anında da hesaplanır.
 - Silme önce çöp kutusuna (30 gün), sonra kalıcı.
 - Her D1 çağrısı Worker'a ~1 ms işlemci tutar (Atlas'ta ölçüldü): istekler batch ile tek çağrıda yapılır.
 
@@ -153,6 +153,7 @@ Notion **Formüller 2.0**'ın tamamı; formül metinleri Notion'dan aynen kopyal
   - Bilinen sınır: bağlı eşler varken, son düzenlemeden <2 sn sonra oda bellekten atılır ya da yeniden dağıtılırsa o düzenleme debounce'a (bellekte) bağlıdır; istemciler yeniden bağlanıp durumu geri gönderir, ama hiçbir istemci kalmadıysa kayıp olabilir.
 - DO Yjs güncellemelerini birleştirir; değişiklik varsa 30 sn'de bir ve son istemci çıkınca D1'e `content_md/content_text` ve kendi depolamasına Yjs durumu yazar.
 - Tablo satırı değişiklikleri `Workspace` DO üzerinden açık istemcilere yayınlanır; bağlantı koparsa istemci `/api/changes?since=N` ile açığı kapatır.
+- Kenar çubuğu ağacı (Plan 1, R23): istemci `/api/changes?since=N`'i pencere odaktayken 10 sn'de, görünür ama odak dışındayken 60 sn'de bir yoklar, gizliyken hiç yoklamaz; pencereye dönünce ve kendi yazmasından hemen sonra yeniler; hatada artan bekleme (en çok 2 dk). Boştaki yoklama yalnız `meta`'nın iki satırını okur (görünürlük sorgusu yalnız günlük `since`'in ötesine geçtiyse koşar). Plan 2'nin `Workspace` DO'su değişiklikleri WebSocket ile iter; yoklama o zaman yalnız yedek yol olur.
 - MCP ile yapılan içerik değişiklikleri açık bir oda varsa odaya Yjs güncellemesi olarak uygulanır, yoksa doğrudan kaydedilir.
 
 ## 10. Masaüstü uygulaması
@@ -173,14 +174,27 @@ Notion **Formüller 2.0**'ın tamamı; formül metinleri Notion'dan aynen kopyal
 
 ## 12. Kotalar (Cloudflare ücretsiz)
 
-| Kaynak | Sınır | Tahmin (10 kişi + 4 AI, 8 saat) |
+Ölçülen satır okumaları (`meta.rows_read`, `worker/test/quota.test.ts`: 1.000 sayfa, 500 tablo satırı, 3.000 günlük satırı; oturum denetimi dahil):
+
+| İstek | Önce | Şimdi (R23) |
 |---|---|---|
-| Worker + DO istekleri | 100.000/gün | ~25.000 (WebSocket mesajı 20:1 sayılır) |
-| D1 satır okuma | 5.000.000/gün | ~300.000 |
+| Boştaki `/api/changes` yoklaması | 2.890 | **5** (oturum 3 + `meta` 2) |
+| Yeni bir değişiklik bulan yoklama | 2.898 | 62 |
+| `/api/tree`, 1.000 sayfanın 10'unu gören üye | 10.973 | 67 |
+| `/api/tree`, 800 sayfa gören sahip | 19.155 | 1.973 (sayfa başına ~2,4) |
+
+Tahmin (10 kişi + 4 AI, 8 saat; kişi başına 4 sa odakta, 2 sa görünür-odak dışı, 2 sa gizli; 500 görünür sayfa; günde 300 ağacı değiştiren yazma, her biri yazanda ve ortalama 6 açık istemcide bir ağaç yenilemesi):
+
+| Kaynak | Sınır | Tahmin |
+|---|---|---|
+| Worker + DO istekleri | 100.000/gün | ~22.000: yoklama 15.600 (kişi başına 1.440 + 120), ağaç 2.100, yazma ve sayfa açma ~2.000, AI ~2.000; WebSocket mesajı 20:1 sayılır; sabit dosyalar (web uygulaması) ücretsiz ve sayılmaz |
+| D1 satır okuma | 5.000.000/gün | ~2.700.000: ağaç yenilemesi 2.100 × ~1.250 = 2,6 M (baskın), yoklama 15.600 × 5 = 78 b, değişiklik bulan yoklama 2.100 × 62 = 130 b |
 | D1 satır yazma | 100.000/gün | ~15.000 (canlı kayıt 30 sn'de bir, yalnız değişince) |
 | DO SQLite yazma | 100.000/gün | ~10.000 |
 | Depolama | D1 5 GB, DO 5 GB | < 1 GB |
 | Worker CPU | 10 ms/istek | batch'li D1, hazır JSON metni, istemcide KDF |
+
+Eski düzen (görünürken 2 sn'de bir yoklama, her yoklamada bütün izin tablosu ve sayfalar) günde ~144.000 istek ve yüz milyonlarca satır okuma demekti; iki sınırı da aşardı. Ağaç yenilemesi sayfa sayısıyla büyür: Notion taşımasından önce ağaç bölünür/sayfalanır (§17) ve Plan 2'nin `Workspace` DO'su değişiklikleri iterek yoklamayı yedek yola indirir; o zaman istemci yalnız değişen sayfaları alır.
 
 Aşımda o tür işlemler 03:00'e (TSİ) kadar hata verir; para kesilmez. Ayarlar'da kullanım göstergesi, %70'te uyarı.
 
@@ -214,5 +228,6 @@ Aşımda o tür işlemler 03:00'e (TSİ) kadar hata verir; para kesilmez. Ayarla
 
 - Durable Object işlemci payı (ölçüldü, 2026-11-29): ücretsiz planda SQLite destekli DO bir istekte 22 sn işlemciye kadar `ok` döndü, 32,5 sn'de `exceededCpu` ("Durable Object exceeded its CPU time limit and was reset."). 500 ms ve 5 sn üç kez `ok`. Karar: formül ve roll-up sonuçları sunucuda Durable Object'te hesaplanır; yedek plan (istemcide sayfa sayfa hesap) gerekmez. Ayrıntı: `spikes/do-cpu/README.md`.
 - BlockNote'un Notion'a "benzerliği" birebir değildir; Notion'un ölçüleri ve paletiyle kendi temamız yazılır, eksik bloklar (sütun dışında) özel blok olarak eklenir. Yazı, renk paleti ve kabuk ölçüleri gerçek bir Notion sayfasında ölçüldü (özellik listesi §3); görünüm ayrıntıları (tablo, pano, menüler) ilgili planda aynı yolla ölçülür.
+- Kenar çubuğu ağacı tek yanıt (`/api/tree`): görünen her sayfa her yenilemede yeniden okunur ve gönderilir. D1 tek bir değeri ~2 MB ile sınırlar (D1'in kurduğu JSON metni de tek değerdir), bu da birkaç bin sayfa demektir. Notion taşımasından (Plan 8) önce ağaç bölünür ya da sayfalanır (ör. teamspace başına, açılan dallar sonradan) ve istemci değişikliklerde yalnız değişen sayfaları alır. Tablo satırları (`kind = 'row'`) ağaçta değildir (Plan 1); satırların alt sayfaları için kural Plan 2'de konur. Plan 4'te sayfa içeriği kaydı ağacı değiştiren bir günlük satırı yazmaz (ağaç yenilemesini tetiklemez); yalnız başlık, simge, konum, izin gibi ağaçta görünen alanlar tetikler.
 - Notion'daki formül ifadeleri API ile okunamayabilir; taşımada elle aktarılır, sonuçlar karşılaştırma raporuyla doğrulanır.
 - İmzasız masaüstü uygulaması ilk açılışta işletim sistemi uyarısı verir.

@@ -27,6 +27,11 @@
 
 Her plan bir öncekinin bittiği yerden başlar; Plan 2–9 bu plan bittikten ve Aşama 0 sonuçları spec'e işlendikten sonra yazılır.
 
+Sonraki planlara notlar (Plan 1 son gözden geçirmesi, R23):
+- **Plan 2:** `Workspace` DO değişiklikleri açık istemcilere WebSocket ile iter; `/api/changes` yoklaması yedek yol olur ve istemci ağacın tamamını değil yalnız değişen sayfaları alır. Tablo satırları (`kind = 'row'`) kenar çubuğu ağacında değildir (veritabanı görünümlerinde yaşar); satırların alt sayfaları için kural burada konur.
+- **Plan 4:** sayfa içeriği kaydı (Yjs/D1 içerik yazması) ağacı değiştiren bir `changes` satırı yazmaz, yani açık istemcilerde ağacın tamamını yeniden çektirmez; yalnız ağaçta görünen alanlar (başlık, simge, konum, izin, çöp) yazar. Kapak `GET /api/pages/:id` ile döner; "Kapak ekle" o zaman açılır.
+- **Plan 8'den önce:** `/api/tree` bölünür ya da sayfalanır (D1 tek değer sınırı ~2 MB; bütün ağaç tek JSON metni); taşımadan önce gerçek sayfa sayısıyla `rows_read` ve yanıt boyu ölçülür.
+
 ## Global Constraints
 
 - Maliyet 0: hiçbir Cloudflare/Google/GitHub hizmetine kart girilmez; R2 ve Cloudflare Access kullanılmaz.
@@ -282,7 +287,7 @@ it('health answers ok with the version', async () => {
 - [ ] **Step 1: Failing unit tests** (`tabs-store.test.ts`): opening an already open page activates it; ⌘-click opens a second tab; closing the active tab activates its right neighbour, else the left; ⌘⇧T reopens the last closed tab; state survives reload; corrupt storage falls back to one empty tab.
 - [ ] **Step 2: Failing e2e** (`e2e/shell.spec.ts`, against `wrangler dev` with a bootstrapped owner):
   - owner signs in with a password; creates page `İş Ağacı 🧪` in the default teamspace, a child page, drags the child to the teamspace root; renames; trashes and restores the parent;
-  - owner creates a page under **Özel**; a second browser context (member) does not see it, and opening its `/p/<id>` shows "Sayfa bulunamadı" (Review Focus 1); the member sees the teamspace page within 3 s (polls `/api/changes` every 2 s while visible);
+  - owner creates a page under **Özel**; a second browser context (member) does not see it, and opening its `/p/<id>` shows "Sayfa bulunamadı" (Review Focus 1); the member sees the teamspace page within 3 s of coming back to their window (R23: `/api/changes` is polled every 10 s while focused, 60 s while visible without focus, never while hidden, and at once on focus/visibility and after own writes);
   - dragging a page from **Özel** into the teamspace makes it appear for the member;
   - favorites: star a page, it appears under **Favoriler** and survives reload;
   - opens two pages in tabs with ⌘T and middle-click; reload keeps both tabs;
@@ -323,14 +328,15 @@ it('health answers ok with the version', async () => {
 ### Task 14: Canlı yayın ve otomatik dağıtım
 
 **Files:**
-- Modify: `worker/wrangler.jsonc` (real `database_id`), `README.md` (kurulum)
-- Create: `docs/KURULUM.md` (Cloudflare, Google OAuth istemcisi, ilk sahip daveti)
+- Modify: `worker/wrangler.jsonc` (real `database_id`), `README.md` (kurulum bağlantısı), `docs/KURULUM.md` (ölçülen CPU tablosu)
+- Already written in the final-review fix round (R24): `docs/KURULUM.md` (Türkçe kurulum rehberi: Cloudflare, Google OAuth istemcisi ve izin ekranı, gizli değerler, ilk sahip daveti, Workers Builds, dal koruması, canlı duman testi), `scripts/smoke-prod.mjs` (canlı duman testi)
 
-**Interfaces:** Produces: canlı `https://ernation.chairman-atlas.workers.dev`, `main` push'unda otomatik dağıtım.
+**Interfaces:** Produces: canlı `https://ernation.chairman-atlas.workers.dev`, `main` push'unda göçleri uygulayıp otomatik dağıtım, CI'sı geçmeden `main`'e girilemeyen dal.
 
-- [ ] **Step 1:** `npx wrangler d1 create ernation`; put the id in `wrangler.jsonc`; `npx wrangler d1 migrations apply ernation --remote`.
-- [ ] **Step 2 (kullanıcı):** Google Cloud Console'da OAuth istemcisi (Web), yönlendirme adresi `https://ernation.chairman-atlas.workers.dev/auth/google/callback`; kullanıcı `npx wrangler secret put GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, `BOOTSTRAP_SECRET` komutlarını kendi terminalinde çalıştırır (değerler sohbete yazılmaz).
-- [ ] **Step 3:** `npx wrangler deploy`; bootstrap the owner invite with `curl -X POST …/auth/invite -H "X-Bootstrap: $BOOTSTRAP_SECRET"` run by the user; owner joins.
-- [ ] **Step 4:** Cloudflare › Workers & Pages › ernation › Settings › Builds: connect `ErtugrulGaziAKCAN/ernation`, branch `main`, root `/`, deploy `npx wrangler deploy --config worker/wrangler.jsonc`, preview builds off. Push a README change and confirm a new deployment appears (`npx wrangler deployments list`).
-- [ ] **Step 5: Measure:** `npx wrangler tail ernation --format json` while running the e2e suite against production with a throwaway member: every request `cpuTime ≤ 10` (login included); record max per route in `docs/KURULUM.md`.
-- [ ] **Step 6: Commit** `chore: production deploy, auto-deploy on main, setup guide`
+- [ ] **Step 1:** `npx wrangler d1 create ernation`; put the id in `worker/wrangler.jsonc` (the id is not a secret); `npx wrangler d1 migrations apply ernation --remote --config worker/wrangler.jsonc`.
+- [ ] **Step 2 (kullanıcı):** Google Cloud Console: OAuth izin ekranı (External, kapsamlar yalnız `openid`, `email`, `profile` — doğrulama gerektirmez) **yayınlanır** ("In production"); yayınlanmazsa her ekip üyesi "Test users" listesine eklenir, yoksa Google girişi reddeder. OAuth istemcisi (Web), yönlendirme adresi `https://ernation.chairman-atlas.workers.dev/auth/google/callback`. Kullanıcı `npx wrangler secret put GOOGLE_CLIENT_ID --config worker/wrangler.jsonc`, `GOOGLE_CLIENT_SECRET`, `BOOTSTRAP_SECRET` komutlarını kendi terminalinde çalıştırır (değerler sohbete ve repoya yazılmaz).
+- [ ] **Step 3:** `npx wrangler deploy --config worker/wrangler.jsonc`; the user bootstraps the owner invite with `curl -X POST …/auth/invite -H "content-type: application/json" -H "X-Bootstrap: $BOOTSTRAP_SECRET" -d '{"email":"…"}'` in their own terminal; owner joins; afterwards `npx wrangler secret delete BOOTSTRAP_SECRET --config worker/wrangler.jsonc` (it no longer works once a user exists).
+- [ ] **Step 4 (kullanıcı, panelde):** Cloudflare › Workers & Pages › ernation › Settings › Build: connect `ErtugrulGaziAKCAN/ernation`, production branch `main`, root directory `/`, build command empty (wrangler's `build.command` builds `web/`), **deploy command** `npx wrangler d1 migrations apply ernation --remote --config worker/wrangler.jsonc && npx wrangler deploy --config worker/wrangler.jsonc`, non-production branch builds off. The Builds API token needs **Account › D1 › Edit** besides Workers Scripts (edit the token Cloudflare created for Builds, or make a custom token and select it there); without it the migration step fails and nothing deploys. Push a README change and confirm a new deployment appears (`npx wrangler deployments list --config worker/wrangler.jsonc`) and the new migration list is empty (`npx wrangler d1 migrations list ernation --remote --config worker/wrangler.jsonc`).
+- [ ] **Step 5 (kullanıcı):** branch protection on `main` requiring the CI checks `test`, `e2e`, `secrets` (GitHub › Settings › Branches › Add rule, "Require status checks to pass", "Require branches to be up to date"; or `gh api -X PUT repos/ErtugrulGaziAKCAN/ernation/branches/main/protection --input -` with the JSON in `docs/KURULUM.md`). Merging `plan-01-foundation` into `main` happens through a pull request after this (R4).
+- [ ] **Step 6: Production smoke (not the e2e suite):** the owner makes a member invite for a throwaway address (Ayarlar › Kişiler › Davet et); the user runs `node scripts/smoke-prod.mjs --invite '<link>'` while `npx wrangler tail ernation --format json --config worker/wrangler.jsonc` runs in a second terminal. The script is read-mostly and reads no local secrets: health, signed-out 401s, JSON 404, the login page with its security headers, the expired-Google-flow redirect; then the throwaway member joins, signs out and in with its password, reads the tree and an idle `/api/changes`; the owner disables it in Ayarlar › Kişiler when the script asks, and the script checks its session and login now get 401. Every request `cpuTime ≤ 10` (login included); record max per route in `docs/KURULUM.md`. Queries that need SQLite ≥3.44 (aggregate `ORDER BY`, `FILTER`) are covered by the tree and changes calls.
+- [ ] **Step 7: Commit** `chore: production deploy, auto-deploy on main, setup guide`
