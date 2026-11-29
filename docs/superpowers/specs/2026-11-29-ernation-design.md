@@ -144,6 +144,7 @@ Notion **Formüller 2.0**'ın tamamı; formül metinleri Notion'dan aynen kopyal
 ## 9. Birlikte düzenleme ve canlı güncelleme
 
 - Sayfa açılınca istemci `PageRoom` DO'suna WebSocket ile bağlanır (`y-partyserver`); DO uyku modunu kullanır.
+- **Onaylı desen (deneme B, `spikes/yjs-room`):** `PageRoom extends YServer`, `static options = { hibernate: true }`, `static callbackOptions = { debounceWait: 2000, debounceMaxWait: 30000 }`; `onLoad` DO SQLite'taki tek satırlık Yjs durumunu `Y.applyUpdate(this.document, ...)` ile yükler, `onSave` `Y.encodeStateAsUpdate` ile aynı satırı günceller (kayıt başına 1 satır yazımı). Sürüm 2.2.0 yalnız debounce ile kaydeder; son istemci çıkınca kayıt için `onClose` ezilir. 120 sn uykudan ve yeniden dağıtımdan sonra 200 karakter aynen geldi; oda mesajı başına CPU ~0-3 ms.
 - DO Yjs güncellemelerini birleştirir; değişiklik varsa 30 sn'de bir ve son istemci çıkınca D1'e `content_md/content_text` ve kendi depolamasına Yjs durumu yazar.
 - Tablo satırı değişiklikleri `Workspace` DO üzerinden açık istemcilere yayınlanır; bağlantı koparsa istemci `/api/changes?since=N` ile açığı kapatır.
 - MCP ile yapılan içerik değişiklikleri açık bir oda varsa odaya Yjs güncellemesi olarak uygulanır, yoksa doğrudan kaydedilir.

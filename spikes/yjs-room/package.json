@@ -1,0 +1,13 @@
+{
+  "name": "ernation-spike-yjs",
+  "private": true,
+  "type": "module",
+  "version": "0.0.0",
+  "license": "GPL-3.0-or-later",
+  "dependencies": {
+    "y-partyserver": "2.2.0",
+    "partyserver": "0.5.10",
+    "yjs": "13.6.33",
+    "ws": "8.23.0"
+  }
+}
