@@ -40,6 +40,13 @@ export function cleanLabel(v: unknown, max: number): string | null {
   return n && Array.from(n).length <= max ? n : null;
 }
 
+/** Multi-line text: control characters other than line breaks and tabs dropped, trimmed; null when empty or longer than `max` code points. */
+export function cleanText(v: unknown, max: number): string | null {
+  if (typeof v !== 'string') return null;
+  const n = v.replace(/\r\n?/g, '\n').replace(/[\p{Cc}\p{Cf}]/gu, (ch) => (ch === '\u200D' || ch === '\n' || ch === '\t' ? ch : '')).trim();
+  return n && Array.from(n).length <= max ? n : null;
+}
+
 /** A small JSON object body: refused by declared size, then by real byte size. */
 export async function jsonBody(c: Context, maxBytes: number): Promise<Record<string, unknown>> {
   if (Number(c.req.header('content-length') ?? 0) > maxBytes) fail(413, 'İstek çok büyük.');

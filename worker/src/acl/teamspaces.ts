@@ -1,0 +1,231 @@
+import { isLevel, type Level } from '@ernation/shared';
+import { cleanLabel, cleanText, fail } from '../auth/http';
+import type { AuthUser } from '../auth/session';
+import { NO_PERMISSION, UUID } from './acl';
+
+// Teamspaces (spec §7): open (every member sees and joins), closed (listed,
+// joined by being added), private (invisible to non-members). Never deleted,
+// only archived; an archived teamspace's pages are invisible to everyone.
+// Guests never see, join or create teamspaces. The workspace owner manages
+// open and closed teamspaces but, like everyone else, sees a private one only
+// as a member.
+
+type Access = 'open' | 'closed' | 'private';
+const ACCESS: readonly Access[] = ['open', 'closed', 'private'];
+const MAX_NAME = 100;
+const MAX_ICON = 100;
+const MAX_DESCRIPTION = 2000;
+export const TEAMSPACE_NOT_FOUND = 'Teamspace bulunamadı.';
+
+type TeamspaceRow = {
+  id: string; name: string; icon: string | null; description: string | null; access: Access;
+  is_default: number; created_at: number; archived_at: number | null; role: 'owner' | 'member' | null;
+};
+
+const COLUMNS = 't.id, t.name, t.icon, t.description, t.access, t.is_default, t.created_at, t.archived_at, m.role AS role';
+
+/**
+ * Join every live default teamspace as a member: for the batch that inserts
+ * user `userId` (a no-op unless that user exists and is not a guest).
+ */
+export function addToDefaultTeamspaces(db: D1Database, userId: string): D1PreparedStatement[] {
+  return [
+    db.prepare(
+      `INSERT OR IGNORE INTO teamspace_members (teamspace_id, user_id, role, position)
+       SELECT t.id, ?1, 'member', 0 FROM teamspaces t
+       WHERE t.is_default = 1 AND t.archived_at IS NULL
+         AND EXISTS (SELECT 1 FROM users WHERE id = ?1 AND role <> 'guest')`,
+    ).bind(userId),
+  ];
+}
+
+const grantStmt = (db: D1Database, id: string, principal: string, level: Level) =>
+  db.prepare(
+    `INSERT INTO acl_grants (acl_id, principal, level) VALUES (?1, ?2, ?3)
+     ON CONFLICT (acl_id, principal) DO UPDATE SET level = excluded.level`,
+  ).bind(`t:${id}`, principal, level);
+
+/** Teamspaces the caller can see: open and closed ones for non-guests, private ones only to their members. */
+export async function listTeamspaces(db: D1Database, me: AuthUser): Promise<TeamspaceRow[]> {
+  if (me.role === 'guest') return [];
+  const r = await db.prepare(
+    `SELECT ${COLUMNS} FROM teamspaces t LEFT JOIN teamspace_members m ON m.teamspace_id = t.id AND m.user_id = ?1
+     WHERE t.access <> 'private' OR m.user_id IS NOT NULL
+     ORDER BY t.is_default DESC, t.created_at, t.id`,
+  ).bind(me.id).all<TeamspaceRow>();
+  return r.results;
+}
+
+export async function createTeamspace(db: D1Database, me: AuthUser, b: Record<string, unknown>): Promise<TeamspaceRow> {
+  if (me.role === 'guest') fail(403, NO_PERMISSION);
+  const name = cleanLabel(b.name, MAX_NAME) ?? fail(400, `Teamspace adı 1 ile ${MAX_NAME} karakter arasında olmalı.`);
+  const icon = b.icon === undefined || b.icon === null ? null : cleanLabel(b.icon, MAX_ICON) ?? fail(400, 'Geçersiz simge.');
+  const access = ACCESS.includes(b.access as Access) ? (b.access as Access) : fail(400, 'Geçersiz erişim türü.');
+  const id = crypto.randomUUID();
+  const now = Date.now();
+  const [, , , , , row] = await db.batch<Record<string, unknown>>([
+    // The first teamspace is the default one; every new member joins it.
+    db.prepare(
+      `INSERT INTO teamspaces (id, name, icon, access, is_default, created_by, created_at)
+       VALUES (?1, ?2, ?3, ?4, NOT EXISTS (SELECT 1 FROM teamspaces), ?5, ?6)`,
+    ).bind(id, name, icon, access, me.id, now),
+    db.prepare(`INSERT INTO teamspace_members (teamspace_id, user_id, role, position) VALUES (?1, ?2, 'owner', 0)`).bind(id, me.id),
+    grantStmt(db, id, `to:${id}`, 'full'),
+    grantStmt(db, id, `tm:${id}`, 'full'),
+    grantStmt(db, id, 'w', access === 'open' ? 'view' : 'none'),
+    db.prepare(`SELECT ${COLUMNS} FROM teamspaces t LEFT JOIN teamspace_members m ON m.teamspace_id = t.id AND m.user_id = ?2 WHERE t.id = ?1`)
+      .bind(id, me.id),
+  ]);
+  return row!.results[0] as TeamspaceRow;
+}
+
+type Loaded = { ts: TeamspaceRow; canManage: boolean; ownerCount: number; extra: D1Result[] };
+
+/**
+ * The teamspace as the caller sees it, with `extra` statements in the same
+ * batch. 404 when it does not exist or the caller cannot see it (a guest, or a
+ * non-member of a private one, the workspace owner included).
+ */
+async function load(db: D1Database, me: AuthUser, id: string, extra: D1PreparedStatement[] = []): Promise<Loaded> {
+  if (!UUID.test(id) || me.role === 'guest') fail(404, TEAMSPACE_NOT_FOUND);
+  const [tsRes, countRes, ...rest] = await db.batch<Record<string, unknown>>([
+    db.prepare(`SELECT ${COLUMNS} FROM teamspaces t LEFT JOIN teamspace_members m ON m.teamspace_id = t.id AND m.user_id = ?2 WHERE t.id = ?1`)
+      .bind(id, me.id),
+    db.prepare(`SELECT COUNT(*) AS n FROM teamspace_members WHERE teamspace_id = ? AND role = 'owner'`).bind(id),
+    ...extra,
+  ]);
+  const ts = tsRes?.results[0] as TeamspaceRow | undefined;
+  if (!ts || (ts.access === 'private' && ts.role === null)) fail(404, TEAMSPACE_NOT_FOUND);
+  return { ts, canManage: ts.role === 'owner' || me.role === 'owner', ownerCount: Number(countRes?.results[0]?.n ?? 0), extra: rest };
+}
+
+const ARCHIVED = 'Teamspace arşivde; önce geri yükleyin.';
+
+function requireManage(l: Loaded, live = true) {
+  if (!l.canManage) fail(403, NO_PERMISSION);
+  if (live && l.ts.archived_at !== null) fail(409, ARCHIVED);
+}
+
+/**
+ * PATCH: name, icon, description, access and the default levels of owners,
+ * members and everyone. Only an open teamspace gives everyone access (at
+ * least view); closing one takes everyone down to `none` on its pages,
+ * including pages with their own permissions.
+ */
+export async function patchTeamspace(db: D1Database, me: AuthUser, id: string, b: Record<string, unknown>) {
+  const l = await load(db, me, id);
+  requireManage(l);
+  const sets: string[] = [];
+  const binds: unknown[] = [];
+  const set = (col: string, v: unknown) => {
+    binds.push(v);
+    sets.push(`${col} = ?${binds.length + 1}`);
+  };
+  if (b.name !== undefined) set('name', cleanLabel(b.name, MAX_NAME) ?? fail(400, `Teamspace adı 1 ile ${MAX_NAME} karakter arasında olmalı.`));
+  if (b.icon !== undefined) set('icon', b.icon === null ? null : cleanLabel(b.icon, MAX_ICON) ?? fail(400, 'Geçersiz simge.'));
+  if (b.description !== undefined) {
+    const empty = b.description === null || (typeof b.description === 'string' && !b.description.trim());
+    set('description', empty ? null : cleanText(b.description, MAX_DESCRIPTION) ?? fail(400, `Açıklama en fazla ${MAX_DESCRIPTION} karakter olabilir.`));
+  }
+  let access = l.ts.access;
+  if (b.access !== undefined) {
+    access = ACCESS.includes(b.access as Access) ? (b.access as Access) : fail(400, 'Geçersiz erişim türü.');
+    set('access', access);
+  }
+  const levels: Partial<Record<'owners' | 'members' | 'everyone', Level>> = {};
+  if (b.levels !== undefined) {
+    if (!b.levels || typeof b.levels !== 'object' || Array.isArray(b.levels)) fail(400, 'Geçersiz izin seviyesi.');
+    for (const [k, v] of Object.entries(b.levels as Record<string, unknown>)) {
+      if ((k !== 'owners' && k !== 'members' && k !== 'everyone') || !isLevel(v)) fail(400, 'Geçersiz izin seviyesi.');
+      levels[k] = v;
+    }
+  }
+  const accessChanged = access !== l.ts.access;
+  let everyone = levels.everyone;
+  if (everyone === undefined && accessChanged) everyone = access === 'open' ? 'view' : 'none';
+  if (everyone !== undefined) {
+    if (access !== 'open' && everyone !== 'none') fail(400, 'Kapalı ve özel teamspace’lerde herkesin erişimi olamaz.');
+    if (access === 'open' && everyone === 'none') fail(400, 'Açık teamspace’i çalışma alanındaki herkes en az görüntüleyebilir.');
+  }
+
+  const stmts: D1PreparedStatement[] = [];
+  if (sets.length) stmts.push(db.prepare(`UPDATE teamspaces SET ${sets.join(', ')} WHERE id = ?1`).bind(id, ...binds));
+  if (levels.owners) stmts.push(grantStmt(db, id, `to:${id}`, levels.owners));
+  if (levels.members) stmts.push(grantStmt(db, id, `tm:${id}`, levels.members));
+  if (everyone !== undefined) stmts.push(grantStmt(db, id, 'w', everyone));
+  if (accessChanged && access !== 'open') {
+    // No "everyone" access survives on pages of a closed or private teamspace.
+    stmts.push(
+      db.prepare(
+        `UPDATE acl_grants SET level = 'none' WHERE principal = 'w' AND level <> 'none'
+           AND acl_id IN (SELECT 'c:' || id FROM pages WHERE space_kind = 'teamspace' AND space_id = ?1 AND perm_custom = 1)`,
+      ).bind(id),
+    );
+  }
+  if (stmts.length) await db.batch(stmts);
+  return { ok: true };
+}
+
+/** Join an open teamspace (closed: 403; private non-member and guests: 404). */
+export async function joinTeamspace(db: D1Database, me: AuthUser, id: string) {
+  const { ts } = await load(db, me, id);
+  if (ts.archived_at !== null) fail(409, ARCHIVED);
+  if (ts.role !== null) return { ok: true };
+  if (ts.access !== 'open') fail(403, NO_PERMISSION);
+  await db.prepare(
+    `INSERT OR IGNORE INTO teamspace_members (teamspace_id, user_id, role, position)
+     SELECT ?1, ?2, 'member', 0 FROM teamspaces WHERE id = ?1 AND access = 'open' AND archived_at IS NULL`,
+  ).bind(id, me.id).run();
+  return { ok: true };
+}
+
+const LAST_OWNER = 'Teamspace’in en az bir sahibi olmalı.';
+/** Other owners than ?2 exist in teamspace ?1. */
+const OTHER_OWNER = `EXISTS (SELECT 1 FROM teamspace_members WHERE teamspace_id = ?1 AND role = 'owner' AND user_id <> ?2)`;
+
+/** Add a member or change their role (teamspace owner or workspace owner). Guests cannot be members. */
+export async function putMember(db: D1Database, me: AuthUser, id: string, b: Record<string, unknown>) {
+  const userId = typeof b.user_id === 'string' && UUID.test(b.user_id) ? b.user_id : fail(400, 'Geçersiz kişi.');
+  const role = b.role === 'owner' || b.role === 'member' ? b.role : fail(400, 'Geçersiz rol.');
+  const l = await load(db, me, id, [
+    db.prepare('SELECT role, disabled_at FROM users WHERE id = ?').bind(userId),
+    db.prepare('SELECT role FROM teamspace_members WHERE teamspace_id = ? AND user_id = ?').bind(id, userId),
+  ]);
+  requireManage(l);
+  const target = l.extra[0]?.results[0] as { role: string; disabled_at: number | null } | undefined;
+  if (!target || target.disabled_at !== null) fail(400, 'Geçersiz kişi.');
+  if (target.role === 'guest') fail(400, 'Misafirler teamspace’e eklenemez.');
+  const r = await db.prepare(
+    `INSERT INTO teamspace_members (teamspace_id, user_id, role, position) VALUES (?1, ?2, ?3, 0)
+     ON CONFLICT (teamspace_id, user_id) DO UPDATE SET role = excluded.role
+     WHERE excluded.role = 'owner' OR teamspace_members.role <> 'owner' OR ${OTHER_OWNER}`,
+  ).bind(id, userId, role).run();
+  if (r.meta.changes !== 1) fail(409, LAST_OWNER);
+  return { ok: true };
+}
+
+/** Remove a member: teamspace owner or workspace owner, or the member themselves (leaving). Never the last owner. */
+export async function deleteMember(db: D1Database, me: AuthUser, id: string, userId: string) {
+  if (!UUID.test(userId)) fail(404, 'Bu kişi teamspace üyesi değil.');
+  const l = await load(db, me, id, [db.prepare('SELECT role FROM teamspace_members WHERE teamspace_id = ? AND user_id = ?').bind(id, userId)]);
+  if (userId !== me.id) requireManage(l, false);
+  const member = l.extra[0]?.results[0] as { role: string } | undefined;
+  if (!member) fail(404, 'Bu kişi teamspace üyesi değil.');
+  const r = await db.prepare(
+    `DELETE FROM teamspace_members WHERE teamspace_id = ?1 AND user_id = ?2 AND (role <> 'owner' OR ${OTHER_OWNER})`,
+  ).bind(id, userId).run();
+  if (r.meta.changes !== 1) fail(409, LAST_OWNER);
+  return { ok: true };
+}
+
+/** Archive or restore (teamspace owner or workspace owner); repeating it changes nothing. */
+export async function setArchived(db: D1Database, me: AuthUser, id: string, archived: boolean) {
+  const l = await load(db, me, id);
+  requireManage(l, false);
+  await db.prepare(
+    archived
+      ? 'UPDATE teamspaces SET archived_at = ?2 WHERE id = ?1 AND archived_at IS NULL'
+      : 'UPDATE teamspaces SET archived_at = NULL WHERE id = ?1',
+  ).bind(id, ...(archived ? [Date.now()] : [])).run();
+  return { ok: true };
+}

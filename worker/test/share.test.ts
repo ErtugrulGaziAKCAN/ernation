@@ -1,0 +1,224 @@
+import { env } from 'cloudflare:test';
+import { beforeAll, describe, expect, it } from 'vitest';
+import { levelOn } from '../src/acl/acl';
+import {
+  aclOf, bootstrapOwner, createTeamspace, FORBIDDEN, grantsOf, insertPage, joinWith, mintToken, newUser, NOT_FOUND, send, share, type Who,
+} from './helpers';
+
+let owner: Who;
+let alice: Who;
+let bob: Who;
+let carol: Who;
+let ts = '';
+
+const put = (who: Who, page: string, principal: string, level: string) => send('PUT', `/api/pages/${page}/share`, who, { principal, level });
+const del = (who: Who, page: string, principal: string) => send('DELETE', `/api/pages/${page}/share/${encodeURIComponent(principal)}`, who);
+const reset = (who: Who, page: string) => send('POST', `/api/pages/${page}/share/reset`, who, {});
+
+beforeAll(async () => {
+  owner = await bootstrapOwner('owner@share.test');
+  alice = await newUser(owner, 'alice@share.test', 'member');
+  bob = await newUser(owner, 'bob@share.test', 'member');
+  carol = await newUser(owner, 'carol@share.test', 'member');
+  ts = await createTeamspace(alice, 'Ürün', 'closed');
+});
+
+describe('sharing', () => {
+  it('sharing a page with a person copies inherited grants and adds theirs', async () => {
+    const page = await insertPage({ title: 'Yol haritası', createdBy: alice.id, teamspace: ts });
+    expect(await share(bob, page)).toEqual({ status: 404, body: NOT_FOUND });
+    const before = await share(alice, page);
+    expect(before.body).toEqual({
+      custom: false,
+      inherited_from: { kind: 'teamspace', id: ts, name: 'Ürün' },
+      grants: [
+        { principal: `tm:${ts}`, level: 'full', name: 'Ürün' },
+        { principal: `to:${ts}`, level: 'full', name: 'Ürün' },
+        { principal: 'w', level: 'none', name: null },
+      ],
+    });
+
+    expect((await put(alice, page, `u:${bob.id}`, 'edit')).status).toBe(200);
+    expect(await aclOf(page)).toEqual({ acl_id: `c:${page}`, perm_custom: 1 });
+    expect(await grantsOf(`c:${page}`)).toEqual([
+      { principal: `tm:${ts}`, level: 'full' },
+      { principal: `to:${ts}`, level: 'full' },
+      { principal: `u:${bob.id}`, level: 'edit' },
+      { principal: 'w', level: 'none' },
+    ]);
+    // The teamspace ACL itself is untouched.
+    expect((await grantsOf(`t:${ts}`)).map((g) => g.principal)).not.toContain(`u:${bob.id}`);
+    expect(await levelOn(env.DB, bob, page)).toBe('edit');
+    expect(await levelOn(env.DB, alice, page)).toBe('full');
+    const after = await share(alice, page);
+    expect(after.body).toMatchObject({ custom: true, inherited_from: null });
+    expect(after.body.grants).toContainEqual({ principal: `u:${bob.id}`, level: 'edit', name: 'Kişi bob@share.test' });
+    // An email that has an account is the same as its user.
+    expect((await put(alice, page, 'Carol@Share.test', 'comment')).status).toBe(200);
+    expect(await levelOn(env.DB, carol, page)).toBe('comment');
+    // Changing and removing a grant.
+    expect((await put(alice, page, `u:${bob.id}`, 'view')).status).toBe(200);
+    expect(await levelOn(env.DB, bob, page)).toBe('view');
+    expect((await del(alice, page, `u:${bob.id}`)).status).toBe(200);
+    expect(await levelOn(env.DB, bob, page)).toBe('none');
+    expect((await del(alice, page, `u:${bob.id}`)).status).toBe(404);
+    // Bad input.
+    expect((await put(alice, page, `u:${crypto.randomUUID()}`, 'view')).status).toBe(400);
+    expect((await put(alice, page, `tm:${crypto.randomUUID()}`, 'view')).status).toBe(400);
+    expect((await put(alice, page, `u:${bob.id}`, 'admin')).status).toBe(400);
+    expect((await put(alice, page, 'w', 'view')).status).toBe(400); // closed teamspace: not to everyone
+    // The caller cannot take away their own full access.
+    expect((await put(alice, page, `tm:${ts}`, 'view')).status).toBe(200);
+    expect((await put(alice, page, `to:${ts}`, 'edit')).status).toBe(409);
+    expect(await levelOn(env.DB, alice, page)).toBe('full');
+  });
+
+  it('descendants follow a customized parent', async () => {
+    const parent = await insertPage({ title: 'Ebeveyn', createdBy: alice.id, teamspace: ts });
+    const child = await insertPage({ title: 'Çocuk', createdBy: alice.id, parent });
+    const grandchild = await insertPage({ title: 'Torun', createdBy: alice.id, parent: child });
+    const unrelated = await insertPage({ title: 'Başka', createdBy: alice.id, teamspace: ts });
+    expect((await put(alice, parent, `u:${bob.id}`, 'comment')).status).toBe(200);
+    for (const id of [child, grandchild]) {
+      expect(await aclOf(id)).toEqual({ acl_id: `c:${parent}`, perm_custom: 0 });
+      expect(await levelOn(env.DB, bob, id)).toBe('comment');
+    }
+    expect(await aclOf(unrelated)).toEqual({ acl_id: `t:${ts}`, perm_custom: 0 });
+    expect(await levelOn(env.DB, bob, unrelated)).toBe('none');
+    const menu = await share(alice, grandchild);
+    expect(menu.body).toMatchObject({ custom: false, inherited_from: { kind: 'page', id: parent, name: 'Ebeveyn' } });
+    // A later change on the parent reaches them too.
+    expect((await put(alice, parent, `u:${bob.id}`, 'edit')).status).toBe(200);
+    expect(await levelOn(env.DB, bob, grandchild)).toBe('edit');
+  });
+
+  it('a child with its own grants keeps them when the parent changes', async () => {
+    const parent = await insertPage({ title: 'Üst', createdBy: alice.id, teamspace: ts });
+    const child = await insertPage({ title: 'Kendi izinli', createdBy: alice.id, parent });
+    const below = await insertPage({ title: 'Onun altı', createdBy: alice.id, parent: child });
+    expect((await put(alice, child, `u:${carol.id}`, 'view')).status).toBe(200);
+    expect(await aclOf(below)).toEqual({ acl_id: `c:${child}`, perm_custom: 0 });
+
+    expect((await put(alice, parent, `u:${bob.id}`, 'edit')).status).toBe(200);
+    expect(await aclOf(child)).toEqual({ acl_id: `c:${child}`, perm_custom: 1 });
+    expect(await aclOf(below)).toEqual({ acl_id: `c:${child}`, perm_custom: 0 });
+    expect(await levelOn(env.DB, bob, parent)).toBe('edit');
+    expect(await levelOn(env.DB, bob, child)).toBe('none');
+    expect(await levelOn(env.DB, bob, below)).toBe('none');
+    expect(await levelOn(env.DB, carol, child)).toBe('view');
+    expect(await levelOn(env.DB, carol, parent)).toBe('none');
+  });
+
+  it('reset brings back inheritance', async () => {
+    const parent = await insertPage({ title: 'Sıfırlanacak', createdBy: alice.id, teamspace: ts });
+    const child = await insertPage({ title: 'Alt', createdBy: alice.id, parent });
+    expect((await put(alice, parent, `u:${bob.id}`, 'edit')).status).toBe(200);
+    expect((await put(alice, child, `u:${carol.id}`, 'view')).status).toBe(200);
+    expect(await aclOf(child)).toEqual({ acl_id: `c:${child}`, perm_custom: 1 });
+
+    // The child returns to its parent's ACL.
+    expect((await reset(alice, child)).status).toBe(200);
+    expect(await aclOf(child)).toEqual({ acl_id: `c:${parent}`, perm_custom: 0 });
+    expect(await grantsOf(`c:${child}`)).toEqual([]);
+    expect(await levelOn(env.DB, carol, child)).toBe('none');
+    expect(await levelOn(env.DB, bob, child)).toBe('edit');
+
+    // The parent returns to the teamspace's ACL, its inheriting child with it.
+    expect((await reset(alice, parent)).status).toBe(200);
+    for (const id of [parent, child]) expect(await aclOf(id)).toEqual({ acl_id: `t:${ts}`, perm_custom: 0 });
+    expect(await levelOn(env.DB, bob, parent)).toBe('none');
+    expect(await share(bob, child)).toEqual({ status: 404, body: NOT_FOUND });
+    expect((await share(alice, parent)).body).toMatchObject({ custom: false, inherited_from: { kind: 'teamspace', id: ts } });
+    // Resetting an inheriting page changes nothing.
+    expect((await reset(alice, parent)).status).toBe(200);
+  });
+
+  it('can edit cannot share (403)', async () => {
+    const page = await insertPage({ title: 'Düzenlenebilir', createdBy: alice.id, teamspace: ts });
+    expect((await put(alice, page, `u:${bob.id}`, 'edit')).status).toBe(200);
+    for (const res of [await put(bob, page, `u:${carol.id}`, 'view'), await del(bob, page, `u:${bob.id}`), await reset(bob, page)]) {
+      expect(res.status).toBe(403);
+      expect(await res.json()).toEqual(FORBIDDEN);
+    }
+    expect(await levelOn(env.DB, carol, page)).toBe('none');
+    // Below full, the share menu shows only the caller's own grants.
+    const menu = await share(bob, page);
+    expect(menu.status).toBe(200);
+    expect(menu.body.grants).toEqual([{ principal: `u:${bob.id}`, level: 'edit', name: 'Kişi bob@share.test' }]);
+    // Someone who cannot see it gets 404, not 403.
+    expect(await (await put(carol, page, `u:${carol.id}`, 'full')).json()).toEqual(NOT_FOUND);
+  });
+
+  it('sharing with an unknown email creates a guest invite whose join grants that page', async () => {
+    const page = await insertPage({ title: 'Müşteri notları', createdBy: alice.id, teamspace: ts });
+    const sibling = await insertPage({ title: 'İç notlar', createdBy: alice.id, teamspace: ts });
+    const res = await put(alice, page, 'Musteri@Example.test', 'comment');
+    expect(res.status).toBe(200);
+    const { url } = (await res.json()) as { url: string };
+    expect(url).toMatch(/^https:\/\/ernation\.test\/join#[A-Za-z0-9_-]{43}$/);
+    const inv = await env.DB.prepare("SELECT role, page_id, level, created_by FROM invites WHERE email = 'musteri@example.test'").first();
+    expect(inv).toEqual({ role: 'guest', page_id: page, level: 'comment', created_by: alice.id });
+    // Nothing changes on the page until the guest joins.
+    expect(await aclOf(page)).toEqual({ acl_id: `t:${ts}`, perm_custom: 0 });
+
+    const guest = await joinWith(url, 'Müşteri');
+    expect(guest.role).toBe('guest');
+    expect(await aclOf(page)).toEqual({ acl_id: `c:${page}`, perm_custom: 1 });
+    expect(await levelOn(env.DB, guest, page)).toBe('comment');
+    expect(await levelOn(env.DB, guest, sibling)).toBe('none');
+    expect(await aclOf(sibling)).toEqual({ acl_id: `t:${ts}`, perm_custom: 0 });
+    expect((await grantsOf(`t:${ts}`)).map((g) => g.principal)).not.toContain(`u:${guest.id}`);
+    // A guest joins no teamspace.
+    expect((await env.DB.prepare('SELECT COUNT(*) AS n FROM teamspace_members WHERE user_id = ?').bind(guest.id).first())?.n).toBe(0);
+  });
+
+  it('a guest invite joins without the page when the inviter lost full access', async () => {
+    const page = await insertPage({ title: 'Geri alınan', createdBy: alice.id, teamspace: ts });
+    expect((await put(alice, page, `u:${bob.id}`, 'full')).status).toBe(200);
+    const res = await put(bob, page, 'late-guest@example.test', 'view');
+    expect(res.status).toBe(200);
+    const { url } = (await res.json()) as { url: string };
+    expect((await put(alice, page, `u:${bob.id}`, 'edit')).status).toBe(200);
+
+    const guest = await joinWith(url, 'Geç misafir');
+    expect(await levelOn(env.DB, guest, page)).toBe('none');
+    expect((await grantsOf(`c:${page}`)).map((g) => g.principal)).not.toContain(`u:${guest.id}`);
+  });
+
+  it('a guest invite tied to a page needs full access on it, and a session', async () => {
+    const page = await insertPage({ title: 'Davet sayfası', createdBy: alice.id, teamspace: ts });
+    const priv = await insertPage({ title: 'Özelim', createdBy: owner.id, privateOf: owner.id });
+    const inviteOn = (pageId: string, email: string) => send('POST', '/auth/invite', owner, { email, role: 'guest', page_id: pageId, level: 'view' });
+    // The workspace owner is not in the closed teamspace: the page is not found.
+    const hidden = await inviteOn(page, 'g1@example.test');
+    expect(hidden.status).toBe(404);
+    expect(await hidden.json()).toEqual(NOT_FOUND);
+    // Visible but below full: 403.
+    expect((await put(alice, page, `u:${owner.id}`, 'edit')).status).toBe(200);
+    const low = await inviteOn(page, 'g2@example.test');
+    expect(low.status).toBe(403);
+    expect(await low.json()).toEqual(FORBIDDEN);
+    // A private page cannot be shared at all.
+    expect((await inviteOn(priv, 'g3@example.test')).status).toBe(409);
+    // Full: the invite is made.
+    expect((await put(alice, page, `u:${owner.id}`, 'full')).status).toBe(200);
+    expect((await inviteOn(page, 'g4@example.test')).status).toBe(200);
+    // An access token cannot create invite links, here or through the share menu.
+    const token = await mintToken(alice);
+    const viaToken = await send('PUT', `/api/pages/${page}/share`, null, { principal: 'g5@example.test', level: 'view' }, { authorization: `Bearer ${token}` });
+    expect(viaToken.status).toBe(403);
+    const byToken = await send('PUT', `/api/pages/${page}/share`, null, { principal: `u:${carol.id}`, level: 'view' }, { authorization: `Bearer ${token}` });
+    expect(byToken.status).toBe(200);
+    expect(await env.DB.prepare("SELECT COUNT(*) AS n FROM invites WHERE email IN ('g1@example.test','g2@example.test','g3@example.test','g5@example.test')").first()).toEqual({ n: 0 });
+  });
+});
+
+describe('share requests', () => {
+  it('writes must be JSON', async () => {
+    const page = await insertPage({ title: 'JSON', createdBy: alice.id, teamspace: ts });
+    const res = await send('PUT', `/api/pages/${page}/share`, alice, undefined, { 'content-type': 'text/plain' });
+    expect(res.status).toBe(415);
+    const reset = await send('POST', `/api/pages/${page}/share/reset`, alice, undefined, { 'content-type': 'application/x-www-form-urlencoded' });
+    expect(reset.status).toBe(415);
+  });
+});

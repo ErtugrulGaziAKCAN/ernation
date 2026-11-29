@@ -1,3 +1,5 @@
+import { inviteGrantStatements } from '../acl/acl';
+import { addToDefaultTeamspaces } from '../acl/teamspaces';
 import { randomToken, sha256Hex } from './crypto';
 import { fail, type Role } from './http';
 import { clearAttempts, hashKey } from './password';
@@ -60,7 +62,7 @@ export async function createReset(db: D1Database, email: string, createdBy: stri
 }
 
 type InviteRow = {
-  email: string; role: Role; expires_at: number; used_at: number | null; created_by: string; has_users: number;
+  email: string; role: Role; page_id: string | null; expires_at: number; used_at: number | null; created_by: string; has_users: number;
   user_id: string | null; user_name: string | null; user_role: Role | null; user_created_at: number | null; disabled_at: number | null;
 };
 
@@ -107,17 +109,25 @@ async function claim(db: D1Database, hash: string, userId: string, email: string
 
 export type NewAccount = { name: string; pwSalt: string | null; pwHash: string | null; googleSub: string | null };
 
+/** The invite being used: its hash, email and (for a guest invite tied to a page) page id. */
+export type InviteRef = { hash: string; email: string; pageId: string | null };
+
 /**
- * Create the account invite `hash` names (its email and role come from the
- * invite row) with a web session, through the single-use claim.
+ * Create the account invite `inv` names (its email and role come from the
+ * invite row) with a web session, through the single-use claim. In the same
+ * batch a non-guest joins every default teamspace, and a guest invited to a
+ * page gets that page's level if the inviter still has full access on it
+ * (otherwise the guest joins without it).
  */
-export async function claimInviteForNewUser(db: D1Database, hash: string, email: string, account: NewAccount, now = Date.now()): Promise<ClaimResult> {
+export async function claimInviteForNewUser(db: D1Database, inv: InviteRef, account: NewAccount, now = Date.now()): Promise<ClaimResult> {
   const userId = crypto.randomUUID();
   const insert = db.prepare(
     `INSERT INTO users (id, email, name, role, pw_salt, pw_hash, google_sub, created_at)
      SELECT ?1, email, ?2, role, ?3, ?4, ?7, ?5 FROM invites WHERE ${live(6, 5, 1)}`,
-  ).bind(userId, account.name, account.pwSalt, account.pwHash, now, hash, account.googleSub);
-  return claim(db, hash, userId, email, now, [insert]);
+  ).bind(userId, account.name, account.pwSalt, account.pwHash, now, inv.hash, account.googleSub);
+  const writes = [insert, ...addToDefaultTeamspaces(db, userId)];
+  if (inv.pageId) writes.push(...inviteGrantStatements(db, inv.hash, inv.pageId, userId));
+  return claim(db, inv.hash, userId, inv.email, now, writes);
 }
 
 /**
@@ -133,7 +143,7 @@ export async function joinInvite(
   const now = Date.now();
   const inv = await db
     .prepare(
-      `SELECT i.email, i.role, i.expires_at, i.used_at, i.created_by, EXISTS (SELECT 1 FROM users) AS has_users,
+      `SELECT i.email, i.role, i.page_id, i.expires_at, i.used_at, i.created_by, EXISTS (SELECT 1 FROM users) AS has_users,
               u.id AS user_id, u.name AS user_name, u.role AS user_role, u.created_at AS user_created_at, u.disabled_at
        FROM invites i LEFT JOIN users u ON u.email = i.email WHERE i.token_hash = ?`,
     )
@@ -164,7 +174,7 @@ export async function joinInvite(
     ]);
   } else {
     if (!input.name) fail(400, 'Adınızı yazın.');
-    result = await claimInviteForNewUser(db, hash, inv.email, { name: input.name, pwSalt: input.salt, pwHash, googleSub: null }, now);
+    result = await claimInviteForNewUser(db, { hash, email: inv.email, pageId: inv.page_id }, { name: input.name, pwSalt: input.salt, pwHash, googleSub: null }, now);
   }
   if (!result.ok) {
     if (result.reason === 'used') fail(410, 'Bu davet bağlantısı kullanılmış.');

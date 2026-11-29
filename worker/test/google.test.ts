@@ -194,6 +194,32 @@ describe('Google sign-in', () => {
     expect(again.status).toBe(410);
   });
 
+  it('a first Google sign-in joins the default teamspace, and a guest gets the page of its invite', async () => {
+    const ts = await post('/api/teamspaces', { name: 'Genel', access: 'open' }, { cookie: owner });
+    expect(ts.status).toBe(201);
+    const tsId = ((await ts.json()) as { teamspace: { id: string; is_default: number } }).teamspace.id;
+    await invite('default.google@example.test', 'member');
+    expect((await signIn('default.google@example.test', 'sub-default')).headers.get('location')).toBe('/');
+    const member = await userRow('default.google@example.test');
+    const m = await env.DB.prepare('SELECT role FROM teamspace_members WHERE teamspace_id = ? AND user_id = ?').bind(tsId, member!.id).first();
+    expect(m).toEqual({ role: 'member' });
+
+    const page = crypto.randomUUID();
+    await env.DB.prepare(
+      `INSERT INTO pages (id, parent_id, parent_kind, space_kind, space_id, acl_id, title, created_by, created_at, edited_by, edited_at)
+       VALUES (?1, ?2, 'teamspace', 'teamspace', ?2, ?3, 'Misafir sayfası', 'x', 0, 'x', 0)`,
+    ).bind(page, tsId, `t:${tsId}`).run();
+    const inv = await post('/auth/invite', { email: 'guest.google@example.test', role: 'guest', page_id: page, level: 'comment' }, { cookie: owner });
+    expect(inv.status).toBe(200);
+    expect((await signIn('guest.google@example.test', 'sub-guest')).headers.get('location')).toBe('/');
+    const guest = await userRow('guest.google@example.test');
+    expect(guest?.role).toBe('guest');
+    expect(await env.DB.prepare('SELECT acl_id, perm_custom FROM pages WHERE id = ?').bind(page).first()).toEqual({ acl_id: `c:${page}`, perm_custom: 1 });
+    expect(await env.DB.prepare('SELECT level FROM acl_grants WHERE acl_id = ? AND principal = ?').bind(`c:${page}`, `u:${guest!.id}`).first())
+      .toEqual({ level: 'comment' });
+    expect(await env.DB.prepare('SELECT COUNT(*) AS n FROM teamspace_members WHERE user_id = ?').bind(guest!.id).first()).toEqual({ n: 0 });
+  });
+
   it('a Google account with no invite and no user is refused', async () => {
     const res = await signIn('nobody@example.test', 'sub-nobody');
     expectRefused(res, 'davet-yok');

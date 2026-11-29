@@ -1,0 +1,240 @@
+import { atLeast, effectiveLevel, type Level } from '@ernation/shared';
+import type { Context } from 'hono';
+import type { AppEnv } from '../env';
+import { fail, type Role } from '../auth/http';
+import { requireUser } from '../auth/session';
+
+// The permission engine (spec §7). Every page carries an acl_id:
+//   t:<teamspace>  pages inheriting from a teamspace,
+//   p:<user>       pages in that user's private section,
+//   c:<page>       a page with its own permissions and its inheriting descendants.
+// acl_grants(acl_id, principal, level) holds the grants; principals are
+//   u:<user>, w (every non-guest), tm:<teamspace> (members), to:<teamspace> (owners).
+// A person's level is the widest grant that matches one of their principals, except:
+//   - a private page is `full` for the owner of that private section and `none` for
+//     everyone else, whatever rows acl_grants holds (the workspace owner included);
+//   - a page of an archived (or missing) teamspace is `none` for everyone.
+// An invisible page is a 404 on every route, never a 403.
+
+export type Caller = { id: string; role: Role };
+
+export const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+
+export const PAGE_NOT_FOUND = 'Sayfa bulunamadı.';
+export const NO_PERMISSION = 'Bu işlem için izniniz yok.';
+
+export type PageRow = {
+  id: string;
+  parent_id: string | null;
+  parent_kind: 'teamspace' | 'private' | 'page' | 'database';
+  kind: 'page' | 'database' | 'row';
+  space_kind: 'teamspace' | 'private';
+  space_id: string;
+  acl_id: string;
+  perm_custom: number;
+  locked: number;
+  title: string;
+  trashed_at: number | null;
+};
+
+/** The page's row plus what the share menu needs about its teamspace, parent and ACL source. */
+export type PageInfo = PageRow & {
+  ts_name: string | null;
+  ts_access: 'open' | 'closed' | 'private' | null;
+  ts_archived_at: number | null;
+  ts_exists: number;
+  parent_acl_id: string | null;
+  src_id: string | null;
+  src_title: string | null;
+};
+
+export type Grant = { principal: string; level: Level; name: string | null };
+
+export type PageAccess = { page: PageInfo; level: Level; grants: Grant[]; principals: string[] };
+
+/**
+ * SQL that is true when principal column `col` is one of user `uid`'s
+ * principals (`uid` is an SQL expression). A guest matches only `u:<id>`.
+ */
+export function principalMatchSql(col: string, uid: string): string {
+  return `(${col} = 'u:' || ${uid} OR (
+    (SELECT role FROM users WHERE id = ${uid}) <> 'guest' AND (
+      ${col} = 'w'
+      OR ${col} IN (SELECT 'tm:' || teamspace_id FROM teamspace_members WHERE user_id = ${uid})
+      OR ${col} IN (SELECT 'to:' || teamspace_id FROM teamspace_members WHERE user_id = ${uid} AND role = 'owner'))))`;
+}
+
+/**
+ * SQL that is true while enabled user `uid` has `full` on live teamspace page
+ * `page` (both SQL expressions). `full` is the widest level, so one matching
+ * `full` grant is enough. Private pages are never shareable, so they are false.
+ */
+export function hasFullSql(page: string, uid: string): string {
+  return `EXISTS (SELECT 1 FROM pages fp JOIN teamspaces ft ON ft.id = fp.space_id
+    WHERE fp.id = ${page} AND fp.space_kind = 'teamspace' AND fp.trashed_at IS NULL AND ft.archived_at IS NULL
+      AND EXISTS (SELECT 1 FROM users fu WHERE fu.id = ${uid} AND fu.disabled_at IS NULL)
+      AND EXISTS (SELECT 1 FROM acl_grants fg WHERE fg.acl_id = fp.acl_id AND fg.level = 'full' AND ${principalMatchSql('fg.principal', uid)}))`;
+}
+
+/**
+ * The statements that give page ?1 its own ACL c:<?1> while it still inherits
+ * and `guard` (SQL over ?1 and the caller's other parameters) holds: copy the
+ * inherited grants, move the inheriting descendants (a page with its own
+ * permissions stops the walk; its subtree keeps its ACL), then the page itself.
+ * Private pages never get here (they cannot be shared).
+ */
+export function customizeSql(guard: string): string[] {
+  const root = `p.id = ?1 AND p.perm_custom = 0 AND p.space_kind = 'teamspace' AND p.acl_id <> 'c:' || ?1`;
+  return [
+    `INSERT OR IGNORE INTO acl_grants (acl_id, principal, level)
+     SELECT 'c:' || ?1, g.principal, g.level FROM pages p JOIN acl_grants g ON g.acl_id = p.acl_id
+     WHERE ${root} AND (${guard})`,
+    `WITH RECURSIVE sub(id) AS (
+       SELECT c.id FROM pages c WHERE c.parent_id = ?1 AND c.perm_custom = 0
+       UNION ALL
+       SELECT p.id FROM pages p JOIN sub ON p.parent_id = sub.id WHERE p.perm_custom = 0)
+     UPDATE pages SET acl_id = 'c:' || ?1
+     WHERE id IN (SELECT id FROM sub)
+       AND acl_id = (SELECT p.acl_id FROM pages p WHERE ${root})
+       AND (${guard})`,
+    `UPDATE pages AS p SET acl_id = 'c:' || ?1, perm_custom = 1 WHERE ${root} AND (${guard})`,
+  ];
+}
+
+/** True once page ?1 has its own ACL. */
+export const OWN_ACL = `EXISTS (SELECT 1 FROM pages WHERE id = ?1 AND perm_custom = 1 AND acl_id = 'c:' || ?1)`;
+
+/**
+ * The join-time grant of a guest invite tied to a page, for the batch that
+ * inserts guest ?2 from invite ?3: it applies only while the invite is unused,
+ * the new account is a guest and the inviter still has `full` on the page;
+ * otherwise the guest joins without it. Run after the user insert and before
+ * the invite is marked used.
+ */
+export function inviteGrantStatements(db: D1Database, inviteHash: string, pageId: string, userId: string): D1PreparedStatement[] {
+  const guard = `EXISTS (SELECT 1 FROM users WHERE id = ?2 AND role = 'guest')
+    AND EXISTS (SELECT 1 FROM invites WHERE token_hash = ?3 AND used_at IS NULL AND role = 'guest' AND page_id = ?1)
+    AND ${hasFullSql('?1', '(SELECT created_by FROM invites WHERE token_hash = ?3)')}`;
+  const grant = `INSERT INTO acl_grants (acl_id, principal, level)
+    SELECT 'c:' || ?1, 'u:' || ?2, level FROM invites WHERE token_hash = ?3 AND level IS NOT NULL AND ${OWN_ACL} AND ${guard}
+    ON CONFLICT (acl_id, principal) DO UPDATE SET level = excluded.level`;
+  return [...customizeSql(guard), grant].map((sql) => db.prepare(sql).bind(pageId, userId, inviteHash));
+}
+
+type Membership = { teamspace_id: string; role: 'owner' | 'member' };
+
+function principalsFrom(user: Caller, memberships: Membership[]): string[] {
+  if (user.role === 'guest') return [`u:${user.id}`];
+  const out = [`u:${user.id}`, 'w'];
+  for (const m of memberships) {
+    out.push(`tm:${m.teamspace_id}`);
+    if (m.role === 'owner') out.push(`to:${m.teamspace_id}`);
+  }
+  return out;
+}
+
+const membershipsStmt = (db: D1Database, userId: string) =>
+  db.prepare('SELECT teamspace_id, role FROM teamspace_members WHERE user_id = ?').bind(userId);
+
+/** `u:<id>`, and for non-guests `w` plus `tm:`/`to:` of every teamspace they belong to. One D1 call (none for a guest). */
+export async function principalsOf(db: D1Database, user: Caller): Promise<string[]> {
+  if (user.role === 'guest') return principalsFrom(user, []);
+  const r = await membershipsStmt(db, user.id).all<Membership>();
+  return principalsFrom(user, r.results);
+}
+
+/**
+ * The page, the caller's level on it, its ACL's grants (with names) and the
+ * caller's principals, in one batched D1 round trip. `extra` statements ride in
+ * the same batch; their results come back in `extra`. Null when the page does
+ * not exist.
+ */
+export async function pageAccess(
+  db: D1Database,
+  user: Caller,
+  pageId: string,
+  extra: D1PreparedStatement[] = [],
+): Promise<{ access: PageAccess | null; extra: D1Result[] }> {
+  if (!UUID.test(pageId)) {
+    return { access: null, extra: extra.length ? await db.batch(extra) : [] };
+  }
+  const [pageRes, grantRes, memberRes, ...rest] = await db.batch<Record<string, unknown>>([
+    db.prepare(
+      `SELECT p.id, p.parent_id, p.parent_kind, p.kind, p.space_kind, p.space_id, p.acl_id, p.perm_custom, p.locked, p.title, p.trashed_at,
+              t.name AS ts_name, t.access AS ts_access, t.archived_at AS ts_archived_at, (t.id IS NOT NULL) AS ts_exists,
+              pp.acl_id AS parent_acl_id, src.id AS src_id, src.title AS src_title
+       FROM pages p
+       LEFT JOIN teamspaces t ON p.space_kind = 'teamspace' AND t.id = p.space_id
+       LEFT JOIN pages pp ON p.parent_kind IN ('page', 'database') AND pp.id = p.parent_id
+       LEFT JOIN pages src ON substr(p.acl_id, 1, 2) = 'c:' AND src.id = substr(p.acl_id, 3)
+       WHERE p.id = ?1`,
+    ).bind(pageId),
+    db.prepare(
+      `SELECT g.principal, g.level, COALESCE(u.name, t.name) AS name
+       FROM acl_grants g
+       LEFT JOIN users u ON substr(g.principal, 1, 2) = 'u:' AND u.id = substr(g.principal, 3)
+       LEFT JOIN teamspaces t ON substr(g.principal, 1, 3) IN ('tm:', 'to:') AND t.id = substr(g.principal, 4)
+       WHERE g.acl_id = (SELECT acl_id FROM pages WHERE id = ?1)
+       ORDER BY g.principal`,
+    ).bind(pageId),
+    membershipsStmt(db, user.id),
+    ...extra,
+  ]);
+  const page = pageRes?.results[0] as PageInfo | undefined;
+  if (!page) return { access: null, extra: rest };
+  const principals = principalsFrom(user, (memberRes?.results ?? []) as Membership[]);
+  let grants = (grantRes?.results ?? []) as Grant[];
+  let level: Level;
+  if (page.space_kind === 'private') {
+    // Implicit: only the section's owner, always full; stored rows are ignored.
+    grants = [{ principal: `u:${page.space_id}`, level: 'full', name: null }];
+    level = page.space_id === user.id ? 'full' : 'none';
+  } else if (!page.ts_exists || page.ts_archived_at !== null) {
+    level = 'none';
+  } else {
+    level = effectiveLevel(grants, principals);
+  }
+  return { access: { page, level, grants, principals }, extra: rest };
+}
+
+/** The caller's level on a page; `none` for a missing page. One batched D1 call. */
+export async function levelOn(db: D1Database, user: Caller, pageId: string): Promise<Level> {
+  return (await pageAccess(db, user, pageId)).access?.level ?? 'none';
+}
+
+/**
+ * Every ACL id whose pages the caller can see: their own private section, plus
+ * each ACL with a matching grant above `none` whose teamspace is live (for a
+ * `c:` ACL, the space of the page that owns it). One D1 call.
+ */
+export async function visibleAclIds(db: D1Database, user: Caller): Promise<string[]> {
+  const r = await db.prepare(
+    `SELECT 'p:' || ?1 AS acl_id
+     UNION
+     SELECT g.acl_id FROM acl_grants g
+     WHERE g.level <> 'none' AND ${principalMatchSql('g.principal', '?1')}
+       AND CASE substr(g.acl_id, 1, 2)
+         WHEN 't:' THEN EXISTS (SELECT 1 FROM teamspaces t WHERE t.id = substr(g.acl_id, 3) AND t.archived_at IS NULL)
+         WHEN 'c:' THEN EXISTS (
+           SELECT 1 FROM pages p LEFT JOIN teamspaces t ON p.space_kind = 'teamspace' AND t.id = p.space_id
+           WHERE p.id = substr(g.acl_id, 3)
+             AND ((p.space_kind = 'teamspace' AND t.id IS NOT NULL AND t.archived_at IS NULL)
+               OR (p.space_kind = 'private' AND p.space_id = ?1)))
+         ELSE 0 END`,
+  ).bind(user.id).all<{ acl_id: string }>();
+  return r.results.map((x) => x.acl_id);
+}
+
+/** 404 when the level is `none` (invisible), 403 when visible but below `need`. */
+export function checkLevel(access: PageAccess | null, need: Level): PageAccess {
+  if (!access || access.level === 'none') fail(404, PAGE_NOT_FOUND);
+  if (!atLeast(access.level, need)) fail(403, NO_PERMISSION);
+  return access;
+}
+
+/** The page with the caller's level on it, or a 404 / 403 as `checkLevel` says. */
+export async function requireLevel(c: Context<AppEnv>, pageId: string, need: Level): Promise<PageRow & { level: Level }> {
+  const user = await requireUser(c);
+  const { page, level } = checkLevel((await pageAccess(c.env.DB, user, pageId)).access, need);
+  return { ...page, level };
+}

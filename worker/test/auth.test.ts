@@ -202,11 +202,35 @@ describe('auth', () => {
   });
 
   it('a guest invite keeps its page and level', async () => {
-    const page = '00000000-0000-4000-8000-0000000000aa';
+    const ts = await post('/api/teamspaces', { name: 'Davet', access: 'open' }, { cookie: owner });
+    expect(ts.status).toBe(201);
+    const tsId = ((await ts.json()) as { teamspace: { id: string } }).teamspace.id;
+    const page = crypto.randomUUID();
+    await env.DB.prepare(
+      `INSERT INTO pages (id, parent_id, parent_kind, space_kind, space_id, acl_id, title, created_by, created_at, edited_by, edited_at)
+       VALUES (?1, ?2, 'teamspace', 'teamspace', ?2, ?3, 'Davet sayfası', 'x', 0, 'x', 0)`,
+    ).bind(page, tsId, `t:${tsId}`).run();
     const { url } = (await (await invite(owner, 'pageguest@example.test', 'guest', { page_id: page, level: 'comment' })).json()) as { url: string };
     const row = await env.DB.prepare('SELECT role, page_id, level FROM invites WHERE token_hash = ?').bind(await sha256Hex(tokenOf(url))).first();
     expect(row).toEqual({ role: 'guest', page_id: page, level: 'comment' });
     expect((await invite(owner, 'pagemember@example.test', 'member', { page_id: page, level: 'view' })).status).toBe(400);
+  });
+
+  it('invite and reset links need a session, not an access token (R12)', async () => {
+    const minted = await post('/api/tokens', { label: 'Ajan' }, { cookie: owner });
+    expect(minted.status).toBe(200);
+    const { token } = (await minted.json()) as { token: string };
+    const auth = { authorization: `Bearer ${token}` };
+    const inv = await post('/auth/invite', { email: 'via-token@example.test', role: 'member' }, auth);
+    expect(inv.status).toBe(403);
+    expect(await inv.json()).toEqual({ error: expect.any(String) });
+    const count = () => env.DB.prepare("SELECT COUNT(*) AS n FROM invites WHERE email IN ('via-token@example.test', 'owner@example.test')").first();
+    const before = await count();
+    expect((await post('/auth/reset', { email: 'owner@example.test' }, auth)).status).toBe(403);
+    expect(await count()).toEqual(before);
+    expect(await env.DB.prepare("SELECT COUNT(*) AS n FROM invites WHERE email = 'via-token@example.test'").first()).toEqual({ n: 0 });
+    // The same requests with the session work.
+    expect((await invite(owner, 'via-session@example.test', 'member')).status).toBe(200);
   });
 
   it('bootstrap is refused once a user exists', async () => {

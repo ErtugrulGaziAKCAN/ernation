@@ -132,7 +132,7 @@ google.get('/callback', async (c) => {
     db.prepare('SELECT value FROM meta WHERE key = ?').bind(JWKS_META),
     db.prepare('SELECT id, email, name, role, google_sub, disabled_at FROM users WHERE email = ?').bind(email),
     db.prepare(
-      `SELECT token_hash FROM invites
+      `SELECT token_hash, page_id FROM invites
        WHERE email = ?1 AND used_at IS NULL AND expires_at > ?2
          AND (created_by <> ?3 OR NOT EXISTS (SELECT 1 FROM users))
        ORDER BY expires_at DESC LIMIT 1`,
@@ -171,10 +171,10 @@ google.get('/callback', async (c) => {
     if (inserted?.meta.changes !== 1) return refuse('google-hesap-farkli');
     sessionToken = session.token;
   } else {
-    const hash = inviteRes?.results[0]?.token_hash as string | undefined;
-    if (!hash) return refuse('davet-yok');
+    const inv = inviteRes?.results[0] as { token_hash: string; page_id: string | null } | undefined;
+    if (!inv) return refuse('davet-yok');
     const name = cleanName(claims.name) ?? cleanName(email.slice(0, email.indexOf('@'))) ?? email;
-    const r = await claimInviteForNewUser(db, hash, email, { name, pwSalt: null, pwHash: null, googleSub: sub }, now);
+    const r = await claimInviteForNewUser(db, { hash: inv.token_hash, email, pageId: inv.page_id }, { name, pwSalt: null, pwHash: null, googleSub: sub }, now);
     if (!r.ok) return refuse(r.reason === 'sub_taken' ? 'google-hesap-farkli' : 'davet-kullanilmis');
     sessionToken = r.sessionToken;
   }

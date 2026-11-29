@@ -1,0 +1,104 @@
+import { env } from 'cloudflare:test';
+import { beforeAll, describe, expect, it } from 'vitest';
+import { levelOn, principalsOf, visibleAclIds } from '../src/acl/acl';
+import { bootstrapOwner, createTeamspace, FORBIDDEN, insertPage, newUser, NOT_FOUND, send, share, type Who } from './helpers';
+
+let owner: Who;
+let member: Who;
+let other: Who;
+let guest: Who;
+
+beforeAll(async () => {
+  owner = await bootstrapOwner('owner@acl.test');
+  member = await newUser(owner, 'member@acl.test', 'member');
+  other = await newUser(owner, 'other@acl.test', 'member');
+  guest = await newUser(owner, 'guest@acl.test', 'guest');
+});
+
+describe('permission engine', () => {
+  it('a private page is full for its owner and not found for everyone else, including the workspace owner', async () => {
+    const top = await insertPage({ title: 'Günlüğüm', createdBy: member.id, privateOf: member.id });
+    const child = await insertPage({ title: 'Alt not', createdBy: member.id, parent: top });
+    for (const id of [top, child]) {
+      expect(await levelOn(env.DB, member, id)).toBe('full');
+      for (const u of [owner, other, guest]) {
+        expect(await levelOn(env.DB, u, id)).toBe('none');
+        expect(await share(u, id)).toEqual({ status: 404, body: NOT_FOUND });
+      }
+      expect((await share(member, id)).status).toBe(200);
+    }
+    // Even a stray grant row on the private ACL does not open it to anyone else.
+    await env.DB.prepare("INSERT INTO acl_grants (acl_id, principal, level) VALUES (?, 'w', 'full'), (?, ?, 'full')")
+      .bind(`p:${member.id}`, `p:${member.id}`, `u:${owner.id}`).run();
+    expect(await levelOn(env.DB, owner, top)).toBe('none');
+    expect(await share(owner, top)).toEqual({ status: 404, body: NOT_FOUND });
+    expect(await visibleAclIds(env.DB, owner)).not.toContain(`p:${member.id}`);
+    expect(await visibleAclIds(env.DB, member)).toContain(`p:${member.id}`);
+    // Sharing a private page is refused even for its owner (only the owner may ever see it).
+    const put = await send('PUT', `/api/pages/${top}/share`, member, { principal: `u:${owner.id}`, level: 'view' });
+    expect(put.status).toBe(409);
+    expect(await levelOn(env.DB, owner, top)).toBe('none');
+    // An unknown or malformed page id is the same 404.
+    expect(await share(owner, crypto.randomUUID())).toEqual({ status: 404, body: NOT_FOUND });
+    expect(await share(owner, 'not-a-page')).toEqual({ status: 404, body: NOT_FOUND });
+  });
+
+  it('a guest with view on one page gets 404 on its sibling', async () => {
+    const ts = await createTeamspace(member, 'Mühendislik', 'open');
+    const shared = await insertPage({ title: 'Paylaşılan', createdBy: member.id, teamspace: ts });
+    const sibling = await insertPage({ title: 'Kardeş', createdBy: member.id, teamspace: ts });
+    const res = await send('PUT', `/api/pages/${shared}/share`, member, { principal: `u:${guest.id}`, level: 'view' });
+    expect(res.status).toBe(200);
+    expect(await levelOn(env.DB, guest, shared)).toBe('view');
+    expect(await levelOn(env.DB, guest, sibling)).toBe('none');
+    expect(await share(guest, sibling)).toEqual({ status: 404, body: NOT_FOUND });
+    // A guest's only principal is u:<id>; it never matches w.
+    expect(await principalsOf(env.DB, guest)).toEqual([`u:${guest.id}`]);
+    const visible = await visibleAclIds(env.DB, guest);
+    expect(visible).toContain(`c:${shared}`);
+    expect(visible).not.toContain(`t:${ts}`);
+    // The guest sees only its own grant in the share menu.
+    const menu = await share(guest, shared);
+    expect(menu.status).toBe(200);
+    expect(menu.body.grants).toEqual([{ principal: `u:${guest.id}`, level: 'view', name: `Kişi guest@acl.test` }]);
+    // A view guest cannot share.
+    const again = await send('PUT', `/api/pages/${shared}/share`, guest, { principal: `u:${other.id}`, level: 'view' });
+    expect(again.status).toBe(403);
+    expect(await again.json()).toEqual(FORBIDDEN);
+  });
+
+  it('a closed teamspace page is not found for a non-member', async () => {
+    const ts = await createTeamspace(member, 'Kapalı Ekip', 'closed');
+    const page = await insertPage({ title: 'Gizli plan', createdBy: member.id, teamspace: ts });
+    expect(await levelOn(env.DB, member, page)).toBe('full');
+    for (const u of [other, owner, guest]) {
+      expect(await levelOn(env.DB, u, page)).toBe('none');
+      expect(await share(u, page)).toEqual({ status: 404, body: NOT_FOUND });
+      expect(await visibleAclIds(env.DB, u)).not.toContain(`t:${ts}`);
+    }
+    expect(await principalsOf(env.DB, member)).toEqual(expect.arrayContaining([`u:${member.id}`, 'w', `tm:${ts}`, `to:${ts}`]));
+  });
+
+  it('a private teamspace page is not found for the workspace owner who is not a member', async () => {
+    const ts = await createTeamspace(member, 'Özel Ekip', 'private');
+    const page = await insertPage({ title: 'Çok gizli', createdBy: member.id, teamspace: ts });
+    expect(await levelOn(env.DB, owner, page)).toBe('none');
+    expect(await share(owner, page)).toEqual({ status: 404, body: NOT_FOUND });
+    expect(await visibleAclIds(env.DB, owner)).not.toContain(`t:${ts}`);
+  });
+
+  it('an open teamspace page is view for every member and not found for a guest', async () => {
+    const ts = await createTeamspace(owner, 'Herkes', 'open');
+    const page = await insertPage({ title: 'Duyurular', createdBy: owner.id, teamspace: ts });
+    const child = await insertPage({ title: 'Alt duyuru', createdBy: owner.id, parent: page });
+    for (const id of [page, child]) {
+      expect(await levelOn(env.DB, owner, id)).toBe('full');
+      expect(await levelOn(env.DB, member, id)).toBe('view');
+      expect(await levelOn(env.DB, other, id)).toBe('view');
+      expect(await levelOn(env.DB, guest, id)).toBe('none');
+      expect(await share(guest, id)).toEqual({ status: 404, body: NOT_FOUND });
+    }
+    expect(await visibleAclIds(env.DB, member)).toContain(`t:${ts}`);
+    expect(await visibleAclIds(env.DB, guest)).not.toContain(`t:${ts}`);
+  });
+});

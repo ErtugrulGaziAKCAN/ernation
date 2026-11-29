@@ -2,6 +2,7 @@ import { Hono, type Context } from 'hono';
 import type { AppEnv } from '../env';
 import { fromBase64url, sha256Hex, textEqual } from './crypto';
 import { cleanName, fail, jsonBody, normalizeEmail, requireJson, ROLES, type Role } from './http';
+import { requireInviteablePage } from '../acl/share';
 import { google } from './google';
 import { createInvite, createReset, inviteUrl, joinInvite, PAGE_LEVELS } from './invites';
 import { checkLogin, clearAttempts, parseKey, parseSalt, saltFor } from './password';
@@ -25,6 +26,7 @@ auth.route('/google', google);
 
 const body = (c: Context<AppEnv>) => jsonBody(c, MAX_BODY);
 
+const SESSION_NEEDED = 'Davet ve şifre sıfırlama bağlantısı için oturum açın; erişim anahtarı yetmez.';
 const emailOf = (v: unknown) => normalizeEmail(v) ?? fail(400, 'Geçerli bir e-posta adresi yazın.');
 const origin = (c: Context) => new URL(c.req.url).origin;
 
@@ -42,6 +44,8 @@ auth.post('/invite', async (c) => {
   }
 
   const me = await requireUser(c);
+  // R12: a leaked access token must not be able to let new people in.
+  if (me.via === 'token') fail(403, SESSION_NEEDED);
   if (me.role !== 'owner' && me.role !== 'membership_admin') fail(403, 'Davet oluşturma yetkiniz yok.');
   const email = emailOf(b.email);
   const role = b.role as Role;
@@ -56,6 +60,8 @@ auth.post('/invite', async (c) => {
     if (!PAGE_LEVELS.includes(b.level as (typeof PAGE_LEVELS)[number])) fail(400, 'Geçersiz izin seviyesi.');
     pageId = b.page_id;
     level = b.level as string;
+    // The inviter must be able to share that page (Task 6 review): 404 / 403 / 409.
+    await requireInviteablePage(c.env.DB, me, pageId);
   }
   const token = await createInvite(c.env.DB, { email, role, pageId, level, createdBy: me.id }, 'invite');
   if (!token) fail(409, 'Bu e-postayla kayıtlı bir hesap zaten var.');
@@ -65,6 +71,7 @@ auth.post('/invite', async (c) => {
 auth.post('/reset', async (c) => {
   const b = await body(c);
   const me = await requireUser(c);
+  if (me.via === 'token') fail(403, SESSION_NEEDED);
   if (me.role !== 'owner') fail(403, 'Şifre sıfırlama bağlantısını yalnız çalışma alanı sahibi oluşturur.');
   const token = await createReset(c.env.DB, emailOf(b.email), me.id);
   if (!token) fail(404, 'Bu e-postayla kayıtlı bir hesap yok.');
