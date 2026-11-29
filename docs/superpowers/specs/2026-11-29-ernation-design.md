@@ -91,7 +91,7 @@ Her şey bir **sayfa**dır (Notion modeli). Veritabanı da bir sayfadır; satır
 İlkeler:
 - **Kimlikler UUID**dir; Notion'dan gelenler aynen korunur.
 - İlişki değişikliği her iki taraftaki `props`'u aynı işlemde günceller (Workspace DO).
-- Formül ve roll-up sonuçları yazma anında `computed`'a yazılır; bağımlı satırlar (ilişki üzerinden) yeniden hesaplanır. Saate bağlı formüller (`now()`) istemcide okuma anında da hesaplanır.
+- Formül ve roll-up sonuçları yazma anında `computed`'a yazılır; bağımlı satırlar (ilişki üzerinden) yeniden hesaplanır. Hesap Durable Object'te yapılır (ücretsiz planda istek başına 30 sn işlemci payı ölçüldü, bkz. §17). Saate bağlı formüller (`now()`) istemcide okuma anında da hesaplanır.
 - Silme önce çöp kutusuna (30 gün), sonra kalıcı.
 - Her D1 çağrısı Worker'a ~1 ms işlemci tutar (Atlas'ta ölçüldü): istekler batch ile tek çağrıda yapılır.
 
@@ -205,7 +205,7 @@ Aşımda o tür işlemler 03:00'e (TSİ) kadar hata verir; para kesilmez. Ayarla
 
 ## 17. Açık riskler
 
-- Durable Object'lerin ücretsiz planda 30 sn işlemci payı belgelerde kesin değil. Yoksa formül sonuçları sunucuda saklanmaz; istemcide ve MCP sorgularında sayfa sayfa hesaplanır (Aşama 0a karar verir).
+- Durable Object işlemci payı (ölçüldü, 2026-11-29): ücretsiz planda SQLite destekli DO bir istekte 22 sn işlemciye kadar `ok` döndü, 32,5 sn'de `exceededCpu` ("Durable Object exceeded its CPU time limit and was reset."). 500 ms ve 5 sn üç kez `ok`. Karar: formül ve roll-up sonuçları sunucuda Durable Object'te hesaplanır; yedek plan (istemcide sayfa sayfa hesap) gerekmez. Ayrıntı: `spikes/do-cpu/README.md`.
 - BlockNote'un Notion'a "benzerliği" birebir değildir; Notion'un ölçüleri ve paletiyle kendi temamız yazılır, eksik bloklar (sütun dışında) özel blok olarak eklenir. Yazı, renk paleti ve kabuk ölçüleri gerçek bir Notion sayfasında ölçüldü (özellik listesi §3); görünüm ayrıntıları (tablo, pano, menüler) ilgili planda aynı yolla ölçülür.
 - Notion'daki formül ifadeleri API ile okunamayabilir; taşımada elle aktarılır, sonuçlar karşılaştırma raporuyla doğrulanır.
 - İmzasız masaüstü uygulaması ilk açılışta işletim sistemi uyarısı verir.
