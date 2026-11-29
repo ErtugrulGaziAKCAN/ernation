@@ -11,6 +11,12 @@ export function fail(status: number, message: string, headers: Record<string, st
   });
 }
 
+/** A lowercase, dashed UUID: the shape of every public id (pages, users, teamspaces, tokens, invites). */
+export const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+
+/** The 401 answer when no valid session or access token came with the request. */
+export const SESSION_REQUIRED = 'Oturum açmanız gerekiyor.';
+
 export const ROLES = ['owner', 'membership_admin', 'member', 'guest'] as const;
 export type Role = (typeof ROLES)[number];
 

@@ -2,10 +2,10 @@ import { env } from 'cloudflare:test';
 import { beforeAll, describe, expect, it } from 'vitest';
 import { levelOn } from '../src/acl/acl';
 import {
+  UUID_V4,
   aclOf, bootstrapOwner, createTeamspace, FORBIDDEN, grantsOf, insertPage, joinWith, mintToken, newUser, NOT_FOUND, send, share, type Who,
 } from './helpers';
 
-const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 
 let owner: Who;
 let alice: Who;
@@ -193,8 +193,8 @@ describe('sharing', () => {
 
     const full = await share(alice, page);
     expect(full.body.pending).toEqual([
-      { id: expect.stringMatching(UUID_RE), email: 'bekleyen@example.test', level: 'view' },
-      { id: expect.stringMatching(UUID_RE), email: 'katilan@example.test', level: 'edit' },
+      { id: expect.stringMatching(UUID_V4), email: 'bekleyen@example.test', level: 'view' },
+      { id: expect.stringMatching(UUID_V4), email: 'katilan@example.test', level: 'edit' },
     ]);
     // Below full: neither the pending invites nor the teamspace.
     const low = await share(bob, page);
@@ -205,7 +205,7 @@ describe('sharing', () => {
     // Once used, an invite is no longer pending; its guest is a grant instead.
     const guest = await joinWith(joiner.url, 'Katılan');
     const after = await share(alice, page);
-    expect(after.body.pending).toEqual([{ id: expect.stringMatching(UUID_RE), email: 'bekleyen@example.test', level: 'view' }]);
+    expect(after.body.pending).toEqual([{ id: expect.stringMatching(UUID_V4), email: 'bekleyen@example.test', level: 'view' }]);
     expect(after.body.grants).toContainEqual({ principal: `u:${guest.id}`, level: 'edit', name: 'Katılan' });
   });
 
@@ -260,7 +260,7 @@ describe('share fixes', () => {
     expect((await share(alice, priv)).body).toMatchObject({
       teamspace: null,
       owner: `u:${alice.id}`,
-      pending: [{ id: expect.stringMatching(UUID_RE), email: 'ozel-misafir@example.test', level: 'comment' }],
+      pending: [{ id: expect.stringMatching(UUID_V4), email: 'ozel-misafir@example.test', level: 'comment' }],
     });
     const guest = await joinWith(((await res.json()) as { url: string }).url, 'Özel misafir');
     expect(await levelOn(env.DB, guest, priv)).toBe('comment');

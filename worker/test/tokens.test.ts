@@ -1,20 +1,9 @@
 import { env, SELF } from 'cloudflare:test';
 import { beforeAll, describe, expect, it } from 'vitest';
+import { b64url, BOOT, cookieOf, ORIGIN, sha256Hex, UUID_V4 } from './helpers';
 
-const ORIGIN = 'https://ernation.test';
-const BOOT = 'test-bootstrap';
-const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 const TOKEN_SHAPE = /^ern_[A-Za-z0-9_-]{43}$/;
 
-function b64url(bytes: Uint8Array) {
-  let s = '';
-  for (const b of bytes) s += String.fromCharCode(b);
-  return btoa(s).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
-}
-async function sha256Hex(text: string) {
-  const d = new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(text)));
-  return [...d].map((b) => b.toString(16).padStart(2, '0')).join('');
-}
 const send = (method: string, path: string, headers: Record<string, string> = {}, body?: unknown) =>
   SELF.fetch(ORIGIN + path, {
     method,
@@ -22,7 +11,6 @@ const send = (method: string, path: string, headers: Record<string, string> = {}
     body: body === undefined ? undefined : JSON.stringify(body),
   });
 const bearer = (t: string) => ({ authorization: `Bearer ${t}` });
-const cookieOf = (res: Response) => `ern_session=${/^ern_session=([^;]*)/.exec(res.headers.get('set-cookie') ?? '')?.[1] ?? ''}`;
 
 async function newUser(email: string, role: string): Promise<string> {
   const inv =
@@ -54,13 +42,13 @@ describe('access tokens', () => {
   it('a token authenticates as its user', async () => {
     const { token, id } = await mint(owner, 'Claude Code');
     expect(token).toMatch(TOKEN_SHAPE);
-    expect(id).toMatch(UUID);
+    expect(id).toMatch(UUID_V4);
     const row = await env.DB.prepare('SELECT token_hash, label FROM api_tokens WHERE id = ?').bind(id).first();
     expect(row).toEqual({ token_hash: await sha256Hex(token), label: 'Claude Code' });
 
     const me = await send('GET', '/auth/me', bearer(token));
     expect(me.status).toBe(200);
-    expect(await me.json()).toEqual({ user: { id: expect.stringMatching(UUID), email: 'owner@tokens.test', name: 'Kişi owner@tokens.test', role: 'owner', avatar: null, prefs: {}, has_password: true, has_google: false } });
+    expect(await me.json()).toEqual({ user: { id: expect.stringMatching(UUID_V4), email: 'owner@tokens.test', name: 'Kişi owner@tokens.test', role: 'owner', avatar: null, prefs: {}, has_password: true, has_google: false } });
     expect(me.headers.get('set-cookie')).toBeNull();
   });
 

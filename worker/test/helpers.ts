@@ -7,7 +7,10 @@ import type { Role } from '../src/auth/http';
 // database, so each one bootstraps its own workspace owner.
 
 export const ORIGIN = 'https://ernation.test';
-const BOOT = 'test-bootstrap';
+/** Must match the fake BOOTSTRAP_SECRET binding in vitest.config.ts. */
+export const BOOT = 'test-bootstrap';
+/** The ids the app makes: random UUID v4, lowercase. */
+export const UUID_V4 = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 
 export const NOT_FOUND = { error: 'Sayfa bulunamadı.' };
 export const FORBIDDEN = { error: 'Bu işlem için izniniz yok.' };
@@ -16,6 +19,12 @@ export function b64url(bytes: Uint8Array) {
   let s = '';
   for (const b of bytes) s += String.fromCharCode(b);
   return btoa(s).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+
+export async function sha256Hex(data: string | Uint8Array<ArrayBuffer>) {
+  const buf = typeof data === 'string' ? new TextEncoder().encode(data) : data;
+  const d = new Uint8Array(await crypto.subtle.digest('SHA-256', buf));
+  return [...d].map((b) => b.toString(16).padStart(2, '0')).join('');
 }
 
 export type Who = { id: string; role: Role; cookie: string };

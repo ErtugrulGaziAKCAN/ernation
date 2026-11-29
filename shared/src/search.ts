@@ -8,5 +8,5 @@ export function normalizeForSearch(s: string): string {
     .replace(/[İIı]/g, 'i')
     .toLowerCase()
     .normalize('NFKD')
-    .replace(/[̀-ͯ]/g, '');
+    .replace(/[\u0300-\u036f]/g, '');
 }

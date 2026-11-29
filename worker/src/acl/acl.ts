@@ -1,7 +1,7 @@
 import { atLeast, effectiveLevel, LEVELS, type Level } from '@ernation/shared';
 import type { Context } from 'hono';
 import type { AppEnv } from '../env';
-import { fail, type Role } from '../auth/http';
+import { fail, UUID, type Role } from '../auth/http';
 import { requireUser } from '../auth/session';
 
 // The permission engine (spec §7). Every page carries an acl_id:
@@ -20,7 +20,7 @@ import { requireUser } from '../auth/session';
 
 export type Caller = { id: string; role: Role };
 
-export const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+export { UUID };
 
 export const PAGE_NOT_FOUND = 'Sayfa bulunamadı.';
 export const NO_PERMISSION = 'Bu işlem için izniniz yok.';

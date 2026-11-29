@@ -32,6 +32,7 @@ export const tr = {
     'davet-kullanilmis': 'Bu davet az önce kullanıldı. Yeniden giriş yapmayı deneyin.',
     'google-iptal': 'Google ile giriş iptal edildi.',
     'google-hata': 'Google ile giriş yapılamadı. Yeniden deneyin.',
+    'google-suresi-doldu': 'Google ile girişin süresi doldu. Yeniden deneyin.',
     'google-kapali': 'Google ile giriş bu çalışma alanında açık değil. Şifrenizle giriş yapın.',
   } as Record<string, string>,
   join: {

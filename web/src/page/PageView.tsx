@@ -12,9 +12,12 @@ import { EmojiPicker, randomEmoji } from './EmojiPicker';
 import { fullWidthPages } from './page-prefs';
 
 // A page: cover, icon, editable title (placeholder "Adsız"). The body editor
-// arrives with Plan 4. "Simge ekle" / "Kapak ekle" show on hover, like Notion.
+// arrives with Plan 4. "Simge ekle" shows on hover, like Notion; "Kapak ekle"
+// is hidden until Plan 4's page read returns the cover (ADD_COVER).
 
 const SAVE_MS = 300;
+/** "Kapak ekle" waits for Plan 4: covers are saved, but no read returns them yet (GET /api/tree has none), so a reload loses them on screen. */
+const ADD_COVER = false as boolean;
 
 /** Covers set in this session (GET /api/tree does not carry covers; Plan 4's page read will). */
 const covers = new Map<string, string | null>();
@@ -74,7 +77,7 @@ export function PageView({ page }: { page: TreePage }) {
                     <Smile size={16} /> {tr.page.addIcon}
                   </button>
                 )}
-                {!cover && (
+                {ADD_COVER && !cover && (
                   <button type="button" className="page-control" onClick={() => void changeCover(randomCover())}>
                     <Image size={16} /> {tr.page.addCover}
                   </button>

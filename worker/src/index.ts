@@ -3,6 +3,7 @@ import { HTTPException } from 'hono/http-exception';
 import pkg from '../package.json';
 import { shares, teamspaces } from './acl/routes';
 import { auth } from './auth/routes';
+import { purgeAuthLeftovers } from './auth/session';
 import { tokens } from './auth/tokens';
 import type { AppEnv, Env } from './env';
 import { pages, tree } from './pages/routes';
@@ -21,6 +22,14 @@ app.onError((err, c) => {
   return c.json({ error: 'Beklenmeyen bir hata oluştu.' }, 500);
 });
 
+// Unknown /api and /auth routes answer in JSON like every other error there
+// (other paths are the web app's static files and never reach the Worker).
+app.notFound((c) => {
+  const path = new URL(c.req.url).pathname;
+  if (path.startsWith('/api/') || path.startsWith('/auth/')) return c.json({ error: 'Bulunamadı.' }, 404);
+  return c.text('Not Found', 404);
+});
+
 app.get('/api/health', (c) => c.json({ ok: true, version: pkg.version }));
 app.route('/auth', auth);
 app.route('/api/tokens', tokens);
@@ -34,8 +43,9 @@ app.route('/api', tree);
 
 export default {
   fetch: app.fetch,
-  /** Daily cron (wrangler.jsonc triggers): empties trash older than 30 days. */
+  /** Daily cron (wrangler.jsonc triggers): empties trash older than 30 days, drops expired sessions and stale login backoff rows. */
   async scheduled(controller, env) {
     await purgeTrash(env.DB, controller.scheduledTime);
+    await purgeAuthLeftovers(env.DB, controller.scheduledTime);
   },
 } satisfies ExportedHandler<Env>;

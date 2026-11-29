@@ -1,13 +1,12 @@
 import { env, SELF } from 'cloudflare:test';
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { b64url, BOOT, ORIGIN, sha256Hex } from './helpers';
 import { safeNext } from '../src/auth/google';
 
 // A fake Google: the test generates its own RSA key at runtime (no key file is
 // ever committed), signs ID tokens with it and serves its JWKS. The Worker's
 // outgoing fetch() runs in this isolate, so a spy on globalThis.fetch stands in
 // for oauth2.googleapis.com and www.googleapis.com.
-const ORIGIN = 'https://ernation.test';
-const BOOT = 'test-bootstrap';
 // Must match the fake bindings in vitest.config.ts.
 const CLIENT_ID = 'test-client.apps.googleusercontent.test';
 const CLIENT_SECRET = 'fake-google-secret';
@@ -17,17 +16,9 @@ const KID = 'test-kid-1';
 const DAY = 86_400_000;
 
 const enc = new TextEncoder();
-function b64url(bytes: Uint8Array) {
-  let s = '';
-  for (const b of bytes) s += String.fromCharCode(b);
-  return btoa(s).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
-}
 const b64json = (v: unknown) => b64url(enc.encode(JSON.stringify(v)));
 async function sha256(data: string) {
   return new Uint8Array(await crypto.subtle.digest('SHA-256', enc.encode(data)));
-}
-async function sha256Hex(data: string) {
-  return [...(await sha256(data))].map((b) => b.toString(16).padStart(2, '0')).join('');
 }
 const rsa = () =>
   crypto.subtle.generateKey(
@@ -48,6 +39,7 @@ let seq = 0;
 let jwksCalls = 0;
 let tokenCalls = 0;
 let tokenStatus = 200;
+let jwksStatus = 200;
 
 async function signJwt(claims: Claims, header: Record<string, unknown> = { alg: 'RS256', kid: KID, typ: 'JWT' }, key = googleKey.privateKey) {
   const input = `${b64json(header)}.${b64json(claims)}`;
@@ -58,6 +50,7 @@ async function signJwt(claims: Claims, header: Record<string, unknown> = { alg: 
 async function fakeGoogle(url: string, init?: RequestInit): Promise<Response> {
   if (url === JWKS_URL) {
     jwksCalls++;
+    if (jwksStatus !== 200) return new Response('Hizmet geçici olarak kullanılamıyor', { status: jwksStatus });
     return Response.json(jwks, { headers: { 'cache-control': 'public, max-age=20000' } });
   }
   if (url === TOKEN_URL) {
@@ -158,6 +151,7 @@ beforeAll(async () => {
 
 beforeEach(() => {
   tokenStatus = 200;
+  jwksStatus = 200;
   const real = globalThis.fetch;
   vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
     const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
@@ -253,11 +247,42 @@ describe('Google sign-in', () => {
     expect(cookie(wrong, 'ern_oauth')).toBe('ern_oauth=; HttpOnly; Secure; SameSite=Lax; Path=/auth/google; Max-Age=0');
     expect(cookie(wrong, 'ern_session')).toBeNull();
 
-    const noCookie = await get(`/auth/google/callback?code=code-state&state=${s.state}`);
-    expect(noCookie.status).toBe(400);
     const noState = await get('/auth/google/callback?code=code-state', s.oauthCookie);
     expect(noState.status).toBe(400);
     expect(tokenCalls).toBe(calls);
+  });
+
+  it('a missing, expired or unreadable flow cookie sends the browser back to sign-in with a clear message', async () => {
+    const calls = tokenCalls;
+    const s = await start();
+    codes.set('code-expired', { claims: baseClaims(s, 'x@example.test', 'sub-x'), challenge: s.challenge });
+    // The browser dropped the cookie after its 10 minutes (or never had it).
+    expectRefused(await get(`/auth/google/callback?code=code-expired&state=${s.state}`), 'google-suresi-doldu');
+    expectRefused(await get(`/auth/google/callback?code=code-expired&state=${s.state}`, 'ern_oauth=bozuk'), 'google-suresi-doldu');
+    expect(tokenCalls).toBe(calls);
+  });
+
+  it('Google failures are logged with the status and Google error code only (no body, code or secret)', async () => {
+    const logs: string[] = [];
+    vi.spyOn(console, 'error').mockImplementation((...a: unknown[]) => void logs.push(a.map(String).join(' ')));
+    tokenStatus = 400;
+    expectRefused(await signIn('x@example.test', 'sub-logged'), 'google-hata');
+    expect(logs).toHaveLength(1);
+    expect(logs[0]).toContain('400');
+    expect(logs[0]).toContain('invalid_grant');
+    tokenStatus = 200;
+    await env.DB.prepare("DELETE FROM meta WHERE key = 'google_jwks'").run();
+    jwksStatus = 503;
+    await invite('jwks-down@example.test', 'member');
+    expectRefused(await signIn('jwks-down@example.test', 'sub-jwks'), 'google-hata');
+    jwksStatus = 200;
+    expect(logs).toHaveLength(2);
+    expect(logs[1]).toContain('503');
+    for (const line of logs) {
+      expect(line).not.toContain(CLIENT_SECRET);
+      expect(line).not.toMatch(/code-\d+/);
+      expect(line).not.toContain('Hizmet');
+    }
   });
 
   it('an unverified Google email is refused', async () => {

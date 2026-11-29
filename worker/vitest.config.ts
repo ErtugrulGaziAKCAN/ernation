@@ -18,5 +18,6 @@ export default defineConfig({
       },
     }),
   ],
-  test: { setupFiles: ['./test/apply-migrations.ts'] },
+  // 20 s: a page test once hit the 5 s default on a slow CI runner (1.2 s locally).
+  test: { setupFiles: ['./test/apply-migrations.ts'], testTimeout: 20_000 },
 });

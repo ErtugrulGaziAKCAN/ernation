@@ -1,7 +1,7 @@
 import { Hono, type Context } from 'hono';
 import type { AppEnv } from '../env';
 import { fromBase64url, sha256Hex, textEqual } from './crypto';
-import { cleanName, fail, jsonBody, normalizeEmail, requireJson, ROLES, type Role } from './http';
+import { cleanName, fail, jsonBody, normalizeEmail, requireJson, ROLES, SESSION_REQUIRED, UUID, type Role } from './http';
 import { requireInviteablePage } from '../acl/share';
 import { google } from './google';
 import { createInvite, createReset, inviteUrl, joinInvite, PAGE_LEVELS } from './invites';
@@ -11,7 +11,6 @@ import { clearSessionCookie, newSession, requireUser, sessionToken, setSessionCo
 export const auth = new Hono<AppEnv>();
 
 const MAX_BODY = 4096;
-const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 
 // Every POST must be a small JSON object. Requiring application/json means a
 // cross-site form cannot post here without a CORS preflight (login CSRF).
@@ -133,7 +132,7 @@ auth.get('/me', async (c) => {
        'has_password', json(CASE WHEN pw_hash IS NULL THEN 'false' ELSE 'true' END),
        'has_google', json(CASE WHEN google_sub IS NULL THEN 'false' ELSE 'true' END)) AS user FROM users WHERE id = ?1`,
   ).bind(me.id, me.role).first<{ user: string }>();
-  if (!row) fail(401, 'Oturum açmanız gerekiyor.');
+  if (!row) fail(401, SESSION_REQUIRED);
   return c.body(`{"user":${row.user}}`, 200, { 'content-type': 'application/json; charset=UTF-8' });
 });
 

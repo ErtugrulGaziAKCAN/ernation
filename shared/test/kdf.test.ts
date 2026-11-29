@@ -13,6 +13,14 @@ describe('deriveClientKey', () => {
     expect(key).toMatch(/^[A-Za-z0-9_-]{43}$/);
   });
 
+  it('NFC-normalizes the password first: a decomposed "ş" (s + U+0327) gives the key of the composed one', async () => {
+    const salt = b64url(new Uint8Array(16).fill(3));
+    const composed = 'Bi\u015fey';
+    const decomposed = 'Bis\u0327ey';
+    expect(decomposed).not.toBe(composed);
+    expect(await deriveClientKey(decomposed, salt)).toBe(await deriveClientKey(composed, salt));
+  });
+
   it('depends on the salt', async () => {
     const a = await deriveClientKey('aynı', b64url(new Uint8Array(16).fill(1)));
     const b = await deriveClientKey('aynı', b64url(new Uint8Array(16).fill(2)));

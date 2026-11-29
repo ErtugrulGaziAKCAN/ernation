@@ -1,26 +1,14 @@
 import { env, SELF } from 'cloudflare:test';
 import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
+import { b64url, BOOT, ORIGIN, sha256Hex, UUID_V4 } from './helpers';
 
 // The server only ever sees the 32-byte key the browser derives with
 // deriveClientKey (PBKDF2, 600000 rounds; tested in shared/test/kdf.test.ts).
 // workerd caps PBKDF2 at 100000 rounds, so these tests stand in a SHA-256 of
 // the password for the derived key: same shape, same server path.
-const ORIGIN = 'https://ernation.test';
-const BOOT = 'test-bootstrap';
 const DAY = 86_400_000;
 const B64URL = /^[A-Za-z0-9_-]+$/;
-const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 
-function b64url(bytes: Uint8Array) {
-  let s = '';
-  for (const b of bytes) s += String.fromCharCode(b);
-  return btoa(s).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
-}
-async function sha256Hex(data: string | Uint8Array<ArrayBuffer>) {
-  const buf = typeof data === 'string' ? new TextEncoder().encode(data) : data;
-  const d = new Uint8Array(await crypto.subtle.digest('SHA-256', buf));
-  return [...d].map((b) => b.toString(16).padStart(2, '0')).join('');
-}
 async function testKey(password: string) {
   return b64url(new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(`ernation-test:${password}`))));
 }
@@ -94,7 +82,7 @@ describe('auth', () => {
     expect(sessionToken).toMatch(/^[A-Za-z0-9_-]{43}$/);
     expect(res.headers.get('set-cookie')).toBe(`ern_session=${sessionToken}; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=2592000`);
     const { user } = (await res.json()) as { user: Record<string, string> };
-    expect(user).toEqual({ id: expect.stringMatching(UUID), email: 'ada@example.test', name: 'Ada', role: 'member' });
+    expect(user).toEqual({ id: expect.stringMatching(UUID_V4), email: 'ada@example.test', name: 'Ada', role: 'member' });
 
     const me = await get('/auth/me', cookieOf(res));
     expect(me.status).toBe(200);

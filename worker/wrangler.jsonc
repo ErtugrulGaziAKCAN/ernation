@@ -3,7 +3,8 @@
   "main": "src/index.ts",
   "compatibility_date": "2026-08-22",
   "compatibility_flags": ["nodejs_compat"],
-  // Daily at 03:17 UTC: pages in the trash for over 30 days are deleted for good.
+  // Daily at 03:17 UTC: pages in the trash for over 30 days are deleted for good;
+  // expired sessions and day-old login backoff rows are dropped.
   "triggers": { "crons": ["17 3 * * *"] },
   "build": {
     "command": "cd \"$(git rev-parse --show-toplevel)\" && npm run build -w web"

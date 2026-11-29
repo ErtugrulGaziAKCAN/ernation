@@ -1,7 +1,7 @@
 import { Hono } from 'hono';
 import type { AppEnv } from '../env';
 import { randomToken, sha256Hex } from './crypto';
-import { cleanLabel, fail, jsonBody, requireJson } from './http';
+import { cleanLabel, fail, jsonBody, requireJson, UUID } from './http';
 import { requireUser } from './session';
 
 export const tokens = new Hono<AppEnv>();
@@ -10,7 +10,6 @@ const MAX_BODY = 1024;
 const MAX_LABEL = 60;
 /** Active tokens per user, so the table cannot be filled without bound. */
 const MAX_ACTIVE = 50;
-const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 
 // Responses carry secrets or secret-adjacent data: never cached.
 tokens.use('*', async (c, next) => {

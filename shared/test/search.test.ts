@@ -9,6 +9,10 @@ describe('normalizeForSearch', () => {
     expect(normalizeForSearch('İş Ağacı 🧪')).toBe('is agaci 🧪');
     expect(normalizeForSearch('ÇĞÖŞÜ çğöşü')).toBe('cgosu cgosu');
   });
+  it('strips combining marks given apart from their letter', () => {
+    expect(normalizeForSearch('Bis\u0327ey')).toBe('bisey');
+    expect(normalizeForSearch('cafe\u0301')).toBe('cafe');
+  });
   it('leaves an empty string and plain ASCII alone', () => {
     expect(normalizeForSearch('')).toBe('');
     expect(normalizeForSearch('hello world')).toBe('hello world');

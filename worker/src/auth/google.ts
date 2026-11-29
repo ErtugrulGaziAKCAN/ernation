@@ -39,6 +39,7 @@ type Refusal =
   | 'davet-kullanilmis' // the invite was used by a racing sign-in
   | 'google-iptal' // the user cancelled on Google's page
   | 'google-hata' // code exchange or ID token check failed
+  | 'google-suresi-doldu' // the 10-minute flow cookie is gone (expired or missing)
   | 'google-kapali'; // Google sign-in is not configured
 
 /**
@@ -106,12 +107,15 @@ google.get('/callback', async (c) => {
   c.header('Cache-Control', 'no-store');
   // The flow cookie is single-use: every answer from here clears it.
   c.header('Set-Cookie', `${OAUTH_COOKIE}=; ${OAUTH_ATTRS}; Max-Age=0`, { append: true });
-  const flow = readFlow(getCookie(c, OAUTH_COOKIE));
-  const state = c.req.query('state');
-  if (!flow || !state || !(await textEqual(state, flow.state))) {
-    return c.json({ error: 'Google ile giriş isteği geçersiz ya da süresi dolmuş. Yeniden deneyin.' }, 400);
-  }
   const refuse = (code: Refusal) => c.redirect(`/login?error=${code}`, 302);
+  const flow = readFlow(getCookie(c, OAUTH_COOKIE));
+  // No readable flow cookie: its 10 minutes ran out (or it never came back); start over from sign-in.
+  if (!flow) return refuse('google-suresi-doldu');
+  const state = c.req.query('state');
+  // A live flow whose state does not match is not ours to continue (CSRF or a stale tab): a plain 400.
+  if (!state || !(await textEqual(state, flow.state))) {
+    return c.json({ error: 'Google ile giriş isteği geçersiz. Yeniden deneyin.' }, 400);
+  }
   if (c.req.query('error') !== undefined) return refuse('google-iptal');
   const clientId = c.env.GOOGLE_CLIENT_ID;
   const clientSecret = c.env.GOOGLE_CLIENT_SECRET;
@@ -186,6 +190,21 @@ google.get('/callback', async (c) => {
   return c.redirect(flow.next, 302);
 });
 
+/**
+ * Google's short `error` code of a failed answer (e.g. invalid_grant), for the
+ * Worker log: never the body itself, which may echo request details.
+ */
+async function googleError(res: Response): Promise<string> {
+  try {
+    const text = await res.text();
+    if (text.length > MAX_TOKEN_RESPONSE) return '-';
+    const e = (JSON.parse(text) as { error?: unknown }).error;
+    return typeof e === 'string' && /^[a-z_]{1,64}$/.test(e) ? e : '-';
+  } catch {
+    return '-';
+  }
+}
+
 /** Trade the code (with the PKCE verifier) for Google's ID token; null on any failure. */
 async function exchangeCode(code: string, verifier: string, clientId: string, clientSecret: string, redirect: string): Promise<string | null> {
   try {
@@ -201,12 +220,16 @@ async function exchangeCode(code: string, verifier: string, clientId: string, cl
         redirect_uri: redirect,
       }).toString(),
     });
-    if (!res.ok) return null;
+    if (!res.ok) {
+      console.error(`google token endpoint: HTTP ${res.status} ${await googleError(res)}`);
+      return null;
+    }
     const text = await res.text();
     if (text.length > MAX_TOKEN_RESPONSE) return null;
     const body = JSON.parse(text) as { id_token?: unknown };
     return typeof body.id_token === 'string' ? body.id_token : null;
-  } catch {
+  } catch (e) {
+    console.error(`google token endpoint: ${(e as Error).name}`);
     return null;
   }
 }
@@ -255,14 +278,18 @@ async function fetchKeys(db: D1Database, now: number): Promise<Jwk[] | null> {
   let keys: Jwk[];
   try {
     const res = await fetch(JWKS_URL, { headers: { accept: 'application/json' } });
-    if (!res.ok) return null;
+    if (!res.ok) {
+      console.error(`google jwks: HTTP ${res.status} ${await googleError(res)}`);
+      return null;
+    }
     const body = (await res.json()) as { keys?: unknown };
     if (!Array.isArray(body.keys)) return null;
     keys = (body.keys as Record<string, unknown>[])
       .filter((k) => k && k.kty === 'RSA' && (k.alg === undefined || k.alg === 'RS256') && (k.use === undefined || k.use === 'sig'))
       .filter((k) => typeof k.kid === 'string' && typeof k.n === 'string' && typeof k.e === 'string')
       .map((k) => ({ kid: k.kid as string, n: k.n as string, e: k.e as string }));
-  } catch {
+  } catch (e) {
+    console.error(`google jwks: ${(e as Error).name}`);
     return null;
   }
   if (!keys.length) return null;

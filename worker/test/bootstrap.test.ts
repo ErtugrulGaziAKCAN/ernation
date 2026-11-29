@@ -1,19 +1,9 @@
 import { env, SELF } from 'cloudflare:test';
 import { describe, expect, it } from 'vitest';
+import { b64url, BOOT, ORIGIN, sha256Hex } from './helpers';
 
 // Own file: these tests need a database with no users (one DB per test file).
-const ORIGIN = 'https://ernation.test';
-const BOOT = 'test-bootstrap';
 
-function b64url(bytes: Uint8Array) {
-  let s = '';
-  for (const b of bytes) s += String.fromCharCode(b);
-  return btoa(s).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
-}
-async function sha256Hex(s: string) {
-  const d = new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(s)));
-  return [...d].map((b) => b.toString(16).padStart(2, '0')).join('');
-}
 const rand32 = () => b64url(crypto.getRandomValues(new Uint8Array(32)));
 const post = (path: string, body: unknown, headers: Record<string, string> = {}) =>
   SELF.fetch(ORIGIN + path, { method: 'POST', headers: { 'content-type': 'application/json', ...headers }, body: JSON.stringify(body) });

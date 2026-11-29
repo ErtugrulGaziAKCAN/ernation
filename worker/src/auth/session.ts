@@ -2,7 +2,7 @@ import type { Context } from 'hono';
 import { getCookie } from 'hono/cookie';
 import type { AppEnv } from '../env';
 import { fromBase64url, randomToken, sha256Hex } from './crypto';
-import { fail, type Role } from './http';
+import { fail, SESSION_REQUIRED, type Role } from './http';
 
 export type User = { id: string; email: string; name: string; role: Role };
 /** The caller: `via` says which credential proved it; `tokenLabel` names an access token. */
@@ -115,7 +115,20 @@ export async function requireUser(c: Context<AppEnv>): Promise<AuthUser> {
     const s = token ? await userFromSession(c, token) : null;
     user = s && { ...s, via: 'session' };
   }
-  if (!user) fail(401, 'Oturum açmanız gerekiyor.');
+  if (!user) fail(401, SESSION_REQUIRED);
   c.set('user', user);
   return user;
+}
+
+/**
+ * Daily cron cleanup of sign-in leftovers: sessions past their expiry, and
+ * login backoff rows (login_attempts) whose last failure is over a day old and
+ * that hold no running lockout. One batched D1 call.
+ */
+export async function purgeAuthLeftovers(db: D1Database, now: number) {
+  const [sessions, attempts] = await db.batch([
+    db.prepare('DELETE FROM sessions WHERE expires_at <= ?').bind(now),
+    db.prepare('DELETE FROM login_attempts WHERE last_failure_at < ?1 AND locked_until <= ?2').bind(now - 86_400_000, now),
+  ]);
+  return { sessions: sessions?.meta.changes ?? 0, attempts: attempts?.meta.changes ?? 0 };
 }
