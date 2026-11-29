@@ -1,7 +1,7 @@
 import { env, SELF } from 'cloudflare:test';
-import { describe, expect, it } from 'vitest';
-import { beforeAll } from 'vitest';
+import { beforeAll, describe, expect, it } from 'vitest';
 import { bootstrapOwner, mintToken, newUser, ORIGIN, send, type Who } from './helpers';
+import { rpc } from './mcp-helpers';
 
 let owner: Who;
 beforeAll(async () => {
@@ -47,6 +47,7 @@ describe('pending accounts', () => {
     const me = await send('GET', '/auth/me', who);
     expect(me.status).toBe(200);
     expect(((await me.json()) as { user: { status: string } }).user.status).toBe('pending');
+    expect((await send('POST', '/auth/logout-all', who, {})).status).toBe(200);
     expect((await send('POST', '/auth/logout', who, {})).status).toBe(200);
   });
 
@@ -59,5 +60,13 @@ describe('pending accounts', () => {
     const res = await send('GET', '/api/tree', null, undefined, { authorization: `Bearer ${token}` });
     expect(res.status).toBe(403);
     expect(((await res.json()) as { code: string }).code).toBe('account_pending');
+  });
+
+  it('a pending account is refused on /mcp with its access token', async () => {
+    const person = await newUser(owner, 'mcp@example.com', 'member');
+    const token = await mintToken(person);
+    expect((await rpc(token, 'tools/list')).status).toBe(200);
+    await env.DB.prepare("UPDATE users SET status = 'pending' WHERE id = ?").bind(person.id).run();
+    expect((await rpc(token, 'tools/list')).status).toBe(401);
   });
 });

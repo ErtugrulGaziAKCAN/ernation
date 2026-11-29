@@ -504,3 +504,13 @@ describe('KV use (spec §12: free plan 1,000 writes and 100,000 reads a day)', (
     expect(tokenOnly.ops).toEqual({ get: 0, put: 0, delete: 0, list: 0 });
   });
 });
+
+describe('pending accounts', () => {
+  it('an OAuth connection stops working once the account is pending', async () => {
+    const person = await newUser(owner, 'pending-oauth@oauth.test', 'member');
+    const { access_token } = await connect(person, 'Claude');
+    expect((await rpc(access_token, 'tools/list')).status).toBe(200);
+    await env.DB.prepare("UPDATE users SET status = 'pending' WHERE id = ?").bind(person.id).run();
+    expect((await rpc(access_token, 'tools/list')).status).toBe(401);
+  });
+});
