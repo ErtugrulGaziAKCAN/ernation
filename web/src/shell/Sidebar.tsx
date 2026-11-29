@@ -1,8 +1,9 @@
-import { ChevronsLeft, ChevronDown, Home, Inbox, Search, Settings, SquarePen, Trash2 } from 'lucide-react';
+import { ChevronsLeft, ChevronDown, Home, Inbox, LayoutGrid, Search, Settings, SquarePen, Trash2 } from 'lucide-react';
 import { useRef, useState, type DragEvent, type ReactNode } from 'react';
 import type { User } from '../api';
 import { tr } from '../i18n/tr';
 import { navigate } from '../router';
+import { openTeamspaceView } from '../teamspaces/teamspace-ui';
 import { createPage, movePage } from './actions';
 import { InboxPanel } from './InboxPanel';
 import { acceptsDrag, PageTree, type TreeContext } from './PageTree';
@@ -16,7 +17,8 @@ import { childrenOf, privateKey, type Model } from './tree-model';
 import { WorkspaceMenu } from './WorkspaceMenu';
 
 // The Notion-style sidebar, in Notion's order: workspace menu, Ara, Ana sayfa,
-// Gelen Kutusu; sections Son açılanlar, Favoriler, Teamspace'ler, Paylaşılanlar, Özel; then
+// Gelen Kutusu; sections Son açılanlar, Favoriler, Teamspace'ler (with "Teamspace'lere göz at"
+// and a hover "+" that creates one), Paylaşılanlar, Özel; then
 // Ayarlar (opens with Task 13), Çöp kutusu. Şablonlar stays hidden until Plan 3.
 
 export function Sidebar(props: { user: User; model: Model; activePageId: string | null; floating?: boolean; onLeave?: () => void }) {
@@ -103,11 +105,12 @@ export function Sidebar(props: { user: User; model: Model; activePageId: string 
             <PageTree ctx={{ ...ctx, section: 'favorites' }} ids={model.favorites} depth={0} favoritesRoot />
           </SidebarSection>
         )}
-        {model.teamspaces.length > 0 && (
-          <SidebarSection id="teamspaces" label={tr.sidebar.teamspaces}>
+        {!isGuest && (
+          <SidebarSection id="teamspaces" label={tr.sidebar.teamspaces} onAdd={() => openTeamspaceView({ kind: 'create' })} addLabel={tr.sidebar.addTeamspace}>
             {model.teamspaces.map((ts) => (
               <TeamspaceTree key={ts.id} ts={ts} ctx={ctx} />
             ))}
+            <NavRow icon={<LayoutGrid size={16} />} label={tr.sidebar.browseTeamspaces} muted onClick={() => openTeamspaceView({ kind: 'browse' })} />
           </SidebarSection>
         )}
         {model.shared.length > 0 && (
@@ -135,12 +138,12 @@ export function Sidebar(props: { user: User; model: Model; activePageId: string 
   );
 }
 
-function NavRow(props: { icon: ReactNode; label: string; onClick?: (el: HTMLElement) => void; active?: boolean; disabled?: boolean; title?: string }) {
-  const { icon, label, onClick, active, disabled, title } = props;
+function NavRow(props: { icon: ReactNode; label: string; onClick?: (el: HTMLElement) => void; active?: boolean; disabled?: boolean; title?: string; muted?: boolean }) {
+  const { icon, label, onClick, active, disabled, title, muted } = props;
   return (
     <button
       type="button"
-      className={`row nav-row${active ? ' active' : ''}`}
+      className={`row nav-row${active ? ' active' : ''}${muted ? ' muted' : ''}`}
       disabled={disabled}
       aria-disabled={disabled}
       title={title}

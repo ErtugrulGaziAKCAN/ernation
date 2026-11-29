@@ -156,6 +156,37 @@ describe('teamspaces', () => {
     expect(await levelOn(env.DB, bob, page)).toBe('full');
   });
 
+  it('GET /api/teamspaces/:id gives the settings screen its teamspace, members and default levels', async () => {
+    const ts = await createTeamspace(alice, 'Ayrıntı', 'closed');
+    expect((await send('POST', `/api/teamspaces/${ts}/members`, alice, { user_id: bob.id, role: 'member' })).status).toBe(200);
+    expect((await send('PATCH', `/api/teamspaces/${ts}`, alice, { description: 'Ne yaptığımız', levels: { members: 'edit' } })).status).toBe(200);
+    const res = await send('GET', `/api/teamspaces/${ts}`, bob);
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as {
+      teamspace: Ts & { description: string | null; can_manage: boolean };
+      members: { id: string; name: string; email: string; role: string }[];
+      levels: Record<string, string>;
+    };
+    expect(body.teamspace).toMatchObject({ id: ts, name: 'Ayrıntı', description: 'Ne yaptığımız', access: 'closed', role: 'member', can_manage: false });
+    expect(body.members).toEqual([
+      { id: alice.id, name: 'Kişi alice@ts.test', email: 'alice@ts.test', role: 'owner' },
+      { id: bob.id, name: 'Kişi bob@ts.test', email: 'bob@ts.test', role: 'member' },
+    ]);
+    expect(body.levels).toEqual({ owners: 'full', members: 'edit', everyone: 'none' });
+    // Its owner and the workspace owner may manage it.
+    for (const who of [alice, owner]) {
+      const r = (await (await send('GET', `/api/teamspaces/${ts}`, who)).json()) as { teamspace: { can_manage: boolean } };
+      expect(r.teamspace.can_manage).toBe(true);
+    }
+    // A private teamspace is missing for a non-member (the workspace owner too) and for guests; bad ids are 404.
+    const priv = await createTeamspace(alice, 'Gizli Ayrıntı', 'private');
+    for (const [who, id] of [[owner, priv], [guest, ts], [alice, 'not-a-uuid']] as const) {
+      const r = await send('GET', `/api/teamspaces/${id}`, who);
+      expect(r.status).toBe(404);
+      expect(await r.json()).toEqual({ error: 'Teamspace bulunamadı.' });
+    }
+  });
+
   it('a new member is added to the default teamspace', async () => {
     expect(await members(general)).toEqual(
       expect.arrayContaining([{ user_id: owner.id, role: 'owner' }, { user_id: alice.id, role: 'member' }, { user_id: bob.id, role: 'member' }]),

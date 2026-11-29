@@ -10,13 +10,15 @@ export function SidebarSection(props: {
   id: string;
   label: string;
   onAdd?: () => void;
+  /** Name of the hover "+" (default: Sayfa ekle). */
+  addLabel?: string;
   /** Dropping a page on the header (e.g. into Private). */
   onDragOver?: (e: DragEvent<HTMLDivElement>) => void;
   onDrop?: (e: DragEvent<HTMLDivElement>) => void;
   dropping?: boolean;
   children: ReactNode;
 }) {
-  const { id, label, onAdd, onDragOver, onDrop, dropping, children } = props;
+  const { id, label, onAdd, addLabel, onDragOver, onDrop, dropping, children } = props;
   const collapsed = !!collapsedSections.use()[id];
   return (
     <section className="sidebar-section" data-testid={`section-${id}`} aria-label={label}>
@@ -26,7 +28,7 @@ export function SidebarSection(props: {
         </button>
         {onAdd && (
           <span className="row-actions">
-            <button type="button" className="row-button" aria-label={tr.sidebar.addPage} onClick={onAdd}>
+            <button type="button" className="row-button" aria-label={addLabel ?? tr.sidebar.addPage} title={addLabel ?? tr.sidebar.addPage} onClick={onAdd}>
               <Plus size={16} />
             </button>
           </span>

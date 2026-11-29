@@ -19,7 +19,11 @@ export default defineConfig({
     viewport: { width: 1280, height: 800 },
     ...devices['Desktop Chrome'],
   },
-  projects: [{ name: 'chromium', use: { ...devices['Desktop Chrome'], viewport: { width: 1280, height: 800 } } }],
+  // shell.spec.ts bootstraps the workspace (owner, member, the Genel teamspace); share.spec.ts signs those people in.
+  projects: [
+    { name: 'shell', testMatch: 'shell.spec.ts', use: { ...devices['Desktop Chrome'], viewport: { width: 1280, height: 800 } } },
+    { name: 'share', testMatch: 'share.spec.ts', dependencies: ['shell'], use: { ...devices['Desktop Chrome'], viewport: { width: 1280, height: 800 } } },
+  ],
   webServer: {
     command: 'node e2e/serve.mjs',
     url: `http://localhost:${port}/api/health`,

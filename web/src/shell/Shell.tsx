@@ -4,6 +4,7 @@ import { tr } from '../i18n/tr';
 import { HomeView, NotFoundView } from '../page/StateViews';
 import { PageView } from '../page/PageView';
 import { navigate, pagePath, useRoute } from '../router';
+import { TeamspaceWindows } from '../teamspaces/TeamspaceWindows';
 import { Toasts } from '../ui/toast';
 import { createPage } from './actions';
 import { Sidebar } from './Sidebar';
@@ -120,6 +121,7 @@ export function Shell({ user }: { user: User }) {
           {model && active.pageId && (page ? <PageView key={page.id} page={page} /> : <NotFoundView />)}
         </main>
       </div>
+      {user.role !== 'guest' && <TeamspaceWindows meId={user.id} />}
       <Toasts />
     </div>
   );

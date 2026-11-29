@@ -28,15 +28,31 @@ function inheritedFrom(page: PageInfo): Inherited {
   return { kind: 'teamspace', id: page.space_id, name: page.ts_name };
 }
 
-/** GET …/share: everyone who can see the page sees how it inherits; only `full` sees others' grants. One D1 round trip. */
+/**
+ * GET …/share: everyone who can see the page sees how it inherits; only `full`
+ * sees others' grants, the page's teamspace (what the menu may add: null for a
+ * private page) and the page's pending guest invites (unused, unexpired, email
+ * still without an account; one per email, its latest). One D1 round trip.
+ */
 export async function shareState(db: D1Database, me: AuthUser, pageId: string) {
-  const access = liveLevel((await pageAccess(db, me, pageId)).access, 'view');
+  const pending = db.prepare(
+    `SELECT email, level, MAX(expires_at) AS latest FROM invites i
+     WHERE page_id = ?1 AND role = 'guest' AND used_at IS NULL AND expires_at > ?2
+       AND NOT EXISTS (SELECT 1 FROM users u WHERE u.email = i.email)
+     GROUP BY email ORDER BY email`,
+  ).bind(pageId, Date.now());
+  const { access: found, extra } = await pageAccess(db, me, pageId, [pending]);
+  const access = liveLevel(found, 'view');
   const { page, grants, principals, level } = access;
   // Below full, only the grants that give the caller access (their own way in).
   const mine = (g: Grant) => g.level !== 'none' && principals.includes(g.principal);
   // The implicit p: grant is synthesized without a name; only its owner sees it.
   const shown = (level === 'full' ? grants : grants.filter(mine)).map((g) => (g.name === null && g.principal === `u:${me.id}` ? { ...g, name: me.name } : g));
-  return { custom: page.perm_custom === 1, inherited_from: inheritedFrom(page), grants: shown };
+  const state = { custom: page.perm_custom === 1, inherited_from: inheritedFrom(page), grants: shown };
+  if (level !== 'full') return state;
+  const teamspace = page.space_kind === 'teamspace' ? { id: page.space_id, name: page.ts_name, access: page.ts_access } : null;
+  const invites = ((extra[0]?.results ?? []) as { email: string; level: string }[]).map(({ email, level }) => ({ email, level }));
+  return { ...state, teamspace, pending: invites };
 }
 
 /** `checkLevel`, and 404 for a page in the trash. */

@@ -1,8 +1,9 @@
 import { ChevronsRight, FileText, Lock, MoreHorizontal, MoveHorizontal, Star } from 'lucide-react';
-import { Fragment, useState, type ReactNode } from 'react';
+import { Fragment, useEffect, useState, type ReactNode } from 'react';
 import type { TreePage } from '../api';
 import { tr } from '../i18n/tr';
 import { fullWidthPages, toggleFullWidth } from '../page/page-prefs';
+import { ShareMenu } from '../share/ShareMenu';
 import { MenuItem } from '../ui/Popover';
 import { openPage, setFavorite } from './actions';
 import { RowMenu } from './RowMenu';
@@ -10,11 +11,14 @@ import { TeamspaceIcon } from './TeamspaceIcon';
 import { ancestors, rootOf, type Model } from './tree-model';
 
 // The 44 px bar above a page: breadcrumb (space / ancestors / page), then
-// Paylaş (opens with Task 12), the favorite star and the "⋯" page menu.
+// Paylaş (the share menu), the favorite star and the "⋯" page menu.
 
 export function Topbar(props: { model: Model | null; page: TreePage | null; meId: string; sidebarCollapsed: boolean; onExpandSidebar: () => void; onPeek: () => void }) {
   const { model, page, meId, sidebarCollapsed, onExpandSidebar, onPeek } = props;
   const [menu, setMenu] = useState<HTMLElement | null>(null);
+  const [share, setShare] = useState<HTMLElement | null>(null);
+  // The share menu belongs to the page it was opened on.
+  useEffect(() => setShare(null), [page?.id]);
   const fullWidth = fullWidthPages.use();
   const favorite = !!page && !!model?.favorites.includes(page.id);
 
@@ -30,7 +34,13 @@ export function Topbar(props: { model: Model | null; page: TreePage | null; meId
       </nav>
       {page && (
         <div className="topbar-actions">
-          <button type="button" className="share-button" disabled title={tr.topbar.shareSoon}>
+          <button
+            type="button"
+            className={`share-button${share ? ' open' : ''}`}
+            aria-haspopup="dialog"
+            aria-expanded={!!share}
+            onClick={(e) => setShare(share ? null : e.currentTarget)}
+          >
             {tr.topbar.share}
           </button>
           <button
@@ -47,6 +57,7 @@ export function Topbar(props: { model: Model | null; page: TreePage | null; meId
           </button>
         </div>
       )}
+      {share && page && <ShareMenu key={page.id} anchor={share} page={page} meId={meId} onClose={() => setShare(null)} />}
       {menu && page && model && (
         <RowMenu
           anchor={menu}

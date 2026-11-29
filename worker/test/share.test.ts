@@ -36,6 +36,9 @@ describe('sharing', () => {
         { principal: `to:${ts}`, level: 'full', name: 'Ürün' },
         { principal: 'w', level: 'none', name: null },
       ],
+      // Only for full callers: the page's teamspace (what the menu may add) and pending guest invites.
+      teamspace: { id: ts, name: 'Ürün', access: 'closed' },
+      pending: [],
     });
 
     expect((await put(alice, page, `u:${bob.id}`, 'edit')).status).toBe(200);
@@ -172,6 +175,36 @@ describe('sharing', () => {
     expect((await env.DB.prepare('SELECT COUNT(*) AS n FROM teamspace_members WHERE user_id = ?').bind(guest.id).first())?.n).toBe(0);
   });
 
+  it('the share menu lists pending guest invites of the page to full callers only', async () => {
+    const page = await insertPage({ title: 'Bekleyen davetler', createdBy: alice.id, teamspace: ts });
+    expect((await put(alice, page, `u:${bob.id}`, 'edit')).status).toBe(200);
+    expect((await put(alice, page, 'Bekleyen@Example.test', 'comment')).status).toBe(200);
+    // A second invite for the same email shows once, with its latest level.
+    expect((await put(alice, page, 'bekleyen@example.test', 'view')).status).toBe(200);
+    const joiner = (await (await put(alice, page, 'katilan@example.test', 'edit')).json()) as { url: string };
+    // An invite for another page and an expired one are not listed.
+    const other = await insertPage({ title: 'Başka', createdBy: alice.id, teamspace: ts });
+    expect((await put(alice, other, 'baska@example.test', 'view')).status).toBe(200);
+    expect((await put(alice, page, 'eski@example.test', 'view')).status).toBe(200);
+    await env.DB.prepare("UPDATE invites SET expires_at = 1 WHERE email = 'eski@example.test'").run();
+
+    const full = await share(alice, page);
+    expect(full.body.pending).toEqual([
+      { email: 'bekleyen@example.test', level: 'view' },
+      { email: 'katilan@example.test', level: 'edit' },
+    ]);
+    // Below full: neither the pending invites nor the teamspace.
+    const low = await share(bob, page);
+    expect(low.status).toBe(200);
+    expect(low.body).not.toHaveProperty('pending');
+    expect(low.body).not.toHaveProperty('teamspace');
+    // Once used, an invite is no longer pending; its guest is a grant instead.
+    const guest = await joinWith(joiner.url, 'Katılan');
+    const after = await share(alice, page);
+    expect(after.body.pending).toEqual([{ email: 'bekleyen@example.test', level: 'view' }]);
+    expect(after.body.grants).toContainEqual({ principal: `u:${guest.id}`, level: 'edit', name: 'Katılan' });
+  });
+
   it('a guest invite joins without the page when the inviter lost full access', async () => {
     const page = await insertPage({ title: 'Geri alınan', createdBy: alice.id, teamspace: ts });
     expect((await put(alice, page, `u:${bob.id}`, 'full')).status).toBe(200);
@@ -219,6 +252,8 @@ describe('share fixes', () => {
     const below = await insertPage({ title: 'Altı', createdBy: alice.id, parent: priv });
     const res = await put(alice, priv, 'ozel-misafir@example.test', 'comment');
     expect(res.status).toBe(200);
+    // Its owner's menu: no teamspace to add, the invite pending until it is used.
+    expect((await share(alice, priv)).body).toMatchObject({ teamspace: null, pending: [{ email: 'ozel-misafir@example.test', level: 'comment' }] });
     const guest = await joinWith(((await res.json()) as { url: string }).url, 'Özel misafir');
     expect(await levelOn(env.DB, guest, priv)).toBe('comment');
     expect(await levelOn(env.DB, guest, below)).toBe('comment');

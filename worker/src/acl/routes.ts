@@ -3,7 +3,7 @@ import type { AppEnv } from '../env';
 import { jsonBody, requireJson } from '../auth/http';
 import { requireUser } from '../auth/session';
 import { deleteShare, putShare, resetShare, shareState } from './share';
-import { createTeamspace, deleteMember, joinTeamspace, listTeamspaces, patchTeamspace, putMember, setArchived } from './teamspaces';
+import { createTeamspace, deleteMember, getTeamspace, joinTeamspace, listTeamspaces, patchTeamspace, putMember, setArchived } from './teamspaces';
 
 const MAX_BODY = 8192;
 
@@ -24,6 +24,8 @@ teamspaces.post('/', async (c) => {
   const me = await requireUser(c);
   return c.json({ teamspace: await createTeamspace(c.env.DB, me, await body(c)) }, 201);
 });
+
+teamspaces.get('/:id', async (c) => c.json(await getTeamspace(c.env.DB, await requireUser(c), c.req.param('id'))));
 
 teamspaces.patch('/:id', async (c) => {
   const me = await requireUser(c);

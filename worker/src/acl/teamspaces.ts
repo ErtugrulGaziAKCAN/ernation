@@ -116,6 +116,30 @@ function requireManage(l: Loaded, live = true) {
 }
 
 /**
+ * GET /:id, the settings screen: the teamspace as the caller sees it with
+ * `can_manage`, its members (active accounts; owners first, then by name) and
+ * the default levels of owners, members and everyone (from t:<id>). Anyone
+ * who can see the teamspace may read it. One D1 round trip.
+ */
+export async function getTeamspace(db: D1Database, me: AuthUser, id: string) {
+  const l = await load(db, me, id, [
+    db.prepare(
+      `SELECT u.id, u.name, u.email, m.role FROM teamspace_members m JOIN users u ON u.id = m.user_id
+       WHERE m.teamspace_id = ?1 AND u.disabled_at IS NULL
+       ORDER BY m.role = 'owner' DESC, u.name, u.id`,
+    ).bind(id),
+    db.prepare(`SELECT principal, level FROM acl_grants WHERE acl_id = 't:' || ?1`).bind(id),
+  ]);
+  const grants = (l.extra[1]?.results ?? []) as { principal: string; level: Level }[];
+  const levelOf = (principal: string): Level => grants.find((g) => g.principal === principal)?.level ?? 'none';
+  return {
+    teamspace: { ...l.ts, can_manage: l.canManage },
+    members: l.extra[0]?.results ?? [],
+    levels: { owners: levelOf(`to:${id}`), members: levelOf(`tm:${id}`), everyone: levelOf('w') },
+  };
+}
+
+/**
  * PATCH: name, icon, description, access and the default levels of owners,
  * members and everyone. Only an open teamspace gives everyone access (at
  * least view); closing one takes everyone down to `none` on its pages,

@@ -1,0 +1,99 @@
+import { expect, type Locator, type Page } from '@playwright/test';
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
+
+// Shared by the e2e specs: the people of the run, API calls from inside a
+// page, sign-in / join through the UI, sidebar locators and the watch on
+// console errors and ≥ 400 answers.
+
+export const OWNER = { email: 'sahip@ernation.test', name: 'Sahip Kişi', password: 'e2e-sifre-sahip-1' };
+export const MEMBER = { email: 'uye@ernation.test', name: 'Üye Kişi', password: 'e2e-sifre-uye-1' };
+export const SHOTS = process.env.SHOTS_DIR;
+
+export const secret = () => /BOOTSTRAP_SECRET=(.*)/.exec(readFileSync(join(__dirname, '.state', '.dev.vars'), 'utf8'))![1]!.trim();
+
+/** A JSON API call from inside the page, so it carries the page's session cookie. */
+export async function apiIn<T>(page: Page, method: string, path: string, body?: unknown, headers: Record<string, string> = {}): Promise<T> {
+  return page.evaluate(
+    async ({ method, path, body, headers }) => {
+      const res = await fetch(path, {
+        method,
+        headers: { ...(body !== undefined ? { 'content-type': 'application/json' } : {}), ...headers },
+        body: body === undefined ? undefined : JSON.stringify(body),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(`${method} ${path}: ${res.status} ${JSON.stringify(data)}`);
+      return data;
+    },
+    { method, path, body, headers },
+  );
+}
+
+/**
+ * Records page errors, console errors and every HTTP answer ≥ 400 as
+ * "<who> <status> <METHOD> <path>". Answers matching `expected` are allowed,
+ * and so is the browser's "Failed to load resource" line for their URLs.
+ */
+export function createWatch(expected: RegExp[]) {
+  const errors: string[] = [];
+  const badResponses: string[] = [];
+  const allowedUrls = new Set<string>();
+  const watch = (page: Page, who: string) => {
+    page.on('pageerror', (e) => errors.push(`${who} pageerror: ${e.message}`));
+    page.on('response', (r) => {
+      if (r.status() < 400) return;
+      const line = `${who} ${r.status()} ${r.request().method()} ${new URL(r.url()).pathname}`;
+      badResponses.push(line);
+      if (expected.some((re) => re.test(line))) allowedUrls.add(r.url());
+    });
+    page.on('console', (m) => {
+      if (m.type() !== 'error') return;
+      if (m.text().startsWith('Failed to load resource') && allowedUrls.has(m.location().url)) return;
+      errors.push(`${who} console: ${m.text()} (${m.location().url})`);
+    });
+  };
+  const unexpected = () => badResponses.filter((line) => !expected.some((re) => re.test(line)));
+  return { watch, errors, badResponses, unexpected };
+}
+
+export async function joinViaUi(page: Page, url: string, who: { name: string; password: string }) {
+  await page.goto(new URL(url).pathname + new URL(url).hash);
+  await page.getByLabel('Adınız').fill(who.name);
+  await page.getByLabel('Şifre', { exact: true }).fill(who.password);
+  await page.getByLabel('Şifre (tekrar)').fill(who.password);
+  await page.getByRole('button', { name: 'Katıl' }).click();
+  await expect(page.getByTestId('sidebar')).toBeVisible({ timeout: 15_000 });
+}
+
+export async function signInViaUi(page: Page, who: { email: string; password: string }) {
+  await page.goto('/login');
+  await page.getByLabel('E-posta').fill(who.email);
+  await page.getByLabel('Şifre').fill(who.password);
+  await page.getByRole('button', { name: 'Devam et' }).click();
+  await expect(page.getByTestId('sidebar')).toBeVisible({ timeout: 15_000 });
+}
+
+export const sidebar = (page: Page) => page.getByTestId('sidebar');
+const TREES = '[data-testid="section-teamspaces"], [data-testid="section-shared"], [data-testid="section-private"]';
+/** A page row in the page trees (not its copies under Son açılanlar or Favoriler). */
+export const row = (page: Page, title: string) => sidebar(page).locator(TREES).locator(`[data-testid="page-row"][data-title="${title}"]`);
+/** Any row with that title anywhere in the sidebar. */
+export const anyRow = (page: Page, title: string) => sidebar(page).locator(`[data-testid="page-row"][data-title="${title}"]`);
+export const teamspaceRow = (page: Page, name: string) => sidebar(page).locator(`[data-testid="teamspace-row"][data-name="${name}"]`);
+export const section = (page: Page, key: string) => sidebar(page).getByTestId(`section-${key}`);
+export const titleBox = (page: Page) => page.getByTestId('page-title');
+export const pageIdOf = (page: Page) => /\/p\/([0-9a-f-]{36})/.exec(page.url())![1]!;
+
+export async function hoverClick(target: Locator, label: string) {
+  await target.hover();
+  await target.getByRole('button', { name: label, exact: true }).click();
+}
+
+/** Types a title into a freshly created page and waits until the sidebar shows it (saved). */
+export async function typeTitle(page: Page, title: string) {
+  await expect(titleBox(page)).toBeFocused();
+  const saved = page.waitForResponse((r) => r.request().method() === 'PATCH' && r.url().includes('/api/pages/') && r.ok());
+  await page.keyboard.insertText(title);
+  await saved;
+  await expect(row(page, title).first()).toBeVisible();
+}

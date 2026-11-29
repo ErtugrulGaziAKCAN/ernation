@@ -1,9 +1,11 @@
 import { Check } from 'lucide-react';
 import { useLayoutEffect, useRef, useState, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
+import { inLaterLayer, isTopLayer } from './layers';
 
 // A floating panel anchored to an element or a rectangle (menus, pickers).
-// Closes on Escape and on a press outside it.
+// Closes on Escape and on a press outside it (only the topmost layer: a menu
+// opened from this popover closes first, and pressing in it keeps this open).
 
 export type Anchor = HTMLElement | DOMRect | { x: number; y: number };
 type Placement = 'bottom-start' | 'bottom-end' | 'right-start';
@@ -43,10 +45,11 @@ export function Popover(props: {
 
   useLayoutEffect(() => {
     const down = (e: PointerEvent) => {
-      if (ref.current && !ref.current.contains(e.target as Node)) onClose();
+      const el = ref.current;
+      if (el && !el.contains(e.target as Node) && !inLaterLayer(el, e.target)) onClose();
     };
     const key = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
+      if (e.key === 'Escape' && ref.current && isTopLayer(ref.current)) {
         e.stopPropagation();
         onClose();
       }
@@ -64,6 +67,7 @@ export function Popover(props: {
   return createPortal(
     <div
       ref={ref}
+      data-layer=""
       role={role}
       aria-label={label}
       className={`popover ${className ?? ''}`}

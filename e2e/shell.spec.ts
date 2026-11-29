@@ -1,92 +1,20 @@
 import { expect, test, type Browser, type BrowserContext, type Locator, type Page } from '@playwright/test';
-import { mkdirSync, readFileSync } from 'node:fs';
+import { mkdirSync } from 'node:fs';
 import { join } from 'node:path';
+import {
+  anyRow, apiIn, createWatch, hoverClick, joinViaUi, MEMBER, OWNER, pageIdOf, row, secret, section, SHOTS, sidebar, teamspaceRow, titleBox, typeTitle,
+} from './helpers';
 
 // Task 11: the web shell against `wrangler dev` with a fresh local D1
 // (e2e/serve.mjs). One owner (bootstrapped with the run's throwaway
 // BOOTSTRAP_SECRET) and one member, each in their own browser context.
+// This spec runs first (playwright.config.ts projects); share.spec.ts builds on its people.
 
-const OWNER = { email: 'sahip@ernation.test', name: 'Sahip Kişi', password: 'e2e-sifre-sahip-1' };
-const MEMBER = { email: 'uye@ernation.test', name: 'Üye Kişi', password: 'e2e-sifre-uye-1' };
 const TREE_TITLE = 'İş Ağacı 🧪';
-const SHOTS = process.env.SHOTS_DIR;
 
-const secret = () => /BOOTSTRAP_SECRET=(.*)/.exec(readFileSync(join(__dirname, '.state', '.dev.vars'), 'utf8'))![1]!.trim();
-
-/** A JSON API call from inside the page, so it carries the page's session cookie. */
-async function apiIn<T>(page: Page, method: string, path: string, body?: unknown, headers: Record<string, string> = {}): Promise<T> {
-  return page.evaluate(
-    async ({ method, path, body, headers }) => {
-      const res = await fetch(path, {
-        method,
-        headers: { ...(body !== undefined ? { 'content-type': 'application/json' } : {}), ...headers },
-        body: body === undefined ? undefined : JSON.stringify(body),
-      });
-      const data = await res.json();
-      if (!res.ok) throw new Error(`${method} ${path}: ${res.status} ${JSON.stringify(data)}`);
-      return data;
-    },
-    { method, path, body, headers },
-  );
-}
-
-const errors: string[] = [];
-/** Every HTTP answer with status >= 400, as "<who> <status> <METHOD> <path>". */
-const badResponses: string[] = [];
-/** The only ones this run should cause: GET /auth/me while signed out, and the one wrong-password sign-in. */
+/** The only ≥ 400 answers this run should cause: GET /auth/me while signed out, and the one wrong-password sign-in. */
 const EXPECTED_BAD = [/^(owner|member) 401 GET \/auth\/me$/, /^owner 401 POST \/auth\/login$/];
-const allowedUrls = new Set<string>();
-function watchConsole(page: Page, who: string) {
-  page.on('pageerror', (e) => errors.push(`${who} pageerror: ${e.message}`));
-  page.on('response', (r) => {
-    if (r.status() < 400) return;
-    const line = `${who} ${r.status()} ${r.request().method()} ${new URL(r.url()).pathname}`;
-    badResponses.push(line);
-    if (EXPECTED_BAD.some((re) => re.test(line))) allowedUrls.add(r.url());
-  });
-  page.on('console', (m) => {
-    if (m.type() !== 'error') return;
-    // The browser logs a non-2xx fetch as "Failed to load resource" with that URL as the location;
-    // only the expected answers above may do that.
-    if (m.text().startsWith('Failed to load resource') && allowedUrls.has(m.location().url)) return;
-    errors.push(`${who} console: ${m.text()} (${m.location().url})`);
-  });
-}
-
-async function joinViaUi(page: Page, url: string, who: { name: string; password: string }) {
-  await page.goto(new URL(url).pathname + new URL(url).hash);
-  await page.getByLabel('Adınız').fill(who.name);
-  await page.getByLabel('Şifre', { exact: true }).fill(who.password);
-  await page.getByLabel('Şifre (tekrar)').fill(who.password);
-  await page.getByRole('button', { name: 'Katıl' }).click();
-  await expect(page.getByTestId('sidebar')).toBeVisible({ timeout: 15_000 });
-}
-
-const sidebar = (page: Page) => page.getByTestId('sidebar');
-const TREES = '[data-testid="section-teamspaces"], [data-testid="section-shared"], [data-testid="section-private"]';
-/** A page row in the page trees (not its copies under Son açılanlar or Favoriler). */
-const row = (page: Page, title: string) => sidebar(page).locator(TREES).locator(`[data-testid="page-row"][data-title="${title}"]`);
-/** Any row with that title anywhere in the sidebar. */
-const anyRow = (page: Page, title: string) => sidebar(page).locator(`[data-testid="page-row"][data-title="${title}"]`);
-const teamspaceRow = (page: Page, name: string) => sidebar(page).locator(`[data-testid="teamspace-row"][data-name="${name}"]`);
-const section = (page: Page, key: string) => sidebar(page).getByTestId(`section-${key}`);
-const titleBox = (page: Page) => page.getByTestId('page-title');
-
-async function hoverClick(target: Locator, label: string) {
-  await target.hover();
-  await target.getByRole('button', { name: label, exact: true }).click();
-}
-
-/** Types a title into a freshly created page and waits until the sidebar shows it (saved). */
-async function typeTitle(page: Page, title: string) {
-  await expect(titleBox(page)).toBeFocused();
-  const saved = page.waitForResponse((r) => r.request().method() === 'PATCH' && r.url().includes('/api/pages/') && r.ok());
-  await page.keyboard.insertText(title);
-  await saved;
-  await expect(row(page, title).first()).toBeVisible();
-}
-
-const pageIdOf = (page: Page) => /\/p\/([0-9a-f-]{36})/.exec(page.url())![1]!;
+const { watch: watchConsole, errors, badResponses } = createWatch(EXPECTED_BAD);
 
 async function rowMenu(page: Page, target: Locator, item: string) {
   await hoverClick(target.locator('> .row').first(), 'Sil, kopyala, yeniden adlandır ve daha fazlası');

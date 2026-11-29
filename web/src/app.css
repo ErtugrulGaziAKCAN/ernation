@@ -521,8 +521,9 @@ body.resizing {
   border-radius: var(--radius-control);
   color: var(--text);
 }
-.share-button:disabled {
-  color: var(--text-tertiary);
+.share-button:hover,
+.share-button.open {
+  background: var(--button-hover);
 }
 
 /* ---------- Page ---------- */

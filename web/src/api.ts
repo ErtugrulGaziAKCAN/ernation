@@ -29,6 +29,29 @@ export type ParentRef = { kind: 'teamspace' | 'private' | 'page'; id: string };
 /** undefined: at the end; null: first; an id: right after that sibling. */
 export type After = string | null | undefined;
 
+/** GET /api/pages/:id/share; `teamspace` and `pending` only for callers with full access. */
+export type ShareState = {
+  custom: boolean;
+  inherited_from: { kind: 'teamspace' | 'page' | 'private'; id: string; name: string | null } | null;
+  grants: { principal: string; level: Level; name: string | null }[];
+  teamspace?: { id: string; name: string; access: 'open' | 'closed' | 'private' } | null;
+  pending?: { email: string; level: Level }[];
+};
+export type Person = { id: string; name: string; email: string; role: Role };
+export type TeamspaceAccess = 'open' | 'closed' | 'private';
+/** GET /api/teamspaces rows. */
+export type TeamspaceInfo = {
+  id: string; name: string; icon: string | null; description: string | null; access: TeamspaceAccess;
+  is_default: number; created_at: number; archived_at: number | null; role: 'owner' | 'member' | null;
+};
+/** GET /api/teamspaces/:id, the settings screen. */
+export type TeamspaceDetail = {
+  teamspace: TeamspaceInfo & { can_manage: boolean };
+  members: { id: string; name: string; email: string; role: 'owner' | 'member' }[];
+  levels: { owners: Level; members: Level; everyone: Level };
+};
+export type TeamspacePatch = Partial<{ name: string; icon: string | null; description: string | null; access: TeamspaceAccess; levels: Partial<TeamspaceDetail['levels']> }>;
+
 export class ApiError extends Error {
   constructor(
     readonly status: number,
@@ -92,4 +115,21 @@ export const api = {
   trash: () => request<{ pages: TrashPage[] }>('GET', '/api/trash').then((r) => r.pages),
   favorite: (id: string, after?: After) => request<{ ok: true }>('PUT', `/api/favorites/${id}`, after === undefined ? {} : { after }),
   unfavorite: (id: string) => request<{ ok: true }>('DELETE', `/api/favorites/${id}`),
+
+  share: (id: string) => request<ShareState>('GET', `/api/pages/${id}/share`),
+  /** principal: u:<id>, w, tm:/to:<teamspace> or an email; an unknown email answers with a guest invite url. */
+  putShare: (id: string, principal: string, level: Level) => request<{ ok: true } | { url: string }>('PUT', `/api/pages/${id}/share`, { principal, level }),
+  deleteShare: (id: string, principal: string) => request<{ ok: true }>('DELETE', `/api/pages/${id}/share/${encodeURIComponent(principal)}`),
+  resetShare: (id: string) => request<{ ok: true }>('POST', `/api/pages/${id}/share/reset`, {}),
+  users: () => request<{ users: Person[] }>('GET', '/api/users').then((r) => r.users),
+
+  teamspaces: () => request<{ teamspaces: TeamspaceInfo[] }>('GET', '/api/teamspaces').then((r) => r.teamspaces),
+  teamspace: (id: string) => request<TeamspaceDetail>('GET', `/api/teamspaces/${id}`),
+  createTeamspace: (name: string, access: TeamspaceAccess) =>
+    request<{ teamspace: TeamspaceInfo }>('POST', '/api/teamspaces', { name, access }).then((r) => r.teamspace),
+  patchTeamspace: (id: string, fields: TeamspacePatch) => request<{ ok: true }>('PATCH', `/api/teamspaces/${id}`, fields),
+  joinTeamspace: (id: string) => request<{ ok: true }>('POST', `/api/teamspaces/${id}/join`, {}),
+  putMember: (id: string, userId: string, role: 'owner' | 'member') => request<{ ok: true }>('POST', `/api/teamspaces/${id}/members`, { user_id: userId, role }),
+  removeMember: (id: string, userId: string) => request<{ ok: true }>('DELETE', `/api/teamspaces/${id}/members/${userId}`),
+  archiveTeamspace: (id: string, archived: boolean) => request<{ ok: true }>('POST', `/api/teamspaces/${id}/${archived ? 'archive' : 'restore'}`, {}),
 };

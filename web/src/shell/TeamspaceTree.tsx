@@ -1,7 +1,9 @@
-import { ChevronRight, Plus } from 'lucide-react';
-import type { DragEvent } from 'react';
+import { ChevronRight, MoreHorizontal, Plus, Settings } from 'lucide-react';
+import { useState, type DragEvent } from 'react';
 import type { Teamspace } from '../api';
 import { tr } from '../i18n/tr';
+import { openTeamspaceView } from '../teamspaces/teamspace-ui';
+import { MenuItem, Popover } from '../ui/Popover';
 import { createPage, movePage } from './actions';
 import { dropOnSpace } from './dnd';
 import { acceptsDrag, PageTree, type TreeContext } from './PageTree';
@@ -21,6 +23,7 @@ export function TeamspaceTree({ ts, ctx }: { ts: Teamspace; ctx: Omit<TreeContex
   const pages = childrenOf(ctx.model, key);
   const treeCtx: TreeContext = { ...ctx, section: key, indent: 1 };
   const canAdd = ts.role !== null;
+  const [menu, setMenu] = useState<HTMLElement | null>(null);
 
   const onDragOver = (e: DragEvent<HTMLDivElement>) => {
     if (!acceptsDrag(e)) return;
@@ -72,8 +75,19 @@ export function TeamspaceTree({ ts, ctx }: { ts: Teamspace; ctx: Omit<TreeContex
           </span>
         </span>
         <span className="row-title">{ts.name}</span>
-        {canAdd && (
-          <span className="row-actions">
+        <span className="row-actions">
+          <button
+            type="button"
+            className="row-button"
+            aria-label={tr.sidebar.teamspaceMore}
+            onClick={(e) => {
+              e.stopPropagation();
+              setMenu(e.currentTarget);
+            }}
+          >
+            <MoreHorizontal size={16} />
+          </button>
+          {canAdd && (
             <button
               type="button"
               className="row-button"
@@ -85,9 +99,21 @@ export function TeamspaceTree({ ts, ctx }: { ts: Teamspace; ctx: Omit<TreeContex
             >
               <Plus size={16} />
             </button>
-          </span>
-        )}
+          )}
+        </span>
       </div>
+      {menu && (
+        <Popover anchor={menu} onClose={() => setMenu(null)} role="menu" label={ts.name} width={240}>
+          <MenuItem
+            icon={<Settings size={16} />}
+            label={tr.sidebar.teamspaceSettings}
+            onSelect={() => {
+              setMenu(null);
+              openTeamspaceView({ kind: 'settings', id: ts.id });
+            }}
+          />
+        </Popover>
+      )}
       {expanded && (
         <div className="children" role="group">
           {pages.length ? (

@@ -30,6 +30,7 @@
   --sidebar-section-weight: 500;
   --topbar-text-size: 14px;
   --ui-small: 12px;
+  --ui-tiny: 10px;
   --tab-text-size: 13px; /* tahmin */
   --menu-text-size: 14px;
 
@@ -48,6 +49,22 @@
   --tab-max-width: 240px;
   --share-height: 28px;
   --share-padding-x: 8px;
+  --share-menu-width: 480px; /* tahmin (Notion ~460–480) */
+  --share-row-height: 40px;
+  --share-suggestions-height: 240px;
+  --level-menu-width: 290px; /* tahmin */
+  --chip-height: 22px;
+  --ts-row-height: 48px;
+  --ts-icon-field: 64px;
+  --ts-textarea-height: 72px;
+  --avatar-size: 24px;
+  --avatar-size-small: 20px;
+  --control-height: 32px;
+  --control-height-small: 28px;
+  --modal-width: 680px; /* tahmin */
+  --modal-narrow-width: 480px; /* tahmin */
+  --modal-max-height: 80vh;
+  --modal-top: 12vh;
   --content-width: 720px;
   --full-width-padding: 96px;
   --content-top: 8px;
@@ -62,6 +79,8 @@
   --radius-tag: 4px;
   --shadow-menu: 0 0 0 1px rgba(15, 15, 15, 0.05), 0 3px 6px rgba(15, 15, 15, 0.1), 0 9px 24px rgba(15, 15, 15, 0.2);
   --transition-fast: 80ms ease-in;
+  --radius-modal: 12px; /* tahmin */
+  --modal-backdrop: rgba(15, 15, 15, 0.6);
 
   /* 3.2 Neutrals (light) */
   --bg: #ffffff;
@@ -150,6 +169,7 @@
   --toast-text: #f0efed;
   --code-bg: rgba(255, 255, 255, 0.055);
   --shadow-menu: 0 0 0 1px rgba(255, 255, 255, 0.094), 0 3px 6px rgba(0, 0, 0, 0.3), 0 9px 24px rgba(0, 0, 0, 0.5);
+  --modal-backdrop: rgba(0, 0, 0, 0.6);
 
   --gray-text: #7d7a75;
   --gray-bg: #383836;
