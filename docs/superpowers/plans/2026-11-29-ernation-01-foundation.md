@@ -49,7 +49,7 @@ Sonraki planlara notlar (Plan 1 son gözden geçirmesi, R23):
 - Gizlilik: özel bölümdeki bir sayfa ve altı yalnız sahibine görünür (sahibi onu belirli kişilerle paylaşmadıkça; paylaşılan kişi yalnız o sayfayı görür); çalışma alanı sahibi dahil hiç kimse onu ağaçta, değişiklik günlüğünde, aramada, sekmede ya da bir hata mesajında göremez (görünmeyen sayfa her uçta `404` alır, `403` değil).
 - Teamspace erişimi: `open` (her üye görür ve katılır), `closed` (listede görünür, davetle katılınır), `private` (üye olmayana görünmez). Teamspace'ler silinmez, arşivlenir.
 - Silme: çöp kutusu 30 gün.
-- Arayüz metinleri Türkçe ve tek dosyada (`web/src/i18n/tr.ts`).
+- Arayüz metinleri Türkçe ve İngilizce, dil başına tek dosyada (`web/src/i18n/tr.ts` şekli belirler, `en.ts` aynı şekli taşır); sunucu hataları kararlı `code` ile döner ve istemcide çevrilir.
 - Görünüm Notion'a benzer; değerler `docs/superpowers/specs/2026-11-29-ernation-notion-parity.md` "Görsel tasarım değerleri" bölümünden alınır ve `web/src/theme.css` içinde CSS değişkeni olarak tek yerde durur. Notion'un logosu, adı, ikon dosyaları ve kodu kullanılmaz; ikonlar Lucide, yazı tipleri açık lisanslı.
 - Lisans: GPL-3.0-or-later (BlockNote'un GPL'li `xl-*` paketlerini, örneğin çoklu sütunu, kullanabilmek için).
 - Bağımlılık sürümleri tam (exact) yazılır ve kurulum anında en az 14 günlük sürüm seçilir.
