@@ -4,6 +4,15 @@ Ekibe özel, ücretsiz, Notion benzeri çalışma alanı (web + Mac/Windows). Ta
 
 Bu repoda yalnız kod durur; veri ve anahtarlar Cloudflare'dedir, repoya girmez.
 
+## İndir / Download
+
+Mac ve Windows uygulaması: <https://github.com/ErtugrulGaziAKCAN/ernation/releases/latest>
+
+- **macOS:** `ErNation-<sürüm>-mac-universal.zip` dosyasını açın, `ErNation.app`'i Applications klasörüne taşıyın. Uygulama imzasız olduğu için ilk açılışta sağ tıklayıp **Open** (Aç) deyin.
+- **Windows:** `ErNation-<sürüm>-win-x64.exe` dosyasını çalıştırın; SmartScreen uyarırsa **More info › Run anyway**.
+
+Ayrıntı: [docs/KURULUM.md](docs/KURULUM.md) §9.
+
 Canlı yayın ve kurulum: [docs/KURULUM.md](docs/KURULUM.md). Canlı duman testi: `node scripts/smoke-prod.mjs`.
 
 AI ile kullanma (Claude, Claude Code, Codex, Cursor bağlayıcısı): [docs/AI-KULLANIM.md](docs/AI-KULLANIM.md). Claude Code eklentisi:
