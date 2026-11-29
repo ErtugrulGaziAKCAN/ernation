@@ -62,12 +62,12 @@ describe('pages_fts', () => {
   });
 
   it('documents the dotless-i limitation of unicode61 (query side must normalise)', async () => {
-    await page('p-fts3', 'Ağacı').run();
-    expect(await search('ağacı')).toBe(1);
-    expect(await search('İş')).toBeGreaterThanOrEqual(0); // U+0130 folds to i
-    // ASCII "I" folds to "i", but U+0131 (ı) is kept: capital-typed queries miss.
-    expect(await search('AĞACI')).toBe(0);
-    expect(await search('agaci')).toBe(0);
+    await page('p-fts3', 'Kırmızı').run();
+    expect(await search('kırmızı')).toBe(1);
+    // U+0131 (ı) is not folded to i: any query spelling it with i or I misses.
+    expect(await search('KIRMIZI')).toBe(0);
+    expect(await search('kirmizi')).toBe(0);
+    expect(await search('KİRMİZİ')).toBe(0);
   });
 
   it('stays in sync on update and delete', async () => {
