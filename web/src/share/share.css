@@ -138,6 +138,12 @@
   font-size: var(--ui-small);
   line-height: 16px;
 }
+/* A sentence (the "everyone" hint) wraps: cut, it lost "(misafirler hariç)" with wider fonts. */
+.share-row-detail.wrap {
+  overflow: visible;
+  white-space: normal;
+  text-overflow: clip;
+}
 .share-row-level {
   flex: none;
   color: var(--text-secondary);

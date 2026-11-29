@@ -356,7 +356,7 @@ function GeneralAccess(props: { state: ShareState; canShare: boolean; database: 
           </GroupBadge>
           <span className="share-row-text">
             <span className="share-row-name">{principalName(grant, meId)}</span>
-            <span className="share-row-detail">{m.share.everyoneHint}</span>
+            <span className="share-row-detail wrap">{m.share.everyoneHint}</span>
           </span>
           {canShare && ts ? (
             <LevelPicker
