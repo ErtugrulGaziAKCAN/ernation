@@ -174,6 +174,8 @@ Notion **Formüller 2.0**'ın tamamı; formül metinleri Notion'dan aynen kopyal
 
 ## 11. Taşıma (`tools/migrate`)
 
+**Kapsam (2026-11-30, kullanıcı kararı):** yalnız "The Chairman — Uygulama Hafızası" değil, kullanıcının Notion'daki **her şeyi** taşınır: bütün teamspace'ler ve sayfaları, özel (Private) sayfalar, kendisiyle paylaşılan sayfalar, veritabanları ve satırları, yorumlar, dosyalar. Taşımadan sonra ekip yalnız ErNation kullanır; Notion salt okunur arşiv olarak kalır. Notion API bir entegrasyonun yalnız kendisine bağlanmış sayfaları görmesine izin verdiği için taşıma öncesinde entegrasyon her üst düzey sayfaya/teamspace'e bağlanır (kullanıcı adımı) ya da kullanıcının oturumuyla çalışan Notion MCP bağlantısı okuma kaynağı olarak kullanılır; hangisinin seçildiği Plan 8'de ölçülen kapsam (sayfa sayısı, hız sınırı) ile kararlaştırılır. Özel sayfalar ErNation'da sahibinin özel bölümüne, teamspace'ler aynı adlı teamspace'lere gider.
+
 1. Notion anahtarıyla sayfa ağacı, veritabanı şemaları (görünümler dahil, API'nin verdiği kadarıyla), satırlar, sayfa blokları, yorumlar, dosyalar okunur (hız sınırına uyarak).
 2. Bloklar BlockNote yapısına, metin içi Notion bağlantıları ErNation adreslerine çevrilir; kimlikler korunur.
 3. Kişi alanları e-postayla davet edilen kullanıcılara eşlenir; eşleşmeyenler raporlanır.
