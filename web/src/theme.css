@@ -59,6 +59,14 @@
   --ts-textarea-height: 72px;
   --avatar-size: 24px;
   --avatar-size-small: 20px;
+  --avatar-size-large: 60px; /* tahmin (Notion hesap fotoğrafı) */
+  --avatar-large-text: 22px; /* tahmin */
+  --settings-width: 1150px; /* tahmin (Notion ayarlar penceresi) */
+  --settings-height: 715px; /* tahmin */
+  --settings-nav-width: 240px; /* tahmin */
+  --settings-content-padding: 36px 60px; /* tahmin */
+  --settings-heading-size: 16px; /* tahmin */
+  --settings-row-gap: 18px; /* tahmin */
   --control-height: 32px;
   --control-height-small: 28px;
   --modal-width: 680px; /* tahmin */

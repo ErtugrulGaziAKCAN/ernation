@@ -312,10 +312,16 @@ test('layout matches the parity values at 1280x800 and 1920x1080; light, dark an
 
   await owner.setViewportSize({ width: 1280, height: 800 });
   const bg = () => owner.evaluate(() => [getComputedStyle(document.body).backgroundColor, getComputedStyle(document.querySelector('[data-testid="sidebar"]')!).backgroundColor]);
+  // The theme lives in Ayarlar > Tercihler and is saved to the account (users.prefs, Task 13).
   const pick = async (label: string) => {
-    await sidebar(owner).getByRole('button', { name: 'Çalışma alanı menüsü' }).click();
-    await owner.getByRole('menuitemradio', { name: label }).click();
+    await sidebar(owner).getByRole('button', { name: 'Ayarlar', exact: true }).click();
+    const settings = owner.getByRole('dialog', { name: 'Ayarlar' });
+    await settings.getByRole('tab', { name: 'Tercihler' }).click();
+    const saved = owner.waitForResponse((r) => r.request().method() === 'PATCH' && r.url().includes('/api/users/') && r.ok());
+    await settings.getByLabel('Tema').selectOption({ label });
+    await saved;
     await owner.keyboard.press('Escape');
+    await expect(settings).toBeHidden();
   };
   await owner.emulateMedia({ colorScheme: 'light' });
   await pick('Açık');
@@ -324,6 +330,12 @@ test('layout matches the parity values at 1280x800 and 1920x1080; light, dark an
   await pick('Koyu');
   expect(await bg()).toEqual(['rgb(25, 25, 25)', 'rgb(32, 32, 32)']);
   if (SHOTS) await owner.screenshot({ path: join(SHOTS, 'dark.png') });
+  // The account remembers it: with the local copy gone, a reload still comes up dark.
+  expect((await apiIn<{ user: { prefs: { theme?: string } } }>(owner, 'GET', '/auth/me')).user.prefs.theme).toBe('dark');
+  await owner.evaluate(() => localStorage.removeItem('ern.theme'));
+  await owner.reload();
+  await expect(sidebar(owner)).toBeVisible();
+  await expect.poll(async () => (await bg())[0]).toBe('rgb(25, 25, 25)');
   await pick('Sistem');
   expect((await bg())[0]).toBe('rgb(255, 255, 255)');
   await owner.emulateMedia({ colorScheme: 'dark' });

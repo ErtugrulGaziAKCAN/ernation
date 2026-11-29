@@ -19,10 +19,12 @@ export default defineConfig({
     viewport: { width: 1280, height: 800 },
     ...devices['Desktop Chrome'],
   },
-  // shell.spec.ts bootstraps the workspace (owner, member, the Genel teamspace); share.spec.ts signs those people in.
+  // shell.spec.ts bootstraps the workspace (owner, member, the Genel teamspace); share.spec.ts and settings.spec.ts sign those people in.
   projects: [
     { name: 'shell', testMatch: 'shell.spec.ts', use: { ...devices['Desktop Chrome'], viewport: { width: 1280, height: 800 } } },
     { name: 'share', testMatch: 'share.spec.ts', dependencies: ['shell'], use: { ...devices['Desktop Chrome'], viewport: { width: 1280, height: 800 } } },
+    // settings.spec.ts (Task 13) changes roles, passwords and disables an account: it runs last.
+    { name: 'settings', testMatch: 'settings.spec.ts', dependencies: ['share'], use: { ...devices['Desktop Chrome'], viewport: { width: 1280, height: 800 } } },
   ],
   webServer: {
     command: 'node e2e/serve.mjs',

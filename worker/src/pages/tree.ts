@@ -49,9 +49,11 @@ export const pageJson = (p: string, rank: string, uid: string) =>
  * "Shared" section). Guests get no teamspaces. Also the change log's `epoch`
  * and `seq` read in the same statement (R15), so a client starts polling
  * /api/changes?since=seq without walking the log and misses nothing written
- * after this snapshot. One D1 call.
+ * after this snapshot. `role` is the caller's workspace role as this request
+ * read it, so an open client notices a role change (Task 13) with the tree
+ * refetch that the change's `acl` row triggers. One D1 call.
  */
-export async function treeBody(db: D1Database, userId: string): Promise<string> {
+export async function treeBody(db: D1Database, userId: string, role: string): Promise<string> {
   const row = await db.prepare(
     `WITH my_acl AS MATERIALIZED (${myAclsSql('?1')}),
        vis AS MATERIALIZED (
@@ -78,7 +80,7 @@ export async function treeBody(db: D1Database, userId: string): Promise<string> 
        (SELECT CAST(value AS INTEGER) FROM meta WHERE key = 'seq') AS seq`,
   ).bind(userId).first<{ teamspaces: string; pages: string; favorites: string; shared: string; epoch: string; seq: number }>();
   const r = row!;
-  return `{"teamspaces":${r.teamspaces},"pages":${r.pages},"favorites":${r.favorites},"shared":${r.shared},"epoch":${JSON.stringify(r.epoch)},"seq":${r.seq}}`;
+  return `{"teamspaces":${r.teamspaces},"pages":${r.pages},"favorites":${r.favorites},"shared":${r.shared},"epoch":${JSON.stringify(r.epoch)},"seq":${r.seq},"role":${JSON.stringify(role)}}`;
 }
 
 /**

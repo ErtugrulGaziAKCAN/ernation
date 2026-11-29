@@ -117,6 +117,15 @@ export function ShareMenu({ anchor, page, meId, onClose }: { anchor: Anchor; pag
                   <span className="share-row-detail">{tr.share.pending}</span>
                 </span>
                 <span className="share-row-level">{tr.levels[p.level]}</span>
+                <button
+                  type="button"
+                  className="icon-button"
+                  aria-label={tr.share.revokeInvite(p.email)}
+                  title={tr.share.revoke}
+                  onClick={() => void change(() => api.revokeInvite(p.id))}
+                >
+                  <X size={14} />
+                </button>
               </div>
             ))}
           </div>

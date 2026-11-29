@@ -4,7 +4,9 @@ import { tr } from './i18n/tr';
 // server sends is JSON {"error": "<Turkish>"}; that text is what users see.
 
 export type Role = 'owner' | 'membership_admin' | 'member' | 'guest';
-export type User = { id: string; email: string; name: string; role: Role };
+export type Prefs = { theme?: 'light' | 'dark' | 'system'; week_start?: 'monday' | 'sunday'; time_zone?: string };
+/** The signed-in user; avatar, prefs and has_password come from GET /auth/me (sign-in answers leave them out). */
+export type User = { id: string; email: string; name: string; role: Role; avatar?: string | null; prefs?: Prefs; has_password?: boolean };
 export type Level = 'none' | 'view' | 'comment' | 'edit_content' | 'edit' | 'full';
 
 export type Teamspace = { id: string; name: string; icon: string | null; access: 'open' | 'closed' | 'private'; role: string | null };
@@ -21,7 +23,7 @@ export type TreePage = {
   level: Level;
 };
 /** GET /api/tree, with the change log's epoch and seq it was read at (R15). */
-export type Tree = { teamspaces: Teamspace[]; pages: TreePage[]; favorites: string[]; shared: string[]; epoch: string; seq: number };
+export type Tree = { teamspaces: Teamspace[]; pages: TreePage[]; favorites: string[]; shared: string[]; epoch: string; seq: number; role?: Role };
 export type PageFull = TreePage & { cover: string | null; locked: boolean };
 export type TrashPage = Omit<TreePage, 'position' | 'level'> & { trashed_at: number };
 export type Changes = { epoch: string; seq: number; more: boolean; changes: { seq: number; page_id: string; kind: string }[] };
@@ -37,9 +39,17 @@ export type ShareState = {
   teamspace?: { id: string; name: string; access: 'open' | 'closed' | 'private' } | null;
   /** `u:<id>` of a private page's owner (always full; their row is read-only), null on teamspace pages. */
   owner?: string | null;
-  pending?: { email: string; level: Level }[];
+  pending?: { id: string; email: string; level: Level }[];
 };
-export type Person = { id: string; name: string; email: string; role: Role };
+export type Person = { id: string; name: string; email: string; role: Role; avatar?: string | null };
+/** GET /api/users/manage rows (owner and membership admins). */
+export type ManagedPerson = Person & { disabled: boolean; pages: { id: string; title: string; icon: string | null; level: Level }[] };
+/** GET /api/invites rows. */
+export type PendingInvite = {
+  id: string; email: string; role: Role; page_id: string | null; page_title: string | null; level: Level | null; created_by: string | null; expires_at: number;
+};
+export type AccessToken = { id: string; label: string; created_at: number; last_used_at: number | null };
+export type UserPatch = Partial<{ role: Role; disabled: boolean; name: string; avatar: string | null; prefs: { [K in keyof Prefs]: Prefs[K] | null } }>;
 export type TeamspaceAccess = 'open' | 'closed' | 'private';
 /** GET /api/teamspaces rows. */
 export type TeamspaceInfo = {
@@ -124,6 +134,17 @@ export const api = {
   deleteShare: (id: string, principal: string) => request<{ ok: true }>('DELETE', `/api/pages/${id}/share/${encodeURIComponent(principal)}`),
   resetShare: (id: string) => request<{ ok: true }>('POST', `/api/pages/${id}/share/reset`, {}),
   users: () => request<{ users: Person[] }>('GET', '/api/users').then((r) => r.users),
+  managedUsers: () => request<{ users: ManagedPerson[] }>('GET', '/api/users/manage').then((r) => r.users),
+  patchUser: (id: string, fields: UserPatch) => request<{ user: Person & { disabled: boolean } }>('PATCH', `/api/users/${id}`, fields).then((r) => r.user),
+  invites: () => request<{ invites: PendingInvite[] }>('GET', '/api/invites').then((r) => r.invites),
+  invite: (email: string, role: Role) => request<{ url: string }>('POST', '/auth/invite', { email, role }).then((r) => r.url),
+  resetLink: (email: string) => request<{ url: string }>('POST', '/auth/reset', { email }).then((r) => r.url),
+  revokeInvite: (id: string) => request<{ ok: true }>('DELETE', `/api/invites/${id}`),
+  logoutAll: () => request<{ ok: true }>('POST', '/auth/logout-all', {}),
+  changePassword: (body: { current_key?: string; key: string; salt: string }) => request<{ ok: true }>('POST', '/auth/password', body),
+  tokens: () => request<AccessToken[]>('GET', '/api/tokens'),
+  createToken: (label: string) => request<{ token: string; id: string }>('POST', '/api/tokens', { label }),
+  revokeToken: (id: string) => request<{ ok: true }>('DELETE', `/api/tokens/${id}`),
 
   teamspaces: () => request<{ teamspaces: TeamspaceInfo[] }>('GET', '/api/teamspaces').then((r) => r.teamspaces),
   teamspace: (id: string) => request<TeamspaceDetail>('GET', `/api/teamspaces/${id}`),

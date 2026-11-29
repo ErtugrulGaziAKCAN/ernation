@@ -7,13 +7,14 @@ import { tabWrap } from './menu-keys';
 import './layers.css';
 import './modal.css';
 
-// A centred window over a dimmed page (teamspace settings, browse, create).
+// A centred window over a dimmed page (teamspace settings, browse, create;
+// `bare`: no title bar, only a close button in the corner, for the settings window).
 // Escape and a press on the backdrop close it while it is the topmost layer;
 // focus moves into it when it opens, Tab and Shift+Tab wrap inside it (it is
 // aria-modal), and focus goes back where it was when it closes.
 
-export function Modal(props: { label: string; onClose: () => void; className?: string; title?: ReactNode; children: ReactNode }) {
-  const { label, onClose, className, title, children } = props;
+export function Modal(props: { label: string; onClose: () => void; className?: string; title?: ReactNode; bare?: boolean; children: ReactNode }) {
+  const { label, onClose, className, title, bare, children } = props;
   const ref = useRef<HTMLDivElement>(null);
   const close = useRef(onClose);
   close.current = onClose;
@@ -54,13 +55,19 @@ export function Modal(props: { label: string; onClose: () => void; className?: s
         if (e.target === e.currentTarget && ref.current && !inLaterLayer(ref.current, e.target)) onClose();
       }}
     >
-      <div role="dialog" aria-modal="true" aria-label={label} tabIndex={-1} className={`modal ${className ?? ''}`}>
-        <header className="modal-head">
-          <div className="modal-title">{title ?? label}</div>
-          <button type="button" className="icon-button modal-close" aria-label={tr.teamspace.close} onClick={onClose}>
+      <div role="dialog" aria-modal="true" aria-label={label} tabIndex={-1} className={`modal ${bare ? 'bare ' : ''}${className ?? ''}`}>
+        {bare ? (
+          <button type="button" className="icon-button modal-close floating" aria-label={tr.teamspace.close} onClick={onClose}>
             <X size={18} />
           </button>
-        </header>
+        ) : (
+          <header className="modal-head">
+            <div className="modal-title">{title ?? label}</div>
+            <button type="button" className="icon-button modal-close" aria-label={tr.teamspace.close} onClick={onClose}>
+              <X size={18} />
+            </button>
+          </header>
+        )}
         {children}
       </div>
     </div>,

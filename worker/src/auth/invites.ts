@@ -29,10 +29,10 @@ export async function createInvite(db: D1Database, inv: InviteInput, mode: 'invi
   const guard = mode === 'bootstrap' ? 'NOT EXISTS (SELECT 1 FROM users)' : 'NOT EXISTS (SELECT 1 FROM users WHERE email = ?2)';
   const insert = db
     .prepare(
-      `INSERT INTO invites (token_hash, email, role, page_id, level, created_by, expires_at)
-       SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7 WHERE ${guard}`,
+      `INSERT INTO invites (token_hash, email, role, page_id, level, created_by, expires_at, id)
+       SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8 WHERE ${guard}`,
     )
-    .bind(await sha256Hex(token), inv.email, inv.role, inv.pageId, inv.level, inv.createdBy, now + INVITE_MS);
+    .bind(await sha256Hex(token), inv.email, inv.role, inv.pageId, inv.level, inv.createdBy, now + INVITE_MS, crypto.randomUUID());
   if (mode === 'invite') return (await insert.run()).meta.changes === 1 ? token : null;
   const [, res] = await db.batch([
     db.prepare('UPDATE invites SET used_at = ?1 WHERE created_by = ?2 AND used_at IS NULL AND NOT EXISTS (SELECT 1 FROM users)')
@@ -54,9 +54,9 @@ export async function createReset(db: D1Database, email: string, createdBy: stri
     db.prepare('UPDATE invites SET used_at = ?1 WHERE email = ?2 AND used_at IS NULL AND EXISTS (SELECT 1 FROM users WHERE email = ?2)')
       .bind(now, email),
     db.prepare(
-      `INSERT INTO invites (token_hash, email, role, created_by, expires_at)
-       SELECT ?1, email, role, ?2, ?3 FROM users WHERE email = ?4`,
-    ).bind(await sha256Hex(token), createdBy, now + INVITE_MS, email),
+      `INSERT INTO invites (token_hash, email, role, created_by, expires_at, id)
+       SELECT ?1, email, role, ?2, ?3, ?5 FROM users WHERE email = ?4`,
+    ).bind(await sha256Hex(token), createdBy, now + INVITE_MS, email, crypto.randomUUID()),
   ]);
   return res?.meta.changes === 1 ? token : null;
 }

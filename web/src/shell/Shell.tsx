@@ -4,6 +4,8 @@ import { tr } from '../i18n/tr';
 import { HomeView, NotFoundView } from '../page/StateViews';
 import { PageView } from '../page/PageView';
 import { navigate, pagePath, useRoute } from '../router';
+import { reloadMe } from '../me';
+import { SettingsWindow } from '../settings/Settings';
 import { TeamspaceWindows } from '../teamspaces/TeamspaceWindows';
 import { Toasts } from '../ui/toast';
 import { createPage } from './actions';
@@ -33,6 +35,13 @@ export function Shell({ user }: { user: User }) {
   const page = active.pageId && model ? model.byId.get(active.pageId) ?? null : null;
 
   useEffect(() => startTreeSync(), []);
+
+  // A role change (Ayarlar > Kişiler) reaches this client through an `acl`
+  // row and the tree refetch; the tree says the role it was read with.
+  const treeRole = tree.tree?.role;
+  useEffect(() => {
+    if (treeRole && treeRole !== user.role) reloadMe();
+  }, [treeRole, user.role]);
 
   // URL → tabs: a pasted /p/<id> link opens that page; "/" on load keeps the
   // saved active tab (its address is put back); later "/" shows home.
@@ -122,6 +131,7 @@ export function Shell({ user }: { user: User }) {
         </main>
       </div>
       {user.role !== 'guest' && <TeamspaceWindows meId={user.id} />}
+      <SettingsWindow user={user} />
       <Toasts />
     </div>
   );

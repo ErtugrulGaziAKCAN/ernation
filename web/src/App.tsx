@@ -3,11 +3,15 @@ import { api, ApiError, setUnauthorizedHandler, type User } from './api';
 import { JoinPage } from './auth/JoinPage';
 import { LoginPage } from './auth/LoginPage';
 import { tr } from './i18n/tr';
+import { setMeHandlers } from './me';
 import { navigate, useRoute } from './router';
 import { Shell } from './shell/Shell';
+import { isThemeChoice, setTheme } from './theme';
 
 // Who is signed in decides the screen: the sign-in and join pages are public,
-// everything else needs a session (GET /auth/me).
+// everything else needs a session (GET /auth/me). The account's theme
+// (users.prefs) is applied once /auth/me answers; the local copy painted the
+// first frame.
 
 type Auth = { state: 'checking' } | { state: 'out' } | { state: 'in'; user: User } | { state: 'error'; message: string };
 
@@ -23,8 +27,20 @@ export function App() {
     );
   };
 
+  // GET /auth/me without the "checking" screen (after sign-in, a role change).
+  const reload = () => {
+    api.me().then(
+      (user) => setAuth((a) => (a.state === 'in' && a.user.id !== user.id ? a : { state: 'in', user })),
+      () => undefined,
+    );
+  };
+
   useEffect(() => {
     check();
+    setMeHandlers({
+      update: (fields) => setAuth((a) => (a.state === 'in' ? { state: 'in', user: { ...a.user, ...fields } } : a)),
+      reload,
+    });
     setUnauthorizedHandler(() => setAuth({ state: 'out' }));
     const out = () => setAuth({ state: 'out' });
     window.addEventListener('ern:signed-out', out);
@@ -45,9 +61,15 @@ export function App() {
     if (auth.state === 'in' && loginNext !== null) navigate(loginNext, { replace: true });
   }, [auth.state, loginNext]);
 
+  const theme = auth.state === 'in' ? auth.user.prefs?.theme : undefined;
+  useEffect(() => {
+    if (isThemeChoice(theme)) setTheme(theme);
+  }, [theme]);
+
   const signedIn = (user: User, next: string) => {
     setAuth({ state: 'in', user });
     navigate(next, { replace: true });
+    reload(); // the sign-in answer has no avatar or preferences
   };
 
   if (route.name === 'join') return <JoinPage onJoined={(u) => signedIn(u, '/')} />;

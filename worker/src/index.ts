@@ -7,6 +7,7 @@ import { tokens } from './auth/tokens';
 import type { AppEnv, Env } from './env';
 import { pages, tree } from './pages/routes';
 import { purgeTrash } from './pages/write';
+import { invites } from './users/invites';
 import { users } from './users/routes';
 
 const app = new Hono<AppEnv>();
@@ -23,6 +24,7 @@ app.get('/api/health', (c) => c.json({ ok: true, version: pkg.version }));
 app.route('/auth', auth);
 app.route('/api/tokens', tokens);
 app.route('/api/users', users);
+app.route('/api/invites', invites);
 app.route('/api/teamspaces', teamspaces);
 app.route('/api/pages', shares);
 app.route('/api/pages', pages);

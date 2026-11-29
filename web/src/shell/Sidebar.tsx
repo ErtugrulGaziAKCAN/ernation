@@ -3,6 +3,7 @@ import { useRef, useState, type DragEvent, type ReactNode } from 'react';
 import type { User } from '../api';
 import { tr } from '../i18n/tr';
 import { navigate } from '../router';
+import { openSettings } from '../settings/settings-ui';
 import { openTeamspaceView } from '../teamspaces/teamspace-ui';
 import { createPage, movePage } from './actions';
 import { InboxPanel } from './InboxPanel';
@@ -19,7 +20,7 @@ import { WorkspaceMenu } from './WorkspaceMenu';
 // The Notion-style sidebar, in Notion's order: workspace menu, Ara, Ana sayfa,
 // Gelen Kutusu; sections Son açılanlar, Favoriler, Teamspace'ler (with "Teamspace'lere göz at"
 // and a hover "+" that creates one), Paylaşılanlar, Özel; then
-// Ayarlar (opens with Task 13), Çöp kutusu. Şablonlar stays hidden until Plan 3.
+// Ayarlar (the settings window), Çöp kutusu. Şablonlar stays hidden until Plan 3.
 
 export function Sidebar(props: { user: User; model: Model; activePageId: string | null; floating?: boolean; onLeave?: () => void }) {
   const { user, model, activePageId, floating, onLeave } = props;
@@ -127,7 +128,7 @@ export function Sidebar(props: { user: User; model: Model; activePageId: string 
         )}
 
         <div className="sidebar-bottom">
-          <NavRow icon={<Settings size={18} />} label={tr.sidebar.settings} disabled title={tr.sidebar.settingsSoon} />
+          <NavRow icon={<Settings size={18} />} label={tr.sidebar.settings} onClick={() => openSettings('account')} />
           <NavRow icon={<Trash2 size={18} />} label={tr.sidebar.trash} onClick={(el) => togglePanel('trash', el)} />
         </div>
       </div>

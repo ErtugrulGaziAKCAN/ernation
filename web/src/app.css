@@ -694,7 +694,8 @@ body.resizing {
 
 .popover {
   position: fixed;
-  z-index: 1000;
+  /* Same level as .modal-backdrop: layers stack in the order they open (DOM order), so a menu opened in a window shows above it. */
+  z-index: 1500;
   max-height: 70vh;
   overflow-y: auto;
   padding: 4px;

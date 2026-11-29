@@ -42,7 +42,10 @@ pages.post('/:id/restore', async (c) => {
 /** Mounted at /api. */
 export const tree = new Hono<AppEnv>();
 
-tree.get('/tree', async (c) => jsonText(c, await treeBody(c.env.DB, (await requireUser(c)).id)));
+tree.get('/tree', async (c) => {
+  const me = await requireUser(c);
+  return jsonText(c, await treeBody(c.env.DB, me.id, me.role));
+});
 tree.get('/trash', async (c) => jsonText(c, await trashBody(c.env.DB, (await requireUser(c)).id)));
 tree.get('/changes', async (c) => {
   const me = await requireUser(c);

@@ -5,7 +5,7 @@ import { cleanName, fail, jsonBody, normalizeEmail, requireJson, ROLES, type Rol
 import { requireInviteablePage } from '../acl/share';
 import { google } from './google';
 import { createInvite, createReset, inviteUrl, joinInvite, PAGE_LEVELS } from './invites';
-import { checkLogin, clearAttempts, parseKey, parseSalt, saltFor } from './password';
+import { checkLogin, clearAttempts, hashKey, parseKey, parseSalt, saltFor } from './password';
 import { clearSessionCookie, newSession, requireUser, sessionToken, setSessionCookie } from './session';
 
 export const auth = new Hono<AppEnv>();
@@ -124,7 +124,64 @@ auth.post('/logout', async (c) => {
   return c.json({ ok: true });
 });
 
+// The caller with what the settings window shows (avatar, preferences,
+// whether a password is set). D1 builds the JSON; prefs is stored JSON text.
 auth.get('/me', async (c) => {
-  const { id, email, name, role } = await requireUser(c);
-  return c.json({ user: { id, email, name, role } });
+  const me = await requireUser(c);
+  const row = await c.env.DB.prepare(
+    `SELECT json_object('id', id, 'email', email, 'name', name, 'role', ?2, 'avatar', avatar, 'prefs', json(prefs),
+       'has_password', json(CASE WHEN pw_hash IS NULL THEN 'false' ELSE 'true' END)) AS user FROM users WHERE id = ?1`,
+  ).bind(me.id, me.role).first<{ user: string }>();
+  if (!row) fail(401, 'Oturum açmanız gerekiyor.');
+  return c.body(`{"user":${row.user}}`, 200, { 'content-type': 'application/json; charset=UTF-8' });
+});
+
+const ACCOUNT_SESSION = 'Bu işlem için oturum açın; erişim anahtarı yetmez.';
+
+// "Tüm cihazlardan çıkış": every session of the caller ends, this one too.
+// Access tokens are left alone (Erişim anahtarları manages them).
+auth.post('/logout-all', async (c) => {
+  const me = await requireUser(c);
+  if (me.via === 'token') fail(403, ACCOUNT_SESSION);
+  await c.env.DB.prepare('DELETE FROM sessions WHERE user_id = ?').bind(me.id).run();
+  clearSessionCookie(c);
+  return c.json({ ok: true });
+});
+
+// Password change (parity: set or change). The browser sends the key derived
+// from the current password with the stored salt, and a new key with a new
+// salt. An account without a password (Google only) sets one without a
+// current key. A wrong current key counts as a failed sign-in (same backoff).
+// The other sessions and unused reset links end; this session stays.
+auth.post('/password', async (c) => {
+  const b = await body(c);
+  const me = await requireUser(c);
+  if (me.via === 'token') fail(403, ACCOUNT_SESSION);
+  const key = parseKey(b.key) ?? fail(400, 'Geçersiz şifre anahtarı.');
+  const salt = parseSalt(b.salt) ?? fail(400, 'Geçersiz tuz.');
+  const db = c.env.DB;
+  const now = Date.now();
+  const row = await db.prepare('SELECT pw_hash FROM users WHERE id = ?').bind(me.id).first<{ pw_hash: string | null }>();
+  const old = row?.pw_hash ?? null;
+  if (old !== null) {
+    const current = parseKey(b.current_key) ?? fail(400, 'Mevcut şifrenizi yazın.');
+    const r = await checkLogin(db, me.email, current, now);
+    if (!r.ok) {
+      if (r.retryAfter !== null) fail(429, 'Çok fazla hatalı deneme. Biraz bekleyip yeniden deneyin.', { 'Retry-After': String(r.retryAfter) });
+      fail(403, 'Mevcut şifre hatalı.');
+    }
+    if (r.user.id !== me.id) fail(403, 'Mevcut şifre hatalı.');
+  }
+  const token = sessionToken(c);
+  const current = token ? await sha256Hex(token) : '';
+  const [update] = await db.batch([
+    // Only while the stored hash is still the one checked above (no lost update).
+    db.prepare('UPDATE users SET pw_salt = ?2, pw_hash = ?3 WHERE id = ?1 AND pw_hash IS ?4').bind(me.id, salt, await hashKey(key), old),
+    db.prepare('DELETE FROM sessions WHERE user_id = ?1 AND token_hash <> ?2 AND (SELECT pw_salt FROM users WHERE id = ?1) = ?3').bind(me.id, current, salt),
+    db.prepare('UPDATE invites SET used_at = ?2 WHERE email = ?1 AND used_at IS NULL AND (SELECT pw_salt FROM users WHERE id = ?3) = ?4')
+      .bind(me.email, now, me.id, salt),
+    clearAttempts(db, me.email),
+  ]);
+  if (!update?.meta.changes) fail(409, 'Şifre aynı anda değişti; yeniden deneyin.');
+  return c.json({ ok: true });
 });

@@ -76,7 +76,7 @@ describe('page tree', () => {
     expect(renamed.status).toBe(200);
     expect(renamed.body.page.title).toBe('İş Ağacı 🧪');
     const t = await tree(alice);
-    expect(Object.keys(JSON.parse(t.text))).toEqual(['teamspaces', 'pages', 'favorites', 'shared', 'epoch', 'seq']);
+    expect(Object.keys(JSON.parse(t.text))).toEqual(['teamspaces', 'pages', 'favorites', 'shared', 'epoch', 'seq', 'role']);
     const listed = pageIn(t, page.id)!;
     expect(Object.keys(listed).sort()).toEqual(['icon', 'id', 'kind', 'level', 'parent_id', 'parent_kind', 'position', 'space_id', 'space_kind', 'title']);
     expect(listed.title).toBe('İş Ağacı 🧪');

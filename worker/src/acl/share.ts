@@ -32,11 +32,11 @@ function inheritedFrom(page: PageInfo): Inherited {
  * GET …/share: everyone who can see the page sees how it inherits; only `full`
  * sees others' grants, the page's teamspace (what the menu may add: null for a
  * private page), a private page's owner (`u:<id>`, null otherwise) and the page's pending guest invites (unused, unexpired, email
- * still without an account; one per email, its latest). One D1 round trip.
+ * still without an account; one per email, its latest, with its id). One D1 round trip.
  */
 export async function shareState(db: D1Database, me: AuthUser, pageId: string) {
   const pending = db.prepare(
-    `SELECT email, level, MAX(expires_at) AS latest FROM invites i
+    `SELECT id, email, level, MAX(expires_at) AS latest FROM invites i
      WHERE page_id = ?1 AND role = 'guest' AND used_at IS NULL AND expires_at > ?2
        AND NOT EXISTS (SELECT 1 FROM users u WHERE u.email = i.email)
      GROUP BY email ORDER BY email`,
@@ -53,7 +53,8 @@ export async function shareState(db: D1Database, me: AuthUser, pageId: string) {
   const teamspace = page.space_kind === 'teamspace' ? { id: page.space_id, name: page.ts_name, access: page.ts_access } : null;
   // A private page's owner keeps full access whatever is changed; the menu shows their row read-only.
   const owner = page.space_kind === 'private' ? `u:${page.space_id}` : null;
-  const invites = ((extra[0]?.results ?? []) as { email: string; level: string }[]).map(({ email, level }) => ({ email, level }));
+  // `id` lets the menu revoke the invite (DELETE /api/invites/:id, Task 13).
+  const invites = ((extra[0]?.results ?? []) as { id: string; email: string; level: string }[]).map(({ id, email, level }) => ({ id, email, level }));
   return { ...state, teamspace, owner, pending: invites };
 }
 

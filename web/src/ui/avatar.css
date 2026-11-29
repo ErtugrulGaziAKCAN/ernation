@@ -24,3 +24,18 @@
   background: var(--gray-bg);
   color: var(--icon-secondary);
 }
+.avatar.large {
+  width: var(--avatar-size-large);
+  height: var(--avatar-size-large);
+  font-size: var(--avatar-large-text);
+}
+.avatar.emoji {
+  background: var(--gray-bg);
+  font-size: calc(var(--avatar-size) * 0.66);
+}
+.avatar.emoji.small {
+  font-size: calc(var(--avatar-size-small) * 0.66);
+}
+.avatar.emoji.large {
+  font-size: calc(var(--avatar-size-large) * 0.6);
+}
