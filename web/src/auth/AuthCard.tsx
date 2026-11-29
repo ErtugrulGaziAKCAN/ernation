@@ -32,11 +32,13 @@ export function GoogleMark() {
 /**
  * "Continue with Google". In the desktop app Google sign-in runs in the
  * system browser (Google refuses embedded windows): the shell opens it and
- * the page says to continue there. Anywhere else it is a plain link.
+ * the page says to continue there (or that it went wrong, when the shell
+ * answers anything but true). Anywhere else it is a plain link.
  */
 export function GoogleButton({ next }: { next: string }) {
   const m = useT();
-  const [inBrowser, setInBrowser] = useState(false);
+  // 'browser' once the shell says it opened the browser; 'failed' when it could not.
+  const [handoff, setHandoff] = useState<'idle' | 'browser' | 'failed'>('idle');
   const desktop = typeof window === 'undefined' ? undefined : window.ernationDesktop;
   return (
     <>
@@ -47,17 +49,24 @@ export function GoogleButton({ next }: { next: string }) {
           desktop?.googleSignIn
             ? (e) => {
                 e.preventDefault();
-                setInBrowser(true);
-                Promise.resolve(desktop.googleSignIn?.()).catch(() => {});
+                setHandoff('idle');
+                Promise.resolve(desktop.googleSignIn?.())
+                  .then((opened) => setHandoff(opened === true ? 'browser' : 'failed'))
+                  .catch(() => setHandoff('failed'));
               }
             : undefined
         }
       >
         <GoogleMark /> {m.login.google}
       </a>
-      {inBrowser && (
+      {handoff === 'browser' && (
         <p className="auth-note" role="status">
           {m.login.googleInBrowser}
+        </p>
+      )}
+      {handoff === 'failed' && (
+        <p className="form-error" role="alert">
+          {m.unexpected}
         </p>
       )}
     </>

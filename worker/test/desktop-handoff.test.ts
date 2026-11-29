@@ -8,15 +8,26 @@ import { b64url, bootstrapOwner, cookieOf, mintToken, newUser, ORIGIN, send, sha
 // windows, so the app opens the flow in the system browser. After the callback
 // the browser lands on /auth/desktop/handoff, which hands the app a one-time
 // code over ernation://; the app redeems it for its own desktop session.
+// The callback leaves the app's state in the ern_desktop cookie (2 minutes,
+// single-use); without it /handoff hands out nothing.
 
 let owner: Who;
 let n = 0;
 const dstate = () => b64url(crypto.getRandomValues(new Uint8Array(32)));
-const handoff = (cookie: string | null, state: string | null = dstate(), headers: Record<string, string> = {}) =>
-  SELF.fetch(`${ORIGIN}/auth/desktop/handoff${state === null ? '' : `?dstate=${encodeURIComponent(state)}`}`, {
+/**
+ * /handoff as the browser reaches it after a desktop Google callback: the session cookie, the
+ * ern_desktop flow cookie (`flow`, null = none) and the query dstate (`query`, null = none).
+ */
+function handoff(cookie: string | null, state: string | null = dstate(), headers: Record<string, string> = {}, opts: { flow?: string | null } = {}) {
+  const flow = opts.flow === undefined ? state : opts.flow;
+  const cookies = [cookie, flow === null ? null : `ern_desktop=${flow}`].filter(Boolean).join('; ');
+  return SELF.fetch(`${ORIGIN}/auth/desktop/handoff${state === null ? '' : `?dstate=${encodeURIComponent(state)}`}`, {
     redirect: 'manual',
-    headers: { ...(cookie ? { cookie } : {}), ...headers },
+    headers: { ...(cookies ? { cookie: cookies } : {}), ...headers },
   });
+}
+const handoffRows = async () => (await env.DB.prepare('SELECT COUNT(*) AS c FROM desktop_handoffs').first<{ c: number }>())!.c;
+const CLEARED = 'ern_desktop=; HttpOnly; Secure; SameSite=Lax; Path=/auth/desktop; Max-Age=0';
 const redeem = (code: unknown) => send('POST', '/auth/desktop/redeem', null, { code });
 
 /** The code and state of the ernation:// link on a handoff page. */
@@ -45,7 +56,8 @@ describe('GET /auth/desktop/handoff', () => {
     const html = await res.text();
     expect(html).toContain('href="/login"');
     expect(html).not.toContain('ernation://');
-    expect((await env.DB.prepare('SELECT COUNT(*) AS c FROM desktop_handoffs').first<{ c: number }>())!.c).toBe(0);
+    expect(await handoffRows()).toBe(0);
+    expect(res.headers.getSetCookie()).toContain(CLEARED);
   });
 
   it('only the browser session counts: an access token is not a session', async () => {
@@ -81,14 +93,49 @@ describe('GET /auth/desktop/handoff', () => {
     expect(rows.some((r) => r.code_hash === link.code)).toBe(false);
     expect(await env.DB.prepare('SELECT user_id FROM desktop_handoffs WHERE code_hash = ?').bind(await sha256Hex(link.code)).first()).toEqual({ user_id: owner.id });
     expect(stored!.expires_at).toBeLessThanOrEqual(Date.now() + 60_000);
+    expect(res.headers.getSetCookie()).toContain(CLEARED);
   });
 
   it('refuses a missing or malformed desktop state', async () => {
-    for (const bad of [null, '', 'abc', 'A'.repeat(42), 'A'.repeat(44), `${'A'.repeat(42)}+`]) {
+    const before = await handoffRows();
+    for (const bad of ['', 'abc', 'A'.repeat(42), 'A'.repeat(44), `${'A'.repeat(42)}+`]) {
       const res = await handoff(owner.cookie, bad);
       expect(res.status, String(bad)).toBe(400);
       expect(await res.text()).not.toContain('ernation://');
     }
+    expect(await handoffRows()).toBe(before);
+  });
+
+  it('a valid but older browser session without the desktop flow cookie gets no code', async () => {
+    const before = await handoffRows();
+    for (const query of [dstate(), null]) {
+      const res = await handoff(owner.cookie, query, {}, { flow: null });
+      expect(res.status).toBe(400);
+      expect(res.headers.get('cache-control')).toBe('no-store');
+      expect(await res.text()).not.toContain('ernation://');
+    }
+    expect(await handoffRows()).toBe(before);
+  });
+
+  it('a query state that is not the flow cookie’s is refused', async () => {
+    const before = await handoffRows();
+    const res = await handoff(owner.cookie, dstate(), {}, { flow: dstate() });
+    expect(res.status).toBe(400);
+    expect(res.headers.getSetCookie()).toContain(CLEARED);
+    expect(await handoffRows()).toBe(before);
+  });
+
+  it('with the flow cookie it works once and clears the cookie', async () => {
+    const state = dstate();
+    const first = await handoff(owner.cookie, null, {}, { flow: state });
+    expect(first.status).toBe(200);
+    expect(linkOf(await first.text()).state).toBe(state);
+    expect(first.headers.getSetCookie()).toContain(CLEARED);
+    // The browser has dropped the cookie: the same page again hands out nothing.
+    const before = await handoffRows();
+    const again = await handoff(owner.cookie, state, {}, { flow: null });
+    expect(again.status).toBe(400);
+    expect(await handoffRows()).toBe(before);
   });
 });
 

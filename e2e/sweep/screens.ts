@@ -146,7 +146,7 @@ export const SCREENS: Screen[] = [
           onUpdate: () => () => {},
           installUpdate: async () => null,
           checkUpdate: async () => null,
-          googleSignIn: async () => null,
+          googleSignIn: async () => true,
         };
       });
       await page.goto('/login');

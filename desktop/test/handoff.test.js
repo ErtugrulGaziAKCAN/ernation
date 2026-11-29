@@ -2,7 +2,7 @@
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { parseHandoff, handoffUrlIn, createStateStore, STATE_TTL_MS } = require('../src/handoff');
+const { parseHandoff, handoffUrlIn, createStateStore, handoffAction, STATE_TTL_MS } = require('../src/handoff');
 
 const CODE = 'A'.repeat(21) + '-_' + 'z'.repeat(20); // 43 base64url characters
 const STATE = 'b'.repeat(43);
@@ -99,4 +99,32 @@ test('createStateStore: two sign-ins started in a row both work, each once; only
   const issued = [store.issue(), store.issue(), store.issue(), store.issue()];
   assert.equal(store.take(issued[0]), false); // pushed out by the fourth
   assert.equal(store.take(issued[3]), true);
+});
+
+test('handoffAction: a link with a state this app issued is redeemed, once', () => {
+  const store = createStateStore({ now: clock().now, random });
+  const state = store.issue();
+  const url = `ernation://auth?code=${CODE}&state=${state}`;
+  assert.deepEqual(handoffAction(url, store), { kind: 'redeem', code: CODE });
+  // Used: the sign-in page says it timed out, and nothing is redeemed.
+  assert.deepEqual(handoffAction(url, store), { kind: 'stale' });
+});
+
+test('handoffAction: a well-formed link with an unknown or expired state is stale, never redeemed', () => {
+  const c = clock();
+  const store = createStateStore({ now: c.now, random });
+  assert.deepEqual(handoffAction(`ernation://auth?code=${CODE}&state=${STATE}`, store), { kind: 'stale' });
+  const late = store.issue();
+  c.advance(STATE_TTL_MS);
+  assert.deepEqual(handoffAction(`ernation://auth?code=${CODE}&state=${late}`, store), { kind: 'stale' });
+});
+
+test('handoffAction: anything that is not an ernation://auth link is ignored', () => {
+  const store = createStateStore({ now: clock().now, random });
+  const state = store.issue();
+  for (const bad of [`ernation://other?code=${CODE}&state=${state}`, 'ernation://auth?code=abc', 'https://example.com', undefined]) {
+    assert.deepEqual(handoffAction(bad, store), { kind: 'ignore' }, String(bad));
+  }
+  // An ignored link does not use up the state.
+  assert.deepEqual(handoffAction(`ernation://auth?code=${CODE}&state=${state}`, store), { kind: 'redeem', code: CODE });
 });

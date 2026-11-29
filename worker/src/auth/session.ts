@@ -34,13 +34,19 @@ export const SESSION_MS = 30 * 86_400_000;
 const SLIDE_AFTER_MS = 3_600_000;
 const COOKIE_ATTRS = 'HttpOnly; Secure; SameSite=Lax; Path=/';
 
+/**
+ * The columns a new session row fills, in this order: `INSERT INTO sessions
+ * ${SESSION_INSERT} VALUES …` or `… SELECT …`, so every insert stays in step.
+ */
+export const SESSION_INSERT = '(token_hash, user_id, created_at, expires_at, last_seen_at, client)';
+
 /** The insert for a new session, so callers can batch it with their own writes. */
 export async function newSession(db: D1Database, userId: string, client: 'web' | 'desktop', now = Date.now()) {
   const token = randomToken();
   const hash = await sha256Hex(token);
   const expiresAt = now + SESSION_MS;
   const stmt = db
-    .prepare('INSERT INTO sessions (token_hash, user_id, created_at, expires_at, last_seen_at, client) VALUES (?, ?, ?, ?, ?, ?)')
+    .prepare(`INSERT INTO sessions ${SESSION_INSERT} VALUES (?, ?, ?, ?, ?, ?)`)
     .bind(hash, userId, now, expiresAt, now, client);
   return { token, hash, expiresAt, stmt };
 }

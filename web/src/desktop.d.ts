@@ -27,9 +27,10 @@ declare global {
     /**
      * Opens Google sign-in in the system browser (Google refuses embedded
      * windows); the shell signs in when the browser hands back. Older
-     * shells lack it and follow the link instead.
+     * shells lack it and follow the link instead. Resolves true once the
+     * browser was opened (false when it could not be, null off the app's page).
      */
-    googleSignIn?(): Promise<unknown>;
+    googleSignIn?(): Promise<boolean | null>;
   }
 
   interface Window {

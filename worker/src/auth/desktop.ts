@@ -1,8 +1,9 @@
 import { Hono, type Context } from 'hono';
+import { getCookie } from 'hono/cookie';
 import type { AppEnv } from '../env';
-import { fromBase64url, randomToken, sha256Hex } from './crypto';
+import { fromBase64url, randomToken, sha256Hex, textEqual } from './crypto';
 import { errorBody, jsonBody } from './http';
-import { SESSION_MS, setSessionCookie, userFromSessionCookie } from './session';
+import { SESSION_INSERT, SESSION_MS, setSessionCookie, userFromSessionCookie } from './session';
 
 // Google sign-in from the desktop app (Plan 2 Task 7). Google refuses sign-in
 // inside embedded app windows, so the app opens /auth/google/start?desktop=1
@@ -12,11 +13,24 @@ import { SESSION_MS, setSessionCookie, userFromSessionCookie } from './session';
 // ernation://auth?code=…&state=<dstate>. The app redeems a code only when the
 // state is one it asked for, and gets its own desktop session from /redeem;
 // the browser keeps its own. The handoff row holds no session token.
+//
+// /handoff answers only right after a desktop Google callback in this
+// browser: the callback leaves the dstate in a 2-minute, single-use cookie
+// (ern_desktop). A signed-in browser opened on /handoff by another site or
+// another program gets no code.
 
 export const desktop = new Hono<AppEnv>();
 
 const HANDOFF_MS = 60_000;
 const MAX_BODY = 1024;
+const FLOW_COOKIE = 'ern_desktop';
+const FLOW_ATTRS = 'HttpOnly; Secure; SameSite=Lax; Path=/auth/desktop';
+const FLOW_MAX_AGE_S = 120;
+
+/** Set by the Google callback of a desktop flow: the app's state, for /handoff only. */
+export function setDesktopFlowCookie(c: Context, dstate: string) {
+  c.header('Set-Cookie', `${FLOW_COOKIE}=${dstate}; ${FLOW_ATTRS}; Max-Age=${FLOW_MAX_AGE_S}`, { append: true });
+}
 
 const esc = (s: string) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
 
@@ -67,13 +81,17 @@ a:focus-visible { outline: 2px solid var(--fg); outline-offset: 2px; }
 const LOGIN = { tr: 'Giriş yap', en: 'Log in' };
 
 desktop.get('/handoff', async (c) => {
+  // The flow cookie is single-use: every answer from here clears it.
+  const state = getCookie(c, FLOW_COOKIE);
+  c.header('Set-Cookie', `${FLOW_COOKIE}=; ${FLOW_ATTRS}; Max-Age=0`, { append: true });
   // The browser session only: an access token in an Authorization header is not one.
   const user = await userFromSessionCookie(c);
   if (!user) {
     return page(c, 401, { tr: 'Oturumun yok; önce tarayıcıda giriş yap.', en: 'You are not logged in; log in in the browser first.', href: '/login', link: LOGIN });
   }
-  const state = c.req.query('dstate');
-  if (!fromBase64url(state, 32)) {
+  // No desktop Google sign-in just finished here (or a state that is not its own): no code.
+  const query = c.req.query('dstate');
+  if (!fromBase64url(state, 32) || (query !== undefined && !(await textEqual(query, state as string)))) {
     return page(c, 400, { tr: 'Bu giriş bağlantısı geçersiz; uygulamadan yeniden dene.', en: 'This sign-in link is not valid; try again from the app.', href: '/', link: { tr: "ErNation'a dön", en: 'Back to ErNation' } });
   }
   const code = randomToken();
@@ -102,7 +120,7 @@ desktop.post('/redeem', async (c) => {
   // account enabled, and the code is gone either way, so a second redeem finds nothing.
   const [inserted] = await db.batch([
     db.prepare(
-      `INSERT INTO sessions (token_hash, user_id, created_at, expires_at, last_seen_at, client)
+      `INSERT INTO sessions ${SESSION_INSERT}
        SELECT ?1, h.user_id, ?2, ?3, ?2, 'desktop' FROM desktop_handoffs h JOIN users u ON u.id = h.user_id
        WHERE h.code_hash = ?4 AND h.expires_at > ?2 AND u.disabled_at IS NULL`,
     ).bind(await sha256Hex(token), now, now + SESSION_MS, hash),

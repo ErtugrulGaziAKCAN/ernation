@@ -486,28 +486,37 @@ describe('Google sign-in', () => {
     const res = await signIn('desk@example.test', 'sub-desk', { dstate, next: '/p/abc' });
     expect(res.status).toBe(302);
     expect(res.headers.get('location')).toBe(`/auth/desktop/handoff?dstate=${dstate}`);
-    // The browser's own session (client 'web'), which the handoff page needs.
+    // The browser's own session (client 'web'), and the 2-minute flow cookie only /handoff reads.
     expect((await me(res)).status).toBe(200);
-    const page = await get(res.headers.get('location')!, pair(cookie(res, 'ern_session')));
+    expect(cookie(res, 'ern_desktop')).toBe(`ern_desktop=${dstate}; HttpOnly; Secure; SameSite=Lax; Path=/auth/desktop; Max-Age=120`);
+    const page = await get(res.headers.get('location')!, `${pair(cookie(res, 'ern_session'))}; ${pair(cookie(res, 'ern_desktop'))}`);
     expect(page.status).toBe(200);
     expect(await page.text()).toContain(`&amp;state=${dstate}"`);
+  });
+
+  it('a web sign-in sets no desktop flow cookie', async () => {
+    await invite('web.only@example.test', 'member');
+    const res = await signIn('web.only@example.test', 'sub-web-only');
+    expect(res.headers.get('location')).toBe('/');
+    expect(cookie(res, 'ern_desktop')).toBeNull();
   });
 
   it('a pending Google sign-up from the desktop also hands over', async () => {
     const dstate = b64url(crypto.getRandomValues(new Uint8Array(32)));
     const res = await signIn('desk.pending@example.test', 'sub-desk-pending', { dstate });
     expect(res.headers.get('location')).toBe(`/auth/desktop/handoff?dstate=${dstate}`);
+    expect(cookie(res, 'ern_desktop')).not.toBeNull();
     expect((await me(res)).body.user?.status).toBe('pending');
   });
 
-  it('desktop=1 without a well-formed state is refused; a web start ignores dstate', async () => {
+  it('desktop=1 without a well-formed state goes back to sign-in with a message (it runs in the system browser); a web start ignores dstate', async () => {
     for (const bad of ['', 'abc', 'A'.repeat(42), 'A'.repeat(44), `${'A'.repeat(42)}.`]) {
       const res = await get(`/auth/google/start?desktop=1&dstate=${encodeURIComponent(bad)}`);
-      expect(res.status, bad).toBe(400);
-      expect(((await res.json()) as { code: string }).code).toBe('google_request_invalid');
+      expect(res.status, bad).toBe(302);
+      expect(res.headers.get('location')).toBe('/login?error=google-hata');
       expect(cookie(res, 'ern_oauth')).toBeNull();
     }
-    expect((await get('/auth/google/start?desktop=1')).status).toBe(400);
+    expect((await get('/auth/google/start?desktop=1')).headers.get('location')).toBe('/login?error=google-hata');
     const web = await get(`/auth/google/start?dstate=${'A'.repeat(43)}`);
     expect(web.status).toBe(302);
     expect(pair(cookie(web, 'ern_oauth')).split('.')).toHaveLength(4);

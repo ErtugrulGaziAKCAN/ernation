@@ -131,10 +131,11 @@ test('/gizlilik and /kosullar load without a session and contain both languages'
 });
 
 test('in the desktop app the Google button hands sign-in to the system browser', async ({ browser }) => {
-  for (const path of ['/login', '/signup']) {
+  // The bridge of desktop/src/preload.js, recording the calls instead of opening a browser;
+  // `opened` is what the shell answers (true: the browser opened).
+  const desktopPage = async (path: string, opened: boolean | null) => {
     const ctx = await browser.newContext({ locale: 'tr-TR' });
-    // The bridge of desktop/src/preload.js, recording the calls instead of opening a browser.
-    await ctx.addInitScript(() => {
+    await ctx.addInitScript((answer) => {
       const w = window as unknown as { ernationDesktop: unknown; googleCalls: number };
       w.googleCalls = 0;
       w.ernationDesktop = {
@@ -143,17 +144,35 @@ test('in the desktop app the Google button hands sign-in to the system browser',
         onUpdate: () => () => {},
         installUpdate: async () => null,
         checkUpdate: async () => null,
-        googleSignIn: async () => void (w.googleCalls += 1),
+        googleSignIn: async () => {
+          w.googleCalls += 1;
+          return answer;
+        },
       };
-    });
+    }, opened);
     const page = await ctx.newPage();
     watch(page, 'stranger');
     await page.goto(path);
+    return { ctx, page };
+  };
+  const calls = (page: Page) => page.evaluate(() => (window as unknown as { googleCalls: number }).googleCalls);
+  for (const path of ['/login', '/signup']) {
+    const { ctx, page } = await desktopPage(path, true);
     await expect(page.getByRole('status')).toHaveCount(0);
     await page.getByRole('link', { name: 'Google ile devam et' }).click();
     await expect(page.getByRole('status')).toHaveText('Tarayıcında devam et…');
+    await expect(page.getByRole('alert')).toHaveCount(0);
     await expect(page).toHaveURL(new RegExp(`${path}$`));
-    expect(await page.evaluate(() => (window as unknown as { googleCalls: number }).googleCalls)).toBe(1);
+    expect(await calls(page)).toBe(1);
+    await ctx.close();
+  }
+  // The shell could not open the browser (false), or refused the page (null): an error, no hint.
+  for (const answer of [false, null]) {
+    const { ctx, page } = await desktopPage('/login', answer);
+    await page.getByRole('link', { name: 'Google ile devam et' }).click();
+    await expect(page.getByRole('alert')).toHaveText('Beklenmeyen bir hata oluştu.');
+    await expect(page.getByRole('status')).toHaveCount(0);
+    expect(await calls(page)).toBe(1);
     await ctx.close();
   }
   // In a browser it stays a plain link to the Google flow.

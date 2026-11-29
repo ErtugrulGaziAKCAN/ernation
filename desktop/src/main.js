@@ -12,7 +12,7 @@ const { app, BrowserWindow, Menu, ipcMain, nativeTheme, session, shell } = requi
 const path = require('node:path');
 const fs = require('node:fs');
 const { appOrigin, classify } = require('./urls');
-const { createStateStore, handoffUrlIn, parseHandoff } = require('./handoff');
+const { createStateStore, handoffAction, handoffUrlIn } = require('./handoff');
 const { checkUpdate, downloadUpdate, downloadBackoffMs, bundlePath, pruneUpdateLeftovers, prepareInstall } = require('./updates');
 const { tmpdir } = require('node:os');
 
@@ -148,21 +148,26 @@ function receiveHandoff(url) {
  * Redeems the one-time code for this app's own session: the request goes
  * through the window's session, so its Set-Cookie lands in the app's cookie
  * jar; then the window loads the app. A link whose state this app did not
- * issue (or issued over 5 minutes ago, or already used) is ignored: any web
- * page could otherwise sign the app in to someone else's account.
+ * issue (or issued over 5 minutes ago, or already used) is never redeemed
+ * (any web page could otherwise sign the app in to someone else's account):
+ * the sign-in page says it timed out instead.
  */
 async function redeemHandoff(url) {
-  const handoff = parseHandoff(url);
-  if (!handoff || !signIns.take(handoff.state)) return;
+  const action = handoffAction(url, signIns);
+  if (action.kind === 'ignore') return;
   if (!win || win.isDestroyed()) createWindow();
   if (win.isMinimized()) win.restore();
   win.focus();
+  if (action.kind === 'stale') {
+    win.loadURL(`${ORIGIN}/login?error=google-suresi-doldu`);
+    return;
+  }
   let status = 0;
   try {
     const res = await session.defaultSession.fetch(`${ORIGIN}/auth/desktop/redeem`, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ code: handoff.code }),
+      body: JSON.stringify({ code: action.code }),
       credentials: 'include',
     });
     status = res.status;

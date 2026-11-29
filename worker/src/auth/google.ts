@@ -5,6 +5,7 @@ import { decodeBase64url, fromBase64url, randomToken, sha256, textEqual, toBase6
 import type { GoogleRefusal } from '@ernation/shared';
 import { cleanName, errorBody, normalizeEmail, type Role } from './http';
 import { BOOTSTRAP, claimInviteForNewUser } from './invites';
+import { setDesktopFlowCookie } from './desktop';
 import { newSession, setSessionCookie } from './session';
 import { createPendingUser } from './signup';
 
@@ -82,7 +83,8 @@ google.get('/start', async (c) => {
   if (!clientId || !c.env.GOOGLE_CLIENT_SECRET) return c.redirect('/login?error=google-kapali', 302);
   // The desktop app's own state: 32 random bytes in base64url, or the request is not the app's.
   const dstate = c.req.query('desktop') === '1' ? (c.req.query('dstate') ?? '') : null;
-  if (dstate !== null && !fromBase64url(dstate, 32)) return c.json(errorBody('google_request_invalid'), 400);
+  // This runs in the system browser: a sign-in page with a message, not raw JSON.
+  if (dstate !== null && !fromBase64url(dstate, 32)) return c.redirect('/login?error=google-hata', 302);
   const state = randomToken();
   const nonce = randomToken();
   const verifier = randomToken();
@@ -200,8 +202,12 @@ google.get('/callback', async (c) => {
     }
   }
   setSessionCookie(c, sessionToken);
-  // From the desktop app: this browser session hands the app a one-time code (auth/desktop.ts).
-  if (flow.dstate) return c.redirect(`/auth/desktop/handoff?dstate=${flow.dstate}`, 302);
+  // From the desktop app: this browser session hands the app a one-time code (auth/desktop.ts),
+  // once, within 2 minutes (the ern_desktop cookie binds /handoff to this callback).
+  if (flow.dstate) {
+    setDesktopFlowCookie(c, flow.dstate);
+    return c.redirect(`/auth/desktop/handoff?dstate=${flow.dstate}`, 302);
+  }
   return c.redirect(flow.next, 302);
 });
 

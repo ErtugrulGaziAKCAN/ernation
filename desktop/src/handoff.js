@@ -76,4 +76,16 @@ function createStateStore({ now = Date.now, random = newState, ttlMs = STATE_TTL
   };
 }
 
-module.exports = { STATE_TTL_MS, parseHandoff, handoffUrlIn, createStateStore };
+/**
+ * What to do with an ernation:// link: 'redeem' its code when the state is a
+ * pending one of `store` (using it up); 'stale' for a well-formed link whose
+ * state is unknown, expired or used (the app says the sign-in timed out and
+ * redeems nothing); 'ignore' for anything else.
+ */
+function handoffAction(url, store) {
+  const handoff = parseHandoff(url);
+  if (!handoff) return { kind: 'ignore' };
+  return store.take(handoff.state) ? { kind: 'redeem', code: handoff.code } : { kind: 'stale' };
+}
+
+module.exports = { STATE_TTL_MS, parseHandoff, handoffUrlIn, createStateStore, handoffAction };
