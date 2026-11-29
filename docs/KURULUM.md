@@ -23,6 +23,16 @@ npx wrangler d1 create ernation
 npx wrangler d1 migrations apply ernation --remote --config worker/wrangler.jsonc
 ```
 
+## 1b. OAuth deposu (AI bağlayıcısı)
+
+AI uygulamalarının "İzin ver" ile bağlanması (docs/AI-KULLANIM.md) OAuth kayıtlarını ücretsiz bir KV deposunda tutar:
+
+```sh
+npx wrangler kv namespace create OAUTH_KV --config worker/wrangler.jsonc
+```
+
+Çıktıdaki `id` değerini `worker/wrangler.jsonc` içindeki `kv_namespaces[0].id` alanına yazın (gizli değildir, commit'lenir).
+
 ## 2. Google ile giriş
 
 Google Cloud Console › APIs & Services:

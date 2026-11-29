@@ -89,6 +89,11 @@ export const en: Messages = {
     token_not_found: 'Access token not found.',
     token_self_only: 'An access token can only delete itself; log in for the others.',
 
+    // AI connections (MCP connector, OAuth)
+    connector_only: 'This connection only works in the AI connector (/mcp).',
+    connection_session_required: 'Log in to manage connected apps.',
+    connection_not_found: 'Connected app not found.',
+
     // People and preferences
     people_session_required: 'Log in for people and account settings; an access token isn’t enough.',
     person_not_found: 'Person not found.',
@@ -298,6 +303,13 @@ export const en: Messages = {
     created: (d: string) => `Created: ${d}`,
     lastUsed: (d: string) => `Last used: ${d}`,
     neverUsed: 'Never used',
+    // Connections → Connected apps (AI apps connected through OAuth)
+    connectedApps: 'Connected apps',
+    connectedAppsHint: 'Apps like Claude connect to ErNation when you choose “Allow” and work with your permissions. Removing an app ends its access at once.',
+    noConnectedApps: 'No connected apps.',
+    removeApp: (name: string) => `Remove: ${name}`,
+    remove: 'Remove',
+    appRemoved: 'The app was disconnected.',
     // People
     people: 'People',
     peopleTabs: { members: 'Members', guests: 'Guests', invites: 'Pending invites' },

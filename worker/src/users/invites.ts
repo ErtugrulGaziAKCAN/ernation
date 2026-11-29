@@ -2,7 +2,7 @@ import { Hono } from 'hono';
 import { hasFullSql, myAclsSql, UUID } from '../acl/acl';
 import { fail } from '../auth/http';
 import { BOOTSTRAP } from '../auth/invites';
-import { requireUser } from '../auth/session';
+import { isAgent, requireUser } from '../auth/session';
 import type { AppEnv } from '../env';
 
 // Pending invites (Task 13), mounted at /api/invites.
@@ -45,7 +45,7 @@ type InviteRow = { email: string; role: string; page_id: string | null; full: nu
 
 invites.delete('/:id', async (c) => {
   const me = await requireUser(c);
-  if (me.via === 'token') fail(403, 'people_session_required');
+  if (isAgent(me)) fail(403, 'people_session_required');
   const id = c.req.param('id');
   if (!UUID.test(id)) fail(404, 'invite_not_found');
   const db = c.env.DB;

@@ -79,7 +79,7 @@ export async function createTeamspace(db: D1Database, me: AuthUser, b: Record<st
     grantStmt(db, id, `to:${id}`, 'full'),
     grantStmt(db, id, `tm:${id}`, 'full'),
     grantStmt(db, id, 'w', access === 'open' ? 'view' : 'none'),
-    changeRows(db, me.id, now, tsRows(id, `u:${me.id}`)),
+    changeRows(db, me.id, now, tsRows(id, `u:${me.id}`), '1', [], me),
     bumpSeq(db),
     db.prepare(`SELECT ${COLUMNS} FROM teamspaces t LEFT JOIN teamspace_members m ON m.teamspace_id = t.id AND m.user_id = ?2 WHERE t.id = ?1`)
       .bind(id, me.id),
@@ -198,7 +198,7 @@ export async function patchTeamspace(db: D1Database, me: AuthUser, id: string, b
     if (levels.owners) principals.push(`to:${id}`);
     if (levels.members) principals.push(`tm:${id}`);
     if (everyone !== undefined || accessChanged) principals.push('w');
-    await db.batch([...stmts, changeRows(db, me.id, Date.now(), tsRows(id, ...principals)), bumpSeq(db)]);
+    await db.batch([...stmts, changeRows(db, me.id, Date.now(), tsRows(id, ...principals), '1', [], me), bumpSeq(db)]);
   }
   return { ok: true };
 }
@@ -214,7 +214,7 @@ export async function joinTeamspace(db: D1Database, me: AuthUser, id: string) {
       `INSERT OR IGNORE INTO teamspace_members (teamspace_id, user_id, role, position)
        SELECT ?1, ?2, 'member', 0 FROM teamspaces WHERE id = ?1 AND access = 'open' AND archived_at IS NULL`,
     ).bind(id, me.id),
-    changeRows(db, me.id, Date.now(), tsRows(id, `u:${me.id}`), MEMBER, [id, me.id]),
+    changeRows(db, me.id, Date.now(), tsRows(id, `u:${me.id}`), MEMBER, [id, me.id], me),
     bumpSeq(db),
   ]);
   return { ok: true };
@@ -245,7 +245,7 @@ export async function putMember(db: D1Database, me: AuthUser, id: string, b: Rec
        WHERE excluded.role = 'owner' OR teamspace_members.role <> 'owner' OR ${OTHER_OWNER}`,
     ).bind(id, userId, role),
     changeRows(db, me.id, Date.now(), tsRows(id, `u:${userId}`),
-      `EXISTS (SELECT 1 FROM teamspace_members WHERE teamspace_id = ?1 AND user_id = ?2 AND role = ?3)`, [id, userId, role]),
+      `EXISTS (SELECT 1 FROM teamspace_members WHERE teamspace_id = ?1 AND user_id = ?2 AND role = ?3)`, [id, userId, role], me),
     bumpSeq(db),
   ]);
   // Zero rows: the last owner would be demoted, or the teamspace was archived meanwhile.
@@ -264,7 +264,7 @@ export async function deleteMember(db: D1Database, me: AuthUser, id: string, use
     db.prepare(
       `DELETE FROM teamspace_members WHERE teamspace_id = ?1 AND user_id = ?2 AND (role <> 'owner' OR ${OTHER_OWNER})`,
     ).bind(id, userId),
-    changeRows(db, me.id, Date.now(), tsRows(id, `u:${userId}`), `NOT ${MEMBER}`, [id, userId]),
+    changeRows(db, me.id, Date.now(), tsRows(id, `u:${userId}`), `NOT ${MEMBER}`, [id, userId], me),
     bumpSeq(db),
   ]);
   if (r?.meta.changes !== 1) fail(409, 'teamspace_last_owner');
@@ -281,12 +281,13 @@ export async function setArchived(db: D1Database, me: AuthUser, id: string, arch
   const rows = tsRows(id, `tm:${id}`, ...(l.ts.access === 'open' ? ['w'] : []));
   const changes = `(SELECT archived_at FROM teamspaces WHERE id = ?1) IS ${archived ? '' : 'NOT '}NULL`;
   await db.batch([
-    changeRows(db, me.id, now, rows, changes, [id]),
+    changeRows(db, me.id, now, rows, changes, [id], me),
     db.prepare(insertChangesSql(
       `SELECT DISTINCT '' AS page_id, 'acl' AS kind, g.principal AS acl_id, ?2 AS actor_id, ?3 AS at FROM acl_grants g
        WHERE substr(g.principal, 1, 2) = 'u:' AND g.level <> 'none'
          AND g.acl_id IN (SELECT 'c:' || id FROM pages WHERE space_kind = 'teamspace' AND space_id = ?1 AND perm_custom = 1)
          AND ${changes}`,
+      me,
     )).bind(id, me.id, now),
     db.prepare(
       archived

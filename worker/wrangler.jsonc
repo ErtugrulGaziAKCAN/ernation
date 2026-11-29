@@ -14,8 +14,12 @@
     "binding": "ASSETS",
     // SPA routes (/p/<id>, /login, /join) fall back to index.html.
     "not_found_handling": "single-page-application",
-    "run_worker_first": ["/api/*", "/auth/*", "/mcp"]
+    // /authorize (the consent page), /token, /register and /.well-known/* belong to the
+    // MCP connector's OAuth flow (Task 17); /mcp/* keeps any sub-path out of the SPA fallback.
+    "run_worker_first": ["/api/*", "/auth/*", "/mcp", "/mcp/*", "/authorize", "/token", "/register", "/.well-known/*"]
   },
+  // The MCP connector's guide (src/mcp/instructions.md) is bundled as text.
+  "rules": [{ "type": "Text", "globs": ["**/*.md"], "fallthrough": true }],
   "d1_databases": [
     {
       "binding": "DB",
@@ -23,5 +27,9 @@
       "database_id": "00000000-0000-0000-0000-000000000000",
       "migrations_dir": "migrations"
     }
-  ]
+  ],
+  // OAuth grants, tokens and registered clients of the MCP connector
+  // (@cloudflare/workers-oauth-provider). Free plan: 1,000 writes a day; usage in spec §12.
+  // Create it once with `npx wrangler kv namespace create OAUTH_KV` and put its id here (docs/KURULUM.md).
+  "kv_namespaces": [{ "binding": "OAUTH_KV", "id": "00000000000000000000000000000000" }]
 }

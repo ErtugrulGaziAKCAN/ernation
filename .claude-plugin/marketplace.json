@@ -1,0 +1,14 @@
+{
+  "name": "ernation",
+  "owner": { "name": "ErNation" },
+  "metadata": {
+    "description": "ErNation for Claude Code: the ErNation MCP connector and a skill for working with pages, teamspaces and sharing."
+  },
+  "plugins": [
+    {
+      "name": "ernation",
+      "source": "./integrations/claude-plugin",
+      "description": "Connects Claude Code to ErNation (https://ernation.chairman-atlas.workers.dev/mcp) and teaches it how to create, change, move, share and find pages with your permissions."
+    }
+  ]
+}

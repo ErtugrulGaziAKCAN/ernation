@@ -2,7 +2,7 @@ import { Hono } from 'hono';
 import { myAclsSql, UUID } from '../acl/acl';
 import { addToDefaultTeamspaces } from '../acl/teamspaces';
 import { cleanName, fail, jsonBody, requireJson, ROLES, type Role } from '../auth/http';
-import { requireUser } from '../auth/session';
+import { isAgent, requireUser } from '../auth/session';
 import { bumpSeq, changeRows } from '../changes';
 import type { AppEnv } from '../env';
 
@@ -25,8 +25,13 @@ const JSON_TYPE = { 'content-type': 'application/json; charset=UTF-8' };
 
 export const users = new Hono<AppEnv>();
 
-users.get('/', async (c) => {
-  const me = await requireUser(c);
+/**
+ * The people the caller may see, as JSON text built by D1: a non-guest sees
+ * every active account; a guest sees themselves and the people on the person
+ * grants of live pages they can see (R19). One D1 call. Also the MCP
+ * list-users tool.
+ */
+export async function usersJson(db: D1Database, me: { id: string; role: Role }): Promise<string> {
   const sql =
     me.role === 'guest'
       ? `SELECT json_group_array(${USER_JSON} ORDER BY u.name, u.id) AS users FROM users u
@@ -35,8 +40,13 @@ users.get('/', async (c) => {
            WHERE g.level <> 'none' AND substr(g.principal, 1, 2) = 'u:'
              AND EXISTS (SELECT 1 FROM pages lp WHERE lp.acl_id = g.acl_id AND lp.trashed_at IS NULL)))`
       : `SELECT json_group_array(${USER_JSON} ORDER BY u.name, u.id) AS users FROM users u WHERE u.disabled_at IS NULL AND ?1 IS NOT NULL`;
-  const row = await c.env.DB.prepare(sql).bind(me.id).first<{ users: string }>();
-  return c.body(`{"users":${row?.users ?? '[]'}}`, 200, JSON_TYPE);
+  const row = await db.prepare(sql).bind(me.id).first<{ users: string }>();
+  return `{"users":${row?.users ?? '[]'}}`;
+}
+
+users.get('/', async (c) => {
+  const me = await requireUser(c);
+  return c.body(await usersJson(c.env.DB, me), 200, JSON_TYPE);
 });
 
 const isAdmin = (role: Role) => role === 'owner' || role === 'membership_admin';
@@ -118,7 +128,7 @@ type Target = { id: string; role: Role; disabled_at: number | null; owners: numb
 users.patch('/:id', async (c) => {
   requireJson(c);
   const me = await requireUser(c);
-  if (me.via === 'token') fail(403, 'people_session_required');
+  if (isAgent(me)) fail(403, 'people_session_required');
   const b = await jsonBody(c, MAX_BODY);
   const id = c.req.param('id');
   const keys = Object.keys(b);

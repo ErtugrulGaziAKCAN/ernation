@@ -186,6 +186,13 @@ export const tr = {
     created: (d: string) => `Oluşturuldu: ${d}`,
     lastUsed: (d: string) => `Son kullanım: ${d}`,
     neverUsed: 'Hiç kullanılmadı',
+    // Bağlantılar → Bağlı uygulamalar (OAuth ile bağlanan AI uygulamaları)
+    connectedApps: 'Bağlı uygulamalar',
+    connectedAppsHint: 'Claude gibi uygulamalar ErNation’a “İzin ver” ile bağlanır ve sizin izinlerinizle çalışır. Kaldırdığınız uygulamanın erişimi hemen biter.',
+    noConnectedApps: 'Bağlı uygulama yok.',
+    removeApp: (name: string) => `Kaldır: ${name}`,
+    remove: 'Kaldır',
+    appRemoved: 'Uygulamanın bağlantısı kaldırıldı.',
     // Kişiler
     people: 'Kişiler',
     peopleTabs: { members: 'Üyeler', guests: 'Misafirler', invites: 'Bekleyen davetler' },

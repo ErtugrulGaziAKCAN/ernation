@@ -1,7 +1,7 @@
 import { effectiveLevel, isLevel, type Level } from '@ernation/shared';
 import { fail, normalizeEmail } from '../auth/http';
 import { createInvite, inviteUrl, PAGE_LEVELS } from '../auth/invites';
-import type { AuthUser } from '../auth/session';
+import { isAgent, type AuthUser } from '../auth/session';
 import { bumpSeq, changeRows, insertChangesSql, type ChangeRow } from '../changes';
 import { checkLevel, customizeSql, hasFullSql, OWN_ACL, pageAccess, UUID, type Grant, type PageAccess, type PageInfo } from './acl';
 
@@ -107,7 +107,7 @@ async function applyChange(db: D1Database, me: AuthUser, access: PageAccess, cha
     ? `EXISTS (SELECT 1 FROM acl_grants WHERE acl_id = 'c:' || ?1 AND principal = ?2 AND level = ?3)`
     : `NOT EXISTS (SELECT 1 FROM acl_grants WHERE acl_id = 'c:' || ?1 AND principal = ?2) AND ${OWN_ACL}`;
   stmts.push(
-    changeRows(db, me.id, Date.now(), rows, applied, change.level ? [page.id, change.principal, change.level] : [page.id, change.principal]),
+    changeRows(db, me.id, Date.now(), rows, applied, change.level ? [page.id, change.principal, change.level] : [page.id, change.principal], me),
     bumpSeq(db),
   );
   const results = await db.batch(stmts);
@@ -144,7 +144,7 @@ export async function putShare(db: D1Database, me: AuthUser, pageId: string, bod
   if (email && !found) {
     // A new guest, invited to this page (spec §7). Members invite guests here; guests do not.
     if (me.role === 'guest') fail(403, 'guest_cannot_invite');
-    if (me.via === 'token') fail(403, 'invite_link_session_required');
+    if (isAgent(me)) fail(403, 'invite_link_session_required');
     if (level === 'none') fail(400, 'invalid_level');
     if ((extra[1]?.results[0] as { n: number } | undefined)?.n) fail(409, 'member_invite_pending');
     const token = await createInvite(db, { email, role: 'guest', pageId: page.id, level: level as (typeof PAGE_LEVELS)[number], createdBy: me.id }, 'invite');
@@ -209,6 +209,7 @@ export async function resetShare(db: D1Database, me: AuthUser, pageId: string) {
       `SELECT ?1 AS page_id, 'acl' AS kind, k AS acl_id, ?4 AS actor_id, ?5 AS at
        FROM (SELECT principal AS k FROM acl_grants WHERE acl_id = ?2 AND level <> 'none' UNION SELECT ?2 UNION SELECT ?3)
        WHERE (SELECT perm_custom FROM pages WHERE id = ?1) = 0 AND (SELECT acl_id FROM pages WHERE id = ?1) = ?3`,
+      me,
     )).bind(page.id, own, target, me.id, Date.now()),
     db.prepare(`DELETE FROM acl_grants WHERE acl_id = ?1 AND NOT EXISTS (SELECT 1 FROM pages WHERE acl_id = ?1)`).bind(own),
     bumpSeq(db),

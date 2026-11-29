@@ -12,6 +12,9 @@ import { purgeTrash } from './pages/write';
 import { invites } from './users/invites';
 import { users } from './users/routes';
 import { workspace } from './workspace';
+import { authorize } from './oauth/authorize';
+import { connections } from './oauth/connections';
+import { providerFor } from './oauth/provider';
 
 const app = new Hono<AppEnv>();
 
@@ -34,6 +37,7 @@ app.notFound((c) => {
 app.get('/api/health', (c) => c.json({ ok: true, version: pkg.version }));
 app.route('/auth', auth);
 app.route('/api/tokens', tokens);
+app.route('/api/connections', connections);
 app.route('/api/users', users);
 app.route('/api/invites', invites);
 app.route('/api/workspace', workspace);
@@ -41,9 +45,17 @@ app.route('/api/teamspaces', teamspaces);
 app.route('/api/pages', shares);
 app.route('/api/pages', pages);
 app.route('/api', tree);
+app.route('/', authorize);
+
+/**
+ * Every request goes through the OAuth provider (oauth/provider.ts): it serves
+ * /token, /register, /.well-known/oauth-* and /mcp, and hands everything else
+ * (the REST API, /auth, /authorize) to the Hono app unchanged.
+ */
+const appHandler: ExportedHandler<Env> = { fetch: (req, env, ctx) => app.fetch(req, env, ctx) };
 
 export default {
-  fetch: app.fetch,
+  fetch: (request, env, ctx) => providerFor(new URL(request.url).origin, appHandler).fetch(request, env, ctx),
   /** Daily cron (wrangler.jsonc triggers): empties trash older than 30 days, drops expired sessions and stale login backoff rows. */
   async scheduled(controller, env) {
     await purgeTrash(env.DB, controller.scheduledTime);

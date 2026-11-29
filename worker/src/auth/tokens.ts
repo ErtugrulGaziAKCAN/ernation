@@ -2,7 +2,7 @@ import { Hono } from 'hono';
 import type { AppEnv } from '../env';
 import { randomToken, sha256Hex } from './crypto';
 import { cleanLabel, fail, jsonBody, requireJson, UUID } from './http';
-import { requireUser } from './session';
+import { isAgent, requireUser } from './session';
 
 export const tokens = new Hono<AppEnv>();
 
@@ -20,8 +20,8 @@ tokens.use('*', async (c, next) => {
 tokens.post('/', async (c) => {
   requireJson(c);
   const me = await requireUser(c);
-  // A leaked token must not be able to mint successors that outlive its revocation.
-  if (me.via === 'token') fail(403, 'token_session_required');
+  // A leaked token (or an agent's connection) must not mint successors that outlive its revocation.
+  if (isAgent(me)) fail(403, 'token_session_required');
   const b = await jsonBody(c, MAX_BODY);
   const label = cleanLabel(b.label, MAX_LABEL) ?? fail(400, 'token_label_length', { params: { max: MAX_LABEL } });
   const token = `ern_${randomToken()}`;
@@ -48,6 +48,7 @@ tokens.delete('/:id', async (c) => {
   const id = c.req.param('id');
   if (!UUID.test(id)) fail(404, 'token_not_found');
   const db = c.env.DB;
+  if (me.via === 'oauth') fail(403, 'token_session_required');
   if (me.via === 'token') {
     // A token may revoke only itself: its own hash must belong to this id.
     const own = c.req.header('authorization')!.slice(7);

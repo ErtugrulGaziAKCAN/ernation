@@ -54,6 +54,8 @@ export type PendingInvite = {
   id: string; email: string; role: Role; page_id: string | null; page_title: string | null; level: Level | null; created_by: string | null; expires_at: number;
 };
 export type AccessToken = { id: string; label: string; created_at: number; last_used_at: number | null };
+/** An app connected through OAuth (the AI connector, Task 17): its self-chosen name and use. */
+export type ConnectedApp = { id: string; name: string; created_at: number; last_used_at: number | null };
 export type UserPatch = Partial<{ role: Role; disabled: boolean; name: string; avatar: string | null; prefs: { [K in keyof Prefs]: Prefs[K] | null } }>;
 export type TeamspaceAccess = 'open' | 'closed' | 'private';
 /** GET /api/teamspaces rows. */
@@ -164,6 +166,8 @@ export const api = {
   tokens: () => request<AccessToken[]>('GET', '/api/tokens'),
   createToken: (label: string) => request<{ token: string; id: string }>('POST', '/api/tokens', { label }),
   revokeToken: (id: string) => request<{ ok: true }>('DELETE', `/api/tokens/${id}`),
+  connections: () => request<ConnectedApp[]>('GET', '/api/connections'),
+  revokeConnection: (id: string) => request<{ ok: true }>('DELETE', `/api/connections/${encodeURIComponent(id)}`),
 
   teamspaces: () => request<{ teamspaces: TeamspaceInfo[] }>('GET', '/api/teamspaces').then((r) => r.teamspaces),
   teamspace: (id: string) => request<TeamspaceDetail>('GET', `/api/teamspaces/${id}`),

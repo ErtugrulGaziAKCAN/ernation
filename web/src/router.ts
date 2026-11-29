@@ -32,6 +32,12 @@ export function safeNext(v: string | null): string {
   }
 }
 
+/**
+ * Paths the Worker renders itself (the AI connector's OAuth consent page,
+ * Task 17): after sign-in the browser loads them, the app does not route them.
+ */
+export const isServerPage = (path: string) => /^\/authorize(?:[?#]|$)/.test(path);
+
 export function parseRoute(path: string, search: string): Route {
   if (path === '/login') {
     const q = new URLSearchParams(search);
@@ -55,6 +61,11 @@ function current(): Route {
 }
 
 export function navigate(path: string, opts: { replace?: boolean } = {}) {
+  if (isServerPage(path)) {
+    if (opts.replace) location.replace(path);
+    else location.assign(path);
+    return;
+  }
   if (location.pathname + location.search + location.hash === path) return;
   if (opts.replace) history.replaceState(null, '', path);
   else history.pushState(null, '', path);

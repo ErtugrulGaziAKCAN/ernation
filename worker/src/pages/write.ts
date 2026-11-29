@@ -79,16 +79,26 @@ function slotStmt(db: D1Database, parentId: string, after: After, self: string |
  * than MAX_POSITION_KEY (a long key is never treated as "no neighbour").
  */
 function positionFrom(slot: D1Result | undefined): string {
+  return positionsFrom(slot, 1)[0]!;
+}
+
+/** `count` increasing fresh keys inside the slot a slot statement read (the rules of `positionFrom`). */
+function positionsFrom(slot: D1Result | undefined, count: number): string[] {
   const row = slot?.results[0] as { prev: unknown; next: unknown } | undefined;
   if (!row) fail(400, 'invalid_position');
   const tooLong = (v: unknown) => typeof v === 'string' && v.length > MAX_POSITION_KEY;
   if (tooLong(row.prev) || tooLong(row.next)) fail(400, 'position_full');
-  const prev = isPositionKey(row.prev) ? row.prev : null;
+  let prev = isPositionKey(row.prev) ? row.prev : null;
   let next = isPositionKey(row.next) ? row.next : null;
   if (prev !== null && next !== null && next <= prev) next = null;
-  const key = betweenRandom(prev, next);
-  if (key.length > MAX_POSITION_KEY) fail(400, 'position_full');
-  return key;
+  const keys: string[] = [];
+  for (let i = 0; i < count; i++) {
+    const key = betweenRandom(prev, next);
+    if (key.length > MAX_POSITION_KEY) fail(400, 'position_full');
+    keys.push(key);
+    prev = key;
+  }
+  return keys;
 }
 
 const pageSelect = (db: D1Database, id: string, uid: string) =>
@@ -122,6 +132,9 @@ const teamspaceTargetStmt = (db: D1Database, ts: string, uid: string) =>
      FROM teamspaces t LEFT JOIN teamspace_members m ON m.teamspace_id = t.id AND m.user_id = ?2 WHERE t.id = ?1`,
   ).bind(ts, uid);
 
+/** At most this many pages in one create-pages call (one write batch: two D1 calls in all). */
+export const MAX_CREATE = 20;
+
 /**
  * POST /api/pages: a new page at the top of a teamspace (member with `edit`
  * there), of the caller's own private section, or under a page (`edit` on it;
@@ -129,10 +142,31 @@ const teamspaceTargetStmt = (db: D1Database, ts: string, uid: string) =>
  * parent's ACL. Two D1 calls.
  */
 export async function createPage(db: D1Database, me: AuthUser, body: Record<string, unknown>): Promise<string> {
-  const parent = parseParent(body.parent);
-  const title = body.title === undefined ? '' : cleanTitle(body.title);
-  const icon = body.icon === undefined ? null : optional(body.icon, MAX_ICON, 'invalid_icon');
-  const after = parseAfter(body.after);
+  const [page] = await createPages(db, me, body.parent, [{ title: body.title, icon: body.icon }], body.after);
+  return `{"page":${page}}`;
+}
+
+/**
+ * Several sibling pages in a row under one parent (the MCP create-pages tool;
+ * the REST route makes one): the same rules as `createPage`, placed at the end
+ * (or first, or after a visible sibling) in the order given. Each comes back as
+ * the JSON text of its page. Two D1 calls whatever the count (at most MAX_CREATE).
+ */
+export async function createPages(
+  db: D1Database,
+  me: AuthUser,
+  parentRef: unknown,
+  items: { title?: unknown; icon?: unknown }[],
+  afterRef?: unknown,
+): Promise<string[]> {
+  const parent = parseParent(parentRef);
+  if (items.length < 1 || items.length > MAX_CREATE) fail(400, 'invalid_request');
+  const fields = items.map((it) => {
+    const title = it.title === undefined ? '' : cleanTitle(it.title);
+    const icon = it.icon === undefined ? null : optional(it.icon, MAX_ICON, 'invalid_icon');
+    return { title, icon };
+  });
+  const after = parseAfter(afterRef);
   const slot = slotStmt(db, parent.id, after, null, me.id);
 
   let parentKind: 'teamspace' | 'private' | 'page' | 'database';
@@ -163,22 +197,28 @@ export async function createPage(db: D1Database, me: AuthUser, body: Record<stri
     guard = `?2 = ?12 AND EXISTS (SELECT 1 FROM users WHERE id = ?12 AND disabled_at IS NULL AND role <> 'guest')`;
     [slotRes] = await db.batch([slot]);
   }
-  const position = positionFrom(slotRes);
-  const id = crypto.randomUUID();
+  // Keys in a row inside the slot: each new page goes between the previous one and the slot's next key.
+  const keys = positionsFrom(slotRes, fields.length);
   const now = Date.now();
-  const [ins, , , sel] = await db.batch([
-    db.prepare(
-      `INSERT INTO pages (id, parent_id, parent_kind, kind, space_kind, space_id, acl_id, title, search_title, search_body, icon, position,
-         created_by, created_at, edited_by, edited_at)
-       SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, '', ?10, ?11, ?12, ?13, ?12, ?13 WHERE ${guard}`,
-    ).bind(id, parent.id, parentKind, kind, spaceKind, spaceId, aclId, title, normalizeForSearch(title), icon, position, me.id, now),
-    db.prepare(insertChangesSql(`SELECT id AS page_id, 'create' AS kind, acl_id, ?2 AS actor_id, ?3 AS at FROM pages WHERE id = ?1`))
-      .bind(id, me.id, now),
-    bumpSeq(db),
-    pageSelect(db, id, me.id),
-  ]);
-  if (!wrote(ins)) fail(409, 'page_conflict');
-  return pageBody(sel);
+  const ids = fields.map(() => crypto.randomUUID());
+  const stmts: D1PreparedStatement[] = [];
+  fields.forEach(({ title, icon }, i) => {
+    const id = ids[i]!;
+    stmts.push(
+      db.prepare(
+        `INSERT INTO pages (id, parent_id, parent_kind, kind, space_kind, space_id, acl_id, title, search_title, search_body, icon, position,
+           created_by, created_at, edited_by, edited_at)
+         SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, '', ?10, ?11, ?12, ?13, ?12, ?13 WHERE ${guard}`,
+      ).bind(id, parent.id, parentKind, kind, spaceKind, spaceId, aclId, title, normalizeForSearch(title), icon, keys[i], me.id, now),
+      db.prepare(insertChangesSql(`SELECT id AS page_id, 'create' AS kind, acl_id, ?2 AS actor_id, ?3 AS at FROM pages WHERE id = ?1`, me))
+        .bind(id, me.id, now),
+    );
+  });
+  stmts.push(bumpSeq(db), ...ids.map((id) => pageSelect(db, id, me.id)));
+  const results = await db.batch(stmts);
+  // The guard is the same for every insert in this one transaction: all or none.
+  if (!wrote(results[0])) fail(409, 'page_conflict');
+  return ids.map((_, i) => (results[fields.length * 2 + 1 + i]?.results[0] as { j: string } | undefined)?.j ?? 'null');
 }
 
 /** PATCH /api/pages/:id {title?, icon?, cover?, locked?}: `edit`; a locked page takes only unlocking (with or without other fields). One D1 call. */
@@ -205,7 +245,7 @@ export async function patchPage(db: D1Database, me: AuthUser, id: string, body: 
   const guard = `pages.id = ?1 AND pages.trashed_at IS NULL AND ${rankOnPageSql('pages', '?2')} >= ${EDIT}
     AND (pages.locked = 0 OR ${touches && !unlocking ? 0 : 1})`;
   const { access, extra } = await pageAccess(db, me, id, [
-    prep(db, insertChangesSql(`SELECT id AS page_id, 'update' AS kind, acl_id, ?2 AS actor_id, ?3 AS at FROM pages WHERE ${guard}`), params),
+    prep(db, insertChangesSql(`SELECT id AS page_id, 'update' AS kind, acl_id, ?2 AS actor_id, ?3 AS at FROM pages WHERE ${guard}`, me), params),
     prep(db, `UPDATE pages SET ${sets.join(', ')}, edited_by = ?2, edited_at = ?3 WHERE ${guard}`, params),
     bumpSeq(db),
     pageSelect(db, id, me.id),
@@ -249,6 +289,7 @@ export async function trashPage(db: D1Database, me: AuthUser, id: string) {
     ).bind(id, now),
     db.prepare(`${SUBTREE} ${insertChangesSql(
       `SELECT p.id AS page_id, 'trash' AS kind, p.acl_id, ?2 AS actor_id, ?3 AS at FROM pages p WHERE p.id IN (SELECT id FROM sub) AND p.trashed_at = ?3`,
+      me,
     )}`).bind(id, me.id, now),
     bumpSeq(db),
   ]);
@@ -277,6 +318,7 @@ export async function restorePage(db: D1Database, me: AuthUser, id: string) {
     db.prepare(`${trashedWith} ${insertChangesSql(
       `SELECT p.id AS page_id, 'restore' AS kind, p.acl_id, ?2 AS actor_id, ?3 AS at FROM pages p
        WHERE p.id IN (SELECT id FROM sub) AND p.trashed_at = ${stamp} AND ${guard}`,
+      me,
     )}`).bind(id, me.id, now),
     db.prepare(`${trashedWith} UPDATE pages SET trashed_at = NULL WHERE id IN (SELECT id FROM sub) AND id <> ?1 AND trashed_at = ${stamp} AND ${guard}`)
       .bind(id, me.id),
@@ -383,7 +425,7 @@ export async function movePage(db: D1Database, me: AuthUser, id: string, body: R
   // Entering a private section: the page's own grants other than the owner's, and other grants than people's below it.
   const STRIP = (g: string) => `${g}.acl_id IN (${CUSTOM})
     AND ((${g}.acl_id = 'c:' || ?1 AND ${g}.principal <> 'u:' || ?2) OR (${g}.acl_id <> 'c:' || ?1 AND substr(${g}.principal, 1, 2) <> 'u:'))`;
-  const changed = (select: string) => insertChangesSql(select);
+  const changed = (select: string) => insertChangesSql(select, me);
 
   const stmts: D1PreparedStatement[] = [
     prep(db, `UPDATE pages SET parent_id = ?4, parent_kind = ?5, position = ?6, edited_by = ?2, edited_at = ?3
@@ -463,7 +505,7 @@ export async function putFavorite(db: D1Database, me: AuthUser, pageId: string, 
   if (state.fav && !moving) return { ok: true };
   const position = positionFrom(slot);
   const [, ins] = await db.batch([
-    changeRows(db, me.id, Date.now(), [[pageId, 'favorite', `u:${me.id}`]], `${visible} AND (?3 = 1 OR NOT ${isFavorite})`, [me.id, pageId, moving]),
+    changeRows(db, me.id, Date.now(), [[pageId, 'favorite', `u:${me.id}`]], `${visible} AND (?3 = 1 OR NOT ${isFavorite})`, [me.id, pageId, moving], me),
     db.prepare(
       `INSERT INTO favorites (user_id, page_id, position) SELECT ?1, ?2, ?3 WHERE ${visible}
        ON CONFLICT (user_id, page_id) DO UPDATE SET position = excluded.position WHERE ?4 = 1`,
@@ -479,7 +521,7 @@ export async function deleteFavorite(db: D1Database, me: AuthUser, pageId: strin
   if (!UUID.test(pageId)) return { ok: true };
   await db.batch([
     changeRows(db, me.id, Date.now(), [[pageId, 'favorite', `u:${me.id}`]],
-      `EXISTS (SELECT 1 FROM favorites WHERE user_id = ?1 AND page_id = ?2)`, [me.id, pageId]),
+      `EXISTS (SELECT 1 FROM favorites WHERE user_id = ?1 AND page_id = ?2)`, [me.id, pageId], me),
     db.prepare('DELETE FROM favorites WHERE user_id = ?1 AND page_id = ?2').bind(me.id, pageId),
     bumpSeq(db),
   ]);

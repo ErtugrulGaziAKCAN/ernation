@@ -58,6 +58,11 @@ export const ERRORS = {
   token_not_found: 'Erişim anahtarı bulunamadı.',
   token_self_only: 'Bir erişim anahtarı yalnız kendini silebilir; diğerleri için oturum açın.',
 
+  // AI connections (MCP connector, OAuth)
+  connector_only: 'Bu bağlantı yalnız AI bağlayıcısında (/mcp) geçerli.',
+  connection_session_required: 'Bağlı uygulamaları yönetmek için oturum açın.',
+  connection_not_found: 'Bağlı uygulama bulunamadı.',
+
   // People and preferences
   people_session_required: 'Kişi ve hesap ayarları için oturum açın; erişim anahtarı yetmez.',
   person_not_found: 'Kişi bulunamadı.',

@@ -18,13 +18,32 @@ import { myAclsSql, myPrincipalsSql } from './acl/acl';
 /** The number the next row gets is this + 1: meta.seq, or the log's top if that is higher. */
 export const SEQ_BASE = `(SELECT MAX(CAST(value AS INTEGER), COALESCE((SELECT MAX(seq) FROM changes), 0)) FROM meta WHERE key = 'seq')`;
 
+/** A connection id as changes.via stores it: `t:<token id>` or `o:<grant id>` (both random, URL-safe). */
+const VIA = /^[to]:[A-Za-z0-9_-]{1,64}$/;
+
+/**
+ * changes.via as an SQL literal: the caller's connection id (spec §8, "who did
+ * it, through which connection"), NULL for the web app. Only the strict id
+ * shape is ever inlined; anything else is an error, never SQL.
+ */
+function viaSql(via: Via): string {
+  const id = via?.connection?.id;
+  if (id === undefined) return 'NULL';
+  if (!VIA.test(id)) throw new Error('bad connection id');
+  return `'${id}'`;
+}
+
+/** Whoever makes a write: an AuthUser (its `connection`, when an agent), or null for system writes. */
+export type Via = { connection?: { id: string } } | null | undefined;
+
 /**
  * SQL appending one change row per row of `select`, which yields the columns
  * page_id, kind, acl_id, actor_id, at (its WHERE clause is the write's guard).
+ * `via` is the writer, so an agent's rows name its connection.
  */
-export function insertChangesSql(select: string): string {
-  return `INSERT INTO changes (seq, page_id, kind, acl_id, actor_id, at)
-    SELECT ${SEQ_BASE} + ROW_NUMBER() OVER (), page_id, kind, acl_id, actor_id, at FROM (${select})`;
+export function insertChangesSql(select: string, via?: Via): string {
+  return `INSERT INTO changes (seq, page_id, kind, acl_id, actor_id, at, via)
+    SELECT ${SEQ_BASE} + ROW_NUMBER() OVER (), page_id, kind, acl_id, actor_id, at, ${viaSql(via)} FROM (${select})`;
 }
 
 export type ChangeRow = [pageId: string, kind: string, aclId: string];
@@ -40,6 +59,7 @@ export function changeRows(
   rows: ChangeRow[],
   guard = '1',
   guardBinds: unknown[] = [],
+  via?: Via,
 ): D1PreparedStatement {
   let n = guardBinds.length;
   const binds: unknown[] = [...guardBinds];
@@ -54,7 +74,7 @@ export function changeRows(
   });
   const select = `SELECT v.column1 AS page_id, v.column2 AS kind, v.column3 AS acl_id, ${actorP} AS actor_id, ${atP} AS at
     FROM (VALUES ${values.join(', ')}) v WHERE ${guard}`;
-  return db.prepare(insertChangesSql(select)).bind(...binds);
+  return db.prepare(insertChangesSql(select, via)).bind(...binds);
 }
 
 /** Moves meta.seq to the top of the log; the last statement of every batch that appends rows. */

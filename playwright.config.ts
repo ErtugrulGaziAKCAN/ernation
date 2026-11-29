@@ -30,6 +30,8 @@ export default defineConfig({
     { name: 'settings', testMatch: 'settings.spec.ts', dependencies: ['share'], use: { ...devices['Desktop Chrome'], viewport: { width: 1280, height: 800 } } },
     // i18n.spec.ts (Task 15) switches the owner to English and back; English browsers for the rest.
     { name: 'i18n', testMatch: 'i18n.spec.ts', dependencies: ['settings'], use: { ...devices['Desktop Chrome'], viewport: { width: 1280, height: 800 } } },
+    // mcp.spec.ts (Task 17): the AI connector's OAuth flow as the owner, after the owner is back in Turkish.
+    { name: 'mcp', testMatch: 'mcp.spec.ts', dependencies: ['i18n'], use: { ...devices['Desktop Chrome'], viewport: { width: 1280, height: 800 } } },
   ],
   webServer: {
     command: 'node e2e/serve.mjs',

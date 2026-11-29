@@ -33,6 +33,7 @@ export type PageRow = {
   perm_custom: number;
   locked: number;
   title: string;
+  icon: string | null;
   trashed_at: number | null;
 };
 
@@ -177,7 +178,7 @@ export async function pageAccess(
   }
   const [pageRes, grantRes, memberRes, ...rest] = await db.batch<Record<string, unknown>>([
     db.prepare(
-      `SELECT p.id, p.parent_id, p.parent_kind, p.kind, p.space_kind, p.space_id, p.acl_id, p.perm_custom, p.locked, p.title, p.trashed_at,
+      `SELECT p.id, p.parent_id, p.parent_kind, p.kind, p.space_kind, p.space_id, p.acl_id, p.perm_custom, p.locked, p.title, p.icon, p.trashed_at,
               t.name AS ts_name, t.access AS ts_access, t.archived_at AS ts_archived_at, (t.id IS NOT NULL) AS ts_exists,
               pp.acl_id AS parent_acl_id, src.id AS src_id, src.title AS src_title
        FROM pages p

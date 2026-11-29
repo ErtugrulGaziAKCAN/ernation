@@ -5,7 +5,7 @@ import { describe, expect, it } from 'vitest';
 const TABLES = [
   'users', 'invites', 'sessions', 'api_tokens', 'teamspaces', 'teamspace_members', 'pages',
   'acl_grants', 'favorites', 'databases', 'comments', 'notifications', 'changes', 'history',
-  'files', 'pages_fts', 'meta',
+  'files', 'pages_fts', 'meta', 'oauth_grants',
 ];
 const U = '00000000-0000-4000-8000-000000000001';
 
@@ -35,7 +35,7 @@ describe('schema', () => {
     for (const i of [
       'idx_pages_parent', 'idx_pages_acl', 'idx_pages_trashed', 'idx_changes_acl_seq',
       'idx_acl_grants_principal', 'idx_teamspace_members_user', 'idx_sessions_user', 'idx_notifications_user_read',
-      'idx_pages_private_custom', 'idx_pages_tree',
+      'idx_pages_private_custom', 'idx_pages_tree', 'idx_oauth_grants_user',
     ]) expect(have, i).toContain(i);
     // changes.seq is the primary key; a second index on it only costs writes (0006).
     expect(have).not.toContain('idx_changes_seq');

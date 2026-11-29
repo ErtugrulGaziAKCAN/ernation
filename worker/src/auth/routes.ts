@@ -6,7 +6,7 @@ import { requireInviteablePage } from '../acl/share';
 import { google } from './google';
 import { createInvite, createReset, inviteUrl, joinInvite, PAGE_LEVELS } from './invites';
 import { checkLogin, clearAttempts, hashKey, parseKey, parseSalt, saltFor } from './password';
-import { clearSessionCookie, newSession, requireUser, sessionToken, setSessionCookie } from './session';
+import { clearSessionCookie, isAgent, newSession, requireUser, sessionToken, setSessionCookie } from './session';
 
 export const auth = new Hono<AppEnv>();
 
@@ -43,7 +43,7 @@ auth.post('/invite', async (c) => {
 
   const me = await requireUser(c);
   // R12: a leaked access token must not be able to let new people in.
-  if (me.via === 'token') fail(403, 'invite_session_required');
+  if (isAgent(me)) fail(403, 'invite_session_required');
   if (me.role !== 'owner' && me.role !== 'membership_admin') fail(403, 'invite_not_allowed');
   const email = emailOf(b.email);
   const role = b.role as Role;
@@ -69,7 +69,7 @@ auth.post('/invite', async (c) => {
 auth.post('/reset', async (c) => {
   const b = await body(c);
   const me = await requireUser(c);
-  if (me.via === 'token') fail(403, 'invite_session_required');
+  if (isAgent(me)) fail(403, 'invite_session_required');
   if (me.role !== 'owner') fail(403, 'reset_owner_only');
   const token = await createReset(c.env.DB, emailOf(b.email), me.id);
   if (!token) fail(404, 'account_not_found');
@@ -139,7 +139,7 @@ auth.get('/me', async (c) => {
 // Access tokens are left alone (Erişim anahtarları manages them).
 auth.post('/logout-all', async (c) => {
   const me = await requireUser(c);
-  if (me.via === 'token') fail(403, 'account_session_required');
+  if (isAgent(me)) fail(403, 'account_session_required');
   await c.env.DB.prepare('DELETE FROM sessions WHERE user_id = ?').bind(me.id).run();
   clearSessionCookie(c);
   return c.json({ ok: true });
@@ -153,7 +153,7 @@ auth.post('/logout-all', async (c) => {
 auth.post('/password', async (c) => {
   const b = await body(c);
   const me = await requireUser(c);
-  if (me.via === 'token') fail(403, 'account_session_required');
+  if (isAgent(me)) fail(403, 'account_session_required');
   const key = parseKey(b.key) ?? fail(400, 'invalid_key');
   const salt = parseSalt(b.salt) ?? fail(400, 'invalid_salt');
   const db = c.env.DB;
@@ -197,7 +197,7 @@ async function requireCurrentKey(c: Context<AppEnv>, me: { id: string; email: st
 auth.post('/password/remove', async (c) => {
   const b = await body(c);
   const me = await requireUser(c);
-  if (me.via === 'token') fail(403, 'account_session_required');
+  if (isAgent(me)) fail(403, 'account_session_required');
   const db = c.env.DB;
   const now = Date.now();
   const row = await db.prepare('SELECT pw_hash, google_sub FROM users WHERE id = ?').bind(me.id).first<{ pw_hash: string | null; google_sub: string | null }>();

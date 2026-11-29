@@ -1,6 +1,6 @@
 import { Hono } from 'hono';
 import { cleanLabel, fail, jsonBody, requireJson } from './auth/http';
-import { requireUser } from './auth/session';
+import { isAgent, requireUser } from './auth/session';
 import { bumpSeq, changeRows } from './changes';
 import type { AppEnv } from './env';
 
@@ -18,7 +18,7 @@ export const workspace = new Hono<AppEnv>();
 workspace.patch('/', async (c) => {
   requireJson(c);
   const me = await requireUser(c);
-  if (me.via === 'token') fail(403, 'workspace_session_required');
+  if (isAgent(me)) fail(403, 'workspace_session_required');
   if (me.role !== 'owner') fail(403, 'forbidden');
   const b = await jsonBody(c, 1024);
   const keys = Object.keys(b);
