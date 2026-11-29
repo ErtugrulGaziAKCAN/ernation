@@ -1,23 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { createTabsStore, TABS_KEY } from '../src/shell/tabs-store';
-
-/** A Storage stand-in backed by a Map; `broken` makes every call throw (private mode, blocked storage). */
-function memoryStorage(broken = false): Storage {
-  const m = new Map<string, string>();
-  const guard = () => {
-    if (broken) throw new Error('storage blocked');
-  };
-  return {
-    get length() {
-      return m.size;
-    },
-    clear: () => (guard(), m.clear()),
-    getItem: (k) => (guard(), m.get(k) ?? null),
-    key: (i) => [...m.keys()][i] ?? null,
-    removeItem: (k) => (guard(), void m.delete(k)),
-    setItem: (k, v) => (guard(), void m.set(k, String(v))),
-  };
-}
+import { memoryStorage } from './memory-storage';
 
 const pageIds = (s: ReturnType<typeof createTabsStore>) => s.getState().tabs.map((t) => t.pageId);
 const active = (s: ReturnType<typeof createTabsStore>) => s.getState().tabs.find((t) => t.id === s.getState().activeId);
@@ -201,14 +184,5 @@ describe('tabs store', () => {
     off();
     s.open('b', { newTab: true });
     expect(calls).toBe(1);
-  });
-
-  it('forgetPage drops tabs of a page that is gone (trashed or no longer visible)', () => {
-    const s = createTabsStore(memoryStorage());
-    s.open('a');
-    s.open('b', { newTab: true });
-    s.forgetPage('b');
-    expect(pageIds(s)).toEqual(['a']);
-    expect(active(s)?.pageId).toBe('a');
   });
 });

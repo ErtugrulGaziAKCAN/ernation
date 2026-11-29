@@ -144,6 +144,23 @@ describe('change log', () => {
     expect(a.changes.filter((x) => x.page_id === secret).map((x) => x.kind)).toEqual(['create', 'update']);
   });
 
+  it('GET /api/tree carries the epoch and seq it was read at, so a client starts its cursor there (R15)', async () => {
+    const t1 = await api(alice, 'GET', '/api/tree');
+    expect(t1.status).toBe(200);
+    const epoch = await env.DB.prepare(`SELECT value FROM meta WHERE key = 'epoch'`).first('value');
+    expect(t1.body.epoch).toBe(epoch);
+    expect(t1.body.seq).toBe(await top());
+    // Nothing new since the tree: the cursor is already at the end.
+    expect((await changes(alice, t1.body.seq)).changes).toEqual([]);
+    // A later write shows up after that cursor, and in the next tree's seq.
+    const page = await create(bob, { kind: 'teamspace', id: ts }, 'Sonra');
+    const after = await changes(alice, t1.body.seq);
+    expect(after.changes.map((c) => [c.page_id, c.kind])).toEqual([[page, 'create']]);
+    const t2 = await api(alice, 'GET', '/api/tree');
+    expect(t2.body.seq).toBe(after.seq);
+    expect(t2.body.pages.some((p: { id: string }) => p.id === page)).toBe(true);
+  });
+
   it('returns 1000 rows at a time with more until the end', async () => {
     const before = await top();
     await env.DB.batch([

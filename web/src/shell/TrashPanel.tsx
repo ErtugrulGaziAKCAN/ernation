@@ -54,8 +54,10 @@ export function TrashPanel({ anchor, model, onClose }: { anchor: Anchor; model: 
               aria-label={tr.trash.restore}
               title={tr.trash.restore}
               onClick={async () => {
+                const before = pages;
                 setPages((list) => list?.filter((x) => x.id !== p.id) ?? null);
-                await restorePage(p.id);
+                // Put the row back where it was when the restore was refused.
+                if (!(await restorePage(p.id))) setPages(before);
               }}
             >
               <RotateCcw size={16} />

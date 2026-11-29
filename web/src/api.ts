@@ -20,7 +20,8 @@ export type TreePage = {
   space_id: string | null;
   level: Level;
 };
-export type Tree = { teamspaces: Teamspace[]; pages: TreePage[]; favorites: string[]; shared: string[] };
+/** GET /api/tree, with the change log's epoch and seq it was read at (R15). */
+export type Tree = { teamspaces: Teamspace[]; pages: TreePage[]; favorites: string[]; shared: string[]; epoch: string; seq: number };
 export type PageFull = TreePage & { cover: string | null; locked: boolean };
 export type TrashPage = Omit<TreePage, 'position' | 'level'> & { trashed_at: number };
 export type Changes = { epoch: string; seq: number; more: boolean; changes: { seq: number; page_id: string; kind: string }[] };

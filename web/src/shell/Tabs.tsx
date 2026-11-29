@@ -1,24 +1,13 @@
 import { FileText, Home, Plus, X } from 'lucide-react';
+import { useRef, useState, type KeyboardEvent } from 'react';
 import { tr } from '../i18n/tr';
 import { useTabs, type Tab } from './tabs-store';
 import type { Model } from './tree-model';
 
 // The top tab strip of Notion's desktop app: icon + title per tab, × on hover
 // and on the active tab, middle click closes, "+" opens a new tab (⌘T).
-
-export function Tabs({ model }: { model: Model | null }) {
-  const { tabs, activeId, activate, close, newTab } = useTabs();
-  return (
-    <div className="tab-strip" role="tablist" aria-label={tr.tabs.strip}>
-      {tabs.map((t) => (
-        <TabItem key={t.id} tab={live(t, model)} active={t.id === activeId} onActivate={() => activate(t.id)} onClose={() => close(t.id)} />
-      ))}
-      <button type="button" className="icon-button tab-add" aria-label={tr.tabs.add} title={`${tr.tabs.add} (⌘T)`} onClick={newTab}>
-        <Plus size={16} />
-      </button>
-    </div>
-  );
-}
+// Keyboard: one tab stop (roving tabindex); ←/→/Home/End move between tabs,
+// Enter or Space shows the focused tab, Delete closes it.
 
 /** Labels from the tree once it is loaded: a page that is gone or hidden shows no stale title. */
 function live(t: Tab, model: Model | null): Tab {
@@ -27,15 +16,85 @@ function live(t: Tab, model: Model | null): Tab {
   return p ? { ...t, title: p.title, icon: p.icon } : { ...t, title: tr.page.notFound.replace(/\.$/, ''), icon: null };
 }
 
-function TabItem({ tab, active, onActivate, onClose }: { tab: Tab; active: boolean; onActivate: () => void; onClose: () => void }) {
+export function Tabs({ model }: { model: Model | null }) {
+  const { tabs, activeId, activate, close, newTab } = useTabs();
+  const [focusId, setFocusId] = useState<string | null>(null);
+  const strip = useRef<HTMLDivElement>(null);
+  const stop = tabs.some((t) => t.id === focusId) ? focusId : activeId;
+
+  const moveFocus = (id: string | undefined) => {
+    if (!id) return;
+    setFocusId(id);
+    strip.current?.querySelector<HTMLElement>(`[data-tab-id="${id}"]`)?.focus();
+  };
+
+  const onKey = (e: KeyboardEvent<HTMLDivElement>, t: Tab, i: number) => {
+    switch (e.key) {
+      case 'ArrowRight':
+        moveFocus(tabs[(i + 1) % tabs.length]?.id);
+        break;
+      case 'ArrowLeft':
+        moveFocus(tabs[(i - 1 + tabs.length) % tabs.length]?.id);
+        break;
+      case 'Home':
+        moveFocus(tabs[0]?.id);
+        break;
+      case 'End':
+        moveFocus(tabs[tabs.length - 1]?.id);
+        break;
+      case 'Enter':
+      case ' ':
+        activate(t.id);
+        break;
+      case 'Delete':
+        close(t.id);
+        break;
+      default:
+        return;
+    }
+    e.preventDefault();
+  };
+
+  return (
+    <div className="tab-strip" role="tablist" aria-label={tr.tabs.strip} ref={strip}>
+      {tabs.map((t, i) => (
+        <TabItem
+          key={t.id}
+          tab={live(t, model)}
+          active={t.id === activeId}
+          tabStop={t.id === stop}
+          onActivate={() => activate(t.id)}
+          onClose={() => close(t.id)}
+          onKeyDown={(e) => onKey(e, t, i)}
+          onFocus={() => setFocusId(t.id)}
+        />
+      ))}
+      <button type="button" className="icon-button tab-add" aria-label={tr.tabs.add} title={`${tr.tabs.add} (⌘T)`} onClick={newTab}>
+        <Plus size={16} />
+      </button>
+    </div>
+  );
+}
+
+function TabItem(props: {
+  tab: Tab;
+  active: boolean;
+  tabStop: boolean;
+  onActivate: () => void;
+  onClose: () => void;
+  onKeyDown: (e: KeyboardEvent<HTMLDivElement>) => void;
+  onFocus: () => void;
+}) {
+  const { tab, active, tabStop, onActivate, onClose, onKeyDown, onFocus } = props;
   const label = tab.pageId ? tab.title || tr.untitled : tr.home.title;
   return (
     <div
       className={`tab${active ? ' active' : ''}`}
       data-testid="tab"
+      data-tab-id={tab.id}
       role="tab"
       aria-selected={active}
-      tabIndex={active ? 0 : -1}
+      tabIndex={tabStop ? 0 : -1}
       title={label}
       onMouseDown={(e) => {
         if (e.button === 1) e.preventDefault();
@@ -47,6 +106,8 @@ function TabItem({ tab, active, onActivate, onClose }: { tab: Tab; active: boole
           onClose();
         }
       }}
+      onKeyDown={onKeyDown}
+      onFocus={onFocus}
     >
       <span className="tab-icon">
         {tab.pageId ? tab.icon ? <span className="emoji">{tab.icon}</span> : <FileText size={14} /> : <Home size={14} />}
@@ -55,6 +116,7 @@ function TabItem({ tab, active, onActivate, onClose }: { tab: Tab; active: boole
       <button
         type="button"
         className="tab-close"
+        tabIndex={-1}
         aria-label={tr.tabs.close}
         title={`${tr.tabs.close} (⌘W)`}
         onClick={(e) => {

@@ -7,6 +7,7 @@ import { dropOnPage, favoriteAfter, zoneAt, type Zone } from './dnd';
 import { DRAG_TYPE, endDrag, getDragged, setHint, startDrag, useDropHint } from './drag-state';
 import { RowMenu } from './RowMenu';
 import { expandedRows, toggleRow } from './sidebar-prefs';
+import { onTreeKey } from './tree-keys';
 import { canEdit, childrenOf, type Model } from './tree-model';
 
 // A sidebar page tree: rows with a chevron (shown over the icon on hover),
@@ -100,7 +101,7 @@ function PageNode({ ctx, id, depth, favoritesRoot }: { ctx: TreeContext; id: str
         draggable
         role="treeitem"
         aria-selected={active}
-        aria-expanded={kids.length ? expanded : undefined}
+        aria-expanded={expanded}
         tabIndex={0}
         onDragStart={(e) => {
           e.dataTransfer.setData(DRAG_TYPE, id);
@@ -124,9 +125,14 @@ function PageNode({ ctx, id, depth, favoritesRoot }: { ctx: TreeContext; id: str
         onMouseDown={(e) => {
           if (e.button === 1) e.preventDefault(); // no autoscroll on middle click
         }}
-        onKeyDown={(e) => {
-          if (e.key === 'Enter') openPage(id, { title: page.title, icon: page.icon });
-        }}
+        onKeyDown={(e) =>
+          onTreeKey(
+            e,
+            expanded,
+            (open) => expandedRows.set((m) => (open ? { ...m, [expandKey]: true } : Object.fromEntries(Object.entries(m).filter(([k]) => k !== expandKey)))),
+            () => openPage(id, { newTab: e.metaKey || e.ctrlKey, title: page.title, icon: page.icon }),
+          )
+        }
       >
         <span className="row-icon">
           <span className="row-icon-glyph">{page.icon ? <span className="emoji">{page.icon}</span> : <FileText size={18} strokeWidth={1.8} />}</span>
@@ -176,7 +182,7 @@ function PageNode({ ctx, id, depth, favoritesRoot }: { ctx: TreeContext; id: str
           {kids.length ? (
             <PageTree ctx={ctx} ids={kids.map((k) => k.id)} depth={depth + 1} />
           ) : (
-            <div className="row-empty" style={{ paddingLeft: `calc(var(--sidebar-row-padding) + ${depth + 1 + (ctx.indent ?? 0)} * var(--sidebar-indent) + 26px)` }}>
+            <div className="row-empty" style={{ paddingLeft: `calc(var(--sidebar-row-padding) + ${depth + 1 + (ctx.indent ?? 0)} * var(--sidebar-indent) + var(--sidebar-icon) + 8px)` }}>
               {tr.sidebar.noPages}
             </div>
           )}

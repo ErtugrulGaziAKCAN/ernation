@@ -39,6 +39,12 @@ export function App() {
     }
   }, [auth.state, route.name]);
 
+  // Signed in on the sign-in page (a bookmark, the back button): on to `next`.
+  const loginNext = route.name === 'login' ? route.next : null;
+  useEffect(() => {
+    if (auth.state === 'in' && loginNext !== null) navigate(loginNext, { replace: true });
+  }, [auth.state, loginNext]);
+
   const signedIn = (user: User, next: string) => {
     setAuth({ state: 'in', user });
     navigate(next, { replace: true });
@@ -60,10 +66,7 @@ export function App() {
       </div>
     );
   if (route.name === 'login') {
-    if (auth.state === 'in') {
-      navigate(route.next, { replace: true });
-      return null;
-    }
+    if (auth.state === 'in') return null; // the effect above sends a signed-in user on
     return <LoginPage error={route.error} next={route.next} onSignedIn={(u) => signedIn(u, route.next)} />;
   }
   if (auth.state !== 'in') return null;

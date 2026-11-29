@@ -46,7 +46,10 @@ export const pageJson = (p: string, rank: string, uid: string) =>
  * sidebar (those they are a member of, and open ones), every non-trashed page
  * whose ACL they can see with their level on it, their favorites among those
  * pages, and `shared`: visible pages whose parent is not in the tree (Notion's
- * "Shared" section). Guests get no teamspaces. One D1 call.
+ * "Shared" section). Guests get no teamspaces. Also the change log's `epoch`
+ * and `seq` read in the same statement (R15), so a client starts polling
+ * /api/changes?since=seq without walking the log and misses nothing written
+ * after this snapshot. One D1 call.
  */
 export async function treeBody(db: D1Database, userId: string): Promise<string> {
   const row = await db.prepare(
@@ -70,10 +73,12 @@ export async function treeBody(db: D1Database, userId: string): Promise<string> 
        (SELECT json_group_array(v.id ORDER BY v.rid) FROM vis v
           WHERE NOT ((v.parent_kind = 'teamspace' AND v.parent_id IN (SELECT id FROM my_ts))
                   OR (v.parent_kind = 'private' AND v.parent_id = ?1)
-                  OR (v.parent_kind IN ('page', 'database') AND v.parent_id IN (SELECT id FROM vis)))) AS shared`,
-  ).bind(userId).first<{ teamspaces: string; pages: string; favorites: string; shared: string }>();
+                  OR (v.parent_kind IN ('page', 'database') AND v.parent_id IN (SELECT id FROM vis)))) AS shared,
+       (SELECT value FROM meta WHERE key = 'epoch') AS epoch,
+       (SELECT CAST(value AS INTEGER) FROM meta WHERE key = 'seq') AS seq`,
+  ).bind(userId).first<{ teamspaces: string; pages: string; favorites: string; shared: string; epoch: string; seq: number }>();
   const r = row!;
-  return `{"teamspaces":${r.teamspaces},"pages":${r.pages},"favorites":${r.favorites},"shared":${r.shared}}`;
+  return `{"teamspaces":${r.teamspaces},"pages":${r.pages},"favorites":${r.favorites},"shared":${r.shared},"epoch":${JSON.stringify(r.epoch)},"seq":${r.seq}}`;
 }
 
 /**

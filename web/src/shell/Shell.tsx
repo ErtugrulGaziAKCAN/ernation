@@ -8,6 +8,7 @@ import { Toasts } from '../ui/toast';
 import { createPage } from './actions';
 import { Sidebar } from './Sidebar';
 import { sidebarLayout } from './sidebar-prefs';
+import { recentsStore } from './recents-store';
 import { Tabs } from './Tabs';
 import { initTabs, tabsStore, useTabs } from './tabs-store';
 import { Topbar } from './Topbar';
@@ -62,6 +63,11 @@ export function Shell({ user }: { user: User }) {
       if (p) tabsStore().setPageInfo(p.id, { title: p.title, icon: p.icon });
     }
   }, [model, tabs.length]);
+
+  // Son açılanlar: every page shown in the active tab.
+  useEffect(() => {
+    if (page) recentsStore(user.id).visit(page.id);
+  }, [page?.id, user.id]);
 
   useEffect(() => {
     document.title = page ? `${page.icon ? `${page.icon} ` : ''}${page.title || tr.untitled}` : tr.appName;

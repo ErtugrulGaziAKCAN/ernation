@@ -2,6 +2,11 @@ import { tr } from '../i18n/tr';
 import { Popover, type Anchor } from '../ui/Popover';
 import { COVER_CHOICES, coverStyle } from './covers';
 
+const coverLabel = (c: string) => {
+  const [kind, value] = c.split(':') as [string, string];
+  return kind === 'color' ? tr.colors[value as keyof typeof tr.colors] : tr.cover.gradient(Number(value));
+};
+
 // "Kapağı değiştir": a gallery of colour and gradient covers.
 
 export function CoverPicker({ anchor, onPick, onClose }: { anchor: Anchor; onPick: (cover: string | null) => void; onClose: () => void }) {
@@ -21,7 +26,7 @@ export function CoverPicker({ anchor, onPick, onClose }: { anchor: Anchor; onPic
       </div>
       <div className="cover-grid">
         {COVER_CHOICES.map((c) => (
-          <button key={c} type="button" className="cover-cell" aria-label={c} style={{ background: coverStyle(c) }} onClick={() => pick(c)} />
+          <button key={c} type="button" className="cover-cell" aria-label={coverLabel(c)} title={coverLabel(c)} style={{ background: coverStyle(c) }} onClick={() => pick(c)} />
         ))}
       </div>
     </Popover>

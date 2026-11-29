@@ -31,8 +31,6 @@ export type TabsStore = {
   activate(tabId: string): void;
   /** Keep tab labels in step with the page tree. */
   setPageInfo(pageId: string, info: { title: string; icon?: string | null }): void;
-  /** A page that is gone (trashed, no longer visible): its tabs close without going to the closed stack. */
-  forgetPage(pageId: string): void;
 };
 
 const newId = () => (typeof crypto !== 'undefined' && 'randomUUID' in crypto ? crypto.randomUUID() : `t${Math.random().toString(36).slice(2)}`);
@@ -181,15 +179,6 @@ export function createTabsStore(storage: Storage | null, owner: string | null = 
         return { ...t, title, icon: nextIcon };
       });
       if (changed) commit({ ...state, tabs });
-    },
-    forgetPage(pageId) {
-      let next = { tabs: state.tabs, activeId: state.activeId };
-      for (let i = next.tabs.length - 1; i >= 0; i--) {
-        if (next.tabs[i]!.pageId === pageId) next = without(next.tabs, i, next.activeId);
-      }
-      const closed = state.closed.filter((c) => c.tab.pageId !== pageId);
-      if (next.tabs === state.tabs && closed.length === state.closed.length) return;
-      commit({ ...next, closed });
     },
   };
 }

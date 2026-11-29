@@ -42,7 +42,7 @@
   --sidebar-row-radius: 6px;
   --sidebar-icon: 20px;
   --sidebar-row-padding: 8px;
-  --sidebar-indent: 12px; /* per nesting level (tahmin) */
+  --sidebar-indent: 24px; /* per nesting level, parity 3.3 (~24 px, topluluk) */
   --topbar-height: 44px;
   --tabs-height: 36px;
   --tab-max-width: 240px;

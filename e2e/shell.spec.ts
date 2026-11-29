@@ -31,12 +31,25 @@ async function apiIn<T>(page: Page, method: string, path: string, body?: unknown
 }
 
 const errors: string[] = [];
+/** Every HTTP answer with status >= 400, as "<who> <status> <METHOD> <path>". */
+const badResponses: string[] = [];
+/** The only ones this run should cause: GET /auth/me while signed out, and the one wrong-password sign-in. */
+const EXPECTED_BAD = [/^(owner|member) 401 GET \/auth\/me$/, /^owner 401 POST \/auth\/login$/];
+const allowedUrls = new Set<string>();
 function watchConsole(page: Page, who: string) {
   page.on('pageerror', (e) => errors.push(`${who} pageerror: ${e.message}`));
+  page.on('response', (r) => {
+    if (r.status() < 400) return;
+    const line = `${who} ${r.status()} ${r.request().method()} ${new URL(r.url()).pathname}`;
+    badResponses.push(line);
+    if (EXPECTED_BAD.some((re) => re.test(line))) allowedUrls.add(r.url());
+  });
   page.on('console', (m) => {
-    // The browser logs every non-2xx fetch as "Failed to load resource"; those
-    // are expected here (GET /auth/me before sign-in, the wrong-password check).
-    if (m.type() === 'error' && !m.text().startsWith('Failed to load resource')) errors.push(`${who} console: ${m.text()}`);
+    if (m.type() !== 'error') return;
+    // The browser logs a non-2xx fetch as "Failed to load resource" with that URL as the location;
+    // only the expected answers above may do that.
+    if (m.text().startsWith('Failed to load resource') && allowedUrls.has(m.location().url)) return;
+    errors.push(`${who} console: ${m.text()} (${m.location().url})`);
   });
 }
 
@@ -50,7 +63,11 @@ async function joinViaUi(page: Page, url: string, who: { name: string; password:
 }
 
 const sidebar = (page: Page) => page.getByTestId('sidebar');
-const row = (page: Page, title: string) => sidebar(page).locator(`[data-testid="page-row"][data-title="${title}"]`);
+const TREES = '[data-testid="section-teamspaces"], [data-testid="section-shared"], [data-testid="section-private"]';
+/** A page row in the page trees (not its copies under Son açılanlar or Favoriler). */
+const row = (page: Page, title: string) => sidebar(page).locator(TREES).locator(`[data-testid="page-row"][data-title="${title}"]`);
+/** Any row with that title anywhere in the sidebar. */
+const anyRow = (page: Page, title: string) => sidebar(page).locator(`[data-testid="page-row"][data-title="${title}"]`);
 const teamspaceRow = (page: Page, name: string) => sidebar(page).locator(`[data-testid="teamspace-row"][data-name="${name}"]`);
 const section = (page: Page, key: string) => sidebar(page).getByTestId(`section-${key}`);
 const titleBox = (page: Page) => page.getByTestId('page-title');
@@ -210,7 +227,7 @@ test('a private page stays hidden from a member; teamspace pages reach the membe
   // The member sees the teamspace pages but not the private one, and its address says "not found".
   await member.goto('/');
   await expect(row(member, TREE_TITLE)).toBeVisible();
-  await expect(row(member, 'Gizli not')).toHaveCount(0);
+  await expect(anyRow(member, 'Gizli not')).toHaveCount(0);
   await member.goto(`/p/${privateId}`);
   await expect(member.getByTestId('page-not-found')).toContainText('Sayfa bulunamadı.');
   await member.goto('/');
@@ -272,6 +289,53 @@ test('tabs: cmd-T and middle-click open tabs, reload keeps them, cmd-W and cmd-s
   await owner.keyboard.press('ControlOrMeta+Shift+t');
   await expect(tabs).toHaveCount(start + 2);
   await expect(tabs.filter({ hasText: 'Taşınan alt' })).toHaveAttribute('aria-selected', 'true');
+});
+
+test('Son açılanlar lists opened pages, most recent first, and collapses like the other sections', async () => {
+  await row(owner, TREE_TITLE).locator('> .row').click();
+  await expect(titleBox(owner)).toHaveText(TREE_TITLE);
+  await row(owner, 'Gizli not').locator('> .row').click();
+  await expect(titleBox(owner)).toHaveText('Gizli not');
+  const recents = section(owner, 'recents').locator('[data-testid="page-row"]');
+  await expect(recents.nth(0)).toHaveAttribute('data-title', 'Gizli not');
+  await expect(recents.nth(1)).toHaveAttribute('data-title', TREE_TITLE);
+  await section(owner, 'recents').getByRole('button', { name: 'Son açılanlar' }).click();
+  await expect(recents).toHaveCount(0);
+  await section(owner, 'recents').getByRole('button', { name: 'Son açılanlar' }).click();
+  await expect(recents.nth(0)).toHaveAttribute('data-title', 'Gizli not');
+});
+
+test('keyboard: arrows move through and open/close the tree, focus shows row actions; the tab strip has arrow keys', async () => {
+  const parent = row(owner, TREE_TITLE).locator('> .row');
+  await row(owner, 'Taşınan alt').locator('> .row').focus();
+  await owner.keyboard.press('ArrowDown');
+  await expect(parent).toBeFocused();
+  await expect(parent.getByRole('button', { name: 'Sil, kopyala, yeniden adlandır ve daha fazlası' })).toBeVisible();
+  await expect(parent).toHaveAttribute('aria-expanded', 'true');
+  await owner.keyboard.press('ArrowLeft');
+  await expect(parent).toHaveAttribute('aria-expanded', 'false');
+  await expect(row(owner, 'İkinci alt')).toHaveCount(0);
+  await owner.keyboard.press('ArrowRight');
+  await expect(parent).toHaveAttribute('aria-expanded', 'true');
+  await owner.keyboard.press('ArrowRight');
+  await expect(row(owner, 'İkinci alt').locator('> .row')).toBeFocused();
+  await owner.keyboard.press('ArrowLeft');
+  await expect(parent).toBeFocused();
+  await owner.keyboard.press('Enter');
+  await expect(titleBox(owner)).toHaveText(TREE_TITLE);
+
+  const tabs = owner.getByTestId('tab');
+  const active = tabs.and(owner.locator('[aria-selected="true"]'));
+  await active.focus();
+  const index = await tabs.evaluateAll((els) => els.findIndex((el) => el.getAttribute('aria-selected') === 'true'));
+  const count = await tabs.count();
+  const next = tabs.nth((index + 1) % count);
+  await owner.keyboard.press('ArrowRight');
+  await expect(next).toBeFocused();
+  await expect(next).toHaveAttribute('aria-selected', 'false');
+  await expect(next).toHaveAttribute('tabindex', '0');
+  await owner.keyboard.press('Enter');
+  await expect(next).toHaveAttribute('aria-selected', 'true');
 });
 
 test('layout matches the parity values at 1280x800 and 1920x1080; light, dark and system themes; no console errors', async () => {
@@ -339,4 +403,7 @@ test('layout matches the parity values at 1280x800 and 1920x1080; light, dark an
   await owner.emulateMedia({ colorScheme: 'light' });
 
   expect(errors).toEqual([]);
+  const unexpected = badResponses.filter((line) => !EXPECTED_BAD.some((re) => re.test(line)));
+  expect(unexpected).toEqual([]);
+  expect(badResponses.filter((line) => line.endsWith('POST /auth/login'))).toHaveLength(1);
 });

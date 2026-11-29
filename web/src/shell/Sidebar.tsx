@@ -8,6 +8,7 @@ import { InboxPanel } from './InboxPanel';
 import { acceptsDrag, PageTree, type TreeContext } from './PageTree';
 import { endDrag, getDragged, setHint, useDropHint } from './drag-state';
 import { clampWidth, SIDEBAR_DEFAULT, sidebarLayout } from './sidebar-prefs';
+import { useRecents, visibleRecents } from './recents-store';
 import { SidebarSection } from './SidebarSection';
 import { TeamspaceTree } from './TeamspaceTree';
 import { TrashPanel } from './TrashPanel';
@@ -15,7 +16,7 @@ import { childrenOf, privateKey, type Model } from './tree-model';
 import { WorkspaceMenu } from './WorkspaceMenu';
 
 // The Notion-style sidebar, in Notion's order: workspace menu, Ara, Ana sayfa,
-// Gelen Kutusu; sections Favoriler, Teamspace'ler, Paylaşılanlar, Özel; then
+// Gelen Kutusu; sections Son açılanlar, Favoriler, Teamspace'ler, Paylaşılanlar, Özel; then
 // Ayarlar (opens with Task 13), Çöp kutusu. Şablonlar stays hidden until Plan 3.
 
 export function Sidebar(props: { user: User; model: Model; activePageId: string | null; floating?: boolean; onLeave?: () => void }) {
@@ -26,6 +27,7 @@ export function Sidebar(props: { user: User; model: Model; activePageId: string 
   const privateIds = childrenOf(model, privateKey(user.id)).map((p) => p.id);
   const privateHint = useDropHint('private');
   const isGuest = user.role === 'guest';
+  const recents = visibleRecents(useRecents(user.id), (id) => model.byId.has(id));
 
   const privateDragOver = (e: DragEvent<HTMLDivElement>) => {
     if (!acceptsDrag(e) || isGuest) return;
@@ -91,6 +93,11 @@ export function Sidebar(props: { user: User; model: Model; activePageId: string 
       </div>
 
       <div className="sidebar-scroll">
+        {recents.length > 0 && (
+          <SidebarSection id="recents" label={tr.sidebar.recents}>
+            <PageTree ctx={{ ...ctx, section: 'recents' }} ids={recents} depth={0} />
+          </SidebarSection>
+        )}
         {model.favorites.length > 0 && (
           <SidebarSection id="favorites" label={tr.sidebar.favorites}>
             <PageTree ctx={{ ...ctx, section: 'favorites' }} ids={model.favorites} depth={0} favoritesRoot />

@@ -78,14 +78,18 @@ export async function trashPage(id: string) {
   await refreshTree();
 }
 
-export async function restorePage(id: string) {
+/** Restore from the trash; false (with the server's message shown) when it did not happen. */
+export async function restorePage(id: string): Promise<boolean> {
+  let ok = false;
   try {
     await api.restorePage(id);
     toast(tr.trash.restored);
+    ok = true;
   } catch (e) {
     fail(e);
   }
   await refreshTree();
+  return ok;
 }
 
 export async function setFavorite(id: string, on: boolean, after?: After) {

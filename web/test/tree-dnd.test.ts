@@ -33,6 +33,8 @@ const tree: Tree = {
   ],
   favorites: ['c', 'gone', 'a'],
   shared: ['lone'],
+  epoch: 'e',
+  seq: 0,
 };
 const m = buildModel(tree);
 

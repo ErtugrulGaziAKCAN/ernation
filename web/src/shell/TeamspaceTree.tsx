@@ -8,6 +8,7 @@ import { acceptsDrag, PageTree, type TreeContext } from './PageTree';
 import { endDrag, getDragged, setHint, useDropHint } from './drag-state';
 import { expandedRows, toggleRow } from './sidebar-prefs';
 import { TeamspaceIcon } from './TeamspaceIcon';
+import { onTreeKey } from './tree-keys';
 import { childrenOf, teamspaceKey } from './tree-model';
 
 // One teamspace in the "Teamspace'ler" section: a row that opens to its page
@@ -45,9 +46,16 @@ export function TeamspaceTree({ ts, ctx }: { ts: Teamspace; ctx: Omit<TreeContex
         aria-expanded={expanded}
         tabIndex={0}
         onClick={toggle}
-        onKeyDown={(e) => {
-          if (e.key === 'Enter') toggle();
-        }}
+        onKeyDown={(e) =>
+          onTreeKey(
+            e,
+            expanded,
+            (open) => {
+              if (open !== expanded) toggle();
+            },
+            toggle,
+          )
+        }
         onDragOver={onDragOver}
         onDragLeave={(e) => {
           if (!e.currentTarget.contains(e.relatedTarget as Node | null)) setHint(null);
@@ -85,7 +93,7 @@ export function TeamspaceTree({ ts, ctx }: { ts: Teamspace; ctx: Omit<TreeContex
           {pages.length ? (
             <PageTree ctx={treeCtx} ids={pages.map((p) => p.id)} depth={0} />
           ) : (
-            <div className="row-empty" style={{ paddingLeft: 'calc(var(--sidebar-row-padding) + var(--sidebar-indent) + 26px)' }}>
+            <div className="row-empty" style={{ paddingLeft: 'calc(var(--sidebar-row-padding) + var(--sidebar-indent) + var(--sidebar-icon) + 8px)' }}>
               {tr.sidebar.noPages}
             </div>
           )}

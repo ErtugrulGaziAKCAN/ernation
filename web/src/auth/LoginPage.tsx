@@ -12,7 +12,7 @@ export function LoginPage({ error, next, onSignedIn }: { error: string | null; n
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [busy, setBusy] = useState(false);
-  const [message, setMessage] = useState<string | null>(error ? tr.googleErrors[error] ?? tr.googleErrors['google-hata']! : null);
+  const [message, setMessage] = useState<string | null>(() => googleMessage(error));
 
   const submit = async (e: FormEvent) => {
     e.preventDefault();
@@ -78,6 +78,12 @@ export function LoginPage({ error, next, onSignedIn }: { error: string | null; n
       <p className="auth-note">{tr.login.inviteOnly}</p>
     </AuthCard>
   );
+}
+
+/** The Turkish text for a /login?error=<code>; an unknown code (or "__proto__") gets the generic Google message. */
+function googleMessage(code: string | null): string | null {
+  if (!code) return null;
+  return Object.hasOwn(tr.googleErrors, code) ? tr.googleErrors[code]! : tr.googleErrors['google-hata']!;
 }
 
 /** A neutral "G" mark (not Google's logo file). */

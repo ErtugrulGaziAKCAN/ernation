@@ -15,10 +15,21 @@ const notify = () => {
 };
 if (typeof window !== 'undefined') window.addEventListener('popstate', notify);
 
-/** The path the app may send a user to after sign-in: same origin only. */
+/**
+ * The path the app may send a user to after sign-in, by the server's rule
+ * (worker/src/auth/google.ts safeNext): at most 1024 printable ASCII
+ * characters, one leading "/" not followed by "/" or "\", no "\" anywhere,
+ * and it must stay on this origin. Anything else is "/".
+ */
 export function safeNext(v: string | null): string {
-  if (!v || !/^\/(?![/\\])/.test(v) || v.includes('\\')) return '/';
-  return v;
+  if (typeof v !== 'string' || v.length > 1024) return '/';
+  if (!/^\/(?![/\\])[\x21-\x5b\x5d-\x7e]*$/.test(v)) return '/';
+  const base = 'https://ernation.invalid';
+  try {
+    return new URL(v, base).origin === base ? v : '/';
+  } catch {
+    return '/';
+  }
 }
 
 export function parseRoute(path: string, search: string): Route {

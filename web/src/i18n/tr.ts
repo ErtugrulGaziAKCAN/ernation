@@ -56,6 +56,7 @@ export const tr = {
     searchSoon: 'Arama sonraki sürümde açılacak.',
     home: 'Ana sayfa',
     inbox: 'Gelen Kutusu',
+    recents: 'Son açılanlar',
     favorites: 'Favoriler',
     teamspaces: "Teamspace'ler",
     shared: 'Paylaşılanlar',
@@ -149,5 +150,18 @@ export const tr = {
   cover: {
     title: 'Kapak',
     colors: 'Renk ve geçiş',
+    gradient: (n: number) => `Geçiş ${n}`,
+  },
+  colors: {
+    gray: 'Gri',
+    brown: 'Kahverengi',
+    orange: 'Turuncu',
+    yellow: 'Sarı',
+    green: 'Yeşil',
+    blue: 'Mavi',
+    purple: 'Mor',
+    pink: 'Pembe',
+    red: 'Kırmızı',
+    teal: 'Camgöbeği',
   },
 };

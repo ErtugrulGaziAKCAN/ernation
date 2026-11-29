@@ -322,11 +322,17 @@ body.resizing {
   background: var(--button-hover);
 }
 .page-row:hover .row-chevron,
-.teamspace-row:hover .row-chevron {
+.teamspace-row:hover .row-chevron,
+.page-row:focus-visible .row-chevron,
+.teamspace-row:focus-visible .row-chevron,
+.page-row:has(:focus-visible) .row-chevron {
   display: flex;
 }
 .page-row:hover .row-icon-glyph,
-.teamspace-row:hover .row-icon-glyph {
+.teamspace-row:hover .row-icon-glyph,
+.page-row:focus-visible .row-icon-glyph,
+.teamspace-row:focus-visible .row-icon-glyph,
+.page-row:has(:focus-visible) .row-icon-glyph {
   visibility: hidden;
 }
 .row-title {
@@ -343,7 +349,10 @@ body.resizing {
   flex: none;
 }
 .row:hover .row-actions,
-.section-header:hover .row-actions {
+.row:focus-visible .row-actions,
+.row:has(:focus-visible) .row-actions,
+.section-header:hover .row-actions,
+.section-header:has(:focus-visible) .row-actions {
   display: flex;
 }
 .row-button {
@@ -361,7 +370,7 @@ body.resizing {
 .row-empty {
   height: var(--sidebar-row);
   margin: 0 var(--sidebar-row-margin);
-  padding: 5px 0 0 calc(var(--sidebar-row-padding) + 28px);
+  padding: 5px 0 0 calc(var(--sidebar-row-padding) + var(--sidebar-icon) + 8px);
   color: var(--text-tertiary);
   font-size: var(--sidebar-text-size);
 }

@@ -1,13 +1,10 @@
 import { useSyncExternalStore } from 'react';
 import { api, type Tree, type TreePage } from '../api';
 import { buildModel, type Model } from './tree-model';
+import { createTreeSync, type TreeSync } from './tree-sync';
 
-// The page tree of the sidebar (GET /api/tree) kept fresh by polling the
-// change log (GET /api/changes?since=N) every 2 s while the page is visible:
-// any change means "refetch the tree"; a new epoch means the log was reset.
-
-const POLL_MS = 2000;
-const SEQ_KEY = 'ern.changes';
+// The page tree of the sidebar for components: the latest GET /api/tree as a
+// model, kept fresh by tree-sync (change-log polling with backoff).
 
 export type TreeState = { status: 'loading' | 'ready' | 'error'; tree: Tree | null; model: Model | null; error: string | null };
 
@@ -18,28 +15,15 @@ const set = (next: TreeState) => {
   for (const l of listeners) l();
 };
 
-let loading: Promise<void> | null = null;
-let again = false;
+let sync: TreeSync | null = null;
 
-/** Refetch the tree; calls made while a fetch runs share one follow-up fetch. */
-export function refreshTree(): Promise<void> {
-  if (loading) {
-    again = true;
-    return loading;
+/** Refetch the tree now (after an own write). */
+export async function refreshTree(): Promise<void> {
+  try {
+    await sync?.refresh();
+  } catch (e) {
+    if (!state.tree) set({ ...state, status: 'error', error: (e as Error).message });
   }
-  loading = (async () => {
-    do {
-      again = false;
-      try {
-        const tree = await api.tree();
-        set({ status: 'ready', tree, model: buildModel(tree), error: null });
-      } catch (e) {
-        if (!state.tree) set({ ...state, status: 'error', error: (e as Error).message });
-      }
-    } while (again);
-    loading = null;
-  })();
-  return loading;
 }
 
 /** Local edit shown at once (title typing); the next refetch confirms it. */
@@ -57,80 +41,30 @@ export function setLocalFavorite(id: string, on: boolean) {
   set({ ...state, tree, model: buildModel(tree) });
 }
 
-type Cursor = { epoch: string | null; seq: number };
-function readCursor(): Cursor | null {
-  try {
-    const v = JSON.parse(localStorage.getItem(SEQ_KEY) ?? 'null') as Cursor | null;
-    return v && typeof v.seq === 'number' && (typeof v.epoch === 'string' || v.epoch === null) ? v : null;
-  } catch {
-    return null;
-  }
-}
-function saveCursor(c: Cursor) {
-  try {
-    localStorage.setItem(SEQ_KEY, JSON.stringify(c));
-  } catch {
-    // not saved: the next load catches up from 0
-  }
-}
-
-/** Reads the log from `c` to its end; true when anything changed (or the epoch moved). */
-async function catchUp(c: Cursor): Promise<boolean> {
-  let changed = false;
-  for (let i = 0; i < 100; i++) {
-    const r = await api.changes(c.seq);
-    if (c.epoch !== null && r.epoch !== c.epoch) {
-      c.epoch = r.epoch;
-      c.seq = 0;
-      changed = true;
-      continue;
-    }
-    c.epoch = r.epoch;
-    if (r.changes.length) changed = true;
-    c.seq = r.seq;
-    if (!r.more) break;
-  }
-  saveCursor(c);
-  return changed;
-}
-
 /** Load the tree and keep it in sync; returns a stop function. */
 export function startTreeSync(): () => void {
-  let stopped = false;
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  const stored = readCursor();
-  const cursor: Cursor = stored ?? { epoch: null, seq: 0 };
-
-  const tick = async () => {
-    timer = undefined;
-    if (stopped) return;
-    if (document.visibilityState === 'visible') {
+  const mine = createTreeSync({
+    fetchTree: async () => {
       try {
-        if (await catchUp(cursor)) await refreshTree();
-      } catch {
-        // offline or signed out: try again on the next tick
+        return await api.tree();
+      } catch (e) {
+        if (!state.tree) set({ ...state, status: 'error', error: (e as Error).message });
+        throw e;
       }
-    }
-    if (!stopped) timer = setTimeout(tick, POLL_MS);
-  };
-  const onVisible = () => {
-    if (document.visibilityState === 'visible' && timer !== undefined) {
-      clearTimeout(timer);
-      void tick();
-    }
-  };
-
-  void (async () => {
-    // Without a saved cursor, find the log's end first so old rows do not count as news.
-    if (!stored) await catchUp(cursor).catch(() => false);
-    await refreshTree();
-    if (!stopped) timer = setTimeout(tick, POLL_MS);
-  })();
-  document.addEventListener('visibilitychange', onVisible);
+    },
+    fetchChanges: (since) => api.changes(since),
+    onTree: (tree) => set({ status: 'ready', tree, model: buildModel(tree), error: null }),
+    isVisible: () => document.visibilityState === 'visible',
+    onVisibilityChange: (cb) => {
+      document.addEventListener('visibilitychange', cb);
+      return () => document.removeEventListener('visibilitychange', cb);
+    },
+  });
+  sync = mine;
+  mine.start();
   return () => {
-    stopped = true;
-    if (timer !== undefined) clearTimeout(timer);
-    document.removeEventListener('visibilitychange', onVisible);
+    mine.stop();
+    if (sync === mine) sync = null;
   };
 }
 
