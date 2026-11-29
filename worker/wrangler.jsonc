@@ -1,0 +1,21 @@
+{
+  "name": "ernation",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-08-22",
+  "compatibility_flags": ["nodejs_compat"],
+  "build": {
+    "command": "cd \"$(git rev-parse --show-toplevel)\" && npm run build -w web"
+  },
+  "assets": {
+    "directory": "../web/dist",
+    "binding": "ASSETS",
+    "run_worker_first": ["/api/*", "/auth/*", "/mcp"]
+  },
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "ernation",
+      "database_id": "00000000-0000-0000-0000-000000000000"
+    }
+  ]
+}

@@ -1,0 +1,29 @@
+title = "ErNation secret scan"
+
+[extend]
+useDefault = true
+
+[[rules]]
+id = "notion-token"
+description = "Notion integration token"
+regex = '''\b(?:ntn_|secret_)[A-Za-z0-9]{30,}'''
+keywords = ["ntn_", "secret_"]
+
+[[rules]]
+id = "google-oauth-client-secret"
+description = "Google OAuth client secret"
+regex = '''GOCSPX-[A-Za-z0-9_\-]{20,}'''
+keywords = ["gocspx-"]
+
+[[rules]]
+id = "ernation-access-token"
+description = "ErNation access key (ern_ + base64url of 32 bytes)"
+regex = '''\bern_[A-Za-z0-9_\-]{43}\b'''
+keywords = ["ern_"]
+
+[[rules]]
+id = "generic-high-entropy"
+description = "High-entropy value assigned to a secret-looking name"
+regex = '''(?i)(?:secret|token|password|api[_-]?key)["']?\s*[:=]\s*["'][A-Za-z0-9+/_\-]{24,}["']'''
+entropy = 3.5
+keywords = ["secret", "token", "password", "api_key", "apikey", "api-key"]
