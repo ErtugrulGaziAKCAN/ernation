@@ -59,6 +59,10 @@ Work test-first: write the failing test, run it and see it fail for the right re
 - Colours, sizes and spacing come from CSS variables in `web/src/theme.css` (values from the parity spec's "Görsel tasarım değerleri"); never hard-code a colour in a component. Text must pass WCAG 2.1 AA in light and dark (`web/test/contrast.test.ts`; add new foreground/background pairs to `web/test/contrast-lib.ts`).
 - The look follows Notion, but never Notion's name, logo, icons or code. Icons are Lucide; fonts are openly licensed.
 
+## Reading the tree
+
+`GET /api/tree` returns pages **unsorted** (D1 builds the JSON without an `ORDER BY`, to keep the request inside its CPU budget). Every consumer — the web sidebar, the MCP tools, Atlas — sorts siblings by `position` itself (fractional keys compared as plain strings, `id` breaking a tie, as `web/src/shell/tree-model.ts` does). Do not add a sort to the tree query; the MCP tools that list pages (`fetch` children, `get-teamspace` pages) sort in SQL because they read a bounded slice.
+
 ## The MCP connector
 
 `/mcp` (Streamable HTTP, stateless, `agents` `createMcpHandler` + `@modelcontextprotocol/server`) accepts OAuth access tokens (`@cloudflare/workers-oauth-provider`, consent page `/authorize`) and `ern_` access tokens. When a plan adds a capability, add its tool in `worker/src/mcp/tools.ts` (calling the same function the REST route calls), a test in `worker/test/mcp.test.ts` (permissions, hidden pages, rows read), update the guide `worker/src/mcp/instructions.md`, the tool table in `docs/AI-KULLANIM.md` and the plugin skill `integrations/claude-plugin/skills/ernation/SKILL.md`. Validate the plugin with `claude plugin validate .` and `claude plugin validate integrations/claude-plugin`.
@@ -68,4 +72,4 @@ Work test-first: write the failing test, run it and see it fail for the right re
 - Conventional, short, imperative: `feat(mcp): …`, `fix(pages): …`, `perf(sync): …`, `test(e2e): …`, `docs(plan): …`, `refactor(i18n): …`. Use the message a plan task gives.
 - End with the co-author line the session gives you (for Claude: `Co-Authored-By: Claude …`).
 - Small, focused commits; never commit generated output (`web/dist`, `.wrangler`, `e2e/.state`, `e2e/.results`, `e2e/.sweep`) or `.dev.vars`.
-- Push when the task or the owner says so; CI (`.github/workflows/ci.yml`: typecheck, tests, build, e2e, gitleaks) must be green.
+- Push when the task or the owner says so; CI (`.github/workflows/ci.yml`: `test` = typecheck, tests, build; `e2e`; `sweep` = the reduced UI sweep; `secrets` = gitleaks) must be green. All four are required checks on `main` (branch protection, docs/KURULUM.md §6); the full sweep matrix runs nightly and is not a merge gate.

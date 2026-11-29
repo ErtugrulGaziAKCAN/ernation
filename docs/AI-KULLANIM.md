@@ -111,6 +111,8 @@ Kenar çubuğundaki **Customize** sayfasından (eski sürümlerde **Settings ›
 | `list-users` | Görebildiğiniz kişiler |
 | `get-self` | Bağlantının kimin adına çalıştığı |
 
+Araçların listeleri (alt sayfalar, teamspace sayfaları) kenar çubuğundaki sırayla gelir. Bağlayıcı yerine REST API'yi okuyan bir araç yazarsanız (ör. Atlas): `GET /api/tree` sayfaları **sırasız** döndürür; kardeşleri `position` alanına göre (düz metin karşılaştırması, eşitlikte `id`) kendiniz sıralayın.
+
 Bağlayıcı, AI'a kendi rehberini de verir (`worker/src/mcp/instructions.md`): ErNation'ın modeli, hangi isteğin hangi araçla yapılacağı, silmeden ve yeni kişiyle paylaşmadan önce kullanıcıya sorulması, özel sayfalara saygı.
 
 ## Sorun giderme

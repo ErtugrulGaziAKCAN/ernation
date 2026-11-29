@@ -98,12 +98,12 @@ npx wrangler d1 migrations list ernation --remote --config worker/wrangler.jsonc
 
 ## 6. Dal koruması (`main`)
 
-`main`'e yapılan her push canlıya gider; bu yüzden `main` yalnız CI'sı geçmiş pull request'lerle değişir. GitHub › Settings › Branches › **Add branch protection rule**: Branch name `main`, "Require status checks to pass before merging", "Require branches to be up to date before merging", gerekli denetimler `test`, `e2e`, `secrets`. Ya da terminalden:
+`main`'e yapılan her push canlıya gider; bu yüzden `main` yalnız CI'sı geçmiş pull request'lerle değişir. GitHub › Settings › Branches › **Add branch protection rule**: Branch name `main`, "Require status checks to pass before merging", "Require branches to be up to date before merging", gerekli denetimler `test`, `e2e`, `sweep`, `secrets` (`sweep` her push'ta koşan küçültülmüş arayüz taramasıdır: her ekran × açık/koyu × tr/en, tek boyut; üç boyutlu tam tarama her gece koşar ve birleştirmeyi engellemez). Ya da terminalden:
 
 ```sh
 gh api -X PUT repos/ErtugrulGaziAKCAN/ernation/branches/main/protection --input - <<'JSON'
 {
-  "required_status_checks": { "strict": true, "contexts": ["test", "e2e", "secrets"] },
+  "required_status_checks": { "strict": true, "contexts": ["test", "e2e", "sweep", "secrets"] },
   "enforce_admins": false,
   "required_pull_request_reviews": null,
   "restrictions": null
@@ -115,7 +115,7 @@ Sonra `plan-01-foundation` dalı bir pull request ile `main`'e alınır.
 
 ## 7. Canlı duman testi ve işlemci ölçümü
 
-Uçtan uca test takımı canlıda koşmaz (hesaplar açar, ayarları değiştirir). Canlı için ayrı, çoğunlukla salt okunur bir betik var: `scripts/smoke-prod.mjs`. Yerel hiçbir dosyayı ya da gizli değeri okumaz; tek girdisi sizin bu test için oluşturduğunuz tek kullanımlık davet bağlantısıdır.
+Uçtan uca test takımı canlıda koşmaz (hesaplar açar, ayarları değiştirir). Canlı için ayrı, çoğunlukla salt okunur bir betik var: `scripts/smoke-prod.mjs`. Yerel hiçbir dosyayı ya da gizli değeri okumaz; tek girdisi sizin bu test için oluşturduğunuz tek kullanımlık davet bağlantısıdır. Betiği **bir dağıtımdan hemen sonra** çalıştırın: ilk MCP isteği o zaman yeni açılan bir Worker örneğine düşer ve en pahalı durum (soğuk başlangıç) ölçülür.
 
 1. Uygulamada Ayarlar › Kişiler › **Davet et**: rol Üye, atılabilir bir adres (ör. `smoke@example.com`); bağlantıyı kopyalayın.
 2. İkinci bir terminalde işlemci ölçümünü başlatın:
@@ -126,9 +126,10 @@ Uçtan uca test takımı canlıda koşmaz (hesaplar açar, ayarları değiştiri
    ```sh
    node scripts/smoke-prod.mjs --invite '<davet bağlantısı>'
    ```
-   Betik sağlığı, oturumsuz isteklerin 401'ini, bilinmeyen ucun JSON 404'ünü, giriş sayfasını ve güvenlik başlıklarını, süresi dolmuş Google akışının girişe dönmesini denetler; sonra deneme üyesi davetle katılır, çıkıp şifresiyle yeniden girer, ağacı ve boştaki `/api/changes`'i okur.
-4. Betik sorduğunda deneme üyesini Ayarlar › Kişiler'den **devre dışı bırakın**; betik üyenin oturumunun ve girişinin artık 401 aldığını denetler ve sonucu yazar.
-5. `wrangler tail` çıktısında her isteğin `cpuTime` değeri 10 ms'yi geçmemeli (giriş dahil). Yol başına en yüksek değeri aşağıya yazın.
+   Betik sağlığı, oturumsuz isteklerin 401'ini, bilinmeyen ucun JSON 404'ünü, giriş sayfasını ve güvenlik başlıklarını, süresi dolmuş Google akışının girişe dönmesini, AI bağlayıcısının OAuth keşif belgelerini (`/.well-known/oauth-authorization-server`, `/.well-known/oauth-protected-resource/mcp`) ve oturumsuz `/mcp`'nin 401'ini denetler; sonra deneme üyesi davetle katılır, çıkıp şifresiyle yeniden girer, ağacı ve boştaki `/api/changes`'i okur. Ardından üye kendi oturumuyla bir erişim anahtarı oluşturur (Ayarlar › Erişim anahtarları'nın kullandığı uç; anahtar ekrana yazılmaz) ve MCP'yi dener: `initialize`, `tools/list`, kendi özel bölümünde `create-pages`, `search`, `fetch`, `trash-page`; sonunda anahtarı geri alır ve `/mcp`'nin artık 401 verdiğini denetler. Geri alamazsa uyarır (üyeyi devre dışı bırakmak anahtarı da kapatır). Her isteğin süresi ve en sonda yol başına en yüksek süre yazılır.
+4. Betik sorduğunda deneme üyesini Ayarlar › Kişiler'den **devre dışı bırakın**; betik üyenin oturumunun ve girişinin artık 401 aldığını denetler ve sonucu yazar. 10 dakika içinde devre dışı bırakılmazsa betik bunu açıkça yazar: üyeyi o zaman elle devre dışı bırakın, yoksa açık bir hesap olarak kalır.
+5. `wrangler tail` çıktısında her isteğin `cpuTime` değeri 10 ms'yi geçmemeli (giriş ve MCP istekleri dahil; ilk `/mcp` isteği, yani yeni örnekteki `initialize`, ayrı satırda). Yol başına en yüksek değeri aşağıya yazın. MCP isteklerinin hepsi `POST /mcp` olarak görünür; hangisinin hangi araç olduğunu betiğin yazdığı sıra söyler.
+6. **Claude uygulamasıyla bir bağlantı (siz):** `docs/AI-KULLANIM.md` §1'deki adımlarla Claude'a özel bağlayıcıyı ekleyip **Bağlan** deyin; izin sayfasında **İzin ver**'e basın. Bir sohbette "ErNation'da kim olduğumu söyle" deyin (`get-self`); Ayarlar › Bağlantılar'da bağlantının göründüğünü denetleyin. Bu sırada `wrangler tail`'de `/register`, `/authorize`, `/token` ve `/mcp` satırlarının `cpuTime`'ı da 10 ms'nin altında olmalı. İsterseniz bağlantıyı sonra oradan kaldırın.
 
 | Yol | En yüksek cpuTime (ms) |
 |---|---|
@@ -139,7 +140,15 @@ Uçtan uca test takımı canlıda koşmaz (hesaplar açar, ayarları değiştiri
 | `GET /api/tree` | |
 | `GET /api/changes` | |
 | `GET /auth/google/callback` | |
+| `GET /.well-known/oauth-authorization-server` | |
+| `POST /mcp` — ilk istek (yeni örnek, `initialize`) | |
+| `POST /mcp` — `tools/list` | |
+| `POST /mcp` — `search` / `fetch` | |
+| `POST /mcp` — `create-pages` / `trash-page` | |
+| `POST /register` (Claude uygulaması) | |
+| `GET /authorize` / `POST /authorize` | |
+| `POST /token` (kod değişimi) | |
 
 ## 8. Kotalar
 
-Ücretsiz plan sınırları ve ölçülen satır okumaları tasarım belgesinin §12 bölümündedir (`docs/superpowers/specs/2026-11-29-ernation-design.md`). Kenar çubuğu, pencere odaktayken 10 sn'de, görünür ama odak dışındayken 60 sn'de bir değişiklik sorar, gizliyken hiç sormaz; boştaki bir soru 5 satır okur. Günlük zamanlanmış görev (03:17 UTC) 30 günü geçen çöpü, süresi dolmuş oturumları ve bir günden eski giriş denemesi kayıtlarını siler.
+Ücretsiz plan sınırları ve ölçülen satır okumaları tasarım belgesinin §12 bölümündedir (`docs/superpowers/specs/2026-11-29-ernation-design.md`). Kenar çubuğu, pencere odaktayken 10 sn'de, görünür ama odak dışındayken 60 sn'de bir değişiklik sorar, gizliyken hiç sormaz; boştaki bir soru 5 satır okur. Günlük zamanlanmış görev (03:17 UTC) 30 günü geçen çöpü, süresi dolmuş oturumları, bir günden eski giriş denemesi kayıtlarını, geçmiş günlerin istemci kaydı sayaçlarını (`register_quota`) ve 30 günden önce kaldırılmış ya da 60 gündür kullanılmayan AI bağlantısı kayıtlarını (`oauth_grants`) siler. Her temizlik ayrı çalışır: biri hata verirse diğerleri yine yapılır, hata Worker günlüğüne yazılır ve görev başarısız görünür.
