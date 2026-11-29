@@ -15,14 +15,14 @@ import { closeSettings } from './settings-ui';
 import { passwordProblem } from './settings-model';
 
 // Hesabım: preferred name (saved on blur / Enter), profile emoji (initials
-// without one; photos wait for the Files DO), e-mail, password (set or
-// change: the key is derived here, never the password itself) and
-// "Tüm cihazlardan çıkış".
+// without one; photos wait for the Files DO), e-mail, password (set, change,
+// or remove while a Google account is linked: the key is derived here, never
+// the password itself) and "Tüm cihazlardan çıkış".
 
 export function Account({ user }: { user: User }) {
   const [name, setName] = useState(user.name);
   const [picker, setPicker] = useState<HTMLElement | null>(null);
-  const [dialog, setDialog] = useState<'password' | 'logout' | null>(null);
+  const [dialog, setDialog] = useState<'password' | 'remove' | 'logout' | null>(null);
 
   const saveName = async () => {
     const next = name.trim();
@@ -86,6 +86,13 @@ export function Account({ user }: { user: User }) {
           {user.has_password === false ? tr.settings.setPassword : tr.settings.changePassword}
         </button>
       </SettingRow>
+      {user.has_password !== false && user.has_google && (
+        <SettingRow label={tr.settings.removePassword} hint={tr.settings.removePasswordHint}>
+          <button type="button" className="secondary-button small" onClick={() => setDialog('remove')}>
+            {tr.settings.removePassword}
+          </button>
+        </SettingRow>
+      )}
       <SettingRow label={tr.settings.logoutAll} hint={tr.settings.logoutAllHint}>
         <button type="button" className="secondary-button small danger" onClick={() => setDialog('logout')}>
           {tr.settings.logoutAll}
@@ -93,6 +100,7 @@ export function Account({ user }: { user: User }) {
       </SettingRow>
 
       {dialog === 'password' && <PasswordDialog user={user} onClose={() => setDialog(null)} />}
+      {dialog === 'remove' && <RemovePasswordDialog user={user} onClose={() => setDialog(null)} />}
       {dialog === 'logout' && <LogoutAllDialog onClose={() => setDialog(null)} />}
     </div>
   );
@@ -160,6 +168,54 @@ function PasswordDialog({ user, onClose }: { user: User; onClose: () => void }) 
           </button>
           <button type="submit" className="primary-button small" disabled={busy} aria-busy={busy}>
             {busy ? tr.settings.passwordBusy : title}
+          </button>
+        </div>
+      </form>
+    </Modal>
+  );
+}
+
+/** Remove the password (only with a linked Google account; the server checks it too). */
+function RemovePasswordDialog({ user, onClose }: { user: User; onClose: () => void }) {
+  const [current, setCurrent] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [message, setMessage] = useState<string | null>(null);
+  const submit = async (e: FormEvent) => {
+    e.preventDefault();
+    if (busy || !current) return;
+    setBusy(true);
+    setMessage(null);
+    try {
+      await nextPaint();
+      await api.removePassword(await deriveClientKey(current, await api.salt(user.email)));
+      toast(tr.settings.passwordRemoved);
+      updateMe({ has_password: false });
+      onClose();
+    } catch (err) {
+      setMessage((err as Error).message || tr.unexpected);
+      setBusy(false);
+    }
+  };
+  return (
+    <Modal label={tr.settings.removePasswordConfirm} onClose={onClose} className="narrow">
+      <form className="modal-body settings-form" onSubmit={submit} noValidate>
+        <p className="settings-row-hint">{tr.settings.removePasswordText}</p>
+        <input type="email" autoComplete="username" value={user.email} readOnly hidden />
+        <label className="field">
+          <span className="field-label">{tr.settings.currentPassword}</span>
+          <input className="text-input" type="password" autoComplete="current-password" value={current} disabled={busy} onChange={(e) => setCurrent(e.target.value)} />
+        </label>
+        {message && (
+          <p className="form-error" role="alert">
+            {message}
+          </p>
+        )}
+        <div className="settings-form-actions">
+          <button type="button" className="secondary-button small" onClick={onClose} disabled={busy}>
+            {tr.settings.cancel}
+          </button>
+          <button type="submit" className="primary-button small danger-fill" disabled={busy || !current}>
+            {tr.settings.removePassword}
           </button>
         </div>
       </form>

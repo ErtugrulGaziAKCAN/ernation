@@ -1,4 +1,4 @@
-import { CircleUserRound, Link2, LayoutGrid, SlidersHorizontal, Users } from 'lucide-react';
+import { Building2, CircleUserRound, Link2, LayoutGrid, SlidersHorizontal, Users } from 'lucide-react';
 import { useId, type KeyboardEvent, type ReactNode } from 'react';
 import type { User } from '../api';
 import { tr } from '../i18n/tr';
@@ -10,11 +10,13 @@ import { Preferences } from './Preferences';
 import { closeSettings, openSettings, useSettingsTab, type SettingsTab } from './settings-ui';
 import { TeamspacesList } from './TeamspacesList';
 import { Tokens } from './Tokens';
+import { WorkspaceGeneral } from './WorkspaceGeneral';
 import './settings.css';
 
 // Notion's settings window: a list on the left (the account on top, then
-// Hesap: Hesabım, Tercihler, Bağlantılar; Çalışma alanı: Kişiler,
-// Teamspace'ler), the section on the right. Guests get the account part only.
+// Hesap: Hesabım, Tercihler, Bağlantılar; Çalışma alanı: Genel (the owner
+// only: workspace name and icon), Kişiler, Teamspace'ler), the section on the
+// right. Guests get the account part only.
 // The list is a vertical tablist (↑/↓, Home/End); the window is a Modal
 // (focus trap, Escape, focus back to the opener).
 
@@ -24,6 +26,7 @@ const ACCOUNT: Item[] = [
   { tab: 'preferences', icon: <SlidersHorizontal size={18} /> },
   { tab: 'connections', icon: <Link2 size={18} /> },
 ];
+const WORKSPACE_GENERAL: Item = { tab: 'workspace', icon: <Building2 size={18} /> };
 const WORKSPACE: Item[] = [
   { tab: 'people', icon: <Users size={18} /> },
   { tab: 'teamspaces', icon: <LayoutGrid size={18} /> },
@@ -32,13 +35,14 @@ const WORKSPACE: Item[] = [
 export function SettingsWindow({ user }: { user: User }) {
   const tab = useSettingsTab();
   if (!tab) return null;
-  return <SettingsBody user={user} tab={user.role === 'guest' && (tab === 'people' || tab === 'teamspaces') ? 'account' : tab} />;
+  const allowed = tab === 'workspace' ? user.role === 'owner' : tab === 'people' || tab === 'teamspaces' ? user.role !== 'guest' : true;
+  return <SettingsBody user={user} tab={allowed ? tab : 'account'} />;
 }
 
 function SettingsBody({ user, tab }: { user: User; tab: SettingsTab }) {
   const id = useId();
   const groups: { label: string; items: Item[] }[] = [{ label: tr.settings.account, items: ACCOUNT }];
-  if (user.role !== 'guest') groups.push({ label: tr.settings.workspace, items: WORKSPACE });
+  if (user.role !== 'guest') groups.push({ label: tr.settings.workspace, items: user.role === 'owner' ? [WORKSPACE_GENERAL, ...WORKSPACE] : WORKSPACE });
   const order = groups.flatMap((g) => g.items.map((i) => i.tab));
 
   const onKey = (e: KeyboardEvent<HTMLDivElement>) => {
@@ -57,7 +61,7 @@ function SettingsBody({ user, tab }: { user: User; tab: SettingsTab }) {
   return (
     <Modal label={tr.settings.title} onClose={closeSettings} bare className="settings-modal">
       <div className="settings">
-        <div className="settings-nav" role="tablist" aria-orientation="vertical" aria-label={tr.settings.nav} onKeyDown={onKey}>
+        <div className="settings-nav">
           <div className="settings-nav-me">
             <Avatar id={user.id} name={user.name} emoji={user.avatar} small />
             <span className="settings-nav-me-text">
@@ -65,29 +69,37 @@ function SettingsBody({ user, tab }: { user: User; tab: SettingsTab }) {
               <span className="settings-nav-me-email">{user.email}</span>
             </span>
           </div>
-          {groups.map((g) => (
-            <div key={g.label} className="settings-nav-group">
-              <div className="settings-nav-heading">{g.label}</div>
-              {g.items.map((item) => (
-                <button
-                  key={item.tab}
-                  id={`${id}-${item.tab}`}
-                  type="button"
-                  role="tab"
-                  aria-selected={tab === item.tab}
-                  aria-controls={`${id}-panel`}
-                  tabIndex={tab === item.tab ? 0 : -1}
-                  className={`settings-nav-item${tab === item.tab ? ' active' : ''}`}
-                  onClick={() => openSettings(item.tab)}
-                >
-                  <span className="settings-nav-icon">{item.icon}</span>
-                  {tr.settings.tabs[item.tab]}
-                </button>
-              ))}
-            </div>
-          ))}
+          {/* Only tabs (and presentational group wrappers) inside the tablist; the headings label their groups. */}
+          <div role="tablist" aria-orientation="vertical" aria-label={tr.settings.nav} onKeyDown={onKey} className="settings-nav-tabs">
+            {groups.map((g) => (
+              <div key={g.label} className="settings-nav-group" role="presentation">
+                <div className="settings-nav-heading" role="presentation" aria-hidden>
+                  {g.label}
+                </div>
+                {g.items.map((item) => (
+                  <button
+                    key={item.tab}
+                    id={`${id}-${item.tab}`}
+                    type="button"
+                    role="tab"
+                    aria-selected={tab === item.tab}
+                    aria-controls={`${id}-panel`}
+                    tabIndex={tab === item.tab ? 0 : -1}
+                    className={`settings-nav-item${tab === item.tab ? ' active' : ''}`}
+                    onClick={() => openSettings(item.tab)}
+                  >
+                    <span className="settings-nav-icon" aria-hidden>
+                      {item.icon}
+                    </span>
+                    {tr.settings.tabs[item.tab]}
+                  </button>
+                ))}
+              </div>
+            ))}
+          </div>
         </div>
         <div className="settings-content" role="tabpanel" id={`${id}-panel`} aria-labelledby={`${id}-${tab}`} tabIndex={-1}>
+          {tab === 'workspace' && <WorkspaceGeneral />}
           {tab === 'account' && <Account user={user} />}
           {tab === 'preferences' && <Preferences user={user} />}
           {tab === 'connections' && <Tokens />}

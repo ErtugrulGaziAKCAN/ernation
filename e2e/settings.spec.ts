@@ -63,7 +63,8 @@ test('Ayarlar opens from the sidebar as a window with a list on the left; arrows
   const win = settings(owner);
   await expect(win).toBeVisible();
   const nav = win.getByRole('tablist', { name: 'Ayarlar bölümleri' });
-  await expect(nav.getByRole('tab')).toHaveText(['Hesabım', 'Tercihler', 'Bağlantılar', 'Kişiler', "Teamspace'ler"]);
+  // The owner also gets Çalışma alanı > Genel (workspace name and icon).
+  await expect(nav.getByRole('tab')).toHaveText(['Hesabım', 'Tercihler', 'Bağlantılar', 'Genel', 'Kişiler', "Teamspace'ler"]);
   await expect(nav.getByRole('tab', { name: 'Hesabım' })).toHaveAttribute('aria-selected', 'true');
   await expect(win.getByTestId('settings-account')).toBeVisible();
   await nav.getByRole('tab', { name: 'Hesabım' }).focus();
@@ -247,6 +248,50 @@ test('disabling the newbie ends their session: their open client goes to the sig
   await row.getByRole('button', { name: 'Yeni Üye Kişi için seçenekler' }).click();
   await owner.getByRole('menuitem', { name: 'Yeniden etkinleştir' }).click();
   await expect(row).not.toContainText('Devre dışı');
+  await owner.keyboard.press('Escape');
+});
+
+test('Çalışma alanı > Genel: the owner names the workspace and gives it an icon; the sidebar and the workspace menu show them', async () => {
+  await openSettings(owner, 'Genel');
+  const win = settings(owner);
+  await win.getByLabel('Ad', { exact: true }).fill('Ekip Alanı');
+  await win.getByLabel('Simge', { exact: true }).fill('🚀');
+  await win.getByRole('button', { name: 'Kaydet' }).click();
+  await expect(owner.getByText('Çalışma alanı kaydedildi.')).toBeVisible();
+  await owner.keyboard.press('Escape');
+  await expect(sidebar(owner).getByTestId('workspace-name')).toHaveText('Ekip Alanı');
+  await expect(sidebar(owner).locator('.workspace-avatar')).toHaveText('🚀');
+  await sidebar(owner).getByRole('button', { name: 'Çalışma alanı menüsü' }).click();
+  await expect(owner.getByRole('menu', { name: 'Çalışma alanı menüsü' }).locator('.menu-account-name')).toHaveText('Ekip Alanı');
+  await owner.keyboard.press('Escape');
+});
+
+test('the owner stepping down from owner confirms first: Vazgeç keeps the role, confirming applies it', async () => {
+  await openSettings(owner, 'Kişiler');
+  // A second owner first (no confirmation: it is not the caller's own role).
+  await person(owner, 'uye2@ernation.test').getByRole('button', { name: 'İkinci Üye rolü' }).click();
+  await owner.getByRole('menu', { name: 'İkinci Üye rolü' }).getByRole('menuitemradio', { name: /^Çalışma alanı sahibi/ }).click();
+  await expect(person(owner, 'uye2@ernation.test')).toContainText('Çalışma alanı sahibi');
+
+  const mine = person(owner, OWNER.email);
+  const pick = async () => {
+    await mine.getByRole('button', { name: 'Sahip Kişi rolü' }).click();
+    await owner.getByRole('menu', { name: 'Sahip Kişi rolü' }).getByRole('menuitemradio', { name: /^Üye(?!lik)/ }).click();
+  };
+  await pick();
+  const confirm = owner.getByRole('dialog', { name: 'Sahiplikten ayrılmak istiyor musunuz?' });
+  await expect(confirm).toContainText('çalışma alanı sahibi yetkilerinizi kaybedeceksiniz');
+  await confirm.getByRole('button', { name: 'Vazgeç' }).click();
+  await expect(confirm).toBeHidden();
+  expect((await apiIn<{ user: { role: string } }>(owner, 'GET', '/auth/me')).user.role).toBe('owner');
+  await expect(mine).toContainText('Çalışma alanı sahibi');
+
+  await pick();
+  await confirm.getByRole('button', { name: 'Sahiplikten ayrıl' }).click();
+  await expect(owner.getByText('Sahip Kişi artık Üye.')).toBeVisible();
+  expect((await apiIn<{ user: { role: string } }>(owner, 'GET', '/auth/me')).user.role).toBe('member');
+  // The window follows the new role: no workspace Genel section for a member.
+  await expect(settings(owner).getByRole('tab', { name: 'Genel' })).toHaveCount(0, { timeout: 15_000 });
   await owner.keyboard.press('Escape');
 });
 

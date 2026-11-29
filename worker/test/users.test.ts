@@ -77,7 +77,7 @@ describe('GET /api/users', () => {
 // profile and preferences), pending invites (GET/DELETE /api/invites),
 // POST /auth/logout-all and POST /auth/password.
 
-type Me = { id: string; email: string; name: string; role: string; avatar: string | null; prefs: Record<string, unknown>; has_password: boolean };
+type Me = { id: string; email: string; name: string; role: string; avatar: string | null; prefs: Record<string, unknown>; has_password: boolean; has_google: boolean };
 
 const keyOf = (seed: string) => b64url(new TextEncoder().encode(seed.padEnd(32, '.').slice(0, 32)));
 const freshSalt = () => b64url(crypto.getRandomValues(new Uint8Array(16)));
@@ -395,5 +395,125 @@ describe('GET /api/users/manage', () => {
     expect(rows.find((u) => u.id === alice.id)?.pages).toEqual([]);
     expect((await send('GET', '/api/users/manage', alice)).status).toBe(403);
     expect((await send('GET', '/api/users/manage', guest)).status).toBe(403);
+  });
+});
+
+// Fix round 1 (R20 and review findings).
+
+describe('fix round 1: races, avatar, prefs size, password hardening', () => {
+  it('two owners stepping down at once: one 200, one 409, one active owner left', async () => {
+    const a = await newUser(owner, 'race-a@users.test', 'member');
+    const b = await newUser(owner, 'race-b@users.test', 'member');
+    expect((await patch(owner, a.id, { role: 'owner' })).status).toBe(200);
+    expect((await patch(owner, b.id, { role: 'owner' })).status).toBe(200);
+    // The workspace owner leaves the owners, so a and b are the only two.
+    expect((await patch(owner, owner.id, { role: 'member' })).status).toBe(200);
+    const statuses = (await Promise.all([patch(a, a.id, { role: 'member' }), patch(b, b.id, { role: 'member' })])).map((r) => r.status).sort();
+    expect(statuses).toEqual([200, 409]);
+    const owners = await env.DB.prepare("SELECT COUNT(*) AS n FROM users WHERE role = 'owner' AND disabled_at IS NULL").first<{ n: number }>();
+    expect(owners?.n).toBe(1);
+    // Put the workspace owner back for the tests below.
+    const left = (await env.DB.prepare("SELECT id FROM users WHERE role = 'owner' AND disabled_at IS NULL").first<{ id: string }>())!.id;
+    const by = left === a.id ? a : b;
+    expect((await patch(by, owner.id, { role: 'owner' })).status).toBe(200);
+  });
+
+  it('an avatar is exactly one emoji (one grapheme)', async () => {
+    for (const ok of ['👨‍👩‍👧', '🇹🇷', '👍🏽', '❤️']) expect((await patch(carol, carol.id, { avatar: ok })).status, ok).toBe(200);
+    for (const bad of ['🦊🦊', '🇹🇷🇹🇷', '1', '#']) expect((await patch(carol, carol.id, { avatar: bad })).status, bad).toBe(400);
+  });
+
+  it('stored preferences that would grow past 1 KB are refused with 413', async () => {
+    await env.DB.prepare('UPDATE users SET prefs = ? WHERE id = ?').bind(JSON.stringify({ legacy: 'x'.repeat(1000) }), carol.id).run();
+    expect((await patch(carol, carol.id, { prefs: { theme: 'dark', time_zone: 'America/Argentina/Buenos_Aires' } })).status).toBe(413);
+    await env.DB.prepare("UPDATE users SET prefs = '{}' WHERE id = ?").bind(carol.id).run();
+  });
+});
+
+describe('password hardening and removal', () => {
+  let hal: Who;
+  const email = 'hal@users.test';
+
+  beforeAll(async () => {
+    hal = await joinKnown(await inviteUrlFor(owner, email, 'member'), 'Hal', keyOf('ilk'));
+  });
+
+  it('a "new" salt equal to the stored one is refused (400)', async () => {
+    const stored = ((await (await send('GET', `/auth/salt?email=${email}`)).json()) as { salt: string }).salt;
+    expect((await send('POST', '/auth/password', hal, { current_key: keyOf('ilk'), key: keyOf('ikinci'), salt: stored })).status).toBe(400);
+  });
+
+  it('wrong current keys on a password change hit the sign-in lockout (429 + Retry-After)', async () => {
+    const salt = freshSalt();
+    for (let i = 0; i < 5; i++) {
+      expect((await send('POST', '/auth/password', hal, { current_key: keyOf(`yanlis${i}`), key: keyOf('ikinci'), salt })).status).toBe(403);
+    }
+    const locked = await send('POST', '/auth/password', hal, { current_key: keyOf('yanlis9'), key: keyOf('ikinci'), salt });
+    expect(locked.status).toBe(429);
+    expect(Number(locked.headers.get('retry-after'))).toBeGreaterThan(0);
+    await env.DB.prepare('DELETE FROM login_attempts WHERE email = ?').bind(email).run();
+  });
+
+  it('removing the password is refused without a linked Google account (409)', async () => {
+    expect((await me(hal)).has_google).toBe(false);
+    const res = await send('POST', '/auth/password/remove', hal, { current_key: keyOf('ilk') });
+    expect(res.status).toBe(409);
+    expect((await me(hal)).has_password).toBe(true);
+  });
+
+  it('with Google linked, the current key removes the password and ends the other sessions; a token cannot', async () => {
+    await env.DB.prepare('UPDATE users SET google_sub = ? WHERE id = ?').bind('google-sub-hal', hal.id).run();
+    const other = await loginCookie(email, keyOf('ilk'));
+    const token = await mintToken(hal);
+    expect((await send('POST', '/auth/password/remove', null, { current_key: keyOf('ilk') }, bearer(token))).status).toBe(403);
+    expect((await send('POST', '/auth/password/remove', hal, {})).status).toBe(400);
+    expect((await send('POST', '/auth/password/remove', hal, { current_key: keyOf('yanlis') })).status).toBe(403);
+    const ok = await send('POST', '/auth/password/remove', hal, { current_key: keyOf('ilk') });
+    expect(ok.status).toBe(200);
+    expect(await me(hal)).toMatchObject({ has_password: false, has_google: true });
+    expect((await send('GET', '/auth/me', other as Who)).status).toBe(401);
+    expect((await send('POST', '/auth/login', null, { email, key: keyOf('ilk') })).status).toBe(401);
+    const row = await env.DB.prepare('SELECT pw_salt, pw_hash FROM users WHERE id = ?').bind(hal.id).first();
+    expect(row).toEqual({ pw_salt: null, pw_hash: null });
+    // Nothing left to remove.
+    expect((await send('POST', '/auth/password/remove', hal, { current_key: keyOf('ilk') })).status).toBe(409);
+  });
+});
+
+describe('PATCH /api/workspace', () => {
+  type Tree = { workspace: { name: string | null; icon: string | null } };
+  const tree = async (who: Who) => (await (await send('GET', '/api/tree', who)).json()) as Tree;
+
+  it('the owner sets the workspace name and icon; /api/tree returns them to everyone, guests too', async () => {
+    expect((await tree(alice)).workspace).toEqual({ name: null, icon: null });
+    const res = await send('PATCH', '/api/workspace', owner, { name: '  Ekip Alanı  ', icon: '🚀' });
+    expect(res.status).toBe(200);
+    expect(await res.json()).toEqual({ workspace: { name: 'Ekip Alanı', icon: '🚀' } });
+    for (const who of [owner, alice, guest]) expect((await tree(who)).workspace).toEqual({ name: 'Ekip Alanı', icon: '🚀' });
+    expect((await send('PATCH', '/api/workspace', owner, { icon: null })).status).toBe(200);
+    expect((await tree(alice)).workspace).toEqual({ name: 'Ekip Alanı', icon: null });
+  });
+
+  it('only the owner, with a session; names and icons are validated like a teamspace', async () => {
+    for (const who of [alice, guest]) expect((await send('PATCH', '/api/workspace', who, { name: 'X' })).status).toBe(403);
+    const admin = await newUser(owner, 'ws-admin@users.test', 'membership_admin');
+    expect((await send('PATCH', '/api/workspace', admin, { name: 'X' })).status).toBe(403);
+    const token = await mintToken(owner);
+    expect((await send('PATCH', '/api/workspace', null, { name: 'X' }, bearer(token))).status).toBe(403);
+    for (const bad of [{}, { name: '   ' }, { name: 'x'.repeat(101) }, { icon: 'x'.repeat(101) }, { name: 5 }, { color: 'red' }]) {
+      expect((await send('PATCH', '/api/workspace', owner, bad)).status, JSON.stringify(bad)).toBe(400);
+    }
+    expect((await tree(alice)).workspace.name).toBe('Ekip Alanı');
+  });
+});
+
+describe('revoking a guest invite of a trashed page', () => {
+  it('a member with full access loses the right once the page is in the trash (404); the owner still revokes', async () => {
+    const page = await insertPage({ title: 'Çöpe atılacak davet', createdBy: alice.id, teamspace: ts });
+    expect((await put(alice, page, 'copte@users.test', 'view')).status).toBe(200);
+    const id = ((await share(alice, page)).body.pending as { id: string }[])[0]!.id;
+    expect((await send('DELETE', `/api/pages/${page}`, alice)).status).toBe(200);
+    expect((await send('DELETE', `/api/invites/${id}`, alice)).status).toBe(404);
+    expect((await send('DELETE', `/api/invites/${id}`, owner)).status).toBe(200);
   });
 });

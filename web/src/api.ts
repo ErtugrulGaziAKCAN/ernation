@@ -6,7 +6,7 @@ import { tr } from './i18n/tr';
 export type Role = 'owner' | 'membership_admin' | 'member' | 'guest';
 export type Prefs = { theme?: 'light' | 'dark' | 'system'; week_start?: 'monday' | 'sunday'; time_zone?: string };
 /** The signed-in user; avatar, prefs and has_password come from GET /auth/me (sign-in answers leave them out). */
-export type User = { id: string; email: string; name: string; role: Role; avatar?: string | null; prefs?: Prefs; has_password?: boolean };
+export type User = { id: string; email: string; name: string; role: Role; avatar?: string | null; prefs?: Prefs; has_password?: boolean; has_google?: boolean };
 export type Level = 'none' | 'view' | 'comment' | 'edit_content' | 'edit' | 'full';
 
 export type Teamspace = { id: string; name: string; icon: string | null; access: 'open' | 'closed' | 'private'; role: string | null };
@@ -23,7 +23,10 @@ export type TreePage = {
   level: Level;
 };
 /** GET /api/tree, with the change log's epoch and seq it was read at (R15). */
-export type Tree = { teamspaces: Teamspace[]; pages: TreePage[]; favorites: string[]; shared: string[]; epoch: string; seq: number; role?: Role };
+export type Workspace = { name: string | null; icon: string | null };
+export type Tree = {
+  teamspaces: Teamspace[]; pages: TreePage[]; favorites: string[]; shared: string[]; epoch: string; seq: number; role?: Role; workspace?: Workspace;
+};
 export type PageFull = TreePage & { cover: string | null; locked: boolean };
 export type TrashPage = Omit<TreePage, 'position' | 'level'> & { trashed_at: number };
 export type Changes = { epoch: string; seq: number; more: boolean; changes: { seq: number; page_id: string; kind: string }[] };
@@ -141,6 +144,8 @@ export const api = {
   resetLink: (email: string) => request<{ url: string }>('POST', '/auth/reset', { email }).then((r) => r.url),
   revokeInvite: (id: string) => request<{ ok: true }>('DELETE', `/api/invites/${id}`),
   logoutAll: () => request<{ ok: true }>('POST', '/auth/logout-all', {}),
+  removePassword: (currentKey: string) => request<{ ok: true }>('POST', '/auth/password/remove', { current_key: currentKey }),
+  patchWorkspace: (fields: Partial<Workspace>) => request<{ workspace: Workspace }>('PATCH', '/api/workspace', fields).then((r) => r.workspace),
   changePassword: (body: { current_key?: string; key: string; salt: string }) => request<{ ok: true }>('POST', '/auth/password', body),
   tokens: () => request<AccessToken[]>('GET', '/api/tokens'),
   createToken: (label: string) => request<{ token: string; id: string }>('POST', '/api/tokens', { label }),

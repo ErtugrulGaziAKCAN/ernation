@@ -4,20 +4,30 @@ import { tr } from '../i18n/tr';
 import { navigate } from '../router';
 import { openSettings } from '../settings/settings-ui';
 import { MenuDivider, MenuItem, Popover, type Anchor } from '../ui/Popover';
-import { resetTree } from './tree-store';
+import { workspaceLabel } from '../settings/settings-model';
+import { resetTree, useTree } from './tree-store';
 
 // The workspace name menu: who is signed in, Ayarlar (the theme moved to
 // Ayarlar > Tercihler with Task 13) and sign out.
 
+/** The workspace's icon (R20), else the first letter of its name. */
+export function WorkspaceBadge({ large }: { large?: boolean }) {
+  const ws = useTree().tree?.workspace;
+  return (
+    <span className={`workspace-avatar${large ? ' large' : ''}${ws?.icon ? ' icon' : ''}`} aria-hidden>
+      {ws?.icon ?? [...workspaceLabel(ws?.name)][0]}
+    </span>
+  );
+}
+
 export function WorkspaceMenu({ anchor, user, onClose }: { anchor: Anchor; user: User; onClose: () => void }) {
+  const ws = useTree().tree?.workspace;
   return (
     <Popover anchor={anchor} onClose={onClose} role="menu" label={tr.sidebar.workspaceMenu} width={280}>
       <div className="menu-account">
-        <span className="workspace-avatar large" aria-hidden>
-          {[...tr.appName][0]}
-        </span>
+        <WorkspaceBadge large />
         <span className="menu-account-text">
-          <span className="menu-account-name">{tr.appName}</span>
+          <span className="menu-account-name">{workspaceLabel(ws?.name)}</span>
           <span className="menu-account-email">{user.email}</span>
         </span>
       </div>

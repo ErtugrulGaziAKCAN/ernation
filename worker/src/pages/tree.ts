@@ -51,7 +51,8 @@ export const pageJson = (p: string, rank: string, uid: string) =>
  * /api/changes?since=seq without walking the log and misses nothing written
  * after this snapshot. `role` is the caller's workspace role as this request
  * read it, so an open client notices a role change (Task 13) with the tree
- * refetch that the change's `acl` row triggers. One D1 call.
+ * refetch that the change's `acl` row triggers. `workspace` is the workspace
+ * name and icon (meta; null when not set). One D1 call.
  */
 export async function treeBody(db: D1Database, userId: string, role: string): Promise<string> {
   const row = await db.prepare(
@@ -77,10 +78,11 @@ export async function treeBody(db: D1Database, userId: string, role: string): Pr
                   OR (v.parent_kind = 'private' AND v.parent_id = ?1)
                   OR (v.parent_kind IN ('page', 'database') AND v.parent_id IN (SELECT id FROM vis)))) AS shared,
        (SELECT value FROM meta WHERE key = 'epoch') AS epoch,
-       (SELECT CAST(value AS INTEGER) FROM meta WHERE key = 'seq') AS seq`,
-  ).bind(userId).first<{ teamspaces: string; pages: string; favorites: string; shared: string; epoch: string; seq: number }>();
+       (SELECT CAST(value AS INTEGER) FROM meta WHERE key = 'seq') AS seq,
+       json_object('name', (SELECT value FROM meta WHERE key = 'workspace_name'), 'icon', (SELECT value FROM meta WHERE key = 'workspace_icon')) AS workspace`,
+  ).bind(userId).first<{ teamspaces: string; pages: string; favorites: string; shared: string; epoch: string; seq: number; workspace: string }>();
   const r = row!;
-  return `{"teamspaces":${r.teamspaces},"pages":${r.pages},"favorites":${r.favorites},"shared":${r.shared},"epoch":${JSON.stringify(r.epoch)},"seq":${r.seq},"role":${JSON.stringify(role)}}`;
+  return `{"teamspaces":${r.teamspaces},"pages":${r.pages},"favorites":${r.favorites},"shared":${r.shared},"epoch":${JSON.stringify(r.epoch)},"seq":${r.seq},"role":${JSON.stringify(role)},"workspace":${r.workspace}}`;
 }
 
 /**

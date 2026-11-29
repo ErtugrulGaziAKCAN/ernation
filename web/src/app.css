@@ -227,6 +227,13 @@ body.resizing {
   font-size: 18px;
   border-radius: var(--radius-control);
 }
+.workspace-avatar.icon {
+  background: transparent;
+  font-size: 16px;
+}
+.workspace-avatar.large.icon {
+  font-size: 26px;
+}
 .workspace-name {
   overflow: hidden;
   white-space: nowrap;

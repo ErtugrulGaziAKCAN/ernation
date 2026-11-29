@@ -110,6 +110,7 @@ export const tr = {
       account: 'Hesabım',
       preferences: 'Tercihler',
       connections: 'Bağlantılar',
+      workspace: 'Genel',
       people: 'Kişiler',
       teamspaces: "Teamspace'ler",
     },
@@ -218,6 +219,25 @@ export const tr = {
     inviteRevoked: 'Davet iptal edildi.',
     revokeInviteOf: (email: string) => `Daveti iptal et: ${email}`,
     readOnlyPeople: 'Rolleri yalnız çalışma alanı sahibi ve üyelik yöneticileri değiştirebilir.',
+    actions: 'İşlemler',
+    copyFailed: 'Panoya kopyalanamadı; metni seçip kendiniz kopyalayın.',
+    // Self-demotion
+    demoteTitle: 'Sahiplikten ayrılmak istiyor musunuz?',
+    demoteText: (role: string) =>
+      `Rolünüz “${role}” olacak ve çalışma alanı sahibi yetkilerinizi kaybedeceksiniz: rolleri, üyeleri ve çalışma alanı ayarlarını artık yönetemezsiniz. Bunu yalnız başka bir sahip geri alabilir.`,
+    demoteConfirm: 'Sahiplikten ayrıl',
+    // Şifre kaldırma
+    removePassword: 'Şifreyi kaldır',
+    removePasswordHint: 'Şifreyi kaldırırsanız yalnız Google ile giriş yapabilirsiniz.',
+    removePasswordConfirm: 'Şifre kaldırılsın mı?',
+    removePasswordText: 'Bundan sonra yalnız bağlı Google hesabınızla giriş yapabilirsiniz. Diğer cihazlardaki oturumlar kapanır. Onaylamak için mevcut şifrenizi yazın.',
+    passwordRemoved: 'Şifreniz kaldırıldı. Artık Google ile giriş yapıyorsunuz.',
+    // Çalışma alanı > Genel
+    workspaceGeneral: 'Çalışma alanı',
+    workspaceName: 'Ad',
+    workspaceIcon: 'Simge',
+    workspaceHint: 'Çalışma alanının adı ve simgesi kenar çubuğunda ve çalışma alanı menüsünde görünür.',
+    workspaceSaved: 'Çalışma alanı kaydedildi.',
     // Teamspace'ler
     teamspacesHint: 'Görebildiğiniz teamspace’ler. Ayarlarını açmak için bir teamspace seçin.',
     newTeamspace: 'Yeni teamspace',

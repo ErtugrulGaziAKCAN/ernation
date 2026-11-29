@@ -3,7 +3,7 @@ import { useSyncExternalStore } from 'react';
 // Which settings section is open (null: the window is closed). Opened from
 // the sidebar's Ayarlar row and the workspace menu; Shell renders it.
 
-export type SettingsTab = 'account' | 'preferences' | 'connections' | 'people' | 'teamspaces';
+export type SettingsTab = 'account' | 'preferences' | 'connections' | 'workspace' | 'people' | 'teamspaces';
 
 let open: SettingsTab | null = null;
 const listeners = new Set<() => void>();

@@ -3,6 +3,7 @@ import { useCallback, useEffect, useId, useMemo, useState, type FormEvent, type 
 import { api, type ManagedPerson, type PendingInvite, type Role, type User } from '../api';
 import { tr } from '../i18n/tr';
 import { navigate, pagePath } from '../router';
+import { reloadMe } from '../me';
 import { refreshTree } from '../shell/tree-store';
 import { Avatar } from '../ui/Avatar';
 import { Modal } from '../ui/Modal';
@@ -52,10 +53,17 @@ export function Members({ me }: { me: User }) {
   }, [load]);
 
   /** Run a change, toast the result or the server's Turkish error, reload the lists (and the sidebar). */
-  const change = async (run: () => Promise<unknown>, done?: string) => {
+  const change = async (run: () => Promise<unknown>, done?: string, ownRole = false) => {
     try {
       await run();
       if (done) toast(done);
+      // The caller's own role changed: refetch who they are first; the lists reload
+      // with the new role (an owner who stepped down no longer reads the admin lists).
+      if (ownRole) {
+        reloadMe();
+        await refreshTree();
+        return;
+      }
     } catch (e) {
       toast((e as Error).message || tr.unexpected);
     }
@@ -139,10 +147,13 @@ export function Members({ me }: { me: User }) {
   );
 }
 
-type Change = (run: () => Promise<unknown>, done?: string) => Promise<void>;
+type Change = (run: () => Promise<unknown>, done?: string, ownRole?: boolean) => Promise<void>;
 
 function PeopleTable(props: { rows: ManagedPerson[]; me: User; empty: string; change: Change; guests?: boolean; onResetLink: (p: ManagedPerson, url: string) => void }) {
   const { rows, me, empty, change, guests, onResetLink } = props;
+  // The owner giving up their own ownership confirms first.
+  const [demote, setDemote] = useState<Role | null>(null);
+  const setRole = (p: ManagedPerson, r: Role) => change(() => api.patchUser(p.id, { role: r }), tr.settings.roleChanged(p.name, tr.settings.roles[r]), p.id === me.id);
   if (!rows.length) return <p className="settings-empty">{empty}</p>;
   return (
     <div className="settings-table" role="table" aria-label={guests ? tr.settings.peopleTabs.guests : tr.settings.peopleTabs.members}>
@@ -150,7 +161,9 @@ function PeopleTable(props: { rows: ManagedPerson[]; me: User; empty: string; ch
         <span role="columnheader">{tr.settings.user}</span>
         <span role="columnheader">{guests ? tr.settings.access : tr.settings.role}</span>
         {guests && <span role="columnheader">{tr.settings.role}</span>}
-        <span role="columnheader" aria-label={tr.settings.actionsOf('')} />
+        <span role="columnheader">
+          <span className="sr-only">{tr.settings.actions}</span>
+        </span>
       </div>
       {rows.map((p) => {
         const self = p.id === me.id;
@@ -192,7 +205,12 @@ function PeopleTable(props: { rows: ManagedPerson[]; me: User; empty: string; ch
             )}
             <span role="cell">
               {choices.length && !p.disabled ? (
-                <RolePicker name={p.name} value={p.role} choices={choices} onChange={(r) => void change(() => api.patchUser(p.id, { role: r }), tr.settings.roleChanged(p.name, tr.settings.roles[r]))} />
+                <RolePicker
+                  name={p.name}
+                  value={p.role}
+                  choices={choices}
+                  onChange={(r) => (self && p.role === 'owner' && r !== 'owner' ? setDemote(r) : void setRole(p, r))}
+                />
               ) : (
                 <span className="settings-list-detail">{tr.settings.roles[p.role]}</span>
               )}
@@ -203,6 +221,29 @@ function PeopleTable(props: { rows: ManagedPerson[]; me: User; empty: string; ch
           </div>
         );
       })}
+      {demote && (
+        <Modal label={tr.settings.demoteTitle} onClose={() => setDemote(null)} className="narrow">
+          <div className="modal-body settings-form">
+            <p className="settings-row-hint">{tr.settings.demoteText(tr.settings.roles[demote])}</p>
+            <div className="settings-form-actions">
+              <button type="button" className="secondary-button small" onClick={() => setDemote(null)}>
+                {tr.settings.cancel}
+              </button>
+              <button
+                type="button"
+                className="primary-button small danger-fill"
+                onClick={() => {
+                  const r = demote;
+                  setDemote(null);
+                  void setRole(rows.find((x) => x.id === me.id)!, r);
+                }}
+              >
+                {tr.settings.demoteConfirm}
+              </button>
+            </div>
+          </div>
+        </Modal>
+      )}
     </div>
   );
 }

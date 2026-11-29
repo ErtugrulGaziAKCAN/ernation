@@ -1,4 +1,4 @@
-import { useId, useMemo } from 'react';
+import { useId, useMemo, useRef } from 'react';
 import { api, type Prefs, type User } from '../api';
 import { tr } from '../i18n/tr';
 import { updateMe } from '../me';
@@ -21,19 +21,30 @@ export function Preferences({ user }: { user: User }) {
   const weekMonday = (prefs.week_start ?? 'monday') === 'monday';
   const auto = !prefs.time_zone;
 
-  const save = async (patch: { [K in keyof Prefs]: Prefs[K] | null }) => {
-    const before = user.prefs ?? {};
-    const next: Prefs = { ...before };
-    for (const [k, v] of Object.entries(patch) as [keyof Prefs, string | null][]) {
-      if (v === null) delete next[k];
+  // The latest prefs (App's state), so a late failure rolls back onto what is current now, not a stale snapshot.
+  const latest = useRef(prefs);
+  latest.current = prefs;
+  const apply = (base: Prefs, patch: Partial<Record<keyof Prefs, string | null>>): Prefs => {
+    const next: Prefs = { ...base };
+    for (const [k, v] of Object.entries(patch) as [keyof Prefs, string | null | undefined][]) {
+      if (v === null || v === undefined) delete next[k];
       else (next as Record<string, string>)[k] = v;
     }
-    updateMe({ prefs: next });
+    return next;
+  };
+
+  const save = async (patch: { [K in keyof Prefs]: Prefs[K] | null }) => {
+    const before = latest.current;
+    // What to put back for exactly these keys if the server refuses.
+    const undo = Object.fromEntries(Object.keys(patch).map((k) => [k, before[k as keyof Prefs] ?? null])) as Partial<Record<keyof Prefs, string | null>>;
+    const themeBefore = theme;
+    updateMe({ prefs: apply(before, patch) });
     try {
       await api.patchUser(user.id, { prefs: patch });
       toast(tr.settings.saved);
     } catch (e) {
-      updateMe({ prefs: before });
+      updateMe({ prefs: apply(latest.current, undo) });
+      if ('theme' in patch) setTheme(themeBefore);
       toast((e as Error).message);
     }
   };

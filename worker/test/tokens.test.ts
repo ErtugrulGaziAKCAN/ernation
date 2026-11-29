@@ -60,7 +60,7 @@ describe('access tokens', () => {
 
     const me = await send('GET', '/auth/me', bearer(token));
     expect(me.status).toBe(200);
-    expect(await me.json()).toEqual({ user: { id: expect.stringMatching(UUID), email: 'owner@tokens.test', name: 'Kişi owner@tokens.test', role: 'owner', avatar: null, prefs: {}, has_password: true } });
+    expect(await me.json()).toEqual({ user: { id: expect.stringMatching(UUID), email: 'owner@tokens.test', name: 'Kişi owner@tokens.test', role: 'owner', avatar: null, prefs: {}, has_password: true, has_google: false } });
     expect(me.headers.get('set-cookie')).toBeNull();
   });
 

@@ -99,7 +99,7 @@ describe('auth', () => {
     const me = await get('/auth/me', cookieOf(res));
     expect(me.status).toBe(200);
     // /auth/me adds what the settings window shows (Task 13).
-    expect(await me.json()).toEqual({ user: { ...user, avatar: null, prefs: {}, has_password: true } });
+    expect(await me.json()).toEqual({ user: { ...user, avatar: null, prefs: {}, has_password: true, has_google: false } });
 
     const row = await env.DB.prepare('SELECT pw_salt, pw_hash FROM users WHERE id = ?').bind(user.id).first<{ pw_salt: string; pw_hash: string }>();
     expect(row?.pw_salt).toBe(salt);

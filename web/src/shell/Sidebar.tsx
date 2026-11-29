@@ -15,7 +15,9 @@ import { SidebarSection } from './SidebarSection';
 import { TeamspaceTree } from './TeamspaceTree';
 import { TrashPanel } from './TrashPanel';
 import { childrenOf, privateKey, type Model } from './tree-model';
-import { WorkspaceMenu } from './WorkspaceMenu';
+import { useTree } from './tree-store';
+import { WorkspaceBadge, WorkspaceMenu } from './WorkspaceMenu';
+import { workspaceLabel } from '../settings/settings-model';
 
 // The Notion-style sidebar, in Notion's order: workspace menu, Ara, Ana sayfa,
 // Gelen Kutusu; sections Son açılanlar, Favoriler, Teamspace'ler (with "Teamspace'lere göz at"
@@ -33,6 +35,7 @@ export function Sidebar(props: { user: User; model: Model; activePageId: string 
   const privateHint = useDropHint('private');
   const isGuest = user.role === 'guest';
   const recents = visibleRecents(useRecents(user.id), (id) => model.byId.has(id));
+  const workspace = useTree().tree?.workspace;
 
   const privateDragOver = (e: DragEvent<HTMLDivElement>) => {
     if (!acceptsDrag(e) || isGuest) return;
@@ -64,10 +67,10 @@ export function Sidebar(props: { user: User; model: Model; activePageId: string 
             aria-label={tr.sidebar.workspaceMenu}
             onClick={(e) => togglePanel('workspace', e.currentTarget)}
           >
-            <span className="workspace-avatar" aria-hidden>
-              {[...tr.appName][0]}
+            <WorkspaceBadge />
+            <span className="workspace-name" data-testid="workspace-name">
+              {workspaceLabel(workspace?.name)}
             </span>
-            <span className="workspace-name">{tr.appName}</span>
             <ChevronDown size={14} className="workspace-caret" />
           </button>
           {!floating && (

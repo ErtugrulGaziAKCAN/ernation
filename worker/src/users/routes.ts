@@ -76,17 +76,18 @@ const PERSON_NOT_FOUND = 'Kişi bulunamadı.';
 const LAST_OWNER = 'Çalışma alanının son sahibi rolünü bırakamaz.';
 const ADMIN_LIMIT = 'Üyelik yöneticisi yalnız üye ile misafir arasında rol değiştirebilir ve sahip olmayanları devre dışı bırakabilir.';
 
-/** An emoji avatar (one short emoji sequence), null for initials, or a 400. */
+/** An emoji avatar (exactly one emoji grapheme), null for initials, or a 400. */
 function parseAvatar(v: unknown): string | null {
   if (v === null) return null;
   if (typeof v !== 'string') fail(400, 'Geçersiz profil simgesi.');
   const a = v.trim();
+  const graphemes = [...new Intl.Segmenter('en', { granularity: 'grapheme' }).segment(a)];
   const ok =
-    a.length > 0 &&
+    graphemes.length === 1 &&
     Array.from(a).length <= MAX_AVATAR &&
-    /^[\p{Extended_Pictographic}\p{Emoji_Component}‍️⃣]+$/u.test(a) &&
+    /^[\p{Extended_Pictographic}\p{Emoji_Component}\u200D\uFE0F\u20E3]+$/u.test(a) &&
     /[\p{Extended_Pictographic}\p{Regional_Indicator}]/u.test(a);
-  if (!ok) fail(400, 'Profil simgesi bir emoji olmalı.');
+  if (!ok) fail(400, 'Profil simgesi tek bir emoji olmalı.');
   return a;
 }
 
@@ -158,18 +159,23 @@ users.patch('/:id', async (c) => {
     if (activeOwner && target.owners <= 1 && ((role !== null && role !== 'owner') || disabled === true)) fail(409, LAST_OWNER);
   }
 
-  // Every guarded write keeps one active owner even when two requests race.
+  // Every guarded write keeps one active owner even when two requests race,
+  // and runs only while the caller still holds the role this request read (?3).
   const keepsOwner = `(role <> 'owner' OR disabled_at IS NOT NULL OR (SELECT COUNT(*) FROM users WHERE role = 'owner' AND disabled_at IS NULL AND id <> ?1) > 0)`;
-  const adminGuard = me.role === 'membership_admin' ? `AND role <> 'owner'` : '';
+  const callerStill = `EXISTS (SELECT 1 FROM users cu WHERE cu.id = ?3 AND cu.role = ?4 AND cu.disabled_at IS NULL)`;
+  const adminGuard = `${me.role === 'membership_admin' ? `AND role <> 'owner'` : ''} AND ${callerStill}`;
   if (target && role !== null && role !== target.role) {
     const plainOnly = me.role === 'membership_admin' ? `AND role IN ('member', 'guest')` : '';
-    stmts.push(db.prepare(`UPDATE users SET role = ?2 WHERE id = ?1 AND role <> ?2 ${plainOnly} AND (?2 = 'owner' OR ${keepsOwner})`).bind(id, role));
+    stmts.push(
+      db.prepare(`UPDATE users SET role = ?2 WHERE id = ?1 AND role <> ?2 ${plainOnly} AND (?2 = 'owner' OR ${keepsOwner}) AND ${callerStill}`)
+        .bind(id, role, me.id, me.role),
+    );
     // A guest who becomes a member joins the default teamspaces (a former member keeps their old memberships).
     if (target.role === 'guest') stmts.push(...addToDefaultTeamspaces(db, id));
   }
   if (target && disabled === true && target.disabled_at === null) {
     stmts.push(
-      db.prepare(`UPDATE users SET disabled_at = ?2 WHERE id = ?1 AND disabled_at IS NULL ${adminGuard} AND ${keepsOwner}`).bind(id, now),
+      db.prepare(`UPDATE users SET disabled_at = ?2 WHERE id = ?1 AND disabled_at IS NULL ${adminGuard} AND ${keepsOwner}`).bind(id, now, me.id, me.role),
       // Their sessions and access tokens end in the same transaction.
       db.prepare('DELETE FROM sessions WHERE user_id = ?1 AND (SELECT disabled_at FROM users WHERE id = ?1) IS NOT NULL').bind(id),
       db.prepare('UPDATE api_tokens SET revoked_at = ?2 WHERE user_id = ?1 AND revoked_at IS NULL AND (SELECT disabled_at FROM users WHERE id = ?1) IS NOT NULL')
@@ -177,7 +183,7 @@ users.patch('/:id', async (c) => {
     );
   }
   if (target && disabled === false && target.disabled_at !== null) {
-    stmts.push(db.prepare(`UPDATE users SET disabled_at = NULL WHERE id = ?1 ${adminGuard}`).bind(id));
+    stmts.push(db.prepare(`UPDATE users SET disabled_at = NULL WHERE id = ?1 ${adminGuard}`).bind(id, null, me.id, me.role));
   }
   if (stmts.length) {
     // An `acl` row under u:<id>: their open clients refetch the tree (and see the new role).
@@ -186,6 +192,7 @@ users.patch('/:id', async (c) => {
     const wantDisabled = disabled === null ? Number(target!.disabled_at !== null) : Number(disabled);
     stmts.push(changeRows(db, me.id, now, [['', 'acl', `u:${id}`]], want, [id, wantRole, wantDisabled]), bumpSeq(db));
   }
+  const profileAt = profile ? stmts.length : -1;
   if (profile) {
     stmts.push(
       db.prepare(
@@ -198,14 +205,18 @@ users.patch('/:id', async (c) => {
   stmts.push(
     db.prepare(
       `SELECT json_object('id', id, 'name', name, 'email', email, 'role', role, 'avatar', avatar,
-         'disabled', json(CASE WHEN disabled_at IS NULL THEN 'false' ELSE 'true' END)) AS user, role, disabled_at
-       FROM users WHERE id = ?`,
-    ).bind(id),
+         'disabled', json(CASE WHEN disabled_at IS NULL THEN 'false' ELSE 'true' END)) AS user, role, disabled_at,
+         (SELECT role FROM users WHERE id = ?2 AND disabled_at IS NULL) AS me_role
+       FROM users WHERE id = ?1`,
+    ).bind(id, me.id),
   );
   const results = await db.batch(stmts);
-  const after = results.at(-1)?.results[0] as { user: string; role: Role; disabled_at: number | null } | undefined;
+  const after = results.at(-1)?.results[0] as { user: string; role: Role; disabled_at: number | null; me_role: Role | null } | undefined;
   if (!after) fail(404, PERSON_NOT_FOUND);
-  // A concurrent change took the last other owner: the guarded write did nothing.
-  if ((role !== null && after.role !== role) || (disabled !== null && (after.disabled_at !== null) !== disabled)) fail(409, LAST_OWNER);
+  // A guarded write did nothing: a concurrent change took the last other owner, or the caller's own role.
+  if ((role !== null && after.role !== role) || (disabled !== null && (after.disabled_at !== null) !== disabled)) {
+    fail(409, after.me_role === me.role ? LAST_OWNER : 'Rolünüz aynı anda değişti; bu değişiklik yapılmadı.');
+  }
+  if (profileAt >= 0 && !results[profileAt]?.meta.changes) fail(413, 'Tercihler en fazla 1 KB olabilir.');
   return c.body(`{"user":${after.user}}`, 200, JSON_TYPE);
 });

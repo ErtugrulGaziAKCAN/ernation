@@ -70,3 +70,6 @@ export function timeZoneLabel(tz: string, at = new Date()): string {
     return tz;
   }
 }
+
+/** The workspace's shown name: its own, else the app's. */
+export const workspaceLabel = (name: string | null | undefined) => name?.trim() || 'ErNation';
