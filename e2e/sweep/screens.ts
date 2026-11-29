@@ -135,6 +135,26 @@ export const SCREENS: Screen[] = [
     },
   },
   {
+    name: 'login-desktop-google',
+    who: 'anon',
+    // In the desktop app (its bridge stubbed) Google sign-in goes to the system browser and the page says so.
+    open: async (page, { m }) => {
+      await page.addInitScript(() => {
+        (window as unknown as { ernationDesktop: unknown }).ernationDesktop = {
+          version: '0.1.0',
+          platform: 'darwin',
+          onUpdate: () => () => {},
+          installUpdate: async () => null,
+          checkUpdate: async () => null,
+          googleSignIn: async () => null,
+        };
+      });
+      await page.goto('/login');
+      await page.getByRole('link', { name: m.login.google }).click();
+      await expect(page.getByRole('status')).toHaveText(m.login.googleInBrowser);
+    },
+  },
+  {
     name: 'login-wrong-password',
     who: 'anon',
     // An unknown address per cell, so the login backoff of one cell never slows another.

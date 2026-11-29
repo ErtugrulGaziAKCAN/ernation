@@ -54,6 +54,7 @@ export const ERRORS = {
   google_required: 'Şifreyi kaldırmak için hesabınıza bağlı bir Google hesabı olmalı.',
   account_session_required: 'Bu işlem için oturum açın; erişim anahtarı yetmez.',
   google_request_invalid: 'Google ile giriş isteği geçersiz. Yeniden deneyin.',
+  handoff_invalid: 'Giriş bağlantısının süresi doldu; yeniden deneyin.',
 
   // Access tokens
   token_session_required: 'Erişim anahtarı oluşturmak için oturum açın.',

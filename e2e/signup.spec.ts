@@ -130,6 +130,41 @@ test('/gizlilik and /kosullar load without a session and contain both languages'
   await ctx.close();
 });
 
+test('in the desktop app the Google button hands sign-in to the system browser', async ({ browser }) => {
+  for (const path of ['/login', '/signup']) {
+    const ctx = await browser.newContext({ locale: 'tr-TR' });
+    // The bridge of desktop/src/preload.js, recording the calls instead of opening a browser.
+    await ctx.addInitScript(() => {
+      const w = window as unknown as { ernationDesktop: unknown; googleCalls: number };
+      w.googleCalls = 0;
+      w.ernationDesktop = {
+        version: '0.1.0',
+        platform: 'darwin',
+        onUpdate: () => () => {},
+        installUpdate: async () => null,
+        checkUpdate: async () => null,
+        googleSignIn: async () => void (w.googleCalls += 1),
+      };
+    });
+    const page = await ctx.newPage();
+    watch(page, 'stranger');
+    await page.goto(path);
+    await expect(page.getByRole('status')).toHaveCount(0);
+    await page.getByRole('link', { name: 'Google ile devam et' }).click();
+    await expect(page.getByRole('status')).toHaveText('Tarayıcında devam et…');
+    await expect(page).toHaveURL(new RegExp(`${path}$`));
+    expect(await page.evaluate(() => (window as unknown as { googleCalls: number }).googleCalls)).toBe(1);
+    await ctx.close();
+  }
+  // In a browser it stays a plain link to the Google flow.
+  const ctx = await browser.newContext({ locale: 'tr-TR' });
+  const page = await ctx.newPage();
+  watch(page, 'stranger');
+  await page.goto('/login');
+  await expect(page.getByRole('link', { name: 'Google ile devam et' })).toHaveAttribute('href', '/auth/google/start?next=%2F');
+  await ctx.close();
+});
+
 test('no unexpected errors', () => {
   expect(errors).toEqual([]);
   expect(unexpected()).toEqual([]);

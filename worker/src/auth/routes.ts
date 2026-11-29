@@ -3,6 +3,7 @@ import type { AppEnv } from '../env';
 import { fromBase64url, sha256Hex, textEqual } from './crypto';
 import { cleanName, fail, jsonBody, normalizeEmail, requireJson, ROLES, UUID, type Role } from './http';
 import { requireInviteablePage } from '../acl/share';
+import { desktop } from './desktop';
 import { google } from './google';
 import { isPendingEmail } from '../users/signups';
 import { createInvite, createReset, inviteUrl, joinInvite, PAGE_LEVELS } from './invites';
@@ -22,8 +23,9 @@ auth.use('*', async (c, next) => {
   await next();
 });
 
-// Mounted after the middleware above so it covers any POST under /auth/google too.
+// Mounted after the middleware above so it covers any POST under /auth/google and /auth/desktop too.
 auth.route('/google', google);
+auth.route('/desktop', desktop);
 
 const body = (c: Context<AppEnv>) => jsonBody(c, MAX_BODY);
 

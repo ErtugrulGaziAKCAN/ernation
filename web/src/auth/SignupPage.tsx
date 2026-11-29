@@ -2,7 +2,7 @@ import { useState, type FormEvent } from 'react';
 import { api } from '../api';
 import { useT } from '../i18n';
 import { navigate } from '../router';
-import { AuthCard, GoogleMark, LegalLinks, nextPaint } from './AuthCard';
+import { AuthCard, GoogleButton, LegalLinks, nextPaint } from './AuthCard';
 
 // Create an account (/signup): Google, or name + email + a password. The
 // password never leaves the browser (api.signup stretches it like the invite
@@ -39,9 +39,7 @@ export function SignupPage({ onSignedUp }: { onSignedUp: () => void }) {
 
   return (
     <AuthCard title={m.signup.title} subtitle={m.signup.subtitle}>
-      <a className="secondary-button wide" href={api.googleStart('/')}>
-        <GoogleMark /> {m.login.google}
-      </a>
+      <GoogleButton next="/" />
       <div className="auth-or">{m.login.or}</div>
       <form className="auth-form" onSubmit={submit} noValidate>
         <label className="field">

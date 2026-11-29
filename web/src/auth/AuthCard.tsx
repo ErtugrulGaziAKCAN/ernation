@@ -1,4 +1,5 @@
-import type { ReactNode } from 'react';
+import { useState, type ReactNode } from 'react';
+import { api } from '../api';
 import { useT } from '../i18n';
 
 // The centred column of the sign-in and join pages.
@@ -25,6 +26,41 @@ export function GoogleMark() {
     <span className="g-mark" aria-hidden>
       G
     </span>
+  );
+}
+
+/**
+ * "Continue with Google". In the desktop app Google sign-in runs in the
+ * system browser (Google refuses embedded windows): the shell opens it and
+ * the page says to continue there. Anywhere else it is a plain link.
+ */
+export function GoogleButton({ next }: { next: string }) {
+  const m = useT();
+  const [inBrowser, setInBrowser] = useState(false);
+  const desktop = typeof window === 'undefined' ? undefined : window.ernationDesktop;
+  return (
+    <>
+      <a
+        className="secondary-button wide"
+        href={api.googleStart(next)}
+        onClick={
+          desktop?.googleSignIn
+            ? (e) => {
+                e.preventDefault();
+                setInBrowser(true);
+                Promise.resolve(desktop.googleSignIn?.()).catch(() => {});
+              }
+            : undefined
+        }
+      >
+        <GoogleMark /> {m.login.google}
+      </a>
+      {inBrowser && (
+        <p className="auth-note" role="status">
+          {m.login.googleInBrowser}
+        </p>
+      )}
+    </>
   );
 }
 

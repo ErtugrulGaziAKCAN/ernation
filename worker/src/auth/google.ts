@@ -51,14 +51,20 @@ const enc = new TextEncoder();
 const utf8Strict = new TextDecoder('utf-8', { fatal: true, ignoreBOM: false });
 const redirectUri = (c: Context) => `${new URL(c.req.url).origin}/auth/google/callback`;
 
-type Flow = { state: string; nonce: string; verifier: string; next: string };
+/**
+ * `dstate` is set when the desktop app started the flow (start?desktop=1): its
+ * own random state, which the browser hands back to the app with the one-time
+ * code (auth/desktop.ts), so the app only redeems a code it asked for.
+ */
+type Flow = { state: string; nonce: string; verifier: string; next: string; dstate: string | null };
 
-/** The ern_oauth cookie: state.nonce.verifier.base64url(next). */
+/** The ern_oauth cookie: state.nonce.verifier.base64url(next), plus .dstate for the desktop app. */
 function readFlow(raw: string | undefined): Flow | null {
   const parts = raw?.split('.');
-  if (parts?.length !== 4) return null;
-  const [state, nonce, verifier, next] = parts as [string, string, string, string];
+  if (parts?.length !== 4 && parts?.length !== 5) return null;
+  const [state, nonce, verifier, next, dstate] = parts as [string, string, string, string, string | undefined];
   if (!fromBase64url(state, 32) || !fromBase64url(nonce, 32) || !fromBase64url(verifier, 32)) return null;
+  if (dstate !== undefined && !fromBase64url(dstate, 32)) return null;
   const nextBytes = decodeBase64url(next, Math.ceil((MAX_NEXT * 4) / 3));
   if (!nextBytes) return null;
   let text: string;
@@ -67,13 +73,16 @@ function readFlow(raw: string | undefined): Flow | null {
   } catch {
     return null;
   }
-  return { state, nonce, verifier, next: safeNext(text) };
+  return { state, nonce, verifier, next: safeNext(text), dstate: dstate ?? null };
 }
 
 google.get('/start', async (c) => {
   c.header('Cache-Control', 'no-store');
   const clientId = c.env.GOOGLE_CLIENT_ID;
   if (!clientId || !c.env.GOOGLE_CLIENT_SECRET) return c.redirect('/login?error=google-kapali', 302);
+  // The desktop app's own state: 32 random bytes in base64url, or the request is not the app's.
+  const dstate = c.req.query('desktop') === '1' ? (c.req.query('dstate') ?? '') : null;
+  if (dstate !== null && !fromBase64url(dstate, 32)) return c.json(errorBody('google_request_invalid'), 400);
   const state = randomToken();
   const nonce = randomToken();
   const verifier = randomToken();
@@ -89,7 +98,7 @@ google.get('/start', async (c) => {
     code_challenge_method: 'S256',
     prompt: 'select_account',
   });
-  const value = `${state}.${nonce}.${verifier}.${toBase64url(enc.encode(next))}`;
+  const value = `${state}.${nonce}.${verifier}.${toBase64url(enc.encode(next))}${dstate ? `.${dstate}` : ''}`;
   c.header('Set-Cookie', `${OAUTH_COOKIE}=${value}; ${OAUTH_ATTRS}; Max-Age=${OAUTH_MAX_AGE_S}`, { append: true });
   return c.redirect(`${AUTH_URL}?${q}`, 302);
 });
@@ -191,6 +200,8 @@ google.get('/callback', async (c) => {
     }
   }
   setSessionCookie(c, sessionToken);
+  // From the desktop app: this browser session hands the app a one-time code (auth/desktop.ts).
+  if (flow.dstate) return c.redirect(`/auth/desktop/handoff?dstate=${flow.dstate}`, 302);
   return c.redirect(flow.next, 302);
 });
 

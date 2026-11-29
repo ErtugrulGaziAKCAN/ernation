@@ -24,6 +24,7 @@ export const tr = {
     submit: 'Devam et',
     busy: 'Giriş yapılıyor…',
     google: 'Google ile devam et',
+    googleInBrowser: 'Tarayıcında devam et…',
     or: 'ya da',
     noAccount: 'Hesabın yok mu?',
     createAccount: 'Hesap oluştur',

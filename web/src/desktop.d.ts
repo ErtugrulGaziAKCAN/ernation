@@ -24,6 +24,12 @@ declare global {
     installUpdate(): Promise<unknown>;
     /** Checks GitHub Releases now. */
     checkUpdate(): Promise<unknown>;
+    /**
+     * Opens Google sign-in in the system browser (Google refuses embedded
+     * windows); the shell signs in when the browser hands back. Older
+     * shells lack it and follow the link instead.
+     */
+    googleSignIn?(): Promise<unknown>;
   }
 
   interface Window {

@@ -5,11 +5,14 @@
 // browser. The shell updates itself from the public repo's GitHub Releases
 // (src/updates.js): check 10 s after launch and hourly, download and verify
 // in the background, then the web app's update bar offers "Restart and update".
+// Google sign-in runs in the system browser (Google refuses embedded windows)
+// and comes back as ernation://auth with a one-time code (src/handoff.js).
 
 const { app, BrowserWindow, Menu, ipcMain, nativeTheme, session, shell } = require('electron');
 const path = require('node:path');
 const fs = require('node:fs');
 const { appOrigin, classify } = require('./urls');
+const { createStateStore, handoffUrlIn, parseHandoff } = require('./handoff');
 const { checkUpdate, downloadUpdate, downloadBackoffMs, bundlePath, pruneUpdateLeftovers, prepareInstall } = require('./updates');
 const { tmpdir } = require('node:os');
 
@@ -22,6 +25,9 @@ let prepared = null; // { candidate, download } once the new version is download
 let refreshing = false;
 let downloadFailures = 0;
 let retryDownloadAt = 0; // after failed downloads the hourly check waits: 1 h, 2 h, 4 h … 24 h
+let started = false; // the first window exists; ernation:// links before that wait in `arrived`
+const arrived = [];
+const signIns = createStateStore(); // the states of the Google sign-ins this app opened
 
 function push() {
   if (!win || win.isDestroyed()) return;
@@ -113,6 +119,61 @@ function fromApp(event) {
 
 ipcMain.handle('update:check', (event) => (fromApp(event) ? refreshUpdate({ manual: true }) : null));
 ipcMain.handle('update:install', (event) => (fromApp(event) ? installUpdate() : null));
+ipcMain.handle('auth:google', (event) => (fromApp(event) ? googleSignIn() : null));
+
+/**
+ * Opens Google sign-in in the system browser with a fresh state of this app;
+ * the browser comes back through ernation://auth with that state.
+ */
+async function googleSignIn() {
+  const q = new URLSearchParams({ desktop: '1', dstate: signIns.issue(), next: '/' });
+  try {
+    await shell.openExternal(`${ORIGIN}/auth/google/start?${q}`);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** An ernation:// link from the OS (open-url, launch or second-instance argv). */
+function receiveHandoff(url) {
+  if (!started) {
+    if (arrived.length < 5) arrived.push(url);
+    return;
+  }
+  redeemHandoff(url);
+}
+
+/**
+ * Redeems the one-time code for this app's own session: the request goes
+ * through the window's session, so its Set-Cookie lands in the app's cookie
+ * jar; then the window loads the app. A link whose state this app did not
+ * issue (or issued over 5 minutes ago, or already used) is ignored: any web
+ * page could otherwise sign the app in to someone else's account.
+ */
+async function redeemHandoff(url) {
+  const handoff = parseHandoff(url);
+  if (!handoff || !signIns.take(handoff.state)) return;
+  if (!win || win.isDestroyed()) createWindow();
+  if (win.isMinimized()) win.restore();
+  win.focus();
+  let status = 0;
+  try {
+    const res = await session.defaultSession.fetch(`${ORIGIN}/auth/desktop/redeem`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ code: handoff.code }),
+      credentials: 'include',
+    });
+    status = res.status;
+  } catch {
+    status = 0;
+  }
+  if (!win || win.isDestroyed()) return;
+  // A spent or late code reads as "timed out, try again" on the sign-in page.
+  if (status === 200) win.loadURL(`${ORIGIN}/`);
+  else win.loadURL(`${ORIGIN}/login?error=${status === 400 ? 'google-suresi-doldu' : 'google-hata'}`);
+}
 
 function openOutside(url) {
   shell.openExternal(url).catch(() => {});
@@ -195,10 +256,31 @@ function lockDownSession() {
   ses.setPermissionCheckHandler((_contents, permission, requestingOrigin) => allowed(requestingOrigin, permission));
 }
 
+/** ernation:// opens this app: the bundle's Info.plist and the installer declare it; this keeps the OS pointed here. */
+function registerProtocol() {
+  if (app.isPackaged) app.setAsDefaultProtocolClient('ernation');
+  // A dev run (`electron .`) on Windows or Linux: the OS must start electron with the app path.
+  // macOS cannot pass arguments that way, so a dev run there leaves the packaged app registered.
+  else if (!isMac && process.defaultApp && process.argv.length >= 2) {
+    app.setAsDefaultProtocolClient('ernation', process.execPath, [path.resolve(process.argv[1])]);
+  }
+}
+
 if (!app.requestSingleInstanceLock()) {
   app.quit();
 } else {
-  app.on('second-instance', () => {
+  registerProtocol();
+  // macOS hands the link over by event, also on a cold start (before ready); Windows and Linux in argv.
+  app.on('open-url', (event, url) => {
+    event.preventDefault();
+    receiveHandoff(url);
+  });
+  const atLaunch = handoffUrlIn(process.argv);
+  if (atLaunch) receiveHandoff(atLaunch);
+
+  app.on('second-instance', (_event, argv) => {
+    const url = handoffUrlIn(argv);
+    if (url) receiveHandoff(url);
     if (!win) return;
     if (win.isMinimized()) win.restore();
     win.focus();
@@ -213,6 +295,8 @@ if (!app.requestSingleInstanceLock()) {
     lockDownSession();
     buildMenu();
     createWindow();
+    started = true;
+    for (const url of arrived.splice(0)) redeemHandoff(url);
     if (app.isPackaged) {
       pruneLeftovers();
       setTimeout(() => refreshUpdate(), 10 * 1000).unref();

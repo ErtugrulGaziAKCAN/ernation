@@ -24,6 +24,7 @@ export const en: Messages = {
     submit: 'Continue',
     busy: 'Logging in…',
     google: 'Continue with Google',
+    googleInBrowser: 'Continue in your browser…',
     or: 'or',
     noAccount: 'No account?',
     createAccount: 'Create one',
@@ -90,6 +91,7 @@ export const en: Messages = {
     google_required: 'To remove your password, your account needs a linked Google account.',
     account_session_required: 'Log in to do this; an access token isn’t enough.',
     google_request_invalid: 'The Google sign-in request is invalid. Try again.',
+    handoff_invalid: 'The sign-in link has expired; try again.',
 
     // Access tokens
     token_session_required: 'Log in to create an access token.',

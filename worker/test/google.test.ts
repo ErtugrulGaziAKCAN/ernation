@@ -84,8 +84,11 @@ function cookie(res: Response, name: string) {
 const pair = (setCookie: string | null) => (setCookie ? setCookie.slice(0, setCookie.indexOf(';')) : '');
 
 type Started = { state: string; nonce: string; challenge: string; oauthCookie: string; location: URL };
-async function start(next?: string): Promise<Started> {
-  const res = await get(`/auth/google/start${next === undefined ? '' : `?next=${encodeURIComponent(next)}`}`);
+async function start(next?: string, dstate?: string): Promise<Started> {
+  const query = new URLSearchParams();
+  if (dstate !== undefined) query.set('desktop', '1'), query.set('dstate', dstate);
+  if (next !== undefined) query.set('next', next);
+  const res = await get(`/auth/google/start${query.size ? `?${query}` : ''}`);
   expect(res.status).toBe(302);
   const location = new URL(res.headers.get('location')!);
   const oauthCookie = pair(cookie(res, 'ern_oauth'));
@@ -103,9 +106,9 @@ const baseClaims = (s: Started, email: string, sub: string): Claims => {
 async function signIn(
   email: string,
   sub: string,
-  opts: { claims?: Claims; header?: Record<string, unknown>; key?: CryptoKey; next?: string } = {},
+  opts: { claims?: Claims; header?: Record<string, unknown>; key?: CryptoKey; next?: string; dstate?: string } = {},
 ) {
-  const s = await start(opts.next);
+  const s = await start(opts.next, opts.dstate);
   const code = `code-${++seq}`;
   codes.set(code, { claims: { ...baseClaims(s, email, sub), ...opts.claims }, challenge: s.challenge, header: opts.header, key: opts.key });
   return get(`/auth/google/callback?code=${code}&state=${s.state}`, s.oauthCookie);
@@ -470,5 +473,49 @@ describe('Google sign-in', () => {
     const row = await env.DB.prepare('SELECT s.token_hash FROM sessions s JOIN users u ON u.id = s.user_id WHERE u.email = ?')
       .bind('hash@example.test').first<{ token_hash: string }>();
     expect(row?.token_hash).toBe(await sha256Hex(token));
+  });
+
+  it('desktop=1 carries the app’s state through the flow and the callback hands over to /auth/desktop/handoff', async () => {
+    await invite('desk@example.test', 'member');
+    const dstate = b64url(crypto.getRandomValues(new Uint8Array(32)));
+    const s = await start('/p/abc', dstate);
+    // The flow cookie holds the desktop state; Google never sees it.
+    expect(s.oauthCookie.split('.')).toHaveLength(5);
+    expect(s.oauthCookie.endsWith(`.${dstate}`)).toBe(true);
+    expect(s.location.href).not.toContain(dstate);
+    const res = await signIn('desk@example.test', 'sub-desk', { dstate, next: '/p/abc' });
+    expect(res.status).toBe(302);
+    expect(res.headers.get('location')).toBe(`/auth/desktop/handoff?dstate=${dstate}`);
+    // The browser's own session (client 'web'), which the handoff page needs.
+    expect((await me(res)).status).toBe(200);
+    const page = await get(res.headers.get('location')!, pair(cookie(res, 'ern_session')));
+    expect(page.status).toBe(200);
+    expect(await page.text()).toContain(`&amp;state=${dstate}"`);
+  });
+
+  it('a pending Google sign-up from the desktop also hands over', async () => {
+    const dstate = b64url(crypto.getRandomValues(new Uint8Array(32)));
+    const res = await signIn('desk.pending@example.test', 'sub-desk-pending', { dstate });
+    expect(res.headers.get('location')).toBe(`/auth/desktop/handoff?dstate=${dstate}`);
+    expect((await me(res)).body.user?.status).toBe('pending');
+  });
+
+  it('desktop=1 without a well-formed state is refused; a web start ignores dstate', async () => {
+    for (const bad of ['', 'abc', 'A'.repeat(42), 'A'.repeat(44), `${'A'.repeat(42)}.`]) {
+      const res = await get(`/auth/google/start?desktop=1&dstate=${encodeURIComponent(bad)}`);
+      expect(res.status, bad).toBe(400);
+      expect(((await res.json()) as { code: string }).code).toBe('google_request_invalid');
+      expect(cookie(res, 'ern_oauth')).toBeNull();
+    }
+    expect((await get('/auth/google/start?desktop=1')).status).toBe(400);
+    const web = await get(`/auth/google/start?dstate=${'A'.repeat(43)}`);
+    expect(web.status).toBe(302);
+    expect(pair(cookie(web, 'ern_oauth')).split('.')).toHaveLength(4);
+  });
+
+  it('a flow cookie with a malformed desktop state is unreadable', async () => {
+    const s = await start();
+    codes.set('code-bad-dstate', { claims: baseClaims(s, 'x@example.test', 'sub-x'), challenge: s.challenge });
+    expectRefused(await get(`/auth/google/callback?code=code-bad-dstate&state=${s.state}`, `${s.oauthCookie}.abc`), 'google-suresi-doldu');
   });
 });

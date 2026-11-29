@@ -4,6 +4,7 @@ import { errorBody } from './auth/http';
 import pkg from '../package.json';
 import { shares, teamspaces } from './acl/routes';
 import { auth } from './auth/routes';
+import { purgeDesktopHandoffs } from './auth/desktop';
 import { purgeAuthLeftovers } from './auth/session';
 import { tokens } from './auth/tokens';
 import type { AppEnv, Env } from './env';
@@ -99,9 +100,10 @@ export default {
   fetch: handleFetch,
   /**
    * Daily cron (wrangler.jsonc triggers): empties trash older than 30 days, drops expired sessions,
-   * stale login backoff rows, past days' registration counters (register_quota) and OAuth
-   * connection rows revoked or expired long ago. Each purge runs on its own: one failing is
-   * logged and the others still run; the run then fails so the dashboard shows it.
+   * stale login backoff rows, past days' registration counters (register_quota), OAuth
+   * connection rows revoked or expired long ago, old pending sign-ups and expired desktop
+   * handoff codes. Each purge runs on its own: one failing is logged and the others still
+   * run; the run then fails so the dashboard shows it.
    */
   async scheduled(controller, env) {
     const now = controller.scheduledTime;
@@ -111,6 +113,7 @@ export default {
       ['register counters', () => purgeRegisterQuota(env.DB, now)],
       ['oauth grants', () => purgeOldGrants(env.DB, now)],
       ['pending sign-ups', () => purgePendingSignups(env.DB, now)],
+      ['desktop handoffs', () => purgeDesktopHandoffs(env.DB, now)],
     ] as const;
     const results = await Promise.allSettled(purges.map(([, run]) => run()));
     const failed = results.flatMap((r, i) => (r.status === 'rejected' ? [[purges[i]![0], r.reason] as const] : []));

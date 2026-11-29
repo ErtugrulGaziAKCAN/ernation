@@ -35,6 +35,8 @@ if (origin && location.origin === origin) {
     },
     installUpdate: () => ipcRenderer.invoke('update:install'),
     checkUpdate: () => ipcRenderer.invoke('update:check'),
+    /** Opens Google sign-in in the system browser; the app signs in when the browser hands back (ernation://). */
+    googleSignIn: () => ipcRenderer.invoke('auth:google'),
   });
 
   // The web app's CSS makes room for the macOS window buttons and a drag area.
