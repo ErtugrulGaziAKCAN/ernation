@@ -43,7 +43,11 @@ const shareWith = (who: Who, id: string, principal: string, level: string) => ap
 async function tree(who: Who): Promise<Tree & { text: string }> {
   const r = await api(who, 'GET', '/api/tree');
   expect(r.status).toBe(200);
-  return { ...(r.body as Tree), text: r.text };
+  const t = r.body as Tree;
+  // Pages come in no set order (an ORDER BY costs a row read per page, R23); siblings are
+  // sorted by position as the sidebar sorts them (web/src/shell/tree-model.ts).
+  t.pages.sort((a, b) => (a.position < b.position ? -1 : a.position > b.position ? 1 : a.id < b.id ? -1 : 1));
+  return { ...t, text: r.text };
 }
 const ids = (t: Tree) => t.pages.map((p) => p.id);
 const pageIn = (t: Tree, id: string) => t.pages.find((p) => p.id === id);
@@ -419,7 +423,9 @@ describe('page tree', () => {
     expect((await aclOf(grandchild.id)).acl_id).toBe(`c:${custom.id}`);
     expect(await levelOn(env.DB, owner, grandchild.id)).toBe('edit');
     const t = await tree(alice);
-    for (const id of all) expect(ids(t)).toContain(id);
+    for (const id of all.filter((id) => id !== rowA.id && id !== rowB.id)) expect(ids(t)).toContain(id);
+    // Database rows are back too, but never in the sidebar tree: they live in their database's views.
+    for (const id of [rowA.id, rowB.id]) expect(ids(t)).not.toContain(id);
     expect((await restore(alice, root.id)).status).toBe(200); // restoring a live page changes nothing
   });
 

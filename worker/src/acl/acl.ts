@@ -242,25 +242,29 @@ export const rankOf = (l: Level) => LEVELS.indexOf(l);
  * The ACLs whose pages user `uid` (SQL expression) can see, each with the
  * caller's rank on it: `SELECT acl_id, r`. Their own private section and the
  * c: ACLs of their own private pages are `full`; any other ACL needs a grant
- * above `none` that matches one of their principals and a live teamspace
- * (t:, and c: of a teamspace page); a c: ACL of someone else's private page
- * counts only its u: grant to the caller (R13). The same rule as `pageAccess`.
+ * above `none` to one of their principals and a live teamspace (t:, and c: of
+ * a teamspace page); a c: ACL of someone else's private page counts only its
+ * u: grant to the caller (R13). The same rule as `pageAccess`.
+ *
+ * Read cost (R23): the grants are found from the caller's principals
+ * (idx_acl_grants_principal) and their own shared private pages through
+ * idx_pages_private_custom, so it reads rows in proportion to what the caller
+ * can see, never every grant or page of the workspace.
  */
 export function myAclsSql(uid: string): string {
   return `SELECT acl_id, MAX(r) AS r FROM (
     SELECT 'p:' || ${uid} AS acl_id, 5 AS r
     UNION ALL
     SELECT op.acl_id, 5 FROM pages op
-    WHERE op.space_kind = 'private' AND op.space_id = ${uid} AND op.perm_custom = 1 AND op.acl_id = 'c:' || op.id
+    WHERE op.space_kind = 'private' AND op.perm_custom = 1 AND op.space_id = ${uid} AND op.acl_id = 'c:' || op.id
     UNION ALL
     SELECT g.acl_id, ${rankSql('g.level')} FROM acl_grants g
-    WHERE g.level <> 'none' AND CASE substr(g.acl_id, 1, 2)
-      WHEN 't:' THEN ${principalMatchSql('g.principal', uid)}
-        AND EXISTS (SELECT 1 FROM teamspaces t WHERE t.id = substr(g.acl_id, 3) AND t.archived_at IS NULL)
+    WHERE g.principal IN (${myPrincipalsSql(uid)}) AND g.level <> 'none' AND CASE substr(g.acl_id, 1, 2)
+      WHEN 't:' THEN EXISTS (SELECT 1 FROM teamspaces t WHERE t.id = substr(g.acl_id, 3) AND t.archived_at IS NULL)
       WHEN 'c:' THEN EXISTS (
         SELECT 1 FROM pages cp LEFT JOIN teamspaces ct ON cp.space_kind = 'teamspace' AND ct.id = cp.space_id
         WHERE cp.id = substr(g.acl_id, 3)
-          AND ((cp.space_kind = 'teamspace' AND ct.id IS NOT NULL AND ct.archived_at IS NULL AND ${principalMatchSql('g.principal', uid)})
+          AND ((cp.space_kind = 'teamspace' AND ct.id IS NOT NULL AND ct.archived_at IS NULL)
             OR (cp.space_kind = 'private' AND g.principal = 'u:' || ${uid})))
       ELSE 0 END
   ) GROUP BY acl_id`;

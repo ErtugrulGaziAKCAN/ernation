@@ -28,13 +28,24 @@ export const spaceVisibleSql = (p: string, uid: string) =>
 
 const masked = (col: string, visible: string) => `CASE WHEN ${visible} THEN ${col} END`;
 
-/** The page fields of the tree, as a json_object over the row aliased `p`, with the caller's (`uid`) level from `rank`. */
-export const treePageJson = (p: string, rank: string, uid: string, pageVisible: (id: string) => string) => {
-  const parent = parentVisibleSql(p, uid, pageVisible);
+/**
+ * The page fields of the tree, as a json_object over the row aliased `p`, with
+ * the caller's (`uid`) level from `rank`. `known` overrides the per-row checks
+ * of parent and space visibility with columns the caller computed already.
+ */
+export const treePageJson = (
+  p: string,
+  rank: string,
+  uid: string,
+  pageVisible: (id: string) => string,
+  known?: { parent: string; space: string },
+) => {
+  const parent = known?.parent ?? parentVisibleSql(p, uid, pageVisible);
+  const space = known?.space ?? spaceVisibleSql(p, uid);
   return `json_object(
   'id', ${p}.id, 'parent_id', ${masked(`${p}.parent_id`, parent)}, 'parent_kind', ${masked(`${p}.parent_kind`, parent)}, 'kind', ${p}.kind,
   'title', ${p}.title, 'icon', ${p}.icon, 'position', ${p}.position,
-  'space_kind', ${p}.space_kind, 'space_id', ${masked(`${p}.space_id`, spaceVisibleSql(p, uid))}, 'level', ${levelOfRankSql(rank)})`;
+  'space_kind', ${p}.space_kind, 'space_id', ${masked(`${p}.space_id`, space)}, 'level', ${levelOfRankSql(rank)})`;
 };
 
 /** The tree fields plus cover and locked: what page writes return. */
@@ -46,40 +57,78 @@ export const pageJson = (p: string, rank: string, uid: string) =>
  * sidebar (those they are a member of, and open ones), every non-trashed page
  * whose ACL they can see with their level on it, their favorites among those
  * pages, and `shared`: visible pages whose parent is not in the tree (Notion's
- * "Shared" section). Guests get no teamspaces. Also the change log's `epoch`
- * and `seq` read in the same statement (R15), so a client starts polling
- * /api/changes?since=seq without walking the log and misses nothing written
- * after this snapshot. `role` is the caller's workspace role as this request
- * read it, so an open client notices a role change (Task 13) with the tree
- * refetch that the change's `acl` row triggers. `workspace` is the workspace
- * name and icon (meta; null when not set). One D1 call.
+ * "Shared" section). Guests get no teamspaces. Database rows (kind 'row') are
+ * not in the tree: they live in their database's views. Also the change log's
+ * `epoch` and `seq` read in the same statement (R15), so a client starts
+ * polling /api/changes?since=seq without walking the log and misses nothing
+ * written after this snapshot. `role` is the caller's workspace role as this
+ * request read it, so an open client notices a role change (Task 13) with the
+ * tree refetch that the change's `acl` row triggers. `workspace` is the
+ * workspace name and icon (meta; null when not set). One D1 call.
+ *
+ * Read cost (R23): pages are read through the caller's ACLs (idx_pages_tree),
+ * never by scanning every page; space checks run once per ACL, a page's parent
+ * is looked up only when it is a page under another ACL, and `pages` comes in
+ * no set order (the sidebar sorts siblings by position; an ORDER BY would cost
+ * a row read per page). Rows read grow with the pages the caller sees (about
+ * two per page, measured in test/quota.test.ts), not with the workspace.
  */
 export async function treeBody(db: D1Database, userId: string, role: string): Promise<string> {
+  const notGuest = `(SELECT role FROM users WHERE id = ?1) <> 'guest'`;
+  // Teamspace checks probe the teamspaces table itself (a probe into a CTE counts as a row read).
+  const member = (ts: string) => `${ts} IN (SELECT teamspace_id FROM teamspace_members WHERE user_id = ?1)`;
+  const listed = (ts: string) => `${ts} IN (SELECT lt.id FROM teamspaces lt WHERE ${notGuest} AND (lt.access <> 'private' OR ${member('lt.id')}))`;
+  const inSidebar = (ts: string) =>
+    `${ts} IN (SELECT st.id FROM teamspaces st WHERE ${notGuest} AND st.archived_at IS NULL AND (st.access = 'open' OR ${member('st.id')}))`;
+  // A page's parent is known to the caller when they see it: a live non-row page
+  // under the child's own ACL (the usual inheriting case, no lookup) or another of theirs.
+  const parentPageSeen = `EXISTS (SELECT 1 FROM pages pp WHERE pp.id = p.parent_id AND pp.trashed_at IS NULL AND pp.kind <> 'row'
+      AND (pp.acl_id = p.acl_id OR pp.acl_id IN (SELECT acl_id FROM my_acl)))`;
+  // Every page of an ACL lives in one space (moves across spaces reassign ACLs), so the
+  // space checks run once per ACL in acl_space; a page elsewhere is checked on its own.
+  const sameSpace = `p.space_kind = a.space_kind AND p.space_id = a.space_id`;
   const row = await db.prepare(
     `WITH my_acl AS MATERIALIZED (${myAclsSql('?1')}),
+       acl_space AS MATERIALIZED (
+         SELECT x.acl_id, x.r, x.space_kind, x.space_id,
+                CASE x.space_kind WHEN 'private' THEN x.space_id = ?1 ELSE ${listed('x.space_id')} END AS space_known,
+                x.space_kind = 'teamspace' AND ${inSidebar('x.space_id')} AS sidebar
+         FROM (SELECT m.acl_id, m.r,
+                      CASE substr(m.acl_id, 1, 2) WHEN 'p:' THEN 'private' WHEN 't:' THEN 'teamspace'
+                        ELSE (SELECT space_kind FROM pages WHERE id = substr(m.acl_id, 3)) END AS space_kind,
+                      CASE WHEN substr(m.acl_id, 1, 2) IN ('p:', 't:') THEN substr(m.acl_id, 3)
+                        ELSE (SELECT space_id FROM pages WHERE id = substr(m.acl_id, 3)) END AS space_id
+               FROM my_acl m) x),
        vis AS MATERIALIZED (
-         SELECT p.rid, p.id, p.parent_id, p.parent_kind, p.kind, p.title, p.icon, p.position, p.space_kind, p.space_id, m.r
-         FROM pages p JOIN my_acl m ON m.acl_id = p.acl_id
-         WHERE p.trashed_at IS NULL),
-       my_ts AS MATERIALIZED (
-         SELECT t.id, t.name, t.icon, t.access, tm.role, t.is_default, t.created_at
-         FROM teamspaces t LEFT JOIN teamspace_members tm ON tm.teamspace_id = t.id AND tm.user_id = ?1
-         WHERE t.archived_at IS NULL AND (tm.user_id IS NOT NULL OR t.access = 'open')
-           AND (SELECT role FROM users WHERE id = ?1) <> 'guest')
+         SELECT p.rid, p.id, p.parent_id, p.parent_kind, p.kind, p.title, p.icon, p.position, p.space_kind, p.space_id, a.r,
+                CASE p.parent_kind
+                  WHEN 'private' THEN p.parent_id = ?1
+                  WHEN 'teamspace' THEN CASE WHEN ${sameSpace} AND p.parent_id = a.space_id THEN a.space_known ELSE ${listed('p.parent_id')} END
+                  ELSE ${parentPageSeen} END AS parent_known,
+                CASE WHEN ${sameSpace} THEN a.space_known
+                  ELSE CASE p.space_kind WHEN 'private' THEN p.space_id = ?1 ELSE ${listed('p.space_id')} END END AS space_known,
+                CASE p.parent_kind
+                  WHEN 'private' THEN p.parent_id = ?1
+                  WHEN 'teamspace' THEN CASE WHEN ${sameSpace} AND p.parent_id = a.space_id THEN a.sidebar ELSE ${inSidebar('p.parent_id')} END
+                  ELSE NULL END AS top_in_sidebar
+         FROM acl_space a CROSS JOIN pages p ON p.acl_id = a.acl_id
+         WHERE p.trashed_at IS NULL AND p.kind <> 'row'),
+       lists AS (
+         SELECT json_group_array(${treePageJson('v', 'v.r', '?1', () => '0', { parent: 'v.parent_known', space: 'v.space_known' })}) AS pages,
+                json_group_array(v.id ORDER BY v.rid) FILTER (WHERE NOT COALESCE(v.top_in_sidebar, v.parent_known)) AS shared
+         FROM vis v)
      SELECT
-       (SELECT json_group_array(json_object('id', id, 'name', name, 'icon', icon, 'access', access, 'role', role)
-          ORDER BY is_default DESC, created_at, id) FROM my_ts) AS teamspaces,
-       (SELECT json_group_array(${treePageJson('v', 'v.r', '?1', (id) => `${id} IN (SELECT id FROM vis)`)} ORDER BY v.parent_id, v.position, v.rid)
-          FROM vis v) AS pages,
+       (SELECT json_group_array(json_object('id', t.id, 'name', t.name, 'icon', t.icon, 'access', t.access, 'role', tm.role)
+          ORDER BY t.is_default DESC, t.created_at, t.id)
+        FROM teamspaces t LEFT JOIN teamspace_members tm ON tm.teamspace_id = t.id AND tm.user_id = ?1
+        WHERE t.archived_at IS NULL AND (tm.user_id IS NOT NULL OR t.access = 'open') AND ${notGuest}) AS teamspaces,
+       l.pages, COALESCE(l.shared, '[]') AS shared,
        (SELECT json_group_array(f.page_id ORDER BY f.position, f.page_id)
-          FROM favorites f JOIN vis v ON v.id = f.page_id WHERE f.user_id = ?1) AS favorites,
-       (SELECT json_group_array(v.id ORDER BY v.rid) FROM vis v
-          WHERE NOT ((v.parent_kind = 'teamspace' AND v.parent_id IN (SELECT id FROM my_ts))
-                  OR (v.parent_kind = 'private' AND v.parent_id = ?1)
-                  OR (v.parent_kind IN ('page', 'database') AND v.parent_id IN (SELECT id FROM vis)))) AS shared,
-       (SELECT value FROM meta WHERE key = 'epoch') AS epoch,
-       (SELECT CAST(value AS INTEGER) FROM meta WHERE key = 'seq') AS seq,
-       json_object('name', (SELECT value FROM meta WHERE key = 'workspace_name'), 'icon', (SELECT value FROM meta WHERE key = 'workspace_icon')) AS workspace`,
+          FROM favorites f JOIN pages fp ON fp.id = f.page_id
+          WHERE f.user_id = ?1 AND fp.trashed_at IS NULL AND fp.kind <> 'row' AND fp.acl_id IN (SELECT acl_id FROM my_acl)) AS favorites,
+       e.value AS epoch, CAST(s.value AS INTEGER) AS seq,
+       json_object('name', (SELECT value FROM meta WHERE key = 'workspace_name'), 'icon', (SELECT value FROM meta WHERE key = 'workspace_icon')) AS workspace
+     FROM lists l, meta e, meta s WHERE e.key = 'epoch' AND s.key = 'seq'`,
   ).bind(userId).first<{ teamspaces: string; pages: string; favorites: string; shared: string; epoch: string; seq: number; workspace: string }>();
   const r = row!;
   return `{"teamspaces":${r.teamspaces},"pages":${r.pages},"favorites":${r.favorites},"shared":${r.shared},"epoch":${JSON.stringify(r.epoch)},"seq":${r.seq},"role":${JSON.stringify(role)},"workspace":${r.workspace}}`;

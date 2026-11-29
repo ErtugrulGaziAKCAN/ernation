@@ -33,9 +33,12 @@ describe('schema', () => {
   it('creates the required indexes', async () => {
     const have = await names('index');
     for (const i of [
-      'idx_pages_parent', 'idx_pages_acl', 'idx_pages_trashed', 'idx_changes_seq', 'idx_changes_acl_seq',
+      'idx_pages_parent', 'idx_pages_acl', 'idx_pages_trashed', 'idx_changes_acl_seq',
       'idx_acl_grants_principal', 'idx_teamspace_members_user', 'idx_sessions_user', 'idx_notifications_user_read',
+      'idx_pages_private_custom', 'idx_pages_tree',
     ]) expect(have, i).toContain(i);
+    // changes.seq is the primary key; a second index on it only costs writes (0006).
+    expect(have).not.toContain('idx_changes_seq');
   });
 
   it('seeds meta epoch and seq', async () => {

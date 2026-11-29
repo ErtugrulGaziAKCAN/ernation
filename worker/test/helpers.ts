@@ -122,3 +122,52 @@ export async function mintToken(who: Who): Promise<string> {
   expect(res.status).toBe(200);
   return ((await res.json()) as { token: string }).token;
 }
+
+/**
+ * A D1 binding that adds up `meta.rows_read` of everything run through it
+ * (statements, batches and first()), for quota tests (spec §12, R23).
+ */
+export function countingDb(db: D1Database) {
+  let rows = 0;
+  const record = (r: D1Result | D1Response) => (rows += r.meta.rows_read ?? 0);
+  const wrap = (s: D1PreparedStatement): D1PreparedStatement => {
+    const bind = s.bind.bind(s);
+    const all = s.all.bind(s);
+    const run = s.run.bind(s);
+    Object.assign(s, {
+      bind: (...v: unknown[]) => wrap(bind(...v)),
+      all: async () => {
+        const r = await all();
+        record(r);
+        return r;
+      },
+      run: async () => {
+        const r = await run();
+        record(r);
+        return r;
+      },
+      first: async (col?: string) => {
+        const r = await all<Record<string, unknown>>();
+        record(r);
+        const row = r.results[0];
+        return row === undefined ? null : col === undefined ? row : (row[col] ?? null);
+      },
+    });
+    return s;
+  };
+  const counted = new Proxy(db, {
+    get(target, prop) {
+      if (prop === 'prepare') return (sql: string) => wrap(target.prepare(sql));
+      if (prop === 'batch') {
+        return async (stmts: D1PreparedStatement[]) => {
+          const results = await target.batch(stmts);
+          for (const r of results) record(r);
+          return results;
+        };
+      }
+      const v = Reflect.get(target, prop);
+      return typeof v === 'function' ? v.bind(target) : v;
+    },
+  });
+  return { db: counted, rowsRead: () => rows };
+}

@@ -69,8 +69,15 @@ export const CHANGES_PAGE = 1000;
  * rows after `since`, only rows under an ACL the caller sees or a principal
  * they hold. `seq` is the last row's when there are more, else the latest
  * overall, so a client that sees few rows still advances. One D1 call.
+ *
+ * Read cost (R23): meta's epoch and seq are read first; the visibility query
+ * runs only when the log has moved past `since`. An idle poll, the common
+ * case, reads the two meta rows and nothing else (a client whose epoch
+ * differs refetches its tree from the epoch it gets back).
  */
 export async function changesBody(db: D1Database, userId: string, since: number): Promise<string> {
+  // The two meta rows are joined, not put in a CTE: reading a materialized CTE counts as rows read too.
+  const moved = 'CAST(s.value AS INTEGER) > ?2';
   const row = await db.prepare(
     `WITH my_acl AS MATERIALIZED (${myAclsSql('?1')}),
        mine(k) AS MATERIALIZED (SELECT acl_id FROM my_acl UNION SELECT k FROM (${myPrincipalsSql('?1')})),
@@ -80,11 +87,12 @@ export async function changesBody(db: D1Database, userId: string, since: number)
          FROM changes c LEFT JOIN pages p ON p.id = c.page_id
          WHERE c.seq > ?2 AND c.acl_id IN (SELECT k FROM mine)
          ORDER BY c.seq LIMIT ?3)
-     SELECT (SELECT value FROM meta WHERE key = 'epoch') AS epoch,
-            (SELECT CAST(value AS INTEGER) FROM meta WHERE key = 'seq') AS top,
-            (SELECT COUNT(*) FROM picked) AS n,
-            (SELECT MAX(seq) FROM picked) AS last,
-            (SELECT json_group_array(json_object('seq', seq, 'page_id', page_id, 'kind', kind) ORDER BY seq) FROM picked) AS rows`,
+     SELECT e.value AS epoch, CAST(s.value AS INTEGER) AS top,
+            CASE WHEN ${moved} THEN (SELECT COUNT(*) FROM picked) ELSE 0 END AS n,
+            CASE WHEN ${moved} THEN (SELECT MAX(seq) FROM picked) END AS last,
+            CASE WHEN ${moved} THEN (SELECT json_group_array(json_object('seq', seq, 'page_id', page_id, 'kind', kind) ORDER BY seq) FROM picked)
+                 ELSE '[]' END AS rows
+     FROM meta e, meta s WHERE e.key = 'epoch' AND s.key = 'seq'`,
   ).bind(userId, since, CHANGES_PAGE).first<{ epoch: string; top: number; n: number; last: number | null; rows: string }>();
   const r = row!;
   const more = r.n === CHANGES_PAGE;
