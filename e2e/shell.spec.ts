@@ -2,7 +2,7 @@ import { expect, test, type Browser, type BrowserContext, type Locator, type Pag
 import { mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import {
-  anyRow, apiIn, createWatch, hoverClick, joinViaUi, MEMBER, OWNER, pageIdOf, row, secret, section, SHOTS, sidebar, teamspaceRow, titleBox, typeTitle,
+  anyRow, apiIn, comeBack, createWatch, hoverClick, joinViaUi, MEMBER, OWNER, pageIdOf, row, secret, section, SHOTS, sidebar, teamspaceRow, titleBox, typeTitle,
 } from './helpers';
 
 // Task 11: the web shell against `wrangler dev` with a fresh local D1
@@ -161,9 +161,11 @@ test('a private page stays hidden from a member; teamspace pages reach the membe
   await member.goto('/');
   await expect(row(member, TREE_TITLE)).toBeVisible();
 
-  // A new teamspace page shows up for the member within 3 s (changes polled every 2 s).
+  // A new teamspace page shows up for the member within 3 s of coming back to their window
+  // (switching back polls at once; a focused window polls every 10 s, R23).
   await hoverClick(teamspaceRow(owner, 'Genel').locator('> .row'), 'Sayfa ekle');
   await typeTitle(owner, 'Canlı sayfa');
+  await comeBack(member);
   await expect(row(member, 'Canlı sayfa')).toBeVisible({ timeout: 3_000 });
 });
 
@@ -172,7 +174,8 @@ test('dragging a page from Private into the teamspace shares it with the member'
   await row(owner, 'Gizli not').locator('> .row').dragTo(teamspaceRow(owner, 'Genel').locator('> .row'));
   await moved;
   await expect(teamspaceRow(owner, 'Genel').locator('[data-testid="page-row"][data-title="Gizli not"]')).toBeVisible();
-  await expect(row(member, 'Gizli not')).toBeVisible({ timeout: 5_000 });
+  // No nudge here: the member's focused window finds it at its next 10 s poll.
+  await expect(row(member, 'Gizli not')).toBeVisible({ timeout: 12_000 });
 });
 
 test('favorites: a starred page appears under Favorites and survives a reload', async () => {

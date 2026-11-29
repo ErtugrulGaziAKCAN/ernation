@@ -73,6 +73,20 @@ export async function signInViaUi(page: Page, who: { email: string; password: st
   await expect(page.getByTestId('sidebar')).toBeVisible({ timeout: 15_000 });
 }
 
+/**
+ * The user switches to another tab and back to this one: the page goes hidden
+ * and visible again, so its tree sync polls at once (web/src/shell/tree-sync.ts;
+ * Playwright keeps every page focused, so a bare focus event is no change).
+ */
+export async function comeBack(page: Page) {
+  await page.evaluate(() => {
+    Object.defineProperty(document, 'visibilityState', { value: 'hidden', configurable: true });
+    document.dispatchEvent(new Event('visibilitychange'));
+    delete (document as { visibilityState?: unknown }).visibilityState;
+    document.dispatchEvent(new Event('visibilitychange'));
+  });
+}
+
 export const sidebar = (page: Page) => page.getByTestId('sidebar');
 const TREES = '[data-testid="section-teamspaces"], [data-testid="section-shared"], [data-testid="section-private"]';
 /** A page row in the page trees (not its copies under Son açılanlar or Favoriler). */

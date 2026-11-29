@@ -4,7 +4,8 @@ import { buildModel, type Model } from './tree-model';
 import { createTreeSync, type TreeSync } from './tree-sync';
 
 // The page tree of the sidebar for components: the latest GET /api/tree as a
-// model, kept fresh by tree-sync (change-log polling with backoff).
+// model, kept fresh by tree-sync (change-log polling: 10 s focused, 60 s
+// visible, none hidden; with backoff).
 
 export type TreeState = { status: 'loading' | 'ready' | 'error'; tree: Tree | null; model: Model | null; error: string | null };
 
@@ -54,10 +55,16 @@ export function startTreeSync(): () => void {
     },
     fetchChanges: (since) => api.changes(since),
     onTree: (tree) => set({ status: 'ready', tree, model: buildModel(tree), error: null }),
-    isVisible: () => document.visibilityState === 'visible',
-    onVisibilityChange: (cb) => {
+    activity: () => (document.visibilityState !== 'visible' ? 'hidden' : document.hasFocus() ? 'focused' : 'visible'),
+    onActivityChange: (cb) => {
       document.addEventListener('visibilitychange', cb);
-      return () => document.removeEventListener('visibilitychange', cb);
+      window.addEventListener('focus', cb);
+      window.addEventListener('blur', cb);
+      return () => {
+        document.removeEventListener('visibilitychange', cb);
+        window.removeEventListener('focus', cb);
+        window.removeEventListener('blur', cb);
+      };
     },
   });
   sync = mine;

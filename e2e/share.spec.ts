@@ -2,7 +2,7 @@ import { expect, test, type Browser, type BrowserContext, type Page } from '@pla
 import { mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import {
-  anyRow, apiIn, createWatch, hoverClick, joinViaUi, MEMBER, OWNER, pageIdOf, row, section, SHOTS, sidebar, signInViaUi, teamspaceRow, titleBox, typeTitle,
+  anyRow, apiIn, comeBack, createWatch, hoverClick, joinViaUi, MEMBER, OWNER, pageIdOf, row, section, SHOTS, sidebar, signInViaUi, teamspaceRow, titleBox, typeTitle,
 } from './helpers';
 
 // Task 12: the Paylaş menu (Notion's levels, people, groups, guest invites,
@@ -110,6 +110,7 @@ test('the owner shares a private page with a member at "Yorum yapabilir"; it sho
   await expect(shareMenu(owner)).toHaveCount(0);
   await expect(paylas(owner)).toBeFocused();
 
+  await comeBack(member);
   await expect(section(member, 'shared').locator(`[data-testid="page-row"][data-title="${SHARED}"]`)).toBeVisible({ timeout: 10_000 });
   await row(member, SHARED).locator('> .row').click();
   await expect(titleBox(member)).toHaveText(SHARED);
@@ -131,6 +132,7 @@ test('"Erişim yok" takes the page away from the member at their next tree refre
   await expect(shareRow(owner, MEMBER.name)).toHaveCount(0);
   await owner.keyboard.press('Escape');
 
+  await comeBack(member);
   await expect(anyRow(member, SHARED)).toHaveCount(0, { timeout: 10_000 });
   await expect(member.getByText('Sayfa bulunamadı.')).toBeVisible();
   await member.goto(`/p/${sharedId}`);
@@ -256,6 +258,7 @@ test('a member creates a closed teamspace; another member sees it in the browser
   await owner.keyboard.press('Escape');
   await expect(settings).toHaveCount(0);
 
+  await comeBack(member2);
   await expect(teamspaceRow(member2, 'Kapalı Ekip')).toBeVisible({ timeout: 10_000 });
 
   // Leaving a teamspace from its settings closes the window.
