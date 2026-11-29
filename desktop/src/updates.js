@@ -8,7 +8,7 @@
 
 const fs = require('node:fs/promises');
 const { createReadStream, createWriteStream } = require('node:fs');
-const { Readable } = require('node:stream');
+const { Readable, Transform } = require('node:stream');
 const { pipeline } = require('node:stream/promises');
 const { execFile, spawn } = require('node:child_process');
 const { promisify } = require('node:util');
@@ -18,6 +18,11 @@ const path = require('node:path');
 
 const REPO = 'ErtugrulGaziAKCAN/ernation';
 const LATEST_URL = `https://api.github.com/repos/${REPO}/releases/latest`;
+const DOWNLOAD_PREFIX = `https://github.com/${REPO}/releases/download/`;
+// Where GitHub serves (or redirects) release assets from.
+const DOWNLOAD_HOSTS = new Set(['github.com', 'objects.githubusercontent.com', 'release-assets.githubusercontent.com']);
+const CONNECT_MS = 25000;
+const STALL_MS = 60000;
 const BUNDLE_NAME = 'ErNation.app';
 const BUNDLE_ID = 'app.ernation.desktop';
 const run = promisify(execFile);
@@ -49,7 +54,7 @@ function selectUpdate(release, current, platform, arch) {
   if (state !== 'uploaded' || !/^sha256:[a-f0-9]{64}$/.test(digest || '') || !(Number.isSafeInteger(size) && size > 0)) {
     throw new Error('The GitHub package size or SHA-256 digest is missing.');
   }
-  if (typeof url !== 'string' || !url.startsWith('https://')) throw new Error('The GitHub package has no download address.');
+  if (typeof url !== 'string' || !url.startsWith(`${DOWNLOAD_PREFIX}v${version}/`)) throw new Error('The GitHub package download address is not this repo\'s release.');
   const notes = typeof release.body === 'string' ? release.body.split('## Değişiklikler')[1] || '' : '';
   return { version, tag: `v${version}`, name, url, digest, size, notes: notes.trim().slice(0, 2000) };
 }
@@ -81,24 +86,94 @@ async function verifyDownload(file, { size, digest }) {
   if (`sha256:${hash.digest('hex')}` !== digest) throw new Error('The update package failed its SHA-256 check.');
 }
 
-/** Streams the asset into a fresh temp dir and verifies it; the dir is removed again on any failure. */
-async function downloadUpdate(candidate, fetchFn = fetch) {
+/**
+ * Streams the asset into a fresh temp dir and verifies it; the dir is removed
+ * again on any failure. There is no overall deadline (the Mac zip is over
+ * 200 MB): the connection must answer within `connectMs` and then may not go
+ * `stallMs` without a byte. The final address after redirects must be one of
+ * GitHub's asset hosts, and the download stops once it outgrows the size
+ * GitHub reported.
+ */
+async function downloadUpdate(candidate, fetchFn = fetch, { connectMs = CONNECT_MS, stallMs = STALL_MS } = {}) {
   const directory = await fs.mkdtemp(path.join(tmpdir(), 'ernation-update-'));
   const file = path.join(directory, candidate.name);
+  const controller = new AbortController();
+  let timer = null;
+  let stalled = false;
+  const arm = (ms) => {
+    clearTimeout(timer);
+    timer = setTimeout(() => { stalled = true; controller.abort(); }, ms);
+  };
   try {
+    arm(connectMs);
     const response = await request(fetchFn, candidate.url, {
       headers: { Accept: 'application/octet-stream' },
       redirect: 'follow',
-      signal: AbortSignal.timeout(240000),
+      signal: controller.signal,
     });
     if (!response.ok || !response.body) throw new Error(`The update download failed (${response.status}).`);
-    await pipeline(Readable.fromWeb(response.body), createWriteStream(file));
+    let host = '';
+    try { host = new URL(response.url).hostname; } catch { /* no final address */ }
+    if (!DOWNLOAD_HOSTS.has(host)) throw new Error('The update download was redirected away from GitHub.');
+    arm(stallMs);
+    let written = 0;
+    const guard = new Transform({
+      transform(chunk, _encoding, callback) {
+        written += chunk.length;
+        if (written > candidate.size) return callback(new Error('The update package is larger than GitHub reported.'));
+        arm(stallMs);
+        return callback(null, chunk);
+      },
+    });
+    try {
+      await pipeline(Readable.fromWeb(response.body), guard, createWriteStream(file), { signal: controller.signal });
+    } catch (error) {
+      if (stalled) throw new Error(`The update download stalled (no data for ${Math.round(stallMs / 1000)} s).`);
+      throw error;
+    }
+    clearTimeout(timer);
     await verifyDownload(file, candidate);
     return { file, directory };
   } catch (error) {
+    clearTimeout(timer);
+    controller.abort();
     await fs.rm(directory, { recursive: true, force: true });
     throw error;
   }
+}
+
+/** How long to wait before downloading again after `failures` failed downloads in a row: 1 h, 2 h, 4 h … at most 24 h. */
+function downloadBackoffMs(failures) {
+  if (!(failures > 0)) return 0;
+  return Math.min(2 ** (failures - 1), 24) * 60 * 60 * 1000;
+}
+
+/** The installed macOS bundle for Electron's app path (…/ErNation.app/Contents/Resources/app.asar). */
+const bundlePath = (appPath) => path.resolve(appPath, '../../..');
+
+/**
+ * Removes update leftovers older than `maxAgeMs`: directories directly in each
+ * `dir` whose name starts with its `prefix` (a finished Windows handoff, a
+ * macOS stage left by a timed-out or rolled-back swap). Symlinks and files are
+ * never touched. Returns the removed paths.
+ */
+async function pruneUpdateLeftovers(places, { now = Date.now(), maxAgeMs = 60 * 60 * 1000 } = {}) {
+  const removed = [];
+  for (const { dir, prefix } of places) {
+    let entries;
+    try { entries = await fs.readdir(dir, { withFileTypes: true }); } catch { continue; }
+    for (const entry of entries) {
+      if (!entry.name.startsWith(prefix) || !entry.isDirectory()) continue;
+      const full = path.join(dir, entry.name);
+      try {
+        const stat = await fs.lstat(full);
+        if (!stat.isDirectory() || stat.isSymbolicLink() || now - stat.mtimeMs < maxAgeMs) continue;
+        await fs.rm(full, { recursive: true, force: true });
+        removed.push(full);
+      } catch { /* in use or gone: next start */ }
+    }
+  }
+  return removed;
 }
 
 function startDetached(executable, args) {
@@ -147,7 +222,7 @@ async function prepareInstall(download, candidate, appPath) {
     await startDetached(download.file, []);
     return;
   }
-  const bundle = path.resolve(appPath, '../../..');
+  const bundle = bundlePath(appPath);
   if (path.basename(bundle) !== BUNDLE_NAME) throw new Error('The installed ErNation app bundle was not found.');
   const stage = await fs.mkdtemp(path.join(path.dirname(bundle), '.ernation-update-'));
   const replacement = path.join(stage, BUNDLE_NAME);
@@ -166,4 +241,7 @@ async function prepareInstall(download, candidate, appPath) {
   }
 }
 
-module.exports = { REPO, compareVersions, selectUpdate, verifyDownload, checkUpdate, downloadUpdate, prepareInstall };
+module.exports = {
+  REPO, compareVersions, selectUpdate, verifyDownload, checkUpdate, downloadUpdate, downloadBackoffMs,
+  bundlePath, pruneUpdateLeftovers, prepareInstall,
+};

@@ -182,6 +182,12 @@ body.resizing {
   z-index: 1;
   -webkit-app-region: drag;
 }
+/* Overlays over the drag areas (menus, dialogs, toasts) must stay clickable. */
+:root[data-desktop='darwin'] .popover,
+:root[data-desktop='darwin'] .modal-backdrop,
+:root[data-desktop='darwin'] .toasts {
+  -webkit-app-region: no-drag;
+}
 
 /* Desktop app: a new shell version is downloaded and ready (DesktopUpdateBar). */
 .desktop-update {

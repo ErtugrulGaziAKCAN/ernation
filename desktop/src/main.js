@@ -10,15 +10,18 @@ const { app, BrowserWindow, Menu, ipcMain, nativeTheme, session, shell } = requi
 const path = require('node:path');
 const fs = require('node:fs');
 const { appOrigin, classify } = require('./urls');
-const { checkUpdate, downloadUpdate, prepareInstall } = require('./updates');
+const { checkUpdate, downloadUpdate, downloadBackoffMs, bundlePath, pruneUpdateLeftovers, prepareInstall } = require('./updates');
+const { tmpdir } = require('node:os');
 
 const ORIGIN = appOrigin(process.env);
 const isMac = process.platform === 'darwin';
 
 let win = null;
 let update = { status: 'idle' };
-let updateCandidate = null;
 let prepared = null; // { candidate, download } once the new version is downloaded and verified
+let refreshing = false;
+let downloadFailures = 0;
+let retryDownloadAt = 0; // after failed downloads the hourly check waits: 1 h, 2 h, 4 h … 24 h
 
 function push() {
   if (!win || win.isDestroyed()) return;
@@ -31,35 +34,55 @@ async function dropPrepared() {
   prepared = null;
 }
 
-async function refreshUpdate() {
-  if (!app.isPackaged || ['checking', 'downloading', 'installing'].includes(update.status)) return update;
-  const previous = update;
-  update = { status: 'checking', version: previous.version };
-  push();
+/**
+ * Checks GitHub and downloads a newer version. With a version already
+ * prepared the check is quiet: the bar keeps showing 'ready' unless an even
+ * newer version turns up. A manual check (update:check) skips the backoff.
+ */
+async function refreshUpdate({ manual = false } = {}) {
+  if (!app.isPackaged || refreshing || update.status === 'installing') return update;
+  if (!manual && Date.now() < retryDownloadAt) return update;
+  refreshing = true;
+  if (!prepared) {
+    update = { status: 'checking' };
+    push();
+  }
+  let downloading = false;
   try {
     const candidate = await checkUpdate(app.getVersion());
     if (!candidate) {
       await dropPrepared();
-      updateCandidate = null;
       update = { status: 'idle' };
-    } else if (prepared && prepared.candidate.version === candidate.version) {
-      update = previous;
-    } else {
+    } else if (!prepared || prepared.candidate.version !== candidate.version) {
       await dropPrepared();
-      updateCandidate = candidate;
       update = { status: 'downloading', version: candidate.version, notes: candidate.notes };
       push();
+      downloading = true;
       const download = await downloadUpdate(candidate);
       prepared = { candidate, download };
+      downloadFailures = 0;
+      retryDownloadAt = 0;
       update = { status: 'ready', version: candidate.version, notes: candidate.notes };
     }
   } catch (error) {
-    // A failed check or download is retried on the next hourly check; the bar stays hidden.
-    updateCandidate = prepared ? prepared.candidate : null;
-    update = prepared ? previous : { status: 'error', message: error.message };
+    if (downloading) {
+      downloadFailures += 1;
+      retryDownloadAt = Date.now() + downloadBackoffMs(downloadFailures);
+    }
+    // A prepared version stays offered; otherwise the bar stays hidden (no version) until a later check.
+    if (!prepared) update = { status: 'error', message: error.message };
+  } finally {
+    refreshing = false;
   }
   push();
   return update;
+}
+
+/** Old update leftovers: a finished Windows handoff in the temp dir, a macOS stage next to the bundle. */
+function pruneLeftovers() {
+  const places = [{ dir: tmpdir(), prefix: 'ernation-update-' }];
+  if (isMac) places.push({ dir: path.dirname(bundlePath(app.getAppPath())), prefix: '.ernation-update-' });
+  pruneUpdateLeftovers(places).catch(() => {});
 }
 
 async function installUpdate() {
@@ -75,7 +98,6 @@ async function installUpdate() {
     app.quit();
   } catch (error) {
     await dropPrepared();
-    updateCandidate = null;
     // The version is kept so the bar can say the install failed.
     update = { status: 'error', version: candidate.version, message: error.message };
     push();
@@ -89,7 +111,7 @@ function fromApp(event) {
   return !!frame && classify(frame.url, ORIGIN) === 'app';
 }
 
-ipcMain.handle('update:check', (event) => (fromApp(event) ? refreshUpdate() : null));
+ipcMain.handle('update:check', (event) => (fromApp(event) ? refreshUpdate({ manual: true }) : null));
 ipcMain.handle('update:install', (event) => (fromApp(event) ? installUpdate() : null));
 
 function openOutside(url) {
@@ -192,8 +214,9 @@ if (!app.requestSingleInstanceLock()) {
     buildMenu();
     createWindow();
     if (app.isPackaged) {
-      setTimeout(refreshUpdate, 10 * 1000).unref();
-      setInterval(refreshUpdate, 60 * 60 * 1000).unref();
+      pruneLeftovers();
+      setTimeout(() => refreshUpdate(), 10 * 1000).unref();
+      setInterval(() => refreshUpdate(), 60 * 60 * 1000).unref();
     }
     app.on('activate', () => { if (BrowserWindow.getAllWindows().length === 0) createWindow(); });
   });
