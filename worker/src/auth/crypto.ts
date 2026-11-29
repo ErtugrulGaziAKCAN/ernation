@@ -14,6 +14,13 @@ export function fromBase64url(s: unknown, bytes: number): Uint8Array<ArrayBuffer
   return out.length === bytes ? out : null;
 }
 
+/** Decode base64url of any length up to `maxChars`; null when the text is not base64url. */
+export function decodeBase64url(s: unknown, maxChars: number): Uint8Array<ArrayBuffer> | null {
+  if (typeof s !== 'string' || s.length === 0 || s.length > maxChars || s.length % 4 === 1 || !/^[A-Za-z0-9_-]+$/.test(s)) return null;
+  const b64 = s.replace(/-/g, '+').replace(/_/g, '/');
+  return Uint8Array.from(atob(b64 + '='.repeat((4 - (b64.length % 4)) % 4)), (c) => c.charCodeAt(0));
+}
+
 /** 32 random bytes as base64url (43 chars): invite and session tokens. */
 export function randomToken(): string {
   return toBase64url(crypto.getRandomValues(new Uint8Array(32)));

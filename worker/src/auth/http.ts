@@ -19,3 +19,10 @@ export function normalizeEmail(v: unknown): string | null {
   const e = v.trim().toLowerCase();
   return e.length <= 254 && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(e) ? e : null;
 }
+
+/** A display name without control characters, at most 100 code points (emoji stay whole); null if empty. */
+export function cleanName(v: unknown): string | null {
+  if (typeof v !== 'string') return null;
+  const n = Array.from(v.replace(/\p{Cc}/gu, '').trim()).slice(0, 100).join('').trim();
+  return n || null;
+}

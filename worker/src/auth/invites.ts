@@ -64,12 +64,66 @@ type InviteRow = {
   user_id: string | null; user_name: string | null; user_role: Role | null; user_created_at: number | null; disabled_at: number | null;
 };
 
+// Every write of a claim runs only while invite ?h is still unused and
+// unexpired, and a bootstrap invite only while no account other than ?u exists.
+const live = (h: number, n: number, u: number) =>
+  `token_hash = ?${h} AND used_at IS NULL AND expires_at > ?${n}
+   AND (created_by <> '${BOOTSTRAP}' OR NOT EXISTS (SELECT 1 FROM users WHERE id <> ?${u}))`;
+const valid = (h: number, n: number, u: number) => `EXISTS (SELECT 1 FROM invites WHERE ${live(h, n, u)})`;
+
+export type ClaimResult =
+  | { ok: true; userId: string; sessionToken: string }
+  /** used: the invite was no longer live; taken: the email has an account; sub_taken: the Google account is linked to another one. */
+  | { ok: false; reason: 'used' | 'taken' | 'sub_taken' };
+
+/**
+ * The single-use claim shared by every way of using an invite: `writes` (each
+ * guarded by the invite being live), a web session, forgetting the email's
+ * login misses and marking the invite used, all in one batch (one transaction).
+ * It succeeded only when this call marked the invite used, so two racing
+ * claims cannot both win.
+ */
+async function claim(db: D1Database, hash: string, userId: string, email: string, now: number, writes: D1PreparedStatement[]): Promise<ClaimResult> {
+  const session = await newSession(db, userId, 'web', now);
+  const stmts = [
+    ...writes,
+    db.prepare(
+      `INSERT INTO sessions (token_hash, user_id, created_at, expires_at, last_seen_at, client)
+       SELECT ?1, ?2, ?3, ?4, ?3, 'web' WHERE ${valid(5, 3, 2)}`,
+    ).bind(session.hash, userId, now, session.expiresAt, hash),
+    clearAttempts(db, email),
+    db.prepare(`UPDATE invites SET used_at = ?1 WHERE ${live(2, 1, 3)}`).bind(now, hash, userId),
+  ];
+  let results: D1Result[];
+  try {
+    results = await db.batch(stmts);
+  } catch (e) {
+    const msg = String(e);
+    if (msg.includes('UNIQUE')) return { ok: false, reason: msg.includes('google_sub') ? 'sub_taken' : 'taken' };
+    throw e;
+  }
+  return results.at(-1)?.meta.changes === 1 ? { ok: true, userId, sessionToken: session.token } : { ok: false, reason: 'used' };
+}
+
+export type NewAccount = { name: string; pwSalt: string | null; pwHash: string | null; googleSub: string | null };
+
+/**
+ * Create the account invite `hash` names (its email and role come from the
+ * invite row) with a web session, through the single-use claim.
+ */
+export async function claimInviteForNewUser(db: D1Database, hash: string, email: string, account: NewAccount, now = Date.now()): Promise<ClaimResult> {
+  const userId = crypto.randomUUID();
+  const insert = db.prepare(
+    `INSERT INTO users (id, email, name, role, pw_salt, pw_hash, google_sub, created_at)
+     SELECT ?1, email, ?2, role, ?3, ?4, ?7, ?5 FROM invites WHERE ${live(6, 5, 1)}`,
+  ).bind(userId, account.name, account.pwSalt, account.pwHash, now, hash, account.googleSub);
+  return claim(db, hash, userId, email, now, [insert]);
+}
+
 /**
  * Use an invite: a new email gets an account with the invite's role; an
  * existing account (reset link) gets the new salt + key hash and loses its old
- * sessions. Either way a web session is created. Every write is guarded by the
- * invite still being unused and unexpired inside one batch (one transaction),
- * so two racing joins cannot both succeed.
+ * sessions. Either way a web session is created through the single-use claim.
  */
 export async function joinInvite(
   db: D1Database,
@@ -92,14 +146,7 @@ export async function joinInvite(
   if (inv.created_by === BOOTSTRAP && inv.has_users) fail(410, 'Bu kurulum daveti artık geçerli değil; çalışma alanı kurulmuş.');
 
   const pwHash = await hashKey(input.key);
-  // Every write below runs only while the invite is still unused and unexpired,
-  // and a bootstrap invite only while no account other than this one exists.
-  const live = (h: number, n: number, u: number) =>
-    `token_hash = ?${h} AND used_at IS NULL AND expires_at > ?${n}
-     AND (created_by <> '${BOOTSTRAP}' OR NOT EXISTS (SELECT 1 FROM users WHERE id <> ?${u}))`;
-  const valid = (h: number, n: number, u: number) => `EXISTS (SELECT 1 FROM invites WHERE ${live(h, n, u)})`;
-  const stmts: D1PreparedStatement[] = [];
-  let userId: string;
+  let result: ClaimResult;
   let role: Role = inv.role;
   if (inv.user_id) {
     // Only a link made after the account existed (a reset) may set its password;
@@ -108,40 +155,21 @@ export async function joinInvite(
       fail(409, 'Bu e-postayla kayıtlı bir hesap zaten var.');
     }
     if (inv.disabled_at !== null) fail(403, 'Bu hesap devre dışı.');
-    userId = inv.user_id;
+    const userId = inv.user_id;
     role = inv.user_role ?? inv.role;
-    stmts.push(
+    result = await claim(db, hash, userId, inv.email, now, [
       db.prepare(`UPDATE users SET pw_salt = ?1, pw_hash = ?2, name = COALESCE(?3, name) WHERE id = ?4 AND ${valid(5, 6, 4)}`)
         .bind(input.salt, pwHash, input.name, userId, hash, now),
       db.prepare(`DELETE FROM sessions WHERE user_id = ?1 AND ${valid(2, 3, 1)}`).bind(userId, hash, now),
-    );
+    ]);
   } else {
     if (!input.name) fail(400, 'Adınızı yazın.');
-    userId = crypto.randomUUID();
-    stmts.push(
-      db.prepare(
-        `INSERT INTO users (id, email, name, role, pw_salt, pw_hash, created_at)
-         SELECT ?1, email, ?2, role, ?3, ?4, ?5 FROM invites WHERE ${live(6, 5, 1)}`,
-      ).bind(userId, input.name, input.salt, pwHash, now, hash),
-    );
+    result = await claimInviteForNewUser(db, hash, inv.email, { name: input.name, pwSalt: input.salt, pwHash, googleSub: null }, now);
   }
-  const session = await newSession(db, userId, 'web', now);
-  stmts.push(
-    db.prepare(
-      `INSERT INTO sessions (token_hash, user_id, created_at, expires_at, last_seen_at, client)
-       SELECT ?1, ?2, ?3, ?4, ?3, 'web' WHERE ${valid(5, 3, 2)}`,
-    ).bind(session.hash, userId, now, session.expiresAt, hash),
-    clearAttempts(db, inv.email),
-    db.prepare(`UPDATE invites SET used_at = ?1 WHERE ${live(2, 1, 3)}`).bind(now, hash, userId),
-  );
-  let results: D1Result[];
-  try {
-    results = await db.batch(stmts);
-  } catch (e) {
-    if (String(e).includes('UNIQUE')) fail(409, 'Bu e-postayla kayıtlı bir hesap zaten var.');
-    throw e;
+  if (!result.ok) {
+    if (result.reason === 'used') fail(410, 'Bu davet bağlantısı kullanılmış.');
+    fail(409, 'Bu e-postayla kayıtlı bir hesap zaten var.');
   }
-  if (results.at(-1)?.meta.changes !== 1) fail(410, 'Bu davet bağlantısı kullanılmış.');
-  const user: User = { id: userId, email: inv.email, name: input.name ?? inv.user_name ?? '', role };
-  return { user, sessionToken: session.token };
+  const user: User = { id: result.userId, email: inv.email, name: input.name ?? inv.user_name ?? '', role };
+  return { user, sessionToken: result.sessionToken };
 }
