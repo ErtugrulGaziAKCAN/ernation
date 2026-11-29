@@ -1,10 +1,10 @@
 # ErNation — tasarım (spec)
 
-Tarih: 2026-11-29 · Durum: onay bekliyor · Sahip: Ertuğrul Gazi
+Tarih: 2026-11-29 · Güncelleme: 2026-11-29 (Notion eşdeğerliği) · Durum: onay bekliyor · Sahip: Ertuğrul Gazi
 
 ## 1. Amaç
 
-ErNation, ekibin Notion yerine kullanacağı **ücretsiz, yalnız ekibe açık, ticari olmayan** bir çalışma alanıdır. Notion'un ekibin kullandığı her şeyini Notion'a benzeyen bir arayüzle sunar: sayfa ağacı, blok editörü, alan türleriyle tablolar, ilişkiler, formüller, görünümler, aynı anda birlikte düzenleme, yorumlar ve bahsetmeler, sekmeler. Web'de ve Mac/Windows uygulaması olarak çalışır; uygulama repo güncellendikçe kendini günceller.
+ErNation, ekibin Notion yerine kullanacağı **ücretsiz, yalnız ekibe açık, ticari olmayan** bir çalışma alanıdır. Amaç Notion'un **birebir benzeri**dir: hem içerideki sistem (sayfa ağacı, teamspace'ler, özel sayfalar, paylaşım ve izin seviyeleri, blok editörü, alan türleriyle veritabanları, ilişkiler, Formüller 2.0, görünümler, birlikte düzenleme, yorumlar, bahsetmeler, Gelen Kutusu, sekmeler) hem de görünüm Notion'daki gibidir. Notion'un ücretli planlardaki özellikleri de dahildir (bizde ücretsiz). Özelliklerin tam listesi, Notion'daki davranışları ve hangi aşamada/planda yapılacakları: [`2026-11-29-ernation-notion-parity.md`](2026-11-29-ernation-notion-parity.md). Web'de ve Mac/Windows uygulaması olarak çalışır; uygulama repo güncellendikçe kendini günceller.
 
 Neden: Notion'un ücretsiz takım planı mevcut içerik boyutunu (~4.900 tablo satırı + sayfalar) taşımıyor, ekip Pro'ya mecbur kalıyor.
 
@@ -18,7 +18,7 @@ Neden: Notion'un ücretsiz takım planı mevcut içerik boyutunu (~4.900 tablo s
 
 ### Kapsam dışı
 
-AI sohbeti; herkese açık sayfa yayınlama; entegrasyon mağazası; e-posta bildirimleri (domain gerektirir); kod imzalama (ücretli); birden çok çalışma alanı.
+AI özellikleri (sohbet, AI blokları, AI alanları, ajanlar); Gmail/Slack gibi üçüncü taraf hizmetlere bağlanan buton ve otomasyon eylemleri; mobil uygulamalar; SSO/SAML/SCIM; faturalama ve planlar; e-posta bildirimleri (domain gerektirir); kod imzalama (ücretli); birden çok çalışma alanı. Herkese açık sayfa yayınlama Aşama 2'dedir.
 
 ## 2. Kararlar ve gerekçeleri
 
@@ -31,6 +31,8 @@ AI sohbeti; herkese açık sayfa yayınlama; entegrasyon mağazası; e-posta bil
 | Birlikte düzenleme: Yjs + `y-partyserver` (Cloudflare) | DO üzerinde uyku destekli Yjs sunucusu; Cloudflare'in kendi deposunda bakılıyor. |
 | MCP: `agents` paketinin `createMcpHandler`'ı (Streamable HTTP, durumsuz) | Resmî yol; DO gerektirmez. Claude Code, Codex ve Cursor başlıkla (Bearer) bağlanabiliyor. |
 | Repo herkese açık (`ErtugrulGaziAKCAN/ernation`) | Veri ve anahtar repoda yok. GitHub Actions sınırsız/ücretsiz (macOS dahil), uygulama güncellemesi GitHub oturumu istemez. |
+| Lisans GPL-3.0-or-later | Repo zaten herkese açık ve ticari değil; GPL, BlockNote'un `xl-*` paketlerini (çoklu sütun, PDF/DOCX dışa aktarma) ücretsiz kullanmayı mümkün kılar. Ekibin Notion sayfalarında sütunlar kullanılıyor. |
+| Görünüm Notion'un benzeri, kendi kodumuzla | Yerleşim, ölçüler, renk paleti ve davranış Notion'daki gibi; değerler özellik listesinin "Görsel tasarım değerleri" bölümünde. Notion'un logosu, adı, ikon dosyaları ve kodu kullanılmaz; ikonlar Lucide (ISC), yazı tipleri açık lisanslı. |
 | Masaüstü: Electron ince kabuk, arayüz sunucudan | Arayüz değişiklikleri anında herkese gelir; kabuk nadiren değişir ve kendini günceller. |
 
 ## 3. Mimari
@@ -68,18 +70,21 @@ AI sohbeti; herkese açık sayfa yayınlama; entegrasyon mağazası; e-posta bil
 
 Her şey bir **sayfa**dır (Notion modeli). Veritabanı da bir sayfadır; satırları onun alt sayfalarıdır.
 
-- `users(id, email UNIQUE, name, avatar, role: owner|member|guest, google_sub, pw_salt, pw_hash, created_at, disabled_at)`
-- `invites(token_hash, email, role, created_by, expires_at, used_at)`
+- `users(id, email UNIQUE, name, avatar, role: owner|membership_admin|member|guest, google_sub, pw_salt, pw_hash, prefs JSON, created_at, disabled_at)`
+- `invites(token_hash, email, role, page_id?, level?, created_by, expires_at, used_at)` — misafir daveti bir sayfaya ve seviyeye bağlı olabilir
+- `teamspaces(id, name, icon, description, access: open|closed|private, is_default, created_by, created_at, archived_at)`, `teamspace_members(teamspace_id, user_id, role: owner|member, position)`
+- `acl_grants(acl_id, principal, level)` — izinler (bkz. §7)
+- `favorites(user_id, page_id, position)`
 - `sessions(token_hash, user_id, created_at, expires_at, last_seen_at, client: web|desktop)`
 - `api_tokens(token_hash, user_id, label, created_at, last_used_at, revoked_at)` — AI ajanları ve araçlar için
-- `pages(id UUID, parent_id, parent_kind: workspace|page|database, kind: page|database|row, title, icon, cover, position (kesirli sıra), props JSON (yalnız satırlar), computed JSON (formül/roll-up sonuçları), content_md, content_text, created_by, created_at, edited_by, edited_at, trashed_at, seq)`
+- `pages(id UUID, parent_id, parent_kind: teamspace|private|page|database, kind: page|database|row, space_kind: teamspace|private, space_id, acl_id, perm_custom, locked, title, icon, cover, position (kesirli sıra), props JSON (yalnız satırlar), computed JSON (formül/roll-up sonuçları), content_md, content_text, created_by, created_at, edited_by, edited_at, trashed_at, seq)`
 - `databases(page_id, schema JSON, views JSON, next_unique_id)`
   - Alan türleri: title, rich_text, number, select, multi_select, status (gruplarıyla), checkbox, date (aralık ve saat), url, email, phone, people, files, relation (iki yönlü, eş alan kimliği), rollup, formula, unique_id (önek + sayaç), created_time, created_by, last_edited_time, last_edited_by.
-  - Görünüm: `{ id, name, type: table|board|list, filter, sorts, group_by, hidden, widths, order }`.
+  - Görünüm: `{ id, name, type: table|board|list|chart|form (Aşama 2: calendar|timeline|gallery|map|feed|dashboard), filter (iç içe gruplar), sorts, group_by, sub_group_by, calculations, hidden, widths, order, open_in: side|center|full, … }`; bağlı (linked) görünümler başka bir sayfanın içinde aynı veritabanını gösterir.
 - `comments(id, page_id, thread_id, block_id?, author_id, body (zengin metin), created_at, edited_at, resolved_at)`
 - `notifications(id, user_id, kind: mention|comment|reply, page_id, comment_id?, actor_id, created_at, read_at)`
-- `changes(seq PK, page_id, kind, actor_id, at)` — Atlas ve açık istemciler için değişiklik günlüğü (Atlas'taki `/api/changes` düzeninin aynısı)
-- `history(page_id, at, actor_id, snapshot)` — 30 gün; sayfa başına en fazla 10 dakikada bir
+- `changes(seq PK, page_id, kind, actor_id, at, acl_id)` — Atlas ve açık istemciler için değişiklik günlüğü (Atlas'taki `/api/changes` düzeninin aynısı); herkes yalnız görebildiği `acl_id`'lerin satırlarını alır
+- `history(page_id, at, actor_id, snapshot)` — Notion'daki gibi düzenleme sırasında 10 dakikada bir ve son düzenlemeden 2 dakika sonra; süre sınırı yok (kota %70'i geçerse 1 yıldan eski sürümler günde bire seyreltilir)
 - `pages_fts` (FTS5: title + content_text)
 - `files(id, page_id, name, mime, size, chunks, created_by, created_at)`
 
@@ -92,22 +97,24 @@ Her şey bir **sayfa**dır (Notion modeli). Veritabanı da bir sayfadır; satır
 
 ## 5. Formül motoru (`shared/formula`)
 
-Notion formül dilinin ekipte kullanılan alt kümesi; formül metinleri Notion'dan aynen kopyalanır.
+Notion **Formüller 2.0**'ın tamamı; formül metinleri Notion'dan aynen kopyalanır.
 
-- Sözdizimi: sabitler, `prop("…")`, `let(...)`, `if`, `and/or/not`, `== != < <= > >=`, `+ - * /`, metot zinciri (`.filter(current…)`, `.length()`, `.map`, `.includes`, `.join`).
-- Fonksiyonlar: `round, floor, ceil, abs, min, max, format, toNumber, repeat, concat, length, contains, replace, empty, now, dateBetween, dateAdd, formatDate, style` (renk ve kalın/italik çıktısı).
-- Roll-up fonksiyonları: count, count_values, checked, unchecked, percent_checked, sum, average, min, max, show_original.
-- Bilinmeyen fonksiyon hatası hücrede gösterilir, uygulama çökmez.
+- Türler: number, text, boolean, date, list, person, page (ilişkiden gelen sayfalar, `.prop("…")` zinciriyle).
+- Sözdizimi: sabitler, `prop("…")`, `let`/`lets`, `if`/`ifs`, mantık ve karşılaştırma işleçleri, aritmetik, metot zinciri, lambda'lar (`map`, `filter`, `find`, `some`, `every`, `sort` içinde `current`/`index`).
+- Fonksiyonlar: Notion'un yayımladığı bütün fonksiyon aileleri (metin, sayı, tarih, liste, mantık, kişi, `style`/`link` gibi biçim çıktıları); tam liste özellik listesindeki "Formüller 2.0" bölümünde.
+- Roll-up: Notion'daki bütün hesaplama fonksiyonları (count, count_values, unique, empty, not_empty, percent_*, checked, unchecked, sum, average, median, min, max, range, earliest/latest date, date range, show_original, show_unique).
+- Bilinmeyen fonksiyon ya da tür hatası hücrede Notion'daki gibi gösterilir, uygulama çökmez.
 - Kabul: taşımadaki her satır için Notion'un hesapladığı formül/roll-up değeri ile motorun sonucu aynı olmalı (karşılaştırma raporu).
 
 ## 6. Arayüz
 
-- **Kenar çubuğu:** arama (⌘K), Gelen Kutusu, Ayarlar, Favoriler, sayfa ağacı (sürükle-bırak, "+" alt sayfa, sağ tık menüsü), Çöp kutusu; genişlik ayarı, daraltma.
+- **Kenar çubuğu (Notion sırası):** çalışma alanı menüsü, Ara (⌘K/⌘P), Ana sayfa, Gelen Kutusu; bölümler **Favoriler**, **Teamspace'ler**, **Paylaşılanlar**, **Özel**; Ayarlar, Şablonlar, Çöp kutusu. Sayfa ağacında sürükle-bırak (bölümler arasında da), "+" alt sayfa, "⋯" menüsü; genişlik ayarı, daraltma (⌘\\).
+- **Üst çubuk:** breadcrumb, düzenleyenlerin avatarları, **Paylaş** menüsü, yorumlar, geçmiş, favori yıldızı, "⋯" (yazı tipi, küçük metin, tam genişlik, kilitle, geçmiş, dışa aktar, taşı, sil).
 - **Sekmeler:** üst şerit; ⌘T, ⌘W, orta tık yeni sekme, sekmeler kalıcı. Web ve masaüstünde aynı.
 - **Sayfa:** kapak, simge, başlık, BlockNote editörü: `/` menüsü, başlıklar, listeler, yapılacaklar, toggle, alıntı, callout, kod (renklendirme), tablo, görsel/dosya, ayraç; `@` kişi/sayfa/tarih; `[[` sayfa bağlantısı; Markdown kısayolları; canlı imleçler; metin parçasına yorum.
-- **Veritabanı:** görünüm sekmeleri (tablo/pano/liste), filtre, sıralama, gruplama, alan menüsü (tür değiştirme, seçenek renkleri), hücrede düzenleme, alt satır toplamları, sanal kaydırma (3.000+ satır), satırı yan panelde veya tam sayfa açma.
+- **Veritabanı:** görünüm sekmeleri (tablo/pano/liste/grafik/form; Aşama 2'de takvim, zaman çizelgesi, galeri, harita, akış, pano), sayfa içine bağlı görünümler, filtre (gelişmiş gruplar), sıralama, gruplama ve alt gruplama, alan menüsü (tür değiştirme, seçenek renkleri), hücrede düzenleme, alt satır toplamları, sanal kaydırma (3.000+ satır), satırı yan panelde veya tam sayfa açma.
 - **Gelen Kutusu:** bahsetmeler, yorumlar, yanıtlar; okunmadı işareti.
-- **Ayarlar:** profil, tema (açık/koyu/sistem), erişim anahtarları (oluştur/iptal), üyeler ve davetler (yalnız sahip), dışa aktarma.
+- **Ayarlar (Notion'daki gibi sol listeli pencere):** Hesabım, Tercihler (tema açık/koyu/sistem, hafta başlangıcı, saat dilimi), Bağlantılar (erişim anahtarları), Kişiler (üyeler, misafirler, bekleyen davetler), Teamspace'ler, dışa aktarma.
 - Türkçe arayüz; metinler tek dosyada (ileride İngilizce).
 
 ## 7. Giriş ve yetki
@@ -116,7 +123,13 @@ Notion formül dilinin ekipte kullanılan alt kümesi; formül metinleri Notion'
 - **Google ile giriş:** Google OAuth istemcisi (ücretsiz, kart yok); e-posta davetle eşleşmeli.
 - **E-posta + şifre:** tarayıcı şifreden PBKDF2 özeti üretir (yüksek tur sayısı, kullanıcıya özel tuz), sunucu bunun SHA-256 özetini saklar; sunucu işlemcisi 10 ms sınırında kalır. Şifre sıfırlama: sahibin verdiği tek kullanımlık bağlantı.
 - Oturum: `HttpOnly; Secure; SameSite=Lax` çerez, 30 gün kayar süre; masaüstü aynı çerezi kullanır.
-- Roller: sahip (her şey), üye (okur/yazar), misafir (yalnız okur). Sayfa bazında izin Aşama 2.
+- **Çalışma alanı rolleri (Notion'daki gibi):** sahip (ayarlar, roller, misafir ayarları), üyelik yöneticisi (üye/misafir ekler, çıkarır; sahip yapamaz), üye, misafir (yalnız kendisiyle paylaşılan sayfaları görür). Davet bağlantısını sahip ve üyelik yöneticisi oluşturur; sayfa paylaşırken bilinmeyen bir e-posta girilirse o sayfaya bağlı bir misafir daveti oluşur.
+- **Teamspace'ler:** açık (her üye görür, katılır), kapalı (listede görünür, davetle katılınır), özel (üye olmayana görünmez). Teamspace sahipleri; sahipler/üyeler/diğer herkes için varsayılan seviyeler; varsayılan teamspace'e her yeni üye eklenir; silinmez, arşivlenir.
+- **Özel bölüm:** herkesin kendi özel sayfaları vardır; bunları ve altındaki her şeyi yalnız sahibi görür. Çalışma alanı sahibi de göremez (yedeklerde bulunur). Özel bir sayfa sürüklenerek teamspace'e taşınabilir, teamspace'ten bir sayfa özel bölüme alınabilir (o sayfada başkalarının erişimi kalkar).
+- **Sayfa izin seviyeleri:** Tam erişim (düzenle + paylaş), Düzenleyebilir, İçerik düzenleyebilir (yalnız veritabanı satırları ve değerleri; yapı, görünüm, filtre değil), Yorum yapabilir, Görüntüleyebilir, Erişim yok.
+- **Devralma:** alt sayfa izinlerini üstünden alır. Paylaş menüsünden bir alt sayfada değişiklik yapılınca o sayfa kendi izin listesine geçer (üstünden kopyalanır, sonra değişir); "Devralmaya dön" ile geri alınır. Bir kişinin seviyesi, onu kapsayan bütün izinlerin (kişi, teamspace üyeliği, herkes) en genişidir.
+- **Uygulama:** her sayfa bir `acl_id` taşır: `t:<teamspace>`, `p:<kişi>` (özel bölüm) ya da `c:<sayfa>` (kendine özel izinli sayfa ve onu devralan alt sayfaları). İzin satırları `acl_grants(acl_id, principal, level)`; kişi anahtarları `u:<kişi>`, `w` (misafir olmayan herkes), `tm:<teamspace>` (üyeler), `to:<teamspace>` (sahipler). Görünürlük sorgusu tek SQL'dir; görünmeyen sayfa her uçta 404 döner.
+- **Aşama 2:** izin grupları, önerilen düzenlemeler, misafir erişim istekleri, herkese açık bağlantı ile yayınlama.
 - Erişim anahtarı: `Authorization: Bearer ern_…`; yalnız özeti saklanır; son kullanım zamanı görünür; iptal anında geçerli.
 - İstek sınırı: kullanıcı/anahtar başına dakikada sınır; giriş denemelerinde artan bekleme.
 
@@ -168,7 +181,7 @@ Aşımda o tür işlemler 03:00'e (TSİ) kadar hata verir; para kesilmez. Ayarla
 
 - D1 Time Travel: son 7 günün herhangi bir anına dönüş (ücretsiz).
 - Gecelik dışa aktarma (JSON + markdown + dosyalar), sahibin indirebileceği bir arşiv; son 7 gece.
-- Çöp kutusu 30 gün, sayfa geçmişi 30 gün.
+- Çöp kutusu 30 gün; sayfa geçmişi süresiz (§4).
 
 ## 14. Hata durumları
 
@@ -187,11 +200,12 @@ Aşımda o tür işlemler 03:00'e (TSİ) kadar hata verir; para kesilmez. Ayarla
 ## 16. Aşamalar
 
 - **Aşama 0 — denemeler:** (a) DO işlemci payı ücretsiz planda, (b) `y-partyserver` uyku + kalıcılık, (c) tarayıcıda PBKDF2 + sunucuda doğrulama işlemcisi, (d) BlockNote ↔ markdown gidiş-dönüş. Sonuçlar bu spec'i günceller.
-- **Aşama 1 — Notion'u bırakma sürümü:** giriş/davet, kenar çubuğu, sayfa ağacı, sekmeler, canlı editör, tablo/pano/liste, bütün alan türleri, formüller, roll-up, ilişkiler, yorum/bahsetme/Gelen Kutusu, arama, MCP, Atlas bağlantısı, masaüstü + güncelleyici, yedek, taşıma + rapor.
-- **Aşama 2:** sayfa içine gömülü tablo görünümleri, takvim ve galeri, sayfa bazında izin, geçmiş geri alma arayüzü, çevrimdışı düzenleme, sütunlu düzen.
+- **Aşama 1 — Notion'u bırakma sürümü:** ekibin Notion'da kullandığı her şey ve Notion'un çekirdeği: giriş/davet, roller, teamspace'ler, özel sayfalar, Paylaş menüsü ve izin seviyeleri, misafirler, Notion görünümlü kenar çubuğu ve sekmeler, canlı editör (sütunlar dahil), sürüm geçmişi ve geri yükleme, tablo/pano/liste/grafik/form ve bağlı görünümler, bütün alan türleri, Formüller 2.0, bütün roll-up fonksiyonları, ilişkiler, alt öğeler, şablonlar, yorum/bahsetme/Gelen Kutusu, arama, geri bağlantılar, Markdown/CSV içe-dışa aktarma, MCP, Atlas bağlantısı, masaüstü + güncelleyici, yedek, taşıma + rapor. Plan 1–9.
+- **Aşama 2 — Notion'un geri kalanı (AI ve üçüncü taraf hizmetler hariç):** takvim, zaman çizelgesi (bağımlılıklarla), galeri, harita, akış ve pano görünümleri; senkron bloklar; butonlar ve veritabanı otomasyonları; tekrarlayan şablonlar; web'de yayınlama; çevrimdışı düzenleme; sayfa analitiği; izin grupları; önerilen düzenlemeler; hatırlatıcılar; geniş gömme desteği; HTML/PDF dışa aktarma. Plan 10 ve sonrası; ayrıntı özellik listesinde.
 
 ## 17. Açık riskler
 
 - Durable Object'lerin ücretsiz planda 30 sn işlemci payı belgelerde kesin değil. Yoksa formül sonuçları sunucuda saklanmaz; istemcide ve MCP sorgularında sayfa sayfa hesaplanır (Aşama 0a karar verir).
-- BlockNote'un Notion'a "benzerliği" birebir değildir; görsel olarak Notion'a yakın bir tema yazılır.
+- BlockNote'un Notion'a "benzerliği" birebir değildir; Notion'un ölçüleri ve paletiyle kendi temamız yazılır, eksik bloklar (sütun dışında) özel blok olarak eklenir. Görsel değerlerin bir kısmı topluluk ölçümü ya da tahmindir; Plan 1 Task 11'deki kabuk testinde ölçülerek sabitlenir, kesinleştirmek için gerçek bir Notion sayfasında stil ölçümü yapılabilir.
+- Notion'daki formül ifadeleri API ile okunamayabilir; taşımada elle aktarılır, sonuçlar karşılaştırma raporuyla doğrulanır.
 - İmzasız masaüstü uygulaması ilk açılışta işletim sistemi uyarısı verir.
