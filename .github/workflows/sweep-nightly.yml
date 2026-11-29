@@ -1,0 +1,35 @@
+name: UI sweep (full)
+# The app-wide UI sweep's full matrix: every screen × light/dark × tr/en ×
+# 1280×800, 1440×900, 1920×1080 (e2e/sweep). CI runs the reduced matrix on
+# every push; this runs all of it nightly and on demand.
+on:
+  schedule:
+    - cron: '30 2 * * *'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  sweep:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+      - run: npm ci
+      - run: npx playwright install --with-deps chromium
+      - run: npm run sweep
+        env:
+          SWEEP_MATRIX: full
+      # The summary page (pass/fail per screen, cell and check), the failing screenshots and the raw results.
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: ui-sweep-full
+          path: |
+            e2e/.sweep/index.html
+            e2e/.sweep/failures
+            e2e/.sweep/results
+          retention-days: 7

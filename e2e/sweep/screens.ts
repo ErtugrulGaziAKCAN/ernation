@@ -2,7 +2,7 @@ import { expect, type Page } from '@playwright/test';
 import { en } from '../../web/src/i18n/en';
 import { tr, type Messages } from '../../web/src/i18n/tr';
 import { OWNER } from '../helpers';
-import type { Person, Seed } from './seed';
+import { TITLES, type PageKey, type Person, type Seed } from './seed';
 
 // Every screen of the app the sweep visits, and how to get there from a
 // fresh load. Each matrix cell (theme × language × size) opens every screen
@@ -20,7 +20,23 @@ export type Screen = {
   open: (page: Page, ctx: Ctx) => Promise<void>;
   /** ≥ 400 answers this screen causes on purpose. */
   expected?: RegExp[];
+  /**
+   * Where text may be cut with an ellipsis on purpose (CSS selectors of the cut
+   * element); an ellipsis anywhere else fails. Default: SHELL_ELLIPSIS when
+   * signed in, none signed out.
+   */
+  ellipsis?: string[];
+  /** Every control of the screen is disabled on purpose (it then must have no enabled one). */
+  allDisabled?: true;
 };
+
+/** Long names in the shell are cut like Notion's, the full text in a tooltip and on the page. */
+export const SHELL_ELLIPSIS = [
+  '[data-testid="sidebar"] .row-title', // sidebar page and teamspace rows
+  '[data-testid="tab"] .tab-title', // tab titles
+  '.breadcrumb .crumb-label', // breadcrumb items
+];
+export const ellipsisFor = (s: Screen) => s.ellipsis ?? (s.who === 'anon' ? [] : SHELL_ELLIPSIS);
 
 export const catalog = (lang: 'tr' | 'en'): Messages => (lang === 'tr' ? tr : en);
 
@@ -30,15 +46,31 @@ const navButton = (page: Page, label: string) => sidebar(page).getByRole('button
 const pageRow = (page: Page, title: string) => sidebar(page).locator(`[data-testid="section-teamspaces"] [data-testid="page-row"][data-title="${title}"] > .row`).first();
 const tsRow = (page: Page, name: string) => sidebar(page).locator(`[data-testid="teamspace-row"][data-name="${name}"] > .row`);
 
-/** The signed-in app on a path, loaded (sidebar and, on a page, its title). */
+/** The signed-in app on a non-page path ("/"), loaded: the sidebar is there. */
 async function app(page: Page, path: string) {
+  if (path.startsWith('/p/')) throw new Error(`app(${path}): open a page with seededPage() or notFoundPage()`);
   await page.goto(path);
   await expect(sidebar(page)).toBeVisible({ timeout: 15_000 });
-  if (path.startsWith('/p/')) await expect(page.getByTestId('page-title').or(page.getByTestId('page-not-found'))).toBeVisible();
 }
 
-async function share(page: Page, ctx: Ctx, pageId: string) {
-  await app(page, `/p/${pageId}`);
+/** A seeded page, loaded: its own title shows (a 404 or another page is a failure, not a pass). */
+async function seededPage(page: Page, seed: Seed, key: PageKey) {
+  await page.goto(`/p/${seed[key]}`);
+  await expect(sidebar(page)).toBeVisible({ timeout: 15_000 });
+  await expect(page.getByTestId('page-title')).toHaveText(TITLES[key]);
+  await expect(page.getByTestId('page-not-found')).toHaveCount(0);
+}
+
+/** A page id nobody has: the not-found view, and no page title. */
+async function notFoundPage(page: Page) {
+  await page.goto(`/p/${NO_PAGE}`);
+  await expect(sidebar(page)).toBeVisible({ timeout: 15_000 });
+  await expect(page.getByTestId('page-not-found')).toBeVisible();
+  await expect(page.getByTestId('page-title')).toHaveCount(0);
+}
+
+async function share(page: Page, ctx: Ctx, key: PageKey) {
+  await seededPage(page, ctx.seed, key);
   await page.getByTestId('topbar').getByRole('button', { name: ctx.m.topbar.share, exact: true }).click();
   await expect(page.getByRole('dialog', { name: ctx.m.share.title }).getByTestId('share-list')).toBeVisible();
 }
@@ -126,6 +158,8 @@ export const SCREENS: Screen[] = [
   {
     name: 'join-no-token',
     who: 'anon',
+    // Without an invite token the form shows why and every field and the button stay disabled.
+    allDisabled: true,
     open: async (page) => {
       await page.goto('/join');
       await expect(page.getByRole('alert')).toBeVisible();
@@ -142,23 +176,16 @@ export const SCREENS: Screen[] = [
       await expect(page.getByTestId('home-view')).toBeVisible();
     },
   },
-  { name: 'page-teamspace', who: 'owner', open: (page, { seed }) => app(page, `/p/${seed.plan}`) },
-  { name: 'page-nested', who: 'owner', open: (page, { seed }) => app(page, `/p/${seed.child}`) },
-  { name: 'page-long-title', who: 'owner', open: (page, { seed }) => app(page, `/p/${seed.long}`) },
-  { name: 'page-private', who: 'owner', open: (page, { seed }) => app(page, `/p/${seed.privatePage}`) },
-  {
-    name: 'page-not-found',
-    who: 'owner',
-    open: async (page) => {
-      await app(page, `/p/${NO_PAGE}`);
-      await expect(page.getByTestId('page-not-found')).toBeVisible();
-    },
-  },
+  { name: 'page-teamspace', who: 'owner', open: (page, { seed }) => seededPage(page, seed, 'plan') },
+  { name: 'page-nested', who: 'owner', open: (page, { seed }) => seededPage(page, seed, 'child') },
+  { name: 'page-long-title', who: 'owner', open: (page, { seed }) => seededPage(page, seed, 'long') },
+  { name: 'page-private', who: 'owner', open: (page, { seed }) => seededPage(page, seed, 'privatePage') },
+  { name: 'page-not-found', who: 'owner', open: (page) => notFoundPage(page) },
   {
     name: 'icon-picker',
     who: 'owner',
     open: async (page, { m, seed }) => {
-      await app(page, `/p/${seed.plan}`);
+      await seededPage(page, seed, 'plan');
       await page.getByRole('button', { name: m.emoji.title, exact: true }).click();
       await expect(page.getByRole('dialog', { name: m.emoji.title })).toBeVisible();
     },
@@ -167,7 +194,7 @@ export const SCREENS: Screen[] = [
     name: 'page-menu',
     who: 'owner',
     open: async (page, { m, seed }) => {
-      await app(page, `/p/${seed.plan}`);
+      await seededPage(page, seed, 'plan');
       await page.getByTestId('topbar').getByRole('button', { name: m.topbar.more }).click();
       await expect(page.getByRole('menu', { name: 'Ekip Planı' })).toBeVisible();
     },
@@ -176,7 +203,7 @@ export const SCREENS: Screen[] = [
     name: 'row-menu',
     who: 'owner',
     open: async (page, { m, seed }) => {
-      await app(page, `/p/${seed.plan}`);
+      await seededPage(page, seed, 'plan');
       await hoverButton(page, pageRow(page, 'İş Ağacı 🧪'), m.sidebar.more);
       await expect(page.getByRole('menu', { name: 'İş Ağacı 🧪' })).toBeVisible();
     },
@@ -221,7 +248,7 @@ export const SCREENS: Screen[] = [
     name: 'toast',
     who: 'owner',
     open: async (page, { m, seed }) => {
-      await app(page, `/p/${seed.plan}`);
+      await seededPage(page, seed, 'plan');
       await page.getByTestId('topbar').getByRole('button', { name: m.topbar.more }).click();
       await page.getByRole('menuitem', { name: m.rowMenu.copyLink }).click();
       await expect(page.locator('.toast')).toBeVisible();
@@ -229,18 +256,18 @@ export const SCREENS: Screen[] = [
   },
 
   // ---- sharing ----
-  { name: 'share-teamspace-page', who: 'owner', open: (page, ctx) => share(page, ctx, ctx.seed.plan) },
-  { name: 'share-private-page', who: 'owner', open: (page, ctx) => share(page, ctx, ctx.seed.shared) },
+  { name: 'share-teamspace-page', who: 'owner', open: (page, ctx) => share(page, ctx, 'plan') },
+  { name: 'share-private-page', who: 'owner', open: (page, ctx) => share(page, ctx, 'shared') },
   {
     name: 'share-level-menu',
     who: 'owner',
     open: async (page, ctx) => {
-      await share(page, ctx, ctx.seed.shared);
+      await share(page, ctx, 'shared');
       await page.getByRole('button', { name: ctx.m.share.levelOf('Üye Kişi') }).click();
       await expect(page.getByRole('menu', { name: ctx.m.share.levelMenu })).toBeVisible();
     },
   },
-  { name: 'share-read-only', who: 'member', open: (page, ctx) => share(page, ctx, ctx.seed.shared) },
+  { name: 'share-read-only', who: 'member', open: (page, ctx) => share(page, ctx, 'shared') },
 
   // ---- teamspaces ----
   {
@@ -333,6 +360,7 @@ export const SCREENS: Screen[] = [
   {
     name: 'oauth-consent',
     who: 'owner',
+    ellipsis: [],
     open: async (page, { seed }) => {
       const challenge = b64url(new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(b64url(crypto.getRandomValues(new Uint8Array(32)))))));
       const q = new URLSearchParams({ response_type: 'code', client_id: seed.clientId, redirect_uri: seed.redirect, code_challenge: challenge, code_challenge_method: 'S256', state: 'sweep' });
@@ -347,6 +375,6 @@ export const SCREENS: Screen[] = [
     who: 'member',
     open: async (page, ctx) => void (await people(page, ctx, 'members')),
   },
-  { name: 'guest-shell', who: 'guest', open: (page, { seed }) => app(page, `/p/${seed.shared}`) },
+  { name: 'guest-shell', who: 'guest', open: (page, { seed }) => seededPage(page, seed, 'shared') },
   { name: 'guest-settings', who: 'guest', open: async (page, ctx) => void (await settings(page, ctx, 'account', 'settings-account')) },
 ];

@@ -1,7 +1,7 @@
 import { expect, test } from '@playwright/test';
 import { writeFileSync } from 'node:fs';
 import { apiIn, joinViaUi, MEMBER, OWNER, row, secret, sidebar } from '../helpers';
-import { GUEST, LONG_TEAMSPACE, LONG_TITLE, SEED_FILE, stateFile, type Seed } from './seed';
+import { GUEST, LONG_TEAMSPACE, SEED_FILE, stateFile, TITLES, type Seed } from './seed';
 
 // The sweep's one rich workspace, made once per run on the fresh local D1 of
 // e2e/serve.mjs: an owner, a member and a guest; three teamspaces (open,
@@ -35,14 +35,14 @@ test('seed the sweep workspace', async ({ browser }) => {
   const me = (await apiIn<{ user: { id: string } }>(owner, 'GET', '/auth/me')).user.id;
   const priv = { kind: 'private' as const, id: me };
 
-  const tree = await page({ kind: 'teamspace', id: genel }, 'İş Ağacı 🧪');
-  const child = await page({ kind: 'page', id: tree }, 'Birinci alt');
+  const tree = await page({ kind: 'teamspace', id: genel }, TITLES.tree);
+  const child = await page({ kind: 'page', id: tree }, TITLES.child);
   await page({ kind: 'page', id: tree }, 'İkinci alt');
-  const plan = await page({ kind: 'teamspace', id: genel }, 'Ekip Planı', '📋');
-  const long = await page({ kind: 'teamspace', id: genel }, LONG_TITLE);
+  const plan = await page({ kind: 'teamspace', id: genel }, TITLES.plan, '📋');
+  const long = await page({ kind: 'teamspace', id: genel }, TITLES.long);
   await page({ kind: 'teamspace', id: closed }, 'Kapalı Not');
-  const privatePage = await page(priv, 'Özel Not', '🔒');
-  const shared = await page(priv, 'Paylaşılan Not', '🤝');
+  const privatePage = await page(priv, TITLES.privatePage, '🔒');
+  const shared = await page(priv, TITLES.shared, '🤝');
   for (const title of ['Eski Taslak', 'Silinen Toplantı Notları']) {
     await apiIn(owner, 'DELETE', `/api/pages/${await page({ kind: 'teamspace', id: genel }, title)}`);
   }

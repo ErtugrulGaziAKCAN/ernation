@@ -6,7 +6,8 @@ import type { Page } from '@playwright/test';
 // - text: a text box wider than its box (scrollWidth > clientWidth + 1)
 //   without `text-overflow: ellipsis`, text cut vertically by its own
 //   `overflow: hidden`, and text cut by an ancestor with overflow hidden/clip.
-//   Truncation with an ellipsis is intentional and listed as a note.
+//   An ellipsis is intentional only where the screen allows it (`allowEllipsis`
+//   selectors, screens.ts); those are listed as notes, any other one fails.
 // - overlap: two interactive elements whose boxes intersect where one covers
 //   the other at its centre (or by more than 30 % of the smaller one).
 // - reachable: every visible, enabled button / link / control is the topmost
@@ -14,9 +15,35 @@ import type { Page } from '@playwright/test';
 //   (a popover or a modal: [data-layer]) covers it on purpose.
 // - axe: @axe-core/playwright with the rules in AXE_RULES; zero violations.
 
-/** `open`: the screen could not be reached (its steps in screens.ts failed). */
-export type CheckName = 'open' | 'console' | 'http' | 'text' | 'overlap' | 'reachable' | 'axe';
-export const CHECKS: CheckName[] = ['open', 'console', 'http', 'text', 'overlap', 'reachable', 'axe'];
+/**
+ * `open`: the screen could not be reached (its steps in screens.ts failed), or the
+ * checks measured nothing on it (no text, no controls: a blank page is no pass).
+ * `theme`: the page is not in the cell's theme.
+ */
+export type CheckName = 'open' | 'theme' | 'console' | 'http' | 'text' | 'overlap' | 'reachable' | 'axe';
+export const CHECKS: CheckName[] = ['open', 'theme', 'console', 'http', 'text', 'overlap', 'reachable', 'axe'];
+
+/**
+ * The page's theme as it renders: <html data-theme> where the app sets it, and the
+ * body background's lightness everywhere (the server-rendered consent page has no
+ * data-theme; it follows prefers-color-scheme).
+ */
+export async function themeFindings(page: Page, want: 'light' | 'dark'): Promise<Finding[]> {
+  const { attr, bg, luminance } = await page.evaluate(() => {
+    const bg = getComputedStyle(document.body).backgroundColor;
+    const [r, g, b] = (bg.match(/[\d.]+/g) ?? ['0', '0', '0']).map(Number).map((c) => {
+      const v = c / 255;
+      return v <= 0.03928 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4;
+    }) as [number, number, number];
+    return { attr: document.documentElement.dataset.theme ?? null, bg, luminance: 0.2126 * r + 0.7152 * g + 0.0722 * b };
+  });
+  const out: Finding[] = [];
+  if (attr !== null && attr !== want) out.push({ check: 'theme', detail: `<html data-theme="${attr}"> in a ${want} cell` });
+  const dark = luminance < 0.2;
+  const transparent = /rgba\(.*,\s*0\)$/.test(bg);
+  if (transparent || dark !== (want === 'dark')) out.push({ check: 'theme', detail: `body background ${bg} in a ${want} cell` });
+  return out;
+}
 export type Finding = { check: CheckName; detail: string };
 export type Note = { target: string; text: string };
 
@@ -83,8 +110,11 @@ export async function axeFindings(page: Page): Promise<Finding[]> {
 }
 
 /** Text, overlap and reachability, measured in the page. */
-export async function domFindings(page: Page): Promise<{ findings: Finding[]; ellipsis: Note[]; counted: { text: number; interactive: number; offscreen: number; underOverlay: number } }> {
-  return page.evaluate(() => {
+export async function domFindings(
+  page: Page,
+  allowEllipsis: string[],
+): Promise<{ findings: Finding[]; ellipsis: Note[]; counted: { text: number; interactive: number; offscreen: number; underOverlay: number } }> {
+  return page.evaluate((allowEllipsis) => {
     const findings: { check: 'text' | 'overlap' | 'reachable'; detail: string }[] = [];
     const ellipsis: { target: string; text: string }[] = [];
     const counted = { text: 0, interactive: 0, offscreen: 0, underOverlay: 0 };
@@ -146,15 +176,22 @@ export async function domFindings(page: Page): Promise<{ findings: Finding[]; el
       const text = (host.textContent ?? '').replace(/\s+/g, ' ').trim().slice(0, 80);
       const t = textRect(host);
       let reported = false;
+      const cut = (how: string) => {
+        if (allowEllipsis.some((sel) => host.matches(sel))) ellipsis.push({ target: describe(host), text });
+        else {
+          findings.push({ check: 'text', detail: `${how} where no ellipsis is allowed: ${describe(host)}` });
+          reported = true;
+        }
+      };
       if (host.scrollWidth > host.clientWidth + TOL && t && (t.right > box.right + TOL || t.left < box.left - TOL)) {
-        if (cs.textOverflow === 'ellipsis' && clips(cs.overflowX)) ellipsis.push({ target: describe(host), text });
+        if (cs.textOverflow === 'ellipsis' && clips(cs.overflowX)) cut('cut with an ellipsis');
         else if (!scrolls(cs.overflowX)) {
           findings.push({ check: 'text', detail: `overflows its box by ${Math.round(host.scrollWidth - host.clientWidth)} px: ${describe(host)}` });
           reported = true;
         }
       }
       if (!reported && clips(cs.overflowY) && host.scrollHeight > host.clientHeight + TOL && t && t.bottom > box.bottom + TOL) {
-        if (cs.webkitLineClamp && cs.webkitLineClamp !== 'none') ellipsis.push({ target: describe(host), text });
+        if (cs.webkitLineClamp && cs.webkitLineClamp !== 'none') cut('clamped to lines');
         else {
           findings.push({ check: 'text', detail: `cut at the bottom by its own overflow: ${describe(host)}` });
           reported = true;
@@ -216,39 +253,57 @@ export async function domFindings(page: Page): Promise<{ findings: Finding[]; el
     const layerOf = (el: Element) => el.closest('[data-layer]');
     /** True when layer `b` opened after layer `a` (no layer = the page itself, under every layer). */
     const later = (a: Element | null, b: Element | null) => !!b && b !== a && (!a || !!(a.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING));
-    /** The visible part of `el`: its box cut by every scrolling or clipping ancestor and the viewport. */
+    /**
+     * The visible part of `el`: its box cut by every clipping or scrolling ancestor and the window;
+     * and what hides its centre, if anything: the first of those (inside out) the centre falls
+     * outside of. A scroll container (or the page, when it scrolls) can bring it back; a plain
+     * clip or the edge of a window that does not scroll cannot.
+     */
     const visibleRect = (el: Element) => {
       const r = el.getBoundingClientRect();
+      const cx = (r.left + r.right) / 2;
+      const cy = (r.top + r.bottom) / 2;
       let { left, right, top, bottom } = r;
-      let scroller = docScrollsX || docScrollsY;
+      let hidden: 'no' | 'scrolled' | 'cut' = 'no';
       for (let a = el.parentElement; a && a !== document.documentElement; a = a.parentElement) {
         const as = style(a);
         if (as.overflowX === 'visible' && as.overflowY === 'visible') continue;
-        if (scrolls(as.overflowX) || scrolls(as.overflowY)) scroller = true;
         const ar = a.getBoundingClientRect();
         left = Math.max(left, ar.left);
         right = Math.min(right, ar.right);
         top = Math.max(top, ar.top);
         bottom = Math.min(bottom, ar.bottom);
+        if (hidden === 'no' && (cx < ar.left || cx > ar.right || cy < ar.top || cy > ar.bottom)) {
+          const outX = cx < ar.left || cx > ar.right;
+          const outY = cy < ar.top || cy > ar.bottom;
+          hidden = (!outX || scrolls(as.overflowX)) && (!outY || scrolls(as.overflowY)) ? 'scrolled' : 'cut';
+        }
+      }
+      if (hidden === 'no') {
+        const outX = cx < 0 || cx > innerWidth;
+        const outY = cy < 0 || cy > innerHeight;
+        if (outX || outY) hidden = (!outX || docScrollsX) && (!outY || docScrollsY) ? 'scrolled' : 'cut';
       }
       left = Math.max(left, 0);
       top = Math.max(top, 0);
       right = Math.min(right, innerWidth);
       bottom = Math.min(bottom, innerHeight);
-      return { left, right, top, bottom, full: r, scroller };
+      return { left, right, top, bottom, cx, cy, hidden };
     };
+    const rects = new Map(controls.map((el) => [el, visibleRect(el)] as const));
     const reportedPairs = new Set<string>();
     const pairKey = (a: Element, b: Element) => [describe(a), describe(b)].sort().join(' | ');
 
     for (const el of controls) {
       counted.interactive++;
-      const v = visibleRect(el);
-      const cx = (v.full.left + v.full.right) / 2;
-      const cy = (v.full.top + v.full.bottom) / 2;
-      if (cx < v.left || cx > v.right || cy < v.top || cy > v.bottom) {
-        // Scrolled out of view is fine; cut off with nothing to scroll is not.
-        if (v.scroller) counted.offscreen++;
-        else findings.push({ check: 'reachable', detail: `${describe(el)} is outside the window or cut off by an overflow, and nothing scrolls to it` });
+      const { cx, cy, hidden } = rects.get(el)!;
+      // Scrolled out of view is fine; cut off with nothing to scroll is not.
+      if (hidden === 'scrolled') {
+        counted.offscreen++;
+        continue;
+      }
+      if (hidden === 'cut') {
+        findings.push({ check: 'reachable', detail: `${describe(el)} is outside the window or cut off by an overflow, and nothing scrolls to it` });
         continue;
       }
       const hit = document.elementFromPoint(cx, cy);
@@ -276,8 +331,8 @@ export async function domFindings(page: Page): Promise<{ findings: Finding[]; el
         const b = controls[j]!;
         if (a.contains(b) || b.contains(a) || layerOf(a) !== layerOf(b)) continue;
         // The visible parts only: a row scrolled under the sidebar's top part is not on top of it.
-        const ra = visibleRect(a);
-        const rb = visibleRect(b);
+        const ra = rects.get(a)!;
+        const rb = rects.get(b)!;
         const area = (r: typeof ra) => Math.max(0, r.right - r.left) * Math.max(0, r.bottom - r.top);
         const w = Math.min(ra.right, rb.right) - Math.max(ra.left, rb.left);
         const h = Math.min(ra.bottom, rb.bottom) - Math.max(ra.top, rb.top);
@@ -290,5 +345,5 @@ export async function domFindings(page: Page): Promise<{ findings: Finding[]; el
       }
     }
     return { findings, ellipsis, counted };
-  });
+  }, allowEllipsis);
 }

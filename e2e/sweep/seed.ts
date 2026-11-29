@@ -7,6 +7,17 @@ export const GUEST = { email: 'misafir@ernation.test', name: 'Misafir Kişi', pa
 export const LONG_TITLE = 'Çeyrek sonu ürün, tasarım ve mühendislik ortak yol haritası toplantısının ayrıntılı notları ve kararları';
 export const LONG_TEAMSPACE = 'Ürün, Tasarım ve Mühendislik Ortak Çalışma Grubu';
 
+/** The seeded pages' titles, by their key in Seed: a page screen must show exactly its own. */
+export const TITLES = {
+  tree: 'İş Ağacı 🧪',
+  child: 'Birinci alt',
+  plan: 'Ekip Planı',
+  long: LONG_TITLE,
+  privatePage: 'Özel Not',
+  shared: 'Paylaşılan Not',
+} as const;
+export type PageKey = keyof typeof TITLES;
+
 export type Person = 'owner' | 'member' | 'guest';
 export type Seed = {
   clientId: string;

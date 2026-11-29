@@ -49,8 +49,11 @@ jobs:
           cache: npm
       - run: npm ci
       - run: npx playwright install --with-deps chromium
-      # The app-wide UI sweep (e2e/sweep): every screen × light/dark × tr/en × 1280×800, 1440×900, 1920×1080.
+      # The app-wide UI sweep (e2e/sweep), reduced on every push: every screen × light/dark × tr/en at 1440×900.
+      # The full matrix (three sizes, 5.2 min at 46 screens) runs nightly: .github/workflows/sweep-nightly.yml.
       - run: npm run sweep
+        env:
+          SWEEP_MATRIX: reduced
       # The summary page (pass/fail per screen, cell and check), the failing screenshots and the raw results.
       - uses: actions/upload-artifact@v4
         if: always()

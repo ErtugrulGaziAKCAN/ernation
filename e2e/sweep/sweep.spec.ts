@@ -1,8 +1,8 @@
 import { expect, test, type Browser, type Page } from '@playwright/test';
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { axeFindings, domFindings, type Finding, type Note } from './checks';
-import { catalog, SCREENS, type Screen } from './screens';
+import { axeFindings, domFindings, themeFindings, type Finding, type Note } from './checks';
+import { catalog, ellipsisFor, SCREENS, type Screen } from './screens';
 import { SEED_FILE, stateFile, type Seed } from './seed';
 import { CELLS, OUT, type Cell } from './matrix';
 
@@ -67,16 +67,22 @@ async function openScreen(browser: Browser, cell: Cell, screen: Screen, seed: Se
   try {
     await screen.open(page, { m: catalog(cell.lang), seed, cell: cell.id });
     await settle(page);
+    findings.push(...(await themeFindings(page, cell.theme)));
     const shot = `${screen.name}--${cell.id}.png`;
     await page.screenshot({ path: join(shotDir, shot), fullPage: true, animations: 'disabled' });
     result.shot = shot;
-    const dom = await domFindings(page);
+    const dom = await domFindings(page, ellipsisFor(screen));
     findings.push(...dom.findings);
+    // Every screen has text and controls; measuring none means the checks looked at nothing.
+    if (dom.counted.text === 0) findings.push({ check: 'open', detail: 'no visible text was measured' });
+    if (screen.allDisabled) {
+      if (dom.counted.interactive > 0) findings.push({ check: 'open', detail: `${dom.counted.interactive} enabled controls on a screen that has none` });
+    } else if (dom.counted.interactive === 0) findings.push({ check: 'open', detail: 'no visible control was measured' });
     result.ellipsis = dom.ellipsis;
     result.counted = dom.counted;
     findings.push(...(await axeFindings(page)));
   } catch (e) {
-    findings.push({ check: 'open', detail: (e as Error).message.split('\n')[0]! });
+    findings.push({ check: 'open', detail: (e as Error).message.replace(/\u001b\[[0-9;]*m/g, '').split('\n')[0]! });
     try {
       const shot = `${screen.name}--${cell.id}.png`;
       await page.screenshot({ path: join(shotDir, shot), fullPage: true });
@@ -100,6 +106,16 @@ async function settle(page: Page) {
 
 test.describe.configure({ mode: 'parallel' });
 
+/** SWEEP_SCREENS=a,b limits a run to those screens; an unknown name fails the run (no silent empty sweep). */
+const only = process.env.SWEEP_SCREENS?.split(',').map((n) => n.trim()).filter(Boolean);
+const unknown = (only ?? []).filter((n) => !SCREENS.some((s) => s.name === n));
+const screens = only ? SCREENS.filter((s) => only.includes(s.name)) : SCREENS;
+
+test('SWEEP_SCREENS names known screens', () => {
+  expect(unknown, `unknown screens in SWEEP_SCREENS; known: ${SCREENS.map((s) => s.name).join(', ')}`).toEqual([]);
+  expect(screens.length).toBeGreaterThan(0);
+});
+
 for (const cell of CELLS) {
   test(`sweep ${cell.id}`, async ({ browser }) => {
     test.setTimeout(20 * 60_000);
@@ -108,8 +124,8 @@ for (const cell of CELLS) {
     mkdirSync(shotDir, { recursive: true });
     mkdirSync(join(OUT, 'results'), { recursive: true });
     const results: ScreenResult[] = [];
-    const only = process.env.SWEEP_SCREENS?.split(',');
-    for (const screen of SCREENS.filter((s) => !only || only.includes(s.name))) {
+    expect(screens.length, 'no screen to sweep').toBeGreaterThan(0);
+    for (const screen of screens) {
       results.push(await openScreen(browser, cell, screen, seed, shotDir));
     }
     writeFileSync(join(OUT, 'results', `${cell.id}.json`), JSON.stringify(results, null, 2));
