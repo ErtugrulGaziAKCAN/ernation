@@ -667,7 +667,7 @@ Yeni token'lar (aynı renk, ayrı rol): `--link` (bağlantı metni; `--accent` d
 
 | Tema | Token | Eski | Yeni | Neden |
 | --- | --- | --- | --- | --- |
-| açık | `--text-secondary` | `#7d7a75` | `#6c6965` | okunurluk için |
+| açık | `--text-secondary` | `#7d7a75` | `#5a5752` | okunurluk için (üçüncül metinden görünür bir basamak yukarıda) |
 | açık | `--text-tertiary` | `#a19e99` | `#6d6a64` | okunurluk için |
 | açık | `--sidebar-section` | `#a19e99` | `#6d6a64` | okunurluk için |
 | açık | `--icon-secondary` | `#8e8b86` | `#8a8782` | okunurluk için |
@@ -719,6 +719,8 @@ Yeni token'lar (aynı renk, ayrı rol): `--link` (bağlantı metni; `--accent` d
 | koyu | `--red-ink` | `#cf5148` | `#f2d0cd` | okunurluk için |
 | koyu | `--teal-text` | `#2c8b9e` | `#37aec6` | okunurluk için |
 | koyu | `--teal-ink` | `#2c8b9e` | `#aadde7` | okunurluk için |
+
+Düzeltme turu 1: ikincil metin üçüncülden görünür biçimde güçlü kalsın diye (test: ≥ 1.2×) koyu `--text-secondary` `#ada9a3` → `#c4c1bb` ve koyu `--sidebar-text` `#ada9a3` → `#c4c1bb` (okunurluk için). Kapalı durumdaki anahtar için yeni `--switch-off`: açık `#8a8782`, koyu `#75726d` (eski: `--gray-bg3`, açıkta ~1.26:1; yeni ≥ 3:1, okunurluk için). Bırakma çizgisinin `opacity: 0.6` değeri kaldırıldı, çizgi tam `--drop-line` renginde ölçülür.
 
 ### 3.3 Düzen ölçüleri
 

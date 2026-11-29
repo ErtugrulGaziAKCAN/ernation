@@ -107,6 +107,8 @@ for (const s of ['menu-bg', 'bg', 'blue-bg']) add(`link: link on ${s}`, 'link', 
 for (const s of ['bg', 'sidebar-bg', 'menu-bg', 'input-bg']) add(`focus ring / selected border: accent on ${s}`, 'accent', s, LARGE);
 add('drop line: drop-line on sidebar-bg', 'drop-line', 'sidebar-bg', LARGE);
 add('switch on: accent vs bg', 'accent', 'bg', LARGE);
+for (const s of ['bg', 'menu-bg']) add(`switch off track: switch-off vs ${s}`, 'switch-off', s, LARGE);
+add('switch off knob: bg on switch-off', 'bg', 'switch-off', LARGE);
 add('starred icon: yellow-text on sidebar-bg', 'yellow-text', 'sidebar-bg', LARGE);
 add('starred icon: yellow-text on bg', 'yellow-text', 'bg', LARGE);
 add('google mark: blue-text on bg', 'blue-text', 'bg', LARGE);

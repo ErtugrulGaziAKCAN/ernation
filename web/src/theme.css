@@ -95,7 +95,7 @@
   --sidebar-bg: #f9f8f7;
   --bg-hover: #f0efed;
   --text: #2c2c2b;
-  --text-secondary: #6c6965;
+  --text-secondary: #5a5752;
   --text-tertiary: #6d6a64;
   --border: #e6e5e3;
   --divider: #f0efed;
@@ -115,6 +115,7 @@
   --button-hover: rgba(42, 28, 0, 0.06);
   --toast-bg: #2c2c2b;
   --toast-text: #ffffff;
+  --switch-off: #8a8782; /* off-state track, >= 3:1 against the surface (okunurluk için) */
   --danger: #cd4940;
   --danger-text: #c33d33; /* error text; --danger stays the fill under white text */
   --link: #1d6fbf; /* link text; --accent stays the fill and ring */
@@ -162,7 +163,6 @@
   --teal-bg3: #cae9f0;
   --teal-ink: #236f7e;
 }
-
 :root[data-theme='dark'] {
   color-scheme: dark;
 
@@ -170,12 +170,12 @@
   --sidebar-bg: #202020;
   --bg-hover: #383836;
   --text: #f0efed;
-  --text-secondary: #ada9a3;
+  --text-secondary: #c4c1bb;
   --text-tertiary: #a2a09c;
   --border: #383836;
   --divider: #2c2c2b;
   --icon-secondary: #ada9a3;
-  --sidebar-text: #ada9a3;
+  --sidebar-text: #c4c1bb;
   --sidebar-section: #a2a09c;
   --sidebar-edge: inset -1px 0 0 #2c2c2b;
   --table-line: rgba(255, 255, 255, 0.094);
@@ -185,6 +185,7 @@
   --menu-bg: #252525;
   --input-bg: #202020;
   --button-hover: rgba(255, 255, 255, 0.055);
+  --switch-off: #75726d;
   --toast-bg: #383836;
   --toast-text: #f0efed;
   --code-bg: rgba(255, 255, 255, 0.055);
