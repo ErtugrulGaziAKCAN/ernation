@@ -47,6 +47,47 @@ beforeAll(async () => {
 });
 
 describe('change log', () => {
+  it('archive and restore notify people a page of the teamspace was shared with; repeating them appends nothing', async () => {
+    const page = await create(alice, { kind: 'teamspace', id: closedTs }, 'Carol ile');
+    await ok(api(alice, 'PUT', `/api/pages/${page}/share`, { principal: `u:${carol.id}`, level: 'comment' }));
+    const none = await create(alice, { kind: 'teamspace', id: closedTs }, 'Owner hiçbir şey');
+    await ok(api(alice, 'PUT', `/api/pages/${none}/share`, { principal: `u:${owner.id}`, level: 'none' }));
+    let before = await top();
+    await ok(api(alice, 'POST', `/api/teamspaces/${closedTs}/archive`, {}));
+    const c = await changes(carol, before);
+    expect(c.changes.map((x) => [x.page_id, x.kind])).toEqual([['', 'acl']]);
+    expect((await changes(owner, before)).changes).toEqual([]); // a `none` grant is no access
+    expect((await logRows(before)).filter((r) => r.acl_id === `u:${carol.id}`)).toHaveLength(1);
+    before = await top();
+    await ok(api(alice, 'POST', `/api/teamspaces/${closedTs}/archive`, {}));
+    expect(await top()).toBe(before);
+    await ok(api(alice, 'POST', `/api/teamspaces/${closedTs}/restore`, {}));
+    expect((await changes(carol, before)).changes.map((x) => x.kind)).toEqual(['acl']);
+    before = await top();
+    await ok(api(alice, 'POST', `/api/teamspaces/${closedTs}/restore`, {}));
+    expect(await top()).toBe(before);
+  });
+
+  it('favorites append a change only when they change', async () => {
+    const page = await create(alice, { kind: 'teamspace', id: ts }, 'Favori');
+    const hidden = await create(bob, { kind: 'private', id: bob.id }, 'Bob’un');
+    let before = await top();
+    expect((await api(alice, 'PUT', `/api/favorites/${hidden}`, {})).status).toBe(404);
+    expect((await api(alice, 'DELETE', `/api/favorites/${page}`)).status).toBe(200); // not a favorite
+    expect(await top()).toBe(before);
+    await ok(api(alice, 'PUT', `/api/favorites/${page}`, {}));
+    expect(await top()).toBe(before + 1);
+    before = await top();
+    await ok(api(alice, 'PUT', `/api/favorites/${page}`, {})); // already there, no new place
+    expect(await top()).toBe(before);
+    await ok(api(alice, 'PUT', `/api/favorites/${page}`, { after: null }));
+    expect(await top()).toBe(before + 1);
+    await ok(api(alice, 'DELETE', `/api/favorites/${page}`));
+    expect(await top()).toBe(before + 2);
+    await ok(api(alice, 'DELETE', `/api/favorites/${page}`));
+    expect(await top()).toBe(before + 2);
+  });
+
   it('changes are numbered without gaps and a client that saw N gets only later ones', async () => {
     const start = await top();
     const page = await create(alice, { kind: 'teamspace', id: ts }, 'Günlük');
@@ -161,7 +202,8 @@ describe('change log', () => {
     before = await top();
     await ok(api(alice, 'POST', `/api/teamspaces/${closedTs}/archive`, {}));
     expect((await changes(bob, before)).changes.map((x) => x.kind)).toContain('acl');
-    expect((await changes(carol, before)).changes).toEqual([]);
+    expect((await changes(carol, before)).changes.map((x) => x.kind)).toEqual(['acl']); // shared a page of it earlier
+    expect((await changes(owner, before)).changes).toEqual([]); // only a `none` grant there
     await ok(api(alice, 'POST', `/api/teamspaces/${closedTs}/restore`, {}));
     // Moving into the private section: whoever had access through a group gets a row without the id.
     const shared = await create(alice, { kind: 'teamspace', id: ts }, 'Grupla paylaşılan');

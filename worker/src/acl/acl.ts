@@ -293,6 +293,15 @@ export function rankOnPageSql(p: string, uid: string): string {
     ELSE 0 END)`;
 }
 
+/**
+ * SQL true when teamspace `ts` is visible to user `uid` at all (listed for
+ * them): never for a guest, a private one only for its members.
+ */
+export function teamspaceVisibleSql(ts: string, uid: string): string {
+  return `EXISTS (SELECT 1 FROM teamspaces vt WHERE vt.id = ${ts} AND (SELECT role FROM users WHERE id = ${uid}) <> 'guest'
+    AND (vt.access <> 'private' OR EXISTS (SELECT 1 FROM teamspace_members vm WHERE vm.teamspace_id = vt.id AND vm.user_id = ${uid})))`;
+}
+
 /** The rank of user `uid` on teamspace `ts`'s own ACL t:<ts> while it is live (0 otherwise). */
 export function teamspaceRankSql(ts: string, uid: string): string {
   return `(CASE WHEN EXISTS (SELECT 1 FROM teamspaces rt WHERE rt.id = ${ts} AND rt.archived_at IS NULL)

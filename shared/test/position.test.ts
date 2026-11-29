@@ -60,6 +60,14 @@ describe('between', () => {
   });
 });
 
+describe('isPositionKey', () => {
+  it('accepts keys up to 1024 characters', () => {
+    expect(isPositionKey('a0' + 'V'.repeat(1022))).toBe(true);
+    expect(isPositionKey('a0' + 'V'.repeat(1023))).toBe(false);
+    expect(isPositionKey('')).toBe(false);
+  });
+});
+
 describe('betweenRandom', () => {
   it('stays strictly between its bounds and two calls with the same bounds differ', () => {
     const r = rng(7);

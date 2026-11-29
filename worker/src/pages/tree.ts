@@ -1,18 +1,45 @@
-import { levelOfRankSql, myAclsSql, rankOnPageSql } from '../acl/acl';
+import { levelOfRankSql, myAclsSql, rankOnPageSql, teamspaceVisibleSql } from '../acl/acl';
 
 // Read side of the page tree (spec §6 sidebar, §7). Responses are JSON text
 // built by D1 (json_group_array / json_object) and joined here as strings, so
 // the Worker never parses or re-encodes the page list (10 ms CPU budget).
+// Ids a caller may not know are null: the parent of a page shared with them
+// from a hidden page, teamspace or someone's private section, and the space
+// of a page in a teamspace not listed for them (or someone's private section).
 
-/** The page fields of the tree, as a json_object over the row aliased `p`, with the caller's level from `rank`. */
-export const treePageJson = (p: string, rank: string) => `json_object(
-  'id', ${p}.id, 'parent_id', ${p}.parent_id, 'parent_kind', ${p}.parent_kind, 'kind', ${p}.kind,
+/**
+ * SQL true when user `uid` may know the parent of row `p`: their own private
+ * section, a teamspace listed for them, or a page `pageVisible` (SQL over the
+ * parent id) says they can see. Otherwise parent_id and parent_kind go out as
+ * null, so a hidden parent's id never reaches them.
+ */
+export const parentVisibleSql = (p: string, uid: string, pageVisible: (id: string) => string) => `(CASE ${p}.parent_kind
+    WHEN 'private' THEN ${p}.parent_id = ${uid}
+    WHEN 'teamspace' THEN ${teamspaceVisibleSql(`${p}.parent_id`, uid)}
+    ELSE ${pageVisible(`${p}.parent_id`)} END)`;
+
+/** A live parent page `uid` can see, checked row by row. */
+export const visiblePageSql = (uid: string) => (id: string) =>
+  `EXISTS (SELECT 1 FROM pages vp WHERE vp.id = ${id} AND vp.trashed_at IS NULL AND ${rankOnPageSql('vp', uid)} > 0)`;
+
+/** SQL true when user `uid` may know the space of row `p`: their own private section or a teamspace listed for them. */
+export const spaceVisibleSql = (p: string, uid: string) =>
+  `(CASE ${p}.space_kind WHEN 'private' THEN ${p}.space_id = ${uid} ELSE ${teamspaceVisibleSql(`${p}.space_id`, uid)} END)`;
+
+const masked = (col: string, visible: string) => `CASE WHEN ${visible} THEN ${col} END`;
+
+/** The page fields of the tree, as a json_object over the row aliased `p`, with the caller's (`uid`) level from `rank`. */
+export const treePageJson = (p: string, rank: string, uid: string, pageVisible: (id: string) => string) => {
+  const parent = parentVisibleSql(p, uid, pageVisible);
+  return `json_object(
+  'id', ${p}.id, 'parent_id', ${masked(`${p}.parent_id`, parent)}, 'parent_kind', ${masked(`${p}.parent_kind`, parent)}, 'kind', ${p}.kind,
   'title', ${p}.title, 'icon', ${p}.icon, 'position', ${p}.position,
-  'space_kind', ${p}.space_kind, 'space_id', ${p}.space_id, 'level', ${levelOfRankSql(rank)})`;
+  'space_kind', ${p}.space_kind, 'space_id', ${masked(`${p}.space_id`, spaceVisibleSql(p, uid))}, 'level', ${levelOfRankSql(rank)})`;
+};
 
 /** The tree fields plus cover and locked: what page writes return. */
-export const pageJson = (p: string, rank: string) =>
-  `json_insert(${treePageJson(p, rank)}, '$.cover', ${p}.cover, '$.locked', json(CASE WHEN ${p}.locked THEN 'true' ELSE 'false' END))`;
+export const pageJson = (p: string, rank: string, uid: string) =>
+  `json_insert(${treePageJson(p, rank, uid, visiblePageSql(uid))}, '$.cover', ${p}.cover, '$.locked', json(CASE WHEN ${p}.locked THEN 'true' ELSE 'false' END))`;
 
 /**
  * GET /api/tree for user ?1: the live teamspaces whose pages belong in the
@@ -36,7 +63,8 @@ export async function treeBody(db: D1Database, userId: string): Promise<string> 
      SELECT
        (SELECT json_group_array(json_object('id', id, 'name', name, 'icon', icon, 'access', access, 'role', role)
           ORDER BY is_default DESC, created_at, id) FROM my_ts) AS teamspaces,
-       (SELECT json_group_array(${treePageJson('v', 'v.r')} ORDER BY v.parent_id, v.position, v.rid) FROM vis v) AS pages,
+       (SELECT json_group_array(${treePageJson('v', 'v.r', '?1', (id) => `${id} IN (SELECT id FROM vis)`)} ORDER BY v.parent_id, v.position, v.rid)
+          FROM vis v) AS pages,
        (SELECT json_group_array(f.page_id ORDER BY f.position, f.page_id)
           FROM favorites f JOIN vis v ON v.id = f.page_id WHERE f.user_id = ?1) AS favorites,
        (SELECT json_group_array(v.id ORDER BY v.rid) FROM vis v
@@ -54,10 +82,12 @@ export async function treeBody(db: D1Database, userId: string): Promise<string> 
  * top page), newest first. One D1 call.
  */
 export async function trashBody(db: D1Database, userId: string): Promise<string> {
+  const parent = parentVisibleSql('p', '?1', visiblePageSql('?1'));
   const row = await db.prepare(
     `SELECT json_group_array(json_object(
-         'id', p.id, 'parent_id', p.parent_id, 'parent_kind', p.parent_kind, 'kind', p.kind, 'title', p.title, 'icon', p.icon,
-         'space_kind', p.space_kind, 'space_id', p.space_id, 'trashed_at', p.trashed_at) ORDER BY p.trashed_at DESC, p.rid) AS pages
+         'id', p.id, 'parent_id', ${masked('p.parent_id', parent)}, 'parent_kind', ${masked('p.parent_kind', parent)}, 'kind', p.kind,
+         'title', p.title, 'icon', p.icon, 'space_kind', p.space_kind, 'space_id', ${masked('p.space_id', spaceVisibleSql('p', '?1'))},
+         'trashed_at', p.trashed_at) ORDER BY p.trashed_at DESC, p.rid) AS pages
      FROM pages p
      WHERE p.trashed_at IS NOT NULL
        AND NOT EXISTS (SELECT 1 FROM pages pp WHERE p.parent_kind IN ('page', 'database') AND pp.id = p.parent_id AND pp.trashed_at IS NOT NULL)

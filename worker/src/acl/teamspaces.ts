@@ -1,7 +1,7 @@
 import { isLevel, type Level } from '@ernation/shared';
 import { cleanLabel, cleanText, fail } from '../auth/http';
 import type { AuthUser } from '../auth/session';
-import { bumpSeq, changeRows, type ChangeRow } from '../changes';
+import { bumpSeq, changeRows, insertChangesSql, type ChangeRow } from '../changes';
 import { NO_PERMISSION, UUID } from './acl';
 
 // Teamspaces (spec §7): open (every member sees and joins), closed (listed,
@@ -256,15 +256,23 @@ export async function setArchived(db: D1Database, me: AuthUser, id: string, arch
   const l = await load(db, me, id);
   requireManage(l, false);
   const now = Date.now();
-  // t:<id> rows are unreadable while archived, so members (and everyone, for an open one) get theirs too.
+  // t:<id> rows are unreadable while archived, so members (and everyone, for an open one) get theirs too,
+  // and so does every person a page of it was shared with. Only when the state really changes.
   const rows = tsRows(id, `tm:${id}`, ...(l.ts.access === 'open' ? ['w'] : []));
+  const changes = `(SELECT archived_at FROM teamspaces WHERE id = ?1) IS ${archived ? '' : 'NOT '}NULL`;
   await db.batch([
+    changeRows(db, me.id, now, rows, changes, [id]),
+    db.prepare(insertChangesSql(
+      `SELECT DISTINCT '' AS page_id, 'acl' AS kind, g.principal AS acl_id, ?2 AS actor_id, ?3 AS at FROM acl_grants g
+       WHERE substr(g.principal, 1, 2) = 'u:' AND g.level <> 'none'
+         AND g.acl_id IN (SELECT 'c:' || id FROM pages WHERE space_kind = 'teamspace' AND space_id = ?1 AND perm_custom = 1)
+         AND ${changes}`,
+    )).bind(id, me.id, now),
     db.prepare(
       archived
         ? 'UPDATE teamspaces SET archived_at = ?2 WHERE id = ?1 AND archived_at IS NULL'
-        : 'UPDATE teamspaces SET archived_at = NULL WHERE id = ?1',
+        : 'UPDATE teamspaces SET archived_at = NULL WHERE id = ?1 AND archived_at IS NOT NULL',
     ).bind(id, ...(archived ? [now] : [])),
-    changeRows(db, me.id, now, rows),
     bumpSeq(db),
   ]);
   return { ok: true };

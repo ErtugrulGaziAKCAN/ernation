@@ -37,9 +37,12 @@ function validate(key: string) {
   if (!isDigits(key.slice(1)) || f.endsWith(ZERO)) throw new Error(`Geçersiz sıra anahtarı: ${key}`);
 }
 
-/** True when `key` is a well-formed order key. */
+/** The longest key stored; a write that would need a longer one is refused (400), never dropped. */
+export const MAX_POSITION_KEY = 1024;
+
+/** True when `key` is a well-formed order key of at most MAX_POSITION_KEY characters. */
 export function isPositionKey(key: unknown): key is string {
-  if (typeof key !== 'string' || key.length === 0 || key.length > 256) return false;
+  if (typeof key !== 'string' || key.length === 0 || key.length > MAX_POSITION_KEY) return false;
   try {
     validate(key);
     return true;

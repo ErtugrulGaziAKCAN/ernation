@@ -48,7 +48,7 @@ async function tree(who: Who): Promise<Tree & { text: string }> {
 const ids = (t: Tree) => t.pages.map((p) => p.id);
 const pageIn = (t: Tree, id: string) => t.pages.find((p) => p.id === id);
 /** Grants sorted the way grantsOf sorts them (by principal). */
-const sorted = (g: { principal: string; level: string }[]) => [...g].sort((a, b) => (a.principal < b.principal ? -1 : 1));
+const sorted = (g: Record<string, unknown>[]) => [...g].sort((a, b) => (String(a.principal) < String(b.principal) ? -1 : 1));
 const row = (id: string) =>
   env.DB.prepare('SELECT parent_id, parent_kind, kind, space_kind, space_id, acl_id, perm_custom, trashed_at, title, search_title, search_body FROM pages WHERE id = ?')
     .bind(id).first<Record<string, unknown>>();
@@ -266,6 +266,85 @@ describe('page tree', () => {
     expect(pageIn(await tree(alice), root.id)).toMatchObject({ parent_kind: 'private', parent_id: alice.id, level: 'full' });
   });
 
+  it('hidden parents and private teamspaces are masked in the tree, the trash and page responses', async () => {
+    const vault = await createTeamspace(carol, 'Kasa ekibi', 'private');
+    const inVault = await create(carol, inTs(vault), { title: 'Kasa notu' });
+    expect((await shareWith(carol, inVault.id, `u:${bob.id}`, 'full')).status).toBe(200);
+    const bt = await tree(bob);
+    expect(pageIn(bt, inVault.id)).toMatchObject({ parent_id: null, parent_kind: null, space_kind: 'teamspace', space_id: null, level: 'full' });
+    expect(bt.shared).toContain(inVault.id);
+    expect(bt.text).not.toContain(vault);
+    const renamed = await patch(bob, inVault.id, { title: 'Kasa notu 2' });
+    expect(renamed.status).toBe(200);
+    expect(renamed.text).not.toContain(vault);
+    expect(pageIn(await tree(carol), inVault.id)).toMatchObject({ parent_id: vault, parent_kind: 'teamspace', space_id: vault });
+    // In the trash too: Bob has full on a page under Alice's private page.
+    const top = await create(alice, inPrivate(alice), { title: 'Alice üst' });
+    const kid = await create(alice, under(top.id), { title: 'Bob’a tam' });
+    expect((await shareWith(alice, kid.id, `u:${bob.id}`, 'full')).status).toBe(200);
+    expect((await trash(bob, kid.id)).status).toBe(200);
+    expect((await trash(bob, inVault.id)).status).toBe(200);
+    const tr = await api(bob, 'GET', '/api/trash');
+    const entry = (tr.body.pages as Record<string, unknown>[]).find((p) => p.id === kid.id);
+    expect(entry).toMatchObject({ parent_id: null, parent_kind: null, space_id: null });
+    expect(tr.text).not.toContain(top.id);
+    expect(tr.text).not.toContain(alice.id);
+    expect(tr.text).not.toContain(vault);
+    const at = (await api(alice, 'GET', '/api/trash')).body.pages as Record<string, unknown>[];
+    expect(at.find((p) => p.id === kid.id)).toMatchObject({ parent_id: top.id, parent_kind: 'page', space_id: alice.id });
+  });
+
+  it('moving a page into my private section is refused while a page below it gives me less than full', async () => {
+    const parent = await create(alice, inTs(), { title: 'Bob’un tam erişimli üstü' });
+    const restricted = await create(alice, under(parent.id), { title: 'Kısıtlı alt' });
+    expect((await shareWith(alice, restricted.id, `u:${carol.id}`, 'view')).status).toBe(200);
+    expect((await api(alice, 'DELETE', `/api/pages/${restricted.id}/share/${encodeURIComponent(`tm:${ts}`)}`)).status).toBe(200);
+    expect((await api(alice, 'DELETE', `/api/pages/${restricted.id}/share/w`)).status).toBe(200);
+    const below = await create(alice, under(restricted.id), { title: 'Kısıtlının altı' });
+    const grants = await grantsOf(`c:${restricted.id}`);
+    expect(await levelOn(env.DB, bob, parent.id)).toBe('full');
+    expect(await levelOn(env.DB, bob, restricted.id)).toBe('none');
+    expect(await move(bob, parent.id, inPrivate(bob))).toMatchObject({ status: 403, body: FORBIDDEN });
+    // A grant below full is not enough either.
+    expect((await shareWith(alice, restricted.id, `u:${bob.id}`, 'edit')).status).toBe(200);
+    expect(await move(bob, parent.id, inPrivate(bob))).toMatchObject({ status: 403, body: FORBIDDEN });
+    for (const id of [parent.id, restricted.id, below.id]) expect(await row(id)).toMatchObject({ space_kind: 'teamspace', space_id: ts });
+    expect(await row(parent.id)).toMatchObject({ parent_id: ts, parent_kind: 'teamspace' });
+    expect(await grantsOf(`c:${restricted.id}`)).toEqual(sorted([...grants, { principal: `u:${bob.id}`, level: 'edit' }]));
+    expect(await levelOn(env.DB, carol, below.id)).toBe('view');
+    expect(await levelOn(env.DB, bob, below.id)).toBe('edit');
+    // Moving within the teamspace is still fine: nothing is taken from anyone.
+    const elsewhere = await create(bob, inTs(), { title: 'Başka yer' });
+    expect((await move(bob, parent.id, under(elsewhere.id))).status).toBe(200);
+    // With full on every page below, the move goes through.
+    expect((await shareWith(alice, restricted.id, `u:${bob.id}`, 'full')).status).toBe(200);
+    expect((await move(bob, parent.id, inPrivate(bob))).status).toBe(200);
+    expect(await row(below.id)).toMatchObject({ space_kind: 'private', space_id: bob.id });
+    expect(await levelOn(env.DB, carol, below.id)).toBe('view'); // people keep their grants on the page with its own permissions
+  });
+
+  it('a position key longer than 1024 characters is refused, never dropped', async () => {
+    const parent = await create(alice, inTs(), { title: 'Uzun anahtarlar' });
+    const a = await create(alice, under(parent.id), { title: 'a' });
+    await env.DB.prepare('UPDATE pages SET position = ? WHERE id = ?').bind('a0' + 'V'.repeat(1100), a.id).run();
+    expect(await api(alice, 'POST', '/api/pages', { parent: under(parent.id), after: a.id }))
+      .toMatchObject({ status: 400, body: { error: 'Bu konuma daha fazla sayfa eklenemez; başka bir yere ekleyin.' } });
+    expect(await api(alice, 'POST', '/api/pages', { parent: under(parent.id) }))
+      .toMatchObject({ status: 400, body: { error: 'Bu konuma daha fazla sayfa eklenemez; başka bir yere ekleyin.' } });
+    // A key the slot would need beyond 1024 characters is refused too.
+    const other = await create(alice, inTs(), { title: 'Sıkışık' });
+    const x = await create(alice, under(other.id), { title: 'x' });
+    const y = await create(alice, under(other.id), { title: 'y' });
+    const k = 'a0' + 'V'.repeat(1019);
+    await env.DB.batch([
+      env.DB.prepare('UPDATE pages SET position = ? WHERE id = ?').bind(k, x.id),
+      env.DB.prepare('UPDATE pages SET position = ? WHERE id = ?').bind(k + '1', y.id),
+    ]);
+    expect(await api(alice, 'POST', '/api/pages', { parent: under(other.id), after: x.id }))
+      .toMatchObject({ status: 400, body: { error: 'Bu konuma daha fazla sayfa eklenemez; başka bir yere ekleyin.' } });
+    expect((await api(alice, 'POST', '/api/pages', { parent: under(other.id), after: null })).status).toBe(201);
+  });
+
   it('only the owner moves a private page out of the private section, and nobody into another one', async () => {
     const mine = await create(alice, inPrivate(alice), { title: 'Bana ait' });
     expect((await shareWith(alice, mine.id, `u:${bob.id}`, 'full')).status).toBe(200);
@@ -411,7 +490,11 @@ describe('page tree', () => {
     const bt = await tree(bob);
     expect(bt.shared).toContain(child.id);
     expect(bt.shared).not.toContain(grandchild.id); // its parent is in the tree
-    expect(pageIn(bt, child.id)).toMatchObject({ level: 'view', parent_id: top.id });
+    // The hidden parent's id never reaches Bob: the page has no parent as far as he can tell.
+    expect(pageIn(bt, child.id)).toMatchObject({ level: 'view', parent_id: null, parent_kind: null, space_id: null });
+    expect(pageIn(bt, grandchild.id)).toMatchObject({ parent_id: child.id, parent_kind: 'page' });
+    expect(bt.text).not.toContain(top.id);
+    expect((await patch(bob, child.id, { title: 'x' })).status).toBe(403); // view only
     expect(pageIn(bt, grandchild.id)?.level).toBe('view');
     expect(ids(bt)).not.toContain(top.id);
     expect(bt.text).not.toContain('Özel üst');
@@ -428,6 +511,7 @@ describe('page tree', () => {
     const gt = await tree(guest);
     expect(gt.shared).toContain(closedPage.id);
     expect(ids(gt)).toEqual([closedPage.id]);
+    expect(gt.text).not.toContain(closedTs); // guests see no teamspace ids
     expect(gt.shared).toEqual([closedPage.id]);
   });
 

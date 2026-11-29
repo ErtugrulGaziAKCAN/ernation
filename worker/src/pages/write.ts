@@ -1,4 +1,4 @@
-import { betweenRandom, isPositionKey, normalizeForSearch, type Level } from '@ernation/shared';
+import { betweenRandom, isPositionKey, MAX_POSITION_KEY, normalizeForSearch, type Level } from '@ernation/shared';
 import { cleanLabel, fail } from '../auth/http';
 import type { AuthUser } from '../auth/session';
 import {
@@ -22,6 +22,7 @@ const BAD_PARENT = 'Geçersiz üst sayfa.';
 const LOCKED = 'Sayfa kilitli; önce kilidi açın.';
 const ARCHIVED = 'Teamspace arşivde; önce geri yükleyin.';
 const PARENT_TRASHED = 'Üst sayfa çöp kutusunda; önce onu geri yükleyin.';
+const POSITION_FULL = 'Bu konuma daha fazla sayfa eklenemez; başka bir yere ekleyin.';
 const ROWS_LATER = 'Veritabanı satırlarını taşımak ve veritabanına sayfa taşımak henüz desteklenmiyor.';
 const MAX_TITLE = 2000;
 const MAX_ICON = 100;
@@ -81,18 +82,26 @@ function slotStmt(db: D1Database, parentId: string, after: After, self: string |
   ).bind(parentId, self, after, uid);
 }
 
-/** A fresh key for the slot a slot statement read; 400 when `after` was not a visible sibling. */
+/**
+ * A fresh key for the slot a slot statement read; 400 when `after` was not a
+ * visible sibling, or when a neighbour's key or the new one would be longer
+ * than MAX_POSITION_KEY (a long key is never treated as "no neighbour").
+ */
 function positionFrom(slot: D1Result | undefined): string {
   const row = slot?.results[0] as { prev: unknown; next: unknown } | undefined;
   if (!row) fail(400, BAD_POSITION);
+  const tooLong = (v: unknown) => typeof v === 'string' && v.length > MAX_POSITION_KEY;
+  if (tooLong(row.prev) || tooLong(row.next)) fail(400, POSITION_FULL);
   const prev = isPositionKey(row.prev) ? row.prev : null;
   let next = isPositionKey(row.next) ? row.next : null;
   if (prev !== null && next !== null && next <= prev) next = null;
-  return betweenRandom(prev, next);
+  const key = betweenRandom(prev, next);
+  if (key.length > MAX_POSITION_KEY) fail(400, POSITION_FULL);
+  return key;
 }
 
 const pageSelect = (db: D1Database, id: string, uid: string) =>
-  db.prepare(`SELECT ${pageJson('p', rankOnPageSql('p', '?2'))} AS j FROM pages p WHERE p.id = ?1`).bind(id, uid);
+  db.prepare(`SELECT ${pageJson('p', rankOnPageSql('p', '?2'), '?2')} AS j FROM pages p WHERE p.id = ?1`).bind(id, uid);
 
 const pageBody = (r: D1Result | undefined) => `{"page":${(r?.results[0] as { j: string } | undefined)?.j ?? 'null'}}`;
 
@@ -227,6 +236,14 @@ const SUBTREE = `WITH RECURSIVE sub(id) AS (
     UNION SELECT c.id FROM pages c JOIN sub ON c.parent_id = sub.id AND c.parent_kind IN ('page', 'database'))`;
 
 /**
+ * SQL true when a page below ?1 (trashed or not) with its own permissions gives
+ * the caller ?2 less than `full`. Its inheriting descendants share its ACL, and
+ * the rest of the subtree shares ?1's, so this covers every page below ?1.
+ */
+const BELOW_NOT_FULL = `EXISTS (${SUBTREE} SELECT 1 FROM pages d WHERE d.id IN (SELECT id FROM sub) AND d.id <> ?1 AND d.perm_custom = 1
+    AND ${rankOnPageSql('d', '?2')} < 5)`;
+
+/**
  * DELETE /api/pages/:id: the page and its whole subtree (rows and pages with
  * their own permissions included) go to the trash with one timestamp; grants
  * are untouched. `full`. One D1 call.
@@ -313,7 +330,8 @@ export async function movePage(db: D1Database, me: AuthUser, id: string, body: R
        UNION SELECT p.id, p.parent_id, p.parent_kind FROM pages p JOIN up ON p.id = up.parent_id AND up.parent_kind IN ('page', 'database'))
      SELECT EXISTS (SELECT 1 FROM up WHERE id = ?2) AS cyc`,
   ).bind(parent.id, id);
-  const { access, extra } = await pageAccess(db, me, id, [targetStmt, cycleStmt, slotStmt(db, parent.id, after, id, me.id)]);
+  const blockedStmt = db.prepare(`SELECT ${BELOW_NOT_FULL} AS blocked`).bind(id, me.id);
+  const { access, extra } = await pageAccess(db, me, id, [targetStmt, cycleStmt, slotStmt(db, parent.id, after, id, me.id), blockedStmt]);
   const { page } = requireLive(access, 'full');
   if (page.kind === 'row') fail(400, ROWS_LATER);
 
@@ -354,11 +372,14 @@ export async function movePage(db: D1Database, me: AuthUser, id: string, body: R
   // A private section is entered and left only by its owner, never by someone it was shared with.
   if (crossSpace && page.space_kind === 'private' && page.space_id !== me.id) fail(403, NO_PERMISSION);
   if (crossSpace && to.kind === 'private' && to.id !== me.id) fail(403, NO_PERMISSION);
+  const enteringPrivate = crossSpace && to.kind === 'private';
+  // The owner of a private section has full on everything in it: a page below
+  // that gives the mover less than full cannot come along (it would open it to them).
+  if (enteringPrivate && (extra[3]?.results[0] as { blocked: number } | undefined)?.blocked) fail(403, NO_PERMISSION);
   const position = positionFrom(extra[2]);
 
   const oldAcl = page.acl_id;
   const newAcl = page.perm_custom ? oldAcl : targetAcl;
-  const enteringPrivate = crossSpace && to.kind === 'private';
   const p = [
     id, me.id, Date.now(), parent.id, parentKind, position, oldAcl, newAcl, to.kind, to.id, page.space_kind, page.space_id,
     parent.kind === 'page' ? parent.id : null, parent.kind === 'page' ? targetAcl : null,
@@ -381,7 +402,8 @@ export async function movePage(db: D1Database, me: AuthUser, id: string, body: R
           WITH RECURSIVE up(id, parent_id, parent_kind) AS (
             SELECT id, parent_id, parent_kind FROM pages WHERE id = ?4
             UNION SELECT q.id, q.parent_id, q.parent_kind FROM pages q JOIN up ON q.id = up.parent_id AND up.parent_kind IN ('page', 'database'))
-          SELECT 1 FROM up WHERE id = ?1)`, p),
+          SELECT 1 FROM up WHERE id = ?1)
+        ${enteringPrivate ? `AND NOT ${BELOW_NOT_FULL}` : ''}`, p),
   ];
   if (newAcl !== oldAcl) {
     stmts.push(
@@ -438,19 +460,23 @@ export async function putFavorite(db: D1Database, me: AuthUser, pageId: string, 
   if (!UUID.test(pageId)) fail(404, PAGE_NOT_FOUND);
   const after = parseAfter(body.after);
   const visible = `EXISTS (SELECT 1 FROM pages p WHERE p.id = ?2 AND p.trashed_at IS NULL AND ${rankOnPageSql('p', '?1')} > 0)`;
+  const isFavorite = `EXISTS (SELECT 1 FROM favorites WHERE user_id = ?1 AND page_id = ?2)`;
   const [vis, slot] = await db.batch([
-    db.prepare(`SELECT ${visible} AS ok`).bind(me.id, pageId),
+    db.prepare(`SELECT ${visible} AS ok, ${isFavorite} AS fav`).bind(me.id, pageId),
     favoriteSlotStmt(db, me.id, pageId, after),
   ]);
-  if (!(vis?.results[0] as { ok: number } | undefined)?.ok) fail(404, PAGE_NOT_FOUND);
+  const state = vis?.results[0] as { ok: number; fav: number } | undefined;
+  if (!state?.ok) fail(404, PAGE_NOT_FOUND);
+  // Without `after`, an existing favorite stays where it is.
+  const moving = after !== undefined ? 1 : 0;
+  if (state.fav && !moving) return { ok: true };
   const position = positionFrom(slot);
-  const now = Date.now();
-  const [ins] = await db.batch([
+  const [, ins] = await db.batch([
+    changeRows(db, me.id, Date.now(), [[pageId, 'favorite', `u:${me.id}`]], `${visible} AND (?3 = 1 OR NOT ${isFavorite})`, [me.id, pageId, moving]),
     db.prepare(
       `INSERT INTO favorites (user_id, page_id, position) SELECT ?1, ?2, ?3 WHERE ${visible}
-       ON CONFLICT (user_id, page_id) DO UPDATE SET position = excluded.position`,
-    ).bind(me.id, pageId, position),
-    changeRows(db, me.id, now, [[pageId, 'favorite', `u:${me.id}`]]),
+       ON CONFLICT (user_id, page_id) DO UPDATE SET position = excluded.position WHERE ?4 = 1`,
+    ).bind(me.id, pageId, position, moving),
     bumpSeq(db),
   ]);
   if (!wrote(ins)) fail(404, PAGE_NOT_FOUND);
@@ -461,8 +487,9 @@ export async function putFavorite(db: D1Database, me: AuthUser, pageId: string, 
 export async function deleteFavorite(db: D1Database, me: AuthUser, pageId: string) {
   if (!UUID.test(pageId)) return { ok: true };
   await db.batch([
+    changeRows(db, me.id, Date.now(), [[pageId, 'favorite', `u:${me.id}`]],
+      `EXISTS (SELECT 1 FROM favorites WHERE user_id = ?1 AND page_id = ?2)`, [me.id, pageId]),
     db.prepare('DELETE FROM favorites WHERE user_id = ?1 AND page_id = ?2').bind(me.id, pageId),
-    changeRows(db, me.id, Date.now(), [[pageId, 'favorite', `u:${me.id}`]]),
     bumpSeq(db),
   ]);
   return { ok: true };
