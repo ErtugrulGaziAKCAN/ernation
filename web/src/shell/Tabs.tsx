@@ -8,6 +8,9 @@ import type { Model } from './tree-model';
 // and on the active tab, middle click closes, "+" opens a new tab (⌘T).
 // Keyboard: one tab stop (roving tabindex); ←/→/Home/End move between tabs,
 // Enter or Space shows the focused tab, Delete closes it.
+// Only tabs sit in the tablist ("+" is next to it), and the × is a mouse
+// target, not a control inside the tab (a tab's content is presentational):
+// keyboard and screen-reader users close a tab with Delete or ⌘W.
 
 /** Labels from the tree once it is loaded: a page that is gone or hidden shows no stale title. */
 function live(t: Tab, model: Model | null): Tab {
@@ -58,19 +61,21 @@ export function Tabs({ model }: { model: Model | null }) {
   };
 
   return (
-    <div className="tab-strip" role="tablist" aria-label={m.tabs.strip} ref={strip}>
-      {tabs.map((t, i) => (
-        <TabItem
-          key={t.id}
-          tab={live(t, model)}
-          active={t.id === activeId}
-          tabStop={t.id === stop}
-          onActivate={() => activate(t.id)}
-          onClose={() => close(t.id)}
-          onKeyDown={(e) => onKey(e, t, i)}
-          onFocus={() => setFocusId(t.id)}
-        />
-      ))}
+    <div className="tab-strip">
+      <div className="tab-list" role="tablist" aria-label={m.tabs.strip} ref={strip}>
+        {tabs.map((t, i) => (
+          <TabItem
+            key={t.id}
+            tab={live(t, model)}
+            active={t.id === activeId}
+            tabStop={t.id === stop}
+            onActivate={() => activate(t.id)}
+            onClose={() => close(t.id)}
+            onKeyDown={(e) => onKey(e, t, i)}
+            onFocus={() => setFocusId(t.id)}
+          />
+        ))}
+      </div>
       <button type="button" className="icon-button tab-add" aria-label={m.tabs.add} title={`${m.tabs.add} (⌘T)`} onClick={newTab}>
         <Plus size={16} />
       </button>
@@ -97,6 +102,7 @@ function TabItem(props: {
       data-tab-id={tab.id}
       role="tab"
       aria-selected={active}
+      aria-keyshortcuts="Delete"
       tabIndex={tabStop ? 0 : -1}
       title={label}
       onMouseDown={(e) => {
@@ -116,11 +122,9 @@ function TabItem(props: {
         {tab.pageId ? tab.icon ? <span className="emoji">{tab.icon}</span> : <FileText size={14} /> : <Home size={14} />}
       </span>
       <span className="tab-title">{label}</span>
-      <button
-        type="button"
+      <span
         className="tab-close"
-        tabIndex={-1}
-        aria-label={m.tabs.close}
+        aria-hidden
         title={`${m.tabs.close} (⌘W)`}
         onClick={(e) => {
           e.stopPropagation();
@@ -128,7 +132,7 @@ function TabItem(props: {
         }}
       >
         <X size={14} />
-      </button>
+      </span>
     </div>
   );
 }

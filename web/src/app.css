@@ -92,11 +92,24 @@ body.resizing {
   overflow: hidden;
   user-select: none;
 }
+.tab-list {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  flex: 0 1 auto;
+  min-width: 0;
+  height: 100%;
+  /* Too many tabs are cut here, not under "+"; 1 px each side keeps the active tab's ring. */
+  overflow: hidden;
+  padding: 0 1px;
+}
 .tab {
   display: flex;
   align-items: center;
   gap: 6px;
-  flex: 0 1 var(--tab-max-width);
+  /* Basis from the width, so the tab list's own size counts full-width tabs. */
+  flex: 0 1 auto;
+  width: var(--tab-max-width);
   min-width: 72px;
   height: 28px;
   padding: 0 4px 0 10px;
@@ -131,6 +144,7 @@ body.resizing {
   align-items: center;
   justify-content: center;
   flex: none;
+  cursor: pointer;
   width: 20px;
   height: 20px;
   border-radius: 4px;
