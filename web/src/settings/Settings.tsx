@@ -1,7 +1,7 @@
 import { Building2, CircleUserRound, Link2, LayoutGrid, SlidersHorizontal, Users } from 'lucide-react';
 import { useId, type KeyboardEvent, type ReactNode } from 'react';
 import type { User } from '../api';
-import { tr } from '../i18n/tr';
+import { useT } from '../i18n';
 import { Avatar } from '../ui/Avatar';
 import { Modal } from '../ui/Modal';
 import { Account } from './Account';
@@ -40,9 +40,10 @@ export function SettingsWindow({ user }: { user: User }) {
 }
 
 function SettingsBody({ user, tab }: { user: User; tab: SettingsTab }) {
+  const m = useT();
   const id = useId();
-  const groups: { label: string; items: Item[] }[] = [{ label: tr.settings.account, items: ACCOUNT }];
-  if (user.role !== 'guest') groups.push({ label: tr.settings.workspace, items: user.role === 'owner' ? [WORKSPACE_GENERAL, ...WORKSPACE] : WORKSPACE });
+  const groups: { label: string; items: Item[] }[] = [{ label: m.settings.account, items: ACCOUNT }];
+  if (user.role !== 'guest') groups.push({ label: m.settings.workspace, items: user.role === 'owner' ? [WORKSPACE_GENERAL, ...WORKSPACE] : WORKSPACE });
   const order = groups.flatMap((g) => g.items.map((i) => i.tab));
 
   const onKey = (e: KeyboardEvent<HTMLDivElement>) => {
@@ -59,7 +60,7 @@ function SettingsBody({ user, tab }: { user: User; tab: SettingsTab }) {
   };
 
   return (
-    <Modal label={tr.settings.title} onClose={closeSettings} bare className="settings-modal">
+    <Modal label={m.settings.title} onClose={closeSettings} bare className="settings-modal">
       <div className="settings">
         <div className="settings-nav">
           <div className="settings-nav-me">
@@ -70,7 +71,7 @@ function SettingsBody({ user, tab }: { user: User; tab: SettingsTab }) {
             </span>
           </div>
           {/* Only tabs (and presentational group wrappers) inside the tablist; the headings label their groups. */}
-          <div role="tablist" aria-orientation="vertical" aria-label={tr.settings.nav} onKeyDown={onKey} className="settings-nav-tabs">
+          <div role="tablist" aria-orientation="vertical" aria-label={m.settings.nav} onKeyDown={onKey} className="settings-nav-tabs">
             {groups.map((g) => (
               <div key={g.label} className="settings-nav-group" role="presentation">
                 <div className="settings-nav-heading" role="presentation" aria-hidden>
@@ -91,7 +92,7 @@ function SettingsBody({ user, tab }: { user: User; tab: SettingsTab }) {
                     <span className="settings-nav-icon" aria-hidden>
                       {item.icon}
                     </span>
-                    {tr.settings.tabs[item.tab]}
+                    {m.settings.tabs[item.tab]}
                   </button>
                 ))}
               </div>

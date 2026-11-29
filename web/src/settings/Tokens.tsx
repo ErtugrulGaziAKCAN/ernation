@@ -1,7 +1,7 @@
 import { KeyRound, Trash2 } from 'lucide-react';
 import { useCallback, useEffect, useState, type FormEvent } from 'react';
 import { api, type AccessToken } from '../api';
-import { tr } from '../i18n/tr';
+import { formatDate, useT } from '../i18n';
 import { toast } from '../ui/toast';
 import { CopyField } from './CopyField';
 import { SettingsHeading } from './SettingsParts';
@@ -10,9 +10,10 @@ import { SettingsHeading } from './SettingsParts';
 // list the active ones with created / last used, revoke one at once. The
 // server keeps only the token's SHA-256 (global constraint).
 
-const date = (ms: number) => new Intl.DateTimeFormat('tr', { dateStyle: 'medium', timeStyle: 'short' }).format(ms);
+const date = (ms: number) => formatDate(ms, { dateStyle: 'medium', timeStyle: 'short' });
 
 export function Tokens() {
+  const m = useT();
   const [list, setList] = useState<AccessToken[] | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [label, setLabel] = useState('');
@@ -49,7 +50,7 @@ export function Tokens() {
     try {
       await api.revokeToken(t.id);
       if (fresh?.id === t.id) setFresh(null);
-      toast(tr.settings.tokenRevoked);
+      toast(m.settings.tokenRevoked);
     } catch (err) {
       toast((err as Error).message);
     }
@@ -58,24 +59,24 @@ export function Tokens() {
 
   return (
     <div className="settings-page" data-testid="settings-tokens">
-      <SettingsHeading>{tr.settings.tokens}</SettingsHeading>
-      <p className="settings-row-hint">{tr.settings.tokensHint}</p>
+      <SettingsHeading>{m.settings.tokens}</SettingsHeading>
+      <p className="settings-row-hint">{m.settings.tokensHint}</p>
       <form className="settings-inline-form" onSubmit={create}>
         <label className="field settings-grow">
-          <span className="field-label">{tr.settings.tokenLabel}</span>
-          <input className="text-input" value={label} maxLength={60} placeholder={tr.settings.tokenLabelPlaceholder} onChange={(e) => setLabel(e.target.value)} />
+          <span className="field-label">{m.settings.tokenLabel}</span>
+          <input className="text-input" value={label} maxLength={60} placeholder={m.settings.tokenLabelPlaceholder} onChange={(e) => setLabel(e.target.value)} />
         </label>
         <button type="submit" className="primary-button small" disabled={!label.trim() || busy}>
-          {tr.settings.createToken}
+          {m.settings.createToken}
         </button>
       </form>
       {fresh && (
-        <CopyField label={tr.settings.tokenCreated} value={fresh.token} copyLabel={tr.settings.copyToken} copied={tr.settings.tokenCopied} note={tr.settings.tokenOnce} testId="new-token" />
+        <CopyField label={m.settings.tokenCreated} value={fresh.token} copyLabel={m.settings.copyToken} copied={m.settings.tokenCopied} note={m.settings.tokenOnce} testId="new-token" />
       )}
       {error && <p className="form-error">{error}</p>}
-      {list && list.length === 0 && <p className="settings-empty">{tr.settings.noTokens}</p>}
+      {list && list.length === 0 && <p className="settings-empty">{m.settings.noTokens}</p>}
       {list && list.length > 0 && (
-        <div className="settings-list" role="list" aria-label={tr.settings.tokens}>
+        <div className="settings-list" role="list" aria-label={m.settings.tokens}>
           {list.map((t) => (
             <div key={t.id} className="settings-list-row" role="listitem" data-testid="token-row" data-label={t.label}>
               <span className="settings-list-icon">
@@ -84,12 +85,12 @@ export function Tokens() {
               <span className="settings-list-text">
                 <span className="settings-list-name">{t.label}</span>
                 <span className="settings-list-detail">
-                  {tr.settings.created(date(t.created_at))} · {t.last_used_at ? tr.settings.lastUsed(date(t.last_used_at)) : tr.settings.neverUsed}
+                  {m.settings.created(date(t.created_at))} · {t.last_used_at ? m.settings.lastUsed(date(t.last_used_at)) : m.settings.neverUsed}
                 </span>
               </span>
-              <button type="button" className="secondary-button small danger" aria-label={tr.settings.revokeToken(t.label)} onClick={() => void revoke(t)}>
+              <button type="button" className="secondary-button small danger" aria-label={m.settings.revokeToken(t.label)} onClick={() => void revoke(t)}>
                 <Trash2 size={14} />
-                {tr.settings.revoke}
+                {m.settings.revoke}
               </button>
             </div>
           ))}

@@ -139,7 +139,7 @@ describe('access tokens', () => {
     const before = await env.DB.prepare('SELECT COUNT(*) AS n FROM api_tokens').first<{ n: number }>();
     const mintRes = await send('POST', '/api/tokens', bearer(a.token), { label: 'child' });
     expect(mintRes.status).toBe(403);
-    expect(await mintRes.json()).toEqual({ error: 'Erişim anahtarı oluşturmak için oturum açın.' });
+    expect(await mintRes.json()).toEqual({ error: 'Erişim anahtarı oluşturmak için oturum açın.', code: 'token_session_required' });
     expect((await env.DB.prepare('SELECT COUNT(*) AS n FROM api_tokens').first<{ n: number }>())?.n).toBe(before?.n);
     expect((await send('DELETE', `/api/tokens/${b.id}`, bearer(a.token))).status).toBe(403);
     expect((await send('GET', '/auth/me', bearer(b.token))).status).toBe(200);

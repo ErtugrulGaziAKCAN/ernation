@@ -22,9 +22,6 @@ export type Caller = { id: string; role: Role };
 
 export { UUID };
 
-export const PAGE_NOT_FOUND = 'Sayfa bulunamadı.';
-export const NO_PERMISSION = 'Bu işlem için izniniz yok.';
-
 export type PageRow = {
   id: string;
   parent_id: string | null;
@@ -324,8 +321,8 @@ export async function visibleAclIds(db: D1Database, user: Caller): Promise<strin
 
 /** 404 when the level is `none` (invisible), 403 when visible but below `need`. */
 export function checkLevel(access: PageAccess | null, need: Level): PageAccess {
-  if (!access || access.level === 'none') fail(404, PAGE_NOT_FOUND);
-  if (!atLeast(access.level, need)) fail(403, NO_PERMISSION);
+  if (!access || access.level === 'none') fail(404, 'page_not_found');
+  if (!atLeast(access.level, need)) fail(403, 'forbidden');
   return access;
 }
 

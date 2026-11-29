@@ -19,7 +19,7 @@ type PageOut = {
 };
 type Tree = { teamspaces: { id: string; name: string; access: string; role: string | null }[]; pages: PageOut[]; favorites: string[]; shared: string[] };
 
-const CYCLE = { error: 'Bir sayfa kendi alt sayfasının altına taşınamaz.' };
+const CYCLE = { error: 'Bir sayfa kendi alt sayfasının altına taşınamaz.', code: 'move_cycle' };
 
 async function api(who: Who, method: string, path: string, body?: unknown) {
   const res = await send(method, path, who, body);
@@ -120,7 +120,7 @@ describe('page tree', () => {
     expect((await tree(alice)).pages.filter((p) => p.parent_id === parent.id).map((p) => p.title)).toEqual(['a', 'b', 'c', 'first']);
     // after must be a visible sibling under that parent.
     const bad = await api(alice, 'POST', '/api/pages', { parent: under(parent.id), after: parent.id });
-    expect(bad).toMatchObject({ status: 400, body: { error: 'Geçersiz konum.' } });
+    expect(bad).toMatchObject({ status: 400, body: { error: 'Geçersiz konum.', code: 'invalid_position' } });
   });
 
   it('two creates with the same after-id both appear, in distinct positions', async () => {
@@ -150,7 +150,7 @@ describe('page tree', () => {
     // A closed teamspace: a non-member gets 403, a private one of others 404 (owner included).
     expect((await api(carol, 'POST', '/api/pages', { parent: inTs(closedTs) })).status).toBe(403);
     const priv = await createTeamspace(carol, 'Kasa', 'private');
-    expect(await api(owner, 'POST', '/api/pages', { parent: inTs(priv) })).toMatchObject({ status: 404, body: { error: 'Teamspace bulunamadı.' } });
+    expect(await api(owner, 'POST', '/api/pages', { parent: inTs(priv) })).toMatchObject({ status: 404, body: { error: 'Teamspace bulunamadı.', code: 'teamspace_not_found' } });
     // The workspace owner is not a member of the open teamspace: they can read it, not add to it.
     expect((await api(owner, 'POST', '/api/pages', { parent: inTs(ts) })).status).toBe(403);
     // Someone else's private section is invisible; a guest has none.
@@ -175,7 +175,7 @@ describe('page tree', () => {
     expect(await patch(bob, page.id, { title: 'x' })).toMatchObject({ status: 403, body: FORBIDDEN }); // everyone: view
     expect(await patch(guest, page.id, { title: 'x' })).toMatchObject({ status: 404, body: NOT_FOUND });
     expect((await patch(alice, page.id, { locked: true })).body.page.locked).toBe(true);
-    expect(await patch(alice, page.id, { title: 'Yeni' })).toMatchObject({ status: 409, body: { error: 'Sayfa kilitli; önce kilidi açın.' } });
+    expect(await patch(alice, page.id, { title: 'Yeni' })).toMatchObject({ status: 409, body: { error: 'Sayfa kilitli; önce kilidi açın.', code: 'page_locked' } });
     const r = await patch(alice, page.id, { locked: false, title: 'Yeni', icon: '📌', cover: 'gradient:1' });
     expect(r.body.page).toMatchObject({ locked: false, title: 'Yeni', icon: '📌', cover: 'gradient:1' });
     expect((await patch(alice, page.id, {})).status).toBe(400);
@@ -332,9 +332,9 @@ describe('page tree', () => {
     const a = await create(alice, under(parent.id), { title: 'a' });
     await env.DB.prepare('UPDATE pages SET position = ? WHERE id = ?').bind('a0' + 'V'.repeat(1100), a.id).run();
     expect(await api(alice, 'POST', '/api/pages', { parent: under(parent.id), after: a.id }))
-      .toMatchObject({ status: 400, body: { error: 'Bu konuma daha fazla sayfa eklenemez; başka bir yere ekleyin.' } });
+      .toMatchObject({ status: 400, body: { error: 'Bu konuma daha fazla sayfa eklenemez; başka bir yere ekleyin.', code: 'position_full' } });
     expect(await api(alice, 'POST', '/api/pages', { parent: under(parent.id) }))
-      .toMatchObject({ status: 400, body: { error: 'Bu konuma daha fazla sayfa eklenemez; başka bir yere ekleyin.' } });
+      .toMatchObject({ status: 400, body: { error: 'Bu konuma daha fazla sayfa eklenemez; başka bir yere ekleyin.', code: 'position_full' } });
     // A key the slot would need beyond 1024 characters is refused too.
     const other = await create(alice, inTs(), { title: 'Sıkışık' });
     const x = await create(alice, under(other.id), { title: 'x' });
@@ -345,7 +345,7 @@ describe('page tree', () => {
       env.DB.prepare('UPDATE pages SET position = ? WHERE id = ?').bind(k + '1', y.id),
     ]);
     expect(await api(alice, 'POST', '/api/pages', { parent: under(other.id), after: x.id }))
-      .toMatchObject({ status: 400, body: { error: 'Bu konuma daha fazla sayfa eklenemez; başka bir yere ekleyin.' } });
+      .toMatchObject({ status: 400, body: { error: 'Bu konuma daha fazla sayfa eklenemez; başka bir yere ekleyin.', code: 'position_full' } });
     expect((await api(alice, 'POST', '/api/pages', { parent: under(other.id), after: null })).status).toBe(201);
   });
 
@@ -411,7 +411,7 @@ describe('page tree', () => {
     expect(await shareWith(alice, custom.id, `u:${carol.id}`, 'view')).toMatchObject({ status: 404, body: NOT_FOUND });
     expect((await api(alice, 'GET', `/api/pages/${custom.id}/share`)).status).toBe(404);
     expect(await api(alice, 'POST', '/api/pages', { parent: under(root.id) })).toMatchObject({ status: 404, body: NOT_FOUND });
-    expect(await restore(alice, child.id)).toMatchObject({ status: 409, body: { error: 'Üst sayfa çöp kutusunda; önce onu geri yükleyin.' } });
+    expect(await restore(alice, child.id)).toMatchObject({ status: 409, body: { error: 'Üst sayfa çöp kutusunda; önce onu geri yükleyin.', code: 'parent_trashed' } });
     expect(await restore(carol, crypto.randomUUID())).toMatchObject({ status: 404, body: NOT_FOUND });
 
     expect((await restore(alice, root.id)).status).toBe(200);

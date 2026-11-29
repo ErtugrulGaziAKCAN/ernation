@@ -1,10 +1,10 @@
 import { betweenRandom, isPositionKey, MAX_POSITION_KEY, normalizeForSearch, type Level } from '@ernation/shared';
 import { cleanLabel, fail } from '../auth/http';
+import type { ErrorCode } from '../errors';
 import type { AuthUser } from '../auth/session';
 import {
-  checkLevel, hasFullSql, NO_PERMISSION, PAGE_NOT_FOUND, pageAccess, rankOf, rankOnPageSql, teamspaceRankSql, UUID, type PageAccess,
+  checkLevel, hasFullSql, pageAccess, rankOf, rankOnPageSql, teamspaceRankSql, UUID, type PageAccess,
 } from '../acl/acl';
-import { TEAMSPACE_NOT_FOUND } from '../acl/teamspaces';
 import { bumpSeq, changeRows, insertChangesSql } from '../changes';
 import { pageJson } from './tree';
 
@@ -15,15 +15,6 @@ import { pageJson } from './tree';
 // the read and the write cannot slip through; a guard that fails gives 409.
 // Every write appends its change rows in the same batch (changes.ts).
 
-const CONFLICT = 'Sayfa aynı anda değişti; yeniden deneyin.';
-const CYCLE = 'Bir sayfa kendi alt sayfasının altına taşınamaz.';
-const BAD_POSITION = 'Geçersiz konum.';
-const BAD_PARENT = 'Geçersiz üst sayfa.';
-const LOCKED = 'Sayfa kilitli; önce kilidi açın.';
-const ARCHIVED = 'Teamspace arşivde; önce geri yükleyin.';
-const PARENT_TRASHED = 'Üst sayfa çöp kutusunda; önce onu geri yükleyin.';
-const POSITION_FULL = 'Bu konuma daha fazla sayfa eklenemez; başka bir yere ekleyin.';
-const ROWS_LATER = 'Veritabanı satırlarını taşımak ve veritabanına sayfa taşımak henüz desteklenmiyor.';
 const MAX_TITLE = 2000;
 const MAX_ICON = 100;
 const MAX_COVER = 2048;
@@ -44,28 +35,28 @@ function prep(db: D1Database, sql: string, params: unknown[]): D1PreparedStateme
 }
 
 function parseParent(v: unknown): ParentRef {
-  if (!v || typeof v !== 'object' || Array.isArray(v)) fail(400, BAD_PARENT);
+  if (!v || typeof v !== 'object' || Array.isArray(v)) fail(400, 'invalid_parent');
   const { kind, id } = v as Record<string, unknown>;
-  if ((kind !== 'teamspace' && kind !== 'private' && kind !== 'page') || typeof id !== 'string') fail(400, BAD_PARENT);
-  if (!UUID.test(id)) fail(404, kind === 'teamspace' ? TEAMSPACE_NOT_FOUND : PAGE_NOT_FOUND);
+  if ((kind !== 'teamspace' && kind !== 'private' && kind !== 'page') || typeof id !== 'string') fail(400, 'invalid_parent');
+  if (!UUID.test(id)) fail(404, kind === 'teamspace' ? 'teamspace_not_found' : 'page_not_found');
   return { kind, id };
 }
 
 function parseAfter(v: unknown): After {
   if (v === undefined || v === null) return v;
-  if (typeof v !== 'string' || !UUID.test(v)) fail(400, BAD_POSITION);
+  if (typeof v !== 'string' || !UUID.test(v)) fail(400, 'invalid_position');
   return v;
 }
 
 /** A title: emoji and Turkish letters kept as typed, control characters dropped, '' allowed. */
 function cleanTitle(v: unknown): string {
-  if (typeof v !== 'string') fail(400, 'Geçersiz başlık.');
+  if (typeof v !== 'string') fail(400, 'invalid_title');
   if (!v.trim()) return '';
-  return cleanLabel(v, MAX_TITLE) ?? fail(400, `Başlık en fazla ${MAX_TITLE} karakter olabilir.`);
+  return cleanLabel(v, MAX_TITLE) ?? fail(400, 'title_too_long', { params: { max: MAX_TITLE } });
 }
 
-const optional = (v: unknown, max: number, message: string): string | null =>
-  v === null ? null : cleanLabel(v, max) ?? fail(400, message);
+const optional = (v: unknown, max: number, code: ErrorCode): string | null =>
+  v === null ? null : cleanLabel(v, max) ?? fail(400, code);
 
 /**
  * The keys around a slot among the live children of ?1 (the moving page ?2
@@ -89,14 +80,14 @@ function slotStmt(db: D1Database, parentId: string, after: After, self: string |
  */
 function positionFrom(slot: D1Result | undefined): string {
   const row = slot?.results[0] as { prev: unknown; next: unknown } | undefined;
-  if (!row) fail(400, BAD_POSITION);
+  if (!row) fail(400, 'invalid_position');
   const tooLong = (v: unknown) => typeof v === 'string' && v.length > MAX_POSITION_KEY;
-  if (tooLong(row.prev) || tooLong(row.next)) fail(400, POSITION_FULL);
+  if (tooLong(row.prev) || tooLong(row.next)) fail(400, 'position_full');
   const prev = isPositionKey(row.prev) ? row.prev : null;
   let next = isPositionKey(row.next) ? row.next : null;
   if (prev !== null && next !== null && next <= prev) next = null;
   const key = betweenRandom(prev, next);
-  if (key.length > MAX_POSITION_KEY) fail(400, POSITION_FULL);
+  if (key.length > MAX_POSITION_KEY) fail(400, 'position_full');
   return key;
 }
 
@@ -107,7 +98,7 @@ const pageBody = (r: D1Result | undefined) => `{"page":${(r?.results[0] as { j: 
 
 /** The page must be live and the caller at `need`: 404 when invisible or trashed, 403 when below. */
 function requireLive(access: PageAccess | null, need: Level): PageAccess {
-  if (access && access.level !== 'none' && access.page.trashed_at !== null) fail(404, PAGE_NOT_FOUND);
+  if (access && access.level !== 'none' && access.page.trashed_at !== null) fail(404, 'page_not_found');
   return checkLevel(access, need);
 }
 
@@ -120,9 +111,9 @@ type TeamspaceTarget = { access: string; archived_at: number | null; member: num
 
 /** 404 / 409 / 403 for a teamspace the caller wants to add a page to. */
 function checkTeamspaceTarget(me: AuthUser, t: TeamspaceTarget | undefined) {
-  if (!t || me.role === 'guest' || (t.access === 'private' && !t.member)) fail(404, TEAMSPACE_NOT_FOUND);
-  if (t.archived_at !== null) fail(409, ARCHIVED);
-  if (!t.member || t.r < EDIT) fail(403, NO_PERMISSION);
+  if (!t || me.role === 'guest' || (t.access === 'private' && !t.member)) fail(404, 'teamspace_not_found');
+  if (t.archived_at !== null) fail(409, 'teamspace_archived');
+  if (!t.member || t.r < EDIT) fail(403, 'forbidden');
 }
 
 const teamspaceTargetStmt = (db: D1Database, ts: string, uid: string) =>
@@ -140,7 +131,7 @@ const teamspaceTargetStmt = (db: D1Database, ts: string, uid: string) =>
 export async function createPage(db: D1Database, me: AuthUser, body: Record<string, unknown>): Promise<string> {
   const parent = parseParent(body.parent);
   const title = body.title === undefined ? '' : cleanTitle(body.title);
-  const icon = body.icon === undefined ? null : optional(body.icon, MAX_ICON, 'Geçersiz simge.');
+  const icon = body.icon === undefined ? null : optional(body.icon, MAX_ICON, 'invalid_icon');
   const after = parseAfter(body.after);
   const slot = slotStmt(db, parent.id, after, null, me.id);
 
@@ -166,8 +157,8 @@ export async function createPage(db: D1Database, me: AuthUser, body: Record<stri
     guard = teamspaceWriteSql('?2', '?12');
     slotRes = s;
   } else {
-    if (me.role === 'guest') fail(403, NO_PERMISSION);
-    if (parent.id !== me.id) fail(404, PAGE_NOT_FOUND);
+    if (me.role === 'guest') fail(403, 'forbidden');
+    if (parent.id !== me.id) fail(404, 'page_not_found');
     [parentKind, spaceKind, spaceId, aclId] = ['private', 'private', me.id, `p:${me.id}`];
     guard = `?2 = ?12 AND EXISTS (SELECT 1 FROM users WHERE id = ?12 AND disabled_at IS NULL AND role <> 'guest')`;
     [slotRes] = await db.batch([slot]);
@@ -186,7 +177,7 @@ export async function createPage(db: D1Database, me: AuthUser, body: Record<stri
     bumpSeq(db),
     pageSelect(db, id, me.id),
   ]);
-  if (!wrote(ins)) fail(409, CONFLICT);
+  if (!wrote(ins)) fail(409, 'page_conflict');
   return pageBody(sel);
 }
 
@@ -202,13 +193,13 @@ export async function patchPage(db: D1Database, me: AuthUser, id: string, body: 
     const title = cleanTitle(body.title);
     set('title = $1, search_title = $2', title, normalizeForSearch(title));
   }
-  if (body.icon !== undefined) set('icon = $1', optional(body.icon, MAX_ICON, 'Geçersiz simge.'));
-  if (body.cover !== undefined) set('cover = $1', optional(body.cover, MAX_COVER, 'Geçersiz kapak.'));
+  if (body.icon !== undefined) set('icon = $1', optional(body.icon, MAX_ICON, 'invalid_icon'));
+  if (body.cover !== undefined) set('cover = $1', optional(body.cover, MAX_COVER, 'invalid_cover'));
   if (body.locked !== undefined) {
-    if (typeof body.locked !== 'boolean') fail(400, 'Geçersiz kilit değeri.');
+    if (typeof body.locked !== 'boolean') fail(400, 'invalid_lock');
     set('locked = $1', body.locked ? 1 : 0);
   }
-  if (!sets.length) fail(400, 'Değiştirilecek bir alan yok.');
+  if (!sets.length) fail(400, 'nothing_to_change');
   const touches = body.title !== undefined || body.icon !== undefined || body.cover !== undefined;
   const unlocking = body.locked === false;
   const guard = `pages.id = ?1 AND pages.trashed_at IS NULL AND ${rankOnPageSql('pages', '?2')} >= ${EDIT}
@@ -220,8 +211,8 @@ export async function patchPage(db: D1Database, me: AuthUser, id: string, body: 
     pageSelect(db, id, me.id),
   ]);
   const { page } = requireLive(access, 'edit');
-  if (page.locked && touches && !unlocking) fail(409, LOCKED);
-  if (!wrote(extra[1])) fail(409, CONFLICT);
+  if (page.locked && touches && !unlocking) fail(409, 'page_locked');
+  if (!wrote(extra[1])) fail(409, 'page_conflict');
   return pageBody(extra[3]);
 }
 
@@ -262,7 +253,7 @@ export async function trashPage(db: D1Database, me: AuthUser, id: string) {
     bumpSeq(db),
   ]);
   requireLive(access, 'full');
-  if (!wrote(extra[0])) fail(409, CONFLICT);
+  if (!wrote(extra[0])) fail(409, 'page_conflict');
   return { ok: true };
 }
 
@@ -294,8 +285,8 @@ export async function restorePage(db: D1Database, me: AuthUser, id: string) {
   ]);
   const { page } = checkLevel(access, 'full');
   if (page.trashed_at === null) return { ok: true };
-  if ((extra[0]?.results[0] as { parent_trashed: number } | undefined)?.parent_trashed) fail(409, PARENT_TRASHED);
-  if (!wrote(extra[3])) fail(409, CONFLICT);
+  if ((extra[0]?.results[0] as { parent_trashed: number } | undefined)?.parent_trashed) fail(409, 'parent_trashed');
+  if (!wrote(extra[3])) fail(409, 'page_conflict');
   return { ok: true };
 }
 
@@ -333,7 +324,7 @@ export async function movePage(db: D1Database, me: AuthUser, id: string, body: R
   const blockedStmt = db.prepare(`SELECT ${BELOW_NOT_FULL} AS blocked`).bind(id, me.id);
   const { access, extra } = await pageAccess(db, me, id, [targetStmt, cycleStmt, slotStmt(db, parent.id, after, id, me.id), blockedStmt]);
   const { page } = requireLive(access, 'full');
-  if (page.kind === 'row') fail(400, ROWS_LATER);
+  if (page.kind === 'row') fail(400, 'rows_not_supported');
 
   let to: { kind: 'teamspace' | 'private'; id: string };
   let targetAcl: string;
@@ -342,10 +333,10 @@ export async function movePage(db: D1Database, me: AuthUser, id: string, body: R
   let parentKind: 'teamspace' | 'private' | 'page';
   if (parent.kind === 'page') {
     const t = extra[0]?.results[0] as PageTarget | undefined;
-    if (!t || t.r === 0 || t.trashed_at !== null) fail(404, PAGE_NOT_FOUND);
-    if (t.r < EDIT) fail(403, NO_PERMISSION);
-    if (t.kind === 'database') fail(400, ROWS_LATER);
-    if ((extra[1]?.results[0] as { cyc: number } | undefined)?.cyc) fail(409, CYCLE);
+    if (!t || t.r === 0 || t.trashed_at !== null) fail(404, 'page_not_found');
+    if (t.r < EDIT) fail(403, 'forbidden');
+    if (t.kind === 'database') fail(400, 'rows_not_supported');
+    if ((extra[1]?.results[0] as { cyc: number } | undefined)?.cyc) fail(409, 'move_cycle');
     to = { kind: t.space_kind, id: t.space_id };
     targetAcl = t.acl_id;
     closedTarget = t.space_kind === 'teamspace' && t.ts_access !== 'open';
@@ -361,8 +352,8 @@ export async function movePage(db: D1Database, me: AuthUser, id: string, body: R
     parentKind = 'teamspace';
     targetGuard = teamspaceWriteSql('?10', '?2');
   } else {
-    if (me.role === 'guest') fail(403, NO_PERMISSION);
-    if (parent.id !== me.id) fail(404, PAGE_NOT_FOUND);
+    if (me.role === 'guest') fail(403, 'forbidden');
+    if (parent.id !== me.id) fail(404, 'page_not_found');
     to = { kind: 'private', id: me.id };
     targetAcl = `p:${me.id}`;
     parentKind = 'private';
@@ -370,12 +361,12 @@ export async function movePage(db: D1Database, me: AuthUser, id: string, body: R
   }
   const crossSpace = to.kind !== page.space_kind || to.id !== page.space_id;
   // A private section is entered and left only by its owner, never by someone it was shared with.
-  if (crossSpace && page.space_kind === 'private' && page.space_id !== me.id) fail(403, NO_PERMISSION);
-  if (crossSpace && to.kind === 'private' && to.id !== me.id) fail(403, NO_PERMISSION);
+  if (crossSpace && page.space_kind === 'private' && page.space_id !== me.id) fail(403, 'forbidden');
+  if (crossSpace && to.kind === 'private' && to.id !== me.id) fail(403, 'forbidden');
   const enteringPrivate = crossSpace && to.kind === 'private';
   // The owner of a private section has full on everything in it: a page below
   // that gives the mover less than full cannot come along (it would open it to them).
-  if (enteringPrivate && (extra[3]?.results[0] as { blocked: number } | undefined)?.blocked) fail(403, NO_PERMISSION);
+  if (enteringPrivate && (extra[3]?.results[0] as { blocked: number } | undefined)?.blocked) fail(403, 'forbidden');
   const position = positionFrom(extra[2]);
 
   const oldAcl = page.acl_id;
@@ -440,7 +431,7 @@ export async function movePage(db: D1Database, me: AuthUser, id: string, body: R
     pageSelect(db, id, me.id),
   );
   const results = await db.batch(stmts);
-  if (!wrote(results[0])) fail(409, CONFLICT);
+  if (!wrote(results[0])) fail(409, 'page_conflict');
   return pageBody(results.at(-1));
 }
 
@@ -457,7 +448,7 @@ function favoriteSlotStmt(db: D1Database, uid: string, pageId: string, after: Af
 
 /** PUT /api/favorites/:pageId {after?}: add or reorder a favorite of a page the caller sees. Two D1 calls. */
 export async function putFavorite(db: D1Database, me: AuthUser, pageId: string, body: Record<string, unknown>) {
-  if (!UUID.test(pageId)) fail(404, PAGE_NOT_FOUND);
+  if (!UUID.test(pageId)) fail(404, 'page_not_found');
   const after = parseAfter(body.after);
   const visible = `EXISTS (SELECT 1 FROM pages p WHERE p.id = ?2 AND p.trashed_at IS NULL AND ${rankOnPageSql('p', '?1')} > 0)`;
   const isFavorite = `EXISTS (SELECT 1 FROM favorites WHERE user_id = ?1 AND page_id = ?2)`;
@@ -466,7 +457,7 @@ export async function putFavorite(db: D1Database, me: AuthUser, pageId: string, 
     favoriteSlotStmt(db, me.id, pageId, after),
   ]);
   const state = vis?.results[0] as { ok: number; fav: number } | undefined;
-  if (!state?.ok) fail(404, PAGE_NOT_FOUND);
+  if (!state?.ok) fail(404, 'page_not_found');
   // Without `after`, an existing favorite stays where it is.
   const moving = after !== undefined ? 1 : 0;
   if (state.fav && !moving) return { ok: true };
@@ -479,7 +470,7 @@ export async function putFavorite(db: D1Database, me: AuthUser, pageId: string, 
     ).bind(me.id, pageId, position, moving),
     bumpSeq(db),
   ]);
-  if (!wrote(ins)) fail(404, PAGE_NOT_FOUND);
+  if (!wrote(ins)) fail(404, 'page_not_found');
   return { ok: true };
 }
 

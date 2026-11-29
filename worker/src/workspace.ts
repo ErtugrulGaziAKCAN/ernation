@@ -1,5 +1,4 @@
 import { Hono } from 'hono';
-import { NO_PERMISSION } from './acl/acl';
 import { cleanLabel, fail, jsonBody, requireJson } from './auth/http';
 import { requireUser } from './auth/session';
 import { bumpSeq, changeRows } from './changes';
@@ -19,13 +18,13 @@ export const workspace = new Hono<AppEnv>();
 workspace.patch('/', async (c) => {
   requireJson(c);
   const me = await requireUser(c);
-  if (me.via === 'token') fail(403, 'Çalışma alanı ayarları için oturum açın; erişim anahtarı yetmez.');
-  if (me.role !== 'owner') fail(403, NO_PERMISSION);
+  if (me.via === 'token') fail(403, 'workspace_session_required');
+  if (me.role !== 'owner') fail(403, 'forbidden');
   const b = await jsonBody(c, 1024);
   const keys = Object.keys(b);
-  if (!keys.length || keys.some((k) => k !== 'name' && k !== 'icon')) fail(400, 'Geçersiz istek.');
-  const name = 'name' in b ? cleanLabel(b.name, MAX_NAME) ?? fail(400, `Çalışma alanı adı 1 ile ${MAX_NAME} karakter arasında olmalı.`) : undefined;
-  const icon = 'icon' in b ? (b.icon === null ? null : cleanLabel(b.icon, MAX_ICON) ?? fail(400, 'Geçersiz simge.')) : undefined;
+  if (!keys.length || keys.some((k) => k !== 'name' && k !== 'icon')) fail(400, 'invalid_request');
+  const name = 'name' in b ? cleanLabel(b.name, MAX_NAME) ?? fail(400, 'workspace_name_length', { params: { max: MAX_NAME } }) : undefined;
+  const icon = 'icon' in b ? (b.icon === null ? null : cleanLabel(b.icon, MAX_ICON) ?? fail(400, 'invalid_icon')) : undefined;
   const db = c.env.DB;
   const set = (key: string, value: string | null) =>
     value === null

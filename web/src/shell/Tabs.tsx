@@ -1,6 +1,6 @@
 import { FileText, Home, Plus, X } from 'lucide-react';
 import { useRef, useState, type KeyboardEvent } from 'react';
-import { tr } from '../i18n/tr';
+import { messages, useT } from '../i18n';
 import { useTabs, type Tab } from './tabs-store';
 import type { Model } from './tree-model';
 
@@ -11,12 +11,14 @@ import type { Model } from './tree-model';
 
 /** Labels from the tree once it is loaded: a page that is gone or hidden shows no stale title. */
 function live(t: Tab, model: Model | null): Tab {
+  const m = messages();
   if (!model || !t.pageId) return t;
   const p = model.byId.get(t.pageId);
-  return p ? { ...t, title: p.title, icon: p.icon } : { ...t, title: tr.page.notFound.replace(/\.$/, ''), icon: null };
+  return p ? { ...t, title: p.title, icon: p.icon } : { ...t, title: m.page.notFound.replace(/\.$/, ''), icon: null };
 }
 
 export function Tabs({ model }: { model: Model | null }) {
+  const m = useT();
   const { tabs, activeId, activate, close, newTab } = useTabs();
   const [focusId, setFocusId] = useState<string | null>(null);
   const strip = useRef<HTMLDivElement>(null);
@@ -56,7 +58,7 @@ export function Tabs({ model }: { model: Model | null }) {
   };
 
   return (
-    <div className="tab-strip" role="tablist" aria-label={tr.tabs.strip} ref={strip}>
+    <div className="tab-strip" role="tablist" aria-label={m.tabs.strip} ref={strip}>
       {tabs.map((t, i) => (
         <TabItem
           key={t.id}
@@ -69,7 +71,7 @@ export function Tabs({ model }: { model: Model | null }) {
           onFocus={() => setFocusId(t.id)}
         />
       ))}
-      <button type="button" className="icon-button tab-add" aria-label={tr.tabs.add} title={`${tr.tabs.add} (⌘T)`} onClick={newTab}>
+      <button type="button" className="icon-button tab-add" aria-label={m.tabs.add} title={`${m.tabs.add} (⌘T)`} onClick={newTab}>
         <Plus size={16} />
       </button>
     </div>
@@ -85,8 +87,9 @@ function TabItem(props: {
   onKeyDown: (e: KeyboardEvent<HTMLDivElement>) => void;
   onFocus: () => void;
 }) {
+  const m = useT();
   const { tab, active, tabStop, onActivate, onClose, onKeyDown, onFocus } = props;
-  const label = tab.pageId ? tab.title || tr.untitled : tr.home.title;
+  const label = tab.pageId ? tab.title || m.untitled : m.home.title;
   return (
     <div
       className={`tab${active ? ' active' : ''}`}
@@ -117,8 +120,8 @@ function TabItem(props: {
         type="button"
         className="tab-close"
         tabIndex={-1}
-        aria-label={tr.tabs.close}
-        title={`${tr.tabs.close} (⌘W)`}
+        aria-label={m.tabs.close}
+        title={`${m.tabs.close} (⌘W)`}
         onClick={(e) => {
           e.stopPropagation();
           onClose();

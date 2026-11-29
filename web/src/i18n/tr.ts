@@ -1,6 +1,10 @@
 import type { Level, Role } from '../api';
+import { ERRORS, type GoogleRefusal } from '../../../worker/src/errors';
 
-// Every user-facing string of the web app (global constraint: Turkish, one file).
+// Every user-facing string of the web app, in Turkish. This object is the
+// source of the message shape (`Messages`): en.ts has exactly the same keys.
+// Server errors come by code; their Turkish texts are the Worker's own table
+// (worker/src/errors.ts), so the two never drift apart.
 
 export const tr = {
   appName: 'ErNation',
@@ -34,7 +38,9 @@ export const tr = {
     'google-hata': 'Google ile giriş yapılamadı. Yeniden deneyin.',
     'google-suresi-doldu': 'Google ile girişin süresi doldu. Yeniden deneyin.',
     'google-kapali': 'Google ile giriş bu çalışma alanında açık değil. Şifrenizle giriş yapın.',
-  } as Record<string, string>,
+  } satisfies Record<GoogleRefusal, string>,
+  /** The text for each server error code; {name} is filled from the answer's params. */
+  errors: ERRORS,
   join: {
     title: 'Çalışma alanına katıl',
     subtitle: 'Adınızı ve bir şifre belirleyin',
@@ -151,7 +157,11 @@ export const tr = {
     theme: 'Tema',
     themeHint: 'ErNation’ın bu hesapta nasıl görüneceğini seçin.',
     themes: { light: 'Açık', dark: 'Koyu', system: 'Sistem' } as Record<'light' | 'dark' | 'system', string>,
-    dateTime: 'Tarih ve saat',
+    languageTime: 'Dil ve saat',
+    language: 'Dil',
+    languageHint: 'Arayüzde kullanılan dili değiştirin.',
+    /** Each language in its own words, the same in every language. */
+    languages: { tr: 'Türkçe', en: 'English' },
     weekStart: 'Haftayı pazartesi başlat',
     weekStartHint: 'Takvimlerde ve tarih seçicide hafta pazartesi başlar.',
     autoTimeZone: 'Saat dilimini otomatik ayarla',
@@ -414,3 +424,5 @@ export const tr = {
     teal: 'Camgöbeği',
   },
 };
+
+export type Messages = typeof tr;

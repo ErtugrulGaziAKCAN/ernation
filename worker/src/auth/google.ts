@@ -2,7 +2,8 @@ import { Hono, type Context } from 'hono';
 import { getCookie } from 'hono/cookie';
 import type { AppEnv } from '../env';
 import { decodeBase64url, fromBase64url, randomToken, sha256, textEqual, toBase64url } from './crypto';
-import { cleanName, normalizeEmail, type Role } from './http';
+import type { GoogleRefusal } from '../errors';
+import { cleanName, errorBody, normalizeEmail, type Role } from './http';
 import { BOOTSTRAP, claimInviteForNewUser } from './invites';
 import { newSession, setSessionCookie } from './session';
 
@@ -30,17 +31,8 @@ const MAX_TOKEN_RESPONSE = 16_384;
 /** An `iat` this far in the future is still accepted (clock skew), in seconds. */
 const IAT_SKEW_S = 300;
 
-/** Short Turkish codes the login page turns into messages. */
-type Refusal =
-  | 'davet-yok' // no account and no live invite for this email
-  | 'eposta-dogrulanmamis' // Google has not verified the email
-  | 'hesap-kapali' // the account is disabled
-  | 'google-hesap-farkli' // the account is linked to another Google account
-  | 'davet-kullanilmis' // the invite was used by a racing sign-in
-  | 'google-iptal' // the user cancelled on Google's page
-  | 'google-hata' // code exchange or ID token check failed
-  | 'google-suresi-doldu' // the 10-minute flow cookie is gone (expired or missing)
-  | 'google-kapali'; // Google sign-in is not configured
+/** Short Turkish codes the login page turns into messages (src/errors.ts lists them). */
+type Refusal = GoogleRefusal;
 
 /**
  * `next` when it is a path on this origin, else "/". Only printable ASCII, one
@@ -114,7 +106,7 @@ google.get('/callback', async (c) => {
   const state = c.req.query('state');
   // A live flow whose state does not match is not ours to continue (CSRF or a stale tab): a plain 400.
   if (!state || !(await textEqual(state, flow.state))) {
-    return c.json({ error: 'Google ile giriş isteği geçersiz. Yeniden deneyin.' }, 400);
+    return c.json(errorBody('google_request_invalid'), 400);
   }
   if (c.req.query('error') !== undefined) return refuse('google-iptal');
   const clientId = c.env.GOOGLE_CLIENT_ID;

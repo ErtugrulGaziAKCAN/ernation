@@ -190,7 +190,7 @@ describe('PATCH /api/users/:id', () => {
   it('the last owner cannot be demoted; nobody disables themselves', async () => {
     const res = await patch(owner, owner.id, { role: 'member' });
     expect(res.status).toBe(409);
-    expect(((await res.json()) as { error: string }).error).toBe('Çalışma alanının son sahibi rolünü bırakamaz.');
+    expect(await res.json()).toEqual({ error: 'Çalışma alanının son sahibi rolünü bırakamaz.', code: 'last_owner' });
     expect((await patch(owner, owner.id, { disabled: true })).status).toBe(400);
     // With a second owner the first may step down, and the second is then the last.
     const gail = await newUser(owner, 'gail@users.test', 'member');
@@ -232,12 +232,12 @@ describe('PATCH /api/users/:id', () => {
   it('everyone edits their own name, avatar and preferences; /auth/me returns them', async () => {
     const before = await me(dana);
     expect(before).toMatchObject({ avatar: null, prefs: {}, has_password: true });
-    const res = await patch(dana, dana.id, { name: '  Dana Yıldız  ', avatar: '🦊', prefs: { theme: 'dark', week_start: 'monday', time_zone: 'Europe/Istanbul' } });
+    const res = await patch(dana, dana.id, { name: '  Dana Yıldız  ', avatar: '🦊', prefs: { theme: 'dark', week_start: 'monday', time_zone: 'Europe/Istanbul', lang: 'en' } });
     expect(res.status).toBe(200);
-    expect(await me(dana)).toMatchObject({ name: 'Dana Yıldız', avatar: '🦊', prefs: { theme: 'dark', week_start: 'monday', time_zone: 'Europe/Istanbul' } });
+    expect(await me(dana)).toMatchObject({ name: 'Dana Yıldız', avatar: '🦊', prefs: { theme: 'dark', week_start: 'monday', time_zone: 'Europe/Istanbul', lang: 'en' } });
     // Preferences merge; null takes a key away (time zone back to automatic).
-    expect((await patch(dana, dana.id, { prefs: { theme: 'system', time_zone: null } })).status).toBe(200);
-    expect((await me(dana)).prefs).toEqual({ theme: 'system', week_start: 'monday' });
+    expect((await patch(dana, dana.id, { prefs: { theme: 'system', time_zone: null, lang: 'tr' } })).status).toBe(200);
+    expect((await me(dana)).prefs).toEqual({ theme: 'system', week_start: 'monday', lang: 'tr' });
     expect((await patch(dana, dana.id, { avatar: null })).status).toBe(200);
     expect((await me(dana)).avatar).toBeNull();
     expect((await users(alice)).find((u) => u.id === dana.id)?.name).toBe('Dana Yıldız');
@@ -252,9 +252,14 @@ describe('PATCH /api/users/:id', () => {
       { prefs: { week_start: 'friday' } },
       { prefs: { time_zone: 'Mars/Olympus' } },
       { prefs: { colour: 'red' } },
+      { prefs: { lang: 'de' } },
+      { prefs: { lang: 'EN' } },
+      { prefs: { lang: 1 } },
       { prefs: 'dark' },
     ]) {
-      expect((await patch(dana, dana.id, bad)).status, JSON.stringify(bad)).toBe(400);
+      const res = await patch(dana, dana.id, bad);
+      expect(res.status, JSON.stringify(bad)).toBe(400);
+      if ('prefs' in bad) expect(((await res.json()) as { code: string }).code, JSON.stringify(bad)).toBe('time_zone' in Object(bad.prefs) ? 'invalid_time_zone' : 'invalid_prefs');
     }
     expect((await patch(dana, dana.id, { prefs: { time_zone: 'x'.repeat(1100) } })).status).toBe(413);
   });

@@ -1,6 +1,6 @@
 import { useState, type FormEvent } from 'react';
 import { api, type TeamspaceAccess } from '../api';
-import { tr } from '../i18n/tr';
+import { useT } from '../i18n';
 import { refreshTree } from '../shell/tree-store';
 import { Modal } from '../ui/Modal';
 import { AccessChoice } from './AccessChoice';
@@ -9,6 +9,7 @@ import './teamspaces.css';
 // "Yeni teamspace": a name and an access type; the creator becomes its owner.
 
 export function CreateTeamspace({ onClose }: { onClose: () => void }) {
+  const m = useT();
   const [name, setName] = useState('');
   const [access, setAccess] = useState<TeamspaceAccess>('open');
   const [busy, setBusy] = useState(false);
@@ -29,17 +30,17 @@ export function CreateTeamspace({ onClose }: { onClose: () => void }) {
   };
 
   return (
-    <Modal label={tr.teamspace.create} onClose={onClose} className="narrow">
+    <Modal label={m.teamspace.create} onClose={onClose} className="narrow">
       <form className="modal-body ts-form" onSubmit={(e) => void submit(e)}>
         <label className="field">
-          <span className="field-label">{tr.teamspace.name}</span>
-          <input className="text-input" value={name} maxLength={100} placeholder={tr.teamspace.namePlaceholder} onChange={(e) => setName(e.target.value)} />
+          <span className="field-label">{m.teamspace.name}</span>
+          <input className="text-input" value={name} maxLength={100} placeholder={m.teamspace.namePlaceholder} onChange={(e) => setName(e.target.value)} />
         </label>
         <AccessChoice value={access} onChange={setAccess} />
         {error && <p className="form-error">{error}</p>}
         <div className="ts-form-actions">
           <button type="submit" className="primary-button" disabled={!name.trim() || busy}>
-            {tr.teamspace.createButton}
+            {m.teamspace.createButton}
           </button>
         </div>
       </form>

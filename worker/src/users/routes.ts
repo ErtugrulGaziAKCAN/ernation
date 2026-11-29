@@ -1,5 +1,5 @@
 import { Hono } from 'hono';
-import { myAclsSql, NO_PERMISSION, UUID } from '../acl/acl';
+import { myAclsSql, UUID } from '../acl/acl';
 import { addToDefaultTeamspaces } from '../acl/teamspaces';
 import { cleanName, fail, jsonBody, requireJson, ROLES, type Role } from '../auth/http';
 import { requireUser } from '../auth/session';
@@ -43,7 +43,7 @@ const isAdmin = (role: Role) => role === 'owner' || role === 'membership_admin';
 
 users.get('/manage', async (c) => {
   const me = await requireUser(c);
-  if (!isAdmin(me.role)) fail(403, NO_PERMISSION);
+  if (!isAdmin(me.role)) fail(403, 'forbidden');
   // A guest's pages: the roots of the c: ACLs holding their person grant,
   // listed only when the caller can see that ACL too (Review Focus 1).
   const row = await c.env.DB.prepare(
@@ -70,16 +70,13 @@ const PREF_VALUES: Record<string, readonly string[] | 'tz'> = {
   theme: ['light', 'dark', 'system'],
   week_start: ['monday', 'sunday'],
   time_zone: 'tz',
+  lang: ['tr', 'en'],
 };
-export const SESSION_NEEDED = 'Kişi ve hesap ayarları için oturum açın; erişim anahtarı yetmez.';
-const PERSON_NOT_FOUND = 'Kişi bulunamadı.';
-const LAST_OWNER = 'Çalışma alanının son sahibi rolünü bırakamaz.';
-const ADMIN_LIMIT = 'Üyelik yöneticisi yalnız üye ile misafir arasında rol değiştirebilir ve sahip olmayanları devre dışı bırakabilir.';
 
 /** An emoji avatar (exactly one emoji grapheme), null for initials, or a 400. */
 function parseAvatar(v: unknown): string | null {
   if (v === null) return null;
-  if (typeof v !== 'string') fail(400, 'Geçersiz profil simgesi.');
+  if (typeof v !== 'string') fail(400, 'invalid_avatar');
   const a = v.trim();
   const graphemes = [...new Intl.Segmenter('en', { granularity: 'grapheme' }).segment(a)];
   const ok =
@@ -87,7 +84,7 @@ function parseAvatar(v: unknown): string | null {
     Array.from(a).length <= MAX_AVATAR &&
     /^[\p{Extended_Pictographic}\p{Emoji_Component}\u200D\uFE0F\u20E3]+$/u.test(a) &&
     /[\p{Extended_Pictographic}\p{Regional_Indicator}]/u.test(a);
-  if (!ok) fail(400, 'Profil simgesi tek bir emoji olmalı.');
+  if (!ok) fail(400, 'avatar_single_emoji');
   return a;
 }
 
@@ -103,14 +100,14 @@ function validTimeZone(tz: string): boolean {
 
 /** The preferences patch as JSON text (null values remove a key: json_patch), or a 400. */
 function parsePrefs(v: unknown): string {
-  if (!v || typeof v !== 'object' || Array.isArray(v)) fail(400, 'Geçersiz tercihler.');
+  if (!v || typeof v !== 'object' || Array.isArray(v)) fail(400, 'invalid_prefs');
   const out: Record<string, string | null> = {};
   for (const [k, val] of Object.entries(v as Record<string, unknown>)) {
     const allowed = PREF_VALUES[k];
-    if (!allowed) fail(400, 'Geçersiz tercihler.');
+    if (!allowed) fail(400, 'invalid_prefs');
     if (val === null) out[k] = null;
-    else if (typeof val !== 'string') fail(400, 'Geçersiz tercihler.');
-    else if (allowed === 'tz' ? !validTimeZone(val) : !allowed.includes(val)) fail(400, k === 'time_zone' ? 'Geçersiz saat dilimi.' : 'Geçersiz tercihler.');
+    else if (typeof val !== 'string') fail(400, 'invalid_prefs');
+    else if (allowed === 'tz' ? !validTimeZone(val) : !allowed.includes(val)) fail(400, k === 'time_zone' ? 'invalid_time_zone' : 'invalid_prefs');
     else out[k] = val;
   }
   return JSON.stringify(out);
@@ -121,25 +118,25 @@ type Target = { id: string; role: Role; disabled_at: number | null; owners: numb
 users.patch('/:id', async (c) => {
   requireJson(c);
   const me = await requireUser(c);
-  if (me.via === 'token') fail(403, SESSION_NEEDED);
+  if (me.via === 'token') fail(403, 'people_session_required');
   const b = await jsonBody(c, MAX_BODY);
   const id = c.req.param('id');
   const keys = Object.keys(b);
-  if (!keys.length || keys.some((k) => !FIELDS.includes(k))) fail(400, 'Geçersiz istek.');
+  if (!keys.length || keys.some((k) => !FIELDS.includes(k))) fail(400, 'invalid_request');
   const self = id === me.id;
   const admin = 'role' in b || 'disabled' in b;
   const profile = 'name' in b || 'avatar' in b || 'prefs' in b;
   // Permission first, so a refused caller learns nothing about the id.
-  if (profile && !self) fail(403, 'Başka birinin hesap ayarlarını değiştiremezsiniz.');
-  if (admin && !isAdmin(me.role)) fail(403, NO_PERMISSION);
+  if (profile && !self) fail(403, 'other_account');
+  if (admin && !isAdmin(me.role)) fail(403, 'forbidden');
 
-  const role = 'role' in b ? (ROLES.includes(b.role as Role) ? (b.role as Role) : fail(400, 'Geçersiz rol.')) : null;
-  const disabled = 'disabled' in b ? (typeof b.disabled === 'boolean' ? b.disabled : fail(400, 'Geçersiz istek.')) : null;
-  const name = 'name' in b ? cleanName(b.name) ?? fail(400, 'Adınızı yazın.') : null;
+  const role = 'role' in b ? (ROLES.includes(b.role as Role) ? (b.role as Role) : fail(400, 'invalid_role')) : null;
+  const disabled = 'disabled' in b ? (typeof b.disabled === 'boolean' ? b.disabled : fail(400, 'invalid_request')) : null;
+  const name = 'name' in b ? cleanName(b.name) ?? fail(400, 'name_required') : null;
   const avatar = 'avatar' in b ? parseAvatar(b.avatar) : undefined;
   const prefs = 'prefs' in b ? parsePrefs(b.prefs) : null;
-  if (!UUID.test(id)) fail(404, PERSON_NOT_FOUND);
-  if (disabled === true && self) fail(400, 'Kendi hesabınızı devre dışı bırakamazsınız.');
+  if (!UUID.test(id)) fail(404, 'person_not_found');
+  if (disabled === true && self) fail(400, 'self_disable');
 
   const db = c.env.DB;
   const now = Date.now();
@@ -149,14 +146,14 @@ users.patch('/:id', async (c) => {
     target = await db.prepare(
       `SELECT id, role, disabled_at, (SELECT COUNT(*) FROM users WHERE role = 'owner' AND disabled_at IS NULL) AS owners FROM users WHERE id = ?`,
     ).bind(id).first<Target>();
-    if (!target) fail(404, PERSON_NOT_FOUND);
+    if (!target) fail(404, 'person_not_found');
     if (me.role === 'membership_admin') {
       const plain = (r: Role) => r === 'member' || r === 'guest';
-      if (role !== null && !(plain(target.role) && plain(role))) fail(403, ADMIN_LIMIT);
-      if (disabled !== null && target.role === 'owner') fail(403, ADMIN_LIMIT);
+      if (role !== null && !(plain(target.role) && plain(role))) fail(403, 'admin_limit');
+      if (disabled !== null && target.role === 'owner') fail(403, 'admin_limit');
     }
     const activeOwner = target.role === 'owner' && target.disabled_at === null;
-    if (activeOwner && target.owners <= 1 && ((role !== null && role !== 'owner') || disabled === true)) fail(409, LAST_OWNER);
+    if (activeOwner && target.owners <= 1 && ((role !== null && role !== 'owner') || disabled === true)) fail(409, 'last_owner');
   }
 
   // Every guarded write keeps one active owner even when two requests race,
@@ -212,11 +209,11 @@ users.patch('/:id', async (c) => {
   );
   const results = await db.batch(stmts);
   const after = results.at(-1)?.results[0] as { user: string; role: Role; disabled_at: number | null; me_role: Role | null } | undefined;
-  if (!after) fail(404, PERSON_NOT_FOUND);
+  if (!after) fail(404, 'person_not_found');
   // A guarded write did nothing: a concurrent change took the last other owner, or the caller's own role.
   if ((role !== null && after.role !== role) || (disabled !== null && (after.disabled_at !== null) !== disabled)) {
-    fail(409, after.me_role === me.role ? LAST_OWNER : 'Rolünüz aynı anda değişti; bu değişiklik yapılmadı.');
+    fail(409, after.me_role === me.role ? 'last_owner' : 'role_conflict');
   }
-  if (profileAt >= 0 && !results[profileAt]?.meta.changes) fail(413, 'Tercihler en fazla 1 KB olabilir.');
+  if (profileAt >= 0 && !results[profileAt]?.meta.changes) fail(413, 'prefs_too_large');
   return c.body(`{"user":${after.user}}`, 200, JSON_TYPE);
 });

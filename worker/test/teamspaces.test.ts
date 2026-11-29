@@ -183,7 +183,7 @@ describe('teamspaces', () => {
     for (const [who, id] of [[owner, priv], [guest, ts], [alice, 'not-a-uuid']] as const) {
       const r = await send('GET', `/api/teamspaces/${id}`, who);
       expect(r.status).toBe(404);
-      expect(await r.json()).toEqual({ error: 'Teamspace bulunamadı.' });
+      expect(await r.json()).toEqual({ error: 'Teamspace bulunamadı.', code: 'teamspace_not_found' });
     }
   });
 

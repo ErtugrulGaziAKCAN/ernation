@@ -1,6 +1,6 @@
 import { LogOut, Settings } from 'lucide-react';
 import { api, type User } from '../api';
-import { tr } from '../i18n/tr';
+import { useT } from '../i18n';
 import { navigate } from '../router';
 import { openSettings } from '../settings/settings-ui';
 import { MenuDivider, MenuItem, Popover, type Anchor } from '../ui/Popover';
@@ -21,9 +21,10 @@ export function WorkspaceBadge({ large }: { large?: boolean }) {
 }
 
 export function WorkspaceMenu({ anchor, user, onClose }: { anchor: Anchor; user: User; onClose: () => void }) {
+  const m = useT();
   const ws = useTree().tree?.workspace;
   return (
-    <Popover anchor={anchor} onClose={onClose} role="menu" label={tr.sidebar.workspaceMenu} width={280}>
+    <Popover anchor={anchor} onClose={onClose} role="menu" label={m.sidebar.workspaceMenu} width={280}>
       <div className="menu-account">
         <WorkspaceBadge large />
         <span className="menu-account-text">
@@ -34,7 +35,7 @@ export function WorkspaceMenu({ anchor, user, onClose }: { anchor: Anchor; user:
       <MenuDivider />
       <MenuItem
         icon={<Settings size={16} />}
-        label={tr.workspaceMenu.settings}
+        label={m.workspaceMenu.settings}
         onSelect={() => {
           onClose();
           openSettings('account');
@@ -43,7 +44,7 @@ export function WorkspaceMenu({ anchor, user, onClose }: { anchor: Anchor; user:
       <MenuDivider />
       <MenuItem
         icon={<LogOut size={16} />}
-        label={tr.workspaceMenu.logout}
+        label={m.workspaceMenu.logout}
         onSelect={async () => {
           onClose();
           await api.logout().catch(() => undefined);

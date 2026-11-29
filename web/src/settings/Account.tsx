@@ -2,7 +2,7 @@ import { deriveClientKey, newSalt } from '@ernation/shared';
 import { useState, type FormEvent } from 'react';
 import { api, type User } from '../api';
 import { nextPaint } from '../auth/AuthCard';
-import { tr } from '../i18n/tr';
+import { useT } from '../i18n';
 import { reloadMe, updateMe } from '../me';
 import { EmojiPicker } from '../page/EmojiPicker';
 import { navigate } from '../router';
@@ -20,6 +20,7 @@ import { passwordProblem } from './settings-model';
 // the password itself) and "Tüm cihazlardan çıkış".
 
 export function Account({ user }: { user: User }) {
+  const m = useT();
   const [name, setName] = useState(user.name);
   const [picker, setPicker] = useState<HTMLElement | null>(null);
   const [dialog, setDialog] = useState<'password' | 'remove' | 'logout' | null>(null);
@@ -31,7 +32,7 @@ export function Account({ user }: { user: User }) {
       const saved = await api.patchUser(user.id, { name: next });
       updateMe({ name: saved.name });
       setName(saved.name);
-      toast(tr.settings.nameSaved);
+      toast(m.settings.nameSaved);
     } catch (e) {
       toast((e as Error).message);
       setName(user.name);
@@ -41,7 +42,7 @@ export function Account({ user }: { user: User }) {
     try {
       const saved = await api.patchUser(user.id, { avatar });
       updateMe({ avatar: saved.avatar ?? null });
-      toast(tr.settings.photoSaved);
+      toast(m.settings.photoSaved);
     } catch (e) {
       toast((e as Error).message);
     }
@@ -49,19 +50,19 @@ export function Account({ user }: { user: User }) {
 
   return (
     <div className="settings-page" data-testid="settings-account">
-      <SettingsHeading>{tr.settings.profile}</SettingsHeading>
+      <SettingsHeading>{m.settings.profile}</SettingsHeading>
       <div className="settings-profile">
         <button
           type="button"
           className="settings-avatar-button"
-          aria-label={tr.settings.changePhoto}
-          title={tr.settings.photoHint}
+          aria-label={m.settings.changePhoto}
+          title={m.settings.photoHint}
           onClick={(e) => setPicker(picker ? null : e.currentTarget)}
         >
           <Avatar id={user.id} name={user.name} emoji={user.avatar} large />
         </button>
         <label className="field settings-name-field">
-          <span className="field-label">{tr.settings.preferredName}</span>
+          <span className="field-label">{m.settings.preferredName}</span>
           <input
             className="text-input"
             value={name}
@@ -74,28 +75,28 @@ export function Account({ user }: { user: User }) {
           />
         </label>
       </div>
-      <p className="settings-row-hint">{tr.settings.photoHint}</p>
+      <p className="settings-row-hint">{m.settings.photoHint}</p>
       {picker && <EmojiPicker anchor={picker} hasIcon={!!user.avatar} onClose={() => setPicker(null)} onPick={(e) => void saveAvatar(e)} />}
 
-      <SettingsHeading>{tr.settings.security}</SettingsHeading>
-      <SettingRow label={tr.settings.email} hint={user.email}>
+      <SettingsHeading>{m.settings.security}</SettingsHeading>
+      <SettingRow label={m.settings.email} hint={user.email}>
         <span />
       </SettingRow>
-      <SettingRow label={tr.settings.password} hint={user.has_password === false ? tr.settings.noPasswordHint : tr.settings.passwordHint}>
+      <SettingRow label={m.settings.password} hint={user.has_password === false ? m.settings.noPasswordHint : m.settings.passwordHint}>
         <button type="button" className="secondary-button small" onClick={() => setDialog('password')}>
-          {user.has_password === false ? tr.settings.setPassword : tr.settings.changePassword}
+          {user.has_password === false ? m.settings.setPassword : m.settings.changePassword}
         </button>
       </SettingRow>
       {user.has_password !== false && user.has_google && (
-        <SettingRow label={tr.settings.removePassword} hint={tr.settings.removePasswordHint}>
+        <SettingRow label={m.settings.removePassword} hint={m.settings.removePasswordHint}>
           <button type="button" className="secondary-button small" onClick={() => setDialog('remove')}>
-            {tr.settings.removePassword}
+            {m.settings.removePassword}
           </button>
         </SettingRow>
       )}
-      <SettingRow label={tr.settings.logoutAll} hint={tr.settings.logoutAllHint}>
+      <SettingRow label={m.settings.logoutAll} hint={m.settings.logoutAllHint}>
         <button type="button" className="secondary-button small danger" onClick={() => setDialog('logout')}>
-          {tr.settings.logoutAll}
+          {m.settings.logoutAll}
         </button>
       </SettingRow>
 
@@ -107,6 +108,7 @@ export function Account({ user }: { user: User }) {
 }
 
 function PasswordDialog({ user, onClose }: { user: User; onClose: () => void }) {
+  const m = useT();
   const hasPassword = user.has_password !== false;
   const [current, setCurrent] = useState('');
   const [next, setNext] = useState('');
@@ -118,7 +120,7 @@ function PasswordDialog({ user, onClose }: { user: User; onClose: () => void }) 
     e.preventDefault();
     if (busy) return;
     const problem = passwordProblem(next, confirm, hasPassword ? current : null);
-    if (problem) return setMessage(tr.settings.passwordProblems[problem]);
+    if (problem) return setMessage(m.settings.passwordProblems[problem]);
     setBusy(true);
     setMessage(null);
     try {
@@ -128,16 +130,16 @@ function PasswordDialog({ user, onClose }: { user: User; onClose: () => void }) 
       const salt = newSalt();
       const key = await deriveClientKey(next, salt);
       await api.changePassword({ ...(currentKey ? { current_key: currentKey } : {}), key, salt });
-      toast(tr.settings.passwordSaved);
+      toast(m.settings.passwordSaved);
       reloadMe();
       onClose();
     } catch (err) {
-      setMessage((err as Error).message || tr.unexpected);
+      setMessage((err as Error).message || m.unexpected);
       setBusy(false);
     }
   };
 
-  const title = hasPassword ? tr.settings.changePassword : tr.settings.setPassword;
+  const title = hasPassword ? m.settings.changePassword : m.settings.setPassword;
   return (
     <Modal label={title} onClose={onClose} className="narrow">
       <form className="modal-body settings-form" onSubmit={submit} noValidate>
@@ -145,16 +147,16 @@ function PasswordDialog({ user, onClose }: { user: User; onClose: () => void }) 
         <input type="email" autoComplete="username" value={user.email} readOnly hidden />
         {hasPassword && (
           <label className="field">
-            <span className="field-label">{tr.settings.currentPassword}</span>
+            <span className="field-label">{m.settings.currentPassword}</span>
             <input className="text-input" type="password" autoComplete="current-password" value={current} disabled={busy} onChange={(e) => setCurrent(e.target.value)} />
           </label>
         )}
         <label className="field">
-          <span className="field-label">{tr.settings.newPassword}</span>
-          <input className="text-input" type="password" autoComplete="new-password" placeholder={tr.join.passwordPlaceholder} value={next} disabled={busy} onChange={(e) => setNext(e.target.value)} />
+          <span className="field-label">{m.settings.newPassword}</span>
+          <input className="text-input" type="password" autoComplete="new-password" placeholder={m.join.passwordPlaceholder} value={next} disabled={busy} onChange={(e) => setNext(e.target.value)} />
         </label>
         <label className="field">
-          <span className="field-label">{tr.settings.confirmPassword}</span>
+          <span className="field-label">{m.settings.confirmPassword}</span>
           <input className="text-input" type="password" autoComplete="new-password" value={confirm} disabled={busy} onChange={(e) => setConfirm(e.target.value)} />
         </label>
         {message && (
@@ -164,10 +166,10 @@ function PasswordDialog({ user, onClose }: { user: User; onClose: () => void }) 
         )}
         <div className="settings-form-actions">
           <button type="button" className="secondary-button small" onClick={onClose} disabled={busy}>
-            {tr.settings.cancel}
+            {m.settings.cancel}
           </button>
           <button type="submit" className="primary-button small" disabled={busy} aria-busy={busy}>
-            {busy ? tr.settings.passwordBusy : title}
+            {busy ? m.settings.passwordBusy : title}
           </button>
         </div>
       </form>
@@ -177,6 +179,7 @@ function PasswordDialog({ user, onClose }: { user: User; onClose: () => void }) 
 
 /** Remove the password (only with a linked Google account; the server checks it too). */
 function RemovePasswordDialog({ user, onClose }: { user: User; onClose: () => void }) {
+  const m = useT();
   const [current, setCurrent] = useState('');
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState<string | null>(null);
@@ -188,21 +191,21 @@ function RemovePasswordDialog({ user, onClose }: { user: User; onClose: () => vo
     try {
       await nextPaint();
       await api.removePassword(await deriveClientKey(current, await api.salt(user.email)));
-      toast(tr.settings.passwordRemoved);
+      toast(m.settings.passwordRemoved);
       updateMe({ has_password: false });
       onClose();
     } catch (err) {
-      setMessage((err as Error).message || tr.unexpected);
+      setMessage((err as Error).message || m.unexpected);
       setBusy(false);
     }
   };
   return (
-    <Modal label={tr.settings.removePasswordConfirm} onClose={onClose} className="narrow">
+    <Modal label={m.settings.removePasswordConfirm} onClose={onClose} className="narrow">
       <form className="modal-body settings-form" onSubmit={submit} noValidate>
-        <p className="settings-row-hint">{tr.settings.removePasswordText}</p>
+        <p className="settings-row-hint">{m.settings.removePasswordText}</p>
         <input type="email" autoComplete="username" value={user.email} readOnly hidden />
         <label className="field">
-          <span className="field-label">{tr.settings.currentPassword}</span>
+          <span className="field-label">{m.settings.currentPassword}</span>
           <input className="text-input" type="password" autoComplete="current-password" value={current} disabled={busy} onChange={(e) => setCurrent(e.target.value)} />
         </label>
         {message && (
@@ -212,10 +215,10 @@ function RemovePasswordDialog({ user, onClose }: { user: User; onClose: () => vo
         )}
         <div className="settings-form-actions">
           <button type="button" className="secondary-button small" onClick={onClose} disabled={busy}>
-            {tr.settings.cancel}
+            {m.settings.cancel}
           </button>
           <button type="submit" className="primary-button small danger-fill" disabled={busy || !current}>
-            {tr.settings.removePassword}
+            {m.settings.removePassword}
           </button>
         </div>
       </form>
@@ -224,6 +227,7 @@ function RemovePasswordDialog({ user, onClose }: { user: User; onClose: () => vo
 }
 
 function LogoutAllDialog({ onClose }: { onClose: () => void }) {
+  const m = useT();
   const [busy, setBusy] = useState(false);
   const run = async () => {
     setBusy(true);
@@ -240,15 +244,15 @@ function LogoutAllDialog({ onClose }: { onClose: () => void }) {
     navigate('/login', { replace: true });
   };
   return (
-    <Modal label={tr.settings.logoutAllConfirm} onClose={onClose} className="narrow">
+    <Modal label={m.settings.logoutAllConfirm} onClose={onClose} className="narrow">
       <div className="modal-body">
-        <p className="settings-row-hint">{tr.settings.logoutAllHint}</p>
+        <p className="settings-row-hint">{m.settings.logoutAllHint}</p>
         <div className="settings-form-actions">
           <button type="button" className="secondary-button small" onClick={onClose} disabled={busy}>
-            {tr.settings.cancel}
+            {m.settings.cancel}
           </button>
           <button type="button" className="primary-button small danger-fill" onClick={() => void run()} disabled={busy}>
-            {tr.settings.logoutAllButton}
+            {m.settings.logoutAllButton}
           </button>
         </div>
       </div>

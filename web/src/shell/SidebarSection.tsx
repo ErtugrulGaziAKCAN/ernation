@@ -1,6 +1,6 @@
 import { Plus } from 'lucide-react';
 import type { DragEvent, ReactNode } from 'react';
-import { tr } from '../i18n/tr';
+import { useT } from '../i18n';
 import { collapsedSections, toggleSection } from './sidebar-prefs';
 
 // A sidebar section (Favoriler, Teamspace'ler, Paylaşılanlar, Özel): a small
@@ -18,6 +18,7 @@ export function SidebarSection(props: {
   dropping?: boolean;
   children: ReactNode;
 }) {
+  const m = useT();
   const { id, label, onAdd, addLabel, onDragOver, onDrop, dropping, children } = props;
   const collapsed = !!collapsedSections.use()[id];
   return (
@@ -28,7 +29,7 @@ export function SidebarSection(props: {
         </button>
         {onAdd && (
           <span className="row-actions">
-            <button type="button" className="row-button" aria-label={addLabel ?? tr.sidebar.addPage} title={addLabel ?? tr.sidebar.addPage} onClick={onAdd}>
+            <button type="button" className="row-button" aria-label={addLabel ?? m.sidebar.addPage} title={addLabel ?? m.sidebar.addPage} onClick={onAdd}>
               <Plus size={16} />
             </button>
           </span>

@@ -2,20 +2,21 @@ import { useEffect, useState } from 'react';
 import { api, ApiError, setUnauthorizedHandler, type User } from './api';
 import { JoinPage } from './auth/JoinPage';
 import { LoginPage } from './auth/LoginPage';
-import { tr } from './i18n/tr';
+import { isLocale, setLocale, useT } from './i18n';
 import { setMeHandlers } from './me';
 import { navigate, useRoute } from './router';
 import { Shell } from './shell/Shell';
 import { isThemeChoice, setTheme } from './theme';
 
 // Who is signed in decides the screen: the sign-in and join pages are public,
-// everything else needs a session (GET /auth/me). The account's theme
-// (users.prefs) is applied once /auth/me answers; the local copy painted the
-// first frame.
+// everything else needs a session (GET /auth/me). The account's theme and
+// language (users.prefs) are applied once /auth/me answers; their local
+// copies painted the first frame.
 
 type Auth = { state: 'checking' } | { state: 'out' } | { state: 'in'; user: User } | { state: 'error'; message: string };
 
 export function App() {
+  const m = useT();
   const route = useRoute();
   const [auth, setAuth] = useState<Auth>({ state: 'checking' });
 
@@ -66,6 +67,14 @@ export function App() {
     if (isThemeChoice(theme)) setTheme(theme);
   }, [theme]);
 
+  // Once /auth/me has the preferences (a sign-in answer has none): the
+  // account's language, or the browser's when the account has no choice.
+  const prefsLoaded = auth.state === 'in' && auth.user.prefs !== undefined;
+  const lang = auth.state === 'in' ? auth.user.prefs?.lang : undefined;
+  useEffect(() => {
+    if (prefsLoaded) setLocale(isLocale(lang) ? lang : null);
+  }, [prefsLoaded, lang]);
+
   const signedIn = (user: User, next: string) => {
     setAuth({ state: 'in', user });
     navigate(next, { replace: true });
@@ -82,7 +91,7 @@ export function App() {
             {auth.message}
           </p>
           <button type="button" className="primary-button" onClick={check}>
-            {tr.retry}
+            {m.retry}
           </button>
         </div>
       </div>

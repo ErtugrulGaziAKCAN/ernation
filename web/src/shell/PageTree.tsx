@@ -1,7 +1,7 @@
 import { ChevronRight, FileText, MoreHorizontal, Plus } from 'lucide-react';
 import { useState, type DragEvent, type MouseEvent } from 'react';
 import type { ParentRef } from '../api';
-import { tr } from '../i18n/tr';
+import { useT } from '../i18n';
 import { createPage, movePage, openPage, setFavorite } from './actions';
 import { dropOnPage, favoriteAfter, zoneAt, type Zone } from './dnd';
 import { DRAG_TYPE, endDrag, getDragged, setHint, startDrag, useDropHint } from './drag-state';
@@ -43,6 +43,7 @@ export function PageTree(props: { ctx: TreeContext; ids: string[]; depth: number
 }
 
 function PageNode({ ctx, id, depth, favoritesRoot }: { ctx: TreeContext; id: string; depth: number; favoritesRoot?: boolean }) {
+  const m = useT();
   const page = ctx.model.byId.get(id);
   const expandKey = `${ctx.section}:${id}`;
   const expanded = !!expandedRows.use()[expandKey];
@@ -50,7 +51,7 @@ function PageNode({ ctx, id, depth, favoritesRoot }: { ctx: TreeContext; id: str
   const [menuAt, setMenuAt] = useState<HTMLElement | null>(null);
   if (!page) return null;
   const kids = childrenOf(ctx.model, id);
-  const title = page.title || tr.untitled;
+  const title = page.title || m.untitled;
 
   const zoneFor = (e: DragEvent<HTMLDivElement>): Zone => {
     const r = e.currentTarget.getBoundingClientRect();
@@ -139,7 +140,7 @@ function PageNode({ ctx, id, depth, favoritesRoot }: { ctx: TreeContext; id: str
           <button
             type="button"
             className={`row-chevron${expanded ? ' open' : ''}`}
-            aria-label={expanded ? tr.sidebar.collapseRow : tr.sidebar.expandRow}
+            aria-label={expanded ? m.sidebar.collapseRow : m.sidebar.expandRow}
             onClick={(e) => {
               e.stopPropagation();
               toggleRow(expandKey);
@@ -153,7 +154,7 @@ function PageNode({ ctx, id, depth, favoritesRoot }: { ctx: TreeContext; id: str
           <button
             type="button"
             className="row-button"
-            aria-label={tr.sidebar.more}
+            aria-label={m.sidebar.more}
             aria-haspopup="menu"
             aria-expanded={!!menuAt}
             onClick={(e) => {
@@ -167,7 +168,7 @@ function PageNode({ ctx, id, depth, favoritesRoot }: { ctx: TreeContext; id: str
             <button
               type="button"
               className="row-button"
-              aria-label={tr.sidebar.addInside}
+              aria-label={m.sidebar.addInside}
               onClick={(e) => {
                 e.stopPropagation();
                 void createPage(parentForNew, { expandKey });
@@ -185,7 +186,7 @@ function PageNode({ ctx, id, depth, favoritesRoot }: { ctx: TreeContext; id: str
             <PageTree ctx={ctx} ids={kids.map((k) => k.id)} depth={depth + 1} />
           ) : (
             <div className="row-empty" style={{ paddingLeft: `calc(var(--sidebar-row-padding) + ${depth + 1 + (ctx.indent ?? 0)} * var(--sidebar-indent) + var(--sidebar-icon) + 8px)` }}>
-              {tr.sidebar.noPages}
+              {m.sidebar.noPages}
             </div>
           )}
         </div>

@@ -1,28 +1,29 @@
 import { FileText } from 'lucide-react';
 import { useState } from 'react';
 import type { TreePage } from '../api';
-import { tr } from '../i18n/tr';
+import { useT } from '../i18n';
 import { Popover, type Anchor } from '../ui/Popover';
 import { renamePage } from './actions';
 
 // Notion's small rename box under a sidebar row: icon + title field; Enter saves.
 
 export function RenamePopover({ anchor, page, onClose }: { anchor: Anchor; page: TreePage; onClose: () => void }) {
+  const m = useT();
   const [title, setTitle] = useState(page.title);
   const save = () => {
     onClose();
     if (title !== page.title) void renamePage(page.id, title);
   };
   return (
-    <Popover anchor={anchor} onClose={save} width={340} label={tr.rowMenu.rename}>
+    <Popover anchor={anchor} onClose={save} width={340} label={m.rowMenu.rename}>
       <div className="rename-box">
         <span className="rename-icon">{page.icon ? <span className="emoji">{page.icon}</span> : <FileText size={18} />}</span>
         <input
           autoFocus
-          aria-label={tr.rowMenu.rename}
+          aria-label={m.rowMenu.rename}
           className="text-input"
           value={title}
-          placeholder={tr.untitled}
+          placeholder={m.untitled}
           onChange={(e) => setTitle(e.target.value)}
           onFocus={(e) => e.currentTarget.select()}
           onKeyDown={(e) => {

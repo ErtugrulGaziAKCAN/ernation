@@ -1,11 +1,12 @@
 import { Copy } from 'lucide-react';
 import { useId } from 'react';
-import { tr } from '../i18n/tr';
+import { useT } from '../i18n';
 import { toast } from '../ui/toast';
 
 // A read-only value (an invite link, a new access token) with a copy button.
 
 export function CopyField(props: { label: string; value: string; copyLabel: string; copied: string; note?: string; testId?: string }) {
+  const m = useT();
   const { label, value, copyLabel, copied, note, testId } = props;
   const id = useId();
   const copy = async () => {
@@ -15,7 +16,7 @@ export function CopyField(props: { label: string; value: string; copyLabel: stri
     } catch {
       // Never put the value (an invite link, an access token) in a toast: select it for a manual copy.
       document.getElementById(id)?.focus();
-      toast(tr.settings.copyFailed);
+      toast(m.settings.copyFailed);
     }
   };
   return (

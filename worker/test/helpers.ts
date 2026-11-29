@@ -12,8 +12,8 @@ export const BOOT = 'test-bootstrap';
 /** The ids the app makes: random UUID v4, lowercase. */
 export const UUID_V4 = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 
-export const NOT_FOUND = { error: 'Sayfa bulunamadı.' };
-export const FORBIDDEN = { error: 'Bu işlem için izniniz yok.' };
+export const NOT_FOUND = { error: 'Sayfa bulunamadı.', code: 'page_not_found' };
+export const FORBIDDEN = { error: 'Bu işlem için izniniz yok.', code: 'forbidden' };
 
 export function b64url(bytes: Uint8Array) {
   let s = '';

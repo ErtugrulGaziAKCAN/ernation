@@ -1,7 +1,7 @@
 import { ArrowUpRight, CornerUpRight, Link2, PenLine, Star, StarOff, Trash2 } from 'lucide-react';
 import { useState, type ReactNode } from 'react';
 import type { TreePage } from '../api';
-import { tr } from '../i18n/tr';
+import { useT } from '../i18n';
 import { MenuDivider, MenuItem, Popover, type Anchor } from '../ui/Popover';
 import { copyLink, openPage, setFavorite, trashPage } from './actions';
 import { MovePicker } from './MovePicker';
@@ -21,6 +21,7 @@ export function RowMenu(props: {
   /** Items only the top bar's page menu has (Tam genişlik). */
   extra?: ReactNode;
 }) {
+  const m = useT();
   const { anchor, page, model, meId, onClose, placement, extra } = props;
   const [mode, setMode] = useState<'menu' | 'rename' | 'move'>('menu');
   const favorite = model.favorites.includes(page.id);
@@ -32,17 +33,17 @@ export function RowMenu(props: {
   if (mode === 'rename') return <RenamePopover anchor={anchor} page={page} onClose={onClose} />;
   if (mode === 'move') return <MovePicker anchor={anchor} page={page} model={model} meId={meId} onClose={onClose} />;
   return (
-    <Popover anchor={anchor} onClose={onClose} role="menu" label={page.title || tr.untitled} width={260} placement={placement}>
+    <Popover anchor={anchor} onClose={onClose} role="menu" label={page.title || m.untitled} width={260} placement={placement}>
       <MenuItem
         icon={favorite ? <StarOff size={16} /> : <Star size={16} />}
-        label={favorite ? tr.rowMenu.unfavorite : tr.rowMenu.favorite}
+        label={favorite ? m.rowMenu.unfavorite : m.rowMenu.favorite}
         onSelect={run(() => void setFavorite(page.id, !favorite))}
       />
       <MenuDivider />
-      <MenuItem icon={<Link2 size={16} />} label={tr.rowMenu.copyLink} onSelect={run(() => void copyLink(page.id))} />
-      <MenuItem icon={<PenLine size={16} />} label={tr.rowMenu.rename} disabled={!canEdit(page)} onSelect={() => setMode('rename')} />
-      <MenuItem icon={<CornerUpRight size={16} />} label={tr.rowMenu.moveTo} disabled={!canManage(page)} onSelect={() => setMode('move')} />
-      <MenuItem icon={<Trash2 size={16} />} label={tr.rowMenu.delete} disabled={!canManage(page)} onSelect={run(() => void trashPage(page.id))} />
+      <MenuItem icon={<Link2 size={16} />} label={m.rowMenu.copyLink} onSelect={run(() => void copyLink(page.id))} />
+      <MenuItem icon={<PenLine size={16} />} label={m.rowMenu.rename} disabled={!canEdit(page)} onSelect={() => setMode('rename')} />
+      <MenuItem icon={<CornerUpRight size={16} />} label={m.rowMenu.moveTo} disabled={!canManage(page)} onSelect={() => setMode('move')} />
+      <MenuItem icon={<Trash2 size={16} />} label={m.rowMenu.delete} disabled={!canManage(page)} onSelect={run(() => void trashPage(page.id))} />
       {extra && (
         <>
           <MenuDivider />
@@ -52,7 +53,7 @@ export function RowMenu(props: {
       <MenuDivider />
       <MenuItem
         icon={<ArrowUpRight size={16} />}
-        label={tr.rowMenu.openInNewTab}
+        label={m.rowMenu.openInNewTab}
         onSelect={run(() => openPage(page.id, { newTab: true, title: page.title, icon: page.icon }))}
       />
     </Popover>

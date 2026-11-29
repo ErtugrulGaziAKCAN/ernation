@@ -149,11 +149,11 @@ export async function joinInvite(
     )
     .bind(hash)
     .first<InviteRow>();
-  if (!inv) fail(404, 'Davet bağlantısı geçersiz.');
-  if (inv.used_at !== null) fail(410, 'Bu davet bağlantısı kullanılmış.');
-  if (inv.expires_at <= now) fail(410, 'Bu davetin süresi dolmuş.');
+  if (!inv) fail(404, 'invite_invalid');
+  if (inv.used_at !== null) fail(410, 'invite_used');
+  if (inv.expires_at <= now) fail(410, 'invite_expired');
   // A first-owner link works only while there are no accounts at all.
-  if (inv.created_by === BOOTSTRAP && inv.has_users) fail(410, 'Bu kurulum daveti artık geçerli değil; çalışma alanı kurulmuş.');
+  if (inv.created_by === BOOTSTRAP && inv.has_users) fail(410, 'bootstrap_invite_stale');
 
   const pwHash = await hashKey(input.key);
   let result: ClaimResult;
@@ -162,9 +162,9 @@ export async function joinInvite(
     // Only a link made after the account existed (a reset) may set its password;
     // an older join invite for the same email is stale.
     if (inv.user_created_at !== null && inv.expires_at - INVITE_MS < inv.user_created_at) {
-      fail(409, 'Bu e-postayla kayıtlı bir hesap zaten var.');
+      fail(409, 'account_exists');
     }
-    if (inv.disabled_at !== null) fail(403, 'Bu hesap devre dışı.');
+    if (inv.disabled_at !== null) fail(403, 'account_disabled');
     const userId = inv.user_id;
     role = inv.user_role ?? inv.role;
     result = await claim(db, hash, userId, inv.email, now, [
@@ -173,12 +173,12 @@ export async function joinInvite(
       db.prepare(`DELETE FROM sessions WHERE user_id = ?1 AND ${valid(2, 3, 1)}`).bind(userId, hash, now),
     ]);
   } else {
-    if (!input.name) fail(400, 'Adınızı yazın.');
+    if (!input.name) fail(400, 'name_required');
     result = await claimInviteForNewUser(db, { hash, email: inv.email, pageId: inv.page_id }, { name: input.name, pwSalt: input.salt, pwHash, googleSub: null }, now);
   }
   if (!result.ok) {
-    if (result.reason === 'used') fail(410, 'Bu davet bağlantısı kullanılmış.');
-    fail(409, 'Bu e-postayla kayıtlı bir hesap zaten var.');
+    if (result.reason === 'used') fail(410, 'invite_used');
+    fail(409, 'account_exists');
   }
   const user: User = { id: result.userId, email: inv.email, name: input.name ?? inv.user_name ?? '', role };
   return { user, sessionToken: result.sessionToken };

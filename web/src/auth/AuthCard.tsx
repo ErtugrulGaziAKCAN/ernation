@@ -1,14 +1,15 @@
 import type { ReactNode } from 'react';
-import { tr } from '../i18n/tr';
+import { useT } from '../i18n';
 
 // The centred column of the sign-in and join pages.
 
 export function AuthCard({ title, subtitle, children }: { title: string; subtitle: string; children: ReactNode }) {
+  const m = useT();
   return (
     <div className="auth-page">
       <div className="auth-card">
         <div className="auth-mark" aria-hidden>
-          {[...tr.appName][0]}
+          {[...m.appName][0]}
         </div>
         <h1 className="auth-title">{title}</h1>
         <p className="auth-subtitle">{subtitle}</p>

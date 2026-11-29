@@ -11,6 +11,6 @@ it('an unknown /api or /auth route is a JSON 404', async () => {
     const res = await SELF.fetch(`https://ernation.test${path}`, { method });
     expect(res.status, `${method} ${path}`).toBe(404);
     expect(res.headers.get('content-type')).toMatch(/^application\/json/);
-    expect(await res.json()).toEqual({ error: 'Bulunamadı.' });
+    expect(await res.json()).toEqual({ error: 'Bulunamadı.', code: 'not_found' });
   }
 });

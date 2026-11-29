@@ -1,7 +1,7 @@
 import { Building2, Copy, Link2, Mail, Users, X } from 'lucide-react';
 import { useCallback, useEffect, useId, useMemo, useState, type KeyboardEvent } from 'react';
 import { api, type Level, type Person, type ShareState, type TreePage } from '../api';
-import { tr } from '../i18n/tr';
+import { useT } from '../i18n';
 import { copyLink } from '../shell/actions';
 import { refreshTree, useTree } from '../shell/tree-store';
 import { Avatar, GroupBadge } from '../ui/Avatar';
@@ -18,6 +18,7 @@ import './share.css';
 // "Devralmaya dön", and "Bağlantıyı kopyala". Below full access it is read-only.
 
 export function ShareMenu({ anchor, page, meId, onClose }: { anchor: Anchor; page: TreePage; meId: string; onClose: () => void }) {
+  const m = useT();
   const [state, setState] = useState<ShareState | null>(null);
   const [people, setPeople] = useState<Person[]>([]);
   const [failed, setFailed] = useState<string | null>(null);
@@ -45,7 +46,7 @@ export function ShareMenu({ anchor, page, meId, onClose }: { anchor: Anchor; pag
       await run();
     } catch (e) {
       ok = false;
-      toast((e as Error).message || tr.unexpected);
+      toast((e as Error).message || m.unexpected);
     }
     await Promise.all([load(), refreshTree()]);
     return ok;
@@ -64,10 +65,10 @@ export function ShareMenu({ anchor, page, meId, onClose }: { anchor: Anchor; pag
   const parent = (page.parent_kind === 'page' || page.parent_kind === 'database') && page.parent_id ? model?.byId.get(page.parent_id) : undefined;
 
   return (
-    <Popover anchor={anchor} onClose={onClose} role="dialog" label={tr.share.title} placement="bottom-end" className="share-menu">
+    <Popover anchor={anchor} onClose={onClose} role="dialog" label={m.share.title} placement="bottom-end" className="share-menu">
       <div className="share-head">
         <span className="share-tab" aria-current="true">
-          {tr.share.title}
+          {m.share.title}
         </span>
       </div>
       {failed && !state && <div className="share-error">{failed}</div>}
@@ -91,15 +92,15 @@ export function ShareMenu({ anchor, page, meId, onClose }: { anchor: Anchor; pag
             />
           )}
           {inviteUrl && <InviteLink url={inviteUrl} />}
-          <InheritNote state={state} parentTitle={parent ? parent.title || tr.untitled : null} canShare={canShare} onReset={() => void change(() => api.resetShare(page.id))} />
-          <div className="share-section-label">{tr.share.people}</div>
+          <InheritNote state={state} parentTitle={parent ? parent.title || m.untitled : null} canShare={canShare} onReset={() => void change(() => api.resetShare(page.id))} />
+          <div className="share-section-label">{m.share.people}</div>
           <div className="share-list" data-testid="share-list" role="list">
             {listed!.rows.map((g, i) => (
               <GrantRow
                 key={g.principal}
                 grant={g}
                 meId={meId}
-                detail={g.principal.startsWith('u:') ? email(g.principal) : tr.share.groupHint}
+                detail={g.principal.startsWith('u:') ? email(g.principal) : m.share.groupHint}
                 editable={canShare && g.principal !== lockedOwner && !(i === 0 && listed!.standIn)}
                 database={database}
                 onChange={(level) =>
@@ -114,14 +115,14 @@ export function ShareMenu({ anchor, page, meId, onClose }: { anchor: Anchor; pag
                 </GroupBadge>
                 <span className="share-row-text">
                   <span className="share-row-name">{p.email}</span>
-                  <span className="share-row-detail">{tr.share.pending}</span>
+                  <span className="share-row-detail">{m.share.pending}</span>
                 </span>
-                <span className="share-row-level">{tr.levels[p.level]}</span>
+                <span className="share-row-level">{m.levels[p.level]}</span>
                 <button
                   type="button"
                   className="icon-button"
-                  aria-label={tr.share.revokeInvite(p.email)}
-                  title={tr.share.revoke}
+                  aria-label={m.share.revokeInvite(p.email)}
+                  title={m.share.revoke}
                   onClick={() => void change(() => api.revokeInvite(p.id))}
                 >
                   <X size={14} />
@@ -130,13 +131,13 @@ export function ShareMenu({ anchor, page, meId, onClose }: { anchor: Anchor; pag
             ))}
           </div>
           <GeneralAccess state={state} canShare={canShare} database={database} meId={meId} onChange={(level) => void change(() => api.putShare(page.id, 'w', level))} />
-          {!canShare && <div className="share-note muted">{tr.share.readOnly}</div>}
+          {!canShare && <div className="share-note muted">{m.share.readOnly}</div>}
         </>
       )}
       <div className="share-foot">
         <button type="button" className="share-foot-button" onClick={() => void copyLink(page.id)}>
           <Link2 size={16} />
-          {tr.share.copyLink}
+          {m.share.copyLink}
         </button>
       </div>
     </Popover>
@@ -152,6 +153,7 @@ function InviteBox(props: {
   /** True when the invite went through (the box is then cleared; on an error what was typed stays). */
   onInvite: (principal: string, level: Level) => Promise<boolean>;
 }) {
+  const m = useT();
   const { people, grants, teamspace, database, onInvite } = props;
   const [query, setQuery] = useState('');
   const [picked, setPicked] = useState<Suggestion | null>(null);
@@ -199,7 +201,7 @@ function InviteBox(props: {
           {picked && (
             <span className="share-chip">
               {picked.label}
-              <button type="button" aria-label={tr.share.remove} onClick={() => setPicked(null)}>
+              <button type="button" aria-label={m.share.remove} onClick={() => setPicked(null)}>
                 <X size={12} />
               </button>
             </span>
@@ -207,12 +209,12 @@ function InviteBox(props: {
           <input
             className="share-search-input"
             role="combobox"
-            aria-label={tr.share.search}
+            aria-label={m.share.search}
             aria-expanded={options.length > 0}
             aria-controls={listId}
             aria-autocomplete="list"
             aria-activedescendant={options[active] ? `${listId}-${active}` : undefined}
-            placeholder={picked ? '' : tr.share.searchPlaceholder}
+            placeholder={picked ? '' : m.share.searchPlaceholder}
             value={query}
             onChange={(e) => {
               setQuery(e.target.value);
@@ -222,20 +224,20 @@ function InviteBox(props: {
             autoFocus
           />
         </div>
-        <LevelPicker value={level} choices={levelChoices({ database })} onChange={setLevel} label={tr.share.inviteLevel} />
+        <LevelPicker value={level} choices={levelChoices({ database })} onChange={setLevel} label={m.share.inviteLevel} />
         <button type="button" className="share-invite-button" disabled={!target || busy} onClick={() => void send()}>
-          {tr.share.invite}
+          {m.share.invite}
         </button>
       </div>
       {options.length > 0 && (
-        <div className="share-suggestions" role="listbox" id={listId} aria-label={tr.share.suggestions}>
+        <div className="share-suggestions" role="listbox" id={listId} aria-label={m.share.suggestions}>
           {options.map((s, i) => (
             <div
               key={s.key}
               id={`${listId}-${i}`}
               role="option"
               aria-selected={i === active}
-              aria-label={s.kind === 'email' ? tr.share.inviteEmail(s.label) : `${s.label} ${s.detail ?? ''}`.trim()}
+              aria-label={s.kind === 'email' ? m.share.inviteEmail(s.label) : `${s.label} ${s.detail ?? ''}`.trim()}
               className={`share-option${i === active ? ' active' : ''}`}
               onMouseEnter={() => setActive(i)}
               onMouseDown={(e) => e.preventDefault()}
@@ -247,8 +249,8 @@ function InviteBox(props: {
                 <GroupBadge>{s.kind === 'email' ? <Mail size={14} /> : <Users size={14} />}</GroupBadge>
               )}
               <span className="share-row-text">
-                <span className="share-row-name">{s.kind === 'email' ? tr.share.inviteEmail(s.label) : s.label}</span>
-                <span className="share-row-detail">{s.kind === 'email' ? tr.share.guestNote : s.detail}</span>
+                <span className="share-row-name">{s.kind === 'email' ? m.share.inviteEmail(s.label) : s.label}</span>
+                <span className="share-row-detail">{s.kind === 'email' ? m.share.guestNote : s.detail}</span>
               </span>
             </div>
           ))}
@@ -260,45 +262,47 @@ function InviteBox(props: {
 
 /** The guest invite link after inviting an unknown email, with a copy button. */
 function InviteLink({ url }: { url: string }) {
+  const m = useT();
   const copy = async () => {
     try {
       await navigator.clipboard.writeText(url);
-      toast(tr.share.copied);
+      toast(m.share.copied);
     } catch {
-      toast(tr.rowMenu.copyFailed);
+      toast(m.rowMenu.copyFailed);
     }
   };
   return (
     <div className="share-invite-link" data-testid="invite-link">
       <div className="share-invite-link-row">
-        <input className="share-link-input" readOnly aria-label={tr.share.inviteLink} value={url} onFocus={(e) => e.currentTarget.select()} />
+        <input className="share-link-input" readOnly aria-label={m.share.inviteLink} value={url} onFocus={(e) => e.currentTarget.select()} />
         <button type="button" className="share-copy-button" onClick={() => void copy()}>
           <Copy size={14} />
-          {tr.share.copyInvite}
+          {m.share.copyInvite}
         </button>
       </div>
-      <div className="share-note muted">{tr.share.inviteLinkNote}</div>
+      <div className="share-note muted">{m.share.inviteLinkNote}</div>
     </div>
   );
 }
 
 /** Where the permissions come from; on a page with its own, "Devralmaya dön". */
 function InheritNote(props: { state: ShareState; parentTitle: string | null; canShare: boolean; onReset: () => void }) {
+  const m = useT();
   const { state, parentTitle, canShare, onReset } = props;
   const from = state.inherited_from;
   let text: string | null = null;
-  if (state.custom) text = tr.share.custom;
-  else if (parentTitle !== null) text = tr.share.inheritedPage(parentTitle);
-  else if (from?.kind === 'page') text = tr.share.inheritedPage(from.name || tr.untitled);
-  else if (from?.kind === 'teamspace') text = tr.share.inheritedTeamspace(from.name ?? '');
-  else if (from?.kind === 'private') text = tr.share.inheritedPrivate;
+  if (state.custom) text = m.share.custom;
+  else if (parentTitle !== null) text = m.share.inheritedPage(parentTitle);
+  else if (from?.kind === 'page') text = m.share.inheritedPage(from.name || m.untitled);
+  else if (from?.kind === 'teamspace') text = m.share.inheritedTeamspace(from.name ?? '');
+  else if (from?.kind === 'private') text = m.share.inheritedPrivate;
   if (!text) return null;
   return (
     <div className="share-note" data-testid="share-inherit">
       <span>{text}</span>
       {state.custom && canShare && (
         <button type="button" className="share-link-button" onClick={onReset}>
-          {tr.share.reset}
+          {m.share.reset}
         </button>
       )}
     </div>
@@ -306,10 +310,11 @@ function InheritNote(props: { state: ShareState; parentTitle: string | null; can
 }
 
 function GrantRow(props: { grant: Grant; meId: string; detail?: string; editable: boolean; database: boolean; onChange: (level: Level) => void }) {
+  const m = useT();
   const { grant, meId, detail, editable, database, onChange } = props;
   const person = grant.principal.startsWith('u:');
   const shown = principalName(grant, meId);
-  const name = person ? grant.name || tr.share.unnamed : shown;
+  const name = person ? grant.name || m.share.unnamed : shown;
   return (
     <div className="share-row" role="listitem" data-testid="share-row" data-principal={grant.principal} data-name={name}>
       {person ? (
@@ -324,9 +329,9 @@ function GrantRow(props: { grant: Grant; meId: string; detail?: string; editable
         {detail && <span className="share-row-detail">{detail}</span>}
       </span>
       {editable ? (
-        <LevelPicker value={grant.level} choices={levelChoices({ database, withNone: true })} onChange={onChange} label={tr.share.levelOf(name)} />
+        <LevelPicker value={grant.level} choices={levelChoices({ database, withNone: true })} onChange={onChange} label={m.share.levelOf(name)} />
       ) : (
-        <span className="share-row-level">{tr.levels[grant.level]}</span>
+        <span className="share-row-level">{m.levels[grant.level]}</span>
       )}
     </div>
   );
@@ -334,6 +339,7 @@ function GrantRow(props: { grant: Grant; meId: string; detail?: string; editable
 
 /** "Genel erişim": everyone in the workspace, on teamspace pages only (an open teamspace's pages can give them more than no access). */
 function GeneralAccess(props: { state: ShareState; canShare: boolean; database: boolean; meId: string; onChange: (level: Level) => void }) {
+  const m = useT();
   const { state, canShare, database, meId, onChange } = props;
   const { everyone } = groupGrants(state.grants);
   const ts = state.teamspace;
@@ -342,25 +348,25 @@ function GeneralAccess(props: { state: ShareState; canShare: boolean; database: 
   const grant: Grant = everyone ?? { principal: 'w', level: 'none', name: null };
   return (
     <>
-      <div className="share-section-label">{tr.share.general}</div>
+      <div className="share-section-label">{m.share.general}</div>
       <div className="share-list" role="list">
-        <div className="share-row" role="listitem" data-testid="share-row" data-principal="w" data-name={tr.share.everyone}>
+        <div className="share-row" role="listitem" data-testid="share-row" data-principal="w" data-name={m.share.everyone}>
           <GroupBadge>
             <Building2 size={14} />
           </GroupBadge>
           <span className="share-row-text">
             <span className="share-row-name">{principalName(grant, meId)}</span>
-            <span className="share-row-detail">{tr.share.everyoneHint}</span>
+            <span className="share-row-detail">{m.share.everyoneHint}</span>
           </span>
           {canShare && ts ? (
             <LevelPicker
               value={grant.level}
               choices={levelChoices({ database, withNone: true, onlyNone: ts.access !== 'open' })}
               onChange={onChange}
-              label={tr.share.levelOf(tr.share.everyone)}
+              label={m.share.levelOf(m.share.everyone)}
             />
           ) : (
-            <span className="share-row-level">{tr.levels[grant.level]}</span>
+            <span className="share-row-level">{m.levels[grant.level]}</span>
           )}
         </div>
       </div>

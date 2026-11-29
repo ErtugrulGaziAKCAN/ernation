@@ -274,7 +274,7 @@ describe('share fixes', () => {
     expect((await send('POST', '/auth/invite', owner, { email: 'pending@example.test', role: 'member' })).status).toBe(200);
     const res = await put(alice, page, 'pending@example.test', 'view');
     expect(res.status).toBe(409);
-    expect(await res.json()).toEqual({ error: expect.any(String) });
+    expect(await res.json()).toEqual({ error: expect.any(String), code: expect.any(String) });
     expect(await env.DB.prepare("SELECT role FROM invites WHERE email = 'pending@example.test'").all().then((r) => r.results)).toEqual([{ role: 'member' }]);
   });
 

@@ -2,7 +2,7 @@ import { isLevel, type Level } from '@ernation/shared';
 import { cleanLabel, cleanText, fail } from '../auth/http';
 import type { AuthUser } from '../auth/session';
 import { bumpSeq, changeRows, insertChangesSql, type ChangeRow } from '../changes';
-import { NO_PERMISSION, UUID } from './acl';
+import { UUID } from './acl';
 
 // Teamspaces (spec §7): open (every member sees and joins), closed (listed,
 // joined by being added), private (invisible to non-members). Never deleted,
@@ -19,7 +19,6 @@ const ACCESS: readonly Access[] = ['open', 'closed', 'private'];
 const MAX_NAME = 100;
 const MAX_ICON = 100;
 const MAX_DESCRIPTION = 2000;
-export const TEAMSPACE_NOT_FOUND = 'Teamspace bulunamadı.';
 
 type TeamspaceRow = {
   id: string; name: string; icon: string | null; description: string | null; access: Access;
@@ -64,10 +63,10 @@ export async function listTeamspaces(db: D1Database, me: AuthUser): Promise<Team
 }
 
 export async function createTeamspace(db: D1Database, me: AuthUser, b: Record<string, unknown>): Promise<TeamspaceRow> {
-  if (me.role === 'guest') fail(403, NO_PERMISSION);
-  const name = cleanLabel(b.name, MAX_NAME) ?? fail(400, `Teamspace adı 1 ile ${MAX_NAME} karakter arasında olmalı.`);
-  const icon = b.icon === undefined || b.icon === null ? null : cleanLabel(b.icon, MAX_ICON) ?? fail(400, 'Geçersiz simge.');
-  const access = ACCESS.includes(b.access as Access) ? (b.access as Access) : fail(400, 'Geçersiz erişim türü.');
+  if (me.role === 'guest') fail(403, 'forbidden');
+  const name = cleanLabel(b.name, MAX_NAME) ?? fail(400, 'teamspace_name_length', { params: { max: MAX_NAME } });
+  const icon = b.icon === undefined || b.icon === null ? null : cleanLabel(b.icon, MAX_ICON) ?? fail(400, 'invalid_icon');
+  const access = ACCESS.includes(b.access as Access) ? (b.access as Access) : fail(400, 'invalid_access');
   const id = crypto.randomUUID();
   const now = Date.now();
   const [, , , , , , , row] = await db.batch<Record<string, unknown>>([
@@ -96,7 +95,7 @@ type Loaded = { ts: TeamspaceRow; canManage: boolean; ownerCount: number; extra:
  * non-member of a private one, the workspace owner included).
  */
 async function load(db: D1Database, me: AuthUser, id: string, extra: D1PreparedStatement[] = []): Promise<Loaded> {
-  if (!UUID.test(id) || me.role === 'guest') fail(404, TEAMSPACE_NOT_FOUND);
+  if (!UUID.test(id) || me.role === 'guest') fail(404, 'teamspace_not_found');
   const [tsRes, countRes, ...rest] = await db.batch<Record<string, unknown>>([
     db.prepare(`SELECT ${COLUMNS} FROM teamspaces t LEFT JOIN teamspace_members m ON m.teamspace_id = t.id AND m.user_id = ?2 WHERE t.id = ?1`)
       .bind(id, me.id),
@@ -104,15 +103,13 @@ async function load(db: D1Database, me: AuthUser, id: string, extra: D1PreparedS
     ...extra,
   ]);
   const ts = tsRes?.results[0] as TeamspaceRow | undefined;
-  if (!ts || (ts.access === 'private' && ts.role === null)) fail(404, TEAMSPACE_NOT_FOUND);
+  if (!ts || (ts.access === 'private' && ts.role === null)) fail(404, 'teamspace_not_found');
   return { ts, canManage: ts.role === 'owner' || me.role === 'owner', ownerCount: Number(countRes?.results[0]?.n ?? 0), extra: rest };
 }
 
-const ARCHIVED = 'Teamspace arşivde; önce geri yükleyin.';
-
 function requireManage(l: Loaded, live = true) {
-  if (!l.canManage) fail(403, NO_PERMISSION);
-  if (live && l.ts.archived_at !== null) fail(409, ARCHIVED);
+  if (!l.canManage) fail(403, 'forbidden');
+  if (live && l.ts.archived_at !== null) fail(409, 'teamspace_archived');
 }
 
 /**
@@ -154,32 +151,32 @@ export async function patchTeamspace(db: D1Database, me: AuthUser, id: string, b
     binds.push(v);
     sets.push(`${col} = ?${binds.length + 1}`);
   };
-  if (b.name !== undefined) set('name', cleanLabel(b.name, MAX_NAME) ?? fail(400, `Teamspace adı 1 ile ${MAX_NAME} karakter arasında olmalı.`));
-  if (b.icon !== undefined) set('icon', b.icon === null ? null : cleanLabel(b.icon, MAX_ICON) ?? fail(400, 'Geçersiz simge.'));
+  if (b.name !== undefined) set('name', cleanLabel(b.name, MAX_NAME) ?? fail(400, 'teamspace_name_length', { params: { max: MAX_NAME } }));
+  if (b.icon !== undefined) set('icon', b.icon === null ? null : cleanLabel(b.icon, MAX_ICON) ?? fail(400, 'invalid_icon'));
   if (b.description !== undefined) {
     const empty = b.description === null || (typeof b.description === 'string' && !b.description.trim());
-    set('description', empty ? null : cleanText(b.description, MAX_DESCRIPTION) ?? fail(400, `Açıklama en fazla ${MAX_DESCRIPTION} karakter olabilir.`));
+    set('description', empty ? null : cleanText(b.description, MAX_DESCRIPTION) ?? fail(400, 'description_too_long', { params: { max: MAX_DESCRIPTION } }));
   }
   let access = l.ts.access;
   if (b.access !== undefined) {
-    access = ACCESS.includes(b.access as Access) ? (b.access as Access) : fail(400, 'Geçersiz erişim türü.');
+    access = ACCESS.includes(b.access as Access) ? (b.access as Access) : fail(400, 'invalid_access');
     set('access', access);
   }
   const levels: Partial<Record<'owners' | 'members' | 'everyone', Level>> = {};
   if (b.levels !== undefined) {
-    if (!b.levels || typeof b.levels !== 'object' || Array.isArray(b.levels)) fail(400, 'Geçersiz izin seviyesi.');
+    if (!b.levels || typeof b.levels !== 'object' || Array.isArray(b.levels)) fail(400, 'invalid_level');
     for (const [k, v] of Object.entries(b.levels as Record<string, unknown>)) {
-      if ((k !== 'owners' && k !== 'members' && k !== 'everyone') || !isLevel(v)) fail(400, 'Geçersiz izin seviyesi.');
+      if ((k !== 'owners' && k !== 'members' && k !== 'everyone') || !isLevel(v)) fail(400, 'invalid_level');
       levels[k] = v;
     }
   }
-  if (levels.owners !== undefined && levels.owners !== 'full') fail(400, 'Teamspace sahiplerinin tam erişimi olmalı.');
+  if (levels.owners !== undefined && levels.owners !== 'full') fail(400, 'owners_full_access');
   const accessChanged = access !== l.ts.access;
   let everyone = levels.everyone;
   if (everyone === undefined && accessChanged) everyone = access === 'open' ? 'view' : 'none';
   if (everyone !== undefined) {
-    if (access !== 'open' && everyone !== 'none') fail(400, 'Kapalı ve özel teamspace’lerde herkesin erişimi olamaz.');
-    if (access === 'open' && everyone === 'none') fail(400, 'Açık teamspace’i çalışma alanındaki herkes en az görüntüleyebilir.');
+    if (access !== 'open' && everyone !== 'none') fail(400, 'everyone_closed');
+    if (access === 'open' && everyone === 'none') fail(400, 'everyone_open_min');
   }
 
   const stmts: D1PreparedStatement[] = [];
@@ -209,9 +206,9 @@ export async function patchTeamspace(db: D1Database, me: AuthUser, id: string, b
 /** Join an open teamspace (closed: 403; private non-member and guests: 404). */
 export async function joinTeamspace(db: D1Database, me: AuthUser, id: string) {
   const { ts } = await load(db, me, id);
-  if (ts.archived_at !== null) fail(409, ARCHIVED);
+  if (ts.archived_at !== null) fail(409, 'teamspace_archived');
   if (ts.role !== null) return { ok: true };
-  if (ts.access !== 'open') fail(403, NO_PERMISSION);
+  if (ts.access !== 'open') fail(403, 'forbidden');
   await db.batch([
     db.prepare(
       `INSERT OR IGNORE INTO teamspace_members (teamspace_id, user_id, role, position)
@@ -223,7 +220,6 @@ export async function joinTeamspace(db: D1Database, me: AuthUser, id: string) {
   return { ok: true };
 }
 
-const LAST_OWNER = 'Teamspace’in en az bir sahibi olmalı.';
 /** ?2 is a member of teamspace ?1. */
 const MEMBER = `EXISTS (SELECT 1 FROM teamspace_members WHERE teamspace_id = ?1 AND user_id = ?2)`;
 /** Other owners than ?2 exist in teamspace ?1. */
@@ -231,16 +227,16 @@ const OTHER_OWNER = `EXISTS (SELECT 1 FROM teamspace_members WHERE teamspace_id 
 
 /** Add a member or change their role (teamspace owner or workspace owner). Guests cannot be members. */
 export async function putMember(db: D1Database, me: AuthUser, id: string, b: Record<string, unknown>) {
-  const userId = typeof b.user_id === 'string' && UUID.test(b.user_id) ? b.user_id : fail(400, 'Geçersiz kişi.');
-  const role = b.role === 'owner' || b.role === 'member' ? b.role : fail(400, 'Geçersiz rol.');
+  const userId = typeof b.user_id === 'string' && UUID.test(b.user_id) ? b.user_id : fail(400, 'invalid_person');
+  const role = b.role === 'owner' || b.role === 'member' ? b.role : fail(400, 'invalid_role');
   const l = await load(db, me, id, [
     db.prepare('SELECT role, disabled_at FROM users WHERE id = ?').bind(userId),
     db.prepare('SELECT role FROM teamspace_members WHERE teamspace_id = ? AND user_id = ?').bind(id, userId),
   ]);
   requireManage(l);
   const target = l.extra[0]?.results[0] as { role: string; disabled_at: number | null } | undefined;
-  if (!target || target.disabled_at !== null) fail(400, 'Geçersiz kişi.');
-  if (target.role === 'guest') fail(400, 'Misafirler teamspace’e eklenemez.');
+  if (!target || target.disabled_at !== null) fail(400, 'invalid_person');
+  if (target.role === 'guest') fail(400, 'guest_not_in_teamspace');
   const [r] = await db.batch([
     db.prepare(
       `INSERT INTO teamspace_members (teamspace_id, user_id, role, position)
@@ -253,17 +249,17 @@ export async function putMember(db: D1Database, me: AuthUser, id: string, b: Rec
     bumpSeq(db),
   ]);
   // Zero rows: the last owner would be demoted, or the teamspace was archived meanwhile.
-  if (r?.meta.changes !== 1) fail(409, `${LAST_OWNER} Teamspace arşivlendiyse önce geri yükleyin.`);
+  if (r?.meta.changes !== 1) fail(409, 'teamspace_last_owner_archived');
   return { ok: true };
 }
 
 /** Remove a member: teamspace owner or workspace owner, or the member themselves (leaving). Never the last owner. */
 export async function deleteMember(db: D1Database, me: AuthUser, id: string, userId: string) {
-  if (!UUID.test(userId)) fail(404, 'Bu kişi teamspace üyesi değil.');
+  if (!UUID.test(userId)) fail(404, 'not_teamspace_member');
   const l = await load(db, me, id, [db.prepare('SELECT role FROM teamspace_members WHERE teamspace_id = ? AND user_id = ?').bind(id, userId)]);
   if (userId !== me.id) requireManage(l, false);
   const member = l.extra[0]?.results[0] as { role: string } | undefined;
-  if (!member) fail(404, 'Bu kişi teamspace üyesi değil.');
+  if (!member) fail(404, 'not_teamspace_member');
   const [r] = await db.batch([
     db.prepare(
       `DELETE FROM teamspace_members WHERE teamspace_id = ?1 AND user_id = ?2 AND (role <> 'owner' OR ${OTHER_OWNER})`,
@@ -271,7 +267,7 @@ export async function deleteMember(db: D1Database, me: AuthUser, id: string, use
     changeRows(db, me.id, Date.now(), tsRows(id, `u:${userId}`), `NOT ${MEMBER}`, [id, userId]),
     bumpSeq(db),
   ]);
-  if (r?.meta.changes !== 1) fail(409, LAST_OWNER);
+  if (r?.meta.changes !== 1) fail(409, 'teamspace_last_owner');
   return { ok: true };
 }
 

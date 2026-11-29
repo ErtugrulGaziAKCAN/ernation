@@ -1,7 +1,7 @@
 import { Plus, Settings } from 'lucide-react';
 import { useCallback, useEffect, useState } from 'react';
 import { api, type TeamspaceInfo } from '../api';
-import { tr } from '../i18n/tr';
+import { useT } from '../i18n';
 import { TeamspaceIcon } from '../shell/TeamspaceIcon';
 import { ACCESS_ICON } from '../teamspaces/AccessChoice';
 import { openTeamspaceView, useTeamspaceView } from '../teamspaces/teamspace-ui';
@@ -13,6 +13,7 @@ import { SettingsHeading } from './SettingsParts';
 // (Task 12's window), "Yeni teamspace" its create window.
 
 export function TeamspacesList() {
+  const m = useT();
   const [list, setList] = useState<TeamspaceInfo[] | null>(null);
   const [error, setError] = useState<string | null>(null);
   const view = useTeamspaceView();
@@ -30,17 +31,17 @@ export function TeamspacesList() {
 
   return (
     <div className="settings-page" data-testid="settings-teamspaces">
-      <SettingsHeading>{tr.settings.tabs.teamspaces}</SettingsHeading>
+      <SettingsHeading>{m.settings.tabs.teamspaces}</SettingsHeading>
       <div className="settings-inline-form">
-        <p className="settings-row-hint settings-grow">{tr.settings.teamspacesHint}</p>
+        <p className="settings-row-hint settings-grow">{m.settings.teamspacesHint}</p>
         <button type="button" className="secondary-button small" onClick={() => openTeamspaceView({ kind: 'create' })}>
           <Plus size={14} />
-          {tr.settings.newTeamspace}
+          {m.settings.newTeamspace}
         </button>
       </div>
       {error && <p className="form-error">{error}</p>}
-      {list && list.length === 0 && <p className="settings-empty">{tr.teamspace.empty}</p>}
-      <div className="settings-list" role="list" aria-label={tr.settings.tabs.teamspaces}>
+      {list && list.length === 0 && <p className="settings-empty">{m.teamspace.empty}</p>}
+      <div className="settings-list" role="list" aria-label={m.settings.tabs.teamspaces}>
         {list?.map((ts) => {
           const Icon = ACCESS_ICON[ts.access];
           return (
@@ -49,18 +50,18 @@ export function TeamspacesList() {
               <span className="settings-list-text">
                 <span className="settings-list-name">
                   {ts.name}
-                  {ts.is_default === 1 && <span className="ts-badge">{tr.teamspace.defaultBadge}</span>}
-                  {ts.archived_at !== null && <span className="ts-badge">{tr.teamspace.archivedBadge}</span>}
+                  {ts.is_default === 1 && <span className="ts-badge">{m.teamspace.defaultBadge}</span>}
+                  {ts.archived_at !== null && <span className="ts-badge">{m.teamspace.archivedBadge}</span>}
                 </span>
                 <span className="settings-list-detail settings-inline-icon">
                   <Icon size={12} />
-                  {tr.teamspace.accessKinds[ts.access]}
-                  {ts.role !== null ? ` · ${tr.settings.memberOf}` : ''}
+                  {m.teamspace.accessKinds[ts.access]}
+                  {ts.role !== null ? ` · ${m.settings.memberOf}` : ''}
                 </span>
               </span>
-              <button type="button" className="secondary-button small" aria-label={tr.settings.openTeamspace(ts.name)} onClick={() => openTeamspaceView({ kind: 'settings', id: ts.id })}>
+              <button type="button" className="secondary-button small" aria-label={m.settings.openTeamspace(ts.name)} onClick={() => openTeamspaceView({ kind: 'settings', id: ts.id })}>
                 <Settings size={14} />
-                {tr.teamspace.settings}
+                {m.teamspace.settings}
               </button>
             </div>
           );

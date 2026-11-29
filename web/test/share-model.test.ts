@@ -1,6 +1,10 @@
-import { describe, expect, it } from 'vitest';
+import { beforeAll, describe, expect, it } from 'vitest';
+import { setLocale } from '../src/i18n';
 import { groupGrants, isEmail, levelChoices, principalName, selfFirst, suggest, type Grant, type Person } from '../src/share/share-model';
 import { avatarColor, initials } from '../src/ui/avatar-model';
+
+// The labels below are the Turkish ones (Node's navigator says en-US).
+beforeAll(() => setLocale('tr'));
 
 const ME = '11111111-1111-4111-8111-111111111111';
 const AYSE = '22222222-2222-4222-8222-222222222222';

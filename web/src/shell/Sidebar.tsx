@@ -1,7 +1,7 @@
 import { ChevronsLeft, ChevronDown, Home, Inbox, LayoutGrid, Search, Settings, SquarePen, Trash2 } from 'lucide-react';
 import { useRef, useState, type DragEvent, type ReactNode } from 'react';
 import type { User } from '../api';
-import { tr } from '../i18n/tr';
+import { useT } from '../i18n';
 import { navigate } from '../router';
 import { openSettings } from '../settings/settings-ui';
 import { openTeamspaceView } from '../teamspaces/teamspace-ui';
@@ -25,6 +25,7 @@ import { workspaceLabel } from '../settings/settings-model';
 // Ayarlar (the settings window), Çöp kutusu. Şablonlar stays hidden until Plan 3.
 
 export function Sidebar(props: { user: User; model: Model; activePageId: string | null; floating?: boolean; onLeave?: () => void }) {
+  const m = useT();
   const { user, model, activePageId, floating, onLeave } = props;
   const { width } = sidebarLayout.use();
   const [panel, setPanel] = useState<{ kind: 'workspace' | 'trash' | 'inbox'; anchor: HTMLElement } | null>(null);
@@ -55,7 +56,7 @@ export function Sidebar(props: { user: User; model: Model; activePageId: string 
     <nav
       className={`sidebar${floating ? ' floating' : ''}`}
       data-testid="sidebar"
-      aria-label={tr.appName}
+      aria-label={m.appName}
       style={{ width }}
       onMouseLeave={floating ? onLeave : undefined}
     >
@@ -64,7 +65,7 @@ export function Sidebar(props: { user: User; model: Model; activePageId: string 
           <button
             type="button"
             className="workspace-button"
-            aria-label={tr.sidebar.workspaceMenu}
+            aria-label={m.sidebar.workspaceMenu}
             onClick={(e) => togglePanel('workspace', e.currentTarget)}
           >
             <WorkspaceBadge />
@@ -77,62 +78,62 @@ export function Sidebar(props: { user: User; model: Model; activePageId: string 
             <button
               type="button"
               className="icon-button collapse-button"
-              aria-label={tr.sidebar.collapse}
-              title={`${tr.sidebar.collapse} (⌘\\)`}
+              aria-label={m.sidebar.collapse}
+              title={`${m.sidebar.collapse} (⌘\\)`}
               onClick={() => sidebarLayout.set((l) => ({ ...l, collapsed: true }))}
             >
               <ChevronsLeft size={18} />
             </button>
           )}
           {!isGuest && (
-            <button type="button" className="icon-button" aria-label={tr.sidebar.newPage} title={tr.sidebar.newPage} onClick={newPrivatePage}>
+            <button type="button" className="icon-button" aria-label={m.sidebar.newPage} title={m.sidebar.newPage} onClick={newPrivatePage}>
               <SquarePen size={18} />
             </button>
           )}
         </div>
-        <NavRow icon={<Search size={18} />} label={tr.sidebar.search} disabled title={tr.sidebar.searchSoon} />
+        <NavRow icon={<Search size={18} />} label={m.sidebar.search} disabled title={m.sidebar.searchSoon} />
         <NavRow
           icon={<Home size={18} />}
-          label={tr.sidebar.home}
+          label={m.sidebar.home}
           active={activePageId === null}
           onClick={() => navigate('/')}
         />
-        <NavRow icon={<Inbox size={18} />} label={tr.sidebar.inbox} onClick={(el) => togglePanel('inbox', el)} />
+        <NavRow icon={<Inbox size={18} />} label={m.sidebar.inbox} onClick={(el) => togglePanel('inbox', el)} />
       </div>
 
       <div className="sidebar-scroll">
         {recents.length > 0 && (
-          <SidebarSection id="recents" label={tr.sidebar.recents}>
+          <SidebarSection id="recents" label={m.sidebar.recents}>
             <PageTree ctx={{ ...ctx, section: 'recents' }} ids={recents} depth={0} />
           </SidebarSection>
         )}
         {model.favorites.length > 0 && (
-          <SidebarSection id="favorites" label={tr.sidebar.favorites}>
+          <SidebarSection id="favorites" label={m.sidebar.favorites}>
             <PageTree ctx={{ ...ctx, section: 'favorites' }} ids={model.favorites} depth={0} favoritesRoot />
           </SidebarSection>
         )}
         {!isGuest && (
-          <SidebarSection id="teamspaces" label={tr.sidebar.teamspaces} onAdd={() => openTeamspaceView({ kind: 'create' })} addLabel={tr.sidebar.addTeamspace}>
+          <SidebarSection id="teamspaces" label={m.sidebar.teamspaces} onAdd={() => openTeamspaceView({ kind: 'create' })} addLabel={m.sidebar.addTeamspace}>
             {model.teamspaces.map((ts) => (
               <TeamspaceTree key={ts.id} ts={ts} ctx={ctx} />
             ))}
-            <NavRow icon={<LayoutGrid size={16} />} label={tr.sidebar.browseTeamspaces} muted onClick={() => openTeamspaceView({ kind: 'browse' })} />
+            <NavRow icon={<LayoutGrid size={16} />} label={m.sidebar.browseTeamspaces} muted onClick={() => openTeamspaceView({ kind: 'browse' })} />
           </SidebarSection>
         )}
         {model.shared.length > 0 && (
-          <SidebarSection id="shared" label={tr.sidebar.shared}>
+          <SidebarSection id="shared" label={m.sidebar.shared}>
             <PageTree ctx={{ ...ctx, section: 'shared' }} ids={model.shared} depth={0} />
           </SidebarSection>
         )}
         {!isGuest && (
-          <SidebarSection id="private" label={tr.sidebar.private} onAdd={newPrivatePage} onDragOver={privateDragOver} onDrop={privateDrop} dropping={privateHint !== null}>
+          <SidebarSection id="private" label={m.sidebar.private} onAdd={newPrivatePage} onDragOver={privateDragOver} onDrop={privateDrop} dropping={privateHint !== null}>
             <PageTree ctx={{ ...ctx, section: 'private' }} ids={privateIds} depth={0} />
           </SidebarSection>
         )}
 
         <div className="sidebar-bottom">
-          <NavRow icon={<Settings size={18} />} label={tr.sidebar.settings} onClick={() => openSettings('account')} />
-          <NavRow icon={<Trash2 size={18} />} label={tr.sidebar.trash} onClick={(el) => togglePanel('trash', el)} />
+          <NavRow icon={<Settings size={18} />} label={m.sidebar.settings} onClick={() => openSettings('account')} />
+          <NavRow icon={<Trash2 size={18} />} label={m.sidebar.trash} onClick={(el) => togglePanel('trash', el)} />
         </div>
       </div>
 
@@ -165,6 +166,7 @@ function NavRow(props: { icon: ReactNode; label: string; onClick?: (el: HTMLElem
 
 /** Drag the right edge to change the width; double-click resets it. */
 function ResizeHandle() {
+  const m = useT();
   const start = useRef<{ x: number; w: number } | null>(null);
   return (
     <div
@@ -172,8 +174,8 @@ function ResizeHandle() {
       data-testid="sidebar-resize"
       role="separator"
       aria-orientation="vertical"
-      aria-label={tr.sidebar.resize}
-      title={tr.sidebar.resize}
+      aria-label={m.sidebar.resize}
+      title={m.sidebar.resize}
       onPointerDown={(e) => {
         e.preventDefault();
         e.currentTarget.setPointerCapture(e.pointerId);

@@ -1,7 +1,7 @@
 import { X } from 'lucide-react';
 import { useEffect, useRef, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
-import { tr } from '../i18n/tr';
+import { useT } from '../i18n';
 import { inLaterLayer, isTopLayer } from './layers';
 import { tabWrap } from './menu-keys';
 import './layers.css';
@@ -14,6 +14,7 @@ import './modal.css';
 // aria-modal), and focus goes back where it was when it closes.
 
 export function Modal(props: { label: string; onClose: () => void; className?: string; title?: ReactNode; bare?: boolean; children: ReactNode }) {
+  const m = useT();
   const { label, onClose, className, title, bare, children } = props;
   const ref = useRef<HTMLDivElement>(null);
   const close = useRef(onClose);
@@ -57,13 +58,13 @@ export function Modal(props: { label: string; onClose: () => void; className?: s
     >
       <div role="dialog" aria-modal="true" aria-label={label} tabIndex={-1} className={`modal ${bare ? 'bare ' : ''}${className ?? ''}`}>
         {bare ? (
-          <button type="button" className="icon-button modal-close floating" aria-label={tr.teamspace.close} onClick={onClose}>
+          <button type="button" className="icon-button modal-close floating" aria-label={m.teamspace.close} onClick={onClose}>
             <X size={18} />
           </button>
         ) : (
           <header className="modal-head">
             <div className="modal-title">{title ?? label}</div>
-            <button type="button" className="icon-button modal-close" aria-label={tr.teamspace.close} onClick={onClose}>
+            <button type="button" className="icon-button modal-close" aria-label={m.teamspace.close} onClick={onClose}>
               <X size={18} />
             </button>
           </header>

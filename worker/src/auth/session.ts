@@ -2,7 +2,7 @@ import type { Context } from 'hono';
 import { getCookie } from 'hono/cookie';
 import type { AppEnv } from '../env';
 import { fromBase64url, randomToken, sha256Hex } from './crypto';
-import { fail, SESSION_REQUIRED, type Role } from './http';
+import { fail, type Role } from './http';
 
 export type User = { id: string; email: string; name: string; role: Role };
 /** The caller: `via` says which credential proved it; `tokenLabel` names an access token. */
@@ -115,7 +115,7 @@ export async function requireUser(c: Context<AppEnv>): Promise<AuthUser> {
     const s = token ? await userFromSession(c, token) : null;
     user = s && { ...s, via: 'session' };
   }
-  if (!user) fail(401, SESSION_REQUIRED);
+  if (!user) fail(401, 'session_required');
   c.set('user', user);
   return user;
 }

@@ -1,7 +1,7 @@
 import { deriveClientKey } from '@ernation/shared';
 import { useState, type FormEvent } from 'react';
 import { api, type User } from '../api';
-import { tr } from '../i18n/tr';
+import { messages, useT } from '../i18n';
 import { AuthCard, nextPaint } from './AuthCard';
 
 // Sign in with email + password. The password never leaves the browser: it is
@@ -9,6 +9,7 @@ import { AuthCard, nextPaint } from './AuthCard';
 // that key goes to /auth/login. Google refusals arrive as /login?error=<code>.
 
 export function LoginPage({ error, next, onSignedIn }: { error: string | null; next: string; onSignedIn: (u: User) => void }) {
+  const m = useT();
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [busy, setBusy] = useState(false);
@@ -18,7 +19,7 @@ export function LoginPage({ error, next, onSignedIn }: { error: string | null; n
     e.preventDefault();
     if (busy) return;
     if (!email.trim() || !password) {
-      setMessage(tr.login.missing);
+      setMessage(m.login.missing);
       return;
     }
     setBusy(true);
@@ -29,25 +30,25 @@ export function LoginPage({ error, next, onSignedIn }: { error: string | null; n
       const key = await deriveClientKey(password, salt);
       onSignedIn(await api.login(email.trim(), key));
     } catch (err) {
-      setMessage((err as Error).message || tr.unexpected);
+      setMessage((err as Error).message || m.unexpected);
       setBusy(false);
     }
   };
 
   return (
-    <AuthCard title={tr.login.title} subtitle={tr.login.subtitle}>
+    <AuthCard title={m.login.title} subtitle={m.login.subtitle}>
       <a className="secondary-button wide" href={api.googleStart(next)}>
-        <GoogleMark /> {tr.login.google}
+        <GoogleMark /> {m.login.google}
       </a>
-      <div className="auth-or">{tr.login.or}</div>
+      <div className="auth-or">{m.login.or}</div>
       <form className="auth-form" onSubmit={submit} noValidate>
         <label className="field">
-          <span className="field-label">{tr.login.email}</span>
+          <span className="field-label">{m.login.email}</span>
           <input
             className="text-input"
             type="email"
             autoComplete="username"
-            placeholder={tr.login.emailPlaceholder}
+            placeholder={m.login.emailPlaceholder}
             value={email}
             onChange={(e) => setEmail(e.target.value)}
             disabled={busy}
@@ -55,12 +56,12 @@ export function LoginPage({ error, next, onSignedIn }: { error: string | null; n
           />
         </label>
         <label className="field">
-          <span className="field-label">{tr.login.password}</span>
+          <span className="field-label">{m.login.password}</span>
           <input
             className="text-input"
             type="password"
             autoComplete="current-password"
-            placeholder={tr.login.passwordPlaceholder}
+            placeholder={m.login.passwordPlaceholder}
             value={password}
             onChange={(e) => setPassword(e.target.value)}
             disabled={busy}
@@ -72,18 +73,19 @@ export function LoginPage({ error, next, onSignedIn }: { error: string | null; n
           </p>
         )}
         <button type="submit" className="primary-button wide" disabled={busy} aria-busy={busy}>
-          {busy ? tr.login.busy : tr.login.submit}
+          {busy ? m.login.busy : m.login.submit}
         </button>
       </form>
-      <p className="auth-note">{tr.login.inviteOnly}</p>
+      <p className="auth-note">{m.login.inviteOnly}</p>
     </AuthCard>
   );
 }
 
-/** The Turkish text for a /login?error=<code>; an unknown code (or "__proto__") gets the generic Google message. */
+/** The text for a /login?error=<code>; an unknown code (or "__proto__") gets the generic Google message. */
 function googleMessage(code: string | null): string | null {
   if (!code) return null;
-  return Object.hasOwn(tr.googleErrors, code) ? tr.googleErrors[code]! : tr.googleErrors['google-hata']!;
+  const texts: Record<string, string> = messages().googleErrors;
+  return Object.hasOwn(texts, code) ? texts[code]! : messages().googleErrors['google-hata'];
 }
 
 /** A neutral "G" mark (not Google's logo file). */

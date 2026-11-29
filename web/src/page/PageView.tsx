@@ -1,7 +1,7 @@
 import { Image, Smile } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
 import { api, type TreePage } from '../api';
-import { tr } from '../i18n/tr';
+import { useT } from '../i18n';
 import { consumeFocusTitle, setIcon } from '../shell/actions';
 import { canEdit } from '../shell/tree-model';
 import { patchLocalPage, refreshTree } from '../shell/tree-store';
@@ -23,6 +23,7 @@ const ADD_COVER = false as boolean;
 const covers = new Map<string, string | null>();
 
 export function PageView({ page }: { page: TreePage }) {
+  const m = useT();
   const editable = canEdit(page);
   const fullWidth = !!fullWidthPages.use()[page.id];
   const [cover, setCover] = useState<string | null>(covers.get(page.id) ?? null);
@@ -47,10 +48,10 @@ export function PageView({ page }: { page: TreePage }) {
           {editable && (
             <div className="cover-controls">
               <button type="button" className="cover-button" onClick={(e) => setPicker({ kind: 'cover', anchor: e.currentTarget })}>
-                {tr.page.changeCover}
+                {m.page.changeCover}
               </button>
               <button type="button" className="cover-button" onClick={() => void changeCover(null)}>
-                {tr.page.removeCover}
+                {m.page.removeCover}
               </button>
             </div>
           )}
@@ -63,7 +64,7 @@ export function PageView({ page }: { page: TreePage }) {
               <button
                 type="button"
                 className="page-icon"
-                aria-label={tr.emoji.title}
+                aria-label={m.emoji.title}
                 disabled={!editable}
                 onClick={(e) => setPicker({ kind: 'emoji', anchor: e.currentTarget })}
               >
@@ -74,12 +75,12 @@ export function PageView({ page }: { page: TreePage }) {
               <div className="page-controls">
                 {!page.icon && (
                   <button type="button" className="page-control" onClick={() => void setIcon(page.id, randomEmoji())}>
-                    <Smile size={16} /> {tr.page.addIcon}
+                    <Smile size={16} /> {m.page.addIcon}
                   </button>
                 )}
                 {ADD_COVER && !cover && (
                   <button type="button" className="page-control" onClick={() => void changeCover(randomCover())}>
-                    <Image size={16} /> {tr.page.addCover}
+                    <Image size={16} /> {m.page.addCover}
                   </button>
                 )}
               </div>
@@ -99,6 +100,7 @@ export function PageView({ page }: { page: TreePage }) {
 
 /** The title: plain text, saved 300 ms after typing stops and on blur; the sidebar and tab follow as you type. */
 function PageTitle({ page, editable }: { page: TreePage; editable: boolean }) {
+  const m = useT();
   const ref = useRef<HTMLHeadingElement>(null);
   const timer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const pending = useRef<string | null>(null);
@@ -135,12 +137,12 @@ function PageTitle({ page, editable }: { page: TreePage; editable: boolean }) {
       ref={ref}
       className="page-title"
       data-testid="page-title"
-      data-placeholder={tr.page.titlePlaceholder}
+      data-placeholder={m.page.titlePlaceholder}
       contentEditable={editable ? 'plaintext-only' : false}
       suppressContentEditableWarning
       spellCheck
       role="textbox"
-      aria-label={tr.page.titlePlaceholder}
+      aria-label={m.page.titlePlaceholder}
       aria-readonly={!editable}
       onInput={(e) => {
         const el = e.currentTarget;

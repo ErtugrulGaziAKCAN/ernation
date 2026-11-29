@@ -18,13 +18,18 @@ export default defineConfig({
     trace: 'retain-on-failure',
     viewport: { width: 1280, height: 800 },
     ...devices['Desktop Chrome'],
+    // A Turkish browser: the specs read the Turkish interface (the language follows the browser
+    // until an account picks one, Task 15); i18n.spec.ts opens English browsers itself.
+    locale: 'tr-TR',
   },
   // shell.spec.ts bootstraps the workspace (owner, member, the Genel teamspace); share.spec.ts and settings.spec.ts sign those people in.
   projects: [
     { name: 'shell', testMatch: 'shell.spec.ts', use: { ...devices['Desktop Chrome'], viewport: { width: 1280, height: 800 } } },
     { name: 'share', testMatch: 'share.spec.ts', dependencies: ['shell'], use: { ...devices['Desktop Chrome'], viewport: { width: 1280, height: 800 } } },
-    // settings.spec.ts (Task 13) changes roles, passwords and disables an account: it runs last.
+    // settings.spec.ts (Task 13) changes roles, passwords and disables an account: it runs after share.
     { name: 'settings', testMatch: 'settings.spec.ts', dependencies: ['share'], use: { ...devices['Desktop Chrome'], viewport: { width: 1280, height: 800 } } },
+    // i18n.spec.ts (Task 15) switches the owner to English and back; English browsers for the rest.
+    { name: 'i18n', testMatch: 'i18n.spec.ts', dependencies: ['settings'], use: { ...devices['Desktop Chrome'], viewport: { width: 1280, height: 800 } } },
   ],
   webServer: {
     command: 'node e2e/serve.mjs',

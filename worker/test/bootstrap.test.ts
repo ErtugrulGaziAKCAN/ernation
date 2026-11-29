@@ -53,7 +53,7 @@ describe('bootstrap invites', () => {
     const stale = await rawBootstrapInvite('stale@example.test');
     const res = await join(stale, 'Eski bağlantı');
     expect(res.status).toBe(410);
-    expect(await res.json()).toEqual({ error: 'Bu kurulum daveti artık geçerli değil; çalışma alanı kurulmuş.' });
+    expect(await res.json()).toEqual({ error: 'Bu kurulum daveti artık geçerli değil; çalışma alanı kurulmuş.', code: 'bootstrap_invite_stale' });
     expect(await env.DB.prepare('SELECT 1 FROM users WHERE email = ?').bind('stale@example.test').first()).toBeNull();
     expect((await post('/auth/invite', { email: 'stale2@example.test', role: 'owner' }, { 'x-bootstrap': BOOT })).status).toBe(403);
   });
@@ -62,6 +62,6 @@ describe('bootstrap invites', () => {
     await env.DB.exec('DROP TABLE login_attempts');
     const res = await post('/auth/login', { email: 'x@example.test', key: rand32() });
     expect(res.status).toBe(500);
-    expect(await res.json()).toEqual({ error: 'Beklenmeyen bir hata oluştu.' });
+    expect(await res.json()).toEqual({ error: 'Beklenmeyen bir hata oluştu.', code: 'unexpected' });
   });
 });

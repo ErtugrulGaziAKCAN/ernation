@@ -113,13 +113,13 @@ describe('auth', () => {
 
     const bad = await login('grace@example.test', 'yanlış');
     expect(bad.status).toBe(401);
-    expect(await bad.json()).toEqual({ error: 'E-posta ya da şifre hatalı.' });
+    expect(await bad.json()).toEqual({ error: 'E-posta ya da şifre hatalı.', code: 'wrong_credentials' });
     expect(bad.headers.get('set-cookie')).toBeNull();
     expect(spy).toHaveBeenCalledTimes(2);
 
     const unknown = await login('nobody@example.test', 'yanlış');
     expect(unknown.status).toBe(401);
-    expect(await unknown.json()).toEqual({ error: 'E-posta ya da şifre hatalı.' });
+    expect(await unknown.json()).toEqual({ error: 'E-posta ya da şifre hatalı.', code: 'wrong_credentials' });
     expect(spy).toHaveBeenCalledTimes(3);
   });
 
@@ -128,7 +128,7 @@ describe('auth', () => {
     expect((await join(url, 'İlk', 'p')).status).toBe(200);
     const again = await join(url, 'İkinci', 'q');
     expect(again.status).toBe(410);
-    expect(await again.json()).toEqual({ error: 'Bu davet bağlantısı kullanılmış.' });
+    expect(await again.json()).toEqual({ error: 'Bu davet bağlantısı kullanılmış.', code: 'invite_used' });
     expect((await login('twice@example.test', 'q')).status).toBe(401);
   });
 
@@ -149,7 +149,7 @@ describe('auth', () => {
     await env.DB.prepare('UPDATE invites SET expires_at = expires_at - ? WHERE token_hash = ?').bind(7 * DAY + 1, hash).run();
     const res = await join(url, 'Geç', 'p');
     expect(res.status).toBe(410);
-    expect(await res.json()).toEqual({ error: 'Bu davetin süresi dolmuş.' });
+    expect(await res.json()).toEqual({ error: 'Bu davetin süresi dolmuş.', code: 'invite_expired' });
     expect(await env.DB.prepare('SELECT 1 FROM users WHERE email = ?').bind('late@example.test').first()).toBeNull();
   });
 
@@ -185,7 +185,7 @@ describe('auth', () => {
     const admin = await makeUser('admin@example.test', 'membership_admin');
     const res = await invite(admin, 'boss@example.test', 'owner');
     expect(res.status).toBe(403);
-    expect(await res.json()).toEqual({ error: expect.any(String) });
+    expect(await res.json()).toEqual({ error: expect.any(String), code: expect.any(String) });
     expect((await invite(admin, 'helper@example.test', 'member')).status).toBe(200);
     expect((await invite(admin, 'visitor@example.test', 'guest')).status).toBe(200);
   });
@@ -212,7 +212,7 @@ describe('auth', () => {
     const auth = { authorization: `Bearer ${token}` };
     const inv = await post('/auth/invite', { email: 'via-token@example.test', role: 'member' }, auth);
     expect(inv.status).toBe(403);
-    expect(await inv.json()).toEqual({ error: expect.any(String) });
+    expect(await inv.json()).toEqual({ error: expect.any(String), code: expect.any(String) });
     const count = () => env.DB.prepare("SELECT COUNT(*) AS n FROM invites WHERE email IN ('via-token@example.test', 'owner@example.test')").first();
     const before = await count();
     expect((await post('/auth/reset', { email: 'owner@example.test' }, auth)).status).toBe(403);
@@ -235,7 +235,7 @@ describe('auth', () => {
     const sixth = await login(email, 'yanlış 6');
     expect(sixth.status).toBe(429);
     expect(Number(sixth.headers.get('retry-after'))).toBeGreaterThanOrEqual(30);
-    expect(await sixth.json()).toEqual({ error: expect.any(String) });
+    expect(await sixth.json()).toEqual({ error: expect.any(String), code: expect.any(String) });
     // While locked even the right key is refused without being checked.
     const locked = await login(email, 'doğru');
     expect(locked.status).toBe(429);
@@ -338,7 +338,7 @@ describe('auth', () => {
     expect((await get('/auth/me', cookie)).status).toBe(401);
     const res = await login(email, 'doğru');
     expect(res.status).toBe(401);
-    expect(await res.json()).toEqual({ error: 'E-posta ya da şifre hatalı.' });
+    expect(await res.json()).toEqual({ error: 'E-posta ya da şifre hatalı.', code: 'wrong_credentials' });
   });
 
   it('a name loses control characters and keeps an emoji whole at the 100-character limit', async () => {

@@ -1,5 +1,5 @@
 import type { Level, Person } from '../api';
-import { tr } from '../i18n/tr';
+import { messages } from '../i18n';
 
 // Pure helpers of the Paylaş menu: which levels a picker offers, what a grant
 // row is called, the order of the rows, and what the invite box suggests.
@@ -25,11 +25,12 @@ export function levelChoices(opts: { database: boolean; withNone?: boolean; only
 
 /** The name a grant row shows: the person (the caller marked), a teamspace group, or everyone. */
 export function principalName(g: Grant, meId: string): string {
-  if (g.principal === 'w') return tr.share.everyone;
-  if (g.principal.startsWith('tm:')) return tr.share.members(g.name ?? '');
-  if (g.principal.startsWith('to:')) return tr.share.owners(g.name ?? '');
-  const name = g.name || tr.share.unnamed;
-  return g.principal === `u:${meId}` ? tr.share.you(name) : name;
+  const m = messages();
+  if (g.principal === 'w') return m.share.everyone;
+  if (g.principal.startsWith('tm:')) return m.share.members(g.name ?? '');
+  if (g.principal.startsWith('to:')) return m.share.owners(g.name ?? '');
+  const name = g.name || m.share.unnamed;
+  return g.principal === `u:${meId}` ? m.share.you(name) : name;
 }
 
 const collator = new Intl.Collator('tr', { sensitivity: 'base' });
@@ -66,6 +67,7 @@ export type Suggestion = { key: string; kind: 'person' | 'group' | 'email'; labe
  * missing (teamspace pages only), and an unknown email as a guest invite.
  */
 export function suggest(q: string, ctx: { people: Person[]; grants: Grant[]; teamspace: { id: string; name: string } | null }): Suggestion[] {
+  const m = messages();
   const query = q.trim();
   if (!query) return [];
   const on = new Set(ctx.grants.filter((g) => g.level !== 'none').map((g) => g.principal));
@@ -79,9 +81,9 @@ export function suggest(q: string, ctx: { people: Person[]; grants: Grant[]; tea
     }
   }
   if (ctx.teamspace && fold(ctx.teamspace.name).includes(nameQ)) {
-    for (const [prefix, label] of [['tm:', tr.share.members], ['to:', tr.share.owners]] as const) {
+    for (const [prefix, label] of [['tm:', m.share.members], ['to:', m.share.owners]] as const) {
       const principal = `${prefix}${ctx.teamspace.id}`;
-      if (!on.has(principal)) out.push({ key: principal, kind: 'group', label: label(ctx.teamspace.name), detail: tr.share.groupHint, principal });
+      if (!on.has(principal)) out.push({ key: principal, kind: 'group', label: label(ctx.teamspace.name), detail: m.share.groupHint, principal });
     }
   }
   if (isEmail(query) && !ctx.people.some((p) => p.email.toLowerCase() === mailQ)) {

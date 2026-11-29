@@ -3,7 +3,7 @@ import { fail, normalizeEmail } from '../auth/http';
 import { createInvite, inviteUrl, PAGE_LEVELS } from '../auth/invites';
 import type { AuthUser } from '../auth/session';
 import { bumpSeq, changeRows, insertChangesSql, type ChangeRow } from '../changes';
-import { checkLevel, customizeSql, hasFullSql, OWN_ACL, PAGE_NOT_FOUND, pageAccess, UUID, type Grant, type PageAccess, type PageInfo } from './acl';
+import { checkLevel, customizeSql, hasFullSql, OWN_ACL, pageAccess, UUID, type Grant, type PageAccess, type PageInfo } from './acl';
 
 // Sharing (spec §7 "Devralma"): the first change on an inheriting page copies
 // the grants it inherits to c:<page>, marks it perm_custom and moves it and its
@@ -14,10 +14,6 @@ import { checkLevel, customizeSql, hasFullSql, OWN_ACL, PAGE_NOT_FOUND, pageAcce
 // log (changes.ts) in its batch: under the ACL the page had, under c:<page>, and
 // under the principal whose grant changed, so whoever gains or loses access
 // learns to refetch the tree.
-
-const SHARE_CONFLICT = 'Sayfanın izinleri aynı anda değişti; yeniden deneyin.';
-const INVALID_PRINCIPAL = 'Geçersiz kişi.';
-const INVALID_LEVEL = 'Geçersiz izin seviyesi.';
 
 type Inherited = { kind: 'teamspace' | 'page' | 'private'; id: string; name: string | null } | null;
 
@@ -60,7 +56,7 @@ export async function shareState(db: D1Database, me: AuthUser, pageId: string) {
 
 /** `checkLevel`, and 404 for a page in the trash. */
 function liveLevel(access: PageAccess | null, need: 'view' | 'full'): PageAccess {
-  if (access && access.level !== 'none' && access.page.trashed_at !== null) fail(404, PAGE_NOT_FOUND);
+  if (access && access.level !== 'none' && access.page.trashed_at !== null) fail(404, 'page_not_found');
   return checkLevel(access, need);
 }
 
@@ -71,8 +67,6 @@ const requireShareable = (access: PageAccess | null): PageAccess => liveLevel(ac
 export async function requireInviteablePage(db: D1Database, me: AuthUser, pageId: string) {
   requireShareable((await pageAccess(db, me, pageId)).access);
 }
-
-const OWN_FULL = 'Kendi tam erişiminizi kaldıramazsınız.';
 
 /**
  * Apply one grant change on c:<page>, customizing the page first when it still
@@ -85,7 +79,7 @@ async function applyChange(db: D1Database, me: AuthUser, access: PageAccess, cha
   const next = grants.filter((g) => g.principal !== change.principal);
   if (change.level) next.push({ principal: change.principal, level: change.level, name: null });
   const owner = page.space_kind === 'private' && page.space_id === me.id;
-  if (!owner && effectiveLevel(next, page.space_kind === 'private' ? [`u:${me.id}`] : principals) !== 'full') fail(409, OWN_FULL);
+  if (!owner && effectiveLevel(next, page.space_kind === 'private' ? [`u:${me.id}`] : principals) !== 'full') fail(409, 'own_full_access');
 
   const stmts: D1PreparedStatement[] = [];
   if (!page.perm_custom) {
@@ -117,7 +111,7 @@ async function applyChange(db: D1Database, me: AuthUser, access: PageAccess, cha
     bumpSeq(db),
   );
   const results = await db.batch(stmts);
-  if (results[grantAt]?.meta.changes !== 1) fail(409, SHARE_CONFLICT);
+  if (results[grantAt]?.meta.changes !== 1) fail(409, 'share_conflict');
 }
 
 /**
@@ -128,11 +122,11 @@ async function applyChange(db: D1Database, me: AuthUser, access: PageAccess, cha
  * downgrade it). A private page is shared with people only.
  */
 export async function putShare(db: D1Database, me: AuthUser, pageId: string, body: Record<string, unknown>, origin: string) {
-  const level = isLevel(body.level) ? body.level : fail(400, INVALID_LEVEL);
-  const raw = typeof body.principal === 'string' ? body.principal.trim() : fail(400, INVALID_PRINCIPAL);
-  const email = raw.includes('@') ? normalizeEmail(raw) ?? fail(400, 'Geçerli bir e-posta adresi yazın.') : null;
+  const level = isLevel(body.level) ? body.level : fail(400, 'invalid_level');
+  const raw = typeof body.principal === 'string' ? body.principal.trim() : fail(400, 'invalid_person');
+  const email = raw.includes('@') ? normalizeEmail(raw) ?? fail(400, 'invalid_email') : null;
   const userId = raw.startsWith('u:') ? raw.slice(2) : null;
-  if (userId !== null && !UUID.test(userId)) fail(400, INVALID_PRINCIPAL);
+  if (userId !== null && !UUID.test(userId)) fail(400, 'invalid_person');
 
   const lookup = email
     ? db.prepare('SELECT id FROM users WHERE email = ? AND disabled_at IS NULL').bind(email)
@@ -149,28 +143,28 @@ export async function putShare(db: D1Database, me: AuthUser, pageId: string, bod
   let principal: string;
   if (email && !found) {
     // A new guest, invited to this page (spec §7). Members invite guests here; guests do not.
-    if (me.role === 'guest') fail(403, 'Misafirler yeni misafir davet edemez.');
-    if (me.via === 'token') fail(403, 'Davet bağlantısı için oturum açın.');
-    if (level === 'none') fail(400, INVALID_LEVEL);
-    if ((extra[1]?.results[0] as { n: number } | undefined)?.n) fail(409, 'Bu e-posta için bekleyen bir üyelik daveti var; misafir daveti oluşturulamaz.');
+    if (me.role === 'guest') fail(403, 'guest_cannot_invite');
+    if (me.via === 'token') fail(403, 'invite_link_session_required');
+    if (level === 'none') fail(400, 'invalid_level');
+    if ((extra[1]?.results[0] as { n: number } | undefined)?.n) fail(409, 'member_invite_pending');
     const token = await createInvite(db, { email, role: 'guest', pageId: page.id, level: level as (typeof PAGE_LEVELS)[number], createdBy: me.id }, 'invite');
-    if (!token) fail(409, 'Bu e-postayla kayıtlı bir hesap zaten var; yeniden deneyin.');
+    if (!token) fail(409, 'account_exists_retry');
     return { url: inviteUrl(origin, token) };
   }
   if (email || userId) {
-    if (!found) fail(400, INVALID_PRINCIPAL);
+    if (!found) fail(400, 'invalid_person');
     principal = `u:${found.id}`;
-    if (isPrivate && found.id === page.space_id) fail(400, 'Özel sayfanın sahibinin erişimi değiştirilemez.');
+    if (isPrivate && found.id === page.space_id) fail(400, 'private_owner_fixed');
   } else if (isPrivate) {
-    fail(400, 'Özel sayfa yalnız kişilerle paylaşılabilir.');
+    fail(400, 'private_people_only');
   } else if (raw === 'w' || raw === `tm:${page.space_id}` || raw === `to:${page.space_id}`) {
-    if (me.role === 'guest') fail(403, 'Misafirler yalnız kişilerle paylaşabilir.');
+    if (me.role === 'guest') fail(403, 'guest_people_only');
     principal = raw;
   } else {
-    fail(400, INVALID_PRINCIPAL);
+    fail(400, 'invalid_person');
   }
   // Everyone in the workspace gets in only through an open teamspace.
-  if (principal === 'w' && level !== 'none' && page.ts_access !== 'open') fail(400, 'Kapalı ve özel teamspace sayfaları herkesle paylaşılamaz.');
+  if (principal === 'w' && level !== 'none' && page.ts_access !== 'open') fail(400, 'closed_no_everyone');
   await applyChange(db, me, shareable, { principal, level });
   return { ok: true };
 }
@@ -179,8 +173,8 @@ export async function putShare(db: D1Database, me: AuthUser, pageId: string, bod
 export async function deleteShare(db: D1Database, me: AuthUser, pageId: string, principal: string) {
   const shareable = requireShareable((await pageAccess(db, me, pageId)).access);
   const { page } = shareable;
-  if (!shareable.grants.some((g: Grant) => g.principal === principal)) fail(404, 'Bu sayfada böyle bir izin yok.');
-  if (page.space_kind === 'private' && principal === `u:${page.space_id}`) fail(400, 'Özel sayfanın sahibinin erişimi değiştirilemez.');
+  if (!shareable.grants.some((g: Grant) => g.principal === principal)) fail(404, 'grant_not_found');
+  if (page.space_kind === 'private' && principal === `u:${page.space_id}`) fail(400, 'private_owner_fixed');
   await applyChange(db, me, shareable, { principal, level: null });
   return { ok: true };
 }
@@ -193,7 +187,7 @@ export async function resetShare(db: D1Database, me: AuthUser, pageId: string) {
   if (page.parent_kind === 'teamspace') target = `t:${page.space_id}`;
   else if (page.parent_kind === 'private') target = `p:${page.space_id}`;
   else target = page.parent_acl_id;
-  if (!target) fail(409, SHARE_CONFLICT);
+  if (!target) fail(409, 'share_conflict');
   const own = `c:${page.id}`;
   // ?4: the parent page whose ACL was read as the target; the writes run only while it still has it.
   const parent = page.parent_kind === 'page' || page.parent_kind === 'database' ? page.parent_id : null;
@@ -219,6 +213,6 @@ export async function resetShare(db: D1Database, me: AuthUser, pageId: string) {
     db.prepare(`DELETE FROM acl_grants WHERE acl_id = ?1 AND NOT EXISTS (SELECT 1 FROM pages WHERE acl_id = ?1)`).bind(own),
     bumpSeq(db),
   ]);
-  if (results[1]?.meta.changes !== 1) fail(409, SHARE_CONFLICT);
+  if (results[1]?.meta.changes !== 1) fail(409, 'share_conflict');
   return { ok: true };
 }

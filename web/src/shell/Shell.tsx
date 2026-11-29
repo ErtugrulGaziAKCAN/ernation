@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import type { User } from '../api';
-import { tr } from '../i18n/tr';
+import { useT } from '../i18n';
 import { HomeView, NotFoundView } from '../page/StateViews';
 import { PageView } from '../page/PageView';
 import { navigate, pagePath, useRoute } from '../router';
@@ -24,6 +24,7 @@ import { startTreeSync, useTree } from './tree-store';
 const mod = (e: KeyboardEvent) => e.metaKey || e.ctrlKey;
 
 export function Shell({ user }: { user: User }) {
+  const m = useT();
   initTabs(user.id);
   const route = useRoute();
   const { tabs, activeId } = useTabs();
@@ -80,7 +81,7 @@ export function Shell({ user }: { user: User }) {
   }, [page?.id, user.id]);
 
   useEffect(() => {
-    document.title = page ? `${page.icon ? `${page.icon} ` : ''}${page.title || tr.untitled}` : tr.appName;
+    document.title = page ? `${page.icon ? `${page.icon} ` : ''}${page.title || m.untitled}` : m.appName;
   }, [page]);
 
   // ⌘T, ⌘W, ⌘⇧T, ⌘\, ⌘N (Ctrl on Windows and Linux).

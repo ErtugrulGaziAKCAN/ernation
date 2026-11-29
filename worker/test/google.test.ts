@@ -243,7 +243,7 @@ describe('Google sign-in', () => {
 
     const wrong = await get(`/auth/google/callback?code=code-state&state=${other.state}`, s.oauthCookie);
     expect(wrong.status).toBe(400);
-    expect(await wrong.json()).toEqual({ error: expect.any(String) });
+    expect(await wrong.json()).toEqual({ error: expect.any(String), code: 'google_request_invalid' });
     expect(cookie(wrong, 'ern_oauth')).toBe('ern_oauth=; HttpOnly; Secure; SameSite=Lax; Path=/auth/google; Max-Age=0');
     expect(cookie(wrong, 'ern_session')).toBeNull();
 

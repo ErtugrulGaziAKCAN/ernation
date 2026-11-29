@@ -5,13 +5,20 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>ErNation</title>
     <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
-    <!-- Theme before the first paint (same rule as src/theme.ts), so dark mode does not flash white.
+    <!-- Theme and language before the first paint (same rules as src/theme.ts and src/i18n/index.ts),
+         so dark mode does not flash white and <html lang> is right from the start.
          No Content-Security-Policy is set today; adding one needs this script's hash. -->
     <script>
       try {
         var t = localStorage.getItem('ern.theme');
         var d = t === 'dark' || (t !== 'light' && matchMedia('(prefers-color-scheme: dark)').matches);
         document.documentElement.dataset.theme = d ? 'dark' : 'light';
+      } catch (e) {}
+      try {
+        var l = null;
+        try { l = localStorage.getItem('ern.lang'); } catch (e) {}
+        var b = (navigator.languages && navigator.languages[0]) || navigator.language || 'tr';
+        document.documentElement.lang = l === 'tr' || l === 'en' ? l : /^tr/i.test(b) ? 'tr' : 'en';
       } catch (e) {}
     </script>
   </head>

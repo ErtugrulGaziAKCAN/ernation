@@ -1,7 +1,7 @@
 import { deriveClientKey, newSalt } from '@ernation/shared';
 import { useEffect, useState, type FormEvent } from 'react';
 import { api, type User } from '../api';
-import { tr } from '../i18n/tr';
+import { useT } from '../i18n';
 import { AuthCard, nextPaint } from './AuthCard';
 
 // Accept an invite (/join#<token>): name + a new password. The token is read
@@ -16,6 +16,7 @@ function readToken(): string | null {
 }
 
 export function JoinPage({ onJoined }: { onJoined: (u: User) => void }) {
+  const m = useT();
   const [token] = useState(readToken);
   // Out of the address bar (and history) once read.
   useEffect(() => {
@@ -25,14 +26,14 @@ export function JoinPage({ onJoined }: { onJoined: (u: User) => void }) {
   const [password, setPassword] = useState('');
   const [confirm, setConfirm] = useState('');
   const [busy, setBusy] = useState(false);
-  const [message, setMessage] = useState<string | null>(token ? null : tr.join.noToken);
+  const [message, setMessage] = useState<string | null>(token ? null : m.join.noToken);
 
   const submit = async (e: FormEvent) => {
     e.preventDefault();
     if (busy || !token) return;
-    if (!name.trim()) return setMessage(tr.join.nameMissing);
-    if (password.length < MIN_PASSWORD) return setMessage(tr.join.tooShort);
-    if (password !== confirm) return setMessage(tr.join.mismatch);
+    if (!name.trim()) return setMessage(m.join.nameMissing);
+    if (password.length < MIN_PASSWORD) return setMessage(m.join.tooShort);
+    if (password !== confirm) return setMessage(m.join.mismatch);
     setBusy(true);
     setMessage(null);
     try {
@@ -41,20 +42,20 @@ export function JoinPage({ onJoined }: { onJoined: (u: User) => void }) {
       const key = await deriveClientKey(password, salt);
       onJoined(await api.join(token, name.trim(), key, salt));
     } catch (err) {
-      setMessage((err as Error).message || tr.unexpected);
+      setMessage((err as Error).message || m.unexpected);
       setBusy(false);
     }
   };
 
   return (
-    <AuthCard title={tr.join.title} subtitle={tr.join.subtitle}>
+    <AuthCard title={m.join.title} subtitle={m.join.subtitle}>
       <form className="auth-form" onSubmit={submit} noValidate>
         <label className="field">
-          <span className="field-label">{tr.join.name}</span>
+          <span className="field-label">{m.join.name}</span>
           <input
             className="text-input"
             autoComplete="name"
-            placeholder={tr.join.namePlaceholder}
+            placeholder={m.join.namePlaceholder}
             value={name}
             onChange={(e) => setName(e.target.value)}
             disabled={busy || !token}
@@ -62,24 +63,24 @@ export function JoinPage({ onJoined }: { onJoined: (u: User) => void }) {
           />
         </label>
         <label className="field">
-          <span className="field-label">{tr.join.password}</span>
+          <span className="field-label">{m.join.password}</span>
           <input
             className="text-input"
             type="password"
             autoComplete="new-password"
-            placeholder={tr.join.passwordPlaceholder}
+            placeholder={m.join.passwordPlaceholder}
             value={password}
             onChange={(e) => setPassword(e.target.value)}
             disabled={busy || !token}
           />
         </label>
         <label className="field">
-          <span className="field-label">{tr.join.confirm}</span>
+          <span className="field-label">{m.join.confirm}</span>
           <input
             className="text-input"
             type="password"
             autoComplete="new-password"
-            placeholder={tr.join.confirmPlaceholder}
+            placeholder={m.join.confirmPlaceholder}
             value={confirm}
             onChange={(e) => setConfirm(e.target.value)}
             disabled={busy || !token}
@@ -91,7 +92,7 @@ export function JoinPage({ onJoined }: { onJoined: (u: User) => void }) {
           </p>
         )}
         <button type="submit" className="primary-button wide" disabled={busy || !token} aria-busy={busy}>
-          {busy ? tr.join.busy : tr.join.submit}
+          {busy ? m.join.busy : m.join.submit}
         </button>
       </form>
     </AuthCard>

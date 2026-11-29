@@ -1,7 +1,7 @@
 import { Plus, Settings } from 'lucide-react';
 import { useCallback, useEffect, useState } from 'react';
 import { api, type TeamspaceInfo } from '../api';
-import { tr } from '../i18n/tr';
+import { useT } from '../i18n';
 import { TeamspaceIcon } from '../shell/TeamspaceIcon';
 import { refreshTree } from '../shell/tree-store';
 import { Modal } from '../ui/Modal';
@@ -15,6 +15,7 @@ import './teamspaces.css';
 // not in, and the way to each one's settings and to a new teamspace.
 
 export function TeamspaceBrowser({ onClose }: { onClose: () => void }) {
+  const m = useT();
   const [list, setList] = useState<TeamspaceInfo[] | null>(null);
   const [error, setError] = useState<string | null>(null);
 
@@ -33,23 +34,23 @@ export function TeamspaceBrowser({ onClose }: { onClose: () => void }) {
     try {
       await api.joinTeamspace(id);
     } catch (e) {
-      toast((e as Error).message || tr.unexpected);
+      toast((e as Error).message || m.unexpected);
     }
     await Promise.all([load(), refreshTree()]);
   };
 
   return (
-    <Modal label={tr.teamspace.browse} onClose={onClose}>
+    <Modal label={m.teamspace.browse} onClose={onClose}>
       <div className="modal-body">
         <div className="ts-browse-top">
-          <p className="ts-hint">{tr.teamspace.browseHint}</p>
+          <p className="ts-hint">{m.teamspace.browseHint}</p>
           <button type="button" className="secondary-button small" onClick={() => openTeamspaceView({ kind: 'create' })}>
             <Plus size={16} />
-            {tr.teamspace.create}
+            {m.teamspace.create}
           </button>
         </div>
         {error && <p className="form-error">{error}</p>}
-        {list && list.length === 0 && <p className="ts-hint">{tr.teamspace.empty}</p>}
+        {list && list.length === 0 && <p className="ts-hint">{m.teamspace.empty}</p>}
         <div className="ts-browse-list" role="list">
           {list?.map((ts) => {
             const Icon = ACCESS_ICON[ts.access];
@@ -61,30 +62,30 @@ export function TeamspaceBrowser({ onClose }: { onClose: () => void }) {
                 <span className="ts-browse-text">
                   <span className="ts-browse-name">
                     {ts.name}
-                    {ts.is_default === 1 && <span className="ts-badge">{tr.teamspace.defaultBadge}</span>}
-                    {ts.archived_at !== null && <span className="ts-badge">{tr.teamspace.archivedBadge}</span>}
+                    {ts.is_default === 1 && <span className="ts-badge">{m.teamspace.defaultBadge}</span>}
+                    {ts.archived_at !== null && <span className="ts-badge">{m.teamspace.archivedBadge}</span>}
                   </span>
                   <span className="ts-browse-detail">
                     <Icon size={12} />
-                    {tr.teamspace.accessKinds[ts.access]}
+                    {m.teamspace.accessKinds[ts.access]}
                     {ts.description ? ` · ${ts.description}` : ''}
                   </span>
                 </span>
                 {ts.role !== null ? (
-                  <span className="ts-joined">{tr.teamspace.joined}</span>
+                  <span className="ts-joined">{m.teamspace.joined}</span>
                 ) : (
                   ts.access === 'open' &&
                   ts.archived_at === null && (
                     <button type="button" className="primary-button small" onClick={() => void join(ts.id)}>
-                      {tr.teamspace.join}
+                      {m.teamspace.join}
                     </button>
                   )
                 )}
                 <button
                   type="button"
                   className="icon-button"
-                  aria-label={tr.teamspace.settings}
-                  title={tr.teamspace.settings}
+                  aria-label={m.teamspace.settings}
+                  title={m.teamspace.settings}
                   onClick={() => openTeamspaceView({ kind: 'settings', id: ts.id })}
                 >
                   <Settings size={16} />

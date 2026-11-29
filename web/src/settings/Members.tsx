@@ -1,7 +1,7 @@
 import { Check, ChevronDown, FileText, KeyRound, MoreHorizontal, Power, PowerOff, Search, X } from 'lucide-react';
 import { useCallback, useEffect, useId, useMemo, useState, type FormEvent, type KeyboardEvent } from 'react';
 import { api, type ManagedPerson, type PendingInvite, type Role, type User } from '../api';
-import { tr } from '../i18n/tr';
+import { formatDate, useT } from '../i18n';
 import { navigate, pagePath } from '../router';
 import { reloadMe } from '../me';
 import { refreshTree } from '../shell/tree-store';
@@ -22,9 +22,10 @@ import { SettingsHeading } from './SettingsParts';
 // read-only (no disabled accounts, no invites).
 
 type Tab = 'members' | 'guests' | 'invites';
-const date = (ms: number) => new Intl.DateTimeFormat('tr', { dateStyle: 'medium' }).format(ms);
+const date = (ms: number) => formatDate(ms, { dateStyle: 'medium' });
 
 export function Members({ me }: { me: User }) {
+  const m = useT();
   const admin = isPeopleAdmin(me.role);
   const tabs: Tab[] = admin ? ['members', 'guests', 'invites'] : ['members', 'guests'];
   const [tab, setTab] = useState<Tab>('members');
@@ -65,7 +66,7 @@ export function Members({ me }: { me: User }) {
         return;
       }
     } catch (e) {
-      toast((e as Error).message || tr.unexpected);
+      toast((e as Error).message || m.unexpected);
     }
     await Promise.all([load(), refreshTree()]);
   };
@@ -83,10 +84,10 @@ export function Members({ me }: { me: User }) {
 
   return (
     <div className="settings-page" data-testid="settings-people">
-      <SettingsHeading>{tr.settings.people}</SettingsHeading>
-      {!admin && <p className="settings-row-hint">{tr.settings.readOnlyPeople}</p>}
+      <SettingsHeading>{m.settings.people}</SettingsHeading>
+      {!admin && <p className="settings-row-hint">{m.settings.readOnlyPeople}</p>}
       <div className="settings-people-bar">
-        <div className="settings-tabs" role="tablist" aria-label={tr.settings.people} onKeyDown={onTabKey}>
+        <div className="settings-tabs" role="tablist" aria-label={m.settings.people} onKeyDown={onTabKey}>
           {tabs.map((t) => (
             <button
               key={t}
@@ -99,17 +100,17 @@ export function Members({ me }: { me: User }) {
               className={`ts-tab${tab === t ? ' active' : ''}`}
               onClick={() => setTab(t)}
             >
-              {tr.settings.peopleTabs[t]} <span className="settings-count">{counts[t]}</span>
+              {m.settings.peopleTabs[t]} <span className="settings-count">{counts[t]}</span>
             </button>
           ))}
         </div>
         <span className="settings-search">
           <Search size={14} />
-          <input aria-label={tr.settings.searchPeople} placeholder={tr.settings.searchPeople} value={query} onChange={(e) => setQuery(e.target.value)} />
+          <input aria-label={m.settings.searchPeople} placeholder={m.settings.searchPeople} value={query} onChange={(e) => setQuery(e.target.value)} />
         </span>
         {admin && (
           <button type="button" className="primary-button small" onClick={() => setDialog({ kind: 'invite' })}>
-            {tr.settings.addMembers}
+            {m.settings.addMembers}
           </button>
         )}
       </div>
@@ -119,13 +120,13 @@ export function Members({ me }: { me: User }) {
           <PeopleTable
             rows={members}
             me={me}
-            empty={tr.settings.noMembers}
+            empty={m.settings.noMembers}
             change={change}
-            onResetLink={(p, url) => setDialog({ kind: 'link', title: tr.settings.resetLink, text: tr.settings.resetReady(p.name), url })}
+            onResetLink={(p, url) => setDialog({ kind: 'link', title: m.settings.resetLink, text: m.settings.resetReady(p.name), url })}
           />
         )}
         {people && tab === 'guests' && (
-          <PeopleTable rows={guests} me={me} empty={tr.settings.noGuests} change={change} guests onResetLink={(p, url) => setDialog({ kind: 'link', title: tr.settings.resetLink, text: tr.settings.resetReady(p.name), url })} />
+          <PeopleTable rows={guests} me={me} empty={m.settings.noGuests} change={change} guests onResetLink={(p, url) => setDialog({ kind: 'link', title: m.settings.resetLink, text: m.settings.resetReady(p.name), url })} />
         )}
         {admin && tab === 'invites' && <InviteTable rows={invites} meRole={me.role} change={change} />}
       </div>
@@ -139,7 +140,7 @@ export function Members({ me }: { me: User }) {
       {dialog?.kind === 'link' && (
         <Modal label={dialog.title} onClose={() => setDialog(null)} className="narrow">
           <div className="modal-body settings-form">
-            <CopyField label={tr.settings.link} value={dialog.url} copyLabel={tr.settings.copyLink} copied={tr.settings.linkCopied} note={dialog.text} />
+            <CopyField label={m.settings.link} value={dialog.url} copyLabel={m.settings.copyLink} copied={m.settings.linkCopied} note={dialog.text} />
           </div>
         </Modal>
       )}
@@ -150,19 +151,20 @@ export function Members({ me }: { me: User }) {
 type Change = (run: () => Promise<unknown>, done?: string, ownRole?: boolean) => Promise<void>;
 
 function PeopleTable(props: { rows: ManagedPerson[]; me: User; empty: string; change: Change; guests?: boolean; onResetLink: (p: ManagedPerson, url: string) => void }) {
+  const m = useT();
   const { rows, me, empty, change, guests, onResetLink } = props;
   // The owner giving up their own ownership confirms first.
   const [demote, setDemote] = useState<Role | null>(null);
-  const setRole = (p: ManagedPerson, r: Role) => change(() => api.patchUser(p.id, { role: r }), tr.settings.roleChanged(p.name, tr.settings.roles[r]), p.id === me.id);
+  const setRole = (p: ManagedPerson, r: Role) => change(() => api.patchUser(p.id, { role: r }), m.settings.roleChanged(p.name, m.settings.roles[r]), p.id === me.id);
   if (!rows.length) return <p className="settings-empty">{empty}</p>;
   return (
-    <div className="settings-table" role="table" aria-label={guests ? tr.settings.peopleTabs.guests : tr.settings.peopleTabs.members}>
+    <div className="settings-table" role="table" aria-label={guests ? m.settings.peopleTabs.guests : m.settings.peopleTabs.members}>
       <div className={`settings-table-head${guests ? ' guests' : ''}`} role="row">
-        <span role="columnheader">{tr.settings.user}</span>
-        <span role="columnheader">{guests ? tr.settings.access : tr.settings.role}</span>
-        {guests && <span role="columnheader">{tr.settings.role}</span>}
+        <span role="columnheader">{m.settings.user}</span>
+        <span role="columnheader">{guests ? m.settings.access : m.settings.role}</span>
+        {guests && <span role="columnheader">{m.settings.role}</span>}
         <span role="columnheader">
-          <span className="sr-only">{tr.settings.actions}</span>
+          <span className="sr-only">{m.settings.actions}</span>
         </span>
       </div>
       {rows.map((p) => {
@@ -174,8 +176,8 @@ function PeopleTable(props: { rows: ManagedPerson[]; me: User; empty: string; ch
               <Avatar id={p.id} name={p.name} emoji={p.avatar} />
               <span className="settings-list-text">
                 <span className="settings-list-name">
-                  {self ? tr.share.you(p.name) : p.name}
-                  {p.disabled && <span className="ts-badge">{tr.settings.disabledBadge}</span>}
+                  {self ? m.share.you(p.name) : p.name}
+                  {p.disabled && <span className="ts-badge">{m.settings.disabledBadge}</span>}
                 </span>
                 <span className="settings-list-detail">{p.email}</span>
               </span>
@@ -188,18 +190,18 @@ function PeopleTable(props: { rows: ManagedPerson[]; me: User; empty: string; ch
                       key={pg.id}
                       type="button"
                       className="settings-page-chip"
-                      title={tr.levels[pg.level]}
+                      title={m.levels[pg.level]}
                       onClick={() => {
                         closeSettings();
                         navigate(pagePath(pg.id));
                       }}
                     >
                       <span aria-hidden>{pg.icon ?? <FileText size={12} />}</span>
-                      {pg.title || tr.untitled}
+                      {pg.title || m.untitled}
                     </button>
                   ))
                 ) : (
-                  <span className="settings-list-detail">{tr.settings.noPages}</span>
+                  <span className="settings-list-detail">{m.settings.noPages}</span>
                 )}
               </span>
             )}
@@ -212,7 +214,7 @@ function PeopleTable(props: { rows: ManagedPerson[]; me: User; empty: string; ch
                   onChange={(r) => (self && p.role === 'owner' && r !== 'owner' ? setDemote(r) : void setRole(p, r))}
                 />
               ) : (
-                <span className="settings-list-detail">{tr.settings.roles[p.role]}</span>
+                <span className="settings-list-detail">{m.settings.roles[p.role]}</span>
               )}
             </span>
             <span role="cell" className="settings-row-actions">
@@ -222,12 +224,12 @@ function PeopleTable(props: { rows: ManagedPerson[]; me: User; empty: string; ch
         );
       })}
       {demote && (
-        <Modal label={tr.settings.demoteTitle} onClose={() => setDemote(null)} className="narrow">
+        <Modal label={m.settings.demoteTitle} onClose={() => setDemote(null)} className="narrow">
           <div className="modal-body settings-form">
-            <p className="settings-row-hint">{tr.settings.demoteText(tr.settings.roles[demote])}</p>
+            <p className="settings-row-hint">{m.settings.demoteText(m.settings.roles[demote])}</p>
             <div className="settings-form-actions">
               <button type="button" className="secondary-button small" onClick={() => setDemote(null)}>
-                {tr.settings.cancel}
+                {m.settings.cancel}
               </button>
               <button
                 type="button"
@@ -238,7 +240,7 @@ function PeopleTable(props: { rows: ManagedPerson[]; me: User; empty: string; ch
                   void setRole(rows.find((x) => x.id === me.id)!, r);
                 }}
               >
-                {tr.settings.demoteConfirm}
+                {m.settings.demoteConfirm}
               </button>
             </div>
           </div>
@@ -249,22 +251,23 @@ function PeopleTable(props: { rows: ManagedPerson[]; me: User; empty: string; ch
 }
 
 function RolePicker({ name, value, choices, onChange }: { name: string; value: Role; choices: Role[]; onChange: (r: Role) => void }) {
+  const m = useT();
   const [anchor, setAnchor] = useState<HTMLElement | null>(null);
   return (
     <>
       <button
         type="button"
         className="level-button"
-        aria-label={tr.settings.roleOf(name)}
+        aria-label={m.settings.roleOf(name)}
         aria-haspopup="menu"
         aria-expanded={!!anchor}
         onClick={(e) => setAnchor(anchor ? null : e.currentTarget)}
       >
-        <span className="level-button-text">{tr.settings.roles[value]}</span>
+        <span className="level-button-text">{m.settings.roles[value]}</span>
         <ChevronDown size={14} />
       </button>
       {anchor && (
-        <Popover anchor={anchor} onClose={() => setAnchor(null)} role="menu" label={tr.settings.roleOf(name)} placement="bottom-end" className="level-menu">
+        <Popover anchor={anchor} onClose={() => setAnchor(null)} role="menu" label={m.settings.roleOf(name)} placement="bottom-end" className="level-menu">
           {choices.map((r) => (
             <button
               key={r}
@@ -278,8 +281,8 @@ function RolePicker({ name, value, choices, onChange }: { name: string; value: R
               }}
             >
               <span className="level-item-text">
-                <span className="menu-label">{tr.settings.roles[r]}</span>
-                <span className="level-item-hint">{tr.settings.roleHints[r]}</span>
+                <span className="menu-label">{m.settings.roles[r]}</span>
+                <span className="level-item-hint">{m.settings.roleHints[r]}</span>
               </span>
               <span className="level-item-check">{r === value && <Check size={16} />}</span>
             </button>
@@ -291,6 +294,7 @@ function RolePicker({ name, value, choices, onChange }: { name: string; value: R
 }
 
 function PersonMenu({ person, me, change, onResetLink }: { person: ManagedPerson; me: User; change: Change; onResetLink: (p: ManagedPerson, url: string) => void }) {
+  const m = useT();
   const [anchor, setAnchor] = useState<HTMLElement | null>(null);
   const toggle = canToggleDisabled(me.role, me.id, person);
   const reset = me.role === 'owner' && !person.disabled && person.id !== me.id;
@@ -300,7 +304,7 @@ function PersonMenu({ person, me, change, onResetLink }: { person: ManagedPerson
       <button
         type="button"
         className="icon-button"
-        aria-label={tr.settings.actionsOf(person.name)}
+        aria-label={m.settings.actionsOf(person.name)}
         aria-haspopup="menu"
         aria-expanded={!!anchor}
         onClick={(e) => setAnchor(anchor ? null : e.currentTarget)}
@@ -308,11 +312,11 @@ function PersonMenu({ person, me, change, onResetLink }: { person: ManagedPerson
         <MoreHorizontal size={16} />
       </button>
       {anchor && (
-        <Popover anchor={anchor} onClose={() => setAnchor(null)} role="menu" label={tr.settings.actionsOf(person.name)} placement="bottom-end">
+        <Popover anchor={anchor} onClose={() => setAnchor(null)} role="menu" label={m.settings.actionsOf(person.name)} placement="bottom-end">
           {reset && (
             <MenuItem
               icon={<KeyRound size={16} />}
-              label={tr.settings.resetLink}
+              label={m.settings.resetLink}
               onSelect={async () => {
                 setAnchor(null);
                 try {
@@ -326,13 +330,13 @@ function PersonMenu({ person, me, change, onResetLink }: { person: ManagedPerson
           {toggle && (
             <MenuItem
               icon={person.disabled ? <Power size={16} /> : <PowerOff size={16} />}
-              label={person.disabled ? tr.settings.enable : tr.settings.disable}
+              label={person.disabled ? m.settings.enable : m.settings.disable}
               danger={!person.disabled}
               onSelect={() => {
                 setAnchor(null);
                 void change(
                   () => api.patchUser(person.id, { disabled: !person.disabled }),
-                  person.disabled ? tr.settings.enabledDone(person.name) : tr.settings.disabledDone(person.name),
+                  person.disabled ? m.settings.enabledDone(person.name) : m.settings.disabledDone(person.name),
                 );
               }}
             />
@@ -344,9 +348,10 @@ function PersonMenu({ person, me, change, onResetLink }: { person: ManagedPerson
 }
 
 function InviteTable({ rows, meRole, change }: { rows: PendingInvite[]; meRole: Role; change: Change }) {
-  if (!rows.length) return <p className="settings-empty">{tr.settings.noInvites}</p>;
+  const m = useT();
+  if (!rows.length) return <p className="settings-empty">{m.settings.noInvites}</p>;
   return (
-    <div className="settings-list" role="list" aria-label={tr.settings.peopleTabs.invites}>
+    <div className="settings-list" role="list" aria-label={m.settings.peopleTabs.invites}>
       {rows.map((i) => (
         <div key={i.id} className="settings-list-row" role="listitem" data-testid="invite-row" data-email={i.email}>
           <Avatar id={i.email} name={i.email} />
@@ -354,10 +359,10 @@ function InviteTable({ rows, meRole, change }: { rows: PendingInvite[]; meRole: 
             <span className="settings-list-name">{i.email}</span>
             <span className="settings-list-detail">
               {[
-                tr.settings.roles[i.role],
-                i.page_title !== null ? tr.settings.invitePage(i.page_title || tr.untitled) : null,
-                i.created_by ? tr.settings.invitedBy(i.created_by) : null,
-                tr.settings.expires(date(i.expires_at)),
+                m.settings.roles[i.role],
+                i.page_title !== null ? m.settings.invitePage(i.page_title || m.untitled) : null,
+                i.created_by ? m.settings.invitedBy(i.created_by) : null,
+                m.settings.expires(date(i.expires_at)),
               ]
                 .filter(Boolean)
                 .join(' · ')}
@@ -367,11 +372,11 @@ function InviteTable({ rows, meRole, change }: { rows: PendingInvite[]; meRole: 
           {(meRole === 'owner' || i.role === 'member' || i.role === 'guest') && <button
             type="button"
             className="secondary-button small danger"
-            aria-label={tr.settings.revokeInviteOf(i.email)}
-            onClick={() => void change(() => api.revokeInvite(i.id), tr.settings.inviteRevoked)}
+            aria-label={m.settings.revokeInviteOf(i.email)}
+            onClick={() => void change(() => api.revokeInvite(i.id), m.settings.inviteRevoked)}
           >
             <X size={14} />
-            {tr.settings.revoke}
+            {m.settings.revoke}
           </button>}
         </div>
       ))}
@@ -381,6 +386,7 @@ function InviteTable({ rows, meRole, change }: { rows: PendingInvite[]; meRole: 
 
 /** "Üye ekle": email + role → a single-use invite link (7 days) with copy. */
 function InviteDialog({ me, onClose, onCreated }: { me: User; onClose: () => void; onCreated: () => void }) {
+  const m = useT();
   const roles = roleChoices(me.role, 'member');
   const [email, setEmail] = useState('');
   const [role, setRole] = useState<Role>('member');
@@ -405,15 +411,15 @@ function InviteDialog({ me, onClose, onCreated }: { me: User; onClose: () => voi
   };
 
   return (
-    <Modal label={tr.settings.inviteTitle} onClose={onClose} className="narrow">
+    <Modal label={m.settings.inviteTitle} onClose={onClose} className="narrow">
       <form className="modal-body settings-form" onSubmit={submit} noValidate>
         <label className="field">
-          <span className="field-label">{tr.settings.inviteEmail}</span>
+          <span className="field-label">{m.settings.inviteEmail}</span>
           <input
             className="text-input"
             type="email"
             value={email}
-            placeholder={tr.settings.inviteEmailPlaceholder}
+            placeholder={m.settings.inviteEmailPlaceholder}
             onChange={(e) => {
               setEmail(e.target.value);
               setUrl(null);
@@ -422,12 +428,12 @@ function InviteDialog({ me, onClose, onCreated }: { me: User; onClose: () => voi
         </label>
         <div className="field">
           <label className="field-label" htmlFor={roleId}>
-            {tr.settings.inviteRole}
+            {m.settings.inviteRole}
           </label>
           <select id={roleId} className="settings-select wide" value={role} onChange={(e) => setRole(e.target.value as Role)}>
             {roles.map((r) => (
               <option key={r} value={r}>
-                {tr.settings.roles[r]} — {tr.settings.roleHints[r]}
+                {m.settings.roles[r]} — {m.settings.roleHints[r]}
               </option>
             ))}
           </select>
@@ -437,10 +443,10 @@ function InviteDialog({ me, onClose, onCreated }: { me: User; onClose: () => voi
             {message}
           </p>
         )}
-        {url && <CopyField label={tr.settings.link} value={url} copyLabel={tr.settings.copyLink} copied={tr.settings.linkCopied} note={tr.settings.inviteReady} testId="invite-link" />}
+        {url && <CopyField label={m.settings.link} value={url} copyLabel={m.settings.copyLink} copied={m.settings.linkCopied} note={m.settings.inviteReady} testId="invite-link" />}
         <div className="settings-form-actions">
           <button type="submit" className="primary-button small" disabled={!email.trim() || busy}>
-            {tr.settings.createInvite}
+            {m.settings.createInvite}
           </button>
         </div>
       </form>

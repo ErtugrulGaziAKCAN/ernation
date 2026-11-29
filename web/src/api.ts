@@ -1,10 +1,12 @@
-import { tr } from './i18n/tr';
+import { messages, serverError } from './i18n';
 
 // The web app's only door to the Worker: /auth/* and /api/*. Every error the
-// server sends is JSON {"error": "<Turkish>"}; that text is what users see.
+// server sends is JSON {"error": "<Turkish>", "code": "<code>"}; users see the
+// code's text in their language (src/i18n), or the server's text for a code
+// this build does not know.
 
 export type Role = 'owner' | 'membership_admin' | 'member' | 'guest';
-export type Prefs = { theme?: 'light' | 'dark' | 'system'; week_start?: 'monday' | 'sunday'; time_zone?: string };
+export type Prefs = { theme?: 'light' | 'dark' | 'system'; week_start?: 'monday' | 'sunday'; time_zone?: string; lang?: 'tr' | 'en' };
 /** The signed-in user; avatar, prefs and has_password come from GET /auth/me (sign-in answers leave them out). */
 export type User = { id: string; email: string; name: string; role: Role; avatar?: string | null; prefs?: Prefs; has_password?: boolean; has_google?: boolean };
 export type Level = 'none' | 'view' | 'comment' | 'edit_content' | 'edit' | 'full';
@@ -71,6 +73,8 @@ export class ApiError extends Error {
   constructor(
     readonly status: number,
     message: string,
+    /** The server's error code (worker/src/errors.ts); null for network and non-JSON failures. */
+    readonly code: string | null = null,
   ) {
     super(message);
   }
@@ -92,7 +96,7 @@ async function request<T>(method: string, path: string, body?: unknown): Promise
       body: body !== undefined ? JSON.stringify(body) : undefined,
     });
   } catch {
-    throw new ApiError(0, tr.offline);
+    throw new ApiError(0, messages().offline);
   }
   let data: unknown = null;
   try {
@@ -102,8 +106,8 @@ async function request<T>(method: string, path: string, body?: unknown): Promise
   }
   if (!res.ok) {
     if (res.status === 401 && path.startsWith('/api/')) onUnauthorized();
-    const msg = data && typeof data === 'object' && typeof (data as { error?: unknown }).error === 'string' ? (data as { error: string }).error : tr.unexpected;
-    throw new ApiError(res.status, msg);
+    const code = data && typeof data === 'object' && typeof (data as { code?: unknown }).code === 'string' ? (data as { code: string }).code : null;
+    throw new ApiError(res.status, serverError(data) ?? messages().unexpected, code);
   }
   return data as T;
 }

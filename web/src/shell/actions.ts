@@ -1,15 +1,15 @@
 import { api, type After, type ParentRef } from '../api';
-import { tr } from '../i18n/tr';
+import { messages } from '../i18n';
 import { toast } from '../ui/toast';
 import { tabsStore } from './tabs-store';
 import { patchLocalPage, refreshTree, setLocalFavorite } from './tree-store';
 import { expandRow } from './sidebar-prefs';
 
 // Page actions shared by the sidebar, the top bar and the page header. Each
-// one calls the API, shows the server's Turkish error on failure and refetches
+// one calls the API, shows the server's error (in the user's language) on failure and refetches
 // the tree on success.
 
-const fail = (e: unknown) => toast((e as Error).message || tr.unexpected);
+const fail = (e: unknown) => toast((e as Error).message || messages().unexpected);
 
 /** Show a page: in a new tab (⌘-click, middle click) or in the active tab. */
 export function openPage(pageId: string, opts: { newTab?: boolean; title?: string; icon?: string | null } = {}) {
@@ -69,9 +69,10 @@ export async function movePage(id: string, parent: ParentRef, after?: After) {
 }
 
 export async function trashPage(id: string) {
+  const m = messages();
   try {
     await api.trashPage(id);
-    toast(tr.rowMenu.trashed, { label: tr.rowMenu.undo, run: () => void restorePage(id) });
+    toast(m.rowMenu.trashed, { label: m.rowMenu.undo, run: () => void restorePage(id) });
   } catch (e) {
     fail(e);
   }
@@ -83,7 +84,7 @@ export async function restorePage(id: string): Promise<boolean> {
   let ok = false;
   try {
     await api.restorePage(id);
-    toast(tr.trash.restored);
+    toast(messages().trash.restored);
     ok = true;
   } catch (e) {
     fail(e);
@@ -104,10 +105,11 @@ export async function setFavorite(id: string, on: boolean, after?: After) {
 }
 
 export async function copyLink(id: string) {
+  const m = messages();
   try {
     await navigator.clipboard.writeText(`${location.origin}/p/${id}`);
-    toast(tr.rowMenu.linkCopied);
+    toast(m.rowMenu.linkCopied);
   } catch {
-    toast(tr.rowMenu.copyFailed);
+    toast(m.rowMenu.copyFailed);
   }
 }

@@ -1,7 +1,7 @@
 import { ChevronsRight, FileText, Lock, MoreHorizontal, MoveHorizontal, Star } from 'lucide-react';
 import { Fragment, useEffect, useState, type ReactNode } from 'react';
 import type { TreePage } from '../api';
-import { tr } from '../i18n/tr';
+import { useT } from '../i18n';
 import { fullWidthPages, toggleFullWidth } from '../page/page-prefs';
 import { ShareMenu } from '../share/ShareMenu';
 import { MenuItem } from '../ui/Popover';
@@ -14,6 +14,7 @@ import { ancestors, rootOf, type Model } from './tree-model';
 // Paylaş (the share menu), the favorite star and the "⋯" page menu.
 
 export function Topbar(props: { model: Model | null; page: TreePage | null; meId: string; sidebarCollapsed: boolean; onExpandSidebar: () => void; onPeek: () => void }) {
+  const m = useT();
   const { model, page, meId, sidebarCollapsed, onExpandSidebar, onPeek } = props;
   const [menu, setMenu] = useState<HTMLElement | null>(null);
   const [share, setShare] = useState<HTMLElement | null>(null);
@@ -25,11 +26,11 @@ export function Topbar(props: { model: Model | null; page: TreePage | null; meId
   return (
     <header className="topbar" data-testid="topbar">
       {sidebarCollapsed && (
-        <button type="button" className="icon-button" aria-label={tr.sidebar.expand} title={`${tr.sidebar.expand} (⌘\\)`} onClick={onExpandSidebar} onMouseEnter={onPeek}>
+        <button type="button" className="icon-button" aria-label={m.sidebar.expand} title={`${m.sidebar.expand} (⌘\\)`} onClick={onExpandSidebar} onMouseEnter={onPeek}>
           <ChevronsRight size={18} />
         </button>
       )}
-      <nav className="breadcrumb" aria-label={tr.topbar.breadcrumb}>
+      <nav className="breadcrumb" aria-label={m.topbar.breadcrumb}>
         {model && page && <Crumbs model={model} page={page} />}
       </nav>
       {page && (
@@ -41,12 +42,12 @@ export function Topbar(props: { model: Model | null; page: TreePage | null; meId
             aria-expanded={!!share}
             onClick={(e) => setShare(share ? null : e.currentTarget)}
           >
-            {tr.topbar.share}
+            {m.topbar.share}
           </button>
           <button
             type="button"
             className={`icon-button${favorite ? ' starred' : ''}`}
-            aria-label={favorite ? tr.topbar.unfavorite : tr.topbar.favorite}
+            aria-label={favorite ? m.topbar.unfavorite : m.topbar.favorite}
             aria-pressed={favorite}
             onClick={() => void setFavorite(page.id, !favorite)}
           >
@@ -55,7 +56,7 @@ export function Topbar(props: { model: Model | null; page: TreePage | null; meId
           <button
             type="button"
             className="icon-button"
-            aria-label={tr.topbar.more}
+            aria-label={m.topbar.more}
             aria-haspopup="menu"
             aria-expanded={!!menu}
             onClick={(e) => setMenu(menu ? null : e.currentTarget)}
@@ -78,7 +79,7 @@ export function Topbar(props: { model: Model | null; page: TreePage | null; meId
               kind="checkbox"
               icon={<MoveHorizontal size={16} />}
               checked={!!fullWidth[page.id]}
-              label={tr.topbar.fullWidth}
+              label={m.topbar.fullWidth}
               onSelect={() => toggleFullWidth(page.id)}
             />
           }
@@ -89,16 +90,17 @@ export function Topbar(props: { model: Model | null; page: TreePage | null; meId
 }
 
 function Crumbs({ model, page }: { model: Model; page: TreePage }) {
+  const m = useT();
   const root = rootOf(model, page.id);
   const items: { key: string; icon: ReactNode; label: string; id?: string }[] = [];
   if (root.kind === 'teamspace') {
     const ts = model.teamspaces.find((t) => t.id === root.id);
     if (ts) items.push({ key: ts.id, icon: <TeamspaceIcon name={ts.name} icon={ts.icon} size={16} />, label: ts.name });
   } else if (root.kind === 'private') {
-    items.push({ key: 'private', icon: <Lock size={14} />, label: tr.sidebar.private });
+    items.push({ key: 'private', icon: <Lock size={14} />, label: m.sidebar.private });
   }
   for (const p of [...ancestors(model, page.id), page]) {
-    items.push({ key: p.id, id: p.id, icon: p.icon ? <span className="emoji">{p.icon}</span> : <FileText size={14} />, label: p.title || tr.untitled });
+    items.push({ key: p.id, id: p.id, icon: p.icon ? <span className="emoji">{p.icon}</span> : <FileText size={14} />, label: p.title || m.untitled });
   }
   return (
     <>

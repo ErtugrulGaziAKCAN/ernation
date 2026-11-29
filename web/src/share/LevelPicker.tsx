@@ -1,7 +1,7 @@
 import { Check, ChevronDown } from 'lucide-react';
 import { useState } from 'react';
 import type { Level } from '../api';
-import { tr } from '../i18n/tr';
+import { useT } from '../i18n';
 import { Popover } from '../ui/Popover';
 import './share.css';
 
@@ -17,6 +17,7 @@ export function LevelPicker(props: {
   label: string;
   disabled?: boolean;
 }) {
+  const m = useT();
   const { value, choices, onChange, label, disabled } = props;
   const [anchor, setAnchor] = useState<HTMLElement | null>(null);
   return (
@@ -30,11 +31,11 @@ export function LevelPicker(props: {
         disabled={disabled}
         onClick={(e) => setAnchor(anchor ? null : e.currentTarget)}
       >
-        <span className="level-button-text">{tr.levels[value]}</span>
+        <span className="level-button-text">{m.levels[value]}</span>
         {!disabled && <ChevronDown size={14} />}
       </button>
       {anchor && (
-        <Popover anchor={anchor} onClose={() => setAnchor(null)} role="menu" label={tr.share.levelMenu} placement="bottom-end" className="level-menu">
+        <Popover anchor={anchor} onClose={() => setAnchor(null)} role="menu" label={m.share.levelMenu} placement="bottom-end" className="level-menu">
           {choices.map((c) => (
             <button
               key={c.level}
@@ -49,8 +50,8 @@ export function LevelPicker(props: {
               }}
             >
               <span className="level-item-text">
-                <span className="level-item-label">{tr.levels[c.level]}</span>
-                <span className="level-item-hint">{tr.levelHints[c.level]}</span>
+                <span className="level-item-label">{m.levels[c.level]}</span>
+                <span className="level-item-hint">{m.levelHints[c.level]}</span>
               </span>
               <span className="level-item-check">{c.level === value && <Check size={16} />}</span>
             </button>

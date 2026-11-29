@@ -1,7 +1,7 @@
 import { ChevronRight, MoreHorizontal, Plus, Settings } from 'lucide-react';
 import { useState, type DragEvent } from 'react';
 import type { Teamspace } from '../api';
-import { tr } from '../i18n/tr';
+import { useT } from '../i18n';
 import { openTeamspaceView } from '../teamspaces/teamspace-ui';
 import { MenuItem, Popover } from '../ui/Popover';
 import { createPage, movePage } from './actions';
@@ -17,6 +17,7 @@ import { childrenOf, teamspaceKey } from './tree-model';
 // tree; "+" adds a page at its top level; a page dropped on it moves there.
 
 export function TeamspaceTree({ ts, ctx }: { ts: Teamspace; ctx: Omit<TreeContext, 'section' | 'indent'> }) {
+  const m = useT();
   const key = teamspaceKey(ts.id);
   const expanded = !expandedRows.use()[`${key}:closed`];
   const hint = useDropHint(key);
@@ -79,7 +80,7 @@ export function TeamspaceTree({ ts, ctx }: { ts: Teamspace; ctx: Omit<TreeContex
           <button
             type="button"
             className="row-button"
-            aria-label={tr.sidebar.teamspaceMore}
+            aria-label={m.sidebar.teamspaceMore}
             aria-haspopup="menu"
             aria-expanded={!!menu}
             onClick={(e) => {
@@ -93,7 +94,7 @@ export function TeamspaceTree({ ts, ctx }: { ts: Teamspace; ctx: Omit<TreeContex
             <button
               type="button"
               className="row-button"
-              aria-label={tr.sidebar.addPage}
+              aria-label={m.sidebar.addPage}
               onClick={(e) => {
                 e.stopPropagation();
                 void createPage({ kind: 'teamspace', id: ts.id });
@@ -108,7 +109,7 @@ export function TeamspaceTree({ ts, ctx }: { ts: Teamspace; ctx: Omit<TreeContex
         <Popover anchor={menu} onClose={() => setMenu(null)} role="menu" label={ts.name} width={240}>
           <MenuItem
             icon={<Settings size={16} />}
-            label={tr.sidebar.teamspaceSettings}
+            label={m.sidebar.teamspaceSettings}
             onSelect={() => {
               setMenu(null);
               openTeamspaceView({ kind: 'settings', id: ts.id });
@@ -122,7 +123,7 @@ export function TeamspaceTree({ ts, ctx }: { ts: Teamspace; ctx: Omit<TreeContex
             <PageTree ctx={treeCtx} ids={pages.map((p) => p.id)} depth={0} />
           ) : (
             <div className="row-empty" style={{ paddingLeft: 'calc(var(--sidebar-row-padding) + var(--sidebar-indent) + var(--sidebar-icon) + 8px)' }}>
-              {tr.sidebar.noPages}
+              {m.sidebar.noPages}
             </div>
           )}
         </div>
