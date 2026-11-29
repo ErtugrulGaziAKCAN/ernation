@@ -18,7 +18,7 @@ keywords = ["gocspx-"]
 [[rules]]
 id = "ernation-access-token"
 description = "ErNation access key (ern_ + base64url of 32 bytes)"
-regex = '''\bern_[A-Za-z0-9_\-]{43}\b'''
+regex = '''\bern_[A-Za-z0-9_\-]{43}(?:[^A-Za-z0-9_\-]|$)'''
 keywords = ["ern_"]
 
 [[rules]]
