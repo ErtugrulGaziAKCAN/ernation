@@ -20,8 +20,10 @@ auth.use('*', async (c, next) => {
 });
 
 async function body(c: Context<AppEnv>): Promise<Record<string, unknown>> {
+  // Refuse by the declared size before reading, then by the real byte size.
+  if (Number(c.req.header('content-length') ?? 0) > MAX_BODY) fail(413, 'İstek çok büyük.');
   const text = await c.req.text();
-  if (text.length > MAX_BODY) fail(413, 'İstek çok büyük.');
+  if (new TextEncoder().encode(text).byteLength > MAX_BODY) fail(413, 'İstek çok büyük.');
   let v: unknown;
   try {
     v = text ? JSON.parse(text) : {};
@@ -30,6 +32,13 @@ async function body(c: Context<AppEnv>): Promise<Record<string, unknown>> {
   }
   if (!v || typeof v !== 'object' || Array.isArray(v)) fail(400, 'Geçersiz istek.');
   return v as Record<string, unknown>;
+}
+
+/** A display name without control characters, at most 100 code points (emoji stay whole); null if empty. */
+function cleanName(v: unknown): string | null {
+  if (typeof v !== 'string') return null;
+  const n = Array.from(v.replace(/\p{Cc}/gu, '').trim()).slice(0, 100).join('').trim();
+  return n || null;
 }
 
 const emailOf = (v: unknown) => normalizeEmail(v) ?? fail(400, 'Geçerli bir e-posta adresi yazın.');
@@ -88,7 +97,7 @@ auth.post('/join', async (c) => {
   if (!fromBase64url(b.token, 32)) fail(404, 'Davet bağlantısı geçersiz.');
   const key = parseKey(b.key) ?? fail(400, 'Geçersiz şifre anahtarı.');
   const salt = parseSalt(b.salt) ?? fail(400, 'Geçersiz tuz.');
-  const name = typeof b.name === 'string' && b.name.trim() ? b.name.trim().slice(0, 100) : null;
+  const name = cleanName(b.name);
   const { user, sessionToken: token } = await joinInvite(c.env.DB, { token: b.token as string, name, key, salt });
   setSessionCookie(c, token);
   return c.json({ user });

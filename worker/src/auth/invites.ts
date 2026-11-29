@@ -11,22 +11,33 @@ export type InviteInput = { email: string; role: Role; pageId: string | null; le
 
 export const inviteUrl = (origin: string, token: string) => `${origin}/join#${token}`;
 
+/** created_by of the first-owner invite (made with the Worker's BOOTSTRAP_SECRET). */
+export const BOOTSTRAP = 'bootstrap';
+
 /**
  * Store a new invite unless the email already has an account (or, for the
- * bootstrap invite, unless any account exists). Returns the raw token, or null
- * when the condition stopped it. One D1 call; only the token's SHA-256 is stored.
+ * bootstrap invite, unless any account exists). A new bootstrap invite voids
+ * earlier unused ones, so at most one first-owner link is live. Returns the raw
+ * token, or null when the condition stopped it. One D1 call; only the token's
+ * SHA-256 is stored.
  */
 export async function createInvite(db: D1Database, inv: InviteInput, mode: 'invite' | 'bootstrap'): Promise<string | null> {
   const token = randomToken();
+  const now = Date.now();
   const guard = mode === 'bootstrap' ? 'NOT EXISTS (SELECT 1 FROM users)' : 'NOT EXISTS (SELECT 1 FROM users WHERE email = ?2)';
-  const res = await db
+  const insert = db
     .prepare(
       `INSERT INTO invites (token_hash, email, role, page_id, level, created_by, expires_at)
        SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7 WHERE ${guard}`,
     )
-    .bind(await sha256Hex(token), inv.email, inv.role, inv.pageId, inv.level, inv.createdBy, Date.now() + INVITE_MS)
-    .run();
-  return res.meta.changes === 1 ? token : null;
+    .bind(await sha256Hex(token), inv.email, inv.role, inv.pageId, inv.level, inv.createdBy, now + INVITE_MS);
+  if (mode === 'invite') return (await insert.run()).meta.changes === 1 ? token : null;
+  const [, res] = await db.batch([
+    db.prepare('UPDATE invites SET used_at = ?1 WHERE created_by = ?2 AND used_at IS NULL AND NOT EXISTS (SELECT 1 FROM users)')
+      .bind(now, BOOTSTRAP),
+    insert,
+  ]);
+  return res?.meta.changes === 1 ? token : null;
 }
 
 /**
@@ -49,7 +60,7 @@ export async function createReset(db: D1Database, email: string, createdBy: stri
 }
 
 type InviteRow = {
-  email: string; role: Role; expires_at: number; used_at: number | null;
+  email: string; role: Role; expires_at: number; used_at: number | null; created_by: string; has_users: number;
   user_id: string | null; user_name: string | null; user_role: Role | null; user_created_at: number | null; disabled_at: number | null;
 };
 
@@ -68,7 +79,7 @@ export async function joinInvite(
   const now = Date.now();
   const inv = await db
     .prepare(
-      `SELECT i.email, i.role, i.expires_at, i.used_at,
+      `SELECT i.email, i.role, i.expires_at, i.used_at, i.created_by, EXISTS (SELECT 1 FROM users) AS has_users,
               u.id AS user_id, u.name AS user_name, u.role AS user_role, u.created_at AS user_created_at, u.disabled_at
        FROM invites i LEFT JOIN users u ON u.email = i.email WHERE i.token_hash = ?`,
     )
@@ -77,11 +88,16 @@ export async function joinInvite(
   if (!inv) fail(404, 'Davet bağlantısı geçersiz.');
   if (inv.used_at !== null) fail(410, 'Bu davet bağlantısı kullanılmış.');
   if (inv.expires_at <= now) fail(410, 'Bu davetin süresi dolmuş.');
+  // A first-owner link works only while there are no accounts at all.
+  if (inv.created_by === BOOTSTRAP && inv.has_users) fail(410, 'Bu kurulum daveti artık geçerli değil; çalışma alanı kurulmuş.');
 
   const pwHash = await hashKey(input.key);
-  // Every write below runs only while the invite is still unused and unexpired.
-  const valid = (h: number, n: number) =>
-    `EXISTS (SELECT 1 FROM invites WHERE token_hash = ?${h} AND used_at IS NULL AND expires_at > ?${n})`;
+  // Every write below runs only while the invite is still unused and unexpired,
+  // and a bootstrap invite only while no account other than this one exists.
+  const live = (h: number, n: number, u: number) =>
+    `token_hash = ?${h} AND used_at IS NULL AND expires_at > ?${n}
+     AND (created_by <> '${BOOTSTRAP}' OR NOT EXISTS (SELECT 1 FROM users WHERE id <> ?${u}))`;
+  const valid = (h: number, n: number, u: number) => `EXISTS (SELECT 1 FROM invites WHERE ${live(h, n, u)})`;
   const stmts: D1PreparedStatement[] = [];
   let userId: string;
   let role: Role = inv.role;
@@ -95,9 +111,9 @@ export async function joinInvite(
     userId = inv.user_id;
     role = inv.user_role ?? inv.role;
     stmts.push(
-      db.prepare(`UPDATE users SET pw_salt = ?1, pw_hash = ?2, name = COALESCE(?3, name) WHERE id = ?4 AND ${valid(5, 6)}`)
+      db.prepare(`UPDATE users SET pw_salt = ?1, pw_hash = ?2, name = COALESCE(?3, name) WHERE id = ?4 AND ${valid(5, 6, 4)}`)
         .bind(input.salt, pwHash, input.name, userId, hash, now),
-      db.prepare(`DELETE FROM sessions WHERE user_id = ?1 AND ${valid(2, 3)}`).bind(userId, hash, now),
+      db.prepare(`DELETE FROM sessions WHERE user_id = ?1 AND ${valid(2, 3, 1)}`).bind(userId, hash, now),
     );
   } else {
     if (!input.name) fail(400, 'Adınızı yazın.');
@@ -105,7 +121,7 @@ export async function joinInvite(
     stmts.push(
       db.prepare(
         `INSERT INTO users (id, email, name, role, pw_salt, pw_hash, created_at)
-         SELECT ?1, email, ?2, role, ?3, ?4, ?5 FROM invites WHERE token_hash = ?6 AND used_at IS NULL AND expires_at > ?5`,
+         SELECT ?1, email, ?2, role, ?3, ?4, ?5 FROM invites WHERE ${live(6, 5, 1)}`,
       ).bind(userId, input.name, input.salt, pwHash, now, hash),
     );
   }
@@ -113,10 +129,10 @@ export async function joinInvite(
   stmts.push(
     db.prepare(
       `INSERT INTO sessions (token_hash, user_id, created_at, expires_at, last_seen_at, client)
-       SELECT ?1, ?2, ?3, ?4, ?3, 'web' WHERE ${valid(5, 3)}`,
+       SELECT ?1, ?2, ?3, ?4, ?3, 'web' WHERE ${valid(5, 3, 2)}`,
     ).bind(session.hash, userId, now, session.expiresAt, hash),
     clearAttempts(db, inv.email),
-    db.prepare('UPDATE invites SET used_at = ?1 WHERE token_hash = ?2 AND used_at IS NULL AND expires_at > ?1').bind(now, hash),
+    db.prepare(`UPDATE invites SET used_at = ?1 WHERE ${live(2, 1, 3)}`).bind(now, hash, userId),
   );
   let results: D1Result[];
   try {

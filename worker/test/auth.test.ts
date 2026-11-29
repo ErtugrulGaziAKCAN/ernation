@@ -328,6 +328,30 @@ describe('auth', () => {
     expect(await res.json()).toEqual({ error: 'E-posta ya da şifre hatalı.' });
   });
 
+  it('a name loses control characters and keeps an emoji whole at the 100-character limit', async () => {
+    const { url } = (await (await invite(owner, 'long-name@example.test', 'member')).json()) as { url: string };
+    const name = `\u0007${'a'.repeat(98)}\u0000b🧪cd`;
+    const res = await join(url, name, 'p');
+    expect(res.status).toBe(200);
+    const got = ((await res.json()) as { user: { name: string } }).user.name;
+    expect(got).toBe(`${'a'.repeat(98)}b🧪`);
+    expect(Array.from(got)).toHaveLength(100);
+
+    const { url: url2 } = (await (await invite(owner, 'blank-name@example.test', 'member')).json()) as { url: string };
+    expect((await join(url2, '\u0000\u0001 \u001f', 'p')).status).toBe(400);
+  });
+
+  it('bodies over 4096 bytes are refused before and after reading', async () => {
+    const big = JSON.stringify({ email: 'grace@example.test', key: 'x', pad: 'y'.repeat(5000) });
+    expect((await SELF.fetch(`${ORIGIN}/auth/login`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: big })).status).toBe(413);
+    // 2100 two-byte letters: under 4096 characters, over 4096 bytes, sent without Content-Length.
+    const wide = new TextEncoder().encode(JSON.stringify({ email: 'grace@example.test', pad: 'ş'.repeat(2100) }));
+    const stream = new ReadableStream({ start(ctl) { ctl.enqueue(wide); ctl.close(); } });
+    const req = new Request(`${ORIGIN}/auth/login`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: stream });
+    expect(req.headers.get('content-length')).toBeNull();
+    expect((await SELF.fetch(req)).status).toBe(413);
+  });
+
   it('auth posts must be JSON', async () => {
     const res = await SELF.fetch(`${ORIGIN}/auth/login`, {
       method: 'POST',
