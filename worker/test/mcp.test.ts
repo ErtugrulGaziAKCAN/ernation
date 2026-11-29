@@ -213,6 +213,31 @@ describe('tools run as the connecting person', () => {
     expect(await refused(viewerToken, 'fetch', { id })).toBe('page_not_found');
   });
 
+  it('unshare-page by email says nothing about who has an account: the page first, then only its own grants', async () => {
+    // A guest who can see one page (view) and a member with full access on their own private page.
+    const guest = await newUser(owner, 'probe-guest@mcp.test', 'guest');
+    const guestToken = await mintToken(guest);
+    const seen = await insertPage({ title: 'Misafirin gördüğü', createdBy: owner.id, privateOf: owner.id });
+    expect((await send('PUT', `/api/pages/${seen}/share`, owner, { principal: `u:${guest.id}`, level: 'view' })).status).toBe(200);
+    const mine = (await ok(memberToken, 'create-pages', { parent: { type: 'private' }, pages: [{ title: 'Kimseyle paylaşılmadı' }] })).pages[0].id;
+    const known = 'member@mcp.test';
+    const unknown = 'nobody-at-all@mcp.test';
+    const probe = async (token: string, id: string, principal: string) => (await call(token, 'unshare-page', { id, principal })).text;
+    const cases: [string, string][] = [
+      [guestToken, crypto.randomUUID()], // a page that does not exist
+      [guestToken, ownerPrivate], // a page the guest cannot see
+      [guestToken, seen], // a page the guest sees, below full
+      [memberToken, mine], // full access, the email has no grant on it
+    ];
+    for (const [token, id] of cases) {
+      const a = await probe(token, id, known);
+      expect(a, id).toBe(await probe(token, id, unknown));
+      expect(JSON.parse(a).error.code).not.toBe('invalid_email');
+    }
+    expect(JSON.parse(await probe(guestToken, ownerPrivate, known)).error.code).toBe('page_not_found');
+    expect(JSON.parse(await probe(memberToken, mine, known)).error.code).toBe('grant_not_found');
+  });
+
   it('list-teamspaces, get-teamspace (top pages by position) and list-users', async () => {
     const list = await ok(memberToken, 'list-teamspaces');
     expect(list.teamspaces.map((t: { id: string }) => t.id)).toContain(genel);

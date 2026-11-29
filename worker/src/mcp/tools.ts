@@ -102,18 +102,24 @@ function parentRef(ctx: ToolCtx, p: z.infer<typeof PARENT>) {
 }
 const afterRef = (v: string | null | undefined) => (v === undefined || v === null ? v : pageId(v));
 
-/** A share principal from the friendly forms the tools accept. */
-async function principalOf(db: D1Database, raw: string, forRemoval: boolean): Promise<string> {
+/** A share principal from the friendly forms share-page accepts (an email is resolved by putShare). */
+function principalOf(raw: string): string {
   const v = raw.trim();
   if (v === 'everyone' || v === 'w') return 'w';
   if (UUID.test(v.toLowerCase())) return `u:${v.toLowerCase()}`;
-  if (forRemoval && v.includes('@')) {
-    const email = normalizeEmail(v) ?? fail(400, 'invalid_email');
-    const row = await db.prepare('SELECT id FROM users WHERE email = ?').bind(email).first<{ id: string }>();
-    if (!row) fail(404, 'grant_not_found');
-    return `u:${row.id}`;
-  }
   return v;
+}
+
+/**
+ * The principal to remove: an email stays an email and is matched only against
+ * the page's own grants after the page check (deleteShare), so the tool never
+ * tells whether someone has an account. A malformed address is treated like
+ * any other missing grant.
+ */
+function removalOf(raw: string): string | { email: string } {
+  const v = raw.trim();
+  if (!v.includes('@')) return principalOf(v);
+  return { email: normalizeEmail(v) ?? '' };
 }
 
 /**
@@ -398,7 +404,7 @@ const shareTool: ToolDef<z.ZodObject<{ id: typeof PAGE_ID; principal: typeof PRI
   inputSchema: z.object({ id: PAGE_ID, principal: PRINCIPAL, level: LEVEL.describe('The level to give. / Verilecek seviye.') }),
   annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
   async run(ctx, { id, principal, level }) {
-    const r = await putShare(ctx.db, ctx.me, pageId(id), { principal: await principalOf(ctx.db, principal, false), level }, ctx.origin);
+    const r = await putShare(ctx.db, ctx.me, pageId(id), { principal: principalOf(principal), level }, ctx.origin);
     return 'url' in r ? { ok: true } : r;
   },
 };
@@ -411,7 +417,7 @@ const unshareTool: ToolDef<z.ZodObject<{ id: typeof PAGE_ID; principal: typeof P
   inputSchema: z.object({ id: PAGE_ID, principal: PRINCIPAL }),
   annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true },
   async run(ctx, { id, principal }) {
-    return deleteShare(ctx.db, ctx.me, pageId(id), await principalOf(ctx.db, principal, true));
+    return deleteShare(ctx.db, ctx.me, pageId(id), removalOf(principal));
   },
 };
 

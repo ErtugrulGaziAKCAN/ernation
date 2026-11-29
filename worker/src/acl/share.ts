@@ -170,9 +170,29 @@ export async function putShare(db: D1Database, me: AuthUser, pageId: string, bod
 }
 
 /** DELETE …/share/:principal. */
-export async function deleteShare(db: D1Database, me: AuthUser, pageId: string, principal: string) {
-  const shareable = requireShareable((await pageAccess(db, me, pageId)).access);
+/**
+ * Removes one grant. `principal` is a grant's principal, or `{ email }` (the
+ * MCP tool's friendly form): the email is matched only against the page's own
+ * person grants, inside the same batch as the page check and read only after
+ * it, so whether an account exists for it never shows (every miss is
+ * `grant_not_found`, and an invisible page is `page_not_found` first).
+ */
+export async function deleteShare(db: D1Database, me: AuthUser, pageId: string, principal: string | { email: string }) {
+  const byEmail =
+    typeof principal === 'string'
+      ? []
+      : [
+          db.prepare(
+            `SELECT g.principal FROM acl_grants g JOIN users u ON g.principal = 'u:' || u.id
+             WHERE g.acl_id = (SELECT acl_id FROM pages WHERE id = ?1) AND u.email = ?2`,
+          ).bind(pageId, principal.email),
+        ];
+  const { access, extra } = await pageAccess(db, me, pageId, byEmail);
+  const shareable = requireShareable(access);
   const { page } = shareable;
+  if (typeof principal !== 'string') {
+    principal = ((extra[0]?.results[0] as { principal?: string } | undefined)?.principal ?? fail(404, 'grant_not_found')) as string;
+  }
   if (!shareable.grants.some((g: Grant) => g.principal === principal)) fail(404, 'grant_not_found');
   if (page.space_kind === 'private' && principal === `u:${page.space_id}`) fail(400, 'private_owner_fixed');
   await applyChange(db, me, shareable, { principal, level: null });
