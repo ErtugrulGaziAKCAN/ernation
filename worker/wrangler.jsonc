@@ -24,12 +24,12 @@
     {
       "binding": "DB",
       "database_name": "ernation",
-      "database_id": "00000000-0000-0000-0000-000000000000",
+      "database_id": "e1ec1371-b7c6-4c1b-bf27-9a2dfa21f6c0",
       "migrations_dir": "migrations"
     }
   ],
   // OAuth grants, tokens and registered clients of the MCP connector
   // (@cloudflare/workers-oauth-provider). Free plan: 1,000 writes a day; usage in spec §12.
   // Create it once with `npx wrangler kv namespace create OAUTH_KV` and put its id here (docs/KURULUM.md).
-  "kv_namespaces": [{ "binding": "OAUTH_KV", "id": "00000000000000000000000000000000" }]
+  "kv_namespaces": [{ "binding": "OAUTH_KV", "id": "7faed6d8061c4806948c0b780ab6629d" }]
 }
