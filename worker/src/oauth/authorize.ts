@@ -1,4 +1,5 @@
 import { AuthorizationError, authorizationErrorRedirect, CimdFetchError, type ConsentDescription } from '@cloudflare/workers-oauth-provider';
+import { CONSENT_COLORS } from '@ernation/shared';
 import { Hono, type Context } from 'hono';
 import { userFromSessionCookie, type User } from '../auth/session';
 import type { AppEnv } from '../env';
@@ -12,7 +13,8 @@ import type { McpProps } from '../mcp/server';
 // asks "İzin ver / Reddet" in Turkish and English. The form carries only the
 // provider's one-time handle, bound to this browser by a __Host- cookie; a
 // decision posted from another site, or without the session, is refused.
-// Colours are the web app's theme tokens (web/src/theme.css), light and dark.
+// Colours are the web app's theme tokens (web/src/theme.css), light and dark,
+// through shared/src/consent-colors.ts (checked against theme.css in web/test).
 
 export const authorize = new Hono<AppEnv>();
 
@@ -26,17 +28,29 @@ const toLogin = (c: Context<AppEnv>) => {
   return c.redirect(`/login?next=${encodeURIComponent(u.pathname + u.search)}`, 302);
 };
 
+/** `--role:value;` for every consent colour of one theme (shared/src/consent-colors.ts: web/src/theme.css tokens). */
+const vars = (theme: 'light' | 'dark') =>
+  Object.entries(CONSENT_COLORS[theme]).map(([role, value]) => `--${role}:${value};`).join('');
+
 const STYLE = `
-:root{color-scheme:light dark;--bg:#ffffff;--card:#ffffff;--text:#2c2c2b;--muted:#5a5752;--line:#e6e5e3;--accent:#2078cf;--accent-text:#ffffff;--warn-bg:#fbf3db;--warn-text:#5c3b00}
-@media (prefers-color-scheme:dark){:root{--bg:#191919;--card:#252525;--text:#f0efed;--muted:#c4c1bb;--line:#383836;--warn-bg:#3b3020;--warn-text:#f3d9a4}}
+:root{color-scheme:light dark;${vars('light')}}
+@media (prefers-color-scheme:dark){:root{${vars('dark')}}}
 *{box-sizing:border-box}body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;background:var(--bg);color:var(--text);
 font:15px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Helvetica,Arial,sans-serif;padding:16px}
 main{width:100%;max-width:460px;background:var(--card);border:1px solid var(--line);border-radius:10px;padding:28px}
 .brand{font-weight:600;font-size:14px;color:var(--muted);margin:0 0 16px}h1{font-size:20px;line-height:1.3;margin:0 0 4px}
 .en{color:var(--muted);font-size:13px;margin:0}p{margin:12px 0 0}.box{margin-top:16px;padding:12px;border:1px solid var(--line);border-radius:8px}
 .box>p:first-child{margin-top:0}.warn{background:var(--warn-bg);color:var(--warn-text);border-color:transparent}.warn .en{color:inherit}
-.actions{display:flex;gap:8px;margin-top:24px;flex-wrap:wrap}button{font:inherit;font-weight:500;padding:8px 16px;border-radius:6px;cursor:pointer;border:1px solid var(--line);background:transparent;color:var(--text)}
+.actions{display:flex;gap:8px;margin-top:24px;flex-wrap:wrap}button{font:inherit;font-weight:500;padding:8px 16px;border-radius:6px;cursor:pointer;border:1px solid var(--control);background:transparent;color:var(--text)}
 button.primary{background:var(--accent);border-color:var(--accent);color:var(--accent-text)}button:focus-visible{outline:2px solid var(--accent);outline-offset:2px}`;
+
+/** Headers of every page served here: never cached, never framed, never sniffed as another type. */
+const PAGE_HEADERS = {
+  'cache-control': 'no-store',
+  'content-security-policy': "frame-ancestors 'none'",
+  'x-frame-options': 'DENY',
+  'x-content-type-options': 'nosniff',
+} as const;
 
 function page(title: string, body: string) {
   return `<!doctype html><html lang="tr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
@@ -83,7 +97,20 @@ ${both('Bağlantıyı istediğiniz zaman Ayarlar › Bağlantılar’dan kaldır
 }
 
 function errorPage(c: Context<AppEnv>, status: 400 | 403, trText: string, enText: string) {
-  return c.html(page('ErNation', both(trText, enText, 'h1')), status, { 'cache-control': 'no-store', 'content-security-policy': "frame-ancestors 'none'", 'x-frame-options': 'DENY' });
+  return c.html(page('ErNation', both(trText, enText, 'h1')), status, PAGE_HEADERS);
+}
+
+/**
+ * The consent page's answer when the server fails (D1 down, an unexpected
+ * error): an HTML page for the browser, not the API's JSON. The cause is logged
+ * by the caller, never shown.
+ */
+export function unexpectedPage(): Response {
+  const html = page(
+    'ErNation',
+    both('Beklenmeyen bir hata oldu. Biraz sonra bağlanmayı uygulamadan yeniden deneyin.', 'Something went wrong. Try connecting again from the app in a little while.', 'h1'),
+  );
+  return new Response(html, { status: 500, headers: { 'content-type': 'text/html; charset=UTF-8', ...PAGE_HEADERS } });
 }
 
 const expired = (c: Context<AppEnv>) =>
@@ -110,7 +137,7 @@ authorize.get('/authorize', async (c) => {
   if (!user) return toLogin(c);
   const details = await oauth.describeConsent(request);
   const consent = await oauth.beginConsent(request);
-  const headers: Record<string, string> = {};
+  const headers: Record<string, string> = { 'x-content-type-options': 'nosniff' };
   consent.headers.forEach((v, k) => {
     if (k.toLowerCase() !== 'set-cookie') headers[k] = v;
   });

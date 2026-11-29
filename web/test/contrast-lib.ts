@@ -1,4 +1,5 @@
 import { readFileSync } from 'node:fs';
+import { CONSENT_PAIRS, CONSENT_TOKENS } from '@ernation/shared';
 
 // Pair list and colour maths for contrast.test.ts.
 // WCAG 2.1 AA contrast of the real (foreground, background) pairs in the CSS,
@@ -117,4 +118,5 @@ for (const c of ['gray', 'brown', 'orange', 'yellow', 'green', 'blue', 'purple',
   add(`${c} text on its tag background`, `${c}-text`, `${c}-bg`, TEXT);
   add(`${c} avatar initials (ink) on its bg3, 12px`, `${c}-ink`, `${c}-bg3`, TEXT);
 }
-
+// The OAuth consent page the Worker renders (worker/src/oauth/authorize.ts), by its theme tokens.
+for (const [fg, bg, min] of CONSENT_PAIRS) add(`consent page: ${fg} (${CONSENT_TOKENS[fg]}) on ${bg} (${CONSENT_TOKENS[bg]})`, CONSENT_TOKENS[fg], CONSENT_TOKENS[bg], min);

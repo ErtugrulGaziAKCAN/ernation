@@ -1,5 +1,6 @@
 import { readdirSync, readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
+import { CONSENT_COLORS, CONSENT_TOKENS, type ConsentRole } from '@ernation/shared';
 import { DARK, LIGHT, flatten, pairs, ratio } from './contrast-lib';
 
 describe.each([
@@ -42,5 +43,16 @@ describe('every text colour token used in the CSS is measured', () => {
     const measured = new Set(pairs.map((p) => p.fg[0]));
     // Rows whose colour is a bare token colour for a UI fill are in the list under their own names.
     expect([...used].filter((n) => !measured.has(n))).toEqual([]);
+  });
+});
+
+describe('the consent page’s colours (shared/src/consent-colors.ts)', () => {
+  it.each([
+    ['light', LIGHT],
+    ['dark', DARK],
+  ] as const)('are the %s theme tokens’ values', (theme, tokens) => {
+    for (const role of Object.keys(CONSENT_TOKENS) as ConsentRole[]) {
+      expect(CONSENT_COLORS[theme][role], role).toBe(tokens[CONSENT_TOKENS[role]]);
+    }
   });
 });

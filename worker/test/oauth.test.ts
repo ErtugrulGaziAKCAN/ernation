@@ -1,6 +1,7 @@
 import { createExecutionContext, env, SELF, waitOnExecutionContext } from 'cloudflare:test';
 import worker from '../src/index';
 import { beforeAll, describe, expect, it } from 'vitest';
+import { CONSENT_COLORS } from '@ernation/shared';
 import { b64url, bootstrapOwner, createTeamspace, newUser, ORIGIN, send, type Who } from './helpers';
 import { ok, rpc } from './mcp-helpers';
 
@@ -184,6 +185,7 @@ describe('the consent page', () => {
     const page = await consentPage(member, authorizePath(client, (await pkce()).challenge));
     expect(page.res.status).toBe(200);
     expect(page.res.headers.get('content-security-policy')).toContain("frame-ancestors 'none'");
+    expect(page.res.headers.get('x-content-type-options')).toBe('nosniff');
     expect(page.html).not.toContain('<img src=x');
     expect(page.html).toContain('&#60;img src=x onerror=alert(1)&#62; Ajan');
     expect(page.html).toContain('claude.ai');
@@ -193,6 +195,27 @@ describe('the consent page', () => {
     expect(page.html).toContain('Deny');
     expect(page.html).toContain('member@oauth.test');
     expect(page.handle).not.toBe('');
+  });
+
+  it('draws with the web app’s theme tokens, light and dark; Deny’s border is a 3:1 control colour', async () => {
+    const client = await register();
+    const { html } = await consentPage(member, authorizePath(client, (await pkce()).challenge));
+    const style = /<style>([\s\S]*?)<\/style>/.exec(html)![1]!;
+    const [light, dark] = style.split('@media (prefers-color-scheme:dark)');
+    for (const [role, value] of Object.entries(CONSENT_COLORS.light)) expect(light, role).toContain(`--${role}:${value};`);
+    for (const [role, value] of Object.entries(CONSENT_COLORS.dark)) expect(dark, role).toContain(`--${role}:${value};`);
+    // Only the token values: no other colour literal in the page's CSS.
+    const literals = new Set(style.match(/#[0-9a-f]{6}\b/gi));
+    const known = new Set([...Object.values(CONSENT_COLORS.light), ...Object.values(CONSENT_COLORS.dark)]);
+    expect([...literals].filter((c) => !known.has(c))).toEqual([]);
+    expect(style).toMatch(/button\{[^}]*border:1px solid var\(--control\)/);
+  });
+
+  it('the error pages are HTML with nosniff, also when the server fails', async () => {
+    const bad = await consentPage(member, '/authorize?response_type=code');
+    expect(bad.res.status).toBe(400);
+    expect(bad.res.headers.get('content-type')).toContain('text/html');
+    expect(bad.res.headers.get('x-content-type-options')).toBe('nosniff');
   });
 
   it('Deny sends the client back with access_denied and stores no connection', async () => {
