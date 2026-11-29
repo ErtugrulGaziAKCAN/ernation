@@ -93,6 +93,7 @@ export const en: Messages = {
     connector_only: 'This connection only works in the AI connector (/mcp).',
     connection_session_required: 'Log in to manage connected apps.',
     connection_not_found: 'Connected app not found.',
+    search_too_short: 'Type at least 3 letters to search (at least 2 per word with several words).',
 
     // People and preferences
     people_session_required: 'Log in for people and account settings; an access token isn’t enough.',
@@ -116,6 +117,7 @@ export const en: Messages = {
 
     // Teamspaces
     teamspace_not_found: 'Teamspace not found.',
+    teamspace_session_required: 'Log in to manage teamspaces; an access token isn’t enough.',
     teamspace_name_length: 'The teamspace name must be 1 to {max} characters.',
     description_too_long: 'The description can be at most {max} characters.',
     invalid_access: 'Invalid access type.',

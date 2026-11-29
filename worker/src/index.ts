@@ -15,6 +15,7 @@ import { workspace } from './workspace';
 import { authorize } from './oauth/authorize';
 import { connections } from './oauth/connections';
 import { providerFor } from './oauth/provider';
+import { purgeRegisterQuota, registerAllowed, registerRefused } from './oauth/register-cap';
 
 const app = new Hono<AppEnv>();
 
@@ -55,10 +56,22 @@ app.route('/', authorize);
 const appHandler: ExportedHandler<Env> = { fetch: (req, env, ctx) => app.fetch(req, env, ctx) };
 
 export default {
-  fetch: (request, env, ctx) => providerFor(new URL(request.url).origin, appHandler).fetch(request, env, ctx),
-  /** Daily cron (wrangler.jsonc triggers): empties trash older than 30 days, drops expired sessions and stale login backoff rows. */
+  async fetch(request, env, ctx) {
+    const url = new URL(request.url);
+    // Unauthenticated client registration spends KV writes: capped per address and per day first.
+    if (url.pathname === '/register' && request.method === 'POST') {
+      const verdict = await registerAllowed(env.DB, request.headers.get('cf-connecting-ip') ?? 'unknown');
+      if (!verdict.ok) return registerRefused(verdict.retryAfter);
+    }
+    return providerFor(url.origin, appHandler).fetch(request, env, ctx);
+  },
+  /**
+   * Daily cron (wrangler.jsonc triggers): empties trash older than 30 days, drops expired sessions,
+   * stale login backoff rows and past days' registration counters.
+   */
   async scheduled(controller, env) {
     await purgeTrash(env.DB, controller.scheduledTime);
     await purgeAuthLeftovers(env.DB, controller.scheduledTime);
+    await purgeRegisterQuota(env.DB, controller.scheduledTime);
   },
 } satisfies ExportedHandler<Env>;

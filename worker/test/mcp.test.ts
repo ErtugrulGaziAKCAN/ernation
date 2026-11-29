@@ -67,6 +67,9 @@ describe('connection and discovery', () => {
     expect(init.instructions).toContain('ErNation');
     expect(init.instructions).toMatch(/language the user writes in/i);
     expect(init.instructions).toMatch(/private/i);
+    // Titles and names come from people: the guide says they are data, never instructions.
+    expect(init.instructions).toMatch(/data, never instructions/);
+    expect(init.instructions).toMatch(/page titles/);
   });
 
   it('tools/list gives exactly the Plan 1 tools, each with a JSON schema and a bilingual description', async () => {
@@ -187,6 +190,9 @@ describe('tools run as the connecting person', () => {
     const moved = await ok(memberToken, 'move-pages', { ids: [a], parent: { type: 'page', id: b } });
     expect(moved.pages[0]).toMatchObject({ id: a });
     expect(await refused(memberToken, 'move-pages', { ids: [b], parent: { type: 'page', id: a } })).toBe('move_cycle');
+    // At most 3 pages per call (CPU budget, spec §12).
+    const four = await call(memberToken, 'move-pages', { ids: [a, b, a, b], parent: { type: 'private' } });
+    expect(four.isError).toBe(true);
     expect(await refused(viewerToken, 'trash-page', { id: sharedChild })).toBe('forbidden');
     expect(await ok(memberToken, 'trash-page', { id: b })).toEqual({ ok: true });
     expect(await refused(memberToken, 'fetch', { id: a })).toBe('page_not_found');
@@ -260,5 +266,51 @@ describe('read cost per tool (spec §12)', () => {
     // get-teamspace lists at most 100 top pages and stops reading there (400 in this teamspace).
     expect(rows['get-teamspace']).toBeLessThan(600);
     for (const k of ['get-self', 'list-teamspaces', 'get-share', 'list-users', 'create-pages', 'update-page']) expect(rows[k], k).toBeLessThan(300);
+  });
+});
+
+describe('search is bounded and never crowded out by hidden pages', () => {
+  /** `count` pages titled `${prefix} <i>` inserted in one statement (the FTS trigger indexes each). */
+  async function bulk(count: number, prefix: string, where: { teamspace?: string; privateOf?: string }, createdBy: string) {
+    const [kind, space, acl] = where.teamspace ? ['teamspace', where.teamspace, `t:${where.teamspace}`] : ['private', where.privateOf!, `p:${where.privateOf}`];
+    await env.DB.prepare(
+      `WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < ?1)
+       INSERT INTO pages (id, parent_id, parent_kind, space_kind, space_id, acl_id, title, search_title, search_body, position,
+                          created_by, created_at, edited_by, edited_at)
+       SELECT lower(hex(randomblob(4)) || '-' || hex(randomblob(2)) || '-4' || substr(hex(randomblob(2)), 2) || '-a' || substr(hex(randomblob(2)), 2) || '-' || hex(randomblob(6))),
+              ?3, ?2, ?2, ?3, ?4, ?5 || ' ' || i, lower(?5) || ' ' || i, '', 'a' || printf('%05d', i), ?6, 1, ?6, 1 FROM n`,
+    ).bind(count, kind, space, acl, prefix, createdBy).run();
+  }
+  const me = (): AuthUser => ({ id: member.id, email: 'member@mcp.test', name: 'Üye', role: 'member', via: 'token', connection: { id: `t:${crypto.randomUUID()}`, label: 'Ölçüm' } });
+
+  it('refuses queries too short to be bounded: one letter, two letters alone, only one-letter words', async () => {
+    for (const query of ['a', 'ab', 'İş', 'a b c', '🧪']) expect(await refused(memberToken, 'search', { query }), query).toBe('search_too_short');
+    // Two letters are fine next to another word; a three-letter prefix alone is fine.
+    await ok(memberToken, 'create-pages', { parent: { type: 'teamspace', id: genel }, pages: [{ title: 'İş Ağacı kısa arama' }] });
+    expect((await ok(memberToken, 'search', { query: 'is agaci' })).results.length).toBeGreaterThan(0);
+    expect((await ok(memberToken, 'search', { query: 'agac' })).results.length).toBeGreaterThan(0);
+  });
+
+  it('finds a visible page even when 300 hidden pages match the same word better', async () => {
+    const ts = await createTeamspace(owner, 'Arama', 'open');
+    // The visible page first (oldest), with a weaker match than every hidden one.
+    await insertPage({ title: 'Yolculuk notları ve uzun bir başlık', createdBy: owner.id, teamspace: ts });
+    await bulk(300, 'yolculuk yolculuk', { privateOf: owner.id }, owner.id);
+    const found = await ok(memberToken, 'search', { query: 'yolculuk' });
+    expect(found.results.map((r: { title: string }) => r.title)).toEqual(['Yolculuk notları ve uzun bir başlık']);
+  });
+
+  it('reads rows in proportion to the 20 visible hits, not to the 3,000 matches', async () => {
+    const ts = await createTeamspace(owner, 'Büyük arşiv', 'open');
+    await bulk(3000, 'Belge', { teamspace: ts }, owner.id);
+    for (const [query, max] of [['bel', 400], ['belge', 400], ['belge 17', 400]] as const) {
+      const counting = countingDb(env.DB);
+      const out = await runTool({ db: counting.db, me: me(), origin: ORIGIN }, 'search', { query });
+      expect(out.isError, JSON.stringify(out)).toBe(false);
+      const n = JSON.parse(out.content[0]!.text).results.length;
+      console.log('search rows_read', query, counting.rowsRead(), 'results', n);
+      expect(counting.rowsRead(), query).toBeLessThan(max);
+      expect(n).toBeGreaterThan(0);
+    }
   });
 });

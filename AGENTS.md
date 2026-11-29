@@ -41,7 +41,7 @@ Work test-first: write the failing test, run it and see it fail for the right re
 - **Public repository.** No secret, password, token, API key, personal data or real email in code, tests, fixtures, docs or commits. Test values are obviously fake (`*.test` domains, `test-bootstrap`). A gitleaks scan runs on every push. Secrets live in Worker secrets and `.dev.vars` (git-ignored).
 - **Cost 0.** Cloudflare free plan only; never anything that needs a card (no R2, no Cloudflare Access, no paid add-ons).
 - **CPU: 10 ms per request.** Batch every D1 call of a request with `db.batch` (each D1 round trip costs about 1 ms CPU). Do not parse or re-encode big JSON in the Worker: let D1 build JSON (`json_object`, `json_group_array`) and join strings.
-- **D1 quota** (5 M rows read, 100 k rows written a day): reads must grow with what the caller sees, not with the workspace. Measure new queries with `countingDb` (`worker/test/helpers.ts`) and keep the numbers in spec §12. KV (`OAUTH_KV`) allows 1,000 writes a day: never write KV on a hot path.
+- **D1 quota** (5 M rows read, 100 k rows written a day): reads must grow with what the caller sees, not with the workspace. Measure new queries with `countingDb` (`worker/test/helpers.ts`) and keep the numbers in spec §12. KV (`OAUTH_KV`) allows 1,000 writes a day: never write KV on a hot path (unauthenticated `/register` is capped per address and per day for this reason). For MCP tools, measure Worker CPU with `node worker/bench/mcp-cpu.mjs` (workerd does not report CPU locally).
 - **Dependencies:** exact versions only (no `^`/`~`), and each version at least 14 days old when you add it. Check `npm view <pkg> time`.
 - **Ids** are lowercase UUID v4. Sessions, tokens and passwords follow `.superpowers/sdd/2026-11-29-ernation-01-foundation/global-constraints.md`.
 
@@ -50,7 +50,7 @@ Work test-first: write the failing test, run it and see it fail for the right re
 - A private page and everything under it is visible only to its owner unless the owner shares it with specific people; the workspace owner is no exception.
 - An invisible page is `404 page_not_found` everywhere (tree, change log, search, tabs, errors, MCP tools), never `403`. Never put a hidden page's id or title in a response, an error or a log line a user can read; mask parent and space ids the caller may not know (see `pages/tree.ts`).
 - Reuse the permission engine (`acl/acl.ts`: `pageAccess`, `checkLevel`, `requireLevel`, `myAclsSql`, `rankOnPageSql`, `hasFullSql`); never write a second visibility rule. Every write is guarded in SQL by the same rule the read used.
-- Agents (an `ern_` access token or an OAuth connection: `isAgent(me)`) cannot mint or revoke credentials, invite, reset passwords, change roles or workspace settings (R11/R12). Every write through an agent lands in the change log with `changes.via` naming the connection.
+- Agents (an `ern_` access token or an OAuth connection: `isAgent(me)`) cannot mint or revoke credentials, invite, reset passwords, change roles or workspace settings, or create/change/archive teamspaces or their members (R11/R12). A new route that manages people, credentials or settings starts with an `isAgent` check and a test. Every write lands in the change log through `insertChangesSql(select, me)` / `changeRows(db, me, …)`; the writer is a required argument, so an agent's rows always carry `changes.via`.
 
 ## UI rules
 

@@ -1,4 +1,4 @@
-import { AuthorizationError, CimdFetchError, type ConsentDescription } from '@cloudflare/workers-oauth-provider';
+import { AuthorizationError, authorizationErrorRedirect, CimdFetchError, type ConsentDescription } from '@cloudflare/workers-oauth-provider';
 import { Hono, type Context } from 'hono';
 import { userFromSessionCookie, type User } from '../auth/session';
 import type { AppEnv } from '../env';
@@ -69,6 +69,10 @@ ${origin}
       'Sizin izinlerinizle sayfaları arayabilir, açabilir, oluşturabilir, değiştirebilir, taşıyabilir, paylaşabilir ve çöp kutusuna taşıyabilir. Erişim anahtarı oluşturamaz, kimseyi davet edemez, rol ya da şifre değiştiremez.',
       'With your permissions it can search, open, create, change, move, share and trash pages. It cannot create access tokens, invite anyone, or change roles or passwords.',
     )}</div>
+${both(
+      'ErNation izin kapsamı (scope) kullanmaz; uygulamanın istediği kapsamlar yok sayılır, bağlantı her zaman sizin sayfa izinlerinizle çalışır.',
+      'ErNation uses no scopes: whatever scopes the app asks for are ignored, and the connection always works with your own page permissions.',
+    )}
 ${both(`Erişim şu adrese gönderilecek: ${host}`, `Access will be sent to ${host}`)}
 ${loopback}
 ${both('Bağlantıyı istediğiniz zaman Ayarlar › Bağlantılar’dan kaldırabilirsiniz.', 'You can remove it any time in Settings › Connections.')}
@@ -97,6 +101,10 @@ authorize.get('/authorize', async (c) => {
       return errorPage(c, 400, 'Bu yetkilendirme isteği geçersiz.', 'This authorization request is not valid.');
     }
     throw e;
+  }
+  // PKCE with S256 for every client, confidential ones too (the library requires it only for public clients).
+  if (!request.codeChallenge || request.codeChallengeMethod !== 'S256') {
+    return c.redirect(authorizationErrorRedirect(request, 'invalid_request', 'PKCE with code_challenge_method=S256 is required'), 302);
   }
   const user = await userFromSessionCookie(c);
   if (!user) return toLogin(c);
@@ -130,7 +138,8 @@ authorize.post('/authorize', async (c) => {
       const denied = await oauth.denyConsent(c.req.raw, handle);
       return new Response(null, { status: 302, headers: denied.headers });
     }
-    const approved = await oauth.approveConsent(c.req.raw, handle);
+    // ErNation has no scopes: a connection always works with the person's own page permissions.
+    const approved = await oauth.approveConsent(c.req.raw, handle, { scope: [] });
     const client = await oauth.lookupClient(approved.request.clientId);
     const clientName = clientNameOf(client?.clientName, 'MCP');
     const props: McpProps = { kind: 'oauth', userId: user.id };

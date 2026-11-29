@@ -1,6 +1,6 @@
 # ErNation'ı AI ile kullanma
 
-ErNation, AI uygulamalarına Notion bağlayıcısı gibi bir **bağlayıcı (eklenti)** olarak bağlanır. Bağladıktan sonra AI'a "ErNation'da Pazarlama teamspace'ine 'Kampanya planı' sayfası oluştur", "Toplantı notları sayfasını Ayşe ile paylaş", "Eski taslağı çöpe at" gibi isteklerde bulunabilirsiniz; AI işi **sizin izinlerinizle** yapar. Göremediğiniz sayfayı AI da göremez; yaptığı her değişiklik değişiklik günlüğünde sizin adınız ve bağlantının adıyla ("Claude — OAuth" ya da anahtar adı) kaydedilir.
+ErNation, AI uygulamalarına Notion bağlayıcısı gibi bir **bağlayıcı (eklenti)** olarak bağlanır. Bağladıktan sonra AI'a "ErNation'da Pazarlama teamspace'ine 'Kampanya planı' sayfası oluştur", "Toplantı notları sayfasını Ayşe ile paylaş", "Eski taslağı çöpe at" gibi isteklerde bulunabilirsiniz; AI işi **sizin izinlerinizle** yapar. Göremediğiniz sayfayı AI da göremez; yaptığı her değişiklik değişiklik günlüğüne sizin adınız ve bağlantının adıyla ("Claude — OAuth" ya da anahtar adı) kaydedilir (gösterimi sürüm geçmişiyle gelecek).
 
 Bağlayıcı adresi (hepsinde aynı):
 
@@ -17,7 +17,7 @@ https://ernation.chairman-atlas.workers.dev/mcp
 
 Bağlantıyı kesmek: **Ayarlar › Bağlantılar**. OAuth ile bağlanan uygulamalar "Bağlı uygulamalar" listesinde, anahtarlar "Erişim anahtarları" listesindedir; "Kaldır" / "İptal et" anında geçerlidir. Hesabı devre dışı bırakılan kişinin bütün bağlantıları da hemen durur.
 
-Bağlayıcı **yapamadıkları**: erişim anahtarı oluşturmak ya da iptal etmek, çalışma alanına kişi davet etmek (hesabı olmayan bir e-postayla paylaşmak dahil), rol, şifre ya da çalışma alanı ayarlarını değiştirmek. Bunlar uygulamadan, oturum açarak yapılır.
+Bağlayıcı **yapamadıkları**: erişim anahtarı oluşturmak ya da iptal etmek, çalışma alanına kişi davet etmek (hesabı olmayan bir e-postayla paylaşmak dahil), rol, şifre, çalışma alanı ayarlarını değiştirmek, teamspace oluşturmak, ayarlarını ya da üyelerini değiştirmek, arşivlemek. Bunlar uygulamadan, oturum açarak yapılır.
 
 > Anahtar bir şifre gibidir: sohbete, repoya, ekran görüntüsüne ya da paylaşılan bir dosyaya yazmayın. Aşağıdaki örnekler anahtarı bir ortam değişkeninden (`ERNATION_TOKEN`) okur; değişkeni kendi terminalinizde tanımlayın.
 
@@ -36,10 +36,9 @@ Takım planında (Team/Enterprise) bağlayıcıyı önce bir yöneticinin kurulu
 ### a) Eklenti ile (önerilen: bağlayıcı + nasıl çalışılacağını anlatan beceri)
 
 ```text
-/plugin install ernation --marketplace ErtugrulGaziAKCAN/ernation
+/plugin marketplace add ErtugrulGaziAKCAN/ernation
+/plugin install ernation@ernation
 ```
-
-(Claude Code 2.1.275'ten eski sürümlerde iki adım: `/plugin marketplace add ErtugrulGaziAKCAN/ernation`, sonra `/plugin install ernation@ernation`.)
 
 Sonra `/mcp` yazın, listeden **ernation**'ı seçip **Authenticate** deyin: tarayıcıda ErNation'ın izin sayfası açılır, **İzin ver**'e basın. Eklenti `skills/ernation` becerisini de getirir (önce ara ve aç, sonra değiştir; silmeden ve yeni kişiyle paylaşmadan önce sor).
 
@@ -78,9 +77,11 @@ Anahtar yerine OAuth isterseniz `bearer_token_env_var` satırını yazmayın ve 
 codex mcp login ernation
 ```
 
+(Tarayıcısız terminalde `codex mcp login ernation --no-browser`. Güncel Codex'te ek ayar gerekmez; eski sürümlerde uzak MCP sunucusunda OAuth için `config.toml`'a `experimental_use_rmcp_client = true` (ya da `[features]` altında `rmcp_client = true`) eklemek gerekebilir.)
+
 ## 4. Cursor
 
-**Settings › MCP › Add new MCP server** ya da `~/.cursor/mcp.json` (yalnız sizin için; proje içindeki `.cursor/mcp.json`'a anahtar koymayın):
+Kenar çubuğundaki **Customize** sayfasından (eski sürümlerde **Settings › Tools & MCP**) ya da `~/.cursor/mcp.json` dosyasıyla (bütün projeleriniz için, yalnız sizde; proje içindeki `.cursor/mcp.json`'a anahtar koymayın):
 
 ```json
 {
@@ -99,11 +100,11 @@ codex mcp login ernation
 
 | Araç | Ne yapar |
 |---|---|
-| `search` | Görebildiğiniz sayfalarda başlığa göre arar (Türkçe harfler katlanır: "is agaci" → "İş Ağacı"); en çok 20 sonuç |
+| `search` | Görebildiğiniz sayfalarda başlığa göre arar (Türkçe harfler katlanır: "is agaci" → "İş Ağacı"); en az 3 harf (birden çok kelimede kelime başına 2); en çok 20 sonuç, en yeniler önce |
 | `fetch` | Bir sayfayı açar: başlık, simge, seviyeniz, yeri, görebildiğiniz üst sayfalar, sıralı alt sayfalar (sayfa metni sonraki planlarda) |
 | `create-pages` | Teamspace'e, özel bölümünüze ya da bir sayfanın altına en çok 20 sayfa ekler |
 | `update-page` | Başlık, simge, kilit |
-| `move-pages` | En çok 5 sayfayı alt sayfalarıyla taşır |
+| `move-pages` | En çok 3 sayfayı alt sayfalarıyla taşır |
 | `trash-page` / `restore-page` | Çöp kutusuna taşır (30 gün) / geri getirir |
 | `list-teamspaces` / `get-teamspace` | Teamspace'ler; bir teamspace'in üyeleri, seviyeleri ve üst düzey sayfaları |
 | `get-share` / `share-page` / `unshare-page` | Kimin erişimi var; paylaş; erişimi kaldır |

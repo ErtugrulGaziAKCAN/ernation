@@ -1,5 +1,5 @@
 import { createMcpHandler } from 'agents/mcp/server';
-import { McpServer, type McpRequestContext } from '@modelcontextprotocol/server';
+import { McpServer, preloadSchemas, type McpRequestContext } from '@modelcontextprotocol/server';
 import pkg from '../../package.json';
 import { ACCESS_TOKEN, userFromTokenHash, type AuthUser } from '../auth/session';
 import { sha256Hex } from '../auth/crypto';
@@ -23,8 +23,46 @@ import { runValidated, TOOLS, type ToolCtx } from './tools';
 /** What the provider hands the MCP handler in ctx.props. */
 export type McpProps = { kind: 'oauth'; userId: string } | { kind: 'token'; hash: string };
 
-/** The caller of each request in flight, keyed by the Request the factory is handed back. */
+/**
+ * The caller of each request in flight, keyed by the Request object. This
+ * relies on `agents` 0.33.0 (createStatelessMcpHandler) and
+ * @modelcontextprotocol/server 2.4.0 passing the very Request we hand the
+ * handler to the factory as `requestInfo`, on both the legacy and the modern
+ * lane (checked in their dist code). If a future version clones the request,
+ * buildServer throws (every MCP test fails) rather than serving anyone
+ * without a caller; re-check this on every upgrade of those two packages.
+ */
 const callers = new WeakMap<Request, ToolCtx>();
+
+type StdSchema = { '~standard': { version: 1; vendor: string; validate: (v: unknown, o?: unknown) => unknown; jsonSchema: { input: (o: unknown) => unknown; output: (o: unknown) => unknown } } };
+
+/**
+ * The tool's zod schema with its JSON Schema computed once per isolate (on the
+ * first tools/list) instead of on every request: the SDK reads
+ * `~standard.jsonSchema` for tools/list and `~standard.validate` for
+ * tools/call, and both are kept from zod.
+ */
+function cachedSchema(schema: unknown) {
+  const std = (schema as StdSchema)['~standard'];
+  let input: unknown;
+  let output: unknown;
+  return {
+    '~standard': {
+      version: std.version,
+      vendor: std.vendor,
+      validate: (v: unknown, o?: unknown) => std.validate(v, o),
+      jsonSchema: { input: (o: unknown) => (input ??= std.jsonSchema.input(o)), output: (o: unknown) => (output ??= std.jsonSchema.output(o)) },
+    },
+  };
+}
+const WIRE_SCHEMAS = new Map(TOOLS.map((t) => [t.name, cachedSchema(t.inputSchema)]));
+
+// Warm-up at isolate start (counted against the startup limit, not a request's
+// 10 ms): the SDK builds its protocol schemas lazily and our tools' JSON
+// Schemas are computed on first use; without this the first MCP request of an
+// isolate measured ~20 ms of CPU (worker/bench/mcp-cpu.mjs).
+preloadSchemas();
+for (const s of WIRE_SCHEMAS.values()) s['~standard'].jsonSchema.input({ target: 'draft-2020-12' });
 
 /** A fresh server for one request, its tools bound to that request's caller. */
 function buildServer({ requestInfo }: McpRequestContext): McpServer {
@@ -34,7 +72,7 @@ function buildServer({ requestInfo }: McpRequestContext): McpServer {
   for (const tool of TOOLS) {
     server.registerTool(
       tool.name,
-      { title: tool.title, description: tool.description, inputSchema: tool.inputSchema, annotations: { title: tool.title, ...tool.annotations } },
+      { title: tool.title, description: tool.description, inputSchema: WIRE_SCHEMAS.get(tool.name) as typeof tool.inputSchema, annotations: { title: tool.title, ...tool.annotations } },
       (args: unknown) => runValidated(tool, ctx, args),
     );
   }

@@ -3,7 +3,7 @@ import { HTTPException } from 'hono/http-exception';
 import { z } from 'zod';
 import { myAclsSql, pageAccess, rankOnPageSql, UUID } from '../acl/acl';
 import { deleteShare, putShare, shareState } from '../acl/share';
-import { getTeamspace, listTeamspaces } from '../acl/teamspaces';
+import { listTeamspaces, teamspaceView } from '../acl/teamspaces';
 import { errorBody, fail, normalizeEmail } from '../auth/http';
 import type { AuthUser } from '../auth/session';
 import { createPages, MAX_CREATE, movePage, patchPage, restorePage, trashPage } from '../pages/write';
@@ -35,9 +35,13 @@ type ToolDef<S extends z.ZodObject> = {
   run: (ctx: ToolCtx, args: z.infer<S>) => Promise<unknown>;
 };
 
-const MAX_MOVE = 5;
+/**
+ * Pages per move-pages call. Each move is two D1 round trips (about 1 ms of
+ * Worker CPU each) on top of the identity check: 3 moves measured 7 round
+ * trips, ~7.5 ms, inside the free plan's 10 ms; 5 would be ~11.5 ms.
+ */
+const MAX_MOVE = 3;
 const MAX_SEARCH = 20;
-const SEARCH_CANDIDATES = 200;
 const MAX_CHILDREN = 100;
 const MAX_TOP_PAGES = 100;
 
@@ -112,10 +116,15 @@ async function principalOf(db: D1Database, raw: string, forRemoval: boolean): Pr
   return v;
 }
 
-/** Search terms for FTS5: folded like the stored copies, each a quoted prefix on the title column. */
-function ftsQuery(q: string): string | null {
-  const terms = normalizeForSearch(q).split(/[^\p{L}\p{N}]+/u).filter(Boolean).slice(0, 8);
-  if (!terms.length) return null;
+/**
+ * Search terms for FTS5: folded like the stored copies, each a quoted prefix
+ * on the title column. Words under 2 letters are dropped and a lone word needs
+ * 3, so no query expands to a prefix that matches most of the workspace
+ * (`search_too_short` otherwise).
+ */
+function ftsQuery(q: string): string {
+  const terms = normalizeForSearch(q).split(/[^\p{L}\p{N}]+/u).filter((t) => Array.from(t).length >= 2).slice(0, 8);
+  if (!terms.length || (terms.length === 1 && Array.from(terms[0]!).length < 3)) fail(400, 'search_too_short');
   return terms.map((t) => `search_title : "${t.replace(/"/g, '""')}"*`).join(' AND ');
 }
 
@@ -123,7 +132,7 @@ const search: ToolDef<z.ZodObject<{ query: z.ZodString; limit: z.ZodOptional<z.Z
   name: 'search',
   title: 'Search pages',
   description:
-    'Find pages by title among the pages you can see (Turkish letters fold: "is agaci" finds "İş Ağacı"). Returns up to 20 matches with id, title, level and link. Search before you create, so you do not make a duplicate. / Türkçe: Görebildiğiniz sayfalarda başlığa göre arar (Türkçe harfler katlanır); en çok 20 sonuç.',
+    'Find pages by title among the pages you can see (Turkish letters fold: "is agaci" finds "İş Ağacı"); each word matches the start of a title word. At least 3 letters, or 2 per word with several words. Returns up to 20 matches, newest first, with id, title, level and link. Search before you create, so you do not make a duplicate. / Türkçe: Görebildiğiniz sayfalarda başlığa göre arar (Türkçe harfler katlanır); en az 3 harf; en çok 20 sonuç, en yeniler önce.',
   inputSchema: z.object({
     query: z.string().min(1).max(200).describe('Words of the title. / Başlıktan kelimeler.'),
     limit: z.number().int().min(1).max(MAX_SEARCH).optional().describe('At most this many results (default 20). / En çok sonuç (varsayılan 20).'),
@@ -131,17 +140,21 @@ const search: ToolDef<z.ZodObject<{ query: z.ZodString; limit: z.ZodOptional<z.Z
   annotations: { readOnlyHint: true },
   async run({ db, me, origin }, { query, limit }) {
     const match = ftsQuery(query);
-    if (!match) return { results: [] };
-    // Read cost: at most SEARCH_CANDIDATES FTS hits are joined with the caller's ACLs
-    // (myAclsSql, rows in proportion to what they can see); never a scan of every page.
+    // Visibility is checked inside the FTS scan (newest first), so the scan stops
+    // after `limit` pages the caller can see: hidden matches never crowd a
+    // visible one out, and rows read grow with the hits returned plus the
+    // hidden matches skipped on the way, never with the whole workspace.
+    // CROSS JOIN keeps the FTS scan the outer loop: with a plain JOIN SQLite may
+    // walk every live page and run MATCH per row (measured: 234 ms vs 0.1 ms
+    // for 3,000 matches, worker/bench/mcp-cpu.mjs).
     const r = await db.prepare(
-      `WITH my_acl AS MATERIALIZED (${myAclsSql('?1')}),
-         hits AS MATERIALIZED (SELECT rowid AS rid, rank AS score FROM pages_fts WHERE pages_fts MATCH ?2 ORDER BY rank LIMIT ${SEARCH_CANDIDATES})
+      `WITH my_acl AS MATERIALIZED (${myAclsSql('?1')})
        SELECT p.id, p.title, p.icon, p.kind,
-              (CASE m.r WHEN 5 THEN 'full' WHEN 4 THEN 'edit' WHEN 3 THEN 'edit_content' WHEN 2 THEN 'comment' ELSE 'view' END) AS level
-       FROM hits h JOIN pages p ON p.rid = h.rid JOIN my_acl m ON m.acl_id = p.acl_id
-       WHERE p.trashed_at IS NULL AND m.r > 0
-       ORDER BY h.score, p.rid LIMIT ?3`,
+              (CASE (SELECT m.r FROM my_acl m WHERE m.acl_id = p.acl_id)
+                 WHEN 5 THEN 'full' WHEN 4 THEN 'edit' WHEN 3 THEN 'edit_content' WHEN 2 THEN 'comment' ELSE 'view' END) AS level
+       FROM pages_fts f CROSS JOIN pages p ON p.rid = f.rowid
+       WHERE pages_fts MATCH ?2 AND p.trashed_at IS NULL AND p.acl_id IN (SELECT acl_id FROM my_acl)
+       ORDER BY f.rowid DESC LIMIT ?3`,
     ).bind(me.id, match, limit ?? MAX_SEARCH).all<PageJson>();
     return { results: r.results.map((p) => pageOut(origin, p)) };
   },
@@ -277,7 +290,7 @@ const moveTool: ToolDef<z.ZodObject<{ ids: z.ZodArray<typeof PAGE_ID>; parent: t
   name: 'move-pages',
   title: 'Move pages',
   description:
-    'Move up to 5 pages (with everything under them) to a teamspace, your private section or under another page, in the order given. Needs full access on each page and edit on the target; a page never goes under its own child. Moving into your private section removes other people’s access to it: ask first. / Türkçe: En çok 5 sayfayı alt sayfalarıyla taşır; özel bölüme taşımak başkalarının erişimini kaldırır.',
+    'Move up to 3 pages (with everything under them) to a teamspace, your private section or under another page, in the order given. Needs full access on each page and edit on the target; a page never goes under its own child. Moving into your private section removes other people’s access to it: ask first. / Türkçe: En çok 3 sayfayı alt sayfalarıyla taşır; özel bölüme taşımak başkalarının erişimini kaldırır.',
   inputSchema: z.object({
     ids: z.array(PAGE_ID).min(1).max(MAX_MOVE).describe('Pages to move, in order. / Taşınacak sayfalar.'),
     parent: PARENT,
@@ -351,8 +364,11 @@ const getTeamspaceTool: ToolDef<z.ZodObject<{ id: z.ZodString }>> = {
   annotations: { readOnlyHint: true },
   async run({ db, me, origin }, args) {
     const id = args.id.trim().toLowerCase();
-    const ts = await getTeamspace(db, me, id);
-    const r = await db.prepare(visibleChildrenSql(`c.parent_id = ?1 AND c.parent_kind = 'teamspace'`, MAX_TOP_PAGES + 1)).bind(id, me.id).all<PageJson>();
+    // One D1 round trip: the teamspace (404 when not visible) and its top pages together.
+    const { view: ts, extra } = await teamspaceView(db, me, id, [
+      db.prepare(visibleChildrenSql(`c.parent_id = ?1 AND c.parent_kind = 'teamspace'`, MAX_TOP_PAGES + 1)).bind(id, me.id),
+    ]);
+    const r = { results: (extra[0]?.results ?? []) as PageJson[] };
     const { teamspace: t } = ts;
     return {
       teamspace: { id: t.id, name: t.name, icon: t.icon, description: t.description, access: t.access, archived: t.archived_at !== null, role: t.role, can_manage: t.can_manage },

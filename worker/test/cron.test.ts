@@ -37,3 +37,16 @@ it('deletes expired sessions and login_attempts rows older than a day; keeps liv
   const emails = (await env.DB.prepare('SELECT email FROM login_attempts ORDER BY email').all<{ email: string }>()).results.map((r) => r.email);
   expect(emails).toEqual(['locked@cron.test', 'recent@cron.test']);
 });
+
+it('drops registration counters of past days and keeps today’s', async () => {
+  const now = Date.now();
+  const today = new Date(now).toISOString().slice(0, 10);
+  const yesterday = new Date(now - DAY).toISOString().slice(0, 10);
+  await env.DB.batch([
+    env.DB.prepare(`INSERT INTO register_quota (day, key, n) VALUES (?, 'all', 5)`).bind(yesterday),
+    env.DB.prepare(`INSERT INTO register_quota (day, key, n) VALUES (?, 'all', 3)`).bind(today),
+  ]);
+  await worker.scheduled(createScheduledController({ scheduledTime: now, cron: '17 3 * * *' }), env as never);
+  const days = (await env.DB.prepare('SELECT day FROM register_quota').all<{ day: string }>()).results.map((r) => r.day);
+  expect(days).toEqual([today]);
+});

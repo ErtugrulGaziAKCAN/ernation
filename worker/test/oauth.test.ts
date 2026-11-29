@@ -18,10 +18,13 @@ let genel = '';
 
 type Client = { client_id: string };
 
-async function register(name = 'Claude'): Promise<Client> {
+/** A fresh caller address per registration, so the per-address daily cap does not bite the other tests. */
+const someIp = () => `198.51.100.${Math.floor(Math.random() * 250) + 1}-${crypto.randomUUID().slice(0, 8)}`;
+
+async function register(name = 'Claude', ip = someIp()): Promise<Client> {
   const res = await SELF.fetch(`${ORIGIN}/register`, {
     method: 'POST',
-    headers: { 'content-type': 'application/json' },
+    headers: { 'content-type': 'application/json', 'cf-connecting-ip': ip },
     body: JSON.stringify({
       client_name: name,
       redirect_uris: [REDIRECT],
@@ -131,6 +134,42 @@ describe('discovery and registration', () => {
   });
 });
 
+describe('registration caps (KV writes are a daily quota)', () => {
+  const tryRegister = (ip: string) =>
+    SELF.fetch(`${ORIGIN}/register`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'cf-connecting-ip': ip },
+      body: JSON.stringify({ client_name: 'Sel', redirect_uris: [REDIRECT], token_endpoint_auth_method: 'none' }),
+    });
+  const day = () => new Date().toISOString().slice(0, 10);
+  const global = async () => Number(await env.DB.prepare(`SELECT n FROM register_quota WHERE day = ? AND key = 'all'`).bind(day()).first('n') ?? 0);
+
+  it('one address gets 10 registrations a day; the rest are 429 and do not count toward everyone’s cap', async () => {
+    const ip = '203.0.113.7';
+    for (let i = 0; i < 10; i++) expect((await tryRegister(ip)).status).toBe(201);
+    const before = await global();
+    const refused = await tryRegister(ip);
+    expect(refused.status).toBe(429);
+    expect(Number(refused.headers.get('retry-after'))).toBeGreaterThan(0);
+    expect(Number(refused.headers.get('retry-after'))).toBeLessThanOrEqual(86_400);
+    expect(((await refused.json()) as { error: string }).error).toBe('temporarily_unavailable');
+    expect((await tryRegister(ip)).status).toBe(429);
+    expect(await global()).toBe(before);
+    // Nothing was stored in KV for the refused ones: another address still registers.
+    expect((await tryRegister('203.0.113.8')).status).toBe(201);
+  });
+
+  it('everyone together gets 100 a day', async () => {
+    await env.DB.prepare(`INSERT INTO register_quota (day, key, n) VALUES (?1, 'all', 99) ON CONFLICT (day, key) DO UPDATE SET n = 99`).bind(day()).run();
+    expect((await tryRegister('203.0.113.20')).status).toBe(201);
+    const refused = await tryRegister('203.0.113.21');
+    expect(refused.status).toBe(429);
+    expect(refused.headers.get('retry-after')).toMatch(/^\d+$/);
+    // Existing connections keep working: only registration is capped. Reset for the other tests.
+    await env.DB.prepare(`DELETE FROM register_quota WHERE key = 'all'`).run();
+  });
+});
+
 describe('the consent page', () => {
   it('sends a signed-out person to the sign-in page and back', async () => {
     const client = await register();
@@ -189,6 +228,80 @@ describe('the consent page', () => {
     });
     expect(signedOut.status).toBe(302);
     expect(signedOut.headers.get('location')).toMatch(/^\/login\?next=/);
+  });
+});
+
+describe('refused authorization requests', () => {
+  async function registerConfidential(): Promise<Client> {
+    const res = await SELF.fetch(`${ORIGIN}/register`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'cf-connecting-ip': someIp() },
+      body: JSON.stringify({ client_name: 'Gizli istemci', redirect_uris: [REDIRECT], token_endpoint_auth_method: 'client_secret_basic' }),
+    });
+    expect(res.status).toBe(201);
+    return (await res.json()) as Client;
+  }
+  const pathWith = (client: Client, extra: Record<string, string>) =>
+    `/authorize?${new URLSearchParams({ response_type: 'code', client_id: client.client_id, redirect_uri: REDIRECT, state: 's', ...extra })}`;
+  const noConsent = async (path: string) => {
+    const res = await SELF.fetch(ORIGIN + path, { headers: { cookie: member.cookie }, redirect: 'manual' });
+    const body = res.status === 200 ? await res.text() : '';
+    expect(body).not.toContain('name="handle"');
+    return res;
+  };
+
+  it('needs PKCE with S256 from every client: none and plain are refused, a confidential client included', async () => {
+    for (const client of [await register(), await registerConfidential()]) {
+      for (const extra of [{}, { code_challenge: 'a'.repeat(43), code_challenge_method: 'plain' }] as Record<string, string>[]) {
+        const res = await noConsent(pathWith(client, extra));
+        if (res.status === 302) {
+          const to = new URL(res.headers.get('location')!);
+          expect(`${to.origin}${to.pathname}`).toBe(REDIRECT);
+          expect(to.searchParams.get('error')).toBe('invalid_request');
+        } else {
+          expect(res.status).toBe(400);
+        }
+      }
+    }
+  });
+
+  it('a redirect URI the client did not register is shown as an error here, never redirected to', async () => {
+    const client = await register();
+    const res = await noConsent(pathWith(client, { redirect_uri: 'https://evil.example/cb', code_challenge: (await pkce()).challenge, code_challenge_method: 'S256' }));
+    expect(res.status).toBe(400);
+    expect(res.headers.get('location')).toBeNull();
+  });
+
+  it('a decision without the browser-binding cookie, or with Origin: null, is refused', async () => {
+    const client = await register();
+    const path = authorizePath(client, (await pkce()).challenge);
+    const page = await consentPage(member, path);
+    const post = (cookies: string[], origin: string) =>
+      SELF.fetch(ORIGIN + path, {
+        method: 'POST',
+        headers: { cookie: [member.cookie, ...cookies].join('; '), 'content-type': 'application/x-www-form-urlencoded', origin },
+        body: new URLSearchParams({ handle: page.handle, decision: 'approve' }),
+        redirect: 'manual',
+      });
+    const unbound = await post([], ORIGIN);
+    expect(unbound.status).toBe(400);
+    expect(await unbound.text()).toContain('süresi doldu');
+    expect((await post(page.cookies, 'null')).status).toBe(403);
+    // The page itself still works for its own browser.
+    expect((await post(page.cookies, ORIGIN)).status).toBe(302);
+  });
+
+  it('scopes are ignored: the token carries none whatever the client asked', async () => {
+    const client = await register();
+    const { verifier, challenge } = await pkce();
+    const path = `${authorizePath(client, challenge)}&scope=${encodeURIComponent('admin pages:write')}`;
+    const page = await consentPage(member, path);
+    expect(page.html).toContain('ErNation izin kapsamı (scope) kullanmaz');
+    const res = await decide(member, path, page, 'approve');
+    const code = new URL(res.headers.get('location')!).searchParams.get('code')!;
+    const tokens = await exchange(client, code, verifier);
+    expect(tokens.status).toBe(200);
+    expect((tokens.body as { scope?: string }).scope ?? '').toBe('');
   });
 });
 
@@ -275,7 +388,7 @@ describe('KV use (spec §12: free plan 1,000 writes and 100,000 reads a day)', (
     const reg = await step(async () => {
       const res = await run(new Request(`${ORIGIN}/register`, {
         method: 'POST',
-        headers: { 'content-type': 'application/json' },
+        headers: { 'content-type': 'application/json', 'cf-connecting-ip': someIp() },
         body: JSON.stringify({ client_name: 'Ölçüm', redirect_uris: [REDIRECT], token_endpoint_auth_method: 'none', grant_types: ['authorization_code', 'refresh_token'], response_types: ['code'] }),
       }));
       return (await res.json()) as Client;

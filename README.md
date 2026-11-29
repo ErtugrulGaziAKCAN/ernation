@@ -9,7 +9,8 @@ Canlı yayın ve kurulum: [docs/KURULUM.md](docs/KURULUM.md). Canlı duman testi
 AI ile kullanma (Claude, Claude Code, Codex, Cursor bağlayıcısı): [docs/AI-KULLANIM.md](docs/AI-KULLANIM.md). Claude Code eklentisi:
 
 ```text
-/plugin install ernation --marketplace ErtugrulGaziAKCAN/ernation
+/plugin marketplace add ErtugrulGaziAKCAN/ernation
+/plugin install ernation@ernation
 ```
 
 Bu repoda AI ajanıyla geliştirme kuralları: [AGENTS.md](AGENTS.md).

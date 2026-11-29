@@ -165,7 +165,7 @@ describe('change log', () => {
     const before = await top();
     await env.DB.batch([
       env.DB.prepare(`WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 1005)
-        ${insertChangesSql(`SELECT '' AS page_id, 'acl' AS kind, 'u:' || ?1 AS acl_id, ?1 AS actor_id, 0 AS at FROM n`)}`).bind(alice.id),
+        ${insertChangesSql(`SELECT '' AS page_id, 'acl' AS kind, 'u:' || ?1 AS acl_id, ?1 AS actor_id, 0 AS at FROM n`, { id: alice.id })}`).bind(alice.id),
       bumpSeq(env.DB),
     ]);
     expect(await top()).toBe(before + 1005);

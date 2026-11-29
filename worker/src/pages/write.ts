@@ -505,7 +505,7 @@ export async function putFavorite(db: D1Database, me: AuthUser, pageId: string, 
   if (state.fav && !moving) return { ok: true };
   const position = positionFrom(slot);
   const [, ins] = await db.batch([
-    changeRows(db, me.id, Date.now(), [[pageId, 'favorite', `u:${me.id}`]], `${visible} AND (?3 = 1 OR NOT ${isFavorite})`, [me.id, pageId, moving], me),
+    changeRows(db, me, Date.now(), [[pageId, 'favorite', `u:${me.id}`]], `${visible} AND (?3 = 1 OR NOT ${isFavorite})`, [me.id, pageId, moving]),
     db.prepare(
       `INSERT INTO favorites (user_id, page_id, position) SELECT ?1, ?2, ?3 WHERE ${visible}
        ON CONFLICT (user_id, page_id) DO UPDATE SET position = excluded.position WHERE ?4 = 1`,
@@ -520,8 +520,8 @@ export async function putFavorite(db: D1Database, me: AuthUser, pageId: string, 
 export async function deleteFavorite(db: D1Database, me: AuthUser, pageId: string) {
   if (!UUID.test(pageId)) return { ok: true };
   await db.batch([
-    changeRows(db, me.id, Date.now(), [[pageId, 'favorite', `u:${me.id}`]],
-      `EXISTS (SELECT 1 FROM favorites WHERE user_id = ?1 AND page_id = ?2)`, [me.id, pageId], me),
+    changeRows(db, me, Date.now(), [[pageId, 'favorite', `u:${me.id}`]],
+      `EXISTS (SELECT 1 FROM favorites WHERE user_id = ?1 AND page_id = ?2)`, [me.id, pageId]),
     db.prepare('DELETE FROM favorites WHERE user_id = ?1 AND page_id = ?2').bind(me.id, pageId),
     bumpSeq(db),
   ]);

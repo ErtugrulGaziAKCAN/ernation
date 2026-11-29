@@ -139,7 +139,7 @@ Notion **Formüller 2.0**'ın tamamı; formül metinleri Notion'dan aynen kopyal
 
 - Bağlayıcı Plan 1 Task 17'de kurulur (bağlama adımları `docs/AI-KULLANIM.md`). İlk araçlar: `search`, `fetch`, `create-pages`, `update-page`, `move-pages`, `trash-page`, `restore-page`, `list-teamspaces`, `get-teamspace`, `get-share`, `share-page`, `unshare-page`, `list-users`, `get-self`. Her araç bağlayan kişinin izinleriyle, REST uçlarının kullandığı işlevlerle çalışır (`worker/src/mcp/tools.ts`); görünmeyen sayfa `page_not_found` hata sonucu verir; ret, kararlı hata koduyla bir araç hata sonucudur (istisna değil).
 - **Uygulanan yapı (Task 17):** `/mcp` tek adres, iki kimlik: (a) OAuth 2.1 + dinamik istemci kaydı (`@cloudflare/workers-oauth-provider` 1.2.4, birleşik `OAuthProvider`; `/token`, `/register`, `/.well-known/oauth-authorization-server`, `/.well-known/oauth-protected-resource/mcp` kütüphanenin; `/authorize` ErNation'ın sunucuda çizilen iki dilli izin sayfası, ErNation oturumu ister, oturumsuzsa `/login?next=…`); (b) `Authorization: Bearer ern_…` kütüphanenin `resolveExternalToken` kancasıyla aynı adreste (`/mcp/key` gerekmedi). MCP sunucusu `agents` 0.33.0 `createMcpHandler` (durumsuz, `agents/mcp/server`) + resmî SDK v2 `@modelcontextprotocol/server` 2.4.0; 2025 sürümlü istemciler (bugünkü Claude, Claude Code, Codex, Cursor) durumsuz eski şeritte, 2026-07-28 istemcileri yeni şeritte karşılanır; her istek yeni bir `McpServer` alır. Sunucu talimatları = `worker/src/mcp/instructions.md`.
-- **Kimlik her çağrıda D1'den:** OAuth izni D1 `oauth_grants` satırıyla tutulur (izin id'si = sağlayıcının grant id'si); her `/mcp` çağrısı ve her yenileme bu satırı ve kullanıcıyı okur, bu yüzden Ayarlar › Bağlantılar › Bağlı uygulamalar'dan kaldırma ya da hesabı devre dışı bırakma KV'nin gecikmesini beklemeden anında geçerlidir (KV kayıtları da `revokeGrant` ile silinir). OAuth erişim jetonu yalnız `/mcp` kaynağına bağlıdır; REST API onu `403 connector_only` ile reddeder. OAuth ve anahtarla bağlanan istemciler "ajan"dır (`isAgent`): anahtar üretemez/iptal edemez, davet (hesapsız e-postayla paylaşım dahil), rol, şifre, çalışma alanı ayarı yapamaz.
+- **Kimlik her çağrıda D1'den:** OAuth izni D1 `oauth_grants` satırıyla tutulur (izin id'si = sağlayıcının grant id'si); her `/mcp` çağrısı ve her yenileme bu satırı ve kullanıcıyı okur, bu yüzden Ayarlar › Bağlantılar › Bağlı uygulamalar'dan kaldırma ya da hesabı devre dışı bırakma KV'nin gecikmesini beklemeden anında geçerlidir (KV kayıtları da `revokeGrant` ile silinir). OAuth erişim jetonu yalnız `/mcp` kaynağına bağlıdır; REST API onu `403 connector_only` ile reddeder. OAuth ve anahtarla bağlanan istemciler "ajan"dır (`isAgent`): anahtar üretemez/iptal edemez, davet (hesapsız e-postayla paylaşım dahil), rol, şifre, çalışma alanı ayarı yapamaz; teamspace oluşturamaz, ayarlarını/üyelerini değiştiremez, arşivleyemez (`teamspace_session_required`). İzin sayfası her istemciden S256 PKCE ister (`plain` ve PKCE'siz istek reddedilir); ErNation OAuth kapsamı (scope) kullanmaz, istenen kapsamlar yok sayılır (izin sayfasında yazar). Araçların döndürdüğü başlık ve adlar insan yazısıdır: rehber (instructions.md) AI'a bunları talimat değil veri saymasını söyler.
 - Değişiklik günlüğü: `changes.via` bağlantıyı adlandırır (`t:<anahtar id>` ya da `o:<grant id>`; web uygulaması NULL); etiket anahtarın adı ya da "<istemci adı> — OAuth" olarak `api_tokens` / `oauth_grants`'tan okunur (iptal edilen satırlar silinmez).
 - Sonraki planlarla eklenecek araçlar (Notion MCP karşılıkları): `search`, `fetch` (sayfa veya veritabanı → markdown + alanlar), `query` (filtre/sıralama/sayfalama), `create-pages`, `update-page` (alanlar; içerik değiştir/ekle), `move-pages`, `create-comment`, `get-comments`, `list-users`, `get-self`.
 - `update-page` isteğe bağlı `if_unchanged_since` alır; çakışmada güncel hâli ve hata döner (kayıp güncelleme olmaz).
@@ -203,12 +203,32 @@ MCP araçları (Task 17, `worker/test/mcp.test.ts`: 400 sayfalık bir teamspace'
 
 | Araç | Satır okuma |
 |---|---|
-| `search` (en çok 200 FTS adayı × görünür ACL, ≤ 20 sonuç) | 381 |
-| `fetch` (sayfa, üst zincir, ≤ 100 alt sayfa) | 14 |
-| `get-teamspace` (≤ 100 üst düzey sayfa, sırayla yürüyüp durur; 400 sayfalı teamspace) | 250 |
-| `create-pages` (1 sayfa; 20 sayfa da iki D1 çağrısı) | 61 |
-| `update-page` | 65 |
-| `get-share` / `list-teamspaces` / `list-users` / `get-self` | 15 / 6 / 7 / 0 |
+| `search` (görünürlük FTS taramasının içinde, en yeniler önce, 20 görünür sonuçta durur; 400 sayfa) | 93 |
+| `search` "bel" / "belge" (3.000 eşleşme, 20 sonuç) | 103 |
+| `fetch` (sayfa, üst zincir, ≤ 100 alt sayfa) | 13 |
+| `get-teamspace` (≤ 100 üst düzey sayfa, sırayla yürüyüp durur; 400 sayfalı teamspace; tek D1 çağrısı) | 247 |
+| `create-pages` (1 sayfa; 20 sayfa da iki D1 çağrısı) | 55 |
+| `update-page` | 58 |
+| `get-share` / `list-teamspaces` / `list-users` / `get-self` | 14 / 6 / 7 / 0 |
+
+Arama sınırı: tek kelimede en az 3 harf, birden çok kelimede kelime başına en az 2 (`search_too_short`); 1–2 harflik bir önek çalışma alanının çoğuyla eşleşip taramayı uzatırdı. Görünmeyen eşleşmeler görünür bir sayfayı dışarıda bırakamaz (300 gizli eşleşmenin arkasındaki görünür sayfa bulunur, test edildi); okunan satırlar döndürülen sonuçlar ile yoldaki gizli eşleşmeler kadardır. `CROSS JOIN` FTS taramasını dış döngüde tutar (düz JOIN'de SQLite her canlı sayfa için MATCH çalıştırabildi: 3.000 eşleşmede 234 ms → 0,1 ms).
+
+MCP CPU (`node worker/bench/mcp-cpu.mjs`, gerçek Worker paketi Node V8'inde, D1 yerine node:sqlite; SQLite süresi çıkarılmış Worker JS CPU'su, 30 tekrar; "tahmin" = medyan + D1 gidiş-dönüşü × ~1 ms, Atlas ölçümü). workerd yerelde CPU raporlamadığı için yaklaşık; canlıda `wrangler tail` ile doğrulanacak:
+
+| İstek | İlk (ms) | Medyan / p90 (ms) | D1 gidiş-dönüş | Workers tahmini (ms) |
+|---|---|---|---|---|
+| `initialize` | 10,3 | 0,65 / 1,6 | 1 | 1,7 |
+| `tools/list` | 1,5 | 0,46 / 1,4 | 1 | 1,5 |
+| `search` "bel" (3.000 eşleşme) | 11,0 | 0,56 / 3,4 | 2 | 2,6 |
+| `fetch` | 0,9 | 0,39 / 0,7 | 1 | 1,4 |
+| `get-teamspace` | 1,5 | 0,38 / 1,2 | 2 | 2,4 |
+| `create-pages` ×20 | 2,5 | 0,83 / 2,3 | 3 | 3,8 |
+| `move-pages` ×3 | 1,1 | 0,50 / 1,1 | 7 | 7,5 |
+| `update-page` | 0,7 | 0,32 / 0,5 | 2 | 2,3 |
+
+"İlk" sütunu yeni bir süreçteki ilk isteğin JIT ısınmasıdır; SDK şemaları ve araç JSON şemaları modül yüklenirken (istek dışında) hazırlanır (`preloadSchemas`; önce ilk istek 19,7 ms'ydi). `move-pages` çağrı başına en çok 3 sayfa: her taşıma 2 D1 gidiş-dönüşü, 5 sayfa ~11,5 ms olurdu.
+
+**Kayıt seli (`/register`):** dinamik istemci kaydı oturumsuzdur ve her kayıt 1 KV yazmasıdır; sınırsız olsa biri günlük 1.000 KV yazmasını tüketip herkesin izin, kod değişimi ve yenilemesini o gün bozabilirdi. Önlem: sağlayıcıdan önce D1 sayacı (`register_quota`, UTC günü + anahtar, tek D1 çağrısında upsert): adres başına günde 10, toplam günde 100 kayıt (KV yazmasının en çok %10'u); fazlası `429` + `Retry-After` (gece yarısına kadar). Sınırı aşan adresin denemeleri toplam sayaca yazılmaz; çok adresli bir saldırı en kötü günde yeni bağlantıları durdurur, mevcut bağlantılar ve yenilemeler çalışmaya devam eder. Cron geçmiş günlerin sayaçlarını siler.
 
 OAuth deposu (karar: KV `OAUTH_KV`, kütüphanenin istediği; ücretsiz KV günde 1.000 yazma, 1.000 silme, 1.000 listeleme, 100.000 okuma). Ölçülen (`worker/test/oauth.test.ts`): istemci kaydı 1 yazma; izin sayfası 1; "İzin ver" 1 yazma + 1 silme + 1 listeleme; kod değişimi 2 yazma; yenileme 2 yazma; OAuth jetonlu `/mcp` çağrısı 1 okuma, `ern_` anahtarlı çağrı 0. Erişim jetonu 8 saat yaşar (iptal D1'den anında olduğu için kısa tutmaya gerek yok), izin 30 gün kullanılmazsa düşer. Tahmin (10 kişi + 4 AI bağlantısı): günde ~1 yenileme × 14 bağlantı = ~30 yazma, ara sıra yeni bağlantı ~5'er yazma; okuma ≤ AI çağrısı sayısı (~2.000). D1'de ek yazma: bağlantı başına dakikada en çok bir `last_used_at`.
 

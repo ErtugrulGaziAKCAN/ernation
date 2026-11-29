@@ -35,7 +35,7 @@ workspace.patch('/', async (c) => {
   if (icon !== undefined) stmts.push(set('workspace_icon', icon));
   const results = await db.batch([
     ...stmts,
-    changeRows(db, me.id, Date.now(), [['', 'workspace', 'w']]),
+    changeRows(db, me, Date.now(), [['', 'workspace', 'w']]),
     bumpSeq(db),
     db.prepare(
       `SELECT json_object('name', (SELECT value FROM meta WHERE key = 'workspace_name'), 'icon', (SELECT value FROM meta WHERE key = 'workspace_icon')) AS ws`,

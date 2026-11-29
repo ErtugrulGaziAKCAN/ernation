@@ -1,7 +1,7 @@
 import { env } from 'cloudflare:test';
 import { beforeAll, describe, expect, it } from 'vitest';
 import { levelOn } from '../src/acl/acl';
-import { bootstrapOwner, createTeamspace, FORBIDDEN, grantsOf, insertPage, joinWith, newUser, NOT_FOUND, send, share, type Who } from './helpers';
+import { bootstrapOwner, createTeamspace, FORBIDDEN, grantsOf, insertPage, joinWith, mintToken, newUser, NOT_FOUND, send, share, type Who } from './helpers';
 
 type Ts = { id: string; name: string; access: string; is_default: number; archived_at: number | null; role: string | null };
 
@@ -196,5 +196,31 @@ describe('teamspaces', () => {
     const carol = await joinWith(((await res.json()) as { url: string }).url, 'Carol');
     expect(await members(general)).toContainEqual({ user_id: carol.id, role: 'member' });
     expect((await list(carol)).find((t) => t.id === general)).toMatchObject({ is_default: 1, role: 'member' });
+  });
+});
+
+describe('agents cannot manage teamspaces (R11/R12)', () => {
+  it('an access token cannot create, change, archive or restore a teamspace or change its members; reading and joining still work', async () => {
+    const ts = await createTeamspace(alice, 'Ajan denemesi', 'open');
+    const token = await mintToken(alice);
+    const as = { authorization: `Bearer ${token}` };
+    const refused = { error: 'Teamspace’leri yönetmek için oturum açın; erişim anahtarı yetmez.', code: 'teamspace_session_required' };
+    const attempts: [string, string, unknown?][] = [
+      ['POST', '/api/teamspaces', { name: 'Ajanın', access: 'open' }],
+      ['PATCH', `/api/teamspaces/${ts}`, { name: 'Değişti' }],
+      ['POST', `/api/teamspaces/${ts}/members`, { user_id: bob.id, role: 'owner' }],
+      ['DELETE', `/api/teamspaces/${ts}/members/${alice.id}`],
+      ['POST', `/api/teamspaces/${ts}/archive`, {}],
+      ['POST', `/api/teamspaces/${ts}/restore`, {}],
+    ];
+    for (const [method, path, body] of attempts) {
+      const res = await send(method, path, null, body, as);
+      expect(res.status, `${method} ${path}`).toBe(403);
+      expect(await res.json()).toEqual(refused);
+    }
+    expect(await members(ts)).toEqual([{ user_id: alice.id, role: 'owner' }]);
+    expect((await send('GET', `/api/teamspaces/${ts}`, null, undefined, as)).status).toBe(200);
+    const bobToken = await mintToken(bob);
+    expect((await send('POST', `/api/teamspaces/${ts}/join`, null, {}, { authorization: `Bearer ${bobToken}` })).status).toBe(200);
   });
 });

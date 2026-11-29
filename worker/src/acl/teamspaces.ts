@@ -1,6 +1,6 @@
 import { isLevel, type Level } from '@ernation/shared';
 import { cleanLabel, cleanText, fail } from '../auth/http';
-import type { AuthUser } from '../auth/session';
+import { isAgent, type AuthUser } from '../auth/session';
 import { bumpSeq, changeRows, insertChangesSql, type ChangeRow } from '../changes';
 import { UUID } from './acl';
 
@@ -63,6 +63,8 @@ export async function listTeamspaces(db: D1Database, me: AuthUser): Promise<Team
 }
 
 export async function createTeamspace(db: D1Database, me: AuthUser, b: Record<string, unknown>): Promise<TeamspaceRow> {
+  // Managing teamspaces needs the web session (agents: R11/R12).
+  if (isAgent(me)) fail(403, 'teamspace_session_required');
   if (me.role === 'guest') fail(403, 'forbidden');
   const name = cleanLabel(b.name, MAX_NAME) ?? fail(400, 'teamspace_name_length', { params: { max: MAX_NAME } });
   const icon = b.icon === undefined || b.icon === null ? null : cleanLabel(b.icon, MAX_ICON) ?? fail(400, 'invalid_icon');
@@ -79,7 +81,7 @@ export async function createTeamspace(db: D1Database, me: AuthUser, b: Record<st
     grantStmt(db, id, `to:${id}`, 'full'),
     grantStmt(db, id, `tm:${id}`, 'full'),
     grantStmt(db, id, 'w', access === 'open' ? 'view' : 'none'),
-    changeRows(db, me.id, now, tsRows(id, `u:${me.id}`), '1', [], me),
+    changeRows(db, me, now, tsRows(id, `u:${me.id}`)),
     bumpSeq(db),
     db.prepare(`SELECT ${COLUMNS} FROM teamspaces t LEFT JOIN teamspace_members m ON m.teamspace_id = t.id AND m.user_id = ?2 WHERE t.id = ?1`)
       .bind(id, me.id),
@@ -119,6 +121,15 @@ function requireManage(l: Loaded, live = true) {
  * who can see the teamspace may read it. One D1 round trip.
  */
 export async function getTeamspace(db: D1Database, me: AuthUser, id: string) {
+  return (await teamspaceView(db, me, id)).view;
+}
+
+/**
+ * `getTeamspace` with `extra` statements in the same D1 round trip (the MCP
+ * get-teamspace tool adds its page list); their results come back in `extra`
+ * (only when the teamspace is visible: otherwise this throws first).
+ */
+export async function teamspaceView(db: D1Database, me: AuthUser, id: string, extra: D1PreparedStatement[] = []) {
   const l = await load(db, me, id, [
     db.prepare(
       `SELECT u.id, u.name, u.email, m.role FROM teamspace_members m JOIN users u ON u.id = m.user_id
@@ -126,13 +137,17 @@ export async function getTeamspace(db: D1Database, me: AuthUser, id: string) {
        ORDER BY m.role = 'owner' DESC, u.name, u.id`,
     ).bind(id),
     db.prepare(`SELECT principal, level FROM acl_grants WHERE acl_id = 't:' || ?1`).bind(id),
+    ...extra,
   ]);
   const grants = (l.extra[1]?.results ?? []) as { principal: string; level: Level }[];
   const levelOf = (principal: string): Level => grants.find((g) => g.principal === principal)?.level ?? 'none';
   return {
-    teamspace: { ...l.ts, can_manage: l.canManage },
-    members: l.extra[0]?.results ?? [],
-    levels: { owners: levelOf(`to:${id}`), members: levelOf(`tm:${id}`), everyone: levelOf('w') },
+    view: {
+      teamspace: { ...l.ts, can_manage: l.canManage },
+      members: l.extra[0]?.results ?? [],
+      levels: { owners: levelOf(`to:${id}`), members: levelOf(`tm:${id}`), everyone: levelOf('w') },
+    },
+    extra: l.extra.slice(2),
   };
 }
 
@@ -143,6 +158,7 @@ export async function getTeamspace(db: D1Database, me: AuthUser, id: string) {
  * including pages with their own permissions.
  */
 export async function patchTeamspace(db: D1Database, me: AuthUser, id: string, b: Record<string, unknown>) {
+  if (isAgent(me)) fail(403, 'teamspace_session_required');
   const l = await load(db, me, id);
   requireManage(l);
   const sets: string[] = [];
@@ -198,7 +214,7 @@ export async function patchTeamspace(db: D1Database, me: AuthUser, id: string, b
     if (levels.owners) principals.push(`to:${id}`);
     if (levels.members) principals.push(`tm:${id}`);
     if (everyone !== undefined || accessChanged) principals.push('w');
-    await db.batch([...stmts, changeRows(db, me.id, Date.now(), tsRows(id, ...principals), '1', [], me), bumpSeq(db)]);
+    await db.batch([...stmts, changeRows(db, me, Date.now(), tsRows(id, ...principals)), bumpSeq(db)]);
   }
   return { ok: true };
 }
@@ -214,7 +230,7 @@ export async function joinTeamspace(db: D1Database, me: AuthUser, id: string) {
       `INSERT OR IGNORE INTO teamspace_members (teamspace_id, user_id, role, position)
        SELECT ?1, ?2, 'member', 0 FROM teamspaces WHERE id = ?1 AND access = 'open' AND archived_at IS NULL`,
     ).bind(id, me.id),
-    changeRows(db, me.id, Date.now(), tsRows(id, `u:${me.id}`), MEMBER, [id, me.id], me),
+    changeRows(db, me, Date.now(), tsRows(id, `u:${me.id}`), MEMBER, [id, me.id]),
     bumpSeq(db),
   ]);
   return { ok: true };
@@ -227,6 +243,7 @@ const OTHER_OWNER = `EXISTS (SELECT 1 FROM teamspace_members WHERE teamspace_id 
 
 /** Add a member or change their role (teamspace owner or workspace owner). Guests cannot be members. */
 export async function putMember(db: D1Database, me: AuthUser, id: string, b: Record<string, unknown>) {
+  if (isAgent(me)) fail(403, 'teamspace_session_required');
   const userId = typeof b.user_id === 'string' && UUID.test(b.user_id) ? b.user_id : fail(400, 'invalid_person');
   const role = b.role === 'owner' || b.role === 'member' ? b.role : fail(400, 'invalid_role');
   const l = await load(db, me, id, [
@@ -244,8 +261,8 @@ export async function putMember(db: D1Database, me: AuthUser, id: string, b: Rec
        ON CONFLICT (teamspace_id, user_id) DO UPDATE SET role = excluded.role
        WHERE excluded.role = 'owner' OR teamspace_members.role <> 'owner' OR ${OTHER_OWNER}`,
     ).bind(id, userId, role),
-    changeRows(db, me.id, Date.now(), tsRows(id, `u:${userId}`),
-      `EXISTS (SELECT 1 FROM teamspace_members WHERE teamspace_id = ?1 AND user_id = ?2 AND role = ?3)`, [id, userId, role], me),
+    changeRows(db, me, Date.now(), tsRows(id, `u:${userId}`),
+      `EXISTS (SELECT 1 FROM teamspace_members WHERE teamspace_id = ?1 AND user_id = ?2 AND role = ?3)`, [id, userId, role]),
     bumpSeq(db),
   ]);
   // Zero rows: the last owner would be demoted, or the teamspace was archived meanwhile.
@@ -255,6 +272,7 @@ export async function putMember(db: D1Database, me: AuthUser, id: string, b: Rec
 
 /** Remove a member: teamspace owner or workspace owner, or the member themselves (leaving). Never the last owner. */
 export async function deleteMember(db: D1Database, me: AuthUser, id: string, userId: string) {
+  if (isAgent(me)) fail(403, 'teamspace_session_required');
   if (!UUID.test(userId)) fail(404, 'not_teamspace_member');
   const l = await load(db, me, id, [db.prepare('SELECT role FROM teamspace_members WHERE teamspace_id = ? AND user_id = ?').bind(id, userId)]);
   if (userId !== me.id) requireManage(l, false);
@@ -264,7 +282,7 @@ export async function deleteMember(db: D1Database, me: AuthUser, id: string, use
     db.prepare(
       `DELETE FROM teamspace_members WHERE teamspace_id = ?1 AND user_id = ?2 AND (role <> 'owner' OR ${OTHER_OWNER})`,
     ).bind(id, userId),
-    changeRows(db, me.id, Date.now(), tsRows(id, `u:${userId}`), `NOT ${MEMBER}`, [id, userId], me),
+    changeRows(db, me, Date.now(), tsRows(id, `u:${userId}`), `NOT ${MEMBER}`, [id, userId]),
     bumpSeq(db),
   ]);
   if (r?.meta.changes !== 1) fail(409, 'teamspace_last_owner');
@@ -273,6 +291,7 @@ export async function deleteMember(db: D1Database, me: AuthUser, id: string, use
 
 /** Archive or restore (teamspace owner or workspace owner); repeating it changes nothing. */
 export async function setArchived(db: D1Database, me: AuthUser, id: string, archived: boolean) {
+  if (isAgent(me)) fail(403, 'teamspace_session_required');
   const l = await load(db, me, id);
   requireManage(l, false);
   const now = Date.now();
@@ -281,7 +300,7 @@ export async function setArchived(db: D1Database, me: AuthUser, id: string, arch
   const rows = tsRows(id, `tm:${id}`, ...(l.ts.access === 'open' ? ['w'] : []));
   const changes = `(SELECT archived_at FROM teamspaces WHERE id = ?1) IS ${archived ? '' : 'NOT '}NULL`;
   await db.batch([
-    changeRows(db, me.id, now, rows, changes, [id], me),
+    changeRows(db, me, now, rows, changes, [id]),
     db.prepare(insertChangesSql(
       `SELECT DISTINCT '' AS page_id, 'acl' AS kind, g.principal AS acl_id, ?2 AS actor_id, ?3 AS at FROM acl_grants g
        WHERE substr(g.principal, 1, 2) = 'u:' AND g.level <> 'none'

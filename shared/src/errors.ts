@@ -62,6 +62,7 @@ export const ERRORS = {
   connector_only: 'Bu bağlantı yalnız AI bağlayıcısında (/mcp) geçerli.',
   connection_session_required: 'Bağlı uygulamaları yönetmek için oturum açın.',
   connection_not_found: 'Bağlı uygulama bulunamadı.',
+  search_too_short: 'Arama için en az 3 harf yazın (birden çok kelimede kelime başına en az 2).',
 
   // People and preferences
   people_session_required: 'Kişi ve hesap ayarları için oturum açın; erişim anahtarı yetmez.',
@@ -85,6 +86,7 @@ export const ERRORS = {
 
   // Teamspaces
   teamspace_not_found: 'Teamspace bulunamadı.',
+  teamspace_session_required: 'Teamspace’leri yönetmek için oturum açın; erişim anahtarı yetmez.',
   teamspace_name_length: 'Teamspace adı 1 ile {max} karakter arasında olmalı.',
   description_too_long: 'Açıklama en fazla {max} karakter olabilir.',
   invalid_access: 'Geçersiz erişim türü.',

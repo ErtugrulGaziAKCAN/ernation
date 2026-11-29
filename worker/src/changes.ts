@@ -26,46 +26,46 @@ const VIA = /^[to]:[A-Za-z0-9_-]{1,64}$/;
  * it, through which connection"), NULL for the web app. Only the strict id
  * shape is ever inlined; anything else is an error, never SQL.
  */
-function viaSql(via: Via): string {
-  const id = via?.connection?.id;
+function viaSql(by: Writer): string {
+  const id = by.connection?.id;
   if (id === undefined) return 'NULL';
   if (!VIA.test(id)) throw new Error('bad connection id');
   return `'${id}'`;
 }
 
-/** Whoever makes a write: an AuthUser (its `connection`, when an agent), or null for system writes. */
-export type Via = { connection?: { id: string } } | null | undefined;
+/** Whoever makes a write: the AuthUser (its `connection` when an agent; none for the web app). Always passed, never defaulted. */
+export type Writer = { id: string; connection?: { id: string } };
 
 /**
  * SQL appending one change row per row of `select`, which yields the columns
  * page_id, kind, acl_id, actor_id, at (its WHERE clause is the write's guard).
- * `via` is the writer, so an agent's rows name its connection.
+ * `by` is the writer (required), so an agent's rows always name its connection.
  */
-export function insertChangesSql(select: string, via?: Via): string {
+export function insertChangesSql(select: string, by: Writer): string {
   return `INSERT INTO changes (seq, page_id, kind, acl_id, actor_id, at, via)
-    SELECT ${SEQ_BASE} + ROW_NUMBER() OVER (), page_id, kind, acl_id, actor_id, at, ${viaSql(via)} FROM (${select})`;
+    SELECT ${SEQ_BASE} + ROW_NUMBER() OVER (), page_id, kind, acl_id, actor_id, at, ${viaSql(by)} FROM (${select})`;
 }
 
 export type ChangeRow = [pageId: string, kind: string, aclId: string];
 
 /**
- * A statement appending `rows` while `guard` (SQL over `guardBinds` as ?1..?n)
- * holds. Rows are bound after the guard's parameters.
+ * A statement appending `rows` by writer `by` (actor and connection) while
+ * `guard` (SQL over `guardBinds` as ?1..?n) holds. Rows are bound after the
+ * guard's parameters.
  */
 export function changeRows(
   db: D1Database,
-  actor: string,
+  by: Writer,
   at: number,
   rows: ChangeRow[],
   guard = '1',
   guardBinds: unknown[] = [],
-  via?: Via,
 ): D1PreparedStatement {
   let n = guardBinds.length;
   const binds: unknown[] = [...guardBinds];
   const actorP = `?${++n}`;
   const atP = `?${++n}`;
-  binds.push(actor, at);
+  binds.push(by.id, at);
   const values = rows.map((r) => {
     binds.push(...r);
     const p = `(?${n + 1}, ?${n + 2}, ?${n + 3})`;
@@ -74,7 +74,7 @@ export function changeRows(
   });
   const select = `SELECT v.column1 AS page_id, v.column2 AS kind, v.column3 AS acl_id, ${actorP} AS actor_id, ${atP} AS at
     FROM (VALUES ${values.join(', ')}) v WHERE ${guard}`;
-  return db.prepare(insertChangesSql(select, via)).bind(...binds);
+  return db.prepare(insertChangesSql(select, by)).bind(...binds);
 }
 
 /** Moves meta.seq to the top of the log; the last statement of every batch that appends rows. */

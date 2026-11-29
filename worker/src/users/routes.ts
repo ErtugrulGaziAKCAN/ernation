@@ -197,7 +197,7 @@ users.patch('/:id', async (c) => {
     const want = `(SELECT role FROM users WHERE id = ?1) IS ?2 AND (SELECT disabled_at IS NOT NULL FROM users WHERE id = ?1) IS ?3`;
     const wantRole = role ?? target!.role;
     const wantDisabled = disabled === null ? Number(target!.disabled_at !== null) : Number(disabled);
-    stmts.push(changeRows(db, me.id, now, [['', 'acl', `u:${id}`]], want, [id, wantRole, wantDisabled]), bumpSeq(db));
+    stmts.push(changeRows(db, me, now, [['', 'acl', `u:${id}`]], want, [id, wantRole, wantDisabled]), bumpSeq(db));
   }
   const profileAt = profile ? stmts.length : -1;
   if (profile) {

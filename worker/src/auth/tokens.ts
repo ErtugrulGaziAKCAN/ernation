@@ -48,7 +48,6 @@ tokens.delete('/:id', async (c) => {
   const id = c.req.param('id');
   if (!UUID.test(id)) fail(404, 'token_not_found');
   const db = c.env.DB;
-  if (me.via === 'oauth') fail(403, 'token_session_required');
   if (me.via === 'token') {
     // A token may revoke only itself: its own hash must belong to this id.
     const own = c.req.header('authorization')!.slice(7);

@@ -107,7 +107,7 @@ async function applyChange(db: D1Database, me: AuthUser, access: PageAccess, cha
     ? `EXISTS (SELECT 1 FROM acl_grants WHERE acl_id = 'c:' || ?1 AND principal = ?2 AND level = ?3)`
     : `NOT EXISTS (SELECT 1 FROM acl_grants WHERE acl_id = 'c:' || ?1 AND principal = ?2) AND ${OWN_ACL}`;
   stmts.push(
-    changeRows(db, me.id, Date.now(), rows, applied, change.level ? [page.id, change.principal, change.level] : [page.id, change.principal], me),
+    changeRows(db, me, Date.now(), rows, applied, change.level ? [page.id, change.principal, change.level] : [page.id, change.principal]),
     bumpSeq(db),
   );
   const results = await db.batch(stmts);
