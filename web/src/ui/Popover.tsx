@@ -37,17 +37,26 @@ export function Popover(props: {
   const ref = useRef<HTMLDivElement>(null);
   const [pos, setPos] = useState<{ left: number; top: number } | null>(null);
 
+  // Placed again whenever its size changes: a list that loads after opening (Çöp kutusu) must not
+  // grow past the bottom of the window.
   useLayoutEffect(() => {
     const el = ref.current;
     if (!el) return;
-    const r = rectOf(anchor);
-    const w = el.offsetWidth;
-    const h = el.offsetHeight;
-    let left = placement === 'bottom-end' ? r.right - w : placement === 'right-start' ? r.right + 4 : r.left;
-    let top = placement === 'right-start' ? r.top : r.bottom + 4;
-    left = Math.max(8, Math.min(left, window.innerWidth - w - 8));
-    if (top + h > window.innerHeight - 8) top = Math.max(8, (placement === 'right-start' ? window.innerHeight : r.top) - h - 4);
-    setPos({ left, top });
+    const place = () => {
+      const r = rectOf(anchor);
+      const w = el.offsetWidth;
+      const h = el.offsetHeight;
+      let left = placement === 'bottom-end' ? r.right - w : placement === 'right-start' ? r.right + 4 : r.left;
+      let top = placement === 'right-start' ? r.top : r.bottom + 4;
+      left = Math.max(8, Math.min(left, window.innerWidth - w - 8));
+      if (top + h > window.innerHeight - 8) top = Math.max(8, (placement === 'right-start' ? window.innerHeight : r.top) - h - 4);
+      setPos((p) => (p && p.left === left && p.top === top ? p : { left, top }));
+    };
+    place();
+    if (typeof ResizeObserver === 'undefined') return;
+    const watch = new ResizeObserver(place);
+    watch.observe(el);
+    return () => watch.disconnect();
   }, [anchor, placement]);
 
   // Focus in on open, back to the anchor on close (layout effects: the popover is still in the page at cleanup).
