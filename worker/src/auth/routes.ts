@@ -114,6 +114,8 @@ auth.post('/signup', async (c) => {
   if (!r.ok) {
     if (r.reason === 'closed') fail(403, 'signup_closed');
     if (r.reason === 'limited') fail(429, 'signup_limited');
+    // R10: an invited email joins through the invite link or Google, never by claiming it here.
+    if (r.reason === 'invite_link') fail(409, 'invite_use_link');
     fail(409, 'account_exists');
   }
   setSessionCookie(c, r.sessionToken);

@@ -59,6 +59,22 @@ describe('/api/signups', () => {
     expect((await send('POST', `/api/signups/${p.id}/approve`, owner, { role: 'member' })).status).toBe(404);
   });
 
+  it('approve with two default teamspaces joins both (the changes() = 1 guard holds for a multi-row insert)', async () => {
+    const second = await createTeamspace(owner, 'İkinci', 'open');
+    await env.DB.prepare('UPDATE teamspaces SET is_default = 1 WHERE id = ?').bind(second).run();
+    try {
+      const p = await pending('two@signups.test');
+      expect((await send('POST', `/api/signups/${p.id}/approve`, owner, { role: 'member' })).status).toBe(200);
+      const rows = await env.DB.prepare('SELECT teamspace_id FROM teamspace_members WHERE user_id = ? ORDER BY teamspace_id').bind(p.id).all<{ teamspace_id: string }>();
+      expect(rows.results.map((r) => r.teamspace_id)).toEqual([general, second].sort());
+      // Both inserts ran: the change rows after them still saw the approval.
+      const ch = await env.DB.prepare(`SELECT kind FROM changes WHERE acl_id = ? ORDER BY seq`).bind(`u:${p.id}`).all<{ kind: string }>();
+      expect(ch.results.map((r) => r.kind)).toEqual(['acl']);
+    } finally {
+      await env.DB.prepare('UPDATE teamspaces SET is_default = 0 WHERE id = ?').bind(second).run();
+    }
+  });
+
   it('owner may approve as membership_admin; membership_admin cannot → 403 invite_role_owner_only', async () => {
     const p = await pending('adm@signups.test');
     const res = await send('POST', `/api/signups/${p.id}/approve`, admin, { role: 'membership_admin' });

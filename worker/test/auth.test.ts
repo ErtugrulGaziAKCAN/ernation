@@ -107,7 +107,7 @@ describe('auth', () => {
 
     const ok = await login(' Grace@Example.test', 'doğru');
     expect(ok.status).toBe(200);
-    expect(((await ok.json()) as { user: { email: string } }).user.email).toBe('grace@example.test');
+    expect(((await ok.json()) as { user: { email: string; status: string } }).user).toMatchObject({ email: 'grace@example.test', status: 'active' });
     expect((await get('/auth/me', cookieOf(ok))).status).toBe(200);
     expect(spy).toHaveBeenCalledTimes(1);
 

@@ -34,6 +34,7 @@ export const ERRORS = {
   signup_closed: 'Bu çalışma alanı şu an yalnız davetle katılım kabul ediyor.',
   account_pending_approval: 'Bu e-postanın katılma isteği onay bekliyor; önce Ayarlar › Kişiler › Katılma istekleri’nden onaylayın.',
   signup_limited: 'Çok fazla kayıt isteği var; daha sonra deneyin.',
+  invite_use_link: 'Bu e-postaya davet gönderildi; davet bağlantısını kullanın.',
   account_exists_retry: 'Bu e-postayla kayıtlı bir hesap zaten var; yeniden deneyin.',
   account_not_found: 'Bu e-postayla kayıtlı bir hesap yok.',
   account_disabled: 'Bu hesap devre dışı.',

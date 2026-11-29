@@ -71,6 +71,7 @@ export const en: Messages = {
     account_pending_approval: 'This email’s join request is awaiting approval; approve it first under Settings › People › Join requests.',
     signup_closed: 'This workspace currently accepts members by invitation only.',
     signup_limited: 'Too many sign-up requests; try again later.',
+    invite_use_link: 'This email has been sent an invite; use the invite link.',
     account_exists_retry: 'An account with this email already exists; try again.',
     account_not_found: 'There is no account with this email.',
     account_disabled: 'This account is deactivated.',

@@ -4,7 +4,7 @@ import type { AppEnv } from '../env';
 import { decodeBase64url, fromBase64url, randomToken, sha256, textEqual, toBase64url } from './crypto';
 import type { GoogleRefusal } from '@ernation/shared';
 import { cleanName, errorBody, normalizeEmail, type Role } from './http';
-import { BOOTSTRAP, claimInviteForNewUser } from './invites';
+import { ACTIVE_USERS, BOOTSTRAP, claimInviteForNewUser } from './invites';
 import { setDesktopFlowCookie } from './desktop';
 import { newSession, setSessionCookie } from './session';
 import { createPendingUser } from './signup';
@@ -105,7 +105,10 @@ google.get('/start', async (c) => {
   return c.redirect(`${AUTH_URL}?${q}`, 302);
 });
 
-type UserRow = { id: string; email: string; name: string; role: Role; google_sub: string | null; disabled_at: number | null };
+type UserRow = {
+  id: string; email: string; name: string; role: Role; google_sub: string | null; disabled_at: number | null;
+  status: 'active' | 'pending'; signup_via: 'password' | 'google' | null;
+};
 
 google.get('/callback', async (c) => {
   c.header('Cache-Control', 'no-store');
@@ -138,13 +141,13 @@ google.get('/callback', async (c) => {
   const now = Date.now();
   const [jwksRow, userRes, inviteRes] = await db.batch<Record<string, unknown>>([
     db.prepare('SELECT value FROM meta WHERE key = ?').bind(JWKS_META),
-    db.prepare('SELECT id, email, name, role, google_sub, disabled_at FROM users WHERE email = ?').bind(email),
+    db.prepare('SELECT id, email, name, role, google_sub, disabled_at, status, signup_via FROM users WHERE email = ?').bind(email),
     // Several live invites for one email: the widest role wins (a later guest
     // invite must not downgrade a pending member invite), then the newest.
     db.prepare(
       `SELECT token_hash, page_id FROM invites
        WHERE email = ?1 AND used_at IS NULL AND expires_at > ?2
-         AND (created_by <> ?3 OR NOT EXISTS (SELECT 1 FROM users))
+         AND (created_by <> ?3 OR NOT EXISTS (${ACTIVE_USERS}))
        ORDER BY CASE role WHEN 'owner' THEN 0 WHEN 'membership_admin' THEN 1 WHEN 'member' THEN 2 ELSE 3 END,
                 expires_at DESC, token_hash
        LIMIT 1`,
@@ -163,11 +166,26 @@ google.get('/callback', async (c) => {
     // Account takeover guard: once linked, only that Google account signs in.
     if (user.google_sub !== null && user.google_sub !== sub) return refuse('google-hesap-farkli');
     const session = await newSession(db, user.id, 'web', now);
+    // R11: a pending password request for this email, made by anyone who typed it
+    // in, is not proof of the address; the verified Google owner takes the row
+    // over: the password goes, every earlier session ends, the Google name stays.
+    const takeover = user.status === 'pending' && user.google_sub === null && user.signup_via === 'password';
+    const link = takeover
+      ? [
+          db.prepare(
+            `UPDATE users SET google_sub = ?2, pw_hash = NULL, pw_salt = NULL, signup_via = 'google', name = ?3
+             WHERE id = ?1 AND status = 'pending' AND google_sub IS NULL AND signup_via = 'password'`,
+          ).bind(user.id, sub, cleanName(claims.name) ?? user.name),
+          db.prepare('DELETE FROM sessions WHERE user_id = ?1 AND (SELECT google_sub FROM users WHERE id = ?1) = ?2').bind(user.id, sub),
+        ]
+      : [
+          db.prepare('UPDATE users SET google_sub = ?2 WHERE id = ?1 AND google_sub IS NULL').bind(user.id, sub),
+          db.prepare('DELETE FROM sessions WHERE user_id = ? AND expires_at <= ?').bind(user.id, now),
+        ];
     let inserted: D1Result | undefined;
     try {
       [, , inserted] = await db.batch([
-        db.prepare('UPDATE users SET google_sub = ?2 WHERE id = ?1 AND google_sub IS NULL').bind(user.id, sub),
-        db.prepare('DELETE FROM sessions WHERE user_id = ? AND expires_at <= ?').bind(user.id, now),
+        ...link,
         // The session exists only if, after the link, the account is still enabled and linked to this sub.
         db.prepare(
           `INSERT INTO sessions (token_hash, user_id, created_at, expires_at, last_seen_at, client)

@@ -384,6 +384,26 @@ describe('Google sign-in', () => {
     expect((await me(again)).status).toBe(200);
   });
 
+  it('a verified Google sign-in takes over a pending password sign-up made for its email (pre-hijack)', async () => {
+    // The attacker asks to join with the victim's address and a password they know.
+    const key = b64url(await sha256('ernation-test:attacker'));
+    const salt = b64url(crypto.getRandomValues(new Uint8Array(16)));
+    const squat = await post('/auth/signup', { email: 'victim@example.test', name: 'Saldırgan', key, salt }, { 'CF-Connecting-IP': '198.51.100.77' });
+    expect(squat.status).toBe(200);
+    const attacker = pair(cookie(squat, 'ern_session'));
+    const before = await userRow('victim@example.test');
+    expect((await get('/auth/me', attacker)).status).toBe(200);
+
+    // The owner of the address signs in with Google: same row, Google only, the attacker is out.
+    const res = await signIn('victim@example.test', 'sub-victim', { claims: { name: 'Gerçek Kişi' } });
+    expect(res.headers.get('location')).toBe('/');
+    expect((await me(res)).body.user).toMatchObject({ email: 'victim@example.test', name: 'Gerçek Kişi', status: 'pending', has_password: false, has_google: true });
+    const after = await env.DB.prepare('SELECT id, status, signup_via, google_sub, pw_hash, pw_salt FROM users WHERE email = ?').bind('victim@example.test').first();
+    expect(after).toEqual({ id: before!.id, status: 'pending', signup_via: 'google', google_sub: 'sub-victim', pw_hash: null, pw_salt: null });
+    expect((await get('/auth/me', attacker)).status).toBe(401);
+    expect((await post('/auth/login', { email: 'victim@example.test', key })).status).toBe(401);
+  });
+
   it('a Google sub already linked to another account cannot join a new invite', async () => {
     await invite('linked-a@example.test', 'member');
     await invite('linked-b@example.test', 'member');

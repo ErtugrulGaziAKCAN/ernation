@@ -28,14 +28,48 @@ describe('POST /auth/signup', () => {
     expect(((await me.json()) as { user: { status: string } }).user.status).toBe('pending');
   });
 
-  it('sign-up with an invited email (any letter case) applies the invite', async () => {
+  it('password sign-up with a live member invite (any letter case) → 409 invite_use_link; the invite stays usable', async () => {
     const inv = await send('POST', '/auth/invite', owner, { email: 'New@Example.com', role: 'member' });
     expect(inv.status).toBe(200);
     const res = await signup('new@example.com');
-    expect(await res.json()).toEqual({ status: 'active' });
-    expect(await row('new@example.com')).toMatchObject({ role: 'member', status: 'active' });
+    expect(res.status).toBe(409);
+    expect(await res.json()).toEqual({ error: 'Bu e-postaya davet gönderildi; davet bağlantısını kullanın.', code: 'invite_use_link' });
+    expect(res.headers.get('set-cookie')).toBeNull();
+    expect(await row('new@example.com')).toBeNull();
     const used = await env.DB.prepare('SELECT used_at FROM invites WHERE email = ?').bind('new@example.com').first<{ used_at: number | null }>();
-    expect(used?.used_at).not.toBeNull();
+    expect(used?.used_at).toBeNull();
+  });
+
+  it('an owner invite cannot be claimed by a password sign-up → 409 invite_use_link, no account', async () => {
+    const inv = await send('POST', '/auth/invite', owner, { email: 'co-owner@example.test', role: 'owner' });
+    expect(inv.status).toBe(200);
+    const res = await signup('co-owner@example.test');
+    expect(res.status).toBe(409);
+    expect(((await res.json()) as { code: string }).code).toBe('invite_use_link');
+    expect(await row('co-owner@example.test')).toBeNull();
+  });
+
+  it('a pending sign-in with the password answers the account status', async () => {
+    const c = creds();
+    const res = await send('POST', '/auth/signup', null, { email: 'status@example.test', name: 'Bekleyen', ...c }, { 'CF-Connecting-IP': '198.51.100.250' });
+    expect(res.status).toBe(200);
+    const login = await send('POST', '/auth/login', null, { email: 'status@example.test', key: c.key });
+    expect(login.status).toBe(200);
+    expect(((await login.json()) as { user: { status: string } }).user).toMatchObject({ email: 'status@example.test', status: 'pending' });
+  });
+
+  it('a sign-up appends a workspace change and moves meta.seq, so admins refetch the request badge', async () => {
+    const seq = async () => Number((await env.DB.prepare(`SELECT value FROM meta WHERE key = 'seq'`).first<{ value: string }>())!.value);
+    const before = await seq();
+    const res = await signup('badge@example.test');
+    expect(res.status).toBe(200);
+    expect(await seq()).toBe(before + 1);
+    const ch = await env.DB.prepare('SELECT page_id, kind, acl_id, actor_id FROM changes WHERE seq = ?').bind(before + 1).first();
+    const id = (await env.DB.prepare('SELECT id FROM users WHERE email = ?').bind('badge@example.test').first<{ id: string }>())!.id;
+    expect(ch).toEqual({ page_id: '', kind: 'workspace', acl_id: 'w', actor_id: id });
+    // A refused sign-up appends nothing.
+    expect((await signup('badge@example.test')).status).toBe(409);
+    expect(await seq()).toBe(before + 1);
   });
 
   it('sign-up with an existing account email (case variant) → 409 account_exists', async () => {
