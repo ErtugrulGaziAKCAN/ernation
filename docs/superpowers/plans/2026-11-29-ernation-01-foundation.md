@@ -39,7 +39,7 @@ Her plan bir öncekinin bittiği yerden başlar; Plan 2–9 bu plan bittikten ve
 - Davet bağlantısı 7 gün geçerli, tek kullanımlık.
 - Çalışma alanı rolleri (Notion'daki gibi): `owner` (çalışma alanı sahibi), `membership_admin` (üye/misafir ekler-çıkarır), `member`, `guest` (yalnız kendisiyle paylaşılan sayfaları görür; teamspace'e ve "herkes" iznine giremez).
 - Sayfa izin seviyeleri (artan sırada): `none`, `view`, `comment`, `edit_content` (yalnız veritabanı satırları ve değerleri), `edit`, `full` (düzenle + paylaş). Bir kişinin bir sayfadaki izni, sahip olduğu bütün yollardan (kişi, teamspace üyeliği, herkes) gelen en geniş seviyedir.
-- Gizlilik: özel bölümdeki bir sayfa ve altı yalnız sahibine görünür; çalışma alanı sahibi dahil hiç kimse onu ağaçta, değişiklik günlüğünde, aramada, sekmede ya da bir hata mesajında göremez (görünmeyen sayfa her uçta `404` alır, `403` değil).
+- Gizlilik: özel bölümdeki bir sayfa ve altı yalnız sahibine görünür (sahibi onu belirli kişilerle paylaşmadıkça; paylaşılan kişi yalnız o sayfayı görür); çalışma alanı sahibi dahil hiç kimse onu ağaçta, değişiklik günlüğünde, aramada, sekmede ya da bir hata mesajında göremez (görünmeyen sayfa her uçta `404` alır, `403` değil).
 - Teamspace erişimi: `open` (her üye görür ve katılır), `closed` (listede görünür, davetle katılınır), `private` (üye olmayana görünmez). Teamspace'ler silinmez, arşivlenir.
 - Silme: çöp kutusu 30 gün.
 - Arayüz metinleri Türkçe ve tek dosyada (`web/src/i18n/tr.ts`).
