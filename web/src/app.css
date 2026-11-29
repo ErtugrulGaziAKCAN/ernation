@@ -646,7 +646,12 @@ body.resizing {
   background: var(--button-hover);
   color: var(--text-secondary);
 }
+.page-title-heading {
+  margin: 0;
+  font: inherit;
+}
 .page-title {
+  display: block;
   margin: 0;
   padding: 3px var(--title-padding-x);
   font-size: var(--title-size);

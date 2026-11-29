@@ -101,7 +101,7 @@ export function PageView({ page }: { page: TreePage }) {
 /** The title: plain text, saved 300 ms after typing stops and on blur; the sidebar and tab follow as you type. */
 function PageTitle({ page, editable }: { page: TreePage; editable: boolean }) {
   const m = useT();
-  const ref = useRef<HTMLHeadingElement>(null);
+  const ref = useRef<HTMLSpanElement>(null);
   const timer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const pending = useRef<string | null>(null);
 
@@ -132,34 +132,37 @@ function PageTitle({ page, editable }: { page: TreePage; editable: boolean }) {
     };
   }, [page.id]);
 
+  // The heading holds the editable title (a heading cannot itself be a textbox); the heading's name is the title.
   return (
-    <h1
-      ref={ref}
-      className="page-title"
-      data-testid="page-title"
-      data-placeholder={m.page.titlePlaceholder}
-      contentEditable={editable ? 'plaintext-only' : false}
-      suppressContentEditableWarning
-      spellCheck
-      role="textbox"
-      aria-label={m.page.titlePlaceholder}
-      aria-readonly={!editable}
-      onInput={(e) => {
-        const el = e.currentTarget;
-        if (!el.textContent) el.textContent = '';
-        const title = (el.textContent ?? '').replace(/\n/g, ' ');
-        pending.current = title;
-        patchLocalPage(page.id, { title });
-        if (timer.current) clearTimeout(timer.current);
-        timer.current = setTimeout(() => void flush(), SAVE_MS);
-      }}
-      onBlur={() => void flush()}
-      onKeyDown={(e) => {
-        if (e.key === 'Enter') {
-          e.preventDefault();
-          e.currentTarget.blur();
-        }
-      }}
-    />
+    <h1 className="page-title-heading">
+      <span
+        ref={ref}
+        className="page-title"
+        data-testid="page-title"
+        data-placeholder={m.page.titlePlaceholder}
+        contentEditable={editable ? 'plaintext-only' : false}
+        suppressContentEditableWarning
+        spellCheck
+        role="textbox"
+        aria-label={m.page.titlePlaceholder}
+        aria-readonly={!editable}
+        onInput={(e) => {
+          const el = e.currentTarget;
+          if (!el.textContent) el.textContent = '';
+          const title = (el.textContent ?? '').replace(/\n/g, ' ');
+          pending.current = title;
+          patchLocalPage(page.id, { title });
+          if (timer.current) clearTimeout(timer.current);
+          timer.current = setTimeout(() => void flush(), SAVE_MS);
+        }}
+        onBlur={() => void flush()}
+        onKeyDown={(e) => {
+          if (e.key === 'Enter') {
+            e.preventDefault();
+            e.currentTarget.blur();
+          }
+        }}
+      />
+    </h1>
   );
 }
