@@ -1,0 +1,16 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024">
+  <!-- ErNation app icon: our own drawing (spec §2). A white box turned 4° so its top-left corner sits
+       higher, a black depth slab behind it, a 6% (61/1024) black outline and a serif E drawn as a path.
+       The faint white rim keeps the box's edge visible on dark backgrounds; on light ones it vanishes. -->
+  <g transform="rotate(4 512 512)" stroke-linejoin="round">
+    <g opacity="0.16" fill="#fff" stroke="#fff" stroke-width="73">
+      <rect x="194" y="197" width="660" height="660" rx="90"/>
+      <rect x="170" y="167" width="660" height="660" rx="90"/>
+    </g>
+    <g stroke="#111" stroke-width="61">
+      <rect x="194" y="197" width="660" height="660" rx="90" fill="#111"/>
+      <rect x="170" y="167" width="660" height="660" rx="90" fill="#fff"/>
+    </g>
+    <path fill="#111" transform="translate(506 497) scale(0.92) translate(-521 -512)" d="M352 312H672V416H656Q652 364 612 352H506Q476 352 476 382V492H586V460H612V560H586V528H476V642Q476 672 506 672H626Q660 664 664 588H690V712H352V676H376Q400 676 400 652V372Q400 348 376 348H352Z"/>
+  </g>
+</svg>

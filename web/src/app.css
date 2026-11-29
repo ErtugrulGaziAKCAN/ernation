@@ -1003,18 +1003,12 @@ body.resizing {
   width: 100%;
   max-width: 320px;
 }
+/* The app icon (web/public/favicon.svg), decorative: the title names the app. */
 .auth-mark {
-  display: flex;
-  align-items: center;
-  justify-content: center;
+  display: block;
   width: 44px;
   height: 44px;
   margin-bottom: 16px;
-  border-radius: var(--radius-block);
-  background: var(--text);
-  color: var(--bg);
-  font-size: 22px;
-  font-weight: 700;
 }
 .auth-title {
   margin: 0;

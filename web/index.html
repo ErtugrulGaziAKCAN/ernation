@@ -4,7 +4,12 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>ErNation</title>
-    <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
+    <!-- PNG icons first, the SVG last with sizes="any": browsers then take the SVG (drawn for 16 px)
+         for tabs and the PNGs where a raster is needed. Rebuild the rasters with `npm run icons`. -->
+    <link rel="icon" href="/icon-192.png" type="image/png" sizes="192x192" />
+    <link rel="icon" href="/icon-512.png" type="image/png" sizes="512x512" />
+    <link rel="icon" href="/favicon.svg" type="image/svg+xml" sizes="any" />
+    <link rel="apple-touch-icon" href="/apple-touch-icon.png" sizes="180x180" />
     <!-- Theme and language before the first paint (same rules as src/theme.ts and src/i18n/index.ts),
          so dark mode does not flash white and <html lang> is right from the start.
          No Content-Security-Policy is set today; adding one needs this script's hash. -->
