@@ -1,4 +1,4 @@
-// usage: node test/room.mjs <host> <phase>   (phase: first | after-sleep | after-deploy)
+// usage: node test/room.mjs <host> <phase>   (phase: first | quick | after-sleep | after-deploy)
 import * as Y from "yjs";
 import WebSocket from "ws";
 import YProvider from "y-partyserver/provider";
@@ -18,7 +18,15 @@ const synced = (c) => new Promise((res, rej) => { if (c.provider.synced) return 
 let failed = 0;
 const check = (name, ok, extra = "") => { console.log(`${ok ? "PASS" : "FAIL"} ${name} ${extra}`); if (!ok) failed++; };
 
-if (phase === "first") {
+if (phase === "quick") {
+  // write and disconnect well before the 2 s debounce
+  const a = client();
+  await synced(a);
+  a.text.insert(0, EXPECT);
+  await sleep(300);
+  a.provider.destroy();
+  await sleep(500);
+} else if (phase === "first") {
   const a = client(), b = client();
   await Promise.all([synced(a), synced(b)]);
   a.text.insert(0, EXPECT);

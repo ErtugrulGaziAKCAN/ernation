@@ -10,6 +10,9 @@ export class Room extends YServer {
   // Save 2 s after the last edit, at the latest 30 s after the first unsaved edit.
   static callbackOptions = { debounceWait: 2000, debounceMaxWait: 30000 };
 
+  private dirty = false;
+  private via = "debounce";
+
   private sql() {
     return (this as any).ctx.storage.sql as SqlStorage;
   }
@@ -32,9 +35,14 @@ export class Room extends YServer {
     console.log(`ROOM_START n=${cur.v}`);
     const row = this.sql().exec("SELECT state FROM ydoc WHERE id = 1").toArray()[0] as { state: ArrayBuffer } | undefined;
     if (row) Y.applyUpdate(this.document, new Uint8Array(row.state));
+    this.dirty = false;
+    // after the load: only real edits mark the room dirty
+    this.document.on("update", () => { this.dirty = true; });
   }
 
   async onSave() {
+    if (!this.dirty) return; // nothing changed since the last save
+    this.dirty = false;
     const state = Y.encodeStateAsUpdate(this.document);
     const cur = this.sql().exec(
       "INSERT INTO ydoc (id, state) VALUES (1, ?) ON CONFLICT(id) DO UPDATE SET state = excluded.state",
@@ -42,15 +50,21 @@ export class Room extends YServer {
     );
     cur.toArray();
     this.bump("saves", 1);
-    console.log(`ROOM_SAVE bytes=${state.byteLength} rowsWritten=${cur.rowsWritten}`);
+    console.log(`ROOM_SAVE via=${this.via} bytes=${state.byteLength} rowsWritten=${cur.rowsWritten}`);
   }
 
   // The installed y-partyserver only saves on a debounce; also save when the last client leaves.
+  // In hibernate mode the closing socket may still be listed by getConnections() inside onClose,
+  // so it is excluded by id.
   onClose(connection: any, code: number, reason: string, wasClean: boolean) {
     super.onClose(connection, code, reason, wasClean);
-    let n = 0;
-    for (const _ of this.getConnections()) n++;
-    if (n === 0) this.onSave().catch((e) => console.error("close save failed", e));
+    let others = 0;
+    for (const c of this.getConnections()) if (c.id !== connection.id) others++;
+    console.log(`ROOM_CLOSE others=${others} dirty=${this.dirty}`);
+    if (others === 0 && this.dirty) {
+      this.via = "close";
+      this.onSave().catch((e) => console.error("close save failed", e)).finally(() => { this.via = "debounce"; });
+    }
   }
 
   onRequest(): Response {

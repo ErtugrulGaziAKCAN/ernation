@@ -144,7 +144,12 @@ Notion **Formüller 2.0**'ın tamamı; formül metinleri Notion'dan aynen kopyal
 ## 9. Birlikte düzenleme ve canlı güncelleme
 
 - Sayfa açılınca istemci `PageRoom` DO'suna WebSocket ile bağlanır (`y-partyserver`); DO uyku modunu kullanır.
-- **Onaylı desen (deneme B, `spikes/yjs-room`):** `PageRoom extends YServer`, `static options = { hibernate: true }`, `static callbackOptions = { debounceWait: 2000, debounceMaxWait: 30000 }`; `onLoad` DO SQLite'taki tek satırlık Yjs durumunu `Y.applyUpdate(this.document, ...)` ile yükler, `onSave` `Y.encodeStateAsUpdate` ile aynı satırı günceller (kayıt başına 1 satır yazımı). Sürüm 2.2.0 yalnız debounce ile kaydeder; son istemci çıkınca kayıt için `onClose` ezilir. 120 sn uykudan ve yeniden dağıtımdan sonra 200 karakter aynen geldi; oda mesajı başına CPU ~0-3 ms.
+- **Onaylı desen (deneme B, `spikes/yjs-room`, `y-partyserver` 2.2.0):**
+  - `PageRoom extends YServer`; `static options = { hibernate: true }`; `static callbackOptions = { debounceWait: 2000, debounceMaxWait: 30000 }`. `onLoad` DO SQLite'taki Yjs durumunu `Y.applyUpdate(this.document, ...)` ile yükler, `onSave` `Y.encodeStateAsUpdate` ile tek satırı günceller (kayıt başına 1 satır yazımı).
+  - Kütüphane yalnız debounce ile kaydeder. Son istemci çıkınca kayıt için `onClose` ezilir: kapanan soketi kimliğiyle dışlayıp kalan bağlantıyı sayar (hibernate'te `getConnections()` kapanan soketi de listeleyebilir) ve yalnız değişiklik varsa (kirli bayrak) kaydeder. Kanıt: 300 ms'de yaz-çık (debounce'tan önce) → kuyrukta `ROOM_SAVE via=close`; 123 sn uykudan sonra 200 karakter okundu; değişmemiş odanın kapanışı kayıt yazmadı.
+  - `onLoad` uykudan her uyanışta ve yeniden dağıtımda çalışır; yinelenebilir (idempotent) yazılmalı.
+  - Ölçüm: 120 sn uyku ve yeniden dağıtımdan sonra durum korundu; WebSocket mesajı başına CPU ort. 0,5 ms (en çok 3 ms).
+  - Bilinen sınır: bağlı eşler varken, son düzenlemeden <2 sn sonra oda bellekten atılır ya da yeniden dağıtılırsa o düzenleme debounce'a (bellekte) bağlıdır; istemciler yeniden bağlanıp durumu geri gönderir, ama hiçbir istemci kalmadıysa kayıp olabilir.
 - DO Yjs güncellemelerini birleştirir; değişiklik varsa 30 sn'de bir ve son istemci çıkınca D1'e `content_md/content_text` ve kendi depolamasına Yjs durumu yazar.
 - Tablo satırı değişiklikleri `Workspace` DO üzerinden açık istemcilere yayınlanır; bağlantı koparsa istemci `/api/changes?since=N` ile açığı kapatır.
 - MCP ile yapılan içerik değişiklikleri açık bir oda varsa odaya Yjs güncellemesi olarak uygulanır, yoksa doğrudan kaydedilir.
