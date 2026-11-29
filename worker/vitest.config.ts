@@ -7,7 +7,8 @@ export default defineConfig({
   plugins: [
     cloudflareTest({
       wrangler: { configPath: './wrangler.jsonc' },
-      miniflare: { bindings: { TEST_MIGRATIONS: migrations } },
+      // BOOTSTRAP_SECRET is a fake test value; the real one is a Worker secret.
+      miniflare: { bindings: { TEST_MIGRATIONS: migrations, BOOTSTRAP_SECRET: 'test-bootstrap' } },
     }),
   ],
   test: { setupFiles: ['./test/apply-migrations.ts'] },
