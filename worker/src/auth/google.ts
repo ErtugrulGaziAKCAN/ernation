@@ -6,6 +6,7 @@ import type { GoogleRefusal } from '@ernation/shared';
 import { cleanName, errorBody, normalizeEmail, type Role } from './http';
 import { BOOTSTRAP, claimInviteForNewUser } from './invites';
 import { newSession, setSessionCookie } from './session';
+import { createPendingUser } from './signup';
 
 // Google sign-in (spec §7): OpenID Connect authorization code flow with PKCE
 // S256, state and nonce. Only an email that already has an account, or has a
@@ -172,11 +173,22 @@ google.get('/callback', async (c) => {
     sessionToken = session.token;
   } else {
     const inv = inviteRes?.results[0] as { token_hash: string; page_id: string | null } | undefined;
-    if (!inv) return refuse('davet-yok');
     const name = cleanName(claims.name) ?? cleanName(email.slice(0, email.indexOf('@'))) ?? email;
-    const r = await claimInviteForNewUser(db, { hash: inv.token_hash, email, pageId: inv.page_id }, { name, pwSalt: null, pwHash: null, googleSub: sub }, now);
-    if (!r.ok) return refuse(r.reason === 'sub_taken' ? 'google-hesap-farkli' : 'davet-kullanilmis');
-    sessionToken = r.sessionToken;
+    if (!inv) {
+      // No account and no invite: self sign-up, a pending account (spec §7).
+      const p = await createPendingUser(
+        db,
+        { email, name, pwSalt: null, pwHash: null, googleSub: sub, via: 'google' },
+        c.req.header('CF-Connecting-IP') ?? 'unknown',
+        now,
+      );
+      if (!p.ok) return refuse(p.reason === 'closed' ? 'kayit-kapali' : p.reason === 'limited' ? 'kayit-sinirli' : 'google-hesap-farkli');
+      sessionToken = p.sessionToken;
+    } else {
+      const r = await claimInviteForNewUser(db, { hash: inv.token_hash, email, pageId: inv.page_id }, { name, pwSalt: null, pwHash: null, googleSub: sub }, now);
+      if (!r.ok) return refuse(r.reason === 'sub_taken' ? 'google-hesap-farkli' : 'davet-kullanilmis');
+      sessionToken = r.sessionToken;
+    }
   }
   setSessionCookie(c, sessionToken);
   return c.redirect(flow.next, 302);

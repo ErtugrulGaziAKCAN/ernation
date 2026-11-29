@@ -31,6 +31,8 @@ export const ERRORS = {
   invite_role_owner_only: 'Bu rolle yalnız çalışma alanı sahibi davet edebilir.',
   page_invite_guest_only: 'Sayfa daveti yalnız misafir için olur.',
   account_exists: 'Bu e-postayla kayıtlı bir hesap zaten var.',
+  signup_closed: 'Bu çalışma alanı şu an yalnız davetle katılım kabul ediyor.',
+  signup_limited: 'Çok fazla kayıt isteği var; daha sonra deneyin.',
   account_exists_retry: 'Bu e-postayla kayıtlı bir hesap zaten var; yeniden deneyin.',
   account_not_found: 'Bu e-postayla kayıtlı bir hesap yok.',
   account_disabled: 'Bu hesap devre dışı.',
@@ -159,5 +161,7 @@ export const GOOGLE_REFUSALS = [
   'google-hata', // code exchange or ID token check failed
   'google-suresi-doldu', // the 10-minute flow cookie is gone (expired or missing)
   'google-kapali', // Google sign-in is not configured
+  'kayit-kapali', // self sign-up is closed
+  'kayit-sinirli', // too many sign-up requests (per address or pending)
 ] as const;
 export type GoogleRefusal = (typeof GOOGLE_REFUSALS)[number];

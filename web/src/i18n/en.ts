@@ -38,6 +38,8 @@ export const en: Messages = {
     'google-hata': 'Couldn’t sign in with Google. Try again.',
     'google-suresi-doldu': 'Google sign-in timed out. Try again.',
     'google-kapali': 'Google sign-in isn’t enabled in this workspace. Log in with your password.',
+    'kayit-kapali': 'This workspace currently accepts members by invitation only.',
+    'kayit-sinirli': 'Too many sign-up requests; try again later.',
   } satisfies Record<GoogleRefusal, string>,
   errors: {
     // General
@@ -62,6 +64,8 @@ export const en: Messages = {
     invite_role_owner_only: 'Only the workspace owner can invite with this role.',
     page_invite_guest_only: 'Page invites are for guests only.',
     account_exists: 'An account with this email already exists.',
+    signup_closed: 'This workspace currently accepts members by invitation only.',
+    signup_limited: 'Too many sign-up requests; try again later.',
     account_exists_retry: 'An account with this email already exists; try again.',
     account_not_found: 'There is no account with this email.',
     account_disabled: 'This account is deactivated.',

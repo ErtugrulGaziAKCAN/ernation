@@ -38,6 +38,8 @@ export const tr = {
     'google-hata': 'Google ile giriş yapılamadı. Yeniden deneyin.',
     'google-suresi-doldu': 'Google ile girişin süresi doldu. Yeniden deneyin.',
     'google-kapali': 'Google ile giriş bu çalışma alanında açık değil. Şifrenizle giriş yapın.',
+    'kayit-kapali': 'Bu çalışma alanı şu an yalnız davetle katılım kabul ediyor.',
+    'kayit-sinirli': 'Çok fazla kayıt isteği var; daha sonra deneyin.',
   } satisfies Record<GoogleRefusal, string>,
   /** The text for each server error code; {name} is filled from the answer's params. */
   errors: ERRORS,

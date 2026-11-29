@@ -229,10 +229,38 @@ describe('Google sign-in', () => {
     expect((await userRow('wide@example.test'))?.role).toBe('member');
   });
 
-  it('a Google account with no invite and no user is refused', async () => {
+  it('a Google account with no invite and no user becomes a pending guest, never an active member', async () => {
     const res = await signIn('nobody@example.test', 'sub-nobody');
-    expectRefused(res, 'davet-yok');
-    expect(await userRow('nobody@example.test')).toBeNull();
+    expect(res.headers.get('location')).toBe('/');
+    expect(await userRow('nobody@example.test')).toMatchObject({ role: 'guest' });
+  });
+
+  it('Google sign-in with no account and no invite creates a pending account (signup_via google)', async () => {
+    const res = await signIn('self.google@example.test', 'sub-self');
+    expect(res.status).toBe(302);
+    expect(res.headers.get('location')).toBe('/');
+    const u = await env.DB.prepare('SELECT role, status, signup_via, google_sub, pw_hash FROM users WHERE email = ?')
+      .bind('self.google@example.test').first<Record<string, unknown>>();
+    expect(u).toMatchObject({ role: 'guest', status: 'pending', signup_via: 'google', google_sub: 'sub-self', pw_hash: null });
+    expect((await me(res)).body.user?.status).toBe('pending');
+  });
+
+  it('Google sign-in with no account and no invite when sign-up is closed is refused (kayit-kapali)', async () => {
+    await env.DB.prepare(`INSERT INTO meta (key, value) VALUES ('signup_open', '0') ON CONFLICT (key) DO UPDATE SET value = '0'`).run();
+    try {
+      expectRefused(await signIn('closed.google@example.test', 'sub-closed'), 'kayit-kapali');
+      expect(await userRow('closed.google@example.test')).toBeNull();
+    } finally {
+      await env.DB.prepare(`DELETE FROM meta WHERE key = 'signup_open'`).run();
+    }
+  });
+
+  it('Google sign-in with no account and no invite when limited is refused (kayit-sinirli)', async () => {
+    const day = new Date().toISOString().slice(0, 10);
+    await env.DB.prepare(`INSERT INTO register_quota (day, key, n) VALUES (?1, 'signup:unknown', 5) ON CONFLICT (day, key) DO UPDATE SET n = 5`).bind(day).run();
+    expectRefused(await signIn('limited.google@example.test', 'sub-limited'), 'kayit-sinirli');
+    expect(await userRow('limited.google@example.test')).toBeNull();
+    await env.DB.prepare(`DELETE FROM register_quota WHERE key = 'signup:unknown'`).run();
   });
 
   it('a mismatched state is refused', async () => {
@@ -372,8 +400,9 @@ describe('Google sign-in', () => {
   it('an expired invite does not let a Google account in', async () => {
     await invite('late@example.test', 'member');
     await env.DB.prepare('UPDATE invites SET expires_at = expires_at - ? WHERE email = ?').bind(8 * DAY, 'late@example.test').run();
-    expectRefused(await signIn('late@example.test', 'sub-late'), 'davet-yok');
-    expect(await userRow('late@example.test')).toBeNull();
+    // The expired invite is ignored: the account is a pending guest, not the invited member.
+    expect((await signIn('late@example.test', 'sub-late')).headers.get('location')).toBe('/');
+    expect(await userRow('late@example.test')).toMatchObject({ role: 'guest' });
   });
 
   it('two racing Google sign-ins on one invite create one account', async () => {

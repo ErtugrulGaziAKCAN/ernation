@@ -5,6 +5,7 @@ import { cleanName, fail, jsonBody, normalizeEmail, requireJson, ROLES, UUID, ty
 import { requireInviteablePage } from '../acl/share';
 import { google } from './google';
 import { createInvite, createReset, inviteUrl, joinInvite, PAGE_LEVELS } from './invites';
+import { createPendingUser } from './signup';
 import { checkLogin, clearAttempts, hashKey, parseKey, parseSalt, saltFor } from './password';
 import { clearSessionCookie, isAgent, newSession, requireUser, sessionToken, setSessionCookie } from './session';
 
@@ -90,6 +91,26 @@ auth.post('/join', async (c) => {
   const { user, sessionToken: token } = await joinInvite(c.env.DB, { token: b.token as string, name, key, salt });
   setSessionCookie(c, token);
   return c.json({ user });
+});
+
+auth.post('/signup', async (c) => {
+  const b = await body(c);
+  const email = emailOf(b.email);
+  const name = cleanName(b.name) ?? fail(400, 'name_required');
+  const key = parseKey(b.key) ?? fail(400, 'invalid_key');
+  const salt = parseSalt(b.salt) ?? fail(400, 'invalid_salt');
+  const r = await createPendingUser(
+    c.env.DB,
+    { email, name, pwSalt: salt, pwHash: await hashKey(key), googleSub: null, via: 'password' },
+    c.req.header('CF-Connecting-IP') ?? 'unknown',
+  );
+  if (!r.ok) {
+    if (r.reason === 'closed') fail(403, 'signup_closed');
+    if (r.reason === 'limited') fail(429, 'signup_limited');
+    fail(409, 'account_exists');
+  }
+  setSessionCookie(c, r.sessionToken);
+  return c.json({ status: r.status });
 });
 
 auth.post('/login', async (c) => {
