@@ -113,11 +113,16 @@ export function Sidebar(props: { user: User; model: Model; activePageId: string 
           </SidebarSection>
         )}
         {!isGuest && (
-          <SidebarSection id="teamspaces" label={m.sidebar.teamspaces} onAdd={() => openTeamspaceView({ kind: 'create' })} addLabel={m.sidebar.addTeamspace}>
+          <SidebarSection
+            id="teamspaces"
+            label={m.sidebar.teamspaces}
+            onAdd={() => openTeamspaceView({ kind: 'create' })}
+            addLabel={m.sidebar.addTeamspace}
+            footer={<NavRow icon={<LayoutGrid size={16} />} label={m.sidebar.browseTeamspaces} muted onClick={() => openTeamspaceView({ kind: 'browse' })} />}
+          >
             {model.teamspaces.map((ts) => (
               <TeamspaceTree key={ts.id} ts={ts} ctx={ctx} />
             ))}
-            <NavRow icon={<LayoutGrid size={16} />} label={m.sidebar.browseTeamspaces} muted onClick={() => openTeamspaceView({ kind: 'browse' })} />
           </SidebarSection>
         )}
         {model.shared.length > 0 && (

@@ -16,10 +16,12 @@ export function SidebarSection(props: {
   onDragOver?: (e: DragEvent<HTMLDivElement>) => void;
   onDrop?: (e: DragEvent<HTMLDivElement>) => void;
   dropping?: boolean;
+  /** A control under the tree (e.g. "Teamspace'lere göz at"): outside role="tree", which holds tree items only. */
+  footer?: ReactNode;
   children: ReactNode;
 }) {
   const m = useT();
-  const { id, label, onAdd, addLabel, onDragOver, onDrop, dropping, children } = props;
+  const { id, label, onAdd, addLabel, onDragOver, onDrop, dropping, footer, children } = props;
   const collapsed = !!collapsedSections.use()[id];
   return (
     <section className="sidebar-section" data-testid={`section-${id}`} aria-label={label}>
@@ -36,9 +38,12 @@ export function SidebarSection(props: {
         )}
       </div>
       {!collapsed && (
-        <div className="section-body" role="tree" aria-label={label}>
-          {children}
-        </div>
+        <>
+          <div className="section-body" role="tree" aria-label={label}>
+            {children}
+          </div>
+          {footer}
+        </>
       )}
     </section>
   );
