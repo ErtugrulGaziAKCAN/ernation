@@ -12,20 +12,30 @@ import { purgeTrash } from './pages/write';
 import { invites } from './users/invites';
 import { users } from './users/routes';
 import { workspace } from './workspace';
-import { authorize } from './oauth/authorize';
+import { authorize, unexpectedPage } from './oauth/authorize';
 import { connections } from './oauth/connections';
 import { providerFor } from './oauth/provider';
 import { purgeRegisterQuota, registerAllowed, registerRefused } from './oauth/register-cap';
 
 const app = new Hono<AppEnv>();
 
-// Known errors keep their status and JSON body; anything else is a JSON 500
-// that does not leak the cause (it goes to the Worker log instead).
+// Known errors keep their status and JSON body; anything else is a 500 that
+// does not leak the cause (it goes to the Worker log instead): JSON for API
+// callers, an HTML page for the consent page's browser.
 app.onError((err, c) => {
   if (err instanceof HTTPException) return err.getResponse();
   console.error(err);
-  return c.json(errorBody('unexpected'), 500);
+  return unexpected(c.req.raw);
 });
+
+/** The 500 for a failure nobody handled, in the caller's format. */
+function unexpected(request: Request): Response {
+  if (new URL(request.url).pathname === '/authorize') return unexpectedPage();
+  return new Response(JSON.stringify(errorBody('unexpected')), {
+    status: 500,
+    headers: { 'content-type': 'application/json', 'cache-control': 'no-store' },
+  });
+}
 
 // Unknown /api and /auth routes answer in JSON like every other error there
 // (other paths are the web app's static files and never reach the Worker).
@@ -55,21 +65,36 @@ app.route('/', authorize);
  */
 const appHandler: ExportedHandler<Env> = { fetch: (req, env, ctx) => app.fetch(req, env, ctx) };
 
+/**
+ * Outside Hono (the registration cap, the provider, /mcp) an uncaught error
+ * would be the platform's bare error page; callers get the same 500 as inside.
+ */
+async function handleFetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
+  try {
+    return await serve(request, env, ctx);
+  } catch (e) {
+    console.error(e);
+    return unexpected(request);
+  }
+}
+
+async function serve(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
+  const url = new URL(request.url);
+  // Unauthenticated client registration spends KV writes: capped per address and per day first.
+  if (url.pathname === '/register' && request.method === 'POST') {
+    const verdict = await registerAllowed(env.DB, request.headers.get('cf-connecting-ip') ?? 'unknown');
+    if (!verdict.ok) return registerRefused(verdict.retryAfter);
+  }
+  // The provider sets its helpers (env.OAUTH_PROVIDER: consent, revoke) only when env has none, and
+  // workerd hands every request of an isolate the same env object: without a copy per request, a
+  // second hostname (a preview URL, a custom domain) would get the first hostname's helpers and
+  // bind its grants to the wrong /mcp. The copy is shallow (bindings are shared, not cloned).
+  const requestEnv: Env = { ...env, OAUTH_PROVIDER: undefined };
+  return providerFor(url.origin, appHandler).fetch(request, requestEnv, ctx);
+}
+
 export default {
-  async fetch(request, env, ctx) {
-    const url = new URL(request.url);
-    // Unauthenticated client registration spends KV writes: capped per address and per day first.
-    if (url.pathname === '/register' && request.method === 'POST') {
-      const verdict = await registerAllowed(env.DB, request.headers.get('cf-connecting-ip') ?? 'unknown');
-      if (!verdict.ok) return registerRefused(verdict.retryAfter);
-    }
-    // The provider sets its helpers (env.OAUTH_PROVIDER: consent, revoke) only when env has none, and
-    // workerd hands every request of an isolate the same env object: without a copy per request, a
-    // second hostname (a preview URL, a custom domain) would get the first hostname's helpers and
-    // bind its grants to the wrong /mcp. The copy is shallow (bindings are shared, not cloned).
-    const requestEnv: Env = { ...env, OAUTH_PROVIDER: undefined };
-    return providerFor(url.origin, appHandler).fetch(request, requestEnv, ctx);
-  },
+  fetch: handleFetch,
   /**
    * Daily cron (wrangler.jsonc triggers): empties trash older than 30 days, drops expired sessions,
    * stale login backoff rows and past days' registration counters.

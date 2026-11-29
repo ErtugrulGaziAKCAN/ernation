@@ -3,6 +3,7 @@ import { McpServer, preloadSchemas, type McpRequestContext } from '@modelcontext
 import pkg from '../../package.json';
 import { ACCESS_TOKEN, userFromTokenHash, type AuthUser } from '../auth/session';
 import { sha256Hex } from '../auth/crypto';
+import { errorBody } from '../auth/http';
 import type { Env } from '../env';
 import { userFromGrant } from '../oauth/connections';
 import instructions from './instructions.md';
@@ -107,10 +108,16 @@ function invalidToken(origin: string) {
 export const mcpApi = {
   async fetch(request: Request, env: Env, ctx: ExecutionContext & { props?: McpProps; auth?: { token?: unknown } }): Promise<Response> {
     const origin = new URL(request.url).origin;
-    const me = await callerOf(env.DB, ctx.props, ctx.auth);
-    if (!me) return invalidToken(origin);
-    callers.set(request, { db: env.DB, me, origin });
-    return handler(request, env, ctx);
+    try {
+      const me = await callerOf(env.DB, ctx.props, ctx.auth);
+      if (!me) return invalidToken(origin);
+      callers.set(request, { db: env.DB, me, origin });
+      return await handler(request, env, ctx);
+    } catch (e) {
+      // D1 down while resolving the caller, or a failure the SDK let through: JSON, never the platform's page.
+      console.error(e);
+      return new Response(JSON.stringify(errorBody('unexpected')), { status: 500, headers: { 'content-type': 'application/json', 'cache-control': 'no-store' } });
+    }
   },
 };
 
