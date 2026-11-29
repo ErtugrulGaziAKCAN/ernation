@@ -38,6 +38,29 @@ jobs:
             e2e/.report
             e2e/.results
           retention-days: 7
+  sweep:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+      - run: npm ci
+      - run: npx playwright install --with-deps chromium
+      # The app-wide UI sweep (e2e/sweep): every screen × light/dark × tr/en × 1280×800, 1440×900, 1920×1080.
+      - run: npm run sweep
+      # The summary page (pass/fail per screen, cell and check), the failing screenshots and the raw results.
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: ui-sweep
+          path: |
+            e2e/.sweep/index.html
+            e2e/.sweep/failures
+            e2e/.sweep/results
+          retention-days: 7
   secrets:
     runs-on: ubuntu-latest
     steps:

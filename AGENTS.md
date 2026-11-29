@@ -29,6 +29,7 @@ npm test                    # every workspace's unit tests (shared, worker, web)
 npm run typecheck           # tsc for worker and web
 npm run build -w web        # the web bundle (wrangler also runs it before dev/deploy)
 npm run e2e                 # Playwright: builds web, starts wrangler dev on a fresh local D1, runs e2e/*.spec.ts
+npm run sweep               # the app-wide UI sweep: every screen × light/dark × tr/en × 3 sizes → e2e/.sweep/index.html
 npm run dev                 # wrangler dev for manual checks
 ```
 
@@ -66,5 +67,5 @@ Work test-first: write the failing test, run it and see it fail for the right re
 
 - Conventional, short, imperative: `feat(mcp): …`, `fix(pages): …`, `perf(sync): …`, `test(e2e): …`, `docs(plan): …`, `refactor(i18n): …`. Use the message a plan task gives.
 - End with the co-author line the session gives you (for Claude: `Co-Authored-By: Claude …`).
-- Small, focused commits; never commit generated output (`web/dist`, `.wrangler`, `e2e/.state`, `e2e/.results`) or `.dev.vars`.
+- Small, focused commits; never commit generated output (`web/dist`, `.wrangler`, `e2e/.state`, `e2e/.results`, `e2e/.sweep`) or `.dev.vars`.
 - Push when the task or the owner says so; CI (`.github/workflows/ci.yml`: typecheck, tests, build, e2e, gitleaks) must be green.

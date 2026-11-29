@@ -1,0 +1,352 @@
+import { expect, type Page } from '@playwright/test';
+import { en } from '../../web/src/i18n/en';
+import { tr, type Messages } from '../../web/src/i18n/tr';
+import { OWNER } from '../helpers';
+import type { Person, Seed } from './seed';
+
+// Every screen of the app the sweep visits, and how to get there from a
+// fresh load. Each matrix cell (theme × language × size) opens every screen
+// in a fresh state and runs the checks of checks.ts on it. A later plan adds
+// its screens here: { name, who, open } and, only for an answer the screen
+// provokes on purpose, `expected` (patterns of "<status> <METHOD> <path>").
+// Texts come from the UI's own catalogs, so the same steps work in Turkish
+// and English.
+
+export type Ctx = { m: Messages; seed: Seed; cell: string };
+export type Screen = {
+  name: string;
+  /** Whose saved session the screen opens with; 'anon' is signed out. */
+  who: Person | 'anon';
+  open: (page: Page, ctx: Ctx) => Promise<void>;
+  /** ≥ 400 answers this screen causes on purpose. */
+  expected?: RegExp[];
+};
+
+export const catalog = (lang: 'tr' | 'en'): Messages => (lang === 'tr' ? tr : en);
+
+const NO_PAGE = '00000000-0000-4000-8000-000000000000';
+const sidebar = (page: Page) => page.getByTestId('sidebar');
+const navButton = (page: Page, label: string) => sidebar(page).getByRole('button', { name: label, exact: true });
+const pageRow = (page: Page, title: string) => sidebar(page).locator(`[data-testid="section-teamspaces"] [data-testid="page-row"][data-title="${title}"] > .row`).first();
+const tsRow = (page: Page, name: string) => sidebar(page).locator(`[data-testid="teamspace-row"][data-name="${name}"] > .row`);
+
+/** The signed-in app on a path, loaded (sidebar and, on a page, its title). */
+async function app(page: Page, path: string) {
+  await page.goto(path);
+  await expect(sidebar(page)).toBeVisible({ timeout: 15_000 });
+  if (path.startsWith('/p/')) await expect(page.getByTestId('page-title').or(page.getByTestId('page-not-found'))).toBeVisible();
+}
+
+async function share(page: Page, ctx: Ctx, pageId: string) {
+  await app(page, `/p/${pageId}`);
+  await page.getByTestId('topbar').getByRole('button', { name: ctx.m.topbar.share, exact: true }).click();
+  await expect(page.getByRole('dialog', { name: ctx.m.share.title }).getByTestId('share-list')).toBeVisible();
+}
+
+async function settings(page: Page, ctx: Ctx, tab: keyof Messages['settings']['tabs'], testId: string) {
+  await app(page, '/');
+  await navButton(page, ctx.m.sidebar.settings).click();
+  const win = page.getByRole('dialog', { name: ctx.m.settings.title });
+  await win.getByRole('tab', { name: ctx.m.settings.tabs[tab], exact: true }).click();
+  await expect(win.getByTestId(testId)).toBeVisible();
+  return win;
+}
+
+async function people(page: Page, ctx: Ctx, tab: 'members' | 'guests' | 'invites') {
+  const win = await settings(page, ctx, 'people', 'settings-people');
+  await win.getByRole('tab', { name: new RegExp(`^${ctx.m.settings.peopleTabs[tab]}`) }).click();
+  await expect(win.locator('[data-testid="person-row"], [data-testid="invite-row"]').first()).toBeVisible();
+  return win;
+}
+
+async function teamspaceSettings(page: Page, ctx: Ctx, tab: 'general' | 'members' | 'permissions') {
+  await app(page, '/');
+  await navButton(page, ctx.m.sidebar.browseTeamspaces).click();
+  const browse = page.getByRole('dialog', { name: ctx.m.teamspace.browse });
+  await browse.locator('[data-testid="ts-browse-row"][data-name="Genel"]').getByRole('button', { name: ctx.m.teamspace.settings }).click();
+  const win = page.getByRole('dialog', { name: ctx.m.teamspace.settingsTitle('Genel') });
+  await win.getByRole('tab', { name: ctx.m.teamspace.tabs[tab], exact: true }).click();
+  if (tab === 'members') await expect(win.locator('[data-testid="ts-member"]').first()).toBeVisible();
+  if (tab === 'permissions') await expect(win.getByTestId('ts-level-owners')).toBeVisible();
+  if (tab === 'general') await expect(win.getByLabel(ctx.m.teamspace.name)).toHaveValue('Genel');
+}
+
+async function account(page: Page, ctx: Ctx, button: string, dialog: string) {
+  const win = await settings(page, ctx, 'account', 'settings-account');
+  await win.getByRole('button', { name: button, exact: true }).click();
+  await expect(page.getByRole('dialog', { name: dialog })).toBeVisible();
+}
+
+async function hoverButton(page: Page, row: ReturnType<typeof pageRow>, label: string) {
+  await row.hover();
+  await row.getByRole('button', { name: label, exact: true }).click();
+}
+
+const b64url = (b: Uint8Array) => Buffer.from(b).toString('base64url');
+
+export const SCREENS: Screen[] = [
+  // ---- signed out ----
+  {
+    name: 'login',
+    who: 'anon',
+    open: async (page, { m }) => {
+      await page.goto('/login');
+      await expect(page.getByRole('button', { name: m.login.submit })).toBeVisible();
+    },
+  },
+  {
+    name: 'login-google-error',
+    who: 'anon',
+    open: async (page) => {
+      await page.goto('/login?error=davet-yok');
+      await expect(page.getByRole('alert')).toBeVisible();
+    },
+  },
+  {
+    name: 'login-wrong-password',
+    who: 'anon',
+    // An unknown address per cell, so the login backoff of one cell never slows another.
+    expected: [/^401 POST \/auth\/login$/],
+    open: async (page, { m, cell }) => {
+      await page.goto('/login');
+      await page.getByLabel(m.login.email).fill(`sweep-${cell}@ernation.test`);
+      await page.getByLabel(m.login.password).fill('yanlis-sifre-123');
+      await page.getByRole('button', { name: m.login.submit }).click();
+      await expect(page.getByRole('alert')).toBeVisible({ timeout: 15_000 });
+    },
+  },
+  {
+    name: 'join',
+    who: 'anon',
+    open: async (page, { m }) => {
+      await page.goto(`/join#${'A'.repeat(43)}`);
+      await expect(page.getByLabel(m.join.name)).toBeVisible();
+    },
+  },
+  {
+    name: 'join-no-token',
+    who: 'anon',
+    open: async (page) => {
+      await page.goto('/join');
+      await expect(page.getByRole('alert')).toBeVisible();
+    },
+  },
+
+  // ---- the shell and pages (owner) ----
+  {
+    name: 'home',
+    who: 'owner',
+    open: async (page, { m }) => {
+      await app(page, '/');
+      await navButton(page, m.sidebar.home).click();
+      await expect(page.getByTestId('home-view')).toBeVisible();
+    },
+  },
+  { name: 'page-teamspace', who: 'owner', open: (page, { seed }) => app(page, `/p/${seed.plan}`) },
+  { name: 'page-nested', who: 'owner', open: (page, { seed }) => app(page, `/p/${seed.child}`) },
+  { name: 'page-long-title', who: 'owner', open: (page, { seed }) => app(page, `/p/${seed.long}`) },
+  { name: 'page-private', who: 'owner', open: (page, { seed }) => app(page, `/p/${seed.privatePage}`) },
+  {
+    name: 'page-not-found',
+    who: 'owner',
+    open: async (page) => {
+      await app(page, `/p/${NO_PAGE}`);
+      await expect(page.getByTestId('page-not-found')).toBeVisible();
+    },
+  },
+  {
+    name: 'icon-picker',
+    who: 'owner',
+    open: async (page, { m, seed }) => {
+      await app(page, `/p/${seed.plan}`);
+      await page.getByRole('button', { name: m.emoji.title, exact: true }).click();
+      await expect(page.getByRole('dialog', { name: m.emoji.title })).toBeVisible();
+    },
+  },
+  {
+    name: 'page-menu',
+    who: 'owner',
+    open: async (page, { m, seed }) => {
+      await app(page, `/p/${seed.plan}`);
+      await page.getByTestId('topbar').getByRole('button', { name: m.topbar.more }).click();
+      await expect(page.getByRole('menu', { name: 'Ekip Planı' })).toBeVisible();
+    },
+  },
+  {
+    name: 'row-menu',
+    who: 'owner',
+    open: async (page, { m, seed }) => {
+      await app(page, `/p/${seed.plan}`);
+      await hoverButton(page, pageRow(page, 'İş Ağacı 🧪'), m.sidebar.more);
+      await expect(page.getByRole('menu', { name: 'İş Ağacı 🧪' })).toBeVisible();
+    },
+  },
+  {
+    name: 'teamspace-menu',
+    who: 'owner',
+    open: async (page, { m }) => {
+      await app(page, '/');
+      await hoverButton(page, tsRow(page, 'Genel'), m.sidebar.teamspaceMore);
+      await expect(page.getByRole('menu', { name: 'Genel' })).toBeVisible();
+    },
+  },
+  {
+    name: 'workspace-menu',
+    who: 'owner',
+    open: async (page, { m }) => {
+      await app(page, '/');
+      await sidebar(page).getByRole('button', { name: m.sidebar.workspaceMenu }).click();
+      await expect(page.getByRole('menu', { name: m.sidebar.workspaceMenu })).toBeVisible();
+    },
+  },
+  {
+    name: 'inbox',
+    who: 'owner',
+    open: async (page, { m }) => {
+      await app(page, '/');
+      await navButton(page, m.sidebar.inbox).click();
+      await expect(page.getByRole('dialog', { name: m.inbox.title })).toBeVisible();
+    },
+  },
+  {
+    name: 'trash',
+    who: 'owner',
+    open: async (page, { m }) => {
+      await app(page, '/');
+      await navButton(page, m.sidebar.trash).click();
+      await expect(page.getByRole('dialog', { name: m.trash.title }).getByTestId('trash-item')).toHaveCount(2);
+    },
+  },
+  {
+    name: 'toast',
+    who: 'owner',
+    open: async (page, { m, seed }) => {
+      await app(page, `/p/${seed.plan}`);
+      await page.getByTestId('topbar').getByRole('button', { name: m.topbar.more }).click();
+      await page.getByRole('menuitem', { name: m.rowMenu.copyLink }).click();
+      await expect(page.locator('.toast')).toBeVisible();
+    },
+  },
+
+  // ---- sharing ----
+  { name: 'share-teamspace-page', who: 'owner', open: (page, ctx) => share(page, ctx, ctx.seed.plan) },
+  { name: 'share-private-page', who: 'owner', open: (page, ctx) => share(page, ctx, ctx.seed.shared) },
+  {
+    name: 'share-level-menu',
+    who: 'owner',
+    open: async (page, ctx) => {
+      await share(page, ctx, ctx.seed.shared);
+      await page.getByRole('button', { name: ctx.m.share.levelOf('Üye Kişi') }).click();
+      await expect(page.getByRole('menu', { name: ctx.m.share.levelMenu })).toBeVisible();
+    },
+  },
+  { name: 'share-read-only', who: 'member', open: (page, ctx) => share(page, ctx, ctx.seed.shared) },
+
+  // ---- teamspaces ----
+  {
+    name: 'teamspace-browser',
+    who: 'owner',
+    open: async (page, { m }) => {
+      await app(page, '/');
+      await navButton(page, m.sidebar.browseTeamspaces).click();
+      await expect(page.getByRole('dialog', { name: m.teamspace.browse }).getByTestId('ts-browse-row')).toHaveCount(3);
+    },
+  },
+  {
+    name: 'teamspace-create',
+    who: 'owner',
+    open: async (page, { m }) => {
+      await app(page, '/');
+      const header = sidebar(page).getByTestId('section-teamspaces').locator('.section-header');
+      await header.hover();
+      await header.getByRole('button', { name: m.sidebar.addTeamspace }).click();
+      await expect(page.getByRole('dialog', { name: m.teamspace.create })).toBeVisible();
+    },
+  },
+  { name: 'teamspace-settings-general', who: 'owner', open: (page, ctx) => teamspaceSettings(page, ctx, 'general') },
+  { name: 'teamspace-settings-members', who: 'owner', open: (page, ctx) => teamspaceSettings(page, ctx, 'members') },
+  { name: 'teamspace-settings-permissions', who: 'owner', open: (page, ctx) => teamspaceSettings(page, ctx, 'permissions') },
+
+  // ---- the settings window ----
+  { name: 'settings-account', who: 'owner', open: async (page, ctx) => void (await settings(page, ctx, 'account', 'settings-account')) },
+  { name: 'settings-preferences', who: 'owner', open: async (page, ctx) => void (await settings(page, ctx, 'preferences', 'settings-preferences')) },
+  {
+    name: 'settings-connections',
+    who: 'owner',
+    open: async (page, ctx) => {
+      const win = await settings(page, ctx, 'connections', 'settings-tokens');
+      await expect(win.getByTestId('token-row')).toHaveCount(1);
+      await expect(win.getByTestId('connected-app-row')).toHaveCount(1);
+    },
+  },
+  { name: 'settings-workspace', who: 'owner', open: async (page, ctx) => void (await settings(page, ctx, 'workspace', 'settings-workspace')) },
+  { name: 'settings-people-members', who: 'owner', open: async (page, ctx) => void (await people(page, ctx, 'members')) },
+  { name: 'settings-people-guests', who: 'owner', open: async (page, ctx) => void (await people(page, ctx, 'guests')) },
+  { name: 'settings-people-invites', who: 'owner', open: async (page, ctx) => void (await people(page, ctx, 'invites')) },
+  {
+    name: 'settings-invite-dialog',
+    who: 'owner',
+    open: async (page, ctx) => {
+      const win = await people(page, ctx, 'members');
+      await win.getByRole('button', { name: ctx.m.settings.addMembers }).click();
+      await expect(page.getByRole('dialog', { name: ctx.m.settings.inviteTitle })).toBeVisible();
+    },
+  },
+  {
+    name: 'settings-role-menu',
+    who: 'owner',
+    open: async (page, ctx) => {
+      const win = await people(page, ctx, 'members');
+      await win.getByRole('button', { name: ctx.m.settings.roleOf('Üye Kişi') }).click();
+      await expect(page.getByRole('menu', { name: ctx.m.settings.roleOf('Üye Kişi') })).toBeVisible();
+    },
+  },
+  { name: 'settings-teamspaces', who: 'owner', open: async (page, ctx) => void (await settings(page, ctx, 'teamspaces', 'settings-teamspaces')) },
+  { name: 'dialog-change-password', who: 'owner', open: (page, ctx) => account(page, ctx, ctx.m.settings.changePassword, ctx.m.settings.changePassword) },
+  { name: 'confirm-logout-all', who: 'owner', open: (page, ctx) => account(page, ctx, ctx.m.settings.logoutAll, ctx.m.settings.logoutAllConfirm) },
+  {
+    name: 'confirm-remove-password',
+    who: 'owner',
+    open: async (page, ctx) => {
+      // "Şifreyi kaldır" shows only with a linked Google account, which the local run cannot link:
+      // this screen alone sees /auth/me with has_google = true (the dialog itself is client-side).
+      await page.route('**/auth/me', async (route) => {
+        const res = await route.fetch();
+        const body = (await res.json()) as { user: Record<string, unknown> };
+        await route.fulfill({ response: res, json: { ...body, user: { ...body.user, has_google: true } } });
+      });
+      await account(page, ctx, ctx.m.settings.removePassword, ctx.m.settings.removePasswordConfirm);
+    },
+  },
+  {
+    name: 'confirm-demote-self',
+    who: 'owner',
+    open: async (page, ctx) => {
+      const win = await people(page, ctx, 'members');
+      await win.getByRole('button', { name: ctx.m.settings.roleOf(OWNER.name) }).click();
+      await page.getByRole('menu', { name: ctx.m.settings.roleOf(OWNER.name) }).getByRole('menuitemradio', { name: new RegExp(`^${ctx.m.settings.roles.member}`) }).first().click();
+      await expect(page.getByRole('dialog', { name: ctx.m.settings.demoteTitle })).toBeVisible();
+    },
+  },
+
+  // ---- the AI connector's consent page (server-rendered, Turkish and English together) ----
+  {
+    name: 'oauth-consent',
+    who: 'owner',
+    open: async (page, { seed }) => {
+      const challenge = b64url(new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(b64url(crypto.getRandomValues(new Uint8Array(32)))))));
+      const q = new URLSearchParams({ response_type: 'code', client_id: seed.clientId, redirect_uri: seed.redirect, code_challenge: challenge, code_challenge_method: 'S256', state: 'sweep' });
+      await page.goto(`/authorize?${q}`);
+      await expect(page.getByRole('button', { name: 'İzin ver · Allow' })).toBeVisible();
+    },
+  },
+
+  // ---- other people ----
+  {
+    name: 'member-settings-people',
+    who: 'member',
+    open: async (page, ctx) => void (await people(page, ctx, 'members')),
+  },
+  { name: 'guest-shell', who: 'guest', open: (page, { seed }) => app(page, `/p/${seed.shared}`) },
+  { name: 'guest-settings', who: 'guest', open: async (page, ctx) => void (await settings(page, ctx, 'account', 'settings-account')) },
+];

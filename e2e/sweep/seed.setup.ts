@@ -1,0 +1,101 @@
+import { expect, test } from '@playwright/test';
+import { writeFileSync } from 'node:fs';
+import { apiIn, joinViaUi, MEMBER, OWNER, row, secret, sidebar } from '../helpers';
+import { GUEST, LONG_TEAMSPACE, LONG_TITLE, SEED_FILE, stateFile, type Seed } from './seed';
+
+// The sweep's one rich workspace, made once per run on the fresh local D1 of
+// e2e/serve.mjs: an owner, a member and a guest; three teamspaces (open,
+// closed, and one with a long name); teamspace, private and shared pages
+// (one with a long title, nested children, icons); favorites; recents; two
+// pages in the trash; a pending invite; an access token; and an AI app
+// connected through the OAuth consent page. Every matrix cell reuses it
+// through the saved sessions (storage state) of the three people.
+
+const REDIRECT = `http://localhost:${process.env.E2E_PORT ?? 8799}/e2e-callback`;
+const b64url = (b: Uint8Array) => Buffer.from(b).toString('base64url');
+
+type Page = { id: string };
+type Ts = { id: string };
+
+test('seed the sweep workspace', async ({ browser }) => {
+  test.setTimeout(180_000);
+  const ctx = await browser.newContext({ locale: 'tr-TR', viewport: { width: 1280, height: 800 } });
+  const owner = await ctx.newPage();
+  await owner.goto('/login');
+  const boot = await apiIn<{ url: string }>(owner, 'POST', '/auth/invite', { email: OWNER.email }, { 'x-bootstrap': secret() });
+  await joinViaUi(owner, boot.url, OWNER);
+
+  const ts = async (name: string, access: 'open' | 'closed') => (await apiIn<{ teamspace: Ts }>(owner, 'POST', '/api/teamspaces', { name, access })).teamspace.id;
+  const genel = await ts('Genel', 'open');
+  const closed = await ts('Kapalı Ekip', 'closed');
+  await ts(LONG_TEAMSPACE, 'open');
+
+  const page = async (parent: { kind: 'teamspace' | 'private' | 'page'; id: string }, title: string, icon?: string) =>
+    (await apiIn<{ page: Page }>(owner, 'POST', '/api/pages', { parent, title, ...(icon ? { icon } : {}) })).page.id;
+  const me = (await apiIn<{ user: { id: string } }>(owner, 'GET', '/auth/me')).user.id;
+  const priv = { kind: 'private' as const, id: me };
+
+  const tree = await page({ kind: 'teamspace', id: genel }, 'İş Ağacı 🧪');
+  const child = await page({ kind: 'page', id: tree }, 'Birinci alt');
+  await page({ kind: 'page', id: tree }, 'İkinci alt');
+  const plan = await page({ kind: 'teamspace', id: genel }, 'Ekip Planı', '📋');
+  const long = await page({ kind: 'teamspace', id: genel }, LONG_TITLE);
+  await page({ kind: 'teamspace', id: closed }, 'Kapalı Not');
+  const privatePage = await page(priv, 'Özel Not', '🔒');
+  const shared = await page(priv, 'Paylaşılan Not', '🤝');
+  for (const title of ['Eski Taslak', 'Silinen Toplantı Notları']) {
+    await apiIn(owner, 'DELETE', `/api/pages/${await page({ kind: 'teamspace', id: genel }, title)}`);
+  }
+  await apiIn(owner, 'PUT', `/api/favorites/${plan}`, {});
+  await apiIn(owner, 'PUT', `/api/favorites/${privatePage}`, {});
+
+  // The member joins; the shared page is theirs to read (comment level); the guest joins through its share invite.
+  const memberInvite = await apiIn<{ url: string }>(owner, 'POST', '/auth/invite', { email: MEMBER.email, role: 'member' });
+  const memberCtx = await browser.newContext({ locale: 'tr-TR', viewport: { width: 1280, height: 800 } });
+  const member = await memberCtx.newPage();
+  await member.goto('/login');
+  await joinViaUi(member, memberInvite.url, MEMBER);
+  const memberId = (await apiIn<{ user: { id: string } }>(member, 'GET', '/auth/me')).user.id;
+  await apiIn(owner, 'PUT', `/api/pages/${shared}/share`, { principal: `u:${memberId}`, level: 'comment' });
+  const guestInvite = await apiIn<{ url: string }>(owner, 'PUT', `/api/pages/${shared}/share`, { principal: GUEST.email, level: 'view' });
+  const guestCtx = await browser.newContext({ locale: 'tr-TR', viewport: { width: 1280, height: 800 } });
+  const guest = await guestCtx.newPage();
+  await guest.goto('/login');
+  await joinViaUi(guest, guestInvite.url, GUEST);
+  // A pending workspace invite for Bekleyen davetler; an access token for Bağlantılar.
+  await apiIn(owner, 'POST', '/auth/invite', { email: 'bekleyen@ernation.test', role: 'member' });
+  await apiIn(owner, 'POST', '/api/tokens', { label: 'Sweep ajanı' });
+
+  // An AI app connected through the consent page (as in mcp.spec.ts), for Bağlı uygulamalar.
+  const reg = await owner.request.post('/register', {
+    data: { client_name: 'Sweep Ajanı', redirect_uris: [REDIRECT], token_endpoint_auth_method: 'none', grant_types: ['authorization_code', 'refresh_token'], response_types: ['code'] },
+  });
+  expect(reg.status()).toBe(201);
+  const { client_id: clientId } = (await reg.json()) as { client_id: string };
+  const challenge = b64url(new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(b64url(crypto.getRandomValues(new Uint8Array(32)))))));
+  await owner.goto(`/authorize?${new URLSearchParams({ response_type: 'code', client_id: clientId, redirect_uri: REDIRECT, code_challenge: challenge, code_challenge_method: 'S256', state: 'seed' })}`);
+  await Promise.all([owner.waitForRequest((r) => r.url().startsWith(REDIRECT)), owner.getByRole('button', { name: 'İzin ver · Allow' }).click()]);
+
+  // Recents (kept per browser): the owner opens a few pages; İş Ağacı stays expanded.
+  for (const id of [long, shared, tree]) {
+    await owner.goto(`/p/${id}`);
+    await expect(owner.getByTestId('page-title')).toBeVisible();
+  }
+  const treeRow = row(owner, 'İş Ağacı 🧪').locator('> .row');
+  await treeRow.hover();
+  await treeRow.getByRole('button', { name: 'Aç', exact: true }).click();
+  await expect(row(owner, 'Birinci alt')).toBeVisible();
+  await owner.goto('/');
+  await expect(sidebar(owner)).toBeVisible();
+  await member.goto(`/p/${shared}`);
+  await expect(member.getByTestId('page-title')).toHaveText('Paylaşılan Not');
+  await guest.goto(`/p/${shared}`);
+  await expect(guest.getByTestId('page-title')).toHaveText('Paylaşılan Not');
+
+  await ctx.storageState({ path: stateFile('owner') });
+  await memberCtx.storageState({ path: stateFile('member') });
+  await guestCtx.storageState({ path: stateFile('guest') });
+  const seed: Seed = { clientId, redirect: REDIRECT, genel, closed, tree, child, plan, long, privatePage, shared };
+  writeFileSync(SEED_FILE, JSON.stringify(seed, null, 2));
+  await Promise.all([ctx.close(), memberCtx.close(), guestCtx.close()]);
+});
