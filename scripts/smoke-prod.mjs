@@ -2,12 +2,19 @@
 // Production smoke test (Plan 1 Task 14, R24). Read-mostly: it checks the
 // live Worker from outside, like a browser would, and changes only one thing:
 // a throwaway member joins with an invite link the owner made for it, reads
-// the tree, and is then disabled by the owner in the app (the script waits
-// and checks that the member's session stops working).
+// the tree, uses the MCP connector with an access token it makes for itself
+// (initialize, tools/list, create-pages in its own private section, search,
+// fetch, trash-page; the token is revoked at the end), and is then disabled by
+// the owner in the app (the script waits and checks that the member's session
+// stops working). It also reads the OAuth discovery documents the Claude app
+// starts from. Every request's wall time is printed; Worker CPU is read from
+// `wrangler tail` beside it (docs/KURULUM.md §7).
 //
 // It never reads local files, secrets or environment credentials: the only
 // input is the owner's single-use invite link, and the member's password is
 // random bytes that leave this process only as the KDF output the app expects.
+// The member's access token is never printed; if the script cannot revoke it,
+// it says so (disabling the member, the last step, refuses it anyway).
 //
 // Usage:
 //   node scripts/smoke-prod.mjs [--base https://ernation.chairman-atlas.workers.dev] [--invite '<link>'] [--no-member]
@@ -33,6 +40,12 @@ function check(name, ok, detail = '') {
   console.log(`${ok ? 'GEÇTİ ' : 'KALDI '} ${name}${detail ? ` — ${detail}` : ''}`);
 }
 
+/** Wall time per route (method + path without the query), slowest kept, printed at the end. */
+const timings = new Map();
+function timed(route, ms) {
+  timings.set(route, Math.max(timings.get(route) ?? 0, ms));
+}
+
 /** A request with timing; `cookie` is the member's session cookie when signed in. */
 async function call(method, path, { body, cookie, redirect = 'manual' } = {}) {
   const t0 = performance.now();
@@ -48,11 +61,53 @@ async function call(method, path, { body, cookie, redirect = 'manual' } = {}) {
   });
   const text = await res.text();
   const ms = Math.round(performance.now() - t0);
+  timed(`${method} ${path.split('?')[0].replace(/[0-9a-f]{8}-[0-9a-f-]{27}/g, ':id')}`, ms);
   let json = null;
   try {
     json = JSON.parse(text);
   } catch {}
   return { res, status: res.status, text, json, ms };
+}
+
+let rpcId = 1;
+/**
+ * One MCP JSON-RPC call over Streamable HTTP (the 2025-era lane Claude Code
+ * uses), read from a JSON body or the first SSE `data:` event. `token` is the
+ * member's access token (never printed) or null for the unauthenticated check.
+ */
+async function mcpCall(token, method, params = {}) {
+  const t0 = performance.now();
+  const res = await fetch(`${base}/mcp`, {
+    method: 'POST',
+    headers: {
+      'content-type': 'application/json',
+      accept: 'application/json, text/event-stream',
+      'mcp-protocol-version': '2025-06-18',
+      ...(token ? { authorization: `Bearer ${token}` } : {}),
+    },
+    body: JSON.stringify({ jsonrpc: '2.0', id: rpcId++, method, params }),
+  });
+  const text = await res.text();
+  const ms = Math.round(performance.now() - t0);
+  timed(`MCP ${method === 'tools/call' ? `tools/call ${params.name}` : method}`, ms);
+  let body = null;
+  try {
+    const sse = (res.headers.get('content-type') ?? '').includes('text/event-stream');
+    const data = sse ? text.split('\n').find((l) => l.startsWith('data:'))?.slice(5) : text;
+    body = data ? JSON.parse(data) : null;
+  } catch {}
+  return { res, status: res.status, body, ms };
+}
+
+/** tools/call: the tool's JSON result (or error result) and the time. */
+async function tool(token, name, args = {}) {
+  const r = await mcpCall(token, 'tools/call', { name, arguments: args });
+  const result = r.body?.result;
+  let data = null;
+  try {
+    data = JSON.parse(result?.content?.map((c) => c.text).join('') ?? 'null');
+  } catch {}
+  return { ok: r.status === 200 && result && result.isError !== true, status: r.status, data, ms: r.ms };
 }
 
 const b64url = (bytes) => Buffer.from(bytes).toString('base64url');
@@ -93,6 +148,63 @@ async function signedOut() {
     `${h2.get('content-security-policy') ?? 'CSP yok'}`);
   const g = await call('GET', '/auth/google/callback?state=x&code=y');
   check('süresi dolmuş Google akışı girişe yönlendiriyor', g.status === 302 && /\/login\?error=google-suresi-doldu/.test(g.res.headers.get('location') ?? ''), `${g.status}`);
+
+  // The MCP connector's OAuth discovery, as the Claude app reads it before "Connect".
+  const as = await call('GET', '/.well-known/oauth-authorization-server');
+  const a = as.json ?? {};
+  check('GET /.well-known/oauth-authorization-server',
+    as.status === 200 && a.issuer === base && a.authorization_endpoint === `${base}/authorize` && a.token_endpoint === `${base}/token` &&
+      a.registration_endpoint === `${base}/register` && (a.code_challenge_methods_supported ?? []).includes('S256'),
+    `${as.status}, ${as.ms} ms`);
+  const pr = await call('GET', '/.well-known/oauth-protected-resource/mcp');
+  check('GET /.well-known/oauth-protected-resource/mcp',
+    pr.status === 200 && pr.json?.resource === `${base}/mcp` && (pr.json?.authorization_servers ?? []).includes(base),
+    `${pr.status}, ${pr.ms} ms`);
+  const anon = await mcpCall(null, 'tools/list');
+  check('oturumsuz POST /mcp 401 + Bearer resource_metadata',
+    anon.status === 401 && (anon.res.headers.get('www-authenticate') ?? '').includes(`resource_metadata="${base}/.well-known/oauth-protected-resource/mcp"`),
+    `${anon.status}, ${anon.ms} ms`);
+}
+
+/**
+ * The MCP connector with the throwaway member's own access token (made through
+ * its session, as Settings › Erişim anahtarları does). The token stays in this
+ * process: never printed, revoked at the end.
+ */
+async function mcp(cookie) {
+  const made = await call('POST', '/api/tokens', { body: { label: 'smoke-prod (silinecek)' }, cookie });
+  const token = made.json?.token;
+  const tokenId = made.json?.id;
+  check('erişim anahtarı oluşturuldu (gösterilmez)', made.status === 200 && typeof token === 'string' && typeof tokenId === 'string', `${made.status}, ${made.ms} ms`);
+  if (!token) return;
+  try {
+    const init = await mcpCall(token, 'initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'ernation-smoke', version: '0' } });
+    check('MCP initialize (ilk MCP isteği)', init.status === 200 && init.body?.result?.serverInfo?.name === 'ErNation' && typeof init.body?.result?.instructions === 'string',
+      `${init.status}, ${init.ms} ms`);
+    const list = await mcpCall(token, 'tools/list');
+    const names = (list.body?.result?.tools ?? []).map((t) => t.name);
+    check('MCP tools/list', list.status === 200 && ['search', 'fetch', 'create-pages', 'trash-page'].every((n) => names.includes(n)), `${names.length} araç, ${list.ms} ms`);
+    const word = `smoke${randomBytes(4).toString('hex')}`;
+    const created = await tool(token, 'create-pages', { parent: { type: 'private' }, pages: [{ title: `Duman testi ${word}` }] });
+    const id = created.data?.pages?.[0]?.id;
+    check('MCP create-pages (özel bölüm)', created.ok && typeof id === 'string', `${created.status}, ${created.ms} ms`);
+    if (!id) return;
+    const found = await tool(token, 'search', { query: word });
+    check('MCP search yeni sayfayı buluyor', found.ok && (found.data?.results ?? []).some((p) => p.id === id), `${found.ms} ms`);
+    const opened = await tool(token, 'fetch', { id });
+    check('MCP fetch', opened.ok && opened.data?.id === id && opened.data?.level === 'full' && opened.data?.space?.kind === 'private', `${opened.ms} ms`);
+    const trashed = await tool(token, 'trash-page', { id });
+    check('MCP trash-page', trashed.ok, `${trashed.ms} ms`);
+    const gone = await tool(token, 'fetch', { id });
+    check('çöpteki sayfa MCP fetch ile page_not_found', !gone.ok && gone.data?.error?.code === 'page_not_found', `${gone.ms} ms`);
+  } finally {
+    const revoked = tokenId ? await call('DELETE', `/api/tokens/${tokenId}`, { cookie }) : null;
+    const after = revoked?.status === 200 ? await mcpCall(token, 'tools/list') : null;
+    check('erişim anahtarı geri alındı; MCP artık 401', revoked?.status === 200 && after?.status === 401, `${revoked?.status ?? '-'} / ${after?.status ?? '-'}`);
+    if (revoked?.status !== 200) {
+      console.log('UYARI: deneme üyesinin erişim anahtarı geri alınamadı. Üyeyi devre dışı bırakmak onu da kapatır; yine de bitince Ayarlar › Kişiler\'de üyenin devre dışı olduğundan emin olun.');
+    }
+  }
 }
 
 async function member(invite) {
@@ -125,6 +237,8 @@ async function member(invite) {
   const ch = await call('GET', `/api/changes?since=${t?.seq ?? 0}`, { cookie });
   check('GET /api/changes boşta 200', ch.status === 200 && Array.isArray(ch.json?.changes), `${ch.ms} ms, ${ch.json?.changes?.length ?? '?'} değişiklik`);
 
+  await mcp(cookie);
+
   console.log(`\nŞimdi sahip olarak uygulamada Ayarlar › Kişiler'den "${name}" (${email}) kişisini devre dışı bırakın.`);
   console.log('Betik bunu bekliyor ve kişinin oturumunun kapandığını denetleyecek (en çok 10 dk)…');
   const until = Date.now() + WAIT_DISABLE_MS;
@@ -135,6 +249,10 @@ async function member(invite) {
     await new Promise((r) => setTimeout(r, 5000));
   }
   check('devre dışı bırakılan kişinin oturumu 401', status === 401, `${status}`);
+  if (status !== 401) {
+    console.log(`\nUYARI: bekleme süresi doldu ve deneme üyesi "${name}" (${email}) hâlâ ETKİN.`);
+    console.log("Uygulamada Ayarlar › Kişiler'den bu kişiyi şimdi devre dışı bırakın; bırakılmazsa çalışma alanında açık bir hesap olarak kalır.");
+  }
   if (status === 401) {
     const again = await call('POST', '/auth/login', { body: { email, key: await deriveKey(password, s.json?.salt ?? salt) } });
     check('devre dışı kişi yeniden giremiyor', again.status === 401, `${again.status}`);
@@ -153,5 +271,7 @@ if (wantMember) {
   if (invite) await member(invite);
   else console.log('Üye adımları atlandı.');
 }
+console.log('\nYol başına en yüksek duvar süresi (ms; Worker CPU için wrangler tail çıktısındaki cpuTime):');
+for (const [route, ms] of timings) console.log(`  ${String(ms).padStart(5)}  ${route}`);
 console.log(`\n${results.length - failed}/${results.length} denetim geçti.`);
 process.exit(failed ? 1 : 0);
