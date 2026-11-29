@@ -14,16 +14,18 @@
 
 | # | Plan | Üretir |
 |---|---|---|
-| **1** | **Denemeler ve temel (bu dosya)** | Giriş, roller, teamspace'ler, özel sayfalar, paylaşım menüsü ve izin motoru, sayfa ağacı, Notion görünümlü kabuk (kenar çubuğu bölümleri, sekmeler), canlı yayın |
+| **1** | **Denemeler ve temel (bu dosya)** | Giriş, roller, teamspace'ler, özel sayfalar, paylaşım menüsü ve izin motoru, sayfa ağacı, Notion görünümlü kabuk (kenar çubuğu bölümleri, sekmeler), Türkçe/İngilizce, okunur temalar, AI bağlayıcısı (MCP) ve rehberi, uygulama çapı arayüz taraması, canlı yayın |
 | 2 | Veritabanı motoru (`shared/`) | Bütün alan türleri, ilişkiler, Formüller 2.0'ın tamamı, bütün roll-up fonksiyonları, filtre/sıralama/gruplama/hesaplama motoru, alt öğeler + Workspace DO |
 | 3 | Veritabanı görünümleri ve satır sayfası | Tablo, pano, liste, grafik, form; bağlı (linked) görünümler; satır sayfası düzeni; şablonlar; yan/orta/tam sayfa açma |
 | 4 | Editör ve birlikte düzenleme | BlockNote + sütunlar + bütün Aşama 1 blokları, slash menüsü, kısayollar, sayfa seçenekleri, sürüm geçmişi; PageRoom DO + Files DO |
 | 5 | Yorumlar, bahsetmeler, Gelen Kutusu, arama, geri bağlantılar | |
-| 6 | MCP ve Atlas bağlantısı | `/mcp` araçları, Atlas `server/sync.js` değişimi, `/chairman-memory` güncellemesi |
+| 6 | Atlas bağlantısı | Atlas `server/sync.js` değişimi, `/chairman-memory` güncellemesi (MCP bağlayıcısı Plan 1'de kurulur; her plan kendi araçlarını ekler) |
 | 7 | Masaüstü uygulaması | Electron kabuğu, sekmeler, güncelleyici, GitHub Actions sürümleri |
 | 8 | Notion'dan taşıma | `tools/migrate` + karşılaştırma raporu + prova |
 | 9 | Yedek, kota göstergesi, sağlamlaştırma | Gecelik dışa aktarma, kullanım uyarısı, son gözden geçirme |
 | 10+ | Aşama 2 | Takvim, zaman çizelgesi, galeri, harita, akış, pano görünümleri; senkron bloklar; butonlar ve otomasyonlar; web'de yayınlama; çevrimdışı; ötekiler (özellik listesinde) |
+
+Her planın bitme koşulları (kullanıcı isteği, 2026-11-29): (a) yeni ekranlar Task 18'deki uygulama çapı arayüz taramasına eklenir ve geçer; (b) yeni yetenekler MCP bağlayıcısına araç olarak eklenir ve bağlayıcı rehberi güncellenir; (c) Plan 2'den itibaren özel `chairman-atlas` reposundaki Chairman/Atlas birebir uyumluluk paketi geçer (Chairman şeması herkese açık bu repoya girmez).
 
 Her plan bir öncekinin bittiği yerden başlar; Plan 2–9 bu plan bittikten ve Aşama 0 sonuçları spec'e işlendikten sonra yazılır.
 
@@ -324,6 +326,73 @@ it('health answers ok with the version', async () => {
 - [ ] **Step 1: Failing tests:** owner changes a member to guest and the guest loses teamspace and `w` access on the next request; disabling a user ends their sessions and tokens; last owner protection; a membership_admin cannot make someone owner (403).
 - [ ] **Step 2–4:** Run → FAIL, implement, run → PASS. E2E: owner creates an invite, copies the link, a new context joins; Tokens page creates a token, shows it once, revokes it.
 - [ ] **Step 5: Commit** `feat(settings): people, guests, invites and access tokens screens`
+
+### Görev sırası notu
+
+Task 15–18, son gözden geçirmeden sonra kullanıcı isteğiyle eklendi ve Task 14'ten **önce** yapılır: 15 → 16 → 17 → 18 → 14.
+
+### Task 15: Türkçe ve İngilizce arayüz
+
+**Files:**
+- Create: `web/src/i18n/en.ts`, `web/src/i18n/index.ts` (`useT()`, dil seçimi, `<html lang>`), `web/test/i18n.test.ts`
+- Modify: `web/src/i18n/tr.ts` (tip kaynağı), arayüz bileşenleri (metinler `useT()` ile), `web/src/settings/Preferences.tsx` (Dil seçimi), `worker/src/users/routes.ts` (prefs `lang: 'tr'|'en'`), sunucu hata yanıtları (`{"error", "code"}`)
+
+**Interfaces:**
+- Produces: `type Messages = typeof tr` (en.ts aynı şekli zorunlu taşır); `useT(): Messages`; dil önceliği: `users.prefs.lang` → tarayıcı dili (`tr*` → tr, diğerleri → en) → tr; seçim anında uygulanır, yeniden yükleme gerekmez; ilk boyama için yerel kopya (tema gibi).
+- Sunucu: her hata yanıtı mevcut Türkçe `error` metnine ek olarak kararlı bir `code` taşır (ör. `page_not_found`, `forbidden`, `invite_used`); istemci `code`'u seçili dile çevirir; bilinmeyen kod için sunucunun metni gösterilir.
+
+- [ ] **Step 1: Failing tests:** `en.ts` ve `tr.ts` aynı anahtarlara sahip, boş değer yok (tip + çalışma zamanı); her sunucu hata kodu iki dilde karşılığa sahip; prefs `lang` doğrulanır (yalnız tr/en, 400); e2e: Tercihler'den English seçilince kenar çubuğu, ayarlar, paylaş menüsü, giriş hataları İngilizce; yeniden yüklemede kalır; İngilizce arayüzde hiçbir Türkçe sunucu metni görünmez (404 sayfası, 403 tostu, davet hataları).
+- [ ] **Step 2: Run** → FAIL. **Step 3: Implement.** **Step 4: Run** → PASS.
+- [ ] **Step 5: Commit** `feat(i18n): English and Turkish UI with server error codes`
+
+### Task 16: Okunur temalar (açık, koyu, sistem)
+
+**Files:**
+- Create: `web/test/contrast.test.ts`
+- Modify: `web/src/theme.css`, `docs/superpowers/specs/2026-11-29-ernation-notion-parity.md` §3 (değişen değerler ve nedeni)
+
+**Interfaces:**
+- Kural: okunurluk Notion'la birebir aynılıktan önce gelir. Her temada her metin rengi kullanıldığı her zemin üzerinde WCAG 2.1 AA: normal metin ≥ 4.5:1, 18 px+ ya da 14 px+ kalın metin ≥ 3:1, ikon ve odak halkası gibi arayüz parçaları ≥ 3:1. Devre dışı öğeler ve yer tutucular istisnadır ama yer tutucu ≥ 3:1 tutulur. Etiket/renk paleti (10 renk metin ve arka plan) da kendi zemininde ölçülür.
+
+- [ ] **Step 1: Failing test** `contrast.test.ts`: `theme.css`'ten açık ve koyu token'ları okur, kullanılan (metin, zemin) çiftlerinin listesine (testte açıkça yazılı: gövde, ikincil, üçüncül/bölüm başlığı, kenar çubuğu satırı, sekme, düğme, bağlantı, hata, 10 renkli etiket ve vurgu) kontrast hesaplar; eşik altındakileri adıyla listeler.
+- [ ] **Step 2: Run** → FAIL (beklenen: Notion'un üçüncül metni ~2.6:1 ile kalmaz).
+- [ ] **Step 3: Implement** — eşiği geçen en yakın tonu seç (renk ailesini koru), parity §3'te eski ve yeni değeri "okunurluk için" notuyla yaz; e2e px ölçümleri değişmez.
+- [ ] **Step 4: Run** → PASS; açık, koyu ve sistem kipinde ekran görüntüsü.
+- [ ] **Step 5: Commit** `fix(theme): WCAG AA contrast in light and dark themes`
+
+### Task 17: AI bağlayıcısı (MCP) ve rehberi
+
+**Files:**
+- Create: `worker/src/mcp/server.ts` (araçlar), `worker/src/mcp/instructions.md` (bağlayıcıyla gelen rehber), `worker/src/oauth/*` (yetkilendirme sayfası ve sağlayıcı bağlantısı), `worker/test/mcp.test.ts`, `worker/test/oauth.test.ts`
+- Create: `.claude-plugin/marketplace.json`, `integrations/claude-plugin/.claude-plugin/plugin.json`, `integrations/claude-plugin/.mcp.json`, `integrations/claude-plugin/skills/ernation/SKILL.md`
+- Create: `AGENTS.md` (repoda AI ile geliştirme kuralları), `CLAUDE.md` (AGENTS.md'ye yönlendirir), `docs/AI-KULLANIM.md` (Türkçe: Claude uygulaması, Claude Code, Codex, Cursor bağlama adımları)
+
+**Interfaces:**
+- `/mcp` (Streamable HTTP) iki yoldan kimlik doğrular: (a) OAuth 2.1 + dinamik istemci kaydı (`@cloudflare/workers-oauth-provider`; Claude uygulamasında "Özel bağlayıcı" olarak eklenir; onay sayfası ErNation oturumunu kullanır, kullanıcı "İzin ver" der); (b) `Authorization: Bearer ern_…` erişim anahtarı (Claude Code, Codex, Cursor). Kütüphane ikisini tek adreste taşıyamıyorsa (b) aynı araçlarla `/mcp/key` adresinde sunulur ve bu not spec §8'e yazılır.
+- Her araç çağrısı bağlayan kişinin izinleriyle çalışır (`requireLevel`/`myAclsSql` yeniden kullanılır; görünmeyen = bulunamadı); değişiklik günlüğünde yapan kişi ve bağlantı etiketi ("Claude — OAuth" ya da anahtar etiketi) görünür. OAuth ile bağlanan istemci erişim anahtarı üretemez/iptal edemez ve davet, rol, şifre uçlarına erişemez (R11/R12 ile aynı).
+- Araçlar (şimdi var olan yetenekler; Notion MCP adlarına yakın): `search` (başlıkta Türkçe katlamalı arama), `fetch` (sayfa: başlık, simge, üst zincir, alt sayfalar, seviye; içerik Plan 4'te), `create-pages`, `update-page` (başlık, simge, kilit), `move-pages`, `trash-page`, `restore-page`, `list-teamspaces`, `get-teamspace`, `get-share`, `share-page`, `unshare-page`, `list-users`, `get-self`. Her araç girdi şeması, Türkçe/İngilizce açıklama ve hata durumları taşır; `/api/tree` sıralanmamış döndüğü için araçlar konuma göre sıralar.
+- `instructions.md`: bağlayıcının AI'a verdiği rehber (İngilizce yazılır, kullanıcıya kendi dilinde yanıt verilmesini söyler): ErNation'ın modeli (teamspace/özel/paylaşılan, izin seviyeleri), "oluştur/ekle/değiştir/taşı/paylaş" isteklerinin hangi araçlarla yapılacağı, emin olunamayan silme ve paylaşımda kullanıcıya sorulması, özel sayfalara saygı. Her yeni plan araç ekledikçe bu dosya güncellenir.
+- Kota: OAuth deposu ücretsiz KV ya da D1 (karar ve günlük yazma tahmini spec §12'ye).
+
+- [ ] **Step 1: Failing tests:** MCP `tools/list` beklenen araçları ve şemaları döner; her araç izin kurallarına uyar (başkasının özel sayfası `search`/`fetch`'te görünmez, `view` seviyesindeki kullanıcı `update-page` yapamaz); erişim anahtarıyla ve OAuth jetonuyla çağrı aynı kullanıcı olarak çalışır; iptal edilen anahtar/iptal edilen OAuth izni anında reddedilir; OAuth akışı: kayıt → yetkilendirme (oturumsuz ise giriş sayfasına) → izin → jeton → `/mcp` çağrısı; OAuth istemcisi `/api/tokens` POST'ta 403.
+- [ ] **Step 2: Run** → FAIL. **Step 3: Implement.** **Step 4: Run** → PASS.
+- [ ] **Step 5:** Claude eklentisi: `claude plugin validate` (varsa) ve yerel `wrangler dev` adresine karşı Claude Code ile elle bir duman denemesi (sayfa oluştur, yeniden adlandır, paylaş, ara); sonuç raporda.
+- [ ] **Step 6: Commit** `feat(mcp): ErNation connector with OAuth and access tokens, built-in AI guide, Claude plugin`
+
+### Task 18: Uygulama çapı arayüz taraması
+
+**Files:**
+- Create: `e2e/sweep/sweep.spec.ts`, `e2e/sweep/screens.ts` (ekran listesi ve oraya nasıl gidileceği), `e2e/sweep/checks.ts`
+- Modify: `package.json` (`npm run sweep`), CI (süre izin verirse her push'ta, vermezse gecelik)
+
+**Interfaces:**
+- Ekranlar: giriş (hatalı dahil), katılma, kabuk + sayfa, 404, çöp paneli, sayfa ⋯ menüsü, simge seçici, paylaş menüsü (teamspace sayfası, özel sayfa, salt-okunur kişi), teamspace ayarları (3 sekme), teamspace tarayıcısı, ayarlar penceresinin bütün bölümleri, onay pencereleri. Yeni planlar kendi ekranlarını `screens.ts`'e ekler.
+- Her ekran × açık/koyu × tr/en × 1280×800, 1440×900, 1920×1080 için: konsol hatası yok; beklenmeyen ≥400 yanıt yok; metin kesilmesi/taşması yok (ellipsis amaçlı olanlar işaretli); üst üste binen etkileşimli öğe yok; her görünür düğme `elementFromPoint` ile tıklanabilir; `@axe-core/playwright` (MPL-2.0) renk kontrastı ve temel erişilebilirlik kuralları ihlalsiz; her ekran için tam sayfa görüntüsü ve hepsinin tek bir özet sayfası (artefakt).
+
+- [ ] **Step 1: Write the sweep** (önce bilinen bir kusurla kırmızı olduğunu göster: ör. bir metni geçici olarak taşır).
+- [ ] **Step 2: Run** → bulunan kusurları düzelt (her biri ayrı küçük commit).
+- [ ] **Step 3: Run** → PASS; özet sayfası raporda.
+- [ ] **Step 4: Commit** `test(e2e): app-wide UI sweep across themes, languages and sizes`
 
 ### Task 14: Canlı yayın ve otomatik dağıtım
 

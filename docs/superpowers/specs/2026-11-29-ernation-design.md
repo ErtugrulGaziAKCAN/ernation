@@ -29,7 +29,7 @@ AI özellikleri (sohbet, AI blokları, AI alanları, ajanlar); Gmail/Slack gibi 
 | Dosyalar Durable Object depolamasında | R2 kart istiyor. DO SQLite depolaması hesap başına 5 GB, nesne başına 1 GB. |
 | Editör: BlockNote çekirdeği (MPL-2.0) | Notion tarzı blok editörü; Yjs birlikte düzenleme ve yorumlar çekirdekte. GPL/ticari "XL" paketleri (çoklu sütun, PDF) kullanılmaz. |
 | Birlikte düzenleme: Yjs + `y-partyserver` (Cloudflare) | DO üzerinde uyku destekli Yjs sunucusu; Cloudflare'in kendi deposunda bakılıyor. |
-| MCP: `agents` paketinin `createMcpHandler`'ı (Streamable HTTP, durumsuz) | Resmî yol; DO gerektirmez. Claude Code, Codex ve Cursor başlıkla (Bearer) bağlanabiliyor. |
+| AI'lar bağlayıcı (eklenti) olarak bağlanır: `/mcp` (Streamable HTTP, durumsuz `createMcpHandler`), OAuth 2.1 (`@cloudflare/workers-oauth-provider`) + Bearer erişim anahtarı | Claude uygulamasına "Özel bağlayıcı" olarak tek tıkla eklenir (OAuth); Claude Code, Codex ve Cursor erişim anahtarıyla bağlanır. Rehber bağlayıcının içindedir (sunucu talimatları + araç açıklamaları); repoda ayrıca Claude eklentisi ve `AGENTS.md` vardır. Plan 1'de kurulur, her plan kendi araçlarını ekler. |
 | Repo herkese açık (`ErtugrulGaziAKCAN/ernation`) | Veri ve anahtar repoda yok. GitHub Actions sınırsız/ücretsiz (macOS dahil), uygulama güncellemesi GitHub oturumu istemez. |
 | Lisans GPL-3.0-or-later | Repo zaten herkese açık ve ticari değil; GPL, BlockNote'un `xl-*` paketlerini (çoklu sütun, PDF/DOCX dışa aktarma) ücretsiz kullanmayı mümkün kılar. Ekibin Notion sayfalarında sütunlar kullanılıyor. |
 | Görünüm Notion'un benzeri, kendi kodumuzla | Yerleşim, ölçüler, renk paleti ve davranış Notion'daki gibi; değerler özellik listesinin "Görsel tasarım değerleri" bölümünde. Notion'un logosu, adı, ikon dosyaları ve kodu kullanılmaz; ikonlar Lucide (ISC), yazı tipleri açık lisanslı. |
@@ -116,7 +116,8 @@ Notion **Formüller 2.0**'ın tamamı; formül metinleri Notion'dan aynen kopyal
 - **Veritabanı:** görünüm sekmeleri (tablo/pano/liste/grafik/form; Aşama 2'de takvim, zaman çizelgesi, galeri, harita, akış, pano), sayfa içine bağlı görünümler, filtre (gelişmiş gruplar), sıralama, gruplama ve alt gruplama, alan menüsü (tür değiştirme, seçenek renkleri), hücrede düzenleme, alt satır toplamları, sanal kaydırma (3.000+ satır), satırı yan panelde veya tam sayfa açma.
 - **Gelen Kutusu:** bahsetmeler, yorumlar, yanıtlar; okunmadı işareti.
 - **Ayarlar (Notion'daki gibi sol listeli pencere):** Hesabım, Tercihler (tema açık/koyu/sistem, hafta başlangıcı, saat dilimi), Bağlantılar (erişim anahtarları), Kişiler (üyeler, misafirler, bekleyen davetler), Teamspace'ler, dışa aktarma.
-- Türkçe arayüz; metinler tek dosyada (ileride İngilizce).
+- Türkçe ve İngilizce arayüz (Tercihler › Dil); metinler dil başına tek dosyada, sunucu hataları kararlı `code` ile çevrilir.
+- Temalar açık, koyu ve sistem; her temada metinler WCAG 2.1 AA kontrastını geçer (okunurluk Notion'la birebir renk aynılığından önce gelir).
 
 ## 7. Giriş ve yetki
 
@@ -136,7 +137,8 @@ Notion **Formüller 2.0**'ın tamamı; formül metinleri Notion'dan aynen kopyal
 
 ## 8. AI ajanları (MCP) ve Atlas
 
-- `/mcp` araçları (Notion MCP karşılıkları): `search`, `fetch` (sayfa veya veritabanı → markdown + alanlar), `query` (filtre/sıralama/sayfalama), `create-pages`, `update-page` (alanlar; içerik değiştir/ekle), `move-pages`, `create-comment`, `get-comments`, `list-users`, `get-self`.
+- Bağlayıcı Plan 1 Task 17'de kurulur (bağlama adımları `docs/AI-KULLANIM.md`). İlk araçlar: `search`, `fetch`, `create-pages`, `update-page`, `move-pages`, `trash-page`, `restore-page`, `list-teamspaces`, `get-teamspace`, `get-share`, `share-page`, `unshare-page`, `list-users`, `get-self`. Her araç bağlayan kişinin izinleriyle çalışır.
+- Sonraki planlarla eklenecek araçlar (Notion MCP karşılıkları): `search`, `fetch` (sayfa veya veritabanı → markdown + alanlar), `query` (filtre/sıralama/sayfalama), `create-pages`, `update-page` (alanlar; içerik değiştir/ekle), `move-pages`, `create-comment`, `get-comments`, `list-users`, `get-self`.
 - `update-page` isteğe bağlı `if_unchanged_since` alır; çakışmada güncel hâli ve hata döner (kayıp güncelleme olmaz).
 - Değişiklik kaydında yapanın adı ve anahtar etiketi görünür ("Claude @ Ertuğrul'un Mac'i").
 - Atlas: `server/sync.js` Notion yerine ErNation `/api/changes` + satır uçlarını okur (aynı Cloudflare hesabı; servis bağı veya anahtar). Atlas arayüzü ve uygulaması değişmez.
@@ -215,6 +217,8 @@ Aşımda o tür işlemler 03:00'e (TSİ) kadar hata verir; para kesilmez. Ayarla
 
 - Birim: formül motoru (Notion sonuçlarıyla birebir), roll-up, filtre/sıralama, ilişki eşleme, yetkiler, MCP araçları, blok ↔ markdown.
 - Uçtan uca: Playwright ile yerel `wrangler dev` (yerel D1/DO) üzerinde gerçek tıklamalar; iki tarayıcıyla birlikte düzenleme; Atlas UI kontrolünün benzeri (çakışma, konsol hatası, tıklanmayan öğe).
+- Uygulama çapı arayüz taraması (Plan 1 Task 18): her ekran × açık/koyu × tr/en × üç pencere boyu; konsol hatası, kesilen/taşan metin, tıklanamayan düğme, kontrast (axe). Her plan kendi ekranlarını ekler.
+- Chairman/Atlas birebir uyumluluk paketi: özel `chairman-atlas` reposunda; Atlas'ın ve `/chairman-memory`'nin kullandığı 6 veritabanı, alan/seçenek adları, ilişkiler, formül/roll-up sonuçları, görünümler ve değişiklik akışı ErNation'da aynen karşılanır. Plan 2'den itibaren her plan bunu geçer; Chairman şeması herkese açık ErNation reposuna girmez.
 - Taşıma provası ve karşılaştırma raporu.
 - Canlıda kota ve işlemci ölçümü (`wrangler tail`).
 
