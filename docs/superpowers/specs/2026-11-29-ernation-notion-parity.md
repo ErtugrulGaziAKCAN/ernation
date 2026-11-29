@@ -659,6 +659,69 @@ Nötrler (açık / koyu, hepsi ölçüldü):
 | Kenar çubuğu sağ çizgisi | içe 1 px gölge #F0EFED | — |
 | Tablo satır çizgisi | 1 px `rgba(42,28,0,0.07)` | — |
 
+#### 3.2.1 Okunurluk için değişen değerler (görev 16)
+
+Kural: okunurluk Notion'la birebir aynılıktan önce gelir (WCAG 2.1 AA: normal metin ≥ 4.5:1, büyük metin / yer tutucu / ikon / odak halkası ≥ 3:1; devre dışı öğeler hariç). Aynı renk ailesinde en yakın geçen ton seçildi, yazı boyutlarına dokunulmadı. `web/test/contrast.test.ts` her gerçek (metin, zemin) çiftini ölçer; saydam katmanlar (`--button-hover`, `--drop-inside`) gerçek zemin üzerine bileştirilir. Ölçülen Notion değeri bu satırlarda artık uygulanmaz; üstteki tablolar ölçülen ham değerleri gösterir.
+
+Yeni token'lar (aynı renk, ayrı rol): `--link` (bağlantı metni; `--accent` dolgu ve odak halkası olarak kalır), `--danger-text` (hata metni; `--danger` beyaz yazılı dolgu olarak kalır), `--{renk}-ink` (12 px avatar baş harfleri, `--{renk}-bg3` üzerinde). Avatar, hata metinleri, bağlantı ve `.ts-letter` bunları kullanır.
+
+| Tema | Token | Eski | Yeni | Neden |
+| --- | --- | --- | --- | --- |
+| açık | `--text-secondary` | `#7d7a75` | `#5a5752` | okunurluk için (üçüncül metinden görünür bir basamak yukarıda) |
+| açık | `--text-tertiary` | `#a19e99` | `#6d6a64` | okunurluk için |
+| açık | `--sidebar-section` | `#a19e99` | `#6d6a64` | okunurluk için |
+| açık | `--icon-secondary` | `#8e8b86` | `#8a8782` | okunurluk için |
+| açık | `--danger-text` | `#cf5148` | `#c33d33` | okunurluk için |
+| açık | `--link` | `#2783de` | `#1d6fbf` | okunurluk için |
+| açık | `--yellow-text` | `#cb9434` | `#8e6824` | okunurluk için |
+| açık | `--blue-text` | `#387dc9` | `#316fb4` | okunurluk için |
+| açık | `--gray-text` | `#7d7a75` | `#6f6c67` | okunurluk için |
+| açık | `--gray-ink` | `#7d7a75` | `#686561` | okunurluk için |
+| açık | `--brown-text` | `#9f765a` | `#88654d` | okunurluk için |
+| açık | `--brown-ink` | `#9f765a` | `#7d5d47` | okunurluk için |
+| açık | `--orange-text` | `#d27b2d` | `#9e5c22` | okunurluk için |
+| açık | `--orange-ink` | `#d27b2d` | `#91551f` | okunurluk için |
+| açık | `--yellow-ink` | `#cb9434` | `#825f21` | okunurluk için |
+| açık | `--green-text` | `#50946e` | `#407658` | okunurluk için |
+| açık | `--green-ink` | `#50946e` | `#3b6e52` | okunurluk için |
+| açık | `--blue-ink` | `#387dc9` | `#2d65a4` | okunurluk için |
+| açık | `--purple-text` | `#9a6bb4` | `#8b55a8` | okunurluk için |
+| açık | `--purple-ink` | `#9a6bb4` | `#804f9b` | okunurluk için |
+| açık | `--pink-text` | `#c14c8a` | `#b53f7d` | okunurluk için |
+| açık | `--pink-ink` | `#c14c8a` | `#a63973` | okunurluk için |
+| açık | `--red-text` | `#cf5148` | `#c13c33` | okunurluk için |
+| açık | `--red-ink` | `#cf5148` | `#b1372e` | okunurluk için |
+| açık | `--teal-text` | `#2c8b9e` | `#257686` | okunurluk için |
+| açık | `--teal-ink` | `#2c8b9e` | `#236f7e` | okunurluk için |
+| açık | `--accent` | `#2783de` | `#2078cf` | okunurluk için |
+| açık | `--danger` | `#cf5148` | `#cd4940` | okunurluk için |
+| koyu | `--text-tertiary` | `#7d7a75` | `#a2a09c` | okunurluk için |
+| koyu | `--sidebar-section` | `#7d7a75` | `#a2a09c` | okunurluk için |
+| koyu | `--danger-text` | `#cf5148` | `#df8b85` | okunurluk için |
+| koyu | `--link` | `#2783de` | `#61a4e7` | okunurluk için |
+| koyu | `--yellow-text` | `#cb9434` | `#d6ac61` | okunurluk için |
+| koyu | `--blue-text` | `#387dc9` | `#72a3d9` | okunurluk için |
+| koyu | `--gray-text` | `#7d7a75` | `#a2a09c` | okunurluk için |
+| koyu | `--gray-ink` | `#7d7a75` | `#d9d8d6` | okunurluk için |
+| koyu | `--brown-text` | `#9f765a` | `#bb9d88` | okunurluk için |
+| koyu | `--brown-ink` | `#9f765a` | `#dcccc1` | okunurluk için |
+| koyu | `--orange-text` | `#d27b2d` | `#dc985b` | okunurluk için |
+| koyu | `--orange-ink` | `#d27b2d` | `#f1d5bc` | okunurluk için |
+| koyu | `--yellow-ink` | `#cb9434` | `#f4e7d2` | okunurluk için |
+| koyu | `--green-text` | `#50946e` | `#6baf89` | okunurluk için |
+| koyu | `--green-ink` | `#50946e` | `#c1ddcd` | okunurluk için |
+| koyu | `--blue-ink` | `#387dc9` | `#c2d7ef` | okunurluk için |
+| koyu | `--purple-text` | `#9a6bb4` | `#b18dc5` | okunurluk için |
+| koyu | `--purple-ink` | `#9a6bb4` | `#dac8e3` | okunurluk için |
+| koyu | `--pink-text` | `#c14c8a` | `#d587b0` | okunurluk için |
+| koyu | `--pink-ink` | `#c14c8a` | `#eac1d7` | okunurluk için |
+| koyu | `--red-text` | `#cf5148` | `#de8781` | okunurluk için |
+| koyu | `--red-ink` | `#cf5148` | `#f2d0cd` | okunurluk için |
+| koyu | `--teal-text` | `#2c8b9e` | `#37aec6` | okunurluk için |
+| koyu | `--teal-ink` | `#2c8b9e` | `#aadde7` | okunurluk için |
+
+Düzeltme turu 1: ikincil metin üçüncülden görünür biçimde güçlü kalsın diye (test: ≥ 1.2×) koyu `--text-secondary` `#ada9a3` → `#c4c1bb` ve koyu `--sidebar-text` `#ada9a3` → `#c4c1bb` (okunurluk için). Kapalı durumdaki anahtar için yeni `--switch-off`: açık `#8a8782`, koyu `#75726d` (eski: `--gray-bg3`, açıkta ~1.26:1; yeni ≥ 3:1, okunurluk için). Bırakma çizgisinin `opacity: 0.6` değeri kaldırıldı, çizgi tam `--drop-line` renginde ölçülür.
+
 ### 3.3 Düzen ölçüleri
 
 | Öğe | Değer | Güven |

@@ -1,0 +1,164 @@
+import type { Changes, Tree } from '../api';
+
+// Keeps the sidebar tree fresh: GET /api/tree gives the tree with the change
+// log's epoch and seq it was read at (R15); from there GET /api/changes?since
+// is polled. Any change, or a new epoch, means "refetch the tree" (and the
+// cursor moves to that tree's seq).
+//
+// How often (R23, D1 free plan: 100k requests and 5M rows read a day): every
+// 10 s while the window has focus, every 60 s while it is visible without
+// focus, never while it is hidden. Coming back (focus, or the page becoming
+// visible) polls at once, and the user's own writes refetch the tree at once
+// (refresh). Failures back off to min(interval · 2^n, 2 min) with jitter; a
+// success or coming back resets that. Plan 2's Workspace DO pushes changes over
+// a WebSocket; polling then stays as the fallback. Dependencies are passed in,
+// so this is unit tested with fake timers.
+
+export const FOCUSED_MS = 10_000;
+export const BLURRED_MS = 60_000;
+export const MAX_BACKOFF_MS = 120_000;
+
+/** focused: the window has focus; visible: on screen without focus; hidden: another tab, minimized or locked. */
+export type Activity = 'focused' | 'visible' | 'hidden';
+
+export const intervalFor = (a: Activity): number | null => (a === 'focused' ? FOCUSED_MS : a === 'visible' ? BLURRED_MS : null);
+
+/** The wait before the next poll after `failures` failures in a row ("equal jitter": between half and all of the step). */
+export function backoffDelay(failures: number, base: number = FOCUSED_MS, random: () => number = Math.random): number {
+  if (failures <= 0) return base;
+  const step = Math.min(base * 2 ** failures, MAX_BACKOFF_MS);
+  return Math.max(base, Math.round(step / 2 + (random() * step) / 2));
+}
+
+export type SyncDeps = {
+  fetchTree(): Promise<Tree>;
+  fetchChanges(since: number): Promise<Changes>;
+  onTree(tree: Tree): void;
+  activity(): Activity;
+  /** Calls `cb` when focus or visibility changes; returns the unsubscribe. */
+  onActivityChange(cb: () => void): () => void;
+  random?: () => number;
+};
+
+export type TreeSync = {
+  start(): void;
+  stop(): void;
+  /** Refetch now (after an own write); calls made while one runs share one follow-up fetch. */
+  refresh(): Promise<void>;
+};
+
+export function createTreeSync(deps: SyncDeps): TreeSync {
+  let cursor: { epoch: string; seq: number } | null = null;
+  let failures = 0;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let running = false;
+  let ticking = false;
+  let loading: Promise<void> | null = null;
+  let again = false;
+  let stopActivity: (() => void) | null = null;
+
+  const loadTree = (): Promise<void> => {
+    if (loading) {
+      again = true;
+      return loading;
+    }
+    loading = (async () => {
+      try {
+        do {
+          again = false;
+          const tree = await deps.fetchTree();
+          // A tree read later never moves the cursor back.
+          if (!cursor || cursor.epoch !== tree.epoch || tree.seq > cursor.seq) cursor = { epoch: tree.epoch, seq: tree.seq };
+          deps.onTree(tree);
+        } while (again);
+      } finally {
+        loading = null;
+      }
+    })();
+    return loading;
+  };
+
+  const clear = () => {
+    if (timer !== undefined) clearTimeout(timer);
+    timer = undefined;
+  };
+
+  /** The next poll for the current activity (none while hidden: coming back polls). */
+  const scheduleNext = () => {
+    clear();
+    const base = intervalFor(deps.activity());
+    if (!running || base === null) return;
+    timer = setTimeout(tick, backoffDelay(failures, base, deps.random));
+  };
+
+  async function tick() {
+    timer = undefined;
+    if (!running || ticking) return;
+    if (deps.activity() === 'hidden') return;
+    ticking = true;
+    try {
+      if (!cursor) await loadTree();
+      else {
+        const r = await deps.fetchChanges(cursor.seq);
+        if (r.epoch !== cursor.epoch || r.changes.length > 0 || r.more) await loadTree();
+        else cursor.seq = Math.max(cursor.seq, r.seq);
+      }
+      failures = 0;
+    } catch {
+      failures++;
+    } finally {
+      ticking = false;
+    }
+    scheduleNext();
+  }
+
+  const rank = { hidden: 0, visible: 1, focused: 2 } as const;
+  let seen: Activity = 'hidden';
+
+  const onActivity = () => {
+    const a = deps.activity();
+    const cameBack = rank[a] > rank[seen];
+    seen = a;
+    if (!running || ticking) return; // a running poll schedules the next one for the new activity
+    if (a === 'hidden') {
+      clear();
+      return;
+    }
+    // Losing focus only stretches the wait; coming back polls at once with a fresh backoff.
+    // Focus and visibility events come in pairs: the second finds the activity already seen.
+    if (!cameBack) {
+      scheduleNext();
+      return;
+    }
+    failures = 0;
+    clear();
+    void tick();
+  };
+
+  return {
+    start() {
+      if (running) return;
+      running = true;
+      stopActivity = deps.onActivityChange(onActivity);
+      seen = deps.activity();
+      void loadTree().then(
+        () => scheduleNext(),
+        () => {
+          failures++;
+          scheduleNext();
+        },
+      );
+    },
+    stop() {
+      running = false;
+      clear();
+      stopActivity?.();
+      stopActivity = null;
+    },
+    async refresh() {
+      await loadTree();
+      // The tree is as new as it gets: the next poll waits a full interval again.
+      if (!ticking) scheduleNext();
+    },
+  };
+}

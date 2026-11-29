@@ -1,0 +1,170 @@
+import type { Context } from 'hono';
+import { getCookie } from 'hono/cookie';
+import type { AppEnv } from '../env';
+import { fromBase64url, randomToken, sha256Hex } from './crypto';
+import { fail, type Role } from './http';
+
+export type User = { id: string; email: string; name: string; role: Role };
+/**
+ * The connection an agent came through (spec §8): `id` is what the change log
+ * stores in changes.via (`t:<api_tokens.id>` or `o:<oauth_grants.id>`), `label`
+ * what people read ("Claude Code" for a token, "Claude — OAuth" for a grant).
+ */
+export type Connection = { id: string; label: string };
+/**
+ * The caller: `via` says which credential proved it (the web session, an
+ * access token or an OAuth connection of the MCP connector); `tokenLabel` names
+ * an access token; `connection` is set for both kinds of agent.
+ */
+export type AuthUser = User & { via: 'session' | 'token' | 'oauth'; tokenLabel?: string; connection?: Connection };
+
+/**
+ * An agent: an access token or an OAuth connection. Agents cannot mint or
+ * revoke other credentials, invite, reset passwords, change roles or manage
+ * the workspace (R11/R12): those routes need the web session.
+ */
+export const isAgent = (me: AuthUser) => me.via !== 'session';
+
+export const SESSION_COOKIE = 'ern_session';
+export const SESSION_MS = 30 * 86_400_000;
+/** A session's expiry moves forward at most once per hour (one D1 write per hour of use). */
+const SLIDE_AFTER_MS = 3_600_000;
+const COOKIE_ATTRS = 'HttpOnly; Secure; SameSite=Lax; Path=/';
+
+/** The insert for a new session, so callers can batch it with their own writes. */
+export async function newSession(db: D1Database, userId: string, client: 'web' | 'desktop', now = Date.now()) {
+  const token = randomToken();
+  const hash = await sha256Hex(token);
+  const expiresAt = now + SESSION_MS;
+  const stmt = db
+    .prepare('INSERT INTO sessions (token_hash, user_id, created_at, expires_at, last_seen_at, client) VALUES (?, ?, ?, ?, ?, ?)')
+    .bind(hash, userId, now, expiresAt, now, client);
+  return { token, hash, expiresAt, stmt };
+}
+
+/** Create a session and return its raw token; only the token's SHA-256 is stored. */
+export async function createSession(db: D1Database, userId: string, client: 'web' | 'desktop'): Promise<string> {
+  const { token, stmt } = await newSession(db, userId, client);
+  await stmt.run();
+  return token;
+}
+
+export function setSessionCookie(c: Context, token: string) {
+  c.header('Set-Cookie', `${SESSION_COOKIE}=${token}; ${COOKIE_ATTRS}; Max-Age=${SESSION_MS / 1000}`, { append: true });
+}
+
+export function clearSessionCookie(c: Context) {
+  c.header('Set-Cookie', `${SESSION_COOKIE}=; ${COOKIE_ATTRS}; Max-Age=0`, { append: true });
+}
+
+/** The raw session token from the cookie, when it has the token shape. */
+export function sessionToken(c: Context): string | null {
+  const t = getCookie(c, SESSION_COOKIE);
+  return t && fromBase64url(t, 32) ? t : null;
+}
+
+/**
+ * The signed-in user from the session cookie, sliding the session to now + 30
+ * days (and re-sending the cookie) when it was last moved over an hour ago.
+ * One D1 round trip. Disabled users and expired sessions give null.
+ */
+async function userFromSession(c: Context<AppEnv>, token: string): Promise<User | null> {
+  const db = c.env.DB;
+  const hash = await sha256Hex(token);
+  const now = Date.now();
+  const [slide, found] = await db.batch([
+    db.prepare(
+      `UPDATE sessions SET last_seen_at = ?2, expires_at = ?3
+       WHERE token_hash = ?1 AND expires_at > ?2 AND last_seen_at < ?4
+         AND user_id IN (SELECT id FROM users WHERE disabled_at IS NULL)`,
+    ).bind(hash, now, now + SESSION_MS, now - SLIDE_AFTER_MS),
+    db.prepare(
+      `SELECT u.id, u.email, u.name, u.role FROM sessions s JOIN users u ON u.id = s.user_id
+       WHERE s.token_hash = ?1 AND s.expires_at > ?2 AND u.disabled_at IS NULL`,
+    ).bind(hash, now),
+  ]);
+  const user = (found?.results[0] as User | undefined) ?? null;
+  if (user && slide?.meta.changes) setSessionCookie(c, token);
+  return user;
+}
+
+/** The signed-in user from the session cookie alone (an Authorization header is ignored), or null. */
+export async function userFromSessionCookie(c: Context<AppEnv>): Promise<User | null> {
+  const token = sessionToken(c);
+  return token ? userFromSession(c, token) : null;
+}
+
+const BEARER = /^(?:[Bb][Ee][Aa][Rr][Ee][Rr]) (ern_[A-Za-z0-9_-]{43})$/; // scheme case-insensitive (RFC 7235), token exact
+/** Last use is recorded at most once a minute per token (D1 writes are a quota). */
+const USED_AFTER_MS = 60_000;
+
+/**
+ * The user behind the access token whose SHA-256 is `hash`, or null (unknown,
+ * revoked or disabled user). One D1 round trip; last use is recorded at most
+ * once a minute. Shared by the REST API and the MCP connector.
+ */
+export async function userFromTokenHash(db: D1Database, hash: string): Promise<AuthUser | null> {
+  const now = Date.now();
+  const [, found] = await db.batch([
+    db.prepare(
+      `UPDATE api_tokens SET last_used_at = ?2
+       WHERE token_hash = ?1 AND revoked_at IS NULL AND (last_used_at IS NULL OR last_used_at < ?3)
+         AND user_id IN (SELECT id FROM users WHERE disabled_at IS NULL)`,
+    ).bind(hash, now, now - USED_AFTER_MS),
+    db.prepare(
+      `SELECT u.id, u.email, u.name, u.role, t.label, t.id AS token_id FROM api_tokens t JOIN users u ON u.id = t.user_id
+       WHERE t.token_hash = ?1 AND t.revoked_at IS NULL AND u.disabled_at IS NULL`,
+    ).bind(hash),
+  ]);
+  const row = found?.results[0] as (User & { label: string; token_id: string | null }) | undefined;
+  if (!row) return null;
+  const { label, token_id, ...user } = row;
+  return { ...user, via: 'token', tokenLabel: label, ...(token_id ? { connection: { id: `t:${token_id}`, label } } : {}) };
+}
+
+/**
+ * An OAuth access token of the MCP connector (`userId:grantId:secret`, issued
+ * by @cloudflare/workers-oauth-provider). It is bound to the /mcp resource, so
+ * the REST API refuses it (403) instead of reading it as a session.
+ */
+const OAUTH_BEARER = /^[Bb][Ee][Aa][Rr][Ee][Rr][\t ]+[^\s:]+:[^\s:]+:[^\s:]+$/;
+
+/**
+ * The caller, or a 401. A well-formed `Authorization: Bearer ern_…` header is
+ * the only credential then considered (a bad token never falls back to the
+ * cookie); a malformed Authorization header is a 401 too.
+ */
+export async function requireUser(c: Context<AppEnv>): Promise<AuthUser> {
+  const cached = c.get('user');
+  if (cached) return cached;
+  const header = c.req.header('authorization');
+  let user: AuthUser | null = null;
+  if (header !== undefined) {
+    const m = BEARER.exec(header);
+    if (!m && OAUTH_BEARER.test(header)) fail(403, 'connector_only');
+    user = m ? await userFromTokenHash(c.env.DB, await sha256Hex(m[1]!)) : null;
+  } else {
+    const token = sessionToken(c);
+    const s = token ? await userFromSession(c, token) : null;
+    user = s && { ...s, via: 'session' };
+  }
+  if (!user) fail(401, 'session_required');
+  c.set('user', user);
+  return user;
+}
+
+/**
+ * Daily cron cleanup of sign-in leftovers: sessions past their expiry, and
+ * login backoff rows (login_attempts) whose last failure is over a day old and
+ * that hold no running lockout. One batched D1 call.
+ */
+export async function purgeAuthLeftovers(db: D1Database, now: number) {
+  const [sessions, attempts] = await db.batch([
+    db.prepare('DELETE FROM sessions WHERE expires_at <= ?').bind(now),
+    db.prepare('DELETE FROM login_attempts WHERE last_failure_at < ?1 AND locked_until <= ?2').bind(now - 86_400_000, now),
+  ]);
+  return { sessions: sessions?.meta.changes ?? 0, attempts: attempts?.meta.changes ?? 0 };
+}
+
+/** The shape of an access token: `ern_` and the base64url of 32 random bytes. */
+export const ACCESS_TOKEN = /^ern_[A-Za-z0-9_-]{43}$/;

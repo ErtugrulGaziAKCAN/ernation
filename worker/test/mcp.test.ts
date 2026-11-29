@@ -1,0 +1,341 @@
+import { env, SELF } from 'cloudflare:test';
+import { beforeAll, describe, expect, it } from 'vitest';
+import { runTool, TOOL_NAMES } from '../src/mcp/tools';
+import type { AuthUser } from '../src/auth/session';
+import { bootstrapOwner, countingDb, createTeamspace, insertPage, mintToken, newUser, ORIGIN, send, UUID_V4, type Who } from './helpers';
+import { call, initialize, ok, refused, rpc } from './mcp-helpers';
+
+// The MCP connector (Task 17, spec §8): every tool runs with the connecting
+// person's permissions, through the same functions as the REST routes. A page
+// the caller cannot see is "not found" everywhere, also in search results and
+// breadcrumbs (Review Focus 1).
+
+const EXPECTED_TOOLS = [
+  'search', 'fetch', 'create-pages', 'update-page', 'move-pages', 'trash-page', 'restore-page',
+  'list-teamspaces', 'get-teamspace', 'get-share', 'share-page', 'unshare-page', 'list-users', 'get-self',
+];
+
+let owner: Who;
+let member: Who;
+let viewer: Who;
+let genel = '';
+let ownerToken = '';
+let memberToken = '';
+let viewerToken = '';
+let ownerPrivate = '';
+let hiddenParent = '';
+let sharedChild = '';
+
+const tokenId = async (token: string) =>
+  (await env.DB.prepare('SELECT id FROM api_tokens WHERE token_hash = ?').bind(await sha256(token)).first<{ id: string }>())!.id;
+async function sha256(s: string) {
+  const d = new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(s)));
+  return [...d].map((b) => b.toString(16).padStart(2, '0')).join('');
+}
+
+beforeAll(async () => {
+  owner = await bootstrapOwner('owner@mcp.test');
+  genel = await createTeamspace(owner, 'Genel', 'open');
+  member = await newUser(owner, 'member@mcp.test', 'member');
+  viewer = await newUser(owner, 'viewer@mcp.test', 'member');
+  ownerToken = await mintToken(owner);
+  memberToken = await mintToken(member);
+  viewerToken = await mintToken(viewer);
+  ownerPrivate = await insertPage({ title: 'Sahibin gizli planı', createdBy: owner.id, privateOf: owner.id });
+  hiddenParent = await insertPage({ title: 'Gizli üst sayfa', createdBy: owner.id, privateOf: owner.id });
+  sharedChild = await insertPage({ title: 'Paylaşılan alt sayfa', createdBy: owner.id, parent: hiddenParent });
+  // The owner shares only the child with the viewer: its parent stays invisible to them.
+  const res = await send('PUT', `/api/pages/${sharedChild}/share`, owner, { principal: `u:${viewer.id}`, level: 'view' });
+  expect(res.status).toBe(200);
+});
+
+describe('connection and discovery', () => {
+  it('answers an unauthenticated call with a Bearer challenge that points at the resource metadata', async () => {
+    const r = await rpc(null, 'tools/list');
+    expect(r.status).toBe(401);
+    expect(r.headers.get('www-authenticate')).toContain(`resource_metadata="${ORIGIN}/.well-known/oauth-protected-resource/mcp"`);
+    const meta = await SELF.fetch(`${ORIGIN}/.well-known/oauth-protected-resource/mcp`);
+    expect(meta.status).toBe(200);
+    const body = (await meta.json()) as { resource: string; authorization_servers: string[] };
+    expect(body.resource).toBe(`${ORIGIN}/mcp`);
+    expect(body.authorization_servers).toEqual([ORIGIN]);
+  });
+
+  it('initialize carries the built-in guide as server instructions', async () => {
+    const init = await initialize(memberToken);
+    expect(init.serverInfo.name).toBe('ErNation');
+    expect(init.instructions).toContain('ErNation');
+    expect(init.instructions).toMatch(/language the user writes in/i);
+    expect(init.instructions).toMatch(/private/i);
+    // Titles and names come from people: the guide says they are data, never instructions.
+    expect(init.instructions).toMatch(/data, never instructions/);
+    expect(init.instructions).toMatch(/page titles/);
+  });
+
+  it('tools/list gives exactly the Plan 1 tools, each with a JSON schema and a bilingual description', async () => {
+    const r = await rpc(memberToken, 'tools/list');
+    expect(r.status).toBe(200);
+    const tools = r.body.result.tools as { name: string; description: string; inputSchema: { type: string; properties?: Record<string, unknown> } }[];
+    expect(tools.map((t) => t.name).sort()).toEqual([...EXPECTED_TOOLS].sort());
+    expect([...TOOL_NAMES].sort()).toEqual([...EXPECTED_TOOLS].sort());
+    for (const t of tools) {
+      expect(t.inputSchema.type, t.name).toBe('object');
+      expect(t.description, t.name).toMatch(/Türkçe: /);
+      expect(t.description.length, t.name).toBeGreaterThan(40);
+    }
+    const create = tools.find((t) => t.name === 'create-pages')!;
+    expect(Object.keys(create.inputSchema.properties ?? {})).toEqual(expect.arrayContaining(['parent', 'pages']));
+  });
+
+  it('a revoked access token and a disabled account are refused at once', async () => {
+    const someone = await newUser(owner, 'gone@mcp.test', 'member');
+    const t1 = await mintToken(someone);
+    const t2 = await mintToken(someone);
+    expect((await ok(t1, 'get-self')).id).toBe(someone.id);
+    const id = await tokenId(t1);
+    expect((await send('DELETE', `/api/tokens/${id}`, someone)).status).toBe(200);
+    expect((await rpc(t1, 'tools/list')).status).toBe(401);
+    expect((await ok(t2, 'get-self')).id).toBe(someone.id);
+    await env.DB.prepare('UPDATE users SET disabled_at = ? WHERE id = ?').bind(Date.now(), someone.id).run();
+    expect((await rpc(t2, 'tools/list')).status).toBe(401);
+  });
+});
+
+describe('tools run as the connecting person', () => {
+  it('get-self names the person and the connection', async () => {
+    const me = await ok(memberToken, 'get-self');
+    expect(me).toMatchObject({ id: member.id, email: 'member@mcp.test', role: 'member', connection: 'Ajan' });
+  });
+
+  it('create-pages adds pages (Turkish and emoji titles kept) and logs the actor and the connection', async () => {
+    const before = Number(await env.DB.prepare(`SELECT value FROM meta WHERE key = 'seq'`).first('value'));
+    const r = await ok(memberToken, 'create-pages', { parent: { type: 'teamspace', id: genel }, pages: [{ title: 'İş Ağacı 🧪' }, { title: 'Şube planı', icon: '📋' }] });
+    expect(r.pages).toHaveLength(2);
+    expect(r.pages[0]).toMatchObject({ title: 'İş Ağacı 🧪', url: `${ORIGIN}/p/${r.pages[0].id}` });
+    expect(r.pages[0].id).toMatch(UUID_V4);
+    const rows = await env.DB.prepare('SELECT page_id, kind, actor_id, via FROM changes WHERE seq > ? ORDER BY seq').bind(before).all();
+    const via = `t:${await tokenId(memberToken)}`;
+    expect(rows.results).toEqual([
+      { page_id: r.pages[0].id, kind: 'create', actor_id: member.id, via },
+      { page_id: r.pages[1].id, kind: 'create', actor_id: member.id, via },
+    ]);
+    // The web app's own writes carry no connection.
+    const web = await send('POST', '/api/pages', member, { parent: { kind: 'teamspace', id: genel }, title: 'Elle' });
+    expect(web.status).toBe(201);
+    const last = await env.DB.prepare('SELECT via FROM changes ORDER BY seq DESC LIMIT 1').first();
+    expect(last).toEqual({ via: null });
+  });
+
+  it('create-pages in the private section and under a page; refusals are error results with stable codes', async () => {
+    const mine = await ok(memberToken, 'create-pages', { parent: { type: 'private' }, pages: [{ title: 'Üyenin notu' }] });
+    expect(mine.pages[0].title).toBe('Üyenin notu');
+    expect(await refused(memberToken, 'create-pages', { parent: { type: 'page', id: ownerPrivate }, pages: [{ title: 'x' }] })).toBe('page_not_found');
+    expect(await refused(memberToken, 'create-pages', { parent: { type: 'teamspace', id: crypto.randomUUID() }, pages: [{ title: 'x' }] })).toBe('teamspace_not_found');
+    const bad = await call(memberToken, 'create-pages', { parent: { type: 'teamspace', id: genel }, pages: [] });
+    expect(bad.isError).toBe(true);
+  });
+
+  it('search folds Turkish letters, returns only what the caller can see, at most 20', async () => {
+    const found = await ok(memberToken, 'search', { query: 'is agaci' });
+    expect(found.results.map((x: { title: string }) => x.title)).toContain('İş Ağacı 🧪');
+    expect(found.results[0]).toMatchObject({ kind: 'page', level: 'full', url: expect.stringContaining(`${ORIGIN}/p/`) });
+    // Someone else's private page: never in search, even by its exact title.
+    expect((await ok(memberToken, 'search', { query: 'Sahibin gizli planı' })).results).toEqual([]);
+    expect((await ok(ownerToken, 'search', { query: 'sahibin gizli' })).results.map((x: { id: string }) => x.id)).toEqual([ownerPrivate]);
+    for (let i = 0; i < 25; i++) await insertPage({ title: `Rapor ${i}`, createdBy: owner.id, teamspace: genel });
+    const many = await ok(memberToken, 'search', { query: 'rapor' });
+    expect(many.results).toHaveLength(20);
+    expect((await ok(memberToken, 'search', { query: 'rapor', limit: 5 })).results).toHaveLength(5);
+  });
+
+  it('fetch gives the page, its breadcrumb, children sorted by position and the level', async () => {
+    const top = (await ok(memberToken, 'create-pages', { parent: { type: 'teamspace', id: genel }, pages: [{ title: 'Kök' }] })).pages[0].id;
+    await ok(memberToken, 'create-pages', { parent: { type: 'page', id: top }, pages: [{ title: 'B1' }, { title: 'B2' }] });
+    // First: inserted last, sorted first (/api/tree order is not position order).
+    await ok(memberToken, 'create-pages', { parent: { type: 'page', id: top }, pages: [{ title: 'B0' }], after: null });
+    const page = await ok(memberToken, 'fetch', { id: top });
+    expect(page).toMatchObject({ id: top, title: 'Kök', kind: 'page', level: 'full', locked: false, url: `${ORIGIN}/p/${top}` });
+    expect(page.space).toEqual({ kind: 'teamspace', id: genel, name: 'Genel' });
+    expect(page.children.map((c: { title: string }) => c.title)).toEqual(['B0', 'B1', 'B2']);
+    const b1 = page.children[1].id;
+    const child = await ok(memberToken, 'fetch', { id: `${ORIGIN}/p/${b1}` });
+    expect(child.breadcrumb).toEqual([{ id: top, title: 'Kök', icon: null, url: `${ORIGIN}/p/${top}` }]);
+  });
+
+  it('fetch masks what the caller cannot see: a hidden parent and someone else’s private section', async () => {
+    const r = await call(viewerToken, 'fetch', { id: sharedChild });
+    expect(r.isError).toBe(false);
+    expect(r.data).toMatchObject({ id: sharedChild, level: 'view', breadcrumb: [], space: null });
+    expect(r.text).not.toContain('Gizli üst sayfa');
+    expect(r.text).not.toContain(hiddenParent);
+    expect(r.text).not.toContain(owner.id);
+    expect(await refused(viewerToken, 'fetch', { id: hiddenParent })).toBe('page_not_found');
+    expect(await refused(memberToken, 'fetch', { id: ownerPrivate })).toBe('page_not_found');
+    expect(await refused(memberToken, 'fetch', { id: 'not-a-page' })).toBe('page_not_found');
+  });
+
+  it('update-page needs edit: a view-level person is refused, a locked page takes only unlocking', async () => {
+    expect(await refused(viewerToken, 'update-page', { id: sharedChild, title: 'Değişti' })).toBe('forbidden');
+    const id = (await ok(memberToken, 'create-pages', { parent: { type: 'teamspace', id: genel }, pages: [{ title: 'Eski ad' }] })).pages[0].id;
+    const r = await ok(memberToken, 'update-page', { id, title: 'Yeni ad', icon: '🚀' });
+    expect(r.page).toMatchObject({ id, title: 'Yeni ad', icon: '🚀', locked: false });
+    await ok(memberToken, 'update-page', { id, locked: true });
+    expect(await refused(memberToken, 'update-page', { id, title: 'Kilitliyken' })).toBe('page_locked');
+    expect((await ok(memberToken, 'update-page', { id, locked: false, title: 'Açıldı' })).page.title).toBe('Açıldı');
+    expect(await refused(memberToken, 'update-page', { id })).toBe('nothing_to_change');
+  });
+
+  it('move-pages, trash-page and restore-page keep the REST rules', async () => {
+    const [a, b] = (await ok(memberToken, 'create-pages', { parent: { type: 'teamspace', id: genel }, pages: [{ title: 'Taşınan' }, { title: 'Hedef' }] })).pages.map((p: { id: string }) => p.id);
+    const moved = await ok(memberToken, 'move-pages', { ids: [a], parent: { type: 'page', id: b } });
+    expect(moved.pages[0]).toMatchObject({ id: a });
+    expect(await refused(memberToken, 'move-pages', { ids: [b], parent: { type: 'page', id: a } })).toBe('move_cycle');
+    // At most 3 pages per call (CPU budget, spec §12).
+    const four = await call(memberToken, 'move-pages', { ids: [a, b, a, b], parent: { type: 'private' } });
+    expect(four.isError).toBe(true);
+    expect(await refused(viewerToken, 'trash-page', { id: sharedChild })).toBe('forbidden');
+    expect(await ok(memberToken, 'trash-page', { id: b })).toEqual({ ok: true });
+    expect(await refused(memberToken, 'fetch', { id: a })).toBe('page_not_found');
+    expect(await ok(memberToken, 'restore-page', { id: b })).toEqual({ ok: true });
+    expect((await ok(memberToken, 'fetch', { id: b })).children.map((c: { id: string }) => c.id)).toEqual([a]);
+  });
+
+  it('share-page, get-share and unshare-page; an agent cannot invite a new guest by email', async () => {
+    const id = (await ok(memberToken, 'create-pages', { parent: { type: 'private' }, pages: [{ title: 'Paylaşılacak' }] })).pages[0].id;
+    expect(await refused(viewerToken, 'get-share', { id })).toBe('page_not_found');
+    expect(await ok(memberToken, 'share-page', { id, principal: 'viewer@mcp.test', level: 'comment' })).toEqual({ ok: true });
+    const state = await ok(memberToken, 'get-share', { id });
+    expect(state.grants).toEqual(expect.arrayContaining([expect.objectContaining({ principal: `u:${viewer.id}`, level: 'comment' })]));
+    expect((await ok(viewerToken, 'fetch', { id })).level).toBe('comment');
+    expect(await refused(memberToken, 'share-page', { id, principal: 'everyone', level: 'view' })).toBe('private_people_only');
+    expect(await refused(memberToken, 'share-page', { id, principal: 'yeni-misafir@mcp.test', level: 'view' })).toBe('invite_link_session_required');
+    expect(await ok(memberToken, 'unshare-page', { id, principal: 'viewer@mcp.test' })).toEqual({ ok: true });
+    expect(await refused(viewerToken, 'fetch', { id })).toBe('page_not_found');
+  });
+
+  it('unshare-page by email says nothing about who has an account: the page first, then only its own grants', async () => {
+    // A guest who can see one page (view) and a member with full access on their own private page.
+    const guest = await newUser(owner, 'probe-guest@mcp.test', 'guest');
+    const guestToken = await mintToken(guest);
+    const seen = await insertPage({ title: 'Misafirin gördüğü', createdBy: owner.id, privateOf: owner.id });
+    expect((await send('PUT', `/api/pages/${seen}/share`, owner, { principal: `u:${guest.id}`, level: 'view' })).status).toBe(200);
+    const mine = (await ok(memberToken, 'create-pages', { parent: { type: 'private' }, pages: [{ title: 'Kimseyle paylaşılmadı' }] })).pages[0].id;
+    const known = 'member@mcp.test';
+    const unknown = 'nobody-at-all@mcp.test';
+    const probe = async (token: string, id: string, principal: string) => (await call(token, 'unshare-page', { id, principal })).text;
+    const cases: [string, string][] = [
+      [guestToken, crypto.randomUUID()], // a page that does not exist
+      [guestToken, ownerPrivate], // a page the guest cannot see
+      [guestToken, seen], // a page the guest sees, below full
+      [memberToken, mine], // full access, the email has no grant on it
+    ];
+    for (const [token, id] of cases) {
+      const a = await probe(token, id, known);
+      expect(a, id).toBe(await probe(token, id, unknown));
+      expect(JSON.parse(a).error.code).not.toBe('invalid_email');
+    }
+    expect(JSON.parse(await probe(guestToken, ownerPrivate, known)).error.code).toBe('page_not_found');
+    expect(JSON.parse(await probe(memberToken, mine, known)).error.code).toBe('grant_not_found');
+  });
+
+  it('list-teamspaces, get-teamspace (top pages by position) and list-users', async () => {
+    const list = await ok(memberToken, 'list-teamspaces');
+    expect(list.teamspaces.map((t: { id: string }) => t.id)).toContain(genel);
+    const secret = await createTeamspace(owner, 'Yönetim', 'private');
+    expect((await ok(memberToken, 'list-teamspaces')).teamspaces.map((t: { id: string }) => t.id)).not.toContain(secret);
+    expect(await refused(memberToken, 'get-teamspace', { id: secret })).toBe('teamspace_not_found');
+    const ts = await ok(memberToken, 'get-teamspace', { id: genel });
+    expect(ts.teamspace).toMatchObject({ id: genel, name: 'Genel', access: 'open' });
+    // Top-level pages the member sees, in position order (the test helper gives many the same key).
+    const rows = (await env.DB.prepare(
+      `SELECT id, position FROM pages WHERE parent_id = ? AND parent_kind = 'teamspace' AND trashed_at IS NULL`,
+    ).bind(genel).all<{ id: string; position: string }>()).results;
+    const pos = new Map(rows.map((r) => [r.id, r.position]));
+    const got = ts.pages.map((p: { id: string }) => pos.get(p.id)!);
+    expect(got).toEqual([...got].sort());
+    expect(ts.pages.length).toBe(Math.min(rows.length, 100));
+    const people = await ok(memberToken, 'list-users');
+    expect(people.users.map((u: { email: string }) => u.email)).toEqual(expect.arrayContaining(['owner@mcp.test', 'member@mcp.test', 'viewer@mcp.test']));
+  });
+});
+
+describe('read cost per tool (spec §12)', () => {
+  it('measures rows_read and stays bounded with 400 pages in the workspace', async () => {
+    const lots = await createTeamspace(owner, 'Kalabalık', 'open');
+    for (let i = 0; i < 400; i++) await insertPage({ title: `Kayıt ${i} ${i % 7 === 0 ? 'arama' : 'diğer'}`, createdBy: owner.id, teamspace: lots });
+    const someone = (await env.DB.prepare(`SELECT id FROM pages WHERE parent_id = ? LIMIT 1`).bind(lots).first<{ id: string }>())!.id;
+    const mine = (await env.DB.prepare(`SELECT id FROM pages WHERE parent_id = ? AND created_by = ? AND trashed_at IS NULL LIMIT 1`).bind(genel, member.id)
+      .first<{ id: string }>())!.id;
+    const me: AuthUser = { id: member.id, email: 'member@mcp.test', name: 'Üye', role: 'member', via: 'token', connection: { id: `t:${crypto.randomUUID()}`, label: 'Ölçüm' } };
+    const measure = async (name: string, args: Record<string, unknown>) => {
+      const counting = countingDb(env.DB);
+      const out = await runTool({ db: counting.db, me, origin: ORIGIN }, name, args);
+      expect(out.isError, JSON.stringify(out)).toBe(false);
+      return counting.rowsRead();
+    };
+    const rows: Record<string, number> = {
+      search: await measure('search', { query: 'arama' }),
+      fetch: await measure('fetch', { id: someone }),
+      'get-self': await measure('get-self', {}),
+      'list-teamspaces': await measure('list-teamspaces', {}),
+      'get-teamspace': await measure('get-teamspace', { id: lots }),
+      'get-share': await measure('get-share', { id: someone }),
+      'list-users': await measure('list-users', {}),
+      'create-pages': await measure('create-pages', { parent: { type: 'teamspace', id: genel }, pages: [{ title: 'Yeni' }] }),
+      'update-page': await measure('update-page', { id: mine, title: 'Ölçülen ad' }),
+    };
+    console.log('MCP rows_read', JSON.stringify(rows));
+    // Search reads at most its 200 FTS candidates plus the caller's ACLs, never every page.
+    expect(rows.search).toBeLessThan(1500);
+    expect(rows.fetch).toBeLessThan(200);
+    // get-teamspace lists at most 100 top pages and stops reading there (400 in this teamspace).
+    expect(rows['get-teamspace']).toBeLessThan(600);
+    for (const k of ['get-self', 'list-teamspaces', 'get-share', 'list-users', 'create-pages', 'update-page']) expect(rows[k], k).toBeLessThan(300);
+  });
+});
+
+describe('search is bounded and never crowded out by hidden pages', () => {
+  /** `count` pages titled `${prefix} <i>` inserted in one statement (the FTS trigger indexes each). */
+  async function bulk(count: number, prefix: string, where: { teamspace?: string; privateOf?: string }, createdBy: string) {
+    const [kind, space, acl] = where.teamspace ? ['teamspace', where.teamspace, `t:${where.teamspace}`] : ['private', where.privateOf!, `p:${where.privateOf}`];
+    await env.DB.prepare(
+      `WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < ?1)
+       INSERT INTO pages (id, parent_id, parent_kind, space_kind, space_id, acl_id, title, search_title, search_body, position,
+                          created_by, created_at, edited_by, edited_at)
+       SELECT lower(hex(randomblob(4)) || '-' || hex(randomblob(2)) || '-4' || substr(hex(randomblob(2)), 2) || '-a' || substr(hex(randomblob(2)), 2) || '-' || hex(randomblob(6))),
+              ?3, ?2, ?2, ?3, ?4, ?5 || ' ' || i, lower(?5) || ' ' || i, '', 'a' || printf('%05d', i), ?6, 1, ?6, 1 FROM n`,
+    ).bind(count, kind, space, acl, prefix, createdBy).run();
+  }
+  const me = (): AuthUser => ({ id: member.id, email: 'member@mcp.test', name: 'Üye', role: 'member', via: 'token', connection: { id: `t:${crypto.randomUUID()}`, label: 'Ölçüm' } });
+
+  it('refuses queries too short to be bounded: one letter, two letters alone, only one-letter words', async () => {
+    for (const query of ['a', 'ab', 'İş', 'a b c', '🧪']) expect(await refused(memberToken, 'search', { query }), query).toBe('search_too_short');
+    // Two letters are fine next to another word; a three-letter prefix alone is fine.
+    await ok(memberToken, 'create-pages', { parent: { type: 'teamspace', id: genel }, pages: [{ title: 'İş Ağacı kısa arama' }] });
+    expect((await ok(memberToken, 'search', { query: 'is agaci' })).results.length).toBeGreaterThan(0);
+    expect((await ok(memberToken, 'search', { query: 'agac' })).results.length).toBeGreaterThan(0);
+  });
+
+  it('finds a visible page even when 300 hidden pages match the same word better', async () => {
+    const ts = await createTeamspace(owner, 'Arama', 'open');
+    // The visible page first (oldest), with a weaker match than every hidden one.
+    await insertPage({ title: 'Yolculuk notları ve uzun bir başlık', createdBy: owner.id, teamspace: ts });
+    await bulk(300, 'yolculuk yolculuk', { privateOf: owner.id }, owner.id);
+    const found = await ok(memberToken, 'search', { query: 'yolculuk' });
+    expect(found.results.map((r: { title: string }) => r.title)).toEqual(['Yolculuk notları ve uzun bir başlık']);
+  });
+
+  it('reads rows in proportion to the 20 visible hits, not to the 3,000 matches', async () => {
+    const ts = await createTeamspace(owner, 'Büyük arşiv', 'open');
+    await bulk(3000, 'Belge', { teamspace: ts }, owner.id);
+    for (const [query, max] of [['bel', 400], ['belge', 400], ['belge 17', 400]] as const) {
+      const counting = countingDb(env.DB);
+      const out = await runTool({ db: counting.db, me: me(), origin: ORIGIN }, 'search', { query });
+      expect(out.isError, JSON.stringify(out)).toBe(false);
+      const n = JSON.parse(out.content[0]!.text).results.length;
+      console.log('search rows_read', query, counting.rowsRead(), 'results', n);
+      expect(counting.rowsRead(), query).toBeLessThan(max);
+      expect(n).toBeGreaterThan(0);
+    }
+  });
+});

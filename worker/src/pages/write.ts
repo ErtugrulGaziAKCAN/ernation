@@ -1,0 +1,551 @@
+import { betweenRandom, isPositionKey, MAX_POSITION_KEY, normalizeForSearch, type Level } from '@ernation/shared';
+import { cleanLabel, fail } from '../auth/http';
+import type { ErrorCode } from '@ernation/shared';
+import type { AuthUser } from '../auth/session';
+import {
+  checkLevel, hasFullSql, pageAccess, rankOf, rankOnPageSql, teamspaceRankSql, UUID, type PageAccess,
+} from '../acl/acl';
+import { bumpSeq, changeRows, insertChangesSql } from '../changes';
+import { pageJson } from './tree';
+
+// Page tree writes (spec §4, §7). Each route reads what it needs and writes in
+// as few D1 round trips as it can (one when no position has to be computed
+// here, two otherwise). Every write is guarded in SQL by the same permission
+// rule the read used (rankOnPageSql / hasFullSql), so a grant revoked between
+// the read and the write cannot slip through; a guard that fails gives 409.
+// Every write appends its change rows in the same batch (changes.ts).
+
+const MAX_TITLE = 2000;
+const MAX_ICON = 100;
+const MAX_COVER = 2048;
+const EDIT = rankOf('edit');
+
+type ParentRef = { kind: 'teamspace' | 'private' | 'page'; id: string };
+/** undefined: at the end; null: first; an id: right after that sibling. */
+type After = undefined | null | string;
+
+/** True when a write statement changed rows (D1 also counts the FTS trigger's writes, so not `=== 1`). */
+const wrote = (r: D1Result | undefined) => (r?.meta.changes ?? 0) > 0;
+
+/** Statement with only the parameters its SQL uses (?1..?max) bound. */
+function prep(db: D1Database, sql: string, params: unknown[]): D1PreparedStatement {
+  let max = 0;
+  for (const m of sql.matchAll(/\?(\d+)/g)) max = Math.max(max, Number(m[1]));
+  return db.prepare(sql).bind(...params.slice(0, max));
+}
+
+function parseParent(v: unknown): ParentRef {
+  if (!v || typeof v !== 'object' || Array.isArray(v)) fail(400, 'invalid_parent');
+  const { kind, id } = v as Record<string, unknown>;
+  if ((kind !== 'teamspace' && kind !== 'private' && kind !== 'page') || typeof id !== 'string') fail(400, 'invalid_parent');
+  if (!UUID.test(id)) fail(404, kind === 'teamspace' ? 'teamspace_not_found' : 'page_not_found');
+  return { kind, id };
+}
+
+function parseAfter(v: unknown): After {
+  if (v === undefined || v === null) return v;
+  if (typeof v !== 'string' || !UUID.test(v)) fail(400, 'invalid_position');
+  return v;
+}
+
+/** A title: emoji and Turkish letters kept as typed, control characters dropped, '' allowed. */
+function cleanTitle(v: unknown): string {
+  if (typeof v !== 'string') fail(400, 'invalid_title');
+  if (!v.trim()) return '';
+  return cleanLabel(v, MAX_TITLE) ?? fail(400, 'title_too_long', { params: { max: MAX_TITLE } });
+}
+
+const optional = (v: unknown, max: number, code: ErrorCode): string | null =>
+  v === null ? null : cleanLabel(v, max) ?? fail(400, code);
+
+/**
+ * The keys around a slot among the live children of ?1 (the moving page ?2
+ * excluded): `prev`, `next`, and a row only when `after` (?3) is a sibling the
+ * caller (?4) can see.
+ */
+function slotStmt(db: D1Database, parentId: string, after: After, self: string | null, uid: string): D1PreparedStatement {
+  const sib = `FROM pages s WHERE s.parent_id = ?1 AND s.trashed_at IS NULL AND s.id IS NOT ?2`;
+  if (after === undefined) return db.prepare(`SELECT (SELECT MAX(s.position) ${sib}) AS prev, NULL AS next`).bind(parentId, self);
+  if (after === null) return db.prepare(`SELECT NULL AS prev, (SELECT MIN(s.position) ${sib}) AS next`).bind(parentId, self);
+  return db.prepare(
+    `SELECT a.position AS prev, (SELECT MIN(s.position) ${sib} AND s.position > a.position) AS next
+     FROM pages a WHERE a.id = ?3 AND a.parent_id = ?1 AND a.trashed_at IS NULL AND a.id IS NOT ?2 AND ${rankOnPageSql('a', '?4')} > 0`,
+  ).bind(parentId, self, after, uid);
+}
+
+/**
+ * A fresh key for the slot a slot statement read; 400 when `after` was not a
+ * visible sibling, or when a neighbour's key or the new one would be longer
+ * than MAX_POSITION_KEY (a long key is never treated as "no neighbour").
+ */
+function positionFrom(slot: D1Result | undefined): string {
+  return positionsFrom(slot, 1)[0]!;
+}
+
+/** `count` increasing fresh keys inside the slot a slot statement read (the rules of `positionFrom`). */
+function positionsFrom(slot: D1Result | undefined, count: number): string[] {
+  const row = slot?.results[0] as { prev: unknown; next: unknown } | undefined;
+  if (!row) fail(400, 'invalid_position');
+  const tooLong = (v: unknown) => typeof v === 'string' && v.length > MAX_POSITION_KEY;
+  if (tooLong(row.prev) || tooLong(row.next)) fail(400, 'position_full');
+  let prev = isPositionKey(row.prev) ? row.prev : null;
+  let next = isPositionKey(row.next) ? row.next : null;
+  if (prev !== null && next !== null && next <= prev) next = null;
+  const keys: string[] = [];
+  for (let i = 0; i < count; i++) {
+    const key = betweenRandom(prev, next);
+    if (key.length > MAX_POSITION_KEY) fail(400, 'position_full');
+    keys.push(key);
+    prev = key;
+  }
+  return keys;
+}
+
+const pageSelect = (db: D1Database, id: string, uid: string) =>
+  db.prepare(`SELECT ${pageJson('p', rankOnPageSql('p', '?2'), '?2')} AS j FROM pages p WHERE p.id = ?1`).bind(id, uid);
+
+const pageBody = (r: D1Result | undefined) => `{"page":${(r?.results[0] as { j: string } | undefined)?.j ?? 'null'}}`;
+
+/** The page must be live and the caller at `need`: 404 when invisible or trashed, 403 when below. */
+function requireLive(access: PageAccess | null, need: Level): PageAccess {
+  if (access && access.level !== 'none' && access.page.trashed_at !== null) fail(404, 'page_not_found');
+  return checkLevel(access, need);
+}
+
+/** SQL true while the user ?<uid> may add pages at the top of teamspace ?<ts>: a member with `edit` on it. */
+const teamspaceWriteSql = (ts: string, uid: string) =>
+  `(EXISTS (SELECT 1 FROM teamspace_members wm WHERE wm.teamspace_id = ${ts} AND wm.user_id = ${uid})
+    AND (SELECT role FROM users WHERE id = ${uid}) <> 'guest' AND ${teamspaceRankSql(ts, uid)} >= ${EDIT})`;
+
+type TeamspaceTarget = { access: string; archived_at: number | null; member: number; r: number };
+
+/** 404 / 409 / 403 for a teamspace the caller wants to add a page to. */
+function checkTeamspaceTarget(me: AuthUser, t: TeamspaceTarget | undefined) {
+  if (!t || me.role === 'guest' || (t.access === 'private' && !t.member)) fail(404, 'teamspace_not_found');
+  if (t.archived_at !== null) fail(409, 'teamspace_archived');
+  if (!t.member || t.r < EDIT) fail(403, 'forbidden');
+}
+
+const teamspaceTargetStmt = (db: D1Database, ts: string, uid: string) =>
+  db.prepare(
+    `SELECT t.access, t.archived_at, (m.user_id IS NOT NULL) AS member, ${teamspaceRankSql('t.id', '?2')} AS r
+     FROM teamspaces t LEFT JOIN teamspace_members m ON m.teamspace_id = t.id AND m.user_id = ?2 WHERE t.id = ?1`,
+  ).bind(ts, uid);
+
+/** At most this many pages in one create-pages call (one write batch: two D1 calls in all). */
+export const MAX_CREATE = 20;
+
+/**
+ * POST /api/pages: a new page at the top of a teamspace (member with `edit`
+ * there), of the caller's own private section, or under a page (`edit` on it;
+ * under a database, a row, which needs `edit_content`). It inherits the
+ * parent's ACL. Two D1 calls.
+ */
+export async function createPage(db: D1Database, me: AuthUser, body: Record<string, unknown>): Promise<string> {
+  const [page] = await createPages(db, me, body.parent, [{ title: body.title, icon: body.icon }], body.after);
+  return `{"page":${page}}`;
+}
+
+/**
+ * Several sibling pages in a row under one parent (the MCP create-pages tool;
+ * the REST route makes one): the same rules as `createPage`, placed at the end
+ * (or first, or after a visible sibling) in the order given. Each comes back as
+ * the JSON text of its page. Two D1 calls whatever the count (at most MAX_CREATE).
+ */
+export async function createPages(
+  db: D1Database,
+  me: AuthUser,
+  parentRef: unknown,
+  items: { title?: unknown; icon?: unknown }[],
+  afterRef?: unknown,
+): Promise<string[]> {
+  const parent = parseParent(parentRef);
+  if (items.length < 1 || items.length > MAX_CREATE) fail(400, 'invalid_request');
+  const fields = items.map((it) => {
+    const title = it.title === undefined ? '' : cleanTitle(it.title);
+    const icon = it.icon === undefined ? null : optional(it.icon, MAX_ICON, 'invalid_icon');
+    return { title, icon };
+  });
+  const after = parseAfter(afterRef);
+  const slot = slotStmt(db, parent.id, after, null, me.id);
+
+  let parentKind: 'teamspace' | 'private' | 'page' | 'database';
+  let kind: 'page' | 'row' = 'page';
+  let spaceKind: 'teamspace' | 'private';
+  let spaceId: string;
+  let aclId: string;
+  let guard: string; // over ?2 parent, ?5 space kind, ?6 space id, ?7 acl, ?12 caller
+  let slotRes: D1Result | undefined;
+  if (parent.kind === 'page') {
+    const { access, extra } = await pageAccess(db, me, parent.id, [slot]);
+    const isDb = access?.page.kind === 'database';
+    const { page } = requireLive(access, isDb ? 'edit_content' : 'edit');
+    [parentKind, kind, spaceKind, spaceId, aclId] = [isDb ? 'database' : 'page', isDb ? 'row' : 'page', page.space_kind, page.space_id, page.acl_id];
+    guard = `EXISTS (SELECT 1 FROM pages pp WHERE pp.id = ?2 AND pp.trashed_at IS NULL AND pp.acl_id = ?7 AND pp.space_kind = ?5 AND pp.space_id = ?6
+      AND ${rankOnPageSql('pp', '?12')} >= ${rankOf(isDb ? 'edit_content' : 'edit')})`;
+    slotRes = extra[0];
+  } else if (parent.kind === 'teamspace') {
+    const [t, s] = await db.batch([teamspaceTargetStmt(db, parent.id, me.id), slot]);
+    checkTeamspaceTarget(me, t?.results[0] as TeamspaceTarget | undefined);
+    [parentKind, spaceKind, spaceId, aclId] = ['teamspace', 'teamspace', parent.id, `t:${parent.id}`];
+    guard = teamspaceWriteSql('?2', '?12');
+    slotRes = s;
+  } else {
+    if (me.role === 'guest') fail(403, 'forbidden');
+    if (parent.id !== me.id) fail(404, 'page_not_found');
+    [parentKind, spaceKind, spaceId, aclId] = ['private', 'private', me.id, `p:${me.id}`];
+    guard = `?2 = ?12 AND EXISTS (SELECT 1 FROM users WHERE id = ?12 AND disabled_at IS NULL AND role <> 'guest')`;
+    [slotRes] = await db.batch([slot]);
+  }
+  // Keys in a row inside the slot: each new page goes between the previous one and the slot's next key.
+  const keys = positionsFrom(slotRes, fields.length);
+  const now = Date.now();
+  const ids = fields.map(() => crypto.randomUUID());
+  const stmts: D1PreparedStatement[] = [];
+  fields.forEach(({ title, icon }, i) => {
+    const id = ids[i]!;
+    stmts.push(
+      db.prepare(
+        `INSERT INTO pages (id, parent_id, parent_kind, kind, space_kind, space_id, acl_id, title, search_title, search_body, icon, position,
+           created_by, created_at, edited_by, edited_at)
+         SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, '', ?10, ?11, ?12, ?13, ?12, ?13 WHERE ${guard}`,
+      ).bind(id, parent.id, parentKind, kind, spaceKind, spaceId, aclId, title, normalizeForSearch(title), icon, keys[i], me.id, now),
+      db.prepare(insertChangesSql(`SELECT id AS page_id, 'create' AS kind, acl_id, ?2 AS actor_id, ?3 AS at FROM pages WHERE id = ?1`, me))
+        .bind(id, me.id, now),
+    );
+  });
+  stmts.push(bumpSeq(db), ...ids.map((id) => pageSelect(db, id, me.id)));
+  const results = await db.batch(stmts);
+  // The guard is the same for every insert in this one transaction: all or none.
+  if (!wrote(results[0])) fail(409, 'page_conflict');
+  return ids.map((_, i) => (results[fields.length * 2 + 1 + i]?.results[0] as { j: string } | undefined)?.j ?? 'null');
+}
+
+/** PATCH /api/pages/:id {title?, icon?, cover?, locked?}: `edit`; a locked page takes only unlocking (with or without other fields). One D1 call. */
+export async function patchPage(db: D1Database, me: AuthUser, id: string, body: Record<string, unknown>): Promise<string> {
+  const sets: string[] = [];
+  const params: unknown[] = [id, me.id, Date.now()];
+  const set = (sql: string, ...v: unknown[]) => {
+    sets.push(sql.replace(/\$(\d)/g, (_, i) => `?${params.length + Number(i)}`));
+    params.push(...v);
+  };
+  if (body.title !== undefined) {
+    const title = cleanTitle(body.title);
+    set('title = $1, search_title = $2', title, normalizeForSearch(title));
+  }
+  if (body.icon !== undefined) set('icon = $1', optional(body.icon, MAX_ICON, 'invalid_icon'));
+  if (body.cover !== undefined) set('cover = $1', optional(body.cover, MAX_COVER, 'invalid_cover'));
+  if (body.locked !== undefined) {
+    if (typeof body.locked !== 'boolean') fail(400, 'invalid_lock');
+    set('locked = $1', body.locked ? 1 : 0);
+  }
+  if (!sets.length) fail(400, 'nothing_to_change');
+  const touches = body.title !== undefined || body.icon !== undefined || body.cover !== undefined;
+  const unlocking = body.locked === false;
+  const guard = `pages.id = ?1 AND pages.trashed_at IS NULL AND ${rankOnPageSql('pages', '?2')} >= ${EDIT}
+    AND (pages.locked = 0 OR ${touches && !unlocking ? 0 : 1})`;
+  const { access, extra } = await pageAccess(db, me, id, [
+    prep(db, insertChangesSql(`SELECT id AS page_id, 'update' AS kind, acl_id, ?2 AS actor_id, ?3 AS at FROM pages WHERE ${guard}`, me), params),
+    prep(db, `UPDATE pages SET ${sets.join(', ')}, edited_by = ?2, edited_at = ?3 WHERE ${guard}`, params),
+    bumpSeq(db),
+    pageSelect(db, id, me.id),
+  ]);
+  const { page } = requireLive(access, 'edit');
+  if (page.locked && touches && !unlocking) fail(409, 'page_locked');
+  if (!wrote(extra[1])) fail(409, 'page_conflict');
+  return pageBody(extra[3]);
+}
+
+/** Descendants of ?1 (not ?1 itself) through page and database parents. */
+const DESCENDANTS = `WITH RECURSIVE sub(id) AS (
+    SELECT id FROM pages WHERE parent_id = ?1 AND parent_kind IN ('page', 'database')
+    UNION SELECT c.id FROM pages c JOIN sub ON c.parent_id = sub.id AND c.parent_kind IN ('page', 'database'))`;
+
+/** ?1 and its descendants. */
+const SUBTREE = `WITH RECURSIVE sub(id) AS (
+    SELECT ?1
+    UNION SELECT c.id FROM pages c JOIN sub ON c.parent_id = sub.id AND c.parent_kind IN ('page', 'database'))`;
+
+/**
+ * SQL true when a page below ?1 (trashed or not) with its own permissions gives
+ * the caller ?2 less than `full`. Its inheriting descendants share its ACL, and
+ * the rest of the subtree shares ?1's, so this covers every page below ?1.
+ */
+const BELOW_NOT_FULL = `EXISTS (${SUBTREE} SELECT 1 FROM pages d WHERE d.id IN (SELECT id FROM sub) AND d.id <> ?1 AND d.perm_custom = 1
+    AND ${rankOnPageSql('d', '?2')} < 5)`;
+
+/**
+ * DELETE /api/pages/:id: the page and its whole subtree (rows and pages with
+ * their own permissions included) go to the trash with one timestamp; grants
+ * are untouched. `full`. One D1 call.
+ */
+export async function trashPage(db: D1Database, me: AuthUser, id: string) {
+  const now = Date.now();
+  const { access, extra } = await pageAccess(db, me, id, [
+    db.prepare(`UPDATE pages SET trashed_at = ?3 WHERE id = ?1 AND trashed_at IS NULL AND ${hasFullSql('?1', '?2')}`).bind(id, me.id, now),
+    db.prepare(
+      `${DESCENDANTS} UPDATE pages SET trashed_at = ?2 WHERE id IN (SELECT id FROM sub) AND trashed_at IS NULL
+         AND EXISTS (SELECT 1 FROM pages r WHERE r.id = ?1 AND r.trashed_at = ?2)`,
+    ).bind(id, now),
+    db.prepare(`${SUBTREE} ${insertChangesSql(
+      `SELECT p.id AS page_id, 'trash' AS kind, p.acl_id, ?2 AS actor_id, ?3 AS at FROM pages p WHERE p.id IN (SELECT id FROM sub) AND p.trashed_at = ?3`,
+      me,
+    )}`).bind(id, me.id, now),
+    bumpSeq(db),
+  ]);
+  requireLive(access, 'full');
+  if (!wrote(extra[0])) fail(409, 'page_conflict');
+  return { ok: true };
+}
+
+/**
+ * POST /api/pages/:id/restore: the page and everything trashed with it come
+ * back where they were, with their permissions. `full`; the parent must not
+ * be in the trash. Restoring a live page changes nothing. One D1 call.
+ */
+export async function restorePage(db: D1Database, me: AuthUser, id: string) {
+  const stamp = `(SELECT trashed_at FROM pages WHERE id = ?1)`;
+  const parentTrashed = (r: string) =>
+    `(${r}.parent_kind IN ('page', 'database') AND EXISTS (SELECT 1 FROM pages pp WHERE pp.id = ${r}.parent_id AND pp.trashed_at IS NOT NULL))`;
+  const guard = `EXISTS (SELECT 1 FROM pages r WHERE r.id = ?1 AND r.trashed_at IS NOT NULL AND NOT ${parentTrashed('r')})
+    AND ${hasFullSql('?1', '?2', { allowTrashed: true })}`;
+  const trashedWith = `WITH RECURSIVE sub(id) AS (
+      SELECT ?1
+      UNION SELECT c.id FROM pages c JOIN sub ON c.parent_id = sub.id AND c.parent_kind IN ('page', 'database') WHERE c.trashed_at = ${stamp})`;
+  const now = Date.now();
+  const { access, extra } = await pageAccess(db, me, id, [
+    db.prepare(`SELECT ${parentTrashed('p')} AS parent_trashed FROM pages p WHERE p.id = ?1`).bind(id),
+    db.prepare(`${trashedWith} ${insertChangesSql(
+      `SELECT p.id AS page_id, 'restore' AS kind, p.acl_id, ?2 AS actor_id, ?3 AS at FROM pages p
+       WHERE p.id IN (SELECT id FROM sub) AND p.trashed_at = ${stamp} AND ${guard}`,
+      me,
+    )}`).bind(id, me.id, now),
+    db.prepare(`${trashedWith} UPDATE pages SET trashed_at = NULL WHERE id IN (SELECT id FROM sub) AND id <> ?1 AND trashed_at = ${stamp} AND ${guard}`)
+      .bind(id, me.id),
+    db.prepare(`UPDATE pages SET trashed_at = NULL WHERE id = ?1 AND ${guard}`).bind(id, me.id),
+    bumpSeq(db),
+  ]);
+  const { page } = checkLevel(access, 'full');
+  if (page.trashed_at === null) return { ok: true };
+  if ((extra[0]?.results[0] as { parent_trashed: number } | undefined)?.parent_trashed) fail(409, 'parent_trashed');
+  if (!wrote(extra[3])) fail(409, 'page_conflict');
+  return { ok: true };
+}
+
+type PageTarget = { kind: string; acl_id: string; space_kind: 'teamspace' | 'private'; space_id: string; trashed_at: number | null; r: number; ts_access: string | null };
+
+/**
+ * POST /api/pages/:id/move {parent, after?}: `full` on the page, `edit` on the
+ * target (or membership with `edit` for a teamspace, or the caller's own
+ * private section). Never under itself or a descendant (409). A page leaves
+ * or enters a private section only through that section's owner. An
+ * inheriting page and its inheriting descendants take the target's ACL; a page
+ * with its own permissions keeps c:<id>. Entering the owner's private
+ * section takes everyone else's access away on that page (its c: grants
+ * become the owner's) and leaves only people's grants on descendants with
+ * their own permissions; entering a closed or private teamspace takes
+ * "everyone" away. The whole subtree takes the target's space. Two D1 calls.
+ */
+export async function movePage(db: D1Database, me: AuthUser, id: string, body: Record<string, unknown>): Promise<string> {
+  const parent = parseParent(body.parent);
+  const after = parseAfter(body.after);
+  const targetStmt =
+    parent.kind === 'page'
+      ? db.prepare(
+          `SELECT tp.kind, tp.acl_id, tp.space_kind, tp.space_id, tp.trashed_at, ${rankOnPageSql('tp', '?2')} AS r,
+                  (SELECT access FROM teamspaces WHERE id = tp.space_id AND tp.space_kind = 'teamspace') AS ts_access
+           FROM pages tp WHERE tp.id = ?1`,
+        ).bind(parent.id, me.id)
+      : teamspaceTargetStmt(db, parent.id, me.id);
+  const cycleStmt = db.prepare(
+    `WITH RECURSIVE up(id, parent_id, parent_kind) AS (
+       SELECT id, parent_id, parent_kind FROM pages WHERE id = ?1
+       UNION SELECT p.id, p.parent_id, p.parent_kind FROM pages p JOIN up ON p.id = up.parent_id AND up.parent_kind IN ('page', 'database'))
+     SELECT EXISTS (SELECT 1 FROM up WHERE id = ?2) AS cyc`,
+  ).bind(parent.id, id);
+  const blockedStmt = db.prepare(`SELECT ${BELOW_NOT_FULL} AS blocked`).bind(id, me.id);
+  const { access, extra } = await pageAccess(db, me, id, [targetStmt, cycleStmt, slotStmt(db, parent.id, after, id, me.id), blockedStmt]);
+  const { page } = requireLive(access, 'full');
+  if (page.kind === 'row') fail(400, 'rows_not_supported');
+
+  let to: { kind: 'teamspace' | 'private'; id: string };
+  let targetAcl: string;
+  let targetGuard: string; // over ?2 caller, ?9 / ?10 target space, ?13 target page, ?14 its ACL
+  let closedTarget = false;
+  let parentKind: 'teamspace' | 'private' | 'page';
+  if (parent.kind === 'page') {
+    const t = extra[0]?.results[0] as PageTarget | undefined;
+    if (!t || t.r === 0 || t.trashed_at !== null) fail(404, 'page_not_found');
+    if (t.r < EDIT) fail(403, 'forbidden');
+    if (t.kind === 'database') fail(400, 'rows_not_supported');
+    if ((extra[1]?.results[0] as { cyc: number } | undefined)?.cyc) fail(409, 'move_cycle');
+    to = { kind: t.space_kind, id: t.space_id };
+    targetAcl = t.acl_id;
+    closedTarget = t.space_kind === 'teamspace' && t.ts_access !== 'open';
+    parentKind = 'page';
+    targetGuard = `EXISTS (SELECT 1 FROM pages tp WHERE tp.id = ?13 AND tp.trashed_at IS NULL AND tp.kind <> 'database' AND tp.acl_id = ?14
+      AND tp.space_kind = ?9 AND tp.space_id = ?10 AND ${rankOnPageSql('tp', '?2')} >= ${EDIT})`;
+  } else if (parent.kind === 'teamspace') {
+    const t = extra[0]?.results[0] as TeamspaceTarget | undefined;
+    checkTeamspaceTarget(me, t);
+    to = { kind: 'teamspace', id: parent.id };
+    targetAcl = `t:${parent.id}`;
+    closedTarget = t!.access !== 'open';
+    parentKind = 'teamspace';
+    targetGuard = teamspaceWriteSql('?10', '?2');
+  } else {
+    if (me.role === 'guest') fail(403, 'forbidden');
+    if (parent.id !== me.id) fail(404, 'page_not_found');
+    to = { kind: 'private', id: me.id };
+    targetAcl = `p:${me.id}`;
+    parentKind = 'private';
+    targetGuard = `?10 = ?2 AND (SELECT role FROM users WHERE id = ?2) <> 'guest'`;
+  }
+  const crossSpace = to.kind !== page.space_kind || to.id !== page.space_id;
+  // A private section is entered and left only by its owner, never by someone it was shared with.
+  if (crossSpace && page.space_kind === 'private' && page.space_id !== me.id) fail(403, 'forbidden');
+  if (crossSpace && to.kind === 'private' && to.id !== me.id) fail(403, 'forbidden');
+  const enteringPrivate = crossSpace && to.kind === 'private';
+  // The owner of a private section has full on everything in it: a page below
+  // that gives the mover less than full cannot come along (it would open it to them).
+  if (enteringPrivate && (extra[3]?.results[0] as { blocked: number } | undefined)?.blocked) fail(403, 'forbidden');
+  const position = positionFrom(extra[2]);
+
+  const oldAcl = page.acl_id;
+  const newAcl = page.perm_custom ? oldAcl : targetAcl;
+  const p = [
+    id, me.id, Date.now(), parent.id, parentKind, position, oldAcl, newAcl, to.kind, to.id, page.space_kind, page.space_id,
+    parent.kind === 'page' ? parent.id : null, parent.kind === 'page' ? targetAcl : null,
+  ];
+  const MARK = `EXISTS (SELECT 1 FROM pages mk WHERE mk.id = ?1 AND mk.position = ?6 AND mk.edited_at = ?3 AND mk.parent_id = ?4)`;
+  const INH = `WITH RECURSIVE inh(id) AS (
+      SELECT id FROM pages WHERE id = ?1 AND perm_custom = 0
+      UNION SELECT c.id FROM pages c JOIN inh ON c.parent_id = inh.id AND c.parent_kind IN ('page', 'database') WHERE c.perm_custom = 0)`;
+  const CUSTOM = `SELECT 'c:' || id FROM pages WHERE id IN (SELECT id FROM sub) AND perm_custom = 1 AND acl_id = 'c:' || id`;
+  // Entering a private section: the page's own grants other than the owner's, and other grants than people's below it.
+  const STRIP = (g: string) => `${g}.acl_id IN (${CUSTOM})
+    AND ((${g}.acl_id = 'c:' || ?1 AND ${g}.principal <> 'u:' || ?2) OR (${g}.acl_id <> 'c:' || ?1 AND substr(${g}.principal, 1, 2) <> 'u:'))`;
+  const changed = (select: string) => insertChangesSql(select, me);
+
+  const stmts: D1PreparedStatement[] = [
+    prep(db, `UPDATE pages SET parent_id = ?4, parent_kind = ?5, position = ?6, edited_by = ?2, edited_at = ?3
+      WHERE id = ?1 AND trashed_at IS NULL AND acl_id = ?7 AND space_kind = ?11 AND space_id = ?12
+        AND ${hasFullSql('?1', '?2')} AND ${targetGuard}
+        AND NOT EXISTS (
+          WITH RECURSIVE up(id, parent_id, parent_kind) AS (
+            SELECT id, parent_id, parent_kind FROM pages WHERE id = ?4
+            UNION SELECT q.id, q.parent_id, q.parent_kind FROM pages q JOIN up ON q.id = up.parent_id AND up.parent_kind IN ('page', 'database'))
+          SELECT 1 FROM up WHERE id = ?1)
+        ${enteringPrivate ? `AND NOT ${BELOW_NOT_FULL}` : ''}`, p),
+  ];
+  if (newAcl !== oldAcl) {
+    stmts.push(
+      prep(db, `${INH} ${changed(`SELECT id AS page_id, 'gone' AS kind, acl_id, ?2 AS actor_id, ?3 AS at FROM pages
+        WHERE id IN (SELECT id FROM inh) AND acl_id = ?7 AND ${MARK}`)}`, p),
+      prep(db, `${INH} UPDATE pages SET acl_id = ?8 WHERE id IN (SELECT id FROM inh) AND acl_id = ?7 AND ${MARK}`, p),
+    );
+  }
+  if (crossSpace) stmts.push(prep(db, `${SUBTREE} UPDATE pages SET space_kind = ?9, space_id = ?10 WHERE id IN (SELECT id FROM sub) AND ${MARK}`, p));
+  if (enteringPrivate) {
+    stmts.push(
+      prep(db, `${SUBTREE} ${changed(`SELECT substr(g.acl_id, 3) AS page_id, 'acl' AS kind, g.principal AS acl_id, ?2 AS actor_id, ?3 AS at
+        FROM acl_grants g WHERE g.level <> 'none' AND ${STRIP('g')} AND ${MARK}`)}`, p),
+      prep(db, `${SUBTREE} DELETE FROM acl_grants AS g WHERE ${STRIP('g')} AND ${MARK}`, p),
+      prep(db, `${SUBTREE} INSERT INTO acl_grants (acl_id, principal, level)
+        SELECT 'c:' || id, 'u:' || ?2, 'full' FROM pages WHERE id IN (SELECT id FROM sub) AND perm_custom = 1 AND acl_id = 'c:' || id AND ${MARK}
+        ON CONFLICT (acl_id, principal) DO UPDATE SET level = 'full'`, p),
+    );
+  }
+  if (crossSpace && closedTarget) {
+    // "Everyone" has no access to pages of a closed or private teamspace (as patchTeamspace keeps it).
+    stmts.push(
+      prep(db, `${SUBTREE} ${changed(`SELECT substr(g.acl_id, 3) AS page_id, 'acl' AS kind, 'w' AS acl_id, ?2 AS actor_id, ?3 AS at
+        FROM acl_grants g WHERE g.principal = 'w' AND g.level <> 'none' AND g.acl_id IN (${CUSTOM}) AND ${MARK}`)}`, p),
+      prep(db, `${SUBTREE} UPDATE acl_grants SET level = 'none' WHERE principal = 'w' AND level <> 'none' AND acl_id IN (${CUSTOM}) AND ${MARK}`, p),
+    );
+  }
+  // A move row for every page whose place, ACL or space changed.
+  const moved = crossSpace ? `${SUBTREE} SELECT id FROM sub` : newAcl !== oldAcl ? `${INH} SELECT id FROM inh` : `SELECT ?1 AS id`;
+  stmts.push(
+    prep(db, changed(`SELECT p.id AS page_id, 'move' AS kind, p.acl_id, ?2 AS actor_id, ?3 AS at FROM pages p
+      WHERE p.id IN (${moved}) AND ${MARK}`), p),
+    bumpSeq(db),
+    pageSelect(db, id, me.id),
+  );
+  const results = await db.batch(stmts);
+  if (!wrote(results[0])) fail(409, 'page_conflict');
+  return pageBody(results.at(-1));
+}
+
+/** The keys around a slot among the caller's (?1) favorites, the page ?2 excluded; a row only when `after` (?3) is one of them. */
+function favoriteSlotStmt(db: D1Database, uid: string, pageId: string, after: After): D1PreparedStatement {
+  const fav = `FROM favorites s WHERE s.user_id = ?1 AND s.page_id <> ?2`;
+  if (after === undefined) return db.prepare(`SELECT (SELECT MAX(s.position) ${fav}) AS prev, NULL AS next`).bind(uid, pageId);
+  if (after === null) return db.prepare(`SELECT NULL AS prev, (SELECT MIN(s.position) ${fav}) AS next`).bind(uid, pageId);
+  return db.prepare(
+    `SELECT a.position AS prev, (SELECT MIN(s.position) ${fav} AND s.position > a.position) AS next
+     FROM favorites a WHERE a.user_id = ?1 AND a.page_id = ?3 AND a.page_id <> ?2`,
+  ).bind(uid, pageId, after);
+}
+
+/** PUT /api/favorites/:pageId {after?}: add or reorder a favorite of a page the caller sees. Two D1 calls. */
+export async function putFavorite(db: D1Database, me: AuthUser, pageId: string, body: Record<string, unknown>) {
+  if (!UUID.test(pageId)) fail(404, 'page_not_found');
+  const after = parseAfter(body.after);
+  const visible = `EXISTS (SELECT 1 FROM pages p WHERE p.id = ?2 AND p.trashed_at IS NULL AND ${rankOnPageSql('p', '?1')} > 0)`;
+  const isFavorite = `EXISTS (SELECT 1 FROM favorites WHERE user_id = ?1 AND page_id = ?2)`;
+  const [vis, slot] = await db.batch([
+    db.prepare(`SELECT ${visible} AS ok, ${isFavorite} AS fav`).bind(me.id, pageId),
+    favoriteSlotStmt(db, me.id, pageId, after),
+  ]);
+  const state = vis?.results[0] as { ok: number; fav: number } | undefined;
+  if (!state?.ok) fail(404, 'page_not_found');
+  // Without `after`, an existing favorite stays where it is.
+  const moving = after !== undefined ? 1 : 0;
+  if (state.fav && !moving) return { ok: true };
+  const position = positionFrom(slot);
+  const [, ins] = await db.batch([
+    changeRows(db, me, Date.now(), [[pageId, 'favorite', `u:${me.id}`]], `${visible} AND (?3 = 1 OR NOT ${isFavorite})`, [me.id, pageId, moving]),
+    db.prepare(
+      `INSERT INTO favorites (user_id, page_id, position) SELECT ?1, ?2, ?3 WHERE ${visible}
+       ON CONFLICT (user_id, page_id) DO UPDATE SET position = excluded.position WHERE ?4 = 1`,
+    ).bind(me.id, pageId, position, moving),
+    bumpSeq(db),
+  ]);
+  if (!wrote(ins)) fail(404, 'page_not_found');
+  return { ok: true };
+}
+
+/** DELETE /api/favorites/:pageId: removing a favorite that is not there changes nothing. One D1 call. */
+export async function deleteFavorite(db: D1Database, me: AuthUser, pageId: string) {
+  if (!UUID.test(pageId)) return { ok: true };
+  await db.batch([
+    changeRows(db, me, Date.now(), [[pageId, 'favorite', `u:${me.id}`]],
+      `EXISTS (SELECT 1 FROM favorites WHERE user_id = ?1 AND page_id = ?2)`, [me.id, pageId]),
+    db.prepare('DELETE FROM favorites WHERE user_id = ?1 AND page_id = ?2').bind(me.id, pageId),
+    bumpSeq(db),
+  ]);
+  return { ok: true };
+}
+
+export const TRASH_DAYS = 30;
+
+/**
+ * The daily cron: pages trashed more than 30 days ago are deleted for good,
+ * with their own ACLs (c:<id>), favorites, database schemas, comments,
+ * notifications and history; the FTS rows go with them (trigger). One D1 call.
+ */
+export async function purgeTrash(db: D1Database, now: number) {
+  const old = `SELECT id FROM pages WHERE trashed_at IS NOT NULL AND trashed_at < ?1`;
+  const cutoff = now - TRASH_DAYS * 86_400_000;
+  const results = await db.batch([
+    db.prepare(`DELETE FROM acl_grants WHERE acl_id IN (SELECT 'c:' || id FROM (${old}))`).bind(cutoff),
+    db.prepare(`DELETE FROM favorites WHERE page_id IN (${old})`).bind(cutoff),
+    db.prepare(`DELETE FROM databases WHERE page_id IN (${old})`).bind(cutoff),
+    db.prepare(`DELETE FROM comments WHERE page_id IN (${old})`).bind(cutoff),
+    db.prepare(`DELETE FROM notifications WHERE page_id IN (${old})`).bind(cutoff),
+    db.prepare(`DELETE FROM history WHERE page_id IN (${old})`).bind(cutoff),
+    db.prepare(`DELETE FROM pages WHERE trashed_at IS NOT NULL AND trashed_at < ?1`).bind(cutoff),
+  ]);
+  return { pages: results.at(-1)?.meta.changes ?? 0 };
+}

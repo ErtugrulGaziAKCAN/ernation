@@ -1,0 +1,113 @@
+import { Building2, CircleUserRound, Link2, LayoutGrid, SlidersHorizontal, Users } from 'lucide-react';
+import { useId, type KeyboardEvent, type ReactNode } from 'react';
+import type { User } from '../api';
+import { useT } from '../i18n';
+import { Avatar } from '../ui/Avatar';
+import { Modal } from '../ui/Modal';
+import { Account } from './Account';
+import { Members } from './Members';
+import { Preferences } from './Preferences';
+import { closeSettings, openSettings, useSettingsTab, type SettingsTab } from './settings-ui';
+import { TeamspacesList } from './TeamspacesList';
+import { Tokens } from './Tokens';
+import { WorkspaceGeneral } from './WorkspaceGeneral';
+import './settings.css';
+
+// Notion's settings window: a list on the left (the account on top, then
+// Hesap: Hesabım, Tercihler, Bağlantılar; Çalışma alanı: Genel (the owner
+// only: workspace name and icon), Kişiler, Teamspace'ler), the section on the
+// right. Guests get the account part only.
+// The list is a vertical tablist (↑/↓, Home/End); the window is a Modal
+// (focus trap, Escape, focus back to the opener).
+
+type Item = { tab: SettingsTab; icon: ReactNode };
+const ACCOUNT: Item[] = [
+  { tab: 'account', icon: <CircleUserRound size={18} /> },
+  { tab: 'preferences', icon: <SlidersHorizontal size={18} /> },
+  { tab: 'connections', icon: <Link2 size={18} /> },
+];
+const WORKSPACE_GENERAL: Item = { tab: 'workspace', icon: <Building2 size={18} /> };
+const WORKSPACE: Item[] = [
+  { tab: 'people', icon: <Users size={18} /> },
+  { tab: 'teamspaces', icon: <LayoutGrid size={18} /> },
+];
+
+export function SettingsWindow({ user }: { user: User }) {
+  const tab = useSettingsTab();
+  if (!tab) return null;
+  const allowed = tab === 'workspace' ? user.role === 'owner' : tab === 'people' || tab === 'teamspaces' ? user.role !== 'guest' : true;
+  return <SettingsBody user={user} tab={allowed ? tab : 'account'} />;
+}
+
+function SettingsBody({ user, tab }: { user: User; tab: SettingsTab }) {
+  const m = useT();
+  const id = useId();
+  const groups: { label: string; items: Item[] }[] = [{ label: m.settings.account, items: ACCOUNT }];
+  if (user.role !== 'guest') groups.push({ label: m.settings.workspace, items: user.role === 'owner' ? [WORKSPACE_GENERAL, ...WORKSPACE] : WORKSPACE });
+  const order = groups.flatMap((g) => g.items.map((i) => i.tab));
+
+  const onKey = (e: KeyboardEvent<HTMLDivElement>) => {
+    const i = order.indexOf(tab);
+    const to =
+      e.key === 'ArrowDown' ? order[(i + 1) % order.length] :
+      e.key === 'ArrowUp' ? order[(i - 1 + order.length) % order.length] :
+      e.key === 'Home' ? order[0] :
+      e.key === 'End' ? order[order.length - 1] : undefined;
+    if (!to) return;
+    e.preventDefault();
+    openSettings(to);
+    document.getElementById(`${id}-${to}`)?.focus();
+  };
+
+  return (
+    <Modal label={m.settings.title} onClose={closeSettings} bare className="settings-modal">
+      <div className="settings">
+        <div className="settings-nav">
+          <div className="settings-nav-me">
+            <Avatar id={user.id} name={user.name} emoji={user.avatar} small />
+            <span className="settings-nav-me-text">
+              <span className="settings-nav-me-name">{user.name}</span>
+              <span className="settings-nav-me-email">{user.email}</span>
+            </span>
+          </div>
+          {/* Only tabs (and presentational group wrappers) inside the tablist; the headings label their groups. */}
+          <div role="tablist" aria-orientation="vertical" aria-label={m.settings.nav} onKeyDown={onKey} className="settings-nav-tabs">
+            {groups.map((g) => (
+              <div key={g.label} className="settings-nav-group" role="presentation">
+                <div className="settings-nav-heading" role="presentation" aria-hidden>
+                  {g.label}
+                </div>
+                {g.items.map((item) => (
+                  <button
+                    key={item.tab}
+                    id={`${id}-${item.tab}`}
+                    type="button"
+                    role="tab"
+                    aria-selected={tab === item.tab}
+                    aria-controls={`${id}-panel`}
+                    tabIndex={tab === item.tab ? 0 : -1}
+                    className={`settings-nav-item${tab === item.tab ? ' active' : ''}`}
+                    onClick={() => openSettings(item.tab)}
+                  >
+                    <span className="settings-nav-icon" aria-hidden>
+                      {item.icon}
+                    </span>
+                    {m.settings.tabs[item.tab]}
+                  </button>
+                ))}
+              </div>
+            ))}
+          </div>
+        </div>
+        <div className="settings-content" role="tabpanel" id={`${id}-panel`} aria-labelledby={`${id}-${tab}`} tabIndex={-1}>
+          {tab === 'workspace' && <WorkspaceGeneral />}
+          {tab === 'account' && <Account user={user} />}
+          {tab === 'preferences' && <Preferences user={user} />}
+          {tab === 'connections' && <Tokens />}
+          {tab === 'people' && <Members me={user} />}
+          {tab === 'teamspaces' && <TeamspacesList />}
+        </div>
+      </div>
+    </Modal>
+  );
+}

@@ -1,0 +1,445 @@
+import { env, SELF } from 'cloudflare:test';
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { b64url, BOOT, ORIGIN, sha256Hex } from './helpers';
+import { safeNext } from '../src/auth/google';
+
+// A fake Google: the test generates its own RSA key at runtime (no key file is
+// ever committed), signs ID tokens with it and serves its JWKS. The Worker's
+// outgoing fetch() runs in this isolate, so a spy on globalThis.fetch stands in
+// for oauth2.googleapis.com and www.googleapis.com.
+// Must match the fake bindings in vitest.config.ts.
+const CLIENT_ID = 'test-client.apps.googleusercontent.test';
+const CLIENT_SECRET = 'fake-google-secret';
+const TOKEN_URL = 'https://oauth2.googleapis.com/token';
+const JWKS_URL = 'https://www.googleapis.com/oauth2/v3/certs';
+const KID = 'test-kid-1';
+const DAY = 86_400_000;
+
+const enc = new TextEncoder();
+const b64json = (v: unknown) => b64url(enc.encode(JSON.stringify(v)));
+async function sha256(data: string) {
+  return new Uint8Array(await crypto.subtle.digest('SHA-256', enc.encode(data)));
+}
+const rsa = () =>
+  crypto.subtle.generateKey(
+    { name: 'RSASSA-PKCS1-v1_5', modulusLength: 2048, publicExponent: new Uint8Array([1, 0, 1]), hash: 'SHA-256' },
+    true,
+    ['sign', 'verify'],
+  ) as Promise<CryptoKeyPair>;
+
+let googleKey: CryptoKeyPair;
+let otherKey: CryptoKeyPair;
+let jwks: { keys: (JsonWebKey & { kid: string })[] };
+
+type Claims = Record<string, unknown>;
+type Pending = { claims: Claims; challenge: string; header?: Record<string, unknown>; key?: CryptoKey };
+/** Authorization codes the fake Google has handed out, by code. */
+const codes = new Map<string, Pending>();
+let seq = 0;
+let jwksCalls = 0;
+let tokenCalls = 0;
+let tokenStatus = 200;
+let jwksStatus = 200;
+
+async function signJwt(claims: Claims, header: Record<string, unknown> = { alg: 'RS256', kid: KID, typ: 'JWT' }, key = googleKey.privateKey) {
+  const input = `${b64json(header)}.${b64json(claims)}`;
+  const sig = new Uint8Array(await crypto.subtle.sign('RSASSA-PKCS1-v1_5', key, enc.encode(input)));
+  return `${input}.${b64url(sig)}`;
+}
+
+async function fakeGoogle(url: string, init?: RequestInit): Promise<Response> {
+  if (url === JWKS_URL) {
+    jwksCalls++;
+    if (jwksStatus !== 200) return new Response('Hizmet geçici olarak kullanılamıyor', { status: jwksStatus });
+    return Response.json(jwks, { headers: { 'cache-control': 'public, max-age=20000' } });
+  }
+  if (url === TOKEN_URL) {
+    tokenCalls++;
+    expect(init?.method).toBe('POST');
+    const form = new URLSearchParams(String(init?.body));
+    const p = codes.get(form.get('code') ?? '');
+    const ok =
+      tokenStatus === 200 &&
+      p &&
+      form.get('grant_type') === 'authorization_code' &&
+      form.get('client_id') === CLIENT_ID &&
+      form.get('client_secret') === CLIENT_SECRET &&
+      form.get('redirect_uri') === `${ORIGIN}/auth/google/callback` &&
+      b64url(await sha256(form.get('code_verifier') ?? '')) === p.challenge;
+    if (!ok || !p) return Response.json({ error: 'invalid_grant' }, { status: 400 });
+    codes.delete(form.get('code')!);
+    return Response.json({ access_token: 'x', token_type: 'Bearer', expires_in: 3599, id_token: await signJwt(p.claims, p.header, p.key) });
+  }
+  throw new Error(`unexpected fetch ${url}`);
+}
+
+const get = (path: string, cookie?: string) => SELF.fetch(ORIGIN + path, { redirect: 'manual', headers: cookie ? { cookie } : {} });
+function post(path: string, body: unknown, headers: Record<string, string> = {}) {
+  return SELF.fetch(ORIGIN + path, { method: 'POST', headers: { 'content-type': 'application/json', ...headers }, body: JSON.stringify(body) });
+}
+function cookie(res: Response, name: string) {
+  const all = res.headers.getSetCookie();
+  return all.find((c) => c.startsWith(`${name}=`)) ?? null;
+}
+const pair = (setCookie: string | null) => (setCookie ? setCookie.slice(0, setCookie.indexOf(';')) : '');
+
+type Started = { state: string; nonce: string; challenge: string; oauthCookie: string; location: URL };
+async function start(next?: string): Promise<Started> {
+  const res = await get(`/auth/google/start${next === undefined ? '' : `?next=${encodeURIComponent(next)}`}`);
+  expect(res.status).toBe(302);
+  const location = new URL(res.headers.get('location')!);
+  const oauthCookie = pair(cookie(res, 'ern_oauth'));
+  expect(oauthCookie).not.toBe('');
+  const q = location.searchParams;
+  return { state: q.get('state')!, nonce: q.get('nonce')!, challenge: q.get('code_challenge')!, oauthCookie, location };
+}
+
+const baseClaims = (s: Started, email: string, sub: string): Claims => {
+  const now = Math.floor(Date.now() / 1000);
+  return { iss: 'https://accounts.google.com', aud: CLIENT_ID, azp: CLIENT_ID, sub, email, email_verified: true, name: 'Google Kişi', nonce: s.nonce, iat: now, exp: now + 3600 };
+};
+
+/** Full round trip: start, Google hands out a code for `claims`, the callback runs. */
+async function signIn(
+  email: string,
+  sub: string,
+  opts: { claims?: Claims; header?: Record<string, unknown>; key?: CryptoKey; next?: string } = {},
+) {
+  const s = await start(opts.next);
+  const code = `code-${++seq}`;
+  codes.set(code, { claims: { ...baseClaims(s, email, sub), ...opts.claims }, challenge: s.challenge, header: opts.header, key: opts.key });
+  return get(`/auth/google/callback?code=${code}&state=${s.state}`, s.oauthCookie);
+}
+
+async function invite(email: string, role: string) {
+  const res = await post('/auth/invite', { email, role }, { cookie: owner });
+  expect(res.status).toBe(200);
+  return ((await res.json()) as { url: string }).url;
+}
+const userRow = (email: string) =>
+  env.DB.prepare('SELECT id, name, role, google_sub, disabled_at FROM users WHERE email = ?').bind(email).first<{
+    id: string; name: string; role: string; google_sub: string | null; disabled_at: number | null;
+  }>();
+const usedAt = (email: string) =>
+  env.DB.prepare('SELECT used_at FROM invites WHERE email = ? ORDER BY expires_at DESC').bind(email).first<{ used_at: number | null }>();
+async function me(res: Response) {
+  const r = await get('/auth/me', pair(cookie(res, 'ern_session')));
+  return { status: r.status, body: (await r.json()) as { user?: Record<string, string> } };
+}
+function expectRefused(res: Response, code: string) {
+  expect(res.status).toBe(302);
+  expect(res.headers.get('location')).toBe(`/login?error=${code}`);
+  expect(cookie(res, 'ern_session')).toBeNull();
+  expect(cookie(res, 'ern_oauth')).toBe('ern_oauth=; HttpOnly; Secure; SameSite=Lax; Path=/auth/google; Max-Age=0');
+}
+
+let owner = '';
+
+beforeAll(async () => {
+  [googleKey, otherKey] = await Promise.all([rsa(), rsa()]);
+  const pub = (await crypto.subtle.exportKey('jwk', googleKey.publicKey)) as JsonWebKey;
+  jwks = { keys: [{ kty: 'RSA', n: pub.n, e: pub.e, alg: 'RS256', use: 'sig', kid: KID }] };
+
+  // First owner through the password flow (SHA-256 stands in for the browser's PBKDF2 key).
+  const boot = await post('/auth/invite', { email: 'owner@example.test' }, { 'x-bootstrap': BOOT });
+  const url = ((await boot.json()) as { url: string }).url;
+  const key = b64url(await sha256('ernation-test:sahip'));
+  const res = await post('/auth/join', { token: url.slice(url.indexOf('#') + 1), name: 'Sahip', key, salt: b64url(crypto.getRandomValues(new Uint8Array(16))) });
+  expect(res.status).toBe(200);
+  owner = pair(cookie(res, 'ern_session'));
+});
+
+beforeEach(() => {
+  tokenStatus = 200;
+  jwksStatus = 200;
+  const real = globalThis.fetch;
+  vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+    const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+    if (url.startsWith('https://oauth2.googleapis.com/') || url.startsWith('https://www.googleapis.com/')) {
+      if (input instanceof Request) return fakeGoogle(url, { method: input.method, body: await input.text() });
+      return fakeGoogle(url, init);
+    }
+    return real(input, init);
+  });
+});
+
+afterEach(() => vi.restoreAllMocks());
+
+describe('Google sign-in', () => {
+  it("a Google account whose verified email has a pending invite joins and gets that invite's role", async () => {
+    const url = await invite('ada.google@example.test', 'membership_admin');
+    const res = await signIn('Ada.Google@Example.test', 'sub-ada', { claims: { name: ' Ada\u0007 Lovelace ' } });
+
+    expect(res.status).toBe(302);
+    expect(res.headers.get('location')).toBe('/');
+    expect(res.headers.get('cache-control')).toBe('no-store');
+    expect(cookie(res, 'ern_session')).toMatch(/^ern_session=[A-Za-z0-9_-]{43}; HttpOnly; Secure; SameSite=Lax; Path=\/; Max-Age=2592000$/);
+    expect(cookie(res, 'ern_oauth')).toBe('ern_oauth=; HttpOnly; Secure; SameSite=Lax; Path=/auth/google; Max-Age=0');
+
+    const m = await me(res);
+    expect(m.status).toBe(200);
+    expect(m.body.user).toMatchObject({ email: 'ada.google@example.test', name: 'Ada Lovelace', role: 'membership_admin' });
+    expect(await userRow('ada.google@example.test')).toMatchObject({ google_sub: 'sub-ada', disabled_at: null });
+    expect((await usedAt('ada.google@example.test'))?.used_at).not.toBeNull();
+
+    // The same single-use claim as /auth/join: the link no longer works.
+    const key = b64url(await sha256('ernation-test:x'));
+    const again = await post('/auth/join', { token: url.slice(url.indexOf('#') + 1), name: 'X', key, salt: b64url(new Uint8Array(16)) });
+    expect(again.status).toBe(410);
+  });
+
+  it('a first Google sign-in joins the default teamspace, and a guest gets the page of its invite', async () => {
+    const ts = await post('/api/teamspaces', { name: 'Genel', access: 'open' }, { cookie: owner });
+    expect(ts.status).toBe(201);
+    const tsId = ((await ts.json()) as { teamspace: { id: string; is_default: number } }).teamspace.id;
+    await invite('default.google@example.test', 'member');
+    expect((await signIn('default.google@example.test', 'sub-default')).headers.get('location')).toBe('/');
+    const member = await userRow('default.google@example.test');
+    const m = await env.DB.prepare('SELECT role FROM teamspace_members WHERE teamspace_id = ? AND user_id = ?').bind(tsId, member!.id).first();
+    expect(m).toEqual({ role: 'member' });
+
+    const page = crypto.randomUUID();
+    await env.DB.prepare(
+      `INSERT INTO pages (id, parent_id, parent_kind, space_kind, space_id, acl_id, title, created_by, created_at, edited_by, edited_at)
+       VALUES (?1, ?2, 'teamspace', 'teamspace', ?2, ?3, 'Misafir sayfası', 'x', 0, 'x', 0)`,
+    ).bind(page, tsId, `t:${tsId}`).run();
+    const inv = await post('/auth/invite', { email: 'guest.google@example.test', role: 'guest', page_id: page, level: 'comment' }, { cookie: owner });
+    expect(inv.status).toBe(200);
+    expect((await signIn('guest.google@example.test', 'sub-guest')).headers.get('location')).toBe('/');
+    const guest = await userRow('guest.google@example.test');
+    expect(guest?.role).toBe('guest');
+    expect(await env.DB.prepare('SELECT acl_id, perm_custom FROM pages WHERE id = ?').bind(page).first()).toEqual({ acl_id: `c:${page}`, perm_custom: 1 });
+    expect(await env.DB.prepare('SELECT level FROM acl_grants WHERE acl_id = ? AND principal = ?').bind(`c:${page}`, `u:${guest!.id}`).first())
+      .toEqual({ level: 'comment' });
+    expect(await env.DB.prepare('SELECT COUNT(*) AS n FROM teamspace_members WHERE user_id = ?').bind(guest!.id).first()).toEqual({ n: 0 });
+  });
+
+  it('a Google sign-in uses the widest pending invite, not the newest', async () => {
+    const ts = await post('/api/teamspaces', { name: 'Geniş', access: 'open' }, { cookie: owner });
+    const tsId = ((await ts.json()) as { teamspace: { id: string } }).teamspace.id;
+    const page = crypto.randomUUID();
+    await env.DB.prepare(
+      `INSERT INTO pages (id, parent_id, parent_kind, space_kind, space_id, acl_id, title, created_by, created_at, edited_by, edited_at)
+       VALUES (?1, ?2, 'teamspace', 'teamspace', ?2, ?3, 'Geniş sayfa', 'x', 0, 'x', 0)`,
+    ).bind(page, tsId, `t:${tsId}`).run();
+    await invite('wide@example.test', 'member');
+    const later = await post('/auth/invite', { email: 'wide@example.test', role: 'guest', page_id: page, level: 'view' }, { cookie: owner });
+    expect(later.status).toBe(200);
+    expect((await signIn('wide@example.test', 'sub-wide')).headers.get('location')).toBe('/');
+    expect((await userRow('wide@example.test'))?.role).toBe('member');
+  });
+
+  it('a Google account with no invite and no user is refused', async () => {
+    const res = await signIn('nobody@example.test', 'sub-nobody');
+    expectRefused(res, 'davet-yok');
+    expect(await userRow('nobody@example.test')).toBeNull();
+  });
+
+  it('a mismatched state is refused', async () => {
+    const calls = tokenCalls;
+    const s = await start();
+    codes.set('code-state', { claims: baseClaims(s, 'x@example.test', 'sub-x'), challenge: s.challenge });
+    const other = await start();
+
+    const wrong = await get(`/auth/google/callback?code=code-state&state=${other.state}`, s.oauthCookie);
+    expect(wrong.status).toBe(400);
+    expect(await wrong.json()).toEqual({ error: expect.any(String), code: 'google_request_invalid' });
+    expect(cookie(wrong, 'ern_oauth')).toBe('ern_oauth=; HttpOnly; Secure; SameSite=Lax; Path=/auth/google; Max-Age=0');
+    expect(cookie(wrong, 'ern_session')).toBeNull();
+
+    const noState = await get('/auth/google/callback?code=code-state', s.oauthCookie);
+    expect(noState.status).toBe(400);
+    expect(tokenCalls).toBe(calls);
+  });
+
+  it('a missing, expired or unreadable flow cookie sends the browser back to sign-in with a clear message', async () => {
+    const calls = tokenCalls;
+    const s = await start();
+    codes.set('code-expired', { claims: baseClaims(s, 'x@example.test', 'sub-x'), challenge: s.challenge });
+    // The browser dropped the cookie after its 10 minutes (or never had it).
+    expectRefused(await get(`/auth/google/callback?code=code-expired&state=${s.state}`), 'google-suresi-doldu');
+    expectRefused(await get(`/auth/google/callback?code=code-expired&state=${s.state}`, 'ern_oauth=bozuk'), 'google-suresi-doldu');
+    expect(tokenCalls).toBe(calls);
+  });
+
+  it('Google failures are logged with the status and Google error code only (no body, code or secret)', async () => {
+    const logs: string[] = [];
+    vi.spyOn(console, 'error').mockImplementation((...a: unknown[]) => void logs.push(a.map(String).join(' ')));
+    tokenStatus = 400;
+    expectRefused(await signIn('x@example.test', 'sub-logged'), 'google-hata');
+    expect(logs).toHaveLength(1);
+    expect(logs[0]).toContain('400');
+    expect(logs[0]).toContain('invalid_grant');
+    tokenStatus = 200;
+    await env.DB.prepare("DELETE FROM meta WHERE key = 'google_jwks'").run();
+    jwksStatus = 503;
+    await invite('jwks-down@example.test', 'member');
+    expectRefused(await signIn('jwks-down@example.test', 'sub-jwks'), 'google-hata');
+    jwksStatus = 200;
+    expect(logs).toHaveLength(2);
+    expect(logs[1]).toContain('503');
+    for (const line of logs) {
+      expect(line).not.toContain(CLIENT_SECRET);
+      expect(line).not.toMatch(/code-\d+/);
+      expect(line).not.toContain('Hizmet');
+    }
+  });
+
+  it('an unverified Google email is refused', async () => {
+    await invite('unverified@example.test', 'member');
+    expectRefused(await signIn('unverified@example.test', 'sub-unv', { claims: { email_verified: false } }), 'eposta-dogrulanmamis');
+    expectRefused(await signIn('unverified@example.test', 'sub-unv', { claims: { email_verified: 'true' } }), 'eposta-dogrulanmamis');
+    expect(await userRow('unverified@example.test')).toBeNull();
+    expect((await usedAt('unverified@example.test'))?.used_at).toBeNull();
+  });
+
+  it('start sends PKCE S256, state and nonce and keeps them in a 10-minute cookie', async () => {
+    const res = await get('/auth/google/start?next=%2Fp%2Fabc');
+    expect(res.status).toBe(302);
+    expect(res.headers.get('cache-control')).toBe('no-store');
+    const loc = new URL(res.headers.get('location')!);
+    expect(loc.origin + loc.pathname).toBe('https://accounts.google.com/o/oauth2/v2/auth');
+    const q = loc.searchParams;
+    expect(q.get('client_id')).toBe(CLIENT_ID);
+    expect(q.get('redirect_uri')).toBe(`${ORIGIN}/auth/google/callback`);
+    expect(q.get('response_type')).toBe('code');
+    expect(q.get('scope')).toBe('openid email profile');
+    expect(q.get('code_challenge_method')).toBe('S256');
+    expect(q.get('code_challenge')).toMatch(/^[A-Za-z0-9_-]{43}$/);
+    expect(q.get('state')).toMatch(/^[A-Za-z0-9_-]{43}$/);
+    expect(q.get('nonce')).toMatch(/^[A-Za-z0-9_-]{43}$/);
+    expect(q.get('state')).not.toBe(q.get('nonce'));
+    const set = cookie(res, 'ern_oauth')!;
+    expect(set).toMatch(/^ern_oauth=[A-Za-z0-9_.-]+; HttpOnly; Secure; SameSite=Lax; Path=\/auth\/google; Max-Age=600$/);
+    // Only the browser holds the verifier: the cookie must not contain the challenge.
+    expect(set).not.toContain(q.get('code_challenge')!);
+  });
+
+  it('after sign-in the browser goes to next, and only to a same-origin path', async () => {
+    await invite('next@example.test', 'member');
+    const ok = await signIn('next@example.test', 'sub-next', { next: '/p/1f0c?view=a#b' });
+    expect(ok.headers.get('location')).toBe('/p/1f0c?view=a#b');
+    for (const evil of ['//evil.example/x', '/\\evil.example', 'https://evil.example/', '/\t/evil.example', 'javascript:alert(1)']) {
+      const r = await signIn('next@example.test', 'sub-next', { next: evil });
+      expect(r.headers.get('location'), evil).toBe('/');
+    }
+  });
+
+  it('safeNext keeps relative paths and drops everything else', () => {
+    expect(safeNext('/')).toBe('/');
+    expect(safeNext('/a/b?c=d#e')).toBe('/a/b?c=d#e');
+    expect(safeNext('/%2F%2Fevil')).toBe('/%2F%2Fevil');
+    for (const bad of [undefined, '', 'a', '//x', '/\\x', '\\\\x', '/x\ny', ' /x', 'https://x/', '/x\u0000', '/' + 'a'.repeat(2048)]) {
+      expect(safeNext(bad), JSON.stringify(bad)).toBe('/');
+    }
+  });
+
+  it('an existing account signs in with Google, links the sub once and refuses a different sub', async () => {
+    const url = await invite('grace.google@example.test', 'member');
+    const key = b64url(await sha256('ernation-test:grace'));
+    const joined = await post('/auth/join', { token: url.slice(url.indexOf('#') + 1), name: 'Grace', key, salt: b64url(new Uint8Array(16)) });
+    expect(joined.status).toBe(200);
+    expect((await userRow('grace.google@example.test'))?.google_sub).toBeNull();
+
+    const first = await signIn('GRACE.google@example.test', 'sub-grace');
+    expect(first.headers.get('location')).toBe('/');
+    expect((await me(first)).body.user).toMatchObject({ email: 'grace.google@example.test', name: 'Grace', role: 'member' });
+    expect((await userRow('grace.google@example.test'))?.google_sub).toBe('sub-grace');
+
+    expectRefused(await signIn('grace.google@example.test', 'sub-attacker'), 'google-hesap-farkli');
+    expect((await userRow('grace.google@example.test'))?.google_sub).toBe('sub-grace');
+
+    const again = await signIn('grace.google@example.test', 'sub-grace');
+    expect((await me(again)).status).toBe(200);
+  });
+
+  it('a Google sub already linked to another account cannot join a new invite', async () => {
+    await invite('linked-a@example.test', 'member');
+    await invite('linked-b@example.test', 'member');
+    expect((await signIn('linked-a@example.test', 'sub-linked')).headers.get('location')).toBe('/');
+    expectRefused(await signIn('linked-b@example.test', 'sub-linked'), 'google-hesap-farkli');
+    expect(await userRow('linked-b@example.test')).toBeNull();
+    expect((await usedAt('linked-b@example.test'))?.used_at).toBeNull();
+  });
+
+  it('a disabled account is refused', async () => {
+    await invite('off@example.test', 'member');
+    expect((await signIn('off@example.test', 'sub-off')).headers.get('location')).toBe('/');
+    await env.DB.prepare('UPDATE users SET disabled_at = ? WHERE email = ?').bind(Date.now(), 'off@example.test').run();
+    expectRefused(await signIn('off@example.test', 'sub-off'), 'hesap-kapali');
+  });
+
+  it('an expired invite does not let a Google account in', async () => {
+    await invite('late@example.test', 'member');
+    await env.DB.prepare('UPDATE invites SET expires_at = expires_at - ? WHERE email = ?').bind(8 * DAY, 'late@example.test').run();
+    expectRefused(await signIn('late@example.test', 'sub-late'), 'davet-yok');
+    expect(await userRow('late@example.test')).toBeNull();
+  });
+
+  it('two racing Google sign-ins on one invite create one account', async () => {
+    await invite('race.google@example.test', 'member');
+    const [a, b] = await Promise.all([signIn('race.google@example.test', 'sub-race-a'), signIn('race.google@example.test', 'sub-race-b')]);
+    const homes = [a, b].filter((r) => r.headers.get('location') === '/');
+    expect(homes).toHaveLength(1);
+    const n = await env.DB.prepare('SELECT COUNT(*) AS n FROM users WHERE email = ?').bind('race.google@example.test').first<{ n: number }>();
+    expect(n?.n).toBe(1);
+  });
+
+  const now = () => Math.floor(Date.now() / 1000);
+  it.each<[string, { claims?: Claims; header?: Record<string, unknown>; other?: boolean }]>([
+    ['a signature from another key', { other: true }],
+    ['alg none', { header: { alg: 'none', kid: KID } }],
+    ['alg HS256', { header: { alg: 'HS256', kid: KID } }],
+    ['an unknown kid', { header: { alg: 'RS256', kid: 'nope' } }],
+    ['another audience', { claims: { aud: 'someone-else.apps.googleusercontent.com' } }],
+    ['an audience list', { claims: { aud: [CLIENT_ID, 'x'] } }],
+    ['another azp', { claims: { azp: 'someone-else' } }],
+    ['another issuer', { claims: { iss: 'https://evil.example' } }],
+    ['an expired token', { claims: { exp: now() - 10 } }],
+    ['an iat in the future', { claims: { iat: now() + 3600 } }],
+    ['another nonce', { claims: { nonce: 'x'.repeat(43) } }],
+    ['no nonce', { claims: { nonce: undefined } }],
+    ['no sub', { claims: { sub: '' } }],
+  ])('an ID token with %s is refused', async (_, o) => {
+    const email = `tok-${seq + 1}@example.test`;
+    await invite(email, 'member');
+    const res = await signIn(email, `sub-${email}`, { claims: o.claims, header: o.header, key: o.other ? otherKey.privateKey : undefined });
+    expectRefused(res, 'google-hata');
+    expect(await userRow(email)).toBeNull();
+    expect((await usedAt(email))?.used_at).toBeNull();
+  });
+
+  it('a failed code exchange or a cancelled consent is refused', async () => {
+    tokenStatus = 400;
+    expectRefused(await signIn('x@example.test', 'sub-x'), 'google-hata');
+    const s = await start();
+    expectRefused(await get(`/auth/google/callback?error=access_denied&state=${s.state}`, s.oauthCookie), 'google-iptal');
+  });
+
+  it('JWKS is cached in meta for an hour, then fetched again', async () => {
+    await env.DB.prepare("DELETE FROM meta WHERE key = 'google_jwks'").run();
+    await invite('cache@example.test', 'member');
+    const before = jwksCalls;
+    expect((await signIn('cache@example.test', 'sub-cache')).headers.get('location')).toBe('/');
+    expect((await signIn('cache@example.test', 'sub-cache')).headers.get('location')).toBe('/');
+    expect(jwksCalls - before).toBe(1);
+    const row = await env.DB.prepare("SELECT value FROM meta WHERE key = 'google_jwks'").first<{ value: string }>();
+    const cached = JSON.parse(row!.value) as { fetched_at: number; keys: { kid: string }[] };
+    expect(cached.fetched_at).toBeGreaterThan(Date.now() - 60_000);
+    expect(cached.keys.map((k) => k.kid)).toEqual([KID]);
+
+    cached.fetched_at -= 3_600_001;
+    await env.DB.prepare("UPDATE meta SET value = ? WHERE key = 'google_jwks'").bind(JSON.stringify(cached)).run();
+    expect((await signIn('cache@example.test', 'sub-cache')).headers.get('location')).toBe('/');
+    expect(jwksCalls - before).toBe(2);
+  });
+
+  it('only the hash of the session token is stored', async () => {
+    await invite('hash@example.test', 'member');
+    const res = await signIn('hash@example.test', 'sub-hash');
+    const token = pair(cookie(res, 'ern_session')).slice('ern_session='.length);
+    const row = await env.DB.prepare('SELECT s.token_hash FROM sessions s JOIN users u ON u.id = s.user_id WHERE u.email = ?')
+      .bind('hash@example.test').first<{ token_hash: string }>();
+    expect(row?.token_hash).toBe(await sha256Hex(token));
+  });
+});

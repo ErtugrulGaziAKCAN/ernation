@@ -14,18 +14,25 @@
 
 | # | Plan | Üretir |
 |---|---|---|
-| **1** | **Denemeler ve temel (bu dosya)** | Giriş, roller, teamspace'ler, özel sayfalar, paylaşım menüsü ve izin motoru, sayfa ağacı, Notion görünümlü kabuk (kenar çubuğu bölümleri, sekmeler), canlı yayın |
+| **1** | **Denemeler ve temel (bu dosya)** | Giriş, roller, teamspace'ler, özel sayfalar, paylaşım menüsü ve izin motoru, sayfa ağacı, Notion görünümlü kabuk (kenar çubuğu bölümleri, sekmeler), Türkçe/İngilizce, okunur temalar, AI bağlayıcısı (MCP) ve rehberi, uygulama çapı arayüz taraması, canlı yayın |
 | 2 | Veritabanı motoru (`shared/`) | Bütün alan türleri, ilişkiler, Formüller 2.0'ın tamamı, bütün roll-up fonksiyonları, filtre/sıralama/gruplama/hesaplama motoru, alt öğeler + Workspace DO |
 | 3 | Veritabanı görünümleri ve satır sayfası | Tablo, pano, liste, grafik, form; bağlı (linked) görünümler; satır sayfası düzeni; şablonlar; yan/orta/tam sayfa açma |
 | 4 | Editör ve birlikte düzenleme | BlockNote + sütunlar + bütün Aşama 1 blokları, slash menüsü, kısayollar, sayfa seçenekleri, sürüm geçmişi; PageRoom DO + Files DO |
 | 5 | Yorumlar, bahsetmeler, Gelen Kutusu, arama, geri bağlantılar | |
-| 6 | MCP ve Atlas bağlantısı | `/mcp` araçları, Atlas `server/sync.js` değişimi, `/chairman-memory` güncellemesi |
+| 6 | Atlas bağlantısı | Atlas `server/sync.js` değişimi, `/chairman-memory` güncellemesi (MCP bağlayıcısı Plan 1'de kurulur; her plan kendi araçlarını ekler) |
 | 7 | Masaüstü uygulaması | Electron kabuğu, sekmeler, güncelleyici, GitHub Actions sürümleri |
 | 8 | Notion'dan taşıma | `tools/migrate` + karşılaştırma raporu + prova |
 | 9 | Yedek, kota göstergesi, sağlamlaştırma | Gecelik dışa aktarma, kullanım uyarısı, son gözden geçirme |
 | 10+ | Aşama 2 | Takvim, zaman çizelgesi, galeri, harita, akış, pano görünümleri; senkron bloklar; butonlar ve otomasyonlar; web'de yayınlama; çevrimdışı; ötekiler (özellik listesinde) |
 
+Her planın bitme koşulları (kullanıcı isteği, 2026-11-29): (a) yeni ekranlar Task 18'deki uygulama çapı arayüz taramasına eklenir ve geçer; (b) yeni yetenekler MCP bağlayıcısına araç olarak eklenir ve bağlayıcı rehberi güncellenir; (c) Plan 2'den itibaren özel `chairman-atlas` reposundaki Chairman/Atlas birebir uyumluluk paketi geçer (Chairman şeması herkese açık bu repoya girmez).
+
 Her plan bir öncekinin bittiği yerden başlar; Plan 2–9 bu plan bittikten ve Aşama 0 sonuçları spec'e işlendikten sonra yazılır.
+
+Sonraki planlara notlar (Plan 1 son gözden geçirmesi, R23):
+- **Plan 2:** `Workspace` DO değişiklikleri açık istemcilere WebSocket ile iter; `/api/changes` yoklaması yedek yol olur ve istemci ağacın tamamını değil yalnız değişen sayfaları alır. Tablo satırları (`kind = 'row'`) kenar çubuğu ağacında değildir (veritabanı görünümlerinde yaşar); satırların alt sayfaları için kural burada konur.
+- **Plan 4:** sayfa içeriği kaydı (Yjs/D1 içerik yazması) ağacı değiştiren bir `changes` satırı yazmaz, yani açık istemcilerde ağacın tamamını yeniden çektirmez; yalnız ağaçta görünen alanlar (başlık, simge, konum, izin, çöp) yazar. Kapak `GET /api/pages/:id` ile döner; "Kapak ekle" o zaman açılır.
+- **Plan 8'den önce:** `/api/tree` bölünür ya da sayfalanır (D1 tek değer sınırı ~2 MB; bütün ağaç tek JSON metni); taşımadan önce gerçek sayfa sayısıyla `rows_read` ve yanıt boyu ölçülür.
 
 ## Global Constraints
 
@@ -39,10 +46,10 @@ Her plan bir öncekinin bittiği yerden başlar; Plan 2–9 bu plan bittikten ve
 - Davet bağlantısı 7 gün geçerli, tek kullanımlık.
 - Çalışma alanı rolleri (Notion'daki gibi): `owner` (çalışma alanı sahibi), `membership_admin` (üye/misafir ekler-çıkarır), `member`, `guest` (yalnız kendisiyle paylaşılan sayfaları görür; teamspace'e ve "herkes" iznine giremez).
 - Sayfa izin seviyeleri (artan sırada): `none`, `view`, `comment`, `edit_content` (yalnız veritabanı satırları ve değerleri), `edit`, `full` (düzenle + paylaş). Bir kişinin bir sayfadaki izni, sahip olduğu bütün yollardan (kişi, teamspace üyeliği, herkes) gelen en geniş seviyedir.
-- Gizlilik: özel bölümdeki bir sayfa ve altı yalnız sahibine görünür; çalışma alanı sahibi dahil hiç kimse onu ağaçta, değişiklik günlüğünde, aramada, sekmede ya da bir hata mesajında göremez (görünmeyen sayfa her uçta `404` alır, `403` değil).
+- Gizlilik: özel bölümdeki bir sayfa ve altı yalnız sahibine görünür (sahibi onu belirli kişilerle paylaşmadıkça; paylaşılan kişi yalnız o sayfayı görür); çalışma alanı sahibi dahil hiç kimse onu ağaçta, değişiklik günlüğünde, aramada, sekmede ya da bir hata mesajında göremez (görünmeyen sayfa her uçta `404` alır, `403` değil).
 - Teamspace erişimi: `open` (her üye görür ve katılır), `closed` (listede görünür, davetle katılınır), `private` (üye olmayana görünmez). Teamspace'ler silinmez, arşivlenir.
 - Silme: çöp kutusu 30 gün.
-- Arayüz metinleri Türkçe ve tek dosyada (`web/src/i18n/tr.ts`).
+- Arayüz metinleri Türkçe ve İngilizce, dil başına tek dosyada (`web/src/i18n/tr.ts` şekli belirler, `en.ts` aynı şekli taşır); sunucu hataları kararlı `code` ile döner ve istemcide çevrilir.
 - Görünüm Notion'a benzer; değerler `docs/superpowers/specs/2026-11-29-ernation-notion-parity.md` "Görsel tasarım değerleri" bölümünden alınır ve `web/src/theme.css` içinde CSS değişkeni olarak tek yerde durur. Notion'un logosu, adı, ikon dosyaları ve kodu kullanılmaz; ikonlar Lucide, yazı tipleri açık lisanslı.
 - Lisans: GPL-3.0-or-later (BlockNote'un GPL'li `xl-*` paketlerini, örneğin çoklu sütunu, kullanabilmek için).
 - Bağımlılık sürümleri tam (exact) yazılır ve kurulum anında en az 14 günlük sürüm seçilir.
@@ -282,7 +289,7 @@ it('health answers ok with the version', async () => {
 - [ ] **Step 1: Failing unit tests** (`tabs-store.test.ts`): opening an already open page activates it; ⌘-click opens a second tab; closing the active tab activates its right neighbour, else the left; ⌘⇧T reopens the last closed tab; state survives reload; corrupt storage falls back to one empty tab.
 - [ ] **Step 2: Failing e2e** (`e2e/shell.spec.ts`, against `wrangler dev` with a bootstrapped owner):
   - owner signs in with a password; creates page `İş Ağacı 🧪` in the default teamspace, a child page, drags the child to the teamspace root; renames; trashes and restores the parent;
-  - owner creates a page under **Özel**; a second browser context (member) does not see it, and opening its `/p/<id>` shows "Sayfa bulunamadı" (Review Focus 1); the member sees the teamspace page within 3 s (polls `/api/changes` every 2 s while visible);
+  - owner creates a page under **Özel**; a second browser context (member) does not see it, and opening its `/p/<id>` shows "Sayfa bulunamadı" (Review Focus 1); the member sees the teamspace page within 3 s of coming back to their window (R23: `/api/changes` is polled every 10 s while focused, 60 s while visible without focus, never while hidden, and at once on focus/visibility and after own writes);
   - dragging a page from **Özel** into the teamspace makes it appear for the member;
   - favorites: star a page, it appears under **Favoriler** and survives reload;
   - opens two pages in tabs with ⌘T and middle-click; reload keeps both tabs;
@@ -320,17 +327,87 @@ it('health answers ok with the version', async () => {
 - [ ] **Step 2–4:** Run → FAIL, implement, run → PASS. E2E: owner creates an invite, copies the link, a new context joins; Tokens page creates a token, shows it once, revokes it.
 - [ ] **Step 5: Commit** `feat(settings): people, guests, invites and access tokens screens`
 
+### Görev sırası notu
+
+Task 15–18, son gözden geçirmeden sonra kullanıcı isteğiyle eklendi ve Task 14'ten **önce** yapılır: 15 → 16 → 17 → 18 → 14.
+
+### Task 15: Türkçe ve İngilizce arayüz
+
+**Files:**
+- Create: `web/src/i18n/en.ts`, `web/src/i18n/index.ts` (`useT()`, dil seçimi, `<html lang>`), `web/test/i18n.test.ts`
+- Modify: `web/src/i18n/tr.ts` (tip kaynağı), arayüz bileşenleri (metinler `useT()` ile), `web/src/settings/Preferences.tsx` (Dil seçimi), `worker/src/users/routes.ts` (prefs `lang: 'tr'|'en'`), sunucu hata yanıtları (`{"error", "code"}`)
+
+**Interfaces:**
+- Produces: `type Messages = typeof tr` (en.ts aynı şekli zorunlu taşır); `useT(): Messages`; dil önceliği: `users.prefs.lang` → tarayıcı dili (`tr*` → tr, diğerleri → en) → tr; seçim anında uygulanır, yeniden yükleme gerekmez; ilk boyama için yerel kopya (tema gibi).
+- Sunucu: her hata yanıtı mevcut Türkçe `error` metnine ek olarak kararlı bir `code` taşır (ör. `page_not_found`, `forbidden`, `invite_used`); istemci `code`'u seçili dile çevirir; bilinmeyen kod için sunucunun metni gösterilir.
+
+- [ ] **Step 1: Failing tests:** `en.ts` ve `tr.ts` aynı anahtarlara sahip, boş değer yok (tip + çalışma zamanı); her sunucu hata kodu iki dilde karşılığa sahip; prefs `lang` doğrulanır (yalnız tr/en, 400); e2e: Tercihler'den English seçilince kenar çubuğu, ayarlar, paylaş menüsü, giriş hataları İngilizce; yeniden yüklemede kalır; İngilizce arayüzde hiçbir Türkçe sunucu metni görünmez (404 sayfası, 403 tostu, davet hataları).
+- [ ] **Step 2: Run** → FAIL. **Step 3: Implement.** **Step 4: Run** → PASS.
+- [ ] **Step 5: Commit** `feat(i18n): English and Turkish UI with server error codes`
+
+### Task 16: Okunur temalar (açık, koyu, sistem)
+
+**Files:**
+- Create: `web/test/contrast.test.ts`
+- Modify: `web/src/theme.css`, `docs/superpowers/specs/2026-11-29-ernation-notion-parity.md` §3 (değişen değerler ve nedeni)
+
+**Interfaces:**
+- Kural: okunurluk Notion'la birebir aynılıktan önce gelir. Her temada her metin rengi kullanıldığı her zemin üzerinde WCAG 2.1 AA: normal metin ≥ 4.5:1, 18 px+ ya da 14 px+ kalın metin ≥ 3:1, ikon ve odak halkası gibi arayüz parçaları ≥ 3:1. Devre dışı öğeler ve yer tutucular istisnadır ama yer tutucu ≥ 3:1 tutulur. Etiket/renk paleti (10 renk metin ve arka plan) da kendi zemininde ölçülür.
+
+- [ ] **Step 1: Failing test** `contrast.test.ts`: `theme.css`'ten açık ve koyu token'ları okur, kullanılan (metin, zemin) çiftlerinin listesine (testte açıkça yazılı: gövde, ikincil, üçüncül/bölüm başlığı, kenar çubuğu satırı, sekme, düğme, bağlantı, hata, 10 renkli etiket ve vurgu) kontrast hesaplar; eşik altındakileri adıyla listeler.
+- [ ] **Step 2: Run** → FAIL (beklenen: Notion'un üçüncül metni ~2.6:1 ile kalmaz).
+- [ ] **Step 3: Implement** — eşiği geçen en yakın tonu seç (renk ailesini koru), parity §3'te eski ve yeni değeri "okunurluk için" notuyla yaz; e2e px ölçümleri değişmez.
+- [ ] **Step 4: Run** → PASS; açık, koyu ve sistem kipinde ekran görüntüsü.
+- [ ] **Step 5: Commit** `fix(theme): WCAG AA contrast in light and dark themes`
+
+### Task 17: AI bağlayıcısı (MCP) ve rehberi
+
+**Files:**
+- Create: `worker/src/mcp/server.ts` (araçlar), `worker/src/mcp/instructions.md` (bağlayıcıyla gelen rehber), `worker/src/oauth/*` (yetkilendirme sayfası ve sağlayıcı bağlantısı), `worker/test/mcp.test.ts`, `worker/test/oauth.test.ts`
+- Create: `.claude-plugin/marketplace.json`, `integrations/claude-plugin/.claude-plugin/plugin.json`, `integrations/claude-plugin/.mcp.json`, `integrations/claude-plugin/skills/ernation/SKILL.md`
+- Create: `AGENTS.md` (repoda AI ile geliştirme kuralları), `CLAUDE.md` (AGENTS.md'ye yönlendirir), `docs/AI-KULLANIM.md` (Türkçe: Claude uygulaması, Claude Code, Codex, Cursor bağlama adımları)
+
+**Interfaces:**
+- `/mcp` (Streamable HTTP) iki yoldan kimlik doğrular: (a) OAuth 2.1 + dinamik istemci kaydı (`@cloudflare/workers-oauth-provider`; Claude uygulamasında "Özel bağlayıcı" olarak eklenir; onay sayfası ErNation oturumunu kullanır, kullanıcı "İzin ver" der); (b) `Authorization: Bearer ern_…` erişim anahtarı (Claude Code, Codex, Cursor). Kütüphane ikisini tek adreste taşıyamıyorsa (b) aynı araçlarla `/mcp/key` adresinde sunulur ve bu not spec §8'e yazılır.
+- Her araç çağrısı bağlayan kişinin izinleriyle çalışır (`requireLevel`/`myAclsSql` yeniden kullanılır; görünmeyen = bulunamadı); değişiklik günlüğünde yapan kişi ve bağlantı etiketi ("Claude — OAuth" ya da anahtar etiketi) görünür. OAuth ile bağlanan istemci erişim anahtarı üretemez/iptal edemez ve davet, rol, şifre uçlarına erişemez (R11/R12 ile aynı).
+- Araçlar (şimdi var olan yetenekler; Notion MCP adlarına yakın): `search` (başlıkta Türkçe katlamalı arama), `fetch` (sayfa: başlık, simge, üst zincir, alt sayfalar, seviye; içerik Plan 4'te), `create-pages`, `update-page` (başlık, simge, kilit), `move-pages`, `trash-page`, `restore-page`, `list-teamspaces`, `get-teamspace`, `get-share`, `share-page`, `unshare-page`, `list-users`, `get-self`. Her araç girdi şeması, Türkçe/İngilizce açıklama ve hata durumları taşır; `/api/tree` sıralanmamış döndüğü için araçlar konuma göre sıralar.
+- `instructions.md`: bağlayıcının AI'a verdiği rehber (İngilizce yazılır, kullanıcıya kendi dilinde yanıt verilmesini söyler): ErNation'ın modeli (teamspace/özel/paylaşılan, izin seviyeleri), "oluştur/ekle/değiştir/taşı/paylaş" isteklerinin hangi araçlarla yapılacağı, emin olunamayan silme ve paylaşımda kullanıcıya sorulması, özel sayfalara saygı. Her yeni plan araç ekledikçe bu dosya güncellenir.
+- Kota: OAuth deposu ücretsiz KV ya da D1 (karar ve günlük yazma tahmini spec §12'ye).
+
+- [ ] **Step 1: Failing tests:** MCP `tools/list` beklenen araçları ve şemaları döner; her araç izin kurallarına uyar (başkasının özel sayfası `search`/`fetch`'te görünmez, `view` seviyesindeki kullanıcı `update-page` yapamaz); erişim anahtarıyla ve OAuth jetonuyla çağrı aynı kullanıcı olarak çalışır; iptal edilen anahtar/iptal edilen OAuth izni anında reddedilir; OAuth akışı: kayıt → yetkilendirme (oturumsuz ise giriş sayfasına) → izin → jeton → `/mcp` çağrısı; OAuth istemcisi `/api/tokens` POST'ta 403.
+- [ ] **Step 2: Run** → FAIL. **Step 3: Implement.** **Step 4: Run** → PASS.
+- [ ] **Step 5:** Claude eklentisi: `claude plugin validate` (varsa) ve yerel `wrangler dev` adresine karşı Claude Code ile elle bir duman denemesi (sayfa oluştur, yeniden adlandır, paylaş, ara); sonuç raporda.
+- [ ] **Step 6: Commit** `feat(mcp): ErNation connector with OAuth and access tokens, built-in AI guide, Claude plugin`
+
+### Task 18: Uygulama çapı arayüz taraması
+
+**Files:**
+- Create: `e2e/sweep/sweep.spec.ts`, `e2e/sweep/screens.ts` (ekran listesi ve oraya nasıl gidileceği), `e2e/sweep/checks.ts`
+- Modify: `package.json` (`npm run sweep`), CI (süre izin verirse her push'ta, vermezse gecelik)
+
+**Interfaces:**
+- Ekranlar: giriş (hatalı dahil), katılma, kabuk + sayfa, 404, çöp paneli, sayfa ⋯ menüsü, simge seçici, paylaş menüsü (teamspace sayfası, özel sayfa, salt-okunur kişi), teamspace ayarları (3 sekme), teamspace tarayıcısı, ayarlar penceresinin bütün bölümleri, onay pencereleri. Yeni planlar kendi ekranlarını `screens.ts`'e ekler.
+- Her ekran × açık/koyu × tr/en × 1280×800, 1440×900, 1920×1080 için: konsol hatası yok; beklenmeyen ≥400 yanıt yok; metin kesilmesi/taşması yok (ellipsis amaçlı olanlar işaretli); üst üste binen etkileşimli öğe yok; her görünür düğme `elementFromPoint` ile tıklanabilir; `@axe-core/playwright` (MPL-2.0) renk kontrastı ve temel erişilebilirlik kuralları ihlalsiz; her ekran için tam sayfa görüntüsü ve hepsinin tek bir özet sayfası (artefakt).
+
+- [ ] **Step 1: Write the sweep** (önce bilinen bir kusurla kırmızı olduğunu göster: ör. bir metni geçici olarak taşır).
+- [ ] **Step 2: Run** → bulunan kusurları düzelt (her biri ayrı küçük commit).
+- [ ] **Step 3: Run** → PASS; özet sayfası raporda.
+- [ ] **Step 4: Commit** `test(e2e): app-wide UI sweep across themes, languages and sizes`
+
 ### Task 14: Canlı yayın ve otomatik dağıtım
 
 **Files:**
-- Modify: `worker/wrangler.jsonc` (real `database_id`), `README.md` (kurulum)
-- Create: `docs/KURULUM.md` (Cloudflare, Google OAuth istemcisi, ilk sahip daveti)
+- Modify: `worker/wrangler.jsonc` (real `database_id` and real `OAUTH_KV` namespace `id`; neither is a secret), `README.md` (kurulum bağlantısı), `docs/KURULUM.md` (ölçülen CPU tablosu, MCP satırları dahil)
+- Already written in the final-review fix round (R24): `docs/KURULUM.md` (Türkçe kurulum rehberi: Cloudflare, Google OAuth istemcisi ve izin ekranı, gizli değerler, ilk sahip daveti, Workers Builds, dal koruması, canlı duman testi), `scripts/smoke-prod.mjs` (canlı duman testi; second final review: MCP + OAuth discovery checks added)
 
-**Interfaces:** Produces: canlı `https://ernation.chairman-atlas.workers.dev`, `main` push'unda otomatik dağıtım.
+**Interfaces:** Produces: canlı `https://ernation.chairman-atlas.workers.dev`, `main` push'unda göçleri uygulayıp otomatik dağıtım, CI'sı geçmeden `main`'e girilemeyen dal.
 
-- [ ] **Step 1:** `npx wrangler d1 create ernation`; put the id in `wrangler.jsonc`; `npx wrangler d1 migrations apply ernation --remote`.
-- [ ] **Step 2 (kullanıcı):** Google Cloud Console'da OAuth istemcisi (Web), yönlendirme adresi `https://ernation.chairman-atlas.workers.dev/auth/google/callback`; kullanıcı `npx wrangler secret put GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, `BOOTSTRAP_SECRET` komutlarını kendi terminalinde çalıştırır (değerler sohbete yazılmaz).
-- [ ] **Step 3:** `npx wrangler deploy`; bootstrap the owner invite with `curl -X POST …/auth/invite -H "X-Bootstrap: $BOOTSTRAP_SECRET"` run by the user; owner joins.
-- [ ] **Step 4:** Cloudflare › Workers & Pages › ernation › Settings › Builds: connect `ErtugrulGaziAKCAN/ernation`, branch `main`, root `/`, deploy `npx wrangler deploy --config worker/wrangler.jsonc`, preview builds off. Push a README change and confirm a new deployment appears (`npx wrangler deployments list`).
-- [ ] **Step 5: Measure:** `npx wrangler tail ernation --format json` while running the e2e suite against production with a throwaway member: every request `cpuTime ≤ 10` (login included); record max per route in `docs/KURULUM.md`.
-- [ ] **Step 6: Commit** `chore: production deploy, auto-deploy on main, setup guide`
+- [ ] **Step 1:** `npx wrangler d1 create ernation`; put the id in `worker/wrangler.jsonc` (the id is not a secret); `npx wrangler d1 migrations apply ernation --remote --config worker/wrangler.jsonc`. Then the MCP connector's OAuth store (`docs/KURULUM.md` §1b): `npx wrangler kv namespace create OAUTH_KV --config worker/wrangler.jsonc` and put its `id` in `kv_namespaces[0].id` of `worker/wrangler.jsonc` (not a secret; the all-zero placeholder must not reach production). Check both with `npx wrangler d1 list` and `npx wrangler kv namespace list`.
+- [ ] **Step 2 (kullanıcı):** Google Cloud Console: OAuth izin ekranı (External, kapsamlar yalnız `openid`, `email`, `profile` — doğrulama gerektirmez) **yayınlanır** ("In production"); yayınlanmazsa her ekip üyesi "Test users" listesine eklenir, yoksa Google girişi reddeder. OAuth istemcisi (Web), yönlendirme adresi `https://ernation.chairman-atlas.workers.dev/auth/google/callback`. Kullanıcı `npx wrangler secret put GOOGLE_CLIENT_ID --config worker/wrangler.jsonc`, `GOOGLE_CLIENT_SECRET`, `BOOTSTRAP_SECRET` komutlarını kendi terminalinde çalıştırır (değerler sohbete ve repoya yazılmaz).
+- [ ] **Step 3:** `npx wrangler deploy --config worker/wrangler.jsonc`; the user bootstraps the owner invite with `curl -X POST …/auth/invite -H "content-type: application/json" -H "X-Bootstrap: $BOOTSTRAP_SECRET" -d '{"email":"…"}'` in their own terminal; owner joins; afterwards `npx wrangler secret delete BOOTSTRAP_SECRET --config worker/wrangler.jsonc` (it no longer works once a user exists).
+- [ ] **Step 4 (kullanıcı, panelde):** Cloudflare › Workers & Pages › ernation › Settings › Build: connect `ErtugrulGaziAKCAN/ernation`, production branch `main`, root directory `/`, build command empty (wrangler's `build.command` builds `web/`), **deploy command** `npx wrangler d1 migrations apply ernation --remote --config worker/wrangler.jsonc && npx wrangler deploy --config worker/wrangler.jsonc`, non-production branch builds off. The Builds API token needs **Account › D1 › Edit** besides Workers Scripts (edit the token Cloudflare created for Builds, or make a custom token and select it there); without it the migration step fails and nothing deploys. Push a README change and confirm a new deployment appears (`npx wrangler deployments list --config worker/wrangler.jsonc`) and the new migration list is empty (`npx wrangler d1 migrations list ernation --remote --config worker/wrangler.jsonc`).
+- [ ] **Step 5 (kullanıcı):** branch protection on `main` requiring the CI checks `test`, `e2e`, `sweep` (the reduced UI sweep; the nightly full matrix is not a merge gate), `secrets` (GitHub › Settings › Branches › Add rule, "Require status checks to pass", "Require branches to be up to date"; or `gh api -X PUT repos/ErtugrulGaziAKCAN/ernation/branches/main/protection --input -` with the JSON in `docs/KURULUM.md`). Merging `plan-01-foundation` into `main` happens through a pull request after this (R4).
+- [ ] **Step 6: Production smoke (not the e2e suite), right after a deploy:** the owner makes a member invite for a throwaway address (Ayarlar › Kişiler › Davet et); the user runs `node scripts/smoke-prod.mjs --invite '<link>'` while `npx wrangler tail ernation --format json --config worker/wrangler.jsonc` runs in a second terminal. The script is read-mostly and reads no local secrets: health, signed-out 401s, JSON 404, the login page with its security headers, the expired-Google-flow redirect, the OAuth discovery documents (`/.well-known/oauth-authorization-server`, `/.well-known/oauth-protected-resource/mcp`) and the unauthenticated `/mcp` 401 challenge; then the throwaway member joins, signs out and in with its password, reads the tree and an idle `/api/changes`; then the **MCP smoke**: the member makes an access token through its own session (never printed), runs `initialize`, `tools/list`, `create-pages` in its private section, `search`, `fetch`, `trash-page`, revokes the token and checks `/mcp` answers 401; the owner disables the member in Ayarlar › Kişiler when the script asks, and the script checks its session and login now get 401 (if the wait times out it prints a reminder to disable the member by hand). The script prints wall time per route.
+  - **cpuTime gate:** every request `cpuTime ≤ 10` in `wrangler tail` (login included, and every MCP method, including the **first `/mcp` request on a fresh isolate** — the script's `initialize` right after the deploy; Task 17 measured ~10–11 ms locally for it, so a breach here means moving more warm-up to isolate start before merging). Record the max per route, MCP rows included, in `docs/KURULUM.md` §7. Queries that need SQLite ≥3.44 (aggregate `ORDER BY`, `FILTER`) are covered by the tree and changes calls.
+  - **OAuth connect (kullanıcı):** one real connection from the Claude app (`docs/AI-KULLANIM.md` §1): add the custom connector, Connect, Allow on the consent page, ask for `get-self` in a chat, see it listed in Ayarlar › Bağlantılar; `/register`, `/authorize`, `/token` and `/mcp` stay under 10 ms `cpuTime` in the tail.
+- [ ] **Step 7: Commit** `chore: production deploy, auto-deploy on main, setup guide`

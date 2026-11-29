@@ -1,0 +1,59 @@
+import { Hono, type Context } from 'hono';
+import type { AppEnv } from '../env';
+import { jsonBody, requireJson } from '../auth/http';
+import { requireUser } from '../auth/session';
+import { changesBody } from '../changes';
+import { treeBody, trashBody } from './tree';
+import { createPage, deleteFavorite, movePage, patchPage, putFavorite, restorePage, trashPage } from './write';
+
+const MAX_BODY = 8192;
+
+/** A small JSON object body; a cross-site form cannot send application/json without a CORS preflight. */
+const body = (c: Context<AppEnv>) => {
+  requireJson(c);
+  return jsonBody(c, MAX_BODY);
+};
+/** A response whose JSON text D1 built. */
+const jsonText = (c: Context<AppEnv>, text: string, status: 200 | 201 = 200) =>
+  c.body(text, status, { 'content-type': 'application/json; charset=UTF-8' });
+
+/** Mounted at /api/pages, next to the share routes. */
+export const pages = new Hono<AppEnv>();
+
+pages.post('/', async (c) => {
+  const me = await requireUser(c);
+  return jsonText(c, await createPage(c.env.DB, me, await body(c)), 201);
+});
+pages.patch('/:id', async (c) => {
+  const me = await requireUser(c);
+  return jsonText(c, await patchPage(c.env.DB, me, c.req.param('id'), await body(c)));
+});
+pages.delete('/:id', async (c) => c.json(await trashPage(c.env.DB, await requireUser(c), c.req.param('id'))));
+pages.post('/:id/move', async (c) => {
+  const me = await requireUser(c);
+  return jsonText(c, await movePage(c.env.DB, me, c.req.param('id'), await body(c)));
+});
+pages.post('/:id/restore', async (c) => {
+  const me = await requireUser(c);
+  await body(c);
+  return c.json(await restorePage(c.env.DB, me, c.req.param('id')));
+});
+
+/** Mounted at /api. */
+export const tree = new Hono<AppEnv>();
+
+tree.get('/tree', async (c) => {
+  const me = await requireUser(c);
+  return jsonText(c, await treeBody(c.env.DB, me.id, me.role));
+});
+tree.get('/trash', async (c) => jsonText(c, await trashBody(c.env.DB, (await requireUser(c)).id)));
+tree.get('/changes', async (c) => {
+  const me = await requireUser(c);
+  const n = Number(c.req.query('since') ?? 0);
+  return jsonText(c, await changesBody(c.env.DB, me.id, Number.isSafeInteger(n) && n > 0 ? n : 0));
+});
+tree.put('/favorites/:pageId', async (c) => {
+  const me = await requireUser(c);
+  return c.json(await putFavorite(c.env.DB, me, c.req.param('pageId'), await body(c)));
+});
+tree.delete('/favorites/:pageId', async (c) => c.json(await deleteFavorite(c.env.DB, await requireUser(c), c.req.param('pageId'))));

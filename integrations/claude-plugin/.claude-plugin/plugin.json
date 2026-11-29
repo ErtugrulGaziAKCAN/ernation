@@ -1,0 +1,10 @@
+{
+  "name": "ernation",
+  "version": "0.1.0",
+  "description": "ErNation connector: search, open, create, rename, move, share and trash ErNation pages from Claude Code, with your own permissions.",
+  "author": { "name": "ErNation" },
+  "homepage": "https://github.com/ErtugrulGaziAKCAN/ernation",
+  "repository": "https://github.com/ErtugrulGaziAKCAN/ernation",
+  "license": "GPL-3.0-or-later",
+  "keywords": ["ernation", "notion", "mcp", "pages", "wiki"]
+}

@@ -1,0 +1,122 @@
+import { readFileSync } from 'node:fs';
+import { CONSENT_PAIRS, CONSENT_TOKENS } from '@ernation/shared';
+
+// Pair list and colour maths for contrast.test.ts.
+// WCAG 2.1 AA contrast of the real (foreground, background) pairs in the CSS,
+// light and dark. Readability beats Notion pixel parity (spec §3, task 16).
+// Thresholds: text 4.5; large text (>= 18px, or >= 14px bold) and
+// placeholders 3; UI parts (icons, focus rings) 3. Disabled items are exempt.
+
+const css = readFileSync(new URL('../src/theme.css', import.meta.url), 'utf8').replace(/\/\*[\s\S]*?\*\//g, '');
+
+function block(selector: string): Record<string, string> {
+  const start = css.indexOf(`${selector} {`);
+  const body = css.slice(css.indexOf('{', start) + 1, css.indexOf('\n}', start));
+  const out: Record<string, string> = {};
+  for (const m of body.matchAll(/--([\w-]+):\s*([^;]+);/g)) out[m[1]!] = m[2]!.trim();
+  return out;
+}
+export const LIGHT = block(':root');
+export const DARK = { ...LIGHT, ...block(":root[data-theme='dark']") };
+
+type Rgba = [number, number, number, number];
+function parse(v: string): Rgba {
+  const hex = /^#([0-9a-f]{6})$/i.exec(v);
+  if (hex) {
+    const n = parseInt(hex[1]!, 16);
+    return [(n >> 16) & 255, (n >> 8) & 255, n & 255, 1];
+  }
+  const m = /^rgba?\(([^)]+)\)$/.exec(v);
+  if (!m) throw new Error(`cannot parse colour ${v}`);
+  const p = m[1]!.split(',').map((s) => parseFloat(s));
+  return [p[0]!, p[1]!, p[2]!, p[3] ?? 1];
+}
+// Composite layers bottom-first into one opaque colour.
+export function flatten(tokens: Record<string, string>, layers: string[]): [number, number, number] {
+  let acc: [number, number, number] = [255, 255, 255];
+  for (const l of layers) {
+    const [r, g, b, a] = parse(tokens[l] ?? l);
+    acc = [r * a + acc[0] * (1 - a), g * a + acc[1] * (1 - a), b * a + acc[2] * (1 - a)];
+  }
+  return acc;
+}
+function lum([r, g, b]: [number, number, number]): number {
+  const f = (c: number) => {
+    const s = c / 255;
+    return s <= 0.03928 ? s / 12.92 : ((s + 0.055) / 1.055) ** 2.4;
+  };
+  return 0.2126 * f(r) + 0.7152 * f(g) + 0.0722 * f(b);
+}
+export function ratio(a: [number, number, number], b: [number, number, number]): number {
+  const [hi, lo] = [lum(a), lum(b)].sort((x, y) => y - x);
+  return (hi! + 0.05) / (lo! + 0.05);
+}
+
+export interface Pair {
+  name: string;
+  fg: string[]; // layers (an overlay such as button-hover composites over what is below)
+  bg: string[];
+  min: number;
+}
+const TEXT = 4.5;
+const LARGE = 3; // large text, placeholders, UI parts
+export const pairs: Pair[] = [];
+function add(name: string, fg: string, bg: string | string[], min: number): void {
+  pairs.push({ name, fg: [fg], bg: Array.isArray(bg) ? bg : [bg], min });
+}
+
+const surfaces = ['bg', 'sidebar-bg', 'menu-bg', 'input-bg', 'tab-strip-bg', 'tab-active-bg'];
+for (const s of surfaces) add(`text on ${s}`, 'text', s, TEXT);
+for (const s of ['bg', 'sidebar-bg', 'menu-bg', 'input-bg', 'tab-strip-bg']) add(`text-secondary on ${s}`, 'text-secondary', s, TEXT);
+for (const s of ['bg', 'sidebar-bg', 'menu-bg']) add(`text-tertiary (hints, empty, heading) on ${s}`, 'text-tertiary', s, TEXT);
+add('text-tertiary placeholder on input-bg', 'text-tertiary', 'input-bg', LARGE);
+add('text-tertiary page-title placeholder (40px) on bg', 'text-tertiary', 'bg', LARGE);
+for (const [n, l] of [
+  ['bg-hover', ['bg-hover']],
+  ['button-hover over bg', ['bg', 'button-hover']],
+  ['button-hover over sidebar-bg', ['sidebar-bg', 'button-hover']],
+  ['button-hover over menu-bg', ['menu-bg', 'button-hover']],
+  ['button-hover over tab-strip-bg', ['tab-strip-bg', 'button-hover']],
+  ['bg-hover over menu-bg (menu item hover)', ['menu-bg', 'bg-hover']],
+] as const) {
+  add(`text on ${n}`, 'text', [...l], TEXT);
+  add(`text-secondary on ${n}`, 'text-secondary', [...l], TEXT);
+  add(`text-tertiary on ${n}`, 'text-tertiary', [...l], TEXT);
+  add(`sidebar-text on ${n}`, 'sidebar-text', [...l], TEXT);
+  add(`sidebar-section on ${n}`, 'sidebar-section', [...l], TEXT);
+  add(`icon-secondary on ${n}`, 'icon-secondary', [...l], LARGE);
+}
+for (const s of ['sidebar-bg', 'bg']) {
+  add(`sidebar-text on ${s}`, 'sidebar-text', s, TEXT);
+  add(`sidebar-section (12px header) on ${s}`, 'sidebar-section', s, TEXT);
+  add(`icon-secondary on ${s}`, 'icon-secondary', s, LARGE);
+}
+for (const s of ['menu-bg', 'tab-active-bg', 'input-bg']) add(`icon-secondary on ${s}`, 'icon-secondary', s, LARGE);
+for (const t of ['gray-bg', 'gray-bg3', 'blue-bg']) add(`text on ${t} (chips, avatars, search)`, 'text', t, TEXT);
+for (const t of ['gray-bg', 'blue-bg']) {
+  add(`text-secondary on ${t} (badge, note)`, 'text-secondary', t, TEXT);
+  add(`icon-secondary on ${t}`, 'icon-secondary', t, LARGE);
+}
+add('selected drop target: sidebar-text on drop-inside over sidebar-bg', 'sidebar-text', ['sidebar-bg', 'drop-inside'], TEXT);
+add('primary button: accent-text on accent', 'accent-text', 'accent', TEXT);
+add('danger button: accent-text on danger', 'accent-text', 'danger', TEXT);
+add('toast: toast-text on toast-bg', 'toast-text', 'toast-bg', TEXT);
+add('auth mark: bg on text', 'bg', 'text', TEXT);
+for (const s of ['bg', 'menu-bg', 'input-bg', 'bg-hover']) add(`error text: danger-text on ${s}`, 'danger-text', s, TEXT);
+add('danger menu item hover over menu-bg', 'danger-text', ['menu-bg', 'bg-hover'], TEXT);
+for (const s of ['menu-bg', 'bg', 'blue-bg']) add(`link: link on ${s}`, 'link', s, TEXT);
+for (const s of ['bg', 'sidebar-bg', 'menu-bg', 'input-bg']) add(`focus ring / selected border: accent on ${s}`, 'accent', s, LARGE);
+add('drop line: drop-line on sidebar-bg', 'drop-line', 'sidebar-bg', LARGE);
+add('switch on: accent vs bg', 'accent', 'bg', LARGE);
+for (const s of ['bg', 'menu-bg']) add(`switch off track: switch-off vs ${s}`, 'switch-off', s, LARGE);
+add('switch off knob: bg on switch-off', 'bg', 'switch-off', LARGE);
+add('starred icon: yellow-text on sidebar-bg', 'yellow-text', 'sidebar-bg', LARGE);
+add('starred icon: yellow-text on bg', 'yellow-text', 'bg', LARGE);
+add('google mark: blue-text on bg', 'blue-text', 'bg', LARGE);
+for (const c of ['gray', 'brown', 'orange', 'yellow', 'green', 'blue', 'purple', 'pink', 'red', 'teal']) {
+  add(`${c} text on page bg`, `${c}-text`, 'bg', TEXT);
+  add(`${c} text on its tag background`, `${c}-text`, `${c}-bg`, TEXT);
+  add(`${c} avatar initials (ink) on its bg3, 12px`, `${c}-ink`, `${c}-bg3`, TEXT);
+}
+// The OAuth consent page the Worker renders (worker/src/oauth/authorize.ts), by its theme tokens.
+for (const [fg, bg, min] of CONSENT_PAIRS) add(`consent page: ${fg} (${CONSENT_TOKENS[fg]}) on ${bg} (${CONSENT_TOKENS[bg]})`, CONSENT_TOKENS[fg], CONSENT_TOKENS[bg], min);

@@ -1,0 +1,237 @@
+/*
+ * ErNation theme: every visual value in one place, as CSS variables.
+ * Source: docs/superpowers/specs/2026-11-29-ernation-notion-parity.md §3
+ * ("Görsel tasarım değerleri"), measured on a real Notion workspace.
+ * Light is the default; dark applies with :root[data-theme='dark'], which
+ * web/src/theme.ts sets from the choice (light, dark or system).
+ */
+
+:root {
+  color-scheme: light;
+
+  /* 3.1 Type */
+  --font-sans: ui-sans-serif, -apple-system, system-ui, 'Segoe UI Variable Display', 'Segoe UI', Helvetica, 'Apple Color Emoji', Arial,
+    sans-serif, 'Segoe UI Emoji', 'Segoe UI Symbol';
+  --font-mono: SFMono-Regular, Menlo, Consolas, 'PT Mono', 'Liberation Mono', Courier, monospace;
+  --body-size: 16px;
+  --body-line: 24px;
+  --body-weight: 400;
+  --title-size: 40px;
+  --title-line: 48px;
+  --title-weight: 700;
+  --title-padding-x: 8px;
+  --h2-size: 24px;
+  --h2-line: 31.2px;
+  --h3-size: 20px;
+  --h3-line: 26px;
+  --sidebar-text-size: 14px;
+  --sidebar-text-weight: 500;
+  --sidebar-section-size: 12px;
+  --sidebar-section-weight: 500;
+  --topbar-text-size: 14px;
+  --ui-small: 12px;
+  --ui-tiny: 10px;
+  --tab-text-size: 13px; /* tahmin */
+  --menu-text-size: 14px;
+
+  /* 3.3 Layout */
+  --sidebar-width: 270px;
+  --sidebar-min-width: 200px;
+  --sidebar-max-width: 480px;
+  --sidebar-row: 30px;
+  --sidebar-row-margin: 8px;
+  --sidebar-row-radius: 6px;
+  --sidebar-icon: 20px;
+  --sidebar-row-padding: 8px;
+  --sidebar-indent: 24px; /* per nesting level, parity 3.3 (~24 px, topluluk) */
+  --topbar-height: 44px;
+  --tabs-height: 36px;
+  --tab-max-width: 240px;
+  --share-height: 28px;
+  --share-padding-x: 8px;
+  --share-menu-width: 480px; /* tahmin (Notion ~460–480) */
+  --share-row-height: 40px;
+  --share-suggestions-height: 240px;
+  --level-menu-width: 290px; /* tahmin */
+  --chip-height: 22px;
+  --ts-row-height: 48px;
+  --ts-icon-field: 64px;
+  --ts-textarea-height: 72px;
+  --avatar-size: 24px;
+  --avatar-size-small: 20px;
+  --avatar-size-large: 60px; /* tahmin (Notion hesap fotoğrafı) */
+  --avatar-large-text: 22px; /* tahmin */
+  --settings-width: 1150px; /* tahmin (Notion ayarlar penceresi) */
+  --settings-height: 715px; /* tahmin */
+  --settings-nav-width: 240px; /* tahmin */
+  --settings-content-padding: 36px 60px; /* tahmin */
+  --settings-heading-size: 16px; /* tahmin */
+  --settings-row-gap: 18px; /* tahmin */
+  --control-height: 32px;
+  --control-height-small: 28px;
+  --modal-width: 680px; /* tahmin */
+  --modal-narrow-width: 480px; /* tahmin */
+  --modal-max-height: 80vh;
+  --modal-top: 12vh;
+  --content-width: 720px;
+  --full-width-padding: 96px;
+  --content-top: 8px;
+  --page-controls-row: 40px;
+  --page-icon-emoji: 78px;
+  --cover-height: 30vh;
+  --no-cover-top: 80px;
+
+  /* Radii and shadows (parity 2.22) */
+  --radius-control: 6px;
+  --radius-block: 8px;
+  --radius-tag: 4px;
+  --shadow-menu: 0 0 0 1px rgba(15, 15, 15, 0.05), 0 3px 6px rgba(15, 15, 15, 0.1), 0 9px 24px rgba(15, 15, 15, 0.2);
+  --transition-fast: 80ms ease-in;
+  --radius-modal: 12px; /* tahmin */
+  --modal-backdrop: rgba(15, 15, 15, 0.6);
+
+  /* 3.2 Neutrals (light) */
+  --bg: #ffffff;
+  --sidebar-bg: #f9f8f7;
+  --bg-hover: #f0efed;
+  --text: #2c2c2b;
+  --text-secondary: #5a5752;
+  --text-tertiary: #6d6a64;
+  --border: #e6e5e3;
+  --divider: #f0efed;
+  --icon-secondary: #8a8782;
+  --accent: #2078cf;
+  --accent-text: #ffffff;
+  --sidebar-text: #5f5e59;
+  --sidebar-section: #6d6a64;
+  --sidebar-edge: inset -1px 0 0 #f0efed;
+  --table-line: rgba(42, 28, 0, 0.07);
+  --drop-line: #2783de;
+  --drop-inside: rgba(39, 131, 222, 0.14);
+  --tab-strip-bg: #f9f8f7;
+  --tab-active-bg: #ffffff;
+  --menu-bg: #ffffff;
+  --input-bg: #ffffff;
+  --button-hover: rgba(42, 28, 0, 0.06);
+  --toast-bg: #2c2c2b;
+  --toast-text: #ffffff;
+  --switch-off: #8a8782; /* off-state track, >= 3:1 against the surface (okunurluk için) */
+  --danger: #cd4940;
+  --danger-text: #c33d33; /* error text; --danger stays the fill under white text */
+  --link: #1d6fbf; /* link text; --accent stays the fill and ring */
+  --code-bg: rgba(33, 27, 23, 0.05);
+
+  /* 3.2 Colour families: text, background, tertiary background (light) */
+  --gray-text: #6f6c67;
+  --gray-bg: #f0efed;
+  --gray-bg3: #e6e5e3;
+  --gray-ink: #686561;
+  --brown-text: #88654d;
+  --brown-bg: #f5ede9;
+  --brown-bg3: #ebdfd7;
+  --brown-ink: #7d5d47;
+  --orange-text: #9e5c22;
+  --orange-bg: #fbebde;
+  --orange-bg3: #f3ddcb;
+  --orange-ink: #91551f;
+  --yellow-text: #8e6824;
+  --yellow-bg: #f9f3dc;
+  --yellow-bg3: #f2e3b7;
+  --yellow-ink: #825f21;
+  --green-text: #407658;
+  --green-bg: #e8f1ec;
+  --green-bg3: #d7e6dd;
+  --green-ink: #3b6e52;
+  --blue-text: #316fb4;
+  --blue-bg: #e5f2fc;
+  --blue-bg3: #cee3f7;
+  --blue-ink: #2d65a4;
+  --purple-text: #8b55a8;
+  --purple-bg: #f3ebf9;
+  --purple-bg3: #e8dbf2;
+  --purple-ink: #804f9b;
+  --pink-text: #b53f7d;
+  --pink-bg: #fae9f1;
+  --pink-bg3: #f4d8e4;
+  --pink-ink: #a63973;
+  --red-text: #c13c33;
+  --red-bg: #fce9e7;
+  --red-bg3: #f7d9d5;
+  --red-ink: #b1372e;
+  --teal-text: #257686;
+  --teal-bg: #e0f3f7;
+  --teal-bg3: #cae9f0;
+  --teal-ink: #236f7e;
+}
+:root[data-theme='dark'] {
+  color-scheme: dark;
+
+  --bg: #191919;
+  --sidebar-bg: #202020;
+  --bg-hover: #383836;
+  --text: #f0efed;
+  --text-secondary: #c4c1bb;
+  --text-tertiary: #a2a09c;
+  --border: #383836;
+  --divider: #2c2c2b;
+  --icon-secondary: #ada9a3;
+  --sidebar-text: #c4c1bb;
+  --sidebar-section: #a2a09c;
+  --sidebar-edge: inset -1px 0 0 #2c2c2b;
+  --table-line: rgba(255, 255, 255, 0.094);
+  --drop-inside: rgba(39, 131, 222, 0.28);
+  --tab-strip-bg: #202020;
+  --tab-active-bg: #191919;
+  --menu-bg: #252525;
+  --input-bg: #202020;
+  --button-hover: rgba(255, 255, 255, 0.055);
+  --switch-off: #75726d;
+  --toast-bg: #383836;
+  --toast-text: #f0efed;
+  --code-bg: rgba(255, 255, 255, 0.055);
+  --shadow-menu: 0 0 0 1px rgba(255, 255, 255, 0.094), 0 3px 6px rgba(0, 0, 0, 0.3), 0 9px 24px rgba(0, 0, 0, 0.5);
+  --modal-backdrop: rgba(0, 0, 0, 0.6);
+
+  --gray-text: #a2a09c;
+  --gray-bg: #383836;
+  --gray-bg3: #5f5e59;
+  --gray-ink: #d9d8d6;
+  --brown-text: #bb9d88;
+  --brown-bg: #45362d;
+  --brown-bg3: #6d5340;
+  --brown-ink: #dcccc1;
+  --orange-text: #dc985b;
+  --orange-bg: #53361f;
+  --orange-bg3: #88522f;
+  --orange-ink: #f1d5bc;
+  --yellow-text: #d6ac61;
+  --yellow-bg: #504425;
+  --yellow-bg3: #836426;
+  --yellow-ink: #f4e7d2;
+  --green-text: #6baf89;
+  --green-bg: #263d30;
+  --green-bg3: #37674c;
+  --green-ink: #c1ddcd;
+  --blue-text: #72a3d9;
+  --blue-bg: #233850;
+  --blue-bg3: #355f8b;
+  --blue-ink: #c2d7ef;
+  --purple-text: #b18dc5;
+  --purple-bg: #3c2d47;
+  --purple-bg3: #674d7b;
+  --purple-ink: #dac8e3;
+  --pink-text: #d587b0;
+  --pink-bg: #4e2b3c;
+  --pink-bg3: #7b4760;
+  --pink-ink: #eac1d7;
+  --red-text: #de8781;
+  --red-bg: #502c29;
+  --red-bg3: #924943;
+  --red-ink: #f2d0cd;
+  --teal-text: #37aec6;
+  --teal-bg: #143d45;
+  --teal-bg3: #226471;
+  --teal-ink: #aadde7;
+  --danger-text: #df8b85;
+  --link: #61a4e7;
+}

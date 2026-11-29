@@ -1,0 +1,28 @@
+{
+  "name": "ernation",
+  "version": "0.1.0",
+  "private": true,
+  "description": "ErNation: free team-only Notion clone on Cloudflare Workers and D1",
+  "license": "GPL-3.0-or-later",
+  "workspaces": [
+    "shared",
+    "worker",
+    "web"
+  ],
+  "scripts": {
+    "test": "npm test --workspaces --if-present",
+    "typecheck": "npm run typecheck --workspaces --if-present",
+    "dev": "wrangler dev --config worker/wrangler.jsonc",
+    "deploy": "wrangler deploy --config worker/wrangler.jsonc",
+    "build": "npm run build -w web",
+    "e2e": "playwright test",
+    "sweep": "playwright test -c playwright.sweep.config.ts"
+  },
+  "devDependencies": {
+    "@axe-core/playwright": "4.14.0",
+    "@playwright/test": "1.65.1",
+    "axe-core": "4.14.0",
+    "typescript": "7.0.2",
+    "wrangler": "4.162.0"
+  }
+}

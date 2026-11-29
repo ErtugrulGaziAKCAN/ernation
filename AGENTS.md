@@ -1,0 +1,75 @@
+# AGENTS.md — developing ErNation with an AI agent
+
+ErNation is a free, team-only Notion clone: a Cloudflare Worker (Hono) on the free plan with D1, a React web app served as the Worker's static assets, and later an Electron shell. This file is for AI agents (Claude Code, Codex, Cursor, …) that change this repository. To *use* ErNation from an AI (the MCP connector), see [docs/AI-KULLANIM.md](docs/AI-KULLANIM.md).
+
+Conversation with the owner is in Turkish; code, comments, commit messages and this file are in English.
+
+## Where things are
+
+| Path | What |
+|---|---|
+| `shared/src` | Code both sides use: error table (`errors.ts`), permission levels, position keys, Turkish search folding, KDF |
+| `worker/src` | The Worker: `auth/` (sessions, Google, passwords, invites, `ern_` access tokens), `acl/` (permission engine, teamspaces, sharing), `pages/` (tree reads, writes), `users/`, `changes.ts` (ordered change log), `mcp/` (MCP connector tools and its guide `instructions.md`), `oauth/` (OAuth provider, consent page, connected apps) |
+| `worker/migrations` | D1 migrations, numbered; never edit an applied one, add a new file |
+| `worker/test` | Worker tests (vitest + `@cloudflare/vitest-pool-workers`, real D1/KV in workerd) |
+| `web/src` | React app; `i18n/tr.ts` + `i18n/en.ts`, `theme.css` (design tokens) |
+| `web/test` | Web unit tests (i18n shape, contrast, models) |
+| `e2e/` | Playwright against `wrangler dev` with a fresh local D1 |
+| `integrations/claude-plugin`, `.claude-plugin/marketplace.json` | Claude Code plugin: the connector + the `ernation` skill |
+| `docs/superpowers/specs/2026-11-29-ernation-design.md` | The design spec (the source of truth; read the section you touch) |
+| `docs/superpowers/specs/2026-11-29-ernation-notion-parity.md` | Notion parity list and visual design values |
+| `docs/superpowers/plans/` | Implementation plans and tasks |
+| `docs/KURULUM.md` | Deployment (Turkish) |
+
+## Commands
+
+```sh
+npm ci                      # Node 22 (.nvmrc)
+npm test                    # every workspace's unit tests (shared, worker, web)
+npm run typecheck           # tsc for worker and web
+npm run build -w web        # the web bundle (wrangler also runs it before dev/deploy)
+npm run e2e                 # Playwright: builds web, starts wrangler dev on a fresh local D1, runs e2e/*.spec.ts
+npm run sweep               # the app-wide UI sweep: every screen × light/dark × tr/en × 3 sizes → e2e/.sweep/index.html
+npm run dev                 # wrangler dev for manual checks
+```
+
+Before every commit: `npm test`, `npm run typecheck`, `npm run build -w web` and `npm run e2e` must pass. The e2e run fails on any console error or any HTTP answer ≥ 400 that a spec did not list as expected (`createWatch` in `e2e/helpers.ts`): add a narrow allow-list entry only for an answer the test provokes on purpose. When the app-wide UI sweep exists (`npm run sweep`, Plan 1 Task 18), run it for UI changes and add new screens to `e2e/sweep/screens.ts`.
+
+Work test-first: write the failing test, run it and see it fail for the right reason, then implement.
+
+## Hard constraints
+
+- **Public repository.** No secret, password, token, API key, personal data or real email in code, tests, fixtures, docs or commits. Test values are obviously fake (`*.test` domains, `test-bootstrap`). A gitleaks scan runs on every push. Secrets live in Worker secrets and `.dev.vars` (git-ignored).
+- **Cost 0.** Cloudflare free plan only; never anything that needs a card (no R2, no Cloudflare Access, no paid add-ons).
+- **CPU: 10 ms per request.** Batch every D1 call of a request with `db.batch` (each D1 round trip costs about 1 ms CPU). Do not parse or re-encode big JSON in the Worker: let D1 build JSON (`json_object`, `json_group_array`) and join strings.
+- **D1 quota** (5 M rows read, 100 k rows written a day): reads must grow with what the caller sees, not with the workspace. Measure new queries with `countingDb` (`worker/test/helpers.ts`) and keep the numbers in spec §12. KV (`OAUTH_KV`) allows 1,000 writes a day: never write KV on a hot path (unauthenticated `/register` is capped per address and per day for this reason). For MCP tools, measure Worker CPU with `node worker/bench/mcp-cpu.mjs` (workerd does not report CPU locally).
+- **Dependencies:** exact versions only (no `^`/`~`), and each version at least 14 days old when you add it. Check `npm view <pkg> time`.
+- **Ids** are lowercase UUID v4. Sessions, tokens and passwords follow `.superpowers/sdd/2026-11-29-ernation-01-foundation/global-constraints.md`.
+
+## Privacy rules (Review Focus 1)
+
+- A private page and everything under it is visible only to its owner unless the owner shares it with specific people; the workspace owner is no exception.
+- An invisible page is `404 page_not_found` everywhere (tree, change log, search, tabs, errors, MCP tools), never `403`. Never put a hidden page's id or title in a response, an error or a log line a user can read; mask parent and space ids the caller may not know (see `pages/tree.ts`).
+- Reuse the permission engine (`acl/acl.ts`: `pageAccess`, `checkLevel`, `requireLevel`, `myAclsSql`, `rankOnPageSql`, `hasFullSql`); never write a second visibility rule. Every write is guarded in SQL by the same rule the read used.
+- Agents (an `ern_` access token or an OAuth connection: `isAgent(me)`) cannot mint or revoke credentials, invite, reset passwords, change roles or workspace settings, or create/change/archive teamspaces or their members (R11/R12). A new route that manages people, credentials or settings starts with an `isAgent` check and a test. Every write lands in the change log through `insertChangesSql(select, me)` / `changeRows(db, me, …)`; the writer is a required argument, so an agent's rows always carry `changes.via`.
+
+## UI rules
+
+- Every UI string exists in both `web/src/i18n/tr.ts` (which sets the shape) and `web/src/i18n/en.ts`; a new server error code goes into `shared/src/errors.ts` (Turkish) and `en.ts` `errors` (English). `web/test/i18n.test.ts` checks the shapes match.
+- Colours, sizes and spacing come from CSS variables in `web/src/theme.css` (values from the parity spec's "Görsel tasarım değerleri"); never hard-code a colour in a component. Text must pass WCAG 2.1 AA in light and dark (`web/test/contrast.test.ts`; add new foreground/background pairs to `web/test/contrast-lib.ts`).
+- The look follows Notion, but never Notion's name, logo, icons or code. Icons are Lucide; fonts are openly licensed.
+
+## Reading the tree
+
+`GET /api/tree` returns pages **unsorted** (D1 builds the JSON without an `ORDER BY`, to keep the request inside its CPU budget). Every consumer — the web sidebar, the MCP tools, Atlas — sorts siblings by `position` itself (fractional keys compared as plain strings, `id` breaking a tie, as `web/src/shell/tree-model.ts` does). Do not add a sort to the tree query; the MCP tools that list pages (`fetch` children, `get-teamspace` pages) sort in SQL because they read a bounded slice.
+
+## The MCP connector
+
+`/mcp` (Streamable HTTP, stateless, `agents` `createMcpHandler` + `@modelcontextprotocol/server`) accepts OAuth access tokens (`@cloudflare/workers-oauth-provider`, consent page `/authorize`) and `ern_` access tokens. When a plan adds a capability, add its tool in `worker/src/mcp/tools.ts` (calling the same function the REST route calls), a test in `worker/test/mcp.test.ts` (permissions, hidden pages, rows read), update the guide `worker/src/mcp/instructions.md`, the tool table in `docs/AI-KULLANIM.md` and the plugin skill `integrations/claude-plugin/skills/ernation/SKILL.md`. Validate the plugin with `claude plugin validate .` and `claude plugin validate integrations/claude-plugin`.
+
+## Commits
+
+- Conventional, short, imperative: `feat(mcp): …`, `fix(pages): …`, `perf(sync): …`, `test(e2e): …`, `docs(plan): …`, `refactor(i18n): …`. Use the message a plan task gives.
+- End with the co-author line the session gives you (for Claude: `Co-Authored-By: Claude …`).
+- Small, focused commits; never commit generated output (`web/dist`, `.wrangler`, `e2e/.state`, `e2e/.results`, `e2e/.sweep`) or `.dev.vars`.
+- Push when the task or the owner says so; CI (`.github/workflows/ci.yml`: `test` = typecheck, tests, build; `e2e`; `sweep` = the reduced UI sweep; `secrets` = gitleaks) must be green. All four are required checks on `main` (branch protection, docs/KURULUM.md §6); the full sweep matrix runs nightly and is not a merge gate.

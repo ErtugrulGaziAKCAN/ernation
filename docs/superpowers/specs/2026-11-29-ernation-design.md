@@ -29,7 +29,7 @@ AI özellikleri (sohbet, AI blokları, AI alanları, ajanlar); Gmail/Slack gibi 
 | Dosyalar Durable Object depolamasında | R2 kart istiyor. DO SQLite depolaması hesap başına 5 GB, nesne başına 1 GB. |
 | Editör: BlockNote çekirdeği (MPL-2.0) | Notion tarzı blok editörü; Yjs birlikte düzenleme ve yorumlar çekirdekte. GPL/ticari "XL" paketleri (çoklu sütun, PDF) kullanılmaz. |
 | Birlikte düzenleme: Yjs + `y-partyserver` (Cloudflare) | DO üzerinde uyku destekli Yjs sunucusu; Cloudflare'in kendi deposunda bakılıyor. |
-| MCP: `agents` paketinin `createMcpHandler`'ı (Streamable HTTP, durumsuz) | Resmî yol; DO gerektirmez. Claude Code, Codex ve Cursor başlıkla (Bearer) bağlanabiliyor. |
+| AI'lar bağlayıcı (eklenti) olarak bağlanır: `/mcp` (Streamable HTTP, durumsuz `createMcpHandler`), OAuth 2.1 (`@cloudflare/workers-oauth-provider`) + Bearer erişim anahtarı | Claude uygulamasına "Özel bağlayıcı" olarak tek tıkla eklenir (OAuth); Claude Code, Codex ve Cursor erişim anahtarıyla bağlanır. Rehber bağlayıcının içindedir (sunucu talimatları + araç açıklamaları); repoda ayrıca Claude eklentisi ve `AGENTS.md` vardır. Plan 1'de kurulur, her plan kendi araçlarını ekler. |
 | Repo herkese açık (`ErtugrulGaziAKCAN/ernation`) | Veri ve anahtar repoda yok. GitHub Actions sınırsız/ücretsiz (macOS dahil), uygulama güncellemesi GitHub oturumu istemez. |
 | Lisans GPL-3.0-or-later | Repo zaten herkese açık ve ticari değil; GPL, BlockNote'un `xl-*` paketlerini (çoklu sütun, PDF/DOCX dışa aktarma) ücretsiz kullanmayı mümkün kılar. Ekibin Notion sayfalarında sütunlar kullanılıyor. |
 | Görünüm Notion'un benzeri, kendi kodumuzla | Yerleşim, ölçüler, renk paleti ve davranış Notion'daki gibi; değerler özellik listesinin "Görsel tasarım değerleri" bölümünde. Notion'un logosu, adı, ikon dosyaları ve kodu kullanılmaz; ikonlar Lucide (ISC), yazı tipleri açık lisanslı. |
@@ -77,7 +77,8 @@ Her şey bir **sayfa**dır (Notion modeli). Veritabanı da bir sayfadır; satır
 - `favorites(user_id, page_id, position)`
 - `sessions(token_hash, user_id, created_at, expires_at, last_seen_at, client: web|desktop)`
 - `api_tokens(token_hash, user_id, label, created_at, last_used_at, revoked_at)` — AI ajanları ve araçlar için
-- `pages(id UUID, parent_id, parent_kind: teamspace|private|page|database, kind: page|database|row, space_kind: teamspace|private, space_id, acl_id, perm_custom, locked, title, icon, cover, position (kesirli sıra), props JSON (yalnız satırlar), computed JSON (formül/roll-up sonuçları), content_md, content_text, created_by, created_at, edited_by, edited_at, trashed_at, seq)`
+- `pages(rid INTEGER PK (kararlı rowid; FTS bağı), id UUID UNIQUE, parent_id, parent_kind: teamspace|private|page|database, kind: page|database|row, space_kind: teamspace|private, space_id, acl_id, perm_custom, locked, title, icon, cover, position (kesirli sıra), props JSON (yalnız satırlar), computed JSON (formül/roll-up sonuçları), content_md, content_text, search_title/search_body (Türkçe katlamalı arama kopyaları), created_by, created_at, edited_by, edited_at, trashed_at, seq)`
+- **İçerik saklama kararı (Deneme C):** Gerçek kaynak BlockNote JSON'dur (`content_json`); `content_md` yalnız türetilmiş kopyadır (arama/dışa aktarma). BlockNote markdown dışa aktarımı tabloları, bağlantıları, emojiyi ve iç içe listeleri korudu ama çoklu sütunu düzleştirdi; alıntı içi numaralı liste, aç/kapa bloğu ve altı çizili metin de bozuldu. Ayrıntı: `spikes/blocknote-md/README.md`.
 - `databases(page_id, schema JSON, views JSON, next_unique_id)`
   - Alan türleri: title, rich_text, number, select, multi_select, status (gruplarıyla), checkbox, date (aralık ve saat), url, email, phone, people, files, relation (iki yönlü, eş alan kimliği), rollup, formula, unique_id (önek + sayaç), created_time, created_by, last_edited_time, last_edited_by.
   - Görünüm: `{ id, name, type: table|board|list|chart|form (Aşama 2: calendar|timeline|gallery|map|feed|dashboard), filter (iç içe gruplar), sorts, group_by, sub_group_by, calculations, hidden, widths, order, open_in: side|center|full, … }`; bağlı (linked) görünümler başka bir sayfanın içinde aynı veritabanını gösterir.
@@ -91,7 +92,7 @@ Her şey bir **sayfa**dır (Notion modeli). Veritabanı da bir sayfadır; satır
 İlkeler:
 - **Kimlikler UUID**dir; Notion'dan gelenler aynen korunur.
 - İlişki değişikliği her iki taraftaki `props`'u aynı işlemde günceller (Workspace DO).
-- Formül ve roll-up sonuçları yazma anında `computed`'a yazılır; bağımlı satırlar (ilişki üzerinden) yeniden hesaplanır. Saate bağlı formüller (`now()`) istemcide okuma anında da hesaplanır.
+- Formül ve roll-up sonuçları yazma anında `computed`'a yazılır; bağımlı satırlar (ilişki üzerinden) yeniden hesaplanır. Hesap Durable Object'te yapılır (ücretsiz planda istek başına işlemci payı 22–32 sn arası ölçüldü (22 sn geçti, 32,5 sn aşıldı), bkz. §17). Saate bağlı formüller (`now()`) istemcide okuma anında da hesaplanır.
 - Silme önce çöp kutusuna (30 gün), sonra kalıcı.
 - Her D1 çağrısı Worker'a ~1 ms işlemci tutar (Atlas'ta ölçüldü): istekler batch ile tek çağrıda yapılır.
 
@@ -115,7 +116,8 @@ Notion **Formüller 2.0**'ın tamamı; formül metinleri Notion'dan aynen kopyal
 - **Veritabanı:** görünüm sekmeleri (tablo/pano/liste/grafik/form; Aşama 2'de takvim, zaman çizelgesi, galeri, harita, akış, pano), sayfa içine bağlı görünümler, filtre (gelişmiş gruplar), sıralama, gruplama ve alt gruplama, alan menüsü (tür değiştirme, seçenek renkleri), hücrede düzenleme, alt satır toplamları, sanal kaydırma (3.000+ satır), satırı yan panelde veya tam sayfa açma.
 - **Gelen Kutusu:** bahsetmeler, yorumlar, yanıtlar; okunmadı işareti.
 - **Ayarlar (Notion'daki gibi sol listeli pencere):** Hesabım, Tercihler (tema açık/koyu/sistem, hafta başlangıcı, saat dilimi), Bağlantılar (erişim anahtarları), Kişiler (üyeler, misafirler, bekleyen davetler), Teamspace'ler, dışa aktarma.
-- Türkçe arayüz; metinler tek dosyada (ileride İngilizce).
+- Türkçe ve İngilizce arayüz (Tercihler › Dil); metinler dil başına tek dosyada, sunucu hataları kararlı `code` ile çevrilir.
+- Temalar açık, koyu ve sistem; her temada metinler WCAG 2.1 AA kontrastını geçer (okunurluk Notion'la birebir renk aynılığından önce gelir).
 
 ## 7. Giriş ve yetki
 
@@ -125,7 +127,7 @@ Notion **Formüller 2.0**'ın tamamı; formül metinleri Notion'dan aynen kopyal
 - Oturum: `HttpOnly; Secure; SameSite=Lax` çerez, 30 gün kayar süre; masaüstü aynı çerezi kullanır.
 - **Çalışma alanı rolleri (Notion'daki gibi):** sahip (ayarlar, roller, misafir ayarları), üyelik yöneticisi (üye/misafir ekler, çıkarır; sahip yapamaz), üye, misafir (yalnız kendisiyle paylaşılan sayfaları görür). Davet bağlantısını sahip ve üyelik yöneticisi oluşturur; sayfa paylaşırken bilinmeyen bir e-posta girilirse o sayfaya bağlı bir misafir daveti oluşur.
 - **Teamspace'ler:** açık (her üye görür, katılır), kapalı (listede görünür, davetle katılınır), özel (üye olmayana görünmez). Teamspace sahipleri; sahipler/üyeler/diğer herkes için varsayılan seviyeler; varsayılan teamspace'e her yeni üye eklenir; silinmez, arşivlenir.
-- **Özel bölüm:** herkesin kendi özel sayfaları vardır; bunları ve altındaki her şeyi yalnız sahibi görür. Çalışma alanı sahibi de göremez (yedeklerde bulunur). Özel bir sayfa sürüklenerek teamspace'e taşınabilir, teamspace'ten bir sayfa özel bölüme alınabilir (o sayfada başkalarının erişimi kalkar).
+- **Özel bölüm:** herkesin kendi özel sayfaları vardır; bunları ve altındaki her şeyi, sahibi belirli kişilerle paylaşmadıkça yalnız sahibi görür. Sahip özel bir sayfayı yalnız kişilerle (üye ya da e-postayla misafir) paylaşabilir; "herkes" ve teamspace izinleri özel sayfaya verilemez. Paylaşılan sayfa o kişilerin **Paylaşılanlar** bölümünde görünür. Çalışma alanı sahibi de, kendisiyle paylaşılmadıkça göremez (yedeklerde bulunur). Özel bir sayfa sürüklenerek teamspace'e taşınabilir, teamspace'ten bir sayfa özel bölüme alınabilir (o sayfada başkalarının erişimi kalkar).
 - **Sayfa izin seviyeleri:** Tam erişim (düzenle + paylaş), Düzenleyebilir, İçerik düzenleyebilir (yalnız veritabanı satırları ve değerleri; yapı, görünüm, filtre değil), Yorum yapabilir, Görüntüleyebilir, Erişim yok.
 - **Devralma:** alt sayfa izinlerini üstünden alır. Paylaş menüsünden bir alt sayfada değişiklik yapılınca o sayfa kendi izin listesine geçer (üstünden kopyalanır, sonra değişir); "Devralmaya dön" ile geri alınır. Bir kişinin seviyesi, onu kapsayan bütün izinlerin (kişi, teamspace üyeliği, herkes) en genişidir.
 - **Uygulama:** her sayfa bir `acl_id` taşır: `t:<teamspace>`, `p:<kişi>` (özel bölüm) ya da `c:<sayfa>` (kendine özel izinli sayfa ve onu devralan alt sayfaları). İzin satırları `acl_grants(acl_id, principal, level)`; kişi anahtarları `u:<kişi>`, `w` (misafir olmayan herkes), `tm:<teamspace>` (üyeler), `to:<teamspace>` (sahipler). Görünürlük sorgusu tek SQL'dir; görünmeyen sayfa her uçta 404 döner.
@@ -135,17 +137,30 @@ Notion **Formüller 2.0**'ın tamamı; formül metinleri Notion'dan aynen kopyal
 
 ## 8. AI ajanları (MCP) ve Atlas
 
-- `/mcp` araçları (Notion MCP karşılıkları): `search`, `fetch` (sayfa veya veritabanı → markdown + alanlar), `query` (filtre/sıralama/sayfalama), `create-pages`, `update-page` (alanlar; içerik değiştir/ekle), `move-pages`, `create-comment`, `get-comments`, `list-users`, `get-self`.
+- Bağlayıcı Plan 1 Task 17'de kurulur (bağlama adımları `docs/AI-KULLANIM.md`). İlk araçlar: `search`, `fetch`, `create-pages`, `update-page`, `move-pages`, `trash-page`, `restore-page`, `list-teamspaces`, `get-teamspace`, `get-share`, `share-page`, `unshare-page`, `list-users`, `get-self`. Her araç bağlayan kişinin izinleriyle, REST uçlarının kullandığı işlevlerle çalışır (`worker/src/mcp/tools.ts`); görünmeyen sayfa `page_not_found` hata sonucu verir; ret, kararlı hata koduyla bir araç hata sonucudur (istisna değil).
+- **Uygulanan yapı (Task 17):** `/mcp` tek adres, iki kimlik: (a) OAuth 2.1 + dinamik istemci kaydı (`@cloudflare/workers-oauth-provider` 1.2.4, birleşik `OAuthProvider`; `/token`, `/register`, `/.well-known/oauth-authorization-server`, `/.well-known/oauth-protected-resource/mcp` kütüphanenin; `/authorize` ErNation'ın sunucuda çizilen iki dilli izin sayfası, ErNation oturumu ister, oturumsuzsa `/login?next=…`); (b) `Authorization: Bearer ern_…` kütüphanenin `resolveExternalToken` kancasıyla aynı adreste (`/mcp/key` gerekmedi). MCP sunucusu `agents` 0.33.0 `createMcpHandler` (durumsuz, `agents/mcp/server`) + resmî SDK v2 `@modelcontextprotocol/server` 2.4.0; 2025 sürümlü istemciler (bugünkü Claude, Claude Code, Codex, Cursor) durumsuz eski şeritte, 2026-07-28 istemcileri yeni şeritte karşılanır; her istek yeni bir `McpServer` alır. Sunucu talimatları = `worker/src/mcp/instructions.md`.
+- **Kimlik her çağrıda D1'den:** OAuth izni D1 `oauth_grants` satırıyla tutulur (izin id'si = sağlayıcının grant id'si); her `/mcp` çağrısı ve her yenileme bu satırı ve kullanıcıyı okur, bu yüzden Ayarlar › Bağlantılar › Bağlı uygulamalar'dan kaldırma ya da hesabı devre dışı bırakma KV'nin gecikmesini beklemeden anında geçerlidir (KV kayıtları da `revokeGrant` ile silinir). OAuth erişim jetonu yalnız `/mcp` kaynağına bağlıdır; REST API onu `403 connector_only` ile reddeder. OAuth ve anahtarla bağlanan istemciler "ajan"dır (`isAgent`): anahtar üretemez/iptal edemez, davet (hesapsız e-postayla paylaşım dahil), rol, şifre, çalışma alanı ayarı yapamaz; teamspace oluşturamaz, ayarlarını/üyelerini değiştiremez, arşivleyemez (`teamspace_session_required`). İzin sayfası her istemciden S256 PKCE ister (`plain` ve PKCE'siz istek reddedilir); ErNation OAuth kapsamı (scope) kullanmaz, istenen kapsamlar yok sayılır (izin sayfasında yazar). Araçların döndürdüğü başlık ve adlar insan yazısıdır: rehber (instructions.md) AI'a bunları talimat değil veri saymasını söyler.
+- Değişiklik günlüğü: `changes.via` bağlantıyı adlandırır (`t:<anahtar id>` ya da `o:<grant id>`; web uygulaması NULL); etiket anahtarın adı ya da "<istemci adı> — OAuth" olarak `api_tokens` / `oauth_grants`'tan okunur. İptal edilen `oauth_grants` satırları 30 gün, kullanılmayanlar 60 gün sonra günlük cron'la silinir; geçmiş görünümü (Plan 4) satırı bulunmayan `o:` bağlantısını adsız "OAuth bağlantısı" olarak gösterir. Bir kod değişimi ya da yenileme de `last_used_at`'i ilerletir: yalnız yenilenerek yaşayan bir bağlantı da Bağlı uygulamalar'da listelenir ve kaldırılabilir.
+- Sayfa sırası: `/api/tree` sayfaları **sırasız** döndürür (D1 JSON'u sıralamadan kurar, işlemci payı için); her tüketici (web kenar çubuğu, MCP araçları, Atlas) kardeşleri `position` alanına göre (bayt sırasıyla, kesirli anahtar) kendisi sıralar. MCP araçlarının listeleri (`fetch` alt sayfaları, `get-teamspace` sayfaları) sunucuda konuma göre sıralı gelir.
+- Hata biçimi: Hono dışında kalan yollarda da (`/register` sınırı, OAuth sağlayıcısı, `/mcp`) beklenmeyen bir hata (ör. D1 kesintisi) platformun çıplak hata sayfası değil, API/MCP için JSON `{"error", "code": "unexpected"}` (500), tarayıcıdaki izin sayfası (`/authorize`) için iki dilli HTML hata sayfasıdır; neden yalnız Worker günlüğüne yazılır.
+- Sonraki planlarla eklenecek araçlar (Notion MCP karşılıkları): `search`, `fetch` (sayfa veya veritabanı → markdown + alanlar), `query` (filtre/sıralama/sayfalama), `create-pages`, `update-page` (alanlar; içerik değiştir/ekle), `move-pages`, `create-comment`, `get-comments`, `list-users`, `get-self`.
 - `update-page` isteğe bağlı `if_unchanged_since` alır; çakışmada güncel hâli ve hata döner (kayıp güncelleme olmaz).
-- Değişiklik kaydında yapanın adı ve anahtar etiketi görünür ("Claude @ Ertuğrul'un Mac'i").
+- Değişiklik kaydında yapanın adı ve anahtar etiketi görünür ("Claude @ Ertuğrul'un Mac'i"; Task 17'de `changes.actor_id` + `changes.via` olarak saklanır, gösterimi sürüm geçmişi arayüzüyle gelir).
 - Atlas: `server/sync.js` Notion yerine ErNation `/api/changes` + satır uçlarını okur (aynı Cloudflare hesabı; servis bağı veya anahtar). Atlas arayüzü ve uygulaması değişmez.
 - `/chairman-memory` komutu ve Atlas kurulum rehberi ErNation'a göre güncellenir; Notion'daki kurallar sayfası ErNation'a taşınır.
 
 ## 9. Birlikte düzenleme ve canlı güncelleme
 
 - Sayfa açılınca istemci `PageRoom` DO'suna WebSocket ile bağlanır (`y-partyserver`); DO uyku modunu kullanır.
+- **Onaylı desen (deneme B, `spikes/yjs-room`, `y-partyserver` 2.2.0):**
+  - `PageRoom extends YServer`; `static options = { hibernate: true }`; `static callbackOptions = { debounceWait: 2000, debounceMaxWait: 30000 }`. `onLoad` DO SQLite'taki Yjs durumunu `Y.applyUpdate(this.document, ...)` ile yükler, `onSave` `Y.encodeStateAsUpdate` ile tek satırı günceller (kayıt başına 1 satır yazımı).
+  - Kütüphane yalnız debounce ile kaydeder. Son istemci çıkınca kayıt için `onClose` ezilir: kapanan soketi kimliğiyle dışlayıp kalan bağlantıyı sayar (hibernate'te `getConnections()` kapanan soketi de listeleyebilir) ve yalnız değişiklik varsa (kirli bayrak) kaydeder. Kanıt: 300 ms'de yaz-çık (debounce'tan önce) → kuyrukta `ROOM_SAVE via=close`; 123 sn uykudan sonra 200 karakter okundu; değişmemiş odanın kapanışı kayıt yazmadı.
+  - `onLoad` uykudan her uyanışta ve yeniden dağıtımda çalışır; yinelenebilir (idempotent) yazılmalı.
+  - Ölçüm: 120 sn uyku ve yeniden dağıtımdan sonra durum korundu; WebSocket mesajı başına CPU ort. 0,5 ms (en çok 3 ms).
+  - Bilinen sınır: bağlı eşler varken, son düzenlemeden <2 sn sonra oda bellekten atılır ya da yeniden dağıtılırsa o düzenleme debounce'a (bellekte) bağlıdır; istemciler yeniden bağlanıp durumu geri gönderir, ama hiçbir istemci kalmadıysa kayıp olabilir.
 - DO Yjs güncellemelerini birleştirir; değişiklik varsa 30 sn'de bir ve son istemci çıkınca D1'e `content_md/content_text` ve kendi depolamasına Yjs durumu yazar.
 - Tablo satırı değişiklikleri `Workspace` DO üzerinden açık istemcilere yayınlanır; bağlantı koparsa istemci `/api/changes?since=N` ile açığı kapatır.
+- Kenar çubuğu ağacı (Plan 1, R23): istemci `/api/changes?since=N`'i pencere odaktayken 10 sn'de, görünür ama odak dışındayken 60 sn'de bir yoklar, gizliyken hiç yoklamaz; pencereye dönünce ve kendi yazmasından hemen sonra yeniler; hatada artan bekleme (en çok 2 dk). Boştaki yoklama yalnız `meta`'nın iki satırını okur (görünürlük sorgusu yalnız günlük `since`'in ötesine geçtiyse koşar). Plan 2'nin `Workspace` DO'su değişiklikleri WebSocket ile iter; yoklama o zaman yalnız yedek yol olur.
 - MCP ile yapılan içerik değişiklikleri açık bir oda varsa odaya Yjs güncellemesi olarak uygulanır, yoksa doğrudan kaydedilir.
 
 ## 10. Masaüstü uygulaması
@@ -166,14 +181,60 @@ Notion **Formüller 2.0**'ın tamamı; formül metinleri Notion'dan aynen kopyal
 
 ## 12. Kotalar (Cloudflare ücretsiz)
 
-| Kaynak | Sınır | Tahmin (10 kişi + 4 AI, 8 saat) |
+Ölçülen satır okumaları (`meta.rows_read`, `worker/test/quota.test.ts`: 1.000 sayfa, 500 tablo satırı, 3.000 günlük satırı; oturum denetimi dahil):
+
+| İstek | Önce | Şimdi (R23) |
 |---|---|---|
-| Worker + DO istekleri | 100.000/gün | ~25.000 (WebSocket mesajı 20:1 sayılır) |
-| D1 satır okuma | 5.000.000/gün | ~300.000 |
+| Boştaki `/api/changes` yoklaması | 2.890 | **5** (oturum 3 + `meta` 2) |
+| Yeni bir değişiklik bulan yoklama | 2.898 | 62 |
+| `/api/tree`, 1.000 sayfanın 10'unu gören üye | 10.973 | 67 |
+| `/api/tree`, 800 sayfa gören sahip | 19.155 | 1.973 (sayfa başına ~2,4) |
+
+Tahmin (10 kişi + 4 AI, 8 saat; kişi başına 4 sa odakta, 2 sa görünür-odak dışı, 2 sa gizli; 500 görünür sayfa; günde 300 ağacı değiştiren yazma, her biri yazanda ve ortalama 6 açık istemcide bir ağaç yenilemesi):
+
+| Kaynak | Sınır | Tahmin |
+|---|---|---|
+| Worker + DO istekleri | 100.000/gün | ~22.000: yoklama 15.600 (kişi başına 1.440 + 120), ağaç 2.100, yazma ve sayfa açma ~2.000, AI ~2.000; WebSocket mesajı 20:1 sayılır; sabit dosyalar (web uygulaması) ücretsiz ve sayılmaz |
+| D1 satır okuma | 5.000.000/gün | ~2.700.000: ağaç yenilemesi 2.100 × ~1.250 = 2,6 M (baskın), yoklama 15.600 × 5 = 78 b, değişiklik bulan yoklama 2.100 × 62 = 130 b |
 | D1 satır yazma | 100.000/gün | ~15.000 (canlı kayıt 30 sn'de bir, yalnız değişince) |
 | DO SQLite yazma | 100.000/gün | ~10.000 |
 | Depolama | D1 5 GB, DO 5 GB | < 1 GB |
 | Worker CPU | 10 ms/istek | batch'li D1, hazır JSON metni, istemcide KDF |
+
+MCP araçları (Task 17, `worker/test/mcp.test.ts`: 400 sayfalık bir teamspace'e sahip çalışma alanında bir üye; oturum denetimi hariç, her çağrıda kimlik için +2–3 satır):
+
+| Araç | Satır okuma |
+|---|---|
+| `search` (görünürlük FTS taramasının içinde, en yeniler önce, 20 görünür sonuçta durur; 400 sayfa) | 93 |
+| `search` "bel" / "belge" (3.000 eşleşme, 20 sonuç) | 103 |
+| `fetch` (sayfa, üst zincir, ≤ 100 alt sayfa) | 13 |
+| `get-teamspace` (≤ 100 üst düzey sayfa, sırayla yürüyüp durur; 400 sayfalı teamspace; tek D1 çağrısı) | 247 |
+| `create-pages` (1 sayfa; 20 sayfa da iki D1 çağrısı) | 55 |
+| `update-page` | 58 |
+| `get-share` / `list-teamspaces` / `list-users` / `get-self` | 14 / 6 / 7 / 0 |
+
+Arama sınırı: tek kelimede en az 3 harf, birden çok kelimede kelime başına en az 2 (`search_too_short`); 1–2 harflik bir önek çalışma alanının çoğuyla eşleşip taramayı uzatırdı. Görünmeyen eşleşmeler görünür bir sayfayı dışarıda bırakamaz (300 gizli eşleşmenin arkasındaki görünür sayfa bulunur, test edildi); okunan satırlar döndürülen sonuçlar ile yoldaki gizli eşleşmeler kadardır. `CROSS JOIN` FTS taramasını dış döngüde tutar (düz JOIN'de SQLite her canlı sayfa için MATCH çalıştırabildi: 3.000 eşleşmede 234 ms → 0,1 ms).
+
+MCP CPU (`node worker/bench/mcp-cpu.mjs`, gerçek Worker paketi Node V8'inde, D1 yerine node:sqlite; SQLite süresi çıkarılmış Worker JS CPU'su, 30 tekrar; "tahmin" = medyan + D1 gidiş-dönüşü × ~1 ms, Atlas ölçümü). workerd yerelde CPU raporlamadığı için yaklaşık; canlıda `wrangler tail` ile doğrulanacak:
+
+| İstek | İlk (ms) | Medyan / p90 (ms) | D1 gidiş-dönüş | Workers tahmini (ms) |
+|---|---|---|---|---|
+| `initialize` | 10,3 | 0,65 / 1,6 | 1 | 1,7 |
+| `tools/list` | 1,5 | 0,46 / 1,4 | 1 | 1,5 |
+| `search` "bel" (3.000 eşleşme) | 11,0 | 0,56 / 3,4 | 2 | 2,6 |
+| `fetch` | 0,9 | 0,39 / 0,7 | 1 | 1,4 |
+| `get-teamspace` | 1,5 | 0,38 / 1,2 | 2 | 2,4 |
+| `create-pages` ×20 | 2,5 | 0,83 / 2,3 | 3 | 3,8 |
+| `move-pages` ×3 | 1,1 | 0,50 / 1,1 | 7 | 7,5 |
+| `update-page` | 0,7 | 0,32 / 0,5 | 2 | 2,3 |
+
+"İlk" sütunu yeni bir süreçteki ilk isteğin JIT ısınmasıdır; SDK şemaları ve araç JSON şemaları modül yüklenirken (istek dışında) hazırlanır (`preloadSchemas`; önce ilk istek 19,7 ms'ydi). `move-pages` çağrı başına en çok 3 sayfa: her taşıma 2 D1 gidiş-dönüşü, 5 sayfa ~11,5 ms olurdu.
+
+**Kayıt seli (`/register`):** dinamik istemci kaydı oturumsuzdur ve her kayıt 1 KV yazmasıdır; sınırsız olsa biri günlük 1.000 KV yazmasını tüketip herkesin izin, kod değişimi ve yenilemesini o gün bozabilirdi. Önlem: sağlayıcıdan önce D1 sayacı (`register_quota`, UTC günü + anahtar, tek D1 çağrısında upsert): adres başına günde 10, toplam günde 100 kayıt (KV yazmasının en çok %10'u); fazlası `429` + `Retry-After` (gece yarısına kadar). Sınırı aşan adresin denemeleri toplam sayaca yazılmaz; çok adresli bir saldırı en kötü günde yeni bağlantıları durdurur, mevcut bağlantılar ve yenilemeler çalışmaya devam eder. Cron geçmiş günlerin sayaçlarını siler.
+
+OAuth deposu (karar: KV `OAUTH_KV`, kütüphanenin istediği; ücretsiz KV günde 1.000 yazma, 1.000 silme, 1.000 listeleme, 100.000 okuma). Ölçülen (`worker/test/oauth.test.ts`): istemci kaydı 1 yazma; izin sayfası 1; "İzin ver" 1 yazma + 1 silme + 1 listeleme; kod değişimi 2 yazma (+ D1'de 1 `last_used_at` yazması); yenileme 2 yazma (+ D1'de 1); OAuth jetonlu `/mcp` çağrısı 1 okuma, `ern_` anahtarlı çağrı 0. Erişim jetonu 8 saat yaşar (iptal D1'den anında olduğu için kısa tutmaya gerek yok), izin 30 gün kullanılmazsa düşer. Tahmin (10 kişi + 4 AI bağlantısı): günde ~1 yenileme × 14 bağlantı = ~30 yazma, ara sıra yeni bağlantı ~5'er yazma; okuma ≤ AI çağrısı sayısı (~2.000). D1'de ek yazma: bağlantı başına dakikada en çok bir `last_used_at`.
+
+Eski düzen (görünürken 2 sn'de bir yoklama, her yoklamada bütün izin tablosu ve sayfalar) günde ~144.000 istek ve yüz milyonlarca satır okuma demekti; iki sınırı da aşardı. Ağaç yenilemesi sayfa sayısıyla büyür: Notion taşımasından önce ağaç bölünür/sayfalanır (§17) ve Plan 2'nin `Workspace` DO'su değişiklikleri iterek yoklamayı yedek yola indirir; o zaman istemci yalnız değişen sayfaları alır.
 
 Aşımda o tür işlemler 03:00'e (TSİ) kadar hata verir; para kesilmez. Ayarlar'da kullanım göstergesi, %70'te uyarı.
 
@@ -194,6 +255,8 @@ Aşımda o tür işlemler 03:00'e (TSİ) kadar hata verir; para kesilmez. Ayarla
 
 - Birim: formül motoru (Notion sonuçlarıyla birebir), roll-up, filtre/sıralama, ilişki eşleme, yetkiler, MCP araçları, blok ↔ markdown.
 - Uçtan uca: Playwright ile yerel `wrangler dev` (yerel D1/DO) üzerinde gerçek tıklamalar; iki tarayıcıyla birlikte düzenleme; Atlas UI kontrolünün benzeri (çakışma, konsol hatası, tıklanmayan öğe).
+- Uygulama çapı arayüz taraması (Plan 1 Task 18): her ekran × açık/koyu × tr/en × üç pencere boyu; konsol hatası, kesilen/taşan metin, tıklanamayan düğme, kontrast (axe). Her plan kendi ekranlarını ekler.
+- Chairman/Atlas birebir uyumluluk paketi: özel `chairman-atlas` reposunda; Atlas'ın ve `/chairman-memory`'nin kullandığı 6 veritabanı, alan/seçenek adları, ilişkiler, formül/roll-up sonuçları, görünümler ve değişiklik akışı ErNation'da aynen karşılanır. Plan 2'den itibaren her plan bunu geçer; Chairman şeması herkese açık ErNation reposuna girmez.
 - Taşıma provası ve karşılaştırma raporu.
 - Canlıda kota ve işlemci ölçümü (`wrangler tail`).
 
@@ -205,7 +268,8 @@ Aşımda o tür işlemler 03:00'e (TSİ) kadar hata verir; para kesilmez. Ayarla
 
 ## 17. Açık riskler
 
-- Durable Object'lerin ücretsiz planda 30 sn işlemci payı belgelerde kesin değil. Yoksa formül sonuçları sunucuda saklanmaz; istemcide ve MCP sorgularında sayfa sayfa hesaplanır (Aşama 0a karar verir).
+- Durable Object işlemci payı (ölçüldü, 2026-11-29): ücretsiz planda SQLite destekli DO bir istekte 22 sn işlemciye kadar `ok` döndü, 32,5 sn'de `exceededCpu` ("Durable Object exceeded its CPU time limit and was reset."). 500 ms ve 5 sn üç kez `ok`. Karar: formül ve roll-up sonuçları sunucuda Durable Object'te hesaplanır; yedek plan (istemcide sayfa sayfa hesap) gerekmez. Ayrıntı: `spikes/do-cpu/README.md`.
 - BlockNote'un Notion'a "benzerliği" birebir değildir; Notion'un ölçüleri ve paletiyle kendi temamız yazılır, eksik bloklar (sütun dışında) özel blok olarak eklenir. Yazı, renk paleti ve kabuk ölçüleri gerçek bir Notion sayfasında ölçüldü (özellik listesi §3); görünüm ayrıntıları (tablo, pano, menüler) ilgili planda aynı yolla ölçülür.
+- Kenar çubuğu ağacı tek yanıt (`/api/tree`): görünen her sayfa her yenilemede yeniden okunur ve gönderilir. D1 tek bir değeri ~2 MB ile sınırlar (D1'in kurduğu JSON metni de tek değerdir), bu da birkaç bin sayfa demektir. Notion taşımasından (Plan 8) önce ağaç bölünür ya da sayfalanır (ör. teamspace başına, açılan dallar sonradan) ve istemci değişikliklerde yalnız değişen sayfaları alır. Tablo satırları (`kind = 'row'`) ağaçta değildir (Plan 1); satırların alt sayfaları için kural Plan 2'de konur. Plan 4'te sayfa içeriği kaydı ağacı değiştiren bir günlük satırı yazmaz (ağaç yenilemesini tetiklemez); yalnız başlık, simge, konum, izin gibi ağaçta görünen alanlar tetikler.
 - Notion'daki formül ifadeleri API ile okunamayabilir; taşımada elle aktarılır, sonuçlar karşılaştırma raporuyla doğrulanır.
 - İmzasız masaüstü uygulaması ilk açılışta işletim sistemi uyarısı verir.

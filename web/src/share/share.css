@@ -1,0 +1,289 @@
+/* The Paylaş menu and the level picker (share/*.tsx). Values from theme.css. */
+
+.share-menu {
+  width: min(var(--share-menu-width), calc(100vw - 16px));
+  padding: 0;
+  max-height: 80vh;
+}
+.share-head {
+  display: flex;
+  gap: 4px;
+  padding: 8px 12px 0;
+  border-bottom: 1px solid var(--divider);
+}
+.share-tab {
+  padding: 6px 2px;
+  margin-bottom: -1px;
+  border-bottom: 2px solid var(--text);
+  font-weight: 500;
+}
+.share-invite {
+  padding: 12px 12px 4px;
+}
+.share-invite-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.share-search {
+  display: flex;
+  flex: 1;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+  min-height: var(--control-height);
+  padding: 2px 8px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-control);
+  background: var(--input-bg);
+}
+.share-search:focus-within {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 1px var(--accent);
+}
+.share-search-input {
+  flex: 1;
+  min-width: 80px;
+  height: calc(var(--control-height) - 6px);
+  border: 0;
+  background: transparent;
+  color: var(--text);
+  font: inherit;
+  outline: none;
+}
+.share-search-input::placeholder,
+.share-link-input::placeholder {
+  color: var(--text-tertiary);
+}
+.share-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  height: var(--chip-height);
+  padding: 0 4px 0 8px;
+  border-radius: var(--radius-tag);
+  background: var(--blue-bg);
+  color: var(--text);
+}
+.share-chip button {
+  display: flex;
+  color: var(--icon-secondary);
+}
+.share-invite-button {
+  flex: none;
+  height: var(--control-height);
+  padding: 0 12px;
+  border-radius: var(--radius-control);
+  background: var(--accent);
+  color: var(--accent-text);
+  font-weight: 500;
+}
+.share-invite-button:disabled {
+  opacity: 0.4;
+}
+.share-suggestions {
+  margin-top: 6px;
+  padding: 4px 0;
+  border-top: 1px solid var(--divider);
+  max-height: var(--share-suggestions-height);
+  overflow-y: auto;
+}
+.share-option {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-height: var(--share-row-height);
+  padding: 4px 8px;
+  border-radius: var(--radius-control);
+  cursor: pointer;
+}
+.share-option.active {
+  background: var(--bg-hover);
+}
+.share-section-label {
+  padding: 10px 12px 2px;
+  color: var(--text-secondary);
+  font-size: var(--ui-small);
+  font-weight: 500;
+}
+.share-list {
+  padding: 0 4px;
+}
+.share-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-height: var(--share-row-height);
+  padding: 4px 8px;
+  border-radius: var(--radius-control);
+}
+.share-row:hover {
+  background: var(--bg-hover);
+}
+.share-row-text {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-width: 0;
+}
+.share-row-name,
+.share-row-detail {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.share-row-detail {
+  color: var(--text-secondary);
+  font-size: var(--ui-small);
+  line-height: 16px;
+}
+/* A sentence (the "everyone" hint) wraps: cut, it lost "(misafirler hariç)" with wider fonts. */
+.share-row-detail.wrap {
+  overflow: visible;
+  white-space: normal;
+  text-overflow: clip;
+}
+.share-row-level {
+  flex: none;
+  color: var(--text-secondary);
+}
+.share-note {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 8px;
+  margin: 8px 12px 0;
+  color: var(--text-secondary);
+  font-size: var(--ui-small);
+  line-height: 16px;
+}
+.share-note.muted {
+  margin: 8px 12px;
+  color: var(--text-tertiary);
+}
+.share-link-button {
+  color: var(--link);
+  font-size: var(--ui-small);
+  font-weight: 500;
+}
+.share-link-button:hover {
+  text-decoration: underline;
+}
+.share-invite-link {
+  margin: 8px 12px 0;
+  padding: 8px;
+  border-radius: var(--radius-block);
+  background: var(--blue-bg);
+}
+.share-invite-link .share-note {
+  margin: 6px 0 0;
+}
+.share-invite-link-row {
+  display: flex;
+  gap: 6px;
+}
+.share-link-input {
+  flex: 1;
+  min-width: 0;
+  height: var(--control-height-small);
+  padding: 0 8px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-control);
+  background: var(--input-bg);
+  color: var(--text);
+  font: inherit;
+  font-size: var(--ui-small);
+}
+.share-copy-button {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 6px;
+  height: var(--control-height-small);
+  padding: 0 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-control);
+  background: var(--bg);
+  color: var(--text);
+  font-size: var(--ui-small);
+  font-weight: 500;
+}
+.share-copy-button:hover {
+  background: var(--bg-hover);
+}
+.share-foot {
+  display: flex;
+  justify-content: flex-start;
+  margin-top: 8px;
+  padding: 8px;
+  border-top: 1px solid var(--divider);
+}
+.share-foot-button {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: var(--control-height-small);
+  padding: 0 8px;
+  border-radius: var(--radius-control);
+  color: var(--text-secondary);
+}
+.share-foot-button:hover {
+  background: var(--button-hover);
+  color: var(--text);
+}
+.share-error {
+  padding: 12px;
+  color: var(--danger-text);
+}
+
+/* Level picker */
+.level-button {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 2px;
+  height: var(--control-height-small);
+  padding: 0 6px 0 8px;
+  border-radius: var(--radius-control);
+  color: var(--text-secondary);
+  white-space: nowrap;
+}
+.level-button:hover:not(:disabled) {
+  background: var(--button-hover);
+  color: var(--text);
+}
+.level-menu {
+  width: var(--level-menu-width);
+}
+.level-item {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  width: 100%;
+  padding: 6px 8px;
+  border-radius: var(--radius-control);
+  text-align: left;
+}
+.level-item:hover:not(:disabled) {
+  background: var(--bg-hover);
+}
+.level-item:disabled {
+  opacity: 0.4;
+}
+.level-item-text {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-width: 0;
+}
+.level-item-hint {
+  color: var(--text-secondary);
+  font-size: var(--ui-small);
+  line-height: 16px;
+}
+.level-item-check {
+  display: flex;
+  width: 16px;
+  padding-top: 2px;
+}
