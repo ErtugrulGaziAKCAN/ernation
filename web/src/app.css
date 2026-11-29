@@ -405,7 +405,6 @@ body.resizing {
   height: 3px;
   border-radius: 2px;
   background: var(--drop-line);
-  opacity: 0.6;
   pointer-events: none;
 }
 .row.drop-before::before {
