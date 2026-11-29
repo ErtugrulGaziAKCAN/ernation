@@ -131,11 +131,15 @@ google.get('/callback', async (c) => {
   const [jwksRow, userRes, inviteRes] = await db.batch<Record<string, unknown>>([
     db.prepare('SELECT value FROM meta WHERE key = ?').bind(JWKS_META),
     db.prepare('SELECT id, email, name, role, google_sub, disabled_at FROM users WHERE email = ?').bind(email),
+    // Several live invites for one email: the widest role wins (a later guest
+    // invite must not downgrade a pending member invite), then the newest.
     db.prepare(
       `SELECT token_hash, page_id FROM invites
        WHERE email = ?1 AND used_at IS NULL AND expires_at > ?2
          AND (created_by <> ?3 OR NOT EXISTS (SELECT 1 FROM users))
-       ORDER BY expires_at DESC LIMIT 1`,
+       ORDER BY CASE role WHEN 'owner' THEN 0 WHEN 'membership_admin' THEN 1 WHEN 'member' THEN 2 ELSE 3 END,
+                expires_at DESC, token_hash
+       LIMIT 1`,
     ).bind(email, now, BOOTSTRAP),
   ]);
   const claims = await verifyIdToken(db, jwt, jwksRow?.results[0]?.value, clientId, flow.nonce, now);

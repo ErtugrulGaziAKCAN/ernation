@@ -220,6 +220,21 @@ describe('Google sign-in', () => {
     expect(await env.DB.prepare('SELECT COUNT(*) AS n FROM teamspace_members WHERE user_id = ?').bind(guest!.id).first()).toEqual({ n: 0 });
   });
 
+  it('a Google sign-in uses the widest pending invite, not the newest', async () => {
+    const ts = await post('/api/teamspaces', { name: 'Geniş', access: 'open' }, { cookie: owner });
+    const tsId = ((await ts.json()) as { teamspace: { id: string } }).teamspace.id;
+    const page = crypto.randomUUID();
+    await env.DB.prepare(
+      `INSERT INTO pages (id, parent_id, parent_kind, space_kind, space_id, acl_id, title, created_by, created_at, edited_by, edited_at)
+       VALUES (?1, ?2, 'teamspace', 'teamspace', ?2, ?3, 'Geniş sayfa', 'x', 0, 'x', 0)`,
+    ).bind(page, tsId, `t:${tsId}`).run();
+    await invite('wide@example.test', 'member');
+    const later = await post('/auth/invite', { email: 'wide@example.test', role: 'guest', page_id: page, level: 'view' }, { cookie: owner });
+    expect(later.status).toBe(200);
+    expect((await signIn('wide@example.test', 'sub-wide')).headers.get('location')).toBe('/');
+    expect((await userRow('wide@example.test'))?.role).toBe('member');
+  });
+
   it('a Google account with no invite and no user is refused', async () => {
     const res = await signIn('nobody@example.test', 'sub-nobody');
     expectRefused(res, 'davet-yok');

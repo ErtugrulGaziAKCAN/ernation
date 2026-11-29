@@ -11,8 +11,10 @@ import { requireUser } from '../auth/session';
 // acl_grants(acl_id, principal, level) holds the grants; principals are
 //   u:<user>, w (every non-guest), tm:<teamspace> (members), to:<teamspace> (owners).
 // A person's level is the widest grant that matches one of their principals, except:
-//   - a private page is `full` for the owner of that private section and `none` for
-//     everyone else, whatever rows acl_grants holds (the workspace owner included);
+//   - a private page is `full` for the owner of that private section; while it
+//     inherits the implicit p:<owner> ACL it is `none` for everyone else, whatever
+//     rows acl_grants holds (the workspace owner included). Its owner may share it
+//     with people (R13): it then gets a c: ACL where only u: grants count;
 //   - a page of an archived (or missing) teamspace is `none` for everyone.
 // An invisible page is a 404 on every route, never a 403.
 
@@ -65,30 +67,48 @@ export function principalMatchSql(col: string, uid: string): string {
 }
 
 /**
- * SQL that is true while enabled user `uid` has `full` on live teamspace page
- * `page` (both SQL expressions). `full` is the widest level, so one matching
- * `full` grant is enough. Private pages are never shareable, so they are false.
+ * SQL that is true while enabled user `uid` has `full` on page `page` (SQL
+ * expressions). `full` is the widest level, so one matching `full` grant is
+ * enough. A private page is full for its section's owner; anyone else needs a
+ * `u:` grant on its own `c:` ACL (R13). A teamspace page needs a live teamspace.
+ * With `change` (SQL for a principal and a level about to be written), it is
+ * true when `uid` still has `full` after that grant is replaced: a write
+ * guarded by it cannot take the caller's own `full` away, even when two
+ * requests race. Trashed pages count only with `allowTrashed`.
  */
-export function hasFullSql(page: string, uid: string): string {
-  return `EXISTS (SELECT 1 FROM pages fp JOIN teamspaces ft ON ft.id = fp.space_id
-    WHERE fp.id = ${page} AND fp.space_kind = 'teamspace' AND fp.trashed_at IS NULL AND ft.archived_at IS NULL
+export function hasFullSql(page: string, uid: string, opts: { change?: { principal: string; level: string }; allowTrashed?: boolean } = {}): string {
+  const match = (col: string) => `CASE WHEN fp.space_kind = 'private' THEN ${col} = 'u:' || ${uid} ELSE ${principalMatchSql(col, uid)} END`;
+  const ch = opts.change;
+  const viaGrant = `EXISTS (SELECT 1 FROM acl_grants fg WHERE fg.acl_id = fp.acl_id AND fg.level = 'full'
+      ${ch ? `AND fg.principal <> ${ch.principal}` : ''} AND ${match('fg.principal')})`;
+  const viaChange = ch ? ` OR (${ch.level} = 'full' AND ${match(ch.principal)})` : '';
+  return `EXISTS (SELECT 1 FROM pages fp LEFT JOIN teamspaces ft ON fp.space_kind = 'teamspace' AND ft.id = fp.space_id
+    WHERE fp.id = ${page} ${opts.allowTrashed ? '' : 'AND fp.trashed_at IS NULL'}
       AND EXISTS (SELECT 1 FROM users fu WHERE fu.id = ${uid} AND fu.disabled_at IS NULL)
-      AND EXISTS (SELECT 1 FROM acl_grants fg WHERE fg.acl_id = fp.acl_id AND fg.level = 'full' AND ${principalMatchSql('fg.principal', uid)}))`;
+      AND ((fp.space_kind = 'private' AND fp.space_id = ${uid})
+        OR (((fp.space_kind = 'private' AND substr(fp.acl_id, 1, 2) = 'c:')
+             OR (fp.space_kind = 'teamspace' AND ft.id IS NOT NULL AND ft.archived_at IS NULL))
+            AND (${viaGrant}${viaChange}))))`;
 }
 
 /**
  * The statements that give page ?1 its own ACL c:<?1> while it still inherits
- * and `guard` (SQL over ?1 and the caller's other parameters) holds: copy the
- * inherited grants, move the inheriting descendants (a page with its own
+ * and `guard` (SQL over ?1 and the caller's other parameters) holds: clear any
+ * leftover c:<?1> rows (so revoked grants cannot come back), copy the inherited
+ * grants (a private page's implicit p: ACL is never copied; its owner is seeded
+ * with `full` instead), move the inheriting descendants (a page with its own
  * permissions stops the walk; its subtree keeps its ACL), then the page itself.
- * Private pages never get here (they cannot be shared).
  */
 export function customizeSql(guard: string): string[] {
-  const root = `p.id = ?1 AND p.perm_custom = 0 AND p.space_kind = 'teamspace' AND p.acl_id <> 'c:' || ?1`;
+  const root = `p.id = ?1 AND p.perm_custom = 0 AND p.acl_id <> 'c:' || ?1`;
   return [
+    `DELETE FROM acl_grants WHERE acl_id = 'c:' || ?1 AND EXISTS (SELECT 1 FROM pages p WHERE ${root}) AND (${guard})`,
     `INSERT OR IGNORE INTO acl_grants (acl_id, principal, level)
      SELECT 'c:' || ?1, g.principal, g.level FROM pages p JOIN acl_grants g ON g.acl_id = p.acl_id
-     WHERE ${root} AND (${guard})`,
+     WHERE ${root} AND substr(p.acl_id, 1, 2) <> 'p:' AND (${guard})`,
+    `INSERT INTO acl_grants (acl_id, principal, level)
+     SELECT 'c:' || ?1, 'u:' || p.space_id, 'full' FROM pages p WHERE ${root} AND p.space_kind = 'private' AND (${guard})
+     ON CONFLICT (acl_id, principal) DO UPDATE SET level = 'full'`,
     `WITH RECURSIVE sub(id) AS (
        SELECT c.id FROM pages c WHERE c.parent_id = ?1 AND c.perm_custom = 0
        UNION ALL
@@ -186,9 +206,14 @@ export async function pageAccess(
   let grants = (grantRes?.results ?? []) as Grant[];
   let level: Level;
   if (page.space_kind === 'private') {
-    // Implicit: only the section's owner, always full; stored rows are ignored.
-    grants = [{ principal: `u:${page.space_id}`, level: 'full', name: null }];
-    level = page.space_id === user.id ? 'full' : 'none';
+    if (page.acl_id.startsWith('c:')) {
+      // Shared by its owner (R13): the owner stays full; anyone else only through a u: grant.
+      level = page.space_id === user.id ? 'full' : effectiveLevel(grants, [`u:${user.id}`]);
+    } else {
+      // Implicit p: ACL: only the section's owner, always full; stored rows are ignored.
+      grants = [{ principal: `u:${page.space_id}`, level: 'full', name: null }];
+      level = page.space_id === user.id ? 'full' : 'none';
+    }
   } else if (!page.ts_exists || page.ts_archived_at !== null) {
     level = 'none';
   } else {
@@ -205,7 +230,8 @@ export async function levelOn(db: D1Database, user: Caller, pageId: string): Pro
 /**
  * Every ACL id whose pages the caller can see: their own private section, plus
  * each ACL with a matching grant above `none` whose teamspace is live (for a
- * `c:` ACL, the space of the page that owns it). One D1 call.
+ * `c:` ACL, the space of the page that owns it; a private page's `c:` ACL needs
+ * a `u:` grant to the caller, or the caller as its owner). One D1 call.
  */
 export async function visibleAclIds(db: D1Database, user: Caller): Promise<string[]> {
   const r = await db.prepare(
@@ -219,7 +245,7 @@ export async function visibleAclIds(db: D1Database, user: Caller): Promise<strin
            SELECT 1 FROM pages p LEFT JOIN teamspaces t ON p.space_kind = 'teamspace' AND t.id = p.space_id
            WHERE p.id = substr(g.acl_id, 3)
              AND ((p.space_kind = 'teamspace' AND t.id IS NOT NULL AND t.archived_at IS NULL)
-               OR (p.space_kind = 'private' AND p.space_id = ?1)))
+               OR (p.space_kind = 'private' AND (p.space_id = ?1 OR g.principal = 'u:' || ?1))))
          ELSE 0 END`,
   ).bind(user.id).all<{ acl_id: string }>();
   return r.results.map((x) => x.acl_id);

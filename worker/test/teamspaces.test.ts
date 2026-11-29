@@ -124,6 +124,9 @@ describe('teamspaces', () => {
     // A closed or private teamspace cannot give "everyone" access.
     expect((await send('PATCH', `/api/teamspaces/${ts}`, alice, { levels: { everyone: 'view' } })).status).toBe(400);
     expect((await send('PATCH', `/api/teamspaces/${ts}`, alice, { levels: { members: 'edit' } })).status).toBe(200);
+    // Teamspace owners always have full access.
+    expect((await send('PATCH', `/api/teamspaces/${ts}`, alice, { levels: { owners: 'edit' } })).status).toBe(400);
+    expect((await send('PATCH', `/api/teamspaces/${ts}`, alice, { levels: { owners: 'full' } })).status).toBe(200);
     expect(await levelOn(env.DB, alice, page)).toBe('full'); // still full as an owner
     const row = await env.DB.prepare('SELECT name, description, access FROM teamspaces WHERE id = ?').bind(ts).first();
     expect(row).toEqual({ name: 'Ayarlar 2', description: 'Satır 1\nSatır 2', access: 'closed' });
@@ -144,6 +147,8 @@ describe('teamspaces', () => {
     }
     expect(await env.DB.prepare('SELECT title FROM pages WHERE id = ?').bind(page).first()).toEqual({ title: 'Eski sayfa' });
     expect((await list(alice)).find((t) => t.id === ts)?.archived_at).toEqual(expect.any(Number));
+    // No members are added while it is archived.
+    expect((await send('POST', `/api/teamspaces/${ts}/members`, alice, { user_id: owner.id, role: 'member' })).status).toBe(409);
 
     // The workspace owner may restore an open/closed teamspace.
     expect((await send('POST', `/api/teamspaces/${ts}/restore`, owner, {})).status).toBe(200);

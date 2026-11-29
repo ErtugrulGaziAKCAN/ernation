@@ -198,8 +198,8 @@ describe('sharing', () => {
     const low = await inviteOn(page, 'g2@example.test');
     expect(low.status).toBe(403);
     expect(await low.json()).toEqual(FORBIDDEN);
-    // A private page cannot be shared at all.
-    expect((await inviteOn(priv, 'g3@example.test')).status).toBe(409);
+    // R13: the owner of a private page may invite a guest to it.
+    expect((await inviteOn(priv, 'g3@example.test')).status).toBe(200);
     // Full: the invite is made.
     expect((await put(alice, page, `u:${owner.id}`, 'full')).status).toBe(200);
     expect((await inviteOn(page, 'g4@example.test')).status).toBe(200);
@@ -209,7 +209,54 @@ describe('sharing', () => {
     expect(viaToken.status).toBe(403);
     const byToken = await send('PUT', `/api/pages/${page}/share`, null, { principal: `u:${carol.id}`, level: 'view' }, { authorization: `Bearer ${token}` });
     expect(byToken.status).toBe(200);
-    expect(await env.DB.prepare("SELECT COUNT(*) AS n FROM invites WHERE email IN ('g1@example.test','g2@example.test','g3@example.test','g5@example.test')").first()).toEqual({ n: 0 });
+    expect(await env.DB.prepare("SELECT COUNT(*) AS n FROM invites WHERE email IN ('g1@example.test','g2@example.test','g5@example.test')").first()).toEqual({ n: 0 });
+  });
+});
+
+describe('share fixes', () => {
+  it('a private page shared by its owner with a guest by email', async () => {
+    const priv = await insertPage({ title: 'Alice özel', createdBy: alice.id, privateOf: alice.id });
+    const below = await insertPage({ title: 'Altı', createdBy: alice.id, parent: priv });
+    const res = await put(alice, priv, 'ozel-misafir@example.test', 'comment');
+    expect(res.status).toBe(200);
+    const guest = await joinWith(((await res.json()) as { url: string }).url, 'Özel misafir');
+    expect(await levelOn(env.DB, guest, priv)).toBe('comment');
+    expect(await levelOn(env.DB, guest, below)).toBe('comment');
+    expect(await grantsOf(`c:${priv}`)).toEqual(expect.arrayContaining([{ principal: `u:${alice.id}`, level: 'full' }]));
+    for (const u of [owner, bob]) expect(await share(u, priv)).toEqual({ status: 404, body: NOT_FOUND });
+  });
+
+  it('a pending member invite cannot be turned into a guest invite through sharing', async () => {
+    const page = await insertPage({ title: 'Düşürme', createdBy: alice.id, teamspace: ts });
+    expect((await send('POST', '/auth/invite', owner, { email: 'pending@example.test', role: 'member' })).status).toBe(200);
+    const res = await put(alice, page, 'pending@example.test', 'view');
+    expect(res.status).toBe(409);
+    expect(await res.json()).toEqual({ error: expect.any(String) });
+    expect(await env.DB.prepare("SELECT role FROM invites WHERE email = 'pending@example.test'").all().then((r) => r.results)).toEqual([{ role: 'member' }]);
+  });
+
+  it('leftover rows on c:<page> do not come back when the page is customized', async () => {
+    const page = await insertPage({ title: 'Artık', createdBy: alice.id, teamspace: ts });
+    await env.DB.prepare("INSERT INTO acl_grants (acl_id, principal, level) VALUES (?, ?, 'full')").bind(`c:${page}`, `u:${bob.id}`).run();
+    expect((await put(alice, page, `u:${carol.id}`, 'view')).status).toBe(200);
+    expect(await levelOn(env.DB, bob, page)).toBe('none');
+    expect((await grantsOf(`c:${page}`)).map((g) => g.principal)).not.toContain(`u:${bob.id}`);
+  });
+
+  it('two concurrent self-downgrades leave the caller with full', async () => {
+    const page = await insertPage({ title: 'Yarış', createdBy: alice.id, teamspace: ts });
+    expect((await put(alice, page, `u:${carol.id}`, 'view')).status).toBe(200);
+    const results = await Promise.all([put(alice, page, `tm:${ts}`, 'view'), put(alice, page, `to:${ts}`, 'edit')]);
+    expect(results.map((r) => r.status).sort()).toEqual([200, 409]);
+    expect(await levelOn(env.DB, alice, page)).toBe('full');
+  });
+
+  it('a disabled user cannot be given access', async () => {
+    const page = await insertPage({ title: 'Kapalı hesap', createdBy: alice.id, teamspace: ts });
+    const dave = await newUser(owner, 'dave@share.test', 'member');
+    await env.DB.prepare('UPDATE users SET disabled_at = ? WHERE id = ?').bind(Date.now(), dave.id).run();
+    expect((await put(alice, page, `u:${dave.id}`, 'view')).status).toBe(400);
+    expect(await grantsOf(`c:${page}`)).toEqual([]);
   });
 });
 

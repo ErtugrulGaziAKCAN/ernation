@@ -1,7 +1,7 @@
 import { env } from 'cloudflare:test';
 import { beforeAll, describe, expect, it } from 'vitest';
 import { levelOn, principalsOf, visibleAclIds } from '../src/acl/acl';
-import { bootstrapOwner, createTeamspace, FORBIDDEN, insertPage, newUser, NOT_FOUND, send, share, type Who } from './helpers';
+import { aclOf, bootstrapOwner, createTeamspace, FORBIDDEN, grantsOf, insertPage, newUser, NOT_FOUND, send, share, type Who } from './helpers';
 
 let owner: Who;
 let member: Who;
@@ -34,10 +34,41 @@ describe('permission engine', () => {
     expect(await share(owner, top)).toEqual({ status: 404, body: NOT_FOUND });
     expect(await visibleAclIds(env.DB, owner)).not.toContain(`p:${member.id}`);
     expect(await visibleAclIds(env.DB, member)).toContain(`p:${member.id}`);
-    // Sharing a private page is refused even for its owner (only the owner may ever see it).
-    const put = await send('PUT', `/api/pages/${top}/share`, member, { principal: `u:${owner.id}`, level: 'view' });
-    expect(put.status).toBe(409);
+    // R13: the owner may share it with specific people; nobody else gets in.
+    const sibling = await insertPage({ title: 'Kardeş özel', createdBy: member.id, privateOf: member.id });
+    const put = await send('PUT', `/api/pages/${top}/share`, member, { principal: `u:${other.id}`, level: 'view' });
+    expect(put.status).toBe(200);
+    expect(await aclOf(top)).toEqual({ acl_id: `c:${top}`, perm_custom: 1 });
+    expect(await aclOf(child)).toEqual({ acl_id: `c:${top}`, perm_custom: 0 });
+    // Seeded with the owner only: the stray p: rows are not copied.
+    const seeded = await grantsOf(`c:${top}`);
+    expect(seeded).toHaveLength(2);
+    expect(seeded).toEqual(expect.arrayContaining([{ principal: `u:${member.id}`, level: 'full' }, { principal: `u:${other.id}`, level: 'view' }]));
+    for (const id of [top, child]) {
+      expect(await levelOn(env.DB, member, id)).toBe('full');
+      expect(await levelOn(env.DB, other, id)).toBe('view');
+      expect((await share(other, id)).status).toBe(200);
+      for (const u of [owner, guest]) {
+        expect(await levelOn(env.DB, u, id)).toBe('none');
+        expect(await share(u, id)).toEqual({ status: 404, body: NOT_FOUND });
+      }
+    }
+    expect(await levelOn(env.DB, other, sibling)).toBe('none');
+    expect(await share(other, sibling)).toEqual({ status: 404, body: NOT_FOUND });
+    expect(await visibleAclIds(env.DB, other)).toContain(`c:${top}`);
+    expect(await visibleAclIds(env.DB, other)).not.toContain(`p:${member.id}`);
+    expect(await visibleAclIds(env.DB, owner)).not.toContain(`c:${top}`);
+    // Only people: everyone, teamspace members/owners and the owner's own access are refused.
+    for (const principal of ['w', `tm:${member.id}`, `to:${member.id}`, `u:${member.id}`]) {
+      const res = await send('PUT', `/api/pages/${top}/share`, member, { principal, level: 'view' });
+      expect(res.status).toBe(400);
+    }
     expect(await levelOn(env.DB, owner, top)).toBe('none');
+    // Back to the private section: only the owner again.
+    expect((await send('POST', `/api/pages/${top}/share/reset`, member, {})).status).toBe(200);
+    for (const id of [top, child]) expect(await aclOf(id)).toEqual({ acl_id: `p:${member.id}`, perm_custom: 0 });
+    expect(await levelOn(env.DB, other, child)).toBe('none');
+    expect(await levelOn(env.DB, member, child)).toBe('full');
     // An unknown or malformed page id is the same 404.
     expect(await share(owner, crypto.randomUUID())).toEqual({ status: 404, body: NOT_FOUND });
     expect(await share(owner, 'not-a-page')).toEqual({ status: 404, body: NOT_FOUND });

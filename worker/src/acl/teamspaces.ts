@@ -140,6 +140,7 @@ export async function patchTeamspace(db: D1Database, me: AuthUser, id: string, b
       levels[k] = v;
     }
   }
+  if (levels.owners !== undefined && levels.owners !== 'full') fail(400, 'Teamspace sahiplerinin tam erişimi olmalı.');
   const accessChanged = access !== l.ts.access;
   let everyone = levels.everyone;
   if (everyone === undefined && accessChanged) everyone = access === 'open' ? 'view' : 'none';
@@ -196,11 +197,13 @@ export async function putMember(db: D1Database, me: AuthUser, id: string, b: Rec
   if (!target || target.disabled_at !== null) fail(400, 'Geçersiz kişi.');
   if (target.role === 'guest') fail(400, 'Misafirler teamspace’e eklenemez.');
   const r = await db.prepare(
-    `INSERT INTO teamspace_members (teamspace_id, user_id, role, position) VALUES (?1, ?2, ?3, 0)
+    `INSERT INTO teamspace_members (teamspace_id, user_id, role, position)
+     SELECT ?1, ?2, ?3, 0 WHERE EXISTS (SELECT 1 FROM teamspaces WHERE id = ?1 AND archived_at IS NULL)
      ON CONFLICT (teamspace_id, user_id) DO UPDATE SET role = excluded.role
      WHERE excluded.role = 'owner' OR teamspace_members.role <> 'owner' OR ${OTHER_OWNER}`,
   ).bind(id, userId, role).run();
-  if (r.meta.changes !== 1) fail(409, LAST_OWNER);
+  // Zero rows: the last owner would be demoted, or the teamspace was archived meanwhile.
+  if (r.meta.changes !== 1) fail(409, `${LAST_OWNER} Teamspace arşivlendiyse önce geri yükleyin.`);
   return { ok: true };
 }
 
