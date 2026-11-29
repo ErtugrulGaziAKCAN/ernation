@@ -370,6 +370,17 @@ describe('an OAuth connection', () => {
     expect(((await (await send('GET', '/api/connections', member)).json()) as { id: string }[]).some((a) => a.id === app.id)).toBe(false);
   });
 
+  it('a connection kept alive only by refreshing stays listed, so it can always be revoked', async () => {
+    const { refresh_token, client } = await connect(member, 'Yalnız yenileyen');
+    const row = (await env.DB.prepare('SELECT id FROM oauth_grants WHERE client_id = ?').bind(client.client_id).first<{ id: string }>())!;
+    // No tool call for 31 days (beyond the listing's idle window), then a refresh.
+    const old = Date.now() - 31 * 86_400_000;
+    await env.DB.prepare('UPDATE oauth_grants SET created_at = ?2, last_used_at = ?2 WHERE id = ?1').bind(row.id, old).run();
+    expect((await refresh(client, refresh_token)).status).toBe(200);
+    const apps = (await (await send('GET', '/api/connections', member)).json()) as { id: string }[];
+    expect(apps.map((a) => a.id)).toContain(row.id);
+  });
+
   it('a disabled account’s connection is refused at once', async () => {
     const leaving = await newUser(owner, 'leaving@oauth.test', 'member');
     const { access_token } = await connect(leaving);

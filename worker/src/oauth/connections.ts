@@ -15,6 +15,8 @@ const USED_AFTER_MS = 60_000;
 /** A connection idle this long has expired at the provider (refreshTokenIdleTTL) and is no longer listed. */
 export const CONNECTION_IDLE_MS = 30 * 86_400_000;
 const MAX_CLIENT_NAME = 60;
+/** Revoked connection rows are kept this long (for the change log's labels), then purged. */
+const REVOKED_KEEP_MS = 30 * 86_400_000;
 
 /** How a connection reads in the change log and get-self: "Claude — OAuth". */
 export const connectionLabel = (clientName: string) => `${clientName} — OAuth`;
@@ -48,14 +50,31 @@ export async function userFromGrant(db: D1Database, userId: string, grantId: str
   return { ...user, via: 'oauth', connection: { id: `o:${grantId}`, label: connectionLabel(client_name) } };
 }
 
-/** True while grant `grantId` of `userId` may still be refreshed (not revoked, account enabled). */
-export async function grantAlive(db: D1Database, userId: string, grantId: string): Promise<boolean> {
-  const row = await db.prepare(
-    `SELECT 1 AS ok FROM oauth_grants g JOIN users u ON u.id = g.user_id
-     WHERE g.id = ?1 AND g.user_id = ?2 AND g.revoked_at IS NULL AND u.disabled_at IS NULL`,
-  ).bind(grantId, userId).first();
-  return row !== null;
+/**
+ * True while grant `grantId` of `userId` may still be refreshed (not revoked,
+ * account enabled). A code exchange or refresh counts as use: it moves
+ * last_used_at, so a connection the provider keeps alive by refreshing stays
+ * listed in Settings › Connections (and revocable) even when it calls no
+ * tool. One D1 round trip, about once a day per connection (8-hour tokens).
+ */
+export async function grantAlive(db: D1Database, userId: string, grantId: string, now = Date.now()): Promise<boolean> {
+  const r = await db.prepare(
+    `UPDATE oauth_grants SET last_used_at = ?3
+     WHERE id = ?1 AND user_id = ?2 AND revoked_at IS NULL AND user_id IN (SELECT id FROM users WHERE disabled_at IS NULL)`,
+  ).bind(grantId, userId, now).run();
+  return r.meta.changes > 0;
 }
+
+/**
+ * The daily cron: connection rows revoked over 30 days ago, and rows idle for
+ * twice the provider's idle lifetime (long dead there). changes.via keeps
+ * `o:<id>` for their writes; a history view shows such a row as an OAuth
+ * connection without its name.
+ */
+export const purgeOldGrants = (db: D1Database, now: number) =>
+  db.prepare(
+    `DELETE FROM oauth_grants WHERE revoked_at < ?1 OR (revoked_at IS NULL AND COALESCE(last_used_at, created_at) < ?2)`,
+  ).bind(now - REVOKED_KEEP_MS, now - 2 * CONNECTION_IDLE_MS).run();
 
 /**
  * The statements recording a grant the person just allowed: the new row, and

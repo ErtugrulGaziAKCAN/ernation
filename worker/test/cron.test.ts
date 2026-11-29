@@ -50,3 +50,42 @@ it('drops registration counters of past days and keeps today’s', async () => {
   const days = (await env.DB.prepare('SELECT day FROM register_quota').all<{ day: string }>()).results.map((r) => r.day);
   expect(days).toEqual([today]);
 });
+
+it('drops OAuth connection rows revoked over 30 days ago or idle for 60; keeps the rest', async () => {
+  const now = Date.now();
+  const grant = (id: string, created: number, used: number | null, revoked: number | null) =>
+    env.DB.prepare('INSERT INTO oauth_grants (id, user_id, client_id, client_name, created_at, last_used_at, revoked_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)')
+      .bind(id, owner.id, `client-${id}`, 'Claude', created, used, revoked);
+  await env.DB.batch([
+    grant('revoked-long-ago', now - 90 * DAY, now - 80 * DAY, now - 31 * DAY),
+    grant('revoked-recently', now - 90 * DAY, now - 80 * DAY, now - 2 * DAY),
+    grant('idle-dead', now - 90 * DAY, now - 61 * DAY, null),
+    grant('live', now - 90 * DAY, now - DAY, null),
+    grant('new-unused', now - DAY, null, null),
+  ]);
+  await worker.scheduled(createScheduledController({ scheduledTime: now, cron: '17 3 * * *' }), env as never);
+  const ids = (await env.DB.prepare('SELECT id FROM oauth_grants WHERE user_id = ? ORDER BY id').bind(owner.id).all<{ id: string }>()).results.map((r) => r.id);
+  expect(ids).toEqual(['live', 'new-unused', 'revoked-recently']);
+});
+
+it('runs each purge on its own: one failing is logged, the others still run, the run fails', async () => {
+  const now = Date.now();
+  const yesterday = new Date(now - DAY).toISOString().slice(0, 10);
+  await env.DB.prepare(`INSERT INTO register_quota (day, key, n) VALUES (?, 'all', 5)`).bind(yesterday).run();
+  await env.DB.prepare(`INSERT INTO sessions (token_hash, user_id, created_at, expires_at, last_seen_at) VALUES ('gone', ?1, ?2, ?2, ?2)`).bind(owner.id, now - DAY).run();
+  // The trash purge fails (its statements cannot even be prepared); every other statement reaches D1.
+  const real = env.DB;
+  const db = new Proxy(real, {
+    get(target, key) {
+      if (key === 'prepare') return (sql: string) => {
+        if (sql.includes('trashed_at')) throw new Error('D1_ERROR: simulated trash failure');
+        return target.prepare(sql);
+      };
+      const v = Reflect.get(target, key);
+      return typeof v === 'function' ? v.bind(target) : v;
+    },
+  });
+  await expect(worker.scheduled(createScheduledController({ scheduledTime: now, cron: '17 3 * * *' }), { ...env, DB: db } as never)).rejects.toThrow(/trash/);
+  expect((await real.prepare('SELECT COUNT(*) AS n FROM register_quota WHERE day = ?').bind(yesterday).first('n'))).toBe(0);
+  expect((await real.prepare(`SELECT COUNT(*) AS n FROM sessions WHERE token_hash = 'gone'`).first('n'))).toBe(0);
+});

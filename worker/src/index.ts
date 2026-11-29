@@ -13,7 +13,7 @@ import { invites } from './users/invites';
 import { users } from './users/routes';
 import { workspace } from './workspace';
 import { authorize, unexpectedPage } from './oauth/authorize';
-import { connections } from './oauth/connections';
+import { connections, purgeOldGrants } from './oauth/connections';
 import { providerFor } from './oauth/provider';
 import { purgeRegisterQuota, registerAllowed, registerRefused } from './oauth/register-cap';
 
@@ -97,11 +97,21 @@ export default {
   fetch: handleFetch,
   /**
    * Daily cron (wrangler.jsonc triggers): empties trash older than 30 days, drops expired sessions,
-   * stale login backoff rows and past days' registration counters.
+   * stale login backoff rows, past days' registration counters (register_quota) and OAuth
+   * connection rows revoked or expired long ago. Each purge runs on its own: one failing is
+   * logged and the others still run; the run then fails so the dashboard shows it.
    */
   async scheduled(controller, env) {
-    await purgeTrash(env.DB, controller.scheduledTime);
-    await purgeAuthLeftovers(env.DB, controller.scheduledTime);
-    await purgeRegisterQuota(env.DB, controller.scheduledTime);
+    const now = controller.scheduledTime;
+    const purges = [
+      ['trash', () => purgeTrash(env.DB, now)],
+      ['auth leftovers', () => purgeAuthLeftovers(env.DB, now)],
+      ['register counters', () => purgeRegisterQuota(env.DB, now)],
+      ['oauth grants', () => purgeOldGrants(env.DB, now)],
+    ] as const;
+    const results = await Promise.allSettled(purges.map(([, run]) => run()));
+    const failed = results.flatMap((r, i) => (r.status === 'rejected' ? [[purges[i]![0], r.reason] as const] : []));
+    for (const [name, reason] of failed) console.error(`cron purge "${name}" failed`, reason);
+    if (failed.length) throw new AggregateError(failed.map(([, reason]) => reason), `cron: ${failed.map(([name]) => name).join(', ')} failed`);
   },
 } satisfies ExportedHandler<Env>;
