@@ -598,4 +598,11 @@ export const en: Messages = {
     red: 'Red',
     teal: 'Teal',
   },
+  desktopUpdate: {
+    ready: (version: string) => `New version ready (v${version})`,
+    restart: 'Restart and update',
+    installing: 'Updating…',
+    later: 'Later',
+    failed: (version: string) => `v${version} could not be installed; it will be tried again at the next check.`,
+  },
 };

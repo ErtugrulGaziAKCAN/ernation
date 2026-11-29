@@ -475,6 +475,14 @@ export const tr = {
     red: 'Kırmızı',
     teal: 'Camgöbeği',
   },
+  /** The update bar of the desktop app (desktop/src/updates.js downloads the new version). */
+  desktopUpdate: {
+    ready: (version: string) => `Yeni sürüm hazır (v${version})`,
+    restart: 'Yeniden başlat ve güncelle',
+    installing: 'Güncelleniyor…',
+    later: 'Sonra',
+    failed: (version: string) => `v${version} kurulamadı; bir sonraki denetimde yeniden denenecek.`,
+  },
 };
 
 export type Messages = typeof tr;

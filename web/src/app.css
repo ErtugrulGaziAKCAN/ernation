@@ -162,6 +162,50 @@ body.resizing {
   flex: none;
 }
 
+/* Desktop app on macOS (desktop/src/preload.js sets data-desktop): the window has
+   no title bar, so the tab strip makes room for the window buttons and moves the
+   window; tabs and buttons stay clickable. Screens without a tab strip (sign-in)
+   get a thin drag area along the top. */
+:root[data-desktop='darwin'] .tab-strip {
+  padding-left: 80px;
+  -webkit-app-region: drag;
+}
+:root[data-desktop='darwin'] .tab-strip .tab,
+:root[data-desktop='darwin'] .tab-strip button {
+  -webkit-app-region: no-drag;
+}
+:root[data-desktop='darwin'] body:not(:has(.tab-strip))::before {
+  content: '';
+  position: fixed;
+  inset: 0 0 auto;
+  height: 28px;
+  z-index: 1;
+  -webkit-app-region: drag;
+}
+
+/* Desktop app: a new shell version is downloaded and ready (DesktopUpdateBar). */
+.desktop-update {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 12px;
+  background: var(--blue-bg);
+  color: var(--text);
+  box-shadow: inset 0 -1px 0 var(--divider);
+  font-size: 14px;
+  line-height: 20px;
+  flex: none;
+}
+.desktop-update-text {
+  flex: 1;
+  min-width: 0;
+}
+.desktop-update .primary-button,
+.desktop-update .secondary-button {
+  height: 28px;
+  padding: 0 10px;
+}
+
 /* ---------- Sidebar ---------- */
 
 .sidebar {
