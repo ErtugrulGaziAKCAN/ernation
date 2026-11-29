@@ -157,7 +157,7 @@
   color: var(--text-tertiary);
 }
 .share-link-button {
-  color: var(--accent);
+  color: var(--link);
   font-size: var(--ui-small);
   font-weight: 500;
 }
@@ -228,7 +228,7 @@
 }
 .share-error {
   padding: 12px;
-  color: var(--danger);
+  color: var(--danger-text);
 }
 
 /* Level picker */

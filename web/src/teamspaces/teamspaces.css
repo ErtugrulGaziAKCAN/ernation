@@ -79,7 +79,7 @@
   gap: 6px;
 }
 .secondary-button.danger {
-  color: var(--danger);
+  color: var(--danger-text);
 }
 
 /* Tabs */

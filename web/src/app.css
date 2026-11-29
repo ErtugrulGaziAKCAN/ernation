@@ -387,7 +387,7 @@ body.resizing {
   justify-content: center;
   border-radius: 4px;
   background: var(--gray-bg3);
-  color: var(--text-secondary);
+  color: var(--gray-ink);
   font-weight: 600;
   line-height: 1;
 }
@@ -731,7 +731,7 @@ body.resizing {
   opacity: 0.4;
 }
 .menu-item.danger:hover:not(:disabled) {
-  color: var(--danger);
+  color: var(--danger-text);
 }
 .menu-icon {
   display: flex;
@@ -1052,7 +1052,7 @@ body.resizing {
 }
 .form-error {
   margin: 0;
-  color: var(--danger);
+  color: var(--danger-text);
   font-size: 14px;
   line-height: 20px;
 }

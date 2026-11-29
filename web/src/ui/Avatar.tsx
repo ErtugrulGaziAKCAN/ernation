@@ -16,7 +16,7 @@ export function Avatar({ id, name, small, large, emoji }: { id: string; name: st
   return (
     <span
       className={`avatar${small ? ' small' : ''}${large ? ' large' : ''}`}
-      style={{ background: `var(--${color}-bg3)`, color: `var(--${color}-text)` }}
+      style={{ background: `var(--${color}-bg3)`, color: `var(--${color}-ink)` }}
       aria-hidden
     >
       {initials(name)}

@@ -293,6 +293,10 @@ test('on a teamspace page the menu shows the groups and "everyone"; a child inhe
   if (SHOTS) {
     await expect(owner.locator('.toast')).toHaveCount(0, { timeout: 10_000 });
     await owner.screenshot({ path: join(SHOTS, 'share-menu.png') });
+    // Task 16: the same menu in the dark theme (the account follows the system).
+    await owner.emulateMedia({ colorScheme: 'dark' });
+    await owner.screenshot({ path: join(SHOTS, 'share-menu-dark.png') });
+    await owner.emulateMedia({ colorScheme: 'light' });
   }
 
   await menu.getByRole('button', { name: 'Devralmaya dön' }).click();

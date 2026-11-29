@@ -343,6 +343,7 @@ test('layout matches the parity values at 1280x800 and 1920x1080; light, dark an
   expect((await bg())[0]).toBe('rgb(255, 255, 255)');
   await owner.emulateMedia({ colorScheme: 'dark' });
   await expect.poll(async () => (await bg())[0]).toBe('rgb(25, 25, 25)');
+  if (SHOTS) await owner.screenshot({ path: join(SHOTS, 'system-dark.png') });
   await owner.emulateMedia({ colorScheme: 'light' });
 
   expect(errors).toEqual([]);
