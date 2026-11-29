@@ -1,4 +1,4 @@
-import { atLeast, effectiveLevel, type Level } from '@ernation/shared';
+import { atLeast, effectiveLevel, LEVELS, type Level } from '@ernation/shared';
 import type { Context } from 'hono';
 import type { AppEnv } from '../env';
 import { fail, type Role } from '../auth/http';
@@ -227,27 +227,85 @@ export async function levelOn(db: D1Database, user: Caller, pageId: string): Pro
   return (await pageAccess(db, user, pageId)).access?.level ?? 'none';
 }
 
+/** SQL rank (0 none .. 5 full, the order of LEVELS) of the level in column `col`. */
+export const rankSql = (col: string) =>
+  `(CASE ${col} WHEN 'view' THEN 1 WHEN 'comment' THEN 2 WHEN 'edit_content' THEN 3 WHEN 'edit' THEN 4 WHEN 'full' THEN 5 ELSE 0 END)`;
+
+/** SQL level name of rank expression `expr`. */
+export const levelOfRankSql = (expr: string) =>
+  `(CASE ${expr} WHEN 5 THEN 'full' WHEN 4 THEN 'edit' WHEN 3 THEN 'edit_content' WHEN 2 THEN 'comment' WHEN 1 THEN 'view' ELSE 'none' END)`;
+
+/** The rank of a level, as `rankSql` gives it. */
+export const rankOf = (l: Level) => LEVELS.indexOf(l);
+
 /**
- * Every ACL id whose pages the caller can see: their own private section, plus
- * each ACL with a matching grant above `none` whose teamspace is live (for a
- * `c:` ACL, the space of the page that owns it; a private page's `c:` ACL needs
- * a `u:` grant to the caller, or the caller as its owner). One D1 call.
+ * The ACLs whose pages user `uid` (SQL expression) can see, each with the
+ * caller's rank on it: `SELECT acl_id, r`. Their own private section and the
+ * c: ACLs of their own private pages are `full`; any other ACL needs a grant
+ * above `none` that matches one of their principals and a live teamspace
+ * (t:, and c: of a teamspace page); a c: ACL of someone else's private page
+ * counts only its u: grant to the caller (R13). The same rule as `pageAccess`.
+ */
+export function myAclsSql(uid: string): string {
+  return `SELECT acl_id, MAX(r) AS r FROM (
+    SELECT 'p:' || ${uid} AS acl_id, 5 AS r
+    UNION ALL
+    SELECT op.acl_id, 5 FROM pages op
+    WHERE op.space_kind = 'private' AND op.space_id = ${uid} AND op.perm_custom = 1 AND op.acl_id = 'c:' || op.id
+    UNION ALL
+    SELECT g.acl_id, ${rankSql('g.level')} FROM acl_grants g
+    WHERE g.level <> 'none' AND CASE substr(g.acl_id, 1, 2)
+      WHEN 't:' THEN ${principalMatchSql('g.principal', uid)}
+        AND EXISTS (SELECT 1 FROM teamspaces t WHERE t.id = substr(g.acl_id, 3) AND t.archived_at IS NULL)
+      WHEN 'c:' THEN EXISTS (
+        SELECT 1 FROM pages cp LEFT JOIN teamspaces ct ON cp.space_kind = 'teamspace' AND ct.id = cp.space_id
+        WHERE cp.id = substr(g.acl_id, 3)
+          AND ((cp.space_kind = 'teamspace' AND ct.id IS NOT NULL AND ct.archived_at IS NULL AND ${principalMatchSql('g.principal', uid)})
+            OR (cp.space_kind = 'private' AND g.principal = 'u:' || ${uid})))
+      ELSE 0 END
+  ) GROUP BY acl_id`;
+}
+
+/** The principals of user `uid` as `SELECT k`: u:<id>, and for non-guests w, tm:/to: of their teamspaces. */
+export function myPrincipalsSql(uid: string): string {
+  const notGuest = `(SELECT role FROM users WHERE id = ${uid}) <> 'guest'`;
+  return `SELECT 'u:' || ${uid} AS k
+    UNION ALL SELECT 'w' WHERE ${notGuest}
+    UNION ALL SELECT 'tm:' || teamspace_id FROM teamspace_members WHERE user_id = ${uid} AND ${notGuest}
+    UNION ALL SELECT 'to:' || teamspace_id FROM teamspace_members WHERE user_id = ${uid} AND role = 'owner' AND ${notGuest}`;
+}
+
+/**
+ * The rank of user `uid` on the page row aliased `p` (trashed or not): the
+ * per-row form of `myAclsSql` and of `pageAccess`, for write guards and lists
+ * of a few pages. A disabled user has rank 0.
+ */
+export function rankOnPageSql(p: string, uid: string): string {
+  const max = (where: string) => `COALESCE((SELECT MAX(${rankSql('rg.level')}) FROM acl_grants rg WHERE rg.acl_id = ${p}.acl_id AND ${where}), 0)`;
+  return `(CASE
+    WHEN NOT EXISTS (SELECT 1 FROM users ru WHERE ru.id = ${uid} AND ru.disabled_at IS NULL) THEN 0
+    WHEN ${p}.space_kind = 'private' THEN CASE
+      WHEN ${p}.space_id = ${uid} THEN 5
+      WHEN substr(${p}.acl_id, 1, 2) = 'c:' THEN ${max(`rg.principal = 'u:' || ${uid}`)}
+      ELSE 0 END
+    WHEN EXISTS (SELECT 1 FROM teamspaces rt WHERE rt.id = ${p}.space_id AND rt.archived_at IS NULL)
+      THEN ${max(principalMatchSql('rg.principal', uid))}
+    ELSE 0 END)`;
+}
+
+/** The rank of user `uid` on teamspace `ts`'s own ACL t:<ts> while it is live (0 otherwise). */
+export function teamspaceRankSql(ts: string, uid: string): string {
+  return `(CASE WHEN EXISTS (SELECT 1 FROM teamspaces rt WHERE rt.id = ${ts} AND rt.archived_at IS NULL)
+      AND EXISTS (SELECT 1 FROM users ru WHERE ru.id = ${uid} AND ru.disabled_at IS NULL)
+    THEN COALESCE((SELECT MAX(${rankSql('rg.level')}) FROM acl_grants rg WHERE rg.acl_id = 't:' || ${ts} AND ${principalMatchSql('rg.principal', uid)}), 0)
+    ELSE 0 END)`;
+}
+
+/**
+ * Every ACL id whose pages the caller can see (`myAclsSql`). One D1 call.
  */
 export async function visibleAclIds(db: D1Database, user: Caller): Promise<string[]> {
-  const r = await db.prepare(
-    `SELECT 'p:' || ?1 AS acl_id
-     UNION
-     SELECT g.acl_id FROM acl_grants g
-     WHERE g.level <> 'none' AND ${principalMatchSql('g.principal', '?1')}
-       AND CASE substr(g.acl_id, 1, 2)
-         WHEN 't:' THEN EXISTS (SELECT 1 FROM teamspaces t WHERE t.id = substr(g.acl_id, 3) AND t.archived_at IS NULL)
-         WHEN 'c:' THEN EXISTS (
-           SELECT 1 FROM pages p LEFT JOIN teamspaces t ON p.space_kind = 'teamspace' AND t.id = p.space_id
-           WHERE p.id = substr(g.acl_id, 3)
-             AND ((p.space_kind = 'teamspace' AND t.id IS NOT NULL AND t.archived_at IS NULL)
-               OR (p.space_kind = 'private' AND (p.space_id = ?1 OR g.principal = 'u:' || ?1))))
-         ELSE 0 END`,
-  ).bind(user.id).all<{ acl_id: string }>();
+  const r = await db.prepare(`SELECT acl_id FROM (${myAclsSql('?1')})`).bind(user.id).all<{ acl_id: string }>();
   return r.results.map((x) => x.acl_id);
 }
 

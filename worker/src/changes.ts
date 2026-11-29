@@ -1,0 +1,93 @@
+import { myAclsSql, myPrincipalsSql } from './acl/acl';
+
+// The ordered change log (spec §4 `changes`, §9; the pattern of Atlas
+// server/sync.js). Every write appends its rows in the batch that makes the
+// write, numbered inside that batch from the high-water mark meta.seq, and the
+// same batch moves meta.seq up. D1 runs a batch as one transaction, so numbers
+// have no gaps and no two writers get the same one.
+//
+// Kinds: create, update, move, trash, restore, gone (the page left this ACL),
+// favorite, acl (access changed: refetch the tree). acl_id says who may read a
+// row: an ACL id (t:, p:, c:) is read by everyone who can see that ACL's pages;
+// a principal (u:, w, tm:, to:) by everyone who holds it, so a person who just
+// lost access to a page still learns to refetch. A reader never gets the id of
+// a page they cannot see now: such a row comes back with page_id "" (see
+// changesBody), so rows written for people who could see a page at the time
+// stay harmless for whoever gains that ACL later.
+
+/** The number the next row gets is this + 1: meta.seq, or the log's top if that is higher. */
+export const SEQ_BASE = `(SELECT MAX(CAST(value AS INTEGER), COALESCE((SELECT MAX(seq) FROM changes), 0)) FROM meta WHERE key = 'seq')`;
+
+/**
+ * SQL appending one change row per row of `select`, which yields the columns
+ * page_id, kind, acl_id, actor_id, at (its WHERE clause is the write's guard).
+ */
+export function insertChangesSql(select: string): string {
+  return `INSERT INTO changes (seq, page_id, kind, acl_id, actor_id, at)
+    SELECT ${SEQ_BASE} + ROW_NUMBER() OVER (), page_id, kind, acl_id, actor_id, at FROM (${select})`;
+}
+
+export type ChangeRow = [pageId: string, kind: string, aclId: string];
+
+/**
+ * A statement appending `rows` while `guard` (SQL over `guardBinds` as ?1..?n)
+ * holds. Rows are bound after the guard's parameters.
+ */
+export function changeRows(
+  db: D1Database,
+  actor: string,
+  at: number,
+  rows: ChangeRow[],
+  guard = '1',
+  guardBinds: unknown[] = [],
+): D1PreparedStatement {
+  let n = guardBinds.length;
+  const binds: unknown[] = [...guardBinds];
+  const actorP = `?${++n}`;
+  const atP = `?${++n}`;
+  binds.push(actor, at);
+  const values = rows.map((r) => {
+    binds.push(...r);
+    const p = `(?${n + 1}, ?${n + 2}, ?${n + 3})`;
+    n += 3;
+    return p;
+  });
+  const select = `SELECT v.column1 AS page_id, v.column2 AS kind, v.column3 AS acl_id, ${actorP} AS actor_id, ${atP} AS at
+    FROM (VALUES ${values.join(', ')}) v WHERE ${guard}`;
+  return db.prepare(insertChangesSql(select)).bind(...binds);
+}
+
+/** Moves meta.seq to the top of the log; the last statement of every batch that appends rows. */
+export const bumpSeq = (db: D1Database) =>
+  db.prepare(`UPDATE meta SET value = CAST(${SEQ_BASE} AS TEXT) WHERE key = 'seq'`);
+
+export const CHANGES_PAGE = 1000;
+
+/**
+ * GET /api/changes?since=N as JSON text built by D1 (no re-encoding here):
+ * {epoch, seq, more, changes:[{seq, page_id, kind}]}, at most CHANGES_PAGE
+ * rows after `since`, only rows under an ACL the caller sees or a principal
+ * they hold. `seq` is the last row's when there are more, else the latest
+ * overall, so a client that sees few rows still advances. One D1 call.
+ */
+export async function changesBody(db: D1Database, userId: string, since: number): Promise<string> {
+  const row = await db.prepare(
+    `WITH my_acl AS MATERIALIZED (${myAclsSql('?1')}),
+       mine(k) AS MATERIALIZED (SELECT acl_id FROM my_acl UNION SELECT k FROM (${myPrincipalsSql('?1')})),
+       picked AS MATERIALIZED (
+         SELECT c.seq, c.kind,
+                CASE WHEN p.acl_id IN (SELECT acl_id FROM my_acl) THEN c.page_id ELSE '' END AS page_id
+         FROM changes c LEFT JOIN pages p ON p.id = c.page_id
+         WHERE c.seq > ?2 AND c.acl_id IN (SELECT k FROM mine)
+         ORDER BY c.seq LIMIT ?3)
+     SELECT (SELECT value FROM meta WHERE key = 'epoch') AS epoch,
+            (SELECT CAST(value AS INTEGER) FROM meta WHERE key = 'seq') AS top,
+            (SELECT COUNT(*) FROM picked) AS n,
+            (SELECT MAX(seq) FROM picked) AS last,
+            (SELECT json_group_array(json_object('seq', seq, 'page_id', page_id, 'kind', kind) ORDER BY seq) FROM picked) AS rows`,
+  ).bind(userId, since, CHANGES_PAGE).first<{ epoch: string; top: number; n: number; last: number | null; rows: string }>();
+  const r = row!;
+  const more = r.n === CHANGES_PAGE;
+  const seq = more ? r.last! : Math.max(r.top, since);
+  return `{"epoch":${JSON.stringify(r.epoch)},"seq":${seq},"more":${more},"changes":${r.rows}}`;
+}

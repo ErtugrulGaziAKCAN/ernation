@@ -2,13 +2,18 @@ import { effectiveLevel, isLevel, type Level } from '@ernation/shared';
 import { fail, normalizeEmail } from '../auth/http';
 import { createInvite, inviteUrl, PAGE_LEVELS } from '../auth/invites';
 import type { AuthUser } from '../auth/session';
-import { checkLevel, customizeSql, hasFullSql, OWN_ACL, pageAccess, UUID, type Grant, type PageAccess, type PageInfo } from './acl';
+import { bumpSeq, changeRows, insertChangesSql, type ChangeRow } from '../changes';
+import { checkLevel, customizeSql, hasFullSql, OWN_ACL, PAGE_NOT_FOUND, pageAccess, UUID, type Grant, type PageAccess, type PageInfo } from './acl';
 
 // Sharing (spec §7 "Devralma"): the first change on an inheriting page copies
 // the grants it inherits to c:<page>, marks it perm_custom and moves it and its
 // inheriting descendants to c:<page>, all in the batch that makes the change
 // (customizeSql in acl.ts). A private page may be shared by its owner with
-// people only (R13); its owner always keeps `full`.
+// people only (R13); its owner always keeps `full`. A trashed page cannot be
+// shared or looked at here (404). Every change appends `acl` rows to the change
+// log (changes.ts) in its batch: under the ACL the page had, under c:<page>, and
+// under the principal whose grant changed, so whoever gains or loses access
+// learns to refetch the tree.
 
 const SHARE_CONFLICT = 'Sayfanın izinleri aynı anda değişti; yeniden deneyin.';
 const INVALID_PRINCIPAL = 'Geçersiz kişi.';
@@ -25,7 +30,7 @@ function inheritedFrom(page: PageInfo): Inherited {
 
 /** GET …/share: everyone who can see the page sees how it inherits; only `full` sees others' grants. One D1 round trip. */
 export async function shareState(db: D1Database, me: AuthUser, pageId: string) {
-  const access = checkLevel((await pageAccess(db, me, pageId)).access, 'view');
+  const access = liveLevel((await pageAccess(db, me, pageId)).access, 'view');
   const { page, grants, principals, level } = access;
   // Below full, only the grants that give the caller access (their own way in).
   const mine = (g: Grant) => g.level !== 'none' && principals.includes(g.principal);
@@ -34,8 +39,14 @@ export async function shareState(db: D1Database, me: AuthUser, pageId: string) {
   return { custom: page.perm_custom === 1, inherited_from: inheritedFrom(page), grants: shown };
 }
 
-/** The page shared by a caller with `full`: 404 / 403 by level. */
-const requireShareable = (access: PageAccess | null): PageAccess => checkLevel(access, 'full');
+/** `checkLevel`, and 404 for a page in the trash. */
+function liveLevel(access: PageAccess | null, need: 'view' | 'full'): PageAccess {
+  if (access && access.level !== 'none' && access.page.trashed_at !== null) fail(404, PAGE_NOT_FOUND);
+  return checkLevel(access, need);
+}
+
+/** The page shared by a caller with `full`: 404 when invisible or trashed, 403 below `full`. */
+const requireShareable = (access: PageAccess | null): PageAccess => liveLevel(access, 'full');
 
 /** /auth/invite with a page: the inviter needs `full` on it (404 / 403 as in sharing). */
 export async function requireInviteablePage(db: D1Database, me: AuthUser, pageId: string) {
@@ -62,8 +73,8 @@ async function applyChange(db: D1Database, me: AuthUser, access: PageAccess, cha
     // Only while the page still has the ACL this request read.
     for (const sql of customizeSql(`(SELECT acl_id FROM pages WHERE id = ?1) = ?2`)) stmts.push(db.prepare(sql).bind(page.id, page.acl_id));
   }
-  // ?1 page, ?2 principal, ?3 new level (NULL: removed), ?4 caller.
-  const keepsFull = hasFullSql('?1', '?4', { change: { principal: '?2', level: '?3' }, allowTrashed: true });
+  // ?1 page, ?2 principal, ?3 new level (NULL: removed), ?4 caller. A page trashed meanwhile is refused.
+  const keepsFull = hasFullSql('?1', '?4', { change: { principal: '?2', level: '?3' } });
   stmts.push(
     change.level
       ? db.prepare(
@@ -73,8 +84,21 @@ async function applyChange(db: D1Database, me: AuthUser, access: PageAccess, cha
       : db.prepare(`DELETE FROM acl_grants WHERE acl_id = 'c:' || ?1 AND principal = ?2 AND ${OWN_ACL} AND ${keepsFull}`)
           .bind(page.id, change.principal, null, me.id),
   );
+  const grantAt = stmts.length - 1;
+  // Change rows, written only when the grant now is what this request set.
+  const rows: ChangeRow[] = [[page.id, 'acl', `c:${page.id}`]];
+  if (!page.perm_custom) rows.push([page.id, 'acl', page.acl_id]);
+  const before = grants.find((g) => g.principal === change.principal)?.level ?? 'none';
+  if (before !== 'none' || (change.level ?? 'none') !== 'none') rows.push([page.id, 'acl', change.principal]);
+  const applied = change.level
+    ? `EXISTS (SELECT 1 FROM acl_grants WHERE acl_id = 'c:' || ?1 AND principal = ?2 AND level = ?3)`
+    : `NOT EXISTS (SELECT 1 FROM acl_grants WHERE acl_id = 'c:' || ?1 AND principal = ?2) AND ${OWN_ACL}`;
+  stmts.push(
+    changeRows(db, me.id, Date.now(), rows, applied, change.level ? [page.id, change.principal, change.level] : [page.id, change.principal]),
+    bumpSeq(db),
+  );
   const results = await db.batch(stmts);
-  if (results.at(-1)?.meta.changes !== 1) fail(409, SHARE_CONFLICT);
+  if (results[grantAt]?.meta.changes !== 1) fail(409, SHARE_CONFLICT);
 }
 
 /**
@@ -167,7 +191,14 @@ export async function resetShare(db: D1Database, me: AuthUser, pageId: string) {
     ).bind(page.id, own, target, parent),
     db.prepare(`UPDATE pages SET perm_custom = 0 WHERE id = ?1 AND perm_custom = 1 AND acl_id = ?3 AND ${parentSame}`)
       .bind(page.id, own, target, parent),
+    // Before its grants go: an `acl` row under c:<page>, the ACL it now inherits and every principal that had access.
+    db.prepare(insertChangesSql(
+      `SELECT ?1 AS page_id, 'acl' AS kind, k AS acl_id, ?4 AS actor_id, ?5 AS at
+       FROM (SELECT principal AS k FROM acl_grants WHERE acl_id = ?2 AND level <> 'none' UNION SELECT ?2 UNION SELECT ?3)
+       WHERE (SELECT perm_custom FROM pages WHERE id = ?1) = 0 AND (SELECT acl_id FROM pages WHERE id = ?1) = ?3`,
+    )).bind(page.id, own, target, me.id, Date.now()),
     db.prepare(`DELETE FROM acl_grants WHERE acl_id = ?1 AND NOT EXISTS (SELECT 1 FROM pages WHERE acl_id = ?1)`).bind(own),
+    bumpSeq(db),
   ]);
   if (results[1]?.meta.changes !== 1) fail(409, SHARE_CONFLICT);
   return { ok: true };

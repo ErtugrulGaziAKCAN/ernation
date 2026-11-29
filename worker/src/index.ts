@@ -4,7 +4,9 @@ import pkg from '../package.json';
 import { shares, teamspaces } from './acl/routes';
 import { auth } from './auth/routes';
 import { tokens } from './auth/tokens';
-import type { AppEnv } from './env';
+import type { AppEnv, Env } from './env';
+import { pages, tree } from './pages/routes';
+import { purgeTrash } from './pages/write';
 
 const app = new Hono<AppEnv>();
 
@@ -21,5 +23,13 @@ app.route('/auth', auth);
 app.route('/api/tokens', tokens);
 app.route('/api/teamspaces', teamspaces);
 app.route('/api/pages', shares);
+app.route('/api/pages', pages);
+app.route('/api', tree);
 
-export default app;
+export default {
+  fetch: app.fetch,
+  /** Daily cron (wrangler.jsonc triggers): empties trash older than 30 days. */
+  async scheduled(controller, env) {
+    await purgeTrash(env.DB, controller.scheduledTime);
+  },
+} satisfies ExportedHandler<Env>;

@@ -258,6 +258,18 @@ describe('share fixes', () => {
     expect((await put(alice, page, `u:${dave.id}`, 'view')).status).toBe(400);
     expect(await grantsOf(`c:${page}`)).toEqual([]);
   });
+
+  it('a trashed page cannot be shared (404), nor can a guest be invited to it', async () => {
+    const page = await insertPage({ title: 'Çöpteki', createdBy: alice.id, teamspace: ts });
+    await env.DB.prepare('UPDATE pages SET trashed_at = ? WHERE id = ?').bind(Date.now(), page).run();
+    expect((await put(alice, page, `u:${bob.id}`, 'view')).status).toBe(404);
+    expect(await share(alice, page)).toEqual({ status: 404, body: NOT_FOUND });
+    expect((await del(alice, page, `tm:${ts}`)).status).toBe(404);
+    expect((await reset(alice, page)).status).toBe(404);
+    expect((await put(alice, page, 'new-guest@share.test', 'view')).status).toBe(404);
+    expect(await grantsOf(`c:${page}`)).toEqual([]);
+    expect(await aclOf(page)).toEqual({ acl_id: `t:${ts}`, perm_custom: 0 });
+  });
 });
 
 describe('share requests', () => {

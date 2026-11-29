@@ -1,6 +1,7 @@
 import { isLevel, type Level } from '@ernation/shared';
 import { cleanLabel, cleanText, fail } from '../auth/http';
 import type { AuthUser } from '../auth/session';
+import { bumpSeq, changeRows, type ChangeRow } from '../changes';
 import { NO_PERMISSION, UUID } from './acl';
 
 // Teamspaces (spec §7): open (every member sees and joins), closed (listed,
@@ -9,6 +10,9 @@ import { NO_PERMISSION, UUID } from './acl';
 // Guests never see, join or create teamspaces. The workspace owner manages
 // open and closed teamspaces but, like everyone else, sees a private one only
 // as a member.
+// Every change appends `acl` rows (page_id "") to the change log in its batch,
+// under t:<teamspace> and under the principals it affects (the member added or
+// removed, tm:/to:/w whose level changed), so their sidebars refetch the tree.
 
 type Access = 'open' | 'closed' | 'private';
 const ACCESS: readonly Access[] = ['open', 'closed', 'private'];
@@ -45,6 +49,9 @@ const grantStmt = (db: D1Database, id: string, principal: string, level: Level) 
      ON CONFLICT (acl_id, principal) DO UPDATE SET level = excluded.level`,
   ).bind(`t:${id}`, principal, level);
 
+/** The `acl` change rows of teamspace `id` under `aclIds`. */
+const tsRows = (id: string, ...aclIds: string[]): ChangeRow[] => [`t:${id}`, ...aclIds].map((a) => ['', 'acl', a]);
+
 /** Teamspaces the caller can see: open and closed ones for non-guests, private ones only to their members. */
 export async function listTeamspaces(db: D1Database, me: AuthUser): Promise<TeamspaceRow[]> {
   if (me.role === 'guest') return [];
@@ -63,7 +70,7 @@ export async function createTeamspace(db: D1Database, me: AuthUser, b: Record<st
   const access = ACCESS.includes(b.access as Access) ? (b.access as Access) : fail(400, 'Geçersiz erişim türü.');
   const id = crypto.randomUUID();
   const now = Date.now();
-  const [, , , , , row] = await db.batch<Record<string, unknown>>([
+  const [, , , , , , , row] = await db.batch<Record<string, unknown>>([
     // The first teamspace is the default one; every new member joins it.
     db.prepare(
       `INSERT INTO teamspaces (id, name, icon, access, is_default, created_by, created_at)
@@ -73,6 +80,8 @@ export async function createTeamspace(db: D1Database, me: AuthUser, b: Record<st
     grantStmt(db, id, `to:${id}`, 'full'),
     grantStmt(db, id, `tm:${id}`, 'full'),
     grantStmt(db, id, 'w', access === 'open' ? 'view' : 'none'),
+    changeRows(db, me.id, now, tsRows(id, `u:${me.id}`)),
+    bumpSeq(db),
     db.prepare(`SELECT ${COLUMNS} FROM teamspaces t LEFT JOIN teamspace_members m ON m.teamspace_id = t.id AND m.user_id = ?2 WHERE t.id = ?1`)
       .bind(id, me.id),
   ]);
@@ -163,7 +172,13 @@ export async function patchTeamspace(db: D1Database, me: AuthUser, id: string, b
       ).bind(id),
     );
   }
-  if (stmts.length) await db.batch(stmts);
+  if (stmts.length) {
+    const principals: string[] = [];
+    if (levels.owners) principals.push(`to:${id}`);
+    if (levels.members) principals.push(`tm:${id}`);
+    if (everyone !== undefined || accessChanged) principals.push('w');
+    await db.batch([...stmts, changeRows(db, me.id, Date.now(), tsRows(id, ...principals)), bumpSeq(db)]);
+  }
   return { ok: true };
 }
 
@@ -173,14 +188,20 @@ export async function joinTeamspace(db: D1Database, me: AuthUser, id: string) {
   if (ts.archived_at !== null) fail(409, ARCHIVED);
   if (ts.role !== null) return { ok: true };
   if (ts.access !== 'open') fail(403, NO_PERMISSION);
-  await db.prepare(
-    `INSERT OR IGNORE INTO teamspace_members (teamspace_id, user_id, role, position)
-     SELECT ?1, ?2, 'member', 0 FROM teamspaces WHERE id = ?1 AND access = 'open' AND archived_at IS NULL`,
-  ).bind(id, me.id).run();
+  await db.batch([
+    db.prepare(
+      `INSERT OR IGNORE INTO teamspace_members (teamspace_id, user_id, role, position)
+       SELECT ?1, ?2, 'member', 0 FROM teamspaces WHERE id = ?1 AND access = 'open' AND archived_at IS NULL`,
+    ).bind(id, me.id),
+    changeRows(db, me.id, Date.now(), tsRows(id, `u:${me.id}`), MEMBER, [id, me.id]),
+    bumpSeq(db),
+  ]);
   return { ok: true };
 }
 
 const LAST_OWNER = 'Teamspace’in en az bir sahibi olmalı.';
+/** ?2 is a member of teamspace ?1. */
+const MEMBER = `EXISTS (SELECT 1 FROM teamspace_members WHERE teamspace_id = ?1 AND user_id = ?2)`;
 /** Other owners than ?2 exist in teamspace ?1. */
 const OTHER_OWNER = `EXISTS (SELECT 1 FROM teamspace_members WHERE teamspace_id = ?1 AND role = 'owner' AND user_id <> ?2)`;
 
@@ -196,14 +217,19 @@ export async function putMember(db: D1Database, me: AuthUser, id: string, b: Rec
   const target = l.extra[0]?.results[0] as { role: string; disabled_at: number | null } | undefined;
   if (!target || target.disabled_at !== null) fail(400, 'Geçersiz kişi.');
   if (target.role === 'guest') fail(400, 'Misafirler teamspace’e eklenemez.');
-  const r = await db.prepare(
-    `INSERT INTO teamspace_members (teamspace_id, user_id, role, position)
-     SELECT ?1, ?2, ?3, 0 WHERE EXISTS (SELECT 1 FROM teamspaces WHERE id = ?1 AND archived_at IS NULL)
-     ON CONFLICT (teamspace_id, user_id) DO UPDATE SET role = excluded.role
-     WHERE excluded.role = 'owner' OR teamspace_members.role <> 'owner' OR ${OTHER_OWNER}`,
-  ).bind(id, userId, role).run();
+  const [r] = await db.batch([
+    db.prepare(
+      `INSERT INTO teamspace_members (teamspace_id, user_id, role, position)
+       SELECT ?1, ?2, ?3, 0 WHERE EXISTS (SELECT 1 FROM teamspaces WHERE id = ?1 AND archived_at IS NULL)
+       ON CONFLICT (teamspace_id, user_id) DO UPDATE SET role = excluded.role
+       WHERE excluded.role = 'owner' OR teamspace_members.role <> 'owner' OR ${OTHER_OWNER}`,
+    ).bind(id, userId, role),
+    changeRows(db, me.id, Date.now(), tsRows(id, `u:${userId}`),
+      `EXISTS (SELECT 1 FROM teamspace_members WHERE teamspace_id = ?1 AND user_id = ?2 AND role = ?3)`, [id, userId, role]),
+    bumpSeq(db),
+  ]);
   // Zero rows: the last owner would be demoted, or the teamspace was archived meanwhile.
-  if (r.meta.changes !== 1) fail(409, `${LAST_OWNER} Teamspace arşivlendiyse önce geri yükleyin.`);
+  if (r?.meta.changes !== 1) fail(409, `${LAST_OWNER} Teamspace arşivlendiyse önce geri yükleyin.`);
   return { ok: true };
 }
 
@@ -214,10 +240,14 @@ export async function deleteMember(db: D1Database, me: AuthUser, id: string, use
   if (userId !== me.id) requireManage(l, false);
   const member = l.extra[0]?.results[0] as { role: string } | undefined;
   if (!member) fail(404, 'Bu kişi teamspace üyesi değil.');
-  const r = await db.prepare(
-    `DELETE FROM teamspace_members WHERE teamspace_id = ?1 AND user_id = ?2 AND (role <> 'owner' OR ${OTHER_OWNER})`,
-  ).bind(id, userId).run();
-  if (r.meta.changes !== 1) fail(409, LAST_OWNER);
+  const [r] = await db.batch([
+    db.prepare(
+      `DELETE FROM teamspace_members WHERE teamspace_id = ?1 AND user_id = ?2 AND (role <> 'owner' OR ${OTHER_OWNER})`,
+    ).bind(id, userId),
+    changeRows(db, me.id, Date.now(), tsRows(id, `u:${userId}`), `NOT ${MEMBER}`, [id, userId]),
+    bumpSeq(db),
+  ]);
+  if (r?.meta.changes !== 1) fail(409, LAST_OWNER);
   return { ok: true };
 }
 
@@ -225,10 +255,17 @@ export async function deleteMember(db: D1Database, me: AuthUser, id: string, use
 export async function setArchived(db: D1Database, me: AuthUser, id: string, archived: boolean) {
   const l = await load(db, me, id);
   requireManage(l, false);
-  await db.prepare(
-    archived
-      ? 'UPDATE teamspaces SET archived_at = ?2 WHERE id = ?1 AND archived_at IS NULL'
-      : 'UPDATE teamspaces SET archived_at = NULL WHERE id = ?1',
-  ).bind(id, ...(archived ? [Date.now()] : [])).run();
+  const now = Date.now();
+  // t:<id> rows are unreadable while archived, so members (and everyone, for an open one) get theirs too.
+  const rows = tsRows(id, `tm:${id}`, ...(l.ts.access === 'open' ? ['w'] : []));
+  await db.batch([
+    db.prepare(
+      archived
+        ? 'UPDATE teamspaces SET archived_at = ?2 WHERE id = ?1 AND archived_at IS NULL'
+        : 'UPDATE teamspaces SET archived_at = NULL WHERE id = ?1',
+    ).bind(id, ...(archived ? [now] : [])),
+    changeRows(db, me.id, now, rows),
+    bumpSeq(db),
+  ]);
   return { ok: true };
 }
