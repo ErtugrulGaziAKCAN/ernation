@@ -1,4 +1,4 @@
-import type { User } from './auth/session';
+import type { AuthUser } from './auth/session';
 
 export interface Env {
   DB: D1Database;
@@ -9,4 +9,4 @@ export interface Env {
   GOOGLE_CLIENT_SECRET?: string;
 }
 
-export type AppEnv = { Bindings: Env; Variables: { user?: User } };
+export type AppEnv = { Bindings: Env; Variables: { user?: AuthUser } };

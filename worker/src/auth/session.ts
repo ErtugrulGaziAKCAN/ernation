@@ -5,6 +5,8 @@ import { fromBase64url, randomToken, sha256Hex } from './crypto';
 import { fail, type Role } from './http';
 
 export type User = { id: string; email: string; name: string; role: Role };
+/** The caller: `via` says which credential proved it; `tokenLabel` names an access token. */
+export type AuthUser = User & { via: 'session' | 'token'; tokenLabel?: string };
 
 export const SESSION_COOKIE = 'ern_session';
 export const SESSION_MS = 30 * 86_400_000;
@@ -69,15 +71,50 @@ async function userFromSession(c: Context<AppEnv>, token: string): Promise<User 
   return user;
 }
 
+const BEARER = /^Bearer (ern_[A-Za-z0-9_-]{43})$/;
+/** Last use is recorded at most once a minute per token (D1 writes are a quota). */
+const USED_AFTER_MS = 60_000;
+
+/** The user behind an access token, or null (unknown, revoked or disabled user). One D1 round trip. */
+async function userFromToken(c: Context<AppEnv>, token: string): Promise<AuthUser | null> {
+  const db = c.env.DB;
+  const hash = await sha256Hex(token);
+  const now = Date.now();
+  const [, found] = await db.batch([
+    db.prepare(
+      `UPDATE api_tokens SET last_used_at = ?2
+       WHERE token_hash = ?1 AND revoked_at IS NULL AND (last_used_at IS NULL OR last_used_at < ?3)
+         AND user_id IN (SELECT id FROM users WHERE disabled_at IS NULL)`,
+    ).bind(hash, now, now - USED_AFTER_MS),
+    db.prepare(
+      `SELECT u.id, u.email, u.name, u.role, t.label FROM api_tokens t JOIN users u ON u.id = t.user_id
+       WHERE t.token_hash = ?1 AND t.revoked_at IS NULL AND u.disabled_at IS NULL`,
+    ).bind(hash),
+  ]);
+  const row = found?.results[0] as (User & { label: string }) | undefined;
+  if (!row) return null;
+  const { label, ...user } = row;
+  return { ...user, via: 'token', tokenLabel: label };
+}
+
 /**
- * The signed-in user, or a 401. Each credential kind is one resolver; Task 8
- * adds `Authorization: Bearer ern_…` as another one ahead of the cookie.
+ * The caller, or a 401. A well-formed `Authorization: Bearer ern_…` header is
+ * the only credential then considered (a bad token never falls back to the
+ * cookie); a malformed Authorization header is a 401 too.
  */
-export async function requireUser(c: Context<AppEnv>): Promise<User> {
+export async function requireUser(c: Context<AppEnv>): Promise<AuthUser> {
   const cached = c.get('user');
   if (cached) return cached;
-  const token = sessionToken(c);
-  const user = token ? await userFromSession(c, token) : null;
+  const header = c.req.header('authorization');
+  let user: AuthUser | null = null;
+  if (header !== undefined) {
+    const m = BEARER.exec(header);
+    user = m ? await userFromToken(c, m[1]!) : null;
+  } else {
+    const token = sessionToken(c);
+    const s = token ? await userFromSession(c, token) : null;
+    user = s && { ...s, via: 'session' };
+  }
   if (!user) fail(401, 'Oturum açmanız gerekiyor.');
   c.set('user', user);
   return user;

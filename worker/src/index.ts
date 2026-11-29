@@ -2,6 +2,7 @@ import { Hono } from 'hono';
 import { HTTPException } from 'hono/http-exception';
 import pkg from '../package.json';
 import { auth } from './auth/routes';
+import { tokens } from './auth/tokens';
 import type { AppEnv } from './env';
 
 const app = new Hono<AppEnv>();
@@ -16,5 +17,6 @@ app.onError((err, c) => {
 
 app.get('/api/health', (c) => c.json({ ok: true, version: pkg.version }));
 app.route('/auth', auth);
+app.route('/api/tokens', tokens);
 
 export default app;

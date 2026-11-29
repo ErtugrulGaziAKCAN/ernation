@@ -1,7 +1,7 @@
 import { Hono, type Context } from 'hono';
 import type { AppEnv } from '../env';
 import { fromBase64url, sha256Hex, textEqual } from './crypto';
-import { cleanName, fail, normalizeEmail, ROLES, type Role } from './http';
+import { cleanName, fail, jsonBody, normalizeEmail, ROLES, type Role } from './http';
 import { google } from './google';
 import { createInvite, createReset, inviteUrl, joinInvite, PAGE_LEVELS } from './invites';
 import { checkLogin, clearAttempts, parseKey, parseSalt, saltFor } from './password';
@@ -23,20 +23,7 @@ auth.use('*', async (c, next) => {
 // Mounted after the middleware above so it covers any POST under /auth/google too.
 auth.route('/google', google);
 
-async function body(c: Context<AppEnv>): Promise<Record<string, unknown>> {
-  // Refuse by the declared size before reading, then by the real byte size.
-  if (Number(c.req.header('content-length') ?? 0) > MAX_BODY) fail(413, 'İstek çok büyük.');
-  const text = await c.req.text();
-  if (new TextEncoder().encode(text).byteLength > MAX_BODY) fail(413, 'İstek çok büyük.');
-  let v: unknown;
-  try {
-    v = text ? JSON.parse(text) : {};
-  } catch {
-    fail(400, 'Geçersiz istek.');
-  }
-  if (!v || typeof v !== 'object' || Array.isArray(v)) fail(400, 'Geçersiz istek.');
-  return v as Record<string, unknown>;
-}
+const body = (c: Context<AppEnv>) => jsonBody(c, MAX_BODY);
 
 const emailOf = (v: unknown) => normalizeEmail(v) ?? fail(400, 'Geçerli bir e-posta adresi yazın.');
 const origin = (c: Context) => new URL(c.req.url).origin;
@@ -130,4 +117,7 @@ auth.post('/logout', async (c) => {
   return c.json({ ok: true });
 });
 
-auth.get('/me', async (c) => c.json({ user: await requireUser(c) }));
+auth.get('/me', async (c) => {
+  const { id, email, name, role } = await requireUser(c);
+  return c.json({ user: { id, email, name, role } });
+});

@@ -1,3 +1,4 @@
+import type { Context } from 'hono';
 import { HTTPException } from 'hono/http-exception';
 
 /** Throw a JSON error response `{"error": message}`. */
@@ -25,4 +26,31 @@ export function cleanName(v: unknown): string | null {
   if (typeof v !== 'string') return null;
   const n = Array.from(v.replace(/\p{Cc}/gu, '').trim()).slice(0, 100).join('').trim();
   return n || null;
+}
+
+/** Text without control characters, trimmed; null when empty or longer than `max` code points. */
+export function cleanLabel(v: unknown, max: number): string | null {
+  if (typeof v !== 'string') return null;
+  const n = v.replace(/\p{Cc}/gu, '').trim();
+  return n && Array.from(n).length <= max ? n : null;
+}
+
+/** A small JSON object body: refused by declared size, then by real byte size. */
+export async function jsonBody(c: Context, maxBytes: number): Promise<Record<string, unknown>> {
+  if (Number(c.req.header('content-length') ?? 0) > maxBytes) fail(413, 'İstek çok büyük.');
+  const text = await c.req.text();
+  if (new TextEncoder().encode(text).byteLength > maxBytes) fail(413, 'İstek çok büyük.');
+  let v: unknown;
+  try {
+    v = text ? JSON.parse(text) : {};
+  } catch {
+    fail(400, 'Geçersiz istek.');
+  }
+  if (!v || typeof v !== 'object' || Array.isArray(v)) fail(400, 'Geçersiz istek.');
+  return v as Record<string, unknown>;
+}
+
+/** Requires an application/json content type, so a cross-site form cannot post without a CORS preflight. */
+export function requireJson(c: Context) {
+  if (!(c.req.header('content-type') ?? '').toLowerCase().startsWith('application/json')) fail(415, 'İstek JSON olmalı.');
 }
