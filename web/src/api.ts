@@ -25,7 +25,7 @@ export type TreePage = {
   level: Level;
 };
 /** GET /api/tree, with the change log's epoch and seq it was read at (R15). */
-export type Workspace = { name: string | null; icon: string | null };
+export type Workspace = { name: string | null; icon: string | null; signup_open?: boolean; pending_signups?: number | null };
 export type Tree = {
   teamspaces: Teamspace[]; pages: TreePage[]; favorites: string[]; shared: string[]; epoch: string; seq: number; role?: Role; workspace?: Workspace;
 };

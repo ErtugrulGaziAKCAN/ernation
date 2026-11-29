@@ -4,6 +4,7 @@ import { fromBase64url, sha256Hex, textEqual } from './crypto';
 import { cleanName, fail, jsonBody, normalizeEmail, requireJson, ROLES, UUID, type Role } from './http';
 import { requireInviteablePage } from '../acl/share';
 import { google } from './google';
+import { isPendingEmail } from '../users/signups';
 import { createInvite, createReset, inviteUrl, joinInvite, PAGE_LEVELS } from './invites';
 import { createPendingUser } from './signup';
 import { checkLogin, clearAttempts, hashKey, parseKey, parseSalt, saltFor } from './password';
@@ -63,7 +64,7 @@ auth.post('/invite', async (c) => {
     await requireInviteablePage(c.env.DB, me, pageId);
   }
   const token = await createInvite(c.env.DB, { email, role, pageId, level, createdBy: me.id }, 'invite');
-  if (!token) fail(409, 'account_exists');
+  if (!token) fail(409, (await isPendingEmail(c.env.DB, email)) ? 'account_pending_approval' : 'account_exists');
   return c.json({ url: inviteUrl(origin(c), token) });
 });
 
@@ -72,8 +73,12 @@ auth.post('/reset', async (c) => {
   const me = await requireUser(c);
   if (isAgent(me)) fail(403, 'invite_session_required');
   if (me.role !== 'owner') fail(403, 'reset_owner_only');
-  const token = await createReset(c.env.DB, emailOf(b.email), me.id);
-  if (!token) fail(404, 'account_not_found');
+  const email = emailOf(b.email);
+  const token = await createReset(c.env.DB, email, me.id);
+  if (!token) {
+    if (await isPendingEmail(c.env.DB, email)) fail(409, 'account_pending_approval');
+    fail(404, 'account_not_found');
+  }
   return c.json({ url: inviteUrl(origin(c), token) });
 });
 

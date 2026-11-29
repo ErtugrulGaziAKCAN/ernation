@@ -51,11 +51,11 @@ export async function createReset(db: D1Database, email: string, createdBy: stri
   const token = randomToken();
   const now = Date.now();
   const [, res] = await db.batch([
-    db.prepare('UPDATE invites SET used_at = ?1 WHERE email = ?2 AND used_at IS NULL AND EXISTS (SELECT 1 FROM users WHERE email = ?2)')
+    db.prepare('UPDATE invites SET used_at = ?1 WHERE email = ?2 AND used_at IS NULL AND EXISTS (SELECT 1 FROM users WHERE email = ?2 AND status = \'active\')')
       .bind(now, email),
     db.prepare(
       `INSERT INTO invites (token_hash, email, role, created_by, expires_at, id)
-       SELECT ?1, email, role, ?2, ?3, ?5 FROM users WHERE email = ?4`,
+       SELECT ?1, email, role, ?2, ?3, ?5 FROM users WHERE email = ?4 AND status = 'active'`,
     ).bind(await sha256Hex(token), createdBy, now + INVITE_MS, email, crypto.randomUUID()),
   ]);
   return res?.meta.changes === 1 ? token : null;

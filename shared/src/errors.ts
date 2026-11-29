@@ -32,6 +32,7 @@ export const ERRORS = {
   page_invite_guest_only: 'Sayfa daveti yalnız misafir için olur.',
   account_exists: 'Bu e-postayla kayıtlı bir hesap zaten var.',
   signup_closed: 'Bu çalışma alanı şu an yalnız davetle katılım kabul ediyor.',
+  account_pending_approval: 'Bu e-postanın katılma isteği onay bekliyor; önce Ayarlar › Kişiler › Katılma istekleri’nden onaylayın.',
   signup_limited: 'Çok fazla kayıt isteği var; daha sonra deneyin.',
   account_exists_retry: 'Bu e-postayla kayıtlı bir hesap zaten var; yeniden deneyin.',
   account_not_found: 'Bu e-postayla kayıtlı bir hesap yok.',

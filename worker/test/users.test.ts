@@ -490,13 +490,14 @@ describe('PATCH /api/workspace', () => {
   const tree = async (who: Who) => (await (await send('GET', '/api/tree', who)).json()) as Tree;
 
   it('the owner sets the workspace name and icon; /api/tree returns them to everyone, guests too', async () => {
-    expect((await tree(alice)).workspace).toEqual({ name: null, icon: null });
+    expect((await tree(alice)).workspace).toEqual({ name: null, icon: null, signup_open: true, pending_signups: null });
     const res = await send('PATCH', '/api/workspace', owner, { name: '  Ekip Alanı  ', icon: '🚀' });
     expect(res.status).toBe(200);
-    expect(await res.json()).toEqual({ workspace: { name: 'Ekip Alanı', icon: '🚀' } });
-    for (const who of [owner, alice, guest]) expect((await tree(who)).workspace).toEqual({ name: 'Ekip Alanı', icon: '🚀' });
+    expect(await res.json()).toEqual({ workspace: { name: 'Ekip Alanı', icon: '🚀', signup_open: true, pending_signups: 0 } });
+    expect((await tree(owner)).workspace).toEqual({ name: 'Ekip Alanı', icon: '🚀', signup_open: true, pending_signups: 0 });
+    for (const who of [alice, guest]) expect((await tree(who)).workspace).toEqual({ name: 'Ekip Alanı', icon: '🚀', signup_open: true, pending_signups: null });
     expect((await send('PATCH', '/api/workspace', owner, { icon: null })).status).toBe(200);
-    expect((await tree(alice)).workspace).toEqual({ name: 'Ekip Alanı', icon: null });
+    expect((await tree(alice)).workspace).toEqual({ name: 'Ekip Alanı', icon: null, signup_open: true, pending_signups: null });
   });
 
   it('only the owner, with a session; names and icons are validated like a teamspace', async () => {

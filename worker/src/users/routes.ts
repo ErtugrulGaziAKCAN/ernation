@@ -35,11 +35,11 @@ export async function usersJson(db: D1Database, me: { id: string; role: Role }):
   const sql =
     me.role === 'guest'
       ? `SELECT json_group_array(${USER_JSON} ORDER BY u.name, u.id) AS users FROM users u
-         WHERE u.disabled_at IS NULL AND (u.id = ?1 OR 'u:' || u.id IN (
+         WHERE u.disabled_at IS NULL AND u.status = 'active' AND (u.id = ?1 OR 'u:' || u.id IN (
            SELECT g.principal FROM acl_grants g JOIN (${myAclsSql('?1')}) m ON m.acl_id = g.acl_id
            WHERE g.level <> 'none' AND substr(g.principal, 1, 2) = 'u:'
              AND EXISTS (SELECT 1 FROM pages lp WHERE lp.acl_id = g.acl_id AND lp.trashed_at IS NULL)))`
-      : `SELECT json_group_array(${USER_JSON} ORDER BY u.name, u.id) AS users FROM users u WHERE u.disabled_at IS NULL AND ?1 IS NOT NULL`;
+      : `SELECT json_group_array(${USER_JSON} ORDER BY u.name, u.id) AS users FROM users u WHERE u.disabled_at IS NULL AND u.status = 'active' AND ?1 IS NOT NULL`;
   const row = await db.prepare(sql).bind(me.id).first<{ users: string }>();
   return `{"users":${row?.users ?? '[]'}}`;
 }
@@ -66,7 +66,7 @@ users.get('/manage', async (c) => {
            WHERE g.principal = 'u:' || u.id AND g.level <> 'none' AND p.trashed_at IS NULL
              AND g.acl_id IN (SELECT acl_id FROM mine)) ELSE '[]' END))
        ORDER BY u.disabled_at IS NOT NULL, u.name, u.id) AS users
-     FROM users u`,
+     FROM users u WHERE u.status = 'active'`,
   ).bind(me.id).first<{ users: string }>();
   return c.body(`{"users":${row?.users ?? '[]'}}`, 200, JSON_TYPE);
 });

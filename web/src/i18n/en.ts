@@ -64,6 +64,7 @@ export const en: Messages = {
     invite_role_owner_only: 'Only the workspace owner can invite with this role.',
     page_invite_guest_only: 'Page invites are for guests only.',
     account_exists: 'An account with this email already exists.',
+    account_pending_approval: 'This email’s join request is awaiting approval; approve it first under Settings › People › Join requests.',
     signup_closed: 'This workspace currently accepts members by invitation only.',
     signup_limited: 'Too many sign-up requests; try again later.',
     account_exists_retry: 'An account with this email already exists; try again.',

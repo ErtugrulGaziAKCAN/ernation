@@ -11,6 +11,7 @@ import { pages, tree } from './pages/routes';
 import { purgeTrash } from './pages/write';
 import { invites } from './users/invites';
 import { users } from './users/routes';
+import { purgePendingSignups, signups } from './users/signups';
 import { workspace } from './workspace';
 import { authorize, unexpectedPage } from './oauth/authorize';
 import { connections, purgeOldGrants } from './oauth/connections';
@@ -51,6 +52,7 @@ app.route('/api/tokens', tokens);
 app.route('/api/connections', connections);
 app.route('/api/users', users);
 app.route('/api/invites', invites);
+app.route('/api/signups', signups);
 app.route('/api/workspace', workspace);
 app.route('/api/teamspaces', teamspaces);
 app.route('/api/pages', shares);
@@ -108,6 +110,7 @@ export default {
       ['auth leftovers', () => purgeAuthLeftovers(env.DB, now)],
       ['register counters', () => purgeRegisterQuota(env.DB, now)],
       ['oauth grants', () => purgeOldGrants(env.DB, now)],
+      ['pending sign-ups', () => purgePendingSignups(env.DB, now)],
     ] as const;
     const results = await Promise.allSettled(purges.map(([, run]) => run()));
     const failed = results.flatMap((r, i) => (r.status === 'rejected' ? [[purges[i]![0], r.reason] as const] : []));
