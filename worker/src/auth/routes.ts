@@ -1,7 +1,7 @@
 import { Hono, type Context } from 'hono';
 import type { AppEnv } from '../env';
 import { fromBase64url, sha256Hex, textEqual } from './crypto';
-import { cleanName, fail, jsonBody, normalizeEmail, ROLES, type Role } from './http';
+import { cleanName, fail, jsonBody, normalizeEmail, requireJson, ROLES, type Role } from './http';
 import { google } from './google';
 import { createInvite, createReset, inviteUrl, joinInvite, PAGE_LEVELS } from './invites';
 import { checkLogin, clearAttempts, parseKey, parseSalt, saltFor } from './password';
@@ -16,7 +16,7 @@ const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 // cross-site form cannot post here without a CORS preflight (login CSRF).
 auth.use('*', async (c, next) => {
   if (c.req.method !== 'POST') return next();
-  if (!(c.req.header('content-type') ?? '').toLowerCase().startsWith('application/json')) fail(415, 'İstek JSON olmalı.');
+  requireJson(c);
   await next();
 });
 

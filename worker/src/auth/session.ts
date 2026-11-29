@@ -71,7 +71,7 @@ async function userFromSession(c: Context<AppEnv>, token: string): Promise<User 
   return user;
 }
 
-const BEARER = /^Bearer (ern_[A-Za-z0-9_-]{43})$/;
+const BEARER = /^(?:[Bb][Ee][Aa][Rr][Ee][Rr]) (ern_[A-Za-z0-9_-]{43})$/; // scheme case-insensitive (RFC 7235), token exact
 /** Last use is recorded at most once a minute per token (D1 writes are a quota). */
 const USED_AFTER_MS = 60_000;
 

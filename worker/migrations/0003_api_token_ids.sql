@@ -1,3 +1,4 @@
+-- No api_tokens rows existed before this migration (fresh project), so no backfill.
 -- Access tokens get a public id (random UUID v4) so they can be listed and
 -- revoked without ever exposing the hash. SQLite cannot add a NOT NULL column
 -- without a default; the application always sets it.

@@ -110,7 +110,7 @@ describe('access tokens', () => {
     expect(await used()).toBeGreaterThan(first! - 61_000 + 60_000);
   });
 
-  it('someone else cannot see or revoke my token (404), tokens manage only their own user', async () => {
+  it('someone else cannot see or revoke my token (404)', async () => {
     const other = await newUser('other@tokens.test', 'member');
     const { id, token } = await mint(owner);
     expect((await send('DELETE', `/api/tokens/${id}`, { cookie: other })).status).toBe(404);
@@ -118,7 +118,7 @@ describe('access tokens', () => {
     const list = (await (await send('GET', '/api/tokens', { cookie: other })).json()) as { id: string }[];
     expect(list.find((t) => t.id === id)).toBeUndefined();
     expect((await send('GET', '/auth/me', bearer(token))).status).toBe(200);
-    // A token may itself manage its user's tokens.
+    // A token may list its user's tokens (see the R11 test for what it may not do).
     expect((await send('GET', '/api/tokens', bearer(token))).status).toBe(200);
   });
 
@@ -142,6 +142,47 @@ describe('access tokens', () => {
     expect((await send('POST', '/api/tokens', {}, { label: 'a' })).status).toBe(401);
     expect((await send('POST', '/api/tokens', { cookie: owner }, { label: 'a', pad: 'x'.repeat(2000) })).status).toBe(413);
     expect((await send('GET', '/api/tokens')).status).toBe(401);
+  });
+
+  it('a token cannot mint tokens or revoke others, but can list and revoke itself', async () => {
+    const c = await newUser('r11@tokens.test', 'member');
+    const a = await mint(c, 'A');
+    const b = await mint(c, 'B');
+    const before = await env.DB.prepare('SELECT COUNT(*) AS n FROM api_tokens').first<{ n: number }>();
+    const mintRes = await send('POST', '/api/tokens', bearer(a.token), { label: 'child' });
+    expect(mintRes.status).toBe(403);
+    expect(await mintRes.json()).toEqual({ error: 'Erişim anahtarı oluşturmak için oturum açın.' });
+    expect((await env.DB.prepare('SELECT COUNT(*) AS n FROM api_tokens').first<{ n: number }>())?.n).toBe(before?.n);
+    expect((await send('DELETE', `/api/tokens/${b.id}`, bearer(a.token))).status).toBe(403);
+    expect((await send('GET', '/auth/me', bearer(b.token))).status).toBe(200);
+    expect((await send('DELETE', `/api/tokens/${crypto.randomUUID()}`, bearer(a.token))).status).toBe(404);
+    expect((await send('GET', '/api/tokens', bearer(a.token))).status).toBe(200);
+    expect((await send('DELETE', `/api/tokens/${a.id}`, bearer(a.token))).status).toBe(200);
+    expect((await send('GET', '/auth/me', bearer(a.token))).status).toBe(401);
+    // Sessions keep full control.
+    expect((await send('DELETE', `/api/tokens/${b.id}`, { cookie: c })).status).toBe(200);
+    expect((await send('GET', '/auth/me', bearer(b.token))).status).toBe(401);
+  });
+
+  it('sends no-store on the secret-carrying responses', async () => {
+    const res = await send('POST', '/api/tokens', { cookie: owner }, { label: 'ns' });
+    expect(res.headers.get('cache-control')).toBe('no-store');
+    expect((await send('GET', '/api/tokens', { cookie: owner })).headers.get('cache-control')).toBe('no-store');
+  });
+
+  it('accepts the Bearer scheme in any case, the token only exactly', async () => {
+    const { token } = await mint(owner);
+    expect((await send('GET', '/auth/me', { authorization: `bearer ${token}` })).status).toBe(200);
+    expect((await send('GET', '/auth/me', { authorization: `BEARER ${token}` })).status).toBe(200);
+    expect((await send('GET', '/auth/me', { authorization: `Bearer ${token.toUpperCase()}` })).status).toBe(401);
+  });
+
+  it('strips format characters from labels but keeps ZWJ emoji', async () => {
+    const a = await mint(owner, 'a\u202Eb');
+    const z = await mint(owner, '👨\u200D👩');
+    const rows = await env.DB.prepare('SELECT id, label FROM api_tokens WHERE id IN (?, ?)').bind(a.id, z.id).all<{ id: string; label: string }>();
+    expect(rows.results.find((r) => r.id === a.id)?.label).toBe('ab');
+    expect(rows.results.find((r) => r.id === z.id)?.label).toBe('👨\u200D👩');
   });
 
   it('caps active tokens per user', async () => {

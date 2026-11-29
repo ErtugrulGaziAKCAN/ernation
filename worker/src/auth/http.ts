@@ -21,17 +21,22 @@ export function normalizeEmail(v: unknown): string | null {
   return e.length <= 254 && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(e) ? e : null;
 }
 
+/** Drops control (Cc) and format (Cf, e.g. bidi overrides) characters, keeping U+200D so ZWJ emoji stay whole. */
+function stripInvisible(v: string): string {
+  return v.replace(/[\p{Cc}\p{Cf}]/gu, (ch) => (ch === '\u200D' ? ch : ''));
+}
+
 /** A display name without control characters, at most 100 code points (emoji stay whole); null if empty. */
 export function cleanName(v: unknown): string | null {
   if (typeof v !== 'string') return null;
-  const n = Array.from(v.replace(/\p{Cc}/gu, '').trim()).slice(0, 100).join('').trim();
+  const n = Array.from(stripInvisible(v).trim()).slice(0, 100).join('').trim();
   return n || null;
 }
 
 /** Text without control characters, trimmed; null when empty or longer than `max` code points. */
 export function cleanLabel(v: unknown, max: number): string | null {
   if (typeof v !== 'string') return null;
-  const n = v.replace(/\p{Cc}/gu, '').trim();
+  const n = stripInvisible(v).trim();
   return n && Array.from(n).length <= max ? n : null;
 }
 
