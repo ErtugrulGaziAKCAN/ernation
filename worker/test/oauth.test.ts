@@ -21,8 +21,8 @@ type Client = { client_id: string };
 /** A fresh caller address per registration, so the per-address daily cap does not bite the other tests. */
 const someIp = () => `198.51.100.${Math.floor(Math.random() * 250) + 1}-${crypto.randomUUID().slice(0, 8)}`;
 
-async function register(name = 'Claude', ip = someIp()): Promise<Client> {
-  const res = await SELF.fetch(`${ORIGIN}/register`, {
+async function register(name = 'Claude', ip = someIp(), origin = ORIGIN): Promise<Client> {
+  const res = await SELF.fetch(`${origin}/register`, {
     method: 'POST',
     headers: { 'content-type': 'application/json', 'cf-connecting-ip': ip },
     body: JSON.stringify({
@@ -43,7 +43,7 @@ async function pkce() {
   return { verifier, challenge };
 }
 
-const authorizePath = (client: Client, challenge: string, state = 'durum-123') =>
+const authorizePath = (client: Client, challenge: string, state = 'durum-123', origin = ORIGIN) =>
   `/authorize?${new URLSearchParams({
     response_type: 'code',
     client_id: client.client_id,
@@ -51,34 +51,34 @@ const authorizePath = (client: Client, challenge: string, state = 'durum-123') =
     code_challenge: challenge,
     code_challenge_method: 'S256',
     state,
-    resource: `${ORIGIN}/mcp`,
+    resource: `${origin}/mcp`,
   })}`;
 
 const cookiesFrom = (res: Response) =>
   res.headers.getSetCookie().map((c) => c.split(';')[0]!).filter((c) => !c.endsWith('='));
 
 /** GET the consent page as `who`: its HTML, the form handle and the browser-binding cookie. */
-async function consentPage(who: Who, path: string) {
-  const res = await SELF.fetch(ORIGIN + path, { headers: { cookie: who.cookie }, redirect: 'manual' });
+async function consentPage(who: Who, path: string, origin = ORIGIN) {
+  const res = await SELF.fetch(origin + path, { headers: { cookie: who.cookie }, redirect: 'manual' });
   const html = await res.text();
   const handle = /name="handle" value="([^"]+)"/.exec(html)?.[1] ?? '';
   return { res, html, handle, cookies: cookiesFrom(res) };
 }
 
-async function decide(who: Who, path: string, page: { handle: string; cookies: string[] }, decision: 'approve' | 'deny') {
-  return SELF.fetch(ORIGIN + path, {
+async function decide(who: Who, path: string, page: { handle: string; cookies: string[] }, decision: 'approve' | 'deny', origin = ORIGIN) {
+  return SELF.fetch(origin + path, {
     method: 'POST',
-    headers: { cookie: [who.cookie, ...page.cookies].join('; '), 'content-type': 'application/x-www-form-urlencoded', origin: ORIGIN },
+    headers: { cookie: [who.cookie, ...page.cookies].join('; '), 'content-type': 'application/x-www-form-urlencoded', origin },
     body: new URLSearchParams({ handle: page.handle, decision }),
     redirect: 'manual',
   });
 }
 
-async function exchange(client: Client, code: string, verifier: string) {
-  const res = await SELF.fetch(`${ORIGIN}/token`, {
+async function exchange(client: Client, code: string, verifier: string, origin = ORIGIN) {
+  const res = await SELF.fetch(`${origin}/token`, {
     method: 'POST',
     headers: { 'content-type': 'application/x-www-form-urlencoded' },
-    body: new URLSearchParams({ grant_type: 'authorization_code', code, redirect_uri: REDIRECT, client_id: client.client_id, code_verifier: verifier, resource: `${ORIGIN}/mcp` }),
+    body: new URLSearchParams({ grant_type: 'authorization_code', code, redirect_uri: REDIRECT, client_id: client.client_id, code_verifier: verifier, resource: `${origin}/mcp` }),
   });
   return { status: res.status, body: (await res.json()) as { access_token: string; refresh_token: string; error?: string } };
 }
@@ -93,18 +93,18 @@ async function refresh(client: Client, refreshToken: string) {
 }
 
 /** The whole flow for `who`: register, consent, allow, exchange. */
-async function connect(who: Who, name = 'Claude') {
-  const client = await register(name);
+async function connect(who: Who, name = 'Claude', origin = ORIGIN) {
+  const client = await register(name, someIp(), origin);
   const { verifier, challenge } = await pkce();
-  const path = authorizePath(client, challenge);
-  const page = await consentPage(who, path);
-  expect(page.res.status).toBe(200);
-  const res = await decide(who, path, page, 'approve');
+  const path = authorizePath(client, challenge, 'durum-123', origin);
+  const page = await consentPage(who, path, origin);
+  expect(page.res.status, page.res.headers.get('location') ?? '').toBe(200);
+  const res = await decide(who, path, page, 'approve', origin);
   expect(res.status).toBe(302);
   const to = new URL(res.headers.get('location')!);
   const code = to.searchParams.get('code')!;
-  const tokens = await exchange(client, code, verifier);
-  expect(tokens.status).toBe(200);
+  const tokens = await exchange(client, code, verifier, origin);
+  expect(tokens.status, JSON.stringify(tokens.body)).toBe(200);
   return { client, ...tokens.body };
 }
 
@@ -352,6 +352,22 @@ describe('an OAuth connection', () => {
     const { access_token } = await connect(leaving);
     expect((await ok(access_token, 'get-self')).id).toBe(leaving.id);
     await env.DB.prepare('UPDATE users SET disabled_at = ? WHERE id = ?').bind(Date.now(), leaving.id).run();
+    expect((await rpc(access_token, 'tools/list')).status).toBe(401);
+  });
+
+  it('works on every hostname of the Worker: the consent helpers are the request’s own provider', async () => {
+    // The first hostname's provider has already served this isolate (the tests above); a second
+    // hostname (a preview URL or custom domain) must bind its grants to its own /mcp.
+    const other = 'https://second-host.ernation.test';
+    expect((await consentPage(member, '/authorize?response_type=code', ORIGIN)).res.status).toBe(400);
+    const { access_token } = await connect(member, 'Claude', other);
+    const res = await SELF.fetch(`${other}/mcp`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', accept: 'application/json, text/event-stream', 'mcp-protocol-version': '2025-06-18', authorization: `Bearer ${access_token}` },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} }),
+    });
+    expect(res.status).toBe(200);
+    // Its token is for the second hostname's /mcp only.
     expect((await rpc(access_token, 'tools/list')).status).toBe(401);
   });
 

@@ -63,7 +63,12 @@ export default {
       const verdict = await registerAllowed(env.DB, request.headers.get('cf-connecting-ip') ?? 'unknown');
       if (!verdict.ok) return registerRefused(verdict.retryAfter);
     }
-    return providerFor(url.origin, appHandler).fetch(request, env, ctx);
+    // The provider sets its helpers (env.OAUTH_PROVIDER: consent, revoke) only when env has none, and
+    // workerd hands every request of an isolate the same env object: without a copy per request, a
+    // second hostname (a preview URL, a custom domain) would get the first hostname's helpers and
+    // bind its grants to the wrong /mcp. The copy is shallow (bindings are shared, not cloned).
+    const requestEnv: Env = { ...env, OAUTH_PROVIDER: undefined };
+    return providerFor(url.origin, appHandler).fetch(request, requestEnv, ctx);
   },
   /**
    * Daily cron (wrangler.jsonc triggers): empties trash older than 30 days, drops expired sessions,

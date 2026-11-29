@@ -15,7 +15,9 @@ import { grantAlive } from './connections';
 //
 // The resource is the request's own origin + /mcp, so the same code serves
 // https://ernation.chairman-atlas.workers.dev, `wrangler dev` on localhost and
-// the tests; one provider per origin is built lazily and kept.
+// the tests; one provider per origin is built lazily and kept. Its helpers
+// (env.OAUTH_PROVIDER) are bound to that origin, so index.ts hands each request
+// its own env copy for the provider to set them on (tested with two hostnames).
 //
 // KV (OAUTH_KV, free plan: 1,000 writes, 1,000 deletes, 1,000 lists and
 // 100,000 reads a day), measured in test/oauth.test.ts: a client registration
