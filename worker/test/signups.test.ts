@@ -80,6 +80,27 @@ describe('/api/signups', () => {
     expect((await send('POST', `/api/signups/${p.id}/reject`, admin)).status).toBe(404);
   });
 
+  it('a second approve is a 404 and does not re-add a member to a default teamspace they left', async () => {
+    const p = await pending('left@signups.test');
+    expect((await send('POST', `/api/signups/${p.id}/approve`, owner, { role: 'member' })).status).toBe(200);
+    const q = (what: string) => env.DB.prepare(`SELECT 1 FROM teamspace_members WHERE teamspace_id = ? AND user_id = ?`).bind(general, p.id).first().then((r) => [what, r !== null]);
+    expect(await q('joined')).toEqual(['joined', true]);
+    await env.DB.prepare('DELETE FROM teamspace_members WHERE teamspace_id = ? AND user_id = ?').bind(general, p.id).run();
+    expect((await send('POST', `/api/signups/${p.id}/approve`, owner, { role: 'member' })).status).toBe(404);
+    expect(await q('after')).toEqual(['after', false]);
+  });
+
+  it('a pending target is refused by PATCH /api/users/:id and teamspace member add → 409 account_pending_approval', async () => {
+    const p = await pending('pt@signups.test');
+    const r1 = await send('PATCH', `/api/users/${p.id}`, owner, { role: 'member' });
+    expect(r1.status).toBe(409);
+    expect(((await r1.json()) as { code: string }).code).toBe('account_pending_approval');
+    const r2 = await send('POST', `/api/teamspaces/${general}/members`, owner, { user_id: p.id, role: 'member' });
+    expect(r2.status).toBe(409);
+    expect(((await r2.json()) as { code: string }).code).toBe('account_pending_approval');
+    expect(await env.DB.prepare('SELECT status, role FROM users WHERE id = ?').bind(p.id).first()).toEqual({ status: 'pending', role: 'guest' });
+  });
+
   it('reject and approve leave active accounts alone', async () => {
     expect((await send('POST', `/api/signups/${member.id}/reject`, owner)).status).toBe(404);
     expect((await send('POST', `/api/signups/${member.id}/approve`, owner, { role: 'guest' })).status).toBe(404);
@@ -156,6 +177,7 @@ describe('/api/signups', () => {
     // An agent cannot change it.
     const agent = await send('PATCH', '/api/workspace', null, { signup_open: true }, bearer(await mintToken(owner)));
     expect(agent.status).toBe(403);
+    expect(((await agent.json()) as { code: string }).code).toBe('workspace_session_required');
     expect((await send('PATCH', '/api/workspace', owner, { signup_open: true })).status).toBe(200);
     expect((await tree(guest)).signup_open).toBe(true);
     await setOpen('1');

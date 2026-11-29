@@ -55,11 +55,11 @@ signups.post('/:id/approve', async (c) => {
   const id = c.req.param('id');
   if (!UUID.test(id)) fail(404, 'not_found');
   const db = c.env.DB;
-  // The later statements run only if the first one approved a pending request.
   const applied = `EXISTS (SELECT 1 FROM users WHERE id = ?1 AND status = 'active' AND role = ?2)`;
   const results = await db.batch([
     db.prepare(`UPDATE users SET status = 'active', role = ?2 WHERE id = ?1 AND status = 'pending'`).bind(id, role),
-    ...addToDefaultTeamspaces(db, id),
+    // Right after the flip: changes() is 1 only when this statement approved a pending request.
+    ...addToDefaultTeamspaces(db, id, 'changes() = 1'),
     // `workspace` refreshes other admins' badges; `acl` under u:<id> makes the person's open client refetch.
     changeRows(db, me, Date.now(), [['', 'workspace', 'w'], ['', 'acl', `u:${id}`]], applied, [id, role]),
     bumpSeq(db),
