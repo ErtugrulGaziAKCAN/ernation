@@ -206,6 +206,6 @@ Aşımda o tür işlemler 03:00'e (TSİ) kadar hata verir; para kesilmez. Ayarla
 ## 17. Açık riskler
 
 - Durable Object'lerin ücretsiz planda 30 sn işlemci payı belgelerde kesin değil. Yoksa formül sonuçları sunucuda saklanmaz; istemcide ve MCP sorgularında sayfa sayfa hesaplanır (Aşama 0a karar verir).
-- BlockNote'un Notion'a "benzerliği" birebir değildir; Notion'un ölçüleri ve paletiyle kendi temamız yazılır, eksik bloklar (sütun dışında) özel blok olarak eklenir. Görsel değerlerin bir kısmı topluluk ölçümü ya da tahmindir; Plan 1 Task 11'deki kabuk testinde ölçülerek sabitlenir, kesinleştirmek için gerçek bir Notion sayfasında stil ölçümü yapılabilir.
+- BlockNote'un Notion'a "benzerliği" birebir değildir; Notion'un ölçüleri ve paletiyle kendi temamız yazılır, eksik bloklar (sütun dışında) özel blok olarak eklenir. Yazı, renk paleti ve kabuk ölçüleri gerçek bir Notion sayfasında ölçüldü (özellik listesi §3); görünüm ayrıntıları (tablo, pano, menüler) ilgili planda aynı yolla ölçülür.
 - Notion'daki formül ifadeleri API ile okunamayabilir; taşımada elle aktarılır, sonuçlar karşılaştırma raporuyla doğrulanır.
 - İmzasız masaüstü uygulaması ilk açılışta işletim sistemi uyarısı verir.

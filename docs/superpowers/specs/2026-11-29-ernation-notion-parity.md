@@ -603,60 +603,83 @@ Tasarım spec'i bu matrise göre güncellendi (2026-11-29): izinler, paylaşım,
 
 ## 3. Görsel tasarım değerleri
 
-Notion CSS'ini yayınlamaz; değerler topluluk ölçümleri ve açık kaynak projelerden derlenmiştir. Etiketler: **ölçülmüş** (topluluk ya da açık kaynak ölçümü), **tahmin** (doğrulanmamış). Bir ekip üyesinin gerçek Notion sayfasında yalnız hesaplanmış stilleri ölçmesiyle tahminler kesinleştirilecek. Bu değerlerden kendi tema değişkenlerimiz yazılır; CSS kopyalanmaz.
+Değerler 2026-11-29'da gerçek bir Notion çalışma alanında, tarayıcının hesapladığı stillerden ölçüldü (1440×900, açık ve koyu tema). Etiketler: **ölçüldü** (bu ölçümden), **topluluk** (topluluk ölçümü, bizde doğrulanmadı), **tahmin**. Bu değerlerden kendi tema değişkenlerimiz yazılır; Notion'un CSS dosyaları kopyalanmaz.
 
 ### 3.1 Yazı
 
 | Öğe | Değer | Güven |
 |---|---|---|
-| Varsayılan yazı tipi | Sistem sans yığını; bizde Inter (OFL) + sistem yığını | ölçülmüş (yığın), tahmin (Inter) |
-| Serif / Mono karşılığı | Source Serif 4 veya Lora / JetBrains Mono veya iA Writer Mono (OFL) | tahmin |
-| Gövde | 16 px, satır yüksekliği 1,5 | ölçülmüş |
+| Varsayılan yazı tipi | Sistem sans yığını: `ui-sans-serif, -apple-system, system-ui, "Segoe UI Variable Display", "Segoe UI", Helvetica, "Apple Color Emoji", Arial, sans-serif, "Segoe UI Emoji", "Segoe UI Symbol"` | ölçüldü |
+| Mono yazı tipi | `SFMono-Regular, Menlo, Consolas, "PT Mono", "Liberation Mono", Courier, monospace` | ölçüldü |
+| Serif karşılığı | Notion'unki lisanslı bir yazı tipi; bizde Source Serif 4 (OFL) | tahmin |
+| Gövde | 16 px / satır 24 px, 400, metin #2C2C2B (koyu #F0EFED) | ölçüldü |
+| Sayfa başlığı | 40 px / 48 px, 700, yatay dolgu 8 px | ölçüldü |
+| H1 | 30 px, 600, satır 1,3 | topluluk |
+| H2 | 24 px / 31,2 px, 600, dolgu 2 px | ölçüldü |
+| H3 | 20 px / 26 px, 600, dolgu 2 px | ölçüldü |
 | Küçük metin kipi | ~14 px gövde | tahmin |
-| Sayfa başlığı | 40 px, kalınlık 600–700 (kaynaklar ayrışıyor), satır yüksekliği 1,2 | ölçülmüş |
-| H1 | 30 px (1,875em), 600, satır yüksekliği 1,3 | ölçülmüş |
-| H2 | 24 px (1,5em), 600, satır yüksekliği 1,3 | ölçülmüş |
-| H3 | 20 px (1,25em), 600 | ölçülmüş |
-| Metin bloğu dolgusu | 3 px dikey, 2 px yatay; liste öğeleri ~1 px | ölçülmüş |
-| Satır içi kod | Mono, ~%85 boyut, kırmızımsı metin, küçük köşe | ölçülmüş |
-| Veritabanı tablo metni | 14 px | ölçülmüş |
-| Kenar çubuğu metni | ~14 px, etkin satır 500 | tahmin |
+| Satır içi kod | Mono, ~%85 boyut, metin #CF5148, zemin `rgba(33,27,23,0.05)` (koyu `rgba(255,255,255,0.055)`), köşe 4 px, dolgu 0,2em 0,4em | ölçüldü |
+| Kenar çubuğu | Satır metni 14 px, 500, #5F5E59; bölüm başlığı 12 px, 500, #A19E99; ikincil metin #7D7A75 | ölçüldü |
+| Üst çubuk | 14 px, 400; Paylaş düğmesi 28 px yükseklik, 8 px yatay dolgu, köşe 6 px | ölçüldü |
+| Veritabanı etiket/özellik metni | 14 px, 500 / satır 21 px | ölçüldü |
 
-### 3.2 Metin ve arka plan paleti (10 renk)
+### 3.2 Renk paleti
 
-Kaynak: güncel uygulamaya uyan topluluk tablosu. Değerler ± birkaç birim sapabilir.
+Notion bugün her renk için bir aile kullanır. Blok rengi olarak **metin** = ailenin ikincil metin tonu, **arka plan** = ailenin ikincil zemin tonu (ölçülen mavi callout zemini bununla birebir aynı). Üçüncül zemin seçili/üzerine gelme ve etiket tonlarında kullanılır.
 
-| Ad | Açık metin | Açık arka plan | Koyu metin | Koyu arka plan | Güven |
-|---|---|---|---|---|---|
-| Varsayılan | #373530 | #FFFFFF | #D4D4D4 | #191919 | ölçülmüş |
-| Gri | #787774 | #F1F1EF | #9B9B9B | #252525 | ölçülmüş |
-| Kahverengi | #976D57 | #F3EEEE | #A27763 | #2E2724 | ölçülmüş |
-| Turuncu | #CC782F | #F8ECDF | #CB7B37 | #36291F | ölçülmüş |
-| Sarı | #C29343 | #FAF3DD | #C19138 | #372E20 | ölçülmüş |
-| Yeşil | #548164 | #EEF3ED | #4F9768 | #242B26 | ölçülmüş |
-| Mavi | #487CA5 | #E9F3F7 | #447ACB | #1F282D | ölçülmüş |
-| Mor | #8A67AB | #F6F3F8 | #865DBB | #2A2430 | ölçülmüş |
-| Pembe | #B35488 | #F9F2F5 | #BA4A78 | #2E2328 | ölçülmüş |
-| Kırmızı | #C4554D | #FAECEC | #BE524B | #332523 | ölçülmüş |
+| Ad | Açık metin | Açık arka plan | Açık 3. zemin | Koyu metin | Koyu arka plan | Koyu 3. zemin |
+|---|---|---|---|---|---|---|
+| Gri | #7D7A75 | #F0EFED | #E6E5E3 | #7D7A75 | #383836 | #5F5E59 |
+| Kahverengi | #9F765A | #F5EDE9 | #EBDFD7 | #9F765A | #45362D | #6D5340 |
+| Turuncu | #D27B2D | #FBEBDE | #F3DDCB | #D27B2D | #53361F | #88522F |
+| Sarı | #CB9434 | #F9F3DC | #F2E3B7 | #CB9434 | #504425 | #836426 |
+| Yeşil | #50946E | #E8F1EC | #D7E6DD | #50946E | #263D30 | #37674C |
+| Mavi | #387DC9 | #E5F2FC | #CEE3F7 | #387DC9 | #233850 | #355F8B |
+| Mor | #9A6BB4 | #F3EBF9 | #E8DBF2 | #9A6BB4 | #3C2D47 | #674D7B |
+| Pembe | #C14C8A | #FAE9F1 | #F4D8E4 | #C14C8A | #4E2B3C | #7B4760 |
+| Kırmızı | #CF5148 | #FCE9E7 | #F7D9D5 | #CF5148 | #502C29 | #924943 |
+| Camgöbeği (yeni) | #2C8B9E | #E0F3F7 | #CAE9F0 | #2C8B9E | #143D45 | #226471 |
 
-Çerçeve renkleri: sayfa #FFFFFF / #191919 (ölçülmüş); gövde metni #37352F / beyazın ~%81'i (ölçülmüş); kenar çubuğu ~#F7F7F5 / ~#202020 (ölçülmüş/tahmin); vurgu mavisi #2383E2 (ölçülmüş). Seçim etiketleri açık temada ölçülmüş, koyu temada tahmindir.
+Camgöbeği ailesi Notion'un değişkenlerinde var; renk menüsünde görünüp görünmediği doğrulanmadı.
+
+Nötrler (açık / koyu, hepsi ölçüldü):
+
+| Rol | Açık | Koyu |
+|---|---|---|
+| Sayfa zemini | #FFFFFF | #191919 |
+| Kenar çubuğu zemini | #F9F8F7 | #202020 |
+| Üçüncül zemin (üzerine gelme, seçili satır) | #F0EFED | #383836 |
+| Ana metin | #2C2C2B | #F0EFED |
+| İkincil metin | #7D7A75 | #ADA9A3 |
+| Üçüncül metin (yer tutucu) | #A19E99 | #7D7A75 |
+| Kenarlık | #E6E5E3 | #383836 |
+| İnce kenarlık / ayraç | #F0EFED | #2C2C2B |
+| İkincil ikon | #8E8B86 | #ADA9A3 |
+| Vurgu mavisi (düğme, bağlantı odağı) | #2783DE | #2783DE |
+| Kenar çubuğu sağ çizgisi | içe 1 px gölge #F0EFED | — |
+| Tablo satır çizgisi | 1 px `rgba(42,28,0,0.07)` | — |
 
 ### 3.3 Düzen ölçüleri
 
 | Öğe | Değer | Güven |
 |---|---|---|
-| İçerik genişliği (varsayılan) | ~720 px (kaynaklar 708 / 720 / 760 diyor) | ölçülmüş (720), tahmin (708) |
-| Tam genişlik | min(1920 px, %98 görüntü alanı), yan dolgu min(96 px, %8) | ölçülmüş |
-| Sayfa yan dolgusu | 96 px masaüstü | ölçülmüş |
-| Üst çubuk | 44–45 px | ölçülmüş |
-| Kapak yüksekliği | Görüntü alanının %30'u | ölçülmüş |
-| Sayfa simgesi | Emoji 78 px, görsel 124 px; kapağın yarısına biner | ölçülmüş |
-| İç içe girinti | ~24 px / seviye | ölçülmüş |
-| Kenar çubuğu genişliği | Varsayılan ~224 px, ~224–480 px arası ayarlanır | tahmin |
-| Kenar çubuğu satırı | ~28 px | tahmin |
-| Tablo satırı / başlığı | 32–36 px / 32–33 px; hücre dolgusu ~5–8 px | ölçülmüş |
-| Pano sütunu | 260 px (küçük 180, büyük 320); kart köşesi 8 px | ölçülmüş |
-| Galeri kartı | En az 260 px sütun (küçük 180, büyük 320); boşluk 16 px | ölçülmüş |
+| Kenar çubuğu genişliği | 270 px varsayılan (sürüklenerek değişir) | ölçüldü |
+| Kenar çubuğu satırı | 30 px yükseklik, 8 px kenar boşluğu, köşe 6 px | ölçüldü |
+| Kenar çubuğu sayfa ikonu | 20×20 px | ölçüldü |
+| Üst çubuk | 44 px | ölçüldü |
+| İçerik genişliği (varsayılan) | 720 px, ortalı | ölçüldü |
+| Tam genişlik | Yan dolgu 96 px (1170 px alanda içerik 978 px) | ölçüldü |
+| Başlık ile içerik arası | İçerik üst dolgusu 8 px | ölçüldü |
+| Sayfa kontrolleri satırı (simge/kapak ekle) | 40 px | ölçüldü |
+| Callout | Dolgu 12 px, köşe 10 px | ölçüldü |
+| Kod bloğu | Köşe 10 px | ölçüldü |
+| Etiket köşesi | 4 px | ölçüldü |
+| Kapak yüksekliği | Görüntü alanının %30'u | topluluk |
+| Sayfa simgesi | Emoji 78 px, görsel 124 px; kapağın yarısına biner | topluluk |
+| İç içe girinti | ~24 px / seviye | topluluk |
+| Tablo satırı / başlığı | 32–36 px / 32–33 px; hücre dolgusu ~5–8 px | topluluk (Plan 3'te ölçülecek) |
+| Pano sütunu | 260 px (küçük 180, büyük 320); kart köşesi 8 px | topluluk (Plan 3'te ölçülecek) |
+| Galeri kartı | En az 260 px sütun (küçük 180, büyük 320); boşluk 16 px | topluluk |
 | Yan peek paneli | Pencerenin ~yarısı, en az ~480 px | tahmin |
 | Slash menüsü | ~324 px genişlik, en çok ~330 px yükseklik | tahmin |
 
