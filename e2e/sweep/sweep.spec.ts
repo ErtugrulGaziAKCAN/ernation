@@ -50,6 +50,12 @@ async function openScreen(browser: Browser, cell: Cell, screen: Screen, seed: Se
   const findings: Finding[] = [];
   const expected = [...(screen.who === 'anon' ? ANON_EXPECTED : []), ...(screen.expected ?? [])];
   const allowedUrls = new Set<string>();
+  // A Content-Security-Policy violation (F8) is a console finding of the screen.
+  await page.addInitScript(() =>
+    document.addEventListener('securitypolicyviolation', (e) =>
+      console.error(`CSP violation: ${e.violatedDirective} ${e.blockedURI || '(inline)'} at ${e.sourceFile}:${e.lineNumber}`),
+    ),
+  );
   page.on('pageerror', (e) => findings.push({ check: 'console', detail: `pageerror: ${e.message}` }));
   page.on('response', (r) => {
     if (r.status() < 400) return;

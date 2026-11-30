@@ -11,21 +11,9 @@
     <link rel="icon" href="/favicon.svg" type="image/svg+xml" sizes="any" />
     <link rel="apple-touch-icon" href="/apple-touch-icon.png" sizes="180x180" />
     <!-- Theme and language before the first paint (same rules as src/theme.ts and src/i18n/index.ts),
-         so dark mode does not flash white and <html lang> is right from the start.
-         No Content-Security-Policy is set today; adding one needs this script's hash. -->
-    <script>
-      try {
-        var t = localStorage.getItem('ern.theme');
-        var d = t === 'dark' || (t !== 'light' && matchMedia('(prefers-color-scheme: dark)').matches);
-        document.documentElement.dataset.theme = d ? 'dark' : 'light';
-      } catch (e) {}
-      try {
-        var l = null;
-        try { l = localStorage.getItem('ern.lang'); } catch (e) {}
-        var b = (navigator.languages && navigator.languages[0]) || navigator.language || 'tr';
-        document.documentElement.lang = l === 'tr' || l === 'en' ? l : /^tr/i.test(b) ? 'tr' : 'en';
-      } catch (e) {}
-    </script>
+         so dark mode does not flash white and <html lang> is right from the start. A file, not an
+         inline script: the page's Content-Security-Policy (public/_headers) runs no inline script. -->
+    <script src="/boot.js"></script>
   </head>
   <body>
     <div id="root"></div>

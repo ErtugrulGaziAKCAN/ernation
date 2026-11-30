@@ -1,6 +1,15 @@
 # Security headers for the web app's static files (Workers static assets read this file).
-# The Worker's own /api and /auth answers (JSON, redirects) do not pass through it.
+# The Worker's own /api and /auth answers (JSON, redirects, files with their own policy) do not
+# pass through it. The Content-Security-Policy (final fix wave F8, spec §7):
+# - script-src 'self': the app's own bundles only; no inline script (the theme boot is /boot.js),
+#   no eval (Mermaid, KaTeX and BlockNote need none);
+# - style-src 'unsafe-inline': Mantine, BlockNote and Mermaid write <style> elements and KaTeX
+#   and Mermaid inline style attributes at run time;
+# - img-src / media-src https: covers, bookmark previews and image links from other sites;
+#   data: and blob: for pasted and generated images;
+# - connect-src 'self': the API and the page rooms' WebSocket (same host);
+# - frame-src 'self': the PDF viewer shows /api/files; object-src 'none', base-uri 'none'.
 /*
-  Content-Security-Policy: frame-ancestors 'none'
+  Content-Security-Policy: default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' https: data: blob:; media-src 'self' https: blob:; font-src 'self' data:; connect-src 'self'; frame-src 'self'; worker-src 'self' blob:; manifest-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'
   X-Content-Type-Options: nosniff
   Referrer-Policy: strict-origin-when-cross-origin

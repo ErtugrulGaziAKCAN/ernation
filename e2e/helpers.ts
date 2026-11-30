@@ -43,7 +43,7 @@ export async function uploadIn(page: Page, pageId: string, name: string, mime: s
 }
 
 /**
- * Records page errors, console errors and every HTTP answer ≥ 400 as
+ * Records page errors, console errors (Content-Security-Policy violations among them) and every HTTP answer ≥ 400 as
  * "<who> <status> <METHOD> <path>". Answers matching `expected` are allowed,
  * and so is the browser's "Failed to load resource" line for their URLs.
  */
@@ -52,6 +52,13 @@ export function createWatch(expected: RegExp[]) {
   const badResponses: string[] = [];
   const allowedUrls = new Set<string>();
   const watch = (page: Page, who: string) => {
+    // Every Content-Security-Policy violation (F8) is an error of the run: the page reports it as a
+    // console error, so every spec's error check fails on it.
+    void page.addInitScript(() =>
+      document.addEventListener('securitypolicyviolation', (e) =>
+        console.error(`CSP violation: ${e.violatedDirective} ${e.blockedURI || '(inline)'} at ${e.sourceFile}:${e.lineNumber}`),
+      ),
+    );
     page.on('pageerror', (e) => errors.push(`${who} pageerror: ${e.message}`));
     page.on('response', (r) => {
       if (r.status() < 400) return;
