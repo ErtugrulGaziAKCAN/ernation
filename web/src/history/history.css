@@ -115,20 +115,70 @@
   gap: 8px;
 }
 
-/* "Değişiklikleri göster": what the shown version added, changed and removed (history/diff.ts). */
+/* Read by screen readers only: the live region and the comparison marks' words. */
+.ern-visually-hidden {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  margin: -1px;
+  padding: 0;
+  overflow: hidden;
+  clip: rect(0 0 0 0);
+  white-space: nowrap;
+  border: 0;
+}
+
+/* "Değişiklikleri göster": what the shown version added, changed and removed (history/diff.ts).
+   Not colour alone (WCAG 1.4.1): added has a solid bar and "+", changed a dashed bar and "~",
+   removed a dotted bar, "−" and strike-through; each bar and glyph is a *-text token (3:1 and
+   more on the page and on its own tint, web/test/contrast.test.ts). The glyphs are decoration
+   only (empty alternative text): screen readers hear the hidden words instead. */
+.bn-editor .ern-diff-added > .bn-block,
+.bn-editor .ern-diff-changed > .bn-block,
+.bn-editor .ern-diff-removed {
+  position: relative;
+  border-radius: var(--radius-tag);
+}
+.bn-editor .ern-diff-added > .bn-block::before,
+.bn-editor .ern-diff-changed > .bn-block::before,
+.bn-editor .ern-diff-removed::before {
+  position: absolute;
+  top: 2px;
+  left: -20px;
+  width: 14px;
+  font-family: var(--font-mono);
+  font-size: 14px;
+  font-weight: 700;
+  line-height: 20px;
+  text-align: center;
+}
 .bn-editor .ern-diff-added > .bn-block {
   background: var(--green-bg);
-  border-radius: var(--radius-tag);
+  box-shadow: inset 3px 0 0 var(--green-text);
+}
+.bn-editor .ern-diff-added > .bn-block::before {
+  content: '+' / '';
+  color: var(--green-text);
 }
 .bn-editor .ern-diff-changed > .bn-block {
-  background: var(--yellow-bg);
-  border-radius: var(--radius-tag);
+  background:
+    repeating-linear-gradient(to bottom, var(--yellow-text) 0 5px, transparent 5px 9px) left top / 3px 100% no-repeat,
+    var(--yellow-bg);
+}
+.bn-editor .ern-diff-changed > .bn-block::before {
+  content: '~' / '';
+  color: var(--yellow-text);
 }
 .bn-editor .ern-diff-removed {
-  padding: 3px 2px;
+  padding: 3px 2px 3px 8px;
+  border-left: 3px dotted var(--red-text);
   color: var(--red-text);
   font-size: var(--page-body-size, 16px);
   line-height: var(--page-body-line, 24px);
+}
+.bn-editor .ern-diff-removed::before {
+  content: '−' / '';
+  color: var(--red-text);
 }
 .bn-editor .ern-diff-removed del {
   text-decoration: line-through;

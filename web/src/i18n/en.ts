@@ -187,6 +187,10 @@ export const en: Messages = {
 
     // Version history
     version_not_found: 'Version not found.',
+    restore_unsaved: 'Nothing was restored: the version history can’t be saved right now. Try again in a moment.',
+    restore_busy: 'Nothing was restored because people kept typing in the page; try again in a moment.',
+    restore_too_large: 'Nothing was restored: the current content is too large to keep in the history.',
+    restore_limited: 'You can restore this page at most {max} times an hour; try again later.',
 
     // Files and link previews
     file_too_large: 'The file is too large (at most {max} MB).',
@@ -503,6 +507,10 @@ export const en: Messages = {
     showChanges: 'Show changes',
     empty: 'No saved versions yet. Versions are saved every 10 minutes while editing and 2 minutes after the last edit.',
     restoredFrom: 'Restored from {date}',
+    showing: 'Showing the version of {date} (read-only).',
+    added: 'Added',
+    changed: 'Changed',
+    removed: 'Removed',
   },
   levels: {
     full: 'Full access',

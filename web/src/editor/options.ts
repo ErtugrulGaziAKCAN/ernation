@@ -2,7 +2,7 @@ import type { VersionStorage } from '@blocknote/core/extensions';
 import { withCollaboration, YjsVersioningExtension, type CollaborationUser } from '@blocknote/core/yjs';
 import { multiColumnDropCursor } from '@blocknote/xl-multi-column';
 import type * as Y from 'yjs';
-import type { Locale } from '../i18n';
+import { messages, type Locale } from '../i18n';
 import { createExtension } from '@blocknote/core';
 import { Plugin } from 'prosemirror-state';
 import { editorHost } from './actions';
@@ -88,7 +88,7 @@ export function editorOptions(args: {
     tables: { splitCells: true, cellBackgroundColor: true, cellTextColor: true, headers: true },
     extensions: [
       listMarkers, sourceKeys, editorKeys(), blockSelectionExtension(), blockFlashExtension, altDragCopies, carryPastedFiles(), ...markdownShortcuts,
-      ...(args.history ? [YjsVersioningExtension({ storage: args.history, scrollToFirstChange: false }), blockDiffExtension()] : []),
+      ...(args.history ? [YjsVersioningExtension({ storage: args.history, scrollToFirstChange: false }), blockDiffExtension(() => messages().history)] : []),
     ],
     pasteHandler: pasteHandler((editor, pasted) => editorHost(editor)?.openPastedUrl(pasted)),
     ...(args.uploadFile ? { uploadFile: args.uploadFile } : {}),

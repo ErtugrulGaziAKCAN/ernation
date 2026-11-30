@@ -165,6 +165,7 @@ Notion **Formüller 2.0**'ın tamamı; formül metinleri Notion'dan aynen kopyal
 - Tablo satırı değişiklikleri `Workspace` DO üzerinden açık istemcilere yayınlanır; bağlantı koparsa istemci `/api/changes?since=N` ile açığı kapatır.
 - Kenar çubuğu ağacı (Plan 1, R23): istemci `/api/changes?since=N`'i pencere odaktayken 10 sn'de, görünür ama odak dışındayken 60 sn'de bir yoklar, gizliyken hiç yoklamaz; pencereye dönünce ve kendi yazmasından hemen sonra yeniler; hatada artan bekleme (en çok 2 dk). Boştaki yoklama yalnız `meta`'nın iki satırını okur (görünürlük sorgusu yalnız günlük `since`'in ötesine geçtiyse koşar). Plan 2'nin `Workspace` DO'su değişiklikleri WebSocket ile iter; yoklama o zaman yalnız yedek yol olur.
 - MCP ile yapılan içerik değişiklikleri açık bir oda varsa odaya Yjs güncellemesi olarak uygulanır, yoksa doğrudan kaydedilir.
+- Sürüm geri yükleme sayfanın tüm içeriğini tek Yjs işlemiyle değiştirir (Plan 3 Task 10): geri yüklemeden önceki durum bir sürüm olarak kaydedilir, ama geri yüklemenin kaldırdığı bloklara bir ağ gidiş-dönüşü içinde yazılan tuş vuruşları kaybolur (kaldırılan blokların içinde kalır, hiçbir sürümde yer almaz).
 
 ## 10. Masaüstü uygulaması
 

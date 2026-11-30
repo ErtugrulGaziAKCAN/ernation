@@ -7,7 +7,8 @@ import { apiIn, createWatch, MEMBER, OWNER, signInViaUi } from './helpers';
 // page sees the restored text. "Değişiklikleri göster" marks what a version added, changed and
 // removed. A viewer sees no "Geçmiş".
 
-const { watch, errors, unexpected } = createWatch([/^(owner|member) 401 GET \/auth\/me$/]);
+// The lock test asks for a restore of a locked page on purpose (409 page_locked).
+const { watch, errors, unexpected } = createWatch([/^(owner|member) 401 GET \/auth\/me$/, /^owner 409 POST \/api\/pages\/[0-9a-f-]+\/history\/[0-9a-f-]+\/restore$/]);
 
 test.describe.configure({ mode: 'serial' });
 
@@ -104,8 +105,14 @@ test('edit, wait for a snapshot, open history, preview the older version, copy a
   await expect(rowsOf(owner).first()).toContainText(OWNER.name);
   // The older version, read-only in the editor; the member's page stays live.
   await rowsOf(owner).nth(1).click();
-  await expect(rowsOf(owner).nth(1)).toHaveAttribute('aria-pressed', 'true');
+  await expect(rowsOf(owner).nth(1)).toHaveAttribute('aria-current', 'true');
+  await expect(rowsOf(owner).first()).not.toHaveAttribute('aria-current');
   await expect.poll(() => texts(owner)).toEqual(['Birinci sürüm']);
+  // A screen reader hears which version is shown, read-only.
+  const status = panelOf(owner).getByTestId('history-status');
+  await expect(status).toHaveAttribute('aria-live', 'polite');
+  await expect(status).toHaveText(/^.+ sürümü gösteriliyor \(salt okunur\)\.$/);
+  await expect(status).toContainText((await rowsOf(owner).nth(1).locator('.history-date').textContent())!);
   await expect(bodyOf(owner)).toHaveAttribute('contenteditable', 'false');
   await expect(bodyOf(member)).toContainText('İkinci satır');
 
@@ -182,6 +189,16 @@ test('show changes marks the difference', async () => {
   await expect(body.locator('.ern-diff-changed')).toHaveCount(1);
   await expect(body.locator('.ern-diff-changed')).toContainText('Beta değişti');
   await expect(body.locator('.ern-diff-removed del')).toHaveText('Gama');
+  // Not colour alone: a word for screen readers before each mark, and a bar and glyph of its own shape.
+  await expect(body.locator('.ern-diff-label')).toHaveText(['Değişti', 'Eklendi', 'Silindi: ']);
+  const cue = (sel: string, pseudo: string, prop: string) =>
+    body.locator(sel).first().evaluate((el, [p, q]) => getComputedStyle(el, p).getPropertyValue(q), [pseudo, prop] as const);
+  expect(await cue('.ern-diff-added > .bn-block', '::before', 'content')).toContain('+');
+  expect(await cue('.ern-diff-changed > .bn-block', '::before', 'content')).toContain('~');
+  expect(await cue('.ern-diff-removed', '::before', 'content')).toContain('−');
+  expect(await cue('.ern-diff-added > .bn-block', '', 'box-shadow')).toMatch(/inset/);
+  expect(await cue('.ern-diff-changed > .bn-block', '', 'background-image')).toMatch(/repeating-linear-gradient/);
+  expect(await cue('.ern-diff-removed', '', 'border-left-style')).toBe('dotted');
   await expect(blockWithText(owner, 'Alfa')).not.toHaveClass(/ern-diff/);
   // Off again: the version alone.
   await panelOf(owner).getByRole('checkbox', { name: 'Değişiklikleri göster' }).uncheck();
@@ -193,6 +210,24 @@ test('show changes marks the difference', async () => {
   await expect.poll(() => texts(owner)).toEqual(['Alfa', 'Beta', 'Gama']);
   await expect(body.locator('.ern-diff-added, .ern-diff-changed, .ern-diff-removed')).toHaveCount(0);
   await owner.keyboard.press('Escape');
+});
+
+test('restoring a locked page says it is locked, and changes nothing', async () => {
+  const id = await newPage('Kilitli sürümler');
+  await open(owner, id);
+  await bodyOf(owner).locator('.bn-inline-content').first().click();
+  await owner.keyboard.type('Kilitlenecek metin');
+  await versions(id, 1);
+  await apiIn(owner, 'PATCH', `/api/pages/${id}`, { locked: true });
+  await historyButton(owner).click();
+  await rowsOf(owner).first().click();
+  await panelOf(owner).getByRole('button', { name: 'Geri yükle' }).click();
+  await owner.getByRole('dialog', { name: 'Bu sürüm geri yüklensin mi? Şu anki içerik de geçmişte kalır.' }).getByRole('button', { name: 'Geri yükle' }).click();
+  await expect(owner.locator('.toast')).toHaveText('Sayfa kilitli; önce kilidi açın.');
+  await expect(owner.locator('.toast')).not.toHaveText(/aynı anda/);
+  expect((await apiIn<{ versions: unknown[] }>(owner, 'GET', `/api/pages/${id}/history`)).versions).toHaveLength(1);
+  await owner.keyboard.press('Escape');
+  await apiIn(owner, 'PATCH', `/api/pages/${id}`, { locked: false });
 });
 
 test('a viewer sees no "Geçmiş"; an editor sees it in the "⋯" menu too, and an empty history says how versions are saved', async () => {

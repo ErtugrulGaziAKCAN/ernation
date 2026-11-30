@@ -150,6 +150,10 @@ export const ERRORS = {
 
   // Version history
   version_not_found: 'Sürüm bulunamadı.',
+  restore_unsaved: 'Geri yükleme yapılmadı: sürüm geçmişi şu an kaydedilemiyor. Biraz sonra yeniden deneyin.',
+  restore_busy: 'Sayfada yazılmaya devam edildiği için geri yükleme yapılmadı; biraz sonra yeniden deneyin.',
+  restore_too_large: 'Geri yükleme yapılmadı: şu anki içerik geçmişe kaydedilemeyecek kadar büyük.',
+  restore_limited: 'Bu sayfada bir saatte en çok {max} kez geri yükleme yapabilirsiniz; biraz sonra yeniden deneyin.',
 
   // Files and link previews
   file_too_large: 'Dosya çok büyük (en çok {max} MB).',

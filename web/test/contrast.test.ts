@@ -133,6 +133,12 @@ const editorPairs: { name: string; fg: string; bg: string[]; min: number }[] = [
   { name: 'show changes, added block: text on green-bg', fg: 'text', bg: ['green-bg'], min: 4.5 },
   { name: 'show changes, changed block: text on yellow-bg', fg: 'text', bg: ['yellow-bg'], min: 4.5 },
   { name: 'show changes, removed block: red-text on page bg', fg: 'red-text', bg: ['bg'], min: 4.5 },
+  // The marks' non-colour cues (bars and glyphs, 3:1): against the page beside them and their own tint.
+  ...(['green', 'yellow'] as const).flatMap((c) => [
+    { name: `show changes ${c} bar and glyph on page bg`, fg: `${c}-text`, bg: ['bg'], min: 3 },
+    { name: `show changes ${c} bar on its tint`, fg: `${c}-text`, bg: [`${c}-bg`], min: 3 },
+  ]),
+  { name: 'show changes removed bar and glyph: red-text on page bg', fg: 'red-text', bg: ['bg'], min: 3 },
   ...COLORS.filter((c) => c !== 'teal').flatMap((c) => [
     // Lucide page icons in a block colour, and the picker's colour swatches (graphics, 3:1).
     { name: `Lucide page icon: ${c}-text on page bg`, fg: `${c}-text`, bg: ['bg'], min: 3 },

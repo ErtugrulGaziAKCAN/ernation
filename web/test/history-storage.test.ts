@@ -68,34 +68,54 @@ describe('createHistoryStorage', () => {
     const storage = createHistoryStorage('p1');
     const got = await storage.getContent('v1', signal);
     expect(got.ok && [...got.value]).toEqual([...update]);
-    expect(await storage.getContent('gone', signal)).toEqual({ ok: false, error: { type: 'not-found' } });
-    expect(await storage.getContent('no', signal)).toEqual({ ok: false, error: { type: 'forbidden' } });
+    expect(await storage.getContent('gone', signal)).toEqual({ ok: false, error: { type: 'not-found', code: 'version_not_found' } });
+    expect(await storage.getContent('no', signal)).toEqual({ ok: false, error: { type: 'forbidden', code: 'forbidden' } });
     expect(await storage.getContent('net', signal)).toEqual({ ok: false, error: { type: 'network' } });
     expect(fetch.mock.calls[0]![0]).toBe('/api/pages/p1/history/v1');
   });
 
-  it('restore posts JSON and waits until the live document received the restored state', async () => {
+  it('restore posts JSON and waits until the live document holds the restored state itself, not any update', async () => {
     const live = new Y.Doc();
+    const room = new Y.Doc();
     let posted: RequestInit | undefined;
     vi.stubGlobal('fetch', vi.fn(async (_url: string, init: RequestInit) => {
       posted = init;
-      // The room's update reaches the live document over the socket a moment later.
-      setTimeout(() => live.getMap('x').set('k', 1), 20);
-      return json({ edited_at: 5 });
+      // The room's restore transaction, and what it answers about it.
+      room.getMap('x').set('restored', 1);
+      return json({ edited_at: 5, state: { client: room.clientID, clock: Y.getState(room.store, room.clientID) } });
     }));
     const storage = createHistoryStorage('p1', { live });
     let done = false;
     const result = storage.restore!('v1').then((r) => ((done = true), r));
+    // Another person's keystroke reaches the live document first: not the restore.
+    await new Promise((r) => setTimeout(r, 5));
+    const other = new Y.Doc();
+    other.getMap('x').set('typing', 1);
+    Y.applyUpdate(live, Y.encodeStateAsUpdate(other));
     await new Promise((r) => setTimeout(r, 5));
     expect(done).toBe(false);
+    // The room's update arrives over the socket.
+    Y.applyUpdate(live, Y.encodeStateAsUpdate(room));
     expect(await result).toEqual({ ok: true, value: undefined });
     expect(posted?.method).toBe('POST');
     expect(posted?.headers).toEqual({ 'content-type': 'application/json' });
     expect(posted?.body).toBe('{}');
   });
 
-  it('a refused restore is a typed failure', async () => {
+  it('a restore whose state already arrived resolves at once', async () => {
+    const live = new Y.Doc();
+    const room = new Y.Doc();
+    room.getMap('x').set('restored', 1);
+    Y.applyUpdate(live, Y.encodeStateAsUpdate(room));
+    vi.stubGlobal('fetch', vi.fn(async () => json({ edited_at: 5, state: { client: room.clientID, clock: Y.getState(room.store, room.clientID) } })));
+    expect(await createHistoryStorage('p1', { live }).restore!('v1')).toEqual({ ok: true, value: undefined });
+  });
+
+  it('a refused restore is a typed failure that keeps the server code', async () => {
     vi.stubGlobal('fetch', vi.fn(async () => json({ code: 'content_save_retry' }, 503)));
-    expect(await createHistoryStorage('p1').restore!('v1')).toEqual({ ok: false, error: { type: 'server', status: 503 } });
+    expect(await createHistoryStorage('p1').restore!('v1')).toEqual({ ok: false, error: { type: 'server', status: 503, code: 'content_save_retry' } });
+    // A lock is a 409 like a conflict, told apart by its code.
+    vi.stubGlobal('fetch', vi.fn(async () => json({ error: 'Sayfa kilitli; önce kilidi açın.', code: 'page_locked' }, 409)));
+    expect(await createHistoryStorage('p1').restore!('v1')).toEqual({ ok: false, error: { type: 'conflict', code: 'page_locked' } });
   });
 });

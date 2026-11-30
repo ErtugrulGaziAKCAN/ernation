@@ -8,7 +8,9 @@ import type { RoomTiming } from './timing';
  * - `oversize`: the last D1 copy was skipped (too large, unreadable, or refused by D1); the editor shows the "too large" banner;
  * - `retryAt`: after a failed D1 batch nothing runs before this time (one flush interval later);
  * - `copyFailures` / `snapFailures`: failed D1 batches in a row; the third gives the copy or the snapshot up;
- * - `seedRejected`: the page's D1 content could not be read; the room started empty, is read-only and never copies to D1.
+ * - `seedRejected`: the page's D1 content could not be read; the room started empty, is read-only and never copies to D1;
+ * - `snapLost`: a snapshot was given up (too large, or the third failure in a row): the current state may be in no version,
+ *   so a restore saves it first (cleared when a snapshot is written).
  */
 export type RoomClock = {
   lastEditAt: number;
@@ -22,11 +24,12 @@ export type RoomClock = {
   copyFailures: number;
   snapFailures: number;
   seedRejected: boolean;
+  snapLost: boolean;
 };
 
 export function newClock(): RoomClock {
   return { lastEditAt: 0, lastEditBy: null, flushedAt: 0, d1Dirty: false, snapFirstAt: null, snapActors: [], oversize: false,
-    retryAt: null, copyFailures: 0, snapFailures: 0, seedRejected: false };
+    retryAt: null, copyFailures: 0, snapFailures: 0, seedRejected: false, snapLost: false };
 }
 
 function flushAt(c: RoomClock, t: RoomTiming): number | null {

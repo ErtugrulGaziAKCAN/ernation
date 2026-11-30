@@ -4,20 +4,35 @@ import { fail, jsonBody, requireJson, UUID } from '../auth/http';
 import { requireUser } from '../auth/session';
 import type { AppEnv } from '../env';
 import { requireLive } from '../pages/write';
-import { blobBytes, room, type RestoreRefusal } from '../rooms/page-room';
+import { room, type RestoreRefusal } from '../rooms/page-room';
 
 // Version history of a page (spec §4, parity §2.17), mounted at /api/pages. The page room writes
 // the versions (gzip Yjs snapshots in D1 `history`); here they are listed, read and restored, all
 // with the content-write level (`edit_content` and above), like typing in the page:
 // - GET /:id/history?before=<ms>&limit=<1..50>: newest first, with the editors' names; one D1 batch
 //   (`pageAccess` plus the rows). `next` is the `before` of the next page, null at the beginning.
-// - GET /:id/history/:vid: that version's Yjs update (gunzipped as it streams out).
-// - POST /:id/history/:vid/restore: through the room (PageRoom.restore), on a live page.
+// - GET /:id/history/:vid: that version's Yjs update: the stored gzip bytes as they are, with
+//   `Content-Encoding: gzip` (the browser inflates them; the Worker does not).
+// - POST /:id/history/:vid/restore: through the room (PageRoom.restore), on a live, unlocked
+//   page, at most RESTORES_PER_HOUR a person and page.
 
 export const history = new Hono<AppEnv>();
 
 const DEFAULT_LIMIT = 20;
 const MAX_LIMIT = 50;
+/** Restores a person may make on one page in an hour: each writes a full snapshot row (up to 1.8 MB). */
+export const RESTORES_PER_HOUR = 10;
+const HOUR_MS = 3_600_000;
+
+/** Upper-case hex text (SQLite `hex()`) as bytes. */
+const NIBBLE = new Uint8Array(128);
+for (let i = 0; i < 10; i++) NIBBLE[48 + i] = i;
+for (let i = 0; i < 6; i++) NIBBLE[65 + i] = 10 + i;
+export function hexBytes(hex: string): Uint8Array {
+  const out = new Uint8Array(hex.length >> 1);
+  for (let i = 0, j = 0; j < out.length; i += 2, j++) out[j] = (NIBBLE[hex.charCodeAt(i)]! << 4) | NIBBLE[hex.charCodeAt(i + 1)]!;
+  return out;
+}
 
 type VersionRow = { id: string; at: number; kind: 'auto' | 'restore'; restored_from: string | null; restored_from_at: number | null; actors: string };
 
@@ -36,13 +51,13 @@ history.get('/:id/history', async (c) => {
   const before = intParam(c.req.query('before'), 1, Number.MAX_SAFE_INTEGER, Number.MAX_SAFE_INTEGER);
   const pageId = c.req.param('id');
   const db = c.env.DB;
-  // One row more than asked: whether there is a next page. The restored version's own time comes
-  // along (null when thinning removed it); names are read through `users` (an id without a user keeps '').
+  // One row more than asked: whether there is a next page. A restore row keeps its source's time
+  // (0015), so its label outlives thinning; names are read through `users` (an id without a user keeps '').
   const rows = db.prepare(
-    `SELECT h.id, h.at, h.kind, h.restored_from, r.at AS restored_from_at,
+    `SELECT h.id, h.at, h.kind, h.restored_from, h.restored_from_at,
        (SELECT json_group_array(json_object('id', a.value, 'name', COALESCE(u.name, '')))
         FROM json_each(h.actors) a LEFT JOIN users u ON u.id = a.value) AS actors
-     FROM history h LEFT JOIN history r ON r.id = h.restored_from AND r.page_id = h.page_id
+     FROM history h
      WHERE h.page_id = ?1 AND h.at < ?2 ORDER BY h.at DESC, h.id DESC LIMIT ?3`,
   ).bind(pageId, before, limit + 1);
   const { access, extra } = await pageAccess(db, me, pageId, [rows]);
@@ -68,15 +83,20 @@ history.get('/:id/history/:vid', async (c) => {
   const pageId = c.req.param('id');
   const vid = c.req.param('vid');
   const db = c.env.DB;
-  const row = db.prepare('SELECT snapshot FROM history WHERE id = ?1 AND page_id = ?2').bind(vid, pageId);
+  // As hex text: D1 hands a BLOB over as an array of byte values, whose parsing alone takes about
+  // 10 ms for a 1.5 MB snapshot; hex text and its decoding take about 3.5 ms (report, fix round 1).
+  const row = db.prepare('SELECT hex(snapshot) AS hex FROM history WHERE id = ?1 AND page_id = ?2').bind(vid, pageId);
   const { access, extra } = await pageAccess(db, me, pageId, UUID.test(vid) ? [row] : []);
   const { page } = checkLevel(access, 'edit_content');
   if (page.kind === 'database') fail(400, 'database_has_no_content');
-  // D1 hands a BLOB over as an array of byte values.
-  const snapshot = (extra[0]?.results[0] as { snapshot: ArrayBuffer | number[] } | undefined)?.snapshot;
-  if (!snapshot) fail(404, 'version_not_found');
-  const body = new Response(blobBytes(snapshot)).body!.pipeThrough(new DecompressionStream('gzip'));
-  return new Response(body, { headers: { 'content-type': 'application/octet-stream', 'cache-control': 'private, no-store' } });
+  // The gzip bytes go out unchanged (`manual`: the runtime neither compresses nor inflates them);
+  // the browser's fetch inflates them, so the Worker spends no CPU on it.
+  const hex = (extra[0]?.results[0] as { hex: string } | undefined)?.hex;
+  if (hex === undefined) fail(404, 'version_not_found');
+  return new Response(hexBytes(hex), {
+    encodeBody: 'manual',
+    headers: { 'content-type': 'application/octet-stream', 'content-encoding': 'gzip', 'cache-control': 'private, no-store' },
+  });
 });
 
 const STATUS: Record<RestoreRefusal, 404 | 409 | 413 | 503> = {
@@ -84,13 +104,17 @@ const STATUS: Record<RestoreRefusal, 404 | 409 | 413 | 503> = {
   page_not_found: 404,
   page_content_full: 413,
   content_save_retry: 503,
+  restore_unsaved: 503,
+  restore_busy: 409,
+  restore_too_large: 413,
 };
 
 /**
  * Body `{}` (JSON, so a cross-site form cannot post it). A live page and content-write level
- * (404 / 403), not a database; the version must be this page's (404 `version_not_found`, also
- * checked by the room). The lock is not checked: like typing in the open editor (the room ignores
- * it), a restore is a person's own action in the page; REST and MCP content writes refuse it.
+ * (404 / 403), not a database, not locked (409 `page_locked`, as `PUT /content`); the version must
+ * be this page's (404 `version_not_found`, also checked by the room); at most RESTORES_PER_HOUR
+ * restores by this person on this page in the last hour, counted from their `restore` rows
+ * (429 `restore_limited` with Retry-After). All in the `pageAccess` batch; then one room call.
  */
 history.post('/:id/history/:vid/restore', async (c) => {
   const me = await requireUser(c);
@@ -99,12 +123,22 @@ history.post('/:id/history/:vid/restore', async (c) => {
   const pageId = c.req.param('id');
   const vid = c.req.param('vid');
   const db = c.env.DB;
+  const now = Date.now();
+  const recent = db.prepare(
+    `SELECT COUNT(*) AS n, MIN(at) AS first FROM history WHERE page_id = ?1 AND kind = 'restore' AND at > ?2 AND actors = ?3`,
+  ).bind(pageId, now - HOUR_MS, JSON.stringify([me.id]));
   const exists = db.prepare('SELECT 1 AS ok FROM history WHERE id = ?1 AND page_id = ?2').bind(vid, pageId);
-  const { access, extra } = await pageAccess(db, me, pageId, UUID.test(vid) ? [exists] : []);
+  const { access, extra } = await pageAccess(db, me, pageId, UUID.test(vid) ? [recent, exists] : [recent]);
   const { page } = requireLive(access, 'edit_content');
   if (page.kind === 'database') fail(400, 'database_has_no_content');
-  if (!extra[0]?.results[0]) fail(404, 'version_not_found');
+  if (page.locked) fail(409, 'page_locked');
+  if (!extra[1]?.results[0]) fail(404, 'version_not_found');
+  const used = extra[0]?.results[0] as { n: number; first: number | null } | undefined;
+  if (used && used.n >= RESTORES_PER_HOUR) {
+    const retryAfter = Math.max(1, Math.ceil(((used.first ?? now) + HOUR_MS - now) / 1000));
+    fail(429, 'restore_limited', { params: { max: RESTORES_PER_HOUR }, headers: { 'Retry-After': String(retryAfter) } });
+  }
   const r = await (await room(c.env, page.id)).restore(vid, me.id);
   if (!r.ok) fail(STATUS[r.code], r.code);
-  return c.json({ edited_at: r.editedAt });
+  return c.json({ edited_at: r.editedAt, state: r.state });
 });

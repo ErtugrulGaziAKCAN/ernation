@@ -356,6 +356,10 @@ export const tr = {
     showChanges: 'Değişiklikleri göster',
     empty: 'Henüz kayıtlı sürüm yok. Sürümler düzenlerken 10 dakikada bir ve son düzenlemeden 2 dakika sonra kaydedilir.',
     restoredFrom: 'Geri yüklendi: {date}',
+    showing: '{date} sürümü gösteriliyor (salt okunur).',
+    added: 'Eklendi',
+    changed: 'Değişti',
+    removed: 'Silindi',
   },
   levels: {
     full: 'Tam erişim',

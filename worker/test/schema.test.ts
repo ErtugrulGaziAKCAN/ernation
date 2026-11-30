@@ -41,11 +41,11 @@ describe('schema', () => {
     expect(have).not.toContain('idx_changes_seq');
   });
 
-  it('keeps version snapshots as gzip Yjs blobs with their editors (0011)', async () => {
+  it('keeps version snapshots as gzip Yjs blobs with their editors (0011), a restore its source time (0015)', async () => {
     const cols = (await env.DB.prepare('SELECT name, type, "notnull" AS nn FROM pragma_table_info(?)').bind('history').all<{ name: string; type: string; nn: number }>()).results;
     expect(cols.map((c) => [c.name, c.type, c.nn])).toEqual([
       ['id', 'TEXT', 0], ['page_id', 'TEXT', 1], ['at', 'INTEGER', 1], ['actors', 'TEXT', 1], ['kind', 'TEXT', 1],
-      ['restored_from', 'TEXT', 0], ['snapshot', 'BLOB', 1], ['bytes', 'INTEGER', 1],
+      ['restored_from', 'TEXT', 0], ['snapshot', 'BLOB', 1], ['bytes', 'INTEGER', 1], ['restored_from_at', 'INTEGER', 0],
     ]);
     const bad = env.DB.prepare(`INSERT INTO history (id, page_id, at, actors, kind, snapshot, bytes) VALUES ('h1', 'p', 1, '[]', 'manual', x'00', 1)`);
     await expect(bad.run()).rejects.toThrow(/CHECK/);

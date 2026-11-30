@@ -147,9 +147,18 @@ async function gunzip(data: Uint8Array): Promise<Uint8Array> {
 }
 
 /** Why `PageRoom.restore` refused. */
-export const RESTORE_REFUSALS = ['version_not_found', 'page_not_found', 'page_content_full', 'content_save_retry'] as const;
+export const RESTORE_REFUSALS = [
+  'version_not_found', 'page_not_found', 'page_content_full', 'content_save_retry', 'restore_unsaved', 'restore_busy', 'restore_too_large',
+] as const;
 export type RestoreRefusal = (typeof RESTORE_REFUSALS)[number];
-export type RestoreResult = { ok: true; editedAt: number } | { ok: false; code: RestoreRefusal };
+/**
+ * `state`: the room document's client id and its clock right after the restore's transaction; a
+ * client's live document has the restored state once its state vector reaches that clock.
+ */
+export type RestoreResult = { ok: true; editedAt: number; state: { client: number; clock: number } } | { ok: false; code: RestoreRefusal };
+
+/** Saves of the current state a restore tries while people keep typing, before it gives up (`restore_busy`). */
+const RESTORE_SAVE_TRIES = 5;
 
 /** A refusal inside `restoreNow`, turned into the RPC's `{ ok: false }` answer (an error thrown over RPC is logged as uncaught). */
 class Refused extends Error {
@@ -698,8 +707,10 @@ export class PageRoom extends YServer {
       c.snapFirstAt = null;
       c.snapActors = [];
       const gz = await gzip(Y.encodeStateAsUpdate(this.document));
-      if (gz.byteLength > MAX_CONTENT_JSON_BYTES) this.warnOnce('ROOM_SNAPSHOT_TOO_LARGE');
-      else {
+      if (gz.byteLength > MAX_CONTENT_JSON_BYTES) {
+        this.warnOnce('ROOM_SNAPSHOT_TOO_LARGE');
+        c.snapLost = true;
+      } else {
         try {
           // A page purged meanwhile gets no orphan history row.
           await db.batch([db.prepare(
@@ -708,9 +719,11 @@ export class PageRoom extends YServer {
           ).bind(crypto.randomUUID(), this.name, now, JSON.stringify(actors), gz, gz.byteLength)]);
           snapshot = true;
           c.snapFailures = 0;
+          c.snapLost = false;
         } catch (e) {
           if (++c.snapFailures >= MAX_TRIES) {
             c.snapFailures = 0;
+            c.snapLost = true;
             this.warnOnce('ROOM_SNAPSHOT_FAILED', errorKind(e));
           } else {
             c.snapFirstAt = Math.min(first, c.snapFirstAt ?? first);
@@ -867,18 +880,18 @@ export class PageRoom extends YServer {
     const run = this.running.then(() => this.restoreNow(vid, actor));
     this.running = run.catch(() => {});
     try {
-      return { ok: true, editedAt: (await run).editedAt };
+      return { ok: true, ...(await run) };
     } catch (e) {
       if (e instanceof Refused) return { ok: false, code: e.code };
       throw e;
     }
   }
 
-  private async restoreNow(vid: string, actor: string): Promise<{ editedAt: number }> {
+  private async restoreNow(vid: string, actor: string): Promise<{ editedAt: number; state: { client: number; clock: number } }> {
     if (this.purged) refuse('page_not_found');
     const db = this.roomEnv.DB;
-    const row = await db.prepare('SELECT snapshot FROM history WHERE id = ?1 AND page_id = ?2').bind(vid, this.name)
-      .first<{ snapshot: ArrayBuffer | number[] }>();
+    const row = await db.prepare('SELECT snapshot, at FROM history WHERE id = ?1 AND page_id = ?2').bind(vid, this.name)
+      .first<{ snapshot: ArrayBuffer | number[]; at: number }>();
     if (!row) refuse('version_not_found');
     const old = new Y.Doc();
     try {
@@ -892,17 +905,17 @@ export class PageRoom extends YServer {
     }
     if (this.localDirty) this.saveLocal();
     const c = this.clock;
-    // 1. The current state as a version, when it has edits no version holds yet.
+    // 1. The current state as a version, when no version may hold it yet; the content is touched
+    //    only after that row is written (else the restore is refused and nothing changed).
     let keptAt = 0;
-    if (c.snapFirstAt !== null) {
-      keptAt = Date.now();
-      await this.runDueNow(keptAt, { snapshot: true });
-      if (c.snapFirstAt !== null) {
-        old.destroy();
-        refuse('content_save_retry');
-      }
+    try {
+      keptAt = await this.keepCurrent();
+    } catch (e) {
+      old.destroy();
+      throw e;
     }
-    // 2. The version's content, as one transaction of the actor.
+    // 2. The version's content, as one transaction of the actor, in the same tick as the check
+    //    that nothing arrived since the row of step 1 was written.
     const origin = { uid: actor };
     const undo = new Y.UndoManager(this.document.getXmlFragment(FRAGMENT), { trackedOrigins: new Set([origin]), captureTimeout: 0 });
     const frozen = c.seedRejected;
@@ -911,15 +924,16 @@ export class PageRoom extends YServer {
       old.destroy();
       const mark = this.updates;
       const editedAt = c.lastEditAt;
+      const state = { client: this.document.clientID, clock: Y.getState(this.document.store, this.document.clientID) };
       // 3. The restore row: the restored state's version, after the one kept in step 1.
       const gz = await gzip(Y.encodeStateAsUpdate(this.document));
       let written = false;
       if (gz.byteLength <= MAX_CONTENT_JSON_BYTES) {
         try {
           const res = await db.prepare(
-            `INSERT INTO history (id, page_id, at, actors, kind, restored_from, snapshot, bytes)
-             SELECT ?1, ?2, ?3, ?4, 'restore', ?5, ?6, ?7 WHERE EXISTS (SELECT 1 FROM pages WHERE id = ?2)`,
-          ).bind(crypto.randomUUID(), this.name, Math.max(Date.now(), keptAt + 1), JSON.stringify([actor]), vid, gz, gz.byteLength).run();
+            `INSERT INTO history (id, page_id, at, actors, kind, restored_from, restored_from_at, snapshot, bytes)
+             SELECT ?1, ?2, ?3, ?4, 'restore', ?5, ?6, ?7, ?8 WHERE EXISTS (SELECT 1 FROM pages WHERE id = ?2)`,
+          ).bind(crypto.randomUUID(), this.name, Math.max(Date.now(), keptAt + 1), JSON.stringify([actor]), vid, row!.at, gz, gz.byteLength).run();
           written = (res.meta.changes ?? 0) > 0;
           if (!written) refuse('page_not_found');
         } catch (e) {
@@ -927,13 +941,17 @@ export class PageRoom extends YServer {
           this.warnOnce('ROOM_RESTORE_ROW_FAILED', errorKind(e));
         }
       }
-      if (!written) {
-        if (this.updates === mark) undo.undo();
+      if (!written && this.updates === mark) {
+        // Nobody typed into the restored content: put the page back as it was (its state is in
+        // the version of step 1) and refuse.
+        undo.undo();
         this.saveLocal();
-        refuse(gz.byteLength > MAX_CONTENT_JSON_BYTES ? 'page_content_full' : 'content_save_retry');
+        refuse(gz.byteLength > MAX_CONTENT_JSON_BYTES ? 'page_content_full' : 'restore_unsaved');
       }
-      // The row holds this state; edits that arrived while it was written still wait for a version.
-      if (this.updates === mark) {
+      // Someone already typed into it: the restore stays (an undo would take their typing along);
+      // without its row, the next auto snapshot keeps the restored state. With the row, it holds
+      // this state; edits that arrived while it was written still wait for a version.
+      if (written && this.updates === mark) {
         c.snapFirstAt = null;
         c.snapActors = [];
       }
@@ -945,10 +963,57 @@ export class PageRoom extends YServer {
       const { copy } = await this.runDueNow(Date.now(), { force: true });
       if (copy === 'retrying' || copy === 'failed') refuse('content_save_retry');
       if (copy === 'refused') refuse('page_content_full');
-      return { editedAt };
+      return { editedAt, state };
     } finally {
       undo.destroy();
     }
+  }
+
+  /**
+   * Restore step 1: when the current state may be in no version (edits since the last snapshot,
+   * or a snapshot that was given up), it is written as an `auto` row and the time of that row is
+   * returned (0: nothing to keep). Edits that arrive while the row is written are taken into the
+   * same row (rewritten, so retries add no versions), up to RESTORE_SAVE_TRIES times
+   * (`restore_busy`). A failed D1 write refuses (`restore_unsaved`), a state too large for a
+   * row too (`restore_too_large`); the snapshot clock is then left as it was for the alarm.
+   */
+  private async keepCurrent(): Promise<number> {
+    const c = this.clock;
+    const db = this.roomEnv.DB;
+    let id: string | null = null;
+    let at = 0;
+    for (let tries = 0; c.snapFirstAt !== null || c.snapLost; tries++) {
+      if (tries === RESTORE_SAVE_TRIES) refuse('restore_busy');
+      const mark = this.updates;
+      const actors = [...c.snapActors];
+      const gz = await gzip(Y.encodeStateAsUpdate(this.document));
+      if (gz.byteLength > MAX_CONTENT_JSON_BYTES) refuse('restore_too_large');
+      at = Math.max(Date.now(), at + 1);
+      try {
+        if (id === null) {
+          id = crypto.randomUUID();
+          await db.prepare(
+            `INSERT INTO history (id, page_id, at, actors, kind, restored_from, snapshot, bytes)
+             SELECT ?1, ?2, ?3, ?4, 'auto', NULL, ?5, ?6 WHERE EXISTS (SELECT 1 FROM pages WHERE id = ?2)`,
+          ).bind(id, this.name, at, JSON.stringify(actors), gz, gz.byteLength).run();
+        } else {
+          await db.prepare('UPDATE history SET at = ?2, actors = ?3, snapshot = ?4, bytes = ?5 WHERE id = ?1')
+            .bind(id, at, JSON.stringify(actors), gz, gz.byteLength).run();
+        }
+      } catch (e) {
+        this.warnOnce('ROOM_RESTORE_KEEP_FAILED', errorKind(e));
+        refuse('restore_unsaved');
+      }
+      // Written: the row holds the state as it was at `mark`.
+      if (this.updates === mark) {
+        c.snapFirstAt = null;
+        c.snapActors = [];
+        c.snapFailures = 0;
+        c.snapLost = false;
+        this.saveClock();
+      }
+    }
+    return at;
   }
 
   /**

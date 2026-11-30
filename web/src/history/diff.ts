@@ -10,8 +10,11 @@ import { Decoration, DecorationSet } from 'prosemirror-view';
 // 13.6.33), so this extension takes its place under the same key (`diffVersioning`): the Yjs
 // versioning adapter calls `renderDiff(shown, older)` after it put the shown version in the editor.
 // Blocks whose id is new get `ern-diff-added`, blocks whose own content changed `ern-diff-changed`,
-// and blocks missing from it come back struck through (`ern-diff-removed`) where they stood. Only
-// decorations: the shown document is not touched, and they go with the next version shown.
+// and blocks missing from it come back struck through (`ern-diff-removed`) where they stood. Colour
+// is not the only cue (WCAG 1.4.1): each mark has its own bar shape and glyph (history.css), and a
+// visually hidden word ("Eklendi", "Değişti", "Silindi", in the interface language) before the
+// block for screen readers. Only decorations: the shown document is not touched, and they go with
+// the next version shown.
 
 export type RemovedBlock = { id: string; text: string; /** The first block after it that is still there; null: the end. */ before: string | null };
 export type BlockDiff = { added: Set<string>; changed: Set<string>; removed: RemovedBlock[] };
@@ -49,18 +52,28 @@ export function diffBlocks(shown: Block[], older: Block[]): BlockDiff {
   return { added, changed, removed };
 }
 
-function removedWidget(r: RemovedBlock): HTMLElement {
+/** The words a screen reader hears before a marked block. */
+export type DiffLabels = { added: string; changed: string; removed: string };
+
+function hiddenLabel(text: string): HTMLElement {
+  const span = document.createElement('span');
+  span.className = 'ern-visually-hidden ern-diff-label';
+  span.textContent = text;
+  return span;
+}
+
+function removedWidget(r: RemovedBlock, label: string): HTMLElement {
   const box = document.createElement('div');
   box.className = 'ern-diff-removed';
   box.dataset.blockId = r.id;
   box.contentEditable = 'false';
   const del = document.createElement('del');
   del.textContent = r.text;
-  box.append(del);
+  box.append(hiddenLabel(`${label}: `), del);
   return box;
 }
 
-function decorations(doc: PMNode, diff: BlockDiff): DecorationSet {
+function decorations(doc: PMNode, diff: BlockDiff, labels: DiffLabels): DecorationSet {
   const decos: Decoration[] = [];
   const at = new Map<string, number>();
   let end = 0;
@@ -69,14 +82,17 @@ function decorations(doc: PMNode, diff: BlockDiff): DecorationSet {
     if (node.type.name !== 'blockContainer') return true;
     const id = node.attrs.id as string;
     at.set(id, pos);
-    if (diff.added.has(id)) decos.push(Decoration.node(pos, pos + node.nodeSize, { class: 'ern-diff-added' }));
-    else if (diff.changed.has(id)) decos.push(Decoration.node(pos, pos + node.nodeSize, { class: 'ern-diff-changed' }));
+    const kind = diff.added.has(id) ? 'added' : diff.changed.has(id) ? 'changed' : null;
+    if (kind) {
+      decos.push(Decoration.node(pos, pos + node.nodeSize, { class: `ern-diff-${kind}` }));
+      decos.push(Decoration.widget(pos, () => hiddenLabel(labels[kind]), { side: -1, key: `ern-${kind}-${id}`, ignoreSelection: true }));
+    }
     return true;
   });
-  diff.removed.forEach((r, i) => {
+  diff.removed.forEach((r) => {
     if (!r.text) return; // nothing to strike through (an empty line, a media block without a caption)
     const pos = r.before !== null ? at.get(r.before) : undefined;
-    decos.push(Decoration.widget(pos ?? end, () => removedWidget(r), { side: -1, key: `ern-removed-${r.id}`, ignoreSelection: true, marks: [], index: i } as never));
+    decos.push(Decoration.widget(pos ?? end, () => removedWidget(r, labels.removed), { side: -1, key: `ern-removed-${r.id}`, ignoreSelection: true }));
   });
   return DecorationSet.create(doc, decos);
 }
@@ -85,7 +101,8 @@ const diffKey = new PluginKey('ernDiff');
 
 type ViewHolder = { prosemirrorView?: { state: { tr: { setMeta(k: PluginKey, v: unknown): unknown } }; dispatch(tr: unknown): void } };
 
-export const blockDiffExtension = createExtension(({ editor }: { editor: ViewHolder }) => {
+/** `labels`: read when the marks are drawn (the interface language may change meanwhile). */
+export const blockDiffExtension = (labels: () => DiffLabels) => createExtension(({ editor }: { editor: ViewHolder }) => {
   let diff: BlockDiff | null = null;
   const refresh = () => {
     const view = editor.prosemirrorView;
@@ -96,7 +113,7 @@ export const blockDiffExtension = createExtension(({ editor }: { editor: ViewHol
     prosemirrorPlugins: [
       new Plugin({
         key: diffKey,
-        props: { decorations: (state) => (diff ? decorations(state.doc, diff) : null) },
+        props: { decorations: (state) => (diff ? decorations(state.doc, diff, labels()) : null) },
       }),
     ],
     /** Called by the Yjs versioning adapter once the shown version is in the editor. */
@@ -111,4 +128,4 @@ export const blockDiffExtension = createExtension(({ editor }: { editor: ViewHol
       refresh();
     },
   };
-});
+})();

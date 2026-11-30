@@ -1,5 +1,5 @@
 import type { VersionError, VersionResult, VersionSnapshot, VersionStorage } from '@blocknote/core/extensions';
-import type * as Y from 'yjs';
+import * as Y from 'yjs';
 import { setUnauthorized } from '../api';
 
 // A page's version history for BlockNote's versioning controller (YjsVersioningExtension, Plan 3
@@ -22,7 +22,7 @@ export type HistoryRow = {
 export type HistoryMeta = { actors: { id: string; name: string }[]; kind: 'auto' | 'restore' };
 
 const PAGE_SIZE = 20;
-/** How long a restore waits for the room's update to reach the live document before it reports done anyway. */
+/** How long a restore waits for the room's restored state to reach the live document before it reports done anyway. */
 const LIVE_WAIT_MS = 5000;
 
 /** A row as the controller lists it: `by` the editors' ids, their names in `metadata`. */
@@ -36,13 +36,21 @@ export function toSnapshot(row: HistoryRow): VersionSnapshot {
   };
 }
 
-/** An HTTP status as the controller's failure kinds. */
-function failure(status: number): VersionError {
+/**
+ * A failure as the controller's kinds, with the server's error `code` kept on it (the controller
+ * hands the object back unchanged), so the panel says what happened: a 409 is `page_locked` as
+ * well as a conflict. The panel reads it with `errorCode`.
+ */
+export type HistoryError = VersionError & { code?: string; params?: Record<string, unknown> };
+
+/** The server's error code (and the numbers its text is filled with) a failed history call carried, if any. */
+export const errorCode = (error: VersionError): { code?: string; params?: Record<string, unknown> } => error as HistoryError;
+
+function failure(status: number, code: string | undefined, params: Record<string, unknown> | undefined): VersionError {
   if (status === 401) setUnauthorized();
-  if (status === 403) return { type: 'forbidden' };
-  if (status === 404) return { type: 'not-found' };
-  if (status === 409) return { type: 'conflict' };
-  return { type: 'server', status };
+  const kind: VersionError =
+    status === 403 ? { type: 'forbidden' } : status === 404 ? { type: 'not-found' } : status === 409 ? { type: 'conflict' } : { type: 'server', status };
+  return (code ? { ...kind, code, ...(params ? { params } : {}) } : kind) as VersionError;
 }
 
 async function call(url: string, init: RequestInit): Promise<VersionResult<Response>> {
@@ -53,28 +61,44 @@ async function call(url: string, init: RequestInit): Promise<VersionResult<Respo
     if (init.signal?.aborted) throw e;
     return { ok: false, error: { type: 'network' } };
   }
-  return res.ok ? { ok: true, value: res } : { ok: false, error: failure(res.status) };
-}
-
-/** Resolves on the next update of `doc` (the room's restore arriving), at the latest after `ms`. */
-function nextUpdate(doc: Y.Doc, ms: number): { done: Promise<void>; cancel(): void } {
-  let cancel = () => {};
-  const done = new Promise<void>((resolve) => {
-    const finish = () => {
-      clearTimeout(timer);
-      doc.off('update', finish);
-      resolve();
-    };
-    const timer = setTimeout(finish, ms);
-    doc.on('update', finish);
-    cancel = finish;
-  });
-  return { done, cancel };
+  if (res.ok) return { ok: true, value: res };
+  let code: string | undefined;
+  let params: Record<string, unknown> | undefined;
+  try {
+    const body = (await res.json()) as { code?: unknown; params?: unknown };
+    if (typeof body.code === 'string') code = body.code;
+    if (body.params && typeof body.params === 'object') params = body.params as Record<string, unknown>;
+  } catch {
+    // no JSON body: the status speaks
+  }
+  return { ok: false, error: failure(res.status, code, params) };
 }
 
 /**
- * `live`: the page's room document. A restore is done for the controller once the room's update
- * reached it ("the live document has received the restore"), so closing the preview shows it.
+ * Resolves once `doc` holds the restore's own transaction (the room's client `state.client` at
+ * clock `state.clock` or later), at the latest after `ms`; another person's update does not count.
+ */
+function reached(doc: Y.Doc, state: { client: number; clock: number }, ms: number): Promise<void> {
+  const has = () => Y.getState(doc.store, state.client) >= state.clock;
+  if (has()) return Promise.resolve();
+  return new Promise<void>((resolve) => {
+    const finish = () => {
+      clearTimeout(timer);
+      doc.off('update', check);
+      resolve();
+    };
+    const check = () => {
+      if (has()) finish();
+    };
+    const timer = setTimeout(finish, ms);
+    doc.on('update', check);
+  });
+}
+
+/**
+ * `live`: the page's room document. A restore is done for the controller once the restored state
+ * itself reached it ("the live document has received the restore"; the room answers which Yjs
+ * client and clock that is), so closing the preview shows it.
  */
 export function createHistoryStorage(pageId: string, opts: { live?: Y.Doc } = {}): VersionStorage<Uint8Array> {
   const base = `/api/pages/${pageId}/history`;
@@ -99,17 +123,17 @@ export function createHistoryStorage(pageId: string, opts: { live?: Y.Doc } = {}
       return { ok: true, value: new Uint8Array(await r.value.arrayBuffer()) };
     },
     async restore(id) {
-      const wait = opts.live ? nextUpdate(opts.live, LIVE_WAIT_MS) : null;
       const r = await call(`${base}/${encodeURIComponent(id)}/restore`, {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
         body: '{}',
       });
-      if (!r.ok) {
-        wait?.cancel();
-        return r;
+      if (!r.ok) return r;
+      const body = (await r.value.json()) as { state?: { client?: unknown; clock?: unknown } };
+      const state = body.state;
+      if (opts.live && state && typeof state.client === 'number' && typeof state.clock === 'number') {
+        await reached(opts.live, { client: state.client, clock: state.clock }, LIVE_WAIT_MS);
       }
-      await wait?.done;
       return { ok: true, value: undefined };
     },
   };

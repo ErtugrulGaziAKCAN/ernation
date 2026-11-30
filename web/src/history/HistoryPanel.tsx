@@ -7,7 +7,7 @@ import type { AnyEditor } from '../editor/actions';
 import { formatDate, useT, type Messages } from '../i18n';
 import { Modal } from '../ui/Modal';
 import { toast } from '../ui/toast';
-import type { HistoryMeta } from './storage';
+import { errorCode, type HistoryMeta } from './storage';
 import './history.css';
 
 // The version history panel (parity 2.17, Plan 3 Task 10), beside the page: the page room's
@@ -33,8 +33,10 @@ type Diff = { clear(): void };
 
 const DATE: Intl.DateTimeFormatOptions = { dateStyle: 'medium', timeStyle: 'short' };
 
-/** A failed restore or read in the user's words. */
+/** A failed restore or read in the user's words: the server's code when it sent one (`page_locked` is a 409 too). */
 function failureText(error: VersionError, m: Messages): string {
+  const { code, params } = errorCode(error);
+  if (code && Object.hasOwn(m.errors, code)) return fillParams(m.errors[code as keyof Messages['errors']], params);
   switch (error.type) {
     case 'network':
     case 'timeout':
@@ -94,6 +96,8 @@ export function HistoryPanel({ editor, onClose }: { editor: AnyEditor; onClose: 
   const nextCursor = state.mode === 'versions' ? state.nextCursor : undefined;
   const shown = state.mode === 'versions' ? (state.pending ?? state.displayed) : null;
   const shownId = shown?.type === 'snapshot' ? shown.id : null;
+  // The version the editor shows now (not one still loading), for the live region.
+  const displayed = state.mode === 'versions' && state.displayed.type === 'snapshot' ? rows.find((r) => r.id === (state.displayed as { id: string }).id) : undefined;
 
   // Older versions load as the end of the list comes into view.
   useEffect(() => {
@@ -181,7 +185,12 @@ export function HistoryPanel({ editor, onClose }: { editor: AnyEditor; onClose: 
               const selected = row.id === shownId;
               return (
                 <li key={row.id}>
-                  <button type="button" className={`history-row${selected ? ' selected' : ''}`} aria-pressed={selected} onClick={() => void show(row.id, showChanges)}>
+                  <button
+                    type="button"
+                    className={`history-row${selected ? ' selected' : ''}`}
+                    aria-current={selected ? 'true' : undefined}
+                    onClick={() => void show(row.id, showChanges)}
+                  >
                     <span className="history-date">{formatDate(row.createdAt, DATE)}</span>
                     {row.restoredFrom && (
                       <span className="history-restored">{fillParams(m.history.restoredFrom, { date: formatDate(row.restoredFrom.createdAt, DATE) })}</span>
@@ -194,6 +203,9 @@ export function HistoryPanel({ editor, onClose }: { editor: AnyEditor; onClose: 
           </ul>
         )}
         {nextCursor !== undefined && <div ref={more} className="history-more" />}
+      </div>
+      <div className="ern-visually-hidden" role="status" aria-live="polite" data-testid="history-status">
+        {displayed ? fillParams(m.history.showing, { date: formatDate(displayed.createdAt, DATE) }) : ''}
       </div>
       {shownId && (
         <footer className="history-foot">
