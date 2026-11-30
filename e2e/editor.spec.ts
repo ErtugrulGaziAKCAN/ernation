@@ -176,8 +176,10 @@ test('unsynced edits: leaving asks in the app, closing asks in the browser, and 
   await expect(second.getByTestId('room-reconnecting')).toBeVisible();
   await typeAtEnd(second, ' Pencerede kalan.');
   const asked = new Promise<string>((resolve) => second.once('dialog', (d) => (resolve(d.type()), void d.accept())));
+  const closed = second.waitForEvent('close');
   await second.close({ runBeforeUnload: true });
   expect(await asked).toBe('beforeunload');
+  await closed;
   await memberCtx.setOffline(false);
   expect(await roomHas('Pencerede kalan.')).toBe(false);
   const third = await memberCtx.newPage();
