@@ -33,6 +33,7 @@ ErNation is a team workspace of pages, like Notion. This connector acts for one 
 ## Sayfa içeriği / Page content
 
 - **Read:** `fetch` returns the body as ErNation markdown in `content` and `edited_at`, the time the body was last edited (ISO 8601). The copy may trail live typing by up to 30 seconds.
+- **Long bodies come in parts** of at most 400.000 characters, always cut between two blocks. When `more_content` is true, call `fetch` again with the same `id` and `content_offset` = the `next_offset` it returned, until `more_content` is false; the parts joined as they are (no separator) are the whole body. Read every part before a `replace` (or use `append`), so you do not drop the rest of the page. An offset past the end returns an empty `content`.
 - **Write:** `update-page` with `content: {mode, markdown}`. `mode: "append"` adds after the last block; `mode: "replace"` replaces the whole body. People who have the page open see the change at once.
 - **Always pass `if_unchanged_since` for `replace`**, set to the `edited_at` that `fetch` (or your last `update-page`) returned. If someone edited the body after that, nothing is written: the error `page_conflict` carries `current_markdown` and its `edited_at`. Merge your change into `current_markdown`, then replace again with that `edited_at`. Never replace without it while people may be editing: their typing would be overwritten.
 - **New pages:** `create-pages` items take `content` (markdown). A page created under a page also appears in the parent's body as a subpage block (`<page id="…">title</page>`); do not add one yourself.
@@ -66,5 +67,6 @@ ErNation is a team workspace of pages, like Notion. This connector acts for one 
 - `create-pages` takes up to 20 pages per call, `move-pages` up to 3.
 - A body write takes at most 200.000 characters of markdown; a `create-pages` call at most 200.000 for all its bodies together.
 - One JSON-RPC message per request: batches are refused.
+- `fetch` returns at most 400.000 characters of a body per call (see "Long bodies come in parts").
 - This connector cannot create access tokens, invite people to the workspace, change roles or passwords, change workspace settings, or create, change or archive teamspaces or their members. Those are done by the person in the app.
 - ErNation has no OAuth scopes: a connection always works with the person's own page permissions.

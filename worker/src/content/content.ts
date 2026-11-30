@@ -117,6 +117,19 @@ export function contentStmt(db: D1Database, pageId: string, format: 'markdown' |
   ).bind(pageId);
 }
 
+/**
+ * For MCP `fetch`: `count` code points of the markdown copy from code point `offset` (SQLite
+ * substr and length count code points), its whole length, and the content's own edit time.
+ * Only that window leaves D1.
+ */
+export function contentWindowStmt(db: D1Database, pageId: string, offset: number, count: number): D1PreparedStatement {
+  return db.prepare(
+    `SELECT substr(content_md, ?2, ?3) AS content, COALESCE(length(content_md), 0) AS total,
+            COALESCE(content_edited_at, created_at) AS edited_at, COALESCE(content_edited_by, created_by) AS edited_by
+     FROM pages WHERE id = ?1`,
+  ).bind(pageId, offset + 1, count);
+}
+
 /** The row `contentStmt` read: an empty page is '' (markdown) or '[]' (json). */
 export function contentOf(res: D1Result | undefined, format: 'markdown' | 'json'): { content: string; edited_at: number; edited_by: string | null } {
   const row = res?.results[0] as ContentRow | undefined;

@@ -182,7 +182,8 @@ const scenarios = [
   ['update-page append 20 KB', () => mcp('tools/call', { name: 'update-page', arguments: { id: bodyPage, content: { mode: 'append', markdown: append20 } } })],
   ['update-page replace 200,000 chars', () => mcp('tools/call', { name: 'update-page', arguments: { id: bodyPage, content: { mode: 'replace', markdown: replace200 }, if_unchanged_since: new Date().toISOString() } })],
   ['create-pages ×20 at the body cap (20 × 10,000 chars)', () => mcp('tools/call', { name: 'create-pages', arguments: { parent: { type: 'page', id: bodyPage }, pages: Array.from({ length: 20 }, (_, i) => ({ title: `Gövdeli ${i}`, content: body10(i) })) } })],
-  ['fetch (1.7 MB body)', () => mcp('tools/call', { name: 'fetch', arguments: { id: bigPage } })],
+  ['fetch (1.7 MB body, first 400,000-char part)', () => mcp('tools/call', { name: 'fetch', arguments: { id: bigPage } })],
+  ['fetch (1.7 MB body, last part)', () => mcp('tools/call', { name: 'fetch', arguments: { id: bigPage, content_offset: 1_600_000 } })],
 ];
 
 const rows = [];

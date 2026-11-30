@@ -6,7 +6,8 @@ import { deleteShare, putShare, shareState } from '../acl/share';
 import { listTeamspaces, teamspaceView } from '../acl/teamspaces';
 import { errorBody, fail, normalizeEmail } from '../auth/http';
 import type { AuthUser } from '../auth/session';
-import { appendSubpages, contentOf, contentStmt, ContentConflict, writeContentWithPage, writeRoomContent } from '../content/content';
+import { appendSubpages, contentWindowStmt, ContentConflict, writeContentWithPage, writeRoomContent } from '../content/content';
+import { codePoints, cutPart, FETCH_LOOKAHEAD, FETCH_PART_CHARS, firstCutAfter } from '../content/paging';
 import type { Env } from '../env';
 import { createPages, MAX_CREATE, movePage, patchPage, restorePage, trashPage } from '../pages/write';
 import { usersJson } from '../users/routes';
@@ -193,10 +194,28 @@ type Crumb = { id: string | null; title: string | null; icon: string | null; dep
 
 const iso = (ms: number) => new Date(ms).toISOString();
 
-/** A page body for the AI: markdown and the content's own edit time (ISO 8601). */
-function bodyOut(res: D1Result | undefined) {
-  const { content, edited_at } = contentOf(res, 'markdown');
-  return { content, edited_at: iso(edited_at) };
+type WindowRow = { content: string | null; total: number; edited_at: number };
+
+/**
+ * A page body for the AI, one part at a time (Ruling R9: a whole 1.7 MB body measured a p90
+ * over the 10 ms CPU limit): at most FETCH_PART_CHARS characters from `offset`, cut between two
+ * top-level blocks (content/paging.ts), with the content's own edit time (ISO 8601). When more
+ * follows, `more_content` and `next_offset`; the parts concatenate to the whole markdown.
+ * A single block longer than the part (rare) is read whole with one more D1 call.
+ */
+async function bodyOut(db: D1Database, pageId: string, offset: number, res: D1Result | undefined) {
+  const row = res?.results[0] as WindowRow | undefined;
+  const window = row?.content ?? '';
+  const total = row?.total ?? 0;
+  const edited_at = iso(row?.edited_at ?? 0);
+  if (offset >= total) return { content: '', edited_at, more_content: false };
+  let part = cutPart(window, FETCH_PART_CHARS, offset + FETCH_PART_CHARS + FETCH_LOOKAHEAD >= total);
+  if (part === null) {
+    const rest = await db.prepare('SELECT substr(content_md, ?2) AS content FROM pages WHERE id = ?1').bind(pageId, offset + 1).first<{ content: string | null }>();
+    part = firstCutAfter(rest?.content ?? '', FETCH_PART_CHARS);
+  }
+  const next = offset + codePoints(part);
+  return next < total ? { content: part, edited_at, more_content: true, next_offset: next } : { content: part, edited_at, more_content: false };
 }
 
 /** `if_unchanged_since` (ISO 8601, as fetch returned it) in ms; 400 `invalid_request` when it is not a time. */
@@ -215,15 +234,24 @@ function unexpectedRefusal(e: unknown): HTTPException {
   return new HTTPException(500, { res: new Response(JSON.stringify(errorBody('unexpected')), { status: 500, headers: { 'content-type': 'application/json; charset=UTF-8' } }) });
 }
 
-const fetchTool: ToolDef<z.ZodObject<{ id: typeof PAGE_ID }>> = {
+const fetchTool: ToolDef<z.ZodObject<{ id: typeof PAGE_ID; content_offset: z.ZodOptional<z.ZodNumber> }>> = {
   name: 'fetch',
   title: 'Open a page',
   description:
-    'Open a page by id or link: its title, icon, kind, lock, your level on it, where it is (teamspace or your private section), the breadcrumb of parents you can see, its child pages in sidebar order, and its body as ErNation markdown (`content`) with `edited_at`, the time of the last body edit to pass back as `if_unchanged_since` to update-page. Markdown plus tags for what markdown cannot say: <columns><column width="1">…</column></columns>, <details><summary>…</summary>…</details> (toggles), <callout icon="💡" color="gray">…</callout>, a trailing {color="red"} / {color="red_background"} on a block, <span color="…" bg="…">, <u>, <mention-user id="…">Name</mention-user>, <mention-page id="…">, <mention-date start="…"/>, <image/>, <video/>, <audio/>, <file/>, <pdf/>, <bookmark/>, <page id="…">, <page-link id="…">. Children are indented with tabs. Keep tags you do not change as they are. The copy may trail live typing by up to 30 s. / Türkçe: Sayfayı açar: başlık, simge, seviyeniz, yeri, üst ve alt sayfalar ve gövdesi (ErNation markdown, `edited_at` ile; canlı yazımın 30 sn gerisinde olabilir).',
-  inputSchema: z.object({ id: PAGE_ID }),
+    'Open a page by id or link: its title, icon, kind, lock, your level on it, where it is (teamspace or your private section), the breadcrumb of parents you can see, its child pages in sidebar order, and its body as ErNation markdown (`content`) with `edited_at`, the time of the last body edit to pass back as `if_unchanged_since` to update-page. Markdown plus tags for what markdown cannot say: <columns><column width="1">…</column></columns>, <details><summary>…</summary>…</details> (toggles), <callout icon="💡" color="gray">…</callout>, a trailing {color="red"} / {color="red_background"} on a block, <span color="…" bg="…">, <u>, <mention-user id="…">Name</mention-user>, <mention-page id="…">, <mention-date start="…"/>, <image/>, <video/>, <audio/>, <file/>, <pdf/>, <bookmark/>, <page id="…">, <page-link id="…">. Children are indented with tabs. Keep tags you do not change as they are. The copy may trail live typing by up to 30 s. A body over 400,000 characters comes in parts cut between blocks: then `more_content` is true and you call fetch again with `content_offset` = `next_offset`; the parts concatenate to the whole body. / Türkçe: Sayfayı açar: başlık, simge, seviyeniz, yeri, üst ve alt sayfalar ve gövdesi (ErNation markdown, `edited_at` ile; canlı yazımın 30 sn gerisinde olabilir; uzun gövde parçalar hâlinde gelir: `more_content` ise `content_offset` = `next_offset` ile yeniden çağırın).',
+  inputSchema: z.object({
+    id: PAGE_ID,
+    content_offset: z
+      .number()
+      .int()
+      .min(0)
+      .optional()
+      .describe('Where the body part starts (characters): 0 or omitted for the start, else the next_offset of the previous fetch. / Gövde parçasının başı: önceki fetch’in next_offset değeri.'),
+  }),
   annotations: { readOnlyHint: true },
   async run({ db, me, origin }, args) {
     const id = pageId(args.id);
+    const offset = args.content_offset ?? 0;
     const seen = `(a.trashed_at IS NULL AND ${rankOnPageSql('a', '?2')} > 0)`;
     const crumbs = db.prepare(
       `WITH RECURSIVE up(id, depth) AS (
@@ -234,7 +262,7 @@ const fetchTool: ToolDef<z.ZodObject<{ id: typeof PAGE_ID }>> = {
        FROM (SELECT a.id, a.title, a.icon, up.depth, ${seen} AS seen FROM up JOIN pages a ON a.id = up.id) s ORDER BY s.depth`,
     ).bind(id, me.id);
     const children = db.prepare(visibleChildrenSql('c.parent_id = ?1', MAX_CHILDREN + 1)).bind(id, me.id);
-    const { access, extra } = await pageAccess(db, me, id, [crumbs, children, contentStmt(db, id, 'markdown')]);
+    const { access, extra } = await pageAccess(db, me, id, [crumbs, children, contentWindowStmt(db, id, offset, FETCH_PART_CHARS + FETCH_LOOKAHEAD)]);
     if (!access || access.level === 'none' || access.page.trashed_at !== null) fail(404, 'page_not_found');
     const { page, level, principals } = access;
     // Parents the caller can see, nearest first, stopping at the first hidden one (its title never leaves D1).
@@ -267,7 +295,7 @@ const fetchTool: ToolDef<z.ZodObject<{ id: typeof PAGE_ID }>> = {
       breadcrumb: trail,
       children: kids.slice(0, MAX_CHILDREN).map((k) => pageOut(origin, k)),
       more_children: kids.length > MAX_CHILDREN,
-      ...(page.kind === 'database' ? { content: null } : bodyOut(extra[2])),
+      ...(page.kind === 'database' ? { content: null } : await bodyOut(db, id, offset, extra[2])),
     };
   },
 };

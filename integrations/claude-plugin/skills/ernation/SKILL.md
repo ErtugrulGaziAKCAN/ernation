@@ -17,7 +17,7 @@ Reply in the user's language (often Turkish).
 2. **Then act** with the matching tool:
    - create / add pages → `create-pages` (`parent`: `{type: "teamspace", id}`, `{type: "private"}` for "only me", or `{type: "page", id}`)
    - rename, icon, lock → `update-page`
-   - read a page's body → `fetch` (`content`: ErNation markdown, `edited_at`)
+   - read a page's body → `fetch` (`content`: ErNation markdown, `edited_at`); when `more_content` is true, fetch again with `content_offset` = `next_offset` and join the parts as they are
    - write a page's body → `update-page` with `content: {mode: "append" | "replace", markdown}`; for `replace` always pass `if_unchanged_since` = the `edited_at` from `fetch`. On `page_conflict`, merge your change into the returned `current_markdown` and retry with its `edited_at`. New pages take `content` in `create-pages`.
    - move → `move-pages`
    - delete → `trash-page` (30 days in the trash); undo → `restore-page`

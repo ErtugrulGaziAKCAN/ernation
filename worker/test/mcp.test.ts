@@ -4,7 +4,7 @@ import { runTool, TOOL_NAMES } from '../src/mcp/tools';
 import type { AuthUser } from '../src/auth/session';
 import { bootstrapOwner, countingDb, createTeamspace, insertPage, mintToken, newUser, ORIGIN, send, UUID_V4, type Who } from './helpers';
 import { call, initialize, ok, refused, rpc } from './mcp-helpers';
-import { blocksToText, readBlocks, writeBlocks, type Block } from '@ernation/shared';
+import { blocksToMarkdown, blocksToText, markdownToBlocks, readBlocks, writeBlocks, type Block } from '@ernation/shared';
 import type { Env } from '../src/env';
 import { connectRoom, until } from './room-client';
 
@@ -289,6 +289,41 @@ describe('page content', () => {
     const page = await ok(memberToken, 'fetch', { id });
     expect(page.content).toBe(md);
     expect(Date.parse(page.edited_at)).toBeGreaterThan(Date.parse(empty.edited_at) - 1);
+  });
+
+  it('fetch returns a body over 400,000 characters in parts cut between blocks that concatenate to the whole', async () => {
+    const id = await newPage('Çok uzun');
+    const unit = (i: number) => [
+      `Paragraf ${i} 😀 ${'kelime '.repeat(30)}`,
+      '```', `kod ${i}`, '- liste değil', '```',
+      `<details><summary>Açılır ${i}</summary>`, `\tİç ${i}`, '</details>',
+      '| a | b |', '| --- | --- |', `| ${i} | x |`,
+    ].join('\n');
+    const md = blocksToMarkdown(markdownToBlocks(Array.from({ length: 3_600 }, (_, i) => unit(i)).join('\n'), () => crypto.randomUUID()));
+    expect(md.length).toBeGreaterThan(900_000);
+    await env.DB.prepare('UPDATE pages SET content_md = ? WHERE id = ?').bind(md, id).run();
+    const got: string[] = [];
+    let offset = 0;
+    for (let n = 0; n < 10; n++) {
+      const r = await ok(memberToken, 'fetch', { id, content_offset: offset });
+      got.push(r.content);
+      expect(Array.from(r.content as string).length).toBeLessThanOrEqual(400_000);
+      if (!r.more_content) {
+        expect(r).not.toHaveProperty('next_offset');
+        break;
+      }
+      expect(r.next_offset).toBeGreaterThan(offset);
+      offset = r.next_offset;
+    }
+    expect(got.length).toBeGreaterThan(2);
+    expect(got.join('')).toBe(md);
+    // Every part is whole blocks: together they hold exactly the body's top-level blocks.
+    const count = (x: string) => markdownToBlocks(x, () => crypto.randomUUID()).length;
+    expect(got.reduce((n, x) => n + count(x), 0)).toBe(count(md));
+    const past = await ok(memberToken, 'fetch', { id, content_offset: 10_000_000 });
+    expect(past).toMatchObject({ content: '', more_content: false });
+    expect(past).not.toHaveProperty('next_offset');
+    expect((await ok(memberToken, 'fetch', { id: (await newPage('Kısa')) })).more_content).toBe(false);
   });
 
   it('update-page append', async () => {
