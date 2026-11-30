@@ -865,3 +865,69 @@ describe('change_type of a computed value converts what the actor reads (P4-R68)
     expect(his.both).toEqual({ adlar: text('Açık, Gizli'), birlesik: text('Açık,Gizli') });
   });
 });
+
+describe('change_type into options with values the actor cannot see is refused (P4-R69)', () => {
+  const writeProps = async (who: Who, row: string, values: Record<string, unknown>) =>
+    expect((await send('PATCH', `/api/pages/${row}/properties`, who, { values })).status).toBe(200);
+
+  /**
+   * ali's database shared at full with `actor`: a stored text `Metin`, a formula `Kendi` = prop("Ad"),
+   * a formula `E` over the emails in `Kişi`; rows "Açık" and, with `hidden`, row "SIRBAŞLIK" with its
+   * own ACL (ali only).
+   */
+  async function build(actor: Who, opts: { hidden: boolean; person?: Who }) {
+    const db = (await createDb(ali, await pageFor([[ali, 'full'], [actor, 'full']]))).page.id;
+    const s1 = await ops(ali, db, [{ op: 'add', property: { name: 'Metin', type: 'rich_text' } }, { op: 'add', property: { name: 'Kişi', type: 'people' } }]);
+    const s2 = await ops(ali, db, [
+      { op: 'add', property: { name: 'Kendi', type: 'formula', config: { expression: 'prop("Ad")' } } },
+      { op: 'add', property: { name: 'E', type: 'formula', config: { expression: 'prop("Kişi").map(current.email()).join(",")' } } },
+    ]);
+    const [metin, kisi] = [prop(s1.schema, 'Metin').id, prop(s1.schema, 'Kişi').id];
+    const open_ = await newRow(ali, db, 'Açık');
+    await writeProps(ali, open_, { [metin]: text('açık metin'), ...(opts.person ? { [kisi]: [opts.person.id] } : {}) });
+    if (opts.hidden) {
+      const secret = await newRow(ali, db, 'SIRBAŞLIK');
+      await writeProps(ali, secret, { [metin]: text('SIRMETİN') });
+      await e.DB.batch([
+        e.DB.prepare(`UPDATE pages SET acl_id = 'c:' || id, perm_custom = 1 WHERE id = ?1`).bind(secret),
+        e.DB.prepare('INSERT INTO acl_grants (acl_id, principal, level) VALUES (?, ?, ?)').bind(`c:${secret}`, `u:${ali.id}`, 'full'),
+      ]);
+    }
+    return { db, metin, kendi: prop(s2.schema, 'Kendi').id, e: prop(s2.schema, 'E').id };
+  }
+
+  it.each(['select', 'multi_select', 'status'] as const)('a guest and a member converting a formula or a stored text into %s with a hidden row are refused; the schema is unchanged', async (type) => {
+    const misafir = await newUser(owner, `misafir-sec-${type}@veritabani.test`, 'guest');
+    for (const actor of [misafir, can]) {
+      const x = await build(actor, { hidden: true });
+      const before = await schemaOf(x.db);
+      for (const id of [x.kendi, x.metin]) {
+        const res = await patch(actor, x.db, [{ op: 'change_type', id, type }]);
+        const body = await res.text();
+        expect(res.status, body).toBe(409);
+        expect(JSON.parse(body).code).toBe('conversion_restricted');
+        expect(body).not.toContain('SIR');
+      }
+      expect(await schemaOf(x.db)).toEqual(before);
+    }
+  });
+
+  it.each(['select', 'multi_select', 'status'] as const)('a value masked by what it read (an email the guest may not list) refuses a conversion into %s; the owner converts it', async (type) => {
+    const misafir = await newUser(owner, `misafir-mask-${type}@veritabani.test`, 'guest');
+    const x = await build(misafir, { hidden: false, person: bea });
+    const res = await patch(misafir, x.db, [{ op: 'change_type', id: x.e, type }]);
+    expect(res.status).toBe(409);
+    expect(JSON.parse(await res.text()).code).toBe('conversion_restricted');
+    const own = await ops(ali, x.db, [{ op: 'change_type', id: x.e, type }]);
+    expect(JSON.stringify(prop(own.schema, 'E').config)).toContain('bea@veritabani.test');
+  });
+
+  it.each(['select', 'multi_select', 'status'] as const)('with no hidden rows a guest converts a formula and a stored text into %s', async (type) => {
+    const misafir = await newUser(owner, `misafir-ok-${type}@veritabani.test`, 'guest');
+    const x = await build(misafir, { hidden: false });
+    const out = await ops(misafir, x.db, [{ op: 'change_type', id: x.kendi, type }, { op: 'change_type', id: x.metin, type }]);
+    const names = (id: string) => (prop(out.schema, out.schema.properties.find((p) => p.id === id)!.name).config as { options: { name: string }[] }).options.map((o) => o.name);
+    expect(names(x.kendi)).toContain('Açık');
+    expect(names(x.metin)).toContain('açık metin');
+  });
+});

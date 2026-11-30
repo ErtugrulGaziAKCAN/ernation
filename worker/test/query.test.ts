@@ -671,4 +671,44 @@ describe('emails a formula reads, per reader (P4-R65, P4-R67)', () => {
     expect(after.calls).toBe(2);
     expect(JSON.parse((after.r as { value: string }).value).row.values[eP]).toEqual(restricted);
   });
+
+  it('a warm write whose answer reads the writer’s own email (last edited by, created by) stays at 2 D1 calls (P4-R69 I1)', async () => {
+    const { id: db } = await newDb(ali, 'Düzenleyenler', [{ name: 'Not', type: 'number' }], [[bea, 'edit_content'], [misafir, 'edit_content']]);
+    const s1 = await ops(ali, db, [
+      { op: 'add', property: { name: 'Düzenleyen', type: 'last_edited_by' } },
+      { op: 'add', property: { name: 'Oluşturan', type: 'created_by' } },
+    ]);
+    const s = await ops(ali, db, [
+      { op: 'add', property: { name: 'DE', type: 'formula', config: { expression: 'prop("Düzenleyen").email()' } } },
+      { op: 'add', property: { name: 'OE', type: 'formula', config: { expression: 'prop("Oluşturan").email()' } } },
+    ]);
+    void s1;
+    const [row] = await rows(ali, db, [{ title: 'Satır' }]);
+    const not = pid(s, 'Not');
+    const counted = <T>(fn: (inst: Workspace) => Promise<T>) =>
+      runInDurableObject(workspaceStub(), async (inst: Workspace) => {
+        const holder = inst as unknown as { env: Env };
+        const real = holder.env;
+        const c = countingDb(real.DB);
+        holder.env = { ...real, DB: c.db };
+        try {
+          const r = await fn(inst);
+          return { r, calls: c.calls() };
+        } finally {
+          holder.env = real;
+        }
+      });
+    // Editors alternate: each write's answer reads a new editor's email, the writer's own.
+    for (const [who, n] of [[bea, 1], [misafir, 2], [ali, 3], [bea, 4]] as const) {
+      const out = await counted((inst) => inst.writeValues(agentOf(who), row!.id, { [not]: n }));
+      expect(out.calls, who.id).toBe(2);
+      const answer = JSON.parse((out.r as { value: string }).value).row as RowOut;
+      expect(answer.values[pid(s, 'DE')]).toEqual({ t: 'text', v: who === ali ? 'ali@sorgu.test' : who === bea ? 'bea@sorgu.test' : 'misafir-eposta@sorgu.test' });
+    }
+    // A create by the guest: its own email as the creator's.
+    const made = await counted((inst) => inst.createRows(agentOf(misafir), db, [{ title: 'Yeni' }]));
+    expect(made.calls).toBe(2);
+    const created = JSON.parse((made.r as { value: string }).value).rows[0] as RowOut;
+    expect(created.values[pid(s, 'OE')]).toEqual({ t: 'text', v: 'misafir-eposta@sorgu.test' });
+  });
 });

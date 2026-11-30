@@ -22,7 +22,7 @@ import {
   type Sort,
   type StatusConfig,
 } from '@ernation/shared';
-import { pageAccess, rankOf, rankOnPageSql, UUID } from '../acl/acl';
+import { myAclsSql, pageAccess, rankOf, rankOnPageSql, UUID } from '../acl/acl';
 import { listableUserSql } from '../users/routes';
 import { insertChangesSql, SEQ_BASE } from '../changes';
 import { parentItemOf, ROW_COLUMNS, type DbCacheStore, type PageRowOut } from './cache';
@@ -81,7 +81,7 @@ const UNTITLED = 'Adsız';
 
 /** The HTTP status of a schema refusal (Task 1's codes). */
 export function schemaStatus(code: ErrorCode): number {
-  if (code === 'property_name_taken' || code === 'unique_id_exists' || code === 'unique_id_prefix_taken' || code === 'page_locked') return 409;
+  if (code === 'property_name_taken' || code === 'unique_id_exists' || code === 'unique_id_prefix_taken' || code === 'page_locked' || code === 'conversion_restricted') return 409;
   if (code === 'property_not_found' || code === 'page_not_found') return 404;
   if (code === 'forbidden') return 403;
   return 400;
@@ -205,9 +205,15 @@ export type ActorView = {
   stmts(retyped: string[]): D1PreparedStatement[];
   /**
    * After the access check (`own`: the actor's rank on the database's ACL, which most rows share):
-   * per row of `rows`, the values of `props` the actor may read (a masked one is absent).
+   * per row of `rows`, the values of `props` the actor may read (`values`; a masked one is absent)
+   * and the properties masked by what they read (`masked`).
    */
-  values(res: D1Result[], props: ReadonlySet<string>, rows: PageRowOut[], own: { acl: string; rank: number }): Promise<Map<string, Record<string, unknown>>>;
+  values(
+    res: D1Result[],
+    props: ReadonlySet<string>,
+    rows: PageRowOut[],
+    own: { acl: string; rank: number },
+  ): Promise<{ values: Map<string, Record<string, unknown>>; masked: Map<string, Set<string>> }>;
 };
 
 /**
@@ -266,7 +272,7 @@ export async function updateSchema(
          UNION SELECT value FROM json_each(?2))`,
     ).bind(dbId, JSON.stringify([...newTargets]), by.id),
   ];
-  const at = { dependants: -1, rows: -1, titles: -1, users: -1, prefixes: -1, view: -1 };
+  const at = { dependants: -1, rows: -1, titles: -1, users: -1, prefixes: -1, view: -1, ranks: -1 };
   if (renames || reshapes) {
     // Every database that can reach this one through relations (P4-R31: read in the op's batch,
     // cached or not). The LIKE prefilter keeps json_each off schemas that never name the id.
@@ -308,6 +314,14 @@ export async function updateSchema(
     extra.push(d1.prepare(`SELECT uid_prefix FROM databases WHERE page_id <> ?1 AND uid_prefix IN (SELECT value FROM json_each(?2))`).bind(dbId, JSON.stringify([...prefixes])));
   }
 
+  // A type change into options must not build them from rows the actor cannot see (P4-R69): the
+  // actor's rank on every row ACL of the database rides in this batch.
+  if (list.some((o) => o.op === 'change_type' && OPTION_TYPES.has(o.type))) {
+    at.ranks = extra.length;
+    extra.push(
+      d1.prepare(`SELECT acl_id, r FROM (${myAclsSql('?1')}) WHERE acl_id IN (SELECT acl_id FROM pages WHERE parent_id = ?2 AND kind = 'row')`).bind(by.id, dbId),
+    );
+  }
   // A computed value the type change converts is read as the actor reads it (P4-R68); on a warm
   // DO its catch-up and the actor's ranks ride in this batch.
   const viewStmts = retyped.length > 0 && view ? view.stmts(retyped) : [];
@@ -343,10 +357,32 @@ export async function updateSchema(
       return p && (p.type === 'formula' || p.type === 'rollup') ? [p.id] : [];
     }),
   );
+  const seen = computedRetyped.size === 0
+    ? { values: new Map<string, Record<string, unknown>>(), masked: new Map<string, Set<string>>() }
+    : view
+      ? await view.values(at.view >= 0 ? res.slice(at.view, at.view + viewStmts.length) : [], computedRetyped, read, { acl: access.page.acl_id, rank: rankOf(access.level) })
+      : null;
+  // Into options (P4-R69): a value in a row the actor cannot see, or one masked by what it read,
+  // would become an option every reader of the schema sees, and emptying it would destroy what
+  // others see. Such a conversion is refused. Option-typed sources only reuse the names the schema
+  // already shows. Without a view (no masking), every computed value counts as masked.
+  if (at.ranks >= 0) {
+    const seeing = new Set(((res[at.ranks]?.results ?? []) as { acl_id: string; r: number }[]).filter((x) => x.r > 0).map((x) => x.acl_id));
+    for (const o of list) {
+      if (o.op !== 'change_type' || !OPTION_TYPES.has(o.type)) continue;
+      const p = find(A.schema, o.id);
+      if (!p || OPTION_TYPES.has(p.type) || p.type === 'title') continue;
+      const computed = p.type === 'formula' || p.type === 'rollup';
+      for (const raw of read) {
+        const r = rows.get(raw.id)!;
+        const unseen = !seeing.has(raw.acl_id) || (computed && (!seen || seen.masked.get(raw.id)?.has(p.id) === true));
+        if (unseen && !emptySource(sourceValue(p, r))) return refuse(409, 'conversion_restricted', { property: p.name });
+      }
+    }
+  }
   if (computedRetyped.size > 0) {
-    const seen = view ? await view.values(at.view >= 0 ? res.slice(at.view, at.view + viewStmts.length) : [], computedRetyped, read, { acl: access.page.acl_id, rank: rankOf(access.level) }) : new Map<string, Record<string, unknown>>();
     for (const [id, r] of rows) {
-      const mine = seen.get(id);
+      const mine = seen?.values.get(id);
       r.computed = { ...r.computed };
       for (const p of computedRetyped) {
         if (mine && Object.hasOwn(mine, p)) r.computed[p] = mine[p];
@@ -786,6 +822,19 @@ function rename(ctx: Ctx, prop: PropertyDef, name: string): void {
  * The value `from` has in a row, wherever it lives: stored values in `props`; the page columns of
  * the automatic types; formula and rollup results in `computed` (displayText's contract).
  */
+/** A source value with nothing in it: no text, no items, an empty or error result (anything else counts, P4-R69). */
+function emptySource(v: unknown): boolean {
+  if (v === null || v === undefined) return true;
+  if (typeof v === 'string') return v.trim() === '';
+  if (Array.isArray(v)) return v.every((x) => (isObj(x) && typeof x.text === 'string' ? x.text.trim() === '' : emptySource(x)));
+  if (isObj(v) && typeof v.t === 'string') {
+    if (v.t === 'empty' || v.t === 'error') return true;
+    if (v.t === 'text') return typeof v.v === 'string' && v.v.trim() === '';
+    if (v.t === 'list') return Array.isArray(v.v) && v.v.every(emptySource);
+  }
+  return false;
+}
+
 function sourceValue(from: PropertyDef, r: RowWork): unknown {
   switch (from.type) {
     case 'created_time':

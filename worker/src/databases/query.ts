@@ -90,7 +90,13 @@ export class Visibility {
   /** Every person the reader may list, when the read has the whole set (an agent's): nothing is then asked. */
   private everyone: ReadonlySet<string> | null = null;
 
-  constructor(private readonly store: DbCacheStore) {}
+  /** `self`: the reader, who may always list themselves (list-users' set): their own email needs no lookup (P4-R69 I1). */
+  constructor(
+    private readonly store: DbCacheStore,
+    self?: string,
+  ) {
+    if (self !== undefined) this.people.set(self, true);
+  }
 
   /** The rank an access check already gave (the Worker's, or the DO's own on the subject row). */
   vouch(acl: string, rank: number): void {
@@ -355,7 +361,7 @@ export async function presentRows(
   people: KnownPeople,
 ): Promise<RowOut[]> {
   ctx.computer.touchAll(ctx.store.component([db.id]));
-  const vis = new Visibility(ctx.store);
+  const vis = new Visibility(ctx.store, by.id);
   vis.vouch(vouched.acl, vouched.rank);
   vis.know(known);
   vis.knowPeople(people);
@@ -380,7 +386,7 @@ export async function presentAgentRows(
 ): Promise<Record<string, unknown>[]> {
   const comp = ctx.store.component([db.id]);
   ctx.computer.touchAll(comp);
-  const vis = new Visibility(ctx.store);
+  const vis = new Visibility(ctx.store, by.id);
   vis.vouch(vouched.acl, vouched.rank);
   vis.know(known);
   // As presentRows: on a warm cache the write's read batch looked every rank up, and the account
@@ -493,7 +499,7 @@ async function load(
  */
 export function actorView(ctx: RowsCtx, by: Caller, dbId: string): ActorView {
   const { store, computer } = ctx;
-  const vis = new Visibility(store);
+  const vis = new Visibility(store, by.id);
   let batch: ReturnType<typeof readBatch> | null = null;
   return {
     stmts(retyped) {
@@ -509,9 +515,13 @@ export function actorView(ctx: RowsCtx, by: Caller, dbId: string): ActorView {
       await catchUp(ctx, ensured, comp, SYSTEM);
       computer.touchAll(comp);
       const out = new Map<string, Record<string, unknown>>();
+      const masked = new Map<string, Set<string>>();
       const db = store.get(dbId);
-      // Nothing to mask with: every value converts as empty.
-      if (!db) return out;
+      // Nothing to mask with: every value converts as empty, and counts as masked.
+      if (!db) {
+        for (const r of rows) masked.set(r.id, new Set(props));
+        return { values: out, masked };
+      }
       const now = Date.now();
       const overrides = new Map<string, Override>();
       const picked = rows.map((r) => {
@@ -527,11 +537,12 @@ export function actorView(ctx: RowsCtx, by: Caller, dbId: string): ActorView {
         const mine: Record<string, unknown> = {};
         for (const p of props) {
           const v = computed[p];
-          if (v !== undefined && !(v.t === 'error' && v.code === 'restricted')) mine[p] = v;
+          if (v?.t === 'error' && v.code === 'restricted') (masked.get(row.id) ?? masked.set(row.id, new Set()).get(row.id)!).add(p);
+          else if (v !== undefined) mine[p] = v;
         }
         out.set(row.id, mine);
       }
-      return out;
+      return { values: out, masked };
     },
   };
 }
@@ -763,7 +774,7 @@ export function queryRows(ctx: RowsCtx, by: Caller, dbId: string, input: unknown
     const common = commonOf(input, ctx.computer.tz);
     const weekStart = (input.week_start ?? 'monday') as WeekStart;
     const { store, computer } = ctx;
-    const vis = new Visibility(store);
+    const vis = new Visibility(store, by.id);
     // The ACLs of the rows the DO holds ride in the read batch; a row new to the DO may need one more call.
     const before = store.get(dbId);
     const known = before ? [...aclsOf(store, before.schema, before.rows.values())].filter((a) => a !== before.page.acl_id) : [];
@@ -873,7 +884,7 @@ export function readRows(
     const { store, computer, d1 } = ctx;
     const wanted = [...new Set(ids as string[])].filter((id) => UUID.test(id));
     if (wanted.length === 0) return refuse(404, 'page_not_found');
-    const vis = new Visibility(store);
+    const vis = new Visibility(store, by.id);
     const cached = wanted.flatMap((id) => store.findRow(id) ?? []);
     // Every wanted page by id (one row each): a row the cache holds may be trashed by now, and the
     // catch-up then drops it from the cache.
