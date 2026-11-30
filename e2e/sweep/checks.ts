@@ -259,8 +259,7 @@ export async function domFindings(
      * outside of. A scroll container (or the page, when it scrolls) can bring it back; a plain
      * clip or the edge of a window that does not scroll cannot.
      */
-    const visibleRect = (el: Element) => {
-      const r = el.getBoundingClientRect();
+    const visibleRect = (el: Element, r: DOMRect) => {
       const cx = (r.left + r.right) / 2;
       const cy = (r.top + r.bottom) / 2;
       let { left, right, top, bottom } = r;
@@ -290,22 +289,38 @@ export async function domFindings(
       bottom = Math.min(bottom, innerHeight);
       return { left, right, top, bottom, cx, cy, hidden };
     };
-    const rects = new Map(controls.map((el) => [el, visibleRect(el)] as const));
+    /**
+     * The boxes of a control: one, or one per line for an inline element broken over lines (a
+     * wrapped link). Its bounding box would span both lines, with a centre that is not on it.
+     */
+    const boxesOf = (el: Element): DOMRect[] => {
+      const lines = [...el.getClientRects()].filter((r) => r.width > 0 && r.height > 0);
+      return style(el).display === 'inline' && lines.length > 1 ? lines : [el.getBoundingClientRect()];
+    };
+    const rects = new Map(controls.map((el) => [el, boxesOf(el).map((r) => visibleRect(el, r))] as const));
     const reportedPairs = new Set<string>();
     const pairKey = (a: Element, b: Element) => [describe(a), describe(b)].sort().join(' | ');
 
+    /** True when one of the boxes' centres is the control itself (or its label) at the top. */
+    const onTop = (el: Element, box: { cx: number; cy: number }) => {
+      const hit = document.elementFromPoint(box.cx, box.cy);
+      if (!hit || hit === el || el.contains(hit)) return true;
+      const labels = (el as HTMLInputElement).labels;
+      return !!labels && [...labels].some((l) => l.contains(hit));
+    };
     for (const el of controls) {
       counted.interactive++;
-      const { cx, cy, hidden } = rects.get(el)!;
+      const boxes = rects.get(el)!;
+      const shownBoxes = boxes.filter((b) => b.hidden === 'no');
       // Scrolled out of view is fine; cut off with nothing to scroll is not.
-      if (hidden === 'scrolled') {
-        counted.offscreen++;
+      if (shownBoxes.length === 0) {
+        if (boxes.some((b) => b.hidden === 'scrolled')) counted.offscreen++;
+        else findings.push({ check: 'reachable', detail: `${describe(el)} is outside the window or cut off by an overflow, and nothing scrolls to it` });
         continue;
       }
-      if (hidden === 'cut') {
-        findings.push({ check: 'reachable', detail: `${describe(el)} is outside the window or cut off by an overflow, and nothing scrolls to it` });
-        continue;
-      }
+      // Reachable when the centre of any of its lines is the control (each line is checked).
+      if (shownBoxes.some((b) => onTop(el, b))) continue;
+      const { cx, cy } = shownBoxes[0]!;
       const hit = document.elementFromPoint(cx, cy);
       if (!hit || hit === el || el.contains(hit)) continue;
       const labels = (el as HTMLInputElement).labels;
@@ -331,13 +346,20 @@ export async function domFindings(
         const b = controls[j]!;
         if (a.contains(b) || b.contains(a) || layerOf(a) !== layerOf(b)) continue;
         // The visible parts only: a row scrolled under the sidebar's top part is not on top of it.
-        const ra = rects.get(a)!;
-        const rb = rects.get(b)!;
-        const area = (r: typeof ra) => Math.max(0, r.right - r.left) * Math.max(0, r.bottom - r.top);
-        const w = Math.min(ra.right, rb.right) - Math.max(ra.left, rb.left);
-        const h = Math.min(ra.bottom, rb.bottom) - Math.max(ra.top, rb.top);
+        // Line by line for controls broken over lines.
+        type Box = ReturnType<typeof visibleRect>;
+        const area = (r: Box) => Math.max(0, r.right - r.left) * Math.max(0, r.bottom - r.top);
+        let w = 0;
+        let h = 0;
+        for (const ra of rects.get(a)!) {
+          for (const rb of rects.get(b)!) {
+            const bw = Math.min(ra.right, rb.right) - Math.max(ra.left, rb.left);
+            const bh = Math.min(ra.bottom, rb.bottom) - Math.max(ra.top, rb.top);
+            if (bw <= 2 || bh <= 2 || bw * bh <= 0.3 * Math.min(area(ra), area(rb))) continue;
+            if (bw * bh > w * h) [w, h] = [bw, bh];
+          }
+        }
         if (w <= 2 || h <= 2) continue;
-        if (w * h <= 0.3 * Math.min(area(ra), area(rb))) continue;
         const key = pairKey(a, b);
         if (reportedPairs.has(key)) continue;
         reportedPairs.add(key);

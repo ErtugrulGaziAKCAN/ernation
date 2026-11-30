@@ -1,0 +1,1244 @@
+import {
+  blocksToMarkdown, copyFragment, FRAGMENT, hasSubpageBlock, markdownToBlocks, removeSubpageBlocks, MAX_CONTENT_JSON_BYTES, MAX_MARKDOWN_CHARS, parseBlocks, readBlocks, structureProblem, writeBlocks,
+  type Block,
+} from '@ernation/shared';
+import * as decoding from 'lib0/decoding';
+import * as encoding from 'lib0/encoding';
+import { getServerByName, type Connection, type ConnectionContext, type WSMessage } from 'partyserver';
+import { YServer } from 'y-partyserver';
+import * as awarenessProtocol from 'y-protocols/awareness';
+import * as syncProtocol from 'y-protocols/sync';
+import * as Y from 'yjs';
+import type { Env } from '../env';
+import { checkRoomAccessMany, IDENTITY_HEADER, parseIdentity, roomWrite, type RoomIdentity } from './access';
+import { copyFits, flushStatements } from './flush';
+import { copyBackoff, dueWork, newClock, nextAlarm, type RoomClock } from './schedule';
+import { roomTiming, type RoomTiming } from './timing';
+
+/** DO SQLite keeps a value up to 2 MB; the Yjs state is stored in 1 MiB chunks. */
+const CHUNK = 1_048_576;
+/**
+ * The most a room's document may hold in memory (its encoded Yjs state): an update from a writer
+ * that would push it past this is refused, and that connection becomes read-only with the "too
+ * large" state (F6). A DO has 128 MB of memory; far below it, the state still loads on a wake and
+ * a version restore can bring the page back.
+ */
+export const ROOM_MAX_DOC_BYTES = 8 * 1024 * 1024;
+
+/** Transaction origin of the D1 seed: not an edit (nothing to copy back, no snapshot). */
+const SEED = 'seed';
+/** Transaction origin of loading the stored state on a wake. */
+const LOAD = Symbol('load');
+
+/** WebSocket readyState OPEN. */
+const OPEN = 1;
+/** y-protocols message kinds. */
+const MESSAGE_SYNC = 0;
+const MESSAGE_AWARENESS = 1;
+/** y-partyserver keeps the awareness client ids a connection controls in its state under this key. */
+const AWARENESS_IDS = '__ypsAwarenessIds';
+
+/** Failed snapshot batches in a row after which the snapshot is given up until the next edit (a failing copy is never given up). */
+const MAX_TRIES = 3;
+/** D1 refusing a value or row as too large: retrying cannot help. */
+const TOO_BIG = /TOOBIG|too big/i;
+
+type Due = { flushed: boolean; snapshot: boolean };
+/**
+ * What became of the D1 copy in one run: `none` (nothing to copy), `written`, `retrying` (a D1
+ * failure: the alarm retries it with a backoff, `copyBackoff`, until it lands), `refused` (D1 can
+ * never hold it: too large, unreadable, or D1 refused the row as too big).
+ */
+type CopyOutcome = 'none' | 'written' | 'retrying' | 'refused';
+type Run = Due & { copy: CopyOutcome };
+const NOTHING: Run = { flushed: false, snapshot: false, copy: 'none' };
+
+/** A content write from outside an open editor (REST, MCP, a new child page; spec §8). */
+export type WriteContentRequest = {
+  /** The page id, the room's name: the caller uses a plain stub (one call, no `getServerByName`) and the room names itself. */
+  pageId: string;
+  /**
+   * `link_subpage` / `unlink_subpage` (F7): page `subpage.pageId` moved under this page or away
+   * from it, so its subpage block is added (only if the page has none) or every one removed.
+   */
+  mode: 'replace' | 'append' | 'link_subpage' | 'unlink_subpage';
+  /** The child page of `link_subpage` / `unlink_subpage`, and the block's label. */
+  subpage?: { pageId: string; label?: string };
+  /** ErNation markdown (converted in the room, so the Worker's CPU stays small)… */
+  markdown?: string;
+  /** …or BlockNote blocks, untrusted JSON checked here. Exactly one of the two. */
+  blocks?: unknown[];
+  /** The user the write is attributed to. */
+  actor: string;
+  /** Refuse with `page_conflict` when the content changed after this time (ms). */
+  ifUnchangedSince?: number;
+};
+
+export type WriteContentResult =
+  | { ok: true; editedAt: number }
+  | { ok: false; code: 'page_conflict'; editedAt: number; markdown: string }
+  | { ok: false; code: 'page_content_frozen' | 'page_content_full' | 'content_too_large' | 'content_save_retry' | 'invalid_content' | 'page_not_found' };
+
+/** The user id in a transaction origin (`{ uid }`, used by server-side writes from Task 4 on). */
+function originUid(origin: unknown): string | null {
+  if (origin && typeof origin === 'object' && 'uid' in origin && typeof origin.uid === 'string') return origin.uid;
+  return null;
+}
+
+function connectionUid(connection: Connection): string | null {
+  const state = connection.state as { uid?: unknown } | null;
+  return typeof state?.uid === 'string' ? state.uid : null;
+}
+
+/** The identity the Worker route gave the connection (kept in its state across hibernation). */
+const identityOf = (connection: Connection): RoomIdentity | null => parseIdentity(connection.state);
+
+/** A sync step 1: asks the client for every update the room lacks. */
+function syncStep1(doc: Y.Doc): Uint8Array {
+  const e = encoding.createEncoder();
+  encoding.writeVarUint(e, MESSAGE_SYNC);
+  syncProtocol.writeSyncStep1(e, doc);
+  return encoding.toUint8Array(e);
+}
+
+/** A sync update message carrying `update`. */
+function updateMessage(update: Uint8Array): Uint8Array {
+  const e = encoding.createEncoder();
+  encoding.writeVarUint(e, MESSAGE_SYNC);
+  syncProtocol.writeUpdate(e, update);
+  return encoding.toUint8Array(e);
+}
+
+/** An awareness message carrying the encoded awareness update `update`. */
+function awarenessMessage(update: Uint8Array): Uint8Array {
+  const e = encoding.createEncoder();
+  encoding.writeVarUint(e, MESSAGE_AWARENESS);
+  encoding.writeVarUint8Array(e, update);
+  return encoding.toUint8Array(e);
+}
+
+/** The awareness client ids connection `c` controls (y-partyserver tracks them in its state). */
+function awarenessIdsOf(c: Connection): number[] {
+  const ids = (c.state as Record<string, unknown> | null)?.[AWARENESS_IDS];
+  return Array.isArray(ids) ? (ids as number[]) : [];
+}
+
+/** Sends, ignoring a socket that is closing. */
+function sendQuietly(connection: Connection, m: Uint8Array | string): void {
+  try {
+    connection.send(m);
+  } catch {
+    // closing
+  }
+}
+
+/** Closes a socket that may already be closing. */
+function closeQuietly(connection: Connection, code: number, reason: string): void {
+  try {
+    connection.close(code, reason);
+  } catch {
+    // already closing
+  }
+}
+
+/** Only the kind of a failure is logged, never its message (a parse error can quote page content). */
+const errorKind = (e: unknown) => (e instanceof Error ? e.name : typeof e);
+
+async function gzip(data: Uint8Array): Promise<ArrayBuffer> {
+  const stream = new Response(data).body!.pipeThrough(new CompressionStream('gzip'));
+  return new Response(stream).arrayBuffer();
+}
+
+/** A D1 BLOB as the binding returns it (an array of byte values) or as bytes. */
+export function blobBytes(blob: ArrayBuffer | ArrayLike<number>): Uint8Array {
+  return blob instanceof ArrayBuffer ? new Uint8Array(blob) : Uint8Array.from(blob);
+}
+
+async function gunzip(data: Uint8Array): Promise<Uint8Array> {
+  const stream = new Response(data).body!.pipeThrough(new DecompressionStream('gzip'));
+  return new Uint8Array(await new Response(stream).arrayBuffer());
+}
+
+/** Why `PageRoom.restore` refused. */
+export const RESTORE_REFUSALS = [
+  'version_not_found', 'page_not_found', 'page_content_full', 'content_save_retry', 'restore_unsaved', 'restore_busy',
+] as const;
+export type RestoreRefusal = (typeof RESTORE_REFUSALS)[number];
+/**
+ * `state`: the room document's client id and its clock right after the restore's transaction (which
+ * inserted items of that client); a client's live document has the restored state once its state
+ * vector reaches that clock. Null when the transaction inserted nothing (no way to tell).
+ */
+export type RestoreResult = { ok: true; editedAt: number; state: { client: number; clock: number } | null } | { ok: false; code: RestoreRefusal };
+
+/** Saves of the current state a restore tries while people keep typing, before it gives up (`restore_busy`). */
+const RESTORE_SAVE_TRIES = 5;
+
+/** A refusal inside `restoreNow`, turned into the RPC's `{ ok: false }` answer (an error thrown over RPC is logged as uncaught). */
+class Refused extends Error {
+  constructor(readonly code: RestoreRefusal) {
+    super(code);
+  }
+}
+const refuse = (code: RestoreRefusal): never => {
+  throw new Refused(code);
+};
+
+/** Every block id in `blocks` and below. */
+function idsOf(blocks: Block[], into = new Set<string>()): Set<string> {
+  const stack = [...blocks];
+  while (stack.length > 0) {
+    const b = stack.pop()!;
+    into.add(b.id);
+    stack.push(...b.children);
+  }
+  return into;
+}
+
+/** `added` with new ids for blocks whose id the page already has (BlockNote ids are unique per document). */
+function freshIds(added: Block[], existing: Block[]): Block[] {
+  const taken = idsOf(existing);
+  if (taken.size === 0) return added;
+  const renew = (b: Block): Block => ({ ...b, id: taken.has(b.id) ? crypto.randomUUID() : b.id, children: b.children.map(renew) });
+  return added.map(renew);
+}
+
+/**
+ * The live document of one page (spec §9, spike `spikes/yjs-room`): a hibernating y-partyserver
+ * room whose Yjs state lives in this Durable Object's SQLite. It copies the content to D1
+ * (`flushStatements`) at most every 30 s while it changes and when the last client leaves,
+ * and writes gzip Yjs version snapshots to D1 `history` 2 min after the last edit, at the
+ * latest 10 min after the first one (`schedule.ts`). Its name is the page id.
+ */
+export class PageRoom extends YServer {
+  static options = { hibernate: true };
+  static callbackOptions = { debounceWait: 2000, debounceMaxWait: 30000 };
+
+  clock: RoomClock = newClock();
+  timing: RoomTiming = roomTiming(this.roomEnv);
+  /** How old a connection's access check may be before its next message reads it again (tests set 0). */
+  recheckMs: number = this.timing.recheckMs;
+  /** The user whose socket message is being applied (set around `handleMessage`). */
+  editor: string | null = null;
+  /** The in-memory cap of the document (tests set a small one). */
+  maxDocBytes: number = ROOM_MAX_DOC_BYTES;
+  /** The encoded state's size when last measured (a save, a load), and the bytes of updates applied since: an upper bound of its size now. */
+  private docBytes = 0;
+  private grownBytes = 0;
+
+  /** The in-memory document changed since the last save to DO storage. */
+  private localDirty = false;
+  private listening = false;
+  private purged = false;
+  /** Warnings already logged by this instance: once per room wake. */
+  private warned = new Set<string>();
+  /** runDue calls run one after another (an alarm can arrive while a close flush awaits D1). */
+  private running: Promise<unknown> = Promise.resolve();
+  /** Per connection id: the tail of its messages waiting behind an access recheck. */
+  private queues = new Map<string, Promise<void>>();
+  /** Per connection id: its running access recheck (true: it may go on). */
+  private checks = new Map<string, Promise<boolean>>();
+  /**
+   * Per connection id under recheck: the document updates held back from it until the check
+   * resolves (sent then, merged, or dropped with the socket). Such a connection gets no content
+   * or presence meanwhile: `getConnections` leaves it out of the library's broadcasts.
+   */
+  private held = new Map<string, Uint8Array[]>();
+  /** Held connections that missed a `too_large` broadcast. */
+  private heldTooLarge = new Set<string>();
+  /** Held connections that missed a `meta` broadcast: the last one they missed. */
+  private heldMeta = new Map<string, string>();
+  /** Held connections that missed a `fits` broadcast (the D1 copy is current again). */
+  private heldFits = new Set<string>();
+  /** Held connections that missed the end of the frozen state (a restore): told at their recheck. */
+  private heldThaw = new Set<string>();
+
+
+  private get roomEnv(): Env {
+    return this.env as unknown as Env;
+  }
+
+  /** Runs on every wake and redeploy, so it must be idempotent. */
+  async onLoad(): Promise<void> {
+    const sql = this.ctx.storage.sql;
+    sql.exec('CREATE TABLE IF NOT EXISTS ydoc (i INTEGER PRIMARY KEY, data BLOB NOT NULL)');
+    sql.exec('CREATE TABLE IF NOT EXISTS clock (id INTEGER PRIMARY KEY CHECK (id = 1), json TEXT NOT NULL)');
+    sql.exec('CREATE TABLE IF NOT EXISTS page_meta (id INTEGER PRIMARY KEY CHECK (id = 1), at INTEGER NOT NULL, json TEXT NOT NULL)');
+    const saved = sql.exec<{ json: string }>('SELECT json FROM clock WHERE id = 1').toArray()[0];
+    if (saved) this.clock = { ...newClock(), ...(JSON.parse(saved.json) as Partial<RoomClock>) };
+    this.listen();
+    const chunks = sql.exec<{ data: ArrayBuffer }>('SELECT data FROM ydoc ORDER BY i').toArray();
+    if (chunks.length > 0) {
+      const state = new Uint8Array(chunks.reduce((n, c) => n + c.data.byteLength, 0));
+      let at = 0;
+      for (const c of chunks) {
+        state.set(new Uint8Array(c.data), at);
+        at += c.data.byteLength;
+      }
+      Y.applyUpdate(this.document, state, LOAD);
+      this.docBytes = state.byteLength;
+      this.grownBytes = 0;
+      return;
+    }
+    await this.seed();
+  }
+
+  /**
+   * A room without stored state starts from the page's D1 copy (an empty page gets one empty
+   * paragraph, so clients never create competing first blocks). The seed is stored at once:
+   * a later wake must load these Yjs items, not seed new ones that a connected client would
+   * merge in a second time. A page that does not exist stores nothing.
+   *
+   * D1 content the room cannot read (not JSON, not blocks, a structure BlockNote cannot hold)
+   * is never overwritten: the room starts with one empty paragraph, read-only, in the
+   * "too large" state, and never copies to D1. That state is stored, so D1 is not read again.
+   */
+  private async seed(): Promise<void> {
+    const row = await this.roomEnv.DB.prepare('SELECT content_json, content_edited_at, content_edited_by FROM pages WHERE id = ?')
+      .bind(this.name).first<{ content_json: string | null; content_edited_at: number | null; content_edited_by: string | null }>();
+    if (!row) return;
+    // The content's own time carries over, so a conflict check against what an AI read from D1 holds.
+    if (row.content_edited_at !== null) {
+      this.clock.lastEditAt = row.content_edited_at;
+      this.clock.lastEditBy = row.content_edited_by;
+    }
+    try {
+      const blocks = row.content_json === null ? [] : parseBlocks(JSON.parse(row.content_json));
+      if (blocks === null) throw new TypeError('not blocks');
+      writeBlocks(this.document, blocks, 'replace', SEED);
+    } catch (e) {
+      this.warnOnce('ROOM_SEED_REJECTED', errorKind(e));
+      writeBlocks(this.document, [], 'replace', SEED);
+      this.clock.seedRejected = true;
+      this.clock.oversize = true;
+    }
+    this.saveLocal();
+  }
+
+  /** Edit attribution and the schedule's clock; the seed and the stored state are not edits. */
+  private listen(): void {
+    if (this.listening) return;
+    this.listening = true;
+    // Registered before the library's broadcast (onStart runs onLoad first): connections whose
+    // access check is stale are held back before an update or a presence change goes out.
+    this.document.awareness.on('update', () => this.holdStale());
+    this.document.on('update', (update: Uint8Array, origin: unknown) => {
+      this.grownBytes += update.byteLength;
+      if (origin === SEED || origin === LOAD) return;
+      this.updates++;
+      this.holdStale();
+      for (const list of this.held.values()) list.push(update);
+      this.localDirty = true;
+      const uid = this.editor ?? originUid(origin);
+      const now = Date.now();
+      const c = this.clock;
+      c.d1Dirty = true;
+      c.lastEditAt = now;
+      if (uid !== null) {
+        c.lastEditBy = uid;
+        if (!c.snapActors.includes(uid)) c.snapActors.push(uid);
+      }
+      c.snapFirstAt ??= now;
+    });
+  }
+
+  /**
+   * A connection writes only with the content-write right of its identity (`edit_content` or
+   * more on a live page, rechecked while it is open); a room whose D1 content could not be read
+   * takes no edits from anyone.
+   */
+  isReadOnly(connection: Connection): boolean {
+    const state = connection.state as { write?: unknown; full?: unknown } | null;
+    return state?.write !== true || state.full === true || this.clock.seedRejected;
+  }
+
+  /**
+   * Whether applying `bytes` more would push the document past `maxDocBytes`. The running upper
+   * bound decides cheaply; only near the cap is the state encoded to measure it exactly.
+   */
+  private wouldOverflow(bytes: number): boolean {
+    if (this.docBytes + this.grownBytes + bytes <= this.maxDocBytes) return false;
+    this.docBytes = Y.encodeStateAsUpdate(this.document).byteLength;
+    this.grownBytes = 0;
+    return this.docBytes + bytes > this.maxDocBytes;
+  }
+
+  /**
+   * A writer's update would push the document over the in-memory cap: it is not applied, and the
+   * connection becomes read-only for the rest of its life (an update dropped alone would leave a
+   * gap in its Yjs clock, and the room would keep its later updates pending in memory). The client
+   * is told `too_large` and `readonly` (with `full: true`); a version restore brings such a page back.
+   */
+  private refuseFull(connection: Connection): void {
+    connection.setState((prev: unknown) => ({ ...(prev as object), full: true }));
+    this.warnOnce('ROOM_DOC_CAP', String(this.docBytes));
+    this.sendCustomMessage(connection, JSON.stringify({ type: 'too_large' }));
+    // `full`: the client drops its local copy of the refused edits (it could never be taken).
+    this.sendCustomMessage(connection, JSON.stringify({ type: 'readonly', full: true }));
+  }
+
+  /** Document updates applied so far (edits, server writes, undos; not the seed or a load): tells a server write whether anyone wrote after it. */
+  private updates = 0;
+  /** `updates` when the statements of the last D1 copy that landed were built: what D1 holds. */
+  private copiedUpdates = 0;
+
+  /** The page cannot be copied to D1 (too large, unreadable, refused): the editor shows its banner. */
+  get tooLarge(): boolean {
+    return this.clock.oversize;
+  }
+
+  /**
+   * Keeps the identity the Worker route checked (`x-ern-identity`) as the connection's state;
+   * without one (the room reached some other way) the socket is closed with 1008 before any
+   * content or presence is sent. Then the library's sync start, plus the "too large" state for
+   * a client joining late.
+   */
+  onConnect(connection: Connection, ctx: ConnectionContext): void {
+    const identity = parseIdentity(ctx.request.headers.get(IDENTITY_HEADER));
+    if (!identity) {
+      closeQuietly(connection, 1008, 'identity_required');
+      return;
+    }
+    connection.setState(identity);
+    super.onConnect(connection, ctx);
+    if (this.clock.oversize) this.sendCustomMessage(connection, JSON.stringify({ type: 'too_large' }));
+    // A frozen room takes no edits from anyone (isReadOnly): a writer is told so, until a restore thaws it.
+    if (this.clock.seedRejected && identity.write) this.sendCustomMessage(connection, JSON.stringify({ type: 'readonly' }));
+    // The last cover / lock / options change, so a client whose page read came just before it
+    // (or while it was away) is current without reading the page again. One DO row read.
+    const meta = this.storedMeta();
+    if (meta) this.sendCustomMessage(connection, meta.json);
+  }
+
+  /**
+   * A connection's messages are applied in arrival order. Before one is applied, an access
+   * check older than `recheckMs` is read again (or a running one awaited); the messages
+   * arriving meanwhile wait behind it. Other connections are not held up.
+   */
+  onMessage(connection: Connection, message: WSMessage): void | Promise<void> {
+    const id = connection.id;
+    const waiting = this.queues.get(id);
+    if (waiting === undefined && !this.checks.has(id) && !this.isStale(connection)) {
+      this.handleMessage(connection, message);
+      return;
+    }
+    const tail = (waiting ?? Promise.resolve())
+      .then(() => this.applyChecked(connection, message))
+      .catch((e: unknown) => console.error('ROOM_MESSAGE_FAILED', this.name, errorKind(e)));
+    this.queues.set(id, tail);
+    void tail.then(() => {
+      if (this.queues.get(id) === tail) this.queues.delete(id);
+    });
+    return tail;
+  }
+
+  /**
+   * The connections the library broadcasts content and presence to: everyone but those held
+   * back by a running recheck. The room's own bookkeeping uses `everyone()`.
+   */
+  getConnections<TState = unknown>(tag?: string): Iterable<Connection<TState>> {
+    const all = super.getConnections<TState>(tag);
+    if (this.held.size === 0) return all;
+    const held = this.held;
+    return (function* () {
+      for (const c of all) if (!held.has(c.id)) yield c;
+    })();
+  }
+
+  private everyone(): Iterable<Connection> {
+    return super.getConnections();
+  }
+
+  private isStale(connection: Connection): boolean {
+    const identity = identityOf(connection);
+    return identity !== null && Date.now() - identity.checkedAt > this.recheckMs;
+  }
+
+  /**
+   * Before content or presence goes out: every open connection whose access check is older
+   * than `recheckMs` is held back and rechecked, all in one D1 batch. Called only when the
+   * document or the presence changes, so an idle room reads nothing.
+   */
+  private holdStale(): void {
+    const stale: Connection[] = [];
+    for (const c of this.everyone()) if (c.readyState === OPEN && !this.checks.has(c.id) && this.isStale(c)) stale.push(c);
+    if (stale.length > 0) this.recheck(stale);
+  }
+
+  private async applyChecked(connection: Connection, message: WSMessage): Promise<void> {
+    if (connection.readyState !== OPEN) return; // closed meanwhile (revoked): drop what it sent after
+    if (!this.checks.has(connection.id) && this.isStale(connection)) this.recheck([connection]);
+    const check = this.checks.get(connection.id);
+    if (check !== undefined && !(await check)) return;
+    if (connection.readyState !== OPEN) return;
+    this.handleMessage(connection, message);
+  }
+
+  /** Starts one batched recheck of `connections`, holding back what is broadcast to them meanwhile. */
+  private recheck(connections: Connection[]): void {
+    const allowed = new Set<string>();
+    const run = this.recheckNow(connections, allowed);
+    for (const c of connections) {
+      this.held.set(c.id, []);
+      const check = run.then(() => allowed.has(c.id));
+      this.checks.set(c.id, check);
+      void check.then(() => {
+        if (this.checks.get(c.id) === check) this.checks.delete(c.id);
+      });
+    }
+  }
+
+  /**
+   * Reads the connections' access again (one D1 batch). No access (revoked, account disabled
+   * or pending, credential gone, page deleted) closes a connection with 4403 and drops what was
+   * held back from it. Otherwise it gets the held updates (merged) and the current presence; a
+   * changed write right updates its state and tells the client (`readonly` / `writable`; a
+   * writable one is also asked to sync again). A failed read closes them with 1011, so the
+   * clients reconnect through the route's checks instead of having updates dropped unseen.
+   */
+  private async recheckNow(connections: Connection[], allowed: Set<string>): Promise<void> {
+    const at = Date.now();
+    let results: Awaited<ReturnType<typeof checkRoomAccessMany>> | null = null;
+    try {
+      results = await checkRoomAccessMany(this.roomEnv.DB, this.name, connections.map((c) => identityOf(c)!.credential));
+    } catch (e) {
+      console.error('ROOM_RECHECK_FAILED', this.name, errorKind(e));
+    }
+    connections.forEach((c, i) => {
+      const updates = this.held.get(c.id) ?? [];
+      const missedTooLarge = this.heldTooLarge.delete(c.id);
+      const missedFits = this.heldFits.delete(c.id);
+      const missedThaw = this.heldThaw.delete(c.id);
+      const missedMeta = this.heldMeta.get(c.id);
+      this.heldMeta.delete(c.id);
+      this.held.delete(c.id);
+      if (c.readyState !== OPEN) return;
+      if (results === null) {
+        closeQuietly(c, 1011, 'recheck_failed');
+        return;
+      }
+      const access = results[i];
+      if (!access || access.level === 'none') {
+        closeQuietly(c, 4403, 'access_revoked');
+        return;
+      }
+      const identity = identityOf(c)!;
+      const write = roomWrite(access.level, access.trashed);
+      c.setState((prev: unknown) => ({ ...(prev as object), write, checkedAt: at }));
+      allowed.add(c.id);
+      if (updates.length > 0) sendQuietly(c, updateMessage(Y.mergeUpdates(updates)));
+      if (missedTooLarge) this.sendCustomMessage(c, JSON.stringify({ type: 'too_large' }));
+      if (missedFits) this.sendCustomMessage(c, JSON.stringify({ type: 'fits' }));
+      if (missedMeta !== undefined) this.sendCustomMessage(c, missedMeta);
+      const states = this.document.awareness.getStates();
+      if (states.size > 0) {
+        sendQuietly(c, awarenessMessage(awarenessProtocol.encodeAwarenessUpdate(this.document.awareness, [...states.keys()])));
+      }
+      // What the client was told (a frozen room told a writer `readonly`) against what holds now.
+      // A connection refused at the in-memory cap stays read-only (told so already).
+      const frozen = this.clock.seedRejected || (c.state as { full?: unknown } | null)?.full === true;
+      const told = identity.write && !frozen && !missedThaw;
+      const writes = write && !frozen;
+      if (writes === told) return;
+      this.sendCustomMessage(c, JSON.stringify({ type: writes ? 'writable' : 'readonly' }));
+      // Updates dropped while it was read-only leave a gap in the client's Yjs clock, and the
+      // room would keep every later update of that client pending: a fresh sync step 1 makes
+      // the client send what the room lacks (Yjs merges it, as after a reconnect, spec §14).
+      if (writes) sendQuietly(c, syncStep1(this.document));
+    });
+  }
+
+  /**
+   * Presence is the connection's own: every state it sends is stamped with its identity
+   * (`user.name`, `user.uid`; other fields such as the cursor colour are kept), and it may only
+   * set or clear awareness clients no other open connection controls (a client id is bound to
+   * the first connection that uses it). Anything else is dropped.
+   */
+  private handleAwareness(connection: Connection, data: Uint8Array): void {
+    const identity = identityOf(connection);
+    if (!identity) return;
+    const taken = new Set<number>([this.document.clientID]);
+    for (const c of this.everyone()) if (c.id !== connection.id) for (const id of awarenessIdsOf(c)) taken.add(id);
+    const d = decoding.createDecoder(data);
+    const entries: { clientID: number; clock: number; state: string }[] = [];
+    for (let n = decoding.readVarUint(d); n > 0; n--) {
+      const clientID = decoding.readVarUint(d);
+      const clock = decoding.readVarUint(d);
+      const raw = JSON.parse(decoding.readVarString(d)) as unknown;
+      if (taken.has(clientID)) continue;
+      if (raw === null) {
+        entries.push({ clientID, clock, state: 'null' });
+        continue;
+      }
+      if (typeof raw !== 'object' || Array.isArray(raw)) continue;
+      const state = raw as Record<string, unknown>;
+      const user = state.user && typeof state.user === 'object' && !Array.isArray(state.user) ? state.user : {};
+      entries.push({ clientID, clock, state: JSON.stringify({ ...state, user: { ...user, name: identity.name, uid: identity.uid } }) });
+    }
+    if (entries.length === 0) return;
+    const e = encoding.createEncoder();
+    encoding.writeVarUint(e, entries.length);
+    for (const x of entries) {
+      encoding.writeVarUint(e, x.clientID);
+      encoding.writeVarUint(e, x.clock);
+      encoding.writeVarString(e, x.state);
+    }
+    const update = encoding.toUint8Array(e);
+    awarenessProtocol.applyAwarenessUpdate(this.document.awareness, update, connection);
+    this.holdStale(); // also when nothing changed (an old clock): the message still goes out
+    const message = awarenessMessage(update);
+    for (const c of this.getConnections()) if (c.readyState === OPEN) sendQuietly(c, message);
+  }
+
+  handleMessage(connection: Connection, message: WSMessage): void {
+    if (typeof message !== 'string') {
+      const bytes = message instanceof ArrayBuffer ? new Uint8Array(message) : new Uint8Array(message.buffer, message.byteOffset, message.byteLength);
+      try {
+        const d = decoding.createDecoder(bytes);
+        const kind = decoding.readVarUint(d);
+        if (kind === MESSAGE_AWARENESS) {
+          this.handleAwareness(connection, decoding.readVarUint8Array(d));
+          return;
+        }
+        // Content from a writer (sync step 2 or an update): within the in-memory cap only.
+        if (kind === MESSAGE_SYNC && decoding.readVarUint(d) !== syncProtocol.messageYjsSyncStep1 && !this.isReadOnly(connection)
+          && this.wouldOverflow(bytes.byteLength)) {
+          this.refuseFull(connection);
+          return;
+        }
+      } catch (e) {
+        console.error('ROOM_BAD_MESSAGE', this.name, errorKind(e));
+        return;
+      }
+    }
+    this.editor = connectionUid(connection);
+    try {
+      super.handleMessage(connection, message);
+    } finally {
+      this.editor = null;
+    }
+  }
+
+  /**
+   * A client's `{type: "sv?", id}` (F2): the room answers `{type: "sv", id, sv}`, its Yjs state
+   * vector (base64), so the editor knows which of its own updates the room holds and may drop its
+   * local copy (web room.ts). A connection's messages are applied in order, so the answer comes
+   * after every update it sent before; a read-only connection's updates are not in it. Anything
+   * else is ignored.
+   */
+  onCustomMessage(connection: Connection, message: string): void {
+    let m: unknown;
+    try {
+      m = JSON.parse(message);
+    } catch {
+      return;
+    }
+    if (!m || typeof m !== 'object') return;
+    const { type, id } = m as { type?: unknown; id?: unknown };
+    if (type !== 'sv?' || typeof id !== 'number' || !Number.isSafeInteger(id)) return;
+    const sv = Y.encodeStateVector(this.document);
+    let bin = '';
+    for (const b of sv) bin += String.fromCharCode(b);
+    this.sendCustomMessage(connection, JSON.stringify({ type: 'sv', id, sv: btoa(bin) }));
+  }
+
+  /** The library's debounced save (2 s, at most 30 s): Yjs state and clock to DO storage, then the alarm. */
+  async onSave(): Promise<void> {
+    if (this.purged || !this.localDirty) return;
+    this.saveLocal();
+    await this.schedule();
+  }
+
+  private saveLocal(): void {
+    const state = Y.encodeStateAsUpdate(this.document);
+    this.docBytes = state.byteLength;
+    this.grownBytes = 0;
+    const n = Math.max(1, Math.ceil(state.byteLength / CHUNK));
+    const sql = this.ctx.storage.sql;
+    this.ctx.storage.transactionSync(() => {
+      for (let i = 0; i < n; i++) {
+        sql.exec('INSERT INTO ydoc (i, data) VALUES (?, ?) ON CONFLICT(i) DO UPDATE SET data = excluded.data',
+          i, state.slice(i * CHUNK, (i + 1) * CHUNK).buffer);
+      }
+      sql.exec('DELETE FROM ydoc WHERE i >= ?', n);
+      this.saveClock();
+    });
+    this.localDirty = false;
+  }
+
+  private saveClock(): void {
+    this.ctx.storage.sql.exec('INSERT INTO clock (id, json) VALUES (1, ?) ON CONFLICT(id) DO UPDATE SET json = excluded.json',
+      JSON.stringify(this.clock));
+  }
+
+  private async schedule(): Promise<void> {
+    const at = nextAlarm(this.clock, Date.now(), this.timing);
+    if (at === null) await this.ctx.storage.deleteAlarm();
+    else await this.ctx.storage.setAlarm(at);
+  }
+
+  /**
+   * The spike's close save: in hibernate mode `getConnections()` can still list the closing
+   * socket, so it is excluded by id. When nobody is left, a dirty room saves its state and
+   * copies to D1 at once.
+   */
+  async onClose(connection: Connection, code: number, reason: string, wasClean: boolean): Promise<void> {
+    super.onClose(connection, code, reason, wasClean);
+    let others = 0;
+    for (const c of this.everyone()) if (c.id !== connection.id) others++;
+    if (others > 0 || this.purged) return;
+    try {
+      if (this.localDirty) await this.onSave();
+      if (this.clock.d1Dirty) await this.runDue(Date.now(), { force: true });
+    } catch (e) {
+      console.error('ROOM_CLOSE_SAVE_FAILED', this.name, errorKind(e));
+    }
+  }
+
+  /** D1 failures are handled inside runDue (copy: backoff until it lands; snapshot: give up after 3); anything else is logged and rethrown, so the runtime's bounded alarm retry applies. */
+  async onAlarm(): Promise<void> {
+    if (this.purged) return;
+    try {
+      await this.runDue(Date.now());
+    } catch (e) {
+      console.error('ROOM_ALARM_FAILED', this.name, errorKind(e));
+      throw e;
+    }
+  }
+
+  /**
+   * Does what is due: the D1 copy (`force`: whenever the content changed) and the version
+   * snapshot (`snapshot`: now, when there are edits not in one), each in its own D1 batch, so a
+   * failed copy does not block versions. The room's Yjs state is saved to DO storage first:
+   * the room always holds at least what D1 has. A failed copy stays due and is retried by the
+   * alarm with a backoff (30 s doubling to 15 min) until it lands; only D1 refusing the row as too
+   * big sets the "too large" state. A failed snapshot is retried one flush interval later and
+   * given up after the third failure in a row. Public for tests and later tasks.
+   */
+  async runDue(now: number, opts: { force?: boolean; snapshot?: boolean } = {}): Promise<Due> {
+    const { flushed, snapshot } = await this.queueRun(now, opts);
+    return { flushed, snapshot };
+  }
+
+  private queueRun(now: number, opts: { force?: boolean; snapshot?: boolean }): Promise<Run> {
+    const run = this.running.then(() => this.runDueNow(now, opts));
+    this.running = run.catch(() => {});
+    return run;
+  }
+
+  private async runDueNow(now: number, opts: { force?: boolean; snapshot?: boolean }): Promise<Run> {
+    if (this.purged) return NOTHING;
+    if (this.localDirty) this.saveLocal();
+    const c = this.clock;
+    const due = dueWork(c, now, this.timing);
+    const flush = c.d1Dirty && (opts.force === true || due.flush);
+    const snap = c.snapFirstAt !== null && (opts.snapshot === true || due.snapshot);
+    if (!flush && !snap) {
+      await this.schedule();
+      return NOTHING;
+    }
+    const db = this.roomEnv.DB;
+    let failed = false;
+    let flushed = false;
+    let tooLarge = false;
+    let copy: CopyOutcome = 'none';
+    /** The copy landed after the "too large" state: the editors' banner goes. */
+    let fits = false;
+    if (flush) {
+      // The covered edits leave the clock before any await; edits arriving meanwhile mark it again.
+      const before = c.flushedAt;
+      c.d1Dirty = false;
+      c.flushedAt = now;
+      const covered = this.updates;
+      const statements = c.seedRejected ? null : this.d1Copy(db);
+      if (statements === null) {
+        tooLarge = true;
+        copy = 'refused';
+      } else {
+        try {
+          await db.batch(statements);
+          flushed = true;
+          copy = 'written';
+          this.copiedUpdates = Math.max(this.copiedUpdates, covered);
+          c.copyFailures = 0;
+          c.copyRetryAt = null;
+        } catch (e) {
+          if (TOO_BIG.test(e instanceof Error ? e.message : '')) {
+            // D1 can never hold this row: the "too large" state, until an edit makes it fit.
+            c.copyFailures = 0;
+            c.copyRetryAt = null;
+            tooLarge = true;
+            copy = 'refused';
+            this.warnOnce('ROOM_COPY_REFUSED', errorKind(e));
+          } else {
+            // D1 unreachable (an outage): not the page's fault, so no banner. The copy stays due and
+            // the alarm tries again after a backoff, for as long as it takes (spec §8: the D1 copy
+            // trails the room; it is never abandoned while the room holds newer content).
+            c.d1Dirty = true;
+            c.flushedAt = before;
+            c.copyFailures++;
+            c.copyRetryAt = now + copyBackoff(c.copyFailures, this.timing);
+            copy = 'retrying';
+            this.warnOnce('ROOM_COPY_FAILED', errorKind(e));
+          }
+        }
+      }
+      if (flushed && c.oversize) {
+        c.oversize = false;
+        fits = true;
+      }
+      if (tooLarge) c.oversize = true;
+    }
+    let snapshot = false;
+    if (snap) {
+      const first = c.snapFirstAt!;
+      const actors = c.snapActors;
+      c.snapFirstAt = null;
+      c.snapActors = [];
+      const gz = await gzip(Y.encodeStateAsUpdate(this.document));
+      if (gz.byteLength > MAX_CONTENT_JSON_BYTES) {
+        this.warnOnce('ROOM_SNAPSHOT_TOO_LARGE');
+        c.snapLost = true;
+      } else {
+        try {
+          // A page purged meanwhile gets no orphan history row.
+          await db.batch([db.prepare(
+            `INSERT INTO history (id, page_id, at, actors, kind, restored_from, snapshot, bytes)
+             SELECT ?1, ?2, ?3, ?4, 'auto', NULL, ?5, ?6 WHERE EXISTS (SELECT 1 FROM pages WHERE id = ?2)`,
+          ).bind(crypto.randomUUID(), this.name, now, JSON.stringify(actors), gz, gz.byteLength)]);
+          snapshot = true;
+          c.snapFailures = 0;
+          c.snapLost = false;
+        } catch (e) {
+          if (++c.snapFailures >= MAX_TRIES) {
+            c.snapFailures = 0;
+            c.snapLost = true;
+            this.warnOnce('ROOM_SNAPSHOT_FAILED', errorKind(e));
+          } else {
+            c.snapFirstAt = Math.min(first, c.snapFirstAt ?? first);
+            c.snapActors = [...new Set([...actors, ...c.snapActors])];
+            failed = true;
+          }
+        }
+      }
+    }
+    // Only a failed snapshot holds the whole run back; a failing copy has its own `copyRetryAt`.
+    c.retryAt = failed ? now + this.timing.flushMs : null;
+    this.saveClock();
+    await this.schedule();
+    if (tooLarge) {
+      this.broadcastCustomMessage(JSON.stringify({ type: 'too_large' }));
+      for (const id of this.held.keys()) {
+        this.heldFits.delete(id);
+        this.heldTooLarge.add(id); // told once their recheck passes
+      }
+    }
+    if (fits) {
+      this.broadcastCustomMessage(JSON.stringify({ type: 'fits' }));
+      for (const id of this.held.keys()) {
+        this.heldTooLarge.delete(id);
+        this.heldFits.add(id);
+      }
+    }
+    return { flushed, snapshot, copy };
+  }
+
+  /**
+   * The D1 copy's statements, or null when the page cannot be copied: too large for D1, or
+   * not readable as blocks (a hostile client can nest a fragment deep enough to overflow
+   * the reader). D1 then keeps the last good copy and the editor shows the "too large" banner.
+   */
+  private d1Copy(db: D1Database): D1PreparedStatement[] | null {
+    let statements: D1PreparedStatement[];
+    try {
+      statements = flushStatements(db, this.name, readBlocks(this.document), this.clock);
+    } catch (e) {
+      this.warnOnce('ROOM_INVALID', errorKind(e));
+      return null;
+    }
+    if (statements.length === 0) {
+      this.warnOnce('ROOM_OVERSIZE');
+      return null;
+    }
+    return statements;
+  }
+
+  /**
+   * The page's current markdown and the time of its last content edit (the room's clock, which
+   * is ahead of the D1 copy while people type). An unreadable document gives ''.
+   */
+  currentMarkdown(): { markdown: string; editedAt: number } {
+    let markdown = '';
+    try {
+      markdown = blocksToMarkdown(readBlocks(this.document));
+    } catch (e) {
+      this.warnOnce('ROOM_INVALID', errorKind(e));
+    }
+    return { markdown, editedAt: this.clock.lastEditAt };
+  }
+
+  /**
+   * A content write from outside an open editor (REST, MCP, a new child page's subpage block;
+   * spec §8). The Worker checked who may write; here:
+   * - a room whose D1 content could not be read takes nothing (`page_content_frozen`);
+   * - `ifUnchangedSince` older than the last content edit refuses with the current markdown
+   *   (`page_conflict`), so an AI never overwrites what a person typed after it read the page;
+   * - markdown is converted here, blocks are checked (`invalid_content`);
+   * - content D1 could not hold is refused before the document is touched (`page_content_full`).
+   * Then one Yjs transaction with origin `{ uid: actor }` (connected editors get it as an update)
+   * and a forced runDue, so D1 holds it at once (no `changes` row: spec §17). Nothing is reported
+   * written that D1 has not got:
+   * - D1 failed (retried later, or given up after the third failure): the write stays in the
+   *   room (people may already be typing in it) and the answer is `content_save_retry`;
+   * - D1 can never hold it (it refused the row as too big): the write is undone and refused
+   *   (`page_content_full`), unless someone else wrote meanwhile, whose edit an undo could take
+   *   along; then it stays and is refused all the same.
+   * The caller reaches the room with a plain stub; the room names itself (partyserver's
+   * `setName`: idempotent, throws for a name other than the id's).
+   */
+  async writeContent(req: WriteContentRequest): Promise<WriteContentResult> {
+    // A stub addressed by another page's id: refused before partyserver's setName would throw.
+    const own = this.ctx.id.name;
+    if (typeof req.pageId !== 'string' || (own !== undefined && own !== req.pageId)) return { ok: false, code: 'page_not_found' };
+    await this.setName(req.pageId);
+    if (this.purged) return { ok: false, code: 'page_not_found' };
+    if (this.clock.seedRejected) return { ok: false, code: 'page_content_frozen' };
+    if (req.ifUnchangedSince !== undefined && this.clock.lastEditAt > req.ifUnchangedSince) {
+      return { ok: false, code: 'page_conflict', ...this.currentMarkdown() };
+    }
+    const origin = { uid: req.actor };
+    let apply: () => void;
+    if (req.mode === 'link_subpage' || req.mode === 'unlink_subpage') {
+      const child = req.subpage;
+      if (!child || typeof child.pageId !== 'string' || !child.pageId) return { ok: false, code: 'invalid_content' };
+      // Nothing to change: already linked, or no block to remove (no copy, no edit time).
+      if ((req.mode === 'link_subpage') === hasSubpageBlock(this.document, child.pageId)) return { ok: true, editedAt: this.clock.lastEditAt };
+      if (req.mode === 'unlink_subpage') apply = () => void removeSubpageBlocks(this.document, child.pageId, origin);
+      else {
+        const block = { id: crypto.randomUUID(), type: 'subpage', props: { pageId: child.pageId, label: typeof child.label === 'string' ? child.label : '' }, children: [] };
+        const blocks = parseBlocks([block]);
+        if (blocks === null) return { ok: false, code: 'invalid_content' };
+        let current: Block[];
+        try {
+          current = readBlocks(this.document);
+        } catch (e) {
+          this.warnOnce('ROOM_INVALID', errorKind(e));
+          return { ok: false, code: 'page_content_frozen' };
+        }
+        if (!copyFits([...current, ...blocks])) return { ok: false, code: 'page_content_full' };
+        apply = () => writeBlocks(this.document, blocks, 'append', origin);
+      }
+    } else {
+      let blocks: Block[] | null;
+      if (typeof req.markdown === 'string' && req.blocks === undefined) {
+        if (req.markdown.length > MAX_MARKDOWN_CHARS) return { ok: false, code: 'content_too_large' };
+        blocks = markdownToBlocks(req.markdown, () => crypto.randomUUID());
+      } else if (req.markdown === undefined && Array.isArray(req.blocks)) {
+        blocks = parseBlocks(req.blocks);
+      } else blocks = null;
+      if (blocks === null || structureProblem(blocks) !== null) return { ok: false, code: 'invalid_content' };
+      let current: Block[] = [];
+      if (req.mode === 'append') {
+        try {
+          current = readBlocks(this.document);
+        } catch (e) {
+          // A document the room cannot read is never copied to D1: an append would not reach it.
+          this.warnOnce('ROOM_INVALID', errorKind(e));
+          return { ok: false, code: 'page_content_frozen' };
+        }
+        blocks = freshIds(blocks, current);
+      }
+      if (!copyFits(req.mode === 'append' ? [...current, ...blocks] : blocks)) return { ok: false, code: 'page_content_full' };
+      const mode = req.mode === 'append' ? 'append' : 'replace';
+      const written = blocks;
+      apply = () => writeBlocks(this.document, written, mode, origin);
+    }
+    const undo = new Y.UndoManager(this.document.getXmlFragment(FRAGMENT), { trackedOrigins: new Set([origin]), captureTimeout: 0 });
+    try {
+      apply();
+      const mark = this.updates;
+      const editedAt = this.clock.lastEditAt;
+      const { copy } = await this.queueRun(Date.now(), { force: true });
+      if (copy === 'retrying') return { ok: false, code: 'content_save_retry' };
+      if (copy === 'refused') {
+        if (this.updates === mark) undo.undo();
+        return { ok: false, code: 'page_content_full' };
+      }
+      // Nothing left to copy in this run: a run queued before it took the write along. That is
+      // success only if that copy landed and covered the write (it may have failed or been refused).
+      if (copy === 'none' && (this.clock.oversize || this.copiedUpdates < mark)) return { ok: false, code: 'content_save_retry' };
+      return { ok: true, editedAt };
+    } finally {
+      undo.destroy();
+    }
+  }
+
+  /**
+   * Restores version `vid` of this page (POST /api/pages/:id/history/:vid/restore; the Worker
+   * checked the content-write level). In the room's run queue, so no alarm or close run lands
+   * between the steps:
+   * 1. edits not in a version yet are snapshotted first, so the state before the restore stays in
+   *    history (if that D1 write fails, nothing is restored: `content_save_retry`);
+   * 2. the version's fragment replaces the live one (`copyFragment`) in one Yjs transaction with
+   *    origin `{ uid: actor }`: connected editors get it as an update, and their own edits made
+   *    meanwhile merge on top as with any concurrent edit;
+   * 3. a `restore` history row with `restored_from = vid` keeps the restored state (it is that
+   *    state's version, so no auto snapshot of it follows); if it cannot be written the restore
+   *    is undone (unless someone typed meanwhile) and refused;
+   * 4. D1 is copied at once, like a REST content write (content_edited_at, no `changes` row, no
+   *    `bumpSeq`): `content_save_retry` / `page_content_full` as `writeContent` answers them.
+   * A frozen room (D1 content it could not read) is the one place where writing is allowed:
+   * the restored version is readable, so the room thaws, its writers are told `writable` and,
+   * once the copy lands, everyone `fits`. A refusal is `{ ok: false, code }`.
+   * Old versions can name files of a page purged since; those blocks then show missing files.
+   */
+  async restore(vid: string, actor: string): Promise<RestoreResult> {
+    const run = this.running.then(() => this.restoreNow(vid, actor));
+    this.running = run.catch(() => {});
+    try {
+      return { ok: true, ...(await run) };
+    } catch (e) {
+      if (e instanceof Refused) return { ok: false, code: e.code };
+      throw e;
+    }
+  }
+
+  private async restoreNow(vid: string, actor: string): Promise<{ editedAt: number; state: { client: number; clock: number } | null }> {
+    if (this.purged) refuse('page_not_found');
+    const db = this.roomEnv.DB;
+    const row = await db.prepare('SELECT snapshot, at FROM history WHERE id = ?1 AND page_id = ?2').bind(vid, this.name)
+      .first<{ snapshot: ArrayBuffer | number[]; at: number }>();
+    if (!row) refuse('version_not_found');
+    const old = new Y.Doc();
+    try {
+      Y.applyUpdate(old, await gunzip(blobBytes(row!.snapshot)));
+      if (!copyFits(readBlocks(old))) refuse('page_content_full');
+    } catch (e) {
+      old.destroy();
+      if (e instanceof Refused) throw e;
+      this.warnOnce('ROOM_VERSION_INVALID', errorKind(e));
+      refuse('version_not_found');
+    }
+    if (this.localDirty) this.saveLocal();
+    const c = this.clock;
+    // 1. The current state as a version, when no version may hold it yet; the content is touched
+    //    only after that row is written (else the restore is refused and nothing changed).
+    let keptAt = 0;
+    try {
+      keptAt = await this.keepCurrent();
+    } catch (e) {
+      old.destroy();
+      throw e;
+    }
+    // 2. The version's content, as one transaction of the actor, in the same tick as the check
+    //    that nothing arrived since the row of step 1 was written.
+    const origin = { uid: actor };
+    // What the page held, to put back if the restore row cannot be written. Not a Y.UndoManager:
+    // it would keep the replaced content from Yjs garbage collection, so the restored state (and
+    // its row) would still carry it, over the cap for a room that was too large.
+    const before = Y.encodeStateAsUpdate(this.document);
+    const frozen = c.seedRejected;
+    const clockBefore = Y.getState(this.document.store, this.document.clientID);
+    copyFragment(old, this.document, origin);
+    old.destroy();
+    const mark = this.updates;
+    const editedAt = c.lastEditAt;
+    // Which Yjs items prove the restore reached a client: the ones this transaction inserted.
+    // None (a version without top-level nodes): null, and the client cannot confirm it early.
+    const clockAfter = Y.getState(this.document.store, this.document.clientID);
+    const state = clockAfter > clockBefore ? { client: this.document.clientID, clock: clockAfter } : null;
+    // 3. The restore row: the restored state's version, after the one kept in step 1.
+    const gz = await gzip(Y.encodeStateAsUpdate(this.document));
+    let written = false;
+    if (gz.byteLength <= MAX_CONTENT_JSON_BYTES) {
+      try {
+        const res = await db.prepare(
+          `INSERT INTO history (id, page_id, at, actors, kind, restored_from, restored_from_at, snapshot, bytes)
+           SELECT ?1, ?2, ?3, ?4, 'restore', ?5, ?6, ?7, ?8 WHERE EXISTS (SELECT 1 FROM pages WHERE id = ?2)`,
+        ).bind(crypto.randomUUID(), this.name, Math.max(Date.now(), keptAt + 1), JSON.stringify([actor]), vid, row!.at, gz, gz.byteLength).run();
+        written = (res.meta.changes ?? 0) > 0;
+        if (!written) refuse('page_not_found');
+      } catch (e) {
+        if (e instanceof Refused) throw e;
+        this.warnOnce('ROOM_RESTORE_ROW_FAILED', errorKind(e));
+      }
+    }
+    if (!written && this.updates === mark) {
+      // Nobody typed into the restored content: put the page back as it was (its state is in
+      // the version of step 1) and refuse.
+      const back = new Y.Doc();
+      Y.applyUpdate(back, before);
+      copyFragment(back, this.document, origin);
+      back.destroy();
+      this.saveLocal();
+      refuse(gz.byteLength > MAX_CONTENT_JSON_BYTES ? 'page_content_full' : 'restore_unsaved');
+    }
+    // Someone already typed into it: the restore stays (an undo would take their typing along);
+    // without its row, the next auto snapshot keeps the restored state. With the row, it holds
+    // this state; edits that arrived while it was written still wait for a version.
+    if (written && this.updates === mark) {
+      c.snapFirstAt = null;
+      c.snapActors = [];
+      c.snapLost = false;
+    }
+    if (frozen) {
+      c.seedRejected = false;
+      this.thaw();
+    }
+    // 4. D1 at once.
+    const { copy } = await this.runDueNow(Date.now(), { force: true });
+    if (copy === 'retrying') refuse('content_save_retry');
+    if (copy === 'refused') refuse('page_content_full');
+    return { editedAt, state };
+  }
+
+  /**
+   * Restore step 1: when the current state may be in no version (edits since the last snapshot,
+   * or a snapshot that was given up), it is written as an `auto` row and the time of that row is
+   * returned (0: nothing to keep). Edits that arrive while the row is written are taken into the
+   * same row (rewritten, so retries add no versions), up to RESTORE_SAVE_TRIES times
+   * (`restore_busy`). A failed D1 write refuses (`restore_unsaved`), the snapshot clock then left
+   * as it was for the alarm; a page deleted meanwhile refuses `page_not_found`. A state too large
+   * for any row (over the cap, which is also what usually set `snapLost`) cannot be kept at all:
+   * the restore goes on without it and logs `ROOM_RESTORE_UNKEPT` (spec §4).
+   */
+  private async keepCurrent(): Promise<number> {
+    const c = this.clock;
+    const db = this.roomEnv.DB;
+    let id: string | null = null;
+    let at = 0;
+    for (let tries = 0; c.snapFirstAt !== null || c.snapLost; tries++) {
+      if (tries === RESTORE_SAVE_TRIES) refuse('restore_busy');
+      const mark = this.updates;
+      const actors = [...c.snapActors];
+      const gz = await gzip(Y.encodeStateAsUpdate(this.document));
+      if (gz.byteLength > MAX_CONTENT_JSON_BYTES) {
+        // This state could never be stored in D1 (no version can hold it), and a restore is how
+        // such a room gets back under the cap: it goes on without the version before it.
+        console.warn('ROOM_RESTORE_UNKEPT', this.name, gz.byteLength);
+        return at;
+      }
+      at = Math.max(Date.now(), at + 1);
+      try {
+        if (id === null) {
+          id = crypto.randomUUID();
+          const res = await db.prepare(
+            `INSERT INTO history (id, page_id, at, actors, kind, restored_from, snapshot, bytes)
+             SELECT ?1, ?2, ?3, ?4, 'auto', NULL, ?5, ?6 WHERE EXISTS (SELECT 1 FROM pages WHERE id = ?2)`,
+          ).bind(id, this.name, at, JSON.stringify(actors), gz, gz.byteLength).run();
+          // The page was deleted for good meanwhile: nothing to keep, nothing to restore.
+          if ((res.meta.changes ?? 0) === 0) refuse('page_not_found');
+        } else {
+          await db.prepare('UPDATE history SET at = ?2, actors = ?3, snapshot = ?4, bytes = ?5 WHERE id = ?1')
+            .bind(id, at, JSON.stringify(actors), gz, gz.byteLength).run();
+        }
+      } catch (e) {
+        if (e instanceof Refused) throw e;
+        this.warnOnce('ROOM_RESTORE_KEEP_FAILED', errorKind(e));
+        refuse('restore_unsaved');
+      }
+      // Written: the row holds the state as it was at `mark`.
+      if (this.updates === mark) {
+        c.snapFirstAt = null;
+        c.snapActors = [];
+        c.snapFailures = 0;
+        c.snapLost = false;
+        this.saveClock();
+      }
+    }
+    return at;
+  }
+
+  /**
+   * A restore ended the frozen state: every open writer is told `writable` and asked to sync
+   * again (the room dropped its updates while frozen, which leaves a gap in its Yjs clock).
+   * Connections under recheck are told when it passes.
+   */
+  private thaw(): void {
+    for (const c of this.everyone()) {
+      if (c.readyState !== OPEN) continue;
+      if (this.held.has(c.id)) {
+        this.heldThaw.add(c.id);
+        continue;
+      }
+      if (!identityOf(c)?.write) continue;
+      this.sendCustomMessage(c, JSON.stringify({ type: 'writable' }));
+      sendQuietly(c, syncStep1(this.document));
+    }
+  }
+
+  /**
+   * The page's cover, lock or view options changed (PATCH /api/pages/:id, MCP update-page):
+   * every open editor gets them as one `meta` message and applies them without a reload. Only
+   * the five known fields go out. The room keeps the newest (by `at`, the write's time; one DO
+   * row) and sends it to every client that connects later; an older one arriving late (two
+   * PATCHes' waitUntil calls reordered) is dropped. The lock is not enforced here (Notion's
+   * lock is no security control); write rights stay those of the identity.
+   */
+  pageMeta(meta: PageMeta & { at?: number }): void {
+    const at = typeof meta.at === 'number' && Number.isFinite(meta.at) ? meta.at : Date.now();
+    const stored = this.storedMeta();
+    if (stored && stored.at > at) return;
+    const message = JSON.stringify({
+      type: 'meta',
+      cover: typeof meta.cover === 'string' ? meta.cover : null,
+      locked: meta.locked === true,
+      font: meta.font === 'serif' || meta.font === 'mono' ? meta.font : 'default',
+      small_text: meta.small_text === true,
+      full_width: meta.full_width === true,
+    });
+    this.ctx.storage.sql.exec('INSERT OR REPLACE INTO page_meta (id, at, json) VALUES (1, ?, ?)', at, message);
+    this.broadcastCustomMessage(message);
+    for (const id of this.held.keys()) this.heldMeta.set(id, message); // told once their recheck passes
+  }
+
+  private storedMeta(): { at: number; json: string } | null {
+    return this.ctx.storage.sql.exec<{ at: number; json: string }>('SELECT at, json FROM page_meta WHERE id = 1').toArray()[0] ?? null;
+  }
+
+  private warnOnce(code: string, detail?: string): void {
+    if (this.warned.has(code)) return;
+    this.warned.add(code);
+    if (detail === undefined) console.warn(code, this.name);
+    else console.warn(code, this.name, detail);
+  }
+
+  /** The page was deleted for good: empty the room's storage and stop writing it. */
+  async purge(): Promise<void> {
+    this.purged = true;
+    for (const c of this.everyone()) {
+      try {
+        c.close(4404, 'page_deleted');
+      } catch {
+        // already closing
+      }
+    }
+    await this.ctx.storage.deleteAlarm();
+    await this.ctx.storage.deleteAll();
+  }
+}
+
+/** The page's room as a plain stub: one call per RPC; only methods that name the room themselves (`writeContent`) may be called on it. */
+export function roomStub(env: Env, pageId: string): DurableObjectStub<PageRoom> {
+  return env.PAGE_ROOM.get(env.PAGE_ROOM.idFromName(pageId));
+}
+
+/** What PageRoom.pageMeta broadcasts: the page fields an open editor shows besides its content. */
+export type PageMeta = { cover: string | null; locked: boolean; font: string; small_text: boolean; full_width: boolean };
+
+/**
+ * Tells the page's open editors its new cover, lock and options (run from `waitUntil` after the
+ * D1 write). A failure is logged and never fails the write: editors read them again on load.
+ */
+export async function sendPageMeta(env: Env, pageId: string, meta: PageMeta & { at?: number }): Promise<void> {
+  try {
+    await (await room(env, pageId)).pageMeta(meta);
+  } catch (e) {
+    console.warn('ROOM_META_FAILED', pageId, errorKind(e));
+  }
+}
+
+/** The page's room, started (`onLoad` done) before RPC methods are called on it. */
+export function room(env: Env, pageId: string): Promise<DurableObjectStub<PageRoom>> {
+  return getServerByName(env.PAGE_ROOM, pageId);
+}

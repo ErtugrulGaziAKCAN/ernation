@@ -1,7 +1,11 @@
 import { expect, test } from '@playwright/test';
-import { writeFileSync } from 'node:fs';
-import { apiIn, joinViaUi, MEMBER, OWNER, row, secret, sidebar } from '../helpers';
-import { GUEST, LONG_TEAMSPACE, SEED_FILE, stateFile, TITLES, type Seed } from './seed';
+import { readFileSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { blocksToMarkdown } from '../../shared/src/blocks';
+import { ALL_BLOCKS } from '../../shared/test/fixtures/all-blocks';
+import { pdfBytes, pngBytes, wavBytes } from '../fixtures/media';
+import { apiIn, joinViaUi, MEMBER, OWNER, row, secret, sidebar, uploadIn } from '../helpers';
+import { GUEST, LONG_TEAMSPACE, MENUS_BODY, SEED_FILE, stateFile, TITLES, type Seed } from './seed';
 
 // The sweep's one rich workspace, made once per run on the fresh local D1 of
 // e2e/serve.mjs: an owner, a member and a guest; three teamspaces (open,
@@ -43,6 +47,28 @@ test('seed the sweep workspace', async ({ browser }) => {
   await page({ kind: 'teamspace', id: closed }, 'Kapalı Not');
   const privatePage = await page(priv, TITLES.privatePage, '🔒');
   const shared = await page(priv, TITLES.shared, '🤝');
+  // Page bodies (Plan 3): written through the page's room (PUT /api/pages/:id/content), from e2e/fixtures.
+  const body = (name: string) => readFileSync(join(__dirname, '..', 'fixtures', `${name}.md`), 'utf8');
+  const write = (id: string, markdown: string) => apiIn(owner, 'PUT', `/api/pages/${id}/content`, { mode: 'replace', markdown });
+  const editor = await page({ kind: 'teamspace', id: genel }, TITLES.editor, '📝');
+  await write(editor, body('page-editor'));
+  const locked = await page({ kind: 'teamspace', id: genel }, TITLES.locked);
+  await write(locked, body('page-locked'));
+  await apiIn(owner, 'PATCH', `/api/pages/${locked}`, { locked: true });
+  await write(shared, body('page-editor'));
+  // Every block type, prop, style and inline type (the converters' fixture, Plan 3 Task 6); its
+  // page link points at Ekip Planı, the other page references stay out of reach on purpose. The
+  // fixture's brown text on an orange background (light, 4.49:1) and its red table text on a
+  // yellow cell (dark, 3.59:1) are cross-family pairs below AA (see the Task 6 report); here
+  // each keeps its text colour on that colour's own background.
+  const allBlocks = await page({ kind: 'teamspace', id: genel }, TITLES.allBlocks, '🧱');
+  await write(
+    allBlocks,
+    blocksToMarkdown(ALL_BLOCKS)
+      .replace('<page-link id="p-2">', `<page-link id="${plan}">`)
+      .replace('{color="brown"} {color="orange_background"}', '{color="brown"} {color="brown_background"}')
+      .replace('<td colspan="2" bg="yellow">', '<td colspan="2" bg="red">'),
+  );
   for (const title of ['Eski Taslak', 'Silinen Toplantı Notları']) {
     await apiIn(owner, 'DELETE', `/api/pages/${await page({ kind: 'teamspace', id: genel }, title)}`);
   }
@@ -102,7 +128,45 @@ test('seed the sweep workspace', async ({ browser }) => {
   await ctx.storageState({ path: stateFile('owner') });
   await memberCtx.storageState({ path: stateFile('member') });
   await guestCtx.storageState({ path: stateFile('guest') });
-  const seed: Seed = { clientId, redirect: REDIRECT, genel, closed, tree, child, plan, long, privatePage, shared };
+  // The editor menus' page (Plan 3 Task 7): each menu screen types into a fresh child of it.
+  const menus = await page({ kind: 'teamspace', id: genel }, TITLES.menus, '🧭');
+  await write(menus, MENUS_BODY);
+  // The media page (Plan 3 Task 9): an image, a video, an audio, a file, a PDF and a bookmark
+  // uploaded to it, a Lucide page icon and an uploaded cover. The bookmark's image and icon are
+  // invented example.test addresses the screens answer themselves.
+  const media = await page({ kind: 'teamspace', id: genel }, TITLES.media, 'icon:image:blue');
+  const file = (name: string, mime: string, bytes: Buffer) => uploadIn(owner, media, name, mime, bytes);
+  const image = await file('göl.png', 'image/png', pngBytes(480, 300, [64, 128, 192]));
+  const video = await file('tanıtım.mp4', 'video/mp4', Buffer.from('not a real video'));
+  const audio = await file('kayıt.wav', 'audio/wav', wavBytes());
+  const sheet = await file('bütçe.csv', 'text/csv', Buffer.from('Kalem;Tutar\nKira;1200\n'));
+  const pdf = await file('rapor.pdf', 'application/pdf', pdfBytes());
+  const cover = await file('kapak.png', 'image/png', pngBytes(1500, 300, [120, 170, 140]));
+  await write(
+    media,
+    [
+      'Ekip gezisinin fotoğrafları ve belgeleri.',
+      `<image src="${image}" name="göl.png" caption="Göl kıyısında öğle arası" alt="Mavi bir göl" width="360"/>`,
+      `<video src="${video}" name="tanıtım.mp4"/>`,
+      `<audio src="${audio}" name="kayıt.wav" caption="Toplantı kaydı"/>`,
+      `<file src="${sheet}" name="bütçe.csv"/>`,
+      `<pdf src="${pdf}" name="rapor.pdf"/>`,
+      '<bookmark url="https://example.test/gezi-rehberi" title="Gezi rehberi" description="Göl çevresinde yürüyüş yolları ve kamp alanları." image="https://example.test/rehber.png" icon="https://example.test/favicon.png"/>',
+    ].join('\n\n'),
+  );
+  await apiIn(owner, 'PATCH', `/api/pages/${media}`, { cover: `file:${cover.slice('/api/files/'.length)}` });
+  // Version history (Plan 3 Task 10): a page with two saved versions (the room saves one 3 s
+  // after the last edit on the sweep's timings) and one never edited, whose history is empty.
+  const history = await page({ kind: 'teamspace', id: genel }, TITLES.history, '🕘');
+  const versions = () => apiIn<{ versions: unknown[] }>(owner, 'GET', `/api/pages/${history}/history`).then((r) => r.versions.length);
+  await write(history, ['# Haftalık rapor', 'Birinci sürüm: taslak.', 'Silinecek satır.'].join('\n\n'));
+  await expect.poll(versions, { timeout: 20_000 }).toBe(1);
+  await write(history, ['# Haftalık rapor', 'İkinci sürüm: gözden geçirildi.', 'Yeni eklenen satır.'].join('\n\n'));
+  await expect.poll(versions, { timeout: 20_000 }).toBe(2);
+  const historyEmpty = await page({ kind: 'teamspace', id: genel }, TITLES.historyEmpty);
+  const seed: Seed = {
+    clientId, redirect: REDIRECT, genel, closed, tree, child, plan, long, privatePage, shared, editor, locked, allBlocks, menus, media, history, historyEmpty,
+  };
   writeFileSync(SEED_FILE, JSON.stringify(seed, null, 2));
   await Promise.all([ctx.close(), memberCtx.close(), guestCtx.close()]);
 });

@@ -1,0 +1,17 @@
+import { THIN_D1_CALLS } from './history/thin';
+import { DRAIN_D1_CALLS } from './rooms/purge';
+
+// The daily cron's subrequest budget (F5). Its own module: the Worker's entry (index.ts) may
+// export only handlers and Durable Object classes.
+
+/** Subrequests one invocation may make on the Free plan; the daily cron's jobs share one invocation. */
+export const CRON_SUBREQUESTS = 50;
+/**
+ * D1 calls each cron job makes at most (cron.test.ts holds a whole run to their sum). D1 counts
+ * among the "Cloudflare services" subrequests, so the room purges get what these leave.
+ */
+const CRON_D1_CALLS = {
+  trash: 1, auth: 1, register: 1, grants: 1, signups: 1, handoffs: 1, files: 1, thinning: THIN_D1_CALLS, rooms: DRAIN_D1_CALLS,
+};
+export const cronD1Calls = () => Object.values(CRON_D1_CALLS).reduce((a, b) => a + b, 0);
+

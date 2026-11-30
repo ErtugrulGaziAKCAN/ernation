@@ -26,6 +26,8 @@ if (origin && location.origin === origin) {
   contextBridge.exposeInMainWorld('ernationDesktop', {
     version: arg('ernation-version'),
     platform: process.platform,
+    /** This shell asks Stay / Leave when the page refuses to unload (main.js, will-prevent-unload). */
+    leaveGuard: true,
     /** Calls `cb` with every update state (the latest one at once); returns an unsubscribe function. */
     onUpdate(cb) {
       if (typeof cb !== 'function') return () => {};

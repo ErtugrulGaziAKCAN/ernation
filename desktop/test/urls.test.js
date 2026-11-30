@@ -43,3 +43,39 @@ test('classify: same origin is the app, web and mail links are external, the res
   assert.equal(classify('not a url', ORIGIN), 'blocked');
   assert.equal(classify('http://localhost:8787/login', 'http://localhost:8787'), 'app');
 });
+
+test('windowOpenTarget: the app\'s uploaded files open in a window of their own; other links as before', () => {
+  const { windowOpenTarget } = require('../src/urls');
+  const file = `${ORIGIN}/api/files/0b6f1c84-7d3a-4c1e-9a52-3f8e2d1b6c70/9e2d4a17-5b6c-4f80-8d13-7a0c2e9f4b61`;
+  assert.equal(windowOpenTarget(file, ORIGIN), 'file');
+  assert.equal(windowOpenTarget(`${ORIGIN}/p/123`, ORIGIN), 'app');
+  assert.equal(windowOpenTarget(`${ORIGIN}/api/files/x/y`, ORIGIN), 'app');
+  assert.equal(windowOpenTarget(`${ORIGIN}/api/files/0b6f1c84-7d3a-4c1e-9a52-3f8e2d1b6c70/9e2d4a17-5b6c-4f80-8d13-7a0c2e9f4b61/extra`, ORIGIN), 'app');
+  assert.equal(windowOpenTarget('https://example.com/api/files/0b6f1c84-7d3a-4c1e-9a52-3f8e2d1b6c70/9e2d4a17-5b6c-4f80-8d13-7a0c2e9f4b61', ORIGIN), 'external');
+  assert.equal(windowOpenTarget('javascript:alert(1)', ORIGIN), 'blocked');
+});
+
+test('isCloseShortcut: Cmd+W on a Mac, Ctrl+W elsewhere, key down only', () => {
+  const { isCloseShortcut } = require('../src/urls');
+  const key = (o) => ({ type: 'keyDown', key: 'w', meta: false, control: false, shift: false, alt: false, ...o });
+  assert.equal(isCloseShortcut(key({ meta: true }), true), true);
+  assert.equal(isCloseShortcut(key({ key: 'W', meta: true }), true), true);
+  assert.equal(isCloseShortcut(key({ control: true }), true), false);
+  assert.equal(isCloseShortcut(key({ control: true }), false), true);
+  assert.equal(isCloseShortcut(key({ meta: true }), false), false);
+  assert.equal(isCloseShortcut(key({ meta: true, shift: true }), true), false);
+  assert.equal(isCloseShortcut(key({ meta: true, type: 'keyUp' }), true), false);
+  assert.equal(isCloseShortcut(key({ meta: true, key: 'q' }), true), false);
+});
+
+test('fileWindowNavigation: a file window stays on the app\'s files; other app pages go to the main window, other sites to the browser', () => {
+  const { fileWindowNavigation } = require('../src/urls');
+  const file = `${ORIGIN}/api/files/0b6f1c84-7d3a-4c1e-9a52-3f8e2d1b6c70/9e2d4a17-5b6c-4f80-8d13-7a0c2e9f4b61`;
+  assert.equal(fileWindowNavigation(file, ORIGIN), 'stay');
+  assert.equal(fileWindowNavigation(`${ORIGIN}/p/123`, ORIGIN), 'main');
+  assert.equal(fileWindowNavigation(`${ORIGIN}/`, ORIGIN), 'main');
+  assert.equal(fileWindowNavigation(`${ORIGIN}/api/files/x/y`, ORIGIN), 'main');
+  assert.equal(fileWindowNavigation('https://github.com/a', ORIGIN), 'external');
+  assert.equal(fileWindowNavigation('mailto:a@example.com', ORIGIN), 'external');
+  assert.equal(fileWindowNavigation('file:///etc/passwd', ORIGIN), 'blocked');
+});

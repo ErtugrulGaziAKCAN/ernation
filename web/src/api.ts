@@ -26,13 +26,24 @@ export type TreePage = {
   level: Level;
 };
 /** GET /api/tree, with the change log's epoch and seq it was read at (R15). */
-export type Workspace = { name: string | null; icon: string | null; signup_open?: boolean; pending_signups?: number | null };
+export type Workspace = { name: string | null; icon: string | null; signup_open?: boolean; max_file_mb?: number; pending_signups?: number | null };
 /** GET /api/signups rows: people waiting for approval. */
 export type Signup = { id: string; email: string; name: string; via: 'password' | 'google'; created_at: number };
 export type Tree = {
   teamspaces: Teamspace[]; pages: TreePage[]; favorites: string[]; shared: string[]; epoch: string; seq: number; role?: Role; workspace?: Workspace;
 };
 export type PageFull = TreePage & { cover: string | null; locked: boolean };
+export type PageFont = 'default' | 'serif' | 'mono';
+/** GET /api/pages/:id: the page with its view options and the body's own edit time (content_edited_at, else the creation). */
+export type PageDetail = PageFull & {
+  font: PageFont;
+  small_text: boolean;
+  full_width: boolean;
+  edited_at: number;
+  edited_by: string | null;
+  trashed_at: number | null;
+};
+export type PagePatch = { title?: string; icon?: string | null; cover?: string | null; locked?: boolean; font?: PageFont; small_text?: boolean; full_width?: boolean };
 export type TrashPage = Omit<TreePage, 'position' | 'level'> & { trashed_at: number };
 export type Changes = { epoch: string; seq: number; more: boolean; changes: { seq: number; page_id: string; kind: string }[] };
 export type ParentRef = { kind: 'teamspace' | 'private' | 'page'; id: string };
@@ -74,6 +85,9 @@ export type TeamspaceDetail = {
 };
 export type TeamspacePatch = Partial<{ name: string; icon: string | null; description: string | null; access: TeamspaceAccess; levels: Partial<TeamspaceDetail['levels']> }>;
 
+/** GET /api/link-preview: `url` is the address asked for; image and icon are absolute http(s) addresses or null. */
+export type LinkPreview = { url: string; title: string | null; description: string | null; image: string | null; icon: string | null };
+
 export class ApiError extends Error {
   constructor(
     readonly status: number,
@@ -94,6 +108,10 @@ let onUnauthorized: () => void = () => {};
 export const setUnauthorizedHandler = (fn: () => void) => {
   onUnauthorized = fn;
 };
+/** A 401 from a request made outside `request` (a file upload): the app shows the sign-in page. */
+export const setUnauthorized = () => onUnauthorized();
+
+export type WorkspaceUsage = { d1: { bytes: number; limit: number; warn_at: number }; files: { bytes: number; limit: number } };
 
 async function request<T>(method: string, path: string, body?: unknown): Promise<T> {
   let res: Response;
@@ -146,11 +164,18 @@ export const api = {
   googleStart: (next: string) => `/auth/google/start?next=${encodeURIComponent(next)}`,
 
   tree: () => request<Tree>('GET', '/api/tree'),
+  /** A copy of another page's file under `page` (a block, icon or cover carried there): the copy's address. */
+  copyFile: (url: string, page: string) => request<{ file: { url: string } }>('POST', '/api/files/copy', { url, page }).then((r) => r.file.url),
+  /** A web page's title, description, image and icon (Plan 3 Task 8); 422 link_preview_failed when it cannot be read. */
+  linkPreview: (url: string) => request<LinkPreview>('GET', `/api/link-preview?url=${encodeURIComponent(url)}`),
   changes: (since: number) => request<Changes>('GET', `/api/changes?since=${since}`),
-  createPage: (parent: ParentRef, opts: { title?: string; icon?: string; after?: After } = {}) =>
+  createPage: (parent: ParentRef, opts: { title?: string; icon?: string; after?: After; subpage_block?: boolean } = {}) =>
     request<{ page: PageFull }>('POST', '/api/pages', { parent, ...opts }).then((r) => r.page),
-  patchPage: (id: string, fields: { title?: string; icon?: string | null; cover?: string | null }) =>
-    request<{ page: PageFull }>('PATCH', `/api/pages/${id}`, fields).then((r) => r.page),
+  getPage: (id: string) => request<{ page: PageDetail }>('GET', `/api/pages/${id}`).then((r) => r.page),
+  /** PUT /api/pages/:id/content: replace or append the body (blocks in BlockNote JSON, or ErNation markdown). */
+  putContent: (id: string, body: { mode: 'replace' | 'append'; blocks?: unknown[]; markdown?: string }) =>
+    request<{ edited_at: number }>('PUT', `/api/pages/${id}/content`, body),
+  patchPage: (id: string, fields: PagePatch) => request<{ page: PageDetail }>('PATCH', `/api/pages/${id}`, fields).then((r) => r.page),
   movePage: (id: string, parent: ParentRef, after?: After) =>
     request<{ page: PageFull }>('POST', `/api/pages/${id}/move`, after === undefined ? { parent } : { parent, after }).then((r) => r.page),
   trashPage: (id: string) => request<unknown>('DELETE', `/api/pages/${id}`),
@@ -173,7 +198,9 @@ export const api = {
   revokeInvite: (id: string) => request<{ ok: true }>('DELETE', `/api/invites/${id}`),
   logoutAll: () => request<{ ok: true }>('POST', '/auth/logout-all', {}),
   removePassword: (currentKey: string) => request<{ ok: true }>('POST', '/auth/password/remove', { current_key: currentKey }),
-  patchWorkspace: (fields: Partial<Pick<Workspace, 'name' | 'icon' | 'signup_open'>>) => request<{ workspace: Workspace }>('PATCH', '/api/workspace', fields).then((r) => r.workspace),
+  /** The owner's storage view (Ayarlar › Çalışma alanı): D1 size against its limit, file bytes against theirs. */
+  workspaceUsage: () => request<WorkspaceUsage>('GET', '/api/workspace/usage'),
+  patchWorkspace: (fields: Partial<Pick<Workspace, 'name' | 'icon' | 'signup_open' | 'max_file_mb'>>) => request<{ workspace: Workspace }>('PATCH', '/api/workspace', fields).then((r) => r.workspace),
   changePassword: (body: { current_key?: string; key: string; salt: string }) => request<{ ok: true }>('POST', '/auth/password', body),
   tokens: () => request<AccessToken[]>('GET', '/api/tokens'),
   createToken: (label: string) => request<{ token: string; id: string }>('POST', '/api/tokens', { label }),

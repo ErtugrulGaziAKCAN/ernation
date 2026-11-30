@@ -134,7 +134,33 @@ export const ERRORS = {
   title_too_long: 'Başlık en fazla {max} karakter olabilir.',
   invalid_cover: 'Geçersiz kapak.',
   invalid_lock: 'Geçersiz kilit değeri.',
+  invalid_font: 'Geçersiz yazı tipi.',
   nothing_to_change: 'Değiştirilecek bir alan yok.',
+
+  // Page rooms (live editing)
+  websocket_required: 'Bu adres WebSocket bağlantısı bekliyor.',
+  database_has_no_content: 'Veritabanı sayfasının metin içeriği yok.',
+
+  // Page content (REST and MCP)
+  content_too_large: 'İçerik çok büyük (en çok {max} karakter).',
+  invalid_content: 'İçerik okunamadı.',
+  page_content_frozen: 'Bu sayfanın içeriği şu an düzenlenemiyor; sürüm geçmişinden geri yükleyin.',
+  page_content_full: 'Sayfa dolu: içerik en fazla 1,8 MB olabilir.',
+  content_save_retry: 'İçerik kaydedildi ama veritabanına yazılamadı; biraz sonra yeniden deneyin.',
+
+  // Version history
+  version_not_found: 'Sürüm bulunamadı.',
+  restore_unsaved: 'Geri yükleme yapılmadı: sürüm geçmişi şu an kaydedilemiyor. Biraz sonra yeniden deneyin.',
+  restore_busy: 'Sayfada yazılmaya devam edildiği için geri yükleme yapılmadı; biraz sonra yeniden deneyin.',
+  restore_limited: 'Bu sayfada bir saatte en çok {max} kez geri yükleme yapabilirsiniz; biraz sonra yeniden deneyin.',
+
+  // Files and link previews
+  file_too_large: 'Dosya çok büyük (en çok {max} MB).',
+  storage_full: 'Dosya alanı doldu; eski dosyaları silin ya da çalışma alanı sahibine bildirin.',
+  file_not_found: 'Dosya bulunamadı.',
+  invalid_file: 'Dosya yüklenemedi.',
+  invalid_file_limit: 'Dosya sınırı 1 ile 100 MB arasında olmalı.',
+  link_preview_failed: 'Bağlantının önizlemesi alınamadı.',
 } satisfies Record<string, string>;
 
 export type ErrorCode = keyof typeof ERRORS;

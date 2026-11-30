@@ -14,6 +14,7 @@ import { SignupRequests } from './SignupRequests';
 import { closeSettings, usePeopleTabRequest, type PeopleTab } from './settings-ui';
 import { canToggleDisabled, filterPeople, isPeopleAdmin, roleChoices, splitPeople } from './settings-model';
 import { SettingsHeading } from './SettingsParts';
+import { PageIcon } from '../page/PageIcon';
 
 // Kişiler: tabs Üyeler, Misafirler (with the pages shared with each guest
 // that the viewer can see too) and Bekleyen davetler (revocable). The owner
@@ -205,7 +206,7 @@ function PeopleTable(props: { rows: ManagedPerson[]; me: User; empty: string; ch
                         navigate(pagePath(pg.id));
                       }}
                     >
-                      <span aria-hidden>{pg.icon ?? <FileText size={12} />}</span>
+                      <span aria-hidden><PageIcon icon={pg.icon} size={12} fallback={<FileText size={12} />} /></span>
                       {pg.title || m.untitled}
                     </button>
                   ))

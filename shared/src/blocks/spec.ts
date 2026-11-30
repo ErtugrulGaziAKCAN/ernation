@@ -1,0 +1,111 @@
+// The block model: every block type, its content kind and its props with their defaults.
+// For BlockNote's own types the props are a superset of BlockNote 0.57's prop schema with the
+// same defaults (web/test/blocks-golden.test.ts pins this); the editor schema (Task 6) declares
+// exactly these props.
+
+export type BlockType =
+  | 'paragraph'
+  | 'heading'
+  | 'bulletListItem'
+  | 'numberedListItem'
+  | 'checkListItem'
+  | 'toggleListItem'
+  | 'quote'
+  | 'codeBlock'
+  | 'divider'
+  | 'table'
+  | 'image'
+  | 'video'
+  | 'audio'
+  | 'file'
+  | 'pdf'
+  | 'bookmark'
+  | 'columnList'
+  | 'column'
+  | 'callout'
+  | 'equation'
+  | 'mermaid'
+  | 'toc'
+  | 'breadcrumb'
+  | 'pageLink'
+  | 'subpage';
+
+export type BlockSpec = { content: 'inline' | 'none' | 'table'; props: Record<string, string | number | boolean> };
+
+const COLORS = { backgroundColor: 'default', textColor: 'default', textAlignment: 'left' } as const;
+const MEDIA = { backgroundColor: 'default', url: '', name: '', caption: '', textAlignment: 'left', showPreview: true } as const;
+
+export const BLOCK_SPECS: Record<BlockType, BlockSpec> = {
+  paragraph: { content: 'inline', props: { ...COLORS } },
+  heading: { content: 'inline', props: { ...COLORS, level: 1, isToggleable: false } },
+  bulletListItem: { content: 'inline', props: { ...COLORS } },
+  numberedListItem: { content: 'inline', props: { ...COLORS } },
+  checkListItem: { content: 'inline', props: { ...COLORS, checked: false } },
+  toggleListItem: { content: 'inline', props: { ...COLORS } },
+  quote: { content: 'inline', props: { backgroundColor: 'default', textColor: 'default' } },
+  codeBlock: { content: 'inline', props: { language: 'text', wrap: false, caption: '' } },
+  divider: { content: 'none', props: {} },
+  table: { content: 'table', props: { textColor: 'default' } },
+  image: { content: 'none', props: { ...MEDIA, previewWidth: 0, alt: '', link: '' } },
+  video: { content: 'none', props: { ...MEDIA, previewWidth: 0 } },
+  audio: { content: 'none', props: { ...MEDIA } },
+  file: { content: 'none', props: { ...MEDIA } },
+  pdf: { content: 'none', props: { ...MEDIA, previewWidth: 0 } },
+  bookmark: { content: 'none', props: { url: '', title: '', description: '', image: '', icon: '' } },
+  columnList: { content: 'none', props: {} },
+  column: { content: 'none', props: { width: 1 } },
+  callout: { content: 'inline', props: { icon: '💡', backgroundColor: 'gray' } },
+  equation: { content: 'none', props: { latex: '' } },
+  mermaid: { content: 'none', props: { source: '' } },
+  toc: { content: 'none', props: {} },
+  breadcrumb: { content: 'none', props: {} },
+  pageLink: { content: 'none', props: { pageId: '', label: '' } },
+  subpage: { content: 'none', props: { pageId: '', label: '' } },
+};
+
+export const BLOCK_TYPES = Object.keys(BLOCK_SPECS) as BlockType[];
+
+export function isBlockType(v: unknown): v is BlockType {
+  return typeof v === 'string' && Object.hasOwn(BLOCK_SPECS, v);
+}
+
+/** Props without a default: present only when set (BlockNote: `start: { type: 'number' }`).
+ * A numbered item without `start` continues the numbering of the item before it. */
+export const OPTIONAL_PROPS: Partial<Record<BlockType, Record<string, 'number'>>> = {
+  numberedListItem: { start: 'number' },
+};
+
+/** Inline-content blocks whose text is plain (BlockNote content `plain`: no styles, `\n` kept). */
+export const PLAIN_TEXT_BLOCKS: ReadonlySet<BlockType> = new Set<BlockType>(['codeBlock']);
+
+/** Blocks that hold other blocks and have no content node (BlockNote `bnBlock` layout nodes). */
+export const LAYOUT_BLOCKS: ReadonlySet<BlockType> = new Set<BlockType>(['columnList', 'column']);
+
+/** Custom inline content and its prop defaults. */
+export const INLINE_SPECS = {
+  mention: { kind: 'user', id: '', date: '', label: '' },
+  inlineEquation: { latex: '' },
+} as const;
+
+export const MENTION_KINDS = ['user', 'page', 'date'] as const;
+
+/** Style marks in ProseMirror rank order (link comes after them). */
+export const BOOLEAN_STYLES = ['bold', 'italic', 'underline', 'strike', 'code'] as const;
+export const STRING_STYLES = ['textColor', 'backgroundColor'] as const;
+export const STYLE_ORDER = [...BOOLEAN_STYLES, ...STRING_STYLES] as const;
+
+export const BLOCK_COLORS = ['gray', 'brown', 'orange', 'yellow', 'green', 'blue', 'purple', 'pink', 'red'] as const;
+export type BlockColor = (typeof BLOCK_COLORS)[number];
+
+/** The Yjs XML fragment that holds a page (one per page). */
+export const FRAGMENT = 'blocknote';
+
+/** Block nesting levels (top-level blocks are level 1). Deeper markdown is flattened to this level;
+ * parseBlocks and writeBlocks refuse deeper blocks. */
+export const MAX_DEPTH = 64;
+/** Largest colspan/rowspan a table cell keeps (also never more than the table has). */
+export const MAX_TABLE_SPAN = 1000;
+
+export const MAX_CONTENT_JSON_BYTES = 1_800_000;
+export const MAX_MARKDOWN_CHARS = 200_000;
+export const MAX_SEARCH_BODY = 100_000;

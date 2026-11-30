@@ -14,3 +14,10 @@ export function setMeHandlers(handlers: { update: (fields: Partial<User>) => voi
 
 export const updateMe = (fields: Partial<User>) => update(fields);
 export const reloadMe = () => reload();
+
+/** The signed-in user, for code that is not handed it (the lazy page editor's cursor label). Shell keeps it current. */
+let current: User | null = null;
+export const setCurrentUser = (user: User) => {
+  current = user;
+};
+export const currentUser = (): User | null => current;

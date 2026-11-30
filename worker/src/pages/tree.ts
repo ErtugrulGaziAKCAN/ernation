@@ -53,12 +53,26 @@ export const pageJson = (p: string, rank: string, uid: string) =>
   `json_insert(${treePageJson(p, rank, uid, visiblePageSql(uid))}, '$.cover', ${p}.cover, '$.locked', json(CASE WHEN ${p}.locked THEN 'true' ELSE 'false' END))`;
 
 /**
- * The `workspace` JSON (?1 = the caller): name, icon, whether sign-up is open
+ * A page as GET /api/pages/:id and PATCH answer it: pageJson plus the view options (font,
+ * small_text, full_width), the body's own edit time and editor (content_edited_*, else the
+ * creation: the value an AI passes back as if_unchanged_since) and trashed_at.
+ */
+export const pageDetailJson = (p: string, rank: string, uid: string) =>
+  `json_insert(${pageJson(p, rank, uid)}, '$.font', ${p}.font,
+     '$.small_text', json(CASE WHEN ${p}.small_text THEN 'true' ELSE 'false' END),
+     '$.full_width', json(CASE WHEN ${p}.full_width THEN 'true' ELSE 'false' END),
+     '$.edited_at', COALESCE(${p}.content_edited_at, ${p}.created_at), '$.edited_by', COALESCE(${p}.content_edited_by, ${p}.created_by),
+     '$.trashed_at', ${p}.trashed_at)`;
+
+/**
+ * The `workspace` JSON (?1 = the caller): name, icon, whether sign-up is open,
+ * the per-file upload limit in MB (`max_file_mb`)
  * and, for the owner and membership admins only, the number of pending
  * sign-up requests (null for everyone else). A scalar part of the tree query.
  */
 export const WORKSPACE_JSON = `json_object('name', (SELECT value FROM meta WHERE key = 'workspace_name'), 'icon', (SELECT value FROM meta WHERE key = 'workspace_icon'),
          'signup_open', json(CASE WHEN COALESCE((SELECT value FROM meta WHERE key = 'signup_open'), '1') = '1' THEN 'true' ELSE 'false' END),
+         'max_file_mb', CAST(COALESCE((SELECT value FROM meta WHERE key = 'max_file_mb'), '20') AS INTEGER),
          'pending_signups', CASE WHEN (SELECT role FROM users WHERE id = ?1) IN ('owner', 'membership_admin')
            THEN (SELECT COUNT(*) FROM users WHERE status = 'pending') END)`;
 

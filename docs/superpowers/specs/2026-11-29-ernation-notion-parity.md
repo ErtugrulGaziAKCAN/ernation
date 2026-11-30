@@ -168,7 +168,7 @@ Tasarım spec'i bu matrise göre güncellendi (2026-11-29): izinler, paylaşım,
 | Tam genişlik | Sayfa başına aç/kapa; genel varsayılan yok | evet | 1 | 3 |
 | Yorum gösterim seçenekleri | Sayfa tartışmalarını aç/kapa; satır içi yorumlar metnin yanında ya da simge olarak | hayır | 1 | 6 |
 | Sayfayı çoğaltma | Bloklar, medya ve alt sayfalarla kopya | hayır | 1 | 1 |
-| Sayfayı taşıma | Sayfa menüsünden ya da kenar çubuğunda sürükleyerek | evet | 1 | 1 |
+| Sayfayı taşıma | Sayfa menüsünden ya da kenar çubuğunda sürükleyerek; alt sayfa bloğu eski üstten kalkar, yeni üste eklenir (F7) | evet | 1 | 1 |
 | Sayfa bağlantısını kopyalama | ⌘/Ctrl+L | hayır | 1 | 3 |
 | Sayfa içinde bul | ⌘/Ctrl+F | hayır | 1 | 3 |
 | Geri bağlantılar | Bu sayfaya bahsetme/bağlantı veren sayfalar; görsel bağlantısı geri bağlantı oluşturmaz | evet | 1 | 6 |
@@ -206,7 +206,7 @@ Tasarım spec'i bu matrise göre güncellendi (2026-11-29): izinler, paylaşım,
 | İçindekiler bloğu | Sayfa başlıklarını girintili listeler; tıklayınca o başlığa gider | hayır | 1 | 3 |
 | Yol (breadcrumb) bloğu | Sayfanın üst sayfa zincirini blok olarak gösterir | hayır | 1 | 3 |
 | Sayfaya bağlantı bloğu | Başka sayfaya giden, alt sayfaya benzeyen satır | hayır | 1 | 3 |
-| Alt sayfa | Sayfa içinde sayfa; klasör yok, hiyerarşi alt sayfalarla | evet | 1 | 3 |
+| Alt sayfa | Sayfa içinde sayfa; klasör yok, hiyerarşi alt sayfalarla. Sayfa nereden taşınırsa taşınsın (kenar çubuğu, "Taşı", MCP, REST) alt sayfa bloğu da taşınır; bloğu silmek sayfayı çöpe atar, ⌘Z ya da çöpten geri yükleme ikisini birlikte geri getirir (F7). Alt sayfa bloğunu "Çoğalt" (sayfanın kopyası) sayfa çoğaltmayla Plan 4'te (P4-R7) | evet | 1 | 3 |
 | Görsel | Yükleme ya da bağlantı; boyutlandırma, hizalama, başlık, alt metin, bağlantı, tam ekran, indirme | evet | 1 | 3 |
 | Video | MP4 yükleme ve oynatıcı | hayır | 1 | 3 |
 | Ses | MP3/WAV/OGG yükleme | hayır | 1 | 3 |

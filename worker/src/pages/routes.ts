@@ -1,10 +1,12 @@
 import { Hono, type Context } from 'hono';
+import { appendSubpages, relinkRestored, relinkSubpage } from '../content/content';
 import type { AppEnv } from '../env';
-import { jsonBody, requireJson } from '../auth/http';
+import { fail, jsonBody, requireJson } from '../auth/http';
 import { requireUser } from '../auth/session';
 import { changesBody } from '../changes';
 import { treeBody, trashBody } from './tree';
-import { createPage, deleteFavorite, movePage, patchPage, putFavorite, restorePage, trashPage } from './write';
+import { sendPageMeta } from '../rooms/page-room';
+import { createPage, deleteFavorite, movePage, pageDetail, patchPage, putFavorite, restorePage, trashPage } from './write';
 
 const MAX_BODY = 8192;
 
@@ -22,21 +24,37 @@ export const pages = new Hono<AppEnv>();
 
 pages.post('/', async (c) => {
   const me = await requireUser(c);
-  return jsonText(c, await createPage(c.env.DB, me, await body(c)), 201);
+  const input = await body(c);
+  // `subpage_block: false`: the caller writes the subpage block itself (the editor puts it where
+  // "/Sayfa" or "Dönüştür › Sayfa" was), so the room appends none. Omitted: true.
+  const { subpage_block: subpageBlock = true, ...fields } = input;
+  if (typeof subpageBlock !== 'boolean') fail(400, 'invalid_request');
+  const text = await createPage(c.env.DB, me, fields);
+  // A new child of a page shows in the parent's body as a subpage block (after the response).
+  const parent = fields.parent as { kind?: unknown; id?: unknown };
+  const made = (JSON.parse(text) as { page: { id: string; title: string; kind: string } | null }).page;
+  if (subpageBlock && parent.kind === 'page' && typeof parent.id === 'string' && made?.kind === 'page') {
+    c.executionCtx.waitUntil(appendSubpages(c.env, parent.id, [{ id: made.id, title: made.title }], me.id));
+  }
+  return jsonText(c, text, 201);
 });
+pages.get('/:id', async (c) => jsonText(c, await pageDetail(c.env.DB, await requireUser(c), c.req.param('id'))));
 pages.patch('/:id', async (c) => {
   const me = await requireUser(c);
-  return jsonText(c, await patchPage(c.env.DB, me, c.req.param('id'), await body(c)));
+  const id = c.req.param('id');
+  // A new cover, lock or view option reaches the page's open editors after the response.
+  return jsonText(c, await patchPage(c.env.DB, me, id, await body(c), (meta) => c.executionCtx.waitUntil(sendPageMeta(c.env, id, meta))));
 });
 pages.delete('/:id', async (c) => c.json(await trashPage(c.env.DB, await requireUser(c), c.req.param('id'))));
+// A moved page's subpage block moves along, and a restored page's comes back (F7), after the response.
 pages.post('/:id/move', async (c) => {
   const me = await requireUser(c);
-  return jsonText(c, await movePage(c.env.DB, me, c.req.param('id'), await body(c)));
+  return jsonText(c, await movePage(c.env.DB, me, c.req.param('id'), await body(c), (m) => c.executionCtx.waitUntil(relinkSubpage(c.env, m, me.id))));
 });
 pages.post('/:id/restore', async (c) => {
   const me = await requireUser(c);
   await body(c);
-  return c.json(await restorePage(c.env.DB, me, c.req.param('id')));
+  return c.json(await restorePage(c.env.DB, me, c.req.param('id'), (p) => c.executionCtx.waitUntil(relinkRestored(c.env, p, me.id))));
 });
 
 /** Mounted at /api. */

@@ -36,7 +36,7 @@ await build({
     name: 'cloudflare-workers-shim',
     setup(b) {
       b.onResolve({ filter: /^cloudflare:workers$/ }, () => ({ path: 'cf', namespace: 'shim' }));
-      b.onLoad({ filter: /.*/, namespace: 'shim' }, () => ({ contents: 'export class WorkerEntrypoint {}', loader: 'js' }));
+      b.onLoad({ filter: /.*/, namespace: 'shim' }, () => ({ contents: 'export class WorkerEntrypoint {} export class DurableObject {} export const env = {};', loader: 'js' }));
     },
   }],
 });
@@ -107,7 +107,11 @@ const KV = {
   }),
 };
 
-const env = { DB, OAUTH_KV: KV, BOOTSTRAP_SECRET: 'bench-bootstrap' };
+// Page rooms: content writes are one RPC to the page's Durable Object, which converts the
+// markdown and copies D1 on its own CPU budget; only the Worker's side is measured here.
+const roomStub = { writeContent: async () => ({ ok: true, editedAt: Date.now() }) };
+const PAGE_ROOM = { idFromName: (n) => n, get: () => roomStub };
+const env = { DB, OAUTH_KV: KV, BOOTSTRAP_SECRET: 'bench-bootstrap', PAGE_ROOM };
 const ctx = () => ({ waitUntil() {}, passThroughOnException() {}, props: {} });
 const ORIGIN = 'https://ernation.bench';
 const call = (path, init = {}) => app.fetch(new Request(ORIGIN + path, init), { ...env }, ctx());
@@ -121,9 +125,24 @@ const cookie = /ern_session=[^;]*/.exec(joined.headers.get('set-cookie'))[0];
 const ts = (await (await call('/api/teamspaces', json('POST', { name: 'Genel', access: 'open' }, { cookie }))).json()).teamspace.id;
 const token = (await (await call('/api/tokens', json('POST', { label: 'Ölçüm' }, { cookie }))).json()).token;
 // 3,000 pages whose titles share a word, and 400 top-level pages in the teamspace.
-sql.prepare(`WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 3000)
+// Ids are UUID-shaped, as the app makes them (the tools refuse anything else as page_not_found).
+sql.prepare(`WITH RECURSIVE n(i, h) AS (SELECT 1, lower(hex(randomblob(16))) UNION ALL SELECT i + 1, lower(hex(randomblob(16))) FROM n WHERE i < 3000)
   INSERT INTO pages (id, parent_id, parent_kind, space_kind, space_id, acl_id, title, search_title, search_body, position, created_by, created_at, edited_by, edited_at)
-  SELECT lower(hex(randomblob(16))), ?1, 'teamspace', 'teamspace', ?1, 't:' || ?1, 'Belge ' || i, 'belge ' || i, '', 'b' || printf('%05d', i), 'x', 1, 'x', 1 FROM n`).run(ts);
+  SELECT substr(h, 1, 8) || '-' || substr(h, 9, 4) || '-4' || substr(h, 14, 3) || '-8' || substr(h, 18, 3) || '-' || substr(h, 21, 12), ?1, 'teamspace', 'teamspace', ?1, 't:' || ?1, 'Belge ' || i, 'belge ' || i, '', 'b' || printf('%05d', i), 'x', 1, 'x', 1 FROM n`).run(ts);
+
+// A page with a 50 KB body (markdown in D1, as the room copies it).
+const body50 = Array.from({ length: 500 }, (_, i) => `Paragraf ${i}: ${'içerik '.repeat(13)}`).join('\n').slice(0, 50_000);
+const bodyPage = crypto.randomUUID();
+sql.prepare(`INSERT INTO pages (id, parent_id, parent_kind, space_kind, space_id, acl_id, title, search_title, search_body, content_md, content_edited_at, position, created_by, created_at, edited_by, edited_at)
+  VALUES (?1, ?2, 'teamspace', 'teamspace', ?2, 't:' || ?2, 'Uzun gövde', 'uzun govde', '', ?3, 1, 'a0', 'x', 1, 'x', 1)`).run(bodyPage, ts, body50);
+// The largest body a D1 row holds (~1.7 MB of markdown) and the largest single write (200,000 characters).
+const body17 = Array.from({ length: 17_000 }, (_, i) => `Satır ${i}: ${'çok uzun gövde '.repeat(6)}`).join('\n').slice(0, 1_700_000);
+const bigPage = crypto.randomUUID();
+sql.prepare(`INSERT INTO pages (id, parent_id, parent_kind, space_kind, space_id, acl_id, title, search_title, search_body, content_md, content_edited_at, position, created_by, created_at, edited_by, edited_at)
+  VALUES (?1, ?2, 'teamspace', 'teamspace', ?2, 't:' || ?2, 'Dolu gövde', 'dolu govde', '', ?3, 1, 'a1', 'x', 1, 'x', 1)`).run(bigPage, ts, body17);
+const replace200 = Array.from({ length: 2_000 }, (_, i) => `Paragraf ${i} ${'ğüşıöç '.repeat(13)}`).join('\n').slice(0, 200_000);
+const body10 = (i) => `# Sayfa ${i}\n` + 'Gövde satırı içerik. '.repeat(476).slice(0, 9_980); // 20 of them: just under 200,000
+const append20 = Array.from({ length: 200 }, (_, i) => `- Madde ${i}: ${'ek '.repeat(30)}`).join('\n').slice(0, 20_000);
 
 let rpcId = 1;
 const mcp = (method, params = {}) =>
@@ -142,7 +161,8 @@ async function measure(fn) {
   sqliteCpu = 0; roundTrips = 0;
   const t0 = cpu();
   const res = await fn();
-  if (res?.text) await res.text();
+  // A refused call would measure the refusal: stop instead.
+  if (res?.text && /"isError":true/.test(await res.text())) throw new Error(`the measured call was refused: ${current}`);
   const total = cpu() - t0;
   return { worker: (total - sqliteCpu) / 1000, sqlite: sqliteCpu / 1000, d1: roundTrips };
 }
@@ -158,10 +178,18 @@ const scenarios = [
   ['create-pages ×20', () => mcp('tools/call', { name: 'create-pages', arguments: { parent: { type: 'teamspace', id: ts }, pages: Array.from({ length: 20 }, (_, i) => ({ title: `Yeni ${i}` })) } })],
   ['move-pages ×3', 'move'],
   ['update-page', 'update'],
+  ['fetch (50 KB body)', () => mcp('tools/call', { name: 'fetch', arguments: { id: bodyPage } })],
+  ['update-page append 20 KB', () => mcp('tools/call', { name: 'update-page', arguments: { id: bodyPage, content: { mode: 'append', markdown: append20 } } })],
+  ['update-page replace 200,000 chars', () => mcp('tools/call', { name: 'update-page', arguments: { id: bodyPage, content: { mode: 'replace', markdown: replace200 }, if_unchanged_since: new Date().toISOString() } })],
+  ['create-pages ×20 at the body cap (20 × 10,000 chars)', () => mcp('tools/call', { name: 'create-pages', arguments: { parent: { type: 'page', id: bodyPage }, pages: Array.from({ length: 20 }, (_, i) => ({ title: `Gövdeli ${i}`, content: body10(i) })) } })],
+  ['fetch (1.7 MB body, first 400,000-char part)', () => mcp('tools/call', { name: 'fetch', arguments: { id: bigPage } })],
+  ['fetch (1.7 MB body, last part)', () => mcp('tools/call', { name: 'fetch', arguments: { id: bigPage, content_offset: 1_600_000 } })],
 ];
 
 const rows = [];
+let current = '';
 for (const [name, make] of scenarios) {
+  current = name;
   const samples = [];
   let cold = null;
   for (let i = 0; i < RUNS; i++) {

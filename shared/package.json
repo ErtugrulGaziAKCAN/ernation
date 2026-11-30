@@ -10,5 +10,8 @@
   },
   "devDependencies": {
     "vitest": "4.1.12"
+  },
+  "dependencies": {
+    "yjs": "13.6.33"
   }
 }

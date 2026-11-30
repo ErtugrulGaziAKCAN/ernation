@@ -105,14 +105,73 @@ function invalidToken(origin: string) {
   });
 }
 
+/** A JSON array body larger than this is refused as a batch without being parsed. */
+const MAX_BATCH_PEEK = 300 * 1024;
+
+/**
+ * True when a POST body is a JSON-RPC batch of more than one message. The 2025-03-26 lane
+ * accepts batches; one request would then run many tool calls, past the per-call caps that keep
+ * a request within the Worker's 10 ms (create-pages 20 pages, move-pages 3, 200,000 characters).
+ * It peeks at a copy of the body: the first non-whitespace byte tells an object (not a batch;
+ * nothing more is read or decoded here) from an array. An array over 300 KB counts as a batch
+ * without parsing; a smaller one is decoded once and its messages counted.
+ */
+async function isBatch(request: Request): Promise<boolean> {
+  if (request.method !== 'POST' || !request.body) return false;
+  const reader = request.clone().body!.getReader();
+  const chunks: Uint8Array[] = [];
+  let size = 0;
+  let array: boolean | null = null;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (array === null) {
+        let i = 0;
+        while (i < value.length && (value[i] === 0x20 || value[i] === 0x09 || value[i] === 0x0a || value[i] === 0x0d)) i++;
+        if (i === value.length) continue;
+        array = value[i] === 0x5b; // '['
+        if (!array) return false;
+      }
+      size += value.byteLength;
+      if (size > MAX_BATCH_PEEK) return true;
+      chunks.push(value);
+    }
+  } finally {
+    void reader.cancel().catch(() => {});
+  }
+  if (!array) return false;
+  const bytes = new Uint8Array(size);
+  let at = 0;
+  for (const c of chunks) {
+    bytes.set(c, at);
+    at += c.byteLength;
+  }
+  try {
+    const v = JSON.parse(new TextDecoder().decode(bytes)) as unknown;
+    return Array.isArray(v) && v.length > 1;
+  } catch {
+    return false; // the SDK answers a parse error itself
+  }
+}
+
+/** JSON-RPC 2.0 "Invalid Request" for a batch. */
+function batchRefused(): Response {
+  return new Response(JSON.stringify({ jsonrpc: '2.0', id: null, error: { code: -32600, message: 'Batches of more than one JSON-RPC message are not supported; send one message per request.' } }), {
+    status: 400,
+    headers: { 'content-type': 'application/json', 'cache-control': 'no-store' },
+  });
+}
+
 /** The provider's apiHandler for /mcp. */
 export const mcpApi = {
   async fetch(request: Request, env: Env, ctx: ExecutionContext & { props?: McpProps; auth?: { token?: unknown } }): Promise<Response> {
     const origin = new URL(request.url).origin;
     try {
+      if (await isBatch(request)) return batchRefused();
       const me = await callerOf(env.DB, ctx.props, ctx.auth);
       if (!me) return invalidToken(origin);
-      callers.set(request, { db: env.DB, me, origin });
+      callers.set(request, { db: env.DB, me, origin, env, waitUntil: (p) => ctx.waitUntil(p) });
       return await handler(request, env, ctx);
     } catch (e) {
       // D1 down while resolving the caller, or a failure the SDK let through: JSON, never the platform's page.

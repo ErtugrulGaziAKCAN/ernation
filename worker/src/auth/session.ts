@@ -73,13 +73,11 @@ export function sessionToken(c: Context): string | null {
 }
 
 /**
- * The signed-in user from the session cookie, sliding the session to now + 30
- * days (and re-sending the cookie) when it was last moved over an hour ago.
+ * The user behind the session whose token SHA-256 is `hash`, sliding the session to now + 30
+ * days when it was last moved over an hour ago (`slid` then says the cookie must be re-sent).
  * One D1 round trip. Disabled users and expired sessions give null.
  */
-async function userFromSession(c: Context<AppEnv>, token: string): Promise<StatusUser | null> {
-  const db = c.env.DB;
-  const hash = await sha256Hex(token);
+async function sessionLookup(db: D1Database, hash: string): Promise<{ user: StatusUser | null; slid: boolean }> {
   const now = Date.now();
   const [slide, found] = await db.batch([
     db.prepare(
@@ -93,7 +91,21 @@ async function userFromSession(c: Context<AppEnv>, token: string): Promise<Statu
     ).bind(hash, now),
   ]);
   const user = (found?.results[0] as StatusUser | undefined) ?? null;
-  if (user && slide?.meta.changes) setSessionCookie(c, token);
+  return { user, slid: user !== null && (slide?.meta.changes ?? 0) > 0 };
+}
+
+/**
+ * The user behind the session whose token SHA-256 is `hash` (the core of the cookie lookup,
+ * sliding the session the same way), or null. One D1 round trip.
+ */
+export async function userFromSessionHash(db: D1Database, hash: string): Promise<StatusUser | null> {
+  return (await sessionLookup(db, hash)).user;
+}
+
+/** The signed-in user from session token `token`; re-sends the cookie when the session slid. */
+async function userFromSession(c: Context<AppEnv>, token: string): Promise<StatusUser | null> {
+  const { user, slid } = await sessionLookup(c.env.DB, await sha256Hex(token));
+  if (slid) setSessionCookie(c, token);
   return user;
 }
 
@@ -104,6 +116,9 @@ export async function userFromSessionCookie(c: Context<AppEnv>): Promise<StatusU
 }
 
 const BEARER = /^(?:[Bb][Ee][Aa][Rr][Ee][Rr]) (ern_[A-Za-z0-9_-]{43})$/; // scheme case-insensitive (RFC 7235), token exact
+
+/** The access token of a well-formed `Authorization: Bearer ern_…` header, or null. */
+export const bearerToken = (header: string | undefined): string | null => (header === undefined ? null : (BEARER.exec(header)?.[1] ?? null));
 /** Last use is recorded at most once a minute per token (D1 writes are a quota). */
 const USED_AFTER_MS = 60_000;
 
@@ -154,9 +169,9 @@ export async function requireUser(c: Context<AppEnv>, opts: { allowPending?: boo
   const header = c.req.header('authorization');
   let user: AuthUser | null = null;
   if (header !== undefined) {
-    const m = BEARER.exec(header);
-    if (!m && OAUTH_BEARER.test(header)) fail(403, 'connector_only');
-    user = m ? await userFromTokenHash(c.env.DB, await sha256Hex(m[1]!)) : null;
+    const token = bearerToken(header);
+    if (token === null && OAUTH_BEARER.test(header)) fail(403, 'connector_only');
+    user = token !== null ? await userFromTokenHash(c.env.DB, await sha256Hex(token)) : null;
   } else {
     const token = sessionToken(c);
     const s = token ? await userFromSession(c, token) : null;

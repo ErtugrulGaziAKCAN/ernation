@@ -6,6 +6,7 @@ import { useT } from '../i18n';
 import { Popover, type Anchor } from '../ui/Popover';
 import { restorePage } from './actions';
 import type { Model } from './tree-model';
+import { PageIcon } from '../page/PageIcon';
 
 // Çöp kutusu: trashed pages (a trashed subtree is listed by its top page),
 // searchable, each with "Geri yükle". Pages are deleted for good after 30 days.
@@ -44,7 +45,7 @@ export function TrashPanel({ anchor, model, onClose }: { anchor: Anchor; model: 
         {pages !== null && shown.length === 0 && <div className="menu-empty">{m.trash.empty}</div>}
         {shown.map((p) => (
           <div key={p.id} className="trash-item" data-testid="trash-item">
-            <span className="menu-icon">{p.icon ? <span className="emoji">{p.icon}</span> : <FileText size={16} />}</span>
+            <span className="menu-icon"><PageIcon icon={p.icon} size={16} fallback={<FileText size={16} />} /></span>
             <span className="trash-text">
               <span className="trash-title">{p.title || m.untitled}</span>
               <span className="trash-where">{where(p)}</span>

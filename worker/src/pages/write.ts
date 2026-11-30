@@ -1,4 +1,4 @@
-import { betweenRandom, isPositionKey, MAX_POSITION_KEY, normalizeForSearch, type Level } from '@ernation/shared';
+import { betweenRandom, COVER_COLORS, COVER_GRADIENT_COUNT, ICON_COLORS, isPositionKey, MAX_POSITION_KEY, normalizeForSearch, type Level } from '@ernation/shared';
 import { cleanLabel, fail } from '../auth/http';
 import type { ErrorCode } from '@ernation/shared';
 import type { AuthUser } from '../auth/session';
@@ -6,7 +6,7 @@ import {
   checkLevel, hasFullSql, pageAccess, rankOf, rankOnPageSql, teamspaceRankSql, UUID, type PageAccess,
 } from '../acl/acl';
 import { bumpSeq, changeRows, insertChangesSql } from '../changes';
-import { pageJson } from './tree';
+import { pageDetailJson, pageJson } from './tree';
 
 // Page tree writes (spec §4, §7). Each route reads what it needs and writes in
 // as few D1 round trips as it can (one when no position has to be computed
@@ -58,6 +58,49 @@ function cleanTitle(v: unknown): string {
 const optional = (v: unknown, max: number, code: ErrorCode): string | null =>
   v === null ? null : cleanLabel(v, max) ?? fail(400, code);
 
+// Page icon and cover values (Plan 3 Task 9; web/src/page/icons.ts and covers.ts read them):
+// an icon is an emoji (any short label, at most MAX_ICON), `icon:<lucide name>:<colour>`, an
+// uploaded file `file:<page id>/<file id>` or an address `url:https://…`; a cover is
+// `color:<name>`, `gradient:<n>`, a file or an https address. The file and address forms may
+// reach MAX_COVER; anything else with one of these prefixes is refused.
+const UUID_RE = '[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}';
+const FILE_REF = new RegExp(`^file:${UUID_RE}/${UUID_RE}$`);
+const LUCIDE = new RegExp(`^icon:[a-z0-9]+(?:-[a-z0-9]+)*:(?:${ICON_COLORS.join('|')})$`);
+const COVER_COLOR = new RegExp(`^color:(?:${COVER_COLORS.join('|')})$`);
+const isGradient = (v: string) => {
+  const n = Number(/^gradient:([1-9]\d{0,2})$/.exec(v)?.[1] ?? 0);
+  return n >= 1 && n <= COVER_GRADIENT_COUNT;
+};
+
+/** `url:` followed by an absolute https address without spaces or control characters. */
+function httpsRef(v: string): boolean {
+  if (!v.startsWith('url:https://') || /[\s\p{Cc}]/u.test(v)) return false;
+  try {
+    const u = new URL(v.slice(4));
+    return u.protocol === 'https:' && !!u.hostname;
+  } catch {
+    return false;
+  }
+}
+
+/** A page icon value, or null (removes it); 400 invalid_icon otherwise. */
+function iconOf(v: unknown): string | null {
+  if (v === null) return null;
+  if (typeof v !== 'string') fail(400, 'invalid_icon');
+  if (/^(url|file|icon):/.test(v)) {
+    const ok = v.length <= MAX_COVER && (v.startsWith('url:') ? httpsRef(v) : v.startsWith('file:') ? FILE_REF.test(v) : LUCIDE.test(v));
+    return ok ? v : fail(400, 'invalid_icon');
+  }
+  return optional(v, MAX_ICON, 'invalid_icon');
+}
+
+/** A cover value, or null (removes it); 400 invalid_cover otherwise. */
+function coverOf(v: unknown): string | null {
+  if (v === null) return null;
+  const ok = typeof v === 'string' && v.length <= MAX_COVER && (COVER_COLOR.test(v) || isGradient(v) || FILE_REF.test(v) || httpsRef(v));
+  return ok ? v : fail(400, 'invalid_cover');
+}
+
 /**
  * The keys around a slot among the live children of ?1 (the moving page ?2
  * excluded): `prev`, `next`, and a row only when `after` (?3) is a sibling the
@@ -104,10 +147,13 @@ function positionsFrom(slot: D1Result | undefined, count: number): string[] {
 const pageSelect = (db: D1Database, id: string, uid: string) =>
   db.prepare(`SELECT ${pageJson('p', rankOnPageSql('p', '?2'), '?2')} AS j FROM pages p WHERE p.id = ?1`).bind(id, uid);
 
+const pageDetailSelect = (db: D1Database, id: string, uid: string) =>
+  db.prepare(`SELECT ${pageDetailJson('p', rankOnPageSql('p', '?2'), '?2')} AS j FROM pages p WHERE p.id = ?1`).bind(id, uid);
+
 const pageBody = (r: D1Result | undefined) => `{"page":${(r?.results[0] as { j: string } | undefined)?.j ?? 'null'}}`;
 
 /** The page must be live and the caller at `need`: 404 when invisible or trashed, 403 when below. */
-function requireLive(access: PageAccess | null, need: Level): PageAccess {
+export function requireLive(access: PageAccess | null, need: Level): PageAccess {
   if (access && access.level !== 'none' && access.page.trashed_at !== null) fail(404, 'page_not_found');
   return checkLevel(access, need);
 }
@@ -163,7 +209,7 @@ export async function createPages(
   if (items.length < 1 || items.length > MAX_CREATE) fail(400, 'invalid_request');
   const fields = items.map((it) => {
     const title = it.title === undefined ? '' : cleanTitle(it.title);
-    const icon = it.icon === undefined ? null : optional(it.icon, MAX_ICON, 'invalid_icon');
+    const icon = it.icon === undefined ? null : iconOf(it.icon);
     return { title, icon };
   });
   const after = parseAfter(afterRef);
@@ -221,8 +267,25 @@ export async function createPages(
   return ids.map((_, i) => (results[fields.length * 2 + 1 + i]?.results[0] as { j: string } | undefined)?.j ?? 'null');
 }
 
-/** PATCH /api/pages/:id {title?, icon?, cover?, locked?}: `edit`; a locked page takes only unlocking (with or without other fields). One D1 call. */
-export async function patchPage(db: D1Database, me: AuthUser, id: string, body: Record<string, unknown>): Promise<string> {
+/** The page fields an open editor shows besides its content, and the write's time; PATCH reports them to the page's room. */
+export type PageMetaOut = { cover: string | null; locked: boolean; font: string; small_text: boolean; full_width: boolean; at: number };
+
+const FONTS = new Set(['default', 'serif', 'mono']);
+
+/**
+ * PATCH /api/pages/:id {title?, icon?, cover?, locked?, font?, small_text?, full_width?}: `edit`;
+ * a locked page takes only unlocking and the view options (with or without other fields). One D1
+ * call. The view options are not in the tree: a body of only those writes no `changes` row and
+ * leaves meta.seq alone (spec §17). After a change to the cover, the lock or an option, `onMeta`
+ * gets the page's new values (the caller tells the open editors, PageRoom.pageMeta).
+ */
+export async function patchPage(
+  db: D1Database,
+  me: AuthUser,
+  id: string,
+  body: Record<string, unknown>,
+  onMeta?: (meta: PageMetaOut) => void,
+): Promise<string> {
   const sets: string[] = [];
   const params: unknown[] = [id, me.id, Date.now()];
   const set = (sql: string, ...v: unknown[]) => {
@@ -233,27 +296,61 @@ export async function patchPage(db: D1Database, me: AuthUser, id: string, body: 
     const title = cleanTitle(body.title);
     set('title = $1, search_title = $2', title, normalizeForSearch(title));
   }
-  if (body.icon !== undefined) set('icon = $1', optional(body.icon, MAX_ICON, 'invalid_icon'));
-  if (body.cover !== undefined) set('cover = $1', optional(body.cover, MAX_COVER, 'invalid_cover'));
+  if (body.icon !== undefined) set('icon = $1', iconOf(body.icon));
+  if (body.cover !== undefined) set('cover = $1', coverOf(body.cover));
   if (body.locked !== undefined) {
     if (typeof body.locked !== 'boolean') fail(400, 'invalid_lock');
     set('locked = $1', body.locked ? 1 : 0);
   }
+  if (body.font !== undefined) {
+    if (typeof body.font !== 'string' || !FONTS.has(body.font)) fail(400, 'invalid_font');
+    set('font = $1', body.font);
+  }
+  for (const key of ['small_text', 'full_width'] as const) {
+    if (body[key] === undefined) continue;
+    if (typeof body[key] !== 'boolean') fail(400, 'invalid_request');
+    set(`${key} = $1`, body[key] ? 1 : 0);
+  }
   if (!sets.length) fail(400, 'nothing_to_change');
   const touches = body.title !== undefined || body.icon !== undefined || body.cover !== undefined;
+  const logged = touches || body.locked !== undefined;
   const unlocking = body.locked === false;
   const guard = `pages.id = ?1 AND pages.trashed_at IS NULL AND ${rankOnPageSql('pages', '?2')} >= ${EDIT}
     AND (pages.locked = 0 OR ${touches && !unlocking ? 0 : 1})`;
-  const { access, extra } = await pageAccess(db, me, id, [
-    prep(db, insertChangesSql(`SELECT id AS page_id, 'update' AS kind, acl_id, ?2 AS actor_id, ?3 AS at FROM pages WHERE ${guard}`, me), params),
-    prep(db, `UPDATE pages SET ${sets.join(', ')}, edited_by = ?2, edited_at = ?3 WHERE ${guard}`, params),
-    bumpSeq(db),
-    pageSelect(db, id, me.id),
-  ]);
+  const update = prep(db, `UPDATE pages SET ${sets.join(', ')}, edited_by = ?2, edited_at = ?3 WHERE ${guard}`, params);
+  const { access, extra } = await pageAccess(
+    db,
+    me,
+    id,
+    logged
+      ? [
+        prep(db, insertChangesSql(`SELECT id AS page_id, 'update' AS kind, acl_id, ?2 AS actor_id, ?3 AS at FROM pages WHERE ${guard}`, me), params),
+        update,
+        bumpSeq(db),
+        pageDetailSelect(db, id, me.id),
+      ]
+      : [update, pageDetailSelect(db, id, me.id)],
+  );
   const { page } = requireLive(access, 'edit');
   if (page.locked && touches && !unlocking) fail(409, 'page_locked');
-  if (!wrote(extra[1])) fail(409, 'page_conflict');
-  return pageBody(extra[3]);
+  if (!wrote(extra[logged ? 1 : 0])) fail(409, 'page_conflict');
+  const text = pageBody(extra[logged ? 3 : 1]);
+  if (onMeta && ['cover', 'locked', 'font', 'small_text', 'full_width'].some((k) => body[k] !== undefined)) {
+    const out = (JSON.parse(text) as { page: PageMetaOut | null }).page;
+    if (out) onMeta({ cover: out.cover, locked: out.locked, font: out.font, small_text: out.small_text, full_width: out.full_width, at: params[2] as number });
+  }
+  return text;
+}
+
+/**
+ * GET /api/pages/:id: the page with its cover, lock, view options and the body's own edit time
+ * (pageDetailJson). `view`; a trashed page stays readable (its `trashed_at` says so, and the
+ * editor stays read-only). One D1 batch.
+ */
+export async function pageDetail(db: D1Database, me: AuthUser, id: string): Promise<string> {
+  const { access, extra } = await pageAccess(db, me, id, [pageDetailSelect(db, id, me.id)]);
+  checkLevel(access, 'view');
+  return pageBody(extra[0]);
 }
 
 /** Descendants of ?1 (not ?1 itself) through page and database parents. */
@@ -303,7 +400,12 @@ export async function trashPage(db: D1Database, me: AuthUser, id: string) {
  * back where they were, with their permissions. `full`; the parent must not
  * be in the trash. Restoring a live page changes nothing. One D1 call.
  */
-export async function restorePage(db: D1Database, me: AuthUser, id: string) {
+export async function restorePage(
+  db: D1Database,
+  me: AuthUser,
+  id: string,
+  onRestored?: (page: { id: string; title: string; kind: string; parent: { kind: string; id: string | null } }) => void,
+) {
   const stamp = `(SELECT trashed_at FROM pages WHERE id = ?1)`;
   const parentTrashed = (r: string) =>
     `(${r}.parent_kind IN ('page', 'database') AND EXISTS (SELECT 1 FROM pages pp WHERE pp.id = ${r}.parent_id AND pp.trashed_at IS NOT NULL))`;
@@ -329,6 +431,7 @@ export async function restorePage(db: D1Database, me: AuthUser, id: string) {
   if (page.trashed_at === null) return { ok: true };
   if ((extra[0]?.results[0] as { parent_trashed: number } | undefined)?.parent_trashed) fail(409, 'parent_trashed');
   if (!wrote(extra[3])) fail(409, 'page_conflict');
+  onRestored?.({ id: page.id, title: page.title, kind: page.kind, parent: { kind: page.parent_kind, id: page.parent_id } });
   return { ok: true };
 }
 
@@ -346,7 +449,13 @@ type PageTarget = { kind: string; acl_id: string; space_kind: 'teamspace' | 'pri
  * their own permissions; entering a closed or private teamspace takes
  * "everyone" away. The whole subtree takes the target's space. Two D1 calls.
  */
-export async function movePage(db: D1Database, me: AuthUser, id: string, body: Record<string, unknown>): Promise<string> {
+export async function movePage(
+  db: D1Database,
+  me: AuthUser,
+  id: string,
+  body: Record<string, unknown>,
+  onMoved?: (moved: { id: string; title: string; kind: string; from: { kind: string; id: string | null }; to: { kind: string; id: string } }) => void,
+): Promise<string> {
   const parent = parseParent(body.parent);
   const after = parseAfter(body.after);
   const targetStmt =
@@ -474,6 +583,7 @@ export async function movePage(db: D1Database, me: AuthUser, id: string, body: R
   );
   const results = await db.batch(stmts);
   if (!wrote(results[0])) fail(409, 'page_conflict');
+  onMoved?.({ id, title: page.title, kind: page.kind, from: { kind: page.parent_kind, id: page.parent_id }, to: { kind: parentKind, id: parent.id } });
   return pageBody(results.at(-1));
 }
 
@@ -533,18 +643,31 @@ export const TRASH_DAYS = 30;
 /**
  * The daily cron: pages trashed more than 30 days ago are deleted for good,
  * with their own ACLs (c:<id>), favorites, database schemas, comments,
- * notifications and history; the FTS rows go with them (trigger). One D1 call.
+ * notifications, history and `files` rows (their sizes leave meta.files_bytes);
+ * the FTS rows go with them (trigger). Their room storage and file chunks are
+ * queued for `drainRoomPurges` (rooms/purge.ts). One D1 call.
  */
 export async function purgeTrash(db: D1Database, now: number) {
   const old = `SELECT id FROM pages WHERE trashed_at IS NOT NULL AND trashed_at < ?1`;
   const cutoff = now - TRASH_DAYS * 86_400_000;
   const results = await db.batch([
+    db.prepare(`INSERT OR IGNORE INTO room_purge_queue (page_id, queued_at) SELECT id, ?2 FROM (${old})`).bind(cutoff, now),
     db.prepare(`DELETE FROM acl_grants WHERE acl_id IN (SELECT 'c:' || id FROM (${old}))`).bind(cutoff),
     db.prepare(`DELETE FROM favorites WHERE page_id IN (${old})`).bind(cutoff),
     db.prepare(`DELETE FROM databases WHERE page_id IN (${old})`).bind(cutoff),
     db.prepare(`DELETE FROM comments WHERE page_id IN (${old})`).bind(cutoff),
     db.prepare(`DELETE FROM notifications WHERE page_id IN (${old})`).bind(cutoff),
     db.prepare(`DELETE FROM history WHERE page_id IN (${old})`).bind(cutoff),
+    // The files' bytes leave the quota (the total and each shard's) now; their chunks go with the room purge (drainRoomPurges).
+    db.prepare(
+      `UPDATE file_shards SET bytes = bytes - (SELECT COALESCE(SUM(size), 0) FROM files WHERE page_id IN (${old}) AND files.shard = file_shards.shard)
+       WHERE shard IN (SELECT shard FROM files WHERE page_id IN (${old}))`,
+    ).bind(cutoff),
+    db.prepare(
+      `UPDATE meta SET value = CAST(value AS INTEGER) - (SELECT SUM(size) FROM files WHERE page_id IN (${old}))
+       WHERE key = 'files_bytes' AND EXISTS (SELECT 1 FROM files WHERE page_id IN (${old}))`,
+    ).bind(cutoff),
+    db.prepare(`DELETE FROM files WHERE page_id IN (${old})`).bind(cutoff),
     db.prepare(`DELETE FROM pages WHERE trashed_at IS NOT NULL AND trashed_at < ?1`).bind(cutoff),
   ]);
   return { pages: results.at(-1)?.meta.changes ?? 0 };

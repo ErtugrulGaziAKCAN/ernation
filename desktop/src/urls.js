@@ -36,4 +36,35 @@ function classify(value, origin) {
   return 'blocked';
 }
 
-module.exports = { DEFAULT_ORIGIN, appOrigin, classify };
+const UUID = '[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}';
+const FILE_PATH = new RegExp(`^/api/files/${UUID}/${UUID}$`);
+
+/**
+ * Where a link the page opens in a new window goes: 'file' for one of the app's uploaded files
+ * (a PDF's "Aç"), shown in a window of its own so the app stays where it was; otherwise what
+ * `classify` says ('app' loads in the window, 'external' goes to the browser, 'blocked').
+ */
+function windowOpenTarget(value, origin) {
+  const kind = classify(value, origin);
+  if (kind !== 'app') return kind;
+  return FILE_PATH.test(parse(value).pathname) ? 'file' : 'app';
+}
+
+/**
+ * Where a file window (windowOpenTarget 'file') may go: 'stay' for another of the app's files,
+ * 'main' for any other app page (it opens in the main window, and the file window closes),
+ * 'external' for other sites and mail (the system browser), 'blocked' for the rest.
+ */
+function fileWindowNavigation(value, origin) {
+  const kind = windowOpenTarget(value, origin);
+  if (kind === 'file') return 'stay';
+  return kind === 'app' ? 'main' : kind;
+}
+
+/** True for the key press that closes a file window: Cmd+W on a Mac, Ctrl+W elsewhere. */
+function isCloseShortcut(input, mac) {
+  if (!input || input.type !== 'keyDown' || String(input.key).toLowerCase() !== 'w' || input.shift || input.alt) return false;
+  return mac ? !!input.meta && !input.control : !!input.control && !input.meta;
+}
+
+module.exports = { DEFAULT_ORIGIN, appOrigin, classify, fileWindowNavigation, isCloseShortcut, windowOpenTarget };

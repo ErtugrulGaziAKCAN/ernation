@@ -1,22 +1,29 @@
 import { useEffect, useRef, useState } from 'react';
-import type { User } from '../api';
+import type { TreePage, User } from '../api';
 import { useT } from '../i18n';
 import { HomeView, NotFoundView } from '../page/StateViews';
 import { PageView } from '../page/PageView';
-import { navigate, pagePath, useRoute } from '../router';
-import { reloadMe } from '../me';
+import { back, forward, navigate, pagePath, useRoute } from '../router';
+import { reloadMe, setCurrentUser } from '../me';
 import { SettingsWindow } from '../settings/Settings';
 import { TeamspaceWindows } from '../teamspaces/TeamspaceWindows';
+import { LeaveConfirm } from './LeaveConfirm';
+import { setUnsyncedOwner, startUnsyncedFlush } from '../page/unsynced';
 import { Toasts } from '../ui/toast';
-import { createPage } from './actions';
+import { currentPlatform } from '../editor/shortcuts';
+import { openFind } from '../editor/FindBar';
+import { copyLink, createPage, openPage, toggleTheme } from './actions';
 import { DesktopUpdateBar } from './DesktopUpdateBar';
 import { Sidebar } from './Sidebar';
 import { sidebarLayout } from './sidebar-prefs';
 import { recentsStore } from './recents-store';
 import { Tabs } from './Tabs';
+import { ignoresRepeat, modalOpen, shellShortcut, type ShellAction } from './shortcuts';
 import { initTabs, tabsStore, useTabs } from './tabs-store';
 import { Topbar } from './Topbar';
 import { startTreeSync, useTree } from './tree-store';
+import { ancestors, type Model } from './tree-model';
+import { parseIcon } from '../page/icons';
 
 // The signed-in app: tab strip on top, sidebar on the left, the active tab's
 // page on the right. The URL (/p/<id>) follows the active tab and the other
@@ -24,9 +31,47 @@ import { startTreeSync, useTree } from './tree-store';
 
 const mod = (e: KeyboardEvent) => e.metaKey || e.ctrlKey;
 
+/**
+ * Runs a shell key's action; false when it does nothing here, and the key is then left to the
+ * browser (⌘F and ⌘L outside a page are the browser's find and address bar).
+ */
+function runShellAction(action: ShellAction, user: User, page: TreePage | null, model: Model | null): boolean {
+  switch (action) {
+    case 'copyLink':
+      if (!page) return false;
+      void copyLink(page.id);
+      return true;
+    case 'find':
+      if (!page) return false;
+      openFind(page.id);
+      return true;
+    case 'back':
+      back();
+      return true;
+    case 'forward':
+      forward();
+      return true;
+    case 'parent': {
+      if (!page || !model) return false;
+      const parent = ancestors(model, page.id).at(-1);
+      if (parent) openPage(parent.id);
+      return true;
+    }
+    case 'newPage':
+      // At the top of the private pages; a guest has none.
+      if (user.role === 'guest') return false;
+      void createPage({ kind: 'private', id: user.id }, { after: null });
+      return true;
+    case 'toggleTheme':
+      void toggleTheme(user);
+      return true;
+  }
+}
+
 export function Shell({ user }: { user: User }) {
   const m = useT();
   initTabs(user.id);
+  setCurrentUser(user);
   const route = useRoute();
   const { tabs, activeId } = useTabs();
   const tree = useTree();
@@ -37,6 +82,12 @@ export function Shell({ user }: { user: User }) {
   const page = active.pageId && model ? model.byId.get(active.pageId) ?? null : null;
 
   useEffect(() => startTreeSync(), []);
+
+  // Edits a closed window kept on this device are sent now (F2); stale local copies are deleted.
+  useEffect(() => {
+    setUnsyncedOwner(user.id);
+    void startUnsyncedFlush(user.id).catch(() => undefined);
+  }, [user.id]);
 
   // A role change (Ayarlar > Kişiler) reaches this client through an `acl`
   // row and the tree refetch; the tree says the role it was read with.
@@ -82,12 +133,24 @@ export function Shell({ user }: { user: User }) {
   }, [page?.id, user.id]);
 
   useEffect(() => {
-    document.title = page ? `${page.icon ? `${page.icon} ` : ''}${page.title || m.untitled}` : m.appName;
+    const emoji = parseIcon(page?.icon);
+    document.title = page ? `${emoji?.kind === 'emoji' ? `${emoji.emoji} ` : ''}${page.title || m.untitled}` : m.appName;
   }, [page]);
 
-  // ⌘T, ⌘W, ⌘⇧T, ⌘\, ⌘N (Ctrl on Windows and Linux).
+  // The shell's keys (Ctrl on Windows and Linux): ⌘T, ⌘W, ⌘⇧T, ⌘\ here, and shellShortcut's
+  // (shortcuts.ts): ⌘L, ⌘F, ⌘[, ⌘], ⌘⇧U, ⌘N, ⌘⇧L. They read the page shown now.
+  const shown = useRef<{ page: TreePage | null; model: Model | null }>({ page, model });
+  shown.current = { page, model };
   useEffect(() => {
+    const platform = currentPlatform();
     const onKey = (e: KeyboardEvent) => {
+      const action = shellShortcut(e, platform);
+      if (action) {
+        if (modalOpen(document)) return;
+        if (ignoresRepeat(action, e)) return void e.preventDefault();
+        if (runShellAction(action, user, shown.current.page, shown.current.model)) e.preventDefault();
+        return;
+      }
       if (!mod(e) || e.altKey) return;
       const key = e.key.toLowerCase();
       const store = tabsStore();
@@ -95,7 +158,6 @@ export function Shell({ user }: { user: User }) {
       else if (key === 't') store.newTab();
       else if (key === 'w' && !e.shiftKey) store.close(store.getState().activeId);
       else if (e.key === '\\' || e.code === 'Backslash') sidebarLayout.set((l) => ({ ...l, collapsed: !l.collapsed }));
-      else if (key === 'n' && !e.shiftKey && user.role !== 'guest') void createPage({ kind: 'private', id: user.id });
       else return;
       e.preventDefault();
     };
@@ -135,6 +197,7 @@ export function Shell({ user }: { user: User }) {
       </div>
       {user.role !== 'guest' && <TeamspaceWindows meId={user.id} />}
       <SettingsWindow user={user} />
+      <LeaveConfirm />
       <Toasts />
     </div>
   );

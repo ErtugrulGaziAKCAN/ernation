@@ -69,9 +69,28 @@ export function navigate(path: string, opts: { replace?: boolean } = {}) {
     return;
   }
   if (location.pathname + location.search + location.hash === path) return;
-  if (opts.replace) history.replaceState(null, '', path);
-  else history.pushState(null, '', path);
+  // The same page without an anchor: the address keeps its anchor (`#b-<block>`, a link to a block).
+  if (!path.includes('#') && location.pathname + location.search === path) return;
+  if (opts.replace) history.replaceState(entry(depth()), '', path);
+  else history.pushState(entry(depth() + 1), '', path);
   notify();
+}
+
+/** How many of the app's own steps lie behind this history entry (0 on the first page it showed). */
+const depth = () => {
+  const d = (history.state as { ernDepth?: unknown } | null)?.ernDepth;
+  return typeof d === 'number' ? d : 0;
+};
+const entry = (ernDepth: number) => ({ ernDepth });
+
+/** ⌘[: the previous address of the app; at the first one it stays (no leaving for the site before). */
+export function back() {
+  if (depth() > 0) history.back();
+}
+
+/** ⌘]: the next address, when back went there before (nothing otherwise). */
+export function forward() {
+  history.forward();
 }
 
 export const pagePath = (pageId: string | null) => (pageId ? `/p/${pageId}` : '/');

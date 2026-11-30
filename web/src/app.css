@@ -67,6 +67,7 @@ body.resizing {
   min-height: 0;
 }
 .main {
+  position: relative;
   display: flex;
   flex-direction: column;
   flex: 1;
@@ -330,6 +331,10 @@ body.resizing {
 .icon-button.starred {
   color: var(--yellow-text);
 }
+/* A panel the button opened (the topbar's Geçmiş) is shown pressed. */
+.icon-button.open {
+  background: var(--button-hover);
+}
 
 .row {
   position: relative;
@@ -585,6 +590,19 @@ body.resizing {
   gap: 2px;
   flex: none;
 }
+.topbar-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: var(--chip-height);
+  margin-right: 6px;
+  padding: 0 8px;
+  border-radius: var(--radius-tag);
+  background: var(--gray-bg);
+  color: var(--text-secondary);
+  font-size: var(--ui-small);
+  white-space: nowrap;
+}
 .share-button {
   height: var(--share-height);
   padding: 0 var(--share-padding-x);
@@ -596,6 +614,140 @@ body.resizing {
   background: var(--button-hover);
 }
 
+/* Presence (editor/Presence.tsx): the other people on the page, before Paylaş. */
+.presence {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  margin-right: 6px;
+}
+.presence-avatar {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  width: 28px;
+  height: 28px;
+  border-radius: var(--radius-control);
+}
+.presence-avatar:hover {
+  background: var(--button-hover);
+}
+.presence-more {
+  height: 28px;
+  padding: 0 6px;
+  border-radius: var(--radius-control);
+  color: var(--text-secondary);
+  font-size: var(--ui-small);
+  font-weight: 600;
+}
+.presence-more:hover,
+.presence-more[aria-expanded='true'] {
+  background: var(--button-hover);
+}
+/* "+N" opens the list of the other people (a popover). */
+.presence-list {
+  min-width: 220px;
+  margin: 0;
+  padding: 4px;
+  list-style: none;
+}
+.presence-list-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  height: 32px;
+  padding: 0 8px;
+  border-radius: var(--radius-control);
+  color: var(--text);
+  font-size: 14px;
+  text-align: left;
+}
+.presence-list-row:hover {
+  background: var(--bg-hover);
+}
+.presence-list-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.presence-list-status {
+  margin-left: auto;
+  color: var(--text-secondary);
+  font-size: var(--ui-small);
+}
+
+/* Find in page (editor/FindBar.tsx): a bar over the page's top right; the matches are painted
+   with the CSS Custom Highlight API (no element is added to the page). */
+.find-bar {
+  position: absolute;
+  top: calc(var(--topbar-height) + 8px);
+  right: 16px;
+  z-index: 4;
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  max-width: calc(100% - 32px);
+  padding: 4px;
+  border-radius: var(--radius-block);
+  background: var(--menu-bg);
+  box-shadow: var(--shadow-menu);
+  color: var(--text);
+}
+.main:has(> .history-panel) .find-bar {
+  right: calc(var(--history-width) + 16px);
+}
+.find-input {
+  flex: 0 1 200px;
+  min-width: 60px;
+  width: 200px;
+  height: 28px;
+  padding: 0 6px;
+  border-radius: var(--radius-control);
+  border: none;
+  background: transparent;
+  color: var(--text);
+  font-size: 14px;
+}
+.find-input::placeholder {
+  color: var(--text-tertiary);
+}
+.find-input::-webkit-search-cancel-button {
+  display: none;
+}
+.find-count {
+  min-width: 56px;
+  padding: 0 6px;
+  color: var(--text-secondary);
+  font-size: var(--ui-small);
+  text-align: right;
+  white-space: nowrap;
+}
+/* Without the Highlight API (older Safari): boxes over the matches, outside the page's DOM, letting
+   every click through; translucent, so the text under them stays readable. */
+.find-overlay {
+  pointer-events: none;
+}
+.find-mark {
+  position: fixed;
+  border-radius: 2px;
+  background: var(--yellow-bg3);
+  opacity: 0.5;
+  pointer-events: none;
+}
+.find-mark.current {
+  background: var(--orange-bg3);
+}
+::highlight(ern-find) {
+  background-color: var(--yellow-bg3);
+  color: var(--text);
+}
+::highlight(ern-find-current) {
+  background-color: var(--orange-bg3);
+  color: var(--text);
+}
+
 /* ---------- Page ---------- */
 
 .page-scroll {
@@ -604,7 +756,21 @@ body.resizing {
   overflow-y: auto;
 }
 .page-frame {
+  /* The page's view options (parity 2.5): Stil sets the font of the title and the body, Küçük metin the body size. */
+  --page-font: var(--font-sans);
+  --page-body-size: var(--body-size);
+  --page-body-line: var(--body-line);
   padding: 0 var(--full-width-padding);
+}
+.page-frame.font-serif {
+  --page-font: var(--font-serif);
+}
+.page-frame.font-mono {
+  --page-font: var(--font-mono);
+}
+.page-frame.small-text {
+  --page-body-size: var(--small-body-size);
+  --page-body-line: var(--small-body-line);
 }
 @media (max-width: 900px) {
   .page-frame {
@@ -703,6 +869,7 @@ body.resizing {
 .page-title {
   display: block;
   margin: 0;
+  font-family: var(--page-font);
   padding: 3px var(--title-padding-x);
   font-size: var(--title-size);
   line-height: var(--title-line);
@@ -721,6 +888,88 @@ body.resizing {
 .page-body {
   min-height: 240px;
   padding-top: var(--content-top);
+  padding-bottom: 30vh;
+}
+
+/* Lines above the page body: the lock (LockBanner) and the room's state (editor/StatusBanner). */
+.editor-banner {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 8px;
+  margin: 0 var(--title-padding-x) 8px;
+  padding: 6px 8px 6px 12px;
+  border-radius: var(--radius-block);
+  background: var(--gray-bg);
+  color: var(--text);
+  font-size: var(--menu-text-size);
+  line-height: 20px;
+}
+.editor-banner > svg {
+  flex: none;
+  color: var(--icon-secondary);
+}
+.lock-banner {
+  background: var(--blue-bg);
+}
+.lock-banner > svg {
+  color: var(--text);
+}
+.lock-banner-text {
+  flex: 1;
+  min-width: 0;
+}
+.lock-button {
+  height: var(--control-height-small);
+  padding: 0 8px;
+  border-radius: var(--radius-control);
+  color: var(--text);
+  font-weight: 500;
+}
+.lock-button:hover {
+  background: var(--button-hover);
+}
+
+/* The "⋯" menu's Stil row: three tiles, an "Ag" sample in each font. */
+.style-row {
+  display: flex;
+  gap: 4px;
+  padding: 2px 4px 4px;
+}
+.style-choice {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  align-items: center;
+  gap: 2px;
+  min-width: 64px;
+  padding: 6px 4px 4px;
+  border-radius: var(--radius-control);
+  color: var(--text-secondary);
+}
+.style-choice:hover {
+  background: var(--button-hover);
+}
+.style-choice.selected {
+  color: var(--link);
+}
+.style-sample {
+  color: var(--text);
+  font-size: 24px;
+  line-height: 32px;
+}
+.style-choice.selected .style-sample {
+  color: var(--link);
+}
+.style-choice.font-serif .style-sample {
+  font-family: var(--font-serif);
+}
+.style-choice.font-mono .style-sample {
+  font-family: var(--font-mono);
+}
+.style-name {
+  font-size: var(--ui-small);
+  line-height: 16px;
 }
 .home-column {
   display: flex;
@@ -1190,4 +1439,177 @@ body.resizing {
   font-weight: 500;
   line-height: 18px;
   text-align: center;
+}
+
+/* ---------- Pickers with tabs, page icon images and image covers (Plan 3 Task 9) ---------- */
+
+.picker-tabs {
+  display: flex;
+  gap: 2px;
+  margin: -2px -2px 6px;
+  padding-bottom: 4px;
+  border-bottom: 1px solid var(--divider);
+}
+.picker-tab {
+  height: 28px;
+  padding: 0 8px;
+  border-radius: var(--radius-control);
+  color: var(--text-secondary);
+  font-size: 14px;
+}
+.picker-tab:hover {
+  background: var(--button-hover);
+}
+.picker-tab.active {
+  color: var(--text);
+  font-weight: 500;
+  box-shadow: inset 0 -2px 0 var(--text);
+}
+.picker-search {
+  flex: 1;
+  min-width: 0;
+  height: 28px;
+  margin-right: 6px;
+}
+.picker-group-title {
+  padding: 8px 4px 4px;
+  color: var(--text-secondary);
+  font-size: 12px;
+  font-weight: 500;
+}
+.picker-empty {
+  padding: 12px 4px;
+  color: var(--text-secondary);
+  font-size: 14px;
+}
+.picker-form {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding: 4px;
+}
+.picker-form .text-input {
+  flex: 1;
+  min-width: 0;
+}
+.picker-form .primary-button,
+.ern-bookmark-form .primary-button {
+  height: var(--control-height-small);
+  padding: 0 10px;
+  font-size: 14px;
+}
+.picker-hint {
+  flex-basis: 100%;
+  margin: 0;
+  color: var(--text-secondary);
+  font-size: 12px;
+  line-height: 16px;
+}
+.picker-form .form-error,
+.picker-error {
+  flex-basis: 100%;
+  padding: 0 4px;
+  font-size: 13px;
+}
+.emoji-scroll,
+.icon-scroll {
+  max-height: 290px;
+  overflow-y: auto;
+}
+.emoji-scroll .emoji-grid,
+.icon-scroll .emoji-grid {
+  max-height: none;
+  overflow: visible;
+}
+.icon-cell {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--text);
+}
+.icon-scroll-end {
+  height: 1px;
+}
+.icon-colors {
+  display: flex;
+  gap: 6px;
+  padding: 2px 4px 8px;
+}
+.icon-color {
+  width: 20px;
+  height: 20px;
+  border: 1px solid var(--border);
+  border-radius: 50%;
+  background: var(--text);
+}
+.icon-color[data-color='gray'] { background: var(--gray-text); }
+.icon-color[data-color='brown'] { background: var(--brown-text); }
+.icon-color[data-color='orange'] { background: var(--orange-text); }
+.icon-color[data-color='yellow'] { background: var(--yellow-text); }
+.icon-color[data-color='green'] { background: var(--green-text); }
+.icon-color[data-color='blue'] { background: var(--blue-text); }
+.icon-color[data-color='purple'] { background: var(--purple-text); }
+.icon-color[data-color='pink'] { background: var(--pink-text); }
+.icon-color[data-color='red'] { background: var(--red-text); }
+.icon-color.active {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+.ern-lucide-wait {
+  display: inline-block;
+}
+.page-icon-image {
+  display: block;
+  object-fit: cover;
+  border-radius: var(--radius-tag);
+}
+.page-icon.image {
+  height: var(--page-icon-image);
+}
+.page-icon.image .page-icon-image {
+  border-radius: var(--radius-block);
+}
+.page-header.has-cover .page-icon.image {
+  margin-top: calc(var(--page-icon-image) / -2);
+}
+.page-cover-image {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+.ern-media-panel .picker-form .primary-button {
+  width: 100%;
+}
+.modal.ern-viewer {
+  width: min(1200px, calc(100vw - 32px));
+  max-height: calc(100vh - 48px);
+}
+.modal-backdrop:has(.ern-viewer) {
+  padding-top: 24px;
+}
+.ern-viewer-body {
+  display: flex;
+  flex: 1;
+  min-height: 0;
+  align-items: center;
+  justify-content: center;
+  padding: 0 20px;
+}
+.ern-viewer-image {
+  max-width: 100%;
+  max-height: calc(100vh - 180px);
+  object-fit: contain;
+}
+.ern-viewer-foot {
+  display: flex;
+  justify-content: flex-end;
+  padding: 12px 20px;
+}
+.ern-viewer-foot .secondary-button {
+  height: var(--control-height-small);
+  padding: 0 10px;
+  gap: 6px;
 }

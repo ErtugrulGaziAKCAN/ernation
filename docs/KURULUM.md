@@ -69,6 +69,8 @@ npx wrangler secret put BOOTSTRAP_SECRET --config worker/wrangler.jsonc   # uzun
 npx wrangler deploy --config worker/wrangler.jsonc
 ```
 
+Dağıtım Durable Object göçünü (`worker/wrangler.jsonc` › `migrations`, etiket `v1`: `PageRoom` sayfa odaları ve `Files` dosya deposu, SQLite tabanlı) kendisi uygular; ayrı bir komut gerekmez. D1 göçleri (`worker/migrations`) ise `d1 migrations apply` ile uygulanır (§1; otomatik dağıtımda dağıtım komutu bunu önce yapar, §5).
+
 İlk sahip davetini kendi terminalinizde oluşturun (`$BOOTSTRAP_SECRET` sizin kabuğunuzda tanımlı olsun; değer ekrana ya da bir dosyaya yazılmaz):
 
 ```sh
@@ -164,7 +166,7 @@ Uçtan uca test takımı canlıda koşmaz (hesaplar açar, ayarları değiştiri
 
 ## 8. Kotalar
 
-Ücretsiz plan sınırları ve ölçülen satır okumaları tasarım belgesinin §12 bölümündedir (`docs/superpowers/specs/2026-11-29-ernation-design.md`). Kenar çubuğu, pencere odaktayken 10 sn'de, görünür ama odak dışındayken 60 sn'de bir değişiklik sorar, gizliyken hiç sormaz; boştaki bir soru 5 satır okur. Günlük zamanlanmış görev (03:17 UTC) 30 günü geçen çöpü, süresi dolmuş oturumları, bir günden eski giriş denemesi kayıtlarını, geçmiş günlerin istemci kaydı sayaçlarını (`register_quota`) ve 30 günden önce kaldırılmış ya da 60 gündür kullanılmayan AI bağlantısı kayıtlarını (`oauth_grants`) siler. Her temizlik ayrı çalışır: biri hata verirse diğerleri yine yapılır, hata Worker günlüğüne yazılır ve görev başarısız görünür.
+Ücretsiz plan sınırları ve ölçülen satır okumaları tasarım belgesinin §12 bölümündedir (`docs/superpowers/specs/2026-11-29-ernation-design.md`). Kenar çubuğu, pencere odaktayken 10 sn'de, görünür ama odak dışındayken 60 sn'de bir değişiklik sorar, gizliyken hiç sormaz; boştaki bir soru 5 satır okur. Günlük zamanlanmış görev (03:17 UTC) 30 günü geçen çöpü, süresi dolmuş oturumları, bir günden eski giriş denemesi kayıtlarını, geçmiş günlerin istemci kaydı sayaçlarını (`register_quota`) ve 30 günden önce kaldırılmış ya da 60 gündür kullanılmayan AI bağlantısı kayıtlarını (`oauth_grants`) siler; çöpten kalıcı silinen sayfaların oda depolamasını da (en çok 40 oda, kalanlar ertesi gün) boşaltır. Her temizlik ayrı çalışır: biri hata verirse diğerleri yine yapılır, hata Worker günlüğüne yazılır ve görev başarısız görünür.
 
 ## 9. Masaüstü uygulaması
 

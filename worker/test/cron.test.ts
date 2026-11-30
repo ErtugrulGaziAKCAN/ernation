@@ -1,6 +1,9 @@
-import { createScheduledController, env } from 'cloudflare:test';
+import { createScheduledController, env, runInDurableObject } from 'cloudflare:test';
+import { writeBlocks } from '@ernation/shared';
 import { beforeAll, expect, it } from 'vitest';
 import worker from '../src/index';
+import { purgeTrash } from '../src/pages/write';
+import { room, type PageRoom } from '../src/rooms/page-room';
 import { bootstrapOwner, type Who } from './helpers';
 
 // The daily cron also drops auth leftovers: expired sessions and login backoff
@@ -108,4 +111,94 @@ it('purges pending sign-up requests older than 30 days; keeps younger ones and a
   const ids = (await env.DB.prepare(`SELECT id FROM users WHERE id IN ('p-old', 'p-new', 'a-old') ORDER BY id`).all<{ id: string }>()).results.map((r) => r.id);
   expect(ids).toEqual(['a-old', 'p-new']);
   expect(await env.DB.prepare(`SELECT 1 FROM sessions WHERE token_hash = 'p-old-s'`).first()).toBeNull();
+});
+
+it('a page purged from the trash is queued and its room emptied by the next cron run', async () => {
+  const now = Date.now();
+  const id = crypto.randomUUID();
+  await env.DB.prepare(
+    `INSERT INTO pages (id, parent_kind, kind, space_kind, space_id, acl_id, title, content_json, created_by, created_at, edited_by, edited_at, trashed_at)
+     VALUES (?1, 'private', 'page', 'private', ?2, ?3, 'Eski', NULL, ?2, ?4, ?2, ?4, ?4)`,
+  ).bind(id, owner.id, `p:${owner.id}`, now - 40 * DAY).run();
+  // The room has stored state (a seed and a pending alarm), as an opened page's room does.
+  const stub = await room(env as never, id);
+  await runInDurableObject(stub, async (inst: PageRoom, state) => {
+    writeBlocks(inst.document, [], 'replace', { uid: owner.id });
+    await inst.onSave();
+    expect(state.storage.sql.exec('SELECT COUNT(*) AS n FROM ydoc').one().n).toBe(1);
+  });
+
+  // The trash purge deletes the page and queues its room in the same batch.
+  await purgeTrash(env.DB, now);
+  expect(await env.DB.prepare('SELECT 1 FROM pages WHERE id = ?').bind(id).first()).toBeNull();
+  expect(await env.DB.prepare('SELECT page_id FROM room_purge_queue WHERE page_id = ?').bind(id).first('page_id')).toBe(id);
+
+  await worker.scheduled(createScheduledController({ scheduledTime: now, cron: '17 3 * * *' }), env as never);
+
+  expect(await env.DB.prepare('SELECT COUNT(*) AS n FROM room_purge_queue').first('n')).toBe(0);
+  await runInDurableObject(stub, async (_inst, state) => {
+    expect(await state.storage.getAlarm()).toBeNull();
+    const t = state.storage.sql.exec(`SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('ydoc', 'clock')`).toArray();
+    expect(t).toEqual([]);
+  });
+});
+
+it('counts every subrequest of a run against the free plan’s 50: the room purges take what the other jobs and the Files shards leave', async () => {
+  const { CRON_SUBREQUESTS, cronD1Calls } = await import('../src/cron-budget');
+  const now = Date.now();
+  // A large purge day: 60 rooms queued, all 8 Files shards in use.
+  await env.DB.batch([
+    ...Array.from({ length: 60 }, (_, i) => env.DB.prepare('INSERT INTO room_purge_queue (page_id, queued_at) VALUES (?, ?)').bind(crypto.randomUUID(), now - 1000 + i)),
+    ...Array.from({ length: 8 }, (_, i) => env.DB.prepare('INSERT OR IGNORE INTO file_shards (shard, bytes) VALUES (?, 0)').bind(i)),
+  ]);
+  const { counted, n } = countingEnv(env as never);
+  await worker.scheduled(createScheduledController({ scheduledTime: now, cron: '17 3 * * *' }), counted as never);
+  expect(CRON_SUBREQUESTS).toBe(50);
+  expect(n.d1).toBeLessThanOrEqual(cronD1Calls());
+  expect(n.d1 + n.rooms + n.files).toBeLessThanOrEqual(50);
+  expect(n.files).toBe(8);
+  expect(n.rooms).toBe(50 - cronD1Calls() - 8);
+  const left = await env.DB.prepare('SELECT COUNT(*) AS n FROM room_purge_queue').first<number>('n');
+  expect(left).toBe(60 - n.rooms);
+  await env.DB.batch([env.DB.prepare('DELETE FROM room_purge_queue'), env.DB.prepare('DELETE FROM file_shards WHERE shard > 0')]);
+});
+
+/** The cron's bindings with every subrequest counted: D1 calls, room RPCs and Files RPCs. */
+function countingEnv(real: Record<string, unknown> & { DB: D1Database; PAGE_ROOM: DurableObjectNamespace; FILES: DurableObjectNamespace }) {
+  const n = { d1: 0, rooms: 0, files: 0 };
+  const stmt = (s: D1PreparedStatement): D1PreparedStatement => {
+    const bind = s.bind.bind(s);
+    for (const k of ['run', 'all', 'first', 'raw'] as const) {
+      const f = (s[k] as (...a: unknown[]) => unknown).bind(s);
+      Object.assign(s, { [k]: (...a: unknown[]) => (n.d1++, f(...a)) });
+    }
+    return Object.assign(s, { bind: (...v: unknown[]) => stmt(bind(...v)) });
+  };
+  const DB = new Proxy(real.DB, {
+    get(t, k) {
+      if (k === 'prepare') return (sql: string) => stmt(t.prepare(sql));
+      if (k === 'batch' || k === 'exec') return (...a: unknown[]) => (n.d1++, (t[k] as (...x: unknown[]) => unknown).apply(t, a));
+      const v = Reflect.get(t, k);
+      return typeof v === 'function' ? v.bind(t) : v;
+    },
+  });
+  const ns = (target: DurableObjectNamespace, key: 'rooms' | 'files') =>
+    new Proxy(target, {
+      get(t, k) {
+        if (k === 'get') {
+          return (id: DurableObjectId) => {
+            const stub = t.get(id) as unknown as Record<string, (...a: unknown[]) => unknown>;
+            return new Proxy(stub, { get: (s, m) => (...a: unknown[]) => (n[key]++, s[m as string]!(...a)) });
+          };
+        }
+        const v = Reflect.get(t, k);
+        return typeof v === 'function' ? v.bind(t) : v;
+      },
+    });
+  return { counted: { ...real, DB, PAGE_ROOM: ns(real.PAGE_ROOM, 'rooms'), FILES: ns(real.FILES, 'files') }, n };
+}
+
+it('the Worker entry exports only its handler and its Durable Object classes (workerd refuses any other export)', async () => {
+  const mod = await import('../src/index');
+  expect(Object.keys(mod).sort()).toEqual(['Files', 'PageRoom', 'default']);
 });

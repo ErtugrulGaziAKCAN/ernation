@@ -101,9 +101,9 @@ Kenar çubuğundaki **Customize** sayfasından (eski sürümlerde **Settings ›
 | Araç | Ne yapar |
 |---|---|
 | `search` | Görebildiğiniz sayfalarda başlığa göre arar (Türkçe harfler katlanır: "is agaci" → "İş Ağacı"); en az 3 harf (birden çok kelimede kelime başına 2); en çok 20 sonuç, en yeniler önce |
-| `fetch` | Bir sayfayı açar: başlık, simge, seviyeniz, yeri, görebildiğiniz üst sayfalar, sıralı alt sayfalar (sayfa metni sonraki planlarda) |
-| `create-pages` | Teamspace'e, özel bölümünüze ya da bir sayfanın altına en çok 20 sayfa ekler |
-| `update-page` | Başlık, simge, kilit |
+| `fetch` | Bir sayfayı açar: başlık, simge, seviyeniz, yeri, görebildiğiniz üst sayfalar, sıralı alt sayfalar ve sayfanın gövdesi (ErNation markdown, `edited_at` ile; canlı yazımın en çok 30 sn gerisinde olabilir) |
+| `create-pages` | Teamspace'e, özel bölümünüze ya da bir sayfanın altına en çok 20 sayfa ekler, isteğe bağlı markdown gövdesiyle; bir sayfanın altına eklenen sayfa üst sayfanın gövdesinde alt sayfa bloğu olarak görünür |
+| `update-page` | Başlık, simge, kilit; gövdeyi değiştirir (`replace`) ya da sona ekler (`append`) |
 | `move-pages` | En çok 3 sayfayı alt sayfalarıyla taşır |
 | `trash-page` / `restore-page` | Çöp kutusuna taşır (30 gün) / geri getirir |
 | `list-teamspaces` / `get-teamspace` | Teamspace'ler; bir teamspace'in üyeleri, seviyeleri ve üst düzey sayfaları |
@@ -113,12 +113,19 @@ Kenar çubuğundaki **Customize** sayfasından (eski sürümlerde **Settings ›
 
 Araçların listeleri (alt sayfalar, teamspace sayfaları) kenar çubuğundaki sırayla gelir. Bağlayıcı yerine REST API'yi okuyan bir araç yazarsanız (ör. Atlas): `GET /api/tree` sayfaları **sırasız** döndürür; kardeşleri `position` alanına göre (düz metin karşılaştırması, eşitlikte `id`) kendiniz sıralayın.
 
+**Sayfa gövdesi:** AI sayfanın içeriğini ErNation markdown'ı olarak okur ve yazar: düz markdown'ın yanında sütunlar (`<columns>`), açılır bloklar (`<details>`), callout, renkler, bahsetmeler (`<mention-user>` …) ve medya etiketleri; AI değiştirmediği etiketleri olduğu gibi bırakır. Sayfa o sırada açıksa değişiklik editörde hemen görünür. Gövdeyi baştan yazarken (`replace`) AI, `fetch`'in verdiği `edited_at` değerini `if_unchanged_since` olarak gönderir: o andan sonra biri sayfayı düzenlediyse hiçbir şey yazılmaz, `page_conflict` hatası güncel metni (`current_markdown`) döndürür ve AI değişikliğini onunla birleştirip yeniden dener; böylece kimsenin yazdığı kaybolmaz. Uzun bir gövde `fetch`'te en çok 400.000 karakterlik, bloklar arasından kesilmiş parçalar hâlinde gelir: `more_content` doğruysa AI `content_offset` = `next_offset` ile yeniden çağırır; parçalar art arda eklenince gövdenin tamamıdır (REST `GET /content` tek parça döner). Bir yazma (ve bir `create-pages` çağrısındaki bütün gövdeler birlikte) en çok 200.000 karakterdir; bir sayfanın içeriği toplam en çok 1,8 MB olabilir. Gövde kaydı ağaçta görünen bir değişiklik sayılmaz (kenar çubuğu yenilenmez). Aynı işlemler REST'te de var: `GET /api/pages/:id/content?format=markdown|json` (`{content, edited_at, edited_by}`, zaman milisaniye) ve `PUT /api/pages/:id/content` (`{mode, markdown | blocks, if_unchanged_since?}`, gövde en çok 1 MB).
+
 Bağlayıcı, AI'a kendi rehberini de verir (`worker/src/mcp/instructions.md`): ErNation'ın modeli, hangi isteğin hangi araçla yapılacağı, silmeden ve yeni kişiyle paylaşmadan önce kullanıcıya sorulması, özel sayfalara saygı.
 
 ## Sorun giderme
 
 - **401 / "Authenticate" istiyor**: OAuth bağlantısı kaldırılmış, hesap devre dışı ya da anahtar iptal edilmiş. Yeniden bağlanın ya da yeni anahtar oluşturun.
 - **`page_not_found`**: Sayfa yok ya da onu göremiyorsunuz (başkasının özel sayfası, üyesi olmadığınız özel teamspace). AI da göremez.
-- **`forbidden`**: Sayfayı görüyorsunuz ama seviyeniz yetmiyor (ör. yalnız görüntüleme).
+- **`forbidden`**: Sayfayı görüyorsunuz ama seviyeniz yetmiyor (ör. yalnız görüntüleme; gövde yazmak için en az "içerik düzenleme" gerekir).
+- **`page_conflict`**: AI'ın okuduğu metinden sonra sayfa düzenlenmiş; AI güncel metinle birleştirip yeniden dener.
+- **`content_too_large`**: Yazılan markdown 200.000 karakteri geçiyor (bir `create-pages` çağrısında gövdelerin toplamı).
+- **`page_content_full`**: Sayfa dolu (içerik en fazla 1,8 MB); sayfayı alt sayfalara bölün.
+- **`content_save_retry`**: Gövde sayfaya yazıldı ama veritabanı kopyası yazılamadı; biraz sonra `fetch` ile bakıp gerekirse yeniden deneyin.
+- **`page_content_frozen`**: Sayfanın kayıtlı içeriği okunamadı; uygulamada sürüm geçmişinden geri yükleyin.
 - **`invite_link_session_required`**: Hesabı olmayan bir e-postayla paylaşım davet bağlantısı ister; uygulamanın Paylaş menüsünden yapın.
 - **`connector_only`**: OAuth jetonu yalnız `/mcp`'de geçerlidir; REST API (`/api/…`) için erişim anahtarı kullanın.

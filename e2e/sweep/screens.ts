@@ -1,8 +1,8 @@
-import { expect, type Page } from '@playwright/test';
+import { expect, type Page, type WebSocketRoute } from '@playwright/test';
 import { en } from '../../web/src/i18n/en';
 import { tr, type Messages } from '../../web/src/i18n/tr';
-import { OWNER } from '../helpers';
-import { TITLES, type PageKey, type Person, type Seed } from './seed';
+import { apiIn, MEMBER, OWNER } from '../helpers';
+import { MENUS_BODY, stateFile, TITLES, type PageKey, type Person, type Seed } from './seed';
 
 // Every screen of the app the sweep visits, and how to get there from a
 // fresh load. Each matrix cell (theme × language × size) opens every screen
@@ -61,6 +61,97 @@ async function seededPage(page: Page, seed: Seed, key: PageKey) {
   await expect(sidebar(page)).toBeVisible({ timeout: 15_000 });
   await expect(page.getByTestId('page-title')).toHaveText(TITLES[key]);
   await expect(page.getByTestId('page-not-found')).toHaveCount(0);
+}
+
+/** A seeded page with its live body connected (the room synced) and its first line shown. */
+async function editorPage(page: Page, seed: Seed, key: PageKey, text: string) {
+  await seededPage(page, seed, key);
+  await expect(page.getByTestId('page-editor')).toHaveAttribute('data-synced', 'true', { timeout: 15_000 });
+  await expect(page.getByTestId('editor-body')).toContainText(text);
+}
+
+/** The history page with its version history open: both seeded versions listed. */
+async function historyPanel(page: Page, { seed, m }: Ctx) {
+  await editorPage(page, seed, 'history', 'İkinci sürüm');
+  await page.getByTestId('topbar').getByRole('button', { name: m.topbar.history, exact: true }).click();
+  const panel = page.getByTestId('history-panel');
+  await expect(panel.locator('.history-row')).toHaveCount(2);
+  return panel;
+}
+
+/** A 1×1 PNG for the fixture's invented media addresses (example.test never resolves). */
+const PIXEL = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=', 'base64');
+
+/** The page holding every block type (ALL_BLOCKS), drawn: KaTeX and the Mermaid diagram are in. */
+async function allBlocksPage(page: Page, { seed }: Ctx) {
+  await page.route(/^https:\/\/(files\.)?example\.test\//, (route) =>
+    route.fulfill(/\.(png|ico)$/.test(new URL(route.request().url()).pathname) ? { status: 200, contentType: 'image/png', body: PIXEL } : { status: 204 }),
+  );
+  await editorPage(page, seed, 'allBlocks', 'Çalışma Notları');
+  const body = page.getByTestId('editor-body');
+  await expect(body.getByTestId('equation').locator('.katex-display')).toBeVisible();
+  await expect(body.getByTestId('mermaid')).toHaveAttribute('data-state', 'drawn', { timeout: 15_000 });
+}
+
+/**
+ * The media page (Plan 3 Task 9): image, video, audio, file, PDF and bookmark, a Lucide icon and an
+ * uploaded cover; the bookmark's example.test image and icon are answered here. The image and the
+ * cover have loaded.
+ */
+async function mediaPage(page: Page, { seed }: Ctx) {
+  await page.route(/^https:\/\/example\.test\//, (route) => route.fulfill({ status: 200, contentType: 'image/png', body: PIXEL }));
+  await editorPage(page, seed, 'media', 'Ekip gezisinin');
+  const body = page.getByTestId('editor-body');
+  await expect(body.getByTestId('bookmark-card')).toContainText('Gezi rehberi');
+  await expect.poll(() => body.locator('img.ern-media-image').evaluate((img: HTMLImageElement) => img.complete && img.naturalWidth > 0)).toBe(true);
+  await expect.poll(() => page.locator('img.page-cover-image').evaluate((img: HTMLImageElement) => img.complete && img.naturalWidth > 0)).toBe(true);
+  await expect(page.locator('.page-header svg.ern-lucide')).toBeVisible();
+}
+
+/**
+ * A fresh page for a menu screen, under the seeded menus page: the cells run in parallel and
+ * each menu screen types into its page, so no two of them share one. The caret is put at the
+ * end of `line` (a line of MENUS_BODY), the pointer off the blocks.
+ */
+async function menusPage(page: Page, { seed }: Ctx, line: string) {
+  await page.goto('/');
+  await expect(sidebar(page)).toBeVisible({ timeout: 15_000 });
+  const id = (await apiIn<{ page: { id: string } }>(page, 'POST', '/api/pages', { parent: { kind: 'page', id: seed.menus }, title: TITLES.menus })).page.id;
+  await apiIn(page, 'PUT', `/api/pages/${id}/content`, { mode: 'replace', markdown: MENUS_BODY });
+  await page.goto(`/p/${id}`);
+  await expect(page.getByTestId('page-editor')).toHaveAttribute('data-synced', 'true', { timeout: 15_000 });
+  const block = page.getByTestId('editor-body').locator('.bn-block-content', { hasText: line }).first();
+  await expect(block.locator('.bn-inline-content')).toHaveText(line);
+  const box = (await block.boundingBox())!;
+  // The block's far right, past the text, puts the caret at the line's end (End only scrolls on a Mac).
+  await block.click({ position: { x: box.width - 4, y: box.height / 2 } });
+}
+
+/** The command key as the page reads it (Playwright's desktop Chrome reports a Windows platform). */
+const modKey = async (page: Page) => ((await page.evaluate(() => /mac/i.test(navigator.platform))) ? 'Meta' : 'Control');
+
+/**
+ * Presence (Plan 3 Task 11): the owner and the member on one fresh page (a child of the menus page,
+ * one per cell). The member's browser is opened here and stays until the screen's own closes; the
+ * member edits their line, so the owner sees their avatar in the topbar ("editing") and at that block.
+ */
+async function presencePage(page: Page, { seed, m }: Ctx) {
+  await app(page, '/');
+  const id = (await apiIn<{ page: { id: string } }>(page, 'POST', '/api/pages', { parent: { kind: 'page', id: seed.menus }, title: 'Ortak Not' })).page.id;
+  await apiIn(page, 'PUT', `/api/pages/${id}/content`, { mode: 'replace', markdown: ['Ortak gündem burada.', 'Üyenin satırı'].join('\n\n') });
+  const memberCtx = await page.context().browser()!.newContext({ storageState: stateFile('member'), viewport: { width: 1280, height: 800 }, locale: 'tr-TR' });
+  page.context().on('close', () => void memberCtx.close());
+  const member = await memberCtx.newPage();
+  await member.goto(`/p/${id}`);
+  await expect(member.getByTestId('page-editor')).toHaveAttribute('data-synced', 'true', { timeout: 15_000 });
+  const line = member.getByTestId('editor-body').locator('.bn-block-content', { hasText: 'Üyenin satırı' });
+  const box = (await line.boundingBox())!;
+  await line.click({ position: { x: box.width - 4, y: box.height / 2 } });
+  await member.keyboard.type(' eklendi');
+  await page.goto(`/p/${id}`);
+  await expect(page.getByTestId('page-editor')).toHaveAttribute('data-synced', 'true', { timeout: 15_000 });
+  await expect(page.getByTestId('presence').getByRole('button', { name: m.presence.editing(MEMBER.name) })).toBeVisible();
+  await expect(page.getByTestId('block-presence').getByRole('img', { name: m.presence.editing(MEMBER.name) })).toBeVisible();
 }
 
 /** A page id nobody has: the not-found view, and no page title. */
@@ -257,13 +348,268 @@ export const SCREENS: Screen[] = [
   { name: 'page-long-title', who: 'owner', open: (page, { seed }) => seededPage(page, seed, 'long') },
   { name: 'page-private', who: 'owner', open: (page, { seed }) => seededPage(page, seed, 'privatePage') },
   { name: 'page-not-found', who: 'owner', open: (page) => notFoundPage(page) },
+
+  // ---- the page body (Plan 3 Task 5) ----
+  { name: 'page-editor', who: 'owner', open: (page, { seed }) => editorPage(page, seed, 'editor', 'Proje notları') },
   {
-    name: 'icon-picker',
+    name: 'page-editor-readonly',
+    who: 'guest',
+    open: async (page, ctx) => {
+      await editorPage(page, ctx.seed, 'shared', 'Proje notları');
+      await expect(page.getByTestId('read-only-chip')).toHaveText(ctx.m.topbar.readOnly);
+    },
+  },
+  {
+    name: 'page-locked',
+    who: 'owner',
+    open: async (page, ctx) => {
+      await editorPage(page, ctx.seed, 'locked', 'Bu not');
+      await expect(page.getByTestId('lock-banner')).toContainText(ctx.m.editor.locked);
+    },
+  },
+  {
+    name: 'page-menu-style',
+    who: 'owner',
+    open: async (page, ctx) => {
+      await editorPage(page, ctx.seed, 'editor', 'Proje notları');
+      await page.getByTestId('topbar').getByRole('button', { name: ctx.m.topbar.more }).click();
+      const menu = page.getByRole('menu', { name: TITLES.editor });
+      await expect(menu.getByRole('menuitemradio', { name: ctx.m.topbar.fonts.serif })).toBeVisible();
+      await expect(menu.getByRole('menuitemcheckbox', { name: ctx.m.topbar.smallText })).toBeVisible();
+    },
+  },
+  {
+    name: 'page-reconnecting',
+    who: 'owner',
+    open: async (page, ctx) => {
+      // Every room socket closes at once: the page keeps trying and says so.
+      await page.routeWebSocket('**/api/rooms/**', (ws) => ws.close());
+      await seededPage(page, ctx.seed, 'editor');
+      await expect(page.getByTestId('room-reconnecting')).toHaveText(ctx.m.editor.reconnecting);
+    },
+  },
+  // ---- block types (Plan 3 Task 6) ----
+  { name: 'page-all-blocks', who: 'owner', open: (page, ctx) => allBlocksPage(page, ctx) },
+  { name: 'page-media', who: 'owner', open: (page, ctx) => mediaPage(page, ctx) },
+  {
+    name: 'image-fullscreen',
+    who: 'owner',
+    open: async (page, ctx) => {
+      await mediaPage(page, ctx);
+      const image = page.getByTestId('editor-body').locator('.bn-block-content[data-content-type="image"]');
+      await image.hover();
+      await image.getByRole('button', { name: ctx.m.editor.media.fullScreen }).click();
+      await expect(page.getByRole('dialog', { name: ctx.m.editor.media.viewer }).getByRole('img')).toBeVisible();
+    },
+  },
+  {
+    name: 'code-language-picker',
+    who: 'owner',
+    open: async (page, ctx) => {
+      await allBlocksPage(page, ctx);
+      const code = page.getByTestId('editor-body').locator('.bn-block-content[data-content-type="codeBlock"]').first();
+      await code.hover();
+      await code.getByRole('button', { name: `${ctx.m.editor.code.language}: TypeScript` }).click();
+      await expect(page.getByPlaceholder(ctx.m.editor.code.searchLanguage)).toBeFocused();
+      await expect(page.getByRole('option', { name: 'TypeScript' })).toBeVisible();
+      // The pointer leaves the block, so the side menu it showed goes away.
+      await page.mouse.move(4, 4);
+      await expect(page.locator('.bn-side-menu').first()).toBeHidden();
+    },
+  },
+  // ---- presence and find in page (Plan 3 Task 11) ----
+  { name: 'presence', who: 'owner', open: (page, ctx) => presencePage(page, ctx) },
+  {
+    name: 'find-bar',
+    who: 'owner',
+    open: async (page, { seed, m }) => {
+      await editorPage(page, seed, 'editor', 'Proje notları');
+      await page.getByTestId('editor-body').locator('.bn-inline-content').first().click();
+      await page.keyboard.press(`${await modKey(page)}+f`);
+      await expect(page.getByTestId('find-bar').getByRole('searchbox', { name: m.find.placeholder })).toBeFocused();
+      await page.keyboard.type('not');
+      await expect(page.getByTestId('find-count')).toHaveText('1/3');
+      // Every match painted (the editor redraws text when it loses the focus to the bar; the count follows).
+      await expect
+        .poll(() => page.evaluate(() => [...(CSS.highlights.get('ern-find') ?? [])].map((r) => r.toString().toLocaleLowerCase('tr-TR'))))
+        .toEqual(['not', 'not', 'not']);
+    },
+  },
+  // ---- version history (Plan 3 Task 10) ----
+  {
+    name: 'history-panel',
+    who: 'owner',
+    open: async (page, ctx) => {
+      const panel = await historyPanel(page, ctx);
+      // The older version, shown read-only in the editor.
+      await panel.locator('.history-row').nth(1).click();
+      await expect(page.getByTestId('editor-body')).toContainText('Birinci sürüm: taslak.');
+    },
+  },
+  {
+    name: 'history-changes',
+    who: 'owner',
+    open: async (page, ctx) => {
+      const panel = await historyPanel(page, ctx);
+      await panel.getByRole('checkbox', { name: ctx.m.history.showChanges }).check();
+      await panel.locator('.history-row').first().click();
+      await expect(page.getByTestId('editor-body').locator('.ern-diff-removed').first()).toBeVisible();
+      await expect(page.getByTestId('editor-body').locator('.ern-diff-added').first()).toBeVisible();
+    },
+  },
+  {
+    name: 'history-restore-confirm',
+    who: 'owner',
+    open: async (page, ctx) => {
+      const panel = await historyPanel(page, ctx);
+      await panel.locator('.history-row').nth(1).click();
+      await panel.getByRole('button', { name: ctx.m.history.restore }).click();
+      await expect(page.getByRole('dialog', { name: ctx.m.history.confirm })).toBeVisible();
+    },
+  },
+  {
+    name: 'history-empty',
+    who: 'owner',
+    open: async (page, ctx) => {
+      await seededPage(page, ctx.seed, 'historyEmpty');
+      await expect(page.getByTestId('page-editor')).toHaveAttribute('data-synced', 'true', { timeout: 15_000 });
+      await page.getByTestId('topbar').getByRole('button', { name: ctx.m.topbar.history, exact: true }).click();
+      await expect(page.getByTestId('history-panel')).toContainText(ctx.m.history.empty);
+    },
+  },
+  // ---- editor menus (Plan 3 Task 7) ----
+  {
+    name: 'slash-menu',
+    who: 'owner',
+    open: async (page, ctx) => {
+      await menusPage(page, ctx, 'Yazma satırı:');
+      await page.keyboard.type('/');
+      const menu = page.getByTestId('suggestion-menu');
+      await expect(menu.getByRole('group', { name: ctx.m.editor.slash.groups.basic })).toBeVisible();
+      await page.mouse.move(4, 4);
+    },
+  },
+  {
+    name: 'slash-menu-colors',
+    who: 'owner',
+    open: async (page, ctx) => {
+      await menusPage(page, ctx, 'Yazma satırı:');
+      await page.keyboard.type('/');
+      const menu = page.getByTestId('suggestion-menu');
+      await expect(menu).toBeVisible();
+      // The last row (PageDown): the colours group scrolls into view.
+      await page.keyboard.press('PageDown');
+      await expect(menu.getByRole('group', { name: ctx.m.editor.slash.groups.colors })).toBeInViewport();
+      await page.mouse.move(4, 4);
+    },
+  },
+  {
+    name: 'block-menu',
+    who: 'owner',
+    open: async (page, ctx) => {
+      await menusPage(page, ctx, 'Toplantı notları burada duruyor.');
+      await page.getByTestId('editor-body').locator('.bn-block-content', { hasText: 'Toplantı notları' }).hover();
+      await page.locator('.bn-side-menu .ern-side-handle').click();
+      const menu = page.getByRole('dialog', { name: ctx.m.editor.blockMenu.label });
+      await expect(menu.getByRole('textbox', { name: ctx.m.editor.blockMenu.search })).toBeFocused();
+      await menu.getByRole('menuitem', { name: ctx.m.editor.blockMenu.turnInto }).click();
+      await expect(page.getByRole('menu', { name: ctx.m.editor.blockMenu.turnInto })).toBeVisible();
+    },
+  },
+  {
+    // Leaving a page whose edit the room has not confirmed while it is not connected (F2): the
+    // sockets reach the room until the test closes the page's one after an edit; the reconnects
+    // then reach nothing (no network error), so the room stays "reconnecting".
+    name: 'leave-confirm',
+    who: 'owner',
+    open: async (page, ctx) => {
+      const sockets: WebSocketRoute[] = [];
+      let cut = false;
+      await page.routeWebSocket('**/api/rooms/**', (ws) => {
+        sockets.push(ws);
+        if (!cut) ws.connectToServer();
+      });
+      await menusPage(page, ctx, 'Toplantı notları burada duruyor.');
+      await page.keyboard.type(' Ek');
+      cut = true;
+      await sockets.at(-1)!.close({ code: 4000, reason: 'sweep' });
+      await expect(page.getByTestId('room-reconnecting')).toBeVisible();
+      await page.keyboard.press('Control+KeyT');
+      await expect(page.getByRole('dialog', { name: ctx.m.unsynced.title })).toBeVisible();
+    },
+  },
+  {
+    name: 'selection-toolbar',
+    who: 'owner',
+    open: async (page, ctx) => {
+      await menusPage(page, ctx, 'Toplantı notları burada duruyor.');
+      await page.getByTestId('editor-body').getByText('Toplantı notları burada duruyor.').dblclick();
+      const bar = page.locator('.ern-toolbar');
+      await expect(bar.getByRole('button', { name: ctx.m.editor.toolbar.bold, exact: true })).toBeVisible();
+      await page.mouse.move(4, 4);
+    },
+  },
+  {
+    name: 'mention-menu',
+    who: 'owner',
+    open: async (page, ctx) => {
+      await menusPage(page, ctx, 'Yazma satırı:');
+      await page.keyboard.type('@');
+      const menu = page.getByTestId('suggestion-menu');
+      await expect(menu.getByRole('group', { name: ctx.m.editor.mention.people })).toBeVisible();
+      await expect(menu.getByRole('group', { name: ctx.m.editor.mention.dates })).toBeAttached();
+      await page.mouse.move(4, 4);
+    },
+  },
+  {
+    name: 'url-paste-menu',
+    who: 'owner',
+    open: async (page, ctx) => {
+      await menusPage(page, ctx, 'Bağlantı yapıştırılacak satır:');
+      await page.getByTestId('editor-body').evaluate((el) => {
+        const dt = new DataTransfer();
+        dt.setData('text/plain', 'https://example.test/rapor');
+        el.dispatchEvent(new ClipboardEvent('paste', { clipboardData: dt, bubbles: true, cancelable: true }));
+      });
+      const menu = page.getByRole('menu', { name: ctx.m.editor.paste.label });
+      await expect(menu.getByRole('menuitem', { name: ctx.m.editor.paste.keepLink })).toBeFocused();
+      await page.mouse.move(4, 4);
+    },
+  },
+  {
+    name: 'icon-picker-emoji',
     who: 'owner',
     open: async (page, { m, seed }) => {
       await seededPage(page, seed, 'plan');
       await page.getByRole('button', { name: m.emoji.title, exact: true }).click();
-      await expect(page.getByRole('dialog', { name: m.emoji.title })).toBeVisible();
+      const picker = page.getByRole('dialog', { name: m.emoji.title });
+      await expect(picker.getByRole('tab', { name: m.emoji.tabs.emoji })).toHaveAttribute('aria-selected', 'true');
+      // The named emoji data has loaded: its category groups are there.
+      await expect(picker.getByRole('group').nth(1)).toBeAttached();
+    },
+  },
+  {
+    name: 'icon-picker-icons',
+    who: 'owner',
+    open: async (page, { m, seed }) => {
+      await seededPage(page, seed, 'plan');
+      await page.getByRole('button', { name: m.emoji.title, exact: true }).click();
+      const picker = page.getByRole('dialog', { name: m.emoji.title });
+      await picker.getByRole('tab', { name: m.emoji.tabs.icons }).click();
+      await expect(picker.getByRole('radio', { name: m.emoji.default })).toHaveAttribute('aria-checked', 'true');
+      await expect(picker.locator('svg.ern-lucide').nth(20)).toBeVisible();
+    },
+  },
+  {
+    name: 'cover-picker-upload',
+    who: 'owner',
+    open: async (page, ctx) => {
+      await mediaPage(page, ctx);
+      await page.getByTestId('page-cover').hover();
+      await page.getByRole('button', { name: ctx.m.page.changeCover }).click();
+      const picker = page.getByRole('dialog', { name: ctx.m.cover.title });
+      await picker.getByRole('tab', { name: ctx.m.cover.tabs.upload }).click();
+      await expect(picker.getByRole('button', { name: ctx.m.emoji.uploadImage })).toBeVisible();
     },
   },
   {
@@ -382,7 +728,26 @@ export const SCREENS: Screen[] = [
       await expect(win.getByTestId('connected-app-row')).toHaveCount(1);
     },
   },
-  { name: 'settings-workspace', who: 'owner', open: async (page, ctx) => void (await settings(page, ctx, 'workspace', 'settings-workspace')) },
+  {
+    name: 'settings-workspace',
+    who: 'owner',
+    open: async (page, ctx) => {
+      const win = await settings(page, ctx, 'workspace', 'settings-workspace');
+      await expect(win.getByTestId('workspace-usage')).toBeVisible();
+    },
+  },
+  {
+    // The owner's storage warning above 70 % of the D1 limit (F3); the usage answer is staged.
+    name: 'settings-workspace-storage-warning',
+    who: 'owner',
+    open: async (page, ctx) => {
+      await page.route('**/api/workspace/usage', (route) =>
+        route.fulfill({ json: { d1: { bytes: 412_000_000, limit: 500_000_000, warn_at: 0.7 }, files: { bytes: 1_250_000_000, limit: 4 * 1024 ** 3 } } }),
+      );
+      const win = await settings(page, ctx, 'workspace', 'settings-workspace');
+      await expect(win.getByTestId('storage-warning')).toBeVisible();
+    },
+  },
   { name: 'settings-people-members', who: 'owner', open: async (page, ctx) => void (await people(page, ctx, 'members')) },
   { name: 'settings-people-guests', who: 'owner', open: async (page, ctx) => void (await people(page, ctx, 'guests')) },
   { name: 'settings-people-invites', who: 'owner', open: async (page, ctx) => void (await people(page, ctx, 'invites')) },

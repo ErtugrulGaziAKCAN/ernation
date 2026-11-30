@@ -5,7 +5,7 @@ import { describe, expect, it } from 'vitest';
 const TABLES = [
   'users', 'invites', 'sessions', 'api_tokens', 'teamspaces', 'teamspace_members', 'pages',
   'acl_grants', 'favorites', 'databases', 'comments', 'notifications', 'changes', 'history',
-  'files', 'pages_fts', 'meta', 'oauth_grants', 'register_quota',
+  'files', 'pages_fts', 'meta', 'oauth_grants', 'register_quota', 'room_purge_queue',
 ];
 const U = '00000000-0000-4000-8000-000000000001';
 
@@ -35,10 +35,57 @@ describe('schema', () => {
     for (const i of [
       'idx_pages_parent', 'idx_pages_acl', 'idx_pages_trashed', 'idx_changes_acl_seq',
       'idx_acl_grants_principal', 'idx_teamspace_members_user', 'idx_sessions_user', 'idx_notifications_user_read',
-      'idx_pages_private_custom', 'idx_pages_tree', 'idx_oauth_grants_user',
+      'idx_pages_private_custom', 'idx_pages_tree', 'idx_oauth_grants_user', 'history_page_at', 'files_page',
     ]) expect(have, i).toContain(i);
     // changes.seq is the primary key; a second index on it only costs writes (0006).
     expect(have).not.toContain('idx_changes_seq');
+  });
+
+  it('keeps version snapshots as gzip Yjs blobs with their editors (0011), a restore its source time (0015)', async () => {
+    const cols = (await env.DB.prepare('SELECT name, type, "notnull" AS nn FROM pragma_table_info(?)').bind('history').all<{ name: string; type: string; nn: number }>()).results;
+    expect(cols.map((c) => [c.name, c.type, c.nn])).toEqual([
+      ['id', 'TEXT', 0], ['page_id', 'TEXT', 1], ['at', 'INTEGER', 1], ['actors', 'TEXT', 1], ['kind', 'TEXT', 1],
+      ['restored_from', 'TEXT', 0], ['snapshot', 'BLOB', 1], ['bytes', 'INTEGER', 1], ['restored_from_at', 'INTEGER', 0],
+    ]);
+    const bad = env.DB.prepare(`INSERT INTO history (id, page_id, at, actors, kind, snapshot, bytes) VALUES ('h1', 'p', 1, '[]', 'manual', x'00', 1)`);
+    await expect(bad.run()).rejects.toThrow(/CHECK/);
+  });
+
+  it('files carry their Files shard (0016): a row without one is shard 0, the original object; file_shards keeps bytes per shard', async () => {
+    const cols = (await env.DB.prepare('SELECT name, type, "notnull" AS nn, dflt_value AS d FROM pragma_table_info(?)').bind('files').all<{ name: string; type: string; nn: number; d: string | null }>()).results;
+    expect(cols.find((c) => c.name === 'shard')).toEqual({ name: 'shard', type: 'INTEGER', nn: 1, d: '0' });
+    const shardCols = (await env.DB.prepare('SELECT name, type, pk FROM pragma_table_info(?)').bind('file_shards').all<{ name: string; type: string; pk: number }>()).results;
+    // full_bytes (0017, N7): the shard's D1 bytes when its object said it is full; NULL while it takes files.
+    expect(shardCols.map((c) => [c.name, c.type, c.pk])).toEqual([['shard', 'INTEGER', 1], ['bytes', 'INTEGER', 0], ['full_bytes', 'INTEGER', 0]]);
+    // An insert that names no shard (the Worker before this migration) lands in shard 0.
+    await env.DB.prepare(`INSERT INTO files (id, page_id, name, mime, size, chunks, created_by, created_at) VALUES ('f-eski', 'p', 'a', 'b', 1, 1, 'u', 1)`).run();
+    expect(await env.DB.prepare(`SELECT shard FROM files WHERE id = 'f-eski'`).first('shard')).toBe(0);
+    await env.DB.prepare(`DELETE FROM files WHERE id = 'f-eski'`).run();
+    expect(await env.DB.prepare('SELECT shard FROM file_shards WHERE shard = 0').first('shard')).toBe(0);
+  });
+
+  it('keeps the page body’s own edit time and editor, apart from edited_at (0012)', async () => {
+    const cols = (await env.DB.prepare('SELECT name, type, "notnull" AS nn FROM pragma_table_info(?)').bind('pages').all<{ name: string; type: string; nn: number }>()).results;
+    expect(cols.filter((c) => c.name.startsWith('content_edited')).map((c) => [c.name, c.type, c.nn])).toEqual([
+      ['content_edited_at', 'INTEGER', 0], ['content_edited_by', 'TEXT', 0],
+    ]);
+  });
+
+  it('keeps the page style, small text and full width per page (0013)', async () => {
+    const cols = (await env.DB.prepare('SELECT name, type, "notnull" AS nn, dflt_value AS d FROM pragma_table_info(?)').bind('pages').all<{ name: string; type: string; nn: number; d: string }>()).results;
+    expect(cols.filter((c) => ['font', 'small_text', 'full_width'].includes(c.name)).map((c) => [c.name, c.type, c.nn, c.d])).toEqual([
+      ['font', 'TEXT', 1, "'default'"], ['small_text', 'INTEGER', 1, '0'], ['full_width', 'INTEGER', 1, '0'],
+    ]);
+    await page('p-font', 'x').run();
+    await expect(env.DB.prepare(`UPDATE pages SET font = 'comic' WHERE id = 'p-font'`).run()).rejects.toThrow(/CHECK/);
+    expect((await env.DB.prepare(`UPDATE pages SET font = 'serif' WHERE id = 'p-font'`).run()).success).toBe(true);
+  });
+
+  it('indexes files by page and seeds the file quota meta rows (0014)', async () => {
+    const cols = (await env.DB.prepare('SELECT name FROM pragma_index_info(?)').bind('files_page').all<{ name: string }>()).results;
+    expect(cols.map((c) => c.name)).toEqual(['page_id']);
+    const rows = await env.DB.prepare(`SELECT key, value FROM meta WHERE key IN ('files_bytes', 'max_file_mb') ORDER BY key`).all();
+    expect(rows.results).toEqual([{ key: 'files_bytes', value: '0' }, { key: 'max_file_mb', value: '20' }]);
   });
 
   it('seeds meta epoch and seq', async () => {

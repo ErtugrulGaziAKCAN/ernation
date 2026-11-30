@@ -8,8 +8,16 @@ import { purgeDesktopHandoffs } from './auth/desktop';
 import { purgeAuthLeftovers } from './auth/session';
 import { tokens } from './auth/tokens';
 import type { AppEnv, Env } from './env';
+import { content } from './content/routes';
+import { linkPreview } from './files/link-preview';
+import { files, recountFilesBytes } from './files/routes';
+import { history } from './history/routes';
+import { thinHistory } from './history/thin';
+import { CRON_SUBREQUESTS, cronD1Calls } from './cron-budget';
 import { pages, tree } from './pages/routes';
 import { purgeTrash } from './pages/write';
+import { DRAIN_D1_CALLS, drainRoomPurges } from './rooms/purge';
+import { rooms } from './rooms/routes';
 import { invites } from './users/invites';
 import { users } from './users/routes';
 import { purgePendingSignups, signups } from './users/signups';
@@ -18,6 +26,9 @@ import { authorize, unexpectedPage } from './oauth/authorize';
 import { connections, purgeOldGrants } from './oauth/connections';
 import { providerFor } from './oauth/provider';
 import { purgeRegisterQuota, registerAllowed, registerRefused } from './oauth/register-cap';
+
+export { PageRoom } from './rooms/page-room';
+export { Files } from './files/files-do';
 
 const app = new Hono<AppEnv>();
 
@@ -58,6 +69,11 @@ app.route('/api/workspace', workspace);
 app.route('/api/teamspaces', teamspaces);
 app.route('/api/pages', shares);
 app.route('/api/pages', pages);
+app.route('/api/pages', content);
+app.route('/api/pages', history);
+app.route('/api/rooms', rooms);
+app.route('/api/files', files);
+app.route('/api/link-preview', linkPreview);
 app.route('/api', tree);
 app.route('/', authorize);
 
@@ -101,9 +117,15 @@ export default {
   /**
    * Daily cron (wrangler.jsonc triggers): empties trash older than 30 days, drops expired sessions,
    * stale login backoff rows, past days' registration counters (register_quota), OAuth
-   * connection rows revoked or expired long ago, old pending sign-ups and expired desktop
-   * handoff codes. Each purge runs on its own: one failing is logged and the others still
-   * run; the run then fails so the dashboard shows it.
+   * connection rows revoked or expired long ago, old pending sign-ups, expired desktop
+   * handoff codes, and empties the rooms and the stored files of pages the trash purge deleted
+   * (queued; as many rooms a run as the 50 subrequests leave after every other job's D1 calls and
+   * one Files call per shard, the rest by the next runs), recounts the file quota `files_bytes`
+   * and each shard's bytes from the `files` rows (a drift from a failed rollback lasts a day at
+   * most), and thins version history while D1 is above 70 % of its size limit (history/thin.ts).
+   * The room purge runs after the others, so their D1 calls are spent when it takes its share.
+   * Each purge runs on its own: one failing is logged and the others still run; the run then
+   * fails so the dashboard shows it.
    */
   async scheduled(controller, env) {
     const now = controller.scheduledTime;
@@ -114,9 +136,14 @@ export default {
       ['oauth grants', () => purgeOldGrants(env.DB, now)],
       ['pending sign-ups', () => purgePendingSignups(env.DB, now)],
       ['desktop handoffs', () => purgeDesktopHandoffs(env.DB, now)],
+      ['files quota', () => recountFilesBytes(env.DB)],
+      ['history thinning', () => thinHistory(env.DB, now)],
     ] as const;
-    const results = await Promise.allSettled(purges.map(([, run]) => run()));
-    const failed = results.flatMap((r, i) => (r.status === 'rejected' ? [[purges[i]![0], r.reason] as const] : []));
+    const first = await Promise.allSettled(purges.map(([, run]) => run()));
+    const last = await Promise.allSettled([drainRoomPurges(env, now, CRON_SUBREQUESTS - (cronD1Calls() - DRAIN_D1_CALLS))]);
+    const names = [...purges.map(([name]) => name), 'room storage'];
+    const results = [...first, ...last];
+    const failed = results.flatMap((r, i) => (r.status === 'rejected' ? [[names[i]!, r.reason] as const] : []));
     for (const [name, reason] of failed) console.error(`cron purge "${name}" failed`, reason);
     if (failed.length) throw new AggregateError(failed.map(([, reason]) => reason), `cron: ${failed.map(([name]) => name).join(', ')} failed`);
   },

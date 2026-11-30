@@ -8,10 +8,12 @@
 // Google sign-in runs in the system browser (Google refuses embedded windows)
 // and comes back as ernation://auth with a one-time code (src/handoff.js).
 
-const { app, BrowserWindow, Menu, ipcMain, nativeTheme, session, shell } = require('electron');
+const { app, BrowserWindow, Menu, dialog, ipcMain, nativeTheme, session, shell } = require('electron');
 const path = require('node:path');
 const fs = require('node:fs');
-const { appOrigin, classify } = require('./urls');
+const { appOrigin, classify, fileWindowNavigation, isCloseShortcut, windowOpenTarget } = require('./urls');
+const { menuTemplate } = require('./menu');
+const { onWillPreventUnload, updateAfterStay } = require('./unload');
 const { createStateStore, handoffAction, handoffUrlIn } = require('./handoff');
 const { checkUpdate, downloadUpdate, downloadBackoffMs, bundlePath, pruneUpdateLeftovers, prepareInstall } = require('./updates');
 const { tmpdir } = require('node:os');
@@ -22,6 +24,7 @@ const isMac = process.platform === 'darwin';
 let win = null;
 let update = { status: 'idle' };
 let prepared = null; // { candidate, download } once the new version is downloaded and verified
+let handedOver = null; // the candidate whose install waits for this app to exit (a restart the user stayed out of)
 let refreshing = false;
 let downloadFailures = 0;
 let retryDownloadAt = 0; // after failed downloads the hourly check waits: 1 h, 2 h, 4 h … 24 h
@@ -46,7 +49,7 @@ async function dropPrepared() {
  * newer version turns up. A manual check (update:check) skips the backoff.
  */
 async function refreshUpdate({ manual = false } = {}) {
-  if (!app.isPackaged || refreshing || update.status === 'installing') return update;
+  if (!app.isPackaged || refreshing || update.status === 'installing' || handedOver) return update;
   if (!manual && Date.now() < retryDownloadAt) return update;
   refreshing = true;
   if (!prepared) {
@@ -92,7 +95,15 @@ function pruneLeftovers() {
 }
 
 async function installUpdate() {
-  if (!app.isPackaged || update.status !== 'ready' || !prepared) return update;
+  if (!app.isPackaged || update.status !== 'ready') return update;
+  // The install was handed over already and the quit was stayed (unsynced edits): quit again.
+  if (handedOver) {
+    update = { status: 'installing', version: handedOver.version };
+    push();
+    app.quit();
+    return update;
+  }
+  if (!prepared) return update;
   const { candidate, download } = prepared;
   update = { status: 'installing', version: candidate.version };
   push();
@@ -101,6 +112,7 @@ async function installUpdate() {
     // macOS has unpacked the bundle next to the app; the Windows installer still reads its exe.
     if (isMac) await fs.promises.rm(download.directory, { recursive: true, force: true }).catch(() => {});
     prepared = null;
+    handedOver = candidate;
     app.quit();
   } catch (error) {
     await dropPrepared();
@@ -184,9 +196,94 @@ function openOutside(url) {
   shell.openExternal(url).catch(() => {});
 }
 
-function guard(contents) {
+/** The hardened page settings of every window (no Node, isolated, sandboxed). */
+function webPreferences() {
+  return {
+    preload: path.join(__dirname, 'preload.js'),
+    contextIsolation: true,
+    sandbox: true,
+    nodeIntegration: false,
+    webviewTag: false,
+    // The sandboxed preload can only require 'electron': it gets the origin and version here.
+    additionalArguments: [`--ernation-origin=${ORIGIN}`, `--ernation-version=${app.getVersion()}`],
+  };
+}
+
+/**
+ * A window for one of the app's uploaded files (a PDF's "Aç"): the same session (its sign-in
+ * cookie) and settings as the app, the title "ErNation", and Cmd/Ctrl+W closes it; it only ever
+ * shows the app's files (guardFileWindow). The app's window stays where it was.
+ */
+function fileWindowOptions() {
+  return {
+    width: 1000,
+    height: 820,
+    title: 'ErNation',
+    backgroundColor: nativeTheme.shouldUseDarkColors ? '#191919' : '#ffffff',
+    autoHideMenuBar: !isMac,
+    ...(isMac ? {} : { icon: path.join(__dirname, '..', 'build', 'icon.png') }),
+    webPreferences: webPreferences(),
+  };
+}
+
+/**
+ * A file window's links: another of the app's files opens there (a new window for a new-window
+ * link); any other app page opens in the main window, which comes to the front, and the file
+ * window closes; other sites go to the system browser; anything else is refused.
+ */
+function guardFileWindow(child) {
+  const contents = child.webContents;
+  const toMain = (url) => {
+    if (!win || win.isDestroyed()) createWindow();
+    win.loadURL(url);
+    if (win.isMinimized()) win.restore();
+    win.focus();
+    if (!child.isDestroyed()) child.close();
+  };
+  contents.on('did-create-window', (grandchild) => setUpFileWindow(grandchild));
   contents.setWindowOpenHandler(({ url }) => {
-    const kind = classify(url, ORIGIN);
+    const where = fileWindowNavigation(url, ORIGIN);
+    if (where === 'stay') return { action: 'allow', overrideBrowserWindowOptions: fileWindowOptions() };
+    if (where === 'main') toMain(url);
+    else if (where === 'external') openOutside(url);
+    return { action: 'deny' };
+  });
+  const onNavigate = (event, legacyUrl) => {
+    if (event.isMainFrame === false) return;
+    const url = event.url || legacyUrl;
+    const where = fileWindowNavigation(url, ORIGIN);
+    if (where === 'stay') return;
+    event.preventDefault();
+    if (where === 'main') toMain(url);
+    else if (where === 'external') openOutside(url);
+  };
+  contents.on('will-navigate', onNavigate);
+  contents.on('will-redirect', onNavigate);
+}
+
+function setUpFileWindow(child) {
+  guardFileWindow(child);
+  // The PDF viewer would name the window after the file's id; it keeps the app's name.
+  child.on('page-title-updated', (event) => event.preventDefault());
+  const close = (event, input) => {
+    if (!isCloseShortcut(input, isMac)) return;
+    event.preventDefault();
+    if (!child.isDestroyed()) child.close();
+  };
+  child.webContents.on('before-input-event', close);
+  // The PDF viewer runs in a guest page of its own: its keys reach that page, not the window's.
+  const onContents = (_event, contents) => {
+    if (contents.hostWebContents === child.webContents) contents.on('before-input-event', close);
+  };
+  app.on('web-contents-created', onContents);
+  child.on('closed', () => app.removeListener('web-contents-created', onContents));
+}
+
+function guard(contents) {
+  contents.on('did-create-window', (child) => setUpFileWindow(child));
+  contents.setWindowOpenHandler(({ url }) => {
+    const kind = windowOpenTarget(url, ORIGIN);
+    if (kind === 'file') return { action: 'allow', overrideBrowserWindowOptions: fileWindowOptions() };
     if (kind === 'external') openOutside(url);
     // The web app has its own tabs; an app link asked for a new window opens here.
     else if (kind === 'app') contents.loadURL(url);
@@ -217,17 +314,18 @@ function createWindow() {
     autoHideMenuBar: !isMac,
     // Windows and Linux show it in the title bar and taskbar; macOS takes the bundle's icon.icns.
     ...(isMac ? {} : { icon: path.join(__dirname, '..', 'build', 'icon.png') }),
-    webPreferences: {
-      preload: path.join(__dirname, 'preload.js'),
-      contextIsolation: true,
-      sandbox: true,
-      nodeIntegration: false,
-      webviewTag: false,
-      // The sandboxed preload can only require 'electron': it gets the origin and version here.
-      additionalArguments: [`--ernation-origin=${ORIGIN}`, `--ernation-version=${app.getVersion()}`],
-    },
+    webPreferences: webPreferences(),
   });
   guard(win.webContents);
+  // The page refuses to unload while edits are unsynced (its beforeunload): ask, as a browser would.
+  win.webContents.on('will-prevent-unload', (event) => {
+    const choice = onWillPreventUnload(event, { win, locale: app.getLocale(), showMessageBoxSync: (w, o) => dialog.showMessageBoxSync(w, o) });
+    // Stayed during "Restart to update": the quit is cancelled, the bar offers the restart again (N5).
+    if (choice === 'stay' && update.status === 'installing') {
+      update = updateAfterStay(update, handedOver?.notes);
+      push();
+    }
+  });
   // A reload or a navigation starts a new page: give it the current update state.
   win.webContents.on('dom-ready', push);
   // Offline at launch: try again every 10 s until the site answers.
@@ -242,14 +340,7 @@ function createWindow() {
 }
 
 function buildMenu() {
-  const template = [
-    ...(isMac ? [{ role: 'appMenu' }] : [{ label: 'File', submenu: [{ role: 'quit' }] }]),
-    { role: 'editMenu' },
-    { role: 'viewMenu' },
-    // No Close item: ⌘W / Ctrl+W close a tab in the web app, not the window.
-    { label: 'Window', submenu: [{ role: 'minimize' }, { role: 'zoom' }, ...(isMac ? [{ type: 'separator' }, { role: 'front' }] : [])] },
-  ];
-  Menu.setApplicationMenu(Menu.buildFromTemplate(template));
+  Menu.setApplicationMenu(Menu.buildFromTemplate(menuTemplate(isMac)));
 }
 
 const PERMISSIONS = new Set(['clipboard-read', 'clipboard-sanitized-write', 'notifications', 'fullscreen']);

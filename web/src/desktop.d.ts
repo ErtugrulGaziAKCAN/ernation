@@ -18,6 +18,11 @@ declare global {
     readonly version: string;
     /** Node's platform name: 'darwin', 'win32', … */
     readonly platform: string;
+    /**
+     * True when the shell asks Stay / Leave itself when the page refuses to unload
+     * (`will-prevent-unload`); older shells lack it and would cancel the close silently.
+     */
+    readonly leaveGuard?: boolean;
     /** Calls `cb` with every update state, the latest one at once; returns an unsubscribe function. */
     onUpdate(cb: (state: ErnationUpdateState) => void): () => void;
     /** Quits, installs the downloaded version and reopens the app. */

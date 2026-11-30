@@ -18,7 +18,19 @@ const wrangler = join(root, 'node_modules', '.bin', 'wrangler');
 rmSync(state, { recursive: true, force: true });
 mkdirSync(state, { recursive: true });
 // A throwaway value for this run only; never committed (e2e/.state and .dev.vars are git-ignored).
-writeFileSync(vars, `BOOTSTRAP_SECRET=e2e-${randomBytes(18).toString('base64url')}\n`);
+// The page rooms run on shortened timings here only (production wrangler.jsonc sets none): the
+// D1 copy after 1 s, snapshots after 3 s idle / 10 s at most, access rechecks every 2 s.
+writeFileSync(
+  vars,
+  [
+    `BOOTSTRAP_SECRET=e2e-${randomBytes(18).toString('base64url')}`,
+    'ROOM_FLUSH_MS=1000',
+    'ROOM_SNAPSHOT_IDLE_MS=3000',
+    'ROOM_SNAPSHOT_MAX_MS=10000',
+    'ROOM_RECHECK_MS=2000',
+    '',
+  ].join('\n'),
+);
 
 const migrate = spawnSync(wrangler, ['d1', 'migrations', 'apply', 'DB', '--local', '--persist-to', persist, '--config', config], {
   cwd: root,
