@@ -206,6 +206,7 @@ export class PageRoom extends YServer {
     const sql = this.ctx.storage.sql;
     sql.exec('CREATE TABLE IF NOT EXISTS ydoc (i INTEGER PRIMARY KEY, data BLOB NOT NULL)');
     sql.exec('CREATE TABLE IF NOT EXISTS clock (id INTEGER PRIMARY KEY CHECK (id = 1), json TEXT NOT NULL)');
+    sql.exec('CREATE TABLE IF NOT EXISTS page_meta (id INTEGER PRIMARY KEY CHECK (id = 1), at INTEGER NOT NULL, json TEXT NOT NULL)');
     const saved = sql.exec<{ json: string }>('SELECT json FROM clock WHERE id = 1').toArray()[0];
     if (saved) this.clock = { ...newClock(), ...(JSON.parse(saved.json) as Partial<RoomClock>) };
     this.listen();
@@ -315,6 +316,10 @@ export class PageRoom extends YServer {
     connection.setState(identity);
     super.onConnect(connection, ctx);
     if (this.clock.oversize) this.sendCustomMessage(connection, JSON.stringify({ type: 'too_large' }));
+    // The last cover / lock / options change, so a client whose page read came just before it
+    // (or while it was away) is current without reading the page again. One DO row read.
+    const meta = this.storedMeta();
+    if (meta) this.sendCustomMessage(connection, meta.json);
   }
 
   /**
@@ -789,11 +794,15 @@ export class PageRoom extends YServer {
   /**
    * The page's cover, lock or view options changed (PATCH /api/pages/:id, MCP update-page):
    * every open editor gets them as one `meta` message and applies them without a reload. Only
-   * the five known fields go out. The room stores nothing: a client joining later reads them
-   * from GET /api/pages/:id. The lock is not enforced here (Notion's lock is no security
-   * control); write rights stay those of the identity.
+   * the five known fields go out. The room keeps the newest (by `at`, the write's time; one DO
+   * row) and sends it to every client that connects later; an older one arriving late (two
+   * PATCHes' waitUntil calls reordered) is dropped. The lock is not enforced here (Notion's
+   * lock is no security control); write rights stay those of the identity.
    */
-  pageMeta(meta: PageMeta): void {
+  pageMeta(meta: PageMeta & { at?: number }): void {
+    const at = typeof meta.at === 'number' && Number.isFinite(meta.at) ? meta.at : Date.now();
+    const stored = this.storedMeta();
+    if (stored && stored.at > at) return;
     const message = JSON.stringify({
       type: 'meta',
       cover: typeof meta.cover === 'string' ? meta.cover : null,
@@ -802,8 +811,13 @@ export class PageRoom extends YServer {
       small_text: meta.small_text === true,
       full_width: meta.full_width === true,
     });
+    this.ctx.storage.sql.exec('INSERT OR REPLACE INTO page_meta (id, at, json) VALUES (1, ?, ?)', at, message);
     this.broadcastCustomMessage(message);
     for (const id of this.held.keys()) this.heldMeta.set(id, message); // told once their recheck passes
+  }
+
+  private storedMeta(): { at: number; json: string } | null {
+    return this.ctx.storage.sql.exec<{ at: number; json: string }>('SELECT at, json FROM page_meta WHERE id = 1').toArray()[0] ?? null;
   }
 
   private warnOnce(code: string, detail?: string): void {
@@ -840,7 +854,7 @@ export type PageMeta = { cover: string | null; locked: boolean; font: string; sm
  * Tells the page's open editors its new cover, lock and options (run from `waitUntil` after the
  * D1 write). A failure is logged and never fails the write: editors read them again on load.
  */
-export async function sendPageMeta(env: Env, pageId: string, meta: PageMeta): Promise<void> {
+export async function sendPageMeta(env: Env, pageId: string, meta: PageMeta & { at?: number }): Promise<void> {
   try {
     await (await room(env, pageId)).pageMeta(meta);
   } catch (e) {

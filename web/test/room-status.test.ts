@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { parseRoomMessage, trackStatus, type ProviderEvents, type RoomStatus } from '../src/editor/room';
+import { parseRoomMessage, reconnectNow, trackStatus, type ProviderEvents, type RoomStatus } from '../src/editor/room';
 
 // The editor's connection state (spec §14: "WebSocket koparsa editör 'yeniden bağlanıyor'
 // gösterir, Yjs yerelde biriktirir ve bağlanınca birleştirir"), from the y-partyserver
@@ -107,5 +107,24 @@ describe('going offline', () => {
     expect(status.get()).toBe('reconnecting');
     p.emit('sync', true);
     expect(status.get()).toBe('synced');
+  });
+});
+
+describe('back online', () => {
+  it('reconnects at once: the backoff starts over and a waiting provider connects now', () => {
+    const calls: string[] = [];
+    const provider = { ws: null as unknown, shouldConnect: true, wsconnected: false, wsUnsuccessfulReconnects: 6, connect: () => calls.push('connect') };
+    reconnectNow(provider);
+    expect(provider.wsUnsuccessfulReconnects).toBe(0);
+    expect(calls).toEqual(['connect']);
+  });
+
+  it('leaves a provider alone that is connected, mid-attempt, or stopped for good', () => {
+    const calls: string[] = [];
+    const connect = () => calls.push('connect');
+    reconnectNow({ ws: {}, shouldConnect: true, wsconnected: true, wsUnsuccessfulReconnects: 0, connect });
+    reconnectNow({ ws: {}, shouldConnect: true, wsconnected: false, wsUnsuccessfulReconnects: 3, connect });
+    reconnectNow({ ws: null, shouldConnect: false, wsconnected: false, wsUnsuccessfulReconnects: 3, connect });
+    expect(calls).toEqual([]);
   });
 });

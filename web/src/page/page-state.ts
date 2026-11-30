@@ -82,8 +82,9 @@ export async function savePage(id: string, fields: PagePatch): Promise<void> {
  * the lock (Notion's lock is no security control); the write right is the room's.
  */
 export function bodyEditable(page: TreePage, s: PageState): boolean {
-  // The detail's level is the fresher read; the tree row's covers the moment before it arrives.
-  if (!s.detail || !canEditContent(page) || !canEditContent(s.detail) || s.detail.trashed_at !== null) return false;
+  // The detail's level: read on open and again whenever the room says the write right changed
+  // (the tree row can trail by a poll interval).
+  if (!s.detail || s.detail.id !== page.id || !canEditContent(s.detail) || s.detail.trashed_at !== null) return false;
   if (s.room.readonly || s.room.ended) return false;
   return !s.detail.locked || s.unlocked;
 }

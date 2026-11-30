@@ -63,8 +63,8 @@ export default function PageEditor({ page, editable }: { page: TreePage; detail:
     const offStatus = r.status.subscribe(() => {
       const status = r.status.get();
       setRoomView(page.id, { status });
-      // Back after a lost connection: the cover, lock or options may have changed meanwhile
-      // (their `meta` message went to the room while this tab was away).
+      // Back after a lost connection: the level may have changed meanwhile (the room tells a
+      // reconnecting client its last cover / lock / options itself, on connect).
       if (status === 'synced' && ++syncs > 1) void loadPage(page.id);
     });
     const offEnded = r.ended.subscribe(() => {
@@ -73,9 +73,12 @@ export default function PageEditor({ page, editable }: { page: TreePage; detail:
       void refreshTree();
     });
     const offCustom = r.onCustom((msg) => {
-      if (msg.type === 'readonly') setRoomView(page.id, { readonly: true });
-      else if (msg.type === 'writable') setRoomView(page.id, { readonly: false });
-      else if (msg.type === 'too_large') setRoomView(page.id, { tooLarge: true });
+      // The write right changed (level raised or lowered, page trashed or restored): the page is
+      // read again, so the body, the "⋯" options and the lock buttons follow the new level.
+      if (msg.type === 'readonly' || msg.type === 'writable') {
+        setRoomView(page.id, { readonly: msg.type === 'readonly' });
+        void loadPage(page.id);
+      } else if (msg.type === 'too_large') setRoomView(page.id, { tooLarge: true });
       else {
         const { type: _type, ...meta } = msg;
         applyMeta(page.id, meta);

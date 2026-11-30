@@ -127,6 +127,20 @@ export type Room = {
   destroy(): void;
 };
 
+/** The provider fields `reconnectNow` reads and sets (y-partyserver's WebsocketProvider). */
+export type Reconnectable = { ws: unknown; shouldConnect: boolean; wsconnected: boolean; wsUnsuccessfulReconnects: number; connect(): unknown };
+
+/**
+ * The network is back: the backoff starts over (it grows to 30 s while offline) and a provider
+ * waiting for its next attempt connects now. One that is connected, mid-attempt (its attempt
+ * reports soon) or stopped for good (4403, destroyed) is left alone.
+ */
+export function reconnectNow(provider: Reconnectable): void {
+  if (!provider.shouldConnect || provider.wsconnected || provider.ws !== null) return;
+  provider.wsUnsuccessfulReconnects = 0;
+  void provider.connect();
+}
+
 /**
  * The room's WebSocket. When the network goes away, the browser can hold a dead socket "open"
  * and fire its close event only once the network is back (or later): `drop()` reports it
@@ -213,6 +227,8 @@ export function openRoom(pageId: string): Room {
     (provider.ws as RoomSocket | null)?.drop();
   };
   window.addEventListener('offline', onOffline);
+  const onOnline = () => reconnectNow(provider as unknown as Reconnectable);
+  window.addEventListener('online', onOnline);
   return {
     doc,
     provider,
@@ -225,6 +241,7 @@ export function openRoom(pageId: string): Room {
     },
     destroy() {
       window.removeEventListener('offline', onOffline);
+      window.removeEventListener('online', onOnline);
       window.removeEventListener('pagehide', provider._unloadHandler);
       provider.off('custom-message', onMessage);
       stop();

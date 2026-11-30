@@ -5,6 +5,7 @@ import { levelOn } from '../src/acl/acl';
 import worker from '../src/index';
 import { aclOf, bootstrapOwner, createTeamspace, FORBIDDEN, grantsOf, insertPage, newUser, NOT_FOUND, send, type Who } from './helpers';
 import { connectRoom, until } from './room-client';
+import { room } from '../src/rooms/page-room';
 
 let owner: Who; // workspace owner
 let alice: Who;
@@ -659,6 +660,42 @@ describe('page options (Plan 3 Task 5)', () => {
     expect(await patch(carol, page.id, { font: 'serif' })).toMatchObject({ status: 403, body: FORBIDDEN });
     expect(await patch(bob, page.id, { full_width: true })).toMatchObject({ status: 403, body: FORBIDDEN });
     expect((await api(carol, 'GET', `/api/pages/${page.id}`)).body.page).toMatchObject({ level: 'view', font: 'default' });
+  });
+
+  it('a client that joins after a change gets the latest meta on connect (no reread of the page needed)', async () => {
+    const page = await create(alice, inTs(), { title: 'Geç katılan' });
+    // No meta change yet: a joining client gets none.
+    const first = await connectRoom(page.id, { cookie: bob.cookie });
+    await first.synced;
+    await first.roundTrip();
+    expect(first.custom.filter((m) => m.type === 'meta')).toEqual([]);
+    first.close();
+    expect((await patch(alice, page.id, { full_width: true, cover: 'gradient:4' })).status).toBe(200);
+    // The waitUntil broadcast has landed once a listener got it.
+    const witness = await connectRoom(page.id, { cookie: alice.cookie });
+    await witness.synced;
+    await until(async () => {
+      const late = await connectRoom(page.id, { cookie: bob.cookie });
+      await late.synced;
+      await late.roundTrip();
+      const got = late.custom.filter((m) => m.type === 'meta');
+      late.close();
+      return got.length === 1 && (got[0] as { full_width?: boolean }).full_width === true;
+    }, 5000, 'the stored meta on connect');
+    witness.close();
+  });
+
+  it('an older meta (a reordered waitUntil) never replaces a newer one', async () => {
+    const page = await create(alice, inTs(), { title: 'Sıra' });
+    const stub = await room(env as never, page.id);
+    const meta = (font: string) => ({ cover: null, locked: false, font, small_text: false, full_width: false });
+    await stub.pageMeta({ ...meta('serif'), at: 200 });
+    await stub.pageMeta({ ...meta('mono'), at: 100 });
+    const late = await connectRoom(page.id, { cookie: bob.cookie });
+    await late.synced;
+    await late.roundTrip();
+    expect(late.custom.filter((m) => m.type === 'meta')).toEqual([{ type: 'meta', ...meta('serif') }]);
+    late.close();
   });
 
   it('a lock or option change reaches the open room as one meta message', async () => {

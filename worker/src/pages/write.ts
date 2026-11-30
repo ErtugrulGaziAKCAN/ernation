@@ -224,8 +224,8 @@ export async function createPages(
   return ids.map((_, i) => (results[fields.length * 2 + 1 + i]?.results[0] as { j: string } | undefined)?.j ?? 'null');
 }
 
-/** The page fields an open editor shows besides its content; PATCH reports them to the page's room. */
-export type PageMetaOut = { cover: string | null; locked: boolean; font: string; small_text: boolean; full_width: boolean };
+/** The page fields an open editor shows besides its content, and the write's time; PATCH reports them to the page's room. */
+export type PageMetaOut = { cover: string | null; locked: boolean; font: string; small_text: boolean; full_width: boolean; at: number };
 
 const FONTS = new Set(['default', 'serif', 'mono']);
 
@@ -294,7 +294,7 @@ export async function patchPage(
   const text = pageBody(extra[logged ? 3 : 1]);
   if (onMeta && ['cover', 'locked', 'font', 'small_text', 'full_width'].some((k) => body[k] !== undefined)) {
     const out = (JSON.parse(text) as { page: PageMetaOut | null }).page;
-    if (out) onMeta({ cover: out.cover, locked: out.locked, font: out.font, small_text: out.small_text, full_width: out.full_width });
+    if (out) onMeta({ cover: out.cover, locked: out.locked, font: out.font, small_text: out.small_text, full_width: out.full_width, at: params[2] as number });
   }
   return text;
 }

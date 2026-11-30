@@ -16,11 +16,12 @@ const state = (over: Partial<PageState> = {}): PageState => ({
 });
 
 describe('bodyEditable', () => {
-  it('needs the content-write level on both the tree row and the detail', () => {
+  it('needs the content-write level of the page detail (reloaded when the room says the right changed)', () => {
     expect(bodyEditable(tree('edit_content'), state({ detail: detail({ level: 'edit_content' }) }))).toBe(true);
-    expect(bodyEditable(tree('comment'), state())).toBe(false);
     expect(bodyEditable(tree('edit'), state({ detail: detail({ level: 'view' }) }))).toBe(false);
     expect(bodyEditable(tree('edit'), state({ detail: null }))).toBe(false);
+    // Raised while the page is open: the tree row is stale until the next tree poll, the detail is fresh.
+    expect(bodyEditable(tree('view'), state({ detail: detail({ level: 'edit_content' }) }))).toBe(true);
   });
 
   it('is off on a trashed page, when the room says read-only, and after the room ended', () => {

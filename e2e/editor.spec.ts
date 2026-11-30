@@ -239,6 +239,35 @@ test('an agent token appends text through MCP update-page while the page is open
   await expect(bodyOf(member)).toContainText('Üyenin satırı');
 });
 
+test('a level raised or lowered while the page is open applies without a reload', async () => {
+  const closed = (await apiIn<{ teamspace: { id: string } }>(owner, 'POST', '/api/teamspaces', { name: 'Kapalı Seviye', access: 'closed' })).teamspace.id;
+  const id = (await apiIn<{ page: { id: string } }>(owner, 'POST', '/api/pages', { parent: { kind: 'teamspace', id: closed }, title: 'Seviyesi değişen' })).page.id;
+  await apiIn(owner, 'PUT', `/api/pages/${id}/share`, { principal: `u:${memberId}`, level: 'view' });
+  await open(owner, id);
+  await open(member, id);
+  await expect(member.getByTestId('read-only-chip')).toBeVisible();
+  expect(await editable(bodyOf(member))).toBe(false);
+  // Raised to "content edit": the room tells the open client once its 2 s recheck runs (on the
+  // owner's next edit), and the client reads the page again.
+  await apiIn(owner, 'PUT', `/api/pages/${id}/share`, { principal: `u:${memberId}`, level: 'edit_content' });
+  await owner.waitForTimeout(2_200);
+  await typeAtEnd(owner, 'Sahip yazdı.');
+  await expect.poll(() => editable(bodyOf(member)), { timeout: 10_000 }).toBe(true);
+  await expect(member.getByTestId('read-only-chip')).toHaveCount(0);
+  await typeAtEnd(member, ' Üye artık yazabiliyor.');
+  await expect(bodyOf(owner)).toContainText('Sahip yazdı. Üye artık yazabiliyor.', { timeout: 2_000 });
+  // "Content edit" is below `edit`: no page options in the "⋯" menu.
+  await moreButton(member).click();
+  await expect(member.getByRole('menu').getByRole('menuitemcheckbox', { name: 'Küçük metin' })).toHaveCount(0);
+  await member.keyboard.press('Escape');
+  // Lowered back to view: read-only again, live.
+  await apiIn(owner, 'PUT', `/api/pages/${id}/share`, { principal: `u:${memberId}`, level: 'view' });
+  await owner.waitForTimeout(2_200);
+  await typeAtEnd(owner, ' Son.');
+  await expect.poll(() => editable(bodyOf(member)), { timeout: 10_000 }).toBe(false);
+  await expect(member.getByTestId('read-only-chip')).toBeVisible();
+});
+
 test('access taken away while the page is open shows the no-access state, with no reconnect loop', async () => {
   // A page of a closed teamspace the member is not in, shared with them alone.
   const closed = (await apiIn<{ teamspace: { id: string } }>(owner, 'POST', '/api/teamspaces', { name: 'Kapalı Oda', access: 'closed' })).teamspace.id;
