@@ -216,6 +216,7 @@ export const en: Messages = {
     unique_id_prefix_taken: 'Another database already uses this prefix.',
     not_a_row: 'This page is not a database row.',
     relation_target_not_found: 'The related page wasn’t found.',
+    formula_cycle: 'The formula “{property}” refers back to itself (a cycle).',
   },
   signup: {
     title: 'Create an account',

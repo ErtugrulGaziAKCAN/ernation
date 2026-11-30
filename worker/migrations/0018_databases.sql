@@ -1,7 +1,9 @@
 -- Databases (Plan 4 Task 5). The Workspace DO keeps an in-memory cache of each database it
--- touched; `databases.version` and `pages.dbv` are its freshness signal: every row change moves
--- the version, and the row carries the version it was last changed at, so a warm cache reads the
--- version row plus the rows with `dbv` above what it holds.
+-- touched; `databases.version` and `pages.dbv` are its freshness signal: every change of a row's own
+-- columns moves the version, and the row carries the version it was last changed at, so a warm
+-- cache reads the version row plus the rows with `dbv` above what it holds. Computed-only writes
+-- (the DO's alone) move the version but not `dbv` (Plan 4 Task 6): never sync rows by `dbv` to
+-- learn computed changes.
 ALTER TABLE databases ADD COLUMN version INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE databases ADD COLUMN synced TEXT NOT NULL DEFAULT '{}'; -- {"self": v, "targets": {"<db>": v}}: what computed values reflect
 ALTER TABLE databases ADD COLUMN uid_prefix TEXT;

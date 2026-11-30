@@ -1,4 +1,4 @@
-import { createExecutionContext, env, runInDurableObject, waitOnExecutionContext } from 'cloudflare:test';
+import { createExecutionContext, env, runDurableObjectAlarm, runInDurableObject, waitOnExecutionContext } from 'cloudflare:test';
 import type { Level, Schema } from '@ernation/shared';
 import { beforeAll, describe, expect, it } from 'vitest';
 import { DbCacheStore, MAX_CACHE_BYTES } from '../src/databases/cache';
@@ -322,6 +322,60 @@ describe('relations', () => {
     expect((await write(ali, a1!.id, { [rel]: [b2!.id, b3!.id] })).values[rel]).toEqual([b3!.id]);
   });
 
+  it('limit 1 replaces a trashed or invisible current target (P4-R60 I2)', async () => {
+    const { a, b, rel, back } = await pair('Değişen', { limit: 1 });
+    const [a1] = await rows(ali, a, [{ title: 'A1' }]);
+    const [b1, b2, b3] = await rows(ali, b, [{ title: 'B1' }, { title: 'B2' }, { title: 'B3' }]);
+    await write(ali, a1!.id, { [rel]: [b1!.id] });
+    expect((await send('DELETE', `/api/pages/${b1!.id}`, ali)).status).toBe(200);
+    expect((await write(ali, a1!.id, { [rel]: [b2!.id] })).values[rel]).toEqual([b2!.id]);
+    expect((await stored(b1!.id)).props[back] ?? []).toEqual([]);
+    expect((await stored(b2!.id)).props[back]).toEqual([a1!.id]);
+    // B3 has its own permissions that leave bea out; bea writes the relation anyway.
+    await e.DB.batch([
+      e.DB.prepare(`UPDATE pages SET acl_id = 'c:' || id, perm_custom = 1 WHERE id = ?`).bind(b3!.id),
+      e.DB.prepare(`INSERT INTO acl_grants (acl_id, principal, level) VALUES (?, ?, 'full')`).bind(`c:${b3!.id}`, `u:${ali.id}`),
+    ]);
+    await write(ali, a1!.id, { [rel]: [b3!.id] });
+    const parentOfA = (await e.DB.prepare('SELECT acl_id FROM pages WHERE id = ?').bind(a).first<string>('acl_id'))!;
+    await e.DB.prepare(`INSERT INTO acl_grants (acl_id, principal, level) VALUES (?, ?, 'edit_content')`).bind(parentOfA, `u:${bea.id}`).run();
+    const parentOfB = (await e.DB.prepare('SELECT acl_id FROM pages WHERE id = ?').bind(b).first<string>('acl_id'))!;
+    await e.DB.prepare(`INSERT INTO acl_grants (acl_id, principal, level) VALUES (?, ?, 'view')`).bind(parentOfB, `u:${bea.id}`).run();
+    expect((await write(bea, a1!.id, { [rel]: [b2!.id] })).values[rel]).toEqual([b2!.id]);
+    expect((await stored(b3!.id)).props[back] ?? []).toEqual([]);
+    expect((await stored(b2!.id)).props[back]).toEqual([a1!.id]);
+  });
+
+  it('a limit-1 partner re-pointed while its old holder is in the trash stays two-sided after the restore (P4-R60 I3)', async () => {
+    const { a, b, rel, back } = await pair('Çöpte tutan');
+    await ops(ali, b, [{ op: 'update', id: back, config: { limit: 1 } }]);
+    const [a1, a2] = await rows(ali, a, [{ title: 'A1' }, { title: 'A2' }]);
+    const [b1] = await rows(ali, b, [{ title: 'B1' }]);
+    await write(ali, a1!.id, { [rel]: [b1!.id] });
+    expect((await send('DELETE', `/api/pages/${a1!.id}`, ali)).status).toBe(200);
+    await write(ali, a2!.id, { [rel]: [b1!.id] });
+    expect((await stored(b1!.id)).props[back]).toEqual([a2!.id]);
+    expect((await stored(a1!.id)).props[rel] ?? []).toEqual([]);
+    expect((await send('POST', `/api/pages/${a1!.id}/restore`, ali, {})).status).toBe(200);
+    expect((await stored(a1!.id)).props[rel] ?? []).toEqual([]);
+    expect((await stored(a2!.id)).props[rel]).toEqual([b1!.id]);
+    expect((await stored(b1!.id)).props[back]).toEqual([a2!.id]);
+  });
+
+  it('a partner whose list does not hold the row is not written (P4-R60 M1)', async () => {
+    const { a, b, rel, back } = await pair('Asimetrik');
+    const [a1] = await rows(ali, a, [{ title: 'A1' }]);
+    const [b1, b2] = await rows(ali, b, [{ title: 'B1' }, { title: 'B2' }]);
+    await write(ali, a1!.id, { [rel]: [b1!.id, b2!.id] });
+    // B2 lost A1 behind the DO's back (an asymmetric pair).
+    const props = (await stored(b2!.id)).props;
+    delete props[back];
+    await e.DB.prepare('UPDATE pages SET props = ? WHERE id = ?').bind(JSON.stringify(props), b2!.id).run();
+    const seq = await top();
+    await write(ali, a1!.id, { [rel]: [b1!.id] });
+    expect(await changesSince(seq)).toEqual([{ page_id: a1!.id, kind: 'row' }]);
+  });
+
   it('a self two-way relation mirrors in one property', async () => {
     const { id: db } = await newDb(ali, 'Kendine');
     const s = await ops(ali, db, [{ op: 'add', property: { name: 'Bağlı', type: 'relation', config: { target: db }, two_way: true } }]);
@@ -428,6 +482,58 @@ describe('computed values', () => {
     await until(async () => (await stored(a1!.id)).computed[pid(sa2, 'Sayı')]?.v === 1);
     expect((await send('POST', `/api/pages/${b2!.id}/restore`, ali, {})).status).toBe(200);
     await until(async () => (await stored(a1!.id)).computed[pid(sa2, 'Sayı')]?.v === 2);
+    // MCP's trash-page bypasses the DO the same way and catches it up too (P4-R60 M5).
+    const token = await mintToken(ali);
+    await initialize(token);
+    expect((await call(token, 'trash-page', { id: b1!.id })).isError).toBe(false);
+    await until(async () => (await stored(a1!.id)).computed[pid(sa2, 'Sayı')]?.v === 1);
+  });
+
+  it('a formula over a relation list follows a related row’s rename and trash: length(), format(), join() (P4-R60 I1)', async () => {
+    const { id: b } = await newDb(ali, 'Liste B');
+    const { id: a } = await newDb(ali, 'Liste A');
+    const sa = await ops(ali, a, [{ op: 'add', property: { name: 'Tasks', type: 'relation', config: { target: b } } }]);
+    const sf = await ops(ali, a, [
+      { op: 'add', property: { name: 'Sayı', type: 'formula', config: { expression: 'prop("Tasks").length()' } } },
+      { op: 'add', property: { name: 'Adlar', type: 'formula', config: { expression: 'format(prop("Tasks"))' } } },
+      { op: 'add', property: { name: 'Birleşik', type: 'formula', config: { expression: 'prop("Tasks").map(current.format()).join("|")' } } },
+    ]);
+    const [b1, b2] = await rows(ali, b, [{ title: 'Bir' }, { title: 'İki' }]);
+    const [a1] = await rows(ali, a, [{ title: 'a', values: { [pid(sa, 'Tasks')]: [b1!.id, b2!.id] } }]);
+    expect(a1!.values[pid(sf, 'Sayı')]).toEqual({ t: 'number', v: 2 });
+    expect(a1!.values[pid(sf, 'Adlar')].v).toContain('İki');
+    expect(a1!.values[pid(sf, 'Birleşik')]).toEqual({ t: 'text', v: 'Bir|İki' });
+    expect((await send('PATCH', `/api/pages/${b1!.id}`, ali, { title: 'Bir!' })).status).toBe(200);
+    expect((await send('DELETE', `/api/pages/${b2!.id}`, ali)).status).toBe(200);
+    await until(async () => {
+      const c = (await stored(a1!.id)).computed;
+      return c[pid(sf, 'Sayı')]?.v === 1 && c[pid(sf, 'Birleşik')]?.v === 'Bir!';
+    });
+    const c = (await stored(a1!.id)).computed;
+    expect(c[pid(sf, 'Adlar')].v).toContain('Bir!');
+    expect(c[pid(sf, 'Adlar')].v).not.toContain('İki');
+  });
+
+  it('a rollup over a relation follows the third database’s trash (P4-R60 M9)', async () => {
+    const { id: c } = await newDb(ali, 'Üçüncü');
+    const { id: b } = await newDb(ali, 'İkinci');
+    const sb = await ops(ali, b, [{ op: 'add', property: { name: 'Ötesi', type: 'relation', config: { target: c } } }]);
+    const { id: a } = await newDb(ali, 'Birinci');
+    const sa = await ops(ali, a, [{ op: 'add', property: { name: 'Bağ', type: 'relation', config: { target: b } } }]);
+    const sa2 = await ops(ali, a, [{ op: 'add', property: { name: 'Uzak', type: 'rollup', config: { relation: pid(sa, 'Bağ'), target: pid(sb, 'Ötesi'), function: 'count_values' } } }]);
+    const [c1, c2] = await rows(ali, c, [{ title: 'c1' }, { title: 'c2' }]);
+    const [b1] = await rows(ali, b, [{ title: 'b1', values: { [pid(sb, 'Ötesi')]: [c1!.id, c2!.id] } }]);
+    const [a1] = await rows(ali, a, [{ title: 'a1', values: { [pid(sa, 'Bağ')]: [b1!.id] } }]);
+    expect(a1!.values[pid(sa2, 'Uzak')]).toEqual({ t: 'number', v: 2 });
+    expect((await send('DELETE', `/api/pages/${c2!.id}`, ali)).status).toBe(200);
+    await until(async () => (await stored(a1!.id)).computed[pid(sa2, 'Uzak')]?.v === 1);
+  });
+
+  it('write-time formulas use the workspace time zone: 22:30 UTC is the next day in Istanbul (P4-R60 M4)', async () => {
+    const { id: db, schema } = await newDb(ali, 'Saat dilimi', [{ name: 'Tarih', type: 'date' }]);
+    const s = await ops(ali, db, [{ op: 'add', property: { name: 'Gün', type: 'formula', config: { expression: 'formatDate(prop("Tarih"), "YYYY-MM-DD HH:mm")' } } }]);
+    const [row] = await rows(ali, db, [{ title: 'r', values: { [pid(schema, 'Tarih')]: { start: '2026-11-29T22:30', end: null, tz: null } } }]);
+    expect(row!.values[pid(s, 'Gün')]).toEqual({ t: 'text', v: '2026-11-30 01:30' });
   });
 
   it('a formula over a retyped property stores a type error and the write succeeds', async () => {
@@ -441,7 +547,7 @@ describe('computed values', () => {
     expect(out.values[pid(s, 'Çift')]).toMatchObject({ t: 'error', code: 'type' });
   });
 
-  it('a formula cycle across two databases stores cycle errors without hanging', async () => {
+  it('a formula that reaches itself through another database is refused (formula_cycle); one already stored computes as cycle without hanging', async () => {
     const { id: a } = await newDb(ali, 'Döngü A');
     const { id: b } = await newDb(ali, 'Döngü B');
     const sa = await ops(ali, a, [
@@ -449,7 +555,14 @@ describe('computed values', () => {
       { op: 'add', property: { name: 'F', type: 'formula', config: { expression: '1' } } },
     ]);
     const sb = await ops(ali, b, [{ op: 'add', property: { name: 'G', type: 'formula', config: { expression: 'prop("Geri").first().prop("F") + 1' } } }]);
-    await ops(ali, a, [{ op: 'update', id: pid(sa, 'F'), config: { expression: 'prop("Bağ").first().prop("G") + 1' } }]);
+    const cyclic = 'prop("Bağ").first().prop("G") + 1';
+    const refused = await send('PATCH', `/api/databases/${a}/schema`, ali, { ops: [{ op: 'update', id: pid(sa, 'F'), config: { expression: cyclic } }] });
+    expect(await refusal(refused)).toEqual({ status: 400, code: 'formula_cycle', params: { property: 'F' } });
+    // A cycle the schema op could not see (written straight into D1 here) is computed as `cycle`.
+    const stored0 = JSON.parse((await e.DB.prepare('SELECT schema FROM databases WHERE page_id = ?').bind(a).first<string>('schema'))!) as Schema;
+    const f = stored0.properties.find((p) => p.id === pid(sa, 'F'))! as { config: { expression: string } };
+    f.config.expression = cyclic;
+    await e.DB.prepare('UPDATE databases SET schema = ? WHERE page_id = ?').bind(JSON.stringify(stored0), a).run();
     const [b1] = await rows(ali, b, [{ title: 'b' }]);
     const started = Date.now();
     const [a1] = await rows(ali, a, [{ title: 'a', values: { [pid(sa, 'Bağ')]: [b1!.id] } }]);
@@ -495,6 +608,11 @@ describe('row trash and restore levels (P4-R14)', () => {
     expect((await send('DELETE', `/api/pages/${r1!.id}`, bea)).status).toBe(200);
     expect((await send('POST', `/api/pages/${r1!.id}/restore`, bea, {})).status).toBe(200);
     expect(await refusal(await send('DELETE', `/api/pages/${db}`, bea))).toEqual({ status: 403, code: 'forbidden' });
+    // A locked row: edit_content cannot trash it; full can (P4-R60 M6).
+    await e.DB.prepare('UPDATE pages SET locked = 1 WHERE id = ?').bind(r1!.id).run();
+    expect(await refusal(await send('DELETE', `/api/pages/${r1!.id}`, bea))).toEqual({ status: 409, code: 'page_locked' });
+    expect((await send('DELETE', `/api/pages/${r1!.id}`, ali)).status).toBe(200);
+    expect((await send('POST', `/api/pages/${r1!.id}/restore`, ali, {})).status).toBe(200);
     const page = await pageFor([[bea, 'edit_content']]);
     expect(await refusal(await send('DELETE', `/api/pages/${page}`, bea))).toEqual({ status: 403, code: 'forbidden' });
     // The change log names rows 'row' (no tree refetch).
@@ -567,6 +685,10 @@ describe('the DO cache’s memory budget', () => {
     await store.ensure([a]);
     await store.ensure([b]);
     expect(store.totalBytes()).toBeGreaterThan(1);
+    // Touched sets count in the estimate (P4-R60 M3).
+    const before = store.totalBytes();
+    store.setTouched(rb!.id, new Map([['p', new Set([ra!.id])]]));
+    expect(store.totalBytes()).toBeGreaterThan(before);
     store.trim(new Set([b]));
     expect(store.get(a)).toBeUndefined();
     expect(store.findRow(ra!.id)).toBeNull();
@@ -578,5 +700,31 @@ describe('the DO cache’s memory budget', () => {
     // The Workspace DO keeps its estimate within MAX_CACHE_BYTES.
     const total = await runInDurableObject(workspaceStub(), (inst: Workspace) => inst.cache.totalBytes());
     expect(total).toBeLessThanOrEqual(MAX_CACHE_BYTES);
+  });
+});
+
+describe('the recompute after a schema change', () => {
+  it('a failed recompute is kept pending and the DO’s alarm retries it (P4-R60 M2)', async () => {
+    const { id: db, schema } = await newDb(ali, 'Bekleyen', [{ name: 'N', type: 'number' }]);
+    const [row] = await rows(ali, db, [{ title: 'r', values: { [pid(schema, 'N')]: 4 } }]);
+    const out = await runInDurableObject(workspaceStub(), async (inst: Workspace) => {
+      const computer = inst.computer as unknown as { recompute: (...a: unknown[]) => unknown };
+      const real = computer.recompute;
+      computer.recompute = () => {
+        throw new Error('recompute down');
+      };
+      try {
+        return await inst.updateSchema({ id: ali.id, role: ali.role }, db, [{ op: 'add', property: { name: 'Kat', type: 'formula', config: { expression: 'prop("N") * 3' } } }]);
+      } finally {
+        computer.recompute = real;
+      }
+    });
+    expect(out.ok).toBe(true);
+    const kat = (out as { value: { schema: Schema } }).value.schema.properties.find((p) => p.name === 'Kat')!.id;
+    expect((await stored(row!.id)).computed[kat]).toBeUndefined();
+    expect(await runInDurableObject(workspaceStub(), (inst: Workspace) => (inst as unknown as { ctx: DurableObjectState }).ctx.storage.get('pending_recompute'))).toEqual([db]);
+    expect(await runDurableObjectAlarm(workspaceStub())).toBe(true);
+    expect((await stored(row!.id)).computed[kat]).toEqual({ t: 'number', v: 12 });
+    expect(await runInDurableObject(workspaceStub(), (inst: Workspace) => (inst as unknown as { ctx: DurableObjectState }).ctx.storage.get('pending_recompute'))).toBeUndefined();
   });
 });

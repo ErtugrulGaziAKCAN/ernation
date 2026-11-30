@@ -266,22 +266,41 @@ class Checker {
     let origin: Origin = NO_ORIGIN;
     if (!recv) {
       if (!this.props.includes(prop.id)) this.props.push(prop.id);
-      if (target !== null) origin = new Map([[pathKey([{ relation: prop.id, db: target }]), [{ relation: prop.id, db: target }]]]);
+      if (target !== null) {
+        const path = [{ relation: prop.id, db: target }];
+        origin = new Map([[pathKey(path), path]]);
+        this.readsPages(path);
+      }
     } else {
       const extended = new Map<string, Hop[]>();
       for (const [key, path] of recv.origin) {
         if (path[path.length - 1]!.db !== db) continue;
-        let entry = this.via.get(key);
-        if (!entry) this.via.set(key, (entry = { path, props: [] }));
-        if (!entry.props.includes(prop.id)) entry.props.push(prop.id);
+        this.viaEntry(key, path, prop.id);
         if (target !== null) {
           const longer = [...path, { relation: prop.id, db: target }];
           extended.set(pathKey(longer), longer);
+          this.readsPages(longer);
         }
       }
       if (extended.size) origin = extended;
     }
     return { t, origin, node: { k: 'prop', recv: recv?.node ?? null, id: prop.id } };
+  }
+
+  /** Records that the formula reads property `prop` of the pages at the end of `path`. */
+  private viaEntry(key: string, path: Hop[], prop: string): void {
+    let entry = this.via.get(key);
+    if (!entry) this.via.set(key, (entry = { path, props: [] }));
+    if (!entry.props.includes(prop)) entry.props.push(prop);
+  }
+
+  /**
+   * A page-valued value is used (a relation list, a show_original rollup, a formula returning
+   * pages): what it shows depends on the pages at the end of `path` existing and on their titles
+   * (`length()`, `format()`, `join()` read them at run time), so the path reads 'title' (P4-R60).
+   */
+  private readsPages(path: Hop[]): void {
+    this.viaEntry(pathKey(path), path, 'title');
   }
 
   /** `let(name, value, body)` and `lets(n1, v1, …, body)`; each value sees the names before it. */

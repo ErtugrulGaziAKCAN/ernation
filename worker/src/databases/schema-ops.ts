@@ -25,6 +25,7 @@ import {
 import { pageAccess, rankOf, rankOnPageSql, UUID } from '../acl/acl';
 import { insertChangesSql, SEQ_BASE } from '../changes';
 import { parentItemOf, type DbCacheStore } from './cache';
+import { formulaCycles } from './compute';
 import { ok, refuse, type DbResult } from './result';
 import type { Caller } from './stub';
 
@@ -70,8 +71,8 @@ export type SchemaOp =
   | { op: 'sub_items'; on: boolean; parent_name?: string; children_name?: string };
 
 export const MAX_SCHEMA_OPS = 20;
-/** The JSON of one bulk `props` statement (a D1 value holds at most 2 MB). */
-const CHUNK_JSON = 1_500_000;
+/** The JSON of one bulk row statement (a D1 value holds at most 2 MB); schema ops and row writes share it. */
+export const CHUNK_JSON = 1_500_000;
 const EDIT = rankOf('edit');
 const DEFAULT_PARENT_NAME = 'Üst öğe';
 const DEFAULT_CHILDREN_NAME = 'Alt öğeler';
@@ -338,6 +339,17 @@ export async function updateSchema(
   const prefix = uid?.type === 'unique_id' ? uid.config.prefix : null;
   if (prefix !== null && prefix !== (self.uid_prefix ?? null) && takenPrefixes.has(prefix)) return refuse(409, 'unique_id_prefix_taken');
 
+  // A formula or rollup the ops wrote must not reach itself through what it reads, as in Notion
+  // (P4-R60 M8). The schemas are the batch's own over the ones the DO holds (a cycle through a
+  // database neither has read is caught when it is computed, as a `cycle` value).
+  const wroteComputed = [...opTouched].map((id) => find(A.schema, id)).filter((p) => p?.type === 'formula' || p?.type === 'rollup');
+  if (wroteComputed.length > 0) {
+    const schemas = new Map<string, Schema>([...cache.all()].map((d) => [d.id, d.schema]));
+    for (const w of work.values()) schemas.set(w.id, w.schema);
+    const cyclic = formulaCycles(schemas).find((c) => c.db === A.id && opTouched.has(c.prop));
+    if (cyclic) return refuse(400, 'formula_cycle', { property: find(A.schema, cyclic.prop)!.name });
+  }
+
   // Views: conditions, sorts and groups on a deleted or retyped property, or on a formula (its
   // result type may have moved), are kept only while they still validate.
   const schemas = new Map([...work.values()].map((w) => [w.id, w.schema]));
@@ -455,7 +467,8 @@ export async function updateSchema(
   return ok({ schema: A.schema, views: A.views, version: versions.get(dbId) ?? A.version + 1 });
 }
 
-function* chunks(writes: [string, unknown][]): Generator<string> {
+/** JSON objects of `writes` (id → value), each at most CHUNK_JSON characters: one bulk statement's parameter. */
+export function* chunks(writes: [string, unknown][]): Generator<string> {
   let part: Record<string, unknown> = {};
   let size = 2;
   let n = 0;

@@ -112,13 +112,15 @@ function coverOf(v: unknown): string | null {
  * excluded): `prev`, `next`, and a row only when `after` (?3) is a sibling the
  * caller (?4) can see.
  */
-function slotStmt(db: D1Database, parentId: string, after: After, self: string | null, uid: string): D1PreparedStatement {
+function slotStmt(db: D1Database, parentId: string, after: After, self: string | null, uid: string, notUnderDatabase = false): D1PreparedStatement {
   const sib = `FROM pages s WHERE s.parent_id = ?1 AND s.trashed_at IS NULL AND s.id IS NOT ?2`;
-  if (after === undefined) return db.prepare(`SELECT (SELECT MAX(s.position) ${sib}) AS prev, NULL AS next`).bind(parentId, self);
-  if (after === null) return db.prepare(`SELECT NULL AS prev, (SELECT MIN(s.position) ${sib}) AS next`).bind(parentId, self);
+  // `notUnderDatabase`: no row (and no read of the siblings) when ?1 is a database.
+  const skip = notUnderDatabase ? `NOT EXISTS (SELECT 1 FROM pages k WHERE k.id = ?1 AND k.kind = 'database')` : '1';
+  if (after === undefined) return db.prepare(`SELECT (SELECT MAX(s.position) ${sib}) AS prev, NULL AS next WHERE ${skip}`).bind(parentId, self);
+  if (after === null) return db.prepare(`SELECT NULL AS prev, (SELECT MIN(s.position) ${sib}) AS next WHERE ${skip}`).bind(parentId, self);
   return db.prepare(
     `SELECT a.position AS prev, (SELECT MIN(s.position) ${sib} AND s.position > a.position) AS next
-     FROM pages a WHERE a.id = ?3 AND a.parent_id = ?1 AND a.trashed_at IS NULL AND a.id IS NOT ?2 AND ${rankOnPageSql('a', '?4')} > 0`,
+     FROM pages a WHERE ${skip} AND a.id = ?3 AND a.parent_id = ?1 AND a.trashed_at IS NULL AND a.id IS NOT ?2 AND ${rankOnPageSql('a', '?4')} > 0`,
   ).bind(parentId, self, after, uid);
 }
 
@@ -236,7 +238,8 @@ export async function createPages(
     return { title, icon };
   });
   const after = parseAfter(afterRef);
-  const slot = slotStmt(db, parent.id, after, null, me.id);
+  // Under a database the Workspace DO places the rows: the slot is not read there.
+  const slot = slotStmt(db, parent.id, after, null, me.id, parent.kind === 'page');
 
   let parentKind: 'teamspace' | 'private' | 'page' | 'database';
   let kind: 'page' | 'row' | 'database' = database ? 'database' : 'page';
@@ -246,6 +249,7 @@ export async function createPages(
   let guard: string; // over ?2 parent, ?5 space kind, ?6 space id, ?7 acl, ?12 caller
   let slotRes: D1Result | undefined;
   if (parent.kind === 'page') {
+    // The slot is read only for a page parent: a database's rows are placed by the Workspace DO.
     const { access, extra } = await pageAccess(db, me, parent.id, [slot]);
     const isDb = access?.page.kind === 'database';
     const { page } = requireLive(access, isDb ? 'edit_content' : 'edit');
@@ -416,11 +420,16 @@ const BELOW_NOT_FULL = `EXISTS (${SUBTREE} SELECT 1 FROM pages d WHERE d.id IN (
     AND ${rankOnPageSql('d', '?2')} < 5)`;
 
 /**
- * SQL true while user ?2 may trash or restore page ?1: `full`, or `edit_content` on a row
- * (spec §7, P4-R14).
+ * SQL true while user ?2 may trash or restore page ?1: `full`, or `edit_content` on an unlocked
+ * row (spec §7, P4-R14; a locked row needs `full`, P4-R60 M6).
  */
 const TRASH_RIGHT = (allowTrashed: boolean) => `(${hasFullSql('?1', '?2', { allowTrashed })}
-  OR EXISTS (SELECT 1 FROM pages tr WHERE tr.id = ?1 AND tr.kind = 'row' AND ${rankOnPageSql('tr', '?2')} >= ${rankOf('edit_content')}))`;
+  OR EXISTS (SELECT 1 FROM pages tr WHERE tr.id = ?1 AND tr.kind = 'row' AND tr.locked = 0 AND ${rankOnPageSql('tr', '?2')} >= ${rankOf('edit_content')}))`;
+
+/** A row below `full` cannot trash or restore it while it is locked (409 page_locked). */
+function checkRowLock(access: PageAccess): void {
+  if (access.page.kind === 'row' && access.page.locked && access.level !== 'full') fail(409, 'page_locked');
+}
 
 /** A change row's kind for page `p` trashed or restored: 'row' for rows (not in the sidebar). */
 const rowOr = (p: string, kind: string) => `CASE WHEN ${p}.kind = 'row' THEN 'row' ELSE '${kind}' END`;
@@ -445,7 +454,9 @@ export async function trashPage(db: D1Database, me: AuthUser, id: string, onRow?
     )}`).bind(id, me.id, now),
     bumpSeq(db),
   ]);
-  const { page } = requireLive(access, access?.page.kind === 'row' ? 'edit_content' : 'full');
+  const checked = requireLive(access, access?.page.kind === 'row' ? 'edit_content' : 'full');
+  checkRowLock(checked);
+  const { page } = checked;
   if (!wrote(extra[0])) fail(409, 'page_conflict');
   if (page.kind === 'row' && page.parent_id) onRow?.(page.parent_id);
   return { ok: true };
@@ -485,8 +496,10 @@ export async function restorePage(
     db.prepare(`UPDATE pages SET trashed_at = NULL WHERE id = ?1 AND ${guard}`).bind(id, me.id),
     bumpSeq(db),
   ]);
-  const { page } = checkLevel(access, access?.page.kind === 'row' ? 'edit_content' : 'full');
+  const checked = checkLevel(access, access?.page.kind === 'row' ? 'edit_content' : 'full');
+  const { page } = checked;
   if (page.trashed_at === null) return { ok: true };
+  checkRowLock(checked);
   if ((extra[0]?.results[0] as { parent_trashed: number } | undefined)?.parent_trashed) fail(409, 'parent_trashed');
   if (!wrote(extra[3])) fail(409, 'page_conflict');
   onRestored?.({ id: page.id, title: page.title, kind: page.kind, parent: { kind: page.parent_kind, id: page.parent_id } });

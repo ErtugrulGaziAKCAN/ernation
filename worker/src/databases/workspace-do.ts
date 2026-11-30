@@ -3,11 +3,16 @@ import type { Schema } from '@ernation/shared';
 import type { Writer } from '../changes';
 import type { Env } from '../env';
 import { DbCacheStore, type Ensured } from './cache';
-import { Computer } from './compute';
+import { Computer, workspaceZone } from './compute';
 import type { DbResult } from './result';
 import { createRows, reconcile, writeValues, type RowsCtx } from './rows';
 import { updateSchema, type View } from './schema-ops';
 import type { Caller } from './stub';
+
+const PENDING_KEY = 'pending_recompute';
+const PENDING_TRIES_KEY = 'pending_recompute_tries';
+const RETRY_FIRST_MS = 30_000;
+const RETRY_MAX_MS = 15 * 60_000;
 
 /**
  * The one Workspace Durable Object (spec §3, "tek"; `workspace(env)`): every database write goes
@@ -15,7 +20,8 @@ import type { Caller } from './stub';
  * one writer. It keeps an in-memory cache of the databases it touched (cache.ts) and computes
  * formulas and rollups at write time (compute.ts). A D1 `await` lets other calls in, so every
  * method runs inside `lock`: one promise chain, one call at a time. It keeps nothing in its own
- * storage (SQLite-backed only because the free plan has no other kind).
+ * storage (SQLite-backed only because the free plan has no other kind), except the databases whose
+ * recompute after a schema change failed, which its alarm retries.
  */
 export class Workspace extends DurableObject {
   /** The databases this instance has read; public for tests (`runInDurableObject`). */
@@ -27,7 +33,7 @@ export class Workspace extends DurableObject {
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env as never);
     this.cache = new DbCacheStore(() => this.d1);
-    this.computer = new Computer(this.cache);
+    this.computer = new Computer(this.cache, workspaceZone(env.WORKSPACE_TZ));
   }
 
   /** The D1 binding, read on each use (tests swap `env` for a counting one). */
@@ -65,10 +71,42 @@ export class Workspace extends DurableObject {
       const r = await updateSchema(this.d1, this.cache, by, dbId, ops, (w) => (written = w));
       if (!r.ok || written.length === 0) return r;
       const ids = written.map((w) => w.id);
-      await reconcile(this.rows, ids, by, { all: true });
+      try {
+        await reconcile(this.rows, ids, by, { all: true });
+      } catch (e) {
+        // The schema is written; its formulas and rollups are recomputed by the alarm (P4-R60 M2).
+        console.error(JSON.stringify({ event: 'DB_RECOMPUTE_PENDING', dbs: ids, error: String(e) }));
+        await this.markPending(ids);
+      }
       this.cache.trim(this.cache.component(ids));
       const v = this.cache.get(dbId)?.version;
       return v !== undefined && v > r.value.version ? { ok: true, value: { ...r.value, version: v } } : r;
+    });
+  }
+
+  /** Databases whose recompute after a schema change failed: kept in the DO's storage and retried by the alarm. */
+  private async markPending(ids: string[]): Promise<void> {
+    const pending = new Set((await this.ctx.storage.get<string[]>(PENDING_KEY)) ?? []);
+    for (const id of ids) pending.add(id);
+    await this.ctx.storage.put(PENDING_KEY, [...pending]);
+    await this.ctx.storage.put(PENDING_TRIES_KEY, 0);
+    await this.ctx.storage.setAlarm(Date.now() + RETRY_FIRST_MS);
+  }
+
+  /** Retries the pending recomputes (every row of those databases); on failure again later, the wait doubling up to 15 minutes. */
+  async alarm(): Promise<void> {
+    await this.lock(async () => {
+      const pending = (await this.ctx.storage.get<string[]>(PENDING_KEY)) ?? [];
+      if (pending.length === 0) return;
+      try {
+        await reconcile(this.rows, pending, { id: 'system' }, { all: true });
+        await this.ctx.storage.delete([PENDING_KEY, PENDING_TRIES_KEY]);
+      } catch (e) {
+        const tries = ((await this.ctx.storage.get<number>(PENDING_TRIES_KEY)) ?? 0) + 1;
+        console.error(JSON.stringify({ event: 'DB_RECOMPUTE_RETRY', dbs: pending, tries, error: String(e) }));
+        await this.ctx.storage.put(PENDING_TRIES_KEY, tries);
+        await this.ctx.storage.setAlarm(Date.now() + Math.min(RETRY_FIRST_MS * 2 ** tries, RETRY_MAX_MS));
+      }
     });
   }
 

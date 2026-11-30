@@ -270,10 +270,18 @@ describe('formula functions', () => {
     ]);
   });
 
+  it('length(), format() and join() of related pages read their titles and existence (P4-R60)', () => {
+    for (const src of ['prop("İlgili").length()', 'format(prop("İlgili"))', 'prop("İlgili").map(current.format()).join(", ")']) {
+      const c = compile(src);
+      if (!c.ok) throw new Error(`${src}: ${JSON.stringify(c.error)}`);
+      expect(c.formula.deps.via, src).toEqual([{ path: [{ relation: PROPS.ilgili.id, db: DB }], props: ['title'] }]);
+    }
+  });
+
   it('a related page found through a list function reports its dependency', () => {
     const c = compile('prop("İlgili").filter(current.prop("Puan") > 1).first().prop("Ad")');
     if (!c.ok) throw new Error(JSON.stringify(c.error));
-    expect(c.formula.deps.via).toEqual([{ path: [{ relation: PROPS.ilgili.id, db: DB }], props: [PROPS.puan.id, 'title'] }]);
+    expect(c.formula.deps.via).toEqual([{ path: [{ relation: PROPS.ilgili.id, db: DB }], props: ['title', PROPS.puan.id] }]);
   });
 
   it('style', () => {

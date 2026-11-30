@@ -27,8 +27,19 @@ import type { CachedRow, DbCache, DbCacheStore } from './cache';
 // loop. Compiled formulas are cached per (database, property, expression, schema revisions of
 // every database it can read). Each run gets its own step budget (`newEvalCtx`, P4-R51).
 
-/** The zone write-time formulas and rollups use; no workspace zone exists yet (volatile formulas are recomputed at read with the reader's zone, Task 7). */
-export const COMPUTE_TZ = 'UTC';
+/** The workspace's time zone when `WORKSPACE_TZ` is unset or not an IANA zone (P4-R60; a settings UI comes later). */
+export const DEFAULT_TZ = 'Europe/Istanbul';
+
+/** `tz` when it is an IANA zone Intl knows, else DEFAULT_TZ. */
+export function workspaceZone(tz: unknown): string {
+  if (typeof tz !== 'string' || tz.trim() === '') return DEFAULT_TZ;
+  try {
+    new Intl.DateTimeFormat('en-US', { timeZone: tz });
+    return tz;
+  } catch {
+    return DEFAULT_TZ;
+  }
+}
 /** Rounds of one recompute; past it the rest waits for the next write (logged as DB_RECOMPUTE_ROUNDS). */
 export const MAX_ROUNDS = 10;
 /** Compiled formulas kept; past it the cache starts over. */
@@ -64,6 +75,8 @@ type Plan = {
 };
 
 type CompiledEntry = { ok: true; formula: Compiled } | { ok: false; error: Computed };
+/** The plans of a set of databases: by `${db}\0${prop}`, and per database in schema order. */
+type PlanSet = { plans: Map<string, Plan>; byDb: Map<string, Plan[]> };
 
 const key = (db: string, prop: string) => `${db}\u0000${prop}`;
 const isComputedType = (p: PropertyDef) => p.type === 'formula' || p.type === 'rollup';
@@ -94,8 +107,33 @@ export class Computer {
   private compiled = new Map<string, CompiledEntry>();
   /** Account names for `name()` / `email()` (the DO refreshes them now and then). */
   users: ReadonlyMap<string, { name: string; email: string }> = new Map();
+  /** The plans of the cached databases, kept while no schema revision changes. */
+  private planCache: { key: string; set: PlanSet } | null = null;
 
-  constructor(private readonly store: DbCacheStore) {}
+  /** `tz`: the workspace's zone, which write-time formulas and rollups use (volatile ones are recomputed at read in the reader's zone, Task 7). */
+  constructor(
+    private readonly store: DbCacheStore,
+    readonly tz: string = DEFAULT_TZ,
+  ) {}
+
+  /** The plans of every cached database, with cycles and volatility decided (rebuilt when a schema revision changes). */
+  planSet(): PlanSet {
+    const dbs = [...this.store.all()];
+    const cacheKey = dbs.map((d) => `${d.id}:${d.schemaRev}`).sort().join(',');
+    if (this.planCache?.key === cacheKey) return this.planCache.set;
+    const schemas = new Map(dbs.map((d) => [d.id, d.schema]));
+    const envs = new Map<string, TypeEnv>();
+    const envOf = (db: string) => {
+      let env = envs.get(db);
+      if (!env) envs.set(db, (env = createTypeEnv(db, schemas)));
+      return env;
+    };
+    const revsOf = (db: string) =>
+      [db, ...this.store.forward(db)].sort().map((id) => `${id}:${this.store.get(id)?.schemaRev ?? 'x'}`).join(',');
+    const set = buildPlans(schemas, (db, p) => this.compile(db, p, () => envOf(db), revsOf(db)));
+    this.planCache = { key: cacheKey, set };
+    return set;
+  }
 
   /** Whether any cached database in `ids` has a formula or rollup. */
   hasComputed(ids: Iterable<string>): boolean {
@@ -105,7 +143,7 @@ export class Computer {
 
   /** Whether formula `prop` of database `db` reads a time-dependent function, itself or through what it reads (Task 7 recomputes these at read). */
   isVolatile(db: string, prop: string): boolean {
-    return new Run(this, this.store, new Map(), Date.now()).plans().get(key(db, prop))?.volatile ?? false;
+    return this.planSet().plans.get(key(db, prop))?.volatile ?? false;
   }
 
   /** The compiled formula of `prop` (cached per expression and the schema revisions it can see). */
@@ -178,20 +216,15 @@ export class Computer {
 class Run {
   readonly working = new Map<string, Record<string, Computed>>();
   readonly touched: Touched = new Map();
-  private plansCache: Map<string, Plan> | null = null;
-  private byDb = new Map<string, Plan[]>();
+  private set: PlanSet | null = null;
   private index = new Map<string, Map<string, string[]>>();
-  private envs = new Map<string, TypeEnv>();
-  private schemas: Map<string, Schema>;
 
   constructor(
     private readonly computer: Computer,
     private readonly store: DbCacheStore,
     private readonly overlay: Overlay,
     private readonly now: number,
-  ) {
-    this.schemas = new Map([...store.all()].map((d) => [d.id, d.schema]));
-  }
+  ) {}
 
   newRound(): void {
     this.index.clear();
@@ -216,70 +249,19 @@ class Run {
     for (const [id, o] of this.overlay) if (o.db === db && !d?.rows.has(id)) yield o.row;
   }
 
+  private get byDb(): Map<string, Plan[]> {
+    this.set ??= this.computer.planSet();
+    return this.set.byDb;
+  }
+
   hasPlans(db: string): boolean {
-    this.plans();
     return (this.byDb.get(db)?.length ?? 0) > 0;
-  }
-
-  /** The plans of every computed property of every cached database, with cycles and volatility decided. */
-  plans(): Map<string, Plan> {
-    if (this.plansCache) return this.plansCache;
-    const plans = new Map<string, Plan>();
-    for (const d of this.store.all()) {
-      const list: Plan[] = [];
-      const revs = this.revsOf(d);
-      for (const p of d.schema.properties) {
-        if (!isComputedType(p)) continue;
-        const plan: Plan = { prop: p, fixed: null, compiled: null, paths: [], reads: [], volatile: false };
-        if (p.type === 'formula') {
-          const c = this.computer.compile(d.id, p, () => this.envOf(d.id), revs);
-          if (!c.ok) plan.fixed = c.error;
-          else {
-            plan.compiled = c.formula;
-            const { deps } = c.formula;
-            plan.volatile = deps.volatile;
-            for (const id of deps.props) plan.reads.push(key(d.id, id));
-            for (const v of deps.via) {
-              plan.paths.push(v.path);
-              const end = v.path[v.path.length - 1]!.db;
-              for (const id of v.props) plan.reads.push(key(end, id));
-            }
-          }
-        } else if (p.type === 'rollup') {
-          const rel = d.schema.properties.find((x) => x.id === p.config.relation);
-          if (rel?.type === 'relation') {
-            plan.paths.push([{ relation: rel.id, db: rel.config.target }]);
-            plan.reads.push(key(rel.config.target, p.config.target));
-          } else plan.fixed = { t: 'error', code: 'type' };
-        }
-        plans.set(key(d.id, p.id), plan);
-        list.push(plan);
-      }
-      this.byDb.set(d.id, list);
-    }
-    markCycles(plans);
-    markVolatile(plans);
-    this.plansCache = plans;
-    return plans;
-  }
-
-  /** The schema revisions a formula of `d` can see: its own and those of every database it reads. */
-  private revsOf(d: DbCache): string {
-    const ids = [d.id, ...this.store.forward(d.id)].sort();
-    return ids.map((id) => `${id}:${this.store.get(id)?.schemaRev ?? 'x'}`).join(',');
-  }
-
-  private envOf(db: string): TypeEnv {
-    let env = this.envs.get(db);
-    if (!env) this.envs.set(db, (env = createTypeEnv(db, this.schemas)));
-    return env;
   }
 
   /** The rows of each database whose computed values read a row of `delta`, walking each dependency path backwards. */
   dependants(delta: Map<string, Set<string>>): Map<string, Set<string>> {
     const out = new Map<string, Set<string>>();
     if (delta.size === 0) return out;
-    this.plans();
     for (const [db, list] of this.byDb) {
       for (const plan of list) {
         if (plan.fixed) continue;
@@ -381,7 +363,7 @@ class Run {
         touched.add(id);
         values.push(this.rollupValue(target, at.row, touched));
       }
-      const v = rollup(prop.config.function, target, values, { tz: COMPUTE_TZ });
+      const v = rollup(prop.config.function, target, values, { tz: this.computer.tz });
       pagesIn(v, touched);
       return { v, touched };
     }
@@ -390,7 +372,7 @@ class Run {
     const ctx = newEvalCtx({
       row: self,
       now: this.now,
-      tz: COMPUTE_TZ,
+      tz: this.computer.tz,
       page: (id) => {
         const at = this.row(id);
         return at ? { id, db: at.db } : null;
@@ -486,6 +468,74 @@ class Run {
       case 'rollup': return this.computedOf(r)[prop.id] ?? EMPTY;
     }
   }
+}
+
+/**
+ * The plans of every computed property of `schemas`: compiled formulas, the paths along which
+ * other rows' changes reach them, what they read; cycles and volatility decided.
+ */
+function buildPlans(schemas: ReadonlyMap<string, Schema>, compile: (db: string, p: PropertyDef & { type: 'formula' }) => CompiledEntry): PlanSet {
+  const plans = new Map<string, Plan>();
+  const byDb = new Map<string, Plan[]>();
+  for (const [db, schema] of schemas) {
+    const list: Plan[] = [];
+    for (const p of schema.properties) {
+      if (!isComputedType(p)) continue;
+      const plan: Plan = { prop: p, fixed: null, compiled: null, paths: [], reads: [], volatile: false };
+      if (p.type === 'formula') {
+        const c = compile(db, p);
+        if (!c.ok) plan.fixed = c.error;
+        else {
+          plan.compiled = c.formula;
+          const { deps } = c.formula;
+          plan.volatile = deps.volatile;
+          for (const id of deps.props) plan.reads.push(key(db, id));
+          for (const v of deps.via) {
+            plan.paths.push(v.path);
+            const end = v.path[v.path.length - 1]!.db;
+            for (const id of v.props) plan.reads.push(key(end, id));
+          }
+        }
+      } else if (p.type === 'rollup') {
+        const rel = schema.properties.find((x) => x.id === p.config.relation);
+        if (rel?.type === 'relation') {
+          const hop = { relation: rel.id, db: rel.config.target };
+          plan.paths.push([hop]);
+          plan.reads.push(key(rel.config.target, p.config.target));
+          // A rollup over a relation shows the third database's pages: their existence reaches it too (P4-R60 M9).
+          const target = schemas.get(rel.config.target)?.properties.find((x) => x.id === p.config.target);
+          if (target?.type === 'relation') plan.paths.push([hop, { relation: target.id, db: target.config.target }]);
+        } else plan.fixed = { t: 'error', code: 'type' };
+      }
+      plans.set(key(db, p.id), plan);
+      list.push(plan);
+    }
+    byDb.set(db, list);
+  }
+  markCycles(plans);
+  markVolatile(plans);
+  return { plans, byDb };
+}
+
+/**
+ * The formulas and rollups of `schemas` that can reach themselves through what they read, as
+ * `{ db, prop }` (schema-time refusal, `formula_cycle`, P4-R60 M8).
+ */
+export function formulaCycles(schemas: ReadonlyMap<string, Schema>): { db: string; prop: string }[] {
+  const envs = new Map<string, TypeEnv>();
+  const { plans } = buildPlans(schemas, (db, p) => {
+    let env = envs.get(db);
+    if (!env) envs.set(db, (env = createTypeEnv(db, schemas)));
+    const r = compileFormula(p.config.expression, env);
+    return r.ok ? { ok: true, formula: r.formula } : { ok: false, error: { t: 'error', code: r.error.code } };
+  });
+  const out: { db: string; prop: string }[] = [];
+  for (const [k, plan] of plans) {
+    if (plan.fixed !== CYCLE) continue;
+    const [db, prop] = k.split('\u0000') as [string, string];
+    out.push({ db, prop });
+  }
+  return out;
 }
 
 /** Marks every property that can reach itself through what it reads (Tarjan's strongly connected components). */

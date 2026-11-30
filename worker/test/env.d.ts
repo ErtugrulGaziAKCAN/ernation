@@ -16,6 +16,7 @@ declare global {
       ROOM_SNAPSHOT_IDLE_MS?: string;
       ROOM_SNAPSHOT_MAX_MS?: string;
       ROOM_RECHECK_MS?: string;
+      WORKSPACE_TZ?: string;
     }
   }
 }

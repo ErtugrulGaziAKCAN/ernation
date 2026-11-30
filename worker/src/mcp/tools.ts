@@ -9,6 +9,7 @@ import type { AuthUser } from '../auth/session';
 import { appendSubpages, contentWindowStmt, ContentConflict, relinkRestored, relinkSubpage, writeContentWithPage, writeRoomContent } from '../content/content';
 import { codePoints, cutPart, FETCH_LOOKAHEAD, FETCH_PART_CHARS, firstCutAfter } from '../content/paging';
 import type { Env } from '../env';
+import { workspace } from '../databases/stub';
 import { createPages, MAX_CREATE, movePage, patchPage, restorePage, trashPage, type PageMetaOut } from '../pages/write';
 import { sendPageMeta } from '../rooms/page-room';
 import { usersJson } from '../users/routes';
@@ -382,7 +383,7 @@ const updateTool: ToolDef<z.ZodObject<{
     if (icon !== undefined) body.icon = icon;
     if (locked !== undefined) body.locked = locked;
     if (content === undefined) {
-      const { page } = JSON.parse(await patchPage(ctx.db, ctx.me, id, body, notifyRoom(ctx, id))) as { page: PageJson };
+      const { page } = JSON.parse(await patchPage(ctx.db, ctx.me, id, body, notifyRoom(ctx, id), rowTouched(ctx))) as { page: PageJson };
       return { page: pageOut(ctx.origin, page) };
     }
     const fields = Object.keys(body).length > 0;
@@ -397,7 +398,7 @@ const updateTool: ToolDef<z.ZodObject<{
     };
     // Locking comes after the body is written, unlocking (and the other fields) before it.
     if (fields && locked !== true) {
-      const { page } = JSON.parse(await patchPage(ctx.db, ctx.me, id, body, notifyRoom(ctx, id))) as { page: PageJson };
+      const { page } = JSON.parse(await patchPage(ctx.db, ctx.me, id, body, notifyRoom(ctx, id), rowTouched(ctx))) as { page: PageJson };
       const done = { page: pageOut(ctx.origin, page) };
       const r = await write(done);
       return { ...done, edited_at: iso(r.edited_at) };
@@ -407,7 +408,7 @@ const updateTool: ToolDef<z.ZodObject<{
     let page = pageOut(ctx.origin, { id: r.page.id, title: r.page.title, icon: r.page.icon, kind: r.page.kind, level, locked: r.page.locked === 1 });
     if (fields) {
       try {
-        page = pageOut(ctx.origin, (JSON.parse(await patchPage(ctx.db, ctx.me, id, body, notifyRoom(ctx, id))) as { page: PageJson }).page);
+        page = pageOut(ctx.origin, (JSON.parse(await patchPage(ctx.db, ctx.me, id, body, notifyRoom(ctx, id), rowTouched(ctx))) as { page: PageJson }).page);
       } catch (e) {
         if (e instanceof HTTPException) throw new PartialError(e, { edited_at: iso(r.edited_at) });
         throw e;
@@ -419,6 +420,9 @@ const updateTool: ToolDef<z.ZodObject<{
 
 /** A lock change through MCP reaches the page's open editors like one from the web app. */
 const notifyRoom = (ctx: ToolCtx, id: string) => (meta: PageMetaOut) => ctx.waitUntil(sendPageMeta(ctx.env, id, meta));
+/** A row's title, trash or restore bypasses the Workspace DO: it catches up after the call, as for REST (P4-R60 M5). */
+const rowTouched = (ctx: ToolCtx) => (dbId: string) =>
+  ctx.waitUntil(workspace(ctx.env).touched(dbId, ctx.me.connection ? { id: ctx.me.id, connection: { id: ctx.me.connection.id } } : { id: ctx.me.id }));
 
 const moveTool: ToolDef<z.ZodObject<{ ids: z.ZodArray<typeof PAGE_ID>; parent: typeof PARENT; after: typeof AFTER }>> = {
   name: 'move-pages',
@@ -460,7 +464,7 @@ const trashTool: ToolDef<z.ZodObject<{ id: typeof PAGE_ID }>> = {
     'Move a page and everything under it to the trash (restorable for 30 days). Needs full access. Always confirm with the user before calling, naming the page. / Türkçe: Sayfayı alt sayfalarıyla çöp kutusuna taşır (30 gün geri alınabilir); önce kullanıcıya sorun.',
   inputSchema: z.object({ id: PAGE_ID }),
   annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false },
-  run: (ctx, { id }) => trashPage(ctx.db, ctx.me, pageId(id)),
+  run: (ctx, { id }) => trashPage(ctx.db, ctx.me, pageId(id), rowTouched(ctx)),
 };
 
 const restoreTool: ToolDef<z.ZodObject<{ id: typeof PAGE_ID }>> = {
@@ -470,7 +474,7 @@ const restoreTool: ToolDef<z.ZodObject<{ id: typeof PAGE_ID }>> = {
     'Bring a trashed page back where it was, with everything trashed with it and its permissions. Needs full access; its parent must not be in the trash. / Türkçe: Çöpteki sayfayı alt sayfaları ve izinleriyle eski yerine geri getirir.',
   inputSchema: z.object({ id: PAGE_ID }),
   annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true },
-  run: (ctx, { id }) => restorePage(ctx.db, ctx.me, pageId(id), (p) => ctx.waitUntil(relinkRestored(ctx.env, p, ctx.me.id))),
+  run: (ctx, { id }) => restorePage(ctx.db, ctx.me, pageId(id), (p) => ctx.waitUntil(relinkRestored(ctx.env, p, ctx.me.id)), rowTouched(ctx)),
 };
 
 const listTeamspacesTool: ToolDef<z.ZodObject<Record<string, never>>> = {

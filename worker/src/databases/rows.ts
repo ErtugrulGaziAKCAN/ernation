@@ -21,6 +21,7 @@ import { parentItemOf, type CachedRow, type DbCache, type DbCacheStore, type Ens
 import type { Computer, Overlay } from './compute';
 import { mirror } from './relations';
 import { ok, refuse, type DbResult } from './result';
+import { chunks } from './schema-ops';
 import type { Caller } from './stub';
 
 // Database rows (spec §4, Plan 4 Task 6), inside the Workspace DO's lock: create rows, write
@@ -55,8 +56,6 @@ export type RowOut = {
 
 /** Rows in one create call. */
 export const MAX_ROWS = 20;
-/** The JSON of one bulk row statement (a D1 value holds at most 2 MB). */
-const CHUNK_JSON = 1_500_000;
 const EDIT_CONTENT = rankOf('edit_content');
 /** Account names are read again after this long (formulas' name()/email()). */
 const USERS_TTL_MS = 5 * 60_000;
@@ -198,7 +197,8 @@ function reconcileSets(store: DbCacheStore, computer: Computer, ensured: Ensured
 // --- values ----------------------------------------------------------------------------------------
 
 /** What a write is about to store: rows (new or changed), schemas with new options, unique-id counters. */
-type Staged = { db: string; row: CachedRow; insert: boolean; values: boolean; title: boolean };
+/** `trashed`: a row in the trash whose relation list a mirror changed (written, never cached or computed). */
+type Staged = { db: string; row: CachedRow; insert: boolean; values: boolean; title: boolean; trashed?: boolean };
 type Txn = {
   by: Caller | Writer;
   now: number;
@@ -272,13 +272,17 @@ function applyValues(
         const ref = refs.pages.get(id);
         if (!ref || ref.r <= 0 || ref.trashed_at !== null || ref.kind !== 'row' || ref.parent_id !== target) stop(refuse(404, 'relation_target_not_found'));
       }
-      // Targets the writer cannot see (or in the trash) stay: they were never shown to them. Gone ones go.
-      const kept = before.filter((id) => {
-        const ref = refs.pages.get(id);
-        return !written.includes(id) && ref !== undefined && (ref.r <= 0 || ref.trashed_at !== null);
-      });
-      let after = [...written, ...kept];
-      if (prop!.config.limit === 1 && after.length > 1) after = [after[after.length - 1]!];
+      // Targets the writer cannot see (or in the trash) stay: they were never shown to them. Gone
+      // ones go. A `limit: 1` relation holds what was written: its one target replaces the old one,
+      // hidden or trashed (P4-R60 I2).
+      const kept =
+        prop!.config.limit === 1
+          ? []
+          : before.filter((id) => {
+              const ref = refs.pages.get(id);
+              return !written.includes(id) && ref !== undefined && (ref.r <= 0 || ref.trashed_at !== null);
+            });
+      const after = prop!.config.limit === 1 ? written.slice(-1) : [...written, ...kept];
       if (after.length > 0) values[prop!.id] = after;
       else delete values[prop!.id];
       relationsOut.push({ prop: prop!, before, after });
@@ -290,15 +294,60 @@ function applyValues(
   return { values, title };
 }
 
-/** Stages the partner-side writes of the relation changes of row `rowId`. */
-function stageMirrors(ctx: RowsCtx, txn: Txn, rowId: string, changes: { prop: PropertyDef; before: string[]; after: string[] }[]): void {
-  for (const c of changes) {
-    const writes = mirror(rowId, c.before, c.after, c.prop, (id) => {
-      const s = txn.staged.get(id);
-      const at = s ? { db: ctx.store.get(s.db)!, row: s.row } : ctx.store.findRow(id);
-      return at ? { db: at.db.id, schema: txn.schemas.get(at.db.id) ?? at.db.schema, values: at.row.values } : null;
-    });
-    for (const [id, values] of writes) {
+/**
+ * Stages the partner-side writes of the relation changes of row `rowId`. A partner or old holder in
+ * the trash is not cached: it is read from D1 (one more read, only when one is involved) and its
+ * list is written too, so the pair is still two-sided after a restore (P4-R60 I3).
+ */
+async function stageMirrors(ctx: RowsCtx, txn: Txn, rowId: string, changes: { prop: PropertyDef; before: string[]; after: string[] }[]): Promise<void> {
+  const trashed = new Map<string, { db: string; row: CachedRow }>();
+  const run = (missing: Set<string>) => {
+    const out = new Map<string, Map<string, Record<string, unknown>>>();
+    for (const c of changes) {
+      out.set(
+        c.prop.id,
+        mirror(rowId, c.before, c.after, c.prop, (id) => {
+          const s = txn.staged.get(id);
+          const at = s ? { db: s.db, row: s.row } : ctx.store.findRow(id) ? { db: ctx.store.findRow(id)!.db.id, row: ctx.store.findRow(id)!.row } : trashed.get(id);
+          const schema = at ? txn.schemas.get(at.db) ?? ctx.store.get(at.db)?.schema : undefined;
+          if (!at || !schema) {
+            missing.add(id);
+            return null;
+          }
+          return { db: at.db, schema, values: at.row.values };
+        }),
+      );
+    }
+    return out;
+  };
+  let writes = new Map<string, Map<string, Record<string, unknown>>>();
+  for (let pass = 0; pass < 3; pass++) {
+    const missing = new Set<string>();
+    writes = run(missing);
+    for (const id of trashed.keys()) missing.delete(id);
+    if (missing.size === 0) break;
+    const res = await ctx.d1
+      .prepare(`SELECT id, parent_id, title, icon, position, created_at, created_by, edited_at, edited_by, unique_num, props, acl_id, props_edited_at
+                FROM pages WHERE id IN (SELECT value FROM json_each(?1)) AND kind = 'row' AND trashed_at IS NOT NULL`)
+      .bind(JSON.stringify([...missing]))
+      .all<{ id: string; parent_id: string; title: string; icon: string | null; position: string; created_at: number; created_by: string; edited_at: number; edited_by: string; unique_num: number | null; props: string | null; acl_id: string; props_edited_at: number | null }>();
+    if (res.results.length === 0) break;
+    for (const r of res.results) {
+      if (!ctx.store.get(r.parent_id)) continue;
+      let values: Record<string, unknown> = {};
+      try {
+        values = JSON.parse(r.props ?? '{}') as Record<string, unknown>;
+      } catch {
+        values = {};
+      }
+      trashed.set(r.id, {
+        db: r.parent_id,
+        row: { ...r, values, computed: {}, parent_item: null, dbv: 0 },
+      });
+    }
+  }
+  for (const list of writes.values()) {
+    for (const [id, values] of list) {
       const s = txn.staged.get(id);
       if (s) {
         s.row = { ...s.row, values, parent_item: parentItemOf(txn.schemas.get(s.db) ?? ctx.store.get(s.db)!.schema, values) };
@@ -306,8 +355,12 @@ function stageMirrors(ctx: RowsCtx, txn: Txn, rowId: string, changes: { prop: Pr
         continue;
       }
       const at = ctx.store.findRow(id);
-      if (!at) continue;
-      txn.staged.set(id, { db: at.db.id, row: { ...at.row, values, parent_item: parentItemOf(at.db.schema, values) }, insert: false, values: true, title: false });
+      if (at) {
+        txn.staged.set(id, { db: at.db.id, row: { ...at.row, values, parent_item: parentItemOf(at.db.schema, values) }, insert: false, values: true, title: false });
+        continue;
+      }
+      const t = trashed.get(id);
+      if (t) txn.staged.set(id, { db: t.db, row: { ...t.row, values }, insert: false, values: true, title: false, trashed: true });
     }
   }
 }
@@ -399,7 +452,7 @@ export function createRows(ctx: RowsCtx, by: Caller, dbId: string, raw: unknown,
       };
       txn.staged.set(id, { db: dbId, row, insert: true, values: true, title: true });
       if (draft.changed) txn.schemas.set(dbId, draft.schema);
-      stageMirrors(ctx, txn, id, relations);
+      await stageMirrors(ctx, txn, id, relations);
       made.push(id);
     }
     if (draft.changed) txn.schemas.set(dbId, draft.schema);
@@ -490,7 +543,7 @@ export function writeValues(ctx: RowsCtx, by: Caller, rowId: string, raw: unknow
       row: { ...row, values: applied.values, title: applied.title, parent_item: parentItemOf(draft.schema, applied.values), edited_at: now, edited_by: by.id, props_edited_at: now },
     });
     if (draft.changed) txn.schemas.set(dbId, draft.schema);
-    stageMirrors(ctx, txn, rowId, relations);
+    await stageMirrors(ctx, txn, rowId, relations);
     const { changed, stale } = reconcileSets(ctx.store, ctx.computer, ensured, full);
     const out = await commit(ctx, txn, changed, stale, full);
     if (!out.ok) return out;
@@ -533,26 +586,6 @@ export async function reconcile(ctx: RowsCtx, dbIds: string[], by: Writer, opts:
 
 type CommitOut = { pages: string[] };
 
-/** JSON objects of `entries`, each at most CHUNK_JSON characters. */
-function* chunks(entries: [string, unknown][]): Generator<string> {
-  let part: Record<string, unknown> = {};
-  let size = 2;
-  let n = 0;
-  for (const [id, v] of entries) {
-    const len = JSON.stringify(v).length + id.length + 4;
-    if (n > 0 && size + len > CHUNK_JSON) {
-      yield JSON.stringify(part);
-      part = {};
-      size = 2;
-      n = 0;
-    }
-    part[id] = v;
-    size += len;
-    n++;
-  }
-  if (n > 0) yield JSON.stringify(part);
-}
-
 /**
  * Recomputes what the write and the catch-up changed, then writes it all in one D1 batch:
  * - per database written (values, rows, new options or computed results): `version + 1`, its
@@ -568,7 +601,8 @@ function* chunks(entries: [string, unknown][]): Generator<string> {
  */
 async function commit(ctx: RowsCtx, txn: Txn, changed: Map<string, Set<string>>, stale: Map<string, Set<string>>, comp: Set<string>): Promise<DbResult<CommitOut>> {
   const { store, computer, d1 } = ctx;
-  const overlay: Overlay = new Map([...txn.staged].map(([id, s]) => [id, { db: s.db, row: s.row }]));
+  // Rows in the trash are written but are no row of any database: formulas never see them.
+  const overlay: Overlay = new Map([...txn.staged].filter(([, s]) => !s.trashed).map(([id, s]) => [id, { db: s.db, row: s.row }]));
   const all = new Map([...changed].map(([db, ids]) => [db, new Set(ids)]));
   for (const [id, s] of txn.staged) {
     let set = all.get(s.db);
@@ -680,7 +714,7 @@ async function commit(ctx: RowsCtx, txn: Txn, changed: Map<string, Set<string>>,
         ),
       );
     }
-    const updates: [string, unknown][] = list.filter((s) => !s.insert).map((s) => {
+    const update = (s: Staged): [string, unknown] => {
       const before = store.get(db)?.rows.get(s.row.id);
       const out: Record<string, unknown> = { p: s.row.values };
       if (s.title) {
@@ -689,21 +723,25 @@ async function commit(ctx: RowsCtx, txn: Txn, changed: Map<string, Set<string>>,
       }
       if (before && JSON.stringify(before.computed) !== JSON.stringify(s.row.computed)) out.c = s.row.computed;
       return [s.row.id, out];
-    });
-    for (const chunk of chunks(updates)) {
-      stmts.push(
-        stmt(
-          `UPDATE pages SET
-             props = json_extract(j.value, '$.p'),
-             title = CASE WHEN json_type(j.value, '$.t') IS NULL THEN title ELSE j.value ->> '$.t' END,
-             search_title = CASE WHEN json_type(j.value, '$.s') IS NULL THEN search_title ELSE j.value ->> '$.s' END,
-             computed = CASE WHEN json_type(j.value, '$.c') IS NULL THEN computed ELSE json_extract(j.value, '$.c') END,
-             edited_at = ?6, edited_by = ?2, props_edited_at = ?6,
-             dbv = (SELECT version FROM databases WHERE page_id = ?7)
-           FROM json_each(?5) j WHERE pages.id = j.key AND +pages.parent_id = ?7 AND +pages.kind = 'row' AND +pages.trashed_at IS NULL AND ${MARK}`,
-          chunk, txn.now, db,
-        ),
-      );
+    };
+    // Live rows, and rows in the trash whose relation list a mirror changed (P4-R60 I3).
+    for (const [rows, live] of [[list.filter((s) => !s.insert && !s.trashed), true], [list.filter((s) => s.trashed), false]] as const) {
+      for (const chunk of chunks(rows.map(update))) {
+        stmts.push(
+          stmt(
+            `UPDATE pages SET
+               props = json_extract(j.value, '$.p'),
+               title = CASE WHEN json_type(j.value, '$.t') IS NULL THEN title ELSE j.value ->> '$.t' END,
+               search_title = CASE WHEN json_type(j.value, '$.s') IS NULL THEN search_title ELSE j.value ->> '$.s' END,
+               computed = CASE WHEN json_type(j.value, '$.c') IS NULL THEN computed ELSE json_extract(j.value, '$.c') END,
+               edited_at = ?6, edited_by = ?2, props_edited_at = ?6,
+               dbv = (SELECT version FROM databases WHERE page_id = ?7)
+             FROM json_each(?5) j WHERE pages.id = j.key AND +pages.parent_id = ?7 AND +pages.kind = 'row'
+               AND ${live ? '+pages.trashed_at IS NULL' : '+pages.trashed_at IS NOT NULL'} AND ${MARK}`,
+            chunk, txn.now, db,
+          ),
+        );
+      }
     }
   }
   for (const [db, list] of computedOnly) {
@@ -757,7 +795,7 @@ async function commit(ctx: RowsCtx, txn: Txn, changed: Map<string, Set<string>>,
     const schema = txn.schemas.get(id);
     if (schema) store.schemaChanged(id, schema);
     if (txn.uid.has(id)) db.next_unique_id = txn.uid.get(id)!;
-    for (const s of byDb.get(id) ?? []) store.setRow(db, { ...s.row, dbv: after, parent_item: parentItemOf(db.schema, s.row.values) });
+    for (const s of byDb.get(id) ?? []) if (!s.trashed) store.setRow(db, { ...s.row, dbv: after, parent_item: parentItemOf(db.schema, s.row.values) });
     for (const [rid, c] of computedOnly.get(id) ?? []) {
       const row = db.rows.get(rid);
       if (row) store.setRow(db, { ...row, computed: c });
@@ -769,8 +807,5 @@ async function commit(ctx: RowsCtx, txn: Txn, changed: Map<string, Set<string>>,
 }
 
 function applyTouched(store: DbCacheStore, touched: Map<string, Map<string, Set<string>>>): void {
-  for (const [id, m] of touched) {
-    if (m.size === 0) store.touched.delete(id);
-    else if (store.findRow(id)) store.touched.set(id, m);
-  }
+  for (const [id, m] of touched) store.setTouched(id, m);
 }

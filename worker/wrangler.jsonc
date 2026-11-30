@@ -8,6 +8,9 @@
   // Daily at 03:17 UTC: pages in the trash for over 30 days are deleted for good (their
   // rooms are emptied a run later at the latest); expired sessions and day-old login backoff rows are dropped.
   "triggers": { "crons": ["17 3 * * *"] },
+  // The workspace's time zone: formulas and rollups computed at write time use it (P4-R60; an IANA
+  // zone, Europe/Istanbul when unset or invalid; a settings screen comes later).
+  "vars": { "WORKSPACE_TZ": "Europe/Istanbul" },
   "build": {
     "command": "cd \"$(git rev-parse --show-toplevel)\" && npm run build -w web"
   },

@@ -141,14 +141,20 @@ describe('formula evaluation', () => {
   it('deps list own properties, properties read through relations, and volatility', () => {
     expect(compiled('prop("İlgili").map(current.prop("Puan"))').deps).toEqual({
       props: [OWN_PROPS.ilgili.id],
-      via: [{ path: [hop(OWN_PROPS.ilgili.id, OTHER)], props: [OTHER_PROPS.puan.id] }],
+      via: [{ path: [hop(OWN_PROPS.ilgili.id, OTHER)], props: ['title', OTHER_PROPS.puan.id] }],
       volatile: false,
     });
     expect(compiled('prop("A") * 2').deps).toEqual({ props: [OWN_PROPS.a.id], via: [], volatile: false });
     expect(compiled('prop("A") + prop("A") + simdi()').deps).toEqual({ props: [OWN_PROPS.a.id], via: [], volatile: true });
     expect(compiled('let(r, prop("İlgili"), r.map(current.prop("Puan") + current.prop("Eski")))').deps.via).toEqual([
-      { path: [hop(OWN_PROPS.ilgili.id, OTHER)], props: [OTHER_PROPS.puan.id, OTHER_PROPS.eski.id] },
+      { path: [hop(OWN_PROPS.ilgili.id, OTHER)], props: ['title', OTHER_PROPS.puan.id, OTHER_PROPS.eski.id] },
     ]);
+  });
+
+  it('using a page-valued value reads the related pages’ titles and existence (P4-R60)', () => {
+    // A relation list, a show_original rollup of pages: renaming or trashing a related page changes what they show.
+    expect(compiled('prop("İlgili")').deps.via).toEqual([{ path: [hop(OWN_PROPS.ilgili.id, OTHER)], props: ['title'] }]);
+    expect(compiled('prop("Bağlı notlar")').deps.via).toEqual([{ path: [hop(OWN_PROPS.bagli.id, THIRD)], props: ['title'] }]);
   });
 
   it('deps follow a two-hop relation path, each hop named with its own database', () => {
@@ -156,8 +162,8 @@ describe('formula evaluation', () => {
     expect(compiled(src).deps).toEqual({
       props: [OWN_PROPS.ilgili.id],
       via: [
-        { path: [hop(OWN_PROPS.ilgili.id, OTHER)], props: [OTHER_PROPS.sonraki.id] },
-        { path: [hop(OWN_PROPS.ilgili.id, OTHER), hop(OTHER_PROPS.sonraki.id, THIRD)], props: [THIRD_PROPS.not.id] },
+        { path: [hop(OWN_PROPS.ilgili.id, OTHER)], props: ['title', OTHER_PROPS.sonraki.id] },
+        { path: [hop(OWN_PROPS.ilgili.id, OTHER), hop(OTHER_PROPS.sonraki.id, THIRD)], props: ['title', THIRD_PROPS.not.id] },
       ],
       volatile: false,
     });
@@ -175,12 +181,12 @@ describe('formula evaluation', () => {
   it('a show_original rollup and a formula that hold pages are hops too', () => {
     expect(compiled('prop("Bağlı notlar").map(current.prop("Not"))').deps).toEqual({
       props: [OWN_PROPS.bagli.id],
-      via: [{ path: [hop(OWN_PROPS.bagli.id, THIRD)], props: [THIRD_PROPS.not.id] }],
+      via: [{ path: [hop(OWN_PROPS.bagli.id, THIRD)], props: ['title', THIRD_PROPS.not.id] }],
       volatile: false,
     });
     expect(compiled('prop("İlgililer").map(current.prop("Puan"))').deps).toEqual({
       props: [OWN_PROPS.ilgililer.id],
-      via: [{ path: [hop(OWN_PROPS.ilgililer.id, OTHER)], props: [OTHER_PROPS.puan.id] }],
+      via: [{ path: [hop(OWN_PROPS.ilgililer.id, OTHER)], props: ['title', OTHER_PROPS.puan.id] }],
       volatile: false,
     });
   });

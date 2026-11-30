@@ -2,9 +2,13 @@ import type { Computed, QueryRow, Schema } from '@ernation/shared';
 import type { View } from './schema-ops';
 
 // The Workspace DO's in-memory copy of the databases it touched (spec §3). D1 stays the source of
-// truth: migration 0018 moves `databases.version` on every row change and stamps the row with it
-// (`pages.dbv`), so `ensure` reads one version row per database plus only the rows changed since
-// the version it holds (a warm database with no change reads its version row and nothing else).
+// truth: every change of a row's own columns (values, title, trash, …) moves `databases.version`
+// and stamps the row with it (`pages.dbv`; the DO in its write, migration 0018's triggers for
+// writes that bypass it), so `ensure` reads one version row per database plus only the rows
+// changed since the version it holds (a warm database with no change reads its version row and
+// nothing else). Computed-only writes move the version but not `dbv`: only the DO writes
+// `computed`, and it updates this cache in the same step; nothing may sync rows by `dbv` to learn
+// computed changes (a `computed` change row means: re-read that database).
 //
 // Memory (DO limit 128 MB, of which the regex cache takes up to 6.5 MB, P4-R52): every row's
 // size is estimated as it enters the cache (`rowBytes`, calibrated by worker/bench/db-cache-memory.mjs),
@@ -64,6 +68,14 @@ export function parentItemOf(schema: Schema, values: Record<string, unknown>): s
   if (!schema.sub_items) return null;
   const v = values[schema.sub_items.parent];
   return Array.isArray(v) && typeof v[0] === 'string' ? v[0] : null;
+}
+
+/** Estimated heap bytes of one row's `touched` sets (a Map, a Set per property, ~40 bytes an entry). */
+export function touchedBytes(m: Map<string, Set<string>> | undefined): number {
+  if (!m) return 0;
+  let n = 64;
+  for (const s of m.values()) n += 64 + 40 * s.size;
+  return n;
 }
 
 /** Estimated heap bytes of a cached row: strings count 2 bytes a character, plus a fixed overhead. */
@@ -148,16 +160,28 @@ export class DbCacheStore {
   dropRow(db: DbCache, id: string): void {
     const old = db.rows.get(id);
     if (!old) return;
-    db.bytes -= rowBytes(old);
+    db.bytes -= rowBytes(old) + touchedBytes(this.touched.get(id));
     db.rows.delete(id);
     this.rowDb.delete(id);
     this.touched.delete(id);
   }
 
-  /** Estimates a database's rows again (after rows changed in place). */
+  /** Keeps (or, with an empty map, drops) a cached row's touched sets; they count in its database's estimate. */
+  setTouched(rowId: string, m: Map<string, Set<string>>): void {
+    const db = this.findRow(rowId)?.db;
+    if (!db) return;
+    db.bytes -= touchedBytes(this.touched.get(rowId));
+    if (m.size === 0) this.touched.delete(rowId);
+    else {
+      this.touched.set(rowId, m);
+      db.bytes += touchedBytes(m);
+    }
+  }
+
+  /** Estimates a database's rows (and their touched sets) again, after rows changed in place. */
   remeasure(id: string): void {
     const db = this.dbs.get(id);
-    if (db) db.bytes = [...db.rows.values()].reduce((n, r) => n + rowBytes(r), 0);
+    if (db) db.bytes = [...db.rows.values()].reduce((n, r) => n + rowBytes(r) + touchedBytes(this.touched.get(r.id)), 0);
   }
 
   evict(id: string): void {

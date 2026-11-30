@@ -40,7 +40,9 @@ export function mirror(rowId: string, before: string[], after: string[], prop: P
     if (now.has(t) || t === rowId) continue;
     const at = read(t);
     if (!at) continue;
-    out.set(t, withList(at.values, partnerId, ids(at.values[partnerId]).filter((x) => x !== rowId)));
+    // Only a list that held the row changes (an asymmetric pair is left as it is, P4-R60 M1).
+    const list = ids(at.values[partnerId]);
+    if (list.includes(rowId)) out.set(t, withList(at.values, partnerId, list.filter((x) => x !== rowId)));
   }
   for (const t of after) {
     if (was.has(t) || t === rowId) continue;
@@ -54,9 +56,10 @@ export function mirror(rowId: string, before: string[], after: string[], prop: P
       for (const old of list) {
         if (old === rowId) continue;
         const o = read(old);
-        if (o) out.set(old, withList(o.values, prop.id, ids(o.values[prop.id]).filter((x) => x !== t)));
+        const held = o ? ids(o.values[prop.id]) : [];
+        if (o && held.includes(t)) out.set(old, withList(o.values, prop.id, held.filter((x) => x !== t)));
       }
-      out.set(t, withList(at.values, partnerId, [rowId]));
+      if (list.length !== 1 || list[0] !== rowId) out.set(t, withList(at.values, partnerId, [rowId]));
     } else if (!list.includes(rowId)) {
       out.set(t, withList(at.values, partnerId, [...list, rowId]));
     }
