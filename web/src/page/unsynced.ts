@@ -124,5 +124,5 @@ export async function startUnsyncedFlush(uid: string, open = () => import('../ed
   } catch {
     // No list of databases (an old browser): nothing to clean or send.
   }
-  if (flush.length) await (await open()).flushStoredRooms(flush);
+  if (flush.length) await (await open()).flushStoredRooms(uid, flush);
 }

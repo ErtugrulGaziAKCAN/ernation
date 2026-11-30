@@ -74,7 +74,8 @@ function close(pageId: string, entry: Live) {
 }
 
 /** Pages whose edits a closed window kept on this device: their rooms open in the background until delivered. */
-export async function flushStoredRooms(pageIds: string[]): Promise<void> {
+export async function flushStoredRooms(uid: string, pageIds: string[]): Promise<void> {
+  setRoomsOwner(uid);
   await Promise.all(
     pageIds.map(async (id) => {
       if (live.has(id)) return;
