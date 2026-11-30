@@ -273,16 +273,14 @@ function applyValues(
         if (!ref || ref.r <= 0 || ref.trashed_at !== null || ref.kind !== 'row' || ref.parent_id !== target) stop(refuse(404, 'relation_target_not_found'));
       }
       // Targets the writer cannot see (or in the trash) stay: they were never shown to them. Gone
-      // ones go. A `limit: 1` relation holds what was written: its one target replaces the old one,
-      // hidden or trashed (P4-R60 I2).
-      const kept =
-        prop!.config.limit === 1
-          ? []
-          : before.filter((id) => {
-              const ref = refs.pages.get(id);
-              return !written.includes(id) && ref !== undefined && (ref.r <= 0 || ref.trashed_at !== null);
-            });
-      const after = prop!.config.limit === 1 ? written.slice(-1) : [...written, ...kept];
+      // ones go. A `limit: 1` relation written with a target holds that one, replacing the old one
+      // even hidden or trashed (P4-R60 I2); written empty it keeps such a target, as a multi-value
+      // relation does (P4-R61 N3).
+      const kept = before.filter((id) => {
+        const ref = refs.pages.get(id);
+        return !written.includes(id) && ref !== undefined && (ref.r <= 0 || ref.trashed_at !== null);
+      });
+      const after = prop!.config.limit === 1 ? (written.length > 0 ? written.slice(-1) : kept.slice(-1)) : [...written, ...kept];
       if (after.length > 0) values[prop!.id] = after;
       else delete values[prop!.id];
       relationsOut.push({ prop: prop!, before, after });
@@ -301,26 +299,27 @@ function applyValues(
  */
 async function stageMirrors(ctx: RowsCtx, txn: Txn, rowId: string, changes: { prop: PropertyDef; before: string[]; after: string[] }[]): Promise<void> {
   const trashed = new Map<string, { db: string; row: CachedRow }>();
+  // Every change of the call sees the partner lists the changes before it produced: two relations
+  // reaching the same row (R1↔P1 and R2↔P2, or a pair within one database) both land (P4-R61 N1).
   const run = (missing: Set<string>) => {
-    const out = new Map<string, Map<string, Record<string, unknown>>>();
+    const acc = new Map<string, Record<string, unknown>>();
     for (const c of changes) {
-      out.set(
-        c.prop.id,
-        mirror(rowId, c.before, c.after, c.prop, (id) => {
-          const s = txn.staged.get(id);
-          const at = s ? { db: s.db, row: s.row } : ctx.store.findRow(id) ? { db: ctx.store.findRow(id)!.db.id, row: ctx.store.findRow(id)!.row } : trashed.get(id);
-          const schema = at ? txn.schemas.get(at.db) ?? ctx.store.get(at.db)?.schema : undefined;
-          if (!at || !schema) {
-            missing.add(id);
-            return null;
-          }
-          return { db: at.db, schema, values: at.row.values };
-        }),
-      );
+      const out = mirror(rowId, c.before, c.after, c.prop, (id) => {
+        const s = txn.staged.get(id);
+        const cached = s ? undefined : ctx.store.findRow(id);
+        const at = s ? { db: s.db, row: s.row } : cached ? { db: cached.db.id, row: cached.row } : trashed.get(id);
+        const schema = at ? txn.schemas.get(at.db) ?? ctx.store.get(at.db)?.schema : undefined;
+        if (!at || !schema) {
+          missing.add(id);
+          return null;
+        }
+        return { db: at.db, schema, values: acc.get(id) ?? at.row.values };
+      });
+      for (const [id, values] of out) acc.set(id, values);
     }
-    return out;
+    return acc;
   };
-  let writes = new Map<string, Map<string, Record<string, unknown>>>();
+  let writes = new Map<string, Record<string, unknown>>();
   for (let pass = 0; pass < 3; pass++) {
     const missing = new Set<string>();
     writes = run(missing);
@@ -346,22 +345,20 @@ async function stageMirrors(ctx: RowsCtx, txn: Txn, rowId: string, changes: { pr
       });
     }
   }
-  for (const list of writes.values()) {
-    for (const [id, values] of list) {
-      const s = txn.staged.get(id);
-      if (s) {
-        s.row = { ...s.row, values, parent_item: parentItemOf(txn.schemas.get(s.db) ?? ctx.store.get(s.db)!.schema, values) };
-        s.values = true;
-        continue;
-      }
-      const at = ctx.store.findRow(id);
-      if (at) {
-        txn.staged.set(id, { db: at.db.id, row: { ...at.row, values, parent_item: parentItemOf(at.db.schema, values) }, insert: false, values: true, title: false });
-        continue;
-      }
-      const t = trashed.get(id);
-      if (t) txn.staged.set(id, { db: t.db, row: { ...t.row, values }, insert: false, values: true, title: false, trashed: true });
+  for (const [id, values] of writes) {
+    const s = txn.staged.get(id);
+    if (s) {
+      s.row = { ...s.row, values, parent_item: parentItemOf(txn.schemas.get(s.db) ?? ctx.store.get(s.db)!.schema, values) };
+      s.values = true;
+      continue;
     }
+    const at = ctx.store.findRow(id);
+    if (at) {
+      txn.staged.set(id, { db: at.db.id, row: { ...at.row, values, parent_item: parentItemOf(at.db.schema, values) }, insert: false, values: true, title: false });
+      continue;
+    }
+    const t = trashed.get(id);
+    if (t) txn.staged.set(id, { db: t.db, row: { ...t.row, values }, insert: false, values: true, title: false, trashed: true });
   }
 }
 

@@ -362,6 +362,48 @@ describe('relations', () => {
     expect((await stored(b1!.id)).props[back]).toEqual([a2!.id]);
   });
 
+  it('two relations of one row to the same target row mirror both partner lists (P4-R61 N1)', async () => {
+    const { id: a } = await newDb(ali, 'İki bağ A');
+    const { id: b } = await newDb(ali, 'İki bağ B');
+    const sa = await ops(ali, a, [
+      { op: 'add', property: { name: 'R1', type: 'relation', config: { target: b }, two_way: true, partner_name: 'P1' } },
+      { op: 'add', property: { name: 'R2', type: 'relation', config: { target: b }, two_way: true, partner_name: 'P2' } },
+    ]);
+    const sb = JSON.parse((await e.DB.prepare('SELECT schema FROM databases WHERE page_id = ?').bind(b).first<string>('schema'))!) as Schema;
+    const [b1, b2] = await rows(ali, b, [{ title: 'B1' }, { title: 'B2' }]);
+    const [a1] = await rows(ali, a, [{ title: 'A1' }]);
+    await write(ali, a1!.id, { [pid(sa, 'R1')]: [b1!.id], [pid(sa, 'R2')]: [b1!.id] });
+    expect((await stored(b1!.id)).props).toEqual({ [pid(sb, 'P1')]: [a1!.id], [pid(sb, 'P2')]: [a1!.id] });
+    // A created row's values take the same path.
+    const [a2] = await rows(ali, a, [{ title: 'A2', values: { [pid(sa, 'R1')]: [b2!.id], [pid(sa, 'R2')]: [b2!.id] } }]);
+    expect((await stored(b2!.id)).props).toEqual({ [pid(sb, 'P1')]: [a2!.id], [pid(sb, 'P2')]: [a2!.id] });
+  });
+
+  it('a pair within one database written both ways at once keeps both partner lists (P4-R61 N1)', async () => {
+    const { id: db } = await newDb(ali, 'Engeller');
+    const s = await ops(ali, db, [{ op: 'sub_items', on: true, parent_name: 'Blocked by', children_name: 'Blocking' }]);
+    const [x, y] = await rows(ali, db, [{ title: 'X' }, { title: 'Y' }]);
+    await write(ali, x!.id, { [pid(s, 'Blocked by')]: [y!.id], [pid(s, 'Blocking')]: [y!.id] });
+    expect((await stored(y!.id)).props).toEqual({ [pid(s, 'Blocking')]: [x!.id], [pid(s, 'Blocked by')]: [x!.id] });
+    expect((await stored(x!.id)).props).toEqual({ [pid(s, 'Blocked by')]: [y!.id], [pid(s, 'Blocking')]: [y!.id] });
+  });
+
+  it('clearing a limit-1 relation keeps a trashed target the writer never saw; writing a target still replaces it (P4-R61 N3)', async () => {
+    const { a, b, rel, back } = await pair('Boşaltma', { limit: 1 });
+    const [a1] = await rows(ali, a, [{ title: 'A1' }]);
+    const [b1, b2] = await rows(ali, b, [{ title: 'B1' }, { title: 'B2' }]);
+    await write(ali, a1!.id, { [rel]: [b1!.id] });
+    expect((await send('DELETE', `/api/pages/${b1!.id}`, ali)).status).toBe(200);
+    await write(ali, a1!.id, { [rel]: [] });
+    expect((await stored(a1!.id)).props[rel]).toEqual([b1!.id]);
+    expect((await send('POST', `/api/pages/${b1!.id}/restore`, ali, {})).status).toBe(200);
+    expect((await stored(b1!.id)).props[back]).toEqual([a1!.id]);
+    // A target written replaces it (I2).
+    await write(ali, a1!.id, { [rel]: [b2!.id] });
+    expect((await stored(a1!.id)).props[rel]).toEqual([b2!.id]);
+    expect((await stored(b1!.id)).props[back] ?? []).toEqual([]);
+  });
+
   it('a partner whose list does not hold the row is not written (P4-R60 M1)', async () => {
     const { a, b, rel, back } = await pair('Asimetrik');
     const [a1] = await rows(ali, a, [{ title: 'A1' }]);
@@ -726,5 +768,38 @@ describe('the recompute after a schema change', () => {
     expect(await runDurableObjectAlarm(workspaceStub())).toBe(true);
     expect((await stored(row!.id)).computed[kat]).toEqual({ t: 'number', v: 12 });
     expect(await runInDurableObject(workspaceStub(), (inst: Workspace) => (inst as unknown as { ctx: DurableObjectState }).ctx.storage.get('pending_recompute'))).toBeUndefined();
+  });
+});
+
+describe('the recompute retries', () => {
+  it('stop after 8 failed alarms and stay pending until the next schema change (P4-R61 N4)', async () => {
+    const { id: db, schema } = await newDb(ali, 'Vazgeçen', [{ name: 'N', type: 'number' }]);
+    const [row] = await rows(ali, db, [{ title: 'r', values: { [pid(schema, 'N')]: 2 } }]);
+    type Patched = { recompute: (...a: unknown[]) => unknown; realRecompute?: (...a: unknown[]) => unknown };
+    const storage = (inst: Workspace) => (inst as unknown as { ctx: DurableObjectState }).ctx.storage;
+    const out = await runInDurableObject(workspaceStub(), async (inst: Workspace) => {
+      const c = inst.computer as unknown as Patched;
+      c.realRecompute = c.recompute;
+      c.recompute = () => {
+        throw new Error('recompute down');
+      };
+      return inst.updateSchema({ id: ali.id, role: ali.role }, db, [{ op: 'add', property: { name: 'Kat', type: 'formula', config: { expression: 'prop("N") * 5' } } }]);
+    });
+    expect(out.ok).toBe(true);
+    const kat = (out as { value: { schema: Schema } }).value.schema.properties.find((p) => p.name === 'Kat')!.id;
+    for (let i = 0; i < 8; i++) expect(await runDurableObjectAlarm(workspaceStub()), `alarm ${i + 1}`).toBe(true);
+    // Given up: no alarm left, still pending.
+    expect(await runDurableObjectAlarm(workspaceStub())).toBe(false);
+    expect(await runInDurableObject(workspaceStub(), (inst: Workspace) => storage(inst).get('pending_recompute'))).toEqual([db]);
+    expect(await runInDurableObject(workspaceStub(), (inst: Workspace) => storage(inst).get('pending_recompute_tries'))).toBe(8);
+    // The recompute works again; the next schema change re-arms the retry.
+    await runInDurableObject(workspaceStub(), (inst: Workspace) => {
+      const c = inst.computer as unknown as Patched;
+      c.recompute = c.realRecompute!;
+    });
+    await ops(ali, db, [{ op: 'add', property: { name: 'Not', type: 'rich_text' } }]);
+    expect(await runDurableObjectAlarm(workspaceStub())).toBe(true);
+    expect((await stored(row!.id)).computed[kat]).toEqual({ t: 'number', v: 10 });
+    expect(await runInDurableObject(workspaceStub(), (inst: Workspace) => storage(inst).get('pending_recompute'))).toBeUndefined();
   });
 });

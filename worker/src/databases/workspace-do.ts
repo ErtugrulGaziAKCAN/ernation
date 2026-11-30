@@ -13,6 +13,8 @@ const PENDING_KEY = 'pending_recompute';
 const PENDING_TRIES_KEY = 'pending_recompute_tries';
 const RETRY_FIRST_MS = 30_000;
 const RETRY_MAX_MS = 15 * 60_000;
+/** Failed alarm retries before the DO stops retrying; the recompute stays pending until the next schema change (P4-R61 N4). */
+export const RETRY_MAX_TRIES = 8;
 
 /**
  * The one Workspace Durable Object (spec §3, "tek"; `workspace(env)`): every database write goes
@@ -70,6 +72,7 @@ export class Workspace extends DurableObject {
       let written: { id: string; schema: Schema }[] = [];
       const r = await updateSchema(this.d1, this.cache, by, dbId, ops, (w) => (written = w));
       if (!r.ok || written.length === 0) return r;
+      await this.rearmPending();
       const ids = written.map((w) => w.id);
       try {
         await reconcile(this.rows, ids, by, { all: true });
@@ -93,7 +96,20 @@ export class Workspace extends DurableObject {
     await this.ctx.storage.setAlarm(Date.now() + RETRY_FIRST_MS);
   }
 
-  /** Retries the pending recomputes (every row of those databases); on failure again later, the wait doubling up to 15 minutes. */
+  /** A schema change retries recomputes the alarm gave up on (their tries start again). */
+  private async rearmPending(): Promise<void> {
+    const pending = (await this.ctx.storage.get<string[]>(PENDING_KEY)) ?? [];
+    const tries = (await this.ctx.storage.get<number>(PENDING_TRIES_KEY)) ?? 0;
+    if (pending.length === 0 || tries < RETRY_MAX_TRIES) return;
+    await this.ctx.storage.put(PENDING_TRIES_KEY, 0);
+    await this.ctx.storage.setAlarm(Date.now() + RETRY_FIRST_MS);
+  }
+
+  /**
+   * Retries the pending recomputes (every row of those databases); on failure again later, the wait
+   * doubling up to 15 minutes, at most RETRY_MAX_TRIES times. Then it logs once and stops; the
+   * recompute stays pending (the next schema change retries it, a fresh load reconciles the rows).
+   */
   async alarm(): Promise<void> {
     await this.lock(async () => {
       const pending = (await this.ctx.storage.get<string[]>(PENDING_KEY)) ?? [];
@@ -103,8 +119,12 @@ export class Workspace extends DurableObject {
         await this.ctx.storage.delete([PENDING_KEY, PENDING_TRIES_KEY]);
       } catch (e) {
         const tries = ((await this.ctx.storage.get<number>(PENDING_TRIES_KEY)) ?? 0) + 1;
-        console.error(JSON.stringify({ event: 'DB_RECOMPUTE_RETRY', dbs: pending, tries, error: String(e) }));
         await this.ctx.storage.put(PENDING_TRIES_KEY, tries);
+        if (tries >= RETRY_MAX_TRIES) {
+          console.error(JSON.stringify({ event: 'DB_RECOMPUTE_GAVE_UP', dbs: pending, tries, error: String(e) }));
+          return;
+        }
+        console.error(JSON.stringify({ event: 'DB_RECOMPUTE_RETRY', dbs: pending, tries, error: String(e) }));
         await this.ctx.storage.setAlarm(Date.now() + Math.min(RETRY_FIRST_MS * 2 ** tries, RETRY_MAX_MS));
       }
     });
