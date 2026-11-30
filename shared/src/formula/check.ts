@@ -58,7 +58,7 @@ export function assignable(actual: FType, expected: FType): boolean {
 }
 
 /** Both sides of a comparison have one type (or one is any/empty). */
-function sameKind(a: FType, b: FType): boolean {
+export function sameKind(a: FType, b: FType): boolean {
   if (loose(a) || loose(b)) return true;
   if (typeof a === 'string' || typeof b === 'string') return a === b;
   return 'page' in a ? 'page' in b : 'list' in b;

@@ -85,7 +85,8 @@ export function formatValue(v: Computed, ctx: EvalCtx): string {
 
 const pieces = (t: { v: string; s?: InlineContent[] }): InlineContent[] => t.s ?? (t.v ? [{ type: 'text', text: t.v, styles: {} }] : []);
 
-function concatText(a: Computed, b: Computed, ctx: EvalCtx): Computed {
+/** `a + b` with a text side: the other side formatted, styled pieces kept. */
+export function concatText(a: Computed, b: Computed, ctx: EvalCtx): Computed {
   const l = a.t === 'text' ? a : { v: formatValue(a, ctx) };
   const r = b.t === 'text' ? b : { v: formatValue(b, ctx) };
   const v = l.v + r.v;
@@ -143,7 +144,8 @@ function zeroLike(like: Computed): Computed | null {
   }
 }
 
-function compare(op: '==' | '!=' | '<' | '<=' | '>' | '>=', a: Computed, b: Computed): Computed {
+/** A comparison operator over two values, with empty taking the zero of the other side's type. */
+export function compare(op: '==' | '!=' | '<' | '<=' | '>' | '>=', a: Computed, b: Computed): Computed {
   let l = a;
   let r = b;
   if (l.t === 'empty' && r.t === 'empty') {
@@ -162,7 +164,8 @@ function compare(op: '==' | '!=' | '<' | '<=' | '>' | '>=', a: Computed, b: Comp
   return { t: 'boolean', v };
 }
 
-function arith(op: '+' | '-' | '*' | '/' | '%' | '^', a: number, b: number): Computed {
+/** An arithmetic operator; division by zero and non-finite results are empty. */
+export function arith(op: '+' | '-' | '*' | '/' | '%' | '^', a: number, b: number): Computed {
   if ((op === '/' || op === '%') && b === 0) return EMPTY;
   const v = op === '+' ? a + b : op === '-' ? a - b : op === '*' ? a * b : op === '/' ? a / b : op === '%' ? a % b : a ** b;
   return Number.isFinite(v) ? { t: 'number', v } : EMPTY;

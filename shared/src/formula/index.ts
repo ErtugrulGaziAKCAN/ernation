@@ -3,12 +3,16 @@
 import type { Computed } from '../database';
 import { check } from './check';
 import { evaluate, TooComplex } from './eval';
+import { registerFormulaFunctions } from './functions';
 import { parse } from './parser';
 import { defaultRegistry, type Compiled, type FormulaError, type Registry, type TypeEnv } from './types';
 
 export * from './types';
 export { createTypeEnv } from './check';
 export { renameInFormula } from './rename';
+export { registerFormulaFunctions };
+
+registerFormulaFunctions(defaultRegistry);
 
 const TOO_COMPLEX: Computed = { t: 'error', code: 'too_complex' };
 

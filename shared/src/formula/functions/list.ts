@@ -1,0 +1,208 @@
+// Lists: at, first, last, slice, concat, flat, sort, reverse, unique, includes, and the lambda
+// functions find, findIndex, filter, some, every (`map` is Task 2's). A lambda's error is the
+// call's value. sort orders numbers, text (by code point), dates and booleans; other values keep
+// their order after those, and empty values come last.
+import type { Computed, FType } from '../../database';
+import { unify } from '../check';
+import { pointMs, sameValue, TooComplex } from '../eval';
+import { FORMULA_MAX_LIST, type Registry } from '../types';
+import { define, EMPTY, isList, itemOf, items, num, truth } from './util';
+
+const list = (v: Computed[]): Computed => ({ t: 'list', v });
+
+/** A list of the item type of `t` (any list when `t` is not known to be one). */
+const sameList = (t: FType): FType => (isList(t) ? t : { list: itemOf(t) });
+
+/** Text order by Unicode code point (JavaScript's `<` compares UTF-16 code units). */
+export function byCodePoint(a: string, b: string): number {
+  const n = Math.min(a.length, b.length);
+  for (let i = 0; i < n; i++) {
+    if (a.charCodeAt(i) !== b.charCodeAt(i)) return a.codePointAt(i)! - b.codePointAt(i)!;
+  }
+  return a.length - b.length;
+}
+
+const RANK: Partial<Record<Computed['t'], number>> = { number: 0, text: 1, date: 2, boolean: 3, empty: 5 };
+
+/** The sort order of two values (see the file comment). */
+export function sortOrder(a: Computed, b: Computed): number {
+  const ra = RANK[a.t] ?? 4;
+  const rb = RANK[b.t] ?? 4;
+  if (ra !== rb) return ra - rb;
+  if (a.t === 'number' && b.t === 'number') return a.v - b.v;
+  if (a.t === 'text' && b.t === 'text') return byCodePoint(a.v, b.v);
+  if (a.t === 'date' && b.t === 'date') return pointMs(a.v.start, a.v.tz) - pointMs(b.v.start, b.v.tz);
+  if (a.t === 'boolean' && b.t === 'boolean') return Number(a.v) - Number(b.v);
+  return 0;
+}
+
+/** A key equal for values `sameValue` calls equal (text styles ignored), for unique(). */
+function valueKey(v: Computed): string {
+  switch (v.t) {
+    case 'list':
+      return `[${v.v.map(valueKey).join(',')}]`;
+    case 'date':
+      return `date:${JSON.stringify([v.v.start, v.v.end ?? null, v.v.tz ?? null])}`;
+    case 'groups':
+      return `groups:${JSON.stringify(v.v)}`;
+    case 'empty':
+      return 'empty';
+    case 'error':
+      return `error:${v.code}`;
+    default:
+      return `${v.t}:${JSON.stringify(v.v)}`;
+  }
+}
+
+/** Runs a predicate lambda: true, false, or the lambda's error. */
+function predicate(lambda: ((current: Computed, index: number) => Computed) | undefined, item: Computed, i: number): boolean | Computed {
+  const v = lambda!(item, i);
+  return v.t === 'error' ? v : truth(v);
+}
+
+export function registerList(r: Registry): void {
+  const L: FType = { list: 'any' };
+  define(r, 'at', {
+    params: [L, 'number'],
+    returns: ([t]) => itemOf(t!),
+    run: ([l, i]) => items(l!).at(Math.trunc(num(i!))) ?? EMPTY,
+  });
+  define(r, 'first', { params: [L], returns: ([t]) => itemOf(t!), run: ([l]) => items(l!)[0] ?? EMPTY });
+  define(r, 'last', { params: [L], returns: ([t]) => itemOf(t!), run: ([l]) => items(l!).at(-1) ?? EMPTY });
+  define(r, 'slice', {
+    params: [L, 'number'],
+    optional: ['number'],
+    returns: ([t]) => sameList(t!),
+    run: ([l, start, end]) => list(items(l!).slice(num(start!), end ? num(end) : undefined)),
+  });
+  define(r, 'concat', {
+    params: [L],
+    rest: L,
+    returns: (args) => ({ list: args.map(itemOf).reduce(unify) }),
+    run: (args) => {
+      const out: Computed[] = [];
+      for (const a of args) {
+        const v = items(a);
+        if (out.length + v.length > FORMULA_MAX_LIST) throw new TooComplex();
+        out.push(...v);
+      }
+      return list(out);
+    },
+  });
+  define(r, 'flat', {
+    params: [L],
+    returns: ([t]) => {
+      const item = itemOf(t!);
+      return { list: isList(item) ? item.list : item };
+    },
+    run: ([l]) => {
+      const out: Computed[] = [];
+      for (const item of items(l!)) {
+        const v = item.t === 'list' ? item.v : [item];
+        if (out.length + v.length > FORMULA_MAX_LIST) throw new TooComplex();
+        out.push(...v);
+      }
+      return list(out);
+    },
+  });
+  // sort(list) or sort(list, key): the key expression sees `current` and `index`.
+  define(r, 'sort', {
+    params: [L],
+    optional: ['any'],
+    lambda: 1,
+    returns: ([t]) => sameList(t!),
+    run: ([l], _ctx, lambda) => {
+      const v = items(l!);
+      const keyed: { item: Computed; key: Computed }[] = [];
+      for (let i = 0; i < v.length; i++) {
+        const key = lambda ? lambda(v[i]!, i) : v[i]!;
+        if (key.t === 'error') return key;
+        keyed.push({ item: v[i]!, key });
+      }
+      return list(keyed.sort((a, b) => sortOrder(a.key, b.key)).map((k) => k.item));
+    },
+  });
+  define(r, 'reverse', { params: [L], returns: ([t]) => sameList(t!), run: ([l]) => list([...items(l!)].reverse()) });
+  define(r, 'unique', {
+    params: [L],
+    returns: ([t]) => sameList(t!),
+    run: ([l]) => {
+      const seen = new Set<string>();
+      return list(
+        items(l!).filter((item) => {
+          const k = valueKey(item);
+          if (seen.has(k)) return false;
+          seen.add(k);
+          return true;
+        }),
+      );
+    },
+  });
+  define(r, 'includes', {
+    params: [L, 'any'],
+    returns: 'boolean',
+    run: ([l, x]) => ({ t: 'boolean', v: items(l!).some((item) => sameValue(item, x!)) }),
+  });
+
+  define(r, 'find', {
+    params: [L, 'boolean'],
+    lambda: 1,
+    returns: ([t]) => itemOf(t!),
+    run: ([l], _ctx, lambda) => {
+      const v = items(l!);
+      for (let i = 0; i < v.length; i++) {
+        const ok = predicate(lambda, v[i]!, i);
+        if (ok === true) return v[i]!;
+        if (ok !== false) return ok;
+      }
+      return EMPTY;
+    },
+  });
+  define(r, 'findIndex', {
+    params: [L, 'boolean'],
+    lambda: 1,
+    returns: 'number',
+    run: ([l], _ctx, lambda) => {
+      const v = items(l!);
+      for (let i = 0; i < v.length; i++) {
+        const ok = predicate(lambda, v[i]!, i);
+        if (ok === true) return { t: 'number', v: i };
+        if (ok !== false) return ok;
+      }
+      return { t: 'number', v: -1 };
+    },
+  });
+  define(r, 'filter', {
+    params: [L, 'boolean'],
+    lambda: 1,
+    returns: ([t]) => sameList(t!),
+    run: ([l], _ctx, lambda) => {
+      const v = items(l!);
+      const out: Computed[] = [];
+      for (let i = 0; i < v.length; i++) {
+        const ok = predicate(lambda, v[i]!, i);
+        if (ok === true) out.push(v[i]!);
+        else if (ok !== false) return ok;
+      }
+      return list(out);
+    },
+  });
+  // some stops at the first true, every at the first false.
+  const quantifier = (name: string, want: boolean) =>
+    define(r, name, {
+      params: [L, 'boolean'],
+      lambda: 1,
+      returns: 'boolean',
+      run: ([l], _ctx, lambda) => {
+        const v = items(l!);
+        for (let i = 0; i < v.length; i++) {
+          const ok = predicate(lambda, v[i]!, i);
+          if (ok === want) return { t: 'boolean', v: want };
+          if (ok !== !want) return ok as Computed;
+        }
+        return { t: 'boolean', v: !want };
+      },
+    });
+  quantifier('some', true);
+  quantifier('every', false);
+}
