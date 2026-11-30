@@ -518,18 +518,21 @@ export const SCREENS: Screen[] = [
   },
   {
     // Leaving a page whose edit the room has not confirmed while it is not connected (F2): the
-    // first socket reaches the room; the test closes it after an edit, and the reconnects reach
-    // nothing (no network error), so the room stays "reconnecting".
+    // sockets reach the room until the test closes the page's one after an edit; the reconnects
+    // then reach nothing (no network error), so the room stays "reconnecting".
     name: 'leave-confirm',
     who: 'owner',
     open: async (page, ctx) => {
       const sockets: WebSocketRoute[] = [];
+      let cut = false;
       await page.routeWebSocket('**/api/rooms/**', (ws) => {
-        if (sockets.push(ws) === 1) ws.connectToServer();
+        sockets.push(ws);
+        if (!cut) ws.connectToServer();
       });
       await menusPage(page, ctx, 'Toplantı notları burada duruyor.');
       await page.keyboard.type(' Ek');
-      await sockets[0]!.close({ code: 4000, reason: 'sweep' });
+      cut = true;
+      await sockets.at(-1)!.close({ code: 4000, reason: 'sweep' });
       await expect(page.getByTestId('room-reconnecting')).toBeVisible();
       await page.keyboard.press('Control+KeyT');
       await expect(page.getByRole('dialog', { name: ctx.m.unsynced.title })).toBeVisible();
