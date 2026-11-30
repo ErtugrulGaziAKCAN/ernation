@@ -3,8 +3,8 @@
 // of text nodes, marks as formatting attributes `{ [mark]: attrs ?? {} }`. No ProseMirror, no DOM.
 import * as Y from 'yjs';
 import { blocksToPmDoc, pmDocToBlocks } from './pm';
-import { BLOCK_SPECS, FRAGMENT, MAX_DEPTH } from './spec';
-import { withinDepth } from './validate';
+import { BLOCK_SPECS, FRAGMENT } from './spec';
+import { structureProblem } from './validate';
 import type { Block, PmNode } from './types';
 
 type Mark = NonNullable<PmNode['marks']>[number];
@@ -68,12 +68,13 @@ function blockGroupOf(frag: Y.XmlFragment): Y.XmlElement | undefined {
   return frag.toArray().find((c): c is Y.XmlElement => c instanceof Y.XmlElement && c.nodeName === 'blockGroup');
 }
 
-/** Replaces the page's blocks or appends to them, in one transaction. Blocks nested deeper than
- * MAX_DEPTH are refused before the document is touched; every element is built before the
+/** Replaces the page's blocks or appends to them, in one transaction. Blocks BlockNote could not
+ * hold (structureProblem: too deep, broken columns, empty tables) are refused before the document is touched; every element is built before the
  * transaction, and the new content goes in before the old comes out. Replacing with no blocks
  * leaves one empty paragraph, so the fragment stays a valid BlockNote document. */
 export function writeBlocks(doc: Y.Doc, blocks: Block[], mode: 'replace' | 'append', origin?: unknown): void {
-  if (!withinDepth(blocks)) throw new Error(`blocks are nested deeper than ${MAX_DEPTH} levels`);
+  const problem = structureProblem(blocks);
+  if (problem) throw new Error(`writeBlocks: ${problem}`);
   if (mode === 'append' && blocks.length === 0) return;
   const frag = doc.getXmlFragment(FRAGMENT);
   const existing = mode === 'append' ? blockGroupOf(frag) : undefined;

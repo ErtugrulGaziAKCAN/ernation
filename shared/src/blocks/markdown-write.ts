@@ -147,8 +147,8 @@ function writeBlock(b: Block, depth: number, out: string[], number: number | und
     case 'codeBlock': {
       const lang = str(p.language) || 'text';
       const caption = str(p.caption);
-      // A language that is not one plain word goes in an attribute, so the fence stays valid.
-      const langToken = /^[^\s"`=]+$/.test(lang) ? lang : `lang="${escAttr(lang)}"`;
+      // A language that is not one plain word, or is a flag word, goes in an attribute, so it reads back.
+      const langToken = /^[^\s"`=]+$/.test(lang) && lang !== 'wrap' ? lang : `lang="${escAttr(lang)}"`;
       let info = lang === 'text' && !p.wrap && !caption ? '' : langToken + (p.wrap ? ' wrap' : '') + (caption ? ` caption="${escAttr(caption)}"` : '');
       // A plain ```mermaid fence is a diagram; mark a code block in that language as code.
       if (info === 'mermaid') info = 'mermaid caption=""';

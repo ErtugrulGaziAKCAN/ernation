@@ -61,6 +61,7 @@ const CLOSER = /^<\/(details|columns|column|table)>$/;
 function pairContainers(lines: Line[]): Map<number, number> {
   const closeOf = new Map<number, number>();
   const stack: { kind: Kind; line: number }[] = [];
+  const open: Record<Kind, number> = { details: 0, columns: 0, column: 0, table: 0 };
   let fence: string | null = null;
   let math = false;
   lines.forEach((l, i) => {
@@ -86,15 +87,20 @@ function pairContainers(lines: Line[]): Map<number, number> {
     if (kind) {
       closeOf.set(i, -1);
       stack.push({ kind, line: i });
+      open[kind]++;
       return;
     }
     const c = CLOSER.exec(t);
-    if (!c) return;
-    for (let j = stack.length - 1; j >= 0; j--) {
-      if (stack[j]!.kind !== c[1]) continue;
-      closeOf.set(stack[j]!.line, i);
-      stack.length = j;
-      break;
+    // A closer with no open container of its kind costs nothing; otherwise every entry it pops
+    // was pushed once, so the whole pass is linear.
+    if (!c || open[c[1] as Kind] === 0) return;
+    for (;;) {
+      const top = stack.pop()!;
+      open[top.kind]--;
+      if (top.kind === c[1]) {
+        closeOf.set(top.line, i);
+        break;
+      }
     }
   });
   return closeOf;
@@ -518,38 +524,41 @@ function parseChildren(p: Parser, ownerIndent: number, closer: string | null, le
 }
 
 /** BlockNote's layout rules: a column only directly in a column list, a column list only outside
- * columns and with at least two columns, no empty column, no table without rows. */
-function normalise(p: Parser, blocks: Block[], inColumn: boolean): Block[] {
+ * columns, with at least two columns, and with room for its columns' blocks under MAX_DEPTH; no
+ * empty column, no table without rows. `level` is the nesting level of `blocks` (top level = 1).
+ * It only flattens or fills at the level it is given, so the output never gets deeper than the input. */
+function normalise(p: Parser, blocks: Block[], inColumn: boolean, level: number): Block[] {
   const out: Block[] = [];
   for (const b of blocks) {
     if (b.type === 'column') {
-      out.push(...normalise(p, b.children, inColumn));
+      out.push(...normalise(p, b.children, inColumn, level));
       continue;
     }
     if (b.type === 'columnList') {
       const cols: Block[] = [];
       const rest: Block[] = [];
       for (const c of b.children) (c.type === 'column' ? cols : rest).push(c);
-      const fixed = cols.map((c) => {
-        const children = normalise(p, c.children, true);
-        return { ...c, children: children.length > 0 ? children : [mk(p, 'paragraph')] };
-      });
-      if (inColumn || fixed.length < 2) out.push(...fixed.flatMap((c) => c.children));
-      else out.push({ ...b, children: fixed });
-      out.push(...normalise(p, rest, inColumn));
+      // columnList (level) > column (level + 1) > blocks (level + 2)
+      if (inColumn || cols.length < 2 || level + 2 > MAX_DEPTH) out.push(...normalise(p, cols.flatMap((c) => c.children), inColumn, level));
+      else
+        out.push({
+          ...b,
+          children: cols.map((c) => {
+            const children = normalise(p, c.children, true, level + 2);
+            return { ...c, children: children.length > 0 ? children : [mk(p, 'paragraph')] };
+          }),
+        });
+      out.push(...normalise(p, rest, inColumn, level));
       continue;
     }
     if (b.type === 'table') {
       const tc = b.content as TableContent;
       const rows = tc.rows.filter((r) => r.cells.length > 0);
-      if (rows.length === 0) {
-        out.push({ ...mk(p, 'paragraph'), children: normalise(p, b.children, false) });
-        continue;
-      }
-      out.push({ ...b, content: { ...tc, rows }, children: normalise(p, b.children, false) });
+      const kids = normalise(p, b.children, false, level + 1);
+      out.push(rows.length === 0 ? { ...mk(p, 'paragraph'), children: kids } : { ...b, content: { ...tc, rows }, children: kids });
       continue;
     }
-    out.push({ ...b, children: normalise(p, b.children, false) });
+    out.push({ ...b, children: normalise(p, b.children, false, level + 1) });
   }
   return out;
 }
@@ -557,5 +566,5 @@ function normalise(p: Parser, blocks: Block[], inColumn: boolean): Block[] {
 export function markdownToBlocks(md: string, newId: () => string): Block[] {
   const lines = md.replace(/\r\n?/g, '\n').split('\n').map(toLine);
   const p: Parser = { lines, i: 0, newId, numbers: new Map(), closeOf: pairContainers(lines) };
-  return normalise(p, parseChildren(p, -1, null, 1), false);
+  return normalise(p, parseChildren(p, -1, null, 1), false, 1);
 }

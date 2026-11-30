@@ -23,4 +23,4 @@ export { blocksToPmDoc, pmDocToBlocks } from './pm';
 export { copyFragment, readBlocks, writeBlocks } from './yjs';
 export { blocksToMarkdown, markdownToBlocks } from './markdown';
 export { blocksToText } from './text';
-export { parseBlocks, withinDepth } from './validate';
+export { parseBlocks, structureProblem } from './validate';

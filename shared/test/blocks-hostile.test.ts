@@ -278,3 +278,96 @@ describe('writer output reads back', () => {
     expect(md([code])).toEqual(stripIds([{ ...code, content: [txt('x\ny')] }]));
   });
 });
+
+/** Markdown nested `levels` deep, each level a list item, a toggle or a pair of columns, then a column list at the bottom. */
+function nestedMarkdown(levels: number, kinds: ('list' | 'toggle' | 'columns')[]): string {
+  const out: string[] = [];
+  const emit = (depth: number, ind: number) => {
+    const pad = '\t'.repeat(ind);
+    if (depth >= levels) {
+      out.push(`${pad}<columns>`, `${pad}\t<column>`, `${pad}\t\tsol`, `${pad}\t</column>`, `${pad}\t<column>`, `${pad}\t\tsağ`, `${pad}\t</column>`, `${pad}</columns>`);
+      return;
+    }
+    const kind = kinds[depth % kinds.length]!;
+    if (kind === 'list') {
+      out.push(`${pad}- düzey ${depth}`);
+      emit(depth + 1, ind + 1);
+    } else if (kind === 'toggle') {
+      out.push(`${pad}<details><summary>düzey ${depth}</summary>`);
+      emit(depth + 1, ind + 1);
+      out.push(`${pad}</details>`);
+    } else {
+      out.push(`${pad}<columns>`, `${pad}\t<column>`);
+      emit(depth + 2, ind + 2);
+      out.push(`${pad}\t</column>`, `${pad}\t<column>`, `${pad}\t\tyan`, `${pad}\t</column>`, `${pad}</columns>`);
+    }
+  };
+  emit(0, 0);
+  return out.join('\n');
+}
+
+describe('reader output always fits MAX_DEPTH', () => {
+  const patterns: ('list' | 'toggle' | 'columns')[][] = [['list'], ['toggle'], ['list', 'toggle'], ['list', 'columns'], ['toggle', 'list', 'columns']];
+  for (const kinds of patterns) {
+    it(`passes parseBlocks and writeBlocks at every level from 60 to 66 (${kinds.join(', ')})`, () => {
+      for (let levels = 60; levels <= 66; levels++) {
+        const out = markdownToBlocks(nestedMarkdown(levels, kinds), seq);
+        expect(depth(out), `${levels}`).toBeLessThanOrEqual(MAX_DEPTH);
+        expect(parseBlocks(out), `${levels}`).not.toBeNull();
+        expect(() => writeBlocks(new Y.Doc(), out, 'replace'), `${levels}`).not.toThrow();
+      }
+    });
+  }
+});
+
+describe('writeBlocks refuses layouts BlockNote cannot hold', () => {
+  const emptyTable: Block = { id: 't', type: 'table', props: { textColor: 'default' }, content: { type: 'tableContent', columnWidths: [], rows: [] }, children: [] };
+  const emptyRow: Block = { ...emptyTable, content: { type: 'tableContent', columnWidths: [], rows: [{ cells: [] }] } };
+  const bad: [string, Block[]][] = [
+    ['a stray column', [column([para('a')])]],
+    ['a column list with one column', [columns(column([para('a')]))]],
+    ['a column list holding a paragraph', [columns(column([para('a')]), para('b'))]],
+    ['an empty column', [columns(column([para('a')]), column([]))]],
+    ['a column list inside a column', [columns(column([columns(column([para('a')]), column([para('b')]))]), column([para('c')]))]],
+    ['a table without rows', [emptyTable]],
+    ['a table row without cells', [emptyRow]],
+  ];
+  for (const [name, blocks] of bad) {
+    it(`throws before touching the document for ${name}`, () => {
+      const doc = new Y.Doc();
+      writeBlocks(doc, [para('Kalsın', [], 'k')], 'replace');
+      let updates = 0;
+      doc.on('update', () => updates++);
+      expect(() => writeBlocks(doc, blocks, 'replace')).toThrow();
+      expect(() => writeBlocks(doc, blocks, 'append')).toThrow();
+      expect(updates).toBe(0);
+      expect(readBlocks(doc)).toEqual([para('Kalsın', [], 'k')]);
+    });
+  }
+});
+
+describe('small round trips', () => {
+  it('a code language that is a flag word reads back', () => {
+    for (const [language, wrap] of [['wrap', false], ['wrap', true], ['text', true]] as const) {
+      const code: Block = { id: '', type: 'codeBlock', props: { language, wrap, caption: '' }, content: [txt('x')], children: [] };
+      expect(md([code])).toEqual(stripIds([code]));
+    }
+  });
+
+  it('parseBlocks wants whole header counts', () => {
+    const table = (extra: Record<string, unknown>) => [
+      { id: 't', type: 'table', content: { type: 'tableContent', columnWidths: [null], rows: [{ cells: [cell([])] }], ...extra } },
+    ];
+    expect(parseBlocks(table({ headerRows: 1, headerCols: 1 }))).not.toBeNull();
+    expect(parseBlocks(table({ headerCols: 0.5 }))).toBeNull();
+    expect(parseBlocks(table({ headerRows: 1.5 }))).toBeNull();
+    expect(parseBlocks(table({ headerRows: -1 }))).toBeNull();
+  });
+
+  it('pairs closers without openers in linear time', () => {
+    const input = '<details><summary>x</summary>\n'.repeat(20_000) + '</columns>\n'.repeat(50_000);
+    const t = performance.now();
+    markdownToBlocks(input, seq);
+    expect(performance.now() - t).toBeLessThan(500);
+  });
+});

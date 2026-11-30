@@ -93,6 +93,13 @@ function numOr(v: unknown, d: number): number {
   return v;
 }
 
+/** A header row or column count: a whole number from 0; refused otherwise. */
+function count(v: unknown): number {
+  if (v === undefined || v === null) return 0;
+  if (typeof v !== 'number' || !Number.isInteger(v) || v < 0) throw new Bad();
+  return v;
+}
+
 /** A colspan/rowspan: a whole number from 1; refused otherwise. */
 function wholeSpan(v: unknown): number {
   if (v === undefined || v === null) return 1;
@@ -134,8 +141,8 @@ function table(v: unknown): TableContent {
       c.props.rowspan = Math.min(c.props.rowspan, tc.rows.length - ri, MAX_TABLE_SPAN);
     }),
   );
-  const headerRows = numOr(t.headerRows, 0);
-  const headerCols = numOr(t.headerCols, 0);
+  const headerRows = count(t.headerRows);
+  const headerCols = count(t.headerCols);
   if (headerRows > 0) tc.headerRows = headerRows;
   if (headerCols > 0) tc.headerCols = headerCols;
   return tc;
@@ -182,15 +189,28 @@ function block(v: unknown, parent: BlockType | null, level: number, seen: Set<st
   return out;
 }
 
-/** True when no block is nested deeper than MAX_DEPTH (checked without recursion). */
-export function withinDepth(blocks: Block[]): boolean {
-  const stack: [Block[], number][] = [[blocks, 1]];
+/** Why BlockNote could not hold these blocks, or null: nesting deeper than MAX_DEPTH, a column
+ * outside a column list, a column list with fewer than two columns or anything but columns, an
+ * empty column, a layout block inside a column, a table without rows or cells. Checked without
+ * recursion, the same rules parseBlocks applies. */
+export function structureProblem(blocks: Block[]): string | null {
+  const stack: [Block[], BlockType | null, number][] = [[blocks, null, 1]];
   while (stack.length > 0) {
-    const [list, level] = stack.pop()!;
-    if (list.length > 0 && level > MAX_DEPTH) return false;
-    for (const b of list) if (b.children.length > 0) stack.push([b.children, level + 1]);
+    const [list, parent, level] = stack.pop()!;
+    for (const b of list) {
+      if (level > MAX_DEPTH) return `blocks are nested deeper than ${MAX_DEPTH} levels`;
+      if ((b.type === 'column') !== (parent === 'columnList')) return b.type === 'column' ? 'a column outside a column list' : 'a column list holds something other than columns';
+      if (parent === 'column' && LAYOUT_BLOCKS.has(b.type)) return 'a column list inside a column';
+      if (b.type === 'columnList' && b.children.length < 2) return 'a column list with fewer than two columns';
+      if (b.type === 'column' && b.children.length === 0) return 'an empty column';
+      if (b.type === 'table') {
+        const tc = b.content;
+        if (!tc || Array.isArray(tc) || tc.rows.length === 0 || tc.rows.some((r) => r.cells.length === 0)) return 'a table without rows or cells';
+      }
+      if (b.children.length > 0) stack.push([b.children, b.type, level + 1]);
+    }
   }
-  return true;
+  return null;
 }
 
 /** Untrusted JSON -> Block[], or null. Also refuses layouts BlockNote cannot hold (a column outside
