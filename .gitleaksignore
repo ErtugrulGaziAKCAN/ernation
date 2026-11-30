@@ -1,0 +1,2 @@
+# Fake e2e passwords for throwaway local test accounts (wrangler dev + a fresh local D1), not secrets.
+3db50fdcebaaeaaa96bc35bc2c02307c7864335c:e2e/signup.spec.ts:generic-api-key:16
