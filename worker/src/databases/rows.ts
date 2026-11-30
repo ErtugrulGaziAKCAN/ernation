@@ -17,11 +17,11 @@ import {
   type Schema,
   type ValueResult,
 } from '@ernation/shared';
-import { rankOf, rankOnPageSql, UUID } from '../acl/acl';
+import { myAclsSql, rankOf, rankOnPageSql, UUID } from '../acl/acl';
 import { insertChangesSql, SEQ_BASE, type Writer } from '../changes';
 import { pageIcon } from '../pages/write';
 import { pageJson } from '../pages/tree';
-import { parentItemOf, type CachedRow, type DbCache, type DbCacheStore, type Ensured } from './cache';
+import { aclsOf, parentItemOf, type CachedRow, type DbCache, type DbCacheStore, type Ensured } from './cache';
 import type { Computer, Overlay } from './compute';
 import { mirror } from './relations';
 import { ok, refuse, type DbResult } from './result';
@@ -69,9 +69,38 @@ export const USERS_TTL_MS = 5 * 60_000;
  * cannot see, `restricted` for computed values that read such a row). `vouched`: the ACL whose
  * rank the caller's access check already gave.
  */
-export type Presenter = (by: Caller, db: DbCache, rows: CachedRow[], vouched: { acl: string; rank: number }, schema: Schema) => Promise<RowOut[]>;
+export type Presenter = (
+  by: Caller,
+  db: DbCache,
+  rows: CachedRow[],
+  vouched: { acl: string; rank: number },
+  schema: Schema,
+  /** The writer's rank on ACLs the write's read batch already looked up. */
+  known: ReadonlyMap<string, number>,
+) => Promise<RowOut[]>;
+
+/** The caller's rank on `acls`: one row per ACL they can see (what masking reads, query.ts). */
+export function aclRanksStatement(d1: D1Database, by: Caller, acls: string[]): D1PreparedStatement {
+  return d1.prepare(`SELECT acl_id, r FROM (${myAclsSql('?1')}) WHERE acl_id IN (SELECT value FROM json_each(?2))`).bind(by.id, JSON.stringify(acls));
+}
+
+/** aclRanksStatement's result as ACL → rank (an asked ACL the caller cannot see: 0). */
+export function ranksOf(asked: Iterable<string>, result: D1Result | undefined): Map<string, number> {
+  const out = new Map<string, number>();
+  for (const a of asked) out.set(a, 0);
+  for (const r of (result?.results ?? []) as { acl_id: string; r: number }[]) out.set(r.acl_id, r.r);
+  return out;
+}
 /** Rows as an agent reads them (query.ts `agentRow`: values by name, pages as links under `origin`), masked the same way. */
-export type AgentPresenter = (by: Caller, db: DbCache, rows: CachedRow[], vouched: { acl: string; rank: number }, schema: Schema, origin: string) => Promise<Record<string, unknown>[]>;
+export type AgentPresenter = (
+  by: Caller,
+  db: DbCache,
+  rows: CachedRow[],
+  vouched: { acl: string; rank: number },
+  schema: Schema,
+  known: ReadonlyMap<string, number>,
+  origin: string,
+) => Promise<Record<string, unknown>[]>;
 
 /**
  * An agent's write (MCP, Task 8): property names as keys, values in the agent format (option
@@ -95,14 +124,31 @@ export type RowsCtx = {
 };
 
 /** The rows an agent's write answers with, as the writer may see them. */
-function presentAgent(ctx: RowsCtx, by: Caller, db: DbCache, rows: CachedRow[], vouched: { acl: string; rank: number }, origin: string, schema: Schema = db.schema) {
+function presentAgent(
+  ctx: RowsCtx,
+  by: Caller,
+  db: DbCache,
+  rows: CachedRow[],
+  vouched: { acl: string; rank: number },
+  known: ReadonlyMap<string, number>,
+  origin: string,
+  schema: Schema = db.schema,
+) {
   if (!ctx.presentAgent) throw new Error('presentAgent: not set');
-  return ctx.presentAgent(by, db, rows, vouched, schema, origin);
+  return ctx.presentAgent(by, db, rows, vouched, schema, known, origin);
 }
 
 /** The rows a write answers with, as the writer may see them. */
-function present(ctx: RowsCtx, by: Caller, db: DbCache, rows: CachedRow[], vouched: { acl: string; rank: number }, schema: Schema = db.schema): Promise<RowOut[]> {
-  if (ctx.present) return ctx.present(by, db, rows, vouched, schema);
+function present(
+  ctx: RowsCtx,
+  by: Caller,
+  db: DbCache,
+  rows: CachedRow[],
+  vouched: { acl: string; rank: number },
+  known: ReadonlyMap<string, number>,
+  schema: Schema = db.schema,
+): Promise<RowOut[]> {
+  if (ctx.present) return ctx.present(by, db, rows, vouched, schema, known);
   return Promise.resolve(rows.map((r) => rowOut(db, r, levelOf(vouched.rank), schema)));
 }
 
@@ -153,32 +199,62 @@ function idsIn(values: Iterable<unknown>, extra: Iterable<unknown> = []): string
   return [...out];
 }
 
-type PageRef = { id: string; parent_id: string | null; kind: string; trashed_at: number | null; r: number };
+type PageRef = { id: string; parent_id: string | null; kind: string; trashed_at: number | null; acl_id: string; r: number };
 /** The subject page as the DO checks it: the caller's rank (the per-row form of pageAccess, acl.ts). */
 type Access = { id: string; kind: string; parent_id: string | null; trashed_at: number | null; locked: number; r: number };
 
 /**
  * One read batch: the subject page with the caller's rank on it, `others`, the relation edges
- * when the DO has not read them yet, account names when formulas may need them, and the catch-up
- * of the databases linked to `seed`.
+ * when the DO has not read them yet, account names when formulas or an agent's answer may need them, the caller's rank
+ * on `acls` (what masking the answer needs, known from the cache beforehand, P4-R62 M5), and the
+ * catch-up of the databases linked to `seed`.
  */
-async function read(ctx: RowsCtx, by: Caller, pageId: string, seed: string[], others: D1PreparedStatement[]) {
+async function read(ctx: RowsCtx, by: Caller, pageId: string, seed: string[], others: D1PreparedStatement[], acls: string[] = [], opts: { users?: boolean } = {}) {
   const { store, d1 } = ctx;
   const needEdges = !store.hasEdges();
   const comp = needEdges ? new Set(seed) : store.component(seed);
   const ens = store.ensureStatements([...comp]);
-  const usersStmt = !needEdges && store.anyComputed(comp) && Date.now() - ctx.usersAt.at > USERS_TTL_MS ? [d1.prepare('SELECT id, name, email FROM users')] : [];
+  // Account names: for formulas' name()/email(), and for an agent's answer (people as emails).
+  const usersStmt =
+    !needEdges && (opts.users || store.anyComputed(comp)) && Date.now() - ctx.usersAt.at > USERS_TTL_MS ? [d1.prepare('SELECT id, name, email FROM users')] : [];
   const edgeStmt = needEdges ? [store.edgesStatement(d1)] : [];
+  const aclStmt = acls.length ? [aclRanksStatement(d1, by, acls)] : [];
   const res = await d1.batch([
     d1.prepare(`SELECT p.id, p.kind, p.parent_id, p.trashed_at, p.locked, ${rankOnPageSql('p', '?2')} AS r FROM pages p WHERE p.id = ?1`).bind(pageId, by.id),
-    ...others, ...edgeStmt, ...usersStmt, ...ens.stmts,
+    ...others, ...edgeStmt, ...usersStmt, ...aclStmt, ...ens.stmts,
   ]);
   const access = (res[0]?.results[0] as Access | undefined) ?? null;
   let at = 1 + others.length;
   if (needEdges) store.setEdges((res[at++]?.results ?? []) as { src: string; type: string; dst: string | null }[]);
   if (usersStmt.length) setUsers(ctx, res[at++]);
+  const ranks = acls.length ? ranksOf(acls, res[at++]) : new Map<string, number>();
   const ensured = ens.apply(res.slice(at));
-  return { access, others: res.slice(1, 1 + others.length), ensured, comp };
+  return { access, others: res.slice(1, 1 + others.length), ensured, comp, ranks };
+}
+
+/**
+ * The ACLs masking a write's answer will need, as far as the cache knows before the write: those
+ * of the rows `rows` relate to or read, and those of each page the write references with what it
+ * relates to and reads (a value's touched set is transitive, so what a new target reads is in
+ * it). `own`: the ACL the write's access check covers. Nothing on a cold cache: the references'
+ * ranks come with them (refStatements) and anything else is one more lookup.
+ */
+function answerAcls(store: DbCacheStore, rows: { row: CachedRow; schema: Schema }[], refIds: string[], own: string | undefined): string[] {
+  const out = new Set<string>();
+  for (const { row, schema } of rows) for (const a of aclsOf(store, schema, [row])) out.add(a);
+  for (const id of refIds) {
+    const f = store.findRow(id);
+    if (f) for (const a of aclsOf(store, f.db.schema, [f.row])) out.add(a);
+  }
+  if (own !== undefined) out.delete(own);
+  return [...out];
+}
+
+/** The ranks an answer's masking reuses: the read batch's lookup, then each referenced page's own rank. */
+function knownRanks(ranks: Map<string, number>, refs: Refs): Map<string, number> {
+  const out = new Map(ranks);
+  for (const p of refs.pages.values()) if (!out.has(p.acl_id)) out.set(p.acl_id, p.r);
+  return out;
 }
 
 export function setUsers(ctx: RowsCtx, r: D1Result | undefined): void {
@@ -487,7 +563,9 @@ export function createRows(ctx: RowsCtx, by: Caller, dbId: string, raw: unknown,
     const named = opts.agent ? agentRefs(inputs.flatMap((i) => Object.values(i.values ?? {}))) : { ids: [], emails: [] };
     const refIds = [...idsIn(inputs.flatMap((i) => Object.values(i.values ?? {})), inputs.map((i) => i.after)), ...named.ids];
     const others = refStatements(ctx.d1, by, refIds, undefined, named.emails);
-    const { access, others: res, ensured, comp } = await read(ctx, by, dbId, [dbId], others);
+    const { access, others: res, ensured, comp, ranks } = await read(ctx, by, dbId, [dbId], others, answerAcls(ctx.store, [], refIds, ctx.store.get(dbId)?.page.acl_id), {
+      users: opts.agent !== undefined,
+    });
     if (!access || access.r <= 0 || access.trashed_at !== null) return refuse(404, 'page_not_found');
     if (access.kind !== 'database') return refuse(400, 'not_a_database');
     if (access.r < EDIT_CONTENT) return refuse(403, 'forbidden');
@@ -552,9 +630,10 @@ export function createRows(ctx: RowsCtx, by: Caller, dbId: string, raw: unknown,
     if (!out.ok) return out;
     const list = made.map((id) => ctx.store.get(dbId)?.rows.get(id) ?? txn.staged.get(id)!.row);
     const vouched = { acl: db.page.acl_id, rank: access.r };
+    const known = knownRanks(ranks, refs);
     const shown = opts.agent
-      ? await presentAgent(ctx, by, ctx.store.get(dbId) ?? db, list, vouched, opts.agent.origin, draft.schema)
-      : await present(ctx, by, ctx.store.get(dbId) ?? db, list, vouched, draft.schema);
+      ? await presentAgent(ctx, by, ctx.store.get(dbId) ?? db, list, vouched, known, opts.agent.origin, draft.schema)
+      : await present(ctx, by, ctx.store.get(dbId) ?? db, list, vouched, known, draft.schema);
     const rowsJson = shown.map((r) => JSON.stringify(r));
     const pagesJson = opts.pages ? `,"pages":[${out.value.pages.join(',')}]` : '';
     return ok(`{"rows":[${rowsJson.join(',')}]${pagesJson}}`);
@@ -568,7 +647,7 @@ export function createRows(ctx: RowsCtx, by: Caller, dbId: string, raw: unknown,
  */
 function refStatements(d1: D1Database, by: Caller, ids: string[], before?: { row: string; props: string[] | null }, emails: string[] = []): D1PreparedStatement[] {
   const list = JSON.stringify(ids);
-  const cols = `p.id, p.parent_id, p.kind, p.trashed_at, ${rankOnPageSql('p', '?1')} AS r`;
+  const cols = `p.id, p.parent_id, p.kind, p.trashed_at, p.acl_id, ${rankOnPageSql('p', '?1')} AS r`;
   const pages = before
     ? d1.prepare(
         `SELECT ${cols} FROM pages p WHERE p.id IN (
@@ -615,7 +694,8 @@ export function writeValues(ctx: RowsCtx, by: Caller, rowId: string, raw: unknow
     const keyIds = opts.agent ? (cached ? Object.keys(raw).map((k) => propByName(cached.db.schema, k)?.id ?? k) : null) : Object.keys(raw);
     const relKeys = keyIds === null ? null : keyIds.filter((k) => !cached || cached.db.schema.properties.some((p) => p.id === k && p.type === 'relation'));
     const others = refStatements(ctx.d1, by, refIds, relKeys === null || relKeys.length ? { row: rowId, props: relKeys } : undefined, named.emails);
-    const { access, others: res, ensured, comp } = await read(ctx, by, rowId, cached ? [cached.db.id] : [], others);
+    const acls = cached ? answerAcls(ctx.store, [{ row: cached.row, schema: cached.db.schema }], refIds, cached.row.acl_id) : [];
+    const { access, others: res, ensured, comp, ranks } = await read(ctx, by, rowId, cached ? [cached.db.id] : [], others, acls, { users: opts.agent !== undefined });
     const refusal = rowRefusal(access);
     if (refusal) return refusal;
     const dbId = access!.parent_id!;
@@ -625,15 +705,16 @@ export function writeValues(ctx: RowsCtx, by: Caller, rowId: string, raw: unknow
     if (!db) return refuse(400, 'not_a_row');
     if (!row) return refuse(404, 'page_not_found');
     const vouched = { acl: row.acl_id, rank: access!.r };
+    const refs = refsOf(res);
+    const known = knownRanks(ranks, refs);
     const agent = opts.agent;
     /** The row as the answer shows it: the API's shape, or an agent's. */
     const shownRow = async (r: CachedRow, d: DbCache, schema?: Schema) =>
-      agent ? (await presentAgent(ctx, by, d, [r], vouched, agent.origin, schema))[0]! : (await present(ctx, by, d, [r], vouched, schema))[0]!;
+      agent ? (await presentAgent(ctx, by, d, [r], vouched, known, agent.origin, schema))[0]! : (await present(ctx, by, d, [r], vouched, known, schema))[0]!;
     if (opts.ifUnchangedSince !== undefined && row.props_edited_at !== null && opts.ifUnchangedSince < row.props_edited_at) {
       const current = await shownRow(row, db);
       return { ok: false, status: 409, code: 'page_conflict', params: { edited_at: row.props_edited_at }, extra: { current_properties: (current as { properties?: unknown; values?: unknown })[agent ? 'properties' : 'values'] } };
     }
-    const refs = refsOf(res);
     const draft = new SchemaDraft(db);
     const relations: { prop: PropertyDef; before: string[]; after: string[] }[] = [];
     const input = agent ? idKeyed(db.schema, raw) : raw;

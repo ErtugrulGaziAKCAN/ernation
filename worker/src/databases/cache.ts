@@ -422,3 +422,24 @@ export class DbCacheStore {
 function pageOf(d: DbRowOut): DbCache['page'] {
   return { acl_id: d.acl_id, space_kind: d.space_kind, space_id: d.space_id, locked: d.locked, trashed_at: d.trashed_at, title: d.title };
 }
+
+/**
+ * The ACLs a reader's view of `rows` depends on: each row's own, and those of the rows it relates
+ * to or whose values its computed values read.
+ */
+export function aclsOf(store: DbCacheStore, schema: Schema, rows: Iterable<CachedRow>, overrides?: ReadonlyMap<string, { touched: Map<string, Set<string>> }>): Set<string> {
+  const out = new Set<string>();
+  const rels = schema.properties.filter((p) => p.type === 'relation').map((p) => p.id);
+  const strings = (v: unknown): string[] => (Array.isArray(v) ? v.filter((x): x is string => typeof x === 'string') : []);
+  const add = (id: string) => {
+    const f = store.findRow(id);
+    if (f) out.add(f.row.acl_id);
+  };
+  for (const r of rows) {
+    out.add(r.acl_id);
+    for (const p of rels) for (const id of strings(r.values[p])) add(id);
+    for (const set of store.touched.get(r.id)?.values() ?? []) for (const id of set) add(id);
+    for (const set of overrides?.get(r.id)?.touched.values() ?? []) for (const id of set) add(id);
+  }
+  return out;
+}

@@ -91,6 +91,18 @@ export function sameComputed(a: Record<string, Computed> | undefined, b: Record<
   return true;
 }
 
+/** Touched sets are equal (property keys and each set's members). */
+function sameTouched(a: Map<string, Set<string>>, b: Map<string, Set<string>> | undefined): boolean {
+  const bb = b ?? new Map<string, Set<string>>();
+  if (a.size !== bb.size) return false;
+  for (const [k, s] of a) {
+    const t = bb.get(k);
+    if (!t || t.size !== s.size) return false;
+    for (const x of s) if (!t.has(x)) return false;
+  }
+  return true;
+}
+
 /** The page ids a computed value holds (lists flattened). */
 function pagesIn(c: Computed | undefined, out: Set<string>): void {
   if (!c) return;
@@ -171,34 +183,57 @@ export class Computer {
   /**
    * Makes the touched sets of every row of these cached databases known (P4-R24): they live in
    * memory only, so a database read in has none until its rows are evaluated. Evaluates every row
-   * of each database not yet ready (CPU only; the results are not stored: what is stale is the
-   * reconcile's job), and again while a formula reads another row's computed value whose touched
-   * set only this pass fills (at most 3 passes).
+   * of each database not yet ready once (CPU only; nothing is stored: what is stale is the
+   * reconcile's job), recording for each value the rows it read and the other computed values it
+   * read (of its own row or another). Each value's set is then the transitive union over those
+   * (P4-R62 C1), memoised, so it is complete whatever order the rows were evaluated in. The values
+   * a value reads form no cycle (a property that can reach itself is a fixed `cycle` error that
+   * reads nothing), and a guard ends the walk on one anyway.
    */
   touchAll(ids: Iterable<string>): void {
-    const todo = new Map<string, Set<string>>();
+    const todo: [string, CachedRow[]][] = [];
     for (const id of ids) {
       const db = this.store.get(id);
       if (!db || db.touchedReady) continue;
-      if (this.hasComputed([id]) && db.rows.size > 0) todo.set(id, new Set(db.rows.keys()));
+      if (this.hasComputed([id]) && db.rows.size > 0) todo.push([id, [...db.rows.values()]]);
       else db.touchedReady = true;
     }
-    if (todo.size === 0) return;
-    const { plans, byDb } = this.planSet();
-    // A formula or rollup that reads another row's computed value inherits that value's touched set.
-    const chained = [...todo.keys()].some((db) => (byDb.get(db) ?? []).some((p) => p.paths.length > 0 && p.reads.some((r) => plans.has(r))));
-    let size = -1;
-    for (let pass = 0; pass < (chained ? 3 : 1); pass++) {
-      const { touched } = this.recompute(new Map(), new Map(), todo);
-      let n = 0;
-      for (const [row, m] of touched) {
-        this.store.setTouched(row, m);
-        for (const t of m.values()) n += t.size;
+    if (todo.length === 0) return;
+    const reads = new Map<string, Set<string>>();
+    const run = new Run(this, this.store, new Map(), Date.now(), this.tz, reads);
+    const direct = new Map<string, Map<string, Set<string>>>();
+    for (const [db, rows] of todo) for (const row of rows) direct.set(row.id, run.evalRow(db, row).touched);
+    const NONE: ReadonlySet<string> = new Set();
+    const full = new Map<string, Set<string>>();
+    const busy = new Set<string>();
+    const closure = (k: string): ReadonlySet<string> => {
+      const known = full.get(k);
+      if (known) return known;
+      const [row, prop] = k.split('\u0000') as [string, string];
+      const mine = direct.get(row);
+      // A value outside this pass: its database is ready, its set already complete.
+      if (!mine) return this.store.touched.get(row)?.get(prop) ?? NONE;
+      const out = new Set(mine.get(prop) ?? NONE);
+      if (busy.has(k)) return out;
+      busy.add(k);
+      for (const r of reads.get(k) ?? []) for (const id of closure(r)) out.add(id);
+      busy.delete(k);
+      full.set(k, out);
+      return out;
+    };
+    const { byDb } = this.planSet();
+    for (const [db, rows] of todo) {
+      const props = (byDb.get(db) ?? []).map((p) => p.prop.id);
+      for (const row of rows) {
+        const m = new Map<string, Set<string>>();
+        for (const prop of props) {
+          const set = closure(key(row.id, prop));
+          if (set.size > 0) m.set(prop, set as Set<string>);
+        }
+        this.store.setTouched(row.id, m);
       }
-      if (n === size) break;
-      size = n;
+      this.store.get(db)!.touchedReady = true;
     }
-    for (const id of todo.keys()) this.store.get(id)!.touchedReady = true;
   }
 
   /** The compiled formula of `prop` (cached per expression and the schema revisions it can see). */
@@ -245,11 +280,13 @@ export class Computer {
           const at = run.row(id);
           if (!at || at.db !== db) continue;
           const out = run.evalRow(db, at.row);
+          const before = run.touched.get(id) ?? this.store.touched.get(id);
           run.touched.set(id, out.touched);
-          if (!sameComputed(out.computed, run.computedOf(at.row))) {
-            run.working.set(id, out.computed);
-            add(delta, db, [id]);
-          }
+          const valueMoved = !sameComputed(out.computed, run.computedOf(at.row));
+          if (valueMoved) run.working.set(id, out.computed);
+          // A value that now reads other rows (the same value read from another row, say) is a
+          // change for every value that read it: their touched sets inherit this one (P4-R62 I1).
+          if (valueMoved || !sameTouched(out.touched, before)) add(delta, db, [id]);
         }
       }
       dirty.clear();
@@ -281,6 +318,8 @@ class Run {
     private readonly now: number,
     /** The zone dates are evaluated in: the workspace's at write time, the reader's for volatile formulas at read. */
     private readonly tz: string,
+    /** When given (touchAll): for each evaluated value, `${row}\0${prop}`, the computed values (of any row) it read. */
+    private readonly reads?: Map<string, Set<string>>,
   ) {}
 
   newRound(): void {
@@ -407,6 +446,13 @@ class Run {
     const touched = new Set<string>();
     if (plan.fixed) return { v: plan.fixed, touched };
     const prop = plan.prop;
+    const here = key(row.id, prop.id);
+    const readComputed = (rowId: string, pid: string) => {
+      if (!this.reads) return;
+      let s = this.reads.get(here);
+      if (!s) this.reads.set(here, (s = new Set()));
+      s.add(key(rowId, pid));
+    };
     if (prop.type === 'rollup') {
       const schema = this.store.get(db)!.schema;
       const rel = schema.properties.find((p) => p.id === prop.config.relation);
@@ -419,6 +465,7 @@ class Run {
         const at = this.row(id);
         if (!at || at.db !== tdb.id) continue;
         touched.add(id);
+        if (target.type === 'formula') readComputed(id, target.id);
         values.push(this.rollupValue(target, at.row, touched));
       }
       const v = rollup(prop.config.function, target, values, { tz: this.tz });
@@ -440,6 +487,7 @@ class Run {
         if (r.id === row.id) {
           const mine = own(pid);
           if (mine) {
+            readComputed(row.id, pid);
             for (const t of mine.touched) touched.add(t);
             return mine.v;
           }
@@ -456,6 +504,7 @@ class Run {
         let v: Computed;
         if (isComputedType(def)) {
           v = this.computedOf(at.row)[pid] ?? EMPTY;
+          readComputed(r.id, pid);
           for (const t of this.touchedOf(r.id, pid)) touched.add(t);
         } else v = this.storedValue(def, at.row);
         pagesIn(v, touched);

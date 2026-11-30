@@ -16,10 +16,10 @@ import {
   type Schema,
   type WeekStart,
 } from '@ernation/shared';
-import { myAclsSql, rankOf, UUID } from '../acl/acl';
-import { parentItemOf, rowOf, ROW_COLUMNS, type CachedRow, type DbCache, type DbCacheStore, type Ensured, type PageRowOut } from './cache';
+import { rankOf, UUID } from '../acl/acl';
+import { aclsOf, parentItemOf, rowOf, ROW_COLUMNS, type CachedRow, type DbCache, type DbCacheStore, type Ensured, type PageRowOut } from './cache';
 import { ok, refuse, type DbResult } from './result';
-import { catchUp, complete, levelOf, rowOut, setUsers, USERS_TTL_MS, type RowOut, type RowsCtx } from './rows';
+import { aclRanksStatement, catchUp, complete, levelOf, ranksOf, rowOut, setUsers, USERS_TTL_MS, type RowOut, type RowsCtx } from './rows';
 import type { View } from './schema-ops';
 import type { Caller } from './stub';
 
@@ -36,6 +36,9 @@ import type { Caller } from './stub';
 //   6) is `{ t: 'error', code: 'restricted' }` for that reader.
 // Filters, sorts and groups run on the masked rows, so none of them can probe a hidden row.
 // Volatile formulas (now(), today()) are evaluated again at read, in the reader's zone.
+
+/** Whom the change rows of a read's catch-up name: the reader wrote nothing (P4-R62 M2). */
+const SYSTEM = { id: 'system' };
 
 /** Rows a query answers at most per page. */
 export const MAX_PAGE_SIZE = 100;
@@ -91,14 +94,16 @@ export class Visibility {
 
   /** The reader's rank on `acls` (one row per ACL they can see), from `myAclsSql`. */
   statement(d1: D1Database, by: Caller, acls: string[]): D1PreparedStatement {
-    return d1
-      .prepare(`SELECT acl_id, r FROM (${myAclsSql('?1')}) WHERE acl_id IN (SELECT value FROM json_each(?2))`)
-      .bind(by.id, JSON.stringify(acls));
+    return aclRanksStatement(d1, by, acls);
   }
 
   take(asked: string[], result: D1Result | undefined): void {
-    for (const a of asked) if (!this.ranks.has(a)) this.ranks.set(a, 0);
-    for (const r of (result?.results ?? []) as { acl_id: string; r: number }[]) this.ranks.set(r.acl_id, r.r);
+    this.know(ranksOf(asked, result));
+  }
+
+  /** Ranks read elsewhere (a write's read batch); ranks already known stay. */
+  know(ranks: ReadonlyMap<string, number>): void {
+    for (const [acl, r] of ranks) if (!this.ranks.has(acl)) this.ranks.set(acl, r);
   }
 
   /** Looks up the ACLs not known yet (one D1 call, none when every one is known). */
@@ -123,26 +128,6 @@ export class Visibility {
 
 /** Read-time computed values of a row (volatile formulas, or every value of a row outside the cache) and what each read. */
 type Override = { computed: Record<string, Computed>; touched: Map<string, Set<string>> };
-
-/**
- * The ACLs a reader's view of `rows` depends on: each row's own, and those of the rows it relates
- * to or whose values its computed values read.
- */
-export function aclsOf(store: DbCacheStore, schema: Schema, rows: Iterable<CachedRow>, overrides?: Map<string, Override>): Set<string> {
-  const out = new Set<string>();
-  const rels = schema.properties.filter((p) => p.type === 'relation').map((p) => p.id);
-  const add = (id: string) => {
-    const f = store.findRow(id);
-    if (f) out.add(f.row.acl_id);
-  };
-  for (const r of rows) {
-    out.add(r.acl_id);
-    for (const p of rels) for (const id of strings(r.values[p])) add(id);
-    for (const set of store.touched.get(r.id)?.values() ?? []) for (const id of set) add(id);
-    for (const set of overrides?.get(r.id)?.touched.values() ?? []) for (const id of set) add(id);
-  }
-  return out;
-}
 
 /** A row as one reader sees it, and per relation property the rows hidden from them. */
 type Shown = { row: CachedRow; hidden: Map<string, number> | null };
@@ -230,11 +215,46 @@ function titlesOf(store: DbCacheStore, vis: Visibility, dbs: Iterable<string>): 
   return out;
 }
 
+/** The databases a schema's relations point at. */
+function targetsOf(schema: Schema): string[] {
+  return schema.properties.flatMap((p) => (p.type === 'relation' ? [p.config.target] : []));
+}
+
+/**
+ * The schema as a reader may see it: a relation to a database they cannot see keeps its name and
+ * type but names neither that database nor its partner property (P4-R62 M4: a row shared on its
+ * own must not reveal the ids of the databases around it).
+ */
+function schemaFor(store: DbCacheStore, vis: Visibility, schema: Schema): Schema {
+  const hidden = (db: string) => {
+    const acl = store.get(db)?.page.acl_id;
+    return acl === undefined || vis.rank(acl) <= 0;
+  };
+  if (!targetsOf(schema).some(hidden)) return schema;
+  return {
+    ...schema,
+    properties: schema.properties.map((p) =>
+      p.type === 'relation' && hidden(p.config.target) ? ({ ...p, config: { ...p.config, target: null, partner: null } } as unknown as PropertyDef) : p,
+    ),
+  };
+}
+
 /** The rows a write answers with, as the writer sees them (RowsCtx.present). */
-export async function presentRows(ctx: RowsCtx, by: Caller, db: DbCache, rows: CachedRow[], vouched: { acl: string; rank: number }, schema: Schema): Promise<RowOut[]> {
+export async function presentRows(
+  ctx: RowsCtx,
+  by: Caller,
+  db: DbCache,
+  rows: CachedRow[],
+  vouched: { acl: string; rank: number },
+  schema: Schema,
+  known: ReadonlyMap<string, number>,
+): Promise<RowOut[]> {
   ctx.computer.touchAll(ctx.store.component([db.id]));
   const vis = new Visibility(ctx.store);
   vis.vouch(vouched.acl, vouched.rank);
+  vis.know(known);
+  // On a warm cache the write's read batch looked every rank up (P4-R62 M5); only a row or an ACL
+  // new to the DO can still need this lookup (a cold write, already a third D1 call).
   await vis.load(ctx.d1, by, aclsOf(ctx.store, schema, rows));
   return rows.map((r) => idsRow(db, mask(vis, ctx.store, schema, r), levelOf(vis.rank(r.acl_id)), schema, null));
 }
@@ -247,13 +267,16 @@ export async function presentAgentRows(
   rows: CachedRow[],
   vouched: { acl: string; rank: number },
   schema: Schema,
+  known: ReadonlyMap<string, number>,
   origin: string,
 ): Promise<Record<string, unknown>[]> {
   const comp = ctx.store.component([db.id]);
   ctx.computer.touchAll(comp);
   const vis = new Visibility(ctx.store);
   vis.vouch(vouched.acl, vouched.rank);
-  // People read as emails: the account names, when older than USERS_TTL_MS, ride with the ACLs.
+  vis.know(known);
+  // As presentRows: on a warm cache the write's read batch looked every rank up, and the account
+  // names (people as emails) came with it. Only a cold write can need this lookup (P4-R62 M5).
   const stale = Date.now() - ctx.usersAt.at > USERS_TTL_MS;
   const need = vis.missing(aclsOf(ctx.store, schema, rows));
   const stmts = [...(stale ? [ctx.d1.prepare('SELECT id, name, email FROM users')] : []), ...(need.length ? [vis.statement(ctx.d1, by, need)] : [])];
@@ -500,7 +523,7 @@ export function queryRows(ctx: RowsCtx, by: Caller, dbId: string, input: unknown
     const { ensured, comp } = await load(ctx, by, [dbId], vis, { acls: known });
     const db = store.get(dbId);
     if (!db) return refuse(400, 'not_a_database');
-    await catchUp(ctx, ensured, comp, by);
+    await catchUp(ctx, ensured, comp, SYSTEM);
     computer.touchAll(comp);
     vis.vouch(db.page.acl_id, rank);
 
@@ -588,7 +611,7 @@ export function readRows(
         return found.filter((r) => r.kind === 'row' && r.parent_id).map((r) => r.parent_id!);
       },
     });
-    await catchUp(ctx, ensured, comp, by);
+    await catchUp(ctx, ensured, comp, SYSTEM);
     computer.touchAll(comp);
 
     // Each wanted row: the cache's (live), else D1's (in the trash, or read since).
@@ -612,6 +635,10 @@ export function readRows(
     const acls = new Set<string>();
     for (const p of picked) {
       acls.add(p.db.page.acl_id);
+      for (const t of targetsOf(p.db.schema)) {
+        const acl = store.get(t)?.page.acl_id;
+        if (acl) acls.add(acl);
+      }
       for (const a of aclsOf(store, p.db.schema, [p.row], p.override ? new Map([[p.row.id, p.override]]) : undefined)) acls.add(a);
     }
     await vis.load(d1, by, acls);
@@ -639,7 +666,7 @@ export function readRows(
         return common.format === 'agent' ? agentRow(s, level, db.schema, null, actx) : idsRow(db, s, level, db.schema, null);
       });
     // A row shared on its own: its properties need the schema, but the database's name stays with the database.
-    const database = { id: db.id, title: vis.rank(db.page.acl_id) > 0 ? db.page.title : null, schema: db.schema };
+    const database = { id: db.id, title: vis.rank(db.page.acl_id) > 0 ? db.page.title : null, schema: schemaFor(store, vis, db.schema) };
     return ok(JSON.stringify(opts.one ? { database, row: out[0] } : { database, rows: out }));
   });
 }

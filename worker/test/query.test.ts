@@ -3,7 +3,7 @@ import { runQuery, type Level, type Query, type QueryRow, type Schema } from '@e
 import { beforeAll, describe, expect, it } from 'vitest';
 import type { Workspace } from '../src/databases/workspace-do';
 import type { Env } from '../src/env';
-import { bootstrapOwner, createTeamspace, insertPage, newUser, send, type Who } from './helpers';
+import { bootstrapOwner, countingDb, createTeamspace, insertPage, newUser, send, type Who } from './helpers';
 
 // Database queries, row reads and unique-ID addresses (Plan 4 Task 7): every read of row values
 // goes through the Workspace DO, which filters, sorts and groups with the shared engine, pages
@@ -353,6 +353,20 @@ describe('row reads and addresses', () => {
     const alone = await json(await send('GET', `/api/pages/${own!.id}/properties`, can));
     expect(alone.database).toMatchObject({ id: db, title: null });
     expect(alone.row).toMatchObject({ id: own!.id, title: 'Yalnız satır', level: 'view' });
+    // A relation to a database that reader cannot see names neither it nor its partner (P4-R62 M4).
+    const { id: other } = await newDb(ali, 'Görünmeyen hedef');
+    const s2 = await ops(ali, db, [{ op: 'add', property: { name: 'Bağ', type: 'relation', config: { target: other }, two_way: true, partner_name: 'Geri' } }]);
+    const bag = s2.properties.find((p) => p.name === 'Bağ')! as { id: string; config: { target: string; partner: string | null } };
+    expect(bag.config.target).toBe(other);
+    const masked = await send('GET', `/api/pages/${own!.id}/properties`, can);
+    const maskedText = await masked.text();
+    expect(maskedText).not.toContain(other);
+    expect(maskedText).not.toContain(bag.config.partner!);
+    const prop = JSON.parse(maskedText).database.schema.properties.find((p: { id: string }) => p.id === bag.id);
+    expect(prop).toMatchObject({ name: 'Bağ', type: 'relation', config: { target: null, partner: null } });
+    // A reader who sees that database too gets the full schema.
+    const full = (await json(await send('GET', `/api/pages/${own!.id}/properties`, ali))).database.schema.properties.find((p: { id: string }) => p.id === bag.id);
+    expect(full.config).toMatchObject({ target: other, partner: bag.config.partner });
     expect(await refusal(await send('GET', `/api/pages/${db}/properties`, ali))).toEqual({ status: 400, code: 'not_a_row' });
     expect(await refusal(await send('GET', `/api/pages/${r!.id}/properties?tz=Mars%2FOlympus`, ali))).toEqual({ status: 400, code: 'invalid_request' });
     // A row in the trash still reads (as GET /api/pages/:id does).
@@ -372,5 +386,168 @@ describe('row reads and addresses', () => {
     expect(await refusal(await send('GET', '/api/resolve/GOREV-2', can))).toEqual({ status: 404, code: 'page_not_found' });
     expect(await refusal(await send('GET', '/api/resolve/YOK-1', bea))).toEqual({ status: 404, code: 'page_not_found' });
     expect(await refusal(await send('GET', '/api/resolve/bozuk', bea))).toEqual({ status: 404, code: 'page_not_found' });
+  });
+});
+
+/** The rows of a query for `who`, by id. */
+async function byId(who: Who, db: string): Promise<{ text: string; rows: Map<string, RowOut> }> {
+  const res = await queryRaw(who, db);
+  expect(res.status).toBe(200);
+  const text = await res.text();
+  return { text, rows: new Map((JSON.parse(text) as Answer).rows.map((r) => [r.id, r])) };
+}
+const evictAll = () =>
+  runInDurableObject(workspaceStub(), (inst: Workspace) => {
+    for (const d of [...inst.cache.all()].map((x) => x.id)) inst.cache.evict(d);
+  });
+
+describe('masking through formulas that read other rows’ formulas (P4-R62)', () => {
+  // A self relation Rel and formulas f1..fL: fL joins the titles of the related rows, f(k) joins
+  // f(k+1) of the related rows. Rows R0 → R1 → … → RL, related in that order (so the outer rows were
+  // written first: on a cold load they come first, before the values they read), and RL has its own
+  // ACL that leaves bea out. R0's f1 reads RL's title through L hops.
+  it.each([2, 3, 4])('a %i-hop chain over a hidden row is restricted for the reader, warm and after a cold start', async (L) => {
+    const { id: db } = await newDb(ali, `Zincir ${L}`, [], [[bea, 'view']]);
+    const s1 = await ops(ali, db, [{ op: 'add', property: { name: 'Rel', type: 'relation', config: { target: db } } }]);
+    const rel = pid(s1, 'Rel');
+    const fs = [];
+    for (let k = L; k >= 1; k--) {
+      fs.push({ op: 'add', property: { name: `f${k}`, type: 'formula', config: { expression: `prop("Rel").map(current.prop("${k === L ? 'Ad' : `f${k + 1}`}")).join(",")` } } });
+    }
+    const s = await ops(ali, db, fs);
+    const titles = [...Array.from({ length: L }, (_, i) => `R${i}`), 'SIR'];
+    const made = await rows(ali, db, titles.map((t) => ({ title: t })));
+    for (let i = 0; i < L; i++) {
+      const w = await send('PATCH', `/api/pages/${made[i]!.id}/properties`, ali, { values: { [rel]: [made[i + 1]!.id] } });
+      expect(w.status, await w.clone().text()).toBe(200);
+    }
+    const hidden = made[L]!;
+    await ownAcl(hidden.id, [[ali, 'full']]);
+    const f1 = pid(s, 'f1');
+    // The owner reads the hidden title through the chain.
+    expect((await byId(ali, db)).rows.get(made[0]!.id)!.values[f1]).toEqual({ t: 'text', v: 'SIR' });
+    for (const phase of ['warm', 'cold']) {
+      if (phase === 'cold') await evictAll();
+      const { text, rows: got } = await byId(bea, db);
+      expect(text, phase).not.toContain('SIR');
+      expect(text, phase).not.toContain(hidden.id);
+      for (let i = 0; i < L; i++) expect(got.get(made[i]!.id)!.values[pid(s, `f${i + 1}`)], `${phase} R${i}.f${i + 1}`).toEqual({ t: 'error', code: 'restricted' });
+    }
+  });
+
+  it('relinking to a hidden row whose title equals the old one re-masks every formula that reads it (warm)', async () => {
+    const { id: db } = await newDb(ali, 'Aynı ad', [], [[bea, 'view']]);
+    const s1 = await ops(ali, db, [{ op: 'add', property: { name: 'Rel', type: 'relation', config: { target: db } } }]);
+    const rel = pid(s1, 'Rel');
+    const s = await ops(ali, db, [
+      { op: 'add', property: { name: 'f3', type: 'formula', config: { expression: 'prop("Rel").map(current.prop("Ad")).join(",")' } } },
+      { op: 'add', property: { name: 'f2', type: 'formula', config: { expression: 'prop("Rel").map(current.prop("f3")).join(",")' } } },
+      { op: 'add', property: { name: 'f1', type: 'formula', config: { expression: 'prop("Rel").map(current.prop("f2")).join(",")' } } },
+    ]);
+    const [a, b, c, visible, hidden] = await rows(ali, db, ['A', 'B', 'C', 'Ayni', 'Ayni'].map((t) => ({ title: t })));
+    await ownAcl(hidden!.id, [[ali, 'full']]);
+    for (const [x, y] of [[a, b], [b, c], [c, visible]] as const) {
+      expect((await send('PATCH', `/api/pages/${x!.id}/properties`, ali, { values: { [rel]: [y!.id] } })).status).toBe(200);
+    }
+    expect((await byId(bea, db)).rows.get(a!.id)!.values[pid(s, 'f1')]).toEqual({ t: 'text', v: 'Ayni' });
+    // C now relates to the hidden row: every value stays "Ayni", but each one now reads it.
+    expect((await send('PATCH', `/api/pages/${c!.id}/properties`, ali, { values: { [rel]: [hidden!.id] } })).status).toBe(200);
+    const { text, rows: got } = await byId(bea, db);
+    expect(text).not.toContain(hidden!.id);
+    for (const [row, f] of [[c, 'f3'], [b, 'f2'], [a, 'f1']] as const) expect(got.get(row!.id)!.values[pid(s, f)], `${f}`).toEqual({ t: 'error', code: 'restricted' });
+  });
+
+  it('a rollup over another database’s formula over a hidden row is restricted, warm and cold', async () => {
+    const { id: p } = await newDb(ali, 'Kaynaklar', [], [[bea, 'view']]);
+    const { id: q } = await newDb(ali, 'Aracılar', [], [[bea, 'view']]);
+    const { id: r } = await newDb(ali, 'Özetler', [], [[bea, 'view']]);
+    const sq = await ops(ali, q, [{ op: 'add', property: { name: 'Kaynak', type: 'relation', config: { target: p } } }]);
+    const sq2 = await ops(ali, q, [{ op: 'add', property: { name: 'Adı', type: 'formula', config: { expression: 'prop("Kaynak").map(current.prop("Ad")).join(",")' } } }]);
+    const sr = await ops(ali, r, [{ op: 'add', property: { name: 'Aracı', type: 'relation', config: { target: q } } }]);
+    const sr2 = await ops(ali, r, [{ op: 'add', property: { name: 'Özet', type: 'rollup', config: { relation: pid(sr, 'Aracı'), target: pid(sq2, 'Adı'), function: 'show_original' } } }]);
+    // The outer row first, so a cold load meets it before the values it reads.
+    const [outer] = await rows(ali, r, [{ title: 'Dış' }]);
+    const [mid] = await rows(ali, q, [{ title: 'Orta' }]);
+    const [secret] = await rows(ali, p, [{ title: 'SIR' }]);
+    expect((await send('PATCH', `/api/pages/${outer!.id}/properties`, ali, { values: { [pid(sr, 'Aracı')]: [mid!.id] } })).status).toBe(200);
+    expect((await send('PATCH', `/api/pages/${mid!.id}/properties`, ali, { values: { [pid(sq, 'Kaynak')]: [secret!.id] } })).status).toBe(200);
+    await ownAcl(secret!.id, [[ali, 'full']]);
+    const ozet = pid(sr2, 'Özet');
+    expect((await byId(ali, r)).rows.get(outer!.id)!.values[ozet]).toEqual({ t: 'list', v: [{ t: 'text', v: 'SIR' }] });
+    for (const phase of ['warm', 'cold']) {
+      if (phase === 'cold') await evictAll();
+      const { text, rows: got } = await byId(bea, r);
+      expect(text, phase).not.toContain('SIR');
+      expect(got.get(outer!.id)!.values[ozet], phase).toEqual({ t: 'error', code: 'restricted' });
+    }
+  });
+});
+
+describe('reads and write answers, their D1 work (P4-R62)', () => {
+  it('a query’s catch-up writes name the system, not the reader', async () => {
+    const { id: db } = await newDb(ali, 'Sistem', [], [[bea, 'view']]);
+    const s = await ops(ali, db, [{ op: 'add', property: { name: 'Ünlem', type: 'formula', config: { expression: 'prop("Ad") + "!"' } } }]);
+    const [r] = await rows(ali, db, [{ title: 'Eski' }]);
+    await query(bea, db);
+    const seq = (await e.DB.prepare('SELECT COALESCE(MAX(seq), 0) AS s FROM changes').first<number>('s'))!;
+    // A title written past the DO: the reader's query recomputes the formula and logs it.
+    await e.DB.prepare(`UPDATE pages SET title = 'Yeni', search_title = 'yeni' WHERE id = ?`).bind(r!.id).run();
+    expect((await query(bea, db)).rows[0]!.values[pid(s, 'Ünlem')]).toEqual({ t: 'text', v: 'Yeni!' });
+    const logged = (await e.DB.prepare('SELECT kind, actor_id FROM changes WHERE seq > ? ORDER BY seq').bind(seq).all<{ kind: string; actor_id: string }>()).results;
+    expect(logged).toEqual([{ kind: 'computed', actor_id: 'system' }]);
+  });
+
+  it('a warm value write masks its answer within its 2 D1 calls, also when it relates to rows of other ACLs', async () => {
+    const { id: target } = await newDb(ali, 'Hedefler', [], [[can, 'view']]);
+    const [open_, secret] = await rows(ali, target, [{ title: 'Açık' }, { title: 'Gizli' }]);
+    await ownAcl(secret!.id, [[ali, 'full']]);
+    const { id: db } = await newDb(ali, 'Yazılan', [{ name: 'Not', type: 'number' }], [[can, 'edit_content']]);
+    const s1 = await ops(ali, db, [{ op: 'add', property: { name: 'Hedef', type: 'relation', config: { target } } }]);
+    const s = await ops(ali, db, [{ op: 'add', property: { name: 'Adlar', type: 'formula', config: { expression: 'prop("Hedef").map(current.prop("Ad")).join(",")' } } }]);
+    const [row] = await rows(ali, db, [{ title: 'Satır', values: { [pid(s1, 'Hedef')]: [open_!.id, secret!.id] } }]);
+    // Warm up the DO (the write's databases and the writer's ranks on their ACLs are known).
+    expect((await send('PATCH', `/api/pages/${row!.id}/properties`, can, { values: { [pid(s, 'Not')]: 1 } })).status).toBe(200);
+    const out = await runInDurableObject(workspaceStub(), async (inst: Workspace) => {
+      const holder = inst as unknown as { env: Env };
+      const real = holder.env;
+      const counted = countingDb(real.DB);
+      holder.env = { ...real, DB: counted.db };
+      try {
+        const r = await inst.writeValues({ id: can.id, role: can.role }, row!.id, { [pid(s, 'Not')]: 2 });
+        return { r, calls: counted.calls() };
+      } finally {
+        holder.env = real;
+      }
+    });
+    expect(out.r.ok).toBe(true);
+    expect(out.calls).toBe(2);
+    const text = (out.r as { value: string }).value;
+    expect(text).not.toContain(secret!.id);
+    expect(text).not.toContain('Gizli');
+    const answer = JSON.parse(text).row as RowOut;
+    expect(answer.values[pid(s1, 'Hedef')]).toEqual([open_!.id, { hidden: 1 }]);
+    expect(answer.values[pid(s, 'Adlar')]).toEqual({ t: 'error', code: 'restricted' });
+
+    // An agent's write (MCP, Task 8: names, answered by name) reuses the same ranks: 2 calls, masked.
+    const agent = await runInDurableObject(workspaceStub(), async (inst: Workspace) => {
+      const holder = inst as unknown as { env: Env };
+      const real = holder.env;
+      const counted = countingDb(real.DB);
+      holder.env = { ...real, DB: counted.db };
+      try {
+        const r = await inst.writeValues({ id: can.id, role: can.role }, row!.id, { Not: 3 }, { agent: { origin: 'https://ernation.test' } });
+        return { r, calls: counted.calls() };
+      } finally {
+        holder.env = real;
+      }
+    });
+    expect(agent.r.ok).toBe(true);
+    expect(agent.calls).toBe(2);
+    const agentText = (agent.r as { value: string }).value;
+    expect(agentText).not.toContain(secret!.id);
+    expect(agentText).not.toContain('Gizli');
+    const agentRow = JSON.parse(agentText).row as { properties: Record<string, unknown>; hidden_pages: Record<string, number> };
+    expect(agentRow.properties).toMatchObject({ Not: 3, Hedef: [`https://ernation.test/p/${open_!.id}`], Adlar: { error: 'restricted' } });
+    expect(agentRow.hidden_pages).toEqual({ Hedef: 1 });
   });
 });

@@ -92,6 +92,8 @@ const top = async () => (await e.DB.prepare(`SELECT COALESCE(MAX(seq), 0) AS s F
 const changesSince = async (seq: number) =>
   (await e.DB.prepare('SELECT page_id, kind FROM changes WHERE seq > ? ORDER BY seq').bind(seq).all<{ page_id: string; kind: string }>()).results;
 const workspaceStub = () => e.WORKSPACE.get(e.WORKSPACE.idFromName('workspace'));
+/** Makes the pending recompute retry due now (the alarm leaves a retry alone before its time, P4-R62 M3). */
+const retryDue = () => runInDurableObject(workspaceStub(), (inst: Workspace) => (inst as unknown as { ctx: DurableObjectState }).ctx.storage.put('pending_recompute_at', 0));
 const text = (t: string) => [{ type: 'text', text: t, styles: {} }];
 const sorted = (ids: string[]) => [...ids].sort();
 
@@ -765,6 +767,7 @@ describe('the recompute after a schema change', () => {
     const kat = (out as { value: { schema: Schema } }).value.schema.properties.find((p) => p.name === 'Kat')!.id;
     expect((await stored(row!.id)).computed[kat]).toBeUndefined();
     expect(await runInDurableObject(workspaceStub(), (inst: Workspace) => (inst as unknown as { ctx: DurableObjectState }).ctx.storage.get('pending_recompute'))).toEqual([db]);
+    await retryDue();
     expect(await runDurableObjectAlarm(workspaceStub())).toBe(true);
     expect((await stored(row!.id)).computed[kat]).toEqual({ t: 'number', v: 12 });
     expect(await runInDurableObject(workspaceStub(), (inst: Workspace) => (inst as unknown as { ctx: DurableObjectState }).ctx.storage.get('pending_recompute'))).toBeUndefined();
@@ -787,7 +790,10 @@ describe('the recompute retries', () => {
     });
     expect(out.ok).toBe(true);
     const kat = (out as { value: { schema: Schema } }).value.schema.properties.find((p) => p.name === 'Kat')!.id;
-    for (let i = 0; i < 8; i++) expect(await runDurableObjectAlarm(workspaceStub()), `alarm ${i + 1}`).toBe(true);
+    for (let i = 0; i < 8; i++) {
+      await retryDue();
+      expect(await runDurableObjectAlarm(workspaceStub()), `alarm ${i + 1}`).toBe(true);
+    }
     // Given up: no alarm left, still pending.
     expect(await runDurableObjectAlarm(workspaceStub())).toBe(false);
     expect(await runInDurableObject(workspaceStub(), (inst: Workspace) => storage(inst).get('pending_recompute'))).toEqual([db]);
@@ -798,6 +804,7 @@ describe('the recompute retries', () => {
       c.recompute = c.realRecompute!;
     });
     await ops(ali, db, [{ op: 'add', property: { name: 'Not', type: 'rich_text' } }]);
+    await retryDue();
     expect(await runDurableObjectAlarm(workspaceStub())).toBe(true);
     expect((await stored(row!.id)).computed[kat]).toEqual({ t: 'number', v: 10 });
     expect(await runInDurableObject(workspaceStub(), (inst: Workspace) => storage(inst).get('pending_recompute'))).toBeUndefined();

@@ -168,6 +168,32 @@ describe('live database notices', () => {
     fresh.close();
   });
 
+  it('an alarm for a socket leaves a pending recompute retry alone until it is due (P4-R62 M3)', async () => {
+    const { id: db } = await newDb(ali, 'Erken', [], [[bea, 'view']]);
+    const later = Date.now() + 10 * 60_000;
+    // A retry 10 minutes away; the alarm comes now for a socket (which closed on its own meanwhile).
+    await runInDurableObject(workspaceStub(), async (_inst: Workspace, state: DurableObjectState) => {
+      await state.storage.put({ pending_recompute: [db], pending_recompute_tries: 2, pending_recompute_at: later });
+    });
+    const live = await connect(db, bea);
+    live.close();
+    await until(() => live.closed !== null, 3000, 'the socket to close');
+    // An alarm set for a socket's expiry, run before the retry's time.
+    await runInDurableObject(workspaceStub(), (_inst: Workspace, state: DurableObjectState) => state.storage.setAlarm(Date.now() + 60_000));
+    expect(await runDurableObjectAlarm(workspaceStub())).toBe(true);
+    const left = await runInDurableObject(workspaceStub(), async (_inst: Workspace, state: DurableObjectState) => ({
+      pending: await state.storage.get('pending_recompute'),
+      tries: await state.storage.get('pending_recompute_tries'),
+      at: await state.storage.get('pending_recompute_at'),
+      alarm: await state.storage.getAlarm(),
+    }));
+    expect(left).toEqual({ pending: [db], tries: 2, at: later, alarm: later });
+    await runInDurableObject(workspaceStub(), async (_inst: Workspace, state: DurableObjectState) => {
+      await state.storage.delete(['pending_recompute', 'pending_recompute_tries', 'pending_recompute_at']);
+      await state.storage.deleteAlarm();
+    });
+  });
+
   it('a reconnect after the person lost access → 404', async () => {
     const { id: db, parent } = await newDb(ali, 'Erişimi giden', [], [[bea, 'view']]);
     const live = await connect(db, bea);

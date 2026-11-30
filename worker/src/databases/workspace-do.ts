@@ -55,8 +55,8 @@ export class Workspace extends DurableObject {
   /** A call's context for rows.ts and query.ts: it collects the databases the call moved, and masks write answers per writer. */
   private rowsCtx(): RowsCtx {
     const ctx: RowsCtx = { d1: this.d1, store: this.cache, computer: this.computer, usersAt: this.usersAt, moved: new Map() };
-    ctx.present = (by, db, rows, vouched, schema) => presentRows(ctx, by, db, rows, vouched, schema);
-    ctx.presentAgent = (by, db, rows, vouched, schema, origin) => presentAgentRows(ctx, by, db, rows, vouched, schema, origin);
+    ctx.present = (by, db, rows, vouched, schema, known) => presentRows(ctx, by, db, rows, vouched, schema, known);
+    ctx.presentAgent = (by, db, rows, vouched, schema, known, origin) => presentAgentRows(ctx, by, db, rows, vouched, schema, known, origin);
     return ctx;
   }
 
@@ -168,20 +168,21 @@ export class Workspace extends DurableObject {
 
   /**
    * Closes live sockets older than DB_LIVE_MAX_MS (code 4000), then retries the pending recomputes
-   * (every row of those databases) unless the alarm came for a socket before the retry was due; on
+   * (every row of those databases) once their retry is due (an alarm for a socket leaves it); on
    * failure again later, the wait doubling up to 15 minutes, at most RETRY_MAX_TRIES times. Then it
    * logs once and stops; the recompute stays pending (the next schema change retries it, a fresh
    * load reconciles the rows). The next alarm is the earliest of what is left.
    */
   async alarm(): Promise<void> {
     const now = Date.now();
-    const closed = expireLive(this.ctx, now, this.liveMax);
+    expireLive(this.ctx, now, this.liveMax);
     const ctx = this.rowsCtx();
     await this.lock(async () => {
       const pending = (await this.ctx.storage.get<string[]>(PENDING_KEY)) ?? [];
       if (pending.length === 0) return;
+      // Never before its time (P4-R62 M3): an alarm for a socket, closed meanwhile or not, leaves the backoff alone.
       const due = (await this.ctx.storage.get<number>(PENDING_AT_KEY)) ?? null;
-      if (due === null || (closed > 0 && due > now)) return;
+      if (due === null || due > now) return;
       try {
         await reconcile(ctx, pending, { id: 'system' }, { all: true });
         await this.ctx.storage.delete([PENDING_KEY, PENDING_TRIES_KEY, PENDING_AT_KEY]);
