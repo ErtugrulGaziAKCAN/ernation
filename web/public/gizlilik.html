@@ -32,14 +32,17 @@
         <li>E-posta adresin ve adın.</li>
         <li>Google ile giriş yaptıysan Google hesap kimliğin.</li>
         <li>Yazdığın içerik: sayfalar, yorumlar ve paylaşımlar.</li>
-        <li>Oturumların (giriş yaptığın tarayıcılar).</li>
+        <li>Oturum kayıtların: giriş yaptığın her tarayıcı ya da masaüstü uygulaması için oluşturulma, son kullanım ve bitiş zamanı. Çıkış yapınca silinir; süresi dolanlar günlük temizlikte silinir.</li>
+        <li>IP adresine göre tutulan günlük sayaçlar: kayıt istekleri ve bağlayıcı (MCP istemcisi) kayıtları için, kötüye kullanımı sınırlamak üzere. Gün bitince ilk günlük temizlikte silinir.</li>
+        <li>Hatalı giriş sayaçları (e-postaya göre); bir gün hatasız geçince silinir.</li>
       </ul>
       <h2>Neden</h2>
       <p>Yalnızca çalışma alanını çalıştırmak için.</p>
       <h2>Paylaşım</h2>
       <p>Verini satmayız, reklam göstermeyiz ve üçüncü taraflarla paylaşmayız. İstisna yalnızca barındırma için Cloudflare ve Google ile giriş seçeneğidir.</p>
       <h2>Silme</h2>
-      <p>Hesabının silinmesini çalışma alanı sahibinden iste; hesabı sahip siler.</p>
+      <p>Çalışma alanı sahibi bir hesabı devre dışı bırakabilir: giriş kapanır, veriler kalır. Hesabının ve verilerinin tamamen silinmesini sahipten iste; sahip isteğin üzerine siler.</p>
+      <p>Onay bekleyen bir katılma isteği reddedilirse hesap hemen silinir; karar verilmeyen istekler 30 gün sonra kendiliğinden silinir.</p>
       <h2>İletişim</h2>
       <p>Sorular için <a href="https://github.com/ErtugrulGaziAKCAN/ernation/issues">https://github.com/ErtugrulGaziAKCAN/ernation/issues</a> adresinden bir konu aç.</p>
     </section>
@@ -51,14 +54,17 @@
         <li>Your email address and name.</li>
         <li>Your Google account id, if you sign in with Google.</li>
         <li>The content you write: pages, comments and shares.</li>
-        <li>Your sessions (the browsers you are signed in on).</li>
+        <li>Your session records: for each browser or desktop app you sign in on, when it was created, last used and when it expires. Signing out deletes it; expired ones are deleted by the daily cleanup.</li>
+        <li>Daily counters keyed by IP address, for sign-up requests and connector (MCP client) registrations, to limit abuse. They are deleted by the first daily cleanup after their day ends.</li>
+        <li>Failed sign-in counters (by email); deleted after a day without failures.</li>
       </ul>
       <h2>Why</h2>
       <p>Only to run the workspace.</p>
       <h2>Sharing</h2>
       <p>We do not sell your data, show ads or share it with third parties. The only exceptions are Cloudflare, which hosts the service, and Google sign-in.</p>
       <h2>Deletion</h2>
-      <p>Ask the workspace owner to delete your account; the owner deletes it.</p>
+      <p>The workspace owner can deactivate an account: sign-in stops, the data stays. Ask the owner to delete your account and its data completely; the owner deletes it on request.</p>
+      <p>A rejected join request deletes the account at once; requests nobody decides on are deleted automatically after 30 days.</p>
       <h2>Contact</h2>
       <p>For questions, open an issue at <a href="https://github.com/ErtugrulGaziAKCAN/ernation/issues">https://github.com/ErtugrulGaziAKCAN/ernation/issues</a>.</p>
     </section>

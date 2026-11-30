@@ -8,7 +8,7 @@ Bu repoda yalnız kod durur; veri ve anahtarlar Cloudflare'dedir, repoya girmez.
 
 Mac ve Windows uygulaması: <https://github.com/ErtugrulGaziAKCAN/ernation/releases/latest>
 
-- **macOS:** `ErNation-<sürüm>-mac-universal.zip` dosyasını açın, `ErNation.app`'i Applications klasörüne taşıyın. Uygulama imzasız olduğu için ilk açılışta sağ tıklayıp **Open** (Aç) deyin.
+- **macOS:** `ErNation-<sürüm>-mac-universal.zip` dosyasını açın ve `ErNation.app`'i **önce** Applications klasörüne taşıyın (yerinde açılırsa macOS onu geçici bir kopyadan çalıştırır, kendi kendini güncelleyemez). Uygulama Apple'a kayıtlı bir imza taşımadığı için ilk açılış engellenirse: **System Settings › Privacy & Security** › **Open Anyway** (macOS 15'te sağ tık › Open artık işe yaramaz) ya da Terminal'de `xattr -dr com.apple.quarantine /Applications/ErNation.app`.
 - **Windows:** `ErNation-<sürüm>-win-x64.exe` dosyasını çalıştırın; SmartScreen uyarırsa **More info › Run anyway**.
 
 Ayrıntı: [docs/KURULUM.md](docs/KURULUM.md) §9.
