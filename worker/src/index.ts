@@ -115,13 +115,20 @@ async function serve(request: Request, env: Env, ctx: ExecutionContext): Promise
   return providerFor(url.origin, appHandler).fetch(request, requestEnv, ctx);
 }
 
-// One pass of the whole request path over a route that touches no binding, at global scope. A fresh
-// isolate's first request otherwise pays for it: Hono compiles its route matcher (SmartRouter picks a
-// router, RegExpRouter builds its regexes) on the first match, the OAuth provider validates its options
-// and sets up its classes, and the first JSON Response is built (5.5 ms in Node against 0.2 warm; the
-// Worker's free plan allows 10 ms of CPU per request; Plan 4 Task 0, ruling P4-R46). It leaves one
-// cached provider for the made-up origin (1 of its 8 slots). Measured by scripts/first-request.mjs.
-void handleFetch(new Request('https://warm-up.invalid/api/health'), {} as Env, { waitUntil() {}, passThroughOnException() {} } as unknown as ExecutionContext).catch(() => {});
+// Pure computation a fresh isolate's first request would otherwise do, done at global scope (the
+// startup limit counts it, not the 10 ms of a request; Plan 4 Task 0, ruling P4-R58). Hono compiles
+// its route matcher (SmartRouter picks a router, RegExpRouter builds its regexes) on the first match:
+// ~1.5 ms of CPU in Node. Nothing here may create a Response, fetch, use crypto randomness or a timer:
+// workerd refuses those at global scope ("Disallowed operation called within global scope").
+// Measured by scripts/first-request.mjs.
+try {
+  app.router.match('GET', '/api/health');
+  // The OAuth provider validates its options and sets up its classes in its constructor (~0.7 ms);
+  // it takes one of providerFor's 8 cached slots for a made-up origin.
+  providerFor('https://warm-up.invalid', appHandler);
+} catch (e) {
+  console.error(e);
+}
 
 export default {
   fetch: handleFetch,
