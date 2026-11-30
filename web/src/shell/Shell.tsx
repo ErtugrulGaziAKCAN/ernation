@@ -16,7 +16,7 @@ import { Sidebar } from './Sidebar';
 import { sidebarLayout } from './sidebar-prefs';
 import { recentsStore } from './recents-store';
 import { Tabs } from './Tabs';
-import { shellShortcut, type ShellAction } from './shortcuts';
+import { ignoresRepeat, modalOpen, shellShortcut, type ShellAction } from './shortcuts';
 import { initTabs, tabsStore, useTabs } from './tabs-store';
 import { Topbar } from './Topbar';
 import { startTreeSync, useTree } from './tree-store';
@@ -138,6 +138,8 @@ export function Shell({ user }: { user: User }) {
     const onKey = (e: KeyboardEvent) => {
       const action = shellShortcut(e, platform);
       if (action) {
+        if (modalOpen(document)) return;
+        if (ignoresRepeat(action, e)) return void e.preventDefault();
         if (runShellAction(action, user, shown.current.page, shown.current.model)) e.preventDefault();
         return;
       }

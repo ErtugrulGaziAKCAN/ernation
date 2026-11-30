@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { describe, expect, it } from 'vitest';
-import { findRanges } from '../src/editor/find';
+import { findRanges, foldText, matchText } from '../src/editor/find';
 
 // Find in page (Plan 3 Task 11): the matches of a query in the page's text, as DOM ranges over
 // its text nodes. Matching ignores case the language's way (Turkish İ/i, I/ı), runs across inline
@@ -57,5 +57,48 @@ describe('findRanges', () => {
     const root = dom('<p>Bir şey</p>');
     expect(findRanges(root, '', 'tr')).toEqual([]);
     expect(findRanges(root, '   ', 'tr')).toEqual([]);
+  });
+
+  it('matches under either the Turkish or the English folding (fix round 1, 12)', () => {
+    const root = dom('<p>Ayrıntılar INFO kutusunda, İstanbul ve ISTANBUL için.</p>');
+    // Turkish folds "INFO" to "ınfo"; the English folding still finds it in the Turkish interface.
+    expect(findRanges(root, 'info', 'tr').map((r) => r.toString())).toEqual(['INFO']);
+    // English folds "İstanbul" to "i̇stanbul"; the Turkish folding still finds it in the English interface.
+    expect(findRanges(root, 'istanbul', 'en').map((r) => r.toString())).toEqual(['İstanbul', 'ISTANBUL']);
+    expect(findRanges(root, 'istanbul', 'tr').map((r) => r.toString())).toEqual(['İstanbul', 'ISTANBUL']);
+    // Both foldings agree elsewhere: one match each, not two.
+    expect(findRanges(root, 'için', 'tr').map((r) => r.toString())).toEqual(['için']);
+  });
+
+  it('keeps exact offsets when the folding grows the text (English İ → i + combining dot)', () => {
+    // A whole-string fold that grows gets a map back to its source units.
+    expect(foldText('İz', 'en-US')).toEqual({ folded: 'i̇z', from: [0, 0, 1] });
+    expect(foldText('Iz', 'tr-TR')).toEqual({ folded: 'ız', from: null });
+    const text = 'İİ İzmir İİ zmir';
+    // Every "zmir" maps back to its own source characters.
+    expect(matchText(text, 'zmir', 'en')).toEqual([
+      [4, 8],
+      [12, 16],
+    ]);
+    expect(matchText(text, 'izmir', 'tr')).toEqual([[3, 8]]);
+  });
+
+  it('folds and matches 400k characters of page text in under 20 ms', () => {
+    const line = (k: number) => `Toplantı notları ${k}: İstanbul ofisi, INFO kutusu ve ılık çay; Şubat raporu hazır. `;
+    const blocks: string[] = [];
+    let size = 0;
+    for (let k = 0; size < 400_000; k++) {
+      const b = line(k).repeat(2);
+      blocks.push(b);
+      size += b.length;
+    }
+    // Warm the engine's case tables first, then time a full search the way the find bar runs it.
+    for (const b of blocks.slice(0, 50)) matchText(b, 'not', 'tr');
+    const t0 = performance.now();
+    let found = 0;
+    for (const b of blocks) found += matchText(b, 'istanbul', 'tr').length + 0;
+    const ms = performance.now() - t0;
+    expect(found).toBe(blocks.length * 2);
+    expect(ms).toBeLessThan(20);
   });
 });

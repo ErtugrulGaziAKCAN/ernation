@@ -85,6 +85,9 @@ test("the other person's avatar shows in the topbar and at their block; a click 
   const avatar = presenceOf(owner).getByRole('button', { name: 'Üye Kişi bakıyor' });
   await expect(avatar).toBeVisible();
   await expect(avatar).toHaveAttribute('title', 'Üye Kişi bakıyor');
+  // The member has not clicked into the page: no cursor to go to, and a click says so.
+  await avatar.click();
+  await expect(owner.getByText('Üye Kişi bu sayfada ama imleci görünmüyor', { exact: true })).toBeVisible();
   await expect(presenceOf(owner).getByRole('button')).toHaveCount(1);
   await expect(presenceOf(member).getByRole('button', { name: 'Sahip Kişi bakıyor' })).toBeVisible();
   // The same person in a second tab is still one avatar.
@@ -215,6 +218,62 @@ test('⌘L copies the page link', async () => {
   await expect.poll(clipboard).toBe(link);
   // The key typed nothing into the code.
   await expect(bodyOf(owner).locator('.bn-block-content[data-content-type="codeBlock"] code')).toHaveText('const kod = 1;');
+});
+
+test('with a dialog open the shell keys stay off', async () => {
+  const first = await newPage('Pencere arkası');
+  const second = await newPage('Pencere önü', first);
+  await open(owner, second);
+  await owner.getByTestId('topbar').getByRole('button', { name: 'Pencere arkası' }).click();
+  await expect(owner).toHaveURL(new RegExp(`/p/${first}$`));
+  // Ayarlar is a modal dialog: ⌘F and ⌘[ leave the page behind it alone, and the focus stays in it.
+  await owner.getByTestId('sidebar').getByRole('button', { name: /^Ayarlar/ }).click();
+  const dialog = owner.getByRole('dialog', { name: 'Ayarlar' });
+  await expect(dialog).toBeVisible();
+  await owner.keyboard.press(`${MOD}+f`);
+  await owner.waitForTimeout(300);
+  await expect(findBar(owner)).toHaveCount(0);
+  expect(await dialog.evaluate((d) => d.contains(document.activeElement))).toBe(true);
+  await owner.keyboard.press(`${MOD}+BracketLeft`);
+  await owner.waitForTimeout(300);
+  await expect(owner).toHaveURL(new RegExp(`/p/${first}$`));
+  await expect(dialog).toBeVisible();
+  await owner.keyboard.press('Escape');
+  await expect(dialog).toHaveCount(0);
+});
+
+test('AltGr+8 and AltGr+9 type "[" and "]" on Windows: no back or forward, and "[[" opens the page-link menu', async ({ browser }) => {
+  const first = await newPage('AltGr arkası');
+  const second = await newPage('AltGr önü', first);
+  // A Windows browser (Ctrl is the command key; AltGr arrives as Ctrl+Alt), signed in as the owner.
+  const ctx = await browser.newContext({ locale: 'tr-TR', viewport: { width: 1280, height: 800 }, storageState: await ownerCtx.storageState() });
+  await ctx.addInitScript(() => Object.defineProperty(Navigator.prototype, 'platform', { get: () => 'Win32' }));
+  const win = await ctx.newPage();
+  watch(win, 'owner');
+  await open(win, second);
+  await win.getByTestId('topbar').getByRole('button', { name: 'AltGr arkası' }).click();
+  await expect(win).toHaveURL(new RegExp(`/p/${first}$`));
+  await expect(editorOf(win)).toHaveAttribute('data-synced', 'true', { timeout: 15_000 });
+  await bodyOf(win).locator('.bn-inline-content').first().click();
+  const prevented = await win.evaluate(() =>
+    (['[', ']', '['] as const).map((key, i) => {
+      const e = new KeyboardEvent('keydown', { key, code: i === 1 ? 'Digit9' : 'Digit8', ctrlKey: true, altKey: true, bubbles: true, cancelable: true });
+      document.activeElement!.dispatchEvent(e);
+      return e.defaultPrevented;
+    }),
+  );
+  expect(prevented).toEqual([false, false, false]);
+  await win.waitForTimeout(300);
+  await expect(win).toHaveURL(new RegExp(`/p/${first}$`));
+  // Ctrl+[ (no Alt) is still back there.
+  await win.keyboard.press('Control+BracketLeft');
+  await expect(win).toHaveURL(new RegExp(`/p/${second}$`));
+  await expect(editorOf(win)).toHaveAttribute('data-synced', 'true', { timeout: 15_000 });
+  await bodyOf(win).locator('.bn-inline-content').first().click();
+  await win.keyboard.type('[[AltGr');
+  await expect(win.getByTestId('suggestion-menu').getByRole('group', { name: 'Sayfaya bağlantı' })).toBeVisible();
+  await win.keyboard.press('Escape');
+  await ctx.close();
 });
 
 test('⌘[ and ⌘] go back and forward between pages', async () => {

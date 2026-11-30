@@ -117,21 +117,27 @@ export async function copyLink(id: string) {
   }
 }
 
+/** Counts ⌘⇧L presses, so a failed save knows whether a newer press came since. */
+let themeToggles = 0;
+
 /**
  * ⌘⇧L: the other one of light and dark, from the theme on screen. It is the account's theme
  * (Ayarlar > Tercihler), shown at once and saved in the background; a refused save puts the
- * one before back.
+ * one before back, unless another ⌘⇧L came since (that newer choice stands).
  */
 export async function toggleTheme(user: User) {
   const before = user.prefs ?? {};
   const next = resolvedTheme() === 'dark' ? 'light' : 'dark';
+  const press = ++themeToggles;
   setTheme(next);
   updateMe({ prefs: { ...before, theme: next } });
   try {
     await api.patchUser(user.id, { prefs: { theme: next } });
   } catch (e) {
-    setTheme(before.theme ?? 'system');
-    updateMe({ prefs: before });
+    if (press === themeToggles) {
+      setTheme(before.theme ?? 'system');
+      updateMe({ prefs: before });
+    }
     toast(errorText(e));
   }
 }

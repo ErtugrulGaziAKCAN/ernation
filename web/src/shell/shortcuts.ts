@@ -20,7 +20,10 @@ export type ShellAction =
 export function shellShortcut(e: KeyLike, platform: Platform): ShellAction | null {
   const mod = platform === 'mac' ? e.metaKey && !e.ctrlKey : e.ctrlKey && !e.metaKey;
   if (!mod) return null;
-  // "[" and "]": the typed character (⌥8 on a Turkish Mac keyboard), or the physical key under another layout.
+  // "[" and "]": the typed character, or the physical key under another layout. ⌥ only counts on a
+  // Mac (⌘⌥8 types "[" on a Turkish Mac keyboard). Elsewhere Ctrl+Alt is AltGr, which types "[" and
+  // "]" on Turkish-Q, German and many other layouts: that is typing, never a shortcut.
+  if (e.altKey && platform !== 'mac') return null;
   if (!e.shiftKey && (e.key === '[' || (e.code === 'BracketLeft' && !e.altKey))) return 'back';
   if (!e.shiftKey && (e.key === ']' || (e.code === 'BracketRight' && !e.altKey))) return 'forward';
   if (e.altKey) return null;
@@ -35,3 +38,16 @@ export function shellShortcut(e: KeyLike, platform: Platform): ShellAction | nul
   if (letter === 'n') return 'newPage';
   return null;
 }
+
+/** Actions a held key does not repeat: one page per press of ⌘N, one step per ⌘[ / ⌘] / ⌘⇧U. */
+const ONCE = new Set<ShellAction>(['newPage', 'back', 'forward', 'parent']);
+
+/** True when a key repeat of `action` (the key held down) must do nothing (it is still kept from the browser). */
+export const ignoresRepeat = (action: ShellAction, e: { repeat?: boolean }): boolean => !!e.repeat && ONCE.has(action);
+
+/**
+ * True while a modal dialog (Ayarlar, a teamspace window, a confirmation) is open: the shell's keys
+ * then do nothing and are left to the browser, so the page behind the dialog neither navigates nor
+ * takes the focus out of it.
+ */
+export const modalOpen = (doc: Document): boolean => !!doc.querySelector('[aria-modal="true"]');

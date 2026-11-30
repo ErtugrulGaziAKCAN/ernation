@@ -351,6 +351,11 @@ export const tr = {
     editing: (name: string) => `${name} düzenliyor`,
     viewing: (name: string) => `${name} bakıyor`,
     more: (n: number) => `+${n}`,
+    moreLabel: (n: number) => `${n} kişi daha`,
+    others: 'Sayfadaki diğer kişiler',
+    editingShort: 'düzenliyor',
+    viewingShort: 'bakıyor',
+    noCursor: (name: string) => `${name} bu sayfada ama imleci görünmüyor`,
   },
   /** Find in page, ⌘F (web/src/editor/FindBar.tsx). */
   find: {

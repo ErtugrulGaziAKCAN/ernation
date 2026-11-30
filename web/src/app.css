@@ -634,10 +634,48 @@ body.resizing {
   background: var(--button-hover);
 }
 .presence-more {
-  padding: 0 4px;
+  height: 28px;
+  padding: 0 6px;
+  border-radius: var(--radius-control);
   color: var(--text-secondary);
   font-size: var(--ui-small);
   font-weight: 600;
+}
+.presence-more:hover,
+.presence-more[aria-expanded='true'] {
+  background: var(--button-hover);
+}
+/* "+N" opens the list of the other people (a popover). */
+.presence-list {
+  min-width: 220px;
+  margin: 0;
+  padding: 4px;
+  list-style: none;
+}
+.presence-list-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  height: 32px;
+  padding: 0 8px;
+  border-radius: var(--radius-control);
+  color: var(--text);
+  font-size: 14px;
+  text-align: left;
+}
+.presence-list-row:hover {
+  background: var(--bg-hover);
+}
+.presence-list-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.presence-list-status {
+  margin-left: auto;
+  color: var(--text-secondary);
+  font-size: var(--ui-small);
 }
 
 /* Find in page (editor/FindBar.tsx): a bar over the page's top right; the matches are painted
@@ -685,6 +723,21 @@ body.resizing {
   font-size: var(--ui-small);
   text-align: right;
   white-space: nowrap;
+}
+/* Without the Highlight API (older Safari): boxes over the matches, outside the page's DOM, letting
+   every click through; translucent, so the text under them stays readable. */
+.find-overlay {
+  pointer-events: none;
+}
+.find-mark {
+  position: fixed;
+  border-radius: 2px;
+  background: var(--yellow-bg3);
+  opacity: 0.5;
+  pointer-events: none;
+}
+.find-mark.current {
+  background: var(--orange-bg3);
 }
 ::highlight(ern-find) {
   background-color: var(--yellow-bg3);

@@ -1,6 +1,8 @@
 import { useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from 'react';
-import { useT, type Messages } from '../i18n';
+import { messages, useT, type Messages } from '../i18n';
 import { Avatar } from '../ui/Avatar';
+import { Popover } from '../ui/Popover';
+import { toast } from '../ui/toast';
 import type { Room } from './room';
 
 // Who else is on the page (Plan 3 Task 11). The room stamps every awareness state with its
@@ -83,11 +85,15 @@ export type PagePresence = { people: PresencePerson[]; reveal(uid: string): void
 const pages = new Map<string, PagePresence>();
 const listeners = new Set<() => void>();
 
-function publish(pageId: string, value: PagePresence | null) {
+/** The live editor hands the page's presence to the topbar (null: the editor closed). */
+export function publishPresence(pageId: string, value: PagePresence | null) {
   if (value) pages.set(pageId, value);
   else pages.delete(pageId);
   for (const l of [...listeners]) l();
 }
+
+/** The page's presence as published now. */
+export const pagePresence = (pageId: string): PagePresence | null => pages.get(pageId) ?? null;
 
 function usePagePresence(pageId: string): PagePresence | null {
   return useSyncExternalStore(
@@ -104,6 +110,7 @@ function usePagePresence(pageId: string): PagePresence | null {
 export function Presence({ pageId }: { pageId: string }) {
   const m = useT();
   const presence = usePagePresence(pageId);
+  const [list, setList] = useState<HTMLElement | null>(null);
   if (!presence || presence.people.length === 0) return null;
   const { shown, more } = splitAvatars(presence.people);
   return (
@@ -117,15 +124,49 @@ export function Presence({ pageId }: { pageId: string }) {
         );
       })}
       {more.length > 0 && (
-        <span className="presence-more" title={more.map((p) => labelOf(m, p)).join(', ')}>
+        <button
+          type="button"
+          className="presence-more"
+          aria-label={m.presence.moreLabel(more.length)}
+          title={more.map((p) => labelOf(m, p)).join(', ')}
+          aria-haspopup="dialog"
+          aria-expanded={!!list}
+          onClick={(e) => setList(list ? null : e.currentTarget)}
+        >
           {m.presence.more(more.length)}
-        </span>
+        </button>
+      )}
+      {list && more.length > 0 && (
+        <Popover anchor={list} placement="bottom-end" label={m.presence.others} onClose={() => setList(null)}>
+          <ul className="presence-list" data-testid="presence-more-list">
+            {more.map((p) => (
+              <li key={p.uid}>
+                <button
+                  type="button"
+                  className="presence-list-row"
+                  aria-label={labelOf(m, p)}
+                  onClick={() => {
+                    setList(null);
+                    presence.reveal(p.uid);
+                  }}
+                >
+                  <Avatar id={p.uid} name={p.name} small />
+                  <span className="presence-list-name">{p.name}</span>
+                  <span className="presence-list-status">{p.editing ? m.presence.editingShort : m.presence.viewingShort}</span>
+                </button>
+              </li>
+            ))}
+          </ul>
+        </Popover>
       )}
     </div>
   );
 }
 
 // ---- In the live editor (PageEditor.tsx) ----
+
+/** Other people's cursors as the editor draws them (PageEditor's renderCursor marks each with its account). */
+const CURSOR = '.bn-collaboration-cursor__base[data-uid]';
 
 /** Another person's cursor in a block: where its avatar goes (relative to the editor's frame). */
 export type BlockMark = { key: string; uid: string; name: string; editing: boolean; top: number; left: number };
@@ -189,24 +230,32 @@ export function useRoomPresence(args: {
     };
   }, [room, selfUid]);
 
-  // The topbar reads them; `reveal` finds the person's cursor in the page.
+  // The topbar reads them; `reveal` finds the person's cursor in the page, or says it is not there
+  // (a person who has not clicked into the page yet, or while the version history hides cursors).
   useEffect(() => {
     const reveal = (uid: string) => {
       const cursor = body?.querySelector(`.bn-collaboration-cursor__base[data-uid="${CSS.escape(uid)}"]`);
       const id = cursor?.closest('.bn-block[data-id]')?.getAttribute('data-id');
-      if (id) flash.current(id);
+      if (id) return flash.current(id);
+      const name = people.find((p) => p.uid === uid)?.name;
+      if (name !== undefined) toast(messages().presence.noCursor(name));
     };
-    publish(pageId, { people, reveal });
+    publishPresence(pageId, { people, reveal });
   }, [pageId, people, body]);
-  useEffect(() => () => publish(pageId, null), [pageId]);
+  useEffect(() => () => publishPresence(pageId, null), [pageId]);
 
   // The avatars beside the blocks of other people's cursors, placed again whenever the page's
-  // layout may have moved (its content, its size, the cursors).
+  // layout may have moved (its content, its size, the cursors): at most once an animation frame,
+  // and only while another person's cursor is in the page. Typing alone reads no layout.
   useLayoutEffect(() => {
-    if (!body || !frame) {
-      setMarks([]);
+    if (!body || !frame || people.length === 0) {
+      setMarks((prev) => (prev.length === 0 ? prev : []));
       return;
     }
+    const others = new Set(people.map((p) => p.uid));
+    const anyCursor = () => [...body.querySelectorAll<HTMLElement>(CURSOR)].some((c) => others.has(c.dataset.uid!));
+    /** Avatars may be on screen (from before this run too), so a page without cursors clears them. */
+    let showing = true;
     let frameId = 0;
     const place = () => {
       frameId = 0;
@@ -215,7 +264,7 @@ export function useRoomPresence(args: {
       const next: BlockMark[] = [];
       const placed = new Set<string>();
       const right = new Map<string, number>();
-      for (const cursor of body.querySelectorAll<HTMLElement>('.bn-collaboration-cursor__base[data-uid]')) {
+      for (const cursor of body.querySelectorAll<HTMLElement>(CURSOR)) {
         const person = byUid.get(cursor.dataset.uid!);
         const block = cursor.closest('.bn-block[data-id]');
         // The block's own content comes before its children's in the DOM.
@@ -231,12 +280,22 @@ export function useRoomPresence(args: {
         right.set(blockKey, n + 1);
         next.push({ key, uid: person.uid, name: person.name, editing: person.editing, top: Math.round(box.top - origin.top), left: Math.round(box.right - origin.left) + 4 + n * 24 });
       }
+      showing = next.length > 0;
       setMarks((prev) => (sameMarks(prev, next) ? prev : next));
     };
     const schedule = () => {
-      if (!frameId) frameId = requestAnimationFrame(place);
+      if (frameId) return;
+      if (!anyCursor()) {
+        // Nobody else's cursor: nothing to place (the last avatars go).
+        if (showing) {
+          showing = false;
+          setMarks((prev) => (prev.length === 0 ? prev : []));
+        }
+        return;
+      }
+      frameId = requestAnimationFrame(place);
     };
-    place();
+    schedule();
     const mutations = new MutationObserver(schedule);
     mutations.observe(body, { childList: true, subtree: true, characterData: true, attributes: true, attributeFilter: ['class', 'style'] });
     const sizes = new ResizeObserver(schedule);

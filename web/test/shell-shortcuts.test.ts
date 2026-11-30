@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { describe, expect, it } from 'vitest';
 import { shortcutFor, type KeyLike } from '../src/editor/shortcuts';
-import { shellShortcut, type ShellAction } from '../src/shell/shortcuts';
+import { ignoresRepeat, modalOpen, shellShortcut, type ShellAction } from '../src/shell/shortcuts';
 
 // The shell's own keys (Plan 3 Task 11): copy the page link, find in page, back and forward,
 // the parent page, a new private page and the light/dark switch. ⌘ on a Mac, Ctrl elsewhere.
@@ -91,5 +91,43 @@ describe('shell shortcuts', () => {
     window.removeEventListener('keydown', listener);
     expect(seen).toBe('copyLink');
     expect(shellShortcut(onOther({ key: 'l', code: 'KeyL' }), 'other')).toBe('copyLink');
+  });
+
+  it('AltGr (Ctrl+Alt on Windows and Linux) types "[" and "]": never back or forward (fix round 1, 1)', () => {
+    // Turkish-Q and German Windows layouts: AltGr+8 is "[", AltGr+9 is "]".
+    const altGr = (k: Partial<KeyLike> & { key: string }) => key({ ...k, ctrlKey: true, altKey: true });
+    expect(shellShortcut(altGr({ key: '[', code: 'Digit8' }), 'other')).toBeNull();
+    expect(shellShortcut(altGr({ key: ']', code: 'Digit9' }), 'other')).toBeNull();
+    expect(shellShortcut(altGr({ key: '[', code: 'BracketLeft' }), 'other')).toBeNull();
+    expect(shellShortcut(altGr({ key: ']', code: 'BracketRight' }), 'other')).toBeNull();
+    // Nor any other shell key with AltGr held (AltGr+L, AltGr+F type characters on some layouts).
+    for (const [, k] of MAPPINGS) expect(shellShortcut(altGr(k), 'other')).toBeNull();
+    // On a Mac ⌘⌥8 ("[" on a Turkish Mac keyboard) still goes back.
+    expect(shellShortcut(onMac({ key: '[', code: 'Digit8', altKey: true }), 'mac')).toBe('back');
+  });
+
+  it('a held key does not repeat ⌘N or the navigation keys (fix round 1, 15)', () => {
+    for (const action of ['newPage', 'back', 'forward', 'parent'] as const) {
+      expect(ignoresRepeat(action, { repeat: true })).toBe(true);
+      expect(ignoresRepeat(action, { repeat: false })).toBe(false);
+    }
+    for (const action of ['copyLink', 'find', 'toggleTheme'] as const) expect(ignoresRepeat(action, { repeat: true })).toBe(false);
+  });
+
+  it('a modal dialog on screen turns the shell keys off (fix round 1, 2)', () => {
+    document.body.replaceChildren();
+    expect(modalOpen(document)).toBe(false);
+    // A popover menu is no modal.
+    const menu = document.createElement('div');
+    menu.setAttribute('data-layer', '');
+    menu.innerHTML = '<div role="menu"></div>';
+    document.body.append(menu);
+    expect(modalOpen(document)).toBe(false);
+    const layer = document.createElement('div');
+    layer.setAttribute('data-layer', '');
+    layer.innerHTML = '<div role="dialog" aria-modal="true" aria-label="Ayarlar"></div>';
+    document.body.append(layer);
+    expect(modalOpen(document)).toBe(true);
+    document.body.replaceChildren();
   });
 });

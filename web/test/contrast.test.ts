@@ -142,6 +142,11 @@ const editorPairs: { name: string; fg: string; bg: string[]; min: number }[] = [
   // Presence and find in page (Task 11: editor/Presence.tsx, editor/FindBar.tsx).
   { name: 'presence "+N": text-secondary on page bg', fg: 'text-secondary', bg: ['bg'], min: 4.5 },
   { name: 'presence avatar hovered: icon-secondary on button-hover over page bg', fg: 'icon-secondary', bg: ['bg', 'button-hover'], min: 3 },
+  { name: 'presence "+N" hovered or open: text-secondary on button-hover over page bg', fg: 'text-secondary', bg: ['bg', 'button-hover'], min: 4.5 },
+  { name: 'presence list name: text on menu-bg', fg: 'text', bg: ['menu-bg'], min: 4.5 },
+  { name: 'presence list status: text-secondary on menu-bg', fg: 'text-secondary', bg: ['menu-bg'], min: 4.5 },
+  { name: 'presence list row hovered: text on bg-hover', fg: 'text', bg: ['bg-hover'], min: 4.5 },
+  { name: 'presence list row hovered, status: text-secondary on bg-hover', fg: 'text-secondary', bg: ['bg-hover'], min: 4.5 },
   { name: 'find query: text on menu-bg', fg: 'text', bg: ['menu-bg'], min: 4.5 },
   { name: 'find placeholder "Sayfada bul": text-tertiary on menu-bg', fg: 'text-tertiary', bg: ['menu-bg'], min: 3 },
   { name: 'find count / "Sonuç yok": text-secondary on menu-bg', fg: 'text-secondary', bg: ['menu-bg'], min: 4.5 },

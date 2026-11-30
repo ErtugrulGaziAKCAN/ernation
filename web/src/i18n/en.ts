@@ -501,6 +501,11 @@ export const en: Messages = {
     editing: (name: string) => `${name} is editing`,
     viewing: (name: string) => `${name} is viewing`,
     more: (n: number) => `+${n}`,
+    moreLabel: (n: number) => `${n} more people`,
+    others: 'Other people on this page',
+    editingShort: 'editing',
+    viewingShort: 'viewing',
+    noCursor: (name: string) => `${name} is on this page but their cursor isn't visible`,
   },
   find: {
     placeholder: 'Find in page',
