@@ -181,6 +181,24 @@ describe('tree sync', () => {
     h.sync.stop();
   });
 
+  it('a page of only silent changes with more after it reads the next page at once', async () => {
+    const page = (since: number, kinds: string[], more: boolean): Changes => ({
+      epoch: 'e1', seq: since + kinds.length, more, changes: kinds.map((kind, i) => ({ seq: since + i + 1, page_id: 'p', kind })),
+    });
+    const fetchChanges = vi.fn(async (since: number): Promise<Changes> =>
+      since === 10 ? page(10, ['row', 'row'], true) : since === 12 ? page(12, ['computed'], true) : since === 13 ? page(13, ['create'], false) : noChanges(since),
+    );
+    const fetchTree = vi.fn().mockResolvedValueOnce(tree(10)).mockResolvedValue(tree(14));
+    const h = harness({ fetchChanges, fetchTree });
+    h.sync.start();
+    await flush();
+    await vi.advanceTimersByTimeAsync(FOCUSED_MS);
+    // One poll: three pages back to back, the last one with a tree change refetches.
+    expect(fetchChanges.mock.calls.map(([since]) => since)).toEqual([10, 12, 13]);
+    expect(fetchTree).toHaveBeenCalledTimes(2);
+    h.sync.stop();
+  });
+
   it('refetches the tree when the epoch changes (the log was reset)', async () => {
     const fetchChanges = vi.fn(async () => noChanges(1, 'e2'));
     const fetchTree = vi.fn().mockResolvedValueOnce(tree(10)).mockResolvedValue(tree(1, 'e2'));

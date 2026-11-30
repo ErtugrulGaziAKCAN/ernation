@@ -14,6 +14,7 @@ const others: Who[] = [];
 let genel = '';
 let arsiv = '';
 let database = '';
+let nested = '';
 
 /** Rows read by one request through the real Worker (session lookup included). */
 async function rowsOf(path: string, who: Who) {
@@ -73,7 +74,28 @@ beforeAll(async () => {
     ).bind(`t:${arsiv}`, owner.id, now),
     env.DB.prepare(`UPDATE meta SET value = CAST((SELECT MAX(seq) FROM changes) AS TEXT) WHERE key = 'seq'`),
   ]);
-  expect(await env.DB.prepare(`SELECT COUNT(*) AS n FROM pages WHERE kind <> 'row'`).first('n')).toBe(1000);
+  // A nested tree only the owner sees (a teamspace page, 49 children, 3 grandchildren each: 197
+  // pages, all but one under a page as in a real workspace), and a page with a child below one of
+  // the database's rows (spec §17: not in the sidebar).
+  nested = await createTeamspace(owner, 'İç içe', 'closed');
+  const top = await insertPage({ title: 'Kök', createdBy: owner.id, teamspace: nested });
+  const children = (parent: string, n: number, underRow: number) =>
+    env.DB.prepare(
+      `WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < ?2)
+       INSERT INTO pages (id, parent_id, parent_kind, space_kind, space_id, acl_id, title, search_title, search_body, created_by, created_at, edited_by, edited_at, under_row)
+       SELECT ${uuid}, p.id, 'page', p.space_kind, p.space_id, p.acl_id, 'Alt ' || i, 'alt ' || i, '', ?3, ?4, ?3, ?4, ?5 FROM n, pages p WHERE p.id = ?1`,
+    ).bind(parent, n, owner.id, now, underRow);
+  await children(top, 49, 0).run();
+  await env.DB.prepare(
+    `WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 3)
+     INSERT INTO pages (id, parent_id, parent_kind, space_kind, space_id, acl_id, title, search_title, search_body, created_by, created_at, edited_by, edited_at)
+     SELECT ${uuid}, c.id, 'page', c.space_kind, c.space_id, c.acl_id, 'Torun ' || i, 'torun ' || i, '', ?2, ?3, ?2, ?3 FROM n, pages c WHERE c.parent_id = ?1`,
+  ).bind(top, owner.id, now).run();
+  const aRow = (await env.DB.prepare(`SELECT id FROM pages WHERE parent_id = ? LIMIT 1`).bind(database).first<string>('id'))!;
+  await children(aRow, 1, 1).run();
+  const underRow = (await env.DB.prepare(`SELECT id FROM pages WHERE parent_id = ?`).bind(aRow).first<string>('id'))!;
+  await children(underRow, 1, 1).run();
+  expect(await env.DB.prepare(`SELECT COUNT(*) AS n FROM pages WHERE kind <> 'row'`).first('n')).toBe(1199);
 });
 
 describe('D1 rows read', () => {
@@ -95,10 +117,12 @@ describe('D1 rows read', () => {
     expect(r.body.pages.map((p: { id: string }) => p.id)).toContain(database);
     expect(r.body.pages.some((p: { kind: string }) => p.kind === 'row')).toBe(false);
     expect(r.rows).toBeLessThan(100);
-    // The owner sees 800 of them (not the 200 restricted to two others): still a few rows per page.
+    // The owner sees 997 of them (not the 200 restricted to two others, nor the 2 below a row),
+    // 197 of them nested: still a few rows per page, and no lookup per nested page (pages.under_row).
     const all = await rowsOf('/api/tree', owner);
-    expect(all.body.pages).toHaveLength(800);
+    expect(all.body.pages).toHaveLength(997);
     expect(all.rows).toBeLessThan(all.body.pages.length * 3);
+    // Measured (spec §12): member 74, owner 2,591. Looking the parent up per page read 2,791.
   });
 
   it('a poll that finds a new change reads the new rows, not the whole log or every grant', async () => {

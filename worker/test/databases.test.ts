@@ -1,10 +1,12 @@
-import { env, runInDurableObject } from 'cloudflare:test';
+import { createExecutionContext, env, runInDurableObject, waitOnExecutionContext } from 'cloudflare:test';
 import { readBlocks, removeSubpageBlocks, type Level, type PropertyDef, type Schema } from '@ernation/shared';
 import { beforeAll, describe, expect, it } from 'vitest';
 import type { Workspace } from '../src/databases/workspace-do';
+import worker from '../src/index';
+import { flushStatements } from '../src/rooms/flush';
 import type { Env } from '../src/env';
 import type { PageRoom } from '../src/rooms/page-room';
-import { bootstrapOwner, countingDb, createTeamspace, insertPage, newUser, send, type Who } from './helpers';
+import { bootstrapOwner, countingDb, createTeamspace, insertPage, newUser, ORIGIN, send, type Who } from './helpers';
 import { until } from './room-client';
 
 // Databases (Plan 4 Task 5): the Workspace DO, migration 0018 and the schema API. A database is a
@@ -123,7 +125,7 @@ describe('POST /api/databases', () => {
     expect(ids).not.toContain(row);
   });
 
-  it('a page under a row is not in /api/tree (nor its child); the row’s database is', async () => {
+  it('a page under a row is not in /api/tree, nor its own child; the row’s database is', async () => {
     const parent = await pageFor([[ali, 'edit']]);
     const db = (await createDb(ali, parent)).page.id;
     const row = await newRow(ali, db, 'Satır');
@@ -137,11 +139,42 @@ describe('POST /api/databases', () => {
     expect(ids).toContain(db);
     expect(ids).not.toContain(underId);
     expect(tree.shared).not.toContain(underId);
-    // The server drops only pages whose parent is a row (one lookup by id, P4-R35); a page deeper
-    // down comes with a parent that is not in the tree, and the client drops it as an orphan
-    // (web/test/tree-model.test.ts).
-    const deeperPage = (tree.pages as { id: string; parent_id: string | null }[]).find((p) => p.id === deeperId);
-    expect(deeperPage?.parent_id).toBe(underId);
+    // Below a row at any depth (pages.under_row, P4-R35): no lookup per page in the tree query.
+    expect(ids).not.toContain(deeperId);
+    const flags = await e.DB.prepare('SELECT id, under_row FROM pages WHERE id IN (?, ?, ?, ?)').bind(db, row, underId, deeperId).all<{ id: string; under_row: number }>();
+    expect(Object.fromEntries(flags.results.map((f) => [f.id, f.under_row]))).toEqual({ [db]: 0, [row]: 0, [underId]: 1, [deeperId]: 1 });
+  });
+
+  it('a page moved under a row leaves /api/tree with its subtree, moved out comes back, and a restore keeps the rule', async () => {
+    const parent = await pageFor([[ali, 'full']]);
+    const db = (await createDb(ali, parent)).page.id;
+    const row = await newRow(ali, db, 'Satır');
+    const make = async (under: string, title: string) =>
+      ((await (await send('POST', '/api/pages', ali, { parent: { kind: 'page', id: under }, title })).json()) as { page: { id: string } }).page.id;
+    const top = await make(parent, 'Gezen');
+    const child = await make(top, 'Gezenin alt sayfası');
+    const inTree = async () => new Set(((await (await send('GET', '/api/tree', ali)).json()) as { pages: { id: string }[] }).pages.map((p) => p.id));
+    expect([...(await inTree())]).toEqual(expect.arrayContaining([top, child]));
+    expect((await send('POST', `/api/pages/${top}/move`, ali, { parent: { kind: 'page', id: row } })).status).toBe(200);
+    let tree = await inTree();
+    expect(tree.has(top) || tree.has(child)).toBe(false);
+    // Trashed and restored below the row: still out.
+    expect((await send('DELETE', `/api/pages/${top}`, ali)).status).toBe(200);
+    expect((await send('POST', `/api/pages/${top}/restore`, ali, {})).status).toBe(200);
+    tree = await inTree();
+    expect(tree.has(top) || tree.has(child)).toBe(false);
+    // Moved back out: both return.
+    expect((await send('POST', `/api/pages/${top}/move`, ali, { parent: { kind: 'page', id: parent } })).status).toBe(200);
+    tree = await inTree();
+    expect(tree.has(top) && tree.has(child)).toBe(true);
+    // A database moved below a row takes its rows' own sub-pages along, and they stay below a row when it moves back.
+    const inner = (await createDb(ali, parent, { title: 'İç' })).page.id;
+    const innerRow = await newRow(ali, inner, 'İç satır');
+    const innerSub = await make(innerRow, 'İç satırın sayfası');
+    expect((await send('POST', `/api/pages/${inner}/move`, ali, { parent: { kind: 'page', id: row } })).status).toBe(200);
+    expect((await send('POST', `/api/pages/${inner}/move`, ali, { parent: { kind: 'page', id: parent } })).status).toBe(200);
+    const flags = await e.DB.prepare('SELECT id, under_row FROM pages WHERE id IN (?, ?, ?)').bind(inner, innerRow, innerSub).all<{ id: string; under_row: number }>();
+    expect(Object.fromEntries(flags.results.map((f) => [f.id, f.under_row]))).toEqual({ [inner]: 0, [innerRow]: 0, [innerSub]: 1 });
   });
 });
 
@@ -350,6 +383,100 @@ describe('PATCH /api/databases/:id/schema', () => {
     expect(views[0]!.filter).toEqual({ and: [{ property: 'title', condition: 'is_not_empty' }] });
     expect(views[0]!.sorts).toEqual([{ property: tag, direction: 'ascending' }]);
     expect(JSON.parse((await dbRow(db))!.views)).toEqual(res.views);
+    // The rows' properties clock moves (P4-R22: a later write against the old values conflicts).
+    const clocks = await e.DB.prepare('SELECT props_edited_at FROM pages WHERE parent_id = ?').bind(db).all<{ props_edited_at: number | null }>();
+    expect(clocks.results.every((c) => typeof c.props_edited_at === 'number' && c.props_edited_at > 0)).toBe(true);
+  });
+
+  it('a type change reads automatic and computed values where they live: created time, unique id, formula', async () => {
+    const db = (await createDb(ali, await pageFor([[ali, 'edit']]))).page.id;
+    const out = await ops(ali, db, [
+      { op: 'add', property: { name: 'Oluşturma', type: 'created_time' } },
+      { op: 'add', property: { name: 'No', type: 'unique_id', config: { prefix: 'OTO' } } },
+      { op: 'add', property: { name: 'Formül', type: 'formula', config: { expression: 'prop("Ad")' } } },
+    ]);
+    const [created, num, formula] = ['Oluşturma', 'No', 'Formül'].map((n) => prop(out.schema, n).id) as [string, string, string];
+    const row = await newRow(ali, db, 'Bir');
+    await e.DB.batch([
+      e.DB.prepare('UPDATE pages SET created_at = ?, unique_num = 7 WHERE id = ?').bind(Date.UTC(2026, 10, 30, 9, 15), row),
+      // The DO fills computed (Task 6); here it is seeded as it will be stored.
+      e.DB.prepare('UPDATE pages SET computed = ? WHERE id = ?').bind(JSON.stringify({ [formula]: { t: 'text', v: 'Bir' } }), row),
+    ]);
+    await ops(ali, db, [
+      { op: 'change_type', id: created, type: 'date' },
+      { op: 'change_type', id: num, type: 'rich_text' },
+      { op: 'change_type', id: formula, type: 'rich_text' },
+    ]);
+    expect(await propsOf(row)).toEqual({
+      [created]: { start: '2026-11-30T09:15', end: null, tz: null },
+      [num]: text('OTO-7'),
+      [formula]: text('Bir'),
+    });
+  });
+
+  it('change_type cannot move a relation to another database (as update cannot)', async () => {
+    const parent = await pageFor([[ali, 'edit']]);
+    const a = (await createDb(ali, parent, { title: 'A' })).page.id;
+    const b = (await createDb(ali, parent, { title: 'B' })).page.id;
+    const c = (await createDb(ali, parent, { title: 'C' })).page.id;
+    const out = await ops(ali, a, [{ op: 'add', property: { name: 'Bağ', type: 'relation', config: { target: b } } }]);
+    const rel = prop(out.schema, 'Bağ').id;
+    expect(await refusal(await patch(ali, a, [{ op: 'change_type', id: rel, type: 'relation', config: { target: c } }]))).toEqual({ status: 400, code: 'invalid_schema' });
+    expect(await refusal(await patch(ali, a, [{ op: 'update', id: rel, config: { target: c } }]))).toEqual({ status: 400, code: 'invalid_schema' });
+    // The same database with a new limit is fine.
+    await ops(ali, a, [{ op: 'change_type', id: rel, type: 'relation', config: { target: b, limit: 1 } }]);
+  });
+
+  it('options sent by name keep their ids; a removed option leaves every cell', async () => {
+    const db = (await createDb(ali, await pageFor([[ali, 'edit']]))).page.id;
+    const out = await ops(ali, db, [
+      { op: 'add', property: { name: 'Renk', type: 'select', config: { options: [{ name: 'Mavi' }, { name: 'Sarı' }] } } },
+      { op: 'add', property: { name: 'Etiket', type: 'multi_select', config: { options: [{ name: 'A' }, { name: 'B' }] } } },
+      { op: 'add', property: { name: 'Durum', type: 'status' } },
+    ]);
+    const renk = prop(out.schema, 'Renk');
+    const etiket = prop(out.schema, 'Etiket');
+    const durum = prop(out.schema, 'Durum');
+    const opt = (p: PropertyDef, name: string) => (p.config as { options: { id: string; name: string }[] }).options.find((o) => o.name === name)!.id;
+    const [r1, r2] = [await newRow(ali, db, '1'), await newRow(ali, db, '2')];
+    await setProps(r1, { [renk.id]: opt(renk, 'Mavi'), [etiket.id]: [opt(etiket, 'A'), opt(etiket, 'B')], [durum.id]: opt(durum, 'Sürüyor') });
+    await setProps(r2, { [renk.id]: opt(renk, 'Sarı'), [etiket.id]: [opt(etiket, 'B')] });
+    // Recolour Mavi by name, drop Sarı; drop B; drop the "Sürüyor" status (groups and default follow).
+    const res = await ops(ali, db, [
+      { op: 'update', id: renk.id, config: { options: [{ name: 'Mavi', color: 'purple' }] } },
+      { op: 'update', id: etiket.id, config: { options: [{ name: 'A' }] } },
+      { op: 'update', id: durum.id, config: { options: (durum.config as { options: { id: string; name: string }[] }).options.filter((o) => o.name !== 'Sürüyor') } },
+    ]);
+    expect(prop(res.schema, 'Renk').config).toMatchObject({ options: [{ id: opt(renk, 'Mavi'), name: 'Mavi', color: 'purple' }] });
+    expect(await propsOf(r1)).toEqual({ [renk.id]: opt(renk, 'Mavi'), [etiket.id]: [opt(etiket, 'A')] });
+    expect(await propsOf(r2)).toEqual({});
+    const status = prop(res.schema, 'Durum').config as { groups: { option_ids: string[] }[] };
+    expect(status.groups.flatMap((g) => g.option_ids)).not.toContain(opt(durum, 'Sürüyor'));
+  });
+
+  it('text → people matches active accounts only, never pending or disabled ones', async () => {
+    const db = (await createDb(ali, await pageFor([[ali, 'edit']]))).page.id;
+    const out = await ops(ali, db, [{ op: 'add', property: { name: 'Kişi', type: 'rich_text' } }]);
+    const who = prop(out.schema, 'Kişi').id;
+    await e.DB.batch([
+      e.DB.prepare(`INSERT INTO users (id, email, name, role, created_at, status) VALUES (?, 'bekleyen@veritabani.test', 'Bekleyen', 'member', 1, 'pending')`).bind(crypto.randomUUID()),
+      e.DB.prepare(`INSERT INTO users (id, email, name, role, created_at, disabled_at) VALUES (?, 'kapali@veritabani.test', 'Kapalı', 'member', 1, 1)`).bind(crypto.randomUUID()),
+    ]);
+    const row = await newRow(ali, db, 'Bir');
+    await setProps(row, { [who]: text('Bekleyen, Kapalı, bea@veritabani.test') });
+    await ops(ali, db, [{ op: 'change_type', id: who, type: 'people' }]);
+    expect(await propsOf(row)).toEqual({ [who]: [bea.id] });
+  });
+
+  it('a rollup through a relation to a database the caller cannot see answers as not found, with nothing about it', async () => {
+    const a = (await createDb(owner, await pageFor([[owner, 'full'], [ali, 'edit']]), { title: 'A' })).page.id;
+    const hidden = (await createDb(owner, await pageFor([[owner, 'full']]), { title: 'Gizli' })).page.id;
+    const out = await ops(owner, a, [{ op: 'add', property: { name: 'Gizliye', type: 'relation', config: { target: hidden } } }]);
+    const rel = prop(out.schema, 'Gizliye').id;
+    for (const target of ['title', 'yok-boyle-bir-alan']) {
+      const res = await patch(ali, a, [{ op: 'add', property: { name: 'R', type: 'rollup', config: { relation: rel, target, function: 'count' } } }]);
+      expect(await refusal(res)).toEqual({ status: 404, code: 'page_not_found' });
+    }
   });
 
   it('renaming a property rewrites formulas in this and in a related database (the cached one updated in the DO)', async () => {
@@ -393,6 +520,18 @@ describe('PATCH /api/databases/:id/schema', () => {
     expect(expr(await schemaOf(c), 'Uzak')).toBe('prop("Bler").map(current.prop("İlişki").map(current.prop("Skor")))');
   });
 
+  it('renaming a property also rewrites a trashed database that reads it (right again after a restore)', async () => {
+    const parent = await pageFor([[ali, 'full']]);
+    const a = (await createDb(ali, parent, { title: 'A' })).page.id;
+    const b = (await createDb(ali, parent, { title: 'B' })).page.id;
+    const aOut = await ops(ali, a, [{ op: 'add', property: { name: 'Puan', type: 'number' } }]);
+    await ops(ali, b, [{ op: 'add', property: { name: 'İlişki', type: 'relation', config: { target: a } } }]);
+    await ops(ali, b, [{ op: 'add', property: { name: 'Puanlar', type: 'formula', config: { expression: 'prop("İlişki").map(current.prop("Puan"))' } } }]);
+    expect((await send('DELETE', `/api/pages/${b}`, ali)).status).toBe(200);
+    await ops(ali, a, [{ op: 'update', id: prop(aOut.schema, 'Puan').id, name: 'Skor' }]);
+    expect((prop(await schemaOf(b), 'Puanlar').config as { expression: string }).expression).toBe('prop("İlişki").map(current.prop("Skor"))');
+  });
+
   it('sub_items: true adds the self-relation pair and sets schema.sub_items', async () => {
     const db = (await createDb(ali, await pageFor([[ali, 'edit']]))).page.id;
     const out = await ops(ali, db, [{ op: 'sub_items', on: true }]);
@@ -418,7 +557,72 @@ describe('PATCH /api/databases/:id/schema', () => {
   });
 });
 
+/** Rows written by one request through the real Worker (waitUntil work included). */
+async function writtenBy(method: string, path: string, who: Who, body?: unknown) {
+  const counting = countingDb(e.DB);
+  const ctx = createExecutionContext();
+  const res = await worker.fetch(
+    new Request(ORIGIN + path, { method, headers: { cookie: who.cookie, ...(body ? { 'content-type': 'application/json' } : {}) }, body: body ? JSON.stringify(body) : undefined }),
+    { ...e, DB: counting.db } as never,
+    ctx,
+  );
+  await waitOnExecutionContext(ctx);
+  return { status: res.status, body: (await res.json()) as Record<string, any>, written: counting.rowsWritten() };
+}
+
+/** A database with `n` rows, inserted in one statement (the insert trigger fires per row). */
+async function dbWithRows(who: Who, n: number): Promise<string> {
+  const db = (await createDb(who, await pageFor([[who, 'full']]))).page.id;
+  const page = (await e.DB.prepare('SELECT space_id, acl_id FROM pages WHERE id = ?').bind(db).first<{ space_id: string; acl_id: string }>())!;
+  await e.DB.prepare(
+    `WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < ?5)
+     INSERT INTO pages (id, parent_id, parent_kind, kind, space_kind, space_id, acl_id, title, search_title, search_body, created_by, created_at, edited_by, edited_at, position)
+     SELECT lower(hex(randomblob(4)) || '-' || hex(randomblob(2)) || '-4' || substr(hex(randomblob(2)), 2) || '-8' || substr(hex(randomblob(2)), 2) || '-' || hex(randomblob(6))),
+            ?1, 'database', 'row', 'teamspace', ?2, ?3, 'r' || i, 'r' || i, '', ?4, i, ?4, i, printf('a%04d', i)
+     FROM n`,
+  ).bind(db, page.space_id, page.acl_id, who.id, n).run();
+  return db;
+}
+
 describe('row freshness (0018 triggers)', () => {
+  it('a row the DO inserts (dbv set) does not fire the insert trigger; one inserted elsewhere does', async () => {
+    const db = (await createDb(ali, await pageFor([[ali, 'edit']]))).page.id;
+    const page = (await e.DB.prepare('SELECT space_id, acl_id FROM pages WHERE id = ?').bind(db).first<{ space_id: string; acl_id: string }>())!;
+    const insert = (dbv: number) =>
+      e.DB.prepare(
+        `INSERT INTO pages (id, parent_id, parent_kind, kind, space_kind, space_id, acl_id, title, search_title, search_body, created_by, created_at, edited_by, edited_at, dbv)
+         VALUES (?1, ?2, 'database', 'row', 'teamspace', ?3, ?4, 'r', 'r', '', ?5, 1, ?5, 1, ?6)`,
+      ).bind(crypto.randomUUID(), db, page.space_id, page.acl_id, ali.id, dbv).run();
+    const v0 = (await dbRow(db))!.version;
+    // The DO bumps the version itself and stamps its rows with it.
+    await e.DB.prepare('UPDATE databases SET version = version + 1 WHERE page_id = ?').bind(db).run();
+    await insert(v0 + 1);
+    expect((await dbRow(db))!.version).toBe(v0 + 1);
+    await insert(0);
+    expect((await dbRow(db))!.version).toBe(v0 + 2);
+  });
+
+  it('rows written by writes that bypass the DO: a row insert, a row-body copy, a database trash and restore (spec §12)', async () => {
+    const db = await dbWithRows(ali, 500);
+    // A row created through POST /api/pages (until Task 6 moves it into the DO): the insert trigger fires.
+    const created = await writtenBy('POST', '/api/pages', ali, { parent: { kind: 'page', id: db }, title: 'Yeni satır' });
+    expect(created.status).toBe(201);
+    // The room's D1 copy of a row body: the update trigger fires (edited_at moves).
+    const row = created.body.page.id as string;
+    const counting = countingDb(e.DB);
+    await counting.db.batch(flushStatements(counting.db, row, [{ id: crypto.randomUUID(), type: 'paragraph', props: {}, content: [{ type: 'text', text: 'gövde', styles: {} }], children: [] }] as never, { lastEditAt: Date.now(), lastEditBy: ali.id } as never));
+    const copy = counting.rowsWritten();
+    const trash = await writtenBy('DELETE', `/api/pages/${db}`, ali);
+    expect(trash.status).toBe(200);
+    const restore = await writtenBy('POST', `/api/pages/${db}/restore`, ali, {});
+    expect(restore.status).toBe(200);
+    // Measured (spec §12). Each fired trigger adds 3 rows written (the databases row, the row's dbv,
+    // its pages_rows_dbv entry): a row-body copy is 6 instead of a page's 3; the trash and restore of
+    // a database with 501 rows write ~7 rows per row (its trashed_at with two indexes, a 'trash'
+    // change row with its index, and the trigger's 3).
+    expect({ created: created.written, copy, trash: trash.written, restore: restore.written }).toEqual({ created: 14, copy: 6, trash: 3513, restore: 3514 });
+  });
+
   it('a row title PATCH moves databases.version and the row’s dbv; rows under a page without a databases row still insert', async () => {
     const db = (await createDb(ali, await pageFor([[ali, 'edit']]))).page.id;
     const row = await newRow(ali, db, 'Satır');
@@ -473,7 +677,7 @@ describe('row freshness (0018 triggers)', () => {
     expect(dbvs.results).toEqual([{ dbv: after }]);
     const sample = await e.DB.prepare(`SELECT props FROM pages WHERE parent_id = ? AND title = 'r7'`).bind(db).first<string>('props');
     expect(JSON.parse(sample!)).toEqual({ [num]: 7 });
-    // Recorded in spec §12 (measured: 1,005 rows written, 3,201 read, 2 D1 calls): each row update
+    // Recorded in spec §12 (measured: 1,005 rows written, 3,069 read, 2 D1 calls): each row update
     // also rewrites the row's entry in the pages_rows_dbv index.
     expect(measured.written).toBeLessThanOrEqual(2 * 500 + 10);
     expect(measured.calls).toBeLessThanOrEqual(3);

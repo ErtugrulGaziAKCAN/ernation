@@ -9,15 +9,19 @@ CREATE UNIQUE INDEX databases_uid_prefix ON databases (uid_prefix) WHERE uid_pre
 ALTER TABLE pages ADD COLUMN dbv INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE pages ADD COLUMN unique_num INTEGER;
 ALTER TABLE pages ADD COLUMN props_edited_at INTEGER;
+-- 1 for a page below a database row (spec §17, P4-R35): /api/tree leaves it out without a lookup
+-- per page. Set where pages are created and moved (pages/write.ts); rows themselves never move.
+ALTER TABLE pages ADD COLUMN under_row INTEGER NOT NULL DEFAULT 0;
 CREATE INDEX pages_rows_dbv ON pages (parent_id, dbv) WHERE kind = 'row';
 CREATE INDEX pages_unique_num ON pages (parent_id, unique_num) WHERE unique_num IS NOT NULL;
 ALTER TABLE history ADD COLUMN format TEXT NOT NULL DEFAULT 'yjs' CHECK (format IN ('yjs', 'database'));
 -- `computed` is not in the update list: only the DO writes it and keeps its cache in step. The DO
 -- bumps `databases.version` once per database in its batch and sets `dbv` in the same statement as
--- its row update, so `new.dbv IS old.dbv` keeps the trigger off the DO's own writes (P4-R19): only
--- writes that bypass the DO fire it (title PATCH, the room's D1 copy of a row body, trash/restore,
--- moves, ACL moves). COALESCE keeps a row under a page without a `databases` row insertable.
-CREATE TRIGGER rows_version_ai AFTER INSERT ON pages WHEN new.kind = 'row' BEGIN
+-- its row insert or update (never 0 then), so `new.dbv = 0` and `new.dbv IS old.dbv` keep the
+-- triggers off the DO's own writes (P4-R19): only writes that bypass the DO fire them (title PATCH,
+-- the room's D1 copy of a row body, trash/restore, moves, ACL moves, rows created outside the DO).
+-- COALESCE keeps a row under a page without a `databases` row insertable.
+CREATE TRIGGER rows_version_ai AFTER INSERT ON pages WHEN new.kind = 'row' AND new.dbv = 0 BEGIN
   UPDATE databases SET version = version + 1 WHERE page_id = new.parent_id;
   UPDATE pages SET dbv = COALESCE((SELECT version FROM databases WHERE page_id = new.parent_id), 0) WHERE rid = new.rid;
 END;

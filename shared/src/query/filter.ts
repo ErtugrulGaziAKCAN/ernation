@@ -63,6 +63,20 @@ const strings = (v: unknown): string[] => (Array.isArray(v) ? v.filter((x): x is
 const text = (s: unknown): Cell => (typeof s === 'string' && s !== '' ? { k: 'text', v: s } : EMPTY);
 const ids = (of: 'option' | 'person' | 'page', list: string[]): Cell => (list.length > 0 ? { k: 'ids', of, v: list } : EMPTY);
 
+const optionSets = new WeakMap<PropertyDef, ReadonlySet<string>>();
+/**
+ * The option ids a select, multi_select or status property defines. A stored id outside them (an
+ * option removed from the schema) reads as empty: in filters, and in groups, which read cells here.
+ */
+export function optionIdsOf(prop: PropertyDef): ReadonlySet<string> {
+  let set = optionSets.get(prop);
+  if (!set) {
+    set = new Set(prop.type === 'select' || prop.type === 'multi_select' || prop.type === 'status' ? prop.config.options.map((o) => o.id) : []);
+    optionSets.set(prop, set);
+  }
+  return set;
+}
+
 function dateCell(v: unknown, tz: string): Cell {
   const d = parseDateValue(v);
   const span = d && shownSpan(d, tz);
@@ -120,9 +134,11 @@ export function cellOf(prop: PropertyDef, row: QueryRow, tz: string): Cell {
       return row.unique_num === null ? EMPTY : { k: 'number', v: row.unique_num };
     case 'select':
     case 'status':
-      return typeof v === 'string' ? { k: 'option', v } : EMPTY;
-    case 'multi_select':
-      return ids('option', strings(v));
+      return typeof v === 'string' && optionIdsOf(prop).has(v) ? { k: 'option', v } : EMPTY;
+    case 'multi_select': {
+      const known = optionIdsOf(prop);
+      return ids('option', strings(v).filter((id) => known.has(id)));
+    }
     case 'people':
       return ids('person', strings(v));
     case 'relation':

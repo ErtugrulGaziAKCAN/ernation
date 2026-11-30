@@ -20,6 +20,8 @@ export const FOCUSED_MS = 10_000;
  * Change kinds that never alter the sidebar: row values and bodies, database schemas and computed
  * results (Plan 4). Refetching the tree for them would cost a tree read per row edit (spec §12).
  */
+/** Change-log pages one poll reads back to back while they hold only silent kinds (1,000 changes each). */
+export const MAX_PAGES_PER_POLL = 20;
 export const TREE_SILENT_KINDS: ReadonlySet<string> = new Set(['row', 'schema', 'computed']);
 export const BLURRED_MS = 60_000;
 export const MAX_BACKOFF_MS = 120_000;
@@ -105,9 +107,17 @@ export function createTreeSync(deps: SyncDeps): TreeSync {
     try {
       if (!cursor) await loadTree();
       else {
-        const r = await deps.fetchChanges(cursor.seq);
-        if (r.epoch !== cursor.epoch || r.changes.some((ch) => !TREE_SILENT_KINDS.has(ch.kind))) await loadTree();
-        else cursor.seq = Math.max(cursor.seq, r.seq);
+        // A page of only silent changes with more after it reads the next page at once (a burst
+        // of row edits is caught up in one poll), up to MAX_PAGES_PER_POLL pages.
+        for (let page = 1; ; page++) {
+          const r = await deps.fetchChanges(cursor.seq);
+          if (r.epoch !== cursor.epoch || r.changes.some((ch) => !TREE_SILENT_KINDS.has(ch.kind))) {
+            await loadTree();
+            break;
+          }
+          cursor.seq = Math.max(cursor.seq, r.seq);
+          if (!r.more || page >= MAX_PAGES_PER_POLL) break;
+        }
       }
       failures = 0;
     } catch {

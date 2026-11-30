@@ -177,6 +177,13 @@ const teamspaceTargetStmt = (db: D1Database, ts: string, uid: string) =>
      FROM teamspaces t LEFT JOIN teamspace_members m ON m.teamspace_id = t.id AND m.user_id = ?2 WHERE t.id = ?1`,
   ).bind(ts, uid);
 
+/**
+ * `pages.under_row` of a new child of ?2 (parent kind ?3): 1 below a database row at any depth
+ * (spec §17, P4-R35), so /api/tree leaves it out without a lookup per page.
+ */
+const UNDER_ROW_OF_PARENT = `COALESCE((SELECT CASE WHEN up.kind = 'row' OR up.under_row = 1 THEN 1 ELSE 0 END
+    FROM pages up WHERE up.id = ?2 AND ?3 IN ('page', 'database')), 0)`;
+
 /** At most this many pages in one create-pages call (one write batch: two D1 calls in all). */
 export const MAX_CREATE = 20;
 
@@ -258,8 +265,8 @@ export async function createPages(
     stmts.push(
       db.prepare(
         `INSERT INTO pages (id, parent_id, parent_kind, kind, space_kind, space_id, acl_id, title, search_title, search_body, icon, position,
-           created_by, created_at, edited_by, edited_at)
-         SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, '', ?10, ?11, ?12, ?13, ?12, ?13 WHERE ${guard}`,
+           created_by, created_at, edited_by, edited_at, under_row)
+         SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, '', ?10, ?11, ?12, ?13, ?12, ?13, ${UNDER_ROW_OF_PARENT} WHERE ${guard}`,
       ).bind(id, parent.id, parentKind, kind, spaceKind, spaceId, aclId, title, normalizeForSearch(title), icon, keys[i], me.id, now),
       db.prepare(insertChangesSql(`SELECT id AS page_id, 'create' AS kind, acl_id, ?2 AS actor_id, ?3 AS at FROM pages WHERE id = ?1`, me))
         .bind(id, me.id, now),
@@ -448,7 +455,9 @@ export async function restorePage(
   return { ok: true };
 }
 
-type PageTarget = { kind: string; acl_id: string; space_kind: 'teamspace' | 'private'; space_id: string; trashed_at: number | null; r: number; ts_access: string | null };
+type PageTarget = {
+  kind: string; acl_id: string; space_kind: 'teamspace' | 'private'; space_id: string; trashed_at: number | null; under_row: number; r: number; ts_access: string | null;
+};
 
 /**
  * POST /api/pages/:id/move {parent, after?}: `full` on the page, `edit` on the
@@ -474,7 +483,7 @@ export async function movePage(
   const targetStmt =
     parent.kind === 'page'
       ? db.prepare(
-          `SELECT tp.kind, tp.acl_id, tp.space_kind, tp.space_id, tp.trashed_at, ${rankOnPageSql('tp', '?2')} AS r,
+          `SELECT tp.kind, tp.acl_id, tp.space_kind, tp.space_id, tp.trashed_at, tp.under_row, ${rankOnPageSql('tp', '?2')} AS r,
                   (SELECT access FROM teamspaces WHERE id = tp.space_id AND tp.space_kind = 'teamspace') AS ts_access
            FROM pages tp WHERE tp.id = ?1`,
         ).bind(parent.id, me.id)
@@ -485,7 +494,7 @@ export async function movePage(
        UNION SELECT p.id, p.parent_id, p.parent_kind FROM pages p JOIN up ON p.id = up.parent_id AND up.parent_kind IN ('page', 'database'))
      SELECT EXISTS (SELECT 1 FROM up WHERE id = ?2) AS cyc`,
   ).bind(parent.id, id);
-  const blockedStmt = db.prepare(`SELECT ${BELOW_NOT_FULL} AS blocked`).bind(id, me.id);
+  const blockedStmt = db.prepare(`SELECT ${BELOW_NOT_FULL} AS blocked, (SELECT under_row FROM pages WHERE id = ?1) AS under_row`).bind(id, me.id);
   const { access, extra } = await pageAccess(db, me, id, [targetStmt, cycleStmt, slotStmt(db, parent.id, after, id, me.id), blockedStmt]);
   const { page } = requireLive(access, 'full');
   if (page.kind === 'row') fail(400, 'rows_not_supported');
@@ -495,6 +504,7 @@ export async function movePage(
   let targetGuard: string; // over ?2 caller, ?9 / ?10 target space, ?13 target page, ?14 its ACL
   let closedTarget = false;
   let parentKind: 'teamspace' | 'private' | 'page';
+  let underRow = 0; // the moved page's `under_row` at its new place
   if (parent.kind === 'page') {
     const t = extra[0]?.results[0] as PageTarget | undefined;
     if (!t || t.r === 0 || t.trashed_at !== null) fail(404, 'page_not_found');
@@ -502,6 +512,7 @@ export async function movePage(
     if (t.kind === 'database') fail(400, 'rows_not_supported');
     if ((extra[1]?.results[0] as { cyc: number } | undefined)?.cyc) fail(409, 'move_cycle');
     to = { kind: t.space_kind, id: t.space_id };
+    underRow = t.kind === 'row' || t.under_row ? 1 : 0;
     targetAcl = t.acl_id;
     closedTarget = t.space_kind === 'teamspace' && t.ts_access !== 'open';
     parentKind = 'page';
@@ -568,6 +579,19 @@ export async function movePage(
     );
   }
   if (crossSpace) stmts.push(prep(db, `${SUBTREE} UPDATE pages SET space_kind = ?9, space_id = ?10 WHERE id IN (SELECT id FROM sub) AND ${MARK}`, p));
+  // Into or out of a row (spec §17): the subtree's `under_row` follows, each page 1 when the moved
+  // page lands below a row or a row lies between it and the moved page. Within the same kind of
+  // place nothing below changes, so this runs only when the moved page's own value does.
+  const wasUnderRow = (extra[3]?.results[0] as { under_row: number } | undefined)?.under_row ? 1 : 0;
+  if (underRow !== wasUnderRow) {
+    stmts.push(
+      prep(db, `WITH RECURSIVE ur(id, kind, v) AS (
+          SELECT id, kind, ?15 FROM pages WHERE id = ?1
+          UNION ALL SELECT c.id, c.kind, CASE WHEN ur.kind = 'row' OR ur.v = 1 THEN 1 ELSE 0 END
+          FROM pages c JOIN ur ON c.parent_id = ur.id AND c.parent_kind IN ('page', 'database'))
+        UPDATE pages SET under_row = ur.v FROM ur WHERE pages.id = ur.id AND pages.under_row <> ur.v AND ${MARK}`, [...p, underRow]),
+    );
+  }
   if (enteringPrivate) {
     stmts.push(
       prep(db, `${SUBTREE} ${changed(`SELECT substr(g.acl_id, 3) AS page_id, 'acl' AS kind, g.principal AS acl_id, ?2 AS actor_id, ?3 AS at

@@ -189,14 +189,16 @@ Notion **Formüller 2.0**'ın tamamı; formül metinleri Notion'dan aynen kopyal
 
 ## 12. Kotalar (Cloudflare ücretsiz)
 
-Ölçülen satır okumaları (`meta.rows_read`, `worker/test/quota.test.ts`: 1.000 sayfa, 500 tablo satırı, 3.000 günlük satırı; oturum denetimi dahil):
+Ölçülen satır okumaları (`meta.rows_read`, `worker/test/quota.test.ts`: 1.199 sayfa (197'si iç içe bir ağaçta, 2'si bir tablo satırının altında), 500 tablo satırı, 3.000 günlük satırı; oturum denetimi dahil):
 
 | İstek | Önce | Şimdi (R23) |
 |---|---|---|
 | Boştaki `/api/changes` yoklaması | 2.890 | **5** (oturum 3 + `meta` 2) |
 | Yeni bir değişiklik bulan yoklama | 2.898 | 62 |
-| `/api/tree`, 1.000 sayfanın 10'unu gören üye | 10.973 | 67 |
-| `/api/tree`, 800 sayfa gören sahip | 19.155 | 1.973 (sayfa başına ~2,4) |
+| `/api/tree`, 1.199 sayfanın 10'unu gören üye | 10.973 | 74 |
+| `/api/tree`, 997 sayfa (197'si iç içe) gören sahip | 19.155 | 2.591 (sayfa başına ~2,6) |
+
+Satırların altındaki sayfalar (§17, P4-R35) ağaçtan sayfanın kendi `pages.under_row` sütunuyla düşer (0018; sayfa oluşturulurken ve taşınırken yazılır), sayfa başına ek okuma yoktur. Aynı düzenekte üst sayfayı kimliğiyle arayan ilk çözüm sahip için 2.791 satır okudu, hiç kural olmadan 2.595 (Plan 4 Task 5 düzeltme turu 1).
 
 Tahmin (10 kişi + 4 AI, 8 saat; kişi başına 4 sa odakta, 2 sa görünür-odak dışı, 2 sa gizli; 500 görünür sayfa; günde 300 ağacı değiştiren yazma, her biri yazanda ve ortalama 6 açık istemcide bir ağaç yenilemesi):
 
@@ -271,7 +273,7 @@ Aşımda o tür işlemler 03:00'e (TSİ) kadar hata verir; para kesilmez. Ayarla
 
 **Sürüm anlık görüntüsü boyutu (F3, ölçüldü 2026-11-30; `worker/test/snapshot-size.test.ts`):** bir sürüm sayfanın bütün Yjs durumunun gzip'idir. Tipik sayfa (40 blok, iki kişinin dört oturumda 1–4 karakterlik parçalarla yazdığı ~6.500 karakter, silinip yeniden yazılan kısımlarla): ham durum 18 KB, **sürüm ~5,4 KB**. Büyük sayfa (D1 kopya sınırına yakın, 1,71 MB blok JSON'u): **sürüm ~230 KB**. Tahmin: 10 kişi, kişi başına günde ~6 sürüm, tipik sayfalarla ~0,3 MB/gün (~120 MB/yıl, satır ve dizin payı dahil değil); büyük sayfalarla yoğun çalışan bir ekip günde birkaç MB'a çıkabilir ve 350 MB'a aylar içinde varabilir: bu yüzden seyreltme yaşla değil boyutla tetiklenir. Gerçek değer go-live'da `SELECT SUM(bytes) FROM history` ile günlük izlenir.
 
-**Veritabanı şeması (Plan 4 Task 5; `worker/test/databases.test.ts`, `meta.rows_written`):** bir şema değişikliği `Workspace` DO'sunda 2 D1 çağrısıdır (okuma batch'i + yazma batch'i). Değişen her veritabanı `databases.version`'ı bir kez ilerletir ve bir `schema` günlük satırı yazar. 500 satırlık bir veritabanında `change_type` (metin → sayı) **1.005 satır yazma** (500 satır + her satırın `pages_rows_dbv` dizin girdisi + veritabanı satırı, günlük satırı, `meta.seq`) ve 3.201 satır okumadır. DO toplu yazmada satırın `dbv`'sini aynı ifadede yeni sürüme koyar; `rows_version_au` tetikleyicisi bu yüzden çalışmaz ve sürüm 500 kez değil bir kez ilerler (P4-R19). Toplu güncelleme her JSON girdisi için satırı kimliğiyle bulur. `parent_id` dizinini kullanan plan, her satır için bütün JSON'u yürüyordu ve 251.507 satır okudu. Toplu `props` yazması ifade başına en çok 1,5 MB JSON'dur.
+**Veritabanı şeması (Plan 4 Task 5; `worker/test/databases.test.ts`, `meta.rows_written`):** bir şema değişikliği `Workspace` DO'sunda 2 D1 çağrısıdır (okuma batch'i + yazma batch'i). Değişen her veritabanı `databases.version`'ı bir kez ilerletir ve bir `schema` günlük satırı yazar. 500 satırlık bir veritabanında `change_type` (metin → sayı) **1.005 satır yazma** (500 satır + her satırın `pages_rows_dbv` dizin girdisi + veritabanı satırı, günlük satırı, `meta.seq`) ve 3.069 satır okumadır. DO toplu yazmada satırın `dbv`'sini aynı ifadede yeni sürüme koyar; `rows_version_au` tetikleyicisi bu yüzden çalışmaz ve sürüm 500 kez değil bir kez ilerler (P4-R19). Toplu güncelleme her JSON girdisi için satırı kimliğiyle bulur. `parent_id` dizinini kullanan plan, her satır için bütün JSON'u yürüyordu ve 251.507 satır okudu. Toplu `props` yazması ifade başına en çok 1,5 MB JSON'dur. DO'yu atlayan yazmalar tetikleyiciyi çalıştırır ve çalışan her tetikleyici 3 satır yazma ekler (`databases` satırı, satırın `dbv`'si, `pages_rows_dbv` girdisi). Ölçülen: `POST /api/pages` ile bir tablo satırı 14; bir satır gövdesinin D1 kopyası 6 (sayfanınki 3); 501 satırlı bir veritabanını çöpe atmak 3.513, geri yüklemek 3.514 satır yazma (satır başına ~7: `trashed_at` ve dizinleri, satır başına bir `trash`/`restore` günlük satırı, tetikleyici). DO'nun kendi eklediği satırlar `dbv`'yi kendisi koyar (`new.dbv = 0` koşulu), tetikleyiciyi çalıştırmaz.
 
 **Günlük cron'un alt istekleri (F5):** ücretsiz planda bir çağrı en çok 50 alt istek yapar ve D1 çağrıları da sayılır; bütün cron işleri tek çağrıyı paylaşır. Diğer işlerin D1 çağrıları en çok 10 (`CRON_D1_CALLS`; `worker/test/cron.test.ts` bir çalıştırmanın toplamını buna bağlar), oda boşaltmanın kendisi 2; oda boşaltma diğerlerinden sonra çalışır ve kalanı alır: kullanılan her `Files` shard'ı için 1 çağrı, gerisi oda başına 1 çağrı (tek shard'la 37 oda, 8 shard'la 30). Kalan kuyruk sonraki günlere kalır.
 

@@ -23,7 +23,7 @@ import {
   type StatusConfig,
 } from '@ernation/shared';
 import { pageAccess, rankOf, rankOnPageSql, UUID } from '../acl/acl';
-import { bumpSeq, insertChangesSql } from '../changes';
+import { insertChangesSql, SEQ_BASE } from '../changes';
 import { parentItemOf, type DbCacheStore } from './cache';
 import { ok, refuse, type DbResult } from './result';
 import type { Caller } from './stub';
@@ -159,7 +159,11 @@ type Work = {
 };
 
 type DbRead = { id: string; schema: string; views: string; version: number; title: string; trashed_at: number | null; locked: number; r: number; uid_prefix?: string | null };
-type RowRead = { id: string; created_at: number; props: string | null };
+type RowRead = {
+  id: string; created_at: number; created_by: string; edited_at: number; edited_by: string; unique_num: number | null; props: string | null; computed: string | null;
+};
+/** A row as the ops change it: its stored values (`props`), and the columns automatic and computed properties read. */
+type RowWork = Omit<RowRead, 'props' | 'computed'> & { props: Record<string, unknown>; computed: Record<string, unknown>; before: string; num?: number };
 
 const parse = <T>(text: string, fallback: T): T => {
   try {
@@ -217,6 +221,8 @@ export async function updateSchema(
     if (typeof cfg.prefix === 'string') prefixes.add(cfg.prefix);
     if (type === 'unique_id') needRows = true;
     if (o.op === 'update' && o.name !== undefined) renames = true;
+    // Removed options leave the rows' cells (I3): an options edit reads the rows.
+    if (o.op === 'update' && 'options' in cfg) needRows = true;
     if (o.op === 'delete' || o.op === 'change_type') reshapes = true;
     if (o.op === 'change_type') {
       needRows = true;
@@ -233,7 +239,8 @@ export async function updateSchema(
     d1.prepare(
       `SELECT ${dbCols(rankOnPageSql('p', '?3'))} FROM databases d JOIN pages p ON p.id = d.page_id AND p.kind = 'database'
        WHERE d.page_id <> ?1 AND d.page_id IN (
-         SELECT x.value ->> '$.config.target' FROM databases y, json_each(y.schema, '$.properties') x WHERE y.page_id = ?1 AND x.value ->> '$.type' = 'relation'
+         SELECT x.value ->> '$.config.target' FROM databases y, json_each(y.schema, '$.properties') x
+         WHERE (y.page_id = ?1 OR y.page_id IN (SELECT value FROM json_each(?2))) AND x.value ->> '$.type' = 'relation'
          UNION SELECT value FROM json_each(?2))`,
     ).bind(dbId, JSON.stringify([...newTargets]), by.id),
   ];
@@ -254,7 +261,9 @@ export async function updateSchema(
   }
   if (needRows) {
     at.rows = extra.length;
-    extra.push(d1.prepare(`SELECT id, created_at, props FROM pages WHERE parent_id = ?1 AND kind = 'row'`).bind(dbId));
+    extra.push(
+      d1.prepare(`SELECT id, created_at, created_by, edited_at, edited_by, unique_num, props, computed FROM pages WHERE parent_id = ?1 AND kind = 'row'`).bind(dbId),
+    );
   }
   if (retyped.length > 0) {
     // A relation turned into text shows the titles of the pages the caller can see.
@@ -268,7 +277,8 @@ export async function updateSchema(
       ).bind(dbId, JSON.stringify(retyped), by.id),
     );
     at.users = extra.length;
-    extra.push(d1.prepare(`SELECT id, name, email FROM users`));
+    // People conversions match only accounts people can pick: active, not pending (spec §7), not disabled.
+    extra.push(d1.prepare(`SELECT id, name, email FROM users WHERE status = 'active' AND disabled_at IS NULL`));
   }
   if (prefixes.size > 0) {
     at.prefixes = extra.length;
@@ -289,11 +299,11 @@ export async function updateSchema(
   if (at.dependants >= 0) {
     for (const d of (res[at.dependants]?.results ?? []) as DbRead[]) if (!work.has(d.id)) work.set(d.id, workOf(d));
   }
-  const rows = new Map<string, { created_at: number; props: Record<string, unknown>; before: string; num?: number }>();
+  const rows = new Map<string, RowWork>();
   if (at.rows >= 0) {
     for (const r of (res[at.rows]?.results ?? []) as RowRead[]) {
       const props = parse<Record<string, unknown>>(r.props ?? '{}', {});
-      rows.set(r.id, { created_at: r.created_at, props, before: JSON.stringify(props) });
+      rows.set(r.id, { ...r, props, computed: parse<Record<string, unknown>>(r.computed ?? '{}', {}), before: JSON.stringify(props) });
     }
   }
   const titles = new Map(((at.titles >= 0 ? res[at.titles]?.results : []) as { id: string; title: string }[]).map((t) => [t.id, t.title]));
@@ -301,14 +311,21 @@ export async function updateSchema(
   const takenPrefixes = new Set(((at.prefixes >= 0 ? res[at.prefixes]?.results : []) as { uid_prefix: string }[]).map((p) => p.uid_prefix));
 
   const plan = { twoWayTargets: new Set<string>(), numberRows: false };
+  const now = Date.now();
   const opTouched = new Set<string>(); // A's properties the ops wrote: validated strictly, never repaired
   try {
     for (const o of list) applyOp(o, { A, work, rows, titles, users, by, plan, opTouched });
     for (const w of work.values()) repair(w, work, w === A ? opTouched : new Set());
-    const targets = targetsOf(A, work);
-    const checked = validateSchema(A.schema, targets);
+    const checked = validateSchema(A.schema, targetsOf(A, work));
     if (!checked.ok) return refuse(schemaStatus(checked.code), checked.code, checked.params);
     A.schema = checked.schema;
+    // A database that got a two-way partner is checked whole too (the caller has edit on it).
+    for (const t of plan.twoWayTargets) {
+      const w = work.get(t)!;
+      const r = validateSchema(w.schema, targetsOf(w, work));
+      if (!r.ok) return refuse(schemaStatus(r.code), r.code, r.params);
+      w.schema = r.schema;
+    }
   } catch (e) {
     if (e instanceof Refused) return refuse(schemaStatus(e.code), e.code, e.params);
     throw e;
@@ -336,7 +353,8 @@ export async function updateSchema(
   }
 
   const written = [...work.values()].filter(
-    (w) => w === A || (!w.trashed && (JSON.stringify(w.schema) !== w.before.schema || JSON.stringify(w.views) !== w.before.views)),
+    // Trashed databases too: their formulas and rollups are right again when they come back.
+    (w) => w === A || JSON.stringify(w.schema) !== w.before.schema || JSON.stringify(w.views) !== w.before.views,
   );
   const aChanged = JSON.stringify(A.schema) !== A.before.schema || JSON.stringify(A.views) !== A.before.views || rowWrites.length > 0 || prefix !== (self.uid_prefix ?? null);
   if (!aChanged && written.length === 1) return ok({ schema: A.schema, views: A.views, version: A.version });
@@ -348,7 +366,6 @@ export async function updateSchema(
       SELECT 1 FROM pages h WHERE h.id = t.value AND h.kind = 'database' AND h.trashed_at IS NULL AND h.locked = 0 AND ${rankOnPageSql('h', '?2')} >= ${EDIT}))`;
   const base = [dbId, by.id, JSON.stringify([...plan.twoWayTargets])];
   const stmt = (sql: string, ...own: unknown[]) => d1.prepare(sql).bind(...base, ...own);
-  const now = Date.now();
   const stmts: D1PreparedStatement[] = [];
   for (const w of [A, ...written.filter((w) => w !== A)]) {
     stmts.push(
@@ -368,9 +385,10 @@ export async function updateSchema(
         `UPDATE pages SET
            props = CASE WHEN json_type(j.value, '$.p') IS NULL THEN props ELSE json_extract(j.value, '$.p') END,
            unique_num = CASE WHEN json_type(j.value, '$.n') IS NULL THEN unique_num ELSE j.value ->> '$.n' END,
+           props_edited_at = CASE WHEN json_type(j.value, '$.p') IS NULL THEN props_edited_at ELSE ?5 END,
            dbv = (SELECT version FROM databases WHERE page_id = ?1)
          FROM json_each(?4) j WHERE pages.id = j.key AND +pages.parent_id = ?1 AND +pages.kind = 'row' AND ${guard}`,
-        chunk,
+        chunk, now,
       ),
     );
   }
@@ -385,7 +403,8 @@ export async function updateSchema(
       ),
       JSON.stringify(written.map((w) => w.id)), now,
     ),
-    bumpSeq(d1),
+    // meta.seq moves only when the write went through (as every statement here, under the guard).
+    stmt(`UPDATE meta SET value = CAST(${SEQ_BASE} AS TEXT) WHERE key = 'seq' AND ${guard}`),
     d1.prepare(`SELECT page_id, version FROM databases WHERE page_id IN (SELECT value FROM json_each(?1))`).bind(JSON.stringify(written.map((w) => w.id))),
   );
   let out: D1Result[];
@@ -415,7 +434,10 @@ export async function updateSchema(
         for (const [id, wr] of rowWrites) {
           const row = c.rows.get(id);
           if (!row) continue;
-          if (wr.p) row.values = wr.p;
+          if (wr.p) {
+            row.values = wr.p;
+            row.props_edited_at = now;
+          }
           if (wr.n !== undefined) row.unique_num = wr.n;
         }
       }
@@ -448,7 +470,7 @@ function* chunks(writes: [string, unknown][]): Generator<string> {
 type Ctx = {
   A: Work;
   work: Map<string, Work>;
-  rows: Map<string, { created_at: number; props: Record<string, unknown>; before: string; num?: number }>;
+  rows: Map<string, RowWork>;
   titles: ReadonlyMap<string, string>;
   users: { id: string; name: string; email: string }[];
   by: Caller;
@@ -528,6 +550,12 @@ function normalised(ctx: Ctx, prop: Record<string, unknown>): PropertyDef {
   if (def.type === 'rollup' && isObj(cfg) && typeof cfg.relation === 'string') {
     const rel = find(ctx.A.schema, cfg.relation);
     if (rel && rel.id !== 'title' && rel.id !== def.id) lone.push(rel);
+    // The rollup reads another database: one the caller cannot see answers as not found, so its
+    // property ids and types never show through a refusal.
+    if (rel?.type === 'relation' && rel.config.target !== ctx.A.id) {
+      const t = ctx.work.get(rel.config.target);
+      if (!t || t.r === 0) stop('page_not_found');
+    }
   }
   lone.push(def);
   const r = validateSchema({ properties: lone, sub_items: null }, targetsOf({ ...ctx.A, schema: candidate }, ctx.work));
@@ -586,8 +614,12 @@ function applyOp(o: SchemaOp, ctx: Ctx): void {
           if (merged.target !== prop.config.target) stop('invalid_schema');
           merged.partner = prop.config.partner;
         }
+        keepOptionIds(prop, merged);
+        if (prop.type === 'status') fitStatus(prop.config, merged);
+        const before = structuredClone(prop);
         const def = normalised(ctx, { ...prop, config: merged });
         prop.config = def.config;
+        stripRemovedOptions(ctx, before, prop);
         A.touched.add(prop.id);
         ctx.opTouched.add(prop.id);
       }
@@ -599,19 +631,22 @@ function applyOp(o: SchemaOp, ctx: Ctx): void {
       if (o.type === 'title') stop('title_property_fixed');
       const config = { ...(o.config ?? (o.type === from.type ? from.config : {})) } as Record<string, unknown>;
       if (o.type === 'relation') {
+        // A relation keeps its database, as `update` rules (its values are pages of that database).
+        if (from.type === 'relation' && config.target !== from.config.target) stop('invalid_schema');
         relationTarget(ctx, config.target);
-        config.partner = from.type === 'relation' && from.config.target === config.target ? from.config.partner : null;
+        config.partner = from.type === 'relation' ? from.config.partner : null;
       }
       // Leaving a two-way relation deletes its partner (its values stay in the rows, unread).
-      if (from.type === 'relation' && (o.type !== 'relation' || config.target !== from.config.target)) {
+      if (from.type === 'relation' && o.type !== 'relation') {
         const other = partnerOf(ctx, A, from);
         if (other) dropProperty(other.target, other.prop.id);
-        if (o.type === 'relation') config.partner = null;
       }
+      if (o.type === from.type) keepOptionIds(from, config);
       const before = structuredClone(from);
       const def = normalised(ctx, { id: from.id, name: from.name, type: o.type, config, ...(from.description ? { description: from.description } : {}) });
       if (def.type === 'unique_id' && before.type !== 'unique_id') ctx.plan.numberRows = true;
       if (before.type !== def.type) convertRows(ctx, before, def);
+      else stripRemovedOptions(ctx, before, def);
       A.schema.properties = A.schema.properties.map((p) => (p.id === def.id ? def : p));
       if (A.schema.sub_items && (A.schema.sub_items.parent === def.id || A.schema.sub_items.children === def.id) && def.type !== 'relation') A.schema.sub_items = null;
       A.touched.add(def.id);
@@ -666,7 +701,6 @@ function applyOp(o: SchemaOp, ctx: Ctx): void {
 function rename(ctx: Ctx, prop: PropertyDef, name: string): void {
   const schemas = new Map([...ctx.work.values()].map((w) => [w.id, w.schema]));
   for (const w of ctx.work.values()) {
-    if (w.trashed) continue;
     let env: ReturnType<typeof createTypeEnv> | null = null;
     for (const p of w.schema.properties) {
       // A name written with escapes (quotes, backslashes) is not a plain substring: check those always.
@@ -680,6 +714,72 @@ function rename(ctx: Ctx, prop: PropertyDef, name: string): void {
 }
 
 /** Converts every row's value of `from` into `to` (new options join `to`; a status puts them in to_do). */
+/**
+ * The value `from` has in a row, wherever it lives: stored values in `props`; the page columns of
+ * the automatic types; formula and rollup results in `computed` (displayText's contract).
+ */
+function sourceValue(from: PropertyDef, r: RowWork): unknown {
+  switch (from.type) {
+    case 'created_time':
+      return r.created_at;
+    case 'last_edited_time':
+      return r.edited_at;
+    case 'created_by':
+      return r.created_by;
+    case 'last_edited_by':
+      return r.edited_by;
+    case 'unique_id':
+      return r.unique_num;
+    case 'formula':
+    case 'rollup':
+      return Object.hasOwn(r.computed, from.id) ? r.computed[from.id] : undefined;
+    default:
+      return Object.hasOwn(r.props, from.id) ? r.props[from.id] : undefined;
+  }
+}
+
+const OPTION_TYPES: ReadonlySet<PropertyType> = new Set(['select', 'multi_select', 'status']);
+const optionsOf = (p: PropertyDef): Option[] => (p.type === 'select' || p.type === 'multi_select' || p.type === 'status' ? p.config.options : []);
+
+/**
+ * Options sent without an id take the id of the property's option with the same name, so a
+ * recolour or reorder sent by name keeps every cell pointing at its option.
+ */
+function keepOptionIds(prop: PropertyDef, cfg: Record<string, unknown>): void {
+  if (!OPTION_TYPES.has(prop.type) || !Array.isArray(cfg.options)) return;
+  const byName = new Map(optionsOf(prop).map((o) => [o.name, o.id]));
+  cfg.options = cfg.options.map((o: unknown) => {
+    if (!isObj(o) || o.id !== undefined) return o;
+    const id = byName.get(cleanName(o.name) ?? '');
+    return id ? { ...o, id } : o;
+  });
+}
+
+/** A status edit that sends options but not groups (or the default): removed options leave them. */
+function fitStatus(old: StatusConfig, cfg: Record<string, unknown>): void {
+  if (!Array.isArray(cfg.options)) return;
+  const kept = new Set(cfg.options.flatMap((o: unknown) => (isObj(o) && typeof o.id === 'string' ? [o.id] : [])));
+  if (cfg.groups === old.groups) cfg.groups = old.groups.map((g) => ({ ...g, option_ids: g.option_ids.filter((id) => kept.has(id)) }));
+  if (cfg.default === old.default && !kept.has(old.default)) delete cfg.default;
+}
+
+/** Options `before` had and `after` has not leave every row's cell in this batch, as in Notion. */
+function stripRemovedOptions(ctx: Ctx, before: PropertyDef, after: PropertyDef): void {
+  if (!OPTION_TYPES.has(before.type) || before.type !== after.type) return;
+  const kept = new Set(optionsOf(after).map((o) => o.id));
+  const removed = new Set(optionsOf(before).map((o) => o.id).filter((id) => !kept.has(id)));
+  if (removed.size === 0) return;
+  for (const r of ctx.rows.values()) {
+    const v = r.props[after.id];
+    if (typeof v === 'string' && removed.has(v)) delete r.props[after.id];
+    else if (Array.isArray(v) && v.some((id) => removed.has(id))) {
+      const left = v.filter((id) => !removed.has(id));
+      if (left.length > 0) r.props[after.id] = left;
+      else delete r.props[after.id];
+    }
+  }
+}
+
 function convertRows(ctx: Ctx, from: PropertyDef, to: PropertyDef): void {
   const optionsByName = new Map<string, Option>();
   const hasOptions = to.type === 'select' || to.type === 'multi_select' || to.type === 'status';
@@ -687,8 +787,7 @@ function convertRows(ctx: Ctx, from: PropertyDef, to: PropertyDef): void {
   const cctx: ConvertCtx = { newId: randomId, users: ctx.users, optionsByName, titles: ctx.titles };
   const created: Option[] = [];
   for (const r of ctx.rows.values()) {
-    const had = Object.hasOwn(r.props, from.id) ? r.props[from.id] : undefined;
-    const c = convertValue(from, to, had, cctx);
+    const c = convertValue(from, to, sourceValue(from, r), cctx);
     if (!c.ok) stop(c.code);
     if (c.newOptions) created.push(...c.newOptions);
     if (c.value === null || c.value === undefined) delete r.props[from.id];

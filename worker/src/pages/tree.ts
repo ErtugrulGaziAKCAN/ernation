@@ -83,9 +83,9 @@ export const WORKSPACE_JSON = `json_object('name', (SELECT value FROM meta WHERE
  * pages, and `shared`: visible pages whose parent is not in the tree (Notion's
  * "Shared" section). Guests get no teamspaces. Database rows (kind 'row') are
  * not in the tree: they live in their database's views; neither are pages
- * under a row (spec §17, P4-R35: one lookup of the parent by id; deeper pages
- * come with a parent the client does not have and drop out as orphans,
- * web/src/shell/tree-model.ts). Also the change log's
+ * below a row, at any depth (spec §17, P4-R35: the page's own `under_row`
+ * column, no lookup; the client also drops a page whose parent it does not
+ * have, web/src/shell/tree-model.ts). Also the change log's
  * `epoch` and `seq` read in the same statement (R15), so a client starts
  * polling /api/changes?since=seq without walking the log and misses nothing
  * written after this snapshot. `role` is the caller's workspace role as this
@@ -140,7 +140,7 @@ export async function treeBody(db: D1Database, userId: string, role: string): Pr
                   ELSE NULL END AS top_in_sidebar
          FROM acl_space a CROSS JOIN pages p ON p.acl_id = a.acl_id
          WHERE p.trashed_at IS NULL AND p.kind <> 'row'
-           AND NOT (p.parent_kind = 'page' AND EXISTS (SELECT 1 FROM pages rp WHERE rp.id = p.parent_id AND rp.kind = 'row'))),
+           AND p.under_row = 0),
        lists AS (
          SELECT json_group_array(${treePageJson('v', 'v.r', '?1', () => '0', { parent: 'v.parent_known', space: 'v.space_known' })}) AS pages,
                 json_group_array(v.id ORDER BY v.rid) FILTER (WHERE NOT COALESCE(v.top_in_sidebar, v.parent_known)) AS shared
