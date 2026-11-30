@@ -515,3 +515,31 @@ describe('the in-memory cap (F6)', () => {
     expect(ROOM_MAX_DOC_BYTES).toBe(8 * 1024 * 1024);
   });
 });
+
+describe('the state vector answer (F2: the editor learns which of its edits the room holds)', () => {
+  it('a client asks "sv?" and gets the room\'s state vector, after its earlier updates were applied', async () => {
+    const page = await pageFor([[ali, 'edit'], [bea, 'view']]);
+    const a = await open(page, ali);
+    type(a, 'Teslim edildi mi');
+    a.ws.send('__YPS:' + JSON.stringify({ type: 'sv?', id: 7 }));
+    await until(() => a.custom.some((m) => m.type === 'sv'), 3000, 'the answer');
+    const answer = a.custom.find((m) => m.type === 'sv') as unknown as { type: 'sv'; id: number; sv: string };
+    expect(answer.id).toBe(7);
+    const server = Y.decodeStateVector(Uint8Array.from(atob(answer.sv), (ch) => ch.charCodeAt(0)));
+    // The room holds everything this client wrote.
+    for (const [client, clock] of Y.decodeStateVector(Y.encodeStateVector(a.doc))) expect(server.get(client) ?? 0).toBeGreaterThanOrEqual(clock);
+    // A reader's updates are not taken: its own clock is missing from the answer.
+    const b = await open(page, bea);
+    type(b, 'Okuyucu yazamaz');
+    b.ws.send('__YPS:' + JSON.stringify({ type: 'sv?', id: 1 }));
+    await until(() => b.custom.some((m) => m.type === 'sv'), 3000, "the reader's answer");
+    const sv = (b.custom.find((m) => m.type === 'sv') as unknown as { sv: string }).sv;
+    expect(Y.decodeStateVector(Uint8Array.from(atob(sv), (ch) => ch.charCodeAt(0))).get(b.doc.clientID)).toBeUndefined();
+    // Anything else is ignored.
+    a.ws.send('__YPS:' + JSON.stringify({ type: 'nonsense' }));
+    a.ws.send('__YPS:not json');
+    await a.roundTrip();
+    a.close();
+    b.close();
+  });
+});

@@ -618,6 +618,29 @@ export class PageRoom extends YServer {
     }
   }
 
+  /**
+   * A client's `{type: "sv?", id}` (F2): the room answers `{type: "sv", id, sv}`, its Yjs state
+   * vector (base64), so the editor knows which of its own updates the room holds and may drop its
+   * local copy (web room.ts). A connection's messages are applied in order, so the answer comes
+   * after every update it sent before; a read-only connection's updates are not in it. Anything
+   * else is ignored.
+   */
+  onCustomMessage(connection: Connection, message: string): void {
+    let m: unknown;
+    try {
+      m = JSON.parse(message);
+    } catch {
+      return;
+    }
+    if (!m || typeof m !== 'object') return;
+    const { type, id } = m as { type?: unknown; id?: unknown };
+    if (type !== 'sv?' || typeof id !== 'number' || !Number.isSafeInteger(id)) return;
+    const sv = Y.encodeStateVector(this.document);
+    let bin = '';
+    for (const b of sv) bin += String.fromCharCode(b);
+    this.sendCustomMessage(connection, JSON.stringify({ type: 'sv', id, sv: btoa(bin) }));
+  }
+
   /** The library's debounced save (2 s, at most 30 s): Yjs state and clock to DO storage, then the alarm. */
   async onSave(): Promise<void> {
     if (this.purged || !this.localDirty) return;
