@@ -33,7 +33,7 @@ pages.post('/', async (c) => {
   // A new child of a page shows in the parent's body as a subpage block (after the response).
   const parent = fields.parent as { kind?: unknown; id?: unknown };
   const made = (JSON.parse(text) as { page: { id: string; title: string; kind: string } | null }).page;
-  if (subpageBlock && parent.kind === 'page' && typeof parent.id === 'string' && made?.kind === 'page') {
+  if (subpageBlock && parent.kind === 'page' && typeof parent.id === 'string' && (made?.kind === 'page' || made?.kind === 'database')) {
     c.executionCtx.waitUntil(appendSubpages(c.env, parent.id, [{ id: made.id, title: made.title }], me.id));
   }
   return jsonText(c, text, 201);

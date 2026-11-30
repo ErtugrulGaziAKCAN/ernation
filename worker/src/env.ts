@@ -1,5 +1,6 @@
 import type { OAuthHelpers } from '@cloudflare/workers-oauth-provider';
 import type { AuthUser } from './auth/session';
+import type { Workspace } from './databases/workspace-do';
 import type { Files } from './files/files-do';
 import type { PageRoom } from './rooms/page-room';
 
@@ -18,6 +19,8 @@ export interface Env {
   PAGE_ROOM: DurableObjectNamespace<PageRoom>;
   /** Images and attachments in 1 MB chunks (files/files-do.ts): one instance, `filesStub`. */
   FILES: DurableObjectNamespace<Files>;
+  /** The one object that owns every database write (databases/workspace-do.ts): `workspace(env)`. */
+  WORKSPACE: DurableObjectNamespace<Workspace>;
   /** Room timing overrides in ms (rooms/timing.ts). Production sets none; only e2e shortens them via `.dev.vars`. */
   ROOM_FLUSH_MS?: string;
   ROOM_SNAPSHOT_IDLE_MS?: string;

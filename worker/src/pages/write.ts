@@ -197,15 +197,19 @@ export async function createPage(db: D1Database, me: AuthUser, body: Record<stri
  * (or first, or after a visible sibling) in the order given. Each comes back as
  * the JSON text of its page. Two D1 calls whatever the count (at most MAX_CREATE).
  */
+/** A database page's `databases` row, inserted in the page's own batch (POST /api/databases). */
+export type NewDatabase = { kind: 'database'; schema: string; views: string; uid_prefix: string | null };
+
 export async function createPages(
   db: D1Database,
   me: AuthUser,
   parentRef: unknown,
   items: { title?: unknown; icon?: unknown }[],
   afterRef?: unknown,
+  database?: NewDatabase,
 ): Promise<string[]> {
   const parent = parseParent(parentRef);
-  if (items.length < 1 || items.length > MAX_CREATE) fail(400, 'invalid_request');
+  if (items.length < 1 || items.length > MAX_CREATE || (database && items.length !== 1)) fail(400, 'invalid_request');
   const fields = items.map((it) => {
     const title = it.title === undefined ? '' : cleanTitle(it.title);
     const icon = it.icon === undefined ? null : iconOf(it.icon);
@@ -215,7 +219,7 @@ export async function createPages(
   const slot = slotStmt(db, parent.id, after, null, me.id);
 
   let parentKind: 'teamspace' | 'private' | 'page' | 'database';
-  let kind: 'page' | 'row' = 'page';
+  let kind: 'page' | 'row' | 'database' = database ? 'database' : 'page';
   let spaceKind: 'teamspace' | 'private';
   let spaceId: string;
   let aclId: string;
@@ -225,7 +229,9 @@ export async function createPages(
     const { access, extra } = await pageAccess(db, me, parent.id, [slot]);
     const isDb = access?.page.kind === 'database';
     const { page } = requireLive(access, isDb ? 'edit_content' : 'edit');
-    [parentKind, kind, spaceKind, spaceId, aclId] = [isDb ? 'database' : 'page', isDb ? 'row' : 'page', page.space_kind, page.space_id, page.acl_id];
+    // A database is a page, never a row of another database.
+    if (isDb && database) fail(400, 'invalid_parent');
+    [parentKind, kind, spaceKind, spaceId, aclId] = [isDb ? 'database' : 'page', isDb ? 'row' : kind, page.space_kind, page.space_id, page.acl_id];
     guard = `EXISTS (SELECT 1 FROM pages pp WHERE pp.id = ?2 AND pp.trashed_at IS NULL AND pp.acl_id = ?7 AND pp.space_kind = ?5 AND pp.space_id = ?6
       AND ${rankOnPageSql('pp', '?12')} >= ${rankOf(isDb ? 'edit_content' : 'edit')})`;
     slotRes = extra[0];
@@ -259,11 +265,19 @@ export async function createPages(
         .bind(id, me.id, now),
     );
   });
-  stmts.push(bumpSeq(db), ...ids.map((id) => pageSelect(db, id, me.id)));
+  if (database) {
+    stmts.push(
+      db.prepare(`INSERT INTO databases (page_id, schema, views, uid_prefix) SELECT ?1, ?2, ?3, ?4 WHERE EXISTS (SELECT 1 FROM pages WHERE id = ?1)`)
+        .bind(ids[0], database.schema, database.views, database.uid_prefix),
+    );
+  }
+  stmts.push(bumpSeq(db));
+  const selects = stmts.length;
+  stmts.push(...ids.map((id) => pageSelect(db, id, me.id)));
   const results = await db.batch(stmts);
   // The guard is the same for every insert in this one transaction: all or none.
   if (!wrote(results[0])) fail(409, 'page_conflict');
-  return ids.map((_, i) => (results[fields.length * 2 + 1 + i]?.results[0] as { j: string } | undefined)?.j ?? 'null');
+  return ids.map((_, i) => (results[selects + i]?.results[0] as { j: string } | undefined)?.j ?? 'null');
 }
 
 /** The page fields an open editor shows besides its content, and the write's time; PATCH reports them to the page's room. */

@@ -168,6 +168,10 @@ export const ERRORS = {
   unique_id_exists: 'Bu veritabanında zaten bir kimlik alanı var.',
   invalid_unique_id_prefix: 'Önek büyük harfle başlamalı; en çok 10 harf ve rakam.',
 
+  // Databases: pages and schema changes (worker/src/databases)
+  not_a_database: 'Bu sayfa bir veritabanı değil.',
+  unique_id_prefix_taken: 'Bu önek başka bir veritabanında kullanılıyor.',
+
   // Files and link previews
   file_too_large: 'Dosya çok büyük (en çok {max} MB).',
   storage_full: 'Dosya alanı doldu; eski dosyaları silin ya da çalışma alanı sahibine bildirin.',

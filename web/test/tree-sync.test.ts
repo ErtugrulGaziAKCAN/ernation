@@ -160,6 +160,27 @@ describe('tree sync', () => {
     h.sync.stop();
   });
 
+  it('row, schema and computed changes do not refetch the tree; any other kind does', async () => {
+    const quiet = (since: number, kinds: string[]): Changes => ({
+      epoch: 'e1', seq: since + kinds.length, more: false, changes: kinds.map((kind, i) => ({ seq: since + i + 1, page_id: 'p', kind })),
+    });
+    const fetchChanges = vi.fn(async (since: number): Promise<Changes> =>
+      since === 10 ? quiet(10, ['row', 'schema', 'computed']) : since === 13 ? quiet(13, ['row', 'update']) : noChanges(since),
+    );
+    const fetchTree = vi.fn().mockResolvedValueOnce(tree(10)).mockResolvedValue(tree(15));
+    const h = harness({ fetchChanges, fetchTree });
+    h.sync.start();
+    await flush();
+    await vi.advanceTimersByTimeAsync(FOCUSED_MS);
+    // Only database changes: no tree fetch, and the cursor moves past them.
+    expect(fetchTree).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(FOCUSED_MS);
+    expect(fetchChanges).toHaveBeenLastCalledWith(13);
+    // A batch with any other kind refetches.
+    expect(fetchTree).toHaveBeenCalledTimes(2);
+    h.sync.stop();
+  });
+
   it('refetches the tree when the epoch changes (the log was reset)', async () => {
     const fetchChanges = vi.fn(async () => noChanges(1, 'e2'));
     const fetchTree = vi.fn().mockResolvedValueOnce(tree(10)).mockResolvedValue(tree(1, 'e2'));

@@ -212,6 +212,8 @@ export const en: Messages = {
     rollup_of_rollup: 'A rollup can’t summarize another rollup.',
     unique_id_exists: 'This database already has an ID property.',
     invalid_unique_id_prefix: 'The prefix must start with a capital letter and have at most 10 letters and digits.',
+    not_a_database: 'This page is not a database.',
+    unique_id_prefix_taken: 'Another database already uses this prefix.',
   },
   signup: {
     title: 'Create an account',

@@ -2,8 +2,9 @@ import type { Changes, Tree } from '../api';
 
 // Keeps the sidebar tree fresh: GET /api/tree gives the tree with the change
 // log's epoch and seq it was read at (R15); from there GET /api/changes?since
-// is polled. Any change, or a new epoch, means "refetch the tree" (and the
-// cursor moves to that tree's seq).
+// is polled. A change, or a new epoch, means "refetch the tree" (and the
+// cursor moves to that tree's seq), except database changes the sidebar does
+// not show (TREE_SILENT_KINDS): those only move the cursor.
 //
 // How often (R23, D1 free plan: 100k requests and 5M rows read a day): every
 // 10 s while the window has focus, every 60 s while it is visible without
@@ -15,6 +16,11 @@ import type { Changes, Tree } from '../api';
 // so this is unit tested with fake timers.
 
 export const FOCUSED_MS = 10_000;
+/**
+ * Change kinds that never alter the sidebar: row values and bodies, database schemas and computed
+ * results (Plan 4). Refetching the tree for them would cost a tree read per row edit (spec §12).
+ */
+export const TREE_SILENT_KINDS: ReadonlySet<string> = new Set(['row', 'schema', 'computed']);
 export const BLURRED_MS = 60_000;
 export const MAX_BACKOFF_MS = 120_000;
 
@@ -100,7 +106,7 @@ export function createTreeSync(deps: SyncDeps): TreeSync {
       if (!cursor) await loadTree();
       else {
         const r = await deps.fetchChanges(cursor.seq);
-        if (r.epoch !== cursor.epoch || r.changes.length > 0 || r.more) await loadTree();
+        if (r.epoch !== cursor.epoch || r.changes.some((ch) => !TREE_SILENT_KINDS.has(ch.kind))) await loadTree();
         else cursor.seq = Math.max(cursor.seq, r.seq);
       }
       failures = 0;

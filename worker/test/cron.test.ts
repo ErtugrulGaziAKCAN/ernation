@@ -200,5 +200,5 @@ function countingEnv(real: Record<string, unknown> & { DB: D1Database; PAGE_ROOM
 
 it('the Worker entry exports only its handler and its Durable Object classes (workerd refuses any other export)', async () => {
   const mod = await import('../src/index');
-  expect(Object.keys(mod).sort()).toEqual(['Files', 'PageRoom', 'default']);
+  expect(Object.keys(mod).sort()).toEqual(['Files', 'PageRoom', 'Workspace', 'default']);
 });

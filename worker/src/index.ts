@@ -9,6 +9,7 @@ import { purgeAuthLeftovers } from './auth/session';
 import { tokens } from './auth/tokens';
 import type { AppEnv, Env } from './env';
 import { content } from './content/routes';
+import { databases } from './databases/routes';
 import { linkPreview } from './files/link-preview';
 import { files, recountFilesBytes } from './files/routes';
 import { history } from './history/routes';
@@ -29,6 +30,7 @@ import { purgeRegisterQuota, registerAllowed, registerRefused } from './oauth/re
 
 export { PageRoom } from './rooms/page-room';
 export { Files } from './files/files-do';
+export { Workspace } from './databases/workspace-do';
 
 const app = new Hono<AppEnv>();
 
@@ -71,6 +73,7 @@ app.route('/api/pages', shares);
 app.route('/api/pages', pages);
 app.route('/api/pages', content);
 app.route('/api/pages', history);
+app.route('/api/databases', databases);
 app.route('/api/rooms', rooms);
 app.route('/api/files', files);
 app.route('/api/link-preview', linkPreview);

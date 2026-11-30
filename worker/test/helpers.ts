@@ -133,14 +133,18 @@ export async function mintToken(who: Who): Promise<string> {
 }
 
 /**
- * A D1 binding that adds up `meta.rows_read` of everything run through it
- * (statements, batches and first()) and counts its D1 calls (a batch is one),
- * for quota tests (spec §12, R23).
+ * A D1 binding that adds up `meta.rows_read` (and `meta.rows_written`) of everything run through
+ * it (statements, batches and first()) and counts its D1 calls (a batch is one), for quota tests
+ * (spec §12, R23).
  */
 export function countingDb(db: D1Database) {
   let rows = 0;
+  let written = 0;
   let calls = 0;
-  const record = (r: D1Result | D1Response) => (rows += r.meta.rows_read ?? 0);
+  const record = (r: D1Result | D1Response) => {
+    rows += r.meta.rows_read ?? 0;
+    written += r.meta.rows_written ?? 0;
+  };
   const wrap = (s: D1PreparedStatement): D1PreparedStatement => {
     const bind = s.bind.bind(s);
     const all = s.all.bind(s);
@@ -184,5 +188,5 @@ export function countingDb(db: D1Database) {
       return typeof v === 'function' ? v.bind(target) : v;
     },
   });
-  return { db: counted, rowsRead: () => rows, calls: () => calls };
+  return { db: counted, rowsRead: () => rows, rowsWritten: () => written, calls: () => calls };
 }
