@@ -4,7 +4,7 @@ import { beforeAll, describe, expect, it, vi } from 'vitest';
 import type { Env } from '../src/env';
 import worker from '../src/index';
 import { Files } from '../src/files/files-do';
-import { FILES_TOTAL_BYTES } from '../src/files/routes';
+import { FILES_MAX_SHARDS, FILES_SHARD_BYTES, FILES_TOTAL_BYTES } from '../src/files/routes';
 import { purgeTrash } from '../src/pages/write';
 import { drainRoomPurges } from '../src/rooms/purge';
 import { bootstrapOwner, countingDb, createTeamspace, insertPage, newUser, ORIGIN, send, type Who } from './helpers';
@@ -73,14 +73,15 @@ async function errorOf(res: Response) {
   return { status: res.status, code: body.code, params: body.params };
 }
 
-const stub = () => e.FILES.get(e.FILES.idFromName('files'));
-/** Runs `fn` inside the workspace's Files object. */
-const inFiles = <R>(fn: (inst: Files, state: DurableObjectState) => R | Promise<R>) => runInDurableObject<Files, R>(stub(), fn);
-const chunkCount = (where: { file?: string; page?: string }) =>
+/** Shard 0 is the original object (`idFromName('files')`); shard n is `files-<n>`. */
+const stub = (shard = 0) => e.FILES.get(e.FILES.idFromName(shard === 0 ? 'files' : `files-${shard}`));
+/** Runs `fn` inside a Files object (shard 0 unless named). */
+const inFiles = <R>(fn: (inst: Files, state: DurableObjectState) => R | Promise<R>, shard = 0) => runInDurableObject<Files, R>(stub(shard), fn);
+const chunkCount = (where: { file?: string; page?: string }, shard = 0) =>
   inFiles((_i, state) =>
     where.file
       ? (state.storage.sql.exec('SELECT COUNT(*) AS n FROM chunks WHERE file_id = ?', where.file).one().n as number)
-      : (state.storage.sql.exec('SELECT COUNT(*) AS n FROM chunks WHERE page_id = ?', where.page!).one().n as number));
+      : (state.storage.sql.exec('SELECT COUNT(*) AS n FROM chunks WHERE page_id = ?', where.page!).one().n as number), shard);
 const filesBytes = async () => Number(await e.DB.prepare(`SELECT value FROM meta WHERE key = 'files_bytes'`).first('value'));
 const fileRows = async (pageId: string) =>
   (await e.DB.prepare('SELECT id, size, chunks FROM files WHERE page_id = ?').bind(pageId).all<{ id: string; size: number; chunks: number }>()).results;
@@ -229,7 +230,7 @@ describe('D1 cost (spec §12)', () => {
     return { status: res.status, calls: counting.calls(), rows: counting.rowsRead() };
   }
 
-  it('an upload is 3 D1 calls reading 17 rows, a download 2 reading 13 (session included)', async () => {
+  it('an upload is 3 D1 calls reading 24 rows (17 before shards: + the shard pick and its bytes), a download 2 reading 13 (session included)', async () => {
     const page = await shared();
     const data = bytes(2 * MB);
     const up = await costOf(new Request(`${ORIGIN}/api/files?page=${page}&name=a.bin`, {
@@ -237,7 +238,7 @@ describe('D1 cost (spec §12)', () => {
     }));
     const [file] = await fileRows(page);
     const down = await costOf(new Request(`${ORIGIN}/api/files/${page}/${file!.id}`, { headers: { cookie: viewer.cookie } }));
-    expect({ up, down }).toEqual({ up: { status: 201, calls: 3, rows: 17 }, down: { status: 200, calls: 2, rows: 13 } });
+    expect({ up, down }).toEqual({ up: { status: 201, calls: 3, rows: 24 }, down: { status: 200, calls: 2, rows: 13 } });
   });
 });
 
@@ -720,5 +721,143 @@ describe('copy route (Task 9 fix round 2)', () => {
     expect(await rawCopy(editor, { url: f.url, page: to }, racing as D1Database).done()).toEqual({ status: 404, code: 'file_not_found' });
     expect(await filesBytes()).toBe(before);
     expect(await fileRows(to)).toEqual([]);
+  });
+});
+
+describe('shards (F1: a SQLite DO holds 1 GB on the Free plan)', () => {
+  const copy = (who: Who, body: unknown) =>
+    SELF.fetch(`${ORIGIN}/api/files/copy`, { method: 'POST', headers: { cookie: who.cookie, 'content-type': 'application/json' }, body: JSON.stringify(body) });
+  const shardBytes = async () =>
+    Object.fromEntries((await e.DB.prepare('SELECT shard, bytes FROM file_shards ORDER BY shard').all<{ shard: number; bytes: number }>()).results.map((r) => [r.shard, r.bytes]));
+  const shardOf = (id: string) => e.DB.prepare('SELECT shard FROM files WHERE id = ?').bind(id).first<number>('shard');
+  /** Sets every shard's byte count to `bytes` (0..n-1 given, the rest left), runs `fn`, then recounts them from the rows. */
+  async function withShards(bytes: number[], fn: () => Promise<void>) {
+    await e.DB.batch(bytes.map((b, i) =>
+      e.DB.prepare('INSERT INTO file_shards (shard, bytes) VALUES (?1, ?2) ON CONFLICT(shard) DO UPDATE SET bytes = excluded.bytes').bind(i, b)));
+    try {
+      await fn();
+    } finally {
+      await e.DB.batch([
+        e.DB.prepare('UPDATE file_shards SET bytes = (SELECT COALESCE(SUM(size), 0) FROM files WHERE files.shard = file_shards.shard)'),
+      ]);
+    }
+  }
+
+  it('the limits: 8 shards of 900 MB, the 4 GiB total stays', () => {
+    expect(FILES_MAX_SHARDS).toBe(8);
+    expect(FILES_SHARD_BYTES).toBe(900_000_000);
+    expect(FILES_TOTAL_BYTES).toBe(4 * 1024 ** 3);
+  });
+
+  it('an upload goes to the first shard under 900 MB (by D1 bytes) and is served from it: GET, range GET and HEAD', async () => {
+    const page = await shared();
+    const data = bytes(MB + 10, 3);
+    await withShards([FILES_SHARD_BYTES - 100], async () => {
+      const f = await uploaded(editor, page, data);
+      expect(await shardOf(f.id)).toBe(1);
+      expect((await shardBytes())[1]).toBeGreaterThanOrEqual(MB + 10);
+      expect(await chunkCount({ file: f.id }, 1)).toBe(2);
+      expect(await chunkCount({ file: f.id }, 0)).toBe(0);
+      const got = await download(viewer, f.url);
+      expect(new Uint8Array(await got.arrayBuffer())).toEqual(data);
+      const part = await download(viewer, f.url, { range: `bytes=${MB - 2}-${MB + 1}` });
+      expect(part.status).toBe(206);
+      expect(new Uint8Array(await part.arrayBuffer())).toEqual(data.slice(MB - 2, MB + 2));
+      const head = await SELF.fetch(ORIGIN + f.url, { method: 'HEAD', headers: { cookie: viewer.cookie } });
+      expect(head.headers.get('content-length')).toBe(String(MB + 10));
+    });
+  });
+
+  it('a file uploaded before shards existed (shard 0) is still served from the original object', async () => {
+    const page = await shared();
+    const f = await uploaded(editor, page, bytes(77));
+    expect(await shardOf(f.id)).toBe(0);
+    expect(new Uint8Array(await (await download(viewer, f.url)).arrayBuffer())).toEqual(bytes(77));
+  });
+
+  it('every shard full → 413 storage_full under the 4 GiB total, nothing reserved', async () => {
+    const page = await shared();
+    const before = await filesBytes();
+    await withShards(Array.from({ length: FILES_MAX_SHARDS }, () => FILES_SHARD_BYTES - 5), async () => {
+      expect(await errorOf(await upload(editor, page, bytes(10)))).toMatchObject({ status: 413, code: 'storage_full' });
+      expect(await fileRows(page)).toEqual([]);
+      expect(await filesBytes()).toBe(before);
+    });
+  });
+
+  it('a copy stays in its source shard when that has room, else streams into the first shard with room', async () => {
+    const from = await shared();
+    const to = await shared();
+    const data = bytes(2 * MB + 7, 9);
+    const f = await uploaded(editor, from, data);
+    expect(await shardOf(f.id)).toBe(0);
+    const same = (await (await copy(editor, { url: f.url, page: to })).json()) as { file: Uploaded };
+    expect(await shardOf(same.file.id)).toBe(0);
+    await withShards([FILES_SHARD_BYTES - MB], async () => {
+      const res = await copy(editor, { url: f.url, page: to });
+      expect(res.status).toBe(201);
+      const other = ((await res.json()) as { file: Uploaded }).file;
+      expect(await shardOf(other.id)).toBe(1);
+      expect(await chunkCount({ file: other.id }, 1)).toBe(3);
+      expect(new Uint8Array(await (await download(viewer, other.url)).arrayBuffer())).toEqual(data);
+    });
+  });
+
+  it('a purge deletes the chunks in every shard and gives the bytes back per shard', async () => {
+    const page = await shared();
+    const a = await uploaded(editor, page, bytes(40));
+    let b!: Uploaded;
+    await withShards([FILES_SHARD_BYTES], async () => {
+      b = await uploaded(editor, page, bytes(60));
+    });
+    expect([await shardOf(a.id), await shardOf(b.id)]).toEqual([0, 1]);
+    const before = await shardBytes();
+    const now = Date.now();
+    await e.DB.prepare('UPDATE pages SET trashed_at = ? WHERE id = ?').bind(now - 40 * 86_400_000, page).run();
+    await purgeTrash(e.DB, now);
+    const after = await shardBytes();
+    expect([before[0]! - after[0]!, before[1]! - after[1]!]).toEqual([40, 60]);
+    expect([await chunkCount({ page }, 0), await chunkCount({ page }, 1)]).toEqual([1, 1]);
+    await drainRoomPurges(e, now);
+    expect([await chunkCount({ page }, 0), await chunkCount({ page }, 1)]).toEqual([0, 0]);
+  });
+
+  it('the daily cron recounts every shard from the files rows', async () => {
+    const page = await shared();
+    await uploaded(editor, page, bytes(50));
+    const real = await shardBytes();
+    await e.DB.prepare('UPDATE file_shards SET bytes = bytes + 999 WHERE shard = 0').run();
+    await e.DB.prepare('INSERT OR REPLACE INTO file_shards (shard, bytes) VALUES (5, 1234)').run();
+    await worker.scheduled(createScheduledController({ scheduledTime: Date.now(), cron: '17 3 * * *' }), env as never);
+    const now = await shardBytes();
+    expect(now[0]).toBe(real[0]);
+    expect(now[5]).toBe(0);
+  });
+
+  it('a Files object out of storage (SQLITE_FULL) → 413 storage_full, the reservation removed, the shard skipped from then on', async () => {
+    const page = await shared();
+    const before = await filesBytes();
+    // The DO's own error, as SQLite reports a full database (it cannot be produced in the test runtime).
+    await inFiles((inst) => {
+      const real = (inst as unknown as { writeChunk: (...a: unknown[]) => void }).writeChunk;
+      (inst as unknown as { writeChunk: (...a: unknown[]) => void }).writeChunk = () => {
+        throw new Error('SQLITE_FULL: database or disk is full');
+      };
+      (inst as unknown as { restoreWrite: () => void }).restoreWrite = () => {
+        (inst as unknown as { writeChunk: unknown }).writeChunk = real;
+      };
+    });
+    try {
+      expect(await errorOf(await upload(editor, page, bytes(MB + 1)))).toMatchObject({ status: 413, code: 'storage_full' });
+      expect(await fileRows(page)).toEqual([]);
+      expect(await filesBytes()).toBe(before);
+      expect(await chunkCount({ page })).toBe(0);
+      // Shard 0 is now counted full: the next upload goes to shard 1.
+      const f = await uploaded(editor, page, bytes(20));
+      expect(await shardOf(f.id)).toBe(1);
+    } finally {
+      await inFiles((inst) => (inst as unknown as { restoreWrite: () => void }).restoreWrite());
+      await e.DB.prepare('UPDATE file_shards SET bytes = (SELECT COALESCE(SUM(size), 0) FROM files WHERE files.shard = file_shards.shard)').run();
+    }
   });
 });

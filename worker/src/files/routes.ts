@@ -4,7 +4,7 @@ import { cleanLabel, fail, jsonBody, requireJson } from '../auth/http';
 import { requireUser } from '../auth/session';
 import type { AppEnv, Env } from '../env';
 import { requireLive } from '../pages/write';
-import { CHUNK_BYTES, filesStub, type PutResult } from './files-do';
+import { CHUNK_BYTES, filesStub, isStorageFull, type PutResult } from './files-do';
 
 // POST /api/files and GET /api/files/:pageId/:fileId (Plan 3 Task 8): images and attachments
 // of a page. D1 keeps the `files` row and the quota (meta `files_bytes`, `max_file_mb`); the
@@ -12,8 +12,44 @@ import { CHUNK_BYTES, filesStub, type PutResult } from './files-do';
 // 10 ms CPU a request). Upload needs the content-write level on a live page (as a content
 // PUT), download `view` (as a content GET; a trashed page stays readable).
 
-/** The workspace's file storage (spec §2: DO storage is 5 GB an account; the rest is rooms' and history's). */
+/** The workspace's file storage (spec §2: DO storage is 5 GB an account; the rest is rooms'). */
 export const FILES_TOTAL_BYTES = 4 * 1024 ** 3;
+/**
+ * Files objects (shards) at most, and the bytes reserved in one before the next is used: a SQLite
+ * DO stops at 1 GB on the Free plan, so 900 MB leaves room for SQLite's own pages. 8 × 900 MB is
+ * above the 4 GiB total, which stays the limit (spec §12).
+ */
+export const FILES_MAX_SHARDS = 8;
+export const FILES_SHARD_BYTES = 900_000_000;
+
+/**
+ * The shard for a new file of `size` bytes (SQL expressions), as a CTE `pick(n)`: `prefer` if it
+ * has room, else the lowest used shard with room, else the next unused one (shards are taken in
+ * order, so that is MAX + 1); the caller's WHERE refuses n ≥ FILES_MAX_SHARDS. It reads only the
+ * `file_shards` rows (one per shard used), not the files.
+ */
+const pickShard = (size: string, prefer: string | null) => `pick(n) AS (SELECT COALESCE(
+    ${prefer === null ? '' : `(SELECT shard FROM file_shards WHERE shard = ${prefer} AND bytes + ${size} <= ${FILES_SHARD_BYTES}),`}
+    (SELECT MIN(shard) FROM file_shards WHERE bytes + ${size} <= ${FILES_SHARD_BYTES}),
+    (SELECT COALESCE(MAX(shard), -1) + 1 FROM file_shards)))`;
+
+/** Adds the size of file ?1 (its row just reserved) to its shard's bytes. */
+const ADD_TO_SHARD = `INSERT INTO file_shards (shard, bytes) SELECT shard, size FROM files WHERE id = ?1
+  ON CONFLICT(shard) DO UPDATE SET bytes = bytes + excluded.bytes`;
+
+/**
+ * A shard's object said it is full though D1 counted room in it: its count is raised to the cap,
+ * so uploads go to the next shard. The daily recount puts the true sum back (one upload a day may
+ * then try it again, and is refused the same way if it is still full).
+ */
+async function markShardFull(db: D1Database, shard: number): Promise<void> {
+  console.error('FILES_SHARD_FULL', shard);
+  try {
+    await db.prepare('UPDATE file_shards SET bytes = MAX(bytes, ?2) WHERE shard = ?1').bind(shard, FILES_SHARD_BYTES).run();
+  } catch (e) {
+    console.error('FILES_SHARD_MARK_FAILED', shard, e instanceof Error ? e.name : typeof e);
+  }
+}
 const MB = 1024 * 1024;
 const MAX_NAME = 255;
 
@@ -48,23 +84,28 @@ async function copy(c: Context<AppEnv>): Promise<Response> {
   const db = c.env.DB;
   const { page } = requireLive((await pageAccess(db, me, typeof body.page === 'string' ? body.page : '')).access, 'edit_content');
   const { access: source, extra } = await pageAccess(db, me, fromPage, [
-    db.prepare('SELECT name, mime, size, chunks FROM files WHERE id = ?1 AND page_id = ?2').bind(fromFile, fromPage),
+    db.prepare('SELECT name, mime, size, chunks, shard FROM files WHERE id = ?1 AND page_id = ?2').bind(fromFile, fromPage),
   ]);
-  const file = extra[0]?.results[0] as { name: string; mime: string; size: number; chunks: number } | undefined;
+  const file = extra[0]?.results[0] as { name: string; mime: string; size: number; chunks: number; shard: number } | undefined;
   if (!source || source.level === 'none' || !file) fail(404, 'file_not_found');
 
+  // The copy stays in the source's shard when that has room (one statement inside the object),
+  // else it goes to the first shard with room and the bytes stream through here.
   const id = crypto.randomUUID();
-  const [reserved, , limits, still] = await db.batch([
+  const [reserved, , , limits, still, placed] = await db.batch([
     db.prepare(
-      `INSERT INTO files (id, page_id, name, mime, size, chunks, created_by, created_at)
-       SELECT ?1, ?2, name, mime, size, chunks, ?3, ?4 FROM files
-       WHERE id = ?5 AND page_id = ?6
+      `WITH ${pickShard('?8', '?9')}
+       INSERT INTO files (id, page_id, name, mime, size, chunks, created_by, created_at, shard)
+       SELECT ?1, ?2, name, mime, size, chunks, ?3, ?4, pick.n FROM files CROSS JOIN pick
+       WHERE id = ?5 AND page_id = ?6 AND size = ?8 AND pick.n < ${FILES_MAX_SHARDS}
          AND size <= (SELECT CAST(value AS INTEGER) FROM meta WHERE key = 'max_file_mb') * ${MB}
          AND (SELECT CAST(value AS INTEGER) FROM meta WHERE key = 'files_bytes') + size <= ?7`,
-    ).bind(id, page.id, me.id, Date.now(), fromFile, fromPage, FILES_TOTAL_BYTES),
+    ).bind(id, page.id, me.id, Date.now(), fromFile, fromPage, FILES_TOTAL_BYTES, file.size, file.shard),
     db.prepare(`UPDATE meta SET value = CAST(value AS INTEGER) + ?2 WHERE key = 'files_bytes' AND EXISTS (SELECT 1 FROM files WHERE id = ?1)`).bind(id, file.size),
+    db.prepare(ADD_TO_SHARD).bind(id),
     db.prepare(`SELECT CAST(value AS INTEGER) AS max FROM meta WHERE key = 'max_file_mb'`),
     db.prepare('SELECT 1 AS here FROM files WHERE id = ?1 AND page_id = ?2').bind(fromFile, fromPage),
+    db.prepare('SELECT shard FROM files WHERE id = ?1').bind(id),
   ]);
   if (!reserved!.meta.changes) {
     // The source was purged since it was read: no quota is to blame.
@@ -73,13 +114,30 @@ async function copy(c: Context<AppEnv>): Promise<Response> {
     if (file.size > max * MB) fail(413, 'file_too_large', { params: { max } });
     fail(413, 'storage_full');
   }
-  const stub = filesStub(c.env);
-  let copied = 0;
+  const shard = (placed!.results[0] as { shard: number }).shard;
+  const target = filesStub(c.env, shard);
+  let copied: number | 'storage_full' = 0;
   try {
-    copied = await stub.copy(fromFile, id, page.id);
+    if (shard === file.shard) copied = await target.copy(fromFile, id, page.id);
+    else {
+      const bytes = await filesStub(c.env, file.shard).get(fromFile);
+      if (bytes) {
+        const put = await target.put(id, page.id, bytes, file.size);
+        copied = put.ok ? put.chunks : put.reason === 'storage_full' ? 'storage_full' : 0;
+      }
+    }
   } catch (e) {
-    await Promise.allSettled([unreserve(db, id, file.size), stub.deleteFile(id)]);
+    await Promise.allSettled([unreserve(db, id, file.size), target.deleteFile(id)]);
+    if (isStorageFull(e)) {
+      await markShardFull(db, shard);
+      fail(413, 'storage_full');
+    }
     throw e;
+  }
+  if (copied === 'storage_full') {
+    await unreserve(db, id, file.size);
+    await markShardFull(db, shard);
+    fail(413, 'storage_full');
   }
   if (copied === 0) {
     await unreserve(db, id, file.size);
@@ -116,15 +174,19 @@ async function upload(c: Context<AppEnv>): Promise<Response> {
 
   const id = crypto.randomUUID();
   const chunks = Math.max(1, Math.ceil(size / CHUNK_BYTES));
-  const [reserved, , limits] = await db.batch([
+  // The file goes to the first shard whose reserved bytes leave room for it (shard 0 first).
+  const [reserved, , , limits, placed] = await db.batch([
     db.prepare(
-      `INSERT INTO files (id, page_id, name, mime, size, chunks, created_by, created_at)
-       SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8
-       WHERE ?5 <= (SELECT CAST(value AS INTEGER) FROM meta WHERE key = 'max_file_mb') * ${MB}
+      `WITH ${pickShard('?5', null)}
+       INSERT INTO files (id, page_id, name, mime, size, chunks, created_by, created_at, shard)
+       SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, pick.n FROM pick
+       WHERE pick.n < ${FILES_MAX_SHARDS} AND ?5 <= (SELECT CAST(value AS INTEGER) FROM meta WHERE key = 'max_file_mb') * ${MB}
          AND (SELECT CAST(value AS INTEGER) FROM meta WHERE key = 'files_bytes') + ?5 <= ?9`,
     ).bind(id, page.id, name, mime, size, chunks, me.id, Date.now(), FILES_TOTAL_BYTES),
     db.prepare(`UPDATE meta SET value = CAST(value AS INTEGER) + ?2 WHERE key = 'files_bytes' AND EXISTS (SELECT 1 FROM files WHERE id = ?1)`).bind(id, size),
+    db.prepare(ADD_TO_SHARD).bind(id),
     db.prepare(`SELECT CAST(value AS INTEGER) AS max FROM meta WHERE key = 'max_file_mb'`),
+    db.prepare('SELECT shard FROM files WHERE id = ?1').bind(id),
   ]);
   if (!reserved!.meta.changes) {
     const max = (limits!.results[0] as { max: number }).max;
@@ -132,22 +194,30 @@ async function upload(c: Context<AppEnv>): Promise<Response> {
     fail(413, 'storage_full');
   }
 
-  await storeBytes(c.env, id, page.id, c.req.raw.body, size);
+  await storeBytes(c.env, id, page.id, (placed!.results[0] as { shard: number }).shard, c.req.raw.body, size);
   return c.json({ file: { id, url: `/api/files/${page.id}/${id}`, name, mime, size } }, 201);
 }
 
-async function storeBytes(env: Env, id: string, pageId: string, body: ReadableStream<Uint8Array> | null, size: number): Promise<void> {
-  const stub = filesStub(env);
+async function storeBytes(env: Env, id: string, pageId: string, shard: number, body: ReadableStream<Uint8Array> | null, size: number): Promise<void> {
+  const stub = filesStub(env, shard);
   let stored: PutResult;
   try {
     stored = await stub.put(id, pageId, body ?? new Blob([]).stream(), size);
   } catch (e) {
     // The call itself failed (the object reports its own stream errors as `stream_error`): it may have written chunks.
     await Promise.allSettled([unreserve(env.DB, id, size), stub.deleteFile(id)]);
+    if (isStorageFull(e)) {
+      await markShardFull(env.DB, shard);
+      fail(413, 'storage_full');
+    }
     throw e;
   }
   if (!stored.ok) {
     await unreserve(env.DB, id, size);
+    if (stored.reason === 'storage_full') {
+      await markShardFull(env.DB, shard);
+      fail(413, 'storage_full');
+    }
     fail(400, 'invalid_file');
   }
 }
@@ -160,6 +230,7 @@ async function unreserve(db: D1Database, id: string, size: number): Promise<void
   try {
     await db.batch([
       db.prepare(`UPDATE meta SET value = CAST(value AS INTEGER) - ?2 WHERE key = 'files_bytes' AND EXISTS (SELECT 1 FROM files WHERE id = ?1)`).bind(id, size),
+      db.prepare('UPDATE file_shards SET bytes = bytes - ?2 WHERE shard = (SELECT shard FROM files WHERE id = ?1)').bind(id, size),
       db.prepare('DELETE FROM files WHERE id = ?1').bind(id),
     ]);
   } catch (e) {
@@ -168,16 +239,24 @@ async function unreserve(db: D1Database, id: string, size: number): Promise<void
 }
 
 /**
- * The daily cron's repair of `files_bytes`: the sum of the stored files' sizes, written only when
- * it differs (a reservation whose rollback failed, or any other drift). Reads every `files` row
- * once a day; reservations and rollbacks are single batches, so the sum never sees half of one.
+ * The daily cron's repair of `files_bytes` and of each shard's `file_shards.bytes`: the sums of
+ * the stored files' sizes, written only where they differ (a reservation whose rollback failed, a
+ * shard marked full, rows a Worker from before 0016 added, or any other drift). One D1 batch;
+ * reservations and rollbacks are single batches, so the sums never see half of one.
  */
 export async function recountFilesBytes(db: D1Database): Promise<{ fixed: boolean }> {
-  const r = await db.prepare(
-    `UPDATE meta SET value = (SELECT COALESCE(SUM(size), 0) FROM files)
-     WHERE key = 'files_bytes' AND CAST(value AS INTEGER) <> (SELECT COALESCE(SUM(size), 0) FROM files)`,
-  ).run();
-  return { fixed: r.meta.changes > 0 };
+  const [total, shards, empty] = await db.batch([
+    db.prepare(
+      `UPDATE meta SET value = (SELECT COALESCE(SUM(size), 0) FROM files)
+       WHERE key = 'files_bytes' AND CAST(value AS INTEGER) <> (SELECT COALESCE(SUM(size), 0) FROM files)`,
+    ),
+    db.prepare(
+      `INSERT INTO file_shards (shard, bytes) SELECT shard, SUM(size) FROM files WHERE true GROUP BY shard
+       ON CONFLICT(shard) DO UPDATE SET bytes = excluded.bytes WHERE bytes <> excluded.bytes`,
+    ),
+    db.prepare('UPDATE file_shards SET bytes = 0 WHERE bytes <> 0 AND shard NOT IN (SELECT DISTINCT shard FROM files)'),
+  ]);
+  return { fixed: total!.meta.changes + shards!.meta.changes + empty!.meta.changes > 0 };
 }
 
 /**
@@ -205,16 +284,16 @@ files.get('/:pageId/:fileId', async (c) => {
   const { pageId, fileId } = c.req.param();
   const db = c.env.DB;
   const { access, extra } = await pageAccess(db, me, pageId, [
-    db.prepare('SELECT name, mime, size FROM files WHERE id = ?1 AND page_id = ?2').bind(fileId, pageId),
+    db.prepare('SELECT name, mime, size, shard FROM files WHERE id = ?1 AND page_id = ?2').bind(fileId, pageId),
   ]);
   checkLevel(access, 'view');
-  const file = (extra[0]?.results[0] as { name: string; mime: string; size: number } | undefined) ?? fail(404, 'file_not_found');
+  const file = (extra[0]?.results[0] as { name: string; mime: string; size: number; shard: number } | undefined) ?? fail(404, 'file_not_found');
   const headers = servingHeaders(file.mime, file.name);
   // HEAD (a file block's size): the row says it all; the Files object is not asked.
   if (c.req.method === 'HEAD') return new Response(null, { status: 200, headers: { ...headers, 'content-length': String(file.size) } });
   const range = byteRange(c.req.header('range'), file.size);
   if (range === 'unsatisfiable') fail(416, 'invalid_request', { headers: { 'content-range': `bytes */${file.size}` } });
-  const stream = await filesStub(c.env).get(fileId, range ?? undefined);
+  const stream = await filesStub(c.env, file.shard).get(fileId, range ?? undefined);
   if (!stream) fail(404, 'file_not_found');
   const length = range ? range.end - range.start + 1 : file.size;
   // A fixed length, so the response carries Content-Length (video seeking needs it).

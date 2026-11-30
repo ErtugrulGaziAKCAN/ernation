@@ -51,6 +51,18 @@ describe('schema', () => {
     await expect(bad.run()).rejects.toThrow(/CHECK/);
   });
 
+  it('files carry their Files shard (0016): a row without one is shard 0, the original object; file_shards keeps bytes per shard', async () => {
+    const cols = (await env.DB.prepare('SELECT name, type, "notnull" AS nn, dflt_value AS d FROM pragma_table_info(?)').bind('files').all<{ name: string; type: string; nn: number; d: string | null }>()).results;
+    expect(cols.find((c) => c.name === 'shard')).toEqual({ name: 'shard', type: 'INTEGER', nn: 1, d: '0' });
+    const shardCols = (await env.DB.prepare('SELECT name, type, pk FROM pragma_table_info(?)').bind('file_shards').all<{ name: string; type: string; pk: number }>()).results;
+    expect(shardCols.map((c) => [c.name, c.type, c.pk])).toEqual([['shard', 'INTEGER', 1], ['bytes', 'INTEGER', 0]]);
+    // An insert that names no shard (the Worker before this migration) lands in shard 0.
+    await env.DB.prepare(`INSERT INTO files (id, page_id, name, mime, size, chunks, created_by, created_at) VALUES ('f-eski', 'p', 'a', 'b', 1, 1, 'u', 1)`).run();
+    expect(await env.DB.prepare(`SELECT shard FROM files WHERE id = 'f-eski'`).first('shard')).toBe(0);
+    await env.DB.prepare(`DELETE FROM files WHERE id = 'f-eski'`).run();
+    expect(await env.DB.prepare('SELECT shard FROM file_shards WHERE shard = 0').first('shard')).toBe(0);
+  });
+
   it('keeps the page body’s own edit time and editor, apart from edited_at (0012)', async () => {
     const cols = (await env.DB.prepare('SELECT name, type, "notnull" AS nn FROM pragma_table_info(?)').bind('pages').all<{ name: string; type: string; nn: number }>()).results;
     expect(cols.filter((c) => c.name.startsWith('content_edited')).map((c) => [c.name, c.type, c.nn])).toEqual([

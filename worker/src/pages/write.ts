@@ -645,7 +645,11 @@ export async function purgeTrash(db: D1Database, now: number) {
     db.prepare(`DELETE FROM comments WHERE page_id IN (${old})`).bind(cutoff),
     db.prepare(`DELETE FROM notifications WHERE page_id IN (${old})`).bind(cutoff),
     db.prepare(`DELETE FROM history WHERE page_id IN (${old})`).bind(cutoff),
-    // The files' bytes leave the quota now; their chunks go with the room purge (drainRoomPurges).
+    // The files' bytes leave the quota (the total and each shard's) now; their chunks go with the room purge (drainRoomPurges).
+    db.prepare(
+      `UPDATE file_shards SET bytes = bytes - (SELECT COALESCE(SUM(size), 0) FROM files WHERE page_id IN (${old}) AND files.shard = file_shards.shard)
+       WHERE shard IN (SELECT shard FROM files WHERE page_id IN (${old}))`,
+    ).bind(cutoff),
     db.prepare(
       `UPDATE meta SET value = CAST(value AS INTEGER) - (SELECT SUM(size) FROM files WHERE page_id IN (${old}))
        WHERE key = 'files_bytes' AND EXISTS (SELECT 1 FROM files WHERE page_id IN (${old}))`,
