@@ -111,6 +111,8 @@ export const setUnauthorizedHandler = (fn: () => void) => {
 /** A 401 from a request made outside `request` (a file upload): the app shows the sign-in page. */
 export const setUnauthorized = () => onUnauthorized();
 
+export type WorkspaceUsage = { d1: { bytes: number; limit: number; warn_at: number }; files: { bytes: number; limit: number } };
+
 async function request<T>(method: string, path: string, body?: unknown): Promise<T> {
   let res: Response;
   try {
@@ -196,6 +198,8 @@ export const api = {
   revokeInvite: (id: string) => request<{ ok: true }>('DELETE', `/api/invites/${id}`),
   logoutAll: () => request<{ ok: true }>('POST', '/auth/logout-all', {}),
   removePassword: (currentKey: string) => request<{ ok: true }>('POST', '/auth/password/remove', { current_key: currentKey }),
+  /** The owner's storage view (Ayarlar › Çalışma alanı): D1 size against its limit, file bytes against theirs. */
+  workspaceUsage: () => request<WorkspaceUsage>('GET', '/api/workspace/usage'),
   patchWorkspace: (fields: Partial<Pick<Workspace, 'name' | 'icon' | 'signup_open' | 'max_file_mb'>>) => request<{ workspace: Workspace }>('PATCH', '/api/workspace', fields).then((r) => r.workspace),
   changePassword: (body: { current_key?: string; key: string; salt: string }) => request<{ ok: true }>('POST', '/auth/password', body),
   tokens: () => request<AccessToken[]>('GET', '/api/tokens'),

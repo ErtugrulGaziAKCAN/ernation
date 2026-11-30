@@ -303,6 +303,11 @@ export const tr = {
     signupOpenHint: 'İstekleri Kişiler bölümündeki Katılma istekleri sekmesinde onaylarsınız.',
     signupClosedHint: 'Yalnız davetle katılınır.',
     maxFileMb: 'Dosya başına en çok (MB)',
+    storage: 'Depolama',
+    storageDatabase: (used: string, limit: string) => `Veritabanı: ${used} / ${limit}`,
+    storageFiles: (used: string, limit: string) => `Dosyalar: ${used} / ${limit}`,
+    storageWarning: (pct: number) =>
+      `Veritabanı dolmak üzere (%${pct} dolu). %70'in üstünde eski sürümler seyreltilir: 7 günden eski sürümler günde bire, 90 günden eskiler haftada bire iner.`,
     // Teamspace'ler
     teamspacesHint: 'Görebildiğiniz teamspace’ler. Ayarlarını açmak için bir teamspace seçin.',
     newTeamspace: 'Yeni teamspace',

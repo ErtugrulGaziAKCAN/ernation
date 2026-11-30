@@ -7,7 +7,7 @@ import type { Env } from '../src/env';
 import { HEX_CHUNK_BYTES, joinHexChunks, RESTORES_PER_HOUR, SNAPSHOT_CHUNKS } from '../src/history/routes';
 import { thinHistory } from '../src/history/thin';
 import { room, type PageRoom } from '../src/rooms/page-room';
-import { bootstrapOwner, createTeamspace, insertPage, newUser, send, type Who } from './helpers';
+import { bootstrapOwner, countingDb, createTeamspace, insertPage, newUser, send, type Who } from './helpers';
 import { connectRoom, until, type RoomClient } from './room-client';
 
 // Version history (Plan 3 Task 10; spec §4, parity §2.17): the page room's gzip Yjs snapshots
@@ -599,34 +599,56 @@ describe('restore: fix round 1', () => {
 });
 
 describe('thinHistory', () => {
-  it('thinning keeps one row per day for rows older than a year and nothing younger, only above 70 %', async () => {
+  it('above 70 %: every version under 7 days stays, one per page and day from 7 to 90 days, one per page and week older; logged', async () => {
     const page = await pageFor([[ali, 'edit']]);
     const now = Date.UTC(2027, 5, 15, 12);
-    const oldDay = Date.UTC(2026, 0, 10); // more than a year before `now`
+    const day = (n: number) => Math.floor((now - n * DAY) / DAY) * DAY; // the start of the UTC day n days back
+    const week = (n: number) => Math.floor((now - n * 7 * DAY) / (7 * DAY)) * (7 * DAY); // the start of a week n weeks back
     const ids = {
-      oldEarly: await addVersion(page, oldDay + 1 * 3_600_000, [ali.id], [para('a')]),
-      oldLate: await addVersion(page, oldDay + 20 * 3_600_000, [ali.id], [para('b')]),
-      oldOtherDay: await addVersion(page, oldDay + DAY + 3_600_000, [ali.id], [para('c')]),
-      young1: await addVersion(page, now - 10 * DAY, [ali.id], [para('d')]),
-      young2: await addVersion(page, now - 10 * DAY + 60_000, [ali.id], [para('e')]),
+      fresh1: await addVersion(page, now - 2 * DAY, [ali.id], [para('a')]),
+      fresh2: await addVersion(page, now - 2 * DAY + 60_000, [ali.id], [para('b')]),
+      midEarly: await addVersion(page, day(30) + 3_600_000, [ali.id], [para('c')]),
+      midLate: await addVersion(page, day(30) + 20 * 3_600_000, [ali.id], [para('d')]),
+      midOtherDay: await addVersion(page, day(31) + 3_600_000, [ali.id], [para('e')]),
+      oldWeekA: await addVersion(page, week(30) + DAY, [ali.id], [para('f')]),
+      oldWeekB: await addVersion(page, week(30) + 3 * DAY, [ali.id], [para('g')]),
+      oldWeekLast: await addVersion(page, week(30) + 5 * DAY, [ali.id], [para('h')]),
+      oldOtherWeek: await addVersion(page, week(32) + DAY, [ali.id], [para('i')]),
     };
     const other = await pageFor([[ali, 'edit']]);
-    const otherSameDay = await addVersion(other, oldDay + 2 * 3_600_000, [ali.id], [para('f')]);
-    const otherSameDay2 = await addVersion(other, oldDay + 3 * 3_600_000, [ali.id], [para('g')]);
-    const kept = async () => new Set((await e.DB.prepare('SELECT id FROM history').all<{ id: string }>()).results.map((r) => r.id));
+    const otherA = await addVersion(other, week(30) + 2 * DAY, [ali.id], [para('j')]);
+    const otherB = await addVersion(other, week(30) + 4 * DAY, [ali.id], [para('k')]);
+    // (Earlier tests of this file left versions of their own pages, which this run thins too.)
+    const kept = async () =>
+      new Set((await e.DB.prepare('SELECT id FROM history WHERE page_id IN (?1, ?2)').bind(page, other).all<{ id: string }>()).results.map((r) => r.id));
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
 
-    // Far under 70 % of the limit: nothing is touched.
-    expect(await thinHistory(e.DB, now, { limitBytes: 1e15 })).toEqual({ deleted: 0 });
-    for (const id of [...Object.values(ids), otherSameDay, otherSameDay2]) expect((await kept()).has(id)).toBe(true);
+    // Far under 70 % of the limit: nothing is touched and nothing is logged.
+    expect(await thinHistory(e.DB, now, { limitBytes: 1e15 })).toMatchObject({ deleted: 0 });
+    for (const id of [...Object.values(ids), otherA, otherB]) expect((await kept()).has(id)).toBe(true);
+    expect(warn).not.toHaveBeenCalled();
 
-    // Over it: old rows thin to the newest per page and UTC day; young rows all stay.
-    expect(await thinHistory(e.DB, now, { limitBytes: 1 })).toEqual({ deleted: 2 });
+    // Over it.
+    expect((await thinHistory(e.DB, now, { limitBytes: 1 })).deleted).toBeGreaterThanOrEqual(4);
     const left = await kept();
-    expect(left.has(ids.oldEarly)).toBe(false);
-    expect(left.has(otherSameDay)).toBe(false);
-    for (const id of [ids.oldLate, ids.oldOtherDay, ids.young1, ids.young2, otherSameDay2]) expect(left.has(id)).toBe(true);
+    expect(left.size).toBe(7);
+    for (const id of [ids.midEarly, ids.oldWeekA, ids.oldWeekB, otherA]) expect(left.has(id), id).toBe(false);
+    for (const id of [ids.fresh1, ids.fresh2, ids.midLate, ids.midOtherDay, ids.oldWeekLast, ids.oldOtherWeek, otherB]) expect(left.has(id), id).toBe(true);
+    // The log line: the database size, the limit and what history holds.
+    expect(warn).toHaveBeenCalledWith('D1_ABOVE_70', expect.objectContaining({ bytes: expect.any(Number), limit: 1, historyBytes: expect.any(Number), historyRows: expect.any(Number) }));
     // Already thin: a second run deletes nothing.
-    expect(await thinHistory(e.DB, now, { limitBytes: 1 })).toEqual({ deleted: 0 });
+    expect(await thinHistory(e.DB, now, { limitBytes: 1 })).toMatchObject({ deleted: 0 });
+    warn.mockRestore();
+  });
+
+  it('the thinning is at most 2 D1 calls', async () => {
+    const counted = countingDb(e.DB);
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+    await thinHistory(counted.db, Date.now(), { limitBytes: 1 });
+    vi.restoreAllMocks();
+    expect(counted.calls()).toBeLessThanOrEqual(2);
+    const { THIN_D1_CALLS } = await import('../src/history/thin');
+    expect(THIN_D1_CALLS).toBe(2);
   });
 
   it('the daily cron runs the thinning (under the default limit it deletes nothing)', async () => {

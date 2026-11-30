@@ -513,6 +513,20 @@ describe('PATCH /api/workspace', () => {
   });
 });
 
+describe('GET /api/workspace/usage (F3: the owner sees D1 and file storage)', () => {
+  it('the owner gets the database size against its 500 MB limit (warning at 70 %) and the file storage; nobody else', async () => {
+    const res = await send('GET', '/api/workspace/usage', owner);
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as { d1: { bytes: number; limit: number; warn_at: number }; files: { bytes: number; limit: number } };
+    expect(body.d1.bytes).toBeGreaterThan(0);
+    expect(body.d1).toMatchObject({ limit: 500_000_000, warn_at: 0.7 });
+    expect(body.files).toMatchObject({ bytes: expect.any(Number), limit: 4 * 1024 ** 3 });
+    for (const who of [alice, guest]) expect((await send('GET', '/api/workspace/usage', who)).status).toBe(403);
+    const admin = await newUser(owner, 'usage-admin@users.test', 'membership_admin');
+    expect((await send('GET', '/api/workspace/usage', admin)).status).toBe(403);
+  });
+});
+
 describe('revoking a guest invite of a trashed page', () => {
   it('a member with full access loses the right once the page is in the trash (404); the owner still revokes', async () => {
     const page = await insertPage({ title: 'Çöpe atılacak davet', createdBy: alice.id, teamspace: ts });

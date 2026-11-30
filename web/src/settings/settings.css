@@ -444,3 +444,22 @@
   flex: none;
   gap: 6px;
 }
+
+/* Ayarlar › Çalışma alanı: the storage lines and the warning above 70 % of the D1 limit (F3). */
+.settings-warning {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  margin: 4px 0 12px;
+  padding: 8px 12px;
+  border-radius: var(--radius-block);
+  background: var(--yellow-bg);
+  color: var(--text);
+  font-size: var(--ui-small);
+  line-height: 20px;
+}
+.settings-warning > svg {
+  flex: none;
+  margin-top: 2px;
+  color: var(--icon-secondary);
+}

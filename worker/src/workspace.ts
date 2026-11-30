@@ -4,6 +4,8 @@ import { isAgent, requireUser } from './auth/session';
 import { bumpSeq, changeRows } from './changes';
 import type { AppEnv } from './env';
 import { WORKSPACE_JSON } from './pages/tree';
+import { FILES_TOTAL_BYTES } from './files/routes';
+import { D1_DATABASE_LIMIT_BYTES, THIN_AT } from './history/thin';
 
 // Workspace name and icon (parity "Çalışma alanı genel ayarları: Ad ve simge",
 // R20), kept in meta (workspace_name, workspace_icon; a missing row = not set,
@@ -48,4 +50,23 @@ workspace.patch('/', async (c) => {
     db.prepare(`SELECT ${WORKSPACE_JSON} AS ws`).bind(me.id),
   ]);
   return c.body(`{"workspace":${(results.at(-1)!.results[0] as { ws: string }).ws}}`, 200, { 'content-type': 'application/json; charset=UTF-8' });
+});
+
+/**
+ * GET /api/workspace/usage (the owner only; F3): the D1 database's size against its 500 MB limit
+ * (Ayarlar › Çalışma alanı warns above `warn_at`, where history thinning starts) and the file
+ * storage against FILES_TOTAL_BYTES. One D1 call: `meta.size_after` of the files_bytes read.
+ */
+workspace.get('/usage', async (c) => {
+  const me = await requireUser(c);
+  if (me.role !== 'owner') fail(403, 'forbidden');
+  const r = await c.env.DB.prepare(`SELECT CAST(value AS INTEGER) AS files FROM meta WHERE key = 'files_bytes'`).run<{ files: number }>();
+  return c.json(
+    {
+      d1: { bytes: r.meta.size_after ?? 0, limit: D1_DATABASE_LIMIT_BYTES, warn_at: THIN_AT },
+      files: { bytes: r.results[0]?.files ?? 0, limit: FILES_TOTAL_BYTES },
+    },
+    200,
+    { 'cache-control': 'no-store' },
+  );
 });

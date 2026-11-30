@@ -454,6 +454,11 @@ export const en: Messages = {
     signupOpenHint: 'You approve requests under People, in the Join requests tab.',
     signupClosedHint: 'Only invited people can join.',
     maxFileMb: 'Max per file (MB)',
+    storage: 'Storage',
+    storageDatabase: (used: string, limit: string) => `Database: ${used} / ${limit}`,
+    storageFiles: (used: string, limit: string) => `Files: ${used} / ${limit}`,
+    storageWarning: (pct: number) =>
+      `The database is filling up (${pct}% full). Above 70%, older versions are thinned: versions over 7 days old to one a day, over 90 days old to one a week.`,
     // Teamspaces
     teamspacesHint: 'The teamspaces you can see. Pick one to open its settings.',
     newTeamspace: 'New teamspace',

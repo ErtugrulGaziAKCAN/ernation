@@ -706,7 +706,26 @@ export const SCREENS: Screen[] = [
       await expect(win.getByTestId('connected-app-row')).toHaveCount(1);
     },
   },
-  { name: 'settings-workspace', who: 'owner', open: async (page, ctx) => void (await settings(page, ctx, 'workspace', 'settings-workspace')) },
+  {
+    name: 'settings-workspace',
+    who: 'owner',
+    open: async (page, ctx) => {
+      const win = await settings(page, ctx, 'workspace', 'settings-workspace');
+      await expect(win.getByTestId('workspace-usage')).toBeVisible();
+    },
+  },
+  {
+    // The owner's storage warning above 70 % of the D1 limit (F3); the usage answer is staged.
+    name: 'settings-workspace-storage-warning',
+    who: 'owner',
+    open: async (page, ctx) => {
+      await page.route('**/api/workspace/usage', (route) =>
+        route.fulfill({ json: { d1: { bytes: 412_000_000, limit: 500_000_000, warn_at: 0.7 }, files: { bytes: 1_250_000_000, limit: 4 * 1024 ** 3 } } }),
+      );
+      const win = await settings(page, ctx, 'workspace', 'settings-workspace');
+      await expect(win.getByTestId('storage-warning')).toBeVisible();
+    },
+  },
   { name: 'settings-people-members', who: 'owner', open: async (page, ctx) => void (await people(page, ctx, 'members')) },
   { name: 'settings-people-guests', who: 'owner', open: async (page, ctx) => void (await people(page, ctx, 'guests')) },
   { name: 'settings-people-invites', who: 'owner', open: async (page, ctx) => void (await people(page, ctx, 'invites')) },
