@@ -158,7 +158,7 @@
   font-size: var(--inline-code-size);
 }
 
-/* Code block: radius 10 px, our code background (syntax colours arrive with Task 6). */
+/* Code block: radius 10 px, our code background. */
 .ern-editor .bn-block-content[data-content-type='codeBlock'] {
   border-radius: var(--code-radius);
   background-color: var(--code-bg);
@@ -221,53 +221,536 @@
   }
 }
 
-/* Stand-ins for our block types until Task 6 draws them (placeholders.ts). */
-.ern-editor .ern-callout {
-  display: flex;
-  gap: 8px;
-  width: 100%;
+/* ---------- Our blocks (web/src/editor/blocks) ---------- */
+
+/* Callout (parity 3.3): the box is the whole block (its React node view sits in a
+   .react-renderer wrapper), so its nested blocks sit inside it.
+   Padding 12 px, radius 10 px; default background gray (no data attribute: the model's
+   default), "default" is an outlined box. */
+.ern-editor .bn-block:has(> .react-renderer > .bn-block-content[data-content-type='callout']) {
+  margin: 4px 0;
   padding: var(--callout-padding);
   border-radius: var(--callout-radius);
+  background-color: var(--gray-bg);
 }
-.ern-editor .bn-block-content[data-content-type='callout']:not([data-background-color]) .ern-callout,
-.ern-editor .bn-block-content[data-content-type='callout'][data-background-color='default'] .ern-callout {
-  border: 1px solid var(--border);
+.ern-editor .bn-block:has(> .react-renderer > .bn-block-content[data-content-type='callout'][data-background-color='brown']) {
+  background-color: var(--brown-bg);
 }
-.ern-editor .ern-callout-icon {
+.ern-editor .bn-block:has(> .react-renderer > .bn-block-content[data-content-type='callout'][data-background-color='orange']) {
+  background-color: var(--orange-bg);
+}
+.ern-editor .bn-block:has(> .react-renderer > .bn-block-content[data-content-type='callout'][data-background-color='yellow']) {
+  background-color: var(--yellow-bg);
+}
+.ern-editor .bn-block:has(> .react-renderer > .bn-block-content[data-content-type='callout'][data-background-color='green']) {
+  background-color: var(--green-bg);
+}
+.ern-editor .bn-block:has(> .react-renderer > .bn-block-content[data-content-type='callout'][data-background-color='blue']) {
+  background-color: var(--blue-bg);
+}
+.ern-editor .bn-block:has(> .react-renderer > .bn-block-content[data-content-type='callout'][data-background-color='purple']) {
+  background-color: var(--purple-bg);
+}
+.ern-editor .bn-block:has(> .react-renderer > .bn-block-content[data-content-type='callout'][data-background-color='pink']) {
+  background-color: var(--pink-bg);
+}
+.ern-editor .bn-block:has(> .react-renderer > .bn-block-content[data-content-type='callout'][data-background-color='red']) {
+  background-color: var(--red-bg);
+}
+.ern-editor .bn-block:has(> .react-renderer > .bn-block-content[data-content-type='callout'][data-background-color='teal']) {
+  background-color: var(--teal-bg);
+}
+.ern-editor .bn-block:has(> .react-renderer > .bn-block-content[data-content-type='callout'][data-background-color='default']) {
+  background-color: transparent;
+  box-shadow: inset 0 0 0 1px var(--border);
+}
+.ern-editor .bn-block-content[data-content-type='callout'] {
+  padding: 0;
+  background-color: transparent !important;
+}
+.ern-editor .bn-block:has(> .react-renderer > .bn-block-content[data-content-type='callout']) > .bn-block-group {
+  margin-left: 32px;
+}
+.ern-editor .bn-block:has(> .react-renderer > .bn-block-content[data-content-type='callout']) > .bn-block-group > .bn-block-outer::before {
+  border-left-color: transparent;
+}
+.ern-editor .ern-callout {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  width: 100%;
+}
+.ern-editor .ern-callout-icon-wrap {
   flex: none;
   user-select: none;
+}
+.ern-editor .ern-callout-icon {
+  display: grid;
+  place-items: center;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: none;
+  border-radius: var(--radius-tag);
+  background: none;
+  font-size: 18px;
+  line-height: 1;
+  cursor: pointer;
+}
+.ern-editor .ern-callout-icon:hover {
+  background-color: var(--button-hover);
 }
 .ern-editor .ern-callout-text {
   flex: 1;
   min-width: 0;
 }
-.ern-editor .ern-placeholder {
+
+/* Equations and diagrams: the preview, a muted line while empty, the error with its source. */
+.ern-editor .ern-equation,
+.ern-editor .ern-mermaid {
   width: 100%;
-  padding: 2px 0;
+  padding: 4px 0;
+  border-radius: var(--radius-control);
+  cursor: pointer;
 }
-.ern-editor .ern-source {
+.ern-editor .ern-equation:hover,
+.ern-editor .ern-mermaid:hover,
+.ern-editor .ern-equation[data-open],
+.ern-editor .ern-mermaid[data-open] {
+  background-color: var(--button-hover);
+}
+.ern-editor .ern-equation .ern-equation-math {
+  display: block;
+  padding: 6px 0;
+  overflow-x: auto;
+}
+.ern-editor .ern-equation .katex-display {
   margin: 0;
-  padding: 0.2em 0.4em;
+}
+.ern-editor .ern-inline-equation {
+  padding: 0 2px;
   border-radius: var(--radius-tag);
-  background: var(--code-bg);
+  cursor: pointer;
+}
+.ern-editor .ern-inline-equation:hover,
+.ern-editor .ern-inline-equation[data-open] {
+  background-color: var(--button-hover);
+}
+.ern-editor .ern-equation-empty {
+  display: block;
+  padding: 8px 12px;
+  border-radius: var(--radius-control);
+  background-color: var(--code-bg);
+  color: var(--text-tertiary);
+}
+.ern-editor .ern-inline-equation .ern-equation-empty {
+  display: inline;
+  padding: 0 4px;
+}
+.ern-editor .ern-equation-invalid,
+.ern-editor .ern-mermaid-invalid {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 8px 12px;
+  border-radius: var(--radius-control);
+  background-color: var(--code-bg);
+}
+.ern-editor .ern-inline-equation .ern-equation-invalid {
+  display: inline-flex;
+  flex-direction: row;
+  align-items: baseline;
+  padding: 0 4px;
+}
+.ern-editor .ern-equation-error-text {
+  color: var(--red-text);
+  font-size: var(--menu-text-size);
+}
+.ern-editor .ern-equation-source,
+.ern-editor .ern-mermaid-source {
+  margin: 0;
   color: var(--text);
   font-family: var(--font-mono);
   font-size: var(--inline-code-size);
   white-space: pre-wrap;
+  overflow-wrap: anywhere;
 }
-.ern-editor .ern-muted {
+.ern-editor .ern-mermaid-pending {
   color: var(--text-tertiary);
 }
-.ern-editor .ern-page-ref,
+.ern-editor .ern-mermaid-svg {
+  display: flex;
+  justify-content: center;
+  overflow-x: auto;
+}
+.ern-editor .ern-mermaid-svg svg {
+  max-width: 100%;
+  height: auto;
+}
+
+/* The source popup (portal): a mono text field, the error or the hint, "Tamam". */
+.ern-source-popup {
+  padding: 8px;
+}
+.ern-source-input {
+  box-sizing: border-box;
+  width: 100%;
+  min-height: 56px;
+  padding: 6px 8px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-control);
+  background: var(--bg);
+  color: var(--text);
+  font: inherit;
+  resize: vertical;
+}
+.ern-source-input.mono {
+  font-family: var(--font-mono);
+  font-size: var(--inline-code-size);
+}
+.ern-source-input:focus {
+  outline: 2px solid var(--accent);
+  outline-offset: -1px;
+}
+.ern-source-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-top: 6px;
+  font-size: var(--menu-text-size);
+}
+.ern-source-hint {
+  color: var(--text-secondary);
+}
+.ern-source-error {
+  color: var(--red-text);
+}
+.ern-source-done {
+  flex: none;
+  padding: 4px 10px;
+  border: none;
+  border-radius: var(--radius-control);
+  background: var(--accent);
+  color: var(--accent-text);
+  font: inherit;
+  cursor: pointer;
+}
+
+/* Table of contents: gray links, indented by level (24 px per level). */
+.ern-editor .ern-toc-block,
+.ern-editor .ern-breadcrumb-block,
+.ern-editor .ern-page-row {
+  width: 100%;
+}
+.ern-editor .ern-toc {
+  display: flex;
+  flex-direction: column;
+}
+.ern-editor .ern-toc-item {
+  display: block;
+  width: 100%;
+  padding: 3px 2px;
+  border: none;
+  border-radius: var(--radius-tag);
+  background: none;
+  color: var(--text-secondary);
+  font: inherit;
+  line-height: 1.4;
+  text-align: left;
+  text-decoration: underline;
+  text-decoration-color: var(--border);
+  text-underline-offset: 3px;
+  cursor: pointer;
+}
+.ern-editor .ern-toc-item:hover {
+  background-color: var(--button-hover);
+}
+.ern-editor .ern-toc-level-2 {
+  padding-left: calc(2px + var(--indent));
+}
+.ern-editor .ern-toc-level-3 {
+  padding-left: calc(2px + 2 * var(--indent));
+}
+.ern-editor .ern-toc-empty {
+  margin: 0;
+  padding: 3px 2px;
+  color: var(--text-tertiary);
+}
+
+/* Breadcrumb block: the page's path, like the top bar's. */
+.ern-editor .ern-breadcrumb {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 2px;
+  font-size: var(--menu-text-size);
+}
+.ern-editor .ern-crumb {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  padding: 2px 6px;
+  border-radius: var(--radius-tag);
+  color: var(--text-secondary);
+  text-decoration: none;
+}
+.ern-editor a.ern-crumb:hover {
+  background-color: var(--button-hover);
+}
+.ern-editor .ern-crumb-icon {
+  display: inline-grid;
+  place-items: center;
+  color: var(--icon-secondary);
+}
+.ern-editor .ern-crumb-sep {
+  color: var(--text-tertiary);
+}
+
+/* Page link and subpage: icon and underlined title on one row. */
+.ern-editor .bn-editor a.ern-page-link,
+.ern-editor .bn-editor a.ern-crumb {
+  color: inherit;
+}
+.ern-editor .ern-page-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  max-width: 100%;
+  padding: 2px 4px;
+  border-radius: var(--radius-tag);
+  color: var(--text);
+  font-weight: 500;
+  text-decoration: none;
+}
+.ern-editor a.ern-page-link:hover {
+  background-color: var(--button-hover);
+}
+.ern-editor .ern-page-icon {
+  position: relative;
+  display: inline-grid;
+  flex: none;
+  place-items: center;
+  width: 22px;
+  height: 22px;
+  color: var(--icon-secondary);
+}
+.ern-editor .ern-page-emoji {
+  font-size: 18px;
+  line-height: 1;
+}
+.ern-editor .ern-page-link-arrow {
+  position: absolute;
+  right: -3px;
+  bottom: -2px;
+  border-radius: 2px;
+  background: var(--bg);
+  color: var(--text);
+}
+.ern-editor .ern-page-link .ern-page-title {
+  overflow: hidden;
+  text-decoration: underline;
+  text-decoration-color: var(--border);
+  text-underline-offset: 3px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.ern-editor .ern-page-missing,
+.ern-editor .ern-page-missing .ern-page-icon {
+  color: var(--text-tertiary);
+}
+.ern-editor .ern-page-missing .ern-page-title {
+  text-decoration: none;
+}
+
+/* Mentions: a person and a date with a muted "@", a page as its icon and title. */
+.ern-editor .ern-mention {
+  font-weight: 500;
+}
+.ern-editor .ern-mention-at {
+  color: var(--text-secondary);
+}
+.ern-editor .ern-mention-page {
+  display: inline;
+  padding: 0;
+  gap: 0;
+  font-weight: 500;
+}
+.ern-editor .ern-mention-page .ern-page-icon {
+  display: inline-grid;
+  width: 1.2em;
+  height: 1em;
+  margin-right: 2px;
+  vertical-align: -0.1em;
+}
+.ern-editor .ern-mention-page .ern-page-emoji {
+  font-size: 1em;
+}
+.ern-editor .ern-mention-page .ern-page-title {
+  white-space: normal;
+}
+
+/* Numbered list markers by depth (list-markers.ts): 1. → a. → i. */
+.ern-editor .bn-block-outer > .bn-block > .bn-block-content[data-content-type='numberedListItem'][data-marker]::before {
+  content: attr(data-marker) '.';
+}
+
+/* Code block bar: language picker, "Satırları kaydır", "Kopyala"; caption under the code. */
+.ern-editor .bn-block-content[data-content-type='codeBlock'] {
+  position: relative;
+  flex-direction: column;
+}
+.ern-editor .ern-code-bar {
+  position: absolute;
+  inset: 4px 8px auto 8px;
+  z-index: 1;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  user-select: none;
+}
+.ern-editor .ern-code-spacer {
+  flex: 1;
+}
+.ern-editor .ern-code-lang,
+.ern-editor .ern-code-tool {
+  padding: 2px 6px;
+  border: none;
+  border-radius: var(--radius-tag);
+  background: none;
+  color: var(--text-secondary);
+  font-family: var(--font-sans);
+  font-size: 12px;
+  line-height: 18px;
+  cursor: pointer;
+}
+.ern-editor .ern-code-lang:hover,
+.ern-editor .ern-code-tool:hover {
+  background-color: var(--button-hover);
+}
+.ern-editor .ern-code-tool {
+  opacity: 0;
+  transition: opacity 0.15s;
+}
+.ern-editor .bn-block-content[data-content-type='codeBlock']:hover .ern-code-tool,
+.ern-editor .bn-block-content[data-content-type='codeBlock']:focus-within .ern-code-tool,
+.ern-editor .ern-code-tool:focus-visible,
+.ern-editor .ern-code-wrap[aria-pressed='true'] {
+  opacity: 1;
+}
+.ern-editor .ern-code-wrap[aria-pressed='true'] {
+  color: var(--text);
+}
+.ern-editor .bn-editor[contenteditable='false'] .ern-code-wrap {
+  display: none;
+}
+.ern-editor .bn-editor[contenteditable='false'] .ern-code-lang {
+  cursor: default;
+}
+.ern-editor .bn-editor[contenteditable='false'] .ern-code-lang:hover {
+  background: none;
+}
+.ern-editor .bn-block-content[data-content-type='codeBlock'] > pre {
+  width: 100%;
+  margin: 0;
+  overflow-x: auto;
+  white-space: pre;
+}
+.ern-editor .bn-block-content[data-content-type='codeBlock'] > pre.ern-code-wrapped {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.ern-editor .ern-code-caption {
+  padding: 0 16px 10px;
+}
+.ern-editor .ern-code-caption-input {
+  box-sizing: border-box;
+  width: 100%;
+  padding: 0;
+  border: none;
+  background: none;
+  color: var(--text-secondary);
+  font-family: var(--font-sans);
+  font-size: var(--menu-text-size);
+  outline: none;
+}
+.ern-editor .ern-code-caption-input::placeholder {
+  color: var(--text-tertiary);
+}
+/* An empty caption shows only while the block is in use, and never when read-only. */
+.ern-editor .ern-code-caption.ern-code-caption-empty {
+  display: none;
+}
+.ern-editor .bn-editor[contenteditable='true'] .bn-block-content[data-content-type='codeBlock']:is(:hover, :focus-within) > .ern-code-caption.ern-code-caption-empty {
+  display: block;
+}
+
+/* The language picker (a portal on <body>). */
+.ern-code-lang-menu {
+  position: fixed;
+  z-index: 1000;
+  display: flex;
+  flex-direction: column;
+  width: 240px;
+  max-height: 300px;
+  padding: 6px;
+  border-radius: var(--radius-block);
+  background: var(--menu-bg);
+  box-shadow: var(--shadow-menu);
+  color: var(--text);
+  font-family: var(--font-sans);
+  font-size: var(--menu-text-size);
+  animation: ern-menu-in var(--menu-duration) ease-out;
+}
+.ern-code-lang-search {
+  box-sizing: border-box;
+  width: 100%;
+  margin-bottom: 4px;
+  padding: 4px 8px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-control);
+  background: var(--bg);
+  color: var(--text);
+  font: inherit;
+}
+.ern-code-lang-search::placeholder {
+  color: var(--text-tertiary);
+}
+.ern-code-lang-search:focus {
+  outline: 2px solid var(--accent);
+  outline-offset: -1px;
+}
+.ern-code-lang-list {
+  overflow-y: auto;
+}
+.ern-code-lang-option {
+  padding: 4px 8px;
+  border-radius: var(--radius-control);
+  cursor: pointer;
+}
+.ern-code-lang-option[aria-selected='true'],
+.ern-code-lang-option:hover {
+  background-color: var(--bg-hover);
+}
+.ern-code-lang-option[data-current='true'] {
+  font-weight: 600;
+}
+.ern-code-lang-empty {
+  padding: 4px 8px;
+  color: var(--text-secondary);
+}
+
+/* PDF and bookmark stand-ins until Task 9 (placeholders.ts). */
+.ern-editor .ern-placeholder {
+  width: 100%;
+  padding: 2px 0;
+}
 .ern-editor .ern-web-ref {
   color: var(--text);
   text-decoration: underline;
   text-decoration-color: var(--border);
   text-underline-offset: 3px;
-}
-.ern-editor .ern-mention {
-  color: var(--text-secondary);
-  font-weight: 500;
 }
 
 /* ---------- Other people's cursors ---------- */
@@ -349,8 +832,12 @@
   .ern-editor.bn-mantine .bn-menu-dropdown,
   .ern-editor.bn-mantine .mantine-Menu-dropdown,
   .ern-editor.bn-mantine .mantine-Popover-dropdown,
-  .ern-editor.bn-mantine .bn-suggestion-menu {
+  .ern-editor.bn-mantine .bn-suggestion-menu,
+  .ern-code-lang-menu {
     transform: none !important;
     animation: none !important;
+  }
+  .ern-editor .ern-code-tool {
+    transition: none !important;
   }
 }

@@ -260,7 +260,9 @@ export async function domFindings(
      * clip or the edge of a window that does not scroll cannot.
      */
     const visibleRect = (el: Element) => {
-      const r = el.getBoundingClientRect();
+      // A link broken over two lines: its box spans both lines, so its first line stands for it.
+      const lines = el.getClientRects();
+      const r = style(el).display === 'inline' && lines.length > 1 ? lines[0]! : el.getBoundingClientRect();
       const cx = (r.left + r.right) / 2;
       const cy = (r.top + r.bottom) / 2;
       let { left, right, top, bottom } = r;

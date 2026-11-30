@@ -70,6 +70,20 @@ async function editorPage(page: Page, seed: Seed, key: PageKey, text: string) {
   await expect(page.getByTestId('editor-body')).toContainText(text);
 }
 
+/** A 1×1 PNG for the fixture's invented media addresses (example.test never resolves). */
+const PIXEL = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=', 'base64');
+
+/** The page holding every block type (ALL_BLOCKS), drawn: KaTeX and the Mermaid diagram are in. */
+async function allBlocksPage(page: Page, { seed }: Ctx) {
+  await page.route(/^https:\/\/(files\.)?example\.test\//, (route) =>
+    route.fulfill(/\.(png|ico)$/.test(new URL(route.request().url()).pathname) ? { status: 200, contentType: 'image/png', body: PIXEL } : { status: 204 }),
+  );
+  await editorPage(page, seed, 'allBlocks', 'Çalışma Notları');
+  const body = page.getByTestId('editor-body');
+  await expect(body.getByTestId('equation').locator('.katex-display')).toBeVisible();
+  await expect(body.getByTestId('mermaid')).toHaveAttribute('data-state', 'drawn', { timeout: 15_000 });
+}
+
 /** A page id nobody has: the not-found view, and no page title. */
 async function notFoundPage(page: Page) {
   await page.goto(`/p/${NO_PAGE}`);
@@ -302,6 +316,23 @@ export const SCREENS: Screen[] = [
       await page.routeWebSocket('**/api/rooms/**', (ws) => ws.close());
       await seededPage(page, ctx.seed, 'editor');
       await expect(page.getByTestId('room-reconnecting')).toHaveText(ctx.m.editor.reconnecting);
+    },
+  },
+  // ---- block types (Plan 3 Task 6) ----
+  { name: 'page-all-blocks', who: 'owner', open: (page, ctx) => allBlocksPage(page, ctx) },
+  {
+    name: 'code-language-picker',
+    who: 'owner',
+    open: async (page, ctx) => {
+      await allBlocksPage(page, ctx);
+      const code = page.getByTestId('editor-body').locator('.bn-block-content[data-content-type="codeBlock"]').first();
+      await code.hover();
+      await code.getByRole('button', { name: `${ctx.m.editor.code.language}: TypeScript` }).click();
+      await expect(page.getByPlaceholder(ctx.m.editor.code.searchLanguage)).toBeFocused();
+      await expect(page.getByRole('option', { name: 'TypeScript' })).toBeVisible();
+      // The pointer leaves the block, so the side menu it showed goes away.
+      await page.mouse.move(4, 4);
+      await expect(page.locator('.bn-side-menu').first()).toBeHidden();
     },
   },
   {

@@ -2,12 +2,13 @@ import '@blocknote/mantine/style.css';
 import '@fontsource/source-serif-4/400.css';
 import '@fontsource/source-serif-4/600.css';
 import '@fontsource/source-serif-4/700.css';
+import 'katex/dist/katex.min.css';
 import './editor.css';
 import { combineByGroup, filterSuggestionItems } from '@blocknote/core';
-import { withCollaboration, type CollaborationUser } from '@blocknote/core/yjs';
+import type { CollaborationUser } from '@blocknote/core/yjs';
 import { BlockNoteView } from '@blocknote/mantine';
-import { getDefaultReactSlashMenuItems, SuggestionMenuController, useCreateBlockNote } from '@blocknote/react';
-import { getMultiColumnSlashMenuItems, multiColumnDropCursor } from '@blocknote/xl-multi-column';
+import { getDefaultReactSlashMenuItems, SideMenuController, SuggestionMenuController, useCreateBlockNote } from '@blocknote/react';
+import { getMultiColumnSlashMenuItems } from '@blocknote/xl-multi-column';
 import { useEffect, useMemo, useState, useSyncExternalStore } from 'react';
 import type { PageDetail, TreePage } from '../api';
 import { useLocale, useT } from '../i18n';
@@ -16,9 +17,10 @@ import { applyMeta, clearRoomView, loadPage, setRoomView, usePageState } from '.
 import { refreshTree } from '../shell/tree-store';
 import { useResolvedTheme } from '../theme';
 import { avatarColor } from '../ui/avatar-model';
-import { dictionary } from './dictionary';
+import { EditorPageContext } from './blocks/page-ref';
+import { EditorSideMenu } from './blocks/table';
+import { editorOptions } from './options';
 import { openRoom, type Room } from './room';
-import { editorSchema } from './schema';
 import { StatusBanner } from './StatusBanner';
 
 // The page body (spec §6 Sayfa, §9): BlockNote bound to the page's live room. Everyone in the
@@ -112,19 +114,14 @@ function LiveEditor({ room, pageId, editable }: { room: Room; pageId: string; ed
 
   const me = currentUser();
   const editor = useCreateBlockNote(
-    withCollaboration({
-      schema: editorSchema,
-      dictionary: dictionary(locale),
-      animations: !reducedMotion(),
-      dropCursor: multiColumnDropCursor,
-      domAttributes: { editor: { 'aria-label': m.editor.body, 'data-testid': 'editor-body' } },
-      collaboration: {
-        provider: room.provider,
-        fragment: room.fragment,
-        user: { name: me?.name ?? '', color: avatarColor(me?.id ?? '') },
-        showCursorLabels: 'activity',
-        renderCursor,
-      },
+    editorOptions({
+      locale,
+      label: m.editor.body,
+      reducedMotion: reducedMotion(),
+      provider: room.provider,
+      fragment: room.fragment,
+      user: { name: me?.name ?? '', color: avatarColor(me?.id ?? '') },
+      renderCursor,
     }),
     [room, locale],
   );
@@ -138,15 +135,19 @@ function LiveEditor({ room, pageId, editable }: { room: Room; pageId: string; ed
   return (
     <div className="page-editor" data-testid="page-editor" data-synced={synced ? 'true' : 'false'}>
       <StatusBanner room={state.room} />
-      <BlockNoteView
-        editor={editor}
-        editable={editable && synced && !state.room.ended}
-        theme={theme}
-        className="ern-editor"
-        slashMenu={false}
-      >
-        <SuggestionMenuController triggerCharacter="/" getItems={slashItems} />
-      </BlockNoteView>
+      <EditorPageContext.Provider value={pageId}>
+        <BlockNoteView
+          editor={editor}
+          editable={editable && synced && !state.room.ended}
+          theme={theme}
+          className="ern-editor"
+          slashMenu={false}
+          sideMenu={false}
+        >
+          <SuggestionMenuController triggerCharacter="/" getItems={slashItems} />
+          <SideMenuController sideMenu={EditorSideMenu} />
+        </BlockNoteView>
+      </EditorPageContext.Provider>
     </div>
   );
 }

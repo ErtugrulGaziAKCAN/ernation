@@ -3,14 +3,17 @@
 // deletes from the shared document every element it cannot build in the editor's schema, so a
 // block type, inline type or prop the editor did not declare would be erased from the page as
 // soon as someone with write access opened it (a subpage block, a callout written by an AI, a
-// code block's caption). The Task 5 schema therefore declares every type and prop; Task 6 gives
-// the placeholders their real look.
+// code block's caption). The schema therefore declares every type and prop with the model's
+// default (Task 5 as stand-ins, Task 6 as the real blocks; PDF and bookmark stay stand-ins
+// until Task 9). editor-open.test.tsx opens a page in the real editor and checks the room's
+// document is left byte for byte as it was.
 import { ServerBlockNoteEditor } from '@blocknote/server-util';
 import { BLOCK_SPECS, BLOCK_TYPES, blocksToPmDoc, FRAGMENT, INLINE_SPECS, readBlocks, writeBlocks, type Block } from '@ernation/shared';
 import { describe, expect, it } from 'vitest';
 import * as Y from 'yjs';
 import { ALL_BLOCKS, BLOCKNOTE_DEFAULT_BLOCKS } from '../../shared/test/fixtures/all-blocks';
-import { editorSchema, knownLanguage } from '../src/editor/schema';
+import { knownLanguage } from '../src/editor/blocks/logic';
+import { editorSchema } from '../src/editor/schema';
 
 const editor = ServerBlockNoteEditor.create({ schema: editorSchema });
 const json = <T>(v: T): T => JSON.parse(JSON.stringify(v));

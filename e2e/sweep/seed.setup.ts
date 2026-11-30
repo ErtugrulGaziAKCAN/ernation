@@ -1,6 +1,8 @@
 import { expect, test } from '@playwright/test';
 import { readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { blocksToMarkdown } from '../../shared/src/blocks';
+import { ALL_BLOCKS } from '../../shared/test/fixtures/all-blocks';
 import { apiIn, joinViaUi, MEMBER, OWNER, row, secret, sidebar } from '../helpers';
 import { GUEST, LONG_TEAMSPACE, SEED_FILE, stateFile, TITLES, type Seed } from './seed';
 
@@ -53,6 +55,19 @@ test('seed the sweep workspace', async ({ browser }) => {
   await write(locked, body('page-locked'));
   await apiIn(owner, 'PATCH', `/api/pages/${locked}`, { locked: true });
   await write(shared, body('page-editor'));
+  // Every block type, prop, style and inline type (the converters' fixture, Plan 3 Task 6); its
+  // page link points at Ekip Planı, the other page references stay out of reach on purpose. The
+  // fixture's brown text on an orange background (light, 4.49:1) and its red table text on a
+  // yellow cell (dark, 3.59:1) are cross-family pairs below AA (see the Task 6 report); here
+  // each keeps its text colour on that colour's own background.
+  const allBlocks = await page({ kind: 'teamspace', id: genel }, TITLES.allBlocks, '🧱');
+  await write(
+    allBlocks,
+    blocksToMarkdown(ALL_BLOCKS)
+      .replace('<page-link id="p-2">', `<page-link id="${plan}">`)
+      .replace('{color="brown"} {color="orange_background"}', '{color="brown"} {color="brown_background"}')
+      .replace('<td colspan="2" bg="yellow">', '<td colspan="2" bg="red">'),
+  );
   for (const title of ['Eski Taslak', 'Silinen Toplantı Notları']) {
     await apiIn(owner, 'DELETE', `/api/pages/${await page({ kind: 'teamspace', id: genel }, title)}`);
   }
@@ -112,7 +127,7 @@ test('seed the sweep workspace', async ({ browser }) => {
   await ctx.storageState({ path: stateFile('owner') });
   await memberCtx.storageState({ path: stateFile('member') });
   await guestCtx.storageState({ path: stateFile('guest') });
-  const seed: Seed = { clientId, redirect: REDIRECT, genel, closed, tree, child, plan, long, privatePage, shared, editor, locked };
+  const seed: Seed = { clientId, redirect: REDIRECT, genel, closed, tree, child, plan, long, privatePage, shared, editor, locked, allBlocks };
   writeFileSync(SEED_FILE, JSON.stringify(seed, null, 2));
   await Promise.all([ctx.close(), memberCtx.close(), guestCtx.close()]);
 });

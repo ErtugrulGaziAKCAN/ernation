@@ -17,6 +17,7 @@ export const TITLES = {
   shared: 'Paylaşılan Not',
   editor: 'Proje Notları',
   locked: 'Kilitli Not',
+  allBlocks: 'Tüm Bloklar',
 } as const;
 export type PageKey = keyof typeof TITLES;
 
@@ -34,6 +35,7 @@ export type Seed = {
   shared: string;
   editor: string;
   locked: string;
+  allBlocks: string;
 };
 
 const STATE = join(__dirname, '..', '.state');

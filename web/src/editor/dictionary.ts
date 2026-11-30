@@ -3,7 +3,6 @@ import { locales as multiColumnLocales } from '@blocknote/xl-multi-column';
 import type { Locale } from '../i18n';
 import { en } from '../i18n/en';
 import { tr } from '../i18n/tr';
-import { PLACEHOLDER_KEYS } from './placeholders';
 import { TODO_LABEL_KEY } from './schema';
 
 // The editor's texts in the interface language: BlockNote's own Turkish or English dictionary,
@@ -28,9 +27,6 @@ export function dictionary(locale: Locale) {
     ...base,
     multi_column: multiColumn,
     [TODO_LABEL_KEY]: m.editor.todo,
-    [PLACEHOLDER_KEYS.toc]: m.editor.toc,
-    [PLACEHOLDER_KEYS.breadcrumb]: m.editor.breadcrumb,
-    [PLACEHOLDER_KEYS.untitled]: m.untitled,
     placeholders: { ...base.placeholders, default: m.editor.placeholder, emptyDocument: m.editor.placeholder },
   };
 }
