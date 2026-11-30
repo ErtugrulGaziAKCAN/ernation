@@ -1,14 +1,21 @@
 import { env } from 'cloudflare:test';
-import { beforeEach, expect, it, vi } from 'vitest';
+import { expect, it, vi } from 'vitest';
 import { bootstrapOwner, mintToken, ORIGIN } from './helpers';
 
-// Cold-start CPU (Plan 4 Task 0, ruling R31): the first request a fresh isolate serves pays for every
-// module top level in the bundle (wrangler bundles dynamic import() into the same file, but esbuild
-// wraps those modules, which run only on the first import()). Measured with scripts/startup-profile.mjs,
-// the heavy top levels were the MCP connector's: zod tool schemas and the SDK's `preloadSchemas`.
-// Nothing outside /mcp may build them. `z.enum` (every tool schema's top level uses it) and
-// `preloadSchemas` are spied: each count is "how many times this isolate paid for it".
-const built = vi.hoisted(() => ({ zod: 0, preload: 0 }));
+// Cold-start CPU (Plan 4 Task 0, rulings R31, P4-R46). Cloudflare counts a Worker's global-scope
+// evaluation against the 1 s startup limit, not against the 10 ms CPU of a request, so everything a
+// fresh isolate would otherwise do on its first request is done at global scope:
+//  - the MCP connector's zod schemas and the SDK's `preloadSchemas` (Plan 3: ~20 ms in Node);
+//  - one pass of the whole request path over /api/health (Hono's matcher compile, the OAuth
+//    provider's setup, the first JSON Response): 5.5 ms in Node on the first request against 0.2 warm.
+//
+// Why these tests count work instead of timing it: workerd's timer in the test pool has 1 ms
+// resolution and does not advance across microtasks, and process.cpuUsage is not implemented there,
+// so a "first request costs about a warm one" assertion would always pass. The Node measurement is
+// `node worker/scripts/first-request.mjs` (first vs warm CPU of /api/health and /api/tree; numbers in
+// spec §12). The counters: `z.enum` (every tool schema's top level uses it), `preloadSchemas`, and
+// the provider's `fetch` (one call is the warm-up pass).
+const built = vi.hoisted(() => ({ zod: 0, preload: 0, provider: 0 }));
 
 vi.mock('zod', async (importOriginal) => {
   const real = await importOriginal<typeof import('zod')>();
@@ -33,53 +40,59 @@ vi.mock('@modelcontextprotocol/server', async (importOriginal) => {
     },
   };
 });
+vi.mock('@cloudflare/workers-oauth-provider', async (importOriginal) => {
+  const real = await importOriginal<typeof import('@cloudflare/workers-oauth-provider')>();
+  class Counting<E> extends real.OAuthProvider<E> {
+    fetch(...a: Parameters<InstanceType<typeof real.OAuthProvider<E>>['fetch']>) {
+      built.provider++;
+      return super.fetch(...a);
+    }
+  }
+  return { ...real, OAuthProvider: Counting };
+});
 
 const ctx = { waitUntil() {}, passThroughOnException() {} } as unknown as ExecutionContext;
 
 async function freshWorker() {
   vi.resetModules();
-  built.zod = 0;
-  built.preload = 0;
-  return (await import('../src/index')).default;
+  built.zod = built.preload = built.provider = 0;
+  const worker = (await import('../src/index')).default;
+  // The warm-up is async (provider, Hono and the Response resolve on microtasks); wait for it.
+  await vi.waitFor(() => expect(built.provider).toBe(1));
+  return worker;
 }
 
-beforeEach(() => {
-  built.zod = 0;
-  built.preload = 0;
-});
-
-it('importing the worker entry builds no MCP schema or tool table', async () => {
+it('importing the worker entry builds the MCP schemas once, at global scope', async () => {
   await freshWorker();
-  expect(built).toEqual({ zod: 0, preload: 0 });
+  expect(built.zod).toBeGreaterThan(0);
+  expect(built.preload).toBe(1);
 });
 
-it('GET /api/health does not build them either', async () => {
-  const worker = await freshWorker();
-  const res = await worker.fetch!(new Request(`${ORIGIN}/api/health`) as never, env, ctx);
-  expect(res.status).toBe(200);
-  expect(built).toEqual({ zod: 0, preload: 0 });
+it('importing the worker entry runs one warm-up pass of the request path', async () => {
+  await freshWorker();
+  expect(built.provider).toBe(1);
 });
 
-it('the first /mcp request builds them once', async () => {
+it('GET /api/health and the first /mcp request build no schema again', async () => {
   const owner = await bootstrapOwner('owner@startup.test');
   const token = await mintToken(owner);
   const worker = await freshWorker();
-  const list = () =>
-    worker.fetch!(
-      new Request(`${ORIGIN}/mcp`, {
-        method: 'POST',
-        headers: { 'content-type': 'application/json', accept: 'application/json, text/event-stream', 'mcp-protocol-version': '2025-06-18', authorization: `Bearer ${token}` },
-        body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} }),
-      }) as never,
-      env,
-      ctx,
-    );
-  const first = await list();
-  expect(first.status).toBe(200);
-  expect(await first.text()).toContain('"search"');
-  expect(built.zod).toBeGreaterThan(0);
-  expect(built.preload).toBe(1);
-  const once = { ...built };
-  expect((await list()).status).toBe(200);
-  expect(built).toEqual(once);
+  const atImport = { zod: built.zod, preload: built.preload };
+
+  const health = await worker.fetch!(new Request(`${ORIGIN}/api/health`) as never, env, ctx);
+  expect(health.status).toBe(200);
+  expect({ zod: built.zod, preload: built.preload }).toEqual(atImport);
+
+  const list = await worker.fetch!(
+    new Request(`${ORIGIN}/mcp`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', accept: 'application/json, text/event-stream', 'mcp-protocol-version': '2025-06-18', authorization: `Bearer ${token}` },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} }),
+    }) as never,
+    env,
+    ctx,
+  );
+  expect(list.status).toBe(200);
+  expect(await list.text()).toContain('"search"');
+  expect({ zod: built.zod, preload: built.preload }).toEqual(atImport);
 });

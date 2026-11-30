@@ -1,8 +1,6 @@
 import { OAuthError, OAuthProvider } from '@cloudflare/workers-oauth-provider';
 import type { Env } from '../env';
-import { ACCESS_TOKEN } from '../auth/session';
-import { sha256Hex } from '../auth/crypto';
-import type { McpProps } from '../mcp/server';
+import { mcpApi, resolveAccessToken } from '../mcp/server';
 import { grantAlive } from './connections';
 
 // OAuth 2.1 for the MCP connector (spec §2, §8): @cloudflare/workers-oauth-provider
@@ -32,24 +30,6 @@ import { grantAlive } from './connections';
 
 const ACCESS_TOKEN_TTL = 8 * 3600;
 const GRANT_TTL = 30 * 86_400;
-
-/**
- * The MCP connector (mcp/server.ts: zod tool schemas, the SDK, its schema warm-up) is loaded by the
- * first /mcp request of an isolate, not at isolate start: wrangler bundles `import()` into the same
- * file, but esbuild wraps the module and runs its top level on the first call, so /api/health and
- * the rest of the API do not pay for it (Plan 4 Task 0; measured with scripts/startup-profile.mjs).
- */
-let mcpModule: Promise<typeof import('../mcp/server')> | undefined;
-const loadMcp = () => (mcpModule ??= import('../mcp/server'));
-
-const mcpApi = { fetch: async (...a: Parameters<typeof import('../mcp/server').mcpApi.fetch>) => (await loadMcp()).mcpApi.fetch(...a) };
-
-/** resolveExternalToken: an `ern_` access token becomes props the MCP handler resolves (no D1 call here). */
-async function resolveAccessToken({ token, request }: { token: string; request: Request }) {
-  if (!ACCESS_TOKEN.test(token)) return null;
-  const props: McpProps = { kind: 'token', hash: await sha256Hex(token) };
-  return { props, audience: `${new URL(request.url).origin}/mcp` };
-}
 
 const providers = new Map<string, OAuthProvider<Env>>();
 

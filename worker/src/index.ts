@@ -112,6 +112,14 @@ async function serve(request: Request, env: Env, ctx: ExecutionContext): Promise
   return providerFor(url.origin, appHandler).fetch(request, requestEnv, ctx);
 }
 
+// One pass of the whole request path over a route that touches no binding, at global scope. A fresh
+// isolate's first request otherwise pays for it: Hono compiles its route matcher (SmartRouter picks a
+// router, RegExpRouter builds its regexes) on the first match, the OAuth provider validates its options
+// and sets up its classes, and the first JSON Response is built (5.5 ms in Node against 0.2 warm; the
+// Worker's free plan allows 10 ms of CPU per request; Plan 4 Task 0, ruling P4-R46). It leaves one
+// cached provider for the made-up origin (1 of its 8 slots). Measured by scripts/first-request.mjs.
+void handleFetch(new Request('https://warm-up.invalid/api/health'), {} as Env, { waitUntil() {}, passThroughOnException() {} } as unknown as ExecutionContext).catch(() => {});
+
 export default {
   fetch: handleFetch,
   /**
