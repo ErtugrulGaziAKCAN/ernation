@@ -1,6 +1,7 @@
 import { ALargeSmall, ChevronsRight, Eye, FileText, History, Lock, LockOpen, MoreHorizontal, MoveHorizontal, Star } from 'lucide-react';
 import { Fragment, useEffect, useState, type ReactNode } from 'react';
 import type { PageDetail, PageFont, TreePage } from '../api';
+import { Presence } from '../editor/Presence';
 import { useT } from '../i18n';
 import { bodyEditable, closeHistory, historyAllowed, openHistory, savePage, useHistoryOpen, usePageState } from '../page/page-state';
 import { ShareMenu } from '../share/ShareMenu';
@@ -11,8 +12,8 @@ import { TeamspaceIcon } from './TeamspaceIcon';
 import { ancestors, rootOf, type Model } from './tree-model';
 import { PageIcon } from '../page/PageIcon';
 
-// The 44 px bar above a page: breadcrumb (space / ancestors / page), then
-// "Salt okunur" when the body cannot be edited here, Paylaş (the share menu), Geçmiş (the
+// The 44 px bar above a page: breadcrumb (space / ancestors / page), then the avatars of the
+// other people on the page (editor/Presence.tsx), "Salt okunur" when the body cannot be edited here, Paylaş (the share menu), Geçmiş (the
 // version history, for content-write levels), the favorite star and the "⋯" page menu: Sürüm
 // geçmişi (content-write levels), Stil (Varsayılan / Serif / Mono), Küçük metin, Tam genişlik
 // and the lock, for `edit` and above (parity 2.5, 2.17).
@@ -43,6 +44,7 @@ export function Topbar(props: { model: Model | null; page: TreePage | null; meId
       </nav>
       {page && (
         <div className="topbar-actions">
+          <Presence pageId={page.id} />
           {readOnly && (
             <span className="topbar-chip" data-testid="read-only-chip">
               <Eye size={14} aria-hidden /> {m.topbar.readOnly}

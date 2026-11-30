@@ -416,6 +416,18 @@ describe('presence and forwarded requests', () => {
     b.close();
   });
 
+  it("a client's own edit time (editedAt) passes through, but never with another account's identity", async () => {
+    const page = await pageFor([[ali, 'edit'], [bea, 'edit']]);
+    const a = await open(page, ali);
+    const b = await open(page, bea);
+    // Task 11's presence: "editing" is read from the time of the last edit the client sets itself.
+    b.sendAwareness({ user: { name: 'Sahip', uid: ali.id, color: '#ff0000' }, editedAt: 1_700_000_000_000, cursor: null });
+    await until(() => a.awareness.getStates().get(b.doc.clientID)?.editedAt === 1_700_000_000_000, 3000, "b's edit time");
+    expect(a.awareness.getStates().get(b.doc.clientID)).toMatchObject({ user: { name: 'Kişi bea@oda.test', uid: bea.id }, editedAt: 1_700_000_000_000 });
+    a.close();
+    b.close();
+  });
+
   it('the room gets no client header or query string beyond the WebSocket handshake', async () => {
     const page = await pageFor([[ali, 'edit']]);
     await runInDurableObject(stubOf(page), (inst: PageRoom) => {

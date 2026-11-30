@@ -1,5 +1,7 @@
-import { api, type After, type ParentRef } from '../api';
-import { messages } from '../i18n';
+import { api, type After, type ParentRef, type User } from '../api';
+import { errorText, messages } from '../i18n';
+import { updateMe } from '../me';
+import { resolvedTheme, setTheme } from '../theme';
 import { toast } from '../ui/toast';
 import { tabsStore } from './tabs-store';
 import { patchLocalPage, refreshTree, setLocalFavorite } from './tree-store';
@@ -104,6 +106,7 @@ export async function setFavorite(id: string, on: boolean, after?: After) {
   await refreshTree();
 }
 
+/** The page's link (`<origin>/p/<id>`) to the clipboard: "Bağlantıyı kopyala" and ⌘L. */
 export async function copyLink(id: string) {
   const m = messages();
   try {
@@ -111,5 +114,24 @@ export async function copyLink(id: string) {
     toast(m.rowMenu.linkCopied);
   } catch {
     toast(m.rowMenu.copyFailed);
+  }
+}
+
+/**
+ * ⌘⇧L: the other one of light and dark, from the theme on screen. It is the account's theme
+ * (Ayarlar > Tercihler), shown at once and saved in the background; a refused save puts the
+ * one before back.
+ */
+export async function toggleTheme(user: User) {
+  const before = user.prefs ?? {};
+  const next = resolvedTheme() === 'dark' ? 'light' : 'dark';
+  setTheme(next);
+  updateMe({ prefs: { ...before, theme: next } });
+  try {
+    await api.patchUser(user.id, { prefs: { theme: next } });
+  } catch (e) {
+    setTheme(before.theme ?? 'system');
+    updateMe({ prefs: before });
+    toast(errorText(e));
   }
 }

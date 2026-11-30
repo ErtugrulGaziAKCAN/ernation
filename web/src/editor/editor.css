@@ -766,6 +766,34 @@
   color: var(--bg);
   font-family: var(--font-sans);
 }
+/* While the person is idle the label is only a 4 × 5 px flag on the caret: its name is sized to
+   nothing rather than cut (transparent text BlockNote clips to the flag still ran past it). */
+.ern-editor .bn-editor .bn-collaboration-cursor__base:not([data-active]) .bn-collaboration-cursor__label {
+  min-width: 4px;
+  min-height: 5px;
+  font-size: 0;
+}
+
+/* The other people's avatars at the right edge of their cursors' blocks (Presence.tsx): placed
+   from the editor's frame, beside the text, never over it; only the avatar takes the pointer
+   (its tooltip), so clicks, the side menu and drags reach the page around it. */
+.page-editor {
+  position: relative;
+}
+.block-presence {
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: 0;
+  height: 0;
+  pointer-events: none;
+}
+.block-presence-avatar {
+  position: absolute;
+  margin-top: 2px;
+  display: flex;
+  pointer-events: auto;
+}
 
 /* ---------- Menus, toolbars and the side menu ---------- */
 

@@ -1,22 +1,26 @@
 import { useEffect, useRef, useState } from 'react';
-import type { User } from '../api';
+import type { TreePage, User } from '../api';
 import { useT } from '../i18n';
 import { HomeView, NotFoundView } from '../page/StateViews';
 import { PageView } from '../page/PageView';
-import { navigate, pagePath, useRoute } from '../router';
+import { back, forward, navigate, pagePath, useRoute } from '../router';
 import { reloadMe, setCurrentUser } from '../me';
 import { SettingsWindow } from '../settings/Settings';
 import { TeamspaceWindows } from '../teamspaces/TeamspaceWindows';
 import { Toasts } from '../ui/toast';
-import { createPage } from './actions';
+import { currentPlatform } from '../editor/shortcuts';
+import { openFind } from '../editor/FindBar';
+import { copyLink, createPage, openPage, toggleTheme } from './actions';
 import { DesktopUpdateBar } from './DesktopUpdateBar';
 import { Sidebar } from './Sidebar';
 import { sidebarLayout } from './sidebar-prefs';
 import { recentsStore } from './recents-store';
 import { Tabs } from './Tabs';
+import { shellShortcut, type ShellAction } from './shortcuts';
 import { initTabs, tabsStore, useTabs } from './tabs-store';
 import { Topbar } from './Topbar';
 import { startTreeSync, useTree } from './tree-store';
+import { ancestors, type Model } from './tree-model';
 import { parseIcon } from '../page/icons';
 
 // The signed-in app: tab strip on top, sidebar on the left, the active tab's
@@ -24,6 +28,43 @@ import { parseIcon } from '../page/icons';
 // way round (back/forward, a pasted link).
 
 const mod = (e: KeyboardEvent) => e.metaKey || e.ctrlKey;
+
+/**
+ * Runs a shell key's action; false when it does nothing here, and the key is then left to the
+ * browser (⌘F and ⌘L outside a page are the browser's find and address bar).
+ */
+function runShellAction(action: ShellAction, user: User, page: TreePage | null, model: Model | null): boolean {
+  switch (action) {
+    case 'copyLink':
+      if (!page) return false;
+      void copyLink(page.id);
+      return true;
+    case 'find':
+      if (!page) return false;
+      openFind(page.id);
+      return true;
+    case 'back':
+      back();
+      return true;
+    case 'forward':
+      forward();
+      return true;
+    case 'parent': {
+      if (!page || !model) return false;
+      const parent = ancestors(model, page.id).at(-1);
+      if (parent) openPage(parent.id);
+      return true;
+    }
+    case 'newPage':
+      // At the top of the private pages; a guest has none.
+      if (user.role === 'guest') return false;
+      void createPage({ kind: 'private', id: user.id }, { after: null });
+      return true;
+    case 'toggleTheme':
+      void toggleTheme(user);
+      return true;
+  }
+}
 
 export function Shell({ user }: { user: User }) {
   const m = useT();
@@ -88,9 +129,18 @@ export function Shell({ user }: { user: User }) {
     document.title = page ? `${emoji?.kind === 'emoji' ? `${emoji.emoji} ` : ''}${page.title || m.untitled}` : m.appName;
   }, [page]);
 
-  // ⌘T, ⌘W, ⌘⇧T, ⌘\, ⌘N (Ctrl on Windows and Linux).
+  // The shell's keys (Ctrl on Windows and Linux): ⌘T, ⌘W, ⌘⇧T, ⌘\ here, and shellShortcut's
+  // (shortcuts.ts): ⌘L, ⌘F, ⌘[, ⌘], ⌘⇧U, ⌘N, ⌘⇧L. They read the page shown now.
+  const shown = useRef<{ page: TreePage | null; model: Model | null }>({ page, model });
+  shown.current = { page, model };
   useEffect(() => {
+    const platform = currentPlatform();
     const onKey = (e: KeyboardEvent) => {
+      const action = shellShortcut(e, platform);
+      if (action) {
+        if (runShellAction(action, user, shown.current.page, shown.current.model)) e.preventDefault();
+        return;
+      }
       if (!mod(e) || e.altKey) return;
       const key = e.key.toLowerCase();
       const store = tabsStore();
@@ -98,7 +148,6 @@ export function Shell({ user }: { user: User }) {
       else if (key === 't') store.newTab();
       else if (key === 'w' && !e.shiftKey) store.close(store.getState().activeId);
       else if (e.key === '\\' || e.code === 'Backslash') sidebarLayout.set((l) => ({ ...l, collapsed: !l.collapsed }));
-      else if (key === 'n' && !e.shiftKey && user.role !== 'guest') void createPage({ kind: 'private', id: user.id });
       else return;
       e.preventDefault();
     };

@@ -72,6 +72,9 @@ export function useThemeChoice(): ThemeChoice {
   );
 }
 
+/** The theme on screen now ('light' or 'dark'). */
+export const resolvedTheme = (): 'light' | 'dark' => resolved;
+
 /** The theme on screen ('light' or 'dark'), for components that theme themselves (the editor's menus). */
 export function useResolvedTheme(): 'light' | 'dark' {
   return useSyncExternalStore(

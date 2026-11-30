@@ -27,6 +27,7 @@ import { MentionMenus } from './mention-menus';
 import { editorOptions } from './options';
 import { pageIdOfUrl } from './paste';
 import { flashBlock } from './selection';
+import { BlockPresence, useRoomPresence } from './Presence';
 import { openRoom, type Room } from './room';
 import { FLOATING_LAYER, SlashMenu } from './SlashMenu';
 import { StatusBanner } from './StatusBanner';
@@ -46,18 +47,23 @@ import { toast } from '../ui/toast';
 // Task 9 adds the media blocks' uploads (uploads.ts) and their file panel (MediaPanel).
 // Task 10 adds the version history: BlockNote's Yjs versioning over the room's snapshots
 // (history/storage.ts) and its panel (history/HistoryPanel.tsx), opened from the topbar.
+// Task 11 adds the presence (Presence.tsx): the other people's avatars in the topbar and at the
+// blocks their cursors are in, and this client's edit time in its awareness state.
 
 const PALETTE = new Set(['gray', 'brown', 'orange', 'yellow', 'green', 'blue', 'purple', 'pink', 'red', 'teal']);
 
 /**
  * Another person's cursor: a caret in their palette colour and their name on it. The colour
  * comes from their presence, so only a palette name is used (anything else is gray); the name
- * is the one the room stamped from their account.
+ * and the account id (`data-uid`, which the presence avatars find it by) are the ones the room
+ * stamped from their account.
  */
 function renderCursor(user: CollaborationUser): HTMLElement {
   const color = typeof user.color === 'string' && PALETTE.has(user.color) ? user.color : 'gray';
   const base = document.createElement('span');
   base.classList.add('bn-collaboration-cursor__base');
+  const uid = user.uid;
+  if (typeof uid === 'string') base.dataset.uid = uid;
   base.style.setProperty('--cursor-color', `var(--${color}-text)`);
   const caret = document.createElement('span');
   caret.setAttribute('contenteditable', 'false');
@@ -198,8 +204,28 @@ function LiveEditor({ room, pageId, editable }: { room: Room; pageId: string; ed
 
   useBlockAnchor(editor as unknown as AnyEditor, synced);
 
+  // The other people on the page (Presence.tsx): the topbar's avatars and the ones beside their blocks.
+  const [frame, setFrame] = useState<HTMLDivElement | null>(null);
+  const [body, setBody] = useState<HTMLElement | null>(null);
+  useEffect(() => {
+    const read = () => setBody(editor.domElement ?? null);
+    read();
+    return editor.onMount(read);
+  }, [editor]);
+  const marks = useRoomPresence({
+    pageId,
+    room,
+    selfUid: me?.id ?? '',
+    body,
+    frame,
+    flash: (blockId) => {
+      const view = editor.prosemirrorView;
+      if (view) void flashBlock(view, blockId, !reducedMotion());
+    },
+  });
+
   return (
-    <div className="page-editor" data-testid="page-editor" data-synced={synced ? 'true' : 'false'}>
+    <div ref={setFrame} className="page-editor" data-testid="page-editor" data-synced={synced ? 'true' : 'false'}>
       <StatusBanner room={state.room} />
       <EditorPageContext.Provider value={pageId}>
         <BlockNoteView
@@ -225,6 +251,7 @@ function LiveEditor({ room, pageId, editable }: { room: Room; pageId: string; ed
         <MediaPanel editor={editor as unknown as AnyEditor} />
         {historyOpen && <HistoryPanel editor={editor as unknown as AnyEditor} onClose={() => closeHistory(pageId)} />}
       </EditorPageContext.Provider>
+      <BlockPresence marks={marks} />
     </div>
   );
 }

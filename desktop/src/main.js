@@ -12,6 +12,7 @@ const { app, BrowserWindow, Menu, ipcMain, nativeTheme, session, shell } = requi
 const path = require('node:path');
 const fs = require('node:fs');
 const { appOrigin, classify, fileWindowNavigation, isCloseShortcut, windowOpenTarget } = require('./urls');
+const { menuTemplate } = require('./menu');
 const { createStateStore, handoffAction, handoffUrlIn } = require('./handoff');
 const { checkUpdate, downloadUpdate, downloadBackoffMs, bundlePath, pruneUpdateLeftovers, prepareInstall } = require('./updates');
 const { tmpdir } = require('node:os');
@@ -319,14 +320,7 @@ function createWindow() {
 }
 
 function buildMenu() {
-  const template = [
-    ...(isMac ? [{ role: 'appMenu' }] : [{ label: 'File', submenu: [{ role: 'quit' }] }]),
-    { role: 'editMenu' },
-    { role: 'viewMenu' },
-    // No Close item: ⌘W / Ctrl+W close a tab in the web app, not the window.
-    { label: 'Window', submenu: [{ role: 'minimize' }, { role: 'zoom' }, ...(isMac ? [{ type: 'separator' }, { role: 'front' }] : [])] },
-  ];
-  Menu.setApplicationMenu(Menu.buildFromTemplate(template));
+  Menu.setApplicationMenu(Menu.buildFromTemplate(menuTemplate(isMac)));
 }
 
 const PERMISSIONS = new Set(['clipboard-read', 'clipboard-sanitized-write', 'notifications', 'fullscreen']);

@@ -1,8 +1,8 @@
 import { expect, type Page } from '@playwright/test';
 import { en } from '../../web/src/i18n/en';
 import { tr, type Messages } from '../../web/src/i18n/tr';
-import { apiIn, OWNER } from '../helpers';
-import { MENUS_BODY, TITLES, type PageKey, type Person, type Seed } from './seed';
+import { apiIn, MEMBER, OWNER } from '../helpers';
+import { MENUS_BODY, stateFile, TITLES, type PageKey, type Person, type Seed } from './seed';
 
 // Every screen of the app the sweep visits, and how to get there from a
 // fresh load. Each matrix cell (theme × language × size) opens every screen
@@ -125,6 +125,33 @@ async function menusPage(page: Page, { seed }: Ctx, line: string) {
   const box = (await block.boundingBox())!;
   // The block's far right, past the text, puts the caret at the line's end (End only scrolls on a Mac).
   await block.click({ position: { x: box.width - 4, y: box.height / 2 } });
+}
+
+/** The command key as the page reads it (Playwright's desktop Chrome reports a Windows platform). */
+const modKey = async (page: Page) => ((await page.evaluate(() => /mac/i.test(navigator.platform))) ? 'Meta' : 'Control');
+
+/**
+ * Presence (Plan 3 Task 11): the owner and the member on one fresh page (a child of the menus page,
+ * one per cell). The member's browser is opened here and stays until the screen's own closes; the
+ * member edits their line, so the owner sees their avatar in the topbar ("editing") and at that block.
+ */
+async function presencePage(page: Page, { seed, m }: Ctx) {
+  await app(page, '/');
+  const id = (await apiIn<{ page: { id: string } }>(page, 'POST', '/api/pages', { parent: { kind: 'page', id: seed.menus }, title: 'Ortak Not' })).page.id;
+  await apiIn(page, 'PUT', `/api/pages/${id}/content`, { mode: 'replace', markdown: ['Ortak gündem burada.', 'Üyenin satırı'].join('\n\n') });
+  const memberCtx = await page.context().browser()!.newContext({ storageState: stateFile('member'), viewport: { width: 1280, height: 800 }, locale: 'tr-TR' });
+  page.context().on('close', () => void memberCtx.close());
+  const member = await memberCtx.newPage();
+  await member.goto(`/p/${id}`);
+  await expect(member.getByTestId('page-editor')).toHaveAttribute('data-synced', 'true', { timeout: 15_000 });
+  const line = member.getByTestId('editor-body').locator('.bn-block-content', { hasText: 'Üyenin satırı' });
+  const box = (await line.boundingBox())!;
+  await line.click({ position: { x: box.width - 4, y: box.height / 2 } });
+  await member.keyboard.type(' eklendi');
+  await page.goto(`/p/${id}`);
+  await expect(page.getByTestId('page-editor')).toHaveAttribute('data-synced', 'true', { timeout: 15_000 });
+  await expect(page.getByTestId('presence').getByRole('button', { name: m.presence.editing(MEMBER.name) })).toBeVisible();
+  await expect(page.getByTestId('block-presence').getByRole('img', { name: m.presence.editing(MEMBER.name) })).toBeVisible();
 }
 
 /** A page id nobody has: the not-found view, and no page title. */
@@ -388,6 +415,24 @@ export const SCREENS: Screen[] = [
       // The pointer leaves the block, so the side menu it showed goes away.
       await page.mouse.move(4, 4);
       await expect(page.locator('.bn-side-menu').first()).toBeHidden();
+    },
+  },
+  // ---- presence and find in page (Plan 3 Task 11) ----
+  { name: 'presence', who: 'owner', open: (page, ctx) => presencePage(page, ctx) },
+  {
+    name: 'find-bar',
+    who: 'owner',
+    open: async (page, { seed, m }) => {
+      await editorPage(page, seed, 'editor', 'Proje notları');
+      await page.getByTestId('editor-body').locator('.bn-inline-content').first().click();
+      await page.keyboard.press(`${await modKey(page)}+f`);
+      await expect(page.getByTestId('find-bar').getByRole('searchbox', { name: m.find.placeholder })).toBeFocused();
+      await page.keyboard.type('not');
+      await expect(page.getByTestId('find-count')).toHaveText('1/3');
+      // Every match painted (the editor redraws text when it loses the focus to the bar; the count follows).
+      await expect
+        .poll(() => page.evaluate(() => [...(CSS.highlights.get('ern-find') ?? [])].map((r) => r.toString().toLocaleLowerCase('tr-TR'))))
+        .toEqual(['not', 'not', 'not']);
     },
   },
   // ---- version history (Plan 3 Task 10) ----

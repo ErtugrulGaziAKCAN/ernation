@@ -67,6 +67,7 @@ body.resizing {
   min-height: 0;
 }
 .main {
+  position: relative;
   display: flex;
   flex-direction: column;
   flex: 1;
@@ -611,6 +612,87 @@ body.resizing {
 .share-button:hover,
 .share-button.open {
   background: var(--button-hover);
+}
+
+/* Presence (editor/Presence.tsx): the other people on the page, before Paylaş. */
+.presence {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  margin-right: 6px;
+}
+.presence-avatar {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  width: 28px;
+  height: 28px;
+  border-radius: var(--radius-control);
+}
+.presence-avatar:hover {
+  background: var(--button-hover);
+}
+.presence-more {
+  padding: 0 4px;
+  color: var(--text-secondary);
+  font-size: var(--ui-small);
+  font-weight: 600;
+}
+
+/* Find in page (editor/FindBar.tsx): a bar over the page's top right; the matches are painted
+   with the CSS Custom Highlight API (no element is added to the page). */
+.find-bar {
+  position: absolute;
+  top: calc(var(--topbar-height) + 8px);
+  right: 16px;
+  z-index: 4;
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  max-width: calc(100% - 32px);
+  padding: 4px;
+  border-radius: var(--radius-block);
+  background: var(--menu-bg);
+  box-shadow: var(--shadow-menu);
+  color: var(--text);
+}
+.main:has(> .history-panel) .find-bar {
+  right: calc(var(--history-width) + 16px);
+}
+.find-input {
+  flex: 0 1 200px;
+  min-width: 60px;
+  width: 200px;
+  height: 28px;
+  padding: 0 6px;
+  border-radius: var(--radius-control);
+  border: none;
+  background: transparent;
+  color: var(--text);
+  font-size: 14px;
+}
+.find-input::placeholder {
+  color: var(--text-tertiary);
+}
+.find-input::-webkit-search-cancel-button {
+  display: none;
+}
+.find-count {
+  min-width: 56px;
+  padding: 0 6px;
+  color: var(--text-secondary);
+  font-size: var(--ui-small);
+  text-align: right;
+  white-space: nowrap;
+}
+::highlight(ern-find) {
+  background-color: var(--yellow-bg3);
+  color: var(--text);
+}
+::highlight(ern-find-current) {
+  background-color: var(--orange-bg3);
+  color: var(--text);
 }
 
 /* ---------- Page ---------- */

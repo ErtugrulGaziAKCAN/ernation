@@ -123,7 +123,7 @@ export const tr = {
     moveTo: 'Taşı',
     delete: 'Sil',
     openInNewTab: 'Yeni sekmede aç',
-    linkCopied: 'Bağlantı panoya kopyalandı.',
+    linkCopied: 'Bağlantı kopyalandı',
     copyFailed: 'Bağlantı kopyalanamadı.',
     trashed: 'Sayfa çöp kutusuna taşındı.',
     undo: 'Geri al',
@@ -344,6 +344,22 @@ export const tr = {
     breadcrumb: 'Sayfa yolu',
     history: 'Geçmiş',
     versionHistory: 'Sürüm geçmişi',
+  },
+  /** The other people on a page (web/src/editor/Presence.tsx): topbar avatars and the ones at their blocks. */
+  presence: {
+    label: 'Sayfadaki kişiler',
+    editing: (name: string) => `${name} düzenliyor`,
+    viewing: (name: string) => `${name} bakıyor`,
+    more: (n: number) => `+${n}`,
+  },
+  /** Find in page, ⌘F (web/src/editor/FindBar.tsx). */
+  find: {
+    placeholder: 'Sayfada bul',
+    count: (n: number, total: number) => `${n}/${total}`,
+    none: 'Sonuç yok',
+    previous: 'Önceki',
+    next: 'Sonraki',
+    close: 'Kapat',
   },
   /** The version history panel (web/src/history). */
   history: {

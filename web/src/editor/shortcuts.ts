@@ -42,7 +42,7 @@ function digitOf(e: KeyLike): number | null {
 }
 
 /** The lower-case letter of a letter key: the typed one when it is plain a–z, else the physical key. */
-function letterOf(e: KeyLike): string | null {
+export function letterOf(e: KeyLike): string | null {
   if (/^[a-zA-Z]$/.test(e.key)) return e.key.toLowerCase();
   const m = /^Key([A-Z])$/.exec(e.code);
   return m ? m[1]!.toLowerCase() : null;

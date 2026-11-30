@@ -139,6 +139,19 @@ const editorPairs: { name: string; fg: string; bg: string[]; min: number }[] = [
     { name: `show changes ${c} bar on its tint`, fg: `${c}-text`, bg: [`${c}-bg`], min: 3 },
   ]),
   { name: 'show changes removed bar and glyph: red-text on page bg', fg: 'red-text', bg: ['bg'], min: 3 },
+  // Presence and find in page (Task 11: editor/Presence.tsx, editor/FindBar.tsx).
+  { name: 'presence "+N": text-secondary on page bg', fg: 'text-secondary', bg: ['bg'], min: 4.5 },
+  { name: 'presence avatar hovered: icon-secondary on button-hover over page bg', fg: 'icon-secondary', bg: ['bg', 'button-hover'], min: 3 },
+  { name: 'find query: text on menu-bg', fg: 'text', bg: ['menu-bg'], min: 4.5 },
+  { name: 'find placeholder "Sayfada bul": text-tertiary on menu-bg', fg: 'text-tertiary', bg: ['menu-bg'], min: 3 },
+  { name: 'find count / "Sonuç yok": text-secondary on menu-bg', fg: 'text-secondary', bg: ['menu-bg'], min: 4.5 },
+  { name: 'find previous / next / close icons: icon-secondary on menu-bg', fg: 'icon-secondary', bg: ['menu-bg'], min: 3 },
+  { name: 'find icons hovered: icon-secondary on button-hover over menu-bg', fg: 'icon-secondary', bg: ['menu-bg', 'button-hover'], min: 3 },
+  { name: 'find focus ring: accent on menu-bg', fg: 'accent', bg: ['menu-bg'], min: 3 },
+  { name: 'find match: text on yellow-bg3 over page bg', fg: 'text', bg: ['bg', 'yellow-bg3'], min: 4.5 },
+  { name: 'find current match: text on orange-bg3 over page bg', fg: 'text', bg: ['bg', 'orange-bg3'], min: 4.5 },
+  { name: 'find match in a code block: text on yellow-bg3 over code-bg', fg: 'text', bg: ['bg', 'code-bg', 'yellow-bg3'], min: 4.5 },
+  // A match paints its text in `text` (::highlight sets the colour), so coloured text, links and inline code read as above.
   ...COLORS.filter((c) => c !== 'teal').flatMap((c) => [
     // Lucide page icons in a block colour, and the picker's colour swatches (graphics, 3:1).
     { name: `Lucide page icon: ${c}-text on page bg`, fg: `${c}-text`, bg: ['bg'], min: 3 },
