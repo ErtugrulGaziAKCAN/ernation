@@ -1,4 +1,4 @@
-import { createExecutionContext, env, runInDurableObject, SELF, waitOnExecutionContext } from 'cloudflare:test';
+import { createExecutionContext, createScheduledController, env, runInDurableObject, SELF, waitOnExecutionContext } from 'cloudflare:test';
 import { errorMessage, type Level } from '@ernation/shared';
 import { beforeAll, describe, expect, it, vi } from 'vitest';
 import type { Env } from '../src/env';
@@ -85,6 +85,42 @@ const filesBytes = async () => Number(await e.DB.prepare(`SELECT value FROM meta
 const fileRows = async (pageId: string) =>
   (await e.DB.prepare('SELECT id, size, chunks FROM files WHERE page_id = ?').bind(pageId).all<{ id: string; size: number; chunks: number }>()).results;
 const setMeta = (key: string, value: string) => e.DB.prepare('UPDATE meta SET value = ?2 WHERE key = ?1').bind(key, value).run();
+const rowsSum = async () => Number(await e.DB.prepare('SELECT COALESCE(SUM(size), 0) AS n FROM files').first('n'));
+
+/** A D1 binding that shows `onBatch` the SQL of every batch before running it (it may throw to fail the batch). */
+function tracingDb(db: D1Database, onBatch: (sqls: string[]) => void) {
+  const sqlOf = new WeakMap<object, string>();
+  const tag = (s: D1PreparedStatement, sql: string): D1PreparedStatement => {
+    sqlOf.set(s, sql);
+    const bind = s.bind.bind(s);
+    return Object.assign(s, { bind: (...v: unknown[]) => tag(bind(...v), sql) });
+  };
+  return new Proxy(db, {
+    get(target, prop) {
+      if (prop === 'prepare') return (sql: string) => tag(target.prepare(sql), sql);
+      if (prop === 'batch') {
+        return async (stmts: D1PreparedStatement[]) => {
+          onBatch(stmts.map((s) => sqlOf.get(s) ?? ''));
+          return target.batch(stmts);
+        };
+      }
+      const v = Reflect.get(target, prop);
+      return typeof v === 'function' ? v.bind(target) : v;
+    },
+  });
+}
+
+/** One upload through the real Worker with its own D1 binding and execution context; `waits` counts waitUntil calls. */
+async function rawUpload(who: Who, pageId: string, body: Uint8Array, db: D1Database, declared = body.byteLength) {
+  const ctx = createExecutionContext();
+  const waits = { n: 0 };
+  const counted = { waitUntil: (p: Promise<unknown>) => (waits.n++, ctx.waitUntil(p)), passThroughOnException: () => ctx.passThroughOnException(), props: {} };
+  const req = new Request(`${ORIGIN}/api/files?page=${pageId}&name=a.bin`, {
+    method: 'POST', headers: { cookie: who.cookie, 'content-type': 'application/octet-stream', 'content-length': String(declared) }, body,
+  });
+  const run = worker.fetch(req, { ...env, DB: db } as never, counted as never);
+  return { waits, run, done: async () => { const res = await run; await res.arrayBuffer(); await waitOnExecutionContext(ctx); return res; } };
+}
 
 describe('upload and download', () => {
   it('an editor uploads a 2.5 MB file in 3 chunks and downloads the same bytes', async () => {
@@ -238,6 +274,70 @@ describe('limits', () => {
     expect(FILES_TOTAL_BYTES).toBe(4 * 1024 ** 3);
   });
 
+  it('two uploads at once near the total: only one fits and files_bytes stays exact', async () => {
+    const page = await shared();
+    const real = await filesBytes();
+    await setMeta('files_bytes', String(FILES_TOTAL_BYTES - 15));
+    try {
+      const [a, b] = await Promise.all([upload(editor, page, bytes(10)), upload(editor, page, bytes(10, 9))]);
+      expect([a.status, b.status].sort()).toEqual([201, 413]);
+      expect((await errorOf(a.status === 413 ? a : b)).code).toBe('storage_full');
+      await (a.status === 201 ? a : b).arrayBuffer();
+      expect(await filesBytes()).toBe(FILES_TOTAL_BYTES - 5);
+      expect(await fileRows(page)).toHaveLength(1);
+    } finally {
+      await setMeta('files_bytes', String(real));
+    }
+  });
+
+  it('the upload is under waitUntil before its reservation batch starts, so a disconnect cannot leak it', async () => {
+    const page = await shared();
+    let up: Awaited<ReturnType<typeof rawUpload>> | undefined;
+    const atReservation: number[] = [];
+    const db = tracingDb(e.DB, (sqls) => {
+      if (sqls.some((s) => s.includes('INSERT INTO files'))) atReservation.push(up!.waits.n);
+    });
+    up = await rawUpload(editor, page, bytes(1000), db);
+    expect((await up.done()).status).toBe(201);
+    expect(atReservation).toEqual([1]);
+  });
+
+  it('a rollback that fails is logged (FILES_UNRESERVE_FAILED) and the upload is still refused', async () => {
+    const page = await shared();
+    const before = await filesBytes();
+    const logged = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const db = tracingDb(e.DB, (sqls) => {
+      if (sqls.some((s) => s.startsWith('DELETE FROM files'))) throw new Error('D1_ERROR: simulated rollback failure');
+    });
+    try {
+      // A declared length the body does not reach: the object answers length_mismatch, the rollback fails.
+      const up = await rawUpload(editor, page, bytes(50), db, 100);
+      const res = await up.done();
+      expect(res.status).toBe(400);
+      expect(logged).toHaveBeenCalledWith('FILES_UNRESERVE_FAILED', expect.stringMatching(/^[0-9a-f-]{36}$/), 'Error');
+    } finally {
+      logged.mockRestore();
+    }
+    // The reservation stayed (row and bytes): consistent with each other, so the recount keeps it.
+    const [row] = await fileRows(page);
+    expect(row).toMatchObject({ size: 100 });
+    expect(await filesBytes()).toBe(before + 100);
+    expect(await chunkCount({ page })).toBe(0);
+    await e.DB.batch([e.DB.prepare('DELETE FROM files WHERE id = ?').bind(row!.id), e.DB.prepare(`UPDATE meta SET value = ? WHERE key = 'files_bytes'`).bind(String(before))]);
+  });
+
+  it('the daily cron recounts files_bytes from the files rows', async () => {
+    const page = await shared();
+    await uploaded(editor, page, bytes(123));
+    const sum = await rowsSum();
+    await setMeta('files_bytes', String(sum + 4567));
+    await worker.scheduled(createScheduledController({ scheduledTime: Date.now(), cron: '17 3 * * *' }), env as never);
+    expect(await filesBytes()).toBe(sum);
+    await setMeta('files_bytes', '-20');
+    await worker.scheduled(createScheduledController({ scheduledTime: Date.now(), cron: '17 3 * * *' }), env as never);
+    expect(await filesBytes()).toBe(sum);
+  });
+
   it('missing or false Content-Length → refused, reservation removed', async () => {
     const page = await shared();
     const before = await filesBytes();
@@ -256,8 +356,9 @@ describe('limits', () => {
     // A streamed body without a length (chunked).
     const missing = await upload(editor, page, streamOf(5000));
     expect(await errorOf(missing)).toMatchObject({ status: 411, code: 'invalid_file' });
-    // A declared length the body does not match, shorter and longer.
-    for (const [declared, real] of [[2 * MB, MB + 5], [100, 5000]] as const) {
+    // A declared length the body does not match, shorter and longer (a longer body read past its
+    // length is cancelled: the object-level test below shows it stops at once).
+    for (const [declared, real] of [[2 * MB, MB + 5], [100, 200]] as const) {
       const res = await upload(editor, page, streamOf(real), { headers: { 'content-length': String(declared) } });
       expect(await errorOf(res)).toMatchObject({ status: 400, code: 'invalid_file' });
     }
@@ -266,7 +367,7 @@ describe('limits', () => {
     expect(await chunkCount({ page })).toBe(0);
   });
 
-  it('a stream that breaks mid-upload (the client went away) leaves no row, no bytes counted and no chunks', async () => {
+  it('a stream that breaks mid-upload (the client went away) → 400, no row, no bytes counted and no chunks', async () => {
     const page = await shared();
     const before = await filesBytes();
     // The body the object reads fails after 1.5 MB, as a request body does when its client disconnects.
@@ -276,7 +377,10 @@ describe('limits', () => {
       let seen = 0;
       const broken = new ReadableStream<Uint8Array>({
         async pull(ctrl) {
-          if (seen >= 1.5 * MB) throw new Error('client went away');
+          if (seen >= 1.5 * MB) {
+            await reader.cancel();
+            throw new Error('client went away');
+          }
           const { done, value } = await reader.read();
           if (done) return ctrl.close();
           seen += value.byteLength;
@@ -292,8 +396,7 @@ describe('limits', () => {
     } finally {
       put.mockRestore();
     }
-    expect(res.status).toBe(500);
-    await res.arrayBuffer();
+    expect(await errorOf(res)).toMatchObject({ status: 400, code: 'invalid_file' });
     expect(await fileRows(page)).toEqual([]);
     expect(await filesBytes()).toBe(before);
     expect(await chunkCount({ page })).toBe(0);
@@ -301,7 +404,7 @@ describe('limits', () => {
 });
 
 describe('the Files object', () => {
-  it('put removes what it wrote when the stream fails, get gives null for an unknown file', async () => {
+  it('put removes what it wrote when the stream fails (stream_error), get gives null for an unknown file', async () => {
     const id = crypto.randomUUID();
     const page = crypto.randomUUID();
     let sent = 0;
@@ -312,9 +415,23 @@ describe('the Files object', () => {
         sent += 512 * 1024;
       },
     });
-    await expect(inFiles((inst) => inst.put(id, page, broken, 3 * MB))).rejects.toThrow();
+    expect(await inFiles((inst) => inst.put(id, page, broken, 3 * MB))).toEqual({ ok: false, reason: 'stream_error' });
     expect(await chunkCount({ file: id })).toBe(0);
     expect(await inFiles((inst) => inst.get(id))).toBeNull();
+  });
+
+  it('put stops reading a body at the first bytes past its size', async () => {
+    let pulls = 0;
+    const endless = new ReadableStream<Uint8Array>({
+      pull(ctrl) {
+        pulls++;
+        ctrl.enqueue(bytes(64 * 1024, pulls));
+      },
+    });
+    const id = crypto.randomUUID();
+    expect(await inFiles((inst) => inst.put(id, crypto.randomUUID(), endless, MB + 100))).toEqual({ ok: false, reason: 'length_mismatch' });
+    expect(pulls).toBeLessThanOrEqual(18); // 17 reads pass MB + 100; one more may be queued
+    expect(await chunkCount({ file: id })).toBe(0);
   });
 
   it('deleteFile and deleteForPages drop the chunks', async () => {
@@ -383,6 +500,15 @@ describe('safe serving', () => {
     expect(await errorOf(await upload(editor, page, bytes(10), { name: '  ' }))).toMatchObject({ status: 400, code: 'invalid_file' });
     const f = await uploaded(editor, page, bytes(10), { mime: 'not a type' });
     expect(f.mime).toBe('application/octet-stream');
+  });
+
+  it('a name over 255 characters is cut before its extension, not refused', async () => {
+    const page = await shared();
+    expect((await uploaded(editor, page, bytes(5), { name: `${'ş'.repeat(300)}.pdf` })).name).toBe(`${'ş'.repeat(251)}.pdf`);
+    expect((await uploaded(editor, page, bytes(5), { name: 'k'.repeat(400) })).name).toBe('k'.repeat(255));
+    // An "extension" too long to be one is cut like the rest.
+    expect((await uploaded(editor, page, bytes(5), { name: `${'x'.repeat(300)}.${'y'.repeat(30)}` })).name).toBe('x'.repeat(255));
+    expect((await uploaded(editor, page, bytes(5), { name: `${'d'.repeat(255)}.txt` })).name).toBe(`${'d'.repeat(251)}.txt`);
   });
 });
 

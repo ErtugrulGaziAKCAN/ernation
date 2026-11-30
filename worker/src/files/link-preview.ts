@@ -8,7 +8,8 @@ import type { AppEnv } from '../env';
 // timeout and at most 3 redirects, each address checked by `refusedHost` first; only the first
 // 256 KB of HTML is read. Any failure is 422 `link_preview_failed`.
 
-const TIMEOUT_MS = 5_000;
+/** The whole preview's time limit (every hop and the body read). Mutable only so a test can shorten it. */
+export const linkPreviewTiming = { timeoutMs: 5_000 };
 const MAX_REDIRECTS = 3;
 const MAX_HTML_BYTES = 256 * 1024;
 const MAX_TEXT = 300;
@@ -45,7 +46,7 @@ class PreviewRefused extends Error {
 }
 
 async function previewOf(start: URL, ownHost: string): Promise<LinkPreview> {
-  const signal = AbortSignal.timeout(TIMEOUT_MS);
+  const signal = AbortSignal.timeout(linkPreviewTiming.timeoutMs);
   let at = start;
   for (let hop = 0; ; hop++) {
     if (refusedHost(at.hostname, ownHost)) throw new PreviewRefused('host');

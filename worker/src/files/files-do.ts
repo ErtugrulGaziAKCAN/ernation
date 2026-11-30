@@ -4,7 +4,7 @@ import type { Env } from '../env';
 /** The chunk size: one SQLite row per MB (a DO row holds at most 2 MB). */
 export const CHUNK_BYTES = 1024 * 1024;
 
-export type PutResult = { ok: true; chunks: number } | { ok: false; reason: 'length_mismatch' };
+export type PutResult = { ok: true; chunks: number } | { ok: false; reason: 'length_mismatch' | 'stream_error' };
 
 /**
  * Images and attachments (spec §2: no R2; DO SQLite storage, 5 GB an account), one instance
@@ -24,7 +24,8 @@ export class Files extends DurableObject {
    * Stores `body` as file `fileId` of page `pageId`, a chunk as soon as it is full, so at most
    * one chunk is held in memory. A body longer or shorter than `size` deletes what was written
    * (`length_mismatch`; a longer one is cancelled at the first byte past `size`). A failing
-   * stream (the client went away) deletes it too and rethrows.
+   * stream (the client went away) deletes it too (`stream_error`): a value, not a throw, so the
+   * caller rolls back the same way and the runtime logs no rejected call.
    */
   async put(fileId: string, pageId: string, body: ReadableStream<Uint8Array>, size: number): Promise<PutResult> {
     const sql = this.ctx.storage.sql;
@@ -58,9 +59,10 @@ export class Files extends DurableObject {
           }
         }
       }
-    } catch (e) {
+    } catch {
+      await reader.cancel().catch(() => {});
       this.drop(fileId);
-      throw e;
+      return { ok: false, reason: 'stream_error' };
     }
     if (total !== size) {
       this.drop(fileId);

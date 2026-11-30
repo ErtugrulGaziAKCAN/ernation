@@ -1,6 +1,6 @@
 import { SELF } from 'cloudflare:test';
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
-import { refusedHost } from '../src/files/link-preview';
+import { linkPreviewTiming, refusedHost } from '../src/files/link-preview';
 import { bootstrapOwner, mintToken, ORIGIN, send, type Who } from './helpers';
 
 // GET /api/link-preview (Plan 3 Task 8): the title, description, image and icon of a public web
@@ -117,9 +117,16 @@ describe('link preview', () => {
   it('timeout → 422', async () => {
     sites['https://yavas.example/'] = (_url, init) =>
       new Promise((_, reject) => init?.signal?.addEventListener('abort', () => reject(init.signal!.reason)));
-    const started = Date.now();
-    await refused(await preview('https://yavas.example/'));
-    expect(Date.now() - started).toBeGreaterThanOrEqual(4900);
+    expect(linkPreviewTiming.timeoutMs).toBe(5_000);
+    linkPreviewTiming.timeoutMs = 200;
+    try {
+      const started = Date.now();
+      await refused(await preview('https://yavas.example/'));
+      expect(Date.now() - started).toBeGreaterThanOrEqual(190);
+      expect(Date.now() - started).toBeLessThan(3_000);
+    } finally {
+      linkPreviewTiming.timeoutMs = 5_000;
+    }
   });
 
   it('a failing site or a page that is not HTML → 422', async () => {

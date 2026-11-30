@@ -2,7 +2,9 @@
   "name": "ernation",
   "main": "src/index.ts",
   "compatibility_date": "2026-08-22",
-  "compatibility_flags": ["nodejs_compat"],
+  // global_fetch_strictly_public (ruling R16): outgoing fetch() always goes to the public internet,
+  // never to an origin behind this Worker's own zone (link previews, Google sign-in).
+  "compatibility_flags": ["nodejs_compat", "global_fetch_strictly_public"],
   // Daily at 03:17 UTC: pages in the trash for over 30 days are deleted for good (their
   // rooms are emptied a run later at the latest); expired sessions and day-old login backoff rows are dropped.
   "triggers": { "crons": ["17 3 * * *"] },

@@ -1,10 +1,10 @@
-import { Hono } from 'hono';
+import { Hono, type Context } from 'hono';
 import { checkLevel, pageAccess } from '../acl/acl';
 import { cleanLabel, fail } from '../auth/http';
 import { requireUser } from '../auth/session';
 import type { AppEnv, Env } from '../env';
 import { requireLive } from '../pages/write';
-import { CHUNK_BYTES, filesStub } from './files-do';
+import { CHUNK_BYTES, filesStub, type PutResult } from './files-do';
 
 // POST /api/files and GET /api/files/:pageId/:fileId (Plan 3 Task 8): images and attachments
 // of a page. D1 keeps the `files` row and the quota (meta `files_bytes`, `max_file_mb`); the
@@ -24,13 +24,22 @@ export const files = new Hono<AppEnv>();
  * One D1 batch checks the per-file limit and the total and reserves the size (the `files` row and
  * `files_bytes`); the body then streams to `Files.put`. A failed or broken stream removes the
  * reservation and any chunk written. 201 `{ file: { id, url, name, mime, size } }`.
+ *
+ * The whole upload runs under `waitUntil`, registered before its first await: a client that goes
+ * away at any point, even while the reservation batch is in flight, cannot stop the rollback.
  */
-files.post('/', async (c) => {
+files.post('/', (c) => {
+  const work = upload(c);
+  c.executionCtx.waitUntil(work.catch(() => {}));
+  return work;
+});
+
+async function upload(c: Context<AppEnv>): Promise<Response> {
   const me = await requireUser(c);
   const declared = c.req.header('content-length');
   if (declared === undefined || !/^\d{1,15}$/.test(declared)) fail(411, 'invalid_file');
   const size = Number(declared);
-  const name = cleanLabel(c.req.query('name'), MAX_NAME) ?? fail(400, 'invalid_file');
+  const name = fileName(c.req.query('name')) ?? fail(400, 'invalid_file');
   const mime = cleanMime(c.req.header('content-type'));
   const db = c.env.DB;
   const { access } = await pageAccess(db, me, c.req.query('page') ?? '');
@@ -54,20 +63,17 @@ files.post('/', async (c) => {
     fail(413, 'storage_full');
   }
 
-  // In waitUntil, so a client that goes away mid-upload still gets its reservation removed.
-  const store = storeBytes(c.env, id, page.id, c.req.raw.body, size);
-  c.executionCtx.waitUntil(store.catch(() => {}));
-  await store;
+  await storeBytes(c.env, id, page.id, c.req.raw.body, size);
   return c.json({ file: { id, url: `/api/files/${page.id}/${id}`, name, mime, size } }, 201);
-});
+}
 
 async function storeBytes(env: Env, id: string, pageId: string, body: ReadableStream<Uint8Array> | null, size: number): Promise<void> {
   const stub = filesStub(env);
-  let stored: Awaited<ReturnType<typeof stub.put>>;
+  let stored: PutResult;
   try {
     stored = await stub.put(id, pageId, body ?? new Blob([]).stream(), size);
   } catch (e) {
-    // The object deletes its chunks when the stream fails; the extra delete covers a failure of the call itself.
+    // The call itself failed (the object reports its own stream errors as `stream_error`): it may have written chunks.
     await Promise.allSettled([unreserve(env.DB, id, size), stub.deleteFile(id)]);
     throw e;
   }
@@ -77,12 +83,46 @@ async function storeBytes(env: Env, id: string, pageId: string, body: ReadableSt
   }
 }
 
-/** Removes an upload's `files` row and gives its size back to `files_bytes` (only if the row was still there). */
-function unreserve(db: D1Database, id: string, size: number) {
-  return db.batch([
-    db.prepare(`UPDATE meta SET value = CAST(value AS INTEGER) - ?2 WHERE key = 'files_bytes' AND EXISTS (SELECT 1 FROM files WHERE id = ?1)`).bind(id, size),
-    db.prepare('DELETE FROM files WHERE id = ?1').bind(id),
-  ]);
+/**
+ * Removes an upload's `files` row and gives its size back to `files_bytes` (only if the row was
+ * still there). A failure is logged, never thrown: the daily `recountFilesBytes` repairs the sum.
+ */
+async function unreserve(db: D1Database, id: string, size: number): Promise<void> {
+  try {
+    await db.batch([
+      db.prepare(`UPDATE meta SET value = CAST(value AS INTEGER) - ?2 WHERE key = 'files_bytes' AND EXISTS (SELECT 1 FROM files WHERE id = ?1)`).bind(id, size),
+      db.prepare('DELETE FROM files WHERE id = ?1').bind(id),
+    ]);
+  } catch (e) {
+    console.error('FILES_UNRESERVE_FAILED', id, e instanceof Error ? e.name : typeof e);
+  }
+}
+
+/**
+ * The daily cron's repair of `files_bytes`: the sum of the stored files' sizes, written only when
+ * it differs (a reservation whose rollback failed, or any other drift). Reads every `files` row
+ * once a day; reservations and rollbacks are single batches, so the sum never sees half of one.
+ */
+export async function recountFilesBytes(db: D1Database): Promise<{ fixed: boolean }> {
+  const r = await db.prepare(
+    `UPDATE meta SET value = (SELECT COALESCE(SUM(size), 0) FROM files)
+     WHERE key = 'files_bytes' AND CAST(value AS INTEGER) <> (SELECT COALESCE(SUM(size), 0) FROM files)`,
+  ).run();
+  return { fixed: r.meta.changes > 0 };
+}
+
+/**
+ * A file name without control characters, trimmed; a name over MAX_NAME code points is cut
+ * before its extension (an extension of up to 16 code points is kept). Null when empty.
+ */
+export function fileName(raw: string | undefined): string | null {
+  const name = cleanLabel(raw, Number.MAX_SAFE_INTEGER);
+  if (name === null) return null;
+  const chars = Array.from(name);
+  if (chars.length <= MAX_NAME) return name;
+  const dot = chars.lastIndexOf('.');
+  const ext = dot > 0 && chars.length - dot <= 17 ? chars.slice(dot) : [];
+  return [...chars.slice(0, MAX_NAME - ext.length), ...ext].join('').trim() || null;
 }
 
 /**
