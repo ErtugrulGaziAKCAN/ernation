@@ -73,6 +73,8 @@ type Plan = {
   /** Computed properties this one reads, as `${db}\0${prop}`. */
   reads: string[];
   volatile: boolean;
+  /** The formula calls email() (static, P4-R70). */
+  emails: boolean;
 };
 
 type CompiledEntry = { ok: true; formula: Compiled } | { ok: false; error: Computed };
@@ -162,6 +164,32 @@ export class Computer {
   /** The volatile formulas of a cached database (recomputed at read with the reader's clock and zone). */
   volatileProps(db: string): Set<string> {
     return new Set((this.planSet().byDb.get(db) ?? []).filter((p) => p.volatile && !p.fixed).map((p) => p.prop.id));
+  }
+
+  /**
+   * What computed property `prop` of cached database `db` can read, from the schemas alone (P4-R70):
+   * the databases its dependency paths reach, through every formula and rollup it reads and every
+   * relation it reads, and whether any of those formulas calls email(). Never looks at a value.
+   */
+  reach(db: string, prop: string): { dbs: Set<string>; emails: boolean } {
+    const { plans } = this.planSet();
+    const dbs = new Set<string>();
+    let emails = false;
+    const seen = new Set<string>();
+    const walk = (k: string) => {
+      if (seen.has(k)) return;
+      seen.add(k);
+      const [d, pid] = k.split('\u0000') as [string, string];
+      const def = this.store.get(d)?.schema.properties.find((p) => p.id === pid);
+      if (def?.type === 'relation') dbs.add(def.config.target);
+      const plan = plans.get(k);
+      if (!plan) return;
+      if (plan.emails) emails = true;
+      for (const path of plan.paths) for (const hop of path) dbs.add(hop.db);
+      for (const r of plan.reads) walk(r);
+    };
+    walk(key(db, prop));
+    return { dbs, emails };
   }
 
   /** Each formula's result type in a cached database (validateQuery checks formula conditions against it, P4-R53). */
@@ -594,7 +622,7 @@ function buildPlans(schemas: ReadonlyMap<string, Schema>, compile: (db: string, 
     const list: Plan[] = [];
     for (const p of schema.properties) {
       if (!isComputedType(p)) continue;
-      const plan: Plan = { prop: p, fixed: null, compiled: null, paths: [], reads: [], volatile: false };
+      const plan: Plan = { prop: p, fixed: null, compiled: null, paths: [], reads: [], volatile: false, emails: false };
       if (p.type === 'formula') {
         const c = compile(db, p);
         if (!c.ok) plan.fixed = c.error;
@@ -602,6 +630,7 @@ function buildPlans(schemas: ReadonlyMap<string, Schema>, compile: (db: string, 
           plan.compiled = c.formula;
           const { deps } = c.formula;
           plan.volatile = deps.volatile;
+          plan.emails = deps.emails === true;
           for (const id of deps.props) plan.reads.push(key(db, id));
           for (const v of deps.via) {
             plan.paths.push(v.path);

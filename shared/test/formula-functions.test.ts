@@ -290,6 +290,20 @@ describe('formula functions', () => {
     }
   });
 
+  it('deps.emails marks a formula that calls email() anywhere, statically (P4-R70)', () => {
+    for (const [src, emails] of [
+      ['email(prop("Sorumlu").first())', true],
+      ['prop("Sorumlu").map(current.email()).join(",")', true],
+      ['if(false, prop("Sorumlu").first().email(), "")', true],
+      ['name(prop("Sorumlu").first())', undefined],
+      ['format(prop("Sorumlu"))', undefined],
+    ] as const) {
+      const c = compile(src);
+      if (!c.ok) throw new Error(`${src}: ${JSON.stringify(c.error)}`);
+      expect(c.formula.deps.emails, src).toBe(emails);
+    }
+  });
+
   it('length(), format() and join() of related pages read their titles and existence (P4-R60)', () => {
     for (const src of ['prop("İlgili").length()', 'format(prop("İlgili"))', 'prop("İlgili").map(current.format()).join(", ")']) {
       const c = compile(src);

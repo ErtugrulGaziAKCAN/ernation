@@ -501,26 +501,29 @@ export function actorView(ctx: RowsCtx, by: Caller, dbId: string): ActorView {
   const { store, computer } = ctx;
   const vis = new Visibility(store, by.id);
   let batch: ReturnType<typeof readBatch> | null = null;
+  /** Every row ACL of the cached databases linked to this one (P4-R70: what a conversion into options may reach). */
+  const linkedAcls = () => [...store.component([dbId])].flatMap((id) => [...(store.get(id)?.rows.values() ?? [])].map((r) => r.acl_id));
   return {
-    stmts(retyped) {
+    stmts(retyped, options) {
       const db = store.get(dbId);
       const computed = (id: string) => db?.schema.properties.some((p) => p.id === id && (p.type === 'formula' || p.type === 'rollup'));
       if (!db || !retyped.some(computed)) return [];
-      batch = readBatch(ctx, by, [dbId], vis, { acls: aclsOf(store, db.schema, db.rows.values()), people: emailsReadOf(store, db.rows.values()) });
+      const acls = [...aclsOf(store, db.schema, db.rows.values()), ...(options ? linkedAcls() : [])];
+      batch = readBatch(ctx, by, [dbId], vis, { acls, people: emailsReadOf(store, db.rows.values()) });
       return batch.stmts;
     },
-    async values(res, props, rows, own) {
+    async values(res, props, rows, own, options) {
       vis.vouch(own.acl, own.rank);
       const { ensured, comp } = batch ? await batch.finish(res) : await load(ctx, by, [dbId], vis);
       await catchUp(ctx, ensured, comp, SYSTEM);
       computer.touchAll(comp);
       const out = new Map<string, Record<string, unknown>>();
-      const masked = new Map<string, Set<string>>();
+      const reach = new Map<string, { seesAll: boolean; emails: boolean }>();
       const db = store.get(dbId);
-      // Nothing to mask with: every value converts as empty, and counts as masked.
+      // Nothing to mask with: every value converts as empty, and no conversion into options is allowed.
       if (!db) {
-        for (const r of rows) masked.set(r.id, new Set(props));
-        return { values: out, masked };
+        for (const p of options) reach.set(p, { seesAll: false, emails: true });
+        return { values: out, reach };
       }
       const now = Date.now();
       const overrides = new Map<string, Override>();
@@ -531,18 +534,27 @@ export function actorView(ctx: RowsCtx, by: Caller, dbId: string): ActorView {
         overrides.set(row.id, computer.evaluate(dbId, row, { now, tz: computer.tz }));
         return row;
       });
-      await vis.load(ctx.d1, by, aclsOf(store, db.schema, picked, overrides), emailsReadOf(store, picked, overrides));
+      // Into options: the databases each property's dependency paths reach, from the schemas (never a value).
+      const reached = new Map([...options].map((p) => [p, computer.reach(dbId, p)] as const));
+      const reachedAcls = [...reached.values()].flatMap((r) => [...r.dbs].flatMap((d) => [...(store.get(d)?.rows.values() ?? [])].map((x) => x.acl_id)));
+      await vis.load(ctx.d1, by, [...aclsOf(store, db.schema, picked, overrides), ...reachedAcls], emailsReadOf(store, picked, overrides));
+      for (const [p, r] of reached) {
+        const seesAll = [...r.dbs].every((d) => {
+          const target = store.get(d);
+          return target !== undefined && [...target.rows.values()].every((x) => vis.rank(x.acl_id) > 0);
+        });
+        reach.set(p, { seesAll, emails: r.emails });
+      }
       for (const row of picked) {
         const { computed } = mask(vis, store, db.schema, row, overrides.get(row.id)).row;
         const mine: Record<string, unknown> = {};
         for (const p of props) {
           const v = computed[p];
-          if (v?.t === 'error' && v.code === 'restricted') (masked.get(row.id) ?? masked.set(row.id, new Set()).get(row.id)!).add(p);
-          else if (v !== undefined) mine[p] = v;
+          if (v !== undefined && !(v.t === 'error' && v.code === 'restricted')) mine[p] = v;
         }
         out.set(row.id, mine);
       }
-      return { values: out, masked };
+      return { values: out, reach };
     },
   };
 }

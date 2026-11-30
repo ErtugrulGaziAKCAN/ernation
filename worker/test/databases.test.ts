@@ -931,3 +931,105 @@ describe('change_type into options with values the actor cannot see is refused (
     expect(names(x.metin)).toContain('açık metin');
   });
 });
+
+describe('a conversion into options is decided from ACLs and schemas, never values (P4-R70)', () => {
+  const writeProps = async (who: Who, row: string, values: Record<string, unknown>) =>
+    expect((await send('PATCH', `/api/pages/${row}/properties`, who, { values })).status).toBe(200);
+  const hideFromAllBut = (row: string, who: Who) =>
+    e.DB.batch([
+      e.DB.prepare(`UPDATE pages SET acl_id = 'c:' || id, perm_custom = 1 WHERE id = ?1`).bind(row),
+      e.DB.prepare('INSERT INTO acl_grants (acl_id, principal, level) VALUES (?, ?, ?)').bind(`c:${row}`, `u:${who.id}`, 'full'),
+    ]);
+  /** A formula added by `actor`, then its conversion into `type`: the answer's status and body. */
+  async function tryConvert(actor: Who, db: string, expression: string, type: string) {
+    const s = await ops(actor, db, [{ op: 'add', property: { name: `F${crypto.randomUUID().slice(0, 8)}`, type: 'formula', config: { expression } } }]);
+    const id = s.schema.properties.at(-1)!.id;
+    const res = await patch(actor, db, [{ op: 'change_type', id, type }]);
+    const body = await res.text();
+    return { status: res.status, code: (JSON.parse(body) as { code?: string }).code ?? null, property: (JSON.parse(body) as { params?: unknown }).params ?? null };
+  }
+  /** The same answer except for the property's own name (which the actor chose). */
+  const shape = (r: Awaited<ReturnType<typeof tryConvert>>) => ({ status: r.status, code: r.code });
+
+  /**
+   * ali's database shared at full with `actor`: row "Açık" (Not 1, Kişi bea, related to Dış row
+   * TOPSECRET) and, with `hidden`, row "SIRBAŞLIK" (Not 42) only ali sees. Dış is a database
+   * only ali can open.
+   */
+  async function build(actor: Who, hidden: boolean) {
+    const dis = (await createDb(ali, await pageFor([[ali, 'full']]))).page.id;
+    const top = await newRow(ali, dis, 'TOPSECRET');
+    const db = (await createDb(ali, await pageFor(actor === ali ? [[ali, 'full']] : [[ali, 'full'], [actor, 'full']]))).page.id;
+    const s = await ops(ali, db, [
+      { op: 'add', property: { name: 'Not', type: 'number' } },
+      { op: 'add', property: { name: 'Kişi', type: 'people' } },
+      { op: 'add', property: { name: 'Dış', type: 'relation', config: { target: dis } } },
+    ]);
+    const open_ = await newRow(ali, db, 'Açık');
+    await writeProps(ali, open_, { [prop(s.schema, 'Not').id]: 1, [prop(s.schema, 'Kişi').id]: [bea.id], [prop(s.schema, 'Dış').id]: [top] });
+    if (hidden) {
+      const secret = await newRow(ali, db, 'SIRBAŞLIK');
+      await writeProps(ali, secret, { [prop(s.schema, 'Not').id]: 42, [prop(s.schema, 'Kişi').id]: [bea.id] });
+      await hideFromAllBut(secret, ali);
+    }
+    return { db, kisi: prop(s.schema, 'Kişi').id };
+  }
+
+  it.each(['select', 'multi_select', 'status'] as const)('a right and a wrong guess about a hidden row get the same answer (%s), for a guest and a member', async (type) => {
+    const misafir = await newUser(owner, `misafir-guess-${type}@veritabani.test`, 'guest');
+    for (const actor of [misafir, can]) {
+      const x = await build(actor, true);
+      for (const [right, wrong] of [
+        ['if(prop("Ad") == "SIRBAŞLIK", "x", "")', 'if(prop("Ad") == "YANLIŞ", "x", "")'],
+        ['if(prop("Ad").substring(0, 1) == "S", "x", "")', 'if(prop("Ad").substring(0, 1) == "Q", "x", "")'],
+        ['if(prop("Not") > 40, "x", "")', 'if(prop("Not") > 50, "x", "")'],
+      ]) {
+        const a = await tryConvert(actor, x.db, right!, type);
+        const b = await tryConvert(actor, x.db, wrong!, type);
+        expect(shape(a), right).toEqual(shape(b));
+        expect(shape(a)).toEqual({ status: 409, code: 'conversion_restricted' });
+      }
+    }
+  });
+
+  it('with no hidden rows, a formula reaching a database the actor cannot open is refused for any guess; one that does not reach it converts', async () => {
+    const misafir = await newUser(owner, 'misafir-dis@veritabani.test', 'guest');
+    for (const actor of [misafir, can]) {
+      const x = await build(actor, false);
+      const a = await tryConvert(actor, x.db, 'if(prop("Dış").map(current.prop("Ad")).join("").contains("TOPSECRET"), "x", "")', 'select');
+      const b = await tryConvert(actor, x.db, 'if(prop("Dış").map(current.prop("Ad")).join("").contains("NOPE"), "x", "")', 'select');
+      expect(shape(a)).toEqual(shape(b));
+      expect(shape(a)).toEqual({ status: 409, code: 'conversion_restricted' });
+      // Even the relation itself in a formula reaches Dış.
+      expect(shape(await tryConvert(actor, x.db, 'prop("Dış").length()', 'select')).status).toBe(409);
+      expect(shape(await tryConvert(actor, x.db, 'prop("Ad") + "!"', 'select'))).toEqual({ status: 200, code: null });
+    }
+  });
+
+  it('a formula that calls email() goes into options only for an actor who may list every active account', async () => {
+    const misafir = await newUser(owner, 'misafir-eposta-sec@veritabani.test', 'guest');
+    const g = await build(misafir, false);
+    const a = await tryConvert(misafir, g.db, 'if(prop("Kişi").first().email().contains("bea"), "x", "")', 'select');
+    const b = await tryConvert(misafir, g.db, 'if(prop("Kişi").first().email().contains("zzzz"), "x", "")', 'select');
+    expect(shape(a)).toEqual(shape(b));
+    expect(shape(a)).toEqual({ status: 409, code: 'conversion_restricted' });
+    // Names are shown to everyone: the same people through name() convert.
+    expect(shape(await tryConvert(misafir, g.db, 'prop("Kişi").map(current.name()).join(",")', 'select')).status).toBe(200);
+    // A member may list every active account.
+    const m = await build(can, false);
+    expect(shape(await tryConvert(can, m.db, 'prop("Kişi").map(current.email()).join(",")', 'multi_select')).status).toBe(200);
+  });
+
+  it('people sources convert into options with hidden rows present; an actor who sees everything converts any source', async () => {
+    const misafir = await newUser(owner, 'misafir-kisi@veritabani.test', 'guest');
+    const g = await build(misafir, true);
+    const created = (await ops(ali, g.db, [{ op: 'add', property: { name: 'Oluşturan', type: 'created_by' } }])).schema.properties.at(-1)!.id;
+    const out = await ops(misafir, g.db, [{ op: 'change_type', id: g.kisi, type: 'select' }, { op: 'change_type', id: created, type: 'multi_select' }]);
+    expect(prop(out.schema, 'Kişi').type).toBe('select');
+    // ali sees every row and every database here: everything converts, the hidden title included.
+    const a = await build(ali, true);
+    expect(shape(await tryConvert(ali, a.db, 'prop("Ad")', 'status')).status).toBe(200);
+    expect(shape(await tryConvert(ali, a.db, 'prop("Dış").map(current.prop("Ad")).join("")', 'select')).status).toBe(200);
+    expect(shape(await tryConvert(ali, a.db, 'prop("Kişi").map(current.email()).join(",")', 'select')).status).toBe(200);
+  });
+});

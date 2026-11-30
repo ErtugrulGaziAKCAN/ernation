@@ -106,6 +106,7 @@ class Checker {
   private readonly props: string[] = [];
   private readonly via = new Map<string, { path: Hop[]; props: string[] }>();
   private volatile = false;
+  private emails = false;
 
   constructor(
     private readonly env: TypeEnv,
@@ -115,7 +116,12 @@ class Checker {
 
   run(node: Node): Checked {
     const r = this.check(node, null);
-    return { type: r.t, deps: { props: this.props, via: [...this.via.values()], volatile: this.volatile }, tree: r.node, slots: this.slots };
+    return {
+      type: r.t,
+      deps: { props: this.props, via: [...this.via.values()], volatile: this.volatile, ...(this.emails ? { emails: true as const } : {}) },
+      tree: r.node,
+      slots: this.slots,
+    };
   }
 
   /** Reports an error: ends the check, or (lenient) lets the caller go on with a fallback. */
@@ -409,6 +415,7 @@ class Checker {
       returned = 'any';
     }
     if (fn.volatile) this.volatile = true;
+    if (fn.readsEmail) this.emails = true;
     return {
       t: returned,
       origin: pageDb(returned) !== null ? mergeOrigins(args.map((a) => a.origin)) : NO_ORIGIN,

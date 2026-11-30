@@ -217,7 +217,7 @@ export const en: Messages = {
     not_a_row: 'This page is not a database row.',
     relation_target_not_found: 'The related page wasn’t found.',
     formula_cycle: 'The formula “{property}” refers back to itself (a cycle).',
-    conversion_restricted: '“{property}” can’t become a property with options: rows or values you can’t see hold content.',
+    conversion_restricted: '“{property}” can’t become a property with options: it reaches rows, databases or people you can’t see.',
     invalid_filter: 'The filter isn’t valid.',
     invalid_sort: 'The sort isn’t valid.',
     invalid_group: 'The grouping isn’t valid.',

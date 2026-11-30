@@ -174,7 +174,7 @@ export const ERRORS = {
   not_a_row: 'Bu sayfa bir veritabanı satırı değil.',
   relation_target_not_found: 'İlişkilendirilen sayfa bulunamadı.',
   formula_cycle: '“{property}” formülü kendine dolaylı olarak başvuruyor (döngü).',
-  conversion_restricted: '“{property}” seçenekli bir türe dönüştürülemez: göremediğiniz satırlarda ya da değerlerde içerik var.',
+  conversion_restricted: '“{property}” seçenekli bir türe dönüştürülemez: göremediğiniz satırlara, veritabanlarına ya da kişilere uzanıyor.',
   invalid_filter: 'Filtre geçersiz.',
   invalid_sort: 'Sıralama geçersiz.',
   invalid_group: 'Gruplama geçersiz.',

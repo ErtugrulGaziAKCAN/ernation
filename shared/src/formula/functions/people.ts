@@ -16,6 +16,7 @@ export function registerPeople(r: Registry): void {
   const field = (name: 'name' | 'email', read: (ctx: EvalCtx, id: string) => string | null) =>
     define(r, name, {
       params: ['person'],
+      ...(name === 'email' ? { readsEmail: true } : {}),
       returns: 'text',
       run: ([v], ctx) => {
         const id = person(v!);

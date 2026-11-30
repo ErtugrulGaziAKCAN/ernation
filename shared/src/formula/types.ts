@@ -69,6 +69,8 @@ export type FnSpec = {
   params: FType[] | 'variadic';
   lambda?: number;
   volatile?: boolean;
+  /** Reads a person's email (`email`): the formula's value is not shown to every reader (P4-R67, P4-R70). */
+  readsEmail?: boolean;
   returns: (args: FType[]) => FType | FormulaError;
   run(args: Computed[], ctx: EvalCtx, lambda?: (current: Computed, index: number) => Computed): Computed;
 };
@@ -93,6 +95,8 @@ export type Deps = {
   via: { path: Hop[]; props: string[] }[];
   /** Calls a volatile function: recompute at read time. */
   volatile: boolean;
+  /** Calls `email()` (present only then): a static fact, for checks that must not look at values (P4-R70). */
+  emails?: true;
 };
 
 export type Compiled = { type: FType; deps: Deps; run(ctx: EvalCtx): Computed };

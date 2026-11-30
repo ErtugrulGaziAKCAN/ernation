@@ -29,6 +29,7 @@ export type Def = {
   rest?: FType;
   lambda?: number;
   volatile?: boolean;
+  readsEmail?: boolean;
   returns: FType | ((args: FType[], fail: Fail) => FType | FormulaError);
   run(args: Computed[], ctx: EvalCtx, lambda?: (current: Computed, index: number) => Computed): Computed;
 };
@@ -69,6 +70,7 @@ export function define(registry: Registry, name: string, def: Def): void {
   };
   if (def.lambda !== undefined) spec.lambda = def.lambda;
   if (def.volatile) spec.volatile = true;
+  if (def.readsEmail) spec.readsEmail = true;
   registry.register(name, spec);
 }
 

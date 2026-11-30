@@ -201,19 +201,25 @@ export const LINKED_TYPES: ReadonlySet<PropertyType> = new Set(['relation', 'rol
  * one they can read converts as if they had typed it.
  */
 export type ActorView = {
-  /** Statements for the op's read batch, when the DO already holds the database and one of `retyped` is computed there. */
-  stmts(retyped: string[]): D1PreparedStatement[];
+  /**
+   * Statements for the op's read batch, when the DO already holds the database and one of `retyped`
+   * is computed there; `options`: a type change goes into options (the ranks it checks ride too).
+   */
+  stmts(retyped: string[], options: boolean): D1PreparedStatement[];
   /**
    * After the access check (`own`: the actor's rank on the database's ACL, which most rows share):
-   * per row of `rows`, the values of `props` the actor may read (`values`; a masked one is absent)
-   * and the properties masked by what they read (`masked`).
+   * per row of `rows`, the values of `props` the actor may read (`values`; a masked one is absent).
+   * For each of `options` (computed properties going into options, P4-R70), from the schemas and
+   * ACLs only: whether the actor sees every row of every database its dependency paths reach, and
+   * whether it calls email() (`reach`).
    */
   values(
     res: D1Result[],
     props: ReadonlySet<string>,
     rows: PageRowOut[],
     own: { acl: string; rank: number },
-  ): Promise<{ values: Map<string, Record<string, unknown>>; masked: Map<string, Set<string>> }>;
+    options: ReadonlySet<string>,
+  ): Promise<{ values: Map<string, Record<string, unknown>>; reach: Map<string, { seesAll: boolean; emails: boolean }> }>;
 };
 
 /**
@@ -272,7 +278,7 @@ export async function updateSchema(
          UNION SELECT value FROM json_each(?2))`,
     ).bind(dbId, JSON.stringify([...newTargets]), by.id),
   ];
-  const at = { dependants: -1, rows: -1, titles: -1, users: -1, prefixes: -1, view: -1, ranks: -1 };
+  const at = { dependants: -1, rows: -1, titles: -1, users: -1, prefixes: -1, view: -1, ranks: -1, everyone: -1 };
   if (renames || reshapes) {
     // Every database that can reach this one through relations (P4-R31: read in the op's batch,
     // cached or not). The LIKE prefilter keeps json_each off schemas that never name the id.
@@ -314,17 +320,27 @@ export async function updateSchema(
     extra.push(d1.prepare(`SELECT uid_prefix FROM databases WHERE page_id <> ?1 AND uid_prefix IN (SELECT value FROM json_each(?2))`).bind(dbId, JSON.stringify([...prefixes])));
   }
 
-  // A type change into options must not build them from rows the actor cannot see (P4-R69): the
-  // actor's rank on every row ACL of the database rides in this batch.
-  if (list.some((o) => o.op === 'change_type' && OPTION_TYPES.has(o.type))) {
+  // A type change into options is decided from ACLs and schemas only (P4-R69, P4-R70): the actor's
+  // rank on every row ACL of the database, and for a guest whether they may list every active
+  // account, ride in this batch.
+  const intoOptions = list.some((o) => o.op === 'change_type' && OPTION_TYPES.has(o.type));
+  if (intoOptions) {
     at.ranks = extra.length;
     extra.push(
       d1.prepare(`SELECT acl_id, r FROM (${myAclsSql('?1')}) WHERE acl_id IN (SELECT acl_id FROM pages WHERE parent_id = ?2 AND kind = 'row')`).bind(by.id, dbId),
     );
+    if (by.role === 'guest') {
+      at.everyone = extra.length;
+      extra.push(
+        d1.prepare(
+          `SELECT NOT EXISTS (SELECT 1 FROM users u WHERE +u.disabled_at IS NULL AND +u.status = 'active' AND COALESCE((${listableUserSql('u', '?1', by.role)}), 0) = 0) AS everyone`,
+        ).bind(by.id),
+      );
+    }
   }
   // A computed value the type change converts is read as the actor reads it (P4-R68); on a warm
   // DO its catch-up and the actor's ranks ride in this batch.
-  const viewStmts = retyped.length > 0 && view ? view.stmts(retyped) : [];
+  const viewStmts = retyped.length > 0 && view ? view.stmts(retyped, intoOptions) : [];
   if (viewStmts.length > 0) {
     at.view = extra.length;
     extra.push(...viewStmts);
@@ -357,27 +373,33 @@ export async function updateSchema(
       return p && (p.type === 'formula' || p.type === 'rollup') ? [p.id] : [];
     }),
   );
+  // Computed properties going into options (P4-R70: their reach is checked).
+  const optionComputed = new Set(
+    list.flatMap((o) => (o.op === 'change_type' && OPTION_TYPES.has(o.type) && computedRetyped.has(o.id) ? [o.id] : [])),
+  );
   const seen = computedRetyped.size === 0
-    ? { values: new Map<string, Record<string, unknown>>(), masked: new Map<string, Set<string>>() }
+    ? { values: new Map<string, Record<string, unknown>>(), reach: new Map<string, { seesAll: boolean; emails: boolean }>() }
     : view
-      ? await view.values(at.view >= 0 ? res.slice(at.view, at.view + viewStmts.length) : [], computedRetyped, read, { acl: access.page.acl_id, rank: rankOf(access.level) })
+      ? await view.values(at.view >= 0 ? res.slice(at.view, at.view + viewStmts.length) : [], computedRetyped, read, { acl: access.page.acl_id, rank: rankOf(access.level) }, optionComputed)
       : null;
-  // Into options (P4-R69): a value in a row the actor cannot see, or one masked by what it read,
-  // would become an option every reader of the schema sees, and emptying it would destroy what
-  // others see. Such a conversion is refused. Option-typed sources only reuse the names the schema
-  // already shows. Without a view (no masking), every computed value counts as masked.
+  // Into options (P4-R69, P4-R70): a value the actor cannot see would become an option every reader
+  // of the schema sees, and emptying it would destroy what others see. So the conversion is allowed
+  // only when, from ACLs and schemas alone (never a value, which the actor's own formula could probe):
+  // - the actor sees every row of this database;
+  // - for a formula or rollup, every row of every database its dependency paths reach;
+  // - for one that calls email() anywhere it reads, the actor may list every active account.
+  // People sources convert to names, which every reader sees (P4-R65); a same-type change keeps the values.
   if (at.ranks >= 0) {
     const seeing = new Set(((res[at.ranks]?.results ?? []) as { acl_id: string; r: number }[]).filter((x) => x.r > 0).map((x) => x.acl_id));
+    const seesOwn = read.every((r) => seeing.has(r.acl_id));
+    const everyone = at.everyone < 0 || (res[at.everyone]?.results[0] as { everyone?: number } | undefined)?.everyone === 1;
     for (const o of list) {
       if (o.op !== 'change_type' || !OPTION_TYPES.has(o.type)) continue;
       const p = find(A.schema, o.id);
-      if (!p || OPTION_TYPES.has(p.type) || p.type === 'title') continue;
-      const computed = p.type === 'formula' || p.type === 'rollup';
-      for (const raw of read) {
-        const r = rows.get(raw.id)!;
-        const unseen = !seeing.has(raw.acl_id) || (computed && (!seen || seen.masked.get(raw.id)?.has(p.id) === true));
-        if (unseen && !emptySource(sourceValue(p, r))) return refuse(409, 'conversion_restricted', { property: p.name });
-      }
+      if (!p || p.type === o.type || NAME_SOURCES.has(p.type)) continue;
+      const reach = optionComputed.has(p.id) ? seen?.reach.get(p.id) : undefined;
+      const allowed = seesOwn && (!optionComputed.has(p.id) || (reach !== undefined && reach.seesAll && (!reach.emails || everyone)));
+      if (!allowed) return refuse(409, 'conversion_restricted', { property: p.name });
     }
   }
   if (computedRetyped.size > 0) {
@@ -822,19 +844,6 @@ function rename(ctx: Ctx, prop: PropertyDef, name: string): void {
  * The value `from` has in a row, wherever it lives: stored values in `props`; the page columns of
  * the automatic types; formula and rollup results in `computed` (displayText's contract).
  */
-/** A source value with nothing in it: no text, no items, an empty or error result (anything else counts, P4-R69). */
-function emptySource(v: unknown): boolean {
-  if (v === null || v === undefined) return true;
-  if (typeof v === 'string') return v.trim() === '';
-  if (Array.isArray(v)) return v.every((x) => (isObj(x) && typeof x.text === 'string' ? x.text.trim() === '' : emptySource(x)));
-  if (isObj(v) && typeof v.t === 'string') {
-    if (v.t === 'empty' || v.t === 'error') return true;
-    if (v.t === 'text') return typeof v.v === 'string' && v.v.trim() === '';
-    if (v.t === 'list') return Array.isArray(v.v) && v.v.every(emptySource);
-  }
-  return false;
-}
-
 function sourceValue(from: PropertyDef, r: RowWork): unknown {
   switch (from.type) {
     case 'created_time':
@@ -856,6 +865,8 @@ function sourceValue(from: PropertyDef, r: RowWork): unknown {
 }
 
 const OPTION_TYPES: ReadonlySet<PropertyType> = new Set(['select', 'multi_select', 'status']);
+/** Sources that convert to people's names, which every reader sees (P4-R65, P4-R70). */
+const NAME_SOURCES: ReadonlySet<PropertyType> = new Set(['people', 'created_by', 'last_edited_by']);
 const optionsOf = (p: PropertyDef): Option[] => (p.type === 'select' || p.type === 'multi_select' || p.type === 'status' ? p.config.options : []);
 
 /**
