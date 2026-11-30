@@ -5,7 +5,7 @@
 // groups. The "empty" group (key '') comes last and only when it has rows.
 import { isObj } from '../database/schema';
 import { STATUS_GROUPS, type PropertyDef, type StatusConfig } from '../database';
-import { dayKey, dayOfWall, monthKey, weekStartOf, ymdOf } from './dates';
+import { dayKey, dayOfWall, monthKey, weekStartOf, ymdOf } from '../database/dates';
 import { cellOf, rollupKind, type Cell } from './filter';
 import { collatorFor, optionOrder } from './sort';
 import { MAX_RANGE_BUCKETS, type Group, type GroupBy, type NumberRange, type QueryCtx, type QueryRow } from './types';
@@ -110,9 +110,14 @@ export function grouper(prop: PropertyDef, by: GroupBy['by'], ctx: QueryCtx, tod
   const numberSlot = (n: number, r: NumberRange): Slot => {
     if (n < r.start) return { key: 'below', value: { start: null, end: r.start }, rank: -1 };
     if (n >= r.end) return { key: 'above', value: { start: r.end, end: null }, rank: Number.MAX_SAFE_INTEGER };
-    const i = Math.floor((n - r.start) / r.step);
-    const lo = Number((r.start + i * r.step).toPrecision(12));
-    return { key: String(lo), value: { start: lo, end: Math.min(Number((lo + r.step).toPrecision(12)), r.end) }, rank: i };
+    // Bucket edges rounded to 12 significant digits, and the index corrected against them: with
+    // step 0.1, (0.3 - 0) / 0.1 is 2.9999999999999996, yet 0.3 belongs to [0.3, 0.4).
+    const edge = (i: number) => Number((r.start + i * r.step).toPrecision(12));
+    let i = Math.floor((n - r.start) / r.step);
+    if (n >= edge(i + 1)) i++;
+    else if (n < edge(i)) i--;
+    const lo = edge(i);
+    return { key: String(lo), value: { start: lo, end: Math.min(edge(i + 1), r.end) }, rank: i };
   };
 
   const dateSlot = (wall: number, mode: string): Slot => {
@@ -173,14 +178,14 @@ export function grouper(prop: PropertyDef, by: GroupBy['by'], ctx: QueryCtx, tod
       case 'date':
         return [dateSlot(c.start, typeof by === 'string' && (DATE_MODES as readonly string[]).includes(by) ? by : 'relative')];
       case 'text': {
+        // Whitespace-only text shows as empty, so it groups with the empty rows (last).
+        if (c.v.trim() === '') return [EMPTY_SLOT];
         if (by === 'alphabet') {
           const letter = initial(c.v, ctx.locale);
           return [{ key: letter, value: letter, rank: 0, label: letter }];
         }
         return [{ key: c.v, value: c.v, rank: 0, label: c.v }];
       }
-      case 'files':
-        return [{ key: c.v.join(', '), value: c.v.join(', '), rank: 0, label: c.v.join(', ') }];
       case 'list': {
         const slots = c.v.flatMap((x) => (x.k === 'empty' || x.k === 'list' ? [] : slotsOfCell(x)));
         const seen = new Set<string>();

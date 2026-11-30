@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
-import { runQuery, validateQuery, type Filter, type QueryCtx } from '../src/query';
-import type { Schema } from '../src/database';
+import { MAX_FILTER_GROUPS, runQuery, validateQuery, type Filter, type QueryCtx } from '../src/query';
+import { MAX_TEXT_CHARS, type FType, type Schema } from '../src/database';
 import { FLAT_SCHEMA, HIDDEN_PAGE, ids, nums, qctx, QUERY_ROWS } from './fixtures/query-rows';
 
 /** The rows (1-based numbers, ascending) a filter keeps; the filter must validate. */
@@ -169,6 +169,43 @@ describe('filter groups and validation', () => {
     const leaf = { property: 'adet0001', condition: 'is_empty' };
     expect(validateQuery(FLAT_SCHEMA, { filter: { and: Array(100).fill(leaf) } }).ok).toBe(true);
     expect(refused({ and: Array(101).fill(leaf) })).toEqual({ ok: false, code: 'invalid_filter' });
+  });
+
+  it('empty groups count toward a group cap: 100,000 of them → invalid_filter', () => {
+    expect(refused({ and: Array.from({ length: 100_000 }, () => ({ and: [] })) })).toEqual({ ok: false, code: 'invalid_filter' });
+    const groups = (n: number) => ({ and: Array.from({ length: n }, () => ({ or: [] })) });
+    // The outer group counts too.
+    expect(validateQuery(FLAT_SCHEMA, { filter: groups(MAX_FILTER_GROUPS - 1) }).ok).toBe(true);
+    expect(refused(groups(MAX_FILTER_GROUPS))).toEqual({ ok: false, code: 'invalid_filter' });
+  });
+
+  it('a condition value longer than the text limit → invalid_filter {property}', () => {
+    const long = 'a'.repeat(200_000);
+    const bad = { ok: false, code: 'invalid_filter', params: { property: 'title' } };
+    expect(refused({ property: 'title', condition: 'does_not_contain', value: long })).toEqual(bad);
+    expect(refused({ and: Array(100).fill({ property: 'title', condition: 'does_not_contain', value: long }) })).toEqual(bad);
+    expect(refused({ property: 'adetler1', condition: 'is_not_empty', rollup: { quantifier: 'any', condition: 'contains', value: long } })).toEqual({
+      ok: false,
+      code: 'invalid_filter',
+      params: { property: 'adetler1' },
+    });
+    expect(validateQuery(FLAT_SCHEMA, { filter: { property: 'title', condition: 'contains', value: 'a'.repeat(MAX_TEXT_CHARS) } }).ok).toBe(true);
+    expect(refused({ property: 'title', condition: 'contains', value: 'a'.repeat(MAX_TEXT_CHARS + 1) })).toEqual(bad);
+  });
+
+  it('with formulaTypes, a formula condition must fit the formula result type', () => {
+    const types = new Map<string, FType>([['tutar001', 'number'], ['kod00001', 'text']]);
+    const check = (filter: unknown) => validateQuery(FLAT_SCHEMA, { filter }, types);
+    const bad = { ok: false, code: 'invalid_filter', params: { property: 'tutar001' } };
+    expect(check({ property: 'tutar001', condition: 'this_week' })).toEqual(bad);
+    expect(check({ property: 'tutar001', condition: 'equals', value: '4' })).toEqual(bad);
+    expect(check({ property: 'tutar001', condition: 'less_than', value: 10 }).ok).toBe(true);
+    expect(check({ property: 'kod00001', condition: 'greater_than', value: 1 })).toMatchObject({ ok: false, code: 'invalid_filter' });
+    expect(check({ property: 'kod00001', condition: 'starts_with', value: 'c' }).ok).toBe(true);
+    // Without the types every family's conditions stay allowed.
+    expect(validateQuery(FLAT_SCHEMA, { filter: { property: 'tutar001', condition: 'this_week' } }).ok).toBe(true);
+    // A formula missing from the map keeps the union.
+    expect(validateQuery(FLAT_SCHEMA, { filter: { property: 'tutar001', condition: 'this_week' } }, new Map()).ok).toBe(true);
   });
 
   it('unknown property → invalid_filter {property}', () => {

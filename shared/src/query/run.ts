@@ -3,13 +3,14 @@
 // followed by its sub-items, siblings in sort order, so a page of results keeps parents first.
 import { MAX_NAME_CHARS, type PropertyDef, type Schema } from '../database';
 import { clip, isObj } from '../database/schema';
-import { todayIn } from './dates';
-import { checkFilter, FilterInvalid, matchFilter, type MatchCtx } from './filter';
+import { todayIn } from '../database/dates';
+import { checkFilter, compileFilter, FilterInvalid, type FormulaTypes, type MatchCtx } from './filter';
 import { checkGroupBy, GroupInvalid, grouper, layoutGroups, type Slot } from './group';
 import { checkSort, rowComparator, SortInvalid } from './sort';
 import {
   MAX_CONDITIONS,
   MAX_FILTER_DEPTH,
+  MAX_FILTER_GROUPS,
   MAX_SORTS,
   type Query,
   type QueryCtx,
@@ -39,15 +40,18 @@ function refusal(code: 'invalid_filter' | 'invalid_sort' | 'invalid_group', prop
 
 /**
  * Checks an untrusted query against `schema`: property ids exist and every condition, sort and
- * group fits its property's type. Unknown keys are dropped. Filter: at most 3 nested groups and
- * 100 conditions; at most 10 sorts; relations and list or per-group rollups are not sortable.
+ * group fits its property's type. Unknown keys are dropped. Filter: at most 3 nested groups, 50
+ * groups and 100 conditions, string values within MAX_TEXT_CHARS; at most 10 sorts; relations
+ * and list or per-group rollups are not sortable. `formulaTypes` (formula property id → result
+ * type, from Task 2's type env) checks formula conditions against that type; without it a
+ * formula takes every type's conditions and each row matches by its own result.
  */
-export function validateQuery(schema: Schema, q: unknown): QueryCheck {
+export function validateQuery(schema: Schema, q: unknown, formulaTypes?: FormulaTypes): QueryCheck {
   if (!isObj(q)) return refusal('invalid_filter');
   const props = propsOf(schema);
   const query: Query = {};
   try {
-    if (q.filter !== undefined && q.filter !== null) query.filter = checkFilter(props, q.filter, MAX_FILTER_DEPTH, MAX_CONDITIONS);
+    if (q.filter !== undefined && q.filter !== null) query.filter = checkFilter(props, q.filter, { depth: MAX_FILTER_DEPTH, conditions: MAX_CONDITIONS, groups: MAX_FILTER_GROUPS }, formulaTypes);
   } catch (e) {
     if (e instanceof FilterInvalid) return refusal('invalid_filter', e.property);
     throw e;
@@ -131,7 +135,8 @@ export function runQuery(schema: Schema, rows: readonly QueryRow[], q: Query, ct
   const props = propsOf(schema);
   const today = todayIn(ctx.now, ctx.tz);
   const mctx: MatchCtx = { props, tz: ctx.tz, today, week_start: ctx.week_start, me: ctx.me, titles: ctx.titles };
-  const pass = (r: QueryRow) => !q.filter || matchFilter(q.filter, r, mctx);
+  const matches = q.filter ? compileFilter(q.filter, mctx) : null;
+  const pass = (r: QueryRow) => matches === null || matches(r);
 
   let ordered: { row: QueryRow; context: boolean }[];
   if (schema.sub_items === null) {

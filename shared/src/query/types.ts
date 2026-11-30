@@ -1,7 +1,7 @@
 // The query model (parity §2.12): filters, sorts, groups and sub-item scopes over the rows of one
 // database. validateQuery (run.ts) turns untrusted JSON into these shapes; runQuery runs them.
 import type { Computed } from '../database';
-import type { RelativeDay, WeekStart } from './dates';
+import type { RelativeDay, WeekStart } from '../database/dates';
 
 /** A row as the Workspace DO holds it: page columns, stored values and computed results. */
 export type QueryRow = {
@@ -94,6 +94,8 @@ export type QueryResult = { entries: QueryEntry[]; groups?: Group[]; sub_groups?
 
 export const MAX_FILTER_DEPTH = 3;
 export const MAX_CONDITIONS = 100;
+/** and/or groups in one filter, counted apart from conditions (an empty group costs a walk too). */
+export const MAX_FILTER_GROUPS = 50;
 export const MAX_SORTS = 10;
 /** Buckets of a number range group (`(end - start) / step`). */
 export const MAX_RANGE_BUCKETS = 1000;

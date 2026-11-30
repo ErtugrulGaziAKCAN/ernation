@@ -2,9 +2,9 @@
 // property type, and matching. Text conditions compare normalizeForSearch forms; dates compare
 // calendar days as the viewer sees them; negative conditions (does_not_equal, does_not_contain)
 // are the opposite of the positive ones, so an empty value meets them.
-import { STATUS_GROUPS, type Computed, type PropertyDef, type StatusConfig } from '../database';
+import { MAX_TEXT_CHARS, STATUS_GROUPS, type Computed, type FType, type PropertyDef, type StatusConfig } from '../database';
 import { inlineText } from '../database/display';
-import { isObj } from '../database/schema';
+import { charCount, isObj } from '../database/schema';
 import { parseDateValue } from '../database/values';
 import { normalizeForSearch } from '../search';
 import {
@@ -20,7 +20,7 @@ import {
   yearSpan,
   type RelativeDay,
   type WeekStart,
-} from './dates';
+} from '../database/dates';
 import {
   CHECKBOX_CONDITIONS,
   DATE_CONDITIONS,
@@ -203,7 +203,25 @@ export function rollupKind(prop: PropertyDef): 'number' | 'date' | 'list' | 'gro
   }
 }
 
-function familyOf(prop: PropertyDef): Family {
+/** The family of a formula whose result type is `t` (P4-R53: Task 5 passes the types). */
+function formulaFamily(t: FType): Family {
+  if (typeof t === 'object') return 'ids'; // pages, or a list: contains / does_not_contain / empty
+  switch (t) {
+    case 'number': return 'number';
+    case 'text': return 'text';
+    case 'boolean': return 'checkbox';
+    case 'date': return 'date';
+    case 'person': return 'ids';
+    case 'groups':
+    case 'empty': return 'empty_only';
+    default: return 'any';
+  }
+}
+
+/** Formula property id → its result type, when the caller knows it (Task 2's type env). */
+export type FormulaTypes = ReadonlyMap<string, FType>;
+
+function familyOf(prop: PropertyDef, formulaTypes?: FormulaTypes): Family {
   switch (prop.type) {
     case 'title':
     case 'rich_text':
@@ -233,8 +251,10 @@ function familyOf(prop: PropertyDef): Family {
       return 'checkbox';
     case 'files':
       return 'empty_only';
-    case 'formula':
-      return 'any';
+    case 'formula': {
+      const t = formulaTypes?.get(prop.id);
+      return t === undefined ? 'any' : formulaFamily(t);
+    }
     case 'rollup': {
       const kind = rollupKind(prop);
       return kind === 'list' ? 'list_rollup' : kind === 'groups' ? 'empty_only' : kind === 'date' ? 'date' : 'number';
@@ -256,6 +276,8 @@ function dateSpec(v: unknown): DateSpec | undefined {
 }
 
 const isNumber = (v: unknown): v is number => typeof v === 'number' && Number.isFinite(v);
+/** A string condition value within Task 1's text limit (a long needle costs every row). */
+const isText = (v: unknown): v is string => typeof v === 'string' && v.length <= 2 * MAX_TEXT_CHARS && charCount(v) <= MAX_TEXT_CHARS;
 
 /** The checked value of `condition` for a property of `family`; undefined when the value does not fit. */
 function checkValue(family: Family, condition: ConditionName, v: unknown): { value?: unknown } | undefined {
@@ -276,17 +298,18 @@ function checkValue(family: Family, condition: ConditionName, v: unknown): { val
     case 'checkbox':
       return typeof v === 'boolean' ? { value: v } : undefined;
     case 'status':
-      if (typeof v !== 'string') return undefined;
+      if (!isText(v)) return undefined;
       return !v.startsWith('group:') || (STATUS_GROUPS as readonly string[]).includes(v.slice(6)) ? { value: v } : undefined;
     case 'text':
     case 'select':
     case 'ids':
-      return typeof v === 'string' ? { value: v } : undefined;
+      return isText(v) ? { value: v } : undefined;
     default: {
       // A formula (or a list rollup's item): the condition decides what the value is.
-      if (TEXT_ONLY.has(condition)) return typeof v === 'string' ? { value: v } : undefined;
+      if (TEXT_ONLY.has(condition)) return isText(v) ? { value: v } : undefined;
       if (NUMBER_ONLY.has(condition)) return isNumber(v) ? { value: v } : undefined;
-      if (typeof v === 'string' || isNumber(v) || typeof v === 'boolean') return { value: v };
+      if (isText(v) || isNumber(v) || typeof v === 'boolean') return { value: v };
+      if (typeof v === 'string') return undefined;
       const d = dateSpec(v);
       return d === undefined ? undefined : { value: d };
     }
@@ -301,12 +324,12 @@ function checkCondition(family: Family, condition: unknown, value: unknown): { c
 
 const QUANTIFIERS = ['any', 'every', 'none'] as const;
 
-function checkPropertyCondition(props: ReadonlyMap<string, PropertyDef>, raw: Record<string, unknown>): PropertyCondition {
+function checkPropertyCondition(props: ReadonlyMap<string, PropertyDef>, raw: Record<string, unknown>, formulaTypes?: FormulaTypes): PropertyCondition {
   const id = raw.property;
   if (typeof id !== 'string') throw new FilterInvalid();
   const prop = props.get(id);
   if (!prop) throw new FilterInvalid(id);
-  const family = familyOf(prop);
+  const family = familyOf(prop, formulaTypes);
   if (raw.rollup !== undefined) {
     // A quantifier over the related values: only list rollups have them.
     const q = raw.rollup;
@@ -328,23 +351,30 @@ function checkTimestampCondition(raw: Record<string, unknown>): TimestampConditi
   return { timestamp: raw.timestamp, ...(c as { condition: TimestampCondition['condition']; value?: unknown }) };
 }
 
+export type FilterLimits = { depth: number; conditions: number; groups: number };
+
 /**
- * Checks an untrusted filter against the schema's properties: at most `maxDepth` nested and/or
- * groups and `maxConditions` conditions. Throws FilterInvalid.
+ * Checks an untrusted filter against the schema's properties: at most `limits.depth` nested
+ * and/or groups, `limits.groups` groups in all and `limits.conditions` conditions, so the work a
+ * filter can ask for is bounded. With `formulaTypes`, a formula's conditions must fit its result
+ * type. Throws FilterInvalid.
  */
-export function checkFilter(props: ReadonlyMap<string, PropertyDef>, raw: unknown, maxDepth: number, maxConditions: number): Filter {
+export function checkFilter(props: ReadonlyMap<string, PropertyDef>, raw: unknown, limits: FilterLimits, formulaTypes?: FormulaTypes): Filter {
   let conditions = 0;
+  let groups = 0;
   const walk = (f: unknown, depth: number): Filter => {
     if (!isObj(f)) throw new FilterInvalid();
     const join = 'and' in f ? 'and' : 'or' in f ? 'or' : null;
     if (join) {
       const list = f[join];
-      if (depth >= maxDepth || !Array.isArray(list)) throw new FilterInvalid();
+      if (depth >= limits.depth || !Array.isArray(list) || ++groups > limits.groups) throw new FilterInvalid();
+      // A list longer than every node allowed fails before it is walked.
+      if (list.length > limits.conditions + limits.groups) throw new FilterInvalid();
       const out = list.map((x) => walk(x, depth + 1));
       return join === 'and' ? { and: out } : { or: out };
     }
-    if (++conditions > maxConditions) throw new FilterInvalid();
-    return 'timestamp' in f ? checkTimestampCondition(f) : checkPropertyCondition(props, f);
+    if (++conditions > limits.conditions) throw new FilterInvalid();
+    return 'timestamp' in f ? checkTimestampCondition(f) : checkPropertyCondition(props, f, formulaTypes);
   };
   return walk(raw, 0);
 }
@@ -362,8 +392,6 @@ export type MatchCtx = {
   /** Pages the viewer can see (QueryCtx.titles). */
   titles: ReadonlyMap<string, string>;
 };
-
-const fold = (s: string) => normalizeForSearch(s);
 
 function specDay(spec: unknown, today: number): number | null {
   if (isObj(spec)) return relativeDay(spec.relative as RelativeDay, today);
@@ -414,15 +442,33 @@ function matchDate(cell: { start: number; end: number }, condition: ConditionNam
   return s <= b && e >= a;
 }
 
-function matchText(cell: string, condition: ConditionName, value: unknown): boolean {
-  if (typeof value !== 'string') return false;
-  const a = fold(cell);
-  const b = fold(value);
+/** A condition ready to run: string values are folded once here, not per row. */
+type Test = { condition: ConditionName; value: unknown; needle: string | null };
+const prepare = (condition: ConditionName, value: unknown): Test => ({
+  condition,
+  value,
+  needle: typeof value === 'string' ? normalizeForSearch(value) : null,
+});
+
+/** One run's memo: each text cell is folded at most once. */
+type Run = { ctx: MatchCtx; folded: WeakMap<Cell, string> };
+
+function foldedOf(cell: Extract<Cell, { k: 'text' }>, run: Run): string {
+  let f = run.folded.get(cell);
+  if (f === undefined) {
+    f = normalizeForSearch(cell.v);
+    run.folded.set(cell, f);
+  }
+  return f;
+}
+
+function matchText(folded: string, condition: ConditionName, needle: string | null): boolean {
+  if (needle === null) return false;
   switch (condition) {
-    case 'equals': return a === b;
-    case 'contains': return a.includes(b);
-    case 'starts_with': return a.startsWith(b);
-    case 'ends_with': return a.endsWith(b);
+    case 'equals': return folded === needle;
+    case 'contains': return folded.includes(needle);
+    case 'starts_with': return folded.startsWith(needle);
+    case 'ends_with': return folded.endsWith(needle);
     default: return false;
   }
 }
@@ -440,14 +486,16 @@ function matchNumber(n: number, condition: ConditionName, value: unknown): boole
 }
 
 /** Whether `cell` meets a positive condition (no is_empty / negatives here). */
-function meets(cell: Cell, condition: ConditionName, value: unknown, ctx: MatchCtx, prop: PropertyDef | null): boolean {
+function meets(cell: Cell, condition: ConditionName, t: Test, run: Run, prop: PropertyDef | null): boolean {
+  const { value } = t;
+  const ctx = run.ctx;
   switch (cell.k) {
     case 'empty':
       // A text property reads an empty value as "": equals "" and contains "" hold.
-      return prop !== null && familyOf(prop) === 'text' && matchText('', condition, value);
+      return prop !== null && familyOf(prop) === 'text' && matchText('', condition, t.needle);
     case 'text':
       if (DATE_ONLY.has(condition) || condition === 'between' || NUMBER_ONLY.has(condition)) return false;
-      return matchText(cell.v, condition, value);
+      return matchText(foldedOf(cell, run), condition, t.needle);
     case 'number':
       return matchNumber(cell.v, condition, value);
     case 'date':
@@ -469,7 +517,7 @@ function meets(cell: Cell, condition: ConditionName, value: unknown, ctx: MatchC
       return cell.v.includes(want) && (cell.of !== 'page' || ctx.titles.has(want));
     }
     case 'list':
-      return cell.v.some((x) => meets(x, condition, value, ctx, null));
+      return cell.v.some((x) => meets(x, condition, t, run, null));
     default:
       return false; // files, groups: only is_empty / is_not_empty
   }
@@ -477,38 +525,72 @@ function meets(cell: Cell, condition: ConditionName, value: unknown, ctx: MatchC
 
 const NEGATIVE: Partial<Record<ConditionName, ConditionName>> = { does_not_equal: 'equals', does_not_contain: 'contains' };
 
-/** Whether `cell` meets `condition` with `value`; `prop` is null for a list item. */
-function test(cell: Cell, condition: ConditionName, value: unknown, ctx: MatchCtx, prop: PropertyDef | null): boolean {
-  if (condition === 'is_empty') return isEmptyCell(cell);
-  if (condition === 'is_not_empty') return !isEmptyCell(cell);
-  const positive = NEGATIVE[condition];
-  if (positive) return !meets(cell, positive, value, ctx, prop);
-  return meets(cell, condition, value, ctx, prop);
+/** Whether `cell` meets the prepared condition; `prop` is null for a list item or a timestamp. */
+function test(cell: Cell, t: Test, run: Run, prop: PropertyDef | null): boolean {
+  if (t.condition === 'is_empty') return isEmptyCell(cell);
+  if (t.condition === 'is_not_empty') return !isEmptyCell(cell);
+  const positive = NEGATIVE[t.condition];
+  if (positive) return !meets(cell, positive, t, run, prop);
+  return meets(cell, t.condition, t, run, prop);
 }
 
-function matchCondition(c: PropertyCondition | TimestampCondition, row: QueryRow, ctx: MatchCtx): boolean {
-  if ('timestamp' in c) {
-    const cell = instantCell(c.timestamp === 'created_time' ? row.created_at : row.edited_at, ctx.tz);
-    return test(cell, c.condition, c.value, ctx, null);
-  }
-  const prop = ctx.props.get(c.property);
-  if (!prop) return false;
-  const cell = cellOf(prop, row, ctx.tz);
-  if (c.rollup) {
-    const items = cell.k === 'list' ? cell.v.filter((x) => !isEmptyCell(x)) : [];
-    const { quantifier, condition, value } = c.rollup;
-    const hit = (x: Cell) => test(x, condition, value, ctx, null);
-    // `every` needs at least one related value; `none` holds when there are none.
-    if (quantifier === 'any') return items.some(hit);
-    if (quantifier === 'every') return items.length > 0 && items.every(hit);
-    return !items.some(hit);
-  }
-  return test(cell, c.condition, c.value, ctx, prop);
-}
+/**
+ * Compiles a checked filter for one run: string values are folded once, and each row's cells
+ * (with their folded text) are built once per property however many conditions read them.
+ */
+export function compileFilter(f: Filter, ctx: MatchCtx): (row: QueryRow) => boolean {
+  const run: Run = { ctx, folded: new WeakMap() };
+  let row: QueryRow | null = null;
+  let cells = new Map<string, Cell>();
+  const cellFor = (key: string, make: (r: QueryRow) => Cell): Cell => {
+    let c = cells.get(key);
+    if (c === undefined) {
+      c = make(row!);
+      cells.set(key, c);
+    }
+    return c;
+  };
 
-/** Whether `row` passes a checked filter. */
-export function matchFilter(f: Filter, row: QueryRow, ctx: MatchCtx): boolean {
-  if ('and' in f) return f.and.every((x) => matchFilter(x, row, ctx));
-  if ('or' in f) return f.or.some((x) => matchFilter(x, row, ctx));
-  return matchCondition(f, row, ctx);
+  const build = (node: Filter): (() => boolean) => {
+    if ('and' in node) {
+      const parts = node.and.map(build);
+      return () => parts.every((p) => p());
+    }
+    if ('or' in node) {
+      const parts = node.or.map(build);
+      return () => parts.some((p) => p());
+    }
+    if ('timestamp' in node) {
+      const t = prepare(node.condition, node.value);
+      const created = node.timestamp === 'created_time';
+      // Property ids never start with NUL, so these keys cannot clash with one.
+      const key = created ? '\u0000created' : '\u0000edited';
+      return () => test(cellFor(key, (r) => instantCell(created ? r.created_at : r.edited_at, ctx.tz)), t, run, null);
+    }
+    const prop = ctx.props.get(node.property);
+    if (!prop) return () => false;
+    const cellOfRow = () => cellFor(prop.id, (r) => cellOf(prop, r, ctx.tz));
+    if (node.rollup) {
+      const { quantifier } = node.rollup;
+      const t = prepare(node.rollup.condition, node.rollup.value);
+      return () => {
+        const cell = cellOfRow();
+        const items = cell.k === 'list' ? cell.v.filter((x) => !isEmptyCell(x)) : [];
+        const hit = (x: Cell) => test(x, t, run, null);
+        // `every` needs at least one related value; `none` holds when there are none.
+        if (quantifier === 'any') return items.some(hit);
+        if (quantifier === 'every') return items.length > 0 && items.every(hit);
+        return !items.some(hit);
+      };
+    }
+    const t = prepare(node.condition, node.value);
+    return () => test(cellOfRow(), t, run, prop);
+  };
+
+  const root = build(f);
+  return (r) => {
+    row = r;
+    cells = new Map();
+    return root();
+  };
 }

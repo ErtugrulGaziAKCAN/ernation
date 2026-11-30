@@ -6,7 +6,7 @@ import { rollupResultType, type FType } from './result-types';
 import { isObj } from './schema';
 import { STATUS_GROUPS, type Computed, type DateValue, type PropertyDef, type RollupFunction } from './types';
 import { parseDateValue } from './values';
-import { dayOfWall, shownWall } from '../query/dates';
+import { dayOfWall, shownWall } from './dates';
 
 const EMPTY: Computed = { t: 'empty' };
 const num = (v: number): Computed => ({ t: 'number', v });
@@ -107,6 +107,18 @@ function points(items: readonly Computed[], tz: string): { start: { wall: number
   });
 }
 
+// Loops, not Math.min(...list): a spread of ~120k values overflows the stack.
+function lowest(list: readonly number[]): number {
+  let m = Infinity;
+  for (const x of list) if (x < m) m = x;
+  return m;
+}
+function highest(list: readonly number[]): number {
+  let m = -Infinity;
+  for (const x of list) if (x > m) m = x;
+  return m;
+}
+
 function median(sorted: number[]): number {
   const mid = sorted.length >> 1;
   return sorted.length % 2 === 1 ? sorted[mid]! : (sorted[mid - 1]! + sorted[mid]!) / 2;
@@ -141,9 +153,9 @@ export function rollup(fn: RollupFunction, target: PropertyDef, values: readonly
     case 'sum': return num(numbers.reduce((a, b) => a + b, 0));
     case 'average': return numbers.length ? num(numbers.reduce((a, b) => a + b, 0) / numbers.length) : EMPTY;
     case 'median': return numbers.length ? num(median([...numbers].sort((a, b) => a - b))) : EMPTY;
-    case 'min': return numbers.length ? num(Math.min(...numbers)) : EMPTY;
-    case 'max': return numbers.length ? num(Math.max(...numbers)) : EMPTY;
-    case 'range': return numbers.length ? num(Math.max(...numbers) - Math.min(...numbers)) : EMPTY;
+    case 'min': return numbers.length ? num(lowest(numbers)) : EMPTY;
+    case 'max': return numbers.length ? num(highest(numbers)) : EMPTY;
+    case 'range': return numbers.length ? num(highest(numbers) - lowest(numbers)) : EMPTY;
     case 'earliest_date':
     case 'latest_date':
     case 'date_range': {

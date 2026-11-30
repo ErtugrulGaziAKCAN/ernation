@@ -42,6 +42,11 @@ describe('rollup over 5 related values', () => {
     expect(run('max', num, numbers)).toEqual(n(10));
     expect(run('range', num, numbers)).toEqual(n(8));
     expect(run('sum', num, [null, null])).toEqual(n(0));
+    // No spread into Math.min / Math.max: 200,000 values do not overflow the stack.
+    const many = Array.from({ length: 200_000 }, (_, i) => i - 100);
+    expect(run('min', num, many)).toEqual(n(-100));
+    expect(run('max', num, many)).toEqual(n(199_899));
+    expect(run('range', num, many)).toEqual(n(199_999));
     expect(run('average', num, [])).toEqual({ t: 'empty' });
   });
 

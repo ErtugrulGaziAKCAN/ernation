@@ -3,7 +3,7 @@
 // text with the viewer's collation; ties fall back to position, then created_at, then id.
 import { isObj } from '../database/schema';
 import type { PropertyDef, StatusConfig } from '../database';
-import { dayKey, dayOfWall } from './dates';
+import { dayKey, dayOfWall } from '../database/dates';
 import { cellOf, rollupKind, type Cell } from './filter';
 import type { QueryCtx, QueryRow, Sort } from './types';
 

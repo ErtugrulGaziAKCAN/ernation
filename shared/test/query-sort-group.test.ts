@@ -108,6 +108,26 @@ describe('grouping', () => {
     expect(validateQuery(FLAT_SCHEMA, { group_by: { property: 'adet0001', by: { start: 0, end: 1e9, step: 1 } } })).toMatchObject({ ok: false, code: 'invalid_group' });
   });
 
+  it('decimal range buckets keep [start, end): 0.3 lands in the 0.3 bucket', () => {
+    const rows = [0.3, 0.6, 0.29, 0.7].map((v, i) => ({ ...QUERY_ROWS[i]!, values: { adet0001: v } }));
+    const v = validateQuery(FLAT_SCHEMA, { group_by: { property: 'adet0001', by: { start: 0, end: 1, step: 0.1 } } });
+    if (!v.ok) throw new Error('refused');
+    const r = runQuery(FLAT_SCHEMA, rows, v.query, qctx());
+    expect(r.groups?.map((g) => [g.key, g.count])).toEqual([['0.2', 1], ['0.3', 1], ['0.6', 1], ['0.7', 1]]);
+    expect(r.groups?.[1]?.value).toEqual({ start: 0.3, end: 0.4 });
+  });
+
+  it('a whitespace-only text is in the empty group, which stays last', () => {
+    const rows = [...QUERY_ROWS, { ...QUERY_ROWS[0]!, id: 'd0000000-0000-4000-8000-000000000099', title: '   ', computed: {} }];
+    for (const by of ['alphabet', 'exact']) {
+      const v = validateQuery(FLAT_SCHEMA, { group_by: { property: 'title', by } });
+      if (!v.ok) throw new Error('refused');
+      const groups = runQuery(FLAT_SCHEMA, rows, v.query, qctx()).groups!;
+      expect(groups.at(-1)).toEqual({ key: '', value: null, count: 2 });
+      expect(groups.filter((g) => g.key.trim() === '')).toHaveLength(1);
+    }
+  });
+
   it('text alphabet groups "Ç" separately from "C" in tr, together in en', () => {
     const by = { group_by: { property: 'title', by: 'alphabet' } };
     expect(groupsOf(by)).toEqual([
