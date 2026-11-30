@@ -221,6 +221,7 @@ export const en: Messages = {
     invalid_sort: 'The sort isn’t valid.',
     invalid_group: 'The grouping isn’t valid.',
     invalid_cursor: 'The paging cursor isn’t valid.',
+    too_many_steps: 'This request needs too many steps for one call ({steps}, at most {max}); split it into smaller ones.',
   },
   signup: {
     title: 'Create an account',

@@ -267,7 +267,9 @@ export async function createPages(
         title: f.title, icon: f.icon, ...(after !== undefined ? { after } : {}), ...(opts.rows && items[i]!.properties ? { values: items[i]!.properties } : {}),
       }));
       const text = unwrap(await workspace(opts.env).createRows(callerOf(me), parent.id, rows, { pages: true, ...(opts.rows ? { agent: { origin: opts.rows.origin } } : {}) }));
-      return (JSON.parse(text) as { pages: unknown[] }).pages.map((p) => JSON.stringify(p));
+      const made = JSON.parse(text) as { pages: Record<string, unknown>[]; rows: { unique_id?: string | null }[] };
+      // An agent learns each new row's address (GOREV-12) from the answer (Task 8 M5).
+      return made.pages.map((p, i) => JSON.stringify(opts.rows ? { ...p, unique_id: made.rows[i]?.unique_id ?? null } : p));
     }
     [parentKind, kind, spaceKind, spaceId, aclId] = [isDb ? 'database' : 'page', isDb ? 'row' : kind, page.space_kind, page.space_id, page.acl_id];
     guard = `EXISTS (SELECT 1 FROM pages pp WHERE pp.id = ?2 AND pp.trashed_at IS NULL AND pp.acl_id = ?7 AND pp.space_kind = ?5 AND pp.space_id = ?6

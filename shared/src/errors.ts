@@ -178,6 +178,7 @@ export const ERRORS = {
   invalid_sort: 'Sıralama geçersiz.',
   invalid_group: 'Gruplama geçersiz.',
   invalid_cursor: 'Sayfalama imleci geçersiz.',
+  too_many_steps: 'Bu istek tek çağrıda yapılamayacak kadar çok adım gerektiriyor ({steps}, en çok {max}); daha küçük parçalara bölün.',
 
   // Files and link previews
   file_too_large: 'Dosya çok büyük (en çok {max} MB).',

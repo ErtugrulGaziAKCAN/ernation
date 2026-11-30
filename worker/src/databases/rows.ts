@@ -21,6 +21,8 @@ import { myAclsSql, rankOf, rankOnPageSql, UUID } from '../acl/acl';
 import { insertChangesSql, SEQ_BASE, type Writer } from '../changes';
 import { pageIcon } from '../pages/write';
 import { pageJson } from '../pages/tree';
+import { listableUserSql } from '../users/routes';
+import { addressesStmt, addressOf, type AddressRow } from './address';
 import { aclsOf, parentItemOf, type CachedRow, type DbCache, type DbCacheStore, type Ensured } from './cache';
 import type { Computer, Overlay } from './compute';
 import { mirror } from './relations';
@@ -238,6 +240,11 @@ async function read(ctx: RowsCtx, by: Caller, pageId: string, seed: string[], ot
  * relates to and reads (a value's touched set is transitive, so what a new target reads is in
  * it). `own`: the ACL the write's access check covers. Nothing on a cold cache: the references'
  * ranks come with them (refStatements) and anything else is one more lookup.
+ *
+ * The prediction uses the touched sets from before the write. A write whose new evaluation reads
+ * rows no set held (a formula branch that flips onto a row two relation hops away, with another
+ * ACL) needs ranks nobody predicted: then even a warm write's answer costs a third D1 call
+ * (presentRows' `vis.load`). It stays correctly masked; only the cost differs (Task 7 N1).
  */
 function answerAcls(store: DbCacheStore, rows: { row: CachedRow; schema: Schema }[], refIds: string[], own: string | undefined): string[] {
   const out = new Set<string>();
@@ -346,7 +353,7 @@ class SchemaDraft {
   }
 }
 
-type Refs = { pages: Map<string, PageRef>; users: Set<string>; accounts: { id: string; name: string; email: string }[] };
+type Refs = { pages: Map<string, PageRef>; users: Set<string>; accounts: { id: string; name: string; email: string }[]; addresses: Map<string, string> };
 
 /** A property by its name: the exact name, else the one name equal ignoring case (as query.ts reads names). */
 function propByName(schema: Schema, name: string): PropertyDef | undefined {
@@ -372,16 +379,19 @@ function idKeyed(schema: Schema, values: Record<string, unknown>): Record<string
  * The page ids (ids or links, also in comma lists) and email addresses an agent's values may name,
  * read with the write's references before the schema says which property is which.
  */
-function agentRefs(values: Iterable<unknown>): { ids: string[]; emails: string[] } {
+function agentRefs(values: Iterable<unknown>): { ids: string[]; emails: string[]; addresses: string[] } {
   const ids = new Set<string>();
   const emails = new Set<string>();
+  const addresses = new Set<string>();
   const see = (x: unknown) => {
     const s = isObj(x) ? x.id : x;
     if (typeof s !== 'string' || s.length > 2000) return;
     for (const part of s.split(',')) {
       const t = part.trim();
       const id = pageIdOf(t);
+      const a = id ? null : addressOf(t);
       if (id) ids.add(id);
+      else if (a) addresses.add(a);
       else if (t.includes('@')) emails.add(t.toLowerCase());
     }
   };
@@ -389,7 +399,20 @@ function agentRefs(values: Iterable<unknown>): { ids: string[]; emails: string[]
     if (Array.isArray(v)) v.slice(0, 5000).forEach(see);
     else see(v);
   }
-  return { ids: [...ids], emails: [...emails] };
+  return { ids: [...ids], emails: [...emails], addresses: [...addresses] };
+}
+
+/** A relation value with its row addresses (`GOREV-12`) replaced by the ids the write's read found; others stay (and are refused as unknown). */
+function withAddresses(v: unknown, addresses: Map<string, string>): unknown {
+  if (addresses.size === 0) return v;
+  const one = (x: unknown) => {
+    if (typeof x !== 'string') return x;
+    const a = addressOf(x);
+    return (a && addresses.get(a)) ?? x;
+  };
+  if (Array.isArray(v)) return v.map(one);
+  if (typeof v === 'string') return v.split(',').map((x) => one(x.trim()));
+  return v;
 }
 
 /** How a write's values are checked: the API's stored shapes, or an agent's (names, emails, links). */
@@ -398,7 +421,7 @@ const storedValue: Convert = (prop, raw, refs) => normalizeValue(prop, raw, { ne
 const agentValue =
   (origin: string): Convert =>
   (prop, raw, refs) =>
-    fromAgentValue(prop, raw, { newId: randomId, users: refs.accounts, optionsByName: new Map(), titles: new Map(), origin });
+    fromAgentValue(prop, prop.type === 'relation' ? withAddresses(raw, refs.addresses) : raw, { newId: randomId, users: refs.accounts, optionsByName: new Map(), titles: new Map(), origin });
 
 /**
  * Writes `input` (property id → value; 'title' writes the page title) over `values` of a row of
@@ -560,9 +583,9 @@ export function createRows(ctx: RowsCtx, by: Caller, dbId: string, raw: unknown,
       if (!(r.after === undefined || r.after === null || (typeof r.after === 'string' && UUID.test(r.after)))) return refuse(400, 'invalid_position');
       inputs.push({ title: r.title as string | undefined, icon: r.icon === undefined ? undefined : iconOf(r.icon), values: r.values as Record<string, unknown> | undefined, after: r.after as string | null | undefined });
     }
-    const named = opts.agent ? agentRefs(inputs.flatMap((i) => Object.values(i.values ?? {}))) : { ids: [], emails: [] };
+    const named = opts.agent ? agentRefs(inputs.flatMap((i) => Object.values(i.values ?? {}))) : { ids: [], emails: [], addresses: [] };
     const refIds = [...idsIn(inputs.flatMap((i) => Object.values(i.values ?? {})), inputs.map((i) => i.after)), ...named.ids];
-    const others = refStatements(ctx.d1, by, refIds, undefined, named.emails);
+    const others = refStatements(ctx.d1, by, refIds, undefined, named.emails, named.addresses);
     const { access, others: res, ensured, comp, ranks } = await read(ctx, by, dbId, [dbId], others, answerAcls(ctx.store, [], refIds, ctx.store.get(dbId)?.page.acl_id), {
       users: opts.agent !== undefined,
     });
@@ -573,6 +596,7 @@ export function createRows(ctx: RowsCtx, by: Caller, dbId: string, raw: unknown,
     const db = ctx.store.get(dbId);
     if (!db) return refuse(400, 'not_a_database');
     const refs = refsOf(res);
+    if (opts.agent) learnAccounts(ctx, refs);
     const now = Date.now();
     const draft = new SchemaDraft(db);
     const txn: Txn = { by, now, guard: CREATE_GUARD, subject: dbId, staged: new Map(), schemas: new Map(), uid: new Map(), ...(opts.pages ? { pages: [] } : {}) };
@@ -645,7 +669,7 @@ export function createRows(ctx: RowsCtx, by: Caller, dbId: string, raw: unknown,
  * write replaces) with the caller's rank on each, and which referenced ids are active accounts.
  * Always two statements (an empty list reads nothing).
  */
-function refStatements(d1: D1Database, by: Caller, ids: string[], before?: { row: string; props: string[] | null }, emails: string[] = []): D1PreparedStatement[] {
+function refStatements(d1: D1Database, by: Caller, ids: string[], before?: { row: string; props: string[] | null }, emails: string[] = [], addresses: string[] = []): D1PreparedStatement[] {
   const list = JSON.stringify(ids);
   const cols = `p.id, p.parent_id, p.kind, p.trashed_at, p.acl_id, ${rankOnPageSql('p', '?1')} AS r`;
   const pages = before
@@ -656,17 +680,38 @@ function refStatements(d1: D1Database, by: Caller, ids: string[], before?: { row
              AND (?4 IS NULL OR k.key IN (SELECT value FROM json_each(?4))))`,
       ).bind(by.id, list, before.row, before.props === null ? null : JSON.stringify(before.props))
     : d1.prepare(`SELECT ${cols} FROM pages p WHERE p.id IN (SELECT value FROM json_each(?2))`).bind(by.id, list);
-  // `+status`: look accounts up by id (or an agent's email), not every active account through the status index.
+  // `+status`: look accounts up by id, not every active account through the status index. An
+  // agent's emails match only the people the writer may list (list-users' set, Task 8 I1): an
+  // email of anyone else answers exactly as an unknown one.
   return [
     pages,
-    d1.prepare(`SELECT id, name, email FROM users WHERE (id IN (SELECT value FROM json_each(?1)) OR email IN (SELECT value FROM json_each(?2))) AND +status = 'active'`)
-      .bind(list, JSON.stringify(emails)),
+    emails.length === 0
+      ? d1.prepare(`SELECT id, name, email FROM users WHERE id IN (SELECT value FROM json_each(?1)) AND +status = 'active'`).bind(list)
+      : d1.prepare(
+          `SELECT u.id, u.name, u.email FROM users u WHERE u.id IN (SELECT value FROM json_each(?1)) AND +u.status = 'active'
+           UNION
+           SELECT u.id, u.name, u.email FROM users u WHERE u.email IN (SELECT value FROM json_each(?2)) AND ${listableUserSql('u', '?3', by.role)}`,
+        ).bind(list, JSON.stringify(emails), by.id),
+    // An agent's row addresses (GOREV-12), only those the writer can see, with their page columns.
+    ...(addresses.length ? [addressesStmt(d1, addresses, by.id)] : []),
   ];
 }
 
 function refsOf(res: D1Result[]): Refs {
   const accounts = (res[1]?.results ?? []) as { id: string; name: string; email: string }[];
-  return { pages: new Map(((res[0]?.results ?? []) as PageRef[]).map((p) => [p.id, p])), users: new Set(accounts.map((u) => u.id)), accounts };
+  const pages = new Map(((res[0]?.results ?? []) as PageRef[]).map((p) => [p.id, p]));
+  const addresses = new Map<string, string>();
+  for (const r of (res[2]?.results ?? []) as AddressRow[]) {
+    addresses.set(r.a, r.id);
+    if (!pages.has(r.id)) pages.set(r.id, r);
+  }
+  return { pages, users: new Set(accounts.map((u) => u.id)), accounts, addresses };
+}
+
+/** Accounts a write just read join the DO's account names (an account newer than USERS_TTL_MS reads as its email in the answer at once). */
+function learnAccounts(ctx: RowsCtx, refs: Refs): void {
+  const missing = refs.accounts.filter((a) => !ctx.computer.users.has(a.id));
+  if (missing.length > 0) ctx.computer.users = new Map([...ctx.computer.users, ...missing.map((a) => [a.id, { name: a.name, email: a.email }] as const)]);
 }
 
 const CREATE_GUARD = `EXISTS (SELECT 1 FROM pages g WHERE g.id = ?1 AND g.kind = 'database' AND g.trashed_at IS NULL AND ${rankOnPageSql('g', '?2')} >= ${EDIT_CONTENT})`;
@@ -686,14 +731,14 @@ export function writeValues(ctx: RowsCtx, by: Caller, rowId: string, raw: unknow
     if (!isObj(raw)) return refuse(400, 'invalid_request');
     if (Object.keys(raw).length === 0) return refuse(400, 'nothing_to_change');
     const cached = ctx.store.findRow(rowId);
-    const named = opts.agent ? agentRefs(Object.values(raw)) : { ids: [], emails: [] };
+    const named = opts.agent ? agentRefs(Object.values(raw)) : { ids: [], emails: [], addresses: [] };
     const refIds = [...idsIn(Object.values(raw)), ...named.ids];
     // The relation values the write replaces (their targets the writer cannot see are kept): read
     // from D1 only for keys that are relations, or for every key when the row is not cached (an
     // agent's names: every array value of the row).
     const keyIds = opts.agent ? (cached ? Object.keys(raw).map((k) => propByName(cached.db.schema, k)?.id ?? k) : null) : Object.keys(raw);
     const relKeys = keyIds === null ? null : keyIds.filter((k) => !cached || cached.db.schema.properties.some((p) => p.id === k && p.type === 'relation'));
-    const others = refStatements(ctx.d1, by, refIds, relKeys === null || relKeys.length ? { row: rowId, props: relKeys } : undefined, named.emails);
+    const others = refStatements(ctx.d1, by, refIds, relKeys === null || relKeys.length ? { row: rowId, props: relKeys } : undefined, named.emails, named.addresses);
     const acls = cached ? answerAcls(ctx.store, [{ row: cached.row, schema: cached.db.schema }], refIds, cached.row.acl_id) : [];
     const { access, others: res, ensured, comp, ranks } = await read(ctx, by, rowId, cached ? [cached.db.id] : [], others, acls, { users: opts.agent !== undefined });
     const refusal = rowRefusal(access);
@@ -706,6 +751,7 @@ export function writeValues(ctx: RowsCtx, by: Caller, rowId: string, raw: unknow
     if (!row) return refuse(404, 'page_not_found');
     const vouched = { acl: row.acl_id, rank: access!.r };
     const refs = refsOf(res);
+    if (opts.agent) learnAccounts(ctx, refs);
     const known = knownRanks(ranks, refs);
     const agent = opts.agent;
     /** The row as the answer shows it: the API's shape, or an agent's. */

@@ -10,6 +10,7 @@ import {
   type Computed,
   type Level,
   type PropertyDef,
+  type Group,
   type Query,
   type QueryEntry,
   type QueryRow,
@@ -18,6 +19,8 @@ import {
 } from '@ernation/shared';
 import { rankOf, UUID } from '../acl/acl';
 import { aclsOf, parentItemOf, rowOf, ROW_COLUMNS, type CachedRow, type DbCache, type DbCacheStore, type Ensured, type PageRowOut } from './cache';
+import { addressesStmt, addressOf, type AddressRow } from './address';
+import { listableUserSql } from '../users/routes';
 import { ok, refuse, type DbResult } from './result';
 import { aclRanksStatement, catchUp, complete, levelOf, ranksOf, rowOut, setUsers, USERS_TTL_MS, type RowOut, type RowsCtx } from './rows';
 import type { View } from './schema-ops';
@@ -189,9 +192,10 @@ function rawValue(p: PropertyDef, r: CachedRow): unknown {
  * A shown row as an agent reads it (`format: 'agent'`, MCP): properties by name, values by name,
  * pages as links. A relation's links are the rows the reader can see; how many it cannot see is
  * `hidden_pages: { [property name]: n }` beside them, so a list written back holds only links
- * (the hidden targets stay, rows.ts) (Task 8).
+ * (the hidden targets stay, rows.ts) (Task 8). `unique_id`: the row's address ("GOREV-12"), which
+ * every MCP tool takes as an id; `icon` as page lists show it.
  */
-function agentRow(shown: Shown, level: Level, schema: Schema, project: Set<string> | null, actx: AgentCtx): Record<string, unknown> {
+function agentRow(db: DbCache, shown: Shown, level: Level, schema: Schema, project: Set<string> | null, actx: AgentCtx): Record<string, unknown> {
   const r = shown.row;
   const properties: Record<string, unknown> = {};
   let hidden: Record<string, number> | null = null;
@@ -202,10 +206,46 @@ function agentRow(shown: Shown, level: Level, schema: Schema, project: Set<strin
     if (n) (hidden ??= {})[p.name] = n;
   }
   return {
-    id: r.id, url: `${actx.origin}/p/${r.id}`, title: r.title, level, properties,
+    id: r.id, url: `${actx.origin}/p/${r.id}`, title: r.title, icon: r.icon, level,
+    unique_id: r.unique_num === null ? null : db.uid_prefix ? `${db.uid_prefix}-${r.unique_num}` : String(r.unique_num),
+    properties,
     ...(hidden ? { hidden_pages: hidden } : {}),
     properties_edited_at: r.props_edited_at === null ? null : new Date(r.props_edited_at).toISOString(),
   };
+}
+
+/**
+ * A group key as an agent reads it (Task 8 I2): an option's name, a person's email, a page's link
+ * (with its title as the value); the engine's own key for dates, numbers, text, status groups and
+ * the empty group (''). A page the reader cannot see never makes a group (the engine skips it);
+ * one that would read as `hidden`.
+ */
+function agentGroupKey(prop: PropertyDef | undefined, key: string, value: unknown, actx: AgentCtx): { key: string; value: unknown } {
+  if (key === '' || !prop) return { key, value };
+  const person = () => {
+    const email = actx.users.get(key)?.email;
+    return email ? { key: email, value: email } : null;
+  };
+  const page = () => (actx.titles.has(key) ? { key: `${actx.origin}/p/${key}`, value: actx.titles.get(key)! } : UUID.test(key) ? { key: 'hidden', value: null } : null);
+  switch (prop.type) {
+    case 'select':
+    case 'multi_select':
+    case 'status': {
+      const name = prop.config.options.find((o) => o.id === key)?.name;
+      return name !== undefined ? { key: name, value: name } : { key, value };
+    }
+    case 'people':
+    case 'created_by':
+    case 'last_edited_by':
+      return person() ?? { key: 'unknown', value: null };
+    case 'relation':
+      return page() ?? { key: 'hidden', value: null };
+    case 'formula':
+    case 'rollup':
+      return (UUID.test(key) ? (person() ?? page()) : null) ?? { key, value };
+    default:
+      return { key, value };
+  }
 }
 
 /** Page id → title of every cached row of `dbs` the reader can see (relation sorts, groups and agent values read titles). */
@@ -287,7 +327,7 @@ export async function presentAgentRows(
   }
   const titles = titlesOf(ctx.store, vis, comp);
   const actx: AgentCtx = { locale: 'en', tz: ctx.computer.tz, now: Date.now(), users: ctx.computer.users, titles, origin };
-  return rows.map((r) => agentRow(mask(vis, ctx.store, schema, r), levelOf(vis.rank(r.acl_id)), schema, null, actx));
+  return rows.map((r) => agentRow(db, mask(vis, ctx.store, schema, r), levelOf(vis.rank(r.acl_id)), schema, null, actx));
 }
 
 // --- loading -------------------------------------------------------------------------------------
@@ -388,7 +428,7 @@ function optionOf(options: readonly { id: string; name: string }[], v: string): 
  * id the engine compares (Task 8). An option name or email the database does not know →
  * invalid_filter naming the property: it would match nothing, silently.
  */
-function valueByName(prop: PropertyDef, value: unknown, users: ReadonlyMap<string, { email: string }>): unknown {
+function valueByName(prop: PropertyDef, value: unknown, names: NamedValues): unknown {
   if (typeof value !== 'string') return value;
   switch (prop.type) {
     case 'select':
@@ -401,19 +441,57 @@ function valueByName(prop: PropertyDef, value: unknown, users: ReadonlyMap<strin
     case 'created_by':
     case 'last_edited_by': {
       if (value === 'me' || UUID.test(value)) return value;
-      const f = foldCase(value.trim());
-      for (const [id, u] of users) if (foldCase(u.email) === f) return id;
-      return stop(refuse(400, 'invalid_filter', named(prop.name)));
+      // Only people the reader may list (list-users' set): any other email answers as an unknown one.
+      return names.emails.get(value.trim().toLowerCase()) ?? stop(refuse(400, 'invalid_filter', named(prop.name)));
     }
-    case 'relation':
-      return pageIdOf(value) ?? value;
+    case 'relation': {
+      // A link, an id or a row's address; one the reader cannot see stays as written and matches nothing, as an unknown one.
+      const a = addressOf(value);
+      return pageIdOf(value) ?? (a ? names.addresses.get(a) : undefined) ?? value;
+    }
     default:
       return value;
   }
 }
 
+/** What an agent's filter values name, looked up in the query's read batch: emails and row addresses → ids. */
+type NamedValues = { emails: Map<string, string>; addresses: Map<string, string> };
+
+/** The strings of a filter's condition values (bounded by the filter's own limits). */
+function filterStrings(f: unknown, out: string[] = [], depth = 0): string[] {
+  if (!isObj(f) || depth > MAX_FILTER_DEPTH + 1 || out.length > 200) return out;
+  for (const key of ['and', 'or'] as const) if (Array.isArray(f[key])) for (const x of (f[key] as unknown[]).slice(0, 100)) filterStrings(x, out, depth + 1);
+  if (typeof f.value === 'string' && f.value.length <= 320) out.push(f.value.trim());
+  return out;
+}
+
+/**
+ * The statements that look up an agent's filter values (by_name): emails among the people the
+ * reader may list, row addresses the reader can see. They ride in the query's read batch.
+ */
+function namedValueStatements(d1: D1Database, by: Caller, filter: unknown): { stmts: D1PreparedStatement[]; read: (res: D1Result[]) => NamedValues } {
+  const strings = filterStrings(filter);
+  const emails = [...new Set(strings.filter((v) => v.includes('@')).map((v) => v.toLowerCase()))];
+  const addresses = [...new Set(strings.flatMap((v) => addressOf(v) ?? []))];
+  const stmts: D1PreparedStatement[] = [];
+  if (emails.length) {
+    stmts.push(d1.prepare(`SELECT u.id, u.email FROM users u WHERE u.email IN (SELECT value FROM json_each(?1)) AND ${listableUserSql('u', '?2', by.role)}`).bind(JSON.stringify(emails), by.id));
+  }
+  if (addresses.length) stmts.push(addressesStmt(d1, addresses, by.id));
+  return {
+    stmts,
+    read: (res) => {
+      let at = 0;
+      const out: NamedValues = { emails: new Map(), addresses: new Map() };
+      if (emails.length) for (const u of (res[at++]?.results ?? []) as { id: string; email: string }[]) out.emails.set(u.email.toLowerCase(), u.id);
+      if (addresses.length) for (const r of (res[at++]?.results ?? []) as AddressRow[]) out.addresses.set(r.a, r.id);
+      return out;
+    },
+  };
+}
+
 /** A filter whose conditions name properties by name, with ids instead (P4-R41), and its values by name (Task 8). */
-function filterByName(schema: Schema, f: unknown, users: ReadonlyMap<string, { email: string }>, depth = 0): unknown {
+function filterByName(schema: Schema, f: unknown, users: NamedValues, depth = 0): unknown {
   if (!isObj(f)) return f;
   if (depth > MAX_FILTER_DEPTH + 1) return stop(refuse(400, 'invalid_filter'));
   for (const key of ['and', 'or'] as const) {
@@ -458,7 +536,7 @@ function projectionOf(schema: Schema, raw: unknown, byName: boolean): Set<string
 const QUERY_PARTS = ['filter', 'sorts', 'group_by', 'sub_group_by', 'sub_items'] as const;
 
 /** The query to validate: the view's filter, sorts, groups and sub-item scope, each replaced by the input's when it has that key. */
-function queryOf(db: DbCache, raw: Record<string, unknown>, byName: boolean, users: ReadonlyMap<string, { email: string }>): Record<string, unknown> {
+function queryOf(db: DbCache, raw: Record<string, unknown>, byName: boolean, users: NamedValues): Record<string, unknown> {
   const q: Record<string, unknown> = {};
   if (raw.view_id !== undefined && raw.view_id !== null) {
     const view = db.views.find((v: View) => v.id === raw.view_id);
@@ -520,14 +598,17 @@ export function queryRows(ctx: RowsCtx, by: Caller, dbId: string, input: unknown
     // The ACLs of the rows the DO holds ride in the read batch; a row new to the DO may need one more call.
     const before = store.get(dbId);
     const known = before ? [...aclsOf(store, before.schema, before.rows.values())].filter((a) => a !== before.page.acl_id) : [];
-    const { ensured, comp } = await load(ctx, by, [dbId], vis, { acls: known });
+    // An agent's filter values (emails, row addresses) are looked up in the same batch.
+    const named = paging.byName ? namedValueStatements(ctx.d1, by, input.filter) : { stmts: [], read: () => ({ emails: new Map(), addresses: new Map() }) };
+    const { ensured, comp, pre } = await load(ctx, by, [dbId], vis, { acls: known, pre: named.stmts });
+    const values = named.read(pre);
     const db = store.get(dbId);
     if (!db) return refuse(400, 'not_a_database');
     await catchUp(ctx, ensured, comp, SYSTEM);
     computer.touchAll(comp);
     vis.vouch(db.page.acl_id, rank);
 
-    const check = validateQuery(db.schema, queryOf(db, input, paging.byName, computer.users), computer.formulaTypes(dbId));
+    const check = validateQuery(db.schema, queryOf(db, input, paging.byName, values), computer.formulaTypes(dbId));
     if (!check.ok) return check.params?.property === undefined ? refuse(400, check.code) : refuse(400, check.code, { property: check.params.property });
     const project = projectionOf(db.schema, input.properties, paging.byName);
 
@@ -554,21 +635,33 @@ export function queryRows(ctx: RowsCtx, by: Caller, dbId: string, input: unknown
     const total = result.entries.length;
     const page = result.entries.slice(paging.offset, paging.offset + paging.size);
     const actx: AgentCtx = { locale: common.locale, tz: common.tz, now, users: computer.users, titles, origin: common.origin };
+    // Group keys as an agent reads values (option names, emails, page links), else the engine's.
+    const q = check.query as Query;
+    const keyOf = (g: Query['group_by']) => {
+      const prop = g ? db.schema.properties.find((p) => p.id === g.property) : undefined;
+      return common.format === 'agent' ? (key: string, value?: unknown) => agentGroupKey(prop, key, value, actx) : (key: string) => ({ key, value: undefined as unknown });
+    };
+    const groupKey = keyOf(q.group_by);
+    const subKey = keyOf(q.sub_group_by);
+    const groupsOut = (list: Group[] | undefined, k: typeof groupKey) =>
+      list && (common.format === 'agent' ? list.map((g) => ({ ...k(g.key, g.value), count: g.count })) : list);
     const out = page.map((e: QueryEntry) => {
       const s = shown.get(e.row.id)!;
       const level = levelOf(vis.rank(s.row.acl_id));
-      const row: Record<string, unknown> = common.format === 'agent' ? agentRow(s, level, db.schema, project, actx) : idsRow(db, s, level, db.schema, project);
-      if (e.group !== undefined) row.group = e.group;
-      if (e.sub_group !== undefined) row.sub_group = e.sub_group;
+      const row: Record<string, unknown> = common.format === 'agent' ? agentRow(db, s, level, db.schema, project, actx) : idsRow(db, s, level, db.schema, project);
+      if (e.group !== undefined) row.group = groupKey(e.group).key;
+      if (e.sub_group !== undefined) row.sub_group = subKey(e.sub_group).key;
       if (e.context) row.context = true;
       return row;
     });
     const next = paging.offset + paging.size < total ? encodeCursor(dbId, paging.offset + paging.size, db.version) : null;
+    const groups = groupsOut(result.groups, groupKey);
+    const subGroups = groupsOut(result.sub_groups, subKey);
     return ok(
       JSON.stringify({
         version: db.version, total, rows: out,
-        ...(result.groups ? { groups: result.groups } : {}),
-        ...(result.sub_groups ? { sub_groups: result.sub_groups } : {}),
+        ...(groups ? { groups } : {}),
+        ...(subGroups ? { sub_groups: subGroups } : {}),
         next_cursor: next,
       }),
     );
@@ -663,7 +756,7 @@ export function readRows(
       .map((p) => {
         const s = mask(vis, store, db.schema, p.row, p.override);
         const level = levelOf(vis.rank(p.row.acl_id));
-        return common.format === 'agent' ? agentRow(s, level, db.schema, null, actx) : idsRow(db, s, level, db.schema, null);
+        return common.format === 'agent' ? agentRow(db, s, level, db.schema, null, actx) : idsRow(db, s, level, db.schema, null);
       });
     // A row shared on its own: its properties need the schema, but the database's name stays with the database.
     const database = { id: db.id, title: vis.rank(db.page.acl_id) > 0 ? db.page.title : null, schema: schemaFor(store, vis, db.schema) };

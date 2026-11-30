@@ -25,6 +25,7 @@ import type { Env } from '../env';
 import { createDatabase } from '../databases/routes';
 import { unwrap, type DbResult } from '../databases/result';
 import { LINKED_TYPES, MAX_SCHEMA_OPS, type View } from '../databases/schema-ops';
+import { addressesStmt, addressOf, type AddressRow } from '../databases/address';
 import { callerOf, workspace } from '../databases/stub';
 import { createPages, MAX_CREATE, movePage, patchPage, requireLive, restorePage, trashPage, type PageMetaOut } from '../pages/write';
 import { sendPageMeta } from '../rooms/page-room';
@@ -51,7 +52,15 @@ import { usersJson } from '../users/routes';
 // create-database, update-database) and to turn update-database's names into schema operations.
 
 /** `env` reaches the page rooms (content writes); `waitUntil` runs work after the response (subpage blocks). */
-export type ToolCtx = { db: D1Database; me: AuthUser; origin: string; env: Env; waitUntil: (p: Promise<unknown>) => void };
+export type ToolCtx = {
+  db: D1Database;
+  me: AuthUser;
+  origin: string;
+  env: Env;
+  waitUntil: (p: Promise<unknown>) => void;
+  /** Subrequests a multi-step tool may plan for (default SUBREQUEST_BUDGET; tests lower it). */
+  budget?: number;
+};
 export type ToolResult = { content: { type: 'text'; text: string }[]; isError?: boolean };
 
 type Annotations = { readOnlyHint?: boolean; destructiveHint?: boolean; idempotentHint?: boolean; openWorldHint?: boolean };
@@ -67,7 +76,9 @@ type ToolDef<S extends z.ZodObject> = {
 /**
  * Pages per move-pages call. Each move is two D1 round trips (about 1 ms of
  * Worker CPU each) on top of the identity check: 3 moves measured 7 round
- * trips, ~7.5 ms, inside the free plan's 10 ms; 5 would be ~11.5 ms.
+ * trips, ~7.5 ms, inside the free plan's 10 ms; 5 would be ~11.5 ms. Row
+ * addresses (GOREV-12) among the arguments add one round trip for all of
+ * them: 8, ~8.3 ms (worker/bench/mcp-cpu.mjs).
  */
 const MAX_MOVE = 3;
 const MAX_SEARCH = 20;
@@ -77,30 +88,40 @@ const MAX_TOP_PAGES = 100;
 const pageUrl = (origin: string, id: string) => `${origin}/p/${id}`;
 
 const ID_IN = /[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}/;
-/** A row's `PREFIX-n` address (GET /api/resolve's form). */
-const ADDRESS = /^([A-Za-z][A-Za-z0-9]{0,9})-(\d{1,15})$/;
+/** A page id written directly: dashed (anywhere in the text, as in an ErNation link) or Notion's 32 hex digits. */
+function directId(v: string): string | null {
+  const m = ID_IN.exec(v.trim());
+  const id = m ? m[0].toLowerCase() : pageIdOf(v);
+  return id && UUID.test(id) ? id : null;
+}
+
+/** Page ids from a call's arguments: `get(v)` gives the id of `v`, or fails as page_not_found. */
+type Ids = (v: string) => string;
 
 /**
- * A page id from an id (dashed, or Notion's 32 hex digits), an ErNation or Notion link, or a
- * row's `PREFIX-n` address (one D1 call, as GET /api/resolve: a row the caller cannot see is not
- * found); anything else is not found.
+ * Resolves page arguments: ids and links directly, row addresses (`GOREV-12`) all in one D1 call
+ * (address.ts, as GET /api/resolve: a row the caller cannot see is not found). Anything else is
+ * not found when it is used.
  */
+async function resolveIds(ctx: { db: D1Database; me: AuthUser }, raws: (string | null | undefined)[]): Promise<Ids> {
+  const addresses = raws.flatMap((v) => (typeof v === 'string' && !directId(v) ? (addressOf(v) ?? []) : []));
+  const found = new Map<string, string>();
+  if (addresses.length > 0) for (const r of (await addressesStmt(ctx.db, addresses, ctx.me.id).all<AddressRow>()).results) found.set(r.a, r.id);
+  return (v) => {
+    const id = directId(v);
+    if (id) return id;
+    const a = addressOf(v);
+    return (a && found.get(a)) || fail(404, 'page_not_found');
+  };
+}
+
+/** One page argument (see resolveIds). */
 async function pageId(ctx: { db: D1Database; me: AuthUser }, v: string): Promise<string> {
-  const m = ID_IN.exec(v.trim());
-  const id = m ? m[0].toLowerCase() : (pageIdOf(v) ?? '');
-  if (UUID.test(id)) return id;
-  const a = ADDRESS.exec(v.trim());
-  if (!a) fail(404, 'page_not_found');
-  const row = await ctx.db.prepare(
-    `SELECT p.id, ${rankOnPageSql('p', '?3')} AS r FROM databases d JOIN pages p ON p.parent_id = d.page_id AND p.unique_num = ?2 AND p.kind = 'row'
-     WHERE d.uid_prefix = ?1`,
-  ).bind(a[1]!.toUpperCase(), Number(a[2]), ctx.me.id).first<{ id: string; r: number }>();
-  if (!row || row.r <= 0) fail(404, 'page_not_found');
-  return row.id;
+  return (await resolveIds(ctx, [v]))(v);
 }
 
 /** The level and shape of one page row of D1's json_object (pageJson / treePageJson). */
-type PageJson = { id: string; title: string; icon: string | null; kind: string; level: string; locked?: boolean; parent_id?: string | null };
+type PageJson = { id: string; title: string; icon: string | null; kind: string; level: string; locked?: boolean; parent_id?: string | null; unique_id?: string | null };
 const pageOut = (origin: string, p: PageJson) => ({
   id: p.id,
   title: p.title,
@@ -143,16 +164,16 @@ const PRINCIPAL = z
   );
 
 /** A parent reference for the write functions, from the tool's {type, id}; a database parent is a page parent (createPages makes rows there). */
-async function parentRef(ctx: ToolCtx, p: { type: string; id?: string }) {
+function parentRef(ctx: ToolCtx, p: { type: string; id?: string }, ids: Ids) {
   if (p.type === 'private') return { kind: 'private', id: ctx.me.id };
   if (!p.id) fail(400, 'invalid_parent');
   if (p.type === 'teamspace') {
     if (!UUID.test(p.id.trim().toLowerCase())) fail(404, 'teamspace_not_found');
     return { kind: 'teamspace', id: p.id.trim().toLowerCase() };
   }
-  return { kind: 'page', id: await pageId(ctx, p.id) };
+  return { kind: 'page', id: ids(p.id) };
 }
-const afterRef = (ctx: ToolCtx, v: string | null | undefined) => (v === undefined || v === null ? v : pageId(ctx, v));
+const afterRef = (v: string | null | undefined, ids: Ids) => (v === undefined || v === null ? v : ids(v));
 
 /** A share principal from the friendly forms share-page accepts (an email is resolved by putShare). */
 function principalOf(raw: string): string {
@@ -283,26 +304,28 @@ function unexpectedRefusal(e: unknown): HTTPException {
 // --- databases -------------------------------------------------------------------------------
 
 /**
- * A database's schema, its views as `{id, name, type}` (built by D1), and the property names
- * (`{id: name}`, built by D1) of the other databases it reads that the caller can see: those its
- * rollups read (`targets: 'rollups'`, fetch) or every relation target (`'all'`, update-database
- * maps a new rollup's property name). ?1 the database, ?2 the caller. One statement.
+ * A database's schema, its views as `{id, name, type}` (built by D1), and one row per relation
+ * target database the caller can see (a hidden one is never named, M1), with its property names
+ * (`{id: name}`, built by D1) when they are needed: for the targets its rollups read
+ * (`names: 'rollups'`, fetch) or for every target (`'all'`, update-database maps a new rollup's
+ * property name). ?1 the database, ?2 the caller. One statement, linear in the properties.
  */
-const describeSql = (targets: 'rollups' | 'all') =>
+const describeSql = (names: 'rollups' | 'all') =>
   `WITH props AS MATERIALIZED (SELECT x.value AS v FROM databases y, json_each(y.schema, '$.properties') x WHERE y.page_id = ?1),
-        targets AS MATERIALIZED (SELECT DISTINCT v ->> '$.config.target' AS target FROM props WHERE v ->> '$.type' = 'relation'${
-          targets === 'rollups' ? ` AND v ->> '$.id' IN (SELECT v ->> '$.config.relation' FROM props WHERE v ->> '$.type' = 'rollup')` : ''
-        })
+        targets AS MATERIALIZED (SELECT v ->> '$.config.target' AS target, MAX(${
+          names === 'all' ? '1' : `v ->> '$.id' IN (SELECT v ->> '$.config.relation' FROM props WHERE v ->> '$.type' = 'rollup')`
+        }) AS named FROM props WHERE v ->> '$.type' = 'relation' GROUP BY 1)
    SELECT d.page_id AS id, d.schema AS schema,
           (SELECT json_group_array(json_object('id', v.value ->> '$.id', 'name', v.value ->> '$.name', 'type', v.value ->> '$.type')) FROM json_each(d.views) v) AS extra
    FROM databases d WHERE d.page_id = ?1
    UNION ALL
-   SELECT d.page_id, NULL, (SELECT json_group_object(t.value ->> '$.id', t.value ->> '$.name') FROM json_each(d.schema, '$.properties') t)
+   SELECT d.page_id, NULL,
+          CASE WHEN tg.named THEN (SELECT json_group_object(t.value ->> '$.id', t.value ->> '$.name') FROM json_each(d.schema, '$.properties') t) ELSE '{}' END
    FROM targets tg CROSS JOIN databases d CROSS JOIN pages p
    WHERE d.page_id = tg.target AND p.id = d.page_id AND tg.target <> ?1 AND p.trashed_at IS NULL AND ${rankOnPageSql('p', '?2')} > 0`;
 
 type ViewOut = Pick<View, 'id' | 'name' | 'type'>;
-/** A database as describeSql read it: its schema, views, and other databases' property names by id. */
+/** A database as describeSql read it: its schema, views, and the related databases the caller can see with their property names by id ({} when not read). */
 type Described = { id: string; schema: Schema; views: ViewOut[]; names: Map<string, Record<string, string>> };
 
 function describedOf(id: string, res: D1Result | undefined): Described | null {
@@ -349,7 +372,8 @@ function agentProperties(d: Described): Record<string, unknown>[] {
         out.expression = p.config.expression;
         break;
       case 'relation':
-        out.relation = { database: p.config.target, two_way: p.config.partner !== null, limit: p.config.limit };
+        // A related database the caller cannot see is not named (as REST masks it for row-only readers).
+        out.relation = { database: p.config.target === d.id || d.names.has(p.config.target) ? p.config.target : null, two_way: p.config.partner !== null, limit: p.config.limit };
         break;
       case 'rollup': {
         const rel = d.schema.properties.find((x) => x.id === p.config.relation);
@@ -369,7 +393,10 @@ function agentProperties(d: Described): Record<string, unknown>[] {
 }
 
 /** A row's values as the Workspace DO answers an agent (query.ts `agentRow`). */
-type AgentRow = { id: string; url: string; title: string; level: string; properties: Record<string, unknown>; hidden_pages?: Record<string, number>; properties_edited_at: string | null };
+type AgentRow = {
+  id: string; url: string; title: string; icon: string | null; level: string; unique_id: string | null;
+  properties: Record<string, unknown>; hidden_pages?: Record<string, number>; properties_edited_at: string | null;
+};
 
 const fetchTool: ToolDef<z.ZodObject<{ id: typeof PAGE_ID; content_offset: z.ZodOptional<z.ZodNumber> }>> = {
   name: 'fetch',
@@ -451,6 +478,7 @@ const fetchTool: ToolDef<z.ZodObject<{ id: typeof PAGE_ID; content_offset: z.Zod
       ...out,
       // A database the caller cannot see is not named (as a hidden breadcrumb parent).
       database: r.database.title === null ? null : { id: r.database.id, title: r.database.title },
+      unique_id: r.row.unique_id,
       properties: r.row.properties,
       ...(r.row.hidden_pages ? { hidden_pages: r.row.hidden_pages } : {}),
       properties_edited_at: r.row.properties_edited_at,
@@ -494,13 +522,14 @@ const createTool: ToolDef<z.ZodObject<{
     // All bodies of a call together stay within one write's limit (Worker CPU: the request is
     // parsed and relayed whole), checked before any page exists, so a refusal creates nothing.
     if (pages.reduce((n, p) => n + (p.content?.length ?? 0), 0) > MAX_MARKDOWN_CHARS) fail(413, 'content_too_large', { params: { max: MAX_MARKDOWN_CHARS } });
-    const ref = await parentRef(ctx, parent);
+    const ids = await resolveIds(ctx, [parent.type === 'teamspace' ? undefined : parent.id, after]);
+    const ref = parentRef(ctx, parent, ids);
     // Rows: a database parent, or values given (createPages refuses them under anything but a database).
     const asRows = parent.type === 'database' || pages.some((p) => p.properties !== undefined);
     const items = pages.map((p) => ({ title: p.title, icon: p.icon ?? undefined, ...(p.properties ? { properties: p.properties } : {}) }));
-    const made = await createPages(ctx.db, ctx.me, ref, items, await afterRef(ctx, after), { env: ctx.env, ...(asRows ? { rows: { origin: ctx.origin } } : {}) });
+    const made = await createPages(ctx.db, ctx.me, ref, items, afterRef(after, ids), { env: ctx.env, ...(asRows ? { rows: { origin: ctx.origin } } : {}) });
     const rows = made.map((j) => JSON.parse(j) as PageJson);
-    const out = { pages: rows.map((p) => pageOut(ctx.origin, p)) };
+    const out = { pages: rows.map((p) => ({ ...pageOut(ctx.origin, p), ...(p.unique_id !== undefined ? { unique_id: p.unique_id } : {}) })) };
     if (ref.kind === 'page') {
       const subpages = rows.filter((p) => p.kind === 'page').map((p) => ({ id: p.id, title: p.title }));
       ctx.waitUntil(appendSubpages(ctx.env, ref.id, subpages, ctx.me.id));
@@ -599,7 +628,8 @@ const updateTool: ToolDef<z.ZodObject<{
       page ??= pageOut(ctx.origin, { id: r.page.id, title: r.page.title, icon: r.page.icon, kind: r.page.kind, level: r.level as PageJson['level'], locked: r.page.locked === 1 });
     }
     if (fields && locked === true) page = await step(patch);
-    page ??= row && { id: row.id, title: row.title, kind: 'row', level: row.level, url: row.url };
+    // A properties-only write: the row as pageOut shows pages (a row takes writes only while unlocked).
+    page ??= row && { ...pageOut(ctx.origin, { id: row.id, title: row.title, icon: row.icon, kind: 'row', level: row.level, locked: false }), unique_id: row.unique_id };
     return {
       page,
       ...(edited !== undefined ? { edited_at: edited } : {}),
@@ -732,23 +762,29 @@ function optionsConfig(type: string, list: OptionIn[], keep: { id: string; name:
 /** A database being changed by name: its schema and, by database id, other databases' property names (read when a rollup needs them). */
 type SchemaState = { id: string; schema: Schema; names: Map<string, Record<string, string>> };
 
-/** The property names of database `dbId` the caller can see (one D1 call); not visible → page_not_found. */
-async function namesOf(ctx: ToolCtx, st: SchemaState, dbId: string): Promise<Record<string, string>> {
-  if (dbId === st.id) return Object.fromEntries(st.schema.properties.map((p) => [p.id, p.name]));
-  const known = st.names.get(dbId);
-  if (known) return known;
+/**
+ * Loads, in one D1 call, the property names (`{id: name}`) of the databases `dbIds` the caller can
+ * see that `st` does not hold yet; one the caller cannot see stays missing (namesOf: not found).
+ */
+async function loadNames(ctx: ToolCtx, st: SchemaState, dbIds: string[]): Promise<void> {
+  const want = [...new Set(dbIds)].filter((id) => id !== st.id && !st.names.has(id));
+  if (want.length === 0) return;
   const r = await ctx.db.prepare(
-    `SELECT (SELECT json_group_object(t.value ->> '$.id', t.value ->> '$.name') FROM json_each(d.schema, '$.properties') t) AS names
-     FROM databases d JOIN pages p ON p.id = d.page_id WHERE d.page_id = ?1 AND p.trashed_at IS NULL AND ${rankOnPageSql('p', '?2')} > 0`,
-  ).bind(dbId, ctx.me.id).first<{ names: string }>();
-  if (!r) fail(404, 'page_not_found');
-  const names = JSON.parse(r.names) as Record<string, string>;
-  st.names.set(dbId, names);
-  return names;
+    `SELECT d.page_id AS id, (SELECT json_group_object(t.value ->> '$.id', t.value ->> '$.name') FROM json_each(d.schema, '$.properties') t) AS names
+     FROM json_each(?1) j CROSS JOIN databases d CROSS JOIN pages p
+     WHERE d.page_id = j.value AND p.id = d.page_id AND p.trashed_at IS NULL AND ${rankOnPageSql('p', '?2')} > 0`,
+  ).bind(JSON.stringify(want), ctx.me.id).all<{ id: string; names: string }>();
+  for (const row of r.results) st.names.set(row.id, JSON.parse(row.names) as Record<string, string>);
+}
+
+/** The property names of database `dbId` (loaded beforehand by loadNames); one the caller cannot see → page_not_found. */
+function namesOf(st: SchemaState, dbId: string): Record<string, string> {
+  if (dbId === st.id) return Object.fromEntries(st.schema.properties.map((p) => [p.id, p.name]));
+  return st.names.get(dbId) ?? fail(404, 'page_not_found');
 }
 
 /** A property input (create-database, add, change_type) as the schema API takes it: our type, its config by ids. */
-async function propertyInput(ctx: ToolCtx, st: SchemaState, p: Omit<PropertyIn, 'name'>): Promise<{ type: string; config: Record<string, unknown>; two_way?: boolean }> {
+function propertyInput(st: SchemaState, p: Omit<PropertyIn, 'name'>, ids: Ids): { type: string; config: Record<string, unknown>; two_way?: boolean } {
   const type = ourType(p.type);
   const config: Record<string, unknown> = {};
   if (p.options) Object.assign(config, optionsConfig(type, p.options));
@@ -757,13 +793,13 @@ async function propertyInput(ctx: ToolCtx, st: SchemaState, p: Omit<PropertyIn, 
   if (p.expression !== undefined) config.expression = p.expression;
   if (p.prefix !== undefined) config.prefix = p.prefix;
   if (p.relation) {
-    config.target = await pageId(ctx, p.relation.database);
+    config.target = ids(p.relation.database);
     if (p.relation.limit !== undefined) config.limit = p.relation.limit;
   }
   if (p.rollup) {
     const rel = propByName(st.schema, p.rollup.relation);
     if (rel.type !== 'relation') fail(400, 'invalid_schema');
-    const names = await namesOf(ctx, st, rel.config.target);
+    const names = namesOf(st, rel.config.target);
     const want = p.rollup.property;
     const ids = Object.keys(names);
     const target = ids.find((id) => names[id] === want) ?? (ids.filter((id) => foldCase(names[id]!) === foldCase(want)).length === 1 ? ids.find((id) => foldCase(names[id]!) === foldCase(want)) : undefined);
@@ -784,15 +820,15 @@ function namesUsed(c: Change): string[] {
 }
 
 /** One change by name → a schema operation (schema-ops.ts) by id. */
-async function opOf(ctx: ToolCtx, st: SchemaState, c: Change): Promise<Record<string, unknown>> {
+function opOf(st: SchemaState, c: Change, ids: Ids): Record<string, unknown> {
   if ('add' in c) {
-    const { type, config, two_way } = await propertyInput(ctx, st, c.add);
+    const { type, config, two_way } = propertyInput(st, c.add, ids);
     return { op: 'add', property: { name: c.add.name, type, config, ...(two_way !== undefined ? { two_way } : {}) } };
   }
   if ('rename' in c) return { op: 'update', id: propByName(st.schema, c.rename.property).id, name: c.rename.name };
   if ('change_type' in c) {
     const { property, ...rest } = c.change_type;
-    const { type, config } = await propertyInput(ctx, st, rest);
+    const { type, config } = propertyInput(st, rest, ids);
     return { op: 'change_type', id: propByName(st.schema, property).id, type, config };
   }
   if ('delete' in c) return { op: 'delete', id: propByName(st.schema, c.delete).id };
@@ -800,35 +836,88 @@ async function opOf(ctx: ToolCtx, st: SchemaState, c: Change): Promise<Record<st
     const prop = propByName(st.schema, c.add_options.property);
     if (prop.type !== 'select' && prop.type !== 'multi_select' && prop.type !== 'status') fail(400, 'invalid_schema');
     const keep = prop.config.options.map((o) => ({ id: o.id, name: o.name, color: o.color }));
-    return { op: 'update', id: prop.id, config: optionsConfig(prop.type, c.add_options.options, keep, prop.type === 'status' ? prop.config.groups : undefined) };
+    // A name the property already has is kept as it is (adding it again changes nothing).
+    const have = new Set(keep.map((o) => o.name));
+    const added = c.add_options.options.filter((o) => !have.has((typeof o === 'string' ? o : o.name).trim()));
+    return { op: 'update', id: prop.id, config: optionsConfig(prop.type, added, keep, prop.type === 'status' ? prop.config.groups : undefined) };
   }
   return { op: 'sub_items', on: c.sub_items };
 }
 
 /**
- * Applies changes by name through the Workspace DO's schema operations, in order: up to 20 per
- * call, all or none per call. A change naming a property an earlier change of the same call adds
- * or renames waits for those to be written (one more call). Answers how many changes were written
- * before a refusal (in `applied`).
+ * The schema-operation calls `changes` take, in order: up to 20 per call, all or none per call.
+ * A change naming a property an earlier change of the same call adds or renames starts a new call
+ * (that property must exist first). Pure: the subrequest budget is checked on it before anything
+ * is written.
  */
-async function applyChanges(ctx: ToolCtx, st: SchemaState, changes: Change[], applied: { n: number }): Promise<void> {
-  let ops: Record<string, unknown>[] = [];
+function batchesOf(changes: Change[]): Change[][] {
+  const out: Change[][] = [];
+  let cur: Change[] = [];
   const pending = new Set<string>();
-  const flush = async () => {
-    if (ops.length === 0) return;
-    const r = unwrap((await workspace(ctx.env).updateSchema(callerOf(ctx.me), st.id, ops)) as DbResult<{ schema: Schema }>);
-    st.schema = r.schema;
-    applied.n += ops.length;
-    ops = [];
-    pending.clear();
-  };
   for (const c of changes) {
-    if (ops.length >= MAX_SCHEMA_OPS || namesUsed(c).some((n) => pending.has(foldCase(n)))) await flush();
-    ops.push(await opOf(ctx, st, c));
+    if (cur.length >= MAX_SCHEMA_OPS || namesUsed(c).some((n) => pending.has(foldCase(n)))) {
+      out.push(cur);
+      cur = [];
+      pending.clear();
+    }
+    cur.push(c);
     if ('add' in c) pending.add(foldCase(c.add.name));
     if ('rename' in c) pending.add(foldCase(c.rename.name));
   }
-  await flush();
+  if (cur.length > 0) out.push(cur);
+  return out;
+}
+
+/** The databases whose property names the changes' rollups need (a relation added in `changes` or already in `schema`). */
+function rollupTargets(schema: Schema, changes: Change[], ids: Ids): string[] {
+  const out: string[] = [];
+  for (const c of changes) {
+    const roll = 'add' in c ? c.add.rollup : 'change_type' in c ? c.change_type.rollup : undefined;
+    if (!roll) continue;
+    const added = changes.find((x): x is { add: PropertyIn } => 'add' in x && x.add.relation !== undefined && foldCase(x.add.name) === foldCase(roll.relation));
+    if (added?.add.relation) {
+      try {
+        out.push(ids(added.add.relation.database));
+      } catch {
+        // not found: the change itself says so when it is applied
+      }
+      continue;
+    }
+    const rel = schema.properties.find((p) => foldCase(p.name) === foldCase(roll.relation));
+    if (rel?.type === 'relation') out.push(rel.config.target);
+  }
+  return out;
+}
+
+/**
+ * The free plan allows 50 subrequests (D1 and Durable Object calls) per request (spec §12). Tools
+ * that take several steps plan theirs and refuse up front beyond this, keeping 10 for the
+ * connection's own checks and a margin.
+ */
+export const SUBREQUEST_BUDGET = 40;
+
+/** Refuses a call whose planned subrequests exceed the budget, before anything is written. */
+function checkBudget(ctx: ToolCtx, steps: number): void {
+  const max = ctx.budget ?? SUBREQUEST_BUDGET;
+  if (steps > max) fail(400, 'too_many_steps', { params: { steps, max } });
+}
+
+/**
+ * Applies the planned batches through the Workspace DO's schema operations (one DO call each).
+ * `applied.n` counts the changes written before a refusal.
+ */
+async function applyChanges(ctx: ToolCtx, st: SchemaState, batches: Change[][], ids: Ids, applied: { n: number }): Promise<void> {
+  for (const batch of batches) {
+    const ops = batch.map((c) => opOf(st, c, ids));
+    const r = unwrap((await workspace(ctx.env).updateSchema(callerOf(ctx.me), st.id, ops)) as DbResult<{ schema: Schema }>);
+    st.schema = r.schema;
+    applied.n += batch.length;
+  }
+}
+
+/** A refusal after part of the work was written, naming it (any failure, not only ours). */
+function partial(e: unknown, done: Record<string, unknown>): PartialError {
+  return new PartialError(e instanceof HTTPException ? e : unexpectedRefusal(e), done);
 }
 
 /** A database as create-database and update-database answer it (one D1 call). */
@@ -837,27 +926,43 @@ async function described(ctx: ToolCtx, id: string, page: Record<string, unknown>
   return { page, properties: d ? agentProperties(d) : [], views: d?.views ?? [] };
 }
 
+const LINKED_ORDER: Record<string, number> = { relation: 0, rollup: 1, formula: 2 };
+
 const createDatabaseTool: ToolDef<z.ZodObject<{
   parent: typeof PARENT; title: z.ZodOptional<z.ZodString>; icon: z.ZodOptional<z.ZodNullable<z.ZodString>>; properties: z.ZodOptional<z.ZodArray<typeof PROPERTY_IN>>;
 }>> = {
   name: 'create-database',
   title: 'Create a database',
   description:
-    'Create a database (a table of pages with properties) at the top of a teamspace, in your private section or under a page you can edit, with up to 50 properties: title (names the title column, "Ad" by default), rich_text, number, select, multi_select, status, date, people, files, checkbox, url, email, phone_number, relation, rollup, formula, unique_id, created_time, created_by, last_edited_time, last_edited_by, place. Answers the database as fetch does. Then add rows with create-pages (parent type "database"). / Türkçe: Bir teamspace’e, özel bölümünüze ya da bir sayfanın altına en çok 50 alanlı bir veritabanı ekler.',
+    'Create a database (a table of pages with properties) at the top of a teamspace, in your private section or under a page you can edit, with up to 50 properties: title (names the title column, "Ad" by default), rich_text, number, select, multi_select, status, date, people, files, checkbox, url, email, phone_number, relation, rollup, formula, unique_id, created_time, created_by, last_edited_time, last_edited_by, place. The other properties come first in the order given, then the relations, the rollups and the formulas, each in the order given. Answers the database as fetch does. Then add rows with create-pages (parent type "database"). / Türkçe: Bir teamspace’e, özel bölümünüze ya da bir sayfanın altına en çok 50 alanlı bir veritabanı ekler; ilişki, toplama ve formül alanları sona eklenir.',
   inputSchema: z.object({
     parent: PARENT,
     title: z.string().max(2000).optional().describe('The database’s title. / Başlık.'),
     icon: z.string().max(100).nullable().optional().describe('An emoji icon. / Emoji simge.'),
-    properties: z.array(PROPERTY_IN).max(50).optional().describe('Its properties, in order. / Alanları, sırasıyla.'),
+    properties: z
+      .array(PROPERTY_IN)
+      .max(50)
+      .optional()
+      .describe('Its properties: the others in order, then relations, rollups and formulas. / Alanları; ilişki, toplama ve formül sonda.'),
   }),
   annotations: { readOnlyHint: false, destructiveHint: false },
   async run(ctx, { parent, title, icon, properties = [] }) {
-    const ref = await parentRef(ctx, parent);
+    const ids = await resolveIds(ctx, [parent.type === 'teamspace' ? undefined : parent.id, ...properties.map((p) => p.relation?.database)]);
+    const ref = parentRef(ctx, parent, ids);
     const titleProp = properties.find((p) => p.type === 'title');
     const plain = properties.filter((p) => p.type !== 'title' && !LINKED_TYPES.has(ourType(p.type) as PropertyDef['type']));
-    const linked = properties.filter((p) => LINKED_TYPES.has(ourType(p.type) as PropertyDef['type']));
+    // Relations first, so rollups can name them; then rollups, then formulas (which may read both).
+    const linked = properties.filter((p) => LINKED_TYPES.has(ourType(p.type) as PropertyDef['type'])).sort((a, b) => LINKED_ORDER[a.type]! - LINKED_ORDER[b.type]!);
+    const changes: Change[] = linked.map((p) => ({ add: p }));
+    const batches = batchesOf(changes);
     const st: SchemaState = { id: '', schema: { properties: [], sub_items: null }, names: new Map() };
-    const input = await Promise.all(plain.map(async (p) => ({ name: p.name, ...(await propertyInput(ctx, st, p)) })));
+    const targets = rollupTargets(st.schema, changes, ids);
+    // A related database given by an address that does not resolve is refused before anything exists.
+    for (const p of linked) if (p.relation) ids(p.relation.database);
+    // Subrequests: createPages (2 D1), the subpage block (1 DO), the rollup targets' names (1 D1),
+    // one DO call per batch, the answer (1 D1).
+    checkBudget(ctx, 2 + (ref.kind === 'page' ? 1 : 0) + (targets.length ? 1 : 0) + batches.length + 1);
+    const input = plain.map((p) => ({ name: p.name, ...propertyInput(st, p, ids) }));
     const made = await createDatabase(ctx.db, ctx.me, {
       parent: ref, title: title ?? '', ...(icon !== undefined ? { icon } : {}), ...(titleProp ? { title_name: titleProp.name } : {}), properties: input,
     });
@@ -865,18 +970,19 @@ const createDatabaseTool: ToolDef<z.ZodObject<{
     const out = JSON.parse(made.text) as { page: PageJson; database: { schema: Schema } };
     const page = pageOut(ctx.origin, out.page);
     if (ref.kind === 'page') ctx.waitUntil(appendSubpages(ctx.env, ref.id, [{ id: made.page.id, title: made.page.title }], ctx.me.id));
-    // Relations, rollups and formulas go through the schema operations (relations first, so rollups can name them).
-    if (linked.length > 0) {
-      st.id = out.page.id;
-      st.schema = out.database.schema;
-      try {
-        await applyChanges(ctx, st, linked.map((p) => ({ add: p })), { n: 0 });
-      } catch (e) {
-        if (e instanceof HTTPException) throw new PartialError(e, { page, properties: 'not all added' });
-        throw e;
+    const applied = { n: 0 };
+    try {
+      if (batches.length > 0) {
+        st.id = out.page.id;
+        st.schema = out.database.schema;
+        await loadNames(ctx, st, targets);
+        await applyChanges(ctx, st, batches, ids, applied);
       }
+      return await described(ctx, out.page.id, page);
+    } catch (e) {
+      // The database exists: say what it holds (its other properties and the first `n` of these).
+      throw partial(e, { page, changes_applied: applied.n, changes_planned: changes.length });
     }
-    return described(ctx, out.page.id, page);
   },
 };
 
@@ -892,21 +998,30 @@ const updateDatabaseTool: ToolDef<z.ZodObject<{ id: typeof PAGE_ID; title: z.Zod
   }),
   annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false },
   async run(ctx, { id: raw, title, changes }) {
-    const id = await pageId(ctx, raw);
+    const relationDbs = changes.flatMap((c) => ('add' in c ? [c.add.relation?.database] : 'change_type' in c ? [c.change_type.relation?.database] : []));
+    const ids = await resolveIds(ctx, [raw, ...relationDbs]);
+    const id = ids(raw);
     const { access, extra } = await pageAccess(ctx.db, ctx.me, id, [ctx.db.prepare(describeSql('all')).bind(id, ctx.me.id)]);
     const { page: p, level } = requireLive(access, 'edit');
     const d = describedOf(id, extra[0]);
     if (p.kind !== 'database' || !d) fail(400, 'not_a_database');
+    const st: SchemaState = { id, schema: d.schema, names: d.names };
+    const batches = batchesOf(changes);
+    const targets = rollupTargets(st.schema, changes, ids).filter((t) => t !== id && !st.names.has(t));
+    // Subrequests: the title (1 D1 + the page room's notice, 1 DO), new rollup targets' names (1
+    // D1), one DO call per batch, the answer (1 D1).
+    checkBudget(ctx, (title !== undefined ? 2 : 0) + (targets.length ? 1 : 0) + batches.length + 1);
     let page: Record<string, unknown> = pageOut(ctx.origin, { id, title: p.title, icon: p.icon, kind: p.kind, level, locked: p.locked === 1 });
     if (title !== undefined) page = pageOut(ctx.origin, (JSON.parse(await patchPage(ctx.db, ctx.me, id, { title }, notifyRoom(ctx, id), rowTouched(ctx))) as { page: PageJson }).page);
     const applied = { n: 0 };
     try {
-      await applyChanges(ctx, { id, schema: d.schema, names: d.names }, changes, applied);
+      await loadNames(ctx, st, targets);
+      await applyChanges(ctx, st, batches, ids, applied);
+      return await described(ctx, id, page);
     } catch (e) {
-      if (e instanceof HTTPException && (applied.n > 0 || title !== undefined)) throw new PartialError(e, { page, changes_applied: applied.n });
+      if (applied.n > 0 || title !== undefined) throw partial(e, { page, changes_applied: applied.n });
       throw e;
     }
-    return described(ctx, id, page);
   },
 };
 
@@ -921,12 +1036,14 @@ const moveTool: ToolDef<z.ZodObject<{ ids: z.ZodArray<typeof PAGE_ID>; parent: t
     after: AFTER,
   }),
   annotations: { readOnlyHint: false, destructiveHint: false },
-  async run(ctx, { ids, parent, after }) {
-    const to = await parentRef(ctx, parent);
-    let prev = await afterRef(ctx, after);
+  async run(ctx, { ids: ids_, parent, after }) {
+    // Every row address of the call in one D1 call: 3 moves are 8 round trips with one (MAX_MOVE).
+    const ids = await resolveIds(ctx, [...ids_, parent.type === 'teamspace' ? undefined : parent.id, after]);
+    const to = parentRef(ctx, parent, ids);
+    let prev = afterRef(after, ids);
     const moved: ReturnType<typeof pageOut>[] = [];
-    for (const raw of ids) {
-      const id = await pageId(ctx, raw);
+    for (const raw of ids_) {
+      const id = ids(raw);
       try {
         const { page } = JSON.parse(
           await movePage(ctx.db, ctx.me, id, { parent: to, ...(prev !== undefined ? { after: prev } : {}) }, (m) => ctx.waitUntil(relinkSubpage(ctx.env, m, ctx.me.id))),

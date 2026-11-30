@@ -184,8 +184,12 @@ for (const [id, title, sch, prefix] of [[projeler, 'Projeler', { properties: [{ 
     VALUES (?1, ?2, 'teamspace', 'database', 'teamspace', ?2, 't:' || ?2, ?3, ?3, '', ?4, 'x', 1, 'x', 1)`).run(id, ts, title, `c${title}`);
   sql.prepare(`INSERT INTO databases (page_id, schema, views, uid_prefix) VALUES (?1, ?2, ?3, ?4)`).run(id, JSON.stringify(sch), JSON.stringify(views), prefix);
 }
+// One row of Görevler (GOREV-1) for update-page, and a page under it as a move target by its address.
+const gorevRow = crypto.randomUUID();
+sql.prepare(`INSERT INTO pages (id, parent_id, parent_kind, kind, space_kind, space_id, acl_id, title, search_title, search_body, position, unique_num, created_by, created_at, edited_by, edited_at)
+  VALUES (?1, ?2, 'database', 'row', 'teamspace', ?3, 't:' || ?3, 'Satır', 'satir', '', 'a0', 1, 'x', 1, 'x', 1)`).run(gorevRow, gorevler, ts);
 const agentRow = (i) => ({
-  id: crypto.randomUUID(), url: `${ORIGIN}/p/${crypto.randomUUID()}`, title: `Görev ${i}: raporu gözden geçir`, level: 'full',
+  id: crypto.randomUUID(), url: `${ORIGIN}/p/${crypto.randomUUID()}`, title: `Görev ${i}: raporu gözden geçir`, icon: null, level: 'full', unique_id: `GOREV-${i + 1}`,
   properties: {
     Ad: `Görev ${i}: raporu gözden geçir`, Durum: durum[i % 3].name, Etiketler: [etiket[i % 5].name, etiket[(i + 2) % 5].name],
     Tarih: { start: '2026-12-0' + ((i % 9) + 1), end: null, tz: null }, Sorumlu: ['owner@bench.test'], Puan: i, Telefon: '+90 555 000 00 00', Tamam: i % 2 === 0,
@@ -246,7 +250,9 @@ const scenarios = [
   ['fetch database (12 properties, a rollup target)', () => mcp('tools/call', { name: 'fetch', arguments: { id: gorevler } })],
   ['query (100 rows, DO stubbed)', () => mcp('tools/call', { name: 'query', arguments: { database: gorevler, filter: { and: [{ property: 'Durum', condition: 'equals', value: 'Sürüyor' }, { property: 'Tarih', condition: 'this_week' }] }, sorts: [{ property: 'Puan', direction: 'descending' }] } })],
   ['create-pages ×20 rows with properties (DO stubbed)', () => mcp('tools/call', { name: 'create-pages', arguments: { parent: { type: 'database', id: gorevler }, pages: Array.from({ length: 20 }, (_, i) => ({ title: `Satır ${i}`, properties: rowProps(i) })) } })],
-  ['update-page properties (DO stubbed)', () => mcp('tools/call', { name: 'update-page', arguments: { id: gorevler, properties: rowProps(3), properties_if_unchanged_since: new Date().toISOString() } })],
+  ['update-page properties of a row (DO stubbed)', () => mcp('tools/call', { name: 'update-page', arguments: { id: gorevRow, properties: rowProps(3), properties_if_unchanged_since: new Date().toISOString() } })],
+  ['update-page properties of GOREV-1 (address; DO stubbed)', () => mcp('tools/call', { name: 'update-page', arguments: { id: 'GOREV-1', properties: rowProps(3) } })],
+  ['move-pages ×3 under GOREV-1 (one address lookup)', 'moveRow'],
 ];
 
 const rows = [];
@@ -257,7 +263,11 @@ for (const [name, make] of scenarios) {
   let cold = null;
   for (let i = 0; i < RUNS; i++) {
     let fn = make;
-    if (make === 'move') {
+    if (make === 'moveRow') {
+      const made = await tool('create-pages', { parent: { type: 'teamspace', id: ts }, pages: [{ title: 'A' }, { title: 'B' }, { title: 'C' }] });
+      const [a, b, c] = made.pages.map((p) => p.id);
+      fn = () => mcp('tools/call', { name: 'move-pages', arguments: { ids: [a, b, c], parent: { type: 'page', id: 'GOREV-1' } } });
+    } else if (make === 'move') {
       const made = await tool('create-pages', { parent: { type: 'teamspace', id: ts }, pages: [{ title: 'A' }, { title: 'B' }, { title: 'C' }, { title: 'Hedef' }] });
       const [a, b, c, target] = made.pages.map((p) => p.id);
       fn = () => mcp('tools/call', { name: 'move-pages', arguments: { ids: [a, b, c], parent: { type: 'page', id: target } } });

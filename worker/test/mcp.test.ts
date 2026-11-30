@@ -829,6 +829,138 @@ describe('databases (Plan 4 Task 8)', () => {
     ]);
     expect(await refused(memberToken, 'trash-page', { id: g!.id })).toBe('page_locked');
   });
+
+  // --- fix round 1 (P4-R64) ---------------------------------------------------------------------
+
+  it('emails resolve only among the people the caller may list: a hidden email and an unknown one answer alike (I1, M10)', async () => {
+    const guest = await newUser(owner, 'misafir@mcp.test', 'guest');
+    const guestToken = await mintToken(guest);
+    await newUser(owner, 'gizli@mcp.test', 'member');
+    const kapali = await newUser(owner, 'kapali@mcp.test', 'member');
+    expect((await send('PATCH', `/api/users/${kapali.id}`, owner, { disabled: true })).status).toBe(200);
+    expect((await send('POST', '/auth/invite', owner, { email: 'bekleyen@mcp.test', role: 'member' })).status).toBe(200);
+    expect((await send('PUT', `/api/pages/${gorevler()}/share`, owner, { principal: `u:${guest.id}`, level: 'edit_content' })).status).toBe(200);
+    const [r] = await newRows(memberToken, [{ title: 'E-posta yoklaması' }]);
+    const probe = async (token: string, email: string) => {
+      const f = await call(token, 'query', { database: gorevler(), filter: { property: 'Sorumlu', condition: 'contains', value: email } });
+      const w = await call(token, 'update-page', { id: r!.id, properties: { Sorumlu: [email] } });
+      return { filter: f.text, write: w.text };
+    };
+    // A guest: an existing member it cannot list, an unknown address, a disabled and a pending account.
+    const hidden = await probe(guestToken, 'gizli@mcp.test');
+    expect(JSON.parse(hidden.filter).error).toMatchObject({ code: 'invalid_filter', params: { property: 'Sorumlu' } });
+    expect(JSON.parse(hidden.write).error).toMatchObject({ code: 'invalid_property_value', params: { property: 'Sorumlu' } });
+    expect(await probe(guestToken, 'yok@mcp.test')).toEqual(hidden);
+    // A member lists every active account, never a disabled or pending one.
+    const unknown = await probe(memberToken, 'yok@mcp.test');
+    expect(await probe(memberToken, 'kapali@mcp.test')).toEqual(unknown);
+    expect(await probe(memberToken, 'bekleyen@mcp.test')).toEqual(unknown);
+    expect(JSON.parse(unknown.filter).error.code).toBe('invalid_filter');
+    // The guest names itself; a member names an account created a moment ago, which reads back as its email.
+    expect((await ok(guestToken, 'update-page', { id: r!.id, properties: { Sorumlu: ['misafir@mcp.test'] } })).properties.Sorumlu).toEqual(['misafir@mcp.test']);
+    await newUser(owner, 'taze@mcp.test', 'member');
+    expect((await ok(memberToken, 'update-page', { id: r!.id, properties: { Sorumlu: ['TAZE@mcp.test'] } })).properties.Sorumlu).toEqual(['taze@mcp.test']);
+    const q = await ok(memberToken, 'query', { database: gorevler(), filter: { property: 'Sorumlu', condition: 'contains', value: 'taze@mcp.test' } });
+    expect(q.rows.map((x: { id: string }) => x.id)).toEqual([r!.id]);
+    // The guest sees Görevler but not Projeler: the relation does not name that database (M1).
+    const asGuest = await call(guestToken, 'fetch', { id: gorevler() });
+    expect(asGuest.data.properties.find((p: { name: string }) => p.name === 'Proje').relation).toEqual({ database: null, two_way: true, limit: null });
+    expect(asGuest.text).not.toContain(projects.page.id);
+    expect((await ok(memberToken, 'fetch', { id: gorevler() })).properties.find((p: { name: string }) => p.name === 'Proje').relation.database).toBe(projects.page.id);
+  });
+
+  it('group_by keys read as values do: option names, emails, page links (I2)', async () => {
+    const [a, b] = await newRows(memberToken, [
+      { title: 'Grup A', properties: { Durum: 'Bitti', Etiketler: ['acil', 'sonra'], Sorumlu: ['member@mcp.test'], Proje: [projectRows[0]] } },
+      { title: 'Grup B', properties: { Durum: 'Sürüyor' } },
+    ]);
+    const only = { property: 'Ad', condition: 'starts_with', value: 'Grup ' };
+    const byStatus = await ok(memberToken, 'query', { database: gorevler(), filter: only, group_by: { property: 'Durum' } });
+    expect(byStatus.groups.filter((g: { count: number }) => g.count > 0)).toEqual([
+      { key: 'Sürüyor', value: 'Sürüyor', count: 1 },
+      { key: 'Bitti', value: 'Bitti', count: 1 },
+    ]);
+    expect(Object.fromEntries(byStatus.rows.map((r: { id: string; group: string }) => [r.id, r.group]))).toEqual({ [a!.id]: 'Bitti', [b!.id]: 'Sürüyor' });
+    const byTags = await ok(memberToken, 'query', { database: gorevler(), filter: only, group_by: { property: 'Etiketler' } });
+    expect(byTags.rows.filter((r: { id: string }) => r.id === a!.id).map((r: { group: string }) => r.group).sort()).toEqual(['acil', 'sonra']);
+    const byPerson = await ok(memberToken, 'query', { database: gorevler(), filter: only, group_by: { property: 'Sorumlu' } });
+    expect(byPerson.groups.map((g: { key: string }) => g.key)).toEqual(['member@mcp.test', '']);
+    const byProject = await ok(memberToken, 'query', { database: gorevler(), filter: only, group_by: { property: 'Proje' } });
+    expect(byProject.groups[0]).toEqual({ key: `${ORIGIN}/p/${projectRows[0]}`, value: 'Ana proje', count: 1 });
+    // No engine id reaches the agent.
+    const optionIds = (await env.DB.prepare('SELECT schema FROM databases WHERE page_id = ?').bind(gorevler()).first<{ schema: string }>())!.schema
+      .match(/"id":"[a-z0-9]{8}"/g)!.map((x) => x.slice(6, -1)).filter((x) => x !== 'title');
+    for (const text of [JSON.stringify(byStatus), JSON.stringify(byTags)]) for (const id of optionIds) expect(text).not.toContain(`"${id}"`);
+    expect(JSON.stringify(byPerson)).not.toContain(member.id);
+  });
+
+  it('create-database plans its subrequests and refuses up front over budget; a failure after it exists names what it wrote (I3)', async () => {
+    const meCtx = (budget?: number) => ({
+      db: env.DB, me: { id: member.id, email: 'member@mcp.test', name: 'Üye', role: 'member', status: 'active', via: 'token', connection: { id: 't:x', label: 'Bütçe' } } as AuthUser,
+      origin: ORIGIN, env: env as unknown as Env, waitUntil: () => {}, ...(budget !== undefined ? { budget } : {}),
+    });
+    const args = {
+      parent: { type: 'teamspace', id: genel }, title: 'Bütçe aşımı',
+      properties: [
+        { name: 'Toplam', type: 'rollup', rollup: { relation: 'Proje', property: 'Bütçe', function: 'sum' } },
+        { name: 'Proje', type: 'relation', relation: { database: projects.page.id } },
+      ],
+    };
+    const over = await runTool(meCtx(4), 'create-database', args);
+    expect(over.isError).toBe(true);
+    expect(JSON.parse(over.content[0]!.text).error).toMatchObject({ code: 'too_many_steps', params: { steps: 6, max: 4 } });
+    expect(await env.DB.prepare(`SELECT COUNT(*) AS n FROM pages WHERE title = 'Bütçe aşımı'`).first<number>('n')).toBe(0);
+    // Within the budget, relations go first: the rollup listed before its relation works (2 schema calls).
+    const fine = await runTool(meCtx(6), 'create-database', args);
+    expect(fine.isError, fine.content[0]!.text).toBe(false);
+    expect(JSON.parse(fine.content[0]!.text).properties.map((p: { name: string }) => p.name)).toEqual(['Ad', 'Proje', 'Toplam']);
+    // A rollup over a property the related database lacks: the database and its relation exist.
+    const half = await call(memberToken, 'create-database', {
+      parent: { type: 'teamspace', id: genel }, title: 'Yarım tablo',
+      properties: [{ name: 'N', type: 'number' }, { name: 'Proje', type: 'relation', relation: { database: projects.page.id } }, { name: 'T', type: 'rollup', rollup: { relation: 'Proje', property: 'Yok', function: 'sum' } }],
+    });
+    expect(half.isError).toBe(true);
+    expect(half.data.error).toMatchObject({ code: 'property_not_found', params: { property: 'Yok' } });
+    expect(half.data).toMatchObject({ page: { title: 'Yarım tablo', kind: 'database' }, changes_applied: 1, changes_planned: 2 });
+    expect((await ok(memberToken, 'fetch', { id: half.data.page.id })).properties.map((p: { name: string }) => p.name)).toEqual(['Ad', 'N', 'Proje']);
+    // update-database: the relation's batch is written, the rollup naming a missing property is refused.
+    const upd = await call(memberToken, 'update-database', {
+      id: half.data.page.id,
+      changes: [{ add: { name: 'İkinci', type: 'relation', relation: { database: projects.page.id } } }, { add: { name: 'T2', type: 'rollup', rollup: { relation: 'İkinci', property: 'Yok', function: 'sum' } } }],
+    });
+    expect(upd.data).toMatchObject({ error: { code: 'property_not_found' }, page: { id: half.data.page.id }, changes_applied: 1 });
+    const updOver = await runTool(meCtx(1), 'update-database', { id: half.data.page.id, changes: [{ add: { name: 'C', type: 'checkbox' } }] });
+    expect(JSON.parse(updOver.content[0]!.text).error.code).toBe('too_many_steps');
+  });
+
+  it('row IDs work in relation values and filters; create-pages answers unique IDs; a properties-only write answers the page fields (M4–M6, M9)', async () => {
+    await ok(memberToken, 'update-database', { id: projects.page.id, changes: [{ add: { name: 'No', type: 'unique_id', prefix: 'PRJ' } }] });
+    // The two projects were made in one call: which one is PRJ-1 is read back (equal times order by id).
+    const num = async (id: string) => (await env.DB.prepare('SELECT unique_num AS n FROM pages WHERE id = ?').bind(id).first<number>('n'))!;
+    const [seen, unseen] = [`PRJ-${await num(projectRows[0]!)}`, `PRJ-${await num(projectRows[1]!)}`];
+    const made = await newRows(memberToken, [{ title: 'Adresli', properties: { Proje: [seen.toLowerCase()] } }]);
+    expect(made[0]).toMatchObject({ unique_id: expect.stringMatching(/^GOREV-\d+$/), kind: 'row', locked: false });
+    const row = await ok(memberToken, 'fetch', { id: made[0]!.id });
+    expect(row.properties.Proje).toEqual([`${ORIGIN}/p/${projectRows[0]}`]);
+    expect(row.unique_id).toBe((made[0] as unknown as { unique_id: string }).unique_id);
+    const q = await ok(memberToken, 'query', { database: gorevler(), filter: { property: 'Proje', condition: 'contains', value: seen } });
+    expect(q.rows.map((r: { id: string }) => r.id)).toContain(made[0]!.id);
+    // The other project is one only the owner sees: refused exactly as an address that does not exist.
+    const hidden = await call(memberToken, 'update-page', { id: made[0]!.id, properties: { Proje: [unseen] } });
+    const none = await call(memberToken, 'update-page', { id: made[0]!.id, properties: { Proje: ['PRJ-999'] } });
+    expect(hidden.text).toBe(none.text);
+    expect(hidden.data.error.code).toBe('invalid_property_value');
+    expect((await ok(memberToken, 'query', { database: gorevler(), filter: { property: 'Proje', condition: 'contains', value: unseen } })).rows).toEqual([]);
+    // A properties-only write answers the page as every other tool shows pages.
+    const w = await ok(memberToken, 'update-page', { id: made[0]!.id, properties: { Puan: '3' } });
+    expect(w.page).toEqual({ id: made[0]!.id, title: 'Adresli', icon: null, kind: 'row', level: 'full', locked: false, url: `${ORIGIN}/p/${made[0]!.id}`, unique_id: row.unique_id });
+    // add_options with a name the status already has keeps it once.
+    const st = await ok(memberToken, 'update-database', { id: gorevler(), changes: [{ add_options: { property: 'Durum', options: ['Bitti', { name: 'Beklemede', group: 'in_progress' }] } }] });
+    expect(st.properties.find((p: { name: string }) => p.name === 'Durum')).toMatchObject({
+      options: ['Yapılacak', 'Sürüyor', 'Bitti', 'Beklemede'], groups: { to_do: ['Yapılacak'], in_progress: ['Sürüyor', 'Beklemede'], complete: ['Bitti'] },
+    });
+    expect(await refused(memberToken, 'query', { database: gorevler(), filter: { property: 'Sorumlu', condition: 'contains', value: 'kimse@mcp.test' } })).toBe('invalid_filter');
+  });
 });
 
 describe('read cost per tool (spec §12)', () => {

@@ -6,6 +6,7 @@ import { requireUser, type AuthUser } from '../auth/session';
 import { appendSubpages } from '../content/content';
 import type { AppEnv } from '../env';
 import { createPages, requireLive } from '../pages/write';
+import { addressesStmt, addressOf, type AddressRow } from './address';
 import { forwardedLive } from './live';
 import { unwrap } from './result';
 import { defaultView, LINKED_TYPES, schemaStatus } from './schema-ops';
@@ -169,23 +170,17 @@ databases.get('/:id/live', async (c) => {
   return new Response(null, { status: 101, webSocket: res.webSocket, headers: out });
 });
 
-/** A `PREFIX-n` address (a unique ID property's prefix, any case, and the row's number). */
-const ADDRESS = /^([A-Za-z][A-Za-z0-9]{0,9})-(\d{1,15})$/;
-
 /**
  * GET /api/resolve/:ref → `{ id }` of the row addressed `PREFIX-n` when the caller can see it,
- * else 404 page_not_found. One D1 call (the prefix's index, then the row's by number).
+ * else 404 page_not_found. One D1 call (address.ts).
  */
 export const resolve = new Hono<AppEnv>();
 resolve.get('/:ref', async (c) => {
   const me = await requireUser(c);
-  const m = ADDRESS.exec(c.req.param('ref'));
-  if (!m) fail(404, 'page_not_found');
-  const row = await c.env.DB.prepare(
-    `SELECT p.id, ${rankOnPageSql('p', '?3')} AS r FROM databases d JOIN pages p ON p.parent_id = d.page_id AND p.unique_num = ?2 AND p.kind = 'row'
-     WHERE d.uid_prefix = ?1`,
-  ).bind(m[1]!.toUpperCase(), Number(m[2]), me.id).first<{ id: string; r: number }>();
-  if (!row || row.r <= 0) fail(404, 'page_not_found');
+  const a = addressOf(c.req.param('ref'));
+  if (!a) fail(404, 'page_not_found');
+  const row = await addressesStmt(c.env.DB, [a], me.id).first<AddressRow>();
+  if (!row) fail(404, 'page_not_found');
   return c.json({ id: row.id });
 });
 
