@@ -17,8 +17,9 @@ on:
       - '.github/workflows/desktop-release.yml'
   workflow_dispatch:
 
+# Read-only by default; only the release job can write (it publishes the release).
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: ernation-desktop-release
@@ -106,6 +107,8 @@ jobs:
   release:
     needs: [version, mac, win]
     if: needs.version.outputs.version != ''
+    permissions:
+      contents: write
     runs-on: ubuntu-latest
     timeout-minutes: 15
     env:
