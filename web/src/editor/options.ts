@@ -5,6 +5,7 @@ import type { Locale } from '../i18n';
 import { createExtension } from '@blocknote/core';
 import { Plugin } from 'prosemirror-state';
 import { editorHost } from './actions';
+import { carryPastedFiles } from './carry-files';
 import { dictionary } from './dictionary';
 import { editorKeys } from './editor-keys';
 import { listMarkers } from './list-markers';
@@ -79,7 +80,7 @@ export function editorOptions(args: {
     animations: !args.reducedMotion,
     dropCursor: multiColumnDropCursor,
     tables: { splitCells: true, cellBackgroundColor: true, cellTextColor: true, headers: true },
-    extensions: [listMarkers, sourceKeys, editorKeys(), blockSelectionExtension(), blockFlashExtension, altDragCopies, ...markdownShortcuts],
+    extensions: [listMarkers, sourceKeys, editorKeys(), blockSelectionExtension(), blockFlashExtension, altDragCopies, carryPastedFiles(), ...markdownShortcuts],
     pasteHandler: pasteHandler((editor, pasted) => editorHost(editor)?.openPastedUrl(pasted)),
     ...(args.uploadFile ? { uploadFile: args.uploadFile } : {}),
     domAttributes: { editor: { 'aria-label': args.label, 'data-testid': 'editor-body' } },

@@ -1,3 +1,4 @@
+import { COVER_COLORS, COVER_GRADIENT_COUNT } from '@ernation/shared';
 import { imageSource } from './icons';
 
 // Page covers, stored in `pages.cover`: the gallery's 10 palette colours and a few gradients
@@ -6,7 +7,7 @@ import { imageSource } from './icons';
 // (worker/src/pages/write.ts); anything else draws as grey, and no image is loaded from an
 // address that is not https.
 
-export const COVER_COLORS = ['gray', 'brown', 'orange', 'yellow', 'green', 'blue', 'purple', 'pink', 'red', 'teal'] as const;
+export { COVER_COLORS };
 export const COVER_GRADIENTS = [
   ['blue', 'purple'],
   ['orange', 'pink'],
@@ -16,7 +17,7 @@ export const COVER_GRADIENTS = [
   ['teal', 'blue'],
 ] as const;
 
-export const COVER_CHOICES = [...COVER_COLORS.map((c) => `color:${c}`), ...COVER_GRADIENTS.map((_, i) => `gradient:${i + 1}`)];
+export const COVER_CHOICES = [...COVER_COLORS.map((c) => `color:${c}`), ...COVER_GRADIENTS.slice(0, COVER_GRADIENT_COUNT).map((_, i) => `gradient:${i + 1}`)];
 
 /** True for a value the Worker stores as a cover. */
 export const isCoverValue = (v: string) => COVER_CHOICES.includes(v) || imageSource(v) !== null;

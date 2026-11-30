@@ -4,6 +4,7 @@ import { messages } from '../i18n';
 import { refreshTree } from '../shell/tree-store';
 import { toast } from '../ui/toast';
 import { OPEN_SOURCE } from './blocks/source-popup';
+import { carryFiles } from '../page/file-copies';
 import type { ToolbarMenu } from './EditorPopups';
 import type { PastedUrl } from './paste';
 
@@ -261,7 +262,8 @@ export async function moveBlockTo(editor: AnyEditor, id: string, dest: { id: str
       await api.movePage(block.props.pageId, { kind: 'page', id: dest.id });
       void refreshTree();
     }
-    await api.putContent(dest.id, { mode: 'append', blocks: [block] });
+    // Its files are copied under the destination first (they would follow this page otherwise).
+    await api.putContent(dest.id, { mode: 'append', blocks: await carryFiles([block], dest.id) });
   } catch (e) {
     failToast(e);
     return;
@@ -299,7 +301,8 @@ export async function insertChildPage(editor: AnyEditor, blockId: string, opts: 
       for (let i = 0; i < 3; i++) {
         const children = (editor.getBlock(blockId) as Block | undefined)?.children ?? sent;
         if (i > 0 && sameBlock(children, sent)) break;
-        if (children.length || i > 0) await api.putContent(page.id, { mode: i === 0 ? 'append' : 'replace', blocks: children });
+        // The children's files are copied under the new page (they would follow this page otherwise).
+        if (children.length || i > 0) await api.putContent(page.id, { mode: i === 0 ? 'append' : 'replace', blocks: await carryFiles(children, page.id) });
         sent = children;
         if (!children.length && i === 0) break;
       }

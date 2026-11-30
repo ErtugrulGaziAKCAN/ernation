@@ -8,11 +8,7 @@ import { apiIn, comeBack, createWatch, MEMBER, OWNER, signInViaUi } from './help
 // inline marks, the toolbar and its colour, mentions, markdown and address paste, undo of
 // one's own edits only, block selection, nesting, moving and toggles.
 
-const { watch, errors, unexpected } = createWatch([
-  /^(owner|member) 401 GET \/auth\/me$/,
-  // "Yer imi oluştur" on an invented example.test address: the Worker cannot read it (Task 9's link preview), the card stays bare.
-  /^owner 422 GET \/api\/link-preview$/,
-]);
+const { watch, errors, unexpected } = createWatch([/^(owner|member) 401 GET \/auth\/me$/]);
 
 let ownerCtx: BrowserContext;
 let memberCtx: BrowserContext;
@@ -608,12 +604,17 @@ test('URL paste menu', async () => {
   await expect(options.getByRole('menuitem', { name: 'Bahsetme' })).toHaveCount(0);
   await options.getByRole('menuitem', { name: 'Bağlantı olarak bırak' }).click();
   await expect(bodyOf(owner).locator('a', { hasText: 'https://example.test/yazi' })).toBeVisible();
-  // "Yer imi oluştur": a bookmark block.
+  // "Yer imi oluştur": a bookmark block, its preview answered here (the address is invented).
+  await owner.route('**/api/link-preview?**', (route) =>
+    route.fulfill({ json: { url: 'https://example.test/yer-imi', title: 'Yer imi sayfası', description: null, image: null, icon: null } }),
+  );
   await owner.keyboard.press('Enter');
   await paste(owner, { 'text/plain': 'https://example.test/yer-imi' });
   options = owner.getByRole('menu', { name: 'Yapıştırma seçenekleri' });
   await options.getByRole('menuitem', { name: 'Yer imi oluştur' }).click();
   await expect(blockEl(owner, 'bookmark')).toHaveCount(1);
+  await expect(blockEl(owner, 'bookmark')).toContainText('Yer imi sayfası');
+  await owner.unroute('**/api/link-preview?**');
   // An ErNation page address also offers "Bahsetme".
   await owner.keyboard.press('ArrowDown');
   await caretAtEnd(owner, 'https://example.test/yazi');

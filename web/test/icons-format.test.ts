@@ -3,7 +3,8 @@
 // file of a page or an https address. parseIcon is what every place that draws a page icon
 // reads (PageIcon); anything else it does not recognise draws the page glyph.
 import { describe, expect, it } from 'vitest';
-import { coverImage, coverStyle, isCoverValue } from '../src/page/covers';
+import { COVER_GRADIENT_COUNT } from '@ernation/shared';
+import { COVER_GRADIENTS, coverImage, coverStyle, isCoverValue } from '../src/page/covers';
 import { iconValue, parseIcon } from '../src/page/icons';
 
 const P = '0b6f1c84-7d3a-4c1e-9a52-3f8e2d1b6c70';
@@ -73,6 +74,12 @@ describe('covers', () => {
     for (const v of ['color:nope', 'gradient:99', 'url:http://images.example.test/kapak.jpg', 'file:x/y', 'https://images.example.test/a.jpg', '']) {
       expect(isCoverValue(v), v).toBe(false);
     }
+  });
+
+  it('offers exactly the gradients the Worker accepts', () => {
+    expect(COVER_GRADIENTS).toHaveLength(COVER_GRADIENT_COUNT);
+    expect(isCoverValue(`gradient:${COVER_GRADIENT_COUNT}`)).toBe(true);
+    expect(isCoverValue(`gradient:${COVER_GRADIENT_COUNT + 1}`)).toBe(false);
   });
 
   it('draws an image cover as an image and a gallery cover as a background', () => {

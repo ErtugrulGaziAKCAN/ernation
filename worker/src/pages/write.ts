@@ -1,4 +1,4 @@
-import { betweenRandom, isPositionKey, MAX_POSITION_KEY, normalizeForSearch, type Level } from '@ernation/shared';
+import { betweenRandom, COVER_COLORS, COVER_GRADIENT_COUNT, ICON_COLORS, isPositionKey, MAX_POSITION_KEY, normalizeForSearch, type Level } from '@ernation/shared';
 import { cleanLabel, fail } from '../auth/http';
 import type { ErrorCode } from '@ernation/shared';
 import type { AuthUser } from '../auth/session';
@@ -65,10 +65,12 @@ const optional = (v: unknown, max: number, code: ErrorCode): string | null =>
 // reach MAX_COVER; anything else with one of these prefixes is refused.
 const UUID_RE = '[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}';
 const FILE_REF = new RegExp(`^file:${UUID_RE}/${UUID_RE}$`);
-const ICON_COLORS = 'default|gray|brown|orange|yellow|green|blue|purple|pink|red';
-const LUCIDE = new RegExp(`^icon:[a-z0-9]+(?:-[a-z0-9]+)*:(?:${ICON_COLORS})$`);
-const COVER_COLOR = /^color:(?:gray|brown|orange|yellow|green|blue|purple|pink|red|teal)$/;
-const COVER_GRADIENT = /^gradient:[1-6]$/;
+const LUCIDE = new RegExp(`^icon:[a-z0-9]+(?:-[a-z0-9]+)*:(?:${ICON_COLORS.join('|')})$`);
+const COVER_COLOR = new RegExp(`^color:(?:${COVER_COLORS.join('|')})$`);
+const isGradient = (v: string) => {
+  const n = Number(/^gradient:([1-9]\d{0,2})$/.exec(v)?.[1] ?? 0);
+  return n >= 1 && n <= COVER_GRADIENT_COUNT;
+};
 
 /** `url:` followed by an absolute https address without spaces or control characters. */
 function httpsRef(v: string): boolean {
@@ -95,7 +97,7 @@ function iconOf(v: unknown): string | null {
 /** A cover value, or null (removes it); 400 invalid_cover otherwise. */
 function coverOf(v: unknown): string | null {
   if (v === null) return null;
-  const ok = typeof v === 'string' && v.length <= MAX_COVER && (COVER_COLOR.test(v) || COVER_GRADIENT.test(v) || FILE_REF.test(v) || httpsRef(v));
+  const ok = typeof v === 'string' && v.length <= MAX_COVER && (COVER_COLOR.test(v) || isGradient(v) || FILE_REF.test(v) || httpsRef(v));
   return ok ? v : fail(400, 'invalid_cover');
 }
 

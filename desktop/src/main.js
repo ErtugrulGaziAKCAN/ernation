@@ -11,7 +11,7 @@
 const { app, BrowserWindow, Menu, ipcMain, nativeTheme, session, shell } = require('electron');
 const path = require('node:path');
 const fs = require('node:fs');
-const { appOrigin, classify } = require('./urls');
+const { appOrigin, classify, isCloseShortcut, windowOpenTarget } = require('./urls');
 const { createStateStore, handoffAction, handoffUrlIn } = require('./handoff');
 const { checkUpdate, downloadUpdate, downloadBackoffMs, bundlePath, pruneUpdateLeftovers, prepareInstall } = require('./updates');
 const { tmpdir } = require('node:os');
@@ -184,9 +184,59 @@ function openOutside(url) {
   shell.openExternal(url).catch(() => {});
 }
 
+/** The hardened page settings of every window (no Node, isolated, sandboxed). */
+function webPreferences() {
+  return {
+    preload: path.join(__dirname, 'preload.js'),
+    contextIsolation: true,
+    sandbox: true,
+    nodeIntegration: false,
+    webviewTag: false,
+    // The sandboxed preload can only require 'electron': it gets the origin and version here.
+    additionalArguments: [`--ernation-origin=${ORIGIN}`, `--ernation-version=${app.getVersion()}`],
+  };
+}
+
+/**
+ * A window for one of the app's uploaded files (a PDF's "Aç"): the same session (its sign-in
+ * cookie) and settings as the app, the same link rules, the title "ErNation", and Cmd/Ctrl+W
+ * closes it. The app's window stays where it was.
+ */
+function fileWindowOptions() {
+  return {
+    width: 1000,
+    height: 820,
+    title: 'ErNation',
+    backgroundColor: nativeTheme.shouldUseDarkColors ? '#191919' : '#ffffff',
+    autoHideMenuBar: !isMac,
+    ...(isMac ? {} : { icon: path.join(__dirname, '..', 'build', 'icon.png') }),
+    webPreferences: webPreferences(),
+  };
+}
+
+function setUpFileWindow(child) {
+  guard(child.webContents);
+  // The PDF viewer would name the window after the file's id; it keeps the app's name.
+  child.on('page-title-updated', (event) => event.preventDefault());
+  const close = (event, input) => {
+    if (!isCloseShortcut(input, isMac)) return;
+    event.preventDefault();
+    if (!child.isDestroyed()) child.close();
+  };
+  child.webContents.on('before-input-event', close);
+  // The PDF viewer runs in a guest page of its own: its keys reach that page, not the window's.
+  const onContents = (_event, contents) => {
+    if (contents.hostWebContents === child.webContents) contents.on('before-input-event', close);
+  };
+  app.on('web-contents-created', onContents);
+  child.on('closed', () => app.removeListener('web-contents-created', onContents));
+}
+
 function guard(contents) {
+  contents.on('did-create-window', (child) => setUpFileWindow(child));
   contents.setWindowOpenHandler(({ url }) => {
-    const kind = classify(url, ORIGIN);
+    const kind = windowOpenTarget(url, ORIGIN);
+    if (kind === 'file') return { action: 'allow', overrideBrowserWindowOptions: fileWindowOptions() };
     if (kind === 'external') openOutside(url);
     // The web app has its own tabs; an app link asked for a new window opens here.
     else if (kind === 'app') contents.loadURL(url);
@@ -217,15 +267,7 @@ function createWindow() {
     autoHideMenuBar: !isMac,
     // Windows and Linux show it in the title bar and taskbar; macOS takes the bundle's icon.icns.
     ...(isMac ? {} : { icon: path.join(__dirname, '..', 'build', 'icon.png') }),
-    webPreferences: {
-      preload: path.join(__dirname, 'preload.js'),
-      contextIsolation: true,
-      sandbox: true,
-      nodeIntegration: false,
-      webviewTag: false,
-      // The sandboxed preload can only require 'electron': it gets the origin and version here.
-      additionalArguments: [`--ernation-origin=${ORIGIN}`, `--ernation-version=${app.getVersion()}`],
-    },
+    webPreferences: webPreferences(),
   });
   guard(win.webContents);
   // A reload or a navigation starts a new page: give it the current update state.

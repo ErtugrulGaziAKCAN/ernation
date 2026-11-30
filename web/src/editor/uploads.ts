@@ -14,6 +14,12 @@ const DEFAULT_MAX_MB = 20;
 
 export class UploadError extends Error {}
 
+/**
+ * Blocks whose upload the file panel started (MediaPanel): it shows a failure itself. Any other
+ * upload of a block (a file dropped or pasted into the page) is reported by PageEditor's hook.
+ */
+export const panelUploads = new Set<string>();
+
 /** The per-file limit in MB, from the workspace settings in the tree. */
 export const maxFileMb = () => treeWorkspace()?.max_file_mb ?? DEFAULT_MAX_MB;
 

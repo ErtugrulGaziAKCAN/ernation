@@ -286,6 +286,11 @@ function marginSelection(view: EditorView, signal: AbortSignal) {
   scroller.addEventListener('pointerdown', onDown, { signal });
 }
 
+/** True when `node` at `nodePos` is an atom block that is the selected node now (the click is directly on it). */
+function keepSelectedAtom(sel: Selection, node: PMNode, nodePos: number, direct: boolean): boolean {
+  return direct && node.isAtom && node.type.isInGroup('blockContent') && sel instanceof NodeSelection && sel.from === nodePos;
+}
+
 /**
  * A click in the top or bottom padding of a block without text (subpage, divider, image, …)
  * is a click beside the text line next to it, not on that block: the caret goes to the end of
@@ -295,12 +300,30 @@ function marginSelection(view: EditorView, signal: AbortSignal) {
  */
 export const atomEdgeClickPlugin = new Plugin({
   props: {
+    // A click (or a second, or third) on an atom block that is selected already keeps it
+    // selected, with its toolbar; ProseMirror would otherwise turn it into a caret beside it.
+    handleClickOn: (view, _pos, node, nodePos, _event, direct) => keepSelectedAtom(view.state.selection, node, nodePos, direct),
+    handleDoubleClickOn: (view, _pos, node, nodePos, _event, direct) => keepSelectedAtom(view.state.selection, node, nodePos, direct),
+    handleTripleClickOn: (view, _pos, node, nodePos, _event, direct) => keepSelectedAtom(view.state.selection, node, nodePos, direct),
     handleDOMEvents: {
       // On mousedown: in that padding ProseMirror finds no position and leaves the press to the
       // browser, which selects the whole non-editable block.
       mousedown(view, event) {
         if (event.button !== 0 || event.shiftKey || event.metaKey || event.ctrlKey || event.altKey || !view.editable) return false;
         const target = event.target;
+        // A press on the selected atom block itself (not on a control inside it): ProseMirror lets
+        // the browser handle a press on a selected node (it may become a drag), and the browser
+        // puts a caret beside it; the block stays selected instead.
+        const current = view.state.selection;
+        if (current instanceof NodeSelection && current.node.isAtom && current.node.type.isInGroup('blockContent') && target instanceof Element) {
+          const dom = view.nodeDOM(current.from);
+          if (dom instanceof HTMLElement && dom.contains(target) && !target.closest('button, a[href], input, textarea, select, iframe, video, audio')) {
+            event.preventDefault();
+            // The focus may be on a toolbar button; the editor takes it back, so the toolbar shows.
+            if (!view.hasFocus()) view.focus();
+            return true;
+          }
+        }
         if (!(target instanceof HTMLElement) || !target.classList.contains('bn-block-content') || !view.dom.contains(target)) return false;
         let at: number;
         try {

@@ -757,7 +757,7 @@ describe('page icons and covers (Plan 3 Task 9)', () => {
     for (const cover of [`file:${P}/${F}`, 'url:https://images.example.test/kapak.jpg', 'color:teal', 'gradient:6']) {
       expect((await patch(alice, page.id, { cover })).body.page.cover).toBe(cover);
     }
-    for (const cover of ['url:http://images.example.test/kapak.jpg', 'https://images.example.test/kapak.jpg', 'file:x/y', 'color:nope', 'gradient:0', 'resim', `url:https://images.example.test/${'a'.repeat(2048)}`]) {
+    for (const cover of ['url:http://images.example.test/kapak.jpg', 'https://images.example.test/kapak.jpg', 'file:x/y', 'color:nope', 'gradient:0', 'gradient:7', 'resim', `url:https://images.example.test/${'a'.repeat(2048)}`]) {
       expect(await patch(alice, page.id, { cover }), cover.slice(0, 40)).toMatchObject({ status: 400, body: INVALID_COVER });
     }
     expect((await patch(alice, page.id, { cover: null })).body.page.cover).toBeNull();

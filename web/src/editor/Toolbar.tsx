@@ -3,7 +3,8 @@ import { AlignCenter, AlignLeft, AlignRight, Bold, ChevronDown, Code, Captions, 
 import { useT } from '../i18n';
 import { editorHost, turnIntoKeyOf, type AnyEditor } from './actions';
 import { turnIntoTitle } from './BlockMenu';
-import { downloadFile, MEDIA_TYPES, openFilePanel, safeUrl } from './blocks/media';
+import { downloadFile, MEDIA_TYPES, openFilePanel } from './blocks/media';
+import { mediaSrc } from './media-url';
 import { currentPlatform, shortcutLabel } from './shortcuts';
 
 // The toolbar over a text selection (parity 2.7 "Seçim araç çubuğu"): Dönüştür, Bağlantı (⌘K),
@@ -147,7 +148,7 @@ function MediaToolbar({ state, id }: { state: MediaState; id: string }) {
   const t = m.editor.media;
   const host = editorHost(editor);
   const image = state.media === 'image';
-  const url = safeUrl(state.url);
+  const url = mediaSrc(state.url);
   const text = (prop: 'caption' | 'alt' | 'link') => (e: { currentTarget: EventTarget | null }) => host?.openToolbarMenu({ kind: 'mediaText', prop, blockId: id, anchor: rectOf(e) });
   return (
     <Components.FormattingToolbar.Root className="bn-toolbar bn-formatting-toolbar ern-toolbar" aria-label={m.editor.toolbar.label}>

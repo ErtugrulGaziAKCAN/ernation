@@ -1,6 +1,6 @@
 import { Hono, type Context } from 'hono';
 import { checkLevel, pageAccess } from '../acl/acl';
-import { cleanLabel, fail } from '../auth/http';
+import { cleanLabel, fail, jsonBody, requireJson } from '../auth/http';
 import { requireUser } from '../auth/session';
 import type { AppEnv, Env } from '../env';
 import { requireLive } from '../pages/write';
@@ -28,6 +28,64 @@ export const files = new Hono<AppEnv>();
  * The whole upload runs under `waitUntil`, registered before its first await: a client that goes
  * away at any point, even while the reservation batch is in flight, cannot stop the rollback.
  */
+/** A file address of this app, `/api/files/<page>/<file>`: its page and file ids. */
+const FILE_URL = /^\/api\/files\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/;
+
+/**
+ * POST /api/files/copy {url, page}: a copy of another page's file under `page`, for a block,
+ * icon or cover carried to it (moved, pasted, turned into a page), so the copy follows its new
+ * page's access and outlives the old page's purge. Content-write on the live target page, `view`
+ * on the source (else 404 `file_not_found`, as its download). One D1 batch reads the source row
+ * and reserves the copy exactly as an upload does (`file_too_large` / `storage_full`); the bytes
+ * are copied inside the Files object; if that fails the reservation is undone. 201 `{ file }`.
+ */
+files.post('/copy', async (c) => {
+  const me = await requireUser(c);
+  requireJson(c);
+  const body = await jsonBody(c, 4096);
+  const m = typeof body.url === 'string' ? FILE_URL.exec(body.url) : null;
+  if (!m) fail(400, 'invalid_file');
+  const [, fromPage, fromFile] = m as unknown as [string, string, string];
+  const db = c.env.DB;
+  const { page } = requireLive((await pageAccess(db, me, typeof body.page === 'string' ? body.page : '')).access, 'edit_content');
+  const { access: source, extra } = await pageAccess(db, me, fromPage, [
+    db.prepare('SELECT name, mime, size, chunks FROM files WHERE id = ?1 AND page_id = ?2').bind(fromFile, fromPage),
+  ]);
+  const file = extra[0]?.results[0] as { name: string; mime: string; size: number; chunks: number } | undefined;
+  if (!source || source.level === 'none' || !file) fail(404, 'file_not_found');
+
+  const id = crypto.randomUUID();
+  const [reserved, , limits] = await db.batch([
+    db.prepare(
+      `INSERT INTO files (id, page_id, name, mime, size, chunks, created_by, created_at)
+       SELECT ?1, ?2, name, mime, size, chunks, ?3, ?4 FROM files
+       WHERE id = ?5 AND page_id = ?6
+         AND size <= (SELECT CAST(value AS INTEGER) FROM meta WHERE key = 'max_file_mb') * ${MB}
+         AND (SELECT CAST(value AS INTEGER) FROM meta WHERE key = 'files_bytes') + size <= ?7`,
+    ).bind(id, page.id, me.id, Date.now(), fromFile, fromPage, FILES_TOTAL_BYTES),
+    db.prepare(`UPDATE meta SET value = CAST(value AS INTEGER) + ?2 WHERE key = 'files_bytes' AND EXISTS (SELECT 1 FROM files WHERE id = ?1)`).bind(id, file.size),
+    db.prepare(`SELECT CAST(value AS INTEGER) AS max FROM meta WHERE key = 'max_file_mb'`),
+  ]);
+  if (!reserved!.meta.changes) {
+    const max = (limits!.results[0] as { max: number }).max;
+    if (file.size > max * MB) fail(413, 'file_too_large', { params: { max } });
+    fail(413, 'storage_full');
+  }
+  const stub = filesStub(c.env);
+  let copied = 0;
+  try {
+    copied = await stub.copy(fromFile, id, page.id);
+  } catch (e) {
+    await Promise.allSettled([unreserve(db, id, file.size), stub.deleteFile(id)]);
+    throw e;
+  }
+  if (copied === 0) {
+    await unreserve(db, id, file.size);
+    fail(404, 'file_not_found');
+  }
+  return c.json({ file: { id, url: `/api/files/${page.id}/${id}`, name: file.name, mime: file.mime, size: file.size } }, 201);
+});
+
 files.post('/', (c) => {
   const work = upload(c);
   c.executionCtx.waitUntil(work.catch(() => {}));
@@ -141,6 +199,8 @@ files.get('/:pageId/:fileId', async (c) => {
   checkLevel(access, 'view');
   const file = (extra[0]?.results[0] as { name: string; mime: string; size: number } | undefined) ?? fail(404, 'file_not_found');
   const headers = servingHeaders(file.mime, file.name);
+  // HEAD (a file block's size): the row says it all; the Files object is not asked.
+  if (c.req.method === 'HEAD') return new Response(null, { status: 200, headers: { ...headers, 'content-length': String(file.size) } });
   const range = byteRange(c.req.header('range'), file.size);
   if (range === 'unsatisfiable') fail(416, 'invalid_request', { headers: { 'content-range': `bytes */${file.size}` } });
   const stream = await filesStub(c.env).get(fileId, range ?? undefined);

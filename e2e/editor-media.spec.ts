@@ -1,5 +1,7 @@
 import { expect, test, type BrowserContext, type Locator, type Page } from '@playwright/test';
+import { spawnSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { pdfBytes, pngBytes, wavBytes } from './fixtures/media';
 import { apiIn, createWatch, OWNER, signInViaUi, uploadIn } from './helpers';
 
@@ -16,6 +18,8 @@ const { watch, errors, unexpected } = createWatch([
   /^(owner|viewer) 401 GET \/auth\/me$/,
   // The bookmark of a local address: the Worker's address guard refuses it on purpose.
   /^owner 422 GET \/api\/link-preview$/,
+  // The purged page's file, asked for on purpose after the purge.
+  /^owner 404 HEAD \/api\/files\/[0-9a-f-]{36}\/[0-9a-f-]{36}$/,
 ]);
 
 test.describe.configure({ mode: 'serial' });
@@ -29,6 +33,8 @@ const editorOf = (page: Page) => page.getByTestId('page-editor');
 const bodyOf = (page: Page) => page.getByTestId('editor-body');
 const blockEl = (page: Page, type: string) => bodyOf(page).locator(`.bn-block-content[data-content-type="${type}"]`);
 const toolbar = (page: Page) => page.locator('.ern-toolbar');
+/** The block of that type when it is the selected node (the class sits on its node view, around the block content). */
+const selectedNode = (page: Page, type: string) => blockEl(page, type).locator('xpath=ancestor-or-self::*[contains(@class, "ProseMirror-selectednode")]');
 const menu = (page: Page) => page.getByTestId('suggestion-menu');
 
 async function newPage(title: string, opts: { parent?: string; icon?: string } = {}): Promise<string> {
@@ -43,6 +49,21 @@ async function blocksOf(id: string): Promise<Block[]> {
   return JSON.parse((await apiIn<{ content: string }>(owner, 'GET', `/api/pages/${id}/content?format=json`)).content) as Block[];
 }
 const textOf = (b: Block): string => (Array.isArray(b.content) ? (b.content as { text?: string }[]).map((c) => c.text ?? '').join('') : '');
+
+/**
+ * Dates a trashed page's deletion `days` back, in the run's local D1 (e2e/serve.mjs's
+ * `--persist-to`), so the next cron run purges it and no other page.
+ */
+function backdateTrash(pageId: string, days: number) {
+  const root = join(__dirname, '..');
+  const at = Date.now() - days * 86_400_000;
+  const run = spawnSync(
+    join(root, 'node_modules', '.bin', 'wrangler'),
+    ['d1', 'execute', 'DB', '--local', '--persist-to', join(root, 'e2e', '.state', 'wrangler'), '--config', join(root, 'worker', 'wrangler.jsonc'), '--command', `UPDATE pages SET trashed_at = ${at} WHERE id = '${pageId}'`],
+    { cwd: root, encoding: 'utf8', env: { ...process.env, CI: '1' } },
+  );
+  if (run.status !== 0) throw new Error(`wrangler d1 execute: ${run.stderr}`);
+}
 
 /** Uploads a file to a page as the owner. */
 const upload = (pageId: string, name: string, mime: string, bytes: Buffer) => uploadIn(owner, pageId, name, mime, bytes);
@@ -68,13 +89,9 @@ async function slash(page: Page, query: string, expectTitle: string) {
   await expect(menu(page)).toBeHidden();
 }
 
-/**
- * Selects a media block (a click on it), so the toolbar shows its buttons. A block that is
- * selected already is not clicked again: a click on a selected atom puts a caret beside it
- * (ProseMirror).
- */
+/** Selects a media block (a click on it, also when it is selected already), so the toolbar shows its buttons. */
 async function selectMedia(page: Page, block: Locator) {
-  if (!(await block.evaluate((el) => !!el.closest('.ProseMirror-selectednode')))) await block.click({ position: { x: 8, y: 8 } });
+  await block.click({ position: { x: 8, y: 8 } });
   await expect(toolbar(page)).toBeVisible();
 }
 
@@ -367,7 +384,7 @@ test('icon picker: emoji search, random, Lucide icon with color, upload, link; s
   for (const t of ['Simgeler', 'Yükle', 'Bağlantı']) await expect(picker.getByRole('tab', { name: t })).toBeVisible();
   // The filter knows Turkish names.
   await picker.getByRole('searchbox', { name: 'Filtrele…' }).fill('roket');
-  await picker.getByRole('option', { name: '🚀', exact: true }).click();
+  await picker.getByRole('option', { name: 'Roket', exact: true }).click();
   await expect(icon).toHaveText('🚀');
   await expect(sidebarIcon).toHaveText('🚀');
   await expect(tabIcon).toHaveText('🚀');
@@ -470,8 +487,11 @@ test('the icon picker makes no request outside the app origin', async () => {
   await owner.locator('.page-header').getByRole('button', { name: 'Simge', exact: true }).click();
   const picker = owner.getByRole('dialog', { name: 'Simge' });
   await expect(picker.getByRole('option').first()).toBeVisible();
+  // The named emoji data is there: the Turkish search filters it (the fixed fallback set has no names).
   await picker.getByRole('searchbox', { name: 'Filtrele…' }).fill('kalp');
-  await expect(picker.getByRole('option').first()).toBeVisible();
+  await expect(picker.getByRole('option', { name: 'Kırmızı kalp', exact: true })).toBeVisible();
+  await expect.poll(() => picker.getByRole('option').count()).toBeLessThan(60);
+  await expect(picker.getByRole('option', { name: '🚀' })).toHaveCount(0);
   await picker.getByRole('tab', { name: 'Simgeler' }).click();
   await expect(picker.locator('svg.ern-lucide').first()).toBeVisible();
   await picker.getByRole('searchbox', { name: 'Filtrele…' }).fill('star');
@@ -533,4 +553,177 @@ test('after "/Sayfa" the caret is on a new empty line after the subpage', async 
   // Undo still takes the typing back first.
   await owner.keyboard.press(`${MOD}+z`);
   await expect(bodyOf(owner).locator('.bn-block-content', { hasText: 'Yeni satır' })).toHaveCount(0);
+});
+
+// Task 9 fix round 1.
+
+test('a click on an already selected image keeps it selected, with its toolbar', async () => {
+  const id = await newPage('İkinci tık');
+  const url = await upload(id, 'göl.png', 'image/png', PNG);
+  await write(id, `Üst satır\n\n<image src="${url}" name="göl.png"/>`);
+  await open(owner, id);
+  const img = blockEl(owner, 'image').locator('img');
+  await img.click({ position: { x: 20, y: 20 } });
+  await expect(selectedNode(owner, 'image')).toHaveCount(1);
+  // Again on the same spot, at once (the browser counts it as a second click).
+  await img.click({ position: { x: 20, y: 20 } });
+  await owner.waitForTimeout(300);
+  await expect(selectedNode(owner, 'image')).toHaveCount(1);
+  await img.dblclick({ position: { x: 30, y: 30 } });
+  await owner.waitForTimeout(300);
+  await expect(selectedNode(owner, 'image')).toHaveCount(1);
+  await expect(toolbar(owner).getByRole('button', { name: 'Başlık', exact: true })).toBeVisible();
+});
+
+test('the rename box shows a Lucide icon as an icon, not its stored value', async () => {
+  const id = await newPage('Simgeli yeniden adlandırma', { icon: 'icon:rocket:blue' });
+  await open(owner, id);
+  const rowEl = owner.getByTestId('sidebar').locator(`[data-testid="section-teamspaces"] [data-testid="page-row"][data-page-id="${id}"] > .row`).first();
+  await rowEl.hover();
+  await rowEl.getByRole('button', { name: 'Sil, kopyala, yeniden adlandır ve daha fazlası', exact: true }).click();
+  await owner.getByRole('menuitem', { name: 'Yeniden adlandır', exact: true }).click();
+  const box = owner.getByRole('dialog', { name: 'Yeniden adlandır' });
+  await expect(box.locator('svg.ern-lucide')).toBeVisible();
+  await expect(box).not.toContainText('icon:');
+  await owner.keyboard.press('Escape');
+});
+
+test('a dropped file over the limit shows the file_too_large text and leaves no empty block', async () => {
+  const id = await newPage('Bırakılan dosya');
+  await write(id, 'Bırakma satırı');
+  await open(owner, id);
+  const line = bodyOf(owner).locator('.bn-block-content', { hasText: 'Bırakma satırı' }).first();
+  const box = (await line.boundingBox())!;
+  await bodyOf(owner).evaluate((el, at) => {
+    const dt = new DataTransfer();
+    dt.items.add(new File([new Uint8Array(21 * 1024 * 1024 + 1)], 'büyük.png', { type: 'image/png' }));
+    el.dispatchEvent(new DragEvent('drop', { dataTransfer: dt, clientX: at.x, clientY: at.y, bubbles: true, cancelable: true }));
+  }, { x: box.x + 20, y: box.y + box.height / 2 });
+  await expect(owner.getByText('Dosya çok büyük (en çok 20 MB).')).toBeVisible();
+  await expect(blockEl(owner, 'image')).toHaveCount(0);
+});
+
+test('a PDF from another site shows a link card with "Aç", not a frame', async () => {
+  const id = await newPage('Dış PDF');
+  await write(id, '<pdf src="https://belge.example.test/kılavuz.pdf" name="kılavuz.pdf"/>');
+  await open(owner, id);
+  const pdf = blockEl(owner, 'pdf');
+  await expect(pdf.getByRole('link', { name: 'Aç' })).toHaveAttribute('href', 'https://belge.example.test/kılavuz.pdf');
+  await expect(pdf).toContainText('kılavuz.pdf');
+  await expect(pdf.locator('iframe')).toHaveCount(0);
+  await expect(pdf.getByRole('link', { name: 'İndir' })).toHaveCount(0);
+});
+
+test('media links take https only, with the invalid-link text', async () => {
+  const id = await newPage('Bağlantılı medya');
+  await write(id, 'Medya satırı');
+  await open(owner, id);
+  await caretAtEnd(owner, 'Medya satırı');
+  await owner.keyboard.press('Enter');
+  await slash(owner, 'görsel', 'Görsel');
+  const panel = owner.getByRole('dialog', { name: 'Görsel ekle' });
+  await panel.getByRole('tab', { name: 'Bağlantı' }).click();
+  await panel.getByRole('textbox', { name: 'Bağlantı' }).fill('http://resim.example.test/a.png');
+  await owner.keyboard.press('Enter');
+  await expect(panel.getByRole('alert')).toHaveText('Geçerli bir https bağlantısı yapıştırın.');
+  await owner.route('https://resim.example.test/**', (route) => route.fulfill({ status: 200, contentType: 'image/png', body: PNG }));
+  await panel.getByRole('textbox', { name: 'Bağlantı' }).fill('https://resim.example.test/a.png');
+  await owner.keyboard.press('Enter');
+  await expect(blockEl(owner, 'image').locator('img')).toHaveAttribute('src', 'https://resim.example.test/a.png');
+  // A stored http address (an AI or an import wrote it) is not loaded.
+  const other = await newPage('Eski medya');
+  await write(other, '<image src="http://resim.example.test/b.png" name="b.png"/>\n\n<image src="/api/files/../../auth/me" name="c.png"/>');
+  await open(owner, other);
+  await expect(blockEl(owner, 'image').locator('img')).toHaveCount(0);
+});
+
+test('icon picker keyboard: named options, arrows across categories, the tab stop follows, colours select on arrows', async () => {
+  const id = await newPage('Klavye simgesi', { icon: '📋' });
+  await open(owner, id);
+  await owner.locator('.page-header').getByRole('button', { name: 'Simge', exact: true }).click();
+  const picker = owner.getByRole('dialog', { name: 'Simge' });
+  await expect(picker.getByRole('option', { name: 'Roket', exact: true })).toBeAttached();
+  const first = picker.getByRole('option').first();
+  await first.focus();
+  const focusedName = () => owner.evaluate(() => document.activeElement?.getAttribute('aria-label'));
+  // Down from the first row moves one row down, in the same column.
+  const x0 = (await first.boundingBox())!.x;
+  await owner.keyboard.press('ArrowDown');
+  const down = owner.locator(':focus');
+  expect(Math.round((await down.boundingBox())!.x)).toBe(Math.round(x0));
+  // Into the next category: the column is kept even when the row above was short.
+  for (let i = 0; i < 40; i++) await owner.keyboard.press('ArrowDown');
+  const a = (await owner.locator(':focus').boundingBox())!;
+  expect(Math.abs(a.x - x0)).toBeLessThan(2);
+  // Tab away and back: the same option takes the focus again.
+  const name = await focusedName();
+  await owner.keyboard.press('Shift+Tab');
+  await owner.keyboard.press('Tab');
+  expect(await focusedName()).toBe(name);
+  // Simgeler: arrows on the colours select them.
+  await picker.getByRole('tab', { name: 'Simgeler' }).click();
+  await picker.getByRole('radio', { name: 'Varsayılan' }).focus();
+  await owner.keyboard.press('ArrowRight');
+  await expect(picker.getByRole('radio', { name: 'Gri' })).toHaveAttribute('aria-checked', 'true');
+  await expect(picker.getByRole('radio', { name: 'Gri' })).toBeFocused();
+  await owner.keyboard.press('Escape');
+});
+
+test('an unknown Lucide name draws the page glyph', async () => {
+  const id = await newPage('Bilinmeyen simge', { icon: 'icon:no-such-icon-xyz:blue' });
+  await open(owner, id);
+  await expect(owner.locator('.page-header .page-icon svg')).toBeVisible();
+  await expect(owner.locator(`[data-testid="page-row"][data-page-id="${id}"] .row-icon-glyph svg`).first()).toBeVisible();
+});
+
+test('an upload answer of an unexpected shape shows the unexpected-error text', async () => {
+  const id = await newPage('Tuhaf yanıt');
+  await open(owner, id);
+  await owner.route('**/api/files?**', (route) =>
+    route.request().method() === 'POST' ? route.fulfill({ status: 201, json: { file: { url: 'https://başka.example.test/x.png' } } }) : route.fallback(),
+  );
+  await owner.locator('.page-header').hover();
+  await owner.getByRole('button', { name: 'Simge ekle' }).click();
+  await owner.locator('.page-header').getByRole('button', { name: 'Simge', exact: true }).click();
+  const picker = owner.getByRole('dialog', { name: 'Simge' });
+  await picker.getByRole('tab', { name: 'Yükle' }).click();
+  const chooser = owner.waitForEvent('filechooser');
+  await picker.getByRole('button', { name: 'Görsel yükle' }).click();
+  await (await chooser).setFiles({ name: 'simge.png', mimeType: 'image/png', buffer: PNG });
+  await expect(picker.getByRole('alert')).toHaveText('Beklenmeyen bir hata oluştu.');
+  await owner.unroute('**/api/files?**');
+  await owner.keyboard.press('Escape');
+});
+
+test('an image block pasted into another page gets its own copy, which outlives the first page', async () => {
+  await ctx.grantPermissions(['clipboard-read', 'clipboard-write']);
+  const from = await newPage('Kaynak sayfa');
+  const to = await newPage('Hedef sayfa');
+  const url = await upload(from, 'taşınan.png', 'image/png', PNG);
+  await write(from, `Kaynak satırı\n\n<image src="${url}" name="taşınan.png"/>`);
+  await write(to, 'Hedef satırı');
+  await open(owner, from);
+  await blockEl(owner, 'image').locator('img').click({ position: { x: 20, y: 20 } });
+  await expect(selectedNode(owner, 'image')).toHaveCount(1);
+  await owner.keyboard.press(`${MOD}+c`);
+  await open(owner, to);
+  await caretAtEnd(owner, 'Hedef satırı');
+  await owner.keyboard.press('Enter');
+  const copied = owner.waitForResponse((r) => r.url().endsWith('/api/files/copy') && r.status() === 201, { timeout: 10_000 });
+  await owner.keyboard.press(`${MOD}+v`);
+  await copied;
+  const img = blockEl(owner, 'image').locator('img');
+  await expect(img).toHaveAttribute('src', new RegExp(`^/api/files/${to}/[0-9a-f-]{36}$`));
+  await until(() => blocksOf(to), (b) => b.some((x) => x.type === 'image' && String(x.props.url).startsWith(`/api/files/${to}/`)));
+  // The first page is deleted for good: trashed, dated 31 days back in the local D1 (only this
+  // page), then the daily cron runs at today's time and purges it with its files.
+  await apiIn(owner, 'DELETE', `/api/pages/${from}`);
+  backdateTrash(from, 31);
+  const cron = await owner.request.get(`/cdn-cgi/handler/scheduled?time=${Date.now()}`);
+  expect(cron.ok()).toBe(true);
+  // The first page's file is gone (asked on purpose: the one 404 this spec expects).
+  await expect.poll(() => owner.evaluate((u) => fetch(u, { method: 'HEAD', cache: 'no-store' }).then((r) => r.status), url)).toBe(404);
+  await owner.reload();
+  await expect(editorOf(owner)).toHaveAttribute('data-synced', 'true', { timeout: 15_000 });
+  await expect.poll(() => img.evaluate((el: HTMLImageElement) => el.complete && el.naturalWidth > 0)).toBe(true);
 });

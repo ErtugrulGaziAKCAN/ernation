@@ -1,4 +1,4 @@
-import { BLOCK_COLORS } from '@ernation/shared';
+import { ICON_COLORS, type IconColor } from '@ernation/shared';
 
 // Page icon values (Plan 3 Task 9), stored in `pages.icon` and checked again by the Worker
 // (worker/src/pages/write.ts):
@@ -9,8 +9,7 @@ import { BLOCK_COLORS } from '@ernation/shared';
 // Anything else draws the page glyph: a value another client stored is never loaded from an
 // address that is not https.
 
-export const ICON_COLORS = ['default', ...BLOCK_COLORS] as const;
-export type IconColor = (typeof ICON_COLORS)[number];
+export { ICON_COLORS, type IconColor };
 
 export type PageIconValue = { kind: 'emoji'; emoji: string } | { kind: 'icon'; name: string; color: string } | { kind: 'image'; src: string } | null;
 
@@ -39,6 +38,12 @@ export function imageSource(v: string): string | null {
   if (file) return `/api/files/${file[1]}/${file[2]}`;
   return httpsAddress(v);
 }
+
+/** True for exactly an uploaded file's address, `/api/files/<page uuid>/<file uuid>` (no other path). */
+export const isFileUrl = (v: unknown): v is string => typeof v === 'string' && FILE_URL.test(v);
+
+/** The page an uploaded file's address belongs to, or null. */
+export const filePageOf = (v: unknown): string | null => (typeof v === 'string' ? (FILE_URL.exec(v)?.[1] ?? null) : null);
 
 /** The `file:` value of an uploaded file's address (`/api/files/<page>/<file>`). */
 export function fileValue(url: string): string | null {

@@ -10,6 +10,7 @@ const api = vi.hoisted(() => ({
   putContent: vi.fn(),
   trashPage: vi.fn(),
   movePage: vi.fn(),
+  copyFile: vi.fn(),
 }));
 vi.mock('../src/api', () => ({ api }));
 vi.mock('../src/shell/tree-store', () => ({ refreshTree: vi.fn(async () => {}) }));
@@ -18,6 +19,14 @@ vi.mock('../src/ui/toast', () => ({ toast: vi.fn() }));
 const { insertChildPage, moveBlockTo, setEditorHost, turnIntoPage } = await import('../src/editor/actions');
 const { toast } = await import('../src/ui/toast');
 const { messages } = await import('../src/i18n');
+
+const HERE = '11111111-1111-4111-8111-111111111111';
+const OTHER = '22222222-2222-4222-8222-222222222222';
+const FILE = '33333333-3333-4333-8333-333333333333';
+const COPY = '44444444-4444-4444-8444-444444444444';
+const DEST = '55555555-5555-4555-8555-555555555555';
+const CHILD = '66666666-6666-4666-8666-666666666666';
+const image = (id: string, url: string): B => ({ id, type: 'image', props: { url, name: 'a.png' }, children: [] });
 
 type B = { id: string; type: string; props: Record<string, unknown>; content?: unknown; children: B[] };
 const para = (id: string, text: string, children: B[] = []): B => ({
@@ -68,6 +77,7 @@ beforeEach(() => {
   api.putContent.mockResolvedValue({ edited_at: 1 });
   api.trashPage.mockResolvedValue({});
   api.movePage.mockResolvedValue({});
+  api.copyFile.mockImplementation(async (url: string, page: string) => `/api/files/${page}/${COPY}`);
 });
 
 describe('child pages', () => {
@@ -160,5 +170,42 @@ describe('move to', () => {
     await moveBlockTo(fakeEditor(blocks) as never, 'a', { id: 'dest', title: 'Hedef' });
     expect(api.movePage).not.toHaveBeenCalled();
     expect(blocks.map((b) => b.id)).toEqual(['z']);
+  });
+});
+
+describe('files carried to another page (fix round 1, R18)', () => {
+  it('"Taşı" copies the block\'s file under the destination and sends the new address', async () => {
+    const blocks = [image('i', `/api/files/${HERE}/${FILE}`), para('z', 'Kalan')];
+    await moveBlockTo(fakeEditor(blocks) as never, 'i', { id: DEST, title: 'Hedef' });
+    expect(api.copyFile).toHaveBeenCalledWith(`/api/files/${HERE}/${FILE}`, DEST);
+    expect(api.putContent).toHaveBeenCalledWith(DEST, { mode: 'append', blocks: [image('i', `/api/files/${DEST}/${COPY}`)] });
+    expect(blocks.map((b) => b.id)).toEqual(['z']);
+  });
+
+  it('"Dönüştür › Sayfa" copies the children\'s files (nested too) under the new page', async () => {
+    api.createPage.mockResolvedValue({ id: CHILD, title: 'Sayfa olacak' });
+    const blocks = [para('a', 'Sayfa olacak', [para('c1', 'Bir', [image('i', `/api/files/${OTHER}/${FILE}`)])])];
+    await turnIntoPage(fakeEditor(blocks) as never, 'a');
+    expect(api.copyFile).toHaveBeenCalledWith(`/api/files/${OTHER}/${FILE}`, CHILD);
+    expect(api.putContent).toHaveBeenCalledWith(CHILD, { mode: 'append', blocks: [para('c1', 'Bir', [image('i', `/api/files/${CHILD}/${COPY}`)])] });
+  });
+
+  it('a failed copy shows the server\'s text and keeps the old address; files of the page itself and other sites are left alone', async () => {
+    api.copyFile.mockRejectedValue(Object.assign(new Error('Dosya alanı doldu'), { code: 'storage_full' }));
+    const own = image('o', `/api/files/${DEST}/${FILE}`);
+    const web = image('w', 'https://example.test/a.png');
+    const blocks = [image('i', `/api/files/${HERE}/${FILE}`), own, web];
+    for (const id of ['i', 'o', 'w']) await moveBlockTo(fakeEditor(blocks) as never, id, { id: DEST, title: 'Hedef' });
+    expect(api.copyFile).toHaveBeenCalledTimes(1);
+    expect(toast).toHaveBeenCalledWith(messages().errors.storage_full);
+    expect(api.putContent).toHaveBeenNthCalledWith(1, DEST, { mode: 'append', blocks: [image('i', `/api/files/${HERE}/${FILE}`)] });
+  });
+
+  it('a page\'s file: icon or cover of another page is copied under it', async () => {
+    const { carryFileValue } = await import('../src/page/file-copies');
+    expect(await carryFileValue(`file:${OTHER}/${FILE}`, HERE)).toBe(`file:${HERE}/${COPY}`);
+    expect(await carryFileValue(`file:${HERE}/${FILE}`, HERE)).toBe(`file:${HERE}/${FILE}`);
+    expect(await carryFileValue('🚀', HERE)).toBe('🚀');
+    expect(api.copyFile).toHaveBeenCalledTimes(1);
   });
 });

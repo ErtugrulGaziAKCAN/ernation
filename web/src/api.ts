@@ -162,6 +162,8 @@ export const api = {
   googleStart: (next: string) => `/auth/google/start?next=${encodeURIComponent(next)}`,
 
   tree: () => request<Tree>('GET', '/api/tree'),
+  /** A copy of another page's file under `page` (a block, icon or cover carried there): the copy's address. */
+  copyFile: (url: string, page: string) => request<{ file: { url: string } }>('POST', '/api/files/copy', { url, page }).then((r) => r.file.url),
   /** A web page's title, description, image and icon (Plan 3 Task 8); 422 link_preview_failed when it cannot be read. */
   linkPreview: (url: string) => request<LinkPreview>('GET', `/api/link-preview?url=${encodeURIComponent(url)}`),
   changes: (since: number) => request<Changes>('GET', `/api/changes?since=${since}`),

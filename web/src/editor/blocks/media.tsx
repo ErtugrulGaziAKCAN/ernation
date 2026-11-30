@@ -4,7 +4,9 @@ import { createReactBlockSpec, useUploadLoading } from '@blocknote/react';
 import { AudioLines, Download, File as FileIcon, FileType, Film, Image as ImageIcon, Maximize2, type LucideIcon } from 'lucide-react';
 import { useEffect, useRef, useState, type KeyboardEvent, type PointerEvent as ReactPointerEvent, type ReactNode } from 'react';
 import { useLocale, useT } from '../../i18n';
+import { isFileUrl } from '../../page/icons';
 import type { AnyEditor } from '../actions';
+import { mediaSrc } from '../media-url';
 import { ImageViewer } from './image-viewer';
 
 // The media blocks (parity 2.6 "Medya"; Plan 3 Task 9): image, video, audio and file, drawn
@@ -24,18 +26,11 @@ export type MediaBlock = { id: string; type: string; props: Record<string, unkno
 
 const ICONS: Record<MediaType, LucideIcon> = { image: ImageIcon, video: Film, audio: AudioLines, file: FileIcon, pdf: FileType };
 
-/** An address a media element may load or link to: this app's files, http(s), or a data image. */
-export function safeUrl(url: unknown): string | null {
-  if (typeof url !== 'string' || !url) return null;
-  if (url.startsWith('/api/files/') || /^https?:\/\//i.test(url)) return url;
-  return null;
-}
-
 /** "İndir": the file saved under its name (a same-origin download; another site's file opens in a tab). */
 export function downloadFile(url: string, name: string) {
   const a = document.createElement('a');
   a.href = url;
-  if (url.startsWith('/')) a.download = name || '';
+  if (isFileUrl(url)) a.download = name || '';
   else {
     a.target = '_blank';
     a.rel = 'noopener noreferrer';
@@ -148,7 +143,7 @@ function MediaFrame(props: { block: MediaBlock; editor: AnyEditor; type: MediaTy
   );
   return (
     <figure className="ern-media" contentEditable={false} data-testid={`media-${type}`}>
-      <div ref={frame} className={`ern-media-frame ern-media-${type}`} style={width && preview ? { width } : undefined}>
+      <div ref={frame} className={`ern-media-frame ern-media-${type}`} style={width && preview && resizable ? { width } : undefined}>
         {preview ? children : <FileBody block={block} />}
         {resizable && preview && editor.isEditable && (
           <>
@@ -165,7 +160,7 @@ function MediaFrame(props: { block: MediaBlock; editor: AnyEditor; type: MediaTy
 function ImageBody({ block, editor }: { block: MediaBlock; editor: AnyEditor }) {
   const t = useT().editor.media;
   const [viewer, setViewer] = useState(false);
-  const src = safeUrl(block.props.url);
+  const src = mediaSrc(block.props.url);
   const name = String(block.props.name ?? '');
   const alt = String(block.props.alt || name);
   const link = typeof block.props.link === 'string' && /^https?:\/\//i.test(block.props.link) ? block.props.link : null;
@@ -209,7 +204,7 @@ function useFileSize(url: string | null): number | null {
   const [size, setSize] = useState<number | null>(null);
   useEffect(() => {
     setSize(null);
-    if (!url?.startsWith('/api/files/')) return;
+    if (!isFileUrl(url)) return;
     let live = true;
     fetch(url, { method: 'HEAD', credentials: 'same-origin' })
       .then((r) => {
@@ -233,7 +228,7 @@ export function formatSize(bytes: number, locale: string): string {
 function FileBody({ block }: { block: MediaBlock }) {
   const t = useT().editor.media;
   const locale = useLocale();
-  const url = safeUrl(block.props.url);
+  const url = mediaSrc(block.props.url);
   const name = String(block.props.name || block.props.url || '');
   const size = useFileSize(url);
   return (
@@ -242,7 +237,7 @@ function FileBody({ block }: { block: MediaBlock }) {
       <span className="ern-file-name">{name}</span>
       {size !== null && <span className="ern-file-size">{formatSize(size, locale)}</span>}
       {url && (
-        <a className="ern-file-download" href={url} {...(url.startsWith('/') ? { download: name } : { target: '_blank', rel: 'noopener noreferrer' })} title={t.download}>
+        <a className="ern-file-download" href={url} {...(isFileUrl(url) ? { download: name } : { target: '_blank', rel: 'noopener noreferrer' })} title={t.download}>
           <Download size={14} aria-hidden /> {t.download}
         </a>
       )}
@@ -259,7 +254,7 @@ const as = (p: unknown) => p as RenderProps;
 
 /** Plain HTML of a media block for copying out (a link, or an image). */
 function External({ block, image }: { block: MediaBlock; image?: boolean }) {
-  const url = safeUrl(block.props.url);
+  const url = mediaSrc(block.props.url);
   if (!url) return <p />;
   const caption = String(block.props.caption ?? '');
   const body = image ? <img src={url} alt={String(block.props.alt || block.props.name || '')} /> : <a href={url}>{String(block.props.name || url)}</a>;
@@ -295,7 +290,7 @@ export const video = createReactBlockSpec(
     parse: videoParse({}),
     runsBefore: ['file'],
     render: (p) => {
-      const src = safeUrl(as(p).block.props.url);
+      const src = mediaSrc(as(p).block.props.url);
       return (
         <MediaFrame {...as(p)} type="video" resizable>
           {src && <video className="ern-media-video" src={src} controls preload="metadata" />}
@@ -313,7 +308,7 @@ export const audio = createReactBlockSpec(
     parse: audioParse(),
     runsBefore: ['file'],
     render: (p) => {
-      const src = safeUrl(as(p).block.props.url);
+      const src = mediaSrc(as(p).block.props.url);
       return (
         <MediaFrame {...as(p)} type="audio">
           {src && <audio className="ern-media-audio" src={src} controls preload="metadata" />}

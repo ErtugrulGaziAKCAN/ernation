@@ -123,7 +123,7 @@ test('Hesabım: the newbie renames themselves, picks an emoji, changes the passw
   await saved;
   await expect(win.locator('.settings-nav-me-name')).toHaveText('Yeni Üye Kişi');
   await win.getByRole('button', { name: 'Profil simgesini değiştir' }).click();
-  await newbie.getByRole('option', { name: '🦊' }).click();
+  await newbie.getByRole('option', { name: 'Tilki', exact: true }).click();
   await expect(win.locator('.settings-nav-me .avatar')).toHaveText('🦊');
 
   await win.getByRole('button', { name: 'Şifreyi değiştir' }).click();

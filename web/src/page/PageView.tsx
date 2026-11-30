@@ -8,6 +8,7 @@ import { patchLocalPage, refreshTree } from '../shell/tree-store';
 import { toast } from '../ui/toast';
 import { CoverPicker } from './CoverPicker';
 import { coverImage, coverStyle, randomCover } from './covers';
+import { carryFileValue } from './file-copies';
 import { IconPicker, randomEmoji } from './IconPicker';
 import { parseIcon } from './icons';
 import { LockBanner } from './LockBanner';
@@ -40,7 +41,9 @@ export function PageView({ page }: { page: TreePage }) {
     void loadPage(page.id);
   }, [page.id]);
 
-  const changeCover = (next: string | null) => void savePage(page.id, { cover: next });
+  // A `file:` cover or icon of another page is copied under this one first (page/file-copies.ts).
+  const changeCover = (next: string | null) => void carryFileValue(next, page.id).then((cover) => savePage(page.id, { cover }));
+  const changeIcon = (next: string | null) => void carryFileValue(next, page.id).then((icon) => setIcon(page.id, icon));
   const frame = ['page-frame', detail?.full_width && 'full', detail && detail.font !== 'default' && `font-${detail.font}`, detail?.small_text && 'small-text']
     .filter(Boolean)
     .join(' ');
@@ -103,7 +106,7 @@ export function PageView({ page }: { page: TreePage }) {
         </div>
       </div>
       {picker?.kind === 'emoji' && (
-        <IconPicker anchor={picker.anchor} pageId={page.id} hasIcon={!!page.icon} onClose={() => setPicker(null)} onPick={(v) => void setIcon(page.id, v)} />
+        <IconPicker anchor={picker.anchor} pageId={page.id} hasIcon={!!page.icon} onClose={() => setPicker(null)} onPick={changeIcon} />
       )}
       {picker?.kind === 'cover' && <CoverPicker anchor={picker.anchor} pageId={page.id} onClose={() => setPicker(null)} onPick={(v) => changeCover(v)} />}
     </div>

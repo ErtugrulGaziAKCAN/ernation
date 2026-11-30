@@ -113,7 +113,9 @@ describe('opening a page in the editor', () => {
     expect(q('[data-testid="mention"]')).toBe(3);
     expect(q('.ern-code-bar')).toBe(3);
     for (const type of ['image', 'video', 'audio', 'file', 'pdf']) expect(q(`[data-testid="media-${type}"]`), type).toBe(1);
-    expect(q('.ern-pdf-frame')).toBe(1);
+    // The fixture's PDF is on another site: a link card, not a frame (only this app's files are framed).
+    expect(q('.ern-pdf-frame')).toBe(0);
+    expect(q('[data-testid="pdf-link"]')).toBe(1);
     expect(q('[data-testid="bookmark-card"]')).toBe(1);
     // Nested numbered items take letters (depth 2 → roman numerals).
     const markers = [...dom.querySelectorAll('[data-content-type="numberedListItem"]')].map((e) => e.getAttribute('data-marker'));

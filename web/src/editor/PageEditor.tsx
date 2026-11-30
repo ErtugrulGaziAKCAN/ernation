@@ -8,7 +8,7 @@ import { SideMenuExtension } from '@blocknote/core/extensions';
 import type { CollaborationUser } from '@blocknote/core/yjs';
 import { BlockNoteView } from '@blocknote/mantine';
 import { EmojiPickerController, FormattingToolbarController, LinkToolbarController, SideMenuController, useCreateBlockNote } from '@blocknote/react';
-import { useCallback, useEffect, useState, useSyncExternalStore } from 'react';
+import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from 'react';
 import type { PageDetail, TreePage } from '../api';
 import { useLocale, useT } from '../i18n';
 import { currentUser } from '../me';
@@ -29,7 +29,8 @@ import { openRoom, type Room } from './room';
 import { FLOATING_LAYER, SlashMenu } from './SlashMenu';
 import { StatusBanner } from './StatusBanner';
 import { Toolbar } from './Toolbar';
-import { uploadFile } from './uploads';
+import { panelUploads, uploadFile } from './uploads';
+import { toast } from '../ui/toast';
 
 // The page body (spec §6 Sayfa, §9): BlockNote bound to the page's live room. Everyone in the
 // room types into one Yjs document; other people's cursors show their name while they are
@@ -125,6 +126,28 @@ function LiveEditor({ room, pageId, editable }: { room: Room; pageId: string; ed
   }, [status]);
 
   const me = currentUser();
+  // A file dropped or pasted into the page: BlockNote makes its block and drops a failed upload's
+  // error, so the hook says it (the server code's text) and takes the empty block away. The file
+  // panel reports its own uploads (`panelUploads`).
+  const created = useRef<AnyEditor | null>(null);
+  const upload = useCallback(
+    async (file: File, blockId?: string) => {
+      try {
+        return await uploadFile(pageId, file);
+      } catch (e) {
+        if (blockId && !panelUploads.has(blockId)) {
+          toast((e as Error).message);
+          setTimeout(() => {
+            const ed = created.current;
+            const block = ed?.getBlock(blockId) as { props: Record<string, unknown> } | undefined;
+            if (ed && block && !block.props.url) ed.removeBlocks([blockId]);
+          });
+        }
+        throw e;
+      }
+    },
+    [pageId],
+  );
   const editor = useCreateBlockNote(
     editorOptions({
       locale,
@@ -134,10 +157,11 @@ function LiveEditor({ room, pageId, editable }: { room: Room; pageId: string; ed
       fragment: room.fragment,
       user: { name: me?.name ?? '', color: avatarColor(me?.id ?? '') },
       renderCursor,
-      uploadFile: (file) => uploadFile(pageId, file),
+      uploadFile: upload,
     }),
     [room, locale],
   );
+  created.current = editor as unknown as AnyEditor;
 
   const [popup, setPopup] = useState<EditorPopup | null>(null);
   const closePopup = useCallback(() => {

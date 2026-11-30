@@ -56,19 +56,42 @@ const emojiSearch = () => import('@blocknote/core/emoji-data').then((m) => m.sea
 
 const LUCIDE_PAGE = 96;
 
-/** Arrow keys move the focus through the options of a grid (`columns` wide); Home and End jump. */
-function gridKeys(columns: number) {
-  return (e: KeyboardEvent<HTMLElement>) => {
-    const options = [...e.currentTarget.querySelectorAll<HTMLElement>('[role="option"], [role="radio"]')];
-    const i = options.indexOf(document.activeElement as HTMLElement);
-    if (i < 0) return;
-    const step = { ArrowRight: 1, ArrowLeft: -1, ArrowDown: columns, ArrowUp: -columns } as Record<string, number>;
-    let next = e.key in step ? i + step[e.key]! : e.key === 'Home' ? 0 : e.key === 'End' ? options.length - 1 : -1;
-    if (next < 0 && e.key in step) next = i;
-    if (next < 0 || next >= options.length) return;
-    e.preventDefault();
-    options[next]!.focus();
-  };
+/** Where vertical arrow moves aim, per grid: the column the move started from (kept across short rows). */
+const goalX = new WeakMap<Element, number>();
+
+/**
+ * Arrow keys move the focus through a grid of options: ←/→ to the previous or next one, ↑/↓ to
+ * the nearest option in the row above or below, by position on screen, so a category's short
+ * last row does not shift the column (the column of the first vertical move is kept); Home and
+ * End jump to the ends.
+ */
+function gridKeys(e: KeyboardEvent<HTMLElement>) {
+  const grid = e.currentTarget;
+  const options = [...grid.querySelectorAll<HTMLElement>('[role="option"]')];
+  const i = options.indexOf(document.activeElement as HTMLElement);
+  if (i < 0) return;
+  let next = -1;
+  if (e.key === 'ArrowRight') next = Math.min(i + 1, options.length - 1);
+  else if (e.key === 'ArrowLeft') next = Math.max(i - 1, 0);
+  else if (e.key === 'Home') next = 0;
+  else if (e.key === 'End') next = options.length - 1;
+  else if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+    const down = e.key === 'ArrowDown';
+    const here = options[i]!.getBoundingClientRect();
+    const x = goalX.get(grid) ?? here.left + here.width / 2;
+    goalX.set(grid, x);
+    const rows = options.map((o) => o.getBoundingClientRect());
+    const beyond = rows.map((r, k) => ({ r, k })).filter(({ r }) => (down ? r.top > here.top + here.height / 2 : r.top < here.top - here.height / 2));
+    if (!beyond.length) return;
+    const rowTop = down ? Math.min(...beyond.map((b) => b.r.top)) : Math.max(...beyond.map((b) => b.r.top));
+    const row = beyond.filter((b) => Math.abs(b.r.top - rowTop) < 2);
+    next = row.reduce((best, b) => (Math.abs(b.r.left + b.r.width / 2 - x) < Math.abs(best.r.left + best.r.width / 2 - x) ? b : best)).k;
+  }
+  if (next < 0) return;
+  if (e.key !== 'ArrowDown' && e.key !== 'ArrowUp') goalX.delete(grid);
+  e.preventDefault();
+  options[next]!.focus();
+  options[next]!.scrollIntoView({ block: 'nearest' });
 }
 
 type Tab = 'emoji' | 'icons' | 'upload' | 'link';
@@ -136,11 +159,14 @@ function EmojiPanel({ m, hasIcon, onPick }: { m: Messages; hasIcon: boolean; onP
     if (found) return [{ key: 'found', label: m.emoji.title, emojis: found }];
     return data.categories.map((c) => ({ key: String(c.index), label: c.label, emojis: data.emojis.filter((e) => e.category === c.index) })).filter((g) => g.emojis.length);
   }, [data, found, m]);
+  // The option Tab comes back to: the one last focused (else the first).
+  const [stop, setStop] = useState<string | null>(null);
   const random = () => {
     const list = data?.emojis;
     onPick(list?.length ? list[Math.floor(Math.random() * list.length)]!.emoji : randomEmoji());
   };
   let first = true;
+  const stopShown = !!stop && groups.some((g) => g.emojis.some((e) => e.emoji === stop));
   return (
     <>
       <div className="picker-head">
@@ -164,7 +190,7 @@ function EmojiPanel({ m, hasIcon, onPick }: { m: Messages; hasIcon: boolean; onP
           )}
         </span>
       </div>
-      <div className="emoji-scroll" role="listbox" aria-label={m.emoji.title} onKeyDown={gridKeys(12)}>
+      <div className="emoji-scroll" role="listbox" aria-label={m.emoji.title} onKeyDown={gridKeys}>
         {groups.every((g) => !g.emojis.length) && <div className="picker-empty">{m.emoji.noResults}</div>}
         {groups.map((g) => (
           <div key={g.key} role="group" aria-label={g.label}>
@@ -175,10 +201,21 @@ function EmojiPanel({ m, hasIcon, onPick }: { m: Messages; hasIcon: boolean; onP
             )}
             <div className="emoji-grid">
               {g.emojis.map((e) => {
-                const tabIndex = first ? 0 : -1;
+                const tabIndex = (stopShown ? e.emoji === stop : first) ? 0 : -1;
                 first = false;
                 return (
-                  <button key={e.emoji} type="button" role="option" aria-selected={false} tabIndex={tabIndex} className="emoji-cell" aria-label={e.emoji} title={e.label} onClick={() => onPick(e.emoji)}>
+                  <button
+                    key={e.emoji}
+                    type="button"
+                    role="option"
+                    aria-selected={false}
+                    tabIndex={tabIndex}
+                    className="emoji-cell"
+                    aria-label={e.label}
+                    title={e.label}
+                    onFocus={() => setStop(e.emoji)}
+                    onClick={() => onPick(e.emoji)}
+                  >
                     {e.emoji}
                   </button>
                 );
@@ -218,12 +255,28 @@ function IconsPanel({ m, onPick }: { m: Messages; onPick: (v: string) => void })
     return () => watch.disconnect();
   }, [names]);
   const colorName = (c: IconColor) => (c === 'default' ? m.emoji.default : m.colors[c]);
+  const [stop, setStop] = useState<string | null>(null);
+  const stopShown = !!stop && matches.slice(0, limit).includes(stop);
   return (
     <>
       <div className="picker-head">
         <input type="search" className="text-input picker-search" aria-label={m.emoji.filter} placeholder={m.emoji.filter} value={query} autoFocus onChange={(e) => setQuery(e.target.value)} />
       </div>
-      <div className="icon-colors" role="radiogroup" aria-label={m.emoji.color} onKeyDown={gridKeys(ICON_COLORS.length)}>
+      <div
+        className="icon-colors"
+        role="radiogroup"
+        aria-label={m.emoji.color}
+        onKeyDown={(e) => {
+          // Radio buttons: an arrow moves to the next colour and selects it.
+          const step = e.key === 'ArrowRight' || e.key === 'ArrowDown' ? 1 : e.key === 'ArrowLeft' || e.key === 'ArrowUp' ? -1 : 0;
+          if (!step) return;
+          e.preventDefault();
+          const group = e.currentTarget;
+          const next = ICON_COLORS[(ICON_COLORS.indexOf(color) + step + ICON_COLORS.length) % ICON_COLORS.length]!;
+          setColor(next);
+          requestAnimationFrame(() => group.querySelector<HTMLElement>(`[data-color="${next}"]`)?.focus());
+        }}
+      >
         {ICON_COLORS.map((c) => (
           <button
             key={c}
@@ -239,7 +292,7 @@ function IconsPanel({ m, onPick }: { m: Messages; onPick: (v: string) => void })
           />
         ))}
       </div>
-      <div className="icon-scroll" role="listbox" aria-label={m.emoji.tabs.icons} onKeyDown={gridKeys(12)}>
+      <div className="icon-scroll" role="listbox" aria-label={m.emoji.tabs.icons} onKeyDown={gridKeys}>
         {names && !matches.length && <div className="picker-empty">{m.emoji.noResults}</div>}
         <div className="emoji-grid">
           {matches.slice(0, limit).map((name, i) => (
@@ -248,7 +301,8 @@ function IconsPanel({ m, onPick }: { m: Messages; onPick: (v: string) => void })
               type="button"
               role="option"
               aria-selected={false}
-              tabIndex={i === 0 ? 0 : -1}
+              tabIndex={(stopShown ? name === stop : i === 0) ? 0 : -1}
+              onFocus={() => setStop(name)}
               className="emoji-cell icon-cell"
               aria-label={name}
               title={name}
@@ -279,6 +333,7 @@ export function UploadPanel({ hint, pageId, onPick }: { hint: string; pageId: st
     try {
       const v = fileValue(await uploadFile(pageId, file));
       if (v) onPick(v);
+      else setError(m.unexpected);
     } catch (e) {
       setError((e as Error).message);
     } finally {

@@ -7,26 +7,18 @@ import { Popover } from '../ui/Popover';
 import { TabStrip } from '../ui/TabStrip';
 import type { AnyEditor } from './actions';
 import { MEDIA_TYPES, type MediaType } from './blocks/media';
+import { typedMediaUrl } from './media-url';
+import { panelUploads } from './uploads';
 
 // The file panel of a media block (Plan 3 Task 9), in place of BlockNote's: it opens when an
 // empty image, video, audio, file or PDF block is inserted or clicked, and from the toolbar's
 // "Değiştir". "Yükle" sends the chosen file through the editor's `uploadFile` (uploads.ts: the
 // per-file limit is checked first, a server refusal shows its own text); "Bağlantı" takes an
-// http(s) address ("Bağlantıyı yapıştırın"). Our Popover: focus inside, Esc and a press outside
+// https address ("Bağlantıyı yapıştırın"; anything else: "Geçerli bir https bağlantısı yapıştırın."). Our Popover: focus inside, Esc and a press outside
 // close it, and the caret goes back to the text.
 
 const ACCEPT: Record<MediaType, string> = { image: 'image/*', video: 'video/*', audio: 'audio/*', file: '*/*', pdf: 'application/pdf' };
 
-/** An http(s) address typed or pasted into "Bağlantı", or null. */
-function mediaUrl(typed: string): string | null {
-  const v = typed.trim();
-  try {
-    const u = new URL(v);
-    return (u.protocol === 'https:' || u.protocol === 'http:') && u.hostname ? v : null;
-  } catch {
-    return null;
-  }
-}
 
 export function MediaPanel({ editor }: { editor: AnyEditor }) {
   const blockId = useExtensionState(FilePanelExtension, { editor }) as string | undefined;
@@ -52,6 +44,8 @@ function Panel({ editor, blockId, type }: { editor: AnyEditor; blockId: string; 
     if (!file || !editor.uploadFile) return;
     setError(null);
     setBusy(true);
+    // The panel shows a failure itself: the editor's upload hook (PageEditor) leaves it alone.
+    panelUploads.add(blockId);
     try {
       const got = await editor.uploadFile(file, blockId);
       const src = typeof got === 'string' ? got : '';
@@ -60,14 +54,15 @@ function Panel({ editor, blockId, type }: { editor: AnyEditor; blockId: string; 
     } catch (e) {
       setError((e as Error).message || m.unexpected);
     } finally {
+      panelUploads.delete(blockId);
       setBusy(false);
       if (input.current) input.current.value = '';
     }
   };
   const embed = () => {
-    const v = mediaUrl(url);
+    const v = typedMediaUrl(url);
     if (!v) {
-      setError(t.invalidLink);
+      setError(m.emoji.invalidLink);
       return;
     }
     if (editor.getBlock(blockId)) editor.updateBlock(blockId, { props: { url: v, name: filenameFromURL(v) } } as never);

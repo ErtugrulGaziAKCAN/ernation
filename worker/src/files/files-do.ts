@@ -108,6 +108,20 @@ export class Files extends DurableObject {
     return this.ctx.storage.sql.exec('DELETE FROM chunks WHERE page_id IN (SELECT value FROM json_each(?)) RETURNING i', JSON.stringify(pageIds)).toArray().length;
   }
 
+  /**
+   * Copies file `fromFileId`'s chunks as file `toFileId` of page `toPageId` (a file carried to
+   * another page: POST /api/files/copy). One statement; the number of chunks copied (0 when the
+   * file has none).
+   */
+  async copy(fromFileId: string, toFileId: string, toPageId: string): Promise<number> {
+    return this.ctx.storage.sql.exec(
+      'INSERT INTO chunks (file_id, page_id, i, data) SELECT ?, ?, i, data FROM chunks WHERE file_id = ? ORDER BY i RETURNING i',
+      toFileId,
+      toPageId,
+      fromFileId,
+    ).toArray().length;
+  }
+
   /** Deletes one file's chunks (a failed or abandoned upload). */
   async deleteFile(fileId: string): Promise<void> {
     this.drop(fileId);

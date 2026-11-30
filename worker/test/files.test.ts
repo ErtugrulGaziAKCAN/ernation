@@ -554,3 +554,106 @@ describe('purge and settings', () => {
     }
   });
 });
+
+describe('HEAD and copies (Plan 3 Task 9 fix round 1)', () => {
+  it('HEAD answers from the files row with the GET headers and never calls the Files object', async () => {
+    const page = await shared();
+    const f = await uploaded(editor, page, bytes(3000), { name: 'özet.pdf', mime: 'application/pdf' });
+    const get = vi.spyOn(Files.prototype, 'get');
+    try {
+      const res = await SELF.fetch(ORIGIN + f.url, { method: 'HEAD', headers: { cookie: viewer.cookie } });
+      expect(res.status).toBe(200);
+      expect(res.headers.get('content-length')).toBe('3000');
+      expect(res.headers.get('content-type')).toBe('application/pdf');
+      expect(res.headers.get('content-security-policy')).toBe("default-src 'none'; frame-ancestors 'self'");
+      expect(res.headers.get('cache-control')).toBe('private, max-age=31536000, immutable');
+      expect(await res.text()).toBe('');
+      expect(get).not.toHaveBeenCalled();
+      // Access is checked as for GET.
+      expect((await SELF.fetch(ORIGIN + f.url, { method: 'HEAD', headers: { cookie: stranger.cookie } })).status).toBe(404);
+    } finally {
+      get.mockRestore();
+    }
+  });
+
+  const copy = (who: Who, body: unknown) =>
+    SELF.fetch(`${ORIGIN}/api/files/copy`, { method: 'POST', headers: { cookie: who.cookie, 'content-type': 'application/json' }, body: JSON.stringify(body) });
+
+  it('copy: the same bytes under the target page, counted once more in files_bytes', async () => {
+    const from = await shared();
+    const to = await shared();
+    const data = bytes(MB + 1234, 3);
+    const f = await uploaded(editor, from, data, { name: 'harita.png', mime: 'image/png' });
+    const before = await filesBytes();
+    const res = await copy(editor, { url: f.url, page: to });
+    expect(res.status).toBe(201);
+    const made = ((await res.json()) as { file: Uploaded }).file;
+    expect(made).toMatchObject({ name: 'harita.png', mime: 'image/png', size: data.byteLength });
+    expect(made.url).toBe(`/api/files/${to}/${made.id}`);
+    expect(made.id).not.toBe(f.id);
+    expect(await filesBytes()).toBe(before + data.byteLength);
+    expect(await chunkCount({ file: made.id })).toBe(2);
+    const got = await download(viewer, made.url);
+    expect(new Uint8Array(await got.arrayBuffer())).toEqual(data);
+    // The copy outlives the origin's purge.
+    const now = Date.now();
+    await e.DB.prepare('UPDATE pages SET trashed_at = ? WHERE id = ?').bind(now - 40 * 86_400_000, from).run();
+    await purgeTrash(e.DB, now);
+    await drainRoomPurges(e, now);
+    expect((await download(viewer, f.url)).status).toBe(404);
+    expect(new Uint8Array(await (await download(viewer, made.url)).arrayBuffer())).toEqual(data);
+  });
+
+  it('copy needs content-write on the target page and view on the source page', async () => {
+    const from = await pageFor([[editor, 'edit_content'], [viewer, 'view']]);
+    const to = await pageFor([[editor, 'view'], [viewer, 'edit_content']]);
+    const hidden = await pageFor([[editor, 'edit_content']]);
+    const f = await uploaded(editor, from, bytes(10));
+    const g = await uploaded(editor, hidden, bytes(10));
+    const before = await filesBytes();
+    expect(await errorOf(await copy(editor, { url: f.url, page: to }))).toMatchObject({ status: 403, code: 'forbidden' });
+    // The viewer may read the source and write the target.
+    expect((await copy(viewer, { url: f.url, page: to })).status).toBe(201);
+    // A source page the caller cannot see is not found, like its files.
+    expect(await errorOf(await copy(viewer, { url: g.url, page: to }))).toMatchObject({ status: 404, code: 'file_not_found' });
+    expect(await errorOf(await copy(viewer, { url: `/api/files/${from}/${g.id}`, page: to }))).toMatchObject({ status: 404, code: 'file_not_found' });
+    for (const url of ['https://example.test/a.png', `/api/files/${from}/../${f.id}`, 42]) {
+      expect(await errorOf(await copy(viewer, { url, page: to }))).toMatchObject({ status: 400, code: 'invalid_file' });
+    }
+    expect(await errorOf(await copy(stranger, { url: f.url, page: to }))).toMatchObject({ status: 404, code: 'page_not_found' });
+    expect(await filesBytes()).toBe(before + 10);
+  });
+
+  it('copy reserves quota like an upload: file_too_large and storage_full, nothing counted', async () => {
+    const from = await shared();
+    const to = await shared();
+    const f = await uploaded(editor, from, bytes(2 * MB));
+    const before = await filesBytes();
+    await setMeta('max_file_mb', '1');
+    try {
+      expect(await errorOf(await copy(editor, { url: f.url, page: to }))).toMatchObject({ status: 413, code: 'file_too_large', params: { max: 1 } });
+    } finally {
+      await setMeta('max_file_mb', '20');
+    }
+    const real = await filesBytes();
+    await setMeta('files_bytes', String(FILES_TOTAL_BYTES - MB));
+    try {
+      expect(await errorOf(await copy(editor, { url: f.url, page: to }))).toMatchObject({ status: 413, code: 'storage_full' });
+      expect(await filesBytes()).toBe(FILES_TOTAL_BYTES - MB);
+    } finally {
+      await setMeta('files_bytes', String(real));
+    }
+    expect(await filesBytes()).toBe(before);
+    expect(await fileRows(to)).toEqual([]);
+  });
+
+  it('Files.copy copies every chunk under the new id and page', async () => {
+    const page = await shared();
+    const f = await uploaded(editor, page, bytes(2 * MB + 5));
+    const n = await stub().copy(f.id, 'kopya-1', 'hedef-sayfa');
+    expect(n).toBe(3);
+    expect(await chunkCount({ file: 'kopya-1' })).toBe(3);
+    expect(await chunkCount({ page: 'hedef-sayfa' })).toBe(3);
+    expect(await stub().copy('yok', 'kopya-2', 'hedef-sayfa')).toBe(0);
+  });
+});
