@@ -355,14 +355,21 @@ class Checker {
       return this.checkAll(n.args, scope);
     }
     const { params } = fn;
+    // Lenient only: after an arity or parameter error, `returns` would read arguments its
+    // signature promises, so the call is typed any instead (its arguments are still checked).
+    let signatureFailed = false;
     if (params !== 'variadic' && n.args.length !== params.length) {
       this.fail({ code: 'type', params: { name: n.name, expected: String(params.length), got: String(n.args.length) } });
+      signatureFailed = true;
     }
     const at = fn.lambda !== undefined && fn.lambda < n.args.length ? fn.lambda : -1;
     const typed: (Typed | null)[] = n.args.map((a, i) => (i === at ? null : this.check(a, scope)));
     const param = (i: number, t: FType) => {
       const p = params === 'variadic' ? undefined : params[i];
-      if (p !== undefined && !assignable(t, p)) this.mismatch(typeName(p), t, n.name);
+      if (p !== undefined && !assignable(t, p)) {
+        this.mismatch(typeName(p), t, n.name);
+        signatureFailed = true;
+      }
     };
     typed.forEach((a, i) => a && param(i, a.t));
     let lambda: { arg: number; current: number; index: number } | null = null;
@@ -377,7 +384,7 @@ class Checker {
       lambda = { arg: at, current, index };
     }
     const args = typed as Typed[];
-    let returned = fn.returns(args.map((a) => a.t));
+    let returned = signatureFailed ? 'any' : fn.returns(args.map((a) => a.t));
     if (isFormulaError(returned)) {
       this.fail(returned);
       returned = 'any';

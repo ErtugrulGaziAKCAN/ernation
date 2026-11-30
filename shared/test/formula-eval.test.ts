@@ -290,6 +290,26 @@ describe('renameInFormula', () => {
     expect(rename('bilinmeyen().prop("Eski") + prop("Eski")')).toBe('bilinmeyen().prop("Eski") + prop("Yeni")');
   });
 
+  describe('with the function library', () => {
+    const libEnv = createTypeEnv(OWN, SCHEMAS);
+    const rename = (s: string) => renameInFormula(s, libEnv, { db: OWN, from: 'Eski', to: 'Yeni' });
+
+    it.each(['equal(1)', 'unequal()', 'larger(1)', 'largerEq(1, 2, 3)', 'smaller()', 'smallerEq(1)', 'add(1)', 'length()', 'toNumber()', 'map([1])'])(
+      'renames past a call with the wrong arity: %s',
+      (call) => {
+        const src = `${call} + prop("Eski")`;
+        expect(compileFormula(src, libEnv)).toMatchObject({ ok: false, error: { code: 'type' } });
+        expect(rename(src)).toBe(`${call} + prop("Yeni")`);
+      },
+    );
+
+    it.each(['sqrt("a")', 'map(1, current)', 'equal(prop("Eski"))'])('renames past a call with a bad argument: %s', (call) => {
+      const src = `${call} + prop("Eski")`;
+      expect(compileFormula(src, libEnv)).toMatchObject({ ok: false, error: { code: 'type' } });
+      expect(rename(src)).toBe(`${call.replace('"Eski"', '"Yeni"')} + prop("Yeni")`);
+    });
+  });
+
   it('leaves text that does not parse unchanged', () => {
     expect(renameInFormula('prop("Eski") +', env, { db: OWN, from: 'Eski', to: 'Yeni' }, registry)).toBe('prop("Eski") +');
   });
