@@ -112,7 +112,7 @@ export const mcpApi = {
     try {
       const me = await callerOf(env.DB, ctx.props, ctx.auth);
       if (!me) return invalidToken(origin);
-      callers.set(request, { db: env.DB, me, origin });
+      callers.set(request, { db: env.DB, me, origin, env, waitUntil: (p) => ctx.waitUntil(p) });
       return await handler(request, env, ctx);
     } catch (e) {
       // D1 down while resolving the caller, or a failure the SDK let through: JSON, never the platform's page.

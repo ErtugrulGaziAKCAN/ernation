@@ -4,6 +4,9 @@ import { runTool, TOOL_NAMES } from '../src/mcp/tools';
 import type { AuthUser } from '../src/auth/session';
 import { bootstrapOwner, countingDb, createTeamspace, insertPage, mintToken, newUser, ORIGIN, send, UUID_V4, type Who } from './helpers';
 import { call, initialize, ok, refused, rpc } from './mcp-helpers';
+import { blocksToText, readBlocks, writeBlocks, type Block } from '@ernation/shared';
+import type { Env } from '../src/env';
+import { connectRoom, until } from './room-client';
 
 // The MCP connector (Task 17, spec §8): every tool runs with the connecting
 // person's permissions, through the same functions as the REST routes. A page
@@ -259,6 +262,104 @@ describe('tools run as the connecting person', () => {
   });
 });
 
+describe('page content', () => {
+  const para = (text: string): Block => ({ id: crypto.randomUUID(), type: 'paragraph', props: {}, content: [{ type: 'text', text, styles: {} }], children: [] });
+  const newPage = async (title: string) => (await ok(memberToken, 'create-pages', { parent: { type: 'teamspace', id: genel }, pages: [{ title }] })).pages[0].id as string;
+
+  it('fetch returns the page body as ErNation markdown with edited_at', async () => {
+    const id = await newPage('Gövdeli');
+    const empty = await ok(memberToken, 'fetch', { id });
+    expect(empty.content).toBe('');
+    expect(new Date(empty.edited_at).toISOString()).toBe(empty.edited_at);
+    expect(empty).not.toHaveProperty('note');
+    const md = '# Başlık\n<details><summary>Açılır</summary>\n\tİç satır\n</details>\nRenkli {color="red"}';
+    await ok(memberToken, 'update-page', { id, content: { mode: 'replace', markdown: md } });
+    const page = await ok(memberToken, 'fetch', { id });
+    expect(page.content).toBe(md);
+    expect(Date.parse(page.edited_at)).toBeGreaterThan(Date.parse(empty.edited_at) - 1);
+  });
+
+  it('update-page append', async () => {
+    const id = await newPage('Eklemeli');
+    await ok(memberToken, 'update-page', { id, content: { mode: 'replace', markdown: 'Bir.' } });
+    const r = await ok(memberToken, 'update-page', { id, content: { mode: 'append', markdown: 'İki.' } });
+    expect(r.page).toMatchObject({ id, title: 'Eklemeli' });
+    expect(Number.isNaN(Date.parse(r.edited_at))).toBe(false);
+    expect((await ok(memberToken, 'fetch', { id })).content).toBe('Bir.\nİki.');
+    // Title and content in one call.
+    const both = await ok(memberToken, 'update-page', { id, title: 'Yeni ad', content: { mode: 'append', markdown: 'Üç.' } });
+    expect(both.page.title).toBe('Yeni ad');
+    expect((await ok(memberToken, 'fetch', { id })).content).toBe('Bir.\nİki.\nÜç.');
+  });
+
+  it('replace with a stale if_unchanged_since is refused with page_conflict and the current markdown', async () => {
+    const id = await newPage('Çakışma');
+    await ok(memberToken, 'update-page', { id, content: { mode: 'replace', markdown: 'AI okudu.' } });
+    const fetched = await ok(memberToken, 'fetch', { id });
+    // A person types in the open editor after the AI read the page.
+    const person = await connectRoom(id, { cookie: member.cookie });
+    await person.synced;
+    writeBlocks(person.doc, [para('Kişi yazdı.')], 'append');
+    await person.roundTrip();
+    const r = await call(memberToken, 'update-page', { id, content: { mode: 'replace', markdown: 'AI hepsini sildi.' }, if_unchanged_since: fetched.edited_at });
+    expect(r.isError, r.text).toBe(true);
+    expect(r.data.error.code).toBe('page_conflict');
+    expect(r.data.current_markdown).toBe('AI okudu.\nKişi yazdı.');
+    expect(Date.parse(r.data.edited_at)).toBeGreaterThan(Date.parse(fetched.edited_at));
+    // Nothing was lost; with the new edited_at the replace goes through.
+    expect(blocksToText(readBlocks(person.doc))).toContain('Kişi yazdı.');
+    await ok(memberToken, 'update-page', { id, content: { mode: 'replace', markdown: 'AI birleştirdi.' }, if_unchanged_since: r.data.edited_at });
+    await until(() => blocksToText(readBlocks(person.doc)) === 'AI birleştirdi.', 3000, 'the replace in the editor');
+    person.close();
+  });
+
+  it('replace without if_unchanged_since merges into the open room', async () => {
+    const id = await newPage('Birleşen');
+    const person = await connectRoom(id, { cookie: member.cookie });
+    await person.synced;
+    writeBlocks(person.doc, [para('Önceki.')], 'append');
+    await person.roundTrip();
+    await ok(memberToken, 'update-page', { id, content: { mode: 'replace', markdown: 'AI yazdı.' } });
+    await until(() => blocksToText(readBlocks(person.doc)) === 'AI yazdı.', 3000, 'the replace');
+    // The person keeps typing on top of it; the room takes it without a crash.
+    writeBlocks(person.doc, [para('Sonraki.')], 'append');
+    await person.roundTrip();
+    person.close();
+    await until(async () => (await ok(memberToken, 'fetch', { id })).content === 'AI yazdı.\nSonraki.', 3000, 'the D1 copy after leaving');
+  });
+
+  it('create-pages with content', async () => {
+    const r = await ok(memberToken, 'create-pages', {
+      parent: { type: 'teamspace', id: genel },
+      pages: [{ title: 'İçerikli', content: '- bir\n- iki' }, { title: 'Boş' }],
+    });
+    expect((await ok(memberToken, 'fetch', { id: r.pages[0].id })).content).toBe('- bir\n- iki');
+    expect((await ok(memberToken, 'fetch', { id: r.pages[1].id })).content).toBe('');
+    // A child page appears in its parent's body as a subpage block.
+    const parent = r.pages[1].id;
+    const kids = await ok(memberToken, 'create-pages', { parent: { type: 'page', id: parent }, pages: [{ title: 'Alt 1' }, { title: 'Alt 2', content: 'Alt içerik' }] });
+    await until(async () => {
+      const c = (await ok(memberToken, 'fetch', { id: parent })).content as string;
+      return c.includes(kids.pages[0].id) && c.includes(kids.pages[1].id);
+    }, 3000, 'the subpage blocks');
+    expect((await ok(memberToken, 'fetch', { id: kids.pages[1].id })).content).toBe('Alt içerik');
+    expect(await refused(memberToken, 'create-pages', { parent: { type: 'private' }, pages: [{ title: 'Çok', content: 'a'.repeat(200_001) }] })).toBe('content_too_large');
+  });
+
+  it('a view-level agent gets forbidden', async () => {
+    expect(await refused(viewerToken, 'update-page', { id: sharedChild, content: { mode: 'append', markdown: 'x' } })).toBe('forbidden');
+    expect((await ok(viewerToken, 'fetch', { id: sharedChild })).content).toBe('');
+  });
+
+  it('a locked page refuses content; a bad if_unchanged_since is invalid_request', async () => {
+    const id = await newPage('Kilitli içerik');
+    await ok(memberToken, 'update-page', { id, locked: true });
+    expect(await refused(memberToken, 'update-page', { id, content: { mode: 'append', markdown: 'x' } })).toBe('page_locked');
+    await ok(memberToken, 'update-page', { id, locked: false });
+    expect(await refused(memberToken, 'update-page', { id, content: { mode: 'append', markdown: 'x' }, if_unchanged_since: 'dün' })).toBe('invalid_request');
+  });
+});
+
 describe('read cost per tool (spec §12)', () => {
   it('measures rows_read and stays bounded with 400 pages in the workspace', async () => {
     const lots = await createTeamspace(owner, 'Kalabalık', 'open');
@@ -269,7 +370,7 @@ describe('read cost per tool (spec §12)', () => {
     const me: AuthUser = { id: member.id, email: 'member@mcp.test', name: 'Üye', role: 'member', status: 'active', via: 'token', connection: { id: `t:${crypto.randomUUID()}`, label: 'Ölçüm' } };
     const measure = async (name: string, args: Record<string, unknown>) => {
       const counting = countingDb(env.DB);
-      const out = await runTool({ db: counting.db, me, origin: ORIGIN }, name, args);
+      const out = await runTool({ db: counting.db, me, origin: ORIGIN, env: { ...(env as unknown as Env), DB: counting.db }, waitUntil: () => {} }, name, args);
       expect(out.isError, JSON.stringify(out)).toBe(false);
       return counting.rowsRead();
     };
@@ -283,6 +384,8 @@ describe('read cost per tool (spec §12)', () => {
       'list-users': await measure('list-users', {}),
       'create-pages': await measure('create-pages', { parent: { type: 'teamspace', id: genel }, pages: [{ title: 'Yeni' }] }),
       'update-page': await measure('update-page', { id: mine, title: 'Ölçülen ad' }),
+      'update-page content append': await measure('update-page', { id: mine, content: { mode: 'append', markdown: 'Ölçülen satır.' } }),
+      'fetch with content': await measure('fetch', { id: mine }),
     };
     console.log('MCP rows_read', JSON.stringify(rows));
     // Search reads at most its 200 FTS candidates plus the caller's ACLs, never every page.
@@ -290,7 +393,8 @@ describe('read cost per tool (spec §12)', () => {
     expect(rows.fetch).toBeLessThan(200);
     // get-teamspace lists at most 100 top pages and stops reading there (400 in this teamspace).
     expect(rows['get-teamspace']).toBeLessThan(600);
-    for (const k of ['get-self', 'list-teamspaces', 'get-share', 'list-users', 'create-pages', 'update-page']) expect(rows[k], k).toBeLessThan(300);
+    expect(rows['fetch with content']).toBeLessThan(200);
+    for (const k of ['get-self', 'list-teamspaces', 'get-share', 'list-users', 'create-pages', 'update-page', 'update-page content append']) expect(rows[k], k).toBeLessThan(300);
   });
 });
 
@@ -330,7 +434,7 @@ describe('search is bounded and never crowded out by hidden pages', () => {
     await bulk(3000, 'Belge', { teamspace: ts }, owner.id);
     for (const [query, max] of [['bel', 400], ['belge', 400], ['belge 17', 400]] as const) {
       const counting = countingDb(env.DB);
-      const out = await runTool({ db: counting.db, me: me(), origin: ORIGIN }, 'search', { query });
+      const out = await runTool({ db: counting.db, me: me(), origin: ORIGIN, env: env as unknown as Env, waitUntil: () => {} }, 'search', { query });
       expect(out.isError, JSON.stringify(out)).toBe(false);
       const n = JSON.parse(out.content[0]!.text).results.length;
       console.log('search rows_read', query, counting.rowsRead(), 'results', n);

@@ -1,4 +1,7 @@
-import { parseBlocks, readBlocks, writeBlocks, MAX_CONTENT_JSON_BYTES } from '@ernation/shared';
+import {
+  blocksToMarkdown, FRAGMENT, markdownToBlocks, MAX_CONTENT_JSON_BYTES, MAX_MARKDOWN_CHARS, parseBlocks, readBlocks, structureProblem, writeBlocks,
+  type Block,
+} from '@ernation/shared';
 import * as decoding from 'lib0/decoding';
 import * as encoding from 'lib0/encoding';
 import { getServerByName, type Connection, type ConnectionContext, type WSMessage } from 'partyserver';
@@ -8,7 +11,7 @@ import * as syncProtocol from 'y-protocols/sync';
 import * as Y from 'yjs';
 import type { Env } from '../env';
 import { checkRoomAccessMany, IDENTITY_HEADER, parseIdentity, roomWrite, type RoomIdentity } from './access';
-import { flushStatements } from './flush';
+import { copyFits, flushStatements } from './flush';
 import { dueWork, newClock, nextAlarm, type RoomClock } from './schedule';
 import { roomTiming, type RoomTiming } from './timing';
 
@@ -33,7 +36,27 @@ const MAX_TRIES = 3;
 const TOO_BIG = /TOOBIG|too big/i;
 
 type Due = { flushed: boolean; snapshot: boolean };
-const NOTHING: Due = { flushed: false, snapshot: false };
+/** What one run did; `tooLarge`: the D1 copy was given up (too large, unreadable or refused by D1). */
+type Run = Due & { tooLarge: boolean };
+const NOTHING: Run = { flushed: false, snapshot: false, tooLarge: false };
+
+/** A content write from outside an open editor (REST, MCP, a new child page; spec §8). */
+export type WriteContentRequest = {
+  mode: 'replace' | 'append';
+  /** ErNation markdown (converted in the room, so the Worker's CPU stays small)… */
+  markdown?: string;
+  /** …or BlockNote blocks, untrusted JSON checked here. Exactly one of the two. */
+  blocks?: unknown[];
+  /** The user the write is attributed to. */
+  actor: string;
+  /** Refuse with `page_conflict` when the content changed after this time (ms). */
+  ifUnchangedSince?: number;
+};
+
+export type WriteContentResult =
+  | { ok: true; editedAt: number }
+  | { ok: false; code: 'page_conflict'; editedAt: number; markdown: string }
+  | { ok: false; code: 'page_content_frozen' | 'content_too_large' | 'invalid_content' | 'page_not_found' };
 
 /** The user id in a transaction origin (`{ uid }`, used by server-side writes from Task 4 on). */
 function originUid(origin: unknown): string | null {
@@ -105,6 +128,25 @@ async function gzip(data: Uint8Array): Promise<ArrayBuffer> {
   return new Response(stream).arrayBuffer();
 }
 
+/** Every block id in `blocks` and below. */
+function idsOf(blocks: Block[], into = new Set<string>()): Set<string> {
+  const stack = [...blocks];
+  while (stack.length > 0) {
+    const b = stack.pop()!;
+    into.add(b.id);
+    stack.push(...b.children);
+  }
+  return into;
+}
+
+/** `added` with new ids for blocks whose id the page already has (BlockNote ids are unique per document). */
+function freshIds(added: Block[], existing: Block[]): Block[] {
+  const taken = idsOf(existing);
+  if (taken.size === 0) return added;
+  const renew = (b: Block): Block => ({ ...b, id: taken.has(b.id) ? crypto.randomUUID() : b.id, children: b.children.map(renew) });
+  return added.map(renew);
+}
+
 /**
  * The live document of one page (spec §9, spike `spikes/yjs-room`): a hibernating y-partyserver
  * room whose Yjs state lives in this Durable Object's SQLite. It copies the content to D1
@@ -144,6 +186,7 @@ export class PageRoom extends YServer {
   /** Held connections that missed a `too_large` broadcast. */
   private heldTooLarge = new Set<string>();
 
+
   private get roomEnv(): Env {
     return this.env as unknown as Env;
   }
@@ -181,9 +224,14 @@ export class PageRoom extends YServer {
    * "too large" state, and never copies to D1. That state is stored, so D1 is not read again.
    */
   private async seed(): Promise<void> {
-    const row = await this.roomEnv.DB.prepare('SELECT content_json FROM pages WHERE id = ?')
-      .bind(this.name).first<{ content_json: string | null }>();
+    const row = await this.roomEnv.DB.prepare('SELECT content_json, content_edited_at, content_edited_by FROM pages WHERE id = ?')
+      .bind(this.name).first<{ content_json: string | null; content_edited_at: number | null; content_edited_by: string | null }>();
     if (!row) return;
+    // The content's own time carries over, so a conflict check against what an AI read from D1 holds.
+    if (row.content_edited_at !== null) {
+      this.clock.lastEditAt = row.content_edited_at;
+      this.clock.lastEditBy = row.content_edited_by;
+    }
     try {
       const blocks = row.content_json === null ? [] : parseBlocks(JSON.parse(row.content_json));
       if (blocks === null) throw new TypeError('not blocks');
@@ -514,13 +562,18 @@ export class PageRoom extends YServer {
    * later; the third failure in a row (or D1 refusing the row as too big) gives it up until the
    * next edit: the copy then sets the "too large" state. Public for tests and later tasks.
    */
-  runDue(now: number, opts: { force?: boolean; snapshot?: boolean } = {}): Promise<Due> {
+  async runDue(now: number, opts: { force?: boolean; snapshot?: boolean } = {}): Promise<Due> {
+    const { flushed, snapshot } = await this.queueRun(now, opts);
+    return { flushed, snapshot };
+  }
+
+  private queueRun(now: number, opts: { force?: boolean; snapshot?: boolean }): Promise<Run> {
     const run = this.running.then(() => this.runDueNow(now, opts));
     this.running = run.catch(() => {});
     return run;
   }
 
-  private async runDueNow(now: number, opts: { force?: boolean; snapshot?: boolean }): Promise<Due> {
+  private async runDueNow(now: number, opts: { force?: boolean; snapshot?: boolean }): Promise<Run> {
     if (this.purged) return NOTHING;
     if (this.localDirty) this.saveLocal();
     const c = this.clock;
@@ -598,7 +651,7 @@ export class PageRoom extends YServer {
       this.broadcastCustomMessage(JSON.stringify({ type: 'too_large' }));
       for (const id of this.held.keys()) this.heldTooLarge.add(id); // told once their recheck passes
     }
-    return { flushed, snapshot };
+    return { flushed, snapshot, tooLarge };
   }
 
   /**
@@ -619,6 +672,74 @@ export class PageRoom extends YServer {
       return null;
     }
     return statements;
+  }
+
+  /**
+   * The page's current markdown and the time of its last content edit (the room's clock, which
+   * is ahead of the D1 copy while people type). An unreadable document gives ''.
+   */
+  currentMarkdown(): { markdown: string; editedAt: number } {
+    let markdown = '';
+    try {
+      markdown = blocksToMarkdown(readBlocks(this.document));
+    } catch (e) {
+      this.warnOnce('ROOM_INVALID', errorKind(e));
+    }
+    return { markdown, editedAt: this.clock.lastEditAt };
+  }
+
+  /**
+   * A content write from outside an open editor (REST, MCP, a new child page's subpage block;
+   * spec §8). The Worker checked who may write; here:
+   * - a room whose D1 content could not be read takes nothing (`page_content_frozen`);
+   * - `ifUnchangedSince` older than the last content edit refuses with the current markdown
+   *   (`page_conflict`), so an AI never overwrites what a person typed after it read the page;
+   * - markdown is converted here, blocks are checked (`invalid_content`);
+   * - content D1 could not hold is refused before the document is touched (`content_too_large`).
+   * Then one Yjs transaction with origin `{ uid: actor }` (connected editors get it as an update)
+   * and a forced runDue, so D1 holds it at once (no `changes` row: spec §17). Should D1 still
+   * give the copy up (it refuses the row), the write is undone and refused: nothing is reported
+   * written that D1 will never get.
+   */
+  async writeContent(req: WriteContentRequest): Promise<WriteContentResult> {
+    if (this.purged) return { ok: false, code: 'page_not_found' };
+    if (this.clock.seedRejected) return { ok: false, code: 'page_content_frozen' };
+    if (req.ifUnchangedSince !== undefined && this.clock.lastEditAt > req.ifUnchangedSince) {
+      return { ok: false, code: 'page_conflict', ...this.currentMarkdown() };
+    }
+    let blocks: Block[] | null;
+    if (typeof req.markdown === 'string' && req.blocks === undefined) {
+      if (req.markdown.length > MAX_MARKDOWN_CHARS) return { ok: false, code: 'content_too_large' };
+      blocks = markdownToBlocks(req.markdown, () => crypto.randomUUID());
+    } else if (req.markdown === undefined && Array.isArray(req.blocks)) {
+      blocks = parseBlocks(req.blocks);
+    } else blocks = null;
+    if (blocks === null || structureProblem(blocks) !== null) return { ok: false, code: 'invalid_content' };
+    let current: Block[] = [];
+    if (req.mode === 'append') {
+      try {
+        current = readBlocks(this.document);
+      } catch (e) {
+        // A document the room cannot read is never copied to D1: an append would not reach it.
+        this.warnOnce('ROOM_INVALID', errorKind(e));
+        return { ok: false, code: 'page_content_frozen' };
+      }
+      blocks = freshIds(blocks, current);
+    }
+    if (!copyFits(req.mode === 'append' ? [...current, ...blocks] : blocks)) return { ok: false, code: 'content_too_large' };
+    const origin = { uid: req.actor };
+    const undo = new Y.UndoManager(this.document.getXmlFragment(FRAGMENT), { trackedOrigins: new Set([origin]), captureTimeout: 0 });
+    try {
+      writeBlocks(this.document, blocks, req.mode, origin);
+      const editedAt = this.clock.lastEditAt;
+      if ((await this.queueRun(Date.now(), { force: true })).tooLarge) {
+        undo.undo();
+        return { ok: false, code: 'content_too_large' };
+      }
+      return { ok: true, editedAt };
+    } finally {
+      undo.destroy();
+    }
   }
 
   private warnOnce(code: string, detail?: string): void {

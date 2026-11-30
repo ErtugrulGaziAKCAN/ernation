@@ -146,6 +146,7 @@ Notion **Formüller 2.0**'ın tamamı; formül metinleri Notion'dan aynen kopyal
 - Hata biçimi: Hono dışında kalan yollarda da (`/register` sınırı, OAuth sağlayıcısı, `/mcp`) beklenmeyen bir hata (ör. D1 kesintisi) platformun çıplak hata sayfası değil, API/MCP için JSON `{"error", "code": "unexpected"}` (500), tarayıcıdaki izin sayfası (`/authorize`) için iki dilli HTML hata sayfasıdır; neden yalnız Worker günlüğüne yazılır.
 - Sonraki planlarla eklenecek araçlar (Notion MCP karşılıkları): `search`, `fetch` (sayfa veya veritabanı → markdown + alanlar), `query` (filtre/sıralama/sayfalama), `create-pages`, `update-page` (alanlar; içerik değiştir/ekle), `move-pages`, `create-comment`, `get-comments`, `list-users`, `get-self`.
 - `update-page` isteğe bağlı `if_unchanged_since` alır; çakışmada güncel hâli ve hata döner (kayıp güncelleme olmaz).
+- **Sayfa gövdesi (Plan 3 Task 4):** `fetch` gövdeyi ErNation markdown'ı (`content`) ve gövdenin kendi düzenleme zamanıyla (`edited_at`, ISO 8601; D1 `pages.content_edited_at`, 0012) döndürür; D1 kopyası canlı yazımın en çok 30 sn gerisindedir. `update-page` `content: {mode: replace | append, markdown}` alır, `create-pages` öğeleri `content` (markdown) alır; bir sayfanın altına açılan sayfa üst sayfanın gövdesine `subpage` bloğu olarak eklenir (`waitUntil`, hata oluşturmayı bozmaz). Yazma sayfanın odasına tek RPC'dir (`PageRoom.writeContent`): markdown odada çevrilir, tek Yjs işlemiyle açık editörlere gider, D1 hemen kopyalanır; `changes` satırı ve `meta.seq` yazılmaz (§17). Çakışma denetimi odanın saatinin `lastEditAt`'i (yalnız içerik) ile yapılır; `pages.edited_at` başlık/taşıma/simge yazmalarıyla da ilerlediği için kullanılmaz. Ret kodları: `page_conflict` (409; `current_markdown`, `edited_at`), `content_too_large` (413; 200.000 karakter ya da D1 satır sınırını geçecek sayfa), `invalid_content` (400), `page_locked` (409; oda kilidi yok sayar, REST/MCP saymaz), `page_content_frozen` (409; D1 içeriği okunamamış oda), `database_has_no_content` (400). REST karşılığı: `GET`/`PUT /api/pages/:id/content`.
 - Değişiklik kaydında yapanın adı ve anahtar etiketi görünür ("Claude @ Ertuğrul'un Mac'i"; Task 17'de `changes.actor_id` + `changes.via` olarak saklanır, gösterimi sürüm geçmişi arayüzüyle gelir).
 - Atlas: `server/sync.js` Notion yerine ErNation `/api/changes` + satır uçlarını okur (aynı Cloudflare hesabı; servis bağı veya anahtar). Atlas arayüzü ve uygulaması değişmez.
 - `/chairman-memory` komutu ve Atlas kurulum rehberi ErNation'a göre güncellenir; Notion'daki kurallar sayfası ErNation'a taşınır.
@@ -211,10 +212,11 @@ MCP araçları (Task 17, `worker/test/mcp.test.ts`: 400 sayfalık bir teamspace'
 |---|---|
 | `search` (görünürlük FTS taramasının içinde, en yeniler önce, 20 görünür sonuçta durur; 400 sayfa) | 93 |
 | `search` "bel" / "belge" (3.000 eşleşme, 20 sonuç) | 103 |
-| `fetch` (sayfa, üst zincir, ≤ 100 alt sayfa) | 13 |
+| `fetch` (sayfa, üst zincir, ≤ 100 alt sayfa, gövde markdown'ı; Plan 3 Task 4) | 14–15 |
 | `get-teamspace` (≤ 100 üst düzey sayfa, sırayla yürüyüp durur; 400 sayfalı teamspace; tek D1 çağrısı) | 247 |
 | `create-pages` (1 sayfa; 20 sayfa da iki D1 çağrısı) | 55 |
 | `update-page` | 58 |
+| `update-page` gövde (`content`, Plan 3 Task 4; tek `pageAccess` çağrısı, yazma odada) | 11 (+ odanın D1 kopyası: 3 satır yazma) |
 | `get-share` / `list-teamspaces` / `list-users` / `get-self` | 14 / 6 / 7 / 0 |
 
 Arama sınırı: tek kelimede en az 3 harf, birden çok kelimede kelime başına en az 2 (`search_too_short`); 1–2 harflik bir önek çalışma alanının çoğuyla eşleşip taramayı uzatırdı. Görünmeyen eşleşmeler görünür bir sayfayı dışarıda bırakamaz (300 gizli eşleşmenin arkasındaki görünür sayfa bulunur, test edildi); okunan satırlar döndürülen sonuçlar ile yoldaki gizli eşleşmeler kadardır. `CROSS JOIN` FTS taramasını dış döngüde tutar (düz JOIN'de SQLite her canlı sayfa için MATCH çalıştırabildi: 3.000 eşleşmede 234 ms → 0,1 ms).
@@ -231,6 +233,8 @@ MCP CPU (`node worker/bench/mcp-cpu.mjs`, gerçek Worker paketi Node V8'inde, D1
 | `create-pages` ×20 | 2,5 | 0,83 / 2,3 | 3 | 3,8 |
 | `move-pages` ×3 | 1,1 | 0,50 / 1,1 | 7 | 7,5 |
 | `update-page` | 0,7 | 0,32 / 0,5 | 2 | 2,3 |
+| `fetch` (50 KB gövde; Plan 3 Task 4) | 1,0 | 0,31 / 0,4 | 2 | 2,3 |
+| `update-page` gövdeye 20 KB ekleme (oda çağrısı hariç; markdown odada çevrilir) | 0,7 | 0,26 / 0,4 | 2 | 2,3 |
 
 "İlk" sütunu yeni bir süreçteki ilk isteğin JIT ısınmasıdır; SDK şemaları ve araç JSON şemaları modül yüklenirken (istek dışında) hazırlanır (`preloadSchemas`; önce ilk istek 19,7 ms'ydi). `move-pages` çağrı başına en çok 3 sayfa: her taşıma 2 D1 gidiş-dönüşü, 5 sayfa ~11,5 ms olurdu.
 

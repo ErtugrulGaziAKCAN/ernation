@@ -176,6 +176,11 @@ export const en: Messages = {
     // Page rooms (live editing)
     websocket_required: 'This address expects a WebSocket connection.',
     database_has_no_content: 'A database page has no text content.',
+
+    // Page content (REST and MCP)
+    content_too_large: 'The content is too large (at most {max} characters).',
+    invalid_content: 'The content could not be read.',
+    page_content_frozen: 'This page’s content can’t be edited right now; restore it from the version history.',
   },
   signup: {
     title: 'Create an account',

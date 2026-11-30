@@ -1,0 +1,159 @@
+import { MAX_MARKDOWN_CHARS, type Block } from '@ernation/shared';
+import { HTTPException } from 'hono/http-exception';
+import { checkLevel, pageAccess, type PageInfo } from '../acl/acl';
+import { errorBody, fail } from '../auth/http';
+import type { AuthUser } from '../auth/session';
+import type { Env } from '../env';
+import { requireLive } from '../pages/write';
+import { room, type WriteContentResult } from '../rooms/page-room';
+
+// Page content outside an open editor (spec §4, §8): REST (content/routes.ts) and the MCP
+// tools read the D1 copy and write through the page's room. The Worker checks the caller and
+// the input's shape in one D1 batch and passes the text on; the room converts markdown, applies
+// one Yjs transaction (connected editors get it live) and copies D1 at once. A content save is
+// not a tree change: it writes no `changes` row and no meta.seq (spec §17).
+
+/** PUT /api/pages/:id/content takes at most this many bytes of JSON. */
+export const MAX_CONTENT_BODY = 1_048_576;
+
+export type ContentInput = { mode: 'replace' | 'append'; markdown?: string; blocks?: Block[]; ifUnchangedSince?: number };
+
+/** A refused replace or append: the content changed after `ifUnchangedSince` (409 `page_conflict`). */
+export class ContentConflict extends HTTPException {
+  constructor(
+    readonly editedAt: number,
+    readonly markdown: string,
+  ) {
+    super(409, {
+      res: new Response(JSON.stringify({ ...errorBody('page_conflict', { edited_at: editedAt }), current: markdown }), {
+        status: 409,
+        headers: { 'content-type': 'application/json; charset=UTF-8' },
+      }),
+    });
+  }
+}
+
+/** The input's shape, checked before any D1 read: one of markdown or blocks, the markdown limit, a mode. */
+export function checkContentInput(input: Record<string, unknown>): ContentInput {
+  const { mode, markdown, blocks, ifUnchangedSince } = input;
+  if (mode !== 'replace' && mode !== 'append') fail(400, 'invalid_content');
+  if ((markdown === undefined) === (blocks === undefined)) fail(400, 'invalid_content');
+  if (markdown !== undefined && typeof markdown !== 'string') fail(400, 'invalid_content');
+  if (blocks !== undefined && !Array.isArray(blocks)) fail(400, 'invalid_content');
+  if (typeof markdown === 'string' && markdown.length > MAX_MARKDOWN_CHARS) fail(413, 'content_too_large', { params: { max: MAX_MARKDOWN_CHARS } });
+  if (ifUnchangedSince !== undefined && !(Number.isSafeInteger(ifUnchangedSince) && (ifUnchangedSince as number) >= 0)) fail(400, 'invalid_request');
+  return { mode, markdown, blocks: blocks as Block[] | undefined, ifUnchangedSince: ifUnchangedSince as number | undefined };
+}
+
+/** The room's refusal as the API's error. */
+function refusal(r: Exclude<WriteContentResult, { ok: true }>): never {
+  switch (r.code) {
+    case 'page_conflict':
+      throw new ContentConflict(r.editedAt, r.markdown);
+    case 'content_too_large':
+      fail(413, 'content_too_large', { params: { max: MAX_MARKDOWN_CHARS } });
+    case 'page_content_frozen':
+      fail(409, 'page_content_frozen');
+    case 'invalid_content':
+      fail(400, 'invalid_content');
+    default:
+      fail(404, 'page_not_found');
+  }
+}
+
+/**
+ * The room write for a page whose access was already checked (or that the caller just created):
+ * one RPC to its room, no D1 read here.
+ */
+export async function writeRoomContent(env: Env, pageId: string, input: ContentInput, actor: string): Promise<{ edited_at: number }> {
+  const r = await (await room(env, pageId)).writeContent({
+    mode: input.mode,
+    actor,
+    ...(input.markdown !== undefined ? { markdown: input.markdown } : { blocks: input.blocks }),
+    ...(input.ifUnchangedSince !== undefined ? { ifUnchangedSince: input.ifUnchangedSince } : {}),
+  });
+  if (!r.ok) refusal(r);
+  return { edited_at: r.editedAt };
+}
+
+/** The content write plus the page and level `pageAccess` read (the MCP tool reports the page). */
+export async function writeContentWithPage(
+  env: Env,
+  me: AuthUser,
+  pageId: string,
+  input: ContentInput,
+): Promise<{ edited_at: number; page: PageInfo; level: string }> {
+  const checked = checkContentInput(input as unknown as Record<string, unknown>);
+  const { access } = await pageAccess(env.DB, me, pageId);
+  const { page, level } = requireLive(access, 'edit_content');
+  if (page.kind === 'database') fail(400, 'database_has_no_content');
+  if (page.locked) fail(409, 'page_locked');
+  return { ...(await writeRoomContent(env, page.id, checked, me.id)), page, level };
+}
+
+/**
+ * Replace or append a page's content (PUT /api/pages/:id/content, MCP update-page): a live page
+ * and `edit_content` (404 / 403), not locked (409 `page_locked`; the room itself ignores the
+ * lock, so editors keep their session), not a database (400). One D1 batch, one room call.
+ */
+export async function writeContent(env: Env, me: AuthUser, pageId: string, input: ContentInput): Promise<{ edited_at: number }> {
+  const { edited_at } = await writeContentWithPage(env, me, pageId, input);
+  return { edited_at };
+}
+
+type ContentRow = { content: string | null; edited_at: number; edited_by: string | null };
+
+/** The statement that reads a page's D1 content copy and its own edit time (0012), for `pageAccess`'s batch. */
+export function contentStmt(db: D1Database, pageId: string, format: 'markdown' | 'json'): D1PreparedStatement {
+  const col = format === 'json' ? 'content_json' : 'content_md';
+  return db.prepare(
+    `SELECT ${col} AS content, COALESCE(content_edited_at, created_at) AS edited_at, COALESCE(content_edited_by, created_by) AS edited_by
+     FROM pages WHERE id = ?1`,
+  ).bind(pageId);
+}
+
+/** The row `contentStmt` read: an empty page is '' (markdown) or '[]' (json). */
+export function contentOf(res: D1Result | undefined, format: 'markdown' | 'json'): { content: string; edited_at: number; edited_by: string | null } {
+  const row = res?.results[0] as ContentRow | undefined;
+  return { content: row?.content ?? (format === 'json' ? '[]' : ''), edited_at: row?.edited_at ?? 0, edited_by: row?.edited_by ?? null };
+}
+
+/**
+ * GET /api/pages/:id/content: the D1 copy (`content_md` or `content_json`, as text), which
+ * trails live typing by up to 30 s (ROOM_FLUSH_MS), and the content's own edit time, the value
+ * to pass back as `if_unchanged_since`. Needs `view`; a trashed page stays readable. One D1 batch.
+ */
+export async function readContent(
+  db: D1Database,
+  me: AuthUser,
+  pageId: string,
+  format: 'markdown' | 'json',
+): Promise<{ content: string; edited_at: number; edited_by: string | null }> {
+  const { access, extra } = await pageAccess(db, me, pageId, [contentStmt(db, pageId, format)]);
+  const { page } = checkLevel(access, 'view');
+  if (page.kind === 'database') fail(400, 'database_has_no_content');
+  return contentOf(extra[0], format);
+}
+
+/** A failure is logged by kind only: a message could quote page content. */
+const errorKind = (e: unknown) => (e instanceof HTTPException ? `http ${e.status}` : e instanceof Error ? e.name : typeof e);
+
+/**
+ * New child pages under a page show in its body: one append of a `subpage` block per child,
+ * in one room call (run from `waitUntil`). The child's create already wrote its `changes` row;
+ * this content append writes none. A failure is logged and never fails the create.
+ */
+export async function appendSubpages(env: Env, parentId: string, children: { id: string; title: string }[], actor: string): Promise<void> {
+  if (children.length === 0) return;
+  const blocks = children.map((c) => ({
+    id: crypto.randomUUID(),
+    type: 'subpage',
+    props: { pageId: c.id, label: c.title },
+    children: [],
+  })) as unknown as Block[];
+  try {
+    await writeRoomContent(env, parentId, { mode: 'append', blocks }, actor);
+  } catch (e) {
+    console.warn('SUBPAGE_APPEND_FAILED', parentId, errorKind(e));
+  }
+}

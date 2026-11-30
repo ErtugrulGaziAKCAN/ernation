@@ -36,7 +36,7 @@ await build({
     name: 'cloudflare-workers-shim',
     setup(b) {
       b.onResolve({ filter: /^cloudflare:workers$/ }, () => ({ path: 'cf', namespace: 'shim' }));
-      b.onLoad({ filter: /.*/, namespace: 'shim' }, () => ({ contents: 'export class WorkerEntrypoint {}', loader: 'js' }));
+      b.onLoad({ filter: /.*/, namespace: 'shim' }, () => ({ contents: 'export class WorkerEntrypoint {} export class DurableObject {} export const env = {};', loader: 'js' }));
     },
   }],
 });
@@ -107,7 +107,11 @@ const KV = {
   }),
 };
 
-const env = { DB, OAUTH_KV: KV, BOOTSTRAP_SECRET: 'bench-bootstrap' };
+// Page rooms: content writes are one RPC to the page's Durable Object, which converts the
+// markdown and copies D1 on its own CPU budget; only the Worker's side is measured here.
+const roomStub = { setName: async () => {}, writeContent: async () => ({ ok: true, editedAt: Date.now() }) };
+const PAGE_ROOM = { idFromName: (n) => n, get: () => roomStub };
+const env = { DB, OAUTH_KV: KV, BOOTSTRAP_SECRET: 'bench-bootstrap', PAGE_ROOM };
 const ctx = () => ({ waitUntil() {}, passThroughOnException() {}, props: {} });
 const ORIGIN = 'https://ernation.bench';
 const call = (path, init = {}) => app.fetch(new Request(ORIGIN + path, init), { ...env }, ctx());
@@ -124,6 +128,13 @@ const token = (await (await call('/api/tokens', json('POST', { label: 'Ölçüm'
 sql.prepare(`WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 3000)
   INSERT INTO pages (id, parent_id, parent_kind, space_kind, space_id, acl_id, title, search_title, search_body, position, created_by, created_at, edited_by, edited_at)
   SELECT lower(hex(randomblob(16))), ?1, 'teamspace', 'teamspace', ?1, 't:' || ?1, 'Belge ' || i, 'belge ' || i, '', 'b' || printf('%05d', i), 'x', 1, 'x', 1 FROM n`).run(ts);
+
+// A page with a 50 KB body (markdown in D1, as the room copies it).
+const body50 = Array.from({ length: 500 }, (_, i) => `Paragraf ${i}: ${'içerik '.repeat(13)}`).join('\n').slice(0, 50_000);
+const bodyPage = crypto.randomUUID();
+sql.prepare(`INSERT INTO pages (id, parent_id, parent_kind, space_kind, space_id, acl_id, title, search_title, search_body, content_md, content_edited_at, position, created_by, created_at, edited_by, edited_at)
+  VALUES (?1, ?2, 'teamspace', 'teamspace', ?2, 't:' || ?2, 'Uzun gövde', 'uzun govde', '', ?3, 1, 'a0', 'x', 1, 'x', 1)`).run(bodyPage, ts, body50);
+const append20 = Array.from({ length: 200 }, (_, i) => `- Madde ${i}: ${'ek '.repeat(30)}`).join('\n').slice(0, 20_000);
 
 let rpcId = 1;
 const mcp = (method, params = {}) =>
@@ -158,6 +169,8 @@ const scenarios = [
   ['create-pages ×20', () => mcp('tools/call', { name: 'create-pages', arguments: { parent: { type: 'teamspace', id: ts }, pages: Array.from({ length: 20 }, (_, i) => ({ title: `Yeni ${i}` })) } })],
   ['move-pages ×3', 'move'],
   ['update-page', 'update'],
+  ['fetch (50 KB body)', () => mcp('tools/call', { name: 'fetch', arguments: { id: bodyPage } })],
+  ['update-page append 20 KB', () => mcp('tools/call', { name: 'update-page', arguments: { id: bodyPage, content: { mode: 'append', markdown: append20 } } })],
 ];
 
 const rows = [];

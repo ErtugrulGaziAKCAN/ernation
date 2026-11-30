@@ -14,6 +14,14 @@ function rowFits(columns: string[]): boolean {
   return columns.reduce((n, s) => n + enc.encode(s).byteLength, 0) <= MAX_CONTENT_JSON_BYTES;
 }
 
+/** True when blocks fit one D1 row as the copy writes it (the rule of `flushStatements`). */
+export function copyFits(blocks: Block[]): boolean {
+  const json = JSON.stringify(blocks);
+  if (json.length > MAX_CONTENT_JSON_BYTES) return false;
+  const text = blocksToText(blocks);
+  return rowFits([json, blocksToMarkdown(blocks), text, normalizeForSearch(text).slice(0, MAX_SEARCH_BODY)]);
+}
+
 /**
  * The room's D1 copy of a page (spec §4): BlockNote JSON is the source, markdown, plain text and
  * the folded search body are derived from it. One UPDATE; no `changes` row and no `bumpSeq`
@@ -27,12 +35,15 @@ export function flushStatements(db: D1Database, pageId: string, blocks: Block[],
   const text = blocksToText(blocks);
   const search = normalizeForSearch(text).slice(0, MAX_SEARCH_BODY);
   if (!rowFits([json, md, text, search])) return [];
-  // edited_at never goes back past a later write of the row (a title or icon change).
+  // edited_at never goes back past a later write of the row (a title or icon change);
+  // content_edited_at / content_edited_by are the body's own (0012), the conflict check's time.
   return [
     db.prepare(
       `UPDATE pages SET content_json = ?1, content_md = ?2, content_text = ?3, search_body = ?4,
          edited_at = MAX(edited_at, ?5),
-         edited_by = CASE WHEN ?5 >= edited_at THEN COALESCE(?6, edited_by) ELSE edited_by END
+         edited_by = CASE WHEN ?5 >= edited_at THEN COALESCE(?6, edited_by) ELSE edited_by END,
+         content_edited_at = MAX(COALESCE(content_edited_at, 0), ?5),
+         content_edited_by = CASE WHEN ?5 >= COALESCE(content_edited_at, 0) THEN COALESCE(?6, content_edited_by) ELSE content_edited_by END
        WHERE id = ?7`,
     ).bind(json, md, text, search, clock.lastEditAt, clock.lastEditBy, pageId),
   ];

@@ -9,7 +9,7 @@ Conversation with the owner is in Turkish; code, comments, commit messages and t
 | Path | What |
 |---|---|
 | `shared/src` | Code both sides use: error table (`errors.ts`), permission levels, position keys, Turkish search folding, KDF |
-| `worker/src` | The Worker: `auth/` (sessions, Google, passwords, invites, `ern_` access tokens), `acl/` (permission engine, teamspaces, sharing), `pages/` (tree reads, writes), `users/`, `changes.ts` (ordered change log), `mcp/` (MCP connector tools and its guide `instructions.md`), `oauth/` (OAuth provider, consent page, connected apps) |
+| `worker/src` | The Worker: `auth/` (sessions, Google, passwords, invites, `ern_` access tokens), `acl/` (permission engine, teamspaces, sharing), `pages/` (tree reads, writes), `users/`, `changes.ts` (ordered change log), `content/` (page bodies over REST and MCP: read the D1 copy, write through the page room), `mcp/` (MCP connector tools and its guide `instructions.md`), `oauth/` (OAuth provider, consent page, connected apps) |
 | `worker/src/rooms` | `PageRoom` Durable Object, one per page (`page-room.ts`: live Yjs room on y-partyserver, state in DO SQLite chunks, D1 copy and version snapshots), `schedule.ts` (when the D1 copy and the snapshot are due), `flush.ts` (the D1 copy statement), `timing.ts` (production timing; e2e overrides via `.dev.vars`), `purge.ts` (cron: empty the rooms of purged pages) |
 | `worker/src/files` | `Files` Durable Object (a stub until Plan 3 Task 8) |
 | `worker/migrations` | D1 migrations, numbered; never edit an applied one, add a new file |

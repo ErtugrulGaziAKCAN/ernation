@@ -139,6 +139,11 @@ export const ERRORS = {
   // Page rooms (live editing)
   websocket_required: 'Bu adres WebSocket bağlantısı bekliyor.',
   database_has_no_content: 'Veritabanı sayfasının metin içeriği yok.',
+
+  // Page content (REST and MCP)
+  content_too_large: 'İçerik çok büyük (en çok {max} karakter).',
+  invalid_content: 'İçerik okunamadı.',
+  page_content_frozen: 'Bu sayfanın içeriği şu an düzenlenemiyor; sürüm geçmişinden geri yükleyin.',
 } satisfies Record<string, string>;
 
 export type ErrorCode = keyof typeof ERRORS;

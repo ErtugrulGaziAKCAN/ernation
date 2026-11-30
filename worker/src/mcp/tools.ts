@@ -1,4 +1,4 @@
-import { normalizeForSearch, type ErrorCode } from '@ernation/shared';
+import { MAX_MARKDOWN_CHARS, normalizeForSearch, type ErrorCode } from '@ernation/shared';
 import { HTTPException } from 'hono/http-exception';
 import { z } from 'zod';
 import { myAclsSql, pageAccess, rankOnPageSql, UUID } from '../acl/acl';
@@ -6,6 +6,8 @@ import { deleteShare, putShare, shareState } from '../acl/share';
 import { listTeamspaces, teamspaceView } from '../acl/teamspaces';
 import { errorBody, fail, normalizeEmail } from '../auth/http';
 import type { AuthUser } from '../auth/session';
+import { appendSubpages, contentOf, contentStmt, ContentConflict, writeContentWithPage, writeRoomContent } from '../content/content';
+import type { Env } from '../env';
 import { createPages, MAX_CREATE, movePage, patchPage, restorePage, trashPage } from '../pages/write';
 import { usersJson } from '../users/routes';
 
@@ -20,9 +22,12 @@ import { usersJson } from '../users/routes';
 // Results are compact JSON text an AI reads; a refusal is a tool error result
 // {"error": {"code", "message", "params"?}} with the stable codes of
 // shared/src/errors.ts, never an exception. Lists come sorted by position (the
-// tree API leaves that to its client). Links are <origin>/p/<id>.
+// tree API leaves that to its client). Links are <origin>/p/<id>. Page bodies
+// are ErNation markdown (shared/src/blocks/markdown.ts), read from the D1 copy
+// and written through the page's room (content/content.ts, Plan 3 Task 4).
 
-export type ToolCtx = { db: D1Database; me: AuthUser; origin: string };
+/** `env` reaches the page rooms (content writes); `waitUntil` runs work after the response (subpage blocks). */
+export type ToolCtx = { db: D1Database; me: AuthUser; origin: string; env: Env; waitUntil: (p: Promise<unknown>) => void };
 export type ToolResult = { content: { type: 'text'; text: string }[]; isError?: boolean };
 
 type Annotations = { readOnlyHint?: boolean; destructiveHint?: boolean; idempotentHint?: boolean; openWorldHint?: boolean };
@@ -186,11 +191,29 @@ const visibleChildrenSql = (where: string, limit: number) =>
 
 type Crumb = { id: string | null; title: string | null; icon: string | null; depth: number; seen: number };
 
+const iso = (ms: number) => new Date(ms).toISOString();
+
+/** A page body for the AI: markdown and the content's own edit time (ISO 8601). */
+function bodyOut(res: D1Result | undefined) {
+  const { content, edited_at } = contentOf(res, 'markdown');
+  return { content, edited_at: iso(edited_at) };
+}
+
+/** `if_unchanged_since` (ISO 8601, as fetch returned it) in ms; 400 `invalid_request` when it is not a time. */
+function sinceOf(v: string | undefined): number | undefined {
+  if (v === undefined) return undefined;
+  const ms = Date.parse(v);
+  if (!Number.isFinite(ms)) fail(400, 'invalid_request');
+  return ms;
+}
+
+const MARKDOWN = z.string().describe('ErNation markdown, as fetch returns it. / ErNation markdown, fetch’in verdiği biçimde.');
+
 const fetchTool: ToolDef<z.ZodObject<{ id: typeof PAGE_ID }>> = {
   name: 'fetch',
   title: 'Open a page',
   description:
-    'Open a page by id or link: its title, icon, kind, lock, your level on it, where it is (teamspace or your private section), the breadcrumb of parents you can see and its child pages in sidebar order. Page body text is not available through the connector yet. / Türkçe: Sayfayı açar: başlık, simge, seviyeniz, yeri, görebildiğiniz üst sayfalar ve sıralı alt sayfalar.',
+    'Open a page by id or link: its title, icon, kind, lock, your level on it, where it is (teamspace or your private section), the breadcrumb of parents you can see, its child pages in sidebar order, and its body as ErNation markdown (`content`) with `edited_at`, the time of the last body edit to pass back as `if_unchanged_since` to update-page. Markdown plus tags for what markdown cannot say: <columns><column width="1">…</column></columns>, <details><summary>…</summary>…</details> (toggles), <callout icon="💡" color="gray">…</callout>, a trailing {color="red"} / {color="red_background"} on a block, <span color="…" bg="…">, <u>, <mention-user id="…">Name</mention-user>, <mention-page id="…">, <mention-date start="…"/>, <image/>, <video/>, <audio/>, <file/>, <pdf/>, <bookmark/>, <page id="…">, <page-link id="…">. Children are indented with tabs. Keep tags you do not change as they are. The copy may trail live typing by up to 30 s. / Türkçe: Sayfayı açar: başlık, simge, seviyeniz, yeri, üst ve alt sayfalar ve gövdesi (ErNation markdown, `edited_at` ile; canlı yazımın 30 sn gerisinde olabilir).',
   inputSchema: z.object({ id: PAGE_ID }),
   annotations: { readOnlyHint: true },
   async run({ db, me, origin }, args) {
@@ -205,7 +228,7 @@ const fetchTool: ToolDef<z.ZodObject<{ id: typeof PAGE_ID }>> = {
        FROM (SELECT a.id, a.title, a.icon, up.depth, ${seen} AS seen FROM up JOIN pages a ON a.id = up.id) s ORDER BY s.depth`,
     ).bind(id, me.id);
     const children = db.prepare(visibleChildrenSql('c.parent_id = ?1', MAX_CHILDREN + 1)).bind(id, me.id);
-    const { access, extra } = await pageAccess(db, me, id, [crumbs, children]);
+    const { access, extra } = await pageAccess(db, me, id, [crumbs, children, contentStmt(db, id, 'markdown')]);
     if (!access || access.level === 'none' || access.page.trashed_at !== null) fail(404, 'page_not_found');
     const { page, level, principals } = access;
     // Parents the caller can see, nearest first, stopping at the first hidden one (its title never leaves D1).
@@ -238,17 +261,16 @@ const fetchTool: ToolDef<z.ZodObject<{ id: typeof PAGE_ID }>> = {
       breadcrumb: trail,
       children: kids.slice(0, MAX_CHILDREN).map((k) => pageOut(origin, k)),
       more_children: kids.length > MAX_CHILDREN,
-      content: null,
-      note: 'Page body text arrives in a later version of the connector.',
+      ...(page.kind === 'database' ? { content: null } : bodyOut(extra[2])),
     };
   },
 };
 
-const createTool: ToolDef<z.ZodObject<{ parent: typeof PARENT; pages: z.ZodArray<z.ZodObject<{ title: z.ZodString; icon: z.ZodOptional<z.ZodNullable<z.ZodString>> }>>; after: typeof AFTER }>> = {
+const createTool: ToolDef<z.ZodObject<{ parent: typeof PARENT; pages: z.ZodArray<z.ZodObject<{ title: z.ZodString; icon: z.ZodOptional<z.ZodNullable<z.ZodString>>; content: z.ZodOptional<z.ZodString> }>>; after: typeof AFTER }>> = {
   name: 'create-pages',
   title: 'Create pages',
   description:
-    'Create up to 20 pages, in the order given, at the top of a teamspace (you must be a member who can edit it), in your own private section, or under a page you can edit. New pages inherit the parent’s permissions. Use for "create/add a page". / Türkçe: Bir teamspace’e, özel bölümünüze ya da düzenleyebildiğiniz bir sayfanın altına en çok 20 sayfa ekler; izinler üstten gelir.',
+    'Create up to 20 pages, in the order given, at the top of a teamspace (you must be a member who can edit it), in your own private section, or under a page you can edit. New pages inherit the parent’s permissions. Each page may get a body (`content`, ErNation markdown as fetch returns it, at most 200,000 characters). A page created under a page also appears in the parent’s body as a subpage block. Use for "create/add a page". / Türkçe: Bir teamspace’e, özel bölümünüze ya da düzenleyebildiğiniz bir sayfanın altına en çok 20 sayfa ekler (isteğe bağlı markdown gövdesiyle); izinler üstten gelir.',
   inputSchema: z.object({
     parent: PARENT,
     pages: z
@@ -256,6 +278,7 @@ const createTool: ToolDef<z.ZodObject<{ parent: typeof PARENT; pages: z.ZodArray
         z.object({
           title: z.string().max(2000).describe('Title; Turkish letters and emoji are kept. / Başlık.'),
           icon: z.string().max(100).nullable().optional().describe('An emoji icon. / Emoji simge.'),
+          content: MARKDOWN.optional(),
         }),
       )
       .min(1)
@@ -265,30 +288,98 @@ const createTool: ToolDef<z.ZodObject<{ parent: typeof PARENT; pages: z.ZodArray
   }),
   annotations: { readOnlyHint: false, destructiveHint: false },
   async run(ctx, { parent, pages, after }) {
-    const made = await createPages(ctx.db, ctx.me, parentRef(ctx, parent), pages.map((p) => ({ title: p.title, icon: p.icon ?? undefined })), afterRef(after));
-    return { pages: made.map((j) => pageOut(ctx.origin, JSON.parse(j) as PageJson)) };
+    // Bodies are checked before any page exists, so a refused body creates nothing.
+    if (pages.some((p) => p.content !== undefined && p.content.length > MAX_MARKDOWN_CHARS)) fail(413, 'content_too_large', { params: { max: MAX_MARKDOWN_CHARS } });
+    const ref = parentRef(ctx, parent);
+    const made = await createPages(ctx.db, ctx.me, ref, pages.map((p) => ({ title: p.title, icon: p.icon ?? undefined })), afterRef(after));
+    const rows = made.map((j) => JSON.parse(j) as PageJson);
+    const out = { pages: rows.map((p) => pageOut(ctx.origin, p)) };
+    if (ref.kind === 'page') {
+      const subpages = rows.filter((p) => p.kind === 'page').map((p) => ({ id: p.id, title: p.title }));
+      ctx.waitUntil(appendSubpages(ctx.env, ref.id, subpages, ctx.me.id));
+    }
+    // The caller just created these pages (edit on the parent, unlocked): their bodies go straight to their rooms.
+    const writes = rows.flatMap((p, i) => {
+      const markdown = pages[i]?.content;
+      return markdown ? [writeRoomContent(ctx.env, p.id, { mode: 'replace', markdown }, ctx.me.id)] : [];
+    });
+    const failed = (await Promise.allSettled(writes)).find((r): r is PromiseRejectedResult => r.status === 'rejected');
+    if (failed) {
+      if (failed.reason instanceof HTTPException) throw new PartialError(failed.reason, out);
+      throw failed.reason;
+    }
+    return out;
   },
 };
 
-const updateTool: ToolDef<z.ZodObject<{ id: typeof PAGE_ID; title: z.ZodOptional<z.ZodString>; icon: z.ZodOptional<z.ZodNullable<z.ZodString>>; locked: z.ZodOptional<z.ZodBoolean> }>> = {
+const CONTENT = z
+  .object({
+    mode: z.enum(['replace', 'append']).describe('replace: the whole body; append: after the last block. / replace: tüm gövde; append: sona ekle.'),
+    markdown: MARKDOWN,
+  })
+  .describe('The new body or what to add, at most 200,000 characters. / Yeni gövde ya da eklenecek kısım.');
+
+const updateTool: ToolDef<z.ZodObject<{
+  id: typeof PAGE_ID; title: z.ZodOptional<z.ZodString>; icon: z.ZodOptional<z.ZodNullable<z.ZodString>>; locked: z.ZodOptional<z.ZodBoolean>;
+  content: z.ZodOptional<typeof CONTENT>; if_unchanged_since: z.ZodOptional<z.ZodString>;
+}>> = {
   name: 'update-page',
   title: 'Change a page',
   description:
-    'Rename a page, change or remove its emoji icon, lock or unlock it. Needs edit access. A locked page takes only unlocking (you may unlock and rename in one call). Use for "rename/change". / Türkçe: Sayfanın adını, simgesini, kilidini değiştirir; düzenleme izni gerekir.',
+    'Rename a page, change or remove its emoji icon, lock or unlock it (needs edit access), or replace or append to its body (`content`, ErNation markdown as fetch returns it; needs edit_content). A locked page takes only unlocking (you may unlock and rename or write in one call). For a replace, always pass `if_unchanged_since` = the `edited_at` fetch gave: if someone edited the body since, nothing is written and the error `page_conflict` returns `current_markdown` and its `edited_at`; merge your change into it and try again. People editing the page see the change at once. Use for "rename/change/write/add to a page". / Türkçe: Sayfanın adını, simgesini, kilidini ya da gövdesini (markdown; değiştir ya da sona ekle) değiştirir; değiştirirken fetch’in edited_at değerini if_unchanged_since olarak verin.',
   inputSchema: z.object({
     id: PAGE_ID,
     title: z.string().max(2000).optional().describe('New title. / Yeni başlık.'),
     icon: z.string().max(100).nullable().optional().describe('New emoji icon; null removes it. / Yeni simge; null kaldırır.'),
     locked: z.boolean().optional().describe('Lock (true) or unlock (false). / Kilitle ya da kilidi aç.'),
+    content: CONTENT.optional(),
+    if_unchanged_since: z
+      .string()
+      .max(64)
+      .optional()
+      .describe('ISO 8601 time, the edited_at fetch returned: the body is written only if nobody edited it after that. / fetch’in verdiği edited_at; o andan sonra gövde değiştiyse yazılmaz.'),
   }),
-  annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true },
-  async run(ctx, { id, title, icon, locked }) {
+  annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false },
+  async run(ctx, { id: raw, title, icon, locked, content, if_unchanged_since }) {
+    const id = pageId(raw);
+    const since = sinceOf(if_unchanged_since);
     const body: Record<string, unknown> = {};
     if (title !== undefined) body.title = title;
     if (icon !== undefined) body.icon = icon;
     if (locked !== undefined) body.locked = locked;
-    const { page } = JSON.parse(await patchPage(ctx.db, ctx.me, pageId(id), body)) as { page: PageJson };
-    return { page: pageOut(ctx.origin, page) };
+    if (content === undefined) {
+      const { page } = JSON.parse(await patchPage(ctx.db, ctx.me, id, body)) as { page: PageJson };
+      return { page: pageOut(ctx.origin, page) };
+    }
+    const fields = Object.keys(body).length > 0;
+    const write = async (done: Record<string, unknown>) => {
+      try {
+        return await writeContentWithPage({ ...ctx.env, DB: ctx.db }, ctx.me, id, { mode: content.mode, markdown: content.markdown, ifUnchangedSince: since });
+      } catch (e) {
+        const extra = e instanceof ContentConflict ? { ...done, current_markdown: e.markdown, edited_at: iso(e.editedAt) } : done;
+        if (e instanceof HTTPException && (e instanceof ContentConflict || Object.keys(done).length > 0)) throw new PartialError(e, extra);
+        throw e;
+      }
+    };
+    // Locking comes after the body is written, unlocking (and the other fields) before it.
+    if (fields && locked !== true) {
+      const { page } = JSON.parse(await patchPage(ctx.db, ctx.me, id, body)) as { page: PageJson };
+      const done = { page: pageOut(ctx.origin, page) };
+      const r = await write(done);
+      return { ...done, edited_at: iso(r.edited_at) };
+    }
+    const r = await write({});
+    const level = r.level as PageJson['level'];
+    let page = pageOut(ctx.origin, { id: r.page.id, title: r.page.title, icon: r.page.icon, kind: r.page.kind, level, locked: r.page.locked === 1 });
+    if (fields) {
+      try {
+        page = pageOut(ctx.origin, (JSON.parse(await patchPage(ctx.db, ctx.me, id, body)) as { page: PageJson }).page);
+      } catch (e) {
+        if (e instanceof HTTPException) throw new PartialError(e, { edited_at: iso(r.edited_at) });
+        throw e;
+      }
+    }
+    return { page, edited_at: iso(r.edited_at) };
   },
 };
 
@@ -441,7 +532,7 @@ const getSelfTool: ToolDef<z.ZodObject<Record<string, never>>> = {
   run: async ({ me }) => ({ id: me.id, name: me.name, email: me.email, role: me.role, connection: me.connection?.label ?? null }),
 };
 
-/** A refusal after part of the work was done: the error plus what was done. */
+/** A refusal after part of the work was done (or with what the caller needs next, as a conflict's current body): the error plus those fields. */
 class PartialError extends Error {
   constructor(
     readonly refusal: HTTPException,

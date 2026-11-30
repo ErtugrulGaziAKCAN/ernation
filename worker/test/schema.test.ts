@@ -51,6 +51,13 @@ describe('schema', () => {
     await expect(bad.run()).rejects.toThrow(/CHECK/);
   });
 
+  it('keeps the page body’s own edit time and editor, apart from edited_at (0012)', async () => {
+    const cols = (await env.DB.prepare('SELECT name, type, "notnull" AS nn FROM pragma_table_info(?)').bind('pages').all<{ name: string; type: string; nn: number }>()).results;
+    expect(cols.filter((c) => c.name.startsWith('content_edited')).map((c) => [c.name, c.type, c.nn])).toEqual([
+      ['content_edited_at', 'INTEGER', 0], ['content_edited_by', 'TEXT', 0],
+    ]);
+  });
+
   it('seeds meta epoch and seq', async () => {
     const rows = await env.DB.prepare('SELECT key, value FROM meta').all<{ key: string; value: string }>();
     const m = Object.fromEntries(rows.results.map((r) => [r.key, r.value]));
