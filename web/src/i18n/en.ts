@@ -185,6 +185,9 @@ export const en: Messages = {
     page_content_full: 'The page is full: its content can be at most 1.8 MB.',
     content_save_retry: 'The content was saved but couldn’t be written to the database; try again in a moment.',
 
+    // Version history
+    version_not_found: 'Version not found.',
+
     // Files and link previews
     file_too_large: 'The file is too large (at most {max} MB).',
     storage_full: 'File storage is full; delete old files or tell the workspace owner.',
@@ -487,6 +490,19 @@ export const en: Messages = {
     unlockPage: 'Unlock page',
     readOnly: 'Read only',
     breadcrumb: 'Page path',
+    history: 'History',
+    versionHistory: 'Version history',
+  },
+  history: {
+    title: 'Version history',
+    close: 'Close',
+    versions: 'Versions',
+    restore: 'Restore',
+    cancel: 'Cancel',
+    confirm: 'Restore this version? The current content stays in history.',
+    showChanges: 'Show changes',
+    empty: 'No saved versions yet. Versions are saved every 10 minutes while editing and 2 minutes after the last edit.',
+    restoredFrom: 'Restored from {date}',
   },
   levels: {
     full: 'Full access',

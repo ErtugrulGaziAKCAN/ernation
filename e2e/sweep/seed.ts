@@ -20,6 +20,8 @@ export const TITLES = {
   allBlocks: 'Tüm Bloklar',
   menus: 'Menü Denemesi',
   media: 'Medya Sayfası',
+  history: 'Sürüm Notları',
+  historyEmpty: 'Taze Not',
 } as const;
 export type PageKey = keyof typeof TITLES;
 
@@ -43,6 +45,8 @@ export type Seed = {
   allBlocks: string;
   menus: string;
   media: string;
+  history: string;
+  historyEmpty: string;
 };
 
 const STATE = join(__dirname, '..', '.state');

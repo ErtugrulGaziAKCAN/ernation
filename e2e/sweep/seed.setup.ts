@@ -155,7 +155,18 @@ test('seed the sweep workspace', async ({ browser }) => {
     ].join('\n\n'),
   );
   await apiIn(owner, 'PATCH', `/api/pages/${media}`, { cover: `file:${cover.slice('/api/files/'.length)}` });
-  const seed: Seed = { clientId, redirect: REDIRECT, genel, closed, tree, child, plan, long, privatePage, shared, editor, locked, allBlocks, menus, media };
+  // Version history (Plan 3 Task 10): a page with two saved versions (the room saves one 3 s
+  // after the last edit on the sweep's timings) and one never edited, whose history is empty.
+  const history = await page({ kind: 'teamspace', id: genel }, TITLES.history, '🕘');
+  const versions = () => apiIn<{ versions: unknown[] }>(owner, 'GET', `/api/pages/${history}/history`).then((r) => r.versions.length);
+  await write(history, ['# Haftalık rapor', 'Birinci sürüm: taslak.', 'Silinecek satır.'].join('\n\n'));
+  await expect.poll(versions, { timeout: 20_000 }).toBe(1);
+  await write(history, ['# Haftalık rapor', 'İkinci sürüm: gözden geçirildi.', 'Yeni eklenen satır.'].join('\n\n'));
+  await expect.poll(versions, { timeout: 20_000 }).toBe(2);
+  const historyEmpty = await page({ kind: 'teamspace', id: genel }, TITLES.historyEmpty);
+  const seed: Seed = {
+    clientId, redirect: REDIRECT, genel, closed, tree, child, plan, long, privatePage, shared, editor, locked, allBlocks, menus, media, history, historyEmpty,
+  };
   writeFileSync(SEED_FILE, JSON.stringify(seed, null, 2));
   await Promise.all([ctx.close(), memberCtx.close(), guestCtx.close()]);
 });

@@ -27,6 +27,7 @@ AI özellikleri (sohbet, AI blokları, AI alanları, ajanlar); Gmail/Slack gibi 
 | Kendi uygulamamız, Cloudflare Workers ücretsiz planında | Atlas'ta kanıtlanmış altyapı; kotası ölçülü, aşımda para kesmez, 30 gün durdurmaz. Hazır açık kaynak (AFFiNE) sürekli açık sunucu ister (Oracle, kart); Supabase ücretsizde 5 GB/ay çıkış sınırı ve 1 hafta hareketsizlikte duraklatma var. |
 | Kendi girişimiz (Google OAuth + davetli e-posta/şifre) | Cloudflare Access ücretsiz olsa da kart istiyor ve Worker düzeyindeki Access WebSocket'leri engelliyor (birlikte düzenleme bozulur). E-posta doğrulaması yok: domain ve e-posta servisi gerekmesin. |
 | Dosyalar Durable Object depolamasında | R2 kart istiyor. DO SQLite depolaması hesap başına 5 GB, nesne başına 1 GB. |
+| Veri tek D1 veritabanında | Ücretsiz planda bir D1 veritabanı en çok 500 MB olabilir (hesabın tüm veritabanları toplam 5 GB). En büyük tüketici sürüm geçmişidir; günlük cron veritabanı 500 MB'ın %70'ini (350 MB) geçince 1 yıldan eski sürümleri günde bire seyreltir ve sınırı korur (§4). |
 | Editör: BlockNote çekirdeği (MPL-2.0) | Notion tarzı blok editörü; Yjs birlikte düzenleme ve yorumlar çekirdekte. GPL/ticari "XL" paketleri (çoklu sütun, PDF) kullanılmaz. |
 | Birlikte düzenleme: Yjs + `y-partyserver` (Cloudflare) | DO üzerinde uyku destekli Yjs sunucusu; Cloudflare'in kendi deposunda bakılıyor. |
 | AI'lar bağlayıcı (eklenti) olarak bağlanır: `/mcp` (Streamable HTTP, durumsuz `createMcpHandler`), OAuth 2.1 (`@cloudflare/workers-oauth-provider`) + Bearer erişim anahtarı | Claude uygulamasına "Özel bağlayıcı" olarak tek tıkla eklenir (OAuth); Claude Code, Codex ve Cursor erişim anahtarıyla bağlanır. Rehber bağlayıcının içindedir (sunucu talimatları + araç açıklamaları); repoda ayrıca Claude eklentisi ve `AGENTS.md` vardır. Plan 1'de kurulur, her plan kendi araçlarını ekler. |
@@ -85,7 +86,7 @@ Her şey bir **sayfa**dır (Notion modeli). Veritabanı da bir sayfadır; satır
 - `comments(id, page_id, thread_id, block_id?, author_id, body (zengin metin), created_at, edited_at, resolved_at)`
 - `notifications(id, user_id, kind: mention|comment|reply, page_id, comment_id?, actor_id, created_at, read_at)`
 - `changes(seq PK, page_id, kind, actor_id, at, acl_id)` — Atlas ve açık istemciler için değişiklik günlüğü (Atlas'taki `/api/changes` düzeninin aynısı); herkes yalnız görebildiği `acl_id`'lerin satırlarını alır
-- `history(page_id, at, actor_id, snapshot)` — Notion'daki gibi düzenleme sırasında 10 dakikada bir ve son düzenlemeden 2 dakika sonra; süre sınırı yok (kota %70'i geçerse 1 yıldan eski sürümler günde bire seyreltilir)
+- `history(page_id, at, actor_id, snapshot)` — Notion'daki gibi düzenleme sırasında 10 dakikada bir ve son düzenlemeden 2 dakika sonra; süre sınırı yok (kota %70'i geçerse 1 yıldan eski sürümler günde bire seyreltilir). Kota, D1 veritabanının ücretsiz plandaki boyut sınırıdır: 500 MB (5 GB hesabın toplamıdır), yani eşik 350 MB. Sürüm geçmişi D1'in en büyük tüketicisidir; seyreltme (`worker/src/history/thin.ts`, günlük cron) bu sınırı korur.
 - `pages_fts` (FTS5: title + content_text)
 - `files(id, page_id, name, mime, size, chunks, created_by, created_at)`
 
@@ -203,7 +204,7 @@ Tahmin (10 kişi + 4 AI, 8 saat; kişi başına 4 sa odakta, 2 sa görünür-oda
 | D1 satır okuma | 5.000.000/gün | ~2.700.000: ağaç yenilemesi 2.100 × ~1.250 = 2,6 M (baskın), yoklama 15.600 × 5 = 78 b, değişiklik bulan yoklama 2.100 × 62 = 130 b |
 | D1 satır yazma | 100.000/gün | ~15.000 (canlı kayıt 30 sn'de bir, yalnız değişince) |
 | DO SQLite yazma | 100.000/gün | ~10.000 |
-| Depolama | D1 5 GB, DO 5 GB | < 1 GB |
+| Depolama | D1 veritabanı başına 500 MB (hesap toplamı 5 GB), DO 5 GB | < 1 GB; D1'in çoğu sürüm geçmişi, 350 MB'ı geçerse 1 yıldan eski sürümler günde bire seyreltilir |
 | Worker CPU | 10 ms/istek | batch'li D1, hazır JSON metni, istemcide KDF |
 
 MCP araçları (Task 17, `worker/test/mcp.test.ts`: 400 sayfalık bir teamspace'e sahip çalışma alanında bir üye; oturum denetimi hariç, her çağrıda kimlik için +2–3 satır):

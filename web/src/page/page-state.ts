@@ -88,3 +88,34 @@ export function bodyEditable(page: TreePage, s: PageState): boolean {
   if (s.room.readonly || s.room.ended) return false;
   return !s.detail.locked || s.unlocked;
 }
+
+// The version history panel (Plan 3 Task 10): the topbar's "Geçmiş" and "⋯ › Sürüm geçmişi" open
+// it, the editor chunk draws it beside the page. One page at a time, this tab only.
+let historyPage: string | null = null;
+const historyListeners = new Set<() => void>();
+const setHistoryPage = (id: string | null) => {
+  if (historyPage === id) return;
+  historyPage = id;
+  for (const l of [...historyListeners]) l();
+};
+const subscribeHistory = (l: () => void) => {
+  historyListeners.add(l);
+  return () => historyListeners.delete(l);
+};
+
+export const openHistory = (id: string) => setHistoryPage(id);
+/** Closes the panel (of `id` only, when given: a page that closed does not close another's). */
+export const closeHistory = (id?: string) => {
+  if (id === undefined || historyPage === id) setHistoryPage(null);
+};
+export const useHistoryOpen = (id: string | null): boolean =>
+  useSyncExternalStore(subscribeHistory, () => id !== null && historyPage === id, () => false);
+
+/**
+ * Whether the page's version history may be opened and a version restored: the content-write
+ * level on a live page with a body (not a database) whose room did not end. The lock and the
+ * room's read-only state do not hide it: a restore is how a frozen room is repaired.
+ */
+export function historyAllowed(s: PageState): boolean {
+  return !!s.detail && s.detail.kind !== 'database' && canEditContent(s.detail) && s.detail.trashed_at === null && !s.room.ended;
+}

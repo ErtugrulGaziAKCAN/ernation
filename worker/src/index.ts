@@ -11,6 +11,8 @@ import type { AppEnv, Env } from './env';
 import { content } from './content/routes';
 import { linkPreview } from './files/link-preview';
 import { files, recountFilesBytes } from './files/routes';
+import { history } from './history/routes';
+import { thinHistory } from './history/thin';
 import { pages, tree } from './pages/routes';
 import { purgeTrash } from './pages/write';
 import { drainRoomPurges } from './rooms/purge';
@@ -67,6 +69,7 @@ app.route('/api/teamspaces', teamspaces);
 app.route('/api/pages', shares);
 app.route('/api/pages', pages);
 app.route('/api/pages', content);
+app.route('/api/pages', history);
 app.route('/api/rooms', rooms);
 app.route('/api/files', files);
 app.route('/api/link-preview', linkPreview);
@@ -116,7 +119,9 @@ export default {
    * connection rows revoked or expired long ago, old pending sign-ups, expired desktop
    * handoff codes, and empties the rooms and the stored files of pages the trash purge deleted
    * (queued, up to 40 rooms a run, so by the next run at the latest), and recounts the file
-   * quota `files_bytes` from the `files` rows (a drift from a failed rollback lasts a day at most). Each purge runs on its own: one failing
+   * quota `files_bytes` from the `files` rows (a drift from a failed rollback lasts a day at most), and
+   * thins version history older than a year to one a day while D1 is above 70 % of its size
+   * limit (history/thin.ts). Each purge runs on its own: one failing
    * is logged and the others still run; the run then fails so the dashboard shows it.
    */
   async scheduled(controller, env) {
@@ -130,6 +135,7 @@ export default {
       ['desktop handoffs', () => purgeDesktopHandoffs(env.DB, now)],
       ['room storage', () => drainRoomPurges(env, now)],
       ['files quota', () => recountFilesBytes(env.DB)],
+      ['history thinning', () => thinHistory(env.DB, now)],
     ] as const;
     const results = await Promise.allSettled(purges.map(([, run]) => run()));
     const failed = results.flatMap((r, i) => (r.status === 'rejected' ? [[purges[i]![0], r.reason] as const] : []));

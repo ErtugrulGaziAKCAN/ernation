@@ -121,6 +121,18 @@ const editorPairs: { name: string; fg: string; bg: string[]; min: number }[] = [
   { name: 'picker error: danger-text on menu-bg', fg: 'danger-text', bg: ['menu-bg'], min: 4.5 },
   { name: 'icon colour "Varsayılan" swatch: text on menu-bg', fg: 'text', bg: ['menu-bg'], min: 3 },
   { name: 'icon colour swatch selected ring: accent on menu-bg', fg: 'accent', bg: ['menu-bg'], min: 3 },
+  // The version history (Task 10, web/src/history): its panel on sidebar-bg and the comparison marks.
+  { name: 'history title, date and toggle label: text on sidebar-bg', fg: 'text', bg: ['sidebar-bg'], min: 4.5 },
+  { name: 'history names, "Geri yüklendi", empty text, toggle: text-secondary on sidebar-bg', fg: 'text-secondary', bg: ['sidebar-bg'], min: 4.5 },
+  { name: 'history row hovered or selected: text on bg-hover', fg: 'text', bg: ['bg-hover'], min: 4.5 },
+  { name: 'history row hovered or selected, names: text-secondary on bg-hover', fg: 'text-secondary', bg: ['bg-hover'], min: 4.5 },
+  { name: 'history selected row marker: text-secondary on bg-hover', fg: 'text-secondary', bg: ['bg-hover'], min: 3 },
+  { name: 'history close icon: icon-secondary on sidebar-bg', fg: 'icon-secondary', bg: ['sidebar-bg'], min: 3 },
+  { name: 'topbar "Geçmiş" pressed: icon-secondary on button-hover over page bg', fg: 'icon-secondary', bg: ['bg', 'button-hover'], min: 3 },
+  { name: 'history "Geri yükle": accent-text on accent', fg: 'accent-text', bg: ['accent'], min: 4.5 },
+  { name: 'show changes, added block: text on green-bg', fg: 'text', bg: ['green-bg'], min: 4.5 },
+  { name: 'show changes, changed block: text on yellow-bg', fg: 'text', bg: ['yellow-bg'], min: 4.5 },
+  { name: 'show changes, removed block: red-text on page bg', fg: 'red-text', bg: ['bg'], min: 4.5 },
   ...COLORS.filter((c) => c !== 'teal').flatMap((c) => [
     // Lucide page icons in a block colour, and the picker's colour swatches (graphics, 3:1).
     { name: `Lucide page icon: ${c}-text on page bg`, fg: `${c}-text`, bg: ['bg'], min: 3 },

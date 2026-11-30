@@ -89,6 +89,7 @@ describe('room messages', () => {
     expect(parseRoomMessage('{"type":"readonly"}')).toEqual({ type: 'readonly' });
     expect(parseRoomMessage('{"type":"writable"}')).toEqual({ type: 'writable' });
     expect(parseRoomMessage('{"type":"too_large"}')).toEqual({ type: 'too_large' });
+    expect(parseRoomMessage('{"type":"fits"}')).toEqual({ type: 'fits' });
     expect(parseRoomMessage('{"type":"meta","cover":"gradient:3","locked":true,"font":"serif","small_text":false,"full_width":true,"extra":1}')).toEqual({
       type: 'meta', cover: 'gradient:3', locked: true, font: 'serif', small_text: false, full_width: true,
     });

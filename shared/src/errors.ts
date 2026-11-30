@@ -148,6 +148,9 @@ export const ERRORS = {
   page_content_full: 'Sayfa dolu: içerik en fazla 1,8 MB olabilir.',
   content_save_retry: 'İçerik kaydedildi ama veritabanına yazılamadı; biraz sonra yeniden deneyin.',
 
+  // Version history
+  version_not_found: 'Sürüm bulunamadı.',
+
   // Files and link previews
   file_too_large: 'Dosya çok büyük (en çok {max} MB).',
   storage_full: 'Dosya alanı doldu; eski dosyaları silin ya da çalışma alanı sahibine bildirin.',

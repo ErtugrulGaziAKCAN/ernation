@@ -8,11 +8,13 @@ import { SideMenuExtension } from '@blocknote/core/extensions';
 import type { CollaborationUser } from '@blocknote/core/yjs';
 import { BlockNoteView } from '@blocknote/mantine';
 import { EmojiPickerController, FormattingToolbarController, LinkToolbarController, SideMenuController, useCreateBlockNote } from '@blocknote/react';
-import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import type { PageDetail, TreePage } from '../api';
 import { useLocale, useT } from '../i18n';
 import { currentUser } from '../me';
-import { applyMeta, clearRoomView, loadPage, setRoomView, usePageState } from '../page/page-state';
+import { HistoryPanel } from '../history/HistoryPanel';
+import { createHistoryStorage } from '../history/storage';
+import { applyMeta, clearRoomView, closeHistory, historyAllowed, loadPage, setRoomView, useHistoryOpen, usePageState } from '../page/page-state';
 import { refreshTree } from '../shell/tree-store';
 import { useResolvedTheme } from '../theme';
 import { avatarColor } from '../ui/avatar-model';
@@ -42,6 +44,8 @@ import { toast } from '../ui/toast';
 // handle with the block menu (BlockMenu), the selection toolbar (Toolbar) and the floating
 // pickers they open (EditorPopups); a `#b-<block id>` address scrolls to that block and flashes it.
 // Task 9 adds the media blocks' uploads (uploads.ts) and their file panel (MediaPanel).
+// Task 10 adds the version history: BlockNote's Yjs versioning over the room's snapshots
+// (history/storage.ts) and its panel (history/HistoryPanel.tsx), opened from the topbar.
 
 const PALETTE = new Set(['gray', 'brown', 'orange', 'yellow', 'green', 'blue', 'purple', 'pink', 'red', 'teal']);
 
@@ -94,6 +98,7 @@ export default function PageEditor({ page, editable }: { page: TreePage; detail:
         setRoomView(page.id, { readonly: msg.type === 'readonly' });
         void loadPage(page.id);
       } else if (msg.type === 'too_large') setRoomView(page.id, { tooLarge: true });
+      else if (msg.type === 'fits') setRoomView(page.id, { tooLarge: false });
       else {
         const { type: _type, ...meta } = msg;
         applyMeta(page.id, meta);
@@ -105,6 +110,7 @@ export default function PageEditor({ page, editable }: { page: TreePage; detail:
       offEnded();
       offCustom();
       r.destroy();
+      closeHistory(page.id);
       clearRoomView(page.id);
       setRoom(null);
     };
@@ -126,6 +132,7 @@ function LiveEditor({ room, pageId, editable }: { room: Room; pageId: string; ed
   }, [status]);
 
   const me = currentUser();
+  const history = useMemo(() => createHistoryStorage(pageId, { live: room.doc }), [pageId, room]);
   // A file dropped or pasted into the page: BlockNote makes its block and drops a failed upload's
   // error, so the hook says it (the server code's text) and takes the empty block away. The file
   // panel reports its own uploads (`panelUploads`).
@@ -158,10 +165,12 @@ function LiveEditor({ room, pageId, editable }: { room: Room; pageId: string; ed
       user: { name: me?.name ?? '', color: avatarColor(me?.id ?? '') },
       renderCursor,
       uploadFile: upload,
+      history,
     }),
     [room, locale],
   );
   created.current = editor as unknown as AnyEditor;
+  const historyOpen = useHistoryOpen(pageId) && historyAllowed(state) && synced;
 
   const [popup, setPopup] = useState<EditorPopup | null>(null);
   const closePopup = useCallback(() => {
@@ -214,6 +223,7 @@ function LiveEditor({ room, pageId, editable }: { room: Room; pageId: string; ed
         </BlockNoteView>
         <EditorPopups editor={editor as unknown as AnyEditor} pageId={pageId} popup={popup} onClose={closePopup} />
         <MediaPanel editor={editor as unknown as AnyEditor} />
+        {historyOpen && <HistoryPanel editor={editor as unknown as AnyEditor} onClose={() => closeHistory(pageId)} />}
       </EditorPageContext.Provider>
     </div>
   );

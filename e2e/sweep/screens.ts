@@ -70,6 +70,15 @@ async function editorPage(page: Page, seed: Seed, key: PageKey, text: string) {
   await expect(page.getByTestId('editor-body')).toContainText(text);
 }
 
+/** The history page with its version history open: both seeded versions listed. */
+async function historyPanel(page: Page, { seed, m }: Ctx) {
+  await editorPage(page, seed, 'history', 'İkinci sürüm');
+  await page.getByTestId('topbar').getByRole('button', { name: m.topbar.history, exact: true }).click();
+  const panel = page.getByTestId('history-panel');
+  await expect(panel.locator('.history-row')).toHaveCount(2);
+  return panel;
+}
+
 /** A 1×1 PNG for the fixture's invented media addresses (example.test never resolves). */
 const PIXEL = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=', 'base64');
 
@@ -379,6 +388,48 @@ export const SCREENS: Screen[] = [
       // The pointer leaves the block, so the side menu it showed goes away.
       await page.mouse.move(4, 4);
       await expect(page.locator('.bn-side-menu').first()).toBeHidden();
+    },
+  },
+  // ---- version history (Plan 3 Task 10) ----
+  {
+    name: 'history-panel',
+    who: 'owner',
+    open: async (page, ctx) => {
+      const panel = await historyPanel(page, ctx);
+      // The older version, shown read-only in the editor.
+      await panel.locator('.history-row').nth(1).click();
+      await expect(page.getByTestId('editor-body')).toContainText('Birinci sürüm: taslak.');
+    },
+  },
+  {
+    name: 'history-changes',
+    who: 'owner',
+    open: async (page, ctx) => {
+      const panel = await historyPanel(page, ctx);
+      await panel.getByRole('checkbox', { name: ctx.m.history.showChanges }).check();
+      await panel.locator('.history-row').first().click();
+      await expect(page.getByTestId('editor-body').locator('.ern-diff-removed').first()).toBeVisible();
+      await expect(page.getByTestId('editor-body').locator('.ern-diff-added').first()).toBeVisible();
+    },
+  },
+  {
+    name: 'history-restore-confirm',
+    who: 'owner',
+    open: async (page, ctx) => {
+      const panel = await historyPanel(page, ctx);
+      await panel.locator('.history-row').nth(1).click();
+      await panel.getByRole('button', { name: ctx.m.history.restore }).click();
+      await expect(page.getByRole('dialog', { name: ctx.m.history.confirm })).toBeVisible();
+    },
+  },
+  {
+    name: 'history-empty',
+    who: 'owner',
+    open: async (page, ctx) => {
+      await seededPage(page, ctx.seed, 'historyEmpty');
+      await expect(page.getByTestId('page-editor')).toHaveAttribute('data-synced', 'true', { timeout: 15_000 });
+      await page.getByTestId('topbar').getByRole('button', { name: ctx.m.topbar.history, exact: true }).click();
+      await expect(page.getByTestId('history-panel')).toContainText(ctx.m.history.empty);
     },
   },
   // ---- editor menus (Plan 3 Task 7) ----

@@ -330,6 +330,10 @@ body.resizing {
 .icon-button.starred {
   color: var(--yellow-text);
 }
+/* A panel the button opened (the topbar's Geçmiş) is shown pressed. */
+.icon-button.open {
+  background: var(--button-hover);
+}
 
 .row {
   position: relative;

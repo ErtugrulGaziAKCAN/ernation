@@ -5,7 +5,8 @@ import * as Y from 'yjs';
 // A page's live room (spec §9, §14): the Yjs document, the y-partyserver provider on
 // /api/rooms/<id> (the Worker checks the session or token there and the room the write
 // right), the connection state the editor shows, and the room's own messages:
-// `readonly` / `writable` (the write right changed), `too_large` (the D1 copy stopped) and
+// `readonly` / `writable` (the write right changed; a frozen room is read-only until a version
+// restore thaws it), `too_large` (the D1 copy stopped), `fits` (it is current again) and
 // `meta` (cover, lock or view options changed). Close code 4403 (no access any more) and
 // 4404 (the page was deleted for good) are final: no reconnect loop. Every other close
 // reconnects with the provider's backoff; Yjs keeps the edits made meanwhile and merges
@@ -14,7 +15,7 @@ import * as Y from 'yjs';
 export type RoomStatus = 'connecting' | 'synced' | 'reconnecting';
 export type PageFont = 'default' | 'serif' | 'mono';
 export type PageMeta = { cover: string | null; locked: boolean; font: PageFont; small_text: boolean; full_width: boolean };
-export type RoomMessage = { type: 'readonly' | 'writable' | 'too_large' } | ({ type: 'meta' } & PageMeta);
+export type RoomMessage = { type: 'readonly' | 'writable' | 'too_large' | 'fits' } | ({ type: 'meta' } & PageMeta);
 /** Why the room ended for good: the access was taken away, or the page was deleted. */
 export type RoomEnd = 'no_access' | 'deleted';
 
@@ -109,7 +110,7 @@ export function parseRoomMessage(text: string): RoomMessage | null {
   }
   if (!v || typeof v !== 'object' || Array.isArray(v)) return null;
   const m = v as Record<string, unknown>;
-  if (m.type === 'readonly' || m.type === 'writable' || m.type === 'too_large') return { type: m.type };
+  if (m.type === 'readonly' || m.type === 'writable' || m.type === 'too_large' || m.type === 'fits') return { type: m.type };
   if (m.type !== 'meta') return null;
   const { cover, locked, font, small_text, full_width } = m;
   if ((cover !== null && typeof cover !== 'string') || typeof locked !== 'boolean' || typeof font !== 'string' || !FONTS.has(font)) return null;

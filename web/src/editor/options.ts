@@ -1,4 +1,5 @@
-import { withCollaboration, type CollaborationUser } from '@blocknote/core/yjs';
+import type { VersionStorage } from '@blocknote/core/extensions';
+import { withCollaboration, YjsVersioningExtension, type CollaborationUser } from '@blocknote/core/yjs';
 import { multiColumnDropCursor } from '@blocknote/xl-multi-column';
 import type * as Y from 'yjs';
 import type { Locale } from '../i18n';
@@ -6,6 +7,7 @@ import { createExtension } from '@blocknote/core';
 import { Plugin } from 'prosemirror-state';
 import { editorHost } from './actions';
 import { carryPastedFiles } from './carry-files';
+import { blockDiffExtension } from '../history/diff';
 import { dictionary } from './dictionary';
 import { editorKeys } from './editor-keys';
 import { listMarkers } from './list-markers';
@@ -59,7 +61,9 @@ const altDragCopies = createExtension({
 // colours and merged cells (parity 2.6 "Basit tablo"), numbered list markers by depth, Enter on
 // a selected equation or diagram opening its source, the menus' keys and markdown shortcuts
 // (Task 7: editor-keys.ts, selection.ts, markdown-rules.ts), paste (paste.ts), file uploads of the
-// media blocks (Task 9: uploads.ts) and the room's Yjs document.
+// media blocks (Task 9: uploads.ts), the room's Yjs document and its version history (Task 10:
+// BlockNote's Yjs versioning with our storage, history/storage.ts, and block-level comparison,
+// history/diff.ts).
 
 type Provider = Parameters<typeof withCollaboration>[0]['collaboration']['provider'];
 
@@ -73,6 +77,8 @@ export function editorOptions(args: {
   renderCursor?: (user: CollaborationUser) => HTMLElement;
   /** Uploads a media block's file (uploads.ts); its address goes in the block. */
   uploadFile?: (file: File) => Promise<string>;
+  /** The page's version history (history/storage.ts); without it the editor has none. */
+  history?: VersionStorage<Uint8Array>;
 }) {
   return withCollaboration({
     schema: editorSchema,
@@ -80,7 +86,10 @@ export function editorOptions(args: {
     animations: !args.reducedMotion,
     dropCursor: multiColumnDropCursor,
     tables: { splitCells: true, cellBackgroundColor: true, cellTextColor: true, headers: true },
-    extensions: [listMarkers, sourceKeys, editorKeys(), blockSelectionExtension(), blockFlashExtension, altDragCopies, carryPastedFiles(), ...markdownShortcuts],
+    extensions: [
+      listMarkers, sourceKeys, editorKeys(), blockSelectionExtension(), blockFlashExtension, altDragCopies, carryPastedFiles(), ...markdownShortcuts,
+      ...(args.history ? [YjsVersioningExtension({ storage: args.history, scrollToFirstChange: false }), blockDiffExtension()] : []),
+    ],
     pasteHandler: pasteHandler((editor, pasted) => editorHost(editor)?.openPastedUrl(pasted)),
     ...(args.uploadFile ? { uploadFile: args.uploadFile } : {}),
     domAttributes: { editor: { 'aria-label': args.label, 'data-testid': 'editor-body' } },

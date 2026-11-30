@@ -342,6 +342,20 @@ export const tr = {
     unlockPage: 'Kilidi aç',
     readOnly: 'Salt okunur',
     breadcrumb: 'Sayfa yolu',
+    history: 'Geçmiş',
+    versionHistory: 'Sürüm geçmişi',
+  },
+  /** The version history panel (web/src/history). */
+  history: {
+    title: 'Sürüm geçmişi',
+    close: 'Kapat',
+    versions: 'Sürümler',
+    restore: 'Geri yükle',
+    cancel: 'Vazgeç',
+    confirm: 'Bu sürüm geri yüklensin mi? Şu anki içerik de geçmişte kalır.',
+    showChanges: 'Değişiklikleri göster',
+    empty: 'Henüz kayıtlı sürüm yok. Sürümler düzenlerken 10 dakikada bir ve son düzenlemeden 2 dakika sonra kaydedilir.',
+    restoredFrom: 'Geri yüklendi: {date}',
   },
   levels: {
     full: 'Tam erişim',

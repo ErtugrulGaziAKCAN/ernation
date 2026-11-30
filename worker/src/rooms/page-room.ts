@@ -1,5 +1,5 @@
 import {
-  blocksToMarkdown, FRAGMENT, markdownToBlocks, MAX_CONTENT_JSON_BYTES, MAX_MARKDOWN_CHARS, parseBlocks, readBlocks, structureProblem, writeBlocks,
+  blocksToMarkdown, copyFragment, FRAGMENT, markdownToBlocks, MAX_CONTENT_JSON_BYTES, MAX_MARKDOWN_CHARS, parseBlocks, readBlocks, structureProblem, writeBlocks,
   type Block,
 } from '@ernation/shared';
 import * as decoding from 'lib0/decoding';
@@ -136,6 +136,31 @@ async function gzip(data: Uint8Array): Promise<ArrayBuffer> {
   return new Response(stream).arrayBuffer();
 }
 
+/** A D1 BLOB as the binding returns it (an array of byte values) or as bytes. */
+export function blobBytes(blob: ArrayBuffer | ArrayLike<number>): Uint8Array {
+  return blob instanceof ArrayBuffer ? new Uint8Array(blob) : Uint8Array.from(blob);
+}
+
+async function gunzip(data: Uint8Array): Promise<Uint8Array> {
+  const stream = new Response(data).body!.pipeThrough(new DecompressionStream('gzip'));
+  return new Uint8Array(await new Response(stream).arrayBuffer());
+}
+
+/** Why `PageRoom.restore` refused. */
+export const RESTORE_REFUSALS = ['version_not_found', 'page_not_found', 'page_content_full', 'content_save_retry'] as const;
+export type RestoreRefusal = (typeof RESTORE_REFUSALS)[number];
+export type RestoreResult = { ok: true; editedAt: number } | { ok: false; code: RestoreRefusal };
+
+/** A refusal inside `restoreNow`, turned into the RPC's `{ ok: false }` answer (an error thrown over RPC is logged as uncaught). */
+class Refused extends Error {
+  constructor(readonly code: RestoreRefusal) {
+    super(code);
+  }
+}
+const refuse = (code: RestoreRefusal): never => {
+  throw new Refused(code);
+};
+
 /** Every block id in `blocks` and below. */
 function idsOf(blocks: Block[], into = new Set<string>()): Set<string> {
   const stack = [...blocks];
@@ -195,6 +220,10 @@ export class PageRoom extends YServer {
   private heldTooLarge = new Set<string>();
   /** Held connections that missed a `meta` broadcast: the last one they missed. */
   private heldMeta = new Map<string, string>();
+  /** Held connections that missed a `fits` broadcast (the D1 copy is current again). */
+  private heldFits = new Set<string>();
+  /** Held connections that missed the end of the frozen state (a restore): told at their recheck. */
+  private heldThaw = new Set<string>();
 
 
   private get roomEnv(): Env {
@@ -316,6 +345,8 @@ export class PageRoom extends YServer {
     connection.setState(identity);
     super.onConnect(connection, ctx);
     if (this.clock.oversize) this.sendCustomMessage(connection, JSON.stringify({ type: 'too_large' }));
+    // A frozen room takes no edits from anyone (isReadOnly): a writer is told so, until a restore thaws it.
+    if (this.clock.seedRejected && identity.write) this.sendCustomMessage(connection, JSON.stringify({ type: 'readonly' }));
     // The last cover / lock / options change, so a client whose page read came just before it
     // (or while it was away) is current without reading the page again. One DO row read.
     const meta = this.storedMeta();
@@ -419,6 +450,8 @@ export class PageRoom extends YServer {
     connections.forEach((c, i) => {
       const updates = this.held.get(c.id) ?? [];
       const missedTooLarge = this.heldTooLarge.delete(c.id);
+      const missedFits = this.heldFits.delete(c.id);
+      const missedThaw = this.heldThaw.delete(c.id);
       const missedMeta = this.heldMeta.get(c.id);
       this.heldMeta.delete(c.id);
       this.held.delete(c.id);
@@ -438,17 +471,22 @@ export class PageRoom extends YServer {
       allowed.add(c.id);
       if (updates.length > 0) sendQuietly(c, updateMessage(Y.mergeUpdates(updates)));
       if (missedTooLarge) this.sendCustomMessage(c, JSON.stringify({ type: 'too_large' }));
+      if (missedFits) this.sendCustomMessage(c, JSON.stringify({ type: 'fits' }));
       if (missedMeta !== undefined) this.sendCustomMessage(c, missedMeta);
       const states = this.document.awareness.getStates();
       if (states.size > 0) {
         sendQuietly(c, awarenessMessage(awarenessProtocol.encodeAwarenessUpdate(this.document.awareness, [...states.keys()])));
       }
-      if (write === identity.write) return;
-      this.sendCustomMessage(c, JSON.stringify({ type: write ? 'writable' : 'readonly' }));
+      // What the client was told (a frozen room told a writer `readonly`) against what holds now.
+      const frozen = this.clock.seedRejected;
+      const told = identity.write && !frozen && !missedThaw;
+      const writes = write && !frozen;
+      if (writes === told) return;
+      this.sendCustomMessage(c, JSON.stringify({ type: writes ? 'writable' : 'readonly' }));
       // Updates dropped while it was read-only leave a gap in the client's Yjs clock, and the
       // room would keep every later update of that client pending: a fresh sync step 1 makes
       // the client send what the room lacks (Yjs merges it, as after a reconnect, spec §14).
-      if (write) sendQuietly(c, syncStep1(this.document));
+      if (writes) sendQuietly(c, syncStep1(this.document));
     });
   }
 
@@ -613,6 +651,8 @@ export class PageRoom extends YServer {
     let flushed = false;
     let tooLarge = false;
     let copy: CopyOutcome = 'none';
+    /** The copy landed after the "too large" state: the editors' banner goes. */
+    let fits = false;
     if (flush) {
       // The covered edits leave the clock before any await; edits arriving meanwhile mark it again.
       const before = c.flushedAt;
@@ -645,7 +685,10 @@ export class PageRoom extends YServer {
           }
         }
       }
-      if (flushed) c.oversize = false;
+      if (flushed && c.oversize) {
+        c.oversize = false;
+        fits = true;
+      }
       if (tooLarge) c.oversize = true;
     }
     let snapshot = false;
@@ -682,7 +725,17 @@ export class PageRoom extends YServer {
     await this.schedule();
     if (tooLarge) {
       this.broadcastCustomMessage(JSON.stringify({ type: 'too_large' }));
-      for (const id of this.held.keys()) this.heldTooLarge.add(id); // told once their recheck passes
+      for (const id of this.held.keys()) {
+        this.heldFits.delete(id);
+        this.heldTooLarge.add(id); // told once their recheck passes
+      }
+    }
+    if (fits) {
+      this.broadcastCustomMessage(JSON.stringify({ type: 'fits' }));
+      for (const id of this.held.keys()) {
+        this.heldTooLarge.delete(id);
+        this.heldFits.add(id);
+      }
     }
     return { flushed, snapshot, copy };
   }
@@ -788,6 +841,131 @@ export class PageRoom extends YServer {
       return { ok: true, editedAt };
     } finally {
       undo.destroy();
+    }
+  }
+
+  /**
+   * Restores version `vid` of this page (POST /api/pages/:id/history/:vid/restore; the Worker
+   * checked the content-write level). In the room's run queue, so no alarm or close run lands
+   * between the steps:
+   * 1. edits not in a version yet are snapshotted first, so the state before the restore stays in
+   *    history (if that D1 write fails, nothing is restored: `content_save_retry`);
+   * 2. the version's fragment replaces the live one (`copyFragment`) in one Yjs transaction with
+   *    origin `{ uid: actor }`: connected editors get it as an update, and their own edits made
+   *    meanwhile merge on top as with any concurrent edit;
+   * 3. a `restore` history row with `restored_from = vid` keeps the restored state (it is that
+   *    state's version, so no auto snapshot of it follows); if it cannot be written the restore
+   *    is undone (unless someone typed meanwhile) and refused;
+   * 4. D1 is copied at once, like a REST content write (content_edited_at, no `changes` row, no
+   *    `bumpSeq`): `content_save_retry` / `page_content_full` as `writeContent` answers them.
+   * A frozen room (D1 content it could not read) is the one place where writing is allowed:
+   * the restored version is readable, so the room thaws, its writers are told `writable` and,
+   * once the copy lands, everyone `fits`. A refusal is `{ ok: false, code }`.
+   * Old versions can name files of a page purged since; those blocks then show missing files.
+   */
+  async restore(vid: string, actor: string): Promise<RestoreResult> {
+    const run = this.running.then(() => this.restoreNow(vid, actor));
+    this.running = run.catch(() => {});
+    try {
+      return { ok: true, editedAt: (await run).editedAt };
+    } catch (e) {
+      if (e instanceof Refused) return { ok: false, code: e.code };
+      throw e;
+    }
+  }
+
+  private async restoreNow(vid: string, actor: string): Promise<{ editedAt: number }> {
+    if (this.purged) refuse('page_not_found');
+    const db = this.roomEnv.DB;
+    const row = await db.prepare('SELECT snapshot FROM history WHERE id = ?1 AND page_id = ?2').bind(vid, this.name)
+      .first<{ snapshot: ArrayBuffer | number[] }>();
+    if (!row) refuse('version_not_found');
+    const old = new Y.Doc();
+    try {
+      Y.applyUpdate(old, await gunzip(blobBytes(row!.snapshot)));
+      if (!copyFits(readBlocks(old))) refuse('page_content_full');
+    } catch (e) {
+      old.destroy();
+      if (e instanceof Refused) throw e;
+      this.warnOnce('ROOM_VERSION_INVALID', errorKind(e));
+      refuse('version_not_found');
+    }
+    if (this.localDirty) this.saveLocal();
+    const c = this.clock;
+    // 1. The current state as a version, when it has edits no version holds yet.
+    let keptAt = 0;
+    if (c.snapFirstAt !== null) {
+      keptAt = Date.now();
+      await this.runDueNow(keptAt, { snapshot: true });
+      if (c.snapFirstAt !== null) {
+        old.destroy();
+        refuse('content_save_retry');
+      }
+    }
+    // 2. The version's content, as one transaction of the actor.
+    const origin = { uid: actor };
+    const undo = new Y.UndoManager(this.document.getXmlFragment(FRAGMENT), { trackedOrigins: new Set([origin]), captureTimeout: 0 });
+    const frozen = c.seedRejected;
+    try {
+      copyFragment(old, this.document, origin);
+      old.destroy();
+      const mark = this.updates;
+      const editedAt = c.lastEditAt;
+      // 3. The restore row: the restored state's version, after the one kept in step 1.
+      const gz = await gzip(Y.encodeStateAsUpdate(this.document));
+      let written = false;
+      if (gz.byteLength <= MAX_CONTENT_JSON_BYTES) {
+        try {
+          const res = await db.prepare(
+            `INSERT INTO history (id, page_id, at, actors, kind, restored_from, snapshot, bytes)
+             SELECT ?1, ?2, ?3, ?4, 'restore', ?5, ?6, ?7 WHERE EXISTS (SELECT 1 FROM pages WHERE id = ?2)`,
+          ).bind(crypto.randomUUID(), this.name, Math.max(Date.now(), keptAt + 1), JSON.stringify([actor]), vid, gz, gz.byteLength).run();
+          written = (res.meta.changes ?? 0) > 0;
+          if (!written) refuse('page_not_found');
+        } catch (e) {
+          if (e instanceof Refused) throw e;
+          this.warnOnce('ROOM_RESTORE_ROW_FAILED', errorKind(e));
+        }
+      }
+      if (!written) {
+        if (this.updates === mark) undo.undo();
+        this.saveLocal();
+        refuse(gz.byteLength > MAX_CONTENT_JSON_BYTES ? 'page_content_full' : 'content_save_retry');
+      }
+      // The row holds this state; edits that arrived while it was written still wait for a version.
+      if (this.updates === mark) {
+        c.snapFirstAt = null;
+        c.snapActors = [];
+      }
+      if (frozen) {
+        c.seedRejected = false;
+        this.thaw();
+      }
+      // 4. D1 at once.
+      const { copy } = await this.runDueNow(Date.now(), { force: true });
+      if (copy === 'retrying' || copy === 'failed') refuse('content_save_retry');
+      if (copy === 'refused') refuse('page_content_full');
+      return { editedAt };
+    } finally {
+      undo.destroy();
+    }
+  }
+
+  /**
+   * A restore ended the frozen state: every open writer is told `writable` and asked to sync
+   * again (the room dropped its updates while frozen, which leaves a gap in its Yjs clock).
+   * Connections under recheck are told when it passes.
+   */
+  private thaw(): void {
+    for (const c of this.everyone()) {
+      if (c.readyState !== OPEN) continue;
+      if (this.held.has(c.id)) {
+        this.heldThaw.add(c.id);
+        continue;
+      }
+      if (!identityOf(c)?.write) continue;
+      this.sendCustomMessage(c, JSON.stringify({ type: 'writable' }));
+      sendQuietly(c, syncStep1(this.document));
     }
   }
 

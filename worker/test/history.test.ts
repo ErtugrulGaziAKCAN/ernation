@@ -1,0 +1,344 @@
+import { createScheduledController, env, runInDurableObject } from 'cloudflare:test';
+import { FRAGMENT, readBlocks, writeBlocks, type Block, type Level } from '@ernation/shared';
+import { beforeAll, describe, expect, it } from 'vitest';
+import * as Y from 'yjs';
+import worker from '../src/index';
+import type { Env } from '../src/env';
+import { thinHistory } from '../src/history/thin';
+import { room, type PageRoom } from '../src/rooms/page-room';
+import { bootstrapOwner, createTeamspace, insertPage, newUser, send, type Who } from './helpers';
+import { connectRoom, until, type RoomClient } from './room-client';
+
+// Version history (Plan 3 Task 10; spec §4, parity §2.17): the page room's gzip Yjs snapshots
+// listed newest first with the editors' names, one version's Yjs update, a restore through the
+// room (the state before it is kept as a version, the restored one is a `restore` row naming
+// its source) and the daily thinning above 70 % of the D1 database's size.
+
+const e = env as unknown as Env;
+const DAY = 86_400_000;
+let owner: Who;
+let ali: Who;
+let bea: Who;
+let ts = '';
+
+beforeAll(async () => {
+  owner = await bootstrapOwner('sahip@gecmis.test');
+  ali = await newUser(owner, 'ali@gecmis.test', 'member');
+  bea = await newUser(owner, 'bea@gecmis.test', 'member');
+  ts = await createTeamspace(owner, 'Geçmiş alanı', 'closed');
+});
+
+/** A page of the teamspace with its own ACL: exactly the given people at the given levels. */
+async function pageFor(grants: [Who, Level][], content: string | null = null): Promise<string> {
+  const id = await insertPage({ title: 'Geçmiş sayfası', createdBy: owner.id, teamspace: ts });
+  await e.DB.batch([
+    e.DB.prepare(`UPDATE pages SET acl_id = 'c:' || id, perm_custom = 1, content_json = ?2 WHERE id = ?1`).bind(id, content),
+    ...grants.map(([who, level]) =>
+      e.DB.prepare('INSERT INTO acl_grants (acl_id, principal, level) VALUES (?, ?, ?)').bind(`c:${id}`, `u:${who.id}`, level)),
+  ]);
+  return id;
+}
+
+const para = (text: string): Block => ({ id: crypto.randomUUID(), type: 'paragraph', props: {}, content: [{ type: 'text', text, styles: {} }], children: [] });
+const texts = (blocks: Block[]) => blocks.map((b) => (b.content as { text: string }[] | undefined)?.map((c) => c.text).join('') ?? '');
+const docTexts = (doc: Y.Doc) => texts(readBlocks(doc));
+
+async function gzip(data: Uint8Array): Promise<ArrayBuffer> {
+  return new Response(new Response(data).body!.pipeThrough(new CompressionStream('gzip'))).arrayBuffer();
+}
+async function gunzip(data: ArrayBuffer | number[]): Promise<Uint8Array> {
+  const bytes = data instanceof ArrayBuffer ? new Uint8Array(data) : Uint8Array.from(data);
+  return new Uint8Array(await new Response(new Response(bytes).body!.pipeThrough(new DecompressionStream('gzip'))).arrayBuffer());
+}
+
+/** A Yjs update of a document holding `blocks`. */
+function updateOf(blocks: Block[]): Uint8Array {
+  const d = new Y.Doc();
+  writeBlocks(d, blocks, 'replace');
+  return Y.encodeStateAsUpdate(d);
+}
+
+/** Inserts a history row directly (as the room writes it); returns its id. */
+async function addVersion(pageId: string, at: number, actors: string[], blocks: Block[], kind: 'auto' | 'restore' = 'auto', restoredFrom: string | null = null) {
+  const id = crypto.randomUUID();
+  const gz = await gzip(updateOf(blocks));
+  await e.DB.prepare(
+    `INSERT INTO history (id, page_id, at, actors, kind, restored_from, snapshot, bytes) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)`,
+  ).bind(id, pageId, at, JSON.stringify(actors), kind, restoredFrom, gz, gz.byteLength).run();
+  return id;
+}
+
+type Version = { id: string; at: number; actors: { id: string; name: string }[]; kind: 'auto' | 'restore'; restored_from: string | null };
+async function list(who: Who, pageId: string, query = ''): Promise<{ versions: Version[]; next: number | null }> {
+  const res = await send('GET', `/api/pages/${pageId}/history${query}`, who);
+  expect(res.status).toBe(200);
+  return (await res.json()) as { versions: Version[]; next: number | null };
+}
+async function errorOf(res: Response) {
+  return { status: res.status, code: ((await res.json()) as { code: string }).code };
+}
+const restore = (who: Who, pageId: string, vid: string) => send('POST', `/api/pages/${pageId}/history/${vid}/restore`, who, {});
+const historyRows = (pageId: string) =>
+  e.DB.prepare('SELECT id, at, actors, kind, restored_from, snapshot FROM history WHERE page_id = ? ORDER BY at')
+    .bind(pageId).all<{ id: string; at: number; actors: string; kind: string; restored_from: string | null; snapshot: number[] }>()
+    .then((r) => r.results);
+async function rowTexts(snapshot: number[]): Promise<string[]> {
+  const d = new Y.Doc();
+  Y.applyUpdate(d, await gunzip(snapshot));
+  return docTexts(d);
+}
+
+/** One editor of the page: its client's document replaced with these paragraphs (sent to the room). */
+function typeOnly(client: RoomClient, ...lines: string[]) {
+  writeBlocks(client.doc, lines.map(para), 'replace');
+}
+const roomOf = (pageId: string) => e.PAGE_ROOM.get(e.PAGE_ROOM.idFromName(pageId));
+const roomTexts = (pageId: string) => runInDurableObject(roomOf(pageId), (inst: PageRoom) => docTexts(inst.document));
+
+async function open(pageId: string, who: Who): Promise<RoomClient> {
+  const c = await connectRoom(pageId, { cookie: who.cookie });
+  await c.synced;
+  return c;
+}
+
+describe('GET /api/pages/:id/history', () => {
+  it('lists newest first with editor names and pages with before', async () => {
+    const page = await pageFor([[ali, 'edit_content'], [bea, 'edit']]);
+    const t = Date.now() - 10 * DAY;
+    const v1 = await addVersion(page, t, [ali.id], [para('bir')]);
+    const v2 = await addVersion(page, t + 1000, [ali.id, bea.id], [para('iki')]);
+    const v3 = await addVersion(page, t + 2000, [bea.id], [para('bir')], 'restore', v1);
+    // Another page's versions never show.
+    await addVersion(await pageFor([[ali, 'edit']]), t + 1500, [ali.id], [para('başka')]);
+
+    const all = await list(ali, page);
+    expect(all.next).toBeNull();
+    expect(all.versions).toEqual([
+      { id: v3, at: t + 2000, actors: [{ id: bea.id, name: `Kişi bea@gecmis.test` }], kind: 'restore', restored_from: v1, restored_from_at: t },
+      { id: v2, at: t + 1000, actors: [{ id: ali.id, name: 'Kişi ali@gecmis.test' }, { id: bea.id, name: 'Kişi bea@gecmis.test' }], kind: 'auto', restored_from: null, restored_from_at: null },
+      { id: v1, at: t, actors: [{ id: ali.id, name: 'Kişi ali@gecmis.test' }], kind: 'auto', restored_from: null, restored_from_at: null },
+    ]);
+
+    const first = await list(ali, page, '?limit=2');
+    expect(first.versions.map((v) => v.id)).toEqual([v3, v2]);
+    expect(first.next).toBe(t + 1000);
+    const second = await list(ali, page, `?limit=2&before=${first.next}`);
+    expect(second.versions.map((v) => v.id)).toEqual([v1]);
+    expect(second.next).toBeNull();
+  });
+
+  it('refuses a limit or a cursor that is not a whole number in range', async () => {
+    const page = await pageFor([[ali, 'edit']]);
+    for (const q of ['?limit=0', '?limit=51', '?limit=abc', '?before=-1', '?before=1.5']) {
+      expect(await errorOf(await send('GET', `/api/pages/${page}/history${q}`, ali))).toEqual({ status: 400, code: 'invalid_request' });
+    }
+  });
+
+  it('a viewer gets 403', async () => {
+    const page = await pageFor([[ali, 'view'], [bea, 'comment']]);
+    const vid = await addVersion(page, Date.now(), [owner.id], [para('gizli')]);
+    for (const who of [ali, bea]) {
+      expect(await errorOf(await send('GET', `/api/pages/${page}/history`, who))).toEqual({ status: 403, code: 'forbidden' });
+      expect(await errorOf(await send('GET', `/api/pages/${page}/history/${vid}`, who))).toEqual({ status: 403, code: 'forbidden' });
+      expect(await errorOf(await restore(who, page, vid))).toEqual({ status: 403, code: 'forbidden' });
+    }
+    // No access at all: the page does not exist for them.
+    const hidden = await pageFor([[bea, 'edit']]);
+    expect(await errorOf(await send('GET', `/api/pages/${hidden}/history`, ali))).toEqual({ status: 404, code: 'page_not_found' });
+  });
+});
+
+describe('GET /api/pages/:id/history/:vid', () => {
+  it("GET version returns an update that decodes to that version's blocks", async () => {
+    const page = await pageFor([[ali, 'edit_content']]);
+    const blocks = [para('Toplantı notları'), para('İkinci satır')];
+    const vid = await addVersion(page, Date.now(), [ali.id], blocks);
+    const res = await send('GET', `/api/pages/${page}/history/${vid}`, ali);
+    expect(res.status).toBe(200);
+    expect(res.headers.get('content-type')).toBe('application/octet-stream');
+    const d = new Y.Doc();
+    Y.applyUpdate(d, new Uint8Array(await res.arrayBuffer()));
+    expect(readBlocks(d).map((b) => b.id)).toEqual(blocks.map((b) => b.id));
+    expect(docTexts(d)).toEqual(['Toplantı notları', 'İkinci satır']);
+  });
+
+  it('unknown version → 404 version_not_found', async () => {
+    const page = await pageFor([[ali, 'edit']]);
+    const other = await pageFor([[ali, 'edit']]);
+    const elsewhere = await addVersion(other, Date.now(), [ali.id], [para('başka sayfa')]);
+    const body = { status: 404, code: 'version_not_found' };
+    for (const vid of [crypto.randomUUID(), elsewhere, 'bozuk']) {
+      expect(await errorOf(await send('GET', `/api/pages/${page}/history/${vid}`, ali))).toEqual(body);
+      expect(await errorOf(await restore(ali, page, vid))).toEqual(body);
+    }
+    const res = await send('GET', `/api/pages/${page}/history/${crypto.randomUUID()}`, ali);
+    expect(((await res.json()) as { error: string }).error).toBe('Sürüm bulunamadı.');
+  });
+});
+
+describe('POST /api/pages/:id/history/:vid/restore', () => {
+  it('restore replaces live content, a connected client receives it, and a restore row names the source', async () => {
+    const page = await pageFor([[ali, 'edit_content'], [bea, 'edit']]);
+    const a = await open(page, ali);
+    const b = await open(page, bea);
+    typeOnly(a, 'Eski metin');
+    await until(async () => (await roomTexts(page)).includes('Eski metin'), 3000, 'the first edit');
+    await runInDurableObject(roomOf(page), (inst: PageRoom) => inst.runDue(Date.now(), { snapshot: true }));
+    const [old] = await historyRows(page);
+    expect(old!.kind).toBe('auto');
+    // Saved after the version: nothing left to snapshot before the restore.
+    await runInDurableObject(roomOf(page), (inst: PageRoom) => inst.runDue(Date.now(), { snapshot: true }));
+    typeOnly(b, 'Yeni metin');
+    await until(async () => (await roomTexts(page)).includes('Yeni metin'), 3000, 'the second edit');
+    const changes = await e.DB.prepare('SELECT COUNT(*) AS n FROM changes').first<number>('n');
+    const seq = await e.DB.prepare(`SELECT value FROM meta WHERE key = 'seq'`).first('value');
+
+    const res = await restore(ali, page, old!.id);
+    expect(res.status).toBe(200);
+    const { edited_at } = (await res.json()) as { edited_at: number };
+    expect(edited_at).toBeGreaterThan(old!.at);
+
+    expect(await roomTexts(page)).toEqual(['Eski metin']);
+    // Both editors get it as a Yjs update.
+    await until(() => docTexts(a.doc).join() === 'Eski metin' && docTexts(b.doc).join() === 'Eski metin', 3000, 'the restored text in both clients');
+    // D1 holds it at once, with the content's own time; a content save is no tree change.
+    const row = await e.DB.prepare('SELECT content_json, content_edited_at, content_edited_by FROM pages WHERE id = ?').bind(page)
+      .first<{ content_json: string; content_edited_at: number; content_edited_by: string }>();
+    expect(texts(JSON.parse(row!.content_json) as Block[])).toEqual(['Eski metin']);
+    expect(row!.content_edited_at).toBe(edited_at);
+    expect(row!.content_edited_by).toBe(ali.id);
+    expect(await e.DB.prepare('SELECT COUNT(*) AS n FROM changes').first<number>('n')).toBe(changes);
+    expect(await e.DB.prepare(`SELECT value FROM meta WHERE key = 'seq'`).first('value')).toBe(seq);
+
+    const rows = await historyRows(page);
+    const last = rows.at(-1)!;
+    expect(last).toMatchObject({ kind: 'restore', restored_from: old!.id, actors: JSON.stringify([ali.id]) });
+    expect(await rowTexts(last.snapshot)).toEqual(['Eski metin']);
+    // The restore row is the version of the restored state: no auto snapshot of it follows.
+    expect(await runInDurableObject(roomOf(page), (inst: PageRoom) => inst.clock.snapFirstAt)).toBeNull();
+    // Typing goes on after it.
+    typeOnly(b, 'Sonra yazıldı');
+    await until(async () => (await roomTexts(page)).includes('Sonra yazıldı'), 3000, 'an edit after the restore');
+    a.close();
+    b.close();
+  });
+
+  it('restore keeps the pre-restore state as a version when it had unsaved edits', async () => {
+    const page = await pageFor([[ali, 'edit']]);
+    const c = await open(page, ali);
+    typeOnly(c, 'Birinci');
+    await until(async () => (await roomTexts(page)).includes('Birinci'), 3000, 'the first edit');
+    await runInDurableObject(roomOf(page), (inst: PageRoom) => inst.runDue(Date.now(), { snapshot: true }));
+    typeOnly(c, 'İkinci, kaydedilmedi');
+    await until(async () => (await roomTexts(page)).includes('İkinci, kaydedilmedi'), 3000, 'the unsaved edit');
+    const [first] = await historyRows(page);
+
+    expect((await restore(ali, page, first!.id)).status).toBe(200);
+    const rows = await historyRows(page);
+    expect(rows.map((r) => r.kind)).toEqual(['auto', 'auto', 'restore']);
+    expect(await rowTexts(rows[1]!.snapshot)).toEqual(['İkinci, kaydedilmedi']);
+    expect(rows[1]!.at).toBeLessThan(rows[2]!.at);
+    expect(await rowTexts(rows[2]!.snapshot)).toEqual(['Birinci']);
+    expect(await roomTexts(page)).toEqual(['Birinci']);
+    c.close();
+  });
+
+  it('a restore without unsaved edits writes no extra version', async () => {
+    const page = await pageFor([[ali, 'edit']], JSON.stringify([para('Başlangıç')]));
+    const vid = await addVersion(page, Date.now() - 1000, [ali.id], [para('Eski hâli')]);
+    expect((await restore(ali, page, vid)).status).toBe(200);
+    expect((await historyRows(page)).map((r) => r.kind)).toEqual(['auto', 'restore']);
+    expect(await roomTexts(page)).toEqual(['Eski hâli']);
+  });
+
+  it('restore recovers a frozen room: writable again, D1 copied, clients told', async () => {
+    // D1 content the room could not read: the room started empty, read-only, "too large".
+    const page = await pageFor([[ali, 'edit'], [bea, 'view']], '{bozuk json');
+    const vid = await addVersion(page, Date.now() - 1000, [ali.id], [para('Kurtarılan metin')]);
+    const a = await open(page, ali);
+    const b = await open(page, bea);
+    await until(() => a.custom.some((m) => m.type === 'too_large') && a.custom.some((m) => m.type === 'readonly'), 3000, 'the frozen state');
+    // The read-only viewer was never writable: it is not told it is.
+    expect(b.custom.map((m) => m.type)).toEqual(['too_large']);
+    // REST writes are refused while frozen.
+    expect(await errorOf(await send('PUT', `/api/pages/${page}/content`, ali, { mode: 'replace', markdown: 'x' }))).toEqual({ status: 409, code: 'page_content_frozen' });
+
+    expect((await restore(ali, page, vid)).status).toBe(200);
+    await until(() => a.custom.some((m) => m.type === 'writable') && a.custom.some((m) => m.type === 'fits'), 3000, 'writable and fits');
+    await until(() => b.custom.some((m) => m.type === 'fits'), 3000, 'fits for the viewer');
+    expect(b.custom.map((m) => m.type)).not.toContain('writable');
+    expect(docTexts(a.doc)).toEqual(['Kurtarılan metin']);
+    const clock = await runInDurableObject(roomOf(page), (inst: PageRoom) => ({ ...inst.clock }));
+    expect(clock.seedRejected).toBe(false);
+    expect(clock.oversize).toBe(false);
+    const row = await e.DB.prepare('SELECT content_json FROM pages WHERE id = ?').bind(page).first<{ content_json: string }>();
+    expect(texts(JSON.parse(row!.content_json) as Block[])).toEqual(['Kurtarılan metin']);
+    // The room takes the editor's typing again.
+    typeOnly(a, 'Yeniden yazılabilir');
+    await until(async () => (await roomTexts(page)).includes('Yeniden yazılabilir'), 3000, 'an edit after the recovery');
+    a.close();
+    b.close();
+  });
+
+  it('restore of a trashed page or a database is refused; the body must be JSON', async () => {
+    const page = await pageFor([[ali, 'edit']]);
+    const vid = await addVersion(page, Date.now(), [ali.id], [para('çöp')]);
+    expect(await errorOf(await send('POST', `/api/pages/${page}/history/${vid}/restore`, ali))).toEqual({ status: 415, code: 'json_required' });
+    await e.DB.prepare('UPDATE pages SET trashed_at = ? WHERE id = ?').bind(Date.now(), page).run();
+    expect(await errorOf(await restore(ali, page, vid))).toEqual({ status: 404, code: 'page_not_found' });
+  });
+});
+
+describe('thinHistory', () => {
+  it('thinning keeps one row per day for rows older than a year and nothing younger, only above 70 %', async () => {
+    const page = await pageFor([[ali, 'edit']]);
+    const now = Date.UTC(2027, 5, 15, 12);
+    const oldDay = Date.UTC(2026, 0, 10); // more than a year before `now`
+    const ids = {
+      oldEarly: await addVersion(page, oldDay + 1 * 3_600_000, [ali.id], [para('a')]),
+      oldLate: await addVersion(page, oldDay + 20 * 3_600_000, [ali.id], [para('b')]),
+      oldOtherDay: await addVersion(page, oldDay + DAY + 3_600_000, [ali.id], [para('c')]),
+      young1: await addVersion(page, now - 10 * DAY, [ali.id], [para('d')]),
+      young2: await addVersion(page, now - 10 * DAY + 60_000, [ali.id], [para('e')]),
+    };
+    const other = await pageFor([[ali, 'edit']]);
+    const otherSameDay = await addVersion(other, oldDay + 2 * 3_600_000, [ali.id], [para('f')]);
+    const otherSameDay2 = await addVersion(other, oldDay + 3 * 3_600_000, [ali.id], [para('g')]);
+    const kept = async () => new Set((await e.DB.prepare('SELECT id FROM history').all<{ id: string }>()).results.map((r) => r.id));
+
+    // Far under 70 % of the limit: nothing is touched.
+    expect(await thinHistory(e.DB, now, { limitBytes: 1e15 })).toEqual({ deleted: 0 });
+    for (const id of [...Object.values(ids), otherSameDay, otherSameDay2]) expect((await kept()).has(id)).toBe(true);
+
+    // Over it: old rows thin to the newest per page and UTC day; young rows all stay.
+    expect(await thinHistory(e.DB, now, { limitBytes: 1 })).toEqual({ deleted: 2 });
+    const left = await kept();
+    expect(left.has(ids.oldEarly)).toBe(false);
+    expect(left.has(otherSameDay)).toBe(false);
+    for (const id of [ids.oldLate, ids.oldOtherDay, ids.young1, ids.young2, otherSameDay2]) expect(left.has(id)).toBe(true);
+    // Already thin: a second run deletes nothing.
+    expect(await thinHistory(e.DB, now, { limitBytes: 1 })).toEqual({ deleted: 0 });
+  });
+
+  it('the daily cron runs the thinning (under the default limit it deletes nothing)', async () => {
+    const page = await pageFor([[ali, 'edit']]);
+    const now = Date.now();
+    const a = await addVersion(page, now - 400 * DAY, [ali.id], [para('eski 1')]);
+    const b = await addVersion(page, now - 400 * DAY + 1000, [ali.id], [para('eski 2')]);
+    await worker.scheduled(createScheduledController({ scheduledTime: now, cron: '17 3 * * *' }), env as never);
+    const left = (await e.DB.prepare('SELECT id FROM history WHERE page_id = ?').bind(page).all<{ id: string }>()).results.map((r) => r.id);
+    expect(left.sort()).toEqual([a, b].sort());
+  });
+});
+
+// The room's restore on its own (the route checks access; the room checks the version is this page's).
+describe('PageRoom.restore', () => {
+  it("refuses another page's version", async () => {
+    const page = await pageFor([[ali, 'edit']]);
+    const other = await pageFor([[ali, 'edit']]);
+    const vid = await addVersion(other, Date.now(), [ali.id], [para('başka')]);
+    const stub = await room(e, page);
+    expect(await stub.restore(vid, ali.id)).toEqual({ ok: false, code: 'version_not_found' });
+    expect(await runInDurableObject(roomOf(page), (inst: PageRoom) => inst.document.getXmlFragment(FRAGMENT).length)).toBeGreaterThan(0);
+  });
+});
