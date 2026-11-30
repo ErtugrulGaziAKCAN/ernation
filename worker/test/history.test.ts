@@ -1,10 +1,10 @@
-import { createScheduledController, env, runInDurableObject } from 'cloudflare:test';
+import { createExecutionContext, createScheduledController, env, runInDurableObject, waitOnExecutionContext } from 'cloudflare:test';
 import { FRAGMENT, readBlocks, writeBlocks, type Block, type Level } from '@ernation/shared';
-import { beforeAll, describe, expect, it } from 'vitest';
+import { beforeAll, describe, expect, it, vi } from 'vitest';
 import * as Y from 'yjs';
 import worker from '../src/index';
 import type { Env } from '../src/env';
-import { RESTORES_PER_HOUR } from '../src/history/routes';
+import { HEX_CHUNK_BYTES, joinHexChunks, RESTORES_PER_HOUR, SNAPSHOT_CHUNKS } from '../src/history/routes';
 import { thinHistory } from '../src/history/thin';
 import { room, type PageRoom } from '../src/rooms/page-room';
 import { bootstrapOwner, createTeamspace, insertPage, newUser, send, type Who } from './helpers';
@@ -213,6 +213,52 @@ describe('GET /api/pages/:id/history/:vid', () => {
     expect(docTexts(d)).toEqual(['Toplantı notları', 'İkinci satır']);
   });
 
+  it('a 1.5 MB snapshot is read in chunks each within the 2,000,000-byte string cap of D1', async () => {
+    const page = await pageFor([[ali, 'edit_content']]);
+    // Random bytes do not compress: about 1.5 MB of gzip, the size of a large page's version.
+    const raw = new Uint8Array(1_500_000);
+    for (let i = 0; i < raw.length; i += 65_536) crypto.getRandomValues(raw.subarray(i, i + 65_536));
+    const gz = new Uint8Array(await gzip(raw));
+    expect(gz.byteLength).toBeGreaterThan(1_400_000);
+    const vid = crypto.randomUUID();
+    await e.DB.prepare(`INSERT INTO history (id, page_id, at, actors, kind, snapshot, bytes) VALUES (?1, ?2, ?3, '[]', 'auto', ?4, ?5)`)
+      .bind(vid, page, Date.now(), gz, gz.byteLength).run();
+    // Local D1 allows SQLite's default string length; remote D1 refuses any value over 2,000,000 bytes.
+    const TOO_BIG = 2_000_000;
+    const capped = new Proxy(e.DB, {
+      get(target, key) {
+        if (key === 'batch') return async (stmts: D1PreparedStatement[]) => {
+          const results = await target.batch(stmts);
+          for (const r of results) for (const row of r.results as Record<string, unknown>[]) {
+            for (const v of Object.values(row)) if (typeof v === 'string' && v.length > TOO_BIG) throw new Error('D1_ERROR: string or blob too big: SQLITE_TOOBIG');
+          }
+          return results;
+        };
+        const v = Reflect.get(target, key);
+        return typeof v === 'function' ? v.bind(target) : v;
+      },
+    });
+    const ctx = createExecutionContext();
+    const res = await worker.fetch(
+      new Request(`https://ernation.test/api/pages/${page}/history/${vid}`, { headers: { cookie: ali.cookie } }),
+      { ...e, DB: capped } as never,
+      ctx,
+    );
+    await waitOnExecutionContext(ctx);
+    expect(res.status).toBe(200);
+    expect(res.headers.get('content-encoding')).toBe('gzip');
+    // Not passed through fetch here: the bytes as sent are the stored gzip bytes.
+    expect(new Uint8Array(await res.arrayBuffer())).toEqual(gz);
+  });
+
+  it('the hex chunks cover the largest snapshot and each stays under 1.8 MB of hex', () => {
+    expect(HEX_CHUNK_BYTES * 2).toBeLessThanOrEqual(1_800_000);
+    expect(SNAPSHOT_CHUNKS * HEX_CHUNK_BYTES).toBeGreaterThanOrEqual(1_800_000);
+    const chunk = (hex: string | null) => ({ results: hex === null ? [] : [{ hex }] }) as unknown as D1Result;
+    expect(joinHexChunks([chunk('0A1B'), chunk('FF'), chunk('')])).toEqual(new Uint8Array([0x0a, 0x1b, 0xff]));
+    expect(joinHexChunks([chunk(null), chunk(null)])).toBeNull();
+  });
+
   it('unknown version → 404 version_not_found', async () => {
     const page = await pageFor([[ali, 'edit']]);
     const other = await pageFor([[ali, 'edit']]);
@@ -388,18 +434,96 @@ describe('restore: fix round 1', () => {
     expect(await runInDurableObject(roomOf(page), (inst: PageRoom) => inst.clock.snapFirstAt)).not.toBeNull();
   });
 
-  it('a current state too large for a version refuses restore_too_large and leaves the content untouched', async () => {
+  it('a current state too large for any version is restored without it (logged), and the room fits again', async () => {
     const page = await pageFor([[ali, 'edit']]);
     const vid = await addVersion(page, Date.now() - 1000, [ali.id], [para('Küçük eski hâl')]);
-    // Random letters do not compress: well over the 1.8 MB a row may hold, gzipped.
+    // Random letters do not compress: well over the 1.8 MB a row may hold, gzipped. The room is
+    // "too large" (no D1 copy) and its snapshot was given up: this state can never be stored.
     const noise = Array.from({ length: 2_600_000 }, () => String.fromCharCode(33 + Math.floor(Math.random() * 90))).join('');
-    const r = await runInDurableObject(await room(e, page), async (inst: PageRoom) => {
-      writeBlocks(inst.document, [para(noise)], 'replace', { uid: ali.id });
-      return inst.restore(vid, ali.id);
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      const r = await runInDurableObject(await room(e, page), async (inst: PageRoom) => {
+        writeBlocks(inst.document, [para(noise)], 'replace', { uid: ali.id });
+        await inst.runDue(Date.now(), { force: true, snapshot: true });
+        expect(inst.clock.oversize).toBe(true);
+        expect(inst.clock.snapLost).toBe(true);
+        return inst.restore(vid, ali.id);
+      });
+      expect(r.ok).toBe(true);
+      expect(warn.mock.calls.some((c) => c[0] === 'ROOM_RESTORE_UNKEPT' && c[1] === page)).toBe(true);
+    } finally {
+      warn.mockRestore();
+    }
+    expect(await roomTexts(page)).toEqual(['Küçük eski hâl']);
+    expect(await contentOf(page)).toEqual(['Küçük eski hâl']);
+    const clock = await runInDurableObject(roomOf(page), (inst: PageRoom) => ({ ...inst.clock }));
+    expect(clock).toMatchObject({ oversize: false, snapLost: false, snapFirstAt: null });
+    expect((await historyRows(page)).map((x) => x.kind)).toEqual(['auto', 'restore']);
+  });
+
+  it('a frozen room whose state is too large is restored and becomes writable', async () => {
+    const page = await pageFor([[ali, 'edit']], '{bozuk json');
+    const vid = await addVersion(page, Date.now() - 1000, [ali.id], [para('Kurtarılan küçük metin')]);
+    const noise = Array.from({ length: 2_600_000 }, () => String.fromCharCode(33 + Math.floor(Math.random() * 90))).join('');
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      const r = await runInDurableObject(await room(e, page), async (inst: PageRoom) => {
+        expect(inst.clock.seedRejected).toBe(true);
+        // A state over the cap in the frozen room, whose snapshot was given up.
+        writeBlocks(inst.document, [para(noise)], 'replace', { uid: ali.id });
+        inst.clock.snapLost = true;
+        return inst.restore(vid, ali.id);
+      });
+      expect(r.ok).toBe(true);
+    } finally {
+      warn.mockRestore();
+    }
+    const clock = await runInDurableObject(roomOf(page), (inst: PageRoom) => ({ ...inst.clock }));
+    expect(clock).toMatchObject({ seedRejected: false, oversize: false });
+    expect(await contentOf(page)).toEqual(['Kurtarılan küçük metin']);
+    // Writable again: an editor's typing is taken.
+    const c = await open(page, ali);
+    expect(c.custom.map((m) => m.type)).not.toContain('readonly');
+    typeOnly(c, 'Yeniden yazılabilir');
+    await until(async () => (await roomTexts(page)).includes('Yeniden yazılabilir'), 3000, 'an edit after the recovery');
+    c.close();
+  });
+
+  it('a restore row that cannot be written puts the page back as it was and refuses restore_unsaved', async () => {
+    const page = await typedPage(ali, 'Önceki metin');
+    const vid = await addVersion(page, Date.now() - 1000, [ali.id], [para('Eski hâli')]);
+    const r = await runInDurableObject(roomOf(page), async (inst: PageRoom) => {
+      const undo = hookRuns(inst, /'restore'/, () => {
+        throw new Error('D1_ERROR: network');
+      });
+      try {
+        return await inst.restore(vid, ali.id);
+      } finally {
+        undo();
+      }
     });
-    expect(r).toEqual({ ok: false, code: 'restore_too_large' });
-    expect(await runInDurableObject(roomOf(page), (inst: PageRoom) => docTexts(inst.document)[0]!.length)).toBe(noise.length);
-    expect((await historyRows(page)).map((x) => x.kind)).toEqual(['auto']);
+    expect(r).toEqual({ ok: false, code: 'restore_unsaved' });
+    expect(await roomTexts(page)).toEqual(['Önceki metin']);
+    // The state before it was kept as a version all the same.
+    expect((await historyRows(page)).map((x) => x.kind)).toEqual(['auto', 'auto']);
+  });
+
+  it('a page deleted for good while the current state is saved refuses page_not_found and writes nothing', async () => {
+    const page = await typedPage(ali, 'Silinecek sayfa');
+    const vid = await addVersion(page, Date.now() - 1000, [ali.id], [para('Eski hâli')]);
+    const r = await runInDurableObject(roomOf(page), async (inst: PageRoom) => {
+      const undo = hookRuns(inst, /INSERT INTO history .*'auto'/s, async () => {
+        await e.DB.prepare('DELETE FROM pages WHERE id = ?').bind(page).run();
+      });
+      try {
+        return await inst.restore(vid, ali.id);
+      } finally {
+        undo();
+      }
+    });
+    expect(r).toEqual({ ok: false, code: 'page_not_found' });
+    expect(await roomTexts(page)).toEqual(['Silinecek sayfa']);
+    expect(await e.DB.prepare(`SELECT COUNT(*) AS n FROM history WHERE page_id = ? AND kind = 'auto' AND id <> ?`).bind(page, vid).first<number>('n')).toBe(0);
   });
 
   it('typing while the current state is saved is taken into the same version: no extra versions, the restore goes on', async () => {

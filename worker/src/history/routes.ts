@@ -1,3 +1,4 @@
+import { MAX_CONTENT_JSON_BYTES } from '@ernation/shared';
 import { Hono } from 'hono';
 import { checkLevel, pageAccess } from '../acl/acl';
 import { fail, jsonBody, requireJson, UUID } from '../auth/http';
@@ -23,6 +24,29 @@ const MAX_LIMIT = 50;
 /** Restores a person may make on one page in an hour: each writes a full snapshot row (up to 1.8 MB). */
 export const RESTORES_PER_HOUR = 10;
 const HOUR_MS = 3_600_000;
+
+/**
+ * A snapshot is read as hex text in chunks: D1 hands a BLOB over as an array of byte values (about
+ * 10 ms of Worker CPU to parse for 1.5 MB), hex text is far cheaper, but `hex()` doubles the size
+ * and D1 refuses any string over 2,000,000 bytes. So each statement reads HEX_CHUNK_BYTES of the
+ * blob (`substr` on a BLOB counts bytes) as at most 1.8 MB of hex, SNAPSHOT_CHUNKS statements cover
+ * the largest snapshot a row may hold (MAX_CONTENT_JSON_BYTES), all in the `pageAccess` batch.
+ */
+export const HEX_CHUNK_BYTES = 900_000;
+export const SNAPSHOT_CHUNKS = Math.ceil(MAX_CONTENT_JSON_BYTES / HEX_CHUNK_BYTES);
+
+function snapshotChunks(db: D1Database, vid: string, pageId: string): D1PreparedStatement[] {
+  return Array.from({ length: SNAPSHOT_CHUNKS }, (_, i) =>
+    db.prepare('SELECT hex(substr(snapshot, ?3, ?4)) AS hex FROM history WHERE id = ?1 AND page_id = ?2')
+      .bind(vid, pageId, i * HEX_CHUNK_BYTES + 1, HEX_CHUNK_BYTES));
+}
+
+/** The chunks' bytes joined, or null when the version does not exist (no row). */
+export function joinHexChunks(results: (D1Result | undefined)[]): Uint8Array | null {
+  const parts = results.map((r) => (r?.results[0] as { hex: string } | undefined)?.hex);
+  if (parts[0] === undefined) return null;
+  return hexBytes(parts.map((p) => p ?? '').join(''));
+}
 
 /** Upper-case hex text (SQLite `hex()`) as bytes. */
 const NIBBLE = new Uint8Array(128);
@@ -83,17 +107,14 @@ history.get('/:id/history/:vid', async (c) => {
   const pageId = c.req.param('id');
   const vid = c.req.param('vid');
   const db = c.env.DB;
-  // As hex text: D1 hands a BLOB over as an array of byte values, whose parsing alone takes about
-  // 10 ms for a 1.5 MB snapshot; hex text and its decoding take about 3.5 ms (report, fix round 1).
-  const row = db.prepare('SELECT hex(snapshot) AS hex FROM history WHERE id = ?1 AND page_id = ?2').bind(vid, pageId);
-  const { access, extra } = await pageAccess(db, me, pageId, UUID.test(vid) ? [row] : []);
+  const { access, extra } = await pageAccess(db, me, pageId, UUID.test(vid) ? snapshotChunks(db, vid, pageId) : []);
   const { page } = checkLevel(access, 'edit_content');
   if (page.kind === 'database') fail(400, 'database_has_no_content');
   // The gzip bytes go out unchanged (`manual`: the runtime neither compresses nor inflates them);
   // the browser's fetch inflates them, so the Worker spends no CPU on it.
-  const hex = (extra[0]?.results[0] as { hex: string } | undefined)?.hex;
-  if (hex === undefined) fail(404, 'version_not_found');
-  return new Response(hexBytes(hex), {
+  const bytes = joinHexChunks(extra);
+  if (bytes === null) fail(404, 'version_not_found');
+  return new Response(bytes, {
     encodeBody: 'manual',
     headers: { 'content-type': 'application/octet-stream', 'content-encoding': 'gzip', 'cache-control': 'private, no-store' },
   });
@@ -106,7 +127,6 @@ const STATUS: Record<RestoreRefusal, 404 | 409 | 413 | 503> = {
   content_save_retry: 503,
   restore_unsaved: 503,
   restore_busy: 409,
-  restore_too_large: 413,
 };
 
 /**

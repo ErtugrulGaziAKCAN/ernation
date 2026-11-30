@@ -189,7 +189,6 @@ export const en: Messages = {
     version_not_found: 'Version not found.',
     restore_unsaved: 'Nothing was restored: the version history can’t be saved right now. Try again in a moment.',
     restore_busy: 'Nothing was restored because people kept typing in the page; try again in a moment.',
-    restore_too_large: 'Nothing was restored: the current content is too large to keep in the history.',
     restore_limited: 'You can restore this page at most {max} times an hour; try again later.',
 
     // Files and link previews

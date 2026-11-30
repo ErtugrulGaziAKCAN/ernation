@@ -75,11 +75,14 @@ async function call(url: string, init: RequestInit): Promise<VersionResult<Respo
 }
 
 /**
- * Resolves once `doc` holds the restore's own transaction (the room's client `state.client` at
- * clock `state.clock` or later), at the latest after `ms`; another person's update does not count.
+ * Resolves once `doc` holds the restore's own transaction, at the latest after `ms`. Proof is the
+ * room's client `state.client` reaching clock `state.clock` in `doc`, and only when that clock is
+ * past what `doc` had of that client before the request (`before`): a state that proves nothing
+ * (none, clock 0, a clock already held) waits the full time. Another person's update never counts.
  */
-function reached(doc: Y.Doc, state: { client: number; clock: number }, ms: number): Promise<void> {
-  const has = () => Y.getState(doc.store, state.client) >= state.clock;
+function reached(doc: Y.Doc, state: { client: number; clock: number } | null, before: Map<number, number>, ms: number): Promise<void> {
+  const proves = state !== null && state.clock > (before.get(state.client) ?? 0);
+  const has = () => proves && Y.getState(doc.store, state!.client) >= state!.clock;
   if (has()) return Promise.resolve();
   return new Promise<void>((resolve) => {
     const finish = () => {
@@ -98,9 +101,9 @@ function reached(doc: Y.Doc, state: { client: number; clock: number }, ms: numbe
 /**
  * `live`: the page's room document. A restore is done for the controller once the restored state
  * itself reached it ("the live document has received the restore"; the room answers which Yjs
- * client and clock that is), so closing the preview shows it.
+ * client and clock that is), so closing the preview shows it. `waitMs`: the longest wait (tests).
  */
-export function createHistoryStorage(pageId: string, opts: { live?: Y.Doc } = {}): VersionStorage<Uint8Array> {
+export function createHistoryStorage(pageId: string, opts: { live?: Y.Doc; waitMs?: number } = {}): VersionStorage<Uint8Array> {
   const base = `/api/pages/${pageId}/history`;
   let reachedBeginning = false;
   return {
@@ -123,17 +126,18 @@ export function createHistoryStorage(pageId: string, opts: { live?: Y.Doc } = {}
       return { ok: true, value: new Uint8Array(await r.value.arrayBuffer()) };
     },
     async restore(id) {
+      // What the live document had of each client before the request, so an old clock proves nothing.
+      const before = opts.live ? Y.decodeStateVector(Y.encodeStateVector(opts.live)) : new Map<number, number>();
       const r = await call(`${base}/${encodeURIComponent(id)}/restore`, {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
         body: '{}',
       });
       if (!r.ok) return r;
-      const body = (await r.value.json()) as { state?: { client?: unknown; clock?: unknown } };
-      const state = body.state;
-      if (opts.live && state && typeof state.client === 'number' && typeof state.clock === 'number') {
-        await reached(opts.live, { client: state.client, clock: state.clock }, LIVE_WAIT_MS);
-      }
+      const body = (await r.value.json()) as { state?: { client?: unknown; clock?: unknown } | null };
+      const s = body.state;
+      const state = s && typeof s.client === 'number' && typeof s.clock === 'number' ? { client: s.client, clock: s.clock } : null;
+      if (opts.live) await reached(opts.live, state, before, opts.waitMs ?? LIVE_WAIT_MS);
       return { ok: true, value: undefined };
     },
   };

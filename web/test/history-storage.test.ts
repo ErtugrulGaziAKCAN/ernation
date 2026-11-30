@@ -102,13 +102,33 @@ describe('createHistoryStorage', () => {
     expect(posted?.body).toBe('{}');
   });
 
-  it('a restore whose state already arrived resolves at once', async () => {
+  it('a restore whose state arrived before its answer resolves at once', async () => {
     const live = new Y.Doc();
     const room = new Y.Doc();
-    room.getMap('x').set('restored', 1);
-    Y.applyUpdate(live, Y.encodeStateAsUpdate(room));
-    vi.stubGlobal('fetch', vi.fn(async () => json({ edited_at: 5, state: { client: room.clientID, clock: Y.getState(room.store, room.clientID) } })));
+    vi.stubGlobal('fetch', vi.fn(async () => {
+      room.getMap('x').set('restored', 1);
+      // The socket is quicker than the answer.
+      Y.applyUpdate(live, Y.encodeStateAsUpdate(room));
+      return json({ edited_at: 5, state: { client: room.clientID, clock: Y.getState(room.store, room.clientID) } });
+    }));
     expect(await createHistoryStorage('p1', { live }).restore!('v1')).toEqual({ ok: true, value: undefined });
+  });
+
+  it('a restore whose state proves nothing (null, clock 0, or a clock the page had before) is not done at once', async () => {
+    const room = new Y.Doc();
+    room.getMap('x').set('earlier', 1);
+    const known = { client: room.clientID, clock: Y.getState(room.store, room.clientID) };
+    for (const state of [null, { client: 7, clock: 0 }, known]) {
+      const live = new Y.Doc();
+      Y.applyUpdate(live, Y.encodeStateAsUpdate(room));
+      vi.stubGlobal('fetch', vi.fn(async () => json({ edited_at: 5, state })));
+      let done = false;
+      const result = createHistoryStorage('p1', { live, waitMs: 60 }).restore!('v1').then((r) => ((done = true), r));
+      await new Promise((r) => setTimeout(r, 20));
+      expect(done, JSON.stringify(state)).toBe(false);
+      // At the latest after the wait it reports done (the restore did land on the server).
+      expect(await result).toEqual({ ok: true, value: undefined });
+    }
   });
 
   it('a refused restore is a typed failure that keeps the server code', async () => {
