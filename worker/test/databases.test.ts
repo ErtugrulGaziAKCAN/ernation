@@ -1020,11 +1020,19 @@ describe('a conversion into options is decided from ACLs and schemas, never valu
     expect(shape(await tryConvert(can, m.db, 'prop("Kişi").map(current.email()).join(",")', 'multi_select')).status).toBe(200);
   });
 
-  it('people sources convert into options with hidden rows present; an actor who sees everything converts any source', async () => {
+  it('people sources refuse option conversions while a row is hidden from the actor (P4-R71) and convert when none is; an actor who sees everything converts any source', async () => {
     const misafir = await newUser(owner, 'misafir-kisi@veritabani.test', 'guest');
     const g = await build(misafir, true);
     const created = (await ops(ali, g.db, [{ op: 'add', property: { name: 'Oluşturan', type: 'created_by' } }])).schema.properties.at(-1)!.id;
-    const out = await ops(misafir, g.db, [{ op: 'change_type', id: g.kisi, type: 'select' }, { op: 'change_type', id: created, type: 'multi_select' }]);
+    const edited = (await ops(ali, g.db, [{ op: 'add', property: { name: 'Düzenleyen', type: 'last_edited_by' } }])).schema.properties.at(-1)!.id;
+    for (const [id, type] of [[g.kisi, 'select'], [g.kisi, 'multi_select'], [created, 'multi_select'], [edited, 'status']] as const) {
+      const res = await patch(misafir, g.db, [{ op: 'change_type', id, type }]);
+      const body = await res.text();
+      expect(res.status, body).toBe(409);
+      expect(JSON.parse(body).code).toBe('conversion_restricted');
+    }
+    const open_ = await build(misafir, false);
+    const out = await ops(misafir, open_.db, [{ op: 'change_type', id: open_.kisi, type: 'select' }]);
     expect(prop(out.schema, 'Kişi').type).toBe('select');
     // ali sees every row and every database here: everything converts, the hidden title included.
     const a = await build(ali, true);

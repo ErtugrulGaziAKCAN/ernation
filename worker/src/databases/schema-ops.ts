@@ -388,7 +388,8 @@ export async function updateSchema(
   // - the actor sees every row of this database;
   // - for a formula or rollup, every row of every database its dependency paths reach;
   // - for one that calls email() anywhere it reads, the actor may list every active account.
-  // People sources convert to names, which every reader sees (P4-R65); a same-type change keeps the values.
+  // Every source needs the first rule: a people source's cells of hidden rows would otherwise become
+  // options naming who is on those rows (P4-R71). A same-type change keeps the values.
   if (at.ranks >= 0) {
     const seeing = new Set(((res[at.ranks]?.results ?? []) as { acl_id: string; r: number }[]).filter((x) => x.r > 0).map((x) => x.acl_id));
     const seesOwn = read.every((r) => seeing.has(r.acl_id));
@@ -396,7 +397,7 @@ export async function updateSchema(
     for (const o of list) {
       if (o.op !== 'change_type' || !OPTION_TYPES.has(o.type)) continue;
       const p = find(A.schema, o.id);
-      if (!p || p.type === o.type || NAME_SOURCES.has(p.type)) continue;
+      if (!p || p.type === o.type) continue;
       const reach = optionComputed.has(p.id) ? seen?.reach.get(p.id) : undefined;
       const allowed = seesOwn && (!optionComputed.has(p.id) || (reach !== undefined && reach.seesAll && (!reach.emails || everyone)));
       if (!allowed) return refuse(409, 'conversion_restricted', { property: p.name });
@@ -865,8 +866,6 @@ function sourceValue(from: PropertyDef, r: RowWork): unknown {
 }
 
 const OPTION_TYPES: ReadonlySet<PropertyType> = new Set(['select', 'multi_select', 'status']);
-/** Sources that convert to people's names, which every reader sees (P4-R65, P4-R70). */
-const NAME_SOURCES: ReadonlySet<PropertyType> = new Set(['people', 'created_by', 'last_edited_by']);
 const optionsOf = (p: PropertyDef): Option[] => (p.type === 'select' || p.type === 'multi_select' || p.type === 'status' ? p.config.options : []);
 
 /**
