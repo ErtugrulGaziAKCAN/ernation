@@ -744,7 +744,7 @@ test('a press in the top padding of a selected image puts the caret on the line 
   await expect(bodyOf(owner).locator('.bn-block-content', { hasText: 'Kenarın üstüxy' })).toHaveCount(1);
 });
 
-test('a second click on a selected linked image or bookmark card keeps it selected and opens nothing', async () => {
+test('a second click on a selected linked image keeps it selected; a plain click on a bookmark card opens its page in a new tab', async () => {
   const id = await newPage('Bağlantılı seçim');
   const url = await upload(id, 'göl.png', 'image/png', PNG);
   await write(
@@ -755,21 +755,26 @@ test('a second click on a selected linked image or bookmark card keeps it select
     ].join('\n\n'),
   );
   await open(owner, id);
+  await ctx.route('https://bilgi.example.test/**', (route) => route.fulfill({ status: 200, contentType: 'text/html', body: '<title>Göller</title>' }));
   const popups: string[] = [];
-  owner.on('popup', (p) => popups.push(p.url()));
+  const onPopup = (p: Page) => void popups.push(p.url());
+  owner.on('popup', onPopup);
+  // A linked image: a plain click selects it, a second one keeps it selected, nothing opens.
   const img = blockEl(owner, 'image').locator('img');
   await img.click({ position: { x: 20, y: 20 } });
   await expect(selectedNode(owner, 'image')).toHaveCount(1);
   await img.click({ position: { x: 20, y: 20 } });
   await owner.waitForTimeout(300);
   await expect(selectedNode(owner, 'image')).toHaveCount(1);
-  const card = bodyOf(owner).getByTestId('bookmark-card');
-  await card.click({ position: { x: 20, y: 20 } });
-  await expect(selectedNode(owner, 'bookmark')).toHaveCount(1);
-  await card.click({ position: { x: 20, y: 20 } });
-  await owner.waitForTimeout(300);
-  await expect(selectedNode(owner, 'bookmark')).toHaveCount(1);
   expect(popups).toEqual([]);
+  // A bookmark card (Notion): a plain click opens its page in a new tab, while editing too.
+  const opened = owner.waitForEvent('popup');
+  await bodyOf(owner).getByTestId('bookmark-card').click({ position: { x: 20, y: 20 } });
+  const tab = await opened;
+  expect(tab.url()).toBe('https://bilgi.example.test/makale');
+  await tab.close();
+  owner.off('popup', onPopup);
+  await ctx.unroute('https://bilgi.example.test/**');
 });
 
 test('icon picker: a click on an option resets the column arrows aim at', async () => {

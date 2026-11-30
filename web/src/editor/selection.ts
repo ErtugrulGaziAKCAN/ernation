@@ -351,13 +351,13 @@ export const atomEdgeClickPlugin = new Plugin({
         // A press on the selected atom block itself: ProseMirror lets the browser handle a press
         // on a selected node (it may become a drag), and the browser puts a caret beside it; the
         // block stays selected instead. A button, field, frame or player inside it, or a link
-        // that is a control of its own (a file's "İndir", a PDF's "Aç"), keeps its press; the
-        // linked image and the bookmark card are the block itself (⌘/Ctrl-click follows them).
+        // (a file's "İndir", a PDF's "Aç", a bookmark card, which opens on a click as in Notion),
+        // keeps its press; a linked image is the block itself (⌘/Ctrl-click follows its link).
         const current = view.state.selection;
         if (current instanceof NodeSelection && current.node.isAtom && current.node.type.isInGroup('blockContent')) {
           const dom = view.nodeDOM(current.from);
           const link = target.closest('a[href]');
-          const control = target.closest('button, input, textarea, select, iframe, video, audio') || (link && !link.matches('.ern-media-link, .ern-bookmark'));
+          const control = target.closest('button, input, textarea, select, iframe, video, audio') || (link && !link.matches('.ern-media-link'));
           if (dom instanceof HTMLElement && dom.contains(target) && !control) {
             event.preventDefault();
             // The focus may be on a toolbar button; the editor takes it back, so the toolbar shows.
