@@ -4,7 +4,7 @@ import { beforeAll, describe, expect, it, vi } from 'vitest';
 import type { Env } from '../src/env';
 import worker from '../src/index';
 import { Files } from '../src/files/files-do';
-import { FILES_MAX_SHARDS, FILES_SHARD_BYTES, FILES_TOTAL_BYTES } from '../src/files/routes';
+import { FILES_FULL_MARGIN, FILES_MAX_SHARDS, FILES_SHARD_BYTES, FILES_TOTAL_BYTES } from '../src/files/routes';
 import { purgeTrash } from '../src/pages/write';
 import { drainRoomPurges } from '../src/rooms/purge';
 import { bootstrapOwner, countingDb, createTeamspace, insertPage, newUser, ORIGIN, send, type Who } from './helpers';
@@ -855,9 +855,34 @@ describe('shards (F1: a SQLite DO holds 1 GB on the Free plan)', () => {
       // Shard 0 is now counted full: the next upload goes to shard 1.
       const f = await uploaded(editor, page, bytes(20));
       expect(await shardOf(f.id)).toBe(1);
+      // N7: the daily recount puts the true sums back but keeps shard 0 full (sticky), so an upload
+      // after it still goes to shard 1 instead of failing with 413 on shard 0.
+      await worker.scheduled(createScheduledController({ scheduledTime: Date.now(), cron: '17 3 * * *' }), env as never);
+      expect(await e.DB.prepare('SELECT full_bytes IS NOT NULL AS full FROM file_shards WHERE shard = 0').first('full')).toBe(1);
+      const g = await uploaded(editor, page, bytes(30));
+      expect(await shardOf(g.id)).toBe(1);
     } finally {
       await inFiles((inst) => (inst as unknown as { restoreWrite: () => void }).restoreWrite());
-      await e.DB.prepare('UPDATE file_shards SET bytes = (SELECT COALESCE(SUM(size), 0) FROM files WHERE files.shard = file_shards.shard)').run();
+      await e.DB.prepare('UPDATE file_shards SET full_bytes = NULL, bytes = (SELECT COALESCE(SUM(size), 0) FROM files WHERE files.shard = file_shards.shard)').run();
+    }
+  });
+
+  it('a full shard is offered again only once its real usage dropped well below where it filled (N7)', async () => {
+    const page = await shared();
+    await uploaded(editor, page, bytes(10));
+    const sum = Number(await e.DB.prepare('SELECT COALESCE(SUM(size), 0) AS n FROM files WHERE shard = 0').first('n'));
+    const run = () => worker.scheduled(createScheduledController({ scheduledTime: Date.now(), cron: '17 3 * * *' }), env as never);
+    try {
+      // Filled at about today's usage: the recount keeps it full.
+      await e.DB.prepare('UPDATE file_shards SET full_bytes = ?1 WHERE shard = 0').bind(sum).run();
+      await run();
+      expect(await e.DB.prepare('SELECT full_bytes FROM file_shards WHERE shard = 0').first('full_bytes')).toBe(sum);
+      // Filled when it held FILES_FULL_MARGIN more than now (a purge freed that much): free again.
+      await e.DB.prepare('UPDATE file_shards SET full_bytes = ?1 WHERE shard = 0').bind(sum + FILES_FULL_MARGIN + 1).run();
+      await run();
+      expect(await e.DB.prepare('SELECT full_bytes FROM file_shards WHERE shard = 0').first('full_bytes')).toBeNull();
+    } finally {
+      await e.DB.prepare('UPDATE file_shards SET full_bytes = NULL').run();
     }
   });
 });

@@ -21,16 +21,18 @@ export const FILES_TOTAL_BYTES = 4 * 1024 ** 3;
  */
 export const FILES_MAX_SHARDS = 8;
 export const FILES_SHARD_BYTES = 900_000_000;
+/** A shard marked full takes files again once its D1 bytes dropped this far below where it filled (one largest file). */
+export const FILES_FULL_MARGIN = 100_000_000;
 
 /**
  * The shard for a new file of `size` bytes (SQL expressions), as a CTE `pick(n)`: `prefer` if it
  * has room, else the lowest used shard with room, else the next unused one (shards are taken in
- * order, so that is MAX + 1); the caller's WHERE refuses n ≥ FILES_MAX_SHARDS. It reads only the
- * `file_shards` rows (one per shard used), not the files.
+ * order, so that is MAX + 1); a shard marked full (`full_bytes`) is never picked; the caller's WHERE
+ * refuses n ≥ FILES_MAX_SHARDS. It reads only the `file_shards` rows (one per shard used), not the files.
  */
 const pickShard = (size: string, prefer: string | null) => `pick(n) AS (SELECT COALESCE(
-    ${prefer === null ? '' : `(SELECT shard FROM file_shards WHERE shard = ${prefer} AND bytes + ${size} <= ${FILES_SHARD_BYTES}),`}
-    (SELECT MIN(shard) FROM file_shards WHERE bytes + ${size} <= ${FILES_SHARD_BYTES}),
+    ${prefer === null ? '' : `(SELECT shard FROM file_shards WHERE shard = ${prefer} AND full_bytes IS NULL AND bytes + ${size} <= ${FILES_SHARD_BYTES}),`}
+    (SELECT MIN(shard) FROM file_shards WHERE full_bytes IS NULL AND bytes + ${size} <= ${FILES_SHARD_BYTES}),
     (SELECT COALESCE(MAX(shard), -1) + 1 FROM file_shards)))`;
 
 /** Adds the size of file ?1 (its row just reserved) to its shard's bytes. */
@@ -38,14 +40,14 @@ const ADD_TO_SHARD = `INSERT INTO file_shards (shard, bytes) SELECT shard, size 
   ON CONFLICT(shard) DO UPDATE SET bytes = bytes + excluded.bytes`;
 
 /**
- * A shard's object said it is full though D1 counted room in it: its count is raised to the cap,
- * so uploads go to the next shard. The daily recount puts the true sum back (one upload a day may
- * then try it again, and is refused the same way if it is still full).
+ * A shard's object said it is full though D1 counted room in it: it is marked full (`full_bytes` =
+ * its D1 bytes now), so uploads go to the next shard. The mark is sticky: the daily recount clears
+ * it only once the shard's real usage dropped FILES_FULL_MARGIN below that (N7).
  */
 async function markShardFull(db: D1Database, shard: number): Promise<void> {
   console.error('FILES_SHARD_FULL', shard);
   try {
-    await db.prepare('UPDATE file_shards SET bytes = MAX(bytes, ?2) WHERE shard = ?1').bind(shard, FILES_SHARD_BYTES).run();
+    await db.prepare('UPDATE file_shards SET full_bytes = bytes WHERE shard = ?1 AND full_bytes IS NULL').bind(shard).run();
   } catch (e) {
     console.error('FILES_SHARD_MARK_FAILED', shard, e instanceof Error ? e.name : typeof e);
   }
@@ -240,12 +242,13 @@ async function unreserve(db: D1Database, id: string, size: number): Promise<void
 
 /**
  * The daily cron's repair of `files_bytes` and of each shard's `file_shards.bytes`: the sums of
- * the stored files' sizes, written only where they differ (a reservation whose rollback failed, a
- * shard marked full, rows a Worker from before 0016 added, or any other drift). One D1 batch;
- * reservations and rollbacks are single batches, so the sums never see half of one.
+ * the stored files' sizes, written only where they differ (a reservation whose rollback failed,
+ * rows a Worker from before 0016 added, or any other drift). A shard marked full stays so until its
+ * true sum is FILES_FULL_MARGIN below where it filled. One D1 batch; reservations and rollbacks are
+ * single batches, so the sums never see half of one.
  */
 export async function recountFilesBytes(db: D1Database): Promise<{ fixed: boolean }> {
-  const [total, shards, empty] = await db.batch([
+  const [total, shards, empty, freed] = await db.batch([
     db.prepare(
       `UPDATE meta SET value = (SELECT COALESCE(SUM(size), 0) FROM files)
        WHERE key = 'files_bytes' AND CAST(value AS INTEGER) <> (SELECT COALESCE(SUM(size), 0) FROM files)`,
@@ -255,8 +258,9 @@ export async function recountFilesBytes(db: D1Database): Promise<{ fixed: boolea
        ON CONFLICT(shard) DO UPDATE SET bytes = excluded.bytes WHERE bytes <> excluded.bytes`,
     ),
     db.prepare('UPDATE file_shards SET bytes = 0 WHERE bytes <> 0 AND shard NOT IN (SELECT DISTINCT shard FROM files)'),
+    db.prepare('UPDATE file_shards SET full_bytes = NULL WHERE full_bytes IS NOT NULL AND bytes < full_bytes - ?1').bind(FILES_FULL_MARGIN),
   ]);
-  return { fixed: total!.meta.changes + shards!.meta.changes + empty!.meta.changes > 0 };
+  return { fixed: total!.meta.changes + shards!.meta.changes + empty!.meta.changes + freed!.meta.changes > 0 };
 }
 
 /**
