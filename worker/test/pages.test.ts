@@ -71,6 +71,13 @@ beforeAll(async () => {
   expect((await send('POST', `/api/teamspaces/${closedTs}/members`, alice, { user_id: bob.id, role: 'member' })).status).toBe(200);
 });
 
+/** Makes a page a database with a title-only schema (rows are created through the Workspace DO, which needs the databases row). */
+const asDatabase = (id: string) =>
+  env.DB.batch([
+    env.DB.prepare(`UPDATE pages SET kind = 'database' WHERE id = ?`).bind(id),
+    env.DB.prepare(`INSERT INTO databases (page_id, schema) VALUES (?, ?)`).bind(id, JSON.stringify({ properties: [{ id: 'title', name: 'Ad', type: 'title', config: {} }], sub_items: null })),
+  ]);
+
 describe('page tree', () => {
   it('create, rename, list round-trips a title İş Ağacı 🧪 unchanged', async () => {
     const page = await create(alice, inTs(), { title: 'Taslak', icon: '🌳' });
@@ -160,7 +167,7 @@ describe('page tree', () => {
     expect((await api(guest, 'POST', '/api/pages', { parent: inPrivate(guest) })).status).toBe(403);
     // A page under a database is a row.
     const dbPage = await insertPage({ title: 'Görevler', createdBy: alice.id, teamspace: ts });
-    await env.DB.prepare(`UPDATE pages SET kind = 'database' WHERE id = ?`).bind(dbPage).run();
+    await asDatabase(dbPage);
     const r = await create(alice, under(dbPage), { title: 'Satır 1' });
     expect(r).toMatchObject({ kind: 'row', parent_kind: 'database', parent_id: dbPage });
     // Bad input.
@@ -382,7 +389,7 @@ describe('page tree', () => {
     const child = await create(alice, under(root.id), { title: 'Not' });
     const earlier = await create(alice, under(root.id), { title: 'Önce silinen' });
     const base = await create(alice, under(root.id), { title: 'Tablo' });
-    await env.DB.prepare(`UPDATE pages SET kind = 'database' WHERE id = ?`).bind(base.id).run();
+    await asDatabase(base.id);
     const rowA = await create(alice, under(base.id), { title: 'Satır A' });
     const rowB = await create(alice, under(base.id), { title: 'Satır B' });
     const custom = await create(alice, under(root.id), { title: 'Özel izinli' });

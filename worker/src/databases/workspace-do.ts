@@ -1,31 +1,42 @@
 import { DurableObject } from 'cloudflare:workers';
 import type { Schema } from '@ernation/shared';
+import type { Writer } from '../changes';
 import type { Env } from '../env';
-import { DbCacheStore } from './cache';
+import { DbCacheStore, type Ensured } from './cache';
+import { Computer } from './compute';
 import type { DbResult } from './result';
+import { createRows, reconcile, writeValues, type RowsCtx } from './rows';
 import { updateSchema, type View } from './schema-ops';
 import type { Caller } from './stub';
 
 /**
  * The one Workspace Durable Object (spec §3, "tek"; `workspace(env)`): every database write goes
  * through it, so relation pairs, unique-ID counters, computed values and schemas are written by
- * one writer. It keeps an in-memory cache of the databases it touched (cache.ts). A D1 `await`
- * lets other calls in, so every method runs inside `lock`: one promise chain, one call at a time.
- * It keeps nothing in its own storage (SQLite-backed only because the free plan has no other kind).
+ * one writer. It keeps an in-memory cache of the databases it touched (cache.ts) and computes
+ * formulas and rollups at write time (compute.ts). A D1 `await` lets other calls in, so every
+ * method runs inside `lock`: one promise chain, one call at a time. It keeps nothing in its own
+ * storage (SQLite-backed only because the free plan has no other kind).
  */
 export class Workspace extends DurableObject {
   /** The databases this instance has read; public for tests (`runInDurableObject`). */
   readonly cache: DbCacheStore;
+  readonly computer: Computer;
+  private readonly usersAt = { at: 0 };
   private chain: Promise<unknown> = Promise.resolve();
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env as never);
     this.cache = new DbCacheStore(() => this.d1);
+    this.computer = new Computer(this.cache);
   }
 
   /** The D1 binding, read on each use (tests swap `env` for a counting one). */
   private get d1(): D1Database {
     return (this.env as unknown as Env).DB;
+  }
+
+  private get rows(): RowsCtx {
+    return { d1: this.d1, store: this.cache, computer: this.computer, usersAt: this.usersAt };
   }
 
   /** Runs `fn` after every call queued before it; a failure does not stop the calls after it. */
@@ -38,13 +49,56 @@ export class Workspace extends DurableObject {
     return run;
   }
 
-  /** Brings these databases' cache entries up to date (cache.ts `ensure`). */
-  ensure(dbIds: string[]): Promise<{ changed: Map<string, Set<string>> }> {
-    return this.lock(() => this.cache.ensure(dbIds));
+  /** Brings these databases' cache entries up to date (cache.ts `ensure`); the memory budget is kept afterwards. */
+  ensure(dbIds: string[]): Promise<Ensured> {
+    return this.lock(async () => {
+      const out = await this.cache.ensure(dbIds);
+      this.cache.trim(new Set(dbIds));
+      return out;
+    });
   }
 
-  /** PATCH /api/databases/:id/schema: up to 20 schema operations, all or none (schema-ops.ts). */
+  /** PATCH /api/databases/:id/schema: up to 20 schema operations, all or none (schema-ops.ts); formulas and rollups follow. */
   updateSchema(by: Caller, dbId: string, ops: unknown): Promise<DbResult<{ schema: Schema; views: View[]; version: number }>> {
-    return this.lock(() => updateSchema(this.d1, this.cache, by, dbId, ops));
+    return this.lock(async () => {
+      let written: { id: string; schema: Schema }[] = [];
+      const r = await updateSchema(this.d1, this.cache, by, dbId, ops, (w) => (written = w));
+      if (!r.ok || written.length === 0) return r;
+      const ids = written.map((w) => w.id);
+      await reconcile(this.rows, ids, by, { all: true });
+      this.cache.trim(this.cache.component(ids));
+      const v = this.cache.get(dbId)?.version;
+      return v !== undefined && v > r.value.version ? { ok: true, value: { ...r.value, version: v } } : r;
+    });
+  }
+
+  /** POST /api/databases/:id/rows and POST /api/pages under a database (rows.ts `createRows`). */
+  createRows(by: Caller, dbId: string, rows: unknown, opts: { pages?: boolean } = {}): Promise<DbResult<string>> {
+    return this.lock(async () => {
+      const r = await createRows(this.rows, by, dbId, rows, opts);
+      this.cache.trim(this.cache.component([dbId]));
+      return r;
+    });
+  }
+
+  /** PATCH /api/pages/:id/properties (rows.ts `writeValues`). */
+  writeValues(by: Caller, rowId: string, values: unknown, opts: { ifUnchangedSince?: number } = {}): Promise<DbResult<string>> {
+    return this.lock(async () => {
+      const r = await writeValues(this.rows, by, rowId, values, opts);
+      const db = this.cache.findRow(rowId)?.db.id;
+      this.cache.trim(db ? this.cache.component([db]) : new Set());
+      return r;
+    });
+  }
+
+  /**
+   * A write bypassed the DO on a row of `dbId` (title, icon, trash, restore): bring the cache up to
+   * date and recompute what read the row (P4-R4). `by`: whom the 'computed' change rows name.
+   */
+  touched(dbId: string, by: Writer = { id: 'system' }): Promise<void> {
+    return this.lock(async () => {
+      await reconcile(this.rows, [dbId], by);
+      this.cache.trim(this.cache.component([dbId]));
+    });
   }
 }

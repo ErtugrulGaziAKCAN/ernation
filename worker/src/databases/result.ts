@@ -1,5 +1,6 @@
 import type { ErrorCode, ErrorParams } from '@ernation/shared';
 import { fail } from '../auth/http';
+import { PropertiesConflict } from '../content/content';
 
 // What a Workspace DO method answers: a value, or a refusal the Worker turns into its HTTP error.
 // A refusal is a value, not a throw: an RPC error would lose its status and code.
@@ -15,8 +16,14 @@ export function refuse(status: number, code: ErrorCode, params?: ErrorParams): {
   return params ? { ok: false, status, code, params } : { ok: false, status, code };
 }
 
-/** The value, or the refusal thrown as the Worker's JSON error (`fail`). */
+/**
+ * The value, or the refusal thrown as the Worker's JSON error (`fail`); a properties conflict
+ * (`page_conflict` with `extra.current_properties`) is thrown as PropertiesConflict.
+ */
 export function unwrap<T>(r: DbResult<T>): T {
   if (r.ok) return r.value;
+  if (r.code === 'page_conflict' && r.extra && 'current_properties' in r.extra && typeof r.params?.edited_at === 'number') {
+    throw new PropertiesConflict(r.params.edited_at, r.extra.current_properties as Record<string, unknown>);
+  }
   return fail(r.status, r.code, r.params ? { params: r.params } : {});
 }

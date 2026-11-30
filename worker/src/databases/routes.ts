@@ -5,7 +5,7 @@ import { fail, jsonBody, requireJson } from '../auth/http';
 import { requireUser, type AuthUser } from '../auth/session';
 import { appendSubpages } from '../content/content';
 import type { AppEnv } from '../env';
-import { createPages } from '../pages/write';
+import { createPages, requireLive } from '../pages/write';
 import { unwrap } from './result';
 import { defaultView, LINKED_TYPES, schemaStatus } from './schema-ops';
 import { callerOf, workspace } from './stub';
@@ -52,10 +52,12 @@ export async function createDatabase(db: D1Database, me: AuthUser, input: Record
   let page: string;
   try {
     [page] = (await createPages(db, me, input.parent, [{ title: input.title, icon: input.icon }], input.after, {
-      kind: 'database',
-      schema: JSON.stringify(schema),
-      views: JSON.stringify(views),
-      uid_prefix: uid?.type === 'unique_id' ? uid.config.prefix : null,
+      database: {
+        kind: 'database',
+        schema: JSON.stringify(schema),
+        views: JSON.stringify(views),
+        uid_prefix: uid?.type === 'unique_id' ? uid.config.prefix : null,
+      },
     })) as [string];
   } catch (e) {
     if (/UNIQUE/i.test(String(e)) && /uid_prefix/.test(String(e))) fail(409, 'unique_id_prefix_taken');
@@ -110,3 +112,34 @@ databases.patch('/:id/schema', async (c) => {
   if (!UUID.test(id)) fail(404, 'page_not_found');
   return c.json(unwrap(await workspace(c.env).updateSchema(callerOf(me), id, input.ops)));
 });
+
+/**
+ * POST /api/databases/:id/rows {rows}: up to 20 rows (`edit_content` on the database) → 201
+ * {rows}. The Worker checks the access in one D1 call and makes one DO call, whose JSON text it
+ * passes through.
+ */
+databases.post('/:id/rows', async (c) => {
+  const me = await requireUser(c);
+  const id = c.req.param('id');
+  const input = await body(c);
+  const { access } = await pageAccess(c.env.DB, me, id);
+  const { page } = requireLive(access, 'edit_content');
+  if (page.kind !== 'database') fail(400, 'not_a_database');
+  return jsonText(c, unwrap(await workspace(c.env).createRows(callerOf(me), id, input.rows)), 201);
+});
+
+/**
+ * PATCH /api/pages/:id/properties {values, if_unchanged_since?}: property values of a row (keys are
+ * property ids; 'title' writes the title) → {row}. `if_unchanged_since` (ms) older than the row's
+ * last property write → 409 page_conflict with `current_properties` (P4-R22). One DO call; the DO
+ * checks the access.
+ */
+export async function patchProperties(c: Context<AppEnv>) {
+  const me = await requireUser(c);
+  const input = await body(c);
+  const since = input.if_unchanged_since;
+  if (since !== undefined && !(Number.isSafeInteger(since) && (since as number) >= 0)) fail(400, 'invalid_request');
+  if (!input.values || typeof input.values !== 'object' || Array.isArray(input.values)) fail(400, 'invalid_request');
+  const out = await workspace(c.env).writeValues(callerOf(me), c.req.param('id') ?? '', input.values, since === undefined ? {} : { ifUnchangedSince: since as number });
+  return jsonText(c, unwrap(out));
+}

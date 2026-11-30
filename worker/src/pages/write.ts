@@ -6,6 +6,9 @@ import {
   checkLevel, hasFullSql, pageAccess, rankOf, rankOnPageSql, teamspaceRankSql, UUID, type PageAccess,
 } from '../acl/acl';
 import { bumpSeq, changeRows, insertChangesSql } from '../changes';
+import { unwrap } from '../databases/result';
+import { callerOf, workspace } from '../databases/stub';
+import type { Env } from '../env';
 import { pageDetailJson, pageJson } from './tree';
 
 // Page tree writes (spec §4, §7). Each route reads what it needs and writes in
@@ -83,6 +86,10 @@ function httpsRef(v: string): boolean {
 }
 
 /** A page icon value, or null (removes it); 400 invalid_icon otherwise. */
+export function pageIcon(v: unknown): string | null {
+  return iconOf(v);
+}
+
 function iconOf(v: unknown): string | null {
   if (v === null) return null;
   if (typeof v !== 'string') fail(400, 'invalid_icon');
@@ -191,10 +198,10 @@ export const MAX_CREATE = 20;
  * POST /api/pages: a new page at the top of a teamspace (member with `edit`
  * there), of the caller's own private section, or under a page (`edit` on it;
  * under a database, a row, which needs `edit_content`). It inherits the
- * parent's ACL. Two D1 calls.
+ * parent's ACL. Two D1 calls (a row: one, then the Workspace DO).
  */
-export async function createPage(db: D1Database, me: AuthUser, body: Record<string, unknown>): Promise<string> {
-  const [page] = await createPages(db, me, body.parent, [{ title: body.title, icon: body.icon }], body.after);
+export async function createPage(env: Env, db: D1Database, me: AuthUser, body: Record<string, unknown>): Promise<string> {
+  const [page] = await createPages(db, me, body.parent, [{ title: body.title, icon: body.icon }], body.after, { env });
   return `{"page":${page}}`;
 }
 
@@ -207,14 +214,20 @@ export async function createPage(db: D1Database, me: AuthUser, body: Record<stri
 /** A database page's `databases` row, inserted in the page's own batch (POST /api/databases). */
 export type NewDatabase = { kind: 'database'; schema: string; views: string; uid_prefix: string | null };
 
+/**
+ * `env`: the Workspace DO a database parent hands its rows to (P4-R25: REST and MCP alike, so
+ * every row gets its unique id, its status defaults and the DO's cache); `database`: the new
+ * page is a database with this `databases` row.
+ */
 export async function createPages(
   db: D1Database,
   me: AuthUser,
   parentRef: unknown,
   items: { title?: unknown; icon?: unknown }[],
   afterRef?: unknown,
-  database?: NewDatabase,
+  opts: { env?: Env; database?: NewDatabase } = {},
 ): Promise<string[]> {
+  const { database } = opts;
   const parent = parseParent(parentRef);
   if (items.length < 1 || items.length > MAX_CREATE || (database && items.length !== 1)) fail(400, 'invalid_request');
   const fields = items.map((it) => {
@@ -238,6 +251,14 @@ export async function createPages(
     const { page } = requireLive(access, isDb ? 'edit_content' : 'edit');
     // A database is a page, never a row of another database.
     if (isDb && database) fail(400, 'invalid_parent');
+    // Rows are created by the Workspace DO (unique ids, status defaults, its cache): one call.
+    if (isDb) {
+      if (!opts.env) throw new Error('createPages: a database parent needs env');
+      // Every row names the same slot: the DO puts each one after the one before it.
+      const rows = fields.map((f) => ({ title: f.title, icon: f.icon, ...(after !== undefined ? { after } : {}) }));
+      const text = unwrap(await workspace(opts.env).createRows(callerOf(me), parent.id, rows, { pages: true }));
+      return (JSON.parse(text) as { pages: unknown[] }).pages.map((p) => JSON.stringify(p));
+    }
     [parentKind, kind, spaceKind, spaceId, aclId] = [isDb ? 'database' : 'page', isDb ? 'row' : kind, page.space_kind, page.space_id, page.acl_id];
     guard = `EXISTS (SELECT 1 FROM pages pp WHERE pp.id = ?2 AND pp.trashed_at IS NULL AND pp.acl_id = ?7 AND pp.space_kind = ?5 AND pp.space_id = ?6
       AND ${rankOnPageSql('pp', '?12')} >= ${rankOf(isDb ? 'edit_content' : 'edit')})`;
@@ -305,6 +326,7 @@ export async function patchPage(
   id: string,
   body: Record<string, unknown>,
   onMeta?: (meta: PageMetaOut) => void,
+  onRow?: (dbId: string) => void,
 ): Promise<string> {
   const sets: string[] = [];
   const params: unknown[] = [id, me.id, Date.now()];
@@ -344,7 +366,8 @@ export async function patchPage(
     id,
     logged
       ? [
-        prep(db, insertChangesSql(`SELECT id AS page_id, 'update' AS kind, acl_id, ?2 AS actor_id, ?3 AS at FROM pages WHERE ${guard}`, me), params),
+        // A row's change is 'row': it is not in the sidebar tree (spec §4).
+        prep(db, insertChangesSql(`SELECT id AS page_id, CASE WHEN kind = 'row' THEN 'row' ELSE 'update' END AS kind, acl_id, ?2 AS actor_id, ?3 AS at FROM pages WHERE ${guard}`, me), params),
         update,
         bumpSeq(db),
         pageDetailSelect(db, id, me.id),
@@ -355,6 +378,7 @@ export async function patchPage(
   if (page.locked && touches && !unlocking) fail(409, 'page_locked');
   if (!wrote(extra[logged ? 1 : 0])) fail(409, 'page_conflict');
   const text = pageBody(extra[logged ? 3 : 1]);
+  if (onRow && page.kind === 'row' && page.parent_id && touches) onRow(page.parent_id);
   if (onMeta && ['cover', 'locked', 'font', 'small_text', 'full_width'].some((k) => body[k] !== undefined)) {
     const out = (JSON.parse(text) as { page: PageMetaOut | null }).page;
     if (out) onMeta({ cover: out.cover, locked: out.locked, font: out.font, small_text: out.small_text, full_width: out.full_width, at: params[2] as number });
@@ -392,45 +416,59 @@ const BELOW_NOT_FULL = `EXISTS (${SUBTREE} SELECT 1 FROM pages d WHERE d.id IN (
     AND ${rankOnPageSql('d', '?2')} < 5)`;
 
 /**
+ * SQL true while user ?2 may trash or restore page ?1: `full`, or `edit_content` on a row
+ * (spec §7, P4-R14).
+ */
+const TRASH_RIGHT = (allowTrashed: boolean) => `(${hasFullSql('?1', '?2', { allowTrashed })}
+  OR EXISTS (SELECT 1 FROM pages tr WHERE tr.id = ?1 AND tr.kind = 'row' AND ${rankOnPageSql('tr', '?2')} >= ${rankOf('edit_content')}))`;
+
+/** A change row's kind for page `p` trashed or restored: 'row' for rows (not in the sidebar). */
+const rowOr = (p: string, kind: string) => `CASE WHEN ${p}.kind = 'row' THEN 'row' ELSE '${kind}' END`;
+
+/**
  * DELETE /api/pages/:id: the page and its whole subtree (rows and pages with
  * their own permissions included) go to the trash with one timestamp; grants
- * are untouched. `full`. One D1 call.
+ * are untouched. `full`; a row needs `edit_content` (P4-R14). One D1 call.
+ * `onRow` gets a trashed row's database (its computed dependants catch up).
  */
-export async function trashPage(db: D1Database, me: AuthUser, id: string) {
+export async function trashPage(db: D1Database, me: AuthUser, id: string, onRow?: (dbId: string) => void) {
   const now = Date.now();
   const { access, extra } = await pageAccess(db, me, id, [
-    db.prepare(`UPDATE pages SET trashed_at = ?3 WHERE id = ?1 AND trashed_at IS NULL AND ${hasFullSql('?1', '?2')}`).bind(id, me.id, now),
+    db.prepare(`UPDATE pages SET trashed_at = ?3 WHERE id = ?1 AND trashed_at IS NULL AND ${TRASH_RIGHT(false)}`).bind(id, me.id, now),
     db.prepare(
       `${DESCENDANTS} UPDATE pages SET trashed_at = ?2 WHERE id IN (SELECT id FROM sub) AND trashed_at IS NULL
          AND EXISTS (SELECT 1 FROM pages r WHERE r.id = ?1 AND r.trashed_at = ?2)`,
     ).bind(id, now),
     db.prepare(`${SUBTREE} ${insertChangesSql(
-      `SELECT p.id AS page_id, 'trash' AS kind, p.acl_id, ?2 AS actor_id, ?3 AS at FROM pages p WHERE p.id IN (SELECT id FROM sub) AND p.trashed_at = ?3`,
+      `SELECT p.id AS page_id, ${rowOr('p', 'trash')} AS kind, p.acl_id, ?2 AS actor_id, ?3 AS at FROM pages p WHERE p.id IN (SELECT id FROM sub) AND p.trashed_at = ?3`,
       me,
     )}`).bind(id, me.id, now),
     bumpSeq(db),
   ]);
-  requireLive(access, 'full');
+  const { page } = requireLive(access, access?.page.kind === 'row' ? 'edit_content' : 'full');
   if (!wrote(extra[0])) fail(409, 'page_conflict');
+  if (page.kind === 'row' && page.parent_id) onRow?.(page.parent_id);
   return { ok: true };
 }
 
 /**
  * POST /api/pages/:id/restore: the page and everything trashed with it come
- * back where they were, with their permissions. `full`; the parent must not
- * be in the trash. Restoring a live page changes nothing. One D1 call.
+ * back where they were, with their permissions. `full` (a row: `edit_content`,
+ * P4-R14); the parent must not be in the trash. Restoring a live page changes
+ * nothing. One D1 call. `onRow` gets a restored row's database.
  */
 export async function restorePage(
   db: D1Database,
   me: AuthUser,
   id: string,
   onRestored?: (page: { id: string; title: string; kind: string; parent: { kind: string; id: string | null } }) => void,
+  onRow?: (dbId: string) => void,
 ) {
   const stamp = `(SELECT trashed_at FROM pages WHERE id = ?1)`;
   const parentTrashed = (r: string) =>
     `(${r}.parent_kind IN ('page', 'database') AND EXISTS (SELECT 1 FROM pages pp WHERE pp.id = ${r}.parent_id AND pp.trashed_at IS NOT NULL))`;
   const guard = `EXISTS (SELECT 1 FROM pages r WHERE r.id = ?1 AND r.trashed_at IS NOT NULL AND NOT ${parentTrashed('r')})
-    AND ${hasFullSql('?1', '?2', { allowTrashed: true })}`;
+    AND ${TRASH_RIGHT(true)}`;
   const trashedWith = `WITH RECURSIVE sub(id) AS (
       SELECT ?1
       UNION SELECT c.id FROM pages c JOIN sub ON c.parent_id = sub.id AND c.parent_kind IN ('page', 'database') WHERE c.trashed_at = ${stamp})`;
@@ -438,7 +476,7 @@ export async function restorePage(
   const { access, extra } = await pageAccess(db, me, id, [
     db.prepare(`SELECT ${parentTrashed('p')} AS parent_trashed FROM pages p WHERE p.id = ?1`).bind(id),
     db.prepare(`${trashedWith} ${insertChangesSql(
-      `SELECT p.id AS page_id, 'restore' AS kind, p.acl_id, ?2 AS actor_id, ?3 AS at FROM pages p
+      `SELECT p.id AS page_id, ${rowOr('p', 'restore')} AS kind, p.acl_id, ?2 AS actor_id, ?3 AS at FROM pages p
        WHERE p.id IN (SELECT id FROM sub) AND p.trashed_at = ${stamp} AND ${guard}`,
       me,
     )}`).bind(id, me.id, now),
@@ -447,11 +485,12 @@ export async function restorePage(
     db.prepare(`UPDATE pages SET trashed_at = NULL WHERE id = ?1 AND ${guard}`).bind(id, me.id),
     bumpSeq(db),
   ]);
-  const { page } = checkLevel(access, 'full');
+  const { page } = checkLevel(access, access?.page.kind === 'row' ? 'edit_content' : 'full');
   if (page.trashed_at === null) return { ok: true };
   if ((extra[0]?.results[0] as { parent_trashed: number } | undefined)?.parent_trashed) fail(409, 'parent_trashed');
   if (!wrote(extra[3])) fail(409, 'page_conflict');
   onRestored?.({ id: page.id, title: page.title, kind: page.kind, parent: { kind: page.parent_kind, id: page.parent_id } });
+  if (page.kind === 'row' && page.parent_id) onRow?.(page.parent_id);
   return { ok: true };
 }
 

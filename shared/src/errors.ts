@@ -171,6 +171,8 @@ export const ERRORS = {
   // Databases: pages and schema changes (worker/src/databases)
   not_a_database: 'Bu sayfa bir veritabanı değil.',
   unique_id_prefix_taken: 'Bu önek başka bir veritabanında kullanılıyor.',
+  not_a_row: 'Bu sayfa bir veritabanı satırı değil.',
+  relation_target_not_found: 'İlişkilendirilen sayfa bulunamadı.',
 
   // Files and link previews
   file_too_large: 'Dosya çok büyük (en çok {max} MB).',

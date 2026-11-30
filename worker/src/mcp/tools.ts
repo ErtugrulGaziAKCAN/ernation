@@ -327,7 +327,7 @@ const createTool: ToolDef<z.ZodObject<{ parent: typeof PARENT; pages: z.ZodArray
     // parsed and relayed whole), checked before any page exists, so a refusal creates nothing.
     if (pages.reduce((n, p) => n + (p.content?.length ?? 0), 0) > MAX_MARKDOWN_CHARS) fail(413, 'content_too_large', { params: { max: MAX_MARKDOWN_CHARS } });
     const ref = parentRef(ctx, parent);
-    const made = await createPages(ctx.db, ctx.me, ref, pages.map((p) => ({ title: p.title, icon: p.icon ?? undefined })), afterRef(after));
+    const made = await createPages(ctx.db, ctx.me, ref, pages.map((p) => ({ title: p.title, icon: p.icon ?? undefined })), afterRef(after), { env: ctx.env });
     const rows = made.map((j) => JSON.parse(j) as PageJson);
     const out = { pages: rows.map((p) => pageOut(ctx.origin, p)) };
     if (ref.kind === 'page') {

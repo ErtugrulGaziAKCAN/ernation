@@ -646,11 +646,16 @@ describe('row freshness (0018 triggers)', () => {
     expect((await dbRow(db))!.version).toBe(v0 + 2);
   });
 
-  it('rows written by writes that bypass the DO: a row insert, a row-body copy, a database trash and restore (spec §12)', async () => {
+  it('rows written by writes that bypass the DO: a row-body copy, a database trash and restore (spec §12); a row insert no longer bypasses it', async () => {
     const db = await dbWithRows(ali, 500);
-    // A row created through POST /api/pages (until Task 6 moves it into the DO): the insert trigger fires.
+    // A row created through POST /api/pages goes through the Workspace DO (Task 6): the Worker
+    // writes nothing, the DO's insert sets `dbv`, so the insert trigger does not fire and the
+    // version moves once.
+    const v0 = (await dbRow(db))!.version;
     const created = await writtenBy('POST', '/api/pages', ali, { parent: { kind: 'page', id: db }, title: 'Yeni satır' });
     expect(created.status).toBe(201);
+    expect((await dbRow(db))!.version).toBe(v0 + 1);
+    expect(await e.DB.prepare('SELECT dbv FROM pages WHERE id = ?').bind(created.body.page.id).first('dbv')).toBe(v0 + 1);
     // The room's D1 copy of a row body: the update trigger fires (edited_at moves).
     const row = created.body.page.id as string;
     const counting = countingDb(e.DB);
@@ -664,7 +669,7 @@ describe('row freshness (0018 triggers)', () => {
     // its pages_rows_dbv entry): a row-body copy is 6 instead of a page's 3; the trash and restore of
     // a database with 501 rows write ~7 rows per row (its trashed_at with two indexes, a 'trash'
     // change row with its index, and the trigger's 3).
-    expect({ created: created.written, copy, trash: trash.written, restore: restore.written }).toEqual({ created: 14, copy: 6, trash: 3513, restore: 3514 });
+    expect({ created: created.written, copy, trash: trash.written, restore: restore.written }).toEqual({ created: 0, copy: 6, trash: 3513, restore: 3514 });
   });
 
   it('a row title PATCH moves databases.version and the row’s dbv; rows under a page without a databases row still insert', async () => {

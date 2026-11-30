@@ -195,7 +195,8 @@ export const LINKED_TYPES: ReadonlySet<PropertyType> = new Set(['relation', 'rol
 
 /**
  * Applies `ops` to database `dbId` for `by`. Reads in one D1 batch and writes in one; the cache
- * entries of every database written are updated in place (P4-R31).
+ * entries of every database written are updated in place (P4-R31). `onWritten` gets the
+ * databases written with their new schemas (the DO recomputes their formulas and rollups).
  */
 export async function updateSchema(
   d1: D1Database,
@@ -203,6 +204,7 @@ export async function updateSchema(
   by: Caller,
   dbId: string,
   rawOps: unknown,
+  onWritten?: (written: { id: string; schema: Schema }[]) => void,
 ): Promise<DbResult<{ schema: Schema; views: View[]; version: number }>> {
   const list = parseOps(rawOps);
   if (!UUID.test(dbId)) return refuse(404, 'page_not_found');
@@ -423,11 +425,12 @@ export async function updateSchema(
   // The cache follows: schemas and views always; the version (and A's rows) only when no write
   // bypassed the DO in between, else the next `ensure` reads the rows past the version it holds.
   for (const w of written) {
+    // Compiled formulas and the relation edges follow every written schema, cached or not.
+    cache.schemaChanged(w.id, w.schema);
     const c = cache.get(w.id);
     if (!c) continue;
     const after = versions.get(w.id);
     const inStep = after === w.version + 1 && c.version === w.version;
-    c.schema = w.schema;
     c.views = w.views;
     if (w === A) {
       c.uid_prefix = prefix;
@@ -444,9 +447,11 @@ export async function updateSchema(
         }
       }
       for (const row of c.rows.values()) row.parent_item = parentItemOf(c.schema, row.values);
+      cache.remeasure(w.id);
     }
     if (inStep) c.version = after;
   }
+  onWritten?.(written.map((w) => ({ id: w.id, schema: w.schema })));
   return ok({ schema: A.schema, views: A.views, version: versions.get(dbId) ?? A.version + 1 });
 }
 

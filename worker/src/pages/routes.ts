@@ -7,6 +7,8 @@ import { changesBody } from '../changes';
 import { treeBody, trashBody } from './tree';
 import { sendPageMeta } from '../rooms/page-room';
 import { createPage, deleteFavorite, movePage, pageDetail, patchPage, putFavorite, restorePage, trashPage } from './write';
+import { patchProperties } from '../databases/routes';
+import { workspace } from '../databases/stub';
 
 const MAX_BODY = 8192;
 
@@ -29,7 +31,7 @@ pages.post('/', async (c) => {
   // "/Sayfa" or "Dönüştür › Sayfa" was), so the room appends none. Omitted: true.
   const { subpage_block: subpageBlock = true, ...fields } = input;
   if (typeof subpageBlock !== 'boolean') fail(400, 'invalid_request');
-  const text = await createPage(c.env.DB, me, fields);
+  const text = await createPage(c.env, c.env.DB, me, fields);
   // A new child of a page shows in the parent's body as a subpage block (after the response).
   const parent = fields.parent as { kind?: unknown; id?: unknown };
   const made = (JSON.parse(text) as { page: { id: string; title: string; kind: string } | null }).page;
@@ -38,14 +40,25 @@ pages.post('/', async (c) => {
   }
   return jsonText(c, text, 201);
 });
+/**
+ * A row's title, icon, trash or restore bypasses the Workspace DO (one D1 write here): after the
+ * response the DO catches up and recomputes what read the row (spec §4, P4-R4).
+ */
+const rowTouched = (c: Context<AppEnv>, me: { id: string; connection?: { id: string } }) => (dbId: string) =>
+  c.executionCtx.waitUntil(workspace(c.env).touched(dbId, me.connection ? { id: me.id, connection: { id: me.connection.id } } : { id: me.id }));
+
 pages.get('/:id', async (c) => jsonText(c, await pageDetail(c.env.DB, await requireUser(c), c.req.param('id'))));
 pages.patch('/:id', async (c) => {
   const me = await requireUser(c);
   const id = c.req.param('id');
   // A new cover, lock or view option reaches the page's open editors after the response.
-  return jsonText(c, await patchPage(c.env.DB, me, id, await body(c), (meta) => c.executionCtx.waitUntil(sendPageMeta(c.env, id, meta))));
+  return jsonText(c, await patchPage(c.env.DB, me, id, await body(c), (meta) => c.executionCtx.waitUntil(sendPageMeta(c.env, id, meta)), rowTouched(c, me)));
 });
-pages.delete('/:id', async (c) => c.json(await trashPage(c.env.DB, await requireUser(c), c.req.param('id'))));
+pages.patch('/:id/properties', patchProperties);
+pages.delete('/:id', async (c) => {
+  const me = await requireUser(c);
+  return c.json(await trashPage(c.env.DB, me, c.req.param('id'), rowTouched(c, me)));
+});
 // A moved page's subpage block moves along, and a restored page's comes back (F7), after the response.
 pages.post('/:id/move', async (c) => {
   const me = await requireUser(c);
@@ -54,7 +67,7 @@ pages.post('/:id/move', async (c) => {
 pages.post('/:id/restore', async (c) => {
   const me = await requireUser(c);
   await body(c);
-  return c.json(await restorePage(c.env.DB, me, c.req.param('id'), (p) => c.executionCtx.waitUntil(relinkRestored(c.env, p, me.id))));
+  return c.json(await restorePage(c.env.DB, me, c.req.param('id'), (p) => c.executionCtx.waitUntil(relinkRestored(c.env, p, me.id)), rowTouched(c, me)));
 });
 
 /** Mounted at /api. */

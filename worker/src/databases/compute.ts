@@ -1,0 +1,538 @@
+import {
+  compileFormula,
+  createTypeEnv,
+  inlineText,
+  newEvalCtx,
+  parseDateValue,
+  rollup,
+  utcMinute,
+  type Compiled,
+  type Computed,
+  type EvalRow,
+  type Hop,
+  type PropertyDef,
+  type Schema,
+  type TypeEnv,
+} from '@ernation/shared';
+import type { CachedRow, DbCache, DbCacheStore } from './cache';
+
+// Formulas and rollups at write time (spec §4, §5; Plan 4 Task 6), inside the Workspace DO. A
+// write hands `recompute` the rows whose values changed; it evaluates every formula and rollup of
+// those rows, then of the rows whose relations (or page-valued formulas and rollups) lead to rows
+// whose values or computed values changed, walking each dependency path backwards, round after
+// round until nothing changes. Only results that differ from what is stored go to D1.
+//
+// Cycles are decided per property: a formula or rollup that can reach itself through the
+// properties it reads (in any database) is a `cycle` error in every row, so rounds never chase a
+// loop. Compiled formulas are cached per (database, property, expression, schema revisions of
+// every database it can read). Each run gets its own step budget (`newEvalCtx`, P4-R51).
+
+/** The zone write-time formulas and rollups use; no workspace zone exists yet (volatile formulas are recomputed at read with the reader's zone, Task 7). */
+export const COMPUTE_TZ = 'UTC';
+/** Rounds of one recompute; past it the rest waits for the next write (logged as DB_RECOMPUTE_ROUNDS). */
+export const MAX_ROUNDS = 10;
+/** Compiled formulas kept; past it the cache starts over. */
+const MAX_COMPILED = 4000;
+
+const EMPTY: Computed = { t: 'empty' };
+const CYCLE: Computed = { t: 'error', code: 'cycle' };
+
+/** A row a write is about to change or create, before D1 has it (rowId → its database and the row as it will be). */
+export type Overlay = Map<string, { db: string; row: CachedRow }>;
+
+/** rowId → propId → the other rows that value's evaluation read (P4-R24). */
+export type Touched = Map<string, Map<string, Set<string>>>;
+
+export type Recomputed = {
+  /** Per database, the rows whose computed values differ from what is stored, with all of their computed values. */
+  computed: Map<string, Map<string, Record<string, Computed>>>;
+  /** The touched sets of every row evaluated (to keep once the write is in D1). */
+  touched: Touched;
+};
+
+/** How a computed property is evaluated, and the paths along which other rows' changes reach it. */
+type Plan = {
+  prop: PropertyDef;
+  /** A compile error or a cycle: every row gets this value. */
+  fixed: Computed | null;
+  compiled: Compiled | null;
+  /** Each a path from this database: hop i is a page-valued property of the database before it (hop 0: this one). */
+  paths: Hop[][];
+  /** Computed properties this one reads, as `${db}\0${prop}`. */
+  reads: string[];
+  volatile: boolean;
+};
+
+type CompiledEntry = { ok: true; formula: Compiled } | { ok: false; error: Computed };
+
+const key = (db: string, prop: string) => `${db}\u0000${prop}`;
+const isComputedType = (p: PropertyDef) => p.type === 'formula' || p.type === 'rollup';
+
+/** Computed values are equal (key sets and each value). */
+export function sameComputed(a: Record<string, Computed> | undefined, b: Record<string, Computed> | undefined): boolean {
+  const ka = Object.keys(a ?? {});
+  const kb = Object.keys(b ?? {});
+  if (ka.length !== kb.length) return false;
+  for (const k of ka) if (!Object.hasOwn(b!, k) || JSON.stringify(a![k]) !== JSON.stringify(b![k])) return false;
+  return true;
+}
+
+/** The page ids a computed value holds (lists flattened). */
+function pagesIn(c: Computed | undefined, out: Set<string>): void {
+  if (!c) return;
+  if (c.t === 'page') out.add(c.v);
+  else if (c.t === 'list') for (const x of c.v) pagesIn(x, out);
+}
+
+const strings = (v: unknown): string[] => (Array.isArray(v) ? v.filter((x): x is string => typeof x === 'string' && x !== '') : []);
+
+/**
+ * The Workspace DO's formula engine over its cache. One instance per DO; `recompute` is called
+ * inside the DO's lock.
+ */
+export class Computer {
+  private compiled = new Map<string, CompiledEntry>();
+  /** Account names for `name()` / `email()` (the DO refreshes them now and then). */
+  users: ReadonlyMap<string, { name: string; email: string }> = new Map();
+
+  constructor(private readonly store: DbCacheStore) {}
+
+  /** Whether any cached database in `ids` has a formula or rollup. */
+  hasComputed(ids: Iterable<string>): boolean {
+    for (const id of ids) if (this.store.get(id)?.schema.properties.some(isComputedType)) return true;
+    return false;
+  }
+
+  /** Whether formula `prop` of database `db` reads a time-dependent function, itself or through what it reads (Task 7 recomputes these at read). */
+  isVolatile(db: string, prop: string): boolean {
+    return new Run(this, this.store, new Map(), Date.now()).plans().get(key(db, prop))?.volatile ?? false;
+  }
+
+  /** The compiled formula of `prop` (cached per expression and the schema revisions it can see). */
+  compile(db: string, prop: PropertyDef & { type: 'formula' }, env: () => TypeEnv, revs: string): CompiledEntry {
+    const k = `${key(db, prop.id)}\u0000${prop.config.expression}\u0000${revs}`;
+    let e = this.compiled.get(k);
+    if (!e) {
+      const r = compileFormula(prop.config.expression, env());
+      e = r.ok ? { ok: true, formula: r.formula } : { ok: false, error: { t: 'error', code: r.error.code, ...(r.error.params ? { params: r.error.params as Record<string, string | number> } : {}) } };
+      if (this.compiled.size >= MAX_COMPILED) this.compiled.clear();
+      this.compiled.set(k, e);
+    }
+    return e;
+  }
+
+  /**
+   * Evaluates the formulas and rollups of `changed` rows (their values changed: their dependants
+   * follow) and `stale` rows (only themselves), and of every row that reads a row whose values or
+   * computed values changed, until nothing changes. The cache is not modified: `overlay` holds the
+   * rows the write is about to store.
+   */
+  recompute(changed: Map<string, Set<string>>, overlay: Overlay, stale: Map<string, Set<string>> = new Map(), now = Date.now()): Recomputed {
+    const run = new Run(this, this.store, overlay, now);
+    const dirty = new Map<string, Set<string>>();
+    const add = (into: Map<string, Set<string>>, db: string, ids: Iterable<string>) => {
+      let s = into.get(db);
+      if (!s) into.set(db, (s = new Set()));
+      for (const id of ids) s.add(id);
+    };
+    for (const [db, ids] of changed) add(dirty, db, ids);
+    for (const [db, ids] of stale) add(dirty, db, ids);
+    for (const [db, ids] of run.dependants(changed)) add(dirty, db, ids);
+    let round = 0;
+    while (dirty.size > 0) {
+      if (++round > MAX_ROUNDS) {
+        console.log(JSON.stringify({ event: 'DB_RECOMPUTE_ROUNDS', rounds: MAX_ROUNDS, left: [...dirty.values()].reduce((n, s) => n + s.size, 0) }));
+        break;
+      }
+      run.newRound();
+      const delta = new Map<string, Set<string>>();
+      for (const [db, ids] of dirty) {
+        if (!run.hasPlans(db)) continue;
+        for (const id of ids) {
+          const at = run.row(id);
+          if (!at || at.db !== db) continue;
+          const out = run.evalRow(db, at.row);
+          run.touched.set(id, out.touched);
+          if (!sameComputed(out.computed, run.computedOf(at.row))) {
+            run.working.set(id, out.computed);
+            add(delta, db, [id]);
+          }
+        }
+      }
+      dirty.clear();
+      for (const [db, ids] of run.dependants(delta)) add(dirty, db, ids);
+    }
+    const computed = new Map<string, Map<string, Record<string, Computed>>>();
+    for (const [id, c] of run.working) {
+      const at = run.row(id);
+      if (!at || sameComputed(c, at.row.computed)) continue;
+      let m = computed.get(at.db);
+      if (!m) computed.set(at.db, (m = new Map()));
+      m.set(id, c);
+    }
+    return { computed, touched: run.touched };
+  }
+}
+
+/** One recompute: the plans of every cached database, the results so far and the reverse indexes of a round. */
+class Run {
+  readonly working = new Map<string, Record<string, Computed>>();
+  readonly touched: Touched = new Map();
+  private plansCache: Map<string, Plan> | null = null;
+  private byDb = new Map<string, Plan[]>();
+  private index = new Map<string, Map<string, string[]>>();
+  private envs = new Map<string, TypeEnv>();
+  private schemas: Map<string, Schema>;
+
+  constructor(
+    private readonly computer: Computer,
+    private readonly store: DbCacheStore,
+    private readonly overlay: Overlay,
+    private readonly now: number,
+  ) {
+    this.schemas = new Map([...store.all()].map((d) => [d.id, d.schema]));
+  }
+
+  newRound(): void {
+    this.index.clear();
+  }
+
+  /** A live row of a cached database (the overlay's version first). */
+  row(id: string): { db: string; row: CachedRow } | null {
+    const o = this.overlay.get(id);
+    if (o) return o;
+    const f = this.store.findRow(id);
+    return f ? { db: f.db.id, row: f.row } : null;
+  }
+
+  computedOf(row: CachedRow): Record<string, Computed> {
+    return this.working.get(row.id) ?? row.computed;
+  }
+
+  /** Every row of a database, the overlay's versions and new rows included. */
+  private *rowsOf(db: string): Generator<CachedRow> {
+    const d = this.store.get(db);
+    if (d) for (const r of d.rows.values()) yield this.overlay.get(r.id)?.row ?? r;
+    for (const [id, o] of this.overlay) if (o.db === db && !d?.rows.has(id)) yield o.row;
+  }
+
+  hasPlans(db: string): boolean {
+    this.plans();
+    return (this.byDb.get(db)?.length ?? 0) > 0;
+  }
+
+  /** The plans of every computed property of every cached database, with cycles and volatility decided. */
+  plans(): Map<string, Plan> {
+    if (this.plansCache) return this.plansCache;
+    const plans = new Map<string, Plan>();
+    for (const d of this.store.all()) {
+      const list: Plan[] = [];
+      const revs = this.revsOf(d);
+      for (const p of d.schema.properties) {
+        if (!isComputedType(p)) continue;
+        const plan: Plan = { prop: p, fixed: null, compiled: null, paths: [], reads: [], volatile: false };
+        if (p.type === 'formula') {
+          const c = this.computer.compile(d.id, p, () => this.envOf(d.id), revs);
+          if (!c.ok) plan.fixed = c.error;
+          else {
+            plan.compiled = c.formula;
+            const { deps } = c.formula;
+            plan.volatile = deps.volatile;
+            for (const id of deps.props) plan.reads.push(key(d.id, id));
+            for (const v of deps.via) {
+              plan.paths.push(v.path);
+              const end = v.path[v.path.length - 1]!.db;
+              for (const id of v.props) plan.reads.push(key(end, id));
+            }
+          }
+        } else if (p.type === 'rollup') {
+          const rel = d.schema.properties.find((x) => x.id === p.config.relation);
+          if (rel?.type === 'relation') {
+            plan.paths.push([{ relation: rel.id, db: rel.config.target }]);
+            plan.reads.push(key(rel.config.target, p.config.target));
+          } else plan.fixed = { t: 'error', code: 'type' };
+        }
+        plans.set(key(d.id, p.id), plan);
+        list.push(plan);
+      }
+      this.byDb.set(d.id, list);
+    }
+    markCycles(plans);
+    markVolatile(plans);
+    this.plansCache = plans;
+    return plans;
+  }
+
+  /** The schema revisions a formula of `d` can see: its own and those of every database it reads. */
+  private revsOf(d: DbCache): string {
+    const ids = [d.id, ...this.store.forward(d.id)].sort();
+    return ids.map((id) => `${id}:${this.store.get(id)?.schemaRev ?? 'x'}`).join(',');
+  }
+
+  private envOf(db: string): TypeEnv {
+    let env = this.envs.get(db);
+    if (!env) this.envs.set(db, (env = createTypeEnv(db, this.schemas)));
+    return env;
+  }
+
+  /** The rows of each database whose computed values read a row of `delta`, walking each dependency path backwards. */
+  dependants(delta: Map<string, Set<string>>): Map<string, Set<string>> {
+    const out = new Map<string, Set<string>>();
+    if (delta.size === 0) return out;
+    this.plans();
+    for (const [db, list] of this.byDb) {
+      for (const plan of list) {
+        if (plan.fixed) continue;
+        for (const path of plan.paths) {
+          // A change in a row of the database after hop i reaches this property through hops i..0.
+          for (let i = path.length; i >= 1; i--) {
+            const start = delta.get(path[i - 1]!.db);
+            if (!start || start.size === 0) continue;
+            let s: Set<string> = start;
+            for (let j = i; j >= 1 && s.size > 0; j--) s = this.referencing(j === 1 ? db : path[j - 2]!.db, path[j - 1]!.relation, s);
+            if (s.size === 0) continue;
+            let set = out.get(db);
+            if (!set) out.set(db, (set = new Set()));
+            for (const id of s) set.add(id);
+          }
+        }
+      }
+    }
+    return out;
+  }
+
+  /** Rows of `db` whose page-valued property `prop` holds any of `targets`. */
+  private referencing(db: string, prop: string, targets: Set<string>): Set<string> {
+    const k = key(db, prop);
+    let idx = this.index.get(k);
+    if (!idx) {
+      idx = new Map();
+      const def = this.store.get(db)?.schema.properties.find((p) => p.id === prop);
+      for (const r of this.rowsOf(db)) {
+        const ids = new Set<string>();
+        if (def?.type === 'relation') for (const id of strings(r.values[prop])) ids.add(id);
+        else pagesIn(this.computedOf(r)[prop], ids);
+        for (const id of ids) {
+          const list = idx.get(id);
+          if (list) list.push(r.id);
+          else idx.set(id, [r.id]);
+        }
+      }
+      this.index.set(k, idx);
+    }
+    const out = new Set<string>();
+    for (const t of targets) for (const id of idx.get(t) ?? []) out.add(id);
+    return out;
+  }
+
+  /** Every computed property of one row, with the rows each one read. */
+  evalRow(db: string, row: CachedRow): { computed: Record<string, Computed>; touched: Map<string, Set<string>> } {
+    const plans = this.byDb.get(db) ?? [];
+    const memo = new Map<string, { v: Computed; touched: Set<string> }>();
+    const busy = new Set<string>();
+    const evalProp = (plan: Plan): { v: Computed; touched: Set<string> } => {
+      const id = plan.prop.id;
+      const known = memo.get(id);
+      if (known) return known;
+      if (busy.has(id)) return { v: CYCLE, touched: new Set() };
+      busy.add(id);
+      try {
+        const out = this.evalPlan(db, row, plan, (pid) => {
+          const p = plans.find((x) => x.prop.id === pid);
+          return p ? evalProp(p) : null;
+        });
+        memo.set(id, out);
+        return out;
+      } finally {
+        busy.delete(id);
+      }
+    };
+    const computed: Record<string, Computed> = {};
+    const touched = new Map<string, Set<string>>();
+    for (const plan of plans) {
+      const out = evalProp(plan);
+      computed[plan.prop.id] = out.v;
+      if (out.touched.size > 0) touched.set(plan.prop.id, out.touched);
+    }
+    return { computed, touched };
+  }
+
+  /** One computed property of `row`; `own` evaluates another computed property of the same row. */
+  private evalPlan(
+    db: string,
+    row: CachedRow,
+    plan: Plan,
+    own: (prop: string) => { v: Computed; touched: Set<string> } | null,
+  ): { v: Computed; touched: Set<string> } {
+    const touched = new Set<string>();
+    if (plan.fixed) return { v: plan.fixed, touched };
+    const prop = plan.prop;
+    if (prop.type === 'rollup') {
+      const schema = this.store.get(db)!.schema;
+      const rel = schema.properties.find((p) => p.id === prop.config.relation);
+      if (rel?.type !== 'relation') return { v: { t: 'error', code: 'type' }, touched };
+      const tdb = this.store.get(rel.config.target);
+      const target = tdb?.schema.properties.find((p) => p.id === prop.config.target);
+      if (!tdb || !target) return { v: { t: 'error', code: 'type' }, touched };
+      const values: unknown[] = [];
+      for (const id of strings(row.values[rel.id])) {
+        const at = this.row(id);
+        if (!at || at.db !== tdb.id) continue;
+        touched.add(id);
+        values.push(this.rollupValue(target, at.row, touched));
+      }
+      const v = rollup(prop.config.function, target, values, { tz: COMPUTE_TZ });
+      pagesIn(v, touched);
+      return { v, touched };
+    }
+    if (!plan.compiled) return { v: { t: 'error', code: 'type' }, touched };
+    const self: EvalRow = { id: row.id, db };
+    const ctx = newEvalCtx({
+      row: self,
+      now: this.now,
+      tz: COMPUTE_TZ,
+      page: (id) => {
+        const at = this.row(id);
+        return at ? { id, db: at.db } : null;
+      },
+      user: (id) => this.computer.users.get(id) ?? null,
+      propValue: (r, pid) => {
+        if (r.id === row.id) {
+          const mine = own(pid);
+          if (mine) {
+            for (const t of mine.touched) touched.add(t);
+            return mine.v;
+          }
+          const def = this.store.get(db)?.schema.properties.find((p) => p.id === pid);
+          const v = def ? this.storedValue(def, row) : EMPTY;
+          pagesIn(v, touched);
+          return v;
+        }
+        const at = this.row(r.id);
+        if (!at) return EMPTY;
+        touched.add(r.id);
+        const def = this.store.get(at.db)?.schema.properties.find((p) => p.id === pid);
+        if (!def) return EMPTY;
+        let v: Computed;
+        if (isComputedType(def)) {
+          v = this.computedOf(at.row)[pid] ?? EMPTY;
+          for (const t of this.touchedOf(r.id, pid)) touched.add(t);
+        } else v = this.storedValue(def, at.row);
+        pagesIn(v, touched);
+        return v;
+      },
+    });
+    const v = plan.compiled.run(ctx);
+    pagesIn(v, touched);
+    return { v, touched };
+  }
+
+  /** What a row's computed value already read (this run's, else the cache's). */
+  private touchedOf(rowId: string, prop: string): Set<string> {
+    return this.touched.get(rowId)?.get(prop) ?? this.store.touched.get(rowId)?.get(prop) ?? new Set();
+  }
+
+  /** A related row's value of a rollup's target in the shape rollup() reads (stored value, page column, or Computed). */
+  private rollupValue(target: PropertyDef, r: CachedRow, touched: Set<string>): unknown {
+    switch (target.type) {
+      case 'title': return r.title;
+      case 'unique_id': return r.unique_num;
+      case 'created_time': return r.created_at;
+      case 'last_edited_time': return r.edited_at;
+      case 'created_by': return r.created_by;
+      case 'last_edited_by': return r.edited_by;
+      case 'formula':
+        for (const t of this.touchedOf(r.id, target.id)) touched.add(t);
+        return this.computedOf(r)[target.id];
+      case 'relation': {
+        const live = strings(r.values[target.id]).filter((id) => this.row(id) !== null);
+        for (const id of live) touched.add(id);
+        return live;
+      }
+      default: return r.values[target.id];
+    }
+  }
+
+  /** A stored property of a row as a formula reads it (spec §5 types). */
+  storedValue(prop: PropertyDef, r: CachedRow): Computed {
+    const v = r.values[prop.id];
+    const text = (s: unknown): Computed => (typeof s === 'string' && s !== '' ? { t: 'text', v: s } : EMPTY);
+    switch (prop.type) {
+      case 'title': return text(r.title);
+      case 'rich_text': return text(inlineText(v));
+      case 'number': return typeof v === 'number' && Number.isFinite(v) ? { t: 'number', v } : EMPTY;
+      case 'select':
+      case 'status': return text(prop.config.options.find((o) => o.id === v)?.name);
+      case 'multi_select':
+        return { t: 'list', v: strings(v).flatMap((id) => { const n = prop.config.options.find((o) => o.id === id)?.name; return n ? [{ t: 'text', v: n } as Computed] : []; }) };
+      case 'people': return { t: 'list', v: strings(v).map((id): Computed => ({ t: 'person', v: id })) };
+      case 'relation': return { t: 'list', v: strings(v).filter((id) => this.row(id)?.db === prop.config.target).map((id): Computed => ({ t: 'page', v: id })) };
+      case 'files': return { t: 'list', v: Array.isArray(v) ? v.flatMap((f) => (f && typeof f.name === 'string' ? [{ t: 'text', v: f.name } as Computed] : [])) : [] };
+      case 'checkbox': return { t: 'boolean', v: v === true };
+      case 'date': {
+        const d = parseDateValue(v);
+        return d ? { t: 'date', v: d } : EMPTY;
+      }
+      case 'url':
+      case 'email':
+      case 'phone': return text(v);
+      case 'place': return v && typeof v === 'object' ? text((v as { name?: string }).name || (v as { address?: string }).address) : EMPTY;
+      case 'unique_id': return r.unique_num === null ? EMPTY : { t: 'number', v: r.unique_num };
+      case 'created_time': return { t: 'date', v: { start: utcMinute(r.created_at), end: null, tz: null } };
+      case 'last_edited_time': return { t: 'date', v: { start: utcMinute(r.edited_at), end: null, tz: null } };
+      case 'created_by': return { t: 'person', v: r.created_by };
+      case 'last_edited_by': return { t: 'person', v: r.edited_by };
+      case 'formula':
+      case 'rollup': return this.computedOf(r)[prop.id] ?? EMPTY;
+    }
+  }
+}
+
+/** Marks every property that can reach itself through what it reads (Tarjan's strongly connected components). */
+function markCycles(plans: Map<string, Plan>): void {
+  let next = 0;
+  const index = new Map<string, number>();
+  const low = new Map<string, number>();
+  const stack: string[] = [];
+  const on = new Set<string>();
+  const visit = (v: string) => {
+    index.set(v, next);
+    low.set(v, next++);
+    stack.push(v);
+    on.add(v);
+    for (const w of plans.get(v)!.reads) {
+      if (!plans.has(w)) continue;
+      if (!index.has(w)) {
+        visit(w);
+        low.set(v, Math.min(low.get(v)!, low.get(w)!));
+      } else if (on.has(w)) low.set(v, Math.min(low.get(v)!, index.get(w)!));
+    }
+    if (low.get(v) === index.get(v)) {
+      const scc: string[] = [];
+      let w: string;
+      do {
+        w = stack.pop()!;
+        on.delete(w);
+        scc.push(w);
+      } while (w !== v);
+      if (scc.length > 1 || plans.get(v)!.reads.includes(v)) for (const n of scc) plans.get(n)!.fixed = CYCLE;
+    }
+  };
+  for (const v of plans.keys()) if (!index.has(v)) visit(v);
+}
+
+/** A formula that reads a volatile formula (or a rollup over one) is volatile too. */
+function markVolatile(plans: Map<string, Plan>): void {
+  const seen = new Map<string, boolean>();
+  const walk = (v: string): boolean => {
+    const known = seen.get(v);
+    if (known !== undefined) return known;
+    seen.set(v, false);
+    const plan = plans.get(v)!;
+    const out = plan.volatile || plan.reads.some((w) => plans.has(w) && walk(w));
+    seen.set(v, out);
+    plan.volatile = out;
+    return out;
+  };
+  for (const v of plans.keys()) walk(v);
+}

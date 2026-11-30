@@ -1,7 +1,11 @@
-import { createExecutionContext, env, waitOnExecutionContext } from 'cloudflare:test';
+import { createExecutionContext, env, runInDurableObject, waitOnExecutionContext } from 'cloudflare:test';
+import type { Schema } from '@ernation/shared';
 import { beforeAll, describe, expect, it } from 'vitest';
 import worker from '../src/index';
 import { changesBody } from '../src/changes';
+import type { Workspace } from '../src/databases/workspace-do';
+import type { Env } from '../src/env';
+import { flushStatements } from '../src/rooms/flush';
 import { bootstrapOwner, countingDb, createTeamspace, insertPage, newUser, ORIGIN, send, type Who } from './helpers';
 
 // D1 free plan: 5M rows read a day (spec §12, R23). An idle /api/changes poll
@@ -27,6 +31,8 @@ async function rowsOf(path: string, who: Who) {
 }
 
 const top = async () => Number(await env.DB.prepare(`SELECT value FROM meta WHERE key = 'seq'`).first('value'));
+const TITLE_ONLY = JSON.stringify({ properties: [{ id: 'title', name: 'Ad', type: 'title', config: {} }], sub_items: null });
+const uuidSql = `lower(hex(randomblob(4)) || '-' || hex(randomblob(2)) || '-4' || substr(hex(randomblob(2)), 2) || '-a' || substr(hex(randomblob(2)), 2) || '-' || hex(randomblob(6)))`;
 
 beforeAll(async () => {
   owner = await bootstrapOwner('owner@quota.test');
@@ -39,6 +45,8 @@ beforeAll(async () => {
   // ...and a database whose 500 rows live in its views, not in the sidebar tree (I2).
   database = await insertPage({ title: 'Görevler', createdBy: owner.id, teamspace: genel });
   await env.DB.prepare(`UPDATE pages SET kind = 'database' WHERE id = ?`).bind(database).run();
+  // Its databases row (P4-R40): the Workspace DO reads the schema and version from it.
+  await env.DB.prepare(`INSERT INTO databases (page_id, schema) VALUES (?, ?)`).bind(database, TITLE_ONLY).run();
   // What the member does not see: 890 pages in a closed teamspace (200 with their own
   // permissions, shared with two other people each) and 100 private pages of the owner
   // (20 shared with someone).
@@ -134,3 +142,159 @@ describe('D1 rows read', () => {
     expect(r.rows).toBeLessThan(80);
   });
 });
+
+/** The Workspace DO's D1 work while `fn` runs (its env's DB swapped for a counting one). */
+async function inDo<T>(fn: (inst: Workspace) => Promise<T>) {
+  return runInDurableObject(env.WORKSPACE.get(env.WORKSPACE.idFromName('workspace')), async (inst: Workspace) => {
+    const holder = inst as unknown as { env: Env };
+    const real = holder.env;
+    const counted = countingDb(real.DB);
+    holder.env = { ...real, DB: counted.db };
+    try {
+      const value = await fn(inst);
+      return { value, read: counted.rowsRead(), written: counted.rowsWritten(), calls: counted.calls() };
+    } finally {
+      holder.env = real;
+    }
+  });
+}
+
+const schemaOf = async (db: string) => JSON.parse((await env.DB.prepare('SELECT schema FROM databases WHERE page_id = ?').bind(db).first<string>('schema'))!) as Schema;
+const ops = async (db: string, list: unknown[]) => {
+  const res = await send('PATCH', `/api/databases/${db}/schema`, owner, { ops: list });
+  expect(res.status, await res.clone().text()).toBe(200);
+  return ((await res.json()) as { schema: Schema }).schema;
+};
+const pid = (s: Schema, name: string) => s.properties.find((p) => p.name === name)!.id;
+
+describe('D1 rows of database rows (Plan 4 Task 6, spec §12)', () => {
+  it('a row under a page without a databases row still inserts (the trigger’s COALESCE)', async () => {
+    const bare = await insertPage({ title: 'Çıplak', createdBy: owner.id, teamspace: genel });
+    await env.DB.prepare(`UPDATE pages SET kind = 'database' WHERE id = ?`).bind(bare).run();
+    const id = crypto.randomUUID();
+    await env.DB.prepare(
+      `INSERT INTO pages (id, parent_id, parent_kind, kind, space_kind, space_id, acl_id, title, search_title, search_body, created_by, created_at, edited_by, edited_at)
+       VALUES (?1, ?2, 'database', 'row', 'teamspace', ?3, ?4, 'r', 'r', '', ?5, 1, ?5, 1)`,
+    ).bind(id, bare, genel, `t:${genel}`, owner.id).run();
+    expect(await env.DB.prepare('SELECT dbv FROM pages WHERE id = ?').bind(id).first('dbv')).toBe(0);
+  });
+
+  it('a value write reads ≤ 70 rows and writes ≤ 12 rows (pages, indexes, change row; the trigger does not fire)', async () => {
+    const s = await ops(database, [{ op: 'add', property: { name: 'Puan', type: 'number' } }]);
+    const puan = pid(s, 'Puan');
+    const row = (await env.DB.prepare(`SELECT id FROM pages WHERE parent_id = ? AND title = 'Görev 7'`).bind(database).first<string>('id'))!;
+    const caller = { id: owner.id, role: owner.role };
+    // The first write reads the database into the DO (500 rows); the next one is warm.
+    const cold = await inDo((inst) => inst.writeValues(caller, row, { [puan]: 1 }));
+    expect(cold.value.ok).toBe(true);
+    const v = await env.DB.prepare('SELECT version FROM databases WHERE page_id = ?').bind(database).first<number>('version');
+    const warm = await inDo((inst) => inst.writeValues(caller, row, { [puan]: 2 }));
+    expect(warm.value.ok).toBe(true);
+    expect(await env.DB.prepare('SELECT version FROM databases WHERE page_id = ?').bind(database).first<number>('version')).toBe(v! + 1);
+    // Measured (spec §12): warm 66 read, 9 written, 2 D1 calls; cold (the 500 rows read into the
+    // DO) 568 read, 3 calls. The reads are mostly the permission rule, evaluated twice (the read and
+    // the write's guard, ~16 rows each for an owner in three teamspaces), and the change row (13).
+    // The written rows: the row and its pages_rows_dbv entry (4), the database row, the change row
+    // with its index and sqlite_sequence (3), meta.seq.
+    expect(warm.read).toBeLessThanOrEqual(70);
+    expect(warm.written).toBeLessThanOrEqual(12);
+    expect(warm.calls).toBe(2);
+  });
+
+  it('creating 20 rows is 2 D1 calls in the Worker (identity, pageAccess) and 1 DO call', async () => {
+    const counting = countingDb(env.DB);
+    let doCalls = 0;
+    const ns = new Proxy(env.WORKSPACE, {
+      get(target, prop) {
+        if (prop === 'get') {
+          return (id: DurableObjectId) => new Proxy(target.get(id), {
+            get(stub, m) {
+              const v = Reflect.get(stub, m);
+              return typeof v === 'function' ? (...args: unknown[]) => (doCalls++, Reflect.apply(v as (...a: unknown[]) => unknown, stub, args)) : v;
+            },
+          });
+        }
+        const v = Reflect.get(target, prop);
+        return typeof v === 'function' ? v.bind(target) : v;
+      },
+    });
+    const ctx = createExecutionContext();
+    const res = await worker.fetch(
+      new Request(`${ORIGIN}/api/databases/${database}/rows`, {
+        method: 'POST', headers: { cookie: owner.cookie, 'content-type': 'application/json' },
+        body: JSON.stringify({ rows: Array.from({ length: 20 }, (_, i) => ({ title: `Toplu ${i}` })) }),
+      }),
+      { ...env, DB: counting.db, WORKSPACE: ns } as never,
+      ctx,
+    );
+    await waitOnExecutionContext(ctx);
+    expect(res.status).toBe(201);
+    expect(((await res.json()) as { rows: unknown[] }).rows).toHaveLength(20);
+    expect(counting.calls()).toBe(2);
+    expect(doCalls).toBe(1);
+  });
+
+  it('a rollup cascade into 500 rows writes one row per changed row plus ≤ 12 (P4-R20)', async () => {
+    // Projeler: one project; every task of the 500-row database relates to it and sums its budget.
+    const projeler = await insertPage({ title: 'Projeler', createdBy: owner.id, teamspace: genel });
+    await env.DB.batch([
+      env.DB.prepare(`UPDATE pages SET kind = 'database' WHERE id = ?`).bind(projeler),
+      env.DB.prepare(`INSERT INTO databases (page_id, schema) VALUES (?, ?)`).bind(projeler, TITLE_ONLY),
+    ]);
+    const sp = await ops(projeler, [{ op: 'add', property: { name: 'Bütçe', type: 'number' } }]);
+    const butce = pid(sp, 'Bütçe');
+    const created = await send('POST', `/api/databases/${projeler}/rows`, owner, { rows: [{ title: 'P', values: { [butce]: 1 } }] });
+    const project = ((await created.json()) as { rows: { id: string }[] }).rows[0]!.id;
+    const sg = await ops(database, [{ op: 'add', property: { name: 'Proje', type: 'relation', config: { target: projeler } } }]);
+    const proje = pid(sg, 'Proje');
+    await env.DB.prepare(`UPDATE pages SET props = json_set(COALESCE(props, '{}'), '$.' || ?2, json_array(?3)) WHERE parent_id = ?1 AND kind = 'row'`).bind(database, proje, project).run();
+    const sg2 = await ops(database, [{ op: 'add', property: { name: 'Bütçesi', type: 'rollup', config: { relation: proje, target: butce, function: 'sum' } } }]);
+    const rollupId = pid(sg2, 'Bütçesi');
+    const sample = async () => JSON.parse((await env.DB.prepare(`SELECT computed FROM pages WHERE parent_id = ? AND title = 'Görev 9'`).bind(database).first<string>('computed')) ?? '{}');
+    expect((await sample())[rollupId]).toEqual({ t: 'number', v: 1 });
+    const seq = await top();
+    const cascade = await inDo((inst) => inst.writeValues({ id: owner.id, role: owner.role }, project, { [butce]: 2 }));
+    expect(cascade.value.ok).toBe(true);
+    expect((await sample())[rollupId]).toEqual({ t: 'number', v: 2 });
+    const rows = (await env.DB.prepare(`SELECT COUNT(*) AS n FROM pages WHERE parent_id = ? AND kind = 'row' AND trashed_at IS NULL`).bind(database).first<number>('n'))!;
+    const logged = await env.DB.prepare('SELECT page_id, kind FROM changes WHERE seq > ? ORDER BY seq').bind(seq).all();
+    expect(logged.results).toEqual([{ page_id: project, kind: 'row' }, { page_id: database, kind: 'computed' }]);
+    // Measured (spec §12): 520 rows (the fixture's 500 and the 20 created above) → 532 written, ~2,165
+    // read, 2 D1 calls. One write per computed row (`dbv` untouched, so no index entry); the fixed
+    // part is the written project row with its pages_rows_dbv entry (4), the two databases' versions
+    // (2), the 'row' and 'computed' change rows with their index and sqlite_sequence (5), meta.seq (1).
+    expect(cascade.written).toBeLessThanOrEqual(rows + 12);
+    expect(cascade.read).toBeLessThanOrEqual(5 * rows);
+  });
+
+  it('bypass writes, measured (P4-R19): trashing a 500-row database and one row-body D1 copy', async () => {
+    const other = await insertPage({ title: 'Çöpe gidecek', createdBy: owner.id, teamspace: genel });
+    await env.DB.batch([
+      env.DB.prepare(`UPDATE pages SET kind = 'database' WHERE id = ?`).bind(other),
+      env.DB.prepare(`INSERT INTO databases (page_id, schema) VALUES (?, ?)`).bind(other, TITLE_ONLY),
+      env.DB.prepare(
+        `WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 500)
+         INSERT INTO pages (id, parent_id, parent_kind, kind, space_kind, space_id, acl_id, title, search_title, search_body, created_by, created_at, edited_by, edited_at)
+         SELECT ${uuidSql}, ?1, 'database', 'row', 'teamspace', ?2, ?3, 'Satır ' || i, 'satir ' || i, '', ?4, ?5, ?4, ?5 FROM n`,
+      ).bind(other, genel, `t:${genel}`, owner.id, Date.now()),
+    ]);
+    // One row-body copy (rooms/flush.ts): a page's copy is 3 rows; a row's adds the trigger's 3.
+    const row = (await env.DB.prepare(`SELECT id FROM pages WHERE parent_id = ? LIMIT 1`).bind(other).first<string>('id'))!;
+    const copying = countingDb(env.DB);
+    await copying.db.batch(flushStatements(copying.db, row, [{ id: crypto.randomUUID(), type: 'paragraph', props: {}, content: [{ type: 'text', text: 'gövde', styles: {} }], children: [] }] as never, { lastEditAt: Date.now(), lastEditBy: owner.id } as never));
+    // Trash through the real Worker.
+    const counting = countingDb(env.DB);
+    const ctx = createExecutionContext();
+    const res = await worker.fetch(new Request(`${ORIGIN}/api/pages/${other}`, { method: 'DELETE', headers: { cookie: owner.cookie } }), { ...env, DB: counting.db } as never, ctx);
+    await waitOnExecutionContext(ctx);
+    expect(res.status).toBe(200);
+    // Recorded in spec §12 (± 10 %): 6 for the copy; 3,506 for the trash (per row: its trashed_at with
+    // two indexes, a 'row' change row with its index, and the trigger's 3).
+    expect(copying.rowsWritten()).toBe(6);
+    expect(counting.rowsWritten()).toBeGreaterThanOrEqual(Math.floor(TRASH_500 * 0.9));
+    expect(counting.rowsWritten()).toBeLessThanOrEqual(Math.ceil(TRASH_500 * 1.1));
+  });
+});
+
+/** Rows written by trashing a database with 500 rows (measured, spec §12). */
+const TRASH_500 = 3506;
