@@ -11,8 +11,9 @@ const quote = (name: string) => `"${name.replace(/\\/g, '\\\\').replace(/"/g, '\
 /**
  * `src` with `prop("from")` → `prop("to")` wherever the call reads a row of `rename.db` (the
  * formula's own row, or a page of that database through a relation). `env` must still hold the
- * schemas from before the rename. Text that does not parse comes back unchanged; when a later
- * part fails to type-check, the calls resolved before it are still renamed.
+ * schemas from before the rename. Text that does not parse comes back unchanged. The check is
+ * lenient, so a formula that already has an error (a retyped or deleted property, an unknown
+ * function) still gets every call it can place renamed.
  */
 export function renameInFormula(
   src: string,
@@ -23,8 +24,11 @@ export function renameInFormula(
   const parsed = parse(src);
   if (!parsed.ok) return src;
   const spans: { start: number; end: number }[] = [];
-  check(parsed.node, env, registry, (nameNode, db) => {
-    if (db === rename.db && nameNode.k === 'str' && nameNode.v === rename.from) spans.push({ start: nameNode.start, end: nameNode.end });
+  check(parsed.node, env, registry, {
+    lenient: true,
+    seen: (nameNode, db) => {
+      if (db === rename.db && nameNode.k === 'str' && nameNode.v === rename.from) spans.push({ start: nameNode.start, end: nameNode.end });
+    },
   });
   let out = src;
   for (const s of spans.sort((a, b) => b.start - a.start)) out = out.slice(0, s.start) + quote(rename.to) + out.slice(s.end);

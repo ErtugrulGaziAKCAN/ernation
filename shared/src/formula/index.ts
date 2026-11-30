@@ -2,7 +2,7 @@
 // for the Workspace DO, the Worker and the browser; it walks its AST (no eval, CSP §7).
 import type { Computed } from '../database';
 import { check } from './check';
-import { evaluate, TooComplex } from './eval';
+import { evaluate, isStackOverflow, TooComplex } from './eval';
 import { registerFormulaFunctions } from './functions';
 import { parse } from './parser';
 import { defaultRegistry, type Compiled, type FormulaError, type Registry, type TypeEnv } from './types';
@@ -36,7 +36,7 @@ export function compileFormula(
         try {
           return evaluate(tree, slots, ctx);
         } catch (e) {
-          if (e instanceof TooComplex || e instanceof RangeError) return TOO_COMPLEX;
+          if (e instanceof TooComplex || isStackOverflow(e)) return TOO_COMPLEX;
           throw e;
         }
       },

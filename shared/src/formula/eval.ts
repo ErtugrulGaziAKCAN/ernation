@@ -11,6 +11,15 @@ import { FORMULA_MAX_LIST, FORMULA_MAX_TEXT, FORMULA_STEP_BUDGET, type EvalCtx }
 /** Thrown to end a run with too_complex; library functions may throw it too. */
 export class TooComplex {}
 
+/**
+ * A host stack overflow: V8 and JavaScriptCore throw RangeError "Maximum call stack size
+ * exceeded", Firefox InternalError "too much recursion". Other RangeErrors are bugs and surface.
+ */
+export function isStackOverflow(e: unknown): boolean {
+  if (!(e instanceof Error)) return false;
+  return (e instanceof RangeError && /call stack/i.test(e.message)) || (e.name === 'InternalError' && /too much recursion/i.test(e.message));
+}
+
 const EMPTY: Computed = { t: 'empty' };
 const typeError = (expected: string, got: Computed): Computed => ({ t: 'error', code: 'type', params: { expected, got: got.t } });
 
@@ -171,7 +180,7 @@ export function arith(op: '+' | '-' | '*' | '/' | '%' | '^', a: number, b: numbe
   return Number.isFinite(v) ? { t: 'number', v } : EMPTY;
 }
 
-/** Runs a checked tree. Throws TooComplex (or RangeError on a runaway stack); compileFormula's run catches both. */
+/** Runs a checked tree. Throws TooComplex (or a stack overflow); compileFormula's run turns both into too_complex. */
 export function evaluate(tree: TNode, slotCount: number, ctx: EvalCtx): Computed {
   const slots: Computed[] = new Array<Computed>(slotCount).fill(EMPTY);
   let steps = 0;

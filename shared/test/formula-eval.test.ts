@@ -11,7 +11,7 @@ import {
   type FnSpec,
   type Registry,
 } from '../src/formula';
-import { OTHER, OTHER_PROPS, OWN, OWN_PROPS, RELATED, ROW, SCHEMAS, evalCtx, type Values } from './fixtures/formula';
+import { OTHER, OTHER_PROPS, OWN, OWN_PROPS, RELATED, ROW, SCHEMAS, THIRD, THIRD_PROPS, evalCtx, type Values } from './fixtures/formula';
 
 const n = (v: number): Computed => ({ t: 'number', v });
 const list = (...v: Computed[]): Computed => ({ t: 'list', v });
@@ -42,12 +42,25 @@ const range: FnSpec = {
   run: ([to]) => ({ t: 'list', v: Array.from({ length: to?.t === 'number' ? to.v : 0 }, (_, i) => n(i)) }),
 };
 const simdi: FnSpec = { params: [], volatile: true, returns: () => 'number', run: (_args, ctx) => n(ctx.now) };
+// Failures thrown from inside a function: a bug (an invalid date) and two kinds of stack overflow.
+const bozuk: FnSpec = { params: [], returns: () => 'number', run: () => n(new Date(Number.NaN).toISOString().length) };
+const derin: FnSpec = { params: [], returns: () => 'number', run: function deep(): Computed { return deep(); } };
+const firefox: FnSpec = {
+  params: [],
+  returns: () => 'number',
+  run: () => {
+    throw Object.assign(new Error('too much recursion'), { name: 'InternalError' });
+  },
+};
 
 function testRegistry(): Registry {
   const r = createRegistry();
   r.register('concat', concat);
   r.register('range', range);
   r.register('simdi', simdi);
+  r.register('bozuk', bozuk);
+  r.register('derin', derin);
+  r.register('firefox', firefox);
   return r;
 }
 const registry = testRegistry();
@@ -123,17 +136,79 @@ describe('formula evaluation', () => {
     expect(run('prop("Adet") * 2 + 1', values)).toEqual({ t: 'error', code: 'cycle' });
   });
 
+  const hop = (relation: string, db: string) => ({ relation, db });
+
   it('deps list own properties, properties read through relations, and volatility', () => {
     expect(compiled('prop("İlgili").map(current.prop("Puan"))').deps).toEqual({
       props: [OWN_PROPS.ilgili.id],
-      via: [{ relation: OWN_PROPS.ilgili.id, db: OTHER, props: [OTHER_PROPS.puan.id] }],
+      via: [{ path: [hop(OWN_PROPS.ilgili.id, OTHER)], props: [OTHER_PROPS.puan.id] }],
       volatile: false,
     });
     expect(compiled('prop("A") * 2').deps).toEqual({ props: [OWN_PROPS.a.id], via: [], volatile: false });
     expect(compiled('prop("A") + prop("A") + simdi()').deps).toEqual({ props: [OWN_PROPS.a.id], via: [], volatile: true });
     expect(compiled('let(r, prop("İlgili"), r.map(current.prop("Puan") + current.prop("Eski")))').deps.via).toEqual([
-      { relation: OWN_PROPS.ilgili.id, db: OTHER, props: [OTHER_PROPS.puan.id, OTHER_PROPS.eski.id] },
+      { path: [hop(OWN_PROPS.ilgili.id, OTHER)], props: [OTHER_PROPS.puan.id, OTHER_PROPS.eski.id] },
     ]);
+  });
+
+  it('deps follow a two-hop relation path, each hop named with its own database', () => {
+    const src = 'prop("İlgili").map(current.prop("Sonraki").map(current.prop("Not")))';
+    expect(compiled(src).deps).toEqual({
+      props: [OWN_PROPS.ilgili.id],
+      via: [
+        { path: [hop(OWN_PROPS.ilgili.id, OTHER)], props: [OTHER_PROPS.sonraki.id] },
+        { path: [hop(OWN_PROPS.ilgili.id, OTHER), hop(OTHER_PROPS.sonraki.id, THIRD)], props: [THIRD_PROPS.not.id] },
+      ],
+      volatile: false,
+    });
+    const notes = ['d0000000-0000-4000-8000-000000000001', 'd0000000-0000-4000-8000-000000000002'] as const;
+    const values: Values = {
+      [ROW]: { db: OWN, props: { [OWN_PROPS.ilgili.id]: pages(...RELATED) } },
+      [RELATED[0]]: { db: OTHER, props: { [OTHER_PROPS.sonraki.id]: pages(notes[0]) } },
+      [RELATED[1]]: { db: OTHER, props: { [OTHER_PROPS.sonraki.id]: pages(notes[0], notes[1]) } },
+      [notes[0]]: { db: THIRD, props: { [THIRD_PROPS.not.id]: n(7) } },
+      [notes[1]]: { db: THIRD, props: { [THIRD_PROPS.not.id]: n(9) } },
+    };
+    expect(run(src, values)).toEqual(list(list(n(7)), list(n(7), n(9))));
+  });
+
+  it('a show_original rollup and a formula that hold pages are hops too', () => {
+    expect(compiled('prop("Bağlı notlar").map(current.prop("Not"))').deps).toEqual({
+      props: [OWN_PROPS.bagli.id],
+      via: [{ path: [hop(OWN_PROPS.bagli.id, THIRD)], props: [THIRD_PROPS.not.id] }],
+      volatile: false,
+    });
+    expect(compiled('prop("İlgililer").map(current.prop("Puan"))').deps).toEqual({
+      props: [OWN_PROPS.ilgililer.id],
+      via: [{ path: [hop(OWN_PROPS.ilgililer.id, OTHER)], props: [OTHER_PROPS.puan.id] }],
+      volatile: false,
+    });
+  });
+
+  it('if, ifs, and() and or() run only the branches they take', () => {
+    const broken: Values = { [ROW]: { db: OWN, props: { [OWN_PROPS.adet.id]: { t: 'error', code: 'cycle' }, [OWN_PROPS.a.id]: n(1) } } };
+    const cycle = { t: 'error', code: 'cycle' };
+    expect(run('if(true, 1, prop("Adet"))', broken)).toEqual(n(1));
+    expect(run('if(false, 1, prop("Adet"))', broken)).toEqual(cycle);
+    expect(run('prop("A") > 0 ? 2 : prop("Adet")', broken)).toEqual(n(2));
+    expect(run('ifs(false, prop("Adet"), prop("A") == 1, 2, prop("Adet"))', broken)).toEqual(n(2));
+    expect(run('ifs(false, 1, false, 2, 3)', broken)).toEqual(n(3));
+    expect(run('and(false, prop("Adet") > 1)', broken)).toEqual({ t: 'boolean', v: false });
+    expect(run('or(true, prop("Adet") > 1, prop("Adet") > 2)', broken)).toEqual({ t: 'boolean', v: true });
+    expect(run('true.and(prop("A") == 1)', broken)).toEqual({ t: 'boolean', v: true });
+    // An untaken branch spends no steps either.
+    expect(run('if(true, 1, range(300).map(range(300).map(current * index + 1)))')).toEqual(n(1));
+    expect(compiled('if(true, prop("İlgili"), [])').type).toEqual({ list: { page: OTHER } });
+    expect(compileFormula('if(1, 2, 3)', env, registry)).toEqual({ ok: false, error: { code: 'type', params: { name: 'if', expected: 'boolean', got: 'number' } } });
+    expect(compileFormula('if(true, 2)', env, registry)).toEqual({ ok: false, error: { code: 'type', params: { name: 'if', expected: '3', got: '2' } } });
+    expect(compileFormula('ifs(true, 1, false, 2)', env, registry)).toEqual({ ok: false, error: { code: 'type', params: { name: 'ifs', expected: '5', got: '4' } } });
+    expect(compileFormula('and(true)', env, registry)).toEqual({ ok: false, error: { code: 'type', params: { name: 'and', expected: '2+', got: '1' } } });
+  });
+
+  it('only a stack overflow becomes too_complex; other thrown errors surface', () => {
+    expect(() => run('bozuk()')).toThrow(RangeError);
+    expect(run('derin()')).toEqual({ t: 'error', code: 'too_complex' });
+    expect(run('firefox()')).toEqual({ t: 'error', code: 'too_complex' });
   });
 
   it('budget and depth limits end evaluation with too_complex', () => {
@@ -204,6 +279,15 @@ describe('renameInFormula', () => {
   it('keeps comments, spacing and unrelated text', () => {
     const s = '/* prop("Eski") */  prop( "Eski" )\n\t+ "Eski"';
     expect(renameInFormula(s, env, { db: OWN, from: 'Eski', to: 'Yeni' }, registry)).toBe('/* prop("Eski") */  prop( "Yeni" )\n\t+ "Eski"');
+  });
+
+  it('renames every placeable call of a formula that already has an error', () => {
+    const rename = (s: string) => renameInFormula(s, env, { db: OWN, from: 'Eski', to: 'Yeni' }, registry);
+    expect(rename('prop("Ad") * 2 + prop("Eski")')).toBe('prop("Ad") * 2 + prop("Yeni")');
+    expect(rename('prop("Silinmiş") + prop("Eski")')).toBe('prop("Silinmiş") + prop("Yeni")');
+    expect(rename('bilinmeyen(prop("Eski"), x) + prop("Eski").yok()')).toBe('bilinmeyen(prop("Yeni"), x) + prop("Yeni").yok()');
+    // A receiver whose database is unknown is skipped.
+    expect(rename('bilinmeyen().prop("Eski") + prop("Eski")')).toBe('bilinmeyen().prop("Eski") + prop("Yeni")');
   });
 
   it('leaves text that does not parse unchanged', () => {

@@ -1,10 +1,12 @@
-// Invented data only. Two databases for the formula tests: "Görevler" (the formula's own rows)
-// relates to "Değerlendirmeler", and both have a property named "Eski".
+// Invented data only. Three databases for the formula tests: "Görevler" (the formula's own rows)
+// relates to "Değerlendirmeler", which relates to "Notlar". The first two both have a property
+// named "Eski".
 import type { Computed, PropertyDef, Schema } from '../../src/database';
 import type { EvalCtx, EvalRow } from '../../src/formula';
 
 export const OWN = 'f0000000-0000-4000-8000-00000000000a';
 export const OTHER = 'f0000000-0000-4000-8000-00000000000b';
+export const THIRD = 'f0000000-0000-4000-8000-00000000000c';
 
 const NUMBER_CFG = { format: 'number', decimals: null, show_as: 'number', color: 'default', divide_by: 100 } as const;
 const DATE_CFG = { date_format: 'full', time_format: '24' } as const;
@@ -19,6 +21,10 @@ export const OWN_PROPS = {
   ilgili: { id: 'ilgili01', name: 'İlgili', type: 'relation', config: { target: OTHER, partner: null, limit: null } },
   toplam: { id: 'toplam01', name: 'Toplam puan', type: 'rollup', config: { relation: 'ilgili01', target: 'puan0001', function: 'sum' } },
   sonTarih: { id: 'sontar01', name: 'Son tarih', type: 'rollup', config: { relation: 'ilgili01', target: 'tarih001', function: 'earliest_date' } },
+  /** The "Notlar" pages of the related rows, in one list. */
+  bagli: { id: 'bagli001', name: 'Bağlı notlar', type: 'rollup', config: { relation: 'ilgili01', target: 'sonraki1', function: 'show_original' } },
+  /** A formula whose value is the related pages. */
+  ilgililer: { id: 'ilgfor01', name: 'İlgililer', type: 'formula', config: { expression: 'prop("İlgili")' } },
 } as const satisfies Record<string, PropertyDef>;
 
 export const OTHER_PROPS = {
@@ -26,11 +32,18 @@ export const OTHER_PROPS = {
   puan: { id: 'puan0001', name: 'Puan', type: 'number', config: NUMBER_CFG },
   eski: { id: 'eski0002', name: 'Eski', type: 'rich_text', config: {} },
   tarih: { id: 'tarih001', name: 'Tarih', type: 'date', config: DATE_CFG },
+  sonraki: { id: 'sonraki1', name: 'Sonraki', type: 'relation', config: { target: THIRD, partner: null, limit: null } },
+} as const satisfies Record<string, PropertyDef>;
+
+export const THIRD_PROPS = {
+  title: { id: 'title', name: 'Not adı', type: 'title', config: {} },
+  not: { id: 'not00001', name: 'Not', type: 'number', config: NUMBER_CFG },
 } as const satisfies Record<string, PropertyDef>;
 
 export const SCHEMAS: ReadonlyMap<string, Schema> = new Map([
   [OWN, { properties: Object.values(OWN_PROPS) as PropertyDef[], sub_items: null }],
   [OTHER, { properties: Object.values(OTHER_PROPS) as PropertyDef[], sub_items: null }],
+  [THIRD, { properties: Object.values(THIRD_PROPS) as PropertyDef[], sub_items: null }],
 ]);
 
 export const ROW = 'c0000000-0000-4000-8000-000000000001';

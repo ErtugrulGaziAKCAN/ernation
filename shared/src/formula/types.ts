@@ -8,6 +8,8 @@ export type { FType };
 export const FORMULA_MAX_CHARS = 10_000;
 /** Nesting of parentheses, lists, call arguments, unary operators and operator right sides. */
 export const FORMULA_MAX_DEPTH = 64;
+/** Nodes on the longest root-to-leaf path of the AST (long `+` chains and method chains included). */
+export const FORMULA_MAX_HEIGHT = 1_000;
 /** AST nodes evaluated per run, lambda bodies included. */
 export const FORMULA_STEP_BUDGET = 100_000;
 export const FORMULA_MAX_TEXT = 100_000;
@@ -57,11 +59,22 @@ export type FnSpec = {
 
 export type Registry = { register(name: string, spec: FnSpec): void; get(name: string): FnSpec | undefined };
 
+/**
+ * One step from rows of a database to the pages a property of theirs holds. `relation` is a
+ * page-typed property (relation, a show_original/show_unique rollup over pages, a formula
+ * returning pages) of the previous hop's database (hop 0: the formula's own database); `db` is
+ * the database of the pages its value holds.
+ */
+export type Hop = { relation: string; db: string };
+
 export type Deps = {
   /** Property ids of the formula's own row it reads. */
   props: string[];
-  /** Property ids of rows of `db` it reads through the relation property `relation`. */
-  via: { relation: string; db: string; props: string[] }[];
+  /**
+   * Property ids of pages of `path[path.length - 1].db` it reads, reached from its own row along
+   * `path`. Reads of a hop's own property are the shorter path's entry.
+   */
+  via: { path: Hop[]; props: string[] }[];
   /** Calls a volatile function: recompute at read time. */
   volatile: boolean;
 };

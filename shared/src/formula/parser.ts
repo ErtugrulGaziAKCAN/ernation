@@ -1,8 +1,10 @@
 // Tokens → AST with source spans (Pratt parser). Precedence, loosest first: `? :` (right),
 // `or ||`, `and &&`, `== !=`, `< <= > >=`, `+ -`, `* / %`, unary `- + ! not`, `^` (right, so
 // `-2 ^ 2` is -4), then `.method()` calls. `and(…)` and `or(…)` in operand position are calls.
+// Comparisons and equalities do not chain (`1 < 2 == true` is a syntax error, as in Notion);
+// parentheses allow it.
 import { lex, SyntaxFail, type Token } from './lexer';
-import { FORMULA_MAX_CHARS, FORMULA_MAX_DEPTH, type FormulaError } from './types';
+import { FORMULA_MAX_CHARS, FORMULA_MAX_DEPTH, FORMULA_MAX_HEIGHT, type FormulaError } from './types';
 
 export type BinaryOp = '+' | '-' | '*' | '/' | '%' | '^' | '==' | '!=' | '<' | '<=' | '>' | '>=' | '&&' | '||';
 
@@ -44,6 +46,7 @@ const INFIX: Record<string, [lbp: number, op: BinaryOp | '?']> = {
 };
 const UNARY_BP = 8;
 const POSTFIX_BP = 10;
+const COMPARISONS: ReadonlySet<string> = new Set(['==', '!=', '<', '<=', '>', '>=']);
 
 function infixOf(t: Token): [number, BinaryOp | '?'] | null {
   if (t.k === 'op' || (t.k === 'ident' && (t.v === 'and' || t.v === 'or'))) return INFIX[t.v] ?? null;
@@ -53,6 +56,8 @@ function infixOf(t: Token): [number, BinaryOp | '?'] | null {
 class Parser {
   private i = 0;
   private depth = 0;
+  /** Comparison nodes not wrapped in parentheses → the offset of their operator. */
+  private readonly bareComparisons = new WeakMap<Node, number>();
   constructor(private readonly toks: Token[]) {}
 
   private peek(): Token {
@@ -107,7 +112,13 @@ class Parser {
       } else {
         // `^` is right-associative: its right side may hold another `^`.
         const right = this.nested(() => this.expr(op === '^' ? lbp - 1 : lbp));
+        if (COMPARISONS.has(op)) {
+          if (this.bareComparisons.has(left)) throw new SyntaxFail(t.start);
+          const inner = this.bareComparisons.get(right);
+          if (inner !== undefined) throw new SyntaxFail(inner);
+        }
         left = { k: 'binary', op, left, right, start: left.start, end: right.end };
+        if (COMPARISONS.has(op)) this.bareComparisons.set(left, t.start);
       }
     }
     return left;
@@ -166,6 +177,7 @@ class Parser {
         if (t.v === '(') {
           const inner = this.nested(() => this.expr(0));
           this.expectOp(')');
+          this.bareComparisons.delete(inner);
           return inner;
         }
         if (t.v === '[') {
@@ -180,15 +192,48 @@ class Parser {
   }
 }
 
+function children(n: Node): Node[] {
+  switch (n.k) {
+    case 'list':
+      return n.items;
+    case 'call':
+      return n.args;
+    case 'unary':
+      return [n.arg];
+    case 'binary':
+      return [n.left, n.right];
+    case 'cond':
+      return [n.test, n.then, n.else];
+    default:
+      return [];
+  }
+}
+
+/**
+ * Whether the AST is at most FORMULA_MAX_HEIGHT nodes tall. Walked with an explicit stack: the
+ * checker and evaluator recurse once per level, so this cap (not the host's stack size) bounds them.
+ */
+function withinHeight(root: Node): boolean {
+  const stack: [Node, number][] = [[root, 1]];
+  while (stack.length) {
+    const [n, h] = stack.pop()!;
+    if (h > FORMULA_MAX_HEIGHT) return false;
+    for (const c of children(n)) stack.push([c, h + 1]);
+  }
+  return true;
+}
+
 export type Parsed = { ok: true; node: Node } | { ok: false; error: FormulaError };
 
+/** Parsing recursion is bounded by FORMULA_MAX_DEPTH (chains are loops), so no stack overflow can reach here. */
 export function parse(src: string): Parsed {
   if (src.length > FORMULA_MAX_CHARS) return { ok: false, error: { code: 'too_complex' } };
   try {
-    return { ok: true, node: new Parser(lex(src)).parseAll() };
+    const node = new Parser(lex(src)).parseAll();
+    return withinHeight(node) ? { ok: true, node } : { ok: false, error: { code: 'too_complex' } };
   } catch (e) {
     if (e instanceof SyntaxFail) return { ok: false, error: { code: 'syntax', params: { at: e.at } } };
-    if (e instanceof TooDeep || e instanceof RangeError) return { ok: false, error: { code: 'too_complex' } };
+    if (e instanceof TooDeep) return { ok: false, error: { code: 'too_complex' } };
     throw e;
   }
 }

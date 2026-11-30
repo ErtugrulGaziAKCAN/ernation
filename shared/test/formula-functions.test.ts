@@ -94,9 +94,13 @@ describe('formula functions', () => {
     ]);
   });
 
-  // if, ifs, and() and or() become lazy nodes of Task 2's checker (its fix round); not registry functions.
+  // if, ifs, and() and or() are lazy checker nodes (Task 2), not registry functions.
   it('logic and operator forms', () => {
     table([
+      ['if(true, 1, 2)', n(1)],
+      ['ifs(false, 1, true, 2, 3)', n(2)],
+      ['and(true, false)', b(false)],
+      ['or(false, true)', b(true)],
       ['true.not()', b(false)],
       ['empty("")', b(true)],
       ['empty(0)', b(true)],
@@ -236,7 +240,7 @@ describe('formula functions', () => {
   it('a related page found through a list function reports its dependency', () => {
     const c = compile('prop("İlgili").filter(current.prop("Puan") > 1).first().prop("Ad")');
     if (!c.ok) throw new Error(JSON.stringify(c.error));
-    expect(c.formula.deps.via).toEqual([{ relation: PROPS.ilgili.id, db: DB, props: [PROPS.puan.id, 'title'] }]);
+    expect(c.formula.deps.via).toEqual([{ path: [{ relation: PROPS.ilgili.id, db: DB }], props: [PROPS.puan.id, 'title'] }]);
   });
 
   it('style', () => {

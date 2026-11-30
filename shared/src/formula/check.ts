@@ -1,9 +1,11 @@
 // AST → typed tree, bottom-up over the signatures of the registry it is given. Resolves
 // `prop("…")` (by name, on the formula's own row or on a page of a related database), names
-// bound by `let`/`lets` and lambdas, and collects the formula's dependencies.
+// bound by `let`/`lets` and lambdas, builds `if`/`ifs`/`and()`/`or()` as lazy nodes like `?:`
+// and `&&`, and collects the formula's dependencies.
 import { rollupResultType, type Computed, type FType, type PropertyDef, type Schema } from '../database';
+import { isStackOverflow } from './eval';
 import { parse, type BinaryOp, type Node } from './parser';
-import { defaultRegistry, type Deps, type FnSpec, type FormulaError, type Registry, type TypeEnv } from './types';
+import { defaultRegistry, type Deps, type FnSpec, type FormulaError, type Hop, type Registry, type TypeEnv } from './types';
 
 /** The tree eval.ts walks. Variables live in numbered slots (`let` names, `current`, `index`). */
 export type TNode =
@@ -19,7 +21,9 @@ export type TNode =
   | { k: 'add'; mode: 'num' | 'text' | 'dyn'; left: TNode; right: TNode }
   | { k: 'arith'; op: '-' | '*' | '/' | '%' | '^'; left: TNode; right: TNode }
   | { k: 'cmp'; op: '==' | '!=' | '<' | '<=' | '>' | '>='; left: TNode; right: TNode }
+  /** `&&`, `||`, `and(…)`, `or(…)`: the right side runs only when the left does not decide. */
   | { k: 'logic'; op: '&&' | '||'; left: TNode; right: TNode }
+  /** `?:`, `if(…)`, `ifs(…)`: only the taken branch runs. */
   | { k: 'cond'; test: TNode; then: TNode; else: TNode };
 
 export type Checked = { type: FType; deps: Deps; tree: TNode; slots: number };
@@ -27,17 +31,31 @@ export type CheckResult = ({ ok: true } & Checked) | { ok: false; error: Formula
 
 /** Called for every `prop("…")` the checker resolves: its name literal and the database of its row. */
 export type PropSeen = (nameNode: Node, db: string) => void;
+export type CheckOptions = {
+  seen?: PropSeen;
+  /**
+   * Keep going after errors (rename only): a mismatched operator keeps its result type, an
+   * unknown name or property is any with its arguments still checked, and `.prop()` on a
+   * receiver whose database is unknown is skipped. The result is never run.
+   */
+  lenient?: boolean;
+};
 
 class CheckFail {
   constructor(readonly error: FormulaError) {}
 }
 
-/** Relation property id → its target database: where the pages of a value came from. */
-type Origin = ReadonlyMap<string, string>;
+/**
+ * Where the pages of a value came from: each path starts at a page-typed property of the
+ * formula's own database, and each later hop is a page-typed property of the previous hop's
+ * database. Keyed by `pathKey`.
+ */
+type Origin = ReadonlyMap<string, Hop[]>;
 type Typed = { t: FType; origin: Origin; node: TNode };
 type Scope = { name: string; slot: number; t: FType; origin: Origin; up: Scope | null } | null;
 
 const NO_ORIGIN: Origin = new Map();
+const pathKey = (path: Hop[]) => path.map((h) => `${h.relation}\u0000${h.db}`).join('\u0001');
 
 export function typeName(t: FType): string {
   return typeof t === 'string' ? t : 'page' in t ? 'page' : 'list';
@@ -47,7 +65,8 @@ const isFormulaError = (r: FType | FormulaError): r is FormulaError => typeof r 
 const loose = (t: FType) => t === 'any' || t === 'empty';
 const numeric = (t: FType) => t === 'number' || loose(t);
 const boolish = (t: FType) => t === 'boolean' || loose(t);
-const containsPage = (t: FType): boolean => typeof t === 'object' && ('page' in t || containsPage(t.list));
+/** The database of the pages a value of type `t` holds, if it holds pages. */
+const pageDb = (t: FType): string | null => (typeof t !== 'object' ? null : 'page' in t ? t.page : pageDb(t.list));
 
 /** `actual` can be passed where `expected` is asked for. */
 export function assignable(actual: FType, expected: FType): boolean {
@@ -79,21 +98,39 @@ function mergeOrigins(parts: Origin[]): Origin {
   return new Map(nonEmpty.flatMap((o) => [...o]));
 }
 
+const EMPTY_NODE: TNode = { k: 'const', v: { t: 'empty' } };
+const anyTyped = (): Typed => ({ t: 'any', origin: NO_ORIGIN, node: EMPTY_NODE });
+
 class Checker {
   private slots = 0;
   private readonly props: string[] = [];
-  private readonly via = new Map<string, { relation: string; db: string; props: string[] }>();
+  private readonly via = new Map<string, { path: Hop[]; props: string[] }>();
   private volatile = false;
 
   constructor(
     private readonly env: TypeEnv,
     private readonly registry: Registry,
-    private readonly seen?: PropSeen,
+    private readonly opts: CheckOptions,
   ) {}
 
   run(node: Node): Checked {
     const r = this.check(node, null);
     return { type: r.t, deps: { props: this.props, via: [...this.via.values()], volatile: this.volatile }, tree: r.node, slots: this.slots };
+  }
+
+  /** Reports an error: ends the check, or (lenient) lets the caller go on with a fallback. */
+  private fail(error: FormulaError): void {
+    if (!this.opts.lenient) throw new CheckFail(error);
+  }
+
+  private mismatch(expected: string, got: FType, name?: string): void {
+    this.fail({ code: 'type', params: { ...(name === undefined ? {} : { name }), expected, got: typeName(got) } });
+  }
+
+  /** Lenient only: checks arguments of a call that failed, so the properties inside are still seen. */
+  private checkAll(args: Node[], scope: Scope): Typed {
+    for (const a of args) this.check(a, scope);
+    return anyTyped();
   }
 
   private check(n: Node, scope: Scope): Typed {
@@ -112,7 +149,8 @@ class Checker {
       }
       case 'ident': {
         for (let s = scope; s; s = s.up) if (s.name === n.name) return { t: s.t, origin: s.origin, node: { k: 'slot', slot: s.slot } };
-        throw new CheckFail({ code: 'syntax', params: { name: n.name, at: n.start } });
+        this.fail({ code: 'syntax', params: { name: n.name, at: n.start } });
+        return anyTyped();
       }
       case 'unary': {
         const a = this.check(n.arg, scope);
@@ -133,14 +171,22 @@ class Checker {
         return { t: unify(yes.t, no.t), origin: mergeOrigins([yes.origin, no.origin]), node: { k: 'cond', test: test.node, then: yes.node, else: no.node } };
       }
       case 'call':
-        if (n.name === 'prop') return this.prop(n, scope);
-        if (n.name === 'let' || n.name === 'lets') return this.let(n, scope);
-        return this.call(n, scope);
+        switch (n.name) {
+          case 'prop':
+            return this.prop(n, scope);
+          case 'let':
+          case 'lets':
+            return this.let(n, scope);
+          case 'if':
+          case 'ifs':
+            return this.ifs(n, scope);
+          case 'and':
+          case 'or':
+            return this.andOr(n, scope);
+          default:
+            return this.call(n, scope);
+        }
     }
-  }
-
-  private mismatch(expected: string, got: FType, name?: string): never {
-    throw new CheckFail({ code: 'type', params: { ...(name === undefined ? {} : { name }), expected, got: typeName(got) } });
   }
 
   private binary(op: BinaryOp, l: Typed, r: Typed): Typed {
@@ -153,7 +199,8 @@ class Checker {
           return out(dyn ? 'any' : 'number', { k: 'add', mode: dyn ? 'dyn' : 'num', left: l.node, right: r.node });
         }
         if (l.t === 'any' || r.t === 'any') return out('any', { k: 'add', mode: 'dyn', left: l.node, right: r.node });
-        return this.mismatch('number', numeric(l.t) ? r.t : l.t);
+        this.mismatch('number', numeric(l.t) ? r.t : l.t);
+        return out('number', { k: 'add', mode: 'dyn', left: l.node, right: r.node });
       }
       case '-':
       case '*':
@@ -161,12 +208,12 @@ class Checker {
       case '%':
       case '^':
         if (!numeric(l.t)) this.mismatch('number', l.t);
-        if (!numeric(r.t)) this.mismatch('number', r.t);
+        else if (!numeric(r.t)) this.mismatch('number', r.t);
         return out('number', { k: 'arith', op, left: l.node, right: r.node });
       case '&&':
       case '||':
         if (!boolish(l.t)) this.mismatch('boolean', l.t);
-        if (!boolish(r.t)) this.mismatch('boolean', r.t);
+        else if (!boolish(r.t)) this.mismatch('boolean', r.t);
         return out('boolean', { k: 'logic', op, left: l.node, right: r.node });
       case '==':
       case '!=':
@@ -176,55 +223,83 @@ class Checker {
         // < <= > >=: numbers, text, dates or booleans of one type.
         const ordered = (t: FType) => loose(t) || t === 'number' || t === 'text' || t === 'date' || t === 'boolean';
         if (!ordered(l.t)) this.mismatch('number', l.t);
-        if (!ordered(r.t)) this.mismatch('number', r.t);
-        if (!sameKind(l.t, r.t)) this.mismatch(typeName(l.t), r.t);
+        else if (!ordered(r.t)) this.mismatch('number', r.t);
+        else if (!sameKind(l.t, r.t)) this.mismatch(typeName(l.t), r.t);
         return out('boolean', { k: 'cmp', op, left: l.node, right: r.node });
       }
     }
   }
 
-  /** `prop("Name")` on the own row, or `page.prop("Name")` on a page of a related database. */
+  /**
+   * `prop("Name")` on the own row, or `page.prop("Name")` on a page of a related database. A
+   * property whose type holds pages (relation, a show_original rollup, a formula returning pages)
+   * starts or extends the origin paths of its value.
+   */
   private prop(n: Node & { k: 'call' }, scope: Scope): Typed {
-    if (n.args.length !== (n.method ? 2 : 1)) throw new CheckFail({ code: 'syntax', params: { at: n.start } });
+    if (n.args.length !== (n.method ? 2 : 1)) {
+      this.fail({ code: 'syntax', params: { at: n.start } });
+      return this.checkAll(n.args, scope);
+    }
     const nameNode = n.args[n.method ? 1 : 0]!;
-    if (nameNode.k !== 'str') throw new CheckFail({ code: 'syntax', params: { at: nameNode.start } });
+    if (nameNode.k !== 'str') {
+      this.fail({ code: 'syntax', params: { at: nameNode.start } });
+      return this.checkAll(n.args, scope);
+    }
     let recv: Typed | null = null;
     let db = this.env.db;
     if (n.method) {
       recv = this.check(n.args[0]!, scope);
-      if (typeof recv.t !== 'object' || !('page' in recv.t)) this.mismatch('page', recv.t, 'prop');
+      if (typeof recv.t !== 'object' || !('page' in recv.t)) {
+        this.mismatch('page', recv.t, 'prop');
+        return anyTyped();
+      }
       db = recv.t.page;
     }
     const prop = this.env.schemas.get(db)?.properties.find((p) => p.name === nameNode.v);
-    if (!prop) throw new CheckFail({ code: 'unknown_property', params: { name: nameNode.v } });
-    this.seen?.(nameNode, db);
+    if (!prop) {
+      this.fail({ code: 'unknown_property', params: { name: nameNode.v } });
+      return anyTyped();
+    }
+    this.opts.seen?.(nameNode, db);
+    const t = this.env.propType(db, prop);
+    const target = pageDb(t);
+    let origin: Origin = NO_ORIGIN;
     if (!recv) {
       if (!this.props.includes(prop.id)) this.props.push(prop.id);
+      if (target !== null) origin = new Map([[pathKey([{ relation: prop.id, db: target }]), [{ relation: prop.id, db: target }]]]);
     } else {
-      for (const [relation, target] of recv.origin) {
-        if (target !== db) continue;
-        const key = `${relation}\u0000${db}`;
+      const extended = new Map<string, Hop[]>();
+      for (const [key, path] of recv.origin) {
+        if (path[path.length - 1]!.db !== db) continue;
         let entry = this.via.get(key);
-        if (!entry) this.via.set(key, (entry = { relation, db, props: [] }));
+        if (!entry) this.via.set(key, (entry = { path, props: [] }));
         if (!entry.props.includes(prop.id)) entry.props.push(prop.id);
+        if (target !== null) {
+          const longer = [...path, { relation: prop.id, db: target }];
+          extended.set(pathKey(longer), longer);
+        }
       }
+      if (extended.size) origin = extended;
     }
-    const origin: Origin = prop.type === 'relation' ? new Map([[prop.id, prop.config.target]]) : NO_ORIGIN;
-    return { t: this.env.propType(db, prop), origin, node: { k: 'prop', recv: recv?.node ?? null, id: prop.id } };
+    return { t, origin, node: { k: 'prop', recv: recv?.node ?? null, id: prop.id } };
   }
 
   /** `let(name, value, body)` and `lets(n1, v1, …, body)`; each value sees the names before it. */
   private let(n: Node & { k: 'call' }, scope: Scope): Typed {
     const { args } = n;
     if (n.method || args.length < 3 || args.length % 2 === 0 || (n.name === 'let' && args.length !== 3)) {
-      throw new CheckFail({ code: 'syntax', params: { at: n.start } });
+      this.fail({ code: 'syntax', params: { at: n.start } });
+      return this.checkAll(args.filter((a) => a.k !== 'ident'), scope);
     }
     const slots: number[] = [];
     const values: TNode[] = [];
     let inner = scope;
     for (let i = 0; i + 1 < args.length; i += 2) {
       const name = args[i]!;
-      if (name.k !== 'ident') throw new CheckFail({ code: 'syntax', params: { at: name.start } });
+      if (name.k !== 'ident') {
+        this.fail({ code: 'syntax', params: { at: name.start } });
+        return this.checkAll(args, inner);
+      }
       const v = this.check(args[i + 1]!, inner);
       const slot = this.slots++;
       inner = { name: name.name, slot, t: v.t, origin: v.origin, up: inner };
@@ -235,17 +310,59 @@ class Checker {
     return { t: body.t, origin: body.origin, node: { k: 'let', slots, values, body: body.node } };
   }
 
+  /** `if(c, a, b)` and `ifs(c1, v1, …, else)`: nested `cond` nodes, typed as `?:` is. */
+  private ifs(n: Node & { k: 'call' }, scope: Scope): Typed {
+    const { args, name } = n;
+    const count = args.length;
+    if (name === 'if' ? count !== 3 : count < 3 || count % 2 === 0) {
+      const expected = name === 'if' ? '3' : count < 3 ? '3+' : String(count + 1);
+      this.fail({ code: 'type', params: { name, expected, got: String(count) } });
+      return this.checkAll(args, scope);
+    }
+    const typed = args.map((a) => this.check(a, scope));
+    for (let i = 0; i + 1 < count; i += 2) if (!boolish(typed[i]!.t)) this.mismatch('boolean', typed[i]!.t, name);
+    const last = typed[count - 1]!;
+    let t = last.t;
+    let node = last.node;
+    const origins = [last.origin];
+    for (let i = count - 3; i >= 0; i -= 2) {
+      const value = typed[i + 1]!;
+      node = { k: 'cond', test: typed[i]!.node, then: value.node, else: node };
+      t = unify(value.t, t);
+      origins.push(value.origin);
+    }
+    return { t, origin: mergeOrigins(origins), node };
+  }
+
+  /** `and(a, b, …)` and `or(a, b, …)`: left-folded `logic` nodes, so they short-circuit. */
+  private andOr(n: Node & { k: 'call' }, scope: Scope): Typed {
+    const { args, name } = n;
+    if (args.length < 2) {
+      this.fail({ code: 'type', params: { name, expected: '2+', got: String(args.length) } });
+      return this.checkAll(args, scope);
+    }
+    const typed = args.map((a) => this.check(a, scope));
+    for (const a of typed) if (!boolish(a.t)) this.mismatch('boolean', a.t, name);
+    const op = name === 'and' ? '&&' : '||';
+    const node = typed.slice(1).reduce<TNode>((left, a) => ({ k: 'logic', op, left, right: a.node }), typed[0]!.node);
+    return { t: 'boolean', origin: NO_ORIGIN, node };
+  }
+
   private call(n: Node & { k: 'call' }, scope: Scope): Typed {
     const fn = this.registry.get(n.name);
-    if (!fn) throw new CheckFail({ code: 'unknown_function', params: { name: n.name } });
+    if (!fn) {
+      this.fail({ code: 'unknown_function', params: { name: n.name } });
+      return this.checkAll(n.args, scope);
+    }
     const { params } = fn;
     if (params !== 'variadic' && n.args.length !== params.length) {
-      throw new CheckFail({ code: 'type', params: { name: n.name, expected: String(params.length), got: String(n.args.length) } });
+      this.fail({ code: 'type', params: { name: n.name, expected: String(params.length), got: String(n.args.length) } });
     }
     const at = fn.lambda !== undefined && fn.lambda < n.args.length ? fn.lambda : -1;
     const typed: (Typed | null)[] = n.args.map((a, i) => (i === at ? null : this.check(a, scope)));
     const param = (i: number, t: FType) => {
-      if (params !== 'variadic' && !assignable(t, params[i]!)) this.mismatch(typeName(params[i]!), t, n.name);
+      const p = params === 'variadic' ? undefined : params[i];
+      if (p !== undefined && !assignable(t, p)) this.mismatch(typeName(p), t, n.name);
     };
     typed.forEach((a, i) => a && param(i, a.t));
     let lambda: { arg: number; current: number; index: number } | null = null;
@@ -260,24 +377,27 @@ class Checker {
       lambda = { arg: at, current, index };
     }
     const args = typed as Typed[];
-    const returned = fn.returns(args.map((a) => a.t));
-    if (isFormulaError(returned)) throw new CheckFail(returned);
+    let returned = fn.returns(args.map((a) => a.t));
+    if (isFormulaError(returned)) {
+      this.fail(returned);
+      returned = 'any';
+    }
     if (fn.volatile) this.volatile = true;
     return {
       t: returned,
-      origin: containsPage(returned) ? mergeOrigins(args.map((a) => a.origin)) : NO_ORIGIN,
+      origin: pageDb(returned) !== null ? mergeOrigins(args.map((a) => a.origin)) : NO_ORIGIN,
       node: { k: 'call', name: n.name, fn, args: args.map((a) => a.node), lambda },
     };
   }
 }
 
-/** Type-checks a parsed formula; `seen` hears every resolved `prop("…")`, even when a later part fails. */
-export function check(node: Node, env: TypeEnv, registry: Registry, seen?: PropSeen): CheckResult {
+/** Type-checks a parsed formula. A stack overflow (a formula chain too deep for the host) is too_complex. */
+export function check(node: Node, env: TypeEnv, registry: Registry, opts: CheckOptions = {}): CheckResult {
   try {
-    return { ok: true, ...new Checker(env, registry, seen).run(node) };
+    return { ok: true, ...new Checker(env, registry, opts).run(node) };
   } catch (e) {
     if (e instanceof CheckFail) return { ok: false, error: e.error };
-    if (e instanceof RangeError) return { ok: false, error: { code: 'too_complex' } };
+    if (isStackOverflow(e)) return { ok: false, error: { code: 'too_complex' } };
     throw e;
   }
 }

@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { compileFormula, createRegistry, createTypeEnv, FORMULA_MAX_CHARS, type FormulaError } from '../src/formula';
+import { compileFormula, createRegistry, createTypeEnv, FORMULA_MAX_CHARS, FORMULA_MAX_HEIGHT, type FormulaError } from '../src/formula';
 import { OWN, SCHEMAS, evalCtx } from './fixtures/formula';
 
 const registry = createRegistry();
@@ -35,7 +35,7 @@ describe('formula syntax and operators', () => {
     ['1 < 2 and 2 >= 2', true],
     ['!false && not false', true],
     ['true || false and false', true],
-    ['1 == 1 != false', true],
+    ['(1 == 1) != false', true],
     ['"a" < "b"', true],
   ])('%s = %s', (src, v) => {
     expect(value(src)).toEqual({ t: 'boolean', v });
@@ -65,6 +65,14 @@ describe('formula compile errors', () => {
     expect(error('')).toEqual({ code: 'syntax', params: { at: 0 } });
   });
 
+  it('comparisons and equalities do not chain (parentheses allow it)', () => {
+    expect(error('1 == 1 != false')).toEqual({ code: 'syntax', params: { at: 7 } });
+    expect(error('1 < 2 == true')).toEqual({ code: 'syntax', params: { at: 6 } });
+    expect(error('1 == 2 < 3')).toEqual({ code: 'syntax', params: { at: 7 } });
+    expect(error('1 < 2 < 3')).toEqual({ code: 'syntax', params: { at: 6 } });
+    expect(value('(1 < 2) == (2 > 1)')).toEqual({ t: 'boolean', v: true });
+  });
+
   it('unknown names', () => {
     expect(error('foo(1)')).toEqual({ code: 'unknown_function', params: { name: 'foo' } });
     expect(error('1.foo()')).toEqual({ code: 'unknown_function', params: { name: 'foo' } });
@@ -84,5 +92,14 @@ describe('formula compile errors', () => {
     expect(value(`${'('.repeat(64)}1${')'.repeat(64)}`)).toEqual({ t: 'number', v: 1 });
     expect(error(`${'('.repeat(65)}1${')'.repeat(65)}`)).toEqual({ code: 'too_complex' });
     expect(error('1'.padEnd(FORMULA_MAX_CHARS + 1, ' '))).toEqual({ code: 'too_complex' });
+  });
+
+  it('a tree taller than FORMULA_MAX_HEIGHT is too_complex, whatever the host stack', () => {
+    // n terms of a + chain are n nodes tall; n method calls on a literal are n + 1.
+    const sum = (terms: number) => Array<string>(terms).fill('1').join('+');
+    expect(value(sum(FORMULA_MAX_HEIGHT))).toEqual({ t: 'number', v: FORMULA_MAX_HEIGHT });
+    expect(error(sum(FORMULA_MAX_HEIGHT + 1))).toEqual({ code: 'too_complex' });
+    expect(value(`[1]${'.map(1)'.repeat(FORMULA_MAX_HEIGHT - 2)}`)).toEqual({ t: 'list', v: [{ t: 'number', v: 1 }] });
+    expect(error(`[1]${'.map(1)'.repeat(FORMULA_MAX_HEIGHT)}`)).toEqual({ code: 'too_complex' });
   });
 });
