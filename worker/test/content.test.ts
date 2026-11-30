@@ -155,10 +155,13 @@ describe('PUT and GET /api/pages/:id/content', () => {
     expect((await put(ali, page, { mode: 'append', markdown: 'İki.', if_unchanged_since: first.edited_at })).status).toBe(200);
     const res = await put(ali, page, { mode: 'replace', markdown: 'Üzerine.', if_unchanged_since: first.edited_at });
     expect(res.status).toBe(409);
-    const body = (await res.json()) as { code: string; params: { edited_at: number }; current: string };
+    const body = (await res.json()) as { code: string; params: { edited_at: number }; current_markdown: string; edited_at: string };
     expect(body.code).toBe('page_conflict');
+    // As MCP's (spec §8): `current_markdown` and the ISO time; `params.edited_at` (ms) is what REST's if_unchanged_since takes.
     expect(body.params.edited_at).toBeGreaterThan(first.edited_at);
-    expect(body.current).toBe('Bir.\nİki.');
+    expect(body.edited_at).toBe(new Date(body.params.edited_at).toISOString());
+    expect(body.current_markdown).toBe('Bir.\nİki.');
+    expect(body).not.toHaveProperty('current');
     expect(await markdownOf(ali, page)).toBe('Bir.\nİki.');
   });
 

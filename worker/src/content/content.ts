@@ -18,14 +18,22 @@ export const MAX_CONTENT_BODY = 1_048_576;
 
 export type ContentInput = { mode: 'replace' | 'append'; markdown?: string; blocks?: Block[]; ifUnchangedSince?: number };
 
-/** A refused replace or append: the content changed after `ifUnchangedSince` (409 `page_conflict`). */
+/**
+ * A refused replace or append: the content changed after `ifUnchangedSince` (409 `page_conflict`).
+ * The body carries what MCP's refusal carries (spec §8): `current_markdown` and `edited_at` (ISO
+ * 8601); `params.edited_at` is the same time in ms, the value REST's `if_unchanged_since` takes.
+ */
 export class ContentConflict extends HTTPException {
   constructor(
     readonly editedAt: number,
     readonly markdown: string,
   ) {
     super(409, {
-      res: new Response(JSON.stringify({ ...errorBody('page_conflict', { edited_at: editedAt }), current: markdown }), {
+      res: new Response(JSON.stringify({
+        ...errorBody('page_conflict', { edited_at: editedAt }),
+        current_markdown: markdown,
+        edited_at: new Date(editedAt).toISOString(),
+      }), {
         status: 409,
         headers: { 'content-type': 'application/json; charset=UTF-8' },
       }),
