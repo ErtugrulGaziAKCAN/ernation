@@ -142,3 +142,58 @@ it('a page purged from the trash is queued and its room emptied by the next cron
     expect(t).toEqual([]);
   });
 });
+
+it('counts every subrequest of a run against the free plan’s 50: the room purges take what the other jobs and the Files shards leave', async () => {
+  const { CRON_SUBREQUESTS, cronD1Calls } = await import('../src/index');
+  const now = Date.now();
+  // A large purge day: 60 rooms queued, all 8 Files shards in use.
+  await env.DB.batch([
+    ...Array.from({ length: 60 }, (_, i) => env.DB.prepare('INSERT INTO room_purge_queue (page_id, queued_at) VALUES (?, ?)').bind(crypto.randomUUID(), now - 1000 + i)),
+    ...Array.from({ length: 8 }, (_, i) => env.DB.prepare('INSERT OR IGNORE INTO file_shards (shard, bytes) VALUES (?, 0)').bind(i)),
+  ]);
+  const { counted, n } = countingEnv(env as never);
+  await worker.scheduled(createScheduledController({ scheduledTime: now, cron: '17 3 * * *' }), counted as never);
+  expect(CRON_SUBREQUESTS).toBe(50);
+  expect(n.d1).toBeLessThanOrEqual(cronD1Calls());
+  expect(n.d1 + n.rooms + n.files).toBeLessThanOrEqual(50);
+  expect(n.files).toBe(8);
+  expect(n.rooms).toBe(50 - cronD1Calls() - 8);
+  const left = await env.DB.prepare('SELECT COUNT(*) AS n FROM room_purge_queue').first<number>('n');
+  expect(left).toBe(60 - n.rooms);
+  await env.DB.batch([env.DB.prepare('DELETE FROM room_purge_queue'), env.DB.prepare('DELETE FROM file_shards WHERE shard > 0')]);
+});
+
+/** The cron's bindings with every subrequest counted: D1 calls, room RPCs and Files RPCs. */
+function countingEnv(real: Record<string, unknown> & { DB: D1Database; PAGE_ROOM: DurableObjectNamespace; FILES: DurableObjectNamespace }) {
+  const n = { d1: 0, rooms: 0, files: 0 };
+  const stmt = (s: D1PreparedStatement): D1PreparedStatement => {
+    const bind = s.bind.bind(s);
+    for (const k of ['run', 'all', 'first', 'raw'] as const) {
+      const f = (s[k] as (...a: unknown[]) => unknown).bind(s);
+      Object.assign(s, { [k]: (...a: unknown[]) => (n.d1++, f(...a)) });
+    }
+    return Object.assign(s, { bind: (...v: unknown[]) => stmt(bind(...v)) });
+  };
+  const DB = new Proxy(real.DB, {
+    get(t, k) {
+      if (k === 'prepare') return (sql: string) => stmt(t.prepare(sql));
+      if (k === 'batch' || k === 'exec') return (...a: unknown[]) => (n.d1++, (t[k] as (...x: unknown[]) => unknown).apply(t, a));
+      const v = Reflect.get(t, k);
+      return typeof v === 'function' ? v.bind(t) : v;
+    },
+  });
+  const ns = (target: DurableObjectNamespace, key: 'rooms' | 'files') =>
+    new Proxy(target, {
+      get(t, k) {
+        if (k === 'get') {
+          return (id: DurableObjectId) => {
+            const stub = t.get(id) as unknown as Record<string, (...a: unknown[]) => unknown>;
+            return new Proxy(stub, { get: (s, m) => (...a: unknown[]) => (n[key]++, s[m as string]!(...a)) });
+          };
+        }
+        const v = Reflect.get(t, k);
+        return typeof v === 'function' ? v.bind(t) : v;
+      },
+    });
+  return { counted: { ...real, DB, PAGE_ROOM: ns(real.PAGE_ROOM, 'rooms'), FILES: ns(real.FILES, 'files') }, n };
+}

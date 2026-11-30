@@ -1,8 +1,8 @@
 import type { Env } from '../env';
 import { filesStub } from '../files/files-do';
 
-/** Rooms emptied per cron run: each is one Durable Object call (plus one Files call a run), and the free plan allows 50 subrequests. */
-export const ROOM_PURGES_PER_RUN = 40;
+/** D1 calls one `drainRoomPurges` makes at most: the queue and shards batch, and the delete of the done rows. */
+export const DRAIN_D1_CALLS = 2;
 
 /**
  * The daily cron's second half of a trash purge: pages deleted for good were queued in
@@ -12,10 +12,17 @@ export const ROOM_PURGES_PER_RUN = 40;
  * what) are emptied here, and the rows of the pages whose room succeeded are dropped. A failing
  * room stays queued for the next run; a failing file delete in any shard keeps them all.
  * The stub is used directly (not `room()`): purging needs no `onLoad`, which would read D1.
+ *
+ * `subrequests` is what this run may spend (the free plan allows 50 an invocation, shared by
+ * every cron job: index.ts passes what the others leave): its own D1 calls (DRAIN_D1_CALLS), one
+ * Files call per shard, and one call per room, so the rooms taken are what remains.
  */
-export async function drainRoomPurges(env: Env, now: number, maxRooms = ROOM_PURGES_PER_RUN): Promise<number> {
+export async function drainRoomPurges(env: Env, now: number, subrequests = 50): Promise<number> {
   const [queue, used] = await env.DB.batch([
-    env.DB.prepare('SELECT page_id FROM room_purge_queue WHERE queued_at <= ? ORDER BY queued_at LIMIT ?').bind(now, Math.max(0, maxRooms)),
+    env.DB.prepare(
+      `SELECT page_id FROM room_purge_queue WHERE queued_at <= ?1 ORDER BY queued_at
+       LIMIT max(0, ?2 - max(1, (SELECT COUNT(*) FROM file_shards)))`,
+    ).bind(now, subrequests - DRAIN_D1_CALLS),
     env.DB.prepare('SELECT shard FROM file_shards ORDER BY shard'),
   ]);
   const rows = queue!.results as { page_id: string }[];
