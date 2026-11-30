@@ -318,6 +318,13 @@ describe('rechecks of connections that only listen', () => {
     const page = await pageFor([[ali, 'view'], [bea, 'view']]);
     const a = await open(page, ali);
     const b = await open(page, bea);
+    // Everything the clients sent while joining (their answer to the room's sync step 1 among it)
+    // is handled before the counter starts: messages of one connection are applied in order, so
+    // the echo of a later one proves it. A joining message still in flight would otherwise meet
+    // recheckMs = 0 below and be counted (the old flake under full-suite load). Nothing is
+    // rechecked here: the identities are fresh and the default interval is 60 s.
+    await a.roundTrip();
+    await b.roundTrip();
     const calls = await runInDurableObject(stubOf(page), (inst: PageRoom) => {
       inst.recheckMs = 0;
       const holder = inst as unknown as { env: Env };
