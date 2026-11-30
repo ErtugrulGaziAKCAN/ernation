@@ -16,6 +16,10 @@
 // wrong answer is worse than a refusal); a repeat count over the caller's `maxRepeat`; a program
 // over its `maxProgram` instructions; and syntax errors.
 // Matching is by UTF-16 code unit, as without the u flag.
+// Compiling charges one unit per instruction plus what building the character sets costs
+// (re-review 3): `.` and \d \D \w \W \s \S are built once, here, and charged by their range
+// counts where they are used; a class is charged by the ranges it reads, the ranges it merges and
+// complements, and its 128-entry table.
 
 /** Thrown for a pattern this engine refuses: unsupported, invalid, or too large. */
 export class RegexUnsupported {}
@@ -64,13 +68,15 @@ function complement(ranges: Range[]): Range[] {
   return out;
 }
 
+/** Units charged for a set's 128-entry ASCII table, on top of one per range. */
+const TABLE_WORK = 128;
+
 /**
  * A test for membership in a set of code units, constant or logarithmic per character whatever
  * the class's width (re-review 2 N1): ASCII through a 128-bit table, the rest by binary search
- * over the sorted, merged range bounds.
+ * over the bounds of `set`, which is sorted and merged. Building it costs TABLE_WORK + its ranges.
  */
-function setTest(ranges: Range[]): CharTest {
-  const set = merged(ranges);
+function setTest(set: Range[]): CharTest {
   const ascii = new Uint8Array(128);
   const los: number[] = [];
   const his: number[] = [];
@@ -95,15 +101,32 @@ function setTest(ranges: Range[]): CharTest {
   };
 }
 
-const isWord = setTest(WORD);
+/** A built set of code units: its sorted, merged ranges and their test. */
+type CharSet = { readonly ranges: readonly Range[]; readonly test: CharTest };
+
+function charSet(ranges: Range[]): CharSet {
+  const set = merged(ranges);
+  return { ranges: set, test: setTest(set) };
+}
+
+/** \d \D \w \W \s \S, built once for every pattern. */
+const ESCAPES: Readonly<Record<string, CharSet>> = {
+  d: charSet(DIGIT),
+  D: charSet(complement(merged(DIGIT))),
+  w: charSet(WORD),
+  W: charSet(complement(merged(WORD))),
+  s: charSet(SPACE),
+  S: charSet(complement(merged(SPACE))),
+};
+/** `.`: anything but a line terminator. */
+const DOT = charSet(complement(merged(LINE_END)));
+
+const isWord = ESCAPES.w!.test;
 const literal = (code: number): Node => ({ k: 'char', test: (x) => x === code });
 
-/** \d \D \w \W \s \S as the code units they match; null for any other letter. */
-function classEscape(ch: string): Range[] | null {
-  const lower = ch.toLowerCase();
-  const ranges = lower === 'd' ? DIGIT : lower === 'w' ? WORD : lower === 's' ? SPACE : null;
-  if (!ranges) return null;
-  return ch === lower ? ranges : complement(merged(ranges));
+/** \d \D \w \W \s \S as the set they match; null for any other letter. */
+function classEscape(ch: string): CharSet | null {
+  return Object.hasOwn(ESCAPES, ch) ? ESCAPES[ch]! : null;
 }
 
 const fail = (): never => {
@@ -137,6 +160,8 @@ class Parser {
   constructor(
     private readonly p: string,
     private readonly maxRepeat: number,
+    /** Charged with the units of work building character sets costs. */
+    private readonly spend: Charge,
   ) {
     this.named = /\(\?<[^=!]/.test(p);
   }
@@ -221,7 +246,8 @@ class Parser {
       case '$':
         return { node: { k: 'assert', kind: '$' }, quantifiable: false };
       case '.':
-        return { node: { k: 'char', test: setTest(complement(LINE_END)) }, quantifiable: true };
+        this.spend(DOT.ranges.length);
+        return { node: { k: 'char', test: DOT.test }, quantifiable: true };
       case '[':
         return { node: this.charClass(), quantifiable: true };
       case '(':
@@ -292,7 +318,10 @@ class Parser {
       return { node: literal(92), quantifiable: true };
     }
     const cls = classEscape(ch!);
-    if (cls) return { node: { k: 'char', test: setTest(cls) }, quantifiable: true };
+    if (cls) {
+      this.spend(cls.ranges.length);
+      return { node: { k: 'char', test: cls.test }, quantifiable: true };
+    }
     return { node: literal(this.charEscape(ch!)), quantifiable: true };
   }
 
@@ -300,6 +329,8 @@ class Parser {
     const negate = this.peek() === '^';
     if (negate) this.i++;
     const ranges: Range[] = [];
+    /** The escapes already in `ranges`: a repeated escape adds nothing to the set. */
+    const escapes = new Set<CharSet>();
     /** One class atom: a code, or null for a class escape (\d …), whose code units join `ranges`. */
     const member = (): number | null => {
       const c = this.p[this.i++];
@@ -309,7 +340,11 @@ class Parser {
       if (e === undefined) fail();
       const cls = classEscape(e!);
       if (cls) {
-        ranges.push(...cls);
+        this.spend(cls.ranges.length);
+        if (!escapes.has(cls)) {
+          escapes.add(cls);
+          ranges.push(...cls.ranges);
+        }
         return null;
       }
       if (e === 'b') return 8;
@@ -324,6 +359,7 @@ class Parser {
     };
     while (this.peek() !== ']') {
       if (this.i >= this.p.length) fail();
+      this.spend(1);
       const lo = member();
       if (this.peek() === '-' && this.peek(1) !== ']' && this.peek(1) !== '') {
         this.i++;
@@ -341,7 +377,14 @@ class Parser {
     }
     this.i++; // ]
     // One merged set, negated here: a test costs the same however many escapes the class holds.
-    return { k: 'char', test: setTest(negate ? complement(merged(ranges)) : ranges) };
+    this.spend(ranges.length);
+    let set = merged(ranges);
+    if (negate) {
+      this.spend(set.length);
+      set = complement(set);
+    }
+    this.spend(TABLE_WORK + set.length);
+    return { k: 'char', test: setTest(set) };
   }
 }
 
@@ -377,20 +420,25 @@ const CHUNK = 256;
 export type RegexLimits = { maxProgram: number; maxRepeat: number };
 
 /**
- * Compiles `pattern`, charging one unit per instruction as it is emitted. Throws
+ * Compiles `pattern`, charging the character sets it builds as it parses and one unit per
+ * instruction as it is emitted. Throws
  * RegexUnsupported (see the file comment).
  */
 export function compileRegex(pattern: string, limits: RegexLimits, charge: Charge): Regex {
-  const parser = new Parser(pattern, limits.maxRepeat);
-  const tree = parser.parse();
-  const code: Inst[] = [];
   let work = 0;
-  const emit = (op: number, x = 0, y = 0, test: CharTest | null = null, kind: Inst['kind'] = null): Inst => {
-    if (code.length >= limits.maxProgram) fail();
-    if (++work >= CHUNK) {
+  const spend = (units: number): void => {
+    work += units;
+    if (work >= CHUNK) {
       charge(work);
       work = 0;
     }
+  };
+  const parser = new Parser(pattern, limits.maxRepeat, spend);
+  const tree = parser.parse();
+  const code: Inst[] = [];
+  const emit = (op: number, x = 0, y = 0, test: CharTest | null = null, kind: Inst['kind'] = null): Inst => {
+    if (code.length >= limits.maxProgram) fail();
+    spend(1);
     const inst: Inst = { op, x, y, test, kind };
     code.push(inst);
     return inst;

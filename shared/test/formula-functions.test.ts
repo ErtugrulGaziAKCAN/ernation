@@ -631,6 +631,51 @@ describe('formula functions', () => {
     expect(run('style("a", "toString", "b")')).toEqual({ t: 'text', v: 'a', s: [{ type: 'text', text: 'a', styles: { bold: true } }] });
   });
 
+  it('fix round 4: building a class, `.` or an escape is charged by its ranges (re-review 3)', () => {
+    /** Engine work units charged for compiling `pattern` (instructions plus construction). */
+    const units = (pattern: string) => {
+      let work = 0;
+      compileRegex(pattern, { maxProgram: 5000, maxRepeat: 1000 }, (w) => {
+        work += w;
+      });
+      return work;
+    };
+    const S93 = '\\S'.repeat(93);
+    // A literal costs its instructions only: 190 characters, SAVE, SAVE, MATCH.
+    expect(units('a'.repeat(190))).toBe(193);
+    // `.` (4 ranges) and \w (4 ranges) are charged by their ranges on top of their instruction.
+    expect(units('.'.repeat(190))).toBe(193 + 190 * 4);
+    expect(units('\\w'.repeat(95))).toBe(98 + 95 * 4);
+    // A class: every range read (\S is 11), the merge of the distinct ones, its complement, and a
+    // 128-entry table with the result's bounds.
+    expect(units(`[^${S93}xy]`)).toBeGreaterThanOrEqual(4 + 93 * 11 + 128);
+    expect(units('[a]')).toBe(4 + 1 + 1 + 128 + 1);
+    // `.` and the escapes are built once, not per pattern.
+    for (const p of ['.', '\\d', '\\D', '\\w', '\\W', '\\s', '\\S']) {
+      const [a, z] = [compileRegex(p, { maxProgram: 10, maxRepeat: 10 }, () => {}), compileRegex(`x${p}`, { maxProgram: 10, maxRepeat: 10 }, () => {})];
+      expect(a.code[1]!.test, p).toBe(z.code[2]!.test);
+    }
+    // The review's probes, mapped over distinct patterns so the program cache never hits: each
+    // ends with too_complex, and each row's compile now spends at least what it builds.
+    const probes = [
+      ['negated \\S class', `"[^" + repeat("\\S", 93) + "]" + key`, 93 * 11 + 128],
+      ['191-character literal', `"[^${S93}xy]" + key`, 93 * 11 + 128],
+      ['190 dots', 'repeat(".", 190) + key', 190 * 5],
+      ['95 \\w', 'repeat("\\w", 95) + key', 95 * 5],
+    ] as const;
+    expect(`[^${S93}xy]`.length).toBe(191);
+    for (const [name, pattern, perCompile] of probes) {
+      // `key` makes each row's pattern one no earlier run has cached.
+      const map = (rows: number, from: number) => `repeat("a", ${rows}).split("").map(let(key, index + ${from}, test("a", ${pattern})))`;
+      const [v, used] = runSteps(map(9999, 10_000));
+      expect(v, name).toEqual({ t: 'error', code: 'too_complex' });
+      expect(used, name).toBeLessThan(FORMULA_STEP_BUDGET + 1_000);
+      const [ten, tenUsed] = runSteps(map(10, 0));
+      expect(ten, name).toMatchObject({ t: 'list' });
+      expect(tenUsed / 10, name).toBeGreaterThanOrEqual(perCompile / 16);
+    }
+  });
+
   it('defaultRegistry holds the library', () => {
     for (const name of ['length', 'test', 'style', 'round', 'now', 'sort', 'name', 'map']) expect(defaultRegistry.get(name), name).toBeDefined();
     expect(defaultRegistry.get('now')!.volatile).toBe(true);
