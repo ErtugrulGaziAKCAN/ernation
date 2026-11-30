@@ -184,14 +184,16 @@ test('unsynced edits: leaving asks in the app, closing asks in the browser, and 
   await closed;
   await memberCtx.setOffline(false);
   expect(await roomHas('Pencerede kalan.')).toBe(false);
+  // The next start shows another page (a restored tab would open this one and send it itself):
+  // the start-up flush opens this page's room in the background.
+  const other = await newPage('Başka sayfa');
   const third = await memberCtx.newPage();
   watch(third, 'member');
-  await third.goto('/');
-  await expect(third.getByTestId('sidebar')).toBeVisible();
+  await open(third, other);
   await expect.poll(() => roomHas('Pencerede kalan.'), { timeout: 15_000 }).toBe(true);
   // Delivered: this page's copy on the device is gone and nothing is marked unsynced.
   await expect
-    .poll(() => third.evaluate(async (page) => (await indexedDB.databases()).map((d) => d.name ?? '').filter((n) => n.endsWith(page)), id))
+    .poll(() => third.evaluate(async (page) => (await indexedDB.databases()).map((d) => d.name ?? '').filter((n) => n.endsWith(page)), id), { timeout: 10_000 })
     .toEqual([]);
   expect(await third.evaluate(() => Object.keys(localStorage).filter((k) => k.startsWith('ern.unsynced.')))).toEqual([]);
   await third.close();
