@@ -55,25 +55,48 @@ const CREDENTIAL_USER = {
     WHERE t.token_hash = ?2 AND t.revoked_at IS NULL AND u.disabled_at IS NULL AND u.status = 'active'`,
 } as const;
 
+export type RoomAccess = { level: Level; trashed: boolean };
+
+/** One credential's recheck statement: its user (`me`) joined to page ?1. */
+function accessStmt(db: D1Database, pageId: string, credential: RoomIdentity['credential'], now: number): D1PreparedStatement {
+  const sql = `WITH me AS (${CREDENTIAL_USER[credential.kind]} LIMIT 1)
+    SELECT ${rankOnPageSql('p', 'me.id')} AS r, p.trashed_at FROM pages p, me WHERE p.id = ?1`;
+  // D1 refuses parameters a statement does not use: only the session form reads ?3.
+  return credential.kind === 'session' ? db.prepare(sql).bind(pageId, credential.hash, now) : db.prepare(sql).bind(pageId, credential.hash);
+}
+
+function accessOf(res: D1Result | undefined): RoomAccess | null {
+  const row = res?.results[0] as { r: number; trashed_at: number | null } | undefined;
+  return row ? { level: LEVELS[row.r] ?? 'none', trashed: row.trashed_at !== null } : null;
+}
+
 /**
- * The live recheck of an open room connection: the level the credential's user has on page
- * `pageId` now (the rule of `pageAccess`, as `rankOnPageSql`) and whether the page is trashed.
- * Null when the credential no longer proves anyone (expired or deleted session, revoked token),
- * the account is disabled or pending, or the page is gone. One D1 batch with one statement;
- * it writes nothing (a session is slid by the REST calls, not by the room).
+ * The live recheck of open room connections: for each credential, the level its user has on
+ * page `pageId` now (the rule of `pageAccess`, as `rankOnPageSql`) and whether the page is
+ * trashed; results in the order of `credentials`. Null when the credential no longer proves
+ * anyone (expired or deleted session, revoked token), the account is disabled or pending, or
+ * the page is gone. One D1 batch, one statement per distinct credential; it writes nothing
+ * (a session is slid by the REST calls, not by the room).
  */
+export async function checkRoomAccessMany(
+  db: D1Database,
+  pageId: string,
+  credentials: RoomIdentity['credential'][],
+): Promise<(RoomAccess | null)[]> {
+  const key = (c: RoomIdentity['credential']) => `${c.kind}:${c.hash}`;
+  const distinct = [...new Map(credentials.map((c) => [key(c), c])).values()];
+  if (distinct.length === 0) return [];
+  const now = Date.now();
+  const results = await db.batch(distinct.map((c) => accessStmt(db, pageId, c, now)));
+  const byKey = new Map(distinct.map((c, i) => [key(c), accessOf(results[i])]));
+  return credentials.map((c) => byKey.get(key(c)) ?? null);
+}
+
+/** `checkRoomAccess` for one credential: one D1 batch with one statement. */
 export async function checkRoomAccess(
   db: D1Database,
   pageId: string,
   credential: RoomIdentity['credential'],
-): Promise<{ level: Level; trashed: boolean } | null> {
-  const [res] = await db.batch([
-    db.prepare(
-      `WITH me AS (${CREDENTIAL_USER[credential.kind]} LIMIT 1)
-       SELECT ${rankOnPageSql('p', 'me.id')} AS r, p.trashed_at FROM pages p, me WHERE p.id = ?1`,
-    ).bind(pageId, credential.hash, Date.now()),
-  ]);
-  const row = res?.results[0] as { r: number; trashed_at: number | null } | undefined;
-  if (!row) return null;
-  return { level: LEVELS[row.r] ?? 'none', trashed: row.trashed_at !== null };
+): Promise<RoomAccess | null> {
+  return (await checkRoomAccessMany(db, pageId, [credential]))[0] ?? null;
 }

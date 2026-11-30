@@ -14,6 +14,23 @@ import { room } from './page-room';
 
 export const rooms = new Hono<AppEnv>();
 
+/**
+ * The upgrade as the room gets it: only the WebSocket handshake headers and the identity, and
+ * no query string. Cookies and the token stay in the Worker; partyserver's control headers
+ * (`x-partykit-props`, `x-partykit-room`) and its `_pk` connection id cannot be set by a client
+ * (without `_pk` the library makes a random id, so one client cannot take another's).
+ */
+function forwarded(request: Request, identity: RoomIdentity): Request {
+  const headers = new Headers();
+  for (const [name, value] of request.headers) {
+    if (name === 'upgrade' || name.startsWith('sec-websocket-')) headers.set(name, value);
+  }
+  headers.set(IDENTITY_HEADER, identityHeader(identity));
+  const url = new URL(request.url);
+  url.search = '';
+  return new Request(url, { headers });
+}
+
 rooms.get('/:id', async (c) => {
   if (c.req.header('upgrade')?.toLowerCase() !== 'websocket') fail(426, 'websocket_required');
   // A page on another site can open a WebSocket with the victim's cookie (no CORS for sockets).
@@ -35,12 +52,7 @@ rooms.get('/:id', async (c) => {
     credential: { kind: me.via === 'token' ? 'token' : 'session', hash: await sha256Hex(token) },
     checkedAt: Date.now(),
   };
-  // The room needs no credential of its own: cookies and the token stay in the Worker.
-  const headers = new Headers(c.req.raw.headers);
-  headers.delete('cookie');
-  headers.delete('authorization');
-  headers.set(IDENTITY_HEADER, identityHeader(identity));
-  const res = await (await room(c.env, pageId)).fetch(new Request(c.req.raw.url, { headers }));
+  const res = await (await room(c.env, pageId)).fetch(forwarded(c.req.raw, identity));
   if (res.status !== 101 || !res.webSocket) return res;
   // A session slid by requireUser re-sends its cookie (Hono's prepared headers are not on a raw Response).
   const out = new Headers();

@@ -16,7 +16,7 @@ const CUSTOM = '__YPS:';
 /** Transaction origin of updates that came from the room (not sent back). */
 const REMOTE = Symbol('remote');
 
-export type Credential = { cookie?: string; token?: string; origin?: string };
+export type Credential = { cookie?: string; token?: string; origin?: string; query?: string; headers?: Record<string, string> };
 
 export type RoomClient = {
   doc: Y.Doc;
@@ -30,17 +30,24 @@ export type RoomClient = {
   synced: Promise<void>;
   /** Sends this client's awareness state (any message triggers the room's access recheck). */
   sendAwareness(state?: Record<string, unknown>): void;
+  /**
+   * Sends an awareness message and waits for the room's echo of it: every message this client
+   * sent before has then been handled (a connection's messages are applied in order).
+   */
+  roundTrip(): Promise<void>;
+  /** Sends raw bytes (a forged message). */
+  sendRaw(m: Uint8Array): void;
   close(): void;
 };
 
 /** The upgrade request for page `pageId`'s room. */
 export function roomRequest(pageId: string, cred: Credential = {}, upgrade = true): Promise<Response> {
-  const headers: Record<string, string> = {};
+  const headers: Record<string, string> = { ...cred.headers };
   if (upgrade) headers.upgrade = 'websocket';
   if (cred.cookie) headers.cookie = cred.cookie;
   if (cred.token) headers.authorization = `Bearer ${cred.token}`;
   if (cred.origin) headers.origin = cred.origin;
-  return SELF.fetch(`${ORIGIN}/api/rooms/${pageId}`, { headers });
+  return SELF.fetch(`${ORIGIN}/api/rooms/${pageId}${cred.query ?? ''}`, { headers });
 }
 
 /** Connects to the room of `pageId` and starts the sync; fails unless the upgrade succeeds. */
@@ -57,6 +64,8 @@ export function attach(ws: WebSocket): RoomClient {
   const doc = new Y.Doc();
   const awareness = new awarenessProtocol.Awareness(doc);
   let resolveSynced!: () => void;
+  /** The highest clock of this client's own awareness state the room echoed back. */
+  let echoed = -1;
   const client: RoomClient = {
     doc,
     awareness,
@@ -70,6 +79,14 @@ export function attach(ws: WebSocket): RoomClient {
       encoding.writeVarUint(e, MESSAGE_AWARENESS);
       encoding.writeVarUint8Array(e, awarenessProtocol.encodeAwarenessUpdate(awareness, [doc.clientID]));
       send(encoding.toUint8Array(e));
+    },
+    async roundTrip() {
+      client.sendAwareness({ ...(awareness.getLocalState() ?? {}), tick: Math.random() });
+      const clock = awareness.meta.get(doc.clientID)!.clock;
+      await until(() => echoed >= clock || client.closed !== null, 3000, 'the awareness echo');
+    },
+    sendRaw(m) {
+      send(m);
     },
     close() {
       try {
@@ -102,7 +119,9 @@ export function attach(ws: WebSocket): RoomClient {
       if (type === syncProtocol.messageYjsSyncStep2) resolveSynced();
       if (encoding.length(e) > 1) send(encoding.toUint8Array(e));
     } else if (kind === MESSAGE_AWARENESS) {
-      awarenessProtocol.applyAwarenessUpdate(awareness, decoding.readVarUint8Array(decoder), REMOTE);
+      const update = decoding.readVarUint8Array(decoder);
+      for (const entry of readAwareness(update)) if (entry.clientID === doc.clientID) echoed = Math.max(echoed, entry.clock);
+      awarenessProtocol.applyAwarenessUpdate(awareness, update, REMOTE);
     }
   });
   ws.addEventListener('close', (event) => {
@@ -122,6 +141,33 @@ export function attach(ws: WebSocket): RoomClient {
   syncProtocol.writeSyncStep1(e, doc);
   send(encoding.toUint8Array(e));
   return client;
+}
+
+export type AwarenessEntry = { clientID: number; clock: number; state: unknown };
+
+/** The entries of an awareness update (y-protocols: count, then clientID, clock, JSON state). */
+export function readAwareness(update: Uint8Array): AwarenessEntry[] {
+  const d = decoding.createDecoder(update);
+  const out: AwarenessEntry[] = [];
+  for (let n = decoding.readVarUint(d); n > 0; n--) {
+    out.push({ clientID: decoding.readVarUint(d), clock: decoding.readVarUint(d), state: JSON.parse(decoding.readVarString(d)) });
+  }
+  return out;
+}
+
+/** A whole awareness message (messageAwareness 1) carrying `entries` as written. */
+export function awarenessMessage(entries: AwarenessEntry[]): Uint8Array {
+  const u = encoding.createEncoder();
+  encoding.writeVarUint(u, entries.length);
+  for (const x of entries) {
+    encoding.writeVarUint(u, x.clientID);
+    encoding.writeVarUint(u, x.clock);
+    encoding.writeVarString(u, JSON.stringify(x.state));
+  }
+  const e = encoding.createEncoder();
+  encoding.writeVarUint(e, MESSAGE_AWARENESS);
+  encoding.writeVarUint8Array(e, encoding.toUint8Array(u));
+  return encoding.toUint8Array(e);
 }
 
 /** Waits until `check` holds (polled every 10 ms), failing after `ms`. */

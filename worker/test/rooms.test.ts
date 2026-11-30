@@ -9,7 +9,7 @@ import { room, type PageRoom } from '../src/rooms/page-room';
 import {
   bootstrapOwner, countingDb, createTeamspace, insertPage, mintToken, newUser, ORIGIN, sha256Hex, type Who,
 } from './helpers';
-import { attach, connectRoom, roomRequest, until, type RoomClient } from './room-client';
+import { attach, awarenessMessage, connectRoom, roomRequest, until, type RoomClient } from './room-client';
 
 // The page room's WebSocket (spec §9): GET /api/rooms/:id upgrades after the same identity
 // and page checks as REST, the room applies a connection's updates only with a content-write
@@ -149,7 +149,7 @@ describe('room write rights', () => {
     type(a, 'Editörün satırı');
     await until(() => docText(b.doc).includes('Editörün satırı'), 3000, 'the viewer to get the edit');
     type(b, 'İzleyicinin satırı');
-    // A later edit of the editor arrives after the viewer's message was handled.
+    await b.roundTrip(); // the viewer's update has been handled
     type(a, 'İkinci satır');
     await until(() => docText(b.doc).includes('İkinci satır'), 3000, 'the second edit');
     const text = await roomText(page);
@@ -161,14 +161,11 @@ describe('room write rights', () => {
   });
 
   it('comment level is read-only', async () => {
-    const page = await pageFor([[ali, 'edit'], [bea, 'comment']]);
+    const page = await pageFor([[bea, 'comment']]);
     const b = await open(page, bea);
     type(b, 'Yorumcunun satırı');
-    const a = await open(page, ali);
-    type(a, 'Sonraki');
-    await until(async () => (await roomText(page)).includes('Sonraki'), 3000, 'the editor');
+    await b.roundTrip();
     expect(await roomText(page)).not.toContain('Yorumcunun satırı');
-    a.close();
     b.close();
   });
 
@@ -187,6 +184,7 @@ describe('room write rights', () => {
     const reader = await connectRoom(page, { token: await mintToken(bea) });
     await Promise.all([writer.synced, reader.synced]);
     type(reader, 'Okuyucu jetonu');
+    await reader.roundTrip();
     type(writer, 'Yazar jetonu');
     await until(async () => (await roomText(page)).includes('Yazar jetonu'), 3000, 'the token edit');
     await until(() => docText(reader.doc).includes('Yazar jetonu'), 3000, 'the reader');
@@ -200,8 +198,7 @@ describe('room write rights', () => {
     await e.DB.prepare('UPDATE pages SET trashed_at = ? WHERE id = ?').bind(Date.now(), page).run();
     const a = await open(page, ali);
     type(a, 'Çöpteki sayfaya');
-    a.sendAwareness();
-    await new Promise((r) => setTimeout(r, 50));
+    await a.roundTrip();
     expect(await roomText(page)).not.toContain('Çöpteki sayfaya');
     a.close();
   });
@@ -270,8 +267,7 @@ describe('live access rechecks', () => {
     await e.DB.prepare('UPDATE pages SET trashed_at = ? WHERE id = ?').bind(Date.now(), page).run();
     type(a, 'Çöpten sonra');
     await until(() => a.custom.some((m) => m.type === 'readonly'), 3000, 'the readonly message');
-    a.sendAwareness();
-    await new Promise((r) => setTimeout(r, 50));
+    await a.roundTrip();
     expect(await roomText(page)).not.toContain('Çöpten sonra');
     expect(a.closed).toBeNull();
     // Restored: the next message turns it writable again, and the room syncs with the client
@@ -282,6 +278,160 @@ describe('live access rechecks', () => {
     type(a, 'Geri yüklendi');
     await until(async () => (await roomText(page)).includes('Geri yüklendi'), 3000, 'the edit after restore');
     a.close();
+  });
+});
+
+describe('rechecks of connections that only listen', () => {
+  const recheckAll = (page: string) => runInDurableObject(stubOf(page), (inst: PageRoom) => {
+    inst.recheckMs = 0;
+  });
+
+  it('a revoked client that sends nothing is closed at the next edit and gets no further content', async () => {
+    const page = await pageFor([[ali, 'edit'], [bea, 'view']]);
+    const a = await open(page, ali);
+    const b = await open(page, bea);
+    type(a, 'İptalden önce');
+    await until(() => docText(b.doc).includes('İptalden önce'), 3000, 'the first edit');
+    await recheckAll(page);
+    await e.DB.prepare('DELETE FROM acl_grants WHERE acl_id = ? AND principal = ?').bind(`c:${page}`, `u:${bea.id}`).run();
+    type(a, 'Sessize gitmemeli');
+    await until(() => b.closed !== null, 3000, 'the silent client to be closed');
+    expect(b.closed).toEqual({ code: 4403, reason: 'access_revoked' });
+    await until(async () => (await roomText(page)).includes('Sessize gitmemeli'), 3000, 'the edit');
+    expect(docText(b.doc)).not.toContain('Sessize gitmemeli');
+    a.close();
+  });
+
+  it('a still-valid silent client keeps receiving after its recheck', async () => {
+    const page = await pageFor([[ali, 'edit'], [bea, 'view']]);
+    const a = await open(page, ali);
+    const b = await open(page, bea);
+    await recheckAll(page);
+    for (const text of ['Bir', 'İki', 'Üç']) type(a, text);
+    await until(() => ['Bir', 'İki', 'Üç'].every((t) => docText(b.doc).includes(t)), 3000, 'every edit');
+    expect(b.closed).toBeNull();
+    a.close();
+    b.close();
+  });
+
+  it('listeners are rechecked in one D1 batch, and an idle room reads no D1', async () => {
+    const page = await pageFor([[ali, 'view'], [bea, 'view']]);
+    const a = await open(page, ali);
+    const b = await open(page, bea);
+    const calls = await runInDurableObject(stubOf(page), (inst: PageRoom) => {
+      inst.recheckMs = 0;
+      const holder = inst as unknown as { env: Env };
+      const counter = { n: 0 };
+      const real = holder.env.DB;
+      holder.env = { ...holder.env, DB: new Proxy(real, {
+        get(target, key) {
+          if (key === 'batch') return (s: D1PreparedStatement[]) => {
+            counter.n++;
+            return target.batch(s);
+          };
+          const v = Reflect.get(target, key);
+          return typeof v === 'function' ? v.bind(target) : v;
+        },
+      }) };
+      (inst as unknown as { counter: typeof counter }).counter = counter;
+      return counter.n;
+    });
+    expect(calls).toBe(0);
+    await new Promise((r) => setTimeout(r, 100));
+    const count = () => runInDurableObject(stubOf(page), (inst: PageRoom) => (inst as unknown as { counter: { n: number } }).counter.n);
+    expect(await count()).toBe(0); // idle: nothing read
+    // A server-side write (as Task 4's content API makes) reaches both listeners after one batch.
+    await runInDurableObject(stubOf(page), (inst: PageRoom) => {
+      writeBlocks(inst.document, [{ id: crypto.randomUUID(), type: 'paragraph', props: {}, content: [{ type: 'text', text: 'Sunucudan', styles: {} }], children: [] }], 'append', { uid: owner.id });
+    });
+    await until(() => docText(a.doc).includes('Sunucudan') && docText(b.doc).includes('Sunucudan'), 3000, 'both listeners');
+    expect(await count()).toBe(1);
+    a.close();
+    b.close();
+  });
+
+  it('a downgrade from edit to view while connected turns the connection read-only', async () => {
+    const page = await pageFor([[ali, 'edit']]);
+    const a = await open(page, ali);
+    await recheckAll(page);
+    await e.DB.prepare(`UPDATE acl_grants SET level = 'view' WHERE acl_id = ?`).bind(`c:${page}`).run();
+    type(a, 'İndirildikten sonra');
+    await until(() => a.custom.some((m) => m.type === 'readonly'), 3000, 'the readonly message');
+    await a.roundTrip();
+    expect(await roomText(page)).not.toContain('İndirildikten sonra');
+    expect(a.closed).toBeNull();
+    a.close();
+  });
+
+  it('an ern_ token revoked while connected is closed out', async () => {
+    const page = await pageFor([[ali, 'edit']]);
+    const token = await mintToken(ali);
+    const c = await connectRoom(page, { token });
+    await c.synced;
+    await recheckAll(page);
+    await e.DB.prepare('UPDATE api_tokens SET revoked_at = 1 WHERE token_hash = ?').bind(await sha256Hex(token)).run();
+    c.sendAwareness();
+    await until(() => c.closed !== null, 3000, 'close');
+    expect(c.closed!.code).toBe(4403);
+  });
+
+  it('an account set pending while connected is closed out', async () => {
+    const eda = await newUser(owner, 'eda@oda.test', 'member');
+    const page = await pageFor([[eda, 'edit']]);
+    const c = await open(page, eda);
+    await recheckAll(page);
+    await e.DB.prepare(`UPDATE users SET status = 'pending' WHERE id = ?`).bind(eda.id).run();
+    c.sendAwareness();
+    await until(() => c.closed !== null, 3000, 'close');
+    expect(c.closed!.code).toBe(4403);
+  });
+});
+
+describe('presence and forwarded requests', () => {
+  it("awareness carries the connection's own name and cannot touch another client's presence", async () => {
+    const page = await pageFor([[ali, 'edit'], [bea, 'view']]);
+    const a = await open(page, ali);
+    const b = await open(page, bea);
+    a.sendAwareness({ user: { name: 'Ali', color: '#123456' } });
+    await a.roundTrip();
+    b.sendAwareness({ user: { name: 'Sahip', color: '#ff0000' } });
+    await until(() => a.awareness.getStates().has(b.doc.clientID), 3000, "b's presence");
+    expect(a.awareness.getStates().get(b.doc.clientID)).toMatchObject({ user: { name: 'Kişi bea@oda.test', uid: bea.id, color: '#ff0000' } });
+    // b forges a's client: a new name, then a removal (null state); the room takes neither.
+    const aClock = a.awareness.meta.get(a.doc.clientID)!.clock;
+    b.sendRaw(awarenessMessage([{ clientID: a.doc.clientID, clock: aClock + 1, state: { user: { name: 'Sahte Ali' } } }]));
+    b.sendRaw(awarenessMessage([{ clientID: a.doc.clientID, clock: aClock + 2, state: null }]));
+    await b.roundTrip();
+    const inRoom = await runInDurableObject(stubOf(page), (inst: PageRoom) => inst.document.awareness.getStates().get(a.doc.clientID));
+    expect(inRoom).toMatchObject({ user: { name: 'Kişi ali@oda.test', uid: ali.id } });
+    expect(b.awareness.getStates().get(a.doc.clientID)).toMatchObject({ user: { name: 'Kişi ali@oda.test' } });
+    a.close();
+    b.close();
+  });
+
+  it('the room gets no client header or query string beyond the WebSocket handshake', async () => {
+    const page = await pageFor([[ali, 'edit']]);
+    await runInDurableObject(stubOf(page), (inst: PageRoom) => {
+      const seen = inst as unknown as { seen: { url: string; headers: string[]; id: string }[] };
+      seen.seen = [];
+      const real = inst.onConnect.bind(inst);
+      inst.onConnect = (connection, ctx) => {
+        seen.seen.push({ url: ctx.request.url, headers: [...ctx.request.headers.keys()], id: connection.id });
+        real(connection, ctx);
+      };
+    });
+    const c = await connectRoom(page, {
+      cookie: ali.cookie,
+      query: '?_pk=secilmis-kimlik&room=baska',
+      headers: { 'x-partykit-props': 'eyJ4IjoxfQ', 'x-partykit-room': 'baska', 'x-ern-identity': '{"uid":"sahte"}', 'x-custom': '1' },
+    });
+    await c.synced;
+    const seen = await runInDurableObject(stubOf(page), (inst: PageRoom) => (inst as unknown as { seen: { url: string; headers: string[]; id: string }[] }).seen);
+    expect(seen).toHaveLength(1);
+    expect(new URL(seen[0]!.url).search).toBe('');
+    expect(seen[0]!.id).not.toBe('secilmis-kimlik');
+    for (const h of seen[0]!.headers) expect(h === 'upgrade' || h === 'x-ern-identity' || h.startsWith('sec-websocket-'), h).toBe(true);
+    c.close();
   });
 });
 

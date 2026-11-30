@@ -1,9 +1,13 @@
 import { parseBlocks, readBlocks, writeBlocks, MAX_CONTENT_JSON_BYTES } from '@ernation/shared';
+import * as decoding from 'lib0/decoding';
+import * as encoding from 'lib0/encoding';
 import { getServerByName, type Connection, type ConnectionContext, type WSMessage } from 'partyserver';
 import { YServer } from 'y-partyserver';
+import * as awarenessProtocol from 'y-protocols/awareness';
+import * as syncProtocol from 'y-protocols/sync';
 import * as Y from 'yjs';
 import type { Env } from '../env';
-import { checkRoomAccess, IDENTITY_HEADER, parseIdentity, roomWrite, type RoomIdentity } from './access';
+import { checkRoomAccessMany, IDENTITY_HEADER, parseIdentity, roomWrite, type RoomIdentity } from './access';
 import { flushStatements } from './flush';
 import { dueWork, newClock, nextAlarm, type RoomClock } from './schedule';
 import { roomTiming, type RoomTiming } from './timing';
@@ -17,6 +21,11 @@ const LOAD = Symbol('load');
 
 /** WebSocket readyState OPEN. */
 const OPEN = 1;
+/** y-protocols message kinds. */
+const MESSAGE_SYNC = 0;
+const MESSAGE_AWARENESS = 1;
+/** y-partyserver keeps the awareness client ids a connection controls in its state under this key. */
+const AWARENESS_IDS = '__ypsAwarenessIds';
 
 /** Failed D1 batches in a row after which the copy (or the snapshot) is given up until the next edit. */
 const MAX_TRIES = 3;
@@ -40,24 +49,43 @@ function connectionUid(connection: Connection): string | null {
 /** The identity the Worker route gave the connection (kept in its state across hibernation). */
 const identityOf = (connection: Connection): RoomIdentity | null => parseIdentity(connection.state);
 
-/**
- * y-protocols sync step 1 (messageSync 0, step 1 0, the state vector as a var-length byte
- * array): asks the client for every update the room lacks.
- */
+/** A sync step 1: asks the client for every update the room lacks. */
 function syncStep1(doc: Y.Doc): Uint8Array {
-  const sv = Y.encodeStateVector(doc);
-  const head = [0, 0];
-  for (let n = sv.length; ; n >>>= 7) {
-    if (n <= 0x7f) {
-      head.push(n);
-      break;
-    }
-    head.push((n & 0x7f) | 0x80);
+  const e = encoding.createEncoder();
+  encoding.writeVarUint(e, MESSAGE_SYNC);
+  syncProtocol.writeSyncStep1(e, doc);
+  return encoding.toUint8Array(e);
+}
+
+/** A sync update message carrying `update`. */
+function updateMessage(update: Uint8Array): Uint8Array {
+  const e = encoding.createEncoder();
+  encoding.writeVarUint(e, MESSAGE_SYNC);
+  syncProtocol.writeUpdate(e, update);
+  return encoding.toUint8Array(e);
+}
+
+/** An awareness message carrying the encoded awareness update `update`. */
+function awarenessMessage(update: Uint8Array): Uint8Array {
+  const e = encoding.createEncoder();
+  encoding.writeVarUint(e, MESSAGE_AWARENESS);
+  encoding.writeVarUint8Array(e, update);
+  return encoding.toUint8Array(e);
+}
+
+/** The awareness client ids connection `c` controls (y-partyserver tracks them in its state). */
+function awarenessIdsOf(c: Connection): number[] {
+  const ids = (c.state as Record<string, unknown> | null)?.[AWARENESS_IDS];
+  return Array.isArray(ids) ? (ids as number[]) : [];
+}
+
+/** Sends, ignoring a socket that is closing. */
+function sendQuietly(connection: Connection, m: Uint8Array | string): void {
+  try {
+    connection.send(m);
+  } catch {
+    // closing
   }
-  const m = new Uint8Array(head.length + sv.length);
-  m.set(head);
-  m.set(sv, head.length);
-  return m;
 }
 
 /** Closes a socket that may already be closing. */
@@ -105,6 +133,16 @@ export class PageRoom extends YServer {
   private running: Promise<unknown> = Promise.resolve();
   /** Per connection id: the tail of its messages waiting behind an access recheck. */
   private queues = new Map<string, Promise<void>>();
+  /** Per connection id: its running access recheck (true: it may go on). */
+  private checks = new Map<string, Promise<boolean>>();
+  /**
+   * Per connection id under recheck: the document updates held back from it until the check
+   * resolves (sent then, merged, or dropped with the socket). Such a connection gets no content
+   * or presence meanwhile: `getConnections` leaves it out of the library's broadcasts.
+   */
+  private held = new Map<string, Uint8Array[]>();
+  /** Held connections that missed a `too_large` broadcast. */
+  private heldTooLarge = new Set<string>();
 
   private get roomEnv(): Env {
     return this.env as unknown as Env;
@@ -163,8 +201,13 @@ export class PageRoom extends YServer {
   private listen(): void {
     if (this.listening) return;
     this.listening = true;
-    this.document.on('update', (_update: Uint8Array, origin: unknown) => {
+    // Registered before the library's broadcast (onStart runs onLoad first): connections whose
+    // access check is stale are held back before an update or a presence change goes out.
+    this.document.awareness.on('update', () => this.holdStale());
+    this.document.on('update', (update: Uint8Array, origin: unknown) => {
       if (origin === SEED || origin === LOAD) return;
+      this.holdStale();
+      for (const list of this.held.values()) list.push(update);
       this.localDirty = true;
       const uid = this.editor ?? originUid(origin);
       const now = Date.now();
@@ -212,13 +255,13 @@ export class PageRoom extends YServer {
 
   /**
    * A connection's messages are applied in arrival order. Before one is applied, an access
-   * check older than `recheckMs` is read again (`checkRoomAccess`); the messages arriving
-   * meanwhile wait behind it. Other connections are not held up.
+   * check older than `recheckMs` is read again (or a running one awaited); the messages
+   * arriving meanwhile wait behind it. Other connections are not held up.
    */
   onMessage(connection: Connection, message: WSMessage): void | Promise<void> {
     const id = connection.id;
     const waiting = this.queues.get(id);
-    if (waiting === undefined && !this.recheckDue(connection)) {
+    if (waiting === undefined && !this.checks.has(id) && !this.isStale(connection)) {
       this.handleMessage(connection, message);
       return;
     }
@@ -232,58 +275,167 @@ export class PageRoom extends YServer {
     return tail;
   }
 
-  private recheckDue(connection: Connection): boolean {
+  /**
+   * The connections the library broadcasts content and presence to: everyone but those held
+   * back by a running recheck. The room's own bookkeeping uses `everyone()`.
+   */
+  getConnections<TState = unknown>(tag?: string): Iterable<Connection<TState>> {
+    const all = super.getConnections<TState>(tag);
+    if (this.held.size === 0) return all;
+    const held = this.held;
+    return (function* () {
+      for (const c of all) if (!held.has(c.id)) yield c;
+    })();
+  }
+
+  private everyone(): Iterable<Connection> {
+    return super.getConnections();
+  }
+
+  private isStale(connection: Connection): boolean {
     const identity = identityOf(connection);
     return identity !== null && Date.now() - identity.checkedAt > this.recheckMs;
   }
 
+  /**
+   * Before content or presence goes out: every open connection whose access check is older
+   * than `recheckMs` is held back and rechecked, all in one D1 batch. Called only when the
+   * document or the presence changes, so an idle room reads nothing.
+   */
+  private holdStale(): void {
+    const stale: Connection[] = [];
+    for (const c of this.everyone()) if (c.readyState === OPEN && !this.checks.has(c.id) && this.isStale(c)) stale.push(c);
+    if (stale.length > 0) this.recheck(stale);
+  }
+
   private async applyChecked(connection: Connection, message: WSMessage): Promise<void> {
     if (connection.readyState !== OPEN) return; // closed meanwhile (revoked): drop what it sent after
-    if (this.recheckDue(connection) && !(await this.recheck(connection))) return;
+    if (!this.checks.has(connection.id) && this.isStale(connection)) this.recheck([connection]);
+    const check = this.checks.get(connection.id);
+    if (check !== undefined && !(await check)) return;
     if (connection.readyState !== OPEN) return;
     this.handleMessage(connection, message);
   }
 
+  /** Starts one batched recheck of `connections`, holding back what is broadcast to them meanwhile. */
+  private recheck(connections: Connection[]): void {
+    const allowed = new Set<string>();
+    const run = this.recheckNow(connections, allowed);
+    for (const c of connections) {
+      this.held.set(c.id, []);
+      const check = run.then(() => allowed.has(c.id));
+      this.checks.set(c.id, check);
+      void check.then(() => {
+        if (this.checks.get(c.id) === check) this.checks.delete(c.id);
+      });
+    }
+  }
+
   /**
-   * Reads the connection's access again. No access (revoked, account disabled or pending,
-   * credential gone, page deleted) closes it with 4403; a changed write right updates its state
-   * and tells the client (`readonly` / `writable`; a writable one is also asked to sync again).
-   * A failed read closes it with 1011, so the client reconnects through the route's checks
-   * instead of having its updates dropped unseen. True when the message may be applied.
+   * Reads the connections' access again (one D1 batch). No access (revoked, account disabled
+   * or pending, credential gone, page deleted) closes a connection with 4403 and drops what was
+   * held back from it. Otherwise it gets the held updates (merged) and the current presence; a
+   * changed write right updates its state and tells the client (`readonly` / `writable`; a
+   * writable one is also asked to sync again). A failed read closes them with 1011, so the
+   * clients reconnect through the route's checks instead of having updates dropped unseen.
    */
-  private async recheck(connection: Connection): Promise<boolean> {
-    const identity = identityOf(connection)!;
+  private async recheckNow(connections: Connection[], allowed: Set<string>): Promise<void> {
     const at = Date.now();
-    let access: Awaited<ReturnType<typeof checkRoomAccess>>;
+    let results: Awaited<ReturnType<typeof checkRoomAccessMany>> | null = null;
     try {
-      access = await checkRoomAccess(this.roomEnv.DB, this.name, identity.credential);
+      results = await checkRoomAccessMany(this.roomEnv.DB, this.name, connections.map((c) => identityOf(c)!.credential));
     } catch (e) {
       console.error('ROOM_RECHECK_FAILED', this.name, errorKind(e));
-      closeQuietly(connection, 1011, 'recheck_failed');
-      return false;
     }
-    if (!access || access.level === 'none') {
-      closeQuietly(connection, 4403, 'access_revoked');
-      return false;
-    }
-    const write = roomWrite(access.level, access.trashed);
-    connection.setState((prev: unknown) => ({ ...(prev as object), write, checkedAt: at }));
-    if (write === identity.write) return true;
-    this.sendCustomMessage(connection, JSON.stringify({ type: write ? 'writable' : 'readonly' }));
-    // Updates dropped while it was read-only leave a gap in the client's Yjs clock, and the room
-    // would keep every later update of that client pending: a fresh sync step 1 makes the client
-    // send what the room lacks (Yjs merges it, as after a reconnect, spec §14).
-    if (write) {
-      try {
-        connection.send(syncStep1(this.document));
-      } catch {
-        // closing
+    connections.forEach((c, i) => {
+      const updates = this.held.get(c.id) ?? [];
+      const missedTooLarge = this.heldTooLarge.delete(c.id);
+      this.held.delete(c.id);
+      if (c.readyState !== OPEN) return;
+      if (results === null) {
+        closeQuietly(c, 1011, 'recheck_failed');
+        return;
       }
+      const access = results[i];
+      if (!access || access.level === 'none') {
+        closeQuietly(c, 4403, 'access_revoked');
+        return;
+      }
+      const identity = identityOf(c)!;
+      const write = roomWrite(access.level, access.trashed);
+      c.setState((prev: unknown) => ({ ...(prev as object), write, checkedAt: at }));
+      allowed.add(c.id);
+      if (updates.length > 0) sendQuietly(c, updateMessage(Y.mergeUpdates(updates)));
+      if (missedTooLarge) this.sendCustomMessage(c, JSON.stringify({ type: 'too_large' }));
+      const states = this.document.awareness.getStates();
+      if (states.size > 0) {
+        sendQuietly(c, awarenessMessage(awarenessProtocol.encodeAwarenessUpdate(this.document.awareness, [...states.keys()])));
+      }
+      if (write === identity.write) return;
+      this.sendCustomMessage(c, JSON.stringify({ type: write ? 'writable' : 'readonly' }));
+      // Updates dropped while it was read-only leave a gap in the client's Yjs clock, and the
+      // room would keep every later update of that client pending: a fresh sync step 1 makes
+      // the client send what the room lacks (Yjs merges it, as after a reconnect, spec §14).
+      if (write) sendQuietly(c, syncStep1(this.document));
+    });
+  }
+
+  /**
+   * Presence is the connection's own: every state it sends is stamped with its identity
+   * (`user.name`, `user.uid`; other fields such as the cursor colour are kept), and it may only
+   * set or clear awareness clients no other open connection controls (a client id is bound to
+   * the first connection that uses it). Anything else is dropped.
+   */
+  private handleAwareness(connection: Connection, data: Uint8Array): void {
+    const identity = identityOf(connection);
+    if (!identity) return;
+    const taken = new Set<number>([this.document.clientID]);
+    for (const c of this.everyone()) if (c.id !== connection.id) for (const id of awarenessIdsOf(c)) taken.add(id);
+    const d = decoding.createDecoder(data);
+    const entries: { clientID: number; clock: number; state: string }[] = [];
+    for (let n = decoding.readVarUint(d); n > 0; n--) {
+      const clientID = decoding.readVarUint(d);
+      const clock = decoding.readVarUint(d);
+      const raw = JSON.parse(decoding.readVarString(d)) as unknown;
+      if (taken.has(clientID)) continue;
+      if (raw === null) {
+        entries.push({ clientID, clock, state: 'null' });
+        continue;
+      }
+      if (typeof raw !== 'object' || Array.isArray(raw)) continue;
+      const state = raw as Record<string, unknown>;
+      const user = state.user && typeof state.user === 'object' && !Array.isArray(state.user) ? state.user : {};
+      entries.push({ clientID, clock, state: JSON.stringify({ ...state, user: { ...user, name: identity.name, uid: identity.uid } }) });
     }
-    return true;
+    if (entries.length === 0) return;
+    const e = encoding.createEncoder();
+    encoding.writeVarUint(e, entries.length);
+    for (const x of entries) {
+      encoding.writeVarUint(e, x.clientID);
+      encoding.writeVarUint(e, x.clock);
+      encoding.writeVarString(e, x.state);
+    }
+    const update = encoding.toUint8Array(e);
+    awarenessProtocol.applyAwarenessUpdate(this.document.awareness, update, connection);
+    this.holdStale(); // also when nothing changed (an old clock): the message still goes out
+    const message = awarenessMessage(update);
+    for (const c of this.getConnections()) if (c.readyState === OPEN) sendQuietly(c, message);
   }
 
   handleMessage(connection: Connection, message: WSMessage): void {
+    if (typeof message !== 'string') {
+      const bytes = message instanceof ArrayBuffer ? new Uint8Array(message) : new Uint8Array(message.buffer, message.byteOffset, message.byteLength);
+      try {
+        const d = decoding.createDecoder(bytes);
+        if (decoding.readVarUint(d) === MESSAGE_AWARENESS) {
+          this.handleAwareness(connection, decoding.readVarUint8Array(d));
+          return;
+        }
+      } catch (e) {
+        console.error('ROOM_BAD_MESSAGE', this.name, errorKind(e));
+        return;
+      }
+    }
     this.editor = connectionUid(connection);
     try {
       super.handleMessage(connection, message);
@@ -333,7 +485,7 @@ export class PageRoom extends YServer {
   async onClose(connection: Connection, code: number, reason: string, wasClean: boolean): Promise<void> {
     super.onClose(connection, code, reason, wasClean);
     let others = 0;
-    for (const c of this.getConnections()) if (c.id !== connection.id) others++;
+    for (const c of this.everyone()) if (c.id !== connection.id) others++;
     if (others > 0 || this.purged) return;
     try {
       if (this.localDirty) await this.onSave();
@@ -442,7 +594,10 @@ export class PageRoom extends YServer {
     c.retryAt = failed ? now + this.timing.flushMs : null;
     this.saveClock();
     await this.schedule();
-    if (tooLarge) this.broadcastCustomMessage(JSON.stringify({ type: 'too_large' }));
+    if (tooLarge) {
+      this.broadcastCustomMessage(JSON.stringify({ type: 'too_large' }));
+      for (const id of this.held.keys()) this.heldTooLarge.add(id); // told once their recheck passes
+    }
     return { flushed, snapshot };
   }
 
@@ -476,7 +631,7 @@ export class PageRoom extends YServer {
   /** The page was deleted for good: empty the room's storage and stop writing it. */
   async purge(): Promise<void> {
     this.purged = true;
-    for (const c of this.getConnections()) {
+    for (const c of this.everyone()) {
       try {
         c.close(4404, 'page_deleted');
       } catch {
