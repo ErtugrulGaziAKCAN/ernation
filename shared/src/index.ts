@@ -10,3 +10,5 @@ export { COVER_COLORS, COVER_GRADIENT_COUNT, ICON_COLORS, type CoverColor, type 
 export { cleanLabel, MAX_TITLE, stripInvisible } from './labels';
 export * from './database';
 export * from './formula';
+export { rollup } from './database/rollup';
+export * from './query';
