@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { MAX_LIST, MAX_TEXT_CHARS, normalizeValue, type PropertyDef, type ValueCtx } from '../src/database';
+import { MAX_LIST, MAX_TEXT_CHARS, MAX_TITLE, normalizeValue, type PropertyDef, type ValueCtx } from '../src';
 import { PROPS, ROW_IDS, ROWS, USERS } from './fixtures/database';
 
 function ctx(): ValueCtx {
@@ -110,6 +110,33 @@ describe('normalizeValue', () => {
     const rel: PropertyDef = { ...PROPS.relation, config: { ...PROPS.relation.config, limit: 1 } };
     expect(refuse(rel, [ROW_IDS[0], ROW_IDS[1]])).toBe('invalid_property_value');
     expect(accept(PROPS.relation, [ROW_IDS[0], ROW_IDS[0]]).value).toEqual([ROW_IDS[0]]);
+  });
+
+  it('a row title follows the page route: invisible characters dropped, trimmed, NFC, at most MAX_TITLE', () => {
+    expect(accept(PROPS.title, '  Görev\u202E adı\u200B ').value).toBe('Görev adı');
+    expect(accept(PROPS.title, 'I\u0307ş').value).toBe('İş');
+    expect(accept(PROPS.title, '👩\u200D💻 Kod').value).toBe('👩\u200D💻 Kod');
+    expect(accept(PROPS.title, ' \u200B ').value).toBe('');
+    expect(accept(PROPS.title, '🚀'.repeat(MAX_TITLE)).value).toBe('🚀'.repeat(MAX_TITLE));
+    expect(refuse(PROPS.title, '🚀'.repeat(MAX_TITLE + 1))).toBe('invalid_property_value');
+  });
+
+  it('new option names follow the name rules', () => {
+    expect(accept(PROPS.select, { name: ' Ye\u200Bni\u202E ' }).newOptions![0]!.name).toBe('Yeni');
+    expect(accept(PROPS.select, { name: 'Dü\u200Bşük' }).value).toBe('opt-dusu');
+  });
+
+  it('url, email and phone: script addresses refused, text trimmed, whitespace only is empty', () => {
+    for (const bad of ['javascript:alert(1)', ' JavaScript:alert(1)', 'java\tscript:x', 'data:text/html,<b>x</b>', 'vbscript:msgbox']) {
+      expect(refuse(PROPS.url, bad), bad).toBe('invalid_property_value');
+    }
+    expect(accept(PROPS.url, ' https://ornek.test ').value).toBe('https://ornek.test');
+    for (const type of ['url', 'email', 'phone'] as const) expect(accept(PROPS[type], ' \n\t ').value, type).toBeNull();
+  });
+
+  it('a rich_text made only of empty runs is empty', () => {
+    expect(accept(PROPS.rich_text, [{ type: 'text', text: '', styles: {} }, { type: 'text', text: '', styles: { bold: true } }]).value).toBeNull();
+    expect(accept(PROPS.rich_text, []).value).toBeNull();
   });
 
   it('files may point at an uploaded file of this workspace', () => {

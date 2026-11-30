@@ -83,6 +83,15 @@ describe('validateSchema', () => {
     expect(refusal(input([{ id: 'baslik', name: 'Ad', type: 'title' }])).code).toBe('invalid_schema');
   });
 
+  it('refuses property and option ids every object already has', () => {
+    for (const id of ['__proto__', 'constructor', 'prototype', 'toString', 'hasOwnProperty']) {
+      expect(refusal(input([titleProp, { id, name: 'A', type: 'checkbox' }])).code, id).toBe('invalid_schema');
+      expect(refusal(input([titleProp, { id: 's', name: 'S', type: 'select', config: { options: [{ id, name: 'A' }] } }])).code, id).toBe('invalid_schema');
+    }
+    // Notion's ids (kept by the migration) still pass.
+    expect(ok(input([titleProp, { id: '%3AUPp', name: 'A', type: 'checkbox' }])).properties[1]!.id).toBe('%3AUPp');
+  });
+
   it('refuses malformed input with invalid_schema', () => {
     for (const bad of [
       null,
@@ -175,6 +184,17 @@ describe('validateSchema', () => {
     expect(s.properties[0]!.name).toBe('Görev adı 🚀');
     expect(s.properties[1]!.name).toBe('İş türü');
     expect((s.properties[1]!.config as { options: { name: string }[] }).options[0]!.name).toBe('Çağrı 📞');
+    // Invisible characters are dropped and names are NFC, as the Worker's cleanLabel (plus NFC).
+    const clean = ok(input([
+      { id: 'title', name: 'Du\u200Brum\u202E', type: 'title' },
+      { id: 'is', name: 'I\u0307ş', type: 'select', config: { options: [{ id: 'o1', name: 'Çag\u0306rı\u00AD' }] } },
+    ]));
+    expect(clean.properties.map((p) => p.name)).toEqual(['Durum', 'İş']);
+    expect((clean.properties[1]!.config as { options: { name: string }[] }).options[0]!.name).toBe('Çağrı');
+    // Names that look the same are the same name.
+    expect(refusal(input([titleProp, { id: 'a', name: 'İş', type: 'checkbox' }, { id: 'b', name: 'I\u0307ş\u200B', type: 'checkbox' }])).code)
+      .toBe('property_name_taken');
+    expect(refusal(input([{ id: 'title', name: '\u200B\u202E', type: 'title' }])).code).toBe('invalid_schema');
     // 200 characters counted by code point: 200 emoji fit, 201 do not.
     expect(ok(input([{ id: 'title', name: '🚀'.repeat(200), type: 'title' }])).properties[0]!.name).toBe('🚀'.repeat(200));
     expect(refusal(input([{ id: 'title', name: '🚀'.repeat(201), type: 'title' }])).code).toBe('invalid_schema');

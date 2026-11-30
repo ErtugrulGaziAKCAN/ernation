@@ -1,6 +1,7 @@
 // Untrusted schema JSON (REST, MCP, the DO's schema ops) -> Schema: unknown config keys are
 // dropped, missing ones get their defaults, and the limits and naming rules of spec §4 hold.
 import type { ErrorCode, ErrorParams } from '../errors';
+import { cleanLabel, stripInvisible } from '../labels';
 import { ROLLUP_FUNCTIONS_BY_TYPE } from './result-types';
 import {
   DATE_FORMATS,
@@ -69,12 +70,21 @@ export function clip(s: string, max: number): string {
   return out;
 }
 
-/** A property or option name: any Unicode, trimmed, 1–200 characters; null otherwise. */
+/**
+ * A property or option name: any Unicode, NFC, invisible characters dropped, trimmed, 1–200
+ * characters (the Worker's cleanLabel rule); null otherwise.
+ */
 export function cleanName(v: unknown): string | null {
-  if (typeof v !== 'string') return null;
-  const s = v.trim();
-  return s.length > 0 && charCount(s) <= MAX_NAME_CHARS ? s : null;
+  return cleanLabel(typeof v === 'string' ? v.normalize('NFC') : v, MAX_NAME_CHARS);
 }
+
+/** Text as a name: like cleanName, but cut to 200 characters instead of refused ('' when nothing is left). */
+export function nameOf(text: string): string {
+  return clip(stripInvisible(text.normalize('NFC')).trim(), MAX_NAME_CHARS).trim();
+}
+
+/** Case-insensitive comparison form, not locale-sensitive: İ, I, ı and i are one letter. */
+export const foldCase = (s: string) => s.normalize('NFC').replace(/[İIı]/g, 'i').toLowerCase();
 
 /** A new property or option id: 8 random characters [a-z0-9]. */
 export function randomId(): string {
@@ -84,7 +94,9 @@ export function randomId(): string {
   return s;
 }
 
-const isId = (v: unknown): v is string => typeof v === 'string' && v.length > 0 && v.length <= MAX_ID_CHARS;
+// Ids are keys of `pages.props`: never a key every object already has (`__proto__`, `constructor`, …).
+const isId = (v: unknown): v is string =>
+  typeof v === 'string' && v.length > 0 && v.length <= MAX_ID_CHARS && !(v in Object.prototype) && v !== 'prototype';
 const isOptionColor = (v: unknown): v is OptionColor => (OPTION_COLORS as readonly unknown[]).includes(v);
 
 let currencies: ReadonlySet<string> | null | undefined;

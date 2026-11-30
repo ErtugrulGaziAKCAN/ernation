@@ -22,7 +22,13 @@ const to = (type: PropertyType): PropertyDef => {
   return p;
 };
 const rich = (text: string) => [{ type: 'text', text, styles: {} }];
-const conv = (from: PropertyDef, target: PropertyDef, value: unknown, c = ctx()) => convertValue(from, target, value, c);
+// A conversion that is not refused, without its `ok` flag.
+const conv = (from: PropertyDef, target: PropertyDef, value: unknown, c = ctx()) => {
+  const r = convertValue(from, target, value, c);
+  if (!r.ok) throw new Error(r.code);
+  const { ok: _, ...rest } = r;
+  return rest;
+};
 const fromText = (text: string, type: PropertyType, c = ctx()) => conv(PROPS.rich_text, to(type), rich(text), c);
 
 describe('convertValue', () => {
@@ -57,7 +63,7 @@ describe('convertValue', () => {
     expect(conv(PROPS.url, to('number'), '15').value).toBe(15);
   });
 
-  it('text "a, b, a" → multi_select with options a, b; select keeps the first name', () => {
+  it('text "a, b, a" → multi_select with options a, b; select keeps the whole text', () => {
     const c = ctx();
     expect(fromText('a, b, a', 'multi_select', c)).toEqual({
       value: ['new1', 'new2'],
@@ -65,7 +71,11 @@ describe('convertValue', () => {
     });
     // The next row reuses the options the first one created (one option per distinct name).
     expect(fromText('b, c', 'multi_select', c)).toEqual({ value: ['new2', 'new3'], newOptions: [{ id: 'new3', name: 'c', color: 'default' }] });
-    expect(fromText('Acil, Orta', 'select', ctx())).toEqual({ value: 'new1', newOptions: [{ id: 'new1', name: 'Acil', color: 'default' }] });
+    // An option name has no comma: the whole text stays one option, its commas full-width.
+    expect(fromText('  Acil, Orta ', 'select', ctx())).toEqual({ value: 'new1', newOptions: [{ id: 'new1', name: 'Acil\uFF0C Orta', color: 'default' }] });
+    expect(fromText('Acil', 'status', ctx())).toEqual({ value: 'new1', newOptions: [{ id: 'new1', name: 'Acil', color: 'default' }] });
+    // Option names from text follow the name rules: invisible characters dropped, NFC.
+    expect(fromText('Dur\u200Bum, I\u0307ş', 'multi_select', ctx()).newOptions!.map((o) => o.name)).toEqual(['Durum', 'İş']);
     expect(fromText('  ', 'select').value).toBeNull();
   });
 
@@ -106,6 +116,16 @@ describe('convertValue', () => {
     expect(fromText('deniz kaya, ECE@ornek.test, Bilinmeyen', 'people').value).toEqual([USERS[0].id, USERS[1].id]);
     expect(fromText('Deniz', 'people').value).toBeNull();
     expect(conv(PROPS.created_by, to('people'), USERS[1].id).value).toEqual([USERS[1].id]);
+    // Case folding is not locale-sensitive: ASCII I matches i, and İ, I, ı, i are one letter.
+    expect(fromText('ILKER@ORNEK.TEST', 'people').value).toEqual([USERS[2].id]);
+    expect(fromText('irmak', 'people').value).toEqual([USERS[2].id]);
+    expect(fromText('IŞIK', 'people').value).toEqual([USERS[3].id]);
+  });
+
+  it('a script address never becomes a url value', () => {
+    expect(fromText('javascript:alert(1)', 'url').value).toBeNull();
+    expect(fromText(' DATA:text/html,x', 'url').value).toBeNull();
+    expect(fromText('javascript:alert(1)', 'phone').value).toBe('javascript:alert(1)');
   });
 
   it('number → checkbox: non-zero is true', () => {
@@ -122,8 +142,9 @@ describe('convertValue', () => {
   });
 
   it('the title property is never converted', () => {
-    expect(() => conv(PROPS.title, to('rich_text'), 'Ad')).toThrow('title_property_fixed');
-    expect(() => conv(PROPS.rich_text, to('title'), rich('Ad'))).toThrow('title_property_fixed');
+    expect(convertValue(PROPS.title, to('rich_text'), 'Ad', ctx())).toEqual({ ok: false, code: 'title_property_fixed' });
+    expect(convertValue(PROPS.rich_text, to('title'), rich('Ad'), ctx())).toEqual({ ok: false, code: 'title_property_fixed' });
+    expect(convertValue(PROPS.rich_text, to('url'), rich('x'), ctx())).toEqual({ ok: true, value: 'x' });
   });
 
   it('an empty value stays empty', () => {

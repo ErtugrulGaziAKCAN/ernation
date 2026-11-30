@@ -1,10 +1,11 @@
 // Values for AI agents (MCP, Task 8): names instead of ids. Options by name, people by email,
-// relations as page links, rich text as ErNation inline markdown, uploaded files as full links.
+// relations as page links, rich text as ErNation inline markdown, uploaded files as full links,
+// unique_id as Notion's `{ prefix, number }` (prefix null when the property has none).
 import { inlineToMarkdown, markdownToInline } from '../blocks/markdown-inline';
 import type { InlineContent } from '../blocks/types';
-import type { ConvertCtx } from './convert';
+import { parseDatePoint, parseDateText, type ConvertCtx } from './convert';
 import type { DisplayCtx } from './display';
-import { isObj } from './schema';
+import { foldCase, isObj } from './schema';
 import { READ_ONLY_TYPES, type PropertyDef } from './types';
 import { isUuid, normalizeValue, parseDateValue, type ValueResult } from './values';
 
@@ -78,7 +79,8 @@ export function toAgentValue(prop: PropertyDef, value: unknown, ctx: AgentCtx): 
     case 'place':
       return isObj(value) ? { name: value.name, address: value.address, lat: value.lat, lng: value.lng } : null;
     case 'unique_id':
-      return Number.isInteger(value) ? (prop.config.prefix ? `${prop.config.prefix}-${value}` : value) : null;
+      // Notion's API shape, with or without a prefix.
+      return Number.isInteger(value) ? { prefix: prop.config.prefix, number: value } : null;
     case 'created_time':
     case 'last_edited_time':
       return typeof value === 'number' && Number.isFinite(value) ? new Date(value).toISOString() : null;
@@ -88,7 +90,31 @@ export function toAgentValue(prop: PropertyDef, value: unknown, ctx: AgentCtx): 
   }
 }
 
-const UUID_IN = /([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\/?(?:[?#].*)?$/i;
+// A page id at the end of an id or link: dashed, or Notion's 32 hex digits (`…/Baslik-<32 hex>`).
+const ID_AT_END = /(?:^|[^0-9a-f])([0-9a-f]{8}-?[0-9a-f]{4}-?[0-9a-f]{4}-?[0-9a-f]{4}-?[0-9a-f]{12})\/?(?:[?#].*)?$/i;
+
+/** The page id an agent's id or link names, dashed and lower-case; null when none. */
+export function pageIdOf(s: string): string | null {
+  const hex = ID_AT_END.exec(s.trim())?.[1]?.replace(/-/g, '').toLowerCase();
+  if (!hex || hex.length !== 32) return null;
+  const id = `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+  return isUuid(id) ? id : null;
+}
+
+/** An agent's date point: seconds dropped, an offset or Z turned into UTC (the value's zone then is none). */
+function agentDate(v: Record<string, unknown>): Record<string, unknown> {
+  const out = { ...v };
+  let zoned = false;
+  for (const k of ['start', 'end'] as const) {
+    if (typeof v[k] !== 'string') continue;
+    const p = parseDatePoint((v[k] as string).trim());
+    if (!p) continue; // left as written: normalizeValue refuses it
+    out[k] = p.value;
+    zoned ||= p.zoned;
+  }
+  if (zoned) out.tz = null;
+  return out;
+}
 const asList = (v: unknown): unknown[] => (Array.isArray(v) ? v : typeof v === 'string' ? v.split(',').map((s) => s.trim()).filter(Boolean) : [v]);
 
 class Unknown extends Error {}
@@ -109,21 +135,21 @@ function storedShape(prop: PropertyDef, input: unknown, ctx: ConvertCtx & { orig
     }
     case 'people':
       return asList(input).map((x) => {
-        const s = typeof x === 'string' ? x.trim().toLowerCase() : '';
-        const u = ctx.users.find((u) => u.id === s || u.email.toLowerCase() === s);
+        const s = typeof x === 'string' ? foldCase(x.trim()) : '';
+        const u = ctx.users.find((u) => u.id === s || foldCase(u.email) === s);
         if (!u) throw new Unknown();
         return u.id;
       });
     case 'relation':
       return asList(input).map((x) => {
         const s = isObj(x) ? x.id : x;
-        const m = typeof s === 'string' ? UUID_IN.exec(s.trim()) : null;
-        const id = m?.[1]?.toLowerCase();
-        if (!id || !isUuid(id)) throw new Unknown();
+        const id = typeof s === 'string' ? pageIdOf(s) : null;
+        if (!id) throw new Unknown();
         return id;
       });
     case 'date':
-      return typeof input === 'string' ? { start: input.trim(), end: null, tz: null } : input;
+      if (typeof input === 'string') return parseDateText(input) ?? input;
+      return isObj(input) ? agentDate(input) : input;
     case 'files': {
       const own = ctx.origin ? `${ctx.origin}/api/files/` : null;
       return Array.isArray(input)

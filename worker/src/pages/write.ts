@@ -1,4 +1,4 @@
-import { betweenRandom, COVER_COLORS, COVER_GRADIENT_COUNT, ICON_COLORS, isPositionKey, MAX_POSITION_KEY, normalizeForSearch, type Level } from '@ernation/shared';
+import { betweenRandom, COVER_COLORS, COVER_GRADIENT_COUNT, ICON_COLORS, isPositionKey, MAX_POSITION_KEY, MAX_TITLE, normalizeForSearch, type Level } from '@ernation/shared';
 import { cleanLabel, fail } from '../auth/http';
 import type { ErrorCode } from '@ernation/shared';
 import type { AuthUser } from '../auth/session';
@@ -15,7 +15,6 @@ import { pageDetailJson, pageJson } from './tree';
 // the read and the write cannot slip through; a guard that fails gives 409.
 // Every write appends its change rows in the same batch (changes.ts).
 
-const MAX_TITLE = 2000;
 const MAX_ICON = 100;
 const MAX_COVER = 2048;
 const EDIT = rankOf('edit');

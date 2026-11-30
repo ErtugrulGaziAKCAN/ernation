@@ -135,7 +135,8 @@ describe('agent format', () => {
       { name: 'taslak.pdf', url: 'https://ernation.test/api/files/7c1e2f30-4a5b-4c6d-8e9f-0a1b2c3d4e5f/c0000000-0000-4000-8000-000000000001' },
     ]);
     expect(toAgentValue(PROPS.relation, row.ilgili01, actx)).toEqual([`https://ernation.test/p/${ROW_IDS[1]}`, `https://ernation.test/p/${ROW_IDS[2]}`]);
-    expect(toAgentValue(PROPS.unique_id, 7, actx)).toBe('GRV-7');
+    expect(toAgentValue(PROPS.unique_id, 7, actx)).toEqual({ prefix: 'GRV', number: 7 });
+    expect(toAgentValue({ ...PROPS.unique_id, config: { prefix: null } }, 7, actx)).toEqual({ prefix: null, number: 7 });
     expect(toAgentValue(PROPS.created_time, Date.parse('2026-12-01T07:00:00Z'), actx)).toBe('2026-12-01T07:00:00.000Z');
     expect(toAgentValue(PROPS.created_by, USERS[1].id, actx)).toBe('ece@ornek.test');
     expect(toAgentValue(PROPS.formula, { t: 'list', v: [{ t: 'number', v: 1 }, { t: 'date', v: day('2026-12-01') }] }, actx))
@@ -156,11 +157,23 @@ describe('agent format', () => {
     expect(fromAgentValue(PROPS.status, 'Yok', cctx())).toEqual({ ok: false, code: 'invalid_status_option', params: { option: 'Yok' } });
     expect(ok(PROPS.multi_select, ['test', 'yeni']).value).toEqual(['tag-test', 'new1']);
     expect(ok(PROPS.people, ['ECE@ornek.test', USERS[0].id]).value).toEqual([USERS[1].id, USERS[0].id]);
+    expect(ok(PROPS.people, 'ILKER@ORNEK.TEST').value).toEqual([USERS[2].id]);
     expect(fromAgentValue(PROPS.people, ['kimse@ornek.test'], cctx())).toEqual({ ok: false, code: 'invalid_property_value', params: { property: 'Sorumlu' } });
     expect(ok(PROPS.relation, [ROW_IDS[1], `https://ernation.test/p/${ROW_IDS[2].toUpperCase()}`]).value).toEqual([ROW_IDS[1], ROW_IDS[2]]);
+    // Notion-style links and ids: 32 hex digits, after a title slug or alone.
+    const hex = (id: string) => id.replace(/-/g, '');
+    expect(ok(PROPS.relation, [`https://www.notion.so/ornek/Proje-A-${hex(ROW_IDS[3])}?pvs=4`, hex(ROW_IDS[4])]).value).toEqual([ROW_IDS[3], ROW_IDS[4]]);
+    expect(fromAgentValue(PROPS.relation, [`${hex(ROW_IDS[3])}ab`], cctx()).ok).toBe(false);
     expect(ok(PROPS.rich_text, 'İlk taslak **hazır**').value).toEqual(ROWS[0]!.props.aciklama);
     expect(ok(PROPS.date, '2026-12-01').value).toEqual(day('2026-12-01'));
     expect(ok(PROPS.date, { start: '2026-12-01T09:00', tz: 'Europe/Istanbul' }).value).toEqual(day('2026-12-01T09:00', null, 'Europe/Istanbul'));
+    // Seconds are dropped; a Z or an offset gives a UTC time.
+    expect(ok(PROPS.date, '2026-12-01T10:00:00Z').value).toEqual(day('2026-12-01T10:00'));
+    expect(ok(PROPS.date, '2026-12-01T10:00:30.5+03:00').value).toEqual(day('2026-12-01T07:00'));
+    expect(ok(PROPS.date, { start: '2026-12-01T09:00:59', tz: 'Europe/Istanbul' }).value).toEqual(day('2026-12-01T09:00', null, 'Europe/Istanbul'));
+    expect(ok(PROPS.date, { start: '2026-12-01T09:00:00-05:00', end: '2026-12-01T15:00:00Z', tz: 'Europe/Istanbul' }).value)
+      .toEqual(day('2026-12-01T14:00', '2026-12-01T15:00'));
+    expect(fromAgentValue(PROPS.date, '1 Aralık', cctx()).ok).toBe(false);
     expect(ok(PROPS.files, [{ name: 'a.pdf', url: 'https://ornek.test/a.pdf' }]).value).toEqual([{ name: 'a.pdf', url: 'https://ornek.test/a.pdf' }]);
     // A link to an uploaded file of this workspace is stored as its path again.
     expect(ok(PROPS.files, [{ name: 'b.png', url: `https://ernation.test/api/files/${FILE}` }]).value).toEqual([{ name: 'b.png', url: `/api/files/${FILE}` }]);

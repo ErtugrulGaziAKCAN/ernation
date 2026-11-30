@@ -7,6 +7,8 @@ export const DB_ID = '7c1e2f30-4a5b-4c6d-8e9f-0a1b2c3d4e5f';
 export const USERS = [
   { id: 'a1b2c3d4-0000-4000-8000-000000000001', name: 'Deniz Kaya', email: 'deniz@ornek.test' },
   { id: 'a1b2c3d4-0000-4000-8000-000000000002', name: 'Ece Yıldız', email: 'ece@ornek.test' },
+  { id: 'a1b2c3d4-0000-4000-8000-000000000003', name: 'Irmak', email: 'ilker@ornek.test' },
+  { id: 'a1b2c3d4-0000-4000-8000-000000000004', name: 'Işık', email: 'isik@ornek.test' },
 ] as const;
 
 export const ROW_IDS = [

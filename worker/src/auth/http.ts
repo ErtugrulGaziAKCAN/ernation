@@ -1,6 +1,6 @@
 import type { Context } from 'hono';
 import { HTTPException } from 'hono/http-exception';
-import { errorMessage, type ErrorCode, type ErrorParams } from '@ernation/shared';
+import { cleanLabel, errorMessage, stripInvisible, type ErrorCode, type ErrorParams } from '@ernation/shared';
 
 /** The JSON body of an error: the Turkish text, its code and the params the text was filled from. */
 export function errorBody(code: ErrorCode, params?: ErrorParams): { error: string; code: ErrorCode; params?: ErrorParams } {
@@ -30,11 +30,6 @@ export function normalizeEmail(v: unknown): string | null {
   return e.length <= 254 && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(e) ? e : null;
 }
 
-/** Drops control (Cc) and format (Cf, e.g. bidi overrides) characters, keeping U+200D so ZWJ emoji stay whole. */
-function stripInvisible(v: string): string {
-  return v.replace(/[\p{Cc}\p{Cf}]/gu, (ch) => (ch === '\u200D' ? ch : ''));
-}
-
 /** A display name without control characters, at most 100 code points (emoji stay whole); null if empty. */
 export function cleanName(v: unknown): string | null {
   if (typeof v !== 'string') return null;
@@ -42,12 +37,8 @@ export function cleanName(v: unknown): string | null {
   return n || null;
 }
 
-/** Text without control characters, trimmed; null when empty or longer than `max` code points. */
-export function cleanLabel(v: unknown, max: number): string | null {
-  if (typeof v !== 'string') return null;
-  const n = stripInvisible(v).trim();
-  return n && Array.from(n).length <= max ? n : null;
-}
+/** Text without control characters, trimmed (shared/src/labels.ts: the database model uses the same rule). */
+export { cleanLabel };
 
 /** Multi-line text: control characters other than line breaks and tabs dropped, trimmed; null when empty or longer than `max` code points. */
 export function cleanText(v: unknown, max: number): string | null {

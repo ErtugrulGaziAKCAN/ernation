@@ -3,6 +3,7 @@
 // which name an existing option or become a new one.
 import { parseInline } from '../blocks/validate';
 import type { InlineContent } from '../blocks/types';
+import { cleanLabel, MAX_TITLE, stripInvisible } from '../labels';
 import { charCount, cleanName, clip, isObj } from './schema';
 import {
   MAX_LIST,
@@ -24,14 +25,16 @@ export type ValueResult =
   | { ok: true; value: unknown; newOptions?: Option[] }
   | { ok: false; code: 'invalid_property_value' | 'property_read_only' | 'invalid_status_option'; params?: Record<string, string> };
 
-/** A row title (`pages.title`), as the page routes allow. */
-export const MAX_TITLE_CHARS = 2000;
 /** A file name in a files value. */
 export const MAX_FILE_NAME_CHARS = 255;
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 /** An uploaded file of this workspace: `/api/files/<page id>/<file id>`. */
 const OWN_FILE = /^\/api\/files\/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+/** Address schemes that run code or embed content when opened: never stored as a url value. */
+const SCRIPT_URL = /^(?:javascript|data|vbscript):/i;
+/** Whether `text` opens as a javascript:, data: or vbscript: address (spaces and invisible characters ignored, as browsers do). */
+export const isScriptUrl = (text: string) => SCRIPT_URL.test(text.replace(/[\s\p{Cc}\p{Cf}]/gu, ''));
 const DATE = /^(\d{4})-(\d{2})-(\d{2})$/;
 const DATE_TIME = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})$/;
 
@@ -176,11 +179,15 @@ function files(v: unknown): FileValue[] | null {
 function normalize(prop: PropertyDef, v: unknown, ctx: ValueCtx): { value: unknown; newOptions?: Option[] } {
   switch (prop.type) {
     case 'title':
-      return { value: isText(v, MAX_TITLE_CHARS) ? v : bad() };
+      // As the page routes write `pages.title` (cleanLabel), plus NFC; '' is an untitled row.
+      if (typeof v !== 'string') bad();
+      if (stripInvisible(v as string).trim() === '') return { value: '' };
+      return { value: cleanLabel((v as string).normalize('NFC'), MAX_TITLE) ?? bad() };
     case 'rich_text': {
       const items = parseInline(v) ?? bad();
       if (inlineChars(items) > MAX_TEXT_CHARS) bad();
-      return { value: items.length > 0 ? items : null };
+      // Only empty runs is no text.
+      return { value: items.some((i) => i.type !== 'text' || i.text !== '') ? items : null };
     }
     case 'number':
       return { value: typeof v === 'number' && Number.isFinite(v) ? v : bad() };
@@ -210,9 +217,12 @@ function normalize(prop: PropertyDef, v: unknown, ctx: ValueCtx): { value: unkno
       return { value: typeof v === 'boolean' ? v : bad() };
     case 'url':
     case 'email':
-    case 'phone':
+    case 'phone': {
       if (!isText(v)) bad();
-      return { value: v === '' ? null : v };
+      const text = (v as string).trim();
+      if (prop.type === 'url' && isScriptUrl(text)) bad();
+      return { value: text === '' ? null : text };
+    }
     case 'place':
       return { value: place(v) };
     default:
