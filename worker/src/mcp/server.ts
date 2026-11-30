@@ -1,8 +1,7 @@
 import { createMcpHandler } from 'agents/mcp/server';
 import { McpServer, preloadSchemas, type McpRequestContext } from '@modelcontextprotocol/server';
 import pkg from '../../package.json';
-import { ACCESS_TOKEN, userFromTokenHash, type AuthUser } from '../auth/session';
-import { sha256Hex } from '../auth/crypto';
+import { userFromTokenHash, type AuthUser } from '../auth/session';
 import { errorBody } from '../auth/http';
 import type { Env } from '../env';
 import { userFromGrant } from '../oauth/connections';
@@ -58,9 +57,9 @@ function cachedSchema(schema: unknown) {
 }
 const WIRE_SCHEMAS = new Map(TOOLS.map((t) => [t.name, cachedSchema(t.inputSchema)]));
 
-// Warm-up at isolate start (counted against the startup limit, not a request's
-// 10 ms): the SDK builds its protocol schemas lazily and our tools' JSON
-// Schemas are computed on first use; without this the first MCP request of an
+// Warm-up when this module is first loaded (oauth/provider.ts imports it on the isolate's first
+// /mcp request, so other routes never pay for it; Plan 4 Task 0), not on every request.
+// The SDK builds its protocol schemas lazily and our tools' JSON Schemas are computed on first use; without this the first MCP request of an
 // isolate measured ~20 ms of CPU (worker/bench/mcp-cpu.mjs).
 preloadSchemas();
 for (const s of WIRE_SCHEMAS.values()) s['~standard'].jsonSchema.input({ target: 'draft-2020-12' });
@@ -180,10 +179,3 @@ export const mcpApi = {
     }
   },
 };
-
-/** resolveExternalToken: an `ern_` access token becomes props the MCP handler resolves (no D1 call here). */
-export async function resolveAccessToken({ token, request }: { token: string; request: Request }) {
-  if (!ACCESS_TOKEN.test(token)) return null;
-  const props: McpProps = { kind: 'token', hash: await sha256Hex(token) };
-  return { props, audience: `${new URL(request.url).origin}/mcp` };
-}
