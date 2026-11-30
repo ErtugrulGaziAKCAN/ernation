@@ -32,4 +32,8 @@ describe('subpageEffects (F7: a subpage block is its page)', () => {
     expect(subpageEffects([ch('move', sub('p1'))], none, none)).toEqual({ trash: [], restore: [] });
     expect(subpageEffects([ch('delete', sub('p1'))], none, new Set(['p1']))).toEqual({ trash: [], restore: [] });
   });
+
+  it('deleting one of two blocks of the same page (a "Çoğalt" copy) keeps the page', () => {
+    expect(subpageEffects([ch('delete', sub('p1'))], none, none, (id) => id === 'p1')).toEqual({ trash: [], restore: [] });
+  });
 });

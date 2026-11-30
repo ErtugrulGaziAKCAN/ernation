@@ -1,4 +1,4 @@
-import { expect, type Page } from '@playwright/test';
+import { expect, type Page, type WebSocketRoute } from '@playwright/test';
 import { en } from '../../web/src/i18n/en';
 import { tr, type Messages } from '../../web/src/i18n/tr';
 import { apiIn, MEMBER, OWNER } from '../helpers';
@@ -517,19 +517,20 @@ export const SCREENS: Screen[] = [
     },
   },
   {
-    // Leaving a page whose edit the room has not confirmed (F2): its "sv?" questions are held back here.
+    // Leaving a page whose edit the room has not confirmed while it is not connected (F2): the
+    // first socket reaches the room; the test closes it after an edit, and the reconnects reach
+    // nothing (no network error), so the room stays "reconnecting".
     name: 'leave-confirm',
     who: 'owner',
     open: async (page, ctx) => {
+      const sockets: WebSocketRoute[] = [];
       await page.routeWebSocket('**/api/rooms/**', (ws) => {
-        const server = ws.connectToServer();
-        ws.onMessage((m) => {
-          if (typeof m === 'string' && m.includes('"sv?"')) return;
-          server.send(m);
-        });
+        if (sockets.push(ws) === 1) ws.connectToServer();
       });
       await menusPage(page, ctx, 'Toplantı notları burada duruyor.');
       await page.keyboard.type(' Ek');
+      await sockets[0]!.close({ code: 4000, reason: 'sweep' });
+      await expect(page.getByTestId('room-reconnecting')).toBeVisible();
       await page.keyboard.press('Control+KeyT');
       await expect(page.getByRole('dialog', { name: ctx.m.unsynced.title })).toBeVisible();
     },

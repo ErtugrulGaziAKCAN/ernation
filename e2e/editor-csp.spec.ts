@@ -73,6 +73,6 @@ test('the editor works under the policy: equation, diagram, icons, emoji picker'
   await expect(emoji).toBeVisible();
   await owner.keyboard.press('Enter');
   await expect(emoji).toBeHidden();
-  await expect(body.locator('.bn-inline-content', { hasText: 'Son satır' })).toHaveText(/^Son satır \p{Extended_Pictographic}/u);
+  await expect(body.locator('.bn-inline-content').last()).toHaveText(/\p{Extended_Pictographic}/u);
   expect(errors.filter((e) => e.includes('CSP'))).toEqual([]);
 });

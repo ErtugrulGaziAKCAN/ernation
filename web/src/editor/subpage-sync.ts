@@ -25,10 +25,15 @@ function subpagesIn(block: ChangedBlock, into: Set<string>): Set<string> {
 /**
  * The pages one editor change trashes and restores: subpage blocks this person deleted (not
  * inserted again in the same change, which is a move inside the page) are trashed, unless their
- * block was carried away (`leaving`); subpage blocks that came back whose page this editor
+ * block was carried away (`leaving`) or another block of the page is still there (`stillLinked`); subpage blocks that came back whose page this editor
  * trashed (`trashedHere`) are restored. Remote changes count for nothing.
  */
-export function subpageEffects(changes: BlockChange[], trashedHere: ReadonlySet<string>, leaving: ReadonlySet<string>): { trash: string[]; restore: string[] } {
+export function subpageEffects(
+  changes: BlockChange[],
+  trashedHere: ReadonlySet<string>,
+  leaving: ReadonlySet<string>,
+  stillLinked: (pageId: string) => boolean = () => false,
+): { trash: string[]; restore: string[] } {
   const deleted = new Set<string>();
   const inserted = new Set<string>();
   for (const c of changes) {
@@ -36,7 +41,8 @@ export function subpageEffects(changes: BlockChange[], trashedHere: ReadonlySet<
     if (c.type === 'delete') subpagesIn(c.block, deleted);
     else if (c.type === 'insert') subpagesIn(c.block, inserted);
   }
-  const trash = [...deleted].filter((id) => !inserted.has(id) && !leaving.has(id));
+  // Another block of the same page left in the page (a "Çoğalt" copy): the page stays.
+  const trash = [...deleted].filter((id) => !inserted.has(id) && !leaving.has(id) && !stillLinked(id));
   const restore = [...inserted].filter((id) => !deleted.has(id) && trashedHere.has(id));
   return { trash, restore };
 }
@@ -55,7 +61,10 @@ export function markSubpageLeaving(pageId: string): () => void {
 /** Follows this person's changes in `editor` and trashes / restores the pages of subpage blocks. */
 export function watchSubpageBlocks(editor: AnyEditor): () => void {
   return editor.onChange((_e, ctx) => {
-    const { trash, restore } = subpageEffects(ctx.getChanges() as unknown as BlockChange[], trashedHere, leaving);
+    let linked: Set<string> | null = null;
+    const stillLinked = (id: string) =>
+      (linked ??= subpagesIn({ type: 'root', props: {}, children: editor.document as unknown as ChangedBlock[] }, new Set())).has(id);
+    const { trash, restore } = subpageEffects(ctx.getChanges() as unknown as BlockChange[], trashedHere, leaving, stillLinked);
     for (const id of trash) {
       trashedHere.add(id);
       api.trashPage(id).then(

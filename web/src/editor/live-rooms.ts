@@ -7,7 +7,7 @@ import { openRoom, type Room } from './room';
 // nothing; then it closes and its IndexedDB copy is deleted. Taking a page again while its room is
 // still open reuses it. A room that ended (no access, page deleted) closes at once, copy deleted.
 
-type Live = { room: Room; users: number; off: () => void };
+type Live = { room: Room; users: number; off: () => void; unlock: () => void };
 const live = new Map<string, Live>();
 let owner: string | null = null;
 
@@ -26,17 +26,17 @@ export function acquireRoom(pageId: string): Room {
     if (had.room.provider.awareness.getLocalState() === null) had.room.provider.awareness.setLocalState({});
     return had.room;
   }
-  const room = openRoom(pageId, owner ? { persistAs: localCopyName(owner, pageId) } : {});
-  const entry: Live = { room, users: 1, off: () => {} };
+  const name = owner ? localCopyName(owner, pageId) : null;
+  const room = openRoom(pageId, name ? { persistAs: name } : {});
+  const entry: Live = { room, users: 1, off: () => {}, unlock: name ? holdShared(name) : () => {} };
   const follow = () => {
-    markUnsynced(pageId, room.pending.get() && !room.ended.get());
-    if (entry.users === 0 && (!room.pending.get() || room.ended.get())) close(pageId, entry);
+    const pending = room.pending.get() && !room.ended.get();
+    markUnsynced(pageId, { pending, atRisk: room.status.get() !== 'synced' });
+    if (entry.users === 0 && !pending) close(pageId, entry);
   };
-  const offPending = room.pending.subscribe(follow);
-  const offEnded = room.ended.subscribe(follow);
+  const offs = [room.pending.subscribe(follow), room.ended.subscribe(follow), room.status.subscribe(follow)];
   entry.off = () => {
-    offPending();
-    offEnded();
+    for (const off of offs) off();
   };
   live.set(pageId, entry);
   return room;
@@ -51,13 +51,25 @@ export function releaseRoom(pageId: string) {
   if (!entry.room.pending.get() || entry.room.ended.get()) close(pageId, entry);
 }
 
+/**
+ * A shared Web Lock on the local copy while its room is open, so no tab's start-up clean-up
+ * (page/unsynced.ts `whileUnused`) deletes or sends a copy another tab is using. The release.
+ */
+function holdShared(name: string): () => void {
+  let release = () => {};
+  const held = new Promise<void>((r) => (release = r));
+  if (typeof navigator !== 'undefined' && navigator.locks) void navigator.locks.request(name, { mode: 'shared' }, () => held).catch(() => undefined);
+  return release;
+}
+
 function close(pageId: string, entry: Live) {
   live.delete(pageId);
   entry.off();
+  entry.unlock();
   // Edits the room refuses (read-only now) stay on the device: a later visit with the right to
   // write sends them. Delivered ones, or an ended room's, need no copy.
-  const keepLocal = entry.room.unsynced.get() && !entry.room.ended.get();
-  markUnsynced(pageId, false);
+  const keepLocal = entry.room.keepsLocal() && !entry.room.ended.get();
+  markUnsynced(pageId, { pending: false, atRisk: false });
   entry.room.destroy({ keepLocal });
 }
 

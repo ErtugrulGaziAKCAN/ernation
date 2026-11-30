@@ -87,6 +87,12 @@ describe('room status', () => {
 describe('room messages', () => {
   it('reads the room’s custom messages and drops anything else', () => {
     expect(parseRoomMessage('{"type":"readonly"}')).toEqual({ type: 'readonly' });
+    // Refused at the room's in-memory cap (F6): the client also drops its local copy.
+    expect(parseRoomMessage('{"type":"readonly","full":true}')).toEqual({ type: 'readonly', full: true });
+    expect(parseRoomMessage('{"type":"readonly","full":"yes"}')).toEqual({ type: 'readonly' });
+    // The room's state vector answer (F2).
+    expect(parseRoomMessage('{"type":"sv","id":3,"sv":"AQEC"}')).toEqual({ type: 'sv', id: 3, sv: new Map([[1, 2]]) });
+    expect(parseRoomMessage('{"type":"sv","id":"3","sv":"AQEC"}')).toBeNull();
     expect(parseRoomMessage('{"type":"writable"}')).toEqual({ type: 'writable' });
     expect(parseRoomMessage('{"type":"too_large"}')).toEqual({ type: 'too_large' });
     expect(parseRoomMessage('{"type":"fits"}')).toEqual({ type: 'fits' });

@@ -22,7 +22,8 @@ export type RoomStatus = 'connecting' | 'synced' | 'reconnecting';
 export type PageFont = 'default' | 'serif' | 'mono';
 export type PageMeta = { cover: string | null; locked: boolean; font: PageFont; small_text: boolean; full_width: boolean };
 export type RoomMessage =
-  | { type: 'readonly' | 'writable' | 'too_large' | 'fits' }
+  | { type: 'readonly'; full?: true }
+  | { type: 'writable' | 'too_large' | 'fits' }
   | ({ type: 'meta' } & PageMeta)
   | { type: 'sv'; id: number; sv: Map<number, number> };
 /** Why the room ended for good: the access was taken away, or the page was deleted. */
@@ -119,7 +120,9 @@ export function parseRoomMessage(text: string): RoomMessage | null {
   }
   if (!v || typeof v !== 'object' || Array.isArray(v)) return null;
   const m = v as Record<string, unknown>;
-  if (m.type === 'readonly' || m.type === 'writable' || m.type === 'too_large' || m.type === 'fits') return { type: m.type };
+  // `full`: the room refused this connection's update at its in-memory cap (F6).
+  if (m.type === 'readonly') return m.full === true ? { type: 'readonly', full: true } : { type: 'readonly' };
+  if (m.type === 'writable' || m.type === 'too_large' || m.type === 'fits') return { type: m.type };
   if (m.type === 'sv') {
     if (typeof m.id !== 'number' || typeof m.sv !== 'string') return null;
     try {
@@ -147,6 +150,8 @@ export type Room = {
   unsynced: Store<boolean>;
   /** Resolves once the IndexedDB copy (if any) is in the document. */
   loaded: Promise<void>;
+  /** Whether a copy on the device is worth keeping: edits not delivered that the room may still take (not ones it refused at its size cap). */
+  keepsLocal(): boolean;
   onCustom(cb: (msg: RoomMessage) => void): () => void;
   /** Ends the room; `keepLocal` keeps its IndexedDB copy (edits not delivered), else the copy is deleted. */
   destroy(opts?: { keepLocal?: boolean }): void;
@@ -328,6 +333,7 @@ export function openRoom(pageId: string, opts: { persistAs?: string } = {}): Roo
   window.addEventListener('pagehide', provider._unloadHandler);
   const { status, ended, lost, stop } = trackStatus(provider as unknown as ProviderEvents);
   const listeners = new Set<(msg: RoomMessage) => void>();
+  let refusedFull = false;
   const tracker = trackUnsynced(doc, {
     remoteOrigin: provider,
     status,
@@ -337,8 +343,13 @@ export function openRoom(pageId: string, opts: { persistAs?: string } = {}): Roo
     const msg = parseRoomMessage(text);
     if (!msg) return;
     if (msg.type === 'sv') return tracker.answer(msg.id, msg.sv);
-    // The room drops this connection's updates while it is read-only: nothing to wait for.
-    if (msg.type === 'readonly') tracker.pause(true);
+    // The room drops this connection's updates while it is read-only: nothing to wait for. Refused
+    // at its size cap, they could never be taken: the device's copy is not kept either (it would
+    // be refused again, and the page read-only again, at every visit).
+    if (msg.type === 'readonly') {
+      tracker.pause(true);
+      if (msg.full) refusedFull = true;
+    }
     else if (msg.type === 'writable') tracker.pause(false);
     for (const l of [...listeners]) l(msg);
   };
@@ -362,6 +373,7 @@ export function openRoom(pageId: string, opts: { persistAs?: string } = {}): Roo
     pending: tracker.pending,
     unsynced: tracker.unsynced,
     loaded: local ? local.whenSynced.then(() => undefined) : Promise.resolve(),
+    keepsLocal: () => tracker.unsynced.get() && !refusedFull,
     onCustom(cb) {
       listeners.add(cb);
       return () => listeners.delete(cb);

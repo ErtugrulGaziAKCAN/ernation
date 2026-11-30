@@ -1,12 +1,17 @@
 import { useSyncExternalStore } from 'react';
 
-// Pages with edits the room does not hold yet (F2), for the shell: the leave guard asks before
-// the page goes away, and the window asks before it closes (`beforeunload`; the desktop app shows
-// its own dialog for it). No Yjs here: the shell stays out of the editor chunk. live-rooms.ts
-// sets the pages; the list also stays in localStorage per account, so the next start sends the
-// edits a closed window kept on this device (`startUnsyncedFlush`) and deletes copies nobody needs.
+// Pages with edits the room does not hold yet (F2), for the shell. live-rooms.ts sets them:
+// - `pending`: edits sent or waiting that the room has not confirmed. Kept in localStorage per
+//   account, so the next start sends what a closed window kept on this device
+//   (`startUnsyncedFlush`), which also deletes copies nobody needs;
+// - `atRisk`: pending while the room is not connected (offline, reconnecting). Only these make the
+//   leave guard and the window ask (`beforeunload`; the desktop app shows its own dialog): while
+//   connected, an edit is on its way and the room stays open in the background until it lands,
+//   so leaving right after typing needs no question.
+// No Yjs here: the shell stays out of the editor chunk.
 
 const pages = new Set<string>();
+const marked = new Set<string>();
 const listeners = new Set<() => void>();
 let owner: string | null = null;
 let version = 0;
@@ -38,22 +43,27 @@ export function setUnsyncedOwner(uid: string | null) {
   owner = uid;
 }
 
-/** A page's edits became unsynced (true) or the room holds them all (false). */
-export function markUnsynced(pageId: string, on: boolean) {
-  if (on === pages.has(pageId)) return;
-  if (on) pages.add(pageId);
-  else pages.delete(pageId);
-  if (owner) {
-    const marker = readMarker(owner);
-    if (on) marker.add(pageId);
-    else marker.delete(pageId);
-    writeMarker(owner, marker);
+/** A page's edits: `pending` the room has not confirmed them, `atRisk` and it is not connected either. */
+export function markUnsynced(pageId: string, state: { pending: boolean; atRisk: boolean }) {
+  if (state.pending !== marked.has(pageId)) {
+    if (state.pending) marked.add(pageId);
+    else marked.delete(pageId);
+    if (owner) {
+      const marker = readMarker(owner);
+      if (state.pending) marker.add(pageId);
+      else marker.delete(pageId);
+      writeMarker(owner, marker);
+    }
   }
+  const risk = state.pending && state.atRisk;
+  if (risk === pages.has(pageId)) return;
+  if (risk) pages.add(pageId);
+  else pages.delete(pageId);
   version++;
   for (const l of [...listeners]) l();
 }
 
-/** Whether page `pageId` (or any page, without one) has unsynced edits. */
+/** Whether page `pageId` (or any page, without one) has unsynced edits while its room is not connected. */
 export const hasUnsynced = (pageId?: string | null) => (pageId ? pages.has(pageId) : pages.size > 0);
 
 export function useUnsynced(pageId: string | null): boolean {
@@ -80,22 +90,39 @@ export function onBeforeUnload(e: BeforeUnloadEvent) {
 if (typeof window !== 'undefined') window.addEventListener('beforeunload', onBeforeUnload);
 
 /**
- * At start, for account `uid`: local copies of pages not in its marker are deleted (a window
- * closed while everything was synced leaves one); the pages in it are opened in the background
- * (live-rooms.ts, the editor chunk) until the room holds their edits.
+ * Runs `fn` only while no tab of this browser uses the local copy `name` (an open room holds a
+ * shared Web Lock of that name, live-rooms.ts); false when one does, or without Web Locks.
+ */
+export async function whileUnused(name: string, fn: () => void | Promise<void>): Promise<boolean> {
+  if (typeof navigator === 'undefined' || !navigator.locks) return false;
+  return navigator.locks.request(name, { mode: 'exclusive', ifAvailable: true }, async (lock) => {
+    if (!lock) return false;
+    await fn();
+    return true;
+  });
+}
+
+/**
+ * At start, for account `uid`: local copies no tab uses and not in its marker are deleted (a
+ * window closed while everything was synced leaves one); the marked ones no tab has open are
+ * opened in the background (live-rooms.ts, the editor chunk) until the room holds their edits.
+ * Another tab's open copy is never touched.
  */
 export async function startUnsyncedFlush(uid: string, open = () => import('../editor/live-rooms')): Promise<void> {
   if (typeof indexedDB === 'undefined') return;
   const pending = readMarker(uid);
   const prefix = localCopyName(uid, '');
+  const flush: string[] = [];
   try {
     const dbs = (await indexedDB.databases?.()) ?? [];
     for (const d of dbs) {
       const id = d.name?.startsWith(prefix) ? d.name.slice(prefix.length) : null;
-      if (id && !pending.has(id) && !pages.has(id)) indexedDB.deleteDatabase(d.name!);
+      if (!id || marked.has(id)) continue;
+      if (pending.has(id)) await whileUnused(d.name!, () => void flush.push(id));
+      else await whileUnused(d.name!, () => void indexedDB.deleteDatabase(d.name!));
     }
   } catch {
-    // No list of databases (an old browser): nothing to clean.
+    // No list of databases (an old browser): nothing to clean or send.
   }
-  if (pending.size) (await open()).flushStoredRooms([...pending]);
+  if (flush.length) await (await open()).flushStoredRooms(flush);
 }

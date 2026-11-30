@@ -129,15 +129,20 @@ describe('leave guard', () => {
 });
 
 describe('the shell side', () => {
-  it('beforeunload asks only while some page has unsynced edits', () => {
+  it('beforeunload and the leave guard ask only while some page has unconfirmed edits and no connection', () => {
     const e = { preventDefault: vi.fn(), returnValue: undefined as unknown } as unknown as BeforeUnloadEvent;
     onBeforeUnload(e);
     expect(e.preventDefault).not.toHaveBeenCalled();
-    markUnsynced('p1', true);
+    // Connected: the edit is on its way (the room stays open in the background until confirmed).
+    markUnsynced('p1', { pending: true, atRisk: false });
+    expect(hasUnsynced('p1')).toBe(false);
+    onBeforeUnload(e);
+    expect(e.preventDefault).not.toHaveBeenCalled();
+    markUnsynced('p1', { pending: true, atRisk: true });
     expect(hasUnsynced('p1')).toBe(true);
     onBeforeUnload(e);
     expect(e.preventDefault).toHaveBeenCalled();
-    markUnsynced('p1', false);
+    markUnsynced('p1', { pending: false, atRisk: true });
     expect(hasUnsynced()).toBe(false);
   });
 });
