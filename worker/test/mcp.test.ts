@@ -425,6 +425,14 @@ describe('page content', () => {
       return c.includes(kids.pages[0].id) && c.includes(kids.pages[1].id);
     }, 3000, 'the subpage blocks');
     expect((await ok(memberToken, 'fetch', { id: kids.pages[1].id })).content).toBe('Alt içerik');
+    // move-pages moves the subpage block along (F7): out of the old parent's body, into the new one's.
+    const other = r.pages[0].id;
+    await ok(memberToken, 'move-pages', { ids: [kids.pages[0].id], parent: { type: 'page', id: other } });
+    await until(async () => {
+      const oldBody = (await ok(memberToken, 'fetch', { id: parent })).content as string;
+      const newBody = (await ok(memberToken, 'fetch', { id: other })).content as string;
+      return !oldBody.includes(kids.pages[0].id) && newBody.includes(kids.pages[0].id);
+    }, 3000, 'the subpage block moving');
     // One body over the limit fails the schema (maxLength is advertised); together the bodies may not pass it either.
     expect((await call(memberToken, 'create-pages', { parent: { type: 'private' }, pages: [{ title: 'Çok', content: 'a'.repeat(200_001) }] })).isError).toBe(true);
     const before = await env.DB.prepare('SELECT COUNT(*) AS n FROM pages').first<number>('n');

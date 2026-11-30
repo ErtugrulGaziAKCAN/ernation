@@ -1,5 +1,5 @@
 import {
-  blocksToMarkdown, copyFragment, FRAGMENT, markdownToBlocks, MAX_CONTENT_JSON_BYTES, MAX_MARKDOWN_CHARS, parseBlocks, readBlocks, structureProblem, writeBlocks,
+  blocksToMarkdown, copyFragment, FRAGMENT, hasSubpageBlock, markdownToBlocks, removeSubpageBlocks, MAX_CONTENT_JSON_BYTES, MAX_MARKDOWN_CHARS, parseBlocks, readBlocks, structureProblem, writeBlocks,
   type Block,
 } from '@ernation/shared';
 import * as decoding from 'lib0/decoding';
@@ -57,7 +57,13 @@ const NOTHING: Run = { flushed: false, snapshot: false, copy: 'none' };
 export type WriteContentRequest = {
   /** The page id, the room's name: the caller uses a plain stub (one call, no `getServerByName`) and the room names itself. */
   pageId: string;
-  mode: 'replace' | 'append';
+  /**
+   * `link_subpage` / `unlink_subpage` (F7): page `subpage.pageId` moved under this page or away
+   * from it, so its subpage block is added (only if the page has none) or every one removed.
+   */
+  mode: 'replace' | 'append' | 'link_subpage' | 'unlink_subpage';
+  /** The child page of `link_subpage` / `unlink_subpage`, and the block's label. */
+  subpage?: { pageId: string; label?: string };
   /** ErNation markdown (converted in the room, so the Worker's CPU stays small)… */
   markdown?: string;
   /** …or BlockNote blocks, untrusted JSON checked here. Exactly one of the two. */
@@ -876,30 +882,56 @@ export class PageRoom extends YServer {
     if (req.ifUnchangedSince !== undefined && this.clock.lastEditAt > req.ifUnchangedSince) {
       return { ok: false, code: 'page_conflict', ...this.currentMarkdown() };
     }
-    let blocks: Block[] | null;
-    if (typeof req.markdown === 'string' && req.blocks === undefined) {
-      if (req.markdown.length > MAX_MARKDOWN_CHARS) return { ok: false, code: 'content_too_large' };
-      blocks = markdownToBlocks(req.markdown, () => crypto.randomUUID());
-    } else if (req.markdown === undefined && Array.isArray(req.blocks)) {
-      blocks = parseBlocks(req.blocks);
-    } else blocks = null;
-    if (blocks === null || structureProblem(blocks) !== null) return { ok: false, code: 'invalid_content' };
-    let current: Block[] = [];
-    if (req.mode === 'append') {
-      try {
-        current = readBlocks(this.document);
-      } catch (e) {
-        // A document the room cannot read is never copied to D1: an append would not reach it.
-        this.warnOnce('ROOM_INVALID', errorKind(e));
-        return { ok: false, code: 'page_content_frozen' };
-      }
-      blocks = freshIds(blocks, current);
-    }
-    if (!copyFits(req.mode === 'append' ? [...current, ...blocks] : blocks)) return { ok: false, code: 'page_content_full' };
     const origin = { uid: req.actor };
+    let apply: () => void;
+    if (req.mode === 'link_subpage' || req.mode === 'unlink_subpage') {
+      const child = req.subpage;
+      if (!child || typeof child.pageId !== 'string' || !child.pageId) return { ok: false, code: 'invalid_content' };
+      // Nothing to change: already linked, or no block to remove (no copy, no edit time).
+      if ((req.mode === 'link_subpage') === hasSubpageBlock(this.document, child.pageId)) return { ok: true, editedAt: this.clock.lastEditAt };
+      if (req.mode === 'unlink_subpage') apply = () => void removeSubpageBlocks(this.document, child.pageId, origin);
+      else {
+        const block = { id: crypto.randomUUID(), type: 'subpage', props: { pageId: child.pageId, label: typeof child.label === 'string' ? child.label : '' }, children: [] };
+        const blocks = parseBlocks([block]);
+        if (blocks === null) return { ok: false, code: 'invalid_content' };
+        let current: Block[];
+        try {
+          current = readBlocks(this.document);
+        } catch (e) {
+          this.warnOnce('ROOM_INVALID', errorKind(e));
+          return { ok: false, code: 'page_content_frozen' };
+        }
+        if (!copyFits([...current, ...blocks])) return { ok: false, code: 'page_content_full' };
+        apply = () => writeBlocks(this.document, blocks, 'append', origin);
+      }
+    } else {
+      let blocks: Block[] | null;
+      if (typeof req.markdown === 'string' && req.blocks === undefined) {
+        if (req.markdown.length > MAX_MARKDOWN_CHARS) return { ok: false, code: 'content_too_large' };
+        blocks = markdownToBlocks(req.markdown, () => crypto.randomUUID());
+      } else if (req.markdown === undefined && Array.isArray(req.blocks)) {
+        blocks = parseBlocks(req.blocks);
+      } else blocks = null;
+      if (blocks === null || structureProblem(blocks) !== null) return { ok: false, code: 'invalid_content' };
+      let current: Block[] = [];
+      if (req.mode === 'append') {
+        try {
+          current = readBlocks(this.document);
+        } catch (e) {
+          // A document the room cannot read is never copied to D1: an append would not reach it.
+          this.warnOnce('ROOM_INVALID', errorKind(e));
+          return { ok: false, code: 'page_content_frozen' };
+        }
+        blocks = freshIds(blocks, current);
+      }
+      if (!copyFits(req.mode === 'append' ? [...current, ...blocks] : blocks)) return { ok: false, code: 'page_content_full' };
+      const mode = req.mode === 'append' ? 'append' : 'replace';
+      const written = blocks;
+      apply = () => writeBlocks(this.document, written, mode, origin);
+    }
     const undo = new Y.UndoManager(this.document.getXmlFragment(FRAGMENT), { trackedOrigins: new Set([origin]), captureTimeout: 0 });
     try {
-      writeBlocks(this.document, blocks, req.mode, origin);
+      apply();
       const mark = this.updates;
       const editedAt = this.clock.lastEditAt;
       const { copy } = await this.queueRun(Date.now(), { force: true });

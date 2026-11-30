@@ -20,7 +20,7 @@ export {
 } from './spec';
 export type { Block, InlineContent, InlineEquation, Link, Mention, PmNode, StyledText, Styles, TableCell, TableContent } from './types';
 export { blocksToPmDoc, pmDocToBlocks } from './pm';
-export { copyFragment, readBlocks, writeBlocks } from './yjs';
+export { copyFragment, hasSubpageBlock, readBlocks, removeSubpageBlocks, writeBlocks } from './yjs';
 export { blocksToMarkdown, markdownToBlocks } from './markdown';
 export { blocksToText } from './text';
 export { parseBlocks, structureProblem } from './validate';

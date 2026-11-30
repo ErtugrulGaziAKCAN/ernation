@@ -111,3 +111,56 @@ export function copyFragment(from: Y.Doc, to: Y.Doc, origin?: unknown): void {
     if (old > 0) frag.delete(0, old);
   }, origin);
 }
+
+/** Every `blockContainer` element whose block is a `subpage` of page `pageId`, at any depth. */
+function subpageContainers(doc: Y.Doc, pageId: string): Y.XmlElement[] {
+  const found: Y.XmlElement[] = [];
+  const walk = (el: Y.XmlElement | Y.XmlFragment) => {
+    for (const c of el.toArray()) {
+      if (!(c instanceof Y.XmlElement)) continue;
+      if (c.nodeName === 'blockContainer') {
+        const content = c.toArray()[0];
+        if (content instanceof Y.XmlElement && content.nodeName === 'subpage' && content.getAttribute('pageId') === pageId) {
+          found.push(c);
+          continue;
+        }
+      }
+      walk(c);
+    }
+  };
+  walk(doc.getXmlFragment(FRAGMENT));
+  return found;
+}
+
+/** Whether the document holds a subpage block of page `pageId` (at any depth). */
+export function hasSubpageBlock(doc: Y.Doc, pageId: string): boolean {
+  return subpageContainers(doc, pageId).length > 0;
+}
+
+/**
+ * Deletes every subpage block of page `pageId` (a page moved to another parent: its block leaves
+ * the old one, as in Notion), in one transaction; the number removed. A page left without blocks
+ * gets one empty paragraph, so the fragment stays a valid BlockNote document.
+ */
+export function removeSubpageBlocks(doc: Y.Doc, pageId: string, origin?: unknown): number {
+  const found = subpageContainers(doc, pageId);
+  if (found.length === 0) return 0;
+  const filler = pmToY(blocksToPmDoc([emptyParagraph()]).content![0]!.content![0]!);
+  doc.transact(() => {
+    const top = blockGroupOf(doc.getXmlFragment(FRAGMENT));
+    for (const c of found) {
+      const parent = c.parent as Y.XmlElement;
+      const at = parent.toArray().indexOf(c);
+      if (at >= 0) parent.delete(at, 1);
+      // A nested group left empty goes too (BlockNote's schema wants one block or more in a group).
+      if (parent !== top && parent.length === 0 && parent.parent instanceof Y.XmlElement) {
+        const owner = parent.parent;
+        const i = owner.toArray().indexOf(parent);
+        if (i >= 0) owner.delete(i, 1);
+      }
+    }
+    const group = top;
+    if (group && group.length === 0) group.insert(0, [filler]);
+  }, origin);
+  return found.length;
+}

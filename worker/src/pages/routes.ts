@@ -1,5 +1,5 @@
 import { Hono, type Context } from 'hono';
-import { appendSubpages } from '../content/content';
+import { appendSubpages, relinkRestored, relinkSubpage } from '../content/content';
 import type { AppEnv } from '../env';
 import { fail, jsonBody, requireJson } from '../auth/http';
 import { requireUser } from '../auth/session';
@@ -46,14 +46,15 @@ pages.patch('/:id', async (c) => {
   return jsonText(c, await patchPage(c.env.DB, me, id, await body(c), (meta) => c.executionCtx.waitUntil(sendPageMeta(c.env, id, meta))));
 });
 pages.delete('/:id', async (c) => c.json(await trashPage(c.env.DB, await requireUser(c), c.req.param('id'))));
+// A moved page's subpage block moves along, and a restored page's comes back (F7), after the response.
 pages.post('/:id/move', async (c) => {
   const me = await requireUser(c);
-  return jsonText(c, await movePage(c.env.DB, me, c.req.param('id'), await body(c)));
+  return jsonText(c, await movePage(c.env.DB, me, c.req.param('id'), await body(c), (m) => c.executionCtx.waitUntil(relinkSubpage(c.env, m, me.id))));
 });
 pages.post('/:id/restore', async (c) => {
   const me = await requireUser(c);
   await body(c);
-  return c.json(await restorePage(c.env.DB, me, c.req.param('id')));
+  return c.json(await restorePage(c.env.DB, me, c.req.param('id'), (p) => c.executionCtx.waitUntil(relinkRestored(c.env, p, me.id))));
 });
 
 /** Mounted at /api. */

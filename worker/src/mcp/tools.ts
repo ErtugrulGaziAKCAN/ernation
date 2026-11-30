@@ -6,7 +6,7 @@ import { deleteShare, putShare, shareState } from '../acl/share';
 import { listTeamspaces, teamspaceView } from '../acl/teamspaces';
 import { errorBody, fail, normalizeEmail } from '../auth/http';
 import type { AuthUser } from '../auth/session';
-import { appendSubpages, contentWindowStmt, ContentConflict, writeContentWithPage, writeRoomContent } from '../content/content';
+import { appendSubpages, contentWindowStmt, ContentConflict, relinkRestored, relinkSubpage, writeContentWithPage, writeRoomContent } from '../content/content';
 import { codePoints, cutPart, FETCH_LOOKAHEAD, FETCH_PART_CHARS, firstCutAfter } from '../content/paging';
 import type { Env } from '../env';
 import { createPages, MAX_CREATE, movePage, patchPage, restorePage, trashPage, type PageMetaOut } from '../pages/write';
@@ -438,7 +438,9 @@ const moveTool: ToolDef<z.ZodObject<{ ids: z.ZodArray<typeof PAGE_ID>; parent: t
     for (const raw of ids) {
       const id = pageId(raw);
       try {
-        const { page } = JSON.parse(await movePage(ctx.db, ctx.me, id, { parent: to, ...(prev !== undefined ? { after: prev } : {}) })) as { page: PageJson };
+        const { page } = JSON.parse(
+          await movePage(ctx.db, ctx.me, id, { parent: to, ...(prev !== undefined ? { after: prev } : {}) }, (m) => ctx.waitUntil(relinkSubpage(ctx.env, m, ctx.me.id))),
+        ) as { page: PageJson };
         moved.push(pageOut(ctx.origin, page));
         prev = id;
       } catch (e) {
@@ -468,7 +470,7 @@ const restoreTool: ToolDef<z.ZodObject<{ id: typeof PAGE_ID }>> = {
     'Bring a trashed page back where it was, with everything trashed with it and its permissions. Needs full access; its parent must not be in the trash. / Türkçe: Çöpteki sayfayı alt sayfaları ve izinleriyle eski yerine geri getirir.',
   inputSchema: z.object({ id: PAGE_ID }),
   annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true },
-  run: (ctx, { id }) => restorePage(ctx.db, ctx.me, pageId(id)),
+  run: (ctx, { id }) => restorePage(ctx.db, ctx.me, pageId(id), (p) => ctx.waitUntil(relinkRestored(ctx.env, p, ctx.me.id))),
 };
 
 const listTeamspacesTool: ToolDef<z.ZodObject<Record<string, never>>> = {

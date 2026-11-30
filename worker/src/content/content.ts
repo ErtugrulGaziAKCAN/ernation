@@ -183,3 +183,47 @@ export async function appendSubpages(env: Env, parentId: string, children: { id:
     console.warn('SUBPAGE_APPEND_FAILED', parentId, errorKind(e));
   }
 }
+
+/** Where a page was and is now (a move), or where it is (a restore): its parent's kind and id. */
+export type PageParent = { kind: string; id: string | null };
+
+/**
+ * A page moved (sidebar drag, "Taşı", MCP move-pages, REST move; F7): as in Notion, its subpage
+ * block moves along. The old parent page's room removes every block of it and the new parent
+ * page's room appends one unless it already has one ("Taşı" or a paste may have put it there).
+ * Through the rooms (connected editors see it live; D1 is copied at once), from `waitUntil`; a
+ * change inside the same parent touches nothing. These are server writes, so an editor never
+ * takes them for a person deleting the block (which trashes the page, web subpage-sync.ts): no loop.
+ * A failure is logged and never fails the move.
+ */
+export async function relinkSubpage(
+  env: Env,
+  moved: { id: string; title: string; kind: string; from: PageParent; to: PageParent },
+  actor: string,
+): Promise<void> {
+  if (moved.kind !== 'page') return;
+  const { from, to } = moved;
+  if (from.kind === to.kind && from.id === to.id) return;
+  const work: Promise<void>[] = [];
+  if (from.kind === 'page' && from.id) work.push(subpageWrite(env, from.id, 'unlink_subpage', moved, actor));
+  if (to.kind === 'page' && to.id) work.push(subpageWrite(env, to.id, 'link_subpage', moved, actor));
+  await Promise.all(work);
+}
+
+/**
+ * A page came back from the trash (F7): its parent page shows its subpage block again, if it no
+ * longer has one (deleting the block in the editor is what trashed it). From `waitUntil`.
+ */
+export async function relinkRestored(env: Env, page: { id: string; title: string; kind: string; parent: PageParent }, actor: string): Promise<void> {
+  if (page.kind !== 'page' || page.parent.kind !== 'page' || !page.parent.id) return;
+  await subpageWrite(env, page.parent.id, 'link_subpage', page, actor);
+}
+
+async function subpageWrite(env: Env, parentId: string, mode: 'link_subpage' | 'unlink_subpage', page: { id: string; title: string }, actor: string): Promise<void> {
+  try {
+    const r = await roomStub(env, parentId).writeContent({ pageId: parentId, mode, subpage: { pageId: page.id, label: page.title }, actor });
+    if (!r.ok) console.warn('SUBPAGE_RELINK_REFUSED', parentId, mode, r.code);
+  } catch (e) {
+    console.warn('SUBPAGE_RELINK_FAILED', parentId, mode, errorKind(e));
+  }
+}

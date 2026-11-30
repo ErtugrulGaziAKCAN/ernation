@@ -245,6 +245,55 @@ describe('writes reach open rooms and parents', () => {
     expect(blocks.some((b) => b.props.pageId === child)).toBe(false);
   });
 
+  it('moving a page to another parent moves its subpage block: out of the old parent, into the new one (F7)', async () => {
+    const from = await pageFor([[ali, 'full']]);
+    const to = await pageFor([[ali, 'full']]);
+    expect((await put(ali, from, { mode: 'replace', markdown: 'Eski üst.' })).status).toBe(200);
+    expect((await put(ali, to, { mode: 'replace', markdown: 'Yeni üst.' })).status).toBe(200);
+    const res = await send('POST', '/api/pages', ali, { parent: { kind: 'page', id: from }, title: 'Gezen' });
+    const child = ((await res.json()) as { page: { id: string } }).page.id;
+    const subpages = (id: string) =>
+      runInDurableObject(e.PAGE_ROOM.get(e.PAGE_ROOM.idFromName(id)), (inst: PageRoom) =>
+        readBlocks(inst.document).filter((b) => b.type === 'subpage').map((b) => b.props.pageId));
+    await until(async () => (await subpages(from)).includes(child), 3000, 'the first subpage block');
+    expect((await send('POST', `/api/pages/${child}/move`, ali, { parent: { kind: 'page', id: to } })).status).toBe(200);
+    await until(async () => (await subpages(to)).includes(child) && !(await subpages(from)).includes(child), 3000, 'the block moving along');
+    expect(await roomText(from)).toBe('Eski üst.');
+    expect(await subpages(to)).toEqual([child]);
+    // D1 holds it too (search, MCP fetch).
+    await until(async () => (await markdownOf(ali, to)).includes(child) && !(await markdownOf(ali, from)).includes(child), 3000, 'the D1 copies');
+    // A move inside the same parent (a new position) changes no block; moving it back adds one block only.
+    expect((await send('POST', `/api/pages/${child}/move`, ali, { parent: { kind: 'page', id: to }, after: null })).status).toBe(200);
+    expect((await send('POST', `/api/pages/${child}/move`, ali, { parent: { kind: 'page', id: from } })).status).toBe(200);
+    await until(async () => (await subpages(from)).length === 1 && (await subpages(to)).length === 0, 3000, 'the block back');
+    // To the top of a section (here Ali's private one): only the old parent loses it.
+    expect((await send('POST', `/api/pages/${child}/move`, ali, { parent: { kind: 'private', id: ali.id } })).status).toBe(200);
+    await until(async () => (await subpages(from)).length === 0, 3000, 'the block gone');
+  });
+
+  it('restoring a page from the trash puts its subpage block back in the parent when it is missing, never twice (F7)', async () => {
+    const parent = await pageFor([[ali, 'full']]);
+    const res = await send('POST', '/api/pages', ali, { parent: { kind: 'page', id: parent }, title: 'Geri gelen' });
+    const child = ((await res.json()) as { page: { id: string } }).page.id;
+    const subpages = () =>
+      runInDurableObject(e.PAGE_ROOM.get(e.PAGE_ROOM.idFromName(parent)), (inst: PageRoom) =>
+        readBlocks(inst.document).filter((b) => b.type === 'subpage').map((b) => b.props.pageId));
+    await until(async () => (await subpages()).includes(child), 3000, 'the subpage block');
+    // Its block was deleted in the editor (which trashed the page): the room no longer has it.
+    await runInDurableObject(e.PAGE_ROOM.get(e.PAGE_ROOM.idFromName(parent)), async (inst: PageRoom) => {
+      const { removeSubpageBlocks } = await import('@ernation/shared');
+      removeSubpageBlocks(inst.document, child, { uid: ali.id });
+    });
+    expect((await send('DELETE', `/api/pages/${child}`, ali)).status).toBe(200);
+    expect((await send('POST', `/api/pages/${child}/restore`, ali, {})).status).toBe(200);
+    await until(async () => (await subpages()).includes(child), 3000, 'the block back');
+    // Trashed and restored again with the block still there: still one.
+    expect((await send('DELETE', `/api/pages/${child}`, ali)).status).toBe(200);
+    expect((await send('POST', `/api/pages/${child}/restore`, ali, {})).status).toBe(200);
+    await new Promise((r) => setTimeout(r, 200));
+    expect(await subpages()).toEqual([child]);
+  });
+
   it('subpage_block must be a boolean', async () => {
     const parent = await pageFor([[ali, 'edit']]);
     const res = await send('POST', '/api/pages', ali, { parent: { kind: 'page', id: parent }, title: 'X', subpage_block: 'no' });

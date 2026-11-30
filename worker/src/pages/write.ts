@@ -400,7 +400,12 @@ export async function trashPage(db: D1Database, me: AuthUser, id: string) {
  * back where they were, with their permissions. `full`; the parent must not
  * be in the trash. Restoring a live page changes nothing. One D1 call.
  */
-export async function restorePage(db: D1Database, me: AuthUser, id: string) {
+export async function restorePage(
+  db: D1Database,
+  me: AuthUser,
+  id: string,
+  onRestored?: (page: { id: string; title: string; kind: string; parent: { kind: string; id: string | null } }) => void,
+) {
   const stamp = `(SELECT trashed_at FROM pages WHERE id = ?1)`;
   const parentTrashed = (r: string) =>
     `(${r}.parent_kind IN ('page', 'database') AND EXISTS (SELECT 1 FROM pages pp WHERE pp.id = ${r}.parent_id AND pp.trashed_at IS NOT NULL))`;
@@ -426,6 +431,7 @@ export async function restorePage(db: D1Database, me: AuthUser, id: string) {
   if (page.trashed_at === null) return { ok: true };
   if ((extra[0]?.results[0] as { parent_trashed: number } | undefined)?.parent_trashed) fail(409, 'parent_trashed');
   if (!wrote(extra[3])) fail(409, 'page_conflict');
+  onRestored?.({ id: page.id, title: page.title, kind: page.kind, parent: { kind: page.parent_kind, id: page.parent_id } });
   return { ok: true };
 }
 
@@ -443,7 +449,13 @@ type PageTarget = { kind: string; acl_id: string; space_kind: 'teamspace' | 'pri
  * their own permissions; entering a closed or private teamspace takes
  * "everyone" away. The whole subtree takes the target's space. Two D1 calls.
  */
-export async function movePage(db: D1Database, me: AuthUser, id: string, body: Record<string, unknown>): Promise<string> {
+export async function movePage(
+  db: D1Database,
+  me: AuthUser,
+  id: string,
+  body: Record<string, unknown>,
+  onMoved?: (moved: { id: string; title: string; kind: string; from: { kind: string; id: string | null }; to: { kind: string; id: string } }) => void,
+): Promise<string> {
   const parent = parseParent(body.parent);
   const after = parseAfter(body.after);
   const targetStmt =
@@ -571,6 +583,7 @@ export async function movePage(db: D1Database, me: AuthUser, id: string, body: R
   );
   const results = await db.batch(stmts);
   if (!wrote(results[0])) fail(409, 'page_conflict');
+  onMoved?.({ id, title: page.title, kind: page.kind, from: { kind: page.parent_kind, id: page.parent_id }, to: { kind: parentKind, id: parent.id } });
   return pageBody(results.at(-1));
 }
 
