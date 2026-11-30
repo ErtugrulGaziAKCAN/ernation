@@ -387,6 +387,39 @@ test('move to another page', async () => {
   await expect.poll(async () => (await blocksOf(dest)).filter((b) => b.type === 'subpage').map((b) => b.props.pageId)).toEqual([child]);
 });
 
+test('a subpage block is its page: deleting it trashes the page, ⌘Z brings both back, a move elsewhere takes the block (F7)', async () => {
+  const parent = await newPage('Silme ebeveyni');
+  await write(parent, 'Üst metin');
+  const child = await newPage('Silinecek alt', parent);
+  const dest = await newPage('Başka üst');
+  const inTree = async (id: string) =>
+    (await apiIn<{ pages: { id: string; parent_id: string | null }[] }>(owner, 'GET', '/api/tree')).pages.find((p) => p.id === id) ?? null;
+  await open(owner, parent);
+  await expect(bodyOf(owner).getByTestId('subpage-block')).toHaveCount(1);
+
+  // Delete the block from its menu: the page goes to the trash.
+  const m = await handleMenu(owner, 'Silinecek alt');
+  await m.getByRole('menuitem', { name: 'Sil' }).click();
+  await expect(bodyOf(owner).getByTestId('subpage-block')).toHaveCount(0);
+  await expect(owner.getByText('Sayfa çöp kutusuna taşındı.')).toBeVisible();
+  await expect.poll(() => inTree(child)).toBeNull();
+
+  // ⌘Z: the block is back and so is the page, under the same parent.
+  await caretAtEnd(owner, 'Üst metin');
+  await owner.keyboard.press(`${MOD}+KeyZ`);
+  await expect(bodyOf(owner).getByTestId('subpage-block')).toHaveCount(1);
+  await expect.poll(async () => (await inTree(child))?.parent_id).toBe(parent);
+  await expect.poll(async () => (await blocksOf(parent)).filter((b) => b.type === 'subpage').map((b) => b.props.pageId)).toEqual([child]);
+
+  // Moved elsewhere (the sidebar's drag sends this move): the block leaves this open page live,
+  // and that removal trashes nothing.
+  await apiIn(owner, 'POST', `/api/pages/${child}/move`, { parent: { kind: 'page', id: dest } });
+  await expect(bodyOf(owner).getByTestId('subpage-block')).toHaveCount(0);
+  await expect.poll(async () => (await blocksOf(dest)).filter((b) => b.type === 'subpage').map((b) => b.props.pageId)).toEqual([child]);
+  await owner.waitForTimeout(1000);
+  expect((await inTree(child))?.parent_id).toBe(dest);
+});
+
 test('Alt-drag duplicates', async () => {
   const id = await newPage('Alt sürükle');
   await write(id, ['Kopya kaynağı', 'Alt satır'].join('\n\n'));

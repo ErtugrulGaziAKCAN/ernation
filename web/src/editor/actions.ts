@@ -5,6 +5,7 @@ import { refreshTree } from '../shell/tree-store';
 import { toast } from '../ui/toast';
 import { OPEN_SOURCE } from './blocks/source-popup';
 import { carryFiles } from '../page/file-copies';
+import { markSubpageLeaving } from './subpage-sync';
 import type { ToolbarMenu } from './EditorPopups';
 import type { PastedUrl } from './paste';
 
@@ -249,19 +250,35 @@ const failToast = (e: unknown) => toast((e as Error).message || messages().unexp
 
 /**
  * "Taşı": the block (read now) is appended to another page through its room (PUT content,
- * append), and leaves this page only once that page took it. A subpage block moves its page
- * (a new parent, as Notion does), and its block goes along. A block a collaborator changed
- * while it travelled stays here too, so their edit is not lost.
+ * append), and leaves this page only once that page took it. A block a collaborator changed while
+ * it travelled stays here too, so their edit is not lost. A subpage block is its page (F7): the
+ * page moves to the new parent, and the server moves its block (out of the old parent's body,
+ * into the new one's); a copy left here (the block was not in its parent's body) is removed
+ * without trashing the page.
  */
 export async function moveBlockTo(editor: AnyEditor, id: string, dest: { id: string; title: string }) {
   const block = editor.getBlock(id) as Block | undefined;
   if (!block) return;
   const m = messages();
-  try {
-    if (block.type === 'subpage' && typeof block.props.pageId === 'string' && block.props.pageId) {
-      await api.movePage(block.props.pageId, { kind: 'page', id: dest.id });
-      void refreshTree();
+  if (block.type === 'subpage' && typeof block.props.pageId === 'string' && block.props.pageId) {
+    const pageId = block.props.pageId;
+    try {
+      await api.movePage(pageId, { kind: 'page', id: dest.id });
+    } catch (e) {
+      failToast(e);
+      return;
     }
+    void refreshTree();
+    const done = markSubpageLeaving(pageId);
+    try {
+      deleteBlock(editor, id);
+    } finally {
+      done();
+    }
+    toast(m.editor.blockMenu.moved(dest.title || m.untitled));
+    return;
+  }
+  try {
     // Its files are copied under the destination first (they would follow this page otherwise).
     await api.putContent(dest.id, { mode: 'append', blocks: await carryFiles([block], dest.id) });
   } catch (e) {

@@ -31,6 +31,7 @@ import { BlockPresence, useRoomPresence } from './Presence';
 import { openRoom, type Room } from './room';
 import { FLOATING_LAYER, SlashMenu } from './SlashMenu';
 import { StatusBanner } from './StatusBanner';
+import { watchSubpageBlocks } from './subpage-sync';
 import { Toolbar } from './Toolbar';
 import { panelUploads, uploadFile } from './uploads';
 import { toast } from '../ui/toast';
@@ -49,6 +50,7 @@ import { toast } from '../ui/toast';
 // (history/storage.ts) and its panel (history/HistoryPanel.tsx), opened from the topbar.
 // Task 11 adds the presence (Presence.tsx): the other people's avatars in the topbar and at the
 // blocks their cursors are in, and this client's edit time in its awareness state.
+// The final fix wave adds subpage-sync.ts (F7: deleting a subpage block trashes its page).
 
 const PALETTE = new Set(['gray', 'brown', 'orange', 'yellow', 'green', 'blue', 'purple', 'pink', 'red', 'teal']);
 
@@ -203,6 +205,9 @@ function LiveEditor({ room, pageId, editable }: { room: Room; pageId: string; ed
   }, [editor, pageId]);
 
   useBlockAnchor(editor as unknown as AnyEditor, synced);
+
+  // A subpage block is its page (F7): deleting it trashes the page, bringing it back restores it.
+  useEffect(() => watchSubpageBlocks(editor as unknown as AnyEditor), [editor]);
 
   // The other people on the page (Presence.tsx): the topbar's avatars and the ones beside their blocks.
   const [frame, setFrame] = useState<HTMLDivElement | null>(null);
