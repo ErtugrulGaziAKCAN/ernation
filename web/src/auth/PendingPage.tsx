@@ -1,4 +1,4 @@
-import { useEffect } from 'react';
+import { useEffect, useRef } from 'react';
 import { useT } from '../i18n';
 import { AuthCard } from './AuthCard';
 
@@ -10,12 +10,15 @@ const POLL_MS = 30_000;
 
 export function PendingPage({ onRetry, onLogout }: { onRetry: () => void; onLogout: () => void }) {
   const m = useT();
+  // The latest onRetry, so a new function each render does not restart the 30 s timer.
+  const retry = useRef(onRetry);
+  retry.current = onRetry;
   useEffect(() => {
     const id = setInterval(() => {
-      if (document.visibilityState === 'visible') onRetry();
+      if (document.visibilityState === 'visible') retry.current();
     }, POLL_MS);
     return () => clearInterval(id);
-  }, [onRetry]);
+  }, []);
   return (
     <AuthCard title={m.pending.title} subtitle={m.pending.text}>
       <div className="auth-form">

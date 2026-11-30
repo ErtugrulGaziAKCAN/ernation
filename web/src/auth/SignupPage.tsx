@@ -6,8 +6,10 @@ import { AuthCard, GoogleButton, LegalLinks, nextPaint } from './AuthCard';
 
 // Create an account (/signup): Google, or name + email + a password. The
 // password never leaves the browser (api.signup stretches it like the invite
-// join does). The account waits for the owner's approval, unless a live invite
-// for the address was applied. A closed workspace answers signup_closed.
+// join does). The account waits for the owner's approval. An invited address
+// is applied only through Google or the invite link: a password sign-up for it
+// answers invite_use_link, shown here like every error (its text in the
+// user's language). A closed workspace answers signup_closed.
 
 const MIN_PASSWORD = 8;
 

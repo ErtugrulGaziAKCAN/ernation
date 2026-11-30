@@ -42,7 +42,9 @@ export const catalog = (lang: 'tr' | 'en'): Messages => (lang === 'tr' ? tr : en
 
 const NO_PAGE = '00000000-0000-4000-8000-000000000000';
 const sidebar = (page: Page) => page.getByTestId('sidebar');
-const navButton = (page: Page, label: string) => sidebar(page).getByRole('button', { name: label, exact: true });
+// A row's accessible name may add its badge ("Ayarlar, 1 bekleyen katılma isteği").
+const navButton = (page: Page, label: string) =>
+  sidebar(page).getByRole('button', { name: new RegExp(`^${label.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(, .+)?$`) });
 const pageRow = (page: Page, title: string) => sidebar(page).locator(`[data-testid="section-teamspaces"] [data-testid="page-row"][data-title="${title}"] > .row`).first();
 const tsRow = (page: Page, name: string) => sidebar(page).locator(`[data-testid="teamspace-row"][data-name="${name}"] > .row`);
 

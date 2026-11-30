@@ -37,11 +37,12 @@ async function fillSignup(page: Page, who: { name: string; email: string; passwo
   await page.getByRole('button', { name: 'Hesap oluştur' }).click();
 }
 
+/** The Ayarlar row with the request badge (the count is in its name) opens Kişiler › Katılma istekleri. */
 async function requests(page: Page) {
-  await page.getByTestId('sidebar').getByRole('button', { name: 'Ayarlar', exact: true }).click();
+  await page.getByTestId('sidebar').getByRole('button', { name: /^Ayarlar, \d+ bekleyen katılma isteği$/ }).click({ timeout: 20_000 });
   const win = page.getByRole('dialog', { name: 'Ayarlar' });
-  await win.getByRole('tab', { name: 'Kişiler', exact: true }).click();
-  await win.getByRole('tab', { name: /^Katılma istekleri/ }).click();
+  await expect(win.getByRole('tab', { name: 'Kişiler', exact: true })).toHaveAttribute('aria-selected', 'true');
+  await expect(win.getByRole('tab', { name: /^Katılma istekleri/ })).toHaveAttribute('aria-selected', 'true');
   return win;
 }
 
@@ -95,7 +96,7 @@ test('owner rejects and the stranger is sent to login', async ({ browser }) => {
 
 test('closed sign-up shows the closed message', async ({ browser }) => {
   await owner.keyboard.press('Escape');
-  await owner.getByTestId('sidebar').getByRole('button', { name: 'Ayarlar', exact: true }).click();
+  await owner.getByTestId('sidebar').getByRole('button', { name: /^Ayarlar(, .+)?$/ }).click();
   const win = owner.getByRole('dialog', { name: 'Ayarlar' });
   await win.getByRole('tab', { name: 'Genel', exact: true }).click();
   const toggle = win.getByRole('switch', { name: 'Herkes katılma isteği gönderebilir' });
@@ -127,6 +128,9 @@ test('/gizlilik and /kosullar load without a session and contain both languages'
     await expect(page.getByRole('heading', { level: 1, name: new RegExp(en) })).toBeVisible();
     await expect(page.locator('a[href="https://github.com/ErtugrulGaziAKCAN/ernation/issues"]').first()).toBeVisible();
   }
+  // The home page links both without JavaScript (Google's consent-screen check reads the static HTML).
+  const home = await (await page.request.get('/')).text();
+  expect(home).toMatch(/<noscript>[\s\S]*href="\/gizlilik"[\s\S]*href="\/kosullar"[\s\S]*<\/noscript>/);
   await ctx.close();
 });
 

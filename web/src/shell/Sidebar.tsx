@@ -142,8 +142,8 @@ export function Sidebar(props: { user: User; model: Model; activePageId: string 
             icon={<Settings size={18} />}
             label={m.sidebar.settings}
             badge={pending}
-            title={pending ? m.settings.pendingRequests(pending) : undefined}
-            onClick={() => openSettings('account')}
+            badgeLabel={pending ? m.settings.pendingRequests(pending) : undefined}
+            onClick={() => (pending ? openSettings('people', 'requests') : openSettings('account'))}
           />
           <NavRow icon={<Trash2 size={18} />} label={m.sidebar.trash} onClick={(el) => togglePanel('trash', el)} />
         </div>
@@ -157,15 +157,24 @@ export function Sidebar(props: { user: User; model: Model; activePageId: string 
   );
 }
 
-function NavRow(props: { icon: ReactNode; label: string; onClick?: (el: HTMLElement) => void; active?: boolean; disabled?: boolean; title?: string; muted?: boolean; badge?: number }) {
-  const { icon, label, onClick, active, disabled, title, muted, badge } = props;
+/**
+ * A sidebar row button. `badgeLabel` says what the badge counts: it is the
+ * tooltip and joins the label in the accessible name ("Ayarlar, 2 bekleyen
+ * katılma isteği"), since the badge itself is hidden from screen readers.
+ */
+export function NavRow(props: {
+  icon: ReactNode; label: string; onClick?: (el: HTMLElement) => void; active?: boolean; disabled?: boolean; title?: string; muted?: boolean;
+  badge?: number; badgeLabel?: string;
+}) {
+  const { icon, label, onClick, active, disabled, title, muted, badge, badgeLabel } = props;
   return (
     <button
       type="button"
       className={`row nav-row${active ? ' active' : ''}${muted ? ' muted' : ''}`}
       disabled={disabled}
       aria-disabled={disabled}
-      title={title}
+      aria-label={badge && badgeLabel ? `${label}, ${badgeLabel}` : undefined}
+      title={badgeLabel ?? title}
       onClick={(e) => onClick?.(e.currentTarget)}
     >
       <span className="row-icon">

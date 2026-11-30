@@ -133,7 +133,7 @@ export const api = {
   login: (email: string, key: string) => request<{ user: User }>('POST', '/auth/login', { email, key }).then((r) => r.user),
   join: (token: string, name: string, key: string, salt: string) =>
     request<{ user: User }>('POST', '/auth/join', { token, name, key, salt }).then((r) => r.user),
-  /** Self sign-up: 'active' when a live invite for the address was applied, else 'pending'. The session cookie is set either way. */
+  /** Self sign-up with a password: a pending account and its session cookie (an invited address answers 409 invite_use_link). */
   signup: async (email: string, name: string, password: string) => {
     const salt = newSalt();
     const key = await deriveClientKey(password, salt);

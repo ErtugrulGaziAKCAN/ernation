@@ -63,10 +63,10 @@ test.afterAll(async () => {
 });
 
 test('a Turkish browser starts in Turkish; choosing English in Preferences switches at once, is saved and survives a reload (screenshots)', async () => {
-  await expect(sidebar(owner).getByRole('button', { name: 'Ayarlar', exact: true })).toBeVisible();
+  await expect(sidebar(owner).getByRole('button', { name: /^Ayarlar(, .+)?$/ })).toBeVisible();
   expect(await lang(owner)).toBe('tr');
 
-  await sidebar(owner).getByRole('button', { name: 'Ayarlar', exact: true }).click();
+  await sidebar(owner).getByRole('button', { name: /^Ayarlar(, .+)?$/ }).click();
   await settingsDialog(owner, 'Ayarlar').getByRole('tab', { name: 'Tercihler' }).click();
   const saved = owner.waitForResponse((r) => r.request().method() === 'PATCH' && r.url().includes('/api/users/') && r.ok());
   await settingsDialog(owner, 'Ayarlar').getByLabel('Dil', { exact: true }).selectOption({ label: 'English' });
@@ -96,11 +96,11 @@ test('a Turkish browser starts in Turkish; choosing English in Preferences switc
 
   // Stays after a reload; with the local copy gone the account still says English.
   await owner.reload();
-  await expect(sidebar(owner).getByRole('button', { name: 'Settings', exact: true })).toBeVisible();
+  await expect(sidebar(owner).getByRole('button', { name: /^Settings(, .+)?$/ })).toBeVisible();
   expect(await lang(owner)).toBe('en');
   await owner.evaluate(() => localStorage.removeItem('ern.lang'));
   await owner.reload();
-  await expect(sidebar(owner).getByRole('button', { name: 'Settings', exact: true })).toBeVisible();
+  await expect(sidebar(owner).getByRole('button', { name: /^Settings(, .+)?$/ })).toBeVisible();
   expect(await lang(owner)).toBe('en');
 });
 
@@ -140,7 +140,7 @@ test('an English browser with no saved choice gets English sign-in errors and an
   await noTurkishServerText(member);
   await member.getByLabel('Password').fill(MEMBER.password);
   await member.getByRole('button', { name: 'Continue', exact: true }).click();
-  await expect(sidebar(member).getByRole('button', { name: 'Settings', exact: true })).toBeVisible({ timeout: 15_000 });
+  await expect(sidebar(member).getByRole('button', { name: /^Settings(, .+)?$/ })).toBeVisible({ timeout: 15_000 });
 
   // The owner shares the page with the member (full access); it shows under Shared.
   const memberId = (await apiIn<{ user: { id: string } }>(member, 'GET', '/auth/me')).user.id;
@@ -176,7 +176,7 @@ test('a refused language change rolls back to the browser language without a loc
       ? route.fulfill({ status: 400, json: { error: 'Geçersiz tercihler.', code: 'invalid_prefs' } })
       : route.fallback(),
   );
-  await sidebar(member).getByRole('button', { name: 'Settings', exact: true }).click();
+  await sidebar(member).getByRole('button', { name: /^Settings(, .+)?$/ }).click();
   await settingsDialog(member, 'Settings').getByRole('tab', { name: 'Preferences' }).click();
   await settingsDialog(member, 'Settings').getByLabel('Language', { exact: true }).selectOption({ label: 'Türkçe' });
   // Turkish for a moment, then back to English (the browser's) once the server refuses.
@@ -201,7 +201,7 @@ test('a used invite link answers in English on the join page', async () => {
   const guest = await open(browserRef, 'guest', 'en-GB');
   await join(guest);
   await expect(sidebar(guest)).toBeVisible({ timeout: 15_000 });
-  await expect(sidebar(guest).getByRole('button', { name: 'Settings', exact: true })).toBeVisible();
+  await expect(sidebar(guest).getByRole('button', { name: /^Settings(, .+)?$/ })).toBeVisible();
 
   const late = await open(browserRef, 'late', 'en-US');
   await join(late);
@@ -210,7 +210,7 @@ test('a used invite link answers in English on the join page', async () => {
 });
 
 test('switching back to Türkçe applies at once', async () => {
-  await sidebar(owner).getByRole('button', { name: 'Settings', exact: true }).click();
+  await sidebar(owner).getByRole('button', { name: /^Settings(, .+)?$/ }).click();
   await settingsDialog(owner, 'Settings').getByRole('tab', { name: 'Preferences' }).click();
   const saved = owner.waitForResponse((r) => r.request().method() === 'PATCH' && r.url().includes('/api/users/') && r.ok());
   await settingsDialog(owner, 'Settings').getByLabel('Language', { exact: true }).selectOption({ label: 'Türkçe' });

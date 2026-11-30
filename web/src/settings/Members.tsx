@@ -11,7 +11,7 @@ import { MenuItem, Popover } from '../ui/Popover';
 import { toast } from '../ui/toast';
 import { CopyField } from './CopyField';
 import { SignupRequests } from './SignupRequests';
-import { closeSettings } from './settings-ui';
+import { closeSettings, usePeopleTabRequest, type PeopleTab } from './settings-ui';
 import { canToggleDisabled, filterPeople, isPeopleAdmin, roleChoices, splitPeople } from './settings-model';
 import { SettingsHeading } from './SettingsParts';
 
@@ -22,14 +22,19 @@ import { SettingsHeading } from './SettingsParts';
 // link; the owner also makes password-reset links. Others see the lists
 // read-only (no disabled accounts, no invites).
 
-type Tab = 'members' | 'guests' | 'invites' | 'requests';
+type Tab = PeopleTab;
 const date = (ms: number) => formatDate(ms, { dateStyle: 'medium' });
 
 export function Members({ me }: { me: User }) {
   const m = useT();
   const admin = isPeopleAdmin(me.role);
   const tabs: Tab[] = admin ? ['members', 'guests', 'invites', 'requests'] : ['members', 'guests'];
-  const [tab, setTab] = useState<Tab>('members');
+  // The sidebar's request badge asks for Katılma istekleri (also while Kişiler is already open).
+  const asked = usePeopleTabRequest();
+  const [tab, setTab] = useState<Tab>(asked && tabs.includes(asked.tab) ? asked.tab : 'members');
+  useEffect(() => {
+    if (asked && tabs.includes(asked.tab)) setTab(asked.tab);
+  }, [asked]);
   const [people, setPeople] = useState<ManagedPerson[] | null>(null);
   const [invites, setInvites] = useState<PendingInvite[]>([]);
   const [signups, setSignups] = useState<Signup[]>([]);
