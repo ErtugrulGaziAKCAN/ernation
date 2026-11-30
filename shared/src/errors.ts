@@ -154,6 +154,20 @@ export const ERRORS = {
   restore_busy: 'Sayfada yazılmaya devam edildiği için geri yükleme yapılmadı; biraz sonra yeniden deneyin.',
   restore_limited: 'Bu sayfada bir saatte en çok {max} kez geri yükleme yapabilirsiniz; biraz sonra yeniden deneyin.',
 
+  // Databases: schema and values (shared/src/database)
+  invalid_schema: 'Alan tanımı geçersiz.',
+  property_not_found: 'Alan bulunamadı.',
+  property_name_taken: 'Bu adla bir alan zaten var.',
+  property_limit: 'Bir veritabanında en çok {max} alan olabilir.',
+  title_property_fixed: 'Başlık alanı silinemez ve türü değiştirilemez.',
+  option_name_comma: 'Seçenek adında virgül olamaz.',
+  invalid_property_value: '“{property}” alanının değeri geçersiz.',
+  property_read_only: '“{property}” alanı otomatik hesaplanır; elle değiştirilemez.',
+  invalid_status_option: '“{option}” bu durum alanının seçenekleri arasında yok.',
+  rollup_of_rollup: "Roll-up başka bir roll-up'ı özetleyemez.",
+  unique_id_exists: 'Bu veritabanında zaten bir kimlik alanı var.',
+  invalid_unique_id_prefix: 'Önek büyük harfle başlamalı; en çok 10 harf ve rakam.',
+
   // Files and link previews
   file_too_large: 'Dosya çok büyük (en çok {max} MB).',
   storage_full: 'Dosya alanı doldu; eski dosyaları silin ya da çalışma alanı sahibine bildirin.',

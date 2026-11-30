@@ -226,3 +226,15 @@ export function parseBlocks(json: unknown): Block[] | null {
     throw e;
   }
 }
+
+/** Untrusted JSON -> InlineContent[] (a rich_text property value), or null; the same rules as a
+ * block's inline content. */
+export function parseInline(json: unknown): InlineContent[] | null {
+  if (!Array.isArray(json)) return null;
+  try {
+    return inline(json);
+  } catch (e) {
+    if (e instanceof Bad) return null;
+    throw e;
+  }
+}
