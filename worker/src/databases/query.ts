@@ -2,6 +2,7 @@ import {
   foldCase,
   MAX_FILTER_DEPTH,
   MAX_NAME_CHARS,
+  pageIdOf,
   runQuery,
   toAgentValue,
   validateQuery,
@@ -199,19 +200,25 @@ function rawValue(p: PropertyDef, r: CachedRow): unknown {
   }
 }
 
-/** A shown row as an agent reads it (`format: 'agent'`, MCP): properties by name, values by name, pages as links. */
+/**
+ * A shown row as an agent reads it (`format: 'agent'`, MCP): properties by name, values by name,
+ * pages as links. A relation's links are the rows the reader can see; how many it cannot see is
+ * `hidden_pages: { [property name]: n }` beside them, so a list written back holds only links
+ * (the hidden targets stay, rows.ts) (Task 8).
+ */
 function agentRow(shown: Shown, level: Level, schema: Schema, project: Set<string> | null, actx: AgentCtx): Record<string, unknown> {
   const r = shown.row;
   const properties: Record<string, unknown> = {};
+  let hidden: Record<string, number> | null = null;
   for (const p of schema.properties) {
     if (project && !project.has(p.id)) continue;
-    let v = toAgentValue(p, rawValue(p, r), actx);
+    properties[p.name] = toAgentValue(p, rawValue(p, r), actx);
     const n = shown.hidden?.get(p.id);
-    if (n) v = [...(Array.isArray(v) ? v : []), { hidden: n }];
-    properties[p.name] = v;
+    if (n) (hidden ??= {})[p.name] = n;
   }
   return {
     id: r.id, url: `${actx.origin}/p/${r.id}`, title: r.title, level, properties,
+    ...(hidden ? { hidden_pages: hidden } : {}),
     properties_edited_at: r.props_edited_at === null ? null : new Date(r.props_edited_at).toISOString(),
   };
 }
@@ -230,6 +237,34 @@ export async function presentRows(ctx: RowsCtx, by: Caller, db: DbCache, rows: C
   vis.vouch(vouched.acl, vouched.rank);
   await vis.load(ctx.d1, by, aclsOf(ctx.store, schema, rows));
   return rows.map((r) => idsRow(db, mask(vis, ctx.store, schema, r), levelOf(vis.rank(r.acl_id)), schema, null));
+}
+
+/** The rows an agent's write answers with, as the writer sees them (RowsCtx.presentAgent). */
+export async function presentAgentRows(
+  ctx: RowsCtx,
+  by: Caller,
+  db: DbCache,
+  rows: CachedRow[],
+  vouched: { acl: string; rank: number },
+  schema: Schema,
+  origin: string,
+): Promise<Record<string, unknown>[]> {
+  const comp = ctx.store.component([db.id]);
+  ctx.computer.touchAll(comp);
+  const vis = new Visibility(ctx.store);
+  vis.vouch(vouched.acl, vouched.rank);
+  // People read as emails: the account names, when older than USERS_TTL_MS, ride with the ACLs.
+  const stale = Date.now() - ctx.usersAt.at > USERS_TTL_MS;
+  const need = vis.missing(aclsOf(ctx.store, schema, rows));
+  const stmts = [...(stale ? [ctx.d1.prepare('SELECT id, name, email FROM users')] : []), ...(need.length ? [vis.statement(ctx.d1, by, need)] : [])];
+  if (stmts.length) {
+    const res = await ctx.d1.batch(stmts);
+    if (stale) setUsers(ctx, res[0]);
+    if (need.length) vis.take(need, res[stale ? 1 : 0]);
+  }
+  const titles = titlesOf(ctx.store, vis, comp);
+  const actx: AgentCtx = { locale: 'en', tz: ctx.computer.tz, now: Date.now(), users: ctx.computer.users, titles, origin };
+  return rows.map((r) => agentRow(mask(vis, ctx.store, schema, r), levelOf(vis.rank(r.acl_id)), schema, null, actx));
 }
 
 // --- loading -------------------------------------------------------------------------------------
@@ -316,16 +351,56 @@ function idOfName(schema: Schema, name: string): string | null {
 }
 const named = (name: string) => ({ property: name.slice(0, MAX_NAME_CHARS) });
 
-/** A filter whose conditions name properties by name, with ids instead (P4-R41). */
-function filterByName(schema: Schema, f: unknown, depth = 0): unknown {
+/** An option's id by its name (exact, else the one equal ignoring case), or the id itself; null when none. */
+function optionOf(options: readonly { id: string; name: string }[], v: string): string | null {
+  const exact = options.find((o) => o.name === v || o.id === v);
+  if (exact) return exact.id;
+  const f = foldCase(v);
+  const like = options.filter((o) => foldCase(o.name) === f);
+  return like.length === 1 ? like[0]!.id : null;
+}
+
+/**
+ * A condition value as an agent writes it (an option's name, a person's email, a page link) → the
+ * id the engine compares (Task 8). An option name or email the database does not know →
+ * invalid_filter naming the property: it would match nothing, silently.
+ */
+function valueByName(prop: PropertyDef, value: unknown, users: ReadonlyMap<string, { email: string }>): unknown {
+  if (typeof value !== 'string') return value;
+  switch (prop.type) {
+    case 'select':
+    case 'multi_select':
+    case 'status': {
+      if (prop.type === 'status' && value.startsWith('group:')) return value;
+      return optionOf(prop.config.options, value) ?? stop(refuse(400, 'invalid_filter', named(prop.name)));
+    }
+    case 'people':
+    case 'created_by':
+    case 'last_edited_by': {
+      if (value === 'me' || UUID.test(value)) return value;
+      const f = foldCase(value.trim());
+      for (const [id, u] of users) if (foldCase(u.email) === f) return id;
+      return stop(refuse(400, 'invalid_filter', named(prop.name)));
+    }
+    case 'relation':
+      return pageIdOf(value) ?? value;
+    default:
+      return value;
+  }
+}
+
+/** A filter whose conditions name properties by name, with ids instead (P4-R41), and its values by name (Task 8). */
+function filterByName(schema: Schema, f: unknown, users: ReadonlyMap<string, { email: string }>, depth = 0): unknown {
   if (!isObj(f)) return f;
   if (depth > MAX_FILTER_DEPTH + 1) return stop(refuse(400, 'invalid_filter'));
   for (const key of ['and', 'or'] as const) {
-    if (Array.isArray(f[key])) return { ...f, [key]: (f[key] as unknown[]).map((x) => filterByName(schema, x, depth + 1)) };
+    if (Array.isArray(f[key])) return { ...f, [key]: (f[key] as unknown[]).map((x) => filterByName(schema, x, users, depth + 1)) };
   }
   if (typeof f.property !== 'string') return f;
   const id = idOfName(schema, f.property);
-  return id === null ? stop(refuse(400, 'invalid_filter', named(f.property))) : { ...f, property: id };
+  if (id === null) return stop(refuse(400, 'invalid_filter', named(f.property)));
+  const prop = schema.properties.find((p) => p.id === id)!;
+  return Object.hasOwn(f, 'value') ? { ...f, property: id, value: valueByName(prop, f.value, users) } : { ...f, property: id };
 }
 
 function sortsByName(schema: Schema, sorts: unknown): unknown {
@@ -360,7 +435,7 @@ function projectionOf(schema: Schema, raw: unknown, byName: boolean): Set<string
 const QUERY_PARTS = ['filter', 'sorts', 'group_by', 'sub_group_by', 'sub_items'] as const;
 
 /** The query to validate: the view's filter, sorts, groups and sub-item scope, each replaced by the input's when it has that key. */
-function queryOf(db: DbCache, raw: Record<string, unknown>, byName: boolean): Record<string, unknown> {
+function queryOf(db: DbCache, raw: Record<string, unknown>, byName: boolean, users: ReadonlyMap<string, { email: string }>): Record<string, unknown> {
   const q: Record<string, unknown> = {};
   if (raw.view_id !== undefined && raw.view_id !== null) {
     const view = db.views.find((v: View) => v.id === raw.view_id);
@@ -369,7 +444,7 @@ function queryOf(db: DbCache, raw: Record<string, unknown>, byName: boolean): Re
   }
   for (const k of QUERY_PARTS) if (Object.hasOwn(raw, k)) q[k] = raw[k];
   if (byName) {
-    if (Object.hasOwn(raw, 'filter')) q.filter = filterByName(db.schema, raw.filter);
+    if (Object.hasOwn(raw, 'filter')) q.filter = filterByName(db.schema, raw.filter, users);
     if (Object.hasOwn(raw, 'sorts')) q.sorts = sortsByName(db.schema, raw.sorts);
     if (Object.hasOwn(raw, 'group_by')) q.group_by = groupByName(db.schema, raw.group_by);
     if (Object.hasOwn(raw, 'sub_group_by')) q.sub_group_by = groupByName(db.schema, raw.sub_group_by);
@@ -429,7 +504,7 @@ export function queryRows(ctx: RowsCtx, by: Caller, dbId: string, input: unknown
     computer.touchAll(comp);
     vis.vouch(db.page.acl_id, rank);
 
-    const check = validateQuery(db.schema, queryOf(db, input, paging.byName), computer.formulaTypes(dbId));
+    const check = validateQuery(db.schema, queryOf(db, input, paging.byName, computer.users), computer.formulaTypes(dbId));
     if (!check.ok) return check.params?.property === undefined ? refuse(400, check.code) : refuse(400, check.code, { property: check.params.property });
     const project = projectionOf(db.schema, input.properties, paging.byName);
 

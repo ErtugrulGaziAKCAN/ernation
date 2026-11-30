@@ -219,18 +219,21 @@ export type NewDatabase = { kind: 'database'; schema: string; views: string; uid
 /**
  * `env`: the Workspace DO a database parent hands its rows to (P4-R25: REST and MCP alike, so
  * every row gets its unique id, its status defaults and the DO's cache); `database`: the new
- * page is a database with this `databases` row.
+ * page is a database with this `databases` row. `rows` (MCP, Task 8): the parent must be a
+ * database (400 not_a_database), and the items' `properties` are an agent's values by property
+ * name, written with the rows (`origin`: the links they hold).
  */
 export async function createPages(
   db: D1Database,
   me: AuthUser,
   parentRef: unknown,
-  items: { title?: unknown; icon?: unknown }[],
+  items: { title?: unknown; icon?: unknown; properties?: Record<string, unknown> }[],
   afterRef?: unknown,
-  opts: { env?: Env; database?: NewDatabase } = {},
+  opts: { env?: Env; database?: NewDatabase; rows?: { origin: string } } = {},
 ): Promise<string[]> {
   const { database } = opts;
   const parent = parseParent(parentRef);
+  if (opts.rows && parent.kind !== 'page') fail(400, 'not_a_database');
   if (items.length < 1 || items.length > MAX_CREATE || (database && items.length !== 1)) fail(400, 'invalid_request');
   const fields = items.map((it) => {
     const title = it.title === undefined ? '' : cleanTitle(it.title);
@@ -255,12 +258,15 @@ export async function createPages(
     const { page } = requireLive(access, isDb ? 'edit_content' : 'edit');
     // A database is a page, never a row of another database.
     if (isDb && database) fail(400, 'invalid_parent');
+    if (!isDb && opts.rows) fail(400, 'not_a_database');
     // Rows are created by the Workspace DO (unique ids, status defaults, its cache): one call.
     if (isDb) {
       if (!opts.env) throw new Error('createPages: a database parent needs env');
       // Every row names the same slot: the DO puts each one after the one before it.
-      const rows = fields.map((f) => ({ title: f.title, icon: f.icon, ...(after !== undefined ? { after } : {}) }));
-      const text = unwrap(await workspace(opts.env).createRows(callerOf(me), parent.id, rows, { pages: true }));
+      const rows = fields.map((f, i) => ({
+        title: f.title, icon: f.icon, ...(after !== undefined ? { after } : {}), ...(opts.rows && items[i]!.properties ? { values: items[i]!.properties } : {}),
+      }));
+      const text = unwrap(await workspace(opts.env).createRows(callerOf(me), parent.id, rows, { pages: true, ...(opts.rows ? { agent: { origin: opts.rows.origin } } : {}) }));
       return (JSON.parse(text) as { pages: unknown[] }).pages.map((p) => JSON.stringify(p));
     }
     [parentKind, kind, spaceKind, spaceId, aclId] = [isDb ? 'database' : 'page', isDb ? 'row' : kind, page.space_kind, page.space_id, page.acl_id];

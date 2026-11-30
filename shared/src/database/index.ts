@@ -6,4 +6,4 @@ export { cleanName, foldCase, MAX_DESCRIPTION_CHARS, MAX_ID_CHARS, nameOf, rando
 export { MAX_FILE_NAME_CHARS, normalizeValue, parseDateValue, type ValueCtx, type ValueResult } from './values';
 export { convertValue, type ConvertCtx, type Converted } from './convert';
 export { displayText, formatDateValue, formatNumber, inlineText, utcMinute, type DisplayCtx, type Locale } from './display';
-export { fromAgentValue, toAgentValue, type AgentCtx } from './agent';
+export { fromAgentValue, pageIdOf, toAgentValue, type AgentCtx } from './agent';

@@ -1,4 +1,17 @@
-import { MAX_MARKDOWN_CHARS, normalizeForSearch, type ErrorCode } from '@ernation/shared';
+import {
+  foldCase,
+  MAX_MARKDOWN_CHARS,
+  normalizeForSearch,
+  pageIdOf,
+  PROPERTY_TYPES,
+  randomId,
+  ROLLUP_FUNCTIONS,
+  STATUS_GROUPS,
+  type ErrorCode,
+  type PropertyDef,
+  type Schema,
+  type StatusGroupId,
+} from '@ernation/shared';
 import { HTTPException } from 'hono/http-exception';
 import { z } from 'zod';
 import { myAclsSql, pageAccess, rankOnPageSql, UUID } from '../acl/acl';
@@ -6,11 +19,14 @@ import { deleteShare, putShare, shareState } from '../acl/share';
 import { listTeamspaces, teamspaceView } from '../acl/teamspaces';
 import { errorBody, fail, normalizeEmail } from '../auth/http';
 import type { AuthUser } from '../auth/session';
-import { appendSubpages, contentWindowStmt, ContentConflict, relinkRestored, relinkSubpage, writeContentWithPage, writeRoomContent } from '../content/content';
+import { appendSubpages, contentWindowStmt, ContentConflict, PropertiesConflict, relinkRestored, relinkSubpage, writeContentWithPage, writeRoomContent } from '../content/content';
 import { codePoints, cutPart, FETCH_LOOKAHEAD, FETCH_PART_CHARS, firstCutAfter } from '../content/paging';
 import type { Env } from '../env';
-import { workspace } from '../databases/stub';
-import { createPages, MAX_CREATE, movePage, patchPage, restorePage, trashPage, type PageMetaOut } from '../pages/write';
+import { createDatabase } from '../databases/routes';
+import { unwrap, type DbResult } from '../databases/result';
+import { LINKED_TYPES, MAX_SCHEMA_OPS, type View } from '../databases/schema-ops';
+import { callerOf, workspace } from '../databases/stub';
+import { createPages, MAX_CREATE, movePage, patchPage, requireLive, restorePage, trashPage, type PageMetaOut } from '../pages/write';
 import { sendPageMeta } from '../rooms/page-room';
 import { usersJson } from '../users/routes';
 
@@ -28,6 +44,11 @@ import { usersJson } from '../users/routes';
 // tree API leaves that to its client). Links are <origin>/p/<id>. Page bodies
 // are ErNation markdown (shared/src/blocks/markdown.ts), read from the D1 copy
 // and written through the page's room (content/content.ts, Plan 3 Task 4).
+//
+// Databases (Plan 4 Task 8): row values and queries go to the Workspace DO in the agent format
+// (property names, option names, emails, page links), which it reads and builds itself; the
+// Worker passes its JSON through. Schemas are read here only to describe a database (fetch,
+// create-database, update-database) and to turn update-database's names into schema operations.
 
 /** `env` reaches the page rooms (content writes); `waitUntil` runs work after the response (subpage blocks). */
 export type ToolCtx = { db: D1Database; me: AuthUser; origin: string; env: Env; waitUntil: (p: Promise<unknown>) => void };
@@ -56,12 +77,26 @@ const MAX_TOP_PAGES = 100;
 const pageUrl = (origin: string, id: string) => `${origin}/p/${id}`;
 
 const ID_IN = /[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}/;
-/** A page id from an id or an ErNation link (…/p/<id>); anything else is not found. */
-function pageId(v: string): string {
+/** A row's `PREFIX-n` address (GET /api/resolve's form). */
+const ADDRESS = /^([A-Za-z][A-Za-z0-9]{0,9})-(\d{1,15})$/;
+
+/**
+ * A page id from an id (dashed, or Notion's 32 hex digits), an ErNation or Notion link, or a
+ * row's `PREFIX-n` address (one D1 call, as GET /api/resolve: a row the caller cannot see is not
+ * found); anything else is not found.
+ */
+async function pageId(ctx: { db: D1Database; me: AuthUser }, v: string): Promise<string> {
   const m = ID_IN.exec(v.trim());
-  const id = m ? m[0].toLowerCase() : '';
-  if (!UUID.test(id)) fail(404, 'page_not_found');
-  return id;
+  const id = m ? m[0].toLowerCase() : (pageIdOf(v) ?? '');
+  if (UUID.test(id)) return id;
+  const a = ADDRESS.exec(v.trim());
+  if (!a) fail(404, 'page_not_found');
+  const row = await ctx.db.prepare(
+    `SELECT p.id, ${rankOnPageSql('p', '?3')} AS r FROM databases d JOIN pages p ON p.parent_id = d.page_id AND p.unique_num = ?2 AND p.kind = 'row'
+     WHERE d.uid_prefix = ?1`,
+  ).bind(a[1]!.toUpperCase(), Number(a[2]), ctx.me.id).first<{ id: string; r: number }>();
+  if (!row || row.r <= 0) fail(404, 'page_not_found');
+  return row.id;
 }
 
 /** The level and shape of one page row of D1's json_object (pageJson / treePageJson). */
@@ -77,11 +112,20 @@ const pageOut = (origin: string, p: PageJson) => ({
 });
 
 const LEVEL = z.enum(['none', 'view', 'comment', 'edit_content', 'edit', 'full']);
-const PAGE_ID = z.string().min(1).max(500).describe('Page id (UUID) or its ErNation link (…/p/<id>). / Sayfa kimliği ya da bağlantısı.');
+const PAGE_ID = z.string().min(1).max(500).describe('Page id, its link, or a row’s ID such as GOREV-12. / Sayfa kimliği, bağlantısı ya da GOREV-12 gibi satır kimliği.');
+const PARENT_ID = z.string().max(500).optional().describe('Teamspace id or page id/link; omit for private. / Teamspace ya da sayfa kimliği; özel bölüm için boş bırakın.');
 const PARENT = z
   .object({
     type: z.enum(['teamspace', 'private', 'page']).describe('teamspace: top of a teamspace; private: your own private section; page: under a page. / teamspace, özel bölümünüz ya da bir sayfanın altı.'),
-    id: z.string().max(500).optional().describe('Teamspace id or page id/link; omit for private. / Teamspace ya da sayfa kimliği; özel bölüm için boş bırakın.'),
+    id: PARENT_ID,
+  })
+  .describe('Where the pages go. / Sayfaların gideceği yer.');
+const ROW_PARENT = z
+  .object({
+    type: z
+      .enum(['teamspace', 'private', 'page', 'database'])
+      .describe('teamspace, private (your own section), page (under a page) or database (rows of a database). / teamspace, özel bölümünüz, bir sayfanın altı ya da bir veritabanının satırları.'),
+    id: PARENT_ID,
   })
   .describe('Where the pages go. / Sayfaların gideceği yer.');
 const AFTER = z
@@ -98,17 +142,17 @@ const PRINCIPAL = z
     'Who: an email or user id of a person, "everyone" (the workspace; open teamspaces only), "tm:<teamspace id>" (its members) or "to:<teamspace id>" (its owners). / Kim: kişinin e-postası ya da kimliği, "everyone", "tm:<teamspace>" ya da "to:<teamspace>".',
   );
 
-/** A parent reference for the write functions, from the tool's {type, id}. */
-function parentRef(ctx: ToolCtx, p: z.infer<typeof PARENT>) {
+/** A parent reference for the write functions, from the tool's {type, id}; a database parent is a page parent (createPages makes rows there). */
+async function parentRef(ctx: ToolCtx, p: { type: string; id?: string }) {
   if (p.type === 'private') return { kind: 'private', id: ctx.me.id };
   if (!p.id) fail(400, 'invalid_parent');
   if (p.type === 'teamspace') {
     if (!UUID.test(p.id.trim().toLowerCase())) fail(404, 'teamspace_not_found');
     return { kind: 'teamspace', id: p.id.trim().toLowerCase() };
   }
-  return { kind: 'page', id: pageId(p.id) };
+  return { kind: 'page', id: await pageId(ctx, p.id) };
 }
-const afterRef = (v: string | null | undefined) => (v === undefined || v === null ? v : pageId(v));
+const afterRef = (ctx: ToolCtx, v: string | null | undefined) => (v === undefined || v === null ? v : pageId(ctx, v));
 
 /** A share principal from the friendly forms share-page accepts (an email is resolved by putShare). */
 function principalOf(raw: string): string {
@@ -236,11 +280,102 @@ function unexpectedRefusal(e: unknown): HTTPException {
   return new HTTPException(500, { res: new Response(JSON.stringify(errorBody('unexpected')), { status: 500, headers: { 'content-type': 'application/json; charset=UTF-8' } }) });
 }
 
+// --- databases -------------------------------------------------------------------------------
+
+/**
+ * A database's schema, its views as `{id, name, type}` (built by D1), and the property names
+ * (`{id: name}`, built by D1) of the other databases it reads that the caller can see: those its
+ * rollups read (`targets: 'rollups'`, fetch) or every relation target (`'all'`, update-database
+ * maps a new rollup's property name). ?1 the database, ?2 the caller. One statement.
+ */
+const describeSql = (targets: 'rollups' | 'all') =>
+  `WITH props AS MATERIALIZED (SELECT x.value AS v FROM databases y, json_each(y.schema, '$.properties') x WHERE y.page_id = ?1),
+        targets AS MATERIALIZED (SELECT DISTINCT v ->> '$.config.target' AS target FROM props WHERE v ->> '$.type' = 'relation'${
+          targets === 'rollups' ? ` AND v ->> '$.id' IN (SELECT v ->> '$.config.relation' FROM props WHERE v ->> '$.type' = 'rollup')` : ''
+        })
+   SELECT d.page_id AS id, d.schema AS schema,
+          (SELECT json_group_array(json_object('id', v.value ->> '$.id', 'name', v.value ->> '$.name', 'type', v.value ->> '$.type')) FROM json_each(d.views) v) AS extra
+   FROM databases d WHERE d.page_id = ?1
+   UNION ALL
+   SELECT d.page_id, NULL, (SELECT json_group_object(t.value ->> '$.id', t.value ->> '$.name') FROM json_each(d.schema, '$.properties') t)
+   FROM targets tg CROSS JOIN databases d CROSS JOIN pages p
+   WHERE d.page_id = tg.target AND p.id = d.page_id AND tg.target <> ?1 AND p.trashed_at IS NULL AND ${rankOnPageSql('p', '?2')} > 0`;
+
+type ViewOut = Pick<View, 'id' | 'name' | 'type'>;
+/** A database as describeSql read it: its schema, views, and other databases' property names by id. */
+type Described = { id: string; schema: Schema; views: ViewOut[]; names: Map<string, Record<string, string>> };
+
+function describedOf(id: string, res: D1Result | undefined): Described | null {
+  const rows = (res?.results ?? []) as { id: string; schema: string | null; extra: string }[];
+  const self = rows.find((r) => r.id === id && r.schema !== null);
+  if (!self) return null;
+  const names = new Map(rows.filter((r) => r.schema === null).map((r) => [r.id, JSON.parse(r.extra) as Record<string, string>]));
+  return { id, schema: JSON.parse(self.schema!) as Schema, views: JSON.parse(self.extra) as ViewOut[], names };
+}
+
+/** Type names as Notion's API spells them (P4-R8): ours is `phone`. */
+const notionType = (t: string) => (t === 'phone' ? 'phone_number' : t);
+
+/** A database's properties as an agent reads them: names instead of ids wherever a property, option or group is named. */
+function agentProperties(d: Described): Record<string, unknown>[] {
+  const nameIn = (db: string, prop: string) =>
+    db === d.id ? (d.schema.properties.find((p) => p.id === prop)?.name ?? null) : (d.names.get(db)?.[prop] ?? null);
+  return d.schema.properties.map((p: PropertyDef) => {
+    const out: Record<string, unknown> = { id: p.id, name: p.name, type: notionType(p.type) };
+    if (p.description) out.description = p.description;
+    switch (p.type) {
+      case 'select':
+      case 'multi_select':
+        out.options = p.config.options.map((o) => o.name);
+        break;
+      case 'status': {
+        const name = new Map(p.config.options.map((o) => [o.id, o.name]));
+        out.options = p.config.options.map((o) => o.name);
+        out.groups = Object.fromEntries(p.config.groups.map((g) => [g.id, g.option_ids.flatMap((id) => name.get(id) ?? [])]));
+        break;
+      }
+      case 'number':
+        out.format = p.config.format;
+        break;
+      case 'date':
+      case 'created_time':
+      case 'last_edited_time':
+        out.date_format = p.config.date_format;
+        break;
+      case 'people':
+        if (p.config.limit === 1) out.limit = 1;
+        break;
+      case 'formula':
+        out.expression = p.config.expression;
+        break;
+      case 'relation':
+        out.relation = { database: p.config.target, two_way: p.config.partner !== null, limit: p.config.limit };
+        break;
+      case 'rollup': {
+        const rel = d.schema.properties.find((x) => x.id === p.config.relation);
+        out.rollup = {
+          relation: rel?.name ?? null,
+          property: rel?.type === 'relation' ? nameIn(rel.config.target, p.config.target) : null,
+          function: p.config.function,
+        };
+        break;
+      }
+      case 'unique_id':
+        out.prefix = p.config.prefix;
+        break;
+    }
+    return out;
+  });
+}
+
+/** A row's values as the Workspace DO answers an agent (query.ts `agentRow`). */
+type AgentRow = { id: string; url: string; title: string; level: string; properties: Record<string, unknown>; hidden_pages?: Record<string, number>; properties_edited_at: string | null };
+
 const fetchTool: ToolDef<z.ZodObject<{ id: typeof PAGE_ID; content_offset: z.ZodOptional<z.ZodNumber> }>> = {
   name: 'fetch',
   title: 'Open a page',
   description:
-    'Open a page by id or link: its title, icon, kind, lock, your level on it, where it is (teamspace or your private section), the breadcrumb of parents you can see, its child pages in sidebar order, and its body as ErNation markdown (`content`) with `edited_at`, the time of the last body edit to pass back as `if_unchanged_since` to update-page. Markdown plus tags for what markdown cannot say: <columns><column width="1">…</column></columns>, <details><summary>…</summary>…</details> (toggles), <callout icon="💡" color="gray">…</callout>, a trailing {color="red"} / {color="red_background"} on a block, <span color="…" bg="…">, <u>, <mention-user id="…">Name</mention-user>, <mention-page id="…">, <mention-date start="…"/>, <image/>, <video/>, <audio/>, <file/>, <pdf/>, <bookmark/>, <page id="…">, <page-link id="…">. Children are indented with tabs. Keep tags you do not change as they are. The copy may trail live typing by up to 30 s. A body over 400,000 characters comes in parts cut between blocks: then `more_content` is true and you call fetch again with `content_offset` = `next_offset`; the parts concatenate to the whole body. / Türkçe: Sayfayı açar: başlık, simge, seviyeniz, yeri, üst ve alt sayfalar ve gövdesi (ErNation markdown, `edited_at` ile; canlı yazımın 30 sn gerisinde olabilir; uzun gövde parçalar hâlinde gelir: `more_content` ise `content_offset` = `next_offset` ile yeniden çağırın).',
+    'Open a page by id, link or row ID (GOREV-12): its title, icon, kind, lock, your level on it, where it is (teamspace or your private section), the breadcrumb of parents you can see, its child pages in sidebar order, and its body as ErNation markdown (`content`) with `edited_at`, the time of the last body edit to pass back as `if_unchanged_since` to update-page. A database gives its `properties` (name, type, options…) and `views`; read its rows with query. A database row also gives `properties` by name, `hidden_pages` (relation targets you cannot see) and `properties_edited_at`, to pass back as `properties_if_unchanged_since`. Markdown plus tags for what markdown cannot say: <columns><column width="1">…</column></columns>, <details><summary>…</summary>…</details> (toggles), <callout icon="💡" color="gray">…</callout>, a trailing {color="red"} / {color="red_background"} on a block, <span color="…" bg="…">, <u>, <mention-user id="…">Name</mention-user>, <mention-page id="…">, <mention-date start="…"/>, <image/>, <video/>, <audio/>, <file/>, <pdf/>, <bookmark/>, <page id="…">, <page-link id="…">. Children are indented with tabs. Keep tags you do not change as they are. The copy may trail live typing by up to 30 s. A body over 400,000 characters comes in parts cut between blocks: then `more_content` is true and you call fetch again with `content_offset` = `next_offset`; the parts concatenate to the whole body. / Türkçe: Sayfayı açar: başlık, simge, seviyeniz, yeri, üst ve alt sayfalar ve gövdesi (ErNation markdown, `edited_at` ile; canlı yazımın 30 sn gerisinde olabilir; uzun gövde parçalar hâlinde gelir: `more_content` ise `content_offset` = `next_offset` ile yeniden çağırın). Veritabanı: alanları ve görünümleri; satır: alan değerleri adlarıyla.',
   inputSchema: z.object({
     id: PAGE_ID,
     content_offset: z
@@ -251,8 +386,9 @@ const fetchTool: ToolDef<z.ZodObject<{ id: typeof PAGE_ID; content_offset: z.Zod
       .describe('Where the body part starts (characters): 0 or omitted for the start, else the next_offset of the previous fetch. / Gövde parçasının başı: önceki fetch’in next_offset değeri.'),
   }),
   annotations: { readOnlyHint: true },
-  async run({ db, me, origin }, args) {
-    const id = pageId(args.id);
+  async run(ctx, args) {
+    const { db, me, origin } = ctx;
+    const id = await pageId(ctx, args.id);
     const offset = args.content_offset ?? 0;
     const seen = `(a.trashed_at IS NULL AND ${rankOnPageSql('a', '?2')} > 0)`;
     const crumbs = db.prepare(
@@ -263,8 +399,10 @@ const fetchTool: ToolDef<z.ZodObject<{ id: typeof PAGE_ID; content_offset: z.Zod
        SELECT CASE WHEN s.seen THEN s.id END AS id, CASE WHEN s.seen THEN s.title END AS title, CASE WHEN s.seen THEN s.icon END AS icon, s.depth, s.seen
        FROM (SELECT a.id, a.title, a.icon, up.depth, ${seen} AS seen FROM up JOIN pages a ON a.id = up.id) s ORDER BY s.depth`,
     ).bind(id, me.id);
-    const children = db.prepare(visibleChildrenSql('c.parent_id = ?1', MAX_CHILDREN + 1)).bind(id, me.id);
-    const { access, extra } = await pageAccess(db, me, id, [crumbs, children, contentWindowStmt(db, id, offset, FETCH_PART_CHARS + FETCH_LOOKAHEAD)]);
+    // A database's children are its rows: read with query, not listed here (the constant NOT EXISTS skips the walk).
+    const children = db.prepare(visibleChildrenSql(`c.parent_id = ?1 AND NOT EXISTS (SELECT 1 FROM databases WHERE page_id = ?1)`, MAX_CHILDREN + 1)).bind(id, me.id);
+    const describe = db.prepare(describeSql('rollups')).bind(id, me.id);
+    const { access, extra } = await pageAccess(db, me, id, [crumbs, children, contentWindowStmt(db, id, offset, FETCH_PART_CHARS + FETCH_LOOKAHEAD), describe]);
     if (!access || access.level === 'none' || access.page.trashed_at !== null) fail(404, 'page_not_found');
     const { page, level, principals } = access;
     // Parents the caller can see, nearest first, stopping at the first hidden one (its title never leaves D1).
@@ -285,7 +423,7 @@ const fetchTool: ToolDef<z.ZodObject<{ id: typeof PAGE_ID; content_offset: z.Zod
           ? { kind: 'teamspace', id: page.space_id, name: page.ts_name }
           : null;
     const kids = (extra[1]?.results ?? []) as PageJson[];
-    return {
+    const out = {
       id: page.id,
       title: page.title,
       icon: page.icon,
@@ -297,24 +435,53 @@ const fetchTool: ToolDef<z.ZodObject<{ id: typeof PAGE_ID; content_offset: z.Zod
       breadcrumb: trail,
       children: kids.slice(0, MAX_CHILDREN).map((k) => pageOut(origin, k)),
       more_children: kids.length > MAX_CHILDREN,
-      ...(page.kind === 'database' ? { content: null } : await bodyOut(db, id, offset, extra[2])),
+    };
+    if (page.kind === 'database') {
+      const d = describedOf(id, extra[3]);
+      return { ...out, content: null, properties: d ? agentProperties(d) : [], views: d?.views ?? [], note: 'rows: use query' };
+    }
+    if (page.kind !== 'row') return { ...out, ...(await bodyOut(db, id, offset, extra[2])) };
+    // A row: its values from the Workspace DO (masked for the caller), its body from D1.
+    const [values, body] = await Promise.all([
+      workspace(ctx.env).rows(callerOf(me), [id], { format: 'agent', origin, one: true }),
+      bodyOut(db, id, offset, extra[2]),
+    ]);
+    const r = JSON.parse(unwrap(values)) as { database: { id: string; title: string | null }; row: AgentRow };
+    return {
+      ...out,
+      // A database the caller cannot see is not named (as a hidden breadcrumb parent).
+      database: r.database.title === null ? null : { id: r.database.id, title: r.database.title },
+      properties: r.row.properties,
+      ...(r.row.hidden_pages ? { hidden_pages: r.row.hidden_pages } : {}),
+      properties_edited_at: r.row.properties_edited_at,
+      ...body,
     };
   },
 };
 
-const createTool: ToolDef<z.ZodObject<{ parent: typeof PARENT; pages: z.ZodArray<z.ZodObject<{ title: z.ZodString; icon: z.ZodOptional<z.ZodNullable<z.ZodString>>; content: z.ZodOptional<z.ZodString> }>>; after: typeof AFTER }>> = {
+/** Property values by property name, in the agent format (instructions.md "Databases"). */
+const VALUES = z
+  .record(z.string().max(200), z.unknown())
+  .describe('Values by property name: text, number, true/false, option name(s), email(s), page links/ids, "YYYY-MM-DD" or {start, end}. / Alan adına göre değerler.');
+
+const createTool: ToolDef<z.ZodObject<{
+  parent: typeof ROW_PARENT;
+  pages: z.ZodArray<z.ZodObject<{ title: z.ZodString; icon: z.ZodOptional<z.ZodNullable<z.ZodString>>; content: z.ZodOptional<z.ZodString>; properties: z.ZodOptional<typeof VALUES> }>>;
+  after: typeof AFTER;
+}>> = {
   name: 'create-pages',
   title: 'Create pages',
   description:
-    'Create up to 20 pages, in the order given, at the top of a teamspace (you must be a member who can edit it), in your own private section, or under a page you can edit. New pages inherit the parent’s permissions. Each page may get a body (`content`, ErNation markdown as fetch returns it); all bodies of one call together hold at most 200,000 characters (`content_too_large`). A page created under a page also appears in the parent’s body as a subpage block. Use for "create/add a page". / Türkçe: Bir teamspace’e, özel bölümünüze ya da düzenleyebildiğiniz bir sayfanın altına en çok 20 sayfa ekler (isteğe bağlı markdown gövdesiyle); izinler üstten gelir.',
+    'Create up to 20 pages, in the order given, at the top of a teamspace (you must be a member who can edit it), in your own private section, or under a page you can edit. New pages inherit the parent’s permissions. Each page may get a body (`content`, ErNation markdown as fetch returns it); all bodies of one call together hold at most 200,000 characters (`content_too_large`). A page created under a page also appears in the parent’s body as a subpage block. With `parent: {type: "database"}` the pages are rows (needs edit_content): each gets a unique ID and its `properties` (values by property name; fetch the database first). Use for "create/add a page" or "add a row/task/item". / Türkçe: Bir teamspace’e, özel bölümünüze ya da düzenleyebildiğiniz bir sayfanın altına en çok 20 sayfa ekler (isteğe bağlı markdown gövdesiyle); izinler üstten gelir. Veritabanına satır ekler (`properties` alan adlarıyla).',
   inputSchema: z.object({
-    parent: PARENT,
+    parent: ROW_PARENT,
     pages: z
       .array(
         z.object({
           title: z.string().max(2000).describe('Title; Turkish letters and emoji are kept. / Başlık.'),
           icon: z.string().max(100).nullable().optional().describe('An emoji icon. / Emoji simge.'),
           content: MARKDOWN.optional(),
+          properties: VALUES.optional(),
         }),
       )
       .min(1)
@@ -327,8 +494,11 @@ const createTool: ToolDef<z.ZodObject<{ parent: typeof PARENT; pages: z.ZodArray
     // All bodies of a call together stay within one write's limit (Worker CPU: the request is
     // parsed and relayed whole), checked before any page exists, so a refusal creates nothing.
     if (pages.reduce((n, p) => n + (p.content?.length ?? 0), 0) > MAX_MARKDOWN_CHARS) fail(413, 'content_too_large', { params: { max: MAX_MARKDOWN_CHARS } });
-    const ref = parentRef(ctx, parent);
-    const made = await createPages(ctx.db, ctx.me, ref, pages.map((p) => ({ title: p.title, icon: p.icon ?? undefined })), afterRef(after), { env: ctx.env });
+    const ref = await parentRef(ctx, parent);
+    // Rows: a database parent, or values given (createPages refuses them under anything but a database).
+    const asRows = parent.type === 'database' || pages.some((p) => p.properties !== undefined);
+    const items = pages.map((p) => ({ title: p.title, icon: p.icon ?? undefined, ...(p.properties ? { properties: p.properties } : {}) }));
+    const made = await createPages(ctx.db, ctx.me, ref, items, await afterRef(ctx, after), { env: ctx.env, ...(asRows ? { rows: { origin: ctx.origin } } : {}) });
     const rows = made.map((j) => JSON.parse(j) as PageJson);
     const out = { pages: rows.map((p) => pageOut(ctx.origin, p)) };
     if (ref.kind === 'page') {
@@ -354,67 +524,87 @@ const CONTENT = z
   })
   .describe('The new body or what to add, at most 200,000 characters. / Yeni gövde ya da eklenecek kısım.');
 
+const SINCE = (what: string) => z.string().max(64).optional().describe(what);
+
 const updateTool: ToolDef<z.ZodObject<{
   id: typeof PAGE_ID; title: z.ZodOptional<z.ZodString>; icon: z.ZodOptional<z.ZodNullable<z.ZodString>>; locked: z.ZodOptional<z.ZodBoolean>;
   content: z.ZodOptional<typeof CONTENT>; if_unchanged_since: z.ZodOptional<z.ZodString>;
+  properties: z.ZodOptional<typeof VALUES>; properties_if_unchanged_since: z.ZodOptional<z.ZodString>;
 }>> = {
   name: 'update-page',
   title: 'Change a page',
   description:
-    'Rename a page, change or remove its emoji icon, lock or unlock it (needs edit access), or replace or append to its body (`content`, ErNation markdown as fetch returns it; needs edit_content). A locked page takes only unlocking (you may unlock and rename or write in one call). For a replace, always pass `if_unchanged_since` = the `edited_at` fetch gave: if someone edited the body since, nothing is written and the error `page_conflict` returns `current_markdown` and its `edited_at`; merge your change into it and try again. People editing the page see the change at once. Use for "rename/change/write/add to a page". / Türkçe: Sayfanın adını, simgesini, kilidini ya da gövdesini (markdown; değiştir ya da sona ekle) değiştirir; değiştirirken fetch’in edited_at değerini if_unchanged_since olarak verin.',
+    'Rename a page, change or remove its emoji icon, lock or unlock it (needs edit access), replace or append to its body (`content`, ErNation markdown as fetch returns it; needs edit_content), or write a database row’s `properties` (values by property name; needs edit_content; keys you leave out stay). A locked page takes only unlocking (you may unlock and rename or write in one call). For a replace, always pass `if_unchanged_since` = the `edited_at` fetch gave: if someone edited the body since, nothing is written and the error `page_conflict` returns `current_markdown` and its `edited_at`; merge your change into it and try again. Properties have their own clock: pass `properties_if_unchanged_since` = the `properties_edited_at` fetch or query gave; a conflict returns `current_properties` and `properties_edited_at`. Properties are written before the body; if the body is then refused, the error says `properties: "written"`. People editing the page see the change at once. Use for "rename/change/write/add to a page" or "set a row’s status/date/…". / Türkçe: Sayfanın adını, simgesini, kilidini, gövdesini (markdown; değiştir ya da sona ekle) ya da satırın alanlarını (adlarıyla) değiştirir; gövde için fetch’in edited_at değerini if_unchanged_since, alanlar için properties_edited_at değerini properties_if_unchanged_since olarak verin.',
   inputSchema: z.object({
     id: PAGE_ID,
     title: z.string().max(2000).optional().describe('New title. / Yeni başlık.'),
     icon: z.string().max(100).nullable().optional().describe('New emoji icon; null removes it. / Yeni simge; null kaldırır.'),
     locked: z.boolean().optional().describe('Lock (true) or unlock (false). / Kilitle ya da kilidi aç.'),
     content: CONTENT.optional(),
-    if_unchanged_since: z
-      .string()
-      .max(64)
-      .optional()
-      .describe('ISO 8601 time, the edited_at fetch returned: the body is written only if nobody edited it after that. / fetch’in verdiği edited_at; o andan sonra gövde değiştiyse yazılmaz.'),
+    if_unchanged_since: SINCE('ISO 8601 time, the edited_at fetch returned: the body is written only if nobody edited it after that (the body only). / fetch’in verdiği edited_at; o andan sonra gövde değiştiyse yazılmaz.'),
+    properties: VALUES.optional(),
+    properties_if_unchanged_since: SINCE('ISO 8601 time, the properties_edited_at fetch or query returned: the properties are written only if none changed after that. / fetch’in verdiği properties_edited_at; o andan sonra alanlar değiştiyse yazılmaz.'),
   }),
   annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false },
-  async run(ctx, { id: raw, title, icon, locked, content, if_unchanged_since }) {
-    const id = pageId(raw);
+  async run(ctx, { id: raw, title, icon, locked, content, if_unchanged_since, properties, properties_if_unchanged_since }) {
+    const id = await pageId(ctx, raw);
     const since = sinceOf(if_unchanged_since);
+    const propsSince = sinceOf(properties_if_unchanged_since);
     const body: Record<string, unknown> = {};
     if (title !== undefined) body.title = title;
     if (icon !== undefined) body.icon = icon;
     if (locked !== undefined) body.locked = locked;
-    if (content === undefined) {
-      const { page } = JSON.parse(await patchPage(ctx.db, ctx.me, id, body, notifyRoom(ctx, id), rowTouched(ctx))) as { page: PageJson };
-      return { page: pageOut(ctx.origin, page) };
-    }
     const fields = Object.keys(body).length > 0;
-    const write = async (done: Record<string, unknown>) => {
+    const patch = async () => pageOut(ctx.origin, (JSON.parse(await patchPage(ctx.db, ctx.me, id, body, notifyRoom(ctx, id), rowTouched(ctx))) as { page: PageJson }).page);
+    if (properties === undefined && content === undefined) return { page: await patch() };
+
+    // What is written so far, named in a refusal of a later step (PartialError).
+    const done: Record<string, unknown> = {};
+    const step = async <T>(fn: () => Promise<T>, conflict?: (e: unknown) => Record<string, unknown> | null): Promise<T> => {
       try {
-        return await writeContentWithPage({ ...ctx.env, DB: ctx.db }, ctx.me, id, { mode: content.mode, markdown: content.markdown, ifUnchangedSince: since });
+        return await fn();
       } catch (e) {
-        const extra = e instanceof ContentConflict ? { ...done, current_markdown: e.markdown, edited_at: iso(e.editedAt) } : done;
-        if (e instanceof HTTPException && (e instanceof ContentConflict || Object.keys(done).length > 0)) throw new PartialError(e, extra);
+        const extra = conflict?.(e) ?? null;
+        if (e instanceof HTTPException && (extra || Object.keys(done).length > 0)) throw new PartialError(e, { ...done, ...(extra ?? {}) });
         throw e;
       }
     };
-    // Locking comes after the body is written, unlocking (and the other fields) before it.
-    if (fields && locked !== true) {
-      const { page } = JSON.parse(await patchPage(ctx.db, ctx.me, id, body, notifyRoom(ctx, id), rowTouched(ctx))) as { page: PageJson };
-      const done = { page: pageOut(ctx.origin, page) };
-      const r = await write(done);
-      return { ...done, edited_at: iso(r.edited_at) };
+    // Unlocking (and the other fields) comes first, locking last: a locked page takes no writes.
+    if (fields && locked !== true) done.page = await step(patch);
+    let row: AgentRow | null = null;
+    if (properties !== undefined) {
+      const text = await step(
+        async () =>
+          unwrap(
+            await workspace(ctx.env).writeValues(callerOf(ctx.me), id, properties, {
+              ...(propsSince !== undefined ? { ifUnchangedSince: propsSince } : {}),
+              agent: { origin: ctx.origin },
+            }),
+          ),
+        (e) => (e instanceof PropertiesConflict ? { current_properties: e.properties, properties_edited_at: iso(e.editedAt) } : null),
+      );
+      row = (JSON.parse(text) as { row: AgentRow }).row;
+      done.properties = 'written';
+      done.properties_edited_at = row.properties_edited_at;
     }
-    const r = await write({});
-    const level = r.level as PageJson['level'];
-    let page = pageOut(ctx.origin, { id: r.page.id, title: r.page.title, icon: r.page.icon, kind: r.page.kind, level, locked: r.page.locked === 1 });
-    if (fields) {
-      try {
-        page = pageOut(ctx.origin, (JSON.parse(await patchPage(ctx.db, ctx.me, id, body, notifyRoom(ctx, id), rowTouched(ctx))) as { page: PageJson }).page);
-      } catch (e) {
-        if (e instanceof HTTPException) throw new PartialError(e, { edited_at: iso(r.edited_at) });
-        throw e;
-      }
+    let edited: string | undefined;
+    let page = (done.page as Record<string, unknown> | undefined) ?? null;
+    if (content !== undefined) {
+      const r = await step(
+        () => writeContentWithPage({ ...ctx.env, DB: ctx.db }, ctx.me, id, { mode: content.mode, markdown: content.markdown, ifUnchangedSince: since }),
+        (e) => (e instanceof ContentConflict ? { current_markdown: e.markdown, edited_at: iso(e.editedAt) } : null),
+      );
+      edited = iso(r.edited_at);
+      done.edited_at = edited;
+      page ??= pageOut(ctx.origin, { id: r.page.id, title: r.page.title, icon: r.page.icon, kind: r.page.kind, level: r.level as PageJson['level'], locked: r.page.locked === 1 });
     }
-    return { page, edited_at: iso(r.edited_at) };
+    if (fields && locked === true) page = await step(patch);
+    page ??= row && { id: row.id, title: row.title, kind: 'row', level: row.level, url: row.url };
+    return {
+      page,
+      ...(edited !== undefined ? { edited_at: edited } : {}),
+      ...(row ? { properties: row.properties, ...(row.hidden_pages ? { hidden_pages: row.hidden_pages } : {}), properties_edited_at: row.properties_edited_at } : {}),
+    };
   },
 };
 
@@ -423,6 +613,302 @@ const notifyRoom = (ctx: ToolCtx, id: string) => (meta: PageMetaOut) => ctx.wait
 /** A row's title, trash or restore bypasses the Workspace DO: it catches up after the call, as for REST (P4-R60 M5). */
 const rowTouched = (ctx: ToolCtx) => (dbId: string) =>
   ctx.waitUntil(workspace(ctx.env).touched(dbId, ctx.me.connection ? { id: ctx.me.id, connection: { id: ctx.me.connection.id } } : { id: ctx.me.id }));
+
+// --- query, create-database, update-database ---------------------------------------------------
+
+const PROPERTY_NAME = z.string().min(1).max(200);
+
+const queryTool: ToolDef<z.ZodObject<{
+  database: typeof PAGE_ID;
+  filter: z.ZodOptional<z.ZodRecord<z.ZodString, z.ZodUnknown>>;
+  sorts: z.ZodOptional<z.ZodArray<z.ZodObject<{ property: z.ZodOptional<z.ZodString>; timestamp: z.ZodOptional<z.ZodEnum<{ created_time: 'created_time'; last_edited_time: 'last_edited_time' }>>; direction: z.ZodEnum<{ ascending: 'ascending'; descending: 'descending' }> }>>>;
+  group_by: z.ZodOptional<z.ZodObject<{ property: z.ZodString; by: z.ZodOptional<z.ZodUnknown> }>>;
+  view: z.ZodOptional<z.ZodString>;
+  properties: z.ZodOptional<z.ZodArray<z.ZodString>>;
+  page_size: z.ZodOptional<z.ZodNumber>;
+  cursor: z.ZodOptional<z.ZodString>;
+}>> = {
+  name: 'query',
+  title: 'Query a database',
+  description:
+    'The rows of a database you can see, filtered, sorted and grouped, at most 100 per call (`page_size`; then `next_cursor`, passed back as `cursor`). Name properties, options and people by name or email, as fetch shows them. Each row comes with `id`, `url`, `title`, `properties` by name, `hidden_pages` (relation targets you cannot see) and `properties_edited_at`; `total` counts every match. Use for "list/find/count tasks where…". / Türkçe: Veritabanının görebildiğiniz satırlarını süzer, sıralar, gruplar (alan ve seçenek adlarıyla); en çok 100 satır, devamı next_cursor ile.',
+  inputSchema: z.object({
+    database: PAGE_ID,
+    filter: z
+      .record(z.string(), z.unknown())
+      .optional()
+      .describe(
+        '{property, condition, value}, or {and: [...]} / {or: [...]}. Conditions: equals, does_not_equal, contains, does_not_contain, starts_with, ends_with, greater_than, greater_than_or_equal_to, less_than, less_than_or_equal_to, before, after, on_or_before, on_or_after, between {start, end}, past_week, this_week, next_week, past_month, this_month, next_month, past_year, this_year, next_year, is_empty, is_not_empty. Dates "YYYY-MM-DD" or {relative: "today"}; status also "group:to_do|in_progress|complete"; people "me". / Filtre.',
+      ),
+    sorts: z
+      .array(z.object({ property: z.string().max(200).optional(), timestamp: z.enum(['created_time', 'last_edited_time']).optional(), direction: z.enum(['ascending', 'descending']) }))
+      .max(10)
+      .optional()
+      .describe('First sort first. / Sıralama.'),
+    group_by: z.object({ property: z.string().max(200), by: z.unknown().optional() }).optional().describe('Group rows by a property. / Gruplama.'),
+    view: z.string().max(200).optional().describe('A view id or name: its filter, sorts and groups (yours replace them). / Görünüm kimliği ya da adı.'),
+    properties: z.array(z.string().max(200)).max(100).optional().describe('Return only these properties. / Yalnız bu alanlar.'),
+    page_size: z.number().int().min(1).max(100).optional().describe('Rows per call, 1–100 (default 100). / Sayfa boyu.'),
+    cursor: z.string().max(400).optional().describe('next_cursor of the previous call. / Önceki çağrının next_cursor değeri.'),
+  }),
+  annotations: { readOnlyHint: true },
+  async run(ctx, args) {
+    const id = await pageId(ctx, args.database);
+    // A view by id or name, looked up by D1 in the access batch (the Worker never reads the views).
+    const viewStmt =
+      args.view === undefined
+        ? []
+        : [ctx.db.prepare(`SELECT v.value ->> '$.id' AS id FROM databases d, json_each(d.views) v WHERE d.page_id = ?1 AND (v.value ->> '$.id' = ?2 OR v.value ->> '$.name' = ?2) LIMIT 1`).bind(id, args.view)];
+    const { access, extra } = await pageAccess(ctx.db, ctx.me, id, viewStmt);
+    const { page, level } = requireLive(access, 'view');
+    if (page.kind !== 'database') fail(400, 'not_a_database');
+    const viewId = args.view === undefined ? undefined : ((extra[0]?.results[0] as { id: string } | undefined)?.id ?? fail(400, 'invalid_request'));
+    const { database: _db, view: _view, ...rest } = args;
+    // Names go to the DO as they are (P4-R41): it maps them against the schema it holds.
+    const input = { ...rest, ...(viewId ? { view_id: viewId } : {}), by_name: true, format: 'agent', origin: ctx.origin };
+    return new RawJson(unwrap(await workspace(ctx.env).query(callerOf(ctx.me), id, input, { level })));
+  },
+};
+
+const OPTION_IN = z.union([
+  z.string().max(200),
+  z.object({
+    name: z.string().max(200),
+    color: z.string().max(20).optional(),
+    group: z.enum(STATUS_GROUPS).optional().describe('status only (default to_do). / yalnız durum.'),
+  }),
+]);
+const PROPERTY_FIELDS = {
+  options: z.array(OPTION_IN).max(200).optional().describe('select, multi_select, status: option names (or {name, color, group}). / Seçenekler.'),
+  format: z.string().max(40).optional().describe('number: number, number_with_commas, percent, lira, euro, dollar… / Sayı biçimi.'),
+  date_format: z.string().max(20).optional().describe('date: full, short, mdy, dmy, ymd, relative. / Tarih biçimi.'),
+  expression: z.string().max(20000).optional().describe('formula: Notion formula, e.g. prop("Puan") * 2. / Formül.'),
+  relation: z
+    .object({ database: PAGE_ID, two_way: z.boolean().optional(), limit: z.literal(1).nullable().optional() })
+    .optional()
+    .describe('relation: the related database; two_way adds the other side there. / İlişki.'),
+  rollup: z
+    .object({ relation: PROPERTY_NAME, property: PROPERTY_NAME, function: z.enum(ROLLUP_FUNCTIONS) })
+    .optional()
+    .describe('rollup: a relation property here, a property of the related database, a function. / Toplama.'),
+  prefix: z.string().max(10).nullable().optional().describe('unique_id: an ID prefix such as GOREV. / Kimlik öneki.'),
+};
+const TYPE_IN = z.enum([...PROPERTY_TYPES, 'phone_number']);
+const PROPERTY_IN = z.object({ name: PROPERTY_NAME, type: TYPE_IN, ...PROPERTY_FIELDS });
+type PropertyIn = z.infer<typeof PROPERTY_IN>;
+type OptionIn = z.infer<typeof OPTION_IN>;
+const CHANGE = z.union([
+  z.object({ add: PROPERTY_IN }),
+  z.object({ rename: z.object({ property: PROPERTY_NAME, name: PROPERTY_NAME }) }),
+  z.object({ change_type: z.object({ property: PROPERTY_NAME, type: TYPE_IN, ...PROPERTY_FIELDS }) }),
+  z.object({ delete: PROPERTY_NAME }),
+  z.object({ add_options: z.object({ property: PROPERTY_NAME, options: z.array(OPTION_IN).min(1).max(200) }) }),
+  z.object({ sub_items: z.boolean() }),
+]);
+type Change = z.infer<typeof CHANGE>;
+
+/** Our type name for Notion's (P4-R8: `phone_number` is our `phone`). */
+const ourType = (t: string) => (t === 'phone_number' ? 'phone' : t);
+
+/** A property by name: the exact name, else the one name equal ignoring case (as the Workspace DO reads names). */
+function propByName(schema: Schema, name: string): PropertyDef {
+  const exact = schema.properties.find((p) => p.name === name);
+  if (exact) return exact;
+  const like = schema.properties.filter((p) => foldCase(p.name) === foldCase(name));
+  return like.length === 1 ? like[0]! : fail(404, 'property_not_found', { params: { property: name } });
+}
+
+/** Option inputs as a config: names (and colors); status options get ids so their groups can name them. */
+function optionsConfig(type: string, list: OptionIn[], keep: { id: string; name: string; color: string }[] = [], groups?: { id: StatusGroupId; option_ids: string[] }[]) {
+  const opts = list.map((o) => (typeof o === 'string' ? { name: o } : o));
+  if (type !== 'status') return { options: [...keep, ...opts.map(({ name, color }) => (color ? { name, color } : { name }))] };
+  const made = opts.map((o) => ({ id: randomId(), name: o.name, ...(o.color ? { color: o.color } : {}), group: o.group ?? 'to_do' }));
+  return {
+    options: [...keep, ...made.map(({ group: _g, ...o }) => o)],
+    groups: STATUS_GROUPS.map((g) => ({ id: g, option_ids: [...(groups?.find((x) => x.id === g)?.option_ids ?? []), ...made.filter((o) => o.group === g).map((o) => o.id)] })),
+  };
+}
+
+/** A database being changed by name: its schema and, by database id, other databases' property names (read when a rollup needs them). */
+type SchemaState = { id: string; schema: Schema; names: Map<string, Record<string, string>> };
+
+/** The property names of database `dbId` the caller can see (one D1 call); not visible → page_not_found. */
+async function namesOf(ctx: ToolCtx, st: SchemaState, dbId: string): Promise<Record<string, string>> {
+  if (dbId === st.id) return Object.fromEntries(st.schema.properties.map((p) => [p.id, p.name]));
+  const known = st.names.get(dbId);
+  if (known) return known;
+  const r = await ctx.db.prepare(
+    `SELECT (SELECT json_group_object(t.value ->> '$.id', t.value ->> '$.name') FROM json_each(d.schema, '$.properties') t) AS names
+     FROM databases d JOIN pages p ON p.id = d.page_id WHERE d.page_id = ?1 AND p.trashed_at IS NULL AND ${rankOnPageSql('p', '?2')} > 0`,
+  ).bind(dbId, ctx.me.id).first<{ names: string }>();
+  if (!r) fail(404, 'page_not_found');
+  const names = JSON.parse(r.names) as Record<string, string>;
+  st.names.set(dbId, names);
+  return names;
+}
+
+/** A property input (create-database, add, change_type) as the schema API takes it: our type, its config by ids. */
+async function propertyInput(ctx: ToolCtx, st: SchemaState, p: Omit<PropertyIn, 'name'>): Promise<{ type: string; config: Record<string, unknown>; two_way?: boolean }> {
+  const type = ourType(p.type);
+  const config: Record<string, unknown> = {};
+  if (p.options) Object.assign(config, optionsConfig(type, p.options));
+  if (p.format !== undefined) config.format = p.format;
+  if (p.date_format !== undefined) config.date_format = p.date_format;
+  if (p.expression !== undefined) config.expression = p.expression;
+  if (p.prefix !== undefined) config.prefix = p.prefix;
+  if (p.relation) {
+    config.target = await pageId(ctx, p.relation.database);
+    if (p.relation.limit !== undefined) config.limit = p.relation.limit;
+  }
+  if (p.rollup) {
+    const rel = propByName(st.schema, p.rollup.relation);
+    if (rel.type !== 'relation') fail(400, 'invalid_schema');
+    const names = await namesOf(ctx, st, rel.config.target);
+    const want = p.rollup.property;
+    const ids = Object.keys(names);
+    const target = ids.find((id) => names[id] === want) ?? (ids.filter((id) => foldCase(names[id]!) === foldCase(want)).length === 1 ? ids.find((id) => foldCase(names[id]!) === foldCase(want)) : undefined);
+    if (!target) fail(404, 'property_not_found', { params: { property: want } });
+    Object.assign(config, { relation: rel.id, target, function: p.rollup.function });
+  }
+  return { type, config, ...(p.relation?.two_way !== undefined ? { two_way: p.relation.two_way } : {}) };
+}
+
+/** Property names a change needs to exist (they may be added or renamed earlier in the same call). */
+function namesUsed(c: Change): string[] {
+  if ('rename' in c) return [c.rename.property];
+  if ('change_type' in c) return [c.change_type.property, ...(c.change_type.rollup ? [c.change_type.rollup.relation] : [])];
+  if ('delete' in c) return [c.delete];
+  if ('add_options' in c) return [c.add_options.property];
+  if ('add' in c) return c.add.rollup ? [c.add.rollup.relation] : [];
+  return [];
+}
+
+/** One change by name → a schema operation (schema-ops.ts) by id. */
+async function opOf(ctx: ToolCtx, st: SchemaState, c: Change): Promise<Record<string, unknown>> {
+  if ('add' in c) {
+    const { type, config, two_way } = await propertyInput(ctx, st, c.add);
+    return { op: 'add', property: { name: c.add.name, type, config, ...(two_way !== undefined ? { two_way } : {}) } };
+  }
+  if ('rename' in c) return { op: 'update', id: propByName(st.schema, c.rename.property).id, name: c.rename.name };
+  if ('change_type' in c) {
+    const { property, ...rest } = c.change_type;
+    const { type, config } = await propertyInput(ctx, st, rest);
+    return { op: 'change_type', id: propByName(st.schema, property).id, type, config };
+  }
+  if ('delete' in c) return { op: 'delete', id: propByName(st.schema, c.delete).id };
+  if ('add_options' in c) {
+    const prop = propByName(st.schema, c.add_options.property);
+    if (prop.type !== 'select' && prop.type !== 'multi_select' && prop.type !== 'status') fail(400, 'invalid_schema');
+    const keep = prop.config.options.map((o) => ({ id: o.id, name: o.name, color: o.color }));
+    return { op: 'update', id: prop.id, config: optionsConfig(prop.type, c.add_options.options, keep, prop.type === 'status' ? prop.config.groups : undefined) };
+  }
+  return { op: 'sub_items', on: c.sub_items };
+}
+
+/**
+ * Applies changes by name through the Workspace DO's schema operations, in order: up to 20 per
+ * call, all or none per call. A change naming a property an earlier change of the same call adds
+ * or renames waits for those to be written (one more call). Answers how many changes were written
+ * before a refusal (in `applied`).
+ */
+async function applyChanges(ctx: ToolCtx, st: SchemaState, changes: Change[], applied: { n: number }): Promise<void> {
+  let ops: Record<string, unknown>[] = [];
+  const pending = new Set<string>();
+  const flush = async () => {
+    if (ops.length === 0) return;
+    const r = unwrap((await workspace(ctx.env).updateSchema(callerOf(ctx.me), st.id, ops)) as DbResult<{ schema: Schema }>);
+    st.schema = r.schema;
+    applied.n += ops.length;
+    ops = [];
+    pending.clear();
+  };
+  for (const c of changes) {
+    if (ops.length >= MAX_SCHEMA_OPS || namesUsed(c).some((n) => pending.has(foldCase(n)))) await flush();
+    ops.push(await opOf(ctx, st, c));
+    if ('add' in c) pending.add(foldCase(c.add.name));
+    if ('rename' in c) pending.add(foldCase(c.rename.name));
+  }
+  await flush();
+}
+
+/** A database as create-database and update-database answer it (one D1 call). */
+async function described(ctx: ToolCtx, id: string, page: Record<string, unknown>) {
+  const d = describedOf(id, await ctx.db.prepare(describeSql('rollups')).bind(id, ctx.me.id).all());
+  return { page, properties: d ? agentProperties(d) : [], views: d?.views ?? [] };
+}
+
+const createDatabaseTool: ToolDef<z.ZodObject<{
+  parent: typeof PARENT; title: z.ZodOptional<z.ZodString>; icon: z.ZodOptional<z.ZodNullable<z.ZodString>>; properties: z.ZodOptional<z.ZodArray<typeof PROPERTY_IN>>;
+}>> = {
+  name: 'create-database',
+  title: 'Create a database',
+  description:
+    'Create a database (a table of pages with properties) at the top of a teamspace, in your private section or under a page you can edit, with up to 50 properties: title (names the title column, "Ad" by default), rich_text, number, select, multi_select, status, date, people, files, checkbox, url, email, phone_number, relation, rollup, formula, unique_id, created_time, created_by, last_edited_time, last_edited_by, place. Answers the database as fetch does. Then add rows with create-pages (parent type "database"). / Türkçe: Bir teamspace’e, özel bölümünüze ya da bir sayfanın altına en çok 50 alanlı bir veritabanı ekler.',
+  inputSchema: z.object({
+    parent: PARENT,
+    title: z.string().max(2000).optional().describe('The database’s title. / Başlık.'),
+    icon: z.string().max(100).nullable().optional().describe('An emoji icon. / Emoji simge.'),
+    properties: z.array(PROPERTY_IN).max(50).optional().describe('Its properties, in order. / Alanları, sırasıyla.'),
+  }),
+  annotations: { readOnlyHint: false, destructiveHint: false },
+  async run(ctx, { parent, title, icon, properties = [] }) {
+    const ref = await parentRef(ctx, parent);
+    const titleProp = properties.find((p) => p.type === 'title');
+    const plain = properties.filter((p) => p.type !== 'title' && !LINKED_TYPES.has(ourType(p.type) as PropertyDef['type']));
+    const linked = properties.filter((p) => LINKED_TYPES.has(ourType(p.type) as PropertyDef['type']));
+    const st: SchemaState = { id: '', schema: { properties: [], sub_items: null }, names: new Map() };
+    const input = await Promise.all(plain.map(async (p) => ({ name: p.name, ...(await propertyInput(ctx, st, p)) })));
+    const made = await createDatabase(ctx.db, ctx.me, {
+      parent: ref, title: title ?? '', ...(icon !== undefined ? { icon } : {}), ...(titleProp ? { title_name: titleProp.name } : {}), properties: input,
+    });
+    if (!made.page) fail(500, 'unexpected');
+    const out = JSON.parse(made.text) as { page: PageJson; database: { schema: Schema } };
+    const page = pageOut(ctx.origin, out.page);
+    if (ref.kind === 'page') ctx.waitUntil(appendSubpages(ctx.env, ref.id, [{ id: made.page.id, title: made.page.title }], ctx.me.id));
+    // Relations, rollups and formulas go through the schema operations (relations first, so rollups can name them).
+    if (linked.length > 0) {
+      st.id = out.page.id;
+      st.schema = out.database.schema;
+      try {
+        await applyChanges(ctx, st, linked.map((p) => ({ add: p })), { n: 0 });
+      } catch (e) {
+        if (e instanceof HTTPException) throw new PartialError(e, { page, properties: 'not all added' });
+        throw e;
+      }
+    }
+    return described(ctx, out.page.id, page);
+  },
+};
+
+const updateDatabaseTool: ToolDef<z.ZodObject<{ id: typeof PAGE_ID; title: z.ZodOptional<z.ZodString>; changes: z.ZodArray<typeof CHANGE> }>> = {
+  name: 'update-database',
+  title: 'Change a database’s properties',
+  description:
+    'Change a database’s properties by name, up to 20 changes in order: {add: {name, type, …}}, {rename: {property, name}}, {change_type: {property, type, …}} (values are converted), {delete: "name"} (its values go), {add_options: {property, options}}, {sub_items: true|false}; `title` renames the database. Needs edit access. Deleting a property or changing its type changes every row: confirm with the user first. Answers the database as fetch does. / Türkçe: Veritabanının alanlarını adlarıyla ekler, yeniden adlandırır, türünü değiştirir, siler ya da seçenek ekler (en çok 20 değişiklik); silmeden ya da tür değiştirmeden önce kullanıcıya sorun.',
+  inputSchema: z.object({
+    id: PAGE_ID,
+    title: z.string().max(2000).optional().describe('New title. / Yeni başlık.'),
+    changes: z.array(CHANGE).max(MAX_SCHEMA_OPS).describe('The changes, in order. / Değişiklikler, sırasıyla.'),
+  }),
+  annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false },
+  async run(ctx, { id: raw, title, changes }) {
+    const id = await pageId(ctx, raw);
+    const { access, extra } = await pageAccess(ctx.db, ctx.me, id, [ctx.db.prepare(describeSql('all')).bind(id, ctx.me.id)]);
+    const { page: p, level } = requireLive(access, 'edit');
+    const d = describedOf(id, extra[0]);
+    if (p.kind !== 'database' || !d) fail(400, 'not_a_database');
+    let page: Record<string, unknown> = pageOut(ctx.origin, { id, title: p.title, icon: p.icon, kind: p.kind, level, locked: p.locked === 1 });
+    if (title !== undefined) page = pageOut(ctx.origin, (JSON.parse(await patchPage(ctx.db, ctx.me, id, { title }, notifyRoom(ctx, id), rowTouched(ctx))) as { page: PageJson }).page);
+    const applied = { n: 0 };
+    try {
+      await applyChanges(ctx, { id, schema: d.schema, names: d.names }, changes, applied);
+    } catch (e) {
+      if (e instanceof HTTPException && (applied.n > 0 || title !== undefined)) throw new PartialError(e, { page, changes_applied: applied.n });
+      throw e;
+    }
+    return described(ctx, id, page);
+  },
+};
 
 const moveTool: ToolDef<z.ZodObject<{ ids: z.ZodArray<typeof PAGE_ID>; parent: typeof PARENT; after: typeof AFTER }>> = {
   name: 'move-pages',
@@ -436,11 +922,11 @@ const moveTool: ToolDef<z.ZodObject<{ ids: z.ZodArray<typeof PAGE_ID>; parent: t
   }),
   annotations: { readOnlyHint: false, destructiveHint: false },
   async run(ctx, { ids, parent, after }) {
-    const to = parentRef(ctx, parent);
-    let prev = afterRef(after);
+    const to = await parentRef(ctx, parent);
+    let prev = await afterRef(ctx, after);
     const moved: ReturnType<typeof pageOut>[] = [];
     for (const raw of ids) {
-      const id = pageId(raw);
+      const id = await pageId(ctx, raw);
       try {
         const { page } = JSON.parse(
           await movePage(ctx.db, ctx.me, id, { parent: to, ...(prev !== undefined ? { after: prev } : {}) }, (m) => ctx.waitUntil(relinkSubpage(ctx.env, m, ctx.me.id))),
@@ -461,20 +947,20 @@ const trashTool: ToolDef<z.ZodObject<{ id: typeof PAGE_ID }>> = {
   name: 'trash-page',
   title: 'Move a page to the trash',
   description:
-    'Move a page and everything under it to the trash (restorable for 30 days). Needs full access. Always confirm with the user before calling, naming the page. / Türkçe: Sayfayı alt sayfalarıyla çöp kutusuna taşır (30 gün geri alınabilir); önce kullanıcıya sorun.',
+    'Move a page and everything under it to the trash (restorable for 30 days). Needs full access; a database row needs edit_content (a locked row: full). Always confirm with the user before calling, naming the page. / Türkçe: Sayfayı alt sayfalarıyla çöp kutusuna taşır (30 gün geri alınabilir); tam erişim gerekir, veritabanı satırı için içerik düzenleme yeter (kilitliyse tam erişim); önce kullanıcıya sorun.',
   inputSchema: z.object({ id: PAGE_ID }),
   annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false },
-  run: (ctx, { id }) => trashPage(ctx.db, ctx.me, pageId(id), rowTouched(ctx)),
+  run: async (ctx, { id }) => trashPage(ctx.db, ctx.me, await pageId(ctx, id), rowTouched(ctx)),
 };
 
 const restoreTool: ToolDef<z.ZodObject<{ id: typeof PAGE_ID }>> = {
   name: 'restore-page',
   title: 'Restore a page from the trash',
   description:
-    'Bring a trashed page back where it was, with everything trashed with it and its permissions. Needs full access; its parent must not be in the trash. / Türkçe: Çöpteki sayfayı alt sayfaları ve izinleriyle eski yerine geri getirir.',
+    'Bring a trashed page back where it was, with everything trashed with it and its permissions. Needs full access; a database row needs edit_content (a locked row: full). Its parent must not be in the trash. / Türkçe: Çöpteki sayfayı alt sayfaları ve izinleriyle eski yerine geri getirir; tam erişim gerekir, veritabanı satırı için içerik düzenleme yeter.',
   inputSchema: z.object({ id: PAGE_ID }),
   annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true },
-  run: (ctx, { id }) => restorePage(ctx.db, ctx.me, pageId(id), (p) => ctx.waitUntil(relinkRestored(ctx.env, p, ctx.me.id)), rowTouched(ctx)),
+  run: async (ctx, { id }) => restorePage(ctx.db, ctx.me, await pageId(ctx, id), (p) => ctx.waitUntil(relinkRestored(ctx.env, p, ctx.me.id)), rowTouched(ctx)),
 };
 
 const listTeamspacesTool: ToolDef<z.ZodObject<Record<string, never>>> = {
@@ -527,7 +1013,7 @@ const getShareTool: ToolDef<z.ZodObject<{ id: typeof PAGE_ID }>> = {
     'Who can open a page and at which level: inherited or its own permissions, the grants (people, teamspace members/owners, everyone) and pending guest invites. Below full access you see only the grants that let you in. / Türkçe: Sayfaya kimlerin hangi seviyede eriştiğini gösterir.',
   inputSchema: z.object({ id: PAGE_ID }),
   annotations: { readOnlyHint: true },
-  run: (ctx, { id }) => shareState(ctx.db, ctx.me, pageId(id)),
+  run: async (ctx, { id }) => shareState(ctx.db, ctx.me, await pageId(ctx, id)),
 };
 
 const shareTool: ToolDef<z.ZodObject<{ id: typeof PAGE_ID; principal: typeof PRINCIPAL; level: typeof LEVEL }>> = {
@@ -538,7 +1024,7 @@ const shareTool: ToolDef<z.ZodObject<{ id: typeof PAGE_ID; principal: typeof PRI
   inputSchema: z.object({ id: PAGE_ID, principal: PRINCIPAL, level: LEVEL.describe('The level to give. / Verilecek seviye.') }),
   annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
   async run(ctx, { id, principal, level }) {
-    const r = await putShare(ctx.db, ctx.me, pageId(id), { principal: principalOf(principal), level }, ctx.origin);
+    const r = await putShare(ctx.db, ctx.me, await pageId(ctx, id), { principal: principalOf(principal), level }, ctx.origin);
     return 'url' in r ? { ok: true } : r;
   },
 };
@@ -551,7 +1037,7 @@ const unshareTool: ToolDef<z.ZodObject<{ id: typeof PAGE_ID; principal: typeof P
   inputSchema: z.object({ id: PAGE_ID, principal: PRINCIPAL }),
   annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true },
   async run(ctx, { id, principal }) {
-    return deleteShare(ctx.db, ctx.me, pageId(id), removalOf(principal));
+    return deleteShare(ctx.db, ctx.me, await pageId(ctx, id), removalOf(principal));
   },
 };
 
@@ -589,10 +1075,16 @@ class PartialError extends Error {
 export const TOOLS: ToolDef<any>[] = [
   search, fetchTool, createTool, updateTool, moveTool, trashTool, restoreTool,
   listTeamspacesTool, getTeamspaceTool, getShareTool, shareTool, unshareTool, listUsersTool, getSelfTool,
+  queryTool, createDatabaseTool, updateDatabaseTool,
 ];
 export const TOOL_NAMES = TOOLS.map((t) => t.name);
 
-const text = (v: unknown): ToolResult => ({ content: [{ type: 'text', text: JSON.stringify(v) }], isError: false });
+/** A result that is JSON text already (the Workspace DO's answer, passed through unparsed). */
+class RawJson {
+  constructor(readonly text: string) {}
+}
+
+const text = (v: unknown): ToolResult => ({ content: [{ type: 'text', text: v instanceof RawJson ? v.text : JSON.stringify(v) }], isError: false });
 
 async function errorResult(e: HTTPException, extra: Record<string, unknown> = {}): Promise<ToolResult> {
   const res = e.getResponse();
@@ -614,6 +1106,7 @@ export async function runValidated(tool: ToolDef<z.ZodObject>, ctx: ToolCtx, arg
   try {
     return text(await tool.run(ctx, args as never));
   } catch (e) {
+    if (e instanceof PropertiesConflict) return errorResult(e, { current_properties: e.properties, properties_edited_at: iso(e.editedAt) });
     if (e instanceof HTTPException) return errorResult(e);
     if (e instanceof PartialError) return errorResult(e.refusal, e.done);
     console.error(e);

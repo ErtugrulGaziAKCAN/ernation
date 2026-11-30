@@ -16,6 +16,7 @@ import { connectRoom, until } from './room-client';
 const EXPECTED_TOOLS = [
   'search', 'fetch', 'create-pages', 'update-page', 'move-pages', 'trash-page', 'restore-page',
   'list-teamspaces', 'get-teamspace', 'get-share', 'share-page', 'unshare-page', 'list-users', 'get-self',
+  'query', 'create-database', 'update-database',
 ];
 
 let owner: Who;
@@ -523,6 +524,313 @@ describe('page content', () => {
   });
 });
 
+describe('databases (Plan 4 Task 8)', () => {
+  type DbOut = { page: { id: string; url: string; kind: string }; properties: { id: string; name: string; type: string; [k: string]: unknown }[] };
+  let projects: DbOut;
+  let tasks: DbOut;
+  let projectRows: string[] = [];
+
+  const gorevler = () => tasks.page.id;
+  const newRows = async (token: string, pages: Record<string, unknown>[]) =>
+    (await ok(token, 'create-pages', { parent: { type: 'database', id: gorevler() }, pages })).pages as { id: string; kind: string; title: string }[];
+
+  beforeAll(async () => {
+    projects = await ok(memberToken, 'create-database', {
+      parent: { type: 'teamspace', id: genel }, title: 'Projeler', properties: [{ name: 'Bütçe', type: 'number', format: 'lira' }],
+    });
+    projectRows = (await ok(memberToken, 'create-pages', {
+      parent: { type: 'database', id: projects.page.id }, pages: [{ title: 'Ana proje', properties: { Bütçe: 100 } }, { title: 'Yan proje', properties: { Bütçe: 40 } }],
+    })).pages.map((p: { id: string }) => p.id);
+    tasks = await ok(memberToken, 'create-database', {
+      parent: { type: 'teamspace', id: genel },
+      title: 'Görevler',
+      icon: '✅',
+      properties: [
+        { name: 'Durum', type: 'status', options: [{ name: 'Yapılacak', group: 'to_do' }, { name: 'Sürüyor', color: 'blue', group: 'in_progress' }, { name: 'Bitti', color: 'green', group: 'complete' }] },
+        { name: 'Etiketler', type: 'multi_select', options: ['acil', { name: 'sonra', color: 'gray' }] },
+        { name: 'Tarih', type: 'date', date_format: 'dmy' },
+        { name: 'Sorumlu', type: 'people' },
+        { name: 'Puan', type: 'number' },
+        { name: 'Telefon', type: 'phone_number' },
+        { name: 'No', type: 'unique_id', prefix: 'GOREV' },
+        { name: 'Proje', type: 'relation', relation: { database: projects.page.id, two_way: true } },
+        { name: 'Toplam bütçe', type: 'rollup', rollup: { relation: 'Proje', property: 'Bütçe', function: 'sum' } },
+        { name: 'İki kat', type: 'formula', expression: 'prop("Puan") * 2' },
+      ],
+    });
+  });
+
+  it('create-database with Durum, Etiketler, Tarih, Sorumlu and a two-way relation', async () => {
+    expect(tasks.page).toMatchObject({ kind: 'database', url: `${ORIGIN}/p/${tasks.page.id}` });
+    const byName = Object.fromEntries(tasks.properties.map((p) => [p.name, p]));
+    expect(Object.keys(byName)).toEqual(['Ad', 'Durum', 'Etiketler', 'Tarih', 'Sorumlu', 'Puan', 'Telefon', 'No', 'Proje', 'Toplam bütçe', 'İki kat']);
+    expect(byName.Durum).toMatchObject({ type: 'status', options: ['Yapılacak', 'Sürüyor', 'Bitti'], groups: { to_do: ['Yapılacak'], in_progress: ['Sürüyor'], complete: ['Bitti'] } });
+    expect(byName.Etiketler).toMatchObject({ type: 'multi_select', options: ['acil', 'sonra'] });
+    expect(byName.Proje).toMatchObject({ type: 'relation', relation: { database: projects.page.id, two_way: true, limit: null } });
+    expect(byName['Toplam bütçe']).toMatchObject({ type: 'rollup', rollup: { relation: 'Proje', property: 'Bütçe', function: 'sum' } });
+    expect(byName['İki kat']).toMatchObject({ type: 'formula', expression: 'prop("Puan") * 2' });
+    expect(byName.No).toMatchObject({ type: 'unique_id', prefix: 'GOREV' });
+    // The other side of the two-way relation is a property of Projeler.
+    const other = await ok(memberToken, 'fetch', { id: projects.page.id });
+    expect(other.properties.find((p: { type: string }) => p.type === 'relation')).toMatchObject({ name: 'Görevler', relation: { database: gorevler(), two_way: true } });
+    // A parent the caller cannot see is not found.
+    expect(await refused(memberToken, 'create-database', { parent: { type: 'page', id: sharedChild }, title: 'Yok' })).toBe('page_not_found');
+  });
+
+  it('fetch a database returns properties with types, options and views (phone reads phone_number, stored as phone)', async () => {
+    const db = await ok(memberToken, 'fetch', { id: gorevler() });
+    expect(db).toMatchObject({ id: gorevler(), kind: 'database', title: 'Görevler', icon: '✅', level: expect.any(String), note: 'rows: use query' });
+    const tel = db.properties.find((p: { name: string }) => p.name === 'Telefon');
+    expect(tel.type).toBe('phone_number');
+    expect(db.properties.find((p: { name: string }) => p.name === 'Tarih')).toMatchObject({ type: 'date', date_format: 'dmy' });
+    expect(db.views).toEqual([{ id: expect.any(String), name: '', type: 'table' }]);
+    const stored = await env.DB.prepare('SELECT schema FROM databases WHERE page_id = ?').bind(gorevler()).first<{ schema: string }>();
+    expect((JSON.parse(stored!.schema) as { properties: { name: string; type: string }[] }).properties.find((p) => p.name === 'Telefon')!.type).toBe('phone');
+  });
+
+  it('create-pages under a database with properties: a new select name creates the option, an unknown status is refused', async () => {
+    const [r1, r2] = await newRows(memberToken, [
+      { title: 'Rapor yaz', properties: { Durum: 'Sürüyor', Etiketler: ['acil', 'yeni etiket'], Puan: 3, Tarih: '2026-12-05', Sorumlu: ['member@mcp.test'], Telefon: '+90 555 000 00 00', Proje: [`${ORIGIN}/p/${projectRows[0]}`] } },
+      { title: 'Toplantı', properties: { Puan: 7, Tarih: { start: '2026-12-01T09:30:15+03:00' } } },
+    ]);
+    expect(r1).toMatchObject({ kind: 'row', title: 'Rapor yaz' });
+    const db = await ok(memberToken, 'fetch', { id: gorevler() });
+    expect(db.properties.find((p: { name: string }) => p.name === 'Etiketler').options).toEqual(['acil', 'sonra', 'yeni etiket']);
+    const row = await ok(memberToken, 'fetch', { id: r1!.id });
+    expect(row.properties).toMatchObject({
+      Ad: 'Rapor yaz', Durum: 'Sürüyor', Etiketler: ['acil', 'yeni etiket'], Puan: 3, 'İki kat': 6, Sorumlu: ['member@mcp.test'], Telefon: '+90 555 000 00 00',
+      Proje: [`${ORIGIN}/p/${projectRows[0]}`], 'Toplam bütçe': 100, Tarih: { start: '2026-12-05', end: null, tz: null },
+    });
+    // A time with seconds and an offset is stored in UTC.
+    expect((await ok(memberToken, 'fetch', { id: r2!.id })).properties.Tarih).toEqual({ start: '2026-12-01T06:30', end: null, tz: null });
+    // A new status name is refused: status options must exist.
+    const bad = await call(memberToken, 'create-pages', { parent: { type: 'database', id: gorevler() }, pages: [{ title: 'X', properties: { Durum: 'Belki' } }] });
+    expect(bad.isError).toBe(true);
+    expect(bad.data.error).toMatchObject({ code: 'invalid_status_option', params: { option: 'Belki' } });
+    // An unknown property name, a read-only one, and a database parent that is a plain page.
+    expect(await refused(memberToken, 'create-pages', { parent: { type: 'database', id: gorevler() }, pages: [{ title: 'X', properties: { Yok: 1 } }] })).toBe('property_not_found');
+    expect(await refused(memberToken, 'create-pages', { parent: { type: 'database', id: gorevler() }, pages: [{ title: 'X', properties: { 'İki kat': 1 } }] })).toBe('property_read_only');
+    const plain = (await ok(memberToken, 'create-pages', { parent: { type: 'teamspace', id: genel }, pages: [{ title: 'Düz' }] })).pages[0].id;
+    expect(await refused(memberToken, 'create-pages', { parent: { type: 'database', id: plain }, pages: [{ title: 'X' }] })).toBe('not_a_database');
+    expect(await refused(memberToken, 'create-pages', { parent: { type: 'page', id: plain }, pages: [{ title: 'X', properties: { Puan: 1 } }] })).toBe('not_a_database');
+  });
+
+  it('create-pages with parent.type database assigns unique ids; fetch GOREV-2 opens that row', async () => {
+    const before = (await env.DB.prepare('SELECT next_unique_id AS n FROM databases WHERE page_id = ?').bind(gorevler()).first<{ n: number }>())!.n;
+    const [a, b] = await newRows(memberToken, [{ title: 'Birinci' }, { title: 'İkinci' }]);
+    const fa = await ok(memberToken, 'fetch', { id: a!.id });
+    const fb = await ok(memberToken, 'fetch', { id: b!.id });
+    expect(fa.properties.No).toEqual({ prefix: 'GOREV', number: before });
+    expect(fb.properties.No).toEqual({ prefix: 'GOREV', number: before + 1 });
+    // The status default comes with the row.
+    expect(fa.properties.Durum).toBe('Yapılacak');
+    const byRef = await ok(memberToken, 'fetch', { id: `GOREV-${before + 1}` });
+    expect(byRef.id).toBe(b!.id);
+    expect((await ok(memberToken, 'fetch', { id: `gorev-${before + 1}` })).id).toBe(b!.id);
+    expect(await refused(memberToken, 'fetch', { id: 'GOREV-99999' })).toBe('page_not_found');
+    // A 32-hex id (Notion's link form) opens the page too.
+    expect((await ok(memberToken, 'fetch', { id: `${ORIGIN}/Birinci-${a!.id.replace(/-/g, '')}` })).id).toBe(a!.id);
+  });
+
+  it('fetch a row returns properties by name, the body, edited_at and properties_edited_at', async () => {
+    const [r] = await newRows(memberToken, [{ title: 'Gövdeli satır', content: '# Not\nSatır gövdesi', properties: { Puan: 5 } }]);
+    const row = await ok(memberToken, 'fetch', { id: r!.id });
+    expect(row).toMatchObject({ id: r!.id, kind: 'row', title: 'Gövdeli satır', content: '# Not\nSatır gövdesi', database: { id: gorevler(), title: 'Görevler' } });
+    expect(row.properties).toMatchObject({ Ad: 'Gövdeli satır', Puan: 5, 'İki kat': 10 });
+    expect(new Date(row.edited_at).toISOString()).toBe(row.edited_at);
+    expect(new Date(row.properties_edited_at).toISOString()).toBe(row.properties_edited_at);
+    expect(row.breadcrumb.map((c: { id: string }) => c.id)).toEqual([gorevler()]);
+  });
+
+  it('query with a filter by property name and a sort returns properties by name, page_size 2 and next_cursor', async () => {
+    const q = await ok(memberToken, 'query', {
+      database: gorevler(), filter: { property: 'Puan', condition: 'greater_than', value: 0 }, sorts: [{ property: 'Puan', direction: 'descending' }], page_size: 2,
+    });
+    expect(q.total).toBeGreaterThanOrEqual(3);
+    expect(q.rows).toHaveLength(2);
+    expect(q.rows[0]).toMatchObject({ title: 'Toplantı', url: `${ORIGIN}/p/${q.rows[0].id}`, properties: { Puan: 7 } });
+    expect(q.rows[1].properties.Puan).toBe(5);
+    expect(typeof q.next_cursor).toBe('string');
+    const next = await ok(memberToken, 'query', {
+      database: gorevler(), filter: { property: 'Puan', condition: 'greater_than', value: 0 }, sorts: [{ property: 'Puan', direction: 'descending' }], page_size: 2, cursor: q.next_cursor,
+    });
+    expect(next.rows[0].properties.Puan).toBe(3);
+    // Option names, people emails and the projection by name.
+    const s = await ok(memberToken, 'query', { database: gorevler(), filter: { property: 'Durum', condition: 'equals', value: 'Sürüyor' }, properties: ['Puan'] });
+    expect(s.rows.map((r: { title: string }) => r.title)).toEqual(['Rapor yaz']);
+    expect(Object.keys(s.rows[0].properties)).toEqual(['Puan']);
+    const e = await ok(memberToken, 'query', { database: gorevler(), filter: { property: 'Sorumlu', condition: 'contains', value: 'member@mcp.test' } });
+    expect(e.rows.map((r: { title: string }) => r.title)).toEqual(['Rapor yaz']);
+    // A view by name (the default view has no name: by id).
+    const view = (await ok(memberToken, 'fetch', { id: gorevler() })).views[0].id;
+    expect((await ok(memberToken, 'query', { database: gorevler(), view, page_size: 1 })).rows).toHaveLength(1);
+    expect(await refused(memberToken, 'query', { database: gorevler(), view: 'Böyle bir görünüm yok' })).toBe('invalid_request');
+  });
+
+  it('query by an unknown property name → invalid_filter naming it; an unknown option name too', async () => {
+    const r = await call(memberToken, 'query', { database: gorevler(), filter: { property: 'Öncelik', condition: 'equals', value: 'x' } });
+    expect(r.isError).toBe(true);
+    expect(r.data.error).toMatchObject({ code: 'invalid_filter', params: { property: 'Öncelik' } });
+    const o = await call(memberToken, 'query', { database: gorevler(), filter: { property: 'Durum', condition: 'equals', value: 'Belki' } });
+    expect(o.data.error).toMatchObject({ code: 'invalid_filter', params: { property: 'Durum' } });
+    expect(await refused(memberToken, 'query', { database: gorevler(), sorts: [{ property: 'Yok', direction: 'ascending' }] })).toBe('invalid_sort');
+    expect(await refused(memberToken, 'query', { database: projectRows[0] })).toBe('not_a_database');
+  });
+
+  it('query by name sends by_name to the DO; the Worker does not parse the schema', async () => {
+    const seen: unknown[] = [];
+    const answer = JSON.stringify({ version: 3, total: 1, rows: [{ id: 'r', url: 'u', title: 'T', level: 'edit', properties: { Durum: 'Sürüyor' }, properties_edited_at: null }], next_cursor: null });
+    const stub = { query: async (_by: unknown, _db: string, input: unknown) => (seen.push(input), { ok: true, value: answer }) };
+    const sqls: string[] = [];
+    const db = new Proxy(env.DB, {
+      get(target, k) {
+        if (k === 'prepare') return (q: string) => (sqls.push(q), target.prepare(q));
+        const v = Reflect.get(target, k);
+        return typeof v === 'function' ? v.bind(target) : v;
+      },
+    });
+    const me: AuthUser = { id: member.id, email: 'member@mcp.test', name: 'Üye', role: 'member', status: 'active', via: 'token', connection: { id: `t:${crypto.randomUUID()}`, label: 'Stub' } };
+    const filter = { and: [{ property: 'Durum', condition: 'equals', value: 'Sürüyor' }, { property: 'Etiketler', condition: 'contains', value: 'acil' }] };
+    const out = await runTool(
+      { db, me, origin: ORIGIN, env: { ...(env as unknown as Env), DB: db, WORKSPACE: { idFromName: () => 'w', get: () => stub } as never }, waitUntil: () => {} },
+      'query',
+      { database: gorevler(), filter, sorts: [{ property: 'Puan', direction: 'ascending' }], group_by: { property: 'Durum' }, properties: ['Durum'] },
+    );
+    expect(out.isError, JSON.stringify(out)).toBe(false);
+    expect(seen).toEqual([
+      expect.objectContaining({ filter, sorts: [{ property: 'Puan', direction: 'ascending' }], group_by: { property: 'Durum' }, properties: ['Durum'], by_name: true, format: 'agent', origin: ORIGIN }),
+    ]);
+    expect(JSON.parse(out.content[0]!.text)).toMatchObject({ total: 1, rows: [{ title: 'T', properties: { Durum: 'Sürüyor' } }], next_cursor: null });
+    // The Worker read the access only: no schema left D1 for it.
+    expect(sqls.some((q) => /schema/.test(q))).toBe(false);
+  });
+
+  it('update-database renames, adds an option and changes a type', async () => {
+    const out = await ok(memberToken, 'update-database', {
+      id: gorevler(),
+      changes: [
+        { rename: { property: 'Telefon', name: 'Telefon no' } },
+        { add_options: { property: 'Etiketler', options: [{ name: 'beklemede', color: 'yellow' }] } },
+        { change_type: { property: 'Puan', type: 'select' } },
+        { add: { name: 'Notlar', type: 'rich_text' } },
+        { add: { name: 'Proje bütçesi', type: 'rollup', rollup: { relation: 'Proje', property: 'Bütçe', function: 'max' } } },
+      ],
+    });
+    const byName = Object.fromEntries((out.properties as { name: string }[]).map((p) => [p.name, p]));
+    expect(byName['Telefon no']).toMatchObject({ type: 'phone_number' });
+    expect(byName.Telefon).toBeUndefined();
+    expect(byName.Etiketler).toMatchObject({ options: ['acil', 'sonra', 'yeni etiket', 'beklemede'] });
+    expect(byName.Puan).toMatchObject({ type: 'select', options: expect.arrayContaining(['3', '5', '7']) });
+    expect(byName.Notlar).toMatchObject({ type: 'rich_text' });
+    expect(byName['Proje bütçesi']).toMatchObject({ type: 'rollup', rollup: { relation: 'Proje', property: 'Bütçe', function: 'max' } });
+    // The values follow: a converted number reads as its option name.
+    const q = await ok(memberToken, 'query', { database: gorevler(), filter: { property: 'Puan', condition: 'equals', value: '7' } });
+    expect(q.rows.map((r: { title: string }) => r.title)).toEqual(['Toplantı']);
+    // Both phone names are accepted; the title is changed with the schema.
+    const t = await ok(memberToken, 'update-database', { id: gorevler(), title: 'İşler', changes: [{ change_type: { property: 'Telefon no', type: 'phone' } }, { delete: 'Notlar' }] });
+    expect(t.page.title).toBe('İşler');
+    expect(t.properties.map((p: { name: string }) => p.name)).not.toContain('Notlar');
+    expect(await refused(memberToken, 'update-database', { id: gorevler(), changes: [{ rename: { property: 'Yok', name: 'x' } }] })).toBe('property_not_found');
+  });
+
+  it('update-page properties with a stale properties_if_unchanged_since → page_conflict with current_properties and properties_edited_at', async () => {
+    const [r] = await newRows(memberToken, [{ title: 'Çakışma', properties: { Etiketler: ['acil'] } }]);
+    const first = await ok(memberToken, 'fetch', { id: r!.id });
+    await new Promise((res) => setTimeout(res, 5));
+    const w = await ok(memberToken, 'update-page', { id: r!.id, properties: { Etiketler: ['sonra'] }, properties_if_unchanged_since: first.properties_edited_at });
+    expect(w.properties.Etiketler).toEqual(['sonra']);
+    expect(Date.parse(w.properties_edited_at)).toBeGreaterThan(Date.parse(first.properties_edited_at));
+    const stale = await call(memberToken, 'update-page', { id: r!.id, properties: { Etiketler: ['acil'] }, properties_if_unchanged_since: first.properties_edited_at });
+    expect(stale.isError).toBe(true);
+    expect(stale.data.error.code).toBe('page_conflict');
+    expect(stale.data.current_properties).toMatchObject({ Ad: 'Çakışma', Etiketler: ['sonra'] });
+    expect(stale.data.properties_edited_at).toBe(w.properties_edited_at);
+    expect(stale.data).not.toHaveProperty('current_markdown');
+    expect(await refused(memberToken, 'update-page', { id: r!.id, properties: { Etiketler: ['acil'] }, properties_if_unchanged_since: 'dün' })).toBe('invalid_request');
+  });
+
+  it('update-page with a body-time if_unchanged_since and fresh properties_if_unchanged_since writes both (no false conflict)', async () => {
+    const [r] = await newRows(memberToken, [{ title: 'İki saat', content: 'ilk gövde' }]);
+    const body = await ok(memberToken, 'fetch', { id: r!.id });
+    await new Promise((res) => setTimeout(res, 5));
+    // The values move after the body: their clock is newer than the body's.
+    const v = await ok(memberToken, 'update-page', { id: r!.id, properties: { Puan: '3' } });
+    expect(Date.parse(v.properties_edited_at)).toBeGreaterThan(Date.parse(body.edited_at));
+    const both = await ok(memberToken, 'update-page', {
+      id: r!.id, properties: { Puan: '5' }, properties_if_unchanged_since: v.properties_edited_at, content: { mode: 'replace', markdown: 'yeni gövde' }, if_unchanged_since: body.edited_at,
+    });
+    expect(both.properties.Puan).toBe('5');
+    expect(typeof both.edited_at).toBe('string');
+    expect((await ok(memberToken, 'fetch', { id: r!.id })).content).toBe('yeni gövde');
+  });
+
+  it('update-page with properties and a stale content check writes the properties and returns PartialError naming them', async () => {
+    const [r] = await newRows(memberToken, [{ title: 'Yarım', content: 'eski' }]);
+    const old = await ok(memberToken, 'fetch', { id: r!.id });
+    await new Promise((res) => setTimeout(res, 5));
+    await ok(memberToken, 'update-page', { id: r!.id, content: { mode: 'replace', markdown: 'araya giren' }, if_unchanged_since: old.edited_at });
+    const res = await call(memberToken, 'update-page', {
+      id: r!.id, properties: { Etiketler: ['acil'] }, content: { mode: 'replace', markdown: 'benim' }, if_unchanged_since: old.edited_at,
+    });
+    expect(res.isError).toBe(true);
+    expect(res.data.error.code).toBe('page_conflict');
+    expect(res.data.properties).toBe('written');
+    expect(res.data.current_markdown).toBe('araya giren');
+    expect((await ok(memberToken, 'fetch', { id: r!.id })).properties.Etiketler).toEqual(['acil']);
+  });
+
+  it('a view-level agent cannot write properties (forbidden); an invisible database → page_not_found', async () => {
+    // A database in the owner's private section, shared with the viewer to view.
+    const mine = await ok(ownerToken, 'create-database', { parent: { type: 'private' }, title: 'Özel tablo', properties: [{ name: 'Not', type: 'rich_text' }, { name: 'No', type: 'unique_id', prefix: 'OZEL' }] });
+    const [own] = (await ok(ownerToken, 'create-pages', { parent: { type: 'database', id: mine.page.id }, pages: [{ title: 'Gizli satır', properties: { Not: '**kalın**' } }] })).pages;
+    expect((await send('PUT', `/api/pages/${mine.page.id}/share`, owner, { principal: `u:${viewer.id}`, level: 'view' })).status).toBe(200);
+    // The viewer reads it, and cannot write values, rows or the schema.
+    expect((await ok(viewerToken, 'fetch', { id: own.id })).properties).toMatchObject({ Ad: 'Gizli satır', Not: '**kalın**', No: { prefix: 'OZEL', number: 1 } });
+    expect((await ok(viewerToken, 'query', { database: mine.page.id })).rows.map((r: { id: string }) => r.id)).toEqual([own.id]);
+    expect(await refused(viewerToken, 'update-page', { id: own.id, properties: { Not: 'x' } })).toBe('forbidden');
+    expect(await refused(viewerToken, 'create-pages', { parent: { type: 'database', id: mine.page.id }, pages: [{ title: 'X' }] })).toBe('forbidden');
+    expect(await refused(viewerToken, 'update-database', { id: mine.page.id, changes: [{ delete: 'Not' }] })).toBe('forbidden');
+    // Everyone else: not found, by id or by its row ID.
+    expect(await refused(memberToken, 'fetch', { id: mine.page.id })).toBe('page_not_found');
+    expect(await refused(memberToken, 'fetch', { id: 'OZEL-1' })).toBe('page_not_found');
+    expect(await refused(memberToken, 'query', { database: mine.page.id })).toBe('page_not_found');
+    expect(await refused(memberToken, 'create-pages', { parent: { type: 'database', id: mine.page.id }, pages: [{ title: 'X' }] })).toBe('page_not_found');
+    expect(await refused(memberToken, 'update-database', { id: mine.page.id, changes: [{ add: { name: 'A', type: 'checkbox' } }] })).toBe('page_not_found');
+    expect(await refused(memberToken, 'update-page', { id: own.id, properties: { Ad: 'x' } })).toBe('page_not_found');
+  });
+
+  it('a relation to a row the reader cannot see shows a hidden count, never its id; trash and restore of a row need edit_content', async () => {
+    const [g] = await newRows(memberToken, [{ title: 'Gizli bağ', properties: { Proje: [projectRows[0]] } }]);
+    // The owner adds the second project, which only the owner may see.
+    await env.DB.batch([
+      env.DB.prepare(`UPDATE pages SET acl_id = 'c:' || id, perm_custom = 1 WHERE id = ?1`).bind(projectRows[1]),
+      env.DB.prepare('INSERT INTO acl_grants (acl_id, principal, level) VALUES (?, ?, ?)').bind(`c:${projectRows[1]}`, `u:${owner.id}`, 'full'),
+    ]);
+    await ok(ownerToken, 'update-page', { id: g!.id, properties: { Proje: [projectRows[0], projectRows[1]] } });
+    const row = await call(memberToken, 'fetch', { id: g!.id });
+    expect(row.isError, row.text).toBe(false);
+    expect(row.data.properties.Proje).toEqual([`${ORIGIN}/p/${projectRows[0]}`]);
+    expect(row.data.hidden_pages).toEqual({ Proje: 1 });
+    expect(row.data.properties['Toplam bütçe']).toEqual({ error: 'restricted' });
+    expect(row.text).not.toContain(projectRows[1]!);
+    const q = await call(memberToken, 'query', { database: gorevler(), filter: { property: 'Ad', condition: 'equals', value: 'Gizli bağ' } });
+    expect(q.data.rows[0].hidden_pages).toEqual({ Proje: 1 });
+    expect(q.text).not.toContain(projectRows[1]!);
+    // Writing the visible list back keeps the hidden project (the writer never saw it).
+    await ok(memberToken, 'update-page', { id: g!.id, properties: { Proje: row.data.properties.Proje } });
+    expect((await ok(ownerToken, 'fetch', { id: g!.id })).properties.Proje).toHaveLength(2);
+    // A row: edit_content trashes and restores it; locked, it needs full.
+    expect(await ok(memberToken, 'trash-page', { id: g!.id })).toEqual({ ok: true });
+    expect(await ok(memberToken, 'restore-page', { id: g!.id })).toEqual({ ok: true });
+    await env.DB.prepare('UPDATE pages SET locked = 1 WHERE id = ?').bind(g!.id).run();
+    await env.DB.batch([
+      env.DB.prepare(`UPDATE pages SET acl_id = 'c:' || id, perm_custom = 1 WHERE id = ?1`).bind(g!.id),
+      env.DB.prepare('INSERT INTO acl_grants (acl_id, principal, level) VALUES (?, ?, ?)').bind(`c:${g!.id}`, `u:${member.id}`, 'edit_content'),
+    ]);
+    expect(await refused(memberToken, 'trash-page', { id: g!.id })).toBe('page_locked');
+  });
+});
+
 describe('read cost per tool (spec §12)', () => {
   it('measures rows_read and stays bounded with 400 pages in the workspace', async () => {
     const lots = await createTeamspace(owner, 'Kalabalık', 'open');
@@ -550,6 +858,22 @@ describe('read cost per tool (spec §12)', () => {
       'update-page content append': await measure('update-page', { id: mine, content: { mode: 'append', markdown: 'Ölçülen satır.' } }),
       'fetch with content': await measure('fetch', { id: mine }),
     };
+    // Databases (Plan 4 Task 8): the Worker's own reads; the DO's are in spec §12's database table.
+    const db = (await env.DB.prepare(`SELECT page_id AS id FROM databases WHERE uid_prefix = 'GOREV'`).first<{ id: string }>())!.id;
+    const row = (await env.DB.prepare(`SELECT id FROM pages WHERE parent_id = ? AND kind = 'row' AND trashed_at IS NULL AND locked = 0 AND perm_custom = 0 LIMIT 1`).bind(db)
+      .first<{ id: string }>())!.id;
+    const dbRows: Record<string, number> = {
+      'fetch database': await measure('fetch', { id: db }),
+      'fetch row': await measure('fetch', { id: row }),
+      'fetch GOREV-n': await measure('fetch', { id: 'GOREV-1' }),
+      query: await measure('query', { database: db, filter: { property: 'Puan', condition: 'is_not_empty' }, sorts: [{ property: 'Puan', direction: 'ascending' }] }),
+      'create-pages rows': await measure('create-pages', { parent: { type: 'database', id: db }, pages: [{ title: 'Ölçüm satırı', properties: { Etiketler: ['acil'] } }] }),
+      'update-page properties': await measure('update-page', { id: row, properties: { Etiketler: ['sonra'] } }),
+      'create-database': await measure('create-database', { parent: { type: 'teamspace', id: genel }, title: 'Ölçüm', properties: [{ name: 'N', type: 'number' }] }),
+      'update-database': await measure('update-database', { id: db, changes: [{ rename: { property: 'Etiketler', name: 'Etiket' } }] }),
+    };
+    console.log('MCP database rows_read', JSON.stringify(dbRows));
+    for (const [k, n] of Object.entries(dbRows)) expect(n, k).toBeLessThan(300);
     console.log('MCP rows_read', JSON.stringify(rows));
     // Search reads at most its 200 FTS candidates plus the caller's ACLs, never every page.
     expect(rows.search).toBeLessThan(1500);

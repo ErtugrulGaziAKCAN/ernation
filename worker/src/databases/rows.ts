@@ -1,10 +1,13 @@
 import {
   betweenRandom,
+  foldCase,
+  fromAgentValue,
   isPositionKey,
   LEVELS,
   MAX_POSITION_KEY,
   normalizeForSearch,
   normalizeValue,
+  pageIdOf,
   randomId,
   READ_ONLY_TYPES,
   type Computed,
@@ -12,6 +15,7 @@ import {
   type Option,
   type PropertyDef,
   type Schema,
+  type ValueResult,
 } from '@ernation/shared';
 import { rankOf, rankOnPageSql, UUID } from '../acl/acl';
 import { insertChangesSql, SEQ_BASE, type Writer } from '../changes';
@@ -66,6 +70,14 @@ export const USERS_TTL_MS = 5 * 60_000;
  * rank the caller's access check already gave.
  */
 export type Presenter = (by: Caller, db: DbCache, rows: CachedRow[], vouched: { acl: string; rank: number }, schema: Schema) => Promise<RowOut[]>;
+/** Rows as an agent reads them (query.ts `agentRow`: values by name, pages as links under `origin`), masked the same way. */
+export type AgentPresenter = (by: Caller, db: DbCache, rows: CachedRow[], vouched: { acl: string; rank: number }, schema: Schema, origin: string) => Promise<Record<string, unknown>[]>;
+
+/**
+ * An agent's write (MCP, Task 8): property names as keys, values in the agent format (option
+ * names, emails, page links; shared `fromAgentValue`), answered in the agent format under `origin`.
+ */
+export type AgentWrite = { origin: string };
 
 /** What the row functions work with: the DO's D1, cache and formula engine. */
 export type RowsCtx = {
@@ -78,7 +90,15 @@ export type RowsCtx = {
   moved?: Map<string, number>;
   /** Masks the rows a write answers with (the DO sets it; without it rows go out unmasked). */
   present?: Presenter;
+  /** The same for an agent's write (the DO sets it). */
+  presentAgent?: AgentPresenter;
 };
+
+/** The rows an agent's write answers with, as the writer may see them. */
+function presentAgent(ctx: RowsCtx, by: Caller, db: DbCache, rows: CachedRow[], vouched: { acl: string; rank: number }, origin: string, schema: Schema = db.schema) {
+  if (!ctx.presentAgent) throw new Error('presentAgent: not set');
+  return ctx.presentAgent(by, db, rows, vouched, schema, origin);
+}
 
 /** The rows a write answers with, as the writer may see them. */
 function present(ctx: RowsCtx, by: Caller, db: DbCache, rows: CachedRow[], vouched: { acl: string; rank: number }, schema: Schema = db.schema): Promise<RowOut[]> {
@@ -250,7 +270,59 @@ class SchemaDraft {
   }
 }
 
-type Refs = { pages: Map<string, PageRef>; users: Set<string> };
+type Refs = { pages: Map<string, PageRef>; users: Set<string>; accounts: { id: string; name: string; email: string }[] };
+
+/** A property by its name: the exact name, else the one name equal ignoring case (as query.ts reads names). */
+function propByName(schema: Schema, name: string): PropertyDef | undefined {
+  const exact = schema.properties.find((p) => p.name === name);
+  if (exact) return exact;
+  const f = foldCase(name);
+  const like = schema.properties.filter((p) => foldCase(p.name) === f);
+  return like.length === 1 ? like[0] : undefined;
+}
+
+/** An agent's values keyed by property name → keyed by id (404 property_not_found for an unknown name). */
+function idKeyed(schema: Schema, values: Record<string, unknown>): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  for (const [name, v] of Object.entries(values)) {
+    const p = propByName(schema, name);
+    if (!p) stop(refuse(404, 'property_not_found', { property: name.slice(0, 200) }));
+    out[p!.id] = v;
+  }
+  return out;
+}
+
+/**
+ * The page ids (ids or links, also in comma lists) and email addresses an agent's values may name,
+ * read with the write's references before the schema says which property is which.
+ */
+function agentRefs(values: Iterable<unknown>): { ids: string[]; emails: string[] } {
+  const ids = new Set<string>();
+  const emails = new Set<string>();
+  const see = (x: unknown) => {
+    const s = isObj(x) ? x.id : x;
+    if (typeof s !== 'string' || s.length > 2000) return;
+    for (const part of s.split(',')) {
+      const t = part.trim();
+      const id = pageIdOf(t);
+      if (id) ids.add(id);
+      else if (t.includes('@')) emails.add(t.toLowerCase());
+    }
+  };
+  for (const v of values) {
+    if (Array.isArray(v)) v.slice(0, 5000).forEach(see);
+    else see(v);
+  }
+  return { ids: [...ids], emails: [...emails] };
+}
+
+/** How a write's values are checked: the API's stored shapes, or an agent's (names, emails, links). */
+type Convert = (prop: PropertyDef, raw: unknown, refs: Refs) => ValueResult;
+const storedValue: Convert = (prop, raw, refs) => normalizeValue(prop, raw, { newId: randomId, isUser: (id) => refs.users.has(id) });
+const agentValue =
+  (origin: string): Convert =>
+  (prop, raw, refs) =>
+    fromAgentValue(prop, raw, { newId: randomId, users: refs.accounts, optionsByName: new Map(), titles: new Map(), origin });
 
 /**
  * Writes `input` (property id → value; 'title' writes the page title) over `values` of a row of
@@ -264,6 +336,7 @@ function applyValues(
   input: Record<string, unknown>,
   refs: Refs,
   relationsOut: { prop: PropertyDef; before: string[]; after: string[] }[],
+  convert: Convert = storedValue,
 ): { values: Record<string, unknown>; title: string } {
   const values = { ...row.values };
   let title = row.title;
@@ -272,7 +345,7 @@ function applyValues(
     if (!prop) stop(refuse(404, 'property_not_found', { property: key }));
     let v = raw;
     if (prop!.type === 'relation' && prop!.config.limit === 1 && Array.isArray(v) && v.length > 1) v = [v[v.length - 1]];
-    const r = normalizeValue(prop!, v, { newId: randomId, isUser: (id) => refs.users.has(id) });
+    const r = convert(prop!, v, refs);
     if (!r.ok) stop(refuse(400, r.code, r.params));
     if (r.ok && r.newOptions) draft.addOptions(prop!.id, r.newOptions);
     const value = r.ok ? r.value : null;
@@ -399,7 +472,7 @@ export type RowInput = { title?: string; icon?: string | null; values?: Record<s
  * properties' default option, and its values. Answers `{ rows: RowOut[] }` (and, with `pages`,
  * each row's page JSON as POST /api/pages answers it).
  */
-export function createRows(ctx: RowsCtx, by: Caller, dbId: string, raw: unknown, opts: { pages?: boolean } = {}): Promise<DbResult<string>> {
+export function createRows(ctx: RowsCtx, by: Caller, dbId: string, raw: unknown, opts: { pages?: boolean; agent?: AgentWrite } = {}): Promise<DbResult<string>> {
   return catching(async () => {
     if (!UUID.test(dbId)) return refuse(404, 'page_not_found');
     if (!Array.isArray(raw) || raw.length < 1 || raw.length > MAX_ROWS) return refuse(400, 'invalid_request');
@@ -411,8 +484,9 @@ export function createRows(ctx: RowsCtx, by: Caller, dbId: string, raw: unknown,
       if (!(r.after === undefined || r.after === null || (typeof r.after === 'string' && UUID.test(r.after)))) return refuse(400, 'invalid_position');
       inputs.push({ title: r.title as string | undefined, icon: r.icon === undefined ? undefined : iconOf(r.icon), values: r.values as Record<string, unknown> | undefined, after: r.after as string | null | undefined });
     }
-    const refIds = idsIn(inputs.flatMap((i) => Object.values(i.values ?? {})), inputs.map((i) => i.after));
-    const others = refStatements(ctx.d1, by, refIds);
+    const named = opts.agent ? agentRefs(inputs.flatMap((i) => Object.values(i.values ?? {}))) : { ids: [], emails: [] };
+    const refIds = [...idsIn(inputs.flatMap((i) => Object.values(i.values ?? {})), inputs.map((i) => i.after)), ...named.ids];
+    const others = refStatements(ctx.d1, by, refIds, undefined, named.emails);
     const { access, others: res, ensured, comp } = await read(ctx, by, dbId, [dbId], others);
     if (!access || access.r <= 0 || access.trashed_at !== null) return refuse(404, 'page_not_found');
     if (access.kind !== 'database') return refuse(400, 'not_a_database');
@@ -454,7 +528,8 @@ export function createRows(ctx: RowsCtx, by: Caller, dbId: string, raw: unknown,
       const id = crypto.randomUUID();
       const relations: { prop: PropertyDef; before: string[]; after: string[] }[] = [];
       const titleInput = input.title === undefined ? {} : { title: input.title };
-      const applied = applyValues(draft, { values: {}, title: '' }, { ...titleInput, ...(input.values ?? {}) }, refs, relations);
+      const values = opts.agent ? idKeyed(draft.schema, input.values ?? {}) : (input.values ?? {});
+      const applied = applyValues(draft, { values: {}, title: '' }, { ...titleInput, ...values }, refs, relations, opts.agent ? agentValue(opts.agent.origin) : storedValue);
       // Status properties start at their default option.
       for (const p of draft.schema.properties) {
         if (p.type === 'status' && !Object.hasOwn(applied.values, p.id) && p.config.options.some((o) => o.id === p.config.default)) applied.values[p.id] = p.config.default;
@@ -476,7 +551,10 @@ export function createRows(ctx: RowsCtx, by: Caller, dbId: string, raw: unknown,
     const out = await commit(ctx, txn, changed, stale, full);
     if (!out.ok) return out;
     const list = made.map((id) => ctx.store.get(dbId)?.rows.get(id) ?? txn.staged.get(id)!.row);
-    const shown = await present(ctx, by, ctx.store.get(dbId) ?? db, list, { acl: db.page.acl_id, rank: access.r }, draft.schema);
+    const vouched = { acl: db.page.acl_id, rank: access.r };
+    const shown = opts.agent
+      ? await presentAgent(ctx, by, ctx.store.get(dbId) ?? db, list, vouched, opts.agent.origin, draft.schema)
+      : await present(ctx, by, ctx.store.get(dbId) ?? db, list, vouched, draft.schema);
     const rowsJson = shown.map((r) => JSON.stringify(r));
     const pagesJson = opts.pages ? `,"pages":[${out.value.pages.join(',')}]` : '';
     return ok(`{"rows":[${rowsJson.join(',')}]${pagesJson}}`);
@@ -488,25 +566,28 @@ export function createRows(ctx: RowsCtx, by: Caller, dbId: string, raw: unknown,
  * write replaces) with the caller's rank on each, and which referenced ids are active accounts.
  * Always two statements (an empty list reads nothing).
  */
-function refStatements(d1: D1Database, by: Caller, ids: string[], before?: { row: string; props: string[] }): D1PreparedStatement[] {
+function refStatements(d1: D1Database, by: Caller, ids: string[], before?: { row: string; props: string[] | null }, emails: string[] = []): D1PreparedStatement[] {
   const list = JSON.stringify(ids);
   const cols = `p.id, p.parent_id, p.kind, p.trashed_at, ${rankOnPageSql('p', '?1')} AS r`;
   const pages = before
     ? d1.prepare(
         `SELECT ${cols} FROM pages p WHERE p.id IN (
            SELECT value FROM json_each(?2)
-           UNION SELECT j.value FROM pages b, json_each(b.props) k, json_each(k.value) j WHERE b.id = ?3 AND k.type = 'array' AND k.key IN (SELECT value FROM json_each(?4)))`,
-      ).bind(by.id, list, before.row, JSON.stringify(before.props))
+           UNION SELECT j.value FROM pages b, json_each(b.props) k, json_each(k.value) j WHERE b.id = ?3 AND k.type = 'array'
+             AND (?4 IS NULL OR k.key IN (SELECT value FROM json_each(?4))))`,
+      ).bind(by.id, list, before.row, before.props === null ? null : JSON.stringify(before.props))
     : d1.prepare(`SELECT ${cols} FROM pages p WHERE p.id IN (SELECT value FROM json_each(?2))`).bind(by.id, list);
-  // `+status`: look accounts up by id, not every active account through the status index.
-  return [pages, d1.prepare(`SELECT id FROM users WHERE id IN (SELECT value FROM json_each(?1)) AND +status = 'active'`).bind(list)];
+  // `+status`: look accounts up by id (or an agent's email), not every active account through the status index.
+  return [
+    pages,
+    d1.prepare(`SELECT id, name, email FROM users WHERE (id IN (SELECT value FROM json_each(?1)) OR email IN (SELECT value FROM json_each(?2))) AND +status = 'active'`)
+      .bind(list, JSON.stringify(emails)),
+  ];
 }
 
 function refsOf(res: D1Result[]): Refs {
-  return {
-    pages: new Map(((res[0]?.results ?? []) as PageRef[]).map((p) => [p.id, p])),
-    users: new Set(((res[1]?.results ?? []) as { id: string }[]).map((u) => u.id)),
-  };
+  const accounts = (res[1]?.results ?? []) as { id: string; name: string; email: string }[];
+  return { pages: new Map(((res[0]?.results ?? []) as PageRef[]).map((p) => [p.id, p])), users: new Set(accounts.map((u) => u.id)), accounts };
 }
 
 const CREATE_GUARD = `EXISTS (SELECT 1 FROM pages g WHERE g.id = ?1 AND g.kind = 'database' AND g.trashed_at IS NULL AND ${rankOnPageSql('g', '?2')} >= ${EDIT_CONTENT})`;
@@ -520,17 +601,20 @@ const WRITE_GUARD = `EXISTS (SELECT 1 FROM pages g WHERE g.id = ?1 AND g.kind = 
  * older than the row's `props_edited_at`: 409 page_conflict with the current row (P4-R22).
  * Answers `{ row: RowOut }`.
  */
-export function writeValues(ctx: RowsCtx, by: Caller, rowId: string, raw: unknown, opts: { ifUnchangedSince?: number } = {}): Promise<DbResult<string>> {
+export function writeValues(ctx: RowsCtx, by: Caller, rowId: string, raw: unknown, opts: { ifUnchangedSince?: number; agent?: AgentWrite } = {}): Promise<DbResult<string>> {
   return catching(async () => {
     if (!UUID.test(rowId)) return refuse(404, 'page_not_found');
     if (!isObj(raw)) return refuse(400, 'invalid_request');
     if (Object.keys(raw).length === 0) return refuse(400, 'nothing_to_change');
     const cached = ctx.store.findRow(rowId);
-    const refIds = idsIn(Object.values(raw));
+    const named = opts.agent ? agentRefs(Object.values(raw)) : { ids: [], emails: [] };
+    const refIds = [...idsIn(Object.values(raw)), ...named.ids];
     // The relation values the write replaces (their targets the writer cannot see are kept): read
-    // from D1 only for keys that are relations, or for every key when the row is not cached.
-    const relKeys = Object.keys(raw).filter((k) => !cached || cached.db.schema.properties.some((p) => p.id === k && p.type === 'relation'));
-    const others = refStatements(ctx.d1, by, refIds, relKeys.length ? { row: rowId, props: relKeys } : undefined);
+    // from D1 only for keys that are relations, or for every key when the row is not cached (an
+    // agent's names: every array value of the row).
+    const keyIds = opts.agent ? (cached ? Object.keys(raw).map((k) => propByName(cached.db.schema, k)?.id ?? k) : null) : Object.keys(raw);
+    const relKeys = keyIds === null ? null : keyIds.filter((k) => !cached || cached.db.schema.properties.some((p) => p.id === k && p.type === 'relation'));
+    const others = refStatements(ctx.d1, by, refIds, relKeys === null || relKeys.length ? { row: rowId, props: relKeys } : undefined, named.emails);
     const { access, others: res, ensured, comp } = await read(ctx, by, rowId, cached ? [cached.db.id] : [], others);
     const refusal = rowRefusal(access);
     if (refusal) return refusal;
@@ -541,19 +625,24 @@ export function writeValues(ctx: RowsCtx, by: Caller, rowId: string, raw: unknow
     if (!db) return refuse(400, 'not_a_row');
     if (!row) return refuse(404, 'page_not_found');
     const vouched = { acl: row.acl_id, rank: access!.r };
+    const agent = opts.agent;
+    /** The row as the answer shows it: the API's shape, or an agent's. */
+    const shownRow = async (r: CachedRow, d: DbCache, schema?: Schema) =>
+      agent ? (await presentAgent(ctx, by, d, [r], vouched, agent.origin, schema))[0]! : (await present(ctx, by, d, [r], vouched, schema))[0]!;
     if (opts.ifUnchangedSince !== undefined && row.props_edited_at !== null && opts.ifUnchangedSince < row.props_edited_at) {
-      const [current] = await present(ctx, by, db, [row], vouched);
-      return { ok: false, status: 409, code: 'page_conflict', params: { edited_at: row.props_edited_at }, extra: { current_properties: current!.values } };
+      const current = await shownRow(row, db);
+      return { ok: false, status: 409, code: 'page_conflict', params: { edited_at: row.props_edited_at }, extra: { current_properties: (current as { properties?: unknown; values?: unknown })[agent ? 'properties' : 'values'] } };
     }
     const refs = refsOf(res);
     const draft = new SchemaDraft(db);
     const relations: { prop: PropertyDef; before: string[]; after: string[] }[] = [];
-    const applied = applyValues(draft, row, raw, refs, relations);
+    const input = agent ? idKeyed(db.schema, raw) : raw;
+    const applied = applyValues(draft, row, input, refs, relations, agent ? agentValue(agent.origin) : storedValue);
     const now = Date.now();
     const txn: Txn = { by, now, guard: WRITE_GUARD, subject: rowId, staged: new Map(), schemas: new Map(), uid: new Map() };
     const valuesChanged = JSON.stringify(applied.values) !== JSON.stringify(row.values);
     const titleChanged = applied.title !== row.title;
-    if (!valuesChanged && !titleChanged && !draft.changed) return ok(JSON.stringify({ row: (await present(ctx, by, db, [row], vouched))[0] }));
+    if (!valuesChanged && !titleChanged && !draft.changed) return ok(JSON.stringify({ row: await shownRow(row, db) }));
     txn.staged.set(rowId, {
       db: dbId, insert: false, values: true, title: titleChanged,
       row: { ...row, values: applied.values, title: applied.title, parent_item: parentItemOf(draft.schema, applied.values), edited_at: now, edited_by: by.id, props_edited_at: now },
@@ -564,7 +653,7 @@ export function writeValues(ctx: RowsCtx, by: Caller, rowId: string, raw: unknow
     const out = await commit(ctx, txn, changed, stale, full);
     if (!out.ok) return out;
     const after = ctx.store.get(dbId)?.rows.get(rowId) ?? txn.staged.get(rowId)!.row;
-    return ok(JSON.stringify({ row: (await present(ctx, by, ctx.store.get(dbId) ?? db, [after], vouched, draft.schema))[0] }));
+    return ok(JSON.stringify({ row: await shownRow(after, ctx.store.get(dbId) ?? db, draft.schema) }));
   });
 }
 

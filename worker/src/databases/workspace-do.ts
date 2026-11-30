@@ -5,9 +5,9 @@ import type { Env } from '../env';
 import { DbCacheStore, type Ensured } from './cache';
 import { Computer, workspaceZone } from './compute';
 import { acceptLive, expireLive, liveMaxMs, nextExpiry, notify } from './live';
-import { presentRows, queryRows, readRows } from './query';
+import { presentAgentRows, presentRows, queryRows, readRows } from './query';
 import type { DbResult } from './result';
-import { createRows, reconcile, writeValues, type RowsCtx } from './rows';
+import { createRows, reconcile, writeValues, type AgentWrite, type RowsCtx } from './rows';
 import { updateSchema, type View } from './schema-ops';
 import type { Caller } from './stub';
 
@@ -56,6 +56,7 @@ export class Workspace extends DurableObject {
   private rowsCtx(): RowsCtx {
     const ctx: RowsCtx = { d1: this.d1, store: this.cache, computer: this.computer, usersAt: this.usersAt, moved: new Map() };
     ctx.present = (by, db, rows, vouched, schema) => presentRows(ctx, by, db, rows, vouched, schema);
+    ctx.presentAgent = (by, db, rows, vouched, schema, origin) => presentAgentRows(ctx, by, db, rows, vouched, schema, origin);
     return ctx;
   }
 
@@ -228,8 +229,8 @@ export class Workspace extends DurableObject {
     });
   }
 
-  /** POST /api/databases/:id/rows and POST /api/pages under a database (rows.ts `createRows`). */
-  createRows(by: Caller, dbId: string, rows: unknown, opts: { pages?: boolean } = {}): Promise<DbResult<string>> {
+  /** POST /api/databases/:id/rows and POST /api/pages under a database (rows.ts `createRows`); `agent`: MCP's names and values. */
+  createRows(by: Caller, dbId: string, rows: unknown, opts: { pages?: boolean; agent?: AgentWrite } = {}): Promise<DbResult<string>> {
     return this.lock(async () => {
       const ctx = this.rowsCtx();
       const r = await createRows(ctx, by, dbId, rows, opts);
@@ -239,8 +240,8 @@ export class Workspace extends DurableObject {
     });
   }
 
-  /** PATCH /api/pages/:id/properties (rows.ts `writeValues`). */
-  writeValues(by: Caller, rowId: string, values: unknown, opts: { ifUnchangedSince?: number } = {}): Promise<DbResult<string>> {
+  /** PATCH /api/pages/:id/properties and MCP update-page (`agent`) (rows.ts `writeValues`). */
+  writeValues(by: Caller, rowId: string, values: unknown, opts: { ifUnchangedSince?: number; agent?: AgentWrite } = {}): Promise<DbResult<string>> {
     return this.lock(async () => {
       const ctx = this.rowsCtx();
       const r = await writeValues(ctx, by, rowId, values, opts);
