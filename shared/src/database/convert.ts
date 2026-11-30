@@ -8,6 +8,11 @@ import { dateKind, isScriptUrl, parseDateValue, validCalendar } from './values';
 
 export type ConvertCtx = {
   newId(): string;
+  /**
+   * The accounts a conversion reads. Text → people matches names and emails among exactly these,
+   * so for it the caller passes only the people the actor may list (P4-R64): anyone else must match
+   * as an unknown name does, not at all. Other conversions read names and ids of every account.
+   */
   users: ReadonlyArray<{ id: string; name: string; email: string }>;
   /** The target property's options by name; options this conversion creates are added. */
   optionsByName: Map<string, Option>;

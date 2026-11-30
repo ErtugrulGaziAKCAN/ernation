@@ -55,7 +55,7 @@ export class Workspace extends DurableObject {
   /** A call's context for rows.ts and query.ts: it collects the databases the call moved, and masks write answers per writer. */
   private rowsCtx(): RowsCtx {
     const ctx: RowsCtx = { d1: this.d1, store: this.cache, computer: this.computer, usersAt: this.usersAt, moved: new Map() };
-    ctx.present = (by, db, rows, vouched, schema, known) => presentRows(ctx, by, db, rows, vouched, schema, known);
+    ctx.present = (by, db, rows, vouched, schema, known, people) => presentRows(ctx, by, db, rows, vouched, schema, known, people);
     ctx.presentAgent = (by, db, rows, vouched, schema, known, origin, listable) => presentAgentRows(ctx, by, db, rows, vouched, schema, known, origin, listable);
     return ctx;
   }

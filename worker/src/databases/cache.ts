@@ -76,7 +76,31 @@ export function parentItemOf(schema: Schema, values: Record<string, unknown>): s
   return Array.isArray(v) && typeof v[0] === 'string' ? v[0] : null;
 }
 
-/** Estimated heap bytes of one row's `touched` sets (a Map, a Set per property, ~40 bytes an entry). */
+/**
+ * A touched-set entry is a row id, or a person whose email the value read (P4-R67): `@` and their
+ * id (row ids are UUIDs, so never one). Masking asks whether the reader may list that person.
+ * Entries are interned, so each costs a set slot (~40 bytes, as a row id) and not a string of its own.
+ */
+const EMAIL_MARK = '@';
+const MAX_EMAIL_ENTRIES = 10_000;
+const emailEntries = new Map<string, string>();
+
+/** The touched-set entry for reading person `userId`'s email. */
+export function emailEntry(userId: string): string {
+  let e = emailEntries.get(userId);
+  if (e === undefined) {
+    if (emailEntries.size >= MAX_EMAIL_ENTRIES) emailEntries.clear();
+    emailEntries.set(userId, (e = EMAIL_MARK + userId));
+  }
+  return e;
+}
+
+/** The person a touched-set entry names when it is an email read, else null (a row id). */
+export function emailReadOf(entry: string): string | null {
+  return entry.startsWith(EMAIL_MARK) ? entry.slice(EMAIL_MARK.length) : null;
+}
+
+/** Estimated heap bytes of one row's `touched` sets (a Map, a Set per property, ~40 bytes an entry: a row or an email read). */
 export function touchedBytes(m: Map<string, Set<string>> | undefined): number {
   if (!m) return 0;
   let n = 64;
@@ -128,7 +152,7 @@ export class DbCacheStore {
   private revs = 0;
   /**
    * For each formula or rollup value, the other rows its evaluation read (P4-R24; Task 7 masks with
-   * it). Memory only, never in D1.
+   * it), and the people whose emails it read (`emailEntry`, P4-R67). Memory only, never in D1.
    */
   readonly touched = new Map<string, Map<string, Set<string>>>();
 
@@ -421,6 +445,25 @@ export class DbCacheStore {
 
 function pageOf(d: DbRowOut): DbCache['page'] {
   return { acl_id: d.acl_id, space_kind: d.space_kind, space_id: d.space_id, locked: d.locked, trashed_at: d.trashed_at, title: d.title };
+}
+
+/**
+ * The people whose emails the computed values of `rows` read (P4-R67): a reader sees each such
+ * value only when they may list every one of them.
+ */
+export function emailsReadOf(store: DbCacheStore, rows: Iterable<CachedRow>, overrides?: ReadonlyMap<string, { touched: Map<string, Set<string>> }>): Set<string> {
+  const out = new Set<string>();
+  const add = (sets: Iterable<Set<string>> | undefined) => {
+    for (const set of sets ?? []) for (const entry of set) {
+      const person = emailReadOf(entry);
+      if (person !== null) out.add(person);
+    }
+  };
+  for (const r of rows) {
+    add(store.touched.get(r.id)?.values());
+    add(overrides?.get(r.id)?.touched.values());
+  }
+  return out;
 }
 
 /**

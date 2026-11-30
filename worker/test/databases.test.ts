@@ -472,6 +472,35 @@ describe('PATCH /api/databases/:id/schema', () => {
     expect(await propsOf(row)).toEqual({ [who]: [bea.id] });
   });
 
+  it('text → people matches only people the actor may list: a hidden member reads exactly as an unknown one (P4-R64, P4-R67)', async () => {
+    // A guest with full on its own database lists itself and the people of the pages shared with it (ali), never bea.
+    const misafir = await newUser(owner, 'misafir@veritabani.test', 'guest');
+    const db = (await createDb(misafir, await pageFor([[misafir, 'full'], [ali, 'view']]))).page.id;
+    const out = await ops(misafir, db, [{ op: 'add', property: { name: 'Kişi', type: 'rich_text' } }]);
+    const who = prop(out.schema, 'Kişi').id;
+    const cells = {
+      hiddenEmail: 'bea@veritabani.test',
+      hiddenName: 'Kişi bea@veritabani.test',
+      unknown: 'kimse@veritabani.test',
+      listed: 'ali@veritabani.test',
+      self: 'Kişi misafir@veritabani.test',
+    };
+    const made: Record<string, string> = {};
+    for (const [k, t] of Object.entries(cells)) {
+      made[k] = await newRow(misafir, db, k);
+      await setProps(made[k]!, { [who]: text(t) });
+    }
+    const res = await patch(misafir, db, [{ op: 'change_type', id: who, type: 'people' }]);
+    expect(res.status).toBe(200);
+    expect(await res.text()).not.toContain(bea.id);
+    const after = Object.fromEntries(await Promise.all(Object.entries(made).map(async ([k, row]) => [k, await propsOf(row)] as const)));
+    expect(after.hiddenEmail).toEqual(after.unknown);
+    expect(after.hiddenName).toEqual(after.unknown);
+    expect(after.unknown).toEqual({});
+    expect(after.listed).toEqual({ [who]: [ali.id] });
+    expect(after.self).toEqual({ [who]: [misafir.id] });
+  });
+
   it('conversions keep a disabled member: people → text keeps the name, created_by → people keeps the id', async () => {
     const db = (await createDb(ali, await pageFor([[ali, 'edit']]))).page.id;
     const gone = crypto.randomUUID();

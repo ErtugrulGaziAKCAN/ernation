@@ -1,6 +1,7 @@
 import { env, runInDurableObject } from 'cloudflare:test';
 import { runQuery, type Level, type Query, type QueryRow, type Schema } from '@ernation/shared';
 import { beforeAll, describe, expect, it } from 'vitest';
+import { emailEntry, touchedBytes } from '../src/databases/cache';
 import type { Workspace } from '../src/databases/workspace-do';
 import type { Env } from '../src/env';
 import { bootstrapOwner, countingDb, createTeamspace, insertPage, newUser, send, type Who } from './helpers';
@@ -15,6 +16,9 @@ let owner: Who;
 let ali: Who;
 let bea: Who;
 let can: Who;
+/** The P4-R67 tests' guest, and a member they disable (made here, so the DO's account names hold them from the start). */
+let misafir: Who;
+let gidecek: Who;
 let ts = '';
 
 beforeAll(async () => {
@@ -22,6 +26,8 @@ beforeAll(async () => {
   ali = await newUser(owner, 'ali@sorgu.test', 'member');
   bea = await newUser(owner, 'bea@sorgu.test', 'member');
   can = await newUser(owner, 'can@sorgu.test', 'member');
+  misafir = await newUser(owner, 'misafir-eposta@sorgu.test', 'guest');
+  gidecek = await newUser(owner, 'gidecek@sorgu.test', 'member');
   ts = await createTeamspace(owner, 'Sorgu alanı', 'closed');
 });
 
@@ -549,5 +555,120 @@ describe('reads and write answers, their D1 work (P4-R62)', () => {
     const agentRow = JSON.parse(agentText).row as { properties: Record<string, unknown>; hidden_pages: Record<string, number> };
     expect(agentRow.properties).toMatchObject({ Not: 3, Hedef: [`https://ernation.test/p/${open_!.id}`], Adlar: { error: 'restricted' } });
     expect(agentRow.hidden_pages).toEqual({ Hedef: 1 });
+  });
+});
+
+describe('emails a formula reads, per reader (P4-R65, P4-R67)', () => {
+  // A formula is computed once for every reader, so a value that read a person's email is
+  // `restricted` for a reader who may not list that person, as a value that read a hidden row is.
+  // Names stay visible (P4-R65). The people of this test are named `Kişi <email>`, so a name holds
+  // the email text: values are compared one by one, not the whole answer.
+  const restricted = { t: 'error', code: 'restricted' };
+  const agentOf = (who: Who) => ({ id: who.id, role: who.role });
+
+  it('a guest gets `restricted` for the email of a member it may not list, through 2 hops, warm and cold; a member who may list them sees it', async () => {
+    // The guest may list itself and ali (granted on the database's page), never can.
+    const { id: db } = await newDb(ali, 'Kişi zinciri', [], [[misafir, 'edit_content']]);
+    const s1 = await ops(ali, db, [
+      { op: 'add', property: { name: 'Kişi', type: 'people' } },
+      { op: 'add', property: { name: 'Rel', type: 'relation', config: { target: db } } },
+    ]);
+    const s = await ops(ali, db, [
+      { op: 'add', property: { name: 'e', type: 'formula', config: { expression: 'prop("Kişi").map(current.email()).join(",")' } } },
+      { op: 'add', property: { name: 'n', type: 'formula', config: { expression: 'prop("Kişi").map(current.name()).join(",")' } } },
+      { op: 'add', property: { name: 'f2', type: 'formula', config: { expression: 'prop("Rel").map(current.prop("e")).join(",")' } } },
+      { op: 'add', property: { name: 'f1', type: 'formula', config: { expression: 'prop("Rel").map(current.prop("f2")).join(",")' } } },
+    ]);
+    const [kisi, rel] = [pid(s1, 'Kişi'), pid(s1, 'Rel')];
+    const [eP, nP, f2, f1] = ['e', 'n', 'f2', 'f1'].map((x) => pid(s, x)) as [string, string, string, string];
+    // The outer rows first, so a cold load meets them before the values they read.
+    const [r0, r1, r2, open_, self] = await rows(ali, db, [
+      { title: 'R0' }, { title: 'R1' }, { title: 'R2', values: { [kisi]: [can.id] } },
+      { title: 'Açık', values: { [kisi]: [ali.id] } }, { title: 'Kendi', values: { [kisi]: [misafir.id] } },
+    ]);
+    for (const [x, y] of [[r1, r2], [r0, r1]] as const) {
+      expect((await send('PATCH', `/api/pages/${x!.id}/properties`, ali, { values: { [rel]: [y!.id] } })).status).toBe(200);
+    }
+    const email = 'can@sorgu.test';
+    const chain: [RowOut, string][] = [[r2!, eP], [r1!, f2], [r0!, f1]];
+
+    for (const phase of ['warm', 'cold']) {
+      // A member may list can: the email through every hop.
+      if (phase === 'cold') await evictAll();
+      const his = (await byId(ali, db)).rows;
+      for (const [row, p] of chain) expect(his.get(row.id)!.values[p], `${phase} ali ${row.title}`).toEqual({ t: 'text', v: email });
+
+      if (phase === 'cold') await evictAll();
+      const hers = (await byId(misafir, db)).rows;
+      for (const [row, p] of chain) expect(hers.get(row.id)!.values[p], `${phase} guest ${row.title}`).toEqual(restricted);
+      // Names are shown; the emails of people the guest may list too.
+      expect(hers.get(r2!.id)!.values[nP], phase).toEqual({ t: 'text', v: `Kişi ${email}` });
+      expect(hers.get(open_!.id)!.values[eP], phase).toEqual({ t: 'text', v: 'ali@sorgu.test' });
+      expect(hers.get(self!.id)!.values[eP], phase).toEqual({ t: 'text', v: 'misafir-eposta@sorgu.test' });
+
+      // A row read (GET properties) and an agent's read mask the same way.
+      if (phase === 'cold') await evictAll();
+      const props = await send('GET', `/api/pages/${r0!.id}/properties`, misafir);
+      expect(props.status).toBe(200);
+      expect(((await json(props)) as { row: RowOut }).row.values[f1], phase).toEqual(restricted);
+      if (phase === 'cold') await evictAll();
+      const agent = await runInDurableObject(workspaceStub(), (inst: Workspace) =>
+        inst.rows(agentOf(misafir), [r0!.id, r2!.id, open_!.id], { format: 'agent', origin: 'https://ernation.test' }),
+      );
+      expect(agent.ok).toBe(true);
+      const agentRows = JSON.parse((agent as { value: string }).value).rows as { id: string; properties: Record<string, unknown> }[];
+      const byRow = new Map(agentRows.map((r) => [r.id, r.properties]));
+      expect(byRow.get(r0!.id)!.f1, phase).toEqual({ error: 'restricted' });
+      expect(byRow.get(r2!.id)!.e, phase).toEqual({ error: 'restricted' });
+      expect(byRow.get(open_!.id)!.e, phase).toEqual('ali@sorgu.test');
+    }
+
+    // The guest's own write answers mask the same way (warm).
+    const wrote = await send('PATCH', `/api/pages/${r0!.id}/properties`, misafir, { values: { title: 'R0 yeni' } });
+    expect(wrote.status).toBe(200);
+    expect(((await json(wrote)) as { row: RowOut }).row.values[f1]).toEqual(restricted);
+    const made = await send('POST', `/api/databases/${db}/rows`, misafir, { rows: [{ title: 'Yeni', values: { [rel]: [r2!.id] } }] });
+    expect(made.status).toBe(201);
+    expect(((await json(made)) as { rows: RowOut[] }).rows[0]!.values[f2]).toEqual(restricted);
+  });
+
+  it('an account disabled after the value was computed is `restricted` for a member at once; a warm write still answers in 2 D1 calls', async () => {
+    const { id: db } = await newDb(ali, 'Ayrılanlar', [{ name: 'Not', type: 'number' }], [[bea, 'edit_content']]);
+    const s1 = await ops(ali, db, [{ op: 'add', property: { name: 'Kişi', type: 'people' } }]);
+    const s = await ops(ali, db, [{ op: 'add', property: { name: 'e', type: 'formula', config: { expression: 'prop("Kişi").map(current.email()).join(",")' } } }]);
+    const eP = pid(s, 'e');
+    const [row] = await rows(ali, db, [{ title: 'Satır', values: { [pid(s1, 'Kişi')]: [gidecek.id] } }]);
+    expect((await byId(bea, db)).rows.get(row!.id)!.values[eP]).toEqual({ t: 'text', v: 'gidecek@sorgu.test' });
+    // The email read is an entry of the value's touched set, so the cache's memory estimate counts it.
+    const kept = await runInDurableObject(workspaceStub(), (inst: Workspace) => {
+      const m = inst.cache.touched.get(row!.id);
+      return { entries: [...(m?.get(eP) ?? [])], bytes: touchedBytes(m) };
+    });
+    expect(kept.entries).toEqual([emailEntry(gidecek.id)]);
+    expect(kept.bytes).toBe(64 + 64 + 40);
+    // A warm write whose answer reads an email: the listable check rides in the write's read batch.
+    const write = (n: number) =>
+      runInDurableObject(workspaceStub(), async (inst: Workspace) => {
+        const holder = inst as unknown as { env: Env };
+        const real = holder.env;
+        const counted = countingDb(real.DB);
+        holder.env = { ...real, DB: counted.db };
+        try {
+          const r = await inst.writeValues(agentOf(bea), row!.id, { [pid(s, 'Not')]: n });
+          return { r, calls: counted.calls() };
+        } finally {
+          holder.env = real;
+        }
+      });
+    expect((await send('PATCH', `/api/pages/${row!.id}/properties`, bea, { values: { [pid(s, 'Not')]: 1 } })).status).toBe(200);
+    const before = await write(2);
+    expect(before.calls).toBe(2);
+    expect(JSON.parse((before.r as { value: string }).value).row.values[eP]).toEqual({ t: 'text', v: 'gidecek@sorgu.test' });
+
+    await e.DB.prepare('UPDATE users SET disabled_at = 1 WHERE id = ?').bind(gidecek.id).run();
+    expect((await byId(bea, db)).rows.get(row!.id)!.values[eP]).toEqual(restricted);
+    const after = await write(3);
+    expect(after.calls).toBe(2);
+    expect(JSON.parse((after.r as { value: string }).value).row.values[eP]).toEqual(restricted);
   });
 });

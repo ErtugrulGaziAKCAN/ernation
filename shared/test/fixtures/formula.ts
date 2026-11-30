@@ -60,6 +60,7 @@ export function evalCtx(values: Values = {}, rowId = ROW): EvalCtx {
     tz: 'Europe/Istanbul',
     page: (id) => rows.get(id) ?? null,
     user: () => null,
+    email: () => null,
     propValue: (row, propId) => values[row.id]?.props[propId] ?? { t: 'empty' },
   });
 }

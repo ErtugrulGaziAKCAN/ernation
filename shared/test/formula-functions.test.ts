@@ -52,7 +52,8 @@ function ctx(): EvalCtx {
     now: Date.UTC(2026, 10, 30, 9),
     tz: 'Europe/Istanbul',
     page: (id) => rows.get(id) ?? null,
-    user: (id) => (id === USER ? { name: 'Ayşe Deneme', email: 'ayse@ornek.test' } : null),
+    user: (id) => (id === USER ? { name: 'Ayşe Deneme' } : null),
+    email: (id) => (id === USER ? 'ayse@ornek.test' : null),
     propValue: (row, propId) => VALUES[row.id]?.[propId] ?? EMPTY,
   });
 }
@@ -268,6 +269,25 @@ describe('formula functions', () => {
       ['prop("İlgili").first().prop("Ad")', s('İlgili satır')],
       ['prop("İlgili").map(current.prop("Puan")).sum()', n(4)],
     ]);
+  });
+
+  it('email() asks the host for the email, so it knows whose it read; name() and format() never do (P4-R67)', () => {
+    for (const [src, asked] of [
+      ['email(prop("Sorumlu").first())', [USER]],
+      ['prop("Sorumlu").map(current.email()).join(",")', [USER]],
+      ['name(prop("Sorumlu").first())', []],
+      ['format(prop("Sorumlu"))', []],
+      ['prop("Sorumlu").first() + ""', []],
+    ] as const) {
+      const c = compile(src);
+      if (!c.ok) throw new Error(`${src}: ${JSON.stringify(c.error)}`);
+      const seen: string[] = [];
+      const x = ctx();
+      const real = x.email;
+      x.email = (id) => (seen.push(id), real(id));
+      c.formula.run(x);
+      expect(seen, src).toEqual(asked);
+    }
   });
 
   it('length(), format() and join() of related pages read their titles and existence (P4-R60)', () => {

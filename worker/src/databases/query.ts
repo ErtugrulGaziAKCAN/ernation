@@ -21,11 +21,11 @@ import {
   type WeekStart,
 } from '@ernation/shared';
 import { rankOf, UUID } from '../acl/acl';
-import { aclsOf, parentItemOf, rowOf, ROW_COLUMNS, type CachedRow, type DbCache, type DbCacheStore, type Ensured, type PageRowOut } from './cache';
+import { aclsOf, emailReadOf, emailsReadOf, parentItemOf, rowOf, ROW_COLUMNS, type CachedRow, type DbCache, type DbCacheStore, type Ensured, type PageRowOut } from './cache';
 import { addressesStmt, addressOf, type AddressRow } from './address';
 import { listableUserSql } from '../users/routes';
 import { ok, refuse, type DbResult } from './result';
-import { aclRanksStatement, catchUp, complete, levelOf, ranksOf, rowOut, setUsers, USERS_TTL_MS, type RowOut, type RowsCtx } from './rows';
+import { aclRanksStatement, catchUp, complete, levelOf, ranksOf, rowOut, setUsers, USERS_TTL_MS, type KnownPeople, type RowOut, type RowsCtx } from './rows';
 import type { View } from './schema-ops';
 import type { Caller } from './stub';
 
@@ -39,7 +39,8 @@ import type { Caller } from './stub';
 // - a relation value keeps the rows the reader can see and ends with `{ hidden: n }` for the live
 //   rows they cannot (rows in the trash are dropped);
 // - a formula or rollup whose evaluation read a row the reader cannot see (its touched set, Task
-//   6) is `{ t: 'error', code: 'restricted' }` for that reader.
+//   6), or the email of a person the reader may not list (P4-R67), is
+//   `{ t: 'error', code: 'restricted' }` for that reader.
 // Filters, sorts and groups run on the masked rows, so none of them can probe a hidden row.
 // Volatile formulas (now(), today()) are evaluated again at read, in the reader's zone.
 
@@ -78,9 +79,16 @@ function zoneOk(tz: string): boolean {
 
 // --- visibility ------------------------------------------------------------------------------------
 
-/** The reader's rank on each ACL a read depends on (0: cannot see). */
+/**
+ * The reader's rank on each ACL a read depends on (0: cannot see), and whether they may list each
+ * person whose email a shown value read (P4-R67; list-users' set).
+ */
 export class Visibility {
   private readonly ranks = new Map<string, number>();
+  /** Person id → may the reader list them; a person never asked about counts as not listable. */
+  private readonly people = new Map<string, boolean>();
+  /** Every person the reader may list, when the read has the whole set (an agent's): nothing is then asked. */
+  private everyone: ReadonlySet<string> | null = null;
 
   constructor(private readonly store: DbCacheStore) {}
 
@@ -112,11 +120,49 @@ export class Visibility {
     for (const [acl, r] of ranks) if (!this.ranks.has(acl)) this.ranks.set(acl, r);
   }
 
-  /** Looks up the ACLs not known yet (one D1 call, none when every one is known). */
-  async load(d1: D1Database, by: Caller, acls: Iterable<string>): Promise<void> {
+  /** The reader's whole listable set (an agent's read has it anyway). */
+  listAll(listable: ReadonlySet<string>): void {
+    this.everyone = listable;
+  }
+
+  /** What a lookup that asked about each of `asked` found: `listable` holds those the reader may list. */
+  knowPeople(people: KnownPeople): void {
+    for (const id of people.asked) if (!this.people.has(id)) this.people.set(id, people.listable.has(id));
+  }
+
+  /** The people not asked about yet (none when the whole listable set is known). */
+  missingPeople(ids: Iterable<string>): string[] {
+    if (this.everyone) return [];
+    return [...new Set(ids)].filter((id) => !this.people.has(id));
+  }
+
+  /** Which of `ids` the reader may list (one row each). */
+  peopleStatement(d1: D1Database, by: Caller, ids: string[]): D1PreparedStatement {
+    return d1.prepare(`SELECT u.id FROM users u WHERE u.id IN (SELECT value FROM json_each(?1)) AND ${listableUserSql('u', '?2', by.role)}`).bind(JSON.stringify(ids), by.id);
+  }
+
+  takePeople(asked: string[], result: D1Result | undefined): void {
+    this.knowPeople({ asked, listable: new Set(((result?.results ?? []) as { id: string }[]).map((u) => u.id)) });
+  }
+
+  /**
+   * Looks up the ACLs and the people not known yet: one D1 call for both, none when every one is
+   * known (a warm read's batch already asked about them).
+   */
+  async load(d1: D1Database, by: Caller, acls: Iterable<string>, people: Iterable<string> = []): Promise<void> {
     const need = this.missing(acls);
-    if (need.length === 0) return;
-    this.take(need, await this.statement(d1, by, need).all());
+    const who = this.missingPeople(people);
+    if (need.length === 0 && who.length === 0) return;
+    const res = await d1.batch([...(need.length ? [this.statement(d1, by, need)] : []), ...(who.length ? [this.peopleStatement(d1, by, who)] : [])]);
+    if (need.length) this.take(need, res[0]);
+    if (who.length) this.takePeople(who, res[need.length ? 1 : 0]);
+  }
+
+  /** A touched-set entry the reader may not see: a hidden row, or the email of a person they may not list. */
+  masks(entry: string): boolean {
+    const person = emailReadOf(entry);
+    if (person === null) return this.hidden(entry);
+    return !(this.everyone ? this.everyone.has(person) : this.people.get(person) === true);
   }
 
   /** A live row of a cached database the reader can see. */
@@ -159,7 +205,7 @@ export function mask(vis: Visibility, store: DbCacheStore, schema: Schema, row: 
     if ((p.type !== 'formula' && p.type !== 'rollup') || !Object.hasOwn(computed, p.id)) continue;
     // A value evaluated at read brings its own touched set; a stored one has the cache's.
     const read = override && Object.hasOwn(override.computed, p.id) ? override.touched.get(p.id) : store.touched.get(row.id)?.get(p.id);
-    if (read) for (const id of read) if (vis.hidden(id)) {
+    if (read) for (const id of read) if (vis.masks(id)) {
       computed[p.id] = RESTRICTED;
       break;
     }
@@ -306,14 +352,17 @@ export async function presentRows(
   vouched: { acl: string; rank: number },
   schema: Schema,
   known: ReadonlyMap<string, number>,
+  people: KnownPeople,
 ): Promise<RowOut[]> {
   ctx.computer.touchAll(ctx.store.component([db.id]));
   const vis = new Visibility(ctx.store);
   vis.vouch(vouched.acl, vouched.rank);
   vis.know(known);
-  // On a warm cache the write's read batch looked every rank up (P4-R62 M5); only a row or an ACL
-  // new to the DO can still need this lookup (a cold write, already a third D1 call).
-  await vis.load(ctx.d1, by, aclsOf(ctx.store, schema, rows));
+  vis.knowPeople(people);
+  // On a warm cache the write's read batch looked every rank, and every person whose email the
+  // answer's values read, up (P4-R62 M5, P4-R67); only a row, an ACL or an email read new to the
+  // DO can still need this lookup (a cold write, already a third D1 call).
+  await vis.load(ctx.d1, by, aclsOf(ctx.store, schema, rows), emailsReadOf(ctx.store, rows));
   return rows.map((r) => idsRow(db, mask(vis, ctx.store, schema, r), levelOf(vis.rank(r.acl_id)), schema, null));
 }
 
@@ -351,6 +400,8 @@ export async function presentAgentRows(
     if (need.length) vis.take(need, res[at++]);
     if (!people) people = listableOf(ctx, res[at++]);
   }
+  // The whole listable set: the emails values read need no lookup (P4-R67).
+  vis.listAll(people ?? new Set());
   const titles = titlesOf(ctx.store, vis, comp);
   const actx: AgentCtx = { locale: 'en', tz: ctx.computer.tz, now: Date.now(), users: ctx.computer.users, titles, origin, listable: people ?? new Set() };
   return rows.map((r) => agentRow(db, mask(vis, ctx.store, schema, r), levelOf(vis.rank(r.acl_id)), schema, null, actx));
@@ -373,8 +424,9 @@ function listableOf(ctx: RowsCtx, r: D1Result | undefined): Set<string> {
 
 /**
  * One read batch: `pre`, the relation edges when the DO has not read them yet, the account names
- * when they are older than USERS_TTL_MS, the reader's rank on `acls`, and the catch-up of the
- * databases linked to `seed`; then whatever else the component needs (rows.ts `complete`).
+ * when they are older than USERS_TTL_MS, the reader's rank on `acls`, which of `people` (whose
+ * emails cached values read, P4-R67) the reader may list, and the catch-up of the databases linked
+ * to `seed`; then whatever else the component needs (rows.ts `complete`).
  * `more` names databases the `pre` results revealed (their components are read too).
  */
 async function load(
@@ -382,7 +434,7 @@ async function load(
   by: Caller,
   seed: string[],
   vis: Visibility,
-  opts: { pre?: D1PreparedStatement[]; acls?: Iterable<string>; more?: (pre: D1Result[]) => string[] } = {},
+  opts: { pre?: D1PreparedStatement[]; acls?: Iterable<string>; people?: Iterable<string>; more?: (pre: D1Result[]) => string[] } = {},
 ): Promise<{ pre: D1Result[]; ensured: Ensured; comp: Set<string> }> {
   const { store, d1 } = ctx;
   const pre = opts.pre ?? [];
@@ -391,11 +443,13 @@ async function load(
   const ens = store.ensureStatements([...comp]);
   const users = Date.now() - ctx.usersAt.at > USERS_TTL_MS;
   const asked = vis.missing(opts.acls ?? []);
+  const who = vis.missingPeople(opts.people ?? []);
   const stmts = [
     ...pre,
     ...(needEdges ? [store.edgesStatement(d1)] : []),
     ...(users ? [d1.prepare('SELECT id, name, email FROM users')] : []),
     ...(asked.length ? [vis.statement(d1, by, asked)] : []),
+    ...(who.length ? [vis.peopleStatement(d1, by, who)] : []),
     ...ens.stmts,
   ];
   const res = stmts.length ? await d1.batch(stmts) : [];
@@ -403,6 +457,7 @@ async function load(
   if (needEdges) store.setEdges((res[at++]?.results ?? []) as { src: string; type: string; dst: string | null }[]);
   if (users) setUsers(ctx, res[at++]);
   if (asked.length) vis.take(asked, res[at++]);
+  if (who.length) vis.takePeople(who, res[at++]);
   const ensured = ens.apply(res.slice(at));
   const extra = opts.more?.(res.slice(0, pre.length)) ?? [];
   const full = await complete(ctx, ensured, comp, [...seed, ...extra]);
@@ -640,13 +695,16 @@ export function queryRows(ctx: RowsCtx, by: Caller, dbId: string, input: unknown
     // The ACLs of the rows the DO holds ride in the read batch; a row new to the DO may need one more call.
     const before = store.get(dbId);
     const known = before ? [...aclsOf(store, before.schema, before.rows.values())].filter((a) => a !== before.page.acl_id) : [];
+    // So do the people whose emails those rows' values read (P4-R67), unless the reader is an agent, which reads its whole listable set.
+    const agent = common.format === 'agent';
+    const knownPeople = before && !agent ? emailsReadOf(store, before.rows.values()) : [];
     // An agent's filter values (emails, row addresses) are looked up in the same batch.
     const named = paging.byName ? namedValueStatements(ctx.d1, by, input.filter) : { stmts: [], read: () => ({ emails: new Map(), addresses: new Map() }) };
     // An agent reads emails only of the people it may list (P4-R65): that set rides in the batch too.
-    const agent = common.format === 'agent';
-    const { ensured, comp, pre } = await load(ctx, by, [dbId], vis, { acls: known, pre: [...named.stmts, ...(agent ? [listableStatement(ctx.d1, by)] : [])] });
+    const { ensured, comp, pre } = await load(ctx, by, [dbId], vis, { acls: known, people: knownPeople, pre: [...named.stmts, ...(agent ? [listableStatement(ctx.d1, by)] : [])] });
     const values = named.read(pre);
     const listable = agent ? listableOf(ctx, pre[named.stmts.length]) : undefined;
+    if (listable) vis.listAll(listable);
     const db = store.get(dbId);
     if (!db) return refuse(400, 'not_a_database');
     await catchUp(ctx, ensured, comp, SYSTEM);
@@ -662,7 +720,7 @@ export function queryRows(ctx: RowsCtx, by: Caller, dbId: string, input: unknown
     const volatile = computer.volatileProps(dbId);
     const overrides = new Map<string, Override>();
     if (volatile.size > 0) for (const r of candidates) overrides.set(r.id, computer.evaluate(dbId, r, { now, tz: common.tz, only: volatile }));
-    await vis.load(ctx.d1, by, aclsOf(store, db.schema, candidates, overrides));
+    await vis.load(ctx.d1, by, aclsOf(store, db.schema, candidates, overrides), emailsReadOf(store, candidates, overrides));
 
     const shown = new Map<string, Shown>();
     const rows: QueryRow[] = [];
@@ -755,15 +813,17 @@ export function readRows(
     ];
     let listable: Set<string> | undefined;
     const knownAcls = cached.flatMap(({ db, row }) => [...aclsOf(store, db.schema, [row])]);
+    const knownPeople = agent ? [] : emailsReadOf(store, cached.map((c) => c.row));
     let found: (PageRowOut & { parent_id: string | null; kind: string })[] = [];
     const { ensured, comp } = await load(ctx, by, [...new Set(cached.map((c) => c.db.id))], vis, {
-      pre, acls: knownAcls,
+      pre, acls: knownAcls, people: knownPeople,
       more: (res) => {
         found = (res[0]?.results ?? []) as typeof found;
         if (agent) listable = listableOf(ctx, res[1]);
         return found.filter((r) => r.kind === 'row' && r.parent_id).map((r) => r.parent_id!);
       },
     });
+    if (listable) vis.listAll(listable);
     await catchUp(ctx, ensured, comp, SYSTEM);
     computer.touchAll(comp);
 
@@ -786,7 +846,9 @@ export function readRows(
       picked.push({ db, row, override: computer.evaluate(db.id, row, { now, tz: common.tz }) });
     }
     const acls = new Set<string>();
+    const people = new Set<string>();
     for (const p of picked) {
+      for (const id of emailsReadOf(store, [p.row], p.override ? new Map([[p.row.id, p.override]]) : undefined)) people.add(id);
       acls.add(p.db.page.acl_id);
       for (const t of targetsOf(p.db.schema)) {
         const acl = store.get(t)?.page.acl_id;
@@ -794,7 +856,7 @@ export function readRows(
       }
       for (const a of aclsOf(store, p.db.schema, [p.row], p.override ? new Map([[p.row.id, p.override]]) : undefined)) acls.add(a);
     }
-    await vis.load(d1, by, acls);
+    await vis.load(d1, by, acls, people);
     const visible = picked.filter((p) => vis.rank(p.row.acl_id) > 0);
     const first = visible[0];
     if (!first) {

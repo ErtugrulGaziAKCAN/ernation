@@ -44,7 +44,14 @@ export type EvalCtx = {
   now: number;
   tz: string;
   page(id: string): EvalRow | null;
-  user(id: string): { name: string; email: string } | null;
+  /** A person's name (name(), a person as text); null for an unknown id. Names are shown to every reader (P4-R65). */
+  user(id: string): { name: string } | null;
+  /**
+   * A person's email (email()); null for an unknown id. Unlike names, an email is shown only to
+   * readers who may list that person (P4-R67): the host records whom it was asked about, unknown
+   * ids included, and masks the value for any other reader.
+   */
+  email(id: string): string | null;
   propValue(row: EvalRow, propId: string): Computed;
   budget: StepBudget;
 };

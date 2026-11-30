@@ -15,7 +15,7 @@ import {
   type Schema,
   type TypeEnv,
 } from '@ernation/shared';
-import type { CachedRow, DbCache, DbCacheStore } from './cache';
+import { emailEntry, type CachedRow, type DbCache, type DbCacheStore } from './cache';
 
 // Formulas and rollups at write time (spec §4, §5; Plan 4 Task 6), inside the Workspace DO. A
 // write hands `recompute` the rows whose values changed; it evaluates every formula and rollup of
@@ -52,7 +52,7 @@ const CYCLE: Computed = { t: 'error', code: 'cycle' };
 /** A row a write is about to change or create, before D1 has it (rowId → its database and the row as it will be). */
 export type Overlay = Map<string, { db: string; row: CachedRow }>;
 
-/** rowId → propId → the other rows that value's evaluation read (P4-R24). */
+/** rowId → propId → the other rows that value's evaluation read (P4-R24), and the people whose emails it read (cache.ts `emailEntry`, P4-R67). */
 export type Touched = Map<string, Map<string, Set<string>>>;
 
 export type Recomputed = {
@@ -483,6 +483,12 @@ class Run {
         return at ? { id, db: at.db } : null;
       },
       user: (id) => this.computer.users.get(id) ?? null,
+      // Whose email the run read joins its touched set, unknown ids too (P4-R67): a reader who may
+      // not list one of them gets `restricted`, so a hidden person reads as an unknown one.
+      email: (id) => {
+        touched.add(emailEntry(id));
+        return this.computer.users.get(id)?.email ?? null;
+      },
       propValue: (r, pid) => {
         if (r.id === row.id) {
           const mine = own(pid);

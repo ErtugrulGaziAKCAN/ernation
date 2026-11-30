@@ -23,7 +23,7 @@ import { pageIcon } from '../pages/write';
 import { pageJson } from '../pages/tree';
 import { listableUserSql } from '../users/routes';
 import { addressesStmt, addressOf, type AddressRow } from './address';
-import { aclsOf, parentItemOf, type CachedRow, type DbCache, type DbCacheStore, type Ensured } from './cache';
+import { aclsOf, emailsReadOf, parentItemOf, type CachedRow, type DbCache, type DbCacheStore, type Ensured } from './cache';
 import type { Computer, Overlay } from './compute';
 import { mirror } from './relations';
 import { ok, refuse, type DbResult } from './result';
@@ -79,7 +79,12 @@ export type Presenter = (
   schema: Schema,
   /** The writer's rank on ACLs the write's read batch already looked up. */
   known: ReadonlyMap<string, number>,
+  /** Whom of the people the write's read batch asked about the writer may list (emails values read, P4-R67). */
+  people: KnownPeople,
 ) => Promise<RowOut[]>;
+
+/** People a read batch asked about (P4-R67): `listable` holds those of `asked` the caller may list. */
+export type KnownPeople = { asked: Iterable<string>; listable: ReadonlySet<string> };
 
 /** The caller's rank on `acls`: one row per ACL they can see (what masking reads, query.ts). */
 export function aclRanksStatement(d1: D1Database, by: Caller, acls: string[]): D1PreparedStatement {
@@ -151,9 +156,10 @@ function present(
   rows: CachedRow[],
   vouched: { acl: string; rank: number },
   known: ReadonlyMap<string, number>,
+  people: KnownPeople,
   schema: Schema = db.schema,
 ): Promise<RowOut[]> {
-  if (ctx.present) return ctx.present(by, db, rows, vouched, schema, known);
+  if (ctx.present) return ctx.present(by, db, rows, vouched, schema, known, people);
   return Promise.resolve(rows.map((r) => rowOut(db, r, levelOf(vouched.rank), schema)));
 }
 
@@ -257,6 +263,20 @@ function answerAcls(store: DbCacheStore, rows: { row: CachedRow; schema: Schema 
     if (f) for (const a of aclsOf(store, f.db.schema, [f.row])) out.add(a);
   }
   if (own !== undefined) out.delete(own);
+  return [...out];
+}
+
+/**
+ * The people whose emails the answer's values read, as far as the cache knows before the write
+ * (answerAcls' rows and referenced pages; P4-R67): which of them the writer may list rides in the
+ * write's read batch. A value that reads a new email after the write is looked up when presented.
+ */
+function answerPeople(store: DbCacheStore, rows: CachedRow[], refIds: string[]): string[] {
+  const out = emailsReadOf(store, rows);
+  for (const id of refIds) {
+    const f = store.findRow(id);
+    if (f) for (const p of emailsReadOf(store, [f.row])) out.add(p);
+  }
   return [...out];
 }
 
@@ -607,7 +627,8 @@ export function createRows(ctx: RowsCtx, by: Caller, dbId: string, raw: unknown,
     }
     const named = opts.agent ? agentRefs(inputs.flatMap((i) => Object.values(i.values ?? {}))) : { ids: [], addresses: [] };
     const refIds = [...idsIn(inputs.flatMap((i) => Object.values(i.values ?? {})), inputs.map((i) => i.after)), ...named.ids];
-    const others = refStatements(ctx.d1, by, refIds, undefined, opts.agent ? { addresses: named.addresses } : undefined);
+    const people = opts.agent ? [] : answerPeople(ctx.store, [], refIds);
+    const others = refStatements(ctx.d1, by, refIds, undefined, opts.agent ? { addresses: named.addresses } : undefined, people);
     const { access, others: res, ensured, comp, ranks } = await read(ctx, by, dbId, [dbId], others, answerAcls(ctx.store, [], refIds, ctx.store.get(dbId)?.page.acl_id), {
       users: opts.agent !== undefined,
     });
@@ -679,7 +700,7 @@ export function createRows(ctx: RowsCtx, by: Caller, dbId: string, raw: unknown,
     const known = knownRanks(ranks, refs);
     const shown = opts.agent
       ? await presentAgent(ctx, by, ctx.store.get(dbId) ?? db, list, vouched, known, opts.agent.origin, new Set(refs.accounts.map((a) => a.id)), draft.schema)
-      : await present(ctx, by, ctx.store.get(dbId) ?? db, list, vouched, known, draft.schema);
+      : await present(ctx, by, ctx.store.get(dbId) ?? db, list, vouched, known, { asked: [...refIds, ...people], listable: refs.users }, draft.schema);
     const rowsJson = shown.map((r) => JSON.stringify(r));
     const pagesJson = opts.pages ? `,"pages":[${out.value.pages.join(',')}]` : '';
     return ok(`{"rows":[${rowsJson.join(',')}]${pagesJson}}`);
@@ -691,7 +712,14 @@ export function createRows(ctx: RowsCtx, by: Caller, dbId: string, raw: unknown,
  * write replaces) with the caller's rank on each, and which referenced ids are active accounts.
  * Always two statements (an empty list reads nothing).
  */
-function refStatements(d1: D1Database, by: Caller, ids: string[], before?: { row: string; props: string[] | null }, agent?: { addresses: string[] }): D1PreparedStatement[] {
+function refStatements(
+  d1: D1Database,
+  by: Caller,
+  ids: string[],
+  before?: { row: string; props: string[] | null },
+  agent?: { addresses: string[] },
+  people: string[] = [],
+): D1PreparedStatement[] {
   const list = JSON.stringify(ids);
   const cols = `p.id, p.parent_id, p.kind, p.trashed_at, p.acl_id, ${rankOnPageSql('p', '?1')} AS r`;
   const pages = before
@@ -704,12 +732,13 @@ function refStatements(d1: D1Database, by: Caller, ids: string[], before?: { row
     : d1.prepare(`SELECT ${cols} FROM pages p WHERE p.id IN (SELECT value FROM json_each(?2))`).bind(by.id, list);
   // The people a write may name: those the writer may list (list-users' set, P4-R65/P4-R66).
   // An agent's write reads the whole set (it names people by email, and its answer shows the
-  // emails of exactly these); the API's write looks up only the ids it was given.
+  // emails of exactly these); the API's write looks up only the ids it was given and `people`,
+  // whose emails its answer's values read (P4-R67).
   return [
     pages,
     agent
       ? d1.prepare(`SELECT u.id, u.name, u.email FROM users u WHERE ${listableUserSql('u', '?1', by.role)}`).bind(by.id)
-      : d1.prepare(`SELECT u.id, u.name, u.email FROM users u WHERE u.id IN (SELECT value FROM json_each(?1)) AND ${listableUserSql('u', '?2', by.role)}`).bind(list, by.id),
+      : d1.prepare(`SELECT u.id, u.name, u.email FROM users u WHERE u.id IN (SELECT value FROM json_each(?1)) AND ${listableUserSql('u', '?2', by.role)}`).bind(people.length ? JSON.stringify([...ids, ...people]) : list, by.id),
     // An agent's row addresses (GOREV-12), only those the writer can see, with their page columns.
     ...(agent?.addresses.length ? [addressesStmt(d1, agent.addresses, by.id)] : []),
   ];
@@ -756,7 +785,8 @@ export function writeValues(ctx: RowsCtx, by: Caller, rowId: string, raw: unknow
     // agent's names: every array value of the row).
     const keyIds = opts.agent ? (cached ? Object.keys(raw).map((k) => propByName(cached.db.schema, k)?.id ?? k) : null) : Object.keys(raw);
     const relKeys = keyIds === null ? null : keyIds.filter((k) => !cached || cached.db.schema.properties.some((p) => p.id === k && p.type === 'relation'));
-    const others = refStatements(ctx.d1, by, refIds, relKeys === null || relKeys.length ? { row: rowId, props: relKeys } : undefined, opts.agent ? { addresses: named.addresses } : undefined);
+    const people = cached && !opts.agent ? answerPeople(ctx.store, [cached.row], refIds) : [];
+    const others = refStatements(ctx.d1, by, refIds, relKeys === null || relKeys.length ? { row: rowId, props: relKeys } : undefined, opts.agent ? { addresses: named.addresses } : undefined, people);
     const acls = cached ? answerAcls(ctx.store, [{ row: cached.row, schema: cached.db.schema }], refIds, cached.row.acl_id) : [];
     const { access, others: res, ensured, comp, ranks } = await read(ctx, by, rowId, cached ? [cached.db.id] : [], others, acls, { users: opts.agent !== undefined });
     const refusal = rowRefusal(access);
@@ -773,9 +803,10 @@ export function writeValues(ctx: RowsCtx, by: Caller, rowId: string, raw: unknow
     const known = knownRanks(ranks, refs);
     const agent = opts.agent;
     const listable = new Set(refs.accounts.map((a) => a.id));
+    const asked: KnownPeople = { asked: [...refIds, ...people], listable: refs.users };
     /** The row as the answer shows it: the API's shape, or an agent's. */
     const shownRow = async (r: CachedRow, d: DbCache, schema?: Schema) =>
-      agent ? (await presentAgent(ctx, by, d, [r], vouched, known, agent.origin, listable, schema))[0]! : (await present(ctx, by, d, [r], vouched, known, schema))[0]!;
+      agent ? (await presentAgent(ctx, by, d, [r], vouched, known, agent.origin, listable, schema))[0]! : (await present(ctx, by, d, [r], vouched, known, asked, schema))[0]!;
     if (opts.ifUnchangedSince !== undefined && row.props_edited_at !== null && opts.ifUnchangedSince < row.props_edited_at) {
       const current = await shownRow(row, db);
       return { ok: false, status: 409, code: 'page_conflict', params: { edited_at: row.props_edited_at }, extra: { current_properties: (current as { properties?: unknown; values?: unknown })[agent ? 'properties' : 'values'] } };

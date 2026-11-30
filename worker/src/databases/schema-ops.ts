@@ -23,6 +23,7 @@ import {
   type StatusConfig,
 } from '@ernation/shared';
 import { pageAccess, rankOf, rankOnPageSql, UUID } from '../acl/acl';
+import { listableUserSql } from '../users/routes';
 import { insertChangesSql, SEQ_BASE } from '../changes';
 import { parentItemOf, type DbCacheStore } from './cache';
 import { formulaCycles } from './compute';
@@ -160,7 +161,8 @@ type Work = {
 };
 
 type DbRead = { id: string; schema: string; views: string; version: number; title: string; trashed_at: number | null; locked: number; r: number; uid_prefix?: string | null };
-type UserRead = { id: string; name: string; email: string; status: string; disabled_at: number | null };
+/** An account; `listable`: 1 when the actor may list it (list-users' set, P4-R64). */
+type UserRead = { id: string; name: string; email: string; listable: number | null };
 type RowRead = {
   id: string; created_at: number; created_by: string; edited_at: number; edited_by: string; unique_num: number | null; props: string | null; computed: string | null;
 };
@@ -282,8 +284,8 @@ export async function updateSchema(
     );
     at.users = extra.length;
     // Every account: a cell keeps a disabled member's name (display, ids). Only text → people
-    // picks among the active ones (convertRows).
-    extra.push(d1.prepare(`SELECT id, name, email, status, disabled_at FROM users`));
+    // picks, and only among the people the actor may list (`listable`, convertRows).
+    extra.push(d1.prepare(`SELECT u.id, u.name, u.email, ${listableUserSql('u', '?1', by.role)} AS listable FROM users u`).bind(by.id));
   }
   if (prefixes.size > 0) {
     at.prefixes = extra.length;
@@ -809,11 +811,13 @@ function convertRows(ctx: Ctx, from: PropertyDef, to: PropertyDef): void {
   const optionsByName = new Map<string, Option>();
   const hasOptions = to.type === 'select' || to.type === 'multi_select' || to.type === 'status';
   if (hasOptions) for (const o of to.config.options) optionsByName.set(o.name, o);
-  // Matching names to people (text → people) picks only active, enabled accounts (spec §7: pending
-  // ones are seen nowhere); every other conversion reads names and ids of every account, so a
-  // disabled member's name or a disabled creator survives.
+  // Matching names and emails to people (text → people) picks only among the people the actor may
+  // list (P4-R64; list-users' set: active members for a member, the people of the pages shared with
+  // a guest), so a hidden or pending account matches exactly as an unknown one: not at all. Every
+  // other conversion reads names and ids of every account, so a disabled member's name or a
+  // disabled creator survives.
   const picksByName = to.type === 'people' && from.type !== 'created_by' && from.type !== 'last_edited_by';
-  const users = picksByName ? ctx.users.filter((u) => u.status === 'active' && u.disabled_at === null) : ctx.users;
+  const users = picksByName ? ctx.users.filter((u) => u.listable === 1) : ctx.users;
   const cctx: ConvertCtx = { newId: randomId, users, optionsByName, titles: ctx.titles };
   const created: Option[] = [];
   for (const r of ctx.rows.values()) {
