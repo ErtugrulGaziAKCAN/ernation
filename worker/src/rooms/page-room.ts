@@ -367,13 +367,14 @@ export class PageRoom extends YServer {
    * A writer's update would push the document over the in-memory cap: it is not applied, and the
    * connection becomes read-only for the rest of its life (an update dropped alone would leave a
    * gap in its Yjs clock, and the room would keep its later updates pending in memory). The client
-   * is told `too_large` and `readonly`; a version restore brings such a page back.
+   * is told `too_large` and `readonly` (with `full: true`); a version restore brings such a page back.
    */
   private refuseFull(connection: Connection): void {
     connection.setState((prev: unknown) => ({ ...(prev as object), full: true }));
     this.warnOnce('ROOM_DOC_CAP', String(this.docBytes));
     this.sendCustomMessage(connection, JSON.stringify({ type: 'too_large' }));
-    this.sendCustomMessage(connection, JSON.stringify({ type: 'readonly' }));
+    // `full`: the client drops its local copy of the refused edits (it could never be taken).
+    this.sendCustomMessage(connection, JSON.stringify({ type: 'readonly', full: true }));
   }
 
   /** Document updates applied so far (edits, server writes, undos; not the seed or a load): tells a server write whether anyone wrote after it. */

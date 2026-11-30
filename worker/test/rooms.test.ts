@@ -493,6 +493,7 @@ describe('the in-memory cap (F6)', () => {
     await until(async () => (await roomText(page)).includes('Küçük satır'), 3000, 'the small edit');
     type(a, 'Büyük ' + 'x'.repeat(60_000));
     await until(() => a.custom.some((m) => m.type === 'too_large') && a.custom.some((m) => m.type === 'readonly'), 3000, 'the refusal');
+    expect(a.custom.find((m) => m.type === 'readonly')).toEqual({ type: 'readonly', full: true });
     await a.roundTrip();
     expect(await roomText(page)).not.toContain('Büyük');
     // That connection writes nothing more (no gap in its Yjs clock is left pending in the room).
