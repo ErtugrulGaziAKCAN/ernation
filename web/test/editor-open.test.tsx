@@ -35,6 +35,7 @@ afterEach(async () => {
 
 type LiveEditor = {
   updateBlock: (id: string, update: unknown) => unknown;
+  undo: () => boolean;
   getBlock: (id: string) => Block | undefined;
   prosemirrorView: EditorView;
 };
@@ -195,6 +196,37 @@ function prepend(blocks: Block[], id: string, starts: string, text: string): Blo
 }
 
 const JS_CODE: Block = { id: 'codejs', type: 'codeBlock', props: { language: 'js', wrap: false, caption: '' }, content: [{ type: 'text', text: 'let a = 1;', styles: {} }], children: [] };
+
+describe('undo (Task 7)', () => {
+  it('⌘Z undoes this person’s edit once the editor is mounted, and leaves another person’s edit', async () => {
+    const blocks = [
+      { id: 'a', type: 'paragraph', props: { textColor: 'default', backgroundColor: 'default', textAlignment: 'left' }, content: [{ type: 'text', text: 'Bir', styles: {} }], children: [] },
+      { id: 'b', type: 'paragraph', props: { textColor: 'default', backgroundColor: 'default', textAlignment: 'left' }, content: [{ type: 'text', text: 'İki', styles: {} }], children: [] },
+    ] as unknown as Block[];
+    const { server } = await openPage(blocks, { editable: false });
+    // Editable once the room synced (PageEditor): the view is set up again.
+    const doc = (current!.prosemirrorView.state.plugins.find((p) => (p as unknown as { key: string }).key.startsWith('y-sync'))!.getState(current!.prosemirrorView.state) as { doc: Y.Doc }).doc;
+    await act(async () => root!.render(<Editor doc={doc} editable />));
+    await settle();
+    await act(async () => void current!.updateBlock('a', { content: 'Bir yazdım' }));
+    await settle();
+    // Another person types meanwhile (an update from the room).
+    const other = new Y.Doc();
+    Y.applyUpdate(other, Y.encodeStateAsUpdate(server));
+    other.on('update', (u: Uint8Array) => Y.applyUpdate(server, u));
+    const client = (current!.prosemirrorView.state.plugins.find((p) => (p as unknown as { key: string }).key.startsWith('y-sync'))!.getState(current!.prosemirrorView.state) as { doc: Y.Doc }).doc;
+    server.on('update', (u: Uint8Array, origin: unknown) => origin !== 'client' && Y.applyUpdate(client, u, 'room'));
+    other.transact(() => writeBlocks(other, [blocks[0]!, { ...blocks[1]!, content: [{ type: 'text', text: 'İki o yazdı', styles: {} }] } as Block].slice(1), 'append'));
+    await settle();
+    let undone = false;
+    await act(async () => void (undone = current!.undo()));
+    await settle();
+    expect(undone).toBe(true);
+    const texts = readBlocks(server).map((b) => (b.content as { text: string }[] | undefined)?.map((c) => c.text).join('') ?? '');
+    expect(texts[0]).toBe('Bir');
+    expect(texts).toContain('İki o yazdı');
+  });
+});
 
 describe('editing our blocks', () => {
   it.each([

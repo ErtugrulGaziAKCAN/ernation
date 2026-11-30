@@ -9,6 +9,7 @@ import { mermaid } from './blocks/mermaid';
 import { pageLink } from './blocks/page-link';
 import { subpage } from './blocks/subpage';
 import { toc } from './blocks/toc';
+import { notionQuote } from './markdown-rules';
 import { bookmark, pdf } from './placeholders';
 
 // The editor's block schema: BlockNote's default blocks with toggle headings (parity 2.6
@@ -57,6 +58,7 @@ export const editorSchema = withMultiColumn(
     blockSpecs: {
       ...defaultBlockSpecs,
       checkListItem: labelledCheckList(),
+      quote: notionQuote(),
       heading: createHeadingBlockSpec({ allowToggleHeadings: true }),
       codeBlock: createCodeBlock(),
       image: withProps(defaultBlockSpecs.image, { alt: { default: '' }, link: { default: '' } }),

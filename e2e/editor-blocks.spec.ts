@@ -86,7 +86,7 @@ test('each custom block renders from seeded content', async () => {
       '$$',
       '\\int_0^1 x\\,dx = \\frac{1}{2}',
       '$$',
-      'Satır içi $e^{i\\pi}+1=0$ denklem, <mention-user id="u-1">Ayşe Yılmaz</mention-user>, <mention-page id="' + target + '">eski ad</mention-page> ve <mention-date start="2026-11-30"/>.',
+      'Satır içi $e^{i\\pi}+1=0$ denklem, <mention-user id="u-1">Ayşe Yılmaz</mention-user>, <mention-page id="' + target + '">eski ad</mention-page> ve <mention-date start="2026-03-14"/>.',
       '```mermaid',
       'graph TD',
       '  A["Başla"] --> B["Bitir"]',
@@ -117,7 +117,7 @@ test('each custom block renders from seeded content', async () => {
   const mentions = bodyOf(owner).getByTestId('mention');
   await expect(mentions.nth(0)).toHaveText('@Ayşe Yılmaz');
   await expect(mentions.nth(1)).toContainText('Hedef sayfa');
-  await expect(mentions.nth(2)).toHaveText('@30 Kasım 2026');
+  await expect(mentions.nth(2)).toHaveText('@14 Mart 2026');
   // Page link and subpage: icon and title from the tree, not the stored label.
   const links = bodyOf(owner).getByTestId('page-link-block');
   await expect(links.nth(0)).toContainText('🎯');
@@ -218,7 +218,7 @@ test('table header row, cell color and merge persist after reload', async () => 
   // Header row off from the table's handle menu, then "Sayfaya sığdır".
   const handle = await dragHandle(owner, table);
   await handle.click();
-  await owner.getByRole('menuitem', { name: 'Başlık satırı' }).click();
+  await owner.getByRole('menuitemcheckbox', { name: 'Başlık satırı' }).click();
   await expect(table.locator('th')).toHaveCount(0);
 
   // A cell background from the cell menu.
@@ -252,7 +252,7 @@ test('fit to page width clears every column width', async () => {
   const table = block(owner, 'table');
   const handle = await dragHandle(owner, table);
   await handle.click();
-  await owner.getByRole('menuitem', { name: 'Sayfaya sığdır' }).click();
+  await owner.getByRole('menuitemcheckbox', { name: 'Sayfaya sığdır' }).click();
   await expect.poll(async () => ((await blocksOf(id))[0]!.content as { columnWidths: unknown[] }).columnWidths).toEqual([null, null, null]);
 });
 

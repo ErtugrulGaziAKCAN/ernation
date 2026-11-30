@@ -79,6 +79,27 @@ const editorPairs: { name: string; fg: string; bg: string[]; min: number }[] = [
   { name: '"Erişilemeyen sayfa": text-tertiary on page bg', fg: 'text-tertiary', bg: ['bg'], min: 4.5 },
   { name: 'mention "@": text-secondary on page bg', fg: 'text-secondary', bg: ['bg'], min: 4.5 },
   { name: 'callout text on its default gray background', fg: 'text', bg: ['gray-bg'], min: 4.5 },
+  // Menus, toolbar and block selection (Task 7: SlashMenu, BlockMenu, Toolbar, selection.ts).
+  { name: 'slash / mention row title: text on menu-bg', fg: 'text', bg: ['menu-bg'], min: 4.5 },
+  { name: 'slash row title highlighted: text on bg-hover', fg: 'text', bg: ['bg-hover'], min: 4.5 },
+  { name: 'slash row subtitle: text-secondary on menu-bg', fg: 'text-secondary', bg: ['menu-bg'], min: 4.5 },
+  { name: 'slash row subtitle highlighted: text-secondary on bg-hover', fg: 'text-secondary', bg: ['bg-hover'], min: 4.5 },
+  { name: 'slash group heading: text-secondary on menu-bg', fg: 'text-secondary', bg: ['menu-bg'], min: 4.5 },
+  { name: 'slash "no results": text-secondary on menu-bg', fg: 'text-secondary', bg: ['menu-bg'], min: 4.5 },
+  { name: 'slash icon box: text-secondary on page bg', fg: 'text-secondary', bg: ['bg'], min: 4.5 },
+  { name: 'block menu search: text on input-bg', fg: 'text', bg: ['input-bg'], min: 4.5 },
+  { name: 'block menu search placeholder: text-tertiary on input-bg', fg: 'text-tertiary', bg: ['input-bg'], min: 3 },
+  { name: 'block menu shortcut hint: text-tertiary on menu-bg', fg: 'text-tertiary', bg: ['menu-bg'], min: 4.5 },
+  { name: 'block menu shortcut hint hovered: text-tertiary on bg-hover', fg: 'text-tertiary', bg: ['bg-hover'], min: 4.5 },
+  { name: 'colour swatch "A" (default): text on menu-bg', fg: 'text', bg: ['menu-bg'], min: 4.5 },
+  { name: 'selected block text: text on drop-inside over page bg', fg: 'text', bg: ['bg', 'drop-inside'], min: 4.5 },
+  { name: 'page picker active option: text on bg-hover', fg: 'text', bg: ['bg-hover'], min: 4.5 },
+  ...COLORS.filter((c) => c !== 'teal').flatMap((c) => [
+    { name: `colour swatch "A": ${c}-text on menu-bg`, fg: `${c}-text`, bg: ['menu-bg'], min: 4.5 },
+    // The swatch is a hidden graphic beside its named row (non-text contrast, 3:1) when the row is hovered.
+    { name: `colour swatch "A" (graphic): ${c}-text on bg-hover`, fg: `${c}-text`, bg: ['bg-hover'], min: 3 },
+    { name: `colour swatch "A": text on ${c}-bg`, fg: 'text', bg: [`${c}-bg`], min: 4.5 },
+  ]),
   ...COLORS.flatMap((c) => [
     { name: `${c} block text on page bg`, fg: `${c}-text`, bg: ['bg'], min: 4.5 },
     { name: `text on ${c} block background`, fg: 'text', bg: [`${c}-bg`], min: 4.5 },

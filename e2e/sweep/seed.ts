@@ -18,8 +18,12 @@ export const TITLES = {
   editor: 'Proje Notları',
   locked: 'Kilitli Not',
   allBlocks: 'Tüm Bloklar',
+  menus: 'Menü Denemesi',
 } as const;
 export type PageKey = keyof typeof TITLES;
+
+/** The body of a menus page: a heading, a line to select, a line to paste on and one to type on. */
+export const MENUS_BODY = ['# Haftalık plan', 'Toplantı notları burada duruyor.', 'Bağlantı yapıştırılacak satır:', 'Yazma satırı:'].join('\n\n');
 
 export type Person = 'owner' | 'member' | 'guest';
 export type Seed = {
@@ -36,6 +40,7 @@ export type Seed = {
   editor: string;
   locked: string;
   allBlocks: string;
+  menus: string;
 };
 
 const STATE = join(__dirname, '..', '.state');

@@ -70,3 +70,37 @@ export function setHeaderRow(editor: EditorLike, id: string, on: boolean) {
 export function setHeaderColumn(editor: EditorLike, id: string, on: boolean) {
   setHeaders(editor, id, { ...tableHeaders(editor, id), col: on });
 }
+
+/** The parts of prosemirror-tables' CellSelection the fills read. */
+type CellSelectionLike = { forEachCell(f: (cell: PMNode, pos: number) => void): void };
+
+/**
+ * ⌘/Ctrl+R and ⌘/Ctrl+D in a simple table (parity 2.8 "Kısayollar: düzen"): the first selected
+ * cell of each row (right) or of each column (down) is copied into the other selected cells.
+ * The cells are read from the document now; only their content changes.
+ */
+export function fillCells(tr: Transaction, sel: CellSelectionLike, dir: 'right' | 'down'): boolean {
+  const cells: { cell: PMNode; pos: number; row: number; col: number }[] = [];
+  sel.forEachCell((cell, pos) => {
+    const $pos = tr.doc.resolve(pos);
+    cells.push({ cell, pos, row: $pos.before(), col: $pos.index() });
+  });
+  if (cells.length < 2) return false;
+  const lines = new Map<number, typeof cells>();
+  for (const c of cells) {
+    const k = dir === 'right' ? c.row : c.col;
+    lines.set(k, [...(lines.get(k) ?? []), c]);
+  }
+  let changed = false;
+  for (const line of lines.values()) {
+    line.sort((a, b) => a.pos - b.pos);
+    const [source, ...rest] = line;
+    for (const target of rest) {
+      const from = tr.mapping.map(target.pos + 1);
+      const to = tr.mapping.map(target.pos + target.cell.nodeSize - 1);
+      tr.replaceWith(from, to, source!.cell.content);
+      changed = true;
+    }
+  }
+  return changed;
+}

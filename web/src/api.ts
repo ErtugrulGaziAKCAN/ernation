@@ -161,6 +161,9 @@ export const api = {
   createPage: (parent: ParentRef, opts: { title?: string; icon?: string; after?: After } = {}) =>
     request<{ page: PageFull }>('POST', '/api/pages', { parent, ...opts }).then((r) => r.page),
   getPage: (id: string) => request<{ page: PageDetail }>('GET', `/api/pages/${id}`).then((r) => r.page),
+  /** PUT /api/pages/:id/content: replace or append the body (blocks in BlockNote JSON, or ErNation markdown). */
+  putContent: (id: string, body: { mode: 'replace' | 'append'; blocks?: unknown[]; markdown?: string }) =>
+    request<{ edited_at: number }>('PUT', `/api/pages/${id}/content`, body),
   patchPage: (id: string, fields: PagePatch) => request<{ page: PageDetail }>('PATCH', `/api/pages/${id}`, fields).then((r) => r.page),
   movePage: (id: string, parent: ParentRef, after?: After) =>
     request<{ page: PageFull }>('POST', `/api/pages/${id}/move`, after === undefined ? { parent } : { parent, after }).then((r) => r.page),

@@ -1,8 +1,8 @@
 import { expect, type Page } from '@playwright/test';
 import { en } from '../../web/src/i18n/en';
 import { tr, type Messages } from '../../web/src/i18n/tr';
-import { OWNER } from '../helpers';
-import { TITLES, type PageKey, type Person, type Seed } from './seed';
+import { apiIn, OWNER } from '../helpers';
+import { MENUS_BODY, TITLES, type PageKey, type Person, type Seed } from './seed';
 
 // Every screen of the app the sweep visits, and how to get there from a
 // fresh load. Each matrix cell (theme × language × size) opens every screen
@@ -82,6 +82,25 @@ async function allBlocksPage(page: Page, { seed }: Ctx) {
   const body = page.getByTestId('editor-body');
   await expect(body.getByTestId('equation').locator('.katex-display')).toBeVisible();
   await expect(body.getByTestId('mermaid')).toHaveAttribute('data-state', 'drawn', { timeout: 15_000 });
+}
+
+/**
+ * A fresh page for a menu screen, under the seeded menus page: the cells run in parallel and
+ * each menu screen types into its page, so no two of them share one. The caret is put at the
+ * end of `line` (a line of MENUS_BODY), the pointer off the blocks.
+ */
+async function menusPage(page: Page, { seed }: Ctx, line: string) {
+  await page.goto('/');
+  await expect(sidebar(page)).toBeVisible({ timeout: 15_000 });
+  const id = (await apiIn<{ page: { id: string } }>(page, 'POST', '/api/pages', { parent: { kind: 'page', id: seed.menus }, title: TITLES.menus })).page.id;
+  await apiIn(page, 'PUT', `/api/pages/${id}/content`, { mode: 'replace', markdown: MENUS_BODY });
+  await page.goto(`/p/${id}`);
+  await expect(page.getByTestId('page-editor')).toHaveAttribute('data-synced', 'true', { timeout: 15_000 });
+  const block = page.getByTestId('editor-body').locator('.bn-block-content', { hasText: line }).first();
+  await expect(block.locator('.bn-inline-content')).toHaveText(line);
+  const box = (await block.boundingBox())!;
+  // The block's far right, past the text, puts the caret at the line's end (End only scrolls on a Mac).
+  await block.click({ position: { x: box.width - 4, y: box.height / 2 } });
 }
 
 /** A page id nobody has: the not-found view, and no page title. */
@@ -333,6 +352,83 @@ export const SCREENS: Screen[] = [
       // The pointer leaves the block, so the side menu it showed goes away.
       await page.mouse.move(4, 4);
       await expect(page.locator('.bn-side-menu').first()).toBeHidden();
+    },
+  },
+  // ---- editor menus (Plan 3 Task 7) ----
+  {
+    name: 'slash-menu',
+    who: 'owner',
+    open: async (page, ctx) => {
+      await menusPage(page, ctx, 'Yazma satırı:');
+      await page.keyboard.type('/');
+      const menu = page.getByTestId('suggestion-menu');
+      await expect(menu.getByRole('group', { name: ctx.m.editor.slash.groups.basic })).toBeVisible();
+      await page.mouse.move(4, 4);
+    },
+  },
+  {
+    name: 'slash-menu-colors',
+    who: 'owner',
+    open: async (page, ctx) => {
+      await menusPage(page, ctx, 'Yazma satırı:');
+      await page.keyboard.type('/');
+      const menu = page.getByTestId('suggestion-menu');
+      await expect(menu).toBeVisible();
+      // The last row (PageDown): the colours group scrolls into view.
+      await page.keyboard.press('PageDown');
+      await expect(menu.getByRole('group', { name: ctx.m.editor.slash.groups.colors })).toBeInViewport();
+      await page.mouse.move(4, 4);
+    },
+  },
+  {
+    name: 'block-menu',
+    who: 'owner',
+    open: async (page, ctx) => {
+      await menusPage(page, ctx, 'Toplantı notları burada duruyor.');
+      await page.getByTestId('editor-body').locator('.bn-block-content', { hasText: 'Toplantı notları' }).hover();
+      await page.locator('.bn-side-menu .ern-side-handle').click();
+      const menu = page.getByRole('dialog', { name: ctx.m.editor.blockMenu.label });
+      await expect(menu.getByRole('textbox', { name: ctx.m.editor.blockMenu.search })).toBeFocused();
+      await menu.getByRole('menuitem', { name: ctx.m.editor.blockMenu.turnInto }).click();
+      await expect(page.getByRole('menu', { name: ctx.m.editor.blockMenu.turnInto })).toBeVisible();
+    },
+  },
+  {
+    name: 'selection-toolbar',
+    who: 'owner',
+    open: async (page, ctx) => {
+      await menusPage(page, ctx, 'Toplantı notları burada duruyor.');
+      await page.getByTestId('editor-body').getByText('Toplantı notları burada duruyor.').dblclick();
+      const bar = page.locator('.ern-toolbar');
+      await expect(bar.getByRole('button', { name: ctx.m.editor.toolbar.bold, exact: true })).toBeVisible();
+      await page.mouse.move(4, 4);
+    },
+  },
+  {
+    name: 'mention-menu',
+    who: 'owner',
+    open: async (page, ctx) => {
+      await menusPage(page, ctx, 'Yazma satırı:');
+      await page.keyboard.type('@');
+      const menu = page.getByTestId('suggestion-menu');
+      await expect(menu.getByRole('group', { name: ctx.m.editor.mention.people })).toBeVisible();
+      await expect(menu.getByRole('group', { name: ctx.m.editor.mention.dates })).toBeAttached();
+      await page.mouse.move(4, 4);
+    },
+  },
+  {
+    name: 'url-paste-menu',
+    who: 'owner',
+    open: async (page, ctx) => {
+      await menusPage(page, ctx, 'Bağlantı yapıştırılacak satır:');
+      await page.getByTestId('editor-body').evaluate((el) => {
+        const dt = new DataTransfer();
+        dt.setData('text/plain', 'https://example.test/rapor');
+        el.dispatchEvent(new ClipboardEvent('paste', { clipboardData: dt, bubbles: true, cancelable: true }));
+      });
+      const menu = page.getByRole('menu', { name: ctx.m.editor.paste.label });
+      await expect(menu.getByRole('menuitem', { name: ctx.m.editor.paste.keepLink })).toBeFocused();
+      await page.mouse.move(4, 4);
     },
   },
   {

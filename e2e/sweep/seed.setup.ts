@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import { blocksToMarkdown } from '../../shared/src/blocks';
 import { ALL_BLOCKS } from '../../shared/test/fixtures/all-blocks';
 import { apiIn, joinViaUi, MEMBER, OWNER, row, secret, sidebar } from '../helpers';
-import { GUEST, LONG_TEAMSPACE, SEED_FILE, stateFile, TITLES, type Seed } from './seed';
+import { GUEST, LONG_TEAMSPACE, MENUS_BODY, SEED_FILE, stateFile, TITLES, type Seed } from './seed';
 
 // The sweep's one rich workspace, made once per run on the fresh local D1 of
 // e2e/serve.mjs: an owner, a member and a guest; three teamspaces (open,
@@ -127,7 +127,10 @@ test('seed the sweep workspace', async ({ browser }) => {
   await ctx.storageState({ path: stateFile('owner') });
   await memberCtx.storageState({ path: stateFile('member') });
   await guestCtx.storageState({ path: stateFile('guest') });
-  const seed: Seed = { clientId, redirect: REDIRECT, genel, closed, tree, child, plan, long, privatePage, shared, editor, locked, allBlocks };
+  // The editor menus' page (Plan 3 Task 7): each menu screen types into a fresh child of it.
+  const menus = await page({ kind: 'teamspace', id: genel }, TITLES.menus, '🧭');
+  await write(menus, MENUS_BODY);
+  const seed: Seed = { clientId, redirect: REDIRECT, genel, closed, tree, child, plan, long, privatePage, shared, editor, locked, allBlocks, menus };
   writeFileSync(SEED_FILE, JSON.stringify(seed, null, 2));
   await Promise.all([ctx.close(), memberCtx.close(), guestCtx.close()]);
 });

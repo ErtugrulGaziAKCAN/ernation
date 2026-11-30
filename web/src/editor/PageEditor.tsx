@@ -4,12 +4,11 @@ import '@fontsource/source-serif-4/600.css';
 import '@fontsource/source-serif-4/700.css';
 import 'katex/dist/katex.min.css';
 import './editor.css';
-import { combineByGroup, filterSuggestionItems } from '@blocknote/core';
+import { SideMenuExtension } from '@blocknote/core/extensions';
 import type { CollaborationUser } from '@blocknote/core/yjs';
 import { BlockNoteView } from '@blocknote/mantine';
-import { getDefaultReactSlashMenuItems, SideMenuController, SuggestionMenuController, useCreateBlockNote } from '@blocknote/react';
-import { getMultiColumnSlashMenuItems } from '@blocknote/xl-multi-column';
-import { useEffect, useMemo, useState, useSyncExternalStore } from 'react';
+import { EmojiPickerController, FormattingToolbarController, LinkToolbarController, SideMenuController, useCreateBlockNote } from '@blocknote/react';
+import { useCallback, useEffect, useState, useSyncExternalStore } from 'react';
 import type { PageDetail, TreePage } from '../api';
 import { useLocale, useT } from '../i18n';
 import { currentUser } from '../me';
@@ -17,11 +16,18 @@ import { applyMeta, clearRoomView, loadPage, setRoomView, usePageState } from '.
 import { refreshTree } from '../shell/tree-store';
 import { useResolvedTheme } from '../theme';
 import { avatarColor } from '../ui/avatar-model';
+import { setEditorHost, type AnyEditor } from './actions';
+import { EditorSideMenu } from './BlockMenu';
 import { EditorPageContext } from './blocks/page-ref';
-import { EditorSideMenu } from './blocks/table';
+import { caretRect, EditorPopups, type EditorPopup } from './EditorPopups';
+import { MentionMenus } from './mention-menus';
 import { editorOptions } from './options';
+import { pageIdOfUrl } from './paste';
+import { flashBlock } from './selection';
 import { openRoom, type Room } from './room';
+import { FLOATING_LAYER, SlashMenu } from './SlashMenu';
 import { StatusBanner } from './StatusBanner';
+import { Toolbar } from './Toolbar';
 
 // The page body (spec §6 Sayfa, §9): BlockNote bound to the page's live room. Everyone in the
 // room types into one Yjs document; other people's cursors show their name while they are
@@ -29,6 +35,9 @@ import { StatusBanner } from './StatusBanner';
 // a page opens. The room's state goes to page-state.ts, where the page view and the topbar
 // read it. Typing waits for the first sync, so an empty local document never competes with
 // the room's first block; after that, edits made while reconnecting merge when it is back.
+// Task 7 adds the menus: "/" (SlashMenu), "@" and "[[" (mention-menus), the gutter's "+" and
+// handle with the block menu (BlockMenu), the selection toolbar (Toolbar) and the floating
+// pickers they open (EditorPopups); a `#b-<block id>` address scrolls to that block and flashes it.
 
 const PALETTE = new Set(['gray', 'brown', 'orange', 'yellow', 'green', 'blue', 'purple', 'pink', 'red', 'teal']);
 
@@ -126,11 +135,31 @@ function LiveEditor({ room, pageId, editable }: { room: Room; pageId: string; ed
     [room, locale],
   );
 
-  const slashItems = useMemo(
-    () => async (query: string) =>
-      filterSuggestionItems(combineByGroup(getDefaultReactSlashMenuItems(editor), getMultiColumnSlashMenuItems(editor)), query),
-    [editor],
-  );
+  const [popup, setPopup] = useState<EditorPopup | null>(null);
+  const closePopup = useCallback(() => {
+    setPopup((p) => {
+      if (p?.kind === 'blockMenu') editor.getExtension(SideMenuExtension)?.unfreezeMenu();
+      return null;
+    });
+  }, [editor]);
+
+  // What the menus and shortcuts open: the pickers and menus drawn below.
+  useEffect(() => {
+    const ed = editor as unknown as AnyEditor;
+    const anchorOr = (a: Element | DOMRect | null) => a ?? caretRect(ed);
+    setEditorHost(ed, {
+      pageId,
+      openMove: (blockId, anchor) => setPopup({ kind: 'move', blockId, anchor: anchorOr(anchor) as HTMLElement | DOMRect }),
+      openPageLink: (blockId, anchor) => setPopup({ kind: 'pageLink', blockId, anchor: anchorOr(anchor) as HTMLElement | DOMRect }),
+      openBlockMenu: (blockId, anchor) => setPopup({ kind: 'blockMenu', blockId, anchor: anchorOr(anchor) as HTMLElement | DOMRect }),
+      openDatePicker: () => setPopup({ kind: 'date', anchor: caretRect(ed) }),
+      openToolbarMenu: (menu) => setPopup(menu),
+      openPastedUrl: (pasted) => setPopup({ kind: 'paste', pasted, anchor: caretRect(ed), pageId: pageIdOfUrl(pasted.url, location.origin) }),
+    });
+    return () => void setEditorHost(ed, null);
+  }, [editor, pageId]);
+
+  useBlockAnchor(editor as unknown as AnyEditor, synced);
 
   return (
     <div className="page-editor" data-testid="page-editor" data-synced={synced ? 'true' : 'false'}>
@@ -143,11 +172,41 @@ function LiveEditor({ room, pageId, editable }: { room: Room; pageId: string; ed
           className="ern-editor"
           slashMenu={false}
           sideMenu={false}
+          formattingToolbar={false}
+          linkToolbar={false}
+          emojiPicker={false}
         >
-          <SuggestionMenuController triggerCharacter="/" getItems={slashItems} />
-          <SideMenuController sideMenu={EditorSideMenu} />
+          <SlashMenu />
+          <MentionMenus />
+          <EmojiPickerController triggerCharacter=":" floatingUIOptions={FLOATING_LAYER} />
+          <FormattingToolbarController formattingToolbar={Toolbar} floatingUIOptions={FLOATING_LAYER} />
+          <LinkToolbarController floatingUIOptions={FLOATING_LAYER} />
+          <SideMenuController sideMenu={EditorSideMenu} floatingUIOptions={FLOATING_LAYER} />
         </BlockNoteView>
+        <EditorPopups editor={editor as unknown as AnyEditor} pageId={pageId} popup={popup} onClose={closePopup} />
       </EditorPageContext.Provider>
     </div>
   );
+}
+
+/**
+ * Opening `…/p/<id>#b-<block id>` (Bloğa bağlantı kopyala) scrolls to that block once the room
+ * synced and flashes it; so does a later change of the address's anchor on the same page.
+ */
+function useBlockAnchor(editor: AnyEditor, synced: boolean) {
+  useEffect(() => {
+    if (!synced) return;
+    const go = () => {
+      const m = /^#b-([\w-]+)$/.exec(location.hash);
+      const view = editor.prosemirrorView;
+      if (m && view) void flashBlock(view, m[1]!, !reducedMotion());
+    };
+    // The room's content may land a moment after the sync message.
+    const t = setTimeout(go, 50);
+    window.addEventListener('hashchange', go);
+    return () => {
+      clearTimeout(t);
+      window.removeEventListener('hashchange', go);
+    };
+  }, [editor, synced]);
 }
