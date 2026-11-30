@@ -81,9 +81,14 @@ export function useUnsynced(pageId: string | null): boolean {
 /**
  * The window (or the desktop app) asks before closing while any edit is unsynced: the browser
  * shows its own prompt; Electron emits `will-prevent-unload`, where the app asks (desktop main.js).
+ * A desktop shell that does not say it shows that dialog (`leaveGuard`, older builds) would only
+ * cancel the close silently, so there the window closes: the edits stay in the device copy and
+ * the next start sends them (N1).
  */
 export function onBeforeUnload(e: BeforeUnloadEvent) {
   if (pages.size === 0) return;
+  const desktop = typeof window === 'undefined' ? undefined : window.ernationDesktop;
+  if (desktop && desktop.leaveGuard !== true) return;
   e.preventDefault();
   e.returnValue = '';
 }

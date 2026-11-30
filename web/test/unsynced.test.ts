@@ -145,4 +145,30 @@ describe('the shell side', () => {
     markUnsynced('p1', { pending: false, atRisk: true });
     expect(hasUnsynced()).toBe(false);
   });
+
+  it('in the desktop app it blocks the unload only when the shell shows its own Stay/Leave dialog (leaveGuard); an older shell closes normally (N1)', () => {
+    const g = globalThis as unknown as { window?: unknown };
+    const had = 'window' in g;
+    const before = g.window;
+    const asked = () => {
+      const e = { preventDefault: vi.fn(), returnValue: undefined as unknown } as unknown as BeforeUnloadEvent;
+      onBeforeUnload(e);
+      return (e.preventDefault as ReturnType<typeof vi.fn>).mock.calls.length > 0;
+    };
+    markUnsynced('p2', { pending: true, atRisk: true });
+    try {
+      g.window = { ernationDesktop: { version: '0.1.0', platform: 'darwin', leaveGuard: true } };
+      expect(asked()).toBe(true);
+      // A shell without the dialog would cancel the unload silently: the window must close (the edits stay in the device copy).
+      g.window = { ernationDesktop: { version: '0.1.0', platform: 'darwin' } };
+      expect(asked()).toBe(false);
+      // A browser asks as before.
+      g.window = {};
+      expect(asked()).toBe(true);
+    } finally {
+      markUnsynced('p2', { pending: false, atRisk: false });
+      if (had) g.window = before;
+      else delete g.window;
+    }
+  });
 });
