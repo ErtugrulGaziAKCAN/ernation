@@ -7,6 +7,8 @@ import { back, forward, navigate, pagePath, useRoute } from '../router';
 import { reloadMe, setCurrentUser } from '../me';
 import { SettingsWindow } from '../settings/Settings';
 import { TeamspaceWindows } from '../teamspaces/TeamspaceWindows';
+import { LeaveConfirm } from './LeaveConfirm';
+import { setUnsyncedOwner, startUnsyncedFlush } from '../page/unsynced';
 import { Toasts } from '../ui/toast';
 import { currentPlatform } from '../editor/shortcuts';
 import { openFind } from '../editor/FindBar';
@@ -80,6 +82,12 @@ export function Shell({ user }: { user: User }) {
   const page = active.pageId && model ? model.byId.get(active.pageId) ?? null : null;
 
   useEffect(() => startTreeSync(), []);
+
+  // Edits a closed window kept on this device are sent now (F2); stale local copies are deleted.
+  useEffect(() => {
+    setUnsyncedOwner(user.id);
+    void startUnsyncedFlush(user.id).catch(() => undefined);
+  }, [user.id]);
 
   // A role change (Ayarlar > Kişiler) reaches this client through an `acl`
   // row and the tree refetch; the tree says the role it was read with.
@@ -189,6 +197,7 @@ export function Shell({ user }: { user: User }) {
       </div>
       {user.role !== 'guest' && <TeamspaceWindows meId={user.id} />}
       <SettingsWindow user={user} />
+      <LeaveConfirm />
       <Toasts />
     </div>
   );

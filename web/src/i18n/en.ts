@@ -465,6 +465,12 @@ export const en: Messages = {
     openTeamspace: (name: string) => `${name} settings`,
     memberOf: 'Joined',
   },
+  unsynced: {
+    title: 'Unsynced changes',
+    text: "You have unsynced changes. They'll be sent when you're back online; if you leave now they stay on this device.",
+    stay: 'Stay',
+    leave: 'Leave anyway',
+  },
   trash: {
     title: 'Trash',
     filter: 'Search pages in Trash',

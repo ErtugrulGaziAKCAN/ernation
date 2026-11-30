@@ -1,4 +1,5 @@
 import { useSyncExternalStore } from 'react';
+import { guardTabs } from './leave-guard';
 
 // The top tab strip's state (Notion desktop app tabs): an ordered list of tabs,
 // the active one, and a stack of closed tabs for ⌘⇧T. Persisted in
@@ -195,7 +196,8 @@ let shared: { store: TabsStore; owner: string | null } | null = null;
 
 /** The signed-in user's tabs; call before rendering the shell for that user. */
 export function initTabs(userId: string) {
-  if (shared?.owner !== userId) shared = { store: createTabsStore(browserStorage(), userId), owner: userId };
+  // Guarded: leaving a page with unsynced edits asks first (leave-guard.ts, F2).
+  if (shared?.owner !== userId) shared = { store: guardTabs(createTabsStore(browserStorage(), userId)), owner: userId };
 }
 
 /** The app-wide store. */

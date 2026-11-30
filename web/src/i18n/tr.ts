@@ -314,6 +314,12 @@ export const tr = {
     openTeamspace: (name: string) => `${name} ayarları`,
     memberOf: 'Üyesiniz',
   },
+  unsynced: {
+    title: 'Gönderilmemiş değişiklikler',
+    text: 'Kaydedilmemiş değişiklikler var. Bağlantı gelince gönderilecek; şimdi çıkarsan bu cihazda saklanır.',
+    stay: 'Sayfada kal',
+    leave: 'Yine de çık',
+  },
   trash: {
     title: 'Çöp kutusu',
     filter: 'Çöp kutusundaki sayfalarda ara',

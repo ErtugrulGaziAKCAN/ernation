@@ -141,6 +141,55 @@ test('offline edits merge after reconnecting', async () => {
   await expect(member.getByTestId('room-reconnecting')).toHaveCount(0);
 });
 
+test('unsynced edits: leaving asks in the app, closing asks in the browser, and the edits arrive once online (F2)', async () => {
+  const id = await newPage('Gönderilmemiş');
+  const roomHas = async (text: string) =>
+    (await apiIn<{ content: string }>(owner, 'GET', `/api/pages/${id}/content`)).content.includes(text);
+  await open(member, id);
+  await typeAtEnd(member, 'Önce.');
+  await expect.poll(() => roomHas('Önce.')).toBe(true);
+
+  // Offline: typed text waits; a new tab (⌘T) asks first. Stay keeps the page, leave goes home.
+  await memberCtx.setOffline(true);
+  await expect(member.getByTestId('room-reconnecting')).toBeVisible();
+  await typeAtEnd(member, ' Sekmede bekleyen.');
+  await member.keyboard.press('Control+KeyT');
+  const confirm = member.getByRole('dialog', { name: 'Gönderilmemiş değişiklikler' });
+  await expect(confirm).toBeVisible();
+  await expect(confirm).toContainText('Kaydedilmemiş değişiklikler var. Bağlantı gelince gönderilecek; şimdi çıkarsan bu cihazda saklanır.');
+  await confirm.getByRole('button', { name: 'Sayfada kal' }).click();
+  await expect(confirm).toHaveCount(0);
+  await expect(bodyOf(member)).toContainText('Sekmede bekleyen.');
+  await member.keyboard.press('Control+KeyT');
+  await member.getByRole('dialog', { name: 'Gönderilmemiş değişiklikler' }).getByRole('button', { name: 'Yine de çık' }).click();
+  await expect(editorOf(member)).toHaveCount(0);
+  // Back online: the room kept in the background delivers it, with the page no longer shown.
+  await memberCtx.setOffline(false);
+  await expect.poll(() => roomHas('Sekmede bekleyen.'), { timeout: 15_000 }).toBe(true);
+
+  // Closing the window while offline: the browser asks (beforeunload); the edit stays on the
+  // device and the next start sends it.
+  const second = await memberCtx.newPage();
+  watch(second, 'member');
+  await open(second, id);
+  await memberCtx.setOffline(true);
+  await expect(second.getByTestId('room-reconnecting')).toBeVisible();
+  await typeAtEnd(second, ' Pencerede kalan.');
+  const asked = new Promise<string>((resolve) => second.once('dialog', (d) => (resolve(d.type()), void d.accept())));
+  await second.close({ runBeforeUnload: true });
+  expect(await asked).toBe('beforeunload');
+  await memberCtx.setOffline(false);
+  expect(await roomHas('Pencerede kalan.')).toBe(false);
+  const third = await memberCtx.newPage();
+  watch(third, 'member');
+  await third.goto('/');
+  await expect(third.getByTestId('sidebar')).toBeVisible();
+  await expect.poll(() => roomHas('Pencerede kalan.'), { timeout: 15_000 }).toBe(true);
+  // Delivered: the device's copy is gone and nothing is marked unsynced.
+  await expect.poll(() => third.evaluate(async () => (await indexedDB.databases()).filter((d) => d.name?.startsWith('ern-page-')).length)).toBe(0);
+  await third.close();
+});
+
 test('Style Serif and Small text apply for both people without reload', async () => {
   const id = await newPage('Stilli sayfa');
   await open(owner, id);

@@ -8,11 +8,12 @@
 // Google sign-in runs in the system browser (Google refuses embedded windows)
 // and comes back as ernation://auth with a one-time code (src/handoff.js).
 
-const { app, BrowserWindow, Menu, ipcMain, nativeTheme, session, shell } = require('electron');
+const { app, BrowserWindow, Menu, dialog, ipcMain, nativeTheme, session, shell } = require('electron');
 const path = require('node:path');
 const fs = require('node:fs');
 const { appOrigin, classify, fileWindowNavigation, isCloseShortcut, windowOpenTarget } = require('./urls');
 const { menuTemplate } = require('./menu');
+const { onWillPreventUnload } = require('./unload');
 const { createStateStore, handoffAction, handoffUrlIn } = require('./handoff');
 const { checkUpdate, downloadUpdate, downloadBackoffMs, bundlePath, pruneUpdateLeftovers, prepareInstall } = require('./updates');
 const { tmpdir } = require('node:os');
@@ -306,6 +307,10 @@ function createWindow() {
     webPreferences: webPreferences(),
   });
   guard(win.webContents);
+  // The page refuses to unload while edits are unsynced (its beforeunload): ask, as a browser would.
+  win.webContents.on('will-prevent-unload', (event) =>
+    onWillPreventUnload(event, { win, locale: app.getLocale(), showMessageBoxSync: (w, o) => dialog.showMessageBoxSync(w, o) }),
+  );
   // A reload or a navigation starts a new page: give it the current update state.
   win.webContents.on('dom-ready', push);
   // Offline at launch: try again every 10 s until the site answers.

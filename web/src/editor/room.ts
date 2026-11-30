@@ -1,4 +1,5 @@
 import { FRAGMENT } from '@ernation/shared';
+import { IndexeddbPersistence } from 'y-indexeddb';
 import YProvider from 'y-partyserver/provider';
 import * as Y from 'yjs';
 
@@ -11,11 +12,19 @@ import * as Y from 'yjs';
 // 4404 (the page was deleted for good) are final: no reconnect loop. Every other close
 // reconnects with the provider's backoff; Yjs keeps the edits made meanwhile and merges
 // them when the socket is back.
+//
+// Unsynced edits (F2): this browser's own updates count as unsynced until the room's state vector
+// (asked with `sv?`, answered `sv`) holds them. A room opened with `persistAs` also keeps its
+// document in IndexedDB (y-indexeddb), so edits made offline survive a closed tab or window and
+// are sent the next time the room connects (live-rooms.ts decides when that copy is dropped).
 
 export type RoomStatus = 'connecting' | 'synced' | 'reconnecting';
 export type PageFont = 'default' | 'serif' | 'mono';
 export type PageMeta = { cover: string | null; locked: boolean; font: PageFont; small_text: boolean; full_width: boolean };
-export type RoomMessage = { type: 'readonly' | 'writable' | 'too_large' | 'fits' } | ({ type: 'meta' } & PageMeta);
+export type RoomMessage =
+  | { type: 'readonly' | 'writable' | 'too_large' | 'fits' }
+  | ({ type: 'meta' } & PageMeta)
+  | { type: 'sv'; id: number; sv: Map<number, number> };
 /** Why the room ended for good: the access was taken away, or the page was deleted. */
 export type RoomEnd = 'no_access' | 'deleted';
 
@@ -111,6 +120,14 @@ export function parseRoomMessage(text: string): RoomMessage | null {
   if (!v || typeof v !== 'object' || Array.isArray(v)) return null;
   const m = v as Record<string, unknown>;
   if (m.type === 'readonly' || m.type === 'writable' || m.type === 'too_large' || m.type === 'fits') return { type: m.type };
+  if (m.type === 'sv') {
+    if (typeof m.id !== 'number' || typeof m.sv !== 'string') return null;
+    try {
+      return { type: 'sv', id: m.id, sv: Y.decodeStateVector(Uint8Array.from(atob(m.sv), (ch) => ch.charCodeAt(0))) };
+    } catch {
+      return null;
+    }
+  }
   if (m.type !== 'meta') return null;
   const { cover, locked, font, small_text, full_width } = m;
   if ((cover !== null && typeof cover !== 'string') || typeof locked !== 'boolean' || typeof font !== 'string' || !FONTS.has(font)) return null;
@@ -124,9 +141,100 @@ export type Room = {
   fragment: Y.XmlFragment;
   status: Store<RoomStatus>;
   ended: Store<RoomEnd | null>;
+  /** This browser's edits the room does not hold yet, which it can still take (not while it refuses them: read-only). */
+  pending: Store<boolean>;
+  /** Edits the room does not hold yet, deliverable or not. */
+  unsynced: Store<boolean>;
+  /** Resolves once the IndexedDB copy (if any) is in the document. */
+  loaded: Promise<void>;
   onCustom(cb: (msg: RoomMessage) => void): () => void;
-  destroy(): void;
+  /** Ends the room; `keepLocal` keeps its IndexedDB copy (edits not delivered), else the copy is deleted. */
+  destroy(opts?: { keepLocal?: boolean }): void;
 };
+
+/** Whether state vector `server` holds every update of state vector `local`. */
+export function covers(server: Map<number, number>, local: Map<number, number>): boolean {
+  for (const [client, clock] of local) if ((server.get(client) ?? 0) < clock) return false;
+  return true;
+}
+
+/** How long after the last own edit the room is asked whether it has it, and after a "not yet". */
+export const ASK_AFTER_MS = 300;
+export const ASK_AGAIN_MS = 3000;
+
+/**
+ * This browser's unsynced edits: every update of `doc` that did not come from the room
+ * (`remoteOrigin`: typing, an undo, a copy loaded from IndexedDB) makes the document unsynced;
+ * once the room is synced and the typing pauses, `ask(id)` sends the room `sv?` and `answer(id,
+ * sv)` takes its state vector: when it holds everything this document had at the ask (and nothing
+ * new came since), the document is synced again. A connection's messages are applied in order, so
+ * the answer covers every update sent before the ask. `pause(true)` (the room refuses this
+ * connection's updates: read-only) stops asking; `pending` is unsynced and not paused.
+ */
+export function trackUnsynced(
+  doc: Y.Doc,
+  opts: { remoteOrigin: unknown; status: Store<RoomStatus>; ask(id: number): void },
+): { unsynced: Store<boolean>; pending: Store<boolean>; answer(id: number, sv: Map<number, number>): void; pause(on: boolean): void; stop(): void } {
+  const unsynced = createStore(false);
+  const pending = createStore(false);
+  let paused = false;
+  let seq = 0;
+  let nextId = 0;
+  let asked: { id: number; seq: number; sv: Map<number, number> } | null = null;
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  const refresh = () => pending.set(unsynced.get() && !paused);
+  const clear = () => {
+    if (timer !== null) clearTimeout(timer);
+    timer = null;
+  };
+  const schedule = (ms: number) => {
+    clear();
+    if (paused || !unsynced.get() || opts.status.get() !== 'synced') return;
+    timer = setTimeout(() => {
+      timer = null;
+      if (paused || !unsynced.get() || opts.status.get() !== 'synced') return;
+      asked = { id: ++nextId, seq, sv: Y.decodeStateVector(Y.encodeStateVector(doc)) };
+      opts.ask(asked.id);
+    }, ms);
+  };
+  const onUpdate = (_u: Uint8Array, origin: unknown) => {
+    if (origin === opts.remoteOrigin) return;
+    seq++;
+    unsynced.set(true);
+    refresh();
+    schedule(ASK_AFTER_MS);
+  };
+  doc.on('update', onUpdate);
+  const offStatus = opts.status.subscribe(() => {
+    asked = null;
+    if (opts.status.get() === 'synced') schedule(300);
+    else clear();
+  });
+  return {
+    unsynced,
+    pending,
+    answer(id, sv) {
+      if (!asked || asked.id !== id) return;
+      const at = asked;
+      asked = null;
+      if (!covers(sv, at.sv)) return schedule(ASK_AGAIN_MS);
+      if (seq !== at.seq) return schedule(ASK_AFTER_MS);
+      unsynced.set(false);
+      refresh();
+    },
+    pause(on) {
+      paused = on;
+      refresh();
+      if (on) clear();
+      else schedule(300);
+    },
+    stop() {
+      clear();
+      doc.off('update', onUpdate);
+      offStatus();
+    },
+  };
+}
 
 /** The provider fields `reconnectNow` reads and sets (y-partyserver's WebsocketProvider). */
 export type Reconnectable = { ws: unknown; shouldConnect: boolean; wsconnected: boolean; wsUnsuccessfulReconnects: number; connect(): unknown };
@@ -194,9 +302,14 @@ function withoutUnloadListener<T>(make: () => T): T {
   }
 }
 
-/** Opens the page's room: connects at once and keeps reconnecting until destroyed or ended. */
-export function openRoom(pageId: string): Room {
+/**
+ * Opens the page's room: connects at once and keeps reconnecting until destroyed or ended.
+ * `persistAs`: the IndexedDB database that keeps this document on the device (F2).
+ */
+export function openRoom(pageId: string, opts: { persistAs?: string } = {}): Room {
   const doc = new Y.Doc();
+  // Loaded before the provider's first sync is answered: what the device kept goes up with it.
+  const local = opts.persistAs && typeof indexedDB !== 'undefined' ? new IndexeddbPersistence(opts.persistAs, doc) : null;
   const provider = withoutUnloadListener(
     () =>
       new YProvider(location.host, pageId, doc, {
@@ -215,9 +328,19 @@ export function openRoom(pageId: string): Room {
   window.addEventListener('pagehide', provider._unloadHandler);
   const { status, ended, lost, stop } = trackStatus(provider as unknown as ProviderEvents);
   const listeners = new Set<(msg: RoomMessage) => void>();
+  const tracker = trackUnsynced(doc, {
+    remoteOrigin: provider,
+    status,
+    ask: (id) => provider.sendMessage(JSON.stringify({ type: 'sv?', id })),
+  });
   const onMessage = (text: string) => {
     const msg = parseRoomMessage(text);
-    if (msg) for (const l of [...listeners]) l(msg);
+    if (!msg) return;
+    if (msg.type === 'sv') return tracker.answer(msg.id, msg.sv);
+    // The room drops this connection's updates while it is read-only: nothing to wait for.
+    if (msg.type === 'readonly') tracker.pause(true);
+    else if (msg.type === 'writable') tracker.pause(false);
+    for (const l of [...listeners]) l(msg);
   };
   provider.on('custom-message', onMessage);
   // A socket the network dropped can stay "open" for a long time: going offline says so at
@@ -236,17 +359,22 @@ export function openRoom(pageId: string): Room {
     fragment: doc.getXmlFragment(FRAGMENT),
     status,
     ended,
+    pending: tracker.pending,
+    unsynced: tracker.unsynced,
+    loaded: local ? local.whenSynced.then(() => undefined) : Promise.resolve(),
     onCustom(cb) {
       listeners.add(cb);
       return () => listeners.delete(cb);
     },
-    destroy() {
+    destroy(o = {}) {
       window.removeEventListener('offline', onOffline);
       window.removeEventListener('online', onOnline);
       window.removeEventListener('pagehide', provider._unloadHandler);
       provider.off('custom-message', onMessage);
+      tracker.stop();
       stop();
       listeners.clear();
+      if (local) void (o.keepLocal ? local.destroy() : local.clearData()).catch(() => undefined);
       provider.destroy();
       doc.destroy();
     },

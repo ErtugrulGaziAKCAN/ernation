@@ -28,7 +28,8 @@ import { editorOptions } from './options';
 import { pageIdOfUrl } from './paste';
 import { flashBlock } from './selection';
 import { BlockPresence, useRoomPresence } from './Presence';
-import { openRoom, type Room } from './room';
+import { acquireRoom, releaseRoom, setRoomsOwner } from './live-rooms';
+import type { Room } from './room';
 import { FLOATING_LAYER, SlashMenu } from './SlashMenu';
 import { StatusBanner } from './StatusBanner';
 import { watchSubpageBlocks } from './subpage-sync';
@@ -85,8 +86,12 @@ export default function PageEditor({ page, editable }: { page: TreePage; detail:
   const [room, setRoom] = useState<Room | null>(null);
 
   useEffect(() => {
-    const r = openRoom(page.id);
+    // The page's room from live-rooms.ts: still open if edits made here earlier wait to be delivered.
+    setRoomsOwner(currentUser()?.id ?? null);
+    const r = acquireRoom(page.id);
     let syncs = 0;
+    // A room kept open in the background may be synced already.
+    if (r.status.get() !== 'connecting') setRoomView(page.id, { status: r.status.get() });
     const offStatus = r.status.subscribe(() => {
       const status = r.status.get();
       setRoomView(page.id, { status });
@@ -107,7 +112,7 @@ export default function PageEditor({ page, editable }: { page: TreePage; detail:
         void loadPage(page.id);
       } else if (msg.type === 'too_large') setRoomView(page.id, { tooLarge: true });
       else if (msg.type === 'fits') setRoomView(page.id, { tooLarge: false });
-      else {
+      else if (msg.type === 'meta') {
         const { type: _type, ...meta } = msg;
         applyMeta(page.id, meta);
       }
@@ -117,7 +122,7 @@ export default function PageEditor({ page, editable }: { page: TreePage; detail:
       offStatus();
       offEnded();
       offCustom();
-      r.destroy();
+      releaseRoom(page.id);
       closeHistory(page.id);
       clearRoomView(page.id);
       setRoom(null);

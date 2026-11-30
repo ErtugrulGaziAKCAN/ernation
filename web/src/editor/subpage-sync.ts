@@ -80,5 +80,7 @@ export function watchSubpageBlocks(editor: AnyEditor): () => void {
         (e: unknown) => toast((e as Error).message || messages().unexpected),
       );
     }
-  }, false);
+    // Remote transactions included: Yjs undo/redo arrives as one (y-prosemirror marks it a change
+    // origin too); subpageEffects keeps only this person's sources and drops `yjs-remote`.
+  }, true);
 }
