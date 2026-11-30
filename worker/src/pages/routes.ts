@@ -1,7 +1,7 @@
 import { Hono, type Context } from 'hono';
 import { appendSubpages } from '../content/content';
 import type { AppEnv } from '../env';
-import { jsonBody, requireJson } from '../auth/http';
+import { fail, jsonBody, requireJson } from '../auth/http';
 import { requireUser } from '../auth/session';
 import { changesBody } from '../changes';
 import { treeBody, trashBody } from './tree';
@@ -25,11 +25,15 @@ export const pages = new Hono<AppEnv>();
 pages.post('/', async (c) => {
   const me = await requireUser(c);
   const input = await body(c);
-  const text = await createPage(c.env.DB, me, input);
+  // `subpage_block: false`: the caller writes the subpage block itself (the editor puts it where
+  // "/Sayfa" or "Dönüştür › Sayfa" was), so the room appends none. Omitted: true.
+  const { subpage_block: subpageBlock = true, ...fields } = input;
+  if (typeof subpageBlock !== 'boolean') fail(400, 'invalid_request');
+  const text = await createPage(c.env.DB, me, fields);
   // A new child of a page shows in the parent's body as a subpage block (after the response).
-  const parent = input.parent as { kind?: unknown; id?: unknown };
+  const parent = fields.parent as { kind?: unknown; id?: unknown };
   const made = (JSON.parse(text) as { page: { id: string; title: string; kind: string } | null }).page;
-  if (parent.kind === 'page' && typeof parent.id === 'string' && made?.kind === 'page') {
+  if (subpageBlock && parent.kind === 'page' && typeof parent.id === 'string' && made?.kind === 'page') {
     c.executionCtx.waitUntil(appendSubpages(c.env, parent.id, [{ id: made.id, title: made.title }], me.id));
   }
   return jsonText(c, text, 201);

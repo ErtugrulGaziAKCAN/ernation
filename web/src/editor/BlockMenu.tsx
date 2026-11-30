@@ -1,7 +1,7 @@
 import { SideMenuExtension, SuggestionMenu } from '@blocknote/core/extensions';
 import { useBlockNoteEditor, useComponentsContext, useExtension, useExtensionState } from '@blocknote/react';
 import { ChevronRight, Copy, CornerUpRight, GripVertical, Link, Palette, Plus, Repeat2, Trash2 } from 'lucide-react';
-import { useMemo, useRef, useState, type KeyboardEvent, type ReactNode } from 'react';
+import { useRef, useState, type KeyboardEvent, type ReactNode } from 'react';
 import { normalizeForSearch } from '@ernation/shared';
 import { useT, type Messages } from '../i18n';
 import { menuMove } from '../ui/menu-keys';
@@ -13,6 +13,7 @@ import {
   deleteBlock,
   duplicateBlock,
   editorHost,
+  focusTextLater,
   setBlockColor,
   TURN_INTO,
   turnInto,
@@ -149,6 +150,8 @@ export function BlockMenu({ editor, blockId, anchor, onClose }: { editor: AnyEdi
   const [query, setQuery] = useState('');
   const [sub, setSub] = useState<{ kind: 'turnInto' | 'color'; anchor: HTMLElement } | null>(null);
   const searchRef = useRef<HTMLInputElement>(null);
+  const listRef = useRef<HTMLDivElement>(null);
+  // Every hook runs above: a collaborator may delete the block while its menu is open.
   // Drawn from the document as it is now; every action reads it again when it runs.
   const block = editor.getBlock(blockId) as Block | undefined;
   const t = m.editor.blockMenu;
@@ -156,25 +159,19 @@ export function BlockMenu({ editor, blockId, anchor, onClose }: { editor: AnyEdi
   const done = (fn: () => void) => () => {
     onClose();
     fn();
-    requestAnimationFrame(() => {
-      if (!document.querySelector('[data-layer]')) editor.focus();
-    });
+    focusTextLater(editor);
   };
 
-  const actions: Action[] = useMemo(() => {
-    if (!block) return [];
-    const host = editorHost(editor);
-    return [
+  if (!block) return null;
+  const host = editorHost(editor);
+  const actions: Action[] = [
       { key: 'delete', label: t.delete, icon: <Trash2 size={16} />, hint: DELETE_KEY, run: () => deleteBlock(editor, blockId) },
       { key: 'duplicate', label: t.duplicate, icon: <Copy size={16} />, hint: shortcutLabel(platform, { mod: true, key: 'D' }), run: () => void duplicateBlock(editor, blockId) },
       { key: 'copyLink', label: t.copyLink, icon: <Link size={16} />, hint: shortcutLabel(platform, { alt: true, shift: true, key: 'L' }), run: () => void copyBlockLink(editor, blockId) },
-      ...(editor.isEditable && host
+    ...(editor.isEditable && host
         ? [{ key: 'moveTo', label: t.moveTo, icon: <CornerUpRight size={16} />, hint: shortcutLabel(platform, { mod: true, shift: true, key: 'P' }), run: () => host.openMove(blockId, anchor instanceof HTMLElement ? anchor : null) }]
         : []),
-    ];
-  }, [block, editor, blockId, t, platform, anchor]);
-
-  if (!block) return null;
+  ];
   const turnable = canTurnInto(block);
   const colorful = hasColors(editor, block);
   const q = normalizeForSearch(query.trim());
@@ -199,7 +196,6 @@ export function BlockMenu({ editor, blockId, anchor, onClose }: { editor: AnyEdi
       ].filter((a) => normalizeForSearch(a.label).includes(q) || normalizeForSearch(a.hint ?? '').startsWith(q))
     : [];
 
-  const listRef = useRef<HTMLDivElement>(null);
   const items = () => [...(listRef.current?.querySelectorAll<HTMLElement>('[role^="menuitem"]') ?? [])];
   const onListKey = (e: KeyboardEvent) => {
     const all = items();

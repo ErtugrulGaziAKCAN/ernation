@@ -222,6 +222,33 @@ describe('writes reach open rooms and parents', () => {
     expect(await e.DB.prepare('SELECT COUNT(*) AS n FROM changes').first<number>('n')).toBe((before ?? 0) + 1);
   });
 
+  it('subpage_block: false creates the child page without appending its subpage block (the editor writes it in place)', async () => {
+    const parent = await pageFor([[ali, 'edit']]);
+    expect((await put(ali, parent, { mode: 'replace', markdown: 'Üst sayfa metni.' })).status).toBe(200);
+    const res = await send('POST', '/api/pages', ali, { parent: { kind: 'page', id: parent }, title: 'Yerinde alt', subpage_block: false });
+    expect(res.status).toBe(201);
+    const child = ((await res.json()) as { page: { id: string } }).page.id;
+    // A second, ordinary child does append its block: once it is there, the first one never came.
+    const other = await send('POST', '/api/pages', ali, { parent: { kind: 'page', id: parent }, title: 'Normal alt' });
+    const otherId = ((await other.json()) as { page: { id: string } }).page.id;
+    const stub = await room(e, parent);
+    await until(
+      () => runInDurableObject(stub, (inst: PageRoom) => readBlocks(inst.document).some((b) => b.type === 'subpage' && b.props.pageId === otherId)),
+      3000,
+      'the ordinary subpage block',
+    );
+    const blocks = await runInDurableObject(stub, (inst: PageRoom) => readBlocks(inst.document));
+    expect(blocks.filter((b) => b.type === 'subpage').map((b) => b.props.pageId)).toEqual([otherId]);
+    expect(blocks.some((b) => b.props.pageId === child)).toBe(false);
+  });
+
+  it('subpage_block must be a boolean', async () => {
+    const parent = await pageFor([[ali, 'edit']]);
+    const res = await send('POST', '/api/pages', ali, { parent: { kind: 'page', id: parent }, title: 'X', subpage_block: 'no' });
+    expect(res.status).toBe(400);
+    expect(((await res.json()) as { code: string }).code).toBe('invalid_request');
+  });
+
   it('a room write merges with a connected editor typing at the same time', async () => {
     const page = await pageFor([[ali, 'edit'], [bea, 'edit']]);
     const b = await connectRoom(page, { cookie: bea.cookie });

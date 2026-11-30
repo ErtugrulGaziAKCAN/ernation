@@ -722,6 +722,7 @@ export const en: Messages = {
       default: 'Default',
       linkCopied: 'Link to block copied.',
       moved: (title: string) => `Block moved to ${title}`,
+      changedWhileMoving: 'The block changed while it moved; it was kept here too.',
       moveSearch: 'Search pages…',
       dragHandle: 'Drag to move, click for the menu',
       addBlock: 'Add a block',

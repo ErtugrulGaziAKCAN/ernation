@@ -122,8 +122,12 @@ function editSelectedBlock(view: EditorView): boolean {
   return true;
 }
 
-/** Delete / Backspace on a block selection: the blocks go; the caret goes to the block before. */
-function deleteSelectedBlocks(view: EditorView): boolean {
+/**
+ * Delete / Backspace on a block selection: the blocks go; the caret goes to the block before.
+ * Every child of a nested block: the child group goes with them. Every block of the page: one
+ * empty paragraph stays, so the page keeps a line to type in.
+ */
+export function deleteSelectedBlocks(view: EditorView): boolean {
   const blocks = selectedBlocks(view.state);
   if (!blocks.length) return false;
   const from = blocks[0]!.pos;
@@ -132,8 +136,13 @@ function deleteSelectedBlocks(view: EditorView): boolean {
   const { schema } = view.state;
   const tr = view.state.tr;
   const $from = view.state.doc.resolve(from);
-  if ($from.parent.childCount === blocks.length) {
-    // A block group keeps one block: an empty paragraph takes the place of the last ones.
+  const all = $from.parent.childCount === blocks.length;
+  if (all && $from.parent.type.name === 'blockGroup' && $from.depth > 1) {
+    const before = $from.before();
+    tr.delete(before, $from.after());
+    tr.setSelection(Selection.near(tr.doc.resolve(Math.min(before, tr.doc.content.size)), -1));
+  } else if (all) {
+    // The page's own group (or a column) keeps one block: an empty paragraph takes their place.
     tr.replaceWith(from, to, schema.nodes.blockContainer!.create(null, schema.nodes.paragraph!.create()));
     tr.setSelection(TextSelection.create(tr.doc, from + 2));
   } else {
@@ -222,14 +231,20 @@ function marginSelection(view: EditorView, signal: AbortSignal) {
     const box = group.getBoundingClientRect();
     const inMargin = (e.clientX < box.left || e.clientX > box.right) && e.clientY >= box.top - 4 && e.clientY <= box.bottom + 4;
     if (!inMargin) return;
-    e.preventDefault();
+    // A plain click stays a click: the band (and the block selection) start once the pointer
+    // moved a few pixels; until then nothing is prevented but a text selection starting here.
     const x0 = e.clientX;
     const y0 = e.clientY;
-    const band = document.createElement('div');
-    band.className = 'ern-box-select';
-    band.setAttribute('aria-hidden', 'true');
-    document.body.append(band);
+    let band: HTMLDivElement | null = null;
+    const noSelect = (ev: Event) => ev.preventDefault();
     const update = (x: number, y: number) => {
+      if (!band) {
+        if (Math.hypot(x - x0, y - y0) < 4) return;
+        band = document.createElement('div');
+        band.className = 'ern-box-select';
+        band.setAttribute('aria-hidden', 'true');
+        document.body.append(band);
+      }
       const top = Math.min(y0, y);
       const bottom = Math.max(y0, y);
       Object.assign(band.style, { left: `${Math.min(x0, x)}px`, top: `${top}px`, width: `${Math.abs(x - x0)}px`, height: `${bottom - top}px` });
@@ -252,15 +267,21 @@ function marginSelection(view: EditorView, signal: AbortSignal) {
         view.dispatch(view.state.tr.setSelection(blockSelection(view.state.doc, from, to)));
       }
     };
-    const move = (ev: PointerEvent) => update(ev.clientX, ev.clientY);
+    const move = (ev: PointerEvent) => {
+      update(ev.clientX, ev.clientY);
+      if (band) ev.preventDefault();
+    };
     const up = () => {
-      band.remove();
+      const dragged = !!band;
+      band?.remove();
       document.removeEventListener('pointermove', move, true);
       document.removeEventListener('pointerup', up, true);
-      view.focus();
+      document.removeEventListener('selectstart', noSelect, true);
+      if (dragged) view.focus();
     };
     document.addEventListener('pointermove', move, true);
     document.addEventListener('pointerup', up, true);
+    document.addEventListener('selectstart', noSelect, true);
   };
   scroller.addEventListener('pointerdown', onDown, { signal });
 }

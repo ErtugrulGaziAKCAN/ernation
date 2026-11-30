@@ -29,7 +29,7 @@ export function MovePicker({ anchor, page, model, meId, onClose }: { anchor: Anc
       out.push(pageDest(p, m.untitled));
     }
     return out;
-  }, [model, page, meId]);
+  }, [model, page, meId, m]);
   return (
     <DestinationPicker
       anchor={anchor}
@@ -73,7 +73,7 @@ export function PagePicker(props: {
       out.push(pageDest(p, m.untitled));
     }
     return out;
-  }, [model, exclude, writable]);
+  }, [model, exclude, writable, m]);
   return (
     <DestinationPicker
       anchor={props.anchor}

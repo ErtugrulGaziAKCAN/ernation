@@ -69,7 +69,7 @@ export function navigate(path: string, opts: { replace?: boolean } = {}) {
     return;
   }
   if (location.pathname + location.search + location.hash === path) return;
-  // The same page without an anchor: the address keeps its `#b-<block>` (a link to a block).
+  // The same page without an anchor: the address keeps its anchor (`#b-<block>`, a link to a block).
   if (!path.includes('#') && location.pathname + location.search === path) return;
   if (opts.replace) history.replaceState(null, '', path);
   else history.pushState(null, '', path);

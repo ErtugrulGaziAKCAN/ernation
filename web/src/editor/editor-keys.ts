@@ -1,5 +1,6 @@
 import { createExtension, isTableCellSelection } from '@blocknote/core';
 import { SuggestionMenu } from '@blocknote/core/extensions';
+import { Plugin, PluginKey } from 'prosemirror-state';
 import type { EditorView } from 'prosemirror-view';
 import { yUndoPluginKey } from 'y-prosemirror';
 import {
@@ -154,28 +155,50 @@ function run(editor: AnyEditor, view: EditorView, cmd: EditorShortcut, event: Ke
   }
 }
 
+type UndoManagerLike = {
+  doc: { off: (name: string, f: unknown) => void; on: (name: string, f: unknown) => void };
+  afterTransactionHandler?: unknown;
+  destroy: unknown;
+  trackedOrigins: Set<unknown>;
+};
+
 /**
- * Undo needs the Yjs UndoManager to see this person's edits. Tiptap mounts the view and then
- * reconfigures its plugins, which destroys y-prosemirror's undo plugin view, and that destroys
- * the UndoManager the plugin state keeps: it stops listening and ⌘Z does nothing. Once mounted,
- * the manager listens to the document again (both calls are idempotent).
+ * Undo needs the Yjs UndoManager to see this person's edits. ProseMirror destroys and recreates
+ * every plugin view when the plugin list changes (tiptap reconfigures right after creating the
+ * view); y-prosemirror's undo plugin view then destroys the UndoManager its state keeps, so it
+ * stops listening and ⌘Z does nothing. This restores what `UndoManager.destroy` took away (the
+ * transaction and document listeners, its own tracked origin); both calls are idempotent. It
+ * relies on yjs internals (pinned 13.6.33), so it does nothing if they are not there.
  */
 export function reattachUndo(view: EditorView) {
-  const um = (yUndoPluginKey.getState(view.state) as { undoManager?: { doc: { off: Fn; on: Fn }; afterTransactionHandler: unknown; trackedOrigins: Set<unknown> } } | undefined)
-    ?.undoManager;
-  if (!um) return;
+  const um = (yUndoPluginKey.getState(view.state) as { undoManager?: UndoManagerLike } | undefined)?.undoManager;
+  if (!um || typeof um.afterTransactionHandler !== 'function' || typeof um.destroy !== 'function') return;
   um.doc.off('afterTransaction', um.afterTransactionHandler);
   um.doc.on('afterTransaction', um.afterTransactionHandler);
+  um.doc.off('destroy', um.destroy);
+  um.doc.on('destroy', um.destroy);
   um.trackedOrigins.add(um);
 }
-type Fn = (name: string, f: unknown) => void;
+
+/** Runs the repair whenever plugin views are (re)created: after every reconfigure and remount. */
+const undoRepair = new Plugin({
+  key: new PluginKey('ernUndoRepair'),
+  view: (view) => {
+    // After the other plugins' views exist (the undo plugin's own view is created in the same pass).
+    queueMicrotask(() => {
+      if (!view.isDestroyed) reattachUndo(view);
+    });
+    reattachUndo(view);
+    return {};
+  },
+});
 
 export const editorKeys = createExtension(({ editor }: { editor: AnyEditor }) => ({
   key: 'ernEditorKeys',
+  prosemirrorPlugins: [undoRepair],
   mount({ signal }: { signal: AbortSignal }) {
     const view = editor.prosemirrorView;
     if (!view) return;
-    reattachUndo(view);
     // BlockNote marks the text box aria-expanded while a suggestion menu is open, an attribute the
     // textbox role does not take (axe aria-allowed-attr); aria-controls and
     // aria-activedescendant still tie the box to the open list.

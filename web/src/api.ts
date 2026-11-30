@@ -158,7 +158,7 @@ export const api = {
 
   tree: () => request<Tree>('GET', '/api/tree'),
   changes: (since: number) => request<Changes>('GET', `/api/changes?since=${since}`),
-  createPage: (parent: ParentRef, opts: { title?: string; icon?: string; after?: After } = {}) =>
+  createPage: (parent: ParentRef, opts: { title?: string; icon?: string; after?: After; subpage_block?: boolean } = {}) =>
     request<{ page: PageFull }>('POST', '/api/pages', { parent, ...opts }).then((r) => r.page),
   getPage: (id: string) => request<{ page: PageDetail }>('GET', `/api/pages/${id}`).then((r) => r.page),
   /** PUT /api/pages/:id/content: replace or append the body (blocks in BlockNote JSON, or ErNation markdown). */

@@ -1,5 +1,5 @@
 import { expect, test, type BrowserContext, type Page } from '@playwright/test';
-import { apiIn, createWatch, MEMBER, OWNER, signInViaUi } from './helpers';
+import { apiIn, comeBack, createWatch, MEMBER, OWNER, signInViaUi } from './helpers';
 
 // Plan 3 Task 7: the editor's menus, toolbar, mentions, paste and shortcuts (parity 2.7, 2.8).
 // Pages are seeded through the content API and edited by the owner (and the member for the
@@ -58,10 +58,8 @@ async function open(page: Page, id: string) {
 
 /** Puts the caret at the end of the block showing `text`. */
 async function caretAtEnd(page: Page, text: string) {
-  const line = blockWithText(page, text).locator('.bn-inline-content').first();
-  const box = (await line.boundingBox())!;
-  // The bottom right of the text (End only scrolls on a Mac).
-  await line.click({ position: { x: box.width - 2, y: box.height - 4 } });
+  // On the text itself, then to the line's end (End only scrolls on a Mac).
+  await blockWithText(page, text).locator('.bn-inline-content').first().click();
   await page.keyboard.press(mac ? 'Meta+ArrowRight' : 'End');
 }
 
@@ -206,9 +204,28 @@ test('slash menu inserts each basic block', async () => {
   await owner.keyboard.press('Enter');
   await slash(owner, 'sayfa', 'Sayfa');
   await expect(bodyOf(owner).getByTestId('subpage-block')).toHaveCount(1);
-  // The room's own subpage block for the new child is dropped: it shows once.
+  // The room appends no subpage block of its own (subpage_block: false): it shows once.
   await owner.waitForTimeout(1500);
   await expect(bodyOf(owner).getByTestId('subpage-block')).toHaveCount(1);
+  // "/Sayfa" at the end of a line with text: the line and its text stay, the page goes after it.
+  await caretAtEnd(owner, 'Başlangıç');
+  await owner.keyboard.type(' metni');
+  await slash(owner, 'sayfa', 'Sayfa');
+  await expect(bodyOf(owner).getByTestId('subpage-block')).toHaveCount(2);
+  await expect(blockWithText(owner, 'Başlangıç metni')).toHaveCount(1);
+  await expect
+    .poll(async () => {
+      const b = await blocksOf(id);
+      const i = b.findIndex((x) => textOf(x) === 'Başlangıç metni');
+      return [i >= 0, b[i + 1]?.type];
+    })
+    .toEqual([true, 'subpage']);
+  // ⌘Z takes our subpage back, and no copy from the room shows up later.
+  await owner.keyboard.press(`${MOD}+z`);
+  await expect(bodyOf(owner).getByTestId('subpage-block')).toHaveCount(1);
+  await owner.waitForTimeout(1500);
+  await expect(bodyOf(owner).getByTestId('subpage-block')).toHaveCount(1);
+  await expect.poll(async () => (await blocksOf(id)).filter((b) => b.type === 'subpage').length).toBe(1);
   const target = await newPage('Bağlanacak sayfa');
   await caretAtEnd(owner, 'Başlangıç');
   await owner.keyboard.press('Enter');
@@ -263,6 +280,7 @@ test('block menu: turn into, color, duplicate, delete, copy link to block (the l
   await m.getByRole('menuitem', { name: 'Dönüştür' }).click();
   await owner.getByRole('menu', { name: 'Dönüştür' }).getByRole('menuitemradio', { name: 'Başlık 2', exact: true }).click();
   await expect(blockEl(owner, 'heading').filter({ hasText: 'Dönüşecek' })).toHaveAttribute('data-level', '2');
+  await expect(bodyOf(owner)).toBeFocused();
 
   m = await handleMenu(owner, 'Renklenecek');
   await m.getByRole('menuitem', { name: 'Renk' }).click();
@@ -276,6 +294,8 @@ test('block menu: turn into, color, duplicate, delete, copy link to block (the l
   m = await handleMenu(owner, 'Çoğalacak');
   await m.getByRole('menuitem', { name: 'Çoğalt' }).click();
   await expect(blockWithText(owner, 'Çoğalacak')).toHaveCount(2);
+  // After an action the caret is back in the text (the side menu is still shown under the pointer).
+  await expect(bodyOf(owner)).toBeFocused();
 
   m = await handleMenu(owner, 'Silinecek');
   await m.getByRole('menuitem', { name: 'Sil' }).click();
@@ -348,6 +368,23 @@ test('move to another page', async () => {
   await owner.keyboard.press(`${MOD}+Shift+KeyP`);
   await expect(owner.getByRole('dialog', { name: 'Taşı' })).toBeVisible();
   await owner.keyboard.press('Escape');
+
+  // A subpage block moves its page: the page's parent becomes the destination, its block goes along.
+  const child = await newPage('Taşınan alt sayfa', id);
+  await comeBack(owner);
+  await expect(bodyOf(owner).getByTestId('subpage-block')).toContainText('Taşınan alt sayfa');
+  const sub = bodyOf(owner).locator('.bn-block-outer', { has: owner.getByTestId('subpage-block') });
+  await sub.scrollIntoViewIfNeeded();
+  await sub.locator('.bn-block-content').first().hover();
+  await owner.locator('.bn-side-menu .ern-side-handle').click();
+  await owner.getByRole('dialog', { name: 'Blok menüsü' }).getByRole('menuitem', { name: 'Taşı' }).click();
+  await owner.getByRole('dialog', { name: 'Taşı' }).getByRole('combobox').fill('Taşıma hed');
+  await owner.keyboard.press('Enter');
+  await expect(bodyOf(owner).getByTestId('subpage-block')).toHaveCount(0);
+  await expect
+    .poll(async () => (await apiIn<{ pages: { id: string; parent_id: string | null }[] }>(owner, 'GET', '/api/tree')).pages.find((p) => p.id === child)?.parent_id)
+    .toBe(dest);
+  await expect.poll(async () => (await blocksOf(dest)).filter((b) => b.type === 'subpage').map((b) => b.props.pageId)).toEqual([child]);
 });
 
 test('Alt-drag duplicates', async () => {
@@ -450,6 +487,22 @@ test('⌘B/I/U/⇧S/E/K and ⌘⇧H', async () => {
   await expect(line.locator('[data-style-type="textColor"][data-value="green"]').first()).toHaveText('bir');
 });
 
+test('⌘⇧E and the toolbar\'s Denklem make the selected text an inline equation', async () => {
+  const id = await newPage('Denklem kısayolu');
+  await write(id, 'alan x^2 ve y_1 burada');
+  await open(owner, id);
+  await selectWord(owner, 'alan x^2', 'x^2');
+  await owner.keyboard.press(`${MOD}+Shift+KeyE`);
+  const line = blockEl(owner, 'paragraph').first();
+  await expect(line.getByTestId('inline-equation').locator('.katex')).toHaveCount(1);
+  await selectWord(owner, 'alan', 'y_1');
+  await owner.locator('.ern-toolbar').getByRole('button', { name: 'Denklem', exact: true }).click();
+  await expect(line.getByTestId('inline-equation')).toHaveCount(2);
+  await expect
+    .poll(async () => ((await blocksOf(id))[0]!.content as { type: string; props?: { latex?: string } }[]).filter((c) => c.type === 'inlineEquation').map((c) => c.props?.latex))
+    .toEqual(['x^2', 'y_1']);
+});
+
 test('toolbar color then reapply', async () => {
   const id = await newPage('Araç çubuğu');
   await write(id, 'sarı vurgu ve tekrar');
@@ -524,9 +577,9 @@ test('pasted markdown becomes blocks; ⌘⇧V pastes plain text', async () => {
   await expect(bodyOf(owner).locator('strong')).toHaveText('kalın');
   await owner.keyboard.press('Enter');
   await owner.keyboard.type('Düz:');
-  await owner.keyboard.press(`${MOD}+Shift+KeyV`);
-  // The browser pastes plain text itself on this key; here the paste event follows by hand.
   await caretAtEnd(owner, 'Düz:');
+  // The browser pastes plain text itself on this key; here the paste event follows by hand.
+  await owner.keyboard.press(`${MOD}+Shift+KeyV`);
   await paste(owner, { 'text/plain': '# düz metin kalır' });
   await expect(blockEl(owner, 'paragraph').filter({ hasText: 'Düz:' })).toContainText('Düz:# düz metin kalır');
   await expect(blockEl(owner, 'heading')).toHaveCount(1);
@@ -700,6 +753,14 @@ test('dragging in the left margin selects the blocks it crosses', async () => {
   const one = (await blockWithText(owner, 'Seçilecek bir').boundingBox())!;
   const two = (await blockWithText(owner, 'Seçilecek iki').boundingBox())!;
   const x = one.x - 110;
+  // A plain click in the margin stays a click (its mousedown is not cancelled).
+  await owner.evaluate(() => {
+    (window as unknown as { downs: number }).downs = 0;
+    document.addEventListener('mousedown', () => (window as unknown as { downs: number }).downs++, true);
+  });
+  await owner.mouse.click(x, one.y + 4);
+  expect(await owner.evaluate(() => (window as unknown as { downs: number }).downs)).toBe(1);
+  await expect(bodyOf(owner).locator('.ern-block-selected')).toHaveCount(0);
   await owner.mouse.move(x, one.y + 4);
   await owner.mouse.down();
   await owner.mouse.move(x + 40, two.y + two.height / 2, { steps: 6 });

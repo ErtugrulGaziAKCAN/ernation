@@ -109,7 +109,7 @@ const DEFS: Def[] = [
     icon: FileText,
     run: (editor) => {
       const id = currentBlockId(editor);
-      void insertChildPage(editor, id, { title: '' });
+      void insertChildPage(editor, id, { title: '', at: 'line' });
     },
   },
   {

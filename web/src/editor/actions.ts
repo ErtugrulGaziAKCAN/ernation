@@ -39,6 +39,17 @@ const hosts = new WeakMap<object, EditorHost>();
 export const setEditorHost = (editor: AnyEditor, host: EditorHost | null) => (host ? hosts.set(editor, host) : hosts.delete(editor));
 export const editorHost = (editor: AnyEditor): EditorHost | undefined => hosts.get(editor);
 
+/**
+ * After a menu action the caret goes back to the text, unless the action opened another of our
+ * popovers (a page picker). BlockNote's own floating UI (side menu, toolbars) is also a
+ * `data-layer`, so only our popovers (`.popover`) count.
+ */
+export function focusTextLater(editor: AnyEditor) {
+  requestAnimationFrame(() => {
+    if (!document.querySelector('.popover[data-layer]')) editor.focus();
+  });
+}
+
 /** The 9 colours of text and block backgrounds (BlockNote's palette; "default" removes it). */
 export const COLORS = ['gray', 'brown', 'orange', 'yellow', 'green', 'blue', 'purple', 'pink', 'red'] as const;
 export type Color = (typeof COLORS)[number];
@@ -232,77 +243,89 @@ export async function copyBlockLink(editor: AnyEditor, id: string) {
   }
 }
 
+const sameBlock = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
+const failToast = (e: unknown) => toast((e as Error).message || messages().unexpected);
+
 /**
  * "Taşı": the block (read now) is appended to another page through its room (PUT content,
- * append), and leaves this page only once that page took it.
+ * append), and leaves this page only once that page took it. A subpage block moves its page
+ * (a new parent, as Notion does), and its block goes along. A block a collaborator changed
+ * while it travelled stays here too, so their edit is not lost.
  */
 export async function moveBlockTo(editor: AnyEditor, id: string, dest: { id: string; title: string }) {
   const block = editor.getBlock(id) as Block | undefined;
   if (!block) return;
+  const m = messages();
   try {
+    if (block.type === 'subpage' && typeof block.props.pageId === 'string' && block.props.pageId) {
+      await api.movePage(block.props.pageId, { kind: 'page', id: dest.id });
+      void refreshTree();
+    }
     await api.putContent(dest.id, { mode: 'append', blocks: [block] });
   } catch (e) {
-    toast((e as Error).message || messages().unexpected);
+    failToast(e);
+    return;
+  }
+  const now = editor.getBlock(id);
+  if (now && !sameBlock(now, block)) {
+    toast(m.editor.blockMenu.changedWhileMoving);
     return;
   }
   deleteBlock(editor, id);
-  toast(messages().editor.blockMenu.moved(dest.title || messages().untitled));
+  toast(m.editor.blockMenu.moved(dest.title || m.untitled));
 }
 
 /**
- * A new child page in place of a block. Creating a child page makes its room append a subpage
- * block at the end of this page (worker appendSubpages); the one written here sits where the
- * block was, so the appended copy is removed when it arrives (within `wait` ms).
+ * A new child page of this page, its subpage block written by the editor itself (the room
+ * appends none: `subpage_block: false`). "/Sayfa" (`at: 'line'`) puts the block in place of an
+ * empty line, else after the line; "Dönüştür › Sayfa" (`at: 'replace'`) puts it in place of the
+ * block, whose children become the page's content (read again just before, so an edit made
+ * meanwhile goes along). If the content cannot be written, the new page goes to the trash.
  */
-export async function insertChildPage(editor: AnyEditor, replaceId: string, opts: { title: string; children?: Block[] }): Promise<string | null> {
+export async function insertChildPage(editor: AnyEditor, blockId: string, opts: { title: string; at: 'line' | 'replace' }): Promise<string | null> {
   const host = editorHost(editor);
   if (!host) return null;
   let page: { id: string; title: string };
   try {
-    page = await api.createPage({ kind: 'page', id: host.pageId }, { title: opts.title });
-    if (opts.children?.length) await api.putContent(page.id, { mode: 'append', blocks: opts.children });
+    page = await api.createPage({ kind: 'page', id: host.pageId }, { title: opts.title, subpage_block: false });
   } catch (e) {
-    toast((e as Error).message || messages().unexpected);
+    failToast(e);
     return null;
+  }
+  if (opts.at === 'replace') {
+    try {
+      // The children as they are now; again if a collaborator changed them during the write.
+      let sent: Block[] = [];
+      for (let i = 0; i < 3; i++) {
+        const children = (editor.getBlock(blockId) as Block | undefined)?.children ?? sent;
+        if (i > 0 && sameBlock(children, sent)) break;
+        if (children.length || i > 0) await api.putContent(page.id, { mode: i === 0 ? 'append' : 'replace', blocks: children });
+        sent = children;
+        if (!children.length && i === 0) break;
+      }
+    } catch (e) {
+      failToast(e);
+      await api.trashPage(page.id).catch(() => undefined);
+      void refreshTree();
+      return null;
+    }
   }
   void refreshTree();
   const subpage = { type: 'subpage', props: { pageId: page.id, label: page.title } };
-  let keep: string | undefined;
-  if (editor.getBlock(replaceId)) keep = (editor.replaceBlocks([replaceId], [subpage as never]).insertedBlocks[0] as Block | undefined)?.id;
-  else keep = (editor.insertBlocks([subpage as never], editor.document[editor.document.length - 1]!, 'after')[0] as Block | undefined)?.id;
-  if (keep) await dropAppendedSubpage(editor, page.id, keep);
+  const now = editor.getBlock(blockId) as Block | undefined;
+  const empty = !!now && Array.isArray(now.content) && now.content.length === 0 && now.children.length === 0;
+  let placed: Block | undefined;
+  if (now && (opts.at === 'replace' || empty)) placed = editor.replaceBlocks([blockId], [subpage as never]).insertedBlocks[0] as Block | undefined;
+  else if (now) placed = editor.insertBlocks([subpage as never], blockId, 'after')[0] as Block | undefined;
+  else placed = editor.insertBlocks([subpage as never], editor.document[editor.document.length - 1]!, 'after')[0] as Block | undefined;
+  // The caret goes to the text after the new block (a new line at the end of the page), not onto
+  // the subpage itself: a selected subpage block would take the next keys.
+  if (placed && editor.getBlock(placed.id)) {
+    const next = editor.getNextBlock(placed.id) as Block | undefined;
+    const target = next && editor.schema.blockSchema[next.type]?.content === 'inline' ? next : (editor.insertBlocks([{ type: 'paragraph' } as never], placed.id, 'after')[0] as Block);
+    editor.setTextCursorPosition(target.id, 'start');
+  }
   return page.id;
-}
-
-/** Waits for the room's own subpage block for `pageId` and removes it (ours, `keep`, stays). */
-function dropAppendedSubpage(editor: AnyEditor, pageId: string, keep: string, wait = 8000): Promise<void> {
-  return new Promise((resolve) => {
-    const others = () => {
-      const out: string[] = [];
-      editor.forEachBlock((b) => {
-        const block = b as Block;
-        if (block.type === 'subpage' && block.props.pageId === pageId && block.id !== keep) out.push(block.id);
-        return true;
-      });
-      return out;
-    };
-    let off: (() => void) | undefined;
-    const done = () => {
-      clearTimeout(timer);
-      off?.();
-      resolve();
-    };
-    const check = () => {
-      const found = others();
-      if (found.length === 0) return false;
-      editor.removeBlocks(found);
-      done();
-      return true;
-    };
-    const timer = setTimeout(done, wait);
-    if (check()) return;
-    off = editor.onChange(() => void check());
-  });
 }
 
 /** "Dönüştür › Sayfa": a child page titled with the block's text, holding its children. */
@@ -310,7 +333,7 @@ export async function turnIntoPage(editor: AnyEditor, id: string) {
   const block = editor.getBlock(id) as Block | undefined;
   if (!block) return;
   const title = blockText(block).replace(/\s+/g, ' ').trim().slice(0, 500);
-  await insertChildPage(editor, id, { title, children: (editor.getBlock(id) as Block | undefined)?.children ?? block.children });
+  await insertChildPage(editor, id, { title, at: 'replace' });
 }
 
 /** Opens the source popup of an equation or diagram block (or the inline equation before the caret). */

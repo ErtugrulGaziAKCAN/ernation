@@ -4,11 +4,16 @@ import type { EditorView } from 'prosemirror-view';
 
 // Markdown shortcuts as you type (parity 2.7, 2.8), where Notion's differ from BlockNote's:
 // - at the start of a line, `>` + space makes a toggle list (BlockNote: a quote) and `"` +
-//   space a quote; `a.` and `i.` + space start a numbered list like `1.` (the marker style
-//   follows depth, list-markers.ts);
+//   space a quote (straight or typographic double quotes only); `a.` and `i.` + space start a
+//   numbered list like `1.` (the marker style follows depth, list-markers.ts), no other letter;
 // - in the text, `~x~` strikes through (BlockNote has only `~~x~~`) and `$$x$$` becomes an
 //   inline equation.
 // BlockNote keeps `*`/`-`/`+`, `[]`, `1.`, `#`–`###`, `---`, `**x**`, `*x*` and `` `x` ``.
+
+/** `a.` or `i.` + space at a line's start (the brief's letters; digits are BlockNote's own `1.` rule). */
+export const LETTER_LIST = /^\s?[ai]\.\s$/;
+/** `"` (straight or typographic double quote) + space at a line's start. */
+export const QUOTE_MARK = /^["\u201C\u201D]\s$/;
 
 /** The quote block without BlockNote's `>` rule (that one makes a toggle here); `"` + space stays a quote. */
 export function notionQuote(): typeof defaultBlockSpecs.quote {
@@ -17,7 +22,7 @@ export function notionQuote(): typeof defaultBlockSpecs.quote {
     extensions: [
       createExtension({
         key: 'quote-block-shortcuts',
-        inputRules: [{ find: /^\p{Quotation_Mark}\s$/u, replace: () => ({ type: 'quote', props: {} }) }],
+        inputRules: [{ find: QUOTE_MARK, replace: () => ({ type: 'quote', props: {} }) }],
       }),
     ],
   };
@@ -28,7 +33,7 @@ const lineRules = createExtension({
   inputRules: [
     { find: /^>\s$/, replace: () => ({ type: 'toggleListItem', props: {} }) },
     {
-      find: /^\s?([a-z]|[ivx]+)\.\s$/,
+      find: LETTER_LIST,
       replace: ({ editor }) => {
         // Not inside a heading (the same exception BlockNote makes for "1.").
         if (editor.getTextCursorPosition().block.type === 'heading') return undefined;

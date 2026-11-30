@@ -8,6 +8,7 @@ import { MenuItem, Popover, type Anchor } from '../ui/Popover';
 import {
   applyTextColor,
   COLORS,
+  focusTextLater,
   lastColor,
   moveBlockTo,
   TURN_INTO,
@@ -201,9 +202,7 @@ export function EditorPopups({ editor, pageId, popup, onClose }: { editor: AnyEd
   if (!popup) return null;
   const back = () => {
     onClose();
-    requestAnimationFrame(() => {
-      if (!document.querySelector('[data-layer]')) editor.focus();
-    });
+    focusTextLater(editor);
   };
   switch (popup.kind) {
     case 'blockMenu':

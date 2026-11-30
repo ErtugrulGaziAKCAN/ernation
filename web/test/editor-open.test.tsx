@@ -23,6 +23,8 @@ import { messages } from '../src/i18n';
 import { EditorPageContext } from '../src/editor/blocks/page-ref';
 import { fitTableToPage, setHeaderColumn, setHeaderRow } from '../src/editor/blocks/table-ops';
 import { editorOptions } from '../src/editor/options';
+import { BlockMenu } from '../src/editor/BlockMenu';
+import { blockSelection, deleteSelectedBlocks } from '../src/editor/selection';
 
 let root: Root | null = null;
 let host: HTMLElement | null = null;
@@ -35,6 +37,7 @@ afterEach(async () => {
 
 type LiveEditor = {
   updateBlock: (id: string, update: unknown) => unknown;
+  removeBlocks: (ids: string[]) => unknown;
   undo: () => boolean;
   getBlock: (id: string) => Block | undefined;
   prosemirrorView: EditorView;
@@ -225,6 +228,96 @@ describe('undo (Task 7)', () => {
     const texts = readBlocks(server).map((b) => (b.content as { text: string }[] | undefined)?.map((c) => c.text).join('') ?? '');
     expect(texts[0]).toBe('Bir');
     expect(texts).toContain('İki o yazdı');
+  });
+});
+
+describe('undo after a reconfigure (Task 7 fix round 1)', () => {
+  it('⌘Z still works after the plugin list changed at run time (plugin views recreated)', async () => {
+    const blocks = [
+      { id: 'a', type: 'paragraph', props: { textColor: 'default', backgroundColor: 'default', textAlignment: 'left' }, content: [{ type: 'text', text: 'Bir', styles: {} }], children: [] },
+    ] as unknown as Block[];
+    const { server } = await openPage(blocks);
+    const view = current!.prosemirrorView;
+    // A new plugin array: ProseMirror destroys and recreates every plugin view.
+    await act(async () => view.updateState(view.state.reconfigure({ plugins: [...view.state.plugins] })));
+    await settle();
+    await act(async () => void current!.updateBlock('a', { content: 'Bir yazdım' }));
+    await settle();
+    let undone = false;
+    await act(async () => void (undone = current!.undo()));
+    await settle();
+    expect(undone).toBe(true);
+    expect((readBlocks(server)[0]!.content as { text: string }[]).map((c) => c.text).join('')).toBe('Bir');
+  });
+});
+
+describe('block menu (Task 7 fix round 1)', () => {
+  it('a block deleted while its menu is open (a collaborator) leaves the menu empty, not a crash', async () => {
+    const blocks = [
+      { id: 'a', type: 'paragraph', props: { textColor: 'default', backgroundColor: 'default', textAlignment: 'left' }, content: [{ type: 'text', text: 'Bir', styles: {} }], children: [] },
+      { id: 'b', type: 'paragraph', props: { textColor: 'default', backgroundColor: 'default', textAlignment: 'left' }, content: [{ type: 'text', text: 'İki', styles: {} }], children: [] },
+    ] as unknown as Block[];
+    await openPage(blocks);
+    const menuHost = document.createElement('div');
+    document.body.append(menuHost);
+    const menuRoot = createRoot(menuHost);
+    const draw = (tick: number) => (
+      <BlockMenu key="m" editor={current as never} blockId="a" anchor={new DOMRect(10, 10 + tick, 0, 0)} onClose={() => {}} />
+    );
+    await act(async () => menuRoot.render(draw(0)));
+    expect(document.querySelector('.ern-block-menu')).not.toBeNull();
+    await act(async () => void current!.removeBlocks(['a']));
+    await act(async () => menuRoot.render(draw(1)));
+    expect(document.querySelector('.ern-block-menu')).toBeNull();
+    await act(async () => menuRoot.unmount());
+    menuHost.remove();
+  });
+});
+
+describe('block selection delete (Task 7 fix round 1)', () => {
+  const p = (id: string, text: string, children: Block[] = []) =>
+    ({ id, type: 'paragraph', props: { textColor: 'default', backgroundColor: 'default', textAlignment: 'left' }, content: [{ type: 'text', text, styles: {} }], children }) as unknown as Block;
+
+  /** The positions just before and after the block containers with these ids. */
+  function span(view: EditorView, ids: string[]): [number, number] {
+    let from = -1;
+    let to = -1;
+    view.state.doc.descendants((node, pos) => {
+      if (node.type.name === 'blockContainer' && ids.includes(node.attrs.id as string)) {
+        if (from < 0) from = pos;
+        to = pos + node.nodeSize;
+      }
+    });
+    return [from, to];
+  }
+
+  it('deleting every child of a nested block removes its child group, no empty line is left', async () => {
+    const { server } = await openPage([p('parent', 'Üst', [p('c1', 'Bir'), p('c2', 'İki')]), p('next', 'Sonraki')]);
+    const view = current!.prosemirrorView;
+    const [from, to] = span(view, ['c1', 'c2']);
+    await act(async () => {
+      view.dispatch(view.state.tr.setSelection(blockSelection(view.state.doc, from, to)));
+      deleteSelectedBlocks(view);
+    });
+    await settle();
+    const after = readBlocks(server);
+    expect(after.map((b) => b.id)).toEqual(['parent', 'next']);
+    expect(after[0]!.children).toEqual([]);
+  });
+
+  it('deleting every block of the page leaves one empty line', async () => {
+    const { server } = await openPage([p('a', 'Bir'), p('b', 'İki')]);
+    const view = current!.prosemirrorView;
+    const [from, to] = span(view, ['a', 'b']);
+    await act(async () => {
+      view.dispatch(view.state.tr.setSelection(blockSelection(view.state.doc, from, to)));
+      deleteSelectedBlocks(view);
+    });
+    await settle();
+    const after = readBlocks(server);
+    expect(after).toHaveLength(1);
+    expect(after[0]!.type).toBe('paragraph');
+    expect(after[0]!.content ?? []).toEqual([]);
   });
 });
 

@@ -51,7 +51,7 @@ export function pasteHandler(onUrlPasted: (editor: AnyEditor, pasted: PastedUrl)
   return ({ event, editor, defaultPasteHandler }) => {
     const text = event.clipboardData?.getData('text/plain') ?? '';
     const ed = editor as unknown as AnyEditor;
-    const inCode = ed.transact((tr) => !!tr.selection.$from.parent.type.spec.code);
+    const inCode = !!ed.prosemirrorState.selection.$from.parent.type.spec.code;
     if (text && Date.now() < plainUntil) {
       plainUntil = 0;
       ed.pasteText(text);

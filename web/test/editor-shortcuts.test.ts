@@ -79,3 +79,17 @@ describe('link box', () => {
     expect(linkHref('')).toBeNull();
   });
 });
+
+describe('markdown line rules', () => {
+  it('a. and i. start a numbered list; no other letter does ("s. 12" stays text)', async () => {
+    const { LETTER_LIST } = await import('../src/editor/markdown-rules');
+    for (const t of ['a. ', 'i. ', ' a. ']) expect(LETTER_LIST.test(t), t).toBe(true);
+    for (const t of ['s. ', 'b. ', 'ii. ', 'v. ', 'A. ', 'a.']) expect(LETTER_LIST.test(t), t).toBe(false);
+  });
+
+  it('only double quotes start a quote, not an apostrophe or guillemets', async () => {
+    const { QUOTE_MARK } = await import('../src/editor/markdown-rules');
+    for (const t of ['" ', '“ ', '” ']) expect(QUOTE_MARK.test(t), t).toBe(true);
+    for (const t of ["' ", '« ', '‘ ', '’ ', '» ']) expect(QUOTE_MARK.test(t), t).toBe(false);
+  });
+});

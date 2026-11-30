@@ -589,6 +589,7 @@ export const tr = {
       default: 'Varsayılan',
       linkCopied: 'Bloğa bağlantı kopyalandı.',
       moved: (title: string) => `Blok taşındı: ${title}`,
+      changedWhileMoving: 'Blok taşınırken değişti; bu sayfada da bırakıldı.',
       moveSearch: 'Sayfa ara…',
       dragHandle: 'Sürükleyin ya da menü için tıklayın',
       addBlock: 'Blok ekle',
