@@ -1,0 +1,134 @@
+import { SELF } from 'cloudflare:test';
+import * as decoding from 'lib0/decoding';
+import * as encoding from 'lib0/encoding';
+import * as awarenessProtocol from 'y-protocols/awareness';
+import * as syncProtocol from 'y-protocols/sync';
+import * as Y from 'yjs';
+import { ORIGIN } from './helpers';
+
+// A minimal y-protocols client of a page room, over the WebSocket of a SELF.fetch upgrade:
+// what the web editor's YProvider does (sync step 1/2, updates, awareness, `__YPS:` custom
+// messages), without reconnects.
+
+const MESSAGE_SYNC = 0;
+const MESSAGE_AWARENESS = 1;
+const CUSTOM = '__YPS:';
+/** Transaction origin of updates that came from the room (not sent back). */
+const REMOTE = Symbol('remote');
+
+export type Credential = { cookie?: string; token?: string; origin?: string };
+
+export type RoomClient = {
+  doc: Y.Doc;
+  awareness: awarenessProtocol.Awareness;
+  ws: WebSocket;
+  /** Parsed `__YPS:` messages from the room, in arrival order. */
+  custom: { type: string }[];
+  /** The close code and reason once the room closed the socket. */
+  closed: { code: number; reason: string } | null;
+  /** Resolves once the room answered this client's sync step 1. */
+  synced: Promise<void>;
+  /** Sends this client's awareness state (any message triggers the room's access recheck). */
+  sendAwareness(state?: Record<string, unknown>): void;
+  close(): void;
+};
+
+/** The upgrade request for page `pageId`'s room. */
+export function roomRequest(pageId: string, cred: Credential = {}, upgrade = true): Promise<Response> {
+  const headers: Record<string, string> = {};
+  if (upgrade) headers.upgrade = 'websocket';
+  if (cred.cookie) headers.cookie = cred.cookie;
+  if (cred.token) headers.authorization = `Bearer ${cred.token}`;
+  if (cred.origin) headers.origin = cred.origin;
+  return SELF.fetch(`${ORIGIN}/api/rooms/${pageId}`, { headers });
+}
+
+/** Connects to the room of `pageId` and starts the sync; fails unless the upgrade succeeds. */
+export async function connectRoom(pageId: string, cred: Credential): Promise<RoomClient> {
+  const res = await roomRequest(pageId, cred);
+  if (res.status !== 101 || !res.webSocket) throw new Error(`upgrade failed: ${res.status} ${await res.text()}`);
+  return attach(res.webSocket);
+}
+
+/** A client over an upgrade response's WebSocket (accepted here). */
+export function attach(ws: WebSocket): RoomClient {
+  ws.binaryType = 'arraybuffer'; // binary frames would otherwise arrive as Blobs
+  ws.accept();
+  const doc = new Y.Doc();
+  const awareness = new awarenessProtocol.Awareness(doc);
+  let resolveSynced!: () => void;
+  const client: RoomClient = {
+    doc,
+    awareness,
+    ws,
+    custom: [],
+    closed: null,
+    synced: new Promise<void>((r) => (resolveSynced = r)),
+    sendAwareness(state = { user: { name: 'Deneme' } }) {
+      awareness.setLocalState(state);
+      const e = encoding.createEncoder();
+      encoding.writeVarUint(e, MESSAGE_AWARENESS);
+      encoding.writeVarUint8Array(e, awarenessProtocol.encodeAwarenessUpdate(awareness, [doc.clientID]));
+      send(encoding.toUint8Array(e));
+    },
+    close() {
+      try {
+        ws.close(1000, 'bye');
+      } catch {
+        // already closed
+      }
+    },
+  };
+  const send = (m: Uint8Array) => {
+    try {
+      ws.send(m);
+    } catch {
+      // the room closed the socket; its close event is on the way
+    }
+  };
+
+  ws.addEventListener('message', (event) => {
+    const data = event.data;
+    if (typeof data === 'string') {
+      if (data.startsWith(CUSTOM)) client.custom.push(JSON.parse(data.slice(CUSTOM.length)) as { type: string });
+      return;
+    }
+    const decoder = decoding.createDecoder(new Uint8Array(data as ArrayBuffer));
+    const kind = decoding.readVarUint(decoder);
+    if (kind === MESSAGE_SYNC) {
+      const e = encoding.createEncoder();
+      encoding.writeVarUint(e, MESSAGE_SYNC);
+      const type = syncProtocol.readSyncMessage(decoder, e, doc, REMOTE);
+      if (type === syncProtocol.messageYjsSyncStep2) resolveSynced();
+      if (encoding.length(e) > 1) send(encoding.toUint8Array(e));
+    } else if (kind === MESSAGE_AWARENESS) {
+      awarenessProtocol.applyAwarenessUpdate(awareness, decoding.readVarUint8Array(decoder), REMOTE);
+    }
+  });
+  ws.addEventListener('close', (event) => {
+    client.closed = { code: event.code, reason: event.reason };
+  });
+  doc.on('update', (update: Uint8Array, origin: unknown) => {
+    if (origin === REMOTE) return;
+    const e = encoding.createEncoder();
+    encoding.writeVarUint(e, MESSAGE_SYNC);
+    syncProtocol.writeUpdate(e, update);
+    send(encoding.toUint8Array(e));
+  });
+
+  // The provider's opening move: our state vector, so the room answers with what we lack.
+  const e = encoding.createEncoder();
+  encoding.writeVarUint(e, MESSAGE_SYNC);
+  syncProtocol.writeSyncStep1(e, doc);
+  send(encoding.toUint8Array(e));
+  return client;
+}
+
+/** Waits until `check` holds (polled every 10 ms), failing after `ms`. */
+export async function until(check: () => boolean | Promise<boolean>, ms = 3000, what = 'condition'): Promise<void> {
+  const end = Date.now() + ms;
+  while (!(await check())) {
+    if (Date.now() > end) throw new Error(`timed out waiting for ${what}`);
+    await new Promise((r) => setTimeout(r, 10));
+  }
+}

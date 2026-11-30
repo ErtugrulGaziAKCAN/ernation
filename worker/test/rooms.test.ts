@@ -1,0 +1,313 @@
+import { createExecutionContext, env, listDurableObjectIds, runInDurableObject, SELF, waitOnExecutionContext } from 'cloudflare:test';
+import { FRAGMENT, readBlocks, writeBlocks, type Block, type Level } from '@ernation/shared';
+import { beforeAll, describe, expect, it } from 'vitest';
+import * as Y from 'yjs';
+import worker from '../src/index';
+import type { Env } from '../src/env';
+import { checkRoomAccess } from '../src/rooms/access';
+import { room, type PageRoom } from '../src/rooms/page-room';
+import {
+  bootstrapOwner, countingDb, createTeamspace, insertPage, mintToken, newUser, ORIGIN, sha256Hex, type Who,
+} from './helpers';
+import { attach, connectRoom, roomRequest, until, type RoomClient } from './room-client';
+
+// The page room's WebSocket (spec §9): GET /api/rooms/:id upgrades after the same identity
+// and page checks as REST, the room applies a connection's updates only with a content-write
+// level on a live page, and rechecks the access at most every ROOM_RECHECK_MS while the socket
+// is open (Review Focus 1 and 5).
+
+const e = env as unknown as Env;
+let owner: Who;
+let ali: Who;
+let bea: Who;
+let ts = '';
+
+beforeAll(async () => {
+  owner = await bootstrapOwner('sahip@oda.test');
+  ali = await newUser(owner, 'ali@oda.test', 'member');
+  bea = await newUser(owner, 'bea@oda.test', 'member');
+  ts = await createTeamspace(owner, 'Oda alanı', 'closed');
+});
+
+/** A page of the teamspace with its own ACL: exactly the given people at the given levels. */
+async function pageFor(grants: [Who, Level][], opts: { kind?: 'page' | 'database'; parent?: string } = {}): Promise<string> {
+  const id = await insertPage({ title: 'Oda sayfası', createdBy: owner.id, teamspace: ts });
+  await e.DB.batch([
+    e.DB.prepare(
+      `UPDATE pages SET acl_id = 'c:' || id, perm_custom = 1, kind = ?2,
+         parent_id = COALESCE(?3, parent_id), parent_kind = CASE WHEN ?3 IS NULL THEN parent_kind ELSE 'database' END
+       WHERE id = ?1`,
+    ).bind(id, opts.parent ? 'row' : (opts.kind ?? 'page'), opts.parent ?? null),
+    ...grants.map(([who, level]) =>
+      e.DB.prepare('INSERT INTO acl_grants (acl_id, principal, level) VALUES (?, ?, ?)').bind(`c:${id}`, `u:${who.id}`, level)),
+  ]);
+  return id;
+}
+
+const stubOf = (pageId: string) => e.PAGE_ROOM.get(e.PAGE_ROOM.idFromName(pageId));
+const roomText = (pageId: string) =>
+  runInDurableObject(stubOf(pageId), (inst: PageRoom) => JSON.stringify(readBlocks(inst.document)));
+const docText = (doc: Y.Doc) => JSON.stringify(readBlocks(doc));
+
+/** One paragraph with `text` appended to the client's copy (its update goes to the room). */
+function type(client: RoomClient, text: string) {
+  const p: Block = { id: crypto.randomUUID(), type: 'paragraph', props: {}, content: [{ type: 'text', text, styles: {} }], children: [] };
+  writeBlocks(client.doc, [p], 'append');
+}
+
+async function open(pageId: string, who: Who): Promise<RoomClient> {
+  const c = await connectRoom(pageId, { cookie: who.cookie });
+  await c.synced;
+  return c;
+}
+
+async function errorOf(res: Response) {
+  return { status: res.status, code: ((await res.json()) as { code: string }).code };
+}
+
+describe('GET /api/rooms/:id refusals', () => {
+  it('no session → 401 session_required', async () => {
+    const page = await pageFor([[ali, 'edit']]);
+    expect(await errorOf(await roomRequest(page))).toEqual({ status: 401, code: 'session_required' });
+  });
+
+  it('pending account → 403 account_pending', async () => {
+    const pending = await newUser(owner, 'bekleyen@oda.test', 'member');
+    const page = await pageFor([[pending, 'edit']]);
+    await e.DB.prepare(`UPDATE users SET status = 'pending' WHERE id = ?`).bind(pending.id).run();
+    expect(await errorOf(await roomRequest(page, { cookie: pending.cookie }))).toEqual({ status: 403, code: 'account_pending' });
+  });
+
+  it('invisible page → 404 page_not_found', async () => {
+    const page = await pageFor([[ali, 'edit']]);
+    expect(await errorOf(await roomRequest(page, { cookie: bea.cookie }))).toEqual({ status: 404, code: 'page_not_found' });
+    expect(await errorOf(await roomRequest(crypto.randomUUID(), { cookie: bea.cookie }))).toEqual({ status: 404, code: 'page_not_found' });
+    expect(await errorOf(await roomRequest('bozuk', { cookie: bea.cookie }))).toEqual({ status: 404, code: 'page_not_found' });
+  });
+
+  it('plain GET → 426 websocket_required', async () => {
+    const page = await pageFor([[ali, 'edit']]);
+    expect(await errorOf(await roomRequest(page, { cookie: ali.cookie }, false))).toEqual({ status: 426, code: 'websocket_required' });
+  });
+
+  it('a handshake from a foreign Origin is refused', async () => {
+    const page = await pageFor([[ali, 'edit']]);
+    const res = await roomRequest(page, { cookie: ali.cookie, origin: 'https://kotu.example' });
+    expect(await errorOf(res)).toEqual({ status: 403, code: 'forbidden' });
+    const target = e.PAGE_ROOM.idFromName(page);
+    const exists = async () => (await listDurableObjectIds(e.PAGE_ROOM)).some((id) => id.equals(target));
+    expect(await exists()).toBe(false);
+    // The same handshake from the app's own origin opens the room (so the check above can fail).
+    const c = await connectRoom(page, { cookie: ali.cookie, origin: ORIGIN });
+    await c.synced;
+    expect(await exists()).toBe(true);
+    c.close();
+  });
+
+  it('database page → 400 database_has_no_content', async () => {
+    const page = await pageFor([[ali, 'edit']], { kind: 'database' });
+    expect(await errorOf(await roomRequest(page, { cookie: ali.cookie }))).toEqual({ status: 400, code: 'database_has_no_content' });
+  });
+
+  it('a socket reaching the room without an identity is closed with 1008', async () => {
+    const page = await pageFor([[ali, 'edit']]);
+    const stub = await room(e, page);
+    const res = await stub.fetch(`${ORIGIN}/api/rooms/${page}`, { headers: { upgrade: 'websocket' } });
+    const c = attach(res.webSocket!);
+    await until(() => c.closed !== null, 3000, 'close');
+    expect(c.closed!.code).toBe(1008);
+  });
+
+  it('room upgrade: 2 D1 calls, rows read measured (spec §12)', async () => {
+    const page = await pageFor([[ali, 'edit']]);
+    const counting = countingDb(e.DB);
+    const ctx = createExecutionContext();
+    const res = await worker.fetch(
+      new Request(`${ORIGIN}/api/rooms/${page}`, { headers: { upgrade: 'websocket', cookie: ali.cookie } }),
+      { ...e, DB: counting.db } as never, ctx,
+    );
+    await waitOnExecutionContext(ctx);
+    expect(res.status).toBe(101);
+    attach(res.webSocket!).close();
+    expect(counting.calls()).toBe(2);
+    const recheck = countingDb(e.DB);
+    const hash = await sha256Hex(/^ern_session=(.*)$/.exec(ali.cookie)![1]!);
+    expect(await checkRoomAccess(recheck.db, page, { kind: 'session', hash })).toEqual({ level: 'edit', trashed: false });
+    expect(recheck.calls()).toBe(1);
+    console.log('room rows_read', JSON.stringify({ upgrade: counting.rowsRead(), recheck: recheck.rowsRead() }));
+    // Measured 10 (session 3 + pageAccess 7) and 7 here; both grow only with the page's grants and the caller's teamspaces.
+    expect(counting.rowsRead()).toBeLessThanOrEqual(20);
+    expect(recheck.rowsRead()).toBeLessThanOrEqual(15);
+  });
+});
+
+describe('room write rights', () => {
+  it("an editor's update reaches a viewer; the viewer's own update is not applied", async () => {
+    const page = await pageFor([[ali, 'edit'], [bea, 'view']]);
+    const a = await open(page, ali);
+    const b = await open(page, bea);
+    type(a, 'Editörün satırı');
+    await until(() => docText(b.doc).includes('Editörün satırı'), 3000, 'the viewer to get the edit');
+    type(b, 'İzleyicinin satırı');
+    // A later edit of the editor arrives after the viewer's message was handled.
+    type(a, 'İkinci satır');
+    await until(() => docText(b.doc).includes('İkinci satır'), 3000, 'the second edit');
+    const text = await roomText(page);
+    expect(text).toContain('Editörün satırı');
+    expect(text).not.toContain('İzleyicinin satırı');
+    expect(docText(a.doc)).not.toContain('İzleyicinin satırı');
+    a.close();
+    b.close();
+  });
+
+  it('comment level is read-only', async () => {
+    const page = await pageFor([[ali, 'edit'], [bea, 'comment']]);
+    const b = await open(page, bea);
+    type(b, 'Yorumcunun satırı');
+    const a = await open(page, ali);
+    type(a, 'Sonraki');
+    await until(async () => (await roomText(page)).includes('Sonraki'), 3000, 'the editor');
+    expect(await roomText(page)).not.toContain('Yorumcunun satırı');
+    a.close();
+    b.close();
+  });
+
+  it('edit_content on a row page writes', async () => {
+    const database = await pageFor([[ali, 'edit_content']], { kind: 'database' });
+    const row = await pageFor([[ali, 'edit_content']], { parent: database });
+    const a = await open(row, ali);
+    type(a, 'Satır içeriği');
+    await until(async () => (await roomText(row)).includes('Satır içeriği'), 3000, 'the row edit');
+    a.close();
+  });
+
+  it("an ern_ token connects with its owner's level", async () => {
+    const page = await pageFor([[ali, 'edit_content'], [bea, 'view']]);
+    const writer = await connectRoom(page, { token: await mintToken(ali) });
+    const reader = await connectRoom(page, { token: await mintToken(bea) });
+    await Promise.all([writer.synced, reader.synced]);
+    type(reader, 'Okuyucu jetonu');
+    type(writer, 'Yazar jetonu');
+    await until(async () => (await roomText(page)).includes('Yazar jetonu'), 3000, 'the token edit');
+    await until(() => docText(reader.doc).includes('Yazar jetonu'), 3000, 'the reader');
+    expect(await roomText(page)).not.toContain('Okuyucu jetonu');
+    writer.close();
+    reader.close();
+  });
+
+  it('a trashed page opens read-only', async () => {
+    const page = await pageFor([[ali, 'full']]);
+    await e.DB.prepare('UPDATE pages SET trashed_at = ? WHERE id = ?').bind(Date.now(), page).run();
+    const a = await open(page, ali);
+    type(a, 'Çöpteki sayfaya');
+    a.sendAwareness();
+    await new Promise((r) => setTimeout(r, 50));
+    expect(await roomText(page)).not.toContain('Çöpteki sayfaya');
+    a.close();
+  });
+
+  it('a session slid by the upgrade re-sends its cookie on the 101', async () => {
+    const dan = await newUser(owner, 'dan@oda.test', 'member');
+    const page = await pageFor([[dan, 'view']]);
+    const hash = await sha256Hex(/^ern_session=(.*)$/.exec(dan.cookie)![1]!);
+    await e.DB.prepare('UPDATE sessions SET last_seen_at = 0 WHERE token_hash = ?').bind(hash).run();
+    const res = await roomRequest(page, { cookie: dan.cookie });
+    expect(res.status).toBe(101);
+    expect(res.headers.get('set-cookie')).toMatch(/^ern_session=/);
+    attach(res.webSocket!).close();
+  });
+
+  it('an OAuth access token of the MCP connector is refused', async () => {
+    const page = await pageFor([[ali, 'edit']]);
+    const res = await SELF.fetch(`${ORIGIN}/api/rooms/${page}`, {
+      headers: { upgrade: 'websocket', authorization: `Bearer ${ali.id}:grant:secret` },
+    });
+    expect(await errorOf(res)).toEqual({ status: 403, code: 'connector_only' });
+  });
+});
+
+describe('live access rechecks', () => {
+  it('access revoked while connected closes the socket on the next message after the recheck interval', async () => {
+    const page = await pageFor([[ali, 'edit']]);
+    const a = await open(page, ali);
+    // Within the interval nothing is read again: a revoked grant does not act yet.
+    await e.DB.prepare('DELETE FROM acl_grants WHERE acl_id = ?').bind(`c:${page}`).run();
+    a.sendAwareness();
+    type(a, 'Aralık içinde');
+    await until(async () => (await roomText(page)).includes('Aralık içinde'), 3000, 'the edit within the interval');
+    expect(a.closed).toBeNull();
+    await runInDurableObject(stubOf(page), (inst: PageRoom) => {
+      inst.recheckMs = 0;
+    });
+    a.sendAwareness({ user: { name: 'Ali' } });
+    type(a, 'İptalden sonra');
+    await until(() => a.closed !== null, 3000, 'the room to close the socket');
+    expect(a.closed).toEqual({ code: 4403, reason: 'access_revoked' });
+    expect(await roomText(page)).not.toContain('İptalden sonra');
+  });
+
+  it('a disabled account is closed out at the recheck', async () => {
+    const cem = await newUser(owner, 'cem@oda.test', 'member');
+    const page = await pageFor([[cem, 'edit']]);
+    const c = await open(page, cem);
+    await runInDurableObject(stubOf(page), (inst: PageRoom) => {
+      inst.recheckMs = 0;
+    });
+    await e.DB.prepare('UPDATE users SET disabled_at = 1 WHERE id = ?').bind(cem.id).run();
+    c.sendAwareness();
+    await until(() => c.closed !== null, 3000, 'close');
+    expect(c.closed!.code).toBe(4403);
+  });
+
+  it('a page trashed while open turns the connection read-only and drops its updates', async () => {
+    const page = await pageFor([[ali, 'edit']]);
+    const a = await open(page, ali);
+    type(a, 'Çöpten önce');
+    await until(async () => (await roomText(page)).includes('Çöpten önce'), 3000, 'the first edit');
+    await runInDurableObject(stubOf(page), (inst: PageRoom) => {
+      inst.recheckMs = 0;
+    });
+    await e.DB.prepare('UPDATE pages SET trashed_at = ? WHERE id = ?').bind(Date.now(), page).run();
+    type(a, 'Çöpten sonra');
+    await until(() => a.custom.some((m) => m.type === 'readonly'), 3000, 'the readonly message');
+    a.sendAwareness();
+    await new Promise((r) => setTimeout(r, 50));
+    expect(await roomText(page)).not.toContain('Çöpten sonra');
+    expect(a.closed).toBeNull();
+    // Restored: the next message turns it writable again, and the room syncs with the client
+    // again, so its edits arrive (with the one dropped while trashed, as after a reconnect).
+    await e.DB.prepare('UPDATE pages SET trashed_at = NULL WHERE id = ?').bind(page).run();
+    a.sendAwareness();
+    await until(() => a.custom.some((m) => m.type === 'writable'), 3000, 'the writable message');
+    type(a, 'Geri yüklendi');
+    await until(async () => (await roomText(page)).includes('Geri yüklendi'), 3000, 'the edit after restore');
+    a.close();
+  });
+});
+
+describe('saving when people leave', () => {
+  it('the last client leaving flushes D1 at once', async () => {
+    const page = await pageFor([[ali, 'edit'], [bea, 'edit']]);
+    const a = await open(page, ali);
+    const b = await open(page, bea);
+    type(a, 'Kapanışta kaydedilir');
+    await until(async () => (await roomText(page)).includes('Kapanışta kaydedilir'), 3000, 'the edit');
+    const md = () => e.DB.prepare('SELECT content_md FROM pages WHERE id = ?').bind(page).first<string | null>('content_md');
+    a.close();
+    await new Promise((r) => setTimeout(r, 100));
+    expect((await md()) ?? '').not.toContain('Kapanışta kaydedilir'); // someone is still in the room
+    b.close();
+    await until(async () => ((await md()) ?? '').includes('Kapanışta kaydedilir'), 3000, 'the D1 copy');
+  });
+
+  it('a write and disconnect within 300 ms is not lost', async () => {
+    const page = await pageFor([[ali, 'edit'], [bea, 'view']]);
+    const a = await open(page, ali);
+    type(a, 'Hemen çıkan');
+    a.close();
+    const b = await open(page, bea);
+    expect(docText(b.doc)).toContain('Hemen çıkan');
+    expect(b.doc.getXmlFragment(FRAGMENT).length).toBeGreaterThan(0);
+    b.close();
+  });
+});

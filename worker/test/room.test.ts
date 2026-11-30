@@ -5,6 +5,7 @@ import {
 import { describe, expect, it, vi } from 'vitest';
 import * as Y from 'yjs';
 import type { Env } from '../src/env';
+import { identityHeader, IDENTITY_HEADER } from '../src/rooms/access';
 import { flushStatements } from '../src/rooms/flush';
 import { room, type PageRoom } from '../src/rooms/page-room';
 import { newClock } from '../src/rooms/schedule';
@@ -40,8 +41,13 @@ type Row = { content_json: string | null; content_md: string | null; content_tex
 const pageRow = (id: string) =>
   env.DB.prepare('SELECT content_json, content_md, content_text, search_body, edited_at, edited_by FROM pages WHERE id = ?').bind(id).first<Row>();
 
-/** A connected editor as the room sees it (Task 3 fills `state` from the identity header). */
-const conn = (uid: string) => ({ id: `c-${uid}`, state: { uid }, readyState: 1, send() {}, close() {} }) as never;
+/** A connected editor as the room sees it (its `state` holds the identity the Worker route checked). */
+const conn = (uid: string) =>
+  ({ id: `c-${uid}`, state: { uid, write: true }, readyState: 1, send() {}, close() {}, setState(this: { state: unknown }, v: unknown) { this.state = v; } }) as never;
+/** The upgrade request as the Worker route forwards it: with the caller's identity (rooms/access.ts). */
+const joinRequest = (uid: string) => new Request('https://ernation.test/', {
+  headers: { [IDENTITY_HEADER]: identityHeader({ uid, name: 'Ali', write: true, credential: { kind: 'session', hash: 'h' }, checkedAt: Date.now() }) },
+});
 
 function varUint(n: number): number[] {
   const out: number[] = [];
@@ -475,7 +481,7 @@ describe('PageRoom review fixes', () => {
       expect(inst.isReadOnly(conn(ALI))).toBe(true);
       // A late joiner is told at once.
       const sent = vi.spyOn(inst, 'sendCustomMessage');
-      inst.onConnect(conn(ALI), { request: new Request('https://ernation.test/') });
+      inst.onConnect(conn(ALI), { request: joinRequest(ALI) });
       expect(sent).toHaveBeenCalledWith(expect.anything(), JSON.stringify({ type: 'too_large' }));
       // Even a server-side write is not copied over the unreadable D1 value.
       writeBlocks(inst.document, md('Üstüne yazma.'), 'replace', { uid: ALI });

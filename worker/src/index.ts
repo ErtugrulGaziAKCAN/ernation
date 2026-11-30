@@ -11,6 +11,7 @@ import type { AppEnv, Env } from './env';
 import { pages, tree } from './pages/routes';
 import { purgeTrash } from './pages/write';
 import { drainRoomPurges } from './rooms/purge';
+import { rooms } from './rooms/routes';
 import { invites } from './users/invites';
 import { users } from './users/routes';
 import { purgePendingSignups, signups } from './users/signups';
@@ -62,6 +63,7 @@ app.route('/api/workspace', workspace);
 app.route('/api/teamspaces', teamspaces);
 app.route('/api/pages', shares);
 app.route('/api/pages', pages);
+app.route('/api/rooms', rooms);
 app.route('/api', tree);
 app.route('/', authorize);
 

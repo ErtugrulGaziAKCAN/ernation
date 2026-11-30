@@ -135,6 +135,10 @@ export const ERRORS = {
   invalid_cover: 'Geçersiz kapak.',
   invalid_lock: 'Geçersiz kilit değeri.',
   nothing_to_change: 'Değiştirilecek bir alan yok.',
+
+  // Page rooms (live editing)
+  websocket_required: 'Bu adres WebSocket bağlantısı bekliyor.',
+  database_has_no_content: 'Veritabanı sayfasının metin içeriği yok.',
 } satisfies Record<string, string>;
 
 export type ErrorCode = keyof typeof ERRORS;

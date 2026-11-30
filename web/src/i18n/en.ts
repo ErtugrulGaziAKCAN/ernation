@@ -172,6 +172,10 @@ export const en: Messages = {
     invalid_cover: 'Invalid cover.',
     invalid_lock: 'Invalid lock value.',
     nothing_to_change: 'There is nothing to change.',
+
+    // Page rooms (live editing)
+    websocket_required: 'This address expects a WebSocket connection.',
+    database_has_no_content: 'A database page has no text content.',
   },
   signup: {
     title: 'Create an account',

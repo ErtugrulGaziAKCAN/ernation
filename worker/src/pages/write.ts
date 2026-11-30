@@ -107,7 +107,7 @@ const pageSelect = (db: D1Database, id: string, uid: string) =>
 const pageBody = (r: D1Result | undefined) => `{"page":${(r?.results[0] as { j: string } | undefined)?.j ?? 'null'}}`;
 
 /** The page must be live and the caller at `need`: 404 when invisible or trashed, 403 when below. */
-function requireLive(access: PageAccess | null, need: Level): PageAccess {
+export function requireLive(access: PageAccess | null, need: Level): PageAccess {
   if (access && access.level !== 'none' && access.page.trashed_at !== null) fail(404, 'page_not_found');
   return checkLevel(access, need);
 }

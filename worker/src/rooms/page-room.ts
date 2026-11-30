@@ -3,6 +3,7 @@ import { getServerByName, type Connection, type ConnectionContext, type WSMessag
 import { YServer } from 'y-partyserver';
 import * as Y from 'yjs';
 import type { Env } from '../env';
+import { checkRoomAccess, IDENTITY_HEADER, parseIdentity, roomWrite, type RoomIdentity } from './access';
 import { flushStatements } from './flush';
 import { dueWork, newClock, nextAlarm, type RoomClock } from './schedule';
 import { roomTiming, type RoomTiming } from './timing';
@@ -13,6 +14,9 @@ const CHUNK = 1_048_576;
 const SEED = 'seed';
 /** Transaction origin of loading the stored state on a wake. */
 const LOAD = Symbol('load');
+
+/** WebSocket readyState OPEN. */
+const OPEN = 1;
 
 /** Failed D1 batches in a row after which the copy (or the snapshot) is given up until the next edit. */
 const MAX_TRIES = 3;
@@ -31,6 +35,38 @@ function originUid(origin: unknown): string | null {
 function connectionUid(connection: Connection): string | null {
   const state = connection.state as { uid?: unknown } | null;
   return typeof state?.uid === 'string' ? state.uid : null;
+}
+
+/** The identity the Worker route gave the connection (kept in its state across hibernation). */
+const identityOf = (connection: Connection): RoomIdentity | null => parseIdentity(connection.state);
+
+/**
+ * y-protocols sync step 1 (messageSync 0, step 1 0, the state vector as a var-length byte
+ * array): asks the client for every update the room lacks.
+ */
+function syncStep1(doc: Y.Doc): Uint8Array {
+  const sv = Y.encodeStateVector(doc);
+  const head = [0, 0];
+  for (let n = sv.length; ; n >>>= 7) {
+    if (n <= 0x7f) {
+      head.push(n);
+      break;
+    }
+    head.push((n & 0x7f) | 0x80);
+  }
+  const m = new Uint8Array(head.length + sv.length);
+  m.set(head);
+  m.set(sv, head.length);
+  return m;
+}
+
+/** Closes a socket that may already be closing. */
+function closeQuietly(connection: Connection, code: number, reason: string): void {
+  try {
+    connection.close(code, reason);
+  } catch {
+    // already closing
+  }
 }
 
 /** Only the kind of a failure is logged, never its message (a parse error can quote page content). */
@@ -54,6 +90,8 @@ export class PageRoom extends YServer {
 
   clock: RoomClock = newClock();
   timing: RoomTiming = roomTiming(this.roomEnv);
+  /** How old a connection's access check may be before its next message reads it again (tests set 0). */
+  recheckMs: number = this.timing.recheckMs;
   /** The user whose socket message is being applied (set around `handleMessage`). */
   editor: string | null = null;
 
@@ -65,6 +103,8 @@ export class PageRoom extends YServer {
   private warned = new Set<string>();
   /** runDue calls run one after another (an alarm can arrive while a close flush awaits D1). */
   private running: Promise<unknown> = Promise.resolve();
+  /** Per connection id: the tail of its messages waiting behind an access recheck. */
+  private queues = new Map<string, Promise<void>>();
 
   private get roomEnv(): Env {
     return this.env as unknown as Env;
@@ -139,9 +179,13 @@ export class PageRoom extends YServer {
     });
   }
 
-  /** A room whose D1 content could not be read takes no edits (Task 3 adds the connection's own write right). */
-  isReadOnly(_connection: Connection): boolean {
-    return this.clock.seedRejected;
+  /**
+   * A connection writes only with the content-write right of its identity (`edit_content` or
+   * more on a live page, rechecked while it is open); a room whose D1 content could not be read
+   * takes no edits from anyone.
+   */
+  isReadOnly(connection: Connection): boolean {
+    return (connection.state as { write?: unknown } | null)?.write !== true || this.clock.seedRejected;
   }
 
   /** The page cannot be copied to D1 (too large, unreadable, refused): the editor shows its banner. */
@@ -149,10 +193,94 @@ export class PageRoom extends YServer {
     return this.clock.oversize;
   }
 
-  /** The library's sync start, plus the "too large" state for a client joining late. */
+  /**
+   * Keeps the identity the Worker route checked (`x-ern-identity`) as the connection's state;
+   * without one (the room reached some other way) the socket is closed with 1008 before any
+   * content or presence is sent. Then the library's sync start, plus the "too large" state for
+   * a client joining late.
+   */
   onConnect(connection: Connection, ctx: ConnectionContext): void {
+    const identity = parseIdentity(ctx.request.headers.get(IDENTITY_HEADER));
+    if (!identity) {
+      closeQuietly(connection, 1008, 'identity_required');
+      return;
+    }
+    connection.setState(identity);
     super.onConnect(connection, ctx);
     if (this.clock.oversize) this.sendCustomMessage(connection, JSON.stringify({ type: 'too_large' }));
+  }
+
+  /**
+   * A connection's messages are applied in arrival order. Before one is applied, an access
+   * check older than `recheckMs` is read again (`checkRoomAccess`); the messages arriving
+   * meanwhile wait behind it. Other connections are not held up.
+   */
+  onMessage(connection: Connection, message: WSMessage): void | Promise<void> {
+    const id = connection.id;
+    const waiting = this.queues.get(id);
+    if (waiting === undefined && !this.recheckDue(connection)) {
+      this.handleMessage(connection, message);
+      return;
+    }
+    const tail = (waiting ?? Promise.resolve())
+      .then(() => this.applyChecked(connection, message))
+      .catch((e: unknown) => console.error('ROOM_MESSAGE_FAILED', this.name, errorKind(e)));
+    this.queues.set(id, tail);
+    void tail.then(() => {
+      if (this.queues.get(id) === tail) this.queues.delete(id);
+    });
+    return tail;
+  }
+
+  private recheckDue(connection: Connection): boolean {
+    const identity = identityOf(connection);
+    return identity !== null && Date.now() - identity.checkedAt > this.recheckMs;
+  }
+
+  private async applyChecked(connection: Connection, message: WSMessage): Promise<void> {
+    if (connection.readyState !== OPEN) return; // closed meanwhile (revoked): drop what it sent after
+    if (this.recheckDue(connection) && !(await this.recheck(connection))) return;
+    if (connection.readyState !== OPEN) return;
+    this.handleMessage(connection, message);
+  }
+
+  /**
+   * Reads the connection's access again. No access (revoked, account disabled or pending,
+   * credential gone, page deleted) closes it with 4403; a changed write right updates its state
+   * and tells the client (`readonly` / `writable`; a writable one is also asked to sync again).
+   * A failed read closes it with 1011, so the client reconnects through the route's checks
+   * instead of having its updates dropped unseen. True when the message may be applied.
+   */
+  private async recheck(connection: Connection): Promise<boolean> {
+    const identity = identityOf(connection)!;
+    const at = Date.now();
+    let access: Awaited<ReturnType<typeof checkRoomAccess>>;
+    try {
+      access = await checkRoomAccess(this.roomEnv.DB, this.name, identity.credential);
+    } catch (e) {
+      console.error('ROOM_RECHECK_FAILED', this.name, errorKind(e));
+      closeQuietly(connection, 1011, 'recheck_failed');
+      return false;
+    }
+    if (!access || access.level === 'none') {
+      closeQuietly(connection, 4403, 'access_revoked');
+      return false;
+    }
+    const write = roomWrite(access.level, access.trashed);
+    connection.setState((prev: unknown) => ({ ...(prev as object), write, checkedAt: at }));
+    if (write === identity.write) return true;
+    this.sendCustomMessage(connection, JSON.stringify({ type: write ? 'writable' : 'readonly' }));
+    // Updates dropped while it was read-only leave a gap in the client's Yjs clock, and the room
+    // would keep every later update of that client pending: a fresh sync step 1 makes the client
+    // send what the room lacks (Yjs merges it, as after a reconnect, spec §14).
+    if (write) {
+      try {
+        connection.send(syncStep1(this.document));
+      } catch {
+        // closing
+      }
+    }
+    return true;
   }
 
   handleMessage(connection: Connection, message: WSMessage): void {
