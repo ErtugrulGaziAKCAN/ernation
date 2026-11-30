@@ -1,4 +1,5 @@
 import {
+  createTypeEnv,
   foldCase,
   MAX_FILTER_DEPTH,
   MAX_NAME_CHARS,
@@ -10,10 +11,12 @@ import {
   type Computed,
   type Level,
   type PropertyDef,
+  type FType,
   type Group,
   type Query,
   type QueryEntry,
   type QueryRow,
+  type TypeEnv,
   type Schema,
   type WeekStart,
 } from '@ernation/shared';
@@ -214,21 +217,34 @@ function agentRow(db: DbCache, shown: Shown, level: Level, schema: Schema, proje
   };
 }
 
+/** What a grouped property's keys are: people, pages, or plain values (P4-R66: from its type, never from a key's shape). */
+type KeyKind = 'person' | 'page' | 'plain';
+
+/** The key kind of a formula or rollup from its typed result: a person or page result (or a list of them), else plain. */
+function kindOfResult(t: FType | null | undefined): KeyKind {
+  const item = t && typeof t === 'object' && 'list' in t ? t.list : t;
+  if (item === 'person') return 'person';
+  return item && typeof item === 'object' && 'page' in item ? 'page' : 'plain';
+}
+
 /**
- * A group key as an agent reads it (Task 8 I2): an option's name, a person's email, a page's link
- * (with its title as the value); the engine's own key for dates, numbers, text, status groups and
- * the empty group (''). A page the reader cannot see never makes a group (the engine skips it);
- * one that would read as `hidden`.
+ * A group key as an agent reads it (Task 8 I2, P4-R65, P4-R66):
+ * - an option's name;
+ * - a person the reader may list: their email; anyone else: their id, with their name as the value;
+ * - a page: its link, with its title as the value (a page the reader cannot see never makes a
+ *   group, the engine skips it; one that would reads as `hidden`);
+ * - the engine's own key and value for dates, numbers, text, status groups and the empty group ('').
+ * A formula's or rollup's keys are people or pages only when its result type says so (`kind`):
+ * text that looks like an id stays text.
  */
-function agentGroupKey(prop: PropertyDef | undefined, key: string, value: unknown, actx: AgentCtx): { key: string; value: unknown } {
+function agentGroupKey(prop: PropertyDef | undefined, kind: KeyKind, key: string, value: unknown, actx: AgentCtx): { key: string; value: unknown } {
   if (key === '' || !prop) return { key, value };
-  // A person the reader may list by email; anyone else by id, with their name (P4-R65).
   const person = () => {
     const u = actx.users.get(key);
-    if (actx.listable && !actx.listable.has(key)) return UUID.test(key) ? { key, value: u?.name ?? null } : null;
-    return u?.email ? { key: u.email, value: u.email } : null;
+    if (actx.listable && !actx.listable.has(key)) return { key, value: u?.name ?? null };
+    return u?.email ? { key: u.email, value: u.email } : { key, value: u?.name ?? null };
   };
-  const page = () => (actx.titles.has(key) ? { key: `${actx.origin}/p/${key}`, value: actx.titles.get(key)! } : UUID.test(key) ? { key: 'hidden', value: null } : null);
+  const page = () => (actx.titles.has(key) ? { key: `${actx.origin}/p/${key}`, value: actx.titles.get(key)! } : { key: 'hidden', value: null });
   switch (prop.type) {
     case 'select':
     case 'multi_select':
@@ -239,12 +255,12 @@ function agentGroupKey(prop: PropertyDef | undefined, key: string, value: unknow
     case 'people':
     case 'created_by':
     case 'last_edited_by':
-      return person() ?? { key: 'unknown', value: null };
+      return person();
     case 'relation':
-      return page() ?? { key: 'hidden', value: null };
+      return page();
     case 'formula':
     case 'rollup':
-      return (UUID.test(key) ? (person() ?? page()) : null) ?? { key, value };
+      return kind === 'person' ? person() : kind === 'page' ? page() : { key, value };
     default:
       return { key, value };
   }
@@ -463,7 +479,10 @@ function valueByName(prop: PropertyDef, value: unknown, names: NamedValues): unk
     case 'people':
     case 'created_by':
     case 'last_edited_by': {
-      if (value === 'me' || UUID.test(value)) return value;
+      // Any well-formed id, in any case, as writes take it (P4-R66 N7): an unknown one matches nothing.
+      if (value === 'me') return value;
+      const id = value.trim().toLowerCase();
+      if (UUID.test(id)) return id;
       // Only people the reader may list (list-users' set): any other email answers as an unknown one.
       return names.emails.get(value.trim().toLowerCase()) ?? stop(refuse(400, 'invalid_filter', named(prop.name)));
     }
@@ -663,9 +682,17 @@ export function queryRows(ctx: RowsCtx, by: Caller, dbId: string, input: unknown
     const actx: AgentCtx = { locale: common.locale, tz: common.tz, now, users: computer.users, titles, origin: common.origin, ...(listable ? { listable } : {}) };
     // Group keys as an agent reads values (option names, emails, page links), else the engine's.
     const q = check.query as Query;
+    let types: TypeEnv | null = null;
     const keyOf = (g: Query['group_by']) => {
       const prop = g ? db.schema.properties.find((p) => p.id === g.property) : undefined;
-      return common.format === 'agent' ? (key: string, value?: unknown) => agentGroupKey(prop, key, value, actx) : (key: string) => ({ key, value: undefined as unknown });
+      if (common.format !== 'agent') return (key: string) => ({ key, value: undefined as unknown });
+      let kind: KeyKind = 'plain';
+      if (prop && (prop.type === 'formula' || prop.type === 'rollup')) {
+        // The result type, from the schemas the DO holds (built only when a computed property is grouped).
+        types ??= createTypeEnv(dbId, new Map([...comp].flatMap((id) => (store.get(id) ? [[id, store.get(id)!.schema] as const] : []))));
+        kind = kindOfResult(types.propType(dbId, prop));
+      }
+      return (key: string, value?: unknown) => agentGroupKey(prop, kind, key, value, actx);
     };
     const groupKey = keyOf(q.group_by);
     const subKey = keyOf(q.sub_group_by);

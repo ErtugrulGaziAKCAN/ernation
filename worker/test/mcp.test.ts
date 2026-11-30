@@ -922,6 +922,69 @@ describe('databases (Plan 4 Task 8)', () => {
     expect(await refused(memberToken, 'update-page', { id: r!.id, properties: { Sorumlu: [leaving.id] } })).toBe('invalid_property_value');
   });
 
+  it('group keys of formulas and rollups follow their result type; REST writes follow the people rule too (P4-R66)', async () => {
+    const guest = await newUser(owner, 'qmisafir@mcp.test', 'guest');
+    const guestToken = await mintToken(guest);
+    const hidden = await newUser(owner, 'qbaska@mcp.test', 'member');
+    const inCell = await newUser(owner, 'qgizli@mcp.test', 'member');
+    const off = await newUser(owner, 'qkapali@mcp.test', 'member');
+    expect((await send('PATCH', `/api/users/${off.id}`, owner, { disabled: true })).status).toBe(200);
+    const pend = await newUser(owner, 'qbekleyen@mcp.test', 'member');
+    await env.DB.prepare(`UPDATE users SET status = 'pending' WHERE id = ?`).bind(pend.id).run();
+    expect((await send('PUT', `/api/pages/${gorevler()}/share`, owner, { principal: `u:${guest.id}`, level: 'edit_content' })).status).toBe(200);
+    const upd = await ok(memberToken, 'update-database', { id: gorevler(), changes: [
+      { add: { name: 'Metin', type: 'formula', expression: 'prop("Telefon no")' } },
+      { add: { name: 'Projeler f', type: 'formula', expression: 'prop("Proje")' } },
+    ] });
+    const sorumlu = (upd.properties as { name: string; id: string }[]).find((p) => p.name === 'Sorumlu')!.id;
+    const [a, b] = await newRows(memberToken, [
+      { title: 'Q A', properties: { Sorumlu: ['qgizli@mcp.test'], Proje: [projectRows[0]] } },
+      { title: 'Q B' },
+    ]);
+    const onlyQ = { property: 'Ad', condition: 'starts_with', value: 'Q ' };
+
+    // N5: a text formula holding any user id groups as that text, whoever (if anyone) has the id.
+    const groupsFor = async (text: string) => {
+      await ok(guestToken, 'update-page', { id: b!.id, properties: { 'Telefon no': text } });
+      const g = await ok(guestToken, 'query', { database: gorevler(), filter: onlyQ, group_by: { property: 'Metin' } });
+      return JSON.stringify(g.groups).split(text).join('<id>');
+    };
+    const unknown = await groupsFor(crypto.randomUUID());
+    for (const id of [hidden.id, off.id, pend.id, guest.id]) expect(await groupsFor(id)).toBe(unknown);
+    expect(unknown).not.toContain('Kişi');
+
+    // N6: a page formula groups by the page's link, with its title.
+    const pages = await ok(memberToken, 'query', { database: gorevler(), filter: onlyQ, group_by: { property: 'Projeler f' } });
+    expect(pages.groups).toContainEqual({ key: `${ORIGIN}/p/${projectRows[0]}`, value: 'Ana proje', count: 1 });
+
+    // N7: a people filter takes an id in any case.
+    const upper = await ok(guestToken, 'query', { database: gorevler(), filter: { property: 'Sorumlu', condition: 'contains', value: inCell.id.toUpperCase() } });
+    expect(upper.rows.map((r: { id: string }) => r.id)).toEqual([a!.id]);
+
+    // REST (a session and an API key alike): a new id the caller cannot list answers as an unknown one.
+    const restWrite = async (auth: { who?: Who; token?: string }, row: string, ids: string[]) => {
+      const res = auth.who
+        ? await send('PATCH', `/api/pages/${row}/properties`, auth.who, { values: { [sorumlu]: ids } })
+        : await SELF.fetch(`${ORIGIN}/api/pages/${row}/properties`, { method: 'PATCH', headers: { authorization: `Bearer ${auth.token}`, 'content-type': 'application/json' }, body: JSON.stringify({ values: { [sorumlu]: ids } }) });
+      return `${res.status} ${await res.text()}`;
+    };
+    for (const auth of [{ who: guest }, { token: guestToken }]) {
+      const unknownText = await restWrite(auth, b!.id, [crypto.randomUUID()]);
+      expect(unknownText).toMatch(/^400 .*invalid_property_value/);
+      for (const id of [hidden.id, off.id, pend.id]) expect(await restWrite(auth, b!.id, [id])).toBe(unknownText);
+      // Already in that cell: kept on write-back, with the guest added.
+      expect(await restWrite(auth, a!.id, [inCell.id, guest.id])).toMatch(/^200 /);
+    }
+    expect((await ok(memberToken, 'fetch', { id: a!.id })).properties.Sorumlu).toEqual(['qgizli@mcp.test', 'qmisafir@mcp.test']);
+    // A member: a disabled account is not added through REST rows either.
+    const rowsWith = async (id: string) => {
+      const res = await send('POST', `/api/databases/${gorevler()}/rows`, owner, { rows: [{ title: 'Q C', values: { [sorumlu]: [id] } }] });
+      return `${res.status} ${await res.text()}`;
+    };
+    expect(await rowsWith(off.id)).toBe(await rowsWith(crypto.randomUUID()));
+    expect(await rowsWith(inCell.id)).toMatch(/^201 /);
+  });
+
   it('group_by keys read as values do: option names, emails, page links (I2)', async () => {
     const [a, b] = await newRows(memberToken, [
       { title: 'Grup A', properties: { Durum: 'Bitti', Etiketler: ['acil', 'sonra'], Sorumlu: ['member@mcp.test'], Proje: [projectRows[0]] } },

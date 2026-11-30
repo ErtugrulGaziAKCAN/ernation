@@ -32,7 +32,8 @@ export const users = new Hono<AppEnv>();
  * in filters and values (MCP, Task 8 I1), use this one set.
  */
 export function listableUserSql(u: string, me: string, role: Role): string {
-  const active = `${u}.disabled_at IS NULL AND ${u}.status = 'active'`;
+  // `+`: a lookup by id or email stays on that index, never walks the status index.
+  const active = `+${u}.disabled_at IS NULL AND +${u}.status = 'active'`;
   if (role !== 'guest') return `${active} AND ${me} IS NOT NULL`;
   return `${active} AND (${u}.id = ${me} OR 'u:' || ${u}.id IN (
            SELECT g.principal FROM acl_grants g JOIN (${myAclsSql(me)}) m ON m.acl_id = g.acl_id

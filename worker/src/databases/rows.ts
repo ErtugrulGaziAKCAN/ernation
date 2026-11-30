@@ -418,7 +418,13 @@ function withAddresses(v: unknown, addresses: Map<string, string>): unknown {
 
 /** How a write's values are checked: the API's stored shapes, or an agent's (names, emails, links). */
 type Convert = (prop: PropertyDef, raw: unknown, refs: Refs, current: unknown) => ValueResult;
-const storedValue: Convert = (prop, raw, refs) => normalizeValue(prop, raw, { newId: randomId, isUser: (id) => refs.users.has(id) });
+/**
+ * The API's stored shapes. A person is accepted when the writer may list them (refs.users, read
+ * with the write) or when they are already in that cell before the write (P4-R65/P4-R66: every
+ * client, REST, MCP and the web, follows the same rule); anyone else answers as an unknown id.
+ */
+const storedValue: Convert = (prop, raw, refs, current) =>
+  normalizeValue(prop, raw, { newId: randomId, isUser: (id) => refs.users.has(id) || (Array.isArray(current) && current.includes(id)) });
 
 /**
  * The people an agent may name in a people cell (P4-R65): those it may list (`refs.accounts`, by
@@ -696,14 +702,14 @@ function refStatements(d1: D1Database, by: Caller, ids: string[], before?: { row
              AND (?4 IS NULL OR k.key IN (SELECT value FROM json_each(?4))))`,
       ).bind(by.id, list, before.row, before.props === null ? null : JSON.stringify(before.props))
     : d1.prepare(`SELECT ${cols} FROM pages p WHERE p.id IN (SELECT value FROM json_each(?2))`).bind(by.id, list);
-  // `+status`: look accounts up by id, not every active account through the status index. An
-  // agent's write reads instead the people the writer may list (list-users' set, P4-R65): they
-  // are whom it may name, and whose emails its answer shows.
+  // The people a write may name: those the writer may list (list-users' set, P4-R65/P4-R66).
+  // An agent's write reads the whole set (it names people by email, and its answer shows the
+  // emails of exactly these); the API's write looks up only the ids it was given.
   return [
     pages,
     agent
       ? d1.prepare(`SELECT u.id, u.name, u.email FROM users u WHERE ${listableUserSql('u', '?1', by.role)}`).bind(by.id)
-      : d1.prepare(`SELECT id, name, email FROM users WHERE id IN (SELECT value FROM json_each(?1)) AND +status = 'active'`).bind(list),
+      : d1.prepare(`SELECT u.id, u.name, u.email FROM users u WHERE u.id IN (SELECT value FROM json_each(?1)) AND ${listableUserSql('u', '?2', by.role)}`).bind(list, by.id),
     // An agent's row addresses (GOREV-12), only those the writer can see, with their page columns.
     ...(agent?.addresses.length ? [addressesStmt(d1, agent.addresses, by.id)] : []),
   ];
