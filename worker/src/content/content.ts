@@ -5,7 +5,7 @@ import { errorBody, fail } from '../auth/http';
 import type { AuthUser } from '../auth/session';
 import type { Env } from '../env';
 import { requireLive } from '../pages/write';
-import { room, type WriteContentResult } from '../rooms/page-room';
+import { roomStub, type WriteContentResult } from '../rooms/page-room';
 
 // Page content outside an open editor (spec §4, §8): REST (content/routes.ts) and the MCP
 // tools read the D1 copy and write through the page's room. The Worker checks the caller and
@@ -52,6 +52,10 @@ function refusal(r: Exclude<WriteContentResult, { ok: true }>): never {
       throw new ContentConflict(r.editedAt, r.markdown);
     case 'content_too_large':
       fail(413, 'content_too_large', { params: { max: MAX_MARKDOWN_CHARS } });
+    case 'page_content_full':
+      fail(413, 'page_content_full');
+    case 'content_save_retry':
+      fail(503, 'content_save_retry');
     case 'page_content_frozen':
       fail(409, 'page_content_frozen');
     case 'invalid_content':
@@ -63,10 +67,11 @@ function refusal(r: Exclude<WriteContentResult, { ok: true }>): never {
 
 /**
  * The room write for a page whose access was already checked (or that the caller just created):
- * one RPC to its room, no D1 read here.
+ * one Durable Object call (a plain stub; the room names itself), no D1 read here.
  */
 export async function writeRoomContent(env: Env, pageId: string, input: ContentInput, actor: string): Promise<{ edited_at: number }> {
-  const r = await (await room(env, pageId)).writeContent({
+  const r = await roomStub(env, pageId).writeContent({
+    pageId,
     mode: input.mode,
     actor,
     ...(input.markdown !== undefined ? { markdown: input.markdown } : { blocks: input.blocks }),

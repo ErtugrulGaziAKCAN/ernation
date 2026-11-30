@@ -118,6 +118,13 @@ describe('PUT and GET /api/pages/:id/content', () => {
     expect(await res.json()).toMatchObject({ code: 'content_too_large', params: { max: MAX_MARKDOWN_CHARS } });
   });
 
+  it('GET content of a trashed page stays readable (trash preview); PUT does not', async () => {
+    const page = await pageFor([[ali, 'full']]);
+    expect((await put(ali, page, { mode: 'replace', markdown: 'Çöpteki metin.' })).status).toBe(200);
+    await e.DB.prepare('UPDATE pages SET trashed_at = ? WHERE id = ?').bind(Date.now(), page).run();
+    expect(await markdownOf(ali, page)).toBe('Çöpteki metin.');
+  });
+
   it('both markdown and blocks → 400 invalid_content', async () => {
     const page = await pageFor([[ali, 'edit']]);
     expect(await errorOf(await put(ali, page, { mode: 'replace', markdown: 'x', blocks: [para('y')] }))).toEqual({ status: 400, code: 'invalid_content' });
@@ -164,7 +171,7 @@ describe('PUT and GET /api/pages/:id/content', () => {
     expect(await e.DB.prepare('SELECT content_json FROM pages WHERE id = ?').bind(page).first('content_json')).toBe('[{"bozuk":');
   });
 
-  it('content D1 could not hold is refused (413), and the room keeps its document', async () => {
+  it('content D1 could not hold is refused (413 page_content_full), and the room keeps its document', async () => {
     const page = await pageFor([[ali, 'edit']]);
     expect((await put(ali, page, { mode: 'replace', markdown: 'Küçük.' })).status).toBe(200);
     // ~190 000 characters a time: under the markdown limit, but five of them pass the D1 row budget.
@@ -175,7 +182,7 @@ describe('PUT and GET /api/pages/:id/content', () => {
       if (res.status !== 200) refused = res;
     }
     expect(refused).not.toBeNull();
-    expect(await errorOf(refused!)).toEqual({ status: 413, code: 'content_too_large' });
+    expect(await errorOf(refused!)).toEqual({ status: 413, code: 'page_content_full' });
     const d1 = (await markdownOf(ali, page)).length;
     // Nothing D1 never got: the room holds what D1 holds.
     expect((await roomText(page)).length).toBeLessThanOrEqual(d1);

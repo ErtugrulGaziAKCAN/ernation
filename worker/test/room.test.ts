@@ -517,7 +517,7 @@ describe('PageRoom.writeContent (Task 4)', () => {
   it('a server write is one transaction attributed to its actor, copied to D1 with the content time', async () => {
     const id = await newPage(md('Önce.'));
     const stub = await room(e, id);
-    const r = await stub.writeContent({ mode: 'append', markdown: 'Sonra.', actor: BEA });
+    const r = await stub.writeContent({ pageId: id, mode: 'append', markdown: 'Sonra.', actor: BEA });
     expect(r.ok).toBe(true);
     const row = await env.DB.prepare('SELECT content_md, content_edited_at, content_edited_by FROM pages WHERE id = ?').bind(id)
       .first<{ content_md: string; content_edited_at: number; content_edited_by: string }>();
@@ -529,9 +529,9 @@ describe('PageRoom.writeContent (Task 4)', () => {
     const id = await newPage(md('Kayıtlı.'));
     await env.DB.prepare('UPDATE pages SET content_edited_at = 5000, content_edited_by = ? WHERE id = ?').bind(ALI, id).run();
     const stub = await room(e, id);
-    expect(await stub.writeContent({ mode: 'replace', markdown: 'Eski okuma.', actor: BEA, ifUnchangedSince: 4999 }))
+    expect(await stub.writeContent({ pageId: id, mode: 'replace', markdown: 'Eski okuma.', actor: BEA, ifUnchangedSince: 4999 }))
       .toEqual({ ok: false, code: 'page_conflict', editedAt: 5000, markdown: 'Kayıtlı.' });
-    expect((await stub.writeContent({ mode: 'replace', markdown: 'Güncel okuma.', actor: BEA, ifUnchangedSince: 5000 })).ok).toBe(true);
+    expect((await stub.writeContent({ pageId: id, mode: 'replace', markdown: 'Güncel okuma.', actor: BEA, ifUnchangedSince: 5000 })).ok).toBe(true);
   });
 
   it('a write D1 then refuses as too big is undone and refused: nothing reported written that D1 never gets', async () => {
@@ -540,18 +540,71 @@ describe('PageRoom.writeContent (Task 4)', () => {
     await runInDurableObject(stub, async (inst: PageRoom) => {
       vi.spyOn(console, 'warn').mockImplementation(() => {});
       const f = failingDb(inst, 'D1_ERROR: string or blob too big: SQLITE_TOOBIG');
-      expect(await inst.writeContent({ mode: 'append', markdown: 'Kayıp.', actor: BEA })).toEqual({ ok: false, code: 'content_too_large' });
+      expect(await inst.writeContent({ pageId: id, mode: 'append', markdown: 'Kayıp.', actor: BEA })).toEqual({ ok: false, code: 'page_content_full' });
       expect(blocksToText(readBlocks(inst.document))).toBe('Önce.');
       f.restore();
       vi.restoreAllMocks();
     });
   });
 
+  it('when D1 refuses the row after someone else edited meanwhile, the write is not undone (their edit stays) but refused', async () => {
+    const id = await newPage(md('Önce.'));
+    const stub = await room(e, id);
+    await runInDurableObject(stub, async (inst: PageRoom) => {
+      vi.spyOn(console, 'warn').mockImplementation(() => {});
+      const holder = inst as unknown as { env: Env };
+      const real = holder.env;
+      // A person's edit lands while the copy awaits D1, then D1 refuses the row.
+      holder.env = { ...real, DB: new Proxy(real.DB, {
+        get(target, key) {
+          if (key === 'batch') return async () => {
+            clientEdit(inst, ALI, (d) => writeBlocks(d, [{ id: crypto.randomUUID(), type: 'paragraph', props: {}, content: [{ type: 'text', text: 'Ali araya girdi.', styles: {} }], children: [] }], 'append'));
+            throw new Error('D1_ERROR: string or blob too big: SQLITE_TOOBIG');
+          };
+          const v = Reflect.get(target, key);
+          return typeof v === 'function' ? v.bind(target) : v;
+        },
+      }) };
+      expect(await inst.writeContent({ pageId: id, mode: 'append', markdown: 'Sunucu yazdı.', actor: BEA })).toEqual({ ok: false, code: 'page_content_full' });
+      expect(blocksToText(readBlocks(inst.document))).toBe('Önce.\nSunucu yazdı.\nAli araya girdi.');
+      holder.env = real;
+      vi.restoreAllMocks();
+    });
+  });
+
+  it('a D1 failure during the forced copy keeps the write and answers the retryable content_save_retry', async () => {
+    const id = await newPage(md('Önce.'));
+    const stub = await room(e, id);
+    await runInDurableObject(stub, async (inst: PageRoom) => {
+      vi.spyOn(console, 'warn').mockImplementation(() => {});
+      const f = failingDb(inst, 'D1_ERROR: network connection lost');
+      // A transient failure: retried one flush interval later.
+      expect(await inst.writeContent({ pageId: id, mode: 'append', markdown: 'Bir.', actor: BEA })).toEqual({ ok: false, code: 'content_save_retry' });
+      expect(inst.clock.d1Dirty).toBe(true);
+      // The third failure in a row gives the copy up: the write still stays in the room.
+      inst.clock.copyFailures = 2;
+      inst.clock.retryAt = null;
+      expect(await inst.writeContent({ pageId: id, mode: 'append', markdown: 'İki.', actor: BEA })).toEqual({ ok: false, code: 'content_save_retry' });
+      expect(blocksToText(readBlocks(inst.document))).toBe('Önce.\nBir.\nİki.');
+      f.restore();
+      vi.restoreAllMocks();
+    });
+  });
+
+  it('writeContent names the room itself: a direct stub works without getServerByName', async () => {
+    const id = await newPage(md('Doğrudan.'));
+    const direct = e.PAGE_ROOM.get(e.PAGE_ROOM.idFromName(id));
+    expect((await direct.writeContent({ pageId: id, mode: 'append', markdown: 'Eklendi.', actor: BEA })).ok).toBe(true);
+    expect(await env.DB.prepare('SELECT content_md FROM pages WHERE id = ?').bind(id).first('content_md')).toBe('Doğrudan.\nEklendi.');
+    // A stub addressed by one page's id never writes another page.
+    expect(await direct.writeContent({ pageId: crypto.randomUUID(), mode: 'append', markdown: 'x', actor: BEA })).toEqual({ ok: false, code: 'page_not_found' });
+  });
+
   it('appended blocks whose ids the page already has get new ones', async () => {
     const first = md('Bir.');
     const id = await newPage(first);
     const stub = await room(e, id);
-    expect((await stub.writeContent({ mode: 'append', blocks: first, actor: BEA })).ok).toBe(true);
+    expect((await stub.writeContent({ pageId: id, mode: 'append', blocks: first, actor: BEA })).ok).toBe(true);
     await runInDurableObject(stub, (inst: PageRoom) => {
       const ids = readBlocks(inst.document).map((b) => b.id);
       expect(ids).toHaveLength(2);

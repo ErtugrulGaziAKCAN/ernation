@@ -105,11 +105,38 @@ function invalidToken(origin: string) {
   });
 }
 
+/**
+ * True when a POST body is a JSON-RPC batch of more than one message. The 2025-03-26 lane
+ * accepts batches; one request would then run many tool calls, past the per-call caps that keep
+ * a request within the Worker's 10 ms (create-pages 20 pages, move-pages 3, 200,000 characters).
+ * Only a body that starts with `[` is parsed here.
+ */
+async function isBatch(request: Request): Promise<boolean> {
+  if (request.method !== 'POST') return false;
+  const body = await request.clone().text();
+  if (body.trimStart()[0] !== '[') return false;
+  try {
+    const v = JSON.parse(body) as unknown;
+    return Array.isArray(v) && v.length > 1;
+  } catch {
+    return false; // the SDK answers a parse error itself
+  }
+}
+
+/** JSON-RPC 2.0 "Invalid Request" for a batch. */
+function batchRefused(): Response {
+  return new Response(JSON.stringify({ jsonrpc: '2.0', id: null, error: { code: -32600, message: 'Batches of more than one JSON-RPC message are not supported; send one message per request.' } }), {
+    status: 400,
+    headers: { 'content-type': 'application/json', 'cache-control': 'no-store' },
+  });
+}
+
 /** The provider's apiHandler for /mcp. */
 export const mcpApi = {
   async fetch(request: Request, env: Env, ctx: ExecutionContext & { props?: McpProps; auth?: { token?: unknown } }): Promise<Response> {
     const origin = new URL(request.url).origin;
     try {
+      if (await isBatch(request)) return batchRefused();
       const me = await callerOf(env.DB, ctx.props, ctx.auth);
       if (!me) return invalidToken(origin);
       callers.set(request, { db: env.DB, me, origin, env, waitUntil: (p) => ctx.waitUntil(p) });

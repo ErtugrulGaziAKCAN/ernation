@@ -36,12 +36,20 @@ const MAX_TRIES = 3;
 const TOO_BIG = /TOOBIG|too big/i;
 
 type Due = { flushed: boolean; snapshot: boolean };
-/** What one run did; `tooLarge`: the D1 copy was given up (too large, unreadable or refused by D1). */
-type Run = Due & { tooLarge: boolean };
-const NOTHING: Run = { flushed: false, snapshot: false, tooLarge: false };
+/**
+ * What became of the D1 copy in one run: `none` (nothing to copy), `written`, `retrying` (a D1
+ * failure, retried one flush interval later), `failed` (the third failure in a row: given up
+ * until the next edit), `refused` (D1 can never hold it: too large, unreadable, or D1 refused
+ * the row as too big).
+ */
+type CopyOutcome = 'none' | 'written' | 'retrying' | 'failed' | 'refused';
+type Run = Due & { copy: CopyOutcome };
+const NOTHING: Run = { flushed: false, snapshot: false, copy: 'none' };
 
 /** A content write from outside an open editor (REST, MCP, a new child page; spec §8). */
 export type WriteContentRequest = {
+  /** The page id, the room's name: the caller uses a plain stub (one call, no `getServerByName`) and the room names itself. */
+  pageId: string;
   mode: 'replace' | 'append';
   /** ErNation markdown (converted in the room, so the Worker's CPU stays small)… */
   markdown?: string;
@@ -56,7 +64,7 @@ export type WriteContentRequest = {
 export type WriteContentResult =
   | { ok: true; editedAt: number }
   | { ok: false; code: 'page_conflict'; editedAt: number; markdown: string }
-  | { ok: false; code: 'page_content_frozen' | 'content_too_large' | 'invalid_content' | 'page_not_found' };
+  | { ok: false; code: 'page_content_frozen' | 'page_content_full' | 'content_too_large' | 'content_save_retry' | 'invalid_content' | 'page_not_found' };
 
 /** The user id in a transaction origin (`{ uid }`, used by server-side writes from Task 4 on). */
 function originUid(origin: unknown): string | null {
@@ -254,6 +262,7 @@ export class PageRoom extends YServer {
     this.document.awareness.on('update', () => this.holdStale());
     this.document.on('update', (update: Uint8Array, origin: unknown) => {
       if (origin === SEED || origin === LOAD) return;
+      this.updates++;
       this.holdStale();
       for (const list of this.held.values()) list.push(update);
       this.localDirty = true;
@@ -278,6 +287,9 @@ export class PageRoom extends YServer {
   isReadOnly(connection: Connection): boolean {
     return (connection.state as { write?: unknown } | null)?.write !== true || this.clock.seedRejected;
   }
+
+  /** Document updates applied so far (edits, server writes, undos; not the seed or a load): tells a server write whether anyone wrote after it. */
+  private updates = 0;
 
   /** The page cannot be copied to D1 (too large, unreadable, refused): the editor shows its banner. */
   get tooLarge(): boolean {
@@ -588,27 +600,34 @@ export class PageRoom extends YServer {
     let failed = false;
     let flushed = false;
     let tooLarge = false;
+    let copy: CopyOutcome = 'none';
     if (flush) {
       // The covered edits leave the clock before any await; edits arriving meanwhile mark it again.
       const before = c.flushedAt;
       c.d1Dirty = false;
       c.flushedAt = now;
-      const copy = c.seedRejected ? null : this.d1Copy(db);
-      if (copy === null) tooLarge = true;
-      else {
+      const statements = c.seedRejected ? null : this.d1Copy(db);
+      if (statements === null) {
+        tooLarge = true;
+        copy = 'refused';
+      } else {
         try {
-          await db.batch(copy);
+          await db.batch(statements);
           flushed = true;
+          copy = 'written';
           c.copyFailures = 0;
         } catch (e) {
-          if (TOO_BIG.test(e instanceof Error ? e.message : '') || ++c.copyFailures >= MAX_TRIES) {
+          const tooBig = TOO_BIG.test(e instanceof Error ? e.message : '');
+          if (tooBig || ++c.copyFailures >= MAX_TRIES) {
             c.copyFailures = 0;
             tooLarge = true;
+            copy = tooBig ? 'refused' : 'failed';
             this.warnOnce('ROOM_COPY_FAILED', errorKind(e));
           } else {
             c.d1Dirty = true;
             c.flushedAt = before;
             failed = true;
+            copy = 'retrying';
           }
         }
       }
@@ -651,7 +670,7 @@ export class PageRoom extends YServer {
       this.broadcastCustomMessage(JSON.stringify({ type: 'too_large' }));
       for (const id of this.held.keys()) this.heldTooLarge.add(id); // told once their recheck passes
     }
-    return { flushed, snapshot, tooLarge };
+    return { flushed, snapshot, copy };
   }
 
   /**
@@ -695,13 +714,23 @@ export class PageRoom extends YServer {
    * - `ifUnchangedSince` older than the last content edit refuses with the current markdown
    *   (`page_conflict`), so an AI never overwrites what a person typed after it read the page;
    * - markdown is converted here, blocks are checked (`invalid_content`);
-   * - content D1 could not hold is refused before the document is touched (`content_too_large`).
+   * - content D1 could not hold is refused before the document is touched (`page_content_full`).
    * Then one Yjs transaction with origin `{ uid: actor }` (connected editors get it as an update)
-   * and a forced runDue, so D1 holds it at once (no `changes` row: spec §17). Should D1 still
-   * give the copy up (it refuses the row), the write is undone and refused: nothing is reported
-   * written that D1 will never get.
+   * and a forced runDue, so D1 holds it at once (no `changes` row: spec §17). Nothing is reported
+   * written that D1 has not got:
+   * - D1 failed (retried later, or given up after the third failure): the write stays in the
+   *   room (people may already be typing in it) and the answer is `content_save_retry`;
+   * - D1 can never hold it (it refused the row as too big): the write is undone and refused
+   *   (`page_content_full`), unless someone else wrote meanwhile, whose edit an undo could take
+   *   along; then it stays and is refused all the same.
+   * The caller reaches the room with a plain stub; the room names itself (partyserver's
+   * `setName`: idempotent, throws for a name other than the id's).
    */
   async writeContent(req: WriteContentRequest): Promise<WriteContentResult> {
+    // A stub addressed by another page's id: refused before partyserver's setName would throw.
+    const own = this.ctx.id.name;
+    if (typeof req.pageId !== 'string' || (own !== undefined && own !== req.pageId)) return { ok: false, code: 'page_not_found' };
+    await this.setName(req.pageId);
     if (this.purged) return { ok: false, code: 'page_not_found' };
     if (this.clock.seedRejected) return { ok: false, code: 'page_content_frozen' };
     if (req.ifUnchangedSince !== undefined && this.clock.lastEditAt > req.ifUnchangedSince) {
@@ -726,15 +755,18 @@ export class PageRoom extends YServer {
       }
       blocks = freshIds(blocks, current);
     }
-    if (!copyFits(req.mode === 'append' ? [...current, ...blocks] : blocks)) return { ok: false, code: 'content_too_large' };
+    if (!copyFits(req.mode === 'append' ? [...current, ...blocks] : blocks)) return { ok: false, code: 'page_content_full' };
     const origin = { uid: req.actor };
     const undo = new Y.UndoManager(this.document.getXmlFragment(FRAGMENT), { trackedOrigins: new Set([origin]), captureTimeout: 0 });
     try {
       writeBlocks(this.document, blocks, req.mode, origin);
+      const mark = this.updates;
       const editedAt = this.clock.lastEditAt;
-      if ((await this.queueRun(Date.now(), { force: true })).tooLarge) {
-        undo.undo();
-        return { ok: false, code: 'content_too_large' };
+      const { copy } = await this.queueRun(Date.now(), { force: true });
+      if (copy === 'retrying' || copy === 'failed') return { ok: false, code: 'content_save_retry' };
+      if (copy === 'refused') {
+        if (this.updates === mark) undo.undo();
+        return { ok: false, code: 'page_content_full' };
       }
       return { ok: true, editedAt };
     } finally {
@@ -762,6 +794,11 @@ export class PageRoom extends YServer {
     await this.ctx.storage.deleteAlarm();
     await this.ctx.storage.deleteAll();
   }
+}
+
+/** The page's room as a plain stub: one call per RPC; only methods that name the room themselves (`writeContent`) may be called on it. */
+export function roomStub(env: Env, pageId: string): DurableObjectStub<PageRoom> {
+  return env.PAGE_ROOM.get(env.PAGE_ROOM.idFromName(pageId));
 }
 
 /** The page's room, started (`onLoad` done) before RPC methods are called on it. */

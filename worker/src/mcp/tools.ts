@@ -207,7 +207,13 @@ function sinceOf(v: string | undefined): number | undefined {
   return ms;
 }
 
-const MARKDOWN = z.string().describe('ErNation markdown, as fetch returns it. / ErNation markdown, fetch’in verdiği biçimde.');
+const MARKDOWN = z.string().max(MAX_MARKDOWN_CHARS).describe('ErNation markdown, as fetch returns it. / ErNation markdown, fetch’in verdiği biçimde.');
+
+/** A failure that is not one of ours, as a refusal (logged by kind only: a message could quote page content). */
+function unexpectedRefusal(e: unknown): HTTPException {
+  console.error('MCP_UNEXPECTED', e instanceof Error ? e.name : typeof e);
+  return new HTTPException(500, { res: new Response(JSON.stringify(errorBody('unexpected')), { status: 500, headers: { 'content-type': 'application/json; charset=UTF-8' } }) });
+}
 
 const fetchTool: ToolDef<z.ZodObject<{ id: typeof PAGE_ID }>> = {
   name: 'fetch',
@@ -270,7 +276,7 @@ const createTool: ToolDef<z.ZodObject<{ parent: typeof PARENT; pages: z.ZodArray
   name: 'create-pages',
   title: 'Create pages',
   description:
-    'Create up to 20 pages, in the order given, at the top of a teamspace (you must be a member who can edit it), in your own private section, or under a page you can edit. New pages inherit the parent’s permissions. Each page may get a body (`content`, ErNation markdown as fetch returns it, at most 200,000 characters). A page created under a page also appears in the parent’s body as a subpage block. Use for "create/add a page". / Türkçe: Bir teamspace’e, özel bölümünüze ya da düzenleyebildiğiniz bir sayfanın altına en çok 20 sayfa ekler (isteğe bağlı markdown gövdesiyle); izinler üstten gelir.',
+    'Create up to 20 pages, in the order given, at the top of a teamspace (you must be a member who can edit it), in your own private section, or under a page you can edit. New pages inherit the parent’s permissions. Each page may get a body (`content`, ErNation markdown as fetch returns it); all bodies of one call together hold at most 200,000 characters (`content_too_large`). A page created under a page also appears in the parent’s body as a subpage block. Use for "create/add a page". / Türkçe: Bir teamspace’e, özel bölümünüze ya da düzenleyebildiğiniz bir sayfanın altına en çok 20 sayfa ekler (isteğe bağlı markdown gövdesiyle); izinler üstten gelir.',
   inputSchema: z.object({
     parent: PARENT,
     pages: z
@@ -288,8 +294,9 @@ const createTool: ToolDef<z.ZodObject<{ parent: typeof PARENT; pages: z.ZodArray
   }),
   annotations: { readOnlyHint: false, destructiveHint: false },
   async run(ctx, { parent, pages, after }) {
-    // Bodies are checked before any page exists, so a refused body creates nothing.
-    if (pages.some((p) => p.content !== undefined && p.content.length > MAX_MARKDOWN_CHARS)) fail(413, 'content_too_large', { params: { max: MAX_MARKDOWN_CHARS } });
+    // All bodies of a call together stay within one write's limit (Worker CPU: the request is
+    // parsed and relayed whole), checked before any page exists, so a refusal creates nothing.
+    if (pages.reduce((n, p) => n + (p.content?.length ?? 0), 0) > MAX_MARKDOWN_CHARS) fail(413, 'content_too_large', { params: { max: MAX_MARKDOWN_CHARS } });
     const ref = parentRef(ctx, parent);
     const made = await createPages(ctx.db, ctx.me, ref, pages.map((p) => ({ title: p.title, icon: p.icon ?? undefined })), afterRef(after));
     const rows = made.map((j) => JSON.parse(j) as PageJson);
@@ -303,11 +310,9 @@ const createTool: ToolDef<z.ZodObject<{ parent: typeof PARENT; pages: z.ZodArray
       const markdown = pages[i]?.content;
       return markdown ? [writeRoomContent(ctx.env, p.id, { mode: 'replace', markdown }, ctx.me.id)] : [];
     });
+    // Whatever a body write fails with, the pages it made are reported.
     const failed = (await Promise.allSettled(writes)).find((r): r is PromiseRejectedResult => r.status === 'rejected');
-    if (failed) {
-      if (failed.reason instanceof HTTPException) throw new PartialError(failed.reason, out);
-      throw failed.reason;
-    }
+    if (failed) throw new PartialError(failed.reason instanceof HTTPException ? failed.reason : unexpectedRefusal(failed.reason), out);
     return out;
   },
 };

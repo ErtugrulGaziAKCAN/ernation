@@ -181,6 +181,8 @@ export const en: Messages = {
     content_too_large: 'The content is too large (at most {max} characters).',
     invalid_content: 'The content could not be read.',
     page_content_frozen: 'This page’s content can’t be edited right now; restore it from the version history.',
+    page_content_full: 'The page is full: its content can be at most 1.8 MB.',
+    content_save_retry: 'The content was saved but couldn’t be written to the database; try again in a moment.',
   },
   signup: {
     title: 'Create an account',

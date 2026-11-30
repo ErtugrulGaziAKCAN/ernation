@@ -1,5 +1,5 @@
 import { env, SELF } from 'cloudflare:test';
-import { beforeAll, describe, expect, it } from 'vitest';
+import { beforeAll, describe, expect, it, vi } from 'vitest';
 import { runTool, TOOL_NAMES } from '../src/mcp/tools';
 import type { AuthUser } from '../src/auth/session';
 import { bootstrapOwner, countingDb, createTeamspace, insertPage, mintToken, newUser, ORIGIN, send, UUID_V4, type Who } from './helpers';
@@ -88,6 +88,18 @@ describe('connection and discovery', () => {
     }
     const create = tools.find((t) => t.name === 'create-pages')!;
     expect(Object.keys(create.inputSchema.properties ?? {})).toEqual(expect.arrayContaining(['parent', 'pages']));
+  });
+
+  it('a JSON-RPC batch of more than one message is refused (it would bypass the per-call caps)', async () => {
+    const msg = (id: number) => ({ jsonrpc: '2.0', id, method: 'tools/list', params: {} });
+    const res = await SELF.fetch(`${ORIGIN}/mcp`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', accept: 'application/json, text/event-stream', 'mcp-protocol-version': '2025-06-18', authorization: `Bearer ${memberToken}` },
+      body: JSON.stringify([msg(1), msg(2)]),
+    });
+    expect(res.status).toBe(400);
+    const body = (await res.json()) as { jsonrpc: string; id: null; error: { code: number; message: string } };
+    expect(body).toMatchObject({ jsonrpc: '2.0', id: null, error: { code: -32600 } });
   });
 
   it('a revoked access token and a disabled account are refused at once', async () => {
@@ -343,7 +355,80 @@ describe('page content', () => {
       return c.includes(kids.pages[0].id) && c.includes(kids.pages[1].id);
     }, 3000, 'the subpage blocks');
     expect((await ok(memberToken, 'fetch', { id: kids.pages[1].id })).content).toBe('Alt içerik');
-    expect(await refused(memberToken, 'create-pages', { parent: { type: 'private' }, pages: [{ title: 'Çok', content: 'a'.repeat(200_001) }] })).toBe('content_too_large');
+    // One body over the limit fails the schema (maxLength is advertised); together the bodies may not pass it either.
+    expect((await call(memberToken, 'create-pages', { parent: { type: 'private' }, pages: [{ title: 'Çok', content: 'a'.repeat(200_001) }] })).isError).toBe(true);
+    const before = await env.DB.prepare('SELECT COUNT(*) AS n FROM pages').first<number>('n');
+    const r2 = await call(memberToken, 'create-pages', { parent: { type: 'private' }, pages: [{ title: 'Yarı', content: 'a'.repeat(100_000) }, { title: 'Yarı 2', content: 'b'.repeat(100_001) }] });
+    expect(r2.isError).toBe(true);
+    expect(r2.data.error).toMatchObject({ code: 'content_too_large', params: { max: 200_000 } });
+    expect(await env.DB.prepare('SELECT COUNT(*) AS n FROM pages').first<number>('n')).toBe(before);
+  });
+
+  /** PAGE_ROOM with every stub method call counted; `failFirst`: the first writeContent rejects with a plain Error. */
+  function countingRooms(failFirst = false) {
+    const real = (env as unknown as Env).PAGE_ROOM;
+    let calls = 0;
+    let failed = false;
+    const ns = new Proxy(real, {
+      get(t, k) {
+        if (k === 'get') {
+          return (id: DurableObjectId) => {
+            const stub = t.get(id);
+            return new Proxy(stub, {
+              get(st, m) {
+                const v = Reflect.get(st, m);
+                if (typeof v !== 'function') return v;
+                return (...a: unknown[]) => {
+                  calls++;
+                  if (m === 'writeContent' && failFirst && !failed) {
+                    failed = true;
+                    return Promise.reject(new Error('boom'));
+                  }
+                  // An RPC stub's method is itself a stub: `v.apply` would be a remote property, so call it directly.
+                  return (v as (...x: unknown[]) => unknown)(...a);
+                };
+              },
+            });
+          };
+        }
+        const v = Reflect.get(t, k);
+        return typeof v === 'function' ? v.bind(t) : v;
+      },
+    });
+    return { ns, calls: () => calls };
+  }
+  const memberMe = (): AuthUser => ({ id: member.id, email: 'member@mcp.test', name: 'Üye', role: 'member', status: 'active', via: 'token', connection: { id: `t:${crypto.randomUUID()}`, label: 'Sayım' } });
+
+  it('create-pages with 20 bodies under a page calls the rooms at most 22 times (free plan: 50 subrequests)', async () => {
+    const parent = await newPage('Yirmi alt');
+    const rooms = countingRooms();
+    const pending: Promise<unknown>[] = [];
+    const out = await runTool(
+      { db: env.DB, me: memberMe(), origin: ORIGIN, env: { ...(env as unknown as Env), PAGE_ROOM: rooms.ns as never }, waitUntil: (p) => void pending.push(p) },
+      'create-pages',
+      { parent: { type: 'page', id: parent }, pages: Array.from({ length: 20 }, (_, i) => ({ title: `Alt ${i}`, content: `Gövde ${i}` })) },
+    );
+    await Promise.all(pending);
+    expect(out.isError, JSON.stringify(out)).toBe(false);
+    console.log('create-pages ×20 with bodies: room calls', rooms.calls());
+    expect(rooms.calls()).toBeLessThanOrEqual(22);
+    const kids = JSON.parse(out.content[0]!.text).pages as { id: string }[];
+    expect((await ok(memberToken, 'fetch', { id: kids[7]!.id })).content).toBe('Gövde 7');
+  });
+
+  it('create-pages reports the pages it made whatever a body write fails with', async () => {
+    const rooms = countingRooms(true);
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    const out = await runTool(
+      { db: env.DB, me: memberMe(), origin: ORIGIN, env: { ...(env as unknown as Env), PAGE_ROOM: rooms.ns as never }, waitUntil: () => {} },
+      'create-pages',
+      { parent: { type: 'private' }, pages: [{ title: 'Bir', content: 'x' }, { title: 'İki', content: 'y' }] },
+    );
+    vi.restoreAllMocks();
+    expect(out.isError).toBe(true);
+    const data = JSON.parse(out.content[0]!.text);
+    expect(data.error.code).toBe('unexpected');
+    expect(data.pages.map((p: { title: string }) => p.title)).toEqual(['Bir', 'İki']);
   });
 
   it('a view-level agent gets forbidden', async () => {

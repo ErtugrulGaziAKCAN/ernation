@@ -144,6 +144,8 @@ export const ERRORS = {
   content_too_large: 'İçerik çok büyük (en çok {max} karakter).',
   invalid_content: 'İçerik okunamadı.',
   page_content_frozen: 'Bu sayfanın içeriği şu an düzenlenemiyor; sürüm geçmişinden geri yükleyin.',
+  page_content_full: 'Sayfa dolu: içerik en fazla 1,8 MB olabilir.',
+  content_save_retry: 'İçerik kaydedildi ama veritabanına yazılamadı; biraz sonra yeniden deneyin.',
 } satisfies Record<string, string>;
 
 export type ErrorCode = keyof typeof ERRORS;
