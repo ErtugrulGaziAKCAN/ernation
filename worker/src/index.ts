@@ -9,6 +9,8 @@ import { purgeAuthLeftovers } from './auth/session';
 import { tokens } from './auth/tokens';
 import type { AppEnv, Env } from './env';
 import { content } from './content/routes';
+import { linkPreview } from './files/link-preview';
+import { files } from './files/routes';
 import { pages, tree } from './pages/routes';
 import { purgeTrash } from './pages/write';
 import { drainRoomPurges } from './rooms/purge';
@@ -66,6 +68,8 @@ app.route('/api/pages', shares);
 app.route('/api/pages', pages);
 app.route('/api/pages', content);
 app.route('/api/rooms', rooms);
+app.route('/api/files', files);
+app.route('/api/link-preview', linkPreview);
 app.route('/api', tree);
 app.route('/', authorize);
 
@@ -110,8 +114,8 @@ export default {
    * Daily cron (wrangler.jsonc triggers): empties trash older than 30 days, drops expired sessions,
    * stale login backoff rows, past days' registration counters (register_quota), OAuth
    * connection rows revoked or expired long ago, old pending sign-ups, expired desktop
-   * handoff codes, and empties the rooms of pages the trash purge deleted (queued, up to 40
-   * rooms a run, so by the next run at the latest). Each purge runs on its own: one failing
+   * handoff codes, and empties the rooms and the stored files of pages the trash purge deleted
+   * (queued, up to 40 rooms a run, so by the next run at the latest). Each purge runs on its own: one failing
    * is logged and the others still run; the run then fails so the dashboard shows it.
    */
   async scheduled(controller, env) {

@@ -184,6 +184,14 @@ export const en: Messages = {
     page_content_frozen: 'This page’s content can’t be edited right now; restore it from the version history.',
     page_content_full: 'The page is full: its content can be at most 1.8 MB.',
     content_save_retry: 'The content was saved but couldn’t be written to the database; try again in a moment.',
+
+    // Files and link previews
+    file_too_large: 'The file is too large (at most {max} MB).',
+    storage_full: 'File storage is full; delete old files or tell the workspace owner.',
+    file_not_found: 'File not found.',
+    invalid_file: 'The file couldn’t be uploaded.',
+    invalid_file_limit: 'The file limit must be between 1 and 100 MB.',
+    link_preview_failed: 'Couldn’t get a preview of the link.',
   },
   signup: {
     title: 'Create an account',
@@ -439,6 +447,7 @@ export const en: Messages = {
     signupOpen: 'Anyone can request to join',
     signupOpenHint: 'You approve requests under People, in the Join requests tab.',
     signupClosedHint: 'Only invited people can join.',
+    maxFileMb: 'Max per file (MB)',
     // Teamspaces
     teamspacesHint: 'The teamspaces you can see. Pick one to open its settings.',
     newTeamspace: 'New teamspace',

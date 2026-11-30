@@ -145,6 +145,9 @@
   flex: none;
   align-items: center;
 }
+.settings-number-input {
+  width: 88px;
+}
 .settings-empty {
   margin: 8px 0;
   color: var(--text-secondary);

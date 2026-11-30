@@ -65,12 +65,14 @@ export const pageDetailJson = (p: string, rank: string, uid: string) =>
      '$.trashed_at', ${p}.trashed_at)`;
 
 /**
- * The `workspace` JSON (?1 = the caller): name, icon, whether sign-up is open
+ * The `workspace` JSON (?1 = the caller): name, icon, whether sign-up is open,
+ * the per-file upload limit in MB (`max_file_mb`)
  * and, for the owner and membership admins only, the number of pending
  * sign-up requests (null for everyone else). A scalar part of the tree query.
  */
 export const WORKSPACE_JSON = `json_object('name', (SELECT value FROM meta WHERE key = 'workspace_name'), 'icon', (SELECT value FROM meta WHERE key = 'workspace_icon'),
          'signup_open', json(CASE WHEN COALESCE((SELECT value FROM meta WHERE key = 'signup_open'), '1') = '1' THEN 'true' ELSE 'false' END),
+         'max_file_mb', CAST(COALESCE((SELECT value FROM meta WHERE key = 'max_file_mb'), '20') AS INTEGER),
          'pending_signups', CASE WHEN (SELECT role FROM users WHERE id = ?1) IN ('owner', 'membership_admin')
            THEN (SELECT COUNT(*) FROM users WHERE status = 'pending') END)`;
 

@@ -26,7 +26,7 @@ export type TreePage = {
   level: Level;
 };
 /** GET /api/tree, with the change log's epoch and seq it was read at (R15). */
-export type Workspace = { name: string | null; icon: string | null; signup_open?: boolean; pending_signups?: number | null };
+export type Workspace = { name: string | null; icon: string | null; signup_open?: boolean; max_file_mb?: number; pending_signups?: number | null };
 /** GET /api/signups rows: people waiting for approval. */
 export type Signup = { id: string; email: string; name: string; via: 'password' | 'google'; created_at: number };
 export type Tree = {
@@ -187,7 +187,7 @@ export const api = {
   revokeInvite: (id: string) => request<{ ok: true }>('DELETE', `/api/invites/${id}`),
   logoutAll: () => request<{ ok: true }>('POST', '/auth/logout-all', {}),
   removePassword: (currentKey: string) => request<{ ok: true }>('POST', '/auth/password/remove', { current_key: currentKey }),
-  patchWorkspace: (fields: Partial<Pick<Workspace, 'name' | 'icon' | 'signup_open'>>) => request<{ workspace: Workspace }>('PATCH', '/api/workspace', fields).then((r) => r.workspace),
+  patchWorkspace: (fields: Partial<Pick<Workspace, 'name' | 'icon' | 'signup_open' | 'max_file_mb'>>) => request<{ workspace: Workspace }>('PATCH', '/api/workspace', fields).then((r) => r.workspace),
   changePassword: (body: { current_key?: string; key: string; salt: string }) => request<{ ok: true }>('POST', '/auth/password', body),
   tokens: () => request<AccessToken[]>('GET', '/api/tokens'),
   createToken: (label: string) => request<{ token: string; id: string }>('POST', '/api/tokens', { label }),

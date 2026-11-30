@@ -16,7 +16,7 @@ export interface Env {
   OAUTH_PROVIDER?: OAuthHelpers;
   /** One live Yjs room per page (rooms/page-room.ts), addressed by page id. */
   PAGE_ROOM: DurableObjectNamespace<PageRoom>;
-  /** Images and attachments (files/files-do.ts; a stub until Plan 3 Task 8). */
+  /** Images and attachments in 1 MB chunks (files/files-do.ts): one instance, `filesStub`. */
   FILES: DurableObjectNamespace<Files>;
   /** Room timing overrides in ms (rooms/timing.ts). Production sets none; only e2e shortens them via `.dev.vars`. */
   ROOM_FLUSH_MS?: string;

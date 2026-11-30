@@ -35,7 +35,7 @@ describe('schema', () => {
     for (const i of [
       'idx_pages_parent', 'idx_pages_acl', 'idx_pages_trashed', 'idx_changes_acl_seq',
       'idx_acl_grants_principal', 'idx_teamspace_members_user', 'idx_sessions_user', 'idx_notifications_user_read',
-      'idx_pages_private_custom', 'idx_pages_tree', 'idx_oauth_grants_user', 'history_page_at',
+      'idx_pages_private_custom', 'idx_pages_tree', 'idx_oauth_grants_user', 'history_page_at', 'files_page',
     ]) expect(have, i).toContain(i);
     // changes.seq is the primary key; a second index on it only costs writes (0006).
     expect(have).not.toContain('idx_changes_seq');
@@ -66,6 +66,13 @@ describe('schema', () => {
     await page('p-font', 'x').run();
     await expect(env.DB.prepare(`UPDATE pages SET font = 'comic' WHERE id = 'p-font'`).run()).rejects.toThrow(/CHECK/);
     expect((await env.DB.prepare(`UPDATE pages SET font = 'serif' WHERE id = 'p-font'`).run()).success).toBe(true);
+  });
+
+  it('indexes files by page and seeds the file quota meta rows (0014)', async () => {
+    const cols = (await env.DB.prepare('SELECT name FROM pragma_index_info(?)').bind('files_page').all<{ name: string }>()).results;
+    expect(cols.map((c) => c.name)).toEqual(['page_id']);
+    const rows = await env.DB.prepare(`SELECT key, value FROM meta WHERE key IN ('files_bytes', 'max_file_mb') ORDER BY key`).all();
+    expect(rows.results).toEqual([{ key: 'files_bytes', value: '0' }, { key: 'max_file_mb', value: '20' }]);
   });
 
   it('seeds meta epoch and seq', async () => {

@@ -302,6 +302,7 @@ export const tr = {
     signupOpen: 'Herkes katılma isteği gönderebilir',
     signupOpenHint: 'İstekleri Kişiler bölümündeki Katılma istekleri sekmesinde onaylarsınız.',
     signupClosedHint: 'Yalnız davetle katılınır.',
+    maxFileMb: 'Dosya başına en çok (MB)',
     // Teamspace'ler
     teamspacesHint: 'Görebildiğiniz teamspace’ler. Ayarlarını açmak için bir teamspace seçin.',
     newTeamspace: 'Yeni teamspace',

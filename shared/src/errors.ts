@@ -147,6 +147,14 @@ export const ERRORS = {
   page_content_frozen: 'Bu sayfanın içeriği şu an düzenlenemiyor; sürüm geçmişinden geri yükleyin.',
   page_content_full: 'Sayfa dolu: içerik en fazla 1,8 MB olabilir.',
   content_save_retry: 'İçerik kaydedildi ama veritabanına yazılamadı; biraz sonra yeniden deneyin.',
+
+  // Files and link previews
+  file_too_large: 'Dosya çok büyük (en çok {max} MB).',
+  storage_full: 'Dosya alanı doldu; eski dosyaları silin ya da çalışma alanı sahibine bildirin.',
+  file_not_found: 'Dosya bulunamadı.',
+  invalid_file: 'Dosya yüklenemedi.',
+  invalid_file_limit: 'Dosya sınırı 1 ile 100 MB arasında olmalı.',
+  link_preview_failed: 'Bağlantının önizlemesi alınamadı.',
 } satisfies Record<string, string>;
 
 export type ErrorCode = keyof typeof ERRORS;

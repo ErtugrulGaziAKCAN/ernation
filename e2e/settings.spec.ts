@@ -266,6 +266,22 @@ test('Çalışma alanı > Genel: the owner names the workspace and gives it an i
   await owner.keyboard.press('Escape');
 });
 
+test('Çalışma alanı > Genel: the owner sets the per-file upload limit; a value outside 1–100 is not sent', async () => {
+  await openSettings(owner, 'Genel');
+  const win = settings(owner);
+  const limit = win.getByLabel('Dosya başına en çok (MB)');
+  await expect(limit).toHaveValue('20');
+  await limit.fill('0');
+  await win.getByRole('button', { name: 'Kaydet' }).click();
+  expect(await limit.evaluate((el: HTMLInputElement) => el.validity.rangeUnderflow)).toBe(true);
+  await limit.fill('50');
+  await win.getByRole('button', { name: 'Kaydet' }).click();
+  await expect(owner.getByText('Çalışma alanı kaydedildi.')).toBeVisible();
+  expect((await apiIn<{ workspace: { max_file_mb: number } }>(owner, 'GET', '/api/tree')).workspace.max_file_mb).toBe(50);
+  await apiIn(owner, 'PATCH', '/api/workspace', { max_file_mb: 20 });
+  await owner.keyboard.press('Escape');
+});
+
 test('the owner stepping down from owner confirms first: Vazgeç keeps the role, confirming applies it', async () => {
   await openSettings(owner, 'Kişiler');
   // A second owner first (no confirmation: it is not the caller's own role).

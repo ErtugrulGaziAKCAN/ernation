@@ -587,8 +587,9 @@ export const TRASH_DAYS = 30;
 /**
  * The daily cron: pages trashed more than 30 days ago are deleted for good,
  * with their own ACLs (c:<id>), favorites, database schemas, comments,
- * notifications and history; the FTS rows go with them (trigger). Their room
- * storage is queued for `drainRoomPurges` (rooms/purge.ts). One D1 call.
+ * notifications, history and `files` rows (their sizes leave meta.files_bytes);
+ * the FTS rows go with them (trigger). Their room storage and file chunks are
+ * queued for `drainRoomPurges` (rooms/purge.ts). One D1 call.
  */
 export async function purgeTrash(db: D1Database, now: number) {
   const old = `SELECT id FROM pages WHERE trashed_at IS NOT NULL AND trashed_at < ?1`;
@@ -601,6 +602,12 @@ export async function purgeTrash(db: D1Database, now: number) {
     db.prepare(`DELETE FROM comments WHERE page_id IN (${old})`).bind(cutoff),
     db.prepare(`DELETE FROM notifications WHERE page_id IN (${old})`).bind(cutoff),
     db.prepare(`DELETE FROM history WHERE page_id IN (${old})`).bind(cutoff),
+    // The files' bytes leave the quota now; their chunks go with the room purge (drainRoomPurges).
+    db.prepare(
+      `UPDATE meta SET value = CAST(value AS INTEGER) - (SELECT SUM(size) FROM files WHERE page_id IN (${old}))
+       WHERE key = 'files_bytes' AND EXISTS (SELECT 1 FROM files WHERE page_id IN (${old}))`,
+    ).bind(cutoff),
+    db.prepare(`DELETE FROM files WHERE page_id IN (${old})`).bind(cutoff),
     db.prepare(`DELETE FROM pages WHERE trashed_at IS NOT NULL AND trashed_at < ?1`).bind(cutoff),
   ]);
   return { pages: results.at(-1)?.meta.changes ?? 0 };
