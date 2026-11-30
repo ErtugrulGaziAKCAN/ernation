@@ -3,7 +3,8 @@
 // of text nodes, marks as formatting attributes `{ [mark]: attrs ?? {} }`. No ProseMirror, no DOM.
 import * as Y from 'yjs';
 import { blocksToPmDoc, pmDocToBlocks } from './pm';
-import { FRAGMENT } from './spec';
+import { BLOCK_SPECS, FRAGMENT, MAX_DEPTH } from './spec';
+import { withinDepth } from './validate';
 import type { Block, PmNode } from './types';
 
 type Mark = NonNullable<PmNode['marks']>[number];
@@ -67,20 +68,31 @@ function blockGroupOf(frag: Y.XmlFragment): Y.XmlElement | undefined {
   return frag.toArray().find((c): c is Y.XmlElement => c instanceof Y.XmlElement && c.nodeName === 'blockGroup');
 }
 
-/** Replaces the page's blocks or appends to them, in one transaction. */
+/** Replaces the page's blocks or appends to them, in one transaction. Blocks nested deeper than
+ * MAX_DEPTH are refused before the document is touched; every element is built before the
+ * transaction, and the new content goes in before the old comes out. Replacing with no blocks
+ * leaves one empty paragraph, so the fragment stays a valid BlockNote document. */
 export function writeBlocks(doc: Y.Doc, blocks: Block[], mode: 'replace' | 'append', origin?: unknown): void {
+  if (!withinDepth(blocks)) throw new Error(`blocks are nested deeper than ${MAX_DEPTH} levels`);
+  if (mode === 'append' && blocks.length === 0) return;
   const frag = doc.getXmlFragment(FRAGMENT);
-  const group = blocksToPmDoc(blocks).content![0]!;
+  const existing = mode === 'append' ? blockGroupOf(frag) : undefined;
+  const list = blocks.length > 0 ? blocks : [emptyParagraph()];
+  const group = blocksToPmDoc(list).content![0]!;
+  const items = existing ? (group.content ?? []).map(pmToY) : [pmToY(group)];
   doc.transact(() => {
-    const existing = mode === 'append' ? blockGroupOf(frag) : undefined;
     if (existing) {
-      const items = (group.content ?? []).map(pmToY);
-      if (items.length > 0) existing.insert(existing.length, items);
+      existing.insert(existing.length, items);
       return;
     }
-    if (frag.length > 0) frag.delete(0, frag.length);
-    frag.insert(0, [pmToY(group)]);
+    const old = frag.length;
+    frag.insert(old, items);
+    if (old > 0) frag.delete(0, old);
   }, origin);
+}
+
+function emptyParagraph(): Block {
+  return { id: crypto.randomUUID(), type: 'paragraph', props: { ...BLOCK_SPECS.paragraph.props }, content: [], children: [] };
 }
 
 export function readBlocks(doc: Y.Doc): Block[] {
@@ -90,10 +102,11 @@ export function readBlocks(doc: Y.Doc): Block[] {
 
 /** Replaces `to`'s fragment with deep clones of `from`'s fragment children, in one transaction. */
 export function copyFragment(from: Y.Doc, to: Y.Doc, origin?: unknown): void {
-  const source = from.getXmlFragment(FRAGMENT).toArray();
+  const copies = from.getXmlFragment(FRAGMENT).toArray().map((c) => c.clone()) as (Y.XmlElement | Y.XmlText)[];
   to.transact(() => {
     const frag = to.getXmlFragment(FRAGMENT);
-    if (frag.length > 0) frag.delete(0, frag.length);
-    frag.insert(0, source.map((c) => c.clone()) as (Y.XmlElement | Y.XmlText)[]);
+    const old = frag.length;
+    frag.insert(old, copies);
+    if (old > 0) frag.delete(0, old);
   }, origin);
 }

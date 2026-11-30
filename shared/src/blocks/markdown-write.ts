@@ -1,5 +1,5 @@
 // Block[] -> ErNation markdown (see markdown.ts for the dialect).
-import { attrs, escAttr, escapeText, inlineToMarkdown, keepEdgeSpace } from './markdown-inline';
+import { attrs, escAttr, escapeLabel, inlineToMarkdown, keepEdgeSpace } from './markdown-inline';
 import type { Block, InlineContent, TableContent } from './types';
 
 const COLOR_ATTR = (bg: string) => (bg === 'default' ? 'default' : `${bg}_background`);
@@ -16,17 +16,19 @@ function trailing(p: Block['props']): string {
 
 const inline = (b: Block): InlineContent[] => (Array.isArray(b.content) ? b.content : []);
 const lineText = (b: Block) => keepEdgeSpace(inlineToMarkdown(inline(b)));
-const plainText = (b: Block) => inline(b).map((i) => (i.type === 'text' ? i.text : '')).join('');
 const str = (v: unknown) => (typeof v === 'string' ? v : '');
+/** Lines of plain text; `\r\n` and `\r` are written as line breaks. */
+const lines = (s: string) => s.replace(/\r\n?/g, '\n');
+const plainText = (b: Block) => lines(inline(b).map((i) => (i.type === 'text' ? i.text : '')).join(''));
 
-/** A paragraph must not start like another block. */
+/** A paragraph must not start like another block, nor like a GFM table delimiter row (`|`, `:`). */
 function paragraphStart(s: string): string {
-  if (/^[-+]/.test(s)) return '\\' + s;
+  if (/^[-+|:]/.test(s)) return '\\' + s;
   return s.replace(/^(\d+)([.)])/, '$1\\$2');
 }
 
 function fence(text: string, info: string, ind: string, out: string[]): void {
-  const longest = Math.max(0, ...(text.match(/`+/g) ?? []).map((r) => r.length));
+  const longest = (text.match(/`+/g) ?? []).reduce((m, r) => Math.max(m, r.length), 0);
   const f = '`'.repeat(Math.max(3, longest + 1));
   out.push(ind + f + info);
   if (text !== '') for (const l of text.split('\n')) out.push(ind + l);
@@ -145,18 +147,20 @@ function writeBlock(b: Block, depth: number, out: string[], number: number | und
     case 'codeBlock': {
       const lang = str(p.language) || 'text';
       const caption = str(p.caption);
-      let info = lang === 'text' && !p.wrap && !caption ? '' : lang + (p.wrap ? ' wrap' : '') + (caption ? ` caption="${escAttr(caption)}"` : '');
+      // A language that is not one plain word goes in an attribute, so the fence stays valid.
+      const langToken = /^[^\s"`=]+$/.test(lang) ? lang : `lang="${escAttr(lang)}"`;
+      let info = lang === 'text' && !p.wrap && !caption ? '' : langToken + (p.wrap ? ' wrap' : '') + (caption ? ` caption="${escAttr(caption)}"` : '');
       // A plain ```mermaid fence is a diagram; mark a code block in that language as code.
       if (info === 'mermaid') info = 'mermaid caption=""';
       fence(plainText(b), info, ind, out);
       return children();
     }
     case 'mermaid':
-      fence(str(p.source), 'mermaid', ind, out);
+      fence(lines(str(p.source)), 'mermaid', ind, out);
       return children();
     case 'equation':
       out.push(ind + '$$');
-      for (const l of str(p.latex).split('\n')) out.push(ind + l);
+      for (const l of lines(str(p.latex)).split('\n')) out.push(ind + l);
       out.push(ind + '$$');
       return children();
     case 'divider':
@@ -198,7 +202,7 @@ function writeBlock(b: Block, depth: number, out: string[], number: number | und
     case 'pageLink':
     case 'subpage': {
       const tag = b.type === 'pageLink' ? 'page-link' : 'page';
-      out.push(`${ind}<${tag}${attrs([['id', str(p.pageId)]])}>${escapeText(str(p.label))}</${tag}>`);
+      out.push(`${ind}<${tag}${attrs([['id', str(p.pageId)]])}>${escapeLabel(str(p.label))}</${tag}>`);
       return children();
     }
     default:

@@ -137,7 +137,14 @@ describe('ErNation markdown', () => {
     const parsed = parseBlocks([
       { id: 'x', type: 'heading', props: { level: 2, bogus: 'y' }, content: [{ type: 'text', text: 'Hi', styles: { bold: true } }] },
       { id: 'y', type: 'divider' },
-      { id: 'z', type: 'columnList', children: [{ id: 'c', type: 'column', props: {}, children: [{ id: 'p', type: 'paragraph' }] }] },
+      {
+        id: 'z',
+        type: 'columnList',
+        children: [
+          { id: 'c', type: 'column', props: {}, children: [{ id: 'p', type: 'paragraph' }] },
+          { id: 'c2', type: 'column', props: { width: 2 }, children: [{ id: 'p2', type: 'paragraph' }] },
+        ],
+      },
     ]);
     expect(parsed).toEqual([
       {
@@ -152,13 +159,15 @@ describe('ErNation markdown', () => {
         id: 'z',
         type: 'columnList',
         props: {},
-        children: [{ id: 'c', type: 'column', props: { width: 1 }, children: [{ id: 'p', type: 'paragraph', props: { backgroundColor: 'default', textColor: 'default', textAlignment: 'left' }, content: [], children: [] }] }],
+        children: [
+          { id: 'c', type: 'column', props: { width: 1 }, children: [{ id: 'p', type: 'paragraph', props: { backgroundColor: 'default', textColor: 'default', textAlignment: 'left' }, content: [], children: [] }] },
+          { id: 'c2', type: 'column', props: { width: 2 }, children: [{ id: 'p2', type: 'paragraph', props: { backgroundColor: 'default', textColor: 'default', textAlignment: 'left' }, content: [], children: [] }] },
+        ],
       },
     ]);
     expect(parseBlocks([{ id: 'x', type: 'marquee' }])).toBeNull();
     expect(parseBlocks([{ id: 'x', type: 'paragraph', content: 'not an array' }])).toBeNull();
     expect(parseBlocks([{ id: 'x', type: 'heading', props: { level: 'two' } }])).toBeNull();
-    expect(parseBlocks([{ type: 'paragraph' }])).toBeNull();
     expect(parseBlocks({ blocks: [] })).toBeNull();
     expect(parseBlocks([{ id: 'x', type: 'paragraph', content: [{ type: 'blink', text: 'x' }] }])).toBeNull();
   });

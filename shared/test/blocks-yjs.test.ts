@@ -29,6 +29,16 @@ describe('Yjs block fragment', () => {
     expect(readBlocks(new Y.Doc())).toEqual([]);
   });
 
+  it('replacing with no blocks leaves one empty paragraph, so the fragment stays a valid document', () => {
+    const doc = new Y.Doc();
+    writeBlocks(doc, [para('a', 'Bir')], 'replace');
+    writeBlocks(doc, [], 'replace');
+    const out = readBlocks(doc);
+    expect(out).toHaveLength(1);
+    expect(out[0]).toMatchObject({ type: 'paragraph', content: [], children: [] });
+    expect(out[0]!.id).toMatch(/^[0-9a-f-]{36}$/);
+  });
+
   it('append keeps existing blocks first', () => {
     const doc = new Y.Doc();
     writeBlocks(doc, [para('a', 'Bir'), para('b', 'İki')], 'replace');

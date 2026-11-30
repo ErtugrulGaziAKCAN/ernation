@@ -8,6 +8,7 @@ import {
   INLINE_SPECS,
   isBlockType,
   LAYOUT_BLOCKS,
+  MAX_TABLE_SPAN,
   MENTION_KINDS,
   OPTIONAL_PROPS,
   PLAIN_TEXT_BLOCKS,
@@ -100,18 +101,28 @@ function inlineToNodes(items: InlineContent[], plain = false): PmNode[] {
   return joinText(nodes);
 }
 
+/** A colspan/rowspan as BlockNote can build it: a whole number from 1 to MAX_TABLE_SPAN. */
+export function span(v: unknown): number {
+  return typeof v === 'number' && Number.isInteger(v) && v >= 1 ? Math.min(v, MAX_TABLE_SPAN) : 1;
+}
+
+/** Above this many grid cells the absolute column falls back to the cell index (only widths depend on it). */
+const MAX_GRID_CELLS = 1_000_000;
+
 /** util/table.ts getAbsoluteTableCells: (row, cell index) -> absolute column, through the occupancy grid. */
 function cellColumns(tc: TableContent): (row: number, cell: number) => number {
   const height = tc.rows.length;
-  const width = Math.max(0, ...tc.rows.map((r) => r.cells.reduce((n, c) => n + (c.props?.colspan ?? 1), 0)));
+  const width = tc.rows.reduce((m, r) => Math.max(m, r.cells.reduce((n, c) => n + span(c.props?.colspan), 0)), 0);
+  const fallback = (_row: number, cell: number) => cell;
+  if (height * width > MAX_GRID_CELLS) return fallback;
   const grid: ({ row: number; col: number } | null)[][] = Array.from({ length: height }, () => Array<null>(width).fill(null));
   tc.rows.forEach((r, ri) =>
     r.cells.forEach((c, ci) => {
       let at: { row: number; col: number } | undefined;
       for (let a = ri; a < height && !at; a++) for (let e = ci; e < width; e++) if (!grid[a]![e]) { at = { row: a, col: e }; break; }
       if (!at) return;
-      for (let a = at.row; a < at.row + (c.props?.rowspan ?? 1) && a < height; a++)
-        for (let e = at.col; e < at.col + (c.props?.colspan ?? 1) && e < width; e++) grid[a]![e] = { row: ri, col: ci };
+      for (let a = at.row; a < at.row + span(c.props?.rowspan) && a < height; a++)
+        for (let e = at.col; e < at.col + span(c.props?.colspan) && e < width; e++) grid[a]![e] = { row: ri, col: ci };
     }),
   );
   const first: number[][] = [];
@@ -136,14 +147,15 @@ function tableToNodes(tc: TableContent): PmNode[] {
       undefined,
       row.cells.map((cell, ci) => {
         const p = col(ri, ci);
-        const colspan = cell.props?.colspan ?? 1;
-        const colwidth = colspan > 1 ? Array.from({ length: colspan }, (_, k) => widths[p + k] ?? null) : widths[p] ? [widths[p]] : null;
+        const colspan = span(cell.props?.colspan);
+        // BlockNote: `o[p + t] ?? undefined` for merged cells, `o[p] ? [o[p]] : null` otherwise.
+        const colwidth = colspan > 1 ? Array.from({ length: colspan }, (_, k) => widths[p + k] ?? undefined) : widths[p] ? [widths[p]] : null;
         const attrs = {
           textColor: cell.props?.textColor ?? 'default',
           backgroundColor: cell.props?.backgroundColor ?? 'default',
           textAlignment: cell.props?.textAlignment ?? 'left',
           colspan,
-          rowspan: cell.props?.rowspan ?? 1,
+          rowspan: span(cell.props?.rowspan),
           colwidth,
         };
         const header = ri < headerRows || ci < headerCols;
@@ -292,8 +304,8 @@ function nodeToTable(n: PmNode): TableContent {
     if (ri === 0) {
       for (const c of cells) {
         const w = c.attrs?.colwidth;
-        if (Array.isArray(w)) tc.columnWidths.push(...w.map((x) => (typeof x === 'number' ? x : null)));
-        else tc.columnWidths.push(...Array<null>(num(c.attrs?.colspan, 1)).fill(null));
+        if (Array.isArray(w)) for (const x of w.slice(0, MAX_TABLE_SPAN)) tc.columnWidths.push(typeof x === 'number' ? x : null);
+        else for (let k = span(c.attrs?.colspan); k > 0; k--) tc.columnWidths.push(null);
       }
     }
     header[ri] = cells.map((c) => c.type === 'tableHeader');
@@ -312,8 +324,8 @@ function nodeToTable(n: PmNode): TableContent {
             return acc;
           }, []),
         props: {
-          colspan: num(c.attrs?.colspan, 1),
-          rowspan: num(c.attrs?.rowspan, 1),
+          colspan: span(c.attrs?.colspan),
+          rowspan: span(c.attrs?.rowspan),
           backgroundColor: str(c.attrs?.backgroundColor, 'default'),
           textColor: str(c.attrs?.textColor, 'default'),
           textAlignment: str(c.attrs?.textAlignment, 'left'),
@@ -330,5 +342,4 @@ function nodeToTable(n: PmNode): TableContent {
   return tc;
 }
 
-const num = (v: unknown, d: number) => (typeof v === 'number' ? v : d);
 const str = (v: unknown, d: string) => (typeof v === 'string' ? v : d);

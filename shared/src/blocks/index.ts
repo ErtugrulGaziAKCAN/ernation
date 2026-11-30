@@ -7,8 +7,10 @@ export {
   isBlockType,
   LAYOUT_BLOCKS,
   MAX_CONTENT_JSON_BYTES,
+  MAX_DEPTH,
   MAX_MARKDOWN_CHARS,
   MAX_SEARCH_BODY,
+  MAX_TABLE_SPAN,
   MENTION_KINDS,
   OPTIONAL_PROPS,
   PLAIN_TEXT_BLOCKS,
@@ -21,4 +23,4 @@ export { blocksToPmDoc, pmDocToBlocks } from './pm';
 export { copyFragment, readBlocks, writeBlocks } from './yjs';
 export { blocksToMarkdown, markdownToBlocks } from './markdown';
 export { blocksToText } from './text';
-export { parseBlocks } from './validate';
+export { parseBlocks, withinDepth } from './validate';

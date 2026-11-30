@@ -1,11 +1,21 @@
 // ErNation markdown (and plain CommonMark/GFM from AIs) -> Block[]: a line-based block parser.
 // One line is one block; deeper-indented lines that follow are its children (tabs, or 2/4 spaces).
-import { markdownToInline, parseTag, unescapeText } from './markdown-inline';
-import { BLOCK_SPECS, type BlockType } from './spec';
+// Input is untrusted. The output is always a document BlockNote accepts: layout and tables are
+// normalised, nesting stops at MAX_DEPTH (deeper lines become siblings at the last level), an
+// unclosed container is read as text from its opening line, and the work is linear in the input.
+import { closersOutsideCode, markdownToInline, parseTag, unescapeText } from './markdown-inline';
+import { BLOCK_SPECS, MAX_DEPTH, MAX_TABLE_SPAN, type BlockType } from './spec';
 import type { Block, InlineContent, TableCell, TableContent } from './types';
 
 type Line = { raw: string; indent: number; text: string };
-type Parser = { lines: Line[]; i: number; newId: () => string; numbers: Map<Block, number> };
+type Parser = {
+  lines: Line[];
+  i: number;
+  newId: () => string;
+  numbers: Map<Block, number>;
+  /** For a container's opening line: the line of its closer, or -1 when it has none. */
+  closeOf: Map<number, number>;
+};
 
 function toLine(raw: string): Line {
   let indent = 0;
@@ -31,6 +41,65 @@ function dedent(raw: string, width: number): string {
   return raw.slice(k);
 }
 
+const FENCE_BACKTICK = /^(`{3,})([^`]*)$/;
+const FENCE_TILDE = /^(~{3,})(.*)$/;
+const fenceOf = (t: string) => FENCE_BACKTICK.exec(t) ?? FENCE_TILDE.exec(t);
+/** A closing fence: the opening character, at least as many times, then nothing. */
+const isFenceClose = (t: string, f: string) => new RegExp(`^${f[0] === '`' ? '`' : '~'}{${f.length},}\\s*$`).test(t);
+
+type Kind = 'details' | 'columns' | 'column' | 'table';
+function openerKind(t: string): Kind | null {
+  if (/^<details[\s>]/.test(t)) return 'details';
+  if (/^<columns>/.test(t)) return 'columns';
+  if (/^<column[\s>]/.test(t)) return 'column';
+  if (/^<table[\s>]/.test(t)) return 'table';
+  return null;
+}
+const CLOSER = /^<\/(details|columns|column|table)>$/;
+
+/** One pass: pairs container openers with their closers (code fences and $$ blocks skipped). */
+function pairContainers(lines: Line[]): Map<number, number> {
+  const closeOf = new Map<number, number>();
+  const stack: { kind: Kind; line: number }[] = [];
+  let fence: string | null = null;
+  let math = false;
+  lines.forEach((l, i) => {
+    const t = l.text.trim();
+    if (fence !== null) {
+      if (isFenceClose(t, fence)) fence = null;
+      return;
+    }
+    if (math) {
+      if (t === '$$') math = false;
+      return;
+    }
+    const f = fenceOf(t);
+    if (f) {
+      fence = f[1]!;
+      return;
+    }
+    if (t === '$$') {
+      math = true;
+      return;
+    }
+    const kind = openerKind(t);
+    if (kind) {
+      closeOf.set(i, -1);
+      stack.push({ kind, line: i });
+      return;
+    }
+    const c = CLOSER.exec(t);
+    if (!c) return;
+    for (let j = stack.length - 1; j >= 0; j--) {
+      if (stack[j]!.kind !== c[1]) continue;
+      closeOf.set(stack[j]!.line, i);
+      stack.length = j;
+      break;
+    }
+  });
+  return closeOf;
+}
+
 function mk(p: Parser, type: BlockType, props: Block['props'] = {}, content?: InlineContent[]): Block {
   const spec = BLOCK_SPECS[type];
   const b: Block = { id: p.newId(), type, props: { ...spec.props, ...props }, children: [] };
@@ -38,23 +107,32 @@ function mk(p: Parser, type: BlockType, props: Block['props'] = {}, content?: In
   return b;
 }
 
-/** Splits trailing ` {color="…"}` / ` {align="…"}` groups off a text line. */
+const isWs = (c: string | undefined) => c === ' ' || c === '\t';
+const ATTR_GROUP = /^(?:\s*[a-zA-Z-]+="[^"]*")+\s*$/;
+
+/** Splits trailing ` {color="…"}` / ` {align="…"}` groups off a text line (each group costs its own length). */
 function splitTrailing(s: string): { text: string; props: Block['props'] } {
   const props: Block['props'] = {};
-  let text = s;
+  let end = s.length;
   for (;;) {
-    const m = /\s\{((?:\s*[a-zA-Z-]+="[^"]*")+)\s*\}\s*$/.exec(text);
-    if (!m) break;
-    for (const [, k, v] of m[1]!.matchAll(/([a-zA-Z-]+)="([^"]*)"/g)) {
+    let e = end;
+    while (e > 0 && isWs(s[e - 1])) e--;
+    if (e === 0 || s[e - 1] !== '}') break;
+    const open = s.lastIndexOf('{', e - 1);
+    if (open < 1 || !/\s/.test(s[open - 1]!)) break;
+    const inner = s.slice(open + 1, e - 1);
+    if (!ATTR_GROUP.test(inner)) break;
+    for (const [, k, v] of inner.matchAll(/([a-zA-Z-]+)="([^"]*)"/g)) {
       const value = unescapeText(v!);
       if (k === 'color') {
-        if (value.endsWith('_background')) props.backgroundColor = value.slice(0, -'_background'.length);
-        else props.textColor = value;
-      } else if (k === 'align') props.textAlignment = value;
+        if (value.endsWith('_background')) props.backgroundColor ??= value.slice(0, -'_background'.length);
+        else props.textColor ??= value;
+      } else if (k === 'align') props.textAlignment ??= value;
     }
-    text = text.slice(0, m.index);
+    end = open - 1;
+    while (end > 0 && isWs(s[end - 1])) end--;
   }
-  return { text, props };
+  return { text: s.slice(0, end), props };
 }
 
 /** Only the props this block type has. */
@@ -65,6 +143,19 @@ function own(type: BlockType, props: Block['props']): Block['props'] {
 function textBlock(p: Parser, type: BlockType, rest: string, props: Block['props'] = {}): Block {
   const { text, props: extra } = splitTrailing(rest);
   return mk(p, type, { ...props, ...own(type, extra) }, markdownToInline(text.trim() === '' ? '' : text.replace(/^[ \t]+/, '')));
+}
+
+/** A heading's text without an ATX closing sequence (`## Title ##`); a literal # is escaped. */
+function headingTitle(text: string): string {
+  let e = text.length;
+  while (e > 0 && isWs(text[e - 1])) e--;
+  let h = e;
+  while (h > 0 && text[h - 1] === '#') h--;
+  if (h === e) return text;
+  if (h === 0) return '';
+  if (!isWs(text[h - 1])) return text;
+  while (h > 0 && isWs(text[h - 1])) h--;
+  return text.slice(0, h);
 }
 
 function colorProp(v: string | undefined): string | undefined {
@@ -131,9 +222,50 @@ function gfmTable(p: Parser, w: number): Block {
   return b;
 }
 
+const wholeSpan = (v: string | undefined) => {
+  const n = v === undefined ? 1 : Number(v);
+  return Number.isInteger(n) && n >= 1 ? n : 1;
+};
+
+/** The cells of one `<tr>…</tr>` line; linear in its length however many cells are left open. */
+function rowCells(s: string): TableCell[] {
+  const cells: TableCell[] = [];
+  const closers = closersOutsideCode(s, ['</td>', '</th>']);
+  let next = 0;
+  const open = /<t[dh][\s>/]/g;
+  open.lastIndex = s.indexOf('>') + 1;
+  for (;;) {
+    const m = open.exec(s);
+    if (!m) break;
+    const td = parseTag(s, m.index);
+    if (!td) continue;
+    let inner = '';
+    let after = td.end;
+    if (!td.selfClosing) {
+      while (next < closers.length && (closers[next]!.pos < td.end || closers[next]!.sub !== `</${td.name}>`)) next++;
+      const c = closers[next];
+      if (c) {
+        inner = s.slice(td.end, c.pos);
+        after = c.pos + c.sub.length;
+        next++;
+      }
+    }
+    cells.push(
+      cellOf(markdownToInline(inner), {
+        colspan: wholeSpan(td.attrs.colspan),
+        rowspan: wholeSpan(td.attrs.rowspan),
+        ...(td.attrs.color && { textColor: td.attrs.color }),
+        ...(td.attrs.bg && { backgroundColor: td.attrs.bg }),
+        ...(td.attrs.align && { textAlignment: td.attrs.align }),
+      }),
+    );
+    open.lastIndex = after;
+  }
+  return cells;
+}
+
 function tagTable(p: Parser, t: string): Block {
-  const tag = parseTag(t, 0);
-  const a = tag?.attrs ?? {};
+  const a = parseTag(t, 0)?.attrs ?? {};
   p.i++;
   const rows: { cells: TableCell[] }[] = [];
   while (p.i < p.lines.length) {
@@ -141,62 +273,48 @@ function tagTable(p: Parser, t: string): Block {
     p.i++;
     if (s === '</table>') break;
     if (!s.startsWith('<tr')) continue;
-    const cells: TableCell[] = [];
-    let pos = s.indexOf('>') + 1;
-    for (;;) {
-      const at = s.slice(pos).search(/<t[dh][\s>/]/);
-      if (at < 0) break;
-      const td = parseTag(s, pos + at);
-      if (!td) break;
-      const closeTag = `</${td.name}>`;
-      const end = td.selfClosing ? td.end : s.indexOf(closeTag, td.end);
-      const inner = td.selfClosing || end < 0 ? '' : s.slice(td.end, end);
-      const num = (v: string | undefined) => (v !== undefined && Number.isFinite(Number(v)) && Number(v) >= 1 ? Number(v) : 1);
-      cells.push(
-        cellOf(markdownToInline(inner), {
-          colspan: num(td.attrs.colspan),
-          rowspan: num(td.attrs.rowspan),
-          ...(td.attrs.color && { textColor: td.attrs.color }),
-          ...(td.attrs.bg && { backgroundColor: td.attrs.bg }),
-          ...(td.attrs.align && { textAlignment: td.attrs.align }),
-        }),
-      );
-      pos = td.selfClosing || end < 0 ? td.end : end + closeTag.length;
-    }
-    rows.push({ cells });
+    const cells = rowCells(s);
+    if (cells.length > 0) rows.push({ cells });
   }
-  const firstSpan = rows[0]?.cells.reduce((n, c) => n + c.props.colspan, 0) ?? 0;
-  const widths = a.widths !== undefined ? a.widths.split(',').map((x) => (x.trim() === '' || !Number.isFinite(Number(x)) ? null : Number(x))) : Array<null>(firstSpan).fill(null);
-  const tc: TableContent = { type: 'tableContent', columnWidths: widths, rows };
+  // BlockNote needs a row with a cell; a table without one is read as an empty paragraph.
+  if (rows.length === 0) return mk(p, 'paragraph');
+  const widthsAttr = a.widths?.split(',').map((x) => (x.trim() === '' || !Number.isFinite(Number(x)) ? null : Number(x)));
+  const cols = rows.reduce((m, r) => Math.max(m, r.cells.length), widthsAttr?.length ?? 0);
+  rows.forEach((r, ri) =>
+    r.cells.forEach((c) => {
+      c.props.colspan = Math.min(c.props.colspan, cols, MAX_TABLE_SPAN);
+      c.props.rowspan = Math.min(c.props.rowspan, rows.length - ri, MAX_TABLE_SPAN);
+    }),
+  );
+  const firstSpan = rows[0]!.cells.reduce((n, c) => n + c.props.colspan, 0);
+  const tc: TableContent = { type: 'tableContent', columnWidths: widthsAttr ?? Array<null>(firstSpan).fill(null), rows };
   const hr = Number(a['header-rows'] ?? 0);
   const hc = Number(a['header-cols'] ?? 0);
-  if (hr > 0) tc.headerRows = hr;
-  if (hc > 0) tc.headerCols = hc;
+  if (Number.isInteger(hr) && hr > 0) tc.headerRows = hr;
+  if (Number.isInteger(hc) && hc > 0) tc.headerCols = hc;
   const b = mk(p, 'table', a.color ? { textColor: a.color } : {});
   b.content = tc;
   return b;
 }
 
 function fenced(p: Parser, line: Line, f: string, info: string): Block {
-  const ch = f[0]!;
   p.i++;
   const body: string[] = [];
-  const closing = new RegExp(`^${ch === '`' ? '`' : '~'}{${f.length},}\\s*$`);
   while (p.i < p.lines.length) {
     const l = p.lines[p.i]!;
     p.i++;
-    if (closing.test(l.text)) break;
+    if (isFenceClose(l.text.trim(), f)) break;
     body.push(dedent(l.raw, line.indent));
   }
   const text = body.join('\n');
   const trimmed = info.trim();
   if (trimmed === 'mermaid') return mk(p, 'mermaid', { source: text });
-  const lang = /^[^\s"]+/.exec(trimmed)?.[0];
-  const props: Block['props'] = { language: lang && lang !== 'wrap' && !lang.startsWith('caption=') ? lang : 'text' };
+  const lang = /^[^\s"=]+(?=\s|$)/.exec(trimmed)?.[0];
+  const props: Block['props'] = { language: lang && lang !== 'wrap' ? lang : 'text' };
   const rest = lang && props.language === lang ? trimmed.slice(lang.length) : trimmed;
-  for (const m of rest.matchAll(/(?:^|\s)(?:(wrap)\b|caption="([^"]*)")/g)) {
+  for (const m of rest.matchAll(/(?:^|\s)(?:(wrap)\b|(caption|lang)="([^"]*)")/g)) {
     if (m[1]) props.wrap = true;
-    else props.caption = unescapeText(m[2] ?? '');
+    else props[m[2] === 'lang' ? 'language' : 'caption'] = unescapeText(m[3] ?? '');
   }
   return mk(p, 'codeBlock', props, text === '' ? [] : [{ type: 'text', text, styles: {} }]);
 }
@@ -230,19 +348,25 @@ function innerOf(t: string, end: number, name: string): string {
   return close >= end ? t.slice(end, close) : t.slice(end);
 }
 
-/** Parses the block on the current line and everything it owns; may return several blocks. */
-function parseBlock(p: Parser, line: Line): Block | Block[] | null {
+/** Parses the block on the current line and everything it owns; may return several blocks.
+ * `level` is the nesting level of the block on this line (top level = 1). */
+function parseBlock(p: Parser, line: Line, level: number): Block | Block[] | null {
   const t = line.text.trimEnd();
   const w = line.indent;
   const kids = (b: Block, closer: string | null = null) => {
-    b.children = parseChildren(p, w, closer);
+    b.children = parseChildren(p, w, closer, level + 1);
     return b;
   };
-  if (/^<\/(details|columns?|table|callout)>$/.test(t)) {
+  if (CLOSER.test(t) || t === '</callout>') {
     p.i++;
     return null;
   }
-  const fence = /^(`{3,})([^`]*)$/.exec(t) ?? /^(~{3,})(.*)$/.exec(t);
+  // A container that is never closed is text from its opening line on.
+  if (p.closeOf.get(p.i) === -1) {
+    p.i++;
+    return kids(mk(p, 'paragraph', {}, [{ type: 'text', text: t, styles: {} }]));
+  }
+  const fence = fenceOf(t);
   if (fence) return kids(fenced(p, line, fence[1]!, fence[2]!));
   if (t === '$$') {
     p.i++;
@@ -281,34 +405,28 @@ function parseBlock(p: Parser, line: Line): Block | Block[] | null {
       let summary = '';
       let after = rest;
       if (rest.startsWith('<summary>')) {
-        const end = rest.indexOf('</summary>');
+        const end = closersOutsideCode(rest, ['</summary>'])[0]?.pos ?? -1;
         summary = end >= 0 ? rest.slice('<summary>'.length, end) : rest.slice('<summary>'.length);
         after = end >= 0 ? rest.slice(end + '</summary>'.length) : '';
       }
       const { props } = splitTrailing(' ' + after.trim());
-      const level = Number(tag.attrs.level);
+      const lvl = Number(tag.attrs.level);
       const b =
         tag.attrs.level !== undefined
-          ? mk(p, 'heading', { ...own('heading', props), level: level >= 1 && level <= 6 ? level : 1, isToggleable: true }, markdownToInline(summary))
+          ? mk(p, 'heading', { ...own('heading', props), level: Number.isInteger(lvl) && lvl >= 1 && lvl <= 6 ? lvl : 1, isToggleable: true }, markdownToInline(summary))
           : mk(p, 'toggleListItem', own('toggleListItem', props), markdownToInline(summary));
       return kids(b, '</details>');
     }
     if (tag && name === 'columns') {
       p.i++;
-      const inner = parseChildren(p, w, '</columns>');
-      const cols = inner.filter((c) => c.type === 'column');
-      if (cols.length < 2) return inner.flatMap((c) => (c.type === 'column' ? c.children : [c]));
       const list = mk(p, 'columnList');
-      list.children = cols;
-      return [list, ...inner.filter((c) => c.type !== 'column')];
+      list.children = parseChildren(p, w, '</columns>', level + 1);
+      return list;
     }
     if (tag && name === 'column') {
       p.i++;
       const width = Number(tag.attrs.width);
-      const col = mk(p, 'column', { width: Number.isFinite(width) && width > 0 ? width : 1 });
-      col.children = parseChildren(p, w, '</column>');
-      if (col.children.length === 0) col.children = [mk(p, 'paragraph')];
-      return col;
+      return kids(mk(p, 'column', { width: Number.isFinite(width) && width > 0 ? width : 1 }), '</column>');
     }
     if (tag && name === 'callout') {
       p.i++;
@@ -330,9 +448,7 @@ function parseBlock(p: Parser, line: Line): Block | Block[] | null {
   const heading = /^(#{1,6})(?:\s+(.*))?$/.exec(t);
   if (heading) {
     const { text, props } = splitTrailing(heading[2] ?? '');
-    // An ATX closing sequence (`## Title ##`) is not part of the title; a literal # is escaped.
-    const title = /^#+$/.test(text.trim()) ? '' : text.replace(/\s+#+\s*$/, '');
-    return kids(mk(p, 'heading', { ...own('heading', props), level: heading[1]!.length }, markdownToInline(title)));
+    return kids(mk(p, 'heading', { ...own('heading', props), level: heading[1]!.length }, markdownToInline(headingTitle(text))));
   }
   if (/^(?:(?:-\s*){3,}|(?:\*\s*){3,}|(?:_\s*){3,})$/.test(t)) return kids(mk(p, 'divider'));
   const check = /^[-*+]\s+\[([ xX])\](?:\s+(.*))?$/.exec(t);
@@ -376,8 +492,11 @@ function number(p: Parser, blocks: Block[]): void {
   }
 }
 
-function parseChildren(p: Parser, ownerIndent: number, closer: string | null): Block[] {
+/** The blocks owned by a line at `ownerIndent`, at nesting `level`. Past MAX_DEPTH it returns
+ * nothing and leaves the lines to the caller, which reads them as siblings. */
+function parseChildren(p: Parser, ownerIndent: number, closer: string | null, level: number): Block[] {
   const out: Block[] = [];
+  if (level > MAX_DEPTH) return out;
   while (p.i < p.lines.length) {
     const line = p.lines[p.i]!;
     const t = line.text.trim();
@@ -390,7 +509,7 @@ function parseChildren(p: Parser, ownerIndent: number, closer: string | null): B
       break;
     }
     if (closer !== null ? line.indent < ownerIndent : line.indent <= ownerIndent) break;
-    const b = parseBlock(p, line);
+    const b = parseBlock(p, line, level);
     if (Array.isArray(b)) out.push(...b);
     else if (b) out.push(b);
   }
@@ -398,7 +517,45 @@ function parseChildren(p: Parser, ownerIndent: number, closer: string | null): B
   return out;
 }
 
+/** BlockNote's layout rules: a column only directly in a column list, a column list only outside
+ * columns and with at least two columns, no empty column, no table without rows. */
+function normalise(p: Parser, blocks: Block[], inColumn: boolean): Block[] {
+  const out: Block[] = [];
+  for (const b of blocks) {
+    if (b.type === 'column') {
+      out.push(...normalise(p, b.children, inColumn));
+      continue;
+    }
+    if (b.type === 'columnList') {
+      const cols: Block[] = [];
+      const rest: Block[] = [];
+      for (const c of b.children) (c.type === 'column' ? cols : rest).push(c);
+      const fixed = cols.map((c) => {
+        const children = normalise(p, c.children, true);
+        return { ...c, children: children.length > 0 ? children : [mk(p, 'paragraph')] };
+      });
+      if (inColumn || fixed.length < 2) out.push(...fixed.flatMap((c) => c.children));
+      else out.push({ ...b, children: fixed });
+      out.push(...normalise(p, rest, inColumn));
+      continue;
+    }
+    if (b.type === 'table') {
+      const tc = b.content as TableContent;
+      const rows = tc.rows.filter((r) => r.cells.length > 0);
+      if (rows.length === 0) {
+        out.push({ ...mk(p, 'paragraph'), children: normalise(p, b.children, false) });
+        continue;
+      }
+      out.push({ ...b, content: { ...tc, rows }, children: normalise(p, b.children, false) });
+      continue;
+    }
+    out.push({ ...b, children: normalise(p, b.children, false) });
+  }
+  return out;
+}
+
 export function markdownToBlocks(md: string, newId: () => string): Block[] {
   const lines = md.replace(/\r\n?/g, '\n').split('\n').map(toLine);
-  return parseChildren({ lines, i: 0, newId, numbers: new Map() }, -1, null);
+  const p: Parser = { lines, i: 0, newId, numbers: new Map(), closeOf: pairContainers(lines) };
+  return normalise(p, parseChildren(p, -1, null, 1), false);
 }

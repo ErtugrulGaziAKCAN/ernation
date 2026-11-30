@@ -100,6 +100,12 @@ export type BlockColor = (typeof BLOCK_COLORS)[number];
 /** The Yjs XML fragment that holds a page (one per page). */
 export const FRAGMENT = 'blocknote';
 
+/** Block nesting levels (top-level blocks are level 1). Deeper markdown is flattened to this level;
+ * parseBlocks and writeBlocks refuse deeper blocks. */
+export const MAX_DEPTH = 64;
+/** Largest colspan/rowspan a table cell keeps (also never more than the table has). */
+export const MAX_TABLE_SPAN = 1000;
+
 export const MAX_CONTENT_JSON_BYTES = 1_800_000;
 export const MAX_MARKDOWN_CHARS = 200_000;
 export const MAX_SEARCH_BODY = 100_000;

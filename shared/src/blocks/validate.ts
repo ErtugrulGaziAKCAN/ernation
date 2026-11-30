@@ -1,6 +1,18 @@
 // Untrusted block JSON (REST, MCP) -> Block[]: unknown props are dropped, missing ones get their
 // defaults; an unknown type or a value of the wrong shape refuses the whole input (null).
-import { BLOCK_SPECS, BOOLEAN_STYLES, INLINE_SPECS, isBlockType, MENTION_KINDS, OPTIONAL_PROPS, STRING_STYLES } from './spec';
+import {
+  BLOCK_SPECS,
+  BOOLEAN_STYLES,
+  INLINE_SPECS,
+  isBlockType,
+  LAYOUT_BLOCKS,
+  MAX_DEPTH,
+  MAX_TABLE_SPAN,
+  MENTION_KINDS,
+  OPTIONAL_PROPS,
+  STRING_STYLES,
+  type BlockType,
+} from './spec';
 import type { Block, InlineContent, StyledText, Styles, TableCell, TableContent } from './types';
 
 class Bad extends Error {}
@@ -81,6 +93,13 @@ function numOr(v: unknown, d: number): number {
   return v;
 }
 
+/** A colspan/rowspan: a whole number from 1; refused otherwise. */
+function wholeSpan(v: unknown): number {
+  if (v === undefined || v === null) return 1;
+  if (typeof v !== 'number' || !Number.isInteger(v) || v < 1) throw new Bad();
+  return v;
+}
+
 function table(v: unknown): TableContent {
   const t = obj(v);
   if (t.type !== 'tableContent') throw new Bad();
@@ -98,14 +117,23 @@ function table(v: unknown): TableContent {
             backgroundColor: strOr(p.backgroundColor, 'default'),
             textColor: strOr(p.textColor, 'default'),
             textAlignment: strOr(p.textAlignment, 'left'),
-            colspan: numOr(p.colspan, 1),
-            rowspan: numOr(p.rowspan, 1),
+            colspan: wholeSpan(p.colspan),
+            rowspan: wholeSpan(p.rowspan),
           },
           content: inline(c.content),
         };
       }),
     })),
   };
+  // BlockNote needs at least one row and one cell per row.
+  if (tc.rows.length === 0 || tc.rows.some((r) => r.cells.length === 0)) throw new Bad();
+  const cols = tc.rows.reduce((m, r) => Math.max(m, r.cells.length), tc.columnWidths.length);
+  tc.rows.forEach((r, ri) =>
+    r.cells.forEach((c) => {
+      c.props.colspan = Math.min(c.props.colspan, cols, MAX_TABLE_SPAN);
+      c.props.rowspan = Math.min(c.props.rowspan, tc.rows.length - ri, MAX_TABLE_SPAN);
+    }),
+  );
   const headerRows = numOr(t.headerRows, 0);
   const headerCols = numOr(t.headerCols, 0);
   if (headerRows > 0) tc.headerRows = headerRows;
@@ -113,10 +141,23 @@ function table(v: unknown): TableContent {
   return tc;
 }
 
-function block(v: unknown): Block {
+/** Ids: missing, empty and repeated ones get a new random id. */
+function idOf(v: unknown, seen: Set<string>): string {
+  if (v !== undefined && typeof v !== 'string') throw new Bad();
+  const id = v === undefined || v === '' || seen.has(v) ? crypto.randomUUID() : v;
+  seen.add(id);
+  return id;
+}
+
+/** `parent` is the type of the block that holds this one (null at the top); top-level blocks are level 1. */
+function block(v: unknown, parent: BlockType | null, level: number, seen: Set<string>): Block {
+  if (level > MAX_DEPTH) throw new Bad();
   const b = obj(v);
-  if (typeof b.id !== 'string' || !isBlockType(b.type)) throw new Bad();
+  if (!isBlockType(b.type)) throw new Bad();
   const type = b.type;
+  // BlockNote's layout: columnList > column (2 or more) > blocks, and nothing else in either.
+  if ((type === 'column') !== (parent === 'columnList')) throw new Bad();
+  if (parent === 'column' && LAYOUT_BLOCKS.has(type)) throw new Bad();
   const spec = BLOCK_SPECS[type];
   const given = obj(b.props);
   const props: Block['props'] = {};
@@ -131,18 +172,35 @@ function block(v: unknown): Block {
     if (val === undefined || val === null) continue;
     props[k] = numOr(val, 0);
   }
-  const out: Block = { id: b.id, type, props, children: [] };
+  const out: Block = { id: idOf(b.id, seen), type, props, children: [] };
   if (spec.content === 'inline') out.content = inline(b.content);
   else if (spec.content === 'table') out.content = table(b.content);
   else if (b.content !== undefined && b.content !== null) throw new Bad();
-  out.children = arr(b.children).map(block);
+  out.children = arr(b.children).map((c) => block(c, type, level + 1, seen));
+  if (type === 'columnList' && out.children.length < 2) throw new Bad();
+  if (type === 'column' && out.children.length === 0) throw new Bad();
   return out;
 }
 
+/** True when no block is nested deeper than MAX_DEPTH (checked without recursion). */
+export function withinDepth(blocks: Block[]): boolean {
+  const stack: [Block[], number][] = [[blocks, 1]];
+  while (stack.length > 0) {
+    const [list, level] = stack.pop()!;
+    if (list.length > 0 && level > MAX_DEPTH) return false;
+    for (const b of list) if (b.children.length > 0) stack.push([b.children, level + 1]);
+  }
+  return true;
+}
+
+/** Untrusted JSON -> Block[], or null. Also refuses layouts BlockNote cannot hold (a column outside
+ * a column list, a column list with fewer than two columns, an empty column, a table without rows
+ * or cells), cell spans that are not whole numbers from 1, and nesting deeper than MAX_DEPTH. */
 export function parseBlocks(json: unknown): Block[] | null {
   if (!Array.isArray(json)) return null;
+  const seen = new Set<string>();
   try {
-    return json.map(block);
+    return json.map((b) => block(b, null, 1, seen));
   } catch (e) {
     if (e instanceof Bad || e instanceof RangeError) return null;
     throw e;

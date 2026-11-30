@@ -6,10 +6,11 @@
 import { BlockNoteSchema, defaultBlockSpecs } from '@blocknote/core';
 import { ServerBlockNoteEditor } from '@blocknote/server-util';
 import { multiColumnSchema } from '@blocknote/xl-multi-column';
-import { blocksToPmDoc, FRAGMENT, readBlocks, writeBlocks, type Block, type PmNode } from '@ernation/shared';
+import { blocksToPmDoc, FRAGMENT, markdownToBlocks, readBlocks, writeBlocks, type Block, type PmNode } from '@ernation/shared';
 import { describe, expect, it } from 'vitest';
 import * as Y from 'yjs';
 import { BLOCKNOTE_DEFAULT_BLOCKS } from '../../shared/test/fixtures/all-blocks';
+import { HOSTILE_MARKDOWN } from '../../shared/test/fixtures/hostile';
 
 const schema = BlockNoteSchema.create({ blockSpecs: { ...defaultBlockSpecs, ...multiColumnSchema.blockSpecs } });
 const editor = ServerBlockNoteEditor.create({ schema });
@@ -39,6 +40,20 @@ function projectBlocks(blocks: Block[]): Block[] {
   });
 }
 
+type YTree = { name: string; attrs: Record<string, unknown>; children: YTree[] } | { text: unknown[] };
+
+/** A Yjs XML tree as plain data, with element attributes cut to what BlockNote's PM schema declares. */
+function yTree(el: Y.XmlElement | Y.XmlText | Y.XmlHook): YTree {
+  if (el instanceof Y.XmlText) return { text: el.toDelta() };
+  if (!(el instanceof Y.XmlElement)) throw new Error('unexpected Yjs type');
+  const declared = pmSchema.nodes[el.nodeName]?.spec.attrs ?? {};
+  const attrs = Object.fromEntries(Object.entries(el.getAttributes()).filter(([k]) => k in declared));
+  return { name: el.nodeName, attrs, children: el.toArray().map(yTree) };
+}
+
+let n = 0;
+const newId = () => `h${++n}`;
+
 describe('BlockNote 0.57.0 golden conversions', () => {
   it('blocksToPmDoc equals BlockNote\'s blockToNode JSON for default and column blocks', () => {
     const theirs = editor._blocksToProsemirrorNode(BLOCKNOTE_DEFAULT_BLOCKS as never).toJSON();
@@ -56,5 +71,27 @@ describe('BlockNote 0.57.0 golden conversions', () => {
     const doc = new Y.Doc();
     editor.blocksToYXmlFragment(BLOCKNOTE_DEFAULT_BLOCKS as never, doc.getXmlFragment(FRAGMENT));
     expect(readBlocks(doc)).toEqual(BLOCKNOTE_DEFAULT_BLOCKS);
+  });
+
+  it('writeBlocks builds the same Yjs tree as BlockNote\'s blocksToYXmlFragment', () => {
+    const ours = new Y.Doc();
+    writeBlocks(ours, BLOCKNOTE_DEFAULT_BLOCKS, 'replace');
+    const theirs = new Y.Doc();
+    editor.blocksToYXmlFragment(BLOCKNOTE_DEFAULT_BLOCKS as never, theirs.getXmlFragment(FRAGMENT));
+    expect(ours.getXmlFragment(FRAGMENT).toArray().map(yTree)).toEqual(theirs.getXmlFragment(FRAGMENT).toArray().map(yTree));
+  });
+
+  it('every block structure parsed from hostile markdown is a valid BlockNote document', () => {
+    for (const md of HOSTILE_MARKDOWN) {
+      const blocks = markdownToBlocks(md, newId);
+      const label = md.slice(0, 60);
+      if (blocks.length > 0) expect(() => pmSchema.nodeFromJSON(projectPm(blocksToPmDoc(blocks))).check(), label).not.toThrow();
+      const doc = new Y.Doc();
+      writeBlocks(doc, blocks, 'replace');
+      const frag = doc.getXmlFragment(FRAGMENT);
+      const read = editor.yXmlFragmentToBlocks(frag);
+      expect(frag.length, label).toBe(1);
+      expect(read.length, label).toBe(Math.max(1, blocks.length));
+    }
   });
 });

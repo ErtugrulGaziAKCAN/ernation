@@ -1,0 +1,27 @@
+// Malformed or hostile markdown an AI or an import could send. Only BlockNote default and column
+// blocks come out of these, so web/test/blocks-golden.test.ts can check them against BlockNote's schema.
+export const HOSTILE_MARKDOWN: string[] = [
+  '<column width="1">\n\tYalnız sütun\n</column>',
+  '<columns>\n\t<column>\n\t\t<columns>\n\t\t\t<column>\n\t\t\t\ta\n\t\t\t</column>\n\t\t\t<column>\n\t\t\t\tb\n\t\t\t</column>\n\t\t</columns>\n\t</column>\n\t<column>\n\t\tc\n\t</column>\n</columns>',
+  '<columns>\n\t<column>\n\t\tTek\n\t</column>\n</columns>',
+  '<columns>\n</columns>\nSon',
+  '<columns>\n\t<column>\n\t</column>\n\t<column>\n\t</column>\n</columns>',
+  '<columns>\n\tdüz metin\n\t<column>\n\t\ta\n\t</column>\n\t<column>\n\t\tb\n\t</column>\n</columns>',
+  '- Madde\n\t<columns>\n\t\t<column>\n\t\t\ta\n\t\t</column>\n\t\t<column>\n\t\t\tb\n\t\t</column>\n\t</columns>',
+  '- Madde\n\t<column>\n\t\tiç\n\t</column>',
+  '<table header-rows="1" header-cols="0">\n</table>',
+  '<table>\n\t<tr></tr>\n</table>\nSon',
+  '<table>\n\t<tr></tr>\n\t<tr><td>a</td><td colspan="0.5" rowspan="1e9">b</td></tr>\n</table>',
+  '<table header-rows="9" header-cols="9" widths="x,,-1">\n\t<tr><td colspan="99">a</td></tr>\n\t<tr><td>b</td><td>c</td><td>d</td></tr>\n</table>',
+  '| a | b |\n|---|---|\n| 1 |\n| 1 | 2 | 3 |',
+  '<details><summary>açık kaldı</summary>\n\tiç',
+  '<columns>\n\t<column>\n\t\ta',
+  '</column>\n</columns>\n</details>\n</table>\nMetin',
+  '<details level="9"><summary>x</summary>\n</details>',
+  '<details>\n<summary>AI biçimi</summary>\niç satır\n</details>',
+  '```js\nkapanmayan kod',
+  Array.from({ length: 200 }, (_, i) => '\t'.repeat(i) + `- ${i}`).join('\n'),
+  '<details><summary>x</summary>\n'.repeat(200) + '</details>\n'.repeat(200),
+  '<columns>\n\t<column>\n'.repeat(100) + '\t</column>\n</columns>\n'.repeat(100),
+  '[[[[a](b)](c)](d)] ![x](y) ![](<z w>) [a](b "t") <u>alt **ç** ~~ü~~</u> <span color="red">r',
+];
