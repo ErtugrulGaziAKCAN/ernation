@@ -1,0 +1,43 @@
+import type { RoomTiming } from './timing';
+
+/**
+ * What a page room remembers between wakes (DO SQLite table `clock`):
+ * - `lastEditAt` / `lastEditBy`: the newest edit, copied to D1 as `edited_at` / `edited_by`;
+ * - `flushedAt` / `d1Dirty`: the last D1 copy and whether the document changed since;
+ * - `snapFirstAt` / `snapActors`: the first edit not in a version snapshot yet, and who edited since the last one;
+ * - `oversize`: the last D1 copy was skipped (too large or unreadable); the editor shows the "too large" banner.
+ */
+export type RoomClock = {
+  lastEditAt: number;
+  lastEditBy: string | null;
+  flushedAt: number;
+  d1Dirty: boolean;
+  snapFirstAt: number | null;
+  snapActors: string[];
+  oversize: boolean;
+};
+
+export function newClock(): RoomClock {
+  return { lastEditAt: 0, lastEditBy: null, flushedAt: 0, d1Dirty: false, snapFirstAt: null, snapActors: [], oversize: false };
+}
+
+function flushAt(c: RoomClock, t: RoomTiming): number | null {
+  return c.d1Dirty ? c.flushedAt + t.flushMs : null;
+}
+
+/** 2 min after the last edit, at the latest 10 min after the first edit not in a snapshot. */
+function snapshotAt(c: RoomClock, t: RoomTiming): number | null {
+  return c.snapFirstAt === null ? null : Math.min(c.snapFirstAt + t.snapshotMaxMs, c.lastEditAt + t.snapshotIdleMs);
+}
+
+export function dueWork(clock: RoomClock, now: number, t: RoomTiming): { flush: boolean; snapshot: boolean } {
+  const f = flushAt(clock, t);
+  const s = snapshotAt(clock, t);
+  return { flush: f !== null && now >= f, snapshot: s !== null && now >= s };
+}
+
+/** When the room's alarm should next fire: the earliest pending due time, never in the past; null when nothing is pending. */
+export function nextAlarm(clock: RoomClock, now: number, t: RoomTiming): number | null {
+  const times = [flushAt(clock, t), snapshotAt(clock, t)].filter((x): x is number => x !== null);
+  return times.length === 0 ? null : Math.max(now, Math.min(...times));
+}

@@ -14,6 +14,9 @@
     "@modelcontextprotocol/server": "2.4.0",
     "agents": "0.33.0",
     "hono": "4.13.18",
+    "partyserver": "0.5.10",
+    "y-partyserver": "2.2.0",
+    "yjs": "13.6.33",
     "zod": "4.6.7"
   },
   "devDependencies": {

@@ -1,4 +1,6 @@
 import type { D1Migration } from '@cloudflare/vitest-pool-workers';
+import type { Files } from '../src/files/files-do';
+import type { PageRoom } from '../src/rooms/page-room';
 
 declare global {
   namespace Cloudflare {
@@ -6,6 +8,12 @@ declare global {
       DB: D1Database;
       OAUTH_KV: KVNamespace;
       TEST_MIGRATIONS: D1Migration[];
+      PAGE_ROOM: DurableObjectNamespace<PageRoom>;
+      FILES: DurableObjectNamespace<Files>;
+      ROOM_FLUSH_MS?: string;
+      ROOM_SNAPSHOT_IDLE_MS?: string;
+      ROOM_SNAPSHOT_MAX_MS?: string;
+      ROOM_RECHECK_MS?: string;
     }
   }
 }

@@ -10,8 +10,11 @@ Conversation with the owner is in Turkish; code, comments, commit messages and t
 |---|---|
 | `shared/src` | Code both sides use: error table (`errors.ts`), permission levels, position keys, Turkish search folding, KDF |
 | `worker/src` | The Worker: `auth/` (sessions, Google, passwords, invites, `ern_` access tokens), `acl/` (permission engine, teamspaces, sharing), `pages/` (tree reads, writes), `users/`, `changes.ts` (ordered change log), `mcp/` (MCP connector tools and its guide `instructions.md`), `oauth/` (OAuth provider, consent page, connected apps) |
+| `worker/src/rooms` | `PageRoom` Durable Object, one per page (`page-room.ts`: live Yjs room on y-partyserver, state in DO SQLite chunks, D1 copy and version snapshots), `schedule.ts` (when the D1 copy and the snapshot are due), `flush.ts` (the D1 copy statement), `timing.ts` (production timing; e2e overrides via `.dev.vars`), `purge.ts` (cron: empty the rooms of purged pages) |
+| `worker/src/files` | `Files` Durable Object (a stub until Plan 3 Task 8) |
 | `worker/migrations` | D1 migrations, numbered; never edit an applied one, add a new file |
-| `worker/test` | Worker tests (vitest + `@cloudflare/vitest-pool-workers`, real D1/KV in workerd) |
+| `worker/wrangler.jsonc` › `migrations` | Durable Object migrations: tag `v1` creates `PageRoom` and `Files` (SQLite-backed, `new_sqlite_classes`; the free plan has no other kind). A new class needs a new tag (`v2`, …); never edit or reorder `v1`. `wrangler deploy` applies them |
+| `worker/test` | Worker tests (vitest + `@cloudflare/vitest-pool-workers`, real D1/KV and Durable Objects in workerd; `runInDurableObject` reaches a room's instance) |
 | `web/src` | React app; `i18n/tr.ts` + `i18n/en.ts`, `theme.css` (design tokens) |
 | `web/test` | Web unit tests (i18n shape, contrast, models) |
 | `e2e/` | Playwright against `wrangler dev` with a fresh local D1 |
@@ -28,6 +31,7 @@ Conversation with the owner is in Turkish; code, comments, commit messages and t
 npm ci                      # Node 22 (.nvmrc)
 npm test                    # every workspace's unit tests (shared, worker, web)
 npm run typecheck           # tsc for worker and web
+npm test -w worker -- room  # one worker suite by file name (here the page room: room.test.ts, room-schedule.test.ts)
 npm run build -w web        # the web bundle (wrangler also runs it before dev/deploy)
 npm run e2e                 # Playwright: builds web, starts wrangler dev on a fresh local D1, runs e2e/*.spec.ts
 npm run sweep               # the app-wide UI sweep: every screen × light/dark × tr/en × 3 sizes → e2e/.sweep/index.html

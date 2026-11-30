@@ -10,6 +10,7 @@ import { tokens } from './auth/tokens';
 import type { AppEnv, Env } from './env';
 import { pages, tree } from './pages/routes';
 import { purgeTrash } from './pages/write';
+import { drainRoomPurges } from './rooms/purge';
 import { invites } from './users/invites';
 import { users } from './users/routes';
 import { purgePendingSignups, signups } from './users/signups';
@@ -18,6 +19,9 @@ import { authorize, unexpectedPage } from './oauth/authorize';
 import { connections, purgeOldGrants } from './oauth/connections';
 import { providerFor } from './oauth/provider';
 import { purgeRegisterQuota, registerAllowed, registerRefused } from './oauth/register-cap';
+
+export { PageRoom } from './rooms/page-room';
+export { Files } from './files/files-do';
 
 const app = new Hono<AppEnv>();
 
@@ -101,9 +105,10 @@ export default {
   /**
    * Daily cron (wrangler.jsonc triggers): empties trash older than 30 days, drops expired sessions,
    * stale login backoff rows, past days' registration counters (register_quota), OAuth
-   * connection rows revoked or expired long ago, old pending sign-ups and expired desktop
-   * handoff codes. Each purge runs on its own: one failing is logged and the others still
-   * run; the run then fails so the dashboard shows it.
+   * connection rows revoked or expired long ago, old pending sign-ups, expired desktop
+   * handoff codes, and empties the rooms of pages the trash purge deleted (queued, up to 40
+   * rooms a run, so by the next run at the latest). Each purge runs on its own: one failing
+   * is logged and the others still run; the run then fails so the dashboard shows it.
    */
   async scheduled(controller, env) {
     const now = controller.scheduledTime;
@@ -114,6 +119,7 @@ export default {
       ['oauth grants', () => purgeOldGrants(env.DB, now)],
       ['pending sign-ups', () => purgePendingSignups(env.DB, now)],
       ['desktop handoffs', () => purgeDesktopHandoffs(env.DB, now)],
+      ['room storage', () => drainRoomPurges(env, now)],
     ] as const;
     const results = await Promise.allSettled(purges.map(([, run]) => run()));
     const failed = results.flatMap((r, i) => (r.status === 'rejected' ? [[purges[i]![0], r.reason] as const] : []));

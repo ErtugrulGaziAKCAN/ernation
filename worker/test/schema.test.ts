@@ -5,7 +5,7 @@ import { describe, expect, it } from 'vitest';
 const TABLES = [
   'users', 'invites', 'sessions', 'api_tokens', 'teamspaces', 'teamspace_members', 'pages',
   'acl_grants', 'favorites', 'databases', 'comments', 'notifications', 'changes', 'history',
-  'files', 'pages_fts', 'meta', 'oauth_grants', 'register_quota',
+  'files', 'pages_fts', 'meta', 'oauth_grants', 'register_quota', 'room_purge_queue',
 ];
 const U = '00000000-0000-4000-8000-000000000001';
 
@@ -35,10 +35,20 @@ describe('schema', () => {
     for (const i of [
       'idx_pages_parent', 'idx_pages_acl', 'idx_pages_trashed', 'idx_changes_acl_seq',
       'idx_acl_grants_principal', 'idx_teamspace_members_user', 'idx_sessions_user', 'idx_notifications_user_read',
-      'idx_pages_private_custom', 'idx_pages_tree', 'idx_oauth_grants_user',
+      'idx_pages_private_custom', 'idx_pages_tree', 'idx_oauth_grants_user', 'history_page_at',
     ]) expect(have, i).toContain(i);
     // changes.seq is the primary key; a second index on it only costs writes (0006).
     expect(have).not.toContain('idx_changes_seq');
+  });
+
+  it('keeps version snapshots as gzip Yjs blobs with their editors (0011)', async () => {
+    const cols = (await env.DB.prepare('SELECT name, type, "notnull" AS nn FROM pragma_table_info(?)').bind('history').all<{ name: string; type: string; nn: number }>()).results;
+    expect(cols.map((c) => [c.name, c.type, c.nn])).toEqual([
+      ['id', 'TEXT', 0], ['page_id', 'TEXT', 1], ['at', 'INTEGER', 1], ['actors', 'TEXT', 1], ['kind', 'TEXT', 1],
+      ['restored_from', 'TEXT', 0], ['snapshot', 'BLOB', 1], ['bytes', 'INTEGER', 1],
+    ]);
+    const bad = env.DB.prepare(`INSERT INTO history (id, page_id, at, actors, kind, snapshot, bytes) VALUES ('h1', 'p', 1, '[]', 'manual', x'00', 1)`);
+    await expect(bad.run()).rejects.toThrow(/CHECK/);
   });
 
   it('seeds meta epoch and seq', async () => {

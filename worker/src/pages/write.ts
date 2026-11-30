@@ -533,12 +533,14 @@ export const TRASH_DAYS = 30;
 /**
  * The daily cron: pages trashed more than 30 days ago are deleted for good,
  * with their own ACLs (c:<id>), favorites, database schemas, comments,
- * notifications and history; the FTS rows go with them (trigger). One D1 call.
+ * notifications and history; the FTS rows go with them (trigger). Their room
+ * storage is queued for `drainRoomPurges` (rooms/purge.ts). One D1 call.
  */
 export async function purgeTrash(db: D1Database, now: number) {
   const old = `SELECT id FROM pages WHERE trashed_at IS NOT NULL AND trashed_at < ?1`;
   const cutoff = now - TRASH_DAYS * 86_400_000;
   const results = await db.batch([
+    db.prepare(`INSERT OR IGNORE INTO room_purge_queue (page_id, queued_at) SELECT id, ?2 FROM (${old})`).bind(cutoff, now),
     db.prepare(`DELETE FROM acl_grants WHERE acl_id IN (SELECT 'c:' || id FROM (${old}))`).bind(cutoff),
     db.prepare(`DELETE FROM favorites WHERE page_id IN (${old})`).bind(cutoff),
     db.prepare(`DELETE FROM databases WHERE page_id IN (${old})`).bind(cutoff),

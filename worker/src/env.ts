@@ -1,5 +1,7 @@
 import type { OAuthHelpers } from '@cloudflare/workers-oauth-provider';
 import type { AuthUser } from './auth/session';
+import type { Files } from './files/files-do';
+import type { PageRoom } from './rooms/page-room';
 
 export interface Env {
   DB: D1Database;
@@ -12,6 +14,15 @@ export interface Env {
   OAUTH_KV: KVNamespace;
   /** Set by the OAuth provider on requests it hands to the app (the consent page, connection revoke). */
   OAUTH_PROVIDER?: OAuthHelpers;
+  /** One live Yjs room per page (rooms/page-room.ts), addressed by page id. */
+  PAGE_ROOM: DurableObjectNamespace<PageRoom>;
+  /** Images and attachments (files/files-do.ts; a stub until Plan 3 Task 8). */
+  FILES: DurableObjectNamespace<Files>;
+  /** Room timing overrides in ms (rooms/timing.ts). Production sets none; only e2e shortens them via `.dev.vars`. */
+  ROOM_FLUSH_MS?: string;
+  ROOM_SNAPSHOT_IDLE_MS?: string;
+  ROOM_SNAPSHOT_MAX_MS?: string;
+  ROOM_RECHECK_MS?: string;
 }
 
 export type AppEnv = { Bindings: Env; Variables: { user?: AuthUser } };

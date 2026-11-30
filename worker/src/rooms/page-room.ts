@@ -1,0 +1,313 @@
+import { readBlocks, writeBlocks, MAX_CONTENT_JSON_BYTES, type Block } from '@ernation/shared';
+import { getServerByName, type Connection, type WSMessage } from 'partyserver';
+import { YServer } from 'y-partyserver';
+import * as Y from 'yjs';
+import type { Env } from '../env';
+import { flushStatements } from './flush';
+import { dueWork, newClock, nextAlarm, type RoomClock } from './schedule';
+import { roomTiming, type RoomTiming } from './timing';
+
+/** DO SQLite keeps a value up to 2 MB; the Yjs state is stored in 1 MiB chunks. */
+const CHUNK = 1_048_576;
+/** Transaction origin of the D1 seed: not an edit (nothing to copy back, no snapshot). */
+const SEED = 'seed';
+/** Transaction origin of loading the stored state on a wake. */
+const LOAD = Symbol('load');
+
+type Due = { flushed: boolean; snapshot: boolean };
+
+/** The user id in a transaction origin (`{ uid }`, used by server-side writes from Task 4 on). */
+function originUid(origin: unknown): string | null {
+  if (origin && typeof origin === 'object' && 'uid' in origin && typeof origin.uid === 'string') return origin.uid;
+  return null;
+}
+
+function connectionUid(connection: Connection): string | null {
+  const state = connection.state as { uid?: unknown } | null;
+  return typeof state?.uid === 'string' ? state.uid : null;
+}
+
+/** Only the kind of a failure is logged, never its message (a parse error can quote page content). */
+const errorKind = (e: unknown) => (e instanceof Error ? e.name : typeof e);
+
+async function gzip(data: Uint8Array): Promise<ArrayBuffer> {
+  const stream = new Response(data).body!.pipeThrough(new CompressionStream('gzip'));
+  return new Response(stream).arrayBuffer();
+}
+
+/**
+ * The live document of one page (spec §9, spike `spikes/yjs-room`): a hibernating y-partyserver
+ * room whose Yjs state lives in this Durable Object's SQLite. It copies the content to D1
+ * (`flushStatements`) at most every 30 s while it changes and when the last client leaves,
+ * and writes gzip Yjs version snapshots to D1 `history` 2 min after the last edit, at the
+ * latest 10 min after the first one (`schedule.ts`). Its name is the page id.
+ */
+export class PageRoom extends YServer {
+  static options = { hibernate: true };
+  static callbackOptions = { debounceWait: 2000, debounceMaxWait: 30000 };
+
+  clock: RoomClock = newClock();
+  timing: RoomTiming = roomTiming(this.roomEnv);
+  /** The user whose socket message is being applied (set around `handleMessage`). */
+  editor: string | null = null;
+
+  /** The in-memory document changed since the last save to DO storage. */
+  private localDirty = false;
+  private listening = false;
+  private purged = false;
+  /** Warnings already logged by this instance: once per room wake. */
+  private warned = new Set<string>();
+  /** runDue calls run one after another (an alarm can arrive while a close flush awaits D1). */
+  private running: Promise<unknown> = Promise.resolve();
+
+  private get roomEnv(): Env {
+    return this.env as unknown as Env;
+  }
+
+  /** Runs on every wake and redeploy, so it must be idempotent. */
+  async onLoad(): Promise<void> {
+    const sql = this.ctx.storage.sql;
+    sql.exec('CREATE TABLE IF NOT EXISTS ydoc (i INTEGER PRIMARY KEY, data BLOB NOT NULL)');
+    sql.exec('CREATE TABLE IF NOT EXISTS clock (id INTEGER PRIMARY KEY CHECK (id = 1), json TEXT NOT NULL)');
+    const saved = sql.exec<{ json: string }>('SELECT json FROM clock WHERE id = 1').toArray()[0];
+    if (saved) this.clock = { ...newClock(), ...(JSON.parse(saved.json) as Partial<RoomClock>) };
+    this.listen();
+    const chunks = sql.exec<{ data: ArrayBuffer }>('SELECT data FROM ydoc ORDER BY i').toArray();
+    if (chunks.length > 0) {
+      const state = new Uint8Array(chunks.reduce((n, c) => n + c.data.byteLength, 0));
+      let at = 0;
+      for (const c of chunks) {
+        state.set(new Uint8Array(c.data), at);
+        at += c.data.byteLength;
+      }
+      Y.applyUpdate(this.document, state, LOAD);
+      return;
+    }
+    await this.seed();
+  }
+
+  /**
+   * A room without stored state starts from the page's D1 copy (an empty page gets one empty
+   * paragraph, so clients never create competing first blocks). The seed is stored at once:
+   * a later wake must load these Yjs items, not seed new ones that a connected client would
+   * merge in a second time. A page that does not exist stores nothing.
+   */
+  private async seed(): Promise<void> {
+    const row = await this.roomEnv.DB.prepare('SELECT content_json FROM pages WHERE id = ?')
+      .bind(this.name).first<{ content_json: string | null }>();
+    if (!row) return;
+    try {
+      const blocks = row.content_json ? (JSON.parse(row.content_json) as Block[]) : [];
+      writeBlocks(this.document, blocks, 'replace', SEED);
+    } catch (e) {
+      console.error('ROOM_SEED_FAILED', this.name, errorKind(e));
+      throw e;
+    }
+    this.saveLocal();
+  }
+
+  /** Edit attribution and the schedule's clock; the seed and the stored state are not edits. */
+  private listen(): void {
+    if (this.listening) return;
+    this.listening = true;
+    this.document.on('update', (_update: Uint8Array, origin: unknown) => {
+      if (origin === SEED || origin === LOAD) return;
+      this.localDirty = true;
+      const uid = this.editor ?? originUid(origin);
+      const now = Date.now();
+      const c = this.clock;
+      c.d1Dirty = true;
+      c.lastEditAt = now;
+      if (uid !== null) {
+        c.lastEditBy = uid;
+        if (!c.snapActors.includes(uid)) c.snapActors.push(uid);
+      }
+      c.snapFirstAt ??= now;
+    });
+  }
+
+  handleMessage(connection: Connection, message: WSMessage): void {
+    this.editor = connectionUid(connection);
+    try {
+      super.handleMessage(connection, message);
+    } finally {
+      this.editor = null;
+    }
+  }
+
+  /** The library's debounced save (2 s, at most 30 s): Yjs state and clock to DO storage, then the alarm. */
+  async onSave(): Promise<void> {
+    if (this.purged || !this.localDirty) return;
+    this.saveLocal();
+    await this.schedule();
+  }
+
+  private saveLocal(): void {
+    const state = Y.encodeStateAsUpdate(this.document);
+    const n = Math.max(1, Math.ceil(state.byteLength / CHUNK));
+    const sql = this.ctx.storage.sql;
+    this.ctx.storage.transactionSync(() => {
+      for (let i = 0; i < n; i++) {
+        sql.exec('INSERT INTO ydoc (i, data) VALUES (?, ?) ON CONFLICT(i) DO UPDATE SET data = excluded.data',
+          i, state.slice(i * CHUNK, (i + 1) * CHUNK).buffer);
+      }
+      sql.exec('DELETE FROM ydoc WHERE i >= ?', n);
+      this.saveClock();
+    });
+    this.localDirty = false;
+  }
+
+  private saveClock(): void {
+    this.ctx.storage.sql.exec('INSERT INTO clock (id, json) VALUES (1, ?) ON CONFLICT(id) DO UPDATE SET json = excluded.json',
+      JSON.stringify(this.clock));
+  }
+
+  private async schedule(): Promise<void> {
+    const at = nextAlarm(this.clock, Date.now(), this.timing);
+    if (at === null) await this.ctx.storage.deleteAlarm();
+    else await this.ctx.storage.setAlarm(at);
+  }
+
+  /**
+   * The spike's close save: in hibernate mode `getConnections()` can still list the closing
+   * socket, so it is excluded by id. When nobody is left, a dirty room saves its state and
+   * copies to D1 at once.
+   */
+  async onClose(connection: Connection, code: number, reason: string, wasClean: boolean): Promise<void> {
+    super.onClose(connection, code, reason, wasClean);
+    let others = 0;
+    for (const c of this.getConnections()) if (c.id !== connection.id) others++;
+    if (others > 0 || this.purged) return;
+    try {
+      if (this.localDirty) await this.onSave();
+      if (this.clock.d1Dirty) await this.runDue(Date.now(), { force: true });
+    } catch (e) {
+      console.error('ROOM_CLOSE_SAVE_FAILED', this.name, errorKind(e));
+    }
+  }
+
+  async onAlarm(): Promise<void> {
+    if (this.purged) return;
+    try {
+      if (this.localDirty) this.saveLocal();
+      await this.runDue(Date.now());
+    } catch (e) {
+      // D1 unavailable: the state is restored by runDue; try again in one flush interval.
+      console.error('ROOM_ALARM_FAILED', this.name, errorKind(e));
+      await this.ctx.storage.setAlarm(Date.now() + this.timing.flushMs);
+    }
+  }
+
+  /**
+   * Does what is due: the D1 copy (`force`: whenever the content changed) and the version
+   * snapshot, in one D1 batch. Public for tests and for the content writes of later tasks.
+   */
+  runDue(now: number, opts: { force?: boolean } = {}): Promise<Due> {
+    const run = this.running.then(() => this.runDueNow(now, opts.force === true));
+    this.running = run.catch(() => {});
+    return run;
+  }
+
+  private async runDueNow(now: number, force: boolean): Promise<Due> {
+    if (this.purged) return { flushed: false, snapshot: false };
+    const c = this.clock;
+    const due = dueWork(c, now, this.timing);
+    const flush = c.d1Dirty && (force || due.flush);
+    if (!flush && !due.snapshot) {
+      await this.schedule();
+      return { flushed: false, snapshot: false };
+    }
+    const db = this.roomEnv.DB;
+    const statements: D1PreparedStatement[] = [];
+    // The edit state this run covers moves out of the clock before any await: edits that
+    // arrive meanwhile start the next interval and are not lost by the reset below.
+    const taken = { d1Dirty: c.d1Dirty, snapFirstAt: c.snapFirstAt, snapActors: c.snapActors, flushedAt: c.flushedAt };
+    let skipped = false;
+    if (flush) {
+      const copy = this.d1Copy(db);
+      if (copy === null) skipped = true;
+      else statements.push(...copy);
+      c.d1Dirty = false;
+      c.flushedAt = now;
+    }
+    let snapshot = false;
+    if (due.snapshot) {
+      const actors = c.snapActors;
+      c.snapFirstAt = null;
+      c.snapActors = [];
+      const gz = await gzip(Y.encodeStateAsUpdate(this.document));
+      if (gz.byteLength <= MAX_CONTENT_JSON_BYTES) {
+        // A page purged meanwhile gets no orphan history row.
+        statements.push(db.prepare(
+          `INSERT INTO history (id, page_id, at, actors, kind, restored_from, snapshot, bytes)
+           SELECT ?1, ?2, ?3, ?4, 'auto', NULL, ?5, ?6 WHERE EXISTS (SELECT 1 FROM pages WHERE id = ?2)`,
+        ).bind(crypto.randomUUID(), this.name, now, JSON.stringify(actors), gz, gz.byteLength));
+        snapshot = true;
+      } else this.warnOnce('ROOM_SNAPSHOT_TOO_LARGE');
+    }
+    try {
+      if (statements.length > 0) await db.batch(statements);
+    } catch (e) {
+      // Put the covered edits back so the next run retries them.
+      c.d1Dirty ||= taken.d1Dirty && flush;
+      if (flush) c.flushedAt = taken.flushedAt;
+      if (due.snapshot) {
+        c.snapFirstAt = Math.min(taken.snapFirstAt ?? now, c.snapFirstAt ?? now);
+        c.snapActors = [...new Set([...taken.snapActors, ...c.snapActors])];
+      }
+      this.saveClock();
+      throw e;
+    }
+    if (flush) c.oversize = skipped;
+    this.saveClock();
+    await this.schedule();
+    if (skipped) this.broadcastCustomMessage(JSON.stringify({ type: 'too_large' }));
+    return { flushed: flush && !skipped, snapshot };
+  }
+
+  /**
+   * The D1 copy's statements, or null when the page cannot be copied: too large for D1, or
+   * not readable as blocks (a hostile client can nest a fragment deep enough to overflow
+   * the reader). D1 then keeps the last good copy and the editor shows the "too large" banner.
+   */
+  private d1Copy(db: D1Database): D1PreparedStatement[] | null {
+    let statements: D1PreparedStatement[];
+    try {
+      statements = flushStatements(db, this.name, readBlocks(this.document), this.clock);
+    } catch (e) {
+      this.warnOnce('ROOM_INVALID', errorKind(e));
+      return null;
+    }
+    if (statements.length === 0) {
+      this.warnOnce('ROOM_OVERSIZE');
+      return null;
+    }
+    return statements;
+  }
+
+  private warnOnce(code: string, detail?: string): void {
+    if (this.warned.has(code)) return;
+    this.warned.add(code);
+    if (detail === undefined) console.warn(code, this.name);
+    else console.warn(code, this.name, detail);
+  }
+
+  /** The page was deleted for good: empty the room's storage and stop writing it. */
+  async purge(): Promise<void> {
+    this.purged = true;
+    for (const c of this.getConnections()) {
+      try {
+        c.close(4404, 'page_deleted');
+      } catch {
+        // already closing
+      }
+    }
+    await this.ctx.storage.deleteAlarm();
+    await this.ctx.storage.deleteAll();
+  }
+}
+
+/** The page's room, started (`onLoad` done) before RPC methods are called on it. */
+export function room(env: Env, pageId: string): Promise<DurableObjectStub<PageRoom>> {
+  return getServerByName(env.PAGE_ROOM, pageId);
+}

@@ -1,6 +1,9 @@
-import { createScheduledController, env } from 'cloudflare:test';
+import { createScheduledController, env, runInDurableObject } from 'cloudflare:test';
+import { writeBlocks } from '@ernation/shared';
 import { beforeAll, expect, it } from 'vitest';
 import worker from '../src/index';
+import { purgeTrash } from '../src/pages/write';
+import { room, type PageRoom } from '../src/rooms/page-room';
 import { bootstrapOwner, type Who } from './helpers';
 
 // The daily cron also drops auth leftovers: expired sessions and login backoff
@@ -108,4 +111,34 @@ it('purges pending sign-up requests older than 30 days; keeps younger ones and a
   const ids = (await env.DB.prepare(`SELECT id FROM users WHERE id IN ('p-old', 'p-new', 'a-old') ORDER BY id`).all<{ id: string }>()).results.map((r) => r.id);
   expect(ids).toEqual(['a-old', 'p-new']);
   expect(await env.DB.prepare(`SELECT 1 FROM sessions WHERE token_hash = 'p-old-s'`).first()).toBeNull();
+});
+
+it('a page purged from the trash is queued and its room emptied by the next cron run', async () => {
+  const now = Date.now();
+  const id = crypto.randomUUID();
+  await env.DB.prepare(
+    `INSERT INTO pages (id, parent_kind, kind, space_kind, space_id, acl_id, title, content_json, created_by, created_at, edited_by, edited_at, trashed_at)
+     VALUES (?1, 'private', 'page', 'private', ?2, ?3, 'Eski', NULL, ?2, ?4, ?2, ?4, ?4)`,
+  ).bind(id, owner.id, `p:${owner.id}`, now - 40 * DAY).run();
+  // The room has stored state (a seed and a pending alarm), as an opened page's room does.
+  const stub = await room(env as never, id);
+  await runInDurableObject(stub, async (inst: PageRoom, state) => {
+    writeBlocks(inst.document, [], 'replace', { uid: owner.id });
+    await inst.onSave();
+    expect(state.storage.sql.exec('SELECT COUNT(*) AS n FROM ydoc').one().n).toBe(1);
+  });
+
+  // The trash purge deletes the page and queues its room in the same batch.
+  await purgeTrash(env.DB, now);
+  expect(await env.DB.prepare('SELECT 1 FROM pages WHERE id = ?').bind(id).first()).toBeNull();
+  expect(await env.DB.prepare('SELECT page_id FROM room_purge_queue WHERE page_id = ?').bind(id).first('page_id')).toBe(id);
+
+  await worker.scheduled(createScheduledController({ scheduledTime: now, cron: '17 3 * * *' }), env as never);
+
+  expect(await env.DB.prepare('SELECT COUNT(*) AS n FROM room_purge_queue').first('n')).toBe(0);
+  await runInDurableObject(stub, async (_inst, state) => {
+    expect(await state.storage.getAlarm()).toBeNull();
+    const t = state.storage.sql.exec(`SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('ydoc', 'clock')`).toArray();
+    expect(t).toEqual([]);
+  });
 });

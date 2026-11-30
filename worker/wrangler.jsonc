@@ -3,8 +3,8 @@
   "main": "src/index.ts",
   "compatibility_date": "2026-08-22",
   "compatibility_flags": ["nodejs_compat"],
-  // Daily at 03:17 UTC: pages in the trash for over 30 days are deleted for good;
-  // expired sessions and day-old login backoff rows are dropped.
+  // Daily at 03:17 UTC: pages in the trash for over 30 days are deleted for good (their
+  // rooms are emptied a run later at the latest); expired sessions and day-old login backoff rows are dropped.
   "triggers": { "crons": ["17 3 * * *"] },
   "build": {
     "command": "cd \"$(git rev-parse --show-toplevel)\" && npm run build -w web"
@@ -31,5 +31,15 @@
   // OAuth grants, tokens and registered clients of the MCP connector
   // (@cloudflare/workers-oauth-provider). Free plan: 1,000 writes a day; usage in spec §12.
   // Create it once with `npx wrangler kv namespace create OAUTH_KV` and put its id here (docs/KURULUM.md).
-  "kv_namespaces": [{ "binding": "OAUTH_KV", "id": "7faed6d8061c4806948c0b780ab6629d" }]
+  "kv_namespaces": [{ "binding": "OAUTH_KV", "id": "7faed6d8061c4806948c0b780ab6629d" }],
+  // SQLite-backed Durable Objects (the free plan has no other kind): one live Yjs room per page
+  // (src/rooms/page-room.ts) and the file store (src/files/files-do.ts). `wrangler deploy` applies
+  // the migration itself. A new class needs a new tag (v2, ...); never edit an applied tag.
+  "durable_objects": {
+    "bindings": [
+      { "name": "PAGE_ROOM", "class_name": "PageRoom" },
+      { "name": "FILES", "class_name": "Files" }
+    ]
+  },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["PageRoom", "Files"] }]
 }
