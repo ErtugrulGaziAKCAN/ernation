@@ -717,3 +717,49 @@ describe('page options (Plan 3 Task 5)', () => {
     }
   });
 });
+
+describe('page icons and covers (Plan 3 Task 9)', () => {
+  const P = '0b6f1c84-7d3a-4c1e-9a52-3f8e2d1b6c70';
+  const F = '9e2d4a17-5b6c-4f80-8d13-7a0c2e9f4b61';
+  const INVALID_ICON = { error: 'Geçersiz simge.', code: 'invalid_icon' };
+  const INVALID_COVER = { error: 'Geçersiz kapak.', code: 'invalid_cover' };
+
+  it('icon url: over 100 chars accepted, http: refused', async () => {
+    const page = await create(alice, inTs(), { title: 'Simgeli' });
+    const long = `url:https://cdn.example.test/${'a'.repeat(200)}.png`;
+    expect((await patch(alice, page.id, { icon: long })).body.page.icon).toBe(long);
+    const file = `file:${P}/${F}`;
+    expect((await patch(alice, page.id, { icon: file })).body.page.icon).toBe(file);
+    expect((await patch(alice, page.id, { icon: 'icon:rocket:blue' })).body.page.icon).toBe('icon:rocket:blue');
+    expect((await patch(alice, page.id, { icon: '🌳' })).body.page.icon).toBe('🌳');
+    for (const icon of [
+      'url:http://cdn.example.test/a.png',
+      'url:javascript:alert(1)',
+      'url:https://',
+      `url:https://cdn.example.test/${'a'.repeat(2048)}.png`,
+      'file:x/y',
+      `file:${P}/../${F}`,
+      'icon:rocket:teal',
+      'icon:Rocket:blue',
+      'icon:rocket',
+      'x'.repeat(101),
+    ]) {
+      expect(await patch(alice, page.id, { icon }), icon.slice(0, 40)).toMatchObject({ status: 400, body: INVALID_ICON });
+    }
+    // A new page takes the same values.
+    expect((await create(alice, inTs(), { title: 'Bağlantı simgesi', icon: long })).icon).toBe(long);
+    expect((await api(alice, 'POST', '/api/pages', { parent: inTs(), title: 'x', icon: 'url:http://a.test/b.png' }))).toMatchObject({ status: 400, body: INVALID_ICON });
+    expect((await patch(alice, page.id, { icon: null })).body.page.icon).toBeNull();
+  });
+
+  it('cover file: accepted', async () => {
+    const page = await create(alice, inTs(), { title: 'Kapaklı' });
+    for (const cover of [`file:${P}/${F}`, 'url:https://images.example.test/kapak.jpg', 'color:teal', 'gradient:6']) {
+      expect((await patch(alice, page.id, { cover })).body.page.cover).toBe(cover);
+    }
+    for (const cover of ['url:http://images.example.test/kapak.jpg', 'https://images.example.test/kapak.jpg', 'file:x/y', 'color:nope', 'gradient:0', 'resim', `url:https://images.example.test/${'a'.repeat(2048)}`]) {
+      expect(await patch(alice, page.id, { cover }), cover.slice(0, 40)).toMatchObject({ status: 400, body: INVALID_COVER });
+    }
+    expect((await patch(alice, page.id, { cover: null })).body.page.cover).toBeNull();
+  });
+});

@@ -108,7 +108,7 @@ test('each custom block renders from seeded content', async () => {
   await expect(callout.getByRole('button', { name: 'Simgeyi değiştir' })).toHaveText('🧪');
   // The icon button opens the emoji picker; the pick is the callout's icon for everyone.
   await callout.getByRole('button', { name: 'Simgeyi değiştir' }).click();
-  await owner.getByRole('dialog', { name: 'Simge' }).getByRole('option', { name: '🚀' }).click();
+  await owner.getByRole('dialog', { name: 'Simge' }).getByRole('option', { name: '🚀', exact: true }).click();
   await expect(callout.getByRole('button', { name: 'Simgeyi değiştir' })).toHaveText('🚀');
   await expect(bodyOf(owner).getByTestId('equation').locator('.katex-display')).toBeVisible();
   await expect(bodyOf(owner).getByTestId('inline-equation').locator('.katex')).toBeVisible();

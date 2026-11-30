@@ -45,6 +45,8 @@ import {
 import { en } from '../i18n/en';
 import { tr, type Messages } from '../i18n/tr';
 import { COLORS, currentBlockId, deleteBlock, duplicateBlock, editorHost, insertChildPage, openSourceOf, setBlockColor, type AnyEditor, type Color } from './actions';
+import { focusBookmarkInput } from './blocks/bookmark';
+import { openFilePanel } from './blocks/media';
 
 // The slash menu's items (parity 2.8 "Slash menüsü"): Notion's groups in its order, the title
 // and one gray line in the interface language, aliases in both languages, and the five most
@@ -69,11 +71,8 @@ export type SlashGroup = { key: SlashGroupKey; title: string; items: SlashItem[]
 
 type ItemKey = keyof Messages['editor']['slash']['items'];
 
-/**
- * Media items whose blocks are ready. Task 9 registers the media specs (uploads, bookmark,
- * PDF) and adds their keys here; until then they are listed in the code and hidden.
- */
-export const READY_MEDIA = new Set<string>();
+/** Media items whose blocks are drawn (Task 9: uploads, bookmark, PDF); a media item not listed here stays hidden. */
+export const READY_MEDIA = new Set<string>(['image', 'video', 'audio', 'file', 'pdf', 'bookmark']);
 
 const today = () => {
   const d = new Date();
@@ -87,6 +86,8 @@ const openMenu = (editor: AnyEditor, trigger: string) =>
 type Def = { key: ItemKey; group: Exclude<SlashGroupKey, 'suggested' | 'colors'>; icon: LucideIcon; run: (editor: AnyEditor) => void };
 
 const block = (type: string, props: Record<string, unknown> = {}) => (editor: AnyEditor) => void insert(editor, { type, props });
+/** A media block, its file panel open (Yükle / Bağlantı), as BlockNote's own items do. */
+const media = (type: string) => (editor: AnyEditor) => openFilePanel(editor, insert(editor, { type }).id);
 
 const DEFS: Def[] = [
   { key: 'paragraph', group: 'basic', icon: Type, run: block('paragraph') },
@@ -131,12 +132,12 @@ const DEFS: Def[] = [
   { key: 'columns3', group: 'basic', icon: Columns3, run: (editor) => insertColumnList(editor as never, 3) },
   { key: 'columns4', group: 'basic', icon: Columns4, run: (editor) => insertColumnList(editor as never, 4) },
   { key: 'columns5', group: 'basic', icon: Columns4, run: (editor) => insertColumnList(editor as never, 5) },
-  { key: 'image', group: 'media', icon: Image, run: block('image') },
-  { key: 'video', group: 'media', icon: Film, run: block('video') },
-  { key: 'audio', group: 'media', icon: AudioLines, run: block('audio') },
-  { key: 'file', group: 'media', icon: File, run: block('file') },
-  { key: 'pdf', group: 'media', icon: FileType, run: block('pdf') },
-  { key: 'bookmark', group: 'media', icon: Bookmark, run: block('bookmark') },
+  { key: 'image', group: 'media', icon: Image, run: media('image') },
+  { key: 'video', group: 'media', icon: Film, run: media('video') },
+  { key: 'audio', group: 'media', icon: AudioLines, run: media('audio') },
+  { key: 'file', group: 'media', icon: File, run: media('file') },
+  { key: 'pdf', group: 'media', icon: FileType, run: media('pdf') },
+  { key: 'bookmark', group: 'media', icon: Bookmark, run: (editor) => focusBookmarkInput(insert(editor, { type: 'bookmark' }).id) },
   { key: 'code', group: 'media', icon: Code, run: block('codeBlock') },
   { key: 'toc', group: 'advanced', icon: ListTree, run: block('toc') },
   {

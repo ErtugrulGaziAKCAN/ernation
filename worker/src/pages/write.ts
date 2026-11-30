@@ -58,6 +58,47 @@ function cleanTitle(v: unknown): string {
 const optional = (v: unknown, max: number, code: ErrorCode): string | null =>
   v === null ? null : cleanLabel(v, max) ?? fail(400, code);
 
+// Page icon and cover values (Plan 3 Task 9; web/src/page/icons.ts and covers.ts read them):
+// an icon is an emoji (any short label, at most MAX_ICON), `icon:<lucide name>:<colour>`, an
+// uploaded file `file:<page id>/<file id>` or an address `url:https://…`; a cover is
+// `color:<name>`, `gradient:<n>`, a file or an https address. The file and address forms may
+// reach MAX_COVER; anything else with one of these prefixes is refused.
+const UUID_RE = '[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}';
+const FILE_REF = new RegExp(`^file:${UUID_RE}/${UUID_RE}$`);
+const ICON_COLORS = 'default|gray|brown|orange|yellow|green|blue|purple|pink|red';
+const LUCIDE = new RegExp(`^icon:[a-z0-9]+(?:-[a-z0-9]+)*:(?:${ICON_COLORS})$`);
+const COVER_COLOR = /^color:(?:gray|brown|orange|yellow|green|blue|purple|pink|red|teal)$/;
+const COVER_GRADIENT = /^gradient:[1-6]$/;
+
+/** `url:` followed by an absolute https address without spaces or control characters. */
+function httpsRef(v: string): boolean {
+  if (!v.startsWith('url:https://') || /[\s\p{Cc}]/u.test(v)) return false;
+  try {
+    const u = new URL(v.slice(4));
+    return u.protocol === 'https:' && !!u.hostname;
+  } catch {
+    return false;
+  }
+}
+
+/** A page icon value, or null (removes it); 400 invalid_icon otherwise. */
+function iconOf(v: unknown): string | null {
+  if (v === null) return null;
+  if (typeof v !== 'string') fail(400, 'invalid_icon');
+  if (/^(url|file|icon):/.test(v)) {
+    const ok = v.length <= MAX_COVER && (v.startsWith('url:') ? httpsRef(v) : v.startsWith('file:') ? FILE_REF.test(v) : LUCIDE.test(v));
+    return ok ? v : fail(400, 'invalid_icon');
+  }
+  return optional(v, MAX_ICON, 'invalid_icon');
+}
+
+/** A cover value, or null (removes it); 400 invalid_cover otherwise. */
+function coverOf(v: unknown): string | null {
+  if (v === null) return null;
+  const ok = typeof v === 'string' && v.length <= MAX_COVER && (COVER_COLOR.test(v) || COVER_GRADIENT.test(v) || FILE_REF.test(v) || httpsRef(v));
+  return ok ? v : fail(400, 'invalid_cover');
+}
+
 /**
  * The keys around a slot among the live children of ?1 (the moving page ?2
  * excluded): `prev`, `next`, and a row only when `after` (?3) is a sibling the
@@ -166,7 +207,7 @@ export async function createPages(
   if (items.length < 1 || items.length > MAX_CREATE) fail(400, 'invalid_request');
   const fields = items.map((it) => {
     const title = it.title === undefined ? '' : cleanTitle(it.title);
-    const icon = it.icon === undefined ? null : optional(it.icon, MAX_ICON, 'invalid_icon');
+    const icon = it.icon === undefined ? null : iconOf(it.icon);
     return { title, icon };
   });
   const after = parseAfter(afterRef);
@@ -253,8 +294,8 @@ export async function patchPage(
     const title = cleanTitle(body.title);
     set('title = $1, search_title = $2', title, normalizeForSearch(title));
   }
-  if (body.icon !== undefined) set('icon = $1', optional(body.icon, MAX_ICON, 'invalid_icon'));
-  if (body.cover !== undefined) set('cover = $1', optional(body.cover, MAX_COVER, 'invalid_cover'));
+  if (body.icon !== undefined) set('icon = $1', iconOf(body.icon));
+  if (body.cover !== undefined) set('cover = $1', coverOf(body.cover));
   if (body.locked !== undefined) {
     if (typeof body.locked !== 'boolean') fail(400, 'invalid_lock');
     set('locked = $1', body.locked ? 1 : 0);

@@ -57,8 +57,8 @@ const altDragCopies = createExtension({
 // beside another (multi-column drop cursor), simple tables with header rows and columns, cell
 // colours and merged cells (parity 2.6 "Basit tablo"), numbered list markers by depth, Enter on
 // a selected equation or diagram opening its source, the menus' keys and markdown shortcuts
-// (Task 7: editor-keys.ts, selection.ts, markdown-rules.ts), paste (paste.ts) and the room's Yjs
-// document.
+// (Task 7: editor-keys.ts, selection.ts, markdown-rules.ts), paste (paste.ts), file uploads of the
+// media blocks (Task 9: uploads.ts) and the room's Yjs document.
 
 type Provider = Parameters<typeof withCollaboration>[0]['collaboration']['provider'];
 
@@ -70,6 +70,8 @@ export function editorOptions(args: {
   fragment: Y.XmlFragment;
   user: { name: string; color: string };
   renderCursor?: (user: CollaborationUser) => HTMLElement;
+  /** Uploads a media block's file (uploads.ts); its address goes in the block. */
+  uploadFile?: (file: File) => Promise<string>;
 }) {
   return withCollaboration({
     schema: editorSchema,
@@ -79,6 +81,7 @@ export function editorOptions(args: {
     tables: { splitCells: true, cellBackgroundColor: true, cellTextColor: true, headers: true },
     extensions: [listMarkers, sourceKeys, editorKeys(), blockSelectionExtension(), blockFlashExtension, altDragCopies, ...markdownShortcuts],
     pasteHandler: pasteHandler((editor, pasted) => editorHost(editor)?.openPastedUrl(pasted)),
+    ...(args.uploadFile ? { uploadFile: args.uploadFile } : {}),
     domAttributes: { editor: { 'aria-label': args.label, 'data-testid': 'editor-body' } },
     collaboration: {
       provider: args.provider,

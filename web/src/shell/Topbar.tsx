@@ -9,6 +9,7 @@ import { openPage, setFavorite } from './actions';
 import { RowMenu } from './RowMenu';
 import { TeamspaceIcon } from './TeamspaceIcon';
 import { ancestors, rootOf, type Model } from './tree-model';
+import { PageIcon } from '../page/PageIcon';
 
 // The 44 px bar above a page: breadcrumb (space / ancestors / page), then
 // "Salt okunur" when the body cannot be edited here, Paylaş (the share menu), the
@@ -142,7 +143,7 @@ function Crumbs({ model, page }: { model: Model; page: TreePage }) {
     items.push({ key: 'private', icon: <Lock size={14} />, label: m.sidebar.private });
   }
   for (const p of [...ancestors(model, page.id), page]) {
-    items.push({ key: p.id, id: p.id, icon: p.icon ? <span className="emoji">{p.icon}</span> : <FileText size={14} />, label: p.title || m.untitled });
+    items.push({ key: p.id, id: p.id, icon: <PageIcon icon={p.icon} size={14} fallback={<FileText size={14} />} />, label: p.title || m.untitled });
   }
   return (
     <>

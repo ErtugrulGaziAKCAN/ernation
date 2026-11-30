@@ -7,6 +7,7 @@ import { Popover, type Anchor } from '../ui/Popover';
 import { movePage } from './actions';
 import { TeamspaceIcon } from './TeamspaceIcon';
 import { canEdit, canEditContent, isWithin, type Model } from './tree-model';
+import { PageIcon } from '../page/PageIcon';
 
 // "Taşı": pick a new parent — a teamspace, the private section, or a page
 // (not the page itself, one below it, or its current parent). The editor's
@@ -45,7 +46,7 @@ export function MovePicker({ anchor, page, model, meId, onClose }: { anchor: Anc
 const pageDest = (p: TreePage, untitled: string): Dest => ({
   key: p.id,
   label: p.title || untitled,
-  icon: p.icon ? <span className="emoji">{p.icon}</span> : <FileText size={16} />,
+  icon: <PageIcon icon={p.icon} size={16} fallback={<FileText size={16} />} />,
   parent: { kind: 'page', id: p.id },
 });
 

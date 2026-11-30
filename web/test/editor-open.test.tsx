@@ -112,7 +112,9 @@ describe('opening a page in the editor', () => {
     expect(q('[data-testid="subpage-block"]')).toBe(1);
     expect(q('[data-testid="mention"]')).toBe(3);
     expect(q('.ern-code-bar')).toBe(3);
-    expect(q('.ern-placeholder')).toBe(2); // PDF and bookmark until Task 9
+    for (const type of ['image', 'video', 'audio', 'file', 'pdf']) expect(q(`[data-testid="media-${type}"]`), type).toBe(1);
+    expect(q('.ern-pdf-frame')).toBe(1);
+    expect(q('[data-testid="bookmark-card"]')).toBe(1);
     // Nested numbered items take letters (depth 2 → roman numerals).
     const markers = [...dom.querySelectorAll('[data-content-type="numberedListItem"]')].map((e) => e.getAttribute('data-marker'));
     expect(markers).toEqual(['i', 'ii', '3', '4', '9']);

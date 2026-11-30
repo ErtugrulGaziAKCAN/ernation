@@ -1,7 +1,7 @@
 import { createReactBlockSpec } from '@blocknote/react';
 import { useState } from 'react';
 import { useT } from '../../i18n';
-import { EmojiPicker } from '../../page/EmojiPicker';
+import { IconPicker } from '../../page/IconPicker';
 
 // Callout (parity 2.6, 3.3): an icon and inline text on a coloured box (padding 12 px, radius
 // 10 px, default background gray); nested blocks sit inside the box (editor.css). The icon
@@ -29,7 +29,7 @@ export const callout = createReactBlockSpec(
           </span>
           <div className="ern-callout-text" ref={contentRef} />
           {anchor && (
-            <EmojiPicker
+            <IconPicker
               anchor={anchor}
               hasIcon={false}
               onClose={() => setAnchor(null)}

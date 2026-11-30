@@ -1301,3 +1301,176 @@ body.resizing {
   line-height: 18px;
   text-align: center;
 }
+
+/* ---------- Pickers with tabs, page icon images and image covers (Plan 3 Task 9) ---------- */
+
+.picker-tabs {
+  display: flex;
+  gap: 2px;
+  margin: -2px -2px 6px;
+  padding-bottom: 4px;
+  border-bottom: 1px solid var(--divider);
+}
+.picker-tab {
+  height: 28px;
+  padding: 0 8px;
+  border-radius: var(--radius-control);
+  color: var(--text-secondary);
+  font-size: 14px;
+}
+.picker-tab:hover {
+  background: var(--button-hover);
+}
+.picker-tab.active {
+  color: var(--text);
+  font-weight: 500;
+  box-shadow: inset 0 -2px 0 var(--text);
+}
+.picker-search {
+  flex: 1;
+  min-width: 0;
+  height: 28px;
+  margin-right: 6px;
+}
+.picker-group-title {
+  padding: 8px 4px 4px;
+  color: var(--text-secondary);
+  font-size: 12px;
+  font-weight: 500;
+}
+.picker-empty {
+  padding: 12px 4px;
+  color: var(--text-secondary);
+  font-size: 14px;
+}
+.picker-form {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding: 4px;
+}
+.picker-form .text-input {
+  flex: 1;
+  min-width: 0;
+}
+.picker-form .primary-button,
+.ern-bookmark-form .primary-button {
+  height: var(--control-height-small);
+  padding: 0 10px;
+  font-size: 14px;
+}
+.picker-hint {
+  flex-basis: 100%;
+  margin: 0;
+  color: var(--text-secondary);
+  font-size: 12px;
+  line-height: 16px;
+}
+.picker-form .form-error,
+.picker-error {
+  flex-basis: 100%;
+  padding: 0 4px;
+  font-size: 13px;
+}
+.emoji-scroll,
+.icon-scroll {
+  max-height: 290px;
+  overflow-y: auto;
+}
+.emoji-scroll .emoji-grid,
+.icon-scroll .emoji-grid {
+  max-height: none;
+  overflow: visible;
+}
+.icon-cell {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--text);
+}
+.icon-scroll-end {
+  height: 1px;
+}
+.icon-colors {
+  display: flex;
+  gap: 6px;
+  padding: 2px 4px 8px;
+}
+.icon-color {
+  width: 20px;
+  height: 20px;
+  border: 1px solid var(--border);
+  border-radius: 50%;
+  background: var(--text);
+}
+.icon-color[data-color='gray'] { background: var(--gray-text); }
+.icon-color[data-color='brown'] { background: var(--brown-text); }
+.icon-color[data-color='orange'] { background: var(--orange-text); }
+.icon-color[data-color='yellow'] { background: var(--yellow-text); }
+.icon-color[data-color='green'] { background: var(--green-text); }
+.icon-color[data-color='blue'] { background: var(--blue-text); }
+.icon-color[data-color='purple'] { background: var(--purple-text); }
+.icon-color[data-color='pink'] { background: var(--pink-text); }
+.icon-color[data-color='red'] { background: var(--red-text); }
+.icon-color.active {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+.ern-lucide-wait {
+  display: inline-block;
+}
+.page-icon-image {
+  display: block;
+  object-fit: cover;
+  border-radius: var(--radius-tag);
+}
+.page-icon.image {
+  height: var(--page-icon-image);
+}
+.page-icon.image .page-icon-image {
+  border-radius: var(--radius-block);
+}
+.page-header.has-cover .page-icon.image {
+  margin-top: calc(var(--page-icon-image) / -2);
+}
+.page-cover-image {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+.ern-media-panel .picker-form .primary-button {
+  width: 100%;
+}
+.modal.ern-viewer {
+  width: min(1200px, calc(100vw - 32px));
+  max-height: calc(100vh - 48px);
+}
+.modal-backdrop:has(.ern-viewer) {
+  padding-top: 24px;
+}
+.ern-viewer-body {
+  display: flex;
+  flex: 1;
+  min-height: 0;
+  align-items: center;
+  justify-content: center;
+  padding: 0 20px;
+}
+.ern-viewer-image {
+  max-width: 100%;
+  max-height: calc(100vh - 180px);
+  object-fit: contain;
+}
+.ern-viewer-foot {
+  display: flex;
+  justify-content: flex-end;
+  padding: 12px 20px;
+}
+.ern-viewer-foot .secondary-button {
+  height: var(--control-height-small);
+  padding: 0 10px;
+  gap: 6px;
+}

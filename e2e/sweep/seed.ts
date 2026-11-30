@@ -19,6 +19,7 @@ export const TITLES = {
   locked: 'Kilitli Not',
   allBlocks: 'Tüm Bloklar',
   menus: 'Menü Denemesi',
+  media: 'Medya Sayfası',
 } as const;
 export type PageKey = keyof typeof TITLES;
 
@@ -41,6 +42,7 @@ export type Seed = {
   locked: string;
   allBlocks: string;
   menus: string;
+  media: string;
 };
 
 const STATE = join(__dirname, '..', '.state');

@@ -10,6 +10,7 @@ import { treeModel } from '../shell/tree-store';
 import { Avatar } from '../ui/Avatar';
 import { editorHost, type AnyEditor } from './actions';
 import { FLOATING_LAYER, SuggestionList, type MenuEntry } from './SlashMenu';
+import { PageIcon } from '../page/PageIcon';
 
 // The "@" and "[[" menus (parity 2.7 "`[[` ile sayfa bağlantısı", 2.8 "`@` menüsü"): "@"
 // lists people (GET /api/users; pending accounts are left out by the server), pages from the
@@ -61,7 +62,7 @@ function pageEntry(editor: AnyEditor, m: Messages, p: TreePage, heading?: string
     id: `page:${p.id}`,
     title: p.title || m.untitled,
     heading,
-    icon: p.icon ? <span className="ern-menu-emoji">{p.icon}</span> : <FileText size={20} strokeWidth={1.6} aria-hidden />,
+    icon: <PageIcon icon={p.icon} size={20} emojiClass="ern-menu-emoji" fallback={<FileText size={20} strokeWidth={1.6} aria-hidden />} />,
     run: () => insertMention(editor, { kind: 'page', id: p.id, label: p.title }),
   };
 }

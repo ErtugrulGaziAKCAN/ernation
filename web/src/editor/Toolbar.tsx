@@ -1,8 +1,9 @@
 import { TableCellMergeButton, useBlockNoteEditor, useComponentsContext, useEditorState } from '@blocknote/react';
-import { Bold, ChevronDown, Code, Italic, Link, Radical, Strikethrough, Underline } from 'lucide-react';
+import { AlignCenter, AlignLeft, AlignRight, Bold, ChevronDown, Code, Captions, Download, Italic, Link, Radical, Replace, Strikethrough, TextQuote, Underline } from 'lucide-react';
 import { useT } from '../i18n';
 import { editorHost, turnIntoKeyOf, type AnyEditor } from './actions';
 import { turnIntoTitle } from './BlockMenu';
+import { downloadFile, MEDIA_TYPES, openFilePanel, safeUrl } from './blocks/media';
 import { currentPlatform, shortcutLabel } from './shortcuts';
 
 // The toolbar over a text selection (parity 2.7 "Seçim araç çubuğu"): Dönüştür, Bağlantı (⌘K),
@@ -11,6 +12,9 @@ import { currentPlatform, shortcutLabel } from './shortcuts';
 // table cells BlockNote's merge button stays. The menus of
 // Dönüştür, Bağlantı and Renk are drawn by PageEditor (EditorPopups.tsx), so they stay open when
 // the toolbar hides as focus leaves the text. Comments join in Plan 6.
+// Over a selected file block (image, video, audio, file, PDF) it shows that block's buttons
+// instead (Task 9): Başlık, Değiştir, İndir, and for an image Sola hizala / Ortala / Sağa hizala,
+// Alternatif metin and Bağlantı ekle.
 
 const STYLES = [
   { style: 'bold', icon: Bold, key: 'B', shift: false },
@@ -42,12 +46,19 @@ export function Toolbar() {
         type: first ? turnIntoKeyOf(first) : null,
         ids: blocks.map((b) => b.id).join(' '),
         link: e.getSelectedLinkUrl() ?? '',
+        media: blocks.length === 1 && first && MEDIA_TYPES.has(first.type) ? first.type : null,
+        url: first && typeof first.props.url === 'string' ? first.props.url : '',
+        name: first && typeof first.props.name === 'string' ? first.props.name : '',
+        align: first && typeof first.props.textAlignment === 'string' ? first.props.textAlignment : 'left',
+        alt: first && typeof first.props.alt === 'string' ? first.props.alt : '',
+        mediaLink: first && typeof first.props.link === 'string' ? first.props.link : '',
       };
     },
   });
   if (!editor.isEditable) return null;
   const host = editorHost(editor);
   const ids = state.ids.split(' ').filter(Boolean);
+  if (state.media) return <MediaToolbar state={state as MediaState} id={ids[0]!} />;
 
   return (
     <Components.FormattingToolbar.Root className="bn-toolbar bn-formatting-toolbar ern-toolbar" aria-label={t.label}>
@@ -116,6 +127,47 @@ export function Toolbar() {
         </span>
         <ChevronDown size={14} aria-hidden />
       </Components.FormattingToolbar.Button>
+    </Components.FormattingToolbar.Root>
+  );
+}
+
+type MediaState = { media: string; url: string; name: string; align: string; alt: string; mediaLink: string };
+
+const ALIGN = [
+  { value: 'left', icon: AlignLeft, key: 'alignLeft' },
+  { value: 'center', icon: AlignCenter, key: 'alignCenter' },
+  { value: 'right', icon: AlignRight, key: 'alignRight' },
+] as const;
+
+/** The toolbar over a selected file block. */
+function MediaToolbar({ state, id }: { state: MediaState; id: string }) {
+  const editor = useBlockNoteEditor() as unknown as AnyEditor;
+  const Components = useComponentsContext()!;
+  const m = useT();
+  const t = m.editor.media;
+  const host = editorHost(editor);
+  const image = state.media === 'image';
+  const url = safeUrl(state.url);
+  const text = (prop: 'caption' | 'alt' | 'link') => (e: { currentTarget: EventTarget | null }) => host?.openToolbarMenu({ kind: 'mediaText', prop, blockId: id, anchor: rectOf(e) });
+  return (
+    <Components.FormattingToolbar.Root className="bn-toolbar bn-formatting-toolbar ern-toolbar" aria-label={m.editor.toolbar.label}>
+      {image &&
+        ALIGN.map(({ value, icon: Icon, key }) => (
+          <Components.FormattingToolbar.Button
+            key={value}
+            className="bn-button"
+            label={t[key]}
+            mainTooltip={t[key]}
+            icon={<Icon size={16} />}
+            isSelected={state.align === value}
+            onClick={() => editor.updateBlock(id, { props: { textAlignment: value } } as never)}
+          />
+        ))}
+      <Components.FormattingToolbar.Button className="bn-button" label={t.caption} mainTooltip={t.caption} icon={<Captions size={16} />} onClick={text('caption')} />
+      {image && <Components.FormattingToolbar.Button className="bn-button" label={t.altText} mainTooltip={t.altText} icon={<TextQuote size={16} />} isSelected={!!state.alt} onClick={text('alt')} />}
+      {image && <Components.FormattingToolbar.Button className="bn-button" label={t.addLink} mainTooltip={t.addLink} icon={<Link size={16} />} isSelected={!!state.mediaLink} onClick={text('link')} />}
+      <Components.FormattingToolbar.Button className="bn-button" label={t.replace} mainTooltip={t.replace} icon={<Replace size={16} />} onClick={() => openFilePanel(editor, id)} />
+      {url && <Components.FormattingToolbar.Button className="bn-button" label={t.download} mainTooltip={t.download} icon={<Download size={16} />} onClick={() => downloadFile(url, state.name)} />}
     </Components.FormattingToolbar.Root>
   );
 }

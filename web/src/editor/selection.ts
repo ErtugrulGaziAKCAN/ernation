@@ -286,9 +286,56 @@ function marginSelection(view: EditorView, signal: AbortSignal) {
   scroller.addEventListener('pointerdown', onDown, { signal });
 }
 
+/**
+ * A click in the top or bottom padding of a block without text (subpage, divider, image, …)
+ * is a click beside the text line next to it, not on that block: the caret goes to the end of
+ * the line above (top padding) or the start of the line below (bottom padding). Before, a click
+ * in the last pixels under a line selected the block below it, and BlockNote then dropped the
+ * letters typed next (Task 7 carry). A click on the block's own content still selects it.
+ */
+export const atomEdgeClickPlugin = new Plugin({
+  props: {
+    handleDOMEvents: {
+      // On mousedown: in that padding ProseMirror finds no position and leaves the press to the
+      // browser, which selects the whole non-editable block.
+      mousedown(view, event) {
+        if (event.button !== 0 || event.shiftKey || event.metaKey || event.ctrlKey || event.altKey || !view.editable) return false;
+        const target = event.target;
+        if (!(target instanceof HTMLElement) || !target.classList.contains('bn-block-content') || !view.dom.contains(target)) return false;
+        let at: number;
+        try {
+          at = view.posAtDOM(target, 0);
+        } catch {
+          return false;
+        }
+        const doc = view.state.doc;
+        const nodePos = [at, at - 1].find((p) => {
+          const n = p >= 0 && p < doc.content.size ? doc.nodeAt(p) : null;
+          const dom = n && n.isAtom && n.type.isInGroup('blockContent') ? view.nodeDOM(p) : null;
+          // A React block's node view wraps its `.bn-block-content`.
+          return dom instanceof HTMLElement && (dom === target || dom.contains(target));
+        });
+        if (nodePos === undefined) return false;
+        const node = doc.nodeAt(nodePos)!;
+        const r = target.getBoundingClientRect();
+        const style = getComputedStyle(target);
+        const dir = event.clientY < r.top + parseFloat(style.paddingTop) ? -1 : event.clientY >= r.bottom - parseFloat(style.paddingBottom) ? 1 : 0;
+        if (!dir) return false;
+        const $edge = doc.resolve(dir < 0 ? nodePos : nodePos + node.nodeSize);
+        const sel = Selection.findFrom($edge, dir, true) ?? Selection.findFrom($edge, dir < 0 ? 1 : -1, true);
+        if (!sel) return false;
+        event.preventDefault();
+        view.focus();
+        view.dispatch(view.state.tr.setSelection(sel));
+        return true;
+      },
+    },
+  },
+});
+
 export const blockSelectionExtension = createExtension(({ editor }: { editor: { prosemirrorView?: EditorView } }) => ({
   key: 'ernBlockSelection',
-  prosemirrorPlugins: [blockSelectionPlugin],
+  prosemirrorPlugins: [blockSelectionPlugin, atomEdgeClickPlugin],
   mount({ signal }: { signal: AbortSignal }) {
     const view = editor.prosemirrorView;
     if (view) marginSelection(view, signal);

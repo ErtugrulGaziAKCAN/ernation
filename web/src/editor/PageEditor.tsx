@@ -20,6 +20,7 @@ import { setEditorHost, type AnyEditor } from './actions';
 import { EditorSideMenu } from './BlockMenu';
 import { EditorPageContext } from './blocks/page-ref';
 import { caretRect, EditorPopups, type EditorPopup } from './EditorPopups';
+import { MediaPanel } from './MediaPanel';
 import { MentionMenus } from './mention-menus';
 import { editorOptions } from './options';
 import { pageIdOfUrl } from './paste';
@@ -28,6 +29,7 @@ import { openRoom, type Room } from './room';
 import { FLOATING_LAYER, SlashMenu } from './SlashMenu';
 import { StatusBanner } from './StatusBanner';
 import { Toolbar } from './Toolbar';
+import { uploadFile } from './uploads';
 
 // The page body (spec §6 Sayfa, §9): BlockNote bound to the page's live room. Everyone in the
 // room types into one Yjs document; other people's cursors show their name while they are
@@ -38,6 +40,7 @@ import { Toolbar } from './Toolbar';
 // Task 7 adds the menus: "/" (SlashMenu), "@" and "[[" (mention-menus), the gutter's "+" and
 // handle with the block menu (BlockMenu), the selection toolbar (Toolbar) and the floating
 // pickers they open (EditorPopups); a `#b-<block id>` address scrolls to that block and flashes it.
+// Task 9 adds the media blocks' uploads (uploads.ts) and their file panel (MediaPanel).
 
 const PALETTE = new Set(['gray', 'brown', 'orange', 'yellow', 'green', 'blue', 'purple', 'pink', 'red', 'teal']);
 
@@ -131,6 +134,7 @@ function LiveEditor({ room, pageId, editable }: { room: Room; pageId: string; ed
       fragment: room.fragment,
       user: { name: me?.name ?? '', color: avatarColor(me?.id ?? '') },
       renderCursor,
+      uploadFile: (file) => uploadFile(pageId, file),
     }),
     [room, locale],
   );
@@ -175,6 +179,7 @@ function LiveEditor({ room, pageId, editable }: { room: Room; pageId: string; ed
           formattingToolbar={false}
           linkToolbar={false}
           emojiPicker={false}
+          filePanel={false}
         >
           <SlashMenu />
           <MentionMenus />
@@ -184,6 +189,7 @@ function LiveEditor({ room, pageId, editable }: { room: Room; pageId: string; ed
           <SideMenuController sideMenu={EditorSideMenu} floatingUIOptions={FLOATING_LAYER} />
         </BlockNoteView>
         <EditorPopups editor={editor as unknown as AnyEditor} pageId={pageId} popup={popup} onClose={closePopup} />
+        <MediaPanel editor={editor as unknown as AnyEditor} />
       </EditorPageContext.Provider>
     </div>
   );

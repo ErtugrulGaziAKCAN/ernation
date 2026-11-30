@@ -318,11 +318,16 @@ export async function insertChildPage(editor: AnyEditor, blockId: string, opts: 
   if (now && (opts.at === 'replace' || empty)) placed = editor.replaceBlocks([blockId], [subpage as never]).insertedBlocks[0] as Block | undefined;
   else if (now) placed = editor.insertBlocks([subpage as never], blockId, 'after')[0] as Block | undefined;
   else placed = editor.insertBlocks([subpage as never], editor.document[editor.document.length - 1]!, 'after')[0] as Block | undefined;
-  // The caret goes to the text after the new block (a new line at the end of the page), not onto
-  // the subpage itself: a selected subpage block would take the next keys.
+  // The caret goes after the new block, not onto the subpage itself (a selected subpage block
+  // would take the next keys). "/Sayfa" puts it on an empty line there, as Notion does: the empty
+  // line that follows, else a new one, never the start of the next line's text. "Dönüştür › Sayfa"
+  // goes on to the next text line (a new line at the end of the page).
   if (placed && editor.getBlock(placed.id)) {
     const next = editor.getNextBlock(placed.id) as Block | undefined;
-    const target = next && editor.schema.blockSchema[next.type]?.content === 'inline' ? next : (editor.insertBlocks([{ type: 'paragraph' } as never], placed.id, 'after')[0] as Block);
+    const inline = !!next && editor.schema.blockSchema[next.type]?.content === 'inline';
+    const emptyLine = inline && next!.type === 'paragraph' && Array.isArray(next!.content) && next!.content.length === 0 && next!.children.length === 0;
+    const reuse = opts.at === 'line' ? emptyLine : inline;
+    const target = reuse ? next! : (editor.insertBlocks([{ type: 'paragraph' } as never], placed.id, 'after')[0] as Block);
     editor.setTextCursorPosition(target.id, 'start');
   }
   return page.id;

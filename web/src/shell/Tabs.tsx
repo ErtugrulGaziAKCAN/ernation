@@ -3,6 +3,7 @@ import { useRef, useState, type KeyboardEvent } from 'react';
 import { messages, useT } from '../i18n';
 import { useTabs, type Tab } from './tabs-store';
 import type { Model } from './tree-model';
+import { PageIcon } from '../page/PageIcon';
 
 // The top tab strip of Notion's desktop app: icon + title per tab, × on hover
 // and on the active tab, middle click closes, "+" opens a new tab (⌘T).
@@ -119,7 +120,7 @@ function TabItem(props: {
       onFocus={onFocus}
     >
       <span className="tab-icon">
-        {tab.pageId ? tab.icon ? <span className="emoji">{tab.icon}</span> : <FileText size={14} /> : <Home size={14} />}
+        {tab.pageId ? <PageIcon icon={tab.icon} size={14} fallback={<FileText size={14} />} /> : <Home size={14} />}
       </span>
       <span className="tab-title">{label}</span>
       <span

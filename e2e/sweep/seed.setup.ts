@@ -3,7 +3,8 @@ import { readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { blocksToMarkdown } from '../../shared/src/blocks';
 import { ALL_BLOCKS } from '../../shared/test/fixtures/all-blocks';
-import { apiIn, joinViaUi, MEMBER, OWNER, row, secret, sidebar } from '../helpers';
+import { pdfBytes, pngBytes, wavBytes } from '../fixtures/media';
+import { apiIn, joinViaUi, MEMBER, OWNER, row, secret, sidebar, uploadIn } from '../helpers';
 import { GUEST, LONG_TEAMSPACE, MENUS_BODY, SEED_FILE, stateFile, TITLES, type Seed } from './seed';
 
 // The sweep's one rich workspace, made once per run on the fresh local D1 of
@@ -130,7 +131,31 @@ test('seed the sweep workspace', async ({ browser }) => {
   // The editor menus' page (Plan 3 Task 7): each menu screen types into a fresh child of it.
   const menus = await page({ kind: 'teamspace', id: genel }, TITLES.menus, '🧭');
   await write(menus, MENUS_BODY);
-  const seed: Seed = { clientId, redirect: REDIRECT, genel, closed, tree, child, plan, long, privatePage, shared, editor, locked, allBlocks, menus };
+  // The media page (Plan 3 Task 9): an image, a video, an audio, a file, a PDF and a bookmark
+  // uploaded to it, a Lucide page icon and an uploaded cover. The bookmark's image and icon are
+  // invented example.test addresses the screens answer themselves.
+  const media = await page({ kind: 'teamspace', id: genel }, TITLES.media, 'icon:image:blue');
+  const file = (name: string, mime: string, bytes: Buffer) => uploadIn(owner, media, name, mime, bytes);
+  const image = await file('göl.png', 'image/png', pngBytes(480, 300, [64, 128, 192]));
+  const video = await file('tanıtım.mp4', 'video/mp4', Buffer.from('not a real video'));
+  const audio = await file('kayıt.wav', 'audio/wav', wavBytes());
+  const sheet = await file('bütçe.csv', 'text/csv', Buffer.from('Kalem;Tutar\nKira;1200\n'));
+  const pdf = await file('rapor.pdf', 'application/pdf', pdfBytes());
+  const cover = await file('kapak.png', 'image/png', pngBytes(1500, 300, [120, 170, 140]));
+  await write(
+    media,
+    [
+      'Ekip gezisinin fotoğrafları ve belgeleri.',
+      `<image src="${image}" name="göl.png" caption="Göl kıyısında öğle arası" alt="Mavi bir göl" width="360"/>`,
+      `<video src="${video}" name="tanıtım.mp4"/>`,
+      `<audio src="${audio}" name="kayıt.wav" caption="Toplantı kaydı"/>`,
+      `<file src="${sheet}" name="bütçe.csv"/>`,
+      `<pdf src="${pdf}" name="rapor.pdf"/>`,
+      '<bookmark url="https://example.test/gezi-rehberi" title="Gezi rehberi" description="Göl çevresinde yürüyüş yolları ve kamp alanları." image="https://example.test/rehber.png" icon="https://example.test/favicon.png"/>',
+    ].join('\n\n'),
+  );
+  await apiIn(owner, 'PATCH', `/api/pages/${media}`, { cover: `file:${cover.slice('/api/files/'.length)}` });
+  const seed: Seed = { clientId, redirect: REDIRECT, genel, closed, tree, child, plan, long, privatePage, shared, editor, locked, allBlocks, menus, media };
   writeFileSync(SEED_FILE, JSON.stringify(seed, null, 2));
   await Promise.all([ctx.close(), memberCtx.close(), guestCtx.close()]);
 });

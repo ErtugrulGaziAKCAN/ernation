@@ -7,14 +7,18 @@ import { canEdit } from '../shell/tree-model';
 import { patchLocalPage, refreshTree } from '../shell/tree-store';
 import { toast } from '../ui/toast';
 import { CoverPicker } from './CoverPicker';
-import { coverStyle, randomCover } from './covers';
-import { EmojiPicker, randomEmoji } from './EmojiPicker';
+import { coverImage, coverStyle, randomCover } from './covers';
+import { IconPicker, randomEmoji } from './IconPicker';
+import { parseIcon } from './icons';
 import { LockBanner } from './LockBanner';
+import { PageIcon } from './PageIcon';
 import { bodyEditable, loadPage, savePage, usePageState } from './page-state';
 
 // A page: cover, icon, editable title (placeholder "Adsız") and the live body editor. Cover,
 // lock and the view options (Stil, Küçük metin, Tam genişlik) come from GET /api/pages/:id and
 // follow the room's `meta` messages; "Simge ekle" and "Kapak ekle" show on hover, like Notion.
+// The icon is an emoji, a Lucide icon or an image (78 px, an image 124 px); the cover a colour,
+// a gradient or an image (IconPicker, CoverPicker; Plan 3 Task 9).
 // The editor is its own chunk: the shell does not load BlockNote until a page opens.
 
 const PageEditor = lazy(() => import('../editor/PageEditor'));
@@ -28,6 +32,8 @@ export function PageView({ page }: { page: TreePage }) {
   // Title, icon and cover need `edit`; a locked page keeps them until it is unlocked for everyone.
   const editable = canEdit(page) && !locked && !detail?.trashed_at;
   const cover = detail?.cover ?? null;
+  const coverSrc = cover ? coverImage(cover) : null;
+  const iconKind = parseIcon(page.icon)?.kind;
   const [picker, setPicker] = useState<{ kind: 'emoji' | 'cover'; anchor: HTMLElement } | null>(null);
 
   useEffect(() => {
@@ -43,6 +49,7 @@ export function PageView({ page }: { page: TreePage }) {
     <div className="page-scroll" data-testid="page-view">
       {cover && (
         <div className="page-cover" style={{ background: coverStyle(cover) }} data-testid="page-cover">
+          {coverSrc && <img className="page-cover-image" src={coverSrc} alt="" draggable={false} referrerPolicy="no-referrer" />}
           {editable && (
             <div className="cover-controls">
               <button type="button" className="cover-button" onClick={(e) => setPicker({ kind: 'cover', anchor: e.currentTarget })}>
@@ -61,12 +68,12 @@ export function PageView({ page }: { page: TreePage }) {
             {page.icon && (
               <button
                 type="button"
-                className="page-icon"
+                className={`page-icon${iconKind === 'image' ? ' image' : iconKind === 'icon' ? ' lucide' : ''}`}
                 aria-label={m.emoji.title}
                 disabled={!editable}
                 onClick={(e) => setPicker({ kind: 'emoji', anchor: e.currentTarget })}
               >
-                <span className="emoji">{page.icon}</span>
+                <PageIcon icon={page.icon} size={iconKind === 'image' ? 124 : 78} />
               </button>
             )}
             {editable && (
@@ -96,9 +103,9 @@ export function PageView({ page }: { page: TreePage }) {
         </div>
       </div>
       {picker?.kind === 'emoji' && (
-        <EmojiPicker anchor={picker.anchor} hasIcon={!!page.icon} onClose={() => setPicker(null)} onPick={(v) => void setIcon(page.id, v)} />
+        <IconPicker anchor={picker.anchor} pageId={page.id} hasIcon={!!page.icon} onClose={() => setPicker(null)} onPick={(v) => void setIcon(page.id, v)} />
       )}
-      {picker?.kind === 'cover' && <CoverPicker anchor={picker.anchor} onClose={() => setPicker(null)} onPick={(v) => changeCover(v)} />}
+      {picker?.kind === 'cover' && <CoverPicker anchor={picker.anchor} pageId={page.id} onClose={() => setPicker(null)} onPick={(v) => changeCover(v)} />}
     </div>
   );
 }

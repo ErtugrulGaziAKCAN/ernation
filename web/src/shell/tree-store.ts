@@ -21,6 +21,9 @@ let sync: TreeSync | null = null;
 /** The latest tree model, for code outside React (the editor's mention and page menus); null while loading. */
 export const treeModel = (): Model | null => state.model;
 
+/** The workspace settings of the latest tree (the per-file upload limit); null while loading. */
+export const treeWorkspace = () => state.tree?.workspace ?? null;
+
 /** Refetch the tree now (after an own write). */
 export async function refreshTree(): Promise<void> {
   try {

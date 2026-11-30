@@ -5,6 +5,7 @@ import { pagePath } from '../../router';
 import { openPage } from '../../shell/actions';
 import { useTree } from '../../shell/tree-store';
 import { isNewTabClick, pageRef, type PageRefPage, type PageRefView } from './logic';
+import { PageIcon } from '../../page/PageIcon';
 
 // What the page-aware blocks share: the page the editor shows (the breadcrumb block draws its
 // path), and a reference to another page drawn from the tree (page link, subpage, page
@@ -27,9 +28,9 @@ export function usePageRef(pageId: string, label: string): PageRefView {
   return useMemo(() => pageRef(pages, pageId, label), [pages, pageId, label]);
 }
 
-/** A page icon: its emoji, else the page glyph. */
+/** A page icon: its emoji, Lucide icon or image, else the page glyph. */
 export function PageGlyph({ icon, size = 18 }: { icon: string | null | undefined; size?: number }) {
-  return icon ? <span className="ern-page-emoji" aria-hidden>{icon}</span> : <FileText size={size} aria-hidden />;
+  return <PageIcon icon={icon} size={size} emojiClass="ern-page-emoji" hidden fallback={<FileText size={size} aria-hidden />} />;
 }
 
 /**

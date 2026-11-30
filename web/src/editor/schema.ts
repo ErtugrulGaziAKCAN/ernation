@@ -1,4 +1,4 @@
-import { BlockNoteSchema, createHeadingBlockSpec, defaultBlockSpecs, defaultInlineContentSpecs, type PropSchema } from '@blocknote/core';
+import { BlockNoteSchema, createHeadingBlockSpec, defaultBlockSpecs, defaultInlineContentSpecs } from '@blocknote/core';
 import { withMultiColumn } from '@blocknote/xl-multi-column';
 import { breadcrumb } from './blocks/breadcrumb';
 import { callout } from './blocks/callout';
@@ -10,15 +10,18 @@ import { pageLink } from './blocks/page-link';
 import { subpage } from './blocks/subpage';
 import { toc } from './blocks/toc';
 import { notionQuote } from './markdown-rules';
-import { bookmark, pdf } from './placeholders';
+import { bookmark } from './blocks/bookmark';
+import { audio, file, image, video } from './blocks/media';
+import { pdf } from './blocks/pdf';
 
 // The editor's block schema: BlockNote's default blocks with toggle headings (parity 2.6
 // "Açılır başlık"), columns (`columnList` / `column`), our code block (blocks/code.ts) and our
-// blocks: callout, equation, mermaid, table of contents, breadcrumb, page link, subpage, and
+// blocks: callout, equation, mermaid, table of contents, breadcrumb, page link, subpage, the
+// media blocks (image, video, audio, file, PDF: blocks/media.tsx, blocks/pdf.tsx), bookmark, and
 // the inline mention and equation. Every type and prop of shared/src/blocks (BLOCK_SPECS,
 // INLINE_SPECS), which the room and the converters read, is declared with the model's default
 // (web/test/editor-schema.test.ts): what the schema lacks, y-prosemirror would delete from the
-// page. PDF and bookmark are still plain stand-ins (placeholders.ts) until Task 9.
+// page.
 
 /** The dictionary key (dictionary.ts) of the to-do checkbox's accessible name. */
 export const TODO_LABEL_KEY = 'ern_todo_checkbox';
@@ -46,13 +49,6 @@ function labelledCheckList(): typeof defaultBlockSpecs.checkListItem {
   };
 }
 
-/** A BlockNote spec with props of our model it does not declare (kept, not yet shown). */
-function withProps<S extends { config: { propSchema: PropSchema } }>(spec: S, extra: PropSchema): S {
-  return { ...spec, config: { ...spec.config, propSchema: { ...spec.config.propSchema, ...extra } } };
-}
-
-const MEDIA_EXTRA = { textAlignment: { default: 'left', values: ['left', 'center', 'right', 'justify'] }, showPreview: { default: true } } as const;
-
 export const editorSchema = withMultiColumn(
   BlockNoteSchema.create({
     blockSpecs: {
@@ -61,9 +57,10 @@ export const editorSchema = withMultiColumn(
       quote: notionQuote(),
       heading: createHeadingBlockSpec({ allowToggleHeadings: true }),
       codeBlock: createCodeBlock(),
-      image: withProps(defaultBlockSpecs.image, { alt: { default: '' }, link: { default: '' } }),
-      audio: withProps(defaultBlockSpecs.audio, { textAlignment: MEDIA_EXTRA.textAlignment }),
-      file: withProps(defaultBlockSpecs.file, MEDIA_EXTRA),
+      image,
+      video,
+      audio,
+      file,
       pdf,
       bookmark,
       callout,

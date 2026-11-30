@@ -8,7 +8,11 @@ import { apiIn, comeBack, createWatch, MEMBER, OWNER, signInViaUi } from './help
 // inline marks, the toolbar and its colour, mentions, markdown and address paste, undo of
 // one's own edits only, block selection, nesting, moving and toggles.
 
-const { watch, errors, unexpected } = createWatch([/^(owner|member) 401 GET \/auth\/me$/]);
+const { watch, errors, unexpected } = createWatch([
+  /^(owner|member) 401 GET \/auth\/me$/,
+  // "Yer imi oluştur" on an invented example.test address: the Worker cannot read it (Task 9's link preview), the card stays bare.
+  /^owner 422 GET \/api\/link-preview$/,
+]);
 
 let ownerCtx: BrowserContext;
 let memberCtx: BrowserContext;

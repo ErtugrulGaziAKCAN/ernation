@@ -85,6 +85,9 @@ export type TeamspaceDetail = {
 };
 export type TeamspacePatch = Partial<{ name: string; icon: string | null; description: string | null; access: TeamspaceAccess; levels: Partial<TeamspaceDetail['levels']> }>;
 
+/** GET /api/link-preview: `url` is the address asked for; image and icon are absolute http(s) addresses or null. */
+export type LinkPreview = { url: string; title: string | null; description: string | null; image: string | null; icon: string | null };
+
 export class ApiError extends Error {
   constructor(
     readonly status: number,
@@ -105,6 +108,8 @@ let onUnauthorized: () => void = () => {};
 export const setUnauthorizedHandler = (fn: () => void) => {
   onUnauthorized = fn;
 };
+/** A 401 from a request made outside `request` (a file upload): the app shows the sign-in page. */
+export const setUnauthorized = () => onUnauthorized();
 
 async function request<T>(method: string, path: string, body?: unknown): Promise<T> {
   let res: Response;
@@ -157,6 +162,8 @@ export const api = {
   googleStart: (next: string) => `/auth/google/start?next=${encodeURIComponent(next)}`,
 
   tree: () => request<Tree>('GET', '/api/tree'),
+  /** A web page's title, description, image and icon (Plan 3 Task 8); 422 link_preview_failed when it cannot be read. */
+  linkPreview: (url: string) => request<LinkPreview>('GET', `/api/link-preview?url=${encodeURIComponent(url)}`),
   changes: (since: number) => request<Changes>('GET', `/api/changes?since=${since}`),
   createPage: (parent: ParentRef, opts: { title?: string; icon?: string; after?: After; subpage_block?: boolean } = {}) =>
     request<{ page: PageFull }>('POST', '/api/pages', { parent, ...opts }).then((r) => r.page),

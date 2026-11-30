@@ -754,18 +754,6 @@
   color: var(--text-secondary);
 }
 
-/* PDF and bookmark stand-ins until Task 9 (placeholders.ts). */
-.ern-editor .ern-placeholder {
-  width: 100%;
-  padding: 2px 0;
-}
-.ern-editor .ern-web-ref {
-  color: var(--text);
-  text-decoration: underline;
-  text-decoration-color: var(--border);
-  text-underline-offset: 3px;
-}
-
 /* ---------- Other people's cursors ---------- */
 
 /* RenderCursor (PageEditor.tsx) sets --cursor-color to a palette token: the caret is that
@@ -1057,4 +1045,248 @@
   .ern-editor .ern-code-tool {
     transition: none !important;
   }
+}
+
+/* ---------- Media blocks, PDF and bookmark (Task 9: blocks/media.tsx, pdf.tsx, bookmark.tsx) ---------- */
+
+.ern-editor .ern-media {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  width: 100%;
+  margin: 0;
+}
+.ern-editor [data-text-alignment='center'] .ern-media {
+  align-items: center;
+}
+.ern-editor [data-text-alignment='right'] .ern-media {
+  align-items: flex-end;
+}
+.ern-editor .ern-media-frame {
+  position: relative;
+  width: fit-content;
+  max-width: 100%;
+  box-sizing: border-box;
+}
+.ern-editor .ern-media-frame.ern-media-pdf,
+.ern-editor .ern-media-frame.ern-media-file,
+.ern-editor .ern-media-frame.ern-media-audio {
+  width: 100%;
+}
+.ern-editor .ern-media-image,
+.ern-editor .ern-media-video {
+  display: block;
+  width: 100%;
+  max-width: 100%;
+  height: auto;
+  border-radius: var(--radius-tag);
+}
+.ern-editor .ern-media-frame:not([style]) .ern-media-image,
+.ern-editor .ern-media-frame:not([style]) .ern-media-video {
+  width: auto;
+}
+.ern-editor .ern-media-link {
+  display: block;
+}
+.ern-editor .ern-media-audio {
+  display: block;
+  width: 100%;
+}
+.ern-editor .ern-media-caption {
+  margin-top: 6px;
+  color: var(--text-secondary);
+  font-size: 14px;
+  line-height: 20px;
+}
+.ern-editor .ern-media-empty {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 12px;
+  border-radius: var(--radius-control);
+  background: var(--bg-hover);
+  color: var(--text-secondary);
+  font-size: 14px;
+  text-align: left;
+}
+.ern-editor button.ern-media-add:hover:not(:disabled) {
+  background: var(--button-hover);
+  color: var(--text);
+}
+.ern-editor .ern-resize-handle,
+.ern-editor .ern-media-expand {
+  position: absolute;
+  opacity: 0;
+  transition: opacity var(--transition-fast);
+}
+.ern-editor .ern-resize-handle {
+  top: 50%;
+  width: 8px;
+  height: min(48px, 50%);
+  min-height: 24px;
+  border: 1px solid var(--menu-bg);
+  border-radius: 4px;
+  background: var(--icon-secondary);
+  transform: translateY(-50%);
+  cursor: ew-resize;
+}
+.ern-editor .ern-resize-handle.left {
+  left: 6px;
+}
+.ern-editor .ern-resize-handle.right {
+  right: 6px;
+}
+.ern-editor .ern-media-expand {
+  top: 6px;
+  right: 6px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 26px;
+  border-radius: var(--radius-control);
+  background: var(--menu-bg);
+  box-shadow: var(--shadow-menu);
+  color: var(--text);
+}
+.ern-editor .ern-media-frame:hover > .ern-resize-handle,
+.ern-editor .ern-media-frame:hover > .ern-media-expand,
+.ern-editor .ern-resize-handle:focus-visible,
+.ern-editor .ern-media-expand:focus-visible {
+  opacity: 1;
+}
+.ern-editor .ern-file-row,
+.ern-editor .ern-pdf-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 36px;
+  padding: 4px 8px;
+  border-radius: var(--radius-control);
+  color: var(--text);
+  font-size: 14px;
+}
+.ern-editor .ern-file-row {
+  background: var(--bg-hover);
+}
+.ern-editor .ern-file-icon {
+  flex: none;
+  color: var(--icon-secondary);
+}
+.ern-editor .ern-file-name {
+  flex: 1;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.ern-editor .ern-file-size {
+  flex: none;
+  color: var(--text-secondary);
+  font-size: 12px;
+}
+/* Our links inside blocks keep their own colours (the body's link colour is for text links). */
+.ern-editor .bn-editor a.ern-file-download {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 4px;
+  height: 26px;
+  padding: 0 8px;
+  border-radius: var(--radius-control);
+  color: var(--text-secondary);
+  font-size: 13px;
+  text-decoration: none;
+}
+.ern-editor .bn-editor a.ern-file-download:hover {
+  background: var(--button-hover);
+  color: var(--text);
+}
+.ern-editor .ern-pdf-frame {
+  display: block;
+  width: 100%;
+  height: 520px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-tag);
+  background: var(--bg);
+}
+.ern-editor .ern-bookmark-block {
+  width: 100%;
+}
+.ern-editor .bn-editor a.ern-bookmark,
+.ern-editor .ern-bookmark {
+  display: flex;
+  overflow: hidden;
+  width: 100%;
+  min-height: 72px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-block);
+  color: var(--text);
+  text-decoration: none;
+}
+.ern-editor a.ern-bookmark:hover {
+  background: var(--bg-hover);
+}
+.ern-editor .ern-bookmark-text {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  padding: 12px 14px;
+}
+.ern-editor .ern-bookmark-title {
+  overflow: hidden;
+  font-size: 14px;
+  line-height: 20px;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.ern-editor .ern-bookmark-desc {
+  display: -webkit-box;
+  overflow: hidden;
+  color: var(--text-secondary);
+  font-size: 12px;
+  line-height: 16px;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+}
+.ern-editor .ern-bookmark-url {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 4px;
+  overflow: hidden;
+  font-size: 12px;
+  line-height: 16px;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.ern-editor .ern-bookmark-icon {
+  flex: none;
+  width: 16px;
+  height: 16px;
+}
+.ern-editor .ern-bookmark-image {
+  flex: none;
+  width: 33%;
+  max-width: 240px;
+  max-height: 120px;
+  object-fit: cover;
+}
+.ern-editor .ern-bookmark-form {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 8px 12px;
+  border-radius: var(--radius-control);
+  background: var(--bg-hover);
+}
+.ern-editor .ern-bookmark-form .text-input {
+  flex: 1;
+  min-width: 160px;
+}
+.ern-editor .ern-bookmark-form .form-error {
+  flex-basis: 100%;
 }

@@ -17,6 +17,7 @@ import { Tabs } from './Tabs';
 import { initTabs, tabsStore, useTabs } from './tabs-store';
 import { Topbar } from './Topbar';
 import { startTreeSync, useTree } from './tree-store';
+import { parseIcon } from '../page/icons';
 
 // The signed-in app: tab strip on top, sidebar on the left, the active tab's
 // page on the right. The URL (/p/<id>) follows the active tab and the other
@@ -83,7 +84,8 @@ export function Shell({ user }: { user: User }) {
   }, [page?.id, user.id]);
 
   useEffect(() => {
-    document.title = page ? `${page.icon ? `${page.icon} ` : ''}${page.title || m.untitled}` : m.appName;
+    const emoji = parseIcon(page?.icon);
+    document.title = page ? `${emoji?.kind === 'emoji' ? `${emoji.emoji} ` : ''}${page.title || m.untitled}` : m.appName;
   }, [page]);
 
   // ⌘T, ⌘W, ⌘⇧T, ⌘\, ⌘N (Ctrl on Windows and Linux).

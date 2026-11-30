@@ -85,6 +85,21 @@ async function allBlocksPage(page: Page, { seed }: Ctx) {
 }
 
 /**
+ * The media page (Plan 3 Task 9): image, video, audio, file, PDF and bookmark, a Lucide icon and an
+ * uploaded cover; the bookmark's example.test image and icon are answered here. The image and the
+ * cover have loaded.
+ */
+async function mediaPage(page: Page, { seed }: Ctx) {
+  await page.route(/^https:\/\/example\.test\//, (route) => route.fulfill({ status: 200, contentType: 'image/png', body: PIXEL }));
+  await editorPage(page, seed, 'media', 'Ekip gezisinin');
+  const body = page.getByTestId('editor-body');
+  await expect(body.getByTestId('bookmark-card')).toContainText('Gezi rehberi');
+  await expect.poll(() => body.locator('img.ern-media-image').evaluate((img: HTMLImageElement) => img.complete && img.naturalWidth > 0)).toBe(true);
+  await expect.poll(() => page.locator('img.page-cover-image').evaluate((img: HTMLImageElement) => img.complete && img.naturalWidth > 0)).toBe(true);
+  await expect(page.locator('.page-header svg.ern-lucide')).toBeVisible();
+}
+
+/**
  * A fresh page for a menu screen, under the seeded menus page: the cells run in parallel and
  * each menu screen types into its page, so no two of them share one. The caret is put at the
  * end of `line` (a line of MENUS_BODY), the pointer off the blocks.
@@ -339,6 +354,18 @@ export const SCREENS: Screen[] = [
   },
   // ---- block types (Plan 3 Task 6) ----
   { name: 'page-all-blocks', who: 'owner', open: (page, ctx) => allBlocksPage(page, ctx) },
+  { name: 'page-media', who: 'owner', open: (page, ctx) => mediaPage(page, ctx) },
+  {
+    name: 'image-fullscreen',
+    who: 'owner',
+    open: async (page, ctx) => {
+      await mediaPage(page, ctx);
+      const image = page.getByTestId('editor-body').locator('.bn-block-content[data-content-type="image"]');
+      await image.hover();
+      await image.getByRole('button', { name: ctx.m.editor.media.fullScreen }).click();
+      await expect(page.getByRole('dialog', { name: ctx.m.editor.media.viewer }).getByRole('img')).toBeVisible();
+    },
+  },
   {
     name: 'code-language-picker',
     who: 'owner',
@@ -432,12 +459,39 @@ export const SCREENS: Screen[] = [
     },
   },
   {
-    name: 'icon-picker',
+    name: 'icon-picker-emoji',
     who: 'owner',
     open: async (page, { m, seed }) => {
       await seededPage(page, seed, 'plan');
       await page.getByRole('button', { name: m.emoji.title, exact: true }).click();
-      await expect(page.getByRole('dialog', { name: m.emoji.title })).toBeVisible();
+      const picker = page.getByRole('dialog', { name: m.emoji.title });
+      await expect(picker.getByRole('tab', { name: m.emoji.tabs.emoji })).toHaveAttribute('aria-selected', 'true');
+      // The named emoji data has loaded: its category groups are there.
+      await expect(picker.getByRole('group').nth(1)).toBeAttached();
+    },
+  },
+  {
+    name: 'icon-picker-icons',
+    who: 'owner',
+    open: async (page, { m, seed }) => {
+      await seededPage(page, seed, 'plan');
+      await page.getByRole('button', { name: m.emoji.title, exact: true }).click();
+      const picker = page.getByRole('dialog', { name: m.emoji.title });
+      await picker.getByRole('tab', { name: m.emoji.tabs.icons }).click();
+      await expect(picker.getByRole('radio', { name: m.emoji.default })).toHaveAttribute('aria-checked', 'true');
+      await expect(picker.locator('svg.ern-lucide').nth(20)).toBeVisible();
+    },
+  },
+  {
+    name: 'cover-picker-upload',
+    who: 'owner',
+    open: async (page, ctx) => {
+      await mediaPage(page, ctx);
+      await page.getByTestId('page-cover').hover();
+      await page.getByRole('button', { name: ctx.m.page.changeCover }).click();
+      const picker = page.getByRole('dialog', { name: ctx.m.cover.title });
+      await picker.getByRole('tab', { name: ctx.m.cover.tabs.upload }).click();
+      await expect(picker.getByRole('button', { name: ctx.m.emoji.uploadImage })).toBeVisible();
     },
   },
   {

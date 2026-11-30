@@ -75,7 +75,7 @@ describe('child pages', () => {
     const blocks = [para('a', 'Notlar ', [para('c', 'Alt')]), para('z', 'Son')];
     await insertChildPage(fakeEditor(blocks) as never, 'a', { title: '', at: 'line' });
     expect(api.createPage).toHaveBeenCalledWith({ kind: 'page', id: 'parent' }, { title: '', subpage_block: false });
-    expect(blocks.map((b) => b.type)).toEqual(['paragraph', 'subpage', 'paragraph']);
+    expect(blocks.map((b) => b.type)).toEqual(['paragraph', 'subpage', 'paragraph', 'paragraph']);
     expect(blocks[0]).toEqual(para('a', 'Notlar ', [para('c', 'Alt')]));
     expect(blocks[1]!.props).toEqual({ pageId: 'child', label: 'Başlık' });
   });
@@ -83,7 +83,25 @@ describe('child pages', () => {
   it('"/Sayfa" on an empty line puts the subpage in its place', async () => {
     const blocks = [para('a', ''), para('z', 'Son')];
     await insertChildPage(fakeEditor(blocks) as never, 'a', { title: '', at: 'line' });
-    expect(blocks.map((b) => b.type)).toEqual(['subpage', 'paragraph']);
+    expect(blocks.map((b) => b.type)).toEqual(['subpage', 'paragraph', 'paragraph']);
+  });
+
+  it('after "/Sayfa" the caret is on a new empty line, not at the start of the next text (Notion)', async () => {
+    const blocks = [para('a', ''), para('z', 'Son')];
+    const editor = fakeEditor(blocks);
+    await insertChildPage(editor as never, 'a', { title: '', at: 'line' });
+    expect(blocks.map((b) => b.type)).toEqual(['subpage', 'paragraph', 'paragraph']);
+    expect(blocks[1]!.content).toEqual([]);
+    expect(blocks[2]!.id).toBe('z');
+    expect(editor.cursor).toBe(blocks[1]!.id);
+  });
+
+  it('after "/Sayfa" an empty line already there takes the caret (no second empty line)', async () => {
+    const blocks = [para('a', ''), para('e', ''), para('z', 'Son')];
+    const editor = fakeEditor(blocks);
+    await insertChildPage(editor as never, 'a', { title: '', at: 'line' });
+    expect(blocks.map((b) => b.id)).toEqual([blocks[0]!.id, 'e', 'z']);
+    expect(editor.cursor).toBe('e');
   });
 
   it('the caret goes to the line after the new subpage block, a new one at the end of the page', async () => {

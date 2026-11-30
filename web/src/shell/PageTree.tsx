@@ -9,6 +9,7 @@ import { RowMenu } from './RowMenu';
 import { expandedRows, toggleRow } from './sidebar-prefs';
 import { onTreeKey } from './tree-keys';
 import { canEdit, childrenOf, type Model } from './tree-model';
+import { PageIcon } from '../page/PageIcon';
 
 // A sidebar page tree: rows with a chevron (shown over the icon on hover),
 // the title, and hover "⋯" and "+" buttons; HTML5 drag and drop with a blue
@@ -136,7 +137,7 @@ function PageNode({ ctx, id, depth, favoritesRoot }: { ctx: TreeContext; id: str
         }
       >
         <span className="row-icon">
-          <span className="row-icon-glyph">{page.icon ? <span className="emoji">{page.icon}</span> : <FileText size={18} strokeWidth={1.8} />}</span>
+          <span className="row-icon-glyph"><PageIcon icon={page.icon} size={18} fallback={<FileText size={18} strokeWidth={1.8} />} /></span>
           <button
             type="button"
             className={`row-chevron${expanded ? ' open' : ''}`}

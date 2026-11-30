@@ -18,16 +18,23 @@ import {
   type TextColor,
 } from './actions';
 import { BlockMenu, Swatch, turnIntoTitle } from './BlockMenu';
+import { fillBookmark } from './blocks/bookmark';
 import { isoDay } from './mention-menus';
 import type { PastedUrl } from './paste';
 
 // The editor's floating menus that outlive the element that opened them, drawn by PageEditor:
 // the block menu, the page pickers of "Taşı" and "Sayfaya bağlantı", the date picker of "@",
-// the selection toolbar's Dönüştür / Bağlantı / Renk menus and the menu after a pasted address.
+// the selection toolbar's Dönüştür / Bağlantı / Renk menus, a file block's Başlık / Alternatif
+// metin / Bağlantı ekle field and the menu after a pasted address.
 // Each is our Popover (focus inside, Esc and a press outside close it); when one closes the
 // caret goes back to the text.
 
-export type ToolbarMenu = { kind: 'turnInto'; anchor: DOMRect; blockIds: string[] } | { kind: 'color'; anchor: DOMRect } | { kind: 'link'; anchor: DOMRect };
+export type ToolbarMenu =
+  | { kind: 'turnInto'; anchor: DOMRect; blockIds: string[] }
+  | { kind: 'color'; anchor: DOMRect }
+  | { kind: 'link'; anchor: DOMRect }
+  /** A file block's Başlık, Alternatif metin or Bağlantı ekle (Task 9). */
+  | { kind: 'mediaText'; prop: 'caption' | 'alt' | 'link'; blockId: string; anchor: DOMRect };
 
 export type EditorPopup =
   | { kind: 'blockMenu'; blockId: string; anchor: Anchor }
@@ -128,6 +135,57 @@ function LinkEditor({ editor, anchor, m, onClose }: { editor: AnyEditor; anchor:
   );
 }
 
+/** Başlık, Alternatif metin or Bağlantı ekle of a file block: one field, Enter keeps it (empty removes it). */
+function MediaTextEditor({ editor, popup, m, onClose }: { editor: AnyEditor; popup: Extract<EditorPopup, { kind: 'mediaText' }>; m: Messages; onClose: () => void }) {
+  const t = m.editor.media;
+  const label = popup.prop === 'caption' ? t.caption : popup.prop === 'alt' ? t.altText : t.addLink;
+  const placeholder = popup.prop === 'caption' ? t.captionPlaceholder : popup.prop === 'alt' ? t.altPlaceholder : t.linkPlaceholder;
+  const [value, setValue] = useState(() => String((editor.getBlock(popup.blockId) as { props: Record<string, unknown> } | undefined)?.props[popup.prop] ?? ''));
+  const [error, setError] = useState(false);
+  const apply = () => {
+    let v = value.trim();
+    if (popup.prop === 'link' && v) {
+      const href = linkHref(v);
+      if (!href || !/^https?:/i.test(href)) {
+        setError(true);
+        return;
+      }
+      v = href;
+    }
+    onClose();
+    if (editor.getBlock(popup.blockId)) editor.updateBlock(popup.blockId, { props: { [popup.prop]: v } } as never);
+  };
+  return (
+    <Popover anchor={popup.anchor} onClose={onClose} label={label} width={300}>
+      <form
+        className="ern-link-form"
+        onSubmit={(e) => {
+          e.preventDefault();
+          apply();
+        }}
+      >
+        <input
+          autoFocus
+          className="text-input"
+          aria-label={label}
+          placeholder={placeholder}
+          value={value}
+          aria-invalid={error}
+          onChange={(e) => {
+            setValue(e.target.value);
+            setError(false);
+          }}
+        />
+        {error && (
+          <p className="form-error" role="alert">
+            {t.invalidLink}
+          </p>
+        )}
+      </form>
+    </Popover>
+  );
+}
+
 function DatePicker({ editor, anchor, m, onClose }: { editor: AnyEditor; anchor: Anchor; m: Messages; onClose: () => void }) {
   const [date, setDate] = useState(isoDay(0));
   const insert = () => {
@@ -183,8 +241,9 @@ function PasteMenu({ editor, popup, m, onClose }: { editor: AnyEditor; popup: Ex
     const block = editor.getTextCursorPosition().block as { id: string; content?: unknown };
     const empty = Array.isArray(block.content) && block.content.length === 0;
     const bm = { type: 'bookmark', props: { url: pasted.url } };
-    if (empty) editor.replaceBlocks([block.id], [bm as never]);
-    else editor.insertBlocks([bm as never], block.id, 'after');
+    const made = (empty ? editor.replaceBlocks([block.id], [bm as never]).insertedBlocks : editor.insertBlocks([bm as never], block.id, 'after'))[0] as { id: string } | undefined;
+    // The link preview fills the card once, here (blocks/bookmark.tsx).
+    if (made) void fillBookmark(editor, made.id, pasted.url);
   });
   return (
     <Popover anchor={popup.anchor} onClose={onClose} role="menu" label={m.editor.paste.label} width={240}>
@@ -246,6 +305,8 @@ export function EditorPopups({ editor, pageId, popup, onClose }: { editor: AnyEd
       return <TextColorMenu editor={editor} anchor={popup.anchor} m={m} onClose={back} />;
     case 'link':
       return <LinkEditor editor={editor} anchor={popup.anchor} m={m} onClose={back} />;
+    case 'mediaText':
+      return <MediaTextEditor editor={editor} popup={popup} m={m} onClose={back} />;
     case 'turnInto': {
       const first = editor.getBlock(popup.blockIds[0] ?? '') as Parameters<typeof turnIntoKeyOf>[0] | undefined;
       const current = first ? turnIntoKeyOf(first) : null;

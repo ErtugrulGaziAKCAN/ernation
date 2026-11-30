@@ -4,7 +4,7 @@ import { api, type User } from '../api';
 import { nextPaint } from '../auth/AuthCard';
 import { useT } from '../i18n';
 import { reloadMe, updateMe } from '../me';
-import { EmojiPicker } from '../page/EmojiPicker';
+import { IconPicker } from '../page/IconPicker';
 import { navigate } from '../router';
 import { resetTree } from '../shell/tree-store';
 import { Avatar } from '../ui/Avatar';
@@ -76,7 +76,7 @@ export function Account({ user }: { user: User }) {
         </label>
       </div>
       <p className="settings-row-hint">{m.settings.photoHint}</p>
-      {picker && <EmojiPicker anchor={picker} hasIcon={!!user.avatar} onClose={() => setPicker(null)} onPick={(e) => void saveAvatar(e)} />}
+      {picker && <IconPicker anchor={picker} hasIcon={!!user.avatar} onClose={() => setPicker(null)} onPick={(e) => void saveAvatar(e)} />}
 
       <SettingsHeading>{m.settings.security}</SettingsHeading>
       <SettingRow label={m.settings.email} hint={user.email}>

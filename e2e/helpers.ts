@@ -29,6 +29,19 @@ export async function apiIn<T>(page: Page, method: string, path: string, body?: 
   );
 }
 
+/** POST /api/files from inside the page (its session): the stored file's address, /api/files/<page>/<file>. */
+export async function uploadIn(page: Page, pageId: string, name: string, mime: string, bytes: Buffer): Promise<string> {
+  return page.evaluate(
+    async ({ pageId, name, mime, b64 }) => {
+      const body = Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
+      const res = await fetch(`/api/files?page=${pageId}&name=${encodeURIComponent(name)}`, { method: 'POST', headers: { 'content-type': mime }, body });
+      if (res.status !== 201) throw new Error(`upload ${res.status}`);
+      return ((await res.json()) as { file: { url: string } }).file.url;
+    },
+    { pageId, name, mime, b64: bytes.toString('base64') },
+  );
+}
+
 /**
  * Records page errors, console errors and every HTTP answer ≥ 400 as
  * "<who> <status> <METHOD> <path>". Answers matching `expected` are allowed,
