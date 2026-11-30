@@ -52,7 +52,15 @@ export function registerText(r: Registry): void {
   });
   define(r, 'lower', { params: ['text'], returns: 'text', run: ([s], ctx) => out(ctx.budget, text(s!).toLowerCase()) });
   define(r, 'upper', { params: ['text'], returns: 'text', run: ([s], ctx) => out(ctx.budget, text(s!).toUpperCase()) });
-  define(r, 'trim', { params: ['text'], returns: 'text', run: ([s], ctx) => out(ctx.budget, text(s!).trim()) });
+  define(r, 'trim', {
+    params: ['text'],
+    returns: 'text',
+    run: ([s], ctx) => {
+      const t = text(s!);
+      spendText(ctx.budget, t.length); // the result can be much shorter than what was scanned
+      return out(ctx.budget, t.trim());
+    },
+  });
   define(r, 'repeat', {
     params: ['text', 'number'],
     returns: 'text',

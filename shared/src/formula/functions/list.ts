@@ -46,27 +46,51 @@ export function sortOrder(a: Computed, b: Computed, budget?: StepBudget): number
 
 /**
  * A key equal for values `sameValue` calls equal (text styles ignored), for unique(). Each node
- * visited costs a step: lists can share items, so a small formula can build N³ nodes (P4-R51).
+ * visited costs a step (lists can share items, so a small formula can build N³ nodes, P4-R51).
+ * The key is built once, from parts: no level copies its children's keys again, and every part,
+ * then the joined key, is charged by length (re-review 2 N2).
  */
 function valueKey(v: Computed, budget: StepBudget): string {
-  spend(budget);
-  switch (v.t) {
-    case 'list':
-      return `[${v.v.map((x) => valueKey(x, budget)).join(',')}]`;
-    case 'date':
-      return `date:${JSON.stringify([v.v.start, v.v.end ?? null, v.v.tz ?? null])}`;
-    case 'groups':
-      return `groups:${JSON.stringify(v.v)}`;
-    case 'empty':
-      return 'empty';
-    case 'error':
-      return `error:${v.code}`;
-    case 'text':
-      spendText(budget, v.v.length);
-      return `text:${JSON.stringify(v.v)}`;
-    default:
-      return `${v.t}:${JSON.stringify(v.v)}`;
-  }
+  const parts: string[] = [];
+  const put = (part: string) => {
+    spendText(budget, part.length);
+    parts.push(part);
+  };
+  const walk = (x: Computed): void => {
+    spend(budget);
+    switch (x.t) {
+      case 'list':
+        put('[');
+        x.v.forEach((item, i) => {
+          if (i) put(',');
+          walk(item);
+        });
+        put(']');
+        return;
+      case 'date':
+        put(`date:${JSON.stringify([x.v.start, x.v.end ?? null, x.v.tz ?? null])}`);
+        return;
+      case 'groups':
+        put(`groups:${JSON.stringify(x.v)}`);
+        return;
+      case 'empty':
+        put('empty');
+        return;
+      case 'error':
+        put(`error:${x.code}`);
+        return;
+      case 'text':
+        spendText(budget, x.v.length); // read by JSON.stringify before the part exists
+        put(`text:${JSON.stringify(x.v)}`);
+        return;
+      default:
+        put(`${x.t}:${JSON.stringify(x.v)}`);
+    }
+  };
+  walk(v);
+  const key = parts.join('');
+  spendText(budget, key.length);
+  return key;
 }
 
 /** Runs a predicate lambda: true, false, or the lambda's error. */

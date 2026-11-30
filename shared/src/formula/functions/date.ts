@@ -63,6 +63,8 @@ function shiftWall(w: Wall, months: number, days: number): Wall {
 
 function unitOf(v: Computed): Unit {
   const u = text(v);
+  // No unit is longer than "quarters": a long text is refused without being read.
+  if (u.length > 16) throw new ArgType('unit', 'text');
   const plural = (u.endsWith('s') ? u : `${u}s`) as Unit;
   if (!UNITS.includes(plural)) throw new ArgType('unit', JSON.stringify(u));
   return plural;
@@ -229,7 +231,15 @@ export function registerDate(r: Registry): void {
     returns: 'date',
     run: (_a, ctx) => ({ t: 'date', v: { start: dayText(partsIn(ctx.now, ctx.tz)), end: null, tz: null } }),
   });
-  define(r, 'parseDate', { params: ['text'], returns: 'date', run: ([s], ctx) => parseDate(text(s!), ctx) });
+  define(r, 'parseDate', {
+    params: ['text'],
+    returns: 'date',
+    run: ([s], ctx) => {
+      const t = text(s!);
+      // No ISO 8601 date this reads is longer than 64 characters: a long text is empty unread.
+      return t.length > 64 ? EMPTY : parseDate(t, ctx);
+    },
+  });
   define(r, 'timestamp', {
     params: ['date'],
     returns: 'number',

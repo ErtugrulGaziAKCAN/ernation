@@ -5,7 +5,7 @@ import { BLOCK_COLORS } from '../../blocks/spec';
 import type { InlineContent, StyledText, Styles } from '../../blocks/types';
 import type { Computed } from '../../database';
 import { isScriptUrl } from '../../database/values';
-import { formatValue, spend, textOut } from '../eval';
+import { formatValue, spend, spendText, textOut } from '../eval';
 import type { Registry, StepBudget } from '../types';
 import { define, text } from './util';
 
@@ -18,7 +18,8 @@ const COLORS: ReadonlySet<string> = new Set(BLOCK_COLORS);
 function stylesOf(names: string[]): Styles {
   const out: Styles = {};
   for (const n of names) {
-    const flag = FLAGS[n];
+    if (n.length > 24) continue; // longer than any style name ("yellow_background"): unread
+    const flag = Object.hasOwn(FLAGS, n) ? FLAGS[n] : undefined; // not "toString" and the like
     if (flag) out[flag] = true;
     else if (COLORS.has(n)) out.textColor = n;
     else if (n.endsWith('_background') && COLORS.has(n.slice(0, -'_background'.length))) out.backgroundColor = n.slice(0, -'_background'.length);
@@ -78,7 +79,9 @@ export function registerStyle(r: Registry): void {
     params: ['text', 'text'],
     returns: 'text',
     run: ([label, url], ctx) => {
-      const href = text(url!).trim();
+      const raw = text(url!);
+      spendText(ctx.budget, raw.length); // trimmed and checked for a script address
+      const href = raw.trim();
       const l = label!.t === 'text' ? label! : { t: 'text' as const, v: '' };
       const shown: TextValue = l.v === '' ? { t: 'text', v: href } : l;
       if (href === '' || isScriptUrl(href)) return { t: 'text', v: shown.v };

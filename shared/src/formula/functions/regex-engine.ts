@@ -37,16 +37,73 @@ const WORD: Range[] = [[48, 57], [65, 90], [95, 95], [97, 122]];
 const SPACE: Range[] = [
   [9, 13], [32, 32], [0xa0, 0xa0], [0x1680, 0x1680], [0x2000, 0x200a], [0x2028, 0x2029], [0x202f, 0x202f], [0x205f, 0x205f], [0x3000, 0x3000], [0xfeff, 0xfeff],
 ];
-const inRanges = (ranges: Range[], c: number) => ranges.some(([lo, hi]) => c >= lo && c <= hi);
-const isWord = (c: number) => inRanges(WORD, c);
-const LINE_END = new Set([10, 13, 0x2028, 0x2029]);
+const MAX_UNIT = 0xffff;
+const LINE_END: Range[] = [[10, 10], [13, 13], [0x2028, 0x2029]];
+
+/** `ranges` sorted and merged (overlapping or adjacent ranges joined). */
+function merged(ranges: Range[]): Range[] {
+  const sorted = [...ranges].sort((a, b) => a[0] - b[0]);
+  const out: Range[] = [];
+  for (const [lo, hi] of sorted) {
+    const last = out[out.length - 1];
+    if (last && lo <= last[1] + 1) last[1] = Math.max(last[1], hi);
+    else out.push([lo, hi]);
+  }
+  return out;
+}
+
+/** The code units 0–0xFFFF not in the sorted, merged `ranges`. */
+function complement(ranges: Range[]): Range[] {
+  const out: Range[] = [];
+  let next = 0;
+  for (const [lo, hi] of ranges) {
+    if (lo > next) out.push([next, lo - 1]);
+    next = hi + 1;
+  }
+  if (next <= MAX_UNIT) out.push([next, MAX_UNIT]);
+  return out;
+}
+
+/**
+ * A test for membership in a set of code units, constant or logarithmic per character whatever
+ * the class's width (re-review 2 N1): ASCII through a 128-bit table, the rest by binary search
+ * over the sorted, merged range bounds.
+ */
+function setTest(ranges: Range[]): CharTest {
+  const set = merged(ranges);
+  const ascii = new Uint8Array(128);
+  const los: number[] = [];
+  const his: number[] = [];
+  for (const [lo, hi] of set) {
+    for (let c = lo; c <= Math.min(hi, 127); c++) ascii[c] = 1;
+    if (hi > 127) {
+      los.push(Math.max(lo, 128));
+      his.push(hi);
+    }
+  }
+  return (c) => {
+    if (c < 128) return ascii[c] === 1;
+    let a = 0;
+    let z = los.length - 1;
+    while (a <= z) {
+      const mid = (a + z) >> 1;
+      if (c < los[mid]!) z = mid - 1;
+      else if (c > his[mid]!) a = mid + 1;
+      else return true;
+    }
+    return false;
+  };
+}
+
+const isWord = setTest(WORD);
 const literal = (code: number): Node => ({ k: 'char', test: (x) => x === code });
 
-/** \d \D \w \W \s \S as ranges and negation; null for any other letter. */
-function classEscape(ch: string): { ranges: Range[]; negate: boolean } | null {
+/** \d \D \w \W \s \S as the code units they match; null for any other letter. */
+function classEscape(ch: string): Range[] | null {
   const lower = ch.toLowerCase();
   const ranges = lower === 'd' ? DIGIT : lower === 'w' ? WORD : lower === 's' ? SPACE : null;
-  return ranges ? { ranges, negate: ch !== lower } : null;
+  if (!ranges) return null;
+  return ch === lower ? ranges : complement(merged(ranges));
 }
 
 const fail = (): never => {
@@ -164,7 +221,7 @@ class Parser {
       case '$':
         return { node: { k: 'assert', kind: '$' }, quantifiable: false };
       case '.':
-        return { node: { k: 'char', test: (x) => !LINE_END.has(x) }, quantifiable: true };
+        return { node: { k: 'char', test: setTest(complement(LINE_END)) }, quantifiable: true };
       case '[':
         return { node: this.charClass(), quantifiable: true };
       case '(':
@@ -235,7 +292,7 @@ class Parser {
       return { node: literal(92), quantifiable: true };
     }
     const cls = classEscape(ch!);
-    if (cls) return { node: { k: 'char', test: (x) => inRanges(cls.ranges, x) !== cls.negate }, quantifiable: true };
+    if (cls) return { node: { k: 'char', test: setTest(cls) }, quantifiable: true };
     return { node: literal(this.charEscape(ch!)), quantifiable: true };
   }
 
@@ -243,8 +300,7 @@ class Parser {
     const negate = this.peek() === '^';
     if (negate) this.i++;
     const ranges: Range[] = [];
-    const classes: { ranges: Range[]; negate: boolean }[] = [];
-    /** One class atom: a code, or null for a class escape (\d …) added to `classes`. */
+    /** One class atom: a code, or null for a class escape (\d …), whose code units join `ranges`. */
     const member = (): number | null => {
       const c = this.p[this.i++];
       if (c === undefined) fail();
@@ -253,7 +309,7 @@ class Parser {
       if (e === undefined) fail();
       const cls = classEscape(e!);
       if (cls) {
-        classes.push(cls);
+        ranges.push(...cls);
         return null;
       }
       if (e === 'b') return 8;
@@ -284,7 +340,8 @@ class Parser {
       } else if (lo !== null) ranges.push([lo, lo]);
     }
     this.i++; // ]
-    return { k: 'char', test: (x) => (inRanges(ranges, x) || classes.some((c) => inRanges(c.ranges, x) !== c.negate)) !== negate };
+    // One merged set, negated here: a test costs the same however many escapes the class holds.
+    return { k: 'char', test: setTest(negate ? complement(merged(ranges)) : ranges) };
   }
 }
 

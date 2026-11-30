@@ -164,10 +164,16 @@ export function sameValue(a: Computed, b: Computed, budget: StepBudget): boolean
   }
 }
 
-/** Order of two values of one ordered type (number, text by code unit, boolean, date start); null otherwise. */
-export function compareValues(a: Computed, b: Computed): number | null {
+/**
+ * Order of two values of one ordered type (number, text by code unit, boolean, date start); null
+ * otherwise. A text comparison spends the characters it may read: the shorter text's length.
+ */
+export function compareValues(a: Computed, b: Computed, budget: StepBudget): number | null {
   if (a.t === 'number' && b.t === 'number') return a.v - b.v;
-  if (a.t === 'text' && b.t === 'text') return a.v < b.v ? -1 : a.v > b.v ? 1 : 0;
+  if (a.t === 'text' && b.t === 'text') {
+    spendText(budget, Math.min(a.v.length, b.v.length));
+    return a.v < b.v ? -1 : a.v > b.v ? 1 : 0;
+  }
   if (a.t === 'boolean' && b.t === 'boolean') return Number(a.v) - Number(b.v);
   if (a.t === 'date' && b.t === 'date') return pointMs(a.v.start, a.v.tz) - pointMs(b.v.start, b.v.tz);
   return null;
@@ -203,7 +209,7 @@ export function compare(op: '==' | '!=' | '<' | '<=' | '>' | '>=', a: Computed, 
   }
   if (l.t !== r.t) return typeError(l.t, r);
   if (op === '==' || op === '!=') return { t: 'boolean', v: sameValue(l, r, budget) === (op === '==') };
-  const c = compareValues(l, r);
+  const c = compareValues(l, r, budget);
   if (c === null) return typeError('number', l);
   const v = op === '<' ? c < 0 : op === '<=' ? c <= 0 : op === '>' ? c > 0 : c >= 0;
   return { t: 'boolean', v };

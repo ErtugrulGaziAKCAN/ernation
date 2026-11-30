@@ -588,6 +588,49 @@ describe('formula functions', () => {
     expect(used).toBeLessThan(2_100);
   });
 
+  it('fix round 3: class width, nested keys and text ordering are charged by size (P4-R55)', () => {
+    const steps = (src: string) => {
+      const [v, used] = runSteps(src);
+      return { v, used };
+    };
+    // N1: a class of 94 negated escapes costs one lookup per character, not 94 range scans.
+    const wide = `[^${'\\S'.repeat(94)}]{0,1000}x`;
+    expect(wide.length).toBe(200);
+    const n1 = steps(`test(repeat("\uFEFF", 9999), "${wide}")`);
+    expect(n1.v).toEqual({ t: 'error', code: 'too_complex' });
+    expect(n1.used).toBeLessThan(FORMULA_STEP_BUDGET + 100);
+    expect(run(`test("a \uFEFF", "[^${'\\S'.repeat(94)}]")`)).toEqual(b(true));
+    expect(run(`match("a\u00a0b c", "[^\\S\\D]|\\S")`)).toEqual(list(s('a'), s('b'), s('c')));
+    // N2: a key 450 levels deep around one 99,999-character text is built once and charged by size.
+    const deep = `[repeat("x", 99999)]${'.map([current, 1])'.repeat(450)}`;
+    const once = steps(`let(l, ${deep}, unique(l).length())`);
+    expect(once.v).toEqual(n(1));
+    expect(once.used).toBeGreaterThan(4_000);
+    expect(once.used).toBeLessThan(12_000);
+    const sixty = steps(`let(l, ${deep}, repeat("a", 60).split("").map(unique(l).length()).sum())`);
+    expect(sixty.v).toEqual({ t: 'error', code: 'too_complex' });
+    expect(sixty.used).toBeLessThan(FORMULA_STEP_BUDGET + 2_000);
+    // < <= > >= between texts read them: charged like ==.
+    for (const op of ['a < b', 'a <= b', 'a > b', 'a >= b', 'larger(a, b)', 'smallerEq(a, b)']) {
+      const r = steps(`let(a, repeat("x", 99999) + "y", let(b, repeat("x", 99999) + "z", repeat("a", 9999).split("").map(${op}).length()))`);
+      expect(r.v, op).toEqual({ t: 'error', code: 'too_complex' });
+      expect(r.used, op).toBeLessThan(FORMULA_STEP_BUDGET + 2_000);
+    }
+    expect(run('"abc" < "abd"')).toEqual(b(true));
+    // Other readers: trim scans what it drops; long units, dates and style names are not read.
+    expect(steps('let(t, repeat(" ", 99999), repeat("a", 9999).split("").map(trim(t)).length())').v).toEqual({ t: 'error', code: 'too_complex' });
+    const unit = steps('dateAdd(today(), 1, repeat("x", 99999))');
+    expect(unit.v).toMatchObject({ t: 'error', code: 'type' });
+    expect(unit.used).toBeLessThan(2_000);
+    const date = steps('parseDate(repeat("2", 99999))');
+    expect(date.v).toEqual(EMPTY);
+    expect(date.used).toBeLessThan(2_000);
+    const name = steps('style("a", repeat("x", 99999))');
+    expect(name.v).toEqual({ t: 'text', v: 'a', s: [{ type: 'text', text: 'a', styles: {} }] });
+    expect(name.used).toBeLessThan(2_000);
+    expect(run('style("a", "toString", "b")')).toEqual({ t: 'text', v: 'a', s: [{ type: 'text', text: 'a', styles: { bold: true } }] });
+  });
+
   it('defaultRegistry holds the library', () => {
     for (const name of ['length', 'test', 'style', 'round', 'now', 'sort', 'name', 'map']) expect(defaultRegistry.get(name), name).toBeDefined();
     expect(defaultRegistry.get('now')!.volatile).toBe(true);
