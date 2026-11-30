@@ -2,7 +2,7 @@
 // property type, and matching. Text conditions compare normalizeForSearch forms; dates compare
 // calendar days as the viewer sees them; negative conditions (does_not_equal, does_not_contain)
 // are the opposite of the positive ones, so an empty value meets them.
-import { MAX_TEXT_CHARS, STATUS_GROUPS, type Computed, type FType, type PropertyDef, type StatusConfig } from '../database';
+import { MAX_TEXT_CHARS, STATUS_GROUPS, type Computed, type FType, type Option, type PropertyDef, type StatusConfig } from '../database';
 import { inlineText } from '../database/display';
 import { charCount, isObj } from '../database/schema';
 import { parseDateValue } from '../database/values';
@@ -63,16 +63,21 @@ const strings = (v: unknown): string[] => (Array.isArray(v) ? v.filter((x): x is
 const text = (s: unknown): Cell => (typeof s === 'string' && s !== '' ? { k: 'text', v: s } : EMPTY);
 const ids = (of: 'option' | 'person' | 'page', list: string[]): Cell => (list.length > 0 ? { k: 'ids', of, v: list } : EMPTY);
 
-const optionSets = new WeakMap<PropertyDef, ReadonlySet<string>>();
+// Keyed on the options array itself, not on the property: a property whose options are replaced
+// (a schema edit assigns a new array) never reads the old set.
+const optionSets = new WeakMap<readonly Option[], ReadonlySet<string>>();
+const NO_OPTIONS: ReadonlySet<string> = new Set();
 /**
  * The option ids a select, multi_select or status property defines. A stored id outside them (an
  * option removed from the schema) reads as empty: in filters, and in groups, which read cells here.
  */
 export function optionIdsOf(prop: PropertyDef): ReadonlySet<string> {
-  let set = optionSets.get(prop);
+  if (prop.type !== 'select' && prop.type !== 'multi_select' && prop.type !== 'status') return NO_OPTIONS;
+  const options = prop.config.options;
+  let set = optionSets.get(options);
   if (!set) {
-    set = new Set(prop.type === 'select' || prop.type === 'multi_select' || prop.type === 'status' ? prop.config.options.map((o) => o.id) : []);
-    optionSets.set(prop, set);
+    set = new Set(options.map((o) => o.id));
+    optionSets.set(options, set);
   }
   return set;
 }

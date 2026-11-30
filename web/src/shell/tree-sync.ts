@@ -116,7 +116,8 @@ export function createTreeSync(deps: SyncDeps): TreeSync {
             break;
           }
           cursor.seq = Math.max(cursor.seq, r.seq);
-          if (!r.more || page >= MAX_PAGES_PER_POLL) break;
+          // stop() or a hidden window ends the catch-up between pages.
+          if (!r.more || page >= MAX_PAGES_PER_POLL || !running || deps.activity() === 'hidden') break;
         }
       }
       failures = 0;

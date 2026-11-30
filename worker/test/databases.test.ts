@@ -158,6 +158,10 @@ describe('POST /api/databases', () => {
     expect((await send('POST', `/api/pages/${top}/move`, ali, { parent: { kind: 'page', id: row } })).status).toBe(200);
     let tree = await inTree();
     expect(tree.has(top) || tree.has(child)).toBe(false);
+    // Moved under a page that is itself below a row (the value comes from the new parent at write time).
+    const belowRow = await make(row, 'Satırın sayfası');
+    expect((await send('POST', `/api/pages/${top}/move`, ali, { parent: { kind: 'page', id: belowRow } })).status).toBe(200);
+    expect(await e.DB.prepare('SELECT under_row FROM pages WHERE id = ?').bind(child).first('under_row')).toBe(1);
     // Trashed and restored below the row: still out.
     expect((await send('DELETE', `/api/pages/${top}`, ali)).status).toBe(200);
     expect((await send('POST', `/api/pages/${top}/restore`, ali, {})).status).toBe(200);
@@ -466,6 +470,46 @@ describe('PATCH /api/databases/:id/schema', () => {
     await setProps(row, { [who]: text('Bekleyen, Kapalı, bea@veritabani.test') });
     await ops(ali, db, [{ op: 'change_type', id: who, type: 'people' }]);
     expect(await propsOf(row)).toEqual({ [who]: [bea.id] });
+  });
+
+  it('conversions keep a disabled member: people → text keeps the name, created_by → people keeps the id', async () => {
+    const db = (await createDb(ali, await pageFor([[ali, 'edit']]))).page.id;
+    const gone = crypto.randomUUID();
+    await e.DB.prepare(`INSERT INTO users (id, email, name, role, created_at, disabled_at) VALUES (?, 'ayrilan@veritabani.test', 'Ayrılan Üye', 'member', 1, 1)`).bind(gone).run();
+    const out = await ops(ali, db, [
+      { op: 'add', property: { name: 'Ekip', type: 'people' } },
+      { op: 'add', property: { name: 'Yazan', type: 'created_by' } },
+    ]);
+    const [team, author] = [prop(out.schema, 'Ekip').id, prop(out.schema, 'Yazan').id];
+    const row = await newRow(ali, db, 'Bir');
+    await setProps(row, { [team]: [gone, bea.id] });
+    await e.DB.prepare('UPDATE pages SET created_by = ? WHERE id = ?').bind(gone, row).run();
+    await ops(ali, db, [{ op: 'change_type', id: team, type: 'rich_text' }, { op: 'change_type', id: author, type: 'people' }]);
+    const props = await propsOf(row);
+    const teamText = (props[team] as { text: string }[])[0]!.text;
+    expect(teamText).toContain('Ayrılan Üye');
+    expect(teamText).toContain('Kişi bea@veritabani.test');
+    expect(props[author]).toEqual([gone]);
+  });
+
+  it('a same-type change_type without options keeps the options and the cells; an options list replaces the old one (ids keep an option)', async () => {
+    const db = (await createDb(ali, await pageFor([[ali, 'edit']]))).page.id;
+    const out = await ops(ali, db, [{ op: 'add', property: { name: 'Renk', type: 'select', config: { options: [{ name: 'Mavi' }, { name: 'Sarı' }] } } }]);
+    const renk = prop(out.schema, 'Renk');
+    const mavi = (renk.config as { options: { id: string; name: string }[] }).options.find((o) => o.name === 'Mavi')!.id;
+    const row = await newRow(ali, db, 'Bir');
+    await setProps(row, { [renk.id]: mavi });
+    // N3a: select → select with a config that leaves out options (here only to "retype" it).
+    const same = await ops(ali, db, [{ op: 'change_type', id: renk.id, type: 'select', config: {} }]);
+    expect(prop(same.schema, 'Renk').config).toEqual(renk.config);
+    expect(await propsOf(row)).toEqual({ [renk.id]: mavi });
+    // N3b: a list replaces the options (Notion's API). A rename must carry the option's id; by a new
+    // name alone it is a new option, and the old one leaves its cells.
+    const renamed = await ops(ali, db, [{ op: 'update', id: renk.id, config: { options: [{ id: mavi, name: 'Lacivert' }, { name: 'Sarı' }] } }]);
+    expect((prop(renamed.schema, 'Renk').config as { options: { id: string; name: string }[] }).options.map((o) => [o.id === mavi, o.name])).toEqual([[true, 'Lacivert'], [false, 'Sarı']]);
+    expect(await propsOf(row)).toEqual({ [renk.id]: mavi });
+    await ops(ali, db, [{ op: 'update', id: renk.id, config: { options: [{ name: 'Gök' }] } }]);
+    expect(await propsOf(row)).toEqual({});
   });
 
   it('a rollup through a relation to a database the caller cannot see answers as not found, with nothing about it', async () => {

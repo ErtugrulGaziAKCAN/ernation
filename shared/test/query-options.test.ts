@@ -39,3 +39,18 @@ describe('an option id the schema does not define', () => {
     expect(m.entries.filter((e) => e.group === '').map((e) => e.row.id)).toEqual(['r2', 'r3']);
   });
 });
+
+describe('the option set of a property', () => {
+  it('follows a new options array on the same property object', () => {
+    const p = structuredClone(schema.properties[1]!) as Schema['properties'][number] & { type: 'select' };
+    const one: Schema = { properties: [schema.properties[0]!, p], sub_items: null };
+    const ids = (s: Schema) => {
+      const v = validateQuery(s, { filter: { property: 'renk', condition: 'is_not_empty' } });
+      if (!v.ok) throw new Error('refused');
+      return runQuery(s, rows, v.query, ctx).entries.map((e) => e.row.id);
+    };
+    expect(ids(one)).toEqual(['r1']);
+    p.config = { options: [{ id: 'silinmis', name: 'Geri geldi', color: 'red' }] };
+    expect(ids(one)).toEqual(['r2']);
+  });
+});

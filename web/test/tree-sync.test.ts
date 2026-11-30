@@ -199,6 +199,21 @@ describe('tree sync', () => {
     h.sync.stop();
   });
 
+  it('stop() during a catch-up ends it before the next page', async () => {
+    let h: ReturnType<typeof harness>;
+    const fetchChanges = vi.fn(async (since: number): Promise<Changes> => {
+      if (since >= 12) h.sync.stop(); // the second page arrives after stop()
+      return { epoch: 'e1', seq: since + 2, more: true, changes: [{ seq: since + 1, page_id: 'p', kind: 'row' }, { seq: since + 2, page_id: 'p', kind: 'row' }] };
+    });
+    h = harness({ fetchChanges });
+    h.sync.start();
+    await flush();
+    await vi.advanceTimersByTimeAsync(FOCUSED_MS);
+    expect(fetchChanges.mock.calls.map(([since]) => since)).toEqual([10, 12]);
+    await vi.advanceTimersByTimeAsync(FOCUSED_MS * 3);
+    expect(fetchChanges).toHaveBeenCalledTimes(2);
+  });
+
   it('refetches the tree when the epoch changes (the log was reset)', async () => {
     const fetchChanges = vi.fn(async () => noChanges(1, 'e2'));
     const fetchTree = vi.fn().mockResolvedValueOnce(tree(10)).mockResolvedValue(tree(1, 'e2'));

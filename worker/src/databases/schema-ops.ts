@@ -159,6 +159,7 @@ type Work = {
 };
 
 type DbRead = { id: string; schema: string; views: string; version: number; title: string; trashed_at: number | null; locked: number; r: number; uid_prefix?: string | null };
+type UserRead = { id: string; name: string; email: string; status: string; disabled_at: number | null };
 type RowRead = {
   id: string; created_at: number; created_by: string; edited_at: number; edited_by: string; unique_num: number | null; props: string | null; computed: string | null;
 };
@@ -277,8 +278,9 @@ export async function updateSchema(
       ).bind(dbId, JSON.stringify(retyped), by.id),
     );
     at.users = extra.length;
-    // People conversions match only accounts people can pick: active, not pending (spec §7), not disabled.
-    extra.push(d1.prepare(`SELECT id, name, email FROM users WHERE status = 'active' AND disabled_at IS NULL`));
+    // Every account: a cell keeps a disabled member's name (display, ids). Only text → people
+    // picks among the active ones (convertRows).
+    extra.push(d1.prepare(`SELECT id, name, email, status, disabled_at FROM users`));
   }
   if (prefixes.size > 0) {
     at.prefixes = extra.length;
@@ -307,7 +309,7 @@ export async function updateSchema(
     }
   }
   const titles = new Map(((at.titles >= 0 ? res[at.titles]?.results : []) as { id: string; title: string }[]).map((t) => [t.id, t.title]));
-  const users = (at.users >= 0 ? res[at.users]?.results ?? [] : []) as { id: string; name: string; email: string }[];
+  const users = (at.users >= 0 ? res[at.users]?.results ?? [] : []) as UserRead[];
   const takenPrefixes = new Set(((at.prefixes >= 0 ? res[at.prefixes]?.results : []) as { uid_prefix: string }[]).map((p) => p.uid_prefix));
 
   const plan = { twoWayTargets: new Set<string>(), numberRows: false };
@@ -472,7 +474,7 @@ type Ctx = {
   work: Map<string, Work>;
   rows: Map<string, RowWork>;
   titles: ReadonlyMap<string, string>;
-  users: { id: string; name: string; email: string }[];
+  users: UserRead[];
   by: Caller;
   plan: { twoWayTargets: Set<string>; numberRows: boolean };
   opTouched: Set<string>;
@@ -629,7 +631,9 @@ function applyOp(o: SchemaOp, ctx: Ctx): void {
       if (o.id === 'title') stop('title_property_fixed');
       const from = need(A.schema, o.id);
       if (o.type === 'title') stop('title_property_fixed');
-      const config = { ...(o.config ?? (o.type === from.type ? from.config : {})) } as Record<string, unknown>;
+      // The same type merges its config over the old one, as `update` does: a config that leaves
+      // out `options` keeps the options and the cells (N3a).
+      const config = (o.type === from.type ? { ...(from.config as object), ...(o.config ?? {}) } : { ...(o.config ?? {}) }) as Record<string, unknown>;
       if (o.type === 'relation') {
         // A relation keeps its database, as `update` rules (its values are pages of that database).
         if (from.type === 'relation' && config.target !== from.config.target) stop('invalid_schema');
@@ -641,7 +645,10 @@ function applyOp(o: SchemaOp, ctx: Ctx): void {
         const other = partnerOf(ctx, A, from);
         if (other) dropProperty(other.target, other.prop.id);
       }
-      if (o.type === from.type) keepOptionIds(from, config);
+      if (o.type === from.type) {
+        keepOptionIds(from, config);
+        if (from.type === 'status') fitStatus(from.config, config);
+      }
       const before = structuredClone(from);
       const def = normalised(ctx, { id: from.id, name: from.name, type: o.type, config, ...(from.description ? { description: from.description } : {}) });
       if (def.type === 'unique_id' && before.type !== 'unique_id') ctx.plan.numberRows = true;
@@ -784,7 +791,12 @@ function convertRows(ctx: Ctx, from: PropertyDef, to: PropertyDef): void {
   const optionsByName = new Map<string, Option>();
   const hasOptions = to.type === 'select' || to.type === 'multi_select' || to.type === 'status';
   if (hasOptions) for (const o of to.config.options) optionsByName.set(o.name, o);
-  const cctx: ConvertCtx = { newId: randomId, users: ctx.users, optionsByName, titles: ctx.titles };
+  // Matching names to people (text → people) picks only active, enabled accounts (spec §7: pending
+  // ones are seen nowhere); every other conversion reads names and ids of every account, so a
+  // disabled member's name or a disabled creator survives.
+  const picksByName = to.type === 'people' && from.type !== 'created_by' && from.type !== 'last_edited_by';
+  const users = picksByName ? ctx.users.filter((u) => u.status === 'active' && u.disabled_at === null) : ctx.users;
+  const cctx: ConvertCtx = { newId: randomId, users, optionsByName, titles: ctx.titles };
   const created: Option[] = [];
   for (const r of ctx.rows.values()) {
     const c = convertValue(from, to, sourceValue(from, r), cctx);
