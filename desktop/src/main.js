@@ -299,6 +299,8 @@ if (!app.requestSingleInstanceLock()) {
 
   app.whenReady().then(() => {
     if (process.platform === 'win32') app.setAppUserModelId('app.ernation.desktop');
+    // About ErNation shows the shell version, so a self-update is visible there.
+    app.setAboutPanelOptions({ applicationName: 'ErNation', applicationVersion: app.getVersion(), copyright: 'GPL-3.0' });
     lockDownSession();
     buildMenu();
     createWindow();
