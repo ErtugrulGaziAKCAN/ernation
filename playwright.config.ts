@@ -32,6 +32,8 @@ export default defineConfig({
     { name: 'i18n', testMatch: 'i18n.spec.ts', dependencies: ['settings'], use: { ...devices['Desktop Chrome'], viewport: { width: 1280, height: 800 } } },
     // mcp.spec.ts (Task 17): the AI connector's OAuth flow as the owner, after the owner is back in Turkish.
     { name: 'mcp', testMatch: 'mcp.spec.ts', dependencies: ['i18n'], use: { ...devices['Desktop Chrome'], viewport: { width: 1280, height: 800 } } },
+    // signup.spec.ts (plan 2, Task 4): self sign-up, approval and rejection, closing sign-up, the legal pages.
+    { name: 'signup', testMatch: 'signup.spec.ts', dependencies: ['mcp'], use: { ...devices['Desktop Chrome'], viewport: { width: 1280, height: 800 } } },
   ],
   webServer: {
     command: 'node e2e/serve.mjs',

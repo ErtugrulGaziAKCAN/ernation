@@ -1,0 +1,67 @@
+{
+  "name": "ernation-desktop",
+  "productName": "ErNation",
+  "version": "0.1.0",
+  "description": "ErNation desktop app: a thin Electron shell around the ErNation web app",
+  "main": "src/main.js",
+  "author": "ErNation",
+  "license": "GPL-3.0-or-later",
+  "private": true,
+  "scripts": {
+    "start": "electron .",
+    "test": "node --test \"test/*.test.js\"",
+    "dist:mac": "electron-builder --mac zip --universal",
+    "dist:win": "electron-builder --win nsis zip --x64"
+  },
+  "devDependencies": {
+    "electron": "45.2.2",
+    "electron-builder": "26.18.0"
+  },
+  "build": {
+    "appId": "app.ernation.desktop",
+    "productName": "ErNation",
+    "artifactName": "ErNation-${version}-${os}-${arch}.${ext}",
+    "directories": {
+      "output": "dist",
+      "buildResources": "build"
+    },
+    "files": [
+      "src/**/*",
+      "build/icon.png",
+      "package.json"
+    ],
+    "mac": {
+      "category": "public.app-category.productivity",
+      "icon": "build/icon.icns",
+      "identity": "-",
+      "hardenedRuntime": false,
+      "target": [
+        {
+          "target": "zip",
+          "arch": [
+            "universal"
+          ]
+        }
+      ]
+    },
+    "win": {
+      "icon": "build/icon.ico",
+      "signExecutable": false
+    },
+    "nsis": {
+      "oneClick": true,
+      "perMachine": false,
+      "runAfterFinish": true,
+      "createDesktopShortcut": true,
+      "shortcutName": "ErNation"
+    },
+    "protocols": [
+      {
+        "name": "ErNation",
+        "schemes": [
+          "ernation"
+        ]
+      }
+    ]
+  }
+}

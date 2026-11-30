@@ -1,5 +1,6 @@
 import { env, SELF } from 'cloudflare:test';
 import { describe, expect, it } from 'vitest';
+import { createPendingUser } from '../src/auth/signup';
 import { b64url, BOOT, ORIGIN, sha256Hex } from './helpers';
 
 // Own file: these tests need a database with no users (one DB per test file).
@@ -25,6 +26,35 @@ async function rawBootstrapInvite(email: string) {
 const userCount = async () => (await env.DB.prepare('SELECT COUNT(*) AS n FROM users').first<{ n: number }>())!.n;
 
 describe('bootstrap invites', () => {
+  it('sign-up is refused while no active owner exists (password and Google), and a bootstrap invite is not a sign-up', async () => {
+    const res = await post('/auth/signup', { email: 'early@example.test', name: 'Erken', key: rand32(), salt: b64url(crypto.getRandomValues(new Uint8Array(16))) });
+    expect(res.status).toBe(403);
+    expect(((await res.json()) as { code: string }).code).toBe('signup_closed');
+    const viaGoogle = await createPendingUser(env.DB, { email: 'early-g@example.test', name: 'Erken', pwSalt: null, pwHash: null, googleSub: 'sub-early', via: 'google' }, '192.0.2.1');
+    expect(viaGoogle).toEqual({ ok: false, reason: 'closed' });
+    expect(await userCount()).toBe(0);
+
+    // The first-owner link is used through /join (or Google), never claimed by a password sign-up.
+    await bootstrapInvite('boot-signup@example.test');
+    const claim = await post('/auth/signup', { email: 'boot-signup@example.test', name: 'X', key: rand32(), salt: b64url(crypto.getRandomValues(new Uint8Array(16))) });
+    expect(claim.status).toBe(409);
+    expect(((await claim.json()) as { code: string }).code).toBe('invite_use_link');
+    expect(await userCount()).toBe(0);
+    await env.DB.exec('DELETE FROM invites;');
+  });
+
+  it('a pending request left from before setup does not block the bootstrap invite', async () => {
+    await env.DB.prepare(`INSERT INTO users (id, email, name, role, created_at, status, signup_via) VALUES (?1, 'squat@example.test', 'x', 'guest', 1, 'pending', 'password')`)
+      .bind(crypto.randomUUID()).run();
+    const token = await bootstrapInvite('real-owner@example.test');
+    const joined = await join(token, 'Sahip');
+    expect(joined.status).toBe(200);
+    expect(((await joined.json()) as { user: { role: string } }).user.role).toBe('owner');
+    // Now an active owner exists: a second bootstrap invite is refused.
+    expect((await post('/auth/invite', { email: 'again@example.test' }, { 'x-bootstrap': BOOT })).status).toBe(403);
+    await env.DB.exec('DELETE FROM sessions; DELETE FROM teamspace_members; DELETE FROM users; DELETE FROM invites;');
+  });
+
   it('two parallel joins with two live bootstrap invites make one owner', async () => {
     const a = await rawBootstrapInvite('race-a@example.test');
     const b = await rawBootstrapInvite('race-b@example.test');

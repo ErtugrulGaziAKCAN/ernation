@@ -16,6 +16,7 @@ Conversation with the owner is in Turkish; code, comments, commit messages and t
 | `web/test` | Web unit tests (i18n shape, contrast, models) |
 | `e2e/` | Playwright against `wrangler dev` with a fresh local D1 |
 | `integrations/claude-plugin`, `.claude-plugin/marketplace.json` | Claude Code plugin: the connector + the `ernation` skill |
+| `desktop/` | Electron shell (its own npm package, CommonJS, not an npm workspace): `src/` (main process, `updates.js` updater, URL rules), `test/` (`node --test`), `build/` (icons), `scripts/` (`release.sh` = `release-check.sh` + `release-build.sh mac|win` + `release-publish.sh`, `next-version.mjs`) |
 | `docs/superpowers/specs/2026-11-29-ernation-design.md` | The design spec (the source of truth; read the section you touch) |
 | `docs/superpowers/specs/2026-11-29-ernation-notion-parity.md` | Notion parity list and visual design values |
 | `docs/superpowers/plans/` | Implementation plans and tasks |
@@ -31,6 +32,11 @@ npm run build -w web        # the web bundle (wrangler also runs it before dev/d
 npm run e2e                 # Playwright: builds web, starts wrangler dev on a fresh local D1, runs e2e/*.spec.ts
 npm run sweep               # the app-wide UI sweep: every screen × light/dark × tr/en × 3 sizes → e2e/.sweep/index.html
 npm run dev                 # wrangler dev for manual checks
+npm ci --prefix desktop     # the desktop shell has its own lockfile
+npm test --prefix desktop   # desktop unit tests (node --test)
+npm start --prefix desktop  # run the shell (ERNATION_URL=http://localhost:8787 for a local Worker)
+npm run dist:mac --prefix desktop   # / dist:win: local unsigned builds into desktop/dist
+sh desktop/scripts/release.sh --dry-run   # prints the next version and asset names; CI publishes on push to main under desktop/
 ```
 
 Before every commit: `npm test`, `npm run typecheck`, `npm run build -w web` and `npm run e2e` must pass. The e2e run fails on any console error or any HTTP answer ≥ 400 that a spec did not list as expected (`createWatch` in `e2e/helpers.ts`): add a narrow allow-list entry only for an answer the test provokes on purpose. When the app-wide UI sweep exists (`npm run sweep`, Plan 1 Task 18), run it for UI changes and add new screens to `e2e/sweep/screens.ts`.

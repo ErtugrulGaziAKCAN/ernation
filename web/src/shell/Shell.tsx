@@ -9,6 +9,7 @@ import { SettingsWindow } from '../settings/Settings';
 import { TeamspaceWindows } from '../teamspaces/TeamspaceWindows';
 import { Toasts } from '../ui/toast';
 import { createPage } from './actions';
+import { DesktopUpdateBar } from './DesktopUpdateBar';
 import { Sidebar } from './Sidebar';
 import { sidebarLayout } from './sidebar-prefs';
 import { recentsStore } from './recents-store';
@@ -105,6 +106,7 @@ export function Shell({ user }: { user: User }) {
   return (
     <div className="app">
       <Tabs model={model} />
+      <DesktopUpdateBar />
       <div className="app-body">
         {!layout.collapsed && model && <Sidebar user={user} model={model} activePageId={active.pageId} />}
         {layout.collapsed && peek && model && (

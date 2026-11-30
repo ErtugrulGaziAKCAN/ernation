@@ -29,15 +29,16 @@ const COLUMNS = 't.id, t.name, t.icon, t.description, t.access, t.is_default, t.
 
 /**
  * Join every live default teamspace as a member: for the batch that inserts
- * user `userId` (a no-op unless that user exists and is not a guest).
+ * user `userId` (a no-op unless that user exists and is not a guest, and
+ * `guard`, an SQL condition without parameters, holds).
  */
-export function addToDefaultTeamspaces(db: D1Database, userId: string): D1PreparedStatement[] {
+export function addToDefaultTeamspaces(db: D1Database, userId: string, guard = '1'): D1PreparedStatement[] {
   return [
     db.prepare(
       `INSERT OR IGNORE INTO teamspace_members (teamspace_id, user_id, role, position)
        SELECT t.id, ?1, 'member', 0 FROM teamspaces t
        WHERE t.is_default = 1 AND t.archived_at IS NULL
-         AND EXISTS (SELECT 1 FROM users WHERE id = ?1 AND role <> 'guest')`,
+         AND EXISTS (SELECT 1 FROM users WHERE id = ?1 AND role <> 'guest') AND (${guard})`,
     ).bind(userId),
   ];
 }
@@ -247,12 +248,13 @@ export async function putMember(db: D1Database, me: AuthUser, id: string, b: Rec
   const userId = typeof b.user_id === 'string' && UUID.test(b.user_id) ? b.user_id : fail(400, 'invalid_person');
   const role = b.role === 'owner' || b.role === 'member' ? b.role : fail(400, 'invalid_role');
   const l = await load(db, me, id, [
-    db.prepare('SELECT role, disabled_at FROM users WHERE id = ?').bind(userId),
+    db.prepare('SELECT role, disabled_at, status FROM users WHERE id = ?').bind(userId),
     db.prepare('SELECT role FROM teamspace_members WHERE teamspace_id = ? AND user_id = ?').bind(id, userId),
   ]);
   requireManage(l);
-  const target = l.extra[0]?.results[0] as { role: string; disabled_at: number | null } | undefined;
+  const target = l.extra[0]?.results[0] as { role: string; disabled_at: number | null; status: string } | undefined;
   if (!target || target.disabled_at !== null) fail(400, 'invalid_person');
+  if (target.status === 'pending') fail(409, 'account_pending_approval');
   if (target.role === 'guest') fail(400, 'guest_not_in_teamspace');
   const [r] = await db.batch([
     db.prepare(

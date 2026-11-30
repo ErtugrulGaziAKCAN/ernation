@@ -38,9 +38,20 @@ npx wrangler kv namespace create OAUTH_KV --config worker/wrangler.jsonc
 Google Cloud Console › APIs & Services:
 
 1. **OAuth consent screen** (izin ekranı): User type **External**, uygulama adı `ErNation`, destek e-postası sizin adresiniz. Kapsamlar yalnız `openid`, `email`, `profile`: bunlar hassas değildir, Google doğrulaması gerekmez.
-2. İzin ekranını **yayınlayın** ("Publish app", durum "In production"). Yayınlamazsanız ekran "Testing" durumunda kalır ve yalnız **Test users** listesine eklenen hesaplar giriş yapabilir; o durumda her ekip üyesini oraya ekleyin. ErNation yine yalnız daveti olan e-postaları içeri alır; izin ekranının açık olması kimseye hesap açmaz.
+2. İzin ekranını **yayınlayın** ("Publish app", durum "In production"). Yayınlamazsanız ekran "Testing" durumunda kalır ve yalnız **Test users** listesine eklenen hesaplar giriş yapabilir; o durumda her ekip üyesini oraya ekleyin. İzin ekranının açık olması kimseye erişim vermez: davetsiz biri ErNation'da yalnız onay bekleyen bir katılma isteği açabilir.
 3. **Credentials › Create credentials › OAuth client ID**: tür **Web application**, Authorized redirect URI:
    `https://ernation.chairman-atlas.workers.dev/auth/google/callback`
+
+**Hedef durum: yayınlanmış izin ekranı.** Canlıya geçişte proje sahibi izin ekranını yayınlar ("Publish app", durum "In production"); o zamana kadar ekran "Testing"dedir. Adımlar: izin ekranının **Branding** sayfasına aşağıdaki alanları girin, kaydedin, sonra **Audience › Publish app** deyin. Ana sayfa JavaScript'siz de gizlilik ve koşullar bağlantılarını gösterir (Google'ın ana sayfa denetimi). Alanlar:
+
+| Alan | Değer |
+|---|---|
+| Uygulama ana sayfası | `https://ernation.chairman-atlas.workers.dev` |
+| Gizlilik politikası | `https://ernation.chairman-atlas.workers.dev/gizlilik` |
+| Hizmet koşulları | `https://ernation.chairman-atlas.workers.dev/kosullar` |
+| Authorized domains | `chairman-atlas.workers.dev` |
+
+**Kayıt ve onay:** yeni biri Google ile ya da e-posta + parolayla kayıt olur; hesap **bekleyen** durumda açılır ve çalışma alanını göremez. Sahip ya da üyelik yöneticisi **Ayarlar › Kişiler › Katılma istekleri** bölümünden isteği rolüyle (üye ya da misafir; sahip rolünü yalnız sahip verir) onaylar ya da reddeder. Sahip kayıtları **Ayarlar › Çalışma alanı** bölümünden kapatabilir; kapalıyken yalnız davetliler girer. Bir IP adresinden günde en çok 5 kayıt yapılabilir, en çok 50 istek aynı anda beklemede olur, 30 gün onaylanmayan istek silinir. Daveti olan biri Google ile girerse davet uygulanır; şifreyle katılacaksa davet bağlantısını kullanır (kayıt formu onu oraya yönlendirir). İlk sahip kurulum davetini kullanana kadar kayıt kapalıdır.
 
 ## 3. Gizli değerler (Worker secrets)
 
@@ -84,6 +95,8 @@ Cloudflare › Workers & Pages › **ernation** › Settings › **Build**:
 | Build command | boş (wrangler'ın `build.command`'ı `web/`'i derler) |
 | Deploy command | `npx wrangler d1 migrations apply ernation --remote --config worker/wrangler.jsonc && npx wrangler deploy --config worker/wrangler.jsonc` |
 | Non-production branch builds | kapalı |
+
+Bağlantı kuruldu: `ernation` Worker'ı GitHub deposuna bağlı; `main`'e her push yukarıdaki dağıtım komutuyla yayınlanır, elle dağıtım gerekmez.
 
 Dağıtım komutu önce yeni göçleri canlı D1'e uygular, sonra Worker'ı yayınlar; göç başarısız olursa yeni kod yayınlanmaz.
 
@@ -152,3 +165,25 @@ Uçtan uca test takımı canlıda koşmaz (hesaplar açar, ayarları değiştiri
 ## 8. Kotalar
 
 Ücretsiz plan sınırları ve ölçülen satır okumaları tasarım belgesinin §12 bölümündedir (`docs/superpowers/specs/2026-11-29-ernation-design.md`). Kenar çubuğu, pencere odaktayken 10 sn'de, görünür ama odak dışındayken 60 sn'de bir değişiklik sorar, gizliyken hiç sormaz; boştaki bir soru 5 satır okur. Günlük zamanlanmış görev (03:17 UTC) 30 günü geçen çöpü, süresi dolmuş oturumları, bir günden eski giriş denemesi kayıtlarını, geçmiş günlerin istemci kaydı sayaçlarını (`register_quota`) ve 30 günden önce kaldırılmış ya da 60 gündür kullanılmayan AI bağlantısı kayıtlarını (`oauth_grants`) siler. Her temizlik ayrı çalışır: biri hata verirse diğerleri yine yapılır, hata Worker günlüğüne yazılır ve görev başarısız görünür.
+
+## 9. Masaüstü uygulaması
+
+Mac ve Windows uygulaması canlı siteyi (`https://ernation.chairman-atlas.workers.dev`) saran ince bir Electron kabuğudur; veri yine Cloudflare'dedir.
+
+**Kurulum.** <https://github.com/ErtugrulGaziAKCAN/ernation/releases/latest> sayfasından indirin.
+
+- macOS: `ErNation-<sürüm>-mac-universal.zip` dosyasını açın, `ErNation.app`'i **açmadan önce** Applications'a taşıyın. İndirilenler klasöründen açılan karantinalı bir uygulamayı macOS geçici, salt okunur bir kopyadan çalıştırır (App Translocation); o durumda kendi kendini güncelleyemez.
+- Windows: `ErNation-<sürüm>-win-x64.exe` kurulum dosyasını çalıştırın (kurulumsuz kullanım için `ErNation-<sürüm>-win-x64.zip`).
+
+**İmzasız uyarıları.** Uygulama Apple ya da Microsoft sertifikasıyla imzalı değildir (ücretli geliştirici hesabı gerekmez); Mac paketi yalnız yerel (ad-hoc) imzalıdır. macOS ilk açılışta "açılamıyor" diyebilir. macOS 15 ve sonrasında sağ tık › **Open** yolu kaldırıldı; şunlardan birini yapın:
+
+1. Uyarıyı kapatın, **System Settings › Privacy & Security** sayfasının altındaki ErNation satırında **Open Anyway** deyin, parolanızı girip yeniden **Open** deyin.
+2. Ya da Terminal'de karantina işaretini kaldırın: `xattr -dr com.apple.quarantine /Applications/ErNation.app`
+
+Windows SmartScreen "Windows protected your PC" derse **More info › Run anyway**.
+
+**Giriş.** Google ile girişte uygulama sistem tarayıcısını açar; Google'ın kuralı gereği giriş gömülü pencerede yapılmaz. Giriş bitince tarayıcı sizi uygulamaya geri getirir (`ernation://` bağlantısı). E-posta + parola girişi doğrudan uygulama içinde çalışır.
+
+**Güncelleme.** Uygulama GitHub Releases'te yeni bir sürüm bulursa paketi indirir, GitHub'ın verdiği SHA-256 özetiyle doğrular ve üstte bir güncelleme çubuğu gösterir; **Yeniden başlat ve güncelle** ile yenilenir.
+
+**Sürüm yayınlama.** `main`'e `desktop/` altında bir değişiklik push'layınca `.github/workflows/desktop-release.yml` çalışır. Dört iş vardır: `version` (Ubuntu) testleri koşar, `desktop/scripts/release-check.sh` ile sıradaki sürümü bulur (`package.json` sürümü; etiketi alınmışsa ya da daha yüksek etiket varsa en yüksek etiketin yaması + 1) ve denetler (commit `main`'in ucu mu, release/etiket zaten var mı); `mac` (macos-latest) ad-hoc imzalı evrensel zip'i, `win` (windows-latest) kurulum dosyasıyla zip'i derler (`release-build.sh mac|win`; exe'nin simgesi ve sürüm bilgileri yazılır, sertifika olmadığı için imzalanmaz); `release` ikisinin dosyalarını indirip tam bu üç dosyayla `v<sürüm>` etiketli GitHub release'i açar (`release-publish.sh`). Mevcut bir release ya da etiket asla silinmez ya da ezilmez. Minor/major artırmak için `desktop/package.json` sürümünü elle yükseltin. Elle yayınlamak (CI çalışmazsa, bir Mac'te): `main`'in ucundayken `sh desktop/scripts/release.sh`; aynı üç adımı sırayla çalıştırır (`--dry-run` yalnız sürümü ve dosya adlarını yazar; başka bir argüman reddedilir). Yerelde geliştirme: `npm ci --prefix desktop`, `npm test --prefix desktop`, `npm start --prefix desktop`.

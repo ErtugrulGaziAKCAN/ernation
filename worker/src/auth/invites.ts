@@ -15,10 +15,15 @@ export const inviteUrl = (origin: string, token: string) => `${origin}/join#${to
 
 /** created_by of the first-owner invite (made with the Worker's BOOTSTRAP_SECRET). */
 export const BOOTSTRAP = 'bootstrap';
+/**
+ * The accounts that end the bootstrap phase: active ones only, so a pending
+ * request (or a leftover from before setup) cannot brick a fresh install (R12).
+ */
+export const ACTIVE_USERS = `SELECT 1 FROM users WHERE status = 'active'`;
 
 /**
  * Store a new invite unless the email already has an account (or, for the
- * bootstrap invite, unless any account exists). A new bootstrap invite voids
+ * bootstrap invite, unless an active account exists). A new bootstrap invite voids
  * earlier unused ones, so at most one first-owner link is live. Returns the raw
  * token, or null when the condition stopped it. One D1 call; only the token's
  * SHA-256 is stored.
@@ -26,7 +31,7 @@ export const BOOTSTRAP = 'bootstrap';
 export async function createInvite(db: D1Database, inv: InviteInput, mode: 'invite' | 'bootstrap'): Promise<string | null> {
   const token = randomToken();
   const now = Date.now();
-  const guard = mode === 'bootstrap' ? 'NOT EXISTS (SELECT 1 FROM users)' : 'NOT EXISTS (SELECT 1 FROM users WHERE email = ?2)';
+  const guard = mode === 'bootstrap' ? `NOT EXISTS (${ACTIVE_USERS})` : 'NOT EXISTS (SELECT 1 FROM users WHERE email = ?2)';
   const insert = db
     .prepare(
       `INSERT INTO invites (token_hash, email, role, page_id, level, created_by, expires_at, id)
@@ -35,7 +40,7 @@ export async function createInvite(db: D1Database, inv: InviteInput, mode: 'invi
     .bind(await sha256Hex(token), inv.email, inv.role, inv.pageId, inv.level, inv.createdBy, now + INVITE_MS, crypto.randomUUID());
   if (mode === 'invite') return (await insert.run()).meta.changes === 1 ? token : null;
   const [, res] = await db.batch([
-    db.prepare('UPDATE invites SET used_at = ?1 WHERE created_by = ?2 AND used_at IS NULL AND NOT EXISTS (SELECT 1 FROM users)')
+    db.prepare(`UPDATE invites SET used_at = ?1 WHERE created_by = ?2 AND used_at IS NULL AND NOT EXISTS (${ACTIVE_USERS})`)
       .bind(now, BOOTSTRAP),
     insert,
   ]);
@@ -51,11 +56,11 @@ export async function createReset(db: D1Database, email: string, createdBy: stri
   const token = randomToken();
   const now = Date.now();
   const [, res] = await db.batch([
-    db.prepare('UPDATE invites SET used_at = ?1 WHERE email = ?2 AND used_at IS NULL AND EXISTS (SELECT 1 FROM users WHERE email = ?2)')
+    db.prepare('UPDATE invites SET used_at = ?1 WHERE email = ?2 AND used_at IS NULL AND EXISTS (SELECT 1 FROM users WHERE email = ?2 AND status = \'active\')')
       .bind(now, email),
     db.prepare(
       `INSERT INTO invites (token_hash, email, role, created_by, expires_at, id)
-       SELECT ?1, email, role, ?2, ?3, ?5 FROM users WHERE email = ?4`,
+       SELECT ?1, email, role, ?2, ?3, ?5 FROM users WHERE email = ?4 AND status = 'active'`,
     ).bind(await sha256Hex(token), createdBy, now + INVITE_MS, email, crypto.randomUUID()),
   ]);
   return res?.meta.changes === 1 ? token : null;
@@ -67,10 +72,10 @@ type InviteRow = {
 };
 
 // Every write of a claim runs only while invite ?h is still unused and
-// unexpired, and a bootstrap invite only while no account other than ?u exists.
+// unexpired, and a bootstrap invite only while no active account other than ?u exists.
 const live = (h: number, n: number, u: number) =>
   `token_hash = ?${h} AND used_at IS NULL AND expires_at > ?${n}
-   AND (created_by <> '${BOOTSTRAP}' OR NOT EXISTS (SELECT 1 FROM users WHERE id <> ?${u}))`;
+   AND (created_by <> '${BOOTSTRAP}' OR NOT EXISTS (${ACTIVE_USERS} AND id <> ?${u}))`;
 const valid = (h: number, n: number, u: number) => `EXISTS (SELECT 1 FROM invites WHERE ${live(h, n, u)})`;
 
 export type ClaimResult =
@@ -143,7 +148,7 @@ export async function joinInvite(
   const now = Date.now();
   const inv = await db
     .prepare(
-      `SELECT i.email, i.role, i.page_id, i.expires_at, i.used_at, i.created_by, EXISTS (SELECT 1 FROM users) AS has_users,
+      `SELECT i.email, i.role, i.page_id, i.expires_at, i.used_at, i.created_by, EXISTS (${ACTIVE_USERS}) AS has_users,
               u.id AS user_id, u.name AS user_name, u.role AS user_role, u.created_at AS user_created_at, u.disabled_at
        FROM invites i LEFT JOIN users u ON u.email = i.email WHERE i.token_hash = ?`,
     )
@@ -152,7 +157,7 @@ export async function joinInvite(
   if (!inv) fail(404, 'invite_invalid');
   if (inv.used_at !== null) fail(410, 'invite_used');
   if (inv.expires_at <= now) fail(410, 'invite_expired');
-  // A first-owner link works only while there are no accounts at all.
+  // A first-owner link works only while there is no active account.
   if (inv.created_by === BOOTSTRAP && inv.has_users) fail(410, 'bootstrap_invite_stale');
 
   const pwHash = await hashKey(input.key);

@@ -89,3 +89,23 @@ it('runs each purge on its own: one failing is logged, the others still run, the
   expect((await real.prepare('SELECT COUNT(*) AS n FROM register_quota WHERE day = ?').bind(yesterday).first('n'))).toBe(0);
   expect((await real.prepare(`SELECT COUNT(*) AS n FROM sessions WHERE token_hash = 'gone'`).first('n'))).toBe(0);
 });
+
+it('purges pending sign-up requests older than 30 days; keeps younger ones and active accounts', async () => {
+  const now = Date.now();
+  const add = (id: string, status: string, age: number) =>
+    env.DB.prepare(
+      `INSERT INTO users (id, email, name, role, created_at, status, signup_via) VALUES (?1, ?2, 'X', 'guest', ?3, ?4, ?5)`,
+    ).bind(id, `${id}@cron.test`, now - age, status, status === 'pending' ? 'password' : null);
+  await env.DB.batch([
+    add('p-old', 'pending', 31 * DAY),
+    add('p-new', 'pending', 29 * DAY),
+    add('a-old', 'active', 90 * DAY),
+    env.DB.prepare(`INSERT INTO sessions (token_hash, user_id, created_at, expires_at, last_seen_at) VALUES ('p-old-s', 'p-old', ?1, ?2, ?1)`).bind(now, now + DAY),
+  ]);
+
+  await worker.scheduled(createScheduledController({ scheduledTime: now, cron: '17 3 * * *' }), env as never);
+
+  const ids = (await env.DB.prepare(`SELECT id FROM users WHERE id IN ('p-old', 'p-new', 'a-old') ORDER BY id`).all<{ id: string }>()).results.map((r) => r.id);
+  expect(ids).toEqual(['a-old', 'p-new']);
+  expect(await env.DB.prepare(`SELECT 1 FROM sessions WHERE token_hash = 'p-old-s'`).first()).toBeNull();
+});

@@ -317,7 +317,7 @@ test('layout matches the parity values at 1280x800 and 1920x1080; light, dark an
   const bg = () => owner.evaluate(() => [getComputedStyle(document.body).backgroundColor, getComputedStyle(document.querySelector('[data-testid="sidebar"]')!).backgroundColor]);
   // The theme lives in Ayarlar > Tercihler and is saved to the account (users.prefs, Task 13).
   const pick = async (label: string) => {
-    await sidebar(owner).getByRole('button', { name: 'Ayarlar', exact: true }).click();
+    await sidebar(owner).getByRole('button', { name: /^Ayarlar(, .+)?$/ }).click();
     const settings = owner.getByRole('dialog', { name: 'Ayarlar' });
     await settings.getByRole('tab', { name: 'Tercihler' }).click();
     const saved = owner.waitForResponse((r) => r.request().method() === 'PATCH' && r.url().includes('/api/users/') && r.ok());

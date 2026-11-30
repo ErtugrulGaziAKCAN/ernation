@@ -38,7 +38,7 @@ async function open(browser: Browser, who: string) {
 }
 
 const settings = (page: Page) => page.getByRole('dialog', { name: 'Ayarlar' });
-const settingsRow = (page: Page) => sidebar(page).getByRole('button', { name: 'Ayarlar', exact: true });
+const settingsRow = (page: Page) => sidebar(page).getByRole('button', { name: /^Ayarlar(, .+)?$/ });
 async function openSettings(page: Page, tab: string) {
   await settingsRow(page).click();
   await expect(settings(page)).toBeVisible();

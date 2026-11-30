@@ -4,8 +4,10 @@ import type { AppEnv } from '../env';
 import { decodeBase64url, fromBase64url, randomToken, sha256, textEqual, toBase64url } from './crypto';
 import type { GoogleRefusal } from '@ernation/shared';
 import { cleanName, errorBody, normalizeEmail, type Role } from './http';
-import { BOOTSTRAP, claimInviteForNewUser } from './invites';
+import { ACTIVE_USERS, BOOTSTRAP, claimInviteForNewUser } from './invites';
+import { setDesktopFlowCookie } from './desktop';
 import { newSession, setSessionCookie } from './session';
+import { createPendingUser } from './signup';
 
 // Google sign-in (spec §7): OpenID Connect authorization code flow with PKCE
 // S256, state and nonce. Only an email that already has an account, or has a
@@ -50,14 +52,20 @@ const enc = new TextEncoder();
 const utf8Strict = new TextDecoder('utf-8', { fatal: true, ignoreBOM: false });
 const redirectUri = (c: Context) => `${new URL(c.req.url).origin}/auth/google/callback`;
 
-type Flow = { state: string; nonce: string; verifier: string; next: string };
+/**
+ * `dstate` is set when the desktop app started the flow (start?desktop=1): its
+ * own random state, which the browser hands back to the app with the one-time
+ * code (auth/desktop.ts), so the app only redeems a code it asked for.
+ */
+type Flow = { state: string; nonce: string; verifier: string; next: string; dstate: string | null };
 
-/** The ern_oauth cookie: state.nonce.verifier.base64url(next). */
+/** The ern_oauth cookie: state.nonce.verifier.base64url(next), plus .dstate for the desktop app. */
 function readFlow(raw: string | undefined): Flow | null {
   const parts = raw?.split('.');
-  if (parts?.length !== 4) return null;
-  const [state, nonce, verifier, next] = parts as [string, string, string, string];
+  if (parts?.length !== 4 && parts?.length !== 5) return null;
+  const [state, nonce, verifier, next, dstate] = parts as [string, string, string, string, string | undefined];
   if (!fromBase64url(state, 32) || !fromBase64url(nonce, 32) || !fromBase64url(verifier, 32)) return null;
+  if (dstate !== undefined && !fromBase64url(dstate, 32)) return null;
   const nextBytes = decodeBase64url(next, Math.ceil((MAX_NEXT * 4) / 3));
   if (!nextBytes) return null;
   let text: string;
@@ -66,13 +74,17 @@ function readFlow(raw: string | undefined): Flow | null {
   } catch {
     return null;
   }
-  return { state, nonce, verifier, next: safeNext(text) };
+  return { state, nonce, verifier, next: safeNext(text), dstate: dstate ?? null };
 }
 
 google.get('/start', async (c) => {
   c.header('Cache-Control', 'no-store');
   const clientId = c.env.GOOGLE_CLIENT_ID;
   if (!clientId || !c.env.GOOGLE_CLIENT_SECRET) return c.redirect('/login?error=google-kapali', 302);
+  // The desktop app's own state: 32 random bytes in base64url, or the request is not the app's.
+  const dstate = c.req.query('desktop') === '1' ? (c.req.query('dstate') ?? '') : null;
+  // This runs in the system browser: a sign-in page with a message, not raw JSON.
+  if (dstate !== null && !fromBase64url(dstate, 32)) return c.redirect('/login?error=google-hata', 302);
   const state = randomToken();
   const nonce = randomToken();
   const verifier = randomToken();
@@ -88,12 +100,15 @@ google.get('/start', async (c) => {
     code_challenge_method: 'S256',
     prompt: 'select_account',
   });
-  const value = `${state}.${nonce}.${verifier}.${toBase64url(enc.encode(next))}`;
+  const value = `${state}.${nonce}.${verifier}.${toBase64url(enc.encode(next))}${dstate ? `.${dstate}` : ''}`;
   c.header('Set-Cookie', `${OAUTH_COOKIE}=${value}; ${OAUTH_ATTRS}; Max-Age=${OAUTH_MAX_AGE_S}`, { append: true });
   return c.redirect(`${AUTH_URL}?${q}`, 302);
 });
 
-type UserRow = { id: string; email: string; name: string; role: Role; google_sub: string | null; disabled_at: number | null };
+type UserRow = {
+  id: string; email: string; name: string; role: Role; google_sub: string | null; disabled_at: number | null;
+  status: 'active' | 'pending'; signup_via: 'password' | 'google' | null;
+};
 
 google.get('/callback', async (c) => {
   c.header('Cache-Control', 'no-store');
@@ -126,13 +141,13 @@ google.get('/callback', async (c) => {
   const now = Date.now();
   const [jwksRow, userRes, inviteRes] = await db.batch<Record<string, unknown>>([
     db.prepare('SELECT value FROM meta WHERE key = ?').bind(JWKS_META),
-    db.prepare('SELECT id, email, name, role, google_sub, disabled_at FROM users WHERE email = ?').bind(email),
+    db.prepare('SELECT id, email, name, role, google_sub, disabled_at, status, signup_via FROM users WHERE email = ?').bind(email),
     // Several live invites for one email: the widest role wins (a later guest
     // invite must not downgrade a pending member invite), then the newest.
     db.prepare(
       `SELECT token_hash, page_id FROM invites
        WHERE email = ?1 AND used_at IS NULL AND expires_at > ?2
-         AND (created_by <> ?3 OR NOT EXISTS (SELECT 1 FROM users))
+         AND (created_by <> ?3 OR NOT EXISTS (${ACTIVE_USERS}))
        ORDER BY CASE role WHEN 'owner' THEN 0 WHEN 'membership_admin' THEN 1 WHEN 'member' THEN 2 ELSE 3 END,
                 expires_at DESC, token_hash
        LIMIT 1`,
@@ -151,11 +166,26 @@ google.get('/callback', async (c) => {
     // Account takeover guard: once linked, only that Google account signs in.
     if (user.google_sub !== null && user.google_sub !== sub) return refuse('google-hesap-farkli');
     const session = await newSession(db, user.id, 'web', now);
+    // R11: a pending password request for this email, made by anyone who typed it
+    // in, is not proof of the address; the verified Google owner takes the row
+    // over: the password goes, every earlier session ends, the Google name stays.
+    const takeover = user.status === 'pending' && user.google_sub === null && user.signup_via === 'password';
+    const link = takeover
+      ? [
+          db.prepare(
+            `UPDATE users SET google_sub = ?2, pw_hash = NULL, pw_salt = NULL, signup_via = 'google', name = ?3
+             WHERE id = ?1 AND status = 'pending' AND google_sub IS NULL AND signup_via = 'password'`,
+          ).bind(user.id, sub, cleanName(claims.name) ?? user.name),
+          db.prepare('DELETE FROM sessions WHERE user_id = ?1 AND (SELECT google_sub FROM users WHERE id = ?1) = ?2').bind(user.id, sub),
+        ]
+      : [
+          db.prepare('UPDATE users SET google_sub = ?2 WHERE id = ?1 AND google_sub IS NULL').bind(user.id, sub),
+          db.prepare('DELETE FROM sessions WHERE user_id = ? AND expires_at <= ?').bind(user.id, now),
+        ];
     let inserted: D1Result | undefined;
     try {
       [, , inserted] = await db.batch([
-        db.prepare('UPDATE users SET google_sub = ?2 WHERE id = ?1 AND google_sub IS NULL').bind(user.id, sub),
-        db.prepare('DELETE FROM sessions WHERE user_id = ? AND expires_at <= ?').bind(user.id, now),
+        ...link,
         // The session exists only if, after the link, the account is still enabled and linked to this sub.
         db.prepare(
           `INSERT INTO sessions (token_hash, user_id, created_at, expires_at, last_seen_at, client)
@@ -172,13 +202,30 @@ google.get('/callback', async (c) => {
     sessionToken = session.token;
   } else {
     const inv = inviteRes?.results[0] as { token_hash: string; page_id: string | null } | undefined;
-    if (!inv) return refuse('davet-yok');
     const name = cleanName(claims.name) ?? cleanName(email.slice(0, email.indexOf('@'))) ?? email;
-    const r = await claimInviteForNewUser(db, { hash: inv.token_hash, email, pageId: inv.page_id }, { name, pwSalt: null, pwHash: null, googleSub: sub }, now);
-    if (!r.ok) return refuse(r.reason === 'sub_taken' ? 'google-hesap-farkli' : 'davet-kullanilmis');
-    sessionToken = r.sessionToken;
+    if (!inv) {
+      // No account and no invite: self sign-up, a pending account (spec §7).
+      const p = await createPendingUser(
+        db,
+        { email, name, pwSalt: null, pwHash: null, googleSub: sub, via: 'google' },
+        c.req.header('CF-Connecting-IP') ?? 'unknown',
+        now,
+      );
+      if (!p.ok) return refuse(p.reason === 'closed' ? 'kayit-kapali' : p.reason === 'limited' ? 'kayit-sinirli' : 'google-hesap-farkli');
+      sessionToken = p.sessionToken;
+    } else {
+      const r = await claimInviteForNewUser(db, { hash: inv.token_hash, email, pageId: inv.page_id }, { name, pwSalt: null, pwHash: null, googleSub: sub }, now);
+      if (!r.ok) return refuse(r.reason === 'sub_taken' ? 'google-hesap-farkli' : 'davet-kullanilmis');
+      sessionToken = r.sessionToken;
+    }
   }
   setSessionCookie(c, sessionToken);
+  // From the desktop app: this browser session hands the app a one-time code (auth/desktop.ts),
+  // once, within 2 minutes (the ern_desktop cookie binds /handoff to this callback).
+  if (flow.dstate) {
+    setDesktopFlowCookie(c, flow.dstate);
+    return c.redirect(`/auth/desktop/handoff?dstate=${flow.dstate}`, 302);
+  }
   return c.redirect(flow.next, 302);
 });
 

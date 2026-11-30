@@ -1,6 +1,6 @@
 import { Hono } from 'hono';
 import { cleanLabel, fail } from '../auth/http';
-import { isAgent, requireUser, type AuthUser, type User } from '../auth/session';
+import { isAgent, requireUser, type AuthUser, type StatusUser, type User } from '../auth/session';
 import type { AppEnv } from '../env';
 
 // OAuth connections ("Bağlı uygulamalar", Settings › Connections; spec §8).
@@ -40,11 +40,11 @@ export async function userFromGrant(db: D1Database, userId: string, grantId: str
          AND user_id IN (SELECT id FROM users WHERE disabled_at IS NULL)`,
     ).bind(grantId, userId, now, now - USED_AFTER_MS),
     db.prepare(
-      `SELECT u.id, u.email, u.name, u.role, g.client_name FROM oauth_grants g JOIN users u ON u.id = g.user_id
+      `SELECT u.id, u.email, u.name, u.role, u.status, g.client_name FROM oauth_grants g JOIN users u ON u.id = g.user_id
        WHERE g.id = ?1 AND g.user_id = ?2 AND g.revoked_at IS NULL AND u.disabled_at IS NULL`,
     ).bind(grantId, userId),
   ]);
-  const row = found?.results[0] as (User & { client_name: string }) | undefined;
+  const row = found?.results[0] as (StatusUser & { client_name: string }) | undefined;
   if (!row) return null;
   const { client_name, ...user } = row;
   return { ...user, via: 'oauth', connection: { id: `o:${grantId}`, label: connectionLabel(client_name) } };

@@ -129,15 +129,16 @@ export async function putShare(db: D1Database, me: AuthUser, pageId: string, bod
   if (userId !== null && !UUID.test(userId)) fail(400, 'invalid_person');
 
   const lookup = email
-    ? db.prepare('SELECT id FROM users WHERE email = ? AND disabled_at IS NULL').bind(email)
-    : db.prepare('SELECT id FROM users WHERE id = ? AND disabled_at IS NULL').bind(userId ?? '');
+    ? db.prepare('SELECT id, status FROM users WHERE email = ? AND disabled_at IS NULL').bind(email)
+    : db.prepare('SELECT id, status FROM users WHERE id = ? AND disabled_at IS NULL').bind(userId ?? '');
   const pending = db.prepare(
     `SELECT EXISTS (SELECT 1 FROM invites WHERE email = ?1 AND used_at IS NULL AND expires_at > ?2 AND role <> 'guest') AS n`,
   ).bind(email ?? '', Date.now());
   const { access, extra } = await pageAccess(db, me, pageId, [lookup, pending]);
   const shareable = requireShareable(access);
   const { page } = shareable;
-  const found = extra[0]?.results[0] as { id: string } | undefined;
+  const found = extra[0]?.results[0] as { id: string; status: string } | undefined;
+  if (found?.status === 'pending') fail(409, 'account_pending_approval');
   const isPrivate = page.space_kind === 'private';
 
   let principal: string;

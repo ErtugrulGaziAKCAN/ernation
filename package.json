@@ -16,12 +16,15 @@
     "deploy": "wrangler deploy --config worker/wrangler.jsonc",
     "build": "npm run build -w web",
     "e2e": "playwright test",
-    "sweep": "playwright test -c playwright.sweep.config.ts"
+    "sweep": "playwright test -c playwright.sweep.config.ts",
+    "icons": "node scripts/build-icons.mjs"
   },
   "devDependencies": {
     "@axe-core/playwright": "4.14.0",
     "@playwright/test": "1.65.1",
+    "@resvg/resvg-js": "2.6.2",
     "axe-core": "4.14.0",
+    "png2icons": "2.0.1",
     "typescript": "7.0.2",
     "wrangler": "4.162.0"
   }

@@ -101,7 +101,7 @@ test('register, sign in, allow on the consent page, exchange the code, call tool
 });
 
 test('Settings › Connections lists the app; removing it ends the connection at once', async () => {
-  await sidebar(page).getByRole('button', { name: 'Ayarlar', exact: true }).click();
+  await sidebar(page).getByRole('button', { name: /^Ayarlar(, .+)?$/ }).click();
   const settings = page.getByRole('dialog', { name: 'Ayarlar' });
   await settings.getByRole('tab', { name: 'Bağlantılar' }).click();
   const row = settings.locator(`[data-testid="connected-app-row"][data-name="${CLIENT}"]`);

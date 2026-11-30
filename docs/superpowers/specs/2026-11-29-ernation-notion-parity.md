@@ -24,17 +24,17 @@ Sütunlar:
 | Aşama | `1` = Notion'u bırakma sürümü · `2` = sonraki sürümler · `Kapsam dışı` |
 | Plan | Aşama 1 için plan numarası (aşağıda) · Aşama 2 için `10+` · kapsam dışı için `—` |
 
-Aşama 1 planları:
+Aşama 1 planları (sıra: tasarım spec'i §16, 2026-11-30 güncellemesi):
 
 | Plan | Kapsam |
 |---|---|
 | 1 | Temel: giriş, roller, teamspace'ler, izin motoru, paylaşım menüsü, sayfa ağacı, kenar çubuğu bölümleri, sekmeler, çöp kutusu API'si, dağıtım |
-| 2 | Veritabanı motoru: alanlar, ilişkiler, formüller, roll-up, filtre/sıralama/gruplama motoru, alt öğeler |
-| 3 | Veritabanı görünümleri ve satır sayfası |
-| 4 | Editör ve birlikte düzenleme: bloklar, slash menüsü, kısayollar, sayfa seçenekleri, sürüm geçmişi |
-| 5 | Yorumlar, bahsetmeler, Gelen Kutusu, arama, geri bağlantılar |
-| 6 | MCP ve Atlas |
-| 7 | Masaüstü |
+| 2 | Erişim ve masaüstü: kayıt + onay, gizlilik/koşullar sayfaları, Google'ın yayına alınması, uygulama ikonu, Mac/Windows uygulaması + güncelleyici + GitHub Releases |
+| 3 | Editör ve birlikte düzenleme: bloklar, slash menüsü, kısayollar, sayfa seçenekleri, sürüm geçmişi |
+| 4 | Veritabanı motoru: alanlar, ilişkiler, formüller, roll-up, filtre/sıralama/gruplama motoru, alt öğeler |
+| 5 | Veritabanı görünümleri ve satır sayfası |
+| 6 | Yorumlar, bahsetmeler, Gelen Kutusu, arama, geri bağlantılar, şablonlar, içe-dışa aktarma |
+| 7 | Atlas ve `/chairman-memory` |
 | 8 | Notion'dan taşıma |
 | 9 | Yedek ve sağlamlaştırma |
 
@@ -62,8 +62,8 @@ Tasarım spec'i bu matrise göre güncellendi (2026-11-29): izinler, paylaşım,
 | Sayfa ekleme (+) | Çağrıldığı bölümde ya da sayfanın altında yeni sayfa; ⌘/Ctrl+N | evet | 1 | 1 |
 | Kenar çubuğu genişliği | Sağ kenar sürüklenerek ayarlanır | hayır | 1 | 1 |
 | Kenar çubuğunu daraltma | `<<` düğmesi ya da ⌘/Ctrl+\; daraltılınca üzerine gelince açılır | hayır | 1 | 1 |
-| Gelen Kutusu düğmesi | Kenar çubuğunun üstünde; gizlenemez, taşınamaz | hayır | 1 | 5 |
-| Arama düğmesi | Arama penceresini açar (⌘/Ctrl+K veya P) | evet | 1 | 5 |
+| Gelen Kutusu düğmesi | Kenar çubuğunun üstünde; gizlenemez, taşınamaz | hayır | 1 | 6 |
+| Arama düğmesi | Arama penceresini açar (⌘/Ctrl+K veya P) | evet | 1 | 6 |
 | Ayarlar girişi | Tercihler, hesap ve çalışma alanı ayarları | hayır | 1 | 1 |
 | Çöp kutusu girişi | Silinen sayfalar; aranabilir, geri yüklenebilir | evet | 1 | 1 |
 | Üst yol (breadcrumb) | Sayfanın üstte yol gösterimi; "Kilitli" etiketi burada; ⌘/Ctrl+Shift+U bir üst seviye | hayır | 1 | 1 |
@@ -159,21 +159,21 @@ Tasarım spec'i bu matrise göre güncellendi (2026-11-29): izinler, paylaşım,
 
 | Özellik | Notion davranışı | Bizde kullanılıyor | Aşama | Plan |
 |---|---|---|---|---|
-| Sayfa simgesi: emoji | Emoji seçici; rastgele emoji; kaldırma | evet | 1 | 4 |
-| Sayfa simgesi: simge kümesi | Renk seçilebilen hazır simgeler (bizde Lucide/Phosphor) | evet | 1 | 4 |
-| Sayfa simgesi: görsel | Yükleme ya da bağlantı; yaklaşık 280×280 px önerilir | hayır | 1 | 4 |
-| Kapak | Galeri, yükleme veya bağlantı; en az 1.500 px genişlik önerilir; veritabanı sayfalarında da var | hayır | 1 | 4 |
-| Yazı tipi | Sayfa başına Varsayılan, Serif, Mono | hayır | 1 | 4 |
-| Küçük metin | Sayfa başına aç/kapa; yazı boyutunu küçültür | hayır | 1 | 4 |
-| Tam genişlik | Sayfa başına aç/kapa; genel varsayılan yok | evet | 1 | 4 |
-| Yorum gösterim seçenekleri | Sayfa tartışmalarını aç/kapa; satır içi yorumlar metnin yanında ya da simge olarak | hayır | 1 | 5 |
+| Sayfa simgesi: emoji | Emoji seçici; rastgele emoji; kaldırma | evet | 1 | 3 |
+| Sayfa simgesi: simge kümesi | Renk seçilebilen hazır simgeler (bizde Lucide/Phosphor) | evet | 1 | 3 |
+| Sayfa simgesi: görsel | Yükleme ya da bağlantı; yaklaşık 280×280 px önerilir | hayır | 1 | 3 |
+| Kapak | Galeri, yükleme veya bağlantı; en az 1.500 px genişlik önerilir; veritabanı sayfalarında da var | hayır | 1 | 3 |
+| Yazı tipi | Sayfa başına Varsayılan, Serif, Mono | hayır | 1 | 3 |
+| Küçük metin | Sayfa başına aç/kapa; yazı boyutunu küçültür | hayır | 1 | 3 |
+| Tam genişlik | Sayfa başına aç/kapa; genel varsayılan yok | evet | 1 | 3 |
+| Yorum gösterim seçenekleri | Sayfa tartışmalarını aç/kapa; satır içi yorumlar metnin yanında ya da simge olarak | hayır | 1 | 6 |
 | Sayfayı çoğaltma | Bloklar, medya ve alt sayfalarla kopya | hayır | 1 | 1 |
 | Sayfayı taşıma | Sayfa menüsünden ya da kenar çubuğunda sürükleyerek | evet | 1 | 1 |
-| Sayfa bağlantısını kopyalama | ⌘/Ctrl+L | hayır | 1 | 4 |
-| Sayfa içinde bul | ⌘/Ctrl+F | hayır | 1 | 4 |
-| Geri bağlantılar | Bu sayfaya bahsetme/bağlantı veren sayfalar; görsel bağlantısı geri bağlantı oluşturmaz | evet | 1 | 5 |
-| Gerçek zamanlı birlikte düzenleme | Düzenlemeler ve yorumlar canlı görünür; blok kilidi yok, son değişiklik kazanır; eş zamanlı kişi sınırı yok | hayır | 1 | 4 |
-| Varlık göstergesi (presence) | Diğerlerinin baktığı/düzenlediği blokta avatar; avatara tıklayınca oraya gider | hayır | 1 | 4 |
+| Sayfa bağlantısını kopyalama | ⌘/Ctrl+L | hayır | 1 | 3 |
+| Sayfa içinde bul | ⌘/Ctrl+F | hayır | 1 | 3 |
+| Geri bağlantılar | Bu sayfaya bahsetme/bağlantı veren sayfalar; görsel bağlantısı geri bağlantı oluşturmaz | evet | 1 | 6 |
+| Gerçek zamanlı birlikte düzenleme | Düzenlemeler ve yorumlar canlı görünür; blok kilidi yok, son değişiklik kazanır; eş zamanlı kişi sınırı yok | hayır | 1 | 3 |
+| Varlık göstergesi (presence) | Diğerlerinin baktığı/düzenlediği blokta avatar; avatara tıklayınca oraya gider | hayır | 1 | 3 |
 | Sağdaki ana hat | 2+ başlıklı sayfada sağda başlık listesi; aç/kapa | hayır | 2 | 10+ |
 | Özel emoji kitaplığı | Yüklenen görseller çalışma alanı emojisi olur | hayır | 2 | 10+ |
 | Kelime ve karakter sayısı | Seçili bloklar ve sayfa için sayım | hayır | 2 | 10+ |
@@ -187,35 +187,35 @@ Tasarım spec'i bu matrise göre güncellendi (2026-11-29): izinler, paylaşım,
 
 | Özellik | Notion davranışı | Bizde kullanılıyor | Aşama | Plan |
 |---|---|---|---|---|
-| Metin | Varsayılan blok; Enter yeni blok, Shift+Enter blok içinde satır sonu | evet | 1 | 4 |
-| Başlık 1–3 | Üç seviye; `#`, `##`, `###` ya da `/h1–h3` | evet | 1 | 4 |
-| Açılır başlık 1–3 | Herhangi bir başlık açılır yapılabilir; tek tek açılır/kapanır | hayır | 1 | 4 |
-| Yapılacak | `[]` + boşluk; ⌘/Ctrl+Enter işaretler | evet | 1 | 4 |
-| Madde işaretli liste | `*`, `-` veya `+` + boşluk; Tab ile iç içe | evet | 1 | 4 |
-| Numaralı liste | `1.`, `a.` veya `i.` + boşluk (sayı, harf, Roma) | evet | 1 | 4 |
-| Açılır liste | `>` + boşluk; ⌘/Ctrl+Enter açar/kapar | hayır | 1 | 4 |
-| Alıntı | `"` + boşluk | hayır | 1 | 4 |
-| Callout | Simgeli ve arka plan renkli kutu; Markdown'a HTML olarak çıkar | evet | 1 | 4 |
-| Ayraç | `---` ya da `/div`; sürüklenebilir | evet | 1 | 4 |
-| Kod bloğu | Aranabilir dil seçici, satır sarma, kopyala düğmesi, başlık | evet | 1 | 4 |
-| Mermaid diyagramı | Kod bloğunda Mermaid dili; diyagram önizlemesi | evet | 1 | 4 |
-| Blok denklemi | KaTeX ile LaTeX alt kümesi; `aligned` var, `align` yok; ⌘/Ctrl+Enter ile biter | hayır | 1 | 4 |
-| Basit tablo | Düz metin ızgara; başlık satırı/sütunu, renkler, birleştirme, sütun genişliği, sayfaya sığdırma | evet | 1 | 4 |
-| Basit tabloyu veritabanına çevirme | Basit tablo veritabanı olur | hayır | 1 | 4 |
-| Sütunlar | Bloğu yanına sürükleyince sütun oluşur; sayı sınırı yok; telefonda alt alta | evet | 1 | 4 |
-| İçindekiler bloğu | Sayfa başlıklarını girintili listeler; tıklayınca o başlığa gider | hayır | 1 | 4 |
-| Yol (breadcrumb) bloğu | Sayfanın üst sayfa zincirini blok olarak gösterir | hayır | 1 | 4 |
-| Sayfaya bağlantı bloğu | Başka sayfaya giden, alt sayfaya benzeyen satır | hayır | 1 | 4 |
-| Alt sayfa | Sayfa içinde sayfa; klasör yok, hiyerarşi alt sayfalarla | evet | 1 | 4 |
-| Görsel | Yükleme ya da bağlantı; boyutlandırma, hizalama, başlık, alt metin, bağlantı, tam ekran, indirme | evet | 1 | 4 |
-| Video | MP4 yükleme ve oynatıcı | hayır | 1 | 4 |
-| Ses | MP3/WAV/OGG yükleme | hayır | 1 | 4 |
-| Dosya | Her tür dosya; depolama kotasına sayılır | evet | 1 | 4 |
-| PDF | Yükleme ya da bağlantı; sayfa içinde görüntüleyici | hayır | 1 | 4 |
-| Web yer imi | Bağlantıdan başlık, açıklama ve adresli kart; yapıştırırken "yer imi olarak" seçeneği | hayır | 1 | 4 |
-| Medya bloğu işlemleri | Yorum, değiştirme, silme, sürükleme, sütuna taşıma | evet | 1 | 4 |
-| Dosya boyutu sınırı | Notion'da ücretsiz 5 MB, ücretli 5 GB/dosya; bizde ayarlanabilir sınır | evet | 1 | 4 |
-| Blok rengi | Bazı bloklarda metin ya da arka plan rengi; callout'ta özel varsayılan | evet | 1 | 4 |
+| Metin | Varsayılan blok; Enter yeni blok, Shift+Enter blok içinde satır sonu | evet | 1 | 3 |
+| Başlık 1–3 | Üç seviye; `#`, `##`, `###` ya da `/h1–h3` | evet | 1 | 3 |
+| Açılır başlık 1–3 | Herhangi bir başlık açılır yapılabilir; tek tek açılır/kapanır | hayır | 1 | 3 |
+| Yapılacak | `[]` + boşluk; ⌘/Ctrl+Enter işaretler | evet | 1 | 3 |
+| Madde işaretli liste | `*`, `-` veya `+` + boşluk; Tab ile iç içe | evet | 1 | 3 |
+| Numaralı liste | `1.`, `a.` veya `i.` + boşluk (sayı, harf, Roma) | evet | 1 | 3 |
+| Açılır liste | `>` + boşluk; ⌘/Ctrl+Enter açar/kapar | hayır | 1 | 3 |
+| Alıntı | `"` + boşluk | hayır | 1 | 3 |
+| Callout | Simgeli ve arka plan renkli kutu; Markdown'a HTML olarak çıkar | evet | 1 | 3 |
+| Ayraç | `---` ya da `/div`; sürüklenebilir | evet | 1 | 3 |
+| Kod bloğu | Aranabilir dil seçici, satır sarma, kopyala düğmesi, başlık | evet | 1 | 3 |
+| Mermaid diyagramı | Kod bloğunda Mermaid dili; diyagram önizlemesi | evet | 1 | 3 |
+| Blok denklemi | KaTeX ile LaTeX alt kümesi; `aligned` var, `align` yok; ⌘/Ctrl+Enter ile biter | hayır | 1 | 3 |
+| Basit tablo | Düz metin ızgara; başlık satırı/sütunu, renkler, birleştirme, sütun genişliği, sayfaya sığdırma | evet | 1 | 3 |
+| Basit tabloyu veritabanına çevirme | Basit tablo veritabanı olur | hayır | 1 | 3 |
+| Sütunlar | Bloğu yanına sürükleyince sütun oluşur; sayı sınırı yok; telefonda alt alta | evet | 1 | 3 |
+| İçindekiler bloğu | Sayfa başlıklarını girintili listeler; tıklayınca o başlığa gider | hayır | 1 | 3 |
+| Yol (breadcrumb) bloğu | Sayfanın üst sayfa zincirini blok olarak gösterir | hayır | 1 | 3 |
+| Sayfaya bağlantı bloğu | Başka sayfaya giden, alt sayfaya benzeyen satır | hayır | 1 | 3 |
+| Alt sayfa | Sayfa içinde sayfa; klasör yok, hiyerarşi alt sayfalarla | evet | 1 | 3 |
+| Görsel | Yükleme ya da bağlantı; boyutlandırma, hizalama, başlık, alt metin, bağlantı, tam ekran, indirme | evet | 1 | 3 |
+| Video | MP4 yükleme ve oynatıcı | hayır | 1 | 3 |
+| Ses | MP3/WAV/OGG yükleme | hayır | 1 | 3 |
+| Dosya | Her tür dosya; depolama kotasına sayılır | evet | 1 | 3 |
+| PDF | Yükleme ya da bağlantı; sayfa içinde görüntüleyici | hayır | 1 | 3 |
+| Web yer imi | Bağlantıdan başlık, açıklama ve adresli kart; yapıştırırken "yer imi olarak" seçeneği | hayır | 1 | 3 |
+| Medya bloğu işlemleri | Yorum, değiştirme, silme, sürükleme, sütuna taşıma | evet | 1 | 3 |
+| Dosya boyutu sınırı | Notion'da ücretsiz 5 MB, ücretli 5 GB/dosya; bizde ayarlanabilir sınır | evet | 1 | 3 |
+| Blok rengi | Bazı bloklarda metin ya da arka plan rengi; callout'ta özel varsayılan | evet | 1 | 3 |
 | Senkronize blok | Kopyaları her yerde aynı kalır; 10'dan çok kopyada orijinali silmek hepsini siler | hayır | 2 | 10+ |
 | Sekme bloğu | Sekmeli içerik bloğu; içinde yalnız paragraf | hayır | 2 | 10+ |
 | Görsel kırpma ve maske | Kırpma ve daire gibi şekil maskesi | hayır | 2 | 10+ |
@@ -230,21 +230,21 @@ Tasarım spec'i bu matrise göre güncellendi (2026-11-29): izinler, paylaşım,
 
 | Özellik | Notion davranışı | Bizde kullanılıyor | Aşama | Plan |
 |---|---|---|---|---|
-| Kalın | `**x**` ya da ⌘/Ctrl+B | evet | 1 | 4 |
-| İtalik ve üstü çizili | `*x*`, `~x~`; ⌘/Ctrl+I, ⌘/Ctrl+Shift+S | hayır | 1 | 4 |
-| Altı çizili | ⌘/Ctrl+U; Markdown karşılığı yok | hayır | 1 | 4 |
-| Satır içi kod | `` `x` `` ya da ⌘/Ctrl+E | evet | 1 | 4 |
-| Bağlantı | ⌘/Ctrl+K; seçili metne URL yapıştırınca bağlantı olur | evet | 1 | 4 |
-| Yumuşak satır sonu | Shift+Enter; tablo hücresinde ve alan metninde de | evet | 1 | 4 |
-| Metin rengi ve vurgu | 10 metin, 10 arka plan rengi; seçim araç çubuğundan ya da `/renk` | hayır | 1 | 4 |
-| Son rengi yeniden uygulama | ⌘/Ctrl+Shift+H | hayır | 1 | 4 |
-| Satır içi denklem | `$$...$$` ya da ⌘/Ctrl+Shift+E; kopyalayınca LaTeX kaynağı | hayır | 1 | 4 |
-| Satır içi emoji | `:` ile emoji araması | hayır | 1 | 4 |
-| Seçim araç çubuğu | Biçim, renk, bağlantı, yorum, denklem, dönüştür | hayır | 1 | 4 |
-| `[[` ile sayfa bağlantısı | Yazarken sayfa arar, bağlantı ekler | hayır | 1 | 4 |
-| Kişi bahsetme | `@ad`; Gelen Kutusu'na düşer; erişimi olmayan bildirim almaz | hayır | 1 | 5 |
-| Sayfa bahsetme | `@sayfa`; satır içi bağlantı, başlık değişince güncellenir, geri bağlantı oluşturur | evet | 1 | 5 |
-| Tarih bahsetme | `@bugün`, `@tarih`; göreli sözcükler (bugün/yarın/dün) kendini günceller | evet | 1 | 5 |
+| Kalın | `**x**` ya da ⌘/Ctrl+B | evet | 1 | 3 |
+| İtalik ve üstü çizili | `*x*`, `~x~`; ⌘/Ctrl+I, ⌘/Ctrl+Shift+S | hayır | 1 | 3 |
+| Altı çizili | ⌘/Ctrl+U; Markdown karşılığı yok | hayır | 1 | 3 |
+| Satır içi kod | `` `x` `` ya da ⌘/Ctrl+E | evet | 1 | 3 |
+| Bağlantı | ⌘/Ctrl+K; seçili metne URL yapıştırınca bağlantı olur | evet | 1 | 3 |
+| Yumuşak satır sonu | Shift+Enter; tablo hücresinde ve alan metninde de | evet | 1 | 3 |
+| Metin rengi ve vurgu | 10 metin, 10 arka plan rengi; seçim araç çubuğundan ya da `/renk` | hayır | 1 | 3 |
+| Son rengi yeniden uygulama | ⌘/Ctrl+Shift+H | hayır | 1 | 3 |
+| Satır içi denklem | `$$...$$` ya da ⌘/Ctrl+Shift+E; kopyalayınca LaTeX kaynağı | hayır | 1 | 3 |
+| Satır içi emoji | `:` ile emoji araması | hayır | 1 | 3 |
+| Seçim araç çubuğu | Biçim, renk, bağlantı, yorum, denklem, dönüştür | hayır | 1 | 3 |
+| `[[` ile sayfa bağlantısı | Yazarken sayfa arar, bağlantı ekler | hayır | 1 | 3 |
+| Kişi bahsetme | `@ad`; Gelen Kutusu'na düşer; erişimi olmayan bildirim almaz | hayır | 1 | 6 |
+| Sayfa bahsetme | `@sayfa`; satır içi bağlantı, başlık değişince güncellenir, geri bağlantı oluşturur | evet | 1 | 6 |
+| Tarih bahsetme | `@bugün`, `@tarih`; göreli sözcükler (bugün/yarın/dün) kendini günceller | evet | 1 | 6 |
 | Grup bahsetme | `@grup`; üzerine gelince en çok 10 üye gösterir | hayır | 2 | 10+ |
 | Hatırlatıcı | `@remind` + gün/saat; zamanı gelince Gelen Kutusu'na düşer | hayır | 2 | 10+ |
 
@@ -252,49 +252,49 @@ Tasarım spec'i bu matrise göre güncellendi (2026-11-29): izinler, paylaşım,
 
 | Özellik | Notion davranışı | Bizde kullanılıyor | Aşama | Plan |
 |---|---|---|---|---|
-| Slash menüsü: blok ekleme | `/` + ad; sık kullanılanlar üste çıkar; gruplu liste, yazdıkça süzülür | hayır | 1 | 4 |
-| Slash menüsü: eylemler | `/delete`, `/duplicate` gibi komutlar o bloğa uygulanır | hayır | 1 | 4 |
-| Slash menüsü: renkler | `/red`, `/red background`, `/default` | hayır | 1 | 4 |
-| `+` düğmesi | Boş satırın solunda; blok ekleme menüsü | hayır | 1 | 4 |
-| `@` menüsü | Kişi, sayfa, tarih, hatırlatıcı | evet | 1 | 4 |
-| Blok tutamacı menüsü | Dönüştür, renk, bloğa bağlantı, çoğalt, taşı, sil, yorum | hayır | 1 | 4 |
-| Sürükle-bırak | Blok, tablo satırı ve kart taşıma; Alt/Option ile çoğaltma; yana bırakınca sütun | hayır | 1 | 4 |
-| Dönüştür (turn into) | Metin türleri arasında, sayfaya, açılır başlığa, denkleme | hayır | 1 | 4 |
-| Bloğa bağlantı | Belirli bloğa çapa bağlantısı | hayır | 1 | 4 |
-| Seçim modeli | Kenar boşluğundan blok seçimi, blok içinden bloklar arası metin seçimi, Esc ile blok seçimi | hayır | 1 | 4 |
-| Markdown satır başı kısayolları | `*`/`-`/`+`, `[]`, `1.`/`a.`/`i.`, `#`–`###`, `>`, `"`, `---` | hayır | 1 | 4 |
-| Markdown satır içi kısayolları | `**`, `*`, `` ` ``, `~` | hayır | 1 | 4 |
-| Markdown yapıştırma | Yapıştırılan Markdown bloklara çevrilir; ⌘/Ctrl+Shift+V düz metin | hayır | 1 | 4 |
-| URL yapıştırma seçenekleri | Bağlantı, bahsetme, yer imi ya da gömme seçimi (gömme Aşama 2) | hayır | 1 | 4 |
-| Geri al / yinele | ⌘/Ctrl+Z, ⌘/Ctrl+Shift+Z | hayır | 1 | 4 |
-| Kısmi metin kopyala/yapıştır | Paragraf, liste ve callout'lar arası metin parçası kopyalama | hayır | 1 | 4 |
-| Kısayollar: metin biçimi | B, I, U, Shift+S, E, K, Shift+H, Shift+E, Shift+M (⌘/Ctrl ile) | hayır | 1 | 4 |
-| Kısayollar: blok türü | ⌘+Option / Ctrl+Shift + 0–9: metin, başlıklar, yapılacak, madde, numara, açılır, kod, sayfa | hayır | 1 | 4 |
-| Kısayollar: seçim ve taşıma | Esc, ⌘/Ctrl+A, Shift+ok, Shift+tık, ⌘/Ctrl+Shift+ok ile blok taşıma | hayır | 1 | 4 |
-| Kısayollar: blok düzenleme | ⌘/Ctrl+D çoğalt, ⌘/Ctrl+/ blok menüsü, ⌘/Ctrl+Enter aç/işaretle, ⌘/Ctrl+Alt+T tüm açılırlar | hayır | 1 | 4 |
-| Kısayollar: düzen | Tab / Shift+Tab girinti; tabloda ⌘/Ctrl+R ve D sağa/aşağı doldurma | hayır | 1 | 4 |
-| Kısayollar: gezinme | ⌘/Ctrl+P/K arama, [ ] geri/ileri, Shift+U üst, L bağlantı, N yeni sayfa, Shift+L tema, +/− yakınlaştırma | hayır | 1 | 4 |
-| Kısayollar: veritabanı peek | Peek'te önceki/sonraki satıra geçme | hayır | 1 | 3 |
+| Slash menüsü: blok ekleme | `/` + ad; sık kullanılanlar üste çıkar; gruplu liste, yazdıkça süzülür | hayır | 1 | 3 |
+| Slash menüsü: eylemler | `/delete`, `/duplicate` gibi komutlar o bloğa uygulanır | hayır | 1 | 3 |
+| Slash menüsü: renkler | `/red`, `/red background`, `/default` | hayır | 1 | 3 |
+| `+` düğmesi | Boş satırın solunda; blok ekleme menüsü | hayır | 1 | 3 |
+| `@` menüsü | Kişi, sayfa, tarih, hatırlatıcı | evet | 1 | 3 |
+| Blok tutamacı menüsü | Dönüştür, renk, bloğa bağlantı, çoğalt, taşı, sil, yorum | hayır | 1 | 3 |
+| Sürükle-bırak | Blok, tablo satırı ve kart taşıma; Alt/Option ile çoğaltma; yana bırakınca sütun | hayır | 1 | 3 |
+| Dönüştür (turn into) | Metin türleri arasında, sayfaya, açılır başlığa, denkleme | hayır | 1 | 3 |
+| Bloğa bağlantı | Belirli bloğa çapa bağlantısı | hayır | 1 | 3 |
+| Seçim modeli | Kenar boşluğundan blok seçimi, blok içinden bloklar arası metin seçimi, Esc ile blok seçimi | hayır | 1 | 3 |
+| Markdown satır başı kısayolları | `*`/`-`/`+`, `[]`, `1.`/`a.`/`i.`, `#`–`###`, `>`, `"`, `---` | hayır | 1 | 3 |
+| Markdown satır içi kısayolları | `**`, `*`, `` ` ``, `~` | hayır | 1 | 3 |
+| Markdown yapıştırma | Yapıştırılan Markdown bloklara çevrilir; ⌘/Ctrl+Shift+V düz metin | hayır | 1 | 3 |
+| URL yapıştırma seçenekleri | Bağlantı, bahsetme, yer imi ya da gömme seçimi (gömme Aşama 2) | hayır | 1 | 3 |
+| Geri al / yinele | ⌘/Ctrl+Z, ⌘/Ctrl+Shift+Z | hayır | 1 | 3 |
+| Kısmi metin kopyala/yapıştır | Paragraf, liste ve callout'lar arası metin parçası kopyalama | hayır | 1 | 3 |
+| Kısayollar: metin biçimi | B, I, U, Shift+S, E, K, Shift+H, Shift+E, Shift+M (⌘/Ctrl ile) | hayır | 1 | 3 |
+| Kısayollar: blok türü | ⌘+Option / Ctrl+Shift + 0–9: metin, başlıklar, yapılacak, madde, numara, açılır, kod, sayfa | hayır | 1 | 3 |
+| Kısayollar: seçim ve taşıma | Esc, ⌘/Ctrl+A, Shift+ok, Shift+tık, ⌘/Ctrl+Shift+ok ile blok taşıma | hayır | 1 | 3 |
+| Kısayollar: blok düzenleme | ⌘/Ctrl+D çoğalt, ⌘/Ctrl+/ blok menüsü, ⌘/Ctrl+Enter aç/işaretle, ⌘/Ctrl+Alt+T tüm açılırlar | hayır | 1 | 3 |
+| Kısayollar: düzen | Tab / Shift+Tab girinti; tabloda ⌘/Ctrl+R ve D sağa/aşağı doldurma | hayır | 1 | 3 |
+| Kısayollar: gezinme | ⌘/Ctrl+P/K arama, [ ] geri/ileri, Shift+U üst, L bağlantı, N yeni sayfa, Shift+L tema, +/− yakınlaştırma | hayır | 1 | 3 |
+| Kısayollar: veritabanı peek | Peek'te önceki/sonraki satıra geçme | hayır | 1 | 5 |
 | Mobil araç çubuğu | Klavye üstünde ekleme, biçim, girinti, renk araçları | hayır | Kapsam dışı | — |
 
 ### 2.9 Veritabanı yapısı
 
 | Özellik | Notion davranışı | Bizde kullanılıyor | Aşama | Plan |
 |---|---|---|---|---|
-| Veritabanı | Sayfa kapsayıcısı; her satır kendi içeriği, alanları ve paylaşımı olan tam sayfa | evet | 1 | 2 |
-| Veri kaynağı | Şema ve satırlar; kaynak başına tam bir başlık alanı, silinemez | evet | 1 | 2 |
+| Veritabanı | Sayfa kapsayıcısı; her satır kendi içeriği, alanları ve paylaşımı olan tam sayfa | evet | 1 | 4 |
+| Veri kaynağı | Şema ve satırlar; kaynak başına tam bir başlık alanı, silinemez | evet | 1 | 4 |
 | Bir veritabanında birden çok veri kaynağı | Kaynaklar eklenir ya da bağlanır; izinler kaynak başına ayrılamaz | evet | 2 | 10+ |
-| Satır içi ve tam sayfa veritabanı | Sayfaya gömülü veritabanı bloğu ya da kendisi sayfa olan veritabanı | evet | 1 | 3 |
-| Satır içi ve tam sayfa arası dönüşüm | Veritabanı menüsünden çevirme | hayır | 1 | 3 |
-| Bağlantılı veritabanı | Başka yerde aynı veri; görünüm, filtre, sıralama kaynağı etkilemez, veri düzenlemeleri etkiler | evet | 1 | 3 |
-| Veritabanı ayar menüsü | Alanları düzenle, alt öğeler, sayfa düzeni, kilit, otomasyonlar | evet | 1 | 3 |
-| Alan sınırı | Veritabanı başına en çok 500 alan | hayır | 1 | 2 |
-| Veritabanı içi arama | En az 3 sayfada görünür; başlık ve alan değerlerinde arar | hayır | 1 | 3 |
-| Veritabanını çoğaltma | İki yönlü ilişkiler tek yönlü olur; üst öğe kopyası alt öğeleri de alır | hayır | 1 | 2 |
-| Unicode alan ve seçenek adları | Emoji ve her tür Unicode; seçenek adında virgül yok | evet | 1 | 2 |
-| Satır sayfası | Üstte alanlar, altta içerik; sayfa ve alan yorumları | evet | 1 | 3 |
-| Satır sayfası özel düzeni | Tüm satırlarda ortak düzen: başlıkta sabitlenmiş alanlar, alan grupları, boşsa gizle, gizli alanlar | evet | 1 | 3 |
-| Satır sayfasında ilişki görünümleri | İlişkili satırlar satır sayfasında tablo olarak gömülü | evet | 1 | 3 |
+| Satır içi ve tam sayfa veritabanı | Sayfaya gömülü veritabanı bloğu ya da kendisi sayfa olan veritabanı | evet | 1 | 5 |
+| Satır içi ve tam sayfa arası dönüşüm | Veritabanı menüsünden çevirme | hayır | 1 | 5 |
+| Bağlantılı veritabanı | Başka yerde aynı veri; görünüm, filtre, sıralama kaynağı etkilemez, veri düzenlemeleri etkiler | evet | 1 | 5 |
+| Veritabanı ayar menüsü | Alanları düzenle, alt öğeler, sayfa düzeni, kilit, otomasyonlar | evet | 1 | 5 |
+| Alan sınırı | Veritabanı başına en çok 500 alan | hayır | 1 | 4 |
+| Veritabanı içi arama | En az 3 sayfada görünür; başlık ve alan değerlerinde arar | hayır | 1 | 5 |
+| Veritabanını çoğaltma | İki yönlü ilişkiler tek yönlü olur; üst öğe kopyası alt öğeleri de alır | hayır | 1 | 4 |
+| Unicode alan ve seçenek adları | Emoji ve her tür Unicode; seçenek adında virgül yok | evet | 1 | 4 |
+| Satır sayfası | Üstte alanlar, altta içerik; sayfa ve alan yorumları | evet | 1 | 5 |
+| Satır sayfası özel düzeni | Tüm satırlarda ortak düzen: başlıkta sabitlenmiş alanlar, alan grupları, boşsa gizle, gizli alanlar | evet | 1 | 5 |
+| Satır sayfasında ilişki görünümleri | İlişkili satırlar satır sayfasında tablo olarak gömülü | evet | 1 | 5 |
 | Görev veritabanı modu | Alt görevler, bağımlılıklar ve sprintler ekleyen hazır mod | hayır | 2 | 10+ |
 | Sprintler | Görev veritabanında sprint planlama | hayır | 2 | 10+ |
 
@@ -302,30 +302,30 @@ Tasarım spec'i bu matrise göre güncellendi (2026-11-29): izinler, paylaşım,
 
 | Özellik | Notion davranışı | Bizde kullanılıyor | Aşama | Plan |
 |---|---|---|---|---|
-| Başlık | Tam bir tane; silinemez, türü değişmez | evet | 1 | 2 |
-| Metin | Biçimli metin; bahsetmeler | evet | 1 | 2 |
-| Sayı | Gösterim biçimleri: sayı, binlik ayraç, yüzde ve 40'tan çok para birimi | evet | 1 | 2 |
-| Sayı: çubuk ve halka gösterimi | İlerleme çubuğu/halkası; renk ve bölen | hayır | 1 | 2 |
-| Seçim | Tek etiket; yazıp Enter ile yeni seçenek, 10 renk, sürükleyerek sıra, sıra sıralamayı belirler | evet | 1 | 2 |
-| Çoklu seçim | Birden çok etiket; yazma tüm listeyi değiştirir | evet | 1 | 2 |
-| Durum | Seçenekler üç sabit grupta (yapılacak, sürüyor, tamamlandı); varsayılan seçenek | evet | 1 | 2 |
-| Tarih | Tek tarih ya da aralık, isteğe bağlı saat, biçim (tam, kısa, A/G/Y, G/A/Y, Y/A/G, göreli), 12/24 saat, saat dilimi | evet | 1 | 2 |
-| Kişi | Üyeler veya gruplar, çoklu; satır erişimi verebilir | evet | 1 | 2 |
-| Dosyalar ve medya | Çoklu dosya; yükleme, sürükleme, bağlantı; sıralanabilir | evet | 1 | 2 |
-| Onay kutusu | Doğru/yanlış | evet | 1 | 2 |
-| URL | Yeni sekmede açılır | evet | 1 | 2 |
-| E-posta | E-posta istemcisini açar | hayır | 1 | 2 |
-| Telefon | Arama önerir; biçim zorlanmaz | hayır | 1 | 2 |
-| Formül | Salt okunur; sonuç metin, sayı, boolean, tarih, kişi, sayfa veya liste | evet | 1 | 2 |
-| İlişki | Başka veri kaynağına veya kendine bağlantı (bkz. 2.14) | evet | 1 | 2 |
-| Roll-up | İlişkili sayfalardan alan özetler (bkz. 2.14) | evet | 1 | 2 |
-| Oluşturulma zamanı | Otomatik, salt okunur | evet | 1 | 2 |
-| Son düzenlenme zamanı | Otomatik, salt okunur | evet | 1 | 2 |
-| Oluşturan | Otomatik kullanıcı | evet | 1 | 2 |
-| Son düzenleyen | Otomatik kullanıcı | hayır | 1 | 2 |
-| Kimlik (Unique ID) | Otomatik artan numara, isteğe bağlı önek; 1'den başlar, silinenleri de sayar, elle değişmez; önekle sayfa adresi | evet | 1 | 2 |
-| Konum | Cihaz konumu, yer adı ya da adres; enlem/boylam; filtre ve sıralama metin üzerinden | hayır | 1 | 2 |
-| Alan türü değiştirme | Var olan alanın türü değiştirilir, değerler dönüştürülür | hayır | 1 | 2 |
+| Başlık | Tam bir tane; silinemez, türü değişmez | evet | 1 | 4 |
+| Metin | Biçimli metin; bahsetmeler | evet | 1 | 4 |
+| Sayı | Gösterim biçimleri: sayı, binlik ayraç, yüzde ve 40'tan çok para birimi | evet | 1 | 4 |
+| Sayı: çubuk ve halka gösterimi | İlerleme çubuğu/halkası; renk ve bölen | hayır | 1 | 4 |
+| Seçim | Tek etiket; yazıp Enter ile yeni seçenek, 10 renk, sürükleyerek sıra, sıra sıralamayı belirler | evet | 1 | 4 |
+| Çoklu seçim | Birden çok etiket; yazma tüm listeyi değiştirir | evet | 1 | 4 |
+| Durum | Seçenekler üç sabit grupta (yapılacak, sürüyor, tamamlandı); varsayılan seçenek | evet | 1 | 4 |
+| Tarih | Tek tarih ya da aralık, isteğe bağlı saat, biçim (tam, kısa, A/G/Y, G/A/Y, Y/A/G, göreli), 12/24 saat, saat dilimi | evet | 1 | 4 |
+| Kişi | Üyeler veya gruplar, çoklu; satır erişimi verebilir | evet | 1 | 4 |
+| Dosyalar ve medya | Çoklu dosya; yükleme, sürükleme, bağlantı; sıralanabilir | evet | 1 | 4 |
+| Onay kutusu | Doğru/yanlış | evet | 1 | 4 |
+| URL | Yeni sekmede açılır | evet | 1 | 4 |
+| E-posta | E-posta istemcisini açar | hayır | 1 | 4 |
+| Telefon | Arama önerir; biçim zorlanmaz | hayır | 1 | 4 |
+| Formül | Salt okunur; sonuç metin, sayı, boolean, tarih, kişi, sayfa veya liste | evet | 1 | 4 |
+| İlişki | Başka veri kaynağına veya kendine bağlantı (bkz. 2.14) | evet | 1 | 4 |
+| Roll-up | İlişkili sayfalardan alan özetler (bkz. 2.14) | evet | 1 | 4 |
+| Oluşturulma zamanı | Otomatik, salt okunur | evet | 1 | 4 |
+| Son düzenlenme zamanı | Otomatik, salt okunur | evet | 1 | 4 |
+| Oluşturan | Otomatik kullanıcı | evet | 1 | 4 |
+| Son düzenleyen | Otomatik kullanıcı | hayır | 1 | 4 |
+| Kimlik (Unique ID) | Otomatik artan numara, isteğe bağlı önek; 1'den başlar, silinenleri de sayar, elle değişmez; önekle sayfa adresi | evet | 1 | 4 |
+| Konum | Cihaz konumu, yer adı ya da adres; enlem/boylam; filtre ve sıralama metin üzerinden | hayır | 1 | 4 |
+| Alan türü değiştirme | Var olan alanın türü değiştirilir, değerler dönüştürülür | hayır | 1 | 4 |
 | Tarih hatırlatıcısı | Tarih alanında belirli zamanda bildirim; tekrarlayan hatırlatıcı yok | hayır | 2 | 10+ |
 | Buton alanı | Satır başına tıklanınca eylem adımları çalıştırır (bkz. 2.15) | hayır | 2 | 10+ |
 | Doğrulama | Yalnız wiki veritabanlarında; doğrulandı/süresi doldu/yok, doğrulayan ve süre | hayır | 2 | 10+ |
@@ -335,20 +335,20 @@ Tasarım spec'i bu matrise göre güncellendi (2026-11-29): izinler, paylaşım,
 
 | Özellik | Notion davranışı | Bizde kullanılıyor | Aşama | Plan |
 |---|---|---|---|---|
-| Tablo | Satırlar öğe, sütunlar alan; her hücrede düzenleme, gruplama, alt öğeler | evet | 1 | 3 |
-| Tablo ayarları | Sütun genişliği, hücre sarma, sütun dondurma, dikey çizgiler, sütun gizleme | evet | 1 | 3 |
-| Pano | Gruplara göre sütunlar; kartları ve sütunları sürükleme | evet | 1 | 3 |
-| Pano ayarları | Kart önizlemesi (kapak/içerik/dosya), kart boyutu ve düzeni, renkli sütunlar, sütun hesabı | evet | 1 | 3 |
-| Liste | Sade satırlar; yalnız alanlar; alt öğe iç içe gösterimi | evet | 1 | 3 |
-| Grafik | Dikey/yatay çubuk, çizgi, halka, sayı; eksen, yığma, renk teması, başlık, PNG/SVG; 200 grup, 50 alt grup | evet | 1 | 3 |
-| Form | Her soru bir alan; zorunlu, açıklama, gönder düğmesi, onay metni; yanıtlar tabloya satır olarak düşer | evet | 1 | 3 |
-| Form: koşullu mantık | Çoktan seçmeli cevaba göre soru dallanması (Business/Enterprise) | hayır | 1 | 3 |
-| Görünüm sekmeleri | Görünüm ekleme, ad, çoğaltma, silme, sıralama; sekmede simge/metin | evet | 1 | 3 |
-| Alan görünürlüğü ve sırası | Görünüm başına gösterilen alanlar ve sıraları | evet | 1 | 3 |
-| Sayfa açma biçimi | Yan peek, orta peek ya da tam sayfa; tablo/pano/liste varsayılanı yan peek | hayır | 1 | 3 |
-| Bağlantılı görünüm | Aynı kaynağın başka sayfada farklı filtreli görünümü | evet | 1 | 3 |
-| Görünüm bağlantısını kopyalama | Belirli görünüme bağlantı | hayır | 1 | 3 |
-| Yükleme sınırı | Görünümde ilk yüklenen satır sayısı ve "daha fazla yükle" | hayır | 1 | 3 |
+| Tablo | Satırlar öğe, sütunlar alan; her hücrede düzenleme, gruplama, alt öğeler | evet | 1 | 5 |
+| Tablo ayarları | Sütun genişliği, hücre sarma, sütun dondurma, dikey çizgiler, sütun gizleme | evet | 1 | 5 |
+| Pano | Gruplara göre sütunlar; kartları ve sütunları sürükleme | evet | 1 | 5 |
+| Pano ayarları | Kart önizlemesi (kapak/içerik/dosya), kart boyutu ve düzeni, renkli sütunlar, sütun hesabı | evet | 1 | 5 |
+| Liste | Sade satırlar; yalnız alanlar; alt öğe iç içe gösterimi | evet | 1 | 5 |
+| Grafik | Dikey/yatay çubuk, çizgi, halka, sayı; eksen, yığma, renk teması, başlık, PNG/SVG; 200 grup, 50 alt grup | evet | 1 | 5 |
+| Form | Her soru bir alan; zorunlu, açıklama, gönder düğmesi, onay metni; yanıtlar tabloya satır olarak düşer | evet | 1 | 5 |
+| Form: koşullu mantık | Çoktan seçmeli cevaba göre soru dallanması (Business/Enterprise) | hayır | 1 | 5 |
+| Görünüm sekmeleri | Görünüm ekleme, ad, çoğaltma, silme, sıralama; sekmede simge/metin | evet | 1 | 5 |
+| Alan görünürlüğü ve sırası | Görünüm başına gösterilen alanlar ve sıraları | evet | 1 | 5 |
+| Sayfa açma biçimi | Yan peek, orta peek ya da tam sayfa; tablo/pano/liste varsayılanı yan peek | hayır | 1 | 5 |
+| Bağlantılı görünüm | Aynı kaynağın başka sayfada farklı filtreli görünümü | evet | 1 | 5 |
+| Görünüm bağlantısını kopyalama | Belirli görünüme bağlantı | hayır | 1 | 5 |
+| Yükleme sınırı | Görünümde ilk yüklenen satır sayısı ve "daha fazla yükle" | hayır | 1 | 5 |
 | Takvim | Ay ya da hafta; hangi tarih alanı; hafta sonu göster; sürükleyerek gün değiştirme ve aralık uzatma | hayır | 2 | 10+ |
 | Zaman çizelgesi | Saatten 5 yıla yakınlaştırma, Bugün düğmesi, yan tablo, çubuk kenarını sürükleme, renk | hayır | 2 | 10+ |
 | Zaman çizelgesi bağımlılık okları | İlişkiye göre öğeler arası oklar | hayır | 2 | 10+ |
@@ -363,36 +363,36 @@ Tasarım spec'i bu matrise göre güncellendi (2026-11-29): izinler, paylaşım,
 
 | Özellik | Notion davranışı | Bizde kullanılıyor | Aşama | Plan |
 |---|---|---|---|---|
-| Basit filtre | Alan + koşul | evet | 1 | 2 |
-| Herkes için kaydet | Filtre ve sıralama kişisel kalır ya da herkese kaydedilir | hayır | 1 | 3 |
-| Hızlı filtre çipleri | Görünüm araç çubuğunda filtre düğmeleri | evet | 1 | 3 |
-| Gelişmiş filtre | VE/VEYA grupları, arayüzde 3 seviye iç içe | evet | 1 | 2 |
-| Koşullar: metin ve başlık | İçerir, içermez, eşittir, eşit değil, ile başlar, ile biter, boş, boş değil | evet | 1 | 2 |
-| Koşullar: sayı ve kimlik | =, ≠, >, ≥, <, ≤, boş, boş değil | hayır | 1 | 2 |
-| Koşullar: tarih | Önce, sonra, aralık; geçen/bu/gelecek hafta-ay-yıl; bugün, yarın, dün, bir hafta/ay önce/sonra | hayır | 1 | 2 |
-| Koşullar: seçim ve durum | Eşittir, eşit değil, boş, boş değil; durumda grup adı da kullanılabilir | evet | 1 | 2 |
-| Koşullar: çoklu seçim | İçerir, içermez, boş, boş değil | evet | 1 | 2 |
-| Koşullar: kişi | İçerir, içermez, boş, boş değil; değer "ben" olabilir | evet | 1 | 2 |
-| Koşullar: ilişki | İçerir, içermez, boş, boş değil | evet | 1 | 2 |
-| Koşullar: onay kutusu | Eşittir, eşit değil | evet | 1 | 2 |
-| Koşullar: dosya | Boş, boş değil | hayır | 1 | 2 |
-| Koşullar: formül | Sonuç türünün koşulları | evet | 1 | 2 |
-| Koşullar: roll-up | Liste sonuçta herhangi biri/hepsi/hiçbiri + iç koşul; sayı ve tarih sonuçta kendi koşulları | hayır | 1 | 2 |
-| Koşullar: zaman damgaları | Oluşturulma/son düzenlenme için tarih koşulları | hayır | 1 | 2 |
-| Alt öğe filtre kapsamı | Yalnız üstler, üstler ve altlar, yalnız altlar | hayır | 1 | 2 |
-| Sıralama | Birden çok sıralama, sürükleyerek öncelik; artan/azalan | evet | 1 | 2 |
-| Seçenek sırasına göre sıralama | Seçim ve çoklu seçim seçenek sırasıyla sıralanır | evet | 1 | 2 |
-| Formül ve roll-up ile sıralama | Formülle sıralanır; roll-up yalnız sayısal sonuçta | evet | 1 | 2 |
-| Gruplama: durum | Durum grubuna ya da seçeneğe göre | evet | 1 | 2 |
-| Gruplama: seçim, çoklu seçim, kişi, ilişki, onay, formül | Değere göre gruplar; formülde sonuç türüne göre | evet | 1 | 2 |
-| Gruplama: tarih | Göreli, gün, hafta, ay, yıl | hayır | 1 | 2 |
-| Gruplama: metin ve sayı | Metinde tam değer ya da baş harf; sayıda aralık (başlangıç, bitiş, adım) | hayır | 1 | 2 |
-| Alt gruplama | İkinci gruplama katmanı (pano, tablo ve diğerleri) | evet | 1 | 2 |
-| Grup ayarları | Grup gizle/göster, boş grupları gizle, elle/artan/azalan grup sırası, renkli sütunlar | evet | 1 | 3 |
-| Alt satır hesabı: her alan | Tümünü say, değerleri say, benzersiz say, boş/dolu say, boş/dolu yüzdesi | hayır | 1 | 3 |
-| Alt satır hesabı: sayı | Toplam, ortalama, medyan, en küçük, en büyük, aralık | hayır | 1 | 3 |
-| Alt satır hesabı: tarih | En erken, en geç, tarih aralığı | hayır | 1 | 3 |
-| Alt satır hesabı: onay kutusu | İşaretli, işaretsiz, yüzdeleri | hayır | 1 | 3 |
+| Basit filtre | Alan + koşul | evet | 1 | 4 |
+| Herkes için kaydet | Filtre ve sıralama kişisel kalır ya da herkese kaydedilir | hayır | 1 | 5 |
+| Hızlı filtre çipleri | Görünüm araç çubuğunda filtre düğmeleri | evet | 1 | 5 |
+| Gelişmiş filtre | VE/VEYA grupları, arayüzde 3 seviye iç içe | evet | 1 | 4 |
+| Koşullar: metin ve başlık | İçerir, içermez, eşittir, eşit değil, ile başlar, ile biter, boş, boş değil | evet | 1 | 4 |
+| Koşullar: sayı ve kimlik | =, ≠, >, ≥, <, ≤, boş, boş değil | hayır | 1 | 4 |
+| Koşullar: tarih | Önce, sonra, aralık; geçen/bu/gelecek hafta-ay-yıl; bugün, yarın, dün, bir hafta/ay önce/sonra | hayır | 1 | 4 |
+| Koşullar: seçim ve durum | Eşittir, eşit değil, boş, boş değil; durumda grup adı da kullanılabilir | evet | 1 | 4 |
+| Koşullar: çoklu seçim | İçerir, içermez, boş, boş değil | evet | 1 | 4 |
+| Koşullar: kişi | İçerir, içermez, boş, boş değil; değer "ben" olabilir | evet | 1 | 4 |
+| Koşullar: ilişki | İçerir, içermez, boş, boş değil | evet | 1 | 4 |
+| Koşullar: onay kutusu | Eşittir, eşit değil | evet | 1 | 4 |
+| Koşullar: dosya | Boş, boş değil | hayır | 1 | 4 |
+| Koşullar: formül | Sonuç türünün koşulları | evet | 1 | 4 |
+| Koşullar: roll-up | Liste sonuçta herhangi biri/hepsi/hiçbiri + iç koşul; sayı ve tarih sonuçta kendi koşulları | hayır | 1 | 4 |
+| Koşullar: zaman damgaları | Oluşturulma/son düzenlenme için tarih koşulları | hayır | 1 | 4 |
+| Alt öğe filtre kapsamı | Yalnız üstler, üstler ve altlar, yalnız altlar | hayır | 1 | 4 |
+| Sıralama | Birden çok sıralama, sürükleyerek öncelik; artan/azalan | evet | 1 | 4 |
+| Seçenek sırasına göre sıralama | Seçim ve çoklu seçim seçenek sırasıyla sıralanır | evet | 1 | 4 |
+| Formül ve roll-up ile sıralama | Formülle sıralanır; roll-up yalnız sayısal sonuçta | evet | 1 | 4 |
+| Gruplama: durum | Durum grubuna ya da seçeneğe göre | evet | 1 | 4 |
+| Gruplama: seçim, çoklu seçim, kişi, ilişki, onay, formül | Değere göre gruplar; formülde sonuç türüne göre | evet | 1 | 4 |
+| Gruplama: tarih | Göreli, gün, hafta, ay, yıl | hayır | 1 | 4 |
+| Gruplama: metin ve sayı | Metinde tam değer ya da baş harf; sayıda aralık (başlangıç, bitiş, adım) | hayır | 1 | 4 |
+| Alt gruplama | İkinci gruplama katmanı (pano, tablo ve diğerleri) | evet | 1 | 4 |
+| Grup ayarları | Grup gizle/göster, boş grupları gizle, elle/artan/azalan grup sırası, renkli sütunlar | evet | 1 | 5 |
+| Alt satır hesabı: her alan | Tümünü say, değerleri say, benzersiz say, boş/dolu say, boş/dolu yüzdesi | hayır | 1 | 5 |
+| Alt satır hesabı: sayı | Toplam, ortalama, medyan, en küçük, en büyük, aralık | hayır | 1 | 5 |
+| Alt satır hesabı: tarih | En erken, en geç, tarih aralığı | hayır | 1 | 5 |
+| Alt satır hesabı: onay kutusu | İşaretli, işaretsiz, yüzdeleri | hayır | 1 | 5 |
 | Koşullu renk | Kurala göre satır ya da hücre rengi; tablo, liste, pano, takvim, zaman çizelgesi, akış | hayır | 2 | 10+ |
 
 ### 2.13 Formüller 2.0
@@ -401,55 +401,55 @@ Tasarım spec'i bu matrise göre güncellendi (2026-11-29): izinler, paylaşım,
 
 | Özellik | Notion davranışı | Bizde kullanılıyor | Aşama | Plan |
 |---|---|---|---|---|
-| Editör | Çok satır (Shift+Enter), Tab girinti, `/* */` yorumlar, alanlar ad çipi olarak görünür | evet | 1 | 2 |
-| Operatörler | `+ - * / % ^`, karşılaştırmalar, and/or/not (`&&`, `!`), üçlü `koşul ? a : b` | evet | 1 | 2 |
-| Nokta gösterimi ve ilişki zinciri | Çoğu işlev `x.fn()` biçiminde; ilişkili sayfaların alanlarına `.map(current.prop(...))` ile erişim | evet | 1 | 2 |
-| Değişkenler | `let`, `lets` | evet | 1 | 2 |
-| Lambda değişkenleri | Liste işlevlerinde `current` ve `index` | evet | 1 | 2 |
-| Tür sistemi | Metin, sayı, boolean, tarih (saat/aralık), kişi, sayfa, liste; boş değerler 0, "", [] | evet | 1 | 2 |
-| Kontrol işlevleri | `if`, `ifs`, `and`, `or`, `not`, `empty`, `equal`, `unequal` | evet | 1 | 2 |
-| Metin işlevleri | `length`, `substring`, `contains`, `replace`, `lower`, `upper`, `repeat`, `trim`, `split`, `format`, `join`, `toNumber` | evet | 1 | 2 |
-| Düzenli ifade işlevleri | `test`, `match`, `replaceAll` | hayır | 1 | 2 |
-| Biçimlendirilmiş çıktı | `style` (renk, kalın, italik vb.), `unstyle`, `link` | evet | 1 | 2 |
-| Sayı işlevleri | Aritmetik, `round`, `ceil`, `floor`, `abs`, `sign`, `sqrt`, `cbrt`, `exp`, `ln`, `log10`, `log2`, `pi`, `e`, `min`, `max`, `sum`, `mean`, `median`, `formatNumber` | evet | 1 | 2 |
-| Tarih işlevleri | `now`, `today`, `parseDate`, `timestamp`, `fromTimestamp`, yıl…dakika, `dateAdd`, `dateSubtract`, `dateBetween`, `dateRange`, `dateStart`, `dateEnd`, `formatDate` | evet | 1 | 2 |
-| Liste işlevleri | `at`, `first`, `last`, `slice`, `concat`, `flat`, `sort`, `reverse`, `unique`, `includes`, `find`, `findIndex`, `filter`, `some`, `every`, `map` | evet | 1 | 2 |
-| Kişi ve sayfa işlevleri | `name`, `email`, `id` | hayır | 1 | 2 |
-| Formül, roll-up, formül zinciri | Formül roll-up'ı besler, roll-up başka formülü besler; tablolar arası | evet | 1 | 2 |
-| Saate bağlı formüller | `now()` kullanan formül okunduğu anda güncel değer verir | evet | 1 | 2 |
-| Hata gösterimi | Hatalı formül editörde açıklamayla gösterilir; hücre çökmez | hayır | 1 | 2 |
+| Editör | Çok satır (Shift+Enter), Tab girinti, `/* */` yorumlar, alanlar ad çipi olarak görünür | evet | 1 | 4 |
+| Operatörler | `+ - * / % ^`, karşılaştırmalar, and/or/not (`&&`, `!`), üçlü `koşul ? a : b` | evet | 1 | 4 |
+| Nokta gösterimi ve ilişki zinciri | Çoğu işlev `x.fn()` biçiminde; ilişkili sayfaların alanlarına `.map(current.prop(...))` ile erişim | evet | 1 | 4 |
+| Değişkenler | `let`, `lets` | evet | 1 | 4 |
+| Lambda değişkenleri | Liste işlevlerinde `current` ve `index` | evet | 1 | 4 |
+| Tür sistemi | Metin, sayı, boolean, tarih (saat/aralık), kişi, sayfa, liste; boş değerler 0, "", [] | evet | 1 | 4 |
+| Kontrol işlevleri | `if`, `ifs`, `and`, `or`, `not`, `empty`, `equal`, `unequal` | evet | 1 | 4 |
+| Metin işlevleri | `length`, `substring`, `contains`, `replace`, `lower`, `upper`, `repeat`, `trim`, `split`, `format`, `join`, `toNumber` | evet | 1 | 4 |
+| Düzenli ifade işlevleri | `test`, `match`, `replaceAll` | hayır | 1 | 4 |
+| Biçimlendirilmiş çıktı | `style` (renk, kalın, italik vb.), `unstyle`, `link` | evet | 1 | 4 |
+| Sayı işlevleri | Aritmetik, `round`, `ceil`, `floor`, `abs`, `sign`, `sqrt`, `cbrt`, `exp`, `ln`, `log10`, `log2`, `pi`, `e`, `min`, `max`, `sum`, `mean`, `median`, `formatNumber` | evet | 1 | 4 |
+| Tarih işlevleri | `now`, `today`, `parseDate`, `timestamp`, `fromTimestamp`, yıl…dakika, `dateAdd`, `dateSubtract`, `dateBetween`, `dateRange`, `dateStart`, `dateEnd`, `formatDate` | evet | 1 | 4 |
+| Liste işlevleri | `at`, `first`, `last`, `slice`, `concat`, `flat`, `sort`, `reverse`, `unique`, `includes`, `find`, `findIndex`, `filter`, `some`, `every`, `map` | evet | 1 | 4 |
+| Kişi ve sayfa işlevleri | `name`, `email`, `id` | hayır | 1 | 4 |
+| Formül, roll-up, formül zinciri | Formül roll-up'ı besler, roll-up başka formülü besler; tablolar arası | evet | 1 | 4 |
+| Saate bağlı formüller | `now()` kullanan formül okunduğu anda güncel değer verir | evet | 1 | 4 |
+| Hata gösterimi | Hatalı formül editörde açıklamayla gösterilir; hücre çökmez | hayır | 1 | 4 |
 | AI formül yardımcısı | Formülü doğal dilden yazar | hayır | Kapsam dışı | — |
 
 ### 2.14 Roll-up ve ilişkiler
 
 | Özellik | Notion davranışı | Bizde kullanılıyor | Aşama | Plan |
 |---|---|---|---|---|
-| Tek yönlü ilişki | Varsayılan; yalnız bu tarafta alan | evet | 1 | 2 |
-| İki yönlü ilişki | Karşı tarafta eş alan oluşur; iki taraf birlikte güncellenir | evet | 1 | 2 |
-| Kendine ilişki | Tek alan iki yönlü çalışır ya da iki alanlı çift (ör. önceki/sonraki) | evet | 1 | 2 |
-| İlişki sınırı | Bir sayfa ya da sınırsız | hayır | 1 | 2 |
-| Başka sayfa ağacındaki veritabanına ilişki | Hedef veri kaynağı erişilebilir olmalı | evet | 1 | 2 |
-| İlişkiyle filtre ve gruplama | İçerir/boş koşulları; bazı görünümlerde gruplama | evet | 1 | 2 |
-| Roll-up: orijinal ve benzersiz değerler | Orijinali göster, benzersiz değerleri göster | hayır | 1 | 2 |
-| Roll-up: sayımlar | Tümü, değerler, benzersiz, boş, dolu; boş/dolu yüzdesi | evet | 1 | 2 |
-| Roll-up: sayı | Toplam, ortalama, medyan, en küçük, en büyük, aralık | hayır | 1 | 2 |
-| Roll-up: tarih | En erken, en geç, tarih aralığı | hayır | 1 | 2 |
-| Roll-up: onay kutusu | İşaretli, işaretsiz, yüzdeleri | evet | 1 | 2 |
-| Roll-up: grup başına | Grup başına sayı ve yüzde | hayır | 1 | 2 |
-| Formül alanı üzerinde roll-up | Hedefteki formül sonucunu özetler | evet | 1 | 2 |
-| Roll-up'ın roll-up'ı | Notion'da izin yok; bizde de aynı kural | hayır | 1 | 2 |
-| Alt öğeler | Üst/alt öğe alanı; tablo/liste/zaman çizelgesinde iç içe ya da düz; tüm görünümlerde geçerli | hayır | 1 | 2 |
-| Alt öğe işlemleri | Üstü çoğaltınca/silince alt ağaç da; taşıyınca hedefte alt öğeler açılır | hayır | 1 | 2 |
+| Tek yönlü ilişki | Varsayılan; yalnız bu tarafta alan | evet | 1 | 4 |
+| İki yönlü ilişki | Karşı tarafta eş alan oluşur; iki taraf birlikte güncellenir | evet | 1 | 4 |
+| Kendine ilişki | Tek alan iki yönlü çalışır ya da iki alanlı çift (ör. önceki/sonraki) | evet | 1 | 4 |
+| İlişki sınırı | Bir sayfa ya da sınırsız | hayır | 1 | 4 |
+| Başka sayfa ağacındaki veritabanına ilişki | Hedef veri kaynağı erişilebilir olmalı | evet | 1 | 4 |
+| İlişkiyle filtre ve gruplama | İçerir/boş koşulları; bazı görünümlerde gruplama | evet | 1 | 4 |
+| Roll-up: orijinal ve benzersiz değerler | Orijinali göster, benzersiz değerleri göster | hayır | 1 | 4 |
+| Roll-up: sayımlar | Tümü, değerler, benzersiz, boş, dolu; boş/dolu yüzdesi | evet | 1 | 4 |
+| Roll-up: sayı | Toplam, ortalama, medyan, en küçük, en büyük, aralık | hayır | 1 | 4 |
+| Roll-up: tarih | En erken, en geç, tarih aralığı | hayır | 1 | 4 |
+| Roll-up: onay kutusu | İşaretli, işaretsiz, yüzdeleri | evet | 1 | 4 |
+| Roll-up: grup başına | Grup başına sayı ve yüzde | hayır | 1 | 4 |
+| Formül alanı üzerinde roll-up | Hedefteki formül sonucunu özetler | evet | 1 | 4 |
+| Roll-up'ın roll-up'ı | Notion'da izin yok; bizde de aynı kural | hayır | 1 | 4 |
+| Alt öğeler | Üst/alt öğe alanı; tablo/liste/zaman çizelgesinde iç içe ya da düz; tüm görünümlerde geçerli | hayır | 1 | 4 |
+| Alt öğe işlemleri | Üstü çoğaltınca/silince alt ağaç da; taşıyınca hedefte alt öğeler açılır | hayır | 1 | 4 |
 | Bağımlılıklar | Engelleyen/engellenen ilişkisi; tarih kaydırma kipleri, hafta sonunu atlama | hayır | 2 | 10+ |
 
 ### 2.15 Şablonlar, butonlar, otomasyonlar
 
 | Özellik | Notion davranışı | Bizde kullanılıyor | Aşama | Plan |
 |---|---|---|---|---|
-| Veritabanı şablonu | Hazır alan değerleri, içerik blokları, alt sayfalar; veritabanına özgü | evet | 1 | 3 |
-| Varsayılan şablon | Yeni satır bu şablonla açılır | evet | 1 | 3 |
-| Şablonda ilişki ön ayarı | Şablondan açılan her satır aynı sayfalara bağlanır | hayır | 1 | 3 |
-| Şablon düzenleme | Şablonu düzenle, çoğalt, sil | evet | 1 | 3 |
+| Veritabanı şablonu | Hazır alan değerleri, içerik blokları, alt sayfalar; veritabanına özgü | evet | 1 | 5 |
+| Varsayılan şablon | Yeni satır bu şablonla açılır | evet | 1 | 5 |
+| Şablonda ilişki ön ayarı | Şablondan açılan her satır aynı sayfalara bağlanır | hayır | 1 | 5 |
+| Şablon düzenleme | Şablonu düzenle, çoğalt, sil | evet | 1 | 5 |
 | Tekrarlayan şablonlar | Günlük/haftalık/aylık/yıllık, aralık, başlangıç ve saat; iç içe şablon sınırları | hayır | 2 | 10+ |
 | Buton bloğu | Ad, emoji ve sıralı eylemler; tam erişim/düzenleme gerekir | hayır | 2 | 10+ |
 | Buton eylemi: blok ekleme | Butonun altına/üstüne ya da sayfa başına/sonuna blok | hayır | 2 | 10+ |
@@ -469,18 +469,18 @@ Tasarım spec'i bu matrise göre güncellendi (2026-11-29): izinler, paylaşım,
 
 | Özellik | Notion davranışı | Bizde kullanılıyor | Aşama | Plan |
 |---|---|---|---|---|
-| Sayfa yorumları | Sayfa üstünde genel tartışma | hayır | 1 | 5 |
-| Satır içi yorum | Seçili metne, blok menüsünden ya da ⌘/Ctrl+Shift+M; tek blok içinde | hayır | 1 | 5 |
-| Yorum paneli | Sayfanın tüm yorumları; kişiye ve açık/çözülmüşe göre filtre | hayır | 1 | 5 |
-| Çöz, yeniden aç, düzenle, sil | Onay işaretiyle çözme; çözülmüş filtresinden yeniden açma | hayır | 1 | 5 |
-| Tepkiler | Yorumlara ve vurgulanan metne emoji | hayır | 1 | 5 |
-| Yorumda bahsetme ve ek | Yorum içinde `@` ve dosya | hayır | 1 | 5 |
-| Satır ve alan yorumları | Veritabanı satırına ve dolu alanlara yorum; başlık, formül, roll-up, buton, kimlik hariç | hayır | 1 | 5 |
-| Gelen Kutusu içerikleri | Bahsetmeler, yanıtlar, takip edilen sayfalar, kişi alanı atamaları, davetler; sayfaya göre gruplu | hayır | 1 | 5 |
-| Gelen Kutusu filtreleri | Okunmamış, okunmuş, arşiv; türe göre gizleme | hayır | 1 | 5 |
-| Gelen Kutusu işlemleri | Okundu/okunmadı, arşivle, yerinde yanıtla, çöz; okunanları/tümünü arşivle | hayır | 1 | 5 |
-| Kişi alanı bildirim ayarı | Kişi alanı ataması bildirimi: kullanıcı ve grup / yalnız kullanıcı / yok | hayır | 1 | 5 |
-| Masaüstü anlık bildirimi | Bahsetmeden yaklaşık 10 sn sonra; uygulama açıkken e-posta/anlık bildirim bastırılır | hayır | 1 | 7 |
+| Sayfa yorumları | Sayfa üstünde genel tartışma | hayır | 1 | 6 |
+| Satır içi yorum | Seçili metne, blok menüsünden ya da ⌘/Ctrl+Shift+M; tek blok içinde | hayır | 1 | 6 |
+| Yorum paneli | Sayfanın tüm yorumları; kişiye ve açık/çözülmüşe göre filtre | hayır | 1 | 6 |
+| Çöz, yeniden aç, düzenle, sil | Onay işaretiyle çözme; çözülmüş filtresinden yeniden açma | hayır | 1 | 6 |
+| Tepkiler | Yorumlara ve vurgulanan metne emoji | hayır | 1 | 6 |
+| Yorumda bahsetme ve ek | Yorum içinde `@` ve dosya | hayır | 1 | 6 |
+| Satır ve alan yorumları | Veritabanı satırına ve dolu alanlara yorum; başlık, formül, roll-up, buton, kimlik hariç | hayır | 1 | 6 |
+| Gelen Kutusu içerikleri | Bahsetmeler, yanıtlar, takip edilen sayfalar, kişi alanı atamaları, davetler; sayfaya göre gruplu | hayır | 1 | 6 |
+| Gelen Kutusu filtreleri | Okunmamış, okunmuş, arşiv; türe göre gizleme | hayır | 1 | 6 |
+| Gelen Kutusu işlemleri | Okundu/okunmadı, arşivle, yerinde yanıtla, çöz; okunanları/tümünü arşivle | hayır | 1 | 6 |
+| Kişi alanı bildirim ayarı | Kişi alanı ataması bildirimi: kullanıcı ve grup / yalnız kullanıcı / yok | hayır | 1 | 6 |
+| Masaüstü anlık bildirimi | Bahsetmeden yaklaşık 10 sn sonra; uygulama açıkken e-posta/anlık bildirim bastırılır | hayır | 1 | 2 |
 | Sayfa takibi | "Bana bildir": tüm yorumlar ya da yalnız yanıt ve bahsetmeler; veritabanında önemli güncellemeler | hayır | 2 | 10+ |
 | Önerilen düzenlemeler | Bloğa değişiklik önerisi; kabul/ret | hayır | 2 | 10+ |
 | Mobil anlık bildirim | Görülmezse 5 dk sonra telefona | hayır | Kapsam dışı | — |
@@ -491,18 +491,18 @@ Tasarım spec'i bu matrise göre güncellendi (2026-11-29): izinler, paylaşım,
 
 | Özellik | Notion davranışı | Bizde kullanılıyor | Aşama | Plan |
 |---|---|---|---|---|
-| Sürüm kaydı sıklığı | Düzenlerken 10 dakikada bir ve son düzenlemeden 2 dakika sonra | hayır | 1 | 4 |
-| Sürüm saklama süresi | Notion'da 7/30/90 gün, Enterprise sınırsız; bizde sınırsız | hayır | 1 | 4 |
-| Sürümü geri yükleme | Tüm sürümü geri yükleme ya da içinden blok kopyalama; en az düzenleme yetkisi | hayır | 1 | 4 |
-| Veritabanı geri yükleme | Satırlar ve alanlar döner, satır içerikleri dönmez; görünümler değişebilir | hayır | 1 | 4 |
-| Sürüm karşılaştırma | Sürümler arası değişiklikleri vurgulama | hayır | 1 | 4 |
+| Sürüm kaydı sıklığı | Düzenlerken 10 dakikada bir ve son düzenlemeden 2 dakika sonra | hayır | 1 | 3 |
+| Sürüm saklama süresi | Notion'da 7/30/90 gün, Enterprise sınırsız; bizde sınırsız | hayır | 1 | 3 |
+| Sürümü geri yükleme | Tüm sürümü geri yükleme ya da içinden blok kopyalama; en az düzenleme yetkisi | hayır | 1 | 3 |
+| Veritabanı geri yükleme | Satırlar ve alanlar döner, satır içerikleri dönmez; görünümler değişebilir | hayır | 1 | 3 |
+| Sürüm karşılaştırma | Sürümler arası değişiklikleri vurgulama | hayır | 1 | 3 |
 | Çöp kutusu | 30 gün çöpte, sonra 30 gün "silinmiş" aşaması, sonra kalıcı; "çöpü boşalt" düğmesi yok | evet | 1 | 1 |
 | Çöpe atma yolları | Kenar çubuğu menüsü, sayfa menüsü, blok tutamacı, çöpe sürükleme, seçiliyken Delete | evet | 1 | 1 |
 | Çöpten geri yükleme | Sayfa sayfa geri yükleme; çöpteki sayfa düzenlenemez | evet | 1 | 1 |
 | Çöpte arama | Çöp kutusu içinde arama | hayır | 1 | 1 |
 | Kalıcı silme | Sayfa sayfa; kimse geri getiremez | hayır | 1 | 1 |
-| Sayfa kilidi | Herkes için salt okunur; "Bana aç" (başkalarına kilitli kalır) ya da "Herkese aç" | hayır | 1 | 4 |
-| Veritabanı kilidi | Görünüm ve alanlar donar, veri düzenlenebilir; güvenlik kontrolü değil | hayır | 1 | 3 |
+| Sayfa kilidi | Herkes için salt okunur; "Bana aç" (başkalarına kilitli kalır) ya da "Herkese aç" | hayır | 1 | 3 |
+| Veritabanı kilidi | Görünüm ve alanlar donar, veri düzenlenebilir; güvenlik kontrolü değil | hayır | 1 | 5 |
 | Yedekten geri yükleme | Notion'da destek ekibi son 30 günün yedeğinden döner; bizde zaman yolculuğu ve gecelik yedek | hayır | 1 | 9 |
 | Arşivleme | Sayfa erişilebilir kalır, aramadan gizlenir; alt sayfalar da arşivlenir (Business/Enterprise, beta) | hayır | 2 | 10+ |
 
@@ -510,12 +510,12 @@ Tasarım spec'i bu matrise göre güncellendi (2026-11-29): izinler, paylaşım,
 
 | Özellik | Notion davranışı | Bizde kullanılıyor | Aşama | Plan |
 |---|---|---|---|---|
-| Hızlı bul | ⌘/Ctrl+P ya da K; boşken son sayfalar | evet | 1 | 5 |
-| Tam ifade | Tırnak içinde tam eşleşme | hayır | 1 | 5 |
-| Sonuç sıralaması | En iyi eşleşme, son düzenleme, oluşturulma (artan/azalan) | hayır | 1 | 5 |
-| Arama filtreleri | Yalnız başlık, oluşturan, teamspace, içinde (sayfa + alt sayfalar), tarih | hayır | 1 | 5 |
-| Dizin kapsamı | Notion yorumları, bahsetmeleri ve seçim değerlerini dizinlemez; veritabanı araması alan değerlerine bakar | hayır | 1 | 5 |
-| Türkçe ve CJK karakterler | Unicode arama | evet | 1 | 5 |
+| Hızlı bul | ⌘/Ctrl+P ya da K; boşken son sayfalar | evet | 1 | 6 |
+| Tam ifade | Tırnak içinde tam eşleşme | hayır | 1 | 6 |
+| Sonuç sıralaması | En iyi eşleşme, son düzenleme, oluşturulma (artan/azalan) | hayır | 1 | 6 |
+| Arama filtreleri | Yalnız başlık, oluşturan, teamspace, içinde (sayfa + alt sayfalar), tarih | hayır | 1 | 6 |
+| Dizin kapsamı | Notion yorumları, bahsetmeleri ve seçim değerlerini dizinlemez; veritabanı araması alan değerlerine bakar | hayır | 1 | 6 |
+| Türkçe ve CJK karakterler | Unicode arama | evet | 1 | 6 |
 | Arşivlenmişleri dahil etme | Varsayılan gizli; filtreyle dahil | hayır | 2 | 10+ |
 | Komut araması | Masaüstünde sistem çapında arama başlatıcısı | hayır | 2 | 10+ |
 | AI ile arama | Tüm kaynaklarda AI araması | hayır | Kapsam dışı | — |
@@ -541,23 +541,23 @@ Tasarım spec'i bu matrise göre güncellendi (2026-11-29): izinler, paylaşım,
 
 | Özellik | Notion davranışı | Bizde kullanılıyor | Aşama | Plan |
 |---|---|---|---|---|
-| REST API: sayfa, blok, veri kaynağı, kullanıcı | Nesne modeli; sürüm başlığı zorunlu; çöp alanı `in_trash` | evet | 1 | 6 |
-| Veri kaynağı sorgusu | Filtre, sıralama, imleçli sayfalama | evet | 1 | 6 |
-| Markdown uçları | Sayfayı Markdown olarak oku, oluştur, eşleşmeyle değiştir | evet | 1 | 6 |
-| Arama API'si | Başlığa göre sayfa ve veri kaynağı | evet | 1 | 6 |
-| Görünüm API'si | Görünüm oluştur, oku, güncelle, sil; filtre, sıralama, türe özgü ayar | hayır | 1 | 6 |
-| Yorum API'si | Yorum oluştur, oku, listele, güncelle, sil | hayır | 1 | 6 |
-| Dosya yükleme API'si | Tek parça 20 MB; ekli dosya bağlantıları süreli | hayır | 1 | 6 |
-| Erişim anahtarı (integration token) | Araçlar ve uygulamalar anahtarla bağlanır | evet | 1 | 6 |
-| Hız ve boyut sınırları | Notion'da bağlantı başına dakikada 180 istek; metin parçası 2.000 karakter; istek başına 100 blok | evet | 1 | 6 |
-| MCP: arama ve okuma | Arama, sayfa/veritabanı okuma (Markdown), listeler, geri bağlantılar | evet | 1 | 6 |
-| MCP: sayfa işlemleri | Oluştur, güncelle, taşı, çoğalt, çöpe at, geri yükle | evet | 1 | 6 |
-| MCP: veri kaynağı sorgusu | Satır kipi ve SQL kipi | evet | 1 | 6 |
-| MCP: veritabanı ve görünüm yönetimi | Veritabanı oluştur, şema güncelle, görünüm oluştur/güncelle | hayır | 1 | 6 |
-| MCP: yorumlar | Oluştur, oku, güncelle, sil, çöz, tepki | hayır | 1 | 6 |
-| MCP: sürümler | Sürüm görüntüle, değişiklikleri oku, geri yükle | hayır | 1 | 6 |
-| MCP: dosyalar | Yükleme, ek oluşturma, indirme bağlantıları | hayır | 1 | 6 |
-| MCP: kullanıcılar, teamspace'ler, gruplar, favoriler | Kendini oku, kullanıcı/teamspace/grup listesi, favori güncelleme | evet | 1 | 6 |
+| REST API: sayfa, blok, veri kaynağı, kullanıcı | Nesne modeli; sürüm başlığı zorunlu; çöp alanı `in_trash` | evet | 1 | 7 |
+| Veri kaynağı sorgusu | Filtre, sıralama, imleçli sayfalama | evet | 1 | 7 |
+| Markdown uçları | Sayfayı Markdown olarak oku, oluştur, eşleşmeyle değiştir | evet | 1 | 7 |
+| Arama API'si | Başlığa göre sayfa ve veri kaynağı | evet | 1 | 7 |
+| Görünüm API'si | Görünüm oluştur, oku, güncelle, sil; filtre, sıralama, türe özgü ayar | hayır | 1 | 7 |
+| Yorum API'si | Yorum oluştur, oku, listele, güncelle, sil | hayır | 1 | 7 |
+| Dosya yükleme API'si | Tek parça 20 MB; ekli dosya bağlantıları süreli | hayır | 1 | 7 |
+| Erişim anahtarı (integration token) | Araçlar ve uygulamalar anahtarla bağlanır | evet | 1 | 7 |
+| Hız ve boyut sınırları | Notion'da bağlantı başına dakikada 180 istek; metin parçası 2.000 karakter; istek başına 100 blok | evet | 1 | 7 |
+| MCP: arama ve okuma | Arama, sayfa/veritabanı okuma (Markdown), listeler, geri bağlantılar | evet | 1 | 7 |
+| MCP: sayfa işlemleri | Oluştur, güncelle, taşı, çoğalt, çöpe at, geri yükle | evet | 1 | 7 |
+| MCP: veri kaynağı sorgusu | Satır kipi ve SQL kipi | evet | 1 | 7 |
+| MCP: veritabanı ve görünüm yönetimi | Veritabanı oluştur, şema güncelle, görünüm oluştur/güncelle | hayır | 1 | 7 |
+| MCP: yorumlar | Oluştur, oku, güncelle, sil, çöz, tepki | hayır | 1 | 7 |
+| MCP: sürümler | Sürüm görüntüle, değişiklikleri oku, geri yükle | hayır | 1 | 7 |
+| MCP: dosyalar | Yükleme, ek oluşturma, indirme bağlantıları | hayır | 1 | 7 |
+| MCP: kullanıcılar, teamspace'ler, gruplar, favoriler | Kendini oku, kullanıcı/teamspace/grup listesi, favori güncelleme | evet | 1 | 7 |
 | Sayfa bazında entegrasyon erişimi | Entegrasyon paylaşım menüsünden sayfaya eklenir; oku/yaz/ekle ve kullanıcı bilgisi yetenekleri | hayır | 2 | 10+ |
 | Webhook'lar | Sayfa, veritabanı, görünüm, yorum, dosya olayları; 8 yeniden deneme, ~24 saat | hayır | 2 | 10+ |
 | MCP: önerilen düzenlemeler | Öneri oluştur, oku, kabul/ret | hayır | 2 | 10+ |
@@ -568,13 +568,13 @@ Tasarım spec'i bu matrise göre güncellendi (2026-11-29): izinler, paylaşım,
 
 | Özellik | Notion davranışı | Bizde kullanılıyor | Aşama | Plan |
 |---|---|---|---|---|
-| Mac ve Windows uygulaması | macOS ve Windows (x64/Arm); Linux yok | hayır | 1 | 7 |
+| Mac ve Windows uygulaması | macOS ve Windows (x64/Arm); Linux yok | hayır | 1 | 2 |
 | Sekmeler | Tüm sekmeler tek örneği paylaşır, kenar çubuğu yeniden yüklenmez; üzerine gelince önizleme; yeni sekme aramayla açılır | hayır | 1 | 1 |
 | Sekme kısayolları | ⌘/Ctrl+T yeni, ⌘/Ctrl+Shift+T kapananı aç, ⌘/Ctrl+tık yeni sekmede | hayır | 1 | 1 |
-| Yeni pencere | ⌘/Ctrl+Shift+N; Option+Shift+tık sayfayı yeni pencerede | hayır | 1 | 7 |
-| Otomatik güncelleme | Arka planda; menüden elle kontrol | hayır | 1 | 7 |
-| Yeniden yükleme ve yakınlaştırma | ⌘/Ctrl+R; ⌘/Ctrl + / − | hayır | 1 | 7 |
-| Bağlantıları uygulamada açma | Web bağlantıları tercihe göre uygulamada açılır | hayır | 1 | 7 |
+| Yeni pencere | ⌘/Ctrl+Shift+N; Option+Shift+tık sayfayı yeni pencerede | hayır | 1 | 2 |
+| Otomatik güncelleme | Arka planda; menüden elle kontrol | hayır | 1 | 2 |
+| Yeniden yükleme ve yakınlaştırma | ⌘/Ctrl+R; ⌘/Ctrl + / − | hayır | 1 | 2 |
+| Bağlantıları uygulamada açma | Web bağlantıları tercihe göre uygulamada açılır | hayır | 1 | 2 |
 | Beta kanalı | Tercihlerden önizleme sürümü | hayır | 2 | 10+ |
 | Çevrimdışı sayfalar | Sayfa başına "çevrimdışı kullan"; veritabanında ilk 50 satır; bağlanınca eşitleme; metin birleşir, diğer alanlarda tek taraf kalabilir | hayır | 2 | 10+ |
 | Mobil uygulamalar | iOS ve Android | hayır | Kapsam dışı | — |
@@ -584,21 +584,21 @@ Tasarım spec'i bu matrise göre güncellendi (2026-11-29): izinler, paylaşım,
 | Özellik | Notion davranışı | Bizde kullanılıyor | Aşama | Plan |
 |---|---|---|---|---|
 | Tema | Açık, koyu, sistem; hesap genelinde | hayır | 1 | 1 |
-| Yazı tipleri | Varsayılan sans, Serif, Mono; bizde açık lisanslı karşılıklar (bkz. 3) | hayır | 1 | 4 |
-| Yazı boyutu ölçeği | Gövde, başlık, H1–H3 boyutları ve aralıkları (bkz. 3) | hayır | 1 | 4 |
-| Metin ve arka plan paleti | 10 ad; açık ve koyu temada ayrı değerler (bkz. 3) | evet | 1 | 4 |
-| Seçim etiket renkleri | Açık pastel dolgu, koyu metin; koyu temada koyu dolgu | evet | 1 | 3 |
+| Yazı tipleri | Varsayılan sans, Serif, Mono; bizde açık lisanslı karşılıklar (bkz. 3) | hayır | 1 | 3 |
+| Yazı boyutu ölçeği | Gövde, başlık, H1–H3 boyutları ve aralıkları (bkz. 3) | hayır | 1 | 3 |
+| Metin ve arka plan paleti | 10 ad; açık ve koyu temada ayrı değerler (bkz. 3) | evet | 1 | 3 |
+| Seçim etiket renkleri | Açık pastel dolgu, koyu metin; koyu temada koyu dolgu | evet | 1 | 5 |
 | Uygulama çerçevesi renkleri | Sayfa, kenar çubuğu, ayraç, üzerine gelme, vurgu mavisi | hayır | 1 | 1 |
-| Sayfa düzeni ölçüleri | İçerik genişliği, kenar boşluğu, kapak yüksekliği, simge boyutu (bkz. 3) | hayır | 1 | 4 |
+| Sayfa düzeni ölçüleri | İçerik genişliği, kenar boşluğu, kapak yüksekliği, simge boyutu (bkz. 3) | hayır | 1 | 3 |
 | Kenar çubuğu görünümü | Yaklaşık 28 px satır, seviye başına girinti, gri üzerine gelme tonu | hayır | 1 | 1 |
-| Blok tutamacı ve + düğmesi | Sol boşlukta, üzerine gelince görünür | hayır | 1 | 4 |
-| Slash ve blok menüsü görünümü | Gruplu liste, simge kutusu, başlık + gri alt yazı; arama kutulu blok menüsü | hayır | 1 | 4 |
-| Menü gölgeleri ve köşe yarıçapları | Üç katmanlı yumuşak gölge; blok/kart 8 px, kontrol 6 px, etiket 3 px | hayır | 1 | 4 |
-| Tablo, pano, galeri ölçüleri | Satır ve başlık yüksekliği, hücre dolgusu, pano sütunu ve galeri kartı genişliği | hayır | 1 | 3 |
+| Blok tutamacı ve + düğmesi | Sol boşlukta, üzerine gelince görünür | hayır | 1 | 3 |
+| Slash ve blok menüsü görünümü | Gruplu liste, simge kutusu, başlık + gri alt yazı; arama kutulu blok menüsü | hayır | 1 | 3 |
+| Menü gölgeleri ve köşe yarıçapları | Üç katmanlı yumuşak gölge; blok/kart 8 px, kontrol 6 px, etiket 3 px | hayır | 1 | 3 |
+| Tablo, pano, galeri ölçüleri | Satır ve başlık yüksekliği, hücre dolgusu, pano sütunu ve galeri kartı genişliği | hayır | 1 | 5 |
 | Bildirim (toast) ve araç ipucu | Koyu yuvarlak bildirim kendiliğinden kaybolur; koyu araç ipucunda kısayol satırı | hayır | 1 | 1 |
-| Geçişler | Kısa üzerine gelme geçişleri; menüler hafif ölçekle açılır; azaltılmış hareket desteği | hayır | 1 | 4 |
+| Geçişler | Kısa üzerine gelme geçişleri; menüler hafif ölçekle açılır; azaltılmış hareket desteği | hayır | 1 | 3 |
 | Simgeler | Bizde açık kaynak simgeler (Lucide, Phosphor); Notion simgeleri kullanılmaz | evet | 1 | 1 |
-| Masaüstü başlık çubuğu | Başlık alanında ince sekme şeridi; Mac'te pencere düğmeleri solda, Windows'ta sağda | hayır | 1 | 7 |
+| Masaüstü başlık çubuğu | Başlık alanında ince sekme şeridi; Mac'te pencere düğmeleri solda, Windows'ta sağda | hayır | 1 | 2 |
 | Yüksek karşıtlık | Cihaz başına yüksek karşıtlık kipi | hayır | 2 | 10+ |
 
 ## 3. Görsel tasarım değerleri
@@ -740,8 +740,8 @@ Düzeltme turu 1: ikincil metin üçüncülden görünür biçimde güçlü kals
 | Kapak yüksekliği | Görüntü alanının %30'u | topluluk |
 | Sayfa simgesi | Emoji 78 px, görsel 124 px; kapağın yarısına biner | topluluk |
 | İç içe girinti | ~24 px / seviye | topluluk |
-| Tablo satırı / başlığı | 32–36 px / 32–33 px; hücre dolgusu ~5–8 px | topluluk (Plan 3'te ölçülecek) |
-| Pano sütunu | 260 px (küçük 180, büyük 320); kart köşesi 8 px | topluluk (Plan 3'te ölçülecek) |
+| Tablo satırı / başlığı | 32–36 px / 32–33 px; hücre dolgusu ~5–8 px | topluluk (Plan 5'te ölçülecek) |
+| Pano sütunu | 260 px (küçük 180, büyük 320); kart köşesi 8 px | topluluk (Plan 5'te ölçülecek) |
 | Galeri kartı | En az 260 px sütun (küçük 180, büyük 320); boşluk 16 px | topluluk |
 | Yan peek paneli | Pencerenin ~yarısı, en az ~480 px | tahmin |
 | Slash menüsü | ~324 px genişlik, en çok ~330 px yükseklik | tahmin |

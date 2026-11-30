@@ -53,6 +53,16 @@ export const pageJson = (p: string, rank: string, uid: string) =>
   `json_insert(${treePageJson(p, rank, uid, visiblePageSql(uid))}, '$.cover', ${p}.cover, '$.locked', json(CASE WHEN ${p}.locked THEN 'true' ELSE 'false' END))`;
 
 /**
+ * The `workspace` JSON (?1 = the caller): name, icon, whether sign-up is open
+ * and, for the owner and membership admins only, the number of pending
+ * sign-up requests (null for everyone else). A scalar part of the tree query.
+ */
+export const WORKSPACE_JSON = `json_object('name', (SELECT value FROM meta WHERE key = 'workspace_name'), 'icon', (SELECT value FROM meta WHERE key = 'workspace_icon'),
+         'signup_open', json(CASE WHEN COALESCE((SELECT value FROM meta WHERE key = 'signup_open'), '1') = '1' THEN 'true' ELSE 'false' END),
+         'pending_signups', CASE WHEN (SELECT role FROM users WHERE id = ?1) IN ('owner', 'membership_admin')
+           THEN (SELECT COUNT(*) FROM users WHERE status = 'pending') END)`;
+
+/**
  * GET /api/tree for user ?1: the live teamspaces whose pages belong in the
  * sidebar (those they are a member of, and open ones), every non-trashed page
  * whose ACL they can see with their level on it, their favorites among those
@@ -127,7 +137,7 @@ export async function treeBody(db: D1Database, userId: string, role: string): Pr
           FROM favorites f JOIN pages fp ON fp.id = f.page_id
           WHERE f.user_id = ?1 AND fp.trashed_at IS NULL AND fp.kind <> 'row' AND fp.acl_id IN (SELECT acl_id FROM my_acl)) AS favorites,
        e.value AS epoch, CAST(s.value AS INTEGER) AS seq,
-       json_object('name', (SELECT value FROM meta WHERE key = 'workspace_name'), 'icon', (SELECT value FROM meta WHERE key = 'workspace_icon')) AS workspace
+       ${WORKSPACE_JSON} AS workspace
      FROM lists l, meta e, meta s WHERE e.key = 'epoch' AND s.key = 'seq'`,
   ).bind(userId).first<{ teamspaces: string; pages: string; favorites: string; shared: string; epoch: string; seq: number; workspace: string }>();
   const r = row!;

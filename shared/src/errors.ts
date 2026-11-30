@@ -16,6 +16,7 @@ export const ERRORS = {
   request_too_large: 'İstek çok büyük.',
   json_required: 'İstek JSON olmalı.',
   session_required: 'Oturum açmanız gerekiyor.',
+  account_pending: 'Hesabınız onay bekliyor.',
   forbidden: 'Bu işlem için izniniz yok.',
   too_many_attempts: 'Çok fazla hatalı deneme. Biraz bekleyip yeniden deneyin.',
 
@@ -30,6 +31,10 @@ export const ERRORS = {
   invite_role_owner_only: 'Bu rolle yalnız çalışma alanı sahibi davet edebilir.',
   page_invite_guest_only: 'Sayfa daveti yalnız misafir için olur.',
   account_exists: 'Bu e-postayla kayıtlı bir hesap zaten var.',
+  signup_closed: 'Bu çalışma alanı şu an yalnız davetle katılım kabul ediyor.',
+  account_pending_approval: 'Bu e-postanın katılma isteği onay bekliyor; önce Ayarlar › Kişiler › Katılma istekleri’nden onaylayın.',
+  signup_limited: 'Çok fazla kayıt isteği var; daha sonra deneyin.',
+  invite_use_link: 'Bu e-postaya davet gönderildi; davet bağlantısını kullanın.',
   account_exists_retry: 'Bu e-postayla kayıtlı bir hesap zaten var; yeniden deneyin.',
   account_not_found: 'Bu e-postayla kayıtlı bir hesap yok.',
   account_disabled: 'Bu hesap devre dışı.',
@@ -50,6 +55,7 @@ export const ERRORS = {
   google_required: 'Şifreyi kaldırmak için hesabınıza bağlı bir Google hesabı olmalı.',
   account_session_required: 'Bu işlem için oturum açın; erişim anahtarı yetmez.',
   google_request_invalid: 'Google ile giriş isteği geçersiz. Yeniden deneyin.',
+  handoff_invalid: 'Giriş bağlantısının süresi doldu; yeniden deneyin.',
 
   // Access tokens
   token_session_required: 'Erişim anahtarı oluşturmak için oturum açın.',
@@ -158,5 +164,7 @@ export const GOOGLE_REFUSALS = [
   'google-hata', // code exchange or ID token check failed
   'google-suresi-doldu', // the 10-minute flow cookie is gone (expired or missing)
   'google-kapali', // Google sign-in is not configured
+  'kayit-kapali', // self sign-up is closed
+  'kayit-sinirli', // too many sign-up requests (per address or pending)
 ] as const;
 export type GoogleRefusal = (typeof GOOGLE_REFUSALS)[number];

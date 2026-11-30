@@ -2,6 +2,8 @@ import { useEffect, useState } from 'react';
 import { api, ApiError, setUnauthorizedHandler, type User } from './api';
 import { JoinPage } from './auth/JoinPage';
 import { LoginPage } from './auth/LoginPage';
+import { PendingPage } from './auth/PendingPage';
+import { SignupPage } from './auth/SignupPage';
 import { isLocale, setLocale, useT } from './i18n';
 import { setMeHandlers } from './me';
 import { navigate, useRoute } from './router';
@@ -28,6 +30,16 @@ export function App() {
     );
   };
 
+  // The waiting screen's re-read: still pending stays, a rejected account (401) goes to sign-in.
+  const refresh = () => {
+    api.me().then(
+      (user) => setAuth({ state: 'in', user }),
+      (e: ApiError) => {
+        if (e.status === 401) setAuth({ state: 'out' });
+      },
+    );
+  };
+
   // GET /auth/me without the "checking" screen (after sign-in, a role change).
   const reload = () => {
     api.me().then(
@@ -50,7 +62,7 @@ export function App() {
 
   // Signed out on an app route: to the sign-in page, coming back here after.
   useEffect(() => {
-    if (auth.state === 'out' && route.name !== 'login' && route.name !== 'join') {
+    if (auth.state === 'out' && route.name !== 'login' && route.name !== 'join' && route.name !== 'signup') {
       const next = location.pathname + location.search;
       navigate(next === '/' ? '/login' : `/login?next=${encodeURIComponent(next)}`, { replace: true });
     }
@@ -61,6 +73,11 @@ export function App() {
   useEffect(() => {
     if (auth.state === 'in' && loginNext !== null) navigate(loginNext, { replace: true });
   }, [auth.state, loginNext]);
+
+  const onSignup = route.name === 'signup';
+  useEffect(() => {
+    if (auth.state === 'in' && onSignup) navigate('/', { replace: true });
+  }, [auth.state, onSignup]);
 
   const theme = auth.state === 'in' ? auth.user.prefs?.theme : undefined;
   useEffect(() => {
@@ -96,10 +113,31 @@ export function App() {
         </div>
       </div>
     );
+  if (route.name === 'signup') {
+    if (auth.state === 'in') return null; // the effect above sends a signed-in user home
+    return (
+      <SignupPage
+        onSignedUp={() => {
+          navigate('/', { replace: true });
+          check();
+        }}
+      />
+    );
+  }
   if (route.name === 'login') {
     if (auth.state === 'in') return null; // the effect above sends a signed-in user on
     return <LoginPage error={route.error} next={route.next} onSignedIn={(u) => signedIn(u, route.next)} />;
   }
   if (auth.state !== 'in') return null;
+  if (auth.user.status === 'pending')
+    return (
+      <PendingPage
+        onRetry={refresh}
+        onLogout={() => {
+          void api.logout().catch(() => undefined);
+          setAuth({ state: 'out' });
+        }}
+      />
+    );
   return <Shell key={auth.user.id} user={auth.user} />;
 }

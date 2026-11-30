@@ -84,8 +84,11 @@ function cookie(res: Response, name: string) {
 const pair = (setCookie: string | null) => (setCookie ? setCookie.slice(0, setCookie.indexOf(';')) : '');
 
 type Started = { state: string; nonce: string; challenge: string; oauthCookie: string; location: URL };
-async function start(next?: string): Promise<Started> {
-  const res = await get(`/auth/google/start${next === undefined ? '' : `?next=${encodeURIComponent(next)}`}`);
+async function start(next?: string, dstate?: string): Promise<Started> {
+  const query = new URLSearchParams();
+  if (dstate !== undefined) query.set('desktop', '1'), query.set('dstate', dstate);
+  if (next !== undefined) query.set('next', next);
+  const res = await get(`/auth/google/start${query.size ? `?${query}` : ''}`);
   expect(res.status).toBe(302);
   const location = new URL(res.headers.get('location')!);
   const oauthCookie = pair(cookie(res, 'ern_oauth'));
@@ -103,9 +106,9 @@ const baseClaims = (s: Started, email: string, sub: string): Claims => {
 async function signIn(
   email: string,
   sub: string,
-  opts: { claims?: Claims; header?: Record<string, unknown>; key?: CryptoKey; next?: string } = {},
+  opts: { claims?: Claims; header?: Record<string, unknown>; key?: CryptoKey; next?: string; dstate?: string } = {},
 ) {
-  const s = await start(opts.next);
+  const s = await start(opts.next, opts.dstate);
   const code = `code-${++seq}`;
   codes.set(code, { claims: { ...baseClaims(s, email, sub), ...opts.claims }, challenge: s.challenge, header: opts.header, key: opts.key });
   return get(`/auth/google/callback?code=${code}&state=${s.state}`, s.oauthCookie);
@@ -229,10 +232,38 @@ describe('Google sign-in', () => {
     expect((await userRow('wide@example.test'))?.role).toBe('member');
   });
 
-  it('a Google account with no invite and no user is refused', async () => {
+  it('a Google account with no invite and no user becomes a pending guest, never an active member', async () => {
     const res = await signIn('nobody@example.test', 'sub-nobody');
-    expectRefused(res, 'davet-yok');
-    expect(await userRow('nobody@example.test')).toBeNull();
+    expect(res.headers.get('location')).toBe('/');
+    expect(await userRow('nobody@example.test')).toMatchObject({ role: 'guest' });
+  });
+
+  it('Google sign-in with no account and no invite creates a pending account (signup_via google)', async () => {
+    const res = await signIn('self.google@example.test', 'sub-self');
+    expect(res.status).toBe(302);
+    expect(res.headers.get('location')).toBe('/');
+    const u = await env.DB.prepare('SELECT role, status, signup_via, google_sub, pw_hash FROM users WHERE email = ?')
+      .bind('self.google@example.test').first<Record<string, unknown>>();
+    expect(u).toMatchObject({ role: 'guest', status: 'pending', signup_via: 'google', google_sub: 'sub-self', pw_hash: null });
+    expect((await me(res)).body.user?.status).toBe('pending');
+  });
+
+  it('Google sign-in with no account and no invite when sign-up is closed is refused (kayit-kapali)', async () => {
+    await env.DB.prepare(`INSERT INTO meta (key, value) VALUES ('signup_open', '0') ON CONFLICT (key) DO UPDATE SET value = '0'`).run();
+    try {
+      expectRefused(await signIn('closed.google@example.test', 'sub-closed'), 'kayit-kapali');
+      expect(await userRow('closed.google@example.test')).toBeNull();
+    } finally {
+      await env.DB.prepare(`DELETE FROM meta WHERE key = 'signup_open'`).run();
+    }
+  });
+
+  it('Google sign-in with no account and no invite when limited is refused (kayit-sinirli)', async () => {
+    const day = new Date().toISOString().slice(0, 10);
+    await env.DB.prepare(`INSERT INTO register_quota (day, key, n) VALUES (?1, 'signup:unknown', 5) ON CONFLICT (day, key) DO UPDATE SET n = 5`).bind(day).run();
+    expectRefused(await signIn('limited.google@example.test', 'sub-limited'), 'kayit-sinirli');
+    expect(await userRow('limited.google@example.test')).toBeNull();
+    await env.DB.prepare(`DELETE FROM register_quota WHERE key = 'signup:unknown'`).run();
   });
 
   it('a mismatched state is refused', async () => {
@@ -353,6 +384,26 @@ describe('Google sign-in', () => {
     expect((await me(again)).status).toBe(200);
   });
 
+  it('a verified Google sign-in takes over a pending password sign-up made for its email (pre-hijack)', async () => {
+    // The attacker asks to join with the victim's address and a password they know.
+    const key = b64url(await sha256('ernation-test:attacker'));
+    const salt = b64url(crypto.getRandomValues(new Uint8Array(16)));
+    const squat = await post('/auth/signup', { email: 'victim@example.test', name: 'Saldırgan', key, salt }, { 'CF-Connecting-IP': '198.51.100.77' });
+    expect(squat.status).toBe(200);
+    const attacker = pair(cookie(squat, 'ern_session'));
+    const before = await userRow('victim@example.test');
+    expect((await get('/auth/me', attacker)).status).toBe(200);
+
+    // The owner of the address signs in with Google: same row, Google only, the attacker is out.
+    const res = await signIn('victim@example.test', 'sub-victim', { claims: { name: 'Gerçek Kişi' } });
+    expect(res.headers.get('location')).toBe('/');
+    expect((await me(res)).body.user).toMatchObject({ email: 'victim@example.test', name: 'Gerçek Kişi', status: 'pending', has_password: false, has_google: true });
+    const after = await env.DB.prepare('SELECT id, status, signup_via, google_sub, pw_hash, pw_salt FROM users WHERE email = ?').bind('victim@example.test').first();
+    expect(after).toEqual({ id: before!.id, status: 'pending', signup_via: 'google', google_sub: 'sub-victim', pw_hash: null, pw_salt: null });
+    expect((await get('/auth/me', attacker)).status).toBe(401);
+    expect((await post('/auth/login', { email: 'victim@example.test', key })).status).toBe(401);
+  });
+
   it('a Google sub already linked to another account cannot join a new invite', async () => {
     await invite('linked-a@example.test', 'member');
     await invite('linked-b@example.test', 'member');
@@ -372,8 +423,9 @@ describe('Google sign-in', () => {
   it('an expired invite does not let a Google account in', async () => {
     await invite('late@example.test', 'member');
     await env.DB.prepare('UPDATE invites SET expires_at = expires_at - ? WHERE email = ?').bind(8 * DAY, 'late@example.test').run();
-    expectRefused(await signIn('late@example.test', 'sub-late'), 'davet-yok');
-    expect(await userRow('late@example.test')).toBeNull();
+    // The expired invite is ignored: the account is a pending guest, not the invited member.
+    expect((await signIn('late@example.test', 'sub-late')).headers.get('location')).toBe('/');
+    expect(await userRow('late@example.test')).toMatchObject({ role: 'guest' });
   });
 
   it('two racing Google sign-ins on one invite create one account', async () => {
@@ -441,5 +493,58 @@ describe('Google sign-in', () => {
     const row = await env.DB.prepare('SELECT s.token_hash FROM sessions s JOIN users u ON u.id = s.user_id WHERE u.email = ?')
       .bind('hash@example.test').first<{ token_hash: string }>();
     expect(row?.token_hash).toBe(await sha256Hex(token));
+  });
+
+  it('desktop=1 carries the app’s state through the flow and the callback hands over to /auth/desktop/handoff', async () => {
+    await invite('desk@example.test', 'member');
+    const dstate = b64url(crypto.getRandomValues(new Uint8Array(32)));
+    const s = await start('/p/abc', dstate);
+    // The flow cookie holds the desktop state; Google never sees it.
+    expect(s.oauthCookie.split('.')).toHaveLength(5);
+    expect(s.oauthCookie.endsWith(`.${dstate}`)).toBe(true);
+    expect(s.location.href).not.toContain(dstate);
+    const res = await signIn('desk@example.test', 'sub-desk', { dstate, next: '/p/abc' });
+    expect(res.status).toBe(302);
+    expect(res.headers.get('location')).toBe(`/auth/desktop/handoff?dstate=${dstate}`);
+    // The browser's own session (client 'web'), and the 2-minute flow cookie only /handoff reads.
+    expect((await me(res)).status).toBe(200);
+    expect(cookie(res, 'ern_desktop')).toBe(`ern_desktop=${dstate}; HttpOnly; Secure; SameSite=Lax; Path=/auth/desktop; Max-Age=120`);
+    const page = await get(res.headers.get('location')!, `${pair(cookie(res, 'ern_session'))}; ${pair(cookie(res, 'ern_desktop'))}`);
+    expect(page.status).toBe(200);
+    expect(await page.text()).toContain(`&amp;state=${dstate}"`);
+  });
+
+  it('a web sign-in sets no desktop flow cookie', async () => {
+    await invite('web.only@example.test', 'member');
+    const res = await signIn('web.only@example.test', 'sub-web-only');
+    expect(res.headers.get('location')).toBe('/');
+    expect(cookie(res, 'ern_desktop')).toBeNull();
+  });
+
+  it('a pending Google sign-up from the desktop also hands over', async () => {
+    const dstate = b64url(crypto.getRandomValues(new Uint8Array(32)));
+    const res = await signIn('desk.pending@example.test', 'sub-desk-pending', { dstate });
+    expect(res.headers.get('location')).toBe(`/auth/desktop/handoff?dstate=${dstate}`);
+    expect(cookie(res, 'ern_desktop')).not.toBeNull();
+    expect((await me(res)).body.user?.status).toBe('pending');
+  });
+
+  it('desktop=1 without a well-formed state goes back to sign-in with a message (it runs in the system browser); a web start ignores dstate', async () => {
+    for (const bad of ['', 'abc', 'A'.repeat(42), 'A'.repeat(44), `${'A'.repeat(42)}.`]) {
+      const res = await get(`/auth/google/start?desktop=1&dstate=${encodeURIComponent(bad)}`);
+      expect(res.status, bad).toBe(302);
+      expect(res.headers.get('location')).toBe('/login?error=google-hata');
+      expect(cookie(res, 'ern_oauth')).toBeNull();
+    }
+    expect((await get('/auth/google/start?desktop=1')).headers.get('location')).toBe('/login?error=google-hata');
+    const web = await get(`/auth/google/start?dstate=${'A'.repeat(43)}`);
+    expect(web.status).toBe(302);
+    expect(pair(cookie(web, 'ern_oauth')).split('.')).toHaveLength(4);
+  });
+
+  it('a flow cookie with a malformed desktop state is unreadable', async () => {
+    const s = await start();
+    codes.set('code-bad-dstate', { claims: baseClaims(s, 'x@example.test', 'sub-x'), challenge: s.challenge });
+    expectRefused(await get(`/auth/google/callback?code=code-bad-dstate&state=${s.state}`, `${s.oauthCookie}.abc`), 'google-suresi-doldu');
   });
 });

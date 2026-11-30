@@ -3,8 +3,11 @@ import type { AppEnv } from '../env';
 import { fromBase64url, sha256Hex, textEqual } from './crypto';
 import { cleanName, fail, jsonBody, normalizeEmail, requireJson, ROLES, UUID, type Role } from './http';
 import { requireInviteablePage } from '../acl/share';
+import { desktop } from './desktop';
 import { google } from './google';
+import { isPendingEmail } from '../users/signups';
 import { createInvite, createReset, inviteUrl, joinInvite, PAGE_LEVELS } from './invites';
+import { createPendingUser } from './signup';
 import { checkLogin, clearAttempts, hashKey, parseKey, parseSalt, saltFor } from './password';
 import { clearSessionCookie, isAgent, newSession, requireUser, sessionToken, setSessionCookie } from './session';
 
@@ -20,8 +23,9 @@ auth.use('*', async (c, next) => {
   await next();
 });
 
-// Mounted after the middleware above so it covers any POST under /auth/google too.
+// Mounted after the middleware above so it covers any POST under /auth/google and /auth/desktop too.
 auth.route('/google', google);
+auth.route('/desktop', desktop);
 
 const body = (c: Context<AppEnv>) => jsonBody(c, MAX_BODY);
 
@@ -62,7 +66,7 @@ auth.post('/invite', async (c) => {
     await requireInviteablePage(c.env.DB, me, pageId);
   }
   const token = await createInvite(c.env.DB, { email, role, pageId, level, createdBy: me.id }, 'invite');
-  if (!token) fail(409, 'account_exists');
+  if (!token) fail(409, (await isPendingEmail(c.env.DB, email)) ? 'account_pending_approval' : 'account_exists');
   return c.json({ url: inviteUrl(origin(c), token) });
 });
 
@@ -71,8 +75,12 @@ auth.post('/reset', async (c) => {
   const me = await requireUser(c);
   if (isAgent(me)) fail(403, 'invite_session_required');
   if (me.role !== 'owner') fail(403, 'reset_owner_only');
-  const token = await createReset(c.env.DB, emailOf(b.email), me.id);
-  if (!token) fail(404, 'account_not_found');
+  const email = emailOf(b.email);
+  const token = await createReset(c.env.DB, email, me.id);
+  if (!token) {
+    if (await isPendingEmail(c.env.DB, email)) fail(409, 'account_pending_approval');
+    fail(404, 'account_not_found');
+  }
   return c.json({ url: inviteUrl(origin(c), token) });
 });
 
@@ -90,6 +98,28 @@ auth.post('/join', async (c) => {
   const { user, sessionToken: token } = await joinInvite(c.env.DB, { token: b.token as string, name, key, salt });
   setSessionCookie(c, token);
   return c.json({ user });
+});
+
+auth.post('/signup', async (c) => {
+  const b = await body(c);
+  const email = emailOf(b.email);
+  const name = cleanName(b.name) ?? fail(400, 'name_required');
+  const key = parseKey(b.key) ?? fail(400, 'invalid_key');
+  const salt = parseSalt(b.salt) ?? fail(400, 'invalid_salt');
+  const r = await createPendingUser(
+    c.env.DB,
+    { email, name, pwSalt: salt, pwHash: await hashKey(key), googleSub: null, via: 'password' },
+    c.req.header('CF-Connecting-IP') ?? 'unknown',
+  );
+  if (!r.ok) {
+    if (r.reason === 'closed') fail(403, 'signup_closed');
+    if (r.reason === 'limited') fail(429, 'signup_limited');
+    // R10: an invited email joins through the invite link or Google, never by claiming it here.
+    if (r.reason === 'invite_link') fail(409, 'invite_use_link');
+    fail(409, 'account_exists');
+  }
+  setSessionCookie(c, r.sessionToken);
+  return c.json({ status: r.status });
 });
 
 auth.post('/login', async (c) => {
@@ -125,12 +155,12 @@ auth.post('/logout', async (c) => {
 // The caller with what the settings window shows (avatar, preferences,
 // whether a password is set). D1 builds the JSON; prefs is stored JSON text.
 auth.get('/me', async (c) => {
-  const me = await requireUser(c);
+  const me = await requireUser(c, { allowPending: true });
   const row = await c.env.DB.prepare(
-    `SELECT json_object('id', id, 'email', email, 'name', name, 'role', ?2, 'avatar', avatar, 'prefs', json(prefs),
+    `SELECT json_object('id', id, 'email', email, 'name', name, 'role', ?2, 'status', ?3, 'avatar', avatar, 'prefs', json(prefs),
        'has_password', json(CASE WHEN pw_hash IS NULL THEN 'false' ELSE 'true' END),
        'has_google', json(CASE WHEN google_sub IS NULL THEN 'false' ELSE 'true' END)) AS user FROM users WHERE id = ?1`,
-  ).bind(me.id, me.role).first<{ user: string }>();
+  ).bind(me.id, me.role, me.status).first<{ user: string }>();
   if (!row) fail(401, 'session_required');
   return c.body(`{"user":${row.user}}`, 200, { 'content-type': 'application/json; charset=UTF-8' });
 });
@@ -138,7 +168,7 @@ auth.get('/me', async (c) => {
 // "Tüm cihazlardan çıkış": every session of the caller ends, this one too.
 // Access tokens are left alone (Erişim anahtarları manages them).
 auth.post('/logout-all', async (c) => {
-  const me = await requireUser(c);
+  const me = await requireUser(c, { allowPending: true });
   if (isAgent(me)) fail(403, 'account_session_required');
   await c.env.DB.prepare('DELETE FROM sessions WHERE user_id = ?').bind(me.id).run();
   clearSessionCookie(c);

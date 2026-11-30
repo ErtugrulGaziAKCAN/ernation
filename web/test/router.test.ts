@@ -21,6 +21,7 @@ describe('router', () => {
     expect(parseRoute('/p/123', '')).toEqual({ name: 'page', pageId: '123' });
     expect(parseRoute('/login', '?error=davet-yok&next=%2F%2Fevil')).toEqual({ name: 'login', error: 'davet-yok', next: '/' });
     expect(parseRoute('/join', '')).toEqual({ name: 'join' });
+    expect(parseRoute('/signup', '')).toEqual({ name: 'signup' });
     expect(parseRoute('/nope', '')).toEqual({ name: 'home' });
   });
 });

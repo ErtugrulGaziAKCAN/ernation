@@ -419,3 +419,25 @@
   clip: rect(0 0 0 0);
   white-space: nowrap;
 }
+
+/* Katılma istekleri: name and address on the left, then badge, role, buttons; wraps in a narrow window. */
+.signup-row {
+  flex-wrap: wrap;
+}
+.signup-row .settings-list-text {
+  flex: 1 1 200px;
+  min-width: 0;
+}
+.signup-via {
+  flex: none;
+  white-space: nowrap;
+}
+.signup-row .settings-select {
+  width: auto;
+  min-width: 120px;
+}
+.signup-actions {
+  display: flex;
+  flex: none;
+  gap: 6px;
+}

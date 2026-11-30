@@ -42,7 +42,9 @@ export const catalog = (lang: 'tr' | 'en'): Messages => (lang === 'tr' ? tr : en
 
 const NO_PAGE = '00000000-0000-4000-8000-000000000000';
 const sidebar = (page: Page) => page.getByTestId('sidebar');
-const navButton = (page: Page, label: string) => sidebar(page).getByRole('button', { name: label, exact: true });
+// A row's accessible name may add its badge ("Ayarlar, 1 bekleyen katılma isteği").
+const navButton = (page: Page, label: string) =>
+  sidebar(page).getByRole('button', { name: new RegExp(`^${label.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(, .+)?$`) });
 const pageRow = (page: Page, title: string) => sidebar(page).locator(`[data-testid="section-teamspaces"] [data-testid="page-row"][data-title="${title}"] > .row`).first();
 const tsRow = (page: Page, name: string) => sidebar(page).locator(`[data-testid="teamspace-row"][data-name="${name}"] > .row`);
 
@@ -135,6 +137,26 @@ export const SCREENS: Screen[] = [
     },
   },
   {
+    name: 'login-desktop-google',
+    who: 'anon',
+    // In the desktop app (its bridge stubbed) Google sign-in goes to the system browser and the page says so.
+    open: async (page, { m }) => {
+      await page.addInitScript(() => {
+        (window as unknown as { ernationDesktop: unknown }).ernationDesktop = {
+          version: '0.1.0',
+          platform: 'darwin',
+          onUpdate: () => () => {},
+          installUpdate: async () => null,
+          checkUpdate: async () => null,
+          googleSignIn: async () => true,
+        };
+      });
+      await page.goto('/login');
+      await page.getByRole('link', { name: m.login.google }).click();
+      await expect(page.getByRole('status')).toHaveText(m.login.googleInBrowser);
+    },
+  },
+  {
     name: 'login-wrong-password',
     who: 'anon',
     // An unknown address per cell, so the login backoff of one cell never slows another.
@@ -163,6 +185,60 @@ export const SCREENS: Screen[] = [
     open: async (page) => {
       await page.goto('/join');
       await expect(page.getByRole('alert')).toBeVisible();
+    },
+  },
+  {
+    name: 'signup',
+    who: 'anon',
+    open: async (page, { m }) => {
+      await page.goto('/signup');
+      await expect(page.getByLabel(m.signup.name)).toBeVisible();
+    },
+  },
+  {
+    name: 'signup-closed',
+    who: 'anon',
+    // The server's answer for a closed sign-up, played back (closing it for real would shut every other cell out).
+    expected: [/^403 POST \/auth\/signup$/],
+    open: async (page, { m }) => {
+      await page.route('**/auth/signup', (route) =>
+        route.fulfill({ status: 403, contentType: 'application/json', json: { error: 'Bu çalışma alanı şu an yalnız davetle katılım kabul ediyor.', code: 'signup_closed' } }),
+      );
+      await page.goto('/signup');
+      await page.getByLabel(m.signup.name).fill('Sweep Kişi');
+      await page.getByLabel(m.signup.email).fill('sweep-closed@ernation.test');
+      await page.getByLabel(m.signup.password).fill('sweep-sifre-123');
+      await page.getByRole('button', { name: m.signup.submit }).click();
+      await expect(page.getByRole('alert')).toBeVisible({ timeout: 15_000 });
+    },
+  },
+  {
+    name: 'pending',
+    who: 'anon',
+    // A real pending account would use up the day's sign-up quota; the waiting screen is /auth/me with status "pending".
+    expected: [],
+    open: async (page, { m }) => {
+      await page.route('**/auth/me', (route) =>
+        route.fulfill({ json: { user: { id: 'pending-sweep', email: 'bekleyen-sweep@ernation.test', name: 'Bekleyen Kişi', role: 'guest', status: 'pending' } } }),
+      );
+      await page.goto('/');
+      await expect(page.getByRole('heading', { name: m.pending.title })).toBeVisible();
+    },
+  },
+  {
+    name: 'legal-privacy',
+    who: 'anon',
+    open: async (page) => {
+      await page.goto('/gizlilik');
+      await expect(page.getByRole('heading', { level: 1 }).first()).toBeVisible();
+    },
+  },
+  {
+    name: 'legal-terms',
+    who: 'anon',
+    open: async (page) => {
+      await page.goto('/kosullar');
+      await expect(page.getByRole('heading', { level: 1 }).first()).toBeVisible();
     },
   },
 
@@ -326,6 +402,15 @@ export const SCREENS: Screen[] = [
       const win = await people(page, ctx, 'members');
       await win.getByRole('button', { name: ctx.m.settings.roleOf('Üye Kişi') }).click();
       await expect(page.getByRole('menu', { name: ctx.m.settings.roleOf('Üye Kişi') })).toBeVisible();
+    },
+  },
+  {
+    name: 'settings-requests',
+    who: 'owner',
+    open: async (page, ctx) => {
+      const win = await settings(page, ctx, 'people', 'settings-people');
+      await win.getByRole('tab', { name: new RegExp(`^${ctx.m.settings.peopleTabs.requests}`) }).click();
+      await expect(win.getByTestId('signup-row')).toHaveCount(1);
     },
   },
   { name: 'settings-teamspaces', who: 'owner', open: async (page, ctx) => void (await settings(page, ctx, 'teamspaces', 'settings-teamspaces')) },

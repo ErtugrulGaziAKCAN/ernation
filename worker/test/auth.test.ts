@@ -87,7 +87,7 @@ describe('auth', () => {
     const me = await get('/auth/me', cookieOf(res));
     expect(me.status).toBe(200);
     // /auth/me adds what the settings window shows (Task 13).
-    expect(await me.json()).toEqual({ user: { ...user, avatar: null, prefs: {}, has_password: true, has_google: false } });
+    expect(await me.json()).toEqual({ user: { ...user, status: 'active', avatar: null, prefs: {}, has_password: true, has_google: false } });
 
     const row = await env.DB.prepare('SELECT pw_salt, pw_hash FROM users WHERE id = ?').bind(user.id).first<{ pw_salt: string; pw_hash: string }>();
     expect(row?.pw_salt).toBe(salt);
@@ -107,7 +107,7 @@ describe('auth', () => {
 
     const ok = await login(' Grace@Example.test', 'doğru');
     expect(ok.status).toBe(200);
-    expect(((await ok.json()) as { user: { email: string } }).user.email).toBe('grace@example.test');
+    expect(((await ok.json()) as { user: { email: string; status: string } }).user).toMatchObject({ email: 'grace@example.test', status: 'active' });
     expect((await get('/auth/me', cookieOf(ok))).status).toBe(200);
     expect(spy).toHaveBeenCalledTimes(1);
 

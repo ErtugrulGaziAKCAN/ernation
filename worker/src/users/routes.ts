@@ -35,11 +35,11 @@ export async function usersJson(db: D1Database, me: { id: string; role: Role }):
   const sql =
     me.role === 'guest'
       ? `SELECT json_group_array(${USER_JSON} ORDER BY u.name, u.id) AS users FROM users u
-         WHERE u.disabled_at IS NULL AND (u.id = ?1 OR 'u:' || u.id IN (
+         WHERE u.disabled_at IS NULL AND u.status = 'active' AND (u.id = ?1 OR 'u:' || u.id IN (
            SELECT g.principal FROM acl_grants g JOIN (${myAclsSql('?1')}) m ON m.acl_id = g.acl_id
            WHERE g.level <> 'none' AND substr(g.principal, 1, 2) = 'u:'
              AND EXISTS (SELECT 1 FROM pages lp WHERE lp.acl_id = g.acl_id AND lp.trashed_at IS NULL)))`
-      : `SELECT json_group_array(${USER_JSON} ORDER BY u.name, u.id) AS users FROM users u WHERE u.disabled_at IS NULL AND ?1 IS NOT NULL`;
+      : `SELECT json_group_array(${USER_JSON} ORDER BY u.name, u.id) AS users FROM users u WHERE u.disabled_at IS NULL AND u.status = 'active' AND ?1 IS NOT NULL`;
   const row = await db.prepare(sql).bind(me.id).first<{ users: string }>();
   return `{"users":${row?.users ?? '[]'}}`;
 }
@@ -66,7 +66,7 @@ users.get('/manage', async (c) => {
            WHERE g.principal = 'u:' || u.id AND g.level <> 'none' AND p.trashed_at IS NULL
              AND g.acl_id IN (SELECT acl_id FROM mine)) ELSE '[]' END))
        ORDER BY u.disabled_at IS NOT NULL, u.name, u.id) AS users
-     FROM users u`,
+     FROM users u WHERE u.status = 'active'`,
   ).bind(me.id).first<{ users: string }>();
   return c.body(`{"users":${row?.users ?? '[]'}}`, 200, JSON_TYPE);
 });
@@ -123,7 +123,7 @@ function parsePrefs(v: unknown): string {
   return JSON.stringify(out);
 }
 
-type Target = { id: string; role: Role; disabled_at: number | null; owners: number };
+type Target = { id: string; role: Role; disabled_at: number | null; status: string; owners: number };
 
 users.patch('/:id', async (c) => {
   requireJson(c);
@@ -154,9 +154,10 @@ users.patch('/:id', async (c) => {
   let target: Target | null = null;
   if (admin) {
     target = await db.prepare(
-      `SELECT id, role, disabled_at, (SELECT COUNT(*) FROM users WHERE role = 'owner' AND disabled_at IS NULL) AS owners FROM users WHERE id = ?`,
+      `SELECT id, role, disabled_at, status, (SELECT COUNT(*) FROM users WHERE role = 'owner' AND disabled_at IS NULL) AS owners FROM users WHERE id = ?`,
     ).bind(id).first<Target>();
     if (!target) fail(404, 'person_not_found');
+    if (target.status === 'pending') fail(409, 'account_pending_approval');
     if (me.role === 'membership_admin') {
       const plain = (r: Role) => r === 'member' || r === 'guest';
       if (role !== null && !(plain(target.role) && plain(role))) fail(403, 'admin_limit');
