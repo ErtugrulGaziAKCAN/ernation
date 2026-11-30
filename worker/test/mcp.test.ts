@@ -838,7 +838,9 @@ describe('databases (Plan 4 Task 8)', () => {
     await newUser(owner, 'gizli@mcp.test', 'member');
     const kapali = await newUser(owner, 'kapali@mcp.test', 'member');
     expect((await send('PATCH', `/api/users/${kapali.id}`, owner, { disabled: true })).status).toBe(200);
-    expect((await send('POST', '/auth/invite', owner, { email: 'bekleyen@mcp.test', role: 'member' })).status).toBe(200);
+    // A real pending account: a users row with status 'pending' (migration 0009); an invite alone makes no row.
+    const bekleyen = await newUser(owner, 'bekleyen@mcp.test', 'member');
+    await env.DB.prepare(`UPDATE users SET status = 'pending' WHERE id = ?`).bind(bekleyen.id).run();
     expect((await send('PUT', `/api/pages/${gorevler()}/share`, owner, { principal: `u:${guest.id}`, level: 'edit_content' })).status).toBe(200);
     const [r] = await newRows(memberToken, [{ title: 'E-posta yoklaması' }]);
     const probe = async (token: string, email: string) => {
@@ -867,6 +869,57 @@ describe('databases (Plan 4 Task 8)', () => {
     expect(asGuest.data.properties.find((p: { name: string }) => p.name === 'Proje').relation).toEqual({ database: null, two_way: true, limit: null });
     expect(asGuest.text).not.toContain(projects.page.id);
     expect((await ok(memberToken, 'fetch', { id: gorevler() })).properties.find((p: { name: string }) => p.name === 'Proje').relation.database).toBe(projects.page.id);
+  });
+
+  it('people follow one rule: emails only of listable people, ids kept on write-back, filters by any id (P4-R65)', async () => {
+    const guest = await newUser(owner, 'misafir2@mcp.test', 'guest');
+    const guestToken = await mintToken(guest);
+    const hiddenInCell = await newUser(owner, 'hucrede@mcp.test', 'member');
+    const hiddenElsewhere = await newUser(owner, 'baska@mcp.test', 'member');
+    const leaving = await newUser(owner, 'ayrilan@mcp.test', 'member');
+    expect((await send('PUT', `/api/pages/${gorevler()}/share`, owner, { principal: `u:${guest.id}`, level: 'edit_content' })).status).toBe(200);
+    const [r] = await newRows(memberToken, [{ title: 'Kişi kuralı', properties: { Sorumlu: ['hucrede@mcp.test'] } }]);
+
+    // Read: the guest cannot list that member: `{id, name}`, never the email.
+    const seen = await call(guestToken, 'fetch', { id: r!.id });
+    expect(seen.data.properties.Sorumlu).toEqual([{ id: hiddenInCell.id, name: expect.any(String) }]);
+    // (Test accounts are named "Kişi <email>": the email as a value is what must not appear.)
+    expect(seen.text).not.toContain('"hucrede@mcp.test"');
+    const grouped = await call(guestToken, 'query', { database: gorevler(), filter: { property: 'Ad', condition: 'equals', value: 'Kişi kuralı' }, group_by: { property: 'Sorumlu' } });
+    expect(grouped.data.groups[0].key).toBe(hiddenInCell.id);
+    expect(grouped.text).not.toContain('"hucrede@mcp.test"');
+
+    // Write-back: the person already in the cell stays (as read), the guest adds itself.
+    const back = await ok(guestToken, 'update-page', { id: r!.id, properties: { Sorumlu: [...seen.data.properties.Sorumlu, 'misafir2@mcp.test'] } });
+    expect(back.properties.Sorumlu).toEqual([{ id: hiddenInCell.id, name: expect.any(String) }, 'misafir2@mcp.test']);
+    expect((await ok(memberToken, 'fetch', { id: r!.id })).properties.Sorumlu).toEqual(['hucrede@mcp.test', 'misafir2@mcp.test']);
+
+    // A new id the guest cannot list is refused exactly as an unknown id (N1): no email comes back.
+    const hiddenId = await call(guestToken, 'update-page', { id: r!.id, properties: { Sorumlu: [hiddenElsewhere.id] } });
+    const unknownId = await call(guestToken, 'update-page', { id: r!.id, properties: { Sorumlu: [crypto.randomUUID()] } });
+    expect(hiddenId.isError).toBe(true);
+    expect(hiddenId.text).toBe(unknownId.text);
+    expect(hiddenId.text).not.toContain('baska@mcp.test');
+    expect(seen.data.properties.Sorumlu[0].name).toBe('Kişi hucrede@mcp.test');
+    const newRow = await call(guestToken, 'create-pages', { parent: { type: 'database', id: gorevler() }, pages: [{ title: 'x', properties: { Sorumlu: [hiddenElsewhere.id] } }] });
+    expect(newRow.text).toBe((await call(guestToken, 'create-pages', { parent: { type: 'database', id: gorevler() }, pages: [{ title: 'x', properties: { Sorumlu: [crypto.randomUUID()] } }] })).text);
+
+    // Filters: any well-formed id is accepted; the id shown to the guest finds the row, an unknown one nothing.
+    const byId = await ok(guestToken, 'query', { database: gorevler(), filter: { property: 'Sorumlu', condition: 'contains', value: hiddenInCell.id } });
+    expect(byId.rows.map((x: { id: string }) => x.id)).toEqual([r!.id]);
+    expect((await ok(guestToken, 'query', { database: gorevler(), filter: { property: 'Sorumlu', condition: 'contains', value: crypto.randomUUID() } })).rows).toEqual([]);
+    expect((await ok(guestToken, 'query', { database: gorevler(), filter: { property: 'Sorumlu', condition: 'contains', value: hiddenElsewhere.id } })).rows).toEqual([]);
+
+    // A member's row with an assignee who is then disabled: shown as {id, name}, kept on write-back.
+    await ok(memberToken, 'update-page', { id: r!.id, properties: { Sorumlu: ['ayrilan@mcp.test'] } });
+    expect((await send('PATCH', `/api/users/${leaving.id}`, owner, { disabled: true })).status).toBe(200);
+    const after = await ok(memberToken, 'fetch', { id: r!.id });
+    expect(after.properties.Sorumlu).toEqual([{ id: leaving.id, name: expect.any(String) }]);
+    const kept = await ok(memberToken, 'update-page', { id: r!.id, properties: { Sorumlu: [...after.properties.Sorumlu, 'member@mcp.test'] } });
+    expect(kept.properties.Sorumlu).toEqual([{ id: leaving.id, name: expect.any(String) }, 'member@mcp.test']);
+    // A disabled person who is not in the cell cannot be added back.
+    await ok(memberToken, 'update-page', { id: r!.id, properties: { Sorumlu: [] } });
+    expect(await refused(memberToken, 'update-page', { id: r!.id, properties: { Sorumlu: [leaving.id] } })).toBe('invalid_property_value');
   });
 
   it('group_by keys read as values do: option names, emails, page links (I2)', async () => {

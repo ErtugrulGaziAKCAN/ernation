@@ -222,9 +222,11 @@ function agentRow(db: DbCache, shown: Shown, level: Level, schema: Schema, proje
  */
 function agentGroupKey(prop: PropertyDef | undefined, key: string, value: unknown, actx: AgentCtx): { key: string; value: unknown } {
   if (key === '' || !prop) return { key, value };
+  // A person the reader may list by email; anyone else by id, with their name (P4-R65).
   const person = () => {
-    const email = actx.users.get(key)?.email;
-    return email ? { key: email, value: email } : null;
+    const u = actx.users.get(key);
+    if (actx.listable && !actx.listable.has(key)) return UUID.test(key) ? { key, value: u?.name ?? null } : null;
+    return u?.email ? { key: u.email, value: u.email } : null;
   };
   const page = () => (actx.titles.has(key) ? { key: `${actx.origin}/p/${key}`, value: actx.titles.get(key)! } : UUID.test(key) ? { key: 'hidden', value: null } : null);
   switch (prop.type) {
@@ -309,6 +311,7 @@ export async function presentAgentRows(
   schema: Schema,
   known: ReadonlyMap<string, number>,
   origin: string,
+  listable: ReadonlySet<string> | null,
 ): Promise<Record<string, unknown>[]> {
   const comp = ctx.store.component([db.id]);
   ctx.computer.touchAll(comp);
@@ -319,15 +322,35 @@ export async function presentAgentRows(
   // names (people as emails) came with it. Only a cold write can need this lookup (P4-R62 M5).
   const stale = Date.now() - ctx.usersAt.at > USERS_TTL_MS;
   const need = vis.missing(aclsOf(ctx.store, schema, rows));
-  const stmts = [...(stale ? [ctx.d1.prepare('SELECT id, name, email FROM users')] : []), ...(need.length ? [vis.statement(ctx.d1, by, need)] : [])];
+  const stmts = [
+    ...(stale ? [ctx.d1.prepare('SELECT id, name, email FROM users')] : []),
+    ...(need.length ? [vis.statement(ctx.d1, by, need)] : []),
+    ...(listable ? [] : [listableStatement(ctx.d1, by)]),
+  ];
+  let people = listable;
   if (stmts.length) {
     const res = await ctx.d1.batch(stmts);
-    if (stale) setUsers(ctx, res[0]);
-    if (need.length) vis.take(need, res[stale ? 1 : 0]);
+    let at = 0;
+    if (stale) setUsers(ctx, res[at++]);
+    if (need.length) vis.take(need, res[at++]);
+    if (!people) people = listableOf(ctx, res[at++]);
   }
   const titles = titlesOf(ctx.store, vis, comp);
-  const actx: AgentCtx = { locale: 'en', tz: ctx.computer.tz, now: Date.now(), users: ctx.computer.users, titles, origin };
+  const actx: AgentCtx = { locale: 'en', tz: ctx.computer.tz, now: Date.now(), users: ctx.computer.users, titles, origin, listable: people ?? new Set() };
   return rows.map((r) => agentRow(db, mask(vis, ctx.store, schema, r), levelOf(vis.rank(r.acl_id)), schema, null, actx));
+}
+
+/** The ids of the people the reader may list (list-users' set): whom an agent read shows as emails (P4-R65). */
+function listableStatement(d1: D1Database, by: Caller): D1PreparedStatement {
+  return d1.prepare(`SELECT u.id, u.name, u.email FROM users u WHERE ${listableUserSql('u', '?1', by.role)}`).bind(by.id);
+}
+
+/** listableStatement's ids; accounts the DO's names do not hold yet join them (a new account reads as its email at once). */
+function listableOf(ctx: RowsCtx, r: D1Result | undefined): Set<string> {
+  const rows = (r?.results ?? []) as { id: string; name: string; email: string }[];
+  const missing = rows.filter((u) => !ctx.computer.users.has(u.id));
+  if (missing.length > 0) ctx.computer.users = new Map([...ctx.computer.users, ...missing.map((u) => [u.id, { name: u.name, email: u.email }] as const)]);
+  return new Set(rows.map((u) => u.id));
 }
 
 // --- loading -------------------------------------------------------------------------------------
@@ -600,8 +623,11 @@ export function queryRows(ctx: RowsCtx, by: Caller, dbId: string, input: unknown
     const known = before ? [...aclsOf(store, before.schema, before.rows.values())].filter((a) => a !== before.page.acl_id) : [];
     // An agent's filter values (emails, row addresses) are looked up in the same batch.
     const named = paging.byName ? namedValueStatements(ctx.d1, by, input.filter) : { stmts: [], read: () => ({ emails: new Map(), addresses: new Map() }) };
-    const { ensured, comp, pre } = await load(ctx, by, [dbId], vis, { acls: known, pre: named.stmts });
+    // An agent reads emails only of the people it may list (P4-R65): that set rides in the batch too.
+    const agent = common.format === 'agent';
+    const { ensured, comp, pre } = await load(ctx, by, [dbId], vis, { acls: known, pre: [...named.stmts, ...(agent ? [listableStatement(ctx.d1, by)] : [])] });
     const values = named.read(pre);
+    const listable = agent ? listableOf(ctx, pre[named.stmts.length]) : undefined;
     const db = store.get(dbId);
     if (!db) return refuse(400, 'not_a_database');
     await catchUp(ctx, ensured, comp, SYSTEM);
@@ -634,7 +660,7 @@ export function queryRows(ctx: RowsCtx, by: Caller, dbId: string, input: unknown
     });
     const total = result.entries.length;
     const page = result.entries.slice(paging.offset, paging.offset + paging.size);
-    const actx: AgentCtx = { locale: common.locale, tz: common.tz, now, users: computer.users, titles, origin: common.origin };
+    const actx: AgentCtx = { locale: common.locale, tz: common.tz, now, users: computer.users, titles, origin: common.origin, ...(listable ? { listable } : {}) };
     // Group keys as an agent reads values (option names, emails, page links), else the engine's.
     const q = check.query as Query;
     const keyOf = (g: Query['group_by']) => {
@@ -694,13 +720,20 @@ export function readRows(
     const cached = wanted.flatMap((id) => store.findRow(id) ?? []);
     // Every wanted page by id (one row each): a row the cache holds may be trashed by now, and the
     // catch-up then drops it from the cache.
-    const pre = [d1.prepare(`SELECT ${ROW_COLUMNS}, parent_id, kind FROM pages WHERE id IN (SELECT value FROM json_each(?1))`).bind(JSON.stringify(wanted))];
+    const agent = common.format === 'agent';
+    const pre = [
+      d1.prepare(`SELECT ${ROW_COLUMNS}, parent_id, kind FROM pages WHERE id IN (SELECT value FROM json_each(?1))`).bind(JSON.stringify(wanted)),
+      // An agent reads emails only of the people it may list (P4-R65).
+      ...(agent ? [listableStatement(d1, by)] : []),
+    ];
+    let listable: Set<string> | undefined;
     const knownAcls = cached.flatMap(({ db, row }) => [...aclsOf(store, db.schema, [row])]);
     let found: (PageRowOut & { parent_id: string | null; kind: string })[] = [];
     const { ensured, comp } = await load(ctx, by, [...new Set(cached.map((c) => c.db.id))], vis, {
       pre, acls: knownAcls,
       more: (res) => {
         found = (res[0]?.results ?? []) as typeof found;
+        if (agent) listable = listableOf(ctx, res[1]);
         return found.filter((r) => r.kind === 'row' && r.parent_id).map((r) => r.parent_id!);
       },
     });
@@ -750,7 +783,7 @@ export function readRows(
     }
     const db = first.db;
     const titles = titlesOf(store, vis, comp);
-    const actx: AgentCtx = { locale: common.locale, tz: common.tz, now, users: computer.users, titles, origin: common.origin };
+    const actx: AgentCtx = { locale: common.locale, tz: common.tz, now, users: computer.users, titles, origin: common.origin, ...(listable ? { listable } : {}) };
     const out = visible
       .filter((p) => p.db.id === db.id)
       .map((p) => {

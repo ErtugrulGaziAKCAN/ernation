@@ -9,11 +9,22 @@ import { foldCase, isObj } from './schema';
 import { READ_ONLY_TYPES, type PropertyDef } from './types';
 import { isUuid, normalizeValue, parseDateValue, type ValueResult } from './values';
 
-export type AgentCtx = DisplayCtx & { origin: string };
+/**
+ * `listable`: the people the reader may list (list-users' set). When given, only they read as
+ * emails; anyone else reads as `{ id, name }` (P4-R65). Without it every known person reads as
+ * an email.
+ */
+export type AgentCtx = DisplayCtx & { origin: string; listable?: ReadonlySet<string> };
 
 const strings = (v: unknown): string[] => (Array.isArray(v) ? v.filter((x): x is string => typeof x === 'string') : []);
 const pageLink = (origin: string, id: string) => `${origin}/p/${id}`;
-const userEmail = (ctx: DisplayCtx, id: unknown) => (typeof id === 'string' ? (ctx.users.get(id)?.email ?? null) : null);
+/** A person as an agent reads them: their email when the reader may list them, else `{ id, name }`. */
+function person(ctx: AgentCtx, id: unknown): string | { id: string; name: string | null } | null {
+  if (typeof id !== 'string') return null;
+  const u = ctx.users.get(id);
+  if (!ctx.listable) return u?.email ?? null;
+  return ctx.listable.has(id) && u ? u.email : { id, name: u?.name ?? null };
+}
 
 function computedAgent(c: unknown, ctx: AgentCtx): unknown {
   if (!isObj(c)) return null;
@@ -25,7 +36,7 @@ function computedAgent(c: unknown, ctx: AgentCtx): unknown {
     case 'date':
       return parseDateValue(c.v);
     case 'person':
-      return userEmail(ctx, c.v);
+      return person(ctx, c.v);
     case 'page':
       return typeof c.v === 'string' ? pageLink(ctx.origin, c.v) : null;
     case 'list':
@@ -60,10 +71,10 @@ export function toAgentValue(prop: PropertyDef, value: unknown, ctx: AgentCtx): 
     case 'date':
       return parseDateValue(value);
     case 'people':
-      return strings(value).map((id) => userEmail(ctx, id)).filter((e): e is string => e !== null);
+      return strings(value).map((id) => person(ctx, id)).filter((e) => e !== null);
     case 'created_by':
     case 'last_edited_by':
-      return userEmail(ctx, value);
+      return person(ctx, value);
     case 'files':
       return Array.isArray(value)
         ? value.filter(isObj).map((f) => ({ name: f.name, url: typeof f.url === 'string' && f.url.startsWith('/') ? ctx.origin + f.url : f.url }))
@@ -135,8 +146,10 @@ function storedShape(prop: PropertyDef, input: unknown, ctx: ConvertCtx & { orig
     }
     case 'people':
       return asList(input).map((x) => {
-        const s = typeof x === 'string' ? foldCase(x.trim()) : '';
-        const u = ctx.users.find((u) => u.id === s || foldCase(u.email) === s);
+        // An email, an id, or `{ id, name }` as a person the reader may not list reads (P4-R65).
+        const raw = isObj(x) ? x.id : x;
+        const s = typeof raw === 'string' ? foldCase(raw.trim()) : '';
+        const u = s === '' ? undefined : ctx.users.find((u) => u.id === s || foldCase(u.email) === s);
         if (!u) throw new Unknown();
         return u.id;
       });

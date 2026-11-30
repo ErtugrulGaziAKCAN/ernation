@@ -102,6 +102,8 @@ export type AgentPresenter = (
   schema: Schema,
   known: ReadonlyMap<string, number>,
   origin: string,
+  /** The people the writer may list (read with the write); null: the presenter reads them. */
+  listable: ReadonlySet<string> | null,
 ) => Promise<Record<string, unknown>[]>;
 
 /**
@@ -134,10 +136,11 @@ function presentAgent(
   vouched: { acl: string; rank: number },
   known: ReadonlyMap<string, number>,
   origin: string,
+  listable: ReadonlySet<string>,
   schema: Schema = db.schema,
 ) {
   if (!ctx.presentAgent) throw new Error('presentAgent: not set');
-  return ctx.presentAgent(by, db, rows, vouched, schema, known, origin);
+  return ctx.presentAgent(by, db, rows, vouched, schema, known, origin, listable);
 }
 
 /** The rows a write answers with, as the writer may see them. */
@@ -376,12 +379,11 @@ function idKeyed(schema: Schema, values: Record<string, unknown>): Record<string
 }
 
 /**
- * The page ids (ids or links, also in comma lists) and email addresses an agent's values may name,
+ * The page ids (ids or links, also in comma lists) and row addresses an agent's values may name,
  * read with the write's references before the schema says which property is which.
  */
-function agentRefs(values: Iterable<unknown>): { ids: string[]; emails: string[]; addresses: string[] } {
+function agentRefs(values: Iterable<unknown>): { ids: string[]; addresses: string[] } {
   const ids = new Set<string>();
-  const emails = new Set<string>();
   const addresses = new Set<string>();
   const see = (x: unknown) => {
     const s = isObj(x) ? x.id : x;
@@ -392,14 +394,13 @@ function agentRefs(values: Iterable<unknown>): { ids: string[]; emails: string[]
       const a = id ? null : addressOf(t);
       if (id) ids.add(id);
       else if (a) addresses.add(a);
-      else if (t.includes('@')) emails.add(t.toLowerCase());
     }
   };
   for (const v of values) {
     if (Array.isArray(v)) v.slice(0, 5000).forEach(see);
     else see(v);
   }
-  return { ids: [...ids], emails: [...emails], addresses: [...addresses] };
+  return { ids: [...ids], addresses: [...addresses] };
 }
 
 /** A relation value with its row addresses (`GOREV-12`) replaced by the ids the write's read found; others stay (and are refused as unknown). */
@@ -416,12 +417,27 @@ function withAddresses(v: unknown, addresses: Map<string, string>): unknown {
 }
 
 /** How a write's values are checked: the API's stored shapes, or an agent's (names, emails, links). */
-type Convert = (prop: PropertyDef, raw: unknown, refs: Refs) => ValueResult;
+type Convert = (prop: PropertyDef, raw: unknown, refs: Refs, current: unknown) => ValueResult;
 const storedValue: Convert = (prop, raw, refs) => normalizeValue(prop, raw, { newId: randomId, isUser: (id) => refs.users.has(id) });
+
+/**
+ * The people an agent may name in a people cell (P4-R65): those it may list (`refs.accounts`, by
+ * email or id), and those already in that cell before the write (by id, as `{ id, name }` reads
+ * them), so a write-back keeps them, disabled ones included. Anyone else is refused exactly as an
+ * unknown person. A kept person matches only by id (their "email" here is the id).
+ */
+function peopleFor(refs: Refs, current: unknown): { id: string; name: string; email: string }[] {
+  const have = new Set(refs.accounts.map((a) => a.id));
+  const kept = (Array.isArray(current) ? current : []).filter((id): id is string => typeof id === 'string' && !have.has(id));
+  return kept.length ? [...refs.accounts, ...kept.map((id) => ({ id, name: '', email: id }))] : refs.accounts;
+}
+
 const agentValue =
   (origin: string): Convert =>
-  (prop, raw, refs) =>
-    fromAgentValue(prop, prop.type === 'relation' ? withAddresses(raw, refs.addresses) : raw, { newId: randomId, users: refs.accounts, optionsByName: new Map(), titles: new Map(), origin });
+  (prop, raw, refs, current) =>
+    fromAgentValue(prop, prop.type === 'relation' ? withAddresses(raw, refs.addresses) : raw, {
+      newId: randomId, users: prop.type === 'people' ? peopleFor(refs, current) : refs.accounts, optionsByName: new Map(), titles: new Map(), origin,
+    });
 
 /**
  * Writes `input` (property id → value; 'title' writes the page title) over `values` of a row of
@@ -444,7 +460,7 @@ function applyValues(
     if (!prop) stop(refuse(404, 'property_not_found', { property: key }));
     let v = raw;
     if (prop!.type === 'relation' && prop!.config.limit === 1 && Array.isArray(v) && v.length > 1) v = [v[v.length - 1]];
-    const r = convert(prop!, v, refs);
+    const r = convert(prop!, v, refs, values[prop!.id]);
     if (!r.ok) stop(refuse(400, r.code, r.params));
     if (r.ok && r.newOptions) draft.addOptions(prop!.id, r.newOptions);
     const value = r.ok ? r.value : null;
@@ -583,9 +599,9 @@ export function createRows(ctx: RowsCtx, by: Caller, dbId: string, raw: unknown,
       if (!(r.after === undefined || r.after === null || (typeof r.after === 'string' && UUID.test(r.after)))) return refuse(400, 'invalid_position');
       inputs.push({ title: r.title as string | undefined, icon: r.icon === undefined ? undefined : iconOf(r.icon), values: r.values as Record<string, unknown> | undefined, after: r.after as string | null | undefined });
     }
-    const named = opts.agent ? agentRefs(inputs.flatMap((i) => Object.values(i.values ?? {}))) : { ids: [], emails: [], addresses: [] };
+    const named = opts.agent ? agentRefs(inputs.flatMap((i) => Object.values(i.values ?? {}))) : { ids: [], addresses: [] };
     const refIds = [...idsIn(inputs.flatMap((i) => Object.values(i.values ?? {})), inputs.map((i) => i.after)), ...named.ids];
-    const others = refStatements(ctx.d1, by, refIds, undefined, named.emails, named.addresses);
+    const others = refStatements(ctx.d1, by, refIds, undefined, opts.agent ? { addresses: named.addresses } : undefined);
     const { access, others: res, ensured, comp, ranks } = await read(ctx, by, dbId, [dbId], others, answerAcls(ctx.store, [], refIds, ctx.store.get(dbId)?.page.acl_id), {
       users: opts.agent !== undefined,
     });
@@ -656,7 +672,7 @@ export function createRows(ctx: RowsCtx, by: Caller, dbId: string, raw: unknown,
     const vouched = { acl: db.page.acl_id, rank: access.r };
     const known = knownRanks(ranks, refs);
     const shown = opts.agent
-      ? await presentAgent(ctx, by, ctx.store.get(dbId) ?? db, list, vouched, known, opts.agent.origin, draft.schema)
+      ? await presentAgent(ctx, by, ctx.store.get(dbId) ?? db, list, vouched, known, opts.agent.origin, new Set(refs.accounts.map((a) => a.id)), draft.schema)
       : await present(ctx, by, ctx.store.get(dbId) ?? db, list, vouched, known, draft.schema);
     const rowsJson = shown.map((r) => JSON.stringify(r));
     const pagesJson = opts.pages ? `,"pages":[${out.value.pages.join(',')}]` : '';
@@ -669,7 +685,7 @@ export function createRows(ctx: RowsCtx, by: Caller, dbId: string, raw: unknown,
  * write replaces) with the caller's rank on each, and which referenced ids are active accounts.
  * Always two statements (an empty list reads nothing).
  */
-function refStatements(d1: D1Database, by: Caller, ids: string[], before?: { row: string; props: string[] | null }, emails: string[] = [], addresses: string[] = []): D1PreparedStatement[] {
+function refStatements(d1: D1Database, by: Caller, ids: string[], before?: { row: string; props: string[] | null }, agent?: { addresses: string[] }): D1PreparedStatement[] {
   const list = JSON.stringify(ids);
   const cols = `p.id, p.parent_id, p.kind, p.trashed_at, p.acl_id, ${rankOnPageSql('p', '?1')} AS r`;
   const pages = before
@@ -681,19 +697,15 @@ function refStatements(d1: D1Database, by: Caller, ids: string[], before?: { row
       ).bind(by.id, list, before.row, before.props === null ? null : JSON.stringify(before.props))
     : d1.prepare(`SELECT ${cols} FROM pages p WHERE p.id IN (SELECT value FROM json_each(?2))`).bind(by.id, list);
   // `+status`: look accounts up by id, not every active account through the status index. An
-  // agent's emails match only the people the writer may list (list-users' set, Task 8 I1): an
-  // email of anyone else answers exactly as an unknown one.
+  // agent's write reads instead the people the writer may list (list-users' set, P4-R65): they
+  // are whom it may name, and whose emails its answer shows.
   return [
     pages,
-    emails.length === 0
-      ? d1.prepare(`SELECT id, name, email FROM users WHERE id IN (SELECT value FROM json_each(?1)) AND +status = 'active'`).bind(list)
-      : d1.prepare(
-          `SELECT u.id, u.name, u.email FROM users u WHERE u.id IN (SELECT value FROM json_each(?1)) AND +u.status = 'active'
-           UNION
-           SELECT u.id, u.name, u.email FROM users u WHERE u.email IN (SELECT value FROM json_each(?2)) AND ${listableUserSql('u', '?3', by.role)}`,
-        ).bind(list, JSON.stringify(emails), by.id),
+    agent
+      ? d1.prepare(`SELECT u.id, u.name, u.email FROM users u WHERE ${listableUserSql('u', '?1', by.role)}`).bind(by.id)
+      : d1.prepare(`SELECT id, name, email FROM users WHERE id IN (SELECT value FROM json_each(?1)) AND +status = 'active'`).bind(list),
     // An agent's row addresses (GOREV-12), only those the writer can see, with their page columns.
-    ...(addresses.length ? [addressesStmt(d1, addresses, by.id)] : []),
+    ...(agent?.addresses.length ? [addressesStmt(d1, agent.addresses, by.id)] : []),
   ];
 }
 
@@ -731,14 +743,14 @@ export function writeValues(ctx: RowsCtx, by: Caller, rowId: string, raw: unknow
     if (!isObj(raw)) return refuse(400, 'invalid_request');
     if (Object.keys(raw).length === 0) return refuse(400, 'nothing_to_change');
     const cached = ctx.store.findRow(rowId);
-    const named = opts.agent ? agentRefs(Object.values(raw)) : { ids: [], emails: [], addresses: [] };
+    const named = opts.agent ? agentRefs(Object.values(raw)) : { ids: [], addresses: [] };
     const refIds = [...idsIn(Object.values(raw)), ...named.ids];
     // The relation values the write replaces (their targets the writer cannot see are kept): read
     // from D1 only for keys that are relations, or for every key when the row is not cached (an
     // agent's names: every array value of the row).
     const keyIds = opts.agent ? (cached ? Object.keys(raw).map((k) => propByName(cached.db.schema, k)?.id ?? k) : null) : Object.keys(raw);
     const relKeys = keyIds === null ? null : keyIds.filter((k) => !cached || cached.db.schema.properties.some((p) => p.id === k && p.type === 'relation'));
-    const others = refStatements(ctx.d1, by, refIds, relKeys === null || relKeys.length ? { row: rowId, props: relKeys } : undefined, named.emails, named.addresses);
+    const others = refStatements(ctx.d1, by, refIds, relKeys === null || relKeys.length ? { row: rowId, props: relKeys } : undefined, opts.agent ? { addresses: named.addresses } : undefined);
     const acls = cached ? answerAcls(ctx.store, [{ row: cached.row, schema: cached.db.schema }], refIds, cached.row.acl_id) : [];
     const { access, others: res, ensured, comp, ranks } = await read(ctx, by, rowId, cached ? [cached.db.id] : [], others, acls, { users: opts.agent !== undefined });
     const refusal = rowRefusal(access);
@@ -754,9 +766,10 @@ export function writeValues(ctx: RowsCtx, by: Caller, rowId: string, raw: unknow
     if (opts.agent) learnAccounts(ctx, refs);
     const known = knownRanks(ranks, refs);
     const agent = opts.agent;
+    const listable = new Set(refs.accounts.map((a) => a.id));
     /** The row as the answer shows it: the API's shape, or an agent's. */
     const shownRow = async (r: CachedRow, d: DbCache, schema?: Schema) =>
-      agent ? (await presentAgent(ctx, by, d, [r], vouched, known, agent.origin, schema))[0]! : (await present(ctx, by, d, [r], vouched, known, schema))[0]!;
+      agent ? (await presentAgent(ctx, by, d, [r], vouched, known, agent.origin, listable, schema))[0]! : (await present(ctx, by, d, [r], vouched, known, schema))[0]!;
     if (opts.ifUnchangedSince !== undefined && row.props_edited_at !== null && opts.ifUnchangedSince < row.props_edited_at) {
       const current = await shownRow(row, db);
       return { ok: false, status: 409, code: 'page_conflict', params: { edited_at: row.props_edited_at }, extra: { current_properties: (current as { properties?: unknown; values?: unknown })[agent ? 'properties' : 'values'] } };

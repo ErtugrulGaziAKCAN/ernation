@@ -490,7 +490,9 @@ const fetchTool: ToolDef<z.ZodObject<{ id: typeof PAGE_ID; content_offset: z.Zod
 /** Property values by property name, in the agent format (instructions.md "Databases"). */
 const VALUES = z
   .record(z.string().max(200), z.unknown())
-  .describe('Values by property name: text, number, true/false, option name(s), email(s), page links/ids, "YYYY-MM-DD" or {start, end}. / Alan adına göre değerler.');
+  .describe(
+    'Values by property name: text, number, true/false, option name(s), people (emails or ids of people list-users shows you; people already in the cell may stay, as read), page links/ids/row IDs, "YYYY-MM-DD" or {start, end}. / Alan adına göre değerler.',
+  );
 
 const createTool: ToolDef<z.ZodObject<{
   parent: typeof ROW_PARENT;
@@ -891,8 +893,12 @@ function rollupTargets(schema: Schema, changes: Change[], ids: Ids): string[] {
 
 /**
  * The free plan allows 50 subrequests (D1 and Durable Object calls) per request (spec §12). Tools
- * that take several steps plan theirs and refuse up front beyond this, keeping 10 for the
- * connection's own checks and a margin.
+ * that take several steps plan theirs and refuse up front beyond this. The 10 kept back cover what
+ * the plans do not count: the connection's authentication (the token or grant read and the
+ * person, ~2–3), resolveIds' row-address read (1, only when an argument is an address) and
+ * update-database's access read (1); keep that reserve honest when a plan changes. The D1 calls a
+ * Durable Object makes inside one call (about 4–6 per updateSchema) run under that DO
+ * invocation's own subrequest limit, not this request's: each DO call counts once here.
  */
 export const SUBREQUEST_BUDGET = 40;
 
@@ -960,7 +966,8 @@ const createDatabaseTool: ToolDef<z.ZodObject<{
     // A related database given by an address that does not resolve is refused before anything exists.
     for (const p of linked) if (p.relation) ids(p.relation.database);
     // Subrequests: createPages (2 D1), the subpage block (1 DO), the rollup targets' names (1 D1),
-    // one DO call per batch, the answer (1 D1).
+    // one DO call per batch, the answer (1 D1). Not counted: authentication and the address read
+    // (SUBREQUEST_BUDGET).
     checkBudget(ctx, 2 + (ref.kind === 'page' ? 1 : 0) + (targets.length ? 1 : 0) + batches.length + 1);
     const input = plain.map((p) => ({ name: p.name, ...propertyInput(st, p, ids) }));
     const made = await createDatabase(ctx.db, ctx.me, {
@@ -1008,8 +1015,9 @@ const updateDatabaseTool: ToolDef<z.ZodObject<{ id: typeof PAGE_ID; title: z.Zod
     const st: SchemaState = { id, schema: d.schema, names: d.names };
     const batches = batchesOf(changes);
     const targets = rollupTargets(st.schema, changes, ids).filter((t) => t !== id && !st.names.has(t));
-    // Subrequests: the title (1 D1 + the page room's notice, 1 DO), new rollup targets' names (1
-    // D1), one DO call per batch, the answer (1 D1).
+    // Subrequests: the title (1 D1, and 1 kept for a room notice: an over-count), new rollup
+    // targets' names (1 D1), one DO call per batch, the answer (1 D1). Not counted: authentication,
+    // the address read and the access read above (SUBREQUEST_BUDGET).
     checkBudget(ctx, (title !== undefined ? 2 : 0) + (targets.length ? 1 : 0) + batches.length + 1);
     let page: Record<string, unknown> = pageOut(ctx.origin, { id, title: p.title, icon: p.icon, kind: p.kind, level, locked: p.locked === 1 });
     if (title !== undefined) page = pageOut(ctx.origin, (JSON.parse(await patchPage(ctx.db, ctx.me, id, { title }, notifyRoom(ctx, id), rowTouched(ctx))) as { page: PageJson }).page);
