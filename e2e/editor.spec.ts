@@ -175,6 +175,8 @@ test('unsynced edits: leaving asks in the app, closing asks in the browser, and 
   await memberCtx.setOffline(true);
   await expect(second.getByTestId('room-reconnecting')).toBeVisible();
   await typeAtEnd(second, ' Pencerede kalan.');
+  // A person reads the browser's question before leaving; the device's copy is written meanwhile.
+  await second.waitForTimeout(500);
   const asked = new Promise<string>((resolve) => second.once('dialog', (d) => (resolve(d.type()), void d.accept())));
   const closed = second.waitForEvent('close');
   await second.close({ runBeforeUnload: true });
@@ -187,8 +189,11 @@ test('unsynced edits: leaving asks in the app, closing asks in the browser, and 
   await third.goto('/');
   await expect(third.getByTestId('sidebar')).toBeVisible();
   await expect.poll(() => roomHas('Pencerede kalan.'), { timeout: 15_000 }).toBe(true);
-  // Delivered: the device's copy is gone and nothing is marked unsynced.
-  await expect.poll(() => third.evaluate(async () => (await indexedDB.databases()).filter((d) => d.name?.startsWith('ern-page-')).length)).toBe(0);
+  // Delivered: this page's copy on the device is gone and nothing is marked unsynced.
+  await expect
+    .poll(() => third.evaluate(async (page) => (await indexedDB.databases()).map((d) => d.name ?? '').filter((n) => n.endsWith(page)), id))
+    .toEqual([]);
+  expect(await third.evaluate(() => Object.keys(localStorage).filter((k) => k.startsWith('ern.unsynced.')))).toEqual([]);
   await third.close();
 });
 

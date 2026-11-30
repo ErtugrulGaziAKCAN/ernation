@@ -102,6 +102,14 @@ export async function whileUnused(name: string, fn: () => void | Promise<void>):
   });
 }
 
+/** Deletes an IndexedDB database; resolves when done (or refused). */
+export function deleteCopy(name: string): Promise<void> {
+  return new Promise((resolve) => {
+    const req = indexedDB.deleteDatabase(name);
+    req.onsuccess = req.onerror = req.onblocked = () => resolve();
+  });
+}
+
 /**
  * At start, for account `uid`: local copies no tab uses and not in its marker are deleted (a
  * window closed while everything was synced leaves one); the marked ones no tab has open are
@@ -119,7 +127,7 @@ export async function startUnsyncedFlush(uid: string, open = () => import('../ed
       const id = d.name?.startsWith(prefix) ? d.name.slice(prefix.length) : null;
       if (!id || marked.has(id)) continue;
       if (pending.has(id)) await whileUnused(d.name!, () => void flush.push(id));
-      else await whileUnused(d.name!, () => void indexedDB.deleteDatabase(d.name!));
+      else await whileUnused(d.name!, () => deleteCopy(d.name!));
     }
   } catch {
     // No list of databases (an old browser): nothing to clean or send.

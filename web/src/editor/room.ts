@@ -153,8 +153,8 @@ export type Room = {
   /** Whether a copy on the device is worth keeping: edits not delivered that the room may still take (not ones it refused at its size cap). */
   keepsLocal(): boolean;
   onCustom(cb: (msg: RoomMessage) => void): () => void;
-  /** Ends the room; `keepLocal` keeps its IndexedDB copy (edits not delivered), else the copy is deleted. */
-  destroy(opts?: { keepLocal?: boolean }): void;
+  /** Ends the room and closes its IndexedDB copy (live-rooms.ts decides whether the copy is deleted). */
+  destroy(): void;
 };
 
 /** Whether state vector `server` holds every update of state vector `local`. */
@@ -309,12 +309,23 @@ function withoutUnloadListener<T>(make: () => T): T {
 
 /**
  * Opens the page's room: connects at once and keeps reconnecting until destroyed or ended.
- * `persistAs`: the IndexedDB database that keeps this document on the device (F2).
+ * `persistAs`: the IndexedDB database that keeps this document on the device (F2), opened once
+ * `ready` resolves (live-rooms.ts holds the copy's lock first); what the device kept merges in and
+ * goes up to the room like any edit.
  */
-export function openRoom(pageId: string, opts: { persistAs?: string } = {}): Room {
+export function openRoom(pageId: string, opts: { persistAs?: string; ready?: Promise<unknown> } = {}): Room {
   const doc = new Y.Doc();
-  // Loaded before the provider's first sync is answered: what the device kept goes up with it.
-  const local = opts.persistAs && typeof indexedDB !== 'undefined' ? new IndexeddbPersistence(opts.persistAs, doc) : null;
+  let local: IndexeddbPersistence | null = null;
+  let closed = false;
+  const persistAs = opts.persistAs;
+  const loaded =
+    persistAs && typeof indexedDB !== 'undefined'
+      ? (opts.ready ?? Promise.resolve()).then(() => {
+          if (closed) return;
+          local = new IndexeddbPersistence(persistAs, doc);
+          return local.whenSynced.then(() => undefined);
+        })
+      : Promise.resolve();
   const provider = withoutUnloadListener(
     () =>
       new YProvider(location.host, pageId, doc, {
@@ -372,13 +383,14 @@ export function openRoom(pageId: string, opts: { persistAs?: string } = {}): Roo
     ended,
     pending: tracker.pending,
     unsynced: tracker.unsynced,
-    loaded: local ? local.whenSynced.then(() => undefined) : Promise.resolve(),
+    loaded,
     keepsLocal: () => tracker.unsynced.get() && !refusedFull,
     onCustom(cb) {
       listeners.add(cb);
       return () => listeners.delete(cb);
     },
-    destroy(o = {}) {
+    destroy() {
+      closed = true;
       window.removeEventListener('offline', onOffline);
       window.removeEventListener('online', onOnline);
       window.removeEventListener('pagehide', provider._unloadHandler);
@@ -386,7 +398,7 @@ export function openRoom(pageId: string, opts: { persistAs?: string } = {}): Roo
       tracker.stop();
       stop();
       listeners.clear();
-      if (local) void (o.keepLocal ? local.destroy() : local.clearData()).catch(() => undefined);
+      if (local) void (local as IndexeddbPersistence).destroy().catch(() => undefined);
       provider.destroy();
       doc.destroy();
     },

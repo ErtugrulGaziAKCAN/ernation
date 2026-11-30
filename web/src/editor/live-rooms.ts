@@ -1,4 +1,4 @@
-import { localCopyName, markUnsynced } from '../page/unsynced';
+import { deleteCopy, localCopyName, markUnsynced, whileUnused } from '../page/unsynced';
 import { openRoom, type Room } from './room';
 
 // The open rooms, per page (F2). A page's editor takes its room here and gives it back when it
@@ -7,7 +7,7 @@ import { openRoom, type Room } from './room';
 // nothing; then it closes and its IndexedDB copy is deleted. Taking a page again while its room is
 // still open reuses it. A room that ended (no access, page deleted) closes at once, copy deleted.
 
-type Live = { room: Room; users: number; off: () => void; unlock: () => void };
+type Live = { room: Room; users: number; off: () => void; unlock: () => void; name: string | null };
 const live = new Map<string, Live>();
 let owner: string | null = null;
 
@@ -27,8 +27,10 @@ export function acquireRoom(pageId: string): Room {
     return had.room;
   }
   const name = owner ? localCopyName(owner, pageId) : null;
-  const room = openRoom(pageId, name ? { persistAs: name } : {});
-  const entry: Live = { room, users: 1, off: () => {}, unlock: name ? holdShared(name) : () => {} };
+  // The copy opens once this tab holds its shared lock, so no other tab deletes it meanwhile.
+  const lock = name ? holdShared(name) : null;
+  const room = openRoom(pageId, name ? { persistAs: name, ready: lock!.granted } : {});
+  const entry: Live = { room, users: 1, off: () => {}, unlock: lock?.release ?? (() => {}), name };
   const follow = () => {
     const pending = room.pending.get() && !room.ended.get();
     markUnsynced(pageId, { pending, atRisk: room.status.get() !== 'synced' });
@@ -52,25 +54,37 @@ export function releaseRoom(pageId: string) {
 }
 
 /**
- * A shared Web Lock on the local copy while its room is open, so no tab's start-up clean-up
- * (page/unsynced.ts `whileUnused`) deletes or sends a copy another tab is using. The release.
+ * A shared Web Lock on the local copy while its room is open: every tab that has the copy open
+ * holds one, and a copy is deleted or sent by another tab only under the exclusive lock
+ * (page/unsynced.ts `whileUnused`), so a tab never deletes a copy another tab is writing.
+ * `granted` resolves once held (at once without Web Locks).
  */
-function holdShared(name: string): () => void {
+function holdShared(name: string): { granted: Promise<void>; release: () => void } {
   let release = () => {};
   const held = new Promise<void>((r) => (release = r));
-  if (typeof navigator !== 'undefined' && navigator.locks) void navigator.locks.request(name, { mode: 'shared' }, () => held).catch(() => undefined);
-  return release;
+  if (typeof navigator === 'undefined' || !navigator.locks) return { granted: Promise.resolve(), release };
+  let grant = () => {};
+  const granted = new Promise<void>((r) => (grant = r));
+  void navigator.locks
+    .request(name, { mode: 'shared' }, () => {
+      grant();
+      return held;
+    })
+    .catch(() => grant());
+  return { granted, release };
 }
 
 function close(pageId: string, entry: Live) {
   live.delete(pageId);
   entry.off();
-  entry.unlock();
   // Edits the room refuses (read-only now) stay on the device: a later visit with the right to
   // write sends them. Delivered ones, or an ended room's, need no copy.
   const keepLocal = entry.room.keepsLocal() && !entry.room.ended.get();
   markUnsynced(pageId, { pending: false, atRisk: false });
-  entry.room.destroy({ keepLocal });
+  entry.room.destroy();
+  entry.unlock();
+  // A copy nobody needs goes, unless another tab still has it open.
+  if (!keepLocal && entry.name) void whileUnused(entry.name, () => deleteCopy(entry.name!));
 }
 
 /** Pages whose edits a closed window kept on this device: their rooms open in the background until delivered. */
