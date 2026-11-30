@@ -1,9 +1,11 @@
 import { DurableObject } from 'cloudflare:workers';
-import type { Schema } from '@ernation/shared';
+import type { Level, Schema } from '@ernation/shared';
 import type { Writer } from '../changes';
 import type { Env } from '../env';
 import { DbCacheStore, type Ensured } from './cache';
 import { Computer, workspaceZone } from './compute';
+import { acceptLive, expireLive, liveMaxMs, nextExpiry, notify } from './live';
+import { presentRows, queryRows, readRows } from './query';
 import type { DbResult } from './result';
 import { createRows, reconcile, writeValues, type RowsCtx } from './rows';
 import { updateSchema, type View } from './schema-ops';
@@ -11,6 +13,8 @@ import type { Caller } from './stub';
 
 const PENDING_KEY = 'pending_recompute';
 const PENDING_TRIES_KEY = 'pending_recompute_tries';
+/** When the next retry of the pending recomputes is due (the alarm also serves live socket expiries). */
+const PENDING_AT_KEY = 'pending_recompute_at';
 const RETRY_FIRST_MS = 30_000;
 const RETRY_MAX_MS = 15 * 60_000;
 /** Failed alarm retries before the DO stops retrying; the recompute stays pending until the next schema change (P4-R61 N4). */
@@ -24,6 +28,11 @@ export const RETRY_MAX_TRIES = 8;
  * method runs inside `lock`: one promise chain, one call at a time. It keeps nothing in its own
  * storage (SQLite-backed only because the free plan has no other kind), except the databases whose
  * recompute after a schema change failed, which its alarm retries.
+ *
+ * Reads go through it too (query.ts: queries and row reads, masked per reader), and it holds the
+ * live database sockets (live.ts): after every write that moved a database it tells that
+ * database's sockets, and its alarm closes sockets older than DB_LIVE_MAX_MS. The alarm time is
+ * the earliest of the next socket expiry and the next pending-recompute retry.
  */
 export class Workspace extends DurableObject {
   /** The databases this instance has read; public for tests (`runInDurableObject`). */
@@ -43,8 +52,50 @@ export class Workspace extends DurableObject {
     return (this.env as unknown as Env).DB;
   }
 
-  private get rows(): RowsCtx {
-    return { d1: this.d1, store: this.cache, computer: this.computer, usersAt: this.usersAt };
+  /** A call's context for rows.ts and query.ts: it collects the databases the call moved, and masks write answers per writer. */
+  private rowsCtx(): RowsCtx {
+    const ctx: RowsCtx = { d1: this.d1, store: this.cache, computer: this.computer, usersAt: this.usersAt, moved: new Map() };
+    ctx.present = (by, db, rows, vouched, schema) => presentRows(ctx, by, db, rows, vouched, schema);
+    return ctx;
+  }
+
+  private get liveMax(): number {
+    return liveMaxMs(this.env as unknown as Env);
+  }
+
+  /** Tells the open sockets of every database a call moved. */
+  private announce(ctx: RowsCtx, skip: ReadonlySet<string> = new Set()): void {
+    for (const [db, v] of ctx.moved ?? []) if (!skip.has(db)) notify(this.ctx, db, 'changed', v);
+  }
+
+  /** Sets the alarm to the earliest of the next live socket expiry and the next pending retry (none: no alarm). */
+  private async schedule(): Promise<void> {
+    const times = [nextExpiry(this.ctx, this.liveMax), (await this.ctx.storage.get<number>(PENDING_AT_KEY)) ?? null].filter((t): t is number => t !== null);
+    const current = await this.ctx.storage.getAlarm();
+    if (times.length === 0) {
+      if (current !== null) await this.ctx.storage.deleteAlarm();
+      return;
+    }
+    const at = Math.min(...times);
+    if (current !== at) await this.ctx.storage.setAlarm(at);
+  }
+
+  /** GET /api/databases/:id/live after the Worker's checks (live.ts): a hibernating socket tagged with the database. */
+  async fetch(request: Request): Promise<Response> {
+    const res = acceptLive(this.ctx, request, Date.now());
+    if (res.status === 101) await this.schedule();
+    return res;
+  }
+
+  /** Clients send nothing the DO reads. */
+  webSocketMessage(): void {}
+
+  webSocketClose(ws: WebSocket, code: number, reason: string): void {
+    try {
+      ws.close(code, reason);
+    } catch {
+      // Already closed (or a code that cannot be sent back, such as 1005).
+    }
   }
 
   /** Runs `fn` after every call queued before it; a failure does not stop the calls after it. */
@@ -74,14 +125,21 @@ export class Workspace extends DurableObject {
       if (!r.ok || written.length === 0) return r;
       await this.rearmPending();
       const ids = written.map((w) => w.id);
+      const ctx = this.rowsCtx();
       try {
-        await reconcile(this.rows, ids, by, { all: true });
+        await reconcile(ctx, ids, by, { all: true });
       } catch (e) {
         // The schema is written; its formulas and rollups are recomputed by the alarm (P4-R60 M2).
         console.error(JSON.stringify({ event: 'DB_RECOMPUTE_PENDING', dbs: ids, error: String(e) }));
         await this.markPending(ids);
       }
       this.cache.trim(this.cache.component(ids));
+      // Every written schema is a `schema` notice (its version after the recompute); other databases the recompute moved, `changed`.
+      for (const id of ids) {
+        const v = this.cache.get(id)?.version ?? ctx.moved?.get(id) ?? (id === dbId ? r.value.version : undefined);
+        if (v !== undefined) notify(this.ctx, id, 'schema', v);
+      }
+      this.announce(ctx, new Set(ids));
       const v = this.cache.get(dbId)?.version;
       return v !== undefined && v > r.value.version ? { ok: true, value: { ...r.value, version: v } } : r;
     });
@@ -93,7 +151,8 @@ export class Workspace extends DurableObject {
     for (const id of ids) pending.add(id);
     await this.ctx.storage.put(PENDING_KEY, [...pending]);
     await this.ctx.storage.put(PENDING_TRIES_KEY, 0);
-    await this.ctx.storage.setAlarm(Date.now() + RETRY_FIRST_MS);
+    await this.ctx.storage.put(PENDING_AT_KEY, Date.now() + RETRY_FIRST_MS);
+    await this.schedule();
   }
 
   /** A schema change retries recomputes the alarm gave up on (their tries start again). */
@@ -102,39 +161,80 @@ export class Workspace extends DurableObject {
     const tries = (await this.ctx.storage.get<number>(PENDING_TRIES_KEY)) ?? 0;
     if (pending.length === 0 || tries < RETRY_MAX_TRIES) return;
     await this.ctx.storage.put(PENDING_TRIES_KEY, 0);
-    await this.ctx.storage.setAlarm(Date.now() + RETRY_FIRST_MS);
+    await this.ctx.storage.put(PENDING_AT_KEY, Date.now() + RETRY_FIRST_MS);
+    await this.schedule();
   }
 
   /**
-   * Retries the pending recomputes (every row of those databases); on failure again later, the wait
-   * doubling up to 15 minutes, at most RETRY_MAX_TRIES times. Then it logs once and stops; the
-   * recompute stays pending (the next schema change retries it, a fresh load reconciles the rows).
+   * Closes live sockets older than DB_LIVE_MAX_MS (code 4000), then retries the pending recomputes
+   * (every row of those databases) unless the alarm came for a socket before the retry was due; on
+   * failure again later, the wait doubling up to 15 minutes, at most RETRY_MAX_TRIES times. Then it
+   * logs once and stops; the recompute stays pending (the next schema change retries it, a fresh
+   * load reconciles the rows). The next alarm is the earliest of what is left.
    */
   async alarm(): Promise<void> {
+    const now = Date.now();
+    const closed = expireLive(this.ctx, now, this.liveMax);
+    const ctx = this.rowsCtx();
     await this.lock(async () => {
       const pending = (await this.ctx.storage.get<string[]>(PENDING_KEY)) ?? [];
       if (pending.length === 0) return;
+      const due = (await this.ctx.storage.get<number>(PENDING_AT_KEY)) ?? null;
+      if (due === null || (closed > 0 && due > now)) return;
       try {
-        await reconcile(this.rows, pending, { id: 'system' }, { all: true });
-        await this.ctx.storage.delete([PENDING_KEY, PENDING_TRIES_KEY]);
+        await reconcile(ctx, pending, { id: 'system' }, { all: true });
+        await this.ctx.storage.delete([PENDING_KEY, PENDING_TRIES_KEY, PENDING_AT_KEY]);
       } catch (e) {
         const tries = ((await this.ctx.storage.get<number>(PENDING_TRIES_KEY)) ?? 0) + 1;
         await this.ctx.storage.put(PENDING_TRIES_KEY, tries);
         if (tries >= RETRY_MAX_TRIES) {
           console.error(JSON.stringify({ event: 'DB_RECOMPUTE_GAVE_UP', dbs: pending, tries, error: String(e) }));
+          await this.ctx.storage.delete(PENDING_AT_KEY);
           return;
         }
         console.error(JSON.stringify({ event: 'DB_RECOMPUTE_RETRY', dbs: pending, tries, error: String(e) }));
-        await this.ctx.storage.setAlarm(Date.now() + Math.min(RETRY_FIRST_MS * 2 ** tries, RETRY_MAX_MS));
+        await this.ctx.storage.put(PENDING_AT_KEY, Date.now() + Math.min(RETRY_FIRST_MS * 2 ** tries, RETRY_MAX_MS));
       }
+    });
+    this.announce(ctx);
+    await this.schedule();
+  }
+
+  /**
+   * POST /api/databases/:id/query (query.ts): the rows the reader can see, filtered, sorted,
+   * grouped and paged. `access.level`: the reader's level on the database (the Worker checked it).
+   */
+  query(by: Caller, dbId: string, input: unknown, access: { level: Level }): Promise<DbResult<string>> {
+    return this.lock(async () => {
+      const ctx = this.rowsCtx();
+      const r = await queryRows(ctx, by, dbId, input, access);
+      this.cache.trim(this.cache.component([dbId]));
+      this.announce(ctx);
+      return r;
+    });
+  }
+
+  /**
+   * Rows by id with their values as the reader sees them (query.ts `readRows`; the DO checks the
+   * access itself). `one`: GET /api/pages/:id/properties, `{ database, row }`.
+   */
+  rows(by: Caller, ids: string[], opts: { tz?: string; locale?: string; format?: 'ids' | 'agent'; origin?: string; one?: boolean } = {}): Promise<DbResult<string>> {
+    return this.lock(async () => {
+      const ctx = this.rowsCtx();
+      const r = await readRows(ctx, by, ids, opts);
+      this.cache.trim(this.cache.component(ids.flatMap((id) => this.cache.findRow(id)?.db.id ?? [])));
+      this.announce(ctx);
+      return r;
     });
   }
 
   /** POST /api/databases/:id/rows and POST /api/pages under a database (rows.ts `createRows`). */
   createRows(by: Caller, dbId: string, rows: unknown, opts: { pages?: boolean } = {}): Promise<DbResult<string>> {
     return this.lock(async () => {
-      const r = await createRows(this.rows, by, dbId, rows, opts);
+      const ctx = this.rowsCtx();
+      const r = await createRows(ctx, by, dbId, rows, opts);
       this.cache.trim(this.cache.component([dbId]));
+      this.announce(ctx);
       return r;
     });
   }
@@ -142,20 +242,30 @@ export class Workspace extends DurableObject {
   /** PATCH /api/pages/:id/properties (rows.ts `writeValues`). */
   writeValues(by: Caller, rowId: string, values: unknown, opts: { ifUnchangedSince?: number } = {}): Promise<DbResult<string>> {
     return this.lock(async () => {
-      const r = await writeValues(this.rows, by, rowId, values, opts);
+      const ctx = this.rowsCtx();
+      const r = await writeValues(ctx, by, rowId, values, opts);
       const db = this.cache.findRow(rowId)?.db.id;
       this.cache.trim(db ? this.cache.component([db]) : new Set());
+      this.announce(ctx);
       return r;
     });
   }
 
   /**
    * A write bypassed the DO on a row of `dbId` (title, icon, trash, restore): bring the cache up to
-   * date and recompute what read the row (P4-R4). `by`: whom the 'computed' change rows name.
+   * date and recompute what read the row (P4-R4). `by`: whom the 'computed' change rows name. Open
+   * sockets of the database hear of it (the bypass write moved its version).
    */
   touched(dbId: string, by: Writer = { id: 'system' }): Promise<void> {
     return this.lock(async () => {
-      await reconcile(this.rows, [dbId], by);
+      const ctx = this.rowsCtx();
+      await reconcile(ctx, [dbId], by);
+      this.announce(ctx);
+      if (!ctx.moved?.has(dbId) && this.ctx.getWebSockets(dbId).length > 0) {
+        await this.cache.ensure([dbId]);
+        const v = this.cache.get(dbId)?.version;
+        if (v !== undefined) notify(this.ctx, dbId, 'changed', v);
+      }
       this.cache.trim(this.cache.component([dbId]));
     });
   }

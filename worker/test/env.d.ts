@@ -17,6 +17,7 @@ declare global {
       ROOM_SNAPSHOT_MAX_MS?: string;
       ROOM_RECHECK_MS?: string;
       WORKSPACE_TZ?: string;
+      DB_LIVE_MAX_MS?: string;
     }
   }
 }

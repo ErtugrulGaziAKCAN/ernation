@@ -37,13 +37,19 @@ export type DbCache = {
   bytes: number;
   /** The `ensure` tick that last used it (least recently used leaves first). */
   used: number;
+  /**
+   * Every row's touched sets are known (Computer.touchAll; Task 7 masks with them). False when the
+   * database was read in: touched sets live in memory only, so a fresh copy has none yet.
+   */
+  touchedReady: boolean;
 };
 
 type DbRowOut = {
   id: string; schema: string; views: string; version: number; synced: string; next_unique_id: number; uid_prefix: string | null;
   acl_id: string; space_kind: 'teamspace' | 'private'; space_id: string; locked: number; trashed_at: number | null; title: string;
 };
-type PageRowOut = {
+/** A `pages` row as ROW_COLUMNS reads it. */
+export type PageRowOut = {
   id: string; title: string; icon: string | null; position: string; created_at: number; created_by: string; edited_at: number; edited_by: string;
   unique_num: number | null; props: string | null; computed: string | null; acl_id: string; props_edited_at: number | null; trashed_at: number | null; dbv: number;
 };
@@ -83,7 +89,8 @@ export function rowBytes(r: CachedRow): number {
   return ROW_OVERHEAD + 2 * (r.title.length + r.position.length + JSON.stringify(r.values).length + JSON.stringify(r.computed).length);
 }
 
-function rowOf(r: PageRowOut, schema: Schema): CachedRow {
+/** A row read from D1 (ROW_COLUMNS) as the cache holds it. */
+export function rowOf(r: PageRowOut, schema: Schema): CachedRow {
   const values = parseObj<Record<string, unknown>>(r.props, {});
   return {
     id: r.id, title: r.title, position: r.position, created_at: r.created_at, created_by: r.created_by, edited_at: r.edited_at,
@@ -92,7 +99,7 @@ function rowOf(r: PageRowOut, schema: Schema): CachedRow {
   };
 }
 
-const ROW_COLUMNS = `id, title, icon, position, created_at, created_by, edited_at, edited_by, unique_num, props, computed, acl_id, props_edited_at, trashed_at, dbv`;
+export const ROW_COLUMNS = `id, title, icon, position, created_at, created_by, edited_at, edited_by, unique_num, props, computed, acl_id, props_edited_at, trashed_at, dbv`;
 
 /** The relation targets of a schema (a self relation included). */
 export function targetsOfSchema(schema: Schema): Set<string> {
@@ -377,7 +384,7 @@ export class DbCacheStore {
         if (entry) this.evict(id);
         entry = {
           id, page: pageOf(d), schema, views, version: d.version, synced, next_unique_id: d.next_unique_id, uid_prefix: d.uid_prefix,
-          rows: new Map(), schemaRev: ++this.revs, bytes: 0, used: this.tick,
+          rows: new Map(), schemaRev: ++this.revs, bytes: 0, used: this.tick, touchedReady: false,
         };
         this.dbs.set(id, entry);
         fresh.add(id);

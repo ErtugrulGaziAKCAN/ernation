@@ -174,6 +174,10 @@ export const ERRORS = {
   not_a_row: 'Bu sayfa bir veritabanı satırı değil.',
   relation_target_not_found: 'İlişkilendirilen sayfa bulunamadı.',
   formula_cycle: '“{property}” formülü kendine dolaylı olarak başvuruyor (döngü).',
+  invalid_filter: 'Filtre geçersiz.',
+  invalid_sort: 'Sıralama geçersiz.',
+  invalid_group: 'Gruplama geçersiz.',
+  invalid_cursor: 'Sayfalama imleci geçersiz.',
 
   // Files and link previews
   file_too_large: 'Dosya çok büyük (en çok {max} MB).',

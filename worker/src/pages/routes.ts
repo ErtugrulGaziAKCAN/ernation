@@ -7,7 +7,7 @@ import { changesBody } from '../changes';
 import { treeBody, trashBody } from './tree';
 import { sendPageMeta } from '../rooms/page-room';
 import { createPage, deleteFavorite, movePage, pageDetail, patchPage, putFavorite, restorePage, trashPage } from './write';
-import { patchProperties } from '../databases/routes';
+import { getProperties, patchProperties } from '../databases/routes';
 import { workspace } from '../databases/stub';
 
 const MAX_BODY = 8192;
@@ -54,6 +54,7 @@ pages.patch('/:id', async (c) => {
   // A new cover, lock or view option reaches the page's open editors after the response.
   return jsonText(c, await patchPage(c.env.DB, me, id, await body(c), (meta) => c.executionCtx.waitUntil(sendPageMeta(c.env, id, meta)), rowTouched(c, me)));
 });
+pages.get('/:id/properties', getProperties);
 pages.patch('/:id/properties', patchProperties);
 pages.delete('/:id', async (c) => {
   const me = await requireUser(c);

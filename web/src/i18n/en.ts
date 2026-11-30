@@ -217,6 +217,10 @@ export const en: Messages = {
     not_a_row: 'This page is not a database row.',
     relation_target_not_found: 'The related page wasn’t found.',
     formula_cycle: 'The formula “{property}” refers back to itself (a cycle).',
+    invalid_filter: 'The filter isn’t valid.',
+    invalid_sort: 'The sort isn’t valid.',
+    invalid_group: 'The grouping isn’t valid.',
+    invalid_cursor: 'The paging cursor isn’t valid.',
   },
   signup: {
     title: 'Create an account',

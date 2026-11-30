@@ -6,13 +6,16 @@ import { requireUser, type AuthUser } from '../auth/session';
 import { appendSubpages } from '../content/content';
 import type { AppEnv } from '../env';
 import { createPages, requireLive } from '../pages/write';
+import { forwardedLive } from './live';
 import { unwrap } from './result';
 import { defaultView, LINKED_TYPES, schemaStatus } from './schema-ops';
 import { callerOf, workspace } from './stub';
 
-// Databases over REST (Plan 4 Task 5): create a database page, read its schema and views, change
-// its schema. Schema writes go to the Workspace DO, which reads and writes D1 itself; the Worker
-// only checks the body size and passes the operations through.
+// Databases over REST (Plan 4 Tasks 5–7): create a database page, read its schema and views, change
+// its schema, query its rows, read a row's values, resolve a `PREFIX-n` address and subscribe to
+// live change notices. Every read and write of row values goes to the Workspace DO, which reads and
+// writes D1 itself; the Worker checks access and body size and passes JSON text through, never
+// parsing a row list or a schema (free plan: 10 ms CPU per request).
 
 /** JSON bodies of these routes: at most 64 KB. */
 const MAX_BODY = 65_536;
@@ -127,6 +130,76 @@ databases.post('/:id/rows', async (c) => {
   if (page.kind !== 'database') fail(400, 'not_a_database');
   return jsonText(c, unwrap(await workspace(c.env).createRows(callerOf(me), id, input.rows)), 201);
 });
+
+/**
+ * POST /api/databases/:id/query (`view`; body ≤ 64 KB, Workspace.query's input): the DO's JSON
+ * text, passed through. The Worker checks the access in one D1 call and makes one DO call.
+ */
+databases.post('/:id/query', async (c) => {
+  const me = await requireUser(c);
+  const id = c.req.param('id');
+  const input = await body(c);
+  const { access } = await pageAccess(c.env.DB, me, id);
+  const { page, level } = checkLevel(access, 'view');
+  if (page.kind !== 'database') fail(400, 'not_a_database');
+  return jsonText(c, unwrap(await workspace(c.env).query(callerOf(me), id, input, { level })));
+});
+
+/**
+ * GET /api/databases/:id/live: a WebSocket of change notices (live.ts). The same checks as a page
+ * room's socket (rooms/routes.ts): an upgrade, our own Origin, `view` on the database; then the DO
+ * gets only the handshake headers and the database id. No per-message recheck (P4-R43): the DO
+ * closes the socket within DB_LIVE_MAX_MS and the client comes back through these checks.
+ */
+databases.get('/:id/live', async (c) => {
+  if (c.req.header('upgrade')?.toLowerCase() !== 'websocket') fail(426, 'websocket_required');
+  // A page on another site can open a WebSocket with the victim's cookie (no CORS for sockets).
+  const origin = c.req.header('origin');
+  if (origin !== undefined && origin !== new URL(c.req.url).origin) fail(403, 'forbidden');
+  const me = await requireUser(c);
+  const id = c.req.param('id');
+  const { access } = await pageAccess(c.env.DB, me, id);
+  const { page } = checkLevel(access, 'view');
+  if (page.kind !== 'database') fail(400, 'not_a_database');
+  const res = await workspace(c.env).fetch(forwardedLive(c.req.raw, id));
+  if (res.status !== 101 || !res.webSocket) return res;
+  // A session slid by requireUser re-sends its cookie (Hono's prepared headers are not on a raw Response).
+  const out = new Headers();
+  for (const cookie of c.res.headers.getSetCookie()) out.append('set-cookie', cookie);
+  return new Response(null, { status: 101, webSocket: res.webSocket, headers: out });
+});
+
+/** A `PREFIX-n` address (a unique ID property's prefix, any case, and the row's number). */
+const ADDRESS = /^([A-Za-z][A-Za-z0-9]{0,9})-(\d{1,15})$/;
+
+/**
+ * GET /api/resolve/:ref → `{ id }` of the row addressed `PREFIX-n` when the caller can see it,
+ * else 404 page_not_found. One D1 call (the prefix's index, then the row's by number).
+ */
+export const resolve = new Hono<AppEnv>();
+resolve.get('/:ref', async (c) => {
+  const me = await requireUser(c);
+  const m = ADDRESS.exec(c.req.param('ref'));
+  if (!m) fail(404, 'page_not_found');
+  const row = await c.env.DB.prepare(
+    `SELECT p.id, ${rankOnPageSql('p', '?3')} AS r FROM databases d JOIN pages p ON p.parent_id = d.page_id AND p.unique_num = ?2 AND p.kind = 'row'
+     WHERE d.uid_prefix = ?1`,
+  ).bind(m[1]!.toUpperCase(), Number(m[2]), me.id).first<{ id: string; r: number }>();
+  if (!row || row.r <= 0) fail(404, 'page_not_found');
+  return c.json({ id: row.id });
+});
+
+/**
+ * GET /api/pages/:id/properties?tz=&locale= → `{ database: { id, title, schema }, row }` (`view`
+ * on the row; the DO checks it): the row's values as the caller sees them, volatile formulas in
+ * `tz`. One DO call.
+ */
+export async function getProperties(c: Context<AppEnv>) {
+  const me = await requireUser(c);
+  const opt = (k: string) => c.req.query(k) || undefined;
+  const out = await workspace(c.env).rows(callerOf(me), [c.req.param('id') ?? ''], { tz: opt('tz'), locale: opt('locale'), one: true });
+  return jsonText(c, unwrap(out));
+}
 
 /**
  * PATCH /api/pages/:id/properties {values, if_unchanged_since?}: property values of a row (keys are

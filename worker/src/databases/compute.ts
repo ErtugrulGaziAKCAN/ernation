@@ -9,6 +9,7 @@ import {
   type Compiled,
   type Computed,
   type EvalRow,
+  type FType,
   type Hop,
   type PropertyDef,
   type Schema,
@@ -146,6 +147,60 @@ export class Computer {
     return this.planSet().plans.get(key(db, prop))?.volatile ?? false;
   }
 
+  /** The volatile formulas of a cached database (recomputed at read with the reader's clock and zone). */
+  volatileProps(db: string): Set<string> {
+    return new Set((this.planSet().byDb.get(db) ?? []).filter((p) => p.volatile && !p.fixed).map((p) => p.prop.id));
+  }
+
+  /** Each formula's result type in a cached database (validateQuery checks formula conditions against it, P4-R53). */
+  formulaTypes(db: string): Map<string, FType> {
+    const out = new Map<string, FType>();
+    for (const p of this.planSet().byDb.get(db) ?? []) if (p.compiled) out.set(p.prop.id, p.compiled.type);
+    return out;
+  }
+
+  /**
+   * The computed values of `row` (a cached row, or one outside the cache such as a row in the trash)
+   * evaluated now, with what each one read; `only`: just these properties. Stores nothing.
+   */
+  evaluate(db: string, row: CachedRow, opts: { now: number; tz: string; only?: ReadonlySet<string> }): { computed: Record<string, Computed>; touched: Map<string, Set<string>> } {
+    const run = new Run(this, this.store, new Map([[row.id, { db, row }]]), opts.now, opts.tz);
+    return run.evalRow(db, row, opts.only);
+  }
+
+  /**
+   * Makes the touched sets of every row of these cached databases known (P4-R24): they live in
+   * memory only, so a database read in has none until its rows are evaluated. Evaluates every row
+   * of each database not yet ready (CPU only; the results are not stored: what is stale is the
+   * reconcile's job), and again while a formula reads another row's computed value whose touched
+   * set only this pass fills (at most 3 passes).
+   */
+  touchAll(ids: Iterable<string>): void {
+    const todo = new Map<string, Set<string>>();
+    for (const id of ids) {
+      const db = this.store.get(id);
+      if (!db || db.touchedReady) continue;
+      if (this.hasComputed([id]) && db.rows.size > 0) todo.set(id, new Set(db.rows.keys()));
+      else db.touchedReady = true;
+    }
+    if (todo.size === 0) return;
+    const { plans, byDb } = this.planSet();
+    // A formula or rollup that reads another row's computed value inherits that value's touched set.
+    const chained = [...todo.keys()].some((db) => (byDb.get(db) ?? []).some((p) => p.paths.length > 0 && p.reads.some((r) => plans.has(r))));
+    let size = -1;
+    for (let pass = 0; pass < (chained ? 3 : 1); pass++) {
+      const { touched } = this.recompute(new Map(), new Map(), todo);
+      let n = 0;
+      for (const [row, m] of touched) {
+        this.store.setTouched(row, m);
+        for (const t of m.values()) n += t.size;
+      }
+      if (n === size) break;
+      size = n;
+    }
+    for (const id of todo.keys()) this.store.get(id)!.touchedReady = true;
+  }
+
   /** The compiled formula of `prop` (cached per expression and the schema revisions it can see). */
   compile(db: string, prop: PropertyDef & { type: 'formula' }, env: () => TypeEnv, revs: string): CompiledEntry {
     const k = `${key(db, prop.id)}\u0000${prop.config.expression}\u0000${revs}`;
@@ -166,7 +221,7 @@ export class Computer {
    * rows the write is about to store.
    */
   recompute(changed: Map<string, Set<string>>, overlay: Overlay, stale: Map<string, Set<string>> = new Map(), now = Date.now()): Recomputed {
-    const run = new Run(this, this.store, overlay, now);
+    const run = new Run(this, this.store, overlay, now, this.tz);
     const dirty = new Map<string, Set<string>>();
     const add = (into: Map<string, Set<string>>, db: string, ids: Iterable<string>) => {
       let s = into.get(db);
@@ -224,6 +279,8 @@ class Run {
     private readonly store: DbCacheStore,
     private readonly overlay: Overlay,
     private readonly now: number,
+    /** The zone dates are evaluated in: the workspace's at write time, the reader's for volatile formulas at read. */
+    private readonly tz: string,
   ) {}
 
   newRound(): void {
@@ -307,8 +364,8 @@ class Run {
     return out;
   }
 
-  /** Every computed property of one row, with the rows each one read. */
-  evalRow(db: string, row: CachedRow): { computed: Record<string, Computed>; touched: Map<string, Set<string>> } {
+  /** Every computed property of one row (`only`: just these), with the rows each one read. */
+  evalRow(db: string, row: CachedRow, only?: ReadonlySet<string>): { computed: Record<string, Computed>; touched: Map<string, Set<string>> } {
     const plans = this.byDb.get(db) ?? [];
     const memo = new Map<string, { v: Computed; touched: Set<string> }>();
     const busy = new Set<string>();
@@ -332,6 +389,7 @@ class Run {
     const computed: Record<string, Computed> = {};
     const touched = new Map<string, Set<string>>();
     for (const plan of plans) {
+      if (only && !only.has(plan.prop.id)) continue;
       const out = evalProp(plan);
       computed[plan.prop.id] = out.v;
       if (out.touched.size > 0) touched.set(plan.prop.id, out.touched);
@@ -363,7 +421,7 @@ class Run {
         touched.add(id);
         values.push(this.rollupValue(target, at.row, touched));
       }
-      const v = rollup(prop.config.function, target, values, { tz: this.computer.tz });
+      const v = rollup(prop.config.function, target, values, { tz: this.tz });
       pagesIn(v, touched);
       return { v, touched };
     }
@@ -372,7 +430,7 @@ class Run {
     const ctx = newEvalCtx({
       row: self,
       now: this.now,
-      tz: this.computer.tz,
+      tz: this.tz,
       page: (id) => {
         const at = this.row(id);
         return at ? { id, db: at.db } : null;

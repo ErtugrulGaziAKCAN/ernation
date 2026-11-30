@@ -1,0 +1,570 @@
+import {
+  foldCase,
+  MAX_FILTER_DEPTH,
+  MAX_NAME_CHARS,
+  runQuery,
+  toAgentValue,
+  validateQuery,
+  type AgentCtx,
+  type Computed,
+  type Level,
+  type PropertyDef,
+  type Query,
+  type QueryEntry,
+  type QueryRow,
+  type Schema,
+  type WeekStart,
+} from '@ernation/shared';
+import { myAclsSql, rankOf, UUID } from '../acl/acl';
+import { parentItemOf, rowOf, ROW_COLUMNS, type CachedRow, type DbCache, type DbCacheStore, type Ensured, type PageRowOut } from './cache';
+import { ok, refuse, type DbResult } from './result';
+import { catchUp, complete, levelOf, rowOut, setUsers, USERS_TTL_MS, type RowOut, type RowsCtx } from './rows';
+import type { View } from './schema-ops';
+import type { Caller } from './stub';
+
+// Reads of database rows inside the Workspace DO (Plan 4 Task 7): queries (filter, sort, group,
+// sub-item scope, paging) and row reads, each answered as JSON text the Worker passes through.
+//
+// What a reader sees (spec §7, Review Focus 1), decided per reader at read time:
+// - rows of the database's own ACL are visible to whoever the Worker let in (the rank it found);
+//   rows with another ACL are looked up once per read (`myAclsSql` for just those ACLs);
+// - a row the reader cannot see is not returned, not counted and never named;
+// - a relation value keeps the rows the reader can see and ends with `{ hidden: n }` for the live
+//   rows they cannot (rows in the trash are dropped);
+// - a formula or rollup whose evaluation read a row the reader cannot see (its touched set, Task
+//   6) is `{ t: 'error', code: 'restricted' }` for that reader.
+// Filters, sorts and groups run on the masked rows, so none of them can probe a hidden row.
+// Volatile formulas (now(), today()) are evaluated again at read, in the reader's zone.
+
+/** Rows a query answers at most per page. */
+export const MAX_PAGE_SIZE = 100;
+/** Row ids a query may restrict itself to, and rows one read may ask for. */
+const MAX_IDS = 1000;
+const MAX_READ_IDS = 100;
+
+const RESTRICTED: Computed = { t: 'error', code: 'restricted' };
+const isObj = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null && !Array.isArray(v);
+const strings = (v: unknown): string[] => (Array.isArray(v) ? v.filter((x): x is string => typeof x === 'string') : []);
+
+/** A refusal thrown from inside the input checks. */
+class Refused extends Error {
+  constructor(readonly result: ReturnType<typeof refuse>) {
+    super(result.code);
+  }
+}
+const stop = (result: ReturnType<typeof refuse>): never => {
+  throw new Refused(result);
+};
+
+/** `tz` when it is an IANA zone Intl knows. */
+function zoneOk(tz: string): boolean {
+  try {
+    new Intl.DateTimeFormat('en-US', { timeZone: tz });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+// --- visibility ------------------------------------------------------------------------------------
+
+/** The reader's rank on each ACL a read depends on (0: cannot see). */
+export class Visibility {
+  private readonly ranks = new Map<string, number>();
+
+  constructor(private readonly store: DbCacheStore) {}
+
+  /** The rank an access check already gave (the Worker's, or the DO's own on the subject row). */
+  vouch(acl: string, rank: number): void {
+    this.ranks.set(acl, rank);
+  }
+
+  rank(acl: string): number {
+    return this.ranks.get(acl) ?? 0;
+  }
+
+  /** The ACLs not looked up yet. */
+  missing(acls: Iterable<string>): string[] {
+    return [...new Set(acls)].filter((a) => !this.ranks.has(a));
+  }
+
+  /** The reader's rank on `acls` (one row per ACL they can see), from `myAclsSql`. */
+  statement(d1: D1Database, by: Caller, acls: string[]): D1PreparedStatement {
+    return d1
+      .prepare(`SELECT acl_id, r FROM (${myAclsSql('?1')}) WHERE acl_id IN (SELECT value FROM json_each(?2))`)
+      .bind(by.id, JSON.stringify(acls));
+  }
+
+  take(asked: string[], result: D1Result | undefined): void {
+    for (const a of asked) if (!this.ranks.has(a)) this.ranks.set(a, 0);
+    for (const r of (result?.results ?? []) as { acl_id: string; r: number }[]) this.ranks.set(r.acl_id, r.r);
+  }
+
+  /** Looks up the ACLs not known yet (one D1 call, none when every one is known). */
+  async load(d1: D1Database, by: Caller, acls: Iterable<string>): Promise<void> {
+    const need = this.missing(acls);
+    if (need.length === 0) return;
+    this.take(need, await this.statement(d1, by, need).all());
+  }
+
+  /** A live row of a cached database the reader can see. */
+  visible(id: string): boolean {
+    const f = this.store.findRow(id);
+    return f !== null && this.rank(f.row.acl_id) > 0;
+  }
+
+  /** A live row the reader cannot see: counted as hidden, never named. */
+  hidden(id: string): boolean {
+    const f = this.store.findRow(id);
+    return f !== null && this.rank(f.row.acl_id) <= 0;
+  }
+}
+
+/** Read-time computed values of a row (volatile formulas, or every value of a row outside the cache) and what each read. */
+type Override = { computed: Record<string, Computed>; touched: Map<string, Set<string>> };
+
+/**
+ * The ACLs a reader's view of `rows` depends on: each row's own, and those of the rows it relates
+ * to or whose values its computed values read.
+ */
+export function aclsOf(store: DbCacheStore, schema: Schema, rows: Iterable<CachedRow>, overrides?: Map<string, Override>): Set<string> {
+  const out = new Set<string>();
+  const rels = schema.properties.filter((p) => p.type === 'relation').map((p) => p.id);
+  const add = (id: string) => {
+    const f = store.findRow(id);
+    if (f) out.add(f.row.acl_id);
+  };
+  for (const r of rows) {
+    out.add(r.acl_id);
+    for (const p of rels) for (const id of strings(r.values[p])) add(id);
+    for (const set of store.touched.get(r.id)?.values() ?? []) for (const id of set) add(id);
+    for (const set of overrides?.get(r.id)?.touched.values() ?? []) for (const id of set) add(id);
+  }
+  return out;
+}
+
+/** A row as one reader sees it, and per relation property the rows hidden from them. */
+type Shown = { row: CachedRow; hidden: Map<string, number> | null };
+
+/** Masks one row for the reader `vis` stands for (see the header). */
+export function mask(vis: Visibility, store: DbCacheStore, schema: Schema, row: CachedRow, override?: Override): Shown {
+  let values = row.values;
+  let hidden: Map<string, number> | null = null;
+  for (const p of schema.properties) {
+    if (p.type !== 'relation' || !Object.hasOwn(row.values, p.id)) continue;
+    const list = row.values[p.id];
+    const ids = strings(list);
+    const keep = ids.filter((id) => vis.visible(id));
+    const n = ids.filter((id) => vis.hidden(id)).length;
+    if (n > 0) (hidden ??= new Map()).set(p.id, n);
+    if (!Array.isArray(list) || keep.length !== list.length) {
+      if (values === row.values) values = { ...row.values };
+      values[p.id] = keep;
+    }
+  }
+  const computed: Record<string, Computed> = override ? { ...row.computed, ...override.computed } : { ...row.computed };
+  for (const p of schema.properties) {
+    if ((p.type !== 'formula' && p.type !== 'rollup') || !Object.hasOwn(computed, p.id)) continue;
+    // A value evaluated at read brings its own touched set; a stored one has the cache's.
+    const read = override && Object.hasOwn(override.computed, p.id) ? override.touched.get(p.id) : store.touched.get(row.id)?.get(p.id);
+    if (read) for (const id of read) if (vis.hidden(id)) {
+      computed[p.id] = RESTRICTED;
+      break;
+    }
+  }
+  const parent = values === row.values ? row.parent_item : parentItemOf(schema, values);
+  return { row: { ...row, values, computed, parent_item: parent !== null && vis.visible(parent) ? parent : null }, hidden };
+}
+
+/** A shown row in the API's shape (`format: 'ids'`): hidden counts end their relation lists; `project` keeps only these properties. */
+function idsRow(db: DbCache, shown: Shown, level: Level, schema: Schema, project: Set<string> | null): RowOut {
+  const out = rowOut(db, shown.row, level, schema);
+  for (const [p, n] of shown.hidden ?? []) out.values[p] = [...strings(out.values[p]), { hidden: n }];
+  if (project) for (const k of Object.keys(out.values)) if (!project.has(k)) delete out.values[k];
+  return out;
+}
+
+/** The value toAgentValue reads for a property (page columns for titles, ids, times and authors). */
+function rawValue(p: PropertyDef, r: CachedRow): unknown {
+  switch (p.type) {
+    case 'title': return r.title;
+    case 'unique_id': return r.unique_num;
+    case 'created_time': return r.created_at;
+    case 'last_edited_time': return r.edited_at;
+    case 'created_by': return r.created_by;
+    case 'last_edited_by': return r.edited_by;
+    case 'formula':
+    case 'rollup': return r.computed[p.id];
+    default: return r.values[p.id];
+  }
+}
+
+/** A shown row as an agent reads it (`format: 'agent'`, MCP): properties by name, values by name, pages as links. */
+function agentRow(shown: Shown, level: Level, schema: Schema, project: Set<string> | null, actx: AgentCtx): Record<string, unknown> {
+  const r = shown.row;
+  const properties: Record<string, unknown> = {};
+  for (const p of schema.properties) {
+    if (project && !project.has(p.id)) continue;
+    let v = toAgentValue(p, rawValue(p, r), actx);
+    const n = shown.hidden?.get(p.id);
+    if (n) v = [...(Array.isArray(v) ? v : []), { hidden: n }];
+    properties[p.name] = v;
+  }
+  return {
+    id: r.id, url: `${actx.origin}/p/${r.id}`, title: r.title, level, properties,
+    properties_edited_at: r.props_edited_at === null ? null : new Date(r.props_edited_at).toISOString(),
+  };
+}
+
+/** Page id → title of every cached row of `dbs` the reader can see (relation sorts, groups and agent values read titles). */
+function titlesOf(store: DbCacheStore, vis: Visibility, dbs: Iterable<string>): Map<string, string> {
+  const out = new Map<string, string>();
+  for (const id of dbs) for (const r of store.get(id)?.rows.values() ?? []) if (vis.rank(r.acl_id) > 0) out.set(r.id, r.title);
+  return out;
+}
+
+/** The rows a write answers with, as the writer sees them (RowsCtx.present). */
+export async function presentRows(ctx: RowsCtx, by: Caller, db: DbCache, rows: CachedRow[], vouched: { acl: string; rank: number }, schema: Schema): Promise<RowOut[]> {
+  ctx.computer.touchAll(ctx.store.component([db.id]));
+  const vis = new Visibility(ctx.store);
+  vis.vouch(vouched.acl, vouched.rank);
+  await vis.load(ctx.d1, by, aclsOf(ctx.store, schema, rows));
+  return rows.map((r) => idsRow(db, mask(vis, ctx.store, schema, r), levelOf(vis.rank(r.acl_id)), schema, null));
+}
+
+// --- loading -------------------------------------------------------------------------------------
+
+/**
+ * One read batch: `pre`, the relation edges when the DO has not read them yet, the account names
+ * when they are older than USERS_TTL_MS, the reader's rank on `acls`, and the catch-up of the
+ * databases linked to `seed`; then whatever else the component needs (rows.ts `complete`).
+ * `more` names databases the `pre` results revealed (their components are read too).
+ */
+async function load(
+  ctx: RowsCtx,
+  by: Caller,
+  seed: string[],
+  vis: Visibility,
+  opts: { pre?: D1PreparedStatement[]; acls?: Iterable<string>; more?: (pre: D1Result[]) => string[] } = {},
+): Promise<{ pre: D1Result[]; ensured: Ensured; comp: Set<string> }> {
+  const { store, d1 } = ctx;
+  const pre = opts.pre ?? [];
+  const needEdges = !store.hasEdges();
+  const comp = needEdges ? new Set(seed) : store.component(seed);
+  const ens = store.ensureStatements([...comp]);
+  const users = Date.now() - ctx.usersAt.at > USERS_TTL_MS;
+  const asked = vis.missing(opts.acls ?? []);
+  const stmts = [
+    ...pre,
+    ...(needEdges ? [store.edgesStatement(d1)] : []),
+    ...(users ? [d1.prepare('SELECT id, name, email FROM users')] : []),
+    ...(asked.length ? [vis.statement(d1, by, asked)] : []),
+    ...ens.stmts,
+  ];
+  const res = stmts.length ? await d1.batch(stmts) : [];
+  let at = pre.length;
+  if (needEdges) store.setEdges((res[at++]?.results ?? []) as { src: string; type: string; dst: string | null }[]);
+  if (users) setUsers(ctx, res[at++]);
+  if (asked.length) vis.take(asked, res[at++]);
+  const ensured = ens.apply(res.slice(at));
+  const extra = opts.more?.(res.slice(0, pre.length)) ?? [];
+  const full = await complete(ctx, ensured, comp, [...seed, ...extra]);
+  return { pre: res.slice(0, pre.length), ensured, comp: full };
+}
+
+// --- query input ---------------------------------------------------------------------------------
+
+/** The cursor: base64url JSON `{ d: database, o: offset, v: version }` (P4-R33). */
+export function encodeCursor(d: string, o: number, v: number): string {
+  return btoa(JSON.stringify({ d, o, v })).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+
+/** The cursor's offset; refused when malformed, of another database, or negative. */
+function decodeCursor(raw: unknown, dbId: string): number {
+  if (typeof raw !== 'string' || raw.length > 400 || !/^[A-Za-z0-9_-]*$/.test(raw)) return stop(refuse(400, 'invalid_cursor'));
+  let c: unknown;
+  try {
+    c = JSON.parse(atob(raw.replace(/-/g, '+').replace(/_/g, '/')));
+  } catch {
+    return stop(refuse(400, 'invalid_cursor'));
+  }
+  if (!isObj(c) || c.d !== dbId || !Number.isSafeInteger(c.o) || (c.o as number) < 0 || !Number.isSafeInteger(c.v)) return stop(refuse(400, 'invalid_cursor'));
+  return c.o as number;
+}
+
+type Common = { tz: string; locale: 'tr' | 'en'; format: 'ids' | 'agent'; origin: string };
+
+function commonOf(raw: Record<string, unknown>, workspaceTz: string): Common {
+  const tz = raw.tz ?? workspaceTz;
+  if (typeof tz !== 'string' || !zoneOk(tz)) return stop(refuse(400, 'invalid_request'));
+  const locale = raw.locale ?? 'tr';
+  if (locale !== 'tr' && locale !== 'en') return stop(refuse(400, 'invalid_request'));
+  const format = raw.format ?? 'ids';
+  if (format !== 'ids' && format !== 'agent') return stop(refuse(400, 'invalid_request'));
+  const origin = raw.origin ?? '';
+  if (typeof origin !== 'string' || origin.length > 200) return stop(refuse(400, 'invalid_request'));
+  return { tz, locale, format, origin };
+}
+
+/** A property id by its name: the exact name, else the one name equal ignoring case. */
+function idOfName(schema: Schema, name: string): string | null {
+  const exact = schema.properties.find((p) => p.name === name);
+  if (exact) return exact.id;
+  const f = foldCase(name);
+  const like = schema.properties.filter((p) => foldCase(p.name) === f);
+  return like.length === 1 ? like[0]!.id : null;
+}
+const named = (name: string) => ({ property: name.slice(0, MAX_NAME_CHARS) });
+
+/** A filter whose conditions name properties by name, with ids instead (P4-R41). */
+function filterByName(schema: Schema, f: unknown, depth = 0): unknown {
+  if (!isObj(f)) return f;
+  if (depth > MAX_FILTER_DEPTH + 1) return stop(refuse(400, 'invalid_filter'));
+  for (const key of ['and', 'or'] as const) {
+    if (Array.isArray(f[key])) return { ...f, [key]: (f[key] as unknown[]).map((x) => filterByName(schema, x, depth + 1)) };
+  }
+  if (typeof f.property !== 'string') return f;
+  const id = idOfName(schema, f.property);
+  return id === null ? stop(refuse(400, 'invalid_filter', named(f.property))) : { ...f, property: id };
+}
+
+function sortsByName(schema: Schema, sorts: unknown): unknown {
+  if (!Array.isArray(sorts)) return sorts;
+  return sorts.map((s) => {
+    if (!isObj(s) || typeof s.property !== 'string') return s;
+    const id = idOfName(schema, s.property);
+    return id === null ? stop(refuse(400, 'invalid_sort', named(s.property))) : { ...s, property: id };
+  });
+}
+
+function groupByName(schema: Schema, g: unknown): unknown {
+  if (!isObj(g) || typeof g.property !== 'string') return g;
+  const id = idOfName(schema, g.property);
+  return id === null ? stop(refuse(400, 'invalid_group', named(g.property))) : { ...g, property: id };
+}
+
+/** `properties` (the projection) as ids; names with `byName`. An unknown one → property_not_found. */
+function projectionOf(schema: Schema, raw: unknown, byName: boolean): Set<string> | null {
+  if (raw === undefined || raw === null) return null;
+  if (!Array.isArray(raw) || raw.length > schema.properties.length + 1 || raw.some((x) => typeof x !== 'string')) return stop(refuse(400, 'invalid_request'));
+  const ids = new Set(schema.properties.map((p) => p.id));
+  const out = new Set<string>();
+  for (const k of raw as string[]) {
+    const id = byName ? idOfName(schema, k) : ids.has(k) ? k : null;
+    if (id === null) return stop(refuse(404, 'property_not_found', named(k)));
+    out.add(id);
+  }
+  return out;
+}
+
+const QUERY_PARTS = ['filter', 'sorts', 'group_by', 'sub_group_by', 'sub_items'] as const;
+
+/** The query to validate: the view's filter, sorts, groups and sub-item scope, each replaced by the input's when it has that key. */
+function queryOf(db: DbCache, raw: Record<string, unknown>, byName: boolean): Record<string, unknown> {
+  const q: Record<string, unknown> = {};
+  if (raw.view_id !== undefined && raw.view_id !== null) {
+    const view = db.views.find((v: View) => v.id === raw.view_id);
+    if (!view) return stop(refuse(400, 'invalid_request'));
+    for (const k of QUERY_PARTS) q[k] = view[k];
+  }
+  for (const k of QUERY_PARTS) if (Object.hasOwn(raw, k)) q[k] = raw[k];
+  if (byName) {
+    if (Object.hasOwn(raw, 'filter')) q.filter = filterByName(db.schema, raw.filter);
+    if (Object.hasOwn(raw, 'sorts')) q.sorts = sortsByName(db.schema, raw.sorts);
+    if (Object.hasOwn(raw, 'group_by')) q.group_by = groupByName(db.schema, raw.group_by);
+    if (Object.hasOwn(raw, 'sub_group_by')) q.sub_group_by = groupByName(db.schema, raw.sub_group_by);
+  }
+  return q;
+}
+
+/** Validates a query's own fields before anything is read. */
+function pagingOf(raw: Record<string, unknown>, dbId: string): { size: number; offset: number; ids: Set<string> | null; byName: boolean } {
+  const size = raw.page_size ?? MAX_PAGE_SIZE;
+  if (!Number.isSafeInteger(size) || (size as number) < 1 || (size as number) > MAX_PAGE_SIZE) return stop(refuse(400, 'invalid_request'));
+  const offset = raw.cursor === undefined || raw.cursor === null ? 0 : decodeCursor(raw.cursor, dbId);
+  let ids: Set<string> | null = null;
+  if (raw.ids !== undefined && raw.ids !== null) {
+    if (!Array.isArray(raw.ids) || raw.ids.length > MAX_IDS || raw.ids.some((x) => typeof x !== 'string')) return stop(refuse(400, 'invalid_request'));
+    ids = new Set(raw.ids as string[]);
+  }
+  const byName = raw.by_name ?? false;
+  if (typeof byName !== 'boolean') return stop(refuse(400, 'invalid_request'));
+  if (raw.view_id !== undefined && raw.view_id !== null && typeof raw.view_id !== 'string') return stop(refuse(400, 'invalid_request'));
+  if (raw.week_start !== undefined && raw.week_start !== 'monday' && raw.week_start !== 'sunday') return stop(refuse(400, 'invalid_request'));
+  return { size: size as number, offset, ids, byName };
+}
+
+function catching<T>(fn: () => Promise<DbResult<T>>): Promise<DbResult<T>> {
+  return fn().catch((e) => {
+    if (e instanceof Refused) return e.result;
+    throw e;
+  });
+}
+
+// --- query ---------------------------------------------------------------------------------------
+
+/**
+ * POST /api/databases/:id/query (Workspace.query): the rows of `dbId` the reader can see,
+ * filtered, sorted and grouped (the view's settings under the input's own), a page of them from
+ * the cursor's offset. `access.level`: the reader's level on the database, from the Worker's
+ * access check. Answers `{ version, total, rows, groups?, sub_groups?, next_cursor }`.
+ */
+export function queryRows(ctx: RowsCtx, by: Caller, dbId: string, input: unknown, access: { level: Level }): Promise<DbResult<string>> {
+  return catching(async () => {
+    const rank = rankOf(access.level);
+    if (!UUID.test(dbId) || rank <= 0) return refuse(404, 'page_not_found');
+    if (!isObj(input)) return refuse(400, 'invalid_request');
+    const paging = pagingOf(input, dbId);
+    const common = commonOf(input, ctx.computer.tz);
+    const weekStart = (input.week_start ?? 'monday') as WeekStart;
+    const { store, computer } = ctx;
+    const vis = new Visibility(store);
+    // The ACLs of the rows the DO holds ride in the read batch; a row new to the DO may need one more call.
+    const before = store.get(dbId);
+    const known = before ? [...aclsOf(store, before.schema, before.rows.values())].filter((a) => a !== before.page.acl_id) : [];
+    const { ensured, comp } = await load(ctx, by, [dbId], vis, { acls: known });
+    const db = store.get(dbId);
+    if (!db) return refuse(400, 'not_a_database');
+    await catchUp(ctx, ensured, comp, by);
+    computer.touchAll(comp);
+    vis.vouch(db.page.acl_id, rank);
+
+    const check = validateQuery(db.schema, queryOf(db, input, paging.byName), computer.formulaTypes(dbId));
+    if (!check.ok) return check.params?.property === undefined ? refuse(400, check.code) : refuse(400, check.code, { property: check.params.property });
+    const project = projectionOf(db.schema, input.properties, paging.byName);
+
+    const now = Date.now();
+    const candidates = [...db.rows.values()].filter((r) => !paging.ids || paging.ids.has(r.id));
+    const volatile = computer.volatileProps(dbId);
+    const overrides = new Map<string, Override>();
+    if (volatile.size > 0) for (const r of candidates) overrides.set(r.id, computer.evaluate(dbId, r, { now, tz: common.tz, only: volatile }));
+    await vis.load(ctx.d1, by, aclsOf(store, db.schema, candidates, overrides));
+
+    const shown = new Map<string, Shown>();
+    const rows: QueryRow[] = [];
+    for (const r of candidates) {
+      if (vis.rank(r.acl_id) <= 0) continue;
+      const s = mask(vis, store, db.schema, r, overrides.get(r.id));
+      shown.set(r.id, s);
+      rows.push(s.row);
+    }
+    const pagesRead = db.schema.properties.some((p) => p.type === 'relation' || p.type === 'formula' || p.type === 'rollup');
+    const titles = pagesRead || common.format === 'agent' ? titlesOf(store, vis, comp) : new Map<string, string>();
+    const result = runQuery(db.schema, rows, check.query as Query, {
+      now, tz: common.tz, week_start: weekStart, locale: common.locale, me: by.id, users: computer.users, titles,
+    });
+    const total = result.entries.length;
+    const page = result.entries.slice(paging.offset, paging.offset + paging.size);
+    const actx: AgentCtx = { locale: common.locale, tz: common.tz, now, users: computer.users, titles, origin: common.origin };
+    const out = page.map((e: QueryEntry) => {
+      const s = shown.get(e.row.id)!;
+      const level = levelOf(vis.rank(s.row.acl_id));
+      const row: Record<string, unknown> = common.format === 'agent' ? agentRow(s, level, db.schema, project, actx) : idsRow(db, s, level, db.schema, project);
+      if (e.group !== undefined) row.group = e.group;
+      if (e.sub_group !== undefined) row.sub_group = e.sub_group;
+      if (e.context) row.context = true;
+      return row;
+    });
+    const next = paging.offset + paging.size < total ? encodeCursor(dbId, paging.offset + paging.size, db.version) : null;
+    return ok(
+      JSON.stringify({
+        version: db.version, total, rows: out,
+        ...(result.groups ? { groups: result.groups } : {}),
+        ...(result.sub_groups ? { sub_groups: result.sub_groups } : {}),
+        next_cursor: next,
+      }),
+    );
+  });
+}
+
+// --- row reads -----------------------------------------------------------------------------------
+
+/**
+ * Workspace.rows: rows by id with their values as the reader sees them; the DO checks the reader's
+ * access itself (`myAclsSql` on each row's ACL). Rows outside the cache (in the trash) are read
+ * from D1 and their computed values evaluated now. Every row must belong to one database (the
+ * first one found); others are left out. With `one`: `{ database: { id, title, schema }, row }`
+ * and 404 when the row is not visible, else `{ database: { id, title, schema }, rows }`; `title`
+ * is null for a reader who sees the row but not the database.
+ */
+export function readRows(
+  ctx: RowsCtx,
+  by: Caller,
+  ids: unknown,
+  opts: { tz?: unknown; locale?: unknown; format?: unknown; origin?: unknown; one?: boolean },
+): Promise<DbResult<string>> {
+  return catching(async () => {
+    if (!Array.isArray(ids) || ids.length < 1 || ids.length > MAX_READ_IDS || ids.some((x) => typeof x !== 'string')) return refuse(400, 'invalid_request');
+    const common = commonOf({ tz: opts.tz ?? undefined, locale: opts.locale ?? undefined, format: opts.format ?? undefined, origin: opts.origin ?? undefined }, ctx.computer.tz);
+    const { store, computer, d1 } = ctx;
+    const wanted = [...new Set(ids as string[])].filter((id) => UUID.test(id));
+    if (wanted.length === 0) return refuse(404, 'page_not_found');
+    const vis = new Visibility(store);
+    const cached = wanted.flatMap((id) => store.findRow(id) ?? []);
+    // Every wanted page by id (one row each): a row the cache holds may be trashed by now, and the
+    // catch-up then drops it from the cache.
+    const pre = [d1.prepare(`SELECT ${ROW_COLUMNS}, parent_id, kind FROM pages WHERE id IN (SELECT value FROM json_each(?1))`).bind(JSON.stringify(wanted))];
+    const knownAcls = cached.flatMap(({ db, row }) => [...aclsOf(store, db.schema, [row])]);
+    let found: (PageRowOut & { parent_id: string | null; kind: string })[] = [];
+    const { ensured, comp } = await load(ctx, by, [...new Set(cached.map((c) => c.db.id))], vis, {
+      pre, acls: knownAcls,
+      more: (res) => {
+        found = (res[0]?.results ?? []) as typeof found;
+        return found.filter((r) => r.kind === 'row' && r.parent_id).map((r) => r.parent_id!);
+      },
+    });
+    await catchUp(ctx, ensured, comp, by);
+    computer.touchAll(comp);
+
+    // Each wanted row: the cache's (live), else D1's (in the trash, or read since).
+    const now = Date.now();
+    const picked: { db: DbCache; row: CachedRow; override?: Override }[] = [];
+    let notRow = false;
+    for (const id of wanted) {
+      const f = store.findRow(id);
+      if (f) {
+        const vol = computer.volatileProps(f.db.id);
+        picked.push({ db: f.db, row: f.row, ...(vol.size ? { override: computer.evaluate(f.db.id, f.row, { now, tz: common.tz, only: vol }) } : {}) });
+        continue;
+      }
+      const r = found.find((x) => x.id === id);
+      const db = r?.parent_id ? store.get(r.parent_id) : undefined;
+      if (r && r.kind !== 'row') notRow = true;
+      if (!r || r.kind !== 'row' || !db) continue;
+      const row = rowOf(r, db.schema);
+      picked.push({ db, row, override: computer.evaluate(db.id, row, { now, tz: common.tz }) });
+    }
+    const acls = new Set<string>();
+    for (const p of picked) {
+      acls.add(p.db.page.acl_id);
+      for (const a of aclsOf(store, p.db.schema, [p.row], p.override ? new Map([[p.row.id, p.override]]) : undefined)) acls.add(a);
+    }
+    await vis.load(d1, by, acls);
+    const visible = picked.filter((p) => vis.rank(p.row.acl_id) > 0);
+    const first = visible[0];
+    if (!first) {
+      // A page the reader can see that is not a row: say so (an invisible one stays not found).
+      if (notRow && opts.one) {
+        const page = found.find((x) => x.kind !== 'row');
+        if (page) {
+          await vis.load(d1, by, [page.acl_id]);
+          if (vis.rank(page.acl_id) > 0) return refuse(400, 'not_a_row');
+        }
+      }
+      return refuse(404, 'page_not_found');
+    }
+    const db = first.db;
+    const titles = titlesOf(store, vis, comp);
+    const actx: AgentCtx = { locale: common.locale, tz: common.tz, now, users: computer.users, titles, origin: common.origin };
+    const out = visible
+      .filter((p) => p.db.id === db.id)
+      .map((p) => {
+        const s = mask(vis, store, db.schema, p.row, p.override);
+        const level = levelOf(vis.rank(p.row.acl_id));
+        return common.format === 'agent' ? agentRow(s, level, db.schema, null, actx) : idsRow(db, s, level, db.schema, null);
+      });
+    // A row shared on its own: its properties need the schema, but the database's name stays with the database.
+    const database = { id: db.id, title: vis.rank(db.page.acl_id) > 0 ? db.page.title : null, schema: db.schema };
+    return ok(JSON.stringify(opts.one ? { database, row: out[0] } : { database, rows: out }));
+  });
+}

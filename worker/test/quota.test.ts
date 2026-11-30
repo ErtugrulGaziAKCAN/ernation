@@ -167,6 +167,57 @@ const ops = async (db: string, list: unknown[]) => {
 };
 const pid = (s: Schema, name: string) => s.properties.find((p) => p.name === name)!.id;
 
+describe('D1 rows of database queries (Plan 4 Task 7, spec §12)', () => {
+  const input = { page_size: 100, tz: 'Europe/Istanbul', locale: 'tr', week_start: 'monday' };
+  const caller = () => ({ id: member.id, role: member.role });
+
+  it('a cold query on the 500-row database reads ≤ 530 rows; a warm one ≤ 30', async () => {
+    // Cold: the database is read into the DO (its 500 rows, the relation edges, the account names).
+    const cold = await inDo(async (inst) => {
+      inst.cache.evict(database);
+      return inst.query(caller(), database, input, { level: 'edit' });
+    });
+    expect(cold.value.ok).toBe(true);
+    const answer = JSON.parse((cold.value as { value: string }).value) as { total: number; rows: unknown[]; next_cursor: string | null };
+    expect(answer.total).toBe(500);
+    expect(answer.rows).toHaveLength(100);
+    expect(answer.next_cursor).not.toBeNull();
+    const warm = await inDo((inst) => inst.query(caller(), database, input, { level: 'edit' }));
+    expect(warm.value.ok).toBe(true);
+    // Measured (spec §12): cold 513 read in 1 D1 call (the 500 rows, the database, the relation
+    // edges, the account names), warm 5 in 1 call (the version row and the database page; no row
+    // changed since). Nothing is written.
+    expect(cold.read).toBeLessThanOrEqual(530);
+    expect(warm.read).toBeLessThanOrEqual(30);
+    expect(warm.calls).toBe(1);
+    expect(cold.written + warm.written).toBe(0);
+  });
+
+  it('POST /api/databases/:id/query through the Worker: 2 D1 calls there (session, pageAccess) and 1 DO call', async () => {
+    const counting = countingDb(env.DB);
+    const ctx = createExecutionContext();
+    const res = await worker.fetch(
+      new Request(`${ORIGIN}/api/databases/${database}/query`, {
+        method: 'POST', headers: { cookie: member.cookie, 'content-type': 'application/json' }, body: JSON.stringify(input),
+      }),
+      { ...env, DB: counting.db } as never,
+      ctx,
+    );
+    await waitOnExecutionContext(ctx);
+    expect(res.status).toBe(200);
+    expect(((await res.json()) as { total: number }).total).toBe(500);
+    expect(counting.calls()).toBe(2);
+    // Measured (spec §12): 14 rows read in the Worker (session 3, pageAccess 11).
+    expect(counting.rowsRead()).toBeLessThanOrEqual(20);
+  });
+
+  it('the idle /api/changes poll still reads 5 rows', async () => {
+    const r = await rowsOf(`/api/changes?since=${await top()}`, member);
+    expect(r.body.changes).toEqual([]);
+    expect(r.rows).toBeLessThanOrEqual(5);
+  });
+});
+
 describe('D1 rows of database rows (Plan 4 Task 6, spec §12)', () => {
   it('a row under a page without a databases row still inserts (the trigger’s COALESCE)', async () => {
     const bare = await insertPage({ title: 'Çıplak', createdBy: owner.id, teamspace: genel });

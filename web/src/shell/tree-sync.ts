@@ -11,9 +11,9 @@ import type { Changes, Tree } from '../api';
 // focus, never while it is hidden. Coming back (focus, or the page becoming
 // visible) polls at once, and the user's own writes refetch the tree at once
 // (refresh). Failures back off to min(interval · 2^n, 2 min) with jitter; a
-// success or coming back resets that. Plan 2's Workspace DO pushes changes over
-// a WebSocket; polling then stays as the fallback. Dependencies are passed in,
-// so this is unit tested with fake timers.
+// success or coming back resets that. The sidebar keeps polling; the Workspace
+// DO pushes only database changes (P4-R5). Dependencies are passed in, so this
+// is unit tested with fake timers.
 
 export const FOCUSED_MS = 10_000;
 /**

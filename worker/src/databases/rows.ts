@@ -58,7 +58,14 @@ export type RowOut = {
 export const MAX_ROWS = 20;
 const EDIT_CONTENT = rankOf('edit_content');
 /** Account names are read again after this long (formulas' name()/email()). */
-const USERS_TTL_MS = 5 * 60_000;
+export const USERS_TTL_MS = 5 * 60_000;
+
+/**
+ * Rows as one reader may see them (query.ts `presentRows`: relation values without the rows they
+ * cannot see, `restricted` for computed values that read such a row). `vouched`: the ACL whose
+ * rank the caller's access check already gave.
+ */
+export type Presenter = (by: Caller, db: DbCache, rows: CachedRow[], vouched: { acl: string; rank: number }, schema: Schema) => Promise<RowOut[]>;
 
 /** What the row functions work with: the DO's D1, cache and formula engine. */
 export type RowsCtx = {
@@ -67,7 +74,17 @@ export type RowsCtx = {
   computer: Computer;
   /** When the account names were last read (0: never). */
   usersAt: { at: number };
+  /** Filled by every write batch: database id → its version after the batch, for each database the batch moved (live notices). */
+  moved?: Map<string, number>;
+  /** Masks the rows a write answers with (the DO sets it; without it rows go out unmasked). */
+  present?: Presenter;
 };
+
+/** The rows a write answers with, as the writer may see them. */
+function present(ctx: RowsCtx, by: Caller, db: DbCache, rows: CachedRow[], vouched: { acl: string; rank: number }, schema: Schema = db.schema): Promise<RowOut[]> {
+  if (ctx.present) return ctx.present(by, db, rows, vouched, schema);
+  return Promise.resolve(rows.map((r) => rowOut(db, r, levelOf(vouched.rank), schema)));
+}
 
 const isObj = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null && !Array.isArray(v);
 /** A page icon as POST /api/pages takes it (pages/write.ts), refused as a value here. */
@@ -78,7 +95,7 @@ function iconOf(v: unknown): string | null {
     return stop(refuse(400, 'invalid_icon'));
   }
 }
-const levelOf = (rank: number): Level => LEVELS[Math.max(0, Math.min(LEVELS.length - 1, rank))]!;
+export const levelOf = (rank: number): Level => LEVELS[Math.max(0, Math.min(LEVELS.length - 1, rank))]!;
 
 /** A refusal thrown from deep inside a write's checks; `catching` answers it. */
 class Refused extends Error {
@@ -144,13 +161,13 @@ async function read(ctx: RowsCtx, by: Caller, pageId: string, seed: string[], ot
   return { access, others: res.slice(1, 1 + others.length), ensured, comp };
 }
 
-function setUsers(ctx: RowsCtx, r: D1Result | undefined): void {
+export function setUsers(ctx: RowsCtx, r: D1Result | undefined): void {
   ctx.computer.users = new Map(((r?.results ?? []) as { id: string; name: string; email: string }[]).map((u) => [u.id, { name: u.name, email: u.email }]));
   ctx.usersAt.at = Date.now();
 }
 
 /** Ensures every database linked to `dbIds` that the first read did not cover (one more batch only when needed). */
-async function complete(ctx: RowsCtx, ensured: Ensured, done: Set<string>, dbIds: string[]): Promise<Set<string>> {
+export async function complete(ctx: RowsCtx, ensured: Ensured, done: Set<string>, dbIds: string[]): Promise<Set<string>> {
   const comp = ctx.store.component(dbIds);
   const missing = [...comp].filter((id) => !done.has(id));
   const needUsers = ctx.store.anyComputed(comp) && Date.now() - ctx.usersAt.at > USERS_TTL_MS;
@@ -458,8 +475,9 @@ export function createRows(ctx: RowsCtx, by: Caller, dbId: string, raw: unknown,
     const { changed, stale } = reconcileSets(ctx.store, ctx.computer, ensured, full);
     const out = await commit(ctx, txn, changed, stale, full);
     if (!out.ok) return out;
-    const level = levelOf(access.r);
-    const rowsJson = made.map((id) => JSON.stringify(rowOut(db, ctx.store.get(dbId)?.rows.get(id) ?? txn.staged.get(id)!.row, level, draft.schema)));
+    const list = made.map((id) => ctx.store.get(dbId)?.rows.get(id) ?? txn.staged.get(id)!.row);
+    const shown = await present(ctx, by, ctx.store.get(dbId) ?? db, list, { acl: db.page.acl_id, rank: access.r }, draft.schema);
+    const rowsJson = shown.map((r) => JSON.stringify(r));
     const pagesJson = opts.pages ? `,"pages":[${out.value.pages.join(',')}]` : '';
     return ok(`{"rows":[${rowsJson.join(',')}]${pagesJson}}`);
   });
@@ -522,9 +540,10 @@ export function writeValues(ctx: RowsCtx, by: Caller, rowId: string, raw: unknow
     const row = db?.rows.get(rowId);
     if (!db) return refuse(400, 'not_a_row');
     if (!row) return refuse(404, 'page_not_found');
-    const level = levelOf(access!.r);
+    const vouched = { acl: row.acl_id, rank: access!.r };
     if (opts.ifUnchangedSince !== undefined && row.props_edited_at !== null && opts.ifUnchangedSince < row.props_edited_at) {
-      return { ok: false, status: 409, code: 'page_conflict', params: { edited_at: row.props_edited_at }, extra: { current_properties: rowOut(db, row, level).values } };
+      const [current] = await present(ctx, by, db, [row], vouched);
+      return { ok: false, status: 409, code: 'page_conflict', params: { edited_at: row.props_edited_at }, extra: { current_properties: current!.values } };
     }
     const refs = refsOf(res);
     const draft = new SchemaDraft(db);
@@ -534,7 +553,7 @@ export function writeValues(ctx: RowsCtx, by: Caller, rowId: string, raw: unknow
     const txn: Txn = { by, now, guard: WRITE_GUARD, subject: rowId, staged: new Map(), schemas: new Map(), uid: new Map() };
     const valuesChanged = JSON.stringify(applied.values) !== JSON.stringify(row.values);
     const titleChanged = applied.title !== row.title;
-    if (!valuesChanged && !titleChanged && !draft.changed) return ok(JSON.stringify({ row: rowOut(db, row, level) }));
+    if (!valuesChanged && !titleChanged && !draft.changed) return ok(JSON.stringify({ row: (await present(ctx, by, db, [row], vouched))[0] }));
     txn.staged.set(rowId, {
       db: dbId, insert: false, values: true, title: titleChanged,
       row: { ...row, values: applied.values, title: applied.title, parent_item: parentItemOf(draft.schema, applied.values), edited_at: now, edited_by: by.id, props_edited_at: now },
@@ -545,7 +564,7 @@ export function writeValues(ctx: RowsCtx, by: Caller, rowId: string, raw: unknow
     const out = await commit(ctx, txn, changed, stale, full);
     if (!out.ok) return out;
     const after = ctx.store.get(dbId)?.rows.get(rowId) ?? txn.staged.get(rowId)!.row;
-    return ok(JSON.stringify({ row: rowOut(ctx.store.get(dbId) ?? db, after, level, draft.schema) }));
+    return ok(JSON.stringify({ row: (await present(ctx, by, ctx.store.get(dbId) ?? db, [after], vouched, draft.schema))[0] }));
   });
 }
 
@@ -573,10 +592,20 @@ export async function reconcile(ctx: RowsCtx, dbIds: string[], by: Writer, opts:
   if (!store.anyComputed(comp)) return;
   const ensured: Ensured = { changed: new Map(), fresh: new Set() };
   const full = await complete(ctx, ensured, new Set(), dbIds);
-  const { changed, stale } = reconcileSets(store, ctx.computer, ensured, full);
-  if (opts.all) for (const id of dbIds) if (store.get(id)) changed.set(id, new Set(store.get(id)!.rows.keys()));
+  await catchUp(ctx, ensured, full, by, opts.all ? dbIds : []);
+}
+
+/**
+ * After a catch-up (`ensured`), recomputes what writes that bypassed the DO changed in `comp` and
+ * writes the results (P4-R4); `all`: every row of these databases counts as changed. Writes
+ * nothing when nothing differs.
+ */
+export async function catchUp(ctx: RowsCtx, ensured: Ensured, comp: Set<string>, by: Writer, all: string[] = []): Promise<void> {
+  const { store } = ctx;
+  const { changed, stale } = reconcileSets(store, ctx.computer, ensured, comp);
+  for (const id of all) if (store.get(id)) changed.set(id, new Set(store.get(id)!.rows.keys()));
   if (changed.size === 0 && stale.size === 0) return;
-  await commit(ctx, { by, now: Date.now(), guard: '1', subject: '', staged: new Map(), schemas: new Map(), uid: new Map() }, changed, stale, full);
+  await commit(ctx, { by, now: Date.now(), guard: '1', subject: '', staged: new Map(), schemas: new Map(), uid: new Map() }, changed, stale, comp);
 }
 
 // --- the write batch ---------------------------------------------------------------------------------
@@ -598,6 +627,8 @@ type CommitOut = { pages: string[] };
  */
 async function commit(ctx: RowsCtx, txn: Txn, changed: Map<string, Set<string>>, stale: Map<string, Set<string>>, comp: Set<string>): Promise<DbResult<CommitOut>> {
   const { store, computer, d1 } = ctx;
+  // Values the run reads from other rows bring those rows' touched sets along: make them known first.
+  computer.touchAll(comp);
   // Rows in the trash are written but are no row of any database: formulas never see them.
   const overlay: Overlay = new Map([...txn.staged].filter(([, s]) => !s.trashed).map(([id, s]) => [id, { db: s.db, row: s.row }]));
   const all = new Map([...changed].map(([db, ids]) => [db, new Set(ids)]));
@@ -798,6 +829,7 @@ async function commit(ctx: RowsCtx, txn: Txn, changed: Map<string, Set<string>>,
       if (row) store.setRow(db, { ...row, computed: c });
     }
     if (inStep) db.version = after;
+    if (bumped.has(id)) ctx.moved?.set(id, after);
   }
   applyTouched(store, rec.touched);
   return ok({ pages: (txn.pages ?? []).map((_, i) => (out[pagesAt + i]?.results[0] as { j: string } | undefined)?.j ?? 'null') });
