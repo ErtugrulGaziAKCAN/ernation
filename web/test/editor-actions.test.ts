@@ -145,12 +145,13 @@ describe('child pages', () => {
 });
 
 describe('move to', () => {
-  it('a subpage block moves its page to the destination and goes along', async () => {
+  it('a subpage block moves its page to the destination; the server moves the block, a copy left here goes (F7)', async () => {
     const sub: B = { id: 's', type: 'subpage', props: { pageId: 'p-9', label: 'Alt' }, children: [] };
     const blocks = [sub, para('z', 'Kalan')];
     await moveBlockTo(fakeEditor(blocks) as never, 's', { id: 'dest', title: 'Hedef' });
     expect(api.movePage).toHaveBeenCalledWith('p-9', { kind: 'page', id: 'dest' });
-    expect(api.putContent).toHaveBeenCalledWith('dest', { mode: 'append', blocks: [sub] });
+    // The move's relink appends the block to the destination (no second block from here).
+    expect(api.putContent).not.toHaveBeenCalled();
     expect(blocks.map((b) => b.id)).toEqual(['z']);
   });
 
