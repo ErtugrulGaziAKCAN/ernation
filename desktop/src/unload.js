@@ -27,9 +27,23 @@ function unloadDialog(locale) {
   return { type: 'warning', buttons: [t.stay, t.leave], defaultId: 0, cancelId: 0, noLink: true, title: t.title, message: t.title, detail: t.detail };
 }
 
-/** `will-prevent-unload`: Leave (button 1) lets the page unload; Stay keeps it. */
+/** `will-prevent-unload`: Leave (button 1) lets the page unload; Stay keeps it. Returns 'leave' or 'stay'. */
 function onWillPreventUnload(event, { win, locale, showMessageBoxSync }) {
-  if (showMessageBoxSync(win, unloadDialog(locale)) === 1) event.preventDefault();
+  if (showMessageBoxSync(win, unloadDialog(locale)) === 1) {
+    event.preventDefault();
+    return 'leave';
+  }
+  return 'stay';
 }
 
-module.exports = { unloadDialog, onWillPreventUnload };
+/**
+ * Stay chosen while "Restart to update" was quitting (N5): the quit is cancelled, so the bar goes
+ * back to "ready to restart" (the install stays handed over and waits for the app to exit). Any
+ * other state is left as it is.
+ */
+function updateAfterStay(update, notes) {
+  if (update.status !== 'installing') return update;
+  return { status: 'ready', version: update.version, notes };
+}
+
+module.exports = { unloadDialog, onWillPreventUnload, updateAfterStay };

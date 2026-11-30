@@ -13,7 +13,7 @@ const path = require('node:path');
 const fs = require('node:fs');
 const { appOrigin, classify, fileWindowNavigation, isCloseShortcut, windowOpenTarget } = require('./urls');
 const { menuTemplate } = require('./menu');
-const { onWillPreventUnload } = require('./unload');
+const { onWillPreventUnload, updateAfterStay } = require('./unload');
 const { createStateStore, handoffAction, handoffUrlIn } = require('./handoff');
 const { checkUpdate, downloadUpdate, downloadBackoffMs, bundlePath, pruneUpdateLeftovers, prepareInstall } = require('./updates');
 const { tmpdir } = require('node:os');
@@ -24,6 +24,7 @@ const isMac = process.platform === 'darwin';
 let win = null;
 let update = { status: 'idle' };
 let prepared = null; // { candidate, download } once the new version is downloaded and verified
+let handedOver = null; // the candidate whose install waits for this app to exit (a restart the user stayed out of)
 let refreshing = false;
 let downloadFailures = 0;
 let retryDownloadAt = 0; // after failed downloads the hourly check waits: 1 h, 2 h, 4 h … 24 h
@@ -48,7 +49,7 @@ async function dropPrepared() {
  * newer version turns up. A manual check (update:check) skips the backoff.
  */
 async function refreshUpdate({ manual = false } = {}) {
-  if (!app.isPackaged || refreshing || update.status === 'installing') return update;
+  if (!app.isPackaged || refreshing || update.status === 'installing' || handedOver) return update;
   if (!manual && Date.now() < retryDownloadAt) return update;
   refreshing = true;
   if (!prepared) {
@@ -94,7 +95,15 @@ function pruneLeftovers() {
 }
 
 async function installUpdate() {
-  if (!app.isPackaged || update.status !== 'ready' || !prepared) return update;
+  if (!app.isPackaged || update.status !== 'ready') return update;
+  // The install was handed over already and the quit was stayed (unsynced edits): quit again.
+  if (handedOver) {
+    update = { status: 'installing', version: handedOver.version };
+    push();
+    app.quit();
+    return update;
+  }
+  if (!prepared) return update;
   const { candidate, download } = prepared;
   update = { status: 'installing', version: candidate.version };
   push();
@@ -103,6 +112,7 @@ async function installUpdate() {
     // macOS has unpacked the bundle next to the app; the Windows installer still reads its exe.
     if (isMac) await fs.promises.rm(download.directory, { recursive: true, force: true }).catch(() => {});
     prepared = null;
+    handedOver = candidate;
     app.quit();
   } catch (error) {
     await dropPrepared();
@@ -308,9 +318,14 @@ function createWindow() {
   });
   guard(win.webContents);
   // The page refuses to unload while edits are unsynced (its beforeunload): ask, as a browser would.
-  win.webContents.on('will-prevent-unload', (event) =>
-    onWillPreventUnload(event, { win, locale: app.getLocale(), showMessageBoxSync: (w, o) => dialog.showMessageBoxSync(w, o) }),
-  );
+  win.webContents.on('will-prevent-unload', (event) => {
+    const choice = onWillPreventUnload(event, { win, locale: app.getLocale(), showMessageBoxSync: (w, o) => dialog.showMessageBoxSync(w, o) });
+    // Stayed during "Restart to update": the quit is cancelled, the bar offers the restart again (N5).
+    if (choice === 'stay' && update.status === 'installing') {
+      update = updateAfterStay(update, handedOver?.notes);
+      push();
+    }
+  });
   // A reload or a navigation starts a new page: give it the current update state.
   win.webContents.on('dom-ready', push);
   // Offline at launch: try again every 10 s until the site answers.

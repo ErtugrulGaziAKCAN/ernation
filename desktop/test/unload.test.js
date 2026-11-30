@@ -39,3 +39,22 @@ test('main.js asks on will-prevent-unload for the app window', () => {
   assert.match(src, /webContents\.on\('will-prevent-unload'/);
   assert.match(src, /onWillPreventUnload\(/);
 });
+
+test('N5: Stay during an update restart puts the bar back to "ready to restart"; other states are left alone', () => {
+  const { updateAfterStay } = require('../src/unload');
+  assert.deepEqual(updateAfterStay({ status: 'installing', version: '1.2.0' }, 'Notlar'), { status: 'ready', version: '1.2.0', notes: 'Notlar' });
+  const ready = { status: 'ready', version: '1.2.0' };
+  assert.equal(updateAfterStay(ready, undefined), ready);
+  const idle = { status: 'idle' };
+  assert.equal(updateAfterStay(idle, undefined), idle);
+  // The handler says which button was chosen.
+  assert.equal(onWillPreventUnload({ preventDefault() {} }, { win: {}, locale: 'en', showMessageBoxSync: () => 0 }), 'stay');
+  assert.equal(onWillPreventUnload({ preventDefault() {} }, { win: {}, locale: 'en', showMessageBoxSync: () => 1 }), 'leave');
+});
+
+test('N5: main.js resets the bar when the restart was stayed, and a second "Restart" quits again for the install already handed over', () => {
+  const src = require('node:fs').readFileSync(require.resolve('../src/main.js'), 'utf8');
+  assert.match(src, /=== 'stay' && update\.status === 'installing'/);
+  assert.match(src, /updateAfterStay\(update/);
+  assert.match(src, /if \(handedOver\) \{[\s\S]{0,200}?app\.quit\(\);\s*return update;/);
+});
