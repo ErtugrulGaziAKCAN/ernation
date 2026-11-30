@@ -17,6 +17,14 @@ import { roomTiming, type RoomTiming } from './timing';
 
 /** DO SQLite keeps a value up to 2 MB; the Yjs state is stored in 1 MiB chunks. */
 const CHUNK = 1_048_576;
+/**
+ * The most a room's document may hold in memory (its encoded Yjs state): an update from a writer
+ * that would push it past this is refused, and that connection becomes read-only with the "too
+ * large" state (F6). A DO has 128 MB of memory; far below it, the state still loads on a wake and
+ * a version restore can bring the page back.
+ */
+export const ROOM_MAX_DOC_BYTES = 8 * 1024 * 1024;
+
 /** Transaction origin of the D1 seed: not an edit (nothing to copy back, no snapshot). */
 const SEED = 'seed';
 /** Transaction origin of loading the stored state on a wake. */
@@ -206,6 +214,11 @@ export class PageRoom extends YServer {
   recheckMs: number = this.timing.recheckMs;
   /** The user whose socket message is being applied (set around `handleMessage`). */
   editor: string | null = null;
+  /** The in-memory cap of the document (tests set a small one). */
+  maxDocBytes: number = ROOM_MAX_DOC_BYTES;
+  /** The encoded state's size when last measured (a save, a load), and the bytes of updates applied since: an upper bound of its size now. */
+  private docBytes = 0;
+  private grownBytes = 0;
 
   /** The in-memory document changed since the last save to DO storage. */
   private localDirty = false;
@@ -257,6 +270,8 @@ export class PageRoom extends YServer {
         at += c.data.byteLength;
       }
       Y.applyUpdate(this.document, state, LOAD);
+      this.docBytes = state.byteLength;
+      this.grownBytes = 0;
       return;
     }
     await this.seed();
@@ -302,6 +317,7 @@ export class PageRoom extends YServer {
     // access check is stale are held back before an update or a presence change goes out.
     this.document.awareness.on('update', () => this.holdStale());
     this.document.on('update', (update: Uint8Array, origin: unknown) => {
+      this.grownBytes += update.byteLength;
       if (origin === SEED || origin === LOAD) return;
       this.updates++;
       this.holdStale();
@@ -326,7 +342,32 @@ export class PageRoom extends YServer {
    * takes no edits from anyone.
    */
   isReadOnly(connection: Connection): boolean {
-    return (connection.state as { write?: unknown } | null)?.write !== true || this.clock.seedRejected;
+    const state = connection.state as { write?: unknown; full?: unknown } | null;
+    return state?.write !== true || state.full === true || this.clock.seedRejected;
+  }
+
+  /**
+   * Whether applying `bytes` more would push the document past `maxDocBytes`. The running upper
+   * bound decides cheaply; only near the cap is the state encoded to measure it exactly.
+   */
+  private wouldOverflow(bytes: number): boolean {
+    if (this.docBytes + this.grownBytes + bytes <= this.maxDocBytes) return false;
+    this.docBytes = Y.encodeStateAsUpdate(this.document).byteLength;
+    this.grownBytes = 0;
+    return this.docBytes + bytes > this.maxDocBytes;
+  }
+
+  /**
+   * A writer's update would push the document over the in-memory cap: it is not applied, and the
+   * connection becomes read-only for the rest of its life (an update dropped alone would leave a
+   * gap in its Yjs clock, and the room would keep its later updates pending in memory). The client
+   * is told `too_large` and `readonly`; a version restore brings such a page back.
+   */
+  private refuseFull(connection: Connection): void {
+    connection.setState((prev: unknown) => ({ ...(prev as object), full: true }));
+    this.warnOnce('ROOM_DOC_CAP', String(this.docBytes));
+    this.sendCustomMessage(connection, JSON.stringify({ type: 'too_large' }));
+    this.sendCustomMessage(connection, JSON.stringify({ type: 'readonly' }));
   }
 
   /** Document updates applied so far (edits, server writes, undos; not the seed or a load): tells a server write whether anyone wrote after it. */
@@ -487,7 +528,8 @@ export class PageRoom extends YServer {
         sendQuietly(c, awarenessMessage(awarenessProtocol.encodeAwarenessUpdate(this.document.awareness, [...states.keys()])));
       }
       // What the client was told (a frozen room told a writer `readonly`) against what holds now.
-      const frozen = this.clock.seedRejected;
+      // A connection refused at the in-memory cap stays read-only (told so already).
+      const frozen = this.clock.seedRejected || (c.state as { full?: unknown } | null)?.full === true;
       const told = identity.write && !frozen && !missedThaw;
       const writes = write && !frozen;
       if (writes === told) return;
@@ -546,8 +588,15 @@ export class PageRoom extends YServer {
       const bytes = message instanceof ArrayBuffer ? new Uint8Array(message) : new Uint8Array(message.buffer, message.byteOffset, message.byteLength);
       try {
         const d = decoding.createDecoder(bytes);
-        if (decoding.readVarUint(d) === MESSAGE_AWARENESS) {
+        const kind = decoding.readVarUint(d);
+        if (kind === MESSAGE_AWARENESS) {
           this.handleAwareness(connection, decoding.readVarUint8Array(d));
+          return;
+        }
+        // Content from a writer (sync step 2 or an update): within the in-memory cap only.
+        if (kind === MESSAGE_SYNC && decoding.readVarUint(d) !== syncProtocol.messageYjsSyncStep1 && !this.isReadOnly(connection)
+          && this.wouldOverflow(bytes.byteLength)) {
+          this.refuseFull(connection);
           return;
         }
       } catch (e) {
@@ -572,6 +621,8 @@ export class PageRoom extends YServer {
 
   private saveLocal(): void {
     const state = Y.encodeStateAsUpdate(this.document);
+    this.docBytes = state.byteLength;
+    this.grownBytes = 0;
     const n = Math.max(1, Math.ceil(state.byteLength / CHUNK));
     const sql = this.ctx.storage.sql;
     this.ctx.storage.transactionSync(() => {

@@ -480,3 +480,38 @@ describe('saving when people leave', () => {
     b.close();
   });
 });
+
+describe('the in-memory cap (F6)', () => {
+  it('an update that would push the document over the cap is refused: the writer is told too_large and readonly, the room keeps its state', async () => {
+    const page = await pageFor([[ali, 'edit'], [bea, 'edit']]);
+    const a = await open(page, ali);
+    // The production cap is 8 MB (ROOM_MAX_DOC_BYTES); a small one keeps the test light.
+    await runInDurableObject(stubOf(page), (inst: PageRoom) => {
+      inst.maxDocBytes = 40_000;
+    });
+    type(a, 'Küçük satır');
+    await until(async () => (await roomText(page)).includes('Küçük satır'), 3000, 'the small edit');
+    type(a, 'Büyük ' + 'x'.repeat(60_000));
+    await until(() => a.custom.some((m) => m.type === 'too_large') && a.custom.some((m) => m.type === 'readonly'), 3000, 'the refusal');
+    await a.roundTrip();
+    expect(await roomText(page)).not.toContain('Büyük');
+    // That connection writes nothing more (no gap in its Yjs clock is left pending in the room).
+    type(a, 'Sonraki');
+    await a.roundTrip();
+    expect(await roomText(page)).not.toContain('Sonraki');
+    const pending = await runInDurableObject(stubOf(page), (inst: PageRoom) => inst.document.store.pendingStructs);
+    expect(pending).toBeNull();
+    // Someone else still writes what fits.
+    const b = await open(page, bea);
+    expect(b.custom.map((m) => m.type)).not.toContain('readonly');
+    type(b, 'Başkası');
+    await until(async () => (await roomText(page)).includes('Başkası'), 3000, "the other writer's edit");
+    a.close();
+    b.close();
+  });
+
+  it('the production cap is 8 MB', async () => {
+    const { ROOM_MAX_DOC_BYTES } = await import('../src/rooms/page-room');
+    expect(ROOM_MAX_DOC_BYTES).toBe(8 * 1024 * 1024);
+  });
+});
