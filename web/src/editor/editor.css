@@ -686,6 +686,19 @@
   display: block;
 }
 
+/* Text for screen readers only (the code block's "Kopyalandı"). */
+.ern-editor .ern-sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  margin: -1px;
+  padding: 0;
+  overflow: hidden;
+  clip: rect(0 0 0 0);
+  white-space: nowrap;
+  border: 0;
+}
+
 /* The language picker (a portal on <body>). */
 .ern-code-lang-menu {
   position: fixed;

@@ -1,12 +1,17 @@
-import { useEffect, useRef, useState, type KeyboardEvent } from 'react';
+import { useEditorState } from '@blocknote/react';
+import { useEffect, useRef, useState, type KeyboardEvent, type MouseEvent } from 'react';
+import { keepPressFromEditor } from './page-ref';
 import { useT } from '../../i18n';
 import { Popover } from '../../ui/Popover';
 
 // The source editor of a block drawn from its source (equation, inline equation, mermaid): a
 // text field under the preview. ⌘/Ctrl+Enter, Escape, "Tamam" or a press outside close it;
-// the error of the current source shows under the field. Each change reaches the room at once
-// (`onChange`), unless `commitOnClose` keeps it until the popup closes (an inline equation is
-// replaced as a whole node on every change).
+// the error of the current source shows under the field. `onChange` sees every change (the
+// preview follows it); the caller decides when it reaches the room.
+//
+// The preview opens it with a click, or from the keyboard: it is a button in the tab order
+// (Enter or Space), and Enter on the block or inline equation selected in the text opens it
+// too (source-keys.ts sends OPEN_SOURCE to the preview). Read-only, it is no button.
 
 export function SourcePopup(props: {
   anchor: HTMLElement;
@@ -15,9 +20,9 @@ export function SourcePopup(props: {
   placeholder: string;
   error: string | null;
   mono?: boolean;
+  /** Every change, for the preview (the caller decides whether it reaches the room now). */
   onChange: (value: string) => void;
   onClose: (value: string) => void;
-  commitOnClose?: boolean;
 }) {
   const m = useT();
   const [value, setValue] = useState(props.value);
@@ -50,7 +55,7 @@ export function SourcePopup(props: {
         rows={Math.min(10, Math.max(2, value.split('\n').length))}
         onChange={(e) => {
           setValue(e.target.value);
-          if (!props.commitOnClose) props.onChange(e.target.value);
+          props.onChange(e.target.value);
         }}
         onKeyDown={onKeyDown}
       />
@@ -68,4 +73,57 @@ export function SourcePopup(props: {
       </div>
     </Popover>
   );
+}
+
+/** The event source-keys.ts sends to a preview to open its source popup. */
+export const OPEN_SOURCE = 'ern-open-source';
+
+type EditorLike = { isEditable: boolean };
+
+/**
+ * A preview that opens its source popup: the props for its element (button semantics, named
+ * with its source, only while the page can be edited) and the popup's open state.
+ */
+export function useSourcePreview(editor: EditorLike, label: string, source: string) {
+  const editable = useEditorState({ editor: editor as never, selector: ({ editor: e }) => !!(e as EditorLike | null)?.isEditable });
+  const ref = useRef<HTMLElement | null>(null);
+  const [open, setOpen] = useState(false);
+  const openNow = () => {
+    if (editor.isEditable) setOpen(true);
+  };
+  const latest = useRef(openNow);
+  latest.current = openNow;
+  useEffect(() => {
+    const el = ref.current;
+    if (!el) return;
+    const onOpen = () => latest.current();
+    el.addEventListener(OPEN_SOURCE, onOpen);
+    return () => el.removeEventListener(OPEN_SOURCE, onOpen);
+  }, []);
+  const props = {
+    ref: (el: HTMLElement | null) => {
+      ref.current = el;
+    },
+    'data-source-preview': '',
+    ...(editable
+      ? {
+          role: 'button',
+          tabIndex: 0,
+          'aria-label': source ? `${label}: ${source}` : label,
+          onMouseDownCapture: (e: MouseEvent) => keepPressFromEditor(e),
+          onClick: (e: MouseEvent) => {
+            e.preventDefault();
+            openNow();
+          },
+          // Before ProseMirror's own key handling (capture on the app root): Enter or Space opens.
+          onKeyDownCapture: (e: KeyboardEvent) => {
+            if (e.target !== ref.current || (e.key !== 'Enter' && e.key !== ' ')) return;
+            e.preventDefault();
+            e.stopPropagation();
+            openNow();
+          },
+        }
+      : {}),
+  };
+  return { anchor: ref, open, close: () => setOpen(false), props };
 }

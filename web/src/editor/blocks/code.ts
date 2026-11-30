@@ -159,7 +159,10 @@ export function createCodeBlock() {
         wrapButton.type = 'button';
         const copyButton = el('button', 'ern-code-tool ern-code-copy', m.copy);
         copyButton.type = 'button';
-        bar.append(langButton, spacer, wrapButton, copyButton);
+        // "Kopyalandı" is also said to screen readers (the button's own text change is not announced).
+        const live = el('span', 'ern-sr-only');
+        live.setAttribute('aria-live', 'polite');
+        bar.append(langButton, spacer, wrapButton, copyButton, live);
 
         const pre = el('pre', '');
         const code = el('code', '');
@@ -193,8 +196,11 @@ export function createCodeBlock() {
         };
         draw();
 
+        // The block's id when the button is used, read from the document's element around us
+        // (the id the block was drawn with is only the fallback).
+        const currentId = () => wrapped.dom.closest('[data-node-type="blockContainer"]')?.getAttribute('data-id') ?? id;
         const set = (update: Partial<CodeProps>) => {
-          if (editor.isEditable) editor.updateBlock(id, { props: update });
+          if (editor.isEditable) editor.updateBlock(currentId(), { props: update });
         };
 
         langButton.addEventListener('click', () => {
@@ -213,8 +219,12 @@ export function createCodeBlock() {
           void navigator.clipboard?.writeText(text).then(
             () => {
               copyButton.textContent = m.copied;
+              live.textContent = m.copied;
               clearTimeout(copiedTimer);
-              copiedTimer = setTimeout(() => (copyButton.textContent = m.copy), COPIED_MS);
+              copiedTimer = setTimeout(() => {
+                copyButton.textContent = m.copy;
+                live.textContent = '';
+              }, COPIED_MS);
             },
             () => undefined,
           );

@@ -2,7 +2,7 @@
 // The DOM-free logic of the editor's blocks (web/src/editor/blocks/logic.ts).
 import { describe, expect, it } from 'vitest';
 import { ALL_BLOCKS } from '../../shared/test/fixtures/all-blocks';
-import { fitToPage, isNewTabClick, knownLanguage, listMarker, pageRef, searchLanguages, tocEntries, toAlpha, toRoman } from '../src/editor/blocks/logic';
+import { isNewTabClick, knownLanguage, listMarker, pageRef, searchLanguages, tocEntries, toAlpha, toRoman } from '../src/editor/blocks/logic';
 
 describe('numbered list markers', () => {
   it('follow the nesting depth: decimal, then lower-alpha, then lower-roman, repeating', () => {
@@ -76,12 +76,5 @@ describe('page references', () => {
     expect(isNewTabClick({ metaKey: false, ctrlKey: true, button: 0 })).toBe(true);
     expect(isNewTabClick({ metaKey: false, ctrlKey: false, button: 1 })).toBe(true);
     expect(isNewTabClick({ metaKey: false, ctrlKey: false, button: 0 })).toBe(false);
-  });
-});
-
-describe('simple tables', () => {
-  it('fit to page width sets every column width to automatic and keeps the rest', () => {
-    const content = { type: 'tableContent', columnWidths: [120, null, 80], headerRows: 1, rows: [] };
-    expect(fitToPage(content)).toEqual({ type: 'tableContent', columnWidths: [null, null, null], headerRows: 1, rows: [] });
   });
 });

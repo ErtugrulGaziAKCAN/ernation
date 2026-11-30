@@ -1,14 +1,14 @@
 import { createReactBlockSpec, createReactInlineContentSpec } from '@blocknote/react';
 import katex from 'katex';
-import { useMemo, useRef, useState } from 'react';
+import { useMemo, useState } from 'react';
 import { useT } from '../../i18n';
-import { keepPressFromEditor } from './page-ref';
-import { SourcePopup } from './source-popup';
+import { SourcePopup, useSourcePreview } from './source-popup';
 
 // Equations (parity 2.6 "Blok denklemi", 2.7 "Satır içi denklem"): LaTeX drawn by KaTeX — a
 // block in display mode and an inline equation in the text. The source is the `latex` prop
-// (shared/src/blocks BLOCK_SPECS / INLINE_SPECS keep it there, not as editable content), so a
-// click on the preview opens its source in a popup (SourcePopup); ⌘/Ctrl+Enter closes it. A
+// (shared/src/blocks BLOCK_SPECS / INLINE_SPECS keep it there, not as editable content), so the
+// preview (a click, Enter or Space; Enter on the selected equation) opens its source in a popup
+// (SourcePopup); ⌘/Ctrl+Enter closes it. A
 // source KaTeX cannot read shows "Geçersiz denklem" and the source itself, which is kept.
 
 type Rendered = { html: string; error: null } | { html: null; error: string };
@@ -25,15 +25,15 @@ export function renderLatex(latex: string, displayMode: boolean): Rendered {
   }
 }
 
-function Equation({ latex, editable, onChange, inline }: { latex: string; editable: () => boolean; onChange: (v: string, final: boolean) => void; inline: boolean }) {
+function Equation(props: { latex: string; editor: { isEditable: boolean }; inline: boolean; onChange: (v: string) => void }) {
+  const { latex, editor, inline } = props;
   const m = useT();
-  const ref = useRef<HTMLElement>(null);
-  const [open, setOpen] = useState(false);
   const [draft, setDraft] = useState<string | null>(null);
   const source = draft ?? latex;
+  const preview = useSourcePreview(editor, m.editor.equationEdit, source);
   const out = useMemo(() => (source.trim() ? renderLatex(source, !inline) : null), [source, inline]);
   const Tag = inline ? 'span' : 'div';
-  const preview =
+  const shown =
     out === null ? (
       <span className="ern-equation-empty">{inline ? m.editor.equationEmptyInline : m.editor.equationEmpty}</span>
     ) : out.error !== null ? (
@@ -48,38 +48,30 @@ function Equation({ latex, editable, onChange, inline }: { latex: string; editab
     );
   return (
     <Tag
-      ref={ref as never}
+      {...preview.props}
       className={inline ? 'ern-inline-equation' : 'ern-equation'}
       contentEditable={false}
       data-testid={inline ? 'inline-equation' : 'equation'}
-      data-open={open || undefined}
-      role="button"
-      tabIndex={-1}
-      aria-label={m.editor.equationEdit}
-      onMouseDownCapture={(e) => editable() && keepPressFromEditor(e)}
-      onClick={(e) => {
-        if (!editable()) return;
-        e.preventDefault();
-        setOpen(true);
-      }}
+      data-open={preview.open || undefined}
     >
-      {preview}
-      {open && ref.current && (
+      {shown}
+      {preview.open && preview.anchor.current && (
         <SourcePopup
-          anchor={ref.current}
+          anchor={preview.anchor.current}
           value={latex}
           label={m.editor.equationSource}
           placeholder={m.editor.equationPlaceholder}
           error={out && out.error !== null ? m.editor.equationInvalid : null}
-          commitOnClose={inline}
           onChange={(v) => {
+            // The preview follows every change; a block equation also stores it at once, an
+            // inline one (replaced as a whole node on each update) when the popup closes.
             setDraft(v);
-            onChange(v, false);
+            if (!inline) props.onChange(v);
           }}
           onClose={(v) => {
-            setOpen(false);
+            preview.close();
             setDraft(null);
-            if (inline ? v !== latex : true) onChange(v, true);
+            if (v !== latex) props.onChange(v);
           }}
         />
       )}
@@ -94,7 +86,7 @@ export const equation = createReactBlockSpec(
       <Equation
         latex={block.props.latex}
         inline={false}
-        editable={() => editor.isEditable}
+        editor={editor}
         onChange={(latex) => {
           if (editor.isEditable && editor.getBlock(block.id)?.props.latex !== latex) editor.updateBlock(block.id, { props: { latex } });
         }}
@@ -110,9 +102,9 @@ export const inlineEquation = createReactInlineContentSpec(
       <Equation
         latex={inlineContent.props.latex}
         inline
-        editable={() => editor.isEditable}
-        onChange={(latex, final) => {
-          if (final && editor.isEditable) updateInlineContent({ type: 'inlineEquation', props: { latex } });
+        editor={editor}
+        onChange={(latex) => {
+          if (editor.isEditable) updateInlineContent({ type: 'inlineEquation', props: { latex } });
         }}
       />
     ),

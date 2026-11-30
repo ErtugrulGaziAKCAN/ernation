@@ -2,13 +2,15 @@ import { createReactBlockSpec } from '@blocknote/react';
 import { useEffect, useRef, useState } from 'react';
 import { useT } from '../../i18n';
 import { useResolvedTheme } from '../../theme';
-import { keepPressFromEditor } from './page-ref';
-import { SourcePopup } from './source-popup';
+import { SourcePopup, useSourcePreview } from './source-popup';
 
 // Mermaid diagrams (parity 2.6): the `source` prop drawn as a diagram. Mermaid is large, so it
 // loads in its own chunk the first time a diagram is drawn. Mermaid runs with securityLevel
 // "strict" (no HTML labels, no click handlers; its output goes through DOMPurify). A source
-// it cannot parse shows "Diyagram çizilemedi" with the source. A click opens the source popup.
+// it cannot parse shows "Diyagram çizilemedi" with the source. The preview opens the source
+// popup like an equation's (click, Enter or Space, Enter on the selected block). After the
+// first drawing, a new source (typed here or arriving from someone else) is drawn 250 ms after
+// the last change, and a drawing a newer source replaced while it waited is skipped.
 
 type MermaidApi = typeof import('mermaid').default;
 let loading: Promise<MermaidApi> | null = null;
@@ -17,10 +19,17 @@ const loadMermaid = () => (loading ??= import('mermaid').then((mod) => mod.defau
 let seq = 0;
 let queue: Promise<unknown> = Promise.resolve();
 
-/** Draws one diagram (one at a time: mermaid keeps global state while it renders). */
-export function drawMermaid(source: string, theme: 'light' | 'dark'): Promise<{ svg: string } | { error: string }> {
-  const run = async () => {
+export type MermaidResult = { svg: string } | { error: string } | { skipped: true };
+
+/**
+ * Draws one diagram (one at a time: mermaid keeps global state while it renders). A request
+ * whose `isCurrent` says a newer source replaced it while it waited is skipped.
+ */
+export function drawMermaid(source: string, theme: 'light' | 'dark', isCurrent: () => boolean = () => true): Promise<MermaidResult> {
+  const run = async (): Promise<MermaidResult> => {
+    if (!isCurrent()) return { skipped: true };
     const mermaid = await loadMermaid();
+    if (!isCurrent()) return { skipped: true };
     mermaid.initialize({ startOnLoad: false, securityLevel: 'strict', theme: theme === 'dark' ? 'dark' : 'neutral', fontFamily: 'inherit' });
     try {
       await mermaid.parse(source);
@@ -35,42 +44,46 @@ export function drawMermaid(source: string, theme: 'light' | 'dark'): Promise<{ 
   return next;
 }
 
-function Mermaid({ source, editable, onChange }: { source: string; editable: () => boolean; onChange: (v: string) => void }) {
+/** Changes after the first drawing (typing here, or someone else's edits) wait this long. */
+const REDRAW_MS = 250;
+
+function Mermaid(props: { source: string; editor: { isEditable: boolean }; onChange: (v: string) => void }) {
+  const { source, editor } = props;
   const m = useT();
   const theme = useResolvedTheme();
-  const ref = useRef<HTMLDivElement>(null);
-  const [open, setOpen] = useState(false);
   const [draft, setDraft] = useState<string | null>(null);
   const shown = draft ?? source;
+  const preview = useSourcePreview(editor, m.editor.mermaidEdit, '');
   const [out, setOut] = useState<{ for: string; svg?: string; error?: string } | null>(null);
+  const request = useRef(0);
+  const drawnOnce = useRef(false);
   useEffect(() => {
-    if (!shown.trim()) return setOut(null);
-    let live = true;
-    const t = setTimeout(() => {
-      void drawMermaid(shown, theme).then((r) => live && setOut({ for: shown, ...r }));
-    }, draft === null ? 0 : 250);
-    return () => {
-      live = false;
-      clearTimeout(t);
-    };
-  }, [shown, theme, draft]);
+    const id = ++request.current;
+    if (!shown.trim()) {
+      setOut(null);
+      return;
+    }
+    const t = setTimeout(
+      () => {
+        void drawMermaid(shown, theme, () => request.current === id).then((r) => {
+          if (request.current !== id || 'skipped' in r) return;
+          drawnOnce.current = true;
+          setOut({ for: shown, ...r });
+        });
+      },
+      drawnOnce.current ? REDRAW_MS : 0,
+    );
+    return () => clearTimeout(t);
+  }, [shown, theme]);
   const failed = out?.error !== undefined && out.for === shown;
   return (
     <div
-      ref={ref}
+      {...preview.props}
       className="ern-mermaid"
       contentEditable={false}
       data-testid="mermaid"
+      data-open={preview.open || undefined}
       data-state={!shown.trim() ? 'empty' : failed ? 'error' : out?.svg ? 'drawn' : 'loading'}
-      role="button"
-      tabIndex={-1}
-      aria-label={m.editor.mermaidEdit}
-      onMouseDownCapture={(e) => editable() && keepPressFromEditor(e)}
-      onClick={(e) => {
-        if (!editable()) return;
-        e.preventDefault();
-        setOpen(true);
-      }}
     >
       {!shown.trim() ? (
         <span className="ern-equation-empty">{m.editor.mermaidEmpty}</span>
@@ -84,21 +97,21 @@ function Mermaid({ source, editable, onChange }: { source: string; editable: () 
       ) : (
         <pre className="ern-mermaid-source ern-mermaid-pending">{shown}</pre>
       )}
-      {open && ref.current && (
+      {preview.open && preview.anchor.current && (
         <SourcePopup
-          anchor={ref.current}
+          anchor={preview.anchor.current}
           value={source}
           label={m.editor.mermaidSource}
           placeholder={m.editor.mermaidPlaceholder}
           error={failed ? m.editor.mermaidInvalid : null}
           onChange={(v) => {
             setDraft(v);
-            onChange(v);
+            props.onChange(v);
           }}
           onClose={(v) => {
-            setOpen(false);
+            preview.close();
             setDraft(null);
-            onChange(v);
+            props.onChange(v);
           }}
         />
       )}
@@ -112,7 +125,7 @@ export const mermaid = createReactBlockSpec(
     render: ({ block, editor }) => (
       <Mermaid
         source={block.props.source}
-        editable={() => editor.isEditable}
+        editor={editor}
         onChange={(source) => {
           if (editor.isEditable && editor.getBlock(block.id)?.props.source !== source) editor.updateBlock(block.id, { props: { source } });
         }}

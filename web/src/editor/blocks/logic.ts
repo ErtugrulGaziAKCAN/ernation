@@ -3,8 +3,7 @@ import { normalizeForSearch } from '@ernation/shared';
 
 // The DOM-free parts of the editor's blocks, unit tested in web/test/editor-blocks.test.ts:
 // numbered-list markers by depth, the table of contents of a document, the code block's
-// language search, how a page reference (page link, subpage, page mention) is drawn and a
-// table fitted to the page.
+// language search and how a page reference (page link, subpage, page mention) is drawn.
 
 /** 1 → a, 26 → z, 27 → aa (lower-alpha, as CSS counts). */
 export function toAlpha(n: number): string {
@@ -115,11 +114,6 @@ export function pageRef(pages: ReadonlyMap<string, PageRefPage> | null, pageId: 
 }
 
 export type TableWidths = { columnWidths: (number | null | undefined)[] };
-
-/** A table's content with every column width back to automatic ("Sayfaya sığdır"): the table spans the page. */
-export function fitToPage<T extends TableWidths>(content: T): T {
-  return { ...content, columnWidths: content.columnWidths.map(() => null) };
-}
 
 /** A click that opens a page in a new tab: ⌘/Ctrl-click or the middle button. */
 export const isNewTabClick = (e: { metaKey: boolean; ctrlKey: boolean; button: number }) => e.metaKey || e.ctrlKey || e.button === 1;

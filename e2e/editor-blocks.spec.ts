@@ -322,3 +322,32 @@ test('an invalid equation shows the error text and keeps its source', async () =
     .poll(async () => ((await blocksOf(id))[1]!.content as { type: string; props?: { latex: string } }[]).find((c) => c.type === 'inlineEquation')?.props)
     .toEqual({ latex: 'x^3' });
 });
+
+test('an equation is edited with the keyboard alone', async () => {
+  const id = await newPage('Klavye denklemi');
+  await write(id, ['Önce gelen satır', '$$', 'a+b', '$$', 'Sonra gelen satır'].join('\n'));
+  await open(owner, id);
+  // The caret in the line above (by the pointer, as any caret placement), then keys only.
+  await block(owner, 'paragraph').filter({ hasText: 'Önce gelen satır' }).locator('.bn-inline-content').click();
+  await owner.keyboard.press('End');
+  await owner.keyboard.press('ArrowDown');
+  await owner.keyboard.press('Enter');
+  const source = owner.getByRole('textbox', { name: 'LaTeX kaynağı' });
+  await expect(source).toBeFocused();
+  await expect(source).toHaveValue('a+b');
+  await owner.keyboard.press('ControlOrMeta+a');
+  await owner.keyboard.type('x^2+y^2');
+  await owner.keyboard.press('ControlOrMeta+Enter');
+  await expect(source).toBeHidden();
+  await expect.poll(async () => (await blocksOf(id))[1]!.props).toEqual({ latex: 'x^2+y^2' });
+  // Nothing else changed: Enter opened the source, it did not add a line.
+  expect((await blocksOf(id)).map((b) => b.type)).toEqual(['paragraph', 'equation', 'paragraph']);
+  // The preview is a named button in the tab order, opened with Enter as well.
+  const preview = bodyOf(owner).getByRole('button', { name: /^Denklemi düzenle: x\^2\+y\^2$/ });
+  await preview.focus();
+  await owner.keyboard.press('Enter');
+  await expect(source).toBeFocused();
+  await owner.keyboard.press('Escape');
+  await expect(source).toBeHidden();
+});
+
