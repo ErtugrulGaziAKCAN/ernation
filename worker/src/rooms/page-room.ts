@@ -1,5 +1,5 @@
-import { readBlocks, writeBlocks, MAX_CONTENT_JSON_BYTES, type Block } from '@ernation/shared';
-import { getServerByName, type Connection, type WSMessage } from 'partyserver';
+import { parseBlocks, readBlocks, writeBlocks, MAX_CONTENT_JSON_BYTES } from '@ernation/shared';
+import { getServerByName, type Connection, type ConnectionContext, type WSMessage } from 'partyserver';
 import { YServer } from 'y-partyserver';
 import * as Y from 'yjs';
 import type { Env } from '../env';
@@ -14,7 +14,13 @@ const SEED = 'seed';
 /** Transaction origin of loading the stored state on a wake. */
 const LOAD = Symbol('load');
 
+/** Failed D1 batches in a row after which the copy (or the snapshot) is given up until the next edit. */
+const MAX_TRIES = 3;
+/** D1 refusing a value or row as too large: retrying cannot help. */
+const TOO_BIG = /TOOBIG|too big/i;
+
 type Due = { flushed: boolean; snapshot: boolean };
+const NOTHING: Due = { flushed: false, snapshot: false };
 
 /** The user id in a transaction origin (`{ uid }`, used by server-side writes from Task 4 on). */
 function originUid(origin: unknown): string | null {
@@ -91,17 +97,24 @@ export class PageRoom extends YServer {
    * paragraph, so clients never create competing first blocks). The seed is stored at once:
    * a later wake must load these Yjs items, not seed new ones that a connected client would
    * merge in a second time. A page that does not exist stores nothing.
+   *
+   * D1 content the room cannot read (not JSON, not blocks, a structure BlockNote cannot hold)
+   * is never overwritten: the room starts with one empty paragraph, read-only, in the
+   * "too large" state, and never copies to D1. That state is stored, so D1 is not read again.
    */
   private async seed(): Promise<void> {
     const row = await this.roomEnv.DB.prepare('SELECT content_json FROM pages WHERE id = ?')
       .bind(this.name).first<{ content_json: string | null }>();
     if (!row) return;
     try {
-      const blocks = row.content_json ? (JSON.parse(row.content_json) as Block[]) : [];
+      const blocks = row.content_json === null ? [] : parseBlocks(JSON.parse(row.content_json));
+      if (blocks === null) throw new TypeError('not blocks');
       writeBlocks(this.document, blocks, 'replace', SEED);
     } catch (e) {
-      console.error('ROOM_SEED_FAILED', this.name, errorKind(e));
-      throw e;
+      this.warnOnce('ROOM_SEED_REJECTED', errorKind(e));
+      writeBlocks(this.document, [], 'replace', SEED);
+      this.clock.seedRejected = true;
+      this.clock.oversize = true;
     }
     this.saveLocal();
   }
@@ -124,6 +137,22 @@ export class PageRoom extends YServer {
       }
       c.snapFirstAt ??= now;
     });
+  }
+
+  /** A room whose D1 content could not be read takes no edits (Task 3 adds the connection's own write right). */
+  isReadOnly(_connection: Connection): boolean {
+    return this.clock.seedRejected;
+  }
+
+  /** The page cannot be copied to D1 (too large, unreadable, refused): the editor shows its banner. */
+  get tooLarge(): boolean {
+    return this.clock.oversize;
+  }
+
+  /** The library's sync start, plus the "too large" state for a client joining late. */
+  onConnect(connection: Connection, ctx: ConnectionContext): void {
+    super.onConnect(connection, ctx);
+    if (this.clock.oversize) this.sendCustomMessage(connection, JSON.stringify({ type: 'too_large' }));
   }
 
   handleMessage(connection: Connection, message: WSMessage): void {
@@ -186,83 +215,107 @@ export class PageRoom extends YServer {
     }
   }
 
+  /** D1 failures are handled inside runDue (retry after `retryAt`, give up after 3); anything else is logged and rethrown, so the runtime's bounded alarm retry applies. */
   async onAlarm(): Promise<void> {
     if (this.purged) return;
     try {
-      if (this.localDirty) this.saveLocal();
       await this.runDue(Date.now());
     } catch (e) {
-      // D1 unavailable: the state is restored by runDue; try again in one flush interval.
       console.error('ROOM_ALARM_FAILED', this.name, errorKind(e));
-      await this.ctx.storage.setAlarm(Date.now() + this.timing.flushMs);
+      throw e;
     }
   }
 
   /**
    * Does what is due: the D1 copy (`force`: whenever the content changed) and the version
-   * snapshot, in one D1 batch. Public for tests and for the content writes of later tasks.
+   * snapshot (`snapshot`: now, when there are edits not in one), each in its own D1 batch, so a
+   * failed copy does not block versions. The room's Yjs state is saved to DO storage first:
+   * the room always holds at least what D1 has. A failed batch is retried one flush interval
+   * later; the third failure in a row (or D1 refusing the row as too big) gives it up until the
+   * next edit: the copy then sets the "too large" state. Public for tests and later tasks.
    */
-  runDue(now: number, opts: { force?: boolean } = {}): Promise<Due> {
-    const run = this.running.then(() => this.runDueNow(now, opts.force === true));
+  runDue(now: number, opts: { force?: boolean; snapshot?: boolean } = {}): Promise<Due> {
+    const run = this.running.then(() => this.runDueNow(now, opts));
     this.running = run.catch(() => {});
     return run;
   }
 
-  private async runDueNow(now: number, force: boolean): Promise<Due> {
-    if (this.purged) return { flushed: false, snapshot: false };
+  private async runDueNow(now: number, opts: { force?: boolean; snapshot?: boolean }): Promise<Due> {
+    if (this.purged) return NOTHING;
+    if (this.localDirty) this.saveLocal();
     const c = this.clock;
     const due = dueWork(c, now, this.timing);
-    const flush = c.d1Dirty && (force || due.flush);
-    if (!flush && !due.snapshot) {
+    const flush = c.d1Dirty && (opts.force === true || due.flush);
+    const snap = c.snapFirstAt !== null && (opts.snapshot === true || due.snapshot);
+    if (!flush && !snap) {
       await this.schedule();
-      return { flushed: false, snapshot: false };
+      return NOTHING;
     }
     const db = this.roomEnv.DB;
-    const statements: D1PreparedStatement[] = [];
-    // The edit state this run covers moves out of the clock before any await: edits that
-    // arrive meanwhile start the next interval and are not lost by the reset below.
-    const taken = { d1Dirty: c.d1Dirty, snapFirstAt: c.snapFirstAt, snapActors: c.snapActors, flushedAt: c.flushedAt };
-    let skipped = false;
+    let failed = false;
+    let flushed = false;
+    let tooLarge = false;
     if (flush) {
-      const copy = this.d1Copy(db);
-      if (copy === null) skipped = true;
-      else statements.push(...copy);
+      // The covered edits leave the clock before any await; edits arriving meanwhile mark it again.
+      const before = c.flushedAt;
       c.d1Dirty = false;
       c.flushedAt = now;
+      const copy = c.seedRejected ? null : this.d1Copy(db);
+      if (copy === null) tooLarge = true;
+      else {
+        try {
+          await db.batch(copy);
+          flushed = true;
+          c.copyFailures = 0;
+        } catch (e) {
+          if (TOO_BIG.test(e instanceof Error ? e.message : '') || ++c.copyFailures >= MAX_TRIES) {
+            c.copyFailures = 0;
+            tooLarge = true;
+            this.warnOnce('ROOM_COPY_FAILED', errorKind(e));
+          } else {
+            c.d1Dirty = true;
+            c.flushedAt = before;
+            failed = true;
+          }
+        }
+      }
+      if (flushed) c.oversize = false;
+      if (tooLarge) c.oversize = true;
     }
     let snapshot = false;
-    if (due.snapshot) {
+    if (snap) {
+      const first = c.snapFirstAt!;
       const actors = c.snapActors;
       c.snapFirstAt = null;
       c.snapActors = [];
       const gz = await gzip(Y.encodeStateAsUpdate(this.document));
-      if (gz.byteLength <= MAX_CONTENT_JSON_BYTES) {
-        // A page purged meanwhile gets no orphan history row.
-        statements.push(db.prepare(
-          `INSERT INTO history (id, page_id, at, actors, kind, restored_from, snapshot, bytes)
-           SELECT ?1, ?2, ?3, ?4, 'auto', NULL, ?5, ?6 WHERE EXISTS (SELECT 1 FROM pages WHERE id = ?2)`,
-        ).bind(crypto.randomUUID(), this.name, now, JSON.stringify(actors), gz, gz.byteLength));
-        snapshot = true;
-      } else this.warnOnce('ROOM_SNAPSHOT_TOO_LARGE');
-    }
-    try {
-      if (statements.length > 0) await db.batch(statements);
-    } catch (e) {
-      // Put the covered edits back so the next run retries them.
-      c.d1Dirty ||= taken.d1Dirty && flush;
-      if (flush) c.flushedAt = taken.flushedAt;
-      if (due.snapshot) {
-        c.snapFirstAt = Math.min(taken.snapFirstAt ?? now, c.snapFirstAt ?? now);
-        c.snapActors = [...new Set([...taken.snapActors, ...c.snapActors])];
+      if (gz.byteLength > MAX_CONTENT_JSON_BYTES) this.warnOnce('ROOM_SNAPSHOT_TOO_LARGE');
+      else {
+        try {
+          // A page purged meanwhile gets no orphan history row.
+          await db.batch([db.prepare(
+            `INSERT INTO history (id, page_id, at, actors, kind, restored_from, snapshot, bytes)
+             SELECT ?1, ?2, ?3, ?4, 'auto', NULL, ?5, ?6 WHERE EXISTS (SELECT 1 FROM pages WHERE id = ?2)`,
+          ).bind(crypto.randomUUID(), this.name, now, JSON.stringify(actors), gz, gz.byteLength)]);
+          snapshot = true;
+          c.snapFailures = 0;
+        } catch (e) {
+          if (++c.snapFailures >= MAX_TRIES) {
+            c.snapFailures = 0;
+            this.warnOnce('ROOM_SNAPSHOT_FAILED', errorKind(e));
+          } else {
+            c.snapFirstAt = Math.min(first, c.snapFirstAt ?? first);
+            c.snapActors = [...new Set([...actors, ...c.snapActors])];
+            failed = true;
+          }
+        }
       }
-      this.saveClock();
-      throw e;
     }
-    if (flush) c.oversize = skipped;
+    c.retryAt = failed ? now + this.timing.flushMs : null;
     this.saveClock();
     await this.schedule();
-    if (skipped) this.broadcastCustomMessage(JSON.stringify({ type: 'too_large' }));
-    return { flushed: flush && !skipped, snapshot };
+    if (tooLarge) this.broadcastCustomMessage(JSON.stringify({ type: 'too_large' }));
+    return { flushed, snapshot };
   }
 
   /**

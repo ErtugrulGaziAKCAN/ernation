@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { dueWork, nextAlarm, type RoomClock } from '../src/rooms/schedule';
+import { dueWork, newClock, nextAlarm, type RoomClock } from '../src/rooms/schedule';
 import { roomTiming, type RoomTiming } from '../src/rooms/timing';
 
 // The page room's D1 copy and version snapshots (spec §4, §9): a flush at most every
@@ -7,9 +7,7 @@ import { roomTiming, type RoomTiming } from '../src/rooms/timing';
 // 10 min after the first edit that is not in a snapshot yet.
 
 const T: RoomTiming = { flushMs: 30_000, snapshotIdleMs: 120_000, snapshotMaxMs: 600_000, recheckMs: 60_000 };
-const clock = (c: Partial<RoomClock> = {}): RoomClock => ({
-  lastEditAt: 0, lastEditBy: null, flushedAt: 0, d1Dirty: false, snapFirstAt: null, snapActors: [], oversize: false, ...c,
-});
+const clock = (c: Partial<RoomClock> = {}): RoomClock => ({ ...newClock(), ...c });
 const T0 = 1_800_000_000_000;
 
 describe('room schedule', () => {
@@ -42,6 +40,13 @@ describe('room schedule', () => {
   it('nothing pending gives no alarm', () => {
     expect(nextAlarm(clock({ lastEditAt: T0, flushedAt: T0 }), T0 + 1_000, T)).toBeNull();
     expect(dueWork(clock(), T0, T)).toEqual({ flush: false, snapshot: false });
+  });
+
+  it('after a failed D1 batch nothing is due before retryAt', () => {
+    const c = clock({ d1Dirty: true, lastEditAt: T0, snapFirstAt: T0, retryAt: T0 + 60_000 });
+    expect(dueWork(c, T0 + 59_999, T)).toEqual({ flush: false, snapshot: false });
+    expect(dueWork(c, T0 + 60_000, T).flush).toBe(true);
+    expect(nextAlarm(c, T0 + 1_000, T)).toBe(T0 + 60_000);
   });
 
   it('uses the production timing unless a var overrides it', () => {

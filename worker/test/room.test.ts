@@ -1,11 +1,13 @@
-import { env, evictDurableObject, runInDurableObject } from 'cloudflare:test';
+import { abortAllDurableObjects, env, evictDurableObject, runInDurableObject } from 'cloudflare:test';
 import {
   blocksToMarkdown, blocksToText, FRAGMENT, markdownToBlocks, normalizeForSearch, readBlocks, writeBlocks, type Block,
 } from '@ernation/shared';
 import { describe, expect, it, vi } from 'vitest';
 import * as Y from 'yjs';
 import type { Env } from '../src/env';
+import { flushStatements } from '../src/rooms/flush';
 import { room, type PageRoom } from '../src/rooms/page-room';
+import { newClock } from '../src/rooms/schedule';
 
 // PageRoom (spec §4, §9): the live Yjs document of one page in its Durable Object's SQLite,
 // copied to D1 at most every 30 s (content only: no changes row, no meta.seq) and saved as
@@ -333,5 +335,174 @@ describe('PageRoom', () => {
       await inst.onSave();
       expect(tables(state)).toEqual([]);
     });
+  });
+});
+
+/** Swaps the room's D1 binding for one whose batches fail with `message` while `failing` is true. */
+function failingDb(inst: PageRoom, message: string) {
+  const holder = inst as unknown as { env: Env };
+  const real = holder.env;
+  const state = { failing: true, calls: 0 };
+  const db = new Proxy(real.DB, {
+    get(target, key) {
+      if (key === 'batch') return async (s: D1PreparedStatement[]) => {
+        state.calls++;
+        if (state.failing) throw new Error(message);
+        return target.batch(s);
+      };
+      const v = Reflect.get(target, key);
+      return typeof v === 'function' ? v.bind(target) : v;
+    },
+  });
+  holder.env = { ...real, DB: db };
+  return { state, restore: () => (holder.env = real) };
+}
+
+describe('PageRoom review fixes', () => {
+  it('the D1 copy budgets the whole row: json, markdown, text and search body together', () => {
+    // Each column alone is under 1.8 MB; together they are over D1's per-row cap.
+    const para = (i: number) => canonical(markdownToBlocks(`p${i} ${'x'.repeat(4_000)}`, () => crypto.randomUUID()))[0]!;
+    const blocks = Array.from({ length: 150 }, (_, i) => para(i));
+    const json = JSON.stringify(blocks).length;
+    expect(json).toBeLessThan(1_800_000);
+    // markdown and text are about 4,000 characters a paragraph each; the search body is cut to 100,000.
+    expect(json + 2 * 150 * 4_000 + 100_000).toBeGreaterThan(1_800_000);
+    expect(flushStatements(env.DB, 'p', blocks, newClock())).toEqual([]);
+    expect(flushStatements(env.DB, 'p', blocks.slice(0, 40), newClock())).toHaveLength(1);
+  });
+
+  it('a failing D1 copy retries after the flush interval, gives up after 3 runs and clears the alarm; snapshots retry on their own', async () => {
+    const id = await newPage(md('Önce.'));
+    const stub = await room(e, id);
+    await runInDurableObject(stub, async (inst: PageRoom, state) => {
+      const broadcast = vi.spyOn(inst, 'broadcastCustomMessage');
+      const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+      clientEdit(inst, ALI, (d) => writeBlocks(d, md('Sonra.'), 'replace'));
+      const t = inst.clock.lastEditAt;
+      const f = failingDb(inst, 'D1_ERROR: Network connection lost.');
+      // 1st failure: still dirty, next try one flush interval later (the alarm says so too).
+      expect((await inst.runDue(t + 30_000)).flushed).toBe(false);
+      expect(inst.clock.d1Dirty).toBe(true);
+      expect(await state.storage.getAlarm()).toBe(t + 60_000);
+      expect(await inst.runDue(t + 40_000)).toEqual({ flushed: false, snapshot: false });
+      expect(f.state.calls).toBe(1);
+      // 2nd and 3rd: the copy is given up; the room shows the "too large" state.
+      await inst.runDue(t + 60_000);
+      expect(inst.clock.d1Dirty).toBe(true);
+      await inst.runDue(t + 90_000);
+      expect(inst.clock.d1Dirty).toBe(false);
+      expect(inst.clock.oversize).toBe(true);
+      expect(broadcast).toHaveBeenCalledWith(JSON.stringify({ type: 'too_large' }));
+      // The snapshot (due 2 min after the edit) is its own batch: it fails 3 times and is dropped.
+      expect(await state.storage.getAlarm()).toBe(t + 120_000);
+      expect((await inst.runDue(t + 120_000)).snapshot).toBe(false);
+      expect(inst.clock.snapFirstAt).not.toBeNull();
+      await inst.runDue(t + 150_000);
+      await inst.runDue(t + 180_000);
+      expect(inst.clock.snapFirstAt).toBeNull();
+      expect(await state.storage.getAlarm()).toBeNull();
+      expect(warn.mock.calls.filter((c) => c[0] === 'ROOM_COPY_FAILED')).toHaveLength(1);
+      expect(warn.mock.calls.filter((c) => c[0] === 'ROOM_SNAPSHOT_FAILED')).toHaveLength(1);
+      // D1 is back: the next edit copies, and the state clears.
+      f.restore();
+      clientEdit(inst, ALI, (d) => writeBlocks(d, md('Yine.'), 'replace'));
+      expect((await inst.runDue(t + 210_000)).flushed).toBe(true);
+      expect(inst.clock.oversize).toBe(false);
+      warn.mockRestore();
+    });
+    expect((await pageRow(id))!.content_text).toBe('Yine.');
+  });
+
+  it('a copy D1 refuses as too big is given up at once, without retries', async () => {
+    const id = await newPage(md('Önce.'));
+    const stub = await room(e, id);
+    await runInDurableObject(stub, async (inst: PageRoom) => {
+      vi.spyOn(console, 'warn').mockImplementation(() => {});
+      clientEdit(inst, ALI, (d) => writeBlocks(d, md('Sonra.'), 'replace'));
+      const f = failingDb(inst, 'D1_ERROR: string or blob too big: SQLITE_TOOBIG');
+      expect((await inst.runDue(inst.clock.lastEditAt + 30_000)).flushed).toBe(false);
+      expect(inst.clock.d1Dirty).toBe(false);
+      expect(inst.clock.oversize).toBe(true);
+      f.restore();
+      vi.restoreAllMocks();
+    });
+  });
+
+  it('a forced copy saves the Yjs state first: an eviction right after a server write loses nothing', async () => {
+    const id = await newPage(md('Eski.'));
+    const stub = await room(e, id);
+    const next = md('Sunucudan yazıldı.');
+    await runInDurableObject(stub, async (inst: PageRoom) => {
+      writeBlocks(inst.document, next, 'replace', { uid: BEA });
+      expect((await inst.runDue(Date.now(), { force: true })).flushed).toBe(true);
+    });
+    // The instance dies before the library's 2 s debounced save (a graceful eviction would wait it out).
+    await abortAllDurableObjects();
+    await runInDurableObject(await room(e, id), (inst: PageRoom) => {
+      expect(readBlocks(inst.document)).toEqual(next);
+    });
+  });
+
+  it('the D1 copy never moves edited_at back past a later write of the row', async () => {
+    const id = await newPage(md('Önce.'));
+    const stub = await room(e, id);
+    const t = await runInDurableObject(stub, async (inst: PageRoom) => {
+      clientEdit(inst, ALI, (d) => writeBlocks(d, md('Sonra.'), 'replace'));
+      const at = inst.clock.lastEditAt;
+      // A title change (another path) lands after the edit but before the copy.
+      await env.DB.prepare('UPDATE pages SET edited_at = ?, edited_by = ? WHERE id = ?').bind(at + 5_000, BEA, id).run();
+      expect((await inst.runDue(at + 30_000)).flushed).toBe(true);
+      return at;
+    });
+    const row = (await pageRow(id))!;
+    expect(row.content_text).toBe('Sonra.');
+    expect([row.edited_at, row.edited_by]).toEqual([t + 5_000, BEA]);
+  });
+
+  it('content_json the room cannot read starts an empty, read-only, too-large room that never overwrites D1 or re-reads it', async () => {
+    const id = crypto.randomUUID();
+    await env.DB.prepare(
+      `INSERT INTO pages (id, parent_kind, kind, space_kind, space_id, acl_id, title, content_json, created_by, created_at, edited_by, edited_at)
+       VALUES (?1, 'teamspace', 'page', 'teamspace', 'ts', 't:ts', 'Bozuk', ?2, ?3, 1, ?3, 1)`,
+    ).bind(id, '[{"type":"paragraph","bozuk":', U).run();
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const stub = await room(e, id);
+    await runInDurableObject(stub, async (inst: PageRoom) => {
+      const blocks = readBlocks(inst.document);
+      expect(blocks).toHaveLength(1);
+      expect(blocks[0]!.type).toBe('paragraph');
+      expect(inst.clock.oversize).toBe(true);
+      expect(inst.isReadOnly(conn(ALI))).toBe(true);
+      // A late joiner is told at once.
+      const sent = vi.spyOn(inst, 'sendCustomMessage');
+      inst.onConnect(conn(ALI), { request: new Request('https://ernation.test/') });
+      expect(sent).toHaveBeenCalledWith(expect.anything(), JSON.stringify({ type: 'too_large' }));
+      // Even a server-side write is not copied over the unreadable D1 value.
+      writeBlocks(inst.document, md('Üstüne yazma.'), 'replace', { uid: ALI });
+      expect((await inst.runDue(Date.now(), { force: true })).flushed).toBe(false);
+    });
+    expect(warn.mock.calls.filter((c) => c[0] === 'ROOM_SEED_REJECTED')).toHaveLength(1);
+    for (const arg of warn.mock.calls.find((c) => c[0] === 'ROOM_SEED_REJECTED')!) expect(String(arg)).not.toMatch(/bozuk/);
+    warn.mockRestore();
+    expect(await env.DB.prepare('SELECT content_json FROM pages WHERE id = ?').bind(id).first('content_json')).toBe('[{"type":"paragraph","bozuk":');
+    // A later wake loads the room's own state: D1 is not read again.
+    await env.DB.prepare('UPDATE pages SET content_json = ? WHERE id = ?').bind(JSON.stringify(md('Düzeltildi.')), id).run();
+    await evictDurableObject(stub);
+    await runInDurableObject(await room(e, id), (inst: PageRoom) => {
+      expect(blocksToText(readBlocks(inst.document))).not.toContain('Düzeltildi');
+      expect(inst.isReadOnly(conn(ALI))).toBe(true);
+    });
+  });
+
+  it('runDue({ snapshot: true }) writes a version now when there are unsnapshotted edits', async () => {
+    const id = await newPage(md('Önce.'));
+    const stub = await room(e, id);
+    await runInDurableObject(stub, async (inst: PageRoom) => {
+      clientEdit(inst, ALI, (d) => writeBlocks(d, md('Sonra.'), 'replace'));
+      const t = inst.clock.lastEditAt;
+      expect((await inst.runDue(t + 1_000, { snapshot: true })).snapshot).toBe(true);
+      expect((await inst.runDue(t + 2_000, { snapshot: true })).snapshot).toBe(false);
+    });
+    expect(await env.DB.prepare('SELECT COUNT(*) AS n FROM history WHERE page_id = ?').bind(id).first('n')).toBe(1);
   });
 });
