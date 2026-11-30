@@ -12,7 +12,7 @@ import * as Y from 'yjs';
 import type { Env } from '../env';
 import { checkRoomAccessMany, IDENTITY_HEADER, parseIdentity, roomWrite, type RoomIdentity } from './access';
 import { copyFits, flushStatements } from './flush';
-import { dueWork, newClock, nextAlarm, type RoomClock } from './schedule';
+import { copyBackoff, dueWork, newClock, nextAlarm, type RoomClock } from './schedule';
 import { roomTiming, type RoomTiming } from './timing';
 
 /** DO SQLite keeps a value up to 2 MB; the Yjs state is stored in 1 MiB chunks. */
@@ -30,7 +30,7 @@ const MESSAGE_AWARENESS = 1;
 /** y-partyserver keeps the awareness client ids a connection controls in its state under this key. */
 const AWARENESS_IDS = '__ypsAwarenessIds';
 
-/** Failed D1 batches in a row after which the copy (or the snapshot) is given up until the next edit. */
+/** Failed snapshot batches in a row after which the snapshot is given up until the next edit (a failing copy is never given up). */
 const MAX_TRIES = 3;
 /** D1 refusing a value or row as too large: retrying cannot help. */
 const TOO_BIG = /TOOBIG|too big/i;
@@ -38,11 +38,10 @@ const TOO_BIG = /TOOBIG|too big/i;
 type Due = { flushed: boolean; snapshot: boolean };
 /**
  * What became of the D1 copy in one run: `none` (nothing to copy), `written`, `retrying` (a D1
- * failure, retried one flush interval later), `failed` (the third failure in a row: given up
- * until the next edit), `refused` (D1 can never hold it: too large, unreadable, or D1 refused
- * the row as too big).
+ * failure: the alarm retries it with a backoff, `copyBackoff`, until it lands), `refused` (D1 can
+ * never hold it: too large, unreadable, or D1 refused the row as too big).
  */
-type CopyOutcome = 'none' | 'written' | 'retrying' | 'failed' | 'refused';
+type CopyOutcome = 'none' | 'written' | 'retrying' | 'refused';
 type Run = Due & { copy: CopyOutcome };
 const NOTHING: Run = { flushed: false, snapshot: false, copy: 'none' };
 
@@ -615,7 +614,7 @@ export class PageRoom extends YServer {
     }
   }
 
-  /** D1 failures are handled inside runDue (retry after `retryAt`, give up after 3); anything else is logged and rethrown, so the runtime's bounded alarm retry applies. */
+  /** D1 failures are handled inside runDue (copy: backoff until it lands; snapshot: give up after 3); anything else is logged and rethrown, so the runtime's bounded alarm retry applies. */
   async onAlarm(): Promise<void> {
     if (this.purged) return;
     try {
@@ -630,9 +629,10 @@ export class PageRoom extends YServer {
    * Does what is due: the D1 copy (`force`: whenever the content changed) and the version
    * snapshot (`snapshot`: now, when there are edits not in one), each in its own D1 batch, so a
    * failed copy does not block versions. The room's Yjs state is saved to DO storage first:
-   * the room always holds at least what D1 has. A failed batch is retried one flush interval
-   * later; the third failure in a row (or D1 refusing the row as too big) gives it up until the
-   * next edit: the copy then sets the "too large" state. Public for tests and later tasks.
+   * the room always holds at least what D1 has. A failed copy stays due and is retried by the
+   * alarm with a backoff (30 s doubling to 15 min) until it lands; only D1 refusing the row as too
+   * big sets the "too large" state. A failed snapshot is retried one flush interval later and
+   * given up after the third failure in a row. Public for tests and later tasks.
    */
   async runDue(now: number, opts: { force?: boolean; snapshot?: boolean } = {}): Promise<Due> {
     const { flushed, snapshot } = await this.queueRun(now, opts);
@@ -680,18 +680,25 @@ export class PageRoom extends YServer {
           copy = 'written';
           this.copiedUpdates = Math.max(this.copiedUpdates, covered);
           c.copyFailures = 0;
+          c.copyRetryAt = null;
         } catch (e) {
-          const tooBig = TOO_BIG.test(e instanceof Error ? e.message : '');
-          if (tooBig || ++c.copyFailures >= MAX_TRIES) {
+          if (TOO_BIG.test(e instanceof Error ? e.message : '')) {
+            // D1 can never hold this row: the "too large" state, until an edit makes it fit.
             c.copyFailures = 0;
+            c.copyRetryAt = null;
             tooLarge = true;
-            copy = tooBig ? 'refused' : 'failed';
-            this.warnOnce('ROOM_COPY_FAILED', errorKind(e));
+            copy = 'refused';
+            this.warnOnce('ROOM_COPY_REFUSED', errorKind(e));
           } else {
+            // D1 unreachable (an outage): not the page's fault, so no banner. The copy stays due and
+            // the alarm tries again after a backoff, for as long as it takes (spec §8: the D1 copy
+            // trails the room; it is never abandoned while the room holds newer content).
             c.d1Dirty = true;
             c.flushedAt = before;
-            failed = true;
+            c.copyFailures++;
+            c.copyRetryAt = now + copyBackoff(c.copyFailures, this.timing);
             copy = 'retrying';
+            this.warnOnce('ROOM_COPY_FAILED', errorKind(e));
           }
         }
       }
@@ -734,6 +741,7 @@ export class PageRoom extends YServer {
         }
       }
     }
+    // Only a failed snapshot holds the whole run back; a failing copy has its own `copyRetryAt`.
     c.retryAt = failed ? now + this.timing.flushMs : null;
     this.saveClock();
     await this.schedule();
@@ -844,7 +852,7 @@ export class PageRoom extends YServer {
       const mark = this.updates;
       const editedAt = this.clock.lastEditAt;
       const { copy } = await this.queueRun(Date.now(), { force: true });
-      if (copy === 'retrying' || copy === 'failed') return { ok: false, code: 'content_save_retry' };
+      if (copy === 'retrying') return { ok: false, code: 'content_save_retry' };
       if (copy === 'refused') {
         if (this.updates === mark) undo.undo();
         return { ok: false, code: 'page_content_full' };
@@ -972,7 +980,7 @@ export class PageRoom extends YServer {
     }
     // 4. D1 at once.
     const { copy } = await this.runDueNow(Date.now(), { force: true });
-    if (copy === 'retrying' || copy === 'failed') refuse('content_save_retry');
+    if (copy === 'retrying') refuse('content_save_retry');
     if (copy === 'refused') refuse('page_content_full');
     return { editedAt, state };
   }

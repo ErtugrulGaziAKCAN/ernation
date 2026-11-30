@@ -377,7 +377,7 @@ describe('PageRoom review fixes', () => {
     expect(flushStatements(env.DB, 'p', blocks.slice(0, 40), newClock())).toHaveLength(1);
   });
 
-  it('a failing D1 copy retries after the flush interval, gives up after 3 runs and clears the alarm; snapshots retry on their own', async () => {
+  it('a failing D1 copy is its own state: retried by the alarm with a backoff up to 15 min until it lands, never "too large"; snapshots retry on their own', async () => {
     const id = await newPage(md('Önce.'));
     const stub = await room(e, id);
     await runInDurableObject(stub, async (inst: PageRoom, state) => {
@@ -386,37 +386,40 @@ describe('PageRoom review fixes', () => {
       clientEdit(inst, ALI, (d) => writeBlocks(d, md('Sonra.'), 'replace'));
       const t = inst.clock.lastEditAt;
       const f = failingDb(inst, 'D1_ERROR: Network connection lost.');
-      // 1st failure: still dirty, next try one flush interval later (the alarm says so too).
+      // 1st failure: still dirty, next try one flush interval later (the alarm says so too); logged at once.
       expect((await inst.runDue(t + 30_000)).flushed).toBe(false);
       expect(inst.clock.d1Dirty).toBe(true);
+      expect(warn.mock.calls.filter((c) => c[0] === 'ROOM_COPY_FAILED')).toHaveLength(1);
       expect(await state.storage.getAlarm()).toBe(t + 60_000);
       expect(await inst.runDue(t + 40_000)).toEqual({ flushed: false, snapshot: false });
       expect(f.state.calls).toBe(1);
-      // 2nd and 3rd: the copy is given up; the room shows the "too large" state.
-      await inst.runDue(t + 60_000);
-      expect(inst.clock.d1Dirty).toBe(true);
-      await inst.runDue(t + 90_000);
-      expect(inst.clock.d1Dirty).toBe(false);
-      expect(inst.clock.oversize).toBe(true);
-      expect(broadcast).toHaveBeenCalledWith(JSON.stringify({ type: 'too_large' }));
-      // The snapshot (due 2 min after the edit) is its own batch: it fails 3 times and is dropped.
-      expect(await state.storage.getAlarm()).toBe(t + 120_000);
-      expect((await inst.runDue(t + 120_000)).snapshot).toBe(false);
-      expect(inst.clock.snapFirstAt).not.toBeNull();
-      await inst.runDue(t + 150_000);
-      await inst.runDue(t + 180_000);
+      // Then 60 s, 120 s, 240 s, 480 s, and 15 min from there on: never given up, never the "too large" state.
+      let at = t + 60_000;
+      for (const wait of [60_000, 120_000, 240_000, 480_000, 900_000, 900_000]) {
+        await inst.runDue(at);
+        expect(inst.clock.d1Dirty).toBe(true);
+        expect(inst.clock.copyRetryAt).toBe(at + wait);
+        // Nothing earlier than the backoff tries the copy again (a snapshot's run included).
+        const calls = f.state.calls;
+        await inst.runDue(at + wait - 1);
+        expect(f.state.calls - calls).toBeLessThanOrEqual(1); // at most the snapshot's own batch
+        at += wait;
+      }
+      expect(inst.clock.oversize).toBe(false);
+      expect(broadcast).not.toHaveBeenCalledWith(JSON.stringify({ type: 'too_large' }));
+      // The snapshot is its own batch: it fails 3 times and is dropped; the copy keeps its alarm.
       expect(inst.clock.snapFirstAt).toBeNull();
-      expect(await state.storage.getAlarm()).toBeNull();
+      expect(await state.storage.getAlarm()).toBe(at);
       expect(warn.mock.calls.filter((c) => c[0] === 'ROOM_COPY_FAILED')).toHaveLength(1);
       expect(warn.mock.calls.filter((c) => c[0] === 'ROOM_SNAPSHOT_FAILED')).toHaveLength(1);
-      // D1 is back: the next edit copies, and the state clears.
+      // D1 is back: the alarm's next run lands the copy, with no new edit.
       f.restore();
-      clientEdit(inst, ALI, (d) => writeBlocks(d, md('Yine.'), 'replace'));
-      expect((await inst.runDue(t + 210_000)).flushed).toBe(true);
-      expect(inst.clock.oversize).toBe(false);
+      expect((await inst.runDue(at)).flushed).toBe(true);
+      expect(inst.clock).toMatchObject({ d1Dirty: false, copyFailures: 0, copyRetryAt: null, oversize: false });
+      expect(await state.storage.getAlarm()).toBeNull();
       warn.mockRestore();
     });
-    expect((await pageRow(id))!.content_text).toBe('Yine.');
+    expect((await pageRow(id))!.content_text).toBe('Sonra.');
   });
 
   it('a copy D1 refuses as too big is given up at once, without retries', async () => {
@@ -581,11 +584,13 @@ describe('PageRoom.writeContent (Task 4)', () => {
       // A transient failure: retried one flush interval later.
       expect(await inst.writeContent({ pageId: id, mode: 'append', markdown: 'Bir.', actor: BEA })).toEqual({ ok: false, code: 'content_save_retry' });
       expect(inst.clock.d1Dirty).toBe(true);
-      // The third failure in a row gives the copy up: the write still stays in the room.
-      inst.clock.copyFailures = 2;
+      // A later failure (the copy keeps failing) answers the same: the write still stays in the room, nothing is "too large".
+      inst.clock.copyFailures = 5;
+      inst.clock.copyRetryAt = null;
       inst.clock.retryAt = null;
       expect(await inst.writeContent({ pageId: id, mode: 'append', markdown: 'İki.', actor: BEA })).toEqual({ ok: false, code: 'content_save_retry' });
       expect(blocksToText(readBlocks(inst.document))).toBe('Önce.\nBir.\nİki.');
+      expect(inst.clock).toMatchObject({ oversize: false, d1Dirty: true });
       f.restore();
       vi.restoreAllMocks();
     });

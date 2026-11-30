@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { dueWork, newClock, nextAlarm, type RoomClock } from '../src/rooms/schedule';
+import { copyBackoff, dueWork, newClock, nextAlarm, type RoomClock } from '../src/rooms/schedule';
 import { roomTiming, type RoomTiming } from '../src/rooms/timing';
 
 // The page room's D1 copy and version snapshots (spec §4, §9): a flush at most every
@@ -42,11 +42,19 @@ describe('room schedule', () => {
     expect(dueWork(clock(), T0, T)).toEqual({ flush: false, snapshot: false });
   });
 
-  it('after a failed D1 batch nothing is due before retryAt', () => {
-    const c = clock({ d1Dirty: true, lastEditAt: T0, snapFirstAt: T0, retryAt: T0 + 60_000 });
-    expect(dueWork(c, T0 + 59_999, T)).toEqual({ flush: false, snapshot: false });
-    expect(dueWork(c, T0 + 60_000, T).flush).toBe(true);
-    expect(nextAlarm(c, T0 + 1_000, T)).toBe(T0 + 60_000);
+  it('after a failed snapshot batch the snapshot is not due before retryAt; the copy keeps its own time', () => {
+    const c = clock({ d1Dirty: true, flushedAt: T0, lastEditAt: T0, snapFirstAt: T0 - 600_000, retryAt: T0 + 60_000 });
+    expect(dueWork(c, T0 + 30_000, T)).toEqual({ flush: true, snapshot: false });
+    expect(dueWork(c, T0 + 60_000, T)).toEqual({ flush: true, snapshot: true });
+    expect(nextAlarm({ ...c, d1Dirty: false }, T0 + 1_000, T)).toBe(T0 + 60_000);
+  });
+
+  it('a failing D1 copy waits its backoff: one flush interval, doubling, at most 15 min', () => {
+    expect([1, 2, 3, 4, 5, 6, 7, 50].map((n) => copyBackoff(n, T))).toEqual([30_000, 60_000, 120_000, 240_000, 480_000, 900_000, 900_000, 900_000]);
+    const c = clock({ d1Dirty: true, flushedAt: T0, lastEditAt: T0, copyFailures: 4, copyRetryAt: T0 + 240_000 });
+    expect(dueWork(c, T0 + 239_999, T).flush).toBe(false);
+    expect(dueWork(c, T0 + 240_000, T).flush).toBe(true);
+    expect(nextAlarm(c, T0 + 1_000, T)).toBe(T0 + 240_000);
   });
 
   it('uses the production timing unless a var overrides it', () => {
