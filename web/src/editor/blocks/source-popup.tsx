@@ -100,6 +100,10 @@ export function useSourcePreview(editor: EditorLike, label: string, source: stri
     el.addEventListener(OPEN_SOURCE, onOpen);
     return () => el.removeEventListener(OPEN_SOURCE, onOpen);
   }, []);
+  // The popup is a portal rendered inside the preview: React passes its events up to the
+  // preview's handlers too. Only events whose DOM target is in the preview itself count, so a
+  // press or "Tamam" in the popup never reopens it or reaches the editor guard.
+  const own = (e: { target: EventTarget | null }) => e.target instanceof Node && !!ref.current?.contains(e.target);
   const props = {
     ref: (el: HTMLElement | null) => {
       ref.current = el;
@@ -110,8 +114,9 @@ export function useSourcePreview(editor: EditorLike, label: string, source: stri
           role: 'button',
           tabIndex: 0,
           'aria-label': source ? `${label}: ${source}` : label,
-          onMouseDownCapture: (e: MouseEvent) => keepPressFromEditor(e),
+          onMouseDownCapture: (e: MouseEvent) => own(e) && keepPressFromEditor(e),
           onClick: (e: MouseEvent) => {
+            if (!own(e)) return;
             e.preventDefault();
             openNow();
           },

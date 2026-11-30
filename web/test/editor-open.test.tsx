@@ -293,4 +293,21 @@ describe('editing our blocks', () => {
   it('a diagram render that a newer source replaced is skipped', async () => {
     expect(await drawMermaid('graph TD\n  A --> B', 'light', () => false)).toEqual({ skipped: true });
   });
+
+  it.each([
+    ['equation', '[data-testid="equation"]'],
+    ['diagram', '[data-testid="mermaid"]'],
+    ['inline equation', '[data-testid="inline-equation"]'],
+  ])('"Tamam" closes the %s source popup (its click does not reopen it)', async (_name, selector) => {
+    const { dom } = await openPage(ALL_BLOCKS);
+    const preview = dom.querySelector<HTMLElement>(selector)!;
+    await act(async () => preview.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true })));
+    const done = document.querySelector<HTMLButtonElement>('.ern-source-popup .ern-source-done');
+    expect(done).not.toBeNull();
+    await act(async () => done!.click());
+    await settle();
+    expect(document.querySelector('.ern-source-popup')).toBeNull();
+    expect(preview.hasAttribute('data-open')).toBe(false);
+  });
 });
+

@@ -349,5 +349,12 @@ test('an equation is edited with the keyboard alone', async () => {
   await expect(source).toBeFocused();
   await owner.keyboard.press('Escape');
   await expect(source).toBeHidden();
+  // "Tamam" closes it too (and its click does not open it again).
+  await preview.click();
+  await expect(source).toBeFocused();
+  await owner.getByRole('button', { name: 'Tamam' }).click();
+  await expect(source).toBeHidden();
+  await owner.waitForTimeout(300);
+  await expect(source).toBeHidden();
 });
 
