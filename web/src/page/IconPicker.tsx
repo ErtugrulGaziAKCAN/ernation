@@ -56,8 +56,12 @@ const emojiSearch = () => import('@blocknote/core/emoji-data').then((m) => m.sea
 
 const LUCIDE_PAGE = 96;
 
-/** Where vertical arrow moves aim, per grid: the column the move started from (kept across short rows). */
-const goalX = new WeakMap<Element, number>();
+/**
+ * Where vertical arrow moves aim, per grid: the column the first move started from (kept across
+ * short rows), and the option the last move landed on. It counts only while that option still
+ * has the focus: a click, Tab or typing in between starts from where the focus is.
+ */
+const goalX = new WeakMap<Element, { x: number; at: Element }>();
 
 /**
  * Arrow keys move the focus through a grid of options: ←/→ to the previous or next one, ↑/↓ to
@@ -71,6 +75,7 @@ function gridKeys(e: KeyboardEvent<HTMLElement>) {
   const i = options.indexOf(document.activeElement as HTMLElement);
   if (i < 0) return;
   let next = -1;
+  let aim = 0;
   if (e.key === 'ArrowRight') next = Math.min(i + 1, options.length - 1);
   else if (e.key === 'ArrowLeft') next = Math.max(i - 1, 0);
   else if (e.key === 'Home') next = 0;
@@ -78,8 +83,9 @@ function gridKeys(e: KeyboardEvent<HTMLElement>) {
   else if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
     const down = e.key === 'ArrowDown';
     const here = options[i]!.getBoundingClientRect();
-    const x = goalX.get(grid) ?? here.left + here.width / 2;
-    goalX.set(grid, x);
+    const goal = goalX.get(grid);
+    const x = goal && goal.at === document.activeElement ? goal.x : here.left + here.width / 2;
+    aim = x;
     const rows = options.map((o) => o.getBoundingClientRect());
     const beyond = rows.map((r, k) => ({ r, k })).filter(({ r }) => (down ? r.top > here.top + here.height / 2 : r.top < here.top - here.height / 2));
     if (!beyond.length) return;
@@ -88,7 +94,8 @@ function gridKeys(e: KeyboardEvent<HTMLElement>) {
     next = row.reduce((best, b) => (Math.abs(b.r.left + b.r.width / 2 - x) < Math.abs(best.r.left + best.r.width / 2 - x) ? b : best)).k;
   }
   if (next < 0) return;
-  if (e.key !== 'ArrowDown' && e.key !== 'ArrowUp') goalX.delete(grid);
+  if (e.key === 'ArrowDown' || e.key === 'ArrowUp') goalX.set(grid, { x: aim, at: options[next]! });
+  else goalX.delete(grid);
   e.preventDefault();
   options[next]!.focus();
   options[next]!.scrollIntoView({ block: 'nearest' });

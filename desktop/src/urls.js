@@ -50,10 +50,21 @@ function windowOpenTarget(value, origin) {
   return FILE_PATH.test(parse(value).pathname) ? 'file' : 'app';
 }
 
+/**
+ * Where a file window (windowOpenTarget 'file') may go: 'stay' for another of the app's files,
+ * 'main' for any other app page (it opens in the main window, and the file window closes),
+ * 'external' for other sites and mail (the system browser), 'blocked' for the rest.
+ */
+function fileWindowNavigation(value, origin) {
+  const kind = windowOpenTarget(value, origin);
+  if (kind === 'file') return 'stay';
+  return kind === 'app' ? 'main' : kind;
+}
+
 /** True for the key press that closes a file window: Cmd+W on a Mac, Ctrl+W elsewhere. */
 function isCloseShortcut(input, mac) {
   if (!input || input.type !== 'keyDown' || String(input.key).toLowerCase() !== 'w' || input.shift || input.alt) return false;
   return mac ? !!input.meta && !input.control : !!input.control && !input.meta;
 }
 
-module.exports = { DEFAULT_ORIGIN, appOrigin, classify, isCloseShortcut, windowOpenTarget };
+module.exports = { DEFAULT_ORIGIN, appOrigin, classify, fileWindowNavigation, isCloseShortcut, windowOpenTarget };

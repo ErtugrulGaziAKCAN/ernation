@@ -19,15 +19,6 @@ const MAX_NAME = 255;
 
 export const files = new Hono<AppEnv>();
 
-/**
- * Body = the raw bytes, `Content-Type` = their type, `Content-Length` required (411 otherwise).
- * One D1 batch checks the per-file limit and the total and reserves the size (the `files` row and
- * `files_bytes`); the body then streams to `Files.put`. A failed or broken stream removes the
- * reservation and any chunk written. 201 `{ file: { id, url, name, mime, size } }`.
- *
- * The whole upload runs under `waitUntil`, registered before its first await: a client that goes
- * away at any point, even while the reservation batch is in flight, cannot stop the rollback.
- */
 /** A file address of this app, `/api/files/<page>/<file>`: its page and file ids. */
 const FILE_URL = /^\/api\/files\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/;
 
@@ -39,7 +30,15 @@ const FILE_URL = /^\/api\/files\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4
  * and reserves the copy exactly as an upload does (`file_too_large` / `storage_full`); the bytes
  * are copied inside the Files object; if that fails the reservation is undone. 201 `{ file }`.
  */
-files.post('/copy', async (c) => {
+files.post('/copy', (c) => {
+  // Under waitUntil from the start, as an upload: a client that goes away (a tab closed right
+  // after a paste or "Taşı") cannot stop the rollback of a reservation.
+  const work = copy(c);
+  c.executionCtx.waitUntil(work.catch(() => {}));
+  return work;
+});
+
+async function copy(c: Context<AppEnv>): Promise<Response> {
   const me = await requireUser(c);
   requireJson(c);
   const body = await jsonBody(c, 4096);
@@ -55,7 +54,7 @@ files.post('/copy', async (c) => {
   if (!source || source.level === 'none' || !file) fail(404, 'file_not_found');
 
   const id = crypto.randomUUID();
-  const [reserved, , limits] = await db.batch([
+  const [reserved, , limits, still] = await db.batch([
     db.prepare(
       `INSERT INTO files (id, page_id, name, mime, size, chunks, created_by, created_at)
        SELECT ?1, ?2, name, mime, size, chunks, ?3, ?4 FROM files
@@ -65,8 +64,11 @@ files.post('/copy', async (c) => {
     ).bind(id, page.id, me.id, Date.now(), fromFile, fromPage, FILES_TOTAL_BYTES),
     db.prepare(`UPDATE meta SET value = CAST(value AS INTEGER) + ?2 WHERE key = 'files_bytes' AND EXISTS (SELECT 1 FROM files WHERE id = ?1)`).bind(id, file.size),
     db.prepare(`SELECT CAST(value AS INTEGER) AS max FROM meta WHERE key = 'max_file_mb'`),
+    db.prepare('SELECT 1 AS here FROM files WHERE id = ?1 AND page_id = ?2').bind(fromFile, fromPage),
   ]);
   if (!reserved!.meta.changes) {
+    // The source was purged since it was read: no quota is to blame.
+    if (!still!.results.length) fail(404, 'file_not_found');
     const max = (limits!.results[0] as { max: number }).max;
     if (file.size > max * MB) fail(413, 'file_too_large', { params: { max } });
     fail(413, 'storage_full');
@@ -84,8 +86,17 @@ files.post('/copy', async (c) => {
     fail(404, 'file_not_found');
   }
   return c.json({ file: { id, url: `/api/files/${page.id}/${id}`, name: file.name, mime: file.mime, size: file.size } }, 201);
-});
+}
 
+/**
+ * Body = the raw bytes, `Content-Type` = their type, `Content-Length` required (411 otherwise).
+ * One D1 batch checks the per-file limit and the total and reserves the size (the `files` row and
+ * `files_bytes`); the body then streams to `Files.put`. A failed or broken stream removes the
+ * reservation and any chunk written. 201 `{ file: { id, url, name, mime, size } }`.
+ *
+ * The whole upload runs under `waitUntil`, registered before its first await: a client that goes
+ * away at any point, even while the reservation batch is in flight, cannot stop the rollback.
+ */
 files.post('/', (c) => {
   const work = upload(c);
   c.executionCtx.waitUntil(work.catch(() => {}));

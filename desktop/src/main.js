@@ -11,7 +11,7 @@
 const { app, BrowserWindow, Menu, ipcMain, nativeTheme, session, shell } = require('electron');
 const path = require('node:path');
 const fs = require('node:fs');
-const { appOrigin, classify, isCloseShortcut, windowOpenTarget } = require('./urls');
+const { appOrigin, classify, fileWindowNavigation, isCloseShortcut, windowOpenTarget } = require('./urls');
 const { createStateStore, handoffAction, handoffUrlIn } = require('./handoff');
 const { checkUpdate, downloadUpdate, downloadBackoffMs, bundlePath, pruneUpdateLeftovers, prepareInstall } = require('./updates');
 const { tmpdir } = require('node:os');
@@ -199,8 +199,8 @@ function webPreferences() {
 
 /**
  * A window for one of the app's uploaded files (a PDF's "Aç"): the same session (its sign-in
- * cookie) and settings as the app, the same link rules, the title "ErNation", and Cmd/Ctrl+W
- * closes it. The app's window stays where it was.
+ * cookie) and settings as the app, the title "ErNation", and Cmd/Ctrl+W closes it; it only ever
+ * shows the app's files (guardFileWindow). The app's window stays where it was.
  */
 function fileWindowOptions() {
   return {
@@ -214,8 +214,43 @@ function fileWindowOptions() {
   };
 }
 
+/**
+ * A file window's links: another of the app's files opens there (a new window for a new-window
+ * link); any other app page opens in the main window, which comes to the front, and the file
+ * window closes; other sites go to the system browser; anything else is refused.
+ */
+function guardFileWindow(child) {
+  const contents = child.webContents;
+  const toMain = (url) => {
+    if (!win || win.isDestroyed()) createWindow();
+    win.loadURL(url);
+    if (win.isMinimized()) win.restore();
+    win.focus();
+    if (!child.isDestroyed()) child.close();
+  };
+  contents.on('did-create-window', (grandchild) => setUpFileWindow(grandchild));
+  contents.setWindowOpenHandler(({ url }) => {
+    const where = fileWindowNavigation(url, ORIGIN);
+    if (where === 'stay') return { action: 'allow', overrideBrowserWindowOptions: fileWindowOptions() };
+    if (where === 'main') toMain(url);
+    else if (where === 'external') openOutside(url);
+    return { action: 'deny' };
+  });
+  const onNavigate = (event, legacyUrl) => {
+    if (event.isMainFrame === false) return;
+    const url = event.url || legacyUrl;
+    const where = fileWindowNavigation(url, ORIGIN);
+    if (where === 'stay') return;
+    event.preventDefault();
+    if (where === 'main') toMain(url);
+    else if (where === 'external') openOutside(url);
+  };
+  contents.on('will-navigate', onNavigate);
+  contents.on('will-redirect', onNavigate);
+}
+
 function setUpFileWindow(child) {
-  guard(child.webContents);
+  guardFileWindow(child);
   // The PDF viewer would name the window after the file's id; it keeps the app's name.
   child.on('page-title-updated', (event) => event.preventDefault());
   const close = (event, input) => {

@@ -67,3 +67,15 @@ test('isCloseShortcut: Cmd+W on a Mac, Ctrl+W elsewhere, key down only', () => {
   assert.equal(isCloseShortcut(key({ meta: true, type: 'keyUp' }), true), false);
   assert.equal(isCloseShortcut(key({ meta: true, key: 'q' }), true), false);
 });
+
+test('fileWindowNavigation: a file window stays on the app\'s files; other app pages go to the main window, other sites to the browser', () => {
+  const { fileWindowNavigation } = require('../src/urls');
+  const file = `${ORIGIN}/api/files/0b6f1c84-7d3a-4c1e-9a52-3f8e2d1b6c70/9e2d4a17-5b6c-4f80-8d13-7a0c2e9f4b61`;
+  assert.equal(fileWindowNavigation(file, ORIGIN), 'stay');
+  assert.equal(fileWindowNavigation(`${ORIGIN}/p/123`, ORIGIN), 'main');
+  assert.equal(fileWindowNavigation(`${ORIGIN}/`, ORIGIN), 'main');
+  assert.equal(fileWindowNavigation(`${ORIGIN}/api/files/x/y`, ORIGIN), 'main');
+  assert.equal(fileWindowNavigation('https://github.com/a', ORIGIN), 'external');
+  assert.equal(fileWindowNavigation('mailto:a@example.com', ORIGIN), 'external');
+  assert.equal(fileWindowNavigation('file:///etc/passwd', ORIGIN), 'blocked');
+});

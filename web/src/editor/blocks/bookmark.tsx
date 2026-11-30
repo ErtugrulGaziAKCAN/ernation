@@ -10,7 +10,8 @@ import type { AnyEditor } from '../actions';
 // the address paste menu's "Yer imi oluştur". The editor that makes it asks
 // GET /api/link-preview once and stores the answer in the block's props, so nobody asks again;
 // when the preview fails the card shows the bare address. Its `url` is the address asked for,
-// not where it redirected.
+// not where it redirected. While editing, a click selects the card and ⌘/Ctrl-click opens the
+// page (as a linked image); read-only, a click opens it.
 
 type Props = { url: string; title: string; description: string; image: string; icon: string };
 type BlockLike = { id: string; props: Props };
@@ -116,7 +117,7 @@ function EmptyBookmark({ block, editor }: { block: BlockLike; editor: AnyEditor 
   );
 }
 
-function BookmarkCard({ block }: { block: BlockLike }) {
+function BookmarkCard({ block, editor }: { block: BlockLike; editor: AnyEditor }) {
   const t = useT().editor.bookmark;
   const busy = useLoading(block.id);
   const { url, title, description } = block.props;
@@ -126,7 +127,15 @@ function BookmarkCard({ block }: { block: BlockLike }) {
   const shown = url.replace(/^https?:\/\//i, '');
   const Tag = href ? 'a' : 'div';
   return (
-    <Tag className="ern-bookmark" data-testid="bookmark-card" {...(href ? { href, target: '_blank', rel: 'noopener noreferrer' } : {})}>
+    <Tag
+      className="ern-bookmark"
+      data-testid="bookmark-card"
+      {...(href ? { href, target: '_blank', rel: 'noopener noreferrer' } : {})}
+      onClick={(e) => {
+        // While editing, a click selects the card (as an image); ⌘/Ctrl-click opens the page.
+        if (editor.isEditable && !e.metaKey && !e.ctrlKey) e.preventDefault();
+      }}
+    >
       <span className="ern-bookmark-text">
         <span className="ern-bookmark-title">{title || shown}</span>
         {(description || busy) && <span className="ern-bookmark-desc">{busy ? t.loading : description}</span>}
@@ -147,7 +156,7 @@ export const bookmark = createReactBlockSpec(
   {
     render: ({ block, editor }) => (
       <div className="ern-bookmark-block" contentEditable={false}>
-        {block.props.url ? <BookmarkCard block={block as BlockLike} /> : <EmptyBookmark block={block as BlockLike} editor={editor as unknown as AnyEditor} />}
+        {block.props.url ? <BookmarkCard block={block as BlockLike} editor={editor as unknown as AnyEditor} /> : <EmptyBookmark block={block as BlockLike} editor={editor as unknown as AnyEditor} />}
       </div>
     ),
     toExternalHTML: ({ block }) => {

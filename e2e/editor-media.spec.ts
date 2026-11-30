@@ -727,3 +727,67 @@ test('an image block pasted into another page gets its own copy, which outlives 
   await expect(editorOf(owner)).toHaveAttribute('data-synced', 'true', { timeout: 15_000 });
   await expect.poll(() => img.evaluate((el: HTMLImageElement) => el.complete && el.naturalWidth > 0)).toBe(true);
 });
+
+// Task 9 fix round 2.
+
+test('a press in the top padding of a selected image puts the caret on the line above', async () => {
+  const id = await newPage('Seçili kenar');
+  const url = await upload(id, 'göl.png', 'image/png', PNG);
+  await write(id, `Kenarın üstü\n\n<image src="${url}" name="göl.png"/>`);
+  await open(owner, id);
+  await blockEl(owner, 'image').locator('img').click({ position: { x: 20, y: 20 } });
+  await expect(selectedNode(owner, 'image')).toHaveCount(1);
+  const box = (await blockEl(owner, 'image').boundingBox())!;
+  await owner.mouse.click(box.x + box.width - 2, box.y + 1);
+  await expect(selectedNode(owner, 'image')).toHaveCount(0);
+  await owner.keyboard.type('xy');
+  await expect(bodyOf(owner).locator('.bn-block-content', { hasText: 'Kenarın üstüxy' })).toHaveCount(1);
+});
+
+test('a second click on a selected linked image or bookmark card keeps it selected and opens nothing', async () => {
+  const id = await newPage('Bağlantılı seçim');
+  const url = await upload(id, 'göl.png', 'image/png', PNG);
+  await write(
+    id,
+    [
+      `<image src="${url}" name="göl.png" link="https://gol.example.test/rehber"/>`,
+      '<bookmark url="https://bilgi.example.test/makale" title="Göller"/>',
+    ].join('\n\n'),
+  );
+  await open(owner, id);
+  const popups: string[] = [];
+  owner.on('popup', (p) => popups.push(p.url()));
+  const img = blockEl(owner, 'image').locator('img');
+  await img.click({ position: { x: 20, y: 20 } });
+  await expect(selectedNode(owner, 'image')).toHaveCount(1);
+  await img.click({ position: { x: 20, y: 20 } });
+  await owner.waitForTimeout(300);
+  await expect(selectedNode(owner, 'image')).toHaveCount(1);
+  const card = bodyOf(owner).getByTestId('bookmark-card');
+  await card.click({ position: { x: 20, y: 20 } });
+  await expect(selectedNode(owner, 'bookmark')).toHaveCount(1);
+  await card.click({ position: { x: 20, y: 20 } });
+  await owner.waitForTimeout(300);
+  await expect(selectedNode(owner, 'bookmark')).toHaveCount(1);
+  expect(popups).toEqual([]);
+});
+
+test('icon picker: a click on an option resets the column arrows aim at', async () => {
+  const id = await newPage('Sütun hedefi', { icon: '📋' });
+  await open(owner, id);
+  await owner.locator('.page-header').getByRole('button', { name: 'Simge', exact: true }).click();
+  const picker = owner.getByRole('dialog', { name: 'Simge' });
+  await expect(picker.getByRole('option', { name: 'Roket', exact: true })).toBeAttached();
+  await picker.getByRole('option').first().focus();
+  await owner.keyboard.press('ArrowDown');
+  // A click on an option in another column, then ↓: the move starts from the clicked column.
+  const options = picker.getByRole('option');
+  const target = options.nth(5 * 12 + 7);
+  await target.scrollIntoViewIfNeeded();
+  const x = (await target.boundingBox())!.x;
+  await target.evaluate((el: HTMLElement) => el.focus());
+  await target.dispatchEvent('mousedown');
+  await owner.keyboard.press('ArrowDown');
+  expect(Math.abs((await owner.locator(':focus').boundingBox())!.x - x)).toBeLessThan(2);
+  await owner.keyboard.press('Escape');
+});

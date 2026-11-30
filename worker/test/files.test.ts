@@ -657,3 +657,68 @@ describe('HEAD and copies (Plan 3 Task 9 fix round 1)', () => {
     expect(await stub().copy('yok', 'kopya-2', 'hedef-sayfa')).toBe(0);
   });
 });
+
+describe('copy route (Task 9 fix round 2)', () => {
+  /** One copy through the real Worker with its own D1 binding and execution context; `waits` counts waitUntil calls. */
+  function rawCopy(who: Who, body: unknown, db: D1Database) {
+    const ctx = createExecutionContext();
+    const waits = { n: 0 };
+    const counted = { waitUntil: (p: Promise<unknown>) => (waits.n++, ctx.waitUntil(p)), passThroughOnException: () => ctx.passThroughOnException(), props: {} };
+    const req = new Request(`${ORIGIN}/api/files/copy`, { method: 'POST', headers: { cookie: who.cookie, 'content-type': 'application/json' }, body: JSON.stringify(body) });
+    const run = worker.fetch(req, { ...env, DB: db } as never, counted as never);
+    return {
+      waits,
+      done: async () => {
+        const res = await run;
+        const text = await res.text();
+        await waitOnExecutionContext(ctx);
+        return { status: res.status, code: (JSON.parse(text) as { code?: string }).code };
+      },
+    };
+  }
+
+  it('the copy is under waitUntil before its reservation batch starts, so a disconnect cannot leak it', async () => {
+    const from = await shared();
+    const to = await shared();
+    const f = await uploaded(editor, from, bytes(500));
+    let cp: ReturnType<typeof rawCopy> | undefined;
+    const atReservation: number[] = [];
+    const db = tracingDb(e.DB, (sqls) => {
+      if (sqls.some((s) => s.includes('INSERT INTO files'))) atReservation.push(cp!.waits.n);
+    });
+    cp = rawCopy(editor, { url: f.url, page: to }, db);
+    expect((await cp.done()).status).toBe(201);
+    expect(atReservation).toEqual([1]);
+  });
+
+  it('a source file purged between the access read and the reservation is file_not_found, not a quota error', async () => {
+    const from = await shared();
+    const to = await shared();
+    const f = await uploaded(editor, from, bytes(500));
+    const before = await filesBytes();
+    // The purge lands just before the reservation batch.
+    const db = tracingDb(e.DB, (sqls) => {
+      if (sqls.some((s) => s.includes('INSERT INTO files'))) throw new Error('skip');
+    });
+    const racing = new Proxy(db, {
+      get(target, prop) {
+        if (prop === 'batch') {
+          return async (stmts: D1PreparedStatement[]) => {
+            try {
+              return await (target.batch as (s: D1PreparedStatement[]) => Promise<D1Result[]>)(stmts);
+            } catch (err) {
+              if ((err as Error).message !== 'skip') throw err;
+              await e.DB.prepare('DELETE FROM files WHERE id = ?').bind(f.id).run();
+              return e.DB.batch(stmts);
+            }
+          };
+        }
+        const v = Reflect.get(target, prop);
+        return typeof v === 'function' ? v.bind(target) : v;
+      },
+    });
+    expect(await rawCopy(editor, { url: f.url, page: to }, racing as D1Database).done()).toEqual({ status: 404, code: 'file_not_found' });
+    expect(await filesBytes()).toBe(before);
+    expect(await fileRows(to)).toEqual([]);
+  });
+});

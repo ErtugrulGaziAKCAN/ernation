@@ -286,6 +286,40 @@ function marginSelection(view: EditorView, signal: AbortSignal) {
   scroller.addEventListener('pointerdown', onDown, { signal });
 }
 
+/**
+ * A press in the top or bottom padding band of an atom block's own `.bn-block-content`: the
+ * caret goes to the end of the line above or the start of the line below. True when handled.
+ */
+function edgeOfAtom(view: EditorView, event: MouseEvent, target: Element): boolean {
+  if (!(target instanceof HTMLElement) || !target.classList.contains('bn-block-content')) return false;
+  let at: number;
+  try {
+    at = view.posAtDOM(target, 0);
+  } catch {
+    return false;
+  }
+  const doc = view.state.doc;
+  const nodePos = [at, at - 1].find((p) => {
+    const n = p >= 0 && p < doc.content.size ? doc.nodeAt(p) : null;
+    const dom = n && n.isAtom && n.type.isInGroup('blockContent') ? view.nodeDOM(p) : null;
+    // A React block's node view wraps its `.bn-block-content`.
+    return dom instanceof HTMLElement && (dom === target || dom.contains(target));
+  });
+  if (nodePos === undefined) return false;
+  const node = doc.nodeAt(nodePos)!;
+  const r = target.getBoundingClientRect();
+  const style = getComputedStyle(target);
+  const dir = event.clientY < r.top + parseFloat(style.paddingTop) ? -1 : event.clientY >= r.bottom - parseFloat(style.paddingBottom) ? 1 : 0;
+  if (!dir) return false;
+  const $edge = doc.resolve(dir < 0 ? nodePos : nodePos + node.nodeSize);
+  const sel = Selection.findFrom($edge, dir, true) ?? Selection.findFrom($edge, dir < 0 ? 1 : -1, true);
+  if (!sel) return false;
+  event.preventDefault();
+  view.focus();
+  view.dispatch(view.state.tr.setSelection(sel));
+  return true;
+}
+
 /** True when `node` at `nodePos` is an atom block that is the selected node now (the click is directly on it). */
 function keepSelectedAtom(sel: Selection, node: PMNode, nodePos: number, direct: boolean): boolean {
   return direct && node.isAtom && node.type.isInGroup('blockContent') && sel instanceof NodeSelection && sel.from === nodePos;
@@ -311,46 +345,27 @@ export const atomEdgeClickPlugin = new Plugin({
       mousedown(view, event) {
         if (event.button !== 0 || event.shiftKey || event.metaKey || event.ctrlKey || event.altKey || !view.editable) return false;
         const target = event.target;
-        // A press on the selected atom block itself (not on a control inside it): ProseMirror lets
-        // the browser handle a press on a selected node (it may become a drag), and the browser
-        // puts a caret beside it; the block stays selected instead.
+        if (!(target instanceof Element) || !view.dom.contains(target)) return false;
+        // First the padding band of an atom block (selected or not): the caret beside it.
+        if (edgeOfAtom(view, event, target)) return true;
+        // A press on the selected atom block itself: ProseMirror lets the browser handle a press
+        // on a selected node (it may become a drag), and the browser puts a caret beside it; the
+        // block stays selected instead. A button, field, frame or player inside it, or a link
+        // that is a control of its own (a file's "İndir", a PDF's "Aç"), keeps its press; the
+        // linked image and the bookmark card are the block itself (⌘/Ctrl-click follows them).
         const current = view.state.selection;
-        if (current instanceof NodeSelection && current.node.isAtom && current.node.type.isInGroup('blockContent') && target instanceof Element) {
+        if (current instanceof NodeSelection && current.node.isAtom && current.node.type.isInGroup('blockContent')) {
           const dom = view.nodeDOM(current.from);
-          if (dom instanceof HTMLElement && dom.contains(target) && !target.closest('button, a[href], input, textarea, select, iframe, video, audio')) {
+          const link = target.closest('a[href]');
+          const control = target.closest('button, input, textarea, select, iframe, video, audio') || (link && !link.matches('.ern-media-link, .ern-bookmark'));
+          if (dom instanceof HTMLElement && dom.contains(target) && !control) {
             event.preventDefault();
             // The focus may be on a toolbar button; the editor takes it back, so the toolbar shows.
             if (!view.hasFocus()) view.focus();
             return true;
           }
         }
-        if (!(target instanceof HTMLElement) || !target.classList.contains('bn-block-content') || !view.dom.contains(target)) return false;
-        let at: number;
-        try {
-          at = view.posAtDOM(target, 0);
-        } catch {
-          return false;
-        }
-        const doc = view.state.doc;
-        const nodePos = [at, at - 1].find((p) => {
-          const n = p >= 0 && p < doc.content.size ? doc.nodeAt(p) : null;
-          const dom = n && n.isAtom && n.type.isInGroup('blockContent') ? view.nodeDOM(p) : null;
-          // A React block's node view wraps its `.bn-block-content`.
-          return dom instanceof HTMLElement && (dom === target || dom.contains(target));
-        });
-        if (nodePos === undefined) return false;
-        const node = doc.nodeAt(nodePos)!;
-        const r = target.getBoundingClientRect();
-        const style = getComputedStyle(target);
-        const dir = event.clientY < r.top + parseFloat(style.paddingTop) ? -1 : event.clientY >= r.bottom - parseFloat(style.paddingBottom) ? 1 : 0;
-        if (!dir) return false;
-        const $edge = doc.resolve(dir < 0 ? nodePos : nodePos + node.nodeSize);
-        const sel = Selection.findFrom($edge, dir, true) ?? Selection.findFrom($edge, dir < 0 ? 1 : -1, true);
-        if (!sel) return false;
-        event.preventDefault();
-        view.focus();
-        view.dispatch(view.state.tr.setSelection(sel));
-        return true;
+        return false;
       },
     },
   },
