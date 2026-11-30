@@ -168,12 +168,17 @@ function entityAt(s: string, i: number): RegExpExecArray | null {
   return ENTITY.exec(s);
 }
 
-/** Backslash-escapes markdown-special characters (and `|` inside GFM table cells). */
+/**
+ * Backslash-escapes markdown-special characters (and `|` inside GFM table cells). U+0000 is
+ * written as `&#0;`: SQLite's length() and substr() stop at a NUL, so the D1 markdown copy
+ * (read in parts by MCP fetch) must never hold one.
+ */
 export function escapeText(s: string, pipe = false): string {
   let out = '';
   for (let i = 0; i < s.length; i++) {
     const c = s[i]!;
-    if ('\\*_~`[]<>$#{'.includes(c) || (pipe && c === '|')) out += '\\' + c;
+    if (c === '\u0000') out += NUL_REF;
+    else if ('\\*_~`[]<>$#{'.includes(c) || (pipe && c === '|')) out += '\\' + c;
     else if (c === '&' && entityAt(s, i)) out += '\\&';
     else out += c;
   }
@@ -196,9 +201,13 @@ export function keepEdgeSpace(s: string): string {
 }
 const ref = (c: string) => (c === '\t' ? '&#9;' : '&#32;');
 
+/** U+0000 in ErNation markdown (read back as U+0000, unlike HTML, which reads it as U+FFFD). */
+export const NUL_REF = '&#0;';
+
 export function decodeEntity(name: string): string | null {
   if (name[0] === '#') {
     const code = name[1] === 'x' || name[1] === 'X' ? parseInt(name.slice(2), 16) : parseInt(name.slice(1), 10);
+    if (code === 0) return '\u0000';
     return Number.isInteger(code) && code > 0 && code <= 0x10ffff ? String.fromCodePoint(code) : '�';
   }
   return NAMED[name.toLowerCase()] ?? null;
@@ -228,7 +237,7 @@ export function unescapeText(s: string): string {
 }
 
 export function escAttr(v: string): string {
-  return v.replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/`/g, '&#96;').replace(/\n/g, '&#10;').replace(/\r/g, '&#13;');
+  return v.replace(/&/g, '&amp;').replace(/\u0000/g, NUL_REF).replace(/"/g, '&quot;').replace(/`/g, '&#96;').replace(/\n/g, '&#10;').replace(/\r/g, '&#13;');
 }
 
 /** ` k="v"` for each defined value. */
@@ -329,7 +338,7 @@ function linkTarget(href: string): string {
     let out = '';
     for (let i = 0; i < href.length; i++) {
       const c = href[i]!;
-      out += chars.includes(c) || (c === '&' && entityAt(href, i)) ? '\\' + c : c;
+      out += c === '\u0000' ? NUL_REF : chars.includes(c) || (c === '&' && entityAt(href, i)) ? '\\' + c : c;
     }
     return out;
   };

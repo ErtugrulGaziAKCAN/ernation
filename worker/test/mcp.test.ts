@@ -100,6 +100,15 @@ describe('connection and discovery', () => {
     expect(res.status).toBe(400);
     const body = (await res.json()) as { jsonrpc: string; id: null; error: { code: number; message: string } };
     expect(body).toMatchObject({ jsonrpc: '2.0', id: null, error: { code: -32600 } });
+    // An array too large to be worth parsing is refused as a batch unread; a plain call goes through.
+    const huge = await SELF.fetch(`${ORIGIN}/mcp`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', accept: 'application/json, text/event-stream', 'mcp-protocol-version': '2025-06-18', authorization: `Bearer ${memberToken}` },
+      body: `  [${JSON.stringify({ ...msg(3), params: { pad: 'x'.repeat(310 * 1024) } })}]`,
+    });
+    expect(huge.status).toBe(400);
+    expect(((await huge.json()) as { error: { code: number } }).error.code).toBe(-32600);
+    expect((await rpc(memberToken, 'tools/list')).status).toBe(200);
   });
 
   it('a revoked access token and a disabled account are refused at once', async () => {
@@ -324,6 +333,32 @@ describe('page content', () => {
     expect(past).toMatchObject({ content: '', more_content: false });
     expect(past).not.toHaveProperty('next_offset');
     expect((await ok(memberToken, 'fetch', { id: (await newPage('Kısa')) })).more_content).toBe(false);
+  });
+
+  it('a NUL in the middle of a long body survives paged fetch: the parts concatenate to the whole body', async () => {
+    const id = await newPage('NUL ortada');
+    // ~160,000 characters a write in long paragraphs (few blocks: the row stays under the 1.8 MB budget).
+    const chunk = (k: number) => Array.from({ length: 160 }, (_, i) => `Satır ${k}-${i} ${'metin '.repeat(165)}`).join('\n');
+    // The second write carries U+0000 (written as &#0; in ErNation markdown, decoded into the blocks).
+    for (const md of [chunk(0), `Ortada&#0;NUL\n${chunk(1)}`, chunk(2)]) {
+      expect((await send('PUT', `/api/pages/${id}/content`, member, { mode: 'append', markdown: md })).status).toBe(200);
+    }
+    const row = (await env.DB.prepare('SELECT content_md, content_text, search_body, length(content_md) AS n FROM pages WHERE id = ?').bind(id)
+      .first<{ content_md: string; content_text: string; search_body: string; n: number }>())!;
+    expect(row.content_md).toContain('Ortada&#0;NUL');
+    for (const v of [row.content_md, row.content_text, row.search_body]) expect(v).not.toContain('\u0000');
+    expect(row.n).toBe(Array.from(row.content_md).length);
+    expect(row.n).toBeGreaterThan(400_000);
+    const got: string[] = [];
+    let offset = 0;
+    for (let n = 0; n < 10; n++) {
+      const r = await ok(memberToken, 'fetch', { id, content_offset: offset });
+      got.push(r.content);
+      if (!r.more_content) break;
+      offset = r.next_offset;
+    }
+    expect(got.length).toBeGreaterThan(1);
+    expect(got.join('')).toBe(row.content_md);
   });
 
   it('update-page append', async () => {

@@ -223,8 +223,13 @@ function writeList(blocks: Block[], depth: number, out: string[]): void {
   }
 }
 
+/**
+ * Text, labels, attributes and link targets write U+0000 as `&#0;` (read back as U+0000). Code,
+ * equations and diagrams have no escapes in markdown: a NUL there becomes U+FFFD. Either way the
+ * markdown never holds a raw NUL (SQLite's length() and substr() would stop at it).
+ */
 export function blocksToMarkdown(blocks: Block[]): string {
   const out: string[] = [];
   writeList(blocks, 0, out);
-  return out.join('\n');
+  return out.join('\n').replace(/\u0000/g, '\uFFFD');
 }

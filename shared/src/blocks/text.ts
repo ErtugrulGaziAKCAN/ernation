@@ -50,5 +50,6 @@ export function blocksToText(blocks: Block[]): string {
     }
   };
   walk(blocks);
-  return lines.join('\n');
+  // No raw NUL in content_text / search_body (SQLite string functions stop at it).
+  return lines.join('\n').replace(/\u0000/g, '');
 }

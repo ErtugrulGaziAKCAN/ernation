@@ -591,6 +591,53 @@ describe('PageRoom.writeContent (Task 4)', () => {
     });
   });
 
+  /** A D1 binding whose batches answer in turn: the first waits for `release`, later ones follow `plan` ('ok' or a thrown message). */
+  function scriptedDb(inst: PageRoom, plan: ('ok' | string)[]) {
+    const holder = inst as unknown as { env: Env };
+    const real = holder.env;
+    let release!: () => void;
+    const gate = new Promise<void>((r) => (release = r));
+    let n = 0;
+    holder.env = { ...real, DB: new Proxy(real.DB, {
+      get(target, key) {
+        if (key === 'batch') return async (st: D1PreparedStatement[]) => {
+          const step = n++;
+          if (step === 0) await gate;
+          const what = plan[step] ?? 'ok';
+          if (what !== 'ok') throw new Error(what);
+          return target.batch(st);
+        };
+        const v = Reflect.get(target, key);
+        return typeof v === 'function' ? v.bind(target) : v;
+      },
+    }) };
+    return { release, restore: () => (holder.env = real) };
+  }
+
+  it('a forced write whose own run found nothing left to copy succeeds only if an earlier queued run copied it', async () => {
+    for (const [plan, expected] of [
+      [['ok', 'ok'], { ok: true }],
+      [['ok', 'D1_ERROR: string or blob too big: SQLITE_TOOBIG'], { ok: false, code: 'content_save_retry' }],
+    ] as const) {
+      const id = await newPage(md('Önce.'));
+      const stub = await room(e, id);
+      await runInDurableObject(stub, async (inst: PageRoom) => {
+        vi.spyOn(console, 'warn').mockImplementation(() => {});
+        clientEdit(inst, ALI, (d) => writeBlocks(d, md('Ali.'), 'append'));
+        const db = scriptedDb(inst, [...plan]);
+        const a = inst.runDue(Date.now(), { force: true }); // in flight, waiting on D1
+        const b = inst.runDue(Date.now(), { force: true }); // queued: it will copy the write below
+        const w = inst.writeContent({ pageId: id, mode: 'append', markdown: 'Sunucu.', actor: BEA });
+        await new Promise((r) => setTimeout(r, 20));
+        db.release();
+        await Promise.all([a, b]);
+        expect(await w).toMatchObject(expected);
+        db.restore();
+        vi.restoreAllMocks();
+      });
+    }
+  });
+
   it('writeContent names the room itself: a direct stub works without getServerByName', async () => {
     const id = await newPage(md('Doğrudan.'));
     const direct = e.PAGE_ROOM.get(e.PAGE_ROOM.idFromName(id));

@@ -290,6 +290,8 @@ export class PageRoom extends YServer {
 
   /** Document updates applied so far (edits, server writes, undos; not the seed or a load): tells a server write whether anyone wrote after it. */
   private updates = 0;
+  /** `updates` when the statements of the last D1 copy that landed were built: what D1 holds. */
+  private copiedUpdates = 0;
 
   /** The page cannot be copied to D1 (too large, unreadable, refused): the editor shows its banner. */
   get tooLarge(): boolean {
@@ -606,6 +608,7 @@ export class PageRoom extends YServer {
       const before = c.flushedAt;
       c.d1Dirty = false;
       c.flushedAt = now;
+      const covered = this.updates;
       const statements = c.seedRejected ? null : this.d1Copy(db);
       if (statements === null) {
         tooLarge = true;
@@ -615,6 +618,7 @@ export class PageRoom extends YServer {
           await db.batch(statements);
           flushed = true;
           copy = 'written';
+          this.copiedUpdates = Math.max(this.copiedUpdates, covered);
           c.copyFailures = 0;
         } catch (e) {
           const tooBig = TOO_BIG.test(e instanceof Error ? e.message : '');
@@ -768,6 +772,9 @@ export class PageRoom extends YServer {
         if (this.updates === mark) undo.undo();
         return { ok: false, code: 'page_content_full' };
       }
+      // Nothing left to copy in this run: a run queued before it took the write along. That is
+      // success only if that copy landed and covered the write (it may have failed or been refused).
+      if (copy === 'none' && (this.clock.oversize || this.copiedUpdates < mark)) return { ok: false, code: 'content_save_retry' };
       return { ok: true, editedAt };
     } finally {
       undo.destroy();

@@ -32,6 +32,25 @@ describe('ErNation markdown', () => {
     expect(stripIds(markdownToBlocks(md, seq))).toEqual(stripIds(ALL_BLOCKS));
   });
 
+  it('U+0000 is written as &#0; and read back; markdown and plain text never carry a raw NUL', () => {
+    const blocks: Block[] = [
+      b('paragraph', [txt('önce\u0000sonra'), txt(' kalın\u0000', { bold: true })]),
+      b('heading', 'Başlık\u0000', { level: 2 }),
+      b('paragraph', [{ type: 'link', href: 'https://example.test/a\u0000b', content: [txt('bağ\u0000')] }]),
+      b('paragraph', [{ type: 'mention', props: { kind: 'user', id: 'u1', date: '', label: 'Ad\u0000Soyad' }, content: undefined }]),
+      b('image', undefined, { url: 'https://example.test/g.png', caption: 'alt\u0000yazı' }),
+    ];
+    const md = blocksToMarkdown(blocks);
+    expect(md).not.toContain('\u0000');
+    expect(md).toContain('önce&#0;sonra');
+    expect(stripIds(markdownToBlocks(md, seq))).toEqual(stripIds(blocks));
+    expect(blocksToText(blocks)).not.toContain('\u0000');
+    // Code has no escapes in markdown: a NUL there becomes U+FFFD, never a raw NUL.
+    const code = blocksToMarkdown([b('codeBlock', 'x\u0000y'), b('equation', undefined, { latex: 'a\u0000b' }), b('paragraph', [txt('k\u0000d', { code: true })])]);
+    expect(code).not.toContain('\u0000');
+    expect(code).toContain('x\uFFFDy');
+  });
+
   it('GFM written by an AI parses to the expected blocks', () => {
     const md = [
       '# Proje Planı',
