@@ -1,15 +1,25 @@
 // Walks the typed tree (no eval, no new Function: the CSP forbids both, and this also runs in the
-// browser). Every node costs one step of FORMULA_STEP_BUDGET; a text or list past its limit, or
-// a budget overrun, ends the run with too_complex. Error values pass through operators and calls.
+// browser). Every node costs one step of the run's budget (ctx.budget, FORMULA_STEP_BUDGET); a
+// text or list past its limit, or a budget overrun, ends the run with too_complex. Error values pass through operators and calls.
 // Empty acts as 0, "", [] and false; division by zero is empty.
 import type { InlineContent } from '../blocks/types';
 import type { Computed, DateValue } from '../database';
 import { formatDateValue, partsIn, utcMs } from '../database/display';
 import type { TNode } from './check';
-import { FORMULA_MAX_LIST, FORMULA_MAX_TEXT, FORMULA_STEP_BUDGET, type EvalCtx } from './types';
+import { FORMULA_MAX_LIST, FORMULA_MAX_TEXT, FORMULA_STEP_BUDGET, type EvalCtx, type StepBudget } from './types';
 
 /** Thrown to end a run with too_complex; library functions may throw it too. */
 export class TooComplex {}
+
+/** Spends `n` steps of the run's budget; past zero the run ends with too_complex. */
+export function spend(budget: StepBudget, n = 1): void {
+  if ((budget.left -= n) < 0) throw new TooComplex();
+}
+
+/** The context of one formula run, with a fresh step budget (P4-R51: one budget per run). */
+export function newEvalCtx(world: Omit<EvalCtx, 'budget'>): EvalCtx {
+  return { ...world, budget: { left: FORMULA_STEP_BUDGET } };
+}
 
 /**
  * A host stack overflow: V8 and JavaScriptCore throw RangeError "Maximum call stack size
@@ -45,8 +55,9 @@ export function pointMs(s: string, tz: string | null): number {
   return ms;
 }
 
-/** A value as text, as `+` and `format()` show it (dates in English, like Notion's output). */
+/** A value as text, as `+` and `format()` show it (dates in English, like Notion's output). Each value visited costs a step. */
 export function formatValue(v: Computed, ctx: EvalCtx): string {
+  spend(ctx.budget);
   let out: string;
   switch (v.t) {
     case 'number':
@@ -107,13 +118,14 @@ function sameDate(a: DateValue, b: DateValue): boolean {
   return a.start === b.start && (a.end ?? null) === (b.end ?? null) && (a.tz ?? null) === (b.tz ?? null);
 }
 
-/** Deep equality of two values of one type (text ignores styles). */
-export function sameValue(a: Computed, b: Computed): boolean {
+/** Deep equality of two values of one type (text ignores styles). Each pair visited costs a step. */
+export function sameValue(a: Computed, b: Computed, budget: StepBudget): boolean {
+  spend(budget);
   if (a.t !== b.t) return false;
   switch (a.t) {
     case 'list': {
       const bv = (b as typeof a).v;
-      return a.v.length === bv.length && a.v.every((x, i) => sameValue(x, bv[i]!));
+      return a.v.length === bv.length && a.v.every((x, i) => sameValue(x, bv[i]!, budget));
     }
     case 'date':
       return sameDate(a.v, (b as typeof a).v);
@@ -154,7 +166,7 @@ function zeroLike(like: Computed): Computed | null {
 }
 
 /** A comparison operator over two values, with empty taking the zero of the other side's type. */
-export function compare(op: '==' | '!=' | '<' | '<=' | '>' | '>=', a: Computed, b: Computed): Computed {
+export function compare(op: '==' | '!=' | '<' | '<=' | '>' | '>=', a: Computed, b: Computed, budget: StepBudget): Computed {
   let l = a;
   let r = b;
   if (l.t === 'empty' && r.t === 'empty') {
@@ -166,7 +178,7 @@ export function compare(op: '==' | '!=' | '<' | '<=' | '>' | '>=', a: Computed, 
     else r = zero;
   }
   if (l.t !== r.t) return typeError(l.t, r);
-  if (op === '==' || op === '!=') return { t: 'boolean', v: sameValue(l, r) === (op === '==') };
+  if (op === '==' || op === '!=') return { t: 'boolean', v: sameValue(l, r, budget) === (op === '==') };
   const c = compareValues(l, r);
   if (c === null) return typeError('number', l);
   const v = op === '<' ? c < 0 : op === '<=' ? c <= 0 : op === '>' ? c > 0 : c >= 0;
@@ -183,13 +195,13 @@ export function arith(op: '+' | '-' | '*' | '/' | '%' | '^', a: number, b: numbe
 /** Runs a checked tree. Throws TooComplex (or a stack overflow); compileFormula's run turns both into too_complex. */
 export function evaluate(tree: TNode, slotCount: number, ctx: EvalCtx): Computed {
   const slots: Computed[] = new Array<Computed>(slotCount).fill(EMPTY);
-  let steps = 0;
+  const { budget } = ctx;
 
   const num = (v: Computed): number | Computed => (v.t === 'number' ? v.v : v.t === 'empty' ? 0 : typeError('number', v));
   const truth = (v: Computed): boolean | Computed => (v.t === 'boolean' ? v.v : v.t === 'empty' ? false : typeError('boolean', v));
 
   function ev(n: TNode): Computed {
-    if (++steps > FORMULA_STEP_BUDGET) throw new TooComplex();
+    spend(budget);
     return withinLimits(step(n));
   }
 
@@ -267,7 +279,7 @@ export function evaluate(tree: TNode, slotCount: number, ctx: EvalCtx): Computed
         if (l.t === 'error') return l;
         const r = ev(n.right);
         if (r.t === 'error') return r;
-        return compare(n.op, l, r);
+        return compare(n.op, l, r, budget);
       }
       case 'logic': {
         const l = ev(n.left);

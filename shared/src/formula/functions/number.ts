@@ -2,8 +2,8 @@
 // numbers (min, max, sum, mean, median), formatNumber, and the arithmetic operators as functions.
 // A non-finite result (sqrt(-1), ln(0)) is empty, as with the operators.
 import type { Computed, FType } from '../../database';
-import { arith, concatText, TooComplex } from '../eval';
-import { FORMULA_STEP_BUDGET, type Registry } from '../types';
+import { arith, concatText, spend } from '../eval';
+import type { Registry, StepBudget } from '../types';
 import { ArgType, define, EMPTY, finite, isList, loose, num } from './util';
 
 /** Half away from zero (round(2.5) = 3, round(-2.5) = -3), to `places` decimals. */
@@ -19,13 +19,13 @@ export function roundHalfAway(x: number, places = 0): number {
 }
 
 /**
- * Numbers of the arguments, lists flattened; empty items skipped. Nested lists can share items,
- * so the count is capped (at the step budget) before it grows past what a run may touch.
+ * Numbers of the arguments, lists flattened; empty items skipped. Each node visited costs a step:
+ * nested lists can share items, so a small formula can build N³ nodes (P4-R51).
  */
-function numbers(args: Computed[]): number[] {
+function numbers(args: Computed[], budget: StepBudget): number[] {
   const out: number[] = [];
   const add = (v: Computed) => {
-    if (out.length >= FORMULA_STEP_BUDGET) throw new TooComplex();
+    spend(budget);
     if (v.t === 'number') out.push(v.v);
     else if (v.t === 'list') v.v.forEach(add);
     else if (v.t !== 'empty') throw new ArgType('number', v.t);
@@ -44,7 +44,7 @@ function aggregate(r: Registry, name: string, f: (xs: number[]) => Computed): vo
       const bad = args.find((t) => !numberish(t));
       return bad === undefined ? 'number' : fail('number', bad);
     },
-    run: (args) => f(numbers(args)),
+    run: (args, ctx) => f(numbers(args, ctx.budget)),
   });
 }
 
@@ -82,11 +82,15 @@ export function registerNumber(r: Registry): void {
   aggregate(r, 'mean', (xs) => (xs.length ? finite(xs.reduce((a, b) => a + b, 0) / xs.length) : EMPTY));
   aggregate(r, 'median', median);
 
-  // en-US grouping with up to 2 decimals: formatNumber(1234.5) = "1,234.5".
+  // en-US grouping with up to 2 decimals: formatNumber(1234.5) = "1,234.5". A value that rounds
+  // to zero prints "0", never "-0".
   define(r, 'formatNumber', {
     params: ['number'],
     returns: 'text',
-    run: ([x]) => ({ t: 'text', v: (en ??= new Intl.NumberFormat('en-US', { maximumFractionDigits: 2 })).format(num(x!)) }),
+    run: ([x]) => {
+      const v = (en ??= new Intl.NumberFormat('en-US', { maximumFractionDigits: 2 })).format(num(x!));
+      return { t: 'text', v: v === '-0' ? '0' : v };
+    },
   });
 
   // `add` is `+`: text on either side concatenates.

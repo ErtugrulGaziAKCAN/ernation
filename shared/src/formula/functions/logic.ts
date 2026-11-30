@@ -35,7 +35,7 @@ function comparison(op: '==' | '!=' | '<' | '<=' | '>' | '>=', orderedOnly: bool
       if (!sameKind(a!, b!)) return fail(typeName(a!), b!);
       return 'boolean';
     },
-    run: ([a, b]) => compare(op, a!, b!),
+    run: ([a, b], ctx) => compare(op, a!, b!, ctx.budget),
   };
 }
 

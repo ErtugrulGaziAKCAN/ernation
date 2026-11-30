@@ -4,8 +4,8 @@
 // their order after those, and empty values come last.
 import type { Computed, FType } from '../../database';
 import { unify } from '../check';
-import { pointMs, sameValue, TooComplex } from '../eval';
-import { FORMULA_MAX_LIST, type Registry } from '../types';
+import { pointMs, sameValue, spend, TooComplex } from '../eval';
+import { FORMULA_MAX_LIST, type Registry, type StepBudget } from '../types';
 import { define, EMPTY, isList, itemOf, items, num, truth } from './util';
 
 const list = (v: Computed[]): Computed => ({ t: 'list', v });
@@ -36,11 +36,15 @@ export function sortOrder(a: Computed, b: Computed): number {
   return 0;
 }
 
-/** A key equal for values `sameValue` calls equal (text styles ignored), for unique(). */
-function valueKey(v: Computed): string {
+/**
+ * A key equal for values `sameValue` calls equal (text styles ignored), for unique(). Each node
+ * visited costs a step: lists can share items, so a small formula can build N³ nodes (P4-R51).
+ */
+function valueKey(v: Computed, budget: StepBudget): string {
+  spend(budget);
   switch (v.t) {
     case 'list':
-      return `[${v.v.map(valueKey).join(',')}]`;
+      return `[${v.v.map((x) => valueKey(x, budget)).join(',')}]`;
     case 'date':
       return `date:${JSON.stringify([v.v.start, v.v.end ?? null, v.v.tz ?? null])}`;
     case 'groups':
@@ -126,11 +130,11 @@ export function registerList(r: Registry): void {
   define(r, 'unique', {
     params: [L],
     returns: ([t]) => sameList(t!),
-    run: ([l]) => {
+    run: ([l], ctx) => {
       const seen = new Set<string>();
       return list(
         items(l!).filter((item) => {
-          const k = valueKey(item);
+          const k = valueKey(item, ctx.budget);
           if (seen.has(k)) return false;
           seen.add(k);
           return true;
@@ -141,7 +145,7 @@ export function registerList(r: Registry): void {
   define(r, 'includes', {
     params: [L, 'any'],
     returns: 'boolean',
-    run: ([l, x]) => ({ t: 'boolean', v: items(l!).some((item) => sameValue(item, x!)) }),
+    run: ([l, x], ctx) => ({ t: 'boolean', v: items(l!).some((item) => sameValue(item, x!, ctx.budget)) }),
   });
 
   define(r, 'find', {

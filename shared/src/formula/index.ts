@@ -9,6 +9,7 @@ import { defaultRegistry, type Compiled, type FormulaError, type Registry, type 
 
 export * from './types';
 export { createTypeEnv } from './check';
+export { newEvalCtx } from './eval';
 export { renameInFormula } from './rename';
 export { registerFormulaFunctions };
 

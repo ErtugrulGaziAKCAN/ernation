@@ -2,7 +2,7 @@
 // relates to "Değerlendirmeler", which relates to "Notlar". The first two both have a property
 // named "Eski".
 import type { Computed, PropertyDef, Schema } from '../../src/database';
-import type { EvalCtx, EvalRow } from '../../src/formula';
+import { newEvalCtx, type EvalCtx, type EvalRow } from '../../src/formula';
 
 export const OWN = 'f0000000-0000-4000-8000-00000000000a';
 export const OTHER = 'f0000000-0000-4000-8000-00000000000b';
@@ -54,12 +54,12 @@ export type Values = Record<string, { db: string; props: Record<string, Computed
 
 export function evalCtx(values: Values = {}, rowId = ROW): EvalCtx {
   const rows = new Map<string, EvalRow>(Object.entries(values).map(([id, r]) => [id, { id, db: r.db }]));
-  return {
+  return newEvalCtx({
     row: rows.get(rowId) ?? { id: rowId, db: OWN },
     now: Date.UTC(2026, 10, 30, 9),
     tz: 'Europe/Istanbul',
     page: (id) => rows.get(id) ?? null,
     user: () => null,
     propValue: (row, propId) => values[row.id]?.props[propId] ?? { t: 'empty' },
-  };
+  });
 }

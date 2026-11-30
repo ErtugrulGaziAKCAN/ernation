@@ -76,19 +76,28 @@ function addPoint(s: string, tz: string | null, n: number, unit: Unit, ctx: Eval
     const w = wallAt(stepMs(s, tz, ctx) + n * UNIT_MS[unit], zone);
     return inRange(w) ? { s: wallText(w), tz: zone } : null;
   }
-  const k = Math.trunc(n);
-  const months = unit === 'years' ? k * 12 : unit === 'quarters' ? k * 3 : unit === 'months' ? k : 0;
-  const days = unit === 'weeks' ? k * 7 : unit === 'days' ? k : 0;
   if (!hasTime(s) || tz !== null) {
-    const w = shiftWall(parseWall(s), months, days);
+    const w = shiftBy(parseWall(s), n, unit);
     if (!inRange(w)) return null;
     return { s: hasTime(s) ? wallText(w) : dayText(w), tz };
   }
   // A UTC time moves on the calendar of the formula's zone, so "1 day later" keeps its wall time.
-  const w = shiftWall(partsIn(pointMs(s, null), ctx.tz), months, days);
+  const w = shiftBy(partsIn(pointMs(s, null), ctx.tz), n, unit);
   if (!inRange(w)) return null;
   const out = wallAt(pointMs(wallText(w), ctx.tz), null);
   return inRange(out) ? { s: wallText(out), tz: null } : null;
+}
+
+/**
+ * `w` moved by `n` calendar units, with fractions handled as day.js's add() does: days and weeks
+ * round the day count (Math.round(n × 7) for weeks); months and years set the month or year to
+ * the integer part (toward zero) of the current one plus `n`; a quarter is three months.
+ */
+function shiftBy(w: Wall, n: number, unit: Exclude<Unit, 'hours' | 'minutes'>): Wall {
+  if (unit === 'days' || unit === 'weeks') return shiftWall(w, 0, Math.round(unit === 'days' ? n : n * 7));
+  if (unit === 'years') return shiftWall(w, (Math.trunc(w.y + n) - w.y) * 12, 0);
+  const months = unit === 'quarters' ? n * 3 : n;
+  return shiftWall(w, Math.trunc(w.m - 1 + months) - (w.m - 1), 0);
 }
 
 function addDate(v: DateValue, n: number, unit: Unit, ctx: EvalCtx): Computed {
@@ -171,23 +180,24 @@ export function formatWall(w: Wall, format: string): string {
   });
 }
 
-const ISO = /^(\d{4})-(\d{2})-(\d{2})(?:[T ](\d{2}):(\d{2})(?::(\d{2})(?:\.\d+)?)?(Z|[+-]\d{2}:?\d{2})?)?$/;
+const ISO = /^(\d{4})-(\d{2})-(\d{2})(?:[T ](\d{2}):(\d{2})(?::(\d{2})(?:\.\d+)?)?(Z|[+-](\d{2}):?(\d{2}))?)?$/;
 
 /** ISO 8601 text: a day, a wall time in the formula's zone, or (with Z or an offset) an instant. */
 function parseDate(s: string, ctx: EvalCtx): Computed {
   const m = ISO.exec(s.trim());
   if (!m) return EMPTY;
   const [y, mo, d, h, mi] = [m[1], m[2], m[3], m[4], m[5]].map((x) => Number(x ?? 0)) as [number, number, number, number, number];
-  if (!validCalendar(y, mo, d, h, mi)) return EMPTY;
+  if (!validCalendar(y, mo, d, h, mi) || Number(m[6] ?? 0) > 59) return EMPTY;
   const w: Wall = { y, m: mo, d, h, mi };
   if (m[4] === undefined) return { t: 'date', v: { start: dayText(w), end: null, tz: null } };
   const offset = m[7];
   if (offset === undefined) return { t: 'date', v: { start: wallText(w), end: null, tz: ctx.tz } };
   let ms = utcMs(y, mo, d, h, mi);
   if (offset !== 'Z') {
-    const sign = offset[0] === '-' ? -1 : 1;
-    const digits = offset.slice(1).replace(':', '');
-    ms -= sign * (Number(digits.slice(0, 2)) * 60 + Number(digits.slice(2))) * 60_000;
+    // Real offsets run from -12:00 to +14:00; ±14:00 is the bound either way, minutes under 60.
+    const minutes = Number(m[8]) * 60 + Number(m[9]);
+    if (Number(m[9]) > 59 || minutes > 14 * 60) return EMPTY;
+    ms -= (offset[0] === '-' ? -1 : 1) * minutes * 60_000;
   }
   const out = wallAt(ms, null);
   return inRange(out) ? { t: 'date', v: { start: wallText(out), end: null, tz: null } } : EMPTY;

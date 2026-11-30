@@ -10,7 +10,7 @@ export const FORMULA_MAX_CHARS = 10_000;
 export const FORMULA_MAX_DEPTH = 64;
 /** Nodes on the longest root-to-leaf path of the AST (long `+` chains and method chains included). */
 export const FORMULA_MAX_HEIGHT = 1_000;
-/** AST nodes evaluated per run, lambda bodies included. */
+/** Steps per run: AST nodes evaluated (lambda bodies included), value nodes walked, regex work. */
 export const FORMULA_STEP_BUDGET = 100_000;
 export const FORMULA_MAX_TEXT = 100_000;
 export const FORMULA_MAX_LIST = 10_000;
@@ -27,9 +27,17 @@ export type TypeEnv = { db: string; schemas: ReadonlyMap<string, Schema>; propTy
 export type EvalRow = { id: string; db: string };
 
 /**
+ * The work one formula run may still do (P4-R51). Every evaluated node, every value node a
+ * function walks (sum, unique, ==, format …) and every regex machine step spends from it; past
+ * zero the run ends with too_complex.
+ */
+export type StepBudget = { left: number };
+
+/**
  * One run's world. `propValue` gives a property of a row as a Computed (stored values converted,
  * formulas and rollups evaluated on demand by the caller); `page` is null for a row the reader
- * cannot open, which then reads as empty.
+ * cannot open, which then reads as empty. Build it with `newEvalCtx` for every run: the budget
+ * belongs to one run.
  */
 export type EvalCtx = {
   row: EvalRow;
@@ -38,6 +46,7 @@ export type EvalCtx = {
   page(id: string): EvalRow | null;
   user(id: string): { name: string; email: string } | null;
   propValue(row: EvalRow, propId: string): Computed;
+  budget: StepBudget;
 };
 
 /**
