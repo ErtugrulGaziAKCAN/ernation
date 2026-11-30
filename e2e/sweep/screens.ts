@@ -517,6 +517,24 @@ export const SCREENS: Screen[] = [
     },
   },
   {
+    // Leaving a page whose edit the room has not confirmed (F2): its "sv?" questions are held back here.
+    name: 'leave-confirm',
+    who: 'owner',
+    open: async (page, ctx) => {
+      await page.routeWebSocket('**/api/rooms/**', (ws) => {
+        const server = ws.connectToServer();
+        ws.onMessage((m) => {
+          if (typeof m === 'string' && m.includes('"sv?"')) return;
+          server.send(m);
+        });
+      });
+      await menusPage(page, ctx, 'Toplantı notları burada duruyor.');
+      await page.keyboard.type(' Ek');
+      await page.keyboard.press('Control+KeyT');
+      await expect(page.getByRole('dialog', { name: ctx.m.unsynced.title })).toBeVisible();
+    },
+  },
+  {
     name: 'selection-toolbar',
     who: 'owner',
     open: async (page, ctx) => {
