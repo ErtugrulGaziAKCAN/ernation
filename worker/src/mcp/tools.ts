@@ -9,7 +9,8 @@ import type { AuthUser } from '../auth/session';
 import { appendSubpages, contentWindowStmt, ContentConflict, writeContentWithPage, writeRoomContent } from '../content/content';
 import { codePoints, cutPart, FETCH_LOOKAHEAD, FETCH_PART_CHARS, firstCutAfter } from '../content/paging';
 import type { Env } from '../env';
-import { createPages, MAX_CREATE, movePage, patchPage, restorePage, trashPage } from '../pages/write';
+import { createPages, MAX_CREATE, movePage, patchPage, restorePage, trashPage, type PageMetaOut } from '../pages/write';
+import { sendPageMeta } from '../rooms/page-room';
 import { usersJson } from '../users/routes';
 
 // The MCP connector's tools (Plan 1 Task 17, spec §8). Each one runs with the
@@ -381,7 +382,7 @@ const updateTool: ToolDef<z.ZodObject<{
     if (icon !== undefined) body.icon = icon;
     if (locked !== undefined) body.locked = locked;
     if (content === undefined) {
-      const { page } = JSON.parse(await patchPage(ctx.db, ctx.me, id, body)) as { page: PageJson };
+      const { page } = JSON.parse(await patchPage(ctx.db, ctx.me, id, body, notifyRoom(ctx, id))) as { page: PageJson };
       return { page: pageOut(ctx.origin, page) };
     }
     const fields = Object.keys(body).length > 0;
@@ -396,7 +397,7 @@ const updateTool: ToolDef<z.ZodObject<{
     };
     // Locking comes after the body is written, unlocking (and the other fields) before it.
     if (fields && locked !== true) {
-      const { page } = JSON.parse(await patchPage(ctx.db, ctx.me, id, body)) as { page: PageJson };
+      const { page } = JSON.parse(await patchPage(ctx.db, ctx.me, id, body, notifyRoom(ctx, id))) as { page: PageJson };
       const done = { page: pageOut(ctx.origin, page) };
       const r = await write(done);
       return { ...done, edited_at: iso(r.edited_at) };
@@ -406,7 +407,7 @@ const updateTool: ToolDef<z.ZodObject<{
     let page = pageOut(ctx.origin, { id: r.page.id, title: r.page.title, icon: r.page.icon, kind: r.page.kind, level, locked: r.page.locked === 1 });
     if (fields) {
       try {
-        page = pageOut(ctx.origin, (JSON.parse(await patchPage(ctx.db, ctx.me, id, body)) as { page: PageJson }).page);
+        page = pageOut(ctx.origin, (JSON.parse(await patchPage(ctx.db, ctx.me, id, body, notifyRoom(ctx, id))) as { page: PageJson }).page);
       } catch (e) {
         if (e instanceof HTTPException) throw new PartialError(e, { edited_at: iso(r.edited_at) });
         throw e;
@@ -415,6 +416,9 @@ const updateTool: ToolDef<z.ZodObject<{
     return { page, edited_at: iso(r.edited_at) };
   },
 };
+
+/** A lock change through MCP reaches the page's open editors like one from the web app. */
+const notifyRoom = (ctx: ToolCtx, id: string) => (meta: PageMetaOut) => ctx.waitUntil(sendPageMeta(ctx.env, id, meta));
 
 const moveTool: ToolDef<z.ZodObject<{ ids: z.ZodArray<typeof PAGE_ID>; parent: typeof PARENT; after: typeof AFTER }>> = {
   name: 'move-pages',

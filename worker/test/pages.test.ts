@@ -4,6 +4,7 @@ import { beforeAll, describe, expect, it } from 'vitest';
 import { levelOn } from '../src/acl/acl';
 import worker from '../src/index';
 import { aclOf, bootstrapOwner, createTeamspace, FORBIDDEN, grantsOf, insertPage, newUser, NOT_FOUND, send, type Who } from './helpers';
+import { connectRoom, until } from './room-client';
 
 let owner: Who; // workspace owner
 let alice: Who;
@@ -596,5 +597,86 @@ describe('page tree', () => {
     expect((await send('PUT', `/api/favorites/${page.id}`, alice, undefined, form)).status).toBe(415);
     expect((await send('GET', '/api/tree', null)).status).toBe(401);
     expect((await send('GET', '/api/changes', null)).status).toBe(401);
+  });
+});
+
+describe('page options (Plan 3 Task 5)', () => {
+  type Detail = PageOut & {
+    cover: string | null; locked: boolean; font: string; small_text: boolean; full_width: boolean;
+    edited_at: number; edited_by: string | null; trashed_at: number | null;
+  };
+  const changeCount = async () => (await env.DB.prepare('SELECT COUNT(*) AS n FROM changes').first<{ n: number }>())!.n;
+  const seq = async () => (await env.DB.prepare(`SELECT value FROM meta WHERE key = 'seq'`).first<{ value: string }>())!.value;
+
+  it('GET /api/pages/:id returns cover, lock and page options', async () => {
+    const page = await create(alice, inTs(), { title: 'Seçenekli', icon: '🎨' });
+    expect((await patch(alice, page.id, { cover: 'gradient:2', locked: true })).status).toBe(200);
+    const r = await api(bob, 'GET', `/api/pages/${page.id}`);
+    expect(r.status, r.text).toBe(200);
+    const d = r.body.page as Detail;
+    expect(d).toEqual({
+      ...page, level: 'full', cover: 'gradient:2', locked: true, font: 'default', small_text: false, full_width: false,
+      edited_at: expect.any(Number), edited_by: alice.id, trashed_at: null,
+    });
+    // edited_at is the body's own edit time: a page whose body was never edited shows its creation.
+    const created = await env.DB.prepare('SELECT created_at FROM pages WHERE id = ?').bind(page.id).first<{ created_at: number }>();
+    expect(d.edited_at).toBe(created!.created_at);
+    expect(await api(guest, 'GET', `/api/pages/${page.id}`)).toMatchObject({ status: 404, body: NOT_FOUND });
+    expect(await api(alice, 'GET', '/api/pages/not-a-page')).toMatchObject({ status: 404, body: NOT_FOUND });
+    expect((await send('GET', `/api/pages/${page.id}`, null)).status).toBe(401);
+  });
+
+  it('PATCH font/small_text/full_width writes no changes row', async () => {
+    const page = await create(alice, inTs(), { title: 'Stil' });
+    const before = [await changeCount(), await seq()];
+    const r = await patch(alice, page.id, { font: 'serif', small_text: true, full_width: true });
+    expect(r.status, r.text).toBe(200);
+    expect(r.body.page).toMatchObject({ font: 'serif', small_text: true, full_width: true });
+    expect([await changeCount(), await seq()]).toEqual(before);
+    expect((await api(bob, 'GET', `/api/pages/${page.id}`)).body.page).toMatchObject({ font: 'serif', small_text: true, full_width: true });
+    expect((await patch(alice, page.id, { font: 'mono', small_text: false })).body.page).toMatchObject({ font: 'mono', small_text: false, full_width: true });
+    expect([await changeCount(), await seq()]).toEqual(before);
+    // A tree-visible field in the same body still writes its row.
+    expect((await patch(alice, page.id, { font: 'default', title: 'Stil 2' })).status).toBe(200);
+    expect(await changeCount()).toBe(before[0] as number + 1);
+    // A locked page takes options (they are view settings, not content), like Notion.
+    expect((await patch(alice, page.id, { locked: true })).status).toBe(200);
+    expect((await patch(alice, page.id, { full_width: false })).body.page).toMatchObject({ full_width: false, locked: true });
+  });
+
+  it("PATCH font:'comic' → 400 invalid_font", async () => {
+    const page = await create(alice, inTs(), { title: 'Yazı tipi' });
+    expect(await patch(alice, page.id, { font: 'comic' })).toMatchObject({ status: 400, body: { error: 'Geçersiz yazı tipi.', code: 'invalid_font' } });
+    expect((await patch(alice, page.id, { small_text: 'yes' })).status).toBe(400);
+    expect((await patch(alice, page.id, { full_width: 1 })).status).toBe(400);
+  });
+
+  it('viewer cannot PATCH options → 403', async () => {
+    const page = await create(alice, inTs(), { title: 'Salt okunur' });
+    expect((await shareWith(alice, page.id, `u:${carol.id}`, 'view')).status).toBe(200);
+    expect((await shareWith(alice, page.id, `u:${bob.id}`, 'edit_content')).status).toBe(200);
+    expect((await shareWith(alice, page.id, 'tm:' + ts, 'none')).status).toBe(200);
+    expect(await patch(carol, page.id, { font: 'serif' })).toMatchObject({ status: 403, body: FORBIDDEN });
+    expect(await patch(bob, page.id, { full_width: true })).toMatchObject({ status: 403, body: FORBIDDEN });
+    expect((await api(carol, 'GET', `/api/pages/${page.id}`)).body.page).toMatchObject({ level: 'view', font: 'default' });
+  });
+
+  it('a lock or option change reaches the open room as one meta message', async () => {
+    const page = await create(alice, inTs(), { title: 'Canlı seçenek' });
+    const client = await connectRoom(page.id, { cookie: bob.cookie });
+    await client.synced;
+    try {
+      expect((await patch(alice, page.id, { font: 'serif', small_text: true })).status).toBe(200);
+      await until(() => client.custom.some((m) => m.type === 'meta'), 3000, 'the meta message');
+      expect(client.custom.filter((m) => m.type === 'meta')).toEqual([
+        { type: 'meta', cover: null, locked: false, font: 'serif', small_text: true, full_width: false },
+      ]);
+      expect((await patch(alice, page.id, { title: 'Yalnız başlık' })).status).toBe(200);
+      expect((await patch(alice, page.id, { locked: true })).status).toBe(200);
+      await until(() => client.custom.filter((m) => m.type === 'meta').length === 2, 3000, 'the second meta message');
+      expect(client.custom.filter((m) => m.type === 'meta').at(-1)).toMatchObject({ locked: true, font: 'serif' });
+    } finally {
+      client.close();
+    }
   });
 });

@@ -33,6 +33,17 @@ export type Tree = {
   teamspaces: Teamspace[]; pages: TreePage[]; favorites: string[]; shared: string[]; epoch: string; seq: number; role?: Role; workspace?: Workspace;
 };
 export type PageFull = TreePage & { cover: string | null; locked: boolean };
+export type PageFont = 'default' | 'serif' | 'mono';
+/** GET /api/pages/:id: the page with its view options and the body's own edit time (content_edited_at, else the creation). */
+export type PageDetail = PageFull & {
+  font: PageFont;
+  small_text: boolean;
+  full_width: boolean;
+  edited_at: number;
+  edited_by: string | null;
+  trashed_at: number | null;
+};
+export type PagePatch = { title?: string; icon?: string | null; cover?: string | null; locked?: boolean; font?: PageFont; small_text?: boolean; full_width?: boolean };
 export type TrashPage = Omit<TreePage, 'position' | 'level'> & { trashed_at: number };
 export type Changes = { epoch: string; seq: number; more: boolean; changes: { seq: number; page_id: string; kind: string }[] };
 export type ParentRef = { kind: 'teamspace' | 'private' | 'page'; id: string };
@@ -149,8 +160,8 @@ export const api = {
   changes: (since: number) => request<Changes>('GET', `/api/changes?since=${since}`),
   createPage: (parent: ParentRef, opts: { title?: string; icon?: string; after?: After } = {}) =>
     request<{ page: PageFull }>('POST', '/api/pages', { parent, ...opts }).then((r) => r.page),
-  patchPage: (id: string, fields: { title?: string; icon?: string | null; cover?: string | null }) =>
-    request<{ page: PageFull }>('PATCH', `/api/pages/${id}`, fields).then((r) => r.page),
+  getPage: (id: string) => request<{ page: PageDetail }>('GET', `/api/pages/${id}`).then((r) => r.page),
+  patchPage: (id: string, fields: PagePatch) => request<{ page: PageDetail }>('PATCH', `/api/pages/${id}`, fields).then((r) => r.page),
   movePage: (id: string, parent: ParentRef, after?: After) =>
     request<{ page: PageFull }>('POST', `/api/pages/${id}/move`, after === undefined ? { parent } : { parent, after }).then((r) => r.page),
   trashPage: (id: string) => request<unknown>('DELETE', `/api/pages/${id}`),

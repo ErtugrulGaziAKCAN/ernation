@@ -6,7 +6,7 @@ import {
   checkLevel, hasFullSql, pageAccess, rankOf, rankOnPageSql, teamspaceRankSql, UUID, type PageAccess,
 } from '../acl/acl';
 import { bumpSeq, changeRows, insertChangesSql } from '../changes';
-import { pageJson } from './tree';
+import { pageDetailJson, pageJson } from './tree';
 
 // Page tree writes (spec §4, §7). Each route reads what it needs and writes in
 // as few D1 round trips as it can (one when no position has to be computed
@@ -103,6 +103,9 @@ function positionsFrom(slot: D1Result | undefined, count: number): string[] {
 
 const pageSelect = (db: D1Database, id: string, uid: string) =>
   db.prepare(`SELECT ${pageJson('p', rankOnPageSql('p', '?2'), '?2')} AS j FROM pages p WHERE p.id = ?1`).bind(id, uid);
+
+const pageDetailSelect = (db: D1Database, id: string, uid: string) =>
+  db.prepare(`SELECT ${pageDetailJson('p', rankOnPageSql('p', '?2'), '?2')} AS j FROM pages p WHERE p.id = ?1`).bind(id, uid);
 
 const pageBody = (r: D1Result | undefined) => `{"page":${(r?.results[0] as { j: string } | undefined)?.j ?? 'null'}}`;
 
@@ -221,8 +224,25 @@ export async function createPages(
   return ids.map((_, i) => (results[fields.length * 2 + 1 + i]?.results[0] as { j: string } | undefined)?.j ?? 'null');
 }
 
-/** PATCH /api/pages/:id {title?, icon?, cover?, locked?}: `edit`; a locked page takes only unlocking (with or without other fields). One D1 call. */
-export async function patchPage(db: D1Database, me: AuthUser, id: string, body: Record<string, unknown>): Promise<string> {
+/** The page fields an open editor shows besides its content; PATCH reports them to the page's room. */
+export type PageMetaOut = { cover: string | null; locked: boolean; font: string; small_text: boolean; full_width: boolean };
+
+const FONTS = new Set(['default', 'serif', 'mono']);
+
+/**
+ * PATCH /api/pages/:id {title?, icon?, cover?, locked?, font?, small_text?, full_width?}: `edit`;
+ * a locked page takes only unlocking and the view options (with or without other fields). One D1
+ * call. The view options are not in the tree: a body of only those writes no `changes` row and
+ * leaves meta.seq alone (spec §17). After a change to the cover, the lock or an option, `onMeta`
+ * gets the page's new values (the caller tells the open editors, PageRoom.pageMeta).
+ */
+export async function patchPage(
+  db: D1Database,
+  me: AuthUser,
+  id: string,
+  body: Record<string, unknown>,
+  onMeta?: (meta: PageMetaOut) => void,
+): Promise<string> {
   const sets: string[] = [];
   const params: unknown[] = [id, me.id, Date.now()];
   const set = (sql: string, ...v: unknown[]) => {
@@ -239,21 +259,55 @@ export async function patchPage(db: D1Database, me: AuthUser, id: string, body: 
     if (typeof body.locked !== 'boolean') fail(400, 'invalid_lock');
     set('locked = $1', body.locked ? 1 : 0);
   }
+  if (body.font !== undefined) {
+    if (typeof body.font !== 'string' || !FONTS.has(body.font)) fail(400, 'invalid_font');
+    set('font = $1', body.font);
+  }
+  for (const key of ['small_text', 'full_width'] as const) {
+    if (body[key] === undefined) continue;
+    if (typeof body[key] !== 'boolean') fail(400, 'invalid_request');
+    set(`${key} = $1`, body[key] ? 1 : 0);
+  }
   if (!sets.length) fail(400, 'nothing_to_change');
   const touches = body.title !== undefined || body.icon !== undefined || body.cover !== undefined;
+  const logged = touches || body.locked !== undefined;
   const unlocking = body.locked === false;
   const guard = `pages.id = ?1 AND pages.trashed_at IS NULL AND ${rankOnPageSql('pages', '?2')} >= ${EDIT}
     AND (pages.locked = 0 OR ${touches && !unlocking ? 0 : 1})`;
-  const { access, extra } = await pageAccess(db, me, id, [
-    prep(db, insertChangesSql(`SELECT id AS page_id, 'update' AS kind, acl_id, ?2 AS actor_id, ?3 AS at FROM pages WHERE ${guard}`, me), params),
-    prep(db, `UPDATE pages SET ${sets.join(', ')}, edited_by = ?2, edited_at = ?3 WHERE ${guard}`, params),
-    bumpSeq(db),
-    pageSelect(db, id, me.id),
-  ]);
+  const update = prep(db, `UPDATE pages SET ${sets.join(', ')}, edited_by = ?2, edited_at = ?3 WHERE ${guard}`, params);
+  const { access, extra } = await pageAccess(
+    db,
+    me,
+    id,
+    logged
+      ? [
+        prep(db, insertChangesSql(`SELECT id AS page_id, 'update' AS kind, acl_id, ?2 AS actor_id, ?3 AS at FROM pages WHERE ${guard}`, me), params),
+        update,
+        bumpSeq(db),
+        pageDetailSelect(db, id, me.id),
+      ]
+      : [update, pageDetailSelect(db, id, me.id)],
+  );
   const { page } = requireLive(access, 'edit');
   if (page.locked && touches && !unlocking) fail(409, 'page_locked');
-  if (!wrote(extra[1])) fail(409, 'page_conflict');
-  return pageBody(extra[3]);
+  if (!wrote(extra[logged ? 1 : 0])) fail(409, 'page_conflict');
+  const text = pageBody(extra[logged ? 3 : 1]);
+  if (onMeta && ['cover', 'locked', 'font', 'small_text', 'full_width'].some((k) => body[k] !== undefined)) {
+    const out = (JSON.parse(text) as { page: PageMetaOut | null }).page;
+    if (out) onMeta({ cover: out.cover, locked: out.locked, font: out.font, small_text: out.small_text, full_width: out.full_width });
+  }
+  return text;
+}
+
+/**
+ * GET /api/pages/:id: the page with its cover, lock, view options and the body's own edit time
+ * (pageDetailJson). `view`; a trashed page stays readable (its `trashed_at` says so, and the
+ * editor stays read-only). One D1 batch.
+ */
+export async function pageDetail(db: D1Database, me: AuthUser, id: string): Promise<string> {
+  const { access, extra } = await pageAccess(db, me, id, [pageDetailSelect(db, id, me.id)]);
+  checkLevel(access, 'view');
+  return pageBody(extra[0]);
 }
 
 /** Descendants of ?1 (not ?1 itself) through page and database parents. */

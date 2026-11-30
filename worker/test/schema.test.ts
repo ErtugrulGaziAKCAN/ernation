@@ -58,6 +58,16 @@ describe('schema', () => {
     ]);
   });
 
+  it('keeps the page style, small text and full width per page (0013)', async () => {
+    const cols = (await env.DB.prepare('SELECT name, type, "notnull" AS nn, dflt_value AS d FROM pragma_table_info(?)').bind('pages').all<{ name: string; type: string; nn: number; d: string }>()).results;
+    expect(cols.filter((c) => ['font', 'small_text', 'full_width'].includes(c.name)).map((c) => [c.name, c.type, c.nn, c.d])).toEqual([
+      ['font', 'TEXT', 1, "'default'"], ['small_text', 'INTEGER', 1, '0'], ['full_width', 'INTEGER', 1, '0'],
+    ]);
+    await page('p-font', 'x').run();
+    await expect(env.DB.prepare(`UPDATE pages SET font = 'comic' WHERE id = 'p-font'`).run()).rejects.toThrow(/CHECK/);
+    expect((await env.DB.prepare(`UPDATE pages SET font = 'serif' WHERE id = 'p-font'`).run()).success).toBe(true);
+  });
+
   it('seeds meta epoch and seq', async () => {
     const rows = await env.DB.prepare('SELECT key, value FROM meta').all<{ key: string; value: string }>();
     const m = Object.fromEntries(rows.results.map((r) => [r.key, r.value]));

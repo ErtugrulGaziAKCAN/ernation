@@ -80,5 +80,7 @@ export function parentRefOf(p: TreePage): ParentRef | null {
 
 /** Pages a user may write under: `edit` or `full`. */
 export const canEdit = (p: TreePage | undefined) => p?.level === 'edit' || p?.level === 'full';
+/** The page body: `edit_content` and above (spec §9). */
+export const canEditContent = (p: TreePage | undefined) => canEdit(p) || p?.level === 'edit_content';
 /** Move, trash: `full`. */
 export const canManage = (p: TreePage | undefined) => p?.level === 'full';

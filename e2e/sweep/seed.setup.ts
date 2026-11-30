@@ -1,5 +1,6 @@
 import { expect, test } from '@playwright/test';
-import { writeFileSync } from 'node:fs';
+import { readFileSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { apiIn, joinViaUi, MEMBER, OWNER, row, secret, sidebar } from '../helpers';
 import { GUEST, LONG_TEAMSPACE, SEED_FILE, stateFile, TITLES, type Seed } from './seed';
 
@@ -43,6 +44,15 @@ test('seed the sweep workspace', async ({ browser }) => {
   await page({ kind: 'teamspace', id: closed }, 'Kapalı Not');
   const privatePage = await page(priv, TITLES.privatePage, '🔒');
   const shared = await page(priv, TITLES.shared, '🤝');
+  // Page bodies (Plan 3): written through the page's room (PUT /api/pages/:id/content), from e2e/fixtures.
+  const body = (name: string) => readFileSync(join(__dirname, '..', 'fixtures', `${name}.md`), 'utf8');
+  const write = (id: string, markdown: string) => apiIn(owner, 'PUT', `/api/pages/${id}/content`, { mode: 'replace', markdown });
+  const editor = await page({ kind: 'teamspace', id: genel }, TITLES.editor, '📝');
+  await write(editor, body('page-editor'));
+  const locked = await page({ kind: 'teamspace', id: genel }, TITLES.locked);
+  await write(locked, body('page-locked'));
+  await apiIn(owner, 'PATCH', `/api/pages/${locked}`, { locked: true });
+  await write(shared, body('page-editor'));
   for (const title of ['Eski Taslak', 'Silinen Toplantı Notları']) {
     await apiIn(owner, 'DELETE', `/api/pages/${await page({ kind: 'teamspace', id: genel }, title)}`);
   }
@@ -102,7 +112,7 @@ test('seed the sweep workspace', async ({ browser }) => {
   await ctx.storageState({ path: stateFile('owner') });
   await memberCtx.storageState({ path: stateFile('member') });
   await guestCtx.storageState({ path: stateFile('guest') });
-  const seed: Seed = { clientId, redirect: REDIRECT, genel, closed, tree, child, plan, long, privatePage, shared };
+  const seed: Seed = { clientId, redirect: REDIRECT, genel, closed, tree, child, plan, long, privatePage, shared, editor, locked };
   writeFileSync(SEED_FILE, JSON.stringify(seed, null, 2));
   await Promise.all([ctx.close(), memberCtx.close(), guestCtx.close()]);
 });

@@ -63,6 +63,13 @@ async function seededPage(page: Page, seed: Seed, key: PageKey) {
   await expect(page.getByTestId('page-not-found')).toHaveCount(0);
 }
 
+/** A seeded page with its live body connected (the room synced) and its first line shown. */
+async function editorPage(page: Page, seed: Seed, key: PageKey, text: string) {
+  await seededPage(page, seed, key);
+  await expect(page.getByTestId('page-editor')).toHaveAttribute('data-synced', 'true', { timeout: 15_000 });
+  await expect(page.getByTestId('editor-body')).toContainText(text);
+}
+
 /** A page id nobody has: the not-found view, and no page title. */
 async function notFoundPage(page: Page) {
   await page.goto(`/p/${NO_PAGE}`);
@@ -257,6 +264,46 @@ export const SCREENS: Screen[] = [
   { name: 'page-long-title', who: 'owner', open: (page, { seed }) => seededPage(page, seed, 'long') },
   { name: 'page-private', who: 'owner', open: (page, { seed }) => seededPage(page, seed, 'privatePage') },
   { name: 'page-not-found', who: 'owner', open: (page) => notFoundPage(page) },
+
+  // ---- the page body (Plan 3 Task 5) ----
+  { name: 'page-editor', who: 'owner', open: (page, { seed }) => editorPage(page, seed, 'editor', 'Proje notları') },
+  {
+    name: 'page-editor-readonly',
+    who: 'guest',
+    open: async (page, ctx) => {
+      await editorPage(page, ctx.seed, 'shared', 'Proje notları');
+      await expect(page.getByTestId('read-only-chip')).toHaveText(ctx.m.topbar.readOnly);
+    },
+  },
+  {
+    name: 'page-locked',
+    who: 'owner',
+    open: async (page, ctx) => {
+      await editorPage(page, ctx.seed, 'locked', 'Bu not');
+      await expect(page.getByTestId('lock-banner')).toContainText(ctx.m.editor.locked);
+    },
+  },
+  {
+    name: 'page-menu-style',
+    who: 'owner',
+    open: async (page, ctx) => {
+      await editorPage(page, ctx.seed, 'editor', 'Proje notları');
+      await page.getByTestId('topbar').getByRole('button', { name: ctx.m.topbar.more }).click();
+      const menu = page.getByRole('menu', { name: TITLES.editor });
+      await expect(menu.getByRole('menuitemradio', { name: ctx.m.topbar.fonts.serif })).toBeVisible();
+      await expect(menu.getByRole('menuitemcheckbox', { name: ctx.m.topbar.smallText })).toBeVisible();
+    },
+  },
+  {
+    name: 'page-reconnecting',
+    who: 'owner',
+    open: async (page, ctx) => {
+      // Every room socket closes at once: the page keeps trying and says so.
+      await page.routeWebSocket('**/api/rooms/**', (ws) => ws.close());
+      await seededPage(page, ctx.seed, 'editor');
+      await expect(page.getByTestId('room-reconnecting')).toHaveText(ctx.m.editor.reconnecting);
+    },
+  },
   {
     name: 'icon-picker',
     who: 'owner',

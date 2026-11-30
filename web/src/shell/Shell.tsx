@@ -4,7 +4,7 @@ import { useT } from '../i18n';
 import { HomeView, NotFoundView } from '../page/StateViews';
 import { PageView } from '../page/PageView';
 import { navigate, pagePath, useRoute } from '../router';
-import { reloadMe } from '../me';
+import { reloadMe, setCurrentUser } from '../me';
 import { SettingsWindow } from '../settings/Settings';
 import { TeamspaceWindows } from '../teamspaces/TeamspaceWindows';
 import { Toasts } from '../ui/toast';
@@ -27,6 +27,7 @@ const mod = (e: KeyboardEvent) => e.metaKey || e.ctrlKey;
 export function Shell({ user }: { user: User }) {
   const m = useT();
   initTabs(user.id);
+  setCurrentUser(user);
   const route = useRoute();
   const { tabs, activeId } = useTabs();
   const tree = useTree();

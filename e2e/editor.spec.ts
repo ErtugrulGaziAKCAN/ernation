@@ -1,0 +1,259 @@
+import { expect, test, type BrowserContext, type Locator, type Page } from '@playwright/test';
+import { apiIn, createWatch, MEMBER, OWNER, signInViaUi } from './helpers';
+
+// Plan 3 Task 5: the live page editor. The owner and the member, each in their own browser,
+// edit one teamspace page together through its room (/api/rooms/:id): live text, cursor
+// labels, read-only for a viewer, offline edits that merge on reconnect, the page's style and
+// small text, the lock with "Bana aç", the cover after a reload, and an AI agent appending
+// through MCP while the page is open. e2e/serve.mjs runs the rooms on short timings.
+
+// Every new context asks /auth/me once while signed out; going offline makes the room's
+// WebSocket fail until the network is back (those lines are the browser's own).
+const { watch, errors, unexpected } = createWatch([/^(owner|member) 401 GET \/auth\/me$/]);
+const offlineNoise = /WebSocket connection to .* failed|ERR_INTERNET_DISCONNECTED/;
+
+test.describe.configure({ mode: 'serial' });
+
+let ownerCtx: BrowserContext;
+let memberCtx: BrowserContext;
+let owner: Page;
+let member: Page;
+let ts = '';
+let memberId = '';
+
+const editorOf = (page: Page) => page.getByTestId('page-editor');
+const bodyOf = (page: Page) => page.getByTestId('editor-body');
+const moreButton = (page: Page) => page.getByTestId('topbar').getByRole('button', { name: 'Sayfa seçenekleri' });
+
+async function newPage(title: string): Promise<string> {
+  return (await apiIn<{ page: { id: string } }>(owner, 'POST', '/api/pages', { parent: { kind: 'teamspace', id: ts }, title })).page.id;
+}
+
+/** Opens the page and waits until its room synced (typing starts after the first sync). */
+async function open(page: Page, id: string) {
+  await page.goto(`/p/${id}`);
+  await expect(editorOf(page)).toHaveAttribute('data-synced', 'true', { timeout: 15_000 });
+}
+
+/** Puts the caret at the end of the last block and types. */
+async function typeAtEnd(page: Page, text: string) {
+  await bodyOf(page).locator('.bn-inline-content').last().click();
+  await page.keyboard.press('End');
+  await page.keyboard.type(text);
+}
+
+async function editable(body: Locator) {
+  return (await body.getAttribute('contenteditable')) === 'true';
+}
+
+test.beforeAll(async ({ browser }) => {
+  ownerCtx = await browser.newContext({ locale: 'tr-TR', viewport: { width: 1280, height: 800 } });
+  memberCtx = await browser.newContext({ locale: 'tr-TR', viewport: { width: 1280, height: 800 } });
+  owner = await ownerCtx.newPage();
+  member = await memberCtx.newPage();
+  watch(owner, 'owner');
+  watch(member, 'member');
+  await signInViaUi(owner, OWNER);
+  await signInViaUi(member, MEMBER);
+  ts = (await apiIn<{ teamspace: { id: string } }>(owner, 'POST', '/api/teamspaces', { name: 'Canlı Ekip', access: 'open' })).teamspace.id;
+  await apiIn(member, 'POST', `/api/teamspaces/${ts}/join`, {});
+  memberId = (await apiIn<{ user: { id: string } }>(member, 'GET', '/auth/me')).user.id;
+});
+
+test.afterAll(async () => {
+  await ownerCtx.close();
+  await memberCtx.close();
+  expect(errors.filter((e) => !offlineNoise.test(e))).toEqual([]);
+  expect(unexpected()).toEqual([]);
+});
+
+test('text typed by one person appears for the other within 2 s and survives a reload of both', async () => {
+  const id = await newPage('Birlikte yazı');
+  await open(owner, id);
+  await open(member, id);
+  await typeAtEnd(owner, 'Sahipten merhaba');
+  await expect(bodyOf(member)).toContainText('Sahipten merhaba', { timeout: 2_000 });
+  await typeAtEnd(member, ' ve üyeden selam');
+  await expect(bodyOf(owner)).toContainText('Sahipten merhaba ve üyeden selam', { timeout: 2_000 });
+  // One block: neither browser started a competing first paragraph.
+  await expect(bodyOf(owner).locator('.bn-block-content')).toHaveCount(1);
+  await Promise.all([owner.reload(), member.reload()]);
+  for (const p of [owner, member]) {
+    await expect(editorOf(p)).toHaveAttribute('data-synced', 'true', { timeout: 15_000 });
+    await expect(bodyOf(p)).toContainText('Sahipten merhaba ve üyeden selam');
+  }
+  // The D1 copy (search, export, MCP) follows within the shortened flush interval.
+  await expect
+    .poll(async () => (await apiIn<{ content: string }>(owner, 'GET', `/api/pages/${id}/content`)).content, { timeout: 10_000 })
+    .toContain('Sahipten merhaba ve üyeden selam');
+});
+
+test("the other person's cursor label shows their name", async () => {
+  const id = await newPage('İmleçler');
+  await open(owner, id);
+  await open(member, id);
+  await typeAtEnd(member, 'Üye yazıyor');
+  const label = bodyOf(owner).locator('.bn-collaboration-cursor__label');
+  await expect(label).toHaveText(MEMBER.name);
+  // Shown while the person is active ("activity"), in their palette colour.
+  await expect(bodyOf(owner).locator('.bn-collaboration-cursor__base[data-active]')).toHaveCount(1);
+  const style = await bodyOf(owner).locator('.bn-collaboration-cursor__base').getAttribute('style');
+  expect(style).toMatch(/--cursor-color: var\(--[a-z]+-text\)/);
+});
+
+test('a viewer sees live text but cannot type', async () => {
+  const id = await newPage('Salt okunur not');
+  await apiIn(owner, 'PUT', `/api/pages/${id}/share`, { principal: `u:${memberId}`, level: 'view' });
+  await apiIn(owner, 'PUT', `/api/pages/${id}/share`, { principal: `tm:${ts}`, level: 'none' });
+  await open(owner, id);
+  await open(member, id);
+  await expect(member.getByTestId('read-only-chip')).toHaveText('Salt okunur');
+  await expect(owner.getByTestId('read-only-chip')).toHaveCount(0);
+  expect(await editable(bodyOf(member))).toBe(false);
+  await typeAtEnd(owner, 'Herkes okusun');
+  await expect(bodyOf(member)).toContainText('Herkes okusun', { timeout: 2_000 });
+  await bodyOf(member).click();
+  await member.keyboard.type('izinsiz');
+  await owner.waitForTimeout(500);
+  await expect(bodyOf(owner)).not.toContainText('izinsiz');
+  await expect(bodyOf(member)).not.toContainText('izinsiz');
+});
+
+test('offline edits merge after reconnecting', async () => {
+  const id = await newPage('Çevrimdışı');
+  await open(owner, id);
+  await open(member, id);
+  await typeAtEnd(owner, 'Başlangıç.');
+  await expect(bodyOf(member)).toContainText('Başlangıç.');
+  await memberCtx.setOffline(true);
+  await expect(member.getByTestId('room-reconnecting')).toHaveText(
+    'Yeniden bağlanıyor… Değişiklikleriniz bağlantı gelince kaydedilecek.',
+  );
+  await typeAtEnd(member, ' Üye çevrimdışı yazdı.');
+  await typeAtEnd(owner, ' Sahip çevrimiçi yazdı.');
+  await owner.waitForTimeout(500);
+  await expect(bodyOf(owner)).not.toContainText('Üye çevrimdışı yazdı.');
+  await memberCtx.setOffline(false);
+  for (const p of [owner, member]) {
+    await expect(bodyOf(p)).toContainText('Üye çevrimdışı yazdı.', { timeout: 10_000 });
+    await expect(bodyOf(p)).toContainText('Sahip çevrimiçi yazdı.', { timeout: 10_000 });
+  }
+  await expect(member.getByTestId('room-reconnecting')).toHaveCount(0);
+});
+
+test('Style Serif and Small text apply for both people without reload', async () => {
+  const id = await newPage('Stilli sayfa');
+  await open(owner, id);
+  await open(member, id);
+  await typeAtEnd(owner, 'Yazı tipi denemesi');
+  await moreButton(owner).click();
+  const menu = owner.getByRole('menu');
+  await menu.getByRole('menuitemradio', { name: /Serif/ }).click();
+  await menu.getByRole('menuitemcheckbox', { name: 'Küçük metin' }).click();
+  await owner.keyboard.press('Escape');
+  for (const p of [owner, member]) {
+    const frame = p.getByTestId('page-frame');
+    await expect(frame).toHaveAttribute('data-font', 'serif');
+    await expect(frame).toHaveClass(/small-text/);
+    await expect(p.getByTestId('page-title')).toHaveCSS('font-family', /Source Serif 4/);
+    await expect(bodyOf(p).locator('.bn-inline-content').first()).toHaveCSS('font-family', /Source Serif 4/);
+    await expect(bodyOf(p).locator('.bn-inline-content').first()).toHaveCSS('font-size', '14px');
+  }
+  // Stored on the page: a reload keeps it.
+  await member.reload();
+  await expect(member.getByTestId('page-frame')).toHaveAttribute('data-font', 'serif');
+  await expect(editorOf(member)).toHaveAttribute('data-synced', 'true', { timeout: 15_000 });
+  await moreButton(owner).click();
+  await owner.getByRole('menu').getByRole('menuitemradio', { name: /Mono/ }).click();
+  await owner.keyboard.press('Escape');
+  await expect(member.getByTestId('page-frame')).toHaveAttribute('data-font', 'mono');
+});
+
+test('a locked page is read-only until "Bana aç"; the other person stays locked', async () => {
+  const id = await newPage('Kilitli sayfa');
+  await open(owner, id);
+  await open(member, id);
+  await typeAtEnd(owner, 'Kilitten önce');
+  await moreButton(owner).click();
+  await owner.getByRole('menu').getByRole('menuitem', { name: 'Sayfayı kilitle' }).click();
+  await owner.keyboard.press('Escape');
+  for (const p of [owner, member]) {
+    await expect(p.getByTestId('lock-banner')).toContainText('Bu sayfa kilitli.');
+    await expect.poll(() => editable(bodyOf(p))).toBe(false);
+  }
+  await member.getByTestId('lock-banner').getByRole('button', { name: 'Bana aç' }).click();
+  await expect(member.getByTestId('lock-banner')).toHaveCount(0);
+  await expect.poll(() => editable(bodyOf(member))).toBe(true);
+  await typeAtEnd(member, ' ve kilitliyken üye');
+  await expect(bodyOf(owner)).toContainText('Kilitten önce ve kilitliyken üye', { timeout: 2_000 });
+  await expect(owner.getByTestId('lock-banner')).toBeVisible();
+  expect(await editable(bodyOf(owner))).toBe(false);
+  // A reload ends "Bana aç" (it lives in the tab's memory only).
+  await member.reload();
+  await expect(member.getByTestId('lock-banner')).toBeVisible();
+  await expect(editorOf(member)).toHaveAttribute('data-synced', 'true', { timeout: 15_000 });
+  // "Herkese aç" unlocks the page for everyone, live.
+  await owner.getByTestId('lock-banner').getByRole('button', { name: 'Herkese aç' }).click();
+  for (const p of [owner, member]) {
+    await expect(p.getByTestId('lock-banner')).toHaveCount(0);
+    await expect.poll(() => editable(bodyOf(p))).toBe(true);
+  }
+});
+
+test('cover set by one person shows after a reload', async () => {
+  const id = await newPage('Kapaklı sayfa');
+  await open(owner, id);
+  await open(member, id);
+  await owner.locator('.page-header').hover();
+  await owner.getByRole('button', { name: 'Kapak ekle' }).click();
+  await expect(owner.getByTestId('page-cover')).toBeVisible();
+  // Live for the other person, and stored: both reloads keep it.
+  await expect(member.getByTestId('page-cover')).toBeVisible();
+  await Promise.all([owner.reload(), member.reload()]);
+  for (const p of [owner, member]) await expect(p.getByTestId('page-cover')).toBeVisible();
+  // Taken away again by the other person, live.
+  await expect(editorOf(owner)).toHaveAttribute('data-synced', 'true', { timeout: 15_000 });
+  await member.locator('.page-cover').hover();
+  await member.getByRole('button', { name: 'Kaldır' }).click();
+  await expect(owner.getByTestId('page-cover')).toHaveCount(0);
+});
+
+test('an agent token appends text through MCP update-page while the page is open; it appears without reload', async () => {
+  const id = await newPage('Ajanlı sayfa');
+  await open(member, id);
+  await typeAtEnd(member, 'Üyenin satırı');
+  const { token } = await apiIn<{ token: string }>(owner, 'POST', '/api/tokens', { label: 'Editör ajanı' });
+  const res = await owner.request.post('/mcp', {
+    headers: { authorization: `Bearer ${token}`, accept: 'application/json, text/event-stream', 'content-type': 'application/json', 'mcp-protocol-version': '2025-06-18' },
+    data: {
+      jsonrpc: '2.0',
+      id: 1,
+      method: 'tools/call',
+      params: { name: 'update-page', arguments: { id, content: { mode: 'append', markdown: 'Ajanın eklediği satır' } } },
+    },
+  });
+  expect(res.status()).toBe(200);
+  const text = await res.text();
+  expect(text).not.toContain('"isError":true');
+  await expect(bodyOf(member)).toContainText('Ajanın eklediği satır', { timeout: 5_000 });
+  await expect(bodyOf(member)).toContainText('Üyenin satırı');
+});
+
+test('access taken away while the page is open shows the no-access state, with no reconnect loop', async () => {
+  // A page of a closed teamspace the member is not in, shared with them alone.
+  const closed = (await apiIn<{ teamspace: { id: string } }>(owner, 'POST', '/api/teamspaces', { name: 'Kapalı Oda', access: 'closed' })).teamspace.id;
+  const id = (await apiIn<{ page: { id: string } }>(owner, 'POST', '/api/pages', { parent: { kind: 'teamspace', id: closed }, title: 'Erişimi kalkan sayfa' })).page.id;
+  await apiIn(owner, 'PUT', `/api/pages/${id}/share`, { principal: `u:${memberId}`, level: 'edit' });
+  await open(member, id);
+  await expect(member.getByTestId('read-only-chip')).toHaveCount(0);
+  const sockets: string[] = [];
+  member.on('websocket', (ws) => sockets.push(ws.url()));
+  await apiIn(owner, 'PUT', `/api/pages/${id}/share`, { principal: `u:${memberId}`, level: 'none' });
+  // The room rechecks on the member's next message once ROOM_RECHECK_MS (2 s here) passed.
+  await member.waitForTimeout(2_200);
+  await typeAtEnd(member, 'son yazı');
+  await expect(member.getByText('Bu sayfaya erişiminiz kalmadı.').or(member.getByText('Sayfa bulunamadı.'))).toBeVisible({ timeout: 10_000 });
+  await member.waitForTimeout(3_000);
+  expect(sockets).toEqual([]);
+  await expect(member.getByTestId('room-reconnecting')).toHaveCount(0);
+});

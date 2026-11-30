@@ -15,6 +15,8 @@ export const TITLES = {
   long: LONG_TITLE,
   privatePage: 'Özel Not',
   shared: 'Paylaşılan Not',
+  editor: 'Proje Notları',
+  locked: 'Kilitli Not',
 } as const;
 export type PageKey = keyof typeof TITLES;
 
@@ -30,6 +32,8 @@ export type Seed = {
   long: string;
   privatePage: string;
   shared: string;
+  editor: string;
+  locked: string;
 };
 
 const STATE = join(__dirname, '..', '.state');

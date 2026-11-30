@@ -5,7 +5,8 @@ import { jsonBody, requireJson } from '../auth/http';
 import { requireUser } from '../auth/session';
 import { changesBody } from '../changes';
 import { treeBody, trashBody } from './tree';
-import { createPage, deleteFavorite, movePage, patchPage, putFavorite, restorePage, trashPage } from './write';
+import { sendPageMeta } from '../rooms/page-room';
+import { createPage, deleteFavorite, movePage, pageDetail, patchPage, putFavorite, restorePage, trashPage } from './write';
 
 const MAX_BODY = 8192;
 
@@ -33,9 +34,12 @@ pages.post('/', async (c) => {
   }
   return jsonText(c, text, 201);
 });
+pages.get('/:id', async (c) => jsonText(c, await pageDetail(c.env.DB, await requireUser(c), c.req.param('id'))));
 pages.patch('/:id', async (c) => {
   const me = await requireUser(c);
-  return jsonText(c, await patchPage(c.env.DB, me, c.req.param('id'), await body(c)));
+  const id = c.req.param('id');
+  // A new cover, lock or view option reaches the page's open editors after the response.
+  return jsonText(c, await patchPage(c.env.DB, me, id, await body(c), (meta) => c.executionCtx.waitUntil(sendPageMeta(c.env, id, meta))));
 });
 pages.delete('/:id', async (c) => c.json(await trashPage(c.env.DB, await requireUser(c), c.req.param('id'))));
 pages.post('/:id/move', async (c) => {

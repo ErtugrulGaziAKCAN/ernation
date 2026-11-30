@@ -115,6 +115,9 @@ test('the owner shares a private page with a member at "Yorum yapabilir"; it sho
   await row(member, SHARED).locator('> .row').click();
   await expect(titleBox(member)).toHaveText(SHARED);
   await expect(titleBox(member)).toHaveAttribute('contenteditable', 'false');
+  // The live body is connected (read-only for "Yorum yapabilir"): the next test takes the access away from an open room.
+  await expect(member.getByTestId('page-editor')).toHaveAttribute('data-synced', 'true', { timeout: 15_000 });
+  await expect(member.getByTestId('read-only-chip')).toBeVisible();
   // Read-only menu for the member: the dialog takes focus, their own row has no picker; Escape gives focus back to Paylaş.
   await openShare(member);
   await expect(shareMenu(member)).toBeFocused();

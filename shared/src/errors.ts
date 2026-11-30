@@ -134,6 +134,7 @@ export const ERRORS = {
   title_too_long: 'Başlık en fazla {max} karakter olabilir.',
   invalid_cover: 'Geçersiz kapak.',
   invalid_lock: 'Geçersiz kilit değeri.',
+  invalid_font: 'Geçersiz yazı tipi.',
   nothing_to_change: 'Değiştirilecek bir alan yok.',
 
   // Page rooms (live editing)

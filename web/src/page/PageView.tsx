@@ -1,5 +1,5 @@
 import { Image, Smile } from 'lucide-react';
-import { useEffect, useRef, useState } from 'react';
+import { lazy, Suspense, useEffect, useRef, useState } from 'react';
 import { api, type TreePage } from '../api';
 import { useT } from '../i18n';
 import { consumeFocusTitle, setIcon } from '../shell/actions';
@@ -9,37 +9,35 @@ import { toast } from '../ui/toast';
 import { CoverPicker } from './CoverPicker';
 import { coverStyle, randomCover } from './covers';
 import { EmojiPicker, randomEmoji } from './EmojiPicker';
-import { fullWidthPages } from './page-prefs';
+import { LockBanner } from './LockBanner';
+import { bodyEditable, loadPage, savePage, usePageState } from './page-state';
 
-// A page: cover, icon, editable title (placeholder "Adsız"). The body editor
-// arrives with Plan 4. "Simge ekle" shows on hover, like Notion; "Kapak ekle"
-// is hidden until Plan 4's page read returns the cover (ADD_COVER).
+// A page: cover, icon, editable title (placeholder "Adsız") and the live body editor. Cover,
+// lock and the view options (Stil, Küçük metin, Tam genişlik) come from GET /api/pages/:id and
+// follow the room's `meta` messages; "Simge ekle" and "Kapak ekle" show on hover, like Notion.
+// The editor is its own chunk: the shell does not load BlockNote until a page opens.
 
+const PageEditor = lazy(() => import('../editor/PageEditor'));
 const SAVE_MS = 300;
-/** "Kapak ekle" waits for Plan 4: covers are saved, but no read returns them yet (GET /api/tree has none), so a reload loses them on screen. */
-const ADD_COVER = false as boolean;
-
-/** Covers set in this session (GET /api/tree does not carry covers; Plan 4's page read will). */
-const covers = new Map<string, string | null>();
 
 export function PageView({ page }: { page: TreePage }) {
   const m = useT();
-  const editable = canEdit(page);
-  const fullWidth = !!fullWidthPages.use()[page.id];
-  const [cover, setCover] = useState<string | null>(covers.get(page.id) ?? null);
+  const state = usePageState(page.id);
+  const detail = state.detail;
+  const locked = !!detail?.locked;
+  // Title, icon and cover need `edit`; a locked page keeps them until it is unlocked for everyone.
+  const editable = canEdit(page) && !locked && !detail?.trashed_at;
+  const cover = detail?.cover ?? null;
   const [picker, setPicker] = useState<{ kind: 'emoji' | 'cover'; anchor: HTMLElement } | null>(null);
 
-  useEffect(() => setCover(covers.get(page.id) ?? null), [page.id]);
+  useEffect(() => {
+    void loadPage(page.id);
+  }, [page.id]);
 
-  const changeCover = async (next: string | null) => {
-    covers.set(page.id, next);
-    setCover(next);
-    try {
-      await api.patchPage(page.id, { cover: next });
-    } catch (e) {
-      toast((e as Error).message);
-    }
-  };
+  const changeCover = (next: string | null) => void savePage(page.id, { cover: next });
+  const frame = ['page-frame', detail?.full_width && 'full', detail && detail.font !== 'default' && `font-${detail.font}`, detail?.small_text && 'small-text']
+    .filter(Boolean)
+    .join(' ');
 
   return (
     <div className="page-scroll" data-testid="page-view">
@@ -50,14 +48,14 @@ export function PageView({ page }: { page: TreePage }) {
               <button type="button" className="cover-button" onClick={(e) => setPicker({ kind: 'cover', anchor: e.currentTarget })}>
                 {m.page.changeCover}
               </button>
-              <button type="button" className="cover-button" onClick={() => void changeCover(null)}>
+              <button type="button" className="cover-button" onClick={() => changeCover(null)}>
                 {m.page.removeCover}
               </button>
             </div>
           )}
         </div>
       )}
-      <div className={`page-frame${fullWidth ? ' full' : ''}`}>
+      <div className={frame} data-testid="page-frame" data-font={detail?.font ?? 'default'}>
         <div className="page-column" data-testid="page-column">
           <div className={`page-header${cover ? ' has-cover' : ''}${page.icon ? ' has-icon' : ''}`}>
             {page.icon && (
@@ -78,8 +76,8 @@ export function PageView({ page }: { page: TreePage }) {
                     <Smile size={16} /> {m.page.addIcon}
                   </button>
                 )}
-                {ADD_COVER && !cover && (
-                  <button type="button" className="page-control" onClick={() => void changeCover(randomCover())}>
+                {detail && !cover && (
+                  <button type="button" className="page-control" onClick={() => changeCover(randomCover())}>
                     <Image size={16} /> {m.page.addCover}
                   </button>
                 )}
@@ -87,13 +85,20 @@ export function PageView({ page }: { page: TreePage }) {
             )}
             <PageTitle page={page} editable={editable} />
           </div>
-          <div className="page-body" />
+          <div className="page-body" data-testid="page-body">
+            {detail && locked && !state.unlocked && <LockBanner page={detail} />}
+            {detail && (
+              <Suspense fallback={null}>
+                <PageEditor page={page} detail={detail} editable={bodyEditable(page, state)} />
+              </Suspense>
+            )}
+          </div>
         </div>
       </div>
       {picker?.kind === 'emoji' && (
         <EmojiPicker anchor={picker.anchor} hasIcon={!!page.icon} onClose={() => setPicker(null)} onPick={(v) => void setIcon(page.id, v)} />
       )}
-      {picker?.kind === 'cover' && <CoverPicker anchor={picker.anchor} onClose={() => setPicker(null)} onPick={(v) => void changeCover(v)} />}
+      {picker?.kind === 'cover' && <CoverPicker anchor={picker.anchor} onClose={() => setPicker(null)} onPick={(v) => changeCover(v)} />}
     </div>
   );
 }

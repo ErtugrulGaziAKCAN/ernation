@@ -19,11 +19,19 @@ function read(): ThemeChoice {
 }
 
 let choice: ThemeChoice = typeof window === 'undefined' ? 'system' : read();
+/** The theme on screen now (the choice, or the system's for `system`). */
+let resolved: 'light' | 'dark' = 'light';
+const resolvedListeners = new Set<() => void>();
 const media = typeof window === 'undefined' ? null : window.matchMedia('(prefers-color-scheme: dark)');
 
 function apply() {
   const dark = choice === 'dark' || (choice === 'system' && !!media?.matches);
   const root = document.documentElement;
+  const next = dark ? 'dark' : 'light';
+  if (next !== resolved) {
+    resolved = next;
+    for (const l of resolvedListeners) l();
+  }
   // Colours switch at once: hover transitions would fade rows through the old theme.
   root.classList.add('theme-switching');
   root.dataset.theme = dark ? 'dark' : 'light';
@@ -61,5 +69,17 @@ export function useThemeChoice(): ThemeChoice {
     },
     () => choice,
     () => choice,
+  );
+}
+
+/** The theme on screen ('light' or 'dark'), for components that theme themselves (the editor's menus). */
+export function useResolvedTheme(): 'light' | 'dark' {
+  return useSyncExternalStore(
+    (l) => {
+      resolvedListeners.add(l);
+      return () => resolvedListeners.delete(l);
+    },
+    () => resolved,
+    () => resolved,
   );
 }

@@ -1,0 +1,89 @@
+import { useSyncExternalStore } from 'react';
+import { api, type PageDetail, type PagePatch, type TreePage } from '../api';
+import type { PageMeta, RoomEnd, RoomStatus } from '../editor/room';
+import { errorText } from '../i18n';
+import { canEditContent } from '../shell/tree-model';
+import { toast } from '../ui/toast';
+
+// What the open page shows besides the tree row: its detail (GET /api/pages/:id: cover,
+// lock, view options), the live room's state (PageEditor writes it: connection, read-only,
+// too large, ended) and "Bana aç" (this tab only, in memory). PageView, the lazy editor and
+// the topbar's "⋯" menu share it here, so the shell does not load the editor to read it.
+
+export type RoomView = { status: RoomStatus; readonly: boolean; tooLarge: boolean; ended: RoomEnd | null };
+export type PageState = { detail: PageDetail | null; failed: boolean; room: RoomView; unlocked: boolean };
+
+const NO_ROOM: RoomView = { status: 'connecting', readonly: false, tooLarge: false, ended: null };
+const EMPTY: PageState = { detail: null, failed: false, room: NO_ROOM, unlocked: false };
+
+const states = new Map<string, PageState>();
+const listeners = new Set<() => void>();
+
+const get = (id: string): PageState => states.get(id) ?? EMPTY;
+function set(id: string, next: (s: PageState) => PageState) {
+  states.set(id, next(get(id)));
+  for (const l of [...listeners]) l();
+}
+const subscribe = (l: () => void) => {
+  listeners.add(l);
+  return () => listeners.delete(l);
+};
+
+export const pageState = (id: string): PageState => get(id);
+export const usePageState = (id: string | null): PageState => useSyncExternalStore(subscribe, () => (id ? get(id) : EMPTY), () => EMPTY);
+
+/** Reads the page's detail (on every open: another person may have changed it meanwhile). */
+export async function loadPage(id: string): Promise<void> {
+  try {
+    const detail = await api.getPage(id);
+    set(id, (s) => ({ ...s, detail, failed: false }));
+  } catch (e) {
+    set(id, (s) => ({ ...s, failed: true }));
+    toast(errorText(e));
+  }
+}
+
+/** The room sent new page fields (`meta`), or this tab saved some. */
+export function applyMeta(id: string, meta: Partial<PageMeta>) {
+  // Locked again (by anyone): this tab's "Bana aç" ends with it.
+  set(id, (s) => (s.detail ? { ...s, detail: { ...s.detail, ...meta }, unlocked: meta.locked === true && !s.detail.locked ? false : s.unlocked } : s));
+}
+
+export function setRoomView(id: string, patch: Partial<RoomView>) {
+  set(id, (s) => ({ ...s, room: { ...s.room, ...patch } }));
+}
+
+/** The editor closed: the next open starts from a fresh room state. */
+export function clearRoomView(id: string) {
+  set(id, (s) => ({ ...s, room: NO_ROOM }));
+}
+
+/** "Bana aç": this tab edits the locked page; everyone else (and a reload) stays locked. */
+export function unlockForMe(id: string) {
+  set(id, (s) => ({ ...s, unlocked: true }));
+}
+
+/** Saves cover, lock or view options: shown at once, put back if the server refuses. */
+export async function savePage(id: string, fields: PagePatch): Promise<void> {
+  const before = get(id).detail;
+  applyMeta(id, fields);
+  try {
+    const detail = await api.patchPage(id, fields);
+    set(id, (s) => ({ ...s, detail: s.detail ? { ...s.detail, ...detail } : detail }));
+  } catch (e) {
+    if (before) set(id, (s) => ({ ...s, detail: before }));
+    toast(errorText(e));
+  }
+}
+
+/**
+ * Whether this tab may type in the page body: content-write level, a live page, the room did
+ * not say read-only or end, and a locked page only after "Bana aç". The room does not enforce
+ * the lock (Notion's lock is no security control); the write right is the room's.
+ */
+export function bodyEditable(page: TreePage, s: PageState): boolean {
+  // The detail's level is the fresher read; the tree row's covers the moment before it arrives.
+  if (!s.detail || !canEditContent(page) || !canEditContent(s.detail) || s.detail.trashed_at !== null) return false;
+  if (s.room.readonly || s.room.ended) return false;
+  return !s.detail.locked || s.unlocked;
+}

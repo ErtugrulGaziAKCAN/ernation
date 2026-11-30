@@ -1,0 +1,236 @@
+import { FRAGMENT } from '@ernation/shared';
+import YProvider from 'y-partyserver/provider';
+import * as Y from 'yjs';
+
+// A page's live room (spec §9, §14): the Yjs document, the y-partyserver provider on
+// /api/rooms/<id> (the Worker checks the session or token there and the room the write
+// right), the connection state the editor shows, and the room's own messages:
+// `readonly` / `writable` (the write right changed), `too_large` (the D1 copy stopped) and
+// `meta` (cover, lock or view options changed). Close code 4403 (no access any more) and
+// 4404 (the page was deleted for good) are final: no reconnect loop. Every other close
+// reconnects with the provider's backoff; Yjs keeps the edits made meanwhile and merges
+// them when the socket is back.
+
+export type RoomStatus = 'connecting' | 'synced' | 'reconnecting';
+export type PageFont = 'default' | 'serif' | 'mono';
+export type PageMeta = { cover: string | null; locked: boolean; font: PageFont; small_text: boolean; full_width: boolean };
+export type RoomMessage = { type: 'readonly' | 'writable' | 'too_large' } | ({ type: 'meta' } & PageMeta);
+/** Why the room ended for good: the access was taken away, or the page was deleted. */
+export type RoomEnd = 'no_access' | 'deleted';
+
+/** A value that React (useSyncExternalStore) and plain code can read and follow. */
+export type Store<T> = { get(): T; subscribe(listener: () => void): () => void };
+
+export function createStore<T>(initial: T): Store<T> & { set(next: T): void } {
+  let value = initial;
+  const listeners = new Set<() => void>();
+  return {
+    get: () => value,
+    set(next) {
+      if (Object.is(next, value)) return;
+      value = next;
+      for (const l of [...listeners]) l();
+    },
+    subscribe(l) {
+      listeners.add(l);
+      return () => listeners.delete(l);
+    },
+  };
+}
+
+/** The provider events the status follows (lib0's Observable `on` / `off`) and its `disconnect`. */
+export type ProviderEvents = {
+  on(name: string, f: (...args: never[]) => void): void;
+  off(name: string, f: (...args: never[]) => void): void;
+  disconnect(): void;
+};
+
+const FINAL: Record<number, RoomEnd> = { 4403: 'no_access', 4404: 'deleted' };
+
+/**
+ * The connection state from the provider's events: `connecting` until the first sync, then
+ * `synced`; any lost socket or failed attempt after that is `reconnecting` until the next sync
+ * (a first attempt that fails is `reconnecting` too, never an endless `connecting`). A final
+ * close code stops the provider and sets `ended`; the status then stays where it was.
+ */
+export function trackStatus(provider: ProviderEvents): {
+  status: Store<RoomStatus>;
+  ended: Store<RoomEnd | null>;
+  /** The network is gone (the browser said offline): reconnecting now, before the socket's close arrives. */
+  lost(): void;
+  stop(): void;
+} {
+  const status = createStore<RoomStatus>('connecting');
+  const ended = createStore<RoomEnd | null>(null);
+  const onSync = (synced: boolean) => {
+    if (ended.get()) return;
+    if (synced) status.set('synced');
+    else if (status.get() === 'synced') status.set('reconnecting');
+  };
+  const onStatus = (e: { status?: string }) => {
+    if (!ended.get() && e?.status === 'disconnected') status.set('reconnecting');
+  };
+  const onClose = (e: { code?: number } | null) => {
+    if (ended.get()) return;
+    const end = typeof e?.code === 'number' ? FINAL[e.code] : undefined;
+    if (end) {
+      ended.set(end);
+      provider.disconnect();
+      return;
+    }
+    status.set('reconnecting');
+  };
+  provider.on('sync', onSync as never);
+  provider.on('status', onStatus as never);
+  provider.on('connection-close', onClose as never);
+  return {
+    status,
+    ended,
+    lost() {
+      if (!ended.get()) status.set('reconnecting');
+    },
+    stop() {
+      provider.off('sync', onSync as never);
+      provider.off('status', onStatus as never);
+      provider.off('connection-close', onClose as never);
+    },
+  };
+}
+
+const FONTS = new Set<string>(['default', 'serif', 'mono']);
+
+/** A `__YPS:` custom message from the room, checked; anything else is null (and ignored). */
+export function parseRoomMessage(text: string): RoomMessage | null {
+  let v: unknown;
+  try {
+    v = JSON.parse(text);
+  } catch {
+    return null;
+  }
+  if (!v || typeof v !== 'object' || Array.isArray(v)) return null;
+  const m = v as Record<string, unknown>;
+  if (m.type === 'readonly' || m.type === 'writable' || m.type === 'too_large') return { type: m.type };
+  if (m.type !== 'meta') return null;
+  const { cover, locked, font, small_text, full_width } = m;
+  if ((cover !== null && typeof cover !== 'string') || typeof locked !== 'boolean' || typeof font !== 'string' || !FONTS.has(font)) return null;
+  if (typeof small_text !== 'boolean' || typeof full_width !== 'boolean') return null;
+  return { type: 'meta', cover, locked, font: font as PageFont, small_text, full_width };
+}
+
+export type Room = {
+  doc: Y.Doc;
+  provider: YProvider;
+  fragment: Y.XmlFragment;
+  status: Store<RoomStatus>;
+  ended: Store<RoomEnd | null>;
+  onCustom(cb: (msg: RoomMessage) => void): () => void;
+  destroy(): void;
+};
+
+/**
+ * The room's WebSocket. When the network goes away, the browser can hold a dead socket "open"
+ * and fire its close event only once the network is back (or later): `drop()` reports it
+ * closed at once, so the provider starts its reconnect attempts, and anything the old socket
+ * does afterwards is ignored (a late real close must not clear the provider's new socket).
+ */
+class RoomSocket extends WebSocket {
+  #dropped = false;
+
+  override addEventListener(type: string, listener: EventListenerOrEventListenerObject | null, options?: boolean | AddEventListenerOptions): void {
+    if (!listener) return;
+    const call = (e: Event) => {
+      if (this.#dropped && !(e as Event & { forced?: boolean }).forced) return;
+      if (typeof listener === 'function') listener.call(this, e);
+      else listener.handleEvent(e);
+    };
+    super.addEventListener(type, call, options);
+  }
+
+  drop(): void {
+    if (this.#dropped || this.readyState === WebSocket.CLOSED) return;
+    this.#dropped = true;
+    try {
+      this.close();
+    } catch {
+      // closing already
+    }
+    const event = Object.assign(new CloseEvent('close', { code: 1006, reason: 'offline' }), { forced: true });
+    this.dispatchEvent(event);
+  }
+}
+
+/**
+ * Runs `make` while `window` takes no `unload` listener: the provider registers one, which
+ * Chrome no longer allows ("Permissions policy violation: unload is not allowed"; the event
+ * is deprecated and breaks the back/forward cache). `pagehide` takes its place.
+ */
+function withoutUnloadListener<T>(make: () => T): T {
+  const add = window.addEventListener;
+  const own = Object.hasOwn(window, 'addEventListener');
+  window.addEventListener = function (this: Window, type: string, ...rest: unknown[]) {
+    if (type === 'unload') return;
+    return (add as (...a: unknown[]) => void).call(this, type, ...rest);
+  } as typeof window.addEventListener;
+  try {
+    return make();
+  } finally {
+    if (own) window.addEventListener = add;
+    else delete (window as { addEventListener?: unknown }).addEventListener;
+  }
+}
+
+/** Opens the page's room: connects at once and keeps reconnecting until destroyed or ended. */
+export function openRoom(pageId: string): Room {
+  const doc = new Y.Doc();
+  const provider = withoutUnloadListener(
+    () =>
+      new YProvider(location.host, pageId, doc, {
+        prefix: '/api/rooms/' + pageId,
+        protocol: location.protocol === 'https:' ? 'wss' : 'ws',
+        // Only the server syncs: another tab of this browser may be read-only or locked.
+        disableBc: true,
+        WebSocketPolyfill: RoomSocket,
+        // A refused upgrade (access gone while away, page deleted) cannot be told apart from a
+        // network failure in the browser: attempts back off to one per 30 s, not 2.5 s, so a
+        // forgotten tab does not spend the free plan's daily requests.
+        maxBackoffTime: 30_000,
+      }),
+  );
+  // The provider's goodbye to the room (its presence leaves at once) on the page's way out.
+  window.addEventListener('pagehide', provider._unloadHandler);
+  const { status, ended, lost, stop } = trackStatus(provider as unknown as ProviderEvents);
+  const listeners = new Set<(msg: RoomMessage) => void>();
+  const onMessage = (text: string) => {
+    const msg = parseRoomMessage(text);
+    if (msg) for (const l of [...listeners]) l(msg);
+  };
+  provider.on('custom-message', onMessage);
+  // A socket the network dropped can stay "open" for a long time: going offline says so at
+  // once and closes it (its close event can wait for the network), so edits stay in the local
+  // document; the provider retries with its backoff and the next sync merges them.
+  const onOffline = () => {
+    lost();
+    (provider.ws as RoomSocket | null)?.drop();
+  };
+  window.addEventListener('offline', onOffline);
+  return {
+    doc,
+    provider,
+    fragment: doc.getXmlFragment(FRAGMENT),
+    status,
+    ended,
+    onCustom(cb) {
+      listeners.add(cb);
+      return () => listeners.delete(cb);
+    },
+    destroy() {
+      window.removeEventListener('offline', onOffline);
+      window.removeEventListener('pagehide', provider._unloadHandler);
+      provider.off('custom-message', onMessage);
+      stop();
+      listeners.clear();
+      provider.destroy();
+      doc.destroy();
+    },
+  };
+}

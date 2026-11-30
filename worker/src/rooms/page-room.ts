@@ -193,6 +193,8 @@ export class PageRoom extends YServer {
   private held = new Map<string, Uint8Array[]>();
   /** Held connections that missed a `too_large` broadcast. */
   private heldTooLarge = new Set<string>();
+  /** Held connections that missed a `meta` broadcast: the last one they missed. */
+  private heldMeta = new Map<string, string>();
 
 
   private get roomEnv(): Env {
@@ -412,6 +414,8 @@ export class PageRoom extends YServer {
     connections.forEach((c, i) => {
       const updates = this.held.get(c.id) ?? [];
       const missedTooLarge = this.heldTooLarge.delete(c.id);
+      const missedMeta = this.heldMeta.get(c.id);
+      this.heldMeta.delete(c.id);
       this.held.delete(c.id);
       if (c.readyState !== OPEN) return;
       if (results === null) {
@@ -429,6 +433,7 @@ export class PageRoom extends YServer {
       allowed.add(c.id);
       if (updates.length > 0) sendQuietly(c, updateMessage(Y.mergeUpdates(updates)));
       if (missedTooLarge) this.sendCustomMessage(c, JSON.stringify({ type: 'too_large' }));
+      if (missedMeta !== undefined) this.sendCustomMessage(c, missedMeta);
       const states = this.document.awareness.getStates();
       if (states.size > 0) {
         sendQuietly(c, awarenessMessage(awarenessProtocol.encodeAwarenessUpdate(this.document.awareness, [...states.keys()])));
@@ -781,6 +786,26 @@ export class PageRoom extends YServer {
     }
   }
 
+  /**
+   * The page's cover, lock or view options changed (PATCH /api/pages/:id, MCP update-page):
+   * every open editor gets them as one `meta` message and applies them without a reload. Only
+   * the five known fields go out. The room stores nothing: a client joining later reads them
+   * from GET /api/pages/:id. The lock is not enforced here (Notion's lock is no security
+   * control); write rights stay those of the identity.
+   */
+  pageMeta(meta: PageMeta): void {
+    const message = JSON.stringify({
+      type: 'meta',
+      cover: typeof meta.cover === 'string' ? meta.cover : null,
+      locked: meta.locked === true,
+      font: meta.font === 'serif' || meta.font === 'mono' ? meta.font : 'default',
+      small_text: meta.small_text === true,
+      full_width: meta.full_width === true,
+    });
+    this.broadcastCustomMessage(message);
+    for (const id of this.held.keys()) this.heldMeta.set(id, message); // told once their recheck passes
+  }
+
   private warnOnce(code: string, detail?: string): void {
     if (this.warned.has(code)) return;
     this.warned.add(code);
@@ -806,6 +831,21 @@ export class PageRoom extends YServer {
 /** The page's room as a plain stub: one call per RPC; only methods that name the room themselves (`writeContent`) may be called on it. */
 export function roomStub(env: Env, pageId: string): DurableObjectStub<PageRoom> {
   return env.PAGE_ROOM.get(env.PAGE_ROOM.idFromName(pageId));
+}
+
+/** What PageRoom.pageMeta broadcasts: the page fields an open editor shows besides its content. */
+export type PageMeta = { cover: string | null; locked: boolean; font: string; small_text: boolean; full_width: boolean };
+
+/**
+ * Tells the page's open editors its new cover, lock and options (run from `waitUntil` after the
+ * D1 write). A failure is logged and never fails the write: editors read them again on load.
+ */
+export async function sendPageMeta(env: Env, pageId: string, meta: PageMeta): Promise<void> {
+  try {
+    await (await room(env, pageId)).pageMeta(meta);
+  } catch (e) {
+    console.warn('ROOM_META_FAILED', pageId, errorKind(e));
+  }
 }
 
 /** The page's room, started (`onLoad` done) before RPC methods are called on it. */

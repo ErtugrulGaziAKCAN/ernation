@@ -34,6 +34,8 @@ export default defineConfig({
     { name: 'mcp', testMatch: 'mcp.spec.ts', dependencies: ['i18n'], use: { ...devices['Desktop Chrome'], viewport: { width: 1280, height: 800 } } },
     // signup.spec.ts (plan 2, Task 4): self sign-up, approval and rejection, closing sign-up, the legal pages.
     { name: 'signup', testMatch: 'signup.spec.ts', dependencies: ['mcp'], use: { ...devices['Desktop Chrome'], viewport: { width: 1280, height: 800 } } },
+    // editor*.spec.ts (plan 3): the live page editor with two people (owner and member) in two browsers.
+    { name: 'editor', testMatch: /editor.*\.spec\.ts/, dependencies: ['signup'], use: { ...devices['Desktop Chrome'], viewport: { width: 1280, height: 800 } } },
   ],
   webServer: {
     command: 'node e2e/serve.mjs',

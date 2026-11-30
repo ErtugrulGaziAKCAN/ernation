@@ -585,6 +585,19 @@ body.resizing {
   gap: 2px;
   flex: none;
 }
+.topbar-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: var(--chip-height);
+  margin-right: 6px;
+  padding: 0 8px;
+  border-radius: var(--radius-tag);
+  background: var(--gray-bg);
+  color: var(--text-secondary);
+  font-size: var(--ui-small);
+  white-space: nowrap;
+}
 .share-button {
   height: var(--share-height);
   padding: 0 var(--share-padding-x);
@@ -604,7 +617,21 @@ body.resizing {
   overflow-y: auto;
 }
 .page-frame {
+  /* The page's view options (parity 2.5): Stil sets the font of the title and the body, Küçük metin the body size. */
+  --page-font: var(--font-sans);
+  --page-body-size: var(--body-size);
+  --page-body-line: var(--body-line);
   padding: 0 var(--full-width-padding);
+}
+.page-frame.font-serif {
+  --page-font: var(--font-serif);
+}
+.page-frame.font-mono {
+  --page-font: var(--font-mono);
+}
+.page-frame.small-text {
+  --page-body-size: var(--small-body-size);
+  --page-body-line: var(--small-body-line);
 }
 @media (max-width: 900px) {
   .page-frame {
@@ -703,6 +730,7 @@ body.resizing {
 .page-title {
   display: block;
   margin: 0;
+  font-family: var(--page-font);
   padding: 3px var(--title-padding-x);
   font-size: var(--title-size);
   line-height: var(--title-line);
@@ -721,6 +749,88 @@ body.resizing {
 .page-body {
   min-height: 240px;
   padding-top: var(--content-top);
+  padding-bottom: 30vh;
+}
+
+/* Lines above the page body: the lock (LockBanner) and the room's state (editor/StatusBanner). */
+.editor-banner {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 8px;
+  margin: 0 var(--title-padding-x) 8px;
+  padding: 6px 8px 6px 12px;
+  border-radius: var(--radius-block);
+  background: var(--gray-bg);
+  color: var(--text);
+  font-size: var(--menu-text-size);
+  line-height: 20px;
+}
+.editor-banner > svg {
+  flex: none;
+  color: var(--icon-secondary);
+}
+.lock-banner {
+  background: var(--blue-bg);
+}
+.lock-banner > svg {
+  color: var(--text);
+}
+.lock-banner-text {
+  flex: 1;
+  min-width: 0;
+}
+.lock-button {
+  height: var(--control-height-small);
+  padding: 0 8px;
+  border-radius: var(--radius-control);
+  color: var(--text);
+  font-weight: 500;
+}
+.lock-button:hover {
+  background: var(--button-hover);
+}
+
+/* The "⋯" menu's Stil row: three tiles, an "Ag" sample in each font. */
+.style-row {
+  display: flex;
+  gap: 4px;
+  padding: 2px 4px 4px;
+}
+.style-choice {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  align-items: center;
+  gap: 2px;
+  min-width: 64px;
+  padding: 6px 4px 4px;
+  border-radius: var(--radius-control);
+  color: var(--text-secondary);
+}
+.style-choice:hover {
+  background: var(--button-hover);
+}
+.style-choice.selected {
+  color: var(--link);
+}
+.style-sample {
+  color: var(--text);
+  font-size: 24px;
+  line-height: 32px;
+}
+.style-choice.selected .style-sample {
+  color: var(--link);
+}
+.style-choice.font-serif .style-sample {
+  font-family: var(--font-serif);
+}
+.style-choice.font-mono .style-sample {
+  font-family: var(--font-mono);
+}
+.style-name {
+  font-size: var(--ui-small);
+  line-height: 16px;
 }
 .home-column {
   display: flex;

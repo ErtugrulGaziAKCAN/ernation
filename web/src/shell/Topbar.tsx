@@ -1,17 +1,19 @@
-import { ChevronsRight, FileText, Lock, MoreHorizontal, MoveHorizontal, Star } from 'lucide-react';
+import { ALargeSmall, ChevronsRight, Eye, FileText, Lock, LockOpen, MoreHorizontal, MoveHorizontal, Star } from 'lucide-react';
 import { Fragment, useEffect, useState, type ReactNode } from 'react';
-import type { TreePage } from '../api';
+import type { PageDetail, PageFont, TreePage } from '../api';
 import { useT } from '../i18n';
-import { fullWidthPages, toggleFullWidth } from '../page/page-prefs';
+import { bodyEditable, savePage, usePageState } from '../page/page-state';
 import { ShareMenu } from '../share/ShareMenu';
-import { MenuItem } from '../ui/Popover';
+import { MenuDivider, MenuItem } from '../ui/Popover';
 import { openPage, setFavorite } from './actions';
 import { RowMenu } from './RowMenu';
 import { TeamspaceIcon } from './TeamspaceIcon';
 import { ancestors, rootOf, type Model } from './tree-model';
 
 // The 44 px bar above a page: breadcrumb (space / ancestors / page), then
-// Paylaş (the share menu), the favorite star and the "⋯" page menu.
+// "Salt okunur" when the body cannot be edited here, Paylaş (the share menu), the
+// favorite star and the "⋯" page menu: Stil (Varsayılan / Serif / Mono), Küçük metin,
+// Tam genişlik and the lock, for `edit` and above (parity 2.5, 2.17).
 
 export function Topbar(props: { model: Model | null; page: TreePage | null; meId: string; sidebarCollapsed: boolean; onExpandSidebar: () => void; onPeek: () => void }) {
   const m = useT();
@@ -20,7 +22,9 @@ export function Topbar(props: { model: Model | null; page: TreePage | null; meId
   const [share, setShare] = useState<HTMLElement | null>(null);
   // The share menu belongs to the page it was opened on.
   useEffect(() => setShare(null), [page?.id]);
-  const fullWidth = fullWidthPages.use();
+  const state = usePageState(page?.id ?? null);
+  const detail = state.detail;
+  const readOnly = !!page && !!detail && !bodyEditable(page, state);
   const favorite = !!page && !!model?.favorites.includes(page.id);
 
   return (
@@ -35,6 +39,11 @@ export function Topbar(props: { model: Model | null; page: TreePage | null; meId
       </nav>
       {page && (
         <div className="topbar-actions">
+          {readOnly && (
+            <span className="topbar-chip" data-testid="read-only-chip">
+              <Eye size={14} aria-hidden /> {m.topbar.readOnly}
+            </span>
+          )}
           <button
             type="button"
             className={`share-button${share ? ' open' : ''}`}
@@ -74,18 +83,51 @@ export function Topbar(props: { model: Model | null; page: TreePage | null; meId
           meId={meId}
           placement="bottom-end"
           onClose={() => setMenu(null)}
-          extra={
-            <MenuItem
-              kind="checkbox"
-              icon={<MoveHorizontal size={16} />}
-              checked={!!fullWidth[page.id]}
-              label={m.topbar.fullWidth}
-              onSelect={() => toggleFullWidth(page.id)}
-            />
-          }
+          extra={detail && (detail.level === 'edit' || detail.level === 'full') ? <PageOptions detail={detail} /> : undefined}
         />
       )}
     </header>
+  );
+}
+
+const FONTS: PageFont[] = ['default', 'serif', 'mono'];
+
+/** The "⋯" menu's page options: the style row, the two toggles and the lock (all `edit`; none writes a tree change). */
+function PageOptions({ detail }: { detail: PageDetail }) {
+  const m = useT();
+  const id = detail.id;
+  return (
+    <>
+      <div className="menu-heading" id={`style-${id}`}>
+        {m.topbar.style}
+      </div>
+      <div className="style-row" role="group" aria-labelledby={`style-${id}`}>
+        {FONTS.map((f) => (
+          <button
+            key={f}
+            type="button"
+            role="menuitemradio"
+            aria-checked={detail.font === f}
+            className={`style-choice font-${f}${detail.font === f ? ' selected' : ''}`}
+            onClick={() => void savePage(id, { font: f })}
+          >
+            <span className="style-sample" aria-hidden>
+              {m.topbar.fontSample}
+            </span>
+            <span className="style-name">{m.topbar.fonts[f]}</span>
+          </button>
+        ))}
+      </div>
+      <MenuDivider />
+      <MenuItem kind="checkbox" icon={<ALargeSmall size={16} />} checked={detail.small_text} label={m.topbar.smallText} onSelect={() => void savePage(id, { small_text: !detail.small_text })} />
+      <MenuItem kind="checkbox" icon={<MoveHorizontal size={16} />} checked={detail.full_width} label={m.topbar.fullWidth} onSelect={() => void savePage(id, { full_width: !detail.full_width })} />
+      <MenuDivider />
+      {detail.locked ? (
+        <MenuItem icon={<LockOpen size={16} />} label={m.topbar.unlockPage} onSelect={() => void savePage(id, { locked: false })} />
+      ) : (
+        <MenuItem icon={<Lock size={16} />} label={m.topbar.lockPage} onSelect={() => void savePage(id, { locked: true })} />
+      )}
+    </>
   );
 }
 
