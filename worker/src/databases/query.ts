@@ -26,7 +26,7 @@ import { addressesStmt, addressOf, type AddressRow } from './address';
 import { listableUserSql } from '../users/routes';
 import { ok, refuse, type DbResult } from './result';
 import { aclRanksStatement, catchUp, complete, levelOf, ranksOf, rowOut, setUsers, USERS_TTL_MS, type KnownPeople, type RowOut, type RowsCtx } from './rows';
-import type { View } from './schema-ops';
+import type { ActorView, View } from './schema-ops';
 import type { Caller } from './stub';
 
 // Reads of database rows inside the Workspace DO (Plan 4 Task 7): queries (filter, sort, group,
@@ -423,10 +423,49 @@ function listableOf(ctx: RowsCtx, r: D1Result | undefined): Set<string> {
 // --- loading -------------------------------------------------------------------------------------
 
 /**
- * One read batch: `pre`, the relation edges when the DO has not read them yet, the account names
- * when they are older than USERS_TTL_MS, the reader's rank on `acls`, which of `people` (whose
- * emails cached values read, P4-R67) the reader may list, and the catch-up of the databases linked
- * to `seed`; then whatever else the component needs (rows.ts `complete`).
+ * The statements of one read batch (`load` sends them, or a caller adds them to its own batch): the
+ * relation edges when the DO has not read them yet, the account names when they are older than
+ * USERS_TTL_MS, the reader's rank on `acls`, which of `people` (whose emails cached values read,
+ * P4-R67) the reader may list, and the catch-up of the databases linked to `seed`. `finish` takes
+ * their results, then reads whatever else the component of `seed` and `more` needs (rows.ts `complete`).
+ */
+function readBatch(
+  ctx: RowsCtx,
+  by: Caller,
+  seed: string[],
+  vis: Visibility,
+  opts: { acls?: Iterable<string>; people?: Iterable<string> } = {},
+): { stmts: D1PreparedStatement[]; finish(res: D1Result[], more?: string[]): Promise<{ ensured: Ensured; comp: Set<string> }> } {
+  const { store, d1 } = ctx;
+  const needEdges = !store.hasEdges();
+  const comp = needEdges ? new Set(seed) : store.component(seed);
+  const ens = store.ensureStatements([...comp]);
+  const users = Date.now() - ctx.usersAt.at > USERS_TTL_MS;
+  const asked = vis.missing(opts.acls ?? []);
+  const who = vis.missingPeople(opts.people ?? []);
+  return {
+    stmts: [
+      ...(needEdges ? [store.edgesStatement(d1)] : []),
+      ...(users ? [d1.prepare('SELECT id, name, email FROM users')] : []),
+      ...(asked.length ? [vis.statement(d1, by, asked)] : []),
+      ...(who.length ? [vis.peopleStatement(d1, by, who)] : []),
+      ...ens.stmts,
+    ],
+    async finish(res, more = []) {
+      let at = 0;
+      if (needEdges) store.setEdges((res[at++]?.results ?? []) as { src: string; type: string; dst: string | null }[]);
+      if (users) setUsers(ctx, res[at++]);
+      if (asked.length) vis.take(asked, res[at++]);
+      if (who.length) vis.takePeople(who, res[at++]);
+      const ensured = ens.apply(res.slice(at));
+      const full = await complete(ctx, ensured, comp, [...seed, ...more]);
+      return { ensured, comp: full };
+    },
+  };
+}
+
+/**
+ * One read batch: `pre`, then readBatch's statements; then whatever else the component needs.
  * `more` names databases the `pre` results revealed (their components are read too).
  */
 async function load(
@@ -436,32 +475,65 @@ async function load(
   vis: Visibility,
   opts: { pre?: D1PreparedStatement[]; acls?: Iterable<string>; people?: Iterable<string>; more?: (pre: D1Result[]) => string[] } = {},
 ): Promise<{ pre: D1Result[]; ensured: Ensured; comp: Set<string> }> {
-  const { store, d1 } = ctx;
   const pre = opts.pre ?? [];
-  const needEdges = !store.hasEdges();
-  const comp = needEdges ? new Set(seed) : store.component(seed);
-  const ens = store.ensureStatements([...comp]);
-  const users = Date.now() - ctx.usersAt.at > USERS_TTL_MS;
-  const asked = vis.missing(opts.acls ?? []);
-  const who = vis.missingPeople(opts.people ?? []);
-  const stmts = [
-    ...pre,
-    ...(needEdges ? [store.edgesStatement(d1)] : []),
-    ...(users ? [d1.prepare('SELECT id, name, email FROM users')] : []),
-    ...(asked.length ? [vis.statement(d1, by, asked)] : []),
-    ...(who.length ? [vis.peopleStatement(d1, by, who)] : []),
-    ...ens.stmts,
-  ];
-  const res = stmts.length ? await d1.batch(stmts) : [];
-  let at = pre.length;
-  if (needEdges) store.setEdges((res[at++]?.results ?? []) as { src: string; type: string; dst: string | null }[]);
-  if (users) setUsers(ctx, res[at++]);
-  if (asked.length) vis.take(asked, res[at++]);
-  if (who.length) vis.takePeople(who, res[at++]);
-  const ensured = ens.apply(res.slice(at));
+  const batch = readBatch(ctx, by, seed, vis, opts);
+  const stmts = [...pre, ...batch.stmts];
+  const res = stmts.length ? await ctx.d1.batch(stmts) : [];
   const extra = opts.more?.(res.slice(0, pre.length)) ?? [];
-  const full = await complete(ctx, ensured, comp, [...seed, ...extra]);
-  return { pre: res.slice(0, pre.length), ensured, comp: full };
+  const { ensured, comp } = await batch.finish(res.slice(pre.length), extra);
+  return { pre: res.slice(0, pre.length), ensured, comp };
+}
+
+/**
+ * The actor's view of database `dbId`'s computed values for a `change_type` (P4-R68, schema-ops
+ * `ActorView`): the masking a row read applies for them. On a warm DO the catch-up of its component
+ * and the actor's ranks and people the cached touched sets name ride in the op's read batch; a cold
+ * DO reads them when asked (the same work a read would do). Rows outside the cache (in the trash)
+ * are evaluated now, as readRows does.
+ */
+export function actorView(ctx: RowsCtx, by: Caller, dbId: string): ActorView {
+  const { store, computer } = ctx;
+  const vis = new Visibility(store);
+  let batch: ReturnType<typeof readBatch> | null = null;
+  return {
+    stmts(retyped) {
+      const db = store.get(dbId);
+      const computed = (id: string) => db?.schema.properties.some((p) => p.id === id && (p.type === 'formula' || p.type === 'rollup'));
+      if (!db || !retyped.some(computed)) return [];
+      batch = readBatch(ctx, by, [dbId], vis, { acls: aclsOf(store, db.schema, db.rows.values()), people: emailsReadOf(store, db.rows.values()) });
+      return batch.stmts;
+    },
+    async values(res, props, rows, own) {
+      vis.vouch(own.acl, own.rank);
+      const { ensured, comp } = batch ? await batch.finish(res) : await load(ctx, by, [dbId], vis);
+      await catchUp(ctx, ensured, comp, SYSTEM);
+      computer.touchAll(comp);
+      const out = new Map<string, Record<string, unknown>>();
+      const db = store.get(dbId);
+      // Nothing to mask with: every value converts as empty.
+      if (!db) return out;
+      const now = Date.now();
+      const overrides = new Map<string, Override>();
+      const picked = rows.map((r) => {
+        const cached = db.rows.get(r.id);
+        if (cached) return cached;
+        const row = rowOf(r, db.schema);
+        overrides.set(row.id, computer.evaluate(dbId, row, { now, tz: computer.tz }));
+        return row;
+      });
+      await vis.load(ctx.d1, by, aclsOf(store, db.schema, picked, overrides), emailsReadOf(store, picked, overrides));
+      for (const row of picked) {
+        const { computed } = mask(vis, store, db.schema, row, overrides.get(row.id)).row;
+        const mine: Record<string, unknown> = {};
+        for (const p of props) {
+          const v = computed[p];
+          if (v !== undefined && !(v.t === 'error' && v.code === 'restricted')) mine[p] = v;
+        }
+        out.set(row.id, mine);
+      }
+      return out;
+    },
+  };
 }
 
 // --- query input ---------------------------------------------------------------------------------

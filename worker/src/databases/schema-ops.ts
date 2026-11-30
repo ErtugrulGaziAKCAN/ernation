@@ -25,7 +25,7 @@ import {
 import { pageAccess, rankOf, rankOnPageSql, UUID } from '../acl/acl';
 import { listableUserSql } from '../users/routes';
 import { insertChangesSql, SEQ_BASE } from '../changes';
-import { parentItemOf, type DbCacheStore } from './cache';
+import { parentItemOf, ROW_COLUMNS, type DbCacheStore, type PageRowOut } from './cache';
 import { formulaCycles } from './compute';
 import { ok, refuse, type DbResult } from './result';
 import type { Caller } from './stub';
@@ -163,9 +163,7 @@ type Work = {
 type DbRead = { id: string; schema: string; views: string; version: number; title: string; trashed_at: number | null; locked: number; r: number; uid_prefix?: string | null };
 /** An account; `listable`: 1 when the actor may list it (list-users' set, P4-R64). */
 type UserRead = { id: string; name: string; email: string; listable: number | null };
-type RowRead = {
-  id: string; created_at: number; created_by: string; edited_at: number; edited_by: string; unique_num: number | null; props: string | null; computed: string | null;
-};
+type RowRead = PageRowOut;
 /** A row as the ops change it: its stored values (`props`), and the columns automatic and computed properties read. */
 type RowWork = Omit<RowRead, 'props' | 'computed'> & { props: Record<string, unknown>; computed: Record<string, unknown>; before: string; num?: number };
 
@@ -197,9 +195,26 @@ const GONE: Schema = { properties: [{ id: 'title', name: UNTITLED, type: 'title'
 export const LINKED_TYPES: ReadonlySet<PropertyType> = new Set(['relation', 'rollup', 'formula']);
 
 /**
+ * The computed values of a database's rows as the actor reads them (P4-R68; query.ts `actorView`):
+ * `change_type` from a formula or rollup converts these, so a value the actor could not read (a
+ * hidden row's title, the email of someone they may not list, a hidden page) converts as empty, and
+ * one they can read converts as if they had typed it.
+ */
+export type ActorView = {
+  /** Statements for the op's read batch, when the DO already holds the database and one of `retyped` is computed there. */
+  stmts(retyped: string[]): D1PreparedStatement[];
+  /**
+   * After the access check (`own`: the actor's rank on the database's ACL, which most rows share):
+   * per row of `rows`, the values of `props` the actor may read (a masked one is absent).
+   */
+  values(res: D1Result[], props: ReadonlySet<string>, rows: PageRowOut[], own: { acl: string; rank: number }): Promise<Map<string, Record<string, unknown>>>;
+};
+
+/**
  * Applies `ops` to database `dbId` for `by`. Reads in one D1 batch and writes in one; the cache
  * entries of every database written are updated in place (P4-R31). `onWritten` gets the
  * databases written with their new schemas (the DO recomputes their formulas and rollups).
+ * `view`: the actor's masking of computed values a `change_type` converts; without it they convert as empty.
  */
 export async function updateSchema(
   d1: D1Database,
@@ -208,6 +223,7 @@ export async function updateSchema(
   dbId: string,
   rawOps: unknown,
   onWritten?: (written: { id: string; schema: Schema }[]) => void,
+  view?: ActorView,
 ): Promise<DbResult<{ schema: Schema; views: View[]; version: number }>> {
   const list = parseOps(rawOps);
   if (!UUID.test(dbId)) return refuse(404, 'page_not_found');
@@ -250,7 +266,7 @@ export async function updateSchema(
          UNION SELECT value FROM json_each(?2))`,
     ).bind(dbId, JSON.stringify([...newTargets]), by.id),
   ];
-  const at = { dependants: -1, rows: -1, titles: -1, users: -1, prefixes: -1 };
+  const at = { dependants: -1, rows: -1, titles: -1, users: -1, prefixes: -1, view: -1 };
   if (renames || reshapes) {
     // Every database that can reach this one through relations (P4-R31: read in the op's batch,
     // cached or not). The LIKE prefilter keeps json_each off schemas that never name the id.
@@ -268,7 +284,7 @@ export async function updateSchema(
   if (needRows) {
     at.rows = extra.length;
     extra.push(
-      d1.prepare(`SELECT id, created_at, created_by, edited_at, edited_by, unique_num, props, computed FROM pages WHERE parent_id = ?1 AND kind = 'row'`).bind(dbId),
+      d1.prepare(`SELECT ${ROW_COLUMNS} FROM pages WHERE parent_id = ?1 AND kind = 'row'`).bind(dbId),
     );
   }
   if (retyped.length > 0) {
@@ -292,6 +308,14 @@ export async function updateSchema(
     extra.push(d1.prepare(`SELECT uid_prefix FROM databases WHERE page_id <> ?1 AND uid_prefix IN (SELECT value FROM json_each(?2))`).bind(dbId, JSON.stringify([...prefixes])));
   }
 
+  // A computed value the type change converts is read as the actor reads it (P4-R68); on a warm
+  // DO its catch-up and the actor's ranks ride in this batch.
+  const viewStmts = retyped.length > 0 && view ? view.stmts(retyped) : [];
+  if (viewStmts.length > 0) {
+    at.view = extra.length;
+    extra.push(...viewStmts);
+  }
+
   const { access, extra: res } = await pageAccess(d1, by, dbId, extra);
   if (!access || access.level === 'none' || access.page.trashed_at !== null) return refuse(404, 'page_not_found');
   const self = res[0]?.results[0] as DbRead | undefined;
@@ -307,10 +331,27 @@ export async function updateSchema(
     for (const d of (res[at.dependants]?.results ?? []) as DbRead[]) if (!work.has(d.id)) work.set(d.id, workOf(d));
   }
   const rows = new Map<string, RowWork>();
-  if (at.rows >= 0) {
-    for (const r of (res[at.rows]?.results ?? []) as RowRead[]) {
-      const props = parse<Record<string, unknown>>(r.props ?? '{}', {});
-      rows.set(r.id, { ...r, props, computed: parse<Record<string, unknown>>(r.computed ?? '{}', {}), before: JSON.stringify(props) });
+  const read = (at.rows >= 0 ? res[at.rows]?.results ?? [] : []) as RowRead[];
+  for (const r of read) {
+    const props = parse<Record<string, unknown>>(r.props ?? '{}', {});
+    rows.set(r.id, { ...r, props, computed: parse<Record<string, unknown>>(r.computed ?? '{}', {}), before: JSON.stringify(props) });
+  }
+  // Formulas and rollups a type change converts: each row's value as the actor reads it (P4-R68).
+  const computedRetyped = new Set(
+    list.flatMap((o) => {
+      const p = o.op === 'change_type' ? find(A.schema, o.id) : undefined;
+      return p && (p.type === 'formula' || p.type === 'rollup') ? [p.id] : [];
+    }),
+  );
+  if (computedRetyped.size > 0) {
+    const seen = view ? await view.values(at.view >= 0 ? res.slice(at.view, at.view + viewStmts.length) : [], computedRetyped, read, { acl: access.page.acl_id, rank: rankOf(access.level) }) : new Map<string, Record<string, unknown>>();
+    for (const [id, r] of rows) {
+      const mine = seen.get(id);
+      r.computed = { ...r.computed };
+      for (const p of computedRetyped) {
+        if (mine && Object.hasOwn(mine, p)) r.computed[p] = mine[p];
+        else delete r.computed[p];
+      }
     }
   }
   const titles = new Map(((at.titles >= 0 ? res[at.titles]?.results : []) as { id: string; title: string }[]).map((t) => [t.id, t.title]));

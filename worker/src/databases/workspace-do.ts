@@ -5,7 +5,7 @@ import type { Env } from '../env';
 import { DbCacheStore, type Ensured } from './cache';
 import { Computer, workspaceZone } from './compute';
 import { acceptLive, expireLive, liveMaxMs, nextExpiry, notify } from './live';
-import { presentAgentRows, presentRows, queryRows, readRows } from './query';
+import { actorView, presentAgentRows, presentRows, queryRows, readRows } from './query';
 import type { DbResult } from './result';
 import { createRows, reconcile, writeValues, type AgentWrite, type RowsCtx } from './rows';
 import { updateSchema, type View } from './schema-ops';
@@ -122,11 +122,17 @@ export class Workspace extends DurableObject {
   updateSchema(by: Caller, dbId: string, ops: unknown): Promise<DbResult<{ schema: Schema; views: View[]; version: number }>> {
     return this.lock(async () => {
       let written: { id: string; schema: Schema }[] = [];
-      const r = await updateSchema(this.d1, this.cache, by, dbId, ops, (w) => (written = w));
-      if (!r.ok || written.length === 0) return r;
+      // A formula or rollup a change_type converts is read as the actor reads it (P4-R68); that
+      // read's catch-up shares the call's context, so what it moved is announced too.
+      const ctx = this.rowsCtx();
+      const view = actorView(ctx, by, dbId);
+      const r = await updateSchema(this.d1, this.cache, by, dbId, ops, (w) => (written = w), view);
+      if (!r.ok || written.length === 0) {
+        this.announce(ctx);
+        return r;
+      }
       await this.rearmPending();
       const ids = written.map((w) => w.id);
-      const ctx = this.rowsCtx();
       try {
         await reconcile(ctx, ids, by, { all: true });
       } catch (e) {

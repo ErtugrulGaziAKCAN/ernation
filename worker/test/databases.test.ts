@@ -790,3 +790,78 @@ describe('database pages in their parent’s body (P4-R13)', () => {
     await until(async () => (await subpages(parent)).includes(db), 3000, 'the block back');
   });
 });
+
+describe('change_type of a computed value converts what the actor reads (P4-R68)', () => {
+  const evictAll = () =>
+    runInDurableObject(workspaceStub(), (inst: Workspace) => {
+      for (const d of [...inst.cache.all()].map((x) => x.id)) inst.cache.evict(d);
+    });
+  const writeProps = async (who: Who, row: string, values: Record<string, unknown>) =>
+    expect((await send('PATCH', `/api/pages/${row}/properties`, who, { values })).status).toBe(200);
+
+  /** ali's database shared with `actor` at full: rows whose people are bea and ali, and a formula reading their emails. */
+  async function emailDb(actor: Who) {
+    const db = (await createDb(ali, await pageFor([[ali, 'full'], [actor, 'full']]))).page.id;
+    const s1 = await ops(ali, db, [{ op: 'add', property: { name: 'Kişi', type: 'people' } }]);
+    const s2 = await ops(ali, db, [{ op: 'add', property: { name: 'E', type: 'formula', config: { expression: 'prop("Kişi").map(current.email()).join(",")' } } }]);
+    const [hidden, open_] = [await newRow(ali, db, 'Gizli kişi'), await newRow(ali, db, 'Açık kişi')];
+    await writeProps(ali, hidden, { [prop(s1.schema, 'Kişi').id]: [bea.id] });
+    await writeProps(ali, open_, { [prop(s1.schema, 'Kişi').id]: [ali.id] });
+    return { db, e: prop(s2.schema, 'E').id, hidden, open_ };
+  }
+
+  it.each(['warm', 'cold'])('a guest converting an email() formula over a member it may not list gets empty cells (%s); a member gets the email', async (phase) => {
+    // The guest may list itself and ali (granted on the page), never bea.
+    const misafir = await newUser(owner, `misafir-${phase}@veritabani.test`, 'guest');
+    const g = await emailDb(misafir);
+    if (phase === 'cold') await evictAll();
+    await ops(misafir, g.db, [{ op: 'change_type', id: g.e, type: 'rich_text' }]);
+    expect((await propsOf(g.hidden))[g.e]).toBeUndefined();
+    expect((await propsOf(g.open_))[g.e]).toEqual(text('ali@veritabani.test'));
+
+    const m = await emailDb(can);
+    if (phase === 'cold') await evictAll();
+    await ops(can, m.db, [{ op: 'change_type', id: m.e, type: 'rich_text' }]);
+    expect((await propsOf(m.hidden))[m.e]).toEqual(text('bea@veritabani.test'));
+    expect((await propsOf(m.open_))[m.e]).toEqual(text('ali@veritabani.test'));
+  });
+
+  it.each(['warm', 'cold'])('a hidden row’s title through a show_original rollup or a formula converts to empty for an actor who cannot see it (%s)', async (phase) => {
+    const build = async () => {
+      const targets = (await createDb(ali, await pageFor([[ali, 'full'], [bea, 'view']]))).page.id;
+      const [acik, gizli] = [await newRow(ali, targets, 'Açık'), await newRow(ali, targets, 'Gizli')];
+      // Gizli: only ali.
+      await e.DB.batch([
+        e.DB.prepare(`UPDATE pages SET acl_id = 'c:' || id, perm_custom = 1 WHERE id = ?1`).bind(gizli),
+        e.DB.prepare('INSERT INTO acl_grants (acl_id, principal, level) VALUES (?, ?, ?)').bind(`c:${gizli}`, `u:${ali.id}`, 'full'),
+      ]);
+      const db = (await createDb(ali, await pageFor([[ali, 'full'], [bea, 'full']]))).page.id;
+      const s1 = await ops(ali, db, [{ op: 'add', property: { name: 'Hedef', type: 'relation', config: { target: targets } } }]);
+      const rel = prop(s1.schema, 'Hedef').id;
+      const s2 = await ops(ali, db, [
+        { op: 'add', property: { name: 'Adlar', type: 'rollup', config: { relation: rel, target: 'title', function: 'show_original' } } },
+        { op: 'add', property: { name: 'Birleşik', type: 'formula', config: { expression: 'prop("Hedef").map(current.prop("Ad")).join(",")' } } },
+      ]);
+      const [one, both] = [await newRow(ali, db, 'Bir'), await newRow(ali, db, 'İki')];
+      await writeProps(ali, one, { [rel]: [acik] });
+      await writeProps(ali, both, { [rel]: [acik, gizli] });
+      return { db, adlar: prop(s2.schema, 'Adlar').id, birlesik: prop(s2.schema, 'Birleşik').id, one, both };
+    };
+    const convert = async (who: Who, x: Awaited<ReturnType<typeof build>>) => {
+      if (phase === 'cold') await evictAll();
+      await ops(who, x.db, [{ op: 'change_type', id: x.adlar, type: 'rich_text' }, { op: 'change_type', id: x.birlesik, type: 'rich_text' }]);
+      const pick = async (row: string) => {
+        const p = await propsOf(row);
+        return { adlar: p[x.adlar], birlesik: p[x.birlesik] };
+      };
+      return { one: await pick(x.one), both: await pick(x.both) };
+    };
+    const b = await build();
+    const hers = await convert(bea, b);
+    expect(hers.one).toEqual({ adlar: text('Açık'), birlesik: text('Açık') });
+    expect(hers.both).toEqual({ adlar: undefined, birlesik: undefined });
+    const a = await build();
+    const his = await convert(ali, a);
+    expect(his.both).toEqual({ adlar: text('Açık, Gizli'), birlesik: text('Açık,Gizli') });
+  });
+});
