@@ -611,9 +611,21 @@ test('pasted markdown becomes blocks; ⌘⇧V pastes plain text', async () => {
   await owner.keyboard.press('Enter');
   await owner.keyboard.type('Düz:');
   await caretAtEnd(owner, 'Düz:');
-  // The browser pastes plain text itself on this key; here the paste event follows by hand.
+  // This test's own clipboard, set and read back right before the key: an earlier test copied a
+  // block link there. Chromium on Windows and Linux pastes from it on Ctrl+Shift+V by itself; on a
+  // Mac it does not, so the paste event is sent by hand only when the key sent none.
+  const plain = '# düz metin kalır';
+  await ownerCtx.grantPermissions(['clipboard-read', 'clipboard-write']);
+  await owner.evaluate((t) => navigator.clipboard.writeText(t), plain);
+  expect(await owner.evaluate(() => navigator.clipboard.readText())).toBe(plain);
+  await owner.evaluate(() => {
+    const w = window as unknown as { ernPastes: number };
+    w.ernPastes = 0;
+    window.addEventListener('paste', () => w.ernPastes++, { capture: true });
+  });
   await owner.keyboard.press(`${MOD}+Shift+KeyV`);
-  await paste(owner, { 'text/plain': '# düz metin kalır' });
+  await owner.waitForTimeout(300);
+  if ((await owner.evaluate(() => (window as unknown as { ernPastes: number }).ernPastes)) === 0) await paste(owner, { 'text/plain': plain });
   await expect(blockEl(owner, 'paragraph').filter({ hasText: 'Düz:' })).toContainText('Düz:# düz metin kalır');
   await expect(blockEl(owner, 'heading')).toHaveCount(1);
 });

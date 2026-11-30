@@ -966,6 +966,24 @@
 :is(.ern-menu-swatch, .ern-toolbar-color-glyph)[data-background-color='red'] { background: var(--red-bg); }
 
 /* The block menu (BlockMenu.tsx): "Eylem ara…" on top, then the rows. */
+/* Notion's 265 px, grown to the longest row (wider system fonts, "Ctrl+Alt+…" hints on Windows
+   and Linux) up to 360 px; past that a label wraps instead of being cut. */
+.ern-block-menu {
+  width: max-content;
+  min-width: 265px;
+  max-width: min(360px, calc(100vw - 16px));
+}
+.ern-block-menu .menu-label {
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.ern-block-menu .menu-item {
+  padding-top: 4px;
+  padding-bottom: 4px;
+}
+.ern-block-menu .menu-hint {
+  flex: none;
+}
 .ern-block-menu-search {
   padding: 4px 4px 6px;
 }

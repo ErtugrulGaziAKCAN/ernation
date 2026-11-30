@@ -211,7 +211,7 @@ export function BlockMenu({ editor, blockId, anchor, onClose }: { editor: AnyEdi
   const editable = editor.isEditable;
 
   return (
-    <Popover anchor={anchor} onClose={onClose} label={t.label} width={265} className="ern-block-menu">
+    <Popover anchor={anchor} onClose={onClose} label={t.label} className="ern-block-menu">
       <div className="ern-block-menu-search">
         <input
           ref={searchRef}

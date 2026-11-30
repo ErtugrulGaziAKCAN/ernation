@@ -133,7 +133,7 @@ test('edit, wait for a snapshot, open history, preview the older version, copy a
   await rowsOf(owner).last().click();
   await expect.poll(() => texts(owner)).toEqual(['Birinci sürüm']);
   await panelOf(owner).getByRole('button', { name: 'Geri yükle' }).click();
-  const confirm = owner.getByRole('dialog', { name: 'Bu sürüm geri yüklensin mi? Şu anki içerik de geçmişte kalır.' });
+  const confirm = owner.getByRole('dialog', { name: 'Sürümü geri yükle' });
   await confirm.getByRole('button', { name: 'Geri yükle' }).click();
   await expect(panelOf(owner)).toHaveCount(0);
   await expect.poll(() => texts(member), { timeout: 5_000 }).toEqual(['Birinci sürüm']);
@@ -222,7 +222,7 @@ test('restoring a locked page says it is locked, and changes nothing', async () 
   await historyButton(owner).click();
   await rowsOf(owner).first().click();
   await panelOf(owner).getByRole('button', { name: 'Geri yükle' }).click();
-  await owner.getByRole('dialog', { name: 'Bu sürüm geri yüklensin mi? Şu anki içerik de geçmişte kalır.' }).getByRole('button', { name: 'Geri yükle' }).click();
+  await owner.getByRole('dialog', { name: 'Sürümü geri yükle' }).getByRole('button', { name: 'Geri yükle' }).click();
   await expect(owner.locator('.toast')).toHaveText('Sayfa kilitli; önce kilidi açın.');
   await expect(owner.locator('.toast')).not.toHaveText(/aynı anda/);
   expect((await apiIn<{ versions: unknown[] }>(owner, 'GET', `/api/pages/${id}/history`)).versions).toHaveLength(1);

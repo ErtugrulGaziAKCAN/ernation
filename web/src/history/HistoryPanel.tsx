@@ -217,6 +217,7 @@ export function HistoryPanel({ editor, onClose }: { editor: AnyEditor; onClose: 
       {confirm && (
         <Modal label={m.history.confirm} onClose={() => !restoring && setConfirm(null)} className="narrow">
           <div className="modal-body">
+            <p className="modal-text">{m.history.confirmText}</p>
             <div className="history-confirm-actions">
               <button type="button" className="secondary-button" disabled={restoring} onClick={() => setConfirm(null)}>
                 {m.history.cancel}
