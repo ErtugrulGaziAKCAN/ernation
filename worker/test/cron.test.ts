@@ -144,7 +144,7 @@ it('a page purged from the trash is queued and its room emptied by the next cron
 });
 
 it('counts every subrequest of a run against the free plan’s 50: the room purges take what the other jobs and the Files shards leave', async () => {
-  const { CRON_SUBREQUESTS, cronD1Calls } = await import('../src/index');
+  const { CRON_SUBREQUESTS, cronD1Calls } = await import('../src/cron-budget');
   const now = Date.now();
   // A large purge day: 60 rooms queued, all 8 Files shards in use.
   await env.DB.batch([
@@ -197,3 +197,8 @@ function countingEnv(real: Record<string, unknown> & { DB: D1Database; PAGE_ROOM
     });
   return { counted: { ...real, DB, PAGE_ROOM: ns(real.PAGE_ROOM, 'rooms'), FILES: ns(real.FILES, 'files') }, n };
 }
+
+it('the Worker entry exports only its handler and its Durable Object classes (workerd refuses any other export)', async () => {
+  const mod = await import('../src/index');
+  expect(Object.keys(mod).sort()).toEqual(['Files', 'PageRoom', 'default']);
+});

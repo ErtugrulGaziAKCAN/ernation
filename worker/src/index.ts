@@ -12,7 +12,8 @@ import { content } from './content/routes';
 import { linkPreview } from './files/link-preview';
 import { files, recountFilesBytes } from './files/routes';
 import { history } from './history/routes';
-import { THIN_D1_CALLS, thinHistory } from './history/thin';
+import { thinHistory } from './history/thin';
+import { CRON_SUBREQUESTS, cronD1Calls } from './cron-budget';
 import { pages, tree } from './pages/routes';
 import { purgeTrash } from './pages/write';
 import { DRAIN_D1_CALLS, drainRoomPurges } from './rooms/purge';
@@ -110,17 +111,6 @@ async function serve(request: Request, env: Env, ctx: ExecutionContext): Promise
   const requestEnv: Env = { ...env, OAUTH_PROVIDER: undefined };
   return providerFor(url.origin, appHandler).fetch(request, requestEnv, ctx);
 }
-
-/** Subrequests one invocation may make on the Free plan; the daily cron's jobs share one invocation. */
-export const CRON_SUBREQUESTS = 50;
-/**
- * D1 calls each cron job makes at most (cron.test.ts holds a whole run to their sum). D1 counts
- * among the "Cloudflare services" subrequests, so the room purges get what these leave.
- */
-const CRON_D1_CALLS = {
-  trash: 1, auth: 1, register: 1, grants: 1, signups: 1, handoffs: 1, files: 1, thinning: THIN_D1_CALLS, rooms: DRAIN_D1_CALLS,
-};
-export const cronD1Calls = () => Object.values(CRON_D1_CALLS).reduce((a, b) => a + b, 0);
 
 export default {
   fetch: handleFetch,
