@@ -12,6 +12,7 @@ import {
   type EvalRow,
 } from '../src/formula';
 import { REGEX_CACHE_INSTRUCTIONS, regexCacheSize } from '../src/formula/functions/regex';
+import { compileRegex, RegexUnsupported, Searcher, type Regex } from '../src/formula/functions/regex-engine';
 
 // Invented data only. One database whose rows relate to rows of the same database ("İlgili") and
 // have a people property ("Sorumlu").
@@ -321,9 +322,36 @@ describe('formula functions', () => {
       ['ab', '(?<!a)b'],
       ['a', '\\01'],
       ['a', '[\\1]'],
+      // A quantified body that can match empty (re-review New 4: these gave wrong answers).
+      ['aa', '(?:a*?)*'],
+      ['aa', '(?:a*?)+'],
+      ['aa', '(?:x|a*?)+'],
+      ['ab', '(?:a*(?:|b))*'],
+      ['ab', '([ab]*?|)*'],
+      [' a1_ ', '\\d(\\w*(-{0,2}|[^a]+))*'],
+      ['b', '(a*)*'],
+      ['aab', '(a|)*b'],
+      ['aab', '(?:a?)*?b'],
+      ['ab', '(?:\\b)*'],
+      ['a', '(x?)+'],
+      ['a', '(?:a?){2}'],
+      // Repeat counts over 1,000, read in full (re-review New 1, New 5, Minor 7).
+      ['a', '(?:a?a?a?a?a?a?a?a?a?a?){499}'],
+      ['a', '(?:a?a?a?a?a?){999}'],
+      ['b', '|a{19990}'],
+      ['a', 'a{1001}'],
+      ['a', 'a{0,1001}'],
+      ['a', 'a{1001,}'],
+      ['a', 'a{99999999999999999999999999}'],
+      // A program over 5,000 instructions.
+      ['a', '(?:[ab]{1000}){6}'],
     ]) {
-      expect(run(`test("${input}", "${pattern}")`), pattern).toMatchObject({ t: 'error', code: 'regex_unsupported' });
+      const [v, used] = runSteps(`test("${input}", "${pattern}")`);
+      expect(v, pattern).toMatchObject({ t: 'error', code: 'regex_unsupported' });
+      expect(used, pattern).toBeLessThan(500);
     }
+    expect(run('test(repeat("a", 1000), "^a{1000}$")')).toEqual(b(true));
+    expect(run('test(repeat("a", 1001), "^a{1000,}$")')).toEqual(b(true));
   });
 
   it('patterns match as JavaScript regular expressions do', () => {
@@ -361,9 +389,7 @@ describe('formula functions', () => {
       ['([a-z]|_)+', ['ad_soyad 1']],
       [String.raw`(\d+,)*\d+`, ['1,22,333 ve 4']],
       ['(a+)+$', ['aaaa!', 'aaa']],
-      ['(a*)*', ['b', 'aab']],
-      ['(a|)*b', ['aab']],
-      ['(?:a?)*?b', ['aab']],
+      ['a{000000000000000000000002}', ['aa', 'a{000000000000000000000002}']],
       ['((a)|b)+', ['ab', 'ba']],
       ['(z)((a+)?(b+)?(c))*', ['zaacbbbcac']],
       ['(a|ab)(c|bcd)(d*)', ['abcd']],
@@ -408,9 +434,15 @@ describe('formula functions', () => {
     }
     // A program near the size cap over 10,000 characters: the run's budget ends it, a bounded
     // number of steps past zero (at most one text position's work).
-    const [v, used] = runSteps('test(repeat("a", 9999), "a{0,3000}b")');
+    const [v, used] = runSteps('test(repeat("a", 9999), "a{0,1000}b{0,1000}x")');
     expect(v).toEqual({ t: 'error', code: 'too_complex' });
-    expect(used).toBeLessThan(FORMULA_STEP_BUDGET + 5_000);
+    expect(used).toBeLessThan(FORMULA_STEP_BUDGET + 100);
+    // Many matches: each search's setup is charged (re-review New 5).
+    // The search arrays are reused, so 10,000 searches of a 1,000-instruction program are cheap.
+    const [many, manyUsed] = runSteps('match(repeat("b", 9999), "|a{1000}").length()');
+    expect(many).toEqual(n(10_000));
+    expect(manyUsed).toBeLessThan(20_000);
+    expect(run('match(repeat("b", 999), "|a").length()')).toEqual(n(1000));
     // The budget belongs to the run: calls in one run share it.
     const [once, onceUsed] = runSteps('test(repeat("a", 9999), "a{0,10}b")');
     expect(once).toEqual(b(false));
@@ -419,11 +451,10 @@ describe('formula functions', () => {
   });
 
   it('the program cache is bounded by instructions, least recently used out', () => {
-    for (let i = 0; i < 30; i++) expect(run(`test("a", "a{${19_000 + i}}")`)).toEqual(b(false));
+    for (let i = 0; i < 40; i++) expect(run(`test("a", "a{1000}b{1000}c{1000}d{${900 + i}}")`)).toEqual(b(false));
+    expect(REGEX_CACHE_INSTRUCTIONS).toBe(100_000);
     expect(regexCacheSize()).toBeLessThanOrEqual(REGEX_CACHE_INSTRUCTIONS);
-    expect(regexCacheSize()).toBeGreaterThan(REGEX_CACHE_INSTRUCTIONS - 20_000);
-    // A program over the cap is refused, and refusals are not kept.
-    expect(run('test("a", "a{20000}")')).toMatchObject({ t: 'error', code: 'regex_unsupported' });
+    expect(regexCacheSize()).toBeGreaterThan(REGEX_CACHE_INSTRUCTIONS - 5_000);
   });
 
   it('walks over shared nested lists spend the run budget instead of taking N³ time (P4-R51)', () => {
@@ -445,6 +476,116 @@ describe('formula functions', () => {
     // Small shared lists still work.
     expect(run(shared(10, 'sum(c)'))).toEqual(n(0));
     expect(run(shared(10, 'unique(c).length()'))).toEqual(n(1));
+  });
+
+  it('random patterns either match as V8 does or are refused (differential fuzz)', () => {
+    // A seeded generator over the supported grammar; compares every match's span and groups.
+    let seed = 20261201;
+    const rnd = (n: number) => {
+      seed = (seed * 1103515245 + 12345) % 2147483648;
+      return seed % n;
+    };
+    const pick = <T,>(xs: readonly T[]): T => xs[rnd(xs.length)]!;
+    const ATOMS = ['a', 'b', 'x', '.', '[ab]', '[^a]', String.raw`\d`, String.raw`\w`, String.raw`\s`, '-', ' '];
+    const ASSERTS = ['^', '$', String.raw`\b`, String.raw`\B`];
+    const QUANTS = ['', '', '', '*', '+', '?', '{0,2}', '{1,3}', '{2}', '{1,}'];
+    const gen = (depth: number): string => {
+      const parts: string[] = [];
+      const len = 1 + rnd(3);
+      for (let i = 0; i < len; i++) {
+        const r = rnd(10);
+        let atom: string;
+        if (r < 2 && depth < 3) atom = `${pick(['(', '(?:', '(?<g' + depth + i + '>'])}${gen(depth + 1)}${rnd(3) ? '' : '|' + gen(depth + 1)})`;
+        else if (r === 2) {
+          parts.push(pick(ASSERTS));
+          continue;
+        } else atom = pick(ATOMS);
+        const q = pick(QUANTS);
+        parts.push(atom + q + (q && rnd(3) === 0 ? '?' : ''));
+      }
+      return parts.join('') + (rnd(6) === 0 ? '|' + pick(ATOMS) : '');
+    };
+    const TEXTS = ['', 'a', 'ab', 'aab', 'abab', 'b a', 'xax', 'a1 b2', 'aaa bbb', 'x-1-ab', 'ba ab\nab'];
+    let ran = 0;
+    let refused = 0;
+    for (let k = 0; k < 3000; k++) {
+      const pattern = gen(0);
+      let native: RegExp | null = null;
+      try {
+        native = new RegExp(pattern, 'g');
+      } catch {
+        native = null;
+      }
+      let re: Regex;
+      try {
+        re = compileRegex(pattern, { maxProgram: 5000, maxRepeat: 1000 }, () => {});
+      } catch (e) {
+        expect(e, pattern).toBeInstanceOf(RegexUnsupported);
+        refused++;
+        continue;
+      }
+      expect(native, `${pattern} compiles here but not in V8`).not.toBeNull();
+      ran++;
+      for (const t of TEXTS) {
+        const ours = [...new Searcher(re, t, () => {}).all()].map((m) => {
+          const groups: (string | undefined)[] = [];
+          for (let g = 1; g <= re.groups; g++) {
+            const a = m.caps[g * 2]!;
+            const z = m.caps[g * 2 + 1]!;
+            groups.push(a < 0 || z < 0 ? undefined : t.slice(a, z));
+          }
+          return [m.start, t.slice(m.start, m.end), ...groups];
+        });
+        const theirs = [...t.matchAll(native!)].map((m) => [m.index, ...m]);
+        expect(ours, `${pattern} on ${JSON.stringify(t)}`).toEqual(theirs);
+      }
+    }
+    expect(ran).toBeGreaterThan(1000);
+    expect(refused).toBeGreaterThan(100);
+  });
+
+  it('replacement work and output are charged (re-review New 2)', () => {
+    for (const src of [
+      'replaceAll(repeat("a", 9999), "(x)?", repeat("$1", 5000))',
+      'replaceAll(repeat("a", 999), "(x)?", repeat("$1", 49999))',
+      'replaceAll(repeat("a", 9999), "a", repeat("b", 11))',
+    ]) {
+      const [v, used] = runSteps(src);
+      expect(v, src).toEqual({ t: 'error', code: 'too_complex' });
+      // One call's charge for its parsed replacement may pass zero by at most 100,000 / 8 steps.
+      expect(used, src).toBeLessThan(FORMULA_STEP_BUDGET + 12_500);
+    }
+    // Output past the text limit is refused before it is built.
+    expect(runSteps('replaceAll(repeat("a", 9999), "a", repeat("b", 10))')[1]).toBeLessThan(FORMULA_STEP_BUDGET);
+    expect(run('replaceAll(repeat("a", 9999), "a", repeat("b", 10))')).toMatchObject({ t: 'text' });
+  });
+
+  it('text built, copied or compared spends 1 step per 64 characters (P4-R54)', () => {
+    const big = 'let(t, repeat("x", 99998), let(l, repeat("a", 9999).split("").map(t + "y"), ';
+    for (const src of [
+      big + 'includes(l, t + "z")))',
+      big + 'unique(l).length()))',
+      big + 'l == l))',
+      'let(t, repeat("x", 99999), unique(repeat("a", 9999).split("").map(t)).length())',
+      'let(t, repeat("x", 99999), sort(repeat("a", 9999).split("").map(t)).length())',
+      'let(t, repeat("x", 99999), repeat("a", 9999).split("").map(t).join("").length())',
+      'let(t, repeat("x", 50000), repeat("a", 9999).split("").map(substring(t, 1)).length())',
+      'let(t, repeat("x", 50000), repeat("a", 9999).split("").map(upper(t)).length())',
+      'let(t, repeat("x", 50000), repeat("a", 9999).split("").map(format(t + 1)).length())',
+      'let(t, repeat("x", 50000), repeat("a", 9999).split("").map(style(t, "b")).length())',
+    ]) {
+      const [v, used] = runSteps(src);
+      expect(v, src).toEqual({ t: 'error', code: 'too_complex' });
+      expect(used, src).toBeLessThan(FORMULA_STEP_BUDGET + 2_000);
+    }
+    // A single text value is capped at 100,000 characters.
+    expect(run('repeat("x", 100000) + "y"')).toEqual({ t: 'error', code: 'too_complex' });
+    expect(run('repeat("x", 99999) + "y"')).toMatchObject({ t: 'text' });
+    expect(run('[repeat("x", 99999), "y"].join(",")')).toEqual({ t: 'error', code: 'too_complex' });
+    // Charged by length: 64,000 characters built by `+` cost 1,000 steps.
+    const [, used] = runSteps('length(repeat("x", 63999) + "y")');
+    expect(used).toBeGreaterThanOrEqual(2_000);
+    expect(used).toBeLessThan(2_100);
   });
 
   it('defaultRegistry holds the library', () => {

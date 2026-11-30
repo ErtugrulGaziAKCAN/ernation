@@ -1,18 +1,22 @@
 // Text: length, substring, contains, lower, upper, repeat, trim, split, format, join, toNumber.
 // (replace and replaceAll take patterns: regex.ts.) Lengths and positions count UTF-16 code
 // units, as Notion's JavaScript engine does. lower/upper are locale-free, like Notion's.
+// Every text built or scanned spends 1 step per 64 characters of the run's budget (P4-R54).
 import type { Computed } from '../../database';
-import { formatValue, pointMs, TooComplex } from '../eval';
-import { FORMULA_MAX_TEXT, type Registry } from '../types';
+import { formatValue, pointMs, spendText, textOut, TooComplex } from '../eval';
+import { FORMULA_MAX_TEXT, type Registry, type StepBudget } from '../types';
 import { ArgType, define, EMPTY, finite, isList, items, loose, num, text } from './util';
 
 const str = (v: string): Computed => ({ t: 'text', v });
+/** A built text: charged by length, refused past FORMULA_MAX_TEXT. */
+const out = (budget: StepBudget, v: string): Computed => ({ t: 'text', v: textOut(budget, v) });
 
-function toNumber(v: Computed): Computed {
+function toNumber(v: Computed, budget: StepBudget): Computed {
   switch (v.t) {
     case 'number':
       return v;
     case 'text':
+      spendText(budget, v.v.length);
       return finite(parseFloat(v.v.trim()));
     case 'boolean':
       return { t: 'number', v: v.v ? 1 : 0 };
@@ -35,28 +39,40 @@ export function registerText(r: Registry): void {
     params: ['text', 'number'],
     optional: ['number'],
     returns: 'text',
-    run: ([s, start, end]) => str(text(s!).substring(num(start!), end ? num(end) : undefined)),
+    run: ([s, start, end], ctx) => out(ctx.budget, text(s!).substring(num(start!), end ? num(end) : undefined)),
   });
-  define(r, 'contains', { params: ['text', 'text'], returns: 'boolean', run: ([s, part]) => ({ t: 'boolean', v: text(s!).includes(text(part!)) }) });
-  define(r, 'lower', { params: ['text'], returns: 'text', run: ([s]) => str(text(s!).toLowerCase()) });
-  define(r, 'upper', { params: ['text'], returns: 'text', run: ([s]) => str(text(s!).toUpperCase()) });
-  define(r, 'trim', { params: ['text'], returns: 'text', run: ([s]) => str(text(s!).trim()) });
+  define(r, 'contains', {
+    params: ['text', 'text'],
+    returns: 'boolean',
+    run: ([s, part], ctx) => {
+      const t = text(s!);
+      spendText(ctx.budget, t.length);
+      return { t: 'boolean', v: t.includes(text(part!)) };
+    },
+  });
+  define(r, 'lower', { params: ['text'], returns: 'text', run: ([s], ctx) => out(ctx.budget, text(s!).toLowerCase()) });
+  define(r, 'upper', { params: ['text'], returns: 'text', run: ([s], ctx) => out(ctx.budget, text(s!).toUpperCase()) });
+  define(r, 'trim', { params: ['text'], returns: 'text', run: ([s], ctx) => out(ctx.budget, text(s!).trim()) });
   define(r, 'repeat', {
     params: ['text', 'number'],
     returns: 'text',
-    run: ([s, times]) => {
+    run: ([s, times], ctx) => {
       const t = text(s!);
       const k = Math.trunc(num(times!));
       if (k <= 0 || t === '') return str('');
       // Refused before it is built: repeat("a", 1e7) must not allocate 10 MB first.
       if (t.length * k > FORMULA_MAX_TEXT) throw new TooComplex();
-      return str(t.repeat(k));
+      return out(ctx.budget, t.repeat(k));
     },
   });
   define(r, 'split', {
     params: ['text', 'text'],
     returns: { list: 'text' },
-    run: ([s, sep]) => ({ t: 'list', v: text(s!).split(text(sep!)).map(str) }),
+    run: ([s, sep], ctx) => {
+      const t = text(s!);
+      spendText(ctx.budget, t.length);
+      return { t: 'list', v: t.split(text(sep!)).map(str) };
+    },
   });
   define(r, 'format', {
     params: ['any'],
@@ -76,12 +92,12 @@ export function registerText(r: Registry): void {
         if (size > FORMULA_MAX_TEXT + glue.length) throw new TooComplex();
         parts.push(s);
       }
-      return str(parts.join(glue));
+      return out(ctx.budget, parts.join(glue));
     },
   });
   define(r, 'toNumber', {
     params: ['any'],
     returns: ([t], fail) => (t === 'text' || t === 'number' || t === 'boolean' || t === 'date' || loose(t!) ? 'number' : fail('text', t!)),
-    run: ([v]) => toNumber(v!),
+    run: ([v], ctx) => toNumber(v!, ctx.budget),
   });
 }

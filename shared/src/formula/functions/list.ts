@@ -4,7 +4,7 @@
 // their order after those, and empty values come last.
 import type { Computed, FType } from '../../database';
 import { unify } from '../check';
-import { pointMs, sameValue, spend, TooComplex } from '../eval';
+import { pointMs, sameValue, spend, spendText, TooComplex } from '../eval';
 import { FORMULA_MAX_LIST, type Registry, type StepBudget } from '../types';
 import { define, EMPTY, isList, itemOf, items, num, truth } from './util';
 
@@ -13,24 +13,32 @@ const list = (v: Computed[]): Computed => ({ t: 'list', v });
 /** A list of the item type of `t` (any list when `t` is not known to be one). */
 const sameList = (t: FType): FType => (isList(t) ? t : { list: itemOf(t) });
 
-/** Text order by Unicode code point (JavaScript's `<` compares UTF-16 code units). */
-export function byCodePoint(a: string, b: string): number {
-  const n = Math.min(a.length, b.length);
-  for (let i = 0; i < n; i++) {
-    if (a.charCodeAt(i) !== b.charCodeAt(i)) return a.codePointAt(i)! - b.codePointAt(i)!;
+/**
+ * Text order by Unicode code point (JavaScript's `<` compares UTF-16 code units). With a budget,
+ * the characters read spend from it (1 step per 64).
+ */
+export function byCodePoint(a: string, b: string, budget?: StepBudget): number {
+  if (a === b) {
+    // The engine's own comparison is much faster than the loop below.
+    if (budget) spendText(budget, a.length);
+    return 0;
   }
-  return a.length - b.length;
+  const n = Math.min(a.length, b.length);
+  let i = 0;
+  while (i < n && a.charCodeAt(i) === b.charCodeAt(i)) i++;
+  if (budget) spendText(budget, i);
+  return i < n ? a.codePointAt(i)! - b.codePointAt(i)! : a.length - b.length;
 }
 
 const RANK: Partial<Record<Computed['t'], number>> = { number: 0, text: 1, date: 2, boolean: 3, empty: 5 };
 
-/** The sort order of two values (see the file comment). */
-export function sortOrder(a: Computed, b: Computed): number {
+/** The sort order of two values (see the file comment); text comparisons spend from `budget`. */
+export function sortOrder(a: Computed, b: Computed, budget?: StepBudget): number {
   const ra = RANK[a.t] ?? 4;
   const rb = RANK[b.t] ?? 4;
   if (ra !== rb) return ra - rb;
   if (a.t === 'number' && b.t === 'number') return a.v - b.v;
-  if (a.t === 'text' && b.t === 'text') return byCodePoint(a.v, b.v);
+  if (a.t === 'text' && b.t === 'text') return byCodePoint(a.v, b.v, budget);
   if (a.t === 'date' && b.t === 'date') return pointMs(a.v.start, a.v.tz) - pointMs(b.v.start, b.v.tz);
   if (a.t === 'boolean' && b.t === 'boolean') return Number(a.v) - Number(b.v);
   return 0;
@@ -53,6 +61,9 @@ function valueKey(v: Computed, budget: StepBudget): string {
       return 'empty';
     case 'error':
       return `error:${v.code}`;
+    case 'text':
+      spendText(budget, v.v.length);
+      return `text:${JSON.stringify(v.v)}`;
     default:
       return `${v.t}:${JSON.stringify(v.v)}`;
   }
@@ -115,7 +126,7 @@ export function registerList(r: Registry): void {
     optional: ['any'],
     lambda: 1,
     returns: ([t]) => sameList(t!),
-    run: ([l], _ctx, lambda) => {
+    run: ([l], ctx, lambda) => {
       const v = items(l!);
       const keyed: { item: Computed; key: Computed }[] = [];
       for (let i = 0; i < v.length; i++) {
@@ -123,7 +134,7 @@ export function registerList(r: Registry): void {
         if (key.t === 'error') return key;
         keyed.push({ item: v[i]!, key });
       }
-      return list(keyed.sort((a, b) => sortOrder(a.key, b.key)).map((k) => k.item));
+      return list(keyed.sort((a, b) => sortOrder(a.key, b.key, ctx.budget)).map((k) => k.item));
     },
   });
   define(r, 'reverse', { params: [L], returns: ([t]) => sameList(t!), run: ([l]) => list([...items(l!)].reverse()) });

@@ -5,8 +5,8 @@ import { BLOCK_COLORS } from '../../blocks/spec';
 import type { InlineContent, StyledText, Styles } from '../../blocks/types';
 import type { Computed } from '../../database';
 import { isScriptUrl } from '../../database/values';
-import { formatValue } from '../eval';
-import type { Registry } from '../types';
+import { formatValue, spend, textOut } from '../eval';
+import type { Registry, StepBudget } from '../types';
 import { define, text } from './util';
 
 type TextValue = Extract<Computed, { t: 'text' }>;
@@ -36,6 +36,14 @@ function mapRuns(t: TextValue, f: (s: StyledText) => StyledText): InlineContent[
   });
 }
 
+/** A styled result: its text length and its runs spend from the budget (P4-R54). */
+function styled(budget: StepBudget, v: string, s?: InlineContent[]): Computed {
+  textOut(budget, v);
+  if (!s) return { t: 'text', v };
+  spend(budget, s.length / 8);
+  return { t: 'text', v, s };
+}
+
 const plainRuns = (s: InlineContent[]) => s.every((i) => i.type === 'text' && Object.keys(i.styles).length === 0);
 
 export function registerStyle(r: Registry): void {
@@ -46,14 +54,14 @@ export function registerStyle(r: Registry): void {
     run: ([v, ...names], ctx) => {
       const base: TextValue = v!.t === 'text' ? v! : { t: 'text', v: formatValue(v!, ctx) };
       const add = stylesOf(names.map(text));
-      return { t: 'text', v: base.v, s: mapRuns(base, (s) => ({ ...s, styles: { ...s.styles, ...add } })) };
+      return styled(ctx.budget, base.v, mapRuns(base, (s) => ({ ...s, styles: { ...s.styles, ...add } })));
     },
   });
   define(r, 'unstyle', {
     params: ['text'],
     rest: 'text',
     returns: 'text',
-    run: ([v, ...names]) => {
+    run: ([v, ...names], ctx) => {
       const t = v!.t === 'text' ? v! : { t: 'text' as const, v: text(v!) };
       if (!names.length || !t.s) return { t: 'text', v: t.v };
       const drop = Object.keys(stylesOf(names.map(text))) as (keyof Styles)[];
@@ -62,20 +70,20 @@ export function registerStyle(r: Registry): void {
         for (const k of drop) delete styles[k];
         return { ...run, styles };
       });
-      return plainRuns(s) ? { t: 'text', v: t.v } : { t: 'text', v: t.v, s };
+      return plainRuns(s) ? { t: 'text', v: t.v } : styled(ctx.budget, t.v, s);
     },
   });
   // A javascript:, data: or vbscript: address stays plain text (as url values refuse them).
   define(r, 'link', {
     params: ['text', 'text'],
     returns: 'text',
-    run: ([label, url]) => {
+    run: ([label, url], ctx) => {
       const href = text(url!).trim();
       const l = label!.t === 'text' ? label! : { t: 'text' as const, v: '' };
       const shown: TextValue = l.v === '' ? { t: 'text', v: href } : l;
       if (href === '' || isScriptUrl(href)) return { t: 'text', v: shown.v };
       const content = runs(shown).filter((i): i is StyledText => i.type === 'text');
-      return { t: 'text', v: shown.v, s: [{ type: 'link', href, content }] };
+      return styled(ctx.budget, shown.v, [{ type: 'link', href, content }]);
     },
   });
 }

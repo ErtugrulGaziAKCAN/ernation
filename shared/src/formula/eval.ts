@@ -16,6 +16,21 @@ export function spend(budget: StepBudget, n = 1): void {
   if ((budget.left -= n) < 0) throw new TooComplex();
 }
 
+/** Characters of text per step: building, copying or comparing text spends 1 step per 64 (P4-R54). */
+export const TEXT_CHARS_PER_STEP = 64;
+
+/** Spends the steps for `chars` characters of text built, copied or compared. */
+export function spendText(budget: StepBudget, chars: number): void {
+  spend(budget, chars / TEXT_CHARS_PER_STEP);
+}
+
+/** A text result: past FORMULA_MAX_TEXT the run ends with too_complex; its length is spent. */
+export function textOut(budget: StepBudget, v: string): string {
+  if (v.length > FORMULA_MAX_TEXT) throw new TooComplex();
+  spendText(budget, v.length);
+  return v;
+}
+
 /** The context of one formula run, with a fresh step budget (P4-R51: one budget per run). */
 export function newEvalCtx(world: Omit<EvalCtx, 'budget'>): EvalCtx {
   return { ...world, budget: { left: FORMULA_STEP_BUDGET } };
@@ -55,16 +70,17 @@ export function pointMs(s: string, tz: string | null): number {
   return ms;
 }
 
-/** A value as text, as `+` and `format()` show it (dates in English, like Notion's output). Each value visited costs a step. */
+/**
+ * A value as text, as `+` and `format()` show it (dates in English, like Notion's output). Each
+ * value visited costs a step, and every text it builds its length (a text as itself is free).
+ */
 export function formatValue(v: Computed, ctx: EvalCtx): string {
   spend(ctx.budget);
+  if (v.t === 'text') return v.v;
   let out: string;
   switch (v.t) {
     case 'number':
       out = String(v.v);
-      break;
-    case 'text':
-      out = v.v;
       break;
     case 'boolean':
       out = v.v ? 'true' : 'false';
@@ -99,8 +115,7 @@ export function formatValue(v: Computed, ctx: EvalCtx): string {
     default:
       out = ''; // empty, error
   }
-  if (out.length > FORMULA_MAX_TEXT) throw new TooComplex();
-  return out;
+  return textOut(ctx.budget, out);
 }
 
 const pieces = (t: { v: string; s?: InlineContent[] }): InlineContent[] => t.s ?? (t.v ? [{ type: 'text', text: t.v, styles: {} }] : []);
@@ -109,9 +124,12 @@ const pieces = (t: { v: string; s?: InlineContent[] }): InlineContent[] => t.s ?
 export function concatText(a: Computed, b: Computed, ctx: EvalCtx): Computed {
   const l = a.t === 'text' ? a : { v: formatValue(a, ctx) };
   const r = b.t === 'text' ? b : { v: formatValue(b, ctx) };
-  const v = l.v + r.v;
+  if (l.v.length + r.v.length > FORMULA_MAX_TEXT) throw new TooComplex();
+  const v = textOut(ctx.budget, l.v + r.v);
   if (!('s' in l && l.s) && !('s' in r && r.s)) return { t: 'text', v };
-  return { t: 'text', v, s: [...pieces(l), ...pieces(r)] };
+  const s = [...pieces(l), ...pieces(r)];
+  spend(ctx.budget, s.length / 8);
+  return { t: 'text', v, s };
 }
 
 function sameDate(a: DateValue, b: DateValue): boolean {
@@ -135,6 +153,12 @@ export function sameValue(a: Computed, b: Computed, budget: StepBudget): boolean
       return true;
     case 'error':
       return a.code === (b as typeof a).code;
+    case 'text': {
+      // Comparing (and flattening a text built by `+`) reads its characters.
+      const bv = (b as typeof a).v;
+      if (a.v.length === bv.length) spendText(budget, a.v.length);
+      return a.v === bv;
+    }
     default:
       return a.v === (b as typeof a).v;
   }

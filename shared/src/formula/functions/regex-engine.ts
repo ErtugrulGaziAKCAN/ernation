@@ -1,16 +1,20 @@
 // A linear-time regular-expression engine (P4-R50): a Thompson NFA run as a Pike VM with
 // captures, as RE2, Go and Rust do for untrusted patterns. JavaScript's own engine backtracks
 // and cannot be interrupted (`a*a*b` on 10,000 characters runs for minutes); this one does
-// O(text × program) work, and reports that work to its caller.
+// O(text × program) work and reports it to its caller as it goes, so the caller can stop it before
+// it allocates more than it has paid for.
 //
 // Syntax and results follow JavaScript regular expressions without flags, leftmost-first:
 // literals and escapes (\n \t \v \f \r \0 \xHH \uHHHH \cX, identity escapes, Annex B's `\c`
 // without a letter), `.`, classes with ranges, \d \w \s and their negations as JavaScript defines
 // them, ^ $ (whole input) \b \B, greedy and lazy * + ? {n} {n,} {n,m}, alternation, capturing,
 // non-capturing and named groups. A quantified group starts each iteration with its inner
-// captures cleared, and an iteration that matches nothing fails, as in ECMAScript.
-// Back-references (\1, \k<name>), legacy octal escapes and lookaround cannot run in linear time:
-// they throw RegexUnsupported, as do syntax errors and programs over the caller's size cap.
+// captures cleared, as in ECMAScript.
+// RegexUnsupported is thrown for: back-references (\1, \k<name>), legacy octal escapes and
+// lookaround (no linear-time form); a quantified group whose body can match empty, such as
+// (a*)*, (a|)+ or (?:\b)? (ECMAScript's empty-iteration rule has no faithful linear form, and a
+// wrong answer is worse than a refusal); a repeat count over the caller's `maxRepeat`; a program
+// over its `maxProgram` instructions; and syntax errors.
 // Matching is by UTF-16 code unit, as without the u flag.
 
 /** Thrown for a pattern this engine refuses: unsupported, invalid, or too large. */
@@ -49,13 +53,34 @@ const fail = (): never => {
   throw new RegexUnsupported();
 };
 
+/** Whether `n` can match the empty string. */
+function nullable(n: Node): boolean {
+  switch (n.k) {
+    case 'char':
+      return false;
+    case 'seq':
+      return n.items.every(nullable);
+    case 'alt':
+      return n.alts.some(nullable);
+    case 'group':
+      return nullable(n.body);
+    case 'repeat':
+      return n.min === 0 || nullable(n.body);
+    case 'assert':
+      return true;
+  }
+}
+
 class Parser {
   i = 0;
   groups = 0;
   readonly names = new Map<string, number>();
   /** Whether the pattern has a named group: then `\k` is a back-reference, as in JavaScript. */
   private readonly named: boolean;
-  constructor(private readonly p: string) {
+  constructor(
+    private readonly p: string,
+    private readonly maxRepeat: number,
+  ) {
     this.named = /\(\?<[^=!]/.test(p);
   }
 
@@ -88,9 +113,9 @@ class Parser {
     return { k: 'seq', items };
   }
 
-  /** {n}, {n,} or {n,m} here, or null (then `{` is a literal, as in JavaScript). */
+  /** {n}, {n,} or {n,m} here, every digit read, or null (then `{` is a literal, as in JavaScript). */
   private brace(): { min: number; max: number; len: number } | null {
-    const m = /^\{(\d+)(?:(,)(\d*))?\}/.exec(this.p.slice(this.i, this.i + 24));
+    const m = /^\{(\d+)(?:(,)(\d*))?\}/.exec(this.p.slice(this.i));
     if (!m) return null;
     const min = Number(m[1]);
     const max = m[2] ? (m[3] ? Number(m[3]) : Infinity) : min;
@@ -126,6 +151,8 @@ class Parser {
     const lazy = this.peek() === '?';
     if (lazy) this.i++;
     if (this.atQuantifier()) fail(); // nothing to repeat
+    if (q.min > this.maxRepeat || (q.max !== Infinity && q.max > this.maxRepeat)) fail();
+    if (nullable(node)) fail(); // a body that can match empty
     return { k: 'repeat', body: node, min: q.min, max: q.max, lazy, groups: [firstGroup, this.groups] };
   }
 
@@ -268,10 +295,8 @@ const SPLIT = 1; // try x first, then y
 const JMP = 2;
 const SAVE = 3; // slot x = position
 const ASSERT = 4;
-const MARK = 5; // loop register x = position (start of an iteration)
-const CHECK = 6; // fails when register x = position (the iteration matched nothing)
-const RESET = 7; // clears capture slots x … y - 1
-const MATCH = 8;
+const RESET = 5; // clears capture slots x … y - 1
+const MATCH = 6;
 
 type Inst = { op: number; x: number; y: number; test: CharTest | null; kind: '^' | '$' | 'b' | 'B' | null };
 
@@ -282,24 +307,37 @@ export type Regex = {
   /** Capture groups, not counting the whole match. */
   readonly groups: number;
   readonly names: ReadonlyMap<string, number>;
-  /** Thread state length: 2 slots per group and the whole match, then the loop registers. */
+  /** Capture slots per thread: start and end of the whole match and of each group. */
   readonly slots: number;
 };
 
-/** Compiles `pattern`; throws RegexUnsupported (see the file comment) or past `maxProgram` instructions. */
-export function compileRegex(pattern: string, maxProgram: number): Regex {
-  const parser = new Parser(pattern);
+/** Called with units of work done (thread steps, copied slots, compiled instructions); it may throw to stop. */
+export type Charge = (work: number) => void;
+
+/** Work is reported in chunks of this size, so a caller's limit is passed by at most one chunk. */
+const CHUNK = 256;
+
+export type RegexLimits = { maxProgram: number; maxRepeat: number };
+
+/**
+ * Compiles `pattern`, charging one unit per instruction as it is emitted. Throws
+ * RegexUnsupported (see the file comment).
+ */
+export function compileRegex(pattern: string, limits: RegexLimits, charge: Charge): Regex {
+  const parser = new Parser(pattern, limits.maxRepeat);
   const tree = parser.parse();
   const code: Inst[] = [];
-  let regs = 0;
+  let work = 0;
   const emit = (op: number, x = 0, y = 0, test: CharTest | null = null, kind: Inst['kind'] = null): Inst => {
-    if (code.length >= maxProgram) fail();
+    if (code.length >= limits.maxProgram) fail();
+    if (++work >= CHUNK) {
+      charge(work);
+      work = 0;
+    }
     const inst: Inst = { op, x, y, test, kind };
     code.push(inst);
     return inst;
   };
-  const capSlots = (parser.groups + 1) * 2;
-  const loopRegs: number[] = []; // filled below; registers sit after the capture slots
   const go = (n: Node): void => {
     switch (n.k) {
       case 'char':
@@ -327,6 +365,7 @@ export function compileRegex(pattern: string, maxProgram: number): Regex {
         if (n.index !== null) emit(SAVE, n.index * 2 + 1);
         return;
       case 'repeat': {
+        // The body cannot match empty (the parser refuses it), so every iteration moves on.
         const [first, last] = n.groups;
         const iteration = () => {
           if (first <= last) emit(RESET, first * 2, (last + 1) * 2);
@@ -334,14 +373,10 @@ export function compileRegex(pattern: string, maxProgram: number): Regex {
         };
         for (let i = 0; i < n.min; i++) iteration();
         if (n.max === Infinity) {
-          const reg = capSlots + regs++;
-          loopRegs.push(reg);
           const loop = code.length;
           const split = emit(SPLIT);
           const body = code.length;
-          emit(MARK, reg);
           iteration();
-          emit(CHECK, reg);
           emit(JMP, loop);
           [split.x, split.y] = n.lazy ? [code.length, body] : [body, code.length];
         } else {
@@ -349,15 +384,12 @@ export function compileRegex(pattern: string, maxProgram: number): Regex {
           for (let i = n.min; i < n.max; i++) {
             const split = emit(SPLIT);
             splits.push(split);
-            const reg = capSlots + regs++;
             split.x = code.length;
-            emit(MARK, reg);
             iteration();
-            emit(CHECK, reg);
           }
-          for (const s of splits) {
-            const body = s.x;
-            [s.x, s.y] = n.lazy ? [code.length, body] : [body, code.length];
+          for (const sp of splits) {
+            const body = sp.x;
+            [sp.x, sp.y] = n.lazy ? [code.length, body] : [body, code.length];
           }
         }
         return;
@@ -371,45 +403,56 @@ export function compileRegex(pattern: string, maxProgram: number): Regex {
   go(tree);
   emit(SAVE, 1);
   emit(MATCH);
-  return { code, size: code.length, groups: parser.groups, names: parser.names, slots: capSlots + regs };
+  charge(work);
+  return { code, size: code.length, groups: parser.groups, names: parser.names, slots: (parser.groups + 1) * 2 };
 }
 
 // --- Running ---------------------------------------------------------------------------------
 
 export type Match = { start: number; end: number; caps: readonly number[] };
 
-/** Called with work done (thread steps and copied slots); it may throw to stop the run. */
-export type Charge = (steps: number) => void;
-
 type Thread = { pc: number; caps: number[] };
 
 /**
- * The leftmost-first match at or after `from`, or null. Each text position costs at most the
- * program size in thread steps, so a search is O((text − from) × program).
+ * Searches of one pattern over one text. Its arrays are allocated once (charged by program
+ * size) and reused by every search; each search charges a fixed setup, every thread step and
+ * every copied capture slot, in chunks, as the work happens.
  */
-export function searchRegex(re: Regex, s: string, from: number, charge: Charge): Match | null {
-  const { code, slots } = re;
-  const seen = new Int32Array(code.length).fill(-1);
-  let generation = 0;
-  let work = 0;
-  const stack: Thread[] = [];
-  const copy = (caps: number[]) => {
-    work += 1 + (slots >> 3);
-    return caps.slice();
-  };
+export class Searcher {
+  private readonly seen: Int32Array;
+  private generation = 0;
+  private work = 0;
+  private readonly stack: Thread[] = [];
+
+  constructor(
+    private readonly re: Regex,
+    private readonly s: string,
+    private readonly charge: Charge,
+  ) {
+    this.seen = new Int32Array(re.code.length).fill(-1);
+    charge(re.code.length);
+  }
+
+  private spend(units: number): void {
+    this.work += units;
+    if (this.work >= CHUNK) {
+      this.charge(this.work);
+      this.work = 0;
+    }
+  }
 
   /** Follows the empty steps from `pc` at `pos`, adding threads at CHAR and MATCH in priority order. */
-  function add(list: Thread[], pc0: number, pos: number, caps0: number[]): void {
+  private add(list: Thread[], pc0: number, pos: number, caps0: number[]): void {
+    const { code } = this.re;
+    const { s, seen, stack } = this;
+    const slots = this.re.slots;
     stack.push({ pc: pc0, caps: caps0 });
     while (stack.length) {
       const { pc, caps } = stack.pop()!;
+      this.spend(1);
+      if (seen[pc] === this.generation) continue;
+      seen[pc] = this.generation;
       const inst = code[pc]!;
-      work++;
-      // CHECK may be reached on several paths at one position; every other instruction once.
-      if (inst.op !== CHECK) {
-        if (seen[pc] === generation) continue;
-        seen[pc] = generation;
-      }
       switch (inst.op) {
         case JMP:
           stack.push({ pc: inst.x, caps });
@@ -417,18 +460,16 @@ export function searchRegex(re: Regex, s: string, from: number, charge: Charge):
         case SPLIT:
           stack.push({ pc: inst.y, caps }, { pc: inst.x, caps });
           break;
-        case SAVE:
-        case MARK: {
-          const c = copy(caps);
+        case SAVE: {
+          this.spend(slots);
+          const c = caps.slice();
           c[inst.x] = pos;
           stack.push({ pc: pc + 1, caps: c });
           break;
         }
-        case CHECK:
-          if (caps[inst.x] !== pos) stack.push({ pc: pc + 1, caps });
-          break;
         case RESET: {
-          const c = copy(caps);
+          this.spend(slots);
+          const c = caps.slice();
           c.fill(-1, inst.x, inst.y);
           stack.push({ pc: pc + 1, caps: c });
           break;
@@ -448,65 +489,132 @@ export function searchRegex(re: Regex, s: string, from: number, charge: Charge):
     }
   }
 
-  const fresh = () => new Array<number>(slots).fill(-1);
-  let clist: Thread[] = [];
-  let matched: number[] | null = null;
-  add(clist, 0, from, fresh());
-  for (let pos = from; ; pos++) {
-    generation++;
-    const nlist: Thread[] = [];
-    const code0 = pos < s.length ? s.charCodeAt(pos) : -1;
-    for (const t of clist) {
-      const inst = code[t.pc]!;
-      work++;
-      if (inst.op === MATCH) {
-        matched = t.caps;
-        break; // lower-priority threads lose to this match
+  /** The leftmost-first match at or after `from`, or null: O((text − from) × program) work. */
+  search(from: number): Match | null {
+    const { code, slots } = this.re;
+    const { s } = this;
+    this.spend(8 + slots);
+    const fresh = () => new Array<number>(slots).fill(-1);
+    let clist: Thread[] = [];
+    let matched: number[] | null = null;
+    this.generation++;
+    this.add(clist, 0, from, fresh());
+    for (let pos = from; ; pos++) {
+      this.generation++;
+      const nlist: Thread[] = [];
+      const c = pos < s.length ? s.charCodeAt(pos) : -1;
+      for (const t of clist) {
+        const inst = code[t.pc]!;
+        this.spend(1);
+        if (inst.op === MATCH) {
+          matched = t.caps;
+          break; // lower-priority threads lose to this match
+        }
+        if (c >= 0 && inst.test!(c)) this.add(nlist, t.pc + 1, pos + 1, t.caps);
       }
-      if (code0 >= 0 && inst.test!(code0)) add(nlist, t.pc + 1, pos + 1, t.caps);
+      if (pos >= s.length) break;
+      // No match yet: a match may also start at the next position, with the lowest priority.
+      if (!matched) this.add(nlist, 0, pos + 1, fresh());
+      else if (!nlist.length) break;
+      clist = nlist;
     }
-    charge(work);
-    work = 0;
-    if (pos >= s.length) break;
-    // No match yet: a match may also start at the next position, with the lowest priority.
-    if (!matched) add(nlist, 0, pos + 1, fresh());
-    else if (!nlist.length) break;
-    clist = nlist;
+    this.charge(this.work);
+    this.work = 0;
+    return matched ? { start: matched[0]!, end: matched[1]!, caps: matched } : null;
   }
-  charge(work);
-  return matched ? { start: matched[0]!, end: matched[1]!, caps: matched } : null;
-}
 
-/** Every match from the start, as `String.prototype.match` with the g flag finds them. */
-export function* allMatches(re: Regex, s: string, charge: Charge): Generator<Match> {
-  let from = 0;
-  while (from <= s.length) {
-    const m = searchRegex(re, s, from, charge);
-    if (!m) return;
-    yield m;
-    from = m.end > m.start ? m.end : m.end + 1;
+  /** Every match from the start, as `String.prototype.match` with the g flag finds them. */
+  *all(): Generator<Match> {
+    let from = 0;
+    while (from <= this.s.length) {
+      const m = this.search(from);
+      if (!m) return;
+      yield m;
+      from = m.end > m.start ? m.end : m.end + 1;
+    }
   }
 }
 
-/** JavaScript's replacement patterns: $$, $&, $`, $', $1–$99, $<name>. */
-export function substitute(by: string, s: string, m: Match, re: Regex): string {
-  if (!by.includes('$')) return by;
-  const group = (k: number) => (m.caps[k * 2]! < 0 || m.caps[k * 2 + 1]! < 0 ? '' : s.slice(m.caps[k * 2], m.caps[k * 2 + 1]));
-  return by.replace(/\$(\$|&|`|'|\d{1,2}|<([^>]*)>)/g, (all, tok: string, name: string | undefined) => {
-    if (tok === '$') return '$';
-    if (tok === '&') return s.slice(m.start, m.end);
-    if (tok === '`') return s.slice(0, m.start);
-    if (tok === "'") return s.slice(m.end);
-    if (name !== undefined) {
-      if (!re.names.size) return all;
-      const k = re.names.get(name);
-      return k === undefined ? '' : group(k);
+// --- Replacement -----------------------------------------------------------------------------
+
+/** A replacement text, parsed once per call: literal text, a group (0 = the whole match), or the text before or after the match. */
+export type Piece = { lit: string } | { group: number } | { side: 'before' | 'after' };
+
+/** JavaScript's replacement patterns ($$, $&, $`, $', $1–$99, $<name>) parsed into pieces. */
+export function parseReplacement(by: string, re: Regex): Piece[] {
+  const out: Piece[] = [];
+  let lit = '';
+  const piece = (p: Piece | null) => {
+    if (lit) out.push({ lit });
+    lit = '';
+    if (p) out.push(p);
+  };
+  for (let i = 0; i < by.length; i++) {
+    const c = by[i]!;
+    const next = by[i + 1] ?? '';
+    if (c !== '$' || next === '') {
+      lit += c;
+    } else if (next === '$') {
+      lit += '$';
+      i++;
+    } else if (next === '&') {
+      piece({ group: 0 });
+      i++;
+    } else if (next === '`' || next === "'") {
+      piece({ side: next === '`' ? 'before' : 'after' });
+      i++;
+    } else if (next >= '0' && next <= '9') {
+      const second = by[i + 2] ?? '';
+      const k2 = second >= '0' && second <= '9' ? Number(next + second) : 0;
+      const k1 = Number(next);
+      if (k2 >= 1 && k2 <= re.groups) {
+        piece({ group: k2 });
+        i += 2;
+      } else if (k1 >= 1 && k1 <= re.groups) {
+        piece({ group: k1 });
+        i++;
+      } else lit += '$';
+    } else if (next === '<' && re.names.size && by.indexOf('>', i + 2) >= 0) {
+      const end = by.indexOf('>', i + 2);
+      const k = re.names.get(by.slice(i + 2, end));
+      piece(k === undefined ? null : { group: k }); // an unknown name is empty
+      i = end;
+    } else lit += '$';
+  }
+  piece(null);
+  return out;
+}
+
+function pieceSpan(p: Piece, s: string, m: Match): [number, number] | null {
+  if ('lit' in p) return null;
+  if ('side' in p) return p.side === 'before' ? [0, m.start] : [m.end, s.length];
+  const a = m.caps[p.group * 2]!;
+  const b = m.caps[p.group * 2 + 1]!;
+  return a < 0 || b < 0 ? null : [a, b];
+}
+
+/** The length of the replacement of match `m`, without building it. */
+export function replacementLength(pieces: readonly Piece[], s: string, m: Match): number {
+  let n = 0;
+  for (const p of pieces) {
+    if ('lit' in p) n += p.lit.length;
+    else {
+      const span = pieceSpan(p, s, m);
+      if (span) n += span[1] - span[0];
     }
-    let k = Number(tok);
-    if (k > re.groups && tok.length === 2) {
-      k = Number(tok[0]);
-      return k >= 1 && k <= re.groups ? group(k) + tok[1] : all;
+  }
+  return n;
+}
+
+/** The replacement of match `m`. */
+export function expandReplacement(pieces: readonly Piece[], s: string, m: Match): string {
+  let out = '';
+  for (const p of pieces) {
+    if ('lit' in p) out += p.lit;
+    else {
+      const span = pieceSpan(p, s, m);
+      if (span) out += s.slice(span[0], span[1]);
     }
-    return k >= 1 && k <= re.groups ? group(k) : all;
-  });
+  }
+  return out;
 }

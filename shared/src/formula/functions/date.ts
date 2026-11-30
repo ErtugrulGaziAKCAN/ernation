@@ -10,7 +10,7 @@
 import type { Computed, DateValue } from '../../database';
 import { partsIn, utcMinute, utcMs } from '../../database/display';
 import { validCalendar } from '../../database/values';
-import { pointMs } from '../eval';
+import { pointMs, textOut } from '../eval';
 import type { EvalCtx, Registry } from '../types';
 import { ArgType, dateArg, define, EMPTY, num, text } from './util';
 
@@ -318,7 +318,11 @@ export function registerDate(r: Registry): void {
     returns: 'text',
     run: ([v, f], ctx) => {
       const d = dateArg(v!);
-      return d ? { t: 'text', v: formatWall(fieldsOf(d.start, d.tz, ctx), text(f!)) } : EMPTY;
+      if (!d) return EMPTY;
+      // A token writes at most 2.25 times its length ("MMMM" → "September"), so the text is
+      // at most 225,000 characters before textOut charges it and enforces the limit.
+      const format = text(f!);
+      return { t: 'text', v: textOut(ctx.budget, formatWall(fieldsOf(d.start, d.tz, ctx), format)) };
     },
   });
 }
