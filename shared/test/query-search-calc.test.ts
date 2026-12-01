@@ -304,3 +304,13 @@ describe('calculations on a number rollup (Task 7 review M9)', () => {
     expect(calculate('empty', toplam, rows, ctx())).toEqual(n(1));
   });
 });
+
+describe("status columns count per group, as Notion's (Plan 5 Task 5, P5-R49 carry)", () => {
+  it('count_per_group and percent_per_group under a status column count each status group of the kept rows', () => {
+    const r = run({}, { calculations: { [P.durum.id]: 'count_per_group' } });
+    expect(r.calculations![P.durum.id]).toEqual({ t: 'groups', v: [{ key: 'to_do', n: 2 }, { key: 'in_progress', n: 3 }, { key: 'complete', n: 2 }] });
+    const p = run({ filter: { property: P.sayi.id, condition: 'is_not_empty' } }, { calculations: { [P.durum.id]: 'percent_per_group' } });
+    // Kept: Toplantı (to_do), Giriş (in_progress), Test (complete), Çeviri (in_progress), Taslak (to_do).
+    expect(p.calculations![P.durum.id]).toEqual({ t: 'groups', v: [{ key: 'to_do', n: 0.4 }, { key: 'in_progress', n: 0.4 }, { key: 'complete', n: 0.2 }] });
+  });
+});

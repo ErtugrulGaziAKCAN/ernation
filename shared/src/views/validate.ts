@@ -13,6 +13,7 @@ import {
   MAX_FORM_QUESTIONS,
   MAX_VIEW_WIDTH,
   MIN_VIEW_WIDTH,
+  SUB_ITEM_DISPLAYS,
   VIEW_TYPES,
   type CalcFunction,
   type CardPreview,
@@ -22,6 +23,7 @@ import {
   type FormSettings,
   type FullView,
   type GroupSettings,
+  type SubItemDisplay,
   type ViewType,
 } from './types';
 
@@ -29,7 +31,10 @@ export type FormulaTypes = ReadonlyMap<string, FType>;
 export type ViewCheck = { ok: true; view: FullView } | { ok: false; code: 'invalid_view'; params?: { field: string } };
 
 const NOT_CALCULATIONS = new Set(['show_original', 'show_unique', 'count_per_group', 'percent_per_group']);
+/** The functions that give one value (a chart's y, a board column's total, a column's calculation). */
 export const CALC_FUNCTIONS = ROLLUP_FUNCTIONS.filter((f) => !NOT_CALCULATIONS.has(f)) as readonly CalcFunction[];
+/** A status column's calculation may also count per status group (Notion's "Count per group", Plan 5 Task 5). */
+export const PER_GROUP_CALC_FUNCTIONS = ['count_per_group', 'percent_per_group'] as const satisfies readonly CalcFunction[];
 const PREVIEWS: readonly CardPreview[] = ['none', 'cover', 'content', 'files'];
 const SIZES: readonly CardSize[] = ['small', 'medium', 'large'];
 const CHART_KINDS: readonly ChartSettings['kind'][] = ['bar_v', 'bar_h', 'line', 'donut', 'number'];
@@ -66,9 +71,15 @@ const bad = (field: string): never => {
 
 const AS_FORMULA = { id: '', name: '', type: 'formula', config: { expression: '' } } as PropertyDef;
 
-/** A function a bottom calculation (or a chart's y, a board column's total) may use on `prop`; a formula by its result type, a rollup by its function. */
-export function calcAllowed(prop: PropertyDef | undefined, fn: unknown, types: FormulaTypes): fn is CalcFunction {
-  if (!prop || !(CALC_FUNCTIONS as readonly unknown[]).includes(fn)) return false;
+/**
+ * A function a bottom calculation (or a chart's y, a board column's total) may use on `prop`; a
+ * formula by its result type, a rollup by its function. `perGroup`: a column's calculation, where a
+ * status column also takes its per-group counts (a chart's y and a board total are one number).
+ */
+export function calcAllowed(prop: PropertyDef | undefined, fn: unknown, types: FormulaTypes, opts: { perGroup?: boolean } = {}): fn is CalcFunction {
+  if (!prop) return false;
+  if (opts.perGroup && (PER_GROUP_CALC_FUNCTIONS as readonly unknown[]).includes(fn)) return prop.type === 'status';
+  if (!(CALC_FUNCTIONS as readonly unknown[]).includes(fn)) return false;
   // A rollup with a number result takes what a number formula takes (Task 7 review M9); other rollups nothing.
   if (prop.type === 'rollup') return isNumberRollup(prop) && rollupResultType(fn as CalcFunction, AS_FORMULA, 'number') !== null;
   return rollupResultType(fn as CalcFunction, prop, types.get(prop.id) ?? 'any') !== null;
@@ -216,7 +227,7 @@ function build(schema: Schema, input: unknown, types: FormulaTypes): FullView {
     if (known(id)) widths[id] = Math.round(w);
   }
   const calculations: Record<string, CalcFunction> = {};
-  for (const [id, fn] of Object.entries(obj(input.calculations, 'calculations'))) if (calcAllowed(props.get(id), fn, types)) calculations[id] = fn;
+  for (const [id, fn] of Object.entries(obj(input.calculations, 'calculations'))) if (calcAllowed(props.get(id), fn, types, { perGroup: true })) calculations[id] = fn;
 
   const table = obj(input.table, 'table');
   const frozen = table.frozen === undefined ? base.table.frozen : Number.isInteger(table.frozen) && (table.frozen as number) >= 0 && (table.frozen as number) <= 5 ? (table.frozen as 0) : bad('table');
@@ -247,7 +258,12 @@ function build(schema: Schema, input: unknown, types: FormulaTypes): FullView {
     calculations,
     group_settings: groupSettings(input.group_settings, 'group_settings'),
     sub_group_settings: groupSettings(input.sub_group_settings, 'sub_group_settings'),
-    table: { wrap: bool(table.wrap, base.table.wrap, 'table'), vertical_lines: bool(table.vertical_lines, base.table.vertical_lines, 'table'), frozen },
+    table: {
+      wrap: bool(table.wrap, base.table.wrap, 'table'),
+      vertical_lines: bool(table.vertical_lines, base.table.vertical_lines, 'table'),
+      frozen,
+      sub_items: table.sub_items === undefined ? base.table.sub_items : (SUB_ITEM_DISPLAYS as readonly unknown[]).includes(table.sub_items) ? (table.sub_items as SubItemDisplay) : bad('table'),
+    },
     board: {
       preview: oneOf(board.preview, PREVIEWS, base.board.preview, 'board'),
       files_property: filesProperty(board.files_property, props, 'board'),
@@ -368,7 +384,7 @@ function pruneView(schema: Schema, props: Map<string, PropertyDef>, view: FullVi
   if (Array.isArray(view.order)) out.order = view.order.filter((id) => !gone(id));
   if (isObj(view.widths)) out.widths = Object.fromEntries(Object.entries(view.widths).filter(([id]) => !gone(id)));
   if (isObj(view.calculations)) {
-    out.calculations = Object.fromEntries(Object.entries(view.calculations).filter(([id, fn]) => !gone(id) && (!suspect(id) || calcAllowed(props.get(id), fn, types))));
+    out.calculations = Object.fromEntries(Object.entries(view.calculations).filter(([id, fn]) => !gone(id) && (!suspect(id) || calcAllowed(props.get(id), fn, types, { perGroup: true }))));
   }
   const ref = (r: { fn: CalcFunction; property: string } | null) => (r && suspect(r.property) && !calcAllowed(props.get(r.property), r.fn, types) ? defaultChart().y : r);
   const files = (id: string | null) => (id !== null && props.get(id)?.type !== 'files' ? null : id);

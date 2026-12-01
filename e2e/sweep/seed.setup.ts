@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import { blocksToMarkdown } from '../../shared/src/blocks';
 import { ALL_BLOCKS } from '../../shared/test/fixtures/all-blocks';
 import { pdfBytes, pngBytes, wavBytes } from '../fixtures/media';
-import { apiIn, joinViaUi, MEMBER, OWNER, row, secret, sidebar, uploadIn } from '../helpers';
+import { apiIn, joinViaUi, MEMBER, OWNER, row, secret, seedLargeDatabase, sidebar, uploadIn } from '../helpers';
 import { GUEST, LONG_TEAMSPACE, MENUS_BODY, SEED_FILE, stateFile, TITLES, type Seed } from './seed';
 
 // The sweep's one rich workspace, made once per run on the fresh local D1 of
@@ -150,6 +150,51 @@ async function seedDatabases(owner: import('@playwright/test').Page, genel: stri
   ).views.slice(-8).map((v) => v.id);
   const chartKeys = ['vertical', 'horizontal', 'line', 'donut', 'number', 'stacked', 'empty', 'noAxis'] as const;
 
+  // The full table (Plan 5 Task 5): "Tablo denemesi" with sub-items on and a table view per sweep
+  // screen (wrapped, frozen, grouped, calculations), and "Büyük tablo" of 3,000 rows.
+  const demo = await create(TITLES.tableDemo, [
+    { name: 'Durum', type: 'select', config: { options: [{ name: 'Açık', color: 'blue' }, { name: 'Sürüyor', color: 'orange' }, { name: 'Kapalı', color: 'green' }] } },
+    { name: 'Sayı', type: 'number' },
+    { name: 'Metin', type: 'rich_text' },
+    { name: 'Tarih', type: 'date' },
+    { name: 'Etiketler', type: 'multi_select', config: { options: [{ name: 'Tasarım', color: 'purple' }, { name: 'Arka uç', color: 'red' }] } },
+    { name: 'Puan', type: 'number' },
+    { name: 'Not', type: 'rich_text' },
+    { name: 'Site', type: 'url' },
+  ]);
+  const d = demo.page.id;
+  await schemaOps(d, [{ op: 'sub_items', on: true }]);
+  const demoSchema = (await apiIn<{ database: { schema: { properties: Prop[]; sub_items: { parent: string } } } }>(owner, 'GET', `/api/databases/${d}`)).database.schema;
+  const dp = (name: string) => demoSchema.properties.find((p) => p.name === name)!.id;
+  const dopt = (prop: string, name: string) => demoSchema.properties.find((p) => p.name === prop)!.config.options!.find((o) => o.name === name)!.id;
+  const durumlar = ['Açık', 'Sürüyor', 'Kapalı'];
+  const demoRows = await rows(
+    d,
+    ['Ana sayfa', 'Ödeme akışı', 'Arama', 'Bildirimler', 'Profil', 'Raporlar', 'Ayarlar', 'Yardım'].map((title, i) => ({
+      title,
+      values: {
+        [dp('Durum')]: dopt('Durum', durumlar[i % 3]!),
+        [dp('Sayı')]: (i + 1) * 5,
+        [dp('Metin')]: text(i === 0 ? 'Uzun bir açıklama: renkler, yazı tipi, boşluklar ve bileşenler bu satırda birlikte anlatılıyor.' : `Kısa not ${i + 1}`),
+        [dp('Etiketler')]: i % 2 ? [dopt('Etiketler', 'Tasarım')] : [dopt('Etiketler', 'Arka uç')],
+        [dp('Puan')]: i,
+      },
+    })),
+  );
+  await rows(d, [
+    { title: 'Ana sayfa metinleri', values: { [demoSchema.sub_items.parent]: [demoRows[0]!], [dp('Durum')]: dopt('Durum', 'Açık'), [dp('Sayı')]: 2 } },
+    { title: 'Ana sayfa görselleri', values: { [demoSchema.sub_items.parent]: [demoRows[0]!], [dp('Durum')]: dopt('Durum', 'Sürüyor'), [dp('Sayı')]: 3 } },
+  ]);
+  const tableIds = (
+    await views(d, [
+      { op: 'add', view: { type: 'table', name: 'Sarılı', table: { wrap: true, vertical_lines: true, frozen: 1, sub_items: 'nested' } } },
+      { op: 'add', view: { type: 'table', name: 'Donmuş', table: { wrap: false, vertical_lines: true, frozen: 2, sub_items: 'nested' } } },
+      { op: 'add', view: { type: 'table', name: 'Gruplu', group_by: { property: dp('Durum') }, calculations: { [dp('Sayı')]: 'sum' } } },
+      { op: 'add', view: { type: 'table', name: 'Hesaplı', calculations: { [dp('Sayı')]: 'sum', title: 'count', [dp('Durum')]: 'count_values' } } },
+    ])
+  ).views.slice(-4).map((v) => v.id);
+  const bigTable = await seedLargeDatabase(owner, { kind: 'teamspace', id: genel }, 3000);
+
   return {
     tasks: t,
     projects: projects.page.id,
@@ -161,11 +206,15 @@ async function seedDatabases(owner: import('@playwright/test').Page, genel: stri
     taskChart,
     charts: c,
     chartViews: Object.fromEntries(chartKeys.map((k, i) => [k, chartIds[i]!])) as Record<(typeof chartKeys)[number], string>,
+    tableDemo: d,
+    tableViews: { wrapped: tableIds[0]!, frozen: tableIds[1]!, grouped: tableIds[2]!, calculations: tableIds[3]! },
+    bigTable,
   };
 }
 
 test('seed the sweep workspace', async ({ browser }) => {
-  test.setTimeout(180_000);
+  // "Büyük tablo" (Plan 5 Task 5): 3,000 rows in 150 calls.
+  test.setTimeout(360_000);
   const ctx = await browser.newContext({ locale: 'tr-TR', viewport: { width: 1280, height: 800 } });
   const owner = await ctx.newPage();
   await owner.goto('/login');

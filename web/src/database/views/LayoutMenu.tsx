@@ -1,4 +1,4 @@
-import { defaultView, LOAD_LIMITS, VIEW_TYPES, type FullView, type Schema, type ViewType } from '@ernation/shared';
+import { defaultView, LOAD_LIMITS, SUB_ITEM_DISPLAYS, VIEW_TYPES, type FullView, type Schema, type ViewType } from '@ernation/shared';
 import { useId, type ReactNode } from 'react';
 import { useT } from '../../i18n';
 import { MenuDivider, MenuItem, Popover, type Anchor } from '../../ui/Popover';
@@ -7,7 +7,9 @@ import { VIEW_ICONS } from './ViewTabs';
 // "⋯ › Düzen" of a view (Plan 5 Task 3, `edit`): the view's type, where its rows open ("Sayfaları
 // şurada aç": side peek, center peek, full page; Task 9 opens them) and its load limit (10, 25, 50,
 // 100 or "Tümü"). Each choice is one `update` of the view. The type-specific sections (table,
-// board, gallery, calendar, chart, form) are added by their renderer tasks.
+// board, gallery, calendar, chart, form) are added by their renderer tasks. A table's (Task 5):
+// "Bütün sütunları kaydır", "Dikey çizgileri göster" and, with sub-items on the database, how they
+// show ("Alt öğeler": İç içe, Düz, Kapalı).
 
 /**
  * The patch that turns `view` into a view of `type`: the type, and what that type cannot be without
@@ -82,6 +84,31 @@ export function LayoutMenu(props: { anchor: Anchor; view: FullView; schema: Sche
         <MenuItem key={n ?? 'all'} kind="radio" label={n === null ? mv.all : String(n)} checked={view.load_limit === n} onSelect={() => view.load_limit !== n && set({ load_limit: n })} />
       ))}
       </Section>
+      {view.type === 'table' && <TableSection view={view} schema={props.schema} onPatch={set} />}
     </Popover>
+  );
+}
+
+/** A table's own settings (Plan 5 Task 5). */
+function TableSection({ view, schema, onPatch }: { view: FullView; schema: Schema; onPatch(patch: Partial<FullView>): void }) {
+  const m = useT();
+  const mt = m.database.tableView;
+  const t = view.table;
+  return (
+    <>
+      <MenuDivider />
+      <MenuItem kind="checkbox" label={mt.wrap} checked={t.wrap} onSelect={() => onPatch({ table: { ...t, wrap: !t.wrap } })} />
+      <MenuItem kind="checkbox" label={mt.verticalLines} checked={t.vertical_lines} onSelect={() => onPatch({ table: { ...t, vertical_lines: !t.vertical_lines } })} />
+      {schema.sub_items && (
+        <>
+          <MenuDivider />
+          <Section title={mt.subItems}>
+            {SUB_ITEM_DISPLAYS.map((d) => (
+              <MenuItem key={d} kind="radio" label={mt.subItemModes[d]} checked={t.sub_items === d} onSelect={() => t.sub_items !== d && onPatch({ table: { ...t, sub_items: d } })} />
+            ))}
+          </Section>
+        </>
+      )}
+    </>
   );
 }

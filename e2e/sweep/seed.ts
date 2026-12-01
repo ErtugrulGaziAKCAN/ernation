@@ -29,6 +29,8 @@ export const TITLES = {
   taskRow: 'Ana sayfa tasarımı',
   viewsOverflow: 'Görünüm taşması',
   charts: 'Grafik denemesi',
+  tableDemo: 'Tablo denemesi',
+  bigTable: 'Büyük tablo',
 } as const;
 export type PageKey = keyof typeof TITLES;
 
@@ -68,6 +70,10 @@ export type Seed = {
   taskChart: string;
   charts: string;
   chartViews: Record<'vertical' | 'horizontal' | 'line' | 'donut' | 'number' | 'stacked' | 'empty' | 'noAxis', string>;
+  /** Plan 5 Task 5: "Tablo denemesi" (sub-items on) with a table view per screen, and "Büyük tablo" (3,000 rows); changed by no screen. */
+  tableDemo: string;
+  tableViews: Record<'wrapped' | 'frozen' | 'grouped' | 'calculations', string>;
+  bigTable: string;
 };
 
 const STATE = join(__dirname, '..', '.state');

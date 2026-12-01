@@ -1,5 +1,5 @@
 import { expect, test, type BrowserContext, type Page, type Response } from '@playwright/test';
-import { meetingRows, MEETING_WORD, seedViewsDb } from './database-fixtures';
+import { meetingRows, MEETING_WORD, seedViewsDb, VIEWS_ROWS } from './database-fixtures';
 import { apiIn, createWatch, MEMBER, OWNER, signInViaUi } from './helpers';
 
 // Plan 5 Task 3: view tabs, the view bar and the view-aware store. The owner adds, renames,
@@ -27,7 +27,7 @@ const settled = (page: Page) => page.evaluate(() => new Promise<void>((done) => 
 const viewsSaved = (page: Page) => page.waitForResponse((r) => r.request().method() === 'PATCH' && new URL(r.url()).pathname === `/api/databases/${db}/views` && r.ok());
 const queried = (page: Page) => page.waitForResponse((r) => r.request().method() === 'POST' && new URL(r.url()).pathname === `/api/databases/${db}/query` && r.ok());
 const headers = (page: Page) => page.getByTestId('db-table').locator('thead th[data-property]').evaluateAll((ths) => ths.map((th) => (th as HTMLElement).dataset.property!));
-const bodyRows = (page: Page) => page.getByTestId('db-table').locator('tbody tr');
+const bodyRows = (page: Page) => page.getByTestId('db-table').locator('tbody tr[data-row]');
 
 async function openDb(page: Page, path = `/p/${db}`) {
   await page.goto(path);
@@ -185,7 +185,10 @@ test('hide Etiketler from Properties and drag Tarih before Sayı; the member see
 
 test('search "toplantı" leaves the matching rows and the count in the toolbar', async () => {
   await openDb(owner);
-  await expect(bodyRows(owner)).toHaveCount(100);
+  // The virtual table (Task 5): every row of the view is an item (the ones not loaded yet too), plus the header and calculation rows.
+  const grid = owner.getByTestId('db-table').locator('table');
+  await expect.poll(async () => Number(await grid.getAttribute('aria-rowcount'))).toBeGreaterThanOrEqual(VIEWS_ROWS + 2);
+  const all = (await grid.getAttribute('aria-rowcount'))!;
   await owner.getByTestId('db-search-open').click();
   const box = owner.getByTestId('db-search');
   await expect(box).toBeFocused();
@@ -202,7 +205,7 @@ test('search "toplantı" leaves the matching rows and the count in the toolbar',
   q = queried(owner);
   await box.press('Escape');
   await q;
-  await expect(bodyRows(owner)).toHaveCount(100);
+  await expect(grid).toHaveAttribute('aria-rowcount', all);
 });
 
 test('a member with edit_content sees no tab menu, no "+" and no Properties toggles', async () => {

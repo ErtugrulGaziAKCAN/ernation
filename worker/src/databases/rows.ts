@@ -1,3 +1,4 @@
+import type { ListableCache } from './query';
 import {
   betweenRandom,
   foldCase,
@@ -129,6 +130,8 @@ export type RowsCtx = {
   computer: Computer;
   /** When the account names were last read (0: never). */
   usersAt: { at: number };
+  /** Whom each reader may list, kept between queries (query.ts ListableCache; the DO sets it). */
+  listable?: ListableCache;
   /** Filled by every write batch: database id → its version after the batch, for each database the batch moved (live notices). */
   moved?: Map<string, number>;
   /** Databases whose schema a row write changed (new options), with their schema_version after it (P4-R82). */

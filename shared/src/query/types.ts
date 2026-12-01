@@ -3,8 +3,12 @@
 import type { Computed, RollupFunction } from '../database';
 import type { RelativeDay, WeekStart } from '../database/dates';
 
-/** A bottom calculation (views `CalcFunction`): a rollup function that gives one value. */
-export type CalcFunction = Exclude<RollupFunction, 'show_original' | 'show_unique' | 'count_per_group' | 'percent_per_group'>;
+/**
+ * A bottom calculation (views `CalcFunction`): a rollup function that gives one value, or a status
+ * column's per-group counts (`count_per_group`, `percent_per_group`: Notion's "Count per group",
+ * Plan 5 Task 5), which only a status column's calculation takes (views `calcAllowed`).
+ */
+export type CalcFunction = Exclude<RollupFunction, 'show_original' | 'show_unique'>;
 
 /** A row as the Workspace DO holds it: page columns, stored values and computed results. */
 export type QueryRow = {

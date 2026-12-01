@@ -99,6 +99,11 @@ export class Visibility {
   private readonly people = new Map<string, boolean>();
   /** Every person the reader may list, when the read has the whole set (an agent's): nothing is then asked. */
   private everyone: ReadonlySet<string> | null = null;
+  /**
+   * Whom the reader could list at their last queries (ListableCache): enough to name a person in the
+   * answer's `people` (F29, names only), never to show an email (`masks` asks D1 at once, P4-R67).
+   */
+  private hints: ReadonlyMap<string, boolean> = new Map();
 
   /** `self`: the reader, who may always list themselves (list-users' set): their own email needs no lookup (P4-R69 I1). */
   constructor(
@@ -174,9 +179,25 @@ export class Visibility {
     if (who.length) this.takePeople(who, res[need.length ? 1 : 0]);
   }
 
-  /** Whether the reader may list person `id` (asked about in this read, or the whole listable set known). */
+  /** What this read knows of whom the reader may list (person id → may list), for the DO's cache (ListableCache). */
+  knownPeople(): ReadonlyMap<string, boolean> {
+    return this.people;
+  }
+
+  /** Earlier answers of whom the reader may list, for naming people only (ListableCache). */
+  hint(people: ReadonlyMap<string, boolean>): void {
+    this.hints = people;
+  }
+
+  /** The people a read names (not their emails) that neither this read nor a hint knows. */
+  unhinted(ids: Iterable<string>): string[] {
+    return [...ids].filter((id) => !this.hints.has(id));
+  }
+
+  /** Whether the reader may list person `id` (asked about in this read, the whole listable set known, or a hint): the answer names them. */
   listable(id: string): boolean {
-    return this.everyone ? this.everyone.has(id) : this.people.get(id) === true;
+    if (this.everyone) return this.everyone.has(id);
+    return (this.people.get(id) ?? this.hints.get(id)) === true;
   }
 
   /** A touched-set entry the reader may not see: a hidden row, or the email of a person they may not list. */
@@ -781,7 +802,7 @@ function calculationsOf(schema: Schema, raw: Record<string, unknown>, view: Full
   const c = raw.calculations;
   if (!isObj(c) || Object.keys(c).length > schema.properties.length) return stop(refuse(400, 'invalid_request'));
   const props = new Map(schema.properties.map((p) => [p.id, p]));
-  for (const [id, fn] of Object.entries(c)) if (!calcAllowed(props.get(id), fn, types)) return stop(refuse(400, 'invalid_request'));
+  for (const [id, fn] of Object.entries(c)) if (!calcAllowed(props.get(id), fn, types, { perGroup: true })) return stop(refuse(400, 'invalid_request'));
   return c as Record<string, CalcFunction>;
 }
 
@@ -881,6 +902,49 @@ function catching<T>(fn: () => Promise<DbResult<T>>): Promise<DbResult<T>> {
 // --- query ---------------------------------------------------------------------------------------
 
 /**
+ * Whom each reader may list, as their last queries found (Plan 5 Task 5, the Task 2 M4 carry): a
+ * warm query on a people-heavy database asked D1 about every person its rows name on every read
+ * (185 rows read for 60 people). Those answers only decide whether the answer's `people` names a
+ * person (F29: names, never emails), so they are kept for the account names' own refresh time
+ * (USERS_TTL_MS), the staleness those names already have; an email a formula reads is still asked
+ * at every read, so a disabled account's email hides at once (P4-R67). A guest's set follows the
+ * grants of the pages they can see, so a guest is never cached. At most `max` readers are kept
+ * (the oldest goes first).
+ */
+export class ListableCache {
+  private readonly byReader = new Map<string, { at: number; people: Map<string, boolean> }>();
+  constructor(
+    private readonly ttl = USERS_TTL_MS,
+    private readonly max = 200,
+    private readonly now: () => number = Date.now,
+  ) {}
+
+  /** Gives a read what is known of the reader's listable people, as hints (nothing for a guest or once stale). */
+  seed(vis: Visibility, by: Caller): void {
+    if (by.role === 'guest') return;
+    const entry = this.byReader.get(by.id);
+    if (!entry) return;
+    if (this.now() - entry.at > this.ttl) {
+      this.byReader.delete(by.id);
+      return;
+    }
+    vis.hint(entry.people);
+  }
+
+  /** Keeps what a read learnt (its first lookup starts the reader's time). */
+  keep(vis: Visibility, by: Caller): void {
+    if (by.role === 'guest') return;
+    let entry = this.byReader.get(by.id);
+    if (!entry) {
+      if (this.byReader.size >= this.max) this.byReader.delete(this.byReader.keys().next().value!);
+      entry = { at: this.now(), people: new Map() };
+      this.byReader.set(by.id, entry);
+    }
+    for (const [id, may] of vis.knownPeople()) if (id !== by.id) entry.people.set(id, may);
+  }
+}
+
+/**
  * POST /api/databases/:id/query (Workspace.query): the rows of `dbId` the reader can see,
  * filtered, searched, sorted and grouped (the view's settings under the input's own; with `link`,
  * the view comes from that linked block's set), a page of them from the cursor's offset, or with
@@ -900,6 +964,8 @@ export function queryRows(ctx: RowsCtx, by: Caller, dbId: string, input: unknown
     const weekStart = (input.week_start ?? 'monday') as WeekStart;
     const { store, computer } = ctx;
     const vis = new Visibility(store, by.id);
+    // Whom the reader may list, as their last queries found (a people-heavy database asks no more).
+    ctx.listable?.seed(vis, by);
     // The ACLs of the rows the DO holds ride in the read batch; a row new to the DO may need one more call.
     const before = store.get(dbId);
     const known = before ? [...aclsOf(store, before.schema, before.rows.values())].filter((a) => a !== before.page.acl_id) : [];
@@ -907,7 +973,9 @@ export function queryRows(ctx: RowsCtx, by: Caller, dbId: string, input: unknown
     // answer names, by name, the ones the reader may not list, F29), unless the reader is an agent,
     // which reads its whole listable set.
     const agent = common.format === 'agent';
-    const knownPeople = before && !agent ? [...emailsReadOf(store, before.rows.values()), ...personIdsOf(before.schema, before.rows.values())] : [];
+    // The emails are always asked (a disabled account's email hides at once, P4-R67); the people the
+    // answer only names, unless the reader's last queries knew them (ListableCache).
+    const knownPeople = before && !agent ? [...emailsReadOf(store, before.rows.values()), ...vis.unhinted(personIdsOf(before.schema, before.rows.values()))] : [];
     // An agent's filter values (emails, row addresses) are looked up in the same batch.
     const named = paging.byName ? namedValueStatements(ctx.d1, by, input.filter) : { stmts: [], read: () => ({ emails: new Map(), addresses: new Map() }) };
     // A linked block's view set (the Worker checked the link belongs to this database and the reader sees its host).
@@ -956,7 +1024,8 @@ export function queryRows(ctx: RowsCtx, by: Caller, dbId: string, input: unknown
     const overrides = new Map<string, Override>();
     if (volatile.size > 0) for (const r of candidates) overrides.set(r.id, computer.evaluate(dbId, r, { now, tz: common.tz, only: volatile }));
     const people = agent ? [] : personIdsOf(db.schema, candidates.map((r) => (overrides.has(r.id) ? { ...r, computed: { ...r.computed, ...overrides.get(r.id)!.computed } } : r)));
-    await vis.load(ctx.d1, by, aclsOf(store, db.schema, candidates, overrides), [...emailsReadOf(store, candidates, overrides), ...people]);
+    await vis.load(ctx.d1, by, aclsOf(store, db.schema, candidates, overrides), [...emailsReadOf(store, candidates, overrides), ...vis.unhinted(people)]);
+    if (!agent) ctx.listable?.keep(vis, by);
 
     const shown = new Map<string, Shown>();
     const rows: QueryRow[] = [];

@@ -45,6 +45,22 @@ export function parseNumber(t: string): number | null | undefined {
   return /^[-+]?(\d+\.?\d*|\.\d+)(e[-+]?\d+)?$/i.test(s) && Number.isFinite(n) ? n : undefined;
 }
 
+/** A character typed on a cell (the table's keyboard, Plan 5 Task 5): the field it opens starts with it, replacing the value. */
+let typed: { el: HTMLElement; text: string } | null = null;
+export function typeInto(el: HTMLElement, text: string): void {
+  typed = { el, text };
+}
+/** Forgets a typed character no field took (a cell that is not text). */
+export function clearTyped(): void {
+  typed = null;
+}
+/** The character typed on `el`, once (null when none). */
+function takeTyped(el: HTMLElement): string | null {
+  const t = typed;
+  typed = null;
+  return t && t.el === el ? t.text : null;
+}
+
 /** A field being typed in: counts as a draft of the store (DraftContext) from the first change until it ends. */
 export function useDraft(): { touch(): void; release(): void } {
   const begin = useContext(DraftContext);
@@ -62,6 +78,8 @@ export function useDraft(): { touch(): void; release(): void } {
 
 export function TextCell({ prop, value, autoEdit = false, ...props }: EditProps & { prop: PropertyDef; value: unknown; autoEdit?: boolean }) {
   const [editing, setEditing] = useState(autoEdit);
+  /** Typed on the cell to start editing: the field's text. */
+  const [start, setStart] = useState<string | null>(null);
   const button = useRef<HTMLButtonElement>(null);
   /** The field ended by a key: the cell takes the focus back (the grid's keyboard goes on from it). */
   const refocus = useRef(false);
@@ -75,11 +93,25 @@ export function TextCell({ prop, value, autoEdit = false, ...props }: EditProps 
       button.current?.focus();
     }
   }, [editing]);
-  if (!editing) return <CellButton ref={button} view={props.view} place={props.place} label={props.label} popup={false} onOpen={() => setEditing(true)} />;
+  if (!editing)
+    return (
+      <CellButton
+        ref={button}
+        view={props.view}
+        place={props.place}
+        label={props.label}
+        popup={false}
+        onOpen={(el) => {
+          setStart(takeTyped(el));
+          setEditing(true);
+        }}
+      />
+    );
   return (
     <TextField
       prop={prop}
       initial={editText(prop, value)}
+      typed={start}
       label={props.label}
       onWrite={props.onWrite}
       onDone={(byKey) => {
@@ -90,10 +122,25 @@ export function TextCell({ prop, value, autoEdit = false, ...props }: EditProps 
   );
 }
 
-function TextField({ prop, initial, label, onWrite, onDone }: { prop: PropertyDef; initial: string; label: string; onWrite(v: unknown): void; onDone(byKey: boolean): void }) {
+function TextField({
+  prop,
+  initial,
+  typed,
+  label,
+  onWrite,
+  onDone,
+}: {
+  prop: PropertyDef;
+  initial: string;
+  /** Typed on the cell: the field starts with it in place of the value. */
+  typed: string | null;
+  label: string;
+  onWrite(v: unknown): void;
+  onDone(byKey: boolean): void;
+}) {
   const draft = useDraft();
-  const text = useRef(initial);
-  const dirty = useRef(false);
+  const text = useRef(typed ?? initial);
+  const dirty = useRef(typed !== null);
   const done = useRef(false);
   const save = () => {
     if (!dirty.current || text.current === initial) return;
@@ -110,6 +157,7 @@ function TextField({ prop, initial, label, onWrite, onDone }: { prop: PropertyDe
   // Gone with the page while typed in (no blur comes): saved now.
   useLayoutEffect(() => {
     done.current = false;
+    if (dirty.current) draft.touch();
     return () => {
       if (done.current) return;
       done.current = true;
@@ -124,7 +172,7 @@ function TextField({ prop, initial, label, onWrite, onDone }: { prop: PropertyDe
     'data-testid': 'db-cell-input',
     // A field the user just asked for takes the caret.
     autoFocus: true,
-    defaultValue: initial,
+    defaultValue: typed ?? initial,
     'aria-label': label,
     // The caret starts after the text, as Notion's.
     onFocus: (e: { currentTarget: HTMLInputElement | HTMLTextAreaElement }) => e.currentTarget.setSelectionRange(e.currentTarget.value.length, e.currentTarget.value.length),

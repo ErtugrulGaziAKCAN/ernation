@@ -22,7 +22,7 @@ let counts: Awaited<ReturnType<typeof seedViewsDb>>['counts'];
 /** The `total` of the latest query answer each page got. */
 const totals = new Map<Page, number>();
 
-const bodyRows = (page: Page) => page.getByTestId('db-table').locator('tbody tr');
+const bodyRows = (page: Page) => page.getByTestId('db-table').locator('tbody tr[data-row]');
 const chips = (page: Page) => page.getByTestId('db-filter-chip');
 const viewsSaved = (page: Page) => page.waitForResponse((r) => r.request().method() === 'PATCH' && new URL(r.url()).pathname === `/api/databases/${db}/views` && r.ok());
 const lastTotal = (page: Page) => totals.get(page) ?? -1;
@@ -93,7 +93,8 @@ test('a status filter chip "Durum: Tamamlandı" leaves counts.durum.Tamamlandı 
   await pickOption(owner, pop, 'Durum', 'Tamamlandı');
   await expect(chips(owner)).toHaveText(['Durum: Tamamlandı']);
   await expect.poll(() => lastTotal(owner)).toBe(counts.durum['Tamamlandı']);
-  await expect(bodyRows(owner)).toHaveCount(counts.durum['Tamamlandı']!);
+  // The virtual table draws the rows near the window (Task 5): its row count is the view's, with the header and calculation rows.
+  await expect(owner.getByTestId('db-table').locator('table')).toHaveAttribute('aria-rowcount', String(counts.durum['Tamamlandı']! + 2));
   // The owner's draft: "Sıfırla" and "Herkes için kaydet"; nothing saved.
   await owner.keyboard.press('Escape');
   await expect(owner.getByTestId('db-draft-save')).toHaveText('Herkes için kaydet');

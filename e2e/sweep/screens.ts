@@ -35,6 +35,12 @@ export const SHELL_ELLIPSIS = [
   '[data-testid="sidebar"] .row-title', // sidebar page and teamspace rows
   '[data-testid="tab"] .tab-title', // tab titles
   '.breadcrumb .crumb-label', // breadcrumb items
+  // A database table with wrap off cuts its cells, as Notion's (Plan 5 Task 5): the full value is in the cell's editor and on the row page.
+  '.db-table.nowrap .db-cell-button',
+  '.db-table.nowrap .db-cell-static',
+  '.db-table.nowrap .db-page-title',
+  '.db-table.nowrap .db-person-name',
+  '.db-table.nowrap .db-file-name',
 ];
 export const ellipsisFor = (s: Screen) => s.ellipsis ?? (s.who === 'anon' ? [] : SHELL_ELLIPSIS);
 
@@ -269,6 +275,16 @@ async function chartPage(page: Page, seed: Seed, key: PageKey, view: string, sta
 
 /** Long view names are cut in their tab, the full name in the view menu and the overflow list. */
 const VIEW_TAB_ELLIPSIS = [...SHELL_ELLIPSIS, '.db-tab-name', '.menu-label'];
+/** The table's screens: a view tab, a menu label or a cell with wrap off (SHELL_ELLIPSIS) may be cut. */
+const TABLE_ELLIPSIS = VIEW_TAB_ELLIPSIS;
+
+/** A view of a seeded database's table (`view`, else its first), drawn. */
+async function tablePage(page: Page, seed: Seed, key: PageKey, view?: string) {
+  await page.goto(`/p/${seed[key]}${view ? `?v=${encodeURIComponent(view)}` : ''}`);
+  await expect(sidebar(page)).toBeVisible({ timeout: 15_000 });
+  await expect(page.getByTestId('page-title')).toHaveText(TITLES[key]);
+  await expect(page.getByTestId('db-table').locator('tbody tr[data-row]').first()).toBeVisible({ timeout: 15_000 });
+}
 
 async function share(page: Page, ctx: Ctx, key: PageKey) {
   await seededPage(page, ctx.seed, key);
@@ -813,6 +829,104 @@ export const SCREENS: Screen[] = [
     open: async (page, { seed, m }) => {
       await chartPage(page, seed, 'charts', seed.chartViews.noAxis, 'chart-no-axis');
       await expect(page.getByTestId('chart-no-axis')).toHaveText(m.database.chart.noAxis);
+    },
+  },
+
+  // ---- the full table (Plan 5 Task 5) ----
+  {
+    name: 'table-full',
+    who: 'owner',
+    ellipsis: TABLE_ELLIPSIS,
+    open: async (page, { seed }) => {
+      await tablePage(page, seed, 'tasks');
+      await expect(page.getByTestId('db-table').locator('table.nowrap.vlines')).toBeVisible();
+      await expect(page.getByTestId('db-table').locator('tbody tr[data-row]')).toHaveCount(8);
+    },
+  },
+  {
+    name: 'table-wrapped',
+    who: 'owner',
+    ellipsis: TABLE_ELLIPSIS,
+    open: async (page, { seed }) => {
+      await tablePage(page, seed, 'tableDemo', seed.tableViews.wrapped);
+      await expect(page.getByTestId('db-table').locator('table.wrap')).toBeVisible();
+    },
+  },
+  {
+    name: 'table-frozen',
+    who: 'owner',
+    ellipsis: TABLE_ELLIPSIS,
+    open: async (page, { seed }) => {
+      await tablePage(page, seed, 'tableDemo', seed.tableViews.frozen);
+      const second = page.getByTestId('db-table').locator('thead th[data-property]').nth(1);
+      await expect(second).toHaveClass(/db-frozen/);
+      const x = (await second.boundingBox())!.x;
+      await page.getByTestId('db-table').evaluate((el) => (el.scrollLeft = 300));
+      await expect.poll(async () => Math.round((await page.getByTestId('db-table').locator('thead th[data-property]').nth(3).boundingBox())!.x)).toBeLessThan(Math.round(x) + 400);
+      expect(Math.round((await second.boundingBox())!.x)).toBe(Math.round(x));
+    },
+  },
+  {
+    name: 'table-grouped',
+    who: 'owner',
+    ellipsis: TABLE_ELLIPSIS,
+    open: async (page, { seed }) => {
+      await tablePage(page, seed, 'tableDemo', seed.tableViews.grouped);
+      const groups = page.getByTestId('db-tgroup');
+      await expect(groups).toHaveCount(3);
+      await groups.first().getByTestId('db-tgroup-toggle').click();
+      await expect(groups.first().getByTestId('db-tgroup-toggle')).toHaveAttribute('aria-expanded', 'false');
+      await expect(page.getByTestId('db-tgroup-calcs').first()).toBeVisible();
+    },
+  },
+  {
+    name: 'table-calculations',
+    who: 'owner',
+    ellipsis: TABLE_ELLIPSIS,
+    open: async (page, { seed, m }) => {
+      await tablePage(page, seed, 'tableDemo', seed.tableViews.calculations);
+      const calc = page.getByTestId('db-calcs').locator(`[data-property="${await page.getByTestId('db-table').locator('thead th[data-property]').nth(2).getAttribute('data-property')}"]`);
+      await calc.getByTestId('db-calc').click();
+      await expect(page.getByRole('menu').getByRole('menuitemradio', { name: m.database.tableView.none })).toBeVisible();
+    },
+  },
+  {
+    name: 'table-large',
+    who: 'owner',
+    ellipsis: TABLE_ELLIPSIS,
+    open: async (page, { seed }) => {
+      await tablePage(page, seed, 'bigTable');
+      const view = page.getByTestId('page-view');
+      // Mid-scroll: about row 1,500 (rows load as the window reaches them; no more than 80 are drawn).
+      await view.evaluate((el) => (el.scrollTop = el.scrollHeight / 2));
+      await expect(page.getByTestId('db-table').locator('tbody tr.db-placeholder')).toHaveCount(0, { timeout: 30_000 });
+      expect(await page.getByTestId('db-table').locator('tbody tr[data-row]').count()).toBeLessThanOrEqual(80);
+    },
+  },
+  {
+    name: 'table-subitems',
+    who: 'owner',
+    ellipsis: TABLE_ELLIPSIS,
+    open: async (page, { seed }) => {
+      await tablePage(page, seed, 'tableDemo');
+      const toggle = page.getByTestId('db-subitem-toggle').first();
+      await toggle.click();
+      await expect(toggle).toHaveAttribute('aria-expanded', 'true');
+      await expect(page.getByTestId('db-table').locator('tbody tr[data-row]')).toHaveCount(10);
+    },
+  },
+  {
+    name: 'table-keyboard-focus',
+    who: 'owner',
+    ellipsis: TABLE_ELLIPSIS,
+    open: async (page, { seed }) => {
+      await tablePage(page, seed, 'tasks');
+      const title = page.getByTestId('db-table').locator('tbody tr[data-row]').first().locator('th[data-property="title"] [data-testid="db-cell-value"]');
+      await title.focus();
+      await page.keyboard.press('ArrowRight');
+      await page.keyboard.press('ArrowRight');
+      await page.keyboard.press('ArrowDown');
+      await expect(page.locator('[data-testid="db-table"] tbody [data-nav]:focus')).toHaveCount(1);
     },
   },
 

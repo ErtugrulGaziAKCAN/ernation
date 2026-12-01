@@ -131,3 +131,18 @@ export async function typeTitle(page: Page, title: string) {
   await saved;
   await expect(row(page, title).first()).toBeVisible();
 }
+
+/**
+ * A "Büyük tablo" database of `n` rows "Satır 1…n" under `parent`, made as `who` through
+ * POST …/rows, 20 rows a call (Plan 5 Task 5: the virtual table's large fixture). Its id.
+ */
+export async function seedLargeDatabase(who: Page, parent: { kind: string; id: string }, n: number): Promise<string> {
+  const db = (await apiIn<{ page: { id: string } }>(who, 'POST', '/api/databases', { parent, title: 'Büyük tablo', properties: [{ name: 'Sayı', type: 'number' }] })).page.id;
+  const props = (await apiIn<{ database: { schema: { properties: { id: string; name: string }[] } } }>(who, 'GET', `/api/databases/${db}`)).database.schema.properties;
+  const sayi = props.find((p) => p.name === 'Sayı')!.id;
+  for (let i = 0; i < n; i += 20) {
+    const rows = Array.from({ length: Math.min(20, n - i) }, (_, k) => ({ title: `Satır ${i + k + 1}`, values: { [sayi]: i + k + 1 } }));
+    await apiIn(who, 'POST', `/api/databases/${db}/rows`, { rows });
+  }
+  return db;
+}

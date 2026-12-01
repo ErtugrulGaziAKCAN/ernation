@@ -160,5 +160,14 @@ add('chart axis and data labels: chart-label on bg', 'chart-label', 'bg', TEXT);
 add('chart tooltip: text on menu-bg', 'text', 'menu-bg', TEXT);
 add('chart axis line: chart-axis vs bg', 'chart-axis', 'bg', LARGE);
 
+// The full table (Plan 5 Task 5): the row handle and the group and sub-item toggles are UI parts;
+// the drop line and the column resize line too; calculation names and group counts are text, also
+// on a hovered row; a group's name is Plan 4's tag (above).
+add('table row handle and toggles: icon-secondary vs bg', 'icon-secondary', 'bg', LARGE);
+add('table drop line and column resize line: accent vs bg', 'accent', 'bg', LARGE);
+add('table calculation names and group counts: text-tertiary on bg', 'text-tertiary', 'bg', TEXT);
+add('table calculation on a hovered row: text-tertiary on button-hover over bg', 'text-tertiary', ['bg', 'button-hover'], TEXT);
+add('table calculation value: text on bg', 'text', 'bg', TEXT);
+
 // The OAuth consent page the Worker renders (worker/src/oauth/authorize.ts), by its theme tokens.
 for (const [fg, bg, min] of CONSENT_PAIRS) add(`consent page: ${fg} (${CONSENT_TOKENS[fg]}) on ${bg} (${CONSENT_TOKENS[bg]})`, CONSENT_TOKENS[fg], CONSENT_TOKENS[bg], min);

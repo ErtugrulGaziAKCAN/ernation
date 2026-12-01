@@ -1,16 +1,17 @@
-import { useEffect, useLayoutEffect, useMemo, useRef, useState, type RefObject } from 'react';
+import { useEffect, useLayoutEffect, useMemo, useState } from 'react';
 import { api, type TreePage } from '../api';
 import { messages, useLocale, useT } from '../i18n';
 import { toast } from '../ui/toast';
 import { closeHistory, useHistoryOpen, usePageState } from '../page/page-state';
 import { navigate, useRoute } from '../router';
+import { openPage } from '../shell/actions';
 import type { CellCtx } from './cells';
 import { DatabaseHistory, DatabasePreview, type ShownVersion } from './DatabaseHistory';
 import type { DbEdit } from './PropertyMenu';
 import { createSchemaEdit } from './schema-edit';
 import { usePeople } from './cells/PeopleCell';
 import { rememberTitles, useTitles } from './cells/RelationCell';
-import { createDbStore, DraftContext, useDbState, viewerZone, type DbStore } from './db-store';
+import { createDbStore, DraftContext, useDbState, viewerZone } from './db-store';
 import { liveFor } from './live';
 import { ChartView } from './chart/Chart';
 import { Table } from './Table';
@@ -42,44 +43,6 @@ export function useCellCtx(): CellCtx {
   return { m, locale, tz: viewerZone(), now: Date.now(), users, titles };
 }
 
-/**
- * Tells the store which rows are on screen (F4: a notice re-reads the rows near them): the table's
- * rows inside the window, found by halving (row rects only). Task 5's virtual rows replace it.
- */
-function useRowWindow(store: DbStore, host: RefObject<HTMLElement | null>, count: number) {
-  useEffect(() => {
-    let frame = 0;
-    const measure = () => {
-      frame = 0;
-      const rows = host.current?.querySelectorAll<HTMLElement>('tbody tr[data-row]');
-      if (!rows || rows.length === 0) return;
-      const below = (i: number, y: number) => rows[i]!.getBoundingClientRect().bottom < y;
-      const find = (y: number) => {
-        let lo = 0;
-        let hi = rows.length - 1;
-        while (lo < hi) {
-          const mid = (lo + hi) >> 1;
-          if (below(mid, y)) lo = mid + 1;
-          else hi = mid;
-        }
-        return lo;
-      };
-      store.setWindow(find(0), find(window.innerHeight));
-    };
-    const later = () => {
-      if (!frame) frame = requestAnimationFrame(measure);
-    };
-    later();
-    document.addEventListener('scroll', later, { capture: true, passive: true });
-    window.addEventListener('resize', later);
-    return () => {
-      if (frame) cancelAnimationFrame(frame);
-      document.removeEventListener('scroll', later, { capture: true });
-      window.removeEventListener('resize', later);
-    };
-  }, [store, host, count]);
-}
-
 export function DatabaseView({ page }: { page: TreePage }) {
   const m = useT();
   const ctx = useCellCtx();
@@ -108,8 +71,6 @@ export function DatabaseView({ page }: { page: TreePage }) {
   }, [store]);
   useEffect(() => store.setViewId(routeView), [store, routeView]);
   const state = useDbState(store);
-  const body = useRef<HTMLDivElement>(null);
-  useRowWindow(store, body, state.rows.length);
   // An address naming a view that is gone (deleted meanwhile) shows the first: the address follows.
   const shownView = state.view?.id ?? null;
   useLayoutEffect(() => {
@@ -169,16 +130,22 @@ export function DatabaseView({ page }: { page: TreePage }) {
 
   const canAddRows = live && CONTENT.has(info.level);
   const historyAllowed = live && (info.level === 'edit' || info.level === 'full');
-  const addRow = async () => {
-    const row = await store.addRow();
+  const addRow = async (init?: { values?: Record<string, unknown>; group?: string; sub_group?: string }) => {
+    const row = await store.addRow(undefined, init);
     if (row) setFresh(row.id);
+  };
+  /** A row opened by its title's Space (Task 5): as the view says, a peek over the view (`?peek=`, Task 9 draws it) or the full page. */
+  const openRow = (rowId: string) => {
+    const v = state.view;
+    if (!v || v.open_in === 'full') return openPage(rowId);
+    navigate(`/p/${page.id}?v=${encodeURIComponent(v.id)}&peek=${encodeURIComponent(rowId)}`);
   };
   const { shown: properties } = viewProperties(info.schema.properties, state.view);
   const searching = state.search.trim() !== '';
 
   return (
     <DraftContext.Provider value={store.beginDraft}>
-      <div className="db-view" data-testid="database-view" ref={body}>
+      <div className="db-view" data-testid="database-view">
         <Toolbar
           store={store}
           state={state}
@@ -205,18 +172,19 @@ export function DatabaseView({ page }: { page: TreePage }) {
           <Table
             label={page.title || m.untitled}
             properties={properties}
-            rows={state.rows}
+            schema={info.schema}
+            store={store}
+            state={state}
             ctx={ctx}
             writable={live}
             canAddRows={canAddRows}
             edit={edit}
-            hasMore={state.hasMore}
-            loadingMore={state.loadingMore}
-            empty={state.status === 'ready' && state.rows.length === 0 && !searching}
+            canEditView={canEditSchema}
+            empty={state.status === 'ready' && state.rows.length === 0 && !searching && state.total === 0}
             fresh={fresh}
             onWrite={(rowId, propId, value) => void store.write(rowId, { [propId]: value })}
-            onAddRow={() => void addRow()}
-            onLoadMore={() => void store.loadMore()}
+            onAddRow={(init) => void addRow(init)}
+            onOpenRow={openRow}
           />
         )}
         {!version && searching && state.status === 'ready' && state.rows.length === 0 && (

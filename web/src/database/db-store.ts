@@ -166,8 +166,8 @@ export type DbStore = {
   moveRows(moves: RowMove[]): Promise<void>;
   /** Writes property values (ids as keys, 'title' the title) of a loaded row. */
   write(rowId: string, values: Record<string, unknown>): Promise<void>;
-  /** A new row right after `after`, else at the end. */
-  addRow(after?: string): Promise<DbRow | null>;
+  /** A new row right after `after`, else at the end; `init`: its values, and the group it is drawn in (a grouped table's "Yeni", Plan 5 Task 5). */
+  addRow(after?: string, init?: { values?: Record<string, unknown>; group?: string; sub_group?: string }): Promise<DbRow | null>;
   /** Writes the server has not answered yet, and fields being typed in. */
   pendingWrites(): number;
   /** A field is being typed in (a draft); the returned function ends it. */
@@ -544,6 +544,8 @@ export function createDbStore(dbId: string, deps: DbDeps, source?: ViewSource): 
       ...(searched ? { search: searched } : {}),
       // A chart reads its y calculation, its group caps and a stack's cells, not rows (Task 7).
       ...chartQuery(activeView()),
+      // A sub-grouped table counts each sub-group within its group (its cells, Task 5).
+      ...(activeView()?.type !== 'chart' && activeView()?.sub_group_by ? { cells: true } : {}),
       ...(d ? { filter: d.filter, sorts: d.sorts } : {}),
       ...extra,
     };
@@ -713,7 +715,7 @@ export function createDbStore(dbId: string, deps: DbDeps, source?: ViewSource): 
       if (e !== epoch) continue;
       placeRead(new Set(ids), fresh);
       epoch++;
-      total = result.total;
+      // An ids read's total counts the rows it names, not the view's (Task 5): the pages' total stays.
       version = result.version;
       cursor = cursorAfterRows(result.version);
       return true;
@@ -841,7 +843,7 @@ export function createDbStore(dbId: string, deps: DbDeps, source?: ViewSource): 
         if (g !== gen || !result) return;
         if (e !== epoch) return void (dropped = true);
         placeRead(new Set(ids), fresh);
-        total = result.total;
+        // The view's total stays the pages' (an ids read's counts only the rows it names, Task 5).
         // While stale rows stay, the count held is not trusted: "Daha fazla yükle" settles them first.
         if (cursor !== null) cursor = staleRows.size > 0 ? (gap ? cursorAfterHead(result.version) : cursorAt(dbId, confirmed.length, result.version)) : cursorAfterRows(result.version);
       } catch {
@@ -1158,16 +1160,19 @@ export function createDbStore(dbId: string, deps: DbDeps, source?: ViewSource): 
         emit();
       }
     },
-    async addRow(after) {
+    async addRow(after, init) {
       inFlight++;
       try {
-        const input: NewRow = after === undefined ? {} : { after };
-        const [row] = await create([input]);
-        if (!row) return null;
+        const input: NewRow = { ...(after === undefined ? {} : { after }), ...(init?.values ? { values: init.values } : {}) };
+        const [created] = await create([input]);
+        if (!created) return null;
+        // In a grouped table it shows in the group it was added to (its count moves with it).
+        const row: ListRow = { ...created, ...(init?.group !== undefined ? { group: init.group } : {}), ...(init?.sub_group !== undefined ? { sub_group: init.sub_group } : {}) };
+        if (init?.group !== undefined) groups = groups.map((g) => (g.key === init.group ? { ...g, count: g.count + 1 } : g));
         const at = after === undefined ? -1 : confirmed.findIndex((r) => r.id === after);
         confirmed = at < 0 ? [...confirmed, row] : [...confirmed.slice(0, at + 1), row, ...confirmed.slice(at + 1)];
         total++;
-        return row;
+        return created;
       } catch (e) {
         report(errorText(e));
         return null;

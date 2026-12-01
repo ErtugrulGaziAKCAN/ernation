@@ -1260,6 +1260,32 @@ export const tr = {
       more: (n: number) => `ve ${n} grup daha`,
       percent: (value: string, percent: string) => `${value} (%${percent})`,
     },
+    /** The full table (Plan 5 Task 5): layout, calculations, groups, row drag and the keyboard. */
+    tableView: {
+      wrap: 'Bütün sütunları kaydır',
+      verticalLines: 'Dikey çizgileri göster',
+      freeze: 'Sütunları buraya kadar dondur',
+      unfreeze: 'Dondurmayı kaldır',
+      subItems: 'Alt öğeler',
+      subItemModes: { nested: 'İç içe', flattened: 'Düz', off: 'Kapalı' },
+      calculate: 'Hesapla',
+      none: 'Yok',
+      allRows: (value: string) => `Bütün satırlar: ${value}`,
+      groupRows: (n: number) => `${n} satır`,
+      collapseGroup: 'Grubu daralt',
+      expandGroup: 'Grubu genişlet',
+      hideGroup: 'Gizle',
+      dragRow: 'Sürükleyerek taşı',
+      sortedNoMove: 'Sıralama açıkken satırlar elle taşınamaz.',
+      cellPosition: (row: number, column: string) => `${row}. satır, ${column} sütunu`,
+      /** Accessible names (ours). */
+      calculateFor: (name: string) => `“${name}” sütununu hesapla`,
+      resize: (name: string) => `“${name}” sütununun genişliği`,
+      moveColumn: (name: string) => `“${name}” sütununu taşı`,
+      showSubItems: 'Alt öğeleri göster',
+      hideSubItems: 'Alt öğeleri gizle',
+      loading: 'Yükleniyor',
+    },
     /** A database's version history (Plan 4 Task 11, parity §2.17). */
     history: {
       title: 'Sürüm geçmişi',

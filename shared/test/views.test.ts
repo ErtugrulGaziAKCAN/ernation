@@ -78,7 +78,7 @@ describe('normalizeView', () => {
       load_limit: null,
       group_settings: GROUP_DEFAULTS,
       sub_group_settings: GROUP_DEFAULTS,
-      table: { wrap: false, vertical_lines: true, frozen: 1 },
+      table: { wrap: false, vertical_lines: true, frozen: 1, sub_items: 'nested' },
       board: { preview: 'cover', files_property: null, size: 'medium', fit_image: false, column_calc: { fn: 'count', property: 'title' } },
       gallery: { preview: 'content', files_property: null, size: 'medium', fit_image: false, show_title: true },
       calendar: { date_property: 'tarih', mode: 'month', show_weekends: true },
@@ -98,9 +98,9 @@ describe('normalizeView', () => {
   it('a Plan 4 view with calculations {Sayı: "sum"} keeps them typed; {Sayı: "bogus"} drops that entry', () => {
     expect(normalized(plan4View({ calculations: { sayi: 'sum', title: 'count_values' } })).calculations).toEqual({ sayi: 'sum', title: 'count_values' });
     expect(normalized(plan4View({ calculations: { sayi: 'bogus', title: 'count' } })).calculations).toEqual({ title: 'count' });
-    // Rollup-only functions are no calculations, and a function must fit the property's type.
+    // List rollup functions are no calculations, and a function must fit the property's type (a status column's per-group counts: views-calc.test.ts).
     expect(normalized(plan4View({ calculations: { sayi: 'show_original', title: 'sum', durum: 'count_per_group', tarih: 'earliest_date' } })).calculations)
-      .toEqual({ tarih: 'earliest_date' });
+      .toEqual({ durum: 'count_per_group', tarih: 'earliest_date' });
   });
 
   it('sum on a formula with a number result is kept; on a formula with a text result it is dropped', () => {
@@ -191,7 +191,7 @@ describe('applyViewOps', () => {
   it('update replaces only the patched fields', () => {
     const base = normalized(plan4View({ sorts: [{ property: 'sayi', direction: 'descending' }], hidden: ['metin'] }));
     const [v] = applied([base], [{ op: 'update', id: base.id, patch: { name: 'Yüksekler', table: { wrap: true, vertical_lines: false, frozen: 2 } } }]);
-    expect(v).toEqual({ ...base, name: 'Yüksekler', table: { wrap: true, vertical_lines: false, frozen: 2 } });
+    expect(v).toEqual({ ...base, name: 'Yüksekler', table: { wrap: true, vertical_lines: false, frozen: 2, sub_items: 'nested' } });
     // A patch is validated as a whole view; the id stays.
     expect(applyViewOps(SCHEMA, [base], [{ op: 'update', id: base.id, patch: { filter: { property: 'yok', condition: 'is_empty' } as never } }], newId, TYPES))
       .toEqual({ ok: false, code: 'invalid_view', params: { field: 'filter' } });

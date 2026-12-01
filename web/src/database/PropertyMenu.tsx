@@ -1,6 +1,6 @@
 import type { DateConfig, NumberConfig, PropertyDef, PropertyType, Schema } from '@ernation/shared';
 import { ChevronRight, Sigma, Trash2 } from 'lucide-react';
-import { useEffect, useId, useRef, useState } from 'react';
+import { useEffect, useId, useRef, useState, type ReactNode } from 'react';
 import { api, ApiError } from '../api';
 import { errorText, useT } from '../i18n';
 import { Popover } from '../ui/Popover';
@@ -56,7 +56,15 @@ const NEEDS_SETTINGS: ReadonlySet<PropertyType> = new Set(['relation', 'rollup']
 /** The rows that hold option `optionId` of `prop` (the query's filter). */
 const optionFilter = (prop: OptionProp, optionId: string) => ({ property: prop.id, condition: prop.type === 'multi_select' ? 'contains' : 'equals', value: optionId });
 
-export function PropertyMenu(props: { anchor: HTMLElement; prop: PropertyDef; db: DbEdit; openFormula?: boolean; onClose(): void }) {
+export function PropertyMenu(props: {
+  anchor: HTMLElement;
+  prop: PropertyDef;
+  db: DbEdit;
+  openFormula?: boolean;
+  /** The view's column actions under the settings (the table's "Sütunları buraya kadar dondur", Plan 5 Task 5). */
+  viewItems?: ReactNode;
+  onClose(): void;
+}) {
   const m = useT();
   const mm = m.database.menu;
   const { prop, db } = props;
@@ -167,6 +175,12 @@ export function PropertyMenu(props: { anchor: HTMLElement; prop: PropertyDef; db
           <p className="form-error db-menu-error" role="alert">
             {error}
           </p>
+        )}
+        {props.viewItems && (
+          <>
+            <div className="menu-divider" role="separator" />
+            {props.viewItems}
+          </>
         )}
         {!title && (
           <>

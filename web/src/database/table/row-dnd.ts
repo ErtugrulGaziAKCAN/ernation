@@ -1,0 +1,72 @@
+import type { RowMove } from '@ernation/shared';
+import type { Item } from './virtual-rows';
+
+// Dragging a table row by its handle (Plan 5 Task 5, `edit_content`): where it lands. The upper
+// half of a row places it before that row, the lower half after; a group header places it first in
+// that group. `after` is the row before it in its group (database order within a group is the
+// view's order there; null: first), and a drop into another group changes the grouped property
+// (Task 2 `RowMove.group`, `groupChange` on the server). A sorted view refuses: its rows follow the
+// sort (the table says "Sıralama açıkken satırlar elle taşınamaz.").
+
+export type Drop = Pick<RowMove, 'after' | 'group' | 'sub_group'>;
+
+/** The group (and sub-group) keys of an item's path. */
+function keysOf(path: string | null): { group: string | null; sub: string | null } {
+  if (path === null) return { group: null, sub: null };
+  const at = path.indexOf('\u0000');
+  return at < 0 ? { group: path, sub: null } : { group: path.slice(0, at), sub: path.slice(at + 1) };
+}
+
+/**
+ * Where the dragged row (`drag`: its id and group keys) lands when dropped on `items[overIndex]`,
+ * `offsetY` px into that item of `height` px; null when nothing moves (its own place, a
+ * placeholder, a sorted view). `view.group`/`view.subGroup`: the grouped properties.
+ */
+export function dropTarget(
+  items: readonly Item[],
+  overIndex: number,
+  offsetY: number,
+  height: number,
+  drag: { id: string; group?: string; sub_group?: string },
+  view: { sorted: boolean; group?: string; subGroup?: string },
+): Drop | null {
+  if (view.sorted) return null;
+  const over = items[overIndex];
+  if (!over || over.kind === 'placeholder') return null;
+  let path: string | null;
+  /** The index after which the row goes (in `items`), or -1 / a header's index: first in its group. */
+  let afterIndex: number;
+  if (over.kind === 'row') {
+    path = over.path;
+    afterIndex = offsetY < height / 2 ? overIndex - 1 : overIndex;
+  } else if (over.kind === 'group') {
+    // A sub-grouped group's own header holds no rows: its first sub-group's.
+    if (view.subGroup && over.level === 0) return null;
+    path = over.path;
+    afterIndex = overIndex;
+  } else {
+    // A group's end: after its last row.
+    path = over.path;
+    afterIndex = overIndex - 1;
+  }
+  // The row before the drop place in the same group, the dragged row left out (a header or a placeholder: none).
+  const rowBefore = (from: number, skip: string): string | null => {
+    for (let i = from; i >= 0; i--) {
+      const it = items[i]!;
+      if (it.kind !== 'row' || it.path !== path) return null;
+      if (it.row.id !== skip) return it.row.id;
+    }
+    return null;
+  };
+  const after = rowBefore(afterIndex, drag.id);
+  const { group, sub } = keysOf(path);
+  const out: Drop = { after };
+  if (view.group && group !== null && group !== (drag.group ?? '')) out.group = { property: view.group, from: drag.group ?? '', to: group };
+  if (view.subGroup && sub !== null && sub !== (drag.sub_group ?? '')) out.sub_group = { property: view.subGroup, from: drag.sub_group ?? '', to: sub };
+  // Where it already is (the row before it is `after` in its own group): nothing moves.
+  if (!out.group && !out.sub_group) {
+    const own = items.findIndex((i) => i.kind === 'row' && i.row.id === drag.id && i.path === path);
+    if (own >= 0 && rowBefore(own - 1, drag.id) === after) return null;
+  }
+  return out;
+}

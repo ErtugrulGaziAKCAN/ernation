@@ -97,7 +97,7 @@
   --slash-menu-width: 324px;
   --slash-menu-max-height: 330px;
 
-  /* Databases (Plan 4 Task 10; parity §3.1 and "32–36 px / 5–8 px", measured in Plan 5) */
+  /* Databases (Plan 4 Task 10; parity §3.1 and §3.3 "32–36 px / 5–8 px": topluluk, ölçülemedi in Plan 5 Task 5) */
   --db-text-size: 14px;
   --db-text-line: 21px;
   --db-header-weight: 500;
@@ -109,6 +109,10 @@
   --db-tag-height: 20px;
   --db-tag-padding: 0 6px;
   --db-prop-name-width: 160px; /* row page, tahmin */
+  /* The full table (Plan 5 Task 5): a group header, the row handle's gutter, the calculation row. */
+  --db-group-height: 40px; /* tahmin */
+  --db-gutter-width: 24px; /* tahmin: the narrow page padding, so it never leaves the page */
+  --db-calc-height: 33px; /* topluluk */
 
   /* Radii and shadows (parity 2.22) */
   --radius-control: 6px;
