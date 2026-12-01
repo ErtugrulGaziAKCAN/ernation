@@ -1371,6 +1371,7 @@ export const en: Messages = {
       reset: 'Reset',
       save: 'Save for everyone',
       onlyYou: 'Only you can see these changes.',
+      stale: 'The view changed while you were editing. Update your draft and try again.',
     },
     chart: {
       kinds: { bar_v: 'Vertical bar', bar_h: 'Horizontal bar', line: 'Line', donut: 'Donut', number: 'Number' },

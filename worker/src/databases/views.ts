@@ -49,7 +49,7 @@ const mayNameIds = (text: string) => `(${text} GLOB '*"value":"${ID}*' OR ${text
 /**
  * SQL true when the caller (?2, workspace role `role`) may see id `x` in a view: a page they can
  * see, or a person they may list (P4-R64/R65). Anything else, a hidden page, a person outside their
- * listable set or an id of nothing, reads "hidden" alike (F6, review I1): no oracle.
+ * listable set or an id of nothing, reads `{ "$hidden": n }` alike (F6, review I1, P5-R61): no oracle.
  */
 const seenSql = (x: string, role: Role) =>
   `(EXISTS (SELECT 1 FROM pages hp WHERE hp.id = ${x} AND ${rankOnPageSql('hp', '?2')} > 0)

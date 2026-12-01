@@ -5,7 +5,7 @@ import { errorText, useT } from '../../i18n';
 import { MenuItem, Popover } from '../../ui/Popover';
 import { toast } from '../../ui/toast';
 import { formulaTypesOf, type DbState, type DbStore } from '../db-store';
-import { addRule, chipsOf, completeFilter, newRule, sameJson } from '../filter-model';
+import { addRule, chipsOf, completeFilter, isStaleDraftRefusal, newRule, sameJson } from '../filter-model';
 import { AddViewMenu } from './AddViewMenu';
 import { FilterChips, type FilterOpen } from './FilterChips';
 import { AdvancedFilter, PropertyMenu } from './FilterMenu';
@@ -269,7 +269,18 @@ export function Toolbar(props: {
         }}
         onSave={() => {
           setFilterOpen(null);
-          store.saveDraft().catch((e: unknown) => toast(errorText(e)));
+          const draft = state.draft;
+          store.saveDraft().catch((e: unknown) => {
+            // A draft read before the view changed: say so, and offer to start again from the view as it is now (review N3).
+            if (!isStaleDraftRefusal(e, draft)) return toast(errorText(e));
+            toast(m.database.drafts.stale, {
+              label: m.database.drafts.reset,
+              run: () => {
+                store.resetDraft();
+                void store.refresh({ schema: true });
+              },
+            });
+          });
         }}
       />
     )}

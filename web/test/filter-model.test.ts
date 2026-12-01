@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { applyViewOps, CHECKBOX_CONDITIONS, LIST_CONDITIONS, maskHiddenIds, MAX_CONDITIONS, normalizeView, NUMBER_CONDITIONS, SELECT_CONDITIONS, type Condition, type Filter, type FullView, type Schema, type ViewOp } from '@ernation/shared';
 import { formulaTypesOf } from '../src/database/db-store';
+import { ApiError } from '../src/api';
 import {
   addGroup,
   addRule,
@@ -10,6 +11,7 @@ import {
   completeFilter,
   conditionsFor,
   depthOf,
+  isStaleDraftRefusal,
   unsavedDraft,
   moveItem,
   removeAt,
@@ -187,5 +189,18 @@ describe('what a query sends', () => {
     const saved = applyViewOps(R, [stored], [{ op: 'update', id: 'v1', patch: { filter: sent } } as ViewOp], () => 'x', types, unseen);
     if (!saved.ok) throw new Error(JSON.stringify(saved));
     expect(saved.views[0]!.filter).toEqual({ and: [{ or: [{ and: [proj(X)] }, { property: 'title', condition: 'contains', value: 'b' }, { and: [proj(V)] }] }] });
+  });
+
+  it('a save refused because the draft\'s masked values no longer match the view is told apart from other refusals (review N3)', () => {
+    const refused = (params: Record<string, unknown> | null, code = 'invalid_view') => new ApiError(400, 'x', code, params, 'x');
+    const stale = { filter: { and: [{ property: 'title', condition: 'contains', value: { $hidden: 0 } }] } as Filter };
+    const plain = { filter: { and: [A] } as Filter };
+    expect(isStaleDraftRefusal(refused({ field: 'filter' }), stale)).toBe(true);
+    // Any other refusal keeps the generic text: another field, another code, a draft with no masked value, no draft.
+    expect(isStaleDraftRefusal(refused({ field: 'calculations' }), stale)).toBe(false);
+    expect(isStaleDraftRefusal(refused({ field: 'filter' }, 'page_locked'), stale)).toBe(false);
+    expect(isStaleDraftRefusal(refused({ field: 'filter' }), plain)).toBe(false);
+    expect(isStaleDraftRefusal(refused({ field: 'filter' }), null)).toBe(false);
+    expect(isStaleDraftRefusal(new Error('network'), stale)).toBe(false);
   });
 });

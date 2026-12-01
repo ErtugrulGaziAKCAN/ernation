@@ -1211,6 +1211,8 @@ export const tr = {
       reset: 'Sıfırla',
       save: 'Herkes için kaydet',
       onlyYou: 'Bu değişiklikleri yalnız siz görüyorsunuz.',
+      /** A save refused because the view changed under the draft (review N3, ours). */
+      stale: 'Görünüm siz düzenlerken değişti. Taslağı güncelleyip yeniden deneyin.',
     },
     /** The chart view (Plan 5 Task 7). */
     chart: {

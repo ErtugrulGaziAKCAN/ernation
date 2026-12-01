@@ -1,5 +1,6 @@
 import {
   conditionsOf,
+  hasHiddenValue,
   MAX_CONDITIONS,
   MAX_FILTER_DEPTH,
   MAX_FILTER_GROUPS,
@@ -188,4 +189,16 @@ export function moveItem<T>(list: readonly T[], from: number, to: number): T[] {
   const [item] = out.splice(from, 1);
   out.splice(to, 0, item!);
   return out;
+}
+
+/**
+ * Whether a refused "Herkes için kaydet" is a stale draft (review N3): the server refuses a draft
+ * whose masked values (`{ "$hidden": n }`) no longer match the stored view (the owner changed it,
+ * or the reader can now see the page) with invalid_view {field: 'filter'}. The store sends only
+ * completed rules, so a draft filter holding a masked value is the only way to that refusal.
+ */
+export function isStaleDraftRefusal(e: unknown, draft: { filter: Filter | null } | null): boolean {
+  if (!e || typeof e !== 'object' || (e as { code?: unknown }).code !== 'invalid_view') return false;
+  const params = (e as { params?: unknown }).params as { field?: unknown } | null | undefined;
+  return params?.field === 'filter' && !!draft && hasHiddenValue(draft.filter);
 }

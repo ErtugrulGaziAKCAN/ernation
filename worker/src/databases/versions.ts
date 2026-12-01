@@ -217,7 +217,7 @@ type Access = { kind: string; trashed_at: number | null; locked: number; r: numb
  * title }], row_count }`. Rows the reader cannot see now are left out (a purged row that had its own
  * permissions too: they are gone); `row_count` counts the rows shown, never the hidden ones
  * (P4-R79). The views' ids the reader may not see (a page they cannot see, a person they may not
- * list, an id of nothing) read "hidden" (F6, P5-R43); a restore writes the stored ones. One D1 call;
+ * list, an id of nothing) read `{ "$hidden": n }` (F6, P5-R43, P5-R61); a restore writes the stored ones. One D1 call;
  * a second, bounded by the ids the snapshot's views hold (each looked up by id), only when they
  * hold any (review N3). The snapshot is gzip in D1, so its ids are known only after the first.
  */
