@@ -121,6 +121,20 @@ export async function restorePage(id: string): Promise<boolean> {
   return ok;
 }
 
+/** "Kalıcı olarak sil" from the trash; false (with the server's message shown) when it did not happen. */
+export async function purgePage(id: string): Promise<boolean> {
+  let ok = false;
+  try {
+    await api.purgePage(id);
+    toast(messages().trash.deleted);
+    ok = true;
+  } catch (e) {
+    fail(e);
+  }
+  await refreshTree();
+  return ok;
+}
+
 export async function setFavorite(id: string, on: boolean, after?: After) {
   setLocalFavorite(id, on);
   try {

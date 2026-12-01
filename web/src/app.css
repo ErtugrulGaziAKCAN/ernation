@@ -229,14 +229,25 @@ body.resizing {
   line-height: 20px;
   user-select: none;
 }
+/* The collapsed sidebar's peek (Notion's hover sidebar) starts below the top bar, so the bar's
+   "Kenar çubuğunu aç" button that peeks it stays clickable (Shell.tsx usePeek). */
 .sidebar.floating {
   position: absolute;
   z-index: 50;
-  top: 8px;
+  top: calc(var(--topbar-height) + 4px);
   left: 0;
-  height: calc(100% - 16px);
+  height: calc(100% - var(--topbar-height) - 12px);
   border-radius: 0 var(--radius-block) var(--radius-block) 0;
   box-shadow: var(--shadow-menu);
+}
+/* While collapsed, the left edge peeks the sidebar (below the top bar, like the peek itself). */
+.sidebar-peek-edge {
+  position: absolute;
+  z-index: 49;
+  top: var(--topbar-height);
+  bottom: 0;
+  left: 0;
+  width: 8px;
 }
 .sidebar-top {
   flex: none;

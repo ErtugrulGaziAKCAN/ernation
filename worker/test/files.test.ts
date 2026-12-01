@@ -230,7 +230,7 @@ describe('D1 cost (spec §12)', () => {
     return { status: res.status, calls: counting.calls(), rows: counting.rowsRead() };
   }
 
-  it('an upload is 3 D1 calls reading 24 rows (17 before shards: + the shard pick and its bytes), a download 2 reading 13 (session included)', async () => {
+  it('an upload is 4 D1 calls reading 36 rows (17 before shards: + the shard pick and its bytes; + the live-page check and the settle after the bytes, PR8-R1 d), a download 2 reading 13 (session included)', async () => {
     const page = await shared();
     const data = bytes(2 * MB);
     const up = await costOf(new Request(`${ORIGIN}/api/files?page=${page}&name=a.bin`, {
@@ -238,7 +238,7 @@ describe('D1 cost (spec §12)', () => {
     }));
     const [file] = await fileRows(page);
     const down = await costOf(new Request(`${ORIGIN}/api/files/${page}/${file!.id}`, { headers: { cookie: viewer.cookie } }));
-    expect({ up, down }).toEqual({ up: { status: 201, calls: 3, rows: 24 }, down: { status: 200, calls: 2, rows: 13 } });
+    expect({ up, down }).toEqual({ up: { status: 201, calls: 4, rows: 36 }, down: { status: 200, calls: 2, rows: 13 } });
   });
 });
 

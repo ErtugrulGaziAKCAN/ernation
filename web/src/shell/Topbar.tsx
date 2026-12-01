@@ -19,9 +19,11 @@ import { useOffTreeChain } from './off-tree';
 // "⋯" page menu: Sürüm geçmişi (the same levels), Stil (Varsayılan / Serif / Mono), Küçük metin, Tam genişlik
 // and the lock, for `edit` and above (parity 2.5, 2.17).
 
-export function Topbar(props: { model: Model | null; page: TreePage | null; meId: string; sidebarCollapsed: boolean; onExpandSidebar: () => void; onPeek: () => void }) {
+export function Topbar(props: {
+  model: Model | null; page: TreePage | null; meId: string; sidebarCollapsed: boolean; onExpandSidebar: () => void; onPeek: () => void; onPeekEnd: () => void;
+}) {
   const m = useT();
-  const { model, page, meId, sidebarCollapsed, onExpandSidebar, onPeek } = props;
+  const { model, page, meId, sidebarCollapsed, onExpandSidebar, onPeek, onPeekEnd } = props;
   const [menu, setMenu] = useState<HTMLElement | null>(null);
   const [share, setShare] = useState<HTMLElement | null>(null);
   // The share menu belongs to the page it was opened on.
@@ -38,7 +40,15 @@ export function Topbar(props: { model: Model | null; page: TreePage | null; meId
   return (
     <header className="topbar" data-testid="topbar">
       {sidebarCollapsed && (
-        <button type="button" className="icon-button" aria-label={m.sidebar.expand} title={`${m.sidebar.expand} (⌘\\)`} onClick={onExpandSidebar} onMouseEnter={onPeek}>
+        <button
+          type="button"
+          className="icon-button"
+          aria-label={m.sidebar.expand}
+          title={`${m.sidebar.expand} (⌘\\)`}
+          onClick={onExpandSidebar}
+          onMouseEnter={onPeek}
+          onMouseLeave={onPeekEnd}
+        >
           <ChevronsRight size={18} />
         </button>
       )}

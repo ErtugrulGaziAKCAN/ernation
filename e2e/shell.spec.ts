@@ -242,6 +242,88 @@ test('Son açılanlar lists opened pages, most recent first, and collapses like 
   await expect(recents.nth(0)).toHaveAttribute('data-title', 'Gizli not');
 });
 
+test('tab "+": a page picker (recent pages first, search, arrows and Enter) opens the page in a new tab; Escape opens nothing; only visible pages', async () => {
+  const tabs = owner.getByTestId('tab');
+  const add = owner.locator('.tab-strip').getByRole('button', { name: 'Yeni sekme' });
+  const picker = owner.getByRole('dialog', { name: 'Yeni sekmede açılacak sayfa' });
+  const start = await tabs.count();
+
+  // Empty search: the recent pages, the latest first.
+  await add.click();
+  await expect(picker.getByText('Son açılanlar')).toBeVisible();
+  await expect(picker.getByRole('combobox')).toBeFocused();
+  await expect(picker.getByRole('option').first()).toHaveText('Gizli not');
+  await owner.keyboard.press('Escape');
+  await expect(picker).toHaveCount(0);
+  await expect(tabs).toHaveCount(start);
+
+  // Search (Turkish folding), ↓ to the page, Enter: a new tab shows it.
+  await add.click();
+  await owner.keyboard.type('ALT');
+  const titles = await picker.getByRole('option').allTextContents();
+  expect(titles).toHaveLength(2);
+  expect(titles).toEqual(expect.arrayContaining(['İkinci alt', 'Taşınan alt']));
+  const index = (await picker.getByRole('option').allTextContents()).indexOf('İkinci alt');
+  for (let i = 0; i < index; i++) await owner.keyboard.press('ArrowDown');
+  await expect(picker.getByRole('option', { selected: true })).toHaveText('İkinci alt');
+  await owner.keyboard.press('Enter');
+  await expect(picker).toHaveCount(0);
+  await expect(tabs).toHaveCount(start + 1);
+  await expect(tabs.filter({ hasText: 'İkinci alt' })).toHaveAttribute('aria-selected', 'true');
+  await expect(titleBox(owner)).toHaveText('İkinci alt');
+  if (SHOTS) {
+    await add.click();
+    await owner.screenshot({ path: join(SHOTS, 'tab-picker.png') });
+    await owner.keyboard.press('Escape');
+  }
+
+  // The member's picker never lists a page they cannot see (the owner's private page).
+  const me = await apiIn<{ user: { id: string } }>(owner, 'GET', '/auth/me');
+  await apiIn(owner, 'POST', '/api/pages', { parent: { kind: 'private', id: me.user.id }, title: 'Sahibin sırrı' });
+  await member.goto('/');
+  await expect(row(member, 'Canlı sayfa')).toBeVisible();
+  await member.locator('.tab-strip').getByRole('button', { name: 'Yeni sekme' }).click();
+  const theirs = member.getByRole('dialog', { name: 'Yeni sekmede açılacak sayfa' });
+  await member.keyboard.type('sırrı');
+  await expect(theirs.getByText('Sonuç yok')).toBeVisible();
+  await expect(theirs.getByRole('option')).toHaveCount(0);
+  await member.keyboard.press('Escape');
+});
+
+test('trash: "Kalıcı olarak sil" asks first (it cannot be undone); Vazgeç keeps the page, confirming deletes it and its child for good', async () => {
+  await hoverClick(teamspaceRow(owner, 'Genel').locator('> .row'), 'Sayfa ekle');
+  await typeTitle(owner, 'Silinecek sayfa');
+  const id = pageIdOf(owner);
+  await hoverClick(row(owner, 'Silinecek sayfa').locator('> .row'), 'İçine sayfa ekle');
+  await typeTitle(owner, 'Silinecek alt');
+  await sidebar(owner).getByRole('button', { name: 'Ana sayfa' }).click();
+  await rowMenu(owner, row(owner, 'Silinecek sayfa'), 'Sil');
+  await expect(row(owner, 'Silinecek sayfa')).toHaveCount(0);
+
+  await sidebar(owner).getByRole('button', { name: 'Çöp kutusu' }).click();
+  const item = owner.getByTestId('trash-item').filter({ hasText: 'Silinecek sayfa' });
+  await item.getByRole('button', { name: 'Kalıcı olarak sil' }).click();
+  const confirm = owner.getByRole('dialog', { name: 'Kalıcı olarak silinsin mi?' });
+  await expect(confirm).toContainText('“Silinecek sayfa” ve altındaki her şey kalıcı olarak silinecek. Bu işlem geri alınamaz.');
+  await expect(confirm.getByRole('button', { name: 'Vazgeç' })).toBeFocused();
+  if (SHOTS) await owner.screenshot({ path: join(SHOTS, 'trash-delete-confirm.png') });
+  await confirm.getByRole('button', { name: 'Vazgeç' }).click();
+  await expect(confirm).toHaveCount(0);
+  await expect(item).toBeVisible();
+
+  await item.getByRole('button', { name: 'Kalıcı olarak sil' }).click();
+  const done = owner.waitForResponse((r) => r.request().method() === 'DELETE' && r.url().endsWith(`/api/trash/${id}`));
+  await confirm.getByRole('button', { name: 'Evet, kalıcı olarak sil' }).click();
+  expect((await done).status()).toBe(200);
+  await expect(item).toHaveCount(0);
+  await expect(owner.locator('.toast').filter({ hasText: 'Sayfa kalıcı olarak silindi.' })).toBeVisible();
+  // Its child went with it: nothing of it is left in the trash.
+  await expect(owner.getByTestId('trash-item').filter({ hasText: 'Silinecek' })).toHaveCount(0);
+  await owner.keyboard.press('Escape');
+  const trash = await apiIn<{ pages: { id: string }[] }>(owner, 'GET', '/api/trash');
+  expect(trash.pages.map((p) => p.id)).not.toContain(id);
+});
+
 test('keyboard: arrows move through and open/close the tree, focus shows row actions; the tab strip has arrow keys', async () => {
   const parent = row(owner, TREE_TITLE).locator('> .row');
   await row(owner, 'Taşınan alt').locator('> .row').focus();
@@ -273,6 +355,80 @@ test('keyboard: arrows move through and open/close the tree, focus shows row act
   await expect(next).toHaveAttribute('tabindex', '0');
   await owner.keyboard.press('Enter');
   await expect(next).toHaveAttribute('aria-selected', 'true');
+});
+
+test('a collapsed sidebar opens again: the topbar button, the left edge peek and cmd-backslash from the page body', async () => {
+  await row(owner, TREE_TITLE).locator('> .row').click();
+  await expect(titleBox(owner)).toHaveText(TREE_TITLE);
+  const docked = owner.locator('[data-testid="sidebar"]:not(.floating)');
+  const floating = owner.locator('[data-testid="sidebar"].floating');
+  const open = owner.getByTestId('topbar').getByRole('button', { name: 'Kenar çubuğunu aç' });
+  /** 'open' when the open button itself is what a click at its centre hits, else what is drawn over it. */
+  const hitsOpen = () =>
+    open.evaluate((el) => {
+      const r = el.getBoundingClientRect();
+      const at = document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2);
+      if (at && el.contains(at)) return 'open';
+      const path: string[] = [];
+      for (let n: Element | null = at; n && path.length < 4; n = n.parentElement) path.push(`${n.tagName.toLowerCase()}.${[...n.classList].join('.')}`);
+      return path.join(' < ');
+    });
+
+  // Mouse: collapse, then the topbar's open button is visible; hovering it peeks the sidebar
+  // without covering it, so a click (after the peek has drawn) docks the sidebar again.
+  await sidebar(owner).hover();
+  await sidebar(owner).getByRole('button', { name: 'Kenar çubuğunu kapat' }).click();
+  await expect(docked).toHaveCount(0);
+  await expect(open).toBeVisible();
+  await open.hover();
+  await expect(floating).toBeVisible();
+  expect(await hitsOpen()).toBe('open');
+  await open.click();
+  await expect(docked).toBeVisible();
+  await expect(floating).toHaveCount(0);
+  await expect(open).toHaveCount(0);
+
+  // The left edge peeks the sidebar; leaving it hides the peek; the peek's own button docks it.
+  await sidebar(owner).getByRole('button', { name: 'Kenar çubuğunu kapat' }).click();
+  await expect(docked).toHaveCount(0);
+  await owner.mouse.move(640, 400);
+  await expect(floating).toHaveCount(0);
+  await owner.mouse.move(1, 400);
+  await expect(floating).toBeVisible();
+  await owner.mouse.move(900, 400);
+  await expect(floating).toHaveCount(0);
+  await owner.mouse.move(1, 400);
+  await expect(floating).toBeVisible();
+  await floating.getByRole('button', { name: 'Kenar çubuğunu aç' }).click();
+  await expect(docked).toBeVisible();
+  await expect(floating).toHaveCount(0);
+
+  // Keyboard, with the focus in the page body: cmd-backslash collapses, a reload keeps it
+  // collapsed (with the open button there), and cmd-backslash opens it again.
+  await owner.mouse.move(900, 400);
+  await titleBox(owner).click();
+  await owner.keyboard.press('ControlOrMeta+\\');
+  await expect(docked).toHaveCount(0);
+  await expect(floating).toHaveCount(0);
+  await owner.reload();
+  await expect(open).toBeVisible();
+  await expect(docked).toHaveCount(0);
+  await titleBox(owner).click();
+  await owner.keyboard.press('ControlOrMeta+\\');
+  await expect(docked).toBeVisible();
+  await expect(floating).toHaveCount(0);
+
+  // The macOS desktop app's layout (data-desktop, desktop/src/preload.js: a draggable tab strip
+  // over the window buttons) changes none of it.
+  await owner.evaluate(() => (document.documentElement.dataset.desktop = 'darwin'));
+  await sidebar(owner).hover();
+  await sidebar(owner).getByRole('button', { name: 'Kenar çubuğunu kapat' }).click();
+  await open.hover();
+  await expect(floating).toBeVisible();
+  expect(await hitsOpen()).toBe('open');
+  await open.click();
+  await expect(docked).toBeVisible();
+  await owner.evaluate(() => delete document.documentElement.dataset.desktop);
 });
 
 test('layout matches the parity values at 1280x800 and 1920x1080; light, dark and system themes; no console errors', async () => {
