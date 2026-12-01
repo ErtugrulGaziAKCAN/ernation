@@ -130,7 +130,7 @@ export function CalendarView(props: {
   const [said, setSaid] = useState('');
   const gridRef = useRef<HTMLDivElement>(null);
   /** What to focus once the grid has drawn: the focused day, or an event. */
-  const pendingFocus = useRef<'day' | { event: string } | null>(null);
+  const pendingFocus = useRef<'day' | { event: string } | { listed: string } | null>(null);
 
   const shownWindow = calendarWindow(mode, anchor, weekStart);
   useEffect(() => {
@@ -201,6 +201,13 @@ export function CalendarView(props: {
     const want = pendingFocus.current;
     if (!want || !gridRef.current) return;
     pendingFocus.current = null;
+    if (typeof want === 'object' && 'listed' in want) {
+      // A move inside "+{n} daha": the moved event when the day still holds it, else the popover itself (re-review N6).
+      const list = document.querySelector<HTMLElement>('[data-cal-list]');
+      const item = list?.querySelector<HTMLElement>(`[data-cal-event][data-row="${CSS.escape(want.listed)}"]`);
+      (item ?? list?.closest<HTMLElement>('[data-layer]'))?.focus();
+      return;
+    }
     const el =
       want === 'day'
         ? gridRef.current.querySelector<HTMLElement>(`[data-cal-focus="${focusDay}"]`)
@@ -344,7 +351,10 @@ export function CalendarView(props: {
       if (!ev.editable || !ev.value || !prop) return;
       const next = action.kind === 'move' ? shiftDate(ev.value, action.days) : resizeBy(ev.value, 'end', action.days);
       moveTo(ev, next);
-      if (list) return;
+      if (list) {
+        pendingFocus.current = { listed: ev.id };
+        return;
+      }
       if (action.kind === 'move') {
         const day = addDays(focusDay, action.days);
         if (!allDays.has(day)) setAnchor(day);

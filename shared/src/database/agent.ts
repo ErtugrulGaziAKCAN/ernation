@@ -7,7 +7,7 @@ import { parseDatePoint, parseDateText, type ConvertCtx } from './convert';
 import { zonedValue, type DisplayCtx } from './display';
 import { foldCase, isObj } from './schema';
 import { READ_ONLY_TYPES, type PropertyDef } from './types';
-import { isUuid, normalizeValue, parseDateValue, type ValueResult } from './values';
+import { isTimeZone, isUuid, normalizeValue, parseDateValue, type ValueResult } from './values';
 
 /**
  * `listable`: the people the reader may list (list-users' set). When given, only they read as
@@ -119,6 +119,9 @@ export function pageIdOf(s: string): string | null {
  */
 function agentDate(v: Record<string, unknown>, tz: string): Record<string, unknown> {
   const out = { ...v };
+  // A zone this runtime does not know: left as written, so normalizeValue refuses it as before
+  // (an offset is never stored as a silent UTC time, P5-R79).
+  if (v.tz !== undefined && v.tz !== null && !isTimeZone(v.tz)) return out;
   const zone = typeof v.tz === 'string' && v.tz !== '' ? v.tz : tz;
   let zoned = false;
   for (const k of ['start', 'end'] as const) {

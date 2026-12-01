@@ -210,6 +210,26 @@ describe('cross-database formula types (Task 3 M4, Task 7 carry)', () => {
     }
   });
 
+  it('a schema change of a related database that changes no formula type tells the dependant nothing (P5-R79, re-review N5)', async () => {
+    const { id: projeler } = await newDb(ali, 'Projeler (aynı tip)', [{ name: 'Teslim', type: 'date' }]);
+    const { id: db } = await newDb(ali, 'Görevler (aynı tip)');
+    await ops(ali, db, [{ op: 'add', property: { name: 'Proje', type: 'relation', config: { target: projeler } } }]);
+    await ops(ali, db, [{ op: 'add', property: { name: 'Teslim günü', type: 'formula', config: { expression: 'prop("Proje").first().prop("Teslim")' } } }]);
+    await query(ali, db, {});
+    const watch = await connectLive(projeler, ali);
+    const live = await connectLive(db, ali);
+    try {
+      await ops(ali, projeler, [{ op: 'add', property: { name: 'Not', type: 'rich_text' } }]);
+      // The related database's own socket hears its schema change; the dependant's hears nothing.
+      await until(() => watch.messages.some((m) => m.t === 'schema' && m.db === projeler), 3000, 'the related schema notice');
+      await new Promise((r) => setTimeout(r, 300));
+      expect(live.messages.filter((m) => m.t === 'schema')).toEqual([]);
+    } finally {
+      live.close();
+      watch.close();
+    }
+  });
+
   it('a database without a formula over a relation answers as before (no types, D1 JSON untouched)', async () => {
     const { id: db } = await newDb(ali, 'Görevler (tipsiz)', [{ name: 'Tarih', type: 'date' }]);
     await ops(ali, db, [{ op: 'add', property: { name: 'Yerel', type: 'formula', config: { expression: '1 + 1' } } }]);

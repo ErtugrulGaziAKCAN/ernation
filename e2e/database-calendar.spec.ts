@@ -222,6 +222,20 @@ test('a day with 5 events shows 3 and "+2 daha", which lists all 5', async () =>
   await more.click();
   const list = owner.getByTestId('cal-more-list');
   await expect(list.getByTestId('cal-more-item')).toHaveText(['Beşli 1', 'Beşli 2', 'Beşli 3', 'Beşli 4', 'Beşli 5'].map((t) => new RegExp(t)));
+  // Keyboard inside the popover (re-review N6): an extend keeps the event here and focus on it; a
+  // move takes it to another day, and focus stays in the popover.
+  const first = list.getByTestId('cal-more-item').filter({ hasText: 'Beşli 1' });
+  await first.focus();
+  const extended = written(owner, ids['Beşli 1']!);
+  await owner.keyboard.press('Alt+Shift+ArrowRight');
+  await extended;
+  await expect(list.getByTestId('cal-more-item').filter({ hasText: 'Beşli 1' })).toBeFocused();
+  const moved = written(owner, ids['Beşli 1']!);
+  await owner.keyboard.press('ControlOrMeta+Shift+ArrowRight');
+  await moved;
+  expect(await valueOf(ids['Beşli 1']!)).toEqual({ start: day(23), end: day(24), tz: null });
+  await expect(list.getByTestId('cal-more-item')).toHaveCount(4);
+  await expect(owner.getByRole('dialog', { name: /Beşli|sayfaları/ })).toBeFocused();
   await owner.keyboard.press('Escape');
   await expect(list).toBeHidden();
 });

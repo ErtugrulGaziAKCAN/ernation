@@ -178,6 +178,9 @@ describe('agent format', () => {
     expect(ok(PROPS.date, { start: '2026-12-01T09:00:00-05:00', end: '2026-12-01T15:00:00Z', tz: 'Europe/Istanbul' }).value)
       .toEqual(day('2026-12-01T17:00', '2026-12-01T18:00', 'Europe/Istanbul'));
     expect(fromAgentValue(PROPS.date, '1 Aralık', cctx()).ok).toBe(false);
+    // An offset with a zone the runtime does not know is refused, never stored as UTC (P5-R79).
+    expect(fromAgentValue(PROPS.date, { start: '2026-12-01T10:00:00Z', tz: 'Foo/Bar' }, cctx())).toEqual({ ok: false, code: 'invalid_property_value', params: { property: 'Teslim' } });
+    expect(fromAgentValue(PROPS.date, { start: '2026-12-01T10:00', tz: 'Foo/Bar' }, cctx()).ok).toBe(false);
     expect(ok(PROPS.files, [{ name: 'a.pdf', url: 'https://ornek.test/a.pdf' }]).value).toEqual([{ name: 'a.pdf', url: 'https://ornek.test/a.pdf' }]);
     // A link to an uploaded file of this workspace is stored as its path again.
     expect(ok(PROPS.files, [{ name: 'b.png', url: `https://ernation.test/api/files/${FILE}` }]).value).toEqual([{ name: 'b.png', url: `/api/files/${FILE}` }]);

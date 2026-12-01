@@ -126,6 +126,42 @@ describe('db-store with a calendar view', () => {
     store.stop();
   });
 
+  it('a colour property shown after the calendar loaded is read again and its values arrive (re-review N1)', async () => {
+    const schema = {
+      properties: [...SCHEMA.properties, { id: 'sel', name: 'Durum', type: 'select', config: { options: [{ id: 'a', name: 'A', color: 'red' }] } }],
+      sub_items: null,
+    } as Schema;
+    let set = [{ id: 'k1', name: 'Takvim', type: 'calendar', hidden: ['sel'], calendar: { date_property: 'when', mode: 'month', show_weekends: true } }];
+    const deps: DbDeps = {
+      // The server answers only the properties asked for (`properties`).
+      query: vi.fn(async (body: QueryBody): Promise<QueryResult> => {
+        const values: Record<string, unknown> = { when: { start: '2026-12-03', end: null, tz: null }, sel: 'a' };
+        const shown = Object.fromEntries(Object.entries(values).filter(([k]) => !body.properties || body.properties.includes(k)));
+        return body.no_date ? { version: 1, total: 0, rows: [], next_cursor: null } : { version: 1, total: 1, rows: [row('r1', shown)], next_cursor: null };
+      }),
+      database: vi.fn(async () => ({ ...info(), schema, views: set as never })),
+      connect: vi.fn(() => () => {}),
+      now: () => Date.now(),
+      report: () => {},
+      storage: memoryStorage(),
+      views: vi.fn(async (ops) => {
+        set = set.map((v) => ({ ...v, ...(ops[0] as { patch: object }).patch }));
+        return { views: set as never, views_version: 2 };
+      }),
+    };
+    const store = createDbStore(DB, deps, { viewId: 'k1' });
+    store.start();
+    await flush();
+    expect(store.getState().rows[0]!.values).not.toHaveProperty('sel');
+    const before = bodies(deps.query).length;
+    await store.updateViews([{ op: 'update', id: 'k1', patch: { hidden: [] } }]);
+    await flush();
+    const after = bodies(deps.query).slice(before);
+    expect(after.find((b) => b.range)!.properties).toEqual(['when', 'sel']);
+    expect(store.getState().rows[0]!.values.sel).toBe('a');
+    store.stop();
+  });
+
   it('a table view asks for no window and no undated rows', async () => {
     const { store, deps } = harness('t1');
     store.start();

@@ -621,6 +621,8 @@ describe('databases (Plan 4 Task 8)', () => {
     expect((await ok(memberToken, 'fetch', { id: ny!.id })).properties.Tarih).toEqual({ start: '2026-12-01T05:00', end: null, tz: 'America/New_York' });
     const [again] = await newRows(memberToken, [{ title: 'Yine', properties: { Tarih: zRead } }]);
     expect((await ok(memberToken, 'fetch', { id: again!.id })).properties.Tarih).toEqual(zRead);
+    // An offset with a zone nobody knows is refused, never stored as a silent UTC time (P5-R79).
+    expect(await refused(memberToken, 'create-pages', { parent: { type: 'database', id: gorevler() }, pages: [{ title: 'X', properties: { Tarih: { start: '2026-12-01T10:00:00Z', tz: 'Foo/Bar' } } }] })).toBe('invalid_property_value');
     // A new status name is refused: status options must exist.
     const bad = await call(memberToken, 'create-pages', { parent: { type: 'database', id: gorevler() }, pages: [{ title: 'X', properties: { Durum: 'Belki' } }] });
     expect(bad.isError).toBe(true);

@@ -944,7 +944,7 @@ export const en: Messages = {
     relationSearch: 'Search for a page',
     optionSearch: 'Search for an option or create one',
     optionCreate: (name: string) => `Create ${name}`,
-    date: { end: 'End date', includeTime: 'Include time', timeZone: 'Time zone', clear: 'Clear', today: 'Today', start: 'Date' },
+    date: { end: 'End date', includeTime: 'Include time', timeZone: 'Time zone', clear: 'Clear', today: 'Today', start: 'Date', floating: 'No zone (the same time for everyone)' },
     restricted: 'No access',
     formulaError: 'Formula error',
     emptyDatabase: 'No rows yet. Click “New” to add one.',

@@ -770,7 +770,7 @@ export const tr = {
     relationSearch: 'Sayfa ara',
     optionSearch: 'Seçenek ara ya da oluştur',
     optionCreate: (name: string) => `Oluştur: ${name}`,
-    date: { end: 'Bitiş tarihi', includeTime: 'Saati ekle', timeZone: 'Saat dilimi', clear: 'Temizle', today: 'Bugün', start: 'Tarih' },
+    date: { end: 'Bitiş tarihi', includeTime: 'Saati ekle', timeZone: 'Saat dilimi', clear: 'Temizle', today: 'Bugün', start: 'Tarih', floating: 'Dilimsiz (herkese aynı saat)' },
     restricted: 'Erişim yok',
     formulaError: 'Formül hatası',
     emptyDatabase: 'Henüz satır yok. Eklemek için “Yeni”ye tıklayın.',

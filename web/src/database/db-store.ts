@@ -422,10 +422,14 @@ function addToCell(cells: NonNullable<QueryGroup['cells']>, key: string): NonNul
   return cells.some((c) => c.key === key) ? cells.map((c) => (c.key === key ? { ...c, count: c.count + 1 } : c)) : [...cells, { key, count: 1 }];
 }
 
-/** The parts of a view (and its draft) a query reads, as one comparable text; `window`: a calendar's (Task 13). */
-function queryKey(view: FullView | null, draft: ViewDraft | null, search: string, window: CalendarRange | null = null): string {
+/**
+ * The parts of a view (and its draft) a query reads, as one comparable text; `window` and
+ * `properties`: a calendar's window and the properties it reads (Task 13; a shown-properties change
+ * that moves its colour property reads again, re-review N1).
+ */
+function queryKey(view: FullView | null, draft: ViewDraft | null, search: string, window: CalendarRange | null = null, properties: readonly string[] | null = null): string {
   if (!view) return '';
-  const parts: Record<string, unknown> = { id: view.id, search, window };
+  const parts: Record<string, unknown> = { id: view.id, search, window, properties };
   for (const k of QUERY_KEYS) parts[k] = view[k];
   // A chart's y, its caps and its cells (a type change to or from a chart, Task 7).
   parts.chart = chartQuery(view);
@@ -613,8 +617,15 @@ export function createDbStore(dbId: string, deps: DbDeps, source?: ViewSource): 
     const w = calWindow ?? calendarWindow(v.calendar.mode, todayKey(deps.now(), viewerZone()), currentUser()?.prefs?.week_start ?? 'monday');
     return { property, from: w.from, to: w.to };
   };
-  /** What a query reads now (the calendar's window included): a change reads the rows again. */
-  const currentKey = () => queryKey(activeView(), sentDraft(), searched, calendarRange());
+  /** The properties a calendar view's queries read (review M14): its date property and its colour property; null for any other view. */
+  const drawnProperties = (): string[] | null => {
+    const v = activeView();
+    if (v?.type !== 'calendar' || !v.calendar.date_property) return null;
+    const color = info ? calendarColorProperty(info.schema, v) : undefined;
+    return [v.calendar.date_property, ...(color ? [color.id] : [])];
+  };
+  /** What a query reads now (the calendar's window and properties included): a change reads the rows again. */
+  const currentKey = () => queryKey(activeView(), sentDraft(), searched, calendarRange(), drawnProperties());
   const emit = () => {
     const range = calendarRange();
     state = {
@@ -634,11 +645,10 @@ export function createDbStore(dbId: string, deps: DbDeps, source?: ViewSource): 
   const body = (extra: Partial<QueryBody> = {}, opts: { window?: boolean } = {}): QueryBody => {
     const d = sentDraft();
     const range = opts.window === false ? null : calendarRange();
-    const view = activeView();
-    const calendar = view?.type === 'calendar';
+    const calendar = activeView()?.type === 'calendar';
     // A calendar reads only what it draws (review M14): its date property and its colour (title and icon come with every row).
-    const color = calendar && info ? calendarColorProperty(info.schema, view) : undefined;
-    const drawn = calendar && view.calendar.date_property ? { properties: [view.calendar.date_property, ...(color ? [color.id] : [])] } : {};
+    const properties = drawnProperties();
+    const drawn = properties ? { properties } : {};
     return {
       view_id: activeView()?.id ?? info?.views[0]?.id ?? null,
       ...(link ? { link } : {}),
@@ -740,7 +750,7 @@ export function createDbStore(dbId: string, deps: DbDeps, source?: ViewSource): 
     const askedSearch = searched;
     // A calendar's undated rows, beside its window: on a notice, and when the view, its filter or its
     // search changed (never for a new window alone: navigation is one query, Task 13).
-    const undatedKey = calendarRange() ? queryKey(activeView(), sentDraft(), searched) : null;
+    const undatedKey = calendarRange() ? queryKey(activeView(), sentDraft(), searched, null, drawnProperties()) : null;
     const undated =
       undatedKey !== null && (!reset || undatedKey !== noDateKey)
         ? deps.query(body({ no_date: true, page_size: PAGE_SIZE }, { window: false })).then(

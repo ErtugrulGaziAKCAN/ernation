@@ -166,6 +166,17 @@ export class Workspace extends DurableObject {
     return liveMaxMs(this.env as unknown as Env);
   }
 
+  /** Each cached database with a formula and a relation → its formulas' result types, as one comparable text. */
+  private dependantTypes(): Map<string, string> {
+    const out = new Map<string, string>();
+    for (const d of this.cache.all()) {
+      const props = d.schema.properties;
+      if (!props.some((p) => p.type === 'formula') || !props.some((p) => p.type === 'relation')) continue;
+      out.set(d.id, JSON.stringify([...this.computer.formulaTypes(d.id)].sort(([a], [b]) => (a < b ? -1 : 1))));
+    }
+    return out;
+  }
+
   /** Tells the open sockets of every database a call moved. */
   private announce(ctx: RowsCtx, skip: ReadonlySet<string> = new Set()): void {
     // A row write that added options changed the schema too: a `schema` notice with its schema_version.
@@ -259,6 +270,9 @@ export class Workspace extends DurableObject {
       // read's catch-up shares the call's context, so what it moved is announced too.
       const ctx = this.rowsCtx();
       const view = actorView(ctx, by, dbId);
+      // The formula result types of databases whose formulas may read another one (a formula and a
+      // relation), before the ops: a dependant is told only when its types change (P5-R79, review N5).
+      const typesBefore = this.dependantTypes();
       const r = await updateSchema(this.d1, this.cache, by, dbId, ops, (w) => (written = w), view, ifVersion, this.computer.tz);
       if (!r.ok || written.length === 0) {
         this.announce(ctx);
@@ -283,11 +297,13 @@ export class Workspace extends DurableObject {
         if (w.views_version !== undefined) notify(this.ctx, w.id, 'views', w.views_version);
       }
       // Databases whose formulas read a written one through a relation are typed from its schema
-      // (GET /api/databases/:id `formula_types`): their readers read them again (Task 13 review M9).
+      // (GET /api/databases/:id `formula_types`): their readers read them again (Task 13 review M9),
+      // only when a type changed, so a schema op that changes no type tells nobody else (P5-R79, N5).
       const writtenIds = new Set(ids);
-      for (const d of this.cache.all()) {
-        if (writtenIds.has(d.id) || !d.schema.properties.some((p) => p.type === 'formula')) continue;
-        if (d.schema.properties.some((p) => p.type === 'relation' && writtenIds.has(p.config.target))) notify(this.ctx, d.id, 'schema', d.version);
+      for (const [id, before] of this.dependantTypes()) {
+        const d = this.cache.get(id);
+        if (!d || writtenIds.has(id) || !d.schema.properties.some((p) => p.type === 'relation' && writtenIds.has(p.config.target))) continue;
+        if (typesBefore.get(id) !== before) notify(this.ctx, id, 'schema', d.version);
       }
       this.announce(ctx, new Set(ids));
       const v = this.cache.get(dbId)?.version;

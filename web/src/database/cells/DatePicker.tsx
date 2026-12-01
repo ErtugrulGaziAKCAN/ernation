@@ -44,7 +44,8 @@ export function DatePicker({ value, label, anchor, onWrite, onClose }: { value: 
   const id = useId();
   const initial = useMemo(() => draftOf(value), [value]);
   const [draft, setDraft] = useState<Draft>(() => initial ?? { start: '', end: null, time: false, tz: null });
-  const zoneList = useMemo(() => [...new Set([draft.tz ?? viewerZone(), viewerZone(), 'UTC', ...allZones()])], [draft.tz]);
+  // "No zone" first: a floating time (P5-R75) shows it, never the reader's zone (re-review N2).
+  const zoneList = useMemo(() => [...new Set([...(draft.tz ? [draft.tz] : []), viewerZone(), 'UTC', ...allZones()])], [draft.tz]);
   const pending = useDraft();
   const latest = useRef(draft);
   latest.current = draft;
@@ -115,7 +116,8 @@ export function DatePicker({ value, label, anchor, onWrite, onClose }: { value: 
       {draft.time && (
         <label className="db-field db-zone" htmlFor={`${id}-tz`}>
           <span className="field-label">{d.timeZone}</span>
-          <select id={`${id}-tz`} className="text-input" value={draft.tz ?? viewerZone()} onChange={(e) => set({ tz: e.currentTarget.value })}>
+          <select id={`${id}-tz`} className="text-input" data-testid="db-date-zone" value={draft.tz ?? ''} onChange={(e) => set({ tz: e.currentTarget.value || null })}>
+            <option value="">{d.floating}</option>
             {zoneList.map((z) => (
               <option key={z} value={z}>
                 {z}
