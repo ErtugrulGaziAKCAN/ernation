@@ -421,8 +421,34 @@ function regrouped(rows: ListRow[], rowId: string, regroup: Regroup, place?: Row
   return out;
 }
 
-/** Group counts with a regrouped entry counted in its new group and sub-group (and cell), not its old ones. */
-function recount(list: QueryGroup[], regroup: Regroup, level: 'group' | 'sub_group'): QueryGroup[] {
+/** Calculations with each of `counted` (a count of the rows, `count`) moved by `by`. */
+function shiftCounts(calcs: Record<string, Computed> | undefined, counted: readonly string[], by: number): Record<string, Computed> | undefined {
+  if (!calcs || !counted.length) return calcs;
+  const out = { ...calcs };
+  for (const p of counted) {
+    const v = out[p];
+    if (v && v.t === 'number') out[p] = { ...v, v: Math.max(0, v.v + by) };
+  }
+  return out;
+}
+
+/** A group's count (and its count calculations, and with `sub` that cell's count) moved by one entry, `by` ±1. */
+function bumpGroup(list: QueryGroup[], key: string, sub: string | undefined, by: 1 | -1, counted: readonly string[]): QueryGroup[] {
+  return list.map((g) => {
+    if (g.key !== key) return g;
+    const calculations = shiftCounts(g.calculations, counted, by);
+    let out: QueryGroup = { ...g, count: Math.max(0, g.count + by), ...(calculations ? { calculations } : {}) };
+    if (out.cells && sub !== undefined) out = { ...out, cells: by > 0 ? addToCell(out.cells, sub) : out.cells.map((c) => (c.key === sub ? { ...c, count: Math.max(0, c.count - 1) } : c)) };
+    return out;
+  });
+}
+
+/**
+ * Group counts with a regrouped entry counted in its new group and sub-group (and cell), not its
+ * old ones; `counted`: the properties whose calculation is a count of the rows, moved with the
+ * counts (a board column's figure, review M1).
+ */
+function recount(list: QueryGroup[], regroup: Regroup, level: 'group' | 'sub_group', counted: readonly string[] = []): QueryGroup[] {
   const part = regroup[level];
   const cell = level === 'group' ? regroup.sub_group : undefined;
   if (!part || (part.from === part.to && !cell)) return list;
@@ -430,8 +456,14 @@ function recount(list: QueryGroup[], regroup: Regroup, level: 'group' | 'sub_gro
     by > 0 ? addToCell(cells, key) : cells.map((c) => (c.key === key ? { ...c, count: Math.max(0, c.count - 1) } : c));
   return list.map((g) => {
     let out = g;
-    if (g.key === part.from && part.from !== part.to) out = { ...out, count: Math.max(0, out.count - 1) };
-    if (g.key === part.to && part.from !== part.to) out = { ...out, count: out.count + 1 };
+    if (g.key === part.from && part.from !== part.to) {
+      const calculations = shiftCounts(out.calculations, counted, -1);
+      out = { ...out, count: Math.max(0, out.count - 1), ...(calculations ? { calculations } : {}) };
+    }
+    if (g.key === part.to && part.from !== part.to) {
+      const calculations = shiftCounts(out.calculations, counted, 1);
+      out = { ...out, count: out.count + 1, ...(calculations ? { calculations } : {}) };
+    }
     if (out.cells && level === 'group') {
       const sub = regroup.sub_group;
       const fromSub = sub?.from;
@@ -457,15 +489,27 @@ addUnloadCheck(anyPending);
 /** Cells reach their store's drafts through this (DatabaseView, RowProperties provide it). */
 export const DraftContext = createContext<(() => () => void) | null>(null);
 
+/**
+ * A move's group key as the query's entries carry it: a status board grouped by its groups moves
+ * into `group:<id>` and its entries are keyed `<id>` (Plan 5 Task 6).
+ */
+function entryGroupOf(schema: PropertyDef[] | undefined, part: NonNullable<RowMove['group']>, key: string | null): string {
+  return key !== null && key.startsWith(STATUS_GROUP_PREFIX) && schema?.find((p) => p.id === part.property)?.type === 'status' ? key.slice(STATUS_GROUP_PREFIX.length) : (key ?? '');
+}
+
+/** The regroup of a move (its entry keys), for the group counts (review M1); null when it stays in its groups. */
+function moveRegroup(mv: RowMove, schema: PropertyDef[] | undefined): Regroup | null {
+  const out: Regroup = {};
+  if (mv.group) out.group = { from: entryGroupOf(schema, mv.group, mv.group.from), to: entryGroupOf(schema, mv.group, mv.group.to) };
+  if (mv.sub_group) out.sub_group = { from: entryGroupOf(schema, mv.sub_group, mv.sub_group.from), to: entryGroupOf(schema, mv.sub_group, mv.sub_group.to) };
+  const moved = (p?: { from: string; to: string }) => !!p && p.from !== p.to;
+  return moved(out.group) || moved(out.sub_group) ? out : null;
+}
+
 /** Rows in `rows` order with `moves` applied: each moved after its `after` (null: first) and, with `values`, its group values written as the move writes them. */
 function applyMoves(rows: ListRow[], moves: readonly RowMove[], schema: PropertyDef[] | undefined, view: FullView | null, values: boolean): ListRow[] {
   const list = [...rows];
-  /**
-   * A move's group key as the query's entries carry it: a status board grouped by its groups moves
-   * into `group:<id>` and its entries are keyed `<id>` (Plan 5 Task 6).
-   */
-  const entryGroup = (part: NonNullable<RowMove['group']>, key: string | null) =>
-    key !== null && key.startsWith(STATUS_GROUP_PREFIX) && schema?.find((p) => p.id === part.property)?.type === 'status' ? key.slice(STATUS_GROUP_PREFIX.length) : (key ?? '');
+  const entryGroup = (part: NonNullable<RowMove['group']>, key: string | null) => entryGroupOf(schema, part, key);
   for (const mv of moves) {
     // The entry moved is the row's one in the group it leaves (a row may be in several, P5-R63).
     const at = list.findIndex(
@@ -584,6 +628,8 @@ export function createDbStore(dbId: string, deps: DbDeps, source?: ViewSource): 
   let people: Record<string, string> = {};
   let subGroups: QueryGroup[] = [];
   let groupsTruncated = false;
+  /** Moves each time the groups' counts come from the server: a local count change after a write skips when one came meanwhile (review M2). */
+  let countsRead = 0;
   let subGroupsTruncated = false;
   /** The rendered window (F4); the first page until the view says otherwise. */
   let win: [number, number] = [0, PAGE_SIZE - 1];
@@ -732,8 +778,23 @@ export function createDbStore(dbId: string, deps: DbDeps, source?: ViewSource): 
     return [v.calendar.date_property, ...(color ? [color.id] : [])];
   };
   /** The groups (or sub-groups) with the regroups of writes in flight counted where they show (re-review N4). */
-  const shownGroups = (level: 'group' | 'sub_group'): QueryGroup[] =>
-    pending.reduce((list, p) => (p.regroup ? recount(list, p.regroup, level) : list), level === 'group' ? groups : subGroups);
+  const shownGroups = (level: 'group' | 'sub_group'): QueryGroup[] => {
+    const counted = countedProps();
+    let list = pending.reduce((acc, p) => (p.regroup ? recount(acc, p.regroup, level, counted) : acc), level === 'group' ? groups : subGroups);
+    // Moves in flight move the counts at once too (a board column's figure, review M1).
+    for (const m of moving) for (const mv of m.moves) {
+      const r = moveRegroup(mv, info?.schema.properties);
+      if (r) list = recount(list, r, level, counted);
+    }
+    return list;
+  };
+  /** The properties whose calculation counts the rows (a board's column figure, else the view's): they move with the counts. */
+  function countedProps(): string[] {
+    const v = activeView();
+    if (!v) return [];
+    const calcs: Record<string, string> = v.type === 'board' ? (v.board.column_calc ? { [v.board.column_calc.property]: v.board.column_calc.fn } : {}) : v.calculations;
+    return Object.entries(calcs).filter(([, fn]) => fn === 'count').map(([p]) => p);
+  }
   /** What a query reads now (the calendar's window and properties included): a change reads the rows again. */
   const currentKey = () => queryKey(activeView(), sentDraft(), searched, calendarRange(), drawnProperties());
   const emit = () => {
@@ -920,6 +981,7 @@ export function createDbStore(dbId: string, deps: DbDeps, source?: ViewSource): 
       total = result.total;
       version = result.version;
       groups = result.groups ?? [];
+      countsRead++;
       calculations = result.calculations ?? {};
       people = result.people ?? {};
       subGroups = result.sub_groups ?? [];
@@ -1618,6 +1680,7 @@ export function createDbStore(dbId: string, deps: DbDeps, source?: ViewSource): 
       inFlight++;
       stores.add(store);
       emit();
+      const v0 = countsRead;
       try {
         const answer = await sendMoves(moves);
         const byId = new Map(answer.rows.map((r) => [r.id, r]));
@@ -1626,6 +1689,17 @@ export function createDbStore(dbId: string, deps: DbDeps, source?: ViewSource): 
           return a ? { ...r, ...a } : r;
         });
         confirmed = applyMoves(merged, moves, info?.schema.properties, activeView(), false);
+        // The counts stay moved until the notice's re-read brings the server's; a read that landed
+        // meanwhile already has them (review M2).
+        if (countsRead === v0) {
+          const counted = countedProps();
+          for (const mv of moves) {
+            const r = moveRegroup(mv, info?.schema.properties);
+            if (!r) continue;
+            groups = recount(groups, r, 'group', counted);
+            subGroups = recount(subGroups, r, 'sub_group', counted);
+          }
+        }
       } catch (e) {
         report(errorText(e));
       } finally {
@@ -1644,14 +1718,18 @@ export function createDbStore(dbId: string, deps: DbDeps, source?: ViewSource): 
       inFlight++;
       stores.add(store);
       emit();
+      const v0 = countsRead;
       try {
         const row = await sendWrite(p);
         confirmed = confirmed.map((r) => (r.id === row.id ? { ...r, ...row } : r));
         if (regroup) {
           confirmed = regrouped(confirmed, rowId, regroup, opts?.place);
-          // The counts stay moved until the notice's re-read brings the server's (as a move's do).
-          groups = recount(groups, regroup, 'group');
-          subGroups = recount(subGroups, regroup, 'sub_group');
+          // The counts stay moved until the notice's re-read brings the server's (as a move's do); a
+          // read that landed meanwhile already counts the write (review M2).
+          if (countsRead === v0) {
+            groups = recount(groups, regroup, 'group', countedProps());
+            subGroups = recount(subGroups, regroup, 'sub_group', countedProps());
+          }
         }
         if (noDate) noDate = { ...noDate, rows: noDate.rows.map((r) => (r.id === row.id ? { ...r, ...row } : r)) };
         // New options (a select's "Oluştur") are in the schema now.
@@ -1667,6 +1745,7 @@ export function createDbStore(dbId: string, deps: DbDeps, source?: ViewSource): 
     },
     async addRow(after, init) {
       inFlight++;
+      const v0 = countsRead;
       try {
         const input: NewRow = { ...(after === undefined ? {} : { after }), ...(init?.values ? { values: init.values } : {}) };
         const [created] = await create([input]);
@@ -1674,13 +1753,9 @@ export function createDbStore(dbId: string, deps: DbDeps, source?: ViewSource): 
         // In a grouped table it shows in the group it was added to (its count moves with it).
         const row: ListRow = { ...created, ...(init?.group !== undefined ? { group: init.group } : {}), ...(init?.sub_group !== undefined ? { sub_group: init.sub_group } : {}) };
         // Its group's count and, sub-grouped, its cell's count move with it (review M7).
-        if (init?.group !== undefined) {
-          groups = groups.map((g) =>
-            g.key !== init.group
-              ? g
-              : { ...g, count: g.count + 1, ...(g.cells && init.sub_group !== undefined ? { cells: addToCell(g.cells, init.sub_group) } : {}) },
-          );
-        }
+        // A read that landed meanwhile already holds and counts it (review M2).
+        if (confirmed.some((r) => entryKey(r) === entryKey(row))) return created;
+        if (init?.group !== undefined && countsRead === v0) groups = bumpGroup(groups, init.group, init.sub_group, 1, countedProps());
         // `after` null: first (a board column's "+", Task 6).
         const at = after === undefined || after === null ? -1 : confirmed.findIndex((r) => r.id === after);
         confirmed = after === null ? [row, ...confirmed] : at < 0 ? [...confirmed, row] : [...confirmed.slice(0, at + 1), row, ...confirmed.slice(at + 1)];

@@ -396,4 +396,56 @@ describe('a board in the store', () => {
     expect(store.getState().rows).toHaveLength(360);
     store.stop();
   });
+
+  it('an unsorted drop into another column moves both column counts and a count figure at once, and keeps them after the answer (review M1)', async () => {
+    const rows = [row('a', { durum: 'bsl' }), row('b', { durum: 'bsl' }), row('c', { durum: 'tmm' })];
+    const server = boardServer(() => rows, (r) => [r.values.durum as string], ['bsl', 'tmm']);
+    // The column figure is the default count of the rows.
+    const query = async (body: QueryBody) => {
+      const r = await server.fn(body);
+      return { ...r, groups: r.groups?.map((g) => ({ ...g, calculations: { title: { t: 'number' as const, v: g.count } } })) };
+    };
+    let release!: () => void;
+    const { store } = open(boardView({ board: { preview: 'none', files_property: null, size: 'medium', fit_image: false, column_calc: { fn: 'count', property: 'title' } } }), server, {
+      query,
+      move: () => new Promise((done) => (release = () => done({ rows: [] }))),
+    });
+    store.start();
+    await flush();
+    const figures = () => store.getState().groups.map((g) => [g.key, g.count, (g.calculations?.title as { v: number } | undefined)?.v]);
+    expect(figures()).toEqual([['bsl', 2, 2], ['tmm', 1, 1]]);
+    const moving = store.moveRows([{ id: 'a', after: 'c', group: { property: 'durum', from: 'bsl', to: 'tmm' } }]);
+    await flush();
+    expect(figures()).toEqual([['bsl', 1, 1], ['tmm', 2, 2]]);
+    release();
+    await moving;
+    expect(figures()).toEqual([['bsl', 1, 1], ['tmm', 2, 2]]);
+    store.stop();
+  });
+
+  it('a notice re-read landing while a card is added does not count it twice (review M2)', async () => {
+    const rows = [row('a', { durum: 'bsl' })];
+    const server = boardServer(() => rows, (r) => [r.values.durum as string], ['bsl', 'tmm']);
+    let made!: () => void;
+    const { store, notice } = open(boardView(), server, {
+      create: () =>
+        new Promise((done) =>
+          (made = () => done([row('n', { durum: 'tmm' })])),
+        ),
+    });
+    store.start();
+    await flush();
+    const adding = store.addRow(null, { values: { durum: 'tmm' }, group: 'tmm' });
+    await flush();
+    // The server wrote the row; its notice's re-read lands before the create answers.
+    rows.push(row('n', { durum: 'tmm' }));
+    notice();
+    await vi.advanceTimersByTimeAsync(300);
+    await flush();
+    made();
+    await adding;
+    expect(store.getState().groups.find((g) => g.key === 'tmm')!.count).toBe(1);
+    expect(store.getState().rows.filter((r) => r.id === 'n')).toHaveLength(1);
+    store.stop();
+  });
 });
