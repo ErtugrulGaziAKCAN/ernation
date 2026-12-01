@@ -21,9 +21,20 @@ import { PropertyName } from './Table';
 /** Columns besides the title a relation table shows. */
 const MAX_COLUMNS = 3;
 /** Rows read at once (the route's cap). */
-const MAX_READ = 100;
+export const MAX_READ = 100;
 
 type Read = { rows: DbRow[]; schema: Schema } | 'failed' | null;
+
+/**
+ * How a relation's ids show (review I2): the first MAX_READ are read for the table; the rest show as
+ * title chips. Only a requested id the answer left out counts with `hidden`: one never requested is
+ * no statement about the reader's access.
+ */
+export function relationParts(ids: string[], answered: ReadonlySet<string> | null, hidden: number): { requested: string[]; rest: string[]; hidden: number } {
+  const requested = ids.slice(0, MAX_READ);
+  const missing = answered ? requested.filter((id) => !answered.has(id)).length : 0;
+  return { requested, rest: ids.slice(MAX_READ), hidden: hidden + missing };
+}
 
 export function RelationView({
   prop,
@@ -55,7 +66,7 @@ export function RelationView({
       return;
     }
     let live = true;
-    api.readRows(target, ids.slice(0, MAX_READ), { tz: viewerZone(), locale: getLocale() }).then(
+    api.readRows(target, relationParts(ids, null, 0).requested, { tz: viewerZone(), locale: getLocale() }).then(
       (r) => {
         if (!live) return;
         rememberTitles(Object.entries(r.titles ?? {}).map(([id, title]) => ({ id, title })));
@@ -69,9 +80,9 @@ export function RelationView({
   }, [target, key]);
 
   const loaded = read && read !== 'failed' ? read : null;
-  // Rows that were related but are gone or hidden now count with the ones the reader never saw.
-  const missing = loaded ? ids.filter((id) => !loaded.rows.some((r) => r.id === id)).length : 0;
-  const hidden = hiddenCount(value) + missing;
+  // Requested rows gone or hidden since count with the ones the reader never saw; past the first MAX_READ, chips.
+  const { rest, hidden } = relationParts(ids, loaded ? new Set(loaded.rows.map((r) => r.id)) : null, hiddenCount(value));
+  const chips = (list: string[]) => <CellContent view={cellView(prop, { values: { [prop.id]: list } } as unknown as DbRow, ctx)} place="page" label={prop.name} />;
   const columns = loaded ? loaded.schema.properties.filter((p) => p.type !== 'title').slice(0, MAX_COLUMNS) : [];
   const title = loaded?.schema.properties.find((p) => p.type === 'title');
 
@@ -112,7 +123,12 @@ export function RelationView({
       {read === 'failed' && ids.length > 0 && (
         // The rows could not be read: their titles, as the row page's chips show them.
         <div className="db-relation-chips" data-testid="relation-chips">
-          <CellContent view={cellView(prop, { values: { [prop.id]: ids } } as unknown as DbRow, ctx)} place="page" label={prop.name} />
+          {chips(ids)}
+        </div>
+      )}
+      {read !== 'failed' && rest.length > 0 && (
+        <div className="db-relation-chips" data-testid="relation-more">
+          {chips(rest)}
         </div>
       )}
       <div className="db-relation-foot">

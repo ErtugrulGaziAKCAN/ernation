@@ -79,7 +79,7 @@ const AUTO: ReadonlySet<string> = new Set(['created_time', 'created_by', 'last_e
 
 /**
  * Whether a row page shows `value` of `prop` as empty ("Boş"): nothing stored, an empty text, list
- * or place, an unchecked box, an empty computed result. A relation that holds rows the reader cannot
+ * or place, an unchecked box, an empty or false computed result. A relation that holds rows the reader cannot
  * see (`{ hidden: n }`) is not empty. Automatic properties always hold a value.
  */
 export function isEmptyLayoutValue(prop: PropertyDef, value: unknown): boolean {
@@ -89,6 +89,8 @@ export function isEmptyLayoutValue(prop: PropertyDef, value: unknown): boolean {
     const c = value as { t?: string; v?: unknown };
     if (!isObj(c)) return true;
     if (c.t === 'empty') return true;
+    // A false result is empty, as an unchecked checkbox (review m6).
+    if (c.t === 'boolean') return c.v === false;
     if (c.t === 'text') return c.v === '';
     if (c.t === 'list' || c.t === 'groups') return Array.isArray(c.v) && c.v.length === 0;
     return false;
@@ -103,7 +105,7 @@ export function isEmptyLayoutValue(prop: PropertyDef, value: unknown): boolean {
 
 /**
  * A row page's properties under `layout` (normalized for `schema`): the pinned ones in their order,
- * the sections (the first, unnamed one holds the properties in no section, in schema order; a
+ * the sections, each with its id (null for the first, unnamed one, which holds the properties in no section, in schema order; a
  * section with nothing to show is left out) and the hidden ones in schema order: those set to
  * `hidden`, and `hide_empty` ones whose value (`values`, by property id) is empty.
  */
@@ -111,7 +113,7 @@ export function layoutSections(
   schema: Schema,
   layout: RowLayout,
   values: Record<string, unknown>,
-): { pinned: PropertyDef[]; sections: { name: string | null; properties: PropertyDef[] }[]; hidden: PropertyDef[] } {
+): { pinned: PropertyDef[]; sections: { id: string | null; name: string | null; properties: PropertyDef[] }[]; hidden: PropertyDef[] } {
   const byId = new Map(schema.properties.filter((p) => p.type !== 'title').map((p) => [p.id, p]));
   const hide = (p: PropertyDef) => {
     const v = layout.visibility[p.id];
@@ -122,8 +124,8 @@ export function layoutSections(
   const placed = new Set([...layout.pinned, ...layout.sections.flatMap((s) => s.properties)]);
   const first = shown([...byId.keys()].filter((id) => !placed.has(id)));
   const sections = [
-    { name: null as string | null, properties: first },
-    ...layout.sections.map((s) => ({ name: s.name as string | null, properties: shown(s.properties) })),
+    { id: null as string | null, name: null as string | null, properties: first },
+    ...layout.sections.map((s) => ({ id: s.id as string | null, name: s.name as string | null, properties: shown(s.properties) })),
   ].filter((s) => s.properties.length > 0);
   return { pinned: shown(layout.pinned), sections, hidden: [...byId.values()].filter((p) => hiddenIds.has(p.id)) };
 }

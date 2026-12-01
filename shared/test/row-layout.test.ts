@@ -73,6 +73,13 @@ describe('layoutSections', () => {
     expect(ids(full.sections.flatMap((s) => s.properties))).toContain('metin');
   });
 
+  it('a false formula result is empty, as an unchecked checkbox (review m6)', () => {
+    const schema: Schema = { properties: [...PROPS, { id: 'f', name: 'Bitti mi', type: 'formula', config: { expression: 'true' } } as PropertyDef], sub_items: null };
+    const layout = normalizeLayout(schema, { visibility: { f: 'hide_empty', onay: 'hide_empty' } });
+    expect(ids(layoutSections(schema, layout, { f: { t: 'boolean', v: false }, onay: false }).hidden)).toEqual(['onay', 'f']);
+    expect(ids(layoutSections(schema, layout, { f: { t: 'boolean', v: true }, onay: true }).hidden)).toEqual([]);
+  });
+
   it('a relation holding only rows the reader cannot see is not empty', () => {
     const layout = normalizeLayout(SCHEMA, { visibility: { proje: 'hide_empty' } });
     expect(ids(layoutSections(SCHEMA, layout, { proje: [] }).hidden)).toEqual(['proje']);
@@ -90,6 +97,8 @@ describe('layoutSections', () => {
     const out = layoutSections(SCHEMA, layout, {});
     expect(ids(out.pinned)).toEqual(['durum']);
     expect(out.sections.map((s) => s.name)).toEqual([null, 'Bağlantılar']);
+    // Sections are told apart by id (two may share a name, review m5).
+    expect(out.sections.map((s) => s.id)).toEqual([null, 'b']);
     expect(ids(out.sections[0]!.properties)).toEqual(['sayi', 'metin', 'tarih', 'onay']);
     expect(ids(out.sections[1]!.properties)).toEqual(['url', 'proje']);
     // The title is the page's own: never a property here.

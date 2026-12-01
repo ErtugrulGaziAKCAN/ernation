@@ -1289,7 +1289,6 @@ export const tr = {
       wrapColumn: 'Sütunu kaydır',
       pasteNoOption: 'Yapıştırılan metin hiçbir seçenekle eşleşmiyor.',
     },
-    /** A database's version history (Plan 4 Task 11, parity §2.17). */
     /** A row opened over its database: the side or center peek (Plan 5 Task 9). */
     peek: {
       openFull: 'Tam sayfa olarak aç',
@@ -1339,6 +1338,7 @@ export const tr = {
       pinned: 'Başlıkta',
       addRelated: 'İlişkili sayfa ekle',
     },
+    /** A database's version history (Plan 4 Task 11, parity §2.17). */
     history: {
       title: 'Sürüm geçmişi',
       restore: 'Geri yükle',

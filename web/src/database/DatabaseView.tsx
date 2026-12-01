@@ -15,7 +15,7 @@ import { createDbStore, DraftContext, useDbState, viewerZone } from './db-store'
 import { liveFor } from './live';
 import { ChartView } from './chart/Chart';
 import { DatabaseSettings } from './DatabaseSettings';
-import { openPeek, registerPeekSource } from './peek/peek-nav';
+import { movePeek, openPeek, registerPeekSource } from './peek/peek-nav';
 import { Table } from './Table';
 import { viewProperties } from './views/PropertiesPanel';
 import { Toolbar } from './views/Toolbar';
@@ -149,7 +149,9 @@ export function DatabaseView({ page }: { page: TreePage }) {
   const openRow = (rowId: string) => {
     const v = state.view;
     if (!v || v.open_in === 'full') return openPage(rowId);
-    openPeek(page.id, v.id, rowId);
+    // A peek already open shows the row in place: Back still closes it (review m2).
+    if (route.name === 'page' && route.pageId === page.id && route.peek) movePeek(page.id, v.id, rowId);
+    else openPeek(page.id, v.id, rowId);
   };
   const { shown: properties } = viewProperties(info.schema.properties, state.view);
   const searching = state.search.trim() !== '';

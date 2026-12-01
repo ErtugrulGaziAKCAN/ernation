@@ -4,7 +4,8 @@ import { beforeAll, describe, expect, it } from 'vitest';
 import type { Workspace } from '../src/databases/workspace-do';
 import type { Env } from '../src/env';
 import { connectLive, dbHelpers, json, ops, pid, refusal, rows } from './db-helpers';
-import { bootstrapOwner, countingDb, createTeamspace, newUser, send, type Who } from './helpers';
+import { bootstrapOwner, countingDb, createTeamspace, mintToken, newUser, send, type Who } from './helpers';
+import { refused as mcpRefused } from './mcp-helpers';
 import { until } from './room-client';
 
 // The row page layout (Plan 5 Task 9): PATCH /api/databases/:id/layout writes `databases.layout`
@@ -29,7 +30,7 @@ beforeAll(async () => {
   ts = await createTeamspace(owner, 'Düzen alanı', 'closed');
 });
 
-const { newDb } = dbHelpers(() => ({ owner, teamspace: ts }));
+const { newDb, pageFor } = dbHelpers(() => ({ owner, teamspace: ts }));
 
 const patchLayout = (who: Who, db: string, layout: unknown) => send('PATCH', `/api/databases/${db}/layout`, who, { layout });
 const dbRow = (id: string) =>
@@ -175,5 +176,36 @@ describe('PATCH /api/databases/:id/layout', () => {
     // The layout moved: the views notice's counter moved with it.
     expect((await dbRow(db))!.views_version).toBe(vBefore + 1);
     expect((await json(await send('GET', `/api/databases/${db}`, ali))).database.layout).toEqual(stored);
+  });
+});
+
+describe('the database lock (P5-R71)', () => {
+  const lockedOf = async (id: string) => (await e.DB.prepare('SELECT locked FROM pages WHERE id = ?').bind(id).first<{ locked: number }>())!.locked;
+
+  it('locking or unlocking a database needs full access; an edit member may still lock a page', async () => {
+    const { id: db, parent } = await newDb(ali, 'Kilit yetkisi', [], [[bea, 'edit']]);
+    // Bea edits the database (inherited from its page): she may not lock it, nor unlock it.
+    expect(await refusal(await send('PATCH', `/api/pages/${db}`, bea, { locked: true }))).toEqual({ status: 403, code: 'forbidden' });
+    expect(await lockedOf(db)).toBe(0);
+    expect((await send('PATCH', `/api/pages/${db}`, ali, { locked: true })).status).toBe(200);
+    expect(await lockedOf(db)).toBe(1);
+    expect(await refusal(await send('PATCH', `/api/pages/${db}`, bea, { locked: false }))).toEqual({ status: 403, code: 'forbidden' });
+    expect(await lockedOf(db)).toBe(1);
+    expect((await send('PATCH', `/api/pages/${db}`, ali, { locked: false })).status).toBe(200);
+    expect(await lockedOf(db)).toBe(0);
+    // A plain page keeps Plan 3's rule: edit locks and unlocks it.
+    expect((await send('PATCH', `/api/pages/${parent}`, bea, { locked: true })).status).toBe(200);
+    expect(await lockedOf(parent)).toBe(1);
+    expect((await send('PATCH', `/api/pages/${parent}`, bea, { locked: false })).status).toBe(200);
+    // Other fields of the database stay theirs to write.
+    expect((await send('PATCH', `/api/pages/${db}`, bea, { title: 'Yeni ad' })).status).toBe(200);
+  });
+
+  it('the MCP update-page tool refuses an edit caller locking a database', async () => {
+    const parent = await pageFor([[ali, 'full'], [bea, 'edit']]);
+    const { id: db } = await newDb(ali, 'Ajanın kilidi', [], [], { parent });
+    const token = await mintToken(bea);
+    expect(await mcpRefused(token, 'update-page', { id: db, locked: true })).toBe('forbidden');
+    expect(await lockedOf(db)).toBe(0);
   });
 });

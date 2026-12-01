@@ -157,6 +157,12 @@ test('the next/previous shortcut moves between rows', async () => {
   await peek(owner).getByTestId('peek-prev').click();
   await expect(title).toHaveText('Görev 1');
   await expect(peek(owner).getByTestId('peek-prev')).toBeDisabled();
+  // The disabled arrow hands focus to the panel, not the page (review m9).
+  await expect(peek(owner)).toBeFocused();
+  // Another row opened while the peek is open replaces it (review m2): Back below still closes the peek.
+  await rowTitled(owner, 'Görev 4').locator('th[data-property="title"] [data-testid="db-cell-value"]').focus();
+  await owner.keyboard.press('Space');
+  await expect(title).toHaveText('Görev 4');
   // Moving replaced the address: one Back closes the peek.
   await owner.goBack();
   await expect(peek(owner)).toHaveCount(0);
@@ -307,6 +313,24 @@ test('lock the database: view and property controls disappear for the owner too,
   const memberMenu = await settingsMenu(member);
   await expect(memberMenu.getByRole('menuitem', { name: 'Veritabanını kilitle' })).toBeDisabled();
   await member.keyboard.press('Escape');
+});
+
+test('an edit member gets no lock: disabled in the settings menu, absent from the topbar "⋯"; the owner has both (P5-R71)', async () => {
+  await apiIn(owner, 'PUT', `/api/pages/${db}/share`, { principal: `u:${memberId}`, level: 'edit' });
+  await openDb(member);
+  const menu = await settingsMenu(member);
+  await expect(menu.getByRole('menuitem', { name: 'Veritabanını kilitle' })).toBeDisabled();
+  await expect(menu.getByRole('menuitem', { name: 'Alanları düzenle' })).toBeEnabled();
+  await member.keyboard.press('Escape');
+  await member.getByTestId('topbar').getByRole('button', { name: 'Sayfa seçenekleri' }).click();
+  await expect(member.getByRole('menuitemcheckbox', { name: 'Tam genişlik' })).toBeVisible();
+  await expect(member.getByRole('menuitem', { name: /kilitle/ })).toHaveCount(0);
+  await member.keyboard.press('Escape');
+  await openDb(owner);
+  await owner.getByTestId('topbar').getByRole('button', { name: 'Sayfa seçenekleri' }).click();
+  await expect(owner.getByRole('menuitem', { name: 'Veritabanını kilitle' })).toBeVisible();
+  await owner.keyboard.press('Escape');
+  await apiIn(owner, 'PUT', `/api/pages/${db}/share`, { principal: `u:${memberId}`, level: 'edit_content' });
 });
 
 test('sub-items on from the settings menu', async () => {

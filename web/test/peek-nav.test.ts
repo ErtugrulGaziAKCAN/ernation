@@ -42,6 +42,10 @@ describe('peek navigation', () => {
     // Alt+Shift: what the browser leaves to the page; the key it types may be another character.
     expect(peekStep({ ...key('Ĵ', { altKey: true, shiftKey: true }), code: 'KeyJ' }, 'other')).toBe(1);
     expect(peekStep(key('k', { altKey: true, shiftKey: true }), 'other')).toBe(-1);
+    // Without Alt the key is the labelled one (Turkish F, Dvorak): the physical QWERTY key does not count (review m4).
+    expect(peekStep({ ...key('j', { ctrlKey: true, shiftKey: true }), code: 'KeyC' }, 'other')).toBe(1);
+    expect(peekStep({ ...key('J', { metaKey: true, shiftKey: true }), code: 'KeyX' }, 'mac')).toBe(1);
+    expect(peekStep({ ...key('x', { metaKey: true, shiftKey: true }), code: 'KeyJ' }, 'mac')).toBe(0);
     // Without Shift, or with both Ctrl and Alt: not the peek's.
     expect(peekStep(key('j', { ctrlKey: true }), 'other')).toBe(0);
     expect(peekStep(key('j', { ctrlKey: true, altKey: true, shiftKey: true }), 'other')).toBe(0);

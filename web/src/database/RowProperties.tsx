@@ -104,8 +104,8 @@ export function RowProperties({ page }: { page: TreePage }) {
       )}
       {(sections.length > 0 || hidden.length > 0) && (
       <section className="row-props" aria-label={m.database.properties} data-testid="row-properties">
-        {sections.map((s, i) => (
-          <div key={s.name ?? `first-${i}`} className="row-section" data-testid="row-section">
+        {sections.map((s) => (
+          <div key={s.id ?? 'first'} className="row-section" data-testid="row-section">
             {s.name !== null && <h2 className="row-section-name">{s.name}</h2>}
             {s.properties.map(item)}
           </div>

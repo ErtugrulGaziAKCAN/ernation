@@ -3,6 +3,7 @@ import { useCallback, useEffect, useRef, useState, useSyncExternalStore, type Ke
 import { createPortal } from 'react-dom';
 import { currentPlatform } from '../../editor/shortcuts';
 import { useT } from '../../i18n';
+import { usePageState } from '../../page/page-state';
 import { NotFoundView } from '../../page/StateViews';
 import { PageView } from '../../page/PageView';
 import { navigate } from '../../router';
@@ -118,6 +119,15 @@ export function Peek({ pageId, view, rowId }: { pageId: string; view: string | n
     const panel = ref.current?.querySelector<HTMLElement>('[role="dialog"]');
     if (panel && !panel.contains(document.activeElement)) panel.focus();
   }, [rowId]);
+  // An arrow pressed at the first or last row turns disabled and the browser drops its focus to the
+  // page: the panel takes it instead (review m9).
+  const arrowed = useRef(false);
+  useEffect(() => {
+    if (!arrowed.current) return;
+    const el = document.activeElement;
+    if (el === document.body || el === null || (el instanceof HTMLButtonElement && el.disabled)) ref.current?.querySelector<HTMLElement>('[role="dialog"]')?.focus();
+    if (el !== document.body) arrowed.current = false;
+  });
 
   // The side panel's width: kept in this browser, at least MIN_PEEK, following the window.
   const [saved, setSaved] = useState(() => savedPeekWidth());
@@ -166,7 +176,9 @@ export function Peek({ pageId, view, rowId }: { pageId: string; view: string | n
   };
 
   const info = state?.info ?? null;
-  const canLayout = !!info && (info.level === 'edit' || info.level === 'full') && !info.locked && source?.store.dbId === row?.parent_id;
+  // The database's lock as this tab knows it first (its own lock change shows at once, review m3).
+  const dbLocked = usePageState(info?.id ?? null).detail?.locked ?? !!info?.locked;
+  const canLayout = !!info && (info.level === 'edit' || info.level === 'full') && !dbLocked && source?.store.dbId === row?.parent_id;
   const title = row?.title || m.untitled;
   const prevKeys = peekKeys(platform, -1);
   const nextKeys = peekKeys(platform, 1);
@@ -184,7 +196,7 @@ export function Peek({ pageId, view, rowId }: { pageId: string; view: string | n
         aria-keyshortcuts={prevKeys.aria}
         disabled={!prev}
         data-testid="peek-prev"
-        onClick={() => void step(-1)}
+        onClick={() => ((arrowed.current = true), void step(-1))}
       >
         <ChevronUp size={16} aria-hidden />
       </button>
@@ -196,7 +208,7 @@ export function Peek({ pageId, view, rowId }: { pageId: string; view: string | n
         aria-keyshortcuts={nextKeys.aria}
         disabled={!canNext}
         data-testid="peek-next"
-        onClick={() => void step(1)}
+        onClick={() => ((arrowed.current = true), void step(1))}
       >
         <ChevronDown size={16} aria-hidden />
       </button>

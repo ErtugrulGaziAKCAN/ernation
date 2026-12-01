@@ -36,12 +36,12 @@ type KeyLike = { key: string; code?: string; metaKey: boolean; ctrlKey: boolean;
 
 /**
  * The peek's step for a key: -1 previous (K), 1 next (J), 0 none. ⌘⇧ on a Mac; elsewhere Ctrl+Shift
- * or Alt+Shift (never both). The letter is read from `code` when there is one: Alt on some layouts
- * types another character.
+ * or Alt+Shift (never both). The letter is the key's own (its layout's label), except with Alt, which
+ * types another character on some layouts: then it is read from `code` (review m4).
  */
 export function peekStep(e: KeyLike, platform: Platform): -1 | 0 | 1 {
   if (!e.shiftKey) return 0;
-  const letter = (e.code && /^Key[A-Z]$/.test(e.code) ? e.code.slice(3) : e.key).toUpperCase();
+  const letter = (e.altKey && e.code && /^Key[A-Z]$/.test(e.code) ? e.code.slice(3) : e.key).toUpperCase();
   if (letter !== 'J' && letter !== 'K') return 0;
   const ok = platform === 'mac' ? e.metaKey && !e.ctrlKey && !e.altKey : !e.metaKey && e.ctrlKey !== e.altKey;
   if (!ok) return 0;

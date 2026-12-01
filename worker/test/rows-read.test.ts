@@ -1,9 +1,10 @@
-import { env } from 'cloudflare:test';
+import { env, runInDurableObject } from 'cloudflare:test';
 import type { Level } from '@ernation/shared';
 import { beforeAll, describe, expect, it } from 'vitest';
+import type { Workspace } from '../src/databases/workspace-do';
 import type { Env } from '../src/env';
 import { dbHelpers, json, ops, refusal, rows } from './db-helpers';
-import { bootstrapOwner, createTeamspace, newUser, send, type Who } from './helpers';
+import { bootstrapOwner, countingDb, createTeamspace, newUser, send, type Who } from './helpers';
 
 // POST /api/databases/:id/rows/read (Plan 5 Task 9, F19): rows of one database by id, each checked
 // by its own visibility (the Workspace DO's readRows), for a relation shown as a table on a row
@@ -99,6 +100,44 @@ describe('POST /api/databases/:id/rows/read', () => {
     expect(JSON.parse(text).relation_targets).toBeUndefined();
     // Someone who sees the database too gets its id in the schema already, and no relation_targets.
     expect((await json(await send('GET', `/api/pages/${seen!.id}/properties`, ali))).relation_targets).toBeUndefined();
+  });
+
+  it('rows/read never loads the databases of ids that are not its own (review I1, spec §12)', async () => {
+    const { id: db } = await newDb(ali, 'Kendi satırları', [], [[bea, 'view']]);
+    const [mine] = await rows<{ id: string }>(ali, db, [{ title: 'Benim' }, { title: 'İkinci' }, { title: 'Üçüncü' }]);
+    const { id: b } = await newDb(ali, 'Başka B', [], [[bea, 'view']]);
+    const { id: c } = await newDb(ali, 'Başka C', [], [[bea, 'view']]);
+    const others = [
+      ...(await rows<{ id: string }>(ali, b, Array.from({ length: 49 }, (_, i) => ({ title: `B${i}` })))),
+      ...(await rows<{ id: string }>(ali, c, Array.from({ length: 50 }, (_, i) => ({ title: `C${i}` })))),
+    ].map((r) => r.id);
+    const workspaceStub = () => e.WORKSPACE.get(e.WORKSPACE.idFromName('workspace'));
+    const out = await runInDurableObject(workspaceStub(), async (inst: Workspace) => {
+      // Cold: none of the three is cached.
+      for (const id of [db, b, c]) inst.cache.evict(id);
+      const holder = inst as unknown as { env: Env };
+      const real = holder.env;
+      const counted = countingDb(real.DB);
+      holder.env = { ...real, DB: counted.db };
+      try {
+        const r = await inst.rows({ id: bea.id, role: bea.role }, [...others, mine!.id], { db });
+        return {
+          ok: r.ok, text: r.ok ? r.value : '', read: counted.rowsRead(), calls: counted.calls(),
+          cached: [db, b, c].map((id) => inst.cache.get(id) !== undefined),
+        };
+      } finally {
+        holder.env = real;
+      }
+    });
+    expect(out.ok).toBe(true);
+    expect(JSON.parse(out.text).rows.map((r: { id: string }) => r.id)).toEqual([mine!.id]);
+    // Only this database was loaded; the 99 other rows were read by id (one row each) and left.
+    expect(out.cached).toEqual([true, false, false]);
+    // Measured (spec §12): 3 D1 calls, 343 rows read: the 100 ids looked up (json_each and one
+    // page row each), this database's cold load (its row, its 3 rows, the reader's ranks). Before
+    // review I1 the other two databases were loaded as well, and the answer was B's (the first found).
+    expect(out.calls).toBe(3);
+    expect(out.read).toBeLessThanOrEqual(360);
   });
 
   it('101 ids → invalid_request', async () => {
