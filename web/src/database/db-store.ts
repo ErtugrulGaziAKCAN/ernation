@@ -620,6 +620,9 @@ export function createDbStore(dbId: string, deps: DbDeps, source?: ViewSource): 
     } else {
       cursor = nextStale.size === 0 && confirmed.length >= result.total ? null : cursorAt(dbId, confirmed.length, result.version);
     }
+    // The window may have moved while the rows near the old one were read (re-review I2): the stale
+    // rows near it now are read next (nothing when none is near).
+    queueMicrotask(readStaleNearWindow);
     return true;
   }
 
@@ -657,16 +660,23 @@ export function createDbStore(dbId: string, deps: DbDeps, source?: ViewSource): 
    * rows the view holds (P4-R80, review I1). False when a newer request replaced it.
    */
   async function settleStale(g: number): Promise<boolean> {
-    if (staleRows.size === 0) return true;
-    const ids = [...staleRows];
-    const { rows: fresh, result } = await readIds(ids);
-    if (g !== gen || !result) return false;
-    placeRead(new Set(ids), fresh);
-    epoch++;
-    total = result.total;
-    version = result.version;
-    cursor = cursorAfterRows(result.version);
-    return true;
+    // A notice re-read landing during the read marks a new stale set and rebuilds the cursor (it
+    // moves `epoch`): that answer is dropped and the new set read instead (re-review), a few times at most.
+    for (let tries = 0; tries < 3; tries++) {
+      if (staleRows.size === 0) return true;
+      const e = epoch;
+      const ids = [...staleRows];
+      const { rows: fresh, result } = await readIds(ids);
+      if (g !== gen || !result) return false;
+      if (e !== epoch) continue;
+      placeRead(new Set(ids), fresh);
+      epoch++;
+      total = result.total;
+      version = result.version;
+      cursor = cursorAfterRows(result.version);
+      return true;
+    }
+    return false;
   }
 
   /** Reads the source's views (and the database): the database's own, or a linked block's set. */
@@ -781,10 +791,13 @@ export function createDbStore(dbId: string, deps: DbDeps, source?: ViewSource): 
     const g = gen;
     const e = epoch;
     const w = win;
+    /** A re-read landed meanwhile: this answer is dropped and the read runs again on the new stale set. */
+    let dropped = false;
     void (async () => {
       try {
         const { rows: fresh, result } = await readIds(ids);
-        if (g !== gen || e !== epoch || !result) return;
+        if (g !== gen || !result) return;
+        if (e !== epoch) return void (dropped = true);
         placeRead(new Set(ids), fresh);
         total = result.total;
         // While stale rows stay, the count held is not trusted: "Daha fazla yükle" settles them first.
@@ -794,8 +807,9 @@ export function createDbStore(dbId: string, deps: DbDeps, source?: ViewSource): 
       } finally {
         readingStale = false;
         emit();
-        // The window moved while this read ran: the rows now in view are read too (review I2).
-        if (win !== w) readStaleNearWindow();
+        // The window moved while this read ran, or a re-read replaced the stale set: the rows now
+        // near the window are read too (review I2).
+        if (win !== w || dropped) readStaleNearWindow();
       }
     })();
   }
@@ -909,9 +923,12 @@ export function createDbStore(dbId: string, deps: DbDeps, source?: ViewSource): 
       emit();
       const g = gen;
       try {
-        if (!(await settleStale(g)) || !cursor) return;
+        if (!(await settleStale(g)) || !cursor || staleRows.size > 0) return;
+        // The page counts from rows held at this epoch: an answer after a re-read moved it is dropped
+        // (the rows it would place may be counted wrong; the next "Daha fazla yükle" reads again).
+        const e = epoch;
         const result = await deps.query(body({ cursor }));
-        if (g !== gen) return;
+        if (g !== gen || e !== epoch) return;
         const have = new Set(confirmed.map((r) => r.id));
         const rows = fresher(result.rows).filter((r) => !have.has(r.id));
         total = result.total;

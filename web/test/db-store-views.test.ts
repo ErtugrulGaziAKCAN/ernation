@@ -365,6 +365,80 @@ describe('db-store views', () => {
     expect(store.getState().staleRows.has('r910')).toBe(false);
   });
 
+  it('a window change while a notice re-reads the rows near the old window is read after it (re-review I2)', async () => {
+    const base = server(1000);
+    let hold: ReturnType<typeof deferred<void>> | null = null;
+    const query = vi.fn(async (body: QueryBody) => {
+      if (body.ids && hold) await hold.promise;
+      return base(body);
+    });
+    const { store, send } = harness({ query });
+    store.start();
+    await flush();
+    for (let i = 1; i < 10; i++) await store.loadMore();
+    hold = deferred<void>();
+    query.mockClear();
+    send({ t: 'changed' });
+    await vi.advanceTimersByTimeAsync(300);
+    await flush();
+    // The first page answered; the ids read of the rows near [0, 99] is in flight. The user scrolls far.
+    expect(calls(query).map((b) => !!b.ids)).toEqual([false, true]);
+    store.setWindow(900, 930);
+    const held = hold;
+    hold = null;
+    held.resolve();
+    await flush();
+    await flush();
+    const near = calls(query).at(-1)!;
+    expect(near.ids).toContain('r910');
+    for (const id of ['r869', 'r910', 'r961']) expect(store.getState().staleRows.has(id)).toBe(false);
+  });
+
+  it('a notice re-read landing during the stale read before a page is read again, and no row is skipped (re-review)', async () => {
+    const rows = ids(400);
+    const live = liveServer(rows);
+    let holdNext = false;
+    let held: ReturnType<typeof deferred<void>> | null = null;
+    const query = vi.fn(async (body: QueryBody) => {
+      if (body.ids && holdNext) {
+        holdNext = false;
+        held = deferred<void>();
+        await held.promise;
+      }
+      return live(body);
+    });
+    const { store, send } = harness({ query });
+    store.start();
+    await flush();
+    await store.loadMore();
+    await store.loadMore();
+    send({ t: 'changed' });
+    await vi.advanceTimersByTimeAsync(300);
+    await flush();
+    expect(store.getState().staleRows.size).toBe(100);
+    // The user scrolls to r250: the stale rows near it are read; r200–r218 stay stale.
+    store.setWindow(250, 280);
+    await flush();
+    await flush();
+    expect(store.getState().staleRows.size).toBe(19);
+    // "Daha fazla yükle": its read of those 19 waits. Meanwhile r150 and r250 go, and a notice
+    // re-read (near the new window) lands: r100–r218 are its stale set now, r150 among them.
+    holdNext = true;
+    const more = store.loadMore();
+    await flush();
+    rows.splice(rows.indexOf('r250'), 1);
+    rows.splice(rows.indexOf('r150'), 1);
+    send({ t: 'changed' });
+    await vi.advanceTimersByTimeAsync(300);
+    await flush();
+    held!.resolve();
+    await more;
+    while (store.getState().hasMore) await store.loadMore();
+    const got = store.getState().rows.map((r) => r.id);
+    expect(got).toEqual(rows);
+    expect(new Set(got).size).toBe(got.length);
+  });
+
   it('a store without a view source ignores views notices (a row page, review I3)', async () => {
     const database = vi.fn(async () => info());
     let onMessage: ((m: LiveMessage) => void) | null = null;

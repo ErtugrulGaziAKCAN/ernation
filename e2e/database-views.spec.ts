@@ -117,15 +117,15 @@ test('add a Pano view, rename it "Durum panosu", duplicate, drag it first, delet
   expect(await tabNames(owner)).toEqual(['Durum panosu', 'Tablo']);
   await expect(activeTab(owner)).toHaveText('Durum panosu');
 
-  // The keyboard moves a tab too (Alt+→ / Alt+←), and focus stays on it.
+  // The keyboard moves a tab too (⌘⇧→ / ⌘⇧←, Ctrl+Shift elsewhere), and focus stays on it.
   await activeTab(owner).focus();
   saved = viewsSaved(owner);
-  await owner.keyboard.press('Alt+ArrowRight');
+  await owner.keyboard.press('ControlOrMeta+Shift+ArrowRight');
   await saved;
   await expect.poll(() => tabNames(owner)).toEqual(['Tablo', 'Durum panosu']);
   await expect(activeTab(owner)).toBeFocused();
   saved = viewsSaved(owner);
-  await owner.keyboard.press('Alt+ArrowLeft');
+  await owner.keyboard.press('ControlOrMeta+Shift+ArrowLeft');
   await saved;
   await expect.poll(() => tabNames(owner)).toEqual(['Durum panosu', 'Tablo']);
 });

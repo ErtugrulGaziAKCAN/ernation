@@ -1,13 +1,15 @@
 import type { FullView, PropertyDef } from '@ernation/shared';
 import { Eye, EyeOff, GripVertical } from 'lucide-react';
 import { useLayoutEffect, useRef, useState, type DragEvent, type KeyboardEvent } from 'react';
+import { currentPlatform } from '../../editor/shortcuts';
 import { useT } from '../../i18n';
 import { Popover, type Anchor } from '../../ui/Popover';
 import { PropertyName } from '../Table';
+import { reorderKeys, reorderStep } from './ViewTabs';
 
 // "⋯ › Özellikler" of a view (Plan 5 Task 3, parity "Alan görünürlüğü ve sırası", `edit`): the
 // properties shown, in the view's order, each with its drag handle (`order`; on the keyboard
-// Alt+↑/↓ on the handle) and eye (`hidden`), then the hidden ones; "Tümünü gizle" / "Tümünü
+// ⌘⇧↑/↓ on the handle, Ctrl+Shift elsewhere) and eye (`hidden`), then the hidden ones; "Tümünü gizle" / "Tümünü
 // göster". The title is never hidden.
 
 /** The view's properties in its order (ids `order` names first, the rest in schema order), and which of them it hides. */
@@ -48,14 +50,15 @@ export function PropertiesPanel(props: { anchor: Anchor; view: FullView; propert
     refocus.current = null;
     list.current?.querySelector<HTMLElement>(`[data-property="${CSS.escape(r.id)}"] [data-testid="db-props-handle"]`)?.focus();
   });
-  /** Alt+↑/↓ on a handle: the property one place up or down in its list. */
+  /** ⌘⇧↑/↓ (Ctrl+Shift elsewhere) on a handle: the property one place up or down in its list. */
   const onHandleKey = (e: KeyboardEvent<HTMLElement>, id: string, group: PropertyDef[]) => {
-    if (!e.altKey || (e.key !== 'ArrowUp' && e.key !== 'ArrowDown')) return;
+    const step = reorderStep(e, currentPlatform(), 'ArrowUp', 'ArrowDown');
+    if (step === 0) return;
     e.preventDefault();
     const i = group.findIndex((p) => p.id === id);
-    const other = group[e.key === 'ArrowUp' ? i - 1 : i + 1];
+    const other = group[i + step];
     if (!other) return;
-    const order = reorder(all, id, other.id, e.key === 'ArrowUp' ? 'before' : 'after');
+    const order = reorder(all, id, other.id, step < 0 ? 'before' : 'after');
     refocus.current = { id, at: order.indexOf(id) };
     props.onPatch({ order });
   };
@@ -95,7 +98,7 @@ export function PropertiesPanel(props: { anchor: Anchor; view: FullView; propert
         className="db-props-handle"
         draggable
         aria-label={mv.moveProperty(p.name)}
-        aria-keyshortcuts="Alt+ArrowUp Alt+ArrowDown"
+        aria-keyshortcuts={reorderKeys(currentPlatform(), 'ArrowUp', 'ArrowDown')}
         data-testid="db-props-handle"
         title={mv.moveProperty(p.name)}
         onKeyDown={(e) => onHandleKey(e, p.id, group)}

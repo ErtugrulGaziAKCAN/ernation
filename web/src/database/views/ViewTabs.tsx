@@ -1,6 +1,7 @@
 import type { FullView, ViewType } from '@ernation/shared';
 import { Calendar, ChartColumn, ClipboardList, Ellipsis, LayoutGrid, List, Plus, SquareKanban, Table, type LucideIcon } from 'lucide-react';
 import { useLayoutEffect, useRef, useState, type DragEvent, type KeyboardEvent, type MouseEvent } from 'react';
+import { currentPlatform, type Platform } from '../../editor/shortcuts';
 import { useT, type Messages } from '../../i18n';
 import { PageIcon } from '../../page/PageIcon';
 import { Popover } from '../../ui/Popover';
@@ -8,7 +9,8 @@ import { Popover } from '../../ui/Popover';
 // The view tabs of a database (Plan 5 Task 3, parity "Görünüm sekmeleri"): a tab list ("Görünümler")
 // of each view's icon and name (an empty name reads as its type), the one shown underlined and
 // selected. A click shows it (the address gets `?v=`); the arrows, Home and End move between the
-// tabs. With `edit`: a drag or Alt+←/→ moves a view (`move`), "+" adds one, and a click on the shown
+// tabs. With `edit`: a drag or ⌘⇧←/→ (Ctrl+Shift elsewhere; Alt+← is the browser's Back on Windows
+// and Linux) moves a view (`move`), "+" adds one, and a click on the shown
 // tab (Enter, Space), a right-click or its "⋯" (a pointer shortcut, hidden from assistive tech: the
 // tab itself opens the same menu) opens its menu. Tabs that do not fit collapse into "{n} daha",
 // whose menu lists them; the shown tab always stays in the row.
@@ -42,6 +44,22 @@ export function tabMoveAfter(ids: string[], dragged: string, target: string, sid
   const before = now > 0 ? ids[now - 1]! : null;
   return after === before ? undefined : after;
 }
+
+/**
+ * The keyboard move of a tab or a property (re-review): ⌘⇧ with `back`/`forward` on a Mac, Ctrl+Shift
+ * elsewhere; −1, +1, or 0 for any other key.
+ */
+export function reorderStep(e: { key: string; metaKey: boolean; ctrlKey: boolean; shiftKey: boolean; altKey: boolean }, platform: Platform, back: string, forward: string): -1 | 0 | 1 {
+  const mod = platform === 'mac' ? e.metaKey && !e.ctrlKey : e.ctrlKey && !e.metaKey;
+  if (!mod || !e.shiftKey || e.altKey) return 0;
+  return e.key === back ? -1 : e.key === forward ? 1 : 0;
+}
+
+/** The keys of `reorderStep` as `aria-keyshortcuts` says them. */
+export const reorderKeys = (platform: Platform, back: string, forward: string) => {
+  const mod = platform === 'mac' ? 'Meta' : 'Control';
+  return `${mod}+Shift+${back} ${mod}+Shift+${forward}`;
+};
 
 /** Width kept for "+" and "{n} daha" when tabs are counted (they are measured once drawn). */
 const RESERVE = 120;
@@ -138,20 +156,22 @@ export function ViewTabs(props: {
   });
   const onKeys = (e: KeyboardEvent<HTMLElement>) => {
     const tab = (e.target as HTMLElement).closest<HTMLElement>('[role="tab"]');
-    if (!tab || e.ctrlKey || e.metaKey) return;
+    if (!tab) return;
     const id = tab.dataset.view!;
     refocus.current = null;
-    if (e.altKey) {
-      if (!canEdit || (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight')) return;
+    const step = reorderStep(e, currentPlatform(), 'ArrowLeft', 'ArrowRight');
+    if (step !== 0) {
+      if (!canEdit) return;
       e.preventDefault();
       const ids = views.map((v) => v.id);
       const i = ids.indexOf(id);
-      const to = e.key === 'ArrowLeft' ? i - 1 : i + 1;
+      const to = i + step;
       if (to < 0 || to >= ids.length) return;
       refocus.current = { id, at: to };
-      props.onMove(id, e.key === 'ArrowLeft' ? (i >= 2 ? ids[i - 2]! : null) : ids[i + 1]!);
+      props.onMove(id, step < 0 ? (i >= 2 ? ids[i - 2]! : null) : ids[i + 1]!);
       return;
     }
+    if (e.altKey || e.shiftKey) return;
     const list = [...(row.current?.querySelectorAll<HTMLElement>('[role="tab"]') ?? [])];
     const at = list.indexOf(tab);
     const to = e.key === 'ArrowLeft' ? at - 1 : e.key === 'ArrowRight' ? at + 1 : e.key === 'Home' ? 0 : e.key === 'End' ? list.length - 1 : null;
@@ -188,7 +208,7 @@ export function ViewTabs(props: {
               aria-selected={current}
               tabIndex={current ? 0 : -1}
               aria-haspopup={current && canEdit ? 'menu' : undefined}
-              aria-keyshortcuts={canEdit ? 'Alt+ArrowLeft Alt+ArrowRight' : undefined}
+              aria-keyshortcuts={canEdit ? reorderKeys(currentPlatform(), 'ArrowLeft', 'ArrowRight') : undefined}
               data-testid="db-view-tab"
               data-view={v.id}
               draggable={canEdit}
