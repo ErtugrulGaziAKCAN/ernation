@@ -445,3 +445,24 @@ test("a linked block whose link is gone shows its reader only the source in the 
   await expect(menu.getByRole('menuitem')).toHaveText([`Kaynak: ${VIEWS_DB_TITLE}`]);
   await member.keyboard.press('Escape');
 });
+
+test('a calendar view in a linked block shows its rows by their date and keeps the source untouched (Task 13 in a linked view)', async () => {
+  const host = await newPage('Bağlı takvim sayfası');
+  const schema = await apiIn<{ database: { schema: { properties: { id: string; name: string }[] }; views: unknown[] } }>(owner, 'GET', `/api/databases/${views}`);
+  const tarih = schema.database.schema.properties.find((p) => p.name === 'Tarih')!.id;
+  const made = await apiIn<{ link: Link }>(owner, 'POST', '/api/linked-views', { host, block: crypto.randomUUID(), database: views });
+  await apiIn(owner, 'PATCH', `/api/linked-views/${made.link.id}`, { ops: [{ op: 'add', view: { type: 'calendar', name: 'Bağlı takvim', calendar: { date_property: tarih } } }] });
+  await apiIn(owner, 'PUT', `/api/pages/${host}/content`, { mode: 'replace', blocks: [{ id: made.link.block, type: 'database', props: { databaseId: views, linkId: made.link.id } }] });
+  await open(owner, host);
+  const block = dbBlocks(owner);
+  await expect(block.getByTestId('db-table')).toBeVisible({ timeout: 15_000 });
+  const queried = owner.waitForResponse((r) => r.request().method() === 'POST' && new URL(r.url()).pathname === `/api/databases/${views}/query` && r.ok());
+  await block.getByRole('tab', { name: 'Bağlı takvim' }).click();
+  // The calendar's read goes through the link (its own view set).
+  expect(((await queried).request().postDataJSON() as { link?: string }).link).toBe(made.link.id);
+  await expect(block.getByTestId('cal-grid')).toBeVisible({ timeout: 15_000 });
+  await expect(block.getByTestId('cal-event').first()).toBeVisible();
+  await expect(block.getByTestId('db-embed-title')).toHaveText('Bağlı takvim');
+  // The database's own views gained nothing.
+  expect((await apiIn<{ database: { views: unknown[] } }>(owner, 'GET', `/api/databases/${views}`)).database.views).toEqual(schema.database.views);
+});

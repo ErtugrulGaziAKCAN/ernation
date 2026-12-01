@@ -57,13 +57,19 @@ export function withinLimits(v: Computed): Computed {
   return v;
 }
 
-/** Epoch ms of a stored date point: a date-only day at UTC midnight, a wall time in its zone. */
-export function pointMs(s: string, tz: string | null): number {
+/**
+ * Epoch ms of a stored date point: a date-only day at UTC midnight, a wall time in its zone, and a
+ * floating wall time (zone null, P5-R75) in `floating`: the formula's zone (the workspace's at
+ * write time), UTC when the caller has none.
+ */
+export function pointMs(s: string, tz: string | null, floating = 'UTC'): number {
   const [date, time] = s.split('T') as [string, string | undefined];
   const [y, m, d] = date.split('-').map(Number) as [number, number, number];
   const [h, mi] = time ? (time.split(':').map(Number) as [number, number]) : [0, 0];
   const wall = utcMs(y, m, d, h, mi);
-  if (!time || !tz) return wall;
+  const zone = tz ?? floating;
+  if (!time || zone === 'UTC') return wall;
+  tz = zone;
   // The zone's offset at that wall time, refined once for a change of offset in between.
   let ms = wall;
   for (let i = 0; i < 2; i++) {
@@ -171,14 +177,14 @@ export function sameValue(a: Computed, b: Computed, budget: StepBudget): boolean
  * Order of two values of one ordered type (number, text by code unit, boolean, date start); null
  * otherwise. A text comparison spends the characters it may read: the shorter text's length.
  */
-export function compareValues(a: Computed, b: Computed, budget: StepBudget): number | null {
+export function compareValues(a: Computed, b: Computed, budget: StepBudget, zone = 'UTC'): number | null {
   if (a.t === 'number' && b.t === 'number') return a.v - b.v;
   if (a.t === 'text' && b.t === 'text') {
     spendText(budget, Math.min(a.v.length, b.v.length));
     return a.v < b.v ? -1 : a.v > b.v ? 1 : 0;
   }
   if (a.t === 'boolean' && b.t === 'boolean') return Number(a.v) - Number(b.v);
-  if (a.t === 'date' && b.t === 'date') return pointMs(a.v.start, a.v.tz) - pointMs(b.v.start, b.v.tz);
+  if (a.t === 'date' && b.t === 'date') return pointMs(a.v.start, a.v.tz, zone) - pointMs(b.v.start, b.v.tz, zone);
   return null;
 }
 
@@ -199,7 +205,7 @@ function zeroLike(like: Computed): Computed | null {
 }
 
 /** A comparison operator over two values, with empty taking the zero of the other side's type. */
-export function compare(op: '==' | '!=' | '<' | '<=' | '>' | '>=', a: Computed, b: Computed, budget: StepBudget): Computed {
+export function compare(op: '==' | '!=' | '<' | '<=' | '>' | '>=', a: Computed, b: Computed, budget: StepBudget, zone = 'UTC'): Computed {
   let l = a;
   let r = b;
   if (l.t === 'empty' && r.t === 'empty') {
@@ -212,7 +218,7 @@ export function compare(op: '==' | '!=' | '<' | '<=' | '>' | '>=', a: Computed, 
   }
   if (l.t !== r.t) return typeError(l.t, r);
   if (op === '==' || op === '!=') return { t: 'boolean', v: sameValue(l, r, budget) === (op === '==') };
-  const c = compareValues(l, r, budget);
+  const c = compareValues(l, r, budget, zone);
   if (c === null) return typeError('number', l);
   const v = op === '<' ? c < 0 : op === '<=' ? c <= 0 : op === '>' ? c > 0 : c >= 0;
   return { t: 'boolean', v };
@@ -312,7 +318,7 @@ export function evaluate(tree: TNode, slotCount: number, ctx: EvalCtx): Computed
         if (l.t === 'error') return l;
         const r = ev(n.right);
         if (r.t === 'error') return r;
-        return compare(n.op, l, r, budget);
+        return compare(n.op, l, r, budget, ctx.tz);
       }
       case 'logic': {
         const l = ev(n.left);

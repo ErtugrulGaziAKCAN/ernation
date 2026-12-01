@@ -319,6 +319,40 @@ for (let i = 0; i < RUNS; i++) {
   }));
 }
 report('DO: ids query (500 rows in one answer)', samples);
+// A calendar's window (Plan 5 Task 13): one `range` query over a month grid's 42 days, up to 500
+// rows in one answer, on the 3,000 rows (8 or 9 a day).
+const calendarInput = { range: { property: pid(gs, 'Tarih').id, from: '2026-03-30', to: '2026-05-10' }, group_by: null, page_size: 500, tz: 'Europe/Istanbul', locale: 'tr', week_start: 'monday' };
+samples = [];
+let windowRows = 0;
+for (let i = 0; i < RUNS; i++) {
+  samples.push(await measure(async () => {
+    const r = await inst.query(caller, gorevler, calendarInput, { level: 'full' });
+    windowRows = JSON.parse(ok(r, 'calendar')).rows.length;
+    return r;
+  }));
+}
+report('DO: calendar window (range, 42 days, page_size 500)', samples, `${windowRows} rows in the window`);
+samples = [];
+for (let i = 0; i < RUNS; i++) samples.push(await measure(async () => { evictAll(); return inst.query(caller, gorevler, calendarInput, { level: 'full' }); }));
+report('DO: cold calendar window (cache emptied, same window)', samples, 'Task 13 review: cold cost');
+// GET /api/databases/:id of a database whose formulas read 10 related databases of 50 properties
+// each (Task 13 review M8): the Worker parses the schemas and types the formulas (formula_types).
+const targets = [];
+for (let t = 0; t < 10; t++) targets.push(await newDb(`Hedef ${t}`, Array.from({ length: 50 }, (_, i) => ({ name: `Alan ${i}`, type: i % 2 ? 'date' : 'number' }))));
+const typed = await newDb('Tipli', []);
+ok(await inst.updateSchema(caller, typed, targets.map((target, t) => ({ op: 'add', property: { name: `Bağ ${t}`, type: 'relation', config: { target } } }))), 'relations');
+ok(await inst.updateSchema(caller, typed, targets.map((_, t) => ({ op: 'add', property: { name: `Teslim ${t}`, type: 'formula', config: { expression: `prop("Bağ ${t}").first().prop("Alan 1")` } } }))), 'formulas');
+samples = [];
+for (let i = 0; i < Math.max(RUNS, 30); i++) {
+  samples.push(await measure(async () => {
+    const res = await call(`/api/databases/${typed}`, { headers: { cookie } });
+    if (res.status !== 200) throw new Error(`database: ${res.status} ${await res.text()}`);
+    const body = await res.json();
+    if (Object.keys(body.database.formula_types ?? {}).length !== 10) throw new Error('formula_types missing');
+  }));
+}
+const wt = median(samples.map((s) => s.ms));
+report('Worker: GET /api/databases/:id with formula_types (10 related schemas × 50 properties)', samples, `estimate on Workers ${(wt + samples[0].d1).toFixed(1)} ms`);
 const movers = someIds.slice(0, 50);
 const moves = movers.map((id, i) => ({ id, after: i === 0 ? someIds[100] : movers[i - 1] }));
 samples = [];

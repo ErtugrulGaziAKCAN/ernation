@@ -74,10 +74,12 @@ describe('formatDateValue', () => {
     expect(formatDateValue(day('2026-12-01', '2026-12-03'), full, at('en'))).toBe('December 1, 2026 → December 3, 2026');
   });
 
-  it('shows the time: a wall time with a zone as written, a UTC time in the viewer zone', () => {
+  it('shows the time as written (P5-R75): a wall time with a zone in its zone, a floating time as it is', () => {
     expect(formatDateValue(day('2026-12-03T09:30', null, 'Europe/Istanbul'), full, at('en', 'UTC'))).toBe('December 3, 2026 09:30');
-    expect(formatDateValue(day('2026-12-03T09:30'), full, at('en'))).toBe('December 3, 2026 12:30');
-    expect(formatDateValue(day('2026-12-03T21:30'), full, at('tr'))).toBe('4 Aralık 2026 00:30');
+    expect(formatDateValue(day('2026-12-03T09:30'), full, at('en'))).toBe('December 3, 2026 09:30');
+    expect(formatDateValue(day('2026-12-03T21:30'), full, at('tr'))).toBe('3 Aralık 2026 21:30');
+    // The reviewer's probe: 22:30 written in UTC shows 30 Kasım 22:30 to an Istanbul reader.
+    expect(formatDateValue(day('2026-11-30T22:30', null, 'UTC'), full, at('tr', 'Europe/Istanbul'))).toBe('30 Kasım 2026 22:30');
     expect(formatDateValue(day('2026-12-03T14:05', null, 'UTC'), { ...full, time_format: '12' }, at('en'))).toBe('December 3, 2026 2:05 PM');
   });
 });
@@ -120,7 +122,7 @@ describe('agent format', () => {
   const actx = { ...dctx(), origin: 'https://ernation.test' };
   const cctx = (): ConvertCtx & { origin: string } => {
     let n = 0;
-    return { newId: () => `new${++n}`, users: USERS, optionsByName: new Map(), titles: new Map(), origin: 'https://ernation.test' };
+    return { newId: () => `new${++n}`, users: USERS, optionsByName: new Map(), titles: new Map(), origin: 'https://ernation.test', tz: 'Europe/Istanbul' };
   };
 
   it('writes names instead of ids', () => {
@@ -167,13 +169,18 @@ describe('agent format', () => {
     expect(ok(PROPS.rich_text, 'İlk taslak **hazır**').value).toEqual(ROWS[0]!.props.aciklama);
     expect(ok(PROPS.date, '2026-12-01').value).toEqual(day('2026-12-01'));
     expect(ok(PROPS.date, { start: '2026-12-01T09:00', tz: 'Europe/Istanbul' }).value).toEqual(day('2026-12-01T09:00', null, 'Europe/Istanbul'));
-    // Seconds are dropped; a Z or an offset gives a UTC time.
-    expect(ok(PROPS.date, '2026-12-01T10:00:00Z').value).toEqual(day('2026-12-01T10:00'));
-    expect(ok(PROPS.date, '2026-12-01T10:00:30.5+03:00').value).toEqual(day('2026-12-01T07:00'));
+    // Seconds are dropped; a Z or an offset is an instant kept in the workspace's zone, which the value carries (P5-R75).
+    expect(ok(PROPS.date, '2026-12-01T10:00:00Z').value).toEqual(day('2026-12-01T13:00', null, 'Europe/Istanbul'));
+    expect(ok(PROPS.date, '2026-12-01T10:00:30.5+03:00').value).toEqual(day('2026-12-01T10:00', null, 'Europe/Istanbul'));
+    // A floating time (no offset, no zone) stays as written.
+    expect(ok(PROPS.date, '2026-12-01T10:00').value).toEqual(day('2026-12-01T10:00'));
     expect(ok(PROPS.date, { start: '2026-12-01T09:00:59', tz: 'Europe/Istanbul' }).value).toEqual(day('2026-12-01T09:00', null, 'Europe/Istanbul'));
     expect(ok(PROPS.date, { start: '2026-12-01T09:00:00-05:00', end: '2026-12-01T15:00:00Z', tz: 'Europe/Istanbul' }).value)
-      .toEqual(day('2026-12-01T14:00', '2026-12-01T15:00'));
+      .toEqual(day('2026-12-01T17:00', '2026-12-01T18:00', 'Europe/Istanbul'));
     expect(fromAgentValue(PROPS.date, '1 Aralık', cctx()).ok).toBe(false);
+    // An offset with a zone the runtime does not know is refused, never stored as UTC (P5-R79).
+    expect(fromAgentValue(PROPS.date, { start: '2026-12-01T10:00:00Z', tz: 'Foo/Bar' }, cctx())).toEqual({ ok: false, code: 'invalid_property_value', params: { property: 'Teslim' } });
+    expect(fromAgentValue(PROPS.date, { start: '2026-12-01T10:00', tz: 'Foo/Bar' }, cctx()).ok).toBe(false);
     expect(ok(PROPS.files, [{ name: 'a.pdf', url: 'https://ornek.test/a.pdf' }]).value).toEqual([{ name: 'a.pdf', url: 'https://ornek.test/a.pdf' }]);
     // A link to an uploaded file of this workspace is stored as its path again.
     expect(ok(PROPS.files, [{ name: 'b.png', url: `https://ernation.test/api/files/${FILE}` }]).value).toEqual([{ name: 'b.png', url: `/api/files/${FILE}` }]);

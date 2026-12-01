@@ -1,7 +1,7 @@
 // Rollup calculations (spec §5, P4-R28): one function over the target property's values on the
 // related rows. Which functions apply and what they give come from result-types.ts; a function
 // that does not apply to the target is a `type` error cell.
-import { utcMinute, inlineText } from './display';
+import { inlineText, zonedValue } from './display';
 import { rollupResultType, type FType } from './result-types';
 import { isObj } from './schema';
 import { STATUS_GROUPS, type Computed, type DateValue, type PropertyDef, type RollupFunction } from './types';
@@ -33,8 +33,8 @@ function formulaType(values: readonly unknown[]): FType {
   return 'any';
 }
 
-/** The non-empty Computed items one related row's value holds (lists flattened). */
-function itemsOf(target: PropertyDef, v: unknown): Computed[] {
+/** The non-empty Computed items one related row's value holds (lists flattened); created and edited times as dates in zone `tz` (P5-R75). */
+function itemsOf(target: PropertyDef, v: unknown, tz: string): Computed[] {
   if (v === null || v === undefined) return [];
   switch (target.type) {
     case 'title':
@@ -60,7 +60,7 @@ function itemsOf(target: PropertyDef, v: unknown): Computed[] {
     }
     case 'created_time':
     case 'last_edited_time':
-      return typeof v === 'number' && Number.isFinite(v) ? [{ t: 'date', v: { start: utcMinute(v), end: null, tz: null } }] : [];
+      return typeof v === 'number' && Number.isFinite(v) ? [{ t: 'date', v: zonedValue(v, tz) }] : [];
     case 'people':
       return strings(v).map((id): Computed => ({ t: 'person', v: id }));
     case 'created_by':
@@ -133,7 +133,7 @@ function median(sorted: number[]): number {
 export function rollup(fn: RollupFunction, target: PropertyDef, values: readonly unknown[], ctx: { tz: string }): Computed {
   const type = rollupResultType(fn, target, target.type === 'formula' ? formulaType(values) : 'any');
   if (type === null) return { t: 'error', code: 'type' };
-  const perRow = values.map((v) => itemsOf(target, v));
+  const perRow = values.map((v) => itemsOf(target, v, ctx.tz));
   const items = perRow.flat();
   const count = values.length;
   const share = (n: number) => num(count === 0 ? 0 : n / count);

@@ -1,6 +1,7 @@
 import { useEffect, useLayoutEffect, useMemo, useState, type MouseEvent, type ReactNode } from 'react';
+import type { FullView } from '@ernation/shared';
 import { api, ApiError, type DatabaseInfo, type LinkedViews } from '../api';
-import { messages, useLocale, useT } from '../i18n';
+import { errorText, messages, useLocale, useT } from '../i18n';
 import { toast } from '../ui/toast';
 import { closeHistory, useHistoryOpen, usePageState } from '../page/page-state';
 import { navigate, useRoute } from '../router';
@@ -14,6 +15,8 @@ import { usePeople } from './cells/PeopleCell';
 import { rememberTitles, useTitles } from './cells/RelationCell';
 import { createDbStore, DraftContext, useDbState, viewerZone } from './db-store';
 import { liveFor } from './live';
+import { addedId, uniqueName } from './AddProperty';
+import { CalendarView } from './calendar/Calendar';
 import { ChartView } from './chart/Chart';
 import { DatabaseSettings } from './DatabaseSettings';
 import { movePeek, openPeek, registerPeekSource, setPeekOpener, type PeekSource } from './peek/peek-nav';
@@ -28,8 +31,8 @@ import './database.css';
 // (views/Toolbar.tsx), then the view shown (`?v=<view>` in the address, else the first): its
 // properties in the view's order without the hidden ones; a chart view draws its chart (Task 7); a
 // form view shows its builder with `edit`, else the form to fill, which anyone who can see the
-// database may answer (Task 8).
-// Views whose renderer a later task adds (board, list, gallery, calendar) show as the table
+// database may answer (Task 8); a calendar view its calendar (Task 13).
+// Views whose renderer a later task adds (board, list, gallery) show as the table
 // until then (F22). "Yeni" adds a
 // row; live updates from other people come through the store (db-store.ts), one socket per
 // database (live.ts). Who may do what (spec §7): rows and values need `edit_content` (each row's
@@ -202,6 +205,25 @@ export function DatabaseView({
     };
   }, [canEditSchema, schema, db, title, schemaEdit]);
 
+  /** "Tarih alanı ekle" (a calendar with no date property, Task 13): a date property through the schema writer (F17), then the view shows by it. */
+  const addDateProperty = edit
+    ? async () => {
+        const before = edit.latest();
+        try {
+          const schema = await edit.apply((s) => [{ op: 'add', property: { name: uniqueName(s.properties.map((p) => p.name), m.database.calendar.newDateName), type: 'date' } }]);
+          const id = addedId(before, schema);
+          const v = store.getState().view;
+          if (id && v) await store.updateViews([{ op: 'update', id: v.id, patch: { calendar: { ...v.calendar, date_property: id } } }]);
+        } catch (e) {
+          toast(errorText(e));
+        }
+      }
+    : undefined;
+  const patchView = (patch: Partial<FullView>) => {
+    const v = store.getState().view;
+    if (v) void store.updateViews([{ op: 'update', id: v.id, patch }]).catch((e: unknown) => toast(errorText(e)));
+  };
+
   // In a page's body: a database the reader cannot see (or that is gone) looks the same as one
   // that never existed: one line, nothing of it (Review Focus 4).
   if (embedded && state.status === 'error' && override) return <div className="db-view db-embedded" data-testid="database-view">{override}</div>;
@@ -278,6 +300,7 @@ export function DatabaseView({
           newView={embedded || info.inline ? { load_limit: EMBEDDED_LOAD_LIMIT } : undefined}
           onSelect={selectView}
           onAddRow={() => void addRow()}
+          onAddDateProperty={addDateProperty && (() => void addDateProperty())}
           onDatabaseSettings={setSettings}
         />
         {settings && (
@@ -311,6 +334,20 @@ export function DatabaseView({
               {m.database.inline.openSource}
             </a>
           </p>
+        ) : state.view?.type === 'calendar' ? (
+          <CalendarView
+            key={state.view.id}
+            store={store}
+            state={state}
+            schema={info.schema}
+            ctx={ctx}
+            canEditView={canEditViews}
+            canAddRows={canAddRows}
+            writable={live}
+            onOpenRow={openRow}
+            onAddDateProperty={addDateProperty && (() => void addDateProperty())}
+            onPatch={patchView}
+          />
         ) : state.view?.type === 'form' ? (
           live ? (
             <FormView store={store} view={state.view} schema={info.schema} canEdit={canEditViews} canAddOptions={canAddRows} ctx={ctx} />

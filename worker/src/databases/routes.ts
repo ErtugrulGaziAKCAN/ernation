@@ -1,4 +1,4 @@
-import { defaultView, maskHiddenIds, validateSchema, type FullView, type PropertyType, type Schema } from '@ernation/shared';
+import { defaultView, maskHiddenIds, validateSchema, type FType, type FullView, type PropertyType, type Schema } from '@ernation/shared';
 import { Hono, type Context } from 'hono';
 import { levelOfRankSql, pageAccess, rankOnPageSql, checkLevel, UUID } from '../acl/acl';
 import { MAX_TITLE } from '@ernation/shared';
@@ -11,7 +11,7 @@ import { createPages, requireLive } from '../pages/write';
 import { addressesStmt, addressOf, type AddressRow } from './address';
 import { forwardedLive } from './live';
 import { unwrap } from './result';
-import { LINKED_TYPES, schemaStatus } from './schema-ops';
+import { formulaTypes, LINKED_TYPES, schemaStatus } from './schema-ops';
 import { hiddenViewIdsSql } from './views';
 import { hideTargets } from './schema-mask';
 import { IMPORT_BODY_BYTES, IMPORT_MAX_ROWS } from './import-rows';
@@ -87,8 +87,10 @@ export async function createDatabase(db: D1Database, me: AuthUser, input: Record
  * The statements of a database's read (`databaseBody`, `linkedViewBody`), to ride in a
  * `pageAccess` batch over ?1 (the database) and ?2 (the caller): its JSON built by D1 (`in_page`:
  * whether its parent is page `host`, a database block's host, Plan 5 Task 10), the related
- * databases the caller cannot see (P4-R83 m1) and the page ids its views name that the caller
- * cannot see (F6).
+ * databases the caller cannot see (P4-R83 m1), the page ids its views name that the caller
+ * cannot see (F6), and, only when it has a formula and a relation, its schema and its relation
+ * targets' schemas: the browser knows only this schema, so a formula reading another database is
+ * typed here (`formula_types`, Plan 5 Task 13; the types view writes check against, views.ts).
  */
 export function databaseStatements(db: D1Database, me: AuthUser, id: string, host: string | null = null): D1PreparedStatement[] {
   return [
@@ -110,7 +112,37 @@ export function databaseStatements(db: D1Database, me: AuthUser, id: string, hos
     ).bind(id, me.id),
     // Page ids in the saved views the caller cannot see (F6): nearly always none.
     db.prepare(hiddenViewIdsSql('databases d', 'd.page_id = ?1', 'd.views', me.role)).bind(id, me.id),
+    // Formulas that may read another database (a formula and a relation in the schema text: no
+    // walk of its properties, one row read): nearly always no row answered.
+    db.prepare(
+      `SELECT y.page_id AS id, y.schema AS own,
+              (SELECT json_group_array(json_object('id', d.page_id, 'schema', json(d.schema))) FROM databases d
+               WHERE d.page_id IN (SELECT x.value ->> '$.config.target' FROM json_each(y.schema, '$.properties') x WHERE x.value ->> '$.type' = 'relation')) AS targets
+       FROM databases y WHERE y.page_id = ?1
+         AND instr(y.schema, '"type":"formula"') > 0 AND instr(y.schema, '"type":"relation"') > 0`,
+    ).bind(id),
   ];
+}
+
+/** A result type as the browser gets it: a page result names no database (a related one may be hidden from the caller). */
+function shownType(t: FType): FType {
+  if (typeof t === 'string') return t;
+  return 'page' in t ? { page: '' } : { list: shownType(t.list) };
+}
+
+/** The `formula_types` of a database's read: each formula's result type with its relation targets' schemas; null when there is nothing to type. */
+function formulaTypesJson(row: { id: string; own: string; targets: string | null }): string | null {
+  const id = row.id;
+  try {
+    const own = JSON.parse(row.own) as Schema;
+    const schemas = new Map<string, Schema>();
+    for (const t of JSON.parse(row.targets ?? '[]') as { id: string; schema: Schema }[]) schemas.set(t.id, t.schema);
+    schemas.set(id, own);
+    return JSON.stringify(Object.fromEntries([...formulaTypes(id, schemas)].map(([p, t]) => [p, shownType(t)])));
+  } catch {
+    // A broken schema: the browser types its formulas itself, as before.
+    return null;
+  }
 }
 
 /** The database's JSON text from `databaseStatements`' results, masked for the caller; null when it is no database. */
@@ -119,12 +151,18 @@ export function databaseJson(results: D1Result[]): string | null {
   if (!j) return null;
   const hidden = new Set(((results[1]?.results ?? []) as { t: string }[]).map((r) => r.t));
   const unseen = new Set(((results[2]?.results ?? []) as { id: string }[]).map((r) => r.id));
-  // Nearly always neither: D1's JSON passes through untouched.
-  if (hidden.size === 0 && unseen.size === 0) return j;
-  const d = JSON.parse(j) as { schema: Schema; views: FullView[] };
-  if (hidden.size) d.schema = hideTargets(d.schema, (t) => hidden.has(t));
-  if (unseen.size) d.views = maskHiddenIds(d.views, unseen);
-  return JSON.stringify(d);
+  const typed = results[3]?.results[0] as { id: string; own: string; targets: string | null } | undefined;
+  const types = typed ? formulaTypesJson(typed) : null;
+  // Nearly always none of these: D1's JSON passes through untouched.
+  let out = j;
+  if (hidden.size || unseen.size) {
+    const d = JSON.parse(j) as { schema: Schema; views: FullView[] };
+    if (hidden.size) d.schema = hideTargets(d.schema, (t) => hidden.has(t));
+    if (unseen.size) d.views = maskHiddenIds(d.views, unseen);
+    out = JSON.stringify(d);
+  }
+  // The object's closing brace makes room for the types; its views are never re-encoded for them.
+  return types ? `${out.slice(0, -1)},"formula_types":${types}}` : out;
 }
 
 /**

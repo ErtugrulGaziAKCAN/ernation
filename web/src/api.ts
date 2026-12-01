@@ -1,4 +1,4 @@
-import { deriveClientKey, newSalt, type CalcFunction, type Computed, type FullView, type RowLayout, type RowMove, type Schema, type ViewOp } from '@ernation/shared';
+import { deriveClientKey, newSalt, type CalcFunction, type Computed, type FType, type FullView, type RowLayout, type RowMove, type Schema, type ViewOp } from '@ernation/shared';
 import { messages, serverError } from './i18n';
 import type { HistoryRow } from './history/storage';
 
@@ -108,6 +108,12 @@ export type DatabaseInfo = {
   trashed?: boolean;
   /** With `api.database(id, { host })`: whether the database is that page's child (a database block's host, Plan 5 Task 10). */
   in_page?: boolean;
+  /**
+   * Result types of this database's formulas as the server types them with its relation targets'
+   * schemas (only when it has a formula and a relation; Plan 5 Task 13): the browser alone knows
+   * only this schema (db-store `formulaTypesOf`).
+   */
+  formula_types?: Record<string, FType>;
 };
 /** A linked view block's own view set (GET /api/linked-views/:id). */
 export type LinkedViews = { id: string; host: string; block: string; database: string; views: StoredView[] };
@@ -194,6 +200,13 @@ export type QueryBody = {
   max_sub_groups?: number;
   /** With a sub-group: each group's `cells` (a stacked chart). */
   cells?: boolean;
+  /** The view's grouping replaced (null: none; a calendar reads its rows ungrouped). */
+  group_by?: unknown;
+  sub_group_by?: unknown;
+  /** A calendar's window (Plan 5 Task 13): the rows whose date overlaps `from`…`to` (ISO days, ≤ 62), up to 500 in one call. */
+  range?: { property: string; from: string; to: string };
+  /** Only the rows whose calendar date property (the view's) is empty: "Tarihsiz". */
+  no_date?: true;
 };
 /**
  * GET /api/pages/:id/properties: the row and its database (`title` null for a reader who sees only

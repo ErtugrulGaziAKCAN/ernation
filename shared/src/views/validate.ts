@@ -5,6 +5,7 @@ import { isNumberRollup, rollupResultType, type FType } from '../database/result
 import { charCount, isObj, MAX_DESCRIPTION_CHARS } from '../database/schema';
 import { MAX_NAME_CHARS, MAX_TEXT_CHARS, OPTION_COLORS, ROLLUP_FUNCTIONS, type PropertyDef, type Schema, type SelectConfig } from '../database/types';
 import { stripInvisible } from '../labels';
+import { isDateLike as dateLikeProperty } from '../query/date-like';
 import { validateQuery } from '../query/run';
 import type { Filter, GroupBy } from '../query/types';
 import { baseView, defaultChart, defaultForm, defaultGroupSettings, firstDateProperty, isWritable } from './defaults';
@@ -99,11 +100,9 @@ export function calcAllowed(prop: PropertyDef | undefined, fn: unknown, types: F
   return rollupResultType(fn as CalcFunction, prop, types.get(prop.id) ?? 'any') !== null;
 }
 
-/** A property a calendar can lay rows out by: a date, a created or edited time, a formula with a date result. */
+/** A property a calendar can lay rows out by (query/date-like.ts, shared with the query's `range`); a view always knows its formulas' types. */
 export function isDateLike(prop: PropertyDef | undefined, types: FormulaTypes): boolean {
-  if (!prop) return false;
-  if (prop.type === 'formula') return types.get(prop.id) === 'date';
-  return prop.type === 'date' || prop.type === 'created_time' || prop.type === 'last_edited_time';
+  return dateLikeProperty(prop, types);
 }
 
 const text = (v: unknown, max: number, field: string): string => {
