@@ -7,10 +7,11 @@ import { Computer, FORMULA_CALL_STEPS, workspaceZone } from './compute';
 import { acceptLive, expireLive, liveMaxMs, nextExpiry, notify } from './live';
 import { actorView, presentAgentRows, presentRows, queryRows, readRows } from './query';
 import { ok, refuse, type DbResult } from './result';
+import { countWrites } from './count-writes';
 import { createRows, reconcile, writeValues, type AgentWrite, type RowsCtx } from './rows';
 import { updateSchema, type View } from './schema-ops';
 import type { Caller } from './stub';
-import { duplicateLimits, duplicatePages as copyPages, DUPLICATES_PER_HOUR, type DuplicateLimits, type DuplicateStats } from '../pages/duplicate';
+import { duplicateLimits, duplicatePages as copyPages, DUPLICATE_ROWS_PER_HOUR, DUPLICATES_PER_HOUR, type DuplicateLimits, type DuplicateStats } from '../pages/duplicate';
 import { roomTiming } from '../rooms/timing';
 import { duplicateRow, restoreRow, trashRow } from './duplicate';
 import {
@@ -71,6 +72,8 @@ export class Workspace extends DurableObject {
   duplicateLimits: DuplicateLimits = duplicateLimits();
   /** What the last duplicate read into the DO (tests, P4-R21). */
   lastDuplicate: DuplicateStats | null = null;
+  /** D1 rows a person's duplicates may write in an hour (DUPLICATE_ROWS_PER_HOUR, P4-R83 I3; tests lower it). */
+  duplicateRowsPerHour = DUPLICATE_ROWS_PER_HOUR;
   /** The formula steps each call may spend across its rows (FORMULA_CALL_STEPS, P4-R83; tests lower it). */
   callSteps = FORMULA_CALL_STEPS;
 
@@ -79,26 +82,51 @@ export class Workspace extends DurableObject {
     this.cache = new DbCacheStore(() => this.d1);
     this.computer = new Computer(this.cache, workspaceZone(env.WORKSPACE_TZ));
     initVersionTables(ctx.storage.sql);
-    // Duplicates made in the last hour, per person (DUPLICATES_PER_HOUR, P4-R73 I4).
-    ctx.storage.sql.exec('CREATE TABLE IF NOT EXISTS duplicate_log (actor TEXT NOT NULL, at INTEGER NOT NULL)');
+    // Duplicates made in the last hour, per person, with the D1 rows each wrote (DUPLICATES_PER_HOUR, P4-R73 I4; DUPLICATE_ROWS_PER_HOUR, P4-R83 I3).
+    ctx.storage.sql.exec('CREATE TABLE IF NOT EXISTS duplicate_log (actor TEXT NOT NULL, at INTEGER NOT NULL, rows INTEGER NOT NULL DEFAULT 0)');
+    if (!ctx.storage.sql.exec<{ name: string }>('PRAGMA table_info(duplicate_log)').toArray().some((c) => c.name === 'rows')) {
+      ctx.storage.sql.exec('ALTER TABLE duplicate_log ADD COLUMN rows INTEGER NOT NULL DEFAULT 0');
+    }
   }
 
-  /** 429 `duplicate_limited` (Retry-After: when the oldest of the hour's duplicates leaves it) once `by` made DUPLICATES_PER_HOUR in an hour. */
+  /**
+   * 429 `duplicate_limited` once `by` made DUPLICATES_PER_HOUR duplicates in an hour, or their
+   * duplicates of the hour wrote duplicateRowsPerHour D1 rows. Retry-After: when enough of the
+   * hour's duplicates have left it.
+   */
   private duplicateRefusal(by: Caller): DbResult<never> | null {
     const now = Date.now();
-    const r = this.ctx.storage.sql
-      .exec<{ n: number; first: number | null }>('SELECT COUNT(*) AS n, MIN(at) AS first FROM duplicate_log WHERE actor = ? AND at > ?', by.id, now - HOUR_MS)
-      .one();
-    if (r.n < DUPLICATES_PER_HOUR) return null;
-    const retry = Math.max(1, Math.ceil(((r.first ?? now) + HOUR_MS - now) / 1000));
-    return { ...refuse(429, 'duplicate_limited', { max: DUPLICATES_PER_HOUR }), headers: { 'Retry-After': String(retry) } };
+    const log = this.ctx.storage.sql
+      .exec<{ at: number; rows: number }>('SELECT at, rows FROM duplicate_log WHERE actor = ? AND at > ? ORDER BY at', by.id, now - HOUR_MS)
+      .toArray();
+    let rows = log.reduce((n, d) => n + d.rows, 0);
+    if (log.length < DUPLICATES_PER_HOUR && rows < this.duplicateRowsPerHour) return null;
+    // The first entry whose leaving brings both under their limits.
+    let free = now + HOUR_MS;
+    for (let i = 0; i < log.length; i++) {
+      rows -= log[i]!.rows;
+      if (log.length - i - 1 < DUPLICATES_PER_HOUR && rows < this.duplicateRowsPerHour) {
+        free = log[i]!.at + HOUR_MS;
+        break;
+      }
+    }
+    const retry = Math.max(1, Math.ceil((free - now) / 1000));
+    return { ...refuse(429, 'duplicate_limited', { max: DUPLICATES_PER_HOUR, rows: this.duplicateRowsPerHour }), headers: { 'Retry-After': String(retry) } };
   }
 
-  /** A duplicate was made: it counts for an hour (older entries leave the table). */
-  private noteDuplicate(by: Caller): void {
+  /** A duplicate was made: it counts for an hour with the D1 rows it wrote (older entries leave the table). */
+  private noteDuplicate(by: Caller, rows: number): void {
     const now = Date.now();
     this.ctx.storage.sql.exec('DELETE FROM duplicate_log WHERE at <= ?', now - HOUR_MS);
-    this.ctx.storage.sql.exec('INSERT INTO duplicate_log (actor, at) VALUES (?, ?)', by.id, now);
+    this.ctx.storage.sql.exec('INSERT INTO duplicate_log (actor, at, rows) VALUES (?, ?, ?)', by.id, now, rows);
+  }
+
+  /** A call's context whose D1 handle adds up the rows written through it (a duplicate's budget, P4-R83 I3). */
+  private countingCtx(): { ctx: RowsCtx; written: () => number } {
+    const ctx = this.rowsCtx();
+    const counted = countWrites(ctx.d1);
+    ctx.d1 = counted.db;
+    return { ctx, written: counted.written };
   }
 
   /**
@@ -390,19 +418,19 @@ export class Workspace extends DurableObject {
     return this.lock(async () => {
       const limited = this.duplicateRefusal(by);
       if (limited) return limited;
-      const ctx = this.rowsCtx();
+      const { ctx, written } = this.countingCtx();
       const stats: DuplicateStats = { bodiesRead: [] };
       this.lastDuplicate = stats;
       const r = await copyPages(ctx, this.env as unknown as Env, by, rootId, { ...opts, limits: this.duplicateLimits, stats });
       if ('row' in r) {
         const out = await duplicateRow(ctx, this.env as unknown as Env, by, rootId, { limits: this.duplicateLimits, stats });
-        if (out.ok) this.noteDuplicate(by);
+        if (out.ok) this.noteDuplicate(by, (stats.rowsWritten = written()));
         await this.afterWrite(ctx, by);
         return out.ok ? ok(`{"page":${out.value.page},"parent":${JSON.stringify({ kind: 'database', id: out.value.db })}}`) : out;
       }
       if (!r.ok) return r;
-      this.noteDuplicate(by);
       await this.recomputeAfter(ctx, r.value.databases, by, true);
+      this.noteDuplicate(by, (stats.rowsWritten = written()));
       await this.afterWrite(ctx, by, r.value.databases);
       return ok(`{"page":${r.value.page},"parent":${JSON.stringify(r.value.parent)}}`);
     });
@@ -413,11 +441,11 @@ export class Workspace extends DurableObject {
     return this.lock(async () => {
       const limited = this.duplicateRefusal(by);
       if (limited) return limited;
-      const ctx = this.rowsCtx();
+      const { ctx, written } = this.countingCtx();
       const stats: DuplicateStats = { bodiesRead: [] };
       this.lastDuplicate = stats;
       const r = await duplicateRow(ctx, this.env as unknown as Env, by, rowId, { dbId, limits: this.duplicateLimits, stats });
-      if (r.ok) this.noteDuplicate(by);
+      if (r.ok) this.noteDuplicate(by, (stats.rowsWritten = written()));
       await this.afterWrite(ctx, by);
       return r.ok ? ok(`{"page":${r.value.page}}`) : r;
     });

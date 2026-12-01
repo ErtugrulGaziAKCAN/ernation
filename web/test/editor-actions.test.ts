@@ -226,6 +226,23 @@ describe('duplicating a subpage block (P4-R17 c)', () => {
     expect(toast).toHaveBeenCalledWith(messages().rowMenu.duplicating);
   });
 
+  it('a second ⌘D while the copy is in flight sends no second request (P4-R83 I3)', async () => {
+    tree.byId.set(CHILD, { parent_id: 'parent', parent_kind: 'page' });
+    let answer!: (v: { id: string; title: string }) => void;
+    api.duplicatePage.mockReset();
+    api.duplicatePage.mockReturnValue(new Promise((r) => (answer = r)));
+    const blocks: B[] = [{ id: 's1', type: 'subpage', props: { pageId: CHILD, label: 'Alt' }, children: [] }];
+    const editor = fakeEditor(blocks);
+    for (let i = 0; i < 10; i++) duplicateBlock(editor as never, 's1');
+    expect(api.duplicatePage).toHaveBeenCalledTimes(1);
+    answer({ id: COPY, title: 'Alt' });
+    await vi.waitFor(() => expect(blocks).toHaveLength(2));
+    // Done: the next press copies again.
+    api.duplicatePage.mockResolvedValue({ id: COPY, title: 'Alt' });
+    duplicateBlock(editor as never, 's1');
+    expect(api.duplicatePage).toHaveBeenCalledTimes(2);
+  });
+
   it('a refused copy shows the error and adds no block', async () => {
     api.duplicatePage.mockRejectedValue(Object.assign(new Error('Bu işlem için izniniz yok.'), { code: 'forbidden' }));
     const blocks: B[] = [{ id: 's1', type: 'subpage', props: { pageId: CHILD, label: 'Alt' }, children: [] }];

@@ -1,7 +1,7 @@
 import { env, runInDurableObject, SELF } from 'cloudflare:test';
 import type { Level } from '@ernation/shared';
 import { beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
-import { DUPLICATE_BODY_BYTES, DUPLICATE_HELD_BYTES, DUPLICATE_MAX_PAGES, DUPLICATE_MAX_STREAMED_FILES, DUPLICATES_PER_HOUR } from '../src/pages/duplicate';
+import { DUPLICATE_BODY_BYTES, DUPLICATE_HELD_BYTES, DUPLICATE_MAX_PAGES, DUPLICATE_MAX_STREAMED_FILES, DUPLICATE_ROWS_PER_HOUR, DUPLICATES_PER_HOUR } from '../src/pages/duplicate';
 import type { Workspace } from '../src/databases/workspace-do';
 import type { Env } from '../src/env';
 import { Files } from '../src/files/files-do';
@@ -349,6 +349,39 @@ describe('duplicating a page (P4-R7)', () => {
     expect(await json(res)).toMatchObject({ code: 'duplicate_limited', params: { max: DUPLICATES_PER_HOUR } });
     // Per person: someone else still may.
     expect((await duplicate(root, bea, { subpage_block: false })).status).toBe(201);
+  });
+
+  it('a per-person hourly budget of rows written by duplicates: past DUPLICATE_ROWS_PER_HOUR, 429 duplicate_limited with Retry-After (P4-R83 I3)', async () => {
+    expect(DUPLICATE_ROWS_PER_HOUR).toBe(15_000);
+    const top = await pageFor([[can, 'full'], [bea, 'full']]);
+    const root = await child(top, 'Ağır kopya', can);
+    for (let i = 0; i < 4; i++) await child(root, `Alt ${i}`, can);
+    // One copy writes the rows of 5 pages; the DO counts what D1 reports.
+    const first = await runInDurableObject(ws(), async (inst: Workspace) => {
+      const r = await inst.duplicatePages({ id: can.id, role: can.role }, root, { title: 'Kopya 1' });
+      return { ok: r.ok, rows: inst.lastDuplicate?.rowsWritten ?? 0 };
+    });
+    expect(first.ok).toBe(true);
+    expect(first.rows).toBeGreaterThanOrEqual(5 * 5);
+    // A budget the next copy reaches: it still goes (the budget was not spent yet), the one after is refused.
+    const saved = await runInDurableObject(ws(), (inst: Workspace) => {
+      const was = inst.duplicateRowsPerHour;
+      inst.duplicateRowsPerHour = first.rows + 1;
+      return was;
+    });
+    try {
+      expect((await duplicate(root, can, { subpage_block: false })).status).toBe(201);
+      const res = await duplicate(root, can, { subpage_block: false });
+      expect(res.status).toBe(429);
+      expect(Number(res.headers.get('retry-after'))).toBeGreaterThan(0);
+      expect(await json(res)).toMatchObject({ code: 'duplicate_limited', params: { max: DUPLICATES_PER_HOUR, rows: first.rows + 1 } });
+      // Per person: someone else still may.
+      expect((await duplicate(root, bea, { subpage_block: false })).status).toBe(201);
+    } finally {
+      await runInDurableObject(ws(), (inst: Workspace) => {
+        inst.duplicateRowsPerHour = saved;
+      });
+    }
   });
 
   it('a sub-page the caller cannot see is not copied and its title is nowhere in the response', async () => {

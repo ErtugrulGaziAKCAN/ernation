@@ -118,6 +118,9 @@ export function duplicateBlock(editor: AnyEditor, id: string): string | null {
  * subpage block in its own parent (the server's) and this page a link to it (P4-R73 M4).
  */
 async function duplicateSubpage(editor: AnyEditor, blockId: string, pageId: string): Promise<void> {
+  // One copy of a page at a time (P4-R83 I3): another ⌘D on the block while it runs does nothing.
+  if (duplicatingPages.has(pageId)) return;
+  duplicatingPages.add(pageId);
   toast(messages().rowMenu.duplicating);
   const inParent = isChildOf(pageId, editorHost(editor)?.pageId);
   try {
@@ -128,8 +131,12 @@ async function duplicateSubpage(editor: AnyEditor, blockId: string, pageId: stri
     void refreshTree();
   } catch (e) {
     toast(errorText(e));
+  } finally {
+    duplicatingPages.delete(pageId);
   }
 }
+/** Pages a subpage block's duplicate is copying now. */
+const duplicatingPages = new Set<string>();
 
 /** The caret at the end of a block, when it has text; otherwise the block stays as it is. */
 function placeCaret(editor: AnyEditor, id: string) {

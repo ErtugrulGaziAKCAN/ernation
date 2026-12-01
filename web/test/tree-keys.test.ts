@@ -6,7 +6,7 @@ import { onTreeKey } from '../src/shell/tree-keys';
 // ⌘D / Ctrl+D on a focused sidebar row duplicates the page (P4-R37): only through onTreeKey, never
 // a shell shortcut, so the editor keeps its own ⌘D and the browser's bookmark dialog stays away.
 
-function keyOn(item: HTMLElement, init: { key: string; metaKey?: boolean; ctrlKey?: boolean }) {
+function keyOn(item: HTMLElement, init: { key: string; metaKey?: boolean; ctrlKey?: boolean; repeat?: boolean }) {
   const preventDefault = vi.fn();
   const e = { ...init, metaKey: !!init.metaKey, ctrlKey: !!init.ctrlKey, shiftKey: false, altKey: false, target: item, currentTarget: item, preventDefault } as unknown as KeyboardEvent<HTMLElement>;
   return { e, preventDefault };
@@ -31,6 +31,19 @@ describe('tree keys: duplicate', () => {
       expect(duplicate).toHaveBeenCalledTimes(1);
       expect(preventDefault).toHaveBeenCalled();
     }
+  });
+
+  it('a held ⌘D duplicates once: its key repeats do nothing but stay away from the browser (P4-R83 I3)', () => {
+    const duplicate = vi.fn();
+    const el = item();
+    const first = keyOn(el, { key: 'd', metaKey: true });
+    onTreeKey(first.e, false, () => {}, undefined, duplicate);
+    for (let i = 0; i < 30; i++) {
+      const held = keyOn(el, { key: 'd', metaKey: true, repeat: true });
+      onTreeKey(held.e, false, () => {}, undefined, duplicate);
+      expect(held.preventDefault).toHaveBeenCalled();
+    }
+    expect(duplicate).toHaveBeenCalledTimes(1);
   });
 
   it('without a duplicate handler the key is left alone', () => {

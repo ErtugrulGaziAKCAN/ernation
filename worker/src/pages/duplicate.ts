@@ -67,6 +67,12 @@ export const DUPLICATE_READ_BYTES = DUPLICATE_HELD_BYTES / 4;
 export const DUPLICATE_SCAN_BYTES = DUPLICATE_HELD_BYTES / 2;
 /** Duplicates a person may make in an hour (P4-R73 I4: one at the cap writes ~9 % of a day's D1 rows). */
 export const DUPLICATES_PER_HOUR = 10;
+/**
+ * D1 rows a person's duplicates may write in an hour (P4-R83 I3): past it the next duplicate is
+ * refused until enough of the hour's leave it. At the page cap one copy writes ~9,751 rows, so a
+ * person's hour stays under ~25,000 rows (a quarter of a day) instead of ten copies' ~97,500.
+ */
+export const DUPLICATE_ROWS_PER_HOUR = 15_000;
 /** One write statement's JSON (a D1 value holds 2 MB). */
 const WRITE_JSON = 1_400_000;
 
@@ -74,8 +80,8 @@ export type DuplicateLimits = { maxPages: number; bodyBytes: number; readBytes: 
 export const duplicateLimits = (): DuplicateLimits => ({
   maxPages: DUPLICATE_MAX_PAGES, bodyBytes: DUPLICATE_BODY_BYTES, readBytes: DUPLICATE_READ_BYTES, scanBytes: DUPLICATE_SCAN_BYTES, streamedFiles: DUPLICATE_MAX_STREAMED_FILES,
 });
-/** What the last duplicate read into the DO (tests: only bodies to rewrite, P4-R21). */
-export type DuplicateStats = { bodiesRead: string[] };
+/** What the last duplicate read into the DO (tests: only bodies to rewrite, P4-R21) and the D1 rows it wrote (P4-R83 I3). */
+export type DuplicateStats = { bodiesRead: string[]; rowsWritten?: number };
 
 const EDIT = rankOf('edit');
 const UUID_RE = '[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}';

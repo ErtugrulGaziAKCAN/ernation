@@ -75,6 +75,9 @@ export async function movePage(id: string, parent: ParentRef, after?: After) {
  * copy opens; from the sidebar it is selected in place (its row takes the focus).
  */
 export async function duplicatePage(id: string, opts: { open?: boolean } = {}) {
+  // One copy of a page at a time (P4-R83 I3): a second request while the first runs does nothing.
+  if (duplicating.has(id)) return null;
+  duplicating.add(id);
   toast(messages().rowMenu.duplicating);
   try {
     const page = await api.duplicatePage(id);
@@ -85,8 +88,12 @@ export async function duplicatePage(id: string, opts: { open?: boolean } = {}) {
   } catch (e) {
     toast(errorText(e));
     return null;
+  } finally {
+    duplicating.delete(id);
   }
 }
+/** Pages whose duplicate request is in flight. */
+const duplicating = new Set<string>();
 
 export async function trashPage(id: string) {
   const m = messages();

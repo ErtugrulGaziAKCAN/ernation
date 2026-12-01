@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { platformOf, shortcutFor, type KeyLike } from '../src/editor/shortcuts';
+import { ignoresHeldKey, platformOf, shortcutFor, type KeyLike } from '../src/editor/shortcuts';
 
 // The editor's own keyboard shortcuts (parity 2.7, 2.8): block types on ⌘⌥ (mac) or
 // Ctrl+Shift (other platforms) + 0–9, and the block and text commands. The mapping is pure;
@@ -22,6 +22,13 @@ describe('editor shortcuts', () => {
     // The other platform's chord does nothing.
     expect(mac({ key: '1', code: 'Digit1', ctrlKey: true, shiftKey: true })).toBeNull();
     expect(other({ key: '1', code: 'Digit1', ctrlKey: true, altKey: true })).toBeNull();
+  });
+
+  it('a held ⌘D duplicates once; other held shortcuts repeat (P4-R83 I3)', () => {
+    const cmd = mac({ key: 'd', code: 'KeyD', metaKey: true })!;
+    expect(ignoresHeldKey(cmd, { repeat: true })).toBe(true);
+    expect(ignoresHeldKey(cmd, { repeat: false })).toBe(false);
+    expect(ignoresHeldKey(mac({ key: '1', code: 'Digit1', metaKey: true, altKey: true })!, { repeat: true })).toBe(false);
   });
 
   it('⌘D is duplicate', () => {
