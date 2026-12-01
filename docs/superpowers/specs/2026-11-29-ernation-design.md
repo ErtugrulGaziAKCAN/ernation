@@ -112,7 +112,7 @@ Notion **Formüller 2.0**'ın tamamı; formül metinleri Notion'dan aynen kopyal
 
 ## 6. Arayüz
 
-- **Kenar çubuğu (Notion sırası):** çalışma alanı menüsü, Ara (⌘K/⌘P), Ana sayfa, Gelen Kutusu; bölümler **Favoriler**, **Teamspace'ler**, **Paylaşılanlar**, **Özel**; Ayarlar, Şablonlar, Çöp kutusu. Sayfa ağacında sürükle-bırak (bölümler arasında da), "+" alt sayfa, "⋯" menüsü; genişlik ayarı, daraltma (⌘\\).
+- **Kenar çubuğu (Notion sırası):** çalışma alanı menüsü, Ara (⌘K/⌘P), Ana sayfa, Gelen Kutusu; bölümler **Favoriler**, **Teamspace'ler**, **Paylaşılanlar**, **Özel**; Ayarlar, Şablonlar, Çöp kutusu. Sayfa ağacında sürükle-bırak (bölümler arasında da), "+" alt sayfa, "⋯" menüsü; genişlik ayarı, daraltma (⌘\\); daraltılmışken üst çubuğun "Kenar çubuğunu aç" düğmesi ve ⌘\\ geri açar, düğmenin ya da pencerenin sol kenarının üstüne gelmek kenar çubuğunu üst çubuğun altında yüzdürür (Notion'daki gibi; düğme tıklanabilir kalır), yüzen kenar çubuğunun kendi "aç" düğmesi onu sabitler. Daraltma tarayıcıda saklanır.
 - **Üst çubuk:** breadcrumb, düzenleyenlerin avatarları, **Paylaş** menüsü, yorumlar, geçmiş, favori yıldızı, "⋯" (yazı tipi, küçük metin, tam genişlik, kilitle, geçmiş, dışa aktar, taşı, sil).
 - **Sekmeler:** üst şerit; ⌘T, ⌘W, orta tık yeni sekme, sekmeler kalıcı. Web ve masaüstünde aynı.
 - **Sayfa:** kapak, simge, başlık, BlockNote editörü: `/` menüsü, başlıklar, listeler, yapılacaklar, toggle, alıntı, callout, kod (renklendirme), tablo, görsel/dosya, ayraç; `@` kişi/sayfa/tarih; `[[` sayfa bağlantısı; Markdown kısayolları; canlı imleçler; metin parçasına yorum.

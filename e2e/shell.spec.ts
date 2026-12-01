@@ -275,6 +275,80 @@ test('keyboard: arrows move through and open/close the tree, focus shows row act
   await expect(next).toHaveAttribute('aria-selected', 'true');
 });
 
+test('a collapsed sidebar opens again: the topbar button, the left edge peek and cmd-backslash from the page body', async () => {
+  await row(owner, TREE_TITLE).locator('> .row').click();
+  await expect(titleBox(owner)).toHaveText(TREE_TITLE);
+  const docked = owner.locator('[data-testid="sidebar"]:not(.floating)');
+  const floating = owner.locator('[data-testid="sidebar"].floating');
+  const open = owner.getByTestId('topbar').getByRole('button', { name: 'Kenar çubuğunu aç' });
+  /** 'open' when the open button itself is what a click at its centre hits, else what is drawn over it. */
+  const hitsOpen = () =>
+    open.evaluate((el) => {
+      const r = el.getBoundingClientRect();
+      const at = document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2);
+      if (at && el.contains(at)) return 'open';
+      const path: string[] = [];
+      for (let n: Element | null = at; n && path.length < 4; n = n.parentElement) path.push(`${n.tagName.toLowerCase()}.${[...n.classList].join('.')}`);
+      return path.join(' < ');
+    });
+
+  // Mouse: collapse, then the topbar's open button is visible; hovering it peeks the sidebar
+  // without covering it, so a click (after the peek has drawn) docks the sidebar again.
+  await sidebar(owner).hover();
+  await sidebar(owner).getByRole('button', { name: 'Kenar çubuğunu kapat' }).click();
+  await expect(docked).toHaveCount(0);
+  await expect(open).toBeVisible();
+  await open.hover();
+  await expect(floating).toBeVisible();
+  expect(await hitsOpen()).toBe('open');
+  await open.click();
+  await expect(docked).toBeVisible();
+  await expect(floating).toHaveCount(0);
+  await expect(open).toHaveCount(0);
+
+  // The left edge peeks the sidebar; leaving it hides the peek; the peek's own button docks it.
+  await sidebar(owner).getByRole('button', { name: 'Kenar çubuğunu kapat' }).click();
+  await expect(docked).toHaveCount(0);
+  await owner.mouse.move(640, 400);
+  await expect(floating).toHaveCount(0);
+  await owner.mouse.move(1, 400);
+  await expect(floating).toBeVisible();
+  await owner.mouse.move(900, 400);
+  await expect(floating).toHaveCount(0);
+  await owner.mouse.move(1, 400);
+  await expect(floating).toBeVisible();
+  await floating.getByRole('button', { name: 'Kenar çubuğunu aç' }).click();
+  await expect(docked).toBeVisible();
+  await expect(floating).toHaveCount(0);
+
+  // Keyboard, with the focus in the page body: cmd-backslash collapses, a reload keeps it
+  // collapsed (with the open button there), and cmd-backslash opens it again.
+  await owner.mouse.move(900, 400);
+  await titleBox(owner).click();
+  await owner.keyboard.press('ControlOrMeta+\\');
+  await expect(docked).toHaveCount(0);
+  await expect(floating).toHaveCount(0);
+  await owner.reload();
+  await expect(open).toBeVisible();
+  await expect(docked).toHaveCount(0);
+  await titleBox(owner).click();
+  await owner.keyboard.press('ControlOrMeta+\\');
+  await expect(docked).toBeVisible();
+  await expect(floating).toHaveCount(0);
+
+  // The macOS desktop app's layout (data-desktop, desktop/src/preload.js: a draggable tab strip
+  // over the window buttons) changes none of it.
+  await owner.evaluate(() => (document.documentElement.dataset.desktop = 'darwin'));
+  await sidebar(owner).hover();
+  await sidebar(owner).getByRole('button', { name: 'Kenar çubuğunu kapat' }).click();
+  await open.hover();
+  await expect(floating).toBeVisible();
+  expect(await hitsOpen()).toBe('open');
+  await open.click();
+  await expect(docked).toBeVisible();
+  await owner.evaluate(() => delete document.documentElement.dataset.desktop);
+});
+
 test('layout matches the parity values at 1280x800 and 1920x1080; light, dark and system themes; no console errors', async () => {
   await row(owner, TREE_TITLE).first().locator('> .row').click();
   for (const size of [

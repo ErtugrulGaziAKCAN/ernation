@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { api, type TreePage, type User } from '../api';
 import { useT } from '../i18n';
 import { HomeView, NotFoundView } from '../page/StateViews';
@@ -74,6 +74,33 @@ function runShellAction(action: ShellAction, user: User, page: TreePage | null, 
   }
 }
 
+/** How long the peeked sidebar stays after the pointer leaves it (or what opened it), so it can cross the gap. */
+const PEEK_HIDE_MS = 300;
+
+/**
+ * The collapsed sidebar's peek (Notion's hover sidebar): shown while the pointer is on the left
+ * edge, on the topbar's open button or on the peeked sidebar itself, hidden a moment after it
+ * leaves all of them. Collapsing or opening the sidebar ends it.
+ */
+function usePeek(collapsed: boolean) {
+  const [open, setOpen] = useState(false);
+  const timer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  useEffect(() => {
+    clearTimeout(timer.current);
+    setOpen(false);
+  }, [collapsed]);
+  useEffect(() => () => clearTimeout(timer.current), []);
+  const show = useCallback(() => {
+    clearTimeout(timer.current);
+    setOpen(true);
+  }, []);
+  const hide = useCallback(() => {
+    clearTimeout(timer.current);
+    timer.current = setTimeout(() => setOpen(false), PEEK_HIDE_MS);
+  }, []);
+  return { open, show, hide };
+}
+
 export function Shell({ user }: { user: User }) {
   const m = useT();
   initTabs(user.id);
@@ -82,7 +109,7 @@ export function Shell({ user }: { user: User }) {
   const { tabs, activeId } = useTabs();
   const tree = useTree();
   const layout = sidebarLayout.use();
-  const [peek, setPeek] = useState(false);
+  const peek = usePeek(layout.collapsed);
   const active = tabs.find((t) => t.id === activeId) ?? tabs[0]!;
   const model = tree.model;
   const inTree = active.pageId && model ? model.byId.get(active.pageId) ?? null : null;
@@ -198,8 +225,11 @@ export function Shell({ user }: { user: User }) {
       <DesktopUpdateBar />
       <div className="app-body">
         {!layout.collapsed && model && <Sidebar user={user} model={model} activePageId={active.pageId} />}
-        {layout.collapsed && peek && model && (
-          <Sidebar user={user} model={model} activePageId={active.pageId} floating onLeave={() => setPeek(false)} />
+        {layout.collapsed && (
+          <div className="sidebar-peek-edge" data-testid="sidebar-peek-edge" aria-hidden onMouseEnter={peek.show} onMouseLeave={peek.hide} />
+        )}
+        {layout.collapsed && peek.open && model && (
+          <Sidebar user={user} model={model} activePageId={active.pageId} floating onEnter={peek.show} onLeave={peek.hide} />
         )}
         <main className="main" data-testid="main">
           <Topbar
@@ -207,11 +237,9 @@ export function Shell({ user }: { user: User }) {
             page={page}
             meId={user.id}
             sidebarCollapsed={layout.collapsed}
-            onExpandSidebar={() => {
-              setPeek(false);
-              sidebarLayout.set((l) => ({ ...l, collapsed: false }));
-            }}
-            onPeek={() => setPeek(true)}
+            onExpandSidebar={() => sidebarLayout.set((l) => ({ ...l, collapsed: false }))}
+            onPeek={peek.show}
+            onPeekEnd={peek.hide}
           />
           {tree.status === 'error' && !model && (
             <div className="state-view">
