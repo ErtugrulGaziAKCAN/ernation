@@ -36,6 +36,8 @@ export const SHELL_ELLIPSIS = [
   '[data-testid="tab"] .tab-title', // tab titles
   '.breadcrumb .crumb-label', // breadcrumb items
 ];
+/** A page picker cuts a long title like the sidebar does; the option's tooltip holds all of it. */
+const PICKER_ELLIPSIS = [...SHELL_ELLIPSIS, '.move-list .menu-label'];
 export const ellipsisFor = (s: Screen) => s.ellipsis ?? (s.who === 'anon' ? [] : SHELL_ELLIPSIS);
 
 export const catalog = (lang: 'tr' | 'en'): Messages => (lang === 'tr' ? tr : en);
@@ -915,6 +917,65 @@ export const SCREENS: Screen[] = [
       await app(page, '/');
       await navButton(page, m.sidebar.trash).click();
       await expect(page.getByRole('dialog', { name: m.trash.title }).getByTestId('trash-item')).toHaveCount(2);
+    },
+  },
+  {
+    // "Kalıcı olarak sil" asks first (the page stays: the sweep only looks at the question).
+    name: 'trash-delete-confirm',
+    who: 'owner',
+    open: async (page, { m }) => {
+      await app(page, '/');
+      await navButton(page, m.sidebar.trash).click();
+      const trash = page.getByRole('dialog', { name: m.trash.title });
+      await trash.getByTestId('trash-item').first().getByRole('button', { name: m.trash.deleteForever }).click();
+      await expect(page.getByRole('dialog', { name: m.trash.confirmTitle })).toBeVisible();
+    },
+  },
+  {
+    // The tab strip's "+": which page the new tab opens (empty search: the pages, or the recent ones).
+    name: 'tab-picker',
+    ellipsis: PICKER_ELLIPSIS,
+    who: 'owner',
+    open: async (page, { m }) => {
+      await app(page, '/');
+      await page.locator('.tab-strip').getByRole('button', { name: m.tabs.add }).click();
+      await expect(page.getByRole('dialog', { name: m.tabs.pick }).getByRole('option').first()).toBeVisible();
+    },
+  },
+  {
+    name: 'tab-picker-search',
+    ellipsis: PICKER_ELLIPSIS,
+    who: 'owner',
+    open: async (page, { m }) => {
+      await app(page, '/');
+      await page.locator('.tab-strip').getByRole('button', { name: m.tabs.add }).click();
+      const picker = page.getByRole('dialog', { name: m.tabs.pick });
+      await picker.getByRole('combobox').fill('ekip');
+      await expect(picker.getByRole('option', { name: 'Ekip Planı' })).toBeVisible();
+    },
+  },
+  {
+    name: 'tab-picker-no-results',
+    ellipsis: PICKER_ELLIPSIS,
+    who: 'member',
+    open: async (page, { m }) => {
+      await app(page, '/');
+      await page.locator('.tab-strip').getByRole('button', { name: m.tabs.add }).click();
+      const picker = page.getByRole('dialog', { name: m.tabs.pick });
+      await picker.getByRole('combobox').fill('böyle bir sayfa yok');
+      await expect(picker.getByText(m.tabs.none)).toBeVisible();
+    },
+  },
+  {
+    // The collapsed sidebar peeked from the top bar's open button (it stays clickable above the peek).
+    name: 'sidebar-collapsed-peek',
+    who: 'owner',
+    open: async (page, { m }) => {
+      await app(page, '/');
+      await sidebar(page).hover();
+      await sidebar(page).getByRole('button', { name: m.sidebar.collapse }).click();
+      await page.getByTestId('topbar').getByRole('button', { name: m.sidebar.expand }).hover();
+      await expect(page.locator('[data-testid="sidebar"].floating')).toBeVisible();
     },
   },
   {
