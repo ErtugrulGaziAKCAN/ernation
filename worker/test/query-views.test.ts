@@ -374,6 +374,23 @@ describe('chart cells and group titles (Plan 5 Task 7)', () => {
     expect((await query(ali, db, { ...body, sub_group_by: null })).groups!.every((g) => !('cells' in g))).toBe(true);
     expect(await refusal(await queryRaw(ali, db, { ...body, cells: 'yes' }))).toEqual({ status: 400, code: 'invalid_request' });
   });
+
+  it('a number rollup takes a sum per group and in the cells (Task 7 review M9)', async () => {
+    const { id: projeler } = await newDb(ali, 'Projeler (toplam)');
+    const [p1, p2] = await rows(ali, projeler, [{ title: 'P1' }, { title: 'P2' }]);
+    const { id: db, schema } = await newDb(ali, 'Görevler (toplam)', [{ name: 'Onay', type: 'checkbox' }]);
+    const proje = pid(await ops(ali, db, [{ op: 'add', property: { name: 'Proje', type: 'relation', config: { target: projeler } } }]), 'Proje');
+    const kac = pid(await ops(ali, db, [{ op: 'add', property: { name: 'Kaç', type: 'rollup', config: { relation: proje, target: 'title', function: 'count' } } }]), 'Kaç');
+    const onay = pid(schema, 'Onay');
+    await rows(ali, db, [
+      { title: 'a', values: { [onay]: true, [proje]: [p1!.id, p2!.id] } },
+      { title: 'b', values: { [onay]: true, [proje]: [p1!.id] } },
+      { title: 'c', values: { [onay]: false } },
+    ]);
+    const got = await query(ali, db, { group_by: { property: onay }, sub_group_by: { property: onay }, calculations: { [kac]: 'sum' }, cells: true, page_size: 1 });
+    expect(got.calculations).toEqual({ [kac]: n(3) });
+    expect(got.groups!.map((g) => [g.key, g.calculations![kac]])).toEqual([['false', n(0)], ['true', n(3)]]);
+  });
 });
 
 describe('linked views', () => {

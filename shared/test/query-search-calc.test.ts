@@ -294,3 +294,13 @@ describe('chart cells (Plan 5 Task 7)', () => {
     ]);
   });
 });
+
+describe('calculations on a number rollup (Task 7 review M9)', () => {
+  it('sum and average read the rollup results; a restricted one counts as empty', () => {
+    const toplam = { id: 'toplam01', name: 'Toplam', type: 'rollup', config: { relation: P.proje.id, target: 'title', function: 'count' } } as PropertyDef;
+    const rows = ROWS.slice(0, 3).map((r, i) => ({ ...r, computed: { ...r.computed, toplam01: i === 2 ? RESTRICTED : n(i + 2) } }));
+    expect(calculate('sum', toplam, rows, ctx())).toEqual(n(5));
+    expect(calculate('average', toplam, rows, ctx())).toEqual(n(2.5));
+    expect(calculate('empty', toplam, rows, ctx())).toEqual(n(1));
+  });
+});

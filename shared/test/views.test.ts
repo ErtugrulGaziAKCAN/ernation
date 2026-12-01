@@ -104,6 +104,11 @@ describe('normalizeView', () => {
   it('sum on a formula with a number result is kept; on a formula with a text result it is dropped', () => {
     expect(normalized(plan4View({ calculations: { carpim: 'sum', yazi: 'sum' } })).calculations).toEqual({ carpim: 'sum' });
     expect(normalized(plan4View({ calculations: { gun: 'latest_date', yazi: 'count_values' } })).calculations).toEqual({ gun: 'latest_date', yazi: 'count_values' });
+    // A rollup with a number result takes number functions (a chart's y, Task 7 review M9); a list rollup none.
+    const liste: PropertyDef = { id: 'liste', name: 'Liste', type: 'rollup', config: { relation: 'proje', target: 'title', function: 'show_original' } } as PropertyDef;
+    const withList: Schema = { properties: [...PROPS, liste], sub_items: null };
+    expect(normalized(plan4View({ calculations: { toplam: 'sum', liste: 'sum' } }), withList).calculations).toEqual({ toplam: 'sum' });
+    expect(normalized(plan4View({ calculations: { liste: 'count' } }), withList).calculations).toEqual({});
   });
 
   it('a filter on an unknown property → invalid_view {field: "filter"}', () => {
@@ -154,7 +159,11 @@ describe('defaultView', () => {
     expect(defaultView('chart', SCHEMA, { id: 'c', name: 'Grafik' })).toMatchObject({
       group_by: { property: 'durum' },
       chart: { kind: 'bar_v', y: { fn: 'count', property: 'title' }, colors: 'auto', title: null, data_labels: false, hide_empty: true, legend: true },
+      // A chart hides empty groups through its group settings: the server drops them before the 200-group cap (Task 7 review M1).
+      group_settings: { hide_empty: true },
+      sub_group_settings: { hide_empty: true },
     });
+    expect(defaultView('board', SCHEMA, { id: 'b', name: 'Pano' }).group_settings.hide_empty).toBe(false);
   });
 
   it('defaultView gallery hides every property but the title', () => {

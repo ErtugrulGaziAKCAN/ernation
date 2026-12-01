@@ -56,6 +56,12 @@ function formulaFunctions(t: FType): readonly RollupFunction[] {
   }
 }
 
+/** Rollup functions whose result is no number: a list, a date or per-group counts. */
+const NOT_NUMBER: ReadonlySet<RollupFunction> = new Set(['show_original', 'show_unique', 'earliest_date', 'latest_date', 'count_per_group', 'percent_per_group']);
+
+/** A rollup property whose result is a number (by its own function, whatever it reads). */
+export const isNumberRollup = (p: PropertyDef): boolean => p.type === 'rollup' && !NOT_NUMBER.has(p.config.function);
+
 /**
  * The result type of `fn` over `target`, whose own formula type is `targetType` (as Task 2's
  * `propType` gives it); null when `fn` does not apply to `target`.

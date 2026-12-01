@@ -1,7 +1,7 @@
 // Untrusted view JSON → FullView (normalizeView), and the views a schema change leaves behind
 // (pruneViews). Filters, sorts and groups go through the query engine's own check (validateQuery),
 // formula conditions and calculations by the formula's result type (P4-R53 M6, F9).
-import { rollupResultType, type FType } from '../database/result-types';
+import { isNumberRollup, rollupResultType, type FType } from '../database/result-types';
 import { charCount, isObj, MAX_DESCRIPTION_CHARS } from '../database/schema';
 import { MAX_NAME_CHARS, MAX_TEXT_CHARS, OPTION_COLORS, ROLLUP_FUNCTIONS, type PropertyDef, type Schema, type SelectConfig } from '../database/types';
 import { stripInvisible } from '../labels';
@@ -64,9 +64,13 @@ const bad = (field: string): never => {
   throw new Invalid(field);
 };
 
-/** A function a bottom calculation (or a chart's y, a board column's total) may use on `prop`; a formula by its result type. */
+const AS_FORMULA = { id: '', name: '', type: 'formula', config: { expression: '' } } as PropertyDef;
+
+/** A function a bottom calculation (or a chart's y, a board column's total) may use on `prop`; a formula by its result type, a rollup by its function. */
 export function calcAllowed(prop: PropertyDef | undefined, fn: unknown, types: FormulaTypes): fn is CalcFunction {
   if (!prop || !(CALC_FUNCTIONS as readonly unknown[]).includes(fn)) return false;
+  // A rollup with a number result takes what a number formula takes (Task 7 review M9); other rollups nothing.
+  if (prop.type === 'rollup') return isNumberRollup(prop) && rollupResultType(fn as CalcFunction, AS_FORMULA, 'number') !== null;
   return rollupResultType(fn as CalcFunction, prop, types.get(prop.id) ?? 'any') !== null;
 }
 

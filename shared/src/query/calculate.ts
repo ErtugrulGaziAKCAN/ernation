@@ -11,7 +11,8 @@ const TITLE: PropertyDef = { id: 'title', name: '', type: 'title', config: {} } 
 
 /** `fn` over `prop`'s values on `rows` (the title counts as text). */
 export function calculate(fn: CalcFunction, prop: PropertyDef | 'title', rows: readonly QueryRow[], ctx: QueryCtx): Computed {
-  const target = prop === 'title' ? TITLE : prop;
+  // A rollup's results are computed values, read as a formula's are (a number rollup's y, Task 7 review M9).
+  const target = prop === 'title' ? TITLE : prop.type === 'rollup' ? ({ ...prop, type: 'formula' } as unknown as PropertyDef) : prop;
   // A related page counts only when the reader can see it (`ctx.titles`), as a relation filter matches.
   const value =
     target.type === 'relation'

@@ -57,7 +57,12 @@ export function defaultView(type: ViewType, schema: Schema, opts: { id: string; 
     const g = boardGroupProperty(schema);
     v.group_by = g === null ? null : { property: g };
   }
-  if (type === 'chart') v.chart = defaultChart();
+  if (type === 'chart') {
+    v.chart = defaultChart();
+    // Empty groups stay out, dropped by the server before the 200-group cap (Task 7 review M1).
+    v.group_settings.hide_empty = true;
+    v.sub_group_settings.hide_empty = true;
+  }
   if (type === 'form') v.form = defaultForm(schema);
   if (type === 'gallery') v.hidden = schema.properties.filter((p) => p.type !== 'title').map((p) => p.id);
   return v;
