@@ -76,6 +76,6 @@ export type Seed = {
   bigTable: string;
 };
 
-const STATE = join(__dirname, '..', '.state');
+const STATE = process.env.E2E_STATE ? join(__dirname, '..', '..', process.env.E2E_STATE) : join(__dirname, '..', '.state');
 export const SEED_FILE = join(STATE, 'sweep-seed.json');
 export const stateFile = (who: Person) => join(STATE, `sweep-${who}.json`);

@@ -2,6 +2,9 @@ import { expect, type Locator, type Page } from '@playwright/test';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 
+/** The run's state folder (E2E_STATE, relative to the repo root; default e2e/.state), so parallel runs never share one. */
+export const stateDir = () => (process.env.E2E_STATE ? join(__dirname, '..', process.env.E2E_STATE) : join(__dirname, '.state'));
+
 // Shared by the e2e specs: the people of the run, API calls from inside a
 // page, sign-in / join through the UI, sidebar locators and the watch on
 // console errors and ≥ 400 answers.
@@ -10,7 +13,7 @@ export const OWNER = { email: 'sahip@ernation.test', name: 'Sahip Kişi', passwo
 export const MEMBER = { email: 'uye@ernation.test', name: 'Üye Kişi', password: 'e2e-sifre-uye-1' };
 export const SHOTS = process.env.SHOTS_DIR;
 
-export const secret = () => /BOOTSTRAP_SECRET=(.*)/.exec(readFileSync(join(__dirname, '.state', '.dev.vars'), 'utf8'))![1]!.trim();
+export const secret = () => /BOOTSTRAP_SECRET=(.*)/.exec(readFileSync(join(stateDir(), '.dev.vars'), 'utf8'))![1]!.trim();
 
 /** A JSON API call from inside the page, so it carries the page's session cookie. */
 export async function apiIn<T>(page: Page, method: string, path: string, body?: unknown, headers: Record<string, string> = {}): Promise<T> {

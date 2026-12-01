@@ -14,7 +14,7 @@ export default defineConfig({
   timeout: 60_000,
   expect: { timeout: 10_000 },
   reporter: 'list',
-  outputDir: 'e2e/.results-sweep',
+  outputDir: process.env.E2E_OUTPUT ?? 'e2e/.results-sweep',
   globalSetup: './e2e/sweep/global-setup.ts',
   globalTeardown: './e2e/sweep/summary.ts',
   use: {

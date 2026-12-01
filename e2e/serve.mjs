@@ -8,7 +8,8 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..');
-const state = join(root, 'e2e', '.state');
+// E2E_STATE: a separate state folder per parallel run (default e2e/.state); E2E_PORT: its port.
+const state = process.env.E2E_STATE ? join(root, process.env.E2E_STATE) : join(root, 'e2e', '.state');
 const persist = join(state, 'wrangler');
 const vars = join(state, '.dev.vars');
 const config = join(root, 'worker', 'wrangler.jsonc');
