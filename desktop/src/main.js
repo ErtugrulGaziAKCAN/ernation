@@ -14,7 +14,7 @@ const fs = require('node:fs');
 const { appOrigin, classify, fileWindowNavigation, isCloseShortcut, windowOpenTarget } = require('./urls');
 const { menuTemplate } = require('./menu');
 const { onWillPreventUnload, updateAfterStay } = require('./unload');
-const { onWillDownload } = require('./downloads');
+const { createDownloadHandler } = require('./downloads');
 const { createStateStore, handoffAction, handoffUrlIn } = require('./handoff');
 const { checkUpdate, downloadUpdate, downloadBackoffMs, bundlePath, pruneUpdateLeftovers, prepareInstall } = require('./updates');
 const { tmpdir } = require('node:os');
@@ -353,11 +353,12 @@ function lockDownSession() {
     callback(allowed(details.requestingUrl || contents.getURL(), permission));
   });
   ses.setPermissionCheckHandler((_contents, permission, requestingOrigin) => allowed(requestingOrigin, permission));
-  // A file the page saves (a chart's PNG or SVG): ask where, in a Save dialog over its window.
-  ses.on('will-download', (_event, item, contents) => {
-    const owner = (contents && BrowserWindow.fromWebContents(contents)) || win;
-    onWillDownload(item, { win: owner, downloads: app.getPath('downloads'), showSaveDialogSync: (w, o) => (w ? dialog.showSaveDialogSync(w, o) : dialog.showSaveDialogSync(o)) });
-  });
+  // A file a page saves (a chart's PNG or SVG, the PDF viewer's Save): a Save dialog over its window.
+  ses.on('will-download', createDownloadHandler({
+    downloads: () => app.getPath('downloads'),
+    fromWebContents: (contents) => BrowserWindow.fromWebContents(contents),
+    showSaveDialog: (w, o) => dialog.showSaveDialog(w, o),
+  }));
 }
 
 /** ernation:// opens this app: the bundle's Info.plist and the installer declare it; this keeps the OS pointed here. */

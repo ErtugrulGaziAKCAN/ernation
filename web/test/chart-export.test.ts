@@ -42,7 +42,9 @@ describe('chart export', () => {
     for (const gone of ['data-', 'aria-', 'role=', ' id=', 'class=', 'tabindex', 'a1b2c3d4', 'tag-yazi', '63.25', 'Başlanmadı: 63', 'var(--']) expect(text).not.toContain(gone);
     // The background rect, the bar and nothing of the overlay.
     expect(text.match(/<rect/g)).toHaveLength(2);
+    expect(text.match(/xmlns=/g)).toHaveLength(1);
     expect(text).toContain('xmlns="http://www.w3.org/2000/svg"');
+    expect(new DOMParser().parseFromString(text, 'image/svg+xml').getElementsByTagName('parsererror')).toHaveLength(0);
   });
 
   it('a PNG stays within the canvas area: a tall chart takes a smaller scale', () => {

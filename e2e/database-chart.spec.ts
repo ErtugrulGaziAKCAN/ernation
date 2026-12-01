@@ -170,6 +170,9 @@ test('export PNG and SVG download non-empty files', async () => {
       expect(text).toContain('>Başlanmadı<');
       expect(text).toContain(`>${counts.durum['Engelli']}<`);
       for (const gone of ['data-', 'aria-', 'role=', '"bsl"', 'tabindex']) expect(text).not.toContain(gone);
+      // A well-formed SVG document: it parses without a parsererror, its namespace written once.
+      expect(text.match(/xmlns=/g)).toHaveLength(1);
+      expect(await owner.evaluate((t) => new DOMParser().parseFromString(t, 'image/svg+xml').getElementsByTagName('parsererror').length, text)).toBe(0);
     }
   }
 });

@@ -2,6 +2,8 @@ import { describe, expect, it } from 'vitest';
 import { defaultView, type FullView, type Schema } from '@ernation/shared';
 import type { QueryGroup, QueryResult } from '../src/api';
 import { chartQuery, chartSeries, hideEmptyPatch, numericY } from '../src/database/chart/chart-model';
+import { PALETTE, ringColors } from '../src/database/chart/Chart';
+import { typePatch } from '../src/database/views/LayoutMenu';
 
 // The chart's data (Plan 5 Task 7): categories, series and the total from the query's group counts
 // and calculations, all computed by the server on the reader's masked rows (F5); people the reader
@@ -166,5 +168,31 @@ describe('chartQuery and numericY', () => {
     // A rollup whose function gives a number too (review M9); a list rollup does not.
     expect(numericY(SCHEMA, types).map((p) => p.id)).toEqual(['sayi', 'iki', 'kac']);
     expect(numericY(SCHEMA, new Map()).map((p) => p.id)).toEqual(['sayi', 'kac']);
+  });
+});
+
+describe('ring colours and a layout switch to chart (re-review N1, N2)', () => {
+  it('no palette colour sits next to itself around a ring, the last slice included', () => {
+    for (let n = 1; n <= 40; n++) {
+      const idx = ringColors(n, PALETTE.length);
+      expect(idx).toHaveLength(n);
+      for (let i = 1; i < n; i++) expect(idx[i], `n=${n} i=${i}`).not.toBe(idx[i - 1]);
+      if (n > 2) expect(idx[n - 1], `n=${n} wrap`).not.toBe(idx[0]);
+    }
+    // Below the palette's length nothing changes: blue first, then the rest in order.
+    expect(ringColors(3, 8)).toEqual([0, 1, 2]);
+    expect(ringColors(9, 8)).toEqual([0, 1, 2, 3, 4, 5, 6, 7, 1]);
+  });
+
+  it('a table switched to chart hides empty groups as a new chart does; a former chart keeps its own setting', () => {
+    const table = defaultView('table', SCHEMA, { id: 't', name: 'Tablo' });
+    const patch = typePatch(table, 'chart', SCHEMA);
+    expect(patch.group_settings!.hide_empty).toBe(true);
+    expect(patch.sub_group_settings!.hide_empty).toBe(true);
+    expect(patch.chart).toEqual(defaultView('chart', SCHEMA, { id: 't', name: 'Tablo' }).chart);
+    const former = { ...chart({ hide_empty: false }), type: 'table' as const };
+    const back = typePatch(former, 'chart', SCHEMA);
+    expect(back.group_settings).toBeUndefined();
+    expect(back.chart).toBeUndefined();
   });
 });

@@ -11,14 +11,18 @@ import { VIEW_ICONS } from './ViewTabs';
 
 /**
  * The patch that turns `view` into a view of `type`: the type, and what that type cannot be without
- * when the view lacks it (a board's and a chart's group, a chart's and a form's settings).
+ * when the view lacks it (a board's and a chart's group, a chart's and a form's settings; a first
+ * chart's "Boş grupları gizle").
  */
 export function typePatch(view: FullView, type: ViewType, schema: Schema): Partial<FullView> {
   const d = defaultView(type, schema, { id: view.id, name: view.name });
   return {
     type,
     ...((type === 'board' || type === 'chart') && !view.group_by && d.group_by ? { group_by: d.group_by } : {}),
-    ...(type === 'chart' && !view.chart ? { chart: d.chart } : {}),
+    // A first chart hides empty groups through the group settings, as a new chart does (re-review N2).
+    ...(type === 'chart' && !view.chart
+      ? { chart: d.chart, group_settings: { ...view.group_settings, hide_empty: true }, sub_group_settings: { ...view.sub_group_settings, hide_empty: true } }
+      : {}),
     ...(type === 'form' && !view.form ? { form: d.form } : {}),
   };
 }

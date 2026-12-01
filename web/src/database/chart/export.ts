@@ -39,7 +39,7 @@ function standalone(svg: SVGSVGElement): { node: SVGSVGElement; width: number; h
   const box = svg.getBoundingClientRect();
   const width = Math.max(1, Math.round(Number(svg.getAttribute('width')) || box.width));
   const height = Math.max(1, Math.round(Number(svg.getAttribute('height')) || box.height));
-  node.setAttribute('xmlns', SVG_NS);
+  // The serializer writes the root's namespace (xmlns) itself, once.
   node.setAttribute('width', String(width));
   node.setAttribute('height', String(height));
   const bg = document.createElementNS(SVG_NS, 'rect');

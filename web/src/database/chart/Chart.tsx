@@ -22,6 +22,19 @@ import './chart.css';
 
 /** Series colours when the axis has none of its own: blue first (F30, theme.css `--chart-<c>`); grey is the empty group's. */
 export const PALETTE: readonly OptionColor[] = ['blue', 'orange', 'green', 'purple', 'pink', 'yellow', 'red', 'brown'];
+/**
+ * Palette indexes for `n` slices of a ring: in order, wrapping past `k` colours, except that the
+ * last slice never takes the colour of the first one it closes the ring against (re-review N1).
+ */
+export function ringColors(n: number, k: number): number[] {
+  const idx = Array.from({ length: n }, (_, i) => i % k);
+  if (n > 2 && k > 2 && idx[n - 1] === idx[0]) {
+    const taken = new Set([idx[0], idx[n - 2]]);
+    idx[n - 1] = [...Array(k).keys()].find((c) => !taken.has(c))!;
+  }
+  return idx;
+}
+
 /** One colour ("Renk" other than Otomatik): series and slices tell apart by shade, lines by dash (review M3). */
 export const SHADES = [1, 0.7, 0.45, 0.25] as const;
 export const DASHES = ['', '6 4', '2 3', '10 3 2 3'] as const;
@@ -177,9 +190,12 @@ function buildScene(data: ChartData, chart: ChartConfig, stacked: boolean, width
   const paint = (color: string, k: number, many: boolean): Paint =>
     mono && many ? { color: mono, shade: SHADES[k % SHADES.length]!, dash: DASHES[k % DASHES.length]!, mono: true } : { color, shade: 1, dash: '', mono: false };
   const manySeries = data.series.length > 1;
+  const ring = ringColors(data.categories.length, PALETTE.length);
+  // One colour: a donut's shades never repeat next to each other around the ring either.
+  const ringShades = ringColors(data.categories.length, SHADES.length);
   const seriesPaint = (j: number) => paint(mono ?? chartColor(data.series[j]?.color ?? PALETTE[j % PALETTE.length]!), j, manySeries);
   const markPaint = (i: number, j: number): Paint => {
-    if (chart.kind === 'donut') return paint(mono ?? chartColor(data.categories[i]?.color ?? PALETTE[i % PALETTE.length]!), i, true);
+    if (chart.kind === 'donut') return paint(mono ?? chartColor(data.categories[i]?.color ?? PALETTE[ring[i] ?? 0]!), ringShades[i] ?? 0, true);
     if (mono) return seriesPaint(j);
     if (byCategory) return paint(chartColor(data.categories[i]?.color ?? PALETTE[0]!), 0, false);
     return seriesPaint(j);
