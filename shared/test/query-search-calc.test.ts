@@ -314,3 +314,40 @@ describe("status columns count per group, as Notion's (Plan 5 Task 5, P5-R49 car
     expect(p.calculations![P.durum.id]).toEqual({ t: 'groups', v: [{ key: 'to_do', n: 0.4 }, { key: 'in_progress', n: 0.4 }, { key: 'complete', n: 0.2 }] });
   });
 });
+
+describe('calculations on date and list rollups (Task 5 review I3)', () => {
+  it('count_values and unique read a list rollup; earliest_date and date_range a date rollup', () => {
+    const liste = { id: 'liste001', name: 'Liste', type: 'rollup', config: { relation: P.proje.id, target: 'title', function: 'show_original' } } as PropertyDef;
+    const enson = { id: 'enson001', name: 'En son', type: 'rollup', config: { relation: P.proje.id, target: 'title', function: 'latest_date' } } as PropertyDef;
+    const list = (...v: string[]): Computed => ({ t: 'list', v: v.map((x) => ({ t: 'text', v: x })) }) as Computed;
+    const date = (d: string): Computed => ({ t: 'date', v: { start: d, end: null, tz: null } }) as Computed;
+    const rows = ROWS.slice(0, 3).map((r, i) => ({
+      ...r,
+      computed: { ...r.computed, liste001: [list('A', 'B'), list(), list('A')][i]!, enson001: [date('2026-12-01'), date('2026-12-05'), { t: 'empty' } as Computed][i]! },
+    }));
+    expect(calculate('count_values', liste, rows, ctx())).toEqual(n(3));
+    expect(calculate('not_empty', liste, rows, ctx())).toEqual(n(2));
+    expect(calculate('unique', liste, rows, ctx())).toEqual(n(2));
+    expect(calculate('earliest_date', enson, rows, ctx())).toMatchObject({ t: 'date' });
+    expect(calculate('date_range', enson, rows, ctx())).toEqual(n(4));
+    expect(calculate('empty', enson, rows, ctx())).toEqual(n(1));
+  });
+});
+
+describe('sub-items off: top-level rows only (Task 5 review M9)', () => {
+  it('top_level keeps the top-level rows that pass; sub-items and context ancestors leave, and calculations count what is shown', async () => {
+    const { TREE_SCHEMA, QUERY_ROWS, qctx, nums } = await import('./fixtures/query-rows');
+    const v = validateQuery(TREE_SCHEMA, {});
+    if (!v.ok) throw new Error('refused');
+    const all = runQuery(TREE_SCHEMA, QUERY_ROWS, v.query, qctx(), { calculations: { title: 'count' } });
+    const top = runQuery(TREE_SCHEMA, QUERY_ROWS, v.query, qctx(), { top_level: true, calculations: { title: 'count' } });
+    // Tree: R1 → R2, R3; R3 → R4; R5 → R6 (fixtures/query-rows.ts).
+    expect(nums(top.entries.map((e) => e.row))).toEqual([5, 7, 1, 8, 9, 10, 12, 11]);
+    expect(top.calculations).toEqual({ title: n(8) });
+    expect(all.calculations).toEqual({ title: n(12) });
+    const filtered = validateQuery(TREE_SCHEMA, { filter: { property: 'adet0001', condition: 'greater_than', value: 10 } });
+    if (!filtered.ok) throw new Error('refused');
+    // R1 shows only as R2's ancestor (context): off, it is not drawn.
+    expect(nums(runQuery(TREE_SCHEMA, QUERY_ROWS, filtered.query, qctx(), { top_level: true }).entries.map((e) => e.row))).toEqual([5, 8, 10, 12]);
+  });
+});

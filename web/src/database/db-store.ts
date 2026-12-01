@@ -73,6 +73,12 @@ export type ViewSource = { link?: string; viewId: string | null; limit?: number 
 export type ViewDraft = { filter: Filter | null; sorts: Sort[] };
 /** A row as a view's query answers it: its group keys on a grouped view, `context` when shown only as a passing sub-item's ancestor. */
 export type ListRow = QueryResult['rows'][number];
+/**
+ * One entry of the list: a row in two groups (a multi-select, people or relation group) is two
+ * entries, as the server answers them and as Notion shows them (P5-R63). Values are per row;
+ * the place in the list is per entry.
+ */
+export const entryKey = (r: ListRow): string => (r.group === undefined && r.sub_group === undefined ? r.id : `${r.id}\u0000${r.group ?? ''}\u0000${r.sub_group ?? ''}`);
 /** A linked block's views and its database (GET /api/linked-views/:id?database=). */
 export type LinkedAnswer = { link: { id: string; host: string; block: string; database: string; views: StoredView[] }; database: DatabaseInfo };
 
@@ -198,6 +204,16 @@ export const REQUERY_DELAY_MS = 300;
 export const SEARCH_DELAY_MS = 250;
 /** Loaded rows read again by id after a notice, besides the first page (F4: ≤ 300 rows in all). */
 const MAX_REREAD = 200;
+/**
+ * How far the window may move after a notice's re-read without reading the stale rows it now
+ * reaches: the notice's own change (a row added or gone) shifts it a little, and that read would be
+ * a fourth query of the notice (F4; Task 5 review I1). A real scroll moves it further.
+ */
+const NOTICE_SLACK = 10;
+/** Rows one notice may read in all (F4): its re-read, then the end or a group's tail it brings. */
+const MAX_NOTICE_ROWS = 300;
+/** Rows before the end a read of the end takes again, in case stale rows held there were deleted (Task 5 review I1). */
+const TAIL_MARGIN = 10;
 /** Ids one query may name (Task 2). */
 const MAX_IDS = 500;
 /** A view query names these parts of the view: a change to any reads the rows again. */
@@ -340,7 +356,13 @@ export const DraftContext = createContext<(() => () => void) | null>(null);
 function applyMoves(rows: ListRow[], moves: readonly RowMove[], schema: PropertyDef[] | undefined, view: FullView | null, values: boolean): ListRow[] {
   const list = [...rows];
   for (const mv of moves) {
-    const at = list.findIndex((r) => r.id === mv.id);
+    // The entry moved is the row's one in the group it leaves (a row may be in several, P5-R63).
+    const at = list.findIndex(
+      (r) =>
+        r.id === mv.id &&
+        (mv.group === undefined || r.group === undefined || r.group === (mv.group.from ?? '')) &&
+        (mv.sub_group === undefined || r.sub_group === undefined || r.sub_group === (mv.sub_group.from ?? '')),
+    );
     if (at < 0) continue;
     let r = list[at]!;
     for (const [part, key] of [
@@ -362,10 +384,18 @@ function applyMoves(rows: ListRow[], moves: readonly RowMove[], schema: Property
       r = { ...r, values: { ...r.values, [part.property]: value } };
     }
     list.splice(at, 1);
-    const after = mv.after === null ? -1 : list.findIndex((x) => x.id === mv.after);
-    list.splice(mv.after === null ? 0 : after < 0 ? at : after + 1, 0, r);
+    // Moved into a group the row is already in: that entry stays, the moved copy goes.
+    if (r.group !== undefined && list.some((x) => x.id === r.id && x.group === r.group && x.sub_group === r.sub_group)) continue;
+    const after = mv.after === null ? -1 : list.findIndex((x) => x.id === mv.after && (x.group ?? '') === (r.group ?? '') && (x.sub_group ?? '') === (r.sub_group ?? ''));
+    const anyAfter = after < 0 && mv.after !== null ? list.findIndex((x) => x.id === mv.after) : after;
+    list.splice(mv.after === null ? 0 : anyAfter < 0 ? at : anyAfter + 1, 0, r);
   }
   return list;
+}
+
+/** A group's cells with one more row in sub-group `key` (a new cell when the group had none there). */
+function addToCell(cells: NonNullable<QueryGroup['cells']>, key: string): NonNullable<QueryGroup['cells']> {
+  return cells.some((c) => c.key === key) ? cells.map((c) => (c.key === key ? { ...c, count: c.count + 1 } : c)) : [...cells, { key, count: 1 }];
 }
 
 /** The parts of a view (and its draft) a query reads, as one comparable text. */
@@ -432,6 +462,18 @@ export function createDbStore(dbId: string, deps: DbDeps, source?: ViewSource): 
   /** The rendered window (F4); the first page until the view says otherwise. */
   let win: [number, number] = [0, PAGE_SIZE - 1];
   let readingStale = false;
+  /** The window the last notice's re-read covered (one viewport around it), at its epoch. */
+  let covered: { epoch: number; lo: number; hi: number } | null = null;
+  /**
+   * Rows the last notice may still read (F4: ≤ 300 rows a notice): set by its re-read, spent by the
+   * reads that follow it without the reader scrolling (the end, a group's tail); a scroll gives the
+   * reads back to the reader (Infinity). Task 5 re-review M-r4: a hard cap, not just the usual sizes.
+   */
+  let noticeBudget = Infinity;
+  const noticeLeft = () => (staleRows.size > 0 ? noticeBudget : Infinity);
+  const spend = (n: number) => {
+    if (noticeBudget !== Infinity) noticeBudget = Math.max(0, noticeBudget - n);
+  };
 
   // The view source.
   let confirmedViews: FullView[] = [];
@@ -560,19 +602,50 @@ export function createDbStore(dbId: string, deps: DbDeps, source?: ViewSource): 
     const have = new Map(confirmed.map((r) => [r.id, r]));
     return rows.map((r) => {
       const mine = have.get(r.id);
-      return mine && newer(mine, r) ? { ...r, ...mine } : r;
+      if (!mine || !newer(mine, r)) return r;
+      // The row's values from this window; its place (group, sub-group, context) is the read's entry's (P5-R63).
+      const { group: _g, sub_group: _s, context: _c, ...own } = mine;
+      return { ...r, ...own };
     });
   };
 
-  /** Reads `ids` by id with the view's query (rows that no longer match or are no longer visible are not in the answer). */
+  /**
+   * Reads `ids` by id with the view's query (rows that no longer match or are no longer visible are
+   * not in the answer): every entry of each row answered, by entry key (P5-R63).
+   */
   async function readIds(ids: string[]): Promise<{ rows: Map<string, ListRow>; result: QueryResult | null }> {
     const rows = new Map<string, ListRow>();
     let result: QueryResult | null = null;
     for (let i = 0; i < ids.length; i += MAX_IDS) {
       result = await deps.query(body({ ids: ids.slice(i, i + MAX_IDS), page_size: PAGE_SIZE }));
-      for (const row of fresher(result.rows)) rows.set(row.id, row);
+      for (const row of fresher(result.rows)) rows.set(entryKey(row), row);
     }
     return { rows, result };
+  }
+
+  /**
+   * Entries of a read that the list does not hold yet (a row joining a group): each goes after the
+   * last entry of its group held, or is left for the next page when none is (the next first-page
+   * read puts it in its exact place).
+   */
+  function insertJoined(list: ListRow[], fresh: ReadonlyMap<string, ListRow>): ListRow[] {
+    const held = new Set(list.map(entryKey));
+    let out = list;
+    for (const [k, r] of fresh) {
+      if (held.has(k)) continue;
+      let at = -1;
+      for (let i = out.length - 1; i >= 0; i--) {
+        const x = out[i]!;
+        if ((x.group ?? '') === (r.group ?? '') && (x.sub_group ?? '') === (r.sub_group ?? '')) {
+          at = i;
+          break;
+        }
+      }
+      if (at < 0) continue;
+      out = [...out.slice(0, at + 1), r, ...out.slice(at + 1)];
+      held.add(k);
+    }
+    return out;
   }
 
   /** The loaded rows not in `first`, nearest to the window first, at most `max`, within one viewport of it. */
@@ -587,7 +660,8 @@ export function createDbStore(dbId: string, deps: DbDeps, source?: ViewSource): 
       near.push({ id: r.id, d: x < w0 ? w0 - x : x > w1 ? x - w1 : 0 });
     });
     near.sort((a, b) => a.d - b.d);
-    return near.slice(0, max).map((n) => n.id);
+    // One id per row, however many groups it is drawn in.
+    return [...new Set(near.map((n) => n.id))].slice(0, max);
   }
 
   /** The cursor of the next page after the rows loaded before the gap (or the end), at `v`. */
@@ -636,28 +710,33 @@ export function createDbStore(dbId: string, deps: DbDeps, source?: ViewSource): 
       meta();
       return true;
     }
-    const firstIds = new Set(first.map((r) => r.id));
+    const firstKeys = new Set(first.map(entryKey));
     // Every row loaded before that the new first page does not hold stays, in the order shown: rows
     // of the old first page an insert or a sort pushed down too (P4-R80). Rows read again match the
     // view; stale ones may since have left it (deleted, filtered out), so while any stay the count
     // of rows held is not trusted: the next page first reads them by id (`settleStale`).
     const readFor = win;
-    const reread = nearWindow((r) => !firstIds.has(r.id), MAX_REREAD);
+    const reread = nearWindow((r) => !firstKeys.has(entryKey(r)), MAX_REREAD);
     const { rows: fresh } = await readIds(reread);
     if (g !== gen) return false;
     const asked = new Set(reread);
     const nextStale = new Set<string>();
     const keep = (r: ListRow): ListRow[] => {
-      if (asked.has(r.id)) return fresh.has(r.id) ? [fresh.get(r.id)!] : [];
+      if (asked.has(r.id)) return fresh.has(entryKey(r)) ? [fresh.get(entryKey(r))!] : [];
       nextStale.add(r.id);
       return [r];
     };
-    const head = (gap ? confirmed.slice(0, gap.at) : confirmed).filter((r) => !firstIds.has(r.id)).flatMap(keep);
-    const end = gap ? confirmed.slice(gap.at).filter((r) => !firstIds.has(r.id)).flatMap(keep) : [];
+    const head = insertJoined(
+      (gap ? confirmed.slice(0, gap.at) : confirmed).filter((r) => !firstKeys.has(entryKey(r))).flatMap(keep),
+      new Map([...fresh].filter(([k]) => !firstKeys.has(k))),
+    );
+    const end = gap ? confirmed.slice(gap.at).filter((r) => !firstKeys.has(entryKey(r))).flatMap(keep) : [];
     meta();
     confirmed = [...first, ...head, ...end];
     staleRows = nextStale;
     epoch++;
+    covered = { epoch, lo: readFor[0], hi: readFor[1] };
+    noticeBudget = Math.max(0, MAX_NOTICE_ROWS - result.rows.length - reread.length);
     if (gap) {
       const size = Math.max(0, total - first.length - head.length - end.length);
       // Stale rows may be gone: the gap stays (maybe empty) until they are read again.
@@ -684,11 +763,14 @@ export function createDbStore(dbId: string, deps: DbDeps, source?: ViewSource): 
     const next: ListRow[] = [];
     confirmed.forEach((r, i) => {
       if (!asked.has(r.id)) next.push(r);
-      else if (fresh.has(r.id)) next.push(fresh.get(r.id)!);
+      else if (fresh.has(entryKey(r))) next.push(fresh.get(entryKey(r))!);
       else if (gap && i < gap.at) goneBeforeGap++;
     });
-    confirmed = next;
-    if (gap) gap = { at: gap.at - goneBeforeGap, size: gap.size };
+    const before = gap ? next.slice(0, gap.at - goneBeforeGap) : next;
+    const placed = insertJoined(before, fresh);
+    const joinedBeforeGap = placed.length - before.length;
+    confirmed = gap ? [...placed, ...next.slice(gap.at - goneBeforeGap)] : placed;
+    if (gap) gap = { at: gap.at - goneBeforeGap + joinedBeforeGap, size: gap.size };
     staleRows = new Set([...staleRows].filter((id) => !asked.has(id)));
   }
 
@@ -977,8 +1059,8 @@ export function createDbStore(dbId: string, deps: DbDeps, source?: ViewSource): 
         const e = epoch;
         const result = await deps.query(body({ cursor }));
         if (g !== gen || e !== epoch) return;
-        const have = new Set(confirmed.map((r) => r.id));
-        const rows = fresher(result.rows).filter((r) => !have.has(r.id));
+        const have = new Set(confirmed.map(entryKey));
+        const rows = fresher(result.rows).filter((r) => !have.has(entryKey(r)));
         total = result.total;
         version = result.version;
         if (gap) {
@@ -1002,23 +1084,39 @@ export function createDbStore(dbId: string, deps: DbDeps, source?: ViewSource): 
     },
     async jumpToEnd() {
       if (!cursor || loadingMore) return;
-      const offset = Math.max(0, total - PAGE_SIZE);
-      if (offset <= (gap ? gap.at : confirmed.length)) return store.loadMore();
+      const held = gap ? gap.at : confirmed.length;
+      // The rows before the last page are all held: the next page, unless some are stale, whose
+      // settling reads every one of them; then only the rows past those held (and a few before, in
+      // case stale rows were deleted meanwhile), one query: a notice at the end of the list stays
+      // within F4 (Task 5 review I1).
+      const settling = Math.max(0, total - PAGE_SIZE) <= held;
+      if (settling && staleRows.size === 0) return store.loadMore();
+      const offset = settling ? Math.max(0, Math.min(held, total) - TAIL_MARGIN) : Math.max(0, total - PAGE_SIZE);
+      const size = Math.min(PAGE_SIZE, Math.max(1, total - offset), settling ? noticeLeft() : Infinity);
+      if (size < 1) return;
       loadingMore = true;
       emit();
       const g = gen;
+      const e = epoch;
       try {
-        const result = await deps.query(body({ cursor: cursorAt(dbId, offset, version), page_size: PAGE_SIZE }));
-        if (g !== gen) return;
+        const result = await deps.query(body({ cursor: cursorAt(dbId, offset, version), page_size: size }));
+        if (settling) spend(result.rows.length);
+        if (g !== gen || e !== epoch) return;
         const head = gap ? confirmed.slice(0, gap.at) : confirmed;
-        const have = new Set(head.map((r) => r.id));
-        const end = fresher(result.rows).filter((r) => !have.has(r.id));
-        confirmed = [...head, ...end];
+        const read = fresher(result.rows);
+        const byKey = new Map(read.map((r) => [entryKey(r), r]));
+        // Entries already held are read again in place (no longer stale); the others are the end.
+        const kept = head.map((r) => byKey.get(entryKey(r)) ?? r);
+        const have = new Set(head.map(entryKey));
+        const end = read.filter((r) => !have.has(entryKey(r)));
+        const refreshed = new Set(read.filter((r) => have.has(entryKey(r))).map((r) => r.id));
+        if (refreshed.size) staleRows = new Set([...staleRows].filter((id) => !refreshed.has(id)));
+        confirmed = [...kept, ...end];
         total = result.total;
         version = result.version;
-        const size = Math.max(0, total - confirmed.length);
-        gap = size > 0 ? { at: head.length, size } : null;
-        if (!gap) cursor = null;
+        const missing = Math.max(0, total - confirmed.length);
+        gap = missing > 0 && offset > head.length ? { at: head.length, size: missing } : null;
+        if (!gap) cursor = staleRows.size > 0 ? cursorAt(dbId, confirmed.length, result.version) : null;
         pages = Math.max(pages, 2);
       } catch (e) {
         report(errorText(e));
@@ -1029,6 +1127,10 @@ export function createDbStore(dbId: string, deps: DbDeps, source?: ViewSource): 
     },
     setWindow(firstIndex, lastIndex) {
       win = [Math.max(0, Math.floor(firstIndex)), Math.max(0, Math.floor(lastIndex))];
+      const c = covered;
+      if (c && c.epoch === epoch && Math.abs(win[0] - c.lo) <= NOTICE_SLACK && Math.abs(win[1] - c.hi) <= NOTICE_SLACK) return;
+      // The reader scrolled: what follows is their reading, not the notice's.
+      noticeBudget = Infinity;
       readStaleNearWindow();
     },
     setViewId(id) {
@@ -1172,7 +1274,14 @@ export function createDbStore(dbId: string, deps: DbDeps, source?: ViewSource): 
         if (!created) return null;
         // In a grouped table it shows in the group it was added to (its count moves with it).
         const row: ListRow = { ...created, ...(init?.group !== undefined ? { group: init.group } : {}), ...(init?.sub_group !== undefined ? { sub_group: init.sub_group } : {}) };
-        if (init?.group !== undefined) groups = groups.map((g) => (g.key === init.group ? { ...g, count: g.count + 1 } : g));
+        // Its group's count and, sub-grouped, its cell's count move with it (review M7).
+        if (init?.group !== undefined) {
+          groups = groups.map((g) =>
+            g.key !== init.group
+              ? g
+              : { ...g, count: g.count + 1, ...(g.cells && init.sub_group !== undefined ? { cells: addToCell(g.cells, init.sub_group) } : {}) },
+          );
+        }
         const at = after === undefined ? -1 : confirmed.findIndex((r) => r.id === after);
         confirmed = at < 0 ? [...confirmed, row] : [...confirmed.slice(0, at + 1), row, ...confirmed.slice(at + 1)];
         total++;
@@ -1205,18 +1314,74 @@ export function createDbStore(dbId: string, deps: DbDeps, source?: ViewSource): 
   /** A board column's next rows (`per_group` paging, F23): appended, the column's cursor moved on. */
   async function loadGroup(key: string) {
     const at = groups.findIndex((x) => x.key === key);
+    if (at >= 0 && groups[at]!.next_cursor === undefined) return readGroupTail(key, at);
     const next = groups[at]?.next_cursor;
     if (at < 0 || !next) return;
     const g = gen;
     try {
       const result = await deps.query(body({ group: key, cursor: next }));
       if (g !== gen) return;
-      const have = new Set(confirmed.map((r) => r.id));
-      confirmed = [...confirmed, ...fresher(result.rows).filter((r) => !have.has(r.id)).map((r) => ({ ...r, group: r.group ?? key }))];
+      const have = new Set(confirmed.map(entryKey));
+      confirmed = [...confirmed, ...fresher(result.rows).map((r) => ({ ...r, group: r.group ?? key })).filter((r) => !have.has(entryKey(r)))];
       groups = groups.map((x, i) => (i === at ? { ...x, next_cursor: result.next_cursor } : x));
     } catch (e) {
       report(errorText(e));
     } finally {
+      emit();
+    }
+  }
+
+  /**
+   * A table group's entries past those held (its placeholders while stale rows are held after a
+   * notice, Task 5 re-review I1b): one query by the group's cursor (F23), from a few entries before
+   * those held (stale ones may have been deleted), within what is left of the notice's F4 rows. The
+   * entries held are replaced in place; the new ones go after the group's last entry held, or before
+   * the first entry of a later group.
+   */
+  async function readGroupTail(key: string, at: number) {
+    if (loadingMore) return;
+    const held = confirmed.filter((r) => (r.group ?? '') === key).length;
+    const offset = Math.max(0, held - TAIL_MARGIN);
+    const size = Math.min(PAGE_SIZE, Math.max(0, groups[at]!.count - offset), noticeLeft());
+    if (size < 1) return;
+    loadingMore = true;
+    emit();
+    const g = gen;
+    const e = epoch;
+    try {
+      const result = await deps.query(body({ group: key, cursor: cursorAt(dbId, offset, version, key), page_size: size }));
+      spend(result.rows.length);
+      if (g !== gen || e !== epoch) return;
+      const read = fresher(result.rows).map((r) => ({ ...r, group: r.group ?? key }));
+      const byKey = new Map(read.map((r) => [entryKey(r), r]));
+      const refreshed = new Set<string>();
+      let list = confirmed.map((r) => {
+        const fresh = byKey.get(entryKey(r));
+        if (!fresh) return r;
+        refreshed.add(r.id);
+        return fresh;
+      });
+      const have = new Set(list.map(entryKey));
+      const order = new Map(groups.map((x, i) => [x.key, i] as const));
+      for (const r of read) {
+        if (have.has(entryKey(r))) continue;
+        let last = -1;
+        for (let i = list.length - 1; i >= 0 && last < 0; i--) if ((list[i]!.group ?? '') === key && (list[i]!.sub_group ?? '') === (r.sub_group ?? '')) last = i;
+        if (last < 0) for (let i = list.length - 1; i >= 0 && last < 0; i--) if ((list[i]!.group ?? '') === key) last = i;
+        if (last < 0) {
+          const later = list.findIndex((x) => (order.get(x.group ?? '') ?? -1) > at);
+          last = (later < 0 ? list.length : later) - 1;
+        }
+        list = [...list.slice(0, last + 1), r, ...list.slice(last + 1)];
+        have.add(entryKey(r));
+      }
+      confirmed = list;
+      if (refreshed.size) staleRows = new Set([...staleRows].filter((id) => !refreshed.has(id)));
+      version = result.version;
+    } catch (err) {
+      report(errorText(err));
+    } finally {
+      loadingMore = false;
       emit();
     }
   }

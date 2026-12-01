@@ -1,4 +1,3 @@
-import type { ListableCache } from './query';
 import {
   betweenRandom,
   foldCase,
@@ -128,10 +127,12 @@ export type RowsCtx = {
   d1: D1Database;
   store: DbCacheStore;
   computer: Computer;
-  /** When the account names were last read (0: never). */
-  usersAt: { at: number };
-  /** Whom each reader may list, kept between queries (query.ts ListableCache; the DO sets it). */
-  listable?: ListableCache;
+  /**
+   * When the account names were last read (0: never), and which accounts were active then: every
+   * member's and admin's listable set (listableUserSql), so a query names people from it without
+   * asking D1 about each (Plan 5 Task 5); never used to show an email (P4-R67).
+   */
+  usersAt: { at: number; active?: ReadonlySet<string> };
   /** Filled by every write batch: database id → its version after the batch, for each database the batch moved (live notices). */
   moved?: Map<string, number>;
   /** Databases whose schema a row write changed (new options), with their schema_version after it (P4-R82). */
@@ -238,7 +239,7 @@ export async function read(ctx: RowsCtx, by: Caller, pageId: string, seed: strin
   const ens = store.ensureStatements([...comp]);
   // Account names: for formulas' name()/email(), and for an agent's answer (people as emails).
   const usersStmt =
-    !needEdges && (opts.users || store.anyComputed(comp)) && Date.now() - ctx.usersAt.at > USERS_TTL_MS ? [d1.prepare('SELECT id, name, email FROM users')] : [];
+    !needEdges && (opts.users || store.anyComputed(comp)) && Date.now() - ctx.usersAt.at > USERS_TTL_MS ? [d1.prepare(USERS_SQL)] : [];
   const edgeStmt = needEdges ? [store.edgesStatement(d1)] : [];
   const aclStmt = acls.length ? [aclRanksStatement(d1, by, acls)] : [];
   const res = await d1.batch([
@@ -319,9 +320,14 @@ export async function rowRanks(ctx: RowsCtx, by: Caller, db: DbCache, known: Rea
 }
 
 export function setUsers(ctx: RowsCtx, r: D1Result | undefined): void {
-  ctx.computer.users = new Map(((r?.results ?? []) as { id: string; name: string; email: string }[]).map((u) => [u.id, { name: u.name, email: u.email }]));
+  const list = (r?.results ?? []) as { id: string; name: string; email: string; active?: number }[];
+  ctx.computer.users = new Map(list.map((u) => [u.id, { name: u.name, email: u.email }]));
   ctx.usersAt.at = Date.now();
+  ctx.usersAt.active = new Set(list.filter((u) => u.active === 1).map((u) => u.id));
 }
+
+/** The account names, and whether each account is active (enabled, not pending): read every USERS_TTL_MS. */
+export const USERS_SQL = `SELECT id, name, email, (disabled_at IS NULL AND status = 'active') AS active FROM users`;
 
 /** Ensures every database linked to `dbIds` that the first read did not cover (one more batch only when needed). */
 export async function complete(ctx: RowsCtx, ensured: Ensured, done: Set<string>, dbIds: string[]): Promise<Set<string>> {
@@ -330,7 +336,7 @@ export async function complete(ctx: RowsCtx, ensured: Ensured, done: Set<string>
   const needUsers = ctx.store.anyComputed(comp) && Date.now() - ctx.usersAt.at > USERS_TTL_MS;
   if (missing.length === 0 && !needUsers) return comp;
   const ens = ctx.store.ensureStatements(missing);
-  const stmts = [...(needUsers ? [ctx.d1.prepare('SELECT id, name, email FROM users')] : []), ...ens.stmts];
+  const stmts = [...(needUsers ? [ctx.d1.prepare(USERS_SQL)] : []), ...ens.stmts];
   const res = await ctx.d1.batch(stmts);
   if (needUsers) setUsers(ctx, res[0]);
   const more = ens.apply(res.slice(needUsers ? 1 : 0));

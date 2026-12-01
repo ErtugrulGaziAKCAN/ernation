@@ -5,7 +5,7 @@ import type { Env } from '../env';
 import { DbCacheStore, type DbCache, type Ensured } from './cache';
 import { Computer, FORMULA_CALL_STEPS, workspaceZone } from './compute';
 import { acceptLive, expireLive, liveMaxMs, nextExpiry, notify } from './live';
-import { actorView, ListableCache, presentAgentRows, presentRows, queryRows, readRows } from './query';
+import { actorView, presentAgentRows, presentRows, queryRows, readRows } from './query';
 import { ok, refuse, type DbResult } from './result';
 import { countWrites } from './count-writes';
 import { createRows, reconcile, writeValues, type AgentWrite, type RowsCtx } from './rows';
@@ -70,9 +70,7 @@ export class Workspace extends DurableObject {
   /** The databases this instance has read; public for tests (`runInDurableObject`). */
   readonly cache: DbCacheStore;
   readonly computer: Computer;
-  private readonly usersAt = { at: 0 };
-  /** Whom each reader may list, between their queries (Plan 5 Task 5). */
-  private readonly listable = new ListableCache();
+  private readonly usersAt: { at: number; active?: ReadonlySet<string> } = { at: 0 };
   private chain: Promise<unknown> = Promise.resolve();
   /** The largest version gzip written (SNAPSHOT_MAX_GZIP_BYTES; tests lower it). */
   snapshotMaxBytes = SNAPSHOT_MAX_GZIP_BYTES;
@@ -187,7 +185,7 @@ export class Workspace extends DurableObject {
 
   /** A call's context for rows.ts and query.ts: it collects the databases the call moved, and masks write answers per writer. */
   private rowsCtx(): RowsCtx {
-    const ctx: RowsCtx = { d1: this.d1, store: this.cache, computer: this.computer, usersAt: this.usersAt, listable: this.listable, moved: new Map(), wrote: new Set() };
+    const ctx: RowsCtx = { d1: this.d1, store: this.cache, computer: this.computer, usersAt: this.usersAt, moved: new Map(), wrote: new Set() };
     ctx.present = (by, db, rows, vouched, schema, known, people) => presentRows(ctx, by, db, rows, vouched, schema, known, people);
     ctx.presentAgent = (by, db, rows, vouched, schema, known, origin, listable) => presentAgentRows(ctx, by, db, rows, vouched, schema, known, origin, listable);
     return ctx;

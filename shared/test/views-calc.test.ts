@@ -33,8 +33,8 @@ describe('per-group calculations', () => {
   it('a status column keeps count_per_group and percent_per_group; the title, a number and a select drop them', () => {
     expect(normalized({ calculations: { durum: 'count_per_group', title: 'percent_per_group', sayi: 'count_per_group', etiket: 'count_per_group' } }).calculations).toEqual({ durum: 'count_per_group' });
     expect(normalized({ calculations: { durum: 'percent_per_group' } }).calculations).toEqual({ durum: 'percent_per_group' });
-    expect(calcAllowed(DURUM, 'count_per_group', TYPES, { perGroup: true })).toBe(true);
-    expect(calcAllowed(PROPS[2], 'count_per_group', TYPES, { perGroup: true })).toBe(false);
+    expect(calcAllowed(DURUM, 'count_per_group', TYPES, { column: true })).toBe(true);
+    expect(calcAllowed(PROPS[2], 'count_per_group', TYPES, { column: true })).toBe(false);
   });
 
   it('a chart y or a board column total is one number: never per group', () => {
@@ -49,8 +49,48 @@ describe('per-group calculations', () => {
 describe('table sub-item display (Plan 5 Task 5)', () => {
   it('defaults to nested, keeps flattened and off, and refuses anything else', () => {
     expect(normalized({}).table.sub_items).toBe('nested');
-    expect(normalized({ table: { sub_items: 'flattened' } }).table).toEqual({ wrap: false, vertical_lines: true, frozen: 1, sub_items: 'flattened' });
+    expect(normalized({ table: { sub_items: 'flattened' } }).table).toEqual({ wrap: false, vertical_lines: true, frozen: 1, sub_items: 'flattened', wrapped: [] });
     expect(normalized({ table: { sub_items: 'off' } }).table.sub_items).toBe('off');
     expect(normalizeView(SCHEMA, view({ table: { sub_items: 'tree' } }), TYPES)).toMatchObject({ ok: false, params: { field: 'table' } });
+  });
+
+  it('wrapped columns (a column menu\u2019s "Sütunu kaydır") keep known properties only; a deleted one leaves (fix round 1, M13)', () => {
+    expect(normalized({ table: { wrapped: ['sayi', 'yok', 'sayi'] } }).table.wrapped).toEqual(['sayi']);
+    expect(normalizeView(SCHEMA, view({ table: { wrapped: 'sayi' } }), TYPES)).toMatchObject({ ok: false, params: { field: 'table' } });
+    const stored = { ...normalized({ table: { wrapped: ['sayi', 'etiket'] } }) };
+    const without: Schema = { properties: PROPS.filter((p) => p.id !== 'etiket'), sub_items: null };
+    const r = normalizeView(without, stored, TYPES);
+    expect(r.ok && r.view.table.wrapped).toEqual(['sayi']);
+  });
+});
+
+describe('rollup calculations by the rollup result (Task 5 review I3)', () => {
+  const rollup = (id: string, fn: string) => ({ id, name: id, type: 'rollup', config: { relation: 'rel', target: 'title', function: fn } }) as unknown as PropertyDef;
+  const LATEST = rollup('enson', 'latest_date');
+  const LIST = rollup('liste', 'show_original');
+  const SUM = rollup('toplam', 'count');
+  const REL = { id: 'rel', name: 'İlişki', type: 'relation', config: { target: 'f0000000-0000-4000-8000-000000000001', partner: null, limit: null } } as unknown as PropertyDef;
+  const schema: Schema = { properties: [...PROPS, REL, LATEST, LIST, SUM], sub_items: null };
+  const calcs = (c: Record<string, string>) => {
+    const r = normalizeView(schema, view({ calculations: c }), TYPES);
+    if (!r.ok) throw new Error(JSON.stringify(r));
+    return r.view.calculations;
+  };
+
+  it('a date rollup takes the date functions and the generic ones; a list rollup the generic ones', () => {
+    expect(calcs({ enson: 'earliest_date' })).toEqual({ enson: 'earliest_date' });
+    expect(calcs({ enson: 'date_range' })).toEqual({ enson: 'date_range' });
+    expect(calcs({ enson: 'count_values' })).toEqual({ enson: 'count_values' });
+    expect(calcs({ enson: 'sum' })).toEqual({});
+    for (const fn of ['count', 'count_values', 'unique', 'empty', 'not_empty', 'percent_empty']) expect(calcs({ liste: fn })).toEqual({ liste: fn });
+    expect(calcs({ liste: 'sum' })).toEqual({});
+    expect(calcs({ liste: 'earliest_date' })).toEqual({});
+    expect(calcs({ toplam: 'sum' })).toEqual({ toplam: 'sum' });
+  });
+
+  it('a chart y or a board total stays numeric: a date or list rollup gives it nothing', () => {
+    expect(calcAllowed(LATEST, 'count', TYPES)).toBe(false);
+    expect(calcAllowed(LIST, 'count', TYPES)).toBe(false);
+    expect(calcAllowed(SUM, 'sum', TYPES)).toBe(true);
   });
 });
