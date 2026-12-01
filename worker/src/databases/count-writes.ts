@@ -44,3 +44,22 @@ export function countWrites(d1: D1Database): { db: D1Database; written: () => nu
   });
   return { db, written: () => written };
 }
+
+const HOUR_MS = 3_600_000;
+
+/**
+ * The hourly budgets' window (imports, forms; review M5): `log` holds the last hour's entries of
+ * one person, oldest first, each with the D1 rows it wrote. Null while under every limit (at most
+ * `rows` rows written, fewer than `entries` entries); else when enough of them leave the hour: the
+ * first entry whose leaving brings both under their limits.
+ */
+export function hourFreeAt(log: { at: number; rows: number }[], now: number, limits: { rows: number; entries?: number }): number | null {
+  const maxEntries = limits.entries ?? Infinity;
+  let rows = log.reduce((n, e) => n + e.rows, 0);
+  if (log.length < maxEntries && rows < limits.rows) return null;
+  for (let i = 0; i < log.length; i++) {
+    rows -= log[i]!.rows;
+    if (log.length - i - 1 < maxEntries && rows < limits.rows) return log[i]!.at + HOUR_MS;
+  }
+  return now + HOUR_MS;
+}

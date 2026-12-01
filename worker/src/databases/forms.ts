@@ -1,6 +1,7 @@
 import { checkFormAnswers, defaultForm, isObj, normalizeStoredViews, randomId } from '@ernation/shared';
 import { rankOf } from '../acl/acl';
 import type { DbCache } from './cache';
+import { hourFreeAt } from './count-writes';
 import { refuse, type DbResult } from './result';
 import { createRows, EDIT_CONTENT, stop, type Refs, type RowInput, type RowsCtx } from './rows';
 import type { Caller } from './stub';
@@ -36,19 +37,9 @@ export function formFreeAt(log: { at: number; rows: number }[], now: number, row
   const lastMinute = log.filter((e) => e.at > now - MINUTE_MS);
   const waits: number[] = [];
   if (lastMinute.length >= FORMS_PER_MINUTE) waits.push(lastMinute[lastMinute.length - FORMS_PER_MINUTE]!.at + MINUTE_MS);
-  let rows = log.reduce((n, e) => n + e.rows, 0);
-  if (log.length >= FORMS_PER_HOUR || rows >= rowsPerHour) {
-    // The first entry whose leaving brings both under their limits.
-    let free = now + HOUR_MS;
-    for (let i = 0; i < log.length; i++) {
-      rows -= log[i]!.rows;
-      if (log.length - i - 1 < FORMS_PER_HOUR && rows < rowsPerHour) {
-        free = log[i]!.at + HOUR_MS;
-        break;
-      }
-    }
-    waits.push(free);
-  }
+  // The hour's window, shared with row imports (count-writes.ts).
+  const hour = hourFreeAt(log, now, { rows: rowsPerHour, entries: FORMS_PER_HOUR });
+  if (hour !== null) waits.push(hour);
   return waits.length ? Math.max(...waits) : null;
 }
 
