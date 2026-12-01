@@ -12,6 +12,7 @@ import { createRows, reconcile, writeValues, type AgentWrite, type RowsCtx } fro
 import { moveRows } from './moves';
 import { updateSchema, type View } from './schema-ops';
 import { createLinkedView, updateViews, type NewLink, type ViewsTarget } from './views';
+import { setLayout } from './layout';
 import type { Caller } from './stub';
 import { duplicateLimits, duplicatePages as copyPages, DUPLICATE_ROWS_PER_HOUR, DUPLICATES_PER_HOUR, type DuplicateLimits, type DuplicateStats } from '../pages/duplicate';
 import { roomTiming } from '../rooms/timing';
@@ -306,6 +307,21 @@ export class Workspace extends DurableObject {
     });
   }
 
+  /**
+   * PATCH /api/databases/:id/layout (layout.ts): the row page layout (`edit`, unlocked). As a view
+   * write: only views_version moves, one 'schema' change, no meta.seq (F7); the cache holds the new
+   * layout, so the next row page reads it without a fresh load (F18); the database's sockets get
+   * `{"t":"views","db","v"}`. Answers `{ layout, views_version }`.
+   */
+  setLayout(by: Caller, dbId: string, layout: unknown): Promise<DbResult<string>> {
+    return this.lock(async () => {
+      const r = await setLayout(this.d1, this.cache, by, dbId, layout);
+      if (!r.ok) return r;
+      notify(this.ctx, dbId, 'views', r.value.views_version);
+      return ok(r.value.text);
+    });
+  }
+
   /** POST /api/linked-views (views.ts): the link of a database block, idempotent on (host, block). Answers `{ link }`. */
   createLinkedView(by: Caller, input: NewLink): Promise<DbResult<string>> {
     return this.lock(() => createLinkedView(this.d1, by, input));
@@ -545,13 +561,15 @@ export class Workspace extends DurableObject {
 
   /**
    * Rows by id with their values as the reader sees them (query.ts `readRows`; the DO checks the
-   * access itself). `one`: GET /api/pages/:id/properties, `{ database, row }`.
+   * access itself). `one`: GET /api/pages/:id/properties, `{ database, row }`; `db`: POST
+   * /api/databases/:id/rows/read, only that database's rows (F19).
    */
-  rows(by: Caller, ids: string[], opts: { tz?: string; locale?: string; format?: 'ids' | 'agent'; origin?: string; one?: boolean } = {}): Promise<DbResult<string>> {
+  rows(by: Caller, ids: unknown, opts: { tz?: string; locale?: string; format?: 'ids' | 'agent'; origin?: string; one?: boolean; db?: string } = {}): Promise<DbResult<string>> {
     return this.lock(async () => {
       const ctx = this.rowsCtx();
       const r = await readRows(ctx, by, ids, opts);
-      this.cache.trim(this.cache.component(ids.flatMap((id) => this.cache.findRow(id)?.db.id ?? [])));
+      const list = Array.isArray(ids) ? ids.filter((id): id is string => typeof id === 'string') : [];
+      this.cache.trim(this.cache.component(list.flatMap((id) => this.cache.findRow(id)?.db.id ?? [])));
       this.announce(ctx);
       return r;
     });

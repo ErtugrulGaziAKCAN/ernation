@@ -5,7 +5,7 @@ import { blocksToMarkdown } from '../../shared/src/blocks';
 import { ALL_BLOCKS } from '../../shared/test/fixtures/all-blocks';
 import { pdfBytes, pngBytes, wavBytes } from '../fixtures/media';
 import { apiIn, joinViaUi, MEMBER, OWNER, row, secret, seedLargeDatabase, sidebar, uploadIn } from '../helpers';
-import { GUEST, LONG_TEAMSPACE, MENUS_BODY, SEED_FILE, stateFile, TITLES, type Seed } from './seed';
+import { GUEST, LAYOUT_ROW, LONG_TEAMSPACE, MENUS_BODY, SEED_FILE, stateFile, TITLES, type Seed } from './seed';
 
 // The sweep's one rich workspace, made once per run on the fresh local D1 of
 // e2e/serve.mjs: an owner, a member and a guest; three teamspaces (open,
@@ -195,6 +195,43 @@ async function seedDatabases(owner: import('@playwright/test').Page, genel: stri
   ).views.slice(-4).map((v) => v.id);
   const bigTable = await seedLargeDatabase(owner, { kind: 'teamspace', id: genel }, 3000);
 
+  // The peek and the row page layout (Plan 5 Task 9): "Satır düzeni" with a layout (Durum pinned,
+  // two sections, Metin hidden when empty, Proje as a table), a side and a center view; "Kilitli
+  // tablo", locked. Changed by no screen.
+  const layoutDb = await create(TITLES.rowLayout, [
+    { name: 'Durum', type: 'select', config: { options: [{ name: 'Açık', color: 'blue' }, { name: 'Sürüyor', color: 'orange' }, { name: 'Kapalı', color: 'green' }] } },
+    { name: 'Sayı', type: 'number' },
+    { name: 'Metin', type: 'rich_text' },
+    { name: 'Tarih', type: 'date' },
+    { name: 'Site', type: 'url' },
+  ]);
+  const ld = layoutDb.page.id;
+  await schemaOps(ld, [{ op: 'add', property: { name: 'Proje', type: 'relation', config: { target: projects.page.id } } }]);
+  const layoutSchema = await schemaOf(ld);
+  const lp = (name: string) => layoutSchema.find((p) => p.name === name)!.id;
+  const lopt = (name: string) => layoutSchema.find((p) => p.name === 'Durum')!.config.options!.find((o) => o.name === name)!.id;
+  const layoutRows = await rows(ld, [
+    { title: LAYOUT_ROW, values: { [lp('Durum')]: lopt('Sürüyor'), [lp('Sayı')]: 42, [lp('Tarih')]: { start: '2026-12-18', end: null, tz: null }, [lp('Site')]: 'https://ornek.test/inceleme', [lp('Proje')]: [web, mobile, ads] } },
+    { title: 'Bileşen kütüphanesi', values: { [lp('Durum')]: lopt('Açık'), [lp('Sayı')]: 7, [lp('Metin')]: text('Düğmeler, alanlar ve menüler.'), [lp('Proje')]: [web] } },
+    { title: 'Erişilebilirlik notları', values: { [lp('Durum')]: lopt('Kapalı'), [lp('Sayı')]: 3 } },
+  ]);
+  await apiIn(owner, 'PATCH', `/api/databases/${ld}/layout`, {
+    layout: {
+      pinned: [lp('Durum')],
+      sections: [
+        { id: 'ayrinti', name: 'Ayrıntılar', properties: [lp('Sayı'), lp('Tarih')] },
+        { id: 'baglanti', name: 'Bağlantılar', properties: [lp('Proje'), lp('Site')] },
+      ],
+      visibility: { [lp('Metin')]: 'hide_empty' },
+      relations: { [lp('Proje')]: 'table' },
+    },
+  });
+  const layoutSide = (await apiIn<{ database: { views: { id: string }[] } }>(owner, 'GET', `/api/databases/${ld}`)).database.views[0]!.id;
+  const layoutCenter = (await views(ld, [{ op: 'add', view: { type: 'table', name: 'Orta', open_in: 'center' } }])).views.at(-1)!.id;
+  const lockedDb = await create(TITLES.lockedDb, [{ name: 'Durum', type: 'select', config: { options: [{ name: 'Açık', color: 'blue' }] } }, { name: 'Sayı', type: 'number' }]);
+  await rows(lockedDb.page.id, [{ title: 'Kilitli satır', values: {} }, { title: 'İkinci kilitli satır', values: {} }]);
+  await apiIn(owner, 'PATCH', `/api/pages/${lockedDb.page.id}`, { locked: true });
+
   return {
     tasks: t,
     projects: projects.page.id,
@@ -209,6 +246,10 @@ async function seedDatabases(owner: import('@playwright/test').Page, genel: stri
     tableDemo: d,
     tableViews: { wrapped: tableIds[0]!, frozen: tableIds[1]!, grouped: tableIds[2]!, calculations: tableIds[3]! },
     bigTable,
+    rowLayout: ld,
+    layoutRows,
+    layoutViews: { side: layoutSide, center: layoutCenter },
+    lockedDb: lockedDb.page.id,
   };
 }
 
