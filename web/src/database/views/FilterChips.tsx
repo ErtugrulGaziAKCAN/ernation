@@ -13,7 +13,7 @@ import { FilterRule, ruleText, type RuleEnv } from './FilterRule';
 // rule), or one "{n} kural" chip for an advanced filter; "Filtre ekle"; while the reader has a
 // draft, "Sıfırla", and once the draft holds a change a save would keep, with `edit` "Herkes için
 // kaydet" (without it, "Bu değişiklikleri yalnız siz görüyorsunuz."). A rule whose value is masked
-// ("hidden:<n>", F6) is muted and keeps its value.
+// (`{ "$hidden": n }`, F6) is muted and keeps its value.
 
 /**
  * Which filter or sort control is open (the toolbar owns it: its buttons open them too). The

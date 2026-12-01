@@ -8,7 +8,7 @@ import { FilterRule, ruleEnv, ruleText, type RuleEnv } from '../src/database/vie
 import { messages, setLocale } from '../src/i18n';
 
 // A filter rule (Plan 5 Task 4, fix round 1): a formula rule offers the conditions of its result
-// type as the server types it, with no rows loaded (review I1); a masked value ("hidden:<n>") is
+// type as the server types it, with no rows loaded (review I1); a masked value (`{ "$hidden": n }`) is
 // shown as the locked "Erişiminiz olmayan bir sayfa" chip, never as an editable text, whatever
 // editor the rule would take — a list rollup's quantifier value or a page formula (review I2).
 
@@ -61,7 +61,7 @@ describe('FilterRule', () => {
   });
 
   it('a list rollup’s masked quantifier value is the locked page chip, not an editable "hidden" (review I2)', () => {
-    const rule: Condition = { property: 'liste', condition: 'equals', rollup: { quantifier: 'any', condition: 'equals', value: 'hidden:0' } };
+    const rule: Condition = { property: 'liste', condition: 'equals', rollup: { quantifier: 'any', condition: 'equals', value: { $hidden: 0 } } };
     render(rule);
     const f = messages().database.filters;
     expect(host.querySelector('[data-testid="db-rule-hidden"]')?.textContent).toBe(f.hiddenPage);
@@ -72,7 +72,7 @@ describe('FilterRule', () => {
   });
 
   it('a page formula’s masked value is the locked page chip too, its chip text never says "hidden"', () => {
-    const rule: Condition = { property: 'sayfa', condition: 'contains', value: 'hidden:1' };
+    const rule: Condition = { property: 'sayfa', condition: 'contains', value: { $hidden: 1 } };
     render(rule);
     const f = messages().database.filters;
     expect(host.querySelector('[data-testid="db-rule-hidden"]')?.textContent).toBe(f.hiddenPage);
@@ -91,5 +91,16 @@ describe('FilterRule', () => {
     // Escape closes the popover at once, before the 300 ms write.
     act(() => root.render(<></>));
     expect(onChange).toHaveBeenCalledWith({ property: 'title', condition: 'contains', value: 'toplantı' });
+  });
+
+  it('typed text "hidden" or "hidden:0" in a text rule stays editable text, never the locked chip (review N2, P5-R61)', () => {
+    for (const text of ['hidden', 'hidden:0']) {
+      const rule: Condition = { property: 'title', condition: 'contains', value: text };
+      render(rule);
+      expect(host.querySelector('[data-testid="db-rule-hidden"]')).toBeNull();
+      expect(host.querySelector<HTMLInputElement>('[data-testid="db-rule-value"]')!.value).toBe(text);
+      expect(host.querySelector('[data-testid="db-rule-condition"]')!.hasAttribute('disabled')).toBe(false);
+      expect(ruleText(messages(), 'tr', env, [], new Map(), rule)).toBe(`Ad: ${text}`);
+    }
   });
 });

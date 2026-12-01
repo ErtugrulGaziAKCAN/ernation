@@ -204,9 +204,9 @@ describe('db-store views', () => {
     expect(store.getState().view?.filter).toEqual(draft.filter);
   });
 
-  it('a masked "hidden" condition value survives normalizeView and is sent back unchanged (P5-R41)', async () => {
+  it('a masked { $hidden } condition value survives normalizeView and is sent back unchanged (P5-R41, P5-R61)', async () => {
     const REL: Schema = { ...SCHEMA, properties: [...SCHEMA.properties, { id: 'rel', name: 'Proje', type: 'relation', config: { target: '22222222-2222-4222-8222-222222222222', partner: null, limit: null } }] };
-    const masked = { property: 'rel', condition: 'contains', value: 'hidden' };
+    const masked = { property: 'rel', condition: 'contains', value: { $hidden: 0 } };
     const database = vi.fn(async () => ({ ...info(), schema: REL, views: [{ ...plan4View('v1'), filter: masked }] as DatabaseInfo['views'] }));
     const views = vi.fn(async (_ops: ViewOp[]) => ({ views: [{ ...plan4View('v1'), filter: masked }] as FullView[], views_version: 4 }));
     const { store } = harness({ database, views });

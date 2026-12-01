@@ -64,7 +64,9 @@ test.beforeAll(async ({ browser }) => {
       if (r.request().method() !== 'POST' || new URL(r.url()).pathname !== `/api/databases/${db}/query` || !r.ok()) return;
       const body = r.request().postDataJSON() as { ids?: unknown };
       if (body.ids) return;
-      totals.set(page, ((await r.json()) as { total: number }).total);
+      // A navigation can drop the body before it is read: that answer counts for nothing.
+      const answer = (await r.json().catch(() => null)) as { total: number } | null;
+      if (answer) totals.set(page, answer.total);
     });
   }
   await signInViaUi(owner, OWNER);

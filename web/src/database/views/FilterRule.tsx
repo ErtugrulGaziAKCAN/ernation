@@ -37,7 +37,7 @@ import { PropertyName } from '../Table';
 // relative to today, from the condition list of Plan 4), an option (Plan 4's option picker, a
 // status's groups first), a person (Plan 4's people picker with "Ben" first; people the reader
 // cannot list keep their name from the query's `people`, F29), a page (Plan 4's relation picker)
-// and a checkbox. A masked value ("hidden:<n>", an id the reader cannot see, F6) shows as a muted
+// and a checkbox. A masked value (`{ "$hidden": n }`, an id the reader cannot see, F6; typed text never is one) shows as a muted
 // chip that cannot be edited, whatever editor its rule would take, and the rule keeps it as it is:
 // saving sends it back unchanged and the server restores that rule's stored id (P5-R41, P5-R59).
 

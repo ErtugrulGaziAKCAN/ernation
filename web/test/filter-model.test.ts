@@ -183,7 +183,7 @@ describe('what a query sends', () => {
     f = turnIntoGroup(f, [0, 0]);
     f = addRule(f, [], { property: 'num', condition: 'less_than' });
     const sent = completeFilter(R, f, types);
-    expect(sent).toEqual({ and: [{ or: [{ and: [proj('hidden:0')] }, { property: 'title', condition: 'contains', value: 'b' }, { and: [proj(V)] }] }] });
+    expect(sent).toEqual({ and: [{ or: [{ and: [{ property: 'proj', condition: 'contains', value: { $hidden: 0 } }] }, { property: 'title', condition: 'contains', value: 'b' }, { and: [proj(V)] }] }] });
     const saved = applyViewOps(R, [stored], [{ op: 'update', id: 'v1', patch: { filter: sent } } as ViewOp], () => 'x', types, unseen);
     if (!saved.ok) throw new Error(JSON.stringify(saved));
     expect(saved.views[0]!.filter).toEqual({ and: [{ or: [{ and: [proj(X)] }, { property: 'title', condition: 'contains', value: 'b' }, { and: [proj(V)] }] }] });

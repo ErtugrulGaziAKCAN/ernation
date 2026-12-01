@@ -23,7 +23,7 @@ import {
 // the model refuses a fourth and the menu disables its button. A rule whose value is not chosen
 // yet stays in the reader's draft but is not sent (`completeFilter`): an empty value filters
 // nothing, as in Notion. Formula rules use the formulas' result types as the server types them
-// (db-store's `formulaTypesOf`). A masked value ("hidden:<n>", F6) is a value like any other: it
+// (db-store's `formulaTypesOf`). A masked value (`{ "$hidden": n }`, F6) is a value like any other: it
 // goes back unchanged and the server restores that rule's own stored id (P5-R41, P5-R59).
 
 export type Path = readonly number[];
