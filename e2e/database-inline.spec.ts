@@ -148,7 +148,7 @@ test('"/Bağlantılı görünüm" shows Görevler (görünümler); a filter on i
   await expect(picker.getByText('Bir veritabanı seçin')).toBeVisible();
   await owner.keyboard.type('görünümler');
   const posted = linksPosted(owner);
-  await picker.getByRole('option', { name: VIEWS_DB_TITLE }).click();
+  await picker.locator(`[role="option"][data-page-id="${views}"]`).click();
   const link = ((await (await posted).json()) as { link: Link }).link;
   const block = dbBlocks(owner);
   await expect(block.getByTestId('db-embed-source')).toHaveText(`↗ ${VIEWS_DB_TITLE}`, { timeout: 15_000 });
@@ -206,7 +206,7 @@ test('deleting the linked block and reloading leaves no link row', async () => {
   await slash(owner, 'bağlantılı', 'Bağlantılı görünüm');
   await owner.keyboard.type('görünümler');
   const posted = linksPosted(owner);
-  await owner.getByTestId('linked-view-picker').getByRole('option', { name: VIEWS_DB_TITLE }).click();
+  await owner.getByTestId('linked-view-picker').locator(`[role="option"][data-page-id="${views}"]`).click();
   const link = ((await (await posted).json()) as { link: Link }).link;
   await expect(dbBlocks(owner).getByTestId('db-table')).toBeVisible({ timeout: 15_000 });
   const menu = await blockMenu(owner, dbBlocks(owner));

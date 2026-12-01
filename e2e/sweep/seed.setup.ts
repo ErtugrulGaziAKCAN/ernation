@@ -11,7 +11,7 @@ import { GUEST, LONG_TEAMSPACE, MENUS_BODY, SEED_FILE, stateFile, TITLES, type S
 // e2e/serve.mjs: an owner, a member and a guest; three teamspaces (open,
 // closed, and one with a long name); teamspace, private and shared pages
 // (one with a long title, nested children, icons); favorites; recents; two
-// pages in the trash; a pending invite; an access token; and an AI app
+// pages and an inline database in the trash; a pending invite; an access token; and an AI app
 // connected through the OAuth consent page. Every matrix cell reuses it
 // through the saved sessions (storage state) of the three people.
 

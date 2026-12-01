@@ -1125,7 +1125,7 @@ export const SCREENS: Screen[] = [
       await expect(menu.getByRole('option').first()).toContainText(ctx.m.editor.slash.items.linkedView.title);
       await page.keyboard.press('Enter');
       const picker = page.getByTestId('linked-view-picker');
-      await expect(picker.getByRole('option', { name: TITLES.tasks, exact: true })).toBeVisible();
+      await expect(picker.locator(`[role="option"][data-page-id="${ctx.seed.tasks}"]`)).toBeVisible();
       await expect(picker.getByRole('combobox', { name: ctx.m.database.inline.pickerSearch })).toBeFocused();
     },
   },
@@ -1138,8 +1138,9 @@ export const SCREENS: Screen[] = [
       await expect(block.getByTestId('db-no-access')).toHaveText(ctx.m.database.inline.noAccess, { timeout: 15_000 });
       await expect(block).not.toContainText('Kapalı Bütçe');
     },
-    // The linked view and then the database itself, both hidden from the member: answered as missing.
-    expected: [/^404 GET \/api\/linked-views\/[0-9a-f-]{36}$/, /^404 GET \/api\/databases\/[0-9a-f-]{36}$/],
+    // The linked view is hidden from the member, who may edit the page: the block asks for a link of
+    // its own (refused as missing, the database being hidden too), then reads the database: missing.
+    expected: [/^404 GET \/api\/linked-views\/[0-9a-f-]{36}$/, /^404 POST \/api\/linked-views$/, /^404 GET \/api\/databases\/[0-9a-f-]{36}$/],
   },
   {
     name: 'inline-database-trashed',
@@ -1493,7 +1494,8 @@ export const SCREENS: Screen[] = [
     open: async (page, { m }) => {
       await app(page, '/');
       await navButton(page, m.sidebar.trash).click();
-      await expect(page.getByRole('dialog', { name: m.trash.title }).getByTestId('trash-item')).toHaveCount(2);
+      // The two seeded pages and Çöp Özeti's inline database (Plan 5 Task 10).
+      await expect(page.getByRole('dialog', { name: m.trash.title }).getByTestId('trash-item')).toHaveCount(3);
     },
   },
   {

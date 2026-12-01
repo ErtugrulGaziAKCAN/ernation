@@ -64,6 +64,7 @@ export function LinkedViewPicker({ anchor, model, onPick, onClose }: { anchor: A
             <button
               key={p.id}
               id={`linked-view-${i}`}
+              data-page-id={p.id}
               type="button"
               role="option"
               aria-selected={i === active}
