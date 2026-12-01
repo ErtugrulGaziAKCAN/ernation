@@ -283,7 +283,8 @@ export async function updateSchema(
   const at = { dependants: -1, rows: -1, titles: -1, users: -1, prefixes: -1, view: -1, ranks: -1, everyone: -1 };
   if (renames || reshapes) {
     // Every database that can reach this one through relations (P4-R31: read in the op's batch,
-    // cached or not). The LIKE prefilter keeps json_each off schemas that never name the id.
+    // cached or not), with the caller's rank on each (P4-R83 I4: one the ops alter needs `edit`).
+    // The LIKE prefilter keeps json_each off schemas that never name the id.
     at.dependants = extra.length;
     extra.push(
       d1.prepare(
@@ -291,8 +292,8 @@ export async function updateSchema(
            SELECT ?1
            UNION SELECT d.page_id FROM reach r JOIN databases d ON d.schema LIKE '%' || r.id || '%'
              AND EXISTS (SELECT 1 FROM json_each(d.schema, '$.properties') x WHERE x.value ->> '$.config.target' = r.id))
-         SELECT ${dbCols('0')} FROM reach JOIN databases d ON d.page_id = reach.id JOIN pages p ON p.id = d.page_id WHERE reach.id <> ?1`,
-      ).bind(dbId),
+         SELECT ${dbCols(rankOnPageSql('p', '?2'))} FROM reach JOIN databases d ON d.page_id = reach.id JOIN pages p ON p.id = d.page_id WHERE reach.id <> ?1`,
+      ).bind(dbId, by.id),
     );
   }
   if (needRows) {
@@ -486,13 +487,23 @@ export async function updateSchema(
   );
   const aChanged = JSON.stringify(A.schema) !== A.before.schema || JSON.stringify(A.views) !== A.before.views || rowWrites.length > 0 || prefix !== (self.uid_prefix ?? null);
   if (!aChanged && written.length === 1) return ok({ schema: A.schema, views: A.views, version: A.version, schema_version: self.schema_version ?? 0 });
+  // Another database the ops alter (a partner dropped or made one-way, rollups repaired, formulas
+  // renamed in it) is a schema change of that database: `edit` on it and unlocked, as spec §7 asks
+  // of every schema change (P4-R83 I4). One the caller cannot see answers as one they only view,
+  // whatever its lock (no oracle); its id is already in A's own schema.
+  const others = written.filter((w) => w !== A);
+  for (const w of others) if (w.r < EDIT) return refuse(403, 'forbidden');
+  for (const w of others) if (w.locked) return refuse(409, 'page_locked');
 
   // One batch. Every statement carries the guard over ?1 (the database), ?2 (the caller) and ?3
-  // (the targets that get a two-way partner): a grant revoked or a lock set since the read stops all of it.
+  // ({t: the targets that get a two-way partner, live; o: the other databases written}): a grant
+  // revoked or a lock set since the read stops all of it.
   const guard = `EXISTS (SELECT 1 FROM pages g WHERE g.id = ?1 AND g.kind = 'database' AND g.trashed_at IS NULL AND g.locked = 0 AND ${rankOnPageSql('g', '?2')} >= ${EDIT})
-    AND NOT EXISTS (SELECT 1 FROM json_each(?3) t WHERE NOT EXISTS (
-      SELECT 1 FROM pages h WHERE h.id = t.value AND h.kind = 'database' AND h.trashed_at IS NULL AND h.locked = 0 AND ${rankOnPageSql('h', '?2')} >= ${EDIT}))`;
-  const base = [dbId, by.id, JSON.stringify([...plan.twoWayTargets])];
+    AND NOT EXISTS (SELECT 1 FROM json_each(?3, '$.t') t WHERE NOT EXISTS (
+      SELECT 1 FROM pages h WHERE h.id = t.value AND h.kind = 'database' AND h.trashed_at IS NULL AND h.locked = 0 AND ${rankOnPageSql('h', '?2')} >= ${EDIT}))
+    AND NOT EXISTS (SELECT 1 FROM json_each(?3, '$.o') o WHERE NOT EXISTS (
+      SELECT 1 FROM pages h WHERE h.id = o.value AND h.kind = 'database' AND h.locked = 0 AND ${rankOnPageSql('h', '?2')} >= ${EDIT}))`;
+  const base = [dbId, by.id, JSON.stringify({ t: [...plan.twoWayTargets], o: others.map((w) => w.id) })];
   const stmt = (sql: string, ...own: unknown[]) => d1.prepare(sql).bind(...base, ...own);
   const stmts: D1PreparedStatement[] = [];
   for (const w of [A, ...written.filter((w) => w !== A)]) {

@@ -362,6 +362,82 @@ describe('PATCH /api/databases/:id/schema', () => {
     expect((await schemaOf(b)).properties.map((p) => p.type)).toEqual(['title']);
   });
 
+  describe('schema ops that alter another database need edit on it, unlocked (P4-R83 I4, spec §7)', () => {
+    /**
+     * Görevler (A: ali edits) ↔ Projeler (B: ali's `level`, maybe locked): a two-way relation, a
+     * rollup in B over its partner, and a formula in B that reads A's "Puan" through it.
+     */
+    async function pair(level: Level | null, locked: boolean) {
+      const a = (await createDb(owner, await pageFor([[owner, 'full'], [ali, 'edit']]), { title: 'Görevler' })).page.id;
+      const b = (await createDb(owner, await pageFor(level ? [[owner, 'full'], [ali, level]] : [[owner, 'full']]), { title: 'Projeler' })).page.id;
+      const puan = prop((await ops(owner, a, [{ op: 'add', property: { name: 'Puan', type: 'number' } }])).schema, 'Puan').id;
+      const rel = prop((await ops(owner, a, [{ op: 'add', property: { name: 'Proje', type: 'relation', config: { target: b }, two_way: true, partner_name: 'Görevleri' } }])).schema, 'Proje').id;
+      const partner = prop(await schemaOf(b), 'Görevleri').id;
+      await ops(owner, b, [
+        { op: 'add', property: { name: 'Görev sayısı', type: 'rollup', config: { relation: partner, target: 'title', function: 'count' } } },
+        { op: 'add', property: { name: 'Toplam puan', type: 'formula', config: { expression: 'prop("Görevleri").map(current.prop("Puan")).sum()' } } },
+      ]);
+      if (locked) await e.DB.prepare('UPDATE pages SET locked = 1 WHERE id = ?').bind(b).run();
+      return { a, b, puan, rel, before: (await dbRow(b))!.schema };
+    }
+    const attempts = (x: { rel: string; puan: string }) => [
+      [{ op: 'change_type', id: x.rel, type: 'rich_text' }],
+      [{ op: 'delete', id: x.rel }],
+      [{ op: 'update', id: x.puan, name: 'Puanı' }],
+    ];
+
+    it('view on the other database: 403 forbidden for a type change, a delete and a rename; it keeps its partner, rollup and formula', async () => {
+      const x = await pair('view', false);
+      for (const list of attempts(x)) {
+        expect(await refusal(await patch(ali, x.a, list))).toEqual({ status: 403, code: 'forbidden' });
+        expect((await dbRow(x.b))!.schema).toBe(x.before);
+      }
+      expect((await schemaOf(x.b)).properties.map((p) => p.name)).toEqual(['Ad', 'Görevleri', 'Görev sayısı', 'Toplam puan']);
+    });
+
+    it('a database the caller cannot see answers exactly as one they only view, locked or not: no oracle', async () => {
+      const viewed = await pair('view', false);
+      const hidden = await pair(null, false);
+      const hiddenLocked = await pair(null, true);
+      for (let i = 0; i < 3; i++) {
+        const seen = await patch(ali, viewed.a, attempts(viewed)[i]!);
+        const unseen = await patch(ali, hidden.a, attempts(hidden)[i]!);
+        const unseenLocked = await patch(ali, hiddenLocked.a, attempts(hiddenLocked)[i]!);
+        const body = await seen.text();
+        expect([unseen.status, await unseen.text()]).toEqual([seen.status, body]);
+        expect([unseenLocked.status, await unseenLocked.text()]).toEqual([seen.status, body]);
+      }
+      expect((await dbRow(hidden.b))!.schema).toBe(hidden.before);
+      expect((await dbRow(hiddenLocked.b))!.schema).toBe(hiddenLocked.before);
+    });
+
+    it('edit on a locked other database: 409 page_locked, nothing written', async () => {
+      const x = await pair('edit', true);
+      for (const list of attempts(x)) {
+        expect(await refusal(await patch(ali, x.a, list))).toEqual({ status: 409, code: 'page_locked' });
+        expect((await dbRow(x.b))!.schema).toBe(x.before);
+      }
+    });
+
+    it('edit on the unlocked other database: the change goes through and alters it', async () => {
+      const x = await pair('edit', false);
+      await ops(ali, x.a, [{ op: 'update', id: x.puan, name: 'Puanı' }]);
+      expect(prop(await schemaOf(x.b), 'Toplam puan').config).toEqual({ expression: 'prop("Görevleri").map(current.prop("Puanı")).sum()' });
+      await ops(ali, x.a, [{ op: 'change_type', id: x.rel, type: 'rich_text' }]);
+      expect((await schemaOf(x.b)).properties.map((p) => p.name)).toEqual(['Ad', 'Toplam puan']);
+    });
+
+    it('a change that leaves the other database as it is needs nothing on it', async () => {
+      const x = await pair('view', true);
+      // A property of A no formula, rollup or relation of B reads.
+      await ops(ali, x.a, [{ op: 'add', property: { name: 'Not', type: 'rich_text' } }]);
+      const not = prop(await schemaOf(x.a), 'Not').id;
+      await ops(ali, x.a, [{ op: 'update', id: not, name: 'Notlar' }]);
+      await ops(ali, x.a, [{ op: 'delete', id: not }]);
+      expect((await dbRow(x.b))!.schema).toBe(x.before);
+    });
+  });
+
   it('a rollup of a rollup → rollup_of_rollup', async () => {
     const parent = await pageFor([[ali, 'edit']]);
     const b = (await createDb(ali, parent, { title: 'B' })).page.id;
