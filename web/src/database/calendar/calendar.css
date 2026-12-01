@@ -107,13 +107,15 @@
   flex-direction: row-reverse;
   align-items: center;
   justify-content: space-between;
+  gap: 2px;
   height: var(--cal-head);
   padding: 0 4px;
 }
 .cal-day-num {
+  flex: none;
   min-width: 24px;
   height: 24px;
-  padding: 0 6px;
+  padding: 0 5px;
   border-radius: 12px;
   color: var(--text);
   font-size: var(--small-body-size);
@@ -133,6 +135,7 @@
   outline-offset: 1px;
 }
 .cal-add {
+  flex: none;
   width: 24px;
   height: 24px;
   opacity: 0;
