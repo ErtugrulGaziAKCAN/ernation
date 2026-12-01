@@ -122,18 +122,48 @@ describe('db-store', () => {
     expect(query).toHaveBeenCalledTimes(3);
   });
 
-  it('a notice re-reads only the first page; rows loaded after it stay (M3)', async () => {
-    const query = vi.fn(async (body: QueryBody) => (body.cursor === 'c2' ? page([row('r3')], null, 3) : page([row('r1'), row('r2')], 'c2', 3)));
+  it('a notice re-reads the first page and every row loaded after it by id; the next page starts after them at the current version (N3)', async () => {
+    let version = 1;
+    let r3 = 3;
+    const query = vi.fn(async (body: QueryBody) => {
+      if (body.ids) return { version, total: 4, rows: body.ids.includes('r3') ? [row('r3', { num: r3 })] : [], next_cursor: null };
+      if (body.cursor) return { version, total: 4, rows: [row('r3', { num: r3 }), row('r4')], next_cursor: null };
+      return { version, total: 4, rows: [row('r1'), row('r2')], next_cursor: 'c2' };
+    });
     const { store, send } = harness({ query });
     store.start();
     await flush();
     await store.loadMore();
+    expect(store.getState().rows.map((r) => r.id)).toEqual(['r1', 'r2', 'r3', 'r4']);
+    // Someone changes r3 (on the second page) and r4 stops matching.
+    version = 2;
+    r3 = 33;
     query.mockClear();
     send({ t: 'changed' });
     await vi.advanceTimersByTimeAsync(300);
     await flush();
-    expect(query.mock.calls.map((c) => c[0].cursor ?? null)).toEqual([null]);
+    expect(query.mock.calls.map((c) => ({ cursor: c[0].cursor ?? null, ids: c[0].ids ?? null }))).toEqual([
+      { cursor: null, ids: null },
+      { cursor: null, ids: ['r3', 'r4'] },
+    ]);
     expect(store.getState().rows.map((r) => r.id)).toEqual(['r1', 'r2', 'r3']);
+    expect(store.getState().rows[2]!.values.num).toBe(33);
+    // The next page starts after the 3 rows loaded, at version 2.
+    expect(store.getState().hasMore).toBe(true);
+    query.mockClear();
+    await store.loadMore();
+    const cursor = query.mock.calls[0]![0].cursor!;
+    expect(JSON.parse(atob(cursor.replace(/-/g, '+').replace(/_/g, '/')))).toEqual({ d: DB, o: 3, v: 2 });
+  });
+
+  it('with only the first page loaded, a notice reads just that page', async () => {
+    const { store, deps, send } = harness();
+    store.start();
+    await flush();
+    send({ t: 'changed' });
+    await vi.advanceTimersByTimeAsync(300);
+    await flush();
+    expect((deps.query as ReturnType<typeof vi.fn>).mock.calls.map((c) => c[0].ids ?? null)).toEqual([null, null]);
   });
 
   it('the socket opening re-reads the rows: a change made before it opened is not missed (M2)', async () => {
@@ -227,8 +257,9 @@ describe('db-store', () => {
     // Base ['a'] → ['a', 'b'] here; someone else added 'c' meanwhile.
     await store.write('r1', { tags: ['a', 'b'], num: 5 });
     expect(write).toHaveBeenNthCalledWith(1, 'r1', { tags: ['a', 'b'], num: 5 }, 100);
-    expect(write).toHaveBeenNthCalledWith(2, 'r1', { tags: ['a', 'c', 'b'], num: 5 }, 200);
-    expect(store.getState().rows[0]!.values.tags).toEqual(['a', 'c', 'b']);
+    // Our order for what both keep, then their addition (P4-R78).
+    expect(write).toHaveBeenNthCalledWith(2, 'r1', { tags: ['a', 'b', 'c'], num: 5 }, 200);
+    expect(store.getState().rows[0]!.values.tags).toEqual(['a', 'b', 'c']);
     expect(reports).toEqual([]);
   });
 
@@ -247,11 +278,51 @@ describe('db-store', () => {
     await store.write('r1', { tags: ['a', 'b'] });
     expect(write.mock.calls.map((c) => [c[1], c[2]])).toEqual([
       [{ tags: ['a', 'b'] }, 100],
-      [{ tags: ['a', 'c', 'b'] }, 200],
+      [{ tags: ['a', 'b', 'c'] }, 200],
       // The third writer removed c: it stays removed, and b is still ours.
       [{ tags: ['a', 'b'] }, 300],
     ]);
     expect(reports).toEqual([]);
+  });
+
+  it('a reorder survives a conflict: [f1,f2] → [f2,f1] against theirs [f1,f2,f3] gives [f2,f1,f3]; against theirs [f1,f2] (another property changed) [f2,f1] (N1)', async () => {
+    const f = (n: number) => ({ name: `f${n}.pdf`, url: `https://ornek.test/f${n}.pdf` });
+    const SCHEMA_FILES: Schema = { ...SCHEMA, properties: [...SCHEMA.properties, { id: 'files', name: 'Ekler', type: 'files', config: {} }] };
+    for (const [theirs, expected] of [
+      [{ files: [f(1), f(2), f(3)] }, [f(2), f(1), f(3)]],
+      [{ files: [f(1), f(2)], num: 7 }, [f(2), f(1)]],
+    ] as const) {
+      const write = vi
+        .fn()
+        .mockRejectedValueOnce(conflict(theirs, 200))
+        .mockImplementation(async (id: string, values: Record<string, unknown>) => ({ ...row(id, values), props_edited_at: 300 }));
+      const { store } = harness({ write, database: vi.fn(async () => info(SCHEMA_FILES)), query: vi.fn(async () => page([row('r1', { files: [f(1), f(2)] })])) });
+      store.start();
+      await flush();
+      await store.write('r1', { files: [f(2), f(1)] });
+      expect(write.mock.calls[1]![1]).toEqual({ files: expected });
+      store.stop();
+    }
+  });
+
+  it('a single-valued relation or person resolves a conflict as the last writer: ours replaces, never two items (N2)', async () => {
+    const SINGLE: Schema = {
+      ...SCHEMA,
+      properties: [
+        ...SCHEMA.properties,
+        { id: 'one', name: 'Tek proje', type: 'relation', config: { target: '22222222-2222-4222-8222-222222222222', partner: null, limit: 1 } },
+        { id: 'who', name: 'Sorumlu', type: 'people', config: { limit: 1 } },
+      ],
+    };
+    const write = vi
+      .fn()
+      .mockRejectedValueOnce(conflict({ one: ['p3'], who: ['u3'] }, 200))
+      .mockImplementation(async (id: string, values: Record<string, unknown>) => row(id, values));
+    const { store } = harness({ write, database: vi.fn(async () => info(SINGLE)), query: vi.fn(async () => page([row('r1', { one: ['p1'], who: ['u1'] })])) });
+    store.start();
+    await flush();
+    await store.write('r1', { one: ['p2'], who: ['u2'] });
+    expect(write.mock.calls[1]![1]).toEqual({ one: ['p2'], who: ['u2'] });
   });
 
   it('the retry cap: a third conflict gives up, rolls back and reports (I2)', async () => {
@@ -288,7 +359,7 @@ describe('db-store', () => {
     store.start();
     await flush();
     await store.write('r1', { rel: ['p1'] });
-    expect(write.mock.calls.map((c) => c[1])).toEqual([{ rel: ['p1'] }, { rel: ['p2', 'p1'] }]);
+    expect(write.mock.calls.map((c) => c[1])).toEqual([{ rel: ['p1'] }, { rel: ['p1', 'p2'] }]);
   });
 
   it('a write naming a new option reads the schema again (M9)', async () => {

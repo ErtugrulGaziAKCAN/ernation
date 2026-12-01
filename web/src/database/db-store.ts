@@ -10,8 +10,8 @@ import { toast } from '../ui/toast';
 // The client side of one database (Plan 4 Task 10): its schema (GET /api/databases/:id), the rows
 // loaded so far (POST …/query, 100 a page, "Daha fazla yükle" follows `next_cursor`), and the
 // writes made here. Live notices (live.ts) carry no data:
-// - `changed`: the first page is read again 300 ms later (one read in flight, one queued; a burst
-//   of notices is one read); rows loaded after it stay as they are until loaded again;
+// - `changed`: the rows are read again 300 ms later (one read in flight, one queued; a burst of
+//   notices is one read): the first page, and every row loaded after it by id;
 // - `schema`: the schema is read again, then the rows (P4-R27);
 // - the socket's open reads the rows again (a change made before it opened is not missed); a
 //   closed socket reconnects with the tree sync's backoff (10 s doubling to 2 min), the DO's hourly
@@ -23,7 +23,8 @@ import { toast } from '../ui/toast';
 // refuses it. Each write keeps its base: the values it started from. It sends the row's last
 // property time (`if_unchanged_since`); when someone wrote the row meanwhile (409 page_conflict) it
 // merges three ways (base, this write, their `current_properties`; a list by the elements each side
-// added and removed, a cleared list included) and sends again, at most twice.
+// added and removed, a cleared list included, in this write's order; a single-valued property as
+// this write has it) and sends again, at most twice.
 // Writes in flight and fields being typed in (drafts) count as unsynced for the leave guard (P4-R38,
 // `pendingDbWrites`).
 
@@ -118,33 +119,53 @@ const createsOptions = (values: Record<string, unknown>, schema: PropertyDef[]) 
 
 const key = (x: unknown) => (typeof x === 'string' ? x : JSON.stringify(x));
 
-/** Three-way list merge: theirs, without what ours removed from base, plus what ours added (in order). */
+/**
+ * Three-way list merge (P4-R78): this write's list in its own order, without what theirs removed
+ * from base, then what theirs added (in their order). A reorder made here survives a conflict on
+ * any property of the row; what this side removed stays removed, what it added stays added.
+ */
 export function mergeList(base: unknown[], ours: unknown[], theirs: unknown[]): unknown[] {
   const baseKeys = new Set(base.map(key));
-  const ourKeys = new Set(ours.map(key));
-  const removed = new Set([...baseKeys].filter((k) => !ourKeys.has(k)));
-  const out = theirs.filter((x) => !removed.has(key(x)));
-  const have = new Set(out.map(key));
-  for (const x of ours) if (!baseKeys.has(key(x)) && !have.has(key(x))) out.push(x), have.add(key(x));
+  const theirKeys = new Set(theirs.map(key));
+  const out: unknown[] = [];
+  const have = new Set<string>();
+  const push = (x: unknown) => {
+    if (have.has(key(x))) return;
+    have.add(key(x));
+    out.push(x);
+  };
+  for (const x of ours) if (!baseKeys.has(key(x)) || theirKeys.has(key(x))) push(x);
+  for (const x of theirs) if (!baseKeys.has(key(x))) push(x);
   return out;
 }
 
 /**
  * A conflicting write's values merged three ways: a list property by the elements each side added
- * and removed since `base` (an empty result clears it), any other value as this write has it.
+ * and removed since `base` (an empty result clears it), a single-valued one (a relation or people
+ * property with limit 1) and any other value as this write has it (the last writer wins: never
+ * two items where one fits).
  */
 export function mergeValues(schema: PropertyDef[] | undefined, base: Record<string, unknown>, ours: Record<string, unknown>, theirs: Record<string, unknown>): Record<string, unknown> {
   const out: Record<string, unknown> = {};
   for (const [k, v] of Object.entries(ours)) {
-    const type = schema?.find((p) => p.id === k)?.type;
-    if (!type || !LIST_TYPES.has(type)) {
+    const prop = schema?.find((p) => p.id === k);
+    const single = (prop?.type === 'relation' || prop?.type === 'people') && prop.config.limit === 1;
+    if (!prop || !LIST_TYPES.has(prop.type) || single) {
       out[k] = v;
       continue;
     }
-    const merged = mergeList(listOf(base[k], type), listOf(v, type), listOf(theirs[k], type));
+    const merged = mergeList(listOf(base[k], prop.type), listOf(v, prop.type), listOf(theirs[k], prop.type));
     out[k] = merged.length ? merged : null;
   }
   return out;
+}
+
+/**
+ * A query cursor at `offset` of database `db` at `version` (worker query.ts `encodeCursor`): after a
+ * live re-read the next page starts after every row loaded, at the current version (P4-R33).
+ */
+export function cursorAt(db: string, offset: number, version: number): string {
+  return btoa(JSON.stringify({ d: db, o: offset, v: version })).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
 }
 
 /** The values as they are sent: relation lists without their hidden count. */
@@ -251,7 +272,12 @@ export function createDbStore(dbId: string, deps: DbDeps): DbStore {
     });
   };
 
-  /** Reads the first page again; rows loaded after it stay until they are loaded again. */
+  /**
+   * Reads the rows again (P4-R78): the first page as the view orders it, and every row loaded after
+   * it by id (100 ids a query) in the order shown, so a change to any loaded row shows; a row that
+   * no longer matches or is no longer visible drops out. The next page then starts after the rows
+   * loaded, at the current version.
+   */
   async function requery() {
     const result = await deps.query(body());
     const first = fresher(result.rows);
@@ -260,7 +286,14 @@ export function createDbStore(dbId: string, deps: DbDeps): DbStore {
       cursor = result.next_cursor;
     } else {
       const ids = new Set(first.map((r) => r.id));
-      confirmed = [...first, ...confirmed.slice(firstCount).filter((r) => !ids.has(r.id))];
+      const tail = confirmed.slice(firstCount).map((r) => r.id).filter((id) => !ids.has(id));
+      const fresh = new Map<string, DbRow>();
+      for (let i = 0; i < tail.length; i += PAGE_SIZE) {
+        const r = await deps.query(body({ ids: tail.slice(i, i + PAGE_SIZE), page_size: PAGE_SIZE }));
+        for (const row of fresher(r.rows)) fresh.set(row.id, row);
+      }
+      confirmed = [...first, ...tail.flatMap((id) => fresh.get(id) ?? [])];
+      cursor = result.next_cursor === null || confirmed.length >= result.total ? null : cursorAt(dbId, confirmed.length, result.version);
     }
     firstCount = first.length;
     total = result.total;
