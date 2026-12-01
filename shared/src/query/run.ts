@@ -160,7 +160,8 @@ export function runQuery(schema: Schema, rows: readonly QueryRow[], q: Query, ct
   } else {
     const parent = parentsOf(rows);
     const shown = scoped(rows, parent, q.sub_items ?? 'parents_and_children', pass);
-    const kept = rows.filter((r) => shown.has(r.id));
+    // Sub-items off: the top-level rows that pass, nothing else (no sub-item, no context ancestor).
+    const kept = opts.top_level ? rows.filter((r) => shown.get(r.id) === false && parent.get(r.id) === null) : rows.filter((r) => shown.has(r.id));
     kept.sort(rowComparator(props, q.sorts ?? [], kept, ctx));
     // Tree order: roots in sort order, each followed by its sub-items (already in sort order).
     const children = new Map<string, QueryRow[]>();

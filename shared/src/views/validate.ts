@@ -71,17 +71,31 @@ const bad = (field: string): never => {
 
 const AS_FORMULA = { id: '', name: '', type: 'formula', config: { expression: '' } } as PropertyDef;
 
+/** A rollup's result as calculations read it: a number, a date, or anything else (a list, per-group counts). */
+function rollupKind(prop: Extract<PropertyDef, { type: 'rollup' }>): FType {
+  if (isNumberRollup(prop)) return 'number';
+  const fn = prop.config.function;
+  return fn === 'earliest_date' || fn === 'latest_date' ? 'date' : 'text';
+}
+
 /**
  * A function a bottom calculation (or a chart's y, a board column's total) may use on `prop`; a
- * formula by its result type, a rollup by its function. `perGroup`: a column's calculation, where a
- * status column also takes its per-group counts (a chart's y and a board total are one number).
+ * formula by its result type, a rollup by its result. `column`: a column's calculation, where a
+ * status column also takes its per-group counts and a date or list rollup takes the functions of
+ * its result (Notion: the date functions, or count, values, unique, empty); a chart's y and a board
+ * total are one number, so only a number rollup gives them anything.
  */
-export function calcAllowed(prop: PropertyDef | undefined, fn: unknown, types: FormulaTypes, opts: { perGroup?: boolean } = {}): fn is CalcFunction {
+export function calcAllowed(prop: PropertyDef | undefined, fn: unknown, types: FormulaTypes, opts: { column?: boolean } = {}): fn is CalcFunction {
   if (!prop) return false;
-  if (opts.perGroup && (PER_GROUP_CALC_FUNCTIONS as readonly unknown[]).includes(fn)) return prop.type === 'status';
+  if (opts.column && (PER_GROUP_CALC_FUNCTIONS as readonly unknown[]).includes(fn)) return prop.type === 'status';
   if (!(CALC_FUNCTIONS as readonly unknown[]).includes(fn)) return false;
-  // A rollup with a number result takes what a number formula takes (Task 7 review M9); other rollups nothing.
-  if (prop.type === 'rollup') return isNumberRollup(prop) && rollupResultType(fn as CalcFunction, AS_FORMULA, 'number') !== null;
+  if (prop.type === 'rollup') {
+    // A number rollup takes what a number formula takes (Task 7 review M9); a date or list rollup, a
+    // column's calculation only (Task 5 review I3).
+    const kind = rollupKind(prop);
+    if (kind !== 'number' && !opts.column) return false;
+    return rollupResultType(fn as CalcFunction, AS_FORMULA, kind) !== null;
+  }
   return rollupResultType(fn as CalcFunction, prop, types.get(prop.id) ?? 'any') !== null;
 }
 
@@ -227,7 +241,7 @@ function build(schema: Schema, input: unknown, types: FormulaTypes): FullView {
     if (known(id)) widths[id] = Math.round(w);
   }
   const calculations: Record<string, CalcFunction> = {};
-  for (const [id, fn] of Object.entries(obj(input.calculations, 'calculations'))) if (calcAllowed(props.get(id), fn, types, { perGroup: true })) calculations[id] = fn;
+  for (const [id, fn] of Object.entries(obj(input.calculations, 'calculations'))) if (calcAllowed(props.get(id), fn, types, { column: true })) calculations[id] = fn;
 
   const table = obj(input.table, 'table');
   const frozen = table.frozen === undefined ? base.table.frozen : Number.isInteger(table.frozen) && (table.frozen as number) >= 0 && (table.frozen as number) <= 5 ? (table.frozen as 0) : bad('table');
@@ -263,6 +277,7 @@ function build(schema: Schema, input: unknown, types: FormulaTypes): FullView {
       vertical_lines: bool(table.vertical_lines, base.table.vertical_lines, 'table'),
       frozen,
       sub_items: table.sub_items === undefined ? base.table.sub_items : (SUB_ITEM_DISPLAYS as readonly unknown[]).includes(table.sub_items) ? (table.sub_items as SubItemDisplay) : bad('table'),
+      wrapped: strings(table.wrapped, 'table', known),
     },
     board: {
       preview: oneOf(board.preview, PREVIEWS, base.board.preview, 'board'),
@@ -317,7 +332,7 @@ export function propertiesOf(view: Partial<FullView>): Set<string> {
   walk(view.filter);
   for (const s of Array.isArray(view.sorts) ? view.sorts : []) if (isObj(s)) add((s as { property?: unknown }).property);
   for (const g of [view.group_by, view.sub_group_by]) if (isObj(g)) add(g.property);
-  for (const list of [view.hidden, view.order]) if (Array.isArray(list)) list.forEach(add);
+  for (const list of [view.hidden, view.order, isObj(view.table) ? view.table.wrapped : undefined]) if (Array.isArray(list)) list.forEach(add);
   for (const m of [view.widths, view.calculations]) if (isObj(m)) Object.keys(m).forEach(add);
   if (isObj(view.board)) {
     add(view.board.files_property);
@@ -382,9 +397,10 @@ function pruneView(schema: Schema, props: Map<string, PropertyDef>, view: FullVi
   const gone = (id: string) => !props.has(id);
   if (Array.isArray(view.hidden)) out.hidden = view.hidden.filter((id) => !gone(id));
   if (Array.isArray(view.order)) out.order = view.order.filter((id) => !gone(id));
+  if (isObj(view.table) && Array.isArray(view.table.wrapped)) out.table = { ...view.table, wrapped: view.table.wrapped.filter((id) => !gone(id)) };
   if (isObj(view.widths)) out.widths = Object.fromEntries(Object.entries(view.widths).filter(([id]) => !gone(id)));
   if (isObj(view.calculations)) {
-    out.calculations = Object.fromEntries(Object.entries(view.calculations).filter(([id, fn]) => !gone(id) && (!suspect(id) || calcAllowed(props.get(id), fn, types, { perGroup: true }))));
+    out.calculations = Object.fromEntries(Object.entries(view.calculations).filter(([id, fn]) => !gone(id) && (!suspect(id) || calcAllowed(props.get(id), fn, types, { column: true }))));
   }
   const ref = (r: { fn: CalcFunction; property: string } | null) => (r && suspect(r.property) && !calcAllowed(props.get(r.property), r.fn, types) ? defaultChart().y : r);
   const files = (id: string | null) => (id !== null && props.get(id)?.type !== 'files' ? null : id);

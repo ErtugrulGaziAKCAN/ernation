@@ -78,8 +78,12 @@ export type FullView = {
   calculations: Record<string, CalcFunction>;
   group_settings: GroupSettings;
   sub_group_settings: GroupSettings;
-  /** `sub_items`: how a table shows sub-items (Notion's "Alt öğeler": nested under their parent, a flat list, or parents only; Plan 5 Task 5). */
-  table: { wrap: boolean; vertical_lines: boolean; frozen: 0 | 1 | 2 | 3 | 4 | 5; sub_items: SubItemDisplay };
+  /**
+   * `sub_items`: how a table shows sub-items (Notion's "Alt öğeler": nested under their parent, a flat
+   * list, or parents only); `wrapped`: the columns that wrap while `wrap` is off (Notion's "Sütunu
+   * kaydır" in a column's menu). Plan 5 Task 5.
+   */
+  table: { wrap: boolean; vertical_lines: boolean; frozen: 0 | 1 | 2 | 3 | 4 | 5; sub_items: SubItemDisplay; wrapped: string[] };
   board: { preview: CardPreview; files_property: string | null; size: CardSize; fit_image: boolean; column_calc: { fn: CalcFunction; property: string } | null };
   gallery: { preview: CardPreview; files_property: string | null; size: CardSize; fit_image: boolean; show_title: boolean };
   calendar: { date_property: string | null; mode: 'month' | 'week'; show_weekends: boolean };

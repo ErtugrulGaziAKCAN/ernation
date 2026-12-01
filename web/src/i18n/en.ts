@@ -1435,10 +1435,11 @@ export const en: Messages = {
       cellPosition: (row: number, column: string) => `Row ${row}, column ${column}`,
       calculateFor: (name: string) => `Calculate “${name}”`,
       resize: (name: string) => `Width of the “${name}” column`,
-      moveColumn: (name: string) => `Move the “${name}” column`,
       showSubItems: 'Show sub-items',
       hideSubItems: 'Hide sub-items',
-      loading: 'Loading',
+      hideInView: 'Hide in view',
+      wrapColumn: 'Wrap column',
+      pasteNoOption: 'The pasted text matches no option.',
     },
     peek: {
       openFull: 'Open as full page',
