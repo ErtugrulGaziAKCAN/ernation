@@ -355,4 +355,45 @@ describe('a board in the store', () => {
     expect(store.getState().groups.find((g) => g.key === 'tmm')!.count).toBe(1);
     store.stop();
   });
+
+  it('cards past a notice\u2019s 300 rows are read again when shown: those on screen during the notice first, the others as they come into view (P5-R83 I2)', async () => {
+    const keys = Array.from({ length: 6 }, (_, i) => `k${i}`);
+    // 6 columns × 60 cards, every one loaded (load limit 100): a notice reads 50 a column at most.
+    const rows = keys.flatMap((k) => Array.from({ length: 60 }, (_, i) => row(`${k}-${i}`, { durum: k, sayi: 0 })));
+    const server = boardServer(() => rows, (r) => [r.values.durum as string], keys);
+    const { store, notice } = open(boardView({ load_limit: 100 }), server);
+    store.start();
+    await flush();
+    expect(store.getState().rows).toHaveLength(360);
+    // The reader looks at the bottom of the first column; a teammate edits a card there and one out of view.
+    store.showRows(['k0-55', 'k0-56', 'k0-57', 'k0-58', 'k0-59']);
+    await flush();
+    const edit = (id: string) => {
+      const r = rows.find((x) => x.id === id)!;
+      r.values = { ...r.values, sayi: 7 };
+      r.props_edited_at = 900;
+    };
+    edit('k0-58');
+    edit('k3-57');
+    const sentBefore = server.sent.length;
+    const readBefore = server.read.length;
+    notice();
+    await vi.advanceTimersByTimeAsync(300);
+    await flush();
+    const value = (id: string) => store.getState().rows.find((r) => r.id === id)!.values.sayi;
+    expect(value('k0-58')).toBe(7);
+    expect(store.getState().staleRows.has('k0-58')).toBe(false);
+    // Still within F4.
+    expect(server.sent.length - sentBefore).toBeLessThanOrEqual(3);
+    expect(server.read.slice(readBefore).reduce((a, b) => a + b, 0)).toBeLessThanOrEqual(300);
+    // The card out of view stays stale until it is shown, then it is read by id.
+    expect(store.getState().staleRows.has('k3-57')).toBe(true);
+    expect(value('k3-57')).toBe(0);
+    store.showRows(['k3-55', 'k3-56', 'k3-57']);
+    await flush();
+    expect(server.sent.at(-1)!.ids).toEqual(expect.arrayContaining(['k3-57']));
+    expect(value('k3-57')).toBe(7);
+    expect(store.getState().rows).toHaveLength(360);
+    store.stop();
+  });
 });

@@ -188,6 +188,12 @@ export type DbStore = {
   loadAt(index: number): Promise<void>;
   /** The rows drawn now (indexes in the list, a gap counted): the re-read after a notice stays near them (F4). */
   setWindow(firstIndex: number, lastIndex: number): void;
+  /**
+   * The cards a board shows now (by row id; a board has no list window): a notice's re-read reads
+   * them first, and a stale card coming into view is read again by id (P5-R83 I2: cards past the
+   * notice's 300 rows are never left stale while shown).
+   */
+  showRows(ids: Iterable<string>): void;
   /** Shows view `id` (null: the first). */
   setViewId(id: string | null): void;
   /** Sets this reader's filter and sort draft of the view shown (null: none). */
@@ -582,6 +588,14 @@ export function createDbStore(dbId: string, deps: DbDeps, source?: ViewSource): 
   /** The rendered window (F4); the first page until the view says otherwise. */
   let win: [number, number] = [0, PAGE_SIZE - 1];
   let readingStale = false;
+  /** The cards a board shows now (`showRows`). */
+  let shownIds: ReadonlySet<string> = new Set();
+  /** Rows a board's notice re-read keeps for the cards shown that its columns' first cards may not reach. */
+  const shownReserve = () => {
+    if (!shownIds.size) return 0;
+    const held = new Set(confirmed.map((r) => r.id));
+    return Math.min(MAX_REREAD, [...shownIds].filter((id) => held.has(id)).length);
+  };
   /** The window the last notice's re-read covered (one viewport around it), at its epoch. */
   let covered: { epoch: number; lo: number; hi: number } | null = null;
   /**
@@ -885,7 +899,7 @@ export function createDbStore(dbId: string, deps: DbDeps, source?: ViewSource): 
     const perGroup = isGroupedBoard(board) ? perGroupOf(board) : 0;
     // A re-read reads each column as far as the most cards one holds (within the cap), so a card
     // entering between held cards shows in its place (review M3).
-    const cap = Math.min(MAX_PER_GROUP, Math.floor(MAX_NOTICE_ROWS / Math.max(1, groups.length)));
+    const cap = Math.min(MAX_PER_GROUP, Math.floor((MAX_NOTICE_ROWS - shownReserve()) / Math.max(1, groups.length)));
     const mostHeld = perGroup && !reset ? Math.max(0, ...groups.map((x) => confirmed.filter((r) => r.group === x.key).length)) : 0;
     const perColumn = perGroup && !reset ? Math.max(1, Math.min(cap, Math.max(perGroup, mostHeld))) : perGroup;
     const result = await deps.query(body(perGroup ? { per_group: perColumn } : {}));
@@ -918,7 +932,8 @@ export function createDbStore(dbId: string, deps: DbDeps, source?: ViewSource): 
       const firstKeys = new Set(first.map(entryKey));
       const columns = new Set(result.groups.map((x) => x.key));
       const extras = reset ? [] : confirmed.filter((r) => !firstKeys.has(entryKey(r)) && columns.has(r.group ?? ''));
-      const reread = [...new Set(extras.map((r) => r.id))].slice(0, Math.max(0, MAX_NOTICE_ROWS - first.length));
+      // The cards shown first (P5-R83 I2), then the others in column order.
+      const reread = [...new Set(extras.map((r) => r.id))].sort((a, b) => Number(shownIds.has(b)) - Number(shownIds.has(a))).slice(0, Math.max(0, MAX_NOTICE_ROWS - first.length));
       const { rows: fresh } = await readIds(reread);
       if (g !== gen) return false;
       const named = new Set(reread);
@@ -1172,12 +1187,15 @@ export function createDbStore(dbId: string, deps: DbDeps, source?: ViewSource): 
   /** Re-reads the stale rows within one viewport of the window, by id (one query at a time). */
   function readStaleNearWindow(max: number = MAX_IDS) {
     if (readingStale || staleRows.size === 0 || !running) return;
-    const ids = nearWindow((r) => staleRows.has(r.id), max);
+    // A board: its stale cards shown (it reports no list window, `showRows`).
+    const board = isGroupedBoard(activeView());
+    const ids = board ? [...shownIds].filter((id) => staleRows.has(id)).slice(0, max) : nearWindow((r) => staleRows.has(r.id), max);
     if (!ids.length) return;
     readingStale = true;
     const g = gen;
     const e = epoch;
     const w = win;
+    const sh = shownIds;
     /** A re-read landed meanwhile: this answer is dropped and the read runs again on the new stale set. */
     let dropped = false;
     void (async () => {
@@ -1189,7 +1207,11 @@ export function createDbStore(dbId: string, deps: DbDeps, source?: ViewSource): 
         placeRead(new Set(ids), fresh);
         // The view's total stays the pages' (an ids read's counts only the rows it names, Task 5).
         // While stale rows stay, the count held is not trusted: "Daha fazla yükle" settles them first.
-        if (cursor !== null) cursor = staleRows.size > 0 ? (gap ? cursorAfterHead(result.version) : cursorAt(dbId, confirmed.length, result.version)) : cursorAfterRows(result.version, trail);
+        if (board) {
+          // A card gone from its column (deleted, moved out) leaves it short of its count: its next cursor follows.
+          version = result.version;
+          groups = columnCursors(groups, result.version);
+        } else if (cursor !== null) cursor = staleRows.size > 0 ? (gap ? cursorAfterHead(result.version) : cursorAt(dbId, confirmed.length, result.version)) : cursorAfterRows(result.version, trail);
       } catch {
         // They stay stale; the next window change tries again.
       } finally {
@@ -1197,7 +1219,7 @@ export function createDbStore(dbId: string, deps: DbDeps, source?: ViewSource): 
         emit();
         // The window moved while this read ran, or a re-read replaced the stale set: the rows now
         // near the window are read too (review I2).
-        if (win !== w || dropped) readStaleNearWindow();
+        if (win !== w || shownIds !== sh || dropped) readStaleNearWindow();
       }
     })();
   }
@@ -1467,6 +1489,15 @@ export function createDbStore(dbId: string, deps: DbDeps, source?: ViewSource): 
       const c = covered;
       if (c && c.epoch === epoch && Math.abs(win[0] - c.lo) <= NOTICE_SLACK && Math.abs(win[1] - c.hi) <= NOTICE_SLACK) return;
       // The reader scrolled: what follows is their reading, not the notice's.
+      noticeBudget = Infinity;
+      readStaleNearWindow();
+    },
+    showRows(ids) {
+      const next = new Set(ids);
+      const added = [...next].some((id) => !shownIds.has(id));
+      shownIds = next;
+      // New cards came into view (the reader scrolled): what follows is their reading, not the notice's.
+      if (!added) return;
       noticeBudget = Infinity;
       readStaleNearWindow();
     },

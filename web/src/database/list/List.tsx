@@ -1,13 +1,14 @@
 import type { FullView, PropertyDef, Schema } from '@ernation/shared';
 import { ChevronDown, ChevronRight, FileText } from 'lucide-react';
-import { useMemo } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import type { Person } from '../../api';
 import { useLocale, useT } from '../../i18n';
 import { PageIcon } from '../../page/PageIcon';
 import { cellView, tagClass, type CellCtx } from '../cells';
 import { CellContent } from '../cells/ReadOnlyCell';
-import type { DbState, DbStore } from '../db-store';
+import { PAGE_SIZE, type DbState, type DbStore } from '../db-store';
 import { groupColor, useStoredSet } from '../table/TableGroups';
+import { useStoreWindow } from '../table/use-store-window';
 import { flatten } from '../table/virtual-rows';
 import { groupLabel } from '../views/GroupMenu';
 import '../board/board.css';
@@ -17,6 +18,9 @@ import '../board/board.css';
 // (collapsible, counts from the server) and sub-items (nested, flat or off, the view's
 // `table.sub_items`) as in the table (table/virtual-rows.ts `flatten`). A click opens the row as the
 // view says (`open_in`). The rows loaded so far are drawn; "Daha fazla yükle" reads the next page.
+// The lines in view tell the store their list indexes (`useStoreWindow`, as the table and the
+// gallery do; P5-R83 I2): a notice re-reads the rows near them, and a stale row scrolled to is read
+// again by id. The list is not virtual, so an IntersectionObserver finds the lines in view.
 
 export function List(props: {
   label: string;
@@ -55,10 +59,46 @@ export function List(props: {
   const chipsOf = props.properties.filter((p) => p.type !== 'title');
   const unloaded = state.gap ? state.gap.size : Math.max(0, state.total - state.rows.length);
 
+  // ---- the lines in view (items[start, end)) → the store's window ----
+  const listRef = useRef<HTMLUListElement>(null);
+  const [range, setRange] = useState({ start: 0, end: Math.min(items.length, 40) });
+  useEffect(() => {
+    const ul = listRef.current;
+    if (!ul || typeof IntersectionObserver === 'undefined') return;
+    const seen = new Set<number>();
+    let frame = 0;
+    const report = () => {
+      frame = 0;
+      if (!seen.size) return;
+      let lo = Infinity;
+      let hi = -Infinity;
+      for (const i of seen) {
+        lo = Math.min(lo, i);
+        hi = Math.max(hi, i);
+      }
+      setRange((r) => (r.start === lo && r.end === hi + 1 ? r : { start: lo, end: hi + 1 }));
+    };
+    const io = new IntersectionObserver((entries) => {
+      for (const e of entries) {
+        const i = Number((e.target as HTMLElement).dataset.index);
+        if (e.isIntersecting) seen.add(i);
+        else seen.delete(i);
+      }
+      if (!frame) frame = requestAnimationFrame(report);
+    });
+    for (const li of ul.querySelectorAll<HTMLElement>(':scope > li[data-index]')) io.observe(li);
+    return () => {
+      io.disconnect();
+      if (frame) cancelAnimationFrame(frame);
+    };
+  }, [items]);
+  // "Daha fazla yükle" loads the next page here (a limit for the window hook: it never loads by itself).
+  useStoreWindow(store, state, items, Math.min(range.start, items.length), Math.min(range.end, items.length), view.load_limit ?? PAGE_SIZE);
+
   return (
     <div className="db-list" data-testid="db-list">
-      <ul className="db-list-items" aria-label={props.label}>
-        {items.map((it) => {
+      <ul className="db-list-items" aria-label={props.label} ref={listRef}>
+        {items.map((it, index) => {
           if (it.kind === 'placeholder' || it.kind === 'end') return null;
           if (it.kind === 'group') {
             const prop = it.level === 0 ? groupProp : subProp;
@@ -67,7 +107,7 @@ export function List(props: {
             const color = groupColor(prop, by, it.group.key);
             const Chevron = it.collapsed ? ChevronRight : ChevronDown;
             return (
-              <li key={it.key} className={`db-list-group level-${it.level}`} data-testid="db-list-group" data-group={it.group.key}>
+              <li key={it.key} className={`db-list-group level-${it.level}`} data-testid="db-list-group" data-group={it.group.key} data-index={index}>
                 <button
                   type="button"
                   className="db-list-group-toggle"
@@ -91,7 +131,7 @@ export function List(props: {
             return v.kind === 'empty' || (v.kind === 'check' && !v.checked) ? [] : [{ p, v }];
           });
           return (
-            <li key={it.key} className="db-list-row" data-testid="db-list-row" data-row={r.id} style={it.depth ? { paddingLeft: it.depth * 24 } : undefined}>
+            <li key={it.key} className="db-list-row" data-testid="db-list-row" data-row={r.id} data-index={index} style={it.depth ? { paddingLeft: it.depth * 24 } : undefined}>
               {it.children ? (
                 <button
                   type="button"

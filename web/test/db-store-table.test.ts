@@ -421,3 +421,36 @@ describe('jump to the middle (P5-R83)', () => {
     store.stop();
   });
 });
+
+describe('a list reporting its window (P5-R83 I2)', () => {
+  it('a list with 300 rows loaded re-reads row 250 after it is scrolled into view following a notice, and at once when it is in view', async () => {
+    let onMessage: ((m: LiveMessage) => void) | null = null;
+    const query = server(1000);
+    const store = createDbStore(DB, { query, database: async () => info, connect: (cb) => ((onMessage = cb), () => (onMessage = null)), now: () => 5000, storage: memoryStorage() }, { viewId: null });
+    store.start();
+    await flush();
+    await store.loadMore();
+    await store.loadMore();
+    expect(store.getState().rows).toHaveLength(300);
+    const notice = async () => {
+      onMessage!({ t: 'changed' });
+      await vi.advanceTimersByTimeAsync(300);
+      await flush();
+    };
+    // In view at the top: row 250 is past the notice's re-read, stale.
+    store.setWindow(0, 30);
+    await notice();
+    expect(store.getState().staleRows.has('r250')).toBe(true);
+    // Scrolled to it: read by id.
+    store.setWindow(240, 270);
+    await flush();
+    expect(query.mock.calls.at(-1)![0].ids).toContain('r250');
+    expect(store.getState().staleRows.has('r250')).toBe(false);
+    // While it is in view, the next notice re-reads it with the first page.
+    const n = query.mock.calls.length;
+    await notice();
+    expect(query.mock.calls.slice(n).some(([b]) => b.ids?.includes('r250'))).toBe(true);
+    expect(store.getState().staleRows.has('r250')).toBe(false);
+    store.stop();
+  });
+});

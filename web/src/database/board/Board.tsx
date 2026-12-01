@@ -31,6 +31,8 @@ import './board.css';
 // - Columns move by dragging their header (`edit`): the view's manual order (`sort: 'manual'`).
 // - Card previews (card-preview.ts): cover, first image of a files property, or the start of the
 //   body from one batched previews call per window of cards coming into view.
+// - The cards in view go to the store (`showRows`, P5-R83 I2): a notice re-reads them first, and a
+//   card left stale by a notice's 300-row bound is read again by id once it comes into view.
 
 type Drag = { key: string; id: string; x: number; y: number; dx: number; dy: number; width: number; over: DropOver | null };
 type ColumnDrag = { key: string; x: number; index: number | null };
@@ -129,6 +131,32 @@ export function Board(props: {
     for (const card of el.querySelectorAll<HTMLElement>('.board-cells .board-card[data-row]')) seen.observe(card);
     return () => seen.disconnect();
   }, [contentPreview, loader, state.rows]);
+
+  // ---- the cards in view → the store (P5-R83 I2): a stale card shown is read again by id ----
+  useEffect(() => {
+    const el = root.current;
+    if (!el || typeof IntersectionObserver === 'undefined') return;
+    const inView = new Set<string>();
+    let frame = 0;
+    const report = () => {
+      frame = 0;
+      store.showRows(inView);
+    };
+    const seen = new IntersectionObserver((entries) => {
+      for (const e of entries) {
+        const id = (e.target as HTMLElement).dataset.row;
+        if (!id) continue;
+        if (e.isIntersecting) inView.add(id);
+        else inView.delete(id);
+      }
+      if (!frame) frame = requestAnimationFrame(report);
+    });
+    for (const card of el.querySelectorAll<HTMLElement>('.board-cells .board-card[data-row]')) seen.observe(card);
+    return () => {
+      seen.disconnect();
+      if (frame) cancelAnimationFrame(frame);
+    };
+  }, [store, state.rows]);
 
   // ---- moves ----
   const [announce, setAnnounce] = useState('');
