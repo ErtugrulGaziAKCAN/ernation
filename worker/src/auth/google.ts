@@ -3,9 +3,9 @@ import { getCookie } from 'hono/cookie';
 import type { AppEnv } from '../env';
 import { decodeBase64url, fromBase64url, randomToken, sha256, textEqual, toBase64url } from './crypto';
 import type { GoogleRefusal } from '@ernation/shared';
-import { cleanName, errorBody, normalizeEmail, type Role } from './http';
+import { cleanName, normalizeEmail, type Role } from './http';
 import { ACTIVE_USERS, BOOTSTRAP, claimInviteForNewUser } from './invites';
-import { desktopRefusal, setDesktopFlowCookie } from './desktop';
+import { authPage, cancelledPage, cancelLookup, desktopRefusal, setDesktopFlowCookie } from './desktop';
 import { newSession, setSessionCookie } from './session';
 import { createPendingUser } from './signup';
 
@@ -57,15 +57,19 @@ const redirectUri = (c: Context) => `${new URL(c.req.url).origin}/auth/google/ca
  * own random state, which the browser hands back to the app with the one-time
  * code (auth/desktop.ts), so the app only redeems a code it asked for.
  */
-type Flow = { state: string; nonce: string; verifier: string; next: string; dstate: string | null };
+type Flow = { state: string; nonce: string; verifier: string; next: string; dstate: string | null; errorLink: boolean };
 
-/** The ern_oauth cookie: state.nonce.verifier.base64url(next), plus .dstate for the desktop app. */
+/**
+ * The ern_oauth cookie: state.nonce.verifier.base64url(next), plus .dstate for
+ * the desktop app, plus .e when that shell takes refusals over ernation:// (start?derror=1).
+ */
 function readFlow(raw: string | undefined): Flow | null {
   const parts = raw?.split('.');
-  if (parts?.length !== 4 && parts?.length !== 5) return null;
-  const [state, nonce, verifier, next, dstate] = parts as [string, string, string, string, string | undefined];
+  if (!parts || parts.length < 4 || parts.length > 6) return null;
+  const [state, nonce, verifier, next, dstate, e] = parts as [string, string, string, string, string | undefined, string | undefined];
   if (!fromBase64url(state, 32) || !fromBase64url(nonce, 32) || !fromBase64url(verifier, 32)) return null;
   if (dstate !== undefined && !fromBase64url(dstate, 32)) return null;
+  if (e !== undefined && e !== 'e') return null;
   const nextBytes = decodeBase64url(next, Math.ceil((MAX_NEXT * 4) / 3));
   if (!nextBytes) return null;
   let text: string;
@@ -74,7 +78,7 @@ function readFlow(raw: string | undefined): Flow | null {
   } catch {
     return null;
   }
-  return { state, nonce, verifier, next: safeNext(text), dstate: dstate ?? null };
+  return { state, nonce, verifier, next: safeNext(text), dstate: dstate ?? null, errorLink: e === 'e' };
 }
 
 google.get('/start', async (c) => {
@@ -85,6 +89,8 @@ google.get('/start', async (c) => {
   const dstate = c.req.query('desktop') === '1' ? (c.req.query('dstate') ?? '') : null;
   // This runs in the system browser: a sign-in page with a message, not raw JSON.
   if (dstate !== null && !fromBase64url(dstate, 32)) return c.redirect('/login?error=google-hata', 302);
+  // A shell that shows refusals itself says so (desktop/src/signin.js); older shells send nothing.
+  const errorLink = dstate !== null && c.req.query('derror') === '1';
   const state = randomToken();
   const nonce = randomToken();
   const verifier = randomToken();
@@ -100,7 +106,7 @@ google.get('/start', async (c) => {
     code_challenge_method: 'S256',
     prompt: 'select_account',
   });
-  const value = `${state}.${nonce}.${verifier}.${toBase64url(enc.encode(next))}${dstate ? `.${dstate}` : ''}`;
+  const value = `${state}.${nonce}.${verifier}.${toBase64url(enc.encode(next))}${dstate ? `.${dstate}` : ''}${errorLink ? '.e' : ''}`;
   c.header('Set-Cookie', `${OAUTH_COOKIE}=${value}; ${OAUTH_ATTRS}; Max-Age=${OAUTH_MAX_AGE_S}`, { append: true });
   return c.redirect(`${AUTH_URL}?${q}`, 302);
 });
@@ -115,14 +121,22 @@ google.get('/callback', async (c) => {
   // The flow cookie is single-use: every answer from here clears it.
   c.header('Set-Cookie', `${OAUTH_COOKIE}=; ${OAUTH_ATTRS}; Max-Age=0`, { append: true });
   const flow = readFlow(getCookie(c, OAUTH_COOKIE));
-  // A desktop flow hands the refusal back to the waiting app (auth/desktop.ts); a web flow shows it on the sign-in page.
-  const refuse = (code: Refusal) => (flow?.dstate ? desktopRefusal(c, code, flow.dstate) : c.redirect(`/login?error=${code}`, 302));
+  // A desktop flow of a shell that asked for it hands the refusal back to the waiting app
+  // (auth/desktop.ts); any other flow shows it on the sign-in page.
+  const refuse = (code: Refusal) =>
+    flow?.dstate && flow.errorLink ? desktopRefusal(c, code, flow.dstate) : c.redirect(`/login?error=${code}`, 302);
   // No readable flow cookie: its 10 minutes ran out (or it never came back); start over from sign-in.
   if (!flow) return refuse('google-suresi-doldu');
   const state = c.req.query('state');
-  // A live flow whose state does not match is not ours to continue (CSRF or a stale tab): a plain 400.
+  // A live flow whose state does not match is not ours to continue (CSRF, or a stale tab after a
+  // newer sign-in started in this browser): a 400 page, handed to no one.
   if (!state || !(await textEqual(state, flow.state))) {
-    return c.json(errorBody('google_request_invalid'), 400);
+    return authPage(c, 400, {
+      tr: 'Bu Google girişi artık geçerli değil: yerine yenisi başlatıldı ya da süresi doldu. Yeniden dene.',
+      en: 'This Google sign-in is no longer valid: a newer one was started, or it expired. Try again.',
+      href: '/login',
+      link: { tr: 'Giriş yap', en: 'Log in' },
+    });
   }
   if (c.req.query('error') !== undefined) return refuse('google-iptal');
   const clientId = c.env.GOOGLE_CLIENT_ID;
@@ -140,7 +154,7 @@ google.get('/callback', async (c) => {
 
   const db = c.env.DB;
   const now = Date.now();
-  const [jwksRow, userRes, inviteRes] = await db.batch<Record<string, unknown>>([
+  const [jwksRow, userRes, inviteRes, cancelRes] = await db.batch<Record<string, unknown>>([
     db.prepare('SELECT value FROM meta WHERE key = ?').bind(JWKS_META),
     db.prepare('SELECT id, email, name, role, google_sub, disabled_at, status, signup_via FROM users WHERE email = ?').bind(email),
     // Several live invites for one email: the widest role wins (a later guest
@@ -153,7 +167,10 @@ google.get('/callback', async (c) => {
                 expires_at DESC, token_hash
        LIMIT 1`,
     ).bind(email, now, BOOTSTRAP),
+    // A desktop attempt the app gave up on (Vazgeç, Tekrar dene, its wait ran out) signs nothing in.
+    ...(flow.dstate ? [await cancelLookup(db, flow.dstate, now)] : []),
   ]);
+  if (cancelRes?.results.length) return cancelledPage(c);
   const claims = await verifyIdToken(db, jwt, jwksRow?.results[0]?.value, clientId, flow.nonce, now);
   if (!claims) return refuse('google-hata');
   // Only a literal true: a string "true" or a missing claim is not verified.

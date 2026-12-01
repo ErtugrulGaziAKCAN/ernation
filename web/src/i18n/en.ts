@@ -97,7 +97,6 @@ export const en: Messages = {
     no_password: 'Your account has no password to remove.',
     google_required: 'To remove your password, your account needs a linked Google account.',
     account_session_required: 'Log in to do this; an access token isn’t enough.',
-    google_request_invalid: 'The Google sign-in request is invalid. Try again.',
     handoff_invalid: 'The sign-in link has expired; try again.',
 
     // Access tokens
