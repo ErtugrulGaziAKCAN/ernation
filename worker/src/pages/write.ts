@@ -6,6 +6,7 @@ import {
   checkLevel, hasFullSql, pageAccess, rankOf, rankOnPageSql, teamspaceRankSql, UUID, type PageAccess,
 } from '../acl/acl';
 import { bumpSeq, changeRows, insertChangesSql } from '../changes';
+import { bumpDatabasesSql, databasesChangedSql, STAMP_ROWS } from '../databases/bypass';
 import { unwrap } from '../databases/result';
 import { callerOf, workspace } from '../databases/stub';
 import type { Env } from '../env';
@@ -440,26 +441,27 @@ function checkRowLock(access: PageAccess): void {
   if (access.page.kind === 'row' && access.page.locked && access.level !== 'full') fail(409, 'page_locked');
 }
 
-/** A change row's kind for page `p` trashed or restored: 'row' for rows (not in the sidebar). */
-const rowOr = (p: string, kind: string) => `CASE WHEN ${p}.kind = 'row' THEN 'row' ELSE '${kind}' END`;
-
 /**
  * DELETE /api/pages/:id: the page and its whole subtree (rows and pages with
  * their own permissions included) go to the trash with one timestamp; grants
  * are untouched. `full`; a row needs `edit_content` (P4-R14). One D1 call.
  * A row goes through the Workspace DO (`trashRow`: its sub-items go with it,
- * Plan 4 Task 9), so this batch leaves rows alone.
+ * Plan 4 Task 9), so this batch leaves rows alone. The rows of a database in
+ * the subtree move with its version once and log one `row` change per
+ * database, not one per row (databases/bypass.ts, P4-R83 I2).
  */
 export async function trashPage(db: D1Database, me: AuthUser, id: string, env?: Env) {
   const now = Date.now();
   const { access, extra } = await pageAccess(db, me, id, [
     db.prepare(`UPDATE pages SET trashed_at = ?3 WHERE id = ?1 AND trashed_at IS NULL AND kind <> 'row' AND ${TRASH_RIGHT(false)}`).bind(id, me.id, now),
+    db.prepare(`${SUBTREE} ${bumpDatabasesSql('SELECT id FROM sub', 'EXISTS (SELECT 1 FROM pages r WHERE r.id = ?1 AND r.trashed_at = ?2)')}`).bind(id, now),
     db.prepare(
-      `${DESCENDANTS} UPDATE pages SET trashed_at = ?2 WHERE id IN (SELECT id FROM sub) AND trashed_at IS NULL
+      `${DESCENDANTS} UPDATE pages SET trashed_at = ?2, ${STAMP_ROWS} WHERE id IN (SELECT id FROM sub) AND trashed_at IS NULL
          AND EXISTS (SELECT 1 FROM pages r WHERE r.id = ?1 AND r.trashed_at = ?2)`,
     ).bind(id, now),
     db.prepare(`${SUBTREE} ${insertChangesSql(
-      `SELECT p.id AS page_id, ${rowOr('p', 'trash')} AS kind, p.acl_id, ?2 AS actor_id, ?3 AS at FROM pages p WHERE p.id IN (SELECT id FROM sub) AND p.trashed_at = ?3`,
+      `SELECT p.id AS page_id, 'trash' AS kind, p.acl_id, ?2 AS actor_id, ?3 AS at FROM pages p WHERE p.id IN (SELECT id FROM sub) AND p.trashed_at = ?3 AND p.kind <> 'row'
+       UNION ALL ${databasesChangedSql('SELECT id FROM sub', '?2', '?3', 'd.trashed_at = ?3')}`,
       me,
     )}`).bind(id, me.id, now),
     bumpSeq(db),
@@ -480,6 +482,7 @@ export async function trashPage(db: D1Database, me: AuthUser, id: string, env?: 
  * P4-R14); the parent must not be in the trash. Restoring a live page changes
  * nothing. One D1 call. A row comes back through the Workspace DO
  * (`restoreRow`, with the sub-items trashed with it), so this batch leaves rows alone.
+ * A database's rows come back as they went (databases/bypass.ts, P4-R83 I2).
  */
 export async function restorePage(
   db: D1Database,
@@ -493,18 +496,22 @@ export async function restorePage(
     `(${r}.parent_kind IN ('page', 'database') AND EXISTS (SELECT 1 FROM pages pp WHERE pp.id = ${r}.parent_id AND pp.trashed_at IS NOT NULL))`;
   const guard = `EXISTS (SELECT 1 FROM pages r WHERE r.id = ?1 AND r.kind <> 'row' AND r.trashed_at IS NOT NULL AND NOT ${parentTrashed('r')})
     AND ${TRASH_RIGHT(true)}`;
+  // `+c.trashed_at` keeps the walk on the parent index: on the trashed_at index it read every page of
+  // the stamp per page (a 3,000-row database: 9 M rows read per statement, P4-R83 I2).
   const trashedWith = `WITH RECURSIVE sub(id) AS (
       SELECT ?1
-      UNION SELECT c.id FROM pages c JOIN sub ON c.parent_id = sub.id AND c.parent_kind IN ('page', 'database') WHERE c.trashed_at = ${stamp})`;
+      UNION SELECT c.id FROM pages c JOIN sub ON c.parent_id = sub.id AND c.parent_kind IN ('page', 'database') WHERE +c.trashed_at = ${stamp})`;
   const now = Date.now();
   const { access, extra } = await pageAccess(db, me, id, [
     db.prepare(`SELECT ${parentTrashed('p')} AS parent_trashed FROM pages p WHERE p.id = ?1`).bind(id),
     db.prepare(`${trashedWith} ${insertChangesSql(
-      `SELECT p.id AS page_id, ${rowOr('p', 'restore')} AS kind, p.acl_id, ?2 AS actor_id, ?3 AS at FROM pages p
-       WHERE p.id IN (SELECT id FROM sub) AND p.trashed_at = ${stamp} AND ${guard}`,
+      `SELECT p.id AS page_id, 'restore' AS kind, p.acl_id, ?2 AS actor_id, ?3 AS at FROM pages p
+       WHERE p.id IN (SELECT id FROM sub) AND p.trashed_at = ${stamp} AND p.kind <> 'row' AND ${guard}
+       UNION ALL ${databasesChangedSql('SELECT id FROM sub', '?2', '?3', `d.trashed_at = ${stamp} AND ${guard}`)}`,
       me,
     )}`).bind(id, me.id, now),
-    db.prepare(`${trashedWith} UPDATE pages SET trashed_at = NULL WHERE id IN (SELECT id FROM sub) AND id <> ?1 AND trashed_at = ${stamp} AND ${guard}`)
+    db.prepare(`${trashedWith} ${bumpDatabasesSql('SELECT id FROM sub', guard)}`).bind(id, me.id),
+    db.prepare(`${trashedWith} UPDATE pages SET trashed_at = NULL, ${STAMP_ROWS} WHERE id IN (SELECT id FROM sub) AND id <> ?1 AND trashed_at = ${stamp} AND ${guard}`)
       .bind(id, me.id),
     db.prepare(`UPDATE pages SET trashed_at = NULL WHERE id = ?1 AND ${guard}`).bind(id, me.id),
     bumpSeq(db),
@@ -518,7 +525,7 @@ export async function restorePage(
     if (!env) throw new Error('restorePage: a row needs env');
     return unwrap(await workspace(env).restoreRow(callerOf(me), id));
   }
-  if (!wrote(extra[3])) fail(409, 'page_conflict');
+  if (!wrote(extra[4])) fail(409, 'page_conflict');
   onRestored?.({ id: page.id, title: page.title, kind: page.kind, parent: { kind: page.parent_kind, id: page.parent_id } });
   return { ok: true };
 }
@@ -638,10 +645,14 @@ export async function movePage(
         ${enteringPrivate ? `AND NOT ${BELOW_NOT_FULL}` : ''}`, p),
   ];
   if (newAcl !== oldAcl) {
+    // Rows move with their database's version once (databases/bypass.ts, P4-R83 I2); the sidebar
+    // has no rows, so they get no `gone` or `move` rows of their own (one `row` row per database below).
+    // `+acl_id` keeps SQLite on the walk, not the acl_id index (that plan read ~3,700 rows per row).
     stmts.push(
       prep(db, `${INH} ${changed(`SELECT id AS page_id, 'gone' AS kind, acl_id, ?2 AS actor_id, ?3 AS at FROM pages
-        WHERE id IN (SELECT id FROM inh) AND acl_id = ?7 AND ${MARK}`)}`, p),
-      prep(db, `${INH} UPDATE pages SET acl_id = ?8 WHERE id IN (SELECT id FROM inh) AND acl_id = ?7 AND ${MARK}`, p),
+        WHERE id IN (SELECT id FROM inh) AND +acl_id = ?7 AND kind <> 'row' AND ${MARK}`)}`, p),
+      prep(db, `${INH} ${bumpDatabasesSql('SELECT id FROM inh', MARK)}`, p),
+      prep(db, `${INH} UPDATE pages SET acl_id = ?8, ${STAMP_ROWS} WHERE id IN (SELECT id FROM inh) AND +acl_id = ?7 AND ${MARK}`, p),
     );
   }
   if (crossSpace) stmts.push(prep(db, `${SUBTREE} UPDATE pages SET space_kind = ?9, space_id = ?10 WHERE id IN (SELECT id FROM sub) AND ${MARK}`, p));
@@ -678,11 +689,12 @@ export async function movePage(
       prep(db, `${SUBTREE} UPDATE acl_grants SET level = 'none' WHERE principal = 'w' AND level <> 'none' AND acl_id IN (${CUSTOM}) AND ${MARK}`, p),
     );
   }
-  // A move row for every page whose place, ACL or space changed.
+  // A move row for every page whose place, ACL or space changed; one `row` row per database whose rows did.
   const moved = crossSpace ? `${SUBTREE} SELECT id FROM sub` : newAcl !== oldAcl ? `${INH} SELECT id FROM inh` : `SELECT ?1 AS id`;
+  const rowsMoved = crossSpace || newAcl !== oldAcl ? ` UNION ALL ${databasesChangedSql(moved, '?2', '?3', MARK)}` : '';
   stmts.push(
     prep(db, changed(`SELECT p.id AS page_id, 'move' AS kind, p.acl_id, ?2 AS actor_id, ?3 AS at FROM pages p
-      WHERE p.id IN (${moved}) AND ${MARK}`), p),
+      WHERE p.id IN (${moved}) AND p.kind <> 'row' AND ${MARK}${rowsMoved}`), p),
     bumpSeq(db),
     pageSelect(db, id, me.id),
   );

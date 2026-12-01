@@ -750,10 +750,11 @@ describe('row freshness (0018 triggers)', () => {
     const restore = await writtenBy('POST', `/api/pages/${db}/restore`, ali, {});
     expect(restore.status).toBe(200);
     // Measured (spec §12). Each fired trigger adds 3 rows written (the databases row, the row's dbv,
-    // its pages_rows_dbv entry): a row-body copy is 6 instead of a page's 3; the trash and restore of
-    // a database with 501 rows write ~7 rows per row (its trashed_at with two indexes, a 'trash'
-    // change row with its index, and the trigger's 3).
-    expect({ created: created.written, copy, trash: trash.written, restore: restore.written }).toEqual({ created: 0, copy: 6, trash: 3513, restore: 3514 });
+    // its pages_rows_dbv entry): a row-body copy is 6 instead of a page's 3. The trash and restore of
+    // a database with 501 rows keep the trigger off (P4-R83 I2: the version moves once, each row is
+    // stamped in the same statement) and write ~3 rows per row (trashed_at with its index, the
+    // pages_rows_dbv entry) and one `row` change row for the database; before, ~7 (3,513 and 3,514).
+    expect({ created: created.written, copy, trash: trash.written, restore: restore.written }).toEqual({ created: 0, copy: 6, trash: 1512, restore: 1513 });
   });
 
   it('a row title PATCH moves databases.version and the row’s dbv; rows under a page without a databases row still insert', async () => {

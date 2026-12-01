@@ -339,8 +339,9 @@ describe('D1 rows of database rows (Plan 4 Task 6, spec §12)', () => {
     const res = await worker.fetch(new Request(`${ORIGIN}/api/pages/${other}`, { method: 'DELETE', headers: { cookie: owner.cookie } }), { ...env, DB: counting.db } as never, ctx);
     await waitOnExecutionContext(ctx);
     expect(res.status).toBe(200);
-    // Recorded in spec §12 (± 10 %): 6 for the copy; 3,506 for the trash (per row: its trashed_at with
-    // two indexes, a 'row' change row with its index, and the trigger's 3).
+    // Recorded in spec §12 (± 10 %): 6 for the copy; 1,509 for the trash (per row: its trashed_at with
+    // its index and the pages_rows_dbv entry; one `row` change row for the database, P4-R83 I2; before,
+    // 3,506 with a change row per row and the trigger's 3).
     expect(copying.rowsWritten()).toBe(6);
     expect(counting.rowsWritten()).toBeGreaterThanOrEqual(Math.floor(TRASH_500 * 0.9));
     expect(counting.rowsWritten()).toBeLessThanOrEqual(Math.ceil(TRASH_500 * 1.1));
@@ -348,4 +349,89 @@ describe('D1 rows of database rows (Plan 4 Task 6, spec §12)', () => {
 });
 
 /** Rows written by trashing a database with 500 rows (measured, spec §12). */
-const TRASH_500 = 3506;
+const TRASH_500 = 1509;
+
+describe('Plan 1–3 subtree writers on a database’s rows (P4-R83 I2, spec §12)', () => {
+  /** A database at the top of the closed teamspace with `n` rows, inserted as the fixture's are. */
+  async function bigDb(n: number): Promise<string> {
+    const db = await insertPage({ title: `Büyük ${n}`, createdBy: owner.id, teamspace: arsiv });
+    await env.DB.batch([
+      env.DB.prepare(`UPDATE pages SET kind = 'database' WHERE id = ?`).bind(db),
+      env.DB.prepare(`INSERT INTO databases (page_id, schema) VALUES (?, ?)`).bind(db, TITLE_ONLY),
+      env.DB.prepare(
+        `WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < ?1)
+         INSERT INTO pages (id, parent_id, parent_kind, kind, space_kind, space_id, acl_id, title, search_title, search_body, created_by, created_at, edited_by, edited_at)
+         SELECT ${uuidSql}, ?2, 'database', 'row', 'teamspace', ?3, ?4, 'Satır ' || i, 'satir ' || i, '', ?5, ?6, ?5, ?6 FROM n`,
+      ).bind(n, db, arsiv, `t:${arsiv}`, owner.id, Date.now()),
+    ]);
+    return db;
+  }
+  /** Rows written and read by one request through the real Worker. */
+  async function measured(method: string, path: string, who: Who, body?: unknown) {
+    const counting = countingDb(env.DB);
+    const ctx = createExecutionContext();
+    const res = await worker.fetch(
+      new Request(ORIGIN + path, {
+        method, headers: { cookie: who.cookie, ...(body !== undefined ? { 'content-type': 'application/json' } : {}) }, body: body === undefined ? undefined : JSON.stringify(body),
+      }),
+      { ...env, DB: counting.db } as never,
+      ctx,
+    );
+    await waitOnExecutionContext(ctx);
+    expect(res.status, await res.clone().text()).toBe(200);
+    return { written: counting.rowsWritten(), read: counting.rowsRead() };
+  }
+  const version = async (db: string) => (await env.DB.prepare('SELECT version FROM databases WHERE page_id = ?').bind(db).first<number>('version'))!;
+  const total = async (db: string, who: Who) => {
+    const res = await send('POST', `/api/databases/${db}/query`, who, { page_size: 1, tz: 'Europe/Istanbul', locale: 'tr', week_start: 'monday' });
+    return res.status === 200 ? ((await res.json()) as { total: number }).total : res.status;
+  };
+  const rowChanges = async (since: number) =>
+    (await env.DB.prepare(`SELECT page_id, kind FROM changes WHERE seq > ? AND page_id IN (SELECT id FROM pages WHERE kind = 'row')`).bind(since).all()).results.length;
+
+  for (const n of [500, 3000]) {
+    it(`share, reset, move, trash and restore of a ${n}-row database move its version once each, keep the DO’s ACLs right and write ~3–4 rows a row`, async () => {
+      const db = await bigDb(n);
+      const guest = others[2]!;
+      // The DO holds the rows with the teamspace's ACL.
+      expect(await total(db, owner)).toBe(n);
+      expect(await total(db, guest)).toBe(404);
+      const out: Record<string, { written: number; read: number }> = {};
+      const steps: [string, string, string, unknown?][] = [
+        ['share', 'PUT', `/api/pages/${db}/share`, { principal: `u:${guest.id}`, level: 'view' }],
+        ['reset', 'POST', `/api/pages/${db}/share/reset`, {}],
+        ['move', 'POST', `/api/pages/${db}/move`, { parent: { kind: 'teamspace', id: genel } }],
+        ['trash', 'DELETE', `/api/pages/${db}`],
+        ['restore', 'POST', `/api/pages/${db}/restore`, {}],
+      ];
+      const seq = await top();
+      for (const [name, method, path, body] of steps) {
+        const v = await version(db);
+        out[name] = await measured(method, path, owner, body);
+        // One version for the whole subtree, not one per row (the 0018 trigger stays off).
+        expect(await version(db), name).toBe(v + 1);
+        if (name === 'share') expect(await total(db, guest)).toBe(n);
+        if (name === 'reset') expect(await total(db, guest)).toBe(404);
+        // Moved into the open teamspace: everyone there reads every row (the DO re-read their ACLs).
+        if (name === 'move') expect(await total(db, guest)).toBe(n);
+        if (name === 'restore') expect(await total(db, owner)).toBe(n);
+      }
+      // No change row per row: one `row` row on the database per write.
+      expect(await rowChanges(seq)).toBe(0);
+      expect((await env.DB.prepare(`SELECT COUNT(*) AS n FROM changes WHERE seq > ? AND page_id = ? AND kind = 'row'`).bind(seq, db).first<number>('n'))).toBe(5);
+      const recorded = n === 500 ? SUBTREE_500 : SUBTREE_3000;
+      for (const [name, v] of Object.entries(out)) {
+        const r = recorded[name as keyof typeof recorded];
+        expect(v.written, name).toBeLessThanOrEqual(Math.ceil(r.written * 1.1));
+        expect(v.read, name).toBeLessThanOrEqual(Math.ceil(r.read * 1.1));
+      }
+    }, 60_000);
+  }
+});
+
+/** Rows written by each subtree writer on a 500- and a 3,000-row database (measured, spec §12, P4-R83 I2). */
+// Before (the trigger per row, one change row per row): 500 rows wrote 2,523 / 2,520 / 5,013 / 3,506 /
+// 3,507; 3,000 rows 15,023 / 15,020 / 30,013 / 21,006 / 21,007, and a planner trap read 15 M / 15 M /
+// 25 M / 56 k / 18 M rows (an automatic index on the walk); now ~15–42 reads a row.
+const SUBTREE_500 = { share: { written: 1527, read: 7600 }, reset: { written: 1524, read: 8608 }, move: { written: 2016, read: 24079 }, trash: { written: 1509, read: 10267 }, restore: { written: 1510, read: 8640 } };
+const SUBTREE_3000 = { share: { written: 9027, read: 45100 }, reset: { written: 9024, read: 51108 }, move: { written: 12016, read: 127581 }, trash: { written: 9009, read: 53268 }, restore: { written: 9010, read: 51140 } };
