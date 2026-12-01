@@ -10,7 +10,7 @@ import { ok, refuse, type DbResult } from './result';
 import { countWrites } from './count-writes';
 import { createRows, reconcile, writeValues, type AgentWrite, type RowsCtx } from './rows';
 import { moveRows } from './moves';
-import { formFreeAt, submitForm } from './forms';
+import { FORM_ROWS_PER_HOUR, formFreeAt, submitForm } from './forms';
 import { updateSchema, type View } from './schema-ops';
 import { createLinkedView, updateViews, type NewLink, type ViewsTarget } from './views';
 import type { Caller } from './stub';
@@ -79,6 +79,8 @@ export class Workspace extends DurableObject {
   lastDuplicate: DuplicateStats | null = null;
   /** D1 rows a person's duplicates may write in an hour (DUPLICATE_ROWS_PER_HOUR, P4-R83 I3; tests lower it). */
   duplicateRowsPerHour = DUPLICATE_ROWS_PER_HOUR;
+  /** D1 rows a person's form submissions may write in an hour (FORM_ROWS_PER_HOUR, P5-R69). */
+  formRowsPerHour = FORM_ROWS_PER_HOUR;
   /** The formula steps each call may spend across its rows (FORMULA_CALL_STEPS, P4-R83; tests lower it). */
   callSteps = FORMULA_CALL_STEPS;
 
@@ -97,14 +99,16 @@ export class Workspace extends DurableObject {
     ctx.storage.sql.exec('CREATE INDEX IF NOT EXISTS form_log_actor ON form_log (actor, at)');
   }
 
-  /** 429 form_rate_limited once `by` submitted FORMS_PER_MINUTE forms in a minute or FORMS_PER_HOUR in an hour; Retry-After: when they may again. */
+  /**
+   * 429 form_rate_limited once `by` submitted FORMS_PER_MINUTE forms in a minute, FORMS_PER_HOUR in
+   * an hour, or forms that wrote formRowsPerHour D1 rows in an hour (P5-R69); Retry-After: when they may again.
+   */
   private formRefusal(by: Caller): DbResult<never> | null {
     const now = Date.now();
-    const times = this.ctx.storage.sql
-      .exec<{ at: number }>('SELECT at FROM form_log WHERE actor = ? AND at > ? ORDER BY at', by.id, now - HOUR_MS)
-      .toArray()
-      .map((r) => r.at);
-    const free = formFreeAt(times, now);
+    const log = this.ctx.storage.sql
+      .exec<{ at: number; rows: number }>('SELECT at, rows FROM form_log WHERE actor = ? AND at > ? ORDER BY at', by.id, now - HOUR_MS)
+      .toArray();
+    const free = formFreeAt(log, now, this.formRowsPerHour);
     if (free === null) return null;
     return { ...refuse(429, 'form_rate_limited'), headers: { 'Retry-After': String(Math.max(1, Math.ceil((free - now) / 1000))) } };
   }

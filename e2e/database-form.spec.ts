@@ -80,16 +80,23 @@ test('the owner builds a form with a required Durum and a conditional "Neden?" s
   await saved;
 
   saved = viewsSaved(owner);
-  await card(owner, 'Durum').getByRole('switch', { name: 'Zorunlu' }).check();
+  // Each card's controls are named by their question (review M3).
+  await card(owner, 'Durum').getByRole('switch', { name: 'Zorunlu: Durum' }).check();
   await saved;
 
   // "Neden?" is the last question: its condition reads the earlier Durum.
   await card(owner, 'Neden?').getByRole('button', { name: 'Şu durumda göster…' }).click();
   const menu = owner.getByRole('dialog', { name: 'Şu durumda göster…' });
-  saved = viewsSaved(owner);
+  // Choosing the question saves nothing: a condition with no answer is never stored (review M1).
+  let patches = 0;
+  const count = (r: import('@playwright/test').Request) => {
+    if (r.method() === 'PATCH' && new URL(r.url()).pathname === `/api/databases/${db}/views`) patches++;
+  };
+  owner.on('request', count);
   await menu.getByTestId('form-condition-question').selectOption({ label: 'Durum' });
-  await saved;
   await expect(menu.getByText('Şu yanıtlardan biri seçilirse')).toBeVisible();
+  expect(patches).toBe(0);
+  owner.off('request', count);
   saved = viewsSaved(owner);
   await menu.getByRole('checkbox', { name: 'Engelli' }).check();
   await saved;
@@ -147,12 +154,17 @@ test('the member fills it: submit without the required answer shows the error; w
   await member.getByRole('button', { name: 'Gönder', exact: true }).click();
   await expect(question(member, 'Durum').getByText('Bu soru zorunlu.')).toBeVisible();
   expect(sent).toBe(0);
+  // The focus is on the question's control, which is described by "Zorunlu" and the error (review M2).
+  const durum = question(member, 'Durum').getByTestId('db-cell-value');
+  await expect(durum).toBeFocused();
+  await expect(durum).toHaveAccessibleDescription('Zorunlu Bu soru zorunlu.');
 
   await choose(member, 'Durum', 'Engelli');
   await expect(question(member, 'Durum').getByText('Bu soru zorunlu.')).toHaveCount(0);
   await member.getByRole('button', { name: 'Gönder', exact: true }).click();
   // "Neden?" showed and is not required: the answer goes.
   await expect(member.getByTestId('form-done')).toHaveText(/Yanıtınız gönderildi\./);
+  await expect(member.getByTestId('form-done')).toBeFocused();
   expect(sent).toBe(1);
   await expect(member.getByRole('button', { name: 'Başka bir yanıt gönder' })).toBeVisible();
 
@@ -175,5 +187,7 @@ test('"Başka bir yanıt gönder" starts an empty form', async () => {
   await member.getByRole('button', { name: 'Gönder', exact: true }).click();
   await member.getByRole('button', { name: 'Başka bir yanıt gönder' }).click();
   await expect(question(member, 'Durum').getByTestId('db-cell-value')).not.toContainText('Sürüyor');
+  // The focus comes back to the first question.
+  await expect(question(member, 'Ad').getByTestId('db-cell-value')).toBeFocused();
   await expect(member.getByRole('button', { name: 'Gönder', exact: true })).toBeVisible();
 });

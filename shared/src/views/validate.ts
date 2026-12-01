@@ -432,6 +432,29 @@ function pruneView(schema: Schema, props: Map<string, PropertyDef>, view: FullVi
   return out;
 }
 
+/**
+ * What of a stored form still validates (Task 8 review M5): each text that passes (else its
+ * default) and each question that passes after the ones kept before it, in order. Never the
+ * default form's questions: a submission must not answer properties the owner never asked.
+ */
+function salvageForm(schema: Schema, v: unknown): FormSettings {
+  const props = new Map(schema.properties.map((p) => [p.id, p]));
+  const o = isObj(v) ? v : {};
+  const attempt = (x: Record<string, unknown>): FormSettings | null => {
+    try {
+      return form(x, schema, props);
+    } catch (e) {
+      if (e instanceof Invalid) return null;
+      throw e;
+    }
+  };
+  const base: Record<string, unknown> = { questions: [] };
+  for (const k of ['title', 'description', 'submit_label', 'confirmation']) if (attempt({ ...base, [k]: o[k] })) base[k] = o[k];
+  const kept: unknown[] = [];
+  for (const q of Array.isArray(o.questions) ? o.questions.slice(0, MAX_FORM_QUESTIONS) : []) if (attempt({ ...base, questions: [...kept, q] })) kept.push(q);
+  return attempt({ ...base, questions: kept })!;
+}
+
 /** The input fields a failing `field` stands for: dropping them lets the view take their defaults. */
 const FIELD_KEYS: Record<string, string[]> = { group_by: ['group_by', 'sub_group_by'] };
 
@@ -439,7 +462,7 @@ const FIELD_KEYS: Record<string, string[]> = { group_by: ['group_by', 'sub_group
  * A stored view set as FullViews (the Workspace DO before it applies view ops): each view
  * normalized; one that no longer validates is pruned as if every property had changed, then each
  * setting that still fails is reset to its default, the rest kept (its filter and sorts stay while
- * they validate; review M4). Every reset is logged (`VIEW_FIELD_RESET`). A view with no usable id
+ * they validate; review M4); a form keeps what of it still validates (Task 8 review M5). Every reset is logged (`VIEW_FIELD_RESET`). A view with no usable id
  * or type is left out (logged `VIEW_DROPPED`).
  */
 export function normalizeStoredViews(schema: Schema, raw: unknown, types: FormulaTypes): FullView[] {
@@ -456,6 +479,8 @@ export function normalizeStoredViews(schema: Schema, raw: unknown, types: Formul
         console.warn(JSON.stringify({ event: 'VIEW_FIELD_RESET', view: input.id, field }));
         input = { ...input };
         if (field === 'name') input.name = '';
+        // A form keeps the questions that still validate, never the default form's (review M5).
+        else if (field === 'form') input.form = salvageForm(schema, input.form);
         else for (const k of FIELD_KEYS[field] ?? [field]) delete input[k];
         r = normalizeView(schema, input, types);
       }

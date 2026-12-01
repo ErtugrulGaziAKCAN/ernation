@@ -209,6 +209,121 @@ describe('form submissions', () => {
     expect(body.row.id).toMatch(/^[0-9a-f-]{36}$/);
   });
 
+  it('the hourly rows budget (2,500) → 429 even under 200 submissions', async () => {
+    const t = await talep();
+    const now = Date.now();
+    // 50 submissions of the last hour (none in the last minute) that wrote 50 rows each: the budget is spent.
+    await runInDurableObject(ws(), (_inst: Workspace, state) => {
+      for (let i = 0; i < 50; i++) state.storage.sql.exec('INSERT INTO form_log (actor, at, rows) VALUES (?, ?, ?)', bea.id, now - 3_500_000 + i * 60_000, 50);
+    });
+    const answers = { [t.p('Durum')]: t.engelli, [t.p('Neden?')]: text('x') };
+    const res = await submit(bea, t.db, t.form, answers);
+    expect(res.status).toBe(429);
+    expect((await json(res)).code).toBe('form_rate_limited');
+    // The oldest entry's leaving brings the hour under the budget: ~100 s from now.
+    const wait = Number(res.headers.get('retry-after'));
+    expect(wait).toBeGreaterThan(90);
+    expect(wait).toBeLessThanOrEqual(101);
+    expect(await rowsOf(t.db)).toEqual([]);
+    // One entry fewer: an ordinary submission passes again.
+    await runInDurableObject(ws(), (_inst: Workspace, state) => void state.storage.sql.exec('DELETE FROM form_log WHERE at = (SELECT MIN(at) FROM form_log WHERE actor = ?)', bea.id));
+    expect((await submit(bea, t.db, t.form, answers)).status).toBe(201);
+  });
+
+  it('a two-way relation answer linking more than 25 rows is refused and writes nothing; 25 pass with their mirrors', async () => {
+    const t = await talep();
+    const kayitlar = await newDb(ali, 'Kayıtlar', [], [[bea, 'view']]);
+    const targets = (await rows(ali, kayitlar.id, Array.from({ length: 26 }, (_, i) => ({ title: `Kayıt ${i + 1}` })))).map((r) => r.id as string);
+    const schema = await ops(ali, t.db, [{ op: 'add', property: { name: 'Bağlı', type: 'relation', config: { target: kayitlar.id }, two_way: true, partner_name: 'Talepler' } }]);
+    const bagli = pid(schema, 'Bağlı');
+    const form = await json(await send('GET', `/api/databases/${t.db}`, ali));
+    const view = (form.database.views as { id: string; form: { questions: unknown[] } }[]).find((v) => v.id === t.form)!;
+    expect((await send('PATCH', `/api/databases/${t.db}/views`, ali, { ops: [{ op: 'update', id: t.form, patch: { form: { ...view.form, questions: [...view.form.questions, { property: bagli, label: null, description: null, required: false, show_if: null }] } } }] })).status).toBe(200);
+    const partner = pid(await schemaOf(kayitlar.id), 'Talepler');
+    const partnerValues = async () => (await rowsOf(kayitlar.id)).filter((r) => JSON.parse(r.props ?? '{}')[partner]).length;
+    const base = { [t.p('Durum')]: t.engelli, [t.p('Neden?')]: text('x') };
+    const version = await e.DB.prepare('SELECT version FROM databases WHERE page_id = ?').bind(kayitlar.id).first<number>('version');
+    expect(await refusal(await submit(bea, t.db, t.form, { ...base, [bagli]: targets }))).toEqual({ status: 400, code: 'invalid_property_value', params: { property: 'Bağlı' } });
+    expect(await rowsOf(t.db)).toEqual([]);
+    expect(await partnerValues()).toBe(0);
+    expect(await e.DB.prepare('SELECT version FROM databases WHERE page_id = ?').bind(kayitlar.id).first<number>('version')).toBe(version);
+    // 25 pass: each partner row gets the new row; the log holds the rows D1 reported.
+    const measured = await runInDurableObject(ws(), async (inst: Workspace) => {
+      const holder = inst as unknown as { env: Env };
+      const real = holder.env;
+      const counted = countingDb(real.DB);
+      holder.env = { ...real, DB: counted.db };
+      try {
+        const r = await inst.submitForm({ id: bea.id, role: bea.role }, t.db, t.form, { ...base, [bagli]: targets.slice(0, 25) });
+        return { ok: r.ok, written: counted.rowsWritten() };
+      } finally {
+        holder.env = real;
+      }
+    });
+    expect(measured.ok).toBe(true);
+    expect(await partnerValues()).toBe(25);
+    const logged = await runInDurableObject(ws(), (_inst: Workspace, state) => state.storage.sql.exec<{ rows: number }>('SELECT rows FROM form_log WHERE actor = ? ORDER BY at DESC LIMIT 1', bea.id).one().rows);
+    expect(logged).toBe(measured.written);
+    // Recorded in spec §12: 25 partners write ≤ 11 + 25 × 7 rows.
+    expect(measured.written).toBeLessThanOrEqual(11 + 25 * 7);
+  });
+
+  it('a locked database takes answers but no new option', async () => {
+    const t = await talep();
+    expect((await send('PATCH', `/api/pages/${t.db}`, ali, { locked: true })).status).toBe(200);
+    const before = await schemaOf(t.db);
+    const base = { [t.p('Durum')]: t.engelli, [t.p('Neden?')]: text('x') };
+    // edit_content may add options to an unlocked database, never to a locked one.
+    expect(await refusal(await submit(can, t.db, t.form, { ...base, [t.p('Etiket')]: { name: 'Sarı' } }))).toEqual({ status: 409, code: 'page_locked' });
+    expect(await schemaOf(t.db)).toEqual(before);
+    expect(await rowsOf(t.db)).toEqual([]);
+    // Rows come in as in Notion (the lock covers schema and views).
+    expect((await submit(bea, t.db, t.form, { ...base, [t.p('Etiket')]: optionsOf(t.schema, 'Etiket')[0]!.id })).status).toBe(201);
+    expect(await rowsOf(t.db)).toHaveLength(1);
+  });
+
+  it('a guest with view cannot add an option either', async () => {
+    const t = await talep();
+    const answers = { [t.p('Durum')]: t.engelli, [t.p('Neden?')]: text('x'), [t.p('Etiket')]: { name: 'Misafir seçeneği' } };
+    expect(await refusal(await submit(misafir, t.db, t.form, answers))).toEqual({ status: 400, code: 'invalid_property_value', params: { property: 'Etiket' } });
+    expect(optionsOf(await schemaOf(t.db), 'Etiket').map((o) => o.name)).toEqual(['Kırmızı']);
+  });
+
+  it('a rank that drops below edit_content between the read and the write adds no option (the SQL guard)', async () => {
+    const t = await talep();
+    const answers = { [t.p('Durum')]: t.engelli, [t.p('Neden?')]: text('x'), [t.p('Etiket')]: { name: 'Yarış' } };
+    const parent = (await e.DB.prepare('SELECT parent_id FROM pages WHERE id = ?').bind(t.db).first<string>('parent_id'))!;
+    const out = await runInDurableObject(ws(), async (inst: Workspace) => {
+      const holder = inst as unknown as { env: Env };
+      const real = holder.env;
+      let batches = 0;
+      // Just before the write batch (the read is the first), can drops to view.
+      const db = new Proxy(real.DB, {
+        get(target, prop) {
+          if (prop === 'batch') {
+            return async (stmts: D1PreparedStatement[]) => {
+              if (++batches === 2) await target.prepare(`UPDATE acl_grants SET level = 'view' WHERE acl_id = ? AND principal = ?`).bind(`c:${parent}`, `u:${can.id}`).run();
+              return target.batch(stmts);
+            };
+          }
+          const v = Reflect.get(target, prop);
+          return typeof v === 'function' ? v.bind(target) : v;
+        },
+      });
+      holder.env = { ...real, DB: db };
+      try {
+        const r = await inst.submitForm({ id: can.id, role: can.role }, t.db, t.form, answers);
+        return { ok: r.ok, batches };
+      } finally {
+        holder.env = real;
+      }
+    });
+    expect(out.ok).toBe(false);
+    expect(out.batches).toBeGreaterThanOrEqual(2);
+    expect(optionsOf(await schemaOf(t.db), 'Etiket').map((o) => o.name)).toEqual(['Kırmızı']);
+    expect(await rowsOf(t.db)).toEqual([]);
+  });
+
   it('rows read/written per submission (record)', async () => {
     const t = await talep();
     const answers = { title: 'Ölçüm', [t.p('Durum')]: t.engelli, [t.p('Neden?')]: text('x'), [t.p('Sorumlu')]: [ali.id] };

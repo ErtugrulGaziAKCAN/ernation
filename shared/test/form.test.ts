@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { PropertyDef, Schema } from '../src/database';
-import { checkFormAnswers, visibleQuestions, type FormQuestion, type FormSettings } from '../src/views';
+import { checkFormAnswers, defaultView, normalizeStoredViews, visibleQuestions, type FormQuestion, type FormSettings } from '../src/views';
 
 // The form view (Plan 5 Task 8): which questions show for the answers so far (show_if), and the
 // check of a submission: only visible questions, required ones answered, options and people as
@@ -62,6 +62,46 @@ describe('visibleQuestions', () => {
     const chain = formOf([q('onay'), q('durum', { show_if: { property: 'onay', any_of: ['true'] } }), q('neden', { show_if: { property: 'durum', any_of: ['eng'] } })]);
     expect(visibleQuestions(chain, { onay: false, durum: 'eng' }).map((x) => x.property)).toEqual(['onay']);
     expect(visibleQuestions(chain, { onay: true, durum: 'eng' }).map((x) => x.property)).toEqual(['onay', 'durum', 'neden']);
+  });
+});
+
+describe('conditions on raw and stored answers (review M1, M7)', () => {
+  it('a condition with no answers listed is no condition: the question shows', () => {
+    const open = formOf([q('durum'), q('neden', { show_if: { property: 'durum', any_of: [] } })]);
+    expect(visibleQuestions(open, {}).map((x) => x.property)).toEqual(['durum', 'neden']);
+  });
+
+  it('an option named by name matches the condition on its id, as the row stores it', () => {
+    expect(visibleQuestions(FORM, { durum: { name: 'Engelli' } }, SCHEMA).map((x) => x.property)).toContain('neden');
+    expect(visibleQuestions(FORM, { etiketler: [{ name: 'B' }] }, SCHEMA).map((x) => x.property)).toContain('sayi');
+    // A new name matches nothing; the server check reads the same way.
+    expect(visibleQuestions(FORM, { durum: { name: 'Yeni' } }, SCHEMA).map((x) => x.property)).not.toContain('neden');
+    // The server keeps the answer of a question shown that way.
+    expect(checkFormAnswers(FORM, SCHEMA, { durum: 'bsl', etiketler: [{ name: 'B' }], sayi: 3 }, ctx(false))).toEqual({ ok: true, title: '', values: { durum: 'bsl', etiketler: [{ name: 'B' }], sayi: 3 } });
+  });
+});
+
+describe('a stored form that no longer validates (review M5)', () => {
+  it('keeps only the questions that validate, never the default form', () => {
+    const view = {
+      ...defaultView('form', SCHEMA, { id: 'f', name: 'Form' }),
+      form: {
+        title: 'Talep formu', description: '', submit_label: null, confirmation: null,
+        questions: [
+          q('durum', { required: true }),
+          { property: 'etiket', label: 42, description: null, required: false, show_if: null },
+          q('neden', { show_if: { property: 'durum', any_of: ['eng'] } }),
+        ],
+      },
+    };
+    const [out] = normalizeStoredViews(SCHEMA, [view], new Map());
+    expect(out!.form).toEqual({
+      title: 'Talep formu', description: '', submit_label: null, confirmation: null,
+      questions: [q('durum', { required: true }), q('neden', { show_if: { property: 'durum', any_of: ['eng'] } })],
+    });
+    // Not an object at all: no questions, not every writable property.
+    const [broken] = normalizeStoredViews(SCHEMA, [{ ...view, form: 'bozuk' }], new Map());
+    expect(broken!.form!.questions).toEqual([]);
   });
 });
 

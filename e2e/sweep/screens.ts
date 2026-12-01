@@ -1254,8 +1254,13 @@ export const SCREENS: Screen[] = [
     open: async (page, ctx) => {
       const panel = await historyPanel(page, ctx);
       await panel.locator('.history-row').nth(1).click();
+      // The chosen version is drawn: BlockNote dims a loading editor (.bn-loading, 40% opacity),
+      // which axe read as low contrast when the capture came first (Task 8 review M9).
+      await expect(page.getByTestId('history-status')).not.toBeEmpty();
+      await expect(page.locator('.bn-editor.bn-loading')).toHaveCount(0);
       await panel.getByRole('button', { name: ctx.m.history.restore }).click();
       await expect(page.getByRole('dialog', { name: ctx.m.history.confirm })).toBeVisible();
+      await expect(page.locator('.bn-editor.bn-loading')).toHaveCount(0);
     },
   },
   {

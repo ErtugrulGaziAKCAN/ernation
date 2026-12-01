@@ -1,31 +1,42 @@
 // A form view's answers (spec §7, Plan 5 Task 8): which questions show for the answers so far, and
 // the check of a submission before the Workspace DO writes it as a new row (worker forms.ts). The
 // browser (FormFill) and the Worker run the same rules.
-import { clip } from '../database/schema';
-import { MAX_NAME_CHARS, type Schema } from '../database/types';
+import { clip, isObj } from '../database/schema';
+import { MAX_NAME_CHARS, type PropertyDef, type Schema } from '../database/types';
 import { normalizeValue, type ValueCtx } from '../database/values';
 import type { FormQuestion, FormSettings } from './types';
 
-/** An answer as the keys a show_if lists: a select or status option id, any multi_select id, or a checkbox's "true"/"false". */
-function choiceKeys(answer: unknown): string[] {
+/**
+ * An answer as the keys a show_if lists: a select or status option id, any multi_select id, or a
+ * checkbox's "true"/"false". With `schema`, an option named `{ name }` reads as its id, as the row
+ * write stores it (Task 8 review M7); a new name matches nothing.
+ */
+function choiceKeys(answer: unknown, prop: PropertyDef | undefined): string[] {
   if (typeof answer === 'boolean') return [String(answer)];
-  if (typeof answer === 'string') return [answer];
-  if (Array.isArray(answer)) return answer.filter((x): x is string => typeof x === 'string');
-  return [];
+  const options = prop && (prop.type === 'select' || prop.type === 'multi_select' || prop.type === 'status') ? prop.config.options : [];
+  const key = (x: unknown): string[] => {
+    if (typeof x === 'string') return [x];
+    if (isObj(x) && typeof x.name === 'string') return options.filter((o) => o.name === x.name).map((o) => o.id);
+    return [];
+  };
+  return Array.isArray(answer) ? answer.flatMap(key) : key(answer);
 }
 
 /**
  * The questions shown for `answers` (property id → answer), in the form's order: a question with
  * `show_if` shows when the earlier question it reads is shown and its answer is one of `any_of`.
- * A hidden question's answer counts for nothing, so a question reading it stays hidden too.
+ * A hidden question's answer counts for nothing, so a question reading it stays hidden too. A
+ * condition with no answers listed is no condition (review M1): the question shows. `schema` lets
+ * an option named by name match its id.
  */
-export function visibleQuestions(form: FormSettings, answers: Record<string, unknown>): FormQuestion[] {
+export function visibleQuestions(form: FormSettings, answers: Record<string, unknown>, schema?: Schema): FormQuestion[] {
   const out: FormQuestion[] = [];
   const shown = new Set<string>();
+  const props = new Map((schema?.properties ?? []).map((p) => [p.id, p]));
   for (const q of form.questions) {
-    if (q.show_if) {
+    if (q.show_if && q.show_if.any_of.length > 0) {
       const { property, any_of } = q.show_if;
-      if (!shown.has(property) || !choiceKeys(answers[property]).some((k) => any_of.includes(k))) continue;
+      if (!shown.has(property) || !choiceKeys(answers[property], props.get(property)).some((k) => any_of.includes(k))) continue;
     }
     out.push(q);
     shown.add(q.property);
@@ -56,7 +67,7 @@ export function checkFormAnswers(form: FormSettings, schema: Schema, answers: Re
   }
   const values: Record<string, unknown> = {};
   let title = '';
-  for (const q of visibleQuestions(form, answers)) {
+  for (const q of visibleQuestions(form, answers, schema)) {
     const prop = props.get(q.property);
     if (!prop) continue;
     const raw = answers[q.property];

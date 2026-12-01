@@ -684,10 +684,11 @@ export type RowInput = { title?: string; icon?: string | null; values?: Record<s
 
 /**
  * A row made from a form's answers (forms.ts `submitForm`): who may submit (`minRank` on the
- * database, below `edit_content`), and the one row to write once the database and the answers'
+ * database, below `edit_content`), the most other rows its relations may change (`maxLinked`:
+ * two-way partners, P5-R69), and the one row to write once the database and the answers'
  * references are read (`rank`: the submitter's on the database); refusals go through `stop`.
  */
-export type FormRow = { minRank: number; row(db: DbCache, refs: Refs, rank: number): RowInput };
+export type FormRow = { minRank: number; maxLinked: number; row(db: DbCache, refs: Refs, rank: number): RowInput };
 
 /**
  * Up to 20 rows in database `dbId` (`edit_content` on it), in the order given: each between its
@@ -696,8 +697,9 @@ export type FormRow = { minRank: number; row(db: DbCache, refs: Refs, rank: numb
  * properties' default option, and its values. Answers `{ rows: RowOut[] }` (and, with `pages`,
  * each row's page JSON as POST /api/pages answers it). With `form`: one row from a form's answers
  * (`raw` holds them as its values, for the references the read looks up), written by anyone with
- * `form.minRank` (the SQL guard too, `edit_content` when the answers add options, F11), answered
- * with its id alone.
+ * `form.minRank` (the SQL guard too, `edit_content` and an unlocked database when the answers add
+ * options, F11, P5-R69), changing at most `form.maxLinked` other rows (else 400
+ * invalid_property_value naming the relation, nothing written), answered with its id alone.
  */
 export function createRows(ctx: RowsCtx, by: Caller, dbId: string, raw: unknown, opts: { pages?: boolean; agent?: AgentWrite; form?: FormRow } = {}): Promise<DbResult<string>> {
   return catching(async () => {
@@ -778,13 +780,16 @@ export function createRows(ctx: RowsCtx, by: Caller, dbId: string, raw: unknown,
       txn.staged.set(id, { db: dbId, row, insert: true, values: true, title: true });
       if (draft.changed) txn.schemas.set(dbId, draft.schema);
       await stageMirrors(ctx, txn, id, relations);
+      if (opts.form && txn.staged.size - 1 > opts.form.maxLinked) return refuse(400, 'invalid_property_value', { property: linkedOver(relations, opts.form.maxLinked) });
       made.push(id);
     }
     if (draft.changed) txn.schemas.set(dbId, draft.schema);
     if (uidProp) txn.uid.set(dbId, nextNum);
     if (opts.pages) txn.pages = made;
-    // A form's answer writes with the submitter's rank; options it adds change the schema: edit_content.
-    if (opts.form && !draft.changed) txn.guard = createGuard(opts.form.minRank);
+    // A form's answer writes with the submitter's rank; options it adds change the schema:
+    // edit_content on an unlocked database (the lock refuses schema changes, P5-R69).
+    if (opts.form && draft.changed && access.locked) return refuse(409, 'page_locked');
+    if (opts.form) txn.guard = draft.changed ? createGuard(EDIT_CONTENT, true) : createGuard(opts.form.minRank);
     const { changed, stale } = reconcileSets(ctx.store, ctx.computer, ensured, full);
     const out = await commit(ctx, txn, changed, stale, full);
     if (!out.ok) return out;
@@ -856,8 +861,20 @@ function learnAccounts(ctx: RowsCtx, refs: Refs): void {
   if (missing.length > 0) ctx.computer.users = new Map([...ctx.computer.users, ...missing.map((a) => [a.id, { name: a.name, email: a.email }] as const)]);
 }
 
-/** A row create's permission rule: the database live and the caller's rank on it at least `min`. */
-const createGuard = (min: number) => `EXISTS (SELECT 1 FROM pages g WHERE g.id = ?1 AND g.kind = 'database' AND g.trashed_at IS NULL AND ${rankOnPageSql('g', '?2')} >= ${min})`;
+/** A row create's permission rule: the database live (and with `unlocked`, not locked) and the caller's rank on it at least `min`. */
+const createGuard = (min: number, unlocked = false) =>
+  `EXISTS (SELECT 1 FROM pages g WHERE g.id = ?1 AND g.kind = 'database' AND g.trashed_at IS NULL${unlocked ? ' AND g.locked = 0' : ''} AND ${rankOnPageSql('g', '?2')} >= ${min})`;
+
+/** The name of the two-way relation whose partners first take a new row's linked rows past `max` (P5-R69). */
+function linkedOver(relations: { prop: PropertyDef; before: string[]; after: string[] }[], max: number): string {
+  let n = 0;
+  const linked = relations.filter((r) => r.prop.type === 'relation' && r.prop.config.partner !== null);
+  for (const r of linked) {
+    n += new Set([...r.before, ...r.after]).size;
+    if (n > max) return r.prop.name;
+  }
+  return linked.at(-1)?.prop.name ?? relations.at(-1)?.prop.name ?? '';
+}
 const WRITE_GUARD = `EXISTS (SELECT 1 FROM pages g WHERE g.id = ?1 AND g.kind = 'row' AND g.trashed_at IS NULL AND g.locked = 0 AND ${rankOnPageSql('g', '?2')} >= ${EDIT_CONTENT})`;
 
 // --- writeValues -----------------------------------------------------------------------------------

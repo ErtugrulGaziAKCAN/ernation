@@ -11,24 +11,44 @@ import type { Caller } from './stub';
 // Below `edit_content` an answer picks existing options only; a person must be one the submitter
 // may list (P4-R65/66); a relation target they cannot see reads as an unknown one (P5-R49). The
 // answer holds the new row's id alone, so a submission shows nothing of other rows. The DO counts
-// each person's submissions (FORMS_PER_MINUTE, FORMS_PER_HOUR) with the D1 rows each wrote.
+// each person's submissions (FORMS_PER_MINUTE, FORMS_PER_HOUR) with the D1 rows each wrote
+// (FORM_ROWS_PER_HOUR, P5-R69); one submission changes at most FORM_MAX_LINKED_ROWS other rows
+// (two-way relation partners), and adds options to a locked database never.
 
 const VIEW = rankOf('view');
 /** Submissions one person may make in a minute, and in an hour (429 form_rate_limited, F11). */
 export const FORMS_PER_MINUTE = 20;
 export const FORMS_PER_HOUR = 200;
+/** D1 rows one person's submissions may write in an hour (P5-R69): 200 ordinary ones write ~2,200. */
+export const FORM_ROWS_PER_HOUR = 2_500;
+/** Other rows one submission may change (two-way relation partners, P5-R69): ~11 + 25 × 7 rows written at most. */
+export const FORM_MAX_LINKED_ROWS = 25;
 const MINUTE_MS = 60_000;
 const HOUR_MS = 3_600_000;
 
 /**
- * When someone whose submissions of the last hour were made at `times` (ascending) may submit
- * again: null now; else the moment enough of them have left the minute or the hour.
+ * When someone whose submissions of the last hour (`log`, ascending, with the D1 rows each wrote)
+ * may submit again: null now; else the moment enough of them have left the minute, and the hour
+ * holds fewer than FORMS_PER_HOUR of them writing fewer than `rowsPerHour` rows (as the duplicate
+ * budget counts, P5-R69).
  */
-export function formFreeAt(times: number[], now: number): number | null {
-  const lastMinute = times.filter((t) => t > now - MINUTE_MS);
+export function formFreeAt(log: { at: number; rows: number }[], now: number, rowsPerHour = FORM_ROWS_PER_HOUR): number | null {
+  const lastMinute = log.filter((e) => e.at > now - MINUTE_MS);
   const waits: number[] = [];
-  if (lastMinute.length >= FORMS_PER_MINUTE) waits.push(lastMinute[lastMinute.length - FORMS_PER_MINUTE]! + MINUTE_MS);
-  if (times.length >= FORMS_PER_HOUR) waits.push(times[times.length - FORMS_PER_HOUR]! + HOUR_MS);
+  if (lastMinute.length >= FORMS_PER_MINUTE) waits.push(lastMinute[lastMinute.length - FORMS_PER_MINUTE]!.at + MINUTE_MS);
+  let rows = log.reduce((n, e) => n + e.rows, 0);
+  if (log.length >= FORMS_PER_HOUR || rows >= rowsPerHour) {
+    // The first entry whose leaving brings both under their limits.
+    let free = now + HOUR_MS;
+    for (let i = 0; i < log.length; i++) {
+      rows -= log[i]!.rows;
+      if (log.length - i - 1 < FORMS_PER_HOUR && rows < rowsPerHour) {
+        free = log[i]!.at + HOUR_MS;
+        break;
+      }
+    }
+    waits.push(free);
+  }
   return waits.length ? Math.max(...waits) : null;
 }
 
@@ -57,6 +77,6 @@ function formRow(ctx: RowsCtx, db: DbCache, viewId: string, answers: Record<stri
 export function submitForm(ctx: RowsCtx, by: Caller, dbId: string, viewId: string, answers: unknown): Promise<DbResult<string>> {
   if (!isObj(answers)) return Promise.resolve(refuse(400, 'invalid_request'));
   return createRows(ctx, by, dbId, [{ values: answers }], {
-    form: { minRank: VIEW, row: (db, refs, rank) => formRow(ctx, db, viewId, answers, refs, rank) },
+    form: { minRank: VIEW, maxLinked: FORM_MAX_LINKED_ROWS, row: (db, refs, rank) => formRow(ctx, db, viewId, answers, refs, rank) },
   });
 }

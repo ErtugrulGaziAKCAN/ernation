@@ -174,7 +174,6 @@ export function FormBuilder(props: { form: FormSettings; schema: Schema; onChang
 
   const open = condition ? questions.find((q) => q.property === condition.property) : undefined;
   const sources = open ? conditionSources(questions, open.property, byId) : [];
-  const source = open?.show_if ? byId.get(open.show_if.property) : undefined;
 
   return (
     <div className="form-builder" data-testid="form-builder">
@@ -251,8 +250,15 @@ export function FormBuilder(props: { form: FormSettings; schema: Schema; onChang
                   <span>{prop.name}</span>
                 </span>
                 <label className="form-required-toggle">
-                  <span>{mf.required}</span>
-                  <input type="checkbox" role="switch" checked={q.required} data-testid="form-required" onChange={(e) => update(q.property, { required: e.currentTarget.checked })} />
+                  <span aria-hidden>{mf.required}</span>
+                  <input
+                    type="checkbox"
+                    role="switch"
+                    aria-label={mf.requiredFor(prop.name)}
+                    checked={q.required}
+                    data-testid="form-required"
+                    onChange={(e) => update(q.property, { required: e.currentTarget.checked })}
+                  />
                 </label>
                 <button
                   type="button"
@@ -268,7 +274,7 @@ export function FormBuilder(props: { form: FormSettings; schema: Schema; onChang
               <TextSetting
                 className="form-label-input"
                 value={q.label ?? ''}
-                label={mf.question}
+                label={mf.questionFor(prop.name)}
                 placeholder={prop.name}
                 max={MAX_NAME_CHARS}
                 testId="form-question-label"
@@ -277,7 +283,7 @@ export function FormBuilder(props: { form: FormSettings; schema: Schema; onChang
               <TextSetting
                 className="form-question-description-input"
                 value={q.description ?? ''}
-                label={mf.questionDescription}
+                label={mf.questionDescriptionFor(prop.name)}
                 placeholder={mf.addDescription}
                 max={MAX_DESCRIPTION_CHARS}
                 testId="form-question-description"
@@ -292,7 +298,7 @@ export function FormBuilder(props: { form: FormSettings; schema: Schema; onChang
                         answerChoices(on, m).filter((a) => q.show_if!.any_of.includes(a.id)).map((a) => a.name).join(', ') || '—',
                       )}
                     </button>
-                    <button type="button" className="icon-button" aria-label={mf.removeCondition} title={mf.removeCondition} onClick={() => update(q.property, { show_if: null })}>
+                    <button type="button" className="icon-button" aria-label={mf.removeConditionFor(prop.name)} title={mf.removeConditionFor(prop.name)} onClick={() => update(q.property, { show_if: null })}>
                       <X size={14} aria-hidden />
                     </button>
                   </>
@@ -354,62 +360,99 @@ export function FormBuilder(props: { form: FormSettings; schema: Schema; onChang
         </label>
       </div>
       {condition && open && (
-        <Popover anchor={condition.anchor} onClose={() => setCondition(null)} label={mf.showWhen} width={280} className="db-popover form-condition-menu">
-          <div className="db-settings" data-testid="form-condition-menu">
-            <label className="db-setting" htmlFor={`${id}-on`}>
-              <span className="field-label">{mf.question}</span>
-              <select
-                id={`${id}-on`}
-                className="text-input"
-                value={open.show_if?.property ?? ''}
-                data-testid="form-condition-question"
-                onChange={(e) => update(open.property, { show_if: e.currentTarget.value ? { property: e.currentTarget.value, any_of: [] } : null })}
-              >
-                <option value="">—</option>
-                {sources.map((s) => (
-                  <option key={s.property} value={s.property}>
-                    {s.label ?? byId.get(s.property)!.name}
-                  </option>
-                ))}
-              </select>
-            </label>
-            {open.show_if && source && (
-              <fieldset className="form-condition-answers">
-                <legend className="field-label">{mf.anyOf}</legend>
-                {answerChoices(source, m).map((a) => (
-                  <label key={a.id} className="db-toggle">
-                    <span>{a.name}</span>
-                    <input
-                      type="checkbox"
-                      checked={open.show_if!.any_of.includes(a.id)}
-                      data-testid="form-condition-answer"
-                      onChange={(e) => {
-                        const any = open.show_if!.any_of.filter((x) => x !== a.id);
-                        update(open.property, { show_if: { property: open.show_if!.property, any_of: e.currentTarget.checked ? [...any, a.id] : any } });
-                      }}
-                    />
-                  </label>
-                ))}
-              </fieldset>
-            )}
-            {open.show_if && (
-              <button
-                type="button"
-                className="menu-item"
-                onClick={() => {
-                  update(open.property, { show_if: null });
-                  setCondition(null);
-                }}
-              >
-                <span className="menu-icon">
-                  <X size={16} />
-                </span>
-                <span className="menu-label">{mf.removeCondition}</span>
-              </button>
-            )}
-          </div>
-        </Popover>
+        <ConditionMenu
+          anchor={condition.anchor}
+          question={open}
+          sources={sources}
+          props={byId}
+          onChange={(show_if) => update(open.property, { show_if })}
+          onClose={() => setCondition(null)}
+        />
       )}
     </div>
+  );
+}
+
+/**
+ * "Şu durumda göster…" of a question: the earlier choice question it reads and the answers that
+ * show it. Choosing the question saves nothing; the first answer ticked saves the condition, and
+ * unticking the last removes it, so no condition ever lists no answer (review M1).
+ */
+function ConditionMenu(props: {
+  anchor: HTMLElement;
+  question: FormQuestion;
+  sources: FormQuestion[];
+  props: ReadonlyMap<string, PropertyDef>;
+  onChange(show_if: FormQuestion['show_if']): void;
+  onClose(): void;
+}) {
+  const m = useT();
+  const mf = m.database.form;
+  const id = useId();
+  const saved = props.question.show_if;
+  const [on, setOn] = useState(saved?.property ?? '');
+  const source = on ? props.props.get(on) : undefined;
+  const chosen = saved && saved.property === on ? saved.any_of : [];
+  return (
+    <Popover anchor={props.anchor} onClose={props.onClose} label={mf.showWhen} width={280} className="db-popover form-condition-menu">
+      <div className="db-settings" data-testid="form-condition-menu">
+        <label className="db-setting" htmlFor={`${id}-on`}>
+          <span className="field-label">{mf.question}</span>
+          <select
+            id={`${id}-on`}
+            className="text-input"
+            value={on}
+            data-testid="form-condition-question"
+            onChange={(e) => {
+              const next = e.currentTarget.value;
+              setOn(next);
+              if (!next && saved) props.onChange(null);
+            }}
+          >
+            <option value="">—</option>
+            {props.sources.map((s) => (
+              <option key={s.property} value={s.property}>
+                {s.label ?? props.props.get(s.property)!.name}
+              </option>
+            ))}
+          </select>
+        </label>
+        {source && (
+          <fieldset className="form-condition-answers">
+            <legend className="field-label">{mf.anyOf}</legend>
+            {answerChoices(source, m).map((a) => (
+              <label key={a.id} className="db-toggle">
+                <span>{a.name}</span>
+                <input
+                  type="checkbox"
+                  checked={chosen.includes(a.id)}
+                  data-testid="form-condition-answer"
+                  onChange={(e) => {
+                    const rest = chosen.filter((x) => x !== a.id);
+                    const any = e.currentTarget.checked ? [...rest, a.id] : rest;
+                    props.onChange(any.length ? { property: on, any_of: any } : null);
+                  }}
+                />
+              </label>
+            ))}
+          </fieldset>
+        )}
+        {saved && (
+          <button
+            type="button"
+            className="menu-item"
+            onClick={() => {
+              props.onChange(null);
+              props.onClose();
+            }}
+          >
+            <span className="menu-icon">
+              <X size={16} />
+            </span>
+            <span className="menu-label">{mf.removeCondition}</span>
+          </button>
+        )}
+      </div>
+    </Popover>
   );
 }

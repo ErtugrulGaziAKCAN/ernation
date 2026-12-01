@@ -1,5 +1,5 @@
 import { normalizeValue, visibleQuestions, type FormQuestion, type FormSettings, type Option, type PropertyDef, type Schema } from '@ernation/shared';
-import { useId, useRef, useState } from 'react';
+import { useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
 import { api, ApiError, type DbRow } from '../../api';
 import { errorText, useT } from '../../i18n';
 import { toast } from '../../ui/toast';
@@ -59,8 +59,11 @@ export function FormFill(props: { dbId: string; viewId: string; form: FormSettin
   const [busy, setBusy] = useState(false);
   const [done, setDone] = useState(false);
   const root = useRef<HTMLDivElement>(null);
+  const doneRef = useRef<HTMLDivElement>(null);
+  /** After "Başka bir yanıt gönder": focus goes to the first question once it is drawn (review M2). */
+  const focusFirst = useRef(false);
   const byId = new Map(schema.properties.map((p) => [p.id, p]));
-  const shown = visibleQuestions(form, answers).flatMap((q) => {
+  const shown = visibleQuestions(form, answers, schema).flatMap((q) => {
     const prop = byId.get(q.property);
     return prop ? [{ q, prop }] : [];
   });
@@ -74,11 +77,15 @@ export function FormFill(props: { dbId: string; viewId: string; form: FormSettin
       return rest;
     });
   };
-  const focusQuestion = (prop: string) => root.current?.querySelector<HTMLElement>(`[data-question="${CSS.escape(prop)}"] button, [data-question="${CSS.escape(prop)}"] input`)?.focus();
+  /** The question whose control takes the focus once its error is drawn and described (review M2). */
+  const focusAfter = useRef<string | null>(null);
+  const focusQuestion = (prop: string) => {
+    focusAfter.current = prop;
+  };
 
   const submit = async () => {
     const now = latest.current;
-    const visible = visibleQuestions(form, now).flatMap((q) => {
+    const visible = visibleQuestions(form, now, schema).flatMap((q) => {
       const prop = byId.get(q.property);
       return prop ? [{ q, prop }] : [];
     });
@@ -92,11 +99,14 @@ export function FormFill(props: { dbId: string; viewId: string; form: FormSettin
       await api.submitForm(props.dbId, props.viewId, sent);
       setDone(true);
     } catch (e) {
-      // A question the server found missing (the form changed meanwhile) is marked like ours.
-      const named = e instanceof ApiError && e.code === 'form_required' ? visible.find(({ q, prop }) => labelOf(q, prop) === e.params?.property) : undefined;
-      if (named) {
-        setErrors({ [named.q.property]: mf.requiredError });
-        focusQuestion(named.q.property);
+      // A refusal that names a visible question (missing since the form changed, or a value it
+      // refuses) is shown on that question, preferring an empty one among same-named; else a toast (review M4).
+      const named = e instanceof ApiError && (e.code === 'form_required' || e.code === 'invalid_property_value') ? e.params?.property : undefined;
+      const matches = typeof named === 'string' ? visible.filter(({ q, prop }) => labelOf(q, prop) === named || prop.name === named) : [];
+      const target = matches.find(({ q, prop }) => emptyAnswer(prop, now[q.property])) ?? matches[0];
+      if (target) {
+        setErrors({ [target.q.property]: (e as ApiError).code === 'form_required' ? mf.requiredError : errorText(e) });
+        focusQuestion(target.q.property);
       } else toast(errorText(e));
     } finally {
       setBusy(false);
@@ -105,13 +115,48 @@ export function FormFill(props: { dbId: string; viewId: string; form: FormSettin
   const again = () => {
     setAnswers(startAnswers(form, schema));
     setErrors({});
+    focusFirst.current = true;
     setDone(false);
   };
+  // The confirmation takes the focus of the button that went away (review M2).
+  useEffect(() => {
+    if (done) doneRef.current?.focus();
+  }, [done]);
+  /**
+   * Each answer's control carries its question's notes: "Zorunlu" and the error (aria-describedby,
+   * aria-invalid on a field), however the cell editor draws it (review M2). Also on focus, for a
+   * text cell's field that appears after this render.
+   */
+  const describe = (box: HTMLElement) => {
+    const ids = box.dataset.describedby ?? '';
+    const invalid = box.dataset.invalid === 'true';
+    for (const el of box.querySelectorAll<HTMLElement>('button, input, textarea, [role="combobox"]')) {
+      if (ids) el.setAttribute('aria-describedby', ids);
+      else el.removeAttribute('aria-describedby');
+      if (el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement) {
+        if (invalid) el.setAttribute('aria-invalid', 'true');
+        else el.removeAttribute('aria-invalid');
+      }
+    }
+  };
+  useLayoutEffect(() => {
+    root.current?.querySelectorAll<HTMLElement>('.form-answer').forEach(describe);
+    const box = root.current;
+    if (focusFirst.current && box) {
+      focusFirst.current = false;
+      box.querySelector<HTMLElement>('.form-answer button, .form-answer input')?.focus();
+    }
+    const prop = focusAfter.current;
+    if (prop !== null && box) {
+      focusAfter.current = null;
+      box.querySelector<HTMLElement>(`[data-question="${CSS.escape(prop)}"] .form-answer button, [data-question="${CSS.escape(prop)}"] .form-answer input`)?.focus();
+    }
+  });
 
   if (done) {
     return (
       <div className="form-fill" data-testid="form-fill">
-        <div className="form-done" role="status" data-testid="form-done">
+        <div className="form-done" role="status" tabIndex={-1} ref={doneRef} data-testid="form-done">
           <p>{form.confirmation || mf.submitted}</p>
           <button type="button" className="secondary-button" data-testid="form-another" onClick={again}>
             {mf.another}
@@ -156,26 +201,44 @@ export function FormFill(props: { dbId: string; viewId: string; form: FormSettin
       {shown.map(({ q, prop }) => {
         const label = labelOf(q, prop);
         const error = errors[q.property];
+        const base = `${id}-${q.property}`;
+        // What the group and its control are described by: the description, "Zorunlu", the error.
+        const notes = [q.description ? `${base}-desc` : '', q.required ? `${base}-req` : '', error ? `${base}-error` : ''].filter(Boolean).join(' ');
         return (
           <div
             key={q.property}
             className={`form-question${error ? ' invalid' : ''}`}
             role="group"
-            aria-labelledby={`${id}-${q.property}`}
-            aria-describedby={error ? `${id}-${q.property}-error` : undefined}
+            aria-labelledby={base}
+            aria-describedby={notes || undefined}
             data-testid="form-question"
             data-question={q.property}
           >
             <div className="form-question-head">
-              <span className="form-question-label" id={`${id}-${q.property}`}>
+              <span className="form-question-label" id={base}>
                 {label}
               </span>
-              {q.required && <span className="form-required">{mf.required}</span>}
+              {q.required && (
+                <span className="form-required" id={`${base}-req`}>
+                  {mf.required}
+                </span>
+              )}
             </div>
-            {q.description && <p className="form-question-description">{q.description}</p>}
-            <div className="form-answer">{editor(prop, row, label)}</div>
+            {q.description && (
+              <p className="form-question-description" id={`${base}-desc`}>
+                {q.description}
+              </p>
+            )}
+            <div
+              className="form-answer"
+              data-describedby={[q.required ? `${base}-req` : '', error ? `${base}-error` : ''].filter(Boolean).join(' ')}
+              data-invalid={error ? 'true' : undefined}
+              onFocusCapture={(e) => describe(e.currentTarget)}
+            >
+              {editor(prop, row, label)}
+            </div>
             {error && (
-              <p className="form-error" id={`${id}-${q.property}-error`} data-testid="form-question-error">
+              <p className="form-error" id={`${base}-error`} data-testid="form-question-error">
                 {error}
               </p>
             )}

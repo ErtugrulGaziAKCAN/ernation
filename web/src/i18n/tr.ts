@@ -1279,9 +1279,13 @@ export const tr = {
       another: 'Başka bir yanıt gönder',
       requiredError: 'Bu soru zorunlu.',
       /** Ours: names of the builder's controls and its notes. */
-      questionDescription: 'Soru açıklaması',
       moveQuestion: (name: string) => `“${name}” sorusunu taşı`,
       deleteQuestion: (name: string) => `“${name}” sorusunu sil`,
+      /** A card's own controls, named by its property (review M3): "Zorunlu: Durum". */
+      requiredFor: (name: string) => `Zorunlu: ${name}`,
+      questionFor: (name: string) => `Soru: ${name}`,
+      questionDescriptionFor: (name: string) => `Soru açıklaması: ${name}`,
+      removeConditionFor: (name: string) => `Koşulu kaldır: ${name}`,
       noQuestions: 'Bu formda henüz soru yok.',
       noChoice: 'Koşul için önce bir seçim sorusu ekleyin.',
       /** A question's condition on its card: "Durum: Engelli, Sürüyor". */
