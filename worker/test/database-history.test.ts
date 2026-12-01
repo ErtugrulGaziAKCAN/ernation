@@ -8,7 +8,8 @@ import { HEX_CHUNK_BYTES, RESTORES_PER_HOUR } from '../src/history/routes';
 import { purgeTrash } from '../src/pages/write';
 import { drainRoomPurges } from '../src/rooms/purge';
 import { room } from '../src/rooms/page-room';
-import { bootstrapOwner, countingDb, createTeamspace, insertPage, newUser, ORIGIN, send, type Who } from './helpers';
+import { dbHelpers, json, ops as dbOps, pid, rows as dbRows } from './db-helpers';
+import { bootstrapOwner, countingDb, createTeamspace, newUser, ORIGIN, send, type Who } from './helpers';
 import { connectRoom, until } from './room-client';
 import { FRAGMENT } from '@ernation/shared';
 import * as Y from 'yjs';
@@ -34,36 +35,15 @@ beforeAll(async () => {
   ts = await createTeamspace(owner, 'Veritabanı geçmişi', 'closed');
 });
 
-async function pageFor(grants: [Who, Level][]): Promise<string> {
-  const id = await insertPage({ title: 'Üst', createdBy: owner.id, teamspace: ts });
-  await e.DB.batch([
-    e.DB.prepare(`UPDATE pages SET acl_id = 'c:' || id, perm_custom = 1 WHERE id = ?1`).bind(id),
-    ...grants.map(([who, level]) => e.DB.prepare('INSERT INTO acl_grants (acl_id, principal, level) VALUES (?, ?, ?)').bind(`c:${id}`, `u:${who.id}`, level)),
-  ]);
-  return id;
-}
-const json = async (res: Response) => (await res.json()) as any;
+/** The database fixtures (db-helpers.ts) bound to this file's owner and teamspace; ali makes the databases. */
+const fixtures = dbHelpers(() => ({ owner, teamspace: ts, parentTitle: 'Üst' }));
+const pageFor = fixtures.pageFor;
+const newDb = (title: string, properties: unknown[] = [], others: [Who, Level][] = []) => fixtures.newDb(ali, title, properties, others);
+const ops = (db: string, list: unknown[]) => dbOps(ali, db, list);
+const rows = (db: string, list: unknown[], who: Who = ali) => dbRows<{ id: string; title: string }>(who, db, list);
 async function refusal(res: Response) {
   const body = (await res.json()) as { code: string };
   return { status: res.status, code: body.code };
-}
-async function newDb(title: string, properties: unknown[] = [], others: [Who, Level][] = []): Promise<{ id: string; schema: Schema; parent: string }> {
-  const parent = await pageFor([[ali, 'full'], ...others]);
-  const res = await send('POST', '/api/databases', ali, { parent: { kind: 'page', id: parent }, title, properties });
-  expect(res.status, JSON.stringify(await res.clone().json())).toBe(201);
-  const out = await json(res);
-  return { id: out.page.id, schema: out.database.schema, parent };
-}
-async function ops(db: string, list: unknown[]): Promise<Schema> {
-  const res = await send('PATCH', `/api/databases/${db}/schema`, ali, { ops: list });
-  expect(res.status, JSON.stringify(await res.clone().json())).toBe(200);
-  return (await json(res)).schema as Schema;
-}
-const pid = (s: Schema, name: string) => s.properties.find((x) => x.name === name)!.id;
-async function rows(db: string, list: unknown[], who: Who = ali): Promise<{ id: string; title: string }[]> {
-  const res = await send('POST', `/api/databases/${db}/rows`, who, { rows: list });
-  expect(res.status, JSON.stringify(await res.clone().json())).toBe(201);
-  return (await json(res)).rows;
 }
 async function write(row: string, values: Record<string, unknown>) {
   const res = await send('PATCH', `/api/pages/${row}/properties`, ali, { values });

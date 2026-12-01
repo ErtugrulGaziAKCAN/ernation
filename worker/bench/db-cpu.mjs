@@ -15,6 +15,8 @@
 // - a formula change that recomputes all 3,000 rows.
 // And the Worker's CPU for POST /api/databases/:id/query with the DO call stubbed (it returns a
 // recorded 100-row answer): the Worker passes the DO's JSON text through without parsing it.
+// Plan 5 Task 1 adds view writes: the DO's PATCH views, the Worker's PATCH views (DO stubbed) and
+// GET /api/linked-views/:id (D1 only).
 //
 // Usage: node worker/bench/db-cpu.mjs [--runs 10]
 import { build } from 'esbuild';
@@ -115,8 +117,17 @@ const KV = {
 // --- the Workspace DO with a fake ctx ----------------------------------------
 const stored = new Map();
 let alarm = null;
+// The DO's own SQLite (version and duplicate bookkeeping, Plan 4 Task 9) on a second node:sqlite.
+const doSql = new DatabaseSync(':memory:');
 const state = {
   storage: {
+    sql: {
+      exec: (text, ...values) => {
+        const st = doSql.prepare(text);
+        const rows = st.columns().length ? st.all(...values.map(toSql)).map((r) => ({ ...r })) : (st.run(...values.map(toSql)), []);
+        return { toArray: () => rows, one: () => rows[0], [Symbol.iterator]: () => rows[Symbol.iterator]() };
+      },
+    },
     get: async (k) => stored.get(k),
     put: async (k, v) => { stored.set(k, v); },
     delete: async (k) => { for (const x of [k].flat()) stored.delete(x); },
@@ -249,4 +260,38 @@ for (let i = 0; i < Math.max(RUNS, 30); i++) {
 }
 const w = median(samples.map((s) => s.ms));
 report('Worker: POST …/query (DO stubbed, 100-row answer)', samples, `estimate on Workers ${(w + samples[0].d1).toFixed(1)} ms (median + 1 ms per D1 round trip)`);
+
+// Views (Plan 5 Task 1): a view set of 10 views (a board, a chart, a form…), then one rename.
+const seed = [{ op: 'add', view: { type: 'board', name: 'Pano' } }, { op: 'add', view: { type: 'chart', name: 'Grafik' } }, { op: 'add', view: { type: 'form', name: 'Form' } },
+  ...Array.from({ length: 6 }, (_, i) => ({ op: 'add', view: { type: 'table', name: `Tablo ${i}`, filter: input.filter, sorts: input.sorts } }))];
+ok(await inst.updateViews(caller, { db: gorevler }, seed), 'views');
+const firstView = JSON.parse(sql.prepare('SELECT views FROM databases WHERE page_id = ?').get(gorevler).views)[0].id;
+samples = [];
+for (let i = 0; i < RUNS; i++) samples.push(await measure(() => inst.updateViews(caller, { db: gorevler }, [{ op: 'update', id: firstView, patch: { name: `Ad ${i}` } }])));
+report('DO: PATCH views (rename one of 10 views)', samples);
+const viewsAnswer = samples.at(-1).r.value;
+const viewsEnv = { ...env, WORKSPACE: { idFromName: (n) => n, get: () => ({ updateViews: async () => ({ ok: true, value: viewsAnswer }) }) } };
+samples = [];
+for (let i = 0; i < Math.max(RUNS, 30); i++) {
+  samples.push(await measure(async () => {
+    const res = await call(`/api/databases/${gorevler}/views`, json('PATCH', { ops: [{ op: 'update', id: firstView, patch: { name: 'Ad' } }] }, { cookie }), viewsEnv);
+    if (res.status !== 200) throw new Error(`views: ${res.status} ${await res.text()}`);
+    await res.text();
+  }));
+}
+const wv = median(samples.map((s) => s.ms));
+report('Worker: PATCH …/views (DO stubbed, 10 views)', samples, `estimate on Workers ${(wv + samples[0].d1).toFixed(1)} ms`);
+const host = (await (await call('/api/pages', json('POST', { parent: { kind: 'teamspace', id: ts }, title: 'Ev sahibi' }, { cookie }))).json()).page.id;
+const link = JSON.parse(ok(await inst.createLinkedView(caller, { host, block: 'blok-1', database: gorevler }), 'link')).link.id;
+ok(await inst.updateViews(caller, { link }, seed), 'link views');
+samples = [];
+for (let i = 0; i < Math.max(RUNS, 30); i++) {
+  samples.push(await measure(async () => {
+    const res = await call(`/api/linked-views/${link}?database=${gorevler}`, { headers: { cookie } });
+    if (res.status !== 200) throw new Error(`linked view: ${res.status} ${await res.text()}`);
+    await res.text();
+  }));
+}
+const wl = median(samples.map((s) => s.ms));
+report('Worker: GET /api/linked-views/:id (no DO; 10 + 10 views)', samples, `estimate on Workers ${(wl + samples[0].d1).toFixed(1)} ms`);
 console.table(rows);

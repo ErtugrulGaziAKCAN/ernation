@@ -1,5 +1,5 @@
 import type { Computed, QueryRow, Schema } from '@ernation/shared';
-import type { View } from './schema-ops';
+import type { FullView } from '@ernation/shared';
 
 // The Workspace DO's in-memory copy of the databases it touched (spec §3). D1 stays the source of
 // truth: every change of a row's own columns (values, title, trash, …) moves `databases.version`
@@ -17,13 +17,22 @@ import type { View } from './schema-ops';
 
 /** A row as the cache holds it: the query engine's row plus what reads and writes check. */
 /** `locked`: the row page's lock (1), read with ROW_COLUMNS; rows made in the DO start unlocked (absent). */
-export type CachedRow = QueryRow & { acl_id: string; icon: string | null; props_edited_at: number | null; dbv: number; locked?: number };
+/** `cover`: the row page's cover (F12), read with ROW_COLUMNS; rows made in the DO start without one (absent). */
+export type CachedRow = QueryRow & { acl_id: string; icon: string | null; cover?: string | null; props_edited_at: number | null; dbv: number; locked?: number };
 
 export type DbCache = {
   id: string;
   page: { acl_id: string; space_kind: 'teamspace' | 'private'; space_id: string; locked: number; trashed_at: number | null; title: string };
   schema: Schema;
-  views: View[];
+  /** The stored views as D1 holds them (a Plan 4 view lacks Plan 5's fields until a view write normalizes it). */
+  views: FullView[];
+  /** `databases.views_version`: moves with every write of `views` (Plan 5 F7), never with rows or the schema. */
+  views_version: number;
+  /**
+   * Linked view sets of this database the DO wrote or read (Plan 5 Task 1), by link id, with the
+   * `linked_views.version` each reflects: a view write re-validates a set only when D1's version moved.
+   */
+  links: Map<string, { views: FullView[]; version: number }>;
   /** `databases.version` this copy reflects: every row with a higher `dbv` is newer than the copy. */
   version: number;
   /** What the stored computed values reflect: rows up to `self`, and each related database up to its version. */
@@ -46,12 +55,12 @@ export type DbCache = {
 };
 
 type DbRowOut = {
-  id: string; schema: string; views: string; version: number; synced: string; next_unique_id: number; uid_prefix: string | null;
+  id: string; schema: string; views: string; views_version: number; version: number; synced: string; next_unique_id: number; uid_prefix: string | null;
   acl_id: string; space_kind: 'teamspace' | 'private'; space_id: string; locked: number; trashed_at: number | null; title: string;
 };
 /** A `pages` row as ROW_COLUMNS reads it. */
 export type PageRowOut = {
-  id: string; title: string; icon: string | null; position: string; created_at: number; created_by: string; edited_at: number; edited_by: string;
+  id: string; title: string; icon: string | null; cover: string | null; position: string; created_at: number; created_by: string; edited_at: number; edited_by: string;
   unique_num: number | null; props: string | null; computed: string | null; acl_id: string; props_edited_at: number | null; trashed_at: number | null; dbv: number;
   locked?: number;
 };
@@ -112,7 +121,7 @@ export function touchedBytes(m: Map<string, Set<string>> | undefined): number {
 
 /** Estimated heap bytes of a cached row: strings count 2 bytes a character, plus a fixed overhead. */
 export function rowBytes(r: CachedRow): number {
-  return ROW_OVERHEAD + 2 * (r.title.length + r.position.length + JSON.stringify(r.values).length + JSON.stringify(r.computed).length);
+  return ROW_OVERHEAD + 2 * (r.title.length + r.position.length + (r.cover?.length ?? 0) + JSON.stringify(r.values).length + JSON.stringify(r.computed).length);
 }
 
 /** A row read from D1 (ROW_COLUMNS) as the cache holds it. */
@@ -122,12 +131,14 @@ export function rowOf(r: PageRowOut, schema: Schema): CachedRow {
     id: r.id, title: r.title, position: r.position, created_at: r.created_at, created_by: r.created_by, edited_at: r.edited_at,
     edited_by: r.edited_by, unique_num: r.unique_num, values, computed: parseObj<Record<string, Computed>>(r.computed, {}),
     parent_item: parentItemOf(schema, values), acl_id: r.acl_id, icon: r.icon, props_edited_at: r.props_edited_at, dbv: r.dbv,
+    ...(r.cover ? { cover: r.cover } : {}),
     ...(r.locked ? { locked: 1 } : {}),
   };
 }
 
-// `locked` changes go through PATCH /api/pages/:id, which also sets edited_at: rows_version_au catches them up.
-export const ROW_COLUMNS = `id, title, icon, position, created_at, created_by, edited_at, edited_by, unique_num, props, computed, acl_id, props_edited_at, trashed_at, dbv, locked`;
+// `locked` changes go through PATCH /api/pages/:id, which also sets edited_at: rows_version_au catches them up;
+// `cover` is in that trigger's column list itself (0019, F12).
+export const ROW_COLUMNS = `id, title, icon, cover, position, created_at, created_by, edited_at, edited_by, unique_num, props, computed, acl_id, props_edited_at, trashed_at, dbv, locked`;
 
 /** The relation targets of a schema (a self relation included). */
 export function targetsOfSchema(schema: Schema): Set<string> {
@@ -392,7 +403,7 @@ export class DbCacheStore {
         ? []
         : [
             db.prepare(
-              `SELECT d.page_id AS id, d.schema, d.views, d.version, d.synced, d.next_unique_id, d.uid_prefix,
+              `SELECT d.page_id AS id, d.schema, d.views, d.views_version, d.version, d.synced, d.next_unique_id, d.uid_prefix,
                       p.acl_id, p.space_kind, p.space_id, p.locked, p.trashed_at, p.title
                FROM databases d JOIN pages p ON p.id = d.page_id AND p.kind = 'database' WHERE d.page_id IN (SELECT value FROM json_each(?1))`,
             ).bind(JSON.stringify(ids)),
@@ -423,7 +434,7 @@ export class DbCacheStore {
       const schema = parseObj<Schema>(d.schema, { properties: [], sub_items: null });
       if (!Array.isArray(schema.properties)) schema.properties = [];
       if (schema.sub_items === undefined) schema.sub_items = null;
-      const views = parseObj<View[]>(d.views, []);
+      const views = parseObj<FullView[]>(d.views, []);
       const synced = parseObj(d.synced, { self: 0, targets: {} }) as DbCache['synced'];
       if (typeof synced.self !== 'number') synced.self = 0;
       if (!synced.targets || typeof synced.targets !== 'object') synced.targets = {};
@@ -432,7 +443,7 @@ export class DbCacheStore {
       if (isFresh) {
         if (entry) this.evict(id);
         entry = {
-          id, page: pageOf(d), schema, views, version: d.version, synced, next_unique_id: d.next_unique_id, uid_prefix: d.uid_prefix,
+          id, page: pageOf(d), schema, views, views_version: d.views_version, links: new Map(), version: d.version, synced, next_unique_id: d.next_unique_id, uid_prefix: d.uid_prefix,
           rows: new Map(), schemaRev: ++this.revs, bytes: 0, used: this.tick, touchedReady: false,
         };
         this.dbs.set(id, entry);
@@ -441,7 +452,7 @@ export class DbCacheStore {
         const e = entry!;
         const schemaMoved = JSON.stringify(e.schema) !== JSON.stringify(schema);
         const subItemsMoved = JSON.stringify(e.schema.sub_items) !== JSON.stringify(schema.sub_items);
-        Object.assign(e, { page: pageOf(d), schema, views, version: d.version, synced, next_unique_id: d.next_unique_id, uid_prefix: d.uid_prefix, used: this.tick });
+        Object.assign(e, { page: pageOf(d), schema, views, views_version: d.views_version, version: d.version, synced, next_unique_id: d.next_unique_id, uid_prefix: d.uid_prefix, used: this.tick });
         if (schemaMoved) e.schemaRev = ++this.revs;
         if (subItemsMoved) for (const r of e.rows.values()) r.parent_item = parentItemOf(schema, r.values);
       }

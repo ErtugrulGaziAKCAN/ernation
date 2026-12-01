@@ -47,6 +47,8 @@ export type RowOut = {
   id: string;
   title: string;
   icon: string | null;
+  /** The row page's cover (F12: board and gallery card previews). */
+  cover: string | null;
   level: Level;
   position: string;
   parent_item: string | null;
@@ -199,7 +201,7 @@ export function rowOut(db: DbCache, row: CachedRow, level: Level, schema: Schema
     } else if (!READ_ONLY_TYPES.has(p.type) && p.type !== 'title' && Object.hasOwn(row.values, p.id)) values[p.id] = row.values[p.id];
   }
   return {
-    id: row.id, title: row.title, icon: row.icon, level, position: row.position, parent_item: row.parent_item,
+    id: row.id, title: row.title, icon: row.icon, cover: row.cover ?? null, level, position: row.position, parent_item: row.parent_item,
     unique_id: row.unique_num === null ? null : db.uid_prefix ? `${db.uid_prefix}-${row.unique_num}` : String(row.unique_num),
     created_at: row.created_at, created_by: row.created_by, edited_at: row.edited_at, edited_by: row.edited_by,
     props_edited_at: row.props_edited_at, locked: !!row.locked, values,

@@ -182,6 +182,14 @@ export const ERRORS = {
   invalid_cursor: 'Sayfalama imleci geçersiz.',
   too_many_steps: 'Bu istek tek çağrıda yapılamayacak kadar çok adım gerektiriyor ({steps}, en çok {max}); daha küçük parçalara bölün.',
 
+  // Databases: views and linked views (shared/src/views, worker/src/databases/views.ts)
+  invalid_view: 'Görünüm ayarı geçersiz.',
+  view_not_found: 'Görünüm bulunamadı.',
+  last_view: 'Son görünüm silinemez.',
+  view_limit: 'Bir veritabanında en çok {max} görünüm olabilir.',
+  views_too_large: 'Görünüm ayarları çok büyük.',
+  linked_view_limit: 'Bir sayfada en çok {max} bağlantılı görünüm olabilir.',
+
   // Files and link previews
   file_too_large: 'Dosya çok büyük (en çok {max} MB).',
   storage_full: 'Dosya alanı doldu; eski dosyaları silin ya da çalışma alanı sahibine bildirin.',

@@ -5,6 +5,7 @@ import { DbCacheStore, MAX_CACHE_BYTES } from '../src/databases/cache';
 import type { Workspace } from '../src/databases/workspace-do';
 import type { Env } from '../src/env';
 import worker from '../src/index';
+import { dbHelpers, json, ops, pid, refusal, rows as dbRows } from './db-helpers';
 import { bootstrapOwner, createTeamspace, insertPage, mintToken, newUser, ORIGIN, send, type Who } from './helpers';
 import { call, initialize } from './mcp-helpers';
 import { until } from './room-client';
@@ -28,52 +29,15 @@ beforeAll(async () => {
   ts = await createTeamspace(owner, 'Satır alanı', 'closed');
 });
 
-/** A teamspace page with its own ACL: exactly the given people at the given levels. */
-async function pageFor(grants: [Who, Level][], title = 'Üst sayfa'): Promise<string> {
-  const id = await insertPage({ title, createdBy: owner.id, teamspace: ts });
-  await e.DB.batch([
-    e.DB.prepare(`UPDATE pages SET acl_id = 'c:' || id, perm_custom = 1 WHERE id = ?1`).bind(id),
-    ...grants.map(([who, level]) => e.DB.prepare('INSERT INTO acl_grants (acl_id, principal, level) VALUES (?, ?, ?)').bind(`c:${id}`, `u:${who.id}`, level)),
-  ]);
-  return id;
-}
+/** The database fixtures (db-helpers.ts) bound to this file's owner and teamspace. */
+const { pageFor, newDb } = dbHelpers(() => ({ owner, teamspace: ts }));
 
 type RowOut = {
   id: string; title: string; icon: string | null; level: Level; position: string; parent_item: string | null; unique_id: string | null;
   created_at: number; created_by: string; edited_at: number; edited_by: string; props_edited_at: number | null; values: Record<string, any>;
 };
 
-async function json(res: Response) {
-  return (await res.json()) as any;
-}
-async function refusal(res: Response) {
-  const body = (await res.json()) as { code: string; params?: Record<string, unknown> };
-  return { status: res.status, code: body.code, ...(body.params ? { params: body.params } : {}) };
-}
-
-/** A database under a fresh page: `who` gets full there, the others the given levels. */
-async function newDb(who: Who, title: string, properties: unknown[] = [], others: [Who, Level][] = []): Promise<{ id: string; schema: Schema }> {
-  const parent = await pageFor([[who, 'full'], ...others]);
-  const res = await send('POST', '/api/databases', who, { parent: { kind: 'page', id: parent }, title, properties });
-  expect(res.status, JSON.stringify(await res.clone().json())).toBe(201);
-  const out = await json(res);
-  return { id: out.page.id, schema: out.database.schema };
-}
-async function ops(who: Who, db: string, list: unknown[]): Promise<Schema> {
-  const res = await send('PATCH', `/api/databases/${db}/schema`, who, { ops: list });
-  expect(res.status, JSON.stringify(await res.clone().json())).toBe(200);
-  return (await json(res)).schema as Schema;
-}
-const pid = (s: Schema, name: string) => {
-  const p = s.properties.find((x) => x.name === name);
-  if (!p) throw new Error(`no property ${name}`);
-  return p.id;
-};
-async function rows(who: Who, db: string, list: unknown[]): Promise<RowOut[]> {
-  const res = await send('POST', `/api/databases/${db}/rows`, who, { rows: list });
-  expect(res.status, JSON.stringify(await res.clone().json())).toBe(201);
-  return (await json(res)).rows as RowOut[];
-}
+const rows = (who: Who, db: string, list: unknown[]) => dbRows<RowOut>(who, db, list);
 const writeRaw = (who: Who, row: string, values: Record<string, unknown>, extra: Record<string, unknown> = {}) =>
   send('PATCH', `/api/pages/${row}/properties`, who, { values, ...extra });
 async function write(who: Who, row: string, values: Record<string, unknown>): Promise<RowOut> {

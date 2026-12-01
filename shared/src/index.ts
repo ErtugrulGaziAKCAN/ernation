@@ -12,3 +12,4 @@ export * from './database';
 export * from './formula';
 export { rollup } from './database/rollup';
 export * from './query';
+export * from './views';

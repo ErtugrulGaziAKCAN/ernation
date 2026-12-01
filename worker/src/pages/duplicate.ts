@@ -727,8 +727,9 @@ export async function duplicatePages(
     for (const chunk of chunks(dbs)) {
       stmts.push(
         d1.prepare(
-          `INSERT INTO databases (page_id, schema, views, next_unique_id, uid_prefix, version, synced)
-           SELECT j.value ->> '$.id', j.value ->> '$.schema', s.views, s.next_unique_id, NULL, 1, '{}' FROM json_each(?1) j JOIN databases s ON s.page_id = j.key WHERE ${MARK}`,
+          `INSERT INTO databases (page_id, schema, views, next_unique_id, uid_prefix, version, synced, inline, layout, views_version)
+           SELECT j.value ->> '$.id', j.value ->> '$.schema', s.views, s.next_unique_id, NULL, 1, '{}', s.inline, s.layout, s.views_version
+           FROM json_each(?1) j JOIN databases s ON s.page_id = j.key WHERE ${MARK}`,
         ).bind(chunk),
       );
     }

@@ -5,8 +5,9 @@ import type { Env } from '../env';
 // Worker's access check, to a hibernating WebSocket of the Workspace DO tagged with the database
 // id. The DO never reads what clients send; after a write or reconcile that moved a database it
 // sends `{"t":"changed","db":"<id>","v":<version>}` to that tag, `{"t":"schema",…}` after a schema
-// op. Messages carry no data: the client re-queries with its own permissions, so there is no
-// per-message access check (P4-R43). Each socket remembers when it was accepted; the DO's alarm
+// op, `{"t":"views","db":"<id>","v":<views_version>}` after a view write (Plan 5). Messages carry
+// no data: the client re-queries with its own permissions, so there is no per-message access check
+// (P4-R43). Each socket remembers when it was accepted; the DO's alarm
 // closes it after DB_LIVE_MAX_MS (code 4000) and the client reconnects through the Worker.
 
 /** The header that tells the DO which database a forwarded upgrade is for (set by the Worker only). */
@@ -55,10 +56,12 @@ export function acceptLive(state: DurableObjectState, request: Request, now: num
 }
 
 /**
- * Tells the database's open sockets it changed (`changed`) or its schema did (`schema`, with `sv`:
- * its schema_version, the base of the next schema edit, P4-R82).
+ * Tells the database's open sockets it changed (`changed`), its schema did (`schema`, with `sv`:
+ * its schema_version, the base of the next schema edit, P4-R82) or one of its view sets did
+ * (`views`, `v` = its views_version; a linked set's change sends the database's unchanged
+ * views_version and never the link's id, Plan 5 F8: subscribers re-read the sets they show).
  */
-export function notify(state: DurableObjectState, db: string, t: 'changed' | 'schema', v: number, sv?: number): void {
+export function notify(state: DurableObjectState, db: string, t: 'changed' | 'schema' | 'views', v: number, sv?: number): void {
   const message = JSON.stringify(sv === undefined ? { t, db, v } : { t, db, v, sv });
   for (const ws of state.getWebSockets(db)) {
     try {

@@ -8,18 +8,16 @@ import {
   PROPERTY_TYPES,
   renameInFormula,
   ROLLUP_FUNCTIONS_BY_TYPE,
-  validateQuery,
+  pruneViews,
   validateSchema,
+  type View,
   type ConvertCtx,
   type ErrorCode,
-  type Filter,
   type FType,
-  type GroupBy,
   type Option,
   type PropertyDef,
   type PropertyType,
   type Schema,
-  type Sort,
   type StatusConfig,
   isObj,
 } from '@ernation/shared';
@@ -39,30 +37,8 @@ import type { Caller } from './stub';
 // the read checked (`edit` on the database, unlocked, live). Each written database moves its
 // `version` once and logs one 'schema' change.
 
-/** A table view (spec §4). Plan 4 reads filter, sorts, group_by, sub_group_by and sub_items; the rest is kept for Plan 5. */
-export type View = {
-  id: string;
-  name: string;
-  type: 'table' | 'board' | 'list' | 'chart' | 'form';
-  filter: Filter | null;
-  sorts: Sort[];
-  group_by: GroupBy | null;
-  sub_group_by: GroupBy | null;
-  sub_items: 'parents' | 'parents_and_children' | 'children';
-  hidden: string[];
-  widths: Record<string, number>;
-  order: string[];
-  open_in: 'side' | 'center' | 'full';
-  calculations: Record<string, string>;
-};
-
-/** A new database's one view: a table with no name (the UI shows "Tablo"/"Table"). */
-export function defaultView(): View {
-  return {
-    id: crypto.randomUUID(), name: '', type: 'table', filter: null, sorts: [], group_by: null, sub_group_by: null,
-    sub_items: 'parents_and_children', hidden: [], widths: {}, order: [], open_in: 'side', calculations: {},
-  };
-}
+/** The view type lives in shared/src/views (Plan 5 F9); re-exported for Plan 4's importers. */
+export type { View } from '@ernation/shared';
 
 export type PropertyInput = { name: string; type: PropertyType; config?: object; two_way?: boolean; partner_name?: string };
 export type SchemaOp =
@@ -468,9 +444,10 @@ export async function updateSchema(
   }
 
   // Views: conditions, sorts and groups on a deleted or retyped property, or on a formula (its
-  // result type may have moved), are kept only while they still validate.
+  // result type may have moved), are kept only while they still validate (shared pruneViews); a
+  // pruned set moves views_version too (Plan 5 F7).
   const schemas = new Map([...work.values()].map((w) => [w.id, w.schema]));
-  for (const w of work.values()) if (w.touched.size > 0) w.views = w.views.map((v) => cleanView(v, w.schema, w.touched, formulaTypes(w.id, schemas)));
+  for (const w of work.values()) if (w.touched.size > 0) w.views = pruneViews(w.schema, w.views, { changed: w.touched, formulaTypes: formulaTypes(w.id, schemas) });
 
   // Rows: converted values and unique numbers, written once each.
   if (plan.numberRows) {
@@ -513,7 +490,7 @@ export async function updateSchema(
   for (const w of [A, ...written.filter((w) => w !== A)]) {
     stmts.push(
       stmt(
-        `UPDATE databases SET schema = ?5, views = ?6, version = version + 1${w === A ? ', uid_prefix = ?7' : ''} WHERE page_id = ?4 AND ${guard}`,
+        `UPDATE databases SET schema = ?5, views_version = views_version + (views IS NOT ?6), views = ?6, version = version + 1${w === A ? ', uid_prefix = ?7' : ''} WHERE page_id = ?4 AND ${guard}`,
         w.id, JSON.stringify(w.schema), JSON.stringify(w.views), ...(w === A ? [prefix] : []),
       ),
     );
@@ -1018,51 +995,11 @@ function targetsOf(w: Work, work: Map<string, Work>): Map<string, Schema> {
 }
 
 /** Each formula property's result type in database `db` (for view conditions on formulas). */
-function formulaTypes(db: string, schemas: ReadonlyMap<string, Schema>): Map<string, FType> {
+export function formulaTypes(db: string, schemas: ReadonlyMap<string, Schema>): Map<string, FType> {
   const out = new Map<string, FType>();
   const schema = schemas.get(db);
   if (!schema) return out;
   const env = createTypeEnv(db, schemas);
   for (const p of schema.properties) if (p.type === 'formula') out.set(p.id, env.propType(db, p));
-  return out;
-}
-
-/**
- * The view without the filter conditions, sorts and groups that name a property of `changed`
- * (or a formula) and no longer validate against `schema`; a deleted property also leaves the
- * view's column settings.
- */
-export function cleanView(view: View, schema: Schema, changed: ReadonlySet<string>, types: ReadonlyMap<string, FType>): View {
-  if (!isObj(view)) return view;
-  const ids = new Set(schema.properties.map((p) => p.id));
-  const formulas = new Set(schema.properties.filter((p) => p.type === 'formula').map((p) => p.id));
-  const suspect = (id: unknown) => typeof id === 'string' && (changed.has(id) || formulas.has(id) || !ids.has(id));
-  const fits = (q: Record<string, unknown>) => validateQuery(schema, q, types).ok;
-  const prune = (f: unknown): Filter | null => {
-    if (!isObj(f)) return null;
-    for (const key of ['and', 'or'] as const) {
-      if (Array.isArray(f[key])) {
-        const kids = (f[key] as unknown[]).map(prune).filter((k): k is Filter => k !== null);
-        return kids.length > 0 ? ({ [key]: kids } as Filter) : null;
-      }
-    }
-    return suspect(f.property) && !fits({ filter: f }) ? null : (f as Filter);
-  };
-  const out: View = { ...view };
-  if (view.filter !== null && view.filter !== undefined) out.filter = prune(view.filter);
-  if (Array.isArray(view.sorts)) out.sorts = view.sorts.filter((s) => !(isObj(s) && suspect((s as { property?: unknown }).property) && !fits({ sorts: [s] })));
-  const groupFits = (g: GroupBy | null | undefined) => !g || !isObj(g) || !suspect(g.property) || fits({ group_by: g });
-  let group = groupFits(view.group_by) ? view.group_by ?? null : null;
-  let sub = groupFits(view.sub_group_by) ? view.sub_group_by ?? null : null;
-  if (!group && sub) [group, sub] = [sub, null];
-  out.group_by = group;
-  out.sub_group_by = sub;
-  const gone = (id: string) => !ids.has(id);
-  if (Array.isArray(view.hidden)) out.hidden = view.hidden.filter((id) => !gone(id));
-  if (Array.isArray(view.order)) out.order = view.order.filter((id) => !gone(id));
-  for (const key of ['widths', 'calculations'] as const) {
-    const m = view[key];
-    if (isObj(m)) out[key] = Object.fromEntries(Object.entries(m).filter(([id]) => !gone(id))) as never;
-  }
   return out;
 }

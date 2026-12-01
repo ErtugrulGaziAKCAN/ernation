@@ -1,4 +1,4 @@
-import { validateSchema, type PropertyType, type Schema } from '@ernation/shared';
+import { defaultView, maskHiddenIds, validateSchema, type FullView, type PropertyType, type Schema } from '@ernation/shared';
 import { Hono, type Context } from 'hono';
 import { levelOfRankSql, pageAccess, rankOnPageSql, checkLevel, UUID } from '../acl/acl';
 import { MAX_TITLE } from '@ernation/shared';
@@ -11,7 +11,8 @@ import { createPages, requireLive } from '../pages/write';
 import { addressesStmt, addressOf, type AddressRow } from './address';
 import { forwardedLive } from './live';
 import { unwrap } from './result';
-import { defaultView, LINKED_TYPES, schemaStatus } from './schema-ops';
+import { LINKED_TYPES, schemaStatus } from './schema-ops';
+import { hiddenViewIdsSql } from './views';
 import { hideTargets } from './schema-mask';
 import { callerOf, workspace } from './stub';
 
@@ -55,7 +56,7 @@ export async function createDatabase(db: D1Database, me: AuthUser, input: Record
   if (!checked.ok) fail(schemaStatus(checked.code), checked.code, checked.params ? { params: checked.params } : {});
   const schema = checked.schema;
   const uid = schema.properties.find((p) => p.type === 'unique_id');
-  const views = [defaultView()];
+  const views = [defaultView('table', schema, { id: crypto.randomUUID(), name: '' })];
   let page: string;
   try {
     [page] = (await createPages(db, me, input.parent, [{ title: input.title, icon: input.icon }], input.after, {
@@ -75,15 +76,18 @@ export async function createDatabase(db: D1Database, me: AuthUser, input: Record
 }
 
 /**
- * GET /api/databases/:id: `{database: {id, title, icon, level, locked, schema, views, version, schema_version}}`,
- * JSON built by D1 in the batch that reads the access (`view`; a trashed database stays readable,
- * as GET /api/pages/:id). One D1 call.
+ * The statements of a database's read (`databaseBody`, `linkedViewBody`), to ride in a
+ * `pageAccess` batch over ?1 (the database) and ?2 (the caller): its JSON built by D1, the related
+ * databases the caller cannot see (P4-R83 m1) and the page ids its views name that the caller
+ * cannot see (F6).
  */
-export async function databaseBody(db: D1Database, me: AuthUser, id: string): Promise<string> {
-  const { access, extra } = await pageAccess(db, me, id, [
+export function databaseStatements(db: D1Database, me: AuthUser, id: string): D1PreparedStatement[] {
+  return [
     db.prepare(
       `SELECT json_object('id', p.id, 'title', p.title, 'icon', p.icon, 'level', ${levelOfRankSql(rankOnPageSql('p', '?2'))},
-              'locked', json(CASE WHEN p.locked THEN 'true' ELSE 'false' END), 'schema', json(d.schema), 'views', json(d.views), 'version', d.version, 'schema_version', d.schema_version) AS j
+              'locked', json(CASE WHEN p.locked THEN 'true' ELSE 'false' END), 'inline', json(CASE WHEN d.inline THEN 'true' ELSE 'false' END),
+              'schema', json(d.schema), 'views', json(d.views), 'layout', json(d.layout),
+              'version', d.version, 'schema_version', d.schema_version, 'views_version', d.views_version) AS j
        FROM pages p JOIN databases d ON d.page_id = p.id WHERE p.id = ?1 AND p.kind = 'database'`,
     ).bind(id, me.id),
     // Related databases the caller cannot see (P4-R83 m1): their ids leave the schema.
@@ -92,16 +96,36 @@ export async function databaseBody(db: D1Database, me: AuthUser, id: string): Pr
        WHERE d.page_id = ?1 AND x.value ->> '$.type' = 'relation' AND x.value ->> '$.config.target' <> ?1
          AND NOT EXISTS (SELECT 1 FROM pages tp WHERE tp.id = x.value ->> '$.config.target' AND ${rankOnPageSql('tp', '?2')} > 0)`,
     ).bind(id, me.id),
-  ]);
+    // Page ids in the saved views the caller cannot see (F6): nearly always none.
+    db.prepare(hiddenViewIdsSql('databases d', 'd.page_id = ?1', 'd.views', 'd.schema')).bind(id, me.id),
+  ];
+}
+
+/** The database's JSON text from `databaseStatements`' results, masked for the caller; null when it is no database. */
+export function databaseJson(results: D1Result[]): string | null {
+  const j = (results[0]?.results[0] as { j: string } | undefined)?.j;
+  if (!j) return null;
+  const hidden = new Set(((results[1]?.results ?? []) as { t: string }[]).map((r) => r.t));
+  const unseen = new Set(((results[2]?.results ?? []) as { id: string }[]).map((r) => r.id));
+  // Nearly always neither: D1's JSON passes through untouched.
+  if (hidden.size === 0 && unseen.size === 0) return j;
+  const d = JSON.parse(j) as { schema: Schema; views: FullView[] };
+  if (hidden.size) d.schema = hideTargets(d.schema, (t) => hidden.has(t));
+  if (unseen.size) d.views = maskHiddenIds(d.views, unseen);
+  return JSON.stringify(d);
+}
+
+/**
+ * GET /api/databases/:id: `{database: {id, title, icon, level, locked, inline, schema, views, layout,
+ * version, schema_version, views_version}}`, JSON built by D1 in the batch that reads the access
+ * (`view`; a trashed database stays readable, as GET /api/pages/:id). One D1 call.
+ */
+export async function databaseBody(db: D1Database, me: AuthUser, id: string): Promise<string> {
+  const { access, extra } = await pageAccess(db, me, id, databaseStatements(db, me, id));
   checkLevel(access, 'view');
-  const j = (extra[0]?.results[0] as { j: string } | undefined)?.j;
+  const j = databaseJson(extra);
   if (!j) fail(400, 'not_a_database');
-  const hidden = new Set(((extra[1]?.results ?? []) as { t: string }[]).map((r) => r.t));
-  // Nearly always none: D1's JSON passes through untouched.
-  if (hidden.size === 0) return `{"database":${j}}`;
-  const d = JSON.parse(j) as { schema: Schema };
-  d.schema = hideTargets(d.schema, (t) => hidden.has(t));
-  return `{"database":${JSON.stringify(d)}}`;
+  return `{"database":${j}}`;
 }
 
 /** Mounted at /api/databases. */
@@ -132,6 +156,18 @@ databases.patch('/:id/schema', async (c) => {
   const want = input.if_schema_version;
   if (want !== undefined && (typeof want !== 'number' || !Number.isSafeInteger(want) || want < 0)) fail(400, 'invalid_request');
   return c.json(unwrap(await workspace(c.env).updateSchema(callerOf(me), id, input.ops, want as number | undefined)));
+});
+
+/**
+ * PATCH /api/databases/:id/views {ops}: up to 20 view operations (shared applyViewOps; `edit` on
+ * the database, unlocked; the DO checks) → `{ views, views_version }`. One DO call.
+ */
+databases.patch('/:id/views', async (c) => {
+  const me = await requireUser(c);
+  const id = c.req.param('id');
+  const input = await body(c);
+  if (!UUID.test(id)) fail(404, 'page_not_found');
+  return jsonText(c, unwrap(await workspace(c.env).updateViews(callerOf(me), { db: id }, input.ops)));
 });
 
 /**

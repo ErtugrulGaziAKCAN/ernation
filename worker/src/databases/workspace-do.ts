@@ -10,6 +10,7 @@ import { ok, refuse, type DbResult } from './result';
 import { countWrites } from './count-writes';
 import { createRows, reconcile, writeValues, type AgentWrite, type RowsCtx } from './rows';
 import { updateSchema, type View } from './schema-ops';
+import { createLinkedView, updateViews, type NewLink, type ViewsTarget } from './views';
 import type { Caller } from './stub';
 import { duplicateLimits, duplicatePages as copyPages, DUPLICATE_ROWS_PER_HOUR, DUPLICATES_PER_HOUR, type DuplicateLimits, type DuplicateStats } from '../pages/duplicate';
 import { roomTiming } from '../rooms/timing';
@@ -282,6 +283,27 @@ export class Workspace extends DurableObject {
       const v = this.cache.get(dbId)?.version;
       return v !== undefined && v > r.value.version ? { ok: true, value: { ...r.value, version: v } } : r;
     });
+  }
+
+  /**
+   * PATCH /api/databases/:id/views and PATCH /api/linked-views/:id (views.ts): up to 20 view ops on
+   * a database's set (`edit`, unlocked) or a linked block's (`edit` on the host, `view` on the
+   * database). Moves only views_version (a link: its own version), logs one 'schema' change, no
+   * meta.seq (F7); the database's sockets get `{"t":"views","db","v"}`, a link's write with the
+   * database's unchanged views_version (F8). Answers `{ views, views_version }` / `{ views, version }`.
+   */
+  updateViews(by: Caller, target: ViewsTarget, ops: unknown): Promise<DbResult<string>> {
+    return this.lock(async () => {
+      const r = await updateViews(this.d1, this.cache, by, target, ops);
+      if (!r.ok) return r;
+      notify(this.ctx, r.value.db, 'views', r.value.views_version);
+      return ok(r.value.text);
+    });
+  }
+
+  /** POST /api/linked-views (views.ts): the link of a database block, idempotent on (host, block). Answers `{ link }`. */
+  createLinkedView(by: Caller, input: NewLink): Promise<DbResult<string>> {
+    return this.lock(() => createLinkedView(this.d1, by, input));
   }
 
   /** Databases whose recompute after a schema change failed: kept in the DO's storage and retried by the alarm. */

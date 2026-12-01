@@ -1,0 +1,272 @@
+import { describe, expect, it } from 'vitest';
+import type { FType, PropertyDef, Schema } from '../src/database';
+import {
+  applyViewOps,
+  defaultView,
+  hiddenPageIds,
+  maskHiddenIds,
+  MAX_VIEWS,
+  normalizeView,
+  pruneViews,
+  type FullView,
+  type ViewOp,
+} from '../src/views';
+
+// Database views (Plan 5 Task 1): the view model, its defaults, validation, the view operations,
+// pruning after a schema change and the masking of page ids a reader cannot see.
+
+const TARGET = '6b0c5a4e-1f2d-4c3b-9a8e-7d6c5b4a3f21';
+const dateCfg = { date_format: 'full', time_format: '24' } as const;
+const PROPS: PropertyDef[] = [
+  { id: 'title', name: 'Ad', type: 'title', config: {} },
+  { id: 'etiket', name: 'Etiket', type: 'select', config: { options: [{ id: 'opt1', name: 'Kırmızı', color: 'red' }, { id: 'opt2', name: 'Mavi', color: 'blue' }] } },
+  {
+    id: 'durum', name: 'Durum', type: 'status',
+    config: {
+      options: [{ id: 'st1', name: 'Başlanmadı', color: 'default' }, { id: 'st2', name: 'Tamamlandı', color: 'green' }],
+      groups: [{ id: 'to_do', option_ids: ['st1'] }, { id: 'in_progress', option_ids: [] }, { id: 'complete', option_ids: ['st2'] }],
+      default: 'st1',
+    },
+  },
+  { id: 'sayi', name: 'Sayı', type: 'number', config: { format: 'number', decimals: null, show_as: 'number', color: 'default', divide_by: 100 } },
+  { id: 'metin', name: 'Metin', type: 'rich_text', config: {} },
+  { id: 'tarih', name: 'Tarih', type: 'date', config: dateCfg },
+  { id: 'dosya', name: 'Dosya', type: 'files', config: {} },
+  { id: 'onay', name: 'Onay', type: 'checkbox', config: {} },
+  { id: 'proje', name: 'Proje', type: 'relation', config: { target: TARGET, partner: null, limit: null } },
+  { id: 'carpim', name: 'Çarpım', type: 'formula', config: { expression: 'prop("Sayı") * 2' } },
+  { id: 'yazi', name: 'Yazı', type: 'formula', config: { expression: 'prop("Metin")' } },
+  { id: 'gun', name: 'Gün', type: 'formula', config: { expression: 'prop("Tarih")' } },
+  { id: 'toplam', name: 'Toplam', type: 'rollup', config: { relation: 'proje', target: 'title', function: 'count' } },
+  { id: 'acilis', name: 'Açılış', type: 'created_time', config: dateCfg },
+];
+const SCHEMA: Schema = { properties: PROPS, sub_items: null };
+const TYPES: ReadonlyMap<string, FType> = new Map<string, FType>([['carpim', 'number'], ['yazi', 'text'], ['gun', 'date']]);
+const NO_DATES: Schema = { properties: PROPS.filter((p) => p.type !== 'date' && p.id !== 'gun' && p.type !== 'created_time'), sub_items: null };
+
+/** A view as Plan 4 stored it (schema-ops' old zero-argument defaultView). */
+const plan4View = (over: Record<string, unknown> = {}) => ({
+  id: 'v-plan4', name: '', type: 'table', filter: null, sorts: [], group_by: null, sub_group_by: null, sub_items: 'parents_and_children',
+  hidden: [], widths: {}, order: [], open_in: 'side', calculations: {}, ...over,
+});
+const GROUP_DEFAULTS = { hidden: [], hide_empty: false, sort: 'manual', manual: [], colored: true };
+
+function normalized(input: unknown, schema: Schema = SCHEMA): FullView {
+  const r = normalizeView(schema, input, TYPES);
+  if (!r.ok) throw new Error(`refused: ${JSON.stringify(r)}`);
+  return r.view;
+}
+let n = 0;
+const newId = () => `v-new-${++n}`;
+function applied(views: FullView[], ops: ViewOp[]): FullView[] {
+  const r = applyViewOps(SCHEMA, views, ops, newId, TYPES);
+  if (!r.ok) throw new Error(`refused: ${JSON.stringify(r)}`);
+  return r.views;
+}
+const table = (id: string, name = '') => defaultView('table', SCHEMA, { id, name });
+
+describe('normalizeView', () => {
+  it('a Plan 4 view normalizes to a FullView with every default', () => {
+    expect(normalized(plan4View())).toEqual({
+      ...plan4View(),
+      icon: null,
+      load_limit: null,
+      group_settings: GROUP_DEFAULTS,
+      sub_group_settings: GROUP_DEFAULTS,
+      table: { wrap: false, vertical_lines: true, frozen: 1 },
+      board: { preview: 'cover', files_property: null, size: 'medium', fit_image: false, column_calc: { fn: 'count', property: 'title' } },
+      gallery: { preview: 'content', files_property: null, size: 'medium', fit_image: false, show_title: true },
+      calendar: { date_property: 'tarih', mode: 'month', show_weekends: true },
+      chart: null,
+      form: null,
+    });
+  });
+
+  it('a calendar date_property naming a text property → invalid_view {field: "calendar"}', () => {
+    expect(normalizeView(SCHEMA, plan4View({ calendar: { date_property: 'metin', mode: 'month', show_weekends: true } }), TYPES))
+      .toEqual({ ok: false, code: 'invalid_view', params: { field: 'calendar' } });
+    // Date-like: a date, a created or edited time, a formula with a date result.
+    for (const id of ['tarih', 'acilis', 'gun']) expect(normalized(plan4View({ calendar: { date_property: id } })).calendar.date_property).toBe(id);
+    expect(normalizeView(SCHEMA, plan4View({ calendar: { date_property: 'carpim' } }), TYPES)).toMatchObject({ ok: false, params: { field: 'calendar' } });
+  });
+
+  it('a Plan 4 view with calculations {Sayı: "sum"} keeps them typed; {Sayı: "bogus"} drops that entry', () => {
+    expect(normalized(plan4View({ calculations: { sayi: 'sum', title: 'count_values' } })).calculations).toEqual({ sayi: 'sum', title: 'count_values' });
+    expect(normalized(plan4View({ calculations: { sayi: 'bogus', title: 'count' } })).calculations).toEqual({ title: 'count' });
+    // Rollup-only functions are no calculations, and a function must fit the property's type.
+    expect(normalized(plan4View({ calculations: { sayi: 'show_original', title: 'sum', durum: 'count_per_group', tarih: 'earliest_date' } })).calculations)
+      .toEqual({ tarih: 'earliest_date' });
+  });
+
+  it('sum on a formula with a number result is kept; on a formula with a text result it is dropped', () => {
+    expect(normalized(plan4View({ calculations: { carpim: 'sum', yazi: 'sum' } })).calculations).toEqual({ carpim: 'sum' });
+    expect(normalized(plan4View({ calculations: { gun: 'latest_date', yazi: 'count_values' } })).calculations).toEqual({ gun: 'latest_date', yazi: 'count_values' });
+  });
+
+  it('a filter on an unknown property → invalid_view {field: "filter"}', () => {
+    expect(normalizeView(SCHEMA, plan4View({ filter: { property: 'yok', condition: 'is_empty' } }), TYPES))
+      .toEqual({ ok: false, code: 'invalid_view', params: { field: 'filter' } });
+    expect(normalizeView(SCHEMA, plan4View({ sorts: [{ property: 'yok', direction: 'ascending' }] }), TYPES)).toMatchObject({ ok: false, params: { field: 'sorts' } });
+    expect(normalizeView(SCHEMA, plan4View({ group_by: { property: 'dosya' } }), TYPES)).toMatchObject({ ok: false, params: { field: 'group_by' } });
+    // A formula condition is checked against the formula's result type.
+    expect(normalizeView(SCHEMA, plan4View({ filter: { property: 'yazi', condition: 'greater_than', value: 3 } }), TYPES)).toMatchObject({ ok: false, params: { field: 'filter' } });
+    expect(normalized(plan4View({ filter: { property: 'carpim', condition: 'greater_than', value: 3 } })).filter).toEqual({ property: 'carpim', condition: 'greater_than', value: 3 });
+  });
+
+  it('drops hidden, order and widths entries of unknown properties; widths stay within 32–2000 px', () => {
+    const v = normalized(plan4View({ hidden: ['sayi', 'yok'], order: ['yok', 'tarih', 'title'], widths: { sayi: 120, yok: 90 } }));
+    expect([v.hidden, v.order, v.widths]).toEqual([['sayi'], ['tarih', 'title'], { sayi: 120 }]);
+    for (const w of [31, 2001, 'geniş']) expect(normalizeView(SCHEMA, plan4View({ widths: { sayi: w } }), TYPES)).toMatchObject({ ok: false, params: { field: 'widths' } });
+    expect(normalizeView(SCHEMA, plan4View({ type: 'timeline' }), TYPES)).toMatchObject({ ok: false, params: { field: 'type' } });
+    expect(normalizeView(SCHEMA, plan4View({ load_limit: 30 }), TYPES)).toMatchObject({ ok: false, params: { field: 'load_limit' } });
+    expect(normalizeView(SCHEMA, plan4View({ board: { files_property: 'metin' } }), TYPES)).toMatchObject({ ok: false, params: { field: 'board' } });
+    expect(normalized(plan4View({ board: { files_property: 'dosya', size: 'large' } })).board).toMatchObject({ files_property: 'dosya', size: 'large', preview: 'cover' });
+  });
+
+  it('a show_if pointing at a later question → invalid_view {field: "form"}', () => {
+    const q = (property: string, show_if: unknown = null) => ({ property, label: null, description: null, required: false, show_if });
+    const form = (questions: unknown[]) => plan4View({ type: 'form', form: { title: 'Başvuru', description: '', questions, submit_label: null, confirmation: null } });
+    expect(normalizeView(SCHEMA, form([q('title', { property: 'etiket', any_of: ['opt1'] }), q('etiket')]), TYPES))
+      .toEqual({ ok: false, code: 'invalid_view', params: { field: 'form' } });
+    // An earlier select (option ids) or checkbox ("true"/"false") question is fine; a text one is not.
+    const ok = normalized(form([q('etiket'), q('onay'), q('title', { property: 'etiket', any_of: ['opt2'] }), q('sayi', { property: 'onay', any_of: ['true'] })]));
+    expect(ok.form!.questions.map((x) => x.show_if)).toEqual([null, null, { property: 'etiket', any_of: ['opt2'] }, { property: 'onay', any_of: ['true'] }]);
+    expect(normalizeView(SCHEMA, form([q('metin'), q('title', { property: 'metin', any_of: ['x'] })]), TYPES)).toMatchObject({ ok: false, params: { field: 'form' } });
+  });
+});
+
+describe('defaultView', () => {
+  it('defaultView table has sub_items parents_and_children', () => {
+    const v = table('v1');
+    expect(v).toMatchObject({ id: 'v1', name: '', type: 'table', sub_items: 'parents_and_children', open_in: 'side', group_by: null, chart: null, form: null });
+    expect(normalized(v)).toEqual(v);
+  });
+
+  it('defaultView board groups by the status property', () => {
+    // The status comes after a select in the schema: a status wins.
+    expect(defaultView('board', SCHEMA, { id: 'b', name: 'Pano' }).group_by).toEqual({ property: 'durum' });
+    const noStatus: Schema = { properties: PROPS.filter((p) => p.type !== 'status'), sub_items: null };
+    expect(defaultView('board', noStatus, { id: 'b', name: 'Pano' }).group_by).toEqual({ property: 'etiket' });
+    expect(defaultView('board', { properties: [PROPS[0]!], sub_items: null }, { id: 'b', name: 'Pano' }).group_by).toBeNull();
+    expect(defaultView('chart', SCHEMA, { id: 'c', name: 'Grafik' })).toMatchObject({
+      group_by: { property: 'durum' },
+      chart: { kind: 'bar_v', y: { fn: 'count', property: 'title' }, colors: 'auto', title: null, data_labels: false, hide_empty: true, legend: true },
+    });
+  });
+
+  it('defaultView gallery hides every property but the title', () => {
+    const v = defaultView('gallery', SCHEMA, { id: 'g', name: 'Galeri' });
+    expect(v.hidden).toEqual(PROPS.filter((p) => p.id !== 'title').map((p) => p.id));
+    expect(normalized(v)).toEqual(v);
+  });
+
+  it('defaultView calendar picks the first date property, and null without one', () => {
+    expect(defaultView('calendar', SCHEMA, { id: 'k', name: 'Takvim' }).calendar).toEqual({ date_property: 'tarih', mode: 'month', show_weekends: true });
+    expect(defaultView('calendar', NO_DATES, { id: 'k', name: 'Takvim' }).calendar.date_property).toBeNull();
+  });
+
+  it('defaultView form asks every writable property and skips formula, rollup and created_time', () => {
+    const v = defaultView('form', SCHEMA, { id: 'f', name: 'Form' });
+    expect(v.form!.questions.map((q) => q.property)).toEqual(['title', 'etiket', 'durum', 'sayi', 'metin', 'tarih', 'dosya', 'onay', 'proje']);
+    expect(v.form!.questions.every((q) => !q.required && q.show_if === null && q.label === null)).toBe(true);
+    expect(normalized(v)).toEqual(v);
+  });
+});
+
+describe('applyViewOps', () => {
+  it('update replaces only the patched fields', () => {
+    const base = normalized(plan4View({ sorts: [{ property: 'sayi', direction: 'descending' }], hidden: ['metin'] }));
+    const [v] = applied([base], [{ op: 'update', id: base.id, patch: { name: 'Yüksekler', table: { wrap: true, vertical_lines: false, frozen: 2 } } }]);
+    expect(v).toEqual({ ...base, name: 'Yüksekler', table: { wrap: true, vertical_lines: false, frozen: 2 } });
+    // A patch is validated as a whole view; the id stays.
+    expect(applyViewOps(SCHEMA, [base], [{ op: 'update', id: base.id, patch: { filter: { property: 'yok', condition: 'is_empty' } as never } }], newId, TYPES))
+      .toEqual({ ok: false, code: 'invalid_view', params: { field: 'filter' } });
+    expect(applyViewOps(SCHEMA, [base], [{ op: 'update', id: 'yok', patch: { name: 'x' } }], newId, TYPES)).toEqual({ ok: false, code: 'view_not_found' });
+  });
+
+  it('duplicate puts the copy right after the original with a new id', () => {
+    const views = [table('a', 'A'), table('b', 'B')];
+    const out = applied(views, [{ op: 'duplicate', id: 'a', name: 'A kopya' }]);
+    expect(out.map((v) => v.name)).toEqual(['A', 'A kopya', 'B']);
+    expect(out[1]!.id).not.toBe('a');
+    expect({ ...out[1]!, id: 'a', name: 'A' }).toEqual(views[0]);
+  });
+
+  it('move with after null puts the view first', () => {
+    const views = [table('a'), table('b'), table('c')];
+    expect(applied(views, [{ op: 'move', id: 'c', after: null }]).map((v) => v.id)).toEqual(['c', 'a', 'b']);
+    expect(applied(views, [{ op: 'move', id: 'a', after: 'b' }]).map((v) => v.id)).toEqual(['b', 'a', 'c']);
+    // An add lands at the end, after a view, or first.
+    const added = applied(views, [{ op: 'add', view: { type: 'board', name: 'Pano' }, after: 'a' }, { op: 'add', view: { type: 'list', name: 'Liste' } }]);
+    expect(added.map((v) => v.name)).toEqual(['', 'Pano', '', '', 'Liste']);
+    expect(added[1]).toMatchObject({ type: 'board', group_by: { property: 'durum' } });
+  });
+
+  it('deleting the last view → last_view', () => {
+    expect(applyViewOps(SCHEMA, [table('a')], [{ op: 'delete', id: 'a' }], newId, TYPES)).toEqual({ ok: false, code: 'last_view' });
+    expect(applied([table('a'), table('b')], [{ op: 'delete', id: 'a' }]).map((v) => v.id)).toEqual(['b']);
+  });
+
+  it('the 101st view → view_limit {max: 100}', () => {
+    const views = Array.from({ length: MAX_VIEWS - 1 }, (_, i) => table(`v${i}`));
+    expect(applied(views, [{ op: 'add', view: { type: 'table', name: 'Yüzüncü' } }])).toHaveLength(100);
+    expect(applyViewOps(SCHEMA, views, [{ op: 'add', view: { type: 'table', name: '100' } }, { op: 'duplicate', id: 'v0', name: '101' }], newId, TYPES))
+      .toEqual({ ok: false, code: 'view_limit', params: { max: 100 } });
+  });
+
+  it('a set over 256 KB → views_too_large', () => {
+    const big = { property: 'metin', condition: 'contains', value: 'ş'.repeat(10_000) } as const;
+    const adds: ViewOp[] = Array.from({ length: 14 }, (_, i) => ({ op: 'add', view: { type: 'table', name: `Büyük ${i}`, filter: big } }));
+    expect(applyViewOps(SCHEMA, [table('a')], adds, newId, TYPES)).toEqual({ ok: false, code: 'views_too_large' });
+    expect(applied([table('a')], adds.slice(0, 10))).toHaveLength(11);
+  });
+});
+
+describe('pruneViews', () => {
+  const form = (questions: string[]) => ({ title: 'F', description: '', questions: questions.map((property) => ({ property, label: null, description: null, required: false, show_if: null })), submit_label: null, confirmation: null });
+
+  it('pruneViews drops a deleted property from hidden, order, widths, calculations and questions', () => {
+    const v = normalized(plan4View({ type: 'form', hidden: ['sayi', 'metin'], order: ['sayi', 'title'], widths: { sayi: 90, title: 300 }, calculations: { sayi: 'sum', title: 'count' }, form: form(['title', 'sayi']) }));
+    const without: Schema = { properties: PROPS.filter((p) => p.id !== 'sayi'), sub_items: null };
+    const [out] = pruneViews(without, [v], { changed: new Set(['sayi']), formulaTypes: TYPES });
+    expect(out).toMatchObject({ hidden: ['metin'], order: ['title'], widths: { title: 300 }, calculations: { title: 'count' } });
+    expect(out!.form!.questions.map((q) => q.property)).toEqual(['title']);
+  });
+
+  it('pruneViews leaves views that name no changed property untouched', () => {
+    const a = normalized(plan4View({ id: 'a', hidden: ['metin'], sorts: [{ property: 'tarih', direction: 'ascending' }] }));
+    const b = normalized(plan4View({ id: 'b', calculations: { sayi: 'sum' } }));
+    const out = pruneViews(SCHEMA, [a, b], { changed: new Set(['sayi']), formulaTypes: TYPES });
+    expect(out[0]).toBe(a);
+    expect(out[1]).toEqual(b);
+  });
+
+  it('pruneViews keeps a valid filter on a formula with a date result', () => {
+    const v = normalized(plan4View({ filter: { and: [{ property: 'gun', condition: 'before', value: '2026-01-01' }, { property: 'sayi', condition: 'greater_than', value: 2 }] } }));
+    // Sayı became text: its number condition goes, the date formula's condition stays.
+    const retyped: Schema = { properties: PROPS.map((p) => (p.id === 'sayi' ? { id: 'sayi', name: 'Sayı', type: 'rich_text', config: {} } : p)), sub_items: null };
+    const [out] = pruneViews(retyped, [v], { changed: new Set(['sayi']), formulaTypes: TYPES });
+    expect(out!.filter).toEqual({ and: [{ property: 'gun', condition: 'before', value: '2026-01-01' }] });
+  });
+});
+
+describe('hidden page ids', () => {
+  it('maskHiddenIds turns a relation condition value into "hidden" and drops a hidden group key', () => {
+    const H = '0f9e8d7c-6b5a-4c3d-8e2f-1a0b9c8d7e6f';
+    const V = '1a2b3c4d-5e6f-4a1b-9c2d-3e4f5a6b7c8d';
+    const PERSON = '2b3c4d5e-6f7a-4b2c-8d3e-4f5a6b7c8d9e';
+    const v = normalized(plan4View({
+      type: 'board',
+      filter: { or: [{ property: 'proje', condition: 'contains', value: H }, { property: 'proje', condition: 'contains', value: V }] },
+      group_by: { property: 'proje' },
+      group_settings: { hidden: [H], hide_empty: false, sort: 'manual', manual: [V, H], colored: true },
+    }));
+    const people = normalized(plan4View({ id: 'p', filter: { property: 'title', condition: 'equals', value: PERSON } }));
+    expect(hiddenPageIds([v, people], SCHEMA).sort()).toEqual([H, V].sort());
+    const [out, same] = maskHiddenIds([v, people], new Set([H]));
+    expect(out!.filter).toEqual({ or: [{ property: 'proje', condition: 'contains', value: 'hidden' }, { property: 'proje', condition: 'contains', value: V }] });
+    expect(out!.group_settings).toEqual({ hidden: [], hide_empty: false, sort: 'manual', manual: [V], colored: true });
+    expect(same).toBe(people);
+    expect(JSON.stringify(out)).not.toContain(H);
+  });
+});

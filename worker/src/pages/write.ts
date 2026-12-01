@@ -215,7 +215,8 @@ export async function createPage(env: Env, db: D1Database, me: AuthUser, body: R
  * the JSON text of its page. Two D1 calls whatever the count (at most MAX_CREATE).
  */
 /** A database page's `databases` row, inserted in the page's own batch (POST /api/databases). */
-export type NewDatabase = { kind: 'database'; schema: string; views: string; uid_prefix: string | null };
+/** `views`: the database's first view set (createDatabase: shared `defaultView('table', …)`); `inline`: shown inside its parent's body (Plan 5). */
+export type NewDatabase = { kind: 'database'; schema: string; views: string; uid_prefix: string | null; inline?: boolean };
 
 /**
  * `env`: the Workspace DO a database parent hands its rows to (P4-R25: REST and MCP alike, so
@@ -308,8 +309,10 @@ export async function createPages(
   });
   if (database) {
     stmts.push(
-      db.prepare(`INSERT INTO databases (page_id, schema, views, uid_prefix) SELECT ?1, ?2, ?3, ?4 WHERE EXISTS (SELECT 1 FROM pages WHERE id = ?1)`)
-        .bind(ids[0], database.schema, database.views, database.uid_prefix),
+      db.prepare(
+        `INSERT INTO databases (page_id, schema, views, uid_prefix, inline, layout, views_version)
+         SELECT ?1, ?2, ?3, ?4, ?5, '{}', 0 WHERE EXISTS (SELECT 1 FROM pages WHERE id = ?1)`,
+      ).bind(ids[0], database.schema, database.views, database.uid_prefix, database.inline ? 1 : 0),
     );
   }
   stmts.push(bumpSeq(db));
@@ -759,7 +762,8 @@ export const TRASH_DAYS = 30;
 
 /**
  * The daily cron: pages trashed more than 30 days ago are deleted for good,
- * with their own ACLs (c:<id>), favorites, database schemas, comments,
+ * with their own ACLs (c:<id>), favorites, database schemas, the linked views
+ * they host or show (Plan 5), comments,
  * notifications, history and `files` rows (their sizes leave meta.files_bytes);
  * the FTS rows go with them (trigger). Their room storage and file chunks are
  * queued for `drainRoomPurges` (rooms/purge.ts). One D1 call.
@@ -772,6 +776,7 @@ export async function purgeTrash(db: D1Database, now: number) {
     db.prepare(`DELETE FROM acl_grants WHERE acl_id IN (SELECT 'c:' || id FROM (${old}))`).bind(cutoff),
     db.prepare(`DELETE FROM favorites WHERE page_id IN (${old})`).bind(cutoff),
     db.prepare(`DELETE FROM databases WHERE page_id IN (${old})`).bind(cutoff),
+    db.prepare(`DELETE FROM linked_views WHERE host_id IN (${old}) OR database_id IN (${old})`).bind(cutoff),
     db.prepare(`DELETE FROM comments WHERE page_id IN (${old})`).bind(cutoff),
     db.prepare(`DELETE FROM notifications WHERE page_id IN (${old})`).bind(cutoff),
     db.prepare(`DELETE FROM history WHERE page_id IN (${old})`).bind(cutoff),

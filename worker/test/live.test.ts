@@ -1,9 +1,10 @@
 import { env, runDurableObjectAlarm, runInDurableObject, SELF } from 'cloudflare:test';
-import type { Level, Schema } from '@ernation/shared';
+import type { Schema } from '@ernation/shared';
 import { beforeAll, describe, expect, it } from 'vitest';
 import type { Workspace } from '../src/databases/workspace-do';
 import type { Env } from '../src/env';
-import { bootstrapOwner, createTeamspace, insertPage, newUser, ORIGIN, send, type Who } from './helpers';
+import { dbHelpers, pid } from './db-helpers';
+import { bootstrapOwner, createTeamspace, newUser, ORIGIN, send, type Who } from './helpers';
 import { until } from './room-client';
 
 // Live database notices (Plan 4 Task 7, spec §9): GET /api/databases/:id/live upgrades to a
@@ -27,22 +28,8 @@ beforeAll(async () => {
   ts = await createTeamspace(owner, 'Canlı alan', 'closed');
 });
 
-async function pageFor(grants: [Who, Level][]): Promise<string> {
-  const id = await insertPage({ title: 'Üst', createdBy: owner.id, teamspace: ts });
-  await e.DB.batch([
-    e.DB.prepare(`UPDATE pages SET acl_id = 'c:' || id, perm_custom = 1 WHERE id = ?1`).bind(id),
-    ...grants.map(([who, level]) => e.DB.prepare('INSERT INTO acl_grants (acl_id, principal, level) VALUES (?, ?, ?)').bind(`c:${id}`, `u:${who.id}`, level)),
-  ]);
-  return id;
-}
-async function newDb(who: Who, title: string, properties: unknown[] = [], others: [Who, Level][] = []): Promise<{ id: string; parent: string; schema: Schema }> {
-  const parent = await pageFor([[who, 'full'], ...others]);
-  const res = await send('POST', '/api/databases', who, { parent: { kind: 'page', id: parent }, title, properties });
-  expect(res.status).toBe(201);
-  const out = (await res.json()) as { page: { id: string }; database: { schema: Schema } };
-  return { id: out.page.id, parent, schema: out.database.schema };
-}
-const pid = (s: Schema, name: string) => s.properties.find((p) => p.name === name)!.id;
+/** The database fixtures (db-helpers.ts) bound to this file's owner and teamspace. */
+const { newDb } = dbHelpers(() => ({ owner, teamspace: ts, parentTitle: 'Üst' }));
 async function addRow(who: Who, db: string, row: unknown): Promise<string> {
   const res = await send('POST', `/api/databases/${db}/rows`, who, { rows: [row] });
   expect(res.status).toBe(201);

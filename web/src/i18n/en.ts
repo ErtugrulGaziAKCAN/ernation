@@ -226,6 +226,12 @@ export const en: Messages = {
     invalid_group: 'The grouping isn’t valid.',
     invalid_cursor: 'The paging cursor isn’t valid.',
     too_many_steps: 'This request needs too many steps for one call ({steps}, at most {max}); split it into smaller ones.',
+    invalid_view: 'The view setting is not valid.',
+    view_not_found: 'View not found.',
+    last_view: 'The last view cannot be deleted.',
+    view_limit: 'A database can have at most {max} views.',
+    views_too_large: 'The view settings are too large.',
+    linked_view_limit: 'A page can have at most {max} linked views.',
   },
   signup: {
     title: 'Create an account',
