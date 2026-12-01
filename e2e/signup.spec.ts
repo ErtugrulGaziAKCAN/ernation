@@ -134,14 +134,44 @@ test('/gizlilik and /kosullar load without a session and contain both languages'
   await ctx.close();
 });
 
+test('a Google refusal shows in a browser that is already signed in, with a link on to the workspace', async () => {
+  // The Worker sends a refused Google sign-in to /login?error=<code>; a session must not hide it.
+  await owner.goto('/login?error=google-hata&next=%2F');
+  await expect(owner.getByRole('alert')).toHaveText('Google ile giriş yapılamadı. Yeniden deneyin.');
+  await expect(owner.getByRole('heading', { name: 'Giriş tamamlanamadı' })).toBeVisible();
+  await expect(owner).toHaveURL(/\/login\?error=google-hata/);
+  await owner.getByRole('link', { name: 'Çalışma alanına dön' }).click();
+  await expect(owner).toHaveURL(/\/$/);
+  await expect(owner.getByTestId('sidebar')).toBeVisible();
+  // The sign-up page too; without an error a signed-in visit still moves on at once.
+  await owner.goto('/signup?error=kayit-kapali');
+  await expect(owner.getByRole('alert')).toHaveText('Bu çalışma alanı şu an yalnız davetle katılım kabul ediyor.');
+  await owner.getByRole('link', { name: 'Çalışma alanına dön' }).click();
+  await expect(owner.getByTestId('sidebar')).toBeVisible();
+  await owner.goto('/login');
+  await expect(owner).toHaveURL(/\/$/);
+  await expect(owner.getByTestId('sidebar')).toBeVisible();
+});
+
+test('signed out, a Google refusal on the sign-up page shows there', async ({ browser }) => {
+  const ctx = await browser.newContext({ locale: 'tr-TR' });
+  const page = await ctx.newPage();
+  watch(page, 'stranger');
+  await page.goto('/signup?error=kayit-sinirli');
+  await expect(page.getByRole('alert')).toHaveText('Çok fazla kayıt isteği var; daha sonra deneyin.');
+  await expect(page.getByLabel('Adınız')).toBeVisible();
+  await ctx.close();
+});
+
 test('in the desktop app the Google button hands sign-in to the system browser', async ({ browser }) => {
   // The bridge of desktop/src/preload.js, recording the calls instead of opening a browser;
   // `opened` is what the shell answers (true: the browser opened).
   const desktopPage = async (path: string, opened: boolean | null) => {
     const ctx = await browser.newContext({ locale: 'tr-TR' });
     await ctx.addInitScript((answer) => {
-      const w = window as unknown as { ernationDesktop: unknown; googleCalls: number };
+      const w = window as unknown as { ernationDesktop: unknown; googleCalls: number; cancelCalls: number };
       w.googleCalls = 0;
+      w.cancelCalls = 0;
       w.ernationDesktop = {
         version: '0.1.0',
         platform: 'darwin',
@@ -152,6 +182,9 @@ test('in the desktop app the Google button hands sign-in to the system browser',
           w.googleCalls += 1;
           return answer;
         },
+        googleCancel: async () => {
+          w.cancelCalls += 1;
+        },
       };
     }, opened);
     const page = await ctx.newPage();
@@ -160,6 +193,7 @@ test('in the desktop app the Google button hands sign-in to the system browser',
     return { ctx, page };
   };
   const calls = (page: Page) => page.evaluate(() => (window as unknown as { googleCalls: number }).googleCalls);
+  const cancels = (page: Page) => page.evaluate(() => (window as unknown as { cancelCalls: number }).cancelCalls);
   for (const path of ['/login', '/signup']) {
     const { ctx, page } = await desktopPage(path, true);
     await expect(page.getByRole('status')).toHaveCount(0);
@@ -168,6 +202,45 @@ test('in the desktop app the Google button hands sign-in to the system browser',
     await expect(page.getByRole('alert')).toHaveCount(0);
     await expect(page).toHaveURL(new RegExp(`${path}$`));
     expect(await calls(page)).toBe(1);
+    await ctx.close();
+  }
+  // The wait offers Tekrar dene (the browser again) and Vazgeç; after 5 minutes it says the browser did not answer.
+  {
+    const { ctx, page } = await desktopPage('/login', true);
+    await page.clock.install();
+    await page.getByRole('link', { name: 'Google ile devam et' }).click();
+    await expect(page.getByRole('status')).toHaveText('Tarayıcında devam et…');
+    await page.getByRole('button', { name: 'Tekrar dene' }).click();
+    await expect(page.getByRole('status')).toHaveText('Tarayıcında devam et…');
+    expect(await calls(page)).toBe(2);
+    expect(await cancels(page)).toBe(0); // Tekrar dene: the shell supersedes the earlier attempt itself
+    await page.getByRole('button', { name: 'Vazgeç' }).click();
+    await expect(page.getByRole('status')).toHaveCount(0);
+    expect(await cancels(page)).toBe(1); // the shell and the server drop the abandoned attempt
+    await expect(page.getByRole('button', { name: 'Tekrar dene' })).toHaveCount(0);
+    await page.getByRole('link', { name: 'Google ile devam et' }).click();
+    await expect(page.getByRole('status')).toHaveText('Tarayıcında devam et…');
+    await page.clock.fastForward('05:00');
+    await expect(page.getByRole('alert')).toHaveText('Tarayıcıdan yanıt gelmedi. Giriş tamamlanmadıysa tekrar deneyin.');
+    await expect(page.getByRole('status')).toHaveCount(0);
+    expect(await cancels(page)).toBe(2);
+    await page.getByRole('button', { name: 'Tekrar dene' }).click();
+    await expect(page.getByRole('status')).toHaveText('Tarayıcında devam et…');
+    await expect(page.getByRole('alert')).toHaveCount(0);
+    expect(await calls(page)).toBe(4);
+    await ctx.close();
+  }
+  // A password sign-in during the wait gives the Google attempt up (the shell then ignores its hand-back).
+  {
+    const { ctx, page } = await desktopPage('/login', true);
+    await page.getByRole('link', { name: 'Google ile devam et' }).click();
+    await expect(page.getByRole('status')).toHaveText('Tarayıcında devam et…');
+    await page.getByLabel('E-posta').fill(OWNER.email);
+    await page.getByLabel('Şifre').fill(OWNER.password);
+    expect(await cancels(page)).toBe(0);
+    await page.getByRole('button', { name: 'Devam et' }).click();
+    await expect(page.getByTestId('sidebar')).toBeVisible({ timeout: 15_000 });
+    expect(await cancels(page)).toBe(1);
     await ctx.close();
   }
   // The shell could not open the browser (false), or refused the page (null): an error, no hint.

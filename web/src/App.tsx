@@ -3,6 +3,7 @@ import { api, ApiError, setUnauthorizedHandler, type User } from './api';
 import { JoinPage } from './auth/JoinPage';
 import { LoginPage } from './auth/LoginPage';
 import { PendingPage } from './auth/PendingPage';
+import { SignedInErrorPage } from './auth/SignedInErrorPage';
 import { SignupPage } from './auth/SignupPage';
 import { isLocale, setLocale, useT } from './i18n';
 import { setMeHandlers } from './me';
@@ -69,12 +70,13 @@ export function App() {
   }, [auth.state, route.name]);
 
   // Signed in on the sign-in page (a bookmark, the back button): on to `next`.
-  const loginNext = route.name === 'login' ? route.next : null;
+  // Not with an error (a Google refusal in a browser that has a session): that page shows it.
+  const loginNext = route.name === 'login' && !route.error ? route.next : null;
   useEffect(() => {
     if (auth.state === 'in' && loginNext !== null) navigate(loginNext, { replace: true });
   }, [auth.state, loginNext]);
 
-  const onSignup = route.name === 'signup';
+  const onSignup = route.name === 'signup' && !route.error;
   useEffect(() => {
     if (auth.state === 'in' && onSignup) navigate('/', { replace: true });
   }, [auth.state, onSignup]);
@@ -114,9 +116,10 @@ export function App() {
       </div>
     );
   if (route.name === 'signup') {
-    if (auth.state === 'in') return null; // the effect above sends a signed-in user home
+    if (auth.state === 'in') return route.error ? <SignedInErrorPage error={route.error} next="/" /> : null; // else the effect above sends them home
     return (
       <SignupPage
+        error={route.error}
         onSignedUp={() => {
           navigate('/', { replace: true });
           check();
@@ -125,7 +128,7 @@ export function App() {
     );
   }
   if (route.name === 'login') {
-    if (auth.state === 'in') return null; // the effect above sends a signed-in user on
+    if (auth.state === 'in') return route.error ? <SignedInErrorPage error={route.error} next={route.next} /> : null; // else the effect above sends them on
     return <LoginPage error={route.error} next={route.next} onSignedIn={(u) => signedIn(u, route.next)} />;
   }
   if (auth.state !== 'in') return null;

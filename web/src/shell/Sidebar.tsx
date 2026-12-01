@@ -1,4 +1,4 @@
-import { ChevronsLeft, ChevronDown, Home, Inbox, LayoutGrid, Search, Settings, SquarePen, Trash2 } from 'lucide-react';
+import { ChevronsLeft, ChevronsRight, ChevronDown, Home, Inbox, LayoutGrid, Search, Settings, SquarePen, Trash2 } from 'lucide-react';
 import { useRef, useState, type DragEvent, type ReactNode } from 'react';
 import type { User } from '../api';
 import { useT } from '../i18n';
@@ -24,9 +24,11 @@ import { workspaceLabel } from '../settings/settings-model';
 // and a hover "+" that creates one), Paylaşılanlar, Özel; then
 // Ayarlar (the settings window), Çöp kutusu. Şablonlar stays hidden until Plan 3.
 
-export function Sidebar(props: { user: User; model: Model; activePageId: string | null; floating?: boolean; onLeave?: () => void }) {
+export function Sidebar(props: {
+  user: User; model: Model; activePageId: string | null; floating?: boolean; onEnter?: () => void; onLeave?: () => void;
+}) {
   const m = useT();
-  const { user, model, activePageId, floating, onLeave } = props;
+  const { user, model, activePageId, floating, onEnter, onLeave } = props;
   const { width } = sidebarLayout.use();
   const [panel, setPanel] = useState<{ kind: 'workspace' | 'trash' | 'inbox'; anchor: HTMLElement } | null>(null);
   // A second press on the button that opened a panel closes it.
@@ -59,6 +61,7 @@ export function Sidebar(props: { user: User; model: Model; activePageId: string 
       data-testid="sidebar"
       aria-label={m.appName}
       style={{ width }}
+      onMouseEnter={floating ? onEnter : undefined}
       onMouseLeave={floating ? onLeave : undefined}
     >
       <div className="sidebar-top">
@@ -75,7 +78,18 @@ export function Sidebar(props: { user: User; model: Model; activePageId: string 
             </span>
             <ChevronDown size={14} className="workspace-caret" />
           </button>
-          {!floating && (
+          {floating ? (
+            // The peeked sidebar docks again from here (Notion's "keep open").
+            <button
+              type="button"
+              className="icon-button collapse-button"
+              aria-label={m.sidebar.expand}
+              title={`${m.sidebar.expand} (⌘\\)`}
+              onClick={() => sidebarLayout.set((l) => ({ ...l, collapsed: false }))}
+            >
+              <ChevronsRight size={18} />
+            </button>
+          ) : (
             <button
               type="button"
               className="icon-button collapse-button"

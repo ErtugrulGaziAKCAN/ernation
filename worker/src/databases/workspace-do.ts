@@ -20,6 +20,7 @@ import type { Caller } from './stub';
 import { duplicateLimits, duplicatePages as copyPages, DUPLICATE_ROWS_PER_HOUR, DUPLICATES_PER_HOUR, type DuplicateLimits, type DuplicateStats } from '../pages/duplicate';
 import { roomTiming } from '../rooms/timing';
 import { duplicateRow, restoreRow, trashRow } from './duplicate';
+import { dropFromRelations } from './purged';
 import {
   dueAt,
   gzipText,
@@ -41,6 +42,10 @@ const PENDING_KEY = 'pending_recompute';
 const PENDING_TRIES_KEY = 'pending_recompute_tries';
 /** When the next retry of the pending recomputes is due (the alarm also serves live socket expiries). */
 const PENDING_AT_KEY = 'pending_recompute_at';
+/** Tries of the pending relation cleanup after a purge (purge_cleanup), and when the next one is due. */
+const CLEANUP_TRIES_KEY = 'purge_cleanup_tries';
+const CLEANUP_AT_KEY = 'purge_cleanup_at';
+const SYSTEM: Writer = { id: 'system' };
 const RETRY_FIRST_MS = 30_000;
 const RETRY_MAX_MS = 15 * 60_000;
 const HOUR_MS = 3_600_000;
@@ -56,7 +61,8 @@ export const RETRY_MAX_TRIES = 8;
  * formulas and rollups at write time (compute.ts). A D1 `await` lets other calls in, so every
  * method runs inside `lock`: one promise chain, one call at a time. It keeps nothing in its own
  * storage (SQLite-backed only because the free plan has no other kind), except the databases whose
- * recompute after a schema change failed, which its alarm retries.
+ * recompute after a schema change failed and the relation cleanups after a purge that failed
+ * (`purge_cleanup`), which its alarm retries.
  *
  * Reads go through it too (query.ts: queries and row reads, masked per reader), and it holds the
  * live database sockets (live.ts): after every write that moved a database it tells that
@@ -66,7 +72,8 @@ export const RETRY_MAX_TRIES = 8;
  * stored values or schema it notes the database in its SQLite table `snapshot_due`, and its alarm
  * writes the due versions; restores, duplicates (pages/duplicate.ts, duplicate.ts) and a parent
  * item's trash and restore with its sub-items are its writes too. The alarm time is the earliest of
- * the next socket expiry, the next pending-recompute retry and the next due version.
+ * the next socket expiry, the next pending-recompute retry, the next relation-cleanup retry and the
+ * next due version.
  */
 export class Workspace extends DurableObject {
   /** The databases this instance has read; public for tests (`runInDurableObject`). */
@@ -94,6 +101,8 @@ export class Workspace extends DurableObject {
     this.cache = new DbCacheStore(() => this.d1);
     this.computer = new Computer(this.cache, workspaceZone(env.WORKSPACE_TZ));
     initVersionTables(ctx.storage.sql);
+    // Rows deleted for good whose ids still have to leave other rows' relations (purgedRows; the alarm retries).
+    ctx.storage.sql.exec('CREATE TABLE IF NOT EXISTS purge_cleanup (row_id TEXT PRIMARY KEY, db TEXT NOT NULL)');
     // Duplicates made in the last hour, per person, with the D1 rows each wrote (DUPLICATES_PER_HOUR, P4-R73 I4; DUPLICATE_ROWS_PER_HOUR, P4-R83 I3).
     ctx.storage.sql.exec('CREATE TABLE IF NOT EXISTS duplicate_log (actor TEXT NOT NULL, at INTEGER NOT NULL, rows INTEGER NOT NULL DEFAULT 0)');
     if (!ctx.storage.sql.exec<{ name: string }>('PRAGMA table_info(duplicate_log)').toArray().some((c) => c.name === 'rows')) {
@@ -253,6 +262,7 @@ export class Workspace extends DurableObject {
     const times = [
       nextExpiry(this.ctx, this.liveMax),
       (await this.ctx.storage.get<number>(PENDING_AT_KEY)) ?? null,
+      (await this.ctx.storage.get<number>(CLEANUP_AT_KEY)) ?? null,
       nextSnapshotAt(this.ctx.storage.sql, this.timing),
     ].filter((t): t is number => t !== null);
     const current = await this.ctx.storage.getAlarm();
@@ -464,6 +474,9 @@ export class Workspace extends DurableObject {
     const ctx = this.rowsCtx();
     await this.lock(async () => {
       await this.snapshotsDue(ctx, now);
+      // A relation cleanup after a purge that failed, once its retry is due (never before its time).
+      const cleanupAt = (await this.ctx.storage.get<number>(CLEANUP_AT_KEY)) ?? null;
+      if (cleanupAt !== null && cleanupAt <= now) await this.runCleanup();
       // The catch-up may have read databases no call uses now: the memory budget holds (P4-R73 M9).
       this.cache.trim(new Set());
       const pending = (await this.ctx.storage.get<string[]>(PENDING_KEY)) ?? [];
@@ -736,6 +749,67 @@ export class Workspace extends DurableObject {
       await this.noteWrites(ctx, by);
       return r;
     });
+  }
+
+  /**
+   * Rows were deleted for good (the trash's "Kalıcı olarak sil" or the daily cron, PR8-R1 e): their
+   * ids leave every relation value that named them (purged.ts), written as the system (PR8-R2), then
+   * what read those values is recomputed and the open views of the changed databases hear of it. The
+   * rows are kept in the DO's table `purge_cleanup` first: a cleanup that fails is retried by the
+   * alarm with the pending recompute's backoff (30 s doubling up to 15 min, at most RETRY_MAX_TRIES
+   * times, then logged and left pending; P4-R61 N4), and every later purge retries what is pending.
+   */
+  purgedRows(rows: { id: string; db: string }[]): Promise<{ databases: number; pending: boolean }> {
+    return this.lock(async () => {
+      const sql = this.ctx.storage.sql;
+      for (const r of rows) sql.exec('INSERT OR IGNORE INTO purge_cleanup (row_id, db) VALUES (?, ?)', r.id, r.db);
+      // A new purge tries again whatever is pending, its tries counted from zero.
+      await this.ctx.storage.delete([CLEANUP_TRIES_KEY, CLEANUP_AT_KEY]);
+      return this.runCleanup();
+    });
+  }
+
+  /** The pending relation cleanup (inside the lock): see `purgedRows`. */
+  private async runCleanup(): Promise<{ databases: number; pending: boolean }> {
+    const sql = this.ctx.storage.sql;
+    const pending = sql.exec<{ id: string; db: string }>('SELECT row_id AS id, db FROM purge_cleanup').toArray();
+    if (pending.length === 0) return { databases: 0, pending: false };
+    const ctx = this.rowsCtx();
+    let changed: string[];
+    try {
+      changed = await dropFromRelations(ctx, pending, SYSTEM);
+    } catch (e) {
+      const tries = ((await this.ctx.storage.get<number>(CLEANUP_TRIES_KEY)) ?? 0) + 1;
+      await this.ctx.storage.put(CLEANUP_TRIES_KEY, tries);
+      if (tries >= RETRY_MAX_TRIES) {
+        console.error(JSON.stringify({ event: 'PURGE_CLEANUP_GAVE_UP', rows: pending.length, tries, error: String(e) }));
+        await this.ctx.storage.delete(CLEANUP_AT_KEY);
+      } else {
+        console.error(JSON.stringify({ event: 'PURGE_CLEANUP_RETRY', rows: pending.length, tries, error: String(e) }));
+        await this.ctx.storage.put(CLEANUP_AT_KEY, Date.now() + Math.min(RETRY_FIRST_MS * 2 ** tries, RETRY_MAX_MS));
+      }
+      await this.schedule();
+      return { databases: 0, pending: true };
+    }
+    sql.exec('DELETE FROM purge_cleanup');
+    await this.ctx.storage.delete([CLEANUP_TRIES_KEY, CLEANUP_AT_KEY]);
+    if (changed.length === 0) return { databases: 0, pending: false };
+    try {
+      await reconcile(ctx, changed, SYSTEM);
+    } catch (e) {
+      console.error(JSON.stringify({ event: 'DB_RECOMPUTE_PENDING', dbs: changed, error: String(e) }));
+      await this.markPending(changed);
+    }
+    this.announce(ctx);
+    await this.noteWrites(ctx, SYSTEM, changed);
+    for (const dbId of changed) {
+      if (ctx.moved?.has(dbId) || this.ctx.getWebSockets(dbId).length === 0) continue;
+      await this.cache.ensure([dbId]);
+      const v = this.cache.get(dbId)?.version;
+      if (v !== undefined) notify(this.ctx, dbId, 'changed', v);
+    }
+    this.cache.trim(this.cache.component(changed));
+    return { databases: changed.length, pending: false };
   }
 
   /**

@@ -42,6 +42,8 @@ export const SHELL_ELLIPSIS = [
   '.db-table.nowrap .db-person-name',
   '.db-table.nowrap .db-file-name',
 ];
+/** A page picker cuts a long title like the sidebar does; the option's tooltip holds all of it. */
+const PICKER_ELLIPSIS = [...SHELL_ELLIPSIS, '.move-list .menu-label'];
 export const ellipsisFor = (s: Screen) => s.ellipsis ?? (s.who === 'anon' ? [] : SHELL_ELLIPSIS);
 
 export const catalog = (lang: 'tr' | 'en'): Messages => (lang === 'tr' ? tr : en);
@@ -472,6 +474,16 @@ export const SCREENS: Screen[] = [
     },
   },
   {
+    name: 'login-google-error-signed-in',
+    who: 'member',
+    // A Google refusal in a browser that already has a session: shown, with a link on to the workspace.
+    open: async (page, { m }) => {
+      await page.goto('/login?error=google-hata');
+      await expect(page.getByRole('alert')).toHaveText(m.googleErrors['google-hata']);
+      await expect(page.getByRole('link', { name: m.login.backToWorkspace })).toBeVisible();
+    },
+  },
+  {
     name: 'login-desktop-google',
     who: 'anon',
     // In the desktop app (its bridge stubbed) Google sign-in goes to the system browser and the page says so.
@@ -489,6 +501,31 @@ export const SCREENS: Screen[] = [
       await page.goto('/login');
       await page.getByRole('link', { name: m.login.google }).click();
       await expect(page.getByRole('status')).toHaveText(m.login.googleInBrowser);
+      await expect(page.getByRole('button', { name: m.login.googleCancel })).toBeVisible();
+    },
+  },
+  {
+    name: 'login-desktop-google-timeout',
+    who: 'anon',
+    // The desktop app's wait for the browser ran out (5 minutes): the page says so and offers Tekrar dene.
+    open: async (page, { m }) => {
+      await page.clock.install();
+      await page.addInitScript(() => {
+        (window as unknown as { ernationDesktop: unknown }).ernationDesktop = {
+          version: '0.1.0',
+          platform: 'darwin',
+          onUpdate: () => () => {},
+          installUpdate: async () => null,
+          checkUpdate: async () => null,
+          googleSignIn: async () => true,
+        };
+      });
+      await page.goto('/login');
+      await page.getByRole('link', { name: m.login.google }).click();
+      await expect(page.getByRole('status')).toHaveText(m.login.googleInBrowser);
+      await page.clock.fastForward('05:00');
+      await expect(page.getByRole('alert')).toHaveText(m.login.googleTimeout);
+      await expect(page.getByRole('button', { name: m.login.googleRetry })).toBeVisible();
     },
   },
   {
@@ -2041,6 +2078,65 @@ export const SCREENS: Screen[] = [
       await navButton(page, m.sidebar.trash).click();
       // The two seeded pages and Çöp Özeti's inline database (Plan 5 Task 10).
       await expect(page.getByRole('dialog', { name: m.trash.title }).getByTestId('trash-item')).toHaveCount(3);
+    },
+  },
+  {
+    // "Kalıcı olarak sil" asks first (the page stays: the sweep only looks at the question).
+    name: 'trash-delete-confirm',
+    who: 'owner',
+    open: async (page, { m }) => {
+      await app(page, '/');
+      await navButton(page, m.sidebar.trash).click();
+      const trash = page.getByRole('dialog', { name: m.trash.title });
+      await trash.getByTestId('trash-item').first().getByRole('button', { name: m.trash.deleteForever }).click();
+      await expect(page.getByRole('dialog', { name: m.trash.confirmTitle })).toBeVisible();
+    },
+  },
+  {
+    // The tab strip's "+": which page the new tab opens (empty search: the pages, or the recent ones).
+    name: 'tab-picker',
+    ellipsis: PICKER_ELLIPSIS,
+    who: 'owner',
+    open: async (page, { m }) => {
+      await app(page, '/');
+      await page.locator('.tab-strip').getByRole('button', { name: m.tabs.add }).click();
+      await expect(page.getByRole('dialog', { name: m.tabs.pick }).getByRole('option').first()).toBeVisible();
+    },
+  },
+  {
+    name: 'tab-picker-search',
+    ellipsis: PICKER_ELLIPSIS,
+    who: 'owner',
+    open: async (page, { m }) => {
+      await app(page, '/');
+      await page.locator('.tab-strip').getByRole('button', { name: m.tabs.add }).click();
+      const picker = page.getByRole('dialog', { name: m.tabs.pick });
+      await picker.getByRole('combobox').fill('ekip');
+      await expect(picker.getByRole('option', { name: 'Ekip Planı' })).toBeVisible();
+    },
+  },
+  {
+    name: 'tab-picker-no-results',
+    ellipsis: PICKER_ELLIPSIS,
+    who: 'member',
+    open: async (page, { m }) => {
+      await app(page, '/');
+      await page.locator('.tab-strip').getByRole('button', { name: m.tabs.add }).click();
+      const picker = page.getByRole('dialog', { name: m.tabs.pick });
+      await picker.getByRole('combobox').fill('böyle bir sayfa yok');
+      await expect(picker.getByText(m.tabs.none)).toBeVisible();
+    },
+  },
+  {
+    // The collapsed sidebar peeked from the top bar's open button (it stays clickable above the peek).
+    name: 'sidebar-collapsed-peek',
+    who: 'owner',
+    open: async (page, { m }) => {
+      await app(page, '/');
+      await sidebar(page).hover();
+      await sidebar(page).getByRole('button', { name: m.sidebar.collapse }).click();
+      await page.getByTestId('topbar').getByRole('button', { name: m.sidebar.expand }).hover();
+      await expect(page.locator('[data-testid="sidebar"].floating')).toBeVisible();
     },
   },
   {

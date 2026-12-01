@@ -229,14 +229,25 @@ body.resizing {
   line-height: 20px;
   user-select: none;
 }
+/* The collapsed sidebar's peek (Notion's hover sidebar) starts below the top bar, so the bar's
+   "Kenar çubuğunu aç" button that peeks it stays clickable (Shell.tsx usePeek). */
 .sidebar.floating {
   position: absolute;
   z-index: 50;
-  top: 8px;
+  top: calc(var(--topbar-height) + 4px);
   left: 0;
-  height: calc(100% - 16px);
+  height: calc(100% - var(--topbar-height) - 12px);
   border-radius: 0 var(--radius-block) var(--radius-block) 0;
   box-shadow: var(--shadow-menu);
+}
+/* While collapsed, the left edge peeks the sidebar (below the top bar, like the peek itself). */
+.sidebar-peek-edge {
+  position: absolute;
+  z-index: 49;
+  top: var(--topbar-height);
+  bottom: 0;
+  left: 0;
+  width: 8px;
 }
 .sidebar-top {
   flex: none;
@@ -1415,6 +1426,28 @@ body.resizing {
 }
 .auth-link:hover {
   text-decoration: underline;
+}
+/* The desktop app's wait for the browser (GoogleButton): Tekrar dene, Vazgeç. */
+.auth-wait-error {
+  margin-top: 12px;
+}
+.auth-wait-actions {
+  display: flex;
+  justify-content: center;
+  gap: 16px;
+  margin-top: 8px;
+}
+.auth-wait-actions .auth-link {
+  padding: 0;
+  border: 0;
+  background: none;
+  font: inherit;
+  font-size: 14px;
+  line-height: 20px;
+  cursor: pointer;
+}
+.auth-continue {
+  margin-top: 16px;
 }
 .auth-legal {
   display: flex;

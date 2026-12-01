@@ -12,7 +12,8 @@ export const CRON_SUBREQUESTS = 50;
  * among the "Cloudflare services" subrequests, so the room purges get what these leave.
  */
 export const CRON_D1_CALLS = {
-  trash: 1, auth: 1, register: 1, grants: 1, signups: 1, handoffs: 1, files: 1, thinning: THIN_D1_CALLS, rooms: DRAIN_D1_CALLS,
+  // The trash purge: its D1 batch and the Workspace DO call that drops its rows from relations.
+  trash: 2, auth: 1, register: 1, grants: 1, signups: 1, handoffs: 1, files: 1, thinning: THIN_D1_CALLS, rooms: DRAIN_D1_CALLS,
   // The weekly linked-view cleanup (Mondays; counted every day, so a Monday run fits too).
   linkedViews: LINKED_CLEANUP_D1_CALLS,
 };

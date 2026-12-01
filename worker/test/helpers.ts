@@ -190,3 +190,38 @@ export function countingDb(db: D1Database) {
   });
   return { db: counted, rowsRead: () => rows, rowsWritten: () => written, calls: () => calls };
 }
+
+/** Bindings with every subrequest counted (a cron run's or a request's): D1 calls, room RPCs and Files RPCs. */
+export function countingEnv(real: Record<string, unknown> & { DB: D1Database; PAGE_ROOM: DurableObjectNamespace; FILES: DurableObjectNamespace }) {
+  const n = { d1: 0, rooms: 0, files: 0 };
+  const stmt = (s: D1PreparedStatement): D1PreparedStatement => {
+    const bind = s.bind.bind(s);
+    for (const k of ['run', 'all', 'first', 'raw'] as const) {
+      const f = (s[k] as (...a: unknown[]) => unknown).bind(s);
+      Object.assign(s, { [k]: (...a: unknown[]) => (n.d1++, f(...a)) });
+    }
+    return Object.assign(s, { bind: (...v: unknown[]) => stmt(bind(...v)) });
+  };
+  const DB = new Proxy(real.DB, {
+    get(t, k) {
+      if (k === 'prepare') return (sql: string) => stmt(t.prepare(sql));
+      if (k === 'batch' || k === 'exec') return (...a: unknown[]) => (n.d1++, (t[k] as (...x: unknown[]) => unknown).apply(t, a));
+      const v = Reflect.get(t, k);
+      return typeof v === 'function' ? v.bind(t) : v;
+    },
+  });
+  const ns = (target: DurableObjectNamespace, key: 'rooms' | 'files') =>
+    new Proxy(target, {
+      get(t, k) {
+        if (k === 'get') {
+          return (id: DurableObjectId) => {
+            const stub = t.get(id) as unknown as Record<string, (...a: unknown[]) => unknown>;
+            return new Proxy(stub, { get: (s, m) => (...a: unknown[]) => (n[key]++, s[m as string]!(...a)) });
+          };
+        }
+        const v = Reflect.get(t, k);
+        return typeof v === 'function' ? v.bind(t) : v;
+      },
+    });
+  return { counted: { ...real, DB, PAGE_ROOM: ns(real.PAGE_ROOM, 'rooms'), FILES: ns(real.FILES, 'files') }, n };
+}

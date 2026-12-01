@@ -20,6 +20,7 @@ import { cleanupLinkedViews, isCleanupDay } from './databases/linked-cleanup';
 import { pages, tree } from './pages/routes';
 import { previews } from './pages/previews';
 import { purgeTrash } from './pages/write';
+import { workspace as workspaceDo } from './databases/stub';
 import { DRAIN_D1_CALLS, drainRoomPurges } from './rooms/purge';
 import { rooms } from './rooms/routes';
 import { invites } from './users/invites';
@@ -155,7 +156,11 @@ export default {
   async scheduled(controller, env) {
     const now = controller.scheduledTime;
     const purges = [
-      ['trash', () => purgeTrash(env.DB, now)],
+      // The rows it deleted leave other rows' relation values (one Workspace DO call when there are any).
+      ['trash', async () => {
+        const { rows } = await purgeTrash(env.DB, now);
+        if (rows.length) await workspaceDo(env).purgedRows(rows);
+      }],
       ['auth leftovers', () => purgeAuthLeftovers(env.DB, now)],
       ['register counters', () => purgeRegisterQuota(env.DB, now)],
       ['oauth grants', () => purgeOldGrants(env.DB, now)],

@@ -340,6 +340,8 @@ export const api = {
   trashPage: (id: string) => request<unknown>('DELETE', `/api/pages/${id}`),
   restorePage: (id: string) => request<unknown>('POST', `/api/pages/${id}/restore`, {}),
   trash: () => request<{ pages: TrashPage[] }>('GET', '/api/trash').then((r) => r.pages),
+  /** "Kalıcı olarak sil": a trashed page and its subtree, for good (404 page_not_found, 409 not_in_trash, 413 purge_too_large). */
+  purgePage: (id: string) => request<{ ok: true; pages: number }>('DELETE', `/api/trash/${id}`),
   favorite: (id: string, after?: After) => request<{ ok: true }>('PUT', `/api/favorites/${id}`, after === undefined ? {} : { after }),
   unfavorite: (id: string) => request<{ ok: true }>('DELETE', `/api/favorites/${id}`),
 

@@ -1,9 +1,9 @@
 import { deriveClientKey } from '@ernation/shared';
 import { useState, type FormEvent } from 'react';
 import { api, type User } from '../api';
-import { messages, useT } from '../i18n';
+import { useT } from '../i18n';
 import { navigate } from '../router';
-import { AuthCard, GoogleButton, LegalLinks, nextPaint } from './AuthCard';
+import { AuthCard, GoogleButton, googleErrorText, LegalLinks, nextPaint } from './AuthCard';
 
 // Sign in with email + password. The password never leaves the browser: it is
 // stretched with PBKDF2 (600k rounds, the user's salt from /auth/salt) and only
@@ -14,7 +14,7 @@ export function LoginPage({ error, next, onSignedIn }: { error: string | null; n
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [busy, setBusy] = useState(false);
-  const [message, setMessage] = useState<string | null>(() => googleMessage(error));
+  const [message, setMessage] = useState<string | null>(() => googleErrorText(error));
 
   const submit = async (e: FormEvent) => {
     e.preventDefault();
@@ -91,11 +91,4 @@ export function LoginPage({ error, next, onSignedIn }: { error: string | null; n
       <LegalLinks />
     </AuthCard>
   );
-}
-
-/** The text for a /login?error=<code>; an unknown code (or "__proto__") gets the generic Google message. */
-function googleMessage(code: string | null): string | null {
-  if (!code) return null;
-  const texts: Record<string, string> = messages().googleErrors;
-  return Object.hasOwn(texts, code) ? texts[code]! : messages().googleErrors['google-hata'];
 }

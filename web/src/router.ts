@@ -7,7 +7,7 @@ import { useSyncExternalStore } from 'react';
 export type Route =
   | { name: 'login'; error: string | null; next: string }
   | { name: 'join' }
-  | { name: 'signup' }
+  | { name: 'signup'; error: string | null }
   | { name: 'home' }
   | { name: 'page'; pageId: string; view?: string; peek?: string };
 
@@ -46,7 +46,7 @@ export function parseRoute(path: string, search: string): Route {
     return { name: 'login', error: q.get('error'), next: safeNext(q.get('next')) };
   }
   if (path === '/join') return { name: 'join' };
-  if (path === '/signup') return { name: 'signup' };
+  if (path === '/signup') return { name: 'signup', error: new URLSearchParams(search).get('error') };
   const m = /^\/p\/([^/]+)\/?$/.exec(path);
   if (m) {
     const q = new URLSearchParams(search);

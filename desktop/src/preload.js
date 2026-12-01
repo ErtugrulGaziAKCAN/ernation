@@ -39,6 +39,8 @@ if (origin && location.origin === origin) {
     checkUpdate: () => ipcRenderer.invoke('update:check'),
     /** Opens Google sign-in in the system browser; the app signs in when the browser hands back (ernation://). */
     googleSignIn: () => ipcRenderer.invoke('auth:google'),
+    /** Gives up the pending Google sign-in (Vazgeç, the page's timeout): its browser tab can no longer sign the app in. */
+    googleCancel: () => ipcRenderer.invoke('auth:google-cancel'),
   });
 
   // The web app's CSS makes room for the macOS window buttons and a drag area.

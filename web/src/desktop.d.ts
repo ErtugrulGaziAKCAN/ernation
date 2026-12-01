@@ -36,6 +36,11 @@ declare global {
      * browser was opened (false when it could not be, null off the app's page).
      */
     googleSignIn?(): Promise<boolean | null>;
+    /**
+     * Gives up the pending Google sign-in (Vazgeç, the wait ran out): the shell
+     * and the server refuse its browser tab from then on. Older shells lack it.
+     */
+    googleCancel?(): Promise<unknown>;
   }
 
   interface Window {

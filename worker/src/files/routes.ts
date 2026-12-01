@@ -120,10 +120,10 @@ async function copy(c: Context<AppEnv>): Promise<Response> {
   // The copy stays in the source's shard when that has room (one statement inside the object),
   // else it goes to the first shard with room and the bytes stream through here.
   const id = crypto.randomUUID();
-  const [reserved, , , limits, still, placed] = await db.batch([
+  const [reserved, , , limits, still, placed, targetLive] = await db.batch([
     db.prepare(
       reserveFilesSql({
-        columns: '?1, ?2, name, mime, size, chunks, ?3, ?4, pick.n', from: 'files CROSS JOIN pick', where: 'id = ?5 AND page_id = ?6 AND size = ?7',
+        columns: '?1, ?2, name, mime, size, chunks, ?3, ?4, pick.n', from: 'files CROSS JOIN pick', where: `id = ?5 AND page_id = ?6 AND size = ?7 AND ${LIVE_PAGE}`,
         total: 'size', pick: { size: '?7', prefer: '?8' }, maxFile: 'size',
       }),
     ).bind(id, page.id, me.id, Date.now(), fromFile, fromPage, file.size, file.shard),
@@ -132,8 +132,11 @@ async function copy(c: Context<AppEnv>): Promise<Response> {
     db.prepare(`SELECT CAST(value AS INTEGER) AS max FROM meta WHERE key = 'max_file_mb'`),
     db.prepare('SELECT 1 AS here FROM files WHERE id = ?1 AND page_id = ?2').bind(fromFile, fromPage),
     db.prepare('SELECT shard FROM files WHERE id = ?1').bind(id),
+    db.prepare(`SELECT 1 AS live FROM pages p WHERE p.id = ?1 AND p.trashed_at IS NULL`).bind(page.id),
   ]);
   if (!reserved!.meta.changes) {
+    // The target page was trashed or deleted since it was read (PR8-R1 d).
+    if (!targetLive!.results.length) fail(404, 'page_not_found');
     // The source was purged since it was read: no quota is to blame.
     if (!still!.results.length) fail(404, 'file_not_found');
     const max = (limits!.results[0] as { max: number }).max;
@@ -169,6 +172,7 @@ async function copy(c: Context<AppEnv>): Promise<Response> {
     await unreserve(db, id, file.size);
     fail(404, 'file_not_found');
   }
+  await settle(c.env, id, page.id, file.size, shard);
   return c.json({ file: { id, url: `/api/files/${page.id}/${id}`, name: file.name, mime: file.mime, size: file.size } }, 201);
 }
 
@@ -201,22 +205,27 @@ async function upload(c: Context<AppEnv>): Promise<Response> {
   const id = crypto.randomUUID();
   const chunks = Math.max(1, Math.ceil(size / CHUNK_BYTES));
   // The file goes to the first shard whose reserved bytes leave room for it (shard 0 first).
-  const [reserved, , , limits, placed] = await db.batch([
+  const [reserved, , , limits, placed, live] = await db.batch([
     db.prepare(
-      reserveFilesSql({ columns: '?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, pick.n', from: 'pick', where: '1', total: '?5', pick: { size: '?5', prefer: null }, maxFile: '?5' }),
+      reserveFilesSql({ columns: '?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, pick.n', from: 'pick', where: LIVE_PAGE, total: '?5', pick: { size: '?5', prefer: null }, maxFile: '?5' }),
     ).bind(id, page.id, name, mime, size, chunks, me.id, Date.now()),
     db.prepare(`UPDATE meta SET value = CAST(value AS INTEGER) + ?2 WHERE key = 'files_bytes' AND EXISTS (SELECT 1 FROM files WHERE id = ?1)`).bind(id, size),
     db.prepare(ADD_TO_SHARD).bind(id),
     db.prepare(`SELECT CAST(value AS INTEGER) AS max FROM meta WHERE key = 'max_file_mb'`),
     db.prepare('SELECT shard FROM files WHERE id = ?1').bind(id),
+    db.prepare(`SELECT 1 AS live FROM pages p WHERE p.id = ?1 AND p.trashed_at IS NULL`).bind(page.id),
   ]);
   if (!reserved!.meta.changes) {
+    // The page was trashed or deleted since it was read (PR8-R1 d).
+    if (!live!.results.length) fail(404, 'page_not_found');
     const max = (limits!.results[0] as { max: number }).max;
     if (size > max * MB) fail(413, 'file_too_large', { params: { max } });
     fail(413, 'storage_full');
   }
 
-  await storeBytes(c.env, id, page.id, (placed!.results[0] as { shard: number }).shard, c.req.raw.body, size);
+  const shard = (placed!.results[0] as { shard: number }).shard;
+  await storeBytes(c.env, id, page.id, shard, c.req.raw.body, size);
+  await settle(c.env, id, page.id, size, shard);
   return c.json({ file: { id, url: `/api/files/${page.id}/${id}`, name, mime, size } }, 201);
 }
 
@@ -242,6 +251,36 @@ async function storeBytes(env: Env, id: string, pageId: string, shard: number, b
     }
     fail(400, 'invalid_file');
   }
+}
+
+/**
+ * The page a file is reserved for (?2) is live: a page in the trash or deleted for good takes no new
+ * file (PR8-R1 d).
+ */
+const LIVE_PAGE = `EXISTS (SELECT 1 FROM pages lp WHERE lp.id = ?2 AND lp.trashed_at IS NULL)`;
+
+/**
+ * After the bytes are stored: when the page was deleted for good while they streamed (the trash's
+ * "Kalıcı olarak sil" took the `files` row, gave its bytes back to `files_bytes` and the shard, and
+ * drained the chunks written so far), the rest of the chunks are deleted too and the upload is 404
+ * page_not_found, so no chunk is left without a row. A row whose page is gone otherwise is removed
+ * here with its bytes. One D1 call (and one Files call when the page is gone).
+ */
+async function settle(env: Env, id: string, pageId: string, size: number, shard: number): Promise<void> {
+  const gone = `NOT EXISTS (SELECT 1 FROM pages WHERE id = ?3)`;
+  const [, , , kept] = await env.DB.batch([
+    env.DB.prepare(`UPDATE meta SET value = CAST(value AS INTEGER) - ?2 WHERE key = 'files_bytes' AND EXISTS (SELECT 1 FROM files WHERE id = ?1) AND ${gone}`).bind(id, size, pageId),
+    env.DB.prepare(`UPDATE file_shards SET bytes = bytes - ?2 WHERE shard = (SELECT shard FROM files WHERE id = ?1) AND ${gone}`).bind(id, size, pageId),
+    env.DB.prepare(`DELETE FROM files WHERE id = ?1 AND ${gone.replace("?3", "?2")}`).bind(id, pageId),
+    env.DB.prepare('SELECT 1 AS kept FROM files WHERE id = ?1').bind(id),
+  ]);
+  if (kept!.results.length) return;
+  try {
+    await filesStub(env, shard).deleteFile(id);
+  } catch (e) {
+    console.error('FILES_ORPHAN_DELETE_FAILED', id, e instanceof Error ? e.name : typeof e);
+  }
+  fail(404, 'page_not_found');
 }
 
 /**

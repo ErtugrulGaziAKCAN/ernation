@@ -54,7 +54,6 @@ export const ERRORS = {
   no_password: 'Hesabınızda kaldırılacak bir şifre yok.',
   google_required: 'Şifreyi kaldırmak için hesabınıza bağlı bir Google hesabı olmalı.',
   account_session_required: 'Bu işlem için oturum açın; erişim anahtarı yetmez.',
-  google_request_invalid: 'Google ile giriş isteği geçersiz. Yeniden deneyin.',
   handoff_invalid: 'Giriş bağlantısının süresi doldu; yeniden deneyin.',
 
   // Access tokens
@@ -128,6 +127,10 @@ export const ERRORS = {
   invalid_parent: 'Geçersiz üst sayfa.',
   page_locked: 'Sayfa kilitli; önce kilidi açın.',
   parent_trashed: 'Üst sayfa çöp kutusunda; önce onu geri yükleyin.',
+  not_in_trash: 'Bu sayfa çöp kutusunda değil.',
+  purge_no_full_below: 'Bu sayfanın altında tam erişiminiz olmayan sayfalar ya da satırlar var; kalıcı olarak silinemez. Onlara tam erişimi olan biri silebilir.',
+  purge_not_whole: 'Bu sayfanın altındaki bazı sayfalar çöp kutusunda değil; kalıcı olarak silinemez. Önce onları taşıyın ya da çöpe atın.',
+  purge_too_large: 'Kalıcı olarak silmek için çok büyük: en çok {max} sayfa ya da satır. Çöp kutusu onu 30 gün sonra kendiliğinden siler.',
   position_full: 'Bu konuma daha fazla sayfa eklenemez; başka bir yere ekleyin.',
   rows_not_supported: 'Veritabanı satırlarını taşımak ve veritabanına sayfa taşımak henüz desteklenmiyor.',
   invalid_title: 'Geçersiz başlık.',

@@ -47,3 +47,9 @@ test('the bridge says this shell shows the Stay / Leave dialog (leaveGuard: true
 test('another origin gets no bridge at all', () => {
   assert.equal(loadPreload('https://elsewhere.example.test'), undefined);
 });
+
+test('the bridge can start and cancel Google sign-in (auth:google, auth:google-cancel)', async () => {
+  const bridge = loadPreload('https://app.example.test');
+  assert.equal(typeof bridge.googleSignIn, 'function');
+  assert.equal(typeof bridge.googleCancel, 'function');
+});

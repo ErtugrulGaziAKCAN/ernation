@@ -5,7 +5,7 @@ import { describe, expect, it } from 'vitest';
 const TABLES = [
   'users', 'invites', 'sessions', 'api_tokens', 'teamspaces', 'teamspace_members', 'pages',
   'acl_grants', 'favorites', 'databases', 'comments', 'notifications', 'changes', 'history',
-  'files', 'pages_fts', 'meta', 'oauth_grants', 'register_quota', 'room_purge_queue',
+  'files', 'pages_fts', 'meta', 'oauth_grants', 'register_quota', 'room_purge_queue', 'desktop_cancels',
 ];
 const U = '00000000-0000-4000-8000-000000000001';
 
