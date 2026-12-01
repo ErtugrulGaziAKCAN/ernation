@@ -158,7 +158,11 @@ export type DbState = {
   people: Record<string, string>;
   /** Loaded rows not read again after the last notice (F4): read by id once the window reaches them. */
   staleRows: ReadonlySet<string>;
-  /** Rows not loaded between the start of the list and its last page (`jumpToEnd`): `rows[at]` is the first row after them. */
+  /**
+   * Rows not loaded between the rows held from the start of the list and a later stretch (its last
+   * page, `jumpToEnd`, or the page at a scrolled-to offset, `loadAt`): `rows[at]` is the first row
+   * after them. A stretch read in the middle leaves the rows after it unloaded too (`total` counts them).
+   */
   gap: { at: number; size: number } | null;
   /** A calendar view's window (its `range` query), or null for any other view or a calendar without a date property. */
   calendarWindow: { from: string; to: string } | null;
@@ -176,6 +180,12 @@ export type DbStore = {
   loadMore(group?: string): Promise<void>;
   /** The last page of the list (the rows between stay unloaded: `gap`); never every row (F4). */
   jumpToEnd(): Promise<void>;
+  /**
+   * The rows at list index `index` (a placeholder the reader scrolled to): one page read by offset
+   * there, not every page before it (a scrollbar dragged to the middle of 10,000 rows is one read).
+   * Next to the rows held it reads the next page (or the one before the stretch held after a gap).
+   */
+  loadAt(index: number): Promise<void>;
   /** The rows drawn now (indexes in the list, a gap counted): the re-read after a notice stays near them (F4). */
   setWindow(firstIndex: number, lastIndex: number): void;
   /** Shows view `id` (null: the first). */
@@ -671,6 +681,8 @@ export function createDbStore(dbId: string, deps: DbDeps, source?: ViewSource): 
   const pageSize = () => activeView()?.load_limit ?? source?.limit ?? PAGE_SIZE;
   /** A row's index in the whole list (the unloaded rows of a gap counted). */
   const indexAt = (i: number) => (gap && i >= gap.at ? i + gap.size : i);
+  /** Rows of the view after the last row held (a stretch read in the middle leaves some, `loadAt`). */
+  const trailing = () => Math.max(0, total - confirmed.length - (gap?.size ?? 0));
 
   /** `rows` with the writes in flight shown on them. */
   const withPending = (rows: ListRow[]): ListRow[] => {
@@ -971,6 +983,8 @@ export function createDbStore(dbId: string, deps: DbDeps, source?: ViewSource): 
       new Map([...fresh].filter(([k]) => !firstKeys.has(k))),
     );
     const end = gap ? confirmed.slice(gap.at).filter((r) => !firstKeys.has(entryKey(r))).flatMap(keep) : [];
+    // Rows after a stretch read in the middle stay after it (`loadAt`); a change in the count goes to the gap.
+    const trail = trailing();
     meta();
     confirmed = [...first, ...head, ...end];
     staleRows = nextStale;
@@ -978,10 +992,10 @@ export function createDbStore(dbId: string, deps: DbDeps, source?: ViewSource): 
     covered = { epoch, lo: readFor[0], hi: readFor[1] };
     noticeBudget = Math.max(0, MAX_NOTICE_ROWS - result.rows.length - reread.length);
     if (gap) {
-      const size = Math.max(0, total - first.length - head.length - end.length);
+      const size = Math.max(0, total - first.length - head.length - end.length - trail);
       // Stale rows may be gone: the gap stays (maybe empty) until they are read again.
       gap = size > 0 || nextStale.size > 0 ? { at: first.length + head.length, size } : null;
-      cursor = gap ? cursorAfterHead(result.version) : null;
+      cursor = gap ? cursorAfterHead(result.version) : confirmed.length >= result.total ? null : cursorAt(dbId, confirmed.length, result.version);
     } else {
       cursor = nextStale.size === 0 && confirmed.length >= result.total ? null : cursorAt(dbId, confirmed.length, result.version);
     }
@@ -1015,11 +1029,11 @@ export function createDbStore(dbId: string, deps: DbDeps, source?: ViewSource): 
   }
 
   /** The cursor after the rows held, once none is stale (null when the view holds no more). */
-  function cursorAfterRows(v: number) {
+  function cursorAfterRows(v: number, trail = 0) {
     if (gap) {
-      const size = Math.max(0, total - confirmed.length);
+      const size = Math.max(0, total - confirmed.length - trail);
       gap = size > 0 ? { at: gap.at, size } : null;
-      return gap ? cursorAfterHead(v) : null;
+      if (gap) return cursorAfterHead(v);
     }
     return confirmed.length >= total ? null : cursorAt(dbId, confirmed.length, v);
   }
@@ -1039,11 +1053,12 @@ export function createDbStore(dbId: string, deps: DbDeps, source?: ViewSource): 
       const { rows: fresh, result } = await readIds(ids);
       if (g !== gen || !result) return false;
       if (e !== epoch) continue;
+      const trail = trailing();
       placeRead(new Set(ids), fresh);
       epoch++;
       // An ids read's total counts the rows it names, not the view's (Task 5): the pages' total stays.
       version = result.version;
-      cursor = cursorAfterRows(result.version);
+      cursor = cursorAfterRows(result.version, trail);
       return true;
     }
     return false;
@@ -1170,10 +1185,11 @@ export function createDbStore(dbId: string, deps: DbDeps, source?: ViewSource): 
         const { rows: fresh, result } = await readIds(ids);
         if (g !== gen || !result) return;
         if (e !== epoch) return void (dropped = true);
+        const trail = trailing();
         placeRead(new Set(ids), fresh);
         // The view's total stays the pages' (an ids read's counts only the rows it names, Task 5).
         // While stale rows stay, the count held is not trusted: "Daha fazla yükle" settles them first.
-        if (cursor !== null) cursor = staleRows.size > 0 ? (gap ? cursorAfterHead(result.version) : cursorAt(dbId, confirmed.length, result.version)) : cursorAfterRows(result.version);
+        if (cursor !== null) cursor = staleRows.size > 0 ? (gap ? cursorAfterHead(result.version) : cursorAt(dbId, confirmed.length, result.version)) : cursorAfterRows(result.version, trail);
       } catch {
         // They stay stale; the next window change tries again.
       } finally {
@@ -1303,15 +1319,19 @@ export function createDbStore(dbId: string, deps: DbDeps, source?: ViewSource): 
         if (g !== gen || e !== epoch) return;
         const have = new Set(confirmed.map(entryKey));
         const rows = fresher(result.rows).filter((r) => !have.has(entryKey(r)));
+        const trail = trailing();
         total = result.total;
         version = result.version;
         if (gap) {
           confirmed = [...confirmed.slice(0, gap.at), ...rows, ...confirmed.slice(gap.at)];
           const at = gap.at + rows.length;
-          const size = Math.max(0, total - confirmed.length);
-          // The end's rows are the list's end: once the gap is filled (or the server has no more) nothing is left to load.
+          // A page reaching rows held after the gap (a stretch read in the middle) closes it.
+          const met = trail > 0 && rows.length < result.rows.length;
+          const size = met ? 0 : Math.max(0, total - confirmed.length - trail);
+          // With the stretch after the gap at the list's end, once the gap is filled (or the server has
+          // no more) nothing is left to load; else the next page starts after the stretch.
           gap = size > 0 && result.next_cursor !== null ? { at, size } : null;
-          cursor = gap ? result.next_cursor : null;
+          cursor = gap ? result.next_cursor : trail > 0 && confirmed.length < total ? cursorAt(dbId, confirmed.length, result.version) : null;
         } else {
           confirmed = [...confirmed, ...rows];
           cursor = result.next_cursor;
@@ -1354,6 +1374,11 @@ export function createDbStore(dbId: string, deps: DbDeps, source?: ViewSource): 
         const refreshed = new Set(read.filter((r) => have.has(entryKey(r))).map((r) => r.id));
         if (refreshed.size) staleRows = new Set([...staleRows].filter((id) => !refreshed.has(id)));
         confirmed = [...kept, ...end];
+        // A stretch held in the middle (`loadAt`) is dropped for the end: its stale rows go with it.
+        if (staleRows.size) {
+          const held = new Set(confirmed.map((r) => r.id));
+          staleRows = new Set([...staleRows].filter((id) => held.has(id)));
+        }
         total = result.total;
         version = result.version;
         const missing = Math.max(0, total - confirmed.length);
@@ -1362,6 +1387,76 @@ export function createDbStore(dbId: string, deps: DbDeps, source?: ViewSource): 
         pages = Math.max(pages, 2);
       } catch (e) {
         report(errorText(e));
+      } finally {
+        loadingMore = false;
+        emit();
+      }
+    },
+    async loadAt(index) {
+      if (loadingMore || status !== 'ready' || total === 0) return;
+      const at = Math.max(0, Math.min(Math.floor(index), total - 1));
+      const head = gap ? gap.at : confirmed.length;
+      const tailStart = gap ? gap.at + gap.size : confirmed.length;
+      const end = confirmed.length + (gap?.size ?? 0);
+      let mode: 'after' | 'before' | 'jump';
+      let offset: number;
+      if (at >= end) {
+        // Past every row held: the next page when it is near, else the page at `at`.
+        if (at - end < PAGE_SIZE) {
+          if (!gap) return store.loadMore();
+          mode = 'after';
+          offset = end;
+        } else {
+          mode = 'jump';
+          offset = at;
+        }
+      } else if (gap && at >= head && at < tailStart) {
+        // In the gap: from its start when near it (the next page), the page just before the stretch
+        // held after it when near that, else the page at `at` (the stretch is dropped for it).
+        if (at - head < PAGE_SIZE) return store.loadMore();
+        if (tailStart - at <= PAGE_SIZE) {
+          mode = 'before';
+          offset = Math.max(head, tailStart - PAGE_SIZE);
+        } else {
+          mode = 'jump';
+          offset = at;
+        }
+      } else return;
+      if (mode === 'jump') offset = Math.max(head, Math.min(offset, total - PAGE_SIZE));
+      // After a notice (the reader did not scroll), within what is left of its F4 rows.
+      const size = Math.min(mode === 'before' ? tailStart - offset : PAGE_SIZE, noticeLeft());
+      if (size < 1) return;
+      loadingMore = true;
+      emit();
+      const g = gen;
+      const e = epoch;
+      try {
+        const result = await deps.query(body({ cursor: cursorAt(dbId, offset, version), page_size: size }));
+        spend(result.rows.length);
+        if (g !== gen || e !== epoch) return;
+        total = result.total;
+        version = result.version;
+        if (mode === 'jump') {
+          const base = confirmed.slice(0, head);
+          const have = new Set(base.map(entryKey));
+          const rows = fresher(result.rows).filter((r) => !have.has(entryKey(r)));
+          confirmed = [...base, ...rows];
+          gap = offset > head ? { at: head, size: offset - head } : null;
+          const held = new Set(confirmed.map((r) => r.id));
+          if (staleRows.size) staleRows = new Set([...staleRows].filter((id) => held.has(id)));
+        } else {
+          const have = new Set(confirmed.map(entryKey));
+          const rows = fresher(result.rows).filter((r) => !have.has(entryKey(r)));
+          if (mode === 'after') confirmed = [...confirmed, ...rows];
+          else {
+            confirmed = [...confirmed.slice(0, head), ...rows, ...confirmed.slice(head)];
+            gap = offset > head ? { at: head, size: offset - head } : null;
+          }
+        }
+        cursor = gap ? cursorAfterHead(result.version) : confirmed.length < total ? cursorAt(dbId, confirmed.length, result.version) : null;
+        pages = Math.max(pages, 2);
+      } catch (err) {
+        report(errorText(err));
       } finally {
         loadingMore = false;
         emit();

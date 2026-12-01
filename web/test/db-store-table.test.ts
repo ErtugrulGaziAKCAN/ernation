@@ -329,3 +329,95 @@ describe('F4 in a grouped table (re-review I1b, M-r4)', () => {
     store.stop();
   });
 });
+
+/** What the virtual table's window asks for at items [start, end), run until it asks nothing (each action awaited, as the hook does one at a time). */
+async function scrollTo(store: ReturnType<typeof createDbStore>, start: number, end: number): Promise<void> {
+  for (let k = 0; k < 200; k++) {
+    const st = store.getState();
+    const items = flatten({ rows: st.rows, gap: st.gap, total: st.total }, null, new Set());
+    const action = loadAction(items, start, end, {
+      limited: false, hasMore: st.hasMore, unloaded: Math.max(0, st.total - st.rows.length), busy: st.loadingMore, gap: !!st.gap, gapAt: st.gap?.at, total: st.total, held: st.rows.length, stale: st.staleRows.size, pageSize: 100,
+    });
+    if (!action) return;
+    if (action === 'more') await store.loadMore();
+    else if (action === 'end') await store.jumpToEnd();
+    else if ('at' in action) await store.loadAt(action.at);
+    else await store.loadMore(action.group);
+    await flush();
+  }
+  throw new Error('the window never settled');
+}
+
+/** The list index of each row held, as the table draws it (a gap counted). */
+const indexes = (store: ReturnType<typeof createDbStore>) => {
+  const { rows, gap } = store.getState();
+  return new Map(rows.map((r, i) => [r.id, gap && i >= gap.at ? i + gap.size : i]));
+};
+
+describe('jump to the middle (P5-R83)', () => {
+  it('dragging the scrollbar to row 5,000 of 10,000 reads that window in one query (before: 50 sequential pages)', async () => {
+    const query = server(10000);
+    const store = createDbStore(DB, { query, database: async () => info, connect: () => () => undefined, now: () => 5000, storage: memoryStorage() }, { viewId: null });
+    store.start();
+    await flush();
+    const before = query.mock.calls.length;
+    await scrollTo(store, 4990, 5030);
+    expect(query.mock.calls.length - before).toBe(1);
+    const at = indexes(store);
+    // Every row drawn sits at its own list index, and the rows before stay unloaded.
+    for (let i = 4990; i < 5030; i++) expect(at.get(`r${i}`)).toBe(i);
+    expect(store.getState().rows).toHaveLength(200);
+    expect(store.getState().total).toBe(10000);
+    store.stop();
+  });
+
+  it('scrolling on from the middle reads the next and the previous pages there, and the rows meet the head without doubles', async () => {
+    const query = server(1000);
+    const store = createDbStore(DB, { query, database: async () => info, connect: () => () => undefined, now: () => 5000, storage: memoryStorage() }, { viewId: null });
+    store.start();
+    await flush();
+    await scrollTo(store, 500, 540);
+    // Down past the stretch: the page after it, one query.
+    let n = query.mock.calls.length;
+    await scrollTo(store, 600, 640);
+    expect(query.mock.calls.length - n).toBe(1);
+    // Up into the gap right before the stretch: the page before it, one query.
+    n = query.mock.calls.length;
+    await scrollTo(store, 440, 480);
+    expect(query.mock.calls.length - n).toBe(1);
+    // Up to the head: the gap fills from its start until it meets the stretch.
+    await scrollTo(store, 100, 140);
+    await scrollTo(store, 200, 240);
+    await scrollTo(store, 300, 340);
+    await scrollTo(store, 380, 420);
+    const at = indexes(store);
+    const ids = store.getState().rows.map((r) => r.id);
+    expect(new Set(ids).size).toBe(ids.length);
+    for (const [id, i] of at) expect(id).toBe(`r${i}`);
+    expect(at.get('r399')).toBe(399);
+    expect(store.getState().gap).toBeNull();
+    // To the end: the last page alone, the rows between unloaded.
+    await scrollTo(store, 960, 1000);
+    for (const [id, i] of indexes(store)) expect(id).toBe(`r${i}`);
+    expect(indexes(store).get('r999')).toBe(999);
+    store.stop();
+  });
+
+  it('a notice while a middle stretch is held re-reads the rows near the window and keeps the stretch in place', async () => {
+    let onMessage: ((m: LiveMessage) => void) | null = null;
+    const query = server(3000);
+    const store = createDbStore(DB, { query, database: async () => info, connect: (cb) => ((onMessage = cb), () => (onMessage = null)), now: () => 5000, storage: memoryStorage() }, { viewId: null });
+    store.start();
+    await flush();
+    await scrollTo(store, 1500, 1540);
+    store.setWindow(1500, 1540);
+    onMessage!({ t: 'changed' });
+    await vi.advanceTimersByTimeAsync(300);
+    await flush();
+    expect(query.mock.calls.at(-1)![0].ids).toContain('r1510');
+    for (const [id, i] of indexes(store)) expect(id).toBe(`r${i}`);
+    expect(store.getState().total).toBe(3000);
+    expect(store.getState().hasMore).toBe(true);
+    store.stop();
+  });
+});

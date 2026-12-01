@@ -6,12 +6,13 @@ import { loadAction, type Item } from './virtual-rows';
 // board, Task 12 review I5): the items drawn (`items[start, end)`) tell the store their list
 // indexes (`setWindow`, rows and placeholders only; a group's header or end has none), and near
 // the rows not loaded yet the next page loads (`loadAction`): the next page, the last page alone
-// (`jumpToEnd`) or, in a grouped list with stale rows held, a group's own entries. With a load
+// (`jumpToEnd`), the page at a placeholder far from the rows held (`loadAt`: a scrollbar dragged to
+// the middle is one read, P5-R83) or, in a grouped list with stale rows held, a group's own entries. With a load
 // limit nothing loads here ("Daha fazla yükle" does), and rows held but stale after a notice are
 // no rows to load (Task 3 re-review, Task 5 review I1).
 
 /** Rows of the view not held yet: the gap's, else those past the rows held. */
-export const unloadedOf = (state: Pick<DbState, 'gap' | 'total' | 'rows'>) => (state.gap ? state.gap.size : Math.max(0, state.total - state.rows.length));
+export const unloadedOf = (state: Pick<DbState, 'gap' | 'total' | 'rows'>) => Math.max(0, state.total - state.rows.length);
 
 export function useStoreWindow(store: DbStore, state: DbState, items: readonly Item[], start: number, end: number, limit: number | null): void {
   const reported = useRef('');
@@ -40,11 +41,16 @@ export function useStoreWindow(store: DbStore, state: DbState, items: readonly I
       unloaded,
       busy: state.loadingMore,
       gap: !!state.gap,
+      gapAt: state.gap?.at,
       total: state.total,
       held: state.rows.length,
       stale: state.staleRows.size,
       pageSize: PAGE_SIZE,
     });
-    if (action) void (action === 'end' ? store.jumpToEnd() : action === 'more' ? store.loadMore() : store.loadMore(action.group));
+    if (!action) return;
+    if (action === 'end') void store.jumpToEnd();
+    else if (action === 'more') void store.loadMore();
+    else if ('at' in action) void store.loadAt(action.at);
+    else void store.loadMore(action.group);
   }, [store, items, start, end, limit, state.hasMore, state.loadingMore, state.status, state.gap, state.total, state.rows.length, state.staleRows, unloaded]);
 }

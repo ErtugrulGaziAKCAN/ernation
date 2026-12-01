@@ -224,19 +224,22 @@ export function windowOf(input: { heights: Float64Array | number; count: number;
 }
 
 /**
- * What the window asks the store to load: 'more' (the next page) when a placeholder lies within
- * LOAD_AHEAD items of it, 'end' (the last page alone, `jumpToEnd`) when that placeholder is on the
- * last page past the rows held, nothing with a load limit ("Daha fazla yükle" loads) or when no row
- * is left to load. With stale rows held (after a notice), the end is read by offset, and a grouped
- * table's placeholder reads its own group's entries ({ group }, by the group's cursor), rather than
- * settling every stale row first: one notice stays within F4 (Task 5 review I1, re-review I1b).
+ * What the window asks the store to load: 'more' (the next page) when a placeholder right after the
+ * rows held from the start lies within LOAD_AHEAD items of it, 'end' (the last page alone,
+ * `jumpToEnd`) when that placeholder is on the last page past the rows held, `{ at }` (one page read
+ * at that list index, `loadAt`) for any other placeholder near the window (a scrollbar dragged to
+ * the middle reads there, never every page before it), nothing with a load limit ("Daha fazla
+ * yükle" loads) or when no row is left to load. With stale rows held (after a notice), the end is
+ * read by offset, and a grouped table's placeholder reads its own group's entries ({ group }, by the
+ * group's cursor), rather than settling every stale row first: one notice stays within F4 (Task 5
+ * review I1, re-review I1b).
  */
 export function loadAction(
   items: readonly Item[],
   start: number,
   end: number,
-  s: { limited: boolean; hasMore: boolean; unloaded: number; busy: boolean; gap: boolean; total: number; held: number; stale: number; pageSize: number },
-): 'more' | 'end' | { group: string } | null {
+  s: { limited: boolean; hasMore: boolean; unloaded: number; busy: boolean; gap: boolean; total: number; held: number; stale: number; pageSize: number; gapAt?: number },
+): 'more' | 'end' | { group: string } | { at: number } | null {
   if (s.limited || !s.hasMore || s.unloaded === 0 || s.busy) return null;
   let near: Item | null = null;
   for (let i = Math.max(0, start - LOAD_AHEAD); i < Math.min(items.length, end + LOAD_AHEAD); i++) {
@@ -249,6 +252,10 @@ export function loadAction(
   // A grouped table's placeholder has no list index: with stale rows held, its group's own entries
   // past those held, never a next page that settles every stale row (F4; Task 5 re-review I1b).
   if (near.index === null && s.stale > 0 && near.path !== null) return { group: near.path.split('\u0000')[0]! };
-  const atEnd = !s.gap && near.index !== null && near.index >= s.total - s.pageSize && (near.index > s.held + LOAD_AHEAD || (s.stale > 0 && near.index >= s.held));
-  return atEnd ? 'end' : 'more';
+  if (near.index === null) return 'more';
+  const atEnd = !s.gap && near.index >= s.total - s.pageSize && (near.index > s.held + LOAD_AHEAD || (s.stale > 0 && near.index >= s.held));
+  if (atEnd) return 'end';
+  // The first row not held after the rows held from the start: the next page.
+  const next = s.gap ? (s.gapAt ?? near.index) : s.held;
+  return near.index === next ? 'more' : { at: near.index };
 }
