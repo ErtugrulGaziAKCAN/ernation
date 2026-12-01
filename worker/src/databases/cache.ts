@@ -1,5 +1,5 @@
 import type { Computed, QueryRow, Schema } from '@ernation/shared';
-import type { FullView } from '@ernation/shared';
+import { normalizeLayout, type FullView, type RowLayout } from '@ernation/shared';
 
 // The Workspace DO's in-memory copy of the databases it touched (spec §3). D1 stays the source of
 // truth: every change of a row's own columns (values, title, trash, …) moves `databases.version`
@@ -26,8 +26,10 @@ export type DbCache = {
   schema: Schema;
   /** The stored views as D1 holds them (a Plan 4 view lacks Plan 5's fields until a view write normalizes it). */
   views: FullView[];
-  /** `databases.views_version`: moves with every write of `views` (Plan 5 F7), never with rows or the schema. */
+  /** `databases.views_version`: moves with every write of `views` or `layout` (Plan 5 F7), never with rows or the schema. */
   views_version: number;
+  /** The row page layout (`databases.layout`, Plan 5 Task 9, F18), normalized for `schema` when read. */
+  layout: RowLayout;
   /** `databases.version` this copy reflects: every row with a higher `dbv` is newer than the copy. */
   version: number;
   /** What the stored computed values reflect: rows up to `self`, and each related database up to its version. */
@@ -50,7 +52,7 @@ export type DbCache = {
 };
 
 type DbRowOut = {
-  id: string; schema: string; views: string; views_version: number; version: number; synced: string; next_unique_id: number; uid_prefix: string | null;
+  id: string; schema: string; views: string; layout: string | null; views_version: number; version: number; synced: string; next_unique_id: number; uid_prefix: string | null;
   acl_id: string; space_kind: 'teamspace' | 'private'; space_id: string; locked: number; trashed_at: number | null; title: string;
 };
 /** A `pages` row as ROW_COLUMNS reads it. */
@@ -398,7 +400,7 @@ export class DbCacheStore {
         ? []
         : [
             db.prepare(
-              `SELECT d.page_id AS id, d.schema, d.views, d.views_version, d.version, d.synced, d.next_unique_id, d.uid_prefix,
+              `SELECT d.page_id AS id, d.schema, d.views, d.layout, d.views_version, d.version, d.synced, d.next_unique_id, d.uid_prefix,
                       p.acl_id, p.space_kind, p.space_id, p.locked, p.trashed_at, p.title
                FROM databases d JOIN pages p ON p.id = d.page_id AND p.kind = 'database' WHERE d.page_id IN (SELECT value FROM json_each(?1))`,
             ).bind(JSON.stringify(ids)),
@@ -430,6 +432,7 @@ export class DbCacheStore {
       if (!Array.isArray(schema.properties)) schema.properties = [];
       if (schema.sub_items === undefined) schema.sub_items = null;
       const views = parseObj<FullView[]>(d.views, []);
+      const layout = normalizeLayout(schema, parseObj<unknown>(d.layout, {}));
       const synced = parseObj(d.synced, { self: 0, targets: {} }) as DbCache['synced'];
       if (typeof synced.self !== 'number') synced.self = 0;
       if (!synced.targets || typeof synced.targets !== 'object') synced.targets = {};
@@ -438,7 +441,7 @@ export class DbCacheStore {
       if (isFresh) {
         if (entry) this.evict(id);
         entry = {
-          id, page: pageOf(d), schema, views, views_version: d.views_version, version: d.version, synced, next_unique_id: d.next_unique_id, uid_prefix: d.uid_prefix,
+          id, page: pageOf(d), schema, views, layout, views_version: d.views_version, version: d.version, synced, next_unique_id: d.next_unique_id, uid_prefix: d.uid_prefix,
           rows: new Map(), schemaRev: ++this.revs, bytes: 0, used: this.tick, touchedReady: false,
         };
         this.dbs.set(id, entry);
@@ -447,7 +450,7 @@ export class DbCacheStore {
         const e = entry!;
         const schemaMoved = JSON.stringify(e.schema) !== JSON.stringify(schema);
         const subItemsMoved = JSON.stringify(e.schema.sub_items) !== JSON.stringify(schema.sub_items);
-        Object.assign(e, { page: pageOf(d), schema, views, views_version: d.views_version, version: d.version, synced, next_unique_id: d.next_unique_id, uid_prefix: d.uid_prefix, used: this.tick });
+        Object.assign(e, { page: pageOf(d), schema, views, layout, views_version: d.views_version, version: d.version, synced, next_unique_id: d.next_unique_id, uid_prefix: d.uid_prefix, used: this.tick });
         if (schemaMoved) e.schemaRev = ++this.revs;
         if (subItemsMoved) for (const r of e.rows.values()) r.parent_item = parentItemOf(schema, r.values);
       }

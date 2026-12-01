@@ -1,4 +1,4 @@
-import { deriveClientKey, newSalt, type CalcFunction, type Computed, type FType, type FullView, type RowMove, type Schema, type ViewOp } from '@ernation/shared';
+import { deriveClientKey, newSalt, type CalcFunction, type Computed, type FType, type FullView, type RowLayout, type RowMove, type Schema, type ViewOp } from '@ernation/shared';
 import { messages, serverError } from './i18n';
 import type { HistoryRow } from './history/storage';
 
@@ -204,8 +204,19 @@ export type QueryBody = {
   /** Only the rows whose calendar date property (the view's) is empty: "Tarihsiz". */
   no_date?: true;
 };
-/** GET /api/pages/:id/properties: the row and its database (`title` null for a reader who sees only the row). */
-export type RowProperties = { database: { id: string; title: string | null; schema: Schema }; row: DbRow; titles?: Record<string, string> };
+/**
+ * GET /api/pages/:id/properties: the row and its database (`title` null for a reader who sees only
+ * the row); `layout`: the database's row page layout (Plan 5 Task 9; normalize with `normalizeLayout`).
+ */
+export type RowProperties = {
+  database: { id: string; title: string | null; schema: Schema; layout?: unknown };
+  row: DbRow;
+  titles?: Record<string, string>;
+  /** Relation property → its database, for relations whose database the schema leaves unnamed but which hold rows the reader sees (F19). */
+  relation_targets?: Record<string, string>;
+};
+/** POST /api/databases/:id/rows/read: the rows of those ids the reader can see (F19). */
+export type RowsRead = { database: { id: string; title: string | null; schema: Schema; layout?: unknown }; rows: DbRow[]; titles?: Record<string, string> };
 export type NewRow = { title?: string; values?: Record<string, unknown>; after?: string | null };
 
 /** GET /api/link-preview: `url` is the address asked for; image and icon are absolute http(s) addresses or null. */
@@ -367,6 +378,9 @@ export const api = {
   database: (id: string) => request<{ database: DatabaseInfo }>('GET', `/api/databases/${id}`).then((r) => r.database),
   queryDatabase: (id: string, body: QueryBody) => request<QueryResult>('POST', `/api/databases/${id}/query`, body),
   createRows: (id: string, rows: NewRow[]) => request<{ rows: DbRow[] }>('POST', `/api/databases/${id}/rows`, { rows }).then((r) => r.rows),
+  /** A form view's answers as a new row (Plan 5 Task 8): only its id comes back. */
+  submitForm: (id: string, viewId: string, answers: Record<string, unknown>) =>
+    request<{ row: { id: string } }>('POST', `/api/databases/${id}/forms/${encodeURIComponent(viewId)}/responses`, { answers }).then((r) => r.row),
   /**
    * Schema ops (PATCH /api/databases/:id/schema), `edit` on the database: the new schema and views.
    * `ifVersion`: the databases.schema_version the ops were built on; another answers 409
@@ -393,6 +407,10 @@ export const api = {
     create: (input: { host: string; block: string; database: string; copy_from?: string }) => request<{ link: LinkedViews }>('POST', '/api/linked-views', input).then((r) => r.link),
     update: (id: string, ops: ViewOp[]) => request<{ views: StoredView[]; version: number }>('PATCH', `/api/linked-views/${id}`, { ops }),
   },
+  /** The row page layout (PATCH /api/databases/:id/layout, `edit`, unlocked): the layout as stored (normalized) and the views_version. */
+  setLayout: (id: string, layout: RowLayout) => request<{ layout: RowLayout; views_version: number }>('PATCH', `/api/databases/${id}/layout`, { layout }),
+  /** Up to 100 rows of a database by id, each as its own visibility allows (a relation table on a row page, F19); 404 when none is visible. */
+  readRows: (id: string, ids: string[], opts: { tz?: string; locale?: 'tr' | 'en' } = {}) => request<RowsRead>('POST', `/api/databases/${id}/rows/read`, { ids, ...opts }),
   rowProperties: (id: string, opts: { tz?: string; locale?: 'tr' | 'en' } = {}) =>
     request<RowProperties>('GET', `/api/pages/${id}/properties?${new URLSearchParams(Object.entries(opts).filter(([, v]) => !!v) as [string, string][])}`),
   /**

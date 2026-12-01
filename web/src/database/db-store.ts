@@ -433,6 +433,8 @@ function queryKey(view: FullView | null, draft: ViewDraft | null, search: string
   for (const k of QUERY_KEYS) parts[k] = view[k];
   // A chart's y, its caps and its cells (a type change to or from a chart, Task 7).
   parts.chart = chartQuery(view);
+  // A form reads no rows (Task 8 review M6): a type change to or from a form reads again.
+  parts.form = view.type === 'form';
   if (draft) Object.assign(parts, { filter: draft.filter, sorts: draft.sorts });
   return JSON.stringify(parts);
 }
@@ -748,6 +750,20 @@ export function createDbStore(dbId: string, deps: DbDeps, source?: ViewSource): 
    */
   async function requery(g: number, reset = false): Promise<boolean> {
     const askedSearch = searched;
+    // A form view shows no rows: it asks for a new one (Task 8 review M6). Nothing is read.
+    if (activeView()?.type === 'form') {
+      confirmed = [];
+      cursor = null;
+      pages = 1;
+      gap = null;
+      staleRows = new Set();
+      epoch++;
+      total = 0;
+      groups = [];
+      subGroups = [];
+      calculations = {};
+      return true;
+    }
     // A calendar's undated rows, beside its window: on a notice, and when the view, its filter or its
     // search changed (never for a new window alone: navigation is one query, Task 13).
     const undatedKey = calendarRange() ? queryKey(activeView(), sentDraft(), searched, null, drawnProperties()) : null;

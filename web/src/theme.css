@@ -113,6 +113,22 @@
   --db-group-height: 40px; /* tahmin */
   --db-gutter-width: 24px; /* tahmin: the narrow page padding, so it never leaves the page */
   --db-calc-height: 33px; /* topluluk */
+  /* The peek (Plan 5 Task 9): the side panel is half the window, at least 480 px (parity §3.3, tahmin); the center one a window 970 px wide, 48 px from the top (O). */
+  --peek-side-share: 50vw;
+  --peek-min-width: 480px; /* tahmin */
+  --peek-page-min: 240px; /* the page left beside a side peek, O */
+  --peek-center-width: 970px; /* O */
+  --peek-center-gutter: 96px; /* the window narrower than this: 48 px each side, O */
+  --peek-center-top: 48px; /* O */
+  --peek-header-height: 44px; /* as the topbar */
+  --peek-resize-width: 8px; /* the grab strip on the side peek's edge, tahmin */
+  --peek-shadow: 0 0 0 1px rgba(15, 15, 15, 0.05), -4px 0 16px rgba(15, 15, 15, 0.08);
+  --peek-backdrop: rgba(15, 15, 15, 0.4);
+  --peek-padding-x: 48px; /* the row page inside a peek, tahmin */
+  /* The row page layout (Plan 5 Task 9): pinned properties under the title, section headings. */
+  --db-pinned-gap: 16px; /* tahmin */
+  --db-section-gap: 12px; /* tahmin */
+  --db-relation-table-max: 320px; /* a relation shown as a table scrolls past this, tahmin */
 
   /* Radii and shadows (parity 2.22) */
   --radius-control: 6px;
@@ -260,6 +276,8 @@
   --code-bg: rgba(255, 255, 255, 0.055);
   --shadow-menu: 0 0 0 1px rgba(255, 255, 255, 0.094), 0 3px 6px rgba(0, 0, 0, 0.3), 0 9px 24px rgba(0, 0, 0, 0.5);
   --modal-backdrop: rgba(0, 0, 0, 0.6);
+  --peek-shadow: 0 0 0 1px rgba(255, 255, 255, 0.094), -4px 0 16px rgba(0, 0, 0, 0.4);
+  --peek-backdrop: rgba(0, 0, 0, 0.5);
 
   --gray-text: #a2a09c;
   --gray-bg: #383836;

@@ -1,5 +1,5 @@
 import type { Filter, FullView, PropertyDef, Schema, Sort, ViewOp } from '@ernation/shared';
-import { ArrowUpDown, Ellipsis, Link, ListChecks, ListFilter, Plus, Rows3, SlidersHorizontal } from 'lucide-react';
+import { ArrowUpDown, Database, Ellipsis, Link, ListChecks, ListFilter, Plus, Rows3, SlidersHorizontal } from 'lucide-react';
 import { useMemo, useState } from 'react';
 import { errorText, useT } from '../../i18n';
 import { MenuItem, Popover } from '../../ui/Popover';
@@ -30,6 +30,9 @@ import './views.css';
 /** Views the group menu serves here (a chart's axes use it in its own settings, Task 7). */
 const GROUPED_TYPES = new Set(['table', 'board', 'list']);
 
+/** A form view asks for a new row: no filter, sort, search, properties or "Yeni" (Task 8). */
+const isForm = (view: FullView | null) => view?.type === 'form';
+
 /** In-view search shows from this many rows (parity). */
 const SEARCH_FROM = 3;
 
@@ -51,6 +54,8 @@ export function Toolbar(props: {
   onAddRow(): void;
   /** A calendar's "Tarih alanı ekle" in the Layout menu (Task 13; `edit`). */
   onAddDateProperty?: () => void;
+  /** "Veritabanı ayarları" (Plan 5 Task 9): the database's own settings, opened at this anchor. */
+  onDatabaseSettings?(anchor: HTMLElement): void;
 }) {
   const m = useT();
   const mv = m.database.views;
@@ -109,7 +114,7 @@ export function Toolbar(props: {
         />
       )}
       <div className="db-tools">
-        {view && (
+        {view && !isForm(view) && (
           <>
             <button
               type="button"
@@ -137,7 +142,7 @@ export function Toolbar(props: {
             </button>
           </>
         )}
-        {(state.total >= SEARCH_FROM || state.search !== '') && <SearchBox value={state.search} count={state.search.trim() && state.search.trim() === state.searchApplied ? state.total : null} onChange={store.setSearch} />}
+        {!isForm(view) && (state.total >= SEARCH_FROM || state.search !== '') && <SearchBox value={state.search} count={state.search.trim() && state.search.trim() === state.searchApplied ? state.total : null} onChange={store.setSearch} />}
         {view && (
           <button
             type="button"
@@ -152,7 +157,7 @@ export function Toolbar(props: {
             <Ellipsis size={16} aria-hidden />
           </button>
         )}
-        {props.canAddRows && (
+        {props.canAddRows && !isForm(view) && (
           <button type="button" className="primary-button db-new" data-testid="db-new-row" onClick={props.onAddRow}>
             <Plus size={16} aria-hidden />
             {m.database.addRow}
@@ -172,14 +177,16 @@ export function Toolbar(props: {
                   setSettings(null);
                 }}
               />
-              <MenuItem
-                icon={<ListChecks size={16} />}
-                label={mv.properties}
-                onSelect={() => {
-                  setPanel({ kind: 'properties', anchor: settings });
-                  setSettings(null);
-                }}
-              />
+              {!isForm(view) && (
+                <MenuItem
+                  icon={<ListChecks size={16} />}
+                  label={mv.properties}
+                  onSelect={() => {
+                    setPanel({ kind: 'properties', anchor: settings });
+                    setSettings(null);
+                  }}
+                />
+              )}
               {GROUPED_TYPES.has(view.type) && (
                 <MenuItem
                   icon={<Rows3 size={16} />}
@@ -201,6 +208,16 @@ export function Toolbar(props: {
               void copyViewLink(link(view.id), mv.linkCopied);
             }}
           />
+          {props.onDatabaseSettings && (
+            <MenuItem
+              icon={<Database size={16} />}
+              label={m.database.settings.title}
+              onSelect={() => {
+                props.onDatabaseSettings!(settings);
+                setSettings(null);
+              }}
+            />
+          )}
         </Popover>
       )}
       {panel?.kind === 'layout' && view && canEdit && (

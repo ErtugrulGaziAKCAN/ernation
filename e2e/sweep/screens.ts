@@ -2,7 +2,7 @@ import { expect, type Page, type WebSocketRoute } from '@playwright/test';
 import { en } from '../../web/src/i18n/en';
 import { tr, type Messages } from '../../web/src/i18n/tr';
 import { apiIn, MEMBER, OWNER } from '../helpers';
-import { MENUS_BODY, stateFile, TITLES, type PageKey, type Person, type Seed } from './seed';
+import { LAYOUT_ROW, MENUS_BODY, stateFile, TITLES, type PageKey, type Person, type Seed } from './seed';
 
 // Every screen of the app the sweep visits, and how to get there from a
 // fresh load. Each matrix cell (theme × language × size) opens every screen
@@ -175,6 +175,39 @@ async function databasePage(page: Page, seed: Seed, key: PageKey, rows: number) 
   await expect(page.getByTestId('db-table').locator('tbody tr')).toHaveCount(rows);
 }
 
+/** "Satır düzeni"'s first row in a peek of the side or center view (Plan 5 Task 9): its relation table read, its body synced. */
+async function layoutPeek(page: Page, seed: Seed, view: 'side' | 'center') {
+  await page.goto(`/p/${seed.rowLayout}?v=${seed.layoutViews[view]}&peek=${seed.layoutRows[0]}`);
+  await expect(sidebar(page)).toBeVisible({ timeout: 15_000 });
+  await expect(page.getByTestId('db-table').locator('tbody tr')).toHaveCount(3, { timeout: 15_000 });
+  const pk = page.getByTestId('peek');
+  await expect(pk).toHaveAttribute('data-mode', view);
+  await expect(pk.getByTestId('page-title')).toHaveText(LAYOUT_ROW);
+  await expect(pk.getByTestId('relation-table').locator('tbody tr')).toHaveCount(3);
+  await expect(pk.getByTestId('page-editor')).toHaveAttribute('data-synced', 'true', { timeout: 15_000 });
+  return pk;
+}
+
+/** "Satır düzeni"'s first row as a full page: the pinned header, two sections and the folded Metin. */
+async function layoutRowPage(page: Page, seed: Seed) {
+  await page.goto(`/p/${seed.layoutRows[0]}`);
+  await expect(sidebar(page)).toBeVisible({ timeout: 15_000 });
+  await expect(page.getByTestId('page-title')).toHaveText(LAYOUT_ROW, { timeout: 15_000 });
+  await expect(page.getByTestId('row-pinned')).toBeVisible();
+  await expect(page.getByTestId('relation-table').locator('tbody tr')).toHaveCount(3);
+  await expect(page.getByTestId('page-editor')).toHaveAttribute('data-synced', 'true', { timeout: 15_000 });
+}
+
+/** A database's "⋯ › Veritabanı ayarları" menu, open. */
+async function databaseSettings(page: Page, { seed, m }: Ctx, key: PageKey, rows: number) {
+  await databasePage(page, seed, key, rows);
+  await page.getByTestId('db-view-settings').click();
+  await page.getByRole('menuitem', { name: m.database.settings.title }).click();
+  const menu = page.getByRole('menu', { name: m.database.settings.title });
+  await expect(menu).toBeVisible();
+  return menu;
+}
+
 /** Görevler with the picker of property `name` open on its first row. */
 async function databasePicker(page: Page, { seed }: Ctx, name: string) {
   await databasePage(page, seed, 'tasks', 8);
@@ -289,6 +322,22 @@ async function sundayWeeks(page: Page) {
     body.user.prefs = { ...body.user.prefs, week_start: 'sunday' };
     await route.fulfill({ response: res, json: body });
   });
+}
+
+/** "Form denemesi"'s form view opened by its link: the builder (owner) or the form to fill (member) drawn. */
+async function formPage(page: Page, seed: Seed, state: 'form-builder' | 'form-fill') {
+  await page.goto(`/p/${seed.forms}?v=${encodeURIComponent(seed.formView)}`);
+  await expect(sidebar(page)).toBeVisible({ timeout: 15_000 });
+  await expect(page.getByTestId('page-title')).toHaveText(TITLES.forms);
+  await expect(page.getByTestId(state)).toBeVisible({ timeout: 15_000 });
+}
+
+/** Picks `option` in the form's choice question `label`. */
+async function formChoose(page: Page, label: string, option: string) {
+  await page.getByRole('group', { name: label, exact: true }).getByTestId('db-cell-value').click();
+  const list = page.getByRole('listbox', { name: label });
+  await list.getByRole('option', { name: option }).click();
+  await expect(list).toBeHidden();
 }
 
 /** Long view names are cut in their tab, the full name in the view menu and the overflow list. */
@@ -513,6 +562,58 @@ export const SCREENS: Screen[] = [
       await expect(page.getByTestId('page-editor')).toHaveAttribute('data-synced', 'true', { timeout: 15_000 });
       // The relation shows its project's title once the related database answered.
       await expect(page.getByTestId('row-properties').locator(`[data-property="${seed.taskProps.Proje}"]`)).toContainText('Web sitesi');
+    },
+  },
+  // ---- the peek, the row page layout, the database settings (Plan 5 Task 9) ----
+  { name: 'peek-side', who: 'owner', open: async (page, { seed }) => void (await layoutPeek(page, seed, 'side')) },
+  { name: 'peek-center', who: 'owner', open: async (page, { seed }) => void (await layoutPeek(page, seed, 'center')) },
+  {
+    // A 1280 px window with the side peek at its least width (480 px): the row page wraps inside it.
+    name: 'peek-side-narrow',
+    who: 'owner',
+    open: async (page, { seed }) => {
+      await page.setViewportSize({ width: 1280, height: 800 });
+      await page.addInitScript(() => localStorage.setItem('ern:peek-width', '480'));
+      const pk = await layoutPeek(page, seed, 'side');
+      expect(Math.round((await pk.boundingBox())!.width)).toBe(480);
+    },
+  },
+  {
+    name: 'row-page-layout',
+    who: 'owner',
+    open: async (page, { seed, m }) => {
+      await layoutRowPage(page, seed);
+      await expect(page.getByTestId('row-properties').getByRole('heading', { name: 'Ayrıntılar' })).toBeVisible();
+      await expect(page.getByTestId('row-more')).toHaveText(m.database.rowLayout.more(1));
+      await page.getByTestId('row-more').click();
+      await expect(page.getByTestId('row-hidden')).toBeVisible();
+    },
+  },
+  {
+    name: 'row-layout-editor',
+    who: 'owner',
+    open: async (page, ctx) => {
+      const menu = await databaseSettings(page, ctx, 'rowLayout', 3);
+      await menu.getByRole('menuitem', { name: ctx.m.database.settings.layout }).click();
+      await expect(page.getByTestId('row-layout-editor').getByTestId('layout-row')).toHaveCount(6);
+    },
+  },
+  {
+    name: 'row-relation-table',
+    who: 'owner',
+    open: async (page, { seed }) => {
+      await layoutRowPage(page, seed);
+      await page.getByTestId('relation-view').scrollIntoViewIfNeeded();
+    },
+  },
+  { name: 'database-settings-menu', who: 'owner', open: async (page, ctx) => void (await databaseSettings(page, ctx, 'rowLayout', 3)) },
+  {
+    name: 'database-locked',
+    who: 'owner',
+    open: async (page, { seed, m }) => {
+      await databasePage(page, seed, 'lockedDb', 2);
+      await expect(page.getByTestId('lock-banner')).toContainText(m.editor.databaseLocked);
+      await expect(page.getByTestId('db-add-property')).toHaveCount(0);
     },
   },
   {
@@ -962,6 +1063,64 @@ export const SCREENS: Screen[] = [
     },
   },
 
+  // ---- the form view (Plan 5 Task 8) ----
+  {
+    name: 'form-builder',
+    who: 'owner',
+    // A question card's property name is cut in its header; the full name is its label's placeholder.
+    ellipsis: [...VIEW_TAB_ELLIPSIS, '.form-card-prop span'],
+    open: async (page, { seed }) => {
+      await formPage(page, seed, 'form-builder');
+      await expect(page.getByTestId('form-builder-question')).toHaveCount(4);
+      await expect(page.getByTestId('form-condition')).toHaveText('Durum: Engelli');
+    },
+  },
+  {
+    name: 'form-builder-condition',
+    who: 'owner',
+    ellipsis: [...VIEW_TAB_ELLIPSIS, '.form-card-prop span'],
+    open: async (page, { seed, m }) => {
+      await formPage(page, seed, 'form-builder');
+      await page.getByTestId('form-condition').click();
+      const menu = page.getByRole('dialog', { name: m.database.form.showWhen });
+      await expect(menu.getByTestId('form-condition-answer')).toHaveCount(4);
+    },
+  },
+  {
+    name: 'form-fill',
+    who: 'member',
+    ellipsis: VIEW_TAB_ELLIPSIS,
+    open: async (page, { seed }) => {
+      await formPage(page, seed, 'form-fill');
+      await expect(page.getByTestId('form-builder')).toHaveCount(0);
+      // Engelli shows the conditional "Neden?".
+      await formChoose(page, 'Durum', 'Engelli');
+      await expect(page.getByRole('group', { name: 'Neden?', exact: true })).toBeVisible();
+    },
+  },
+  {
+    name: 'form-fill-error',
+    who: 'member',
+    ellipsis: VIEW_TAB_ELLIPSIS,
+    open: async (page, { seed, m }) => {
+      await formPage(page, seed, 'form-fill');
+      await page.getByTestId('form-submit').click();
+      await expect(page.getByTestId('form-question-error')).toHaveText(m.database.form.requiredError);
+    },
+  },
+  {
+    name: 'form-submitted',
+    who: 'member',
+    ellipsis: VIEW_TAB_ELLIPSIS,
+    open: async (page, { seed, m }) => {
+      await formPage(page, seed, 'form-fill');
+      await formChoose(page, 'Durum', 'Sürüyor');
+      await page.getByTestId('form-submit').click();
+      await expect(page.getByTestId('form-done')).toContainText(m.database.form.submitted);
+      await expect(page.getByTestId('form-another')).toHaveText(m.database.form.another);
+    },
+  },
+
   // ---- the full table (Plan 5 Task 5) ----
   {
     name: 'table-full',
@@ -1310,8 +1469,13 @@ export const SCREENS: Screen[] = [
     open: async (page, ctx) => {
       const panel = await historyPanel(page, ctx);
       await panel.locator('.history-row').nth(1).click();
+      // The chosen version is drawn: BlockNote dims a loading editor (.bn-loading, 40% opacity),
+      // which axe read as low contrast when the capture came first (Task 8 review M9).
+      await expect(page.getByTestId('history-status')).not.toBeEmpty();
+      await expect(page.locator('.bn-editor.bn-loading')).toHaveCount(0);
       await panel.getByRole('button', { name: ctx.m.history.restore }).click();
       await expect(page.getByRole('dialog', { name: ctx.m.history.confirm })).toBeVisible();
+      await expect(page.locator('.bn-editor.bn-loading')).toHaveCount(0);
     },
   },
   {

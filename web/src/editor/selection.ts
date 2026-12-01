@@ -225,7 +225,10 @@ function marginSelection(view: EditorView, signal: AbortSignal) {
     const e = down as PointerEvent;
     if (e.button !== 0 || !view.editable) return;
     const target = e.target as Element | null;
-    if (!target || target.closest('button, a, input, textarea, select, [data-layer], .bn-side-menu, .page-header, .page-cover, .bn-block-content')) return;
+    if (!target || target.closest('button, a, input, textarea, select, .bn-side-menu, .page-header, .page-cover, .bn-block-content')) return;
+    // A press in a layer over the page (a menu, a window) is not the margin; the layer holding this editor (a peek, Plan 5 Task 9) is its page.
+    const layer = target.closest('[data-layer]');
+    if (layer && !layer.contains(view.dom)) return;
     const group = view.dom.querySelector(':scope > .bn-block-group');
     if (!(group instanceof HTMLElement)) return;
     const box = group.getBoundingClientRect();

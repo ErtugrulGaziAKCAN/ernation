@@ -10,8 +10,10 @@ import { ok, refuse, type DbResult } from './result';
 import { countWrites } from './count-writes';
 import { createRows, reconcile, writeValues, type AgentWrite, type RowsCtx } from './rows';
 import { moveRows } from './moves';
+import { FORM_ROWS_PER_HOUR, formFreeAt, submitForm } from './forms';
 import { updateSchema, type View } from './schema-ops';
 import { createLinkedView, updateViews, type NewLink, type ViewsTarget } from './views';
+import { setLayout } from './layout';
 import type { Caller } from './stub';
 import { duplicateLimits, duplicatePages as copyPages, DUPLICATE_ROWS_PER_HOUR, DUPLICATES_PER_HOUR, type DuplicateLimits, type DuplicateStats } from '../pages/duplicate';
 import { roomTiming } from '../rooms/timing';
@@ -78,6 +80,8 @@ export class Workspace extends DurableObject {
   lastDuplicate: DuplicateStats | null = null;
   /** D1 rows a person's duplicates may write in an hour (DUPLICATE_ROWS_PER_HOUR, P4-R83 I3; tests lower it). */
   duplicateRowsPerHour = DUPLICATE_ROWS_PER_HOUR;
+  /** D1 rows a person's form submissions may write in an hour (FORM_ROWS_PER_HOUR, P5-R69). */
+  formRowsPerHour = FORM_ROWS_PER_HOUR;
   /** The formula steps each call may spend across its rows (FORMULA_CALL_STEPS, P4-R83; tests lower it). */
   callSteps = FORMULA_CALL_STEPS;
 
@@ -91,6 +95,30 @@ export class Workspace extends DurableObject {
     if (!ctx.storage.sql.exec<{ name: string }>('PRAGMA table_info(duplicate_log)').toArray().some((c) => c.name === 'rows')) {
       ctx.storage.sql.exec('ALTER TABLE duplicate_log ADD COLUMN rows INTEGER NOT NULL DEFAULT 0');
     }
+    // Form submissions of the last hour, per person, with the D1 rows each wrote (forms.ts, F11).
+    ctx.storage.sql.exec('CREATE TABLE IF NOT EXISTS form_log (actor TEXT NOT NULL, at INTEGER NOT NULL, rows INTEGER NOT NULL)');
+    ctx.storage.sql.exec('CREATE INDEX IF NOT EXISTS form_log_actor ON form_log (actor, at)');
+  }
+
+  /**
+   * 429 form_rate_limited once `by` submitted FORMS_PER_MINUTE forms in a minute, FORMS_PER_HOUR in
+   * an hour, or forms that wrote formRowsPerHour D1 rows in an hour (P5-R69); Retry-After: when they may again.
+   */
+  private formRefusal(by: Caller): DbResult<never> | null {
+    const now = Date.now();
+    const log = this.ctx.storage.sql
+      .exec<{ at: number; rows: number }>('SELECT at, rows FROM form_log WHERE actor = ? AND at > ? ORDER BY at', by.id, now - HOUR_MS)
+      .toArray();
+    const free = formFreeAt(log, now, this.formRowsPerHour);
+    if (free === null) return null;
+    return { ...refuse(429, 'form_rate_limited'), headers: { 'Retry-After': String(Math.max(1, Math.ceil((free - now) / 1000))) } };
+  }
+
+  /** A submission was written: it counts for an hour with the D1 rows it wrote (older entries leave the table). */
+  private noteForm(by: Caller, rows: number): void {
+    const now = Date.now();
+    this.ctx.storage.sql.exec('DELETE FROM form_log WHERE at <= ?', now - HOUR_MS);
+    this.ctx.storage.sql.exec('INSERT INTO form_log (actor, at, rows) VALUES (?, ?, ?)', by.id, now, rows);
   }
 
   /**
@@ -323,6 +351,21 @@ export class Workspace extends DurableObject {
       const r = await updateViews(this.d1, this.cache, by, target, ops);
       if (!r.ok) return r;
       notify(this.ctx, r.value.db, 'views', r.value.views_version);
+      return ok(r.value.text);
+    });
+  }
+
+  /**
+   * PATCH /api/databases/:id/layout (layout.ts): the row page layout (`edit`, unlocked). As a view
+   * write: only views_version moves, one 'schema' change, no meta.seq (F7); the cache holds the new
+   * layout, so the next row page reads it without a fresh load (F18); the database's sockets get
+   * `{"t":"views","db","v"}`. Answers `{ layout, views_version }`.
+   */
+  setLayout(by: Caller, dbId: string, layout: unknown): Promise<DbResult<string>> {
+    return this.lock(async () => {
+      const r = await setLayout(this.d1, this.cache, by, dbId, layout);
+      if (!r.ok) return r;
+      notify(this.ctx, dbId, 'views', r.value.views_version);
       return ok(r.value.text);
     });
   }
@@ -566,13 +609,15 @@ export class Workspace extends DurableObject {
 
   /**
    * Rows by id with their values as the reader sees them (query.ts `readRows`; the DO checks the
-   * access itself). `one`: GET /api/pages/:id/properties, `{ database, row }`.
+   * access itself). `one`: GET /api/pages/:id/properties, `{ database, row }`; `db`: POST
+   * /api/databases/:id/rows/read, only that database's rows (F19).
    */
-  rows(by: Caller, ids: string[], opts: { tz?: string; locale?: string; format?: 'ids' | 'agent'; origin?: string; one?: boolean } = {}): Promise<DbResult<string>> {
+  rows(by: Caller, ids: unknown, opts: { tz?: string; locale?: string; format?: 'ids' | 'agent'; origin?: string; one?: boolean; db?: string } = {}): Promise<DbResult<string>> {
     return this.lock(async () => {
       const ctx = this.rowsCtx();
       const r = await readRows(ctx, by, ids, opts);
-      this.cache.trim(this.cache.component(ids.flatMap((id) => this.cache.findRow(id)?.db.id ?? [])));
+      const list = Array.isArray(ids) ? ids.filter((id): id is string => typeof id === 'string') : [];
+      this.cache.trim(this.cache.component(list.flatMap((id) => this.cache.findRow(id)?.db.id ?? [])));
       this.announce(ctx);
       return r;
     });
@@ -583,6 +628,24 @@ export class Workspace extends DurableObject {
     return this.lock(async () => {
       const ctx = this.rowsCtx();
       const r = await createRows(ctx, by, dbId, rows, opts);
+      this.cache.trim(this.cache.component([dbId]));
+      this.announce(ctx);
+      await this.noteWrites(ctx, by);
+      return r;
+    });
+  }
+
+  /**
+   * POST /api/databases/:id/forms/:viewId/responses (forms.ts `submitForm`): a form view's answers
+   * as a new row, by anyone with `view` on the database, within the submitter's form limits.
+   */
+  submitForm(by: Caller, dbId: string, viewId: string, answers: unknown): Promise<DbResult<string>> {
+    return this.lock(async () => {
+      const limited = this.formRefusal(by);
+      if (limited) return limited;
+      const { ctx, written } = this.countingCtx();
+      const r = await submitForm(ctx, by, dbId, viewId, answers);
+      if (r.ok) this.noteForm(by, written());
       this.cache.trim(this.cache.component([dbId]));
       this.announce(ctx);
       await this.noteWrites(ctx, by);

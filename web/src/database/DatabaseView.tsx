@@ -17,6 +17,9 @@ import { liveFor } from './live';
 import { addedId, uniqueName } from './AddProperty';
 import { CalendarView } from './calendar/Calendar';
 import { ChartView } from './chart/Chart';
+import { DatabaseSettings } from './DatabaseSettings';
+import { movePeek, openPeek, registerPeekSource } from './peek/peek-nav';
+import { FormView } from './form/FormBuilder';
 import { Table } from './Table';
 import { viewProperties } from './views/PropertiesPanel';
 import { Toolbar } from './views/Toolbar';
@@ -24,8 +27,10 @@ import './database.css';
 
 // A database page's body (Plan 4 Task 10, Plan 5 Task 3): the view tabs and the view bar
 // (views/Toolbar.tsx), then the view shown (`?v=<view>` in the address, else the first): its
-// properties in the view's order without the hidden ones; a chart view draws its chart (Task 7), a
-// calendar view its calendar (Task 13). Views whose renderer a later task adds (board, list, gallery, form) show as the table
+// properties in the view's order without the hidden ones; a chart view draws its chart (Task 7); a
+// form view shows its builder with `edit`, else the form to fill, which anyone who can see the
+// database may answer (Task 8); a calendar view its calendar (Task 13).
+// Views whose renderer a later task adds (board, list, gallery) show as the table
 // until then (F22). "Yeni" adds a
 // row; live updates from other people come through the store (db-store.ts), one socket per
 // database (live.ts). Who may do what (spec §7): rows and values need `edit_content` (each row's
@@ -33,6 +38,10 @@ import './database.css';
 // sees the same views read-only (their filter and sort changes stay theirs, Task 4). With `edit`,
 // the topbar opens the database's version history (DatabaseHistory.tsx): a chosen version is
 // previewed in place of the view.
+// Plan 5 Task 9: a row opens as the view says (`open_in`): a peek over the view (`?peek=<row>`,
+// peek/Peek.tsx, which moves through this view's rows: the view registers its store while it shows)
+// or the full page. The view bar's "⋯" opens the database settings (DatabaseSettings.tsx). A locked
+// database (the page's lock, read with the page) shows no view or property controls to anyone.
 
 const CONTENT = new Set(['edit_content', 'edit', 'full']);
 
@@ -73,6 +82,8 @@ export function DatabaseView({ page }: { page: TreePage }) {
     return () => store.stop();
   }, [store]);
   useEffect(() => store.setViewId(routeView), [store, routeView]);
+  // A peek over this view moves through its rows.
+  useEffect(() => registerPeekSource({ store, mode: () => store.getState().view?.open_in ?? 'side' }), [store]);
   const state = useDbState(store);
   // An address naming a view that is gone (deleted meanwhile) shows the first: the address follows.
   const shownView = state.view?.id ?? null;
@@ -82,12 +93,15 @@ export function DatabaseView({ page }: { page: TreePage }) {
   }, [state.status, state.views, routeView, shownView, page.id]);
   const [fresh, setFresh] = useState<string | null>(null);
   const [version, setVersion] = useState<ShownVersion | null>(null);
+  const [settings, setSettings] = useState<HTMLElement | null>(null);
   const historyOpen = useHistoryOpen(page.id);
   // The panel belongs to this database: leaving it closes the panel.
   useEffect(() => () => closeHistory(page.id), [page.id]);
   const info = state.info;
   const live = !detail?.trashed_at;
-  const canEditSchema = !!info && live && (info.level === 'edit' || info.level === 'full') && !info.locked;
+  // The page's lock follows this tab's own lock changes at once (savePage), the database's read otherwise.
+  const locked = detail ? detail.locked : !!info?.locked;
+  const canEditSchema = !!info && live && (info.level === 'edit' || info.level === 'full') && !locked;
   const schema = info?.schema;
   // One schema writer per database for the page's life: its last save and its queue outlive renders.
   const schemaEdit = useMemo(
@@ -156,11 +170,13 @@ export function DatabaseView({ page }: { page: TreePage }) {
     const row = await store.addRow(undefined, init);
     if (row) setFresh(row.id);
   };
-  /** A row opened by its title's Space (Task 5): as the view says, a peek over the view (`?peek=`, Task 9 draws it) or the full page. */
+  /** A row opened ("Aç", or Space on its title): as the view says, a peek over the view (`?peek=`) or the full page. */
   const openRow = (rowId: string) => {
     const v = state.view;
     if (!v || v.open_in === 'full') return openPage(rowId);
-    navigate(`/p/${page.id}?v=${encodeURIComponent(v.id)}&peek=${encodeURIComponent(rowId)}`);
+    // A peek already open shows the row in place: Back still closes it (review m2).
+    if (route.name === 'page' && route.pageId === page.id && route.peek) movePeek(page.id, v.id, rowId);
+    else openPeek(page.id, v.id, rowId);
   };
   const { shown: properties } = viewProperties(info.schema.properties, state.view);
   const searching = state.search.trim() !== '';
@@ -181,7 +197,11 @@ export function DatabaseView({ page }: { page: TreePage }) {
           onSelect={(id) => navigate(`/p/${page.id}?v=${encodeURIComponent(id)}`, { replace: true })}
           onAddRow={() => void addRow()}
           onAddDateProperty={addDateProperty && (() => void addDateProperty())}
+          onDatabaseSettings={setSettings}
         />
+        {settings && (
+          <DatabaseSettings anchor={settings} dbId={page.id} info={info} locked={locked} live={live} edit={edit} onClose={() => setSettings(null)} />
+        )}
         {state.stale && (
           <p className="db-stale" role="status" data-testid="db-stale">
             {m.database.stale}
@@ -205,6 +225,10 @@ export function DatabaseView({ page }: { page: TreePage }) {
             onAddDateProperty={addDateProperty && (() => void addDateProperty())}
             onPatch={patchView}
           />
+        ) : state.view?.type === 'form' ? (
+          live ? (
+            <FormView store={store} view={state.view} schema={info.schema} canEdit={canEditSchema} canAddOptions={canAddRows} ctx={ctx} />
+          ) : null
         ) : (
           <Table
             label={page.title || m.untitled}
