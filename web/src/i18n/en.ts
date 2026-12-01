@@ -1013,6 +1013,13 @@ export const en: Messages = {
       remove: 'Delete',
       colors: 'Colors',
       makeDefault: 'Make default',
+      removeTitle: 'Delete option',
+      removeText: (name: string, rows: number | null) =>
+        rows === null
+          ? `Delete the “${name}” option?`
+          : rows === 0
+            ? `Delete the “${name}” option? No row uses it.`
+            : `Delete the “${name}” option? ${rows === 1 ? '1 row loses' : `${rows} rows lose`} this value; you can restore it from version history.`,
     },
     status: {
       groups: { to_do: 'To-do', in_progress: 'In progress', complete: 'Complete' },
@@ -1049,6 +1056,7 @@ export const en: Messages = {
       showOn: (db: string) => `Show on ${db}`,
       choose: 'Choose a database',
       self: (db: string) => `${db} (this database)`,
+      partnerName: (db: string) => `Name on ${db}`,
     },
     rollup: {
       relation: 'Relation',

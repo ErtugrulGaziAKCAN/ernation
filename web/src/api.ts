@@ -167,7 +167,7 @@ export const setUnauthorized = () => onUnauthorized();
 export type WorkspaceUsage = { d1: { bytes: number; limit: number; warn_at: number }; files: { bytes: number; limit: number } };
 
 /** A Retry-After header in seconds (its date form as the seconds until then); null when absent. */
-function retryAfterOf(v: string | null): number | null {
+export function retryAfterOf(v: string | null): number | null {
   if (!v) return null;
   const n = /^\d+$/.test(v.trim()) ? Number(v) : (Date.parse(v) - Date.now()) / 1000;
   return Number.isFinite(n) ? Math.max(0, Math.ceil(n)) : null;

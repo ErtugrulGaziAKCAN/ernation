@@ -23,13 +23,13 @@ export type ShownVersion = DbVersion & { at: number };
 const DATE: Intl.DateTimeFormatOptions = { dateStyle: 'medium', timeStyle: 'short' };
 
 /** A restore's refusal in the user's words. */
-function restoreError(e: unknown, m: ReturnType<typeof useT>): string {
+export function restoreError(e: unknown, m: ReturnType<typeof useT>): string {
   if (e instanceof ApiError) {
     const p = e.params ?? {};
     if (e.code === 'conversion_restricted') return m.database.history.conversion(String(p.property ?? ''));
     if (e.code === 'restore_limited') return m.database.history.limited(Number(p.max ?? 10), Math.max(1, Math.ceil((e.retryAfter ?? 3600) / 60)));
   }
-  return errorText(e);
+  return errorText(e, m);
 }
 
 export function DatabaseHistory(props: { dbId: string; onPreview(v: ShownVersion | null): void; onRestored(): void; onClose(): void }) {
@@ -83,14 +83,17 @@ export function DatabaseHistory(props: { dbId: string; onPreview(v: ShownVersion
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [dbId]);
 
+  /** The version chosen last: an older choice's answer arriving after it is dropped (M3). */
+  const wanted = useRef<string | null>(null);
   const show = async (id: string) => {
     setSelected(id);
+    wanted.current = id;
     const item = items.find((x) => x.id === id);
     try {
       const v = await api.dbVersion(dbId, id);
-      props.onPreview({ ...v, at: item?.at ?? 0 });
+      if (wanted.current === id) props.onPreview({ ...v, at: item?.at ?? 0 });
     } catch (e) {
-      toast(errorText(e));
+      if (wanted.current === id) toast(errorText(e));
     }
   };
 

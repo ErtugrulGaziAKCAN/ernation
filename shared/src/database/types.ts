@@ -24,14 +24,15 @@ export type Option = { id: string; name: string; color: OptionColor };
 export const STATUS_GROUPS = ['to_do', 'in_progress', 'complete'] as const;
 export type StatusGroupId = (typeof STATUS_GROUPS)[number];
 
-/** Notion's API currency names and the ISO 4217 code each one formats with. */
+/** Notion's API currency names (its number `format` list, all 42) and the code each one formats with (bitcoin: BTC, not ISO 4217). */
 export const NOTION_CURRENCIES = {
   dollar: 'USD', australian_dollar: 'AUD', canadian_dollar: 'CAD', singapore_dollar: 'SGD', euro: 'EUR', pound: 'GBP',
   yen: 'JPY', ruble: 'RUB', rupee: 'INR', won: 'KRW', yuan: 'CNY', real: 'BRL', lira: 'TRY', rupiah: 'IDR', franc: 'CHF',
   hong_kong_dollar: 'HKD', new_zealand_dollar: 'NZD', krona: 'SEK', norwegian_krone: 'NOK', mexican_peso: 'MXN',
   rand: 'ZAR', new_taiwan_dollar: 'TWD', danish_krone: 'DKK', zloty: 'PLN', baht: 'THB', forint: 'HUF', koruna: 'CZK',
   shekel: 'ILS', chilean_peso: 'CLP', philippine_peso: 'PHP', dirham: 'AED', colombian_peso: 'COP', riyal: 'SAR',
-  ringgit: 'MYR', leu: 'RON', argentine_peso: 'ARS', uruguayan_peso: 'UYU', peruvian_sol: 'PEN',
+  ringgit: 'MYR', leu: 'RON', argentine_peso: 'ARS', uruguayan_peso: 'UYU', peruvian_sol: 'PEN', vietnamese_dong: 'VND',
+  pakistani_rupee: 'PKR', nigerian_naira: 'NGN', bitcoin: 'BTC',
 } as const;
 export type NotionCurrency = keyof typeof NOTION_CURRENCIES;
 // `string & {}` keeps the named members visible to editors: any ISO 4217 code Intl supports.

@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { menuMove, tabWrap } from '../src/ui/menu-keys';
+import { menuMove, radioMove, tabWrap } from '../src/ui/menu-keys';
 
 describe('menu keys', () => {
   it('menuMove: arrows wrap, Home and End jump, other keys do nothing', () => {
@@ -25,5 +25,16 @@ describe('menu keys', () => {
     expect(tabWrap(false, -1, 3)).toBe(0);
     expect(tabWrap(true, -1, 3)).toBe(2);
     expect(tabWrap(false, -1, 0)).toBe(-1);
+  });
+
+  it('radioMove: the arrows move the checked radio, wrapping; Home and End jump (M4)', () => {
+    expect(radioMove('ArrowRight', 0, 10)).toBe(1);
+    expect(radioMove('ArrowDown', 9, 10)).toBe(0);
+    expect(radioMove('ArrowLeft', 0, 10)).toBe(9);
+    expect(radioMove('ArrowUp', 5, 10)).toBe(4);
+    expect(radioMove('Home', 5, 10)).toBe(0);
+    expect(radioMove('End', 5, 10)).toBe(9);
+    expect(radioMove('Enter', 5, 10)).toBeNull();
+    expect(radioMove('ArrowRight', -1, 10)).toBe(1);
   });
 });

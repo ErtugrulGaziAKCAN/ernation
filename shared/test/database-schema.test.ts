@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import {
   MAX_PROPERTIES,
+  NOTION_CURRENCIES,
   PROPERTY_TYPES,
   ROLLUP_FUNCTIONS,
   ROLLUP_FUNCTIONS_BY_TYPE,
@@ -113,6 +114,13 @@ describe('validateSchema', () => {
       input([titleProp, { id: 'p', name: 'P', type: 'people', config: { limit: 2 } }]),
     ]) {
       expect(refusal(bad).code, JSON.stringify(bad)).toBe('invalid_schema');
+    }
+  });
+
+  it('knows every currency of Notion’s number formats (P4-R79)', () => {
+    expect(Object.keys(NOTION_CURRENCIES)).toHaveLength(42);
+    for (const format of ['vietnamese_dong', 'pakistani_rupee', 'nigerian_naira', 'bitcoin']) {
+      expect(ok(input([titleProp, { id: 'n', name: 'N', type: 'number', config: { format } }])).properties[1]!.config).toMatchObject({ format });
     }
   });
 

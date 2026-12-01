@@ -1,5 +1,6 @@
 import { NOTION_CURRENCIES, OPTION_COLORS, type NumberConfig, type OptionColor } from '@ernation/shared';
-import { useEffect, useId, useMemo, useState } from 'react';
+import { useEffect, useId, useMemo, useState, type KeyboardEvent } from 'react';
+import { radioMove } from '../ui/menu-keys';
 import { useLocale, useT, type Messages } from '../i18n';
 
 // A number's settings (Plan 4 Task 11, parity §2.10 "Sayı", "çubuk ve halka gösterimi"): the
@@ -8,6 +9,18 @@ import { useLocale, useT, type Messages } from '../i18n';
 // and how it shows: a number, a bar or a ring, with its colour and the value that fills it.
 
 const DECIMALS = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10];
+
+/**
+ * The arrow keys of a radio group of colours (one tab stop: the checked one): the arrow picks the
+ * next or previous colour, wrapping, and focus follows it.
+ */
+export function colorKeys(e: KeyboardEvent<HTMLElement>, current: OptionColor, pick: (c: OptionColor) => void): void {
+  const to = radioMove(e.key, OPTION_COLORS.indexOf(current), OPTION_COLORS.length);
+  if (to === null) return;
+  e.preventDefault();
+  pick(OPTION_COLORS[to]!);
+  e.currentTarget.querySelectorAll<HTMLElement>('[role="radio"]')[to]?.focus();
+}
 
 /** An option colour's name: the 9 named colours, and "Varsayılan" for `default`. */
 export const colorName = (m: Messages, c: OptionColor) => (c === 'default' ? m.database.options.default : m.colors[c]);
@@ -24,7 +37,12 @@ export function NumberSettings({ config, onChange }: { config: NumberConfig; onC
     } catch {
       names = null;
     }
-    const list = Object.entries(NOTION_CURRENCIES).map(([key, code]) => ({ key, label: `${names?.of(code) ?? code} (${code})` }));
+    // A code Intl has no name for (BTC) is named after Notion's key ("Bitcoin").
+    const nameOf = (key: string, code: string) => {
+      const name = names?.of(code);
+      return name && name !== code ? name : key.charAt(0).toUpperCase() + key.slice(1).replace(/_/g, ' ');
+    };
+    const list = Object.entries(NOTION_CURRENCIES).map(([key, code]) => ({ key, label: `${nameOf(key, code)} (${code})` }));
     return list.sort((a, b) => a.label.localeCompare(b.label, locale));
   }, [locale]);
   const [divide, setDivide] = useState(String(config.divide_by));
@@ -80,13 +98,14 @@ export function NumberSettings({ config, onChange }: { config: NumberConfig; onC
             <span className="field-label" id={`${id}-color`}>
               {n.color}
             </span>
-            <div className="db-swatches" role="radiogroup" aria-labelledby={`${id}-color`}>
+            <div className="db-swatches" role="radiogroup" aria-labelledby={`${id}-color`} onKeyDown={(e) => colorKeys(e, config.color, (color) => onChange({ color }))}>
               {OPTION_COLORS.map((c) => (
                 <button
                   key={c}
                   type="button"
                   role="radio"
                   aria-checked={config.color === c}
+                  tabIndex={config.color === c ? 0 : -1}
                   aria-label={colorName(m, c)}
                   title={colorName(m, c)}
                   className={`db-swatch tag-${c}${config.color === c ? ' selected' : ''}`}

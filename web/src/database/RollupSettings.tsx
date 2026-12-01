@@ -103,7 +103,14 @@ export function RollupSettings(props: { dbId: string; schema: Schema; value: Rol
       {target && (
         <label className="db-setting" htmlFor={`${id}-fn`}>
           <span className="field-label">{r.calculate}</span>
-          <select id={`${id}-fn`} className="text-input" value={value.function ?? ''} onChange={(e) => props.onChange({ ...value, function: (e.currentTarget.value || null) as RollupFunction | null })}>
+          <select
+            id={`${id}-fn`}
+            className="text-input"
+            value={value.function && functions.includes(value.function) ? value.function : ''}
+            onChange={(e) => props.onChange({ ...value, function: (e.currentTarget.value || null) as RollupFunction | null })}
+          >
+            {/* A function the target no longer takes (its type changed) shows as not chosen, never as another one (M9). */}
+            {!(value.function && functions.includes(value.function)) && <option value="">{r.choose}</option>}
             {functions.map((f) => (
               <option key={f} value={f}>
                 {r.functions[f]}

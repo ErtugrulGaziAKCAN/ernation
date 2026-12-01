@@ -853,6 +853,14 @@ export const tr = {
       remove: 'Sil',
       colors: 'Renkler',
       makeDefault: 'Varsayılan yap',
+      removeTitle: 'Seçeneği sil',
+      /** `rows`: how many rows the reader sees that hold it; null while counting. */
+      removeText: (name: string, rows: number | null) =>
+        rows === null
+          ? `“${name}” seçeneği silinsin mi?`
+          : rows === 0
+            ? `“${name}” seçeneği silinsin mi? Hiçbir satırda kullanılmıyor.`
+            : `“${name}” seçeneği silinsin mi? ${rows} satır bu değeri kaybeder; sürüm geçmişinden geri yüklenebilir.`,
     },
     status: {
       groups: { to_do: 'Yapılacak', in_progress: 'Sürüyor', complete: 'Tamamlandı' },
@@ -889,6 +897,7 @@ export const tr = {
       showOn: (db: string) => `${db} üzerinde göster`,
       choose: 'Bir veritabanı seçin',
       self: (db: string) => `${db} (bu veritabanı)`,
+      partnerName: (db: string) => `${db} üzerindeki adı`,
     },
     rollup: {
       relation: 'İlişki',

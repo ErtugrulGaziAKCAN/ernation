@@ -1,6 +1,7 @@
-import { randomId, type PropertyType, type Schema, type StatusConfig } from '@ernation/shared';
+import { normalizeForSearch, randomId, type PropertyType, type Schema, type StatusConfig } from '@ernation/shared';
 import {
   AlignLeft,
+  Check,
   ArrowUpRight,
   AtSign,
   Calendar,
@@ -22,9 +23,9 @@ import {
   Users,
   type LucideIcon,
 } from 'lucide-react';
-import { useState } from 'react';
+import { useId, useState } from 'react';
 import { errorText, useT, type Messages } from '../i18n';
-import { MenuItem, Popover } from '../ui/Popover';
+import { Popover } from '../ui/Popover';
 import { toast } from '../ui/toast';
 import type { DbEdit } from './PropertyMenu';
 import { RelationSettings, useRelationTargets, type RelationDraft } from './RelationSettings';
@@ -61,13 +62,19 @@ export const TYPE_ICONS: Record<PropertyType, LucideIcon> = {
   place: MapPin,
 };
 
-/** The 22 types in the order of parity §2.10's table (the type menu's order). */
+/** The 22 types in the order of Notion's type menu (the brief's copy table, P4-R79). */
 export const TYPE_ORDER: readonly PropertyType[] = [
   'title', 'rich_text', 'number', 'select', 'multi_select', 'status', 'date', 'people', 'files', 'checkbox', 'url', 'email', 'phone',
-  'formula', 'relation', 'rollup', 'created_time', 'last_edited_time', 'created_by', 'last_edited_by', 'unique_id', 'place',
+  'formula', 'relation', 'rollup', 'created_time', 'created_by', 'last_edited_time', 'last_edited_by', 'unique_id', 'place',
 ];
 /** What "+" offers: every type but the title (a database has exactly one). */
 export const ADDABLE_TYPES: readonly PropertyType[] = TYPE_ORDER.filter((t) => t !== 'title');
+
+/** The types whose name in the reader's language holds `query` (case and accents ignored), in their order. */
+export function filterTypes(types: readonly PropertyType[], query: string, m: Messages): PropertyType[] {
+  const q = normalizeForSearch(query.trim());
+  return q ? types.filter((t) => normalizeForSearch(m.database.types[t]).includes(q)) : [...types];
+}
 
 /** `base`, or "base 2", "base 3" … when a property already has that name (the server refuses a taken one). */
 export function uniqueName(taken: Iterable<string>, base: string): string {
@@ -121,7 +128,8 @@ export function AddProperty(props: { anchor: HTMLElement; db: DbEdit; onAdded(pr
             name: input.name ?? uniqueName(names, m.database.types[type]),
             type,
             ...(config ? { config } : {}),
-            ...(input.two_way ? { two_way: true, partner_name: input.partner_name } : {}),
+            ...(input.two_way ? { two_way: true } : {}),
+            ...(input.partner_name ? { partner_name: input.partner_name } : {}),
           },
         },
       ]);
@@ -151,11 +159,14 @@ export function AddProperty(props: { anchor: HTMLElement; db: DbEdit; onAdded(pr
             disabled={!target || busy}
             onClick={() => {
               const targetTitle = target === db.id ? db.title : (targets.find((t) => t.id === target)?.title ?? '');
+              // The other side's name is the server's (this database's title, numbered when taken)
+              // unless the user typed one (P4-R79 I1); a self relation's two-way side is itself.
+              const partner = relation.partner_name?.trim();
               void add('relation', {
                 name: uniqueName(names, targetTitle || m.database.types.relation),
                 config: { target, limit: relation.limit },
-                two_way: relation.two_way && target !== db.id,
-                partner_name: db.title || m.untitled,
+                two_way: relation.two_way,
+                ...(relation.two_way && target !== db.id && partner ? { partner_name: partner } : {}),
               });
             }}
           >
@@ -180,22 +191,96 @@ export function AddProperty(props: { anchor: HTMLElement; db: DbEdit; onAdded(pr
     );
   }
   return (
-    <Popover anchor={props.anchor} onClose={props.onClose} role="menu" label={m.database.menu.add} placement="bottom-end" className="db-type-menu" width={260}>
-      {ADDABLE_TYPES.map((t) => {
-        const Icon = TYPE_ICONS[t];
-        return (
-          <MenuItem
-            key={t}
-            icon={<Icon size={16} />}
-            label={m.database.types[t]}
-            disabled={busy || (t === 'unique_id' && hasUid)}
-            onSelect={() => {
-              if (t === 'relation' || t === 'rollup') setStep(t);
-              else void add(t);
-            }}
-          />
-        );
-      })}
+    <TypePicker
+      anchor={props.anchor}
+      label={m.database.menu.add}
+      types={ADDABLE_TYPES}
+      placement="bottom-end"
+      disabled={(t) => busy || (t === 'unique_id' && hasUid)}
+      onPick={(t) => {
+        if (t === 'relation' || t === 'rollup') setStep(t);
+        else void add(t);
+      }}
+      onClose={props.onClose}
+    />
+  );
+}
+
+/**
+ * A list of property types with a search field on top ("Alan türü ara", as Notion's type menu):
+ * typing filters by the name in the reader's language, the arrows move through the types left,
+ * Enter picks one (a combobox over a listbox, as the option picker). `current` is checked.
+ */
+export function TypePicker(props: {
+  anchor: HTMLElement;
+  label: string;
+  types: readonly PropertyType[];
+  current?: PropertyType;
+  placement?: 'bottom-start' | 'bottom-end' | 'right-start';
+  disabled?(t: PropertyType): boolean;
+  onPick(t: PropertyType): void;
+  onClose(): void;
+}) {
+  const m = useT();
+  const listId = useId();
+  const [query, setQuery] = useState('');
+  const shown = filterTypes(props.types, query, m);
+  const enabled = shown.filter((t) => !props.disabled?.(t));
+  const [active, setActive] = useState<PropertyType | null>(props.current ?? null);
+  const at = active && enabled.includes(active) ? active : (enabled[0] ?? null);
+  const move = (by: number) => {
+    if (!enabled.length) return;
+    const i = at ? enabled.indexOf(at) : -1;
+    setActive(enabled[(i + by + enabled.length) % enabled.length]!);
+  };
+  return (
+    <Popover anchor={props.anchor} onClose={props.onClose} label={props.label} placement={props.placement} className="db-popover db-type-menu" width={260}>
+      <input
+        className="text-input db-search"
+        value={query}
+        placeholder={m.database.menu.search}
+        aria-label={m.database.menu.search}
+        role="combobox"
+        aria-expanded
+        aria-controls={listId}
+        aria-activedescendant={at ? `${listId}-${at}` : undefined}
+        autoFocus
+        data-testid="type-search"
+        onChange={(e) => setQuery(e.currentTarget.value)}
+        onKeyDown={(e) => {
+          if (e.key === 'ArrowDown') move(1);
+          else if (e.key === 'ArrowUp') move(-1);
+          else if (e.key === 'Home' && enabled[0]) setActive(enabled[0]);
+          else if (e.key === 'End' && enabled.length) setActive(enabled.at(-1)!);
+          else if (e.key === 'Enter' && at) props.onPick(at);
+          else return;
+          e.preventDefault();
+        }}
+      />
+      <div className="db-options db-types" role="listbox" id={listId} aria-label={props.label}>
+        {shown.map((t) => {
+          const Icon = TYPE_ICONS[t];
+          const off = !!props.disabled?.(t);
+          return (
+            <div
+              key={t}
+              id={`${listId}-${t}`}
+              role="option"
+              aria-selected={t === props.current}
+              aria-disabled={off || undefined}
+              className={`db-option${t === at ? ' active' : ''}${off ? ' disabled' : ''}`}
+              onMouseEnter={() => !off && setActive(t)}
+              onMouseDown={(e) => e.preventDefault()}
+              onClick={() => !off && props.onPick(t)}
+            >
+              <Icon size={16} className="db-type-icon" aria-hidden />
+              <span className="db-option-text">{m.database.types[t]}</span>
+              {t === props.current && <Check size={14} className="db-option-check" aria-hidden />}
+            </div>
+          );
+        })}
+        {shown.length === 0 && <div className="menu-empty">{m.database.noResults}</div>}
+      </div>
     </Popover>
   );
 }

@@ -464,7 +464,7 @@ export const SCREENS: Screen[] = [
     open: async (page, { seed, m }) => {
       await databasePage(page, seed, 'tasks', 8);
       await page.getByTestId('db-add-property').click();
-      await expect(page.getByRole('menu', { name: m.database.menu.add }).getByRole('menuitem')).toHaveCount(21);
+      await expect(page.getByRole('listbox', { name: m.database.menu.add }).getByRole('option')).toHaveCount(21);
     },
   },
   {
@@ -474,7 +474,7 @@ export const SCREENS: Screen[] = [
       const menu = await propertyMenu(page, ctx, 'Bitiş');
       await expect(menu.getByTestId('date-settings')).toBeVisible();
       await menu.getByTestId('property-type').click();
-      await expect(page.getByRole('menu', { name: ctx.m.database.menu.type }).getByRole('menuitemradio')).toHaveCount(22);
+      await expect(page.getByRole('listbox', { name: ctx.m.database.menu.type }).getByRole('option')).toHaveCount(22);
     },
   },
   {
@@ -483,7 +483,7 @@ export const SCREENS: Screen[] = [
     open: async (page, ctx) => {
       const menu = await propertyMenu(page, ctx, 'Not');
       await menu.getByTestId('property-type').click();
-      await page.getByRole('menu', { name: ctx.m.database.menu.type }).getByRole('menuitemradio', { name: ctx.m.database.types.select, exact: true }).click();
+      await page.getByRole('listbox', { name: ctx.m.database.menu.type }).getByRole('option', { name: ctx.m.database.types.select, exact: true }).click();
       await expect(page.getByTestId('property-confirm')).toContainText(ctx.m.database.menu.typeText('Not', ctx.m.database.types.select));
     },
   },
@@ -532,10 +532,11 @@ export const SCREENS: Screen[] = [
     open: async (page, { seed, m }) => {
       await databasePage(page, seed, 'tasks', 8);
       await page.getByTestId('db-add-property').click();
-      await page.getByRole('menu', { name: m.database.menu.add }).getByRole('menuitem', { name: m.database.types.relation, exact: true }).click();
+      await page.getByRole('listbox', { name: m.database.menu.add }).getByRole('option', { name: m.database.types.relation, exact: true }).click();
       const form = page.getByRole('dialog', { name: m.database.types.relation });
       await form.getByRole('combobox', { name: m.database.relation.target }).selectOption({ label: TITLES.projects });
-      await expect(form.getByRole('switch', { name: m.database.relation.showOn(TITLES.projects) })).toBeVisible();
+      await form.getByRole('switch', { name: m.database.relation.showOn(TITLES.projects) }).check();
+      await expect(form.getByRole('textbox', { name: m.database.relation.partnerName(TITLES.projects) })).toBeVisible();
     },
   },
   {

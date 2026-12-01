@@ -214,7 +214,8 @@ type Access = { kind: string; trashed_at: number | null; locked: number; r: numb
 /**
  * GET /api/pages/:id/history/:vid of a database (`edit`, P4-R16): `{ schema, views, rows: [{ id,
  * title }], row_count }`. Rows the reader cannot see now are left out (a purged row that had its own
- * permissions too: they are gone); `row_count` is the version's. One D1 call.
+ * permissions too: they are gone); `row_count` counts the rows shown, never the hidden ones
+ * (P4-R79). One D1 call.
  */
 export async function versionPreview(ctx: RowsCtx, by: Caller, dbId: string, vid: string): Promise<DbResult<string>> {
   if (!UUID.test(dbId)) return refuse(404, 'page_not_found');
@@ -233,7 +234,9 @@ export async function versionPreview(ctx: RowsCtx, by: Caller, dbId: string, vid
     const cur = now.get(r.id);
     return cur ? cur.r > 0 : r.own !== 1;
   };
-  return ok(JSON.stringify({ schema: snap.schema, views: snap.views, rows: snap.rows.filter(seen).map((r) => ({ id: r.id, title: r.title })), row_count: snap.rows.length }));
+  // The count is of the rows the reader may see too: it never tells how many are hidden (P4-R79).
+  const shown = snap.rows.filter(seen);
+  return ok(JSON.stringify({ schema: snap.schema, views: snap.views, rows: shown.map((r) => ({ id: r.id, title: r.title })), row_count: shown.length }));
 }
 
 // --- restore ----------------------------------------------------------------------------------------

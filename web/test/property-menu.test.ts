@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { createTypeEnv, ROLLUP_FUNCTIONS, ROLLUP_FUNCTIONS_BY_TYPE, type PropertyDef, type Schema } from '@ernation/shared';
-import { ADDABLE_TYPES, TYPE_ORDER, uniqueName } from '../src/database/AddProperty';
+import { ADDABLE_TYPES, filterTypes, TYPE_ORDER, uniqueName } from '../src/database/AddProperty';
 import { rollupFunctionsFor } from '../src/database/RollupSettings';
 import { en } from '../src/i18n/en';
 import { tr } from '../src/i18n/tr';
@@ -11,18 +11,28 @@ import { tr } from '../src/i18n/tr';
 
 describe('property types', () => {
   it('the type list shows exactly the 22 types in parity order', () => {
+    // The brief's copy table: Notion's own type menu order (P4-R79).
     expect(TYPE_ORDER.map((t) => tr.database.types[t])).toEqual([
       'Başlık', 'Metin', 'Sayı', 'Seçim', 'Çoklu seçim', 'Durum', 'Tarih', 'Kişi', 'Dosyalar ve medya', 'Onay kutusu', 'URL',
-      'E-posta', 'Telefon', 'Formül', 'İlişki', 'Roll-up', 'Oluşturulma zamanı', 'Son düzenlenme zamanı', 'Oluşturan',
+      'E-posta', 'Telefon', 'Formül', 'İlişki', 'Roll-up', 'Oluşturulma zamanı', 'Oluşturan', 'Son düzenlenme zamanı',
       'Son düzenleyen', 'Kimlik', 'Konum',
     ]);
     expect(TYPE_ORDER.map((t) => en.database.types[t])).toEqual([
       'Title', 'Text', 'Number', 'Select', 'Multi-select', 'Status', 'Date', 'Person', 'Files & media', 'Checkbox', 'URL',
-      'Email', 'Phone', 'Formula', 'Relation', 'Rollup', 'Created time', 'Last edited time', 'Created by', 'Last edited by',
+      'Email', 'Phone', 'Formula', 'Relation', 'Rollup', 'Created time', 'Created by', 'Last edited time', 'Last edited by',
       'ID', 'Place',
     ]);
     // "+" adds every type but the title (a database has exactly one).
     expect(ADDABLE_TYPES).toEqual(TYPE_ORDER.filter((t) => t !== 'title'));
+  });
+
+  it('the type search filters by the name in the reader’s language, ignoring case and accents (M8)', () => {
+    expect(filterTypes(ADDABLE_TYPES, 'tar', tr)).toEqual(['date']);
+    expect(filterTypes(ADDABLE_TYPES, 'SON', tr)).toEqual(['last_edited_time', 'last_edited_by']);
+    expect(filterTypes(ADDABLE_TYPES, 'olusturan', tr)).toEqual(['created_by']);
+    expect(filterTypes(ADDABLE_TYPES, 'created', en)).toEqual(['created_time', 'created_by']);
+    expect(filterTypes(ADDABLE_TYPES, '  ', tr)).toEqual(ADDABLE_TYPES);
+    expect(filterTypes(ADDABLE_TYPES, 'yok böyle', tr)).toEqual([]);
   });
 
   it('a new property takes its type name, numbered when that name is taken', () => {

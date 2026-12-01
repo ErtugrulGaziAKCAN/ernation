@@ -32,6 +32,16 @@ describe('tokensForOverlay', () => {
     ]);
   });
 
+  it('a top-level prop() names this database; a dot call may name a related one (M5)', () => {
+    const own = new Set(['Ad']);
+    const all = new Set(['Ad', 'Bütçe']);
+    expect(tokensForOverlay('prop("Bütçe")', own, all)[0]).toMatchObject({ kind: 'error', name: 'Bütçe' });
+    expect(tokensForOverlay('prop("Proje").map(current.prop("Bütçe"))', own, all).find((t) => t.name === 'Bütçe')).toMatchObject({ kind: 'prop' });
+    expect(tokensForOverlay('x . prop("Bütçe")', own, all).at(-1)).toMatchObject({ kind: 'prop' });
+    // Without the related names, a dot call reads the same names.
+    expect(tokensForOverlay('x.prop("Ad")', own).at(-1)).toMatchObject({ kind: 'prop' });
+  });
+
   it('a comment and a string are their own tokens', () => {
     expect(tokensForOverlay('/* not */ "a\\"b" + x', names)).toEqual([
       { text: '/* not */', kind: 'comment' },

@@ -67,11 +67,20 @@ export function DatabaseView({ page }: { page: TreePage }) {
       id: page.id,
       title: page.title,
       schema,
+      latest: () => store.getState().info?.schema ?? schema,
       async apply(ops) {
+        // Only the PATCH's refusal is the caller's error: once it answered, the change is saved,
+        // and a re-read that fails shows as the table's stale notice, never as a save error.
         const r = await api.patchSchema(page.id, ops);
-        await store.refresh({ schema: true });
+        try {
+          // A re-read already in flight may predate the change: read again until the store holds it.
+          for (let i = 0; i < 3 && (store.getState().info?.version ?? 0) < r.version; i++) await store.refresh({ schema: true });
+        } catch {
+          // reported by the store (db-stale)
+        }
         return r.schema ?? null;
       },
+      countRows: (filter) => api.queryDatabase(page.id, { filter, page_size: 1, properties: [] }).then((q) => q.total),
     };
   }, [canEditSchema, schema, page.id, page.title, store]);
 

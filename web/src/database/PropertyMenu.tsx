@@ -1,14 +1,15 @@
 import type { DateConfig, NumberConfig, PropertyDef, PropertyType, Schema } from '@ernation/shared';
 import { ChevronRight, Sigma, Trash2 } from 'lucide-react';
-import { useEffect, useId, useRef, useState, type ReactNode } from 'react';
+import { useEffect, useId, useRef, useState } from 'react';
+import { api } from '../api';
 import { errorText, useT } from '../i18n';
-import { Modal } from '../ui/Modal';
-import { MenuItem, Popover } from '../ui/Popover';
-import { startConfig, TYPE_ICONS, TYPE_ORDER } from './AddProperty';
+import { Popover } from '../ui/Popover';
+import { startConfig, TYPE_ICONS, TYPE_ORDER, TypePicker } from './AddProperty';
+import { ConfirmDialog } from './ConfirmDialog';
 import { DateSettings } from './DateSettings';
 import { FormulaEditor } from './FormulaEditor';
 import { NumberSettings } from './NumberSettings';
-import { OptionsEditor } from './OptionsEditor';
+import { applyOptionEdit, configOf, modelOf, OptionsEditor, type OptionEdit, type OptionProp } from './OptionsEditor';
 import { RelationSettings, type RelationDraft } from './RelationSettings';
 import { rollupComplete, RollupSettings, type RollupDraft } from './RollupSettings';
 
@@ -31,10 +32,25 @@ export type SchemaOp =
   | { op: 'delete'; id: string }
   | { op: 'move'; id: string; after: string | null };
 
-/** The database the menus edit: its schema, and `apply`, which sends ops and resolves with the new schema once the table holds it (it throws the server's refusal). */
-export type DbEdit = { id: string; title: string; schema: Schema; apply(ops: SchemaOp[]): Promise<Schema | null> };
+/**
+ * The database the menus edit: its schema as rendered; `latest()`, the schema the store holds now;
+ * `apply`, which sends ops and resolves with the new schema once the table holds it (it throws the
+ * server's refusal, never a failed re-read after a saved change); `countRows`, how many rows the
+ * reader sees that match a filter.
+ */
+export type DbEdit = {
+  id: string;
+  title: string;
+  schema: Schema;
+  latest(): Schema;
+  apply(ops: SchemaOp[]): Promise<Schema | null>;
+  countRows(filter: object): Promise<number>;
+};
 
 const NEEDS_SETTINGS: ReadonlySet<PropertyType> = new Set(['relation', 'rollup']);
+
+/** The rows that hold option `optionId` of `prop` (the query's filter). */
+const optionFilter = (prop: OptionProp, optionId: string) => ({ property: prop.id, condition: prop.type === 'multi_select' ? 'contains' : 'equals', value: optionId });
 
 export function PropertyMenu(props: { anchor: HTMLElement; prop: PropertyDef; db: DbEdit; openFormula?: boolean; onClose(): void }) {
   const m = useT();
@@ -60,6 +76,18 @@ export function PropertyMenu(props: { anchor: HTMLElement; prop: PropertyDef; db
     }
   };
   const update = (config: object) => void apply([{ op: 'update', id: prop.id, config }]);
+  // Option edits are deltas applied, one after another, to the options the store holds when each
+  // is sent (another person's option added meanwhile stays); a refused one is undone (M2).
+  const optionQueue = useRef<Promise<unknown>>(Promise.resolve());
+  const editOptions = (edit: OptionEdit): Promise<boolean> => {
+    const run = optionQueue.current.then(async () => {
+      const latest = db.latest().properties.find((p) => p.id === prop.id);
+      if (!latest || (latest.type !== 'select' && latest.type !== 'multi_select' && latest.type !== 'status')) return false;
+      return apply([{ op: 'update', id: prop.id, config: configOf(applyOptionEdit(modelOf(latest), edit)) }]);
+    });
+    optionQueue.current = run;
+    return run;
+  };
 
   // The name is saved when it changed, also when the menu closes without Enter or a blur.
   const sentName = useRef(prop.name);
@@ -117,7 +145,7 @@ export function PropertyMenu(props: { anchor: HTMLElement; prop: PropertyDef; db
           <span className="menu-hint">{m.database.types[prop.type]}</span>
           <ChevronRight size={14} className="db-type-chevron" aria-hidden />
         </button>
-        <Settings prop={prop} db={db} update={update} onFormula={() => setFormula(true)} />
+        <Settings prop={prop} db={db} update={update} editOptions={editOptions} onFormula={() => setFormula(true)} />
         {error && (
           <p className="form-error db-menu-error" role="alert">
             {error}
@@ -136,25 +164,19 @@ export function PropertyMenu(props: { anchor: HTMLElement; prop: PropertyDef; db
         )}
       </Popover>
       {typeMenu && (
-        <Popover anchor={typeMenu} onClose={() => setTypeMenu(null)} role="menu" label={mm.type} placement="right-start" className="db-type-menu" width={260}>
-          {TYPE_ORDER.map((t) => {
-            const TypeIcon = TYPE_ICONS[t];
-            return (
-              <MenuItem
-                key={t}
-                kind="radio"
-                checked={t === prop.type}
-                icon={<TypeIcon size={16} />}
-                label={m.database.types[t]}
-                disabled={t === 'title' || (t === 'unique_id' && prop.type !== 'unique_id' && db.schema.properties.some((p) => p.type === 'unique_id'))}
-                onSelect={() => {
-                  setTypeMenu(null);
-                  if (t !== prop.type) setChangeTo(t);
-                }}
-              />
-            );
-          })}
-        </Popover>
+        <TypePicker
+          anchor={typeMenu}
+          label={mm.type}
+          types={TYPE_ORDER}
+          current={prop.type}
+          placement="right-start"
+          disabled={(t) => t === 'title' || (t === 'unique_id' && prop.type !== 'unique_id' && db.schema.properties.some((p) => p.type === 'unique_id'))}
+          onPick={(t) => {
+            setTypeMenu(null);
+            if (t !== prop.type) setChangeTo(t);
+          }}
+          onClose={() => setTypeMenu(null)}
+        />
       )}
       {changeTo && (
         <TypeChange
@@ -169,7 +191,7 @@ export function PropertyMenu(props: { anchor: HTMLElement; prop: PropertyDef; db
         />
       )}
       {deleting && (
-        <Confirm
+        <ConfirmDialog
           label={mm.delete}
           text={mm.deleteText(prop.name)}
           action={mm.confirmDelete}
@@ -197,7 +219,7 @@ export function PropertyMenu(props: { anchor: HTMLElement; prop: PropertyDef; db
 }
 
 /** The settings of the property's type, each change sent at once. */
-function Settings(props: { prop: PropertyDef; db: DbEdit; update(config: object): void; onFormula(): void }) {
+function Settings(props: { prop: PropertyDef; db: DbEdit; update(config: object): void; editOptions(edit: OptionEdit): Promise<boolean>; onFormula(): void }) {
   const m = useT();
   const { prop, db, update } = props;
   switch (prop.type) {
@@ -210,7 +232,7 @@ function Settings(props: { prop: PropertyDef; db: DbEdit; update(config: object)
     case 'select':
     case 'multi_select':
     case 'status':
-      return <OptionsEditor prop={prop} onChange={update} />;
+      return <OptionsEditor prop={prop} onEdit={props.editOptions} countRows={(optionId) => db.countRows(optionFilter(prop, optionId))} />;
     case 'relation':
       return <RelationMenu prop={prop} db={db} update={update} />;
     case 'rollup':
@@ -233,7 +255,20 @@ function Settings(props: { prop: PropertyDef; db: DbEdit; update(config: object)
 
 function RelationMenu({ prop, db, update }: { prop: Extract<PropertyDef, { type: 'relation' }>; db: DbEdit; update(config: object): void }) {
   const value: RelationDraft = { target: prop.config.target, limit: prop.config.limit, two_way: prop.config.partner !== null };
-  return <RelationSettings dbId={db.id} dbTitle={db.title} value={value} existing onChange={(next) => next.limit !== value.limit && update({ limit: next.limit })} />;
+  const partner = prop.config.partner;
+  return (
+    <RelationSettings
+      dbId={db.id}
+      dbTitle={db.title}
+      value={value}
+      existing={{ partner }}
+      onChange={(next) => next.limit !== value.limit && update({ limit: next.limit })}
+      onRenamePartner={async (name) => {
+        // The other side lives in the related database: renamed there (`edit` on it).
+        if (partner) await api.patchSchema(prop.config.target, [{ op: 'update', id: partner, name }]);
+      }}
+    />
+  );
 }
 
 function RollupMenu({ prop, db, update }: { prop: Extract<PropertyDef, { type: 'rollup' }>; db: DbEdit; update(config: object): void }) {
@@ -294,7 +329,7 @@ function TypeChange(props: { prop: PropertyDef; to: PropertyType; db: DbEdit; on
   const ready = !NEEDS_SETTINGS.has(to) || (to === 'relation' ? !!relation.target : rollupComplete(rollup));
   const config = to === 'relation' ? { target: relation.target, limit: relation.limit } : to === 'rollup' ? rollup : startConfig(to, m);
   return (
-    <Confirm
+    <ConfirmDialog
       label={mm.confirmType}
       text={mm.typeText(prop.name, m.database.types[to])}
       action={mm.confirmType}
@@ -307,57 +342,6 @@ function TypeChange(props: { prop: PropertyDef; to: PropertyType; db: DbEdit; on
     >
       {to === 'relation' && <RelationSettings dbId={db.id} dbTitle={db.title} value={relation} oneWay onChange={setRelation} />}
       {to === 'rollup' && <RollupSettings dbId={db.id} schema={db.schema} value={rollup} onChange={setRollup} />}
-    </Confirm>
-  );
-}
-
-/** A small confirm window: the question, optional fields, "Vazgeç" and the action; a refusal stays in it. */
-function Confirm(props: {
-  label: string;
-  text: string;
-  action: string;
-  danger?: boolean;
-  disabled?: boolean;
-  children?: ReactNode;
-  onCancel(): void;
-  onConfirm(): Promise<void>;
-}) {
-  const m = useT();
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  return (
-    <Modal label={props.label} onClose={() => !busy && props.onCancel()} className="narrow">
-      <div className="modal-body" data-testid="property-confirm">
-        <p className="modal-text">{props.text}</p>
-        {props.children}
-        {error && (
-          <p className="form-error db-menu-error" role="alert">
-            {error}
-          </p>
-        )}
-        <div className="modal-actions">
-          <button type="button" className="secondary-button" disabled={busy} onClick={props.onCancel}>
-            {m.database.menu.cancel}
-          </button>
-          <button
-            type="button"
-            className={`primary-button${props.danger ? ' db-danger' : ''}`}
-            disabled={busy || props.disabled}
-            onClick={async () => {
-              setBusy(true);
-              setError(null);
-              try {
-                await props.onConfirm();
-              } catch (e) {
-                setError(errorText(e));
-                setBusy(false);
-              }
-            }}
-          >
-            {props.action}
-          </button>
-        </div>
-      </div>
-    </Modal>
+    </ConfirmDialog>
   );
 }

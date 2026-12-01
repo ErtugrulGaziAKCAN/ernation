@@ -1,0 +1,68 @@
+// @vitest-environment jsdom
+import { act } from 'react';
+import { createRoot, type Root } from 'react-dom/client';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { Popover } from '../src/ui/Popover';
+
+// A dialog popover (settings, pickers: P4-R79 I3) keeps Tab inside it, wrapping as a Modal does;
+// Escape closes it and focus goes back to the control that opened it.
+
+let root: Root;
+let host: HTMLElement;
+let anchor: HTMLButtonElement;
+beforeEach(() => {
+  (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+  document.body.replaceChildren();
+  anchor = document.createElement('button');
+  anchor.textContent = 'Aç';
+  host = document.createElement('div');
+  document.body.append(anchor, host);
+  root = createRoot(host);
+});
+afterEach(() => act(() => root.unmount()));
+
+const tab = (shift = false) => {
+  const el = document.activeElement as HTMLElement;
+  const e = new KeyboardEvent('keydown', { key: 'Tab', shiftKey: shift, bubbles: true, cancelable: true });
+  el.dispatchEvent(e);
+  return e.defaultPrevented;
+};
+
+describe('Popover focus trap', () => {
+  it('Tab from the last control goes to the first, Shift+Tab from the first to the last; Escape closes and focus returns', () => {
+    const onClose = vi.fn();
+    anchor.focus();
+    const render = (open: boolean) =>
+      act(() =>
+        root.render(
+          open ? (
+            <Popover anchor={anchor} onClose={onClose} label="Alanı düzenle">
+              <input aria-label="Alan adı" autoFocus />
+              <button type="button">Tür</button>
+              <button type="button" disabled>
+                Kapalı
+              </button>
+              <button type="button">Alanı sil</button>
+            </Popover>
+          ) : null,
+        ),
+      );
+    render(true);
+    const dialog = document.querySelector('[role="dialog"]')!;
+    const [name, , , del] = [...dialog.querySelectorAll<HTMLElement>('input, button')];
+    expect(document.activeElement).toBe(name);
+    del!.focus();
+    expect(tab()).toBe(true);
+    expect(document.activeElement).toBe(name);
+    expect(tab(true)).toBe(true);
+    expect(document.activeElement).toBe(del);
+    // Between the ends the browser moves focus itself.
+    name!.focus();
+    expect(tab()).toBe(false);
+
+    act(() => void document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })));
+    expect(onClose).toHaveBeenCalledOnce();
+    render(false);
+    expect(document.activeElement).toBe(anchor);
+  });
+});

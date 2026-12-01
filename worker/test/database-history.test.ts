@@ -172,7 +172,7 @@ describe('database history routes (P4-R16)', () => {
     expect((await send('GET', `/api/pages/${db}/history/${crypto.randomUUID()}`, ali)).status).toBe(404);
   });
 
-  it('the preview leaves out the titles of rows the reader cannot see (row_count stays the version’s)', async () => {
+  it('the preview leaves out the rows the reader cannot see, in its titles and in row_count (P4-R79)', async () => {
     const { id: db } = await newDb('Gizli başlık', [], [[can, 'edit']]);
     const [, b] = await rows(db, [{ title: 'Açık' }, { title: 'Çok gizli başlık' }]);
     await e.DB.batch([
@@ -184,7 +184,10 @@ describe('database history routes (P4-R16)', () => {
     const res = await send('GET', `/api/pages/${db}/history/${v!.id}`, can);
     const raw = await res.text();
     expect(raw).not.toContain('Çok gizli');
-    expect(JSON.parse(raw)).toMatchObject({ rows: [{ title: 'Açık' }], row_count: 2 });
+    // The count is the reader's too: it never tells how many rows are hidden.
+    expect(JSON.parse(raw)).toMatchObject({ rows: [{ title: 'Açık' }], row_count: 1 });
+    const owner = JSON.parse(await (await send('GET', `/api/pages/${db}/history/${v!.id}`, ali)).text()) as { row_count: number };
+    expect(owner.row_count).toBe(2);
   });
 
   it('history list, version and restore of a database need edit (edit_content → 403 on each)', async () => {

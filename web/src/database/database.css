@@ -963,3 +963,16 @@ th.db-td {
   margin: 0 0 12px;
   overflow-wrap: anywhere;
 }
+
+/* The type list with its search (P4-R79 M8). */
+.db-types {
+  max-height: 360px;
+}
+.db-type-icon {
+  flex: none;
+  color: var(--icon-secondary);
+}
+.db-option.disabled {
+  opacity: 0.4;
+  cursor: default;
+}

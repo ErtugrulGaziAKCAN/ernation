@@ -4,52 +4,120 @@ import { useEffect, useId, useRef, useState, type DragEvent, type KeyboardEvent 
 import { useT } from '../i18n';
 import { Popover } from '../ui/Popover';
 import { tagClass } from './cells';
-import { colorName } from './NumberSettings';
+import { ConfirmDialog } from './ConfirmDialog';
+import { colorKeys, colorName } from './NumberSettings';
 
 // The options of a select, multi-select or status (Plan 4 Task 11, parity §2.10 "Seçim", "Durum"):
 // add ("Seçenek ekle"), rename, one of the 10 colours, drag to reorder (the order is the sort order
 // of the property), delete. A status keeps its three fixed groups (Yapılacak, Sürüyor,
-// Tamamlandı); options move between them by dragging, and one option is the default ("Varsayılan")
-// a new row starts with. Each change is shown at once and sent as the property's whole options
-// (with a status's groups and default); the server keeps the ids, so cells keep their tags, and
-// clears the cells of a deleted option. The grip also moves an option with the arrow keys.
+// Tamamlandı); options move between them by dragging or with the grip's arrows past a group's end,
+// and one option is the default ("Varsayılan") a new row starts with.
+// Each change is an edit (`OptionEdit`): shown here at once, and sent by the menu as the edit
+// applied to the options the store holds when it is sent, so another person's change made
+// meanwhile stays (P4-R79 M2); a refused edit is undone here. The server keeps the ids, so cells
+// keep their tags, and clears the cells of a deleted option: a delete asks first, saying how many
+// rows lose it (I2).
 
-type OptionProp = Extract<PropertyDef, { type: 'select' | 'multi_select' | 'status' }>;
-type Model = { options: Option[]; groups: { id: StatusGroupId; option_ids: string[] }[] | null; default: string | null };
+export type OptionProp = Extract<PropertyDef, { type: 'select' | 'multi_select' | 'status' }>;
+type Group = { id: StatusGroupId; option_ids: string[] };
+export type OptionModel = { options: Option[]; groups: Group[] | null; default: string | null };
 
-const modelOf = (p: OptionProp): Model =>
+/** One change to a property's options. `move`: before option `before` of `group` (null: the one list), or last. */
+export type OptionEdit =
+  | { k: 'add'; option: Option; group: StatusGroupId | null }
+  | { k: 'update'; id: string; patch: Partial<Pick<Option, 'name' | 'color'>> }
+  | { k: 'remove'; id: string }
+  | { k: 'move'; id: string; group: StatusGroupId | null; before: string | null }
+  | { k: 'default'; id: string };
+
+export const modelOf = (p: OptionProp): OptionModel =>
   p.type === 'status'
     ? { options: p.config.options, groups: p.config.groups.map((g) => ({ ...g, option_ids: [...g.option_ids] })), default: p.config.default }
     : { options: p.config.options, groups: null, default: null };
 
 /** The config the server takes: options in list order (a status's group by group), groups and default. */
-function configOf(m: Model): SelectConfig | StatusConfig {
+export function configOf(m: OptionModel): SelectConfig | StatusConfig {
   if (!m.groups) return { options: m.options };
   const byId = new Map(m.options.map((o) => [o.id, o]));
-  const ordered = m.groups.flatMap((g) => g.option_ids.map((id) => byId.get(id)!).filter(Boolean));
-  const dflt = m.default && byId.has(m.default) ? m.default : (m.groups.find((g) => g.option_ids.length)?.option_ids[0] ?? ordered[0]!.id);
+  const ordered = m.groups.flatMap((g) => g.option_ids.flatMap((id) => byId.get(id) ?? []));
+  const dflt = m.default && byId.has(m.default) ? m.default : (m.groups.find((g) => g.option_ids.length)?.option_ids[0] ?? ordered[0]?.id ?? '');
   return { options: ordered, groups: m.groups, default: dflt };
+}
+
+/** `ids` with `id` placed before `before` (last when `before` is null or gone). */
+function placed(ids: string[], id: string, before: string | null): string[] {
+  const out = ids.filter((x) => x !== id);
+  const at = before === null ? -1 : out.indexOf(before);
+  out.splice(at < 0 ? out.length : at, 0, id);
+  return out;
+}
+
+/** `edit` applied to `m` (pure). An edit of an option that is gone changes nothing. */
+export function applyOptionEdit(m: OptionModel, edit: OptionEdit): OptionModel {
+  const has = (id: string) => m.options.some((o) => o.id === id);
+  switch (edit.k) {
+    case 'add': {
+      if (has(edit.option.id) || m.options.some((o) => o.name === edit.option.name)) return m;
+      const groups = m.groups?.map((g) => (g.id === (edit.group ?? 'to_do') ? { ...g, option_ids: [...g.option_ids, edit.option.id] } : g)) ?? null;
+      return { ...m, options: [...m.options, edit.option], groups };
+    }
+    case 'update': {
+      if (!has(edit.id)) return m;
+      if (edit.patch.name !== undefined && m.options.some((o) => o.name === edit.patch.name && o.id !== edit.id)) return m;
+      return { ...m, options: m.options.map((o) => (o.id === edit.id ? { ...o, ...edit.patch } : o)) };
+    }
+    case 'remove':
+      return {
+        options: m.options.filter((o) => o.id !== edit.id),
+        groups: m.groups?.map((g) => ({ ...g, option_ids: g.option_ids.filter((x) => x !== edit.id) })) ?? null,
+        default: m.default === edit.id ? null : m.default,
+      };
+    case 'move': {
+      if (!has(edit.id)) return m;
+      if (!m.groups) {
+        const order = placed(m.options.map((o) => o.id), edit.id, edit.before);
+        const byId = new Map(m.options.map((o) => [o.id, o]));
+        return { ...m, options: order.map((id) => byId.get(id)!) };
+      }
+      const to = edit.group ?? 'to_do';
+      return { ...m, groups: m.groups.map((g) => (g.id === to ? { ...g, option_ids: placed(g.option_ids, edit.id, edit.before) } : { ...g, option_ids: g.option_ids.filter((x) => x !== edit.id) })) };
+    }
+    case 'default':
+      return has(edit.id) ? { ...m, default: edit.id } : m;
+  }
 }
 
 /** Option names hold no comma (the server refuses them): the full-width comma looks the same. */
 const cleanOption = (s: string) => s.trim().replace(/,/g, '，');
 
-export function OptionsEditor({ prop, onChange }: { prop: OptionProp; onChange(config: SelectConfig | StatusConfig): void }) {
+export function OptionsEditor(props: {
+  prop: OptionProp;
+  /** Sends one edit; false when it was refused (the editor then shows the property as the server has it). */
+  onEdit(edit: OptionEdit): Promise<boolean>;
+  /** How many rows (that the reader sees) hold an option. */
+  countRows(optionId: string): Promise<number>;
+}) {
+  const { prop } = props;
   const m = useT();
   const o = m.database.options;
   const id = useId();
-  const [model, setModel] = useState<Model>(() => modelOf(prop));
+  const [model, setModel] = useState<OptionModel>(() => modelOf(prop));
+  const latest = useRef(prop);
+  latest.current = prop;
   // The server's answer (or another person's change) replaces what this editor shows.
   const serverKey = JSON.stringify(prop.config);
   useEffect(() => setModel(modelOf(prop)), [serverKey]); // eslint-disable-line react-hooks/exhaustive-deps
   const [adding, setAdding] = useState<StatusGroupId | 'all' | null>(null);
   const [draft, setDraft] = useState('');
   const [editing, setEditing] = useState<{ id: string; anchor: HTMLElement } | null>(null);
+  const [removing, setRemoving] = useState<{ option: Option; rows: number | null } | null>(null);
   const dragged = useRef<string | null>(null);
 
-  const change = (next: Model) => {
-    setModel(next);
-    onChange(configOf(next));
+  const change = (edit: OptionEdit) => {
+    setModel((cur) => applyOptionEdit(cur, edit));
+    void props.onEdit(edit).then((ok) => {
+      if (!ok) setModel(modelOf(latest.current));
+    });
   };
   const sections: { group: StatusGroupId | null; ids: string[] }[] = model.groups
     ? model.groups.map((g) => ({ group: g.id, ids: g.option_ids }))
@@ -61,40 +129,23 @@ export function OptionsEditor({ prop, onChange }: { prop: OptionProp; onChange(c
     setDraft('');
     if (!name || model.options.some((x) => x.name === name)) return;
     const option: Option = { id: randomId(), name, color: model.groups ? 'default' : OPTION_COLORS[(model.options.length + 1) % OPTION_COLORS.length]! };
-    const groups = model.groups && group !== 'all' ? model.groups.map((g) => (g.id === group ? { ...g, option_ids: [...g.option_ids, option.id] } : g)) : model.groups;
-    change({ ...model, options: [...model.options, option], groups });
+    change({ k: 'add', option, group: group === 'all' ? null : group });
   };
-  const update = (optId: string, patch: Partial<Option>) => change({ ...model, options: model.options.map((x) => (x.id === optId ? { ...x, ...patch } : x)) });
-  const remove = (optId: string) => {
+  const askRemove = (option: Option) => {
     setEditing(null);
-    change({
-      options: model.options.filter((x) => x.id !== optId),
-      groups: model.groups?.map((g) => ({ ...g, option_ids: g.option_ids.filter((x) => x !== optId) })) ?? null,
-      default: model.default === optId ? null : model.default,
-    });
+    setRemoving({ option, rows: null });
+    props.countRows(option.id).then(
+      (rows) => setRemoving((r) => (r?.option.id === option.id ? { ...r, rows } : r)),
+      () => setRemoving((r) => (r?.option.id === option.id ? { ...r, rows: -1 } : r)),
+    );
   };
-  /** Moves option `optId` into `group` (null: the one list) before index `at` of that list. */
+  /** Moves `optId` into `group` before position `at` of that group's list as shown. */
   const move = (optId: string, group: StatusGroupId | null, at: number) => {
-    if (!model.groups) {
-      const list = model.options.filter((x) => x.id !== optId);
-      const from = model.options.findIndex((x) => x.id === optId);
-      const to = Math.max(0, Math.min(list.length, from < at ? at - 1 : at));
-      list.splice(to, 0, byId.get(optId)!);
-      if (list.every((x, i) => x.id === model.options[i]!.id)) return;
-      change({ ...model, options: list });
-      return;
-    }
-    const before = model.groups.find((g) => g.option_ids.includes(optId));
-    const groups = model.groups.map((g) => {
-      const ids = g.option_ids.filter((x) => x !== optId);
-      if (g.id !== group) return { ...g, option_ids: ids };
-      const from = g.option_ids.indexOf(optId);
-      const to = Math.max(0, Math.min(ids.length, from >= 0 && from < at ? at - 1 : at));
-      ids.splice(to, 0, optId);
-      return { ...g, option_ids: ids };
-    });
-    if (before && before.id === group && JSON.stringify(groups) === JSON.stringify(model.groups)) return;
-    change({ ...model, groups });
+    const ids = sections.find((s) => s.group === group)?.ids ?? [];
+    const before = ids.slice(at).find((x) => x !== optId) ?? null;
+    const from = sections.find((s) => s.ids.includes(optId));
+    if (from?.group === group && (ids[ids.indexOf(optId) + 1] ?? null) === before) return;
+    change({ k: 'move', id: optId, group, before });
   };
 
   const onDrop = (e: DragEvent, group: StatusGroupId | null, at: number) => {
@@ -105,15 +156,21 @@ export function OptionsEditor({ prop, onChange }: { prop: OptionProp; onChange(c
     e.stopPropagation();
     move(optId, group, at);
   };
+  /** The grip's arrows: up or down in the list; past a status group's end into the next group. */
   const onGripKey = (e: KeyboardEvent<HTMLButtonElement>, group: StatusGroupId | null, ids: string[], optId: string) => {
     if (e.key !== 'ArrowUp' && e.key !== 'ArrowDown') return;
     e.preventDefault();
+    const up = e.key === 'ArrowUp';
     const i = ids.indexOf(optId);
-    const to = e.key === 'ArrowUp' ? i - 1 : i + 2;
-    if (to < 0 || to > ids.length) return;
-    move(optId, group, to);
-    const target = e.currentTarget;
-    requestAnimationFrame(() => target.isConnected && target.focus());
+    const g = sections.findIndex((s) => s.group === group);
+    if (up && i > 0) move(optId, group, i - 1);
+    else if (!up && i < ids.length - 1) move(optId, group, i + 2);
+    else if (up && g > 0) move(optId, sections[g - 1]!.group, sections[g - 1]!.ids.length);
+    else if (!up && g < sections.length - 1) move(optId, sections[g + 1]!.group, 0);
+    else return;
+    // The row is drawn again in its new place: its grip takes the focus back.
+    const root = e.currentTarget.closest('[data-testid="options-editor"]');
+    requestAnimationFrame(() => root?.querySelector<HTMLElement>(`[data-grip="${CSS.escape(optId)}"]`)?.focus());
   };
 
   const editingOption = editing ? byId.get(editing.id) : undefined;
@@ -162,7 +219,7 @@ export function OptionsEditor({ prop, onChange }: { prop: OptionProp; onChange(c
                       onDrop(e, group, e.clientY < r.top + r.height / 2 ? i : i + 1);
                     }}
                   >
-                    <button type="button" className="db-opt-grip" aria-label={o.drag(opt.name)} title={o.drag(opt.name)} onKeyDown={(e) => onGripKey(e, group, ids, optId)}>
+                    <button type="button" className="db-opt-grip" data-grip={optId} aria-label={o.drag(opt.name)} title={o.drag(opt.name)} onKeyDown={(e) => onGripKey(e, group, ids, optId)}>
                       <GripVertical size={14} aria-hidden />
                     </button>
                     <span className="db-opt-tag">
@@ -222,12 +279,28 @@ export function OptionsEditor({ prop, onChange }: { prop: OptionProp; onChange(c
           last={model.options.length === 1 && !!model.groups}
           onRename={(name) => {
             const clean = cleanOption(name);
-            if (clean && clean !== editingOption.name && !model.options.some((x) => x.name === clean)) update(editing.id, { name: clean });
+            if (clean && clean !== editingOption.name && !model.options.some((x) => x.name === clean)) change({ k: 'update', id: editing.id, patch: { name: clean } });
           }}
-          onColor={(color) => update(editing.id, { color })}
-          onDefault={() => change({ ...model, default: editing.id })}
-          onRemove={() => remove(editing.id)}
+          onColor={(color) => change({ k: 'update', id: editing.id, patch: { color } })}
+          onDefault={() => change({ k: 'default', id: editing.id })}
+          onRemove={() => askRemove(editingOption)}
           onClose={() => setEditing(null)}
+        />
+      )}
+      {removing && (
+        <ConfirmDialog
+          label={o.removeTitle}
+          text={o.removeText(removing.option.name, removing.rows !== null && removing.rows >= 0 ? removing.rows : null)}
+          action={o.remove}
+          danger
+          disabled={removing.rows === null}
+          onCancel={() => setRemoving(null)}
+          onConfirm={async () => {
+            // A refusal shows in the property menu, which stays open under this window.
+            const ok = await props.onEdit({ k: 'remove', id: removing.option.id });
+            setModel((cur) => (ok ? applyOptionEdit(cur, { k: 'remove', id: removing.option.id }) : modelOf(latest.current)));
+            setRemoving(null);
+          }}
         />
       )}
     </div>
@@ -290,9 +363,17 @@ function OptionMenu(props: {
       <div className="menu-heading" id={`${id}-colors`}>
         {o.colors}
       </div>
-      <div role="radiogroup" aria-labelledby={`${id}-colors`}>
+      <div role="radiogroup" aria-labelledby={`${id}-colors`} onKeyDown={(e) => colorKeys(e, props.option.color, props.onColor)}>
         {OPTION_COLORS.map((c) => (
-          <button key={c} type="button" role="radio" aria-checked={props.option.color === c} className="menu-item" onClick={() => props.onColor(c)}>
+          <button
+            key={c}
+            type="button"
+            role="radio"
+            aria-checked={props.option.color === c}
+            tabIndex={props.option.color === c ? 0 : -1}
+            className="menu-item"
+            onClick={() => props.onColor(c)}
+          >
             <span className="menu-icon">
               <span className={`db-swatch small tag-${c}`} aria-hidden />
             </span>
@@ -304,4 +385,3 @@ function OptionMenu(props: {
     </Popover>
   );
 }
-

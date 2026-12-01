@@ -53,7 +53,7 @@ function propCallAt(src: string, j: number): { end: number; name: string } | nul
 
 type Scanned = OverlayToken & { start: number; end: number; closed: boolean };
 
-function scan(src: string, names: ReadonlySet<string>): Scanned[] {
+function scan(src: string, names: ReadonlySet<string>, related: ReadonlySet<string> = names): Scanned[] {
   const out: Scanned[] = [];
   let plainStart = -1;
   const flush = (at: number) => {
@@ -85,7 +85,11 @@ function scan(src: string, names: ReadonlySet<string>): Scanned[] {
       while (isIdentPart(src[j])) j++;
       const call = src.slice(i, j) === 'prop' ? propCallAt(src, j) : null;
       if (call) {
-        push(i, call.end, names.has(call.name) ? 'prop' : 'error', true, call.name);
+        // `x.prop("…")` reads a page of any related database; a bare `prop("…")` this row.
+        let k = i - 1;
+        while (k >= 0 && isSpace(src[k])) k--;
+        const known = src[k] === '.' ? related : names;
+        push(i, call.end, known.has(call.name) ? 'prop' : 'error', true, call.name);
         i = call.end;
         continue;
       }
@@ -101,11 +105,13 @@ function scan(src: string, names: ReadonlySet<string>): Scanned[] {
 }
 
 /**
- * The overlay's runs of `src`: `prop("…")` naming one of `names` as a chip ('prop'), naming none
- * as 'error', string literals, comments, and the rest as 'plain'. Their texts joined are `src`.
+ * The overlay's runs of `src`: `prop("…")` naming one of `names` (this database's properties) as a
+ * chip ('prop'), naming none as 'error', string literals, comments, and the rest as 'plain'. A dot
+ * call (`current.prop("…")`) is checked against `related` (every readable database's names; by
+ * default `names`). Their texts joined are `src`.
  */
-export function tokensForOverlay(src: string, names: ReadonlySet<string>): OverlayToken[] {
-  return scan(src, names).map(({ text, kind, name }) => (name !== undefined ? { text, kind, name } : { text, kind }));
+export function tokensForOverlay(src: string, names: ReadonlySet<string>, related: ReadonlySet<string> = names): OverlayToken[] {
+  return scan(src, names, related).map(({ text, kind, name }) => (name !== undefined ? { text, kind, name } : { text, kind }));
 }
 
 /** The name being typed just before `caret` (for completion); empty inside a string or a comment. */

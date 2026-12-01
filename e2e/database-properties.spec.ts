@@ -9,8 +9,10 @@ import { apiIn, createWatch, OWNER, signInViaUi } from './helpers';
 // rollup that follows the related row, number formats and bars, and a restore that brings back a
 // row deleted after the version.
 
-// The formula editor's cycle check is the server's: one PATCH answers 400 formula_cycle on purpose.
-const { watch, errors, unexpected } = createWatch([/^owner 401 GET \/auth\/me$/, /^owner 400 PATCH \/api\/databases\/[0-9a-f-]{36}\/schema$/]);
+// The formula editor's cycle check is the server's: that test adds the one 400 it provokes, pinned
+// to its database, and checks it happened exactly once (M6).
+const expected: RegExp[] = [/^owner 401 GET \/auth\/me$/];
+const { watch, errors, badResponses, unexpected } = createWatch(expected);
 
 test.describe.configure({ mode: 'serial' });
 
@@ -67,12 +69,17 @@ test('add one property of every type from "+"', async () => {
   const after = ['Oluşturulma zamanı', 'Son düzenlenme zamanı', 'Oluşturan', 'Son düzenleyen', 'Kimlik', 'Konum'];
   const add = async (type: string) => {
     await owner.getByTestId('db-add-property').click();
-    const types = owner.getByRole('menu', { name: 'Alan ekle' });
-    await expect(types.getByRole('menuitem')).toHaveCount(21);
+    const types = owner.getByRole('listbox', { name: 'Alan ekle' });
+    await expect(types.getByRole('option')).toHaveCount(21);
     const done = schemaSaved(id);
-    await types.getByRole('menuitem', { name: type, exact: true }).click();
+    await types.getByRole('option', { name: type, exact: true }).click();
     await done;
   };
+  // The search field narrows the list by name (M8); Enter takes the one left.
+  await owner.getByTestId('db-add-property').click();
+  await owner.getByTestId('type-search').fill('kon');
+  await expect(owner.getByRole('listbox', { name: 'Alan ekle' }).getByRole('option')).toHaveText(['Konum']);
+  await owner.keyboard.press('Escape');
   let n = 1;
   for (const type of [...simple, ...after]) {
     await add(type);
@@ -91,9 +98,11 @@ test('add one property of every type from "+"', async () => {
 
   // A relation asks for its database first; this one points at itself.
   await owner.getByTestId('db-add-property').click();
-  await owner.getByRole('menu', { name: 'Alan ekle' }).getByRole('menuitem', { name: 'İlişki', exact: true }).click();
+  await owner.getByRole('listbox', { name: 'Alan ekle' }).getByRole('option', { name: 'İlişki', exact: true }).click();
   const rel = owner.getByRole('dialog', { name: 'İlişki' });
   await rel.getByRole('combobox', { name: 'İlişkili veritabanı' }).selectOption({ label: 'Her Tür (bu veritabanı)' });
+  // A self relation can be two-way: one property that works both ways (M1).
+  await rel.getByRole('switch', { name: 'Her Tür üzerinde göster' }).check();
   let done = schemaSaved(id);
   await rel.getByRole('button', { name: 'Alan ekle' }).click();
   await done;
@@ -102,7 +111,7 @@ test('add one property of every type from "+"', async () => {
 
   // A rollup over that relation.
   await owner.getByTestId('db-add-property').click();
-  await owner.getByRole('menu', { name: 'Alan ekle' }).getByRole('menuitem', { name: 'Roll-up', exact: true }).click();
+  await owner.getByRole('listbox', { name: 'Alan ekle' }).getByRole('option', { name: 'Roll-up', exact: true }).click();
   const roll = owner.getByRole('dialog', { name: 'Roll-up' });
   await roll.getByRole('combobox', { name: 'İlişki', exact: true }).selectOption({ label: 'Her Tür' });
   await roll.getByRole('combobox', { name: 'Alan', exact: true }).selectOption({ label: 'Ad' });
@@ -113,6 +122,8 @@ test('add one property of every type from "+"', async () => {
   await expect(th).toHaveCount(++n);
   await owner.keyboard.press('Escape');
 
+  const self = (await schemaOf(id)).find((p) => p.type === 'relation')!;
+  expect(self.config).toMatchObject({ target: id, partner: self.id });
   const types = (await schemaOf(id)).map((p) => p.type).sort();
   expect(types).toEqual(
     [
@@ -124,7 +135,7 @@ test('add one property of every type from "+"', async () => {
   const status = (await schemaOf(id)).find((p) => p.type === 'status')!;
   expect((status.config.options as { name: string }[]).map((o) => o.name)).toEqual(['Başlanmadı', 'Sürüyor', 'Tamamlandı']);
   await owner.getByTestId('db-add-property').click();
-  await expect(owner.getByRole('menu', { name: 'Alan ekle' }).getByRole('menuitem', { name: 'Kimlik', exact: true })).toBeDisabled();
+  await expect(owner.getByRole('listbox', { name: 'Alan ekle' }).getByRole('option', { name: 'Kimlik', exact: true })).toBeDisabled();
   await owner.keyboard.press('Escape');
 });
 
@@ -159,7 +170,7 @@ test('change Metin to Seçim after confirming: values become tags', async () => 
   await openDb(db.page.id);
   await header('Renk').click();
   await menu().getByTestId('property-type').click();
-  await owner.getByRole('menu', { name: 'Tür' }).getByRole('menuitemradio', { name: 'Seçim', exact: true }).click();
+  await owner.getByRole('listbox', { name: 'Tür' }).getByRole('option', { name: 'Seçim', exact: true }).click();
   const confirm = owner.getByRole('dialog', { name: 'Türü değiştir' });
   await expect(confirm.getByTestId('property-confirm')).toContainText('“Renk” alanının türü Seçim olsun mu? Değerler dönüştürülür; dönüşmeyenler boşalır.');
   const done = schemaSaved(db.page.id);
@@ -178,6 +189,18 @@ test('change Metin to Seçim after confirming: values become tags', async () => 
 test('delete a property after confirming', async () => {
   const db = await newDatabase('Silme', [{ name: 'Gereksiz', type: 'number' }, { name: 'Kalır', type: 'checkbox' }]);
   await openDb(db.page.id);
+  await header('Gereksiz').click();
+  // The menu keeps Tab inside it: past "Alanı sil" comes the name again, and back (I3); Escape
+  // closes it and focus returns to the header.
+  const del = menu().getByRole('button', { name: 'Alanı sil' });
+  await del.focus();
+  await owner.keyboard.press('Tab');
+  await expect(menu().getByTestId('property-name')).toBeFocused();
+  await owner.keyboard.press('Shift+Tab');
+  await expect(del).toBeFocused();
+  await owner.keyboard.press('Escape');
+  await expect(menu()).toHaveCount(0);
+  await expect(header('Gereksiz')).toBeFocused();
   await header('Gereksiz').click();
   await menu().getByRole('button', { name: 'Alanı sil' }).click();
   const confirm = owner.getByRole('dialog', { name: 'Alanı sil' });
@@ -239,6 +262,23 @@ test('options: add, colour, drag to reorder; the table sorts tags in the new ord
   await expect(cell(high!, prop).locator('.db-tag')).toHaveClass(/tag-red/);
   const sorted = await apiIn<{ rows: { id: string }[] }>(owner, 'POST', `/api/databases/${db.page.id}/query`, { sorts: [{ property: prop, direction: 'ascending' }] });
   expect(sorted.rows.map((r) => r.id)).toEqual([high, low, mid]);
+
+  // Deleting an option asks first and says how many rows lose it (I2); "Vazgeç" keeps it.
+  await header('Öncelik').click();
+  await editor.getByRole('button', { name: 'Seçeneği düzenle: Orta' }).click();
+  await owner.getByRole('dialog', { name: 'Seçeneği düzenle: Orta' }).getByRole('button', { name: 'Sil', exact: true }).click();
+  const ask = owner.getByRole('dialog', { name: 'Seçeneği sil' });
+  await expect(ask).toContainText('“Orta” seçeneği silinsin mi? 1 satır bu değeri kaybeder; sürüm geçmişinden geri yüklenebilir.');
+  await ask.getByRole('button', { name: 'Vazgeç' }).click();
+  await expect(cell(mid!, prop).locator('.db-tag')).toHaveText('Orta');
+  await editor.getByRole('button', { name: 'Seçeneği düzenle: Orta' }).click();
+  await owner.getByRole('dialog', { name: 'Seçeneği düzenle: Orta' }).getByRole('button', { name: 'Sil', exact: true }).click();
+  done = schemaSaved(db.page.id);
+  await owner.getByRole('dialog', { name: 'Seçeneği sil' }).getByRole('button', { name: 'Sil', exact: true }).click();
+  await done;
+  await expect(editor.locator('.db-opt-row')).toHaveText(['Yüksek', 'Düşük']);
+  await expect(cell(mid!, prop).locator('.db-tag')).toHaveCount(0);
+  await expect(cell(low!, prop).locator('.db-tag')).toHaveText('Düşük');
 });
 
 test('the formula editor shows "Alan bulunamadı: Yok", then saves prop("Adet") * 2 and the cells show the results', async () => {
@@ -265,6 +305,8 @@ test('the formula editor shows "Alan bulunamadı: Yok", then saves prop("Adet") 
   await expect(editor).toBeVisible();
 
   // A formula that reads itself is refused by the server (formula_cycle) and the reason shows under the box.
+  const cycle = `owner 400 PATCH /api/databases/${db.page.id}/schema`;
+  expected.push(new RegExp(`^${cycle}$`));
   await input.fill('prop("Sonuç") + 1');
   await expect(editor.getByTestId('formula-status')).not.toHaveText(/Alan bulunamadı/);
   const refused = owner.waitForResponse((r) => r.request().method() === 'PATCH' && r.url().endsWith(`/api/databases/${db.page.id}/schema`) && r.status() === 400);
@@ -272,6 +314,7 @@ test('the formula editor shows "Alan bulunamadı: Yok", then saves prop("Adet") 
   await refused;
   await expect(editor.getByTestId('formula-status')).toHaveText('Formül kendine dayanıyor');
   await expect(editor).toBeVisible();
+  expect(badResponses.filter((l) => l === cycle)).toHaveLength(1);
 
   // "Alanlar" inserts at the caret; the name shows as a chip.
   await input.fill('');
@@ -309,7 +352,7 @@ test('a two-way relation to Projeler and a sum rollup: changing a project\'s num
   await openDb(tasks.page.id);
 
   await owner.getByTestId('db-add-property').click();
-  await owner.getByRole('menu', { name: 'Alan ekle' }).getByRole('menuitem', { name: 'İlişki', exact: true }).click();
+  await owner.getByRole('listbox', { name: 'Alan ekle' }).getByRole('option', { name: 'İlişki', exact: true }).click();
   const rel = owner.getByRole('dialog', { name: 'İlişki' });
   await rel.getByRole('combobox', { name: 'İlişkili veritabanı' }).selectOption({ label: 'Proje Bütçeleri' });
   await rel.getByRole('switch', { name: 'Proje Bütçeleri üzerinde göster' }).check();
@@ -323,8 +366,34 @@ test('a two-way relation to Projeler and a sum rollup: changing a project\'s num
   expect((await schemaOf(projects.page.id)).find((p) => p.type === 'relation')).toMatchObject({ name: 'İş Listesi', config: { partner: relation.id } });
   await apiIn(owner, 'PATCH', `/api/pages/${task}/properties`, { values: { [relation.id]: [a, b] } });
 
+  // A second two-way relation to the same database: the other side's name is taken, so the server
+  // numbers it (I1); a name typed for the other side is used as it is.
+  for (const typed of ['', 'Bağlı işler']) {
+    await owner.getByTestId('db-add-property').click();
+    await owner.getByRole('listbox', { name: 'Alan ekle' }).getByRole('option', { name: 'İlişki', exact: true }).click();
+    const again = owner.getByRole('dialog', { name: 'İlişki' });
+    await again.getByRole('combobox', { name: 'İlişkili veritabanı' }).selectOption({ label: 'Proje Bütçeleri' });
+    await again.getByRole('switch', { name: 'Proje Bütçeleri üzerinde göster' }).check();
+    if (typed) await again.getByRole('textbox', { name: 'Proje Bütçeleri üzerindeki adı' }).fill(typed);
+    done = schemaSaved(tasks.page.id);
+    await again.getByRole('button', { name: 'Alan ekle' }).click();
+    await done;
+    await owner.keyboard.press('Escape');
+  }
+  expect((await schemaOf(projects.page.id)).filter((p) => p.type === 'relation').map((p) => p.name)).toEqual(['İş Listesi', 'İş Listesi 2', 'Bağlı işler']);
+  // An existing two-way relation's settings rename its other side, in the other database.
+  await header('Proje Bütçeleri').click();
+  const side = menu().getByRole('textbox', { name: 'Proje Bütçeleri üzerindeki adı' });
+  await expect(side).toHaveValue('İş Listesi');
+  const renamed = owner.waitForResponse((r) => r.request().method() === 'PATCH' && new URL(r.url()).pathname === `/api/databases/${projects.page.id}/schema` && r.ok());
+  await side.fill('Görevler (iş listesi)');
+  await side.press('Enter');
+  await renamed;
+  await owner.keyboard.press('Escape');
+  expect((await schemaOf(projects.page.id)).find((p) => p.config.partner === relation.id)!.name).toBe('Görevler (iş listesi)');
+
   await owner.getByTestId('db-add-property').click();
-  await owner.getByRole('menu', { name: 'Alan ekle' }).getByRole('menuitem', { name: 'Roll-up', exact: true }).click();
+  await owner.getByRole('listbox', { name: 'Alan ekle' }).getByRole('option', { name: 'Roll-up', exact: true }).click();
   const roll = owner.getByRole('dialog', { name: 'Roll-up' });
   await roll.getByRole('combobox', { name: 'İlişki', exact: true }).selectOption({ label: 'Proje Bütçeleri' });
   await roll.getByRole('combobox', { name: 'Alan', exact: true }).selectOption({ label: 'Bütçe' });

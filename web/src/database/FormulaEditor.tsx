@@ -11,6 +11,7 @@ import {
 } from '@ernation/shared';
 import { useId, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent, type ReactNode } from 'react';
 import { errorText, useT, type Messages } from '../i18n';
+import { menuMove } from '../ui/menu-keys';
 import { Modal } from '../ui/Modal';
 import { TYPE_ICONS } from './AddProperty';
 import { formulaErrorText } from './cells';
@@ -92,8 +93,10 @@ export function FormulaEditor(props: {
   const nextCaret = useRef<number | null>(null);
   const schemas = useLinkedSchemas(props.dbId, props.schema);
   const env = useMemo(() => createTypeEnv(props.dbId, schemas), [props.dbId, schemas]);
+  // A bare prop() names this database's properties; a dot call any readable database's (M5).
+  const own = useMemo(() => new Set(props.schema.properties.map((p) => p.name)), [props.schema]);
   const names = useMemo(() => new Set([...schemas.values()].flatMap((s) => s.properties.map((p) => p.name))), [schemas]);
-  const tokens = useMemo(() => tokensForOverlay(src, names), [src, names]);
+  const tokens = useMemo(() => tokensForOverlay(src, own, names), [src, own, names]);
 
   const result = useMemo((): { error: FormulaError } | { type: FType } | null => {
     if (!src.trim()) return null;
@@ -210,6 +213,7 @@ export function FormulaEditor(props: {
                       key={p.id}
                       type="button"
                       className="menu-item db-fx-item"
+                      data-key={`p:${p.id}`}
                       onMouseEnter={() => setHelp({ kind: 'prop', prop: p })}
                       onFocus={() => setHelp({ kind: 'prop', prop: p })}
                       onClick={() => insert(`prop(${quoted(p.name)})`, { word: true })}
@@ -233,6 +237,7 @@ export function FormulaEditor(props: {
                         key={name}
                         type="button"
                         className="menu-item db-fx-item"
+                        data-key={`f:${name}`}
                         onMouseEnter={() => setHelp({ kind: 'fn', name })}
                         onFocus={() => setHelp({ kind: 'fn', name })}
                         onClick={() => (NO_ARGS.has(name) ? insert(`${name}()`, { word: true }) : insert(`${name}()`, { word: true, back: 1 }))}
@@ -271,9 +276,38 @@ export function FormulaEditor(props: {
   );
 }
 
+/**
+ * "Alanlar" or "Fonksiyonlar": one tab stop (the item used last, else the first); the arrows,
+ * Home and End move between its items (M4: ~98 functions are not 98 tab stops).
+ */
 function ListGroup({ title, children }: { title: string; children: ReactNode }) {
+  const box = useRef<HTMLElement>(null);
+  const active = useRef<string | null>(null);
+  const items = () => [...(box.current?.querySelectorAll<HTMLElement>('.db-fx-item') ?? [])];
+  useLayoutEffect(() => {
+    const list = items();
+    const current = list.find((b) => b.dataset.key === active.current) ?? list[0];
+    for (const b of list) b.tabIndex = b === current ? 0 : -1;
+  });
   return (
-    <section className="db-fx-group" aria-label={title}>
+    <section
+      ref={box}
+      className="db-fx-group"
+      aria-label={title}
+      onFocus={(e) => {
+        const key = (e.target as HTMLElement).dataset.key;
+        if (key === undefined) return;
+        active.current = key;
+        for (const b of items()) b.tabIndex = b === e.target ? 0 : -1;
+      }}
+      onKeyDown={(e) => {
+        const list = items();
+        const to = menuMove(e.key, list.indexOf(document.activeElement as HTMLElement), list.length);
+        if (to === null) return;
+        e.preventDefault();
+        list[to]?.focus();
+      }}
+    >
       <h3 className="db-fx-heading">{title}</h3>
       {children}
     </section>

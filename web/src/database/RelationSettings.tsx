@@ -1,7 +1,7 @@
 import type { Schema } from '@ernation/shared';
 import { useEffect, useId, useMemo, useRef, useState } from 'react';
 import { api, type DatabaseInfo } from '../api';
-import { useT } from '../i18n';
+import { errorText, useT } from '../i18n';
 import { useTree } from '../shell/tree-store';
 
 // A relation's settings (Plan 4 Task 11, parity §2.14): the related database, one page or no limit,
@@ -60,30 +60,57 @@ export function useRelationTargets(selfId: string, selfTitle: string): { id: str
   }, [tree, selfId, selfTitle, m]);
 }
 
-export type RelationDraft = { target: string | null; limit: 1 | null; two_way: boolean };
+/** `partner_name`: the other side's name as typed; empty lets the server name it (this database's title, numbered). */
+export type RelationDraft = { target: string | null; limit: 1 | null; two_way: boolean; partner_name?: string };
 
 export function RelationSettings(props: {
   dbId: string;
   dbTitle: string;
   value: RelationDraft;
-  /** A relation that exists: its database and sides are shown, not changed. */
-  existing?: boolean;
-  /** No sides to choose (a type change makes a one-way relation). */
+  /** A relation that exists: its database and sides are shown, not changed; `partner` is its other side's property id. */
+  existing?: { partner: string | null };
+  /** No sides to choose (a type change makes a one-way relation: the server's change_type has no sides). */
   oneWay?: boolean;
   onChange(next: RelationDraft): void;
+  /** Renames an existing relation's other side (in the related database); throws the server's refusal. */
+  onRenamePartner?(name: string): Promise<void>;
 }) {
   const m = useT();
   const r = m.database.relation;
   const id = useId();
   const targets = useRelationTargets(props.dbId, props.dbTitle);
-  const { value } = props;
+  const { value, existing } = props;
+  const self = value.target === props.dbId;
   const target = targets.find((t) => t.id === value.target);
-  const targetTitle = value.target === props.dbId ? props.dbTitle || m.untitled : (target?.title ?? '');
+  const targetTitle = self ? props.dbTitle || m.untitled : (target?.title ?? '');
+  // An existing two-way relation to another database: its other side's name, from that schema.
+  const partnerDb = existing?.partner && value.target && !self ? value.target : null;
+  const linked = useDatabases(partnerDb ? [partnerDb] : []);
+  const partnerInfo = partnerDb ? linked.get(partnerDb) : undefined;
+  const partnerProp = typeof partnerInfo === 'object' ? partnerInfo.schema.properties.find((p) => p.id === existing?.partner) : undefined;
+  const canRename = typeof partnerInfo === 'object' && (partnerInfo.level === 'edit' || partnerInfo.level === 'full') && !partnerInfo.locked;
+  const [partnerName, setPartnerName] = useState<string | null>(null);
+  const [renameError, setRenameError] = useState<string | null>(null);
+  const shownPartner = partnerName ?? partnerProp?.name ?? '';
+  // Enter and the blur that follows send one rename.
+  const sent = useRef<string | null>(null);
+  const renamePartner = async () => {
+    const next = shownPartner.trim();
+    if (!props.onRenamePartner || !partnerProp || !next || next === (sent.current ?? partnerProp.name)) return;
+    sent.current = next;
+    setRenameError(null);
+    try {
+      await props.onRenamePartner(next);
+    } catch (e) {
+      sent.current = null;
+      setRenameError(errorText(e));
+    }
+  };
   return (
     <div className="db-settings" data-testid="relation-settings">
       <label className="db-setting" htmlFor={`${id}-target`}>
         <span className="field-label">{r.target}</span>
-        {props.existing ? (
+        {existing ? (
           <output id={`${id}-target`} className="db-setting-value">
             {target?.title ?? m.database.restricted}
           </output>
@@ -105,17 +132,54 @@ export function RelationSettings(props: {
           <option value="1">{r.one}</option>
         </select>
       </label>
-      {!props.oneWay && value.target && value.target !== props.dbId && (
+      {!props.oneWay && value.target && (
+        // A self relation's two-way side is the same property (parity §2.14 "tek alan iki yönlü").
+        // An existing relation keeps its sides: the server's update op has no way to change them.
         <label className="db-toggle">
           <span>{r.showOn(targetTitle)}</span>
           <input
             type="checkbox"
             role="switch"
             checked={value.two_way}
-            disabled={props.existing}
+            disabled={!!existing}
             onChange={(e) => props.onChange({ ...value, two_way: e.currentTarget.checked })}
           />
         </label>
+      )}
+      {!existing && !self && value.two_way && (
+        <label className="db-setting" htmlFor={`${id}-partner`}>
+          <span className="field-label">{r.partnerName(targetTitle)}</span>
+          <input
+            id={`${id}-partner`}
+            className="text-input"
+            value={value.partner_name ?? ''}
+            placeholder={props.dbTitle || m.untitled}
+            onChange={(e) => props.onChange({ ...value, partner_name: e.currentTarget.value })}
+          />
+        </label>
+      )}
+      {partnerProp && (
+        <label className="db-setting" htmlFor={`${id}-partner`}>
+          <span className="field-label">{r.partnerName(targetTitle)}</span>
+          <input
+            id={`${id}-partner`}
+            className="text-input"
+            value={shownPartner}
+            disabled={!canRename}
+            onChange={(e) => setPartnerName(e.currentTarget.value)}
+            onBlur={() => void renamePartner()}
+            onKeyDown={(e) => {
+              if (e.key !== 'Enter') return;
+              e.preventDefault();
+              void renamePartner();
+            }}
+          />
+        </label>
+      )}
+      {renameError && (
+        <p className="form-error db-menu-error" role="alert">
+          {renameError}
+        </p>
       )}
     </div>
   );
