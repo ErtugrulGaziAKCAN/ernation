@@ -1,15 +1,15 @@
-import type { Computed, Filter, FType, FullView, PropertyDef, Schema, Sort, ViewOp } from '@ernation/shared';
+import type { Filter, FullView, PropertyDef, Schema, Sort, ViewOp } from '@ernation/shared';
 import { ArrowUpDown, Ellipsis, Link, ListChecks, ListFilter, Plus, Rows3, SlidersHorizontal } from 'lucide-react';
 import { useMemo, useState } from 'react';
 import { errorText, useT } from '../../i18n';
 import { MenuItem, Popover } from '../../ui/Popover';
 import { toast } from '../../ui/toast';
-import type { DbState, DbStore } from '../db-store';
-import { addRule, chipsOf, computedTypeOf, newRule } from '../filter-model';
+import { formulaTypesOf, type DbState, type DbStore } from '../db-store';
+import { addRule, chipsOf, completeFilter, newRule, sameJson } from '../filter-model';
 import { AddViewMenu } from './AddViewMenu';
 import { FilterChips, type FilterOpen } from './FilterChips';
 import { AdvancedFilter, PropertyMenu } from './FilterMenu';
-import type { RuleEnv } from './FilterRule';
+import { ruleEnv, type RuleEnv } from './FilterRule';
 import { GroupMenu } from './GroupMenu';
 import { LayoutMenu } from './LayoutMenu';
 import { PropertiesPanel } from './PropertiesPanel';
@@ -62,15 +62,9 @@ export function Toolbar(props: {
   // The filter and sorts shown: the reader's draft, else the saved view's.
   const filter: Filter | null = state.draft ? state.draft.filter : (view?.filter ?? null);
   const sorts: Sort[] = state.draft ? state.draft.sorts : (view?.sorts ?? []);
-  const env = useMemo((): RuleEnv => {
-    // The client has no formula type map: a formula's type is read from the results loaded.
-    const types = new Map<string, FType>();
-    for (const p of props.schema.properties) {
-      const t = computedTypeOf(p, state.rows.map((r) => r.values[p.id] as Computed | undefined));
-      if (t !== undefined) types.set(p.id, t);
-    }
-    return { properties: props.schema.properties, byId: new Map(props.schema.properties.map((p) => [p.id, p])), types, names: state.people };
-  }, [props.schema, state.rows, state.people]);
+  // Formula rules by the formulas' result types as the server types them (review I1).
+  const types = formulaTypesOf(store.dbId, props.schema);
+  const env = useMemo((): RuleEnv => ruleEnv(store.dbId, props.schema, state.people), [store.dbId, props.schema, state.people]);
   const setFilter = (f: Filter | null) => store.setDraft({ filter: f, sorts });
   const setSorts = (s: Sort[]) => store.setDraft({ filter, sorts: s });
   /** A new rule on `p`: its chip's popover opens (an advanced filter's editor, when the filter is one). */
@@ -80,7 +74,11 @@ export function Toolbar(props: {
     const chips = chipsOf(next);
     setFilterOpen(Array.isArray(chips) ? { kind: 'rule', index: chips.length - 1 } : { kind: 'advanced', anchor });
   };
-  const showChips = !!view && (filter !== null || sorts.length > 0 || state.draft !== null);
+  // The draft bar shows for a change a save would keep: a rule still missing its value is no change (review M10).
+  const changed =
+    !!state.draft && !!view && (!sameJson(completeFilter(props.schema, filter, types), completeFilter(props.schema, view.filter, types)) || !sameJson(sorts, view.sorts));
+  // The advanced editor hangs from the chip row: the row stays while it is open (review M9).
+  const showChips = !!view && (filter !== null || sorts.length > 0 || state.draft !== null || filterOpen?.kind === 'advanced');
 
   /** Sends view operations; a refusal is said in a toast (the views go back). */
   const run = (ops: ViewOp[]) => store.updateViews(ops).catch((e: unknown) => (toast(errorText(e)), null));
@@ -117,6 +115,7 @@ export function Toolbar(props: {
               aria-label={mv.filter}
               title={mv.filter}
               aria-haspopup="menu"
+              aria-expanded={filterOpen?.kind === 'add' || filterOpen?.kind === 'advanced'}
               data-testid="db-filter-button"
               onClick={(e) => setFilterOpen(filterOpen?.kind === 'add' ? null : { kind: 'add', anchor: e.currentTarget })}
             >
@@ -128,6 +127,7 @@ export function Toolbar(props: {
               aria-label={mv.sort}
               title={mv.sort}
               aria-haspopup="dialog"
+              aria-expanded={filterOpen?.kind === 'sort'}
               data-testid="db-sort-button"
               onClick={(e) => setFilterOpen(filterOpen?.kind === 'sort' ? null : { kind: 'sort', anchor: e.currentTarget })}
             >
@@ -203,7 +203,7 @@ export function Toolbar(props: {
       )}
       {panel?.kind === 'layout' && view && canEdit && <LayoutMenu anchor={panel.anchor} view={view} schema={props.schema} onClose={() => setPanel(null)} onPatch={patch} />}
       {panel?.kind === 'group' && view && canEdit && (
-        <GroupMenu anchor={panel.anchor} view={view} schema={props.schema} groups={state.groups} names={state.people} onClose={() => setPanel(null)} onPatch={patch} />
+        <GroupMenu anchor={panel.anchor} view={view} schema={props.schema} types={types} groups={state.groups} names={state.people} onClose={() => setPanel(null)} onPatch={patch} />
       )}
       {panel?.kind === 'properties' && view && canEdit && (
         <PropertiesPanel anchor={panel.anchor} view={view} properties={props.properties} onClose={() => setPanel(null)} onPatch={patch} />
@@ -250,7 +250,7 @@ export function Toolbar(props: {
         />
       )}
       {filterOpen?.kind === 'advanced' && view && <AdvancedFilter anchor={filterOpen.anchor} env={env} filter={filter} onChange={setFilter} onClose={() => setFilterOpen(null)} />}
-      {filterOpen?.kind === 'sort' && view && <SortMenu anchor={filterOpen.anchor} schema={props.schema} sorts={sorts} onChange={setSorts} onClose={() => setFilterOpen(null)} />}
+      {filterOpen?.kind === 'sort' && view && <SortMenu anchor={filterOpen.anchor} schema={props.schema} types={types} sorts={sorts} onChange={setSorts} onClose={() => setFilterOpen(null)} />}
     </div>
     {showChips && (
       <FilterChips
@@ -258,6 +258,7 @@ export function Toolbar(props: {
         filter={filter}
         sorts={sorts}
         draft={state.draft !== null}
+        changed={changed}
         canEdit={canEdit}
         open={filterOpen}
         setOpen={setFilterOpen}

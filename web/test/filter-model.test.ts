@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
-import { CHECKBOX_CONDITIONS, LIST_CONDITIONS, MAX_CONDITIONS, NUMBER_CONDITIONS, SELECT_CONDITIONS, type Condition, type Filter, type Schema } from '@ernation/shared';
+import { applyViewOps, CHECKBOX_CONDITIONS, LIST_CONDITIONS, maskHiddenIds, MAX_CONDITIONS, normalizeView, NUMBER_CONDITIONS, SELECT_CONDITIONS, type Condition, type Filter, type FullView, type Schema, type ViewOp } from '@ernation/shared';
+import { formulaTypesOf } from '../src/database/db-store';
 import {
   addGroup,
   addRule,
@@ -152,5 +153,39 @@ describe('what a query sends', () => {
   it('moveItem puts a sort at a new priority', () => {
     expect(moveItem(['a', 'b', 'c'], 2, 0)).toEqual(['c', 'a', 'b']);
     expect(moveItem(['a', 'b', 'c'], 0, 2)).toEqual(['b', 'c', 'a']);
+  });
+
+  it('a formula rule follows its result type with no rows loaded: a text value on a number formula is not finished (review I1)', () => {
+    const F: Schema = { ...SCHEMA, properties: [...SCHEMA.properties.filter((p) => p.id !== 'f'), { id: 'f', name: 'Formül', type: 'formula', config: { expression: 'prop("Sayı") * 2' } }] } as Schema;
+    const types = formulaTypesOf('11111111-1111-4111-8111-111111111111', F);
+    expect(types.get('f')).toBe('number');
+    expect(conditionsFor(F.properties.find((p) => p.id === 'f')!, types.get('f'))).toEqual([...NUMBER_CONDITIONS]);
+    const text: Condition = { property: 'f', condition: 'contains', value: 'x' };
+    expect(completeFilter(F, { and: [text] }, types)).toBeNull();
+    expect(completeFilter(F, { and: [{ property: 'f', condition: 'greater_than', value: 3 }] }, types)).toEqual({ and: [{ property: 'f', condition: 'greater_than', value: 3 }] });
+  });
+
+  it('a hidden value saved next to edited rules comes back as the owner’s id (review M2, P5-R41/P5-R59)', () => {
+    const X = '0f9e8d7c-6b5a-4c3d-8e2f-1a0b9c8d7e6f';
+    const V = '1a2b3c4d-5e6f-4a1b-9c2d-3e4f5a6b7c8d';
+    const R: Schema = { ...SCHEMA, properties: [...SCHEMA.properties, { id: 'proj', name: 'Proje', type: 'relation', config: { target: '22222222-2222-4222-8222-222222222222', partner: null, limit: null } }] } as Schema;
+    const types = formulaTypesOf('11111111-1111-4111-8111-111111111111', R);
+    const proj = (v: string): Condition => ({ property: 'proj', condition: 'contains', value: v });
+    const checked = normalizeView(R, { id: 'v1', name: '', type: 'table', filter: { and: [B, { or: [proj(X), A, { and: [proj(V)] }] }] } }, types);
+    if (!checked.ok) throw new Error(JSON.stringify(checked));
+    const stored: FullView = checked.view;
+    const unseen = new Set([X]);
+    // The member reads it masked, removes the rule next to the hidden one, edits another, nests the hidden rule.
+    let f = maskHiddenIds([stored], unseen)[0]!.filter as Filter;
+    expect(JSON.stringify(f)).not.toContain(X);
+    f = removeAt(f, [0])!;
+    f = replaceAt(f, [0, 1], { property: 'title', condition: 'contains', value: 'b' });
+    f = turnIntoGroup(f, [0, 0]);
+    f = addRule(f, [], { property: 'num', condition: 'less_than' });
+    const sent = completeFilter(R, f, types);
+    expect(sent).toEqual({ and: [{ or: [{ and: [proj('hidden:0')] }, { property: 'title', condition: 'contains', value: 'b' }, { and: [proj(V)] }] }] });
+    const saved = applyViewOps(R, [stored], [{ op: 'update', id: 'v1', patch: { filter: sent } } as ViewOp], () => 'x', types, unseen);
+    if (!saved.ok) throw new Error(JSON.stringify(saved));
+    expect(saved.views[0]!.filter).toEqual({ and: [{ or: [{ and: [proj(X)] }, { property: 'title', condition: 'contains', value: 'b' }, { and: [proj(V)] }] }] });
   });
 });

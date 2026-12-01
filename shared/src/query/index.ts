@@ -8,4 +8,4 @@ export { cursorJson, encodeCursor } from './cursor';
 export { matchesSearch, searcher, shownValue } from './search';
 export { calculate, calculateAll } from './calculate';
 export { groupChange, MAX_MOVES, STATUS_GROUP_PREFIX, type GroupChange, type RowMove } from './moves';
-export { ANY_FILTER_CONDITIONS, conditionsOf, conditionTakesValue, type FormulaTypes } from './filter';
+export { ANY_FILTER_CONDITIONS, conditionsOf, conditionTakesValue, isDayCondition, isNumberOnlyCondition, ROLLUP_QUANTIFIERS, type FormulaTypes } from './filter';

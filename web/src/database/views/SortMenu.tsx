@@ -1,4 +1,4 @@
-import { MAX_SORTS, validateQuery, type PropertyDef, type Schema, type Sort } from '@ernation/shared';
+import { MAX_SORTS, validateQuery, type FormulaTypes, type PropertyDef, type Schema, type Sort } from '@ernation/shared';
 import { GripVertical, Plus, Trash2, X } from 'lucide-react';
 import { useLayoutEffect, useRef, useState, type DragEvent, type KeyboardEvent } from 'react';
 import { currentPlatform } from '../../editor/shortcuts';
@@ -16,17 +16,17 @@ import { reorderKeys, reorderStep } from './ViewTabs';
 const DRAG_TYPE = 'application/x-ernation-sort';
 
 /** The properties a view can sort by (the query engine's own check: no relations, no list or per-group rollups). */
-export function sortableProperties(schema: Schema): PropertyDef[] {
-  return schema.properties.filter((p) => validateQuery(schema, { sorts: [{ property: p.id, direction: 'ascending' }] }).ok);
+export function sortableProperties(schema: Schema, types?: FormulaTypes): PropertyDef[] {
+  return schema.properties.filter((p) => validateQuery(schema, { sorts: [{ property: p.id, direction: 'ascending' }] }, types).ok);
 }
 
 const sortKey = (s: Sort) => ('property' in s ? s.property : s.timestamp);
 
-export function SortMenu(props: { anchor: Anchor; schema: Schema; sorts: Sort[]; onChange(sorts: Sort[]): void; onClose(): void }) {
+export function SortMenu(props: { anchor: Anchor; schema: Schema; types?: FormulaTypes; sorts: Sort[]; onChange(sorts: Sort[]): void; onClose(): void }) {
   const m = useT();
   const s = m.database.sorts;
   const { sorts } = props;
-  const sortable = sortableProperties(props.schema);
+  const sortable = sortableProperties(props.schema, props.types);
   const byId = new Map(props.schema.properties.map((p) => [p.id, p]));
   const nameOf = (x: Sort) => ('property' in x ? (byId.get(x.property)?.name ?? '') : m.database.types[x.timestamp]);
   const [adding, setAdding] = useState<HTMLElement | null>(null);

@@ -501,7 +501,7 @@ export function createDbStore(dbId: string, deps: DbDeps, source?: ViewSource): 
   /** The draft as a query sends it (Task 4): rules still missing a value left out. */
   const sentDraft = (): ViewDraft | null => {
     const d = currentDraft();
-    return d && { filter: info ? completeFilter(info.schema, d.filter) : d.filter, sorts: d.sorts };
+    return d && { filter: info ? completeFilter(info.schema, d.filter, formulaTypesOf(dbId, info.schema)) : d.filter, sorts: d.sorts };
   };
   const setViews = (raw: StoredView[] | undefined) => {
     confirmedViews = info ? normalizeStoredViews(info.schema, raw ?? [], formulaTypesOf(dbId, info.schema)) : [];

@@ -1,4 +1,4 @@
-import { HIDDEN_PAGE_ID, type Condition, type Filter, type Sort } from '@ernation/shared';
+import { isHiddenValue, type Condition, type Filter, type Sort } from '@ernation/shared';
 import { ArrowDown, ArrowUp, ChevronDown, ListFilter, Plus } from 'lucide-react';
 import { useState } from 'react';
 import { useLocale, useT } from '../../i18n';
@@ -10,10 +10,10 @@ import { FilterRule, ruleText, type RuleEnv } from './FilterRule';
 
 // The quick filter chips under the view bar (Plan 5 Task 4, parity §2.12 "Hızlı filtre çipleri",
 // "Herkes için kaydet"): the sorts, one chip per rule of a plain "and" filter (its popover edits the
-// rule), or one "{n} kural" chip for an advanced filter; "Filtre ekle"; and while the reader's
-// draft differs from the saved view, "Sıfırla" and, with `edit`, "Herkes için kaydet" (without it,
-// "Bu değişiklikleri yalnız siz görüyorsunuz."). A rule whose value is masked ("hidden", F6) is
-// muted and keeps its value.
+// rule), or one "{n} kural" chip for an advanced filter; "Filtre ekle"; while the reader has a
+// draft, "Sıfırla", and once the draft holds a change a save would keep, with `edit` "Herkes için
+// kaydet" (without it, "Bu değişiklikleri yalnız siz görüyorsunuz."). A rule whose value is masked
+// ("hidden:<n>", F6) is muted and keeps its value.
 
 /**
  * Which filter or sort control is open (the toolbar owns it: its buttons open them too). The
@@ -33,7 +33,7 @@ function RuleChip(props: { env: RuleEnv; condition: Condition; open: boolean; on
   const [el, setEl] = useState<HTMLButtonElement | null>(null);
   const c = props.condition;
   const text = ruleText(m, locale, props.env, people, titles, c);
-  const hidden = 'property' in c && (c.value === HIDDEN_PAGE_ID || c.rollup?.value === HIDDEN_PAGE_ID);
+  const hidden = 'property' in c && (isHiddenValue(c.value) || isHiddenValue(c.rollup?.value));
   return (
     <>
       <button
@@ -62,8 +62,9 @@ export function FilterChips(props: {
   env: RuleEnv;
   filter: Filter | null;
   sorts: Sort[];
-  /** The reader's filter or sorts differ from the saved view. */
+  /** The reader has a draft ("Sıfırla" drops it), and one a save would keep (a rule still missing its value is none; review M10). */
   draft: boolean;
+  changed: boolean;
   canEdit: boolean;
   open: FilterOpen | null;
   setOpen(o: FilterOpen | null): void;
@@ -117,11 +118,11 @@ export function FilterChips(props: {
       </button>
       {props.draft && (
         <div className="db-draft-bar" data-testid="db-draft-bar">
-          {!props.canEdit && <span className="db-draft-note">{m.database.drafts.onlyYou}</span>}
+          {!props.canEdit && props.changed && <span className="db-draft-note">{m.database.drafts.onlyYou}</span>}
           <button type="button" className="link-button" data-testid="db-draft-reset" onClick={props.onReset}>
             {m.database.drafts.reset}
           </button>
-          {props.canEdit && (
+          {props.canEdit && props.changed && (
             <button type="button" className="primary-button db-draft-save" data-testid="db-draft-save" onClick={props.onSave}>
               {m.database.drafts.save}
             </button>

@@ -28,6 +28,17 @@ const ETIKETLER = [
   { id: 'blg', name: 'Belge', color: 'default' },
 ] as const;
 
+/** Local `YYYY-MM-DD`. */
+const ymd = (d: Date) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+/**
+ * The first fixture day: the Monday two weeks before this week's, so the 28 days of `tarih` always
+ * hold this week (Monday weeks, the users' default) whatever day the specs run (review M1).
+ */
+const DAY0 = (() => {
+  const now = new Date();
+  return new Date(now.getFullYear(), now.getMonth(), now.getDate() - ((now.getDay() + 6) % 7) - 14);
+})();
+
 /** Row i's (0-based) title, status, tags and whether its text mentions a meeting. */
 export function rowValues(i: number) {
   const etiketler = [...(i % 3 === 0 ? ['acil'] : i % 3 === 1 ? ['arka', 'tsrm'] : []), ...(i % 5 === 0 ? ['blg'] : [])];
@@ -36,7 +47,7 @@ export function rowValues(i: number) {
     durum: DURUM[i % 4]!.id,
     etiketler,
     sayi: i,
-    tarih: `2026-12-${String(1 + (i % 28)).padStart(2, '0')}`,
+    tarih: ymd(new Date(DAY0.getFullYear(), DAY0.getMonth(), DAY0.getDate() + (i % 28))),
     metin: i % 25 === 0 ? `Haftalık ${MEETING_WORD} notları` : `Satır ${i + 1} açıklaması`,
     meeting: i % 25 === 0,
     owner: i % 2 === 0,

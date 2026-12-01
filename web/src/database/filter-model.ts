@@ -1,16 +1,15 @@
 import {
   conditionsOf,
-  conditionTakesValue,
   MAX_CONDITIONS,
   MAX_FILTER_DEPTH,
   MAX_FILTER_GROUPS,
   STATUS_GROUPS,
   validateQuery,
-  type Computed,
   type Condition,
   type ConditionName,
   type FType,
   type Filter,
+  type FormulaTypes,
   type OptionColor,
   type PropertyDef,
   type Schema,
@@ -23,8 +22,9 @@ import {
 // most, the root counted (parity "arayüzde 3 seviye iç içe"; the server's MAX_FILTER_DEPTH), so
 // the model refuses a fourth and the menu disables its button. A rule whose value is not chosen
 // yet stays in the reader's draft but is not sent (`completeFilter`): an empty value filters
-// nothing, as in Notion. A masked value ("hidden", F6) is a value like any other: it goes back
-// unchanged and the server restores the stored id (P5-R41).
+// nothing, as in Notion. Formula rules use the formulas' result types as the server types them
+// (db-store's `formulaTypesOf`). A masked value ("hidden:<n>", F6) is a value like any other: it
+// goes back unchanged and the server restores that rule's own stored id (P5-R41, P5-R59).
 
 export type Path = readonly number[];
 export type Join = 'and' | 'or';
@@ -39,17 +39,7 @@ const group = (join: Join, items: Filter[]): Group => (join === 'or' ? { or: ite
 /** The root as a group: nothing → an empty and, a bare condition → an and of it. */
 const rootOf = (f: Filter | null): Group => (f === null ? { and: [] } : isGroup(f) ? f : { and: [f] });
 
-/** The FType of a formula as its loaded results show it (the client has no type map): the first result that is not an error or empty. */
-export function computedTypeOf(prop: PropertyDef, results: Iterable<Computed | undefined>): FType | undefined {
-  if (prop.type !== 'formula') return undefined;
-  for (const c of results) {
-    if (!c || c.t === 'error' || c.t === 'empty') continue;
-    return c.t === 'page' ? { page: '' } : c.t === 'list' ? { list: 'any' } : c.t;
-  }
-  return undefined;
-}
-
-/** The conditions a rule on `prop` may use (a formula by its result type when known). */
+/** The conditions a rule on `prop` may use (a formula by its result type, `formulaTypesOf`; unknown: every condition). */
 export function conditionsFor(prop: PropertyDef, computedType?: FType): ConditionName[] {
   return [...conditionsOf(prop, computedType === undefined ? undefined : new Map([[prop.id, computedType]]))];
 }
@@ -158,9 +148,12 @@ export function replaceAt(f: Filter | null, path: Path, node: Filter): Filter {
   return update(f, path, () => node)!;
 }
 
-/** The filter a query sends: rules that do not check yet (a value still missing) left out, and the groups they empty; null when nothing is left. */
-export function completeFilter(schema: Schema, f: Filter | null): Filter | null {
-  const ok = (c: Condition) => validateQuery(schema, { filter: c }).ok;
+/**
+ * The filter a query sends: rules that do not check yet (a value still missing, or one that does not
+ * fit a formula's result type `types`) left out, and the groups they empty; null when nothing is left.
+ */
+export function completeFilter(schema: Schema, f: Filter | null, types?: FormulaTypes): Filter | null {
+  const ok = (c: Condition) => validateQuery(schema, { filter: c }, types).ok;
   const walk = (node: Filter): Filter | null => {
     if (!isGroup(node)) return ok(node) ? node : null;
     const items = itemsOf(node);
@@ -171,9 +164,6 @@ export function completeFilter(schema: Schema, f: Filter | null): Filter | null 
   };
   return f === null ? null : walk(f);
 }
-
-/** Whether a rule's condition takes a value at all. */
-export const takesValue = (c: Condition) => !('rollup' in c && c.rollup) && conditionTakesValue(c.condition);
 
 /** JSON equality, key order aside. */
 export function sameJson(a: unknown, b: unknown): boolean {

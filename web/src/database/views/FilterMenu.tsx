@@ -36,7 +36,7 @@ export function PropertyMenu(props: { anchor: Anchor; label: string; properties:
 }
 
 /** A nested group's "⋯": Filtreyi sil (the group and its rules). */
-function GroupMenu({ onRemove }: { onRemove(): void }) {
+function FilterGroupMenu({ onRemove }: { onRemove(): void }) {
   const m = useT();
   const f = m.database.filters;
   const [anchor, setAnchor] = useState<HTMLElement | null>(null);
@@ -92,7 +92,7 @@ function GroupRows(props: { env: RuleEnv; root: Filter; node: Filter; path: Path
             {isGroup(item) ? (
               <div className="db-filter-nested">
                 <GroupRows {...props} node={item} path={at} />
-                <GroupMenu onRemove={() => props.onChange(removeAt(root, at))} />
+                <FilterGroupMenu onRemove={() => props.onChange(removeAt(root, at))} />
               </div>
             ) : (
               <FilterRule

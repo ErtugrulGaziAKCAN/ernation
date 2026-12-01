@@ -1,8 +1,12 @@
 import {
   ANY_FILTER_CONDITIONS,
-  HIDDEN_PAGE_ID,
+  conditionTakesValue,
+  isDayCondition,
+  isHiddenValue,
+  isNumberOnlyCondition,
   MAX_TEXT_CHARS,
   RELATIVE_DAYS,
+  ROLLUP_QUANTIFIERS,
   validateQuery,
   type Condition,
   type ConditionName,
@@ -11,6 +15,7 @@ import {
   type PropertyCondition,
   type PropertyDef,
   type RelativeDay,
+  type Schema,
 } from '@ernation/shared';
 import { Ellipsis, FileText, GitFork, Trash2 } from 'lucide-react';
 import { useEffect, useId, useMemo, useRef, useState, type ReactNode } from 'react';
@@ -22,6 +27,7 @@ import { tagClass } from '../cells';
 import { PeoplePicker, usePeople } from '../cells/PeopleCell';
 import { RelationPicker, useTitles } from '../cells/RelationPicker';
 import { OptionPicker } from '../cells/SelectCell';
+import { formulaTypesOf } from '../db-store';
 import { conditionsFor, valueChoices } from '../filter-model';
 import { PropertyName } from '../Table';
 
@@ -31,11 +37,11 @@ import { PropertyName } from '../Table';
 // relative to today, from the condition list of Plan 4), an option (Plan 4's option picker, a
 // status's groups first), a person (Plan 4's people picker with "Ben" first; people the reader
 // cannot list keep their name from the query's `people`, F29), a page (Plan 4's relation picker)
-// and a checkbox. A value masked to "hidden" (a page the reader cannot see, F6) shows as a muted
-// chip that cannot be edited, and the rule keeps it as it is: saving sends it back unchanged and
-// the server restores the stored id (P5-R41).
+// and a checkbox. A masked value ("hidden:<n>", an id the reader cannot see, F6) shows as a muted
+// chip that cannot be edited, whatever editor its rule would take, and the rule keeps it as it is:
+// saving sends it back unchanged and the server restores that rule's stored id (P5-R41, P5-R59).
 
-/** What a rule needs besides itself: the properties, the formula types seen, the names of people the reader cannot list. */
+/** What a rule needs besides itself: the properties, the formulas' result types (`formulaTypesOf`), the names of people the reader cannot list. */
 export type RuleEnv = {
   properties: readonly PropertyDef[];
   byId: ReadonlyMap<string, PropertyDef>;
@@ -43,22 +49,31 @@ export type RuleEnv = {
   names: Readonly<Record<string, string>>;
 };
 
+/** A rule's surroundings for a database's schema: formulas typed as the server types them (`formulaTypesOf`), never from the rows loaded (review I1). */
+export function ruleEnv(dbId: string, schema: Schema, names: Readonly<Record<string, string>>): RuleEnv {
+  return { properties: schema.properties, byId: new Map(schema.properties.map((p) => [p.id, p])), types: formulaTypesOf(dbId, schema), names };
+}
+
 type ValueKind = 'none' | 'text' | 'number' | 'date' | 'option' | 'person' | 'page' | 'checkbox';
-const NUMBER_ONLY = new Set<ConditionName>(['greater_than', 'greater_than_or_equal_to', 'less_than', 'less_than_or_equal_to']);
-const DATE_ONLY = new Set<ConditionName>(['before', 'after', 'on_or_before', 'on_or_after', 'between']);
-const NO_VALUE = new Set<ConditionName>([
-  'is_empty', 'is_not_empty', 'past_week', 'this_week', 'next_week', 'past_month', 'this_month', 'next_month', 'past_year', 'this_year', 'next_year',
-]);
-const QUANTIFIERS = ['any', 'every', 'none'] as const;
-type Quantifier = (typeof QUANTIFIERS)[number];
+type Quantifier = (typeof ROLLUP_QUANTIFIERS)[number];
 
 const isListRollup = (p: PropertyDef) => p.type === 'rollup' && (p.config.function === 'show_original' || p.config.function === 'show_unique');
+/** A formula result type's items: a list's element, else the type itself. */
+const itemType = (t: FType | undefined): FType | undefined => (t && typeof t === 'object' && 'list' in t ? t.list : t);
 
-/** The value editor a condition on `prop` takes. */
+/** What a masked value of `prop` stands for: a person, an option, or (relations, page formulas, rollups, anything else) a page. */
+export function hiddenText(m: Messages, prop: PropertyDef, type?: FType): string {
+  const item = itemType(type);
+  const person = prop.type === 'people' || prop.type === 'created_by' || prop.type === 'last_edited_by' || (prop.type === 'formula' && item === 'person');
+  const option = prop.type === 'select' || prop.type === 'multi_select' || prop.type === 'status';
+  return person || option ? m.database.restricted : m.database.filters.hiddenPage;
+}
+
+/** The value editor a condition on `prop` takes (`type`: a formula's result type). */
 export function valueKind(prop: PropertyDef, condition: ConditionName, type?: FType): ValueKind {
-  if (NO_VALUE.has(condition)) return 'none';
-  if (DATE_ONLY.has(condition)) return 'date';
-  const formula = prop.type === 'formula' ? type : undefined;
+  if (!conditionTakesValue(condition)) return 'none';
+  if (isDayCondition(condition)) return 'date';
+  const formula = prop.type === 'formula' ? itemType(type) : undefined;
   switch (prop.type) {
     case 'select':
     case 'multi_select':
@@ -80,12 +95,13 @@ export function valueKind(prop: PropertyDef, condition: ConditionName, type?: FT
     case 'last_edited_time':
       return 'date';
     case 'rollup':
-      return isListRollup(prop) ? (NUMBER_ONLY.has(condition) ? 'number' : 'text') : prop.config.function === 'earliest_date' || prop.config.function === 'latest_date' ? 'date' : 'number';
+      return isListRollup(prop) ? (isNumberOnlyCondition(condition) ? 'number' : 'text') : prop.config.function === 'earliest_date' || prop.config.function === 'latest_date' ? 'date' : 'number';
     case 'formula':
-      if (formula === 'number' || NUMBER_ONLY.has(condition)) return 'number';
+      if (formula === 'number' || isNumberOnlyCondition(condition)) return 'number';
       if (formula === 'date') return 'date';
       if (formula === 'boolean') return 'checkbox';
       if (formula === 'person') return 'person';
+      if (formula && typeof formula === 'object' && 'page' in formula) return 'page';
       return 'text';
     default:
       return 'text';
@@ -106,8 +122,9 @@ export function valueText(m: Messages, locale: string, env: RuleEnv, people: rea
   const value = c.rollup ? c.rollup.value : c.value;
   const condition = c.rollup ? c.rollup.condition : c.condition;
   if (value === undefined || value === null || value === '') return '';
+  // A masked value reads the same whatever its rule's editor would be (review I2).
+  if (isHiddenValue(value)) return hiddenText(m, prop, env.types.get(prop.id));
   const kind = valueKind(prop, condition, env.types.get(prop.id));
-  if (value === HIDDEN_PAGE_ID && (kind === 'page' || kind === 'person' || kind === 'option')) return kind === 'page' ? m.database.filters.hiddenPage : m.database.restricted;
   switch (kind) {
     case 'option': {
       const choice = valueChoices(prop).find((o) => o.id === value);
@@ -144,7 +161,7 @@ export function ruleText(m: Messages, locale: string, env: RuleEnv, people: read
   const condition = c.rollup ? c.rollup.condition : c.condition;
   const value = valueText(m, locale, env, people, titles, prop, c);
   const quantifier = c.rollup ? `${f.quantifiers[c.rollup.quantifier]} ` : '';
-  if (NO_VALUE.has(condition)) return `${prop.name}: ${quantifier}${f.conditions[condition]}`;
+  if (!conditionTakesValue(condition)) return `${prop.name}: ${quantifier}${f.conditions[condition]}`;
   if (!value) return prop.name;
   if (!quantifier && (condition === 'equals' || condition === 'contains')) return `${prop.name}: ${value}`;
   return `${prop.name}: ${quantifier}${f.conditions[condition]} ${value}`;
@@ -152,19 +169,20 @@ export function ruleText(m: Messages, locale: string, env: RuleEnv, people: read
 
 const schemaOf = (env: RuleEnv) => ({ properties: [...env.properties], sub_items: null });
 
-/** The rule with a new condition: the value stays when it still fits, else goes. */
+/** The rule with a new condition: the value stays when it still fits (formulas by their result type), else goes. */
 function withCondition(env: RuleEnv, c: PropertyCondition, condition: ConditionName): PropertyCondition {
+  const fits = (filter: PropertyCondition) => validateQuery(schemaOf(env), { filter }, env.types).ok;
   if (c.rollup) {
     const inner = { ...c.rollup, condition };
-    if (inner.value !== undefined && !validateQuery(schemaOf(env), { filter: { ...c, condition, rollup: inner } }).ok) delete inner.value;
+    if (inner.value !== undefined && !fits({ ...c, condition, rollup: inner })) delete inner.value;
     return { ...c, condition, rollup: inner };
   }
   const next: PropertyCondition = { property: c.property, condition };
-  if (c.value !== undefined && validateQuery(schemaOf(env), { filter: { ...next, value: c.value } }).ok) next.value = c.value;
+  if (c.value !== undefined && fits({ ...next, value: c.value })) next.value = c.value;
   return next;
 }
 
-/** A text or number field that writes 300 ms after the last keystroke (and at once on Enter or leaving it). */
+/** A text or number field that writes 300 ms after the last keystroke (and at once on Enter, on leaving it and when it goes away). */
 function TextValue({ value, number, label, onChange }: { value: unknown; number: boolean; label: string; onChange(v: unknown): void }) {
   const m = useT();
   const shown = value === undefined || value === null ? '' : String(value);
@@ -172,11 +190,19 @@ function TextValue({ value, number, label, onChange }: { value: unknown; number:
   const timer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const latest = useRef(onChange);
   latest.current = onChange;
+  const typed = useRef(text);
+  typed.current = text;
   // Another rule took this place (one above it removed), or the value changed elsewhere.
   useEffect(() => {
     if (timer.current === undefined) setText(shown);
   }, [shown]);
-  useEffect(() => () => clearTimeout(timer.current), []);
+  // Closed (Escape) or removed with a write still waiting: it is written now, not lost (review M3).
+  useEffect(
+    () => () => {
+      if (timer.current !== undefined) commitRef.current(typed.current);
+    },
+    [],
+  );
   const parse = (t: string): unknown => {
     const s = t.trim();
     if (!number) return s === '' ? undefined : t;
@@ -189,6 +215,8 @@ function TextValue({ value, number, label, onChange }: { value: unknown; number:
     const v = parse(t);
     if (v !== value) latest.current(v);
   };
+  const commitRef = useRef(commit);
+  commitRef.current = commit;
   return (
     <input
       className="text-input db-rule-input"
@@ -264,22 +292,16 @@ function PickedValue({ env, prop, value, onChange }: { env: RuleEnv; prop: Prope
     () => valueChoices(prop).flatMap((c) => (c.group ? [{ id: c.id, name: `${m.database.groups.by.group}: ${m.database.status.groups[c.name as 'to_do']}`, color: c.color }] : [])),
     [prop, m],
   );
-  if (value === HIDDEN_PAGE_ID) {
-    // A value the reader cannot see: shown, never edited (P5-R41).
-    return (
-      <span className="db-rule-hidden" data-testid="db-rule-hidden">
-        {kind === 'page' ? f.hiddenPage : m.database.restricted}
-      </span>
-    );
-  }
   let shown: ReactNode = <span className="db-muted">{f.valuePlaceholder}</span>;
+  /** The chosen value's name, for the button's accessible name (review M7). */
+  let name = '';
   if (typeof value === 'string' && value) {
     if (kind === 'option') {
       const choice = valueChoices(prop).find((o) => o.id === value);
-      const name = choice ? (choice.group ? m.database.status.groups[choice.name as 'to_do'] : choice.name) : '';
+      name = choice ? (choice.group ? m.database.status.groups[choice.name as 'to_do'] : choice.name) : '';
       if (choice) shown = <span className={tagClass(choice.color)}>{name}</span>;
     } else if (kind === 'person') {
-      const name = value === 'me' ? f.me : (people.find((p) => p.id === value)?.name ?? env.names[value] ?? '');
+      name = value === 'me' ? f.me : (people.find((p) => p.id === value)?.name ?? env.names[value] ?? '');
       shown = (
         <span className="db-chip">
           <Avatar id={value} name={name || '?'} emoji={people.find((p) => p.id === value)?.avatar} small />
@@ -287,10 +309,11 @@ function PickedValue({ env, prop, value, onChange }: { env: RuleEnv; prop: Prope
         </span>
       );
     } else {
+      name = titles.get(value) || m.untitled;
       shown = (
         <span className="db-chip">
           <FileText size={14} aria-hidden />
-          <span className="db-chip-label">{titles.get(value) || m.untitled}</span>
+          <span className="db-chip-label">{name}</span>
         </span>
       );
     }
@@ -302,7 +325,7 @@ function PickedValue({ env, prop, value, onChange }: { env: RuleEnv; prop: Prope
   };
   return (
     <>
-      <button type="button" className="db-rule-pick" aria-haspopup="dialog" aria-expanded={!!anchor} aria-label={f.value} data-testid="db-rule-pick" onClick={(e) => setAnchor(anchor ? null : e.currentTarget)}>
+      <button type="button" className="db-rule-pick" aria-haspopup="dialog" aria-expanded={!!anchor} aria-label={name ? `${f.value}: ${name}` : f.value} data-testid="db-rule-pick" onClick={(e) => setAnchor(anchor ? null : e.currentTarget)}>
         {shown}
       </button>
       {anchor && kind === 'option' && (prop.type === 'select' || prop.type === 'multi_select' || prop.type === 'status') && (
@@ -331,13 +354,26 @@ function PickedValue({ env, prop, value, onChange }: { env: RuleEnv; prop: Prope
 function ValueEditor({ env, prop, condition, value, onChange }: { env: RuleEnv; prop: PropertyDef; condition: ConditionName; value: unknown; onChange(v: unknown): void }) {
   const m = useT();
   const f = m.database.filters;
-  const kind = valueKind(prop, condition, env.types.get(prop.id));
+  const type = env.types.get(prop.id);
+  // A masked value, before any editor is chosen: shown, never edited or replaced (P5-R41, review I2).
+  if (isHiddenValue(value)) {
+    return (
+      <span className="db-rule-hidden" data-testid="db-rule-hidden">
+        {hiddenText(m, prop, type)}
+      </span>
+    );
+  }
+  const kind = valueKind(prop, condition, type);
   switch (kind) {
     case 'none':
       return null;
     case 'text':
     case 'number':
       return <TextValue value={value} number={kind === 'number'} label={f.value} onChange={onChange} />;
+    case 'page':
+      // Only a relation has a database to pick pages from; a page formula's value is typed.
+      if (prop.type !== 'relation') return <TextValue value={value} number={false} label={f.value} onChange={onChange} />;
+      return <PickedValue env={env} prop={prop} value={value} onChange={onChange} />;
     case 'date':
       if (condition === 'between') {
         const r = (value && typeof value === 'object' ? value : {}) as { start?: unknown; end?: unknown };
@@ -425,19 +461,22 @@ export function FilterRule(props: {
   const m = useT();
   const f = m.database.filters;
   const id = useId();
+  const locale = useLocale();
+  const people = usePeople();
+  const titles = useTitles();
   const { env, condition: c } = props;
   const menu = <RuleMenu onRemove={props.onRemove} onTurnIntoGroup={props.onTurnIntoGroup} canTurnIntoGroup={props.canTurnIntoGroup} />;
-  // A rule on a timestamp (Plan 4's API) or on a property gone from the schema: shown, removable.
+  // A rule on a timestamp (Plan 4's API) or on a property gone from the schema: its text, read-only, removable (review M6).
   const prop = 'property' in c ? env.byId.get(c.property) : undefined;
   if (!prop || !('property' in c)) {
     return (
       <div className={`db-rule db-rule-${props.layout}`} data-testid="db-rule">
-        <span className="db-muted">{m.database.restricted}</span>
+        <span className="db-muted">{ruleText(m, locale, env, people, titles, c) || f.conditions[c.condition]}</span>
         {menu}
       </div>
     );
   }
-  const hidden = c.value === HIDDEN_PAGE_ID || c.rollup?.value === HIDDEN_PAGE_ID;
+  const hidden = isHiddenValue(c.value) || isHiddenValue(c.rollup?.value);
   const listRollup = isListRollup(prop);
   const conditions = listRollup ? (['is_empty', 'is_not_empty'] as ConditionName[]) : conditionsFor(prop, env.types.get(prop.id));
   const selected = c.rollup ? `q:${c.rollup.quantifier}` : c.condition;
@@ -463,7 +502,7 @@ export function FilterRule(props: {
       onChange={(e) => onCondition(e.currentTarget.value)}
     >
       {listRollup &&
-        QUANTIFIERS.map((q) => (
+        ROLLUP_QUANTIFIERS.map((q) => (
           <option key={q} value={`q:${q}`}>
             {f.quantifiers[q]}
           </option>

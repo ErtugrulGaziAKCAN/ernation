@@ -351,6 +351,9 @@ function checkValue(family: Family, condition: ConditionName, v: unknown): { val
 
 /** Whether `condition` takes a value (is_empty, is_not_empty and the relative periods do not). */
 export const conditionTakesValue = (condition: ConditionName): boolean => !NO_VALUE.has(condition);
+/** Conditions whose value is a number whatever the property (>, ≥, <, ≤), and those whose value is a day (before … between). */
+export const isNumberOnlyCondition = (condition: ConditionName): boolean => NUMBER_ONLY.has(condition);
+export const isDayCondition = (condition: ConditionName): boolean => DATE_ONLY.has(condition) || condition === 'between';
 
 function checkCondition(family: Family, condition: unknown, value: unknown): { condition: ConditionName; value?: unknown } | undefined {
   if (typeof condition !== 'string' || !CONDITIONS[family].includes(condition as ConditionName)) return undefined;
@@ -359,6 +362,8 @@ function checkCondition(family: Family, condition: unknown, value: unknown): { c
 }
 
 const QUANTIFIERS = ['any', 'every', 'none'] as const;
+/** A list rollup rule's quantifiers over the related values (Herhangi biri, Hepsi, Hiçbiri). */
+export const ROLLUP_QUANTIFIERS = QUANTIFIERS;
 
 function checkPropertyCondition(props: ReadonlyMap<string, PropertyDef>, raw: Record<string, unknown>, formulaTypes?: FormulaTypes): PropertyCondition {
   const id = raw.property;

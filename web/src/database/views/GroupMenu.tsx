@@ -1,6 +1,8 @@
 import {
   MAX_STORED_GROUP_KEYS,
   validateQuery,
+  type FType,
+  type FormulaTypes,
   type FullView,
   type GroupBy,
   type GroupSettings,
@@ -29,17 +31,38 @@ type Mode = (typeof MODES)[number];
 const DEFAULT_RANGE: NumberRange = { start: 0, end: 1000, step: 100 };
 
 /** The properties a view can group by (the query engine's own check). */
-export function groupableProperties(schema: Schema): PropertyDef[] {
-  return schema.properties.filter((p) => validateQuery(schema, { group_by: { property: p.id } }).ok);
+export function groupableProperties(schema: Schema, types?: FormulaTypes): PropertyDef[] {
+  return schema.properties.filter((p) => validateQuery(schema, { group_by: { property: p.id } }, types).ok);
 }
 
-/** The `by` choices `prop` takes (the first is its default), and whether it groups by number ranges. */
-export function groupModes(schema: Schema, prop: PropertyDef): { modes: Mode[]; range: boolean } {
+/**
+ * The `by` choices `prop` takes (the first is its default), and whether it groups by number ranges.
+ * The engine lets a formula take every mode (its type is known per row); here a formula's result
+ * type (`formulaTypesOf`) narrows them as the engine applies them: a number by ranges, a date by
+ * its date modes, a text by its text modes, anything else by value (review M8).
+ */
+export function groupModes(schema: Schema, prop: PropertyDef, type?: FType): { modes: Mode[]; range: boolean } {
   const fits = (by: GroupBy['by']) => validateQuery(schema, { group_by: { property: prop.id, by } }).ok;
+  if (prop.type === 'formula') {
+    if (type === 'number') return { modes: [], range: true };
+    if (type === 'date') return { modes: DATE_MODES.filter(fits), range: false };
+    if (type === 'text') return { modes: TEXT_MODES.filter(fits), range: false };
+    if (type !== undefined && type !== 'any') return { modes: [], range: false };
+  }
   return { modes: MODES.filter((by) => fits(by)), range: fits(DEFAULT_RANGE) };
 }
+const DATE_MODES: Mode[] = ['relative', 'day', 'week', 'month', 'year'];
+const TEXT_MODES: Mode[] = ['exact', 'alphabet'];
 
 const isRange = (by: GroupBy['by']): by is NumberRange => !!by && typeof by === 'object';
+
+/** A number-range group's bounds from its key ('below', 'above' or the bucket's start), for a group not in the last read (a hidden one). */
+function rangeValue(key: string, r: NumberRange): { start: number | null; end: number | null } | undefined {
+  if (key === 'below') return { start: null, end: r.start };
+  if (key === 'above') return { start: r.end, end: null };
+  const lo = Number(key);
+  return Number.isFinite(lo) ? { start: lo, end: Math.min(Number((lo + r.step).toPrecision(12)), r.end) } : undefined;
+}
 
 /** A group's name as the menu (and the views that draw groups) show it. */
 export function groupLabel(
@@ -128,6 +151,8 @@ export function GroupMenu(props: {
   anchor: Anchor;
   view: FullView;
   schema: Schema;
+  /** The formulas' result types (`formulaTypesOf`). */
+  types?: FormulaTypes;
   /** The groups the view's last read showed (hidden ones are not among them). */
   groups: readonly QueryGroup[];
   names: Readonly<Record<string, string>>;
@@ -140,14 +165,17 @@ export function GroupMenu(props: {
   const people = usePeople();
   const titles = useTitles();
   const { view, schema } = props;
-  const groupable = groupableProperties(schema);
+  const groupable = groupableProperties(schema, props.types);
   const byId = new Map(schema.properties.map((p) => [p.id, p]));
   const prop = view.group_by ? byId.get(view.group_by.property) : undefined;
   const settings = view.group_settings;
   const setSettings = (patch: Partial<GroupSettings>) => props.onPatch({ group_settings: { ...settings, ...patch } });
-  const modes = prop ? groupModes(schema, prop) : { modes: [], range: false };
+  const modes = prop ? groupModes(schema, prop, props.types?.get(prop.id)) : { modes: [], range: false };
   const by = view.group_by?.by;
-  const label = (key: string, value?: unknown) => (prop ? groupLabel(m, locale, prop, by, { key, value }, people, props.names, titles) : key);
+  const range = modes.range ? (isRange(by) ? by : DEFAULT_RANGE) : null;
+  // A hidden group has no value from the last read: a range bucket's bounds come from its key (review M8).
+  const label = (key: string, value?: unknown) =>
+    prop ? groupLabel(m, locale, prop, by, { key, value: value ?? (range ? rangeValue(key, range) : undefined) }, people, props.names, titles) : key;
   const hidden = new Set(settings.hidden);
   const shownGroups = props.groups.filter((x) => !hidden.has(x.key));
 

@@ -141,7 +141,10 @@ test('an advanced filter (Etiketler contains Acil) or (Sayı > 10 and Tarih this
   await expect(group.nth(1).getByTestId('db-filter-join')).toHaveValue('and');
 
   const week = thisWeek();
-  const want = Array.from({ length: VIEWS_ROWS }, (_, i) => rowValues(i)).filter((r) => r.etiketler.includes('acil') || (r.sayi > 10 && week.has(r.tarih))).length;
+  const all = Array.from({ length: VIEWS_ROWS }, (_, i) => rowValues(i));
+  const want = all.filter((r) => r.etiketler.includes('acil') || (r.sayi > 10 && week.has(r.tarih))).length;
+  // The fixture's days always hold this week, so the nested "and" group adds rows to "Acil" alone (review M1).
+  expect(want).toBeGreaterThan(all.filter((r) => r.etiketler.includes('acil')).length);
   await expect.poll(() => lastTotal(owner)).toBe(want);
   await owner.keyboard.press('Escape');
   await expect(owner.getByTestId('db-filter-advanced-chip')).toHaveText('3 kural');
