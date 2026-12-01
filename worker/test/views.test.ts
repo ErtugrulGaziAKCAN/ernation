@@ -180,11 +180,11 @@ describe('view reads', () => {
     const [table] = (await getDb(ali, db)).views;
     const saved = await viewOps(ali, db, [{ op: 'add', view: { type: 'board', name: 'Pano', filter, group_by: { property: proje }, group_settings } }]);
     // The owner sees the pages they can see; an id of no page reads "hidden" for everyone, as a hidden one does.
-    const forAli = { or: [filter.or[0], filter.or[1], { ...filter.or[2], value: 'hidden' }] };
+    const forAli = { or: [filter.or[0], filter.or[1], { ...filter.or[2], value: 'hidden:0' }] };
     expect(saved.views[1]).toMatchObject({ filter: forAli, group_settings });
     expect((await getDb(ali, db)).views[1]).toMatchObject({ filter: forAli, group_settings });
-    // A member who cannot see the page: "hidden", the group key dropped.
-    const masked = { or: [{ property: proje, condition: 'contains', value: 'hidden' }, { property: proje, condition: 'contains', value: open_!.id }, { property: proje, condition: 'contains', value: 'hidden' }] };
+    // A member who cannot see the page: numbered "hidden" slots (P5-R59), the group key dropped.
+    const masked = { or: [{ property: proje, condition: 'contains', value: 'hidden:0' }, { property: proje, condition: 'contains', value: open_!.id }, { property: proje, condition: 'contains', value: 'hidden:1' }] };
     const res = await send('GET', `/api/databases/${db}`, bea);
     const text = await res.text();
     expect(text).not.toContain(secret!.id);
@@ -339,20 +339,22 @@ describe('fix round 1 (review I1–I3, M2, M3)', () => {
       expect(res.status, text).toBe(200);
       return { text, view: (JSON.parse(text).database as DbBody).views[1]! };
     };
-    const hide = (i: number, c: Record<string, any>) => (c.rollup ? { ...c, rollup: { ...c.rollup, value: 'hidden' } } : { ...c, value: 'hidden' });
+    // The masked values are numbered in filter order (P5-R59): `n` is the rule's place among those masked.
+    const hide = (n: number, c: Record<string, any>) => (c.rollup ? { ...c, rollup: { ...c.rollup, value: `hidden:${n}` } } : { ...c, value: `hidden:${n}` });
+    const masking = (at: number[]) => ({ and: filter.and.map((c, i) => (at.includes(i) ? hide(at.indexOf(i), c) : c)) });
     // The owner sees the pages they see; an id of nothing reads "hidden".
-    expect((await viewOf(ali)).view.filter).toEqual({ and: filter.and.map((c, i) => (i === 1 ? hide(i, c) : c)) });
+    expect((await viewOf(ali)).view.filter).toEqual(masking([1]));
     // A member: the secret project hidden in the formula, the rollup and the group keys; dan is listable.
     const member = await viewOf(bea);
     expect(member.text).not.toContain(secret);
     expect(member.text).not.toContain(gone);
-    expect(member.view.filter).toEqual({ and: filter.and.map((c, i) => (i === 0 || i === 1 || i === 3 ? hide(i, c) : c)) });
+    expect(member.view.filter).toEqual(masking([0, 1, 3]));
     expect(member.view.group_settings).toMatchObject({ hidden: [], manual: [open] });
     // A guest cannot list dan (not on their pages): dan reads "hidden" too, as an unknown id would.
     const guest = await viewOf(misafir);
     expect(guest.text).not.toContain(secret);
     expect(guest.text).not.toContain(dan.id);
-    expect(guest.view.filter).toEqual({ and: filter.and.map((c, i) => (i === 2 ? c : hide(i, c))) });
+    expect(guest.view.filter).toEqual(masking(filter.and.map((_, i) => i).filter((i) => i !== 2)));
     expect(guest.view.group_settings).toMatchObject({ hidden: [], manual: [open] });
   });
 
@@ -365,7 +367,7 @@ describe('fix round 1 (review I1–I3, M2, M3)', () => {
       const text = await res.text();
       expect(res.status, text).toBe(200);
       expect(text).not.toContain(secret);
-      expect((JSON.parse(text).views as FullView[])[1]!.filter).toEqual({ property: proje, condition: 'contains', value: 'hidden' });
+      expect((JSON.parse(text).views as FullView[])[1]!.filter).toEqual({ property: proje, condition: 'contains', value: 'hidden:0' });
     }
     expect((await getDb(ali, db)).views[1]!.filter).toEqual({ property: proje, condition: 'contains', value: secret });
   });
@@ -399,13 +401,50 @@ describe('fix round 1 (review I1–I3, M2, M3)', () => {
       const text = await res.text();
       expect(res.status, text).toBe(200);
       expect(text).not.toContain(secret);
-      expect((JSON.parse(text).views as FullView[])[1]!.filter).toEqual({ or: [{ property: proje, condition: 'contains', value: 'hidden' }, filter.or[1], { property: 'title', condition: 'contains', value: 'yeni' }] });
+      expect((JSON.parse(text).views as FullView[])[1]!.filter).toEqual({ or: [{ property: proje, condition: 'contains', value: 'hidden:0' }, filter.or[1], { property: 'title', condition: 'contains', value: 'yeni' }] });
       const kept = await read();
       expect(kept.filter).toEqual({ or: [...filter.or, { property: 'title', condition: 'contains', value: 'yeni' }] });
       expect(kept.group_settings).toMatchObject({ hidden: [secret], manual: [other, open, secret] });
     }
     // A new view with a literal "hidden" stays "hidden" for the owner too.
     expect((await getDb(ali, db)).views[2]!.filter).toEqual({ property: proje, condition: 'contains', value: 'hidden' });
+  });
+
+  it("a member's save gives each masked rule its own id: delete the first of two, then the second; reorder; nest (P5-R59)", async () => {
+    const { db, target, open, secret, schema } = await fixture();
+    const proje = pid(schema, 'Proje');
+    const [second] = await rows(ali, target, [{ title: 'İkinci gizli' }]);
+    await ownAcl(second!.id, [[ali, 'full']]);
+    const rule = (value: string) => ({ property: proje, condition: 'contains', value });
+    const id = (await viewOps(ali, db, [{ op: 'add', view: { type: 'table', name: 'İki gizli', filter: { or: [rule(secret), rule(second!.id), rule(open)] } } }])).views[1]!.id;
+    const stored = async () => JSON.parse((await dbRow(db))!.views)[1].filter;
+    const seen = async () => (await getDb(can, db)).views[1]!.filter as { or: unknown[] };
+    const save = async (filter: unknown) => {
+      const res = await send('PATCH', `/api/databases/${db}/views`, can, { ops: [{ op: 'update', id, patch: { filter } }] });
+      const text = await res.text();
+      expect(res.status, text).toBe(200);
+      expect(text).not.toMatch(new RegExp(`${secret}|${second!.id}`));
+    };
+
+    // Delete the first of the two hidden rules: the second keeps its own id; then delete that one too.
+    let masked = await seen();
+    expect(masked.or).toEqual([rule('hidden:0'), rule('hidden:1'), rule(open)]);
+    await save({ or: [masked.or[1], masked.or[2]] });
+    expect(await stored()).toEqual({ or: [rule(second!.id), rule(open)] });
+    masked = await seen();
+    expect(masked.or).toEqual([rule('hidden:0'), rule(open)]);
+    await save({ or: [masked.or[1]] });
+    expect(await stored()).toEqual({ or: [rule(open)] });
+    expect(JSON.stringify(await getDb(ali, db))).not.toMatch(new RegExp(`${secret}|${second!.id}`));
+
+    // Again with both: reorder, then nest one into a group; each keeps its own id.
+    await viewOps(ali, db, [{ op: 'update', id, patch: { filter: { or: [rule(secret), rule(second!.id), rule(open)] } } }]);
+    masked = await seen();
+    await save({ or: [masked.or[2], masked.or[1], masked.or[0]] });
+    expect(await stored()).toEqual({ or: [rule(open), rule(second!.id), rule(secret)] });
+    masked = await seen();
+    await save({ or: [masked.or[0], { and: [masked.or[1]] }, masked.or[2]] });
+    expect(await stored()).toEqual({ or: [rule(open), { and: [rule(second!.id)] }, rule(secret)] });
   });
 
   it('a schema op that prunes a view set sends a views notice (review M2)', async () => {
@@ -496,7 +535,7 @@ describe('fix round 3 (P5-R43: masking independent of type and grouping; review 
     const filter = { and: [{ property: kisi, condition: 'contains', value: dan.id }] };
     const id = (await viewOps(ali, db, [{ op: 'add', view: { type: 'table', name: 'Dan', filter } }])).views[1]!.id;
     const masked = (await getDb(misafir, db)).views[1]!;
-    expect(masked.filter).toEqual({ and: [{ property: kisi, condition: 'contains', value: 'hidden' }] });
+    expect(masked.filter).toEqual({ and: [{ property: kisi, condition: 'contains', value: 'hidden:0' }] });
     const res = await send('PATCH', `/api/databases/${db}/views`, misafir, { ops: [{ op: 'update', id, patch: { filter: masked.filter, name: 'Dan (misafir)' } }] });
     const text = await res.text();
     expect(res.status, text).toBe(200);

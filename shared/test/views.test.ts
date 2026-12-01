@@ -263,7 +263,7 @@ describe('pruneViews', () => {
 });
 
 describe('hidden page ids', () => {
-  it('maskHiddenIds turns a relation condition value into "hidden" and drops a hidden group key', () => {
+  it('maskHiddenIds turns a relation condition value into a numbered "hidden" slot and drops a hidden group key', () => {
     const H = '0f9e8d7c-6b5a-4c3d-8e2f-1a0b9c8d7e6f';
     const V = '1a2b3c4d-5e6f-4a1b-9c2d-3e4f5a6b7c8d';
     const PERSON = '2b3c4d5e-6f7a-4b2c-8d3e-4f5a6b7c8d9e';
@@ -277,7 +277,7 @@ describe('hidden page ids', () => {
     // Every id-shaped value counts, whatever the property's type (P5-R43): the reader's own rule (a page they see, a person they may list) decides.
     expect(hiddenPageIds([v, people]).sort()).toEqual([H, V, PERSON].sort());
     const [out, same] = maskHiddenIds([v, people], new Set([H]));
-    expect(out!.filter).toEqual({ or: [{ property: 'proje', condition: 'contains', value: 'hidden' }, { property: 'proje', condition: 'contains', value: V }] });
+    expect(out!.filter).toEqual({ or: [{ property: 'proje', condition: 'contains', value: 'hidden:0' }, { property: 'proje', condition: 'contains', value: V }] });
     expect(out!.group_settings).toEqual({ hidden: [], hide_empty: false, sort: 'manual', manual: [V], colored: true });
     expect(same).toBe(people);
     expect(JSON.stringify(out)).not.toContain(H);
@@ -320,10 +320,50 @@ describe('fix round 1: page-valued formulas and rollups, kept hidden ids, stored
     const [out] = maskHiddenIds([v], new Set([H, H2]));
     expect(JSON.stringify(out)).not.toMatch(new RegExp(`${H}|${H2}`));
     expect(out!.filter).toEqual({ and: [
-      { property: 'sayfa', condition: 'contains', value: 'hidden' },
-      { property: 'liste', condition: 'contains', rollup: { quantifier: 'any', condition: 'equals', value: 'hidden' } },
+      { property: 'sayfa', condition: 'contains', value: 'hidden:0' },
+      { property: 'liste', condition: 'contains', rollup: { quantifier: 'any', condition: 'equals', value: 'hidden:1' } },
       { property: 'kisi', condition: 'equals', value: A },
     ] });
+  });
+
+  describe('a save gives each masked rule back its own stored id (P5-R59)', () => {
+    const X = H;
+    const Y = H2;
+    const rule = (v: string) => ({ property: 'proje', condition: 'contains', value: v });
+    const stored = norm(plan4View({ filter: { or: [rule(X), rule(Y), rule(A)] } }));
+    const unseen = new Set([X, Y]);
+    const masked = maskHiddenIds([stored], unseen)[0]!.filter as { or: Record<string, unknown>[] };
+    const save = (filter: unknown, from = stored) => {
+      const r = applyViewOps(PAGES, [from], [{ op: 'update', id: from.id, patch: { filter } } as ViewOp], newId, PTYPES, unseen);
+      if (!r.ok) throw new Error(JSON.stringify(r));
+      return r.views[0]!;
+    };
+
+    it('two hidden rules on one key: deleting the first keeps the second its own id, then deleting it leaves neither', () => {
+      expect(masked.or.map((c) => c.value)).toEqual(['hidden:0', 'hidden:1', A]);
+      const once = save({ or: [masked.or[1], masked.or[2]] });
+      expect(once.filter).toEqual({ or: [rule(Y), rule(A)] });
+      // The member reads the new set and deletes the remaining hidden rule.
+      const again = maskHiddenIds([once], unseen)[0]!.filter as { or: Record<string, unknown>[] };
+      expect(again.or[0]!.value).toBe('hidden:0');
+      const twice = save({ or: [again.or[1]] }, once);
+      expect(twice.filter).toEqual({ or: [rule(A)] });
+      expect(JSON.stringify(twice)).not.toMatch(new RegExp(`${X}|${Y}`));
+    });
+
+    it('reordered rules keep their ids', () => {
+      expect(save({ or: [masked.or[2], masked.or[1], masked.or[0]] }).filter).toEqual({ or: [rule(A), rule(Y), rule(X)] });
+    });
+
+    it('a rule nested into a group keeps its id; a copied slot takes no second id; a slot whose rule changed key takes none', () => {
+      expect(save({ or: [{ and: [masked.or[1]] }, masked.or[0]] }).filter).toEqual({ or: [{ and: [rule(Y)] }, rule(X)] });
+      expect(save({ or: [masked.or[1], masked.or[1]] }).filter).toEqual({ or: [rule(Y), rule('hidden')] });
+      expect(save({ or: [{ property: 'proje', condition: 'does_not_contain', value: 'hidden:0' }] }).filter).toEqual({ or: [{ property: 'proje', condition: 'does_not_contain', value: 'hidden' }] });
+    });
+
+    it('a plain "hidden" (an older draft) takes the next unclaimed id of its key', () => {
+      expect(save({ or: [rule('hidden'), masked.or[0]] }).filter).toEqual({ or: [rule(Y), rule(X)] });
+    });
   });
 
   it('an update saving the masked filter and group settings keeps the stored hidden ids (P5-R41)', () => {
