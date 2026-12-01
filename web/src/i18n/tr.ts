@@ -518,6 +518,10 @@ export const tr = {
     strip: 'Sekmeler',
     close: 'Sekmeyi kapat',
     add: 'Yeni sekme',
+    pick: 'Yeni sekmede açılacak sayfa',
+    pickPlaceholder: 'Sayfa ara…',
+    recent: 'Son açılanlar',
+    none: 'Sonuç yok',
   },
   page: {
     notFound: 'Sayfa bulunamadı.',

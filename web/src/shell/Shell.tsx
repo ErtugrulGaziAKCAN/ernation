@@ -221,7 +221,7 @@ export function Shell({ user }: { user: User }) {
 
   return (
     <div className="app">
-      <Tabs model={model} />
+      <Tabs model={model} meId={user.id} />
       <DesktopUpdateBar />
       <div className="app-body">
         {!layout.collapsed && model && <Sidebar user={user} model={model} activePageId={active.pageId} />}

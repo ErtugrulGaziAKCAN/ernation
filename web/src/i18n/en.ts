@@ -695,6 +695,10 @@ export const en: Messages = {
     strip: 'Tabs',
     close: 'Close tab',
     add: 'New tab',
+    pick: 'Page to open in a new tab',
+    pickPlaceholder: 'Search pages…',
+    recent: 'Recent',
+    none: 'No results',
   },
   page: {
     notFound: 'Page not found.',
