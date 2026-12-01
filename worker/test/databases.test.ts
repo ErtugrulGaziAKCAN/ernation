@@ -216,6 +216,32 @@ describe('PATCH /api/databases/:id/schema', () => {
     expect(await refusal(await patch(ali, db, [{ op: 'delete', id: 'yok' }]))).toMatchObject({ status: 404, code: 'property_not_found' });
   });
 
+  it('if_schema_version: a matching version writes; a stale one answers 409 schema_conflict with the current schema; leaving it out writes as before (P4-R81)', async () => {
+    const db = (await createDb(ali, await pageFor([[ali, 'edit']]))).page.id;
+    const v0 = (await e.DB.prepare('SELECT version FROM databases WHERE page_id = ?').bind(db).first<number>('version'))!;
+    const add = (name: string) => [{ op: 'add', property: { name, type: 'select', config: { options: [{ name: name + ' 1' }] } } }];
+    // Matching: written, and the answer's version is the next one to send.
+    let res = await send('PATCH', `/api/databases/${db}/schema`, ali, { ops: add('Bir'), if_schema_version: v0 });
+    expect(res.status).toBe(200);
+    const v1 = ((await res.json()) as SchemaOut).version;
+    expect(v1).toBeGreaterThan(v0);
+    // Stale (built on v0): nothing written; the current schema and version come back to rebuild on.
+    res = await send('PATCH', `/api/databases/${db}/schema`, ali, { ops: add('İki'), if_schema_version: v0 });
+    expect(res.status).toBe(409);
+    const body = (await res.json()) as { code: string; error: string; params: { version: number }; current_schema: Schema; version: number };
+    expect(body.code).toBe('schema_conflict');
+    expect(body.error).toBe('Alanlar aynı anda değişti; yeniden deneyin.');
+    expect(body.version).toBe(v1);
+    expect(body.params.version).toBe(v1);
+    expect(body.current_schema.properties.map((p) => p.name)).toEqual(['Ad', 'Bir']);
+    expect((await schemaOf(db)).properties.map((p) => p.name)).toEqual(['Ad', 'Bir']);
+    // Left out: written as before (REST and MCP callers that never send it).
+    expect((await ops(ali, db, add('İki'))).schema.properties.map((p) => p.name)).toEqual(['Ad', 'Bir', 'İki']);
+    // Not a whole number: refused before anything is read.
+    res = await send('PATCH', `/api/databases/${db}/schema`, ali, { ops: add('Üç'), if_schema_version: 'x' });
+    expect(await refusal(res)).toMatchObject({ status: 400, code: 'invalid_request' });
+  });
+
   it('the title property cannot be deleted or retyped; limits and names are checked', async () => {
     const db = (await createDb(ali, await pageFor([[ali, 'edit']]))).page.id;
     expect(await refusal(await patch(ali, db, [{ op: 'delete', id: 'title' }]))).toEqual({ status: 400, code: 'title_property_fixed' });

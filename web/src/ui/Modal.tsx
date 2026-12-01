@@ -2,7 +2,7 @@ import { X } from 'lucide-react';
 import { useEffect, useRef, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
 import { useT } from '../i18n';
-import { inLaterLayer, isTopLayer } from './layers';
+import { inLaterLayer, isTopLayer, tabbables } from './layers';
 import { tabWrap } from './menu-keys';
 import './layers.css';
 import './modal.css';
@@ -32,7 +32,7 @@ export function Modal(props: { label: string; onClose: () => void; className?: s
         close.current();
       } else if (e.key === 'Tab') {
         const dialog = layer.querySelector<HTMLElement>('[role="dialog"]')!;
-        const controls = focusables(dialog);
+        const controls = tabbables(dialog);
         const to = tabWrap(e.shiftKey, controls.indexOf(document.activeElement as HTMLElement), controls.length);
         if (to === null) return;
         e.preventDefault();
@@ -76,9 +76,3 @@ export function Modal(props: { label: string; onClose: () => void; className?: s
   );
 }
 
-const FOCUSABLE = 'a[href], button:not(:disabled), input:not(:disabled), textarea:not(:disabled), select:not(:disabled), [tabindex]:not([tabindex="-1"])';
-
-/** The controls Tab reaches inside `el`, in order (hidden ones left out). */
-function focusables(el: HTMLElement): HTMLElement[] {
-  return [...el.querySelectorAll<HTMLElement>(FOCUSABLE)].filter((c) => c.offsetParent !== null || c === document.activeElement);
-}

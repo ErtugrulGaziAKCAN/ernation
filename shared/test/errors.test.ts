@@ -17,6 +17,8 @@ describe('the error table', () => {
   it('fills {placeholders} from params', () => {
     expect(errorMessage('title_too_long', { max: 2000 })).toBe('Başlık en fazla 2000 karakter olabilir.');
     expect(errorMessage('page_not_found')).toBe('Sayfa bulunamadı.');
+    // A schema edit built on an older version (P4-R81).
+    expect(errorMessage('schema_conflict')).toBe('Alanlar aynı anda değişti; yeniden deneyin.');
   });
 
   it('lists the Google sign-in refusals the login page translates', () => {

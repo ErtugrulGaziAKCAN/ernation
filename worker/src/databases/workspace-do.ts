@@ -202,15 +202,18 @@ export class Workspace extends DurableObject {
     });
   }
 
-  /** PATCH /api/databases/:id/schema: up to 20 schema operations, all or none (schema-ops.ts); formulas and rollups follow. */
-  updateSchema(by: Caller, dbId: string, ops: unknown): Promise<DbResult<{ schema: Schema; views: View[]; version: number }>> {
+  /**
+   * PATCH /api/databases/:id/schema: up to 20 schema operations, all or none (schema-ops.ts); formulas and rollups follow.
+   * `ifVersion`: the databases.version the edit was built on; another answers 409 schema_conflict (P4-R81).
+   */
+  updateSchema(by: Caller, dbId: string, ops: unknown, ifVersion?: number): Promise<DbResult<{ schema: Schema; views: View[]; version: number }>> {
     return this.lock(async () => {
       let written: { id: string; schema: Schema }[] = [];
       // A formula or rollup a change_type converts is read as the actor reads it (P4-R68); that
       // read's catch-up shares the call's context, so what it moved is announced too.
       const ctx = this.rowsCtx();
       const view = actorView(ctx, by, dbId);
-      const r = await updateSchema(this.d1, this.cache, by, dbId, ops, (w) => (written = w), view);
+      const r = await updateSchema(this.d1, this.cache, by, dbId, ops, (w) => (written = w), view, ifVersion);
       if (!r.ok || written.length === 0) {
         this.announce(ctx);
         return r;

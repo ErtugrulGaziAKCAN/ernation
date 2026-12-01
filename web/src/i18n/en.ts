@@ -219,6 +219,7 @@ export const en: Messages = {
     not_a_row: 'This page is not a database row.',
     relation_target_not_found: 'The related page wasn’t found.',
     formula_cycle: 'The formula “{property}” refers back to itself (a cycle).',
+    schema_conflict: 'The properties changed at the same time; try again.',
     conversion_restricted: '“{property}” can’t become a property with options: it reaches rows, databases or people you can’t see.',
     invalid_filter: 'The filter isn’t valid.',
     invalid_sort: 'The sort isn’t valid.',
@@ -1223,7 +1224,7 @@ export const en: Messages = {
       empty: 'No saved versions yet. Versions are saved 2 minutes after a change and every 10 minutes while changes continue.',
       preview: (date: string) => `The version of ${date} (read-only)`,
       conversion: (property: string) => `This version gives “${property}” another type; it can’t be restored while some rows aren’t yours to edit.`,
-      limited: (max: number, minutes: number) => `You can restore this database at most ${max} times an hour; try again in ${minutes} minutes.`,
+      limited: (max: number, minutes: number) => `You can restore this database at most ${max} times an hour; try again in ${minutes === 1 ? '1 minute' : `${minutes} minutes`}.`,
     },
   },
   desktopUpdate: {

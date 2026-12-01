@@ -6,6 +6,7 @@ import { closeHistory, useHistoryOpen, usePageState } from '../page/page-state';
 import type { CellCtx } from './cells';
 import { DatabaseHistory, DatabasePreview, type ShownVersion } from './DatabaseHistory';
 import type { DbEdit } from './PropertyMenu';
+import { createSchemaEdit } from './schema-edit';
 import { usePeople } from './cells/PeopleCell';
 import { rememberTitles, useTitles } from './cells/RelationCell';
 import { createDbStore, DraftContext, useDbState, viewerZone } from './db-store';
@@ -61,28 +62,33 @@ export function DatabaseView({ page }: { page: TreePage }) {
   const live = !detail?.trashed_at;
   const canEditSchema = !!info && live && (info.level === 'edit' || info.level === 'full') && !info.locked;
   const schema = info?.schema;
+  // One schema writer per database for the page's life: its last save and its queue outlive renders.
+  const schemaEdit = useMemo(
+    () =>
+      createSchemaEdit({
+        patch: (ops, ifVersion) => api.patchSchema(page.id, ops, ifVersion),
+        store: () => {
+          const i = store.getState().info;
+          return i ? { schema: i.schema, version: i.version } : null;
+        },
+        refresh: () => store.refresh({ schema: true }),
+        seen: () => store.getState().seenVersion,
+        read: () => api.database(page.id).then((d) => ({ schema: d.schema, version: d.version })),
+      }),
+    [page.id, store],
+  );
   const edit = useMemo((): DbEdit | null => {
     if (!canEditSchema || !schema) return null;
     return {
       id: page.id,
       title: page.title,
       schema,
-      latest: () => store.getState().info?.schema ?? schema,
-      async apply(ops) {
-        // Only the PATCH's refusal is the caller's error: once it answered, the change is saved,
-        // and a re-read that fails shows as the table's stale notice, never as a save error.
-        const r = await api.patchSchema(page.id, ops);
-        try {
-          // A re-read already in flight may predate the change: read again until the store holds it.
-          for (let i = 0; i < 3 && (store.getState().info?.version ?? 0) < r.version; i++) await store.refresh({ schema: true });
-        } catch {
-          // reported by the store (db-stale)
-        }
-        return r.schema ?? null;
-      },
+      latest: () => schemaEdit.newest()?.schema ?? schema,
+      apply: schemaEdit.apply,
+      enqueue: schemaEdit.enqueue,
       countRows: (filter) => api.queryDatabase(page.id, { filter, page_size: 1, properties: [] }).then((q) => q.total),
     };
-  }, [canEditSchema, schema, page.id, page.title, store]);
+  }, [canEditSchema, schema, page.id, page.title, schemaEdit]);
 
   if (state.status === 'error') {
     return (

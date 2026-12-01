@@ -1,7 +1,7 @@
 import { Check } from 'lucide-react';
 import { useLayoutEffect, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
-import { inLaterLayer, isTopLayer } from './layers';
+import { inLaterLayer, isTopLayer, tabbables } from './layers';
 import { menuMove, tabWrap } from './menu-keys';
 import './layers.css';
 
@@ -83,7 +83,7 @@ export function Popover(props: {
     if (!ref.current || !ref.current.contains(e.target as Node)) return;
     if (role !== 'menu') {
       if (e.key !== 'Tab' || e.defaultPrevented) return;
-      const controls = focusables(ref.current);
+      const controls = tabbables(ref.current);
       const to = tabWrap(e.shiftKey, controls.indexOf(document.activeElement as HTMLElement), controls.length);
       if (to === null) return;
       e.preventDefault();
@@ -169,13 +169,6 @@ export function MenuItem(props: {
       {kind !== 'item' && <span className="menu-check">{checked && <Check size={16} />}</span>}
     </button>
   );
-}
-
-const FOCUSABLE = 'a[href], button:not(:disabled), input:not(:disabled), textarea:not(:disabled), select:not(:disabled), [tabindex]:not([tabindex="-1"])';
-
-/** The controls Tab reaches inside `el`, in order (a hidden part's left out). */
-function focusables(el: HTMLElement): HTMLElement[] {
-  return [...el.querySelectorAll<HTMLElement>(FOCUSABLE)].filter((c) => c.tabIndex >= 0 && !c.closest('[hidden], [inert]'));
 }
 
 /** The enabled menu items of a menu, in order. */

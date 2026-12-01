@@ -81,7 +81,7 @@ const UNTITLED = 'Adsız';
 
 /** The HTTP status of a schema refusal (Task 1's codes). */
 export function schemaStatus(code: ErrorCode): number {
-  if (code === 'property_name_taken' || code === 'unique_id_exists' || code === 'unique_id_prefix_taken' || code === 'page_locked' || code === 'conversion_restricted') return 409;
+  if (code === 'property_name_taken' || code === 'unique_id_exists' || code === 'unique_id_prefix_taken' || code === 'page_locked' || code === 'conversion_restricted' || code === 'schema_conflict') return 409;
   if (code === 'property_not_found' || code === 'page_not_found') return 404;
   if (code === 'forbidden') return 403;
   return 400;
@@ -227,6 +227,7 @@ export type ActorView = {
  * entries of every database written are updated in place (P4-R31). `onWritten` gets the
  * databases written with their new schemas (the DO recomputes their formulas and rollups).
  * `view`: the actor's masking of computed values a `change_type` converts; without it they convert as empty.
+ * `ifVersion`: the databases.version the caller built the ops on; another answers 409 schema_conflict.
  */
 export async function updateSchema(
   d1: D1Database,
@@ -236,6 +237,7 @@ export async function updateSchema(
   rawOps: unknown,
   onWritten?: (written: { id: string; schema: Schema }[]) => void,
   view?: ActorView,
+  ifVersion?: number,
 ): Promise<DbResult<{ schema: Schema; views: View[]; version: number }>> {
   const list = parseOps(rawOps);
   if (!UUID.test(dbId)) return refuse(404, 'page_not_found');
@@ -352,6 +354,12 @@ export async function updateSchema(
   if (access.page.kind !== 'database' || !self) return refuse(400, 'not_a_database');
   if (rankOf(access.level) < EDIT) return refuse(403, 'forbidden');
   if (access.page.locked) return refuse(409, 'page_locked');
+  // Built on another version (P4-R81): nothing is written; the current schema comes back to rebuild
+  // the edit on. Checked inside the DO's lock, which every schema and row write of the database takes.
+  if (ifVersion !== undefined && self.version !== ifVersion) {
+    const current = workOf({ ...self, r: rankOf(access.level) });
+    return { ...refuse(409, 'schema_conflict', { version: self.version }), extra: { current_schema: current.schema, version: self.version } };
+  }
 
   const work = new Map<string, Work>();
   const A = workOf({ ...self, r: rankOf(access.level) });

@@ -290,8 +290,13 @@ export const api = {
   database: (id: string) => request<{ database: DatabaseInfo }>('GET', `/api/databases/${id}`).then((r) => r.database),
   queryDatabase: (id: string, body: QueryBody) => request<QueryResult>('POST', `/api/databases/${id}/query`, body),
   createRows: (id: string, rows: NewRow[]) => request<{ rows: DbRow[] }>('POST', `/api/databases/${id}/rows`, { rows }).then((r) => r.rows),
-  /** Schema ops (PATCH /api/databases/:id/schema), `edit` on the database: the new schema and views. */
-  patchSchema: (id: string, ops: unknown[]) => request<{ schema: Schema; views: DbView[]; version: number }>('PATCH', `/api/databases/${id}/schema`, { ops }),
+  /**
+   * Schema ops (PATCH /api/databases/:id/schema), `edit` on the database: the new schema and views.
+   * `ifVersion`: the databases.version the ops were built on; another answers 409 schema_conflict
+   * with `current_schema` and `version` in the error body (P4-R81).
+   */
+  patchSchema: (id: string, ops: unknown[], ifVersion?: number) =>
+    request<{ schema: Schema; views: DbView[]; version: number }>('PATCH', `/api/databases/${id}/schema`, ifVersion === undefined ? { ops } : { ops, if_schema_version: ifVersion }),
   /** A database's versions (GET /api/pages/:id/history, `edit`), newest first; `before`: the `next` of the page before. */
   dbHistory: (id: string, before?: number | null) =>
     request<{ versions: HistoryRow[]; next: number | null }>('GET', `/api/pages/${id}/history${before ? `?before=${before}` : ''}`),

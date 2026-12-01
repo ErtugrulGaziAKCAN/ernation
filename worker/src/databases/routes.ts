@@ -116,7 +116,10 @@ databases.patch('/:id/schema', async (c) => {
   const id = c.req.param('id');
   const input = await body(c);
   if (!UUID.test(id)) fail(404, 'page_not_found');
-  return c.json(unwrap(await workspace(c.env).updateSchema(callerOf(me), id, input.ops)));
+  // Optional precondition (P4-R81): the databases.version the edit was built on.
+  const want = input.if_schema_version;
+  if (want !== undefined && (typeof want !== 'number' || !Number.isSafeInteger(want) || want < 0)) fail(400, 'invalid_request');
+  return c.json(unwrap(await workspace(c.env).updateSchema(callerOf(me), id, input.ops, want as number | undefined)));
 });
 
 /**

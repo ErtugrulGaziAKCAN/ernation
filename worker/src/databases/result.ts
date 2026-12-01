@@ -1,5 +1,6 @@
 import type { ErrorCode, ErrorParams } from '@ernation/shared';
-import { fail } from '../auth/http';
+import { HTTPException } from 'hono/http-exception';
+import { errorBody, fail } from '../auth/http';
 import { PropertiesConflict } from '../content/content';
 
 // What a Workspace DO method answers: a value, or a refusal the Worker turns into its HTTP error.
@@ -18,12 +19,19 @@ export function refuse(status: number, code: ErrorCode, params?: ErrorParams): {
 
 /**
  * The value, or the refusal thrown as the Worker's JSON error (`fail`); a properties conflict
- * (`page_conflict` with `extra.current_properties`) is thrown as PropertiesConflict.
+ * (`page_conflict` with `extra.current_properties`) is thrown as PropertiesConflict, a schema
+ * conflict with its `extra` (`current_schema`, `version`) in the body.
  */
 export function unwrap<T>(r: DbResult<T>): T {
   if (r.ok) return r.value;
   if (r.code === 'page_conflict' && r.extra && 'current_properties' in r.extra && typeof r.params?.edited_at === 'number') {
     throw new PropertiesConflict(r.params.edited_at, r.extra.current_properties as Record<string, unknown>);
+  }
+  // A schema conflict carries the current schema and version to rebuild on (P4-R81).
+  if (r.code === 'schema_conflict' && r.extra) {
+    throw new HTTPException(409, {
+      res: new Response(JSON.stringify({ ...errorBody(r.code, r.params), ...r.extra }), { status: 409, headers: { 'content-type': 'application/json; charset=UTF-8' } }),
+    });
   }
   return fail(r.status, r.code, { ...(r.params ? { params: r.params } : {}), ...(r.headers ? { headers: r.headers } : {}) });
 }

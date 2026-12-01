@@ -14,3 +14,23 @@ export function inLaterLayer(el: HTMLElement, target: EventTarget | null): boole
   const layer = target instanceof Element ? target.closest('[data-layer]') : null;
   return !!layer && layer !== el && !!(el.compareDocumentPosition(layer) & Node.DOCUMENT_POSITION_FOLLOWING);
 }
+
+const FOCUSABLE = 'a[href], button:not(:disabled), input:not(:disabled), textarea:not(:disabled), select:not(:disabled), [tabindex]:not([tabindex="-1"])';
+
+/** True when nothing from `el` up to `root` hides it (`hidden`, `inert`, display:none, visibility hidden). */
+function shown(el: HTMLElement, root: HTMLElement): boolean {
+  for (let e: HTMLElement | null = el; e && e !== root.parentElement; e = e.parentElement) {
+    if (e.hidden || e.inert) return false;
+    const cs = getComputedStyle(e);
+    if (cs.display === 'none' || (e === el && cs.visibility === 'hidden')) return false;
+  }
+  return true;
+}
+
+/**
+ * The controls Tab reaches inside a layer, in order (a focus trap's list, Modal and Popover): a
+ * control hidden by CSS or an attribute is left out, so the wrap never aims at one (P4-R81 N5).
+ */
+export function tabbables(root: HTMLElement): HTMLElement[] {
+  return [...root.querySelectorAll<HTMLElement>(FOCUSABLE)].filter((c) => c.tabIndex >= 0 && shown(c, root));
+}

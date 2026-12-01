@@ -1,11 +1,12 @@
 import type { DateConfig, NumberConfig, PropertyDef, PropertyType, Schema } from '@ernation/shared';
 import { ChevronRight, Sigma, Trash2 } from 'lucide-react';
 import { useEffect, useId, useRef, useState } from 'react';
-import { api } from '../api';
+import { api, ApiError } from '../api';
 import { errorText, useT } from '../i18n';
 import { Popover } from '../ui/Popover';
 import { startConfig, TYPE_ICONS, TYPE_ORDER, TypePicker } from './AddProperty';
 import { ConfirmDialog } from './ConfirmDialog';
+import { MAX_SCHEMA_RETRIES, type SchemaEditBuild } from './schema-edit';
 import { DateSettings } from './DateSettings';
 import { FormulaEditor } from './FormulaEditor';
 import { NumberSettings } from './NumberSettings';
@@ -33,17 +34,20 @@ export type SchemaOp =
   | { op: 'move'; id: string; after: string | null };
 
 /**
- * The database the menus edit: its schema as rendered; `latest()`, the schema the store holds now;
- * `apply`, which sends ops and resolves with the new schema once the table holds it (it throws the
- * server's refusal, never a failed re-read after a saved change); `countRows`, how many rows the
- * reader sees that match a filter.
+ * The database the menus edit: its schema as rendered; `latest()`, the newest schema this window
+ * knows (the store's, or the last save's answer); `apply` (schema-edit.ts), which sends ops built
+ * on that schema with its version, rebuilds them on a conflict, and resolves with the new schema
+ * once the table holds it (it throws the server's refusal, never a failed re-read after a saved
+ * change); `enqueue`, edits one after another; `countRows`, how many rows the reader sees that
+ * match a filter.
  */
 export type DbEdit = {
   id: string;
   title: string;
   schema: Schema;
   latest(): Schema;
-  apply(ops: SchemaOp[]): Promise<Schema | null>;
+  apply(build: SchemaEditBuild): Promise<Schema | null>;
+  enqueue<T>(fn: () => Promise<T>): Promise<T>;
   countRows(filter: object): Promise<number>;
 };
 
@@ -65,30 +69,29 @@ export function PropertyMenu(props: { anchor: HTMLElement; prop: PropertyDef; db
   const [formula, setFormula] = useState(!!props.openFormula && prop.type === 'formula');
   const title = prop.type === 'title';
 
-  const apply = async (ops: Parameters<DbEdit['apply']>[0]) => {
+  const apply = async (build: SchemaEditBuild) => {
     setError(null);
     try {
-      await db.apply(ops);
+      await db.apply(build);
       return true;
     } catch (e) {
       setError(errorText(e));
       return false;
     }
   };
-  const update = (config: object) => void apply([{ op: 'update', id: prop.id, config }]);
-  // Option edits are deltas applied, one after another, to the options the store holds when each
-  // is sent (another person's option added meanwhile stays); a refused one is undone (M2).
-  const optionQueue = useRef<Promise<unknown>>(Promise.resolve());
-  const editOptions = (edit: OptionEdit): Promise<boolean> => {
-    const run = optionQueue.current.then(async () => {
-      const latest = db.latest().properties.find((p) => p.id === prop.id);
-      if (!latest || (latest.type !== 'select' && latest.type !== 'multi_select' && latest.type !== 'status')) return false;
-      return apply([{ op: 'update', id: prop.id, config: configOf(applyOptionEdit(modelOf(latest), edit)) }]);
-    });
-    optionQueue.current = run;
-    return run;
-  };
-
+  // Settings saves run one after another (a colour picked with the arrows arrives in order, N3).
+  const update = (config: object) => void db.enqueue(() => apply([{ op: 'update', id: prop.id, config }]));
+  // Option edits are deltas built, one after another, on the newest options this window knows
+  // (P4-R79 M2, P4-R81): another person's option added meanwhile stays, the queue never undoes its
+  // own earlier edit, and a save built on an old version is rebuilt on the current one.
+  const editOptions = (edit: OptionEdit): Promise<boolean> =>
+    db.enqueue(() =>
+      apply((schema) => {
+        const latest = schema.properties.find((p) => p.id === prop.id);
+        if (!latest || (latest.type !== 'select' && latest.type !== 'multi_select' && latest.type !== 'status')) return null;
+        return [{ op: 'update', id: prop.id, config: configOf(applyOptionEdit(modelOf(latest), edit)) }];
+      }),
+    );
   // The name is saved when it changed, also when the menu closes without Enter or a blur.
   const sentName = useRef(prop.name);
   const commitName = () => {
@@ -263,9 +266,20 @@ function RelationMenu({ prop, db, update }: { prop: Extract<PropertyDef, { type:
       value={value}
       existing={{ partner }}
       onChange={(next) => next.limit !== value.limit && update({ limit: next.limit })}
-      onRenamePartner={async (name) => {
-        // The other side lives in the related database: renamed there (`edit` on it).
-        if (partner) await api.patchSchema(prop.config.target, [{ op: 'update', id: partner, name }]);
+      onRenamePartner={async (name, version) => {
+        // The other side lives in the related database: renamed there (`edit` on it), built on the
+        // version read; a rename stays the same op on a newer one (P4-R81).
+        if (!partner) return;
+        for (let attempt = 0; ; attempt++) {
+          try {
+            await api.patchSchema(prop.config.target, [{ op: 'update', id: partner, name }], version);
+            return;
+          } catch (e) {
+            const now = e instanceof ApiError && e.code === 'schema_conflict' ? e.body?.version : undefined;
+            if (typeof now !== 'number' || attempt >= MAX_SCHEMA_RETRIES) throw e;
+            version = now;
+          }
+        }
       }}
     />
   );

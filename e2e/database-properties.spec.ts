@@ -365,6 +365,8 @@ test('a two-way relation to Projeler and a sum rollup: changing a project\'s num
   // The other side is on Proje Bütçeleri, named after this database.
   expect((await schemaOf(projects.page.id)).find((p) => p.type === 'relation')).toMatchObject({ name: 'İş Listesi', config: { partner: relation.id } });
   await apiIn(owner, 'PATCH', `/api/pages/${task}/properties`, { values: { [relation.id]: [a, b] } });
+  // The table has heard of that write before the next schema edit (its version is then the one to build on).
+  await expect(cell(task!, relation.id)).toContainText('Site');
 
   // A second two-way relation to the same database: the other side's name is taken, so the server
   // numbers it (I1); a name typed for the other side is used as it is.

@@ -73,7 +73,7 @@ export function RelationSettings(props: {
   oneWay?: boolean;
   onChange(next: RelationDraft): void;
   /** Renames an existing relation's other side (in the related database); throws the server's refusal. */
-  onRenamePartner?(name: string): Promise<void>;
+  onRenamePartner?(name: string, version: number): Promise<void>;
 }) {
   const m = useT();
   const r = m.database.relation;
@@ -100,7 +100,7 @@ export function RelationSettings(props: {
     sent.current = next;
     setRenameError(null);
     try {
-      await props.onRenamePartner(next);
+      await props.onRenamePartner(next, typeof partnerInfo === 'object' ? partnerInfo.version : 0);
     } catch (e) {
       sent.current = null;
       setRenameError(errorText(e));

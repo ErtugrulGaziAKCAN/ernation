@@ -65,4 +65,52 @@ describe('Popover focus trap', () => {
     render(false);
     expect(document.activeElement).toBe(anchor);
   });
+
+  it('skips a control hidden with display:none at either end (N5)', () => {
+    act(() =>
+      root.render(
+        <Popover anchor={anchor} onClose={() => {}} label="Ayarlar">
+          <button type="button" style={{ display: 'none' }}>
+            Gizli baş
+          </button>
+          <input aria-label="Ad" autoFocus />
+          <button type="button">Son</button>
+          <div style={{ display: 'none' }}>
+            <button type="button">Gizli son</button>
+          </div>
+        </Popover>,
+      ),
+    );
+    const dialog = document.querySelector('[role="dialog"]')!;
+    const name = dialog.querySelector<HTMLElement>('input')!;
+    const last = [...dialog.querySelectorAll<HTMLElement>('button')].find((b) => b.textContent === 'Son')!;
+    last.focus();
+    expect(tab()).toBe(true);
+    expect(document.activeElement).toBe(name);
+    expect(tab(true)).toBe(true);
+    expect(document.activeElement).toBe(last);
+  });
+});
+
+describe('Modal focus trap', () => {
+  it('skips a control hidden with display:none (N5)', async () => {
+    const { Modal } = await import('../src/ui/Modal');
+    act(() =>
+      root.render(
+        <Modal label="Pencere" onClose={() => {}}>
+          <input aria-label="Ad" />
+          <button type="button">Tamam</button>
+          <button type="button" style={{ display: 'none' }}>
+            Gizli
+          </button>
+        </Modal>,
+      ),
+    );
+    const dialog = document.querySelector<HTMLElement>('[role="dialog"]')!;
+    const ok = [...dialog.querySelectorAll<HTMLElement>('button')].find((b) => b.textContent === 'Tamam')!;
+    ok.focus();
+    expect(tab()).toBe(true);
+    // The first control of the window: its close button in the title bar.
+    expect(document.activeElement).toBe(dialog.querySelector('.modal-close'));
+  });
 });

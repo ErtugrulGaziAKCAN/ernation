@@ -1,6 +1,6 @@
 import { OPTION_COLORS, randomId, type Option, type OptionColor, type PropertyDef, type SelectConfig, type StatusConfig, type StatusGroupId } from '@ernation/shared';
 import { Check, GripVertical, MoreHorizontal, Plus, Trash2 } from 'lucide-react';
-import { useEffect, useId, useRef, useState, type DragEvent, type KeyboardEvent } from 'react';
+import { useEffect, useId, useMemo, useRef, useState, type DragEvent, type KeyboardEvent } from 'react';
 import { useT } from '../i18n';
 import { Popover } from '../ui/Popover';
 import { tagClass } from './cells';
@@ -12,9 +12,10 @@ import { colorKeys, colorName } from './NumberSettings';
 // of the property), delete. A status keeps its three fixed groups (Yapılacak, Sürüyor,
 // Tamamlandı); options move between them by dragging or with the grip's arrows past a group's end,
 // and one option is the default ("Varsayılan") a new row starts with.
-// Each change is an edit (`OptionEdit`): shown here at once, and sent by the menu as the edit
-// applied to the options the store holds when it is sent, so another person's change made
-// meanwhile stays (P4-R79 M2); a refused edit is undone here. The server keeps the ids, so cells
+// Each change is an edit (`OptionEdit`): shown here at once until its save answers, and sent by
+// the menu, one after another, as the edit applied to the newest options known, with the version
+// they came from (P4-R79 M2, P4-R81: a save built on an old version is rebuilt on the current one,
+// so another person's change made meanwhile stays); a refused edit disappears. The server keeps the ids, so cells
 // keep their tags, and clears the cells of a deleted option: a delete asks first, saying how many
 // rows lose it (I2).
 
@@ -101,12 +102,12 @@ export function OptionsEditor(props: {
   const m = useT();
   const o = m.database.options;
   const id = useId();
-  const [model, setModel] = useState<OptionModel>(() => modelOf(prop));
-  const latest = useRef(prop);
-  latest.current = prop;
-  // The server's answer (or another person's change) replaces what this editor shows.
-  const serverKey = JSON.stringify(prop.config);
-  useEffect(() => setModel(modelOf(prop)), [serverKey]); // eslint-disable-line react-hooks/exhaustive-deps
+  // What shows: the property as the store holds it, with the edits whose save has not answered yet
+  // on top (N2: a first edit's answer never hides a second one still on its way). An answered
+  // edit leaves the list: by then the store holds it, or it was refused and is gone.
+  const [pending, setPending] = useState<{ n: number; edit: OptionEdit }[]>([]);
+  const counter = useRef(0);
+  const model = useMemo(() => pending.reduce((m, p) => applyOptionEdit(m, p.edit), modelOf(prop)), [prop, pending]);
   const [adding, setAdding] = useState<StatusGroupId | 'all' | null>(null);
   const [draft, setDraft] = useState('');
   const [editing, setEditing] = useState<{ id: string; anchor: HTMLElement } | null>(null);
@@ -114,10 +115,9 @@ export function OptionsEditor(props: {
   const dragged = useRef<string | null>(null);
 
   const change = (edit: OptionEdit) => {
-    setModel((cur) => applyOptionEdit(cur, edit));
-    void props.onEdit(edit).then((ok) => {
-      if (!ok) setModel(modelOf(latest.current));
-    });
+    const n = ++counter.current;
+    setPending((list) => [...list, { n, edit }]);
+    void props.onEdit(edit).finally(() => setPending((list) => list.filter((p) => p.n !== n)));
   };
   const sections: { group: StatusGroupId | null; ids: string[] }[] = model.groups
     ? model.groups.map((g) => ({ group: g.id, ids: g.option_ids }))
@@ -297,8 +297,7 @@ export function OptionsEditor(props: {
           onCancel={() => setRemoving(null)}
           onConfirm={async () => {
             // A refusal shows in the property menu, which stays open under this window.
-            const ok = await props.onEdit({ k: 'remove', id: removing.option.id });
-            setModel((cur) => (ok ? applyOptionEdit(cur, { k: 'remove', id: removing.option.id }) : modelOf(latest.current)));
+            await props.onEdit({ k: 'remove', id: removing.option.id });
             setRemoving(null);
           }}
         />

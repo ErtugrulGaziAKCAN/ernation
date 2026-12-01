@@ -53,7 +53,10 @@ describe('refusals in the user’s words (M7)', () => {
     const e = new ApiError(429, 'x', 'restore_limited', { max: 10 }, null, null, 125);
     expect(restoreError(e, tr)).toBe('Bu veritabanını bir saatte en çok 10 kez geri yükleyebilirsiniz; 3 dakika sonra yeniden deneyin.');
     expect(restoreError(new ApiError(429, 'x', 'restore_limited', { max: 10 }, null, null, 20), en)).toBe(
-      'You can restore this database at most 10 times an hour; try again in 1 minutes.',
+      'You can restore this database at most 10 times an hour; try again in 1 minute.',
+    );
+    expect(restoreError(new ApiError(429, 'x', 'restore_limited', { max: 10 }, null, null, 600), en)).toBe(
+      'You can restore this database at most 10 times an hour; try again in 10 minutes.',
     );
   });
 
