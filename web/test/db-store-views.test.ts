@@ -439,6 +439,53 @@ describe('db-store views', () => {
     expect(new Set(got).size).toBe(got.length);
   });
 
+  it('a page answer that arrives after a notice re-read landed during its query is dropped (re-review 2, M-b)', async () => {
+    const live = liveServer(ids(400));
+    let hold: ReturnType<typeof deferred<void>> | null = null;
+    const query = vi.fn(async (body: QueryBody) => {
+      if (body.cursor && hold) await hold.promise;
+      return live(body);
+    });
+    const { store, send } = harness({ query });
+    store.start();
+    await flush();
+    hold = deferred<void>();
+    const more = store.loadMore();
+    await flush();
+    // The page query is in flight; a notice re-read lands meanwhile.
+    send({ t: 'changed' });
+    await vi.advanceTimersByTimeAsync(300);
+    await flush();
+    const held = hold;
+    hold = null;
+    held.resolve();
+    await more;
+    expect(store.getState().rows).toHaveLength(100);
+    expect(store.getState().loadingMore).toBe(false);
+    // The next "Daha fazla yükle" places the page.
+    await store.loadMore();
+    expect(store.getState().rows.map((r) => r.id)).toEqual(ids(200));
+  });
+
+  it('a notice on a tall window reads at most 300 rows: no follow-up read when the window did not move (re-review 2, M-c)', async () => {
+    const query = server(1000);
+    const { store, send } = harness({ query });
+    store.start();
+    await flush();
+    for (let i = 1; i < 10; i++) await store.loadMore();
+    store.setWindow(400, 599);
+    await flush();
+    query.mockClear();
+    send({ t: 'changed' });
+    await vi.advanceTimersByTimeAsync(300);
+    await flush();
+    await flush();
+    const sent = calls(query);
+    const rowsRead = sent.reduce((n, b) => n + (b.ids ? b.ids.length : PAGE_SIZE), 0);
+    expect(sent.length).toBeLessThanOrEqual(3);
+    expect(rowsRead).toBeLessThanOrEqual(300);
+  });
+
   it('a store without a view source ignores views notices (a row page, review I3)', async () => {
     const database = vi.fn(async () => info());
     let onMessage: ((m: LiveMessage) => void) | null = null;

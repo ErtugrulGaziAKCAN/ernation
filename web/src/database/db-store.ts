@@ -596,6 +596,7 @@ export function createDbStore(dbId: string, deps: DbDeps, source?: ViewSource): 
     // of the old first page an insert or a sort pushed down too (P4-R80). Rows read again match the
     // view; stale ones may since have left it (deleted, filtered out), so while any stay the count
     // of rows held is not trusted: the next page first reads them by id (`settleStale`).
+    const readFor = win;
     const reread = nearWindow((r) => !firstIds.has(r.id), MAX_REREAD);
     const { rows: fresh } = await readIds(reread);
     if (g !== gen) return false;
@@ -620,9 +621,11 @@ export function createDbStore(dbId: string, deps: DbDeps, source?: ViewSource): 
     } else {
       cursor = nextStale.size === 0 && confirmed.length >= result.total ? null : cursorAt(dbId, confirmed.length, result.version);
     }
-    // The window may have moved while the rows near the old one were read (re-review I2): the stale
-    // rows near it now are read next (nothing when none is near).
-    queueMicrotask(readStaleNearWindow);
+    // The window moved while the rows near the old one were read (re-review I2): the stale rows near
+    // it now are read next, within what is left of the notice's F4 bound (≤ 300 rows with the first
+    // page; re-review 2, M-c). The rest wait for the next window change.
+    const left = MAX_REREAD - reread.length;
+    if (win !== readFor && left > 0) queueMicrotask(() => readStaleNearWindow(left));
     return true;
   }
 
@@ -783,9 +786,9 @@ export function createDbStore(dbId: string, deps: DbDeps, source?: ViewSource): 
   }
 
   /** Re-reads the stale rows within one viewport of the window, by id (one query at a time). */
-  function readStaleNearWindow() {
+  function readStaleNearWindow(max: number = MAX_IDS) {
     if (readingStale || staleRows.size === 0 || !running) return;
-    const ids = nearWindow((r) => staleRows.has(r.id), MAX_IDS);
+    const ids = nearWindow((r) => staleRows.has(r.id), max);
     if (!ids.length) return;
     readingStale = true;
     const g = gen;

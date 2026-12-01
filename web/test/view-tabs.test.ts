@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { reorderKeys, reorderStep, tabMoveAfter } from '../src/database/views/ViewTabs';
+import { reorderKeys, reorderStep, tabKey, tabMoveAfter } from '../src/database/views/ViewTabs';
 
 // Moving view tabs and properties (Plan 5 Task 3): where a dropped tab goes, and the keyboard move,
 // ⌘⇧←/→ on a Mac and Ctrl+Shift elsewhere (Alt+←/→ is the browser's Back and Forward on Windows
@@ -19,6 +19,24 @@ describe('view tab moves', () => {
     expect(reorderStep(key('ArrowLeft', { altKey: true }), 'other', 'ArrowLeft', 'ArrowRight')).toBe(0);
     expect(reorderStep(key('ArrowLeft', { ctrlKey: true }), 'other', 'ArrowLeft', 'ArrowRight')).toBe(0);
     expect(reorderStep(key('ArrowLeft', { ctrlKey: true, shiftKey: true, altKey: true }), 'other', 'ArrowLeft', 'ArrowRight')).toBe(0);
+  });
+
+  it('tabKey: plain arrows, Home and End move focus; ⌘←/→ and Ctrl+←/→ stay the browser’s (re-review 2, M-a)', () => {
+    expect(tabKey(key('ArrowLeft'), 'mac', true)).toEqual({ focus: 'prev' });
+    expect(tabKey(key('ArrowRight'), 'other', false)).toEqual({ focus: 'next' });
+    expect(tabKey(key('Home'), 'mac', true)).toEqual({ focus: 'first' });
+    expect(tabKey(key('End'), 'mac', true)).toEqual({ focus: 'last' });
+    // Back and Forward: ⌘←/→ on a Mac, Alt+←/→ elsewhere; Ctrl+←/→ and other chords are left alone too.
+    expect(tabKey(key('ArrowLeft', { metaKey: true }), 'mac', true)).toBeNull();
+    expect(tabKey(key('ArrowRight', { metaKey: true }), 'mac', true)).toBeNull();
+    expect(tabKey(key('ArrowLeft', { ctrlKey: true }), 'other', true)).toBeNull();
+    expect(tabKey(key('ArrowLeft', { altKey: true }), 'other', true)).toBeNull();
+    expect(tabKey(key('ArrowLeft', { shiftKey: true }), 'other', true)).toBeNull();
+    expect(tabKey(key('a'), 'other', true)).toBeNull();
+    // The move chord moves with `edit`, and does nothing (not even focus) without it.
+    expect(tabKey(key('ArrowRight', { metaKey: true, shiftKey: true }), 'mac', true)).toEqual({ move: 1 });
+    expect(tabKey(key('ArrowLeft', { ctrlKey: true, shiftKey: true }), 'other', true)).toEqual({ move: -1 });
+    expect(tabKey(key('ArrowLeft', { ctrlKey: true, shiftKey: true }), 'other', false)).toBeNull();
   });
 
   it('reorderKeys names the keys for aria-keyshortcuts', () => {

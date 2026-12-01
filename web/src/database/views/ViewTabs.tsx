@@ -55,6 +55,21 @@ export function reorderStep(e: { key: string; metaKey: boolean; ctrlKey: boolean
   return e.key === back ? -1 : e.key === forward ? 1 : 0;
 }
 
+type Keys = { key: string; metaKey: boolean; ctrlKey: boolean; shiftKey: boolean; altKey: boolean };
+
+/**
+ * What a key on a focused tab does: a move of its view (⌘⇧←/→, Ctrl+Shift elsewhere, `edit` only),
+ * a focus step (plain ←/→, Home, End), or nothing. A chord with any other modifier is the browser's:
+ * ⌘←/→ (Mac) and Alt+←/→ (Windows, Linux) are Back and Forward (re-review 2, M-a).
+ */
+export function tabKey(e: Keys, platform: Platform, canEdit: boolean): { move: -1 | 1 } | { focus: 'prev' | 'next' | 'first' | 'last' } | null {
+  const step = reorderStep(e, platform, 'ArrowLeft', 'ArrowRight');
+  if (step !== 0) return canEdit ? { move: step } : null;
+  if (e.altKey || e.shiftKey || e.ctrlKey || e.metaKey) return null;
+  const focus = ({ ArrowLeft: 'prev', ArrowRight: 'next', Home: 'first', End: 'last' } as const)[e.key as 'ArrowLeft'];
+  return focus ? { focus } : null;
+}
+
 /** The keys of `reorderStep` as `aria-keyshortcuts` says them. */
 export const reorderKeys = (platform: Platform, back: string, forward: string) => {
   const mod = platform === 'mac' ? 'Meta' : 'Control';
@@ -159,10 +174,11 @@ export function ViewTabs(props: {
     if (!tab) return;
     const id = tab.dataset.view!;
     refocus.current = null;
-    const step = reorderStep(e, currentPlatform(), 'ArrowLeft', 'ArrowRight');
-    if (step !== 0) {
-      if (!canEdit) return;
-      e.preventDefault();
+    const action = tabKey(e, currentPlatform(), canEdit);
+    if (!action) return;
+    e.preventDefault();
+    if ('move' in action) {
+      const step = action.move;
       const ids = views.map((v) => v.id);
       const i = ids.indexOf(id);
       const to = i + step;
@@ -171,12 +187,9 @@ export function ViewTabs(props: {
       props.onMove(id, step < 0 ? (i >= 2 ? ids[i - 2]! : null) : ids[i + 1]!);
       return;
     }
-    if (e.altKey || e.shiftKey) return;
     const list = [...(row.current?.querySelectorAll<HTMLElement>('[role="tab"]') ?? [])];
     const at = list.indexOf(tab);
-    const to = e.key === 'ArrowLeft' ? at - 1 : e.key === 'ArrowRight' ? at + 1 : e.key === 'Home' ? 0 : e.key === 'End' ? list.length - 1 : null;
-    if (to === null) return;
-    e.preventDefault();
+    const to = { prev: at - 1, next: at + 1, first: 0, last: list.length - 1 }[action.focus];
     list[Math.max(0, Math.min(list.length - 1, to))]?.focus();
   };
   const contextMenu = (e: MouseEvent, v: FullView) => {
