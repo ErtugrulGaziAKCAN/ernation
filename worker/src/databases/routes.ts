@@ -1,4 +1,4 @@
-import { defaultView, maskHiddenIds, validateSchema, type FType, type FullView, type PropertyType, type Schema } from '@ernation/shared';
+import { defaultView, embeddedView, maskHiddenIds, validateSchema, type FType, type FullView, type PropertyType, type Schema } from '@ernation/shared';
 import { Hono, type Context } from 'hono';
 import { levelOfRankSql, pageAccess, rankOnPageSql, checkLevel, UUID } from '../acl/acl';
 import { MAX_TITLE } from '@ernation/shared';
@@ -39,8 +39,8 @@ const jsonText = (c: Context<AppEnv>, text: string, status: 200 | 201 = 200) => 
  * private section; the rules of POST /api/pages), with its `databases` row in the same batch: a
  * title property (`title_name`, "Ad" by default), up to 50 starting properties (relations,
  * rollups and formulas go through the schema route) and one table view. `inline: true` (only under
- * a page, else 400 not_in_page) shows it inside the page's body (Plan 5 Task 10); it starts with
- * no rows either way. Two D1 calls.
+ * a page, else 400 not_in_page) shows it inside the page's body (Plan 5 Task 10), its table view
+ * loading 25 rows (`load_limit`, P5-R83); it starts with no rows either way. Two D1 calls.
  */
 export async function createDatabase(db: D1Database, me: AuthUser, input: Record<string, unknown>): Promise<{ text: string; page: { id: string; title: string } | null }> {
   const props = input.properties ?? [];
@@ -63,7 +63,9 @@ export async function createDatabase(db: D1Database, me: AuthUser, input: Record
   if (!checked.ok) fail(schemaStatus(checked.code), checked.code, checked.params ? { params: checked.params } : {});
   const schema = checked.schema;
   const uid = schema.properties.find((p) => p.type === 'unique_id');
-  const views = [defaultView('table', schema, { id: crypto.randomUUID(), name: '' })];
+  // An inline database's first view loads 25 rows before "Daha fazla yükle" (P5-R83, review I1).
+  const first = defaultView('table', schema, { id: crypto.randomUUID(), name: '' });
+  const views = [inline ? embeddedView(first) : first];
   let page: string;
   try {
     [page] = (await createPages(db, me, input.parent, [{ title: input.title, icon: input.icon }], input.after, {

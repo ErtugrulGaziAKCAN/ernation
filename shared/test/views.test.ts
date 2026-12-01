@@ -3,6 +3,8 @@ import type { FType, PropertyDef, Schema } from '../src/database';
 import {
   applyViewOps,
   defaultView,
+  EMBEDDED_LOAD_LIMIT,
+  embeddedView,
   hiddenPageIds,
   isHiddenValue,
   maskHiddenIds,
@@ -503,5 +505,19 @@ describe('fix round 4: the caps count the set as the writer sees it (review M1)'
     }
     expect(rename(U, fits).ok && viewsBytes((rename(U, fits) as { views: FullView[] }).views)).toBeGreaterThan(MAX_VIEWS_BYTES);
     expect(rename([], fits + 1)).toEqual({ ok: false, code: 'views_too_large' });
+  });
+});
+
+describe('the first view of a database in a page body (P5-R83, review I1)', () => {
+  it('embeddedView gives a view without a load limit 25 and keeps a chosen one', () => {
+    const v = table('v1');
+    expect(v.load_limit).toBeNull();
+    expect(embeddedView(v).load_limit).toBe(EMBEDDED_LOAD_LIMIT);
+    expect(EMBEDDED_LOAD_LIMIT).toBe(25);
+    expect(embeddedView({ ...v, load_limit: 50 }).load_limit).toBe(50);
+    // Normalization keeps a stored 25 and a stored null ("Tümü") apart.
+    const [kept, all] = normalizeStoredViews(SCHEMA, [embeddedView(table('a')), table('b')], TYPES);
+    expect(kept!.load_limit).toBe(25);
+    expect(all!.load_limit).toBeNull();
   });
 });

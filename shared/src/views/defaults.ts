@@ -46,6 +46,16 @@ export function baseView(type: ViewType, schema: Schema, opts: { id: string; nam
 }
 
 /**
+ * Rows the first view of a database shown in a page's body loads before "Daha fazla yükle": an
+ * inline database's and a linked view's copy (Notion's inline default; plan line 212). `null`
+ * stays "Tümü" (a full page's infinite scroll), never a missing setting (P5-R83, review I1).
+ */
+export const EMBEDDED_LOAD_LIMIT = 25;
+
+/** `view` as the first view of an inline database or a linked copy: with no load limit, EMBEDDED_LOAD_LIMIT. */
+export const embeddedView = (view: FullView): FullView => (view.load_limit === null ? { ...view, load_limit: EMBEDDED_LOAD_LIMIT } : view);
+
+/**
  * A new view (the only `defaultView`): a board groups by the first status property (else select,
  * multi_select or people; none → no group), a chart by the same; a form asks every writable
  * property; a gallery hides every property but the title; a calendar shows by the first date

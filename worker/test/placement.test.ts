@@ -66,6 +66,15 @@ describe('inline databases', () => {
     expect(elsewhere.database.in_page).toBe(false);
   });
 
+  it("an inline database's first view loads 25 rows; a full-page database's stays 'Tümü' (P5-R83, review I1)", async () => {
+    const { id } = await inlineDb(ali, 'Yirmi beş');
+    const views = (id: string) => e.DB.prepare('SELECT views FROM databases WHERE page_id = ?').bind(id).first<string>('views').then((v) => JSON.parse(v!) as { load_limit: number | null }[]);
+    expect((await views(id)).map((v) => v.load_limit)).toEqual([25]);
+    const res = await send('POST', '/api/databases', ali, { parent: { kind: 'page', id: await pageFor([[ali, 'full']]) }, title: 'Tam sayfa' });
+    expect(res.status).toBe(201);
+    expect((await views((await json(res)).page.id as string)).map((v) => v.load_limit)).toEqual([null]);
+  });
+
   it('inline: true outside a page → not_in_page', async () => {
     const res = await send('POST', '/api/databases', ali, { parent: { kind: 'private', id: ali.id }, title: 'X', inline: true });
     expect(await refusal(res)).toEqual({ status: 400, code: 'not_in_page' });

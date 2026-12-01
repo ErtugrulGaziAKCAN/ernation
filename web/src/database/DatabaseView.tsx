@@ -1,5 +1,5 @@
 import { useEffect, useLayoutEffect, useMemo, useState, type MouseEvent, type ReactNode } from 'react';
-import type { FullView } from '@ernation/shared';
+import { EMBEDDED_LOAD_LIMIT, type FullView } from '@ernation/shared';
 import { api, ApiError, type DatabaseInfo, type LinkedViews } from '../api';
 import { errorText, messages, useLocale, useT } from '../i18n';
 import { toast } from '../ui/toast';
@@ -66,8 +66,8 @@ export type BlockPlace = { host: string; block: string; canEdit: boolean };
 /** What a database block's view read found: the database, and a linked block's link. */
 export type SourceSeen = { info: DatabaseInfo; link: LinkedViews | null };
 
-/** Rows a database block's view loads when the view sets none (Notion's inline default is small). */
-export const EMBEDDED_LOAD_LIMIT = 25;
+/** Rows a database block's view loads when the view sets none (Notion's inline default is small; the server gives a block's first view the same, P5-R83). */
+export { EMBEDDED_LOAD_LIMIT };
 
 /**
  * A database's views and rows. On its own page (`db` only) the view shown follows the address

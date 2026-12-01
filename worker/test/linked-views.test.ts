@@ -58,7 +58,9 @@ describe('creating linked views', () => {
     expect(made).toMatchObject({ host, database: db });
     expect(made.views).toHaveLength(1);
     expect(made.views[0]!.id).not.toBe(first!.id);
-    expect({ ...made.views[0]!, id: first!.id }).toEqual(first);
+    // A block loads 25 rows of a view the database left at "Tümü" (P5-R83, review I1).
+    expect(first!.load_limit).toBeNull();
+    expect({ ...made.views[0]!, id: first!.id }).toEqual({ ...first, load_limit: 25 });
     const row = await e.DB.prepare('SELECT host_id, block_id, database_id, version, created_by FROM linked_views WHERE id = ?').bind(made.id).first();
     expect(row).toEqual({ host_id: host, block_id: made.block, database_id: db, version: 0, created_by: ali.id });
   });
@@ -72,6 +74,24 @@ describe('creating linked views', () => {
     const [la, lb] = [(await json(a)).link as Link, (await json(b)).link as Link];
     expect(la).toEqual(lb);
     expect(await e.DB.prepare('SELECT COUNT(*) AS n FROM linked_views WHERE host_id = ?').bind(host).first<number>('n')).toBe(1);
+  });
+
+  it("a linked copy keeps a load limit the database's first view chose", async () => {
+    const { id: db } = await newDb(ali, 'Elli satır');
+    const [first] = await dbViews(db);
+    const res = await send('PATCH', `/api/databases/${db}/views`, ali, { ops: [{ op: 'update', id: first!.id, patch: { load_limit: 50 } }] });
+    expect(res.status, await res.clone().text()).toBe(200);
+    const made = await link(ali, await pageFor([[ali, 'full']], 'Ev'), db);
+    expect(made.views[0]!.load_limit).toBe(50);
+  });
+
+  it("copy_from copies another link's set as it is (its 'Tümü' stays)", async () => {
+    const { id: db } = await newDb(ali, 'Tümü kaynağı');
+    const host = await pageFor([[ali, 'full']], 'Ev');
+    const source = await link(ali, host, db);
+    await patchLink(ali, source.id, [{ op: 'update', id: source.views[0]!.id, patch: { load_limit: null } }]);
+    const copy = await link(ali, host, db, { copy_from: source.id });
+    expect(copy.views[0]!.load_limit).toBeNull();
   });
 
   it("copy_from copies another link's set", async () => {

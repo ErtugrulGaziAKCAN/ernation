@@ -2,7 +2,7 @@
 // and the browser — types, defaults, validation, view operations, pruning after schema changes and
 // the masking of page ids a reader cannot see; a form's visible questions and the check of its answers.
 export * from './types';
-export { baseView, boardGroupProperty, defaultChart, defaultForm, defaultGroupSettings, defaultView, firstDateProperty, isWritable } from './defaults';
+export { baseView, boardGroupProperty, defaultChart, defaultForm, defaultGroupSettings, defaultView, EMBEDDED_LOAD_LIMIT, embeddedView, firstDateProperty, isWritable } from './defaults';
 export { CALC_FUNCTIONS, calcAllowed, isDateLike, MAX_STORED_GROUP_KEYS, normalizeStoredViews, normalizeView, propertiesOf, pruneViews, type FormulaTypes as ViewFormulaTypes, type ViewCheck } from './validate';
 export { applyViewOps, parseViewOps, viewsBytes, type ViewOpsResult } from './ops';
 export { checkFormAnswers, visibleQuestions, type FormCheck } from './form';

@@ -1,6 +1,7 @@
 import {
   applyViewOps,
   defaultView,
+  embeddedView,
   hiddenPageIds,
   maskHiddenIds,
   MAX_LINKED_VIEWS_PER_HOST,
@@ -282,8 +283,8 @@ export type NewLink = { host: string; block: string; database: string; copy_from
 /**
  * POST /api/linked-views (Workspace.createLinkedView): the link of block `block` on page `host`
  * to `database`, idempotent on (host, block): an existing link is answered unchanged (F15). Its
- * first view is a copy of the database's first view with a new id; `copy_from` copies that link's
- * set instead, only when the caller can see that link's host and database and it shows the same
+ * first view is a copy of the database's first view with a new id (with no load limit there, 25:
+ * `embeddedView`, P5-R83); `copy_from` copies that link's set as it is instead, only when the caller can see that link's host and database and it shows the same
  * database (otherwise the database's first view). Needs `edit` on the host (unlocked, live) and
  * `view` on the database (live); at most 50 links on a host. Answers `{ link }`.
  */
@@ -333,9 +334,10 @@ export async function createLinkedView(d1: D1Database, by: Caller, input: NewLin
   if (source && source.hr > 0 && source.dr > 0 && source.database_id === database) views = fresh(normalizeStoredViews(schema, parseViews(source.views), types));
   else {
     const all = parseViews(d.views);
-    views = fresh(normalizeStoredViews(schema, Array.isArray(all) ? all.slice(0, 1) : [], types));
+    // The database's first view as a block shows it: 25 rows unless it set its own limit (P5-R83, review I1).
+    views = fresh(normalizeStoredViews(schema, Array.isArray(all) ? all.slice(0, 1) : [], types)).map(embeddedView);
   }
-  if (views.length === 0) views = [defaultView('table', schema, { id: crypto.randomUUID(), name: '' })];
+  if (views.length === 0) views = [embeddedView(defaultView('table', schema, { id: crypto.randomUUID(), name: '' }))];
 
   const id = crypto.randomUUID();
   const now = Date.now();
