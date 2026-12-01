@@ -133,4 +133,39 @@ describe('the formula budget of one Workspace DO call (P4-R83 I1)', () => {
       });
     }
   });
+
+  it('a value that read a value the budget cut reads as too_complex too, never with a partial touched set', async () => {
+    const { id: a } = await bulkDb(30);
+    const f = (await addFormula(a, 'repeat("a", 250).split("").map(current + "b").length() + prop("Puan")')).id!;
+    // Projeler: one row relating to every row of A, a rollup summing the formula.
+    const page = await insertPage({ title: 'Kök', createdBy: owner.id, teamspace: ts });
+    const made = await send('POST', '/api/databases', owner, { parent: { kind: 'page', id: page }, title: 'Toplamlar' });
+    const b = ((await made.json()) as { page: { id: string } }).page.id;
+    const relRes = await send('PATCH', `/api/databases/${b}/schema`, owner, { ops: [{ op: 'add', property: { name: 'İşler', type: 'relation', config: { target: a } } }] });
+    const rel = ((await relRes.json()) as { schema: Schema }).schema.properties.find((p) => p.name === 'İşler')!.id;
+    const rollRes = await send('PATCH', `/api/databases/${b}/schema`, owner, { ops: [{ op: 'add', property: { name: 'Toplam', type: 'rollup', config: { relation: rel, target: f, function: 'sum' } } }] });
+    expect(rollRes.status).toBe(200);
+    const roll = ((await rollRes.json()) as { schema: Schema }).schema.properties.find((p) => p.name === 'Toplam')!.id;
+    const ids = (await e.DB.prepare(`SELECT id FROM pages WHERE parent_id = ? AND kind = 'row'`).bind(a).all<{ id: string }>()).results.map((r) => r.id);
+    const row = await send('POST', `/api/databases/${b}/rows`, owner, { rows: [{ title: 'Hepsi', values: { [rel]: ids } }] });
+    expect(row.status).toBe(201);
+    const sum = 30 * 250 + (30 * 31) / 2;
+    const query = async () => {
+      const res = await send('POST', `/api/databases/${b}/query`, owner, { page_size: 10, tz: 'Europe/Istanbul', locale: 'tr', week_start: 'monday' });
+      return ((await res.json()) as { rows: { values: Record<string, unknown> }[] }).rows[0]!.values[roll];
+    };
+    expect(await query()).toEqual({ t: 'number', v: sum });
+    await runInDurableObject(stub(), (inst: Workspace) => {
+      inst.cache.evict(a);
+      inst.cache.evict(b);
+      inst.callSteps = 5_000;
+    });
+    try {
+      expect(await query()).toEqual(TOO_COMPLEX);
+    } finally {
+      await runInDurableObject(stub(), (inst: Workspace) => {
+        inst.callSteps = FORMULA_CALL_STEPS;
+      });
+    }
+  });
 });
