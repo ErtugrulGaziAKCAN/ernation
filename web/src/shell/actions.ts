@@ -70,6 +70,24 @@ export async function movePage(id: string, parent: ParentRef, after?: After) {
   await refreshTree();
 }
 
+/**
+ * "Çoğalt" / ⌘D (P4-R7): a copy of the page right after it. From the page's "⋯" menu (`open`) the
+ * copy opens; from the sidebar it is selected in place (its row takes the focus).
+ */
+export async function duplicatePage(id: string, opts: { open?: boolean } = {}) {
+  toast(messages().rowMenu.duplicating);
+  try {
+    const page = await api.duplicatePage(id);
+    await refreshTree();
+    if (opts.open) openPage(page.id, { title: page.title, icon: page.icon });
+    else requestAnimationFrame(() => document.querySelector<HTMLElement>(`[data-testid="sidebar"] [data-page-id="${page.id}"] > [role="treeitem"]`)?.focus());
+    return page;
+  } catch (e) {
+    toast(errorText(e));
+    return null;
+  }
+}
+
 export async function trashPage(id: string) {
   const m = messages();
   try {

@@ -107,7 +107,8 @@ Kenar çubuğundaki **Customize** sayfasından (eski sürümlerde **Settings ›
 | `update-page` | Başlık, simge, kilit; gövdeyi değiştirir (`replace`) ya da sona ekler (`append`); satırın alan değerlerini (`properties`) yazar |
 | `create-database` / `update-database` | Veritabanı oluşturur (en çok 50 alan, ilişki, toplama ve formül dahil) / alanlarını adlarıyla ekler, yeniden adlandırır, türünü değiştirir, siler, seçenek ekler (en çok 20 değişiklik) |
 | `move-pages` | En çok 3 sayfayı alt sayfalarıyla taşır |
-| `trash-page` / `restore-page` | Çöp kutusuna taşır (30 gün) / geri getirir; sayfa için tam erişim, veritabanı satırı için içerik düzenleme yeter (kilitli satırda tam erişim) |
+| `duplicate-page` | Sayfayı aynı başlıkla hemen yanına kopyalar: gövdesi, alt sayfaları, alt veritabanları satırlarıyla ve dosyaları; veritabanı veritabanı (başka veritabanlarına iki yönlü ilişkiler tek yönlü olur), satır alt öğeleriyle satır olarak kopyalanır; sayfayı görmek ve yanına sayfa ekleme hakkı gerekir |
+| `trash-page` / `restore-page` | Çöp kutusuna taşır (30 gün) / geri getirir; sayfa için tam erişim, veritabanı satırı için içerik düzenleme yeter (kilitli satırda tam erişim); satır alt öğeleriyle gider ve döner |
 | `list-teamspaces` / `get-teamspace` | Teamspace'ler; bir teamspace'in üyeleri, seviyeleri ve üst düzey sayfaları |
 | `get-share` / `share-page` / `unshare-page` | Kimin erişimi var; paylaş; erişimi kaldır |
 | `list-users` | Görebildiğiniz kişiler |

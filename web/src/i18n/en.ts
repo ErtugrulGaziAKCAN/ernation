@@ -194,6 +194,7 @@ export const en: Messages = {
     // Files and link previews
     file_too_large: 'The file is too large (at most {max} MB).',
     storage_full: 'File storage is full; delete old files or tell the workspace owner.',
+    duplicate_too_large: 'Too large to duplicate: at most {max} pages or rows.',
     file_not_found: 'File not found.',
     invalid_file: 'The file couldn’t be uploaded.',
     invalid_file_limit: 'The file limit must be between 1 and 100 MB.',
@@ -291,6 +292,7 @@ export const en: Messages = {
     more: 'Delete, duplicate, rename, and more',
     expandRow: 'Expand',
     collapseRow: 'Collapse',
+    duplicate: 'Duplicate',
   },
   rowMenu: {
     favorite: 'Add to Favorites',
@@ -304,6 +306,7 @@ export const en: Messages = {
     copyFailed: 'Couldn’t copy the link.',
     trashed: 'Page moved to Trash.',
     undo: 'Undo',
+    duplicating: 'Duplicating…',
   },
   move: {
     title: 'Move to',
@@ -531,6 +534,7 @@ export const en: Messages = {
     breadcrumb: 'Page path',
     history: 'History',
     versionHistory: 'Version history',
+    duplicate: 'Duplicate',
   },
   presence: {
     label: 'People on this page',

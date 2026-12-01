@@ -114,6 +114,7 @@ export const tr = {
     more: 'Sil, kopyala, yeniden adlandır ve daha fazlası',
     expandRow: 'Aç',
     collapseRow: 'Kapat',
+    duplicate: 'Çoğalt',
   },
   rowMenu: {
     favorite: 'Favorilere ekle',
@@ -127,6 +128,7 @@ export const tr = {
     copyFailed: 'Bağlantı kopyalanamadı.',
     trashed: 'Sayfa çöp kutusuna taşındı.',
     undo: 'Geri al',
+    duplicating: 'Çoğaltılıyor…',
   },
   move: {
     title: 'Taşı',
@@ -355,6 +357,7 @@ export const tr = {
     breadcrumb: 'Sayfa yolu',
     history: 'Geçmiş',
     versionHistory: 'Sürüm geçmişi',
+    duplicate: 'Çoğalt',
   },
   /** The other people on a page (web/src/editor/Presence.tsx): topbar avatars and the ones at their blocks. */
   presence: {

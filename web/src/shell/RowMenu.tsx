@@ -1,15 +1,16 @@
-import { ArrowUpRight, CornerUpRight, Link2, PenLine, Star, StarOff, Trash2 } from 'lucide-react';
+import { ArrowUpRight, Copy, CornerUpRight, Link2, PenLine, Star, StarOff, Trash2 } from 'lucide-react';
 import { useState, type ReactNode } from 'react';
 import type { TreePage } from '../api';
 import { useT } from '../i18n';
 import { MenuDivider, MenuItem, Popover, type Anchor } from '../ui/Popover';
-import { copyLink, openPage, setFavorite, trashPage } from './actions';
+import { copyLink, duplicatePage, openPage, setFavorite, trashPage } from './actions';
 import { MovePicker } from './MovePicker';
 import { RenamePopover } from './RenamePopover';
 import { canEdit, canManage, type Model } from './tree-model';
 
 // The "⋯" menu of a page (sidebar row and top bar): favorite, copy link,
-// rename, move, delete, open in a new tab.
+// duplicate, rename, move, delete, open in a new tab. "Çoğalt" from the top bar
+// opens the copy; from the sidebar the copy is selected in place.
 
 export function RowMenu(props: {
   anchor: Anchor;
@@ -20,9 +21,11 @@ export function RowMenu(props: {
   placement?: 'bottom-start' | 'bottom-end';
   /** Items only the top bar's page menu has (Tam genişlik). */
   extra?: ReactNode;
+  /** The top bar's page menu: "Çoğalt" opens the copy. */
+  inTopbar?: boolean;
 }) {
   const m = useT();
-  const { anchor, page, model, meId, onClose, placement, extra } = props;
+  const { anchor, page, model, meId, onClose, placement, extra, inTopbar } = props;
   const [mode, setMode] = useState<'menu' | 'rename' | 'move'>('menu');
   const favorite = model.favorites.includes(page.id);
   const run = (fn: () => void) => () => {
@@ -41,6 +44,11 @@ export function RowMenu(props: {
       />
       <MenuDivider />
       <MenuItem icon={<Link2 size={16} />} label={m.rowMenu.copyLink} onSelect={run(() => void copyLink(page.id))} />
+      <MenuItem
+        icon={<Copy size={16} />}
+        label={inTopbar ? m.topbar.duplicate : m.sidebar.duplicate}
+        onSelect={run(() => void duplicatePage(page.id, { open: inTopbar }))}
+      />
       <MenuItem icon={<PenLine size={16} />} label={m.rowMenu.rename} disabled={!canEdit(page)} onSelect={() => setMode('rename')} />
       <MenuItem icon={<CornerUpRight size={16} />} label={m.rowMenu.moveTo} disabled={!canManage(page)} onSelect={() => setMode('move')} />
       <MenuItem icon={<Trash2 size={16} />} label={m.rowMenu.delete} disabled={!canManage(page)} onSelect={run(() => void trashPage(page.id))} />

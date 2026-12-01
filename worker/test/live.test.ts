@@ -174,6 +174,8 @@ describe('live database notices', () => {
     // A retry 10 minutes away; the alarm comes now for a socket (which closed on its own meanwhile).
     await runInDurableObject(workspaceStub(), async (_inst: Workspace, state: DurableObjectState) => {
       await state.storage.put({ pending_recompute: [db], pending_recompute_tries: 2, pending_recompute_at: later });
+      // Versions other tests' writes made due would set the alarm earlier (Task 9): not this test's.
+      state.storage.sql.exec('DELETE FROM snapshot_due');
     });
     const live = await connect(db, bea);
     live.close();

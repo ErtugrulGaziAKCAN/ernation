@@ -134,7 +134,7 @@ function positionFrom(slot: D1Result | undefined): string {
 }
 
 /** `count` increasing fresh keys inside the slot a slot statement read (the rules of `positionFrom`). */
-function positionsFrom(slot: D1Result | undefined, count: number): string[] {
+export function positionsFrom(slot: D1Result | undefined, count: number): string[] {
   const row = slot?.results[0] as { prev: unknown; next: unknown } | undefined;
   if (!row) fail(400, 'invalid_position');
   const tooLong = (v: unknown) => typeof v === 'string' && v.length > MAX_POSITION_KEY;
@@ -167,7 +167,7 @@ export function requireLive(access: PageAccess | null, need: Level): PageAccess 
 }
 
 /** SQL true while the user ?<uid> may add pages at the top of teamspace ?<ts>: a member with `edit` on it. */
-const teamspaceWriteSql = (ts: string, uid: string) =>
+export const teamspaceWriteSql = (ts: string, uid: string) =>
   `(EXISTS (SELECT 1 FROM teamspace_members wm WHERE wm.teamspace_id = ${ts} AND wm.user_id = ${uid})
     AND (SELECT role FROM users WHERE id = ${uid}) <> 'guest' AND ${teamspaceRankSql(ts, uid)} >= ${EDIT})`;
 
@@ -446,12 +446,13 @@ const rowOr = (p: string, kind: string) => `CASE WHEN ${p}.kind = 'row' THEN 'ro
  * DELETE /api/pages/:id: the page and its whole subtree (rows and pages with
  * their own permissions included) go to the trash with one timestamp; grants
  * are untouched. `full`; a row needs `edit_content` (P4-R14). One D1 call.
- * `onRow` gets a trashed row's database (its computed dependants catch up).
+ * A row goes through the Workspace DO (`trashRow`: its sub-items go with it,
+ * Plan 4 Task 9), so this batch leaves rows alone.
  */
-export async function trashPage(db: D1Database, me: AuthUser, id: string, onRow?: (dbId: string) => void) {
+export async function trashPage(db: D1Database, me: AuthUser, id: string, env?: Env) {
   const now = Date.now();
   const { access, extra } = await pageAccess(db, me, id, [
-    db.prepare(`UPDATE pages SET trashed_at = ?3 WHERE id = ?1 AND trashed_at IS NULL AND ${TRASH_RIGHT(false)}`).bind(id, me.id, now),
+    db.prepare(`UPDATE pages SET trashed_at = ?3 WHERE id = ?1 AND trashed_at IS NULL AND kind <> 'row' AND ${TRASH_RIGHT(false)}`).bind(id, me.id, now),
     db.prepare(
       `${DESCENDANTS} UPDATE pages SET trashed_at = ?2 WHERE id IN (SELECT id FROM sub) AND trashed_at IS NULL
          AND EXISTS (SELECT 1 FROM pages r WHERE r.id = ?1 AND r.trashed_at = ?2)`,
@@ -464,9 +465,11 @@ export async function trashPage(db: D1Database, me: AuthUser, id: string, onRow?
   ]);
   const checked = requireLive(access, access?.page.kind === 'row' ? 'edit_content' : 'full');
   checkRowLock(checked);
-  const { page } = checked;
+  if (checked.page.kind === 'row') {
+    if (!env) throw new Error('trashPage: a row needs env');
+    return unwrap(await workspace(env).trashRow(callerOf(me), id));
+  }
   if (!wrote(extra[0])) fail(409, 'page_conflict');
-  if (page.kind === 'row' && page.parent_id) onRow?.(page.parent_id);
   return { ok: true };
 }
 
@@ -474,19 +477,20 @@ export async function trashPage(db: D1Database, me: AuthUser, id: string, onRow?
  * POST /api/pages/:id/restore: the page and everything trashed with it come
  * back where they were, with their permissions. `full` (a row: `edit_content`,
  * P4-R14); the parent must not be in the trash. Restoring a live page changes
- * nothing. One D1 call. `onRow` gets a restored row's database.
+ * nothing. One D1 call. A row comes back through the Workspace DO
+ * (`restoreRow`, with the sub-items trashed with it), so this batch leaves rows alone.
  */
 export async function restorePage(
   db: D1Database,
   me: AuthUser,
   id: string,
   onRestored?: (page: { id: string; title: string; kind: string; parent: { kind: string; id: string | null } }) => void,
-  onRow?: (dbId: string) => void,
+  env?: Env,
 ) {
   const stamp = `(SELECT trashed_at FROM pages WHERE id = ?1)`;
   const parentTrashed = (r: string) =>
     `(${r}.parent_kind IN ('page', 'database') AND EXISTS (SELECT 1 FROM pages pp WHERE pp.id = ${r}.parent_id AND pp.trashed_at IS NOT NULL))`;
-  const guard = `EXISTS (SELECT 1 FROM pages r WHERE r.id = ?1 AND r.trashed_at IS NOT NULL AND NOT ${parentTrashed('r')})
+  const guard = `EXISTS (SELECT 1 FROM pages r WHERE r.id = ?1 AND r.kind <> 'row' AND r.trashed_at IS NOT NULL AND NOT ${parentTrashed('r')})
     AND ${TRASH_RIGHT(true)}`;
   const trashedWith = `WITH RECURSIVE sub(id) AS (
       SELECT ?1
@@ -509,9 +513,12 @@ export async function restorePage(
   if (page.trashed_at === null) return { ok: true };
   checkRowLock(checked);
   if ((extra[0]?.results[0] as { parent_trashed: number } | undefined)?.parent_trashed) fail(409, 'parent_trashed');
+  if (page.kind === 'row') {
+    if (!env) throw new Error('restorePage: a row needs env');
+    return unwrap(await workspace(env).restoreRow(callerOf(me), id));
+  }
   if (!wrote(extra[3])) fail(409, 'page_conflict');
   onRestored?.({ id: page.id, title: page.title, kind: page.kind, parent: { kind: page.parent_kind, id: page.parent_id } });
-  if (page.kind === 'row' && page.parent_id) onRow?.(page.parent_id);
   return { ok: true };
 }
 

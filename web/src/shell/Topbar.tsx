@@ -101,6 +101,7 @@ export function Topbar(props: { model: Model | null; page: TreePage | null; meId
           model={model}
           meId={meId}
           placement="bottom-end"
+          inTopbar
           onClose={() => setMenu(null)}
           extra={
             history || (detail && (detail.level === 'edit' || detail.level === 'full')) ? (

@@ -21,13 +21,14 @@ ErNation is a team workspace of pages, like Notion. This connector acts for one 
 | rename, change the icon, lock or unlock | `update-page` |
 | write, rewrite or add to a page's body | `update-page` with `content` (see "Page content" below) |
 | move pages somewhere else | `move-pages` |
+| duplicate / copy a page, a database or a row | `duplicate-page` (the copy goes right after it, same title) |
 | see a database's properties | `fetch` the database |
 | list, find or count rows ("open tasks of Ali", "what is due this week") | `query` |
 | add rows to a database | `create-pages` with `parent: {type: "database", id}` and `properties` |
 | set a row's values (status, date, assignee…) | `update-page` with `properties` |
 | create a database | `create-database` |
 | add, rename, retype or delete a database's properties | `update-database` |
-| delete a page | `trash-page` (it goes to the trash for 30 days) |
+| delete a page | `trash-page` (it goes to the trash for 30 days; a row takes its sub-items along) |
 | bring a deleted page back | `restore-page` |
 | see teamspaces or what is in one | `list-teamspaces`, `get-teamspace` |
 | see who has access | `get-share` |

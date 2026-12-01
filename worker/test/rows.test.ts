@@ -794,7 +794,11 @@ describe('the recompute retries', () => {
       await retryDue();
       expect(await runDurableObjectAlarm(workspaceStub()), `alarm ${i + 1}`).toBe(true);
     }
-    // Given up: no alarm left, still pending.
+    // Given up: no alarm left, still pending (the versions these writes made due are not this test's: dropped).
+    await runInDurableObject(workspaceStub(), async (_inst: Workspace, state: DurableObjectState) => {
+      state.storage.sql.exec('DELETE FROM snapshot_due');
+      await state.storage.deleteAlarm();
+    });
     expect(await runDurableObjectAlarm(workspaceStub())).toBe(false);
     expect(await runInDurableObject(workspaceStub(), (inst: Workspace) => storage(inst).get('pending_recompute'))).toEqual([db]);
     expect(await runInDurableObject(workspaceStub(), (inst: Workspace) => storage(inst).get('pending_recompute_tries'))).toBe(8);

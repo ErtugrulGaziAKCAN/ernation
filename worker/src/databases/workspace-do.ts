@@ -2,14 +2,33 @@ import { DurableObject } from 'cloudflare:workers';
 import type { Level, Schema } from '@ernation/shared';
 import type { Writer } from '../changes';
 import type { Env } from '../env';
-import { DbCacheStore, type Ensured } from './cache';
+import { DbCacheStore, type DbCache, type Ensured } from './cache';
 import { Computer, workspaceZone } from './compute';
 import { acceptLive, expireLive, liveMaxMs, nextExpiry, notify } from './live';
 import { actorView, presentAgentRows, presentRows, queryRows, readRows } from './query';
-import type { DbResult } from './result';
+import { ok, type DbResult } from './result';
 import { createRows, reconcile, writeValues, type AgentWrite, type RowsCtx } from './rows';
 import { updateSchema, type View } from './schema-ops';
 import type { Caller } from './stub';
+import { duplicateLimits, duplicatePages as copyPages, type DuplicateLimits, type DuplicateStats } from '../pages/duplicate';
+import { roomTiming } from '../rooms/timing';
+import { duplicateRow, restoreRow, trashRow } from './duplicate';
+import {
+  dueAt,
+  gzipText,
+  historyInsert,
+  initVersionTables,
+  lastSnapshotVersion,
+  markSnapshotted,
+  nextSnapshotAt,
+  noteDue,
+  restoreDatabase,
+  SNAPSHOT_MAX_GZIP_BYTES,
+  snapshotJson,
+  versionPreview,
+  writeSnapshots,
+  type RestoreCounts,
+} from './versions';
 
 const PENDING_KEY = 'pending_recompute';
 const PENDING_TRIES_KEY = 'pending_recompute_tries';
@@ -31,8 +50,13 @@ export const RETRY_MAX_TRIES = 8;
  *
  * Reads go through it too (query.ts: queries and row reads, masked per reader), and it holds the
  * live database sockets (live.ts): after every write that moved a database it tells that
- * database's sockets, and its alarm closes sockets older than DB_LIVE_MAX_MS. The alarm time is
- * the earliest of the next socket expiry and the next pending-recompute retry.
+ * database's sockets, and its alarm closes sockets older than DB_LIVE_MAX_MS.
+ *
+ * Database versions (versions.ts, Plan 4 Task 9): after every write that changed a database's
+ * stored values or schema it notes the database in its SQLite table `snapshot_due`, and its alarm
+ * writes the due versions; restores, duplicates (pages/duplicate.ts, duplicate.ts) and a parent
+ * item's trash and restore with its sub-items are its writes too. The alarm time is the earliest of
+ * the next socket expiry, the next pending-recompute retry and the next due version.
  */
 export class Workspace extends DurableObject {
   /** The databases this instance has read; public for tests (`runInDurableObject`). */
@@ -40,11 +64,18 @@ export class Workspace extends DurableObject {
   readonly computer: Computer;
   private readonly usersAt = { at: 0 };
   private chain: Promise<unknown> = Promise.resolve();
+  /** The largest version gzip written (SNAPSHOT_MAX_GZIP_BYTES; tests lower it). */
+  snapshotMaxBytes = SNAPSHOT_MAX_GZIP_BYTES;
+  /** The duplicate limits (pages/duplicate.ts; tests lower them). */
+  duplicateLimits: DuplicateLimits = duplicateLimits();
+  /** What the last duplicate read into the DO (tests, P4-R21). */
+  lastDuplicate: DuplicateStats | null = null;
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env as never);
     this.cache = new DbCacheStore(() => this.d1);
     this.computer = new Computer(this.cache, workspaceZone(env.WORKSPACE_TZ));
+    initVersionTables(ctx.storage.sql);
   }
 
   /** The D1 binding, read on each use (tests swap `env` for a counting one). */
@@ -54,7 +85,7 @@ export class Workspace extends DurableObject {
 
   /** A call's context for rows.ts and query.ts: it collects the databases the call moved, and masks write answers per writer. */
   private rowsCtx(): RowsCtx {
-    const ctx: RowsCtx = { d1: this.d1, store: this.cache, computer: this.computer, usersAt: this.usersAt, moved: new Map() };
+    const ctx: RowsCtx = { d1: this.d1, store: this.cache, computer: this.computer, usersAt: this.usersAt, moved: new Map(), wrote: new Set() };
     ctx.present = (by, db, rows, vouched, schema, known, people) => presentRows(ctx, by, db, rows, vouched, schema, known, people);
     ctx.presentAgent = (by, db, rows, vouched, schema, known, origin, listable) => presentAgentRows(ctx, by, db, rows, vouched, schema, known, origin, listable);
     return ctx;
@@ -69,9 +100,25 @@ export class Workspace extends DurableObject {
     for (const [db, v] of ctx.moved ?? []) if (!skip.has(db)) notify(this.ctx, db, 'changed', v);
   }
 
-  /** Sets the alarm to the earliest of the next live socket expiry and the next pending retry (none: no alarm). */
+  private get timing() {
+    return roomTiming(this.env as unknown as Env);
+  }
+
+  /** A write changed these databases' stored values or schema (`ctx.wrote` and `more`): their versions are due (P4-R44). */
+  private async noteWrites(ctx: RowsCtx, by: { id: string }, more: string[] = []): Promise<void> {
+    const ids = new Set([...(ctx.wrote ?? []), ...more]);
+    if (ids.size === 0) return;
+    noteDue(this.ctx.storage.sql, ids, by.id, Date.now());
+    await this.schedule();
+  }
+
+  /** Sets the alarm to the earliest of the next live socket expiry, the next pending retry and the next due version (none: no alarm). */
   private async schedule(): Promise<void> {
-    const times = [nextExpiry(this.ctx, this.liveMax), (await this.ctx.storage.get<number>(PENDING_AT_KEY)) ?? null].filter((t): t is number => t !== null);
+    const times = [
+      nextExpiry(this.ctx, this.liveMax),
+      (await this.ctx.storage.get<number>(PENDING_AT_KEY)) ?? null,
+      nextSnapshotAt(this.ctx.storage.sql, this.timing),
+    ].filter((t): t is number => t !== null);
     const current = await this.ctx.storage.getAlarm();
     if (times.length === 0) {
       if (current !== null) await this.ctx.storage.deleteAlarm();
@@ -131,6 +178,7 @@ export class Workspace extends DurableObject {
         this.announce(ctx);
         return r;
       }
+      await this.noteWrites(ctx, by, written.map((w) => w.id));
       await this.rearmPending();
       const ids = written.map((w) => w.id);
       try {
@@ -184,6 +232,7 @@ export class Workspace extends DurableObject {
     expireLive(this.ctx, now, this.liveMax);
     const ctx = this.rowsCtx();
     await this.lock(async () => {
+      await this.snapshotsDue(ctx, now);
       const pending = (await this.ctx.storage.get<string[]>(PENDING_KEY)) ?? [];
       if (pending.length === 0) return;
       // Never before its time (P4-R62 M3): an alarm for a socket, closed meanwhile or not, leaves the backoff alone.
@@ -206,6 +255,145 @@ export class Workspace extends DurableObject {
     });
     this.announce(ctx);
     await this.schedule();
+  }
+
+  /** Writes the versions due at `now` (versions.ts); a failure leaves them due (the next alarm tries again). */
+  private async snapshotsDue(ctx: RowsCtx, now: number): Promise<void> {
+    const sql = this.ctx.storage.sql;
+    const due = dueAt(sql, now, this.timing);
+    if (due.length === 0) return;
+    try {
+      const done = await writeSnapshots(ctx, sql, due, now, this.snapshotMaxBytes);
+      for (const [id, v] of done) markSnapshotted(sql, id, v);
+    } catch (e) {
+      console.error(JSON.stringify({ event: 'DB_SNAPSHOT_FAILED', dbs: due.map((d) => d.id), error: String(e) }));
+      // Retried one idle time later.
+      for (const d of due) sql.exec('UPDATE snapshot_due SET last_at = ?2, first_at = MIN(first_at, ?2) WHERE db_id = ?1', d.id, now);
+    }
+  }
+
+  /**
+   * GET /api/pages/:id/history/:vid of a database (versions.ts `versionPreview`; `edit`): the
+   * version's schema, views and the row titles the reader can see.
+   */
+  versionPreview(by: Caller, dbId: string, vid: string): Promise<DbResult<string>> {
+    return this.lock(() => versionPreview(this.rowsCtx(), by, dbId, vid));
+  }
+
+  /**
+   * POST /api/pages/:id/history/:vid/restore of a database (versions.ts `restoreDatabase`; the
+   * Worker checked the lock and the hourly limit): counts of rows restored, trashed, re-created and skipped.
+   */
+  restore(by: Caller, dbId: string, versionId: string): Promise<DbResult<RestoreCounts>> {
+    return this.lock(async () => {
+      const ctx = this.rowsCtx();
+      const sql = this.ctx.storage.sql;
+      const keepCurrent = async (db: DbCache) => {
+        if (lastSnapshotVersion(sql, db.id) === db.version) return null;
+        const gz = await gzipText(snapshotJson({ ...db, rows: db.rows.values() }));
+        if (gz.byteLength > this.snapshotMaxBytes) {
+          console.warn('DB_SNAPSHOT_TOO_LARGE', db.id, db.rows.size);
+          return null;
+        }
+        const due = dueAt(sql, Number.MAX_SAFE_INTEGER, this.timing).find((d) => d.id === db.id);
+        const at = Date.now();
+        await historyInsert(this.d1, db.id, at, due?.actors.length ? due.actors : [by.id], gz).run();
+        markSnapshotted(sql, db.id, db.version);
+        return at;
+      };
+      let r: DbResult<RestoreCounts>;
+      try {
+        r = await restoreDatabase(ctx, { env: this.env as unknown as Env, sql, keepCurrent }, by, dbId, versionId);
+      } catch (e) {
+        console.error(JSON.stringify({ event: 'DB_RESTORE_FAILED', db: dbId, error: String(e) }));
+        throw e;
+      }
+      if (r.ok) {
+        await this.noteWrites(ctx, by);
+        await this.rearmPending();
+        notify(this.ctx, dbId, 'schema', this.cache.get(dbId)?.version ?? ctx.moved?.get(dbId) ?? 0);
+        this.announce(ctx, new Set([dbId]));
+        this.cache.trim(this.cache.component([dbId]));
+        await this.schedule();
+      }
+      return r;
+    });
+  }
+
+  /**
+   * POST /api/pages/:id/duplicate and POST /api/databases/:id/duplicate (pages/duplicate.ts): a copy
+   * of a page or a database with what is under it, right after the original; a row duplicates as a
+   * row (`duplicateRow`). Answers `{ page }` and, for the Worker, where the copy is.
+   */
+  duplicatePages(by: Caller, rootId: string, opts: { title?: string; after?: string | null; database?: boolean } = {}): Promise<DbResult<string>> {
+    return this.lock(async () => {
+      const ctx = this.rowsCtx();
+      const stats: DuplicateStats = { bodiesRead: [] };
+      this.lastDuplicate = stats;
+      const r = await copyPages(ctx, this.env as unknown as Env, by, rootId, { ...opts, limits: this.duplicateLimits, stats });
+      if ('row' in r) {
+        const out = await duplicateRow(ctx, this.env as unknown as Env, by, rootId, { limits: this.duplicateLimits, stats });
+        await this.afterWrite(ctx, by);
+        return out.ok ? ok(`{"page":${out.value.page},"parent":${JSON.stringify({ kind: 'database', id: out.value.db })}}`) : out;
+      }
+      if (!r.ok) return r;
+      await this.afterWrite(ctx, by, r.value.databases);
+      return ok(`{"page":${r.value.page},"parent":${JSON.stringify(r.value.parent)}}`);
+    });
+  }
+
+  /** POST /api/databases/:id/rows/:rowId/duplicate (duplicate.ts `duplicateRow`): the row and its sub-items. */
+  duplicateRow(by: Caller, dbId: string, rowId: string): Promise<DbResult<string>> {
+    return this.lock(async () => {
+      const ctx = this.rowsCtx();
+      const stats: DuplicateStats = { bodiesRead: [] };
+      this.lastDuplicate = stats;
+      const r = await duplicateRow(ctx, this.env as unknown as Env, by, rowId, { dbId, limits: this.duplicateLimits, stats });
+      await this.afterWrite(ctx, by);
+      return r.ok ? ok(`{"page":${r.value.page}}`) : r;
+    });
+  }
+
+  /** DELETE /api/pages/:id of a row (duplicate.ts `trashRow`): with its sub-items. */
+  trashRow(by: Caller, rowId: string): Promise<DbResult<{ ok: true }>> {
+    return this.lock(async () => {
+      const ctx = this.rowsCtx();
+      const r = await trashRow(ctx, by, rowId);
+      if (!r.ok) return r;
+      await this.afterBypass(ctx, by, r.value.db);
+      return ok({ ok: true as const });
+    });
+  }
+
+  /** POST /api/pages/:id/restore of a row (duplicate.ts `restoreRow`): with the sub-items trashed with it. */
+  restoreRow(by: Caller, rowId: string): Promise<DbResult<{ ok: true }>> {
+    return this.lock(async () => {
+      const ctx = this.rowsCtx();
+      const r = await restoreRow(ctx, by, rowId);
+      if (!r.ok) return r;
+      if (r.value) await this.afterBypass(ctx, by, r.value.db);
+      return ok({ ok: true as const });
+    });
+  }
+
+  /** After a DO write: its databases' versions are due, their sockets hear of it, the cache keeps its budget. */
+  private async afterWrite(ctx: RowsCtx, by: { id: string }, more: string[] = []): Promise<void> {
+    await this.noteWrites(ctx, by, more);
+    this.announce(ctx);
+    const ids = [...(ctx.moved?.keys() ?? []), ...more];
+    if (ids.length) this.cache.trim(this.cache.component(ids));
+  }
+
+  /** After a write whose rows' columns the 0018 triggers stamped (a trash or restore): as `touched`. */
+  private async afterBypass(ctx: RowsCtx, by: { id: string }, dbId: string): Promise<void> {
+    await this.noteWrites(ctx, by, [dbId]);
+    this.announce(ctx);
+    if (!ctx.moved?.has(dbId) && this.ctx.getWebSockets(dbId).length > 0) {
+      await this.cache.ensure([dbId]);
+      const v = this.cache.get(dbId)?.version;
+      if (v !== undefined) notify(this.ctx, dbId, 'changed', v);
+    }
+    this.cache.trim(this.cache.component([dbId]));
   }
 
   /**
@@ -243,6 +431,7 @@ export class Workspace extends DurableObject {
       const r = await createRows(ctx, by, dbId, rows, opts);
       this.cache.trim(this.cache.component([dbId]));
       this.announce(ctx);
+      await this.noteWrites(ctx, by);
       return r;
     });
   }
@@ -255,6 +444,7 @@ export class Workspace extends DurableObject {
       const db = this.cache.findRow(rowId)?.db.id;
       this.cache.trim(db ? this.cache.component([db]) : new Set());
       this.announce(ctx);
+      await this.noteWrites(ctx, by);
       return r;
     });
   }
@@ -269,6 +459,7 @@ export class Workspace extends DurableObject {
       const ctx = this.rowsCtx();
       await reconcile(ctx, [dbId], by);
       this.announce(ctx);
+      await this.noteWrites(ctx, by, [dbId]);
       if (!ctx.moved?.has(dbId) && this.ctx.getWebSockets(dbId).length > 0) {
         await this.cache.ensure([dbId]);
         const v = this.cache.get(dbId)?.version;

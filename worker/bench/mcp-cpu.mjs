@@ -119,6 +119,7 @@ const workspaceStub = {
   rows: async () => ({ ok: true, value: dbAnswers.row }),
   createRows: async (_by, _db, rows) => ({ ok: true, value: dbAnswers.created(rows.length) }),
   writeValues: async () => ({ ok: true, value: dbAnswers.written }),
+  duplicatePages: async () => ({ ok: true, value: dbAnswers.duplicated }),
 };
 const WORKSPACE = { idFromName: (n) => n, get: () => workspaceStub };
 const env = { DB, OAUTH_KV: KV, BOOTSTRAP_SECRET: 'bench-bootstrap', PAGE_ROOM, WORKSPACE };
@@ -203,6 +204,8 @@ dbAnswers = {
   row: JSON.stringify({ database: { id: gorevler, title: 'Görevler', schema }, row: agentRow(1) }),
   created: (n) => JSON.stringify({ rows: Array.from({ length: n }, (_, i) => agentRow(i)), pages: Array.from({ length: n }, (_, i) => pageRow(i)) }),
   written: JSON.stringify({ row: agentRow(3) }),
+  // Workspace.duplicatePages' answer: the copy's page JSON and where it is (Plan 4 Task 9).
+  duplicated: JSON.stringify({ page: { ...pageRow(1), kind: 'page', parent_id: ts, parent_kind: 'teamspace', cover: null, locked: false }, parent: { kind: 'teamspace', id: ts } }),
 };
 const rowProps = (i) => ({ Durum: 'Sürüyor', Etiketler: ['acil', 'yeni'], Tarih: '2026-12-05', Sorumlu: ['owner@bench.test'], Puan: i, Telefon: '+90 555', Proje: [`${ORIGIN}/p/${projeler}`] });
 
@@ -253,6 +256,8 @@ const scenarios = [
   ['update-page properties of a row (DO stubbed)', () => mcp('tools/call', { name: 'update-page', arguments: { id: gorevRow, properties: rowProps(3), properties_if_unchanged_since: new Date().toISOString() } })],
   ['update-page properties of GOREV-1 (address; DO stubbed)', () => mcp('tools/call', { name: 'update-page', arguments: { id: 'GOREV-1', properties: rowProps(3) } })],
   ['move-pages ×3 under GOREV-1 (one address lookup)', 'moveRow'],
+  // Plan 4 Task 9: the Worker resolves the id and passes the DO's JSON through.
+  ['duplicate-page (DO stubbed)', () => mcp('tools/call', { name: 'duplicate-page', arguments: { id: gorevRow } })],
 ];
 
 const rows = [];

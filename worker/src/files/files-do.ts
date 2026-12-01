@@ -148,6 +148,33 @@ export class Files extends DurableObject {
     }
   }
 
+  /**
+   * Copies several files within this shard (a duplicate's files, P4-R12): each `from` file's chunks
+   * as file `to` of page `page`, all in one transaction. The bytes copied, or `storage_full` when
+   * the object is full (nothing of this call is kept).
+   */
+  async copyMany(pairs: { from: string; to: string; page: string }[]): Promise<number | 'storage_full'> {
+    const sql = this.ctx.storage.sql;
+    try {
+      return this.ctx.storage.transactionSync(() => {
+        let bytes = 0;
+        for (const p of pairs) {
+          for (const r of sql.exec<{ n: number }>(
+            'INSERT INTO chunks (file_id, page_id, i, data) SELECT ?, ?, i, data FROM chunks WHERE file_id = ? ORDER BY i RETURNING length(data) AS n',
+            p.to,
+            p.page,
+            p.from,
+          )) bytes += r.n;
+        }
+        return bytes;
+      });
+    } catch (e) {
+      if (!isStorageFull(e)) throw e;
+      for (const p of pairs) this.drop(p.to);
+      return 'storage_full';
+    }
+  }
+
   /** Deletes one file's chunks (a failed or abandoned upload). */
   async deleteFile(fileId: string): Promise<void> {
     this.drop(fileId);

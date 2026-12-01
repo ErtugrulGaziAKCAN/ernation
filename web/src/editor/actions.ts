@@ -1,6 +1,6 @@
 import type { BlockNoteEditor } from '@blocknote/core';
 import { api } from '../api';
-import { messages } from '../i18n';
+import { errorText, messages } from '../i18n';
 import { refreshTree } from '../shell/tree-store';
 import { toast } from '../ui/toast';
 import { OPEN_SOURCE } from './blocks/source-popup';
@@ -93,13 +93,36 @@ export function deleteBlock(editor: AnyEditor, id: string) {
   if (editor.getBlock(id)) editor.removeBlocks([id]);
 }
 
-/** "Çoğalt": a copy right after the block (read now), the caret in the copy. */
+/**
+ * "Çoğalt": a copy right after the block (read now), the caret in the copy. A subpage block is its
+ * page (P4-R17 c): the page is duplicated (POST /api/pages/:id/duplicate, the copy's parent block
+ * written here) and a new subpage block after the original points at the copy; null then, as the
+ * block comes later.
+ */
 export function duplicateBlock(editor: AnyEditor, id: string): string | null {
   const block = editor.getBlock(id) as Block | undefined;
   if (!block) return null;
+  if (block.type === 'subpage' && typeof block.props.pageId === 'string' && block.props.pageId) {
+    void duplicateSubpage(editor, block.id, block.props.pageId);
+    return null;
+  }
   const [copy] = editor.insertBlocks(withoutIds([block]) as never, id, 'after') as Block[];
   if (copy) placeCaret(editor, copy.id);
   return copy?.id ?? null;
+}
+
+/** A subpage block's "Çoğalt": the page's copy, then its block after the original (or at the end, when the original went meanwhile). */
+async function duplicateSubpage(editor: AnyEditor, blockId: string, pageId: string): Promise<void> {
+  toast(messages().rowMenu.duplicating);
+  try {
+    const page = await api.duplicatePage(pageId, { subpage_block: false });
+    const block = { type: 'subpage', props: { pageId: page.id, label: page.title } };
+    if (editor.getBlock(blockId)) editor.insertBlocks([block as never], blockId, 'after');
+    else editor.insertBlocks([block as never], editor.document[editor.document.length - 1]!, 'after');
+    void refreshTree();
+  } catch (e) {
+    toast(errorText(e));
+  }
 }
 
 /** The caret at the end of a block, when it has text; otherwise the block stays as it is. */

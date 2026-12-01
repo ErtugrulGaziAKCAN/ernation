@@ -1,7 +1,9 @@
 import { validateSchema, type PropertyType } from '@ernation/shared';
 import { Hono, type Context } from 'hono';
 import { levelOfRankSql, pageAccess, rankOnPageSql, checkLevel, UUID } from '../acl/acl';
-import { fail, jsonBody, requireJson } from '../auth/http';
+import { MAX_TITLE } from '@ernation/shared';
+import { cleanLabel, fail, jsonBody, requireJson } from '../auth/http';
+import { appendCopyBlock, type DuplicateAnswer } from '../pages/duplicate';
 import { requireUser, type AuthUser } from '../auth/session';
 import { appendSubpages } from '../content/content';
 import type { AppEnv } from '../env';
@@ -115,6 +117,41 @@ databases.patch('/:id/schema', async (c) => {
   const input = await body(c);
   if (!UUID.test(id)) fail(404, 'page_not_found');
   return c.json(unwrap(await workspace(c.env).updateSchema(callerOf(me), id, input.ops)));
+});
+
+/**
+ * POST /api/databases/:id/duplicate {after?, title?, subpage_block?}: a copy of the database right
+ * after it (or after the sibling `after`) with the same title (or `title`): schema, views, rows
+ * with their values, bodies and files (pages/duplicate.ts; `edit` on the database's parent, `view`
+ * on the database; the DO checks). As POST /api/databases, a copy under a page gets a subpage block
+ * in that page's body unless `subpage_block: false`. 201 `{ page }`.
+ */
+databases.post('/:id/duplicate', async (c) => {
+  const me = await requireUser(c);
+  const { after, title, subpage_block: subpageBlock = true } = await body(c);
+  if (typeof subpageBlock !== 'boolean') fail(400, 'invalid_request');
+  if (!(after === undefined || after === null || (typeof after === 'string' && UUID.test(after)))) fail(400, 'invalid_position');
+  if (title !== undefined && typeof title !== 'string') fail(400, 'invalid_title');
+  const clean = typeof title === 'string' ? (title.trim() === '' ? '' : (cleanLabel(title, MAX_TITLE) ?? fail(400, 'title_too_long', { params: { max: MAX_TITLE } }))) : undefined;
+  const id = c.req.param('id');
+  if (!UUID.test(id)) fail(404, 'page_not_found');
+  const out = JSON.parse(
+    unwrap(await workspace(c.env).duplicatePages(callerOf(me), id, { database: true, ...(after !== undefined ? { after: after as string | null } : {}), ...(clean !== undefined ? { title: clean } : {}) })),
+  ) as DuplicateAnswer;
+  if (subpageBlock) appendCopyBlock(c.env, (p) => c.executionCtx.waitUntil(p), out, me.id);
+  return c.json({ page: out.page }, 201);
+});
+
+/**
+ * POST /api/databases/:id/rows/:rowId/duplicate: the row and its sub-items as new rows right after
+ * it (databases/duplicate.ts; `edit_content` on the database, `view` on the row). 201 `{ page }`.
+ */
+databases.post('/:id/rows/:rowId/duplicate', async (c) => {
+  const me = await requireUser(c);
+  await body(c);
+  const { id, rowId } = c.req.param();
+  if (!UUID.test(id) || !UUID.test(rowId)) fail(404, 'page_not_found');
+  return jsonText(c, unwrap(await workspace(c.env).duplicateRow(callerOf(me), id, rowId)), 201);
 });
 
 /**

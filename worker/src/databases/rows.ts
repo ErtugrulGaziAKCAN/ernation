@@ -126,6 +126,8 @@ export type RowsCtx = {
   usersAt: { at: number };
   /** Filled by every write batch: database id → its version after the batch, for each database the batch moved (live notices). */
   moved?: Map<string, number>;
+  /** Filled by every write batch: the databases whose stored values or schema it wrote (the DO snapshots them later, P4-R44). */
+  wrote?: Set<string>;
   /** Masks the rows a write answers with (the DO sets it; without it rows go out unmasked). */
   present?: Presenter;
   /** The same for an agent's write (the DO sets it). */
@@ -220,7 +222,7 @@ type Access = { id: string; kind: string; parent_id: string | null; trashed_at: 
  * on `acls` (what masking the answer needs, known from the cache beforehand, P4-R62 M5), and the
  * catch-up of the databases linked to `seed`.
  */
-async function read(ctx: RowsCtx, by: Caller, pageId: string, seed: string[], others: D1PreparedStatement[], acls: string[] = [], opts: { users?: boolean } = {}) {
+export async function read(ctx: RowsCtx, by: Caller, pageId: string, seed: string[], others: D1PreparedStatement[], acls: string[] = [], opts: { users?: boolean } = {}) {
   const { store, d1 } = ctx;
   const needEdges = !store.hasEdges();
   const comp = needEdges ? new Set(seed) : store.component(seed);
@@ -315,7 +317,7 @@ export async function complete(ctx: RowsCtx, ensured: Ensured, done: Set<string>
  * databases it reads moved past what its computed values reflect, while it or that database was
  * just read (a warm pair is kept in step by the changes themselves).
  */
-function reconcileSets(store: DbCacheStore, computer: Computer, ensured: Ensured, comp: Set<string>) {
+export function reconcileSets(store: DbCacheStore, computer: Computer, ensured: Ensured, comp: Set<string>) {
   const changed = new Map<string, Set<string>>();
   const stale = new Map<string, Set<string>>();
   for (const id of comp) {
@@ -340,9 +342,13 @@ function reconcileSets(store: DbCacheStore, computer: Computer, ensured: Ensured
 // --- values ----------------------------------------------------------------------------------------
 
 /** What a write is about to store: rows (new or changed), schemas with new options, unique-id counters. */
-/** `trashed`: a row in the trash whose relation list a mirror changed (written, never cached or computed). */
-type Staged = { db: string; row: CachedRow; insert: boolean; values: boolean; title: boolean; trashed?: boolean };
-type Txn = {
+/**
+ * `trashed`: a row in the trash whose relation list a mirror changed (written, never cached or
+ * computed). A new row (`insert`) may name `from`, a page whose body it starts with (a duplicate,
+ * copied D1-side), and `custom`: its own permissions (`acl_id` is then `c:<its id>`).
+ */
+export type Staged = { db: string; row: CachedRow; insert: boolean; values: boolean; title: boolean; trashed?: boolean; from?: string; custom?: boolean };
+export type Txn = {
   by: Caller | Writer;
   now: number;
   /** SQL over ?1 (the subject page) and ?2 (the caller): the write's permission rule (`1` for reconciles). */
@@ -354,6 +360,11 @@ type Txn = {
   uid: Map<string, number>;
   /** Rows whose page JSON (POST /api/pages's shape) the batch reads back. */
   pages?: string[];
+  /**
+   * More statements for the write batch (a duplicate's bodies, sub-pages, files and grants), after
+   * the rows: `mark` is SQL true only when the batch's guard held (they must check it).
+   */
+  extra?: (mark: string) => D1PreparedStatement[];
 };
 
 /** A working copy of a database's schema for one write: options a value creates join it once. */
@@ -528,7 +539,7 @@ function applyValues(
  * the trash is not cached: it is read from D1 (one more read, only when one is involved) and its
  * list is written too, so the pair is still two-sided after a restore (P4-R60 I3).
  */
-async function stageMirrors(ctx: RowsCtx, txn: Txn, rowId: string, changes: { prop: PropertyDef; before: string[]; after: string[] }[]): Promise<void> {
+export async function stageMirrors(ctx: RowsCtx, txn: Txn, rowId: string, changes: { prop: PropertyDef; before: string[]; after: string[] }[]): Promise<void> {
   const trashed = new Map<string, { db: string; row: CachedRow }>();
   // Every change of the call sees the partner lists the changes before it produced: two relations
   // reaching the same row (R1↔P1 and R2↔P2, or a pair within one database) both land (P4-R61 N1).
@@ -891,7 +902,7 @@ type CommitOut = { pages: string[] };
  *   computed-only rows, one `schema` per database with new options (P4-R20); meta.seq;
  * - unique-id counters (guarded by the expected value), and the versions read back.
  */
-async function commit(ctx: RowsCtx, txn: Txn, changed: Map<string, Set<string>>, stale: Map<string, Set<string>>, comp: Set<string>): Promise<DbResult<CommitOut>> {
+export async function commit(ctx: RowsCtx, txn: Txn, changed: Map<string, Set<string>>, stale: Map<string, Set<string>>, comp: Set<string>): Promise<DbResult<CommitOut>> {
   const { store, computer, d1 } = ctx;
   // Values the run reads from other rows bring those rows' touched sets along: make them known first.
   computer.touchAll(comp);
@@ -994,16 +1005,21 @@ async function commit(ctx: RowsCtx, txn: Txn, changed: Map<string, Set<string>>,
     const inserts = list.filter((s) => s.insert).map((s) => ({
       id: s.row.id, title: s.row.title, search: normalizeForSearch(s.row.title), icon: s.row.icon, position: s.row.position,
       props: JSON.stringify(s.row.values), computed: Object.keys(s.row.computed).length ? JSON.stringify(s.row.computed) : null, n: s.row.unique_num,
+      ...(s.from ? { from: s.from } : {}), ...(s.custom ? { acl: `c:${s.row.id}` } : {}),
     }));
     if (inserts.length > 0) {
+      // A duplicated row starts with its source's body (`from`, copied here, D1-side) and may have its own permissions.
       stmts.push(
         stmt(
-          `INSERT INTO pages (id, parent_id, parent_kind, kind, space_kind, space_id, acl_id, title, search_title, search_body, icon, position,
-             created_by, created_at, edited_by, edited_at, under_row, props, computed, unique_num, props_edited_at, dbv)
-           SELECT j.value ->> '$.id', d.id, 'database', 'row', d.space_kind, d.space_id, d.acl_id, j.value ->> '$.title', j.value ->> '$.search', '',
+          `INSERT INTO pages (id, parent_id, parent_kind, kind, space_kind, space_id, acl_id, perm_custom, title, search_title, search_body, icon, position,
+             created_by, created_at, edited_by, edited_at, under_row, props, computed, unique_num, props_edited_at, dbv,
+             content_json, content_md, content_text, content_edited_at, content_edited_by)
+           SELECT j.value ->> '$.id', d.id, 'database', 'row', d.space_kind, d.space_id, COALESCE(j.value ->> '$.acl', d.acl_id),
+                  CASE WHEN j.value ->> '$.acl' IS NULL THEN 0 ELSE 1 END, j.value ->> '$.title', j.value ->> '$.search', COALESCE(src.search_body, ''),
                   j.value ->> '$.icon', j.value ->> '$.position', ?2, ?6, ?2, ?6, d.under_row, j.value ->> '$.props', j.value ->> '$.computed',
-                  j.value ->> '$.n', ?6, (SELECT version FROM databases WHERE page_id = d.id)
-           FROM json_each(?5) j, pages d WHERE d.id = ?7 AND ${MARK}`,
+                  j.value ->> '$.n', ?6, (SELECT version FROM databases WHERE page_id = d.id),
+                  src.content_json, src.content_md, COALESCE(src.content_text, ''), CASE WHEN src.id IS NOT NULL THEN ?6 END, CASE WHEN src.id IS NOT NULL THEN ?2 END
+           FROM json_each(?5) j JOIN pages d ON d.id = ?7 LEFT JOIN pages src ON src.id = j.value ->> '$.from' WHERE ${MARK}`,
           JSON.stringify(inserts), txn.now, db,
         ),
       );
@@ -1068,6 +1084,11 @@ async function commit(ctx: RowsCtx, txn: Txn, changed: Map<string, Set<string>>,
   for (const [id, next] of txn.uid) {
     stmts.push(stmt(`UPDATE databases SET next_unique_id = ?5 WHERE page_id = ?6 AND next_unique_id = ?7 AND ${MARK}`, next, id, store.get(id)!.next_unique_id));
   }
+  if (txn.extra) {
+    // Ids the mark names are the DO's own UUIDs (checked): inlined, so the extra statements bind only their own values.
+    if (!UUID.test(mainId) || !UUID.test(nonce)) throw new Error('commit: mark ids');
+    stmts.push(...txn.extra(`EXISTS (SELECT 1 FROM databases mk WHERE mk.page_id = '${mainId}' AND mk.synced ->> '$.w' = '${nonce}')`));
+  }
   const versionsAt = stmts.length;
   stmts.push(d1.prepare(`SELECT page_id, version FROM databases WHERE page_id IN (SELECT value FROM json_each(?1))`).bind(JSON.stringify(order)));
   const pagesAt = stmts.length;
@@ -1096,6 +1117,7 @@ async function commit(ctx: RowsCtx, txn: Txn, changed: Map<string, Set<string>>,
     }
     if (inStep) db.version = after;
     if (bumped.has(id)) ctx.moved?.set(id, after);
+    if ((byDb.get(id)?.length ?? 0) > 0 || schema) ctx.wrote?.add(id);
   }
   applyTouched(store, rec.touched);
   return ok({ pages: (txn.pages ?? []).map((_, i) => (out[pagesAt + i]?.results[0] as { j: string } | undefined)?.j ?? 'null') });

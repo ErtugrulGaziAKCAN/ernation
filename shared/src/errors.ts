@@ -184,6 +184,7 @@ export const ERRORS = {
   // Files and link previews
   file_too_large: 'Dosya çok büyük (en çok {max} MB).',
   storage_full: 'Dosya alanı doldu; eski dosyaları silin ya da çalışma alanı sahibine bildirin.',
+  duplicate_too_large: 'Çoğaltmak için çok büyük: en çok {max} sayfa ya da satır.',
   file_not_found: 'Dosya bulunamadı.',
   invalid_file: 'Dosya yüklenemedi.',
   invalid_file_limit: 'Dosya sınırı 1 ile 100 MB arasında olmalı.',

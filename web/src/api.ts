@@ -178,6 +178,9 @@ export const api = {
   patchPage: (id: string, fields: PagePatch) => request<{ page: PageDetail }>('PATCH', `/api/pages/${id}`, fields).then((r) => r.page),
   movePage: (id: string, parent: ParentRef, after?: After) =>
     request<{ page: PageFull }>('POST', `/api/pages/${id}/move`, after === undefined ? { parent } : { parent, after }).then((r) => r.page),
+  /** A copy of the page right after it (body, sub-pages, child databases, files); `subpage_block: false` when the caller writes the parent's block itself. */
+  duplicatePage: (id: string, opts: { subpage_block?: boolean } = {}) =>
+    request<{ page: PageFull }>('POST', `/api/pages/${id}/duplicate`, opts).then((r) => r.page),
   trashPage: (id: string) => request<unknown>('DELETE', `/api/pages/${id}`),
   restorePage: (id: string) => request<unknown>('POST', `/api/pages/${id}/restore`, {}),
   trash: () => request<{ pages: TrashPage[] }>('GET', '/api/trash').then((r) => r.pages),

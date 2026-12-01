@@ -86,3 +86,51 @@ describe('version snapshot size (spec §12)', () => {
     expect(large).toBeLessThan(400_000);
   });
 });
+
+// Database versions (P4-R44, spec §12): a version of a database is gzip JSON of its schema, views
+// and live rows' titles, icons, positions, unique numbers and stored values (versions.ts
+// `snapshotJson`), measured on 500- and 3,000-row databases of mixed property types.
+describe('database version size (P4-R44, spec §12)', () => {
+  it('snapshot bytes of a 500-row and a 3,000-row database', async () => {
+    const { snapshotJson, gzipText } = await import('../src/databases/versions');
+    const opt = (n: number) => Array.from({ length: n }, (_, i) => ({ id: `o${i}`, name: `Seçenek ${i}`, color: 'blue' }));
+    const schema = {
+      properties: [
+        { id: 'title', name: 'Ad', type: 'title', config: {} },
+        { id: 'num', name: 'Puan', type: 'number', config: { format: 'number' } },
+        { id: 'sel', name: 'Durum', type: 'select', config: { options: opt(6) } },
+        { id: 'tags', name: 'Etiketler', type: 'multi_select', config: { options: opt(12) } },
+        { id: 'date', name: 'Tarih', type: 'date', config: {} },
+        { id: 'chk', name: 'Bitti', type: 'checkbox', config: {} },
+        { id: 'txt', name: 'Not', type: 'rich_text', config: {} },
+        { id: 'who', name: 'Sorumlu', type: 'people', config: {} },
+        { id: 'rel', name: 'Proje', type: 'relation', config: { target: crypto.randomUUID(), partner: null, limit: null } },
+        { id: 'url', name: 'Bağlantı', type: 'url', config: {} },
+        { id: 'uid', name: 'Kod', type: 'unique_id', config: { prefix: 'GRV' } },
+      ],
+      sub_items: null,
+    };
+    const people = Array.from({ length: 10 }, () => crypto.randomUUID());
+    const projects = Array.from({ length: 40 }, () => crypto.randomUUID());
+    const fixture = (n: number) => ({
+      schema,
+      views: [{ id: crypto.randomUUID(), name: '', type: 'table', filter: null, sorts: [], group_by: null }],
+      version: 1,
+      rows: Array.from({ length: n }, (_, i) => ({
+        id: crypto.randomUUID(), title: `${word()} ${word()} ${i}`, icon: i % 7 === 0 ? '📌' : null, position: `a${i.toString(36)}`, unique_num: i + 1,
+        acl_id: 'c:db',
+        values: {
+          num: rand(10_000), sel: `o${rand(6)}`, tags: [`o${rand(12)}`, `o${rand(12)}`], date: { start: `2026-${1 + rand(12)}-${1 + rand(28)}`, end: null },
+          chk: i % 2 === 0, txt: [{ type: 'text', text: sentence(i, 4 + rand(8)), styles: {} }], who: [people[rand(10)]],
+          rel: [projects[rand(40)]], ...(i % 3 === 0 ? { url: `https://ornek.test/${word()}` } : {}),
+        },
+      })),
+    });
+    const sizes: Record<number, number> = {};
+    for (const n of [500, 3000]) sizes[n] = (await gzipText(snapshotJson(fixture(n) as never))).byteLength;
+    console.log(`DB snapshot gzip bytes: 500 rows ${sizes[500]}, 3,000 rows ${sizes[3000]}`);
+    expect(sizes[500]).toBeGreaterThan(5_000);
+    expect(sizes[3000]).toBeGreaterThan(sizes[500]!);
+    expect(sizes[3000]).toBeLessThanOrEqual(1_800_000);
+  });
+});

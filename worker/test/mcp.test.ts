@@ -16,7 +16,7 @@ import { connectRoom, until } from './room-client';
 const EXPECTED_TOOLS = [
   'search', 'fetch', 'create-pages', 'update-page', 'move-pages', 'trash-page', 'restore-page',
   'list-teamspaces', 'get-teamspace', 'get-share', 'share-page', 'unshare-page', 'list-users', 'get-self',
-  'query', 'create-database', 'update-database',
+  'query', 'create-database', 'update-database', 'duplicate-page',
 ];
 
 let owner: Who;
@@ -223,6 +223,14 @@ describe('tools run as the connecting person', () => {
     expect(await refused(memberToken, 'fetch', { id: a })).toBe('page_not_found');
     expect(await ok(memberToken, 'restore-page', { id: b })).toEqual({ ok: true });
     expect((await ok(memberToken, 'fetch', { id: b })).children.map((c: { id: string }) => c.id)).toEqual([a]);
+  });
+
+  it("duplicate-page returns the copy's url (Plan 4 Task 9)", async () => {
+    const id = (await ok(memberToken, 'create-pages', { parent: { type: 'teamspace', id: genel }, pages: [{ title: 'Kopyalanacak' }] })).pages[0].id;
+    const r = await ok(memberToken, 'duplicate-page', { id });
+    expect(r.page).toMatchObject({ title: 'Kopyalanacak', url: `${ORIGIN}/p/${r.page.id}` });
+    expect(r.page.id).not.toBe(id);
+    expect(await refused(viewerToken, 'duplicate-page', { id: sharedChild })).toBe('forbidden');
   });
 
   it('share-page, get-share and unshare-page; an agent cannot invite a new guest by email', async () => {

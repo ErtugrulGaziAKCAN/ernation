@@ -28,6 +28,7 @@ import { LINKED_TYPES, MAX_SCHEMA_OPS, type View } from '../databases/schema-ops
 import { addressesStmt, addressOf, type AddressRow } from '../databases/address';
 import { callerOf, workspace } from '../databases/stub';
 import { createPages, MAX_CREATE, movePage, patchPage, requireLive, restorePage, trashPage, type PageMetaOut } from '../pages/write';
+import { appendCopyBlock, type DuplicateAnswer } from '../pages/duplicate';
 import { sendPageMeta } from '../rooms/page-room';
 import { usersJson } from '../users/routes';
 
@@ -1072,20 +1073,34 @@ const trashTool: ToolDef<z.ZodObject<{ id: typeof PAGE_ID }>> = {
   name: 'trash-page',
   title: 'Move a page to the trash',
   description:
-    'Move a page and everything under it to the trash (restorable for 30 days). Needs full access; a database row needs edit_content (a locked row: full). Always confirm with the user before calling, naming the page. / Türkçe: Sayfayı alt sayfalarıyla çöp kutusuna taşır (30 gün geri alınabilir); tam erişim gerekir, veritabanı satırı için içerik düzenleme yeter (kilitliyse tam erişim); önce kullanıcıya sorun.',
+    'Move a page and everything under it to the trash (restorable for 30 days). Needs full access; a database row needs edit_content (a locked row: full) and takes its sub-items along. Always confirm with the user before calling, naming the page. / Türkçe: Sayfayı alt sayfalarıyla çöp kutusuna taşır (30 gün geri alınabilir); tam erişim gerekir, veritabanı satırı için içerik düzenleme yeter (kilitliyse tam erişim) ve alt öğeleri de gider; önce kullanıcıya sorun.',
   inputSchema: z.object({ id: PAGE_ID }),
   annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false },
-  run: async (ctx, { id }) => trashPage(ctx.db, ctx.me, await pageId(ctx, id), rowTouched(ctx)),
+  run: async (ctx, { id }) => trashPage(ctx.db, ctx.me, await pageId(ctx, id), ctx.env),
 };
 
 const restoreTool: ToolDef<z.ZodObject<{ id: typeof PAGE_ID }>> = {
   name: 'restore-page',
   title: 'Restore a page from the trash',
   description:
-    'Bring a trashed page back where it was, with everything trashed with it and its permissions. Needs full access; a database row needs edit_content (a locked row: full). Its parent must not be in the trash. / Türkçe: Çöpteki sayfayı alt sayfaları ve izinleriyle eski yerine geri getirir; tam erişim gerekir, veritabanı satırı için içerik düzenleme yeter.',
+    'Bring a trashed page back where it was, with everything trashed with it (a row: its sub-items) and its permissions. Needs full access; a database row needs edit_content (a locked row: full). Its parent must not be in the trash. / Türkçe: Çöpteki sayfayı alt sayfaları (satırda alt öğeleri) ve izinleriyle eski yerine geri getirir; tam erişim gerekir, veritabanı satırı için içerik düzenleme yeter.',
   inputSchema: z.object({ id: PAGE_ID }),
   annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true },
-  run: async (ctx, { id }) => restorePage(ctx.db, ctx.me, await pageId(ctx, id), (p) => ctx.waitUntil(relinkRestored(ctx.env, p, ctx.me.id)), rowTouched(ctx)),
+  run: async (ctx, { id }) => restorePage(ctx.db, ctx.me, await pageId(ctx, id), (p) => ctx.waitUntil(relinkRestored(ctx.env, p, ctx.me.id)), ctx.env),
+};
+
+const duplicateTool: ToolDef<z.ZodObject<{ id: typeof PAGE_ID }>> = {
+  name: 'duplicate-page',
+  title: 'Duplicate a page',
+  description:
+    'Copy a page right after itself with the same title: its body, sub-pages, child databases with their rows, and files. A database copies as a database (two-way relations to other databases become one-way), a row as a row with its sub-items. Needs view on the page and the right to add a page next to it (edit on its parent; a row: edit_content on its database). At most a few thousand pages per copy. / Türkçe: Sayfayı aynı başlıkla hemen yanına kopyalar (gövde, alt sayfalar, alt veritabanları satırlarıyla, dosyalar); veritabanı veritabanı, satır alt öğeleriyle satır olarak kopyalanır.',
+  inputSchema: z.object({ id: PAGE_ID }),
+  annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false },
+  async run(ctx, { id }) {
+    const out = JSON.parse(unwrap(await workspace(ctx.env).duplicatePages(callerOf(ctx.me), await pageId(ctx, id)))) as DuplicateAnswer & { page: PageJson };
+    appendCopyBlock(ctx.env, (p) => ctx.waitUntil(p), out, ctx.me.id);
+    return { page: pageOut(ctx.origin, out.page) };
+  },
 };
 
 const listTeamspacesTool: ToolDef<z.ZodObject<Record<string, never>>> = {
@@ -1200,7 +1215,7 @@ class PartialError extends Error {
 export const TOOLS: ToolDef<any>[] = [
   search, fetchTool, createTool, updateTool, moveTool, trashTool, restoreTool,
   listTeamspacesTool, getTeamspaceTool, getShareTool, shareTool, unshareTool, listUsersTool, getSelfTool,
-  queryTool, createDatabaseTool, updateDatabaseTool,
+  queryTool, createDatabaseTool, updateDatabaseTool, duplicateTool,
 ];
 export const TOOL_NAMES = TOOLS.map((t) => t.name);
 

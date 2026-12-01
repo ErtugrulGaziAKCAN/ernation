@@ -11,12 +11,13 @@ const api = vi.hoisted(() => ({
   trashPage: vi.fn(),
   movePage: vi.fn(),
   copyFile: vi.fn(),
+  duplicatePage: vi.fn(),
 }));
 vi.mock('../src/api', () => ({ api }));
 vi.mock('../src/shell/tree-store', () => ({ refreshTree: vi.fn(async () => {}) }));
 vi.mock('../src/ui/toast', () => ({ toast: vi.fn() }));
 
-const { insertChildPage, moveBlockTo, setEditorHost, turnIntoPage } = await import('../src/editor/actions');
+const { duplicateBlock, insertChildPage, moveBlockTo, setEditorHost, turnIntoPage } = await import('../src/editor/actions');
 const { toast } = await import('../src/ui/toast');
 const { messages } = await import('../src/i18n');
 
@@ -210,3 +211,25 @@ describe('files carried to another page (fix round 1, R18)', () => {
     expect(api.copyFile).toHaveBeenCalledTimes(1);
   });
 });
+
+describe('duplicating a subpage block (P4-R17 c)', () => {
+  it('copies its page (no block from the server) and points a new block after it at the copy', async () => {
+    api.duplicatePage.mockResolvedValue({ id: COPY, title: 'Alt' });
+    const blocks: B[] = [{ id: 's1', type: 'subpage', props: { pageId: CHILD, label: 'Alt' }, children: [] }, para('p2', 'sonra')];
+    const editor = fakeEditor(blocks);
+    expect(duplicateBlock(editor as never, 's1')).toBeNull();
+    await vi.waitFor(() => expect(blocks).toHaveLength(3));
+    expect(api.duplicatePage).toHaveBeenCalledWith(CHILD, { subpage_block: false });
+    expect(blocks.map((b) => [b.type, b.props.pageId])).toEqual([['subpage', CHILD], ['subpage', COPY], ['paragraph', undefined]]);
+    expect(toast).toHaveBeenCalledWith(messages().rowMenu.duplicating);
+  });
+
+  it('a refused copy shows the error and adds no block', async () => {
+    api.duplicatePage.mockRejectedValue(Object.assign(new Error('Bu işlem için izniniz yok.'), { code: 'forbidden' }));
+    const blocks: B[] = [{ id: 's1', type: 'subpage', props: { pageId: CHILD, label: 'Alt' }, children: [] }];
+    duplicateBlock(fakeEditor(blocks) as never, 's1');
+    await vi.waitFor(() => expect(toast).toHaveBeenCalledTimes(2));
+    expect(blocks).toHaveLength(1);
+  });
+});
+

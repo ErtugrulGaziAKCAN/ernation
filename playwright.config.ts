@@ -36,6 +36,8 @@ export default defineConfig({
     { name: 'signup', testMatch: 'signup.spec.ts', dependencies: ['mcp'], use: { ...devices['Desktop Chrome'], viewport: { width: 1280, height: 800 } } },
     // editor*.spec.ts (plan 3): the live page editor with two people (owner and member) in two browsers.
     { name: 'editor', testMatch: /editor.*\.spec\.ts/, dependencies: ['signup'], use: { ...devices['Desktop Chrome'], viewport: { width: 1280, height: 800 } } },
+    // database*.spec.ts (plan 4, P4-R26): databases, versions and duplicates, after the editor's specs.
+    { name: 'database', testMatch: /database.*\.spec\.ts/, dependencies: ['editor'], use: { ...devices['Desktop Chrome'], viewport: { width: 1280, height: 800 } } },
   ],
   webServer: {
     command: 'node e2e/serve.mjs',

@@ -2,7 +2,7 @@ import { ChevronRight, FileText, MoreHorizontal, Plus } from 'lucide-react';
 import { useState, type DragEvent, type MouseEvent } from 'react';
 import type { ParentRef } from '../api';
 import { useT } from '../i18n';
-import { createPage, movePage, openPage, setFavorite } from './actions';
+import { createPage, duplicatePage, movePage, openPage, setFavorite } from './actions';
 import { dropOnPage, favoriteAfter, zoneAt, type Zone } from './dnd';
 import { DRAG_TYPE, endDrag, getDragged, setHint, startDrag, useDropHint } from './drag-state';
 import { RowMenu } from './RowMenu';
@@ -133,6 +133,7 @@ function PageNode({ ctx, id, depth, favoritesRoot }: { ctx: TreeContext; id: str
             expanded,
             (open) => expandedRows.set((m) => (open ? { ...m, [expandKey]: true } : Object.fromEntries(Object.entries(m).filter(([k]) => k !== expandKey)))),
             () => openPage(id, { newTab: e.metaKey || e.ctrlKey, title: page.title, icon: page.icon }),
+            () => void duplicatePage(id),
           )
         }
       >

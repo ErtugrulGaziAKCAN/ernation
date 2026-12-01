@@ -6,9 +6,11 @@ import { requireUser } from '../auth/session';
 import { changesBody } from '../changes';
 import { treeBody, trashBody } from './tree';
 import { sendPageMeta } from '../rooms/page-room';
+import { appendCopyBlock, type DuplicateAnswer } from './duplicate';
 import { createPage, deleteFavorite, movePage, pageDetail, patchPage, putFavorite, restorePage, trashPage } from './write';
 import { getProperties, patchProperties } from '../databases/routes';
-import { workspace } from '../databases/stub';
+import { unwrap } from '../databases/result';
+import { callerOf, workspace } from '../databases/stub';
 
 const MAX_BODY = 8192;
 
@@ -58,7 +60,7 @@ pages.get('/:id/properties', getProperties);
 pages.patch('/:id/properties', patchProperties);
 pages.delete('/:id', async (c) => {
   const me = await requireUser(c);
-  return c.json(await trashPage(c.env.DB, me, c.req.param('id'), rowTouched(c, me)));
+  return c.json(await trashPage(c.env.DB, me, c.req.param('id'), c.env));
 });
 // A moved page's subpage block moves along, and a restored page's comes back (F7), after the response.
 pages.post('/:id/move', async (c) => {
@@ -68,8 +70,24 @@ pages.post('/:id/move', async (c) => {
 pages.post('/:id/restore', async (c) => {
   const me = await requireUser(c);
   await body(c);
-  return c.json(await restorePage(c.env.DB, me, c.req.param('id'), (p) => c.executionCtx.waitUntil(relinkRestored(c.env, p, me.id)), rowTouched(c, me)));
+  return c.json(await restorePage(c.env.DB, me, c.req.param('id'), (p) => c.executionCtx.waitUntil(relinkRestored(c.env, p, me.id)), c.env));
 });
+/**
+ * POST /api/pages/:id/duplicate {subpage_block?}: a copy of the page with what is under it, right
+ * after it (P4-R7; a database as a database, a row as a row), made by the Workspace DO, which
+ * checks the access (`view` on the page and the right to add a page next to it). As POST
+ * /api/pages, a copy under a page gets a subpage block in that page's body after the response,
+ * unless `subpage_block: false` (the editor's block duplicate writes its own). 201 `{ page }`.
+ */
+pages.post('/:id/duplicate', async (c) => {
+  const me = await requireUser(c);
+  const { subpage_block: subpageBlock = true } = await body(c);
+  if (typeof subpageBlock !== 'boolean') fail(400, 'invalid_request');
+  const out = JSON.parse(unwrap(await workspace(c.env).duplicatePages(callerOf(me), c.req.param('id')))) as DuplicateAnswer;
+  if (subpageBlock) appendCopyBlock(c.env, (p) => c.executionCtx.waitUntil(p), out, me.id);
+  return c.json({ page: out.page }, 201);
+});
+
 
 /** Mounted at /api. */
 export const tree = new Hono<AppEnv>();
