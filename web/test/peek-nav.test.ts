@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { neighbours, peekOrder, peekStep } from '../src/database/peek/peek-nav';
+import { focusAfterArrow, neighbours, peekOrder, peekStep } from '../src/database/peek/peek-nav';
 
 // The peek's previous and next row (Plan 5 Task 9): the order the view shows (groups flattened),
 // and the shortcuts: ⌘⇧K / ⌘⇧J on a Mac and in the desktop app, Ctrl+Shift+K / J in other browsers,
@@ -31,6 +31,19 @@ describe('peek navigation', () => {
     expect(order).toEqual(['r2', 'r1', 'r3', 'r4']);
     expect(neighbours(order, 'r1')).toEqual({ prev: 'r2', next: 'r3' });
     expect(neighbours(order, 'r3')).toEqual({ prev: 'r1', next: 'r4' });
+  });
+
+  it('focusAfterArrow: lost focus goes to the panel; a render while the next page loads keeps watching (re-review N1)', () => {
+    // No arrow pressed: nothing to do.
+    expect(focusAfterArrow(null, 'r1', 'lost')).toEqual({ panel: false, watching: false });
+    // "Next" at the end of the loaded rows: a render during loadMore (same row, arrow still focused) keeps the watch…
+    expect(focusAfterArrow('r100', 'r100', 'kept')).toEqual({ panel: false, watching: true });
+    // …so when the arrow then turns disabled and the browser drops focus, the panel takes it.
+    expect(focusAfterArrow('r100', 'r100', 'lost')).toEqual({ panel: true, watching: false });
+    // The row moved and focus stayed on a working arrow: the press is over.
+    expect(focusAfterArrow('r1', 'r2', 'kept')).toEqual({ panel: false, watching: false });
+    // The row moved to the first one and the arrow turned disabled: the panel takes focus.
+    expect(focusAfterArrow('r2', 'r1', 'lost')).toEqual({ panel: true, watching: false });
   });
 
   it('peekStep: ⌘⇧ on a Mac and in the desktop app, Ctrl+Shift or Alt+Shift elsewhere', () => {

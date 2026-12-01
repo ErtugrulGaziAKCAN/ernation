@@ -16,6 +16,7 @@ import type { DbState, DbStore } from '../db-store';
 import { RowLayoutEditor } from '../RowLayoutEditor';
 import {
   closePeek,
+  focusAfterArrow,
   MIN_PEEK,
   movePeek,
   neighbours,
@@ -120,13 +121,16 @@ export function Peek({ pageId, view, rowId }: { pageId: string; view: string | n
     if (panel && !panel.contains(document.activeElement)) panel.focus();
   }, [rowId]);
   // An arrow pressed at the first or last row turns disabled and the browser drops its focus to the
-  // page: the panel takes it instead (review m9).
-  const arrowed = useRef(false);
+  // page: the panel takes it instead (review m9). `arrowed`: the row shown when an arrow was pressed,
+  // watched until that press has played out (focusAfterArrow; a next page loading keeps it, N1).
+  const arrowed = useRef<string | null>(null);
   useEffect(() => {
-    if (!arrowed.current) return;
+    if (arrowed.current === null) return;
     const el = document.activeElement;
-    if (el === document.body || el === null || (el instanceof HTMLButtonElement && el.disabled)) ref.current?.querySelector<HTMLElement>('[role="dialog"]')?.focus();
-    if (el !== document.body) arrowed.current = false;
+    const lost = el === document.body || el === null || (el instanceof HTMLButtonElement && el.disabled);
+    const out = focusAfterArrow(arrowed.current, rowId, lost ? 'lost' : 'kept');
+    if (out.panel) ref.current?.querySelector<HTMLElement>('[role="dialog"]')?.focus();
+    if (!out.watching) arrowed.current = null;
   });
 
   // The side panel's width: kept in this browser, at least MIN_PEEK, following the window.
@@ -196,7 +200,7 @@ export function Peek({ pageId, view, rowId }: { pageId: string; view: string | n
         aria-keyshortcuts={prevKeys.aria}
         disabled={!prev}
         data-testid="peek-prev"
-        onClick={() => ((arrowed.current = true), void step(-1))}
+        onClick={() => ((arrowed.current = rowId), void step(-1))}
       >
         <ChevronUp size={16} aria-hidden />
       </button>
@@ -208,7 +212,7 @@ export function Peek({ pageId, view, rowId }: { pageId: string; view: string | n
         aria-keyshortcuts={nextKeys.aria}
         disabled={!canNext}
         data-testid="peek-next"
-        onClick={() => ((arrowed.current = true), void step(1))}
+        onClick={() => ((arrowed.current = rowId), void step(1))}
       >
         <ChevronDown size={16} aria-hidden />
       </button>

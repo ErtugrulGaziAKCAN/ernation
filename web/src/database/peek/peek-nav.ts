@@ -55,6 +55,18 @@ export function peekKeys(platform: Platform, step: -1 | 1): { shown: string; ari
   return { shown: `Ctrl+Shift+${l} / Alt+Shift+${l}`, aria: `Control+Shift+${l} Alt+Shift+${l}` };
 }
 
+/**
+ * After a click on an arrow (`from`: the row shown then), what a render does with focus (review m9,
+ * re-review N1). Focus lost (on the page, or on the arrow now disabled) goes to the panel, and the
+ * watch ends. Focus kept on a working control ends the watch only once the row changed: while the
+ * next page loads (`loadMore`) the row is the same and the arrow may still turn disabled.
+ */
+export function focusAfterArrow(from: string | null, rowId: string, focus: 'lost' | 'kept'): { panel: boolean; watching: boolean } {
+  if (from === null) return { panel: false, watching: false };
+  if (focus === 'lost') return { panel: true, watching: false };
+  return { panel: false, watching: from === rowId };
+}
+
 // --- the views a peek moves through ----------------------------------------------------------------
 
 /** A database view while it shows: its store (rows in the order shown, `loadMore`) and where its rows open. */
