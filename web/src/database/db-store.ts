@@ -219,9 +219,8 @@ export function createDbStore(dbId: string, deps: DbDeps): DbStore {
   let inFlight = 0;
   let drafts = 0;
   let cursor: string | null = null;
-  /** Pages loaded ("Daha fazla yükle" adds one), and how many rows the first one held. */
+  /** Pages loaded ("Daha fazla yükle" adds one). */
   let pages = 1;
-  let firstCount = 0;
   let total = 0;
   let status: DbState['status'] = 'loading';
   let error: string | null = null;
@@ -273,8 +272,8 @@ export function createDbStore(dbId: string, deps: DbDeps): DbStore {
   };
 
   /**
-   * Reads the rows again (P4-R78): the first page as the view orders it, and every row loaded after
-   * it by id (100 ids a query) in the order shown, so a change to any loaded row shows; a row that
+   * Reads the rows again (P4-R78, P4-R80): the first page as the view orders it, and every other row
+   * loaded before by id (100 ids a query) in the order shown, so a change to any loaded row shows; a row that
    * no longer matches or is no longer visible drops out. The next page then starts after the rows
    * loaded, at the current version.
    */
@@ -286,7 +285,10 @@ export function createDbStore(dbId: string, deps: DbDeps): DbStore {
       cursor = result.next_cursor;
     } else {
       const ids = new Set(first.map((r) => r.id));
-      const tail = confirmed.slice(firstCount).map((r) => r.id).filter((id) => !ids.has(id));
+      // Every row loaded before that the new first page does not hold, in the order shown: rows of
+      // the old first page an insert or a sort pushed down stay too, so the count of rows held
+      // matches the view again and the next page starts after them (P4-R80).
+      const tail = confirmed.map((r) => r.id).filter((id) => !ids.has(id));
       const fresh = new Map<string, DbRow>();
       for (let i = 0; i < tail.length; i += PAGE_SIZE) {
         const r = await deps.query(body({ ids: tail.slice(i, i + PAGE_SIZE), page_size: PAGE_SIZE }));
@@ -295,7 +297,6 @@ export function createDbStore(dbId: string, deps: DbDeps): DbStore {
       confirmed = [...first, ...tail.flatMap((id) => fresh.get(id) ?? [])];
       cursor = result.next_cursor === null || confirmed.length >= result.total ? null : cursorAt(dbId, confirmed.length, result.version);
     }
-    firstCount = first.length;
     total = result.total;
   }
 

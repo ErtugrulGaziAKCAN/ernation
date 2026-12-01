@@ -156,6 +156,44 @@ describe('db-store', () => {
     expect(JSON.parse(atob(cursor.replace(/-/g, '+').replace(/_/g, '/')))).toEqual({ d: DB, o: 3, v: 2 });
   });
 
+  it('a row pushed out of the first page stays and the next page starts after the rows the view holds (P4-R80)', async () => {
+    // A view of 150 rows served by offset, as the worker pages (its cursor is `{d, o, v}`).
+    let view = Array.from({ length: 150 }, (_, i) => `r${i}`);
+    const offsetOf = (c: string | null | undefined) => (c ? (JSON.parse(atob(c.replace(/-/g, '+').replace(/_/g, '/'))) as { o: number }).o : 0);
+    const query = vi.fn(async (body: QueryBody): Promise<QueryResult> => {
+      if (body.ids) return { version: 1, total: view.length, rows: view.filter((id) => body.ids!.includes(id)).map((id) => row(id)), next_cursor: null };
+      const o = offsetOf(body.cursor);
+      const next = o + 100 < view.length ? btoa(JSON.stringify({ d: DB, o: o + 100, v: 1 })) : null;
+      return { version: 1, total: view.length, rows: view.slice(o, o + 100).map((id) => row(id)), next_cursor: next };
+    });
+    const { store, send } = harness({ query });
+    store.start();
+    await flush();
+    await store.loadMore();
+    expect(store.getState().rows).toHaveLength(150);
+    expect(store.getState().hasMore).toBe(false);
+    // A row is inserted at index 10: r99 leaves the first page.
+    view = [...view.slice(0, 10), 'new', ...view.slice(10)];
+    send({ t: 'changed' });
+    await vi.advanceTimersByTimeAsync(300);
+    await flush();
+    const ids = store.getState().rows.map((r) => r.id);
+    expect(ids).toHaveLength(151);
+    expect(ids).toContain('r99');
+    expect(ids).toEqual(view);
+    expect(store.getState().hasMore).toBe(false);
+    // One more row at the end: the next page starts after the 151 rows held and brings only it.
+    view = [...view, 'last'];
+    query.mockClear();
+    send({ t: 'changed' });
+    await vi.advanceTimersByTimeAsync(300);
+    await flush();
+    expect(store.getState().hasMore).toBe(true);
+    await store.loadMore();
+    expect(store.getState().rows.map((r) => r.id)).toEqual(view);
+    expect(offsetOf(query.mock.calls.at(-1)![0].cursor)).toBe(151);
+  });
+
   it('with only the first page loaded, a notice reads just that page', async () => {
     const { store, deps, send } = harness();
     store.start();
