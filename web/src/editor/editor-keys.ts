@@ -98,8 +98,9 @@ function run(editor: AnyEditor, view: EditorView, cmd: EditorShortcut, event: Ke
     case 'duplicate': {
       if (!editor.isEditable) return false;
       // A held ⌘D duplicates once (P4-R83 I3): a subpage block's copy is a server write; repeats are kept from the browser.
-      if (ignoresHeldKey(cmd, event)) return true;
+      // Fill-down in a table cell selection stays a local edit, so a held key keeps repeating it.
       if (isTableCellSelection(sel)) return editor.transact((tr) => fillCells(tr, sel, 'down')) || true;
+      if (ignoresHeldKey(cmd, event)) return true;
       const ids = targetIds(editor, view);
       if (ids.length > 1) duplicateBlocks(editor, ids);
       else duplicateBlock(editor, ids[0]!);

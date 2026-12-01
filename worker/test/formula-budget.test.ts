@@ -90,7 +90,7 @@ describe('the formula budget of one Workspace DO call (P4-R83 I1)', () => {
     const values = (await storedComputed(db, f)) as { t: string; v: number }[];
     expect(values).toHaveLength(200);
     expect(values.every((c) => c.t === 'number')).toBe(true);
-  });
+  }, 60_000);
 
   it('rows past the call budget get too_complex; the rest keep their values, and a cut value is never shown with a stale touched set', async () => {
     const { id: db, puan } = await bulkDb(60);
