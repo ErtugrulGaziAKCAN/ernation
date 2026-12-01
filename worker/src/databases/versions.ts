@@ -428,10 +428,13 @@ export async function restoreDatabase(ctx: RowsCtx, deps: RestoreDeps, by: Calle
   const MARK = `EXISTS (SELECT 1 FROM databases mk WHERE mk.page_id = '${dbId}' AND mk.synced ->> '$.w' = '${nonce}')`;
   const stmts: D1PreparedStatement[] = [
     d1.prepare(
+      // `version = ?6`: the version this restore read; the `restore` row's snapshot names the one
+      // after it, so a write that moved the database meanwhile refuses the batch (409) rather than
+      // leave that row off by one (P4-R75 N3).
       `UPDATE databases SET version = version + 1, schema = ?2, views = ?3, synced = json_set(synced, '$.w', ?4)
-       WHERE page_id = ?1 AND EXISTS (SELECT 1 FROM pages g WHERE g.id = ?1 AND g.kind = 'database' AND g.trashed_at IS NULL AND g.locked = 0
+       WHERE page_id = ?1 AND version = ?6 AND EXISTS (SELECT 1 FROM pages g WHERE g.id = ?1 AND g.kind = 'database' AND g.trashed_at IS NULL AND g.locked = 0
          AND ${rankOnPageSql('g', '?5')} >= ${EDIT})`,
-    ).bind(dbId, JSON.stringify(schema), JSON.stringify(snap.views), nonce, by.id),
+    ).bind(dbId, JSON.stringify(schema), JSON.stringify(snap.views), nonce, by.id, db.version),
   ];
   const otherDbs = new Set([...txn.staged.values()].map((s) => s.db).filter((d) => d !== dbId));
   for (const other of otherDbs) stmts.push(d1.prepare(`UPDATE databases SET version = version + 1 WHERE page_id = ?1 AND ${MARK}`).bind(other));

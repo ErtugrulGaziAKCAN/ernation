@@ -476,6 +476,11 @@ describe('restoring a database version (P4-R15, P4-R18)', () => {
     // The state before the restore was kept as a version first (it changed since v).
     expect(list.filter((x) => x.kind === 'auto')).toHaveLength(2);
     expect((await e.DB.prepare('SELECT format FROM history WHERE id = ?').bind(r.id).first<string>('format'))).toBe('database');
+    // Its snapshot names the version the restore wrote (P4-R75 N3).
+    const blob = (await e.DB.prepare('SELECT snapshot FROM history WHERE id = ?').bind(r.id).first<{ snapshot: ArrayBuffer | number[] }>())!.snapshot;
+    const bytes = blob instanceof ArrayBuffer ? new Uint8Array(blob) : Uint8Array.from(blob);
+    const snap = JSON.parse(await new Response(new Response(bytes).body!.pipeThrough(new DecompressionStream('gzip'))).text()) as { version: number };
+    expect(snap.version).toBe(await e.DB.prepare('SELECT version FROM databases WHERE page_id = ?').bind(db).first<number>('version'));
   });
 
   it('a restore that changes a property’s type over rows the restorer cannot edit is refused (conversion_restricted)', async () => {

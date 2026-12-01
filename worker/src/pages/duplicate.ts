@@ -63,14 +63,16 @@ export const DUPLICATE_BODY_BYTES = 20 * 1024 * 1024;
 export const DUPLICATE_HELD_BYTES = 16 * 1024 * 1024;
 /** One read of bodies to rewrite: a quarter of the held budget (sources, plus about as much JSON and markdown out). */
 export const DUPLICATE_READ_BYTES = DUPLICATE_HELD_BYTES / 4;
+/** One read of bodies scanned for file addresses: half the held budget (sources only, each dropped once scanned; P4-R75). */
+export const DUPLICATE_SCAN_BYTES = DUPLICATE_HELD_BYTES / 2;
 /** Duplicates a person may make in an hour (P4-R73 I4: one at the cap writes ~9 % of a day's D1 rows). */
 export const DUPLICATES_PER_HOUR = 10;
 /** One write statement's JSON (a D1 value holds 2 MB). */
 const WRITE_JSON = 1_400_000;
 
-export type DuplicateLimits = { maxPages: number; bodyBytes: number; readBytes: number; streamedFiles: number };
+export type DuplicateLimits = { maxPages: number; bodyBytes: number; readBytes: number; scanBytes: number; streamedFiles: number };
 export const duplicateLimits = (): DuplicateLimits => ({
-  maxPages: DUPLICATE_MAX_PAGES, bodyBytes: DUPLICATE_BODY_BYTES, readBytes: DUPLICATE_READ_BYTES, streamedFiles: DUPLICATE_MAX_STREAMED_FILES,
+  maxPages: DUPLICATE_MAX_PAGES, bodyBytes: DUPLICATE_BODY_BYTES, readBytes: DUPLICATE_READ_BYTES, scanBytes: DUPLICATE_SCAN_BYTES, streamedFiles: DUPLICATE_MAX_STREAMED_FILES,
 });
 /** What the last duplicate read into the DO (tests: only bodies to rewrite, P4-R21). */
 export type DuplicateStats = { bodiesRead: string[] };
@@ -123,7 +125,7 @@ export class FileCopies {
       }
     }
   }
-  /** File rows the caller may read (visibleFilesStatement / mediaFilesStatement): only these are copied. */
+  /** File rows the caller may read (visibleFilesStatement): only these are copied. */
   addRows(rows: FileRow[]): void {
     for (const r of rows) this.rows.set(r.id, r);
   }
@@ -171,21 +173,63 @@ export function visibleFilesStatement(d1: D1Database, by: Caller, ids: string[])
 }
 
 /**
- * The files the media blocks (file, image, video, audio, pdf) of pages `ids` name, read D1-side
- * (json_tree: no body enters the DO for this), with the page whose body names each (`src`); only
- * files of pages the caller may read.
+ * The files the media blocks (file, image, video, audio, pdf) of the bodies `items` name, found in
+ * the DO (P4-R75: a D1-side json_tree scan charged a read per JSON node, ~66 rows per KB): the
+ * bodies that hold a file address are read in reads of at most `readBytes` of JSON (about one row
+ * read per body), each body dropped once its media addresses are noted. One D1 call per read.
  */
-export function mediaFilesStatement(d1: D1Database, by: Caller, ids: string[]): D1PreparedStatement {
-  return d1
-    .prepare(
-      `SELECT p.id AS src, f.id, f.page_id, f.size, f.shard
-       FROM pages p, json_tree(CASE WHEN json_valid(p.content_json) THEN p.content_json ELSE '[]' END) t
-         JOIN files f ON f.id = substr(t.value, 49, 36) AND f.page_id = substr(t.value, 12, 36)
-         JOIN pages fp ON fp.id = f.page_id JOIN (${myAclsSql('?2')}) v ON v.acl_id = fp.acl_id
-       WHERE p.id IN (SELECT value FROM json_each(?1)) AND t.key = 'url' AND t.type = 'text' AND t.value LIKE '/api/files/%' AND length(t.value) = 84
-         AND json_extract(p.content_json, substr(t.path, 1, length(t.path) - 6) || '.type') IN ('image', 'video', 'audio', 'file', 'pdf')`,
-    )
-    .bind(JSON.stringify(ids), by.id);
+export async function scanMediaFiles(
+  d1: D1Database,
+  items: { id: string; bytes: number }[],
+  readBytes: number,
+  note: (src: string, fromPage: string, file: string) => void,
+): Promise<void> {
+  for (const g of groupsOf(items, readBytes)) {
+    const res = await d1
+      .prepare(`SELECT id, content_json FROM pages WHERE id IN (SELECT value FROM json_each(?1)) AND content_json LIKE '%/api/files/%'`)
+      .bind(JSON.stringify(g.map((x) => x.id)))
+      .all<{ id: string; content_json: string | null }>();
+    for (const row of res.results) for (const [page, file] of mediaRefs(row.content_json)) note(row.id, page, file);
+  }
+}
+
+/** The (page, file) pairs of a body's media blocks' own file addresses. */
+export function mediaRefs(json: string | null): [string, string][] {
+  if (!json) return [];
+  let blocks: unknown;
+  try {
+    blocks = JSON.parse(json);
+  } catch {
+    return [];
+  }
+  const out: [string, string][] = [];
+  const walk = (list: unknown) => {
+    if (!Array.isArray(list)) return;
+    for (const b of list as Block[]) {
+      if (!b || typeof b !== 'object') continue;
+      const url = b.props?.url;
+      const m = MEDIA.has(b.type) && typeof url === 'string' ? FILE_URL_ONE.exec(url) : null;
+      if (m) out.push([m[1]!, m[2]!]);
+      walk(b.children);
+    }
+  };
+  walk(blocks);
+  return out;
+}
+
+/** `items` in groups of at most `limit` bytes (one item over it is a group of its own). */
+function groupsOf<T extends { bytes: number }>(items: T[], limit: number): T[][] {
+  const groups: T[][] = [];
+  let size = 0;
+  for (const x of items) {
+    if (!groups.length || size + x.bytes > limit) {
+      groups.push([]);
+      size = 0;
+    }
+    groups[groups.length - 1]!.push(x);
+    size += x.bytes;
+  }
+  return groups;
 }
 
 /**
@@ -388,16 +432,7 @@ export async function rewriteAfter(
   readBytes: number,
   stats?: DuplicateStats,
 ): Promise<void> {
-  const groups: { id: string; to: string }[][] = [];
-  let size = 0;
-  for (const x of items) {
-    if (!groups.length || size + x.bytes > readBytes) {
-      groups.push([]);
-      size = 0;
-    }
-    groups[groups.length - 1]!.push(x);
-    size += x.bytes;
-  }
+  const groups = groupsOf(items, readBytes);
   const read = (g: { id: string }[]) =>
     // Only a body that (still) holds a subpage block or a file address leaves D1.
     d1.prepare(`SELECT id, content_json FROM pages WHERE id IN (SELECT value FROM json_each(?1)) AND ${REWRITE_SQL('pages')}`).bind(JSON.stringify(g.map((x) => x.id)));
@@ -604,7 +639,7 @@ export async function duplicatePages(
   const map = new Map<string, string>(sub.map((p) => [p.id, crypto.randomUUID()]));
   const newRoot = map.get(rootId)!;
   const files = new FileCopies();
-  // Icons, covers and rows' `files` values name their files here; media blocks D1-side below.
+  // Icons, covers and rows' `files` values name their files here; media blocks after the bodies are scanned.
   for (const p of sub) {
     const to = map.get(p.id)!;
     files.noteRef(to, p.icon);
@@ -623,17 +658,14 @@ export async function duplicatePages(
       `SELECT p.id FROM pages p JOIN (${myAclsSql('?2')}) v ON v.acl_id = p.acl_id WHERE p.id IN (SELECT value FROM json_each(?1)) AND p.trashed_at IS NULL AND p.kind = 'row'`,
     ).bind(JSON.stringify([...externalIds]), by.id),
     d1.prepare('SELECT shard, bytes, full_bytes FROM file_shards'),
-    visibleFilesStatement(d1, by, files.ids()),
-    mediaFilesStatement(d1, by, rewrite.map((p) => p.id)),
   ]);
   const schemas = new Map(((second[0]?.results ?? []) as { page_id: string; schema: string }[]).map((r) => [r.page_id, JSON.parse(r.schema) as Schema]));
   const seen = new Set(((second[1]?.results ?? []) as { id: string }[]).map((r) => r.id));
   const shards = (second[2]?.results ?? []) as ShardRow[];
-  files.addRows((second[3]?.results ?? []) as FileRow[]);
-  for (const r of (second[4]?.results ?? []) as (FileRow & { src: string })[]) {
-    files.note(map.get(r.src)!, r.page_id, r.id);
-    files.addRows([r]);
-  }
+  // Media blocks' files, found in the DO from chunked body reads (P4-R75), then every referenced
+  // file's row the caller may read (C2), in one D1 call.
+  await scanMediaFiles(d1, rewrite.map((p) => ({ id: p.id, bytes: p.json_bytes })), limits.scanBytes, (src, page, file) => files.note(map.get(src)!, page, file));
+  if (files.ids().length) files.addRows((await visibleFilesStatement(d1, by, files.ids()).all<FileRow>()).results);
 
   // The copies' columns that differ from their source.
   const entries: [string, Record<string, unknown>][] = [];

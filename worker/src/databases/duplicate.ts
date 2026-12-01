@@ -11,10 +11,10 @@ import {
   fileRowStatements,
   filesFitSql,
   placeCopies,
-  mediaFilesStatement,
   removeCopies,
   rewriteAfter,
   rewriteBody,
+  scanMediaFiles,
   subPagesStatement,
   visibleFilesStatement,
   type DuplicateLimits,
@@ -154,12 +154,9 @@ export async function duplicateRow(
     ...rows.filter((id) => flags.get(id)?.rewrite).map((id) => ({ id, bytes: flags.get(id)!.json_bytes })),
     ...pages.filter((p) => p.rewrite).map((p) => ({ id: p.id, bytes: p.json_bytes })),
   ];
-  const [own, media] = await d1.batch([visibleFilesStatement(d1, by, files.ids()), mediaFilesStatement(d1, by, rewrite.map((x) => x.id))]);
-  files.addRows((own?.results ?? []) as { id: string; page_id: string; size: number; shard: number }[]);
-  for (const r of (media?.results ?? []) as { src: string; id: string; page_id: string; size: number; shard: number }[]) {
-    files.note(map.get(r.src)!, r.page_id, r.id);
-    files.addRows([r]);
-  }
+  // Media blocks' files found in the DO from chunked body reads (P4-R75), then the rows the caller may read, in one call.
+  await scanMediaFiles(d1, rewrite, limits.scanBytes, (src, page, file) => files.note(map.get(src)!, page, file));
+  if (files.ids().length) files.addRows((await visibleFilesStatement(d1, by, files.ids()).all<{ id: string; page_id: string; size: number; shard: number }>()).results);
 
   // The new rows, right after the original, in tree order.
   const now = Date.now();

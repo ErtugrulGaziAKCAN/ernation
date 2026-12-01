@@ -310,6 +310,34 @@ describe('duplicating a page (P4-R7)', () => {
     expect(JSON.stringify(await blocksOf(copy.id))).toContain(f.url);
   });
 
+  it('a large body is scanned for its files in the DO, about one row read per body (P4-R75)', async () => {
+    const top = await pageFor([[ali, 'full']]);
+    const root = await child(top, 'Uzun gövdeli');
+    const kid = await child(root, 'Uzun çocuk');
+    const f = await upload(kid, new Uint8Array([5, 5]));
+    // ~360 KB of block JSON: 2,000 paragraphs and one image (json_tree read ~24,000 rows for it).
+    await setBody(kid, [...Array.from({ length: 2000 }, (_, i) => para(`Paragraf ${i}: biraz metin, biraz daha metin, ve biraz daha.`)), image(f.url)]);
+    const bytes = (await e.DB.prepare('SELECT length(content_json) AS n FROM pages WHERE id = ?').bind(kid).first<number>('n'))!;
+    expect(bytes).toBeGreaterThan(300_000);
+    const { read, page } = await runInDurableObject(ws(), async (inst: Workspace) => {
+      const counting = countingDb(e.DB);
+      const own = inst as unknown as { env: Env };
+      const real = own.env;
+      own.env = { ...real, DB: counting.db };
+      try {
+        const r = await inst.duplicatePages({ id: ali.id, role: ali.role }, root);
+        return { read: counting.rowsRead(), page: r.ok ? (JSON.parse(r.value).page.id as string) : null };
+      } finally {
+        own.env = real;
+      }
+    });
+    console.log(`duplicate with a ${bytes}-byte body: ${read} rows read`);
+    expect(read).toBeLessThanOrEqual(1_000);
+    const [newKid] = await children(page!);
+    const img = (await blocksOf(newKid!.id)).at(-1)!;
+    expect(img.props.url).toMatch(new RegExp(`^/api/files/${newKid!.id}/`));
+  });
+
   it('DUPLICATES_PER_HOUR duplicates in an hour, then 429 duplicate_limited with Retry-After (P4-R73 I4)', async () => {
     expect(DUPLICATES_PER_HOUR).toBe(10);
     const top = await pageFor([[ali, 'full'], [bea, 'full']]);
@@ -481,7 +509,7 @@ describe('duplicate limits (P4-R21)', () => {
     }
     await e.DB.prepare('UPDATE pages SET content_json = ?2 WHERE id = ?1')
       .bind(root, JSON.stringify(kids.map((k) => ({ id: `s${k.i}`, type: 'subpage', props: { pageId: k.id, label: `Sayfa ${k.i}` }, children: [] })))).run();
-    const { written, ms } = await runInDurableObject(ws(), async (inst: Workspace) => {
+    const { written, read, ms } = await runInDurableObject(ws(), async (inst: Workspace) => {
       const counting = countingDb(e.DB);
       const own = inst as unknown as { env: Env };
       const real = own.env;
@@ -490,12 +518,14 @@ describe('duplicate limits (P4-R21)', () => {
         const t0 = Date.now();
         const r = await inst.duplicatePages({ id: ali.id, role: ali.role }, root);
         expect(r.ok).toBe(true);
-        return { written: counting.rowsWritten(), ms: Date.now() - t0 };
+        return { written: counting.rowsWritten(), read: counting.rowsRead(), ms: Date.now() - t0 };
       } finally {
         own.env = real;
       }
     });
-    console.log(`duplicate of ${DUPLICATE_MAX_PAGES} pages with an image each: ${written} rows written, lock held ${ms} ms`);
+    console.log(`duplicate of ${DUPLICATE_MAX_PAGES} pages with an image each: ${written} rows written, ${read} rows read, lock held ${ms} ms`);
     expect(written).toBeLessThanOrEqual(10_000);
+    // Rows read stay bounded at the caps (P4-R75: the free plan reads 5 M rows a day).
+    expect(read).toBeLessThanOrEqual(50_000);
   });
 });
