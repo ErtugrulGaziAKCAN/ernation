@@ -272,7 +272,7 @@ export function Table(props: {
       stale: state.staleRows.size,
       pageSize: PAGE_SIZE,
     });
-    if (action) void (action === 'end' ? store.jumpToEnd() : store.loadMore());
+    if (action) void (action === 'end' ? store.jumpToEnd() : action === 'more' ? store.loadMore() : store.loadMore(action.group));
   }, [store, items, start, end, limit, state.hasMore, state.loadingMore, state.status, state.gap, state.total, state.rows.length, state.staleRows, unloaded]);
 
   // ---- focus: the roving tab stop, a pending jump, a fresh row ----
@@ -425,8 +425,11 @@ export function Table(props: {
     target?.focus();
     const at = target && pasteTarget(target);
     if (!at) return;
-    const value = pasteValue(at.prop, e.clipboardData.getData('text/plain'));
+    const text = e.clipboardData.getData('text/plain');
+    const value = pasteValue(at.prop, text);
     if (value !== undefined) props.onWrite(at.row.id, at.prop.id, value);
+    // Text naming no option of a select: the cell stays, and says why (re-review M-r2).
+    else if (text.trim() !== '' && ['select', 'status', 'multi_select'].includes(at.prop.type)) toast(mt.pasteNoOption);
   };
   // Space on a title is the row's opening, never its button's press (the press comes on key up).
   const onKeyUp = (e: KeyboardEvent<HTMLTableSectionElement>) => {

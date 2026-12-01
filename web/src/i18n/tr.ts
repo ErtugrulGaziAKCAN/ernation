@@ -1285,6 +1285,7 @@ export const tr = {
       hideSubItems: 'Alt öğeleri gizle',
       hideInView: 'Görünümde gizle',
       wrapColumn: 'Sütunu kaydır',
+      pasteNoOption: 'Yapıştırılan metin hiçbir seçenekle eşleşmiyor.',
     },
     /** The board and list views (Plan 5 Task 6): the Layout menu's board section, columns, cards and drops. */
     boardView: {

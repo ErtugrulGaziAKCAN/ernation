@@ -44,8 +44,9 @@ describe('dropTarget', () => {
     // Onto the header of group y: first in it.
     const header = items.findIndex((i) => i.kind === 'group' && i.group.key === 'y');
     expect(dropTarget(items, header, 20, 40, { id: 'a', group: 'x' }, { sorted: false, group: 'durum' })).toEqual({ after: null, group: { property: 'durum', from: 'x', to: 'y' } });
-    // Within its own group: no group change.
-    expect(dropTarget(items, 2, 25, 33, { id: 'a', group: 'x' }, { sorted: false, group: 'durum' })).toEqual({ after: 'b' });
+    // Within its own group: the move names that group, from = to (re-review I2b).
+    expect(dropTarget(items, 2, 25, 33, { id: 'a', group: 'x' }, { sorted: false, group: 'durum' })).toEqual({ after: 'b', group: { property: 'durum', from: 'x', to: 'x' } });
+    expect(dropTarget(items, 1, 5, 33, { id: 'a', group: 'x' }, { sorted: false, group: 'durum' })).toBeNull();
   });
 
   it('a drop beside rows not loaded yet has no known neighbour: refused, never the top of the database (review I4)', () => {

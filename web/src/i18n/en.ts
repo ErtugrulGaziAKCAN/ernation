@@ -1438,6 +1438,7 @@ export const en: Messages = {
       hideSubItems: 'Hide sub-items',
       hideInView: 'Hide in view',
       wrapColumn: 'Wrap column',
+      pasteNoOption: 'The pasted text matches no option.',
     },
     boardView: {
       preview: 'Card preview',
