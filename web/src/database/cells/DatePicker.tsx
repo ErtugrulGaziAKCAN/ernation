@@ -7,8 +7,8 @@ import { useDraft } from './TextCell';
 
 // A date property's picker: the start (and, with "Bitiş tarihi", the end) as the browser's own
 // date or date-and-time fields, "Saati ekle", the time zone of a time, "Bugün" and "Temizle".
-// The value is written when the picker closes (Temizle at once). A time is kept as wall time in
-// its zone; a time stored without a zone (UTC, written by the API) is shown in the reader's zone.
+// The value is written when the picker closes (Temizle at once). A time is edited as written
+// (P5-R75): the wall time in its zone, or a floating time (no zone) as it is.
 
 const pad = (n: number) => String(n).padStart(2, '0');
 /** `YYYY-MM-DD` and `HH:mm` of instant `ms` in zone `tz`. */
@@ -22,24 +22,12 @@ export function wallTime(ms: number, tz: string): { day: string; time: string } 
   return { day: `${String(parts.year).padStart(4, '0')}-${pad(parts.month!)}-${pad(parts.day!)}`, time: `${pad(parts.hour! % 24)}:${pad(parts.minute!)}` };
 }
 
-/** A UTC `YYYY-MM-DDTHH:mm` as wall time in `tz`. */
-const fromUtc = (s: string, tz: string) => {
-  const ms = Date.parse(`${s}:00Z`);
-  if (!Number.isFinite(ms)) return s;
-  const w = wallTime(ms, tz);
-  return `${w.day}T${w.time}`;
-};
-
 type Draft = { start: string; end: string | null; time: boolean; tz: string | null };
 
 function draftOf(v: unknown): Draft | null {
   const d = parseDateValue(v);
   if (!d) return null;
   const time = d.start.includes('T');
-  if (time && d.tz === null) {
-    const tz = viewerZone();
-    return { start: fromUtc(d.start, tz), end: d.end ? fromUtc(d.end, tz) : null, time, tz };
-  }
   return { start: d.start, end: d.end, time, tz: time ? d.tz : null };
 }
 

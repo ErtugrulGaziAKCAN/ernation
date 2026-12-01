@@ -1,9 +1,9 @@
 // The calendar view's pure model (Plan 5 Task 13): the days of a month grid and of a week, the
 // lanes event bars take in a row of days, and the date moves a drag or a key makes. Days are ISO
 // `YYYY-MM-DD` strings; a value's days follow F26 (database/dates.ts `calendarSpan`).
-import { addMonths, calendarSpan, dayKey, dayOf as dayNumber, instantOfWall, isoDay, todayIn, wallOfInstant, weekStartOf, type WeekStart } from '../database/dates';
-import { utcMs } from '../database/display';
-import type { DateValue } from '../database/types';
+import { addMonths, calendarSpan, dayKey, dayOf as dayNumber, isoDay, todayIn, weekStartOf, type WeekStart } from '../database/dates';
+import type { DateValue, PropertyDef, Schema } from '../database/types';
+import type { FullView } from './types';
 
 export type { WeekStart };
 
@@ -130,9 +130,9 @@ export function resizeDate(v: DateValue, edge: 'start' | 'end', day: string): Da
 }
 
 /**
- * The calendar days `v` covers for a viewer in `tz` (F26): only a date-time with a zone is
- * converted to the viewer's days; a value without a zone (a date, or a wall date-time) keeps its
- * own day. `{ start: '', end: '' }` for a malformed value.
+ * The calendar days `v` covers (P5-R75, "as written"): the days written, with or without a zone,
+ * for every viewer, as the table and the filters read them. `{ start: '', end: '' }` for a
+ * malformed value. (`tz` is the viewer's zone; a stored date never converts to it.)
  */
 export function dayOf(v: DateValue, tz: string): { start: string; end: string } {
   const span = calendarSpan(v, tz);
@@ -156,15 +156,19 @@ export function calendarWindow(mode: 'month' | 'week', anchor: string, weekStart
   return { from: grid[0]![0]!, to: grid[5]![6]! };
 }
 
+/** The time of day `v` starts at ('HH:mm'), as written (P5-R75); null for a date. */
+export function timeOf(v: DateValue, _tz?: string): string | null {
+  const m = /^\d{4}-\d{2}-\d{2}T(\d{2}):(\d{2})$/.exec(v.start);
+  return m ? `${m[1]}:${m[2]}` : null;
+}
+
 /**
- * The time of day `v` starts at for a viewer in `tz` ('HH:mm'), as `dayOf` reads its day (F26): a
- * date-time with a zone in the viewer's zone, a wall date-time as written; null for a date.
+ * The property a calendar colours its events by: the first select or status among the view's shown
+ * properties (in the view's order), or none (grey). Its window reads only this and the date property
+ * (Task 13 review M14).
  */
-export function timeOf(v: DateValue, tz: string): string | null {
-  const m = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})$/.exec(v.start);
-  if (!m) return null;
-  if (v.tz === null) return `${m[4]}:${m[5]}`;
-  const wall = wallOfInstant(instantOfWall(utcMs(+m[1]!, +m[2]!, +m[3]!, +m[4]!, +m[5]!), v.tz), tz);
-  const t = new Date(wall);
-  return `${String(t.getUTCHours()).padStart(2, '0')}:${String(t.getUTCMinutes()).padStart(2, '0')}`;
+export function calendarColorProperty(schema: Schema, view: Pick<FullView, 'order' | 'hidden'>): PropertyDef | undefined {
+  const byId = new Map(schema.properties.map((p) => [p.id, p]));
+  const ordered = [...view.order.flatMap((id) => byId.get(id) ?? []), ...schema.properties.filter((p) => !view.order.includes(p.id))];
+  return ordered.find((p) => (p.type === 'select' || p.type === 'status') && !view.hidden.includes(p.id));
 }

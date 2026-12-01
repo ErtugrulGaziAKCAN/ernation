@@ -35,7 +35,7 @@ const SPECS: Spec[] = [
   { title: 'Gizli formül', tarih: date('2026-12-04'), bitis: RESTRICTED },
   // 23:30 on Nov 30 written without a zone: Nov 30 for everyone (F26).
   { title: 'Duvar saati', tarih: date('2026-11-30T23:30') },
-  // 23:30 UTC on Nov 30: Dec 1 in Istanbul and Tokyo, Nov 30 in Los Angeles.
+  // 23:30 UTC on Nov 30: Nov 30 for everyone, as written (P5-R75).
   { title: 'UTC saati', tarih: date('2026-11-30T23:30', null, 'UTC') },
   { title: 'Boş tarih', tarih: undefined },
 ];
@@ -71,10 +71,11 @@ describe('range', () => {
     const nov30 = { range: { property: 'tarih001', from: '2026-11-30', to: '2026-11-30' } };
     expect(titles(dec1, 'Asia/Tokyo')).not.toContain('Duvar saati');
     expect(titles(nov30, 'Asia/Tokyo')).toContain('Duvar saati');
-    // A tz-bearing one follows the viewer's zone.
-    expect(titles(dec1, 'Asia/Tokyo')).toContain('UTC saati');
-    expect(titles(dec1, 'America/Los_Angeles')).not.toContain('UTC saati');
-    expect(titles(nov30, 'America/Los_Angeles')).toContain('UTC saati');
+    // A zoned one is read as written too (P5-R75): Nov 30 for every viewer.
+    for (const tz of ['Asia/Tokyo', 'America/Los_Angeles', 'Europe/Istanbul']) {
+      expect(titles(dec1, tz)).not.toContain('UTC saati');
+      expect(titles(nov30, tz)).toContain('UTC saati');
+    }
   });
 
   it('a range on a created time reads the instant in the viewer zone', () => {

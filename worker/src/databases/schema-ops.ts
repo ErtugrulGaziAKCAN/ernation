@@ -221,6 +221,8 @@ export async function updateSchema(
   onWritten?: (written: { id: string; schema: Schema; schema_version?: number; views_version?: number }[]) => void,
   view?: ActorView,
   ifVersion?: number,
+  /** The workspace's zone (WORKSPACE_TZ): instants a conversion makes carry it (P5-R75). */
+  tz = 'UTC',
 ): Promise<DbResult<{ schema: Schema; views: View[]; version: number; schema_version: number }>> {
   const list = parseOps(rawOps);
   if (!UUID.test(dbId)) return refuse(404, 'page_not_found');
@@ -427,7 +429,7 @@ export async function updateSchema(
   const now = Date.now();
   const opTouched = new Set<string>(); // A's properties the ops wrote: validated strictly, never repaired
   try {
-    for (const o of list) applyOp(o, { A, work, rows, titles, users, by, plan, opTouched });
+    for (const o of list) applyOp(o, { A, work, rows, titles, users, by, plan, opTouched, tz });
     for (const w of work.values()) repair(w, work, w === A ? opTouched : new Set());
     const checked = validateSchema(A.schema, targetsOf(A, work));
     if (!checked.ok) return refuse(schemaStatus(checked.code), checked.code, checked.params);
@@ -667,6 +669,8 @@ type Ctx = {
   by: Caller;
   plan: Plan;
   opTouched: Set<string>;
+  /** The workspace's zone: instants a conversion makes carry it (P5-R75). */
+  tz: string;
 };
 
 /**
@@ -1101,7 +1105,7 @@ function convertRows(ctx: Ctx, from: PropertyDef, to: PropertyDef): void {
   // disabled creator survives.
   const picksByName = to.type === 'people' && from.type !== 'created_by' && from.type !== 'last_edited_by';
   const users = picksByName ? ctx.users.filter((u) => u.listable === 1) : ctx.users;
-  const cctx: ConvertCtx = { newId: randomId, users, optionsByName, titles: ctx.titles };
+  const cctx: ConvertCtx = { newId: randomId, users, optionsByName, titles: ctx.titles, tz: ctx.tz };
   const created: Option[] = [];
   for (const r of ctx.rows.values()) {
     const c = convertValue(from, to, sourceValue(from, r), cctx);

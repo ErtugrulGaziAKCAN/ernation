@@ -119,8 +119,10 @@ describe('shiftDate and resizeDate', () => {
 });
 
 describe('dayOf', () => {
-  it('dayOf of 2026-11-30T22:30 UTC in Europe/Istanbul is 2026-12-01', () => {
-    expect(dayOf({ start: '2026-11-30T22:30', end: null, tz: 'UTC' }, 'Europe/Istanbul')).toEqual({ start: '2026-12-01', end: '2026-12-01' });
+  // P5-R75 ("as written") replaces the brief's "dayOf of 2026-11-30T22:30 UTC in Europe/Istanbul is 2026-12-01".
+  it('dayOf of 2026-11-30T22:30 UTC in Europe/Istanbul is 2026-11-30, as written (P5-R75)', () => {
+    expect(dayOf({ start: '2026-11-30T22:30', end: null, tz: 'UTC' }, 'Europe/Istanbul')).toEqual({ start: '2026-11-30', end: '2026-11-30' });
+    expect(dayOf({ start: '2026-11-30T22:30', end: null, tz: 'America/New_York' }, 'Asia/Tokyo')).toEqual({ start: '2026-11-30', end: '2026-11-30' });
   });
 
   it('dayOf of a tz-less 2026-11-30T22:30 stays 2026-11-30 in any tz', () => {
@@ -136,8 +138,8 @@ describe('dayOf', () => {
 });
 
 describe('timeOf and calendarWindow', () => {
-  it("a zoned time is read in the viewer's zone, a wall time as written, a date has none", () => {
-    expect(timeOf({ start: '2026-11-30T22:30', end: null, tz: 'UTC' }, 'Europe/Istanbul')).toBe('01:30');
+  it('a time is read as written, with or without a zone (P5-R75); a date has none', () => {
+    expect(timeOf({ start: '2026-11-30T22:30', end: null, tz: 'UTC' }, 'Europe/Istanbul')).toBe('22:30');
     expect(timeOf({ start: '2026-11-30T22:30', end: null, tz: null }, 'Asia/Tokyo')).toBe('22:30');
     expect(timeOf({ start: '2026-11-30', end: null, tz: null }, 'UTC')).toBeNull();
   });

@@ -259,7 +259,7 @@ export class Workspace extends DurableObject {
       // read's catch-up shares the call's context, so what it moved is announced too.
       const ctx = this.rowsCtx();
       const view = actorView(ctx, by, dbId);
-      const r = await updateSchema(this.d1, this.cache, by, dbId, ops, (w) => (written = w), view, ifVersion);
+      const r = await updateSchema(this.d1, this.cache, by, dbId, ops, (w) => (written = w), view, ifVersion, this.computer.tz);
       if (!r.ok || written.length === 0) {
         this.announce(ctx);
         return r;
@@ -281,6 +281,13 @@ export class Workspace extends DurableObject {
         if (v !== undefined) notify(this.ctx, w.id, 'schema', v, w.schema_version);
         // A set the op pruned moved views_version: its view notice too (review M2).
         if (w.views_version !== undefined) notify(this.ctx, w.id, 'views', w.views_version);
+      }
+      // Databases whose formulas read a written one through a relation are typed from its schema
+      // (GET /api/databases/:id `formula_types`): their readers read them again (Task 13 review M9).
+      const writtenIds = new Set(ids);
+      for (const d of this.cache.all()) {
+        if (writtenIds.has(d.id) || !d.schema.properties.some((p) => p.type === 'formula')) continue;
+        if (d.schema.properties.some((p) => p.type === 'relation' && writtenIds.has(p.config.target))) notify(this.ctx, d.id, 'schema', d.version);
       }
       this.announce(ctx, new Set(ids));
       const v = this.cache.get(dbId)?.version;

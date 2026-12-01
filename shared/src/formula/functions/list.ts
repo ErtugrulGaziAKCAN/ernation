@@ -33,13 +33,13 @@ export function byCodePoint(a: string, b: string, budget?: StepBudget): number {
 const RANK: Partial<Record<Computed['t'], number>> = { number: 0, text: 1, date: 2, boolean: 3, empty: 5 };
 
 /** The sort order of two values (see the file comment); text comparisons spend from `budget`. */
-export function sortOrder(a: Computed, b: Computed, budget?: StepBudget): number {
+export function sortOrder(a: Computed, b: Computed, budget?: StepBudget, zone = 'UTC'): number {
   const ra = RANK[a.t] ?? 4;
   const rb = RANK[b.t] ?? 4;
   if (ra !== rb) return ra - rb;
   if (a.t === 'number' && b.t === 'number') return a.v - b.v;
   if (a.t === 'text' && b.t === 'text') return byCodePoint(a.v, b.v, budget);
-  if (a.t === 'date' && b.t === 'date') return pointMs(a.v.start, a.v.tz) - pointMs(b.v.start, b.v.tz);
+  if (a.t === 'date' && b.t === 'date') return pointMs(a.v.start, a.v.tz, zone) - pointMs(b.v.start, b.v.tz, zone);
   if (a.t === 'boolean' && b.t === 'boolean') return Number(a.v) - Number(b.v);
   return 0;
 }
@@ -158,7 +158,7 @@ export function registerList(r: Registry): void {
         if (key.t === 'error') return key;
         keyed.push({ item: v[i]!, key });
       }
-      return list(keyed.sort((a, b) => sortOrder(a.key, b.key, ctx.budget)).map((k) => k.item));
+      return list(keyed.sort((a, b) => sortOrder(a.key, b.key, ctx.budget, ctx.tz)).map((k) => k.item));
     },
   });
   define(r, 'reverse', { params: [L], returns: ([t]) => sameList(t!), run: ([l]) => list([...items(l!)].reverse()) });
