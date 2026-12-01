@@ -232,6 +232,58 @@ async function seedDatabases(owner: import('@playwright/test').Page, genel: stri
   await rows(lockedDb.page.id, [{ title: 'Kilitli satır', values: {} }, { title: 'İkinci kilitli satır', values: {} }]);
   await apiIn(owner, 'PATCH', `/api/pages/${lockedDb.page.id}`, { locked: true });
 
+  // Forms (Plan 5 Task 8): in the owner's private section, shared with the member to view only, so
+  // the member gets the form to fill and the owner its builder. "Talep formu" asks the title, Durum
+  // (required), "Neden?" (shown when Durum is Engelli) and Öncelik.
+  const forms = await create(
+    TITLES.forms,
+    [
+      {
+        name: 'Durum',
+        type: 'status',
+        config: {
+          options: [
+            { id: 'bsl', name: 'Başlanmadı', color: 'default' },
+            { id: 'sry', name: 'Sürüyor', color: 'blue' },
+            { id: 'eng', name: 'Engelli', color: 'red' },
+            { id: 'tmm', name: 'Tamamlandı', color: 'green' },
+          ],
+          groups: [{ id: 'to_do', option_ids: ['bsl'] }, { id: 'in_progress', option_ids: ['sry', 'eng'] }, { id: 'complete', option_ids: ['tmm'] }],
+          default: 'bsl',
+        },
+      },
+      { name: 'Neden?', type: 'rich_text' },
+      { name: 'Öncelik', type: 'select', config: { options: [{ name: 'Yüksek', color: 'red' }, { name: 'Normal', color: 'default' }] } },
+    ],
+    priv,
+  );
+  const fp = (name: string) => forms.database.schema.properties.find((p) => p.name === name)!.id;
+  const question = (property: string, more: object = {}) => ({ property, label: null, description: null, required: false, show_if: null, ...more });
+  const formView = (
+    await views(forms.page.id, [
+      {
+        op: 'add',
+        view: {
+          type: 'form',
+          name: 'Talep formu',
+          form: {
+            title: 'Talep formu',
+            description: 'Ekip için yeni bir talep açın; durumu engelliyse nedenini yazın.',
+            questions: [
+              question('title', { label: 'Talep' }),
+              question(fp('Durum'), { required: true }),
+              question(fp('Neden?'), { description: 'Neyi bekliyorsunuz?', show_if: { property: fp('Durum'), any_of: ['eng'] } }),
+              question(fp('Öncelik')),
+            ],
+            submit_label: null,
+            confirmation: null,
+          },
+        },
+      },
+    ])
+  ).views.at(-1)!.id;
+  await apiIn(owner, 'PUT', `/api/pages/${forms.page.id}/share`, { principal: `u:${memberId}`, level: 'view' });
+
   return {
     tasks: t,
     projects: projects.page.id,
@@ -250,6 +302,8 @@ async function seedDatabases(owner: import('@playwright/test').Page, genel: stri
     layoutRows,
     layoutViews: { side: layoutSide, center: layoutCenter },
     lockedDb: lockedDb.page.id,
+    forms: forms.page.id,
+    formView,
   };
 }
 

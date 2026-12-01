@@ -25,13 +25,13 @@ export function chosenOf(value: unknown, multi: boolean): Item[] {
   return isItem(value) ? [value] : [];
 }
 
-export function SelectCell({ prop, value, ...props }: EditProps & { prop: Extract<PropertyDef, { type: 'select' | 'multi_select' | 'status' }>; value: unknown }) {
+export function SelectCell({ prop, value, fixed = false, ...props }: EditProps & { prop: Extract<PropertyDef, { type: 'select' | 'multi_select' | 'status' }>; value: unknown; fixed?: boolean }) {
   const m = useT();
   const [anchor, setAnchor] = useState<HTMLElement | null>(null);
   return (
     <>
       <CellButton view={props.view} place={props.place} label={props.label} open={!!anchor} onOpen={(el) => setAnchor(anchor ? null : el)} />
-      {anchor && <OptionPicker prop={prop} value={value} label={props.label} anchor={anchor} onWrite={props.onWrite} onClose={() => setAnchor(null)} m={m} />}
+      {anchor && <OptionPicker prop={prop} value={value} label={props.label} anchor={anchor} onWrite={props.onWrite} onClose={() => setAnchor(null)} m={m} fixed={fixed} />}
     </>
   );
 }

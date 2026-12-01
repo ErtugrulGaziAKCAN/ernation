@@ -253,6 +253,19 @@ databases.post('/:id/rows', async (c) => {
 });
 
 /**
+ * POST /api/databases/:id/forms/:viewId/responses {answers}: a form view's answers as a new row
+ * (forms.ts; `view` on the database is enough, the DO checks) → 201 `{ row: { id } }`. One DO call;
+ * 429 form_rate_limited with Retry-After past a person's form limits.
+ */
+databases.post('/:id/forms/:viewId/responses', async (c) => {
+  const me = await requireUser(c);
+  const { id, viewId } = c.req.param();
+  const input = await body(c);
+  if (!UUID.test(id)) fail(404, 'page_not_found');
+  return jsonText(c, unwrap(await workspace(c.env).submitForm(callerOf(me), id, viewId, input.answers)), 201);
+});
+
+/**
  * POST /api/databases/:id/rows/move {moves}: up to 50 row moves (moves.ts; `view` on the database
  * here, `edit_content` on every moved row in the DO, all or none) → {rows}. The Worker checks the
  * access in one D1 call and makes one DO call.

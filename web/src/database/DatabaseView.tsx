@@ -16,6 +16,7 @@ import { liveFor } from './live';
 import { ChartView } from './chart/Chart';
 import { DatabaseSettings } from './DatabaseSettings';
 import { movePeek, openPeek, registerPeekSource } from './peek/peek-nav';
+import { FormView } from './form/FormBuilder';
 import { Table } from './Table';
 import { viewProperties } from './views/PropertiesPanel';
 import { Toolbar } from './views/Toolbar';
@@ -23,8 +24,10 @@ import './database.css';
 
 // A database page's body (Plan 4 Task 10, Plan 5 Task 3): the view tabs and the view bar
 // (views/Toolbar.tsx), then the view shown (`?v=<view>` in the address, else the first): its
-// properties in the view's order without the hidden ones; a chart view draws its chart (Task 7).
-// Views whose renderer a later task adds (board, list, gallery, calendar, form) show as the table
+// properties in the view's order without the hidden ones; a chart view draws its chart (Task 7); a
+// form view shows its builder with `edit`, else the form to fill, which anyone who can see the
+// database may answer (Task 8).
+// Views whose renderer a later task adds (board, list, gallery, calendar) show as the table
 // until then (F22). "Yeni" adds a
 // row; live updates from other people come through the store (db-store.ts), one socket per
 // database (live.ts). Who may do what (spec §7): rows and values need `edit_content` (each row's
@@ -185,6 +188,10 @@ export function DatabaseView({ page }: { page: TreePage }) {
           <DatabasePreview version={version} />
         ) : state.view?.type === 'chart' ? (
           <ChartView store={store} state={state} schema={info.schema} canEdit={canEditSchema} ctx={ctx} />
+        ) : state.view?.type === 'form' ? (
+          live ? (
+            <FormView store={store} view={state.view} schema={info.schema} canEdit={canEditSchema} canAddOptions={canAddRows} ctx={ctx} />
+          ) : null
         ) : (
           <Table
             label={page.title || m.untitled}

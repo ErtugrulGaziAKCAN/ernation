@@ -33,6 +33,7 @@ export const TITLES = {
   bigTable: 'Büyük tablo',
   rowLayout: 'Satır düzeni',
   lockedDb: 'Kilitli tablo',
+  forms: 'Form denemesi',
 } as const;
 /** The first row of "Satır düzeni" (Plan 5 Task 9): the row page of the layout screens. */
 export const LAYOUT_ROW = 'Tasarım incelemesi';
@@ -83,6 +84,9 @@ export type Seed = {
   layoutRows: string[];
   layoutViews: Record<'side' | 'center', string>;
   lockedDb: string;
+  /** Plan 5 Task 8: "Form denemesi" (the owner's, the member may view) and its form view "Talep formu": Durum required, "Neden?" shown when Durum is Engelli. */
+  forms: string;
+  formView: string;
 };
 
 const STATE = process.env.E2E_STATE ? join(__dirname, '..', '..', process.env.E2E_STATE) : join(__dirname, '..', '.state');
