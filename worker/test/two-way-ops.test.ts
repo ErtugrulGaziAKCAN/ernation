@@ -1,0 +1,412 @@
+import { env, runInDurableObject } from 'cloudflare:test';
+import type { Level, PropertyDef, Schema } from '@ernation/shared';
+import { beforeAll, describe, expect, it } from 'vitest';
+import type { Workspace } from '../src/databases/workspace-do';
+import type { Env } from '../src/env';
+import { dbHelpers, json, ops, pid, refusal, rows } from './db-helpers';
+import { bootstrapOwner, countingDb, createTeamspace, newUser, send, type Who } from './helpers';
+
+// Two-way relation ops (Plan 5 Task 9b, carried from P4-R79 M1): a type change into a two-way
+// relation, and switching two-way on or off for an existing relation (`update`). Turning it on
+// builds the partner property in the target and fills it from the stored links of every row
+// (hidden and trashed ones too: a mirror of the stored truth); turning it off deletes the partner
+// and its values, as Notion does. The target needs what `add` asks of it (P4-R83 I4).
+
+const e = env as unknown as Env;
+let owner: Who;
+let ali: Who;
+let bea: Who;
+let ts = '';
+
+beforeAll(async () => {
+  owner = await bootstrapOwner('sahip@ciftyonlu.test');
+  ali = await newUser(owner, 'ali@ciftyonlu.test', 'member');
+  bea = await newUser(owner, 'bea@ciftyonlu.test', 'member');
+  ts = await createTeamspace(owner, 'Çift yönlü alan', 'closed');
+});
+
+const { newDb } = dbHelpers(() => ({ owner, teamspace: ts }));
+
+const patch = (who: Who, db: string, list: unknown[], extra: Record<string, unknown> = {}) =>
+  send('PATCH', `/api/databases/${db}/schema`, who, { ops: list, ...extra });
+const dbRow = (id: string) =>
+  e.DB.prepare('SELECT schema, version, schema_version FROM databases WHERE page_id = ?').bind(id).first<{ schema: string; version: number; schema_version: number }>();
+const schemaOf = async (id: string) => JSON.parse((await dbRow(id))!.schema) as Schema;
+const propsOf = async (row: string) => JSON.parse((await e.DB.prepare('SELECT props FROM pages WHERE id = ?').bind(row).first<string>('props')) ?? '{}') as Record<string, any>;
+const setProps = (row: string, props: Record<string, unknown>) => e.DB.prepare('UPDATE pages SET props = ? WHERE id = ?').bind(JSON.stringify(props), row).run();
+const relationsOf = (s: Schema) => s.properties.filter((p): p is Extract<PropertyDef, { type: 'relation' }> => p.type === 'relation');
+const sorted = (ids: unknown) => [...((ids as string[] | undefined) ?? [])].sort();
+const workspaceStub = () => e.WORKSPACE.get(e.WORKSPACE.idFromName('workspace'));
+
+/** Gives row `row` its own ACL: exactly the given people at the given levels. */
+async function ownAcl(row: string, grants: [Who, Level][]) {
+  await e.DB.batch([
+    e.DB.prepare(`UPDATE pages SET acl_id = 'c:' || id, perm_custom = 1 WHERE id = ?1`).bind(row),
+    ...grants.map(([who, level]) => e.DB.prepare('INSERT INTO acl_grants (acl_id, principal, level) VALUES (?, ?, ?)').bind(`c:${row}`, `u:${who.id}`, level)),
+  ]);
+}
+
+/** A one-way relation "Proje" from Görevler (A) to Projeler (B), both made by ali. */
+async function oneWay(bProps: unknown[] = []) {
+  const { id: a } = await newDb(ali, 'Görevler');
+  const { id: b } = await newDb(ali, 'Projeler', bProps);
+  const rel = pid(await ops(ali, a, [{ op: 'add', property: { name: 'Proje', type: 'relation', config: { target: b } } }]), 'Proje');
+  return { a, b, rel };
+}
+
+describe('change_type into a two-way relation', () => {
+  it('change_type text → relation with two_way creates the partner on the target', async () => {
+    const { id: a, schema } = await newDb(ali, 'Görevler', [{ name: 'Proje', type: 'rich_text' }]);
+    const { id: b } = await newDb(ali, 'Projeler');
+    const proje = pid(schema, 'Proje');
+    const before = (await dbRow(b))!;
+    const out = await ops(ali, a, [{ op: 'change_type', id: proje, type: 'relation', config: { target: b }, two_way: true }]);
+    const partner = relationsOf(await schemaOf(b))[0]!;
+    // Exactly as `add` makes it: named after the source database, no limit.
+    expect(partner).toMatchObject({ name: 'Görevler', type: 'relation', config: { target: a, partner: proje, limit: null } });
+    expect(out.properties.find((p) => p.id === proje)).toMatchObject({ type: 'relation', config: { target: b, partner: partner.id } });
+    const after = (await dbRow(b))!;
+    expect([after.version, after.schema_version]).toEqual([before.version + 1, before.schema_version + 1]);
+    // partner_name names it; a taken one is refused as `add` refuses it.
+    const { id: a2, schema: s2 } = await newDb(ali, 'Notlar', [{ name: 'Bağ', type: 'rich_text' }, { name: 'Diğer', type: 'rich_text' }]);
+    await ops(ali, a2, [{ op: 'change_type', id: pid(s2, 'Bağ'), type: 'relation', config: { target: b }, two_way: true, partner_name: 'Notları' }]);
+    expect(relationsOf(await schemaOf(b)).find((p) => p.name === 'Notları')!.config).toEqual({ target: a2, partner: pid(s2, 'Bağ'), limit: null });
+    expect(await refusal(await patch(ali, a2, [{ op: 'change_type', id: pid(s2, 'Diğer'), type: 'relation', config: { target: b }, two_way: true, partner_name: 'Notları' }])))
+      .toEqual({ status: 409, code: 'property_name_taken', params: { property: 'Notları' } });
+  });
+
+  it('change_type to a self-relation with two_way creates the partner in the same database', async () => {
+    const { id: a, schema } = await newDb(ali, 'Notlar', [{ name: 'İlgili', type: 'rich_text' }]);
+    const id = pid(schema, 'İlgili');
+    const out = await ops(ali, a, [{ op: 'change_type', id, type: 'relation', config: { target: a }, two_way: true }]);
+    // As `add` makes a self two-way relation: one property, its own partner, in this database.
+    const rel = relationsOf(out);
+    expect(rel).toHaveLength(1);
+    expect(rel[0]).toMatchObject({ id, config: { target: a, partner: id } });
+    expect(relationsOf(await schemaOf(a))).toEqual(rel);
+  });
+
+  it('change_type of a one-way relation with two_way fills the new partner from the stored links', async () => {
+    const { a, b, rel } = await oneWay();
+    const [a1, a2] = await rows(ali, a, [{ title: 'a1' }, { title: 'a2' }]);
+    const [b1, b2] = await rows(ali, b, [{ title: 'b1' }, { title: 'b2' }]);
+    await setProps(a1.id, { [rel]: [b1.id, b2.id] });
+    await setProps(a2.id, { [rel]: [b1.id] });
+    await ops(ali, a, [{ op: 'change_type', id: rel, type: 'relation', config: { target: b }, two_way: true, partner_name: 'Görevleri' }]);
+    const back = pid(await schemaOf(b), 'Görevleri');
+    expect(sorted((await propsOf(b1.id))[back])).toEqual(sorted([a1.id, a2.id]));
+    expect((await propsOf(b2.id))[back]).toEqual([a1.id]);
+    expect(await propsOf(a1.id)).toEqual({ [rel]: [b1.id, b2.id] });
+  });
+});
+
+describe('update two_way on an existing relation', () => {
+  it('two relations switched on in one call both land on the same partner rows (accumulated, P4-R61)', async () => {
+    const { a, b, rel } = await oneWay();
+    const second = pid(await ops(ali, a, [{ op: 'add', property: { name: 'İkinci', type: 'relation', config: { target: b } } }]), 'İkinci');
+    const [a1] = await rows(ali, a, [{ title: 'a1' }]);
+    const [b1] = await rows(ali, b, [{ title: 'b1' }]);
+    await setProps(a1.id, { [rel]: [b1.id], [second]: [b1.id] });
+    await ops(ali, a, [{ op: 'update', id: rel, two_way: true, partner_name: 'P1' }, { op: 'update', id: second, two_way: true, partner_name: 'P2' }]);
+    const sb = await schemaOf(b);
+    expect(await propsOf(b1.id)).toEqual({ [pid(sb, 'P1')]: [a1.id], [pid(sb, 'P2')]: [a1.id] });
+  });
+
+  it('update two_way true on a one-way relation creates the partner with a numbered name when the name is taken', async () => {
+    // Projeler already has a property named after Görevler: the partner takes "Görevler 2" (P4-R79).
+    const { a, b, rel } = await oneWay([{ name: 'Görevler', type: 'number' }]);
+    const [a1, a2, aHidden, aTrashed] = await rows(ali, a, [{ title: 'a1' }, { title: 'a2' }, { title: 'gizli a' }, { title: 'çöpte a' }]);
+    const [b1, b2, b3, bHidden] = await rows(ali, b, [{ title: 'b1' }, { title: 'b2' }, { title: 'b3' }, { title: 'gizli b' }]);
+    // The stored truth, including links ali cannot see: rows only the owner sees, a row in the trash.
+    await ownAcl(aHidden.id, [[owner, 'full']]);
+    await ownAcl(bHidden.id, [[owner, 'full']]);
+    await setProps(a1.id, { [rel]: [b1.id, b2.id] });
+    await setProps(a2.id, { [rel]: [b1.id] });
+    await setProps(aHidden.id, { [rel]: [b2.id, bHidden.id] });
+    await setProps(aTrashed.id, { [rel]: [b1.id] });
+    expect((await send('DELETE', `/api/pages/${aTrashed.id}`, ali)).status).toBe(200);
+    // The DO holds Projeler before the op: its cached rows follow in place.
+    expect((await send('GET', `/api/pages/${b1.id}/properties`, ali)).status).toBe(200);
+    const before = (await dbRow(b))!;
+
+    const res = await patch(ali, a, [{ op: 'update', id: rel, two_way: true }]);
+    expect(res.status).toBe(200);
+    const text = await res.text();
+    // The answer names no row, and none ali cannot see.
+    for (const id of [aHidden.id, bHidden.id, aTrashed.id]) expect(text).not.toContain(id);
+    const out = JSON.parse(text) as { schema: Schema };
+    const partner = relationsOf(await schemaOf(b)).find((p) => p.config.target === a)!;
+    expect(partner).toMatchObject({ name: 'Görevler 2', config: { target: a, partner: rel, limit: null } });
+    expect(out.schema.properties.find((p) => p.id === rel)!.config).toMatchObject({ target: b, partner: partner.id });
+    // Every link mirrored, as stored: hidden and trashed rows too.
+    expect(sorted((await propsOf(b1.id))[partner.id])).toEqual(sorted([a1.id, a2.id, aTrashed.id]));
+    expect(sorted((await propsOf(b2.id))[partner.id])).toEqual(sorted([a1.id, aHidden.id]));
+    expect((await propsOf(bHidden.id))[partner.id]).toEqual([aHidden.id]);
+    expect(await propsOf(b3.id)).toEqual({});
+    // Görevler's own values stay; Projeler's version moved once (no per-row trigger).
+    expect(await propsOf(a1.id)).toEqual({ [rel]: [b1.id, b2.id] });
+    expect((await dbRow(b))!.version).toBe(before.version + 1);
+    // The DO's copy of Projeler followed in place (no catch-up read): its rows and its version.
+    const cached = await runInDurableObject(workspaceStub(), (inst: Workspace) => {
+      const c = inst.cache.get(b);
+      return c ? { version: c.version, b2: c.rows.get(b2.id)?.values[partner.id] } : null;
+    });
+    expect(cached).not.toBeNull();
+    expect(cached!.version).toBe(before.version + 1);
+    expect(sorted(cached!.b2)).toEqual(sorted([a1.id, aHidden.id]));
+    // Reads see it, the DO's copy included: ali sees a1 and a2 (the hidden one only as a count).
+    const read = await json(await send('GET', `/api/pages/${b2.id}/properties`, ali));
+    expect(read.row.values[partner.id]).toEqual([a1.id, { hidden: 1 }]);
+    const read1 = await json(await send('GET', `/api/pages/${b1.id}/properties`, ali));
+    expect(sorted(read1.row.values[partner.id].filter((x: unknown) => typeof x === 'string'))).toEqual(sorted([a1.id, a2.id]));
+    // Already two-way: nothing changes.
+    const again = await patch(ali, a, [{ op: 'update', id: rel, two_way: true }]);
+    expect(again.status).toBe(200);
+    expect(relationsOf(await schemaOf(b))).toHaveLength(1);
+  });
+
+  it('update two_way true with a taken partner_name is refused as add refuses it', async () => {
+    const { a, b, rel } = await oneWay([{ name: 'Alınmış', type: 'number' }]);
+    const add = await patch(ali, a, [{ op: 'add', property: { name: 'X', type: 'relation', config: { target: b }, two_way: true, partner_name: 'Alınmış' } }]);
+    const upd = await patch(ali, a, [{ op: 'update', id: rel, two_way: true, partner_name: 'Alınmış' }]);
+    expect([upd.status, await upd.text()]).toEqual([add.status, await add.text()]);
+    expect(add.status).toBe(409);
+  });
+
+  it('update two_way false removes the partner and its values in one batch', async () => {
+    const { id: a } = await newDb(ali, 'Görevler');
+    const { id: b } = await newDb(ali, 'Projeler');
+    const rel = pid(await ops(ali, a, [{ op: 'add', property: { name: 'Proje', type: 'relation', config: { target: b }, two_way: true, partner_name: 'Görevleri' } }]), 'Proje');
+    const back = pid(await schemaOf(b), 'Görevleri');
+    // A rollup over the partner goes with it (as a deleted relation's rollups do).
+    await ops(ali, b, [{ op: 'add', property: { name: 'Sayı', type: 'rollup', config: { relation: back, target: 'title', function: 'count' } } }]);
+    const [a1, a2] = await rows(ali, a, [{ title: 'a1' }, { title: 'a2' }]);
+    const [b1, b2] = await rows(ali, b, [{ title: 'b1', values: { [back]: [a1.id, a2.id] } }, { title: 'b2', values: { [back]: [a1.id] } }]);
+    expect(sorted((await propsOf(a1.id))[rel])).toEqual(sorted([b1.id, b2.id]));
+    const before = (await dbRow(b))!;
+
+    const measured = await runInDurableObject(workspaceStub(), async (inst: Workspace) => {
+      const holder = inst as unknown as { env: Env };
+      const real = holder.env;
+      const counted = countingDb(real.DB);
+      holder.env = { ...real, DB: counted.db };
+      try {
+        const r = await inst.updateSchema({ id: ali.id, role: ali.role }, a, [{ op: 'update', id: rel, two_way: false }]);
+        return { ok: r.ok, calls: counted.calls() };
+      } finally {
+        holder.env = real;
+      }
+    });
+    expect(measured.ok).toBe(true);
+    // One read batch and one write batch (the recompute after it reads nothing new here).
+    expect(measured.calls).toBeLessThanOrEqual(3);
+    const sb = await schemaOf(b);
+    expect(sb.properties.map((p) => p.name)).toEqual(['Ad']);
+    expect(await propsOf(b1.id)).toEqual({});
+    expect(await propsOf(b2.id)).toEqual({});
+    // The source keeps its links, one-way now.
+    expect(relationsOf(await schemaOf(a))[0]!.config).toMatchObject({ target: b, partner: null });
+    expect(sorted((await propsOf(a1.id))[rel])).toEqual(sorted([b1.id, b2.id]));
+    expect((await propsOf(a2.id))[rel]).toEqual([b1.id]);
+    const after = (await dbRow(b))!;
+    expect(after.version).toBe(before.version + 1);
+    const dbvs = await e.DB.prepare('SELECT DISTINCT dbv FROM pages WHERE id IN (?, ?)').bind(b1.id, b2.id).all<{ dbv: number }>();
+    expect(dbvs.results).toEqual([{ dbv: after.version }]);
+    // Turning it back on rebuilds the partner from the links that stayed.
+    await ops(ali, a, [{ op: 'update', id: rel, two_way: true, partner_name: 'Görevleri' }]);
+    const again = pid(await schemaOf(b), 'Görevleri');
+    expect(sorted((await propsOf(b1.id))[again])).toEqual(sorted([a1.id, a2.id]));
+  });
+
+  it('a self two-way relation: on mirrors every link back in the same property (limit 1 replaces, P4-R60/R61); off keeps the values one-way', async () => {
+    const { id: a } = await newDb(ali, 'Kişiler');
+    const rel = pid(await ops(ali, a, [{ op: 'add', property: { name: 'Bağlı', type: 'relation', config: { target: a } } }]), 'Bağlı');
+    const [r1, r2, r3] = await rows(ali, a, [{ title: 'r1' }, { title: 'r2' }, { title: 'r3' }]);
+    await setProps(r1.id, { [rel]: [r2.id, r3.id] });
+    await ops(ali, a, [{ op: 'update', id: rel, two_way: true }]);
+    expect(relationsOf(await schemaOf(a))).toEqual([expect.objectContaining({ id: rel, config: expect.objectContaining({ target: a, partner: rel }) })]);
+    expect((await propsOf(r2.id))[rel]).toEqual([r1.id]);
+    expect((await propsOf(r3.id))[rel]).toEqual([r1.id]);
+    await ops(ali, a, [{ op: 'update', id: rel, two_way: false }]);
+    expect(relationsOf(await schemaOf(a))[0]!.config).toMatchObject({ partner: null });
+    expect((await propsOf(r2.id))[rel]).toEqual([r1.id]);
+
+    // Limit 1: the links are replayed in the database's row order on the accumulated state, so the
+    // last row pointing at s2 keeps it and the earlier one loses it.
+    const { id: c } = await newDb(ali, 'Eşler');
+    const one = pid(await ops(ali, c, [{ op: 'add', property: { name: 'Eş', type: 'relation', config: { target: c, limit: 1 } } }]), 'Eş');
+    const [s1, s2, s3] = await rows(ali, c, [{ title: 's1' }, { title: 's2' }, { title: 's3' }]);
+    await setProps(s1.id, { [one]: [s2.id] });
+    await setProps(s3.id, { [one]: [s2.id] });
+    await ops(ali, c, [{ op: 'update', id: one, two_way: true }]);
+    expect(await propsOf(s1.id)).toEqual({});
+    expect(await propsOf(s2.id)).toEqual({ [one]: [s3.id] });
+    expect(await propsOf(s3.id)).toEqual({ [one]: [s2.id] });
+  });
+
+  it('two_way on a non-relation → invalid_request', async () => {
+    const { id: a, schema } = await newDb(ali, 'Görevler', [{ name: 'Puan', type: 'number' }, { name: 'Not', type: 'rich_text' }]);
+    const before = (await dbRow(a))!.schema;
+    expect(await refusal(await patch(ali, a, [{ op: 'update', id: pid(schema, 'Puan'), two_way: true }]))).toEqual({ status: 400, code: 'invalid_request' });
+    expect(await refusal(await patch(ali, a, [{ op: 'update', id: pid(schema, 'Puan'), two_way: false }]))).toEqual({ status: 400, code: 'invalid_request' });
+    expect(await refusal(await patch(ali, a, [{ op: 'change_type', id: pid(schema, 'Not'), type: 'number', two_way: true }]))).toEqual({ status: 400, code: 'invalid_request' });
+    // partner_name only names a partner being made.
+    const { id: b } = await newDb(ali, 'Projeler');
+    expect(await refusal(await patch(ali, a, [{ op: 'change_type', id: pid(schema, 'Not'), type: 'relation', config: { target: b }, partner_name: 'X' }]))).toEqual({ status: 400, code: 'invalid_request' });
+    // Shapes: not a boolean, not a string.
+    expect(await refusal(await patch(ali, a, [{ op: 'update', id: pid(schema, 'Puan'), two_way: 'evet' }]))).toEqual({ status: 400, code: 'invalid_schema' });
+    expect(await refusal(await patch(ali, a, [{ op: 'change_type', id: pid(schema, 'Not'), type: 'relation', two_way: true, partner_name: 5 }]))).toEqual({ status: 400, code: 'invalid_schema' });
+    expect((await dbRow(a))!.schema).toBe(before);
+  });
+});
+
+describe('the target database (P4-R83 I4): what `add` asks of it', () => {
+  /** Görevler (A: owner full, ali edit) with "Metin", and a one-way relation "Bağ" to `target` that the owner made. */
+  async function towards(target: string) {
+    const { id: a, schema } = await newDb(owner, 'Görevler', [{ name: 'Metin', type: 'rich_text' }], [[ali, 'edit']]);
+    const s = await ops(owner, a, [{ op: 'add', property: { name: 'Bağ', type: 'relation', config: { target } } }]);
+    return { a, metin: pid(schema, 'Metin'), rel: pid(s, 'Bağ') };
+  }
+  /** The answers to ali's add, change_type and update two_way towards `target`. */
+  async function answers(target: string) {
+    const x = await towards(target);
+    const out: [number, string][] = [];
+    for (const list of [
+      [{ op: 'add', property: { name: 'Yeni', type: 'relation', config: { target }, two_way: true } }],
+      [{ op: 'change_type', id: x.metin, type: 'relation', config: { target }, two_way: true }],
+      [{ op: 'update', id: x.rel, two_way: true }],
+    ]) {
+      const res = await patch(ali, x.a, list);
+      out.push([res.status, await res.text()]);
+    }
+    return { ...x, out };
+  }
+
+  it('a hidden target is refused exactly as add refuses it', async () => {
+    const { id: hidden } = await newDb(owner, 'Gizli');
+    const { id: hiddenLocked } = await newDb(owner, 'Gizli kilitli');
+    await e.DB.prepare('UPDATE pages SET locked = 1 WHERE id = ?').bind(hiddenLocked).run();
+    const before = [(await dbRow(hidden))!.schema, (await dbRow(hiddenLocked))!.schema];
+    const h = await answers(hidden);
+    const hl = await answers(hiddenLocked);
+    expect(h.out[0]![0]).toBe(404);
+    expect(JSON.parse(h.out[0]![1]).code).toBe('page_not_found');
+    for (const x of [h, hl]) for (const o of x.out) expect(o).toEqual(h.out[0]);
+    // Switching off a two-way relation to a hidden database answers the same: ali cannot tell
+    // whether it was two-way (the partner is masked in the schema ali reads).
+    const twoWay = await towards(hidden);
+    const both = pid(await ops(owner, twoWay.a, [{ op: 'add', property: { name: 'İki', type: 'relation', config: { target: hidden }, two_way: true } }]), 'İki');
+    for (const id of [both, twoWay.rel]) {
+      const off = await patch(ali, twoWay.a, [{ op: 'update', id, two_way: false }]);
+      expect([off.status, await off.text()]).toEqual(h.out[0]);
+    }
+    expect((await dbRow(hiddenLocked))!.schema).toBe(before[1]);
+    expect(relationsOf(await schemaOf(hidden))).toHaveLength(1);
+  });
+
+  it('a locked target → page_locked', async () => {
+    const { id: b } = await newDb(owner, 'Kilitli', [], [[ali, 'edit']]);
+    const x = await towards(b);
+    const both = pid(await ops(owner, x.a, [{ op: 'add', property: { name: 'İki', type: 'relation', config: { target: b }, two_way: true } }]), 'İki');
+    await e.DB.prepare('UPDATE pages SET locked = 1 WHERE id = ?').bind(b).run();
+    const before = (await dbRow(b))!.schema;
+    const y = await answers(b);
+    expect(JSON.parse(y.out[0]![1])).toMatchObject({ code: 'page_locked' });
+    for (const o of y.out) expect(o).toEqual(y.out[0]);
+    expect(y.out[0]![0]).toBe(409);
+    expect(await refusal(await patch(ali, x.a, [{ op: 'update', id: both, two_way: false }]))).toEqual({ status: 409, code: 'page_locked' });
+    expect((await dbRow(b))!.schema).toBe(before);
+  });
+
+  it('edit_content on the target → refused as add refuses it', async () => {
+    for (const level of ['edit_content', 'view'] as Level[]) {
+      const { id: b } = await newDb(owner, `Projeler ${level}`, [], [[ali, level]]);
+      const x = await towards(b);
+      const both = pid(await ops(owner, x.a, [{ op: 'add', property: { name: 'İki', type: 'relation', config: { target: b }, two_way: true } }]), 'İki');
+      const before = (await dbRow(b))!.schema;
+      const y = await answers(b);
+      expect(y.out[0]![0]).toBe(403);
+      expect(JSON.parse(y.out[0]![1]).code).toBe('forbidden');
+      for (const o of y.out) expect(o).toEqual(y.out[0]);
+      const off = await patch(ali, x.a, [{ op: 'update', id: both, two_way: false }]);
+      expect([off.status, await off.text()]).toEqual(y.out[0]);
+      expect((await dbRow(b))!.schema).toBe(before);
+    }
+  });
+
+  it('both ops carry if_schema_version: a stale version → 409 schema_conflict with current_schema', async () => {
+    const { id: a, schema } = await newDb(ali, 'Görevler', [{ name: 'Metin', type: 'rich_text' }]);
+    const { id: b } = await newDb(ali, 'Projeler');
+    const rel = pid(await ops(ali, a, [{ op: 'add', property: { name: 'Proje', type: 'relation', config: { target: b } } }]), 'Proje');
+    const sv = (await dbRow(a))!.schema_version;
+    const bBefore = (await dbRow(b))!.schema;
+    for (const list of [
+      [{ op: 'update', id: rel, two_way: true }],
+      [{ op: 'change_type', id: pid(schema, 'Metin'), type: 'relation', config: { target: b }, two_way: true }],
+    ]) {
+      const res = await patch(ali, a, list, { if_schema_version: sv - 1 });
+      expect(res.status).toBe(409);
+      const body = (await res.json()) as { code: string; current_schema: Schema; schema_version: number };
+      expect(body.code).toBe('schema_conflict');
+      expect(body.schema_version).toBe(sv);
+      expect(body.current_schema.properties.map((p) => p.name)).toEqual(['Ad', 'Metin', 'Proje']);
+      expect((await dbRow(b))!.schema).toBe(bBefore);
+    }
+    // On the current version both go through.
+    let res = await patch(ali, a, [{ op: 'update', id: rel, two_way: true }], { if_schema_version: sv });
+    expect(res.status).toBe(200);
+    res = await patch(ali, a, [{ op: 'change_type', id: pid(schema, 'Metin'), type: 'relation', config: { target: b }, two_way: true }], { if_schema_version: (await json(res)).schema_version });
+    expect(res.status).toBe(200);
+    expect(relationsOf(await schemaOf(b))).toHaveLength(2);
+  });
+});
+
+describe('D1 cost (spec §12)', () => {
+  /** `n` rows in `db`, titled r1…rn, in one statement. */
+  async function bulkRows(db: string, n: number, props: (i: string) => string = () => 'NULL') {
+    const page = (await e.DB.prepare('SELECT space_id, acl_id FROM pages WHERE id = ?').bind(db).first<{ space_id: string; acl_id: string }>())!;
+    await e.DB.prepare(
+      `WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < ?5)
+       INSERT INTO pages (id, parent_id, parent_kind, kind, space_kind, space_id, acl_id, title, search_title, search_body, created_by, created_at, edited_by, edited_at, position, props)
+       SELECT lower(hex(randomblob(4)) || '-' || hex(randomblob(2)) || '-4' || substr(hex(randomblob(2)), 2) || '-8' || substr(hex(randomblob(2)), 2) || '-' || hex(randomblob(6))),
+              ?1, 'database', 'row', 'teamspace', ?2, ?3, 'r' || i, 'r' || i, '', ?4, i, ?4, i, printf('a%04d', i), ${props('i')}
+       FROM n`,
+    ).bind(db, page.space_id, page.acl_id, ali.id, n).run();
+  }
+  const measure = (db: string, list: unknown[]) =>
+    runInDurableObject(workspaceStub(), async (inst: Workspace) => {
+      const holder = inst as unknown as { env: Env };
+      const real = holder.env;
+      const counted = countingDb(real.DB);
+      holder.env = { ...real, DB: counted.db };
+      try {
+        const r = await inst.updateSchema({ id: ali.id, role: ali.role }, db, list);
+        return { ok: r.ok, written: counted.rowsWritten(), read: counted.rowsRead(), calls: counted.calls() };
+      } finally {
+        holder.env = real;
+      }
+    });
+
+  it('switching two-way on and off over 500 linked rows on each side: 2–3 D1 calls, ~2 rows written per partner row', async () => {
+    const { a, b, rel } = await oneWay();
+    await bulkRows(b, 500);
+    // Each Görevler row i links Projeler rows i and i+1 (the last one only its own).
+    await bulkRows(a, 500, (i) => `json_object('${rel}', (SELECT json_group_array(x.id) FROM pages x WHERE x.parent_id = '${b}' AND x.title IN ('r' || ${i}, 'r' || (${i} + 1))))`);
+    const on = await measure(a, [{ op: 'update', id: rel, two_way: true, partner_name: 'Görevleri' }]);
+    expect(on.ok).toBe(true);
+    const back = pid(await schemaOf(b), 'Görevleri');
+    const r2 = await e.DB.prepare(`SELECT props FROM pages WHERE parent_id = ? AND title = 'r2'`).bind(b).first<string>('props');
+    expect((JSON.parse(r2!) as Record<string, string[]>)[back]).toHaveLength(2);
+    const off = await measure(a, [{ op: 'update', id: rel, two_way: false }]);
+    expect(off.ok).toBe(true);
+    expect(await e.DB.prepare(`SELECT COUNT(*) AS n FROM pages WHERE parent_id = ? AND json_type(props, '$.' || ?) IS NOT NULL`).bind(b, back).first<number>('n')).toBe(0);
+    // Measured (spec §12): on 1,009 written, 2,623 read; off 1,009 written, 2,246 read; 2 D1 calls
+    // each. One write per partner row plus its pages_rows_dbv entry, and the two database rows,
+    // their change rows and the schema_version trigger; the reads are both databases' rows once.
+    for (const m of [on, off]) {
+      expect(m.calls).toBe(2);
+      expect(m.written).toBeLessThanOrEqual(2 * 500 + 10);
+      expect(m.read).toBeLessThanOrEqual(3 * 1000);
+    }
+  });
+});

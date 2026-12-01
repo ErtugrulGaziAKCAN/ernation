@@ -30,6 +30,7 @@ import { parentItemOf, ROW_COLUMNS, type DbCacheStore, type PageRowOut } from '.
 import { formulaCycles } from './compute';
 import { hiddenViewIdsSql, idsOf, unseenStatement } from './views';
 import { hideTargets } from './schema-mask';
+import { mirror, type RowLookup } from './relations';
 import { ok, refuse, type DbResult } from './result';
 import type { Caller } from './stub';
 
@@ -46,8 +47,8 @@ export type { View } from '@ernation/shared';
 export type PropertyInput = { name: string; type: PropertyType; config?: object; two_way?: boolean; partner_name?: string };
 export type SchemaOp =
   | { op: 'add'; property: PropertyInput; after?: string | null }
-  | { op: 'update'; id: string; name?: string; description?: string | null; config?: object }
-  | { op: 'change_type'; id: string; type: PropertyType; config?: object }
+  | { op: 'update'; id: string; name?: string; description?: string | null; config?: object; two_way?: boolean; partner_name?: string }
+  | { op: 'change_type'; id: string; type: PropertyType; config?: object; two_way?: boolean; partner_name?: string }
   | { op: 'delete'; id: string }
   | { op: 'move'; id: string; after: string | null }
   | { op: 'sub_items'; on: boolean; parent_name?: string; children_name?: string };
@@ -79,6 +80,8 @@ function stop(code: ErrorCode, params?: Record<string, string | number>): never 
 
 const isType = (v: unknown): v is PropertyType => (PROPERTY_TYPES as readonly unknown[]).includes(v);
 const optStr = (v: unknown) => v === undefined || typeof v === 'string';
+/** The two-way fields of `update` and `change_type` (Plan 5 Task 9b): shapes only. */
+const twoWayOk = (o: Record<string, unknown>) => (o.two_way === undefined || typeof o.two_way === 'boolean') && optStr(o.partner_name);
 
 /** Untrusted ops → SchemaOp[] (shapes only; meaning is checked against the schema). */
 export function parseOps(raw: unknown): SchemaOp[] | null {
@@ -98,11 +101,11 @@ export function parseOps(raw: unknown): SchemaOp[] | null {
         break;
       }
       case 'update':
-        if (!idOk || !cfgOk || !optStr(o.name) || !(o.description === undefined || o.description === null || typeof o.description === 'string')) return null;
+        if (!idOk || !cfgOk || !optStr(o.name) || !(o.description === undefined || o.description === null || typeof o.description === 'string') || !twoWayOk(o)) return null;
         out.push(o as SchemaOp);
         break;
       case 'change_type':
-        if (!idOk || !cfgOk || !isType(o.type)) return null;
+        if (!idOk || !cfgOk || !isType(o.type) || !twoWayOk(o)) return null;
         out.push(o as SchemaOp);
         break;
       case 'delete':
@@ -240,6 +243,12 @@ export async function updateSchema(
     // Removed options leave the rows' cells (I3): an options edit reads the rows.
     if (o.op === 'update' && 'options' in cfg) needRows = true;
     if (o.op === 'delete' || o.op === 'change_type') reshapes = true;
+    // Switching two-way on fills the partner from every row's links; off may clear a partner
+    // within this database, and drops one elsewhere (its dependants' rollups are repaired).
+    if (o.op === 'update' && o.two_way !== undefined) {
+      needRows = true;
+      if (!o.two_way) reshapes = true;
+    }
     if (o.op === 'change_type') {
       needRows = true;
       retyped.push(o.id);
@@ -414,7 +423,7 @@ export async function updateSchema(
   const users = (at.users >= 0 ? res[at.users]?.results ?? [] : []) as UserRead[];
   const takenPrefixes = new Set(((at.prefixes >= 0 ? res[at.prefixes]?.results : []) as { uid_prefix: string }[]).map((p) => p.uid_prefix));
 
-  const plan = { twoWayTargets: new Set<string>(), numberRows: false };
+  const plan: Plan = { twoWayTargets: new Set<string>(), numberRows: false, fills: new Set<string>(), clears: [] };
   const now = Date.now();
   const opTouched = new Set<string>(); // A's properties the ops wrote: validated strictly, never repaired
   try {
@@ -434,6 +443,8 @@ export async function updateSchema(
     if (e instanceof Refused) return refuse(schemaStatus(e.code), e.code, e.params);
     throw e;
   }
+  // Two-way switched on or off (Task 9b): the partner's values, from the stored links of every row.
+  const partnerWrites = partnerValues(A, rows, plan);
   const uid = A.schema.properties.find((p) => p.type === 'unique_id');
   const prefix = uid?.type === 'unique_id' ? uid.config.prefix : null;
   if (prefix !== null && prefix !== (self.uid_prefix ?? null) && takenPrefixes.has(prefix)) return refuse(409, 'unique_id_prefix_taken');
@@ -519,6 +530,29 @@ export async function updateSchema(
       ),
     );
   }
+  // Partner values in another database (Task 9b): set per row (one JSON merge per ≤ 1.5 MB), or a
+  // dropped partner's key removed from every row that has one; `dbv` as above.
+  for (const [db, list] of partnerWrites.sets) {
+    for (const chunk of chunks([...list])) {
+      stmts.push(
+        stmt(
+          `UPDATE pages SET props = json_patch(COALESCE(props, '{}'), j.value), props_edited_at = ?5, dbv = (SELECT version FROM databases WHERE page_id = ?6)
+           FROM json_each(?4) j WHERE pages.id = j.key AND +pages.parent_id = ?6 AND +pages.kind = 'row' AND ${guard}`,
+          chunk, now, db,
+        ),
+      );
+    }
+  }
+  for (const { db, prop } of partnerWrites.clears) {
+    const path = `$.${JSON.stringify(prop)}`;
+    stmts.push(
+      stmt(
+        `UPDATE pages SET props = json_remove(props, ?4), props_edited_at = ?5, dbv = (SELECT version FROM databases WHERE page_id = ?6)
+         WHERE parent_id = ?6 AND kind = 'row' AND json_type(props, ?4) IS NOT NULL AND ${guard}`,
+        path, now, db,
+      ),
+    );
+  }
   if (plan.numberRows) {
     stmts.push(stmt(`UPDATE databases SET next_unique_id = ?4 WHERE page_id = ?1 AND ${guard}`, rows.size + 1));
   }
@@ -580,6 +614,20 @@ export async function updateSchema(
       }
       for (const row of c.rows.values()) row.parent_item = parentItemOf(c.schema, row.values);
       cache.remeasure(w.id);
+    } else if (inStep && partnerWrites.touches(w.id)) {
+      // Its rows the partner writes changed, as D1 now holds them.
+      const sets = partnerWrites.sets.get(w.id);
+      const cleared = partnerWrites.clears.filter((x) => x.db === w.id).map((x) => x.prop);
+      for (const row of c.rows.values()) {
+        const set = sets?.get(row.id);
+        const drop = cleared.filter((p) => Object.hasOwn(row.values, p));
+        if (!set && drop.length === 0) continue;
+        const values = { ...row.values, ...set };
+        for (const p of drop) delete values[p];
+        row.values = values;
+        row.props_edited_at = now;
+      }
+      cache.remeasure(w.id);
     }
     if (inStep) c.version = after;
   }
@@ -617,9 +665,16 @@ type Ctx = {
   titles: ReadonlyMap<string, string>;
   users: UserRead[];
   by: Caller;
-  plan: { twoWayTargets: Set<string>; numberRows: boolean };
+  plan: Plan;
   opTouched: Set<string>;
 };
+
+/**
+ * What the ops leave for after them: the targets that got a two-way partner, whether the rows are
+ * numbered, A's relations switched two-way (`fills`: their partners take the stored links) and the
+ * partners dropped by switching two-way off (`clears`: their values go).
+ */
+type Plan = { twoWayTargets: Set<string>; numberRows: boolean; fills: Set<string>; clears: { db: string; prop: string }[] };
 
 const find = (s: Schema, id: string) => s.properties.find((p) => p.id === id);
 const need = (s: Schema, id: string) => find(s, id) ?? stop('property_not_found', { property: id });
@@ -766,12 +821,18 @@ function applyOp(o: SchemaOp, ctx: Ctx): void {
         A.touched.add(prop.id);
         ctx.opTouched.add(prop.id);
       }
+      if (o.two_way !== undefined || o.partner_name !== undefined) {
+        // Only a relation is two-way; a partner name only names a partner being made.
+        if (prop.type !== 'relation' || o.two_way === undefined || (o.partner_name !== undefined && !o.two_way)) stop('invalid_request');
+        setTwoWay(ctx, prop, o.two_way, o.partner_name);
+      }
       return;
     }
     case 'change_type': {
       if (o.id === 'title') stop('title_property_fixed');
       const from = need(A.schema, o.id);
       if (o.type === 'title') stop('title_property_fixed');
+      if ((o.two_way !== undefined || o.partner_name !== undefined) && (o.type !== 'relation' || (o.partner_name !== undefined && o.two_way !== true))) stop('invalid_request');
       // The same type merges its config over the old one, as `update` does: a config that leaves
       // out `options` keeps the options and the cells (N3a).
       const config = (o.type === from.type ? { ...(from.config as object), ...(o.config ?? {}) } : { ...(o.config ?? {}) }) as Record<string, unknown>;
@@ -799,6 +860,8 @@ function applyOp(o: SchemaOp, ctx: Ctx): void {
       if (A.schema.sub_items && (A.schema.sub_items.parent === def.id || A.schema.sub_items.children === def.id) && def.type !== 'relation') A.schema.sub_items = null;
       A.touched.add(def.id);
       ctx.opTouched.add(def.id);
+      // Into a two-way relation, or a relation switched two-way or one-way (Task 9b).
+      if (o.two_way !== undefined) setTwoWay(ctx, def, o.two_way, o.partner_name);
       return;
     }
     case 'delete': {
@@ -840,6 +903,96 @@ function applyOp(o: SchemaOp, ctx: Ctx): void {
       return;
     }
   }
+}
+
+/**
+ * Switches relation `prop` of A two-way (`on`) or one-way (Task 9b). The target needs what `add`
+ * asks of it, with `add`'s answers: one the caller cannot see (or, switching on, one in the trash)
+ * is not found whatever its state, so the answer never tells whether the relation was two-way (its
+ * partner is masked in the schema that caller reads) or locked; when the partner changes, `edit`
+ * on it (else forbidden) and unlocked (else page_locked), as P4-R83 I4 asks. Already so: nothing.
+ * On: the partner is made as `add` makes it (named after this database, numbered when taken, or
+ * `partnerName`; a self relation is its own partner) and takes the stored links after the ops
+ * (`partnerValues`). Off: the partner property goes with its values, as in Notion (re-enabling
+ * rebuilds it from this side's links, which stay); a self relation that is its own partner keeps
+ * its values, now one-way.
+ */
+function setTwoWay(ctx: Ctx, prop: PropertyDef, on: boolean, partnerName: string | undefined): void {
+  const { A } = ctx;
+  if (prop.type !== 'relation') return stop('invalid_request');
+  const target = prop.config.target === A.id ? A : ctx.work.get(prop.config.target);
+  if (!target || target.r === 0 || (on && target.trashed)) return stop('page_not_found');
+  if (on === (prop.config.partner !== null)) return;
+  if (target !== A) {
+    if (target.r < EDIT) stop('forbidden');
+    if (target.locked) stop('page_locked');
+  }
+  if (on) {
+    let partner = prop.id;
+    if (target !== A) {
+      const name = partnerName !== undefined ? freeName(target.schema, partnerName) : uniqueName(target.schema, nameOf(A.title) || UNTITLED);
+      if (target.schema.properties.length >= 500) stop('property_limit', { max: 500 });
+      partner = randomId();
+      target.schema.properties.push({ id: partner, name, type: 'relation', config: { target: A.id, partner: prop.id, limit: null } });
+      ctx.plan.twoWayTargets.add(target.id);
+    }
+    prop.config = { ...prop.config, partner };
+    ctx.plan.fills.add(prop.id);
+  } else {
+    const other = partnerOf(ctx, A, prop);
+    prop.config = { ...prop.config, partner: null };
+    if (other) {
+      dropProperty(other.target, other.prop.id);
+      ctx.plan.clears.push({ db: other.target.id, prop: other.prop.id });
+    }
+  }
+  A.touched.add(prop.id);
+  ctx.opTouched.add(prop.id);
+}
+
+const idList = (v: unknown): string[] => (Array.isArray(v) ? v.filter((x): x is string => typeof x === 'string') : []);
+
+/**
+ * The partner values the two-way switches leave (Task 9b), from the rows' stored links after every
+ * op: all of A's rows, hidden and in the trash too (a data operation mirrors the stored truth; the
+ * answer names no row). A relation switched on whose partner is in A (a self relation, its own
+ * partner) changes `rows`: each row's links are replayed in the database's row order as writes on
+ * the accumulated state (relations.ts `mirror`, P4-R61), so a limit-1 relation keeps the later
+ * link and the earlier row loses it (P4-R60). A partner in another database gets, per row of it
+ * that A's rows link, the list of those rows (`sets`; a new partner holds nothing yet). A dropped
+ * partner's values leave `rows` when it was in A, else every row of its database (`clears`).
+ */
+function partnerValues(A: Work, rows: Map<string, RowWork>, plan: Plan) {
+  const sets = new Map<string, Map<string, Record<string, string[]>>>();
+  const clears: { db: string; prop: string }[] = [];
+  const ordered = [...rows.values()].sort((x, y) => (x.position < y.position ? -1 : x.position > y.position ? 1 : x.id < y.id ? -1 : x.id > y.id ? 1 : 0));
+  for (const id of plan.fills) {
+    const p = find(A.schema, id);
+    if (p?.type !== 'relation' || p.config.partner === null) continue;
+    if (p.config.target === A.id) {
+      const get: RowLookup = (rid) => {
+        const r = rows.get(rid);
+        return r ? { db: A.id, schema: A.schema, values: r.props } : null;
+      };
+      for (const r of ordered) for (const [rid, values] of mirror(r.id, [], idList(r.props[p.id]), p, get)) rows.get(rid)!.props = values;
+      continue;
+    }
+    const partner = p.config.partner;
+    let lists = sets.get(p.config.target);
+    if (!lists) sets.set(p.config.target, (lists = new Map()));
+    for (const r of ordered) {
+      for (const t of new Set(idList(r.props[p.id]))) {
+        let v = lists.get(t);
+        if (!v) lists.set(t, (v = {}));
+        (v[partner] ??= []).push(r.id);
+      }
+    }
+  }
+  for (const c of plan.clears) {
+    if (c.db === A.id) for (const r of rows.values()) delete r.props[c.prop];
+    else clears.push(c);
+  }
+  return { sets, clears, touches: (db: string) => sets.has(db) || clears.some((c) => c.db === db) };
 }
 
 /**
