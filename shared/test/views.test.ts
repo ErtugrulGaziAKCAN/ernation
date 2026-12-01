@@ -263,7 +263,8 @@ describe('hidden page ids', () => {
       group_settings: { hidden: [H], hide_empty: false, sort: 'manual', manual: [V, H], colored: true },
     }));
     const people = normalized(plan4View({ id: 'p', filter: { property: 'title', condition: 'equals', value: PERSON } }));
-    expect(hiddenPageIds([v, people], SCHEMA).sort()).toEqual([H, V].sort());
+    // Every id-shaped value counts, whatever the property's type (P5-R43): the reader's own rule (a page they see, a person they may list) decides.
+    expect(hiddenPageIds([v, people]).sort()).toEqual([H, V, PERSON].sort());
     const [out, same] = maskHiddenIds([v, people], new Set([H]));
     expect(out!.filter).toEqual({ or: [{ property: 'proje', condition: 'contains', value: 'hidden' }, { property: 'proje', condition: 'contains', value: V }] });
     expect(out!.group_settings).toEqual({ hidden: [], hide_empty: false, sort: 'manual', manual: [V], colored: true });
@@ -304,8 +305,7 @@ describe('fix round 1: page-valued formulas and rollups, kept hidden ids, stored
       group_by: { property: 'sayfa' },
       group_settings: { hidden: [H], hide_empty: false, sort: 'manual', manual: [A, H], colored: true },
     }));
-    // A text formula's id-shaped value is text, not a page; the page formula's keys are pages.
-    expect(hiddenPageIds([v], PAGES, PTYPES).sort()).toEqual([A, H, H2].sort());
+    expect(hiddenPageIds([v]).sort()).toEqual([A, H, H2].sort());
     const [out] = maskHiddenIds([v], new Set([H, H2]));
     expect(JSON.stringify(out)).not.toMatch(new RegExp(`${H}|${H2}`));
     expect(out!.filter).toEqual({ and: [
@@ -342,6 +342,15 @@ describe('fix round 1: page-valued formulas and rollups, kept hidden ids, stored
     expect(removed.ok && removed.views[0]!.filter).toEqual({ property: 'proje', condition: 'contains', value: A });
     const regrouped = applyViewOps(PAGES, [stored], [{ op: 'update', id: stored.id, patch: { group_by: { property: 'etiket' }, group_settings: { hidden: [], hide_empty: false, sort: 'manual', manual: [], colored: true } } } as ViewOp], newId, PTYPES, unseen);
     expect(regrouped.ok && regrouped.views[0]!.group_settings).toMatchObject({ hidden: [], manual: [] });
+    // A regroup or an ungroup with no settings in the patch starts with fresh settings: the old keys never carry over (P5-R43).
+    for (const group_by of [{ property: 'etiket' }, null]) {
+      const r = applyViewOps(PAGES, [stored], [{ op: 'update', id: stored.id, patch: { group_by } } as ViewOp], newId, PTYPES, unseen);
+      if (!r.ok) throw new Error(JSON.stringify(r));
+      expect(r.views[0]!.group_settings).toEqual({ hidden: [], hide_empty: false, sort: 'manual', manual: [], colored: true });
+    }
+    // The same group property keeps them.
+    const same = applyViewOps(PAGES, [stored], [{ op: 'update', id: stored.id, patch: { group_by: { property: 'proje' } } } as ViewOp], newId, PTYPES, unseen);
+    expect(same.ok && same.views[0]!.group_settings).toEqual(stored.group_settings);
     // An add holding a literal "hidden" stays "hidden": only stored ids come back.
     const added = applyViewOps(PAGES, [stored], [{ op: 'add', view: { type: 'table', name: 'Yeni', filter: { property: 'proje', condition: 'contains', value: 'hidden' } } } as ViewOp], newId, PTYPES, unseen);
     expect(added.ok && added.views[1]!.filter).toEqual({ property: 'proje', condition: 'contains', value: 'hidden' });

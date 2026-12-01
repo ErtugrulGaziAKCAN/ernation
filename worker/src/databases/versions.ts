@@ -11,7 +11,7 @@ import { ok, refuse, type DbResult } from './result';
 import { complete, prefetchMirrors, stageMirrors, type RowsCtx, type Txn } from './rows';
 import { chunks, type View } from './schema-ops';
 import type { Caller } from './stub';
-import { listableUserSql } from '../users/routes';
+import { idsOf, unseenStatement } from './views';
 
 // Database versions (spec §4, Plan 4 Task 9; P4-R15, P4-R16, P4-R18, P4-R44). A version of a
 // database is a `history` row with `format = 'database'`: gzip JSON of its schema, its views and its
@@ -213,36 +213,18 @@ const accessStatement = (d1: D1Database, by: Caller, id: string) =>
 type Access = { kind: string; trashed_at: number | null; locked: number; r: number };
 
 /**
- * What a version preview may show of the ids its views name (F6, Task 1 fix round 2): the live rows
- * of the database and of its current relation targets that the reader sees (by the reader's ACL
- * ranks, one join per row, no rank rule per row), and the people the reader may list. The
- * snapshot is gzip in D1, so its ids are known only after this batch: any other id (a page of a
- * database the version related to and the schema no longer does, a page outside the rows) reads
- * "hidden", as a hidden one does.
- */
-function previewSeenStatements(d1: D1Database, by: Caller, dbId: string): D1PreparedStatement[] {
-  return [
-    d1.prepare(
-      `SELECT p.id FROM pages p JOIN (${myAclsSql('?2')}) v ON v.acl_id = p.acl_id AND v.r > 0
-       WHERE p.kind = 'row' AND p.trashed_at IS NULL AND p.parent_id IN (
-         SELECT x.value ->> '$.config.target' FROM databases y, json_each(y.schema, '$.properties') x
-         WHERE y.page_id = ?1 AND x.value ->> '$.type' = 'relation' AND x.value ->> '$.config.target' <> ?1)`,
-    ).bind(dbId, by.id),
-    d1.prepare(`SELECT u.id FROM users u WHERE ${listableUserSql('u', '?1', by.role)}`).bind(by.id),
-  ];
-}
-
-/**
  * GET /api/pages/:id/history/:vid of a database (`edit`, P4-R16): `{ schema, views, rows: [{ id,
  * title }], row_count }`. Rows the reader cannot see now are left out (a purged row that had its own
  * permissions too: they are gone); `row_count` counts the rows shown, never the hidden ones
- * (P4-R79). The views' page and person ids the reader may not see read "hidden"
- * (`previewSeenStatements`); a restore writes the stored ones. One D1 call.
+ * (P4-R79). The views' ids the reader may not see (a page they cannot see, a person they may not
+ * list, an id of nothing) read "hidden" (F6, P5-R43); a restore writes the stored ones. One D1 call;
+ * a second, bounded by the ids the snapshot's views hold (each looked up by id), only when they
+ * hold any (review N3). The snapshot is gzip in D1, so its ids are known only after the first.
  */
 export async function versionPreview(ctx: RowsCtx, by: Caller, dbId: string, vid: string): Promise<DbResult<string>> {
   if (!UUID.test(dbId)) return refuse(404, 'page_not_found');
   if (!UUID.test(vid)) return refuse(404, 'version_not_found');
-  const res = await ctx.d1.batch([accessStatement(ctx.d1, by, dbId), rowRanksStatement(ctx.d1, by, dbId), ...versionStatements(ctx.d1, dbId, vid), ...previewSeenStatements(ctx.d1, by, dbId)]);
+  const res = await ctx.d1.batch([accessStatement(ctx.d1, by, dbId), rowRanksStatement(ctx.d1, by, dbId), ...versionStatements(ctx.d1, dbId, vid)]);
   const access = res[0]?.results[0] as Access | undefined;
   if (!access || access.r <= 0) return refuse(404, 'page_not_found');
   if (access.kind !== 'database') return refuse(400, 'not_a_database');
@@ -258,11 +240,8 @@ export async function versionPreview(ctx: RowsCtx, by: Caller, dbId: string, vid
   };
   // The count is of the rows the reader may see too: it never tells how many are hidden (P4-R79).
   const shown = snap.rows.filter(seen);
-  const tail = res.slice(2 + VERSION_STATEMENTS);
-  const visible = new Set<string>([dbId, ...[...now.values()].filter((r) => r.r > 0 && r.trashed_at === null).map((r) => r.id)]);
-  for (const r of (tail[0]?.results ?? []) as { id: string }[]) visible.add(r.id);
-  for (const r of (tail[1]?.results ?? []) as { id: string }[]) visible.add(r.id);
-  const unseen = new Set(hiddenPageIds(snap.views, snap.schema).filter((id) => !visible.has(id)));
+  const candidates = hiddenPageIds(snap.views);
+  const unseen = candidates.length ? idsOf(await unseenStatement(ctx.d1, candidates, by).all()) : new Set<string>();
   const views = maskHiddenIds(snap.views, unseen);
   return ok(JSON.stringify({ schema: snap.schema, views, rows: shown.map((r) => ({ id: r.id, title: r.title })), row_count: shown.length }));
 }

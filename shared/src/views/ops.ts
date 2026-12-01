@@ -2,10 +2,12 @@
 // of one view set, applied in order, all or none.
 import { isObj } from '../database/schema';
 import type { Schema } from '../database/types';
-import { defaultView } from './defaults';
+import { defaultGroupSettings, defaultView } from './defaults';
 import { MAX_VIEW_OPS, MAX_VIEWS, MAX_VIEWS_BYTES, VIEW_TYPES, type FullView, type ViewOp, type ViewRefusal } from './types';
 import { keepUnseen } from './hidden-ids';
 import { normalizeView, type FormulaTypes } from './validate';
+
+const groupProperty = (g: unknown) => (isObj(g) ? g.property : undefined);
 
 export type ViewOpsResult = { ok: true; views: FullView[] } | ViewRefusal;
 
@@ -91,6 +93,10 @@ export function applyViewOps(
     switch (op.op) {
       case 'update': {
         const { id: _id, ...patch } = op.patch as Partial<FullView>;
+        // A new group property starts with fresh group settings: the old keys never carry over (P5-R43).
+        for (const [g, gs] of [['group_by', 'group_settings'], ['sub_group_by', 'sub_group_settings']] as const) {
+          if (g in patch && !(gs in patch) && groupProperty(patch[g]) !== groupProperty(list[i]![g])) patch[gs] = defaultGroupSettings();
+        }
         const kept = keepUnseen(list[i]!, patch as Record<string, unknown>, unseen);
         const r = normalizeView(schema, { ...list[i]!, ...kept, id: op.id }, formulaTypes);
         if (!r.ok) return r;

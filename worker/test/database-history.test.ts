@@ -216,6 +216,45 @@ describe('database history routes (P4-R16)', () => {
     expect(stored[0].filter).toEqual(filter);
   });
 
+  it('a version preview reads a bounded number of rows: one call without ids in its views, a second by id with them (review N3)', async () => {
+    const { id: other, parent } = await newDb('Büyük hedef', [], [[can, 'edit']]);
+    // A related database of 300 rows: the preview never walks it.
+    const outRows = await rows(other, Array.from({ length: 300 }, (_, i) => ({ title: `Hedef ${i}` })));
+    const { id: db } = await fixtures.newDb(ali, 'Ölçülen önizleme', [], [], { parent });
+    const s = await ops(db, [{ op: 'add', property: { name: 'Hedef', type: 'relation', config: { target: other } } }]);
+    const [row] = await rows(db, [{ title: 'Satır' }]);
+    await write(row!.id, { [pid(s, 'Hedef')]: [outRows[0]!.id] });
+    await snapshotNow();
+    const [plain] = await versions(db, can);
+    const [view] = JSON.parse((await e.DB.prepare('SELECT views FROM databases WHERE page_id = ?').bind(db).first<string>('views'))!);
+    const filter = { or: [{ property: pid(s, 'Hedef'), condition: 'contains', value: outRows[1]!.id }, { property: pid(s, 'Hedef'), condition: 'contains', value: crypto.randomUUID() }] };
+    expect((await send('PATCH', `/api/databases/${db}/views`, ali, { ops: [{ op: 'update', id: view.id, patch: { filter } }] })).status).toBe(200);
+    await write(row!.id, { [pid(s, 'Hedef')]: [] });
+    await snapshotNow();
+    const [withIds] = await versions(db, can);
+    expect(withIds!.id).not.toBe(plain!.id);
+    const measure = (vid: string) =>
+      runInDurableObject(ws(), async (inst: Workspace) => {
+        const holder = inst as unknown as { env: Env };
+        const real = holder.env;
+        const counted = countingDb(real.DB);
+        holder.env = { ...real, DB: counted.db };
+        try {
+          const r = await inst.versionPreview({ id: can.id, role: can.role }, db, vid);
+          return { ok: r.ok, calls: counted.calls(), read: counted.rowsRead() };
+        } finally {
+          holder.env = real;
+        }
+      });
+    // Measured (spec §12): without ids one call (26 rows read alone, more as the reader's ACLs grow
+    // with this file's other tests); with 2 ids a second call looks each up by id (+9). Never the
+    // related database's 300 rows.
+    const [p, w] = [await measure(plain!.id), await measure(withIds!.id)];
+    expect([p.ok, p.calls, w.ok, w.calls]).toEqual([true, 1, true, 2]);
+    expect(p.read).toBeLessThanOrEqual(60);
+    expect(w.read - p.read).toBeLessThanOrEqual(12);
+  });
+
   it('history list, version and restore of a database need edit (edit_content → 403 on each)', async () => {
     const { id: db } = await newDb('Seviyeler', [], [[bea, 'edit_content'], [can, 'edit']]);
     await rows(db, [{ title: 'Bir' }]);

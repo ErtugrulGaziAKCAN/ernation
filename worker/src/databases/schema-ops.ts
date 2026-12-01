@@ -323,7 +323,7 @@ export async function updateSchema(
   }
   // The stored views' ids the caller may not see: the answer masks them (F6, review I2).
   at.hidden = extra.length;
-  extra.push(d1.prepare(hiddenViewIdsSql('databases d', 'd.page_id = ?1', 'd.views', 'd.schema', by.role)).bind(dbId, by.id));
+  extra.push(d1.prepare(hiddenViewIdsSql('databases d', 'd.page_id = ?1', 'd.views', by.role)).bind(dbId, by.id));
   // A computed value the type change converts is read as the actor reads it (P4-R68); on a warm
   // DO its catch-up and the actor's ranks ride in this batch.
   const viewStmts = retyped.length > 0 && view ? view.stmts(retyped, intoOptions) : [];
@@ -532,7 +532,7 @@ export async function updateSchema(
     ),
   );
   // Ids the new set names under the new schema that the caller may not see (the answer masks them; review I2).
-  const candidates = hiddenPageIds(A.views, A.schema, formulaTypes(A.id, schemas));
+  const candidates = hiddenPageIds(A.views);
   const unseenAt = candidates.length ? stmts.push(unseenStatement(d1, candidates, by)) - 1 : -1;
   stmts.push(
     // meta.seq stays: a schema is not in the sidebar (P4-R83 I5; the next tree change carries the row).

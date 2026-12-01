@@ -443,3 +443,64 @@ describe('fix round 1 (review I1–I3, M2, M3)', () => {
     expect({ plain, board: await read() }).toEqual({ plain: 44, board: 299 });
   });
 });
+
+describe('fix round 3 (P5-R43: masking independent of type and grouping; review N2)', () => {
+  it('a regroup, an ungroup, a formula re-expressed to text and a relation retyped to text never unmask a hidden id', async () => {
+    const parent = await pageFor([[ali, 'full'], [bea, 'view'], [can, 'edit'], [misafir, 'view']]);
+    const { id: target } = await newDb(ali, 'Projeler 3', [], [], { parent });
+    const [open_, secret] = await rows(ali, target, [{ title: 'Açık' }, { title: 'Gizli' }]);
+    await ownAcl(secret!.id, [[ali, 'full']]);
+    const { id: db } = await newDb(ali, 'Görevler 3', [{ name: 'Etiket', type: 'select', config: { options: [{ name: 'Kırmızı', color: 'red' }] } }], [], { parent });
+    let s = await ops(ali, db, [{ op: 'add', property: { name: 'Proje', type: 'relation', config: { target } } }]);
+    s = await ops(ali, db, [{ op: 'add', property: { name: 'Projeleri', type: 'formula', config: { expression: 'prop("Proje")' } } }]);
+    const [proje, projeleri, etiket] = [pid(s, 'Proje'), pid(s, 'Projeleri'), pid(s, 'Etiket')];
+    const H = secret!.id;
+    const filter = { or: [{ property: proje, condition: 'contains', value: H }, { property: projeleri, condition: 'contains', value: H }, { property: proje, condition: 'contains', value: open_!.id }] };
+    const board = (name: string) => ({ type: 'board', name, filter, group_by: { property: proje }, group_settings: { hidden: [H], hide_empty: false, sort: 'manual', manual: [open_!.id, H], colored: true } });
+    const made = await viewOps(ali, db, [{ op: 'add', view: board('Gruplu A') }, { op: 'add', view: board('Gruplu B') }]);
+    const [a, b] = [made.views[1]!.id, made.views[2]!.id];
+    const never = async (step: string, answer?: Response) => {
+      if (answer) {
+        const text = await answer.text();
+        expect(answer.status, `${step}: ${text}`).toBe(200);
+        expect(text, step).not.toContain(H);
+      }
+      for (const who of [bea, misafir, can]) {
+        const res = await send('GET', `/api/databases/${db}`, who);
+        expect(await res.text(), `${step} (GET)`).not.toContain(H);
+      }
+      // The owner keeps H wherever it is still stored: the filters.
+      expect(JSON.stringify((await getDb(ali, db)).views.map((v) => v.filter)), step).toContain(H);
+    };
+    await never('start');
+    await never('ungroup', await send('PATCH', `/api/databases/${db}/views`, can, { ops: [{ op: 'update', id: a, patch: { group_by: null } }] }));
+    await never('regroup to a select', await send('PATCH', `/api/databases/${db}/views`, can, { ops: [{ op: 'update', id: b, patch: { group_by: { property: etiket } } }] }));
+    // The regrouped and ungrouped views start with fresh group settings: the old keys are gone, for the owner too.
+    for (const v of (await getDb(ali, db)).views.slice(1)) expect(v.group_settings).toEqual({ hidden: [], hide_empty: false, sort: 'manual', manual: [], colored: true });
+    // A third board, still grouped by the relation, for the type changes (made by can, an editor who cannot see H).
+    await viewOps(ali, db, [{ op: 'add', view: board('Gruplu C') }]);
+    await never('formula re-expressed to text', await send('PATCH', `/api/databases/${db}/schema`, can, { ops: [{ op: 'update', id: projeleri, config: { expression: 'format(prop("Proje"))' } }] }));
+    await never('a rename after it', await send('PATCH', `/api/databases/${db}/views`, can, { ops: [{ op: 'update', id: a, patch: { name: 'Yeni' } }] }));
+    await never('relation retyped to text', await send('PATCH', `/api/databases/${db}/schema`, can, { ops: [{ op: 'change_type', id: proje, type: 'rich_text' }] }));
+    await never('a rename after it', await send('PATCH', `/api/databases/${db}/views`, can, { ops: [{ op: 'update', id: b, patch: { name: 'Yeni B' } }] }));
+  });
+
+  it("a guest's save of a masked person-formula filter keeps the person in D1 and answers \"hidden\" (review N2)", async () => {
+    const { id: db } = await newDb(ali, 'Kişi formülü', [{ name: 'Sorumlu', type: 'people' }], [[misafir, 'edit']]);
+    // A person result (not a list): the round-1 typed rule did not count it as a candidate.
+    const s = await ops(ali, db, [{ op: 'add', property: { name: 'Kişileri', type: 'formula', config: { expression: 'prop("Sorumlu").first()' } } }]);
+    const kisi = pid(s, 'Kişileri');
+    // dan is on none of the guest's pages: the guest may not list them.
+    const filter = { and: [{ property: kisi, condition: 'contains', value: dan.id }] };
+    const id = (await viewOps(ali, db, [{ op: 'add', view: { type: 'table', name: 'Dan', filter } }])).views[1]!.id;
+    const masked = (await getDb(misafir, db)).views[1]!;
+    expect(masked.filter).toEqual({ and: [{ property: kisi, condition: 'contains', value: 'hidden' }] });
+    const res = await send('PATCH', `/api/databases/${db}/views`, misafir, { ops: [{ op: 'update', id, patch: { filter: masked.filter, name: 'Dan (misafir)' } }] });
+    const text = await res.text();
+    expect(res.status, text).toBe(200);
+    expect(text).not.toContain(dan.id);
+    expect((JSON.parse(text) as ViewsOut).views[1]!.filter).toEqual(masked.filter);
+    expect(JSON.stringify(await getDb(misafir, db))).not.toContain(dan.id);
+    expect(JSON.parse((await dbRow(db))!.views)[1].filter).toEqual(filter);
+  });
+});
