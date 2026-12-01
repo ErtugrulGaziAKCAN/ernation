@@ -437,7 +437,7 @@ describe('fix round 1 (review I1–I3, M2, M3)', () => {
     };
     const plain = await read();
     await viewOps(ali, db, [{ op: 'add', view: { type: 'board', name: 'Kalabalık', group_by: { property: proje }, group_settings: { hidden: [], hide_empty: false, sort: 'manual', manual: keys, colored: true } } }]);
-    expect(await refusal(await send('PATCH', `/api/databases/${db}/views`, ali, { ops: [{ op: 'add', view: { type: 'board', name: 'Fazla', group_by: { property: proje }, group_settings: { manual: [...keys, crypto.randomUUID()] } } }] })))
+    expect(await refusal(await send('PATCH', `/api/databases/${db}/views`, ali, { ops: [{ op: 'add', view: { type: 'board', name: 'Fazla', group_by: { property: proje }, group_settings: { manual: [...keys, ...Array.from({ length: 401 - keys.length }, () => crypto.randomUUID())] } } }] })))
       .toEqual({ status: 400, code: 'invalid_view', params: { field: 'group_settings' } });
     // Measured (spec §12): with no id in the views the hidden-id statement reads 2 rows (the set's
     // own, once per branch); with the board, the filter walk visits no keys and each group key is
@@ -594,21 +594,21 @@ describe('fix round 4 (review C1: ids only in group keys; M1: caps before the re
       const unseen = Array.from({ length: n }, () => crypto.randomUUID());
       const id = (await viewOps(ali, db, [{ op: 'add', view: { type: 'board', name: 'Pano', group_by: { property: pid(schema, 'Etiket') }, group_settings: { manual: unseen, hidden: unseen } } }])).views[1]!.id;
       answers[n] = [];
-      for (const count of [195, 196, 200, 201]) {
+      for (const count of [195, 196, 200, 201, 400, 401]) {
         const keys = Array.from({ length: count }, (_, i) => `k${i}`);
         const res = await patchViews(can, db, [{ op: 'update', id, patch: { group_settings: { hidden: keys, hide_empty: false, sort: 'manual', manual: keys, colored: true } } }]);
         answers[n]!.push(res.status);
         if (res.status === 200) {
           // The stored hidden keys come back past the cap; the answer never counts them.
           const stored = JSON.parse((await dbRow(db))!.views)[1].group_settings as { manual: string[]; hidden: string[] };
-          expect(stored.manual).toHaveLength(count + n);
-          expect(stored.hidden).toHaveLength(count + n);
-          for (const u of unseen) expect(stored.manual).toContain(u);
+          expect(stored.manual).toHaveLength(Math.min(count + n, 400));
+          expect(stored.hidden).toHaveLength(Math.min(count + n, 400));
+          if (count + n <= 400) for (const u of unseen) expect(stored.manual).toContain(u);
           expect(((await json(res)) as ViewsOut).views[1]!.group_settings.manual).toEqual(keys);
         }
       }
     }
     expect(answers[5]).toEqual(answers[0]);
-    expect(answers[0]).toEqual([200, 200, 200, 400]);
+    expect(answers[0]).toEqual([200, 200, 200, 200, 200, 400]);
   });
 });

@@ -121,7 +121,7 @@ function restoreGroups(patch: unknown, stored: unknown, unseen: ReadonlySet<stri
   const hidden = Array.isArray(stored.hidden) ? (stored.hidden as unknown[]).filter((k): k is string => typeof k === 'string' && unseen.has(k)) : [];
   const storedManual = Array.isArray(stored.manual) ? (stored.manual as unknown[]).filter((k): k is string => typeof k === 'string') : [];
   const out: Record<string, unknown> = { ...patch };
-  // The writer's own list holds at most MAX_GROUP_KEYS (`ownGroupKeysField`); the restored keys stop at MAX_STORED_GROUP_KEYS.
+  // The writer's own list holds at most MAX_STORED_GROUP_KEYS (`ownGroupKeysField`, P5-R47); the restored keys stop at MAX_STORED_GROUP_KEYS.
   if (hidden.length && Array.isArray(patch.hidden)) {
     out.hidden = [...patch.hidden, ...hidden.filter((k) => !(patch.hidden as unknown[]).includes(k))].slice(0, MAX_STORED_GROUP_KEYS);
   }

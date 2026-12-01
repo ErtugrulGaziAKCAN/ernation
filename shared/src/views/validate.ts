@@ -113,13 +113,14 @@ function groupSettings(v: unknown, field: string): GroupSettings {
 
 /**
  * The group setting (`group_settings`, `sub_group_settings`) of a writer's own view or patch whose
- * `hidden` or `manual` list holds more than MAX_GROUP_KEYS entries, or null. Checked before any
+ * `hidden` or `manual` list holds more than MAX_STORED_GROUP_KEYS entries, or null (P5-R47: a writer may
+ * send back every key they were shown, up to the stored maximum, so an owner can always resave). Checked before any
  * stored key comes back (review M1).
  */
 export function ownGroupKeysField(view: Record<string, unknown>): 'group_settings' | 'sub_group_settings' | null {
   for (const field of ['group_settings', 'sub_group_settings'] as const) {
     const s = view[field];
-    if (isObj(s) && [s.hidden, s.manual].some((list) => Array.isArray(list) && list.length > MAX_GROUP_KEYS)) return field;
+    if (isObj(s) && [s.hidden, s.manual].some((list) => Array.isArray(list) && list.length > MAX_STORED_GROUP_KEYS)) return field;
   }
   return null;
 }

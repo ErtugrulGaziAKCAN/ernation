@@ -379,22 +379,22 @@ describe('fix round 4: the caps count the set as the writer sees it (review M1)'
   const U = Array.from({ length: 5 }, (_, i) => `00000000-0000-4000-8000-00000000000${i}`);
   const board = (keys: string[]) => normalized(plan4View({ id: 'pano', type: 'board', group_by: { property: 'etiket' }, group_settings: { ...GROUP_DEFAULTS, hidden: keys, manual: keys } }));
 
-  it('the 200-key cap counts only the writer\'s own list; restored keys go past it', () => {
+  it('the key cap (MAX_STORED_GROUP_KEYS, P5-R47) counts only the writer\'s own list; restored keys go past it up to the stored maximum', () => {
     const save = (unseen: string[], n: number) => {
       const keys = Array.from({ length: n }, (_, i) => `k${i}`);
       const r = applyViewOps(SCHEMA, [board(unseen)], [{ op: 'update', id: 'pano', patch: { group_settings: { ...GROUP_DEFAULTS, hidden: keys, manual: keys } } } as ViewOp], newId, TYPES, new Set(unseen));
       return r.ok ? { ok: true, manual: r.views[0]!.group_settings.manual.length, hidden: r.views[0]!.group_settings.hidden.length } : r;
     };
-    for (const n of [195, 196, 200, 201]) {
+    for (const n of [195, 196, 200, 201, 395, 396, 400, 401]) {
       const none = save([], n);
       const five = save(U, n);
       expect(five.ok, `${n}`).toBe(none.ok);
-      if (none.ok) expect(five).toEqual({ ok: true, manual: n + 5, hidden: n + 5 });
+      if (none.ok) expect(five).toEqual({ ok: true, manual: Math.min(n + 5, 400), hidden: Math.min(n + 5, 400) });
       else expect(five).toEqual(none);
     }
-    expect(save([], 201)).toEqual({ ok: false, code: 'invalid_view', params: { field: 'group_settings' } });
+    expect(save([], 401)).toEqual({ ok: false, code: 'invalid_view', params: { field: 'group_settings' } });
     // An add is the writer's own list too; a duplicate copies the stored view, restored keys and all.
-    const many = Array.from({ length: 201 }, (_, i) => `k${i}`);
+    const many = Array.from({ length: 401 }, (_, i) => `k${i}`);
     expect(applyViewOps(SCHEMA, [table('a')], [{ op: 'add', view: { type: 'board', name: 'Fazla', group_settings: { manual: many } } } as ViewOp], newId, TYPES))
       .toEqual({ ok: false, code: 'invalid_view', params: { field: 'group_settings' } });
     const restored = applyViewOps(SCHEMA, [board(U)], [{ op: 'update', id: 'pano', patch: { group_settings: { ...GROUP_DEFAULTS, manual: many.slice(0, 200) } } } as ViewOp], newId, TYPES, new Set(U));
