@@ -289,3 +289,86 @@ describe('fix round 1 (review I4, M1, M5)', () => {
     expect(await refusal(await create(ali, { host, block: crypto.randomUUID(), database: db }))).toEqual({ status: 409, code: 'page_locked' });
   });
 });
+
+describe('deleting linked views (Plan 5 Task 10, F15, P5-R77)', () => {
+  const del = (who: Who, l: Link, at: { block?: string; host?: string } = {}) =>
+    send('DELETE', `/api/linked-views/${l.id}?block=${encodeURIComponent(at.block ?? l.block)}&host=${at.host ?? l.host}`, who);
+  const row = (id: string) => e.DB.prepare('SELECT deleted_at, views FROM linked_views WHERE id = ?').bind(id).first<{ deleted_at: number | null; views: string }>();
+  const rename = (who: Who, l: Link, name: string) => patchLink(who, l.id, [{ op: 'update', id: l.views[0]!.id, patch: { name } }]);
+
+  it('DELETE a linked view needs edit on the host; view → 403; the row is soft-deleted and hidden', async () => {
+    const { id: db } = await newDb(ali, 'Silinecek', [], [[bea, 'view']]);
+    const host = await pageFor([[ali, 'full'], [bea, 'view']], 'Ev');
+    const made = await link(ali, host, db);
+    expect(await refusal(await del(bea, made))).toEqual({ status: 403, code: 'forbidden' });
+    expect(await refusal(await del(can, made))).toEqual({ status: 404, code: 'page_not_found' });
+    expect((await row(made.id))?.deleted_at).toBeNull();
+    const res = await del(ali, made);
+    expect(res.status).toBe(200);
+    expect(await json(res)).toEqual({ ok: true });
+    expect((await row(made.id))?.deleted_at).toBeGreaterThan(0);
+    // Soft-deleted: not read, not changed, not queried, not deleted twice.
+    expect(await refusal(await getLink(ali, made.id, db))).toEqual({ status: 404, code: 'page_not_found' });
+    expect(await refusal(await rename(ali, made, 'X'))).toEqual({ status: 404, code: 'page_not_found' });
+    expect(await refusal(await send('POST', `/api/databases/${db}/query`, ali, { link: made.id }))).toEqual({ status: 404, code: 'page_not_found' });
+    expect(await refusal(await del(ali, made))).toEqual({ status: 404, code: 'page_not_found' });
+  });
+
+  it("DELETE with another block id or another host → 404 and the row is kept (a pasted copy never deletes the source's link)", async () => {
+    const { id: db } = await newDb(ali, 'Kaynaklı');
+    const source = await pageFor([[ali, 'full']], 'Kaynak');
+    const other = await pageFor([[ali, 'full']], 'Kopya sayfası');
+    const made = await link(ali, source, db);
+    expect((await rename(ali, made, 'Kaynağın görünümü')).status).toBe(200);
+    // The copy's block on the other page still names the source's link.
+    expect(await refusal(await del(ali, made, { block: crypto.randomUUID(), host: other }))).toEqual({ status: 404, code: 'page_not_found' });
+    expect(await refusal(await del(ali, made, { host: other }))).toEqual({ status: 404, code: 'page_not_found' });
+    expect(await refusal(await del(ali, made, { block: crypto.randomUUID() }))).toEqual({ status: 404, code: 'page_not_found' });
+    expect((await row(made.id))?.deleted_at).toBeNull();
+    expect(((await json(await getLink(ali, made.id, db))).link as Link).views[0]!.name).toBe('Kaynağın görünümü');
+  });
+
+  it("the block coming back (undo, a cut pasted with its id) revives its own row with its settings", async () => {
+    const { id: db } = await newDb(ali, 'Geri gelen');
+    const host = await pageFor([[ali, 'full']], 'Ev');
+    const made = await link(ali, host, db);
+    expect((await rename(ali, made, 'Benim görünümüm')).status).toBe(200);
+    expect((await del(ali, made)).status).toBe(200);
+    const back = await create(ali, { host, block: made.block, database: db, copy_from: made.id });
+    expect(back.status).toBe(201);
+    const revived = (await json(back)).link as Link;
+    expect(revived.id).toBe(made.id);
+    expect(revived.views[0]!.name).toBe('Benim görünümüm');
+    expect((await row(made.id))?.deleted_at).toBeNull();
+    expect((await getLink(ali, made.id, db)).status).toBe(200);
+  });
+
+  it("a cut pasted under a new block id copies the soft-deleted link's settings", async () => {
+    const { id: db } = await newDb(ali, 'Kesilen');
+    const host = await pageFor([[ali, 'full']], 'Ev');
+    const made = await link(ali, host, db);
+    expect((await rename(ali, made, 'Kesilen görünüm')).status).toBe(200);
+    expect((await del(ali, made)).status).toBe(200);
+    const pasted = await link(ali, host, db, { copy_from: made.id });
+    expect(pasted.id).not.toBe(made.id);
+    expect(pasted.views[0]!.name).toBe('Kesilen görünüm');
+  });
+
+  it("DELETE logs one 'schema' change on the host", async () => {
+    const { id: db } = await newDb(ali, 'Günlük');
+    const host = await pageFor([[ali, 'full']], 'Ev');
+    const made = await link(ali, host, db);
+    const count = () => e.DB.prepare(`SELECT COUNT(*) AS n FROM changes WHERE page_id = ? AND kind = 'schema'`).bind(host).first<number>('n');
+    const before = (await count()) ?? 0;
+    expect((await del(ali, made)).status).toBe(200);
+    expect(await count()).toBe(before + 1);
+  });
+
+  it('a locked host → 409 page_locked', async () => {
+    const { id: db } = await newDb(ali, 'Kilit');
+    const host = await pageFor([[ali, 'full']], 'Ev');
+    const made = await link(ali, host, db);
+    await e.DB.prepare('UPDATE pages SET locked = 1 WHERE id = ?').bind(host).run();
+    expect(await refusal(await del(ali, made))).toEqual({ status: 409, code: 'page_locked' });
+  });
+});

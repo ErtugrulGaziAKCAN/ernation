@@ -37,7 +37,7 @@ export async function linkedViewBody(db: D1Database, me: AuthUser, linkId: strin
     ...databaseStatements(db, me, databaseId),
     db.prepare(
       `SELECT ${linkJsonSql('l')} AS j, l.database_id, ${rankOnPageSql('h', '?2')} AS hr
-       FROM linked_views l JOIN pages h ON h.id = l.host_id WHERE l.id = ?1`,
+       FROM linked_views l JOIN pages h ON h.id = l.host_id WHERE l.id = ?1 AND l.deleted_at IS NULL`,
     ).bind(linkId, me.id),
     db.prepare(hiddenViewIdsSql('linked_views l', 'l.id = ?1', 'l.views', me.role)).bind(linkId, me.id),
   ]);
@@ -79,4 +79,22 @@ linkedViews.patch('/:id', async (c) => {
   const input = await body(c);
   if (!UUID.test(id)) fail(404, 'page_not_found');
   return jsonText(c, unwrap(await workspace(c.env).updateViews(callerOf(me), { link: id }, input.ops)));
+});
+
+/**
+ * DELETE /api/linked-views/:id?block=<block>&host=<page>: the link of a linked view block deleted
+ * in the editor (F15; `edit` on the host, unlocked) → `{ ok: true }`; one 'schema' change on the
+ * host. Only the row of that very block on that very page goes (P5-R77: a pasted copy still
+ * naming another page's link never deletes it), and only softly: bringing the block back revives
+ * it with its settings (POST with the same host and block). One DO call. Soft-deleted rows, and
+ * rows whose block went another way (an agent's replace), go with the weekly cleanup
+ * (linked-cleanup.ts).
+ */
+linkedViews.delete('/:id', async (c) => {
+  const me = await requireUser(c);
+  const id = c.req.param('id');
+  const block = c.req.query('block') ?? '';
+  const host = c.req.query('host') ?? '';
+  if (!UUID.test(id) || !UUID.test(host) || block.length < 1 || block.length > MAX_BLOCK_ID) fail(404, 'page_not_found');
+  return jsonText(c, unwrap(await workspace(c.env).deleteLinkedView(callerOf(me), id, { block, host })));
 });

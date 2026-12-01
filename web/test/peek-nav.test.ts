@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { focusAfterArrow, loaded, neighbours, peekOrder, peekStep } from '../src/database/peek/peek-nav';
+import { focusAfterArrow, loaded, neighbours, peekOrder, peekStep, registerPeekSource, setPeekOpener, sourceOf, type PeekSource } from '../src/database/peek/peek-nav';
 
 // The peek's previous and next row (Plan 5 Task 9): the order the view shows (groups flattened),
 // and the shortcuts: ⌘⇧K / ⌘⇧J on a Mac and in the desktop app, Ctrl+Shift+K / J in other browsers,
@@ -79,5 +79,26 @@ describe('peek navigation', () => {
     expect(peekStep(key('j', { ctrlKey: true }), 'other')).toBe(0);
     expect(peekStep(key('j', { ctrlKey: true, altKey: true, shiftKey: true }), 'other')).toBe(0);
     expect(peekStep(key('x', { ctrlKey: true, shiftKey: true }), 'other')).toBe(0);
+  });
+});
+
+describe('the view a peek moves through (Plan 5 Task 10, N3)', () => {
+  const source = (rows: string[]): PeekSource => ({ store: { hasRow: (id: string) => rows.includes(id) } as never, mode: () => 'side' });
+
+  it('two blocks of one database: the row walks the rows of the block it was opened from', () => {
+    const first = source(['r1', 'r2']);
+    const second = source(['r1', 'r3']);
+    const offs = [registerPeekSource(first), registerPeekSource(second)];
+    // Without an opener, the last registered view that holds the row.
+    expect(sourceOf('r1')).toBe(second);
+    setPeekOpener(first);
+    expect(sourceOf('r1')).toBe(first);
+    // A row the opener does not hold falls back to the others.
+    expect(sourceOf('r3')).toBe(second);
+    // An opener that stopped showing counts no more.
+    offs[0]!();
+    expect(sourceOf('r1')).toBe(second);
+    offs[1]!();
+    setPeekOpener(null);
   });
 });

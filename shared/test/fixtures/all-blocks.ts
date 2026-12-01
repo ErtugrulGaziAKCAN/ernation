@@ -232,6 +232,8 @@ export const ALL_BLOCKS: Block[] = [
   { id: 'bc', type: 'breadcrumb', props: {}, children: [] },
   { id: 'pl', type: 'pageLink', props: { pageId: 'p-2', label: 'Bağlı <sayfa>' }, children: [] },
   { id: 'sp', type: 'subpage', props: { pageId: 'p-3', label: 'Alt sayfa' }, children: [] },
+  { id: 'db', type: 'database', props: { databaseId: 'd-1', linkId: '' }, children: [] },
+  { id: 'dbl', type: 'database', props: { databaseId: 'd-2', linkId: 'l-1' }, children: [] },
 ];
 
 /** Blocks that BlockNote 0.57's default schema plus multi-column knows: default and column blocks, text and link only.

@@ -692,20 +692,27 @@ export type RowInput = { title?: string; icon?: string | null; values?: Record<s
 export type FormRow = { minRank: number; maxLinked: number; row(db: DbCache, refs: Refs, rank: number): RowInput };
 
 /**
- * Up to 20 rows in database `dbId` (`edit_content` on it), in the order given: each between its
- * slot's neighbours (`after`: undefined at the end, null first, a row id right after it; rows
- * with the same `after` follow each other), a unique id from `next_unique_id`, the status
- * properties' default option, and its values. Answers `{ rows: RowOut[] }` (and, with `pages`,
- * each row's page JSON as POST /api/pages answers it). With `form`: one row from a form's answers
- * (`raw` holds them as its values, for the references the read looks up), written by anyone with
- * `form.minRank` (the SQL guard too, `edit_content` and an unlocked database when the answers add
- * options, F11, P5-R69), changing at most `form.maxLinked` other rows (else 400
+ * Up to 20 rows (`max`: an import's 200) in database `dbId` (`edit_content` on it), in the order
+ * given: each between its slot's neighbours (`after`: undefined at the end, null first, a row id
+ * right after it; rows with the same `after` follow each other), a unique id from
+ * `next_unique_id`, the status properties' default option, and its values. Answers
+ * `{ rows: RowOut[] }` (and, with `pages`, each row's page JSON as POST /api/pages answers it);
+ * with `count` (an import, Task 10), `{ created: n }` only. With `form`: one row from a form's
+ * answers (`raw` holds them as its values, for the references the read looks up), written by
+ * anyone with `form.minRank` (the SQL guard too, `edit_content` and an unlocked database when the
+ * answers add options, F11, P5-R69), changing at most `form.maxLinked` other rows (else 400
  * invalid_property_value naming the relation, nothing written), answered with its id alone.
  */
-export function createRows(ctx: RowsCtx, by: Caller, dbId: string, raw: unknown, opts: { pages?: boolean; agent?: AgentWrite; form?: FormRow } = {}): Promise<DbResult<string>> {
+export function createRows(
+  ctx: RowsCtx,
+  by: Caller,
+  dbId: string,
+  raw: unknown,
+  opts: { pages?: boolean; agent?: AgentWrite; form?: FormRow; max?: number; count?: boolean } = {},
+): Promise<DbResult<string>> {
   return catching(async () => {
     if (!UUID.test(dbId)) return refuse(404, 'page_not_found');
-    if (!Array.isArray(raw) || raw.length < 1 || raw.length > MAX_ROWS) return refuse(400, 'invalid_request');
+    if (!Array.isArray(raw) || raw.length < 1 || raw.length > (opts.max ?? MAX_ROWS)) return refuse(400, 'invalid_request');
     const inputs: RowInput[] = [];
     for (const r of raw) {
       if (!isObj(r)) return refuse(400, 'invalid_request');
@@ -759,8 +766,10 @@ export function createRows(ctx: RowsCtx, by: Caller, dbId: string, raw: unknown,
       if ((prev !== null && prev.length > MAX_POSITION_KEY) || (next !== null && next.length > MAX_POSITION_KEY)) return refuse(400, 'position_full');
       const position = betweenRandom(prev !== null && isPositionKey(prev) ? prev : null, next !== null && isPositionKey(next) ? next : null);
       if (position.length > MAX_POSITION_KEY) return refuse(400, 'position_full');
+      // Rows at the end (an import's 200) keep the list sorted by a push alone.
+      const last = keys.length ? keys[keys.length - 1]! : null;
       keys.push(position);
-      keys.sort();
+      if (last !== null && position < last) keys.sort();
       prevAfter = input.after;
       prevKey = position;
 
@@ -794,6 +803,8 @@ export function createRows(ctx: RowsCtx, by: Caller, dbId: string, raw: unknown,
     const { changed, stale } = reconcileSets(ctx.store, ctx.computer, ensured, full);
     const out = await commit(ctx, txn, changed, stale, full);
     if (!out.ok) return out;
+    // An import (import-rows.ts) answers only how many rows it made.
+    if (opts.count) return ok(`{"created":${made.length}}`);
     // A form's submitter learns only the new row's id (F11).
     if (opts.form) return ok(JSON.stringify({ row: { id: made[0] } }));
     const list = made.map((id) => ctx.store.get(dbId)?.rows.get(id) ?? txn.staged.get(id)!.row);

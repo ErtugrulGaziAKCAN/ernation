@@ -1,5 +1,5 @@
 import {
-  blocksToMarkdown, copyFragment, FRAGMENT, hasSubpageBlock, markdownToBlocks, removeSubpageBlocks, MAX_CONTENT_JSON_BYTES, MAX_MARKDOWN_CHARS, parseBlocks, readBlocks, structureProblem, writeBlocks,
+  blocksToMarkdown, copyFragment, FRAGMENT, hasSubpageBlock, markdownToBlocks, removeSubpageBlocks, MAX_CONTENT_JSON_BYTES, MAX_MARKDOWN_CHARS, parseBlocks, readBlocks, structureProblem, swapRefBlocks, writeBlocks,
   type Block,
 } from '@ernation/shared';
 import * as decoding from 'lib0/decoding';
@@ -59,11 +59,22 @@ export type WriteContentRequest = {
   pageId: string;
   /**
    * `link_subpage` / `unlink_subpage` (F7): page `subpage.pageId` moved under this page or away
-   * from it, so its subpage block is added (only if the page has none) or every one removed.
+   * from it, so its ref block is added (only if the page has none: a subpage block, or with `as:
+   * 'database'` an inline database's `database` block) or every one removed (both kinds, never a
+   * linked view block). `swap_ref` (Plan 5 Task 10, F13): every ref block of `ref.childId` becomes
+   * the other type in one transaction (`swapRefBlocks`; none: the new block is appended).
    */
-  mode: 'replace' | 'append' | 'link_subpage' | 'unlink_subpage';
-  /** The child page of `link_subpage` / `unlink_subpage`, and the block's label. */
-  subpage?: { pageId: string; label?: string };
+  mode: 'replace' | 'append' | 'link_subpage' | 'unlink_subpage' | 'swap_ref';
+  /** The child page of `link_subpage` / `unlink_subpage`, the block's label, and which ref block a link adds. */
+  subpage?: { pageId: string; label?: string; as?: 'subpage' | 'database' };
+  /** `swap_ref`: the child, the type its ref blocks become, and a subpage block's label. */
+  ref?: { childId: string; to: 'subpage' | 'database'; label?: string };
+  /**
+   * `replace` / `append` from an agent (MCP update-page, F13): databases whose ref block
+   * (`<database id>` with no link) may not be written here (the database is not a child of this
+   * page); such blocks are dropped from what is written, never created.
+   */
+  foreignRefs?: string[];
   /** ErNation markdown (converted in the room, so the Worker's CPU stays small)… */
   markdown?: string;
   /** …or BlockNote blocks, untrusted JSON checked here. Exactly one of the two. */
@@ -78,6 +89,21 @@ export type WriteContentResult =
   | { ok: true; editedAt: number }
   | { ok: false; code: 'page_conflict'; editedAt: number; markdown: string }
   | { ok: false; code: 'page_content_frozen' | 'page_content_full' | 'content_too_large' | 'content_save_retry' | 'invalid_content' | 'page_not_found' };
+
+/**
+ * `blocks` without the ref blocks (`database` blocks with no `linkId`) of databases in `ids`, at
+ * any depth (F13: an agent's write never creates the block of a database that is not a child of
+ * the page); their children move up in their place.
+ */
+function withoutRefs(blocks: Block[], ids: ReadonlySet<string>): Block[] {
+  const out: Block[] = [];
+  for (const b of blocks) {
+    const children = withoutRefs(b.children ?? [], ids);
+    if (b.type === 'database' && !b.props.linkId && ids.has(String(b.props.databaseId))) out.push(...children);
+    else out.push({ ...b, children });
+  }
+  return out;
+}
 
 /** The user id in a transaction origin (`{ uid }`, used by server-side writes from Task 4 on). */
 function originUid(origin: unknown): string | null {
@@ -911,14 +937,32 @@ export class PageRoom extends YServer {
     }
     const origin = { uid: req.actor };
     let apply: () => void;
-    if (req.mode === 'link_subpage' || req.mode === 'unlink_subpage') {
+    if (req.mode === 'swap_ref') {
+      const ref = req.ref;
+      if (!ref || typeof ref.childId !== 'string' || !ref.childId || (ref.to !== 'subpage' && ref.to !== 'database')) return { ok: false, code: 'invalid_content' };
+      let current: Block[];
+      try {
+        current = readBlocks(this.document);
+      } catch (e) {
+        this.warnOnce('ROOM_INVALID', errorKind(e));
+        return { ok: false, code: 'page_content_frozen' };
+      }
+      const label = typeof ref.label === 'string' ? ref.label : '';
+      // At most one block more (none of the child's was there): what D1 must hold afterwards.
+      const extra = { id: crypto.randomUUID(), type: 'subpage', props: { pageId: ref.childId, label }, children: [] } as unknown as Block;
+      if (!copyFits([...current, extra])) return { ok: false, code: 'page_content_full' };
+      apply = () => void swapRefBlocks(this.document, ref.childId, ref.to, label, origin);
+    } else if (req.mode === 'link_subpage' || req.mode === 'unlink_subpage') {
       const child = req.subpage;
       if (!child || typeof child.pageId !== 'string' || !child.pageId) return { ok: false, code: 'invalid_content' };
       // Nothing to change: already linked, or no block to remove (no copy, no edit time).
       if ((req.mode === 'link_subpage') === hasSubpageBlock(this.document, child.pageId)) return { ok: true, editedAt: this.clock.lastEditAt };
       if (req.mode === 'unlink_subpage') apply = () => void removeSubpageBlocks(this.document, child.pageId, origin);
       else {
-        const block = { id: crypto.randomUUID(), type: 'subpage', props: { pageId: child.pageId, label: typeof child.label === 'string' ? child.label : '' }, children: [] };
+        const block =
+          child.as === 'database'
+            ? { id: crypto.randomUUID(), type: 'database', props: { databaseId: child.pageId, linkId: '' }, children: [] }
+            : { id: crypto.randomUUID(), type: 'subpage', props: { pageId: child.pageId, label: typeof child.label === 'string' ? child.label : '' }, children: [] };
         const blocks = parseBlocks([block]);
         if (blocks === null) return { ok: false, code: 'invalid_content' };
         let current: Block[];
@@ -940,6 +984,7 @@ export class PageRoom extends YServer {
         blocks = parseBlocks(req.blocks);
       } else blocks = null;
       if (blocks === null || structureProblem(blocks) !== null) return { ok: false, code: 'invalid_content' };
+      if (Array.isArray(req.foreignRefs) && req.foreignRefs.length > 0) blocks = withoutRefs(blocks, new Set(req.foreignRefs));
       let current: Block[] = [];
       if (req.mode === 'append') {
         try {

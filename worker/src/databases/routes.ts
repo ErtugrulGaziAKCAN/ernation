@@ -14,6 +14,7 @@ import { unwrap } from './result';
 import { formulaTypes, LINKED_TYPES, schemaStatus } from './schema-ops';
 import { hiddenViewIdsSql } from './views';
 import { hideTargets } from './schema-mask';
+import { IMPORT_BODY_BYTES, IMPORT_MAX_ROWS } from './import-rows';
 import { callerOf, workspace } from './stub';
 
 // Databases over REST (Plan 4 Tasks 5–7): create a database page, read its schema and views, change
@@ -37,10 +38,16 @@ const jsonText = (c: Context<AppEnv>, text: string, status: 200 | 201 = 200) => 
  * POST /api/databases: a database page where `parent` says (a page, a teamspace or the caller's
  * private section; the rules of POST /api/pages), with its `databases` row in the same batch: a
  * title property (`title_name`, "Ad" by default), up to 50 starting properties (relations,
- * rollups and formulas go through the schema route) and one table view. Two D1 calls.
+ * rollups and formulas go through the schema route) and one table view. `inline: true` (only under
+ * a page, else 400 not_in_page) shows it inside the page's body (Plan 5 Task 10); it starts with
+ * no rows either way. Two D1 calls.
  */
 export async function createDatabase(db: D1Database, me: AuthUser, input: Record<string, unknown>): Promise<{ text: string; page: { id: string; title: string } | null }> {
   const props = input.properties ?? [];
+  // An inline database (Plan 5 Task 10, F14) lives inside a page's body: only under a page.
+  const inline = input.inline ?? false;
+  if (typeof inline !== 'boolean') fail(400, 'invalid_request');
+  if (inline && (input.parent as { kind?: unknown } | undefined)?.kind !== 'page') fail(400, 'not_in_page');
   if (!Array.isArray(props) || props.length > MAX_START_PROPERTIES) fail(400, 'invalid_schema');
   for (const p of props) {
     if (!p || typeof p !== 'object' || LINKED_TYPES.has((p as { type?: PropertyType }).type as PropertyType)) fail(400, 'invalid_schema');
@@ -65,6 +72,7 @@ export async function createDatabase(db: D1Database, me: AuthUser, input: Record
         schema: JSON.stringify(schema),
         views: JSON.stringify(views),
         uid_prefix: uid?.type === 'unique_id' ? uid.config.prefix : null,
+        inline,
       },
     })) as [string];
   } catch (e) {
@@ -77,21 +85,25 @@ export async function createDatabase(db: D1Database, me: AuthUser, input: Record
 
 /**
  * The statements of a database's read (`databaseBody`, `linkedViewBody`), to ride in a
- * `pageAccess` batch over ?1 (the database) and ?2 (the caller): its JSON built by D1, the related
+ * `pageAccess` batch over ?1 (the database) and ?2 (the caller): its JSON built by D1 (`in_page`:
+ * whether its parent is page `host`, a database block's host, Plan 5 Task 10), the related
  * databases the caller cannot see (P4-R83 m1), the page ids its views name that the caller
  * cannot see (F6), and, only when it has a formula and a relation, its schema and its relation
  * targets' schemas: the browser knows only this schema, so a formula reading another database is
  * typed here (`formula_types`, Plan 5 Task 13; the types view writes check against, views.ts).
  */
-export function databaseStatements(db: D1Database, me: AuthUser, id: string): D1PreparedStatement[] {
+export function databaseStatements(db: D1Database, me: AuthUser, id: string, host: string | null = null): D1PreparedStatement[] {
   return [
     db.prepare(
       `SELECT json_object('id', p.id, 'title', p.title, 'icon', p.icon, 'level', ${levelOfRankSql(rankOnPageSql('p', '?2'))},
               'locked', json(CASE WHEN p.locked THEN 'true' ELSE 'false' END), 'inline', json(CASE WHEN d.inline THEN 'true' ELSE 'false' END),
+              'in_page', json(CASE WHEN p.parent_kind = 'page' AND p.parent_id = ?3
+                AND EXISTS (SELECT 1 FROM pages hp WHERE hp.id = ?3 AND ${rankOnPageSql('hp', '?2')} > 0) THEN 'true' ELSE 'false' END),
+              'trashed', json(CASE WHEN p.trashed_at IS NULL THEN 'false' ELSE 'true' END),
               'schema', json(d.schema), 'views', json(d.views), 'layout', json(d.layout),
               'version', d.version, 'schema_version', d.schema_version, 'views_version', d.views_version) AS j
        FROM pages p JOIN databases d ON d.page_id = p.id WHERE p.id = ?1 AND p.kind = 'database'`,
-    ).bind(id, me.id),
+    ).bind(id, me.id, host),
     // Related databases the caller cannot see (P4-R83 m1): their ids leave the schema.
     db.prepare(
       `SELECT DISTINCT x.value ->> '$.config.target' AS t FROM databases d, json_each(d.schema, '$.properties') x
@@ -154,12 +166,13 @@ export function databaseJson(results: D1Result[]): string | null {
 }
 
 /**
- * GET /api/databases/:id: `{database: {id, title, icon, level, locked, inline, schema, views, layout,
- * version, schema_version, views_version}}`, JSON built by D1 in the batch that reads the access
+ * GET /api/databases/:id[?host=<page>]: `{database: {id, title, icon, level, locked, inline,
+ * in_page (its parent is `host`), trashed, schema, views, layout, version, schema_version,
+ * views_version}}`, JSON built by D1 in the batch that reads the access
  * (`view`; a trashed database stays readable, as GET /api/pages/:id). One D1 call.
  */
-export async function databaseBody(db: D1Database, me: AuthUser, id: string): Promise<string> {
-  const { access, extra } = await pageAccess(db, me, id, databaseStatements(db, me, id));
+export async function databaseBody(db: D1Database, me: AuthUser, id: string, host: string | null = null): Promise<string> {
+  const { access, extra } = await pageAccess(db, me, id, databaseStatements(db, me, id, host));
   checkLevel(access, 'view');
   const j = databaseJson(extra);
   if (!j) fail(400, 'not_a_database');
@@ -178,12 +191,60 @@ databases.post('/', async (c) => {
   const { text, page } = await createDatabase(c.env.DB, me, fields);
   const parent = fields.parent as { kind?: unknown; id?: unknown };
   if (subpageBlock && parent.kind === 'page' && typeof parent.id === 'string' && page) {
-    c.executionCtx.waitUntil(appendSubpages(c.env, parent.id, [{ id: page.id, title: page.title }], me.id));
+    // An inline database's block is a `database` block (its ref block), not a subpage block.
+    c.executionCtx.waitUntil(appendSubpages(c.env, parent.id, [{ id: page.id, title: page.title, inline: fields.inline === true }], me.id));
   }
   return jsonText(c, text, 201);
 });
 
-databases.get('/:id', async (c) => jsonText(c, await databaseBody(c.env.DB, await requireUser(c), c.req.param('id'))));
+/**
+ * POST /api/databases/:id/placement {inline}: an inline database becomes a full page (its block
+ * in the parent's body a subpage block) or back (placement.ts; `edit` on the database and
+ * `edit_content` on its parent page; not under a page → 400 not_in_page) → `{ inline }`. One DO call.
+ */
+databases.post('/:id/placement', async (c) => {
+  const me = await requireUser(c);
+  const { inline } = await body(c);
+  const id = c.req.param('id');
+  if (typeof inline !== 'boolean') fail(400, 'invalid_request');
+  if (!UUID.test(id)) fail(404, 'page_not_found');
+  return c.json(unwrap(await workspace(c.env).inline(callerOf(me), id, inline)));
+});
+
+/**
+ * POST /api/databases/:id/rows/import {rows}: up to IMPORT_MAX_ROWS rows `{ title, values? }` at
+ * the end of the database, in order (import-rows.ts; a table turned into a database, F14) → 201
+ * `{ created }`. A body over IMPORT_BODY_BYTES or more rows → 413 import_too_large. The DO checks
+ * `edit_content` and the person's hourly rows-written budget (429 import_limited). One DO call.
+ */
+databases.post('/:id/rows/import', async (c) => {
+  const me = await requireUser(c);
+  requireJson(c);
+  const id = c.req.param('id');
+  const tooLarge = () => fail(413, 'import_too_large', { params: { max: IMPORT_MAX_ROWS } });
+  if (Number(c.req.header('content-length') ?? 0) > IMPORT_BODY_BYTES) tooLarge();
+  const text = await c.req.text();
+  if (new TextEncoder().encode(text).byteLength > IMPORT_BODY_BYTES) tooLarge();
+  let input: unknown;
+  try {
+    input = JSON.parse(text);
+  } catch {
+    fail(400, 'invalid_request');
+  }
+  const rows = (input as { rows?: unknown } | null)?.rows;
+  if (!Array.isArray(rows)) fail(400, 'invalid_request');
+  if (rows.length > IMPORT_MAX_ROWS) tooLarge();
+  if (!UUID.test(id)) fail(404, 'page_not_found');
+  return jsonText(c, unwrap(await workspace(c.env).importRows(callerOf(me), id, rows)), 201);
+});
+
+databases.get('/:id', async (c) => {
+  const me = await requireUser(c);
+  // ?host=<page>: `in_page` says whether the database is that page's child (a database block's host);
+  // false for a page the caller cannot see, so it never tells a hidden parent apart (review M6).
+  const host = c.req.query('host') ?? null;
+  return jsonText(c, await databaseBody(c.env.DB, me, c.req.param('id'), host !== null && UUID.test(host) ? host : null));
+});
 
 databases.patch('/:id/schema', async (c) => {
   const me = await requireUser(c);
@@ -331,7 +392,7 @@ databases.post('/:id/query', async (c) => {
   const link = input.link ?? null;
   if (link !== null && (typeof link !== 'string' || !UUID.test(link))) fail(404, 'page_not_found');
   const linkStmt = link === null ? [] : [
-    c.env.DB.prepare(`SELECT l.database_id, ${rankOnPageSql('h', '?2')} AS hr FROM linked_views l JOIN pages h ON h.id = l.host_id WHERE l.id = ?1`).bind(link, me.id),
+    c.env.DB.prepare(`SELECT l.database_id, ${rankOnPageSql('h', '?2')} AS hr FROM linked_views l JOIN pages h ON h.id = l.host_id WHERE l.id = ?1 AND l.deleted_at IS NULL`).bind(link, me.id),
   ];
   const { access, extra } = await pageAccess(c.env.DB, me, id, linkStmt);
   const { page, level } = checkLevel(access, 'view');

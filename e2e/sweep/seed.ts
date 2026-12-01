@@ -32,6 +32,10 @@ export const TITLES = {
   tableDemo: 'Tablo denemesi',
   bigTable: 'Büyük tablo',
   boardDemo: 'Pano denemesi',
+  projectSummary: 'Proje Özeti',
+  noAccessSummary: 'Erişimsiz Özet',
+  trashedSummary: 'Çöp Özeti',
+  elsewhere: 'Başka Sayfa',
   calendarDemo: 'Takvim denemesi',
   rowLayout: 'Satır düzeni',
   lockedDb: 'Kilitli tablo',
@@ -87,6 +91,18 @@ export type Seed = {
   boardDemo: string;
   boardViews: Record<'colored' | 'content' | 'cover' | 'large' | 'swimlanes' | 'hidden' | 'ungrouped' | 'listGrouped', string>;
   readonlyBoard: string;
+  /**
+   * Plan 5 Task 10: "Proje Özeti" holds an inline database (Yol Haritası: a table view and a board
+   * view "Pano") and a linked view of Görevler; "Erişimsiz Özet" a linked view of a database in
+   * Kapalı Ekip (the member sees no access); "Çöp Özeti" an inline database in the trash; "Başka
+   * Sayfa" the block of Yol Haritası outside its page (the "Bağlantılı görünüme çevir" prompt).
+   * Changed by no screen.
+   */
+  projectSummary: string;
+  roadmap: string;
+  noAccessSummary: string;
+  trashedSummary: string;
+  elsewhere: string;
   /**
    * Plan 5 Task 13: Görevler's calendar "Takvim" by Bitiş (its rows dated in the month the sweep runs
    * in: five on the 3rd, a 3-day range across a week's edge, two with none), and "Takvim denemesi"

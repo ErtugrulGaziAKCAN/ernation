@@ -104,6 +104,10 @@ export type StoredView = DbView & Partial<FullView>;
 export type DatabaseInfo = {
   id: string; title: string; icon: string | null; level: Level; locked: boolean; schema: Schema; views: StoredView[]; version: number; schema_version: number;
   inline?: boolean; layout?: unknown; views_version?: number;
+  /** In the trash (a trashed database stays readable). */
+  trashed?: boolean;
+  /** With `api.database(id, { host })`: whether the database is that page's child (a database block's host, Plan 5 Task 10). */
+  in_page?: boolean;
   /**
    * Result types of this database's formulas as the server types them with its relation targets'
    * schemas (only when it has a formula and a relation; Plan 5 Task 13): the browser alone knows
@@ -375,9 +379,18 @@ export const api = {
 
   // Databases (Plan 4 Tasks 5–7).
   /** A full-page database under `parent`; `subpage_block: false` when the caller writes the parent's block itself. */
-  createDatabase: (parent: ParentRef, opts: { title?: string; title_name?: string; after?: After; subpage_block?: boolean } = {}) =>
-    request<{ page: PageFull }>('POST', '/api/databases', { parent, ...opts }).then((r) => r.page),
-  database: (id: string) => request<{ database: DatabaseInfo }>('GET', `/api/databases/${id}`).then((r) => r.database),
+  createDatabase: (
+    parent: ParentRef,
+    opts: { title?: string; title_name?: string; after?: After; subpage_block?: boolean; inline?: boolean; properties?: { name: string; type: string }[] } = {},
+  ) => request<{ page: PageFull; database: { schema: Schema } }>('POST', '/api/databases', { parent, ...opts }).then((r) => ({ ...r.page, schema: r.database.schema })),
+  /** A database's schema and views; `host`: a page whose database block reads it (`in_page` says whether it is that page's child). */
+  database: (id: string, opts: { host?: string } = {}) =>
+    request<{ database: DatabaseInfo }>('GET', `/api/databases/${id}${opts.host ? `?host=${encodeURIComponent(opts.host)}` : ''}`).then((r) => r.database),
+  /** An inline database becomes a full page or back (POST /api/databases/:id/placement; Plan 5 Task 10). */
+  placeDatabase: (id: string, inline: boolean) => request<{ inline: boolean }>('POST', `/api/databases/${id}/placement`, { inline }),
+  /** Up to 200 rows at the end of a database (a table turned into one; 413 import_too_large, 429 import_limited). */
+  importRows: (id: string, rows: { title: string; values?: Record<string, unknown> }[]) =>
+    request<{ created: number }>('POST', `/api/databases/${id}/rows/import`, { rows }),
   queryDatabase: (id: string, body: QueryBody) => request<QueryResult>('POST', `/api/databases/${id}/query`, body),
   createRows: (id: string, rows: NewRow[]) => request<{ rows: DbRow[] }>('POST', `/api/databases/${id}/rows`, { rows }).then((r) => r.rows),
   /** A form view's answers as a new row (Plan 5 Task 8): only its id comes back. */
@@ -408,6 +421,9 @@ export const api = {
       request<{ link: LinkedViews; database: DatabaseInfo }>('GET', `/api/linked-views/${id}?database=${encodeURIComponent(database)}`),
     create: (input: { host: string; block: string; database: string; copy_from?: string }) => request<{ link: LinkedViews }>('POST', '/api/linked-views', input).then((r) => r.link),
     update: (id: string, ops: ViewOp[]) => request<{ views: StoredView[]; version: number }>('PATCH', `/api/linked-views/${id}`, { ops }),
+    /** A linked view block deleted in the editor soft-deletes its own row: only the row of that block on that page (P5-R77). */
+    remove: (id: string, at: { block: string; host: string }) =>
+      request<{ ok: true }>('DELETE', `/api/linked-views/${id}?block=${encodeURIComponent(at.block)}&host=${encodeURIComponent(at.host)}`),
   },
   /** The first ~2 KB of each body the caller may read and the body's own edit time (≤ 50 ids; a page out of reach is absent): board and gallery card previews (Plan 5 Task 6, F12). */
   pagePreviews: (ids: string[]) => request<{ previews: { id: string; edited_at: number; blocks: unknown[] }[] }>('POST', '/api/pages/previews', { ids }).then((r) => r.previews),

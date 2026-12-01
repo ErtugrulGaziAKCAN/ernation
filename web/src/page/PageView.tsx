@@ -115,7 +115,7 @@ export function PageView({ page, embedded = false }: { page: TreePage; embedded?
             </div>
             {isDatabase && detail && locked && <LockBanner page={detail} database />}
             {isDatabase ? (
-              <DatabaseView page={page} />
+              <DatabaseView db={page.id} />
             ) : (
               <>
                 {page.kind === 'row' && <RowProperties page={page} />}

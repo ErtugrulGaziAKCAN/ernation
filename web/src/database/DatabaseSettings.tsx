@@ -1,7 +1,8 @@
 import type { PropertyDef, Schema } from '@ernation/shared';
-import { Copy, ExternalLink, GripVertical, History, LayoutTemplate, ListTree, Lock, LockOpen, SlidersHorizontal, Trash2 } from 'lucide-react';
+import { Copy, ExternalLink, FileText, GripVertical, History, LayoutTemplate, ListTree, Lock, LockOpen, SlidersHorizontal, Table2, Trash2 } from 'lucide-react';
 import { useLayoutEffect, useRef, useState, type DragEvent, type KeyboardEvent } from 'react';
-import type { DatabaseInfo } from '../api';
+import { api, type DatabaseInfo } from '../api';
+import { refreshTree } from '../shell/tree-store';
 import { currentPlatform } from '../editor/shortcuts';
 import { errorText, useT } from '../i18n';
 import { openHistory, savePage } from '../page/page-state';
@@ -23,6 +24,8 @@ import { reorderKeys, reorderStep } from './views/ViewTabs';
 // / "Veritabanı kilidini aç" needs full access; "Çoğalt" and "Sürüm geçmişi" `edit`; "Çöp kutusuna
 // taşı" full access. Items the reader may not use are disabled, never hidden. No "Bağlantıyı
 // kopyala": the view's "⋯" has it (F32). On a linked view the menu only names its source.
+// Plan 5 Task 10: a database under a page adds "Tam sayfaya çevir" (inline) or "Satır içine çevir"
+// (a page of its own), `edit` on an unlocked database; never on a linked view.
 
 const EDIT = new Set(['edit', 'full']);
 
@@ -37,6 +40,11 @@ export function DatabaseSettings(props: {
   edit: DbEdit | null;
   /** A linked view's source database: the menu opens it and offers nothing else. */
   source?: { id: string; title: string };
+  /**
+   * A database whose parent is a page (Plan 5 Task 10): "Tam sayfaya çevir" when it is inline,
+   * "Satır içine çevir" when it is a page of its own (POST /api/databases/:id/placement).
+   */
+  placement?: { inline: boolean };
   onClose(): void;
 }) {
   const m = useT();
@@ -80,6 +88,14 @@ export function DatabaseSettings(props: {
             disabled={!full}
             onSelect={() => run(() => savePage(props.dbId, { locked: !props.locked }))}
           />
+          {props.placement && (
+            <MenuItem
+              icon={props.placement.inline ? <FileText size={16} /> : <Table2 size={16} />}
+              label={props.placement.inline ? m.editor.blockMenu.turnIntoPage : m.editor.blockMenu.turnIntoInline}
+              disabled={!canEdit || props.locked}
+              onSelect={() => run(() => api.placeDatabase(props.dbId, !props.placement!.inline).then(() => refreshTree()))}
+            />
+          )}
           <MenuItem icon={<Copy size={16} />} label={ms.duplicate} disabled={!canEdit} onSelect={() => run(() => duplicatePage(props.dbId, { open: true }))} />
           <MenuItem icon={<History size={16} />} label={ms.history} disabled={!canEdit} onSelect={() => run(() => openHistory(props.dbId))} />
           <MenuDivider />

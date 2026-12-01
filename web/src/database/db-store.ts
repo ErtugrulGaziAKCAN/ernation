@@ -76,8 +76,12 @@ import { toast } from '../ui/toast';
 
 export type LiveMessage = { t: 'open' } | { t: 'close'; code: number } | { t: 'changed'; v?: number } | { t: 'schema'; v?: number; sv?: number } | { t: 'views'; v?: number };
 
-/** Where a store's views come from: a database's own set, or a linked view block's (`link`); `viewId` null shows the first. */
-export type ViewSource = { link?: string; viewId: string | null };
+/**
+ * Where a store's views come from: a database's own set, or a linked view block's (`link`); `viewId`
+ * null shows the first; `limit`: rows a page loads when the view sets none (a database block's 25,
+ * Plan 5 Task 10; else PAGE_SIZE).
+ */
+export type ViewSource = { link?: string; viewId: string | null; limit?: number };
 /** A personal filter and sort draft of one view (F16), until "Herkes için kaydet" or "Sıfırla". */
 export type ViewDraft = { filter: Filter | null; sorts: Sort[] };
 /** A row as a view's query answers it: its group keys on a grouped view, `context` when shown only as a passing sub-item's ancestor. */
@@ -660,7 +664,7 @@ export function createDbStore(dbId: string, deps: DbDeps, source?: ViewSource): 
   const setViews = (raw: StoredView[] | undefined) => {
     confirmedViews = info ? normalizeStoredViews(info.schema, raw ?? [], formulaTypesOf(dbId, info.schema)) : [];
   };
-  const pageSize = () => activeView()?.load_limit ?? PAGE_SIZE;
+  const pageSize = () => activeView()?.load_limit ?? source?.limit ?? PAGE_SIZE;
   /** A row's index in the whole list (the unloaded rows of a gap counted). */
   const indexAt = (i: number) => (gap && i >= gap.at ? i + gap.size : i);
 

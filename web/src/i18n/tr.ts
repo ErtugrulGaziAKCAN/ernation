@@ -601,6 +601,8 @@ export const tr = {
         callout: { title: 'Callout', subtitle: 'Yazıyı öne çıkarın.', aliases: 'not,uyarı,kutu' },
         page: { title: 'Sayfa', subtitle: 'Bu sayfanın içine bir alt sayfa ekleyin.', aliases: 'alt sayfa,yeni sayfa' },
         database: { title: 'Veritabanı - Tam sayfa', subtitle: 'Alt sayfa olarak bir veritabanı ekleyin.', aliases: 'veritabanı,tablo,database' },
+        databaseInline: { title: 'Veritabanı - Satır içi', subtitle: 'Sayfanın içinde bir veritabanı ekleyin.', aliases: 'veritabanı,tablo,satır içi,inline' },
+        linkedView: { title: 'Bağlantılı görünüm', subtitle: 'Başka bir veritabanını bu sayfada gösterin.', aliases: 'bağlantılı,görünüm,linked' },
         pageLink: { title: 'Sayfaya bağlantı', subtitle: 'Var olan bir sayfaya bağlantı verin.', aliases: 'bağlantı,link' },
         table: { title: 'Tablo', subtitle: 'Basit bir tablo ekleyin.', aliases: 'tablo,satır,sütun' },
         columns2: { title: '2 sütun', subtitle: 'Blokları yan yana 2 sütuna bölün.', aliases: 'iki sütun,sütunlar' },
@@ -652,6 +654,10 @@ export const tr = {
       moveSearch: 'Sayfa ara…',
       dragHandle: 'Sürükleyin ya da menü için tıklayın',
       addBlock: 'Blok ekle',
+      turnIntoDatabase: 'Veritabanına dönüştür',
+      turnIntoPage: 'Tam sayfaya çevir',
+      turnIntoInline: 'Satır içine çevir',
+      turnIntoLinked: 'Bağlantılı görünüme çevir',
     },
     /** The toolbar over a text selection. */
     toolbar: {
@@ -764,6 +770,26 @@ export const tr = {
   /** Databases (Plan 4 Task 10): the table, its cells and the row page. */
   database: {
     defaultTitle: 'Ad',
+    /** Inline databases and linked views in a page's body (Plan 5 Task 10). */
+    inline: {
+      pickerTitle: 'Bir veritabanı seçin',
+      pickerSearch: 'Veritabanı ara…',
+      pickerEmpty: 'Veritabanı yok',
+      noAccess: 'Erişiminiz olmayan bir veritabanı',
+      trashed: 'Bu veritabanı çöp kutusunda',
+      openSource: 'Kaynağı aç',
+      elsewhere: 'Bu veritabanı başka bir sayfada.',
+      toLinked: 'Bağlantılı görünüme çevir',
+      converting: (done: number, total: number) => `Tablo veritabanına çevriliyor… (${done}/${total})`,
+      convertFailed: 'Tablo çevrilemedi; tablo yerinde kaldı.',
+      column: (n: number) => `Sütun ${n}`,
+      /** `table_too_large_for_database`: checked in the browser before anything is sent (the error table holds only the Worker's codes). */
+      tooLarge: (max: number) => `Tablo veritabanına çevrilemeyecek kadar büyük (en çok ${max} satır).`,
+      rowTooLarge: 'Tablonun bir satırı tek seferde aktarılamayacak kadar büyük; tablo yerinde kaldı.',
+      tableChanged: 'Tablo çevrilirken değişti; tablo yerinde kaldı.',
+      formOnSource: 'Bu form yanıtları kendi veritabanında alır.',
+      loading: 'Veritabanı yükleniyor…',
+    },
     addRow: 'Yeni',
     loadMore: 'Daha fazla yükle',
     openRow: 'Aç',

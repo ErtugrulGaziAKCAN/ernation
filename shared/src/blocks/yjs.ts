@@ -112,7 +112,18 @@ export function copyFragment(from: Y.Doc, to: Y.Doc, origin?: unknown): void {
   }, origin);
 }
 
-/** Every `blockContainer` element whose block is a `subpage` of page `pageId`, at any depth. */
+/**
+ * Whether a block's content element is page `pageId`'s own block in its parent's body: a `subpage`
+ * block of it, or a `database` block of it with no `linkId` (an inline database; Plan 5 Task 10,
+ * F13). A linked view block (`linkId` set) only shows the database and never counts.
+ */
+function isRefElement(content: Y.XmlElement, pageId: string): boolean {
+  if (content.nodeName === 'subpage') return content.getAttribute('pageId') === pageId;
+  if (content.nodeName === 'database') return content.getAttribute('databaseId') === pageId && !content.getAttribute('linkId');
+  return false;
+}
+
+/** Every `blockContainer` element whose block is page `pageId`'s ref block (`isRefElement`), at any depth. */
 function subpageContainers(doc: Y.Doc, pageId: string): Y.XmlElement[] {
   const found: Y.XmlElement[] = [];
   const walk = (el: Y.XmlElement | Y.XmlFragment) => {
@@ -120,7 +131,7 @@ function subpageContainers(doc: Y.Doc, pageId: string): Y.XmlElement[] {
       if (!(c instanceof Y.XmlElement)) continue;
       if (c.nodeName === 'blockContainer') {
         const content = c.toArray()[0];
-        if (content instanceof Y.XmlElement && content.nodeName === 'subpage' && content.getAttribute('pageId') === pageId) {
+        if (content instanceof Y.XmlElement && isRefElement(content, pageId)) {
           found.push(c);
           continue;
         }
@@ -132,13 +143,44 @@ function subpageContainers(doc: Y.Doc, pageId: string): Y.XmlElement[] {
   return found;
 }
 
-/** Whether the document holds a subpage block of page `pageId` (at any depth). */
+/** Whether the document holds page `pageId`'s ref block (a subpage block, or an inline database's block), at any depth. */
 export function hasSubpageBlock(doc: Y.Doc, pageId: string): boolean {
   return subpageContainers(doc, pageId).length > 0;
 }
 
+/** The content element of a one-block document (blockGroup › blockContainer › content). */
+function contentElement(block: Block): Y.XmlElement {
+  return pmToY(blocksToPmDoc([block]).content![0]!.content![0]!.content![0]!);
+}
+
 /**
- * Deletes every subpage block of page `pageId` (a page moved to another parent: its block leaves
+ * `writeContent` mode `swap_ref` (Plan 5 Task 10, F13): every ref block of page `childId` (top
+ * level or nested; never a linked view block) becomes the other type in one transaction, keeping
+ * its block id and its children: `to: 'database'` an inline database block, `to: 'subpage'` a
+ * subpage block labelled `label`. With none, the new block is appended. The number written.
+ */
+export function swapRefBlocks(doc: Y.Doc, childId: string, to: 'subpage' | 'database', label: string, origin?: unknown): number {
+  const block = (id: string): Block =>
+    to === 'database'
+      ? { id, type: 'database', props: { databaseId: childId, linkId: '' }, children: [] }
+      : { id, type: 'subpage', props: { pageId: childId, label }, children: [] };
+  const found = subpageContainers(doc, childId);
+  if (found.length === 0) {
+    writeBlocks(doc, [block(crypto.randomUUID())], 'append', origin);
+    return 1;
+  }
+  const swaps = found.map((c) => [c, contentElement(block(String(c.getAttribute('id') ?? '')))] as const);
+  doc.transact(() => {
+    for (const [container, el] of swaps) {
+      container.delete(0, 1);
+      container.insert(0, [el]);
+    }
+  }, origin);
+  return found.length;
+}
+
+/**
+ * Deletes every ref block of page `pageId` (`isRefElement`; a page moved to another parent: its block leaves
  * the old one, as in Notion), in one transaction; the number removed. A page left without blocks
  * gets one empty paragraph, so the fragment stays a valid BlockNote document.
  */
