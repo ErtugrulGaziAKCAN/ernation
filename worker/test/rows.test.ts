@@ -793,3 +793,28 @@ describe('the recompute retries', () => {
     expect(await runInDurableObject(workspaceStub(), (inst: Workspace) => storage(inst).get('pending_recompute'))).toBeUndefined();
   });
 });
+
+describe('the database lock and new options (final review M1, P5-R69)', () => {
+  it('a locked database takes values but no new option: row creates and value writes → 409 page_locked, nothing written', async () => {
+    const { id: db, schema } = await newDb(ali, 'Kilitli seçenek', [{ name: 'Etiket', type: 'select', config: { options: [{ name: 'Mavi' }] } }]);
+    const etiket = pid(schema, 'Etiket');
+    const mavi = (schema.properties.find((p) => p.id === etiket) as { config: { options: { id: string }[] } }).config.options[0]!.id;
+    const [row] = await rows(ali, db, [{ title: 'A' }]);
+    expect((await send('PATCH', `/api/pages/${db}`, ali, { locked: true })).status).toBe(200);
+    const schemaBefore = await e.DB.prepare('SELECT schema FROM databases WHERE page_id = ?').bind(db).first<string>('schema');
+    const before = await stored(row!.id);
+    // A new option is a schema change: refused on both paths, for full access too.
+    expect(await refusal(await writeRaw(ali, row!.id, { [etiket]: { name: 'Sarı' } }))).toEqual({ status: 409, code: 'page_locked' });
+    expect(await refusal(await send('POST', `/api/databases/${db}/rows`, ali, { rows: [{ title: 'B', values: { [etiket]: { name: 'Yeşil' } } }] }))).toEqual({ status: 409, code: 'page_locked' });
+    expect(await stored(row!.id)).toEqual(before);
+    expect(await e.DB.prepare('SELECT COUNT(*) AS n FROM pages WHERE parent_id = ?').bind(db).first<number>('n')).toBe(1);
+    expect(await e.DB.prepare('SELECT schema FROM databases WHERE page_id = ?').bind(db).first<string>('schema')).toBe(schemaBefore);
+    // Existing options, and other values, still write.
+    expect((await write(ali, row!.id, { [etiket]: mavi })).values[etiket]).toBe(mavi);
+    expect((await rows(ali, db, [{ title: 'C', values: { [etiket]: { name: 'Mavi' } } }]))[0]!.values[etiket]).toBe(mavi);
+    // Unlocked again: the option is made.
+    expect((await send('PATCH', `/api/pages/${db}`, ali, { locked: false })).status).toBe(200);
+    const made = await write(ali, row!.id, { [etiket]: { name: 'Sarı' } });
+    expect(made.values[etiket]).not.toBe(mavi);
+  });
+});

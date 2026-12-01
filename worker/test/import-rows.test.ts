@@ -128,3 +128,16 @@ describe('POST /api/databases/:id/rows/import', () => {
     expect(written).toBeLessThan(15_000);
   });
 });
+
+describe('import and the database lock (final review M1)', () => {
+  it('an import that adds options to a locked database → 409 page_locked, nothing written; known options import', async () => {
+    const { id, schema } = await newDb(ali, 'Kilitli aktarım', [{ name: 'Tür', type: 'select', config: { options: [{ name: 'Kitap' }] } }]);
+    const tur = pid(schema, 'Tür');
+    expect((await send('PATCH', `/api/pages/${id}`, ali, { locked: true })).status).toBe(200);
+    expect(await refusal(await importRows(ali, id, [{ title: 'A', values: { [tur]: { name: 'Kitap' } } }, { title: 'B', values: { [tur]: { name: 'Dergi' } } }]))).toEqual({ status: 409, code: 'page_locked' });
+    expect((await query(ali, id)).total).toBe(0);
+    const res = await importRows(ali, id, [{ title: 'A', values: { [tur]: { name: 'Kitap' } } }]);
+    expect(res.status, await res.clone().text()).toBe(201);
+    expect((await query(ali, id)).total).toBe(1);
+  });
+});

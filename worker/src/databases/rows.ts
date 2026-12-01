@@ -800,6 +800,8 @@ export function createRows(
     // edit_content on an unlocked database (the lock refuses schema changes, P5-R69).
     if (opts.form && draft.changed && access.locked) return refuse(409, 'page_locked');
     if (opts.form) txn.guard = draft.changed ? createGuard(EDIT_CONTENT, true) : createGuard(opts.form.minRank);
+    const locked = schemaLock(txn, dbId, access.locked);
+    if (locked) return locked;
     const { changed, stale } = reconcileSets(ctx.store, ctx.computer, ensured, full);
     const out = await commit(ctx, txn, changed, stale, full);
     if (!out.ok) return out;
@@ -871,6 +873,19 @@ export function refsOf(res: D1Result[]): Refs {
 function learnAccounts(ctx: RowsCtx, refs: Refs): void {
   const missing = refs.accounts.filter((a) => !ctx.computer.users.has(a.id));
   if (missing.length > 0) ctx.computer.users = new Map([...ctx.computer.users, ...missing.map((a) => [a.id, { name: a.name, email: a.email }] as const)]);
+}
+
+/**
+ * Options a write adds change its database's schema, which the database's lock refuses (P5-R69;
+ * final review M1: import, moves and plain row writes as forms): 409 page_locked when `locked` (the
+ * database page's lock, read in this request), and the commit's guard also requires the database
+ * (?4, the staged rows' database) unlocked, so a lock that lands meanwhile writes nothing.
+ */
+export function schemaLock(txn: Txn, dbId: string, locked: unknown): DbResult<never> | null {
+  if (!txn.schemas.has(dbId)) return null;
+  if (locked) return refuse(409, 'page_locked');
+  txn.guard = `(${txn.guard}) AND NOT EXISTS (SELECT 1 FROM pages lk WHERE lk.id = ?4 AND lk.locked = 1)`;
+  return null;
 }
 
 /** A row create's permission rule: the database live (and with `unlocked`, not locked) and the caller's rank on it at least `min`. */
@@ -950,6 +965,8 @@ export function writeValues(ctx: RowsCtx, by: Caller, rowId: string, raw: unknow
       row: { ...row, values: applied.values, title: applied.title, parent_item: parentItemOf(draft.schema, applied.values), edited_at: now, edited_by: by.id, props_edited_at: now },
     });
     if (draft.changed) txn.schemas.set(dbId, draft.schema);
+    const locked = schemaLock(txn, dbId, db.page.locked);
+    if (locked) return locked;
     await stageMirrors(ctx, txn, rowId, relations);
     const { changed, stale } = reconcileSets(ctx.store, ctx.computer, ensured, full);
     const out = await commit(ctx, txn, changed, stale, full);

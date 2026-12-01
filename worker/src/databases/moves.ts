@@ -29,6 +29,7 @@ import {
   refStatements,
   refsOf,
   SchemaDraft,
+  schemaLock,
   stageMirrors,
   stop,
   storedValue,
@@ -214,6 +215,8 @@ export function moveRows(ctx: RowsCtx, by: Caller, dbId: string, raw: unknown): 
       if (draft.changed) txn.schemas.set(dbId, draft.schema);
       await stageMirrors(ctx, txn, m.id, relations);
     }
+    const locked = schemaLock(txn, dbId, db.page.locked);
+    if (locked) return locked;
     const { changed, stale } = reconcileSets(ctx.store, ctx.computer, r.ensured, full);
     const out = await commit(ctx, txn, changed, stale, full);
     if (!out.ok) return out;
