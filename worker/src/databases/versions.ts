@@ -1,6 +1,6 @@
 import { normalizeForSearch, ROLLUP_FUNCTIONS_BY_TYPE, type PropertyDef, type Schema } from '@ernation/shared';
 import { myAclsSql, rankOf, rankOnPageSql, UUID } from '../acl/acl';
-import { insertChangesSql, SEQ_BASE } from '../changes';
+import { insertChangesSql } from '../changes';
 import type { Env } from '../env';
 import { filesStub } from '../files/files-do';
 import { HEX_CHUNK_BYTES, joinHexChunks, SNAPSHOT_CHUNKS } from '../history/routes';
@@ -517,6 +517,7 @@ export async function restoreDatabase(ctx: RowsCtx, deps: RestoreDeps, by: Calle
        SELECT ?1, ?2, ?3, ?4, 'restore', ?5, ?6, ?7, ?8, 'database' WHERE ${MARK}`,
     ).bind(crypto.randomUUID(), dbId, Math.max(txn.now, (keptAt ?? 0) + 1), JSON.stringify([by.id]), vid, head.at, gz, gz.byteLength),
   );
+  // meta.seq stays: rows and schemas are not in the sidebar (P4-R83 I5).
   stmts.push(
     d1.prepare(
       insertChangesSql(
@@ -525,7 +526,6 @@ export async function restoreDatabase(ctx: RowsCtx, deps: RestoreDeps, by: Calle
         by,
       ),
     ).bind(JSON.stringify(rowIds), by.id, txn.now, dbId),
-    d1.prepare(`UPDATE meta SET value = CAST(${SEQ_BASE} AS TEXT) WHERE key = 'seq' AND ${MARK}`),
     d1.prepare(`SELECT page_id, version FROM databases WHERE page_id IN (SELECT value FROM json_each(?1))`).bind(JSON.stringify([dbId, ...otherDbs])),
   );
   const out = await d1.batch(stmts);

@@ -24,7 +24,7 @@ import {
 } from '@ernation/shared';
 import { myAclsSql, pageAccess, rankOf, rankOnPageSql, UUID } from '../acl/acl';
 import { listableUserSql } from '../users/routes';
-import { insertChangesSql, SEQ_BASE } from '../changes';
+import { insertChangesSql } from '../changes';
 import { parentItemOf, ROW_COLUMNS, type DbCacheStore, type PageRowOut } from './cache';
 import { formulaCycles } from './compute';
 import { ok, refuse, type DbResult } from './result';
@@ -542,8 +542,7 @@ export async function updateSchema(
       ),
       JSON.stringify(written.map((w) => w.id)), now,
     ),
-    // meta.seq moves only when the write went through (as every statement here, under the guard).
-    stmt(`UPDATE meta SET value = CAST(${SEQ_BASE} AS TEXT) WHERE key = 'seq' AND ${guard}`),
+    // meta.seq stays: a schema is not in the sidebar (P4-R83 I5; the next tree change carries the row).
     d1.prepare(`SELECT page_id, version, schema_version FROM databases WHERE page_id IN (SELECT value FROM json_each(?1))`).bind(JSON.stringify(written.map((w) => w.id))),
   );
   let out: D1Result[];

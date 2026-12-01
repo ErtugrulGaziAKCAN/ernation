@@ -1,6 +1,6 @@
 import { betweenRandom, isPositionKey, MAX_POSITION_KEY, type PropertyDef, type Schema } from '@ernation/shared';
 import { myAclsSql, rankOf, rankOnPageSql, UUID } from '../acl/acl';
-import { bumpSeq, insertChangesSql } from '../changes';
+import { insertChangesSql } from '../changes';
 import type { Env } from '../env';
 import { room } from '../rooms/page-room';
 import {
@@ -334,8 +334,8 @@ export async function trashRow(ctx: RowsCtx, by: Caller, rowId: string): Promise
          UNION SELECT c.id FROM pages c JOIN sub ON c.parent_id = sub.id AND c.parent_kind IN ('page', 'database'))
        UPDATE pages SET trashed_at = ?2 WHERE id IN (SELECT id FROM sub) AND trashed_at IS NULL`,
     ).bind(all, now),
+    // meta.seq stays: rows and the pages under them are not in the sidebar (P4-R83 I5).
     d1.prepare(trashChangesSql(by)).bind(all, by.id, now),
-    bumpSeq(d1),
   ]);
   if ((first?.meta.changes ?? 0) === 0) return refuse(409, 'page_conflict');
   // Written: the DO recomputes what read these rows (Workspace.afterBypass; a failure there is pending, P4-R73 I2).
@@ -428,7 +428,6 @@ export async function restoreRow(ctx: RowsCtx, by: Caller, rowId: string): Promi
     // The rows that came back (the pages under them are not in the tree: no rows of their own).
     d1.prepare(insertChangesSql(`SELECT p.id AS page_id, 'row' AS kind, p.acl_id, ?2 AS actor_id, ?3 AS at FROM pages p WHERE p.id IN (SELECT value FROM json_each(?1)) AND p.trashed_at IS NULL`, by))
       .bind(all, by.id, now),
-    bumpSeq(d1),
   ]);
   if ((first?.meta.changes ?? 0) === 0) return refuse(409, 'page_conflict');
   // Written: the DO recomputes what read these rows (Workspace.afterBypass; a failure there is pending, P4-R73 I2).

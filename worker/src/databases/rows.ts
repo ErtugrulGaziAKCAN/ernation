@@ -18,7 +18,7 @@ import {
   type ValueResult,
 } from '@ernation/shared';
 import { myAclsSql, rankOf, rankOnPageSql, UUID } from '../acl/acl';
-import { insertChangesSql, SEQ_BASE, type Writer } from '../changes';
+import { insertChangesSql, type Writer } from '../changes';
 import { pageIcon } from '../pages/write';
 import { pageJson } from '../pages/tree';
 import { listableUserSql } from '../users/routes';
@@ -932,7 +932,8 @@ type CommitOut = { pages: string[] };
  * - new rows (one INSERT … SELECT FROM json_each per database), value rows (one UPDATE per ≤ 1.5 MB,
  *   `dbv` = the new version), computed-only rows (one UPDATE per ≤ 1.5 MB, `dbv` untouched);
  * - the change log: `row` per row whose values changed, one `computed` per database with
- *   computed-only rows, one `schema` per database with new options (P4-R20); meta.seq;
+ *   computed-only rows, one `schema` per database with new options (P4-R20); meta.seq is left
+ *   alone (P4-R83 I5: no kind here is in the sidebar);
  * - unique-id counters (guarded by the expected value), and the versions read back.
  */
 export async function commit(ctx: RowsCtx, txn: Txn, changed: Map<string, Set<string>>, stale: Map<string, Set<string>>, comp: Set<string>): Promise<DbResult<CommitOut>> {
@@ -1105,13 +1106,15 @@ export async function commit(ctx: RowsCtx, txn: Txn, changed: Map<string, Set<st
     computedOnly.size ? `SELECT p.id AS page_id, 'computed' AS kind, p.acl_id, ?2 AS actor_id, ?6 AS at FROM pages p WHERE p.id IN (SELECT value FROM json_each(?7))` : null,
     txn.schemas.size ? `SELECT p.id AS page_id, 'schema' AS kind, p.acl_id, ?2 AS actor_id, ?6 AS at FROM pages p WHERE p.id IN (SELECT value FROM json_each(?8))` : null,
   ].filter((x): x is string => x !== null);
+  // meta.seq, which /api/changes polls, stays: none of these kinds is in the sidebar (P4-R83 I5).
+  // The rows are numbered past it (SEQ_BASE reads the log's top too) and a poll reads them with the
+  // next change that moves it; open tables learn of the write from the DO's live notices.
   if (parts.length > 0) {
     stmts.push(
       stmt(
         insertChangesSql(`SELECT * FROM (${parts.map((q) => `SELECT * FROM (${q})`).join(' UNION ALL ')}) WHERE ${MARK}`, txn.by),
         JSON.stringify(rowIds), txn.now, JSON.stringify([...computedOnly.keys()]), JSON.stringify([...txn.schemas.keys()]),
       ),
-      stmt(`UPDATE meta SET value = CAST(${SEQ_BASE} AS TEXT) WHERE key = 'seq' AND ${MARK}`),
     );
   }
   for (const [id, next] of txn.uid) {

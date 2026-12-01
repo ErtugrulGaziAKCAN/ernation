@@ -5,7 +5,7 @@ import type { AuthUser } from '../auth/session';
 import {
   checkLevel, hasFullSql, pageAccess, rankOf, rankOnPageSql, teamspaceRankSql, UUID, type PageAccess,
 } from '../acl/acl';
-import { bumpSeq, changeRows, insertChangesSql } from '../changes';
+import { bumpSeq, bumpSeqUnlessRow, changeRows, insertChangesSql } from '../changes';
 import { bumpDatabasesSql, databasesChangedSql, STAMP_ROWS } from '../databases/bypass';
 import { unwrap } from '../databases/result';
 import { callerOf, workspace } from '../databases/stub';
@@ -382,7 +382,7 @@ export async function patchPage(
         // A row's change is 'row': it is not in the sidebar tree (spec §4).
         prep(db, insertChangesSql(`SELECT id AS page_id, CASE WHEN kind = 'row' THEN 'row' ELSE 'update' END AS kind, acl_id, ?2 AS actor_id, ?3 AS at FROM pages WHERE ${guard}`, me), params),
         update,
-        bumpSeq(db),
+        bumpSeqUnlessRow(db, id),
         pageDetailSelect(db, id, me.id),
       ]
       : [update, pageDetailSelect(db, id, me.id)],
@@ -464,7 +464,7 @@ export async function trashPage(db: D1Database, me: AuthUser, id: string, env?: 
        UNION ALL ${databasesChangedSql('SELECT id FROM sub', '?2', '?3', 'd.trashed_at = ?3')}`,
       me,
     )}`).bind(id, me.id, now),
-    bumpSeq(db),
+    bumpSeqUnlessRow(db, id),
   ]);
   const checked = requireLive(access, access?.page.kind === 'row' ? 'edit_content' : 'full');
   checkRowLock(checked);
@@ -514,7 +514,7 @@ export async function restorePage(
     db.prepare(`${trashedWith} UPDATE pages SET trashed_at = NULL, ${STAMP_ROWS} WHERE id IN (SELECT id FROM sub) AND id <> ?1 AND trashed_at = ${stamp} AND ${guard}`)
       .bind(id, me.id),
     db.prepare(`UPDATE pages SET trashed_at = NULL WHERE id = ?1 AND ${guard}`).bind(id, me.id),
-    bumpSeq(db),
+    bumpSeqUnlessRow(db, id),
   ]);
   const checked = checkLevel(access, access?.page.kind === 'row' ? 'edit_content' : 'full');
   const { page } = checked;

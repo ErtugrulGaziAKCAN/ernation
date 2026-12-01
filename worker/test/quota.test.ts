@@ -211,6 +211,33 @@ describe('D1 rows of database queries (Plan 4 Task 7, spec §12)', () => {
     expect(counting.rowsRead()).toBeLessThanOrEqual(20);
   });
 
+  it('database writes leave the polled sequence alone: the next poll stays idle; a tree change brings their rows along (P4-R83 I5)', async () => {
+    const since = await top();
+    const row = (await env.DB.prepare(`SELECT id FROM pages WHERE parent_id = ? AND kind = 'row' AND trashed_at IS NULL LIMIT 1`).bind(database).first<string>('id'))!;
+    const s = await ops(database, [{ op: 'add', property: { name: 'Sessiz', type: 'number' } }]);
+    const w = await send('PATCH', `/api/pages/${row}/properties`, owner, { values: { [pid(s, 'Sessiz')]: 3 } });
+    expect(w.status).toBe(200);
+    const made = await send('POST', `/api/databases/${database}/rows`, owner, { rows: [{ title: 'Sessiz satır' }] });
+    expect(made.status).toBe(201);
+    const fresh = ((await made.json()) as { rows: { id: string }[] }).rows[0]!.id;
+    expect((await send('DELETE', `/api/pages/${fresh}`, owner)).status).toBe(200);
+    expect((await send('POST', `/api/pages/${fresh}/restore`, owner, {})).status).toBe(200);
+    // Schema, value, row create, row trash and restore: the change rows are written, meta.seq stays.
+    expect(await top()).toBe(since);
+    expect(await env.DB.prepare('SELECT COUNT(*) AS n FROM changes WHERE seq > ?').bind(since).first<number>('n')).toBeGreaterThanOrEqual(5);
+    const idle = await rowsOf(`/api/changes?since=${since}`, member);
+    expect(idle.body).toMatchObject({ seq: since, changes: [] });
+    expect(idle.rows).toBeLessThanOrEqual(5);
+    // A change the sidebar shows moves it past them: the next poll reads them with it.
+    expect((await send('PATCH', `/api/pages/${database}`, owner, { title: 'Görevler 2' })).status).toBe(200);
+    const moved = await rowsOf(`/api/changes?since=${since}`, member);
+    const kinds = (moved.body.changes as { kind: string }[]).map((c) => c.kind);
+    expect(kinds).toContain('update');
+    expect(kinds).toEqual(expect.arrayContaining(['schema', 'row']));
+    expect(moved.body.seq).toBe(await top());
+    expect((await send('PATCH', `/api/pages/${database}`, owner, { title: 'Görevler' })).status).toBe(200);
+  });
+
   it('the idle /api/changes poll still reads 5 rows', async () => {
     const r = await rowsOf(`/api/changes?since=${await top()}`, member);
     expect(r.body.changes).toEqual([]);
@@ -242,11 +269,11 @@ describe('D1 rows of database rows (Plan 4 Task 6, spec §12)', () => {
     const warm = await inDo((inst) => inst.writeValues(caller, row, { [puan]: 2 }));
     expect(warm.value.ok).toBe(true);
     expect(await env.DB.prepare('SELECT version FROM databases WHERE page_id = ?').bind(database).first<number>('version')).toBe(v! + 1);
-    // Measured (spec §12): warm 66 read, 9 written, 2 D1 calls; cold (the 500 rows read into the
+    // Measured (spec §12): warm 62 read, 8 written, 2 D1 calls; cold (the 500 rows read into the
     // DO) 568 read, 3 calls. The reads are mostly the permission rule, evaluated twice (the read and
     // the write's guard, ~16 rows each for an owner in three teamspaces), and the change row (13).
     // The written rows: the row and its pages_rows_dbv entry (4), the database row, the change row
-    // with its index and sqlite_sequence (3), meta.seq.
+    // with its index and sqlite_sequence (3); meta.seq no longer (P4-R83 I5: before, 66 / 9).
     expect(warm.read).toBeLessThanOrEqual(70);
     expect(warm.written).toBeLessThanOrEqual(12);
     expect(warm.calls).toBe(2);
@@ -303,7 +330,8 @@ describe('D1 rows of database rows (Plan 4 Task 6, spec §12)', () => {
     const rollupId = pid(sg2, 'Bütçesi');
     const sample = async () => JSON.parse((await env.DB.prepare(`SELECT computed FROM pages WHERE parent_id = ? AND title = 'Görev 9'`).bind(database).first<string>('computed')) ?? '{}');
     expect((await sample())[rollupId]).toEqual({ t: 'number', v: 1 });
-    const seq = await top();
+    // The log's top (meta.seq does not move for database writes, P4-R83 I5).
+    const seq = (await env.DB.prepare('SELECT MAX(seq) AS s FROM changes').first<number>('s'))!;
     const cascade = await inDo((inst) => inst.writeValues({ id: owner.id, role: owner.role }, project, { [butce]: 2 }));
     expect(cascade.value.ok).toBe(true);
     expect((await sample())[rollupId]).toEqual({ t: 'number', v: 2 });
@@ -313,8 +341,9 @@ describe('D1 rows of database rows (Plan 4 Task 6, spec §12)', () => {
     // Measured (spec §12): 520 rows (the fixture's 500 and the 20 created above) → 532 written, ~2,165
     // read, 2 D1 calls. One write per computed row (`dbv` untouched, so no index entry); the fixed
     // part is the written project row with its pages_rows_dbv entry (4), the two databases' versions
-    // (2), the 'row' and 'computed' change rows with their index and sqlite_sequence (5), meta.seq (1).
-    expect(cascade.written).toBeLessThanOrEqual(rows + 12);
+    // (2), the 'row' and 'computed' change rows with their index and sqlite_sequence (5); meta.seq no
+    // longer (P4-R83 I5).
+    expect(cascade.written).toBeLessThanOrEqual(rows + 11);
     expect(cascade.read).toBeLessThanOrEqual(5 * rows);
   });
 

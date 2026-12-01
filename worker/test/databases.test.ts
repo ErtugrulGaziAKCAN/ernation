@@ -748,16 +748,19 @@ describe('PATCH /api/databases/:id/schema', () => {
     expect(off.schema.sub_items).toBeNull();
   });
 
-  it('a schema change logs one "schema" change and moves databases.version', async () => {
+  it('a schema change logs one "schema" change and moves databases.version, not the polled meta.seq (P4-R83 I5)', async () => {
     const db = (await createDb(ali, await pageFor([[ali, 'edit']]))).page.id;
     const before = (await dbRow(db))!.version;
     const top = await e.DB.prepare(`SELECT COALESCE(MAX(seq), 0) AS s FROM changes`).first<number>('s');
+    const seq = await e.DB.prepare(`SELECT value FROM meta WHERE key = 'seq'`).first<string>('value');
     const out = await ops(ali, db, [{ op: 'add', property: { name: 'X', type: 'number' } }, { op: 'add', property: { name: 'Y', type: 'date' } }]);
     expect(out.version).toBe(before + 1);
     expect((await dbRow(db))!.version).toBe(before + 1);
     const logged = await e.DB.prepare('SELECT page_id, kind, actor_id FROM changes WHERE seq > ?').bind(top).all();
     expect(logged.results).toEqual([{ page_id: db, kind: 'schema', actor_id: ali.id }]);
-    expect(await e.DB.prepare(`SELECT value FROM meta WHERE key = 'seq'`).first<string>('value')).toBe(String((top ?? 0) + 1));
+    // Numbered past the log's top, but the poll's sequence stays: a schema is not in the sidebar.
+    expect(await e.DB.prepare(`SELECT MAX(seq) AS s FROM changes`).first<number>('s')).toBe((top ?? 0) + 1);
+    expect(await e.DB.prepare(`SELECT value FROM meta WHERE key = 'seq'`).first<string>('value')).toBe(seq);
   });
 });
 
