@@ -142,14 +142,16 @@ describe('a board in the store', () => {
     const bsl = columnOf(store.getState().rows, 'bsl');
     expect(bsl).toHaveLength(125);
     expect(store.getState().rows.find((r) => r.id === 'r100')!.title).toBe('yeni ad');
-    // The column's next rows start after the 125 held.
+    // The column's next cards: from the 100 the notice read in place, those held past them read
+    // again in their place with the next 25 (review M3).
     await store.loadMore('bsl');
-    expect(cursorJson(server.sent.at(-1)!.cursor!)).toMatchObject({ o: 125, g: 'bsl' });
+    expect(cursorJson(server.sent.at(-1)!.cursor!)).toMatchObject({ o: 100, g: 'bsl' });
+    expect(server.sent.at(-1)!.page_size).toBe(50);
     expect(columnOf(store.getState().rows, 'bsl')).toEqual(rows.slice(0, 150).map((r) => r.id));
     store.stop();
   });
 
-  it('many columns: one notice still reads ≤ 300 rows, the rows past that kept (stale) and read again before the column loads more', async () => {
+  it('many columns: one notice still reads ≤ 300 rows, the rows past that kept (stale) and read again in place when the column loads more', async () => {
     const keys = Array.from({ length: 20 }, (_, i) => `k${i}`);
     // k0 holds 40 cards, every other column 25.
     const rows = keys.flatMap((k, j) => Array.from({ length: j === 0 ? 40 : 25 }, (_, i) => row(`${k}-${i}`, { durum: k, n: j })));
@@ -167,16 +169,57 @@ describe('a board in the store', () => {
     expect(server.read.slice(readBefore).reduce((a, b) => a + b, 0)).toBeLessThanOrEqual(300);
     expect(store.getState().rows).toHaveLength(500);
     expect(store.getState().staleRows.size).toBeGreaterThan(0);
-    // k0 loads more: its stale cards are read by id first (one gone meanwhile drops out), then its
-    // next cards after those it still holds.
+    // k0 loads more: the cards it holds past the 15 the notice read in place are read again in their
+    // place with its next ones, one query (one gone meanwhile drops out; review M3).
     const gone = rows.findIndex((r) => r.id === 'k0-20');
     rows.splice(gone, 1);
     const before = server.sent.length;
     await store.loadMore('k0');
-    const [settle, page] = server.sent.slice(before);
-    expect(settle!.ids).toContain('k0-24');
-    expect(cursorJson(page!.cursor!)).toMatchObject({ o: 24, g: 'k0' });
+    const [page, extra] = server.sent.slice(before);
+    expect(extra).toBeUndefined();
+    expect(cursorJson(page!.cursor!)).toMatchObject({ o: 15, g: 'k0' });
+    expect([...store.getState().staleRows].some((id) => id.startsWith('k0-'))).toBe(false);
     expect(columnOf(store.getState().rows, 'k0')).toEqual(rows.filter((r) => r.values.durum === 'k0').map((r) => r.id));
+    store.stop();
+  });
+
+  it('a card entering between the cards a column holds shows after the notice, and "Daha fazla yükle" stays in step with the count (review M3)', async () => {
+    const rows = Array.from({ length: 60 }, (_, i) => row(`r${i}`, { durum: 'bsl' }));
+    const server = boardServer(() => rows, (r) => [r.values.durum as string], ['bsl', 'tmm']);
+    const { store, notice } = open(boardView(), server);
+    store.start();
+    await flush();
+    await store.loadMore('bsl');
+    expect(columnOf(store.getState().rows, 'bsl')).toHaveLength(50);
+    // A teammate's card lands at place 30 of the column (inside what is held, past the first 25).
+    rows.splice(30, 0, row('yeni', { durum: 'bsl' }));
+    notice();
+    await vi.advanceTimersByTimeAsync(300);
+    await flush();
+    expect(columnOf(store.getState().rows, 'bsl').slice(0, 51)).toEqual(rows.slice(0, 51).map((r) => r.id));
+    // The rest follows the count exactly.
+    while (store.getState().groups.find((g) => g.key === 'bsl')!.next_cursor) await store.loadMore('bsl');
+    expect(columnOf(store.getState().rows, 'bsl')).toEqual(rows.map((r) => r.id));
+    expect(store.getState().groups.find((g) => g.key === 'bsl')!.count).toBe(61);
+    store.stop();
+  });
+
+  it('a card entering past what a notice can re-read in place is found by the column\'s next "Daha fazla yükle" (review M3)', async () => {
+    const rows = Array.from({ length: 160 }, (_, i) => row(`r${i}`, { durum: 'bsl' }));
+    const server = boardServer(() => rows, (r) => [r.values.durum as string], ['bsl', 'tmm']);
+    const { store, notice } = open(boardView(), server);
+    store.start();
+    await flush();
+    for (let i = 0; i < 4; i++) await store.loadMore('bsl');
+    expect(columnOf(store.getState().rows, 'bsl')).toHaveLength(125);
+    rows.splice(110, 0, row('yeni', { durum: 'bsl' }));
+    notice();
+    await vi.advanceTimersByTimeAsync(300);
+    await flush();
+    await store.loadMore('bsl');
+    expect(columnOf(store.getState().rows, 'bsl').slice(0, 150)).toEqual(rows.slice(0, 150).map((r) => r.id));
+    while (store.getState().groups.find((g) => g.key === 'bsl')!.next_cursor) await store.loadMore('bsl');
+    expect(columnOf(store.getState().rows, 'bsl')).toEqual(rows.map((r) => r.id));
     store.stop();
   });
 
@@ -238,6 +281,36 @@ describe('a board in the store', () => {
     await moving;
     expect(columnOf(store.getState().rows, 'tmm')).toEqual(['b', 'c', 'd']);
     expect(columnOf(store.getState().rows, 'bsl')).toEqual(['a']);
+    store.stop();
+  });
+
+  it('a sorted board\'s column change writes the value: the card shows in its new column at once and goes back when refused (review M4)', async () => {
+    const rows = [row('a', { durum: 'bsl' }), row('b', { durum: 'tmm' })];
+    const server = boardServer(() => rows, (r) => [r.values.durum as string], ['bsl', 'tmm']);
+    let answer!: (ok: boolean) => void;
+    const reported: string[] = [];
+    const sent: unknown[] = [];
+    const { store } = open(boardView(), server, {
+      write: (id, values) => (sent.push({ id, values }), new Promise((done, fail) => (answer = (ok) => (ok ? done({ ...row(id, { durum: 'tmm' }), props_edited_at: 200 }) : fail(new Error('kilitli')))))),
+      report: (t) => reported.push(t),
+    });
+    store.start();
+    await flush();
+    let writing = store.write('a', { durum: 'tmm' }, { group: { from: 'bsl', to: 'tmm' } });
+    await flush();
+    expect(sent).toEqual([{ id: 'a', values: { durum: 'tmm' } }]);
+    expect(columnOf(store.getState().rows, 'tmm')).toContain('a');
+    expect(columnOf(store.getState().rows, 'bsl')).toEqual([]);
+    answer(false);
+    await writing;
+    expect(columnOf(store.getState().rows, 'bsl')).toEqual(['a']);
+    expect(reported).toHaveLength(1);
+    writing = store.write('a', { durum: 'tmm' }, { group: { from: 'bsl', to: 'tmm' } });
+    await flush();
+    answer(true);
+    await writing;
+    expect(columnOf(store.getState().rows, 'tmm').sort()).toEqual(['a', 'b']);
+    expect(columnOf(store.getState().rows, 'bsl')).toEqual([]);
     store.stop();
   });
 

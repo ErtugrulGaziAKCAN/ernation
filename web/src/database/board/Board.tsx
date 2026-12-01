@@ -63,10 +63,13 @@ export function Board(props: {
   const people = useMemo((): Person[] => [...ctx.users].map(([id, u]) => ({ id, name: u.name, email: u.email ?? '', role: 'member' as const })), [ctx.users]);
   const labelOf = (prop: PropertyDef, by: GroupBy['by'], g: { key: string; value?: unknown }) => groupLabel(m, locale, prop, by, g, people, state.people, ctx.titles);
   const cardProps = props.properties.filter((p) => p.type !== 'title');
-  const grouping: BoardGrouping | null = groupProp ? { property: groupProp, by: view.group_by?.by } : null;
-  const subGrouping: BoardGrouping | null = subProp ? { property: subProp, by: view.sub_group_by?.by } : null;
-  const columns = grouping ? state.groups : [];
-  const lanes: (QueryGroup | null)[] = subGrouping ? state.subGroups : [null];
+  // Kept across renders (a drag renders on every pointer move; review M7).
+  const groupBy = view.group_by?.by;
+  const subBy = view.sub_group_by?.by;
+  const grouping = useMemo((): BoardGrouping | null => (groupProp ? { property: groupProp, by: groupBy } : null), [groupProp, groupBy]);
+  const subGrouping = useMemo((): BoardGrouping | null => (subProp ? { property: subProp, by: subBy } : null), [subProp, subBy]);
+  const columns = useMemo(() => (grouping ? state.groups : []), [grouping, state.groups]);
+  const lanes = useMemo((): (QueryGroup | null)[] => (subGrouping ? state.subGroups : [null]), [subGrouping, state.subGroups]);
   const [collapsedLanes, toggleLane] = useStoredSet(`ern:board-lanes:${store.dbId}:${view.id}`);
 
   // ---- cards by cell, in the store's order ----
@@ -94,6 +97,7 @@ export function Board(props: {
       columns.flatMap((c) => (cells.get(cellId(c.key, lane?.key ?? '')) ?? []).map((r) => ({ key: entryKey(r), id: r.id, column: c.key, ...(lane ? { swimlane: lane.key } : {}) }))),
     ),
     canMove: movable,
+    valueOf: (id, property) => rowsById.get(id)?.values[property] ?? null,
   };
 
   // ---- card previews ----
@@ -152,7 +156,9 @@ export function Board(props: {
       }
       return false;
     }
-    void store.moveRows([res]);
+    // A sorted board's column change writes only the value (review M4); every other drop is a move.
+    if ('values' in res) void store.write(res.id, res.values, res.regroup);
+    else void store.moveRows([res]);
     return true;
   };
   const platform = currentPlatform();
@@ -252,6 +258,12 @@ export function Board(props: {
     window.addEventListener('pointercancel', end);
   };
 
+  /** A column to place `index` of the drawn columns (its menu's "Sola taşı" / "Sağa taşı"). */
+  const moveColumn = (key: string, index: number) => {
+    const order = columns.map((c) => c.key);
+    const next = columnDrop(order, key, index);
+    if (next.join('\u0000') !== order.join('\u0000')) patchView({ group_settings: columnSettings(gs, next) });
+  };
   const patchView = (patch: Partial<FullView>) => {
     if (!props.canEditView) return;
     void store.updateViews([{ op: 'update', id: view.id, patch }]).catch((e: unknown) => toast(errorText(e)));
@@ -310,7 +322,7 @@ export function Board(props: {
         properties={cardProps}
         ctx={ctx}
         preview={src}
-        blocks={src?.kind === 'content' ? loader.get(r.id, r.edited_at) : undefined}
+        blocks={src?.kind === 'content' ? loader.get(r.id) : undefined}
         fit={view.board.fit_image}
         movable={movable(r.id)}
         dragging={drag?.key === key}
@@ -361,7 +373,7 @@ export function Board(props: {
     <div className={`board size-${view.board.size}`} ref={root} data-testid="board" style={{ '--board-col': sizeVar } as CSSProperties}>
       <div className="board-scroll">
         <div className="board-head-row">
-          {columns.map((c) => {
+          {columns.map((c, i) => {
             const name = columnName(c.key);
             const at = restHeads.findIndex((x) => x.key === c.key);
             return (
@@ -383,6 +395,10 @@ export function Board(props: {
                         properties: schema.properties,
                         types,
                         onCalc: (next) => patchView({ board: { ...view.board, column_calc: next } }),
+                        onMove: {
+                          ...(i > 0 ? { left: () => moveColumn(c.key, i - 1) } : {}),
+                          ...(i < columns.length - 1 ? { right: () => moveColumn(c.key, i + 1) } : {}),
+                        },
                       }
                     : undefined
                 }
@@ -471,7 +487,7 @@ export function Board(props: {
             properties={cardProps}
             ctx={ctx}
             preview={cardPreviewSrc(ghost, preview, { schema })}
-            blocks={view.board.preview === 'content' ? loader.get(ghost.id, ghost.edited_at) : undefined}
+            blocks={view.board.preview === 'content' ? loader.get(ghost.id) : undefined}
             fit={view.board.fit_image}
             movable={false}
             dragging={false}

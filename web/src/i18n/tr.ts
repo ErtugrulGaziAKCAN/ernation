@@ -1347,8 +1347,8 @@ export const tr = {
       back: 'Geri',
       collapseLane: 'Kulvarı daralt',
       expandLane: 'Kulvarı genişlet',
-      board: 'Pano',
-      list: 'Liste',
+      moveLeft: 'Sola taşı',
+      moveRight: 'Sağa taşı',
     },
     /** A database's version history (Plan 4 Task 11, parity §2.17). */
     history: {

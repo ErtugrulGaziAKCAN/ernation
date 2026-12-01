@@ -385,8 +385,8 @@ export const api = {
     create: (input: { host: string; block: string; database: string; copy_from?: string }) => request<{ link: LinkedViews }>('POST', '/api/linked-views', input).then((r) => r.link),
     update: (id: string, ops: ViewOp[]) => request<{ views: StoredView[]; version: number }>('PATCH', `/api/linked-views/${id}`, { ops }),
   },
-  /** The first ~2 KB of each body the caller may read (≤ 50 ids; a page out of reach is absent): board and gallery card previews (Plan 5 Task 6, F12). */
-  pagePreviews: (ids: string[]) => request<{ previews: { id: string; blocks: unknown[] }[] }>('POST', '/api/pages/previews', { ids }).then((r) => r.previews),
+  /** The first ~2 KB of each body the caller may read and the body's own edit time (≤ 50 ids; a page out of reach is absent): board and gallery card previews (Plan 5 Task 6, F12). */
+  pagePreviews: (ids: string[]) => request<{ previews: { id: string; edited_at: number; blocks: unknown[] }[] }>('POST', '/api/pages/previews', { ids }).then((r) => r.previews),
   rowProperties: (id: string, opts: { tz?: string; locale?: 'tr' | 'en' } = {}) =>
     request<RowProperties>('GET', `/api/pages/${id}/properties?${new URLSearchParams(Object.entries(opts).filter(([, v]) => !!v) as [string, string][])}`),
   /**

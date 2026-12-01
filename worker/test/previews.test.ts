@@ -3,7 +3,10 @@ import type { Block, Level } from '@ernation/shared';
 import { beforeAll, describe, expect, it } from 'vitest';
 import type { Env } from '../src/env';
 import worker from '../src/index';
-import { PREVIEW_BYTES } from '../src/pages/previews';
+import { PREVIEW_BLOCKS, PREVIEW_BYTES } from '../src/pages/previews';
+
+/** The rows read pinned for 50 previews (measured, spec §12). */
+const PREVIEWS_50_ROWS = 280;
 import { bootstrapOwner, countingDb, createTeamspace, insertPage, newUser, ORIGIN, send, type Who } from './helpers';
 
 // Card previews (Plan 5 Task 6, F12): POST /api/pages/previews { ids ≤ 50 } answers the first ~2 KB
@@ -41,7 +44,7 @@ async function withBody(id: string, blocks: Block[]) {
   expect(res.status).toBe(200);
 }
 
-type Answer = { previews: { id: string; blocks: { type: string; content?: { text: string }[] }[] }[] };
+type Answer = { previews: { id: string; edited_at: number; blocks: { type: string; content?: { text: string }[] }[] }[] };
 const previews = (who: Who, ids: unknown) => send('POST', '/api/pages/previews', who, { ids });
 const textOf = (b: Answer['previews'][number]['blocks'][number]) => (b.content ?? []).map((c) => c.text).join('');
 
@@ -68,8 +71,8 @@ describe('POST /api/pages/previews', () => {
     // The session check (1) and the previews' one statement (1). Measured: rows read printed (spec §12).
     expect(counting.calls()).toBe(2);
     console.log(`[measure] previews of 3 pages: ${counting.rowsRead()} rows read in ${counting.calls()} D1 calls`);
-    // Measured 65: the session, and per page its row, its rank (grants, user, teamspace) and at most PREVIEW_BLOCKS blocks.
-    expect(counting.rowsRead()).toBeLessThanOrEqual(70);
+    // Measured 37 (65 before review M1): the session, the pages, and one rank per distinct ACL (here three custom ones).
+    expect(counting.rowsRead()).toBeLessThanOrEqual(40);
   });
 
   it('a page the caller cannot see is absent, not an error', async () => {
@@ -111,8 +114,53 @@ describe('POST /api/pages/previews', () => {
     expect(kept.length).toBeLessThan(10);
     expect(kept.map(textOf)).toEqual(blocks.slice(0, kept.length).map((b) => `${blocks.indexOf(b)}:${'ç'.repeat(190)}`));
     expect(new TextEncoder().encode(JSON.stringify(kept)).length).toBeLessThanOrEqual(PREVIEW_BYTES + 200);
-    // An empty page answers no blocks.
+    // An empty page answers no blocks; every preview carries its body's own edit time (review M2).
     const empty = await pageFor([[ali, 'view']]);
-    expect(((await (await previews(ali, [empty])).json()) as Answer).previews).toEqual([{ id: empty, blocks: [] }]);
+    const [blank] = ((await (await previews(ali, [empty])).json()) as Answer).previews;
+    expect(blank).toEqual({ id: empty, edited_at: expect.any(Number), blocks: [] });
+    expect(p!.edited_at).toBeGreaterThanOrEqual(blank!.edited_at - 60_000);
+  });
+
+  it('blocks come in body order (by index, never by scan order), and the body time follows a save (review M2, M12)', async () => {
+    const id = await pageFor([[ali, 'view']]);
+    await withBody(id, ['a', 'b', 'c', 'd'].map((x) => para(x)));
+    const first = ((await (await previews(ali, [id])).json()) as Answer).previews[0]!;
+    expect(first.blocks.map(textOf)).toEqual(['a', 'b', 'c', 'd']);
+    await new Promise((r) => setTimeout(r, 5));
+    await withBody(id, [para('yeni')]);
+    const second = ((await (await previews(ali, [id])).json()) as Answer).previews[0]!;
+    expect(second.blocks.map(textOf)).toEqual(['yeni']);
+    expect(second.edited_at).toBeGreaterThan(first.edited_at);
+  });
+
+  it('50 rows of a teamspace database with 12-block bodies: one D1 call, the rank read once per ACL (review M1)', async () => {
+    const dbRes = await send('POST', '/api/databases', owner, { parent: { kind: 'teamspace', id: ts }, title: 'Önizleme panosu' });
+    const db = ((await dbRes.json()) as { page: { id: string } }).page.id;
+    await e.DB.prepare('INSERT INTO acl_grants (acl_id, principal, level) VALUES (?, ?, ?)').bind(`t:${ts}`, `u:${ali.id}`, 'view').run();
+    const ids: string[] = [];
+    for (let i = 0; i < 50; i += 20) {
+      const r = await send('POST', `/api/databases/${db}/rows`, owner, { rows: Array.from({ length: Math.min(20, 50 - i) }, (_, k) => ({ title: `Kart ${i + k}` })) });
+      ids.push(...((await r.json()) as { rows: { id: string }[] }).rows.map((x) => x.id));
+    }
+    // Twelve short blocks and a long tail (the tail is never read as rows).
+    for (const id of ids) await withBody(id, Array.from({ length: 30 }, (_, k) => para(`Blok ${k}`)));
+    const counting = countingDb(e.DB);
+    const ctx = createExecutionContext();
+    const res = await worker.fetch(
+      new Request(`${ORIGIN}/api/pages/previews`, { method: 'POST', headers: { cookie: ali.cookie, 'content-type': 'application/json' }, body: JSON.stringify({ ids }) }),
+      { ...e, DB: counting.db } as never,
+      ctx,
+    );
+    await waitOnExecutionContext(ctx);
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as Answer;
+    expect(body.previews).toHaveLength(50);
+    expect(body.previews[0]!.blocks.length).toBeGreaterThan(1);
+    expect(body.previews[0]!.blocks.length).toBeLessThanOrEqual(PREVIEW_BLOCKS);
+    expect(counting.calls()).toBe(2);
+    console.log(`[measure] previews of 50 rows (12+ blocks each, one teamspace ACL): ${counting.rowsRead()} rows read in ${counting.calls()} D1 calls`);
+    // Measured 270 (spec §12; 4,014 before review M1): the session, the 50 pages (by id, then from the
+    // materialized set), and one rank for their one ACL; the blocks are expressions, no rows.
+    expect(counting.rowsRead()).toBeLessThanOrEqual(PREVIEWS_50_ROWS);
   });
 });

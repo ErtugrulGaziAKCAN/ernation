@@ -4,6 +4,7 @@ import {
   createTypeEnv,
   encodeCursor,
   groupChange,
+  MAX_PER_GROUP,
   normalizeStoredViews,
   STATUS_GROUP_PREFIX,
   type Computed,
@@ -172,8 +173,12 @@ export type DbStore = {
   setSearch(q: string): void;
   /** Moves rows (new place, group values): shown at once, back with a toast when refused. */
   moveRows(moves: RowMove[]): Promise<void>;
-  /** Writes property values (ids as keys, 'title' the title) of a loaded row. */
-  write(rowId: string, values: Record<string, unknown>): Promise<void>;
+  /**
+   * Writes property values (ids as keys, 'title' the title) of a loaded row; `regroup`: the entry
+   * the write moves between groups (a sorted board's column change, Task 6 review M4), shown there
+   * at once and back with the values when refused.
+   */
+  write(rowId: string, values: Record<string, unknown>, regroup?: Regroup): Promise<void>;
   /** A new row right after `after` (null: first), else at the end; `init`: its values, and the group it is drawn in (a grouped table's "Yeni", Plan 5 Task 5). */
   addRow(after?: string | null, init?: { values?: Record<string, unknown>; group?: string; sub_group?: string }): Promise<DbRow | null>;
   /** Writes the server has not answered yet, and fields being typed in. */
@@ -334,7 +339,20 @@ const valuesOf = (row: DbRow | undefined, keys: string[]): Record<string, unknow
 /** `a` is a newer answer for the row than `b` (its properties were written later). */
 const newer = (a: DbRow, b: DbRow) => (a.props_edited_at ?? -1) > (b.props_edited_at ?? -1);
 
-type Pending = { id: number; rowId: string; values: Record<string, unknown>; base: Record<string, unknown> };
+/** The entry keys a write moves a row's entry between (a sorted board's column change). */
+export type Regroup = { group?: { from: string; to: string }; sub_group?: { from: string; to: string } };
+type Pending = { id: number; rowId: string; values: Record<string, unknown>; base: Record<string, unknown>; regroup?: Regroup };
+
+/** `rows` with the entry of `rowId` in `regroup`'s source groups put in its target ones (a copy already there stays alone). */
+function regrouped(rows: ListRow[], rowId: string, regroup: Regroup): ListRow[] {
+  const at = rows.findIndex((r) => r.id === rowId && (!regroup.group || (r.group ?? '') === regroup.group.from) && (!regroup.sub_group || (r.sub_group ?? '') === regroup.sub_group.from));
+  if (at < 0) return rows;
+  const moved: ListRow = { ...rows[at]!, ...(regroup.group ? { group: regroup.group.to } : {}), ...(regroup.sub_group ? { sub_group: regroup.sub_group.to } : {}) };
+  const out = rows.filter((_, i) => i !== at);
+  if (out.some((r) => r.id === rowId && r.group === moved.group && r.sub_group === moved.sub_group)) return out;
+  out.splice(at, 0, moved);
+  return out;
+}
 
 /** Every live store (and any stopped one with a write still in flight), for the leave guard. */
 const stores = new Set<DbStore>();
@@ -570,6 +588,7 @@ export function createDbStore(dbId: string, deps: DbDeps, source?: ViewSource): 
       const byRow = new Map<string, Pending[]>();
       for (const p of pending) byRow.set(p.rowId, [...(byRow.get(p.rowId) ?? []), p]);
       rows = rows.map((r) => (byRow.get(r.id) ?? []).reduce((acc, p) => applyValues(acc, p.values, deps.now()), r));
+      for (const p of pending) if (p.regroup) rows = regrouped(rows, p.rowId, p.regroup);
     }
     for (const m of moving) rows = applyMoves(rows, m.moves, info?.schema.properties, activeView(), true);
     return rows;
@@ -674,6 +693,8 @@ export function createDbStore(dbId: string, deps: DbDeps, source?: ViewSource): 
     return [...new Set(near.map((n) => n.id))].slice(0, max);
   }
 
+  /** Per board column: how many of its first cards the last read gave in their place (review M3). */
+  const inPlace = new Map<string, number>();
   /** Each board column's next cursor: after the cards it holds, while it holds fewer than its count. */
   const columnCursors = (list: QueryGroup[], v: number): QueryGroup[] =>
     list.map((x) => {
@@ -711,7 +732,11 @@ export function createDbStore(dbId: string, deps: DbDeps, source?: ViewSource): 
     // across every column: with many columns, fewer cards a column (the rest held stay, stale).
     const board = activeView();
     const perGroup = isGroupedBoard(board) ? perGroupOf(board) : 0;
-    const perColumn = perGroup && !reset ? Math.max(1, Math.min(perGroup, Math.floor(MAX_NOTICE_ROWS / Math.max(1, groups.length)))) : perGroup;
+    // A re-read reads each column as far as the most cards one holds (within the cap), so a card
+    // entering between held cards shows in its place (review M3).
+    const cap = Math.min(MAX_PER_GROUP, Math.floor(MAX_NOTICE_ROWS / Math.max(1, groups.length)));
+    const mostHeld = perGroup && !reset ? Math.max(0, ...groups.map((x) => confirmed.filter((r) => r.group === x.key).length)) : 0;
+    const perColumn = perGroup && !reset ? Math.max(1, Math.min(cap, Math.max(perGroup, mostHeld))) : perGroup;
     const result = await deps.query(body(perGroup ? { per_group: perColumn } : {}));
     if (g !== gen) return false;
     const first = fresher(result.rows);
@@ -750,6 +775,9 @@ export function createDbStore(dbId: string, deps: DbDeps, source?: ViewSource): 
       staleRows = nextStale;
       epoch++;
       noticeBudget = Math.max(0, MAX_NOTICE_ROWS - first.length - reread.length);
+      // Each column's cards in their place: those the per-group read gave (review M3).
+      inPlace.clear();
+      for (const r of first) inPlace.set(r.group ?? '', (inPlace.get(r.group ?? '') ?? 0) + 1);
       groups = columnCursors(groups, result.version);
       return true;
     }
@@ -1307,10 +1335,10 @@ export function createDbStore(dbId: string, deps: DbDeps, source?: ViewSource): 
         emit();
       }
     },
-    async write(rowId, values) {
+    async write(rowId, values, regroup) {
       // The base: what this write started from, as shown now (earlier writes in flight included).
       const base = valuesOf(shown().find((r) => r.id === rowId), Object.keys(values));
-      const p: Pending = { id: nextPending++, rowId, values, base };
+      const p: Pending = { id: nextPending++, rowId, values, base, ...(regroup ? { regroup } : {}) };
       pending = [...pending, p];
       inFlight++;
       stores.add(store);
@@ -1318,6 +1346,7 @@ export function createDbStore(dbId: string, deps: DbDeps, source?: ViewSource): 
       try {
         const row = await sendWrite(p);
         confirmed = confirmed.map((r) => (r.id === row.id ? { ...r, ...row } : r));
+        if (regroup) confirmed = regrouped(confirmed, rowId, regroup);
         // New options (a select's "Oluştur") are in the schema now.
         if (info && createsOptions(values, info.schema.properties)) void refresh({ schema: true });
       } catch (e) {
@@ -1378,9 +1407,11 @@ export function createDbStore(dbId: string, deps: DbDeps, source?: ViewSource): 
   /** Board columns loading their next cards (one read a column at a time). */
   const columnsLoading = new Set<string>();
   /**
-   * A board column's next cards (`per_group` paging, F23), as many as its first read: appended, the
-   * column's cursor moved on. The column's stale cards are read again first (gone ones drop out), so
-   * the offset counts only cards it still holds (Task 3 review M2).
+   * A board column's next cards (`per_group` paging, F23), as many as its first read. The cards it
+   * holds past those last read in their place (the per-group read of the last notice, `inPlace`)
+   * are read again by place with them, from the column's own cursor (pages of ≤ 100): a card that
+   * entered between them shows in its place and one gone drops out, so the column follows its count
+   * exactly (Task 3 review M2, Task 6 review M3). A user's request: F4's notice bound does not apply.
    */
   async function loadGroup(key: string) {
     const at = groups.findIndex((x) => x.key === key);
@@ -1390,19 +1421,31 @@ export function createDbStore(dbId: string, deps: DbDeps, source?: ViewSource): 
     const g = gen;
     columnsLoading.add(key);
     try {
-      const staleHere = [...new Set(confirmed.filter((r) => r.group === key && staleRows.has(r.id)).map((r) => r.id))];
-      if (staleHere.length) {
-        const { rows: fresh } = await readIds(staleHere);
-        if (g !== gen) return;
-        placeRead(new Set(staleHere), fresh);
-      }
       const view = activeView();
-      const held = confirmed.filter((r) => r.group === key).length;
-      const result = await deps.query(body({ group: key, cursor: cursorAt(dbId, held, version, key), page_size: isGroupedBoard(view) ? perGroupOf(view) : pageSize() }));
-      if (g !== gen) return;
-      const have = new Set(confirmed.map(entryKey));
-      confirmed = [...confirmed, ...fresher(result.rows).map((r) => ({ ...r, group: r.group ?? key })).filter((r) => !have.has(entryKey(r)))];
-      groups = groups.map((x) => (x.key === key ? { ...x, next_cursor: result.next_cursor } : x));
+      const size = isGroupedBoard(view) ? perGroupOf(view) : pageSize();
+      const column = confirmed.filter((r) => r.group === key);
+      const from = Math.min(inPlace.get(key) ?? column.length, column.length);
+      const want = column.length - from + size;
+      const read: ListRow[] = [];
+      let next: string | null = cursorAt(dbId, from, version, key);
+      while (next && read.length < want) {
+        const result = await deps.query(body({ group: key, cursor: next, page_size: Math.min(MAX_PER_GROUP, want - read.length) }));
+        if (g !== gen) return;
+        read.push(...fresher(result.rows).map((r) => ({ ...r, group: r.group ?? key })));
+        next = result.next_cursor;
+      }
+      // The column: its cards before `from` as held, then the read in its order.
+      const kept = new Set(column.slice(0, from).map(entryKey));
+      const fresh = read.filter((r) => !kept.has(entryKey(r)));
+      confirmed = [...confirmed.filter((r) => r.group !== key || kept.has(entryKey(r))), ...fresh];
+      // Cards read again are fresh; one no longer held anywhere is no stale card either.
+      const readIdsSet = new Set(read.map((r) => r.id));
+      if (staleRows.size) {
+        const held = new Set(confirmed.map((r) => r.id));
+        staleRows = new Set([...staleRows].filter((id) => !readIdsSet.has(id) && held.has(id)));
+      }
+      inPlace.set(key, from + fresh.length);
+      groups = groups.map((x) => (x.key === key ? { ...x, next_cursor: next } : x));
     } catch (e) {
       report(errorText(e));
     } finally {

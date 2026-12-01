@@ -63,7 +63,7 @@ describe('cardPreviewSrc', () => {
     expect(asked).toEqual([]);
     await loader.flush();
     expect(asked).toEqual([['a', 'b', 'c']]);
-    expect(loader.get('b', 5)).toEqual([{ type: 'paragraph', content: [{ type: 'text', text: 'gövde b' }] }]);
+    expect(loader.get('b')).toEqual([{ type: 'paragraph', content: [{ type: 'text', text: 'gövde b' }] }]);
     // Seen again at the same edit time: no request. A card edited since: only it is asked.
     loader.want('a', 5);
     loader.want('b', 9);
@@ -73,7 +73,30 @@ describe('cardPreviewSrc', () => {
     const hidden = createPreviewLoader({ fetch: async () => [], schedule: () => {} });
     hidden.want('x', 1);
     await hidden.flush();
-    expect(hidden.get('x', 1)).toEqual([]);
+    expect(hidden.get('x')).toEqual([]);
+    // A body saved after the row's last write (its room's copy to D1 moves only the body's time,
+    // review M2): asked again when seen a minute later, not before; the old blocks show meanwhile.
+    let clock = 1_000;
+    const bodies: Record<string, number> = { r: 3 };
+    const recheck: string[][] = [];
+    const late = createPreviewLoader({ fetch: async (ids) => (recheck.push(ids), ids.map((id) => ({ id, edited_at: bodies[id]!, blocks: [{ type: 'paragraph', n: bodies[id] }] }))), schedule: () => {}, now: () => clock });
+    late.want('r', 7);
+    await late.flush();
+    late.want('r', 7);
+    await late.flush();
+    expect(recheck).toEqual([['r']]);
+    clock += 61_000;
+    bodies.r = 9;
+    late.want('r', 7);
+    expect(late.get('r')).toEqual([{ type: 'paragraph', n: 3 }]);
+    await late.flush();
+    expect(recheck).toEqual([['r'], ['r']]);
+    expect(late.get('r')).toEqual([{ type: 'paragraph', n: 9 }]);
+    // Its body is now newer than the row's write: trusted, never asked again at that time.
+    clock += 600_000;
+    late.want('r', 7);
+    await late.flush();
+    expect(recheck).toHaveLength(2);
     // More than 50 visible cards: one request per 50.
     const many: string[][] = [];
     const big = createPreviewLoader({ fetch: async (ids) => (many.push(ids), []), schedule: () => {} });

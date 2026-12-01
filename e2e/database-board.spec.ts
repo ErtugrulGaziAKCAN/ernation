@@ -1,4 +1,4 @@
-import { expect, test, type BrowserContext, type Locator, type Page, type Request } from '@playwright/test';
+import { expect, test, type BrowserContext, type Locator, type Page, type Request, type Route } from '@playwright/test';
 import { rowValues, seedViewsDb, VIEWS_ROWS } from './database-fixtures';
 import { pngBytes } from './fixtures/media';
 import { apiIn, createWatch, MEMBER, OWNER, signInViaUi, uploadIn } from './helpers';
@@ -11,7 +11,8 @@ import { apiIn, createWatch, MEMBER, OWNER, signInViaUi, uploadIn } from './help
 // test changes another's. createWatch fails the run on any console error, Content-Security-Policy
 // violation or unexpected ≥ 400 answer.
 
-const { watch, errors, unexpected } = createWatch([/^(owner|member) 401 GET \/auth\/me$/]);
+// The server's refusal of a move onto a row locked meanwhile (409 page_locked) is provoked on purpose.
+const { watch, errors, unexpected } = createWatch([/^(owner|member) 401 GET \/auth\/me$/, /^owner 409 POST \/api\/databases\/[0-9a-f-]{36}\/rows\/move$/]);
 
 test.describe.configure({ mode: 'serial' });
 
@@ -191,6 +192,20 @@ test('a refused drop returns the card and shows a toast (board grouped by a form
   const first = eng.getByTestId('board-card').first();
   await drag(owner, first, eng.getByTestId('board-card').nth(3), 30);
   await expect(owner.getByText('Sıralama açıkken kartlar sütun içinde taşınamaz.')).toBeVisible();
+  // A column change on a sorted board writes only the value: no move, the database order stays (review M4).
+  const card = eng.getByTestId('board-card').first();
+  const moving = (await card.locator('.board-card-name').innerText()).trim();
+  let moves = 0;
+  const countMoves = (r: Request) => void (isMove(r) && moves++);
+  owner.on('request', countMoves);
+  const movingId = await rowId(moving);
+  const written = owner.waitForResponse((r) => r.request().method() === 'PATCH' && new URL(r.url()).pathname === `/api/pages/${movingId}/properties` && r.ok());
+  await drag(owner, card, column(owner, 'sry').getByTestId('board-card').first(), 4);
+  await written;
+  await expect(cardIn(column(owner, 'sry'), moving)).toBeVisible();
+  owner.off('request', countMoves);
+  expect(moves).toBe(0);
+  expect(await durumOf(moving)).toBe('sry');
 });
 
 test('drag the "Sürüyor" column first; reload keeps it', async () => {
@@ -208,6 +223,29 @@ test('drag the "Sürüyor" column first; reload keeps it', async () => {
   await owner.reload();
   await expect(owner.getByTestId('board-card').first()).toBeVisible({ timeout: 15_000 });
   expect(await order()).toEqual(['sry', 'bsl', 'eng', 'tmm']);
+});
+
+test('a move the server refuses (the row was locked in another session) returns the card with a toast', async () => {
+  const view = await boardView('Reddedilen');
+  await openBoard(owner, view);
+  const title = rowValues(12).title;
+  const id = await rowId(title);
+  // The board does not hear of the lock yet: its re-reads wait (the card still looks movable).
+  const held: Route[] = [];
+  const reads = `**/api/databases/${db}/query`;
+  await owner.route(reads, (route) => void held.push(route));
+  await apiIn(owner, 'PATCH', `/api/pages/${id}`, { locked: true });
+  const refused = owner.waitForResponse((r) => isMove(r.request()) && r.status() === 409);
+  await drag(owner, cardIn(column(owner, 'bsl'), title), column(owner, 'tmm').getByTestId('board-card').first(), 4);
+  // Shown in Tamamlandı at once, then back in Başlanmadı with the server's reason.
+  expect(((await (await refused).json()) as { code: string }).code).toBe('page_locked');
+  await expect(owner.getByText('Sayfa kilitli; önce kilidi açın.')).toBeVisible();
+  await expect(cardIn(column(owner, 'bsl'), title)).toBeVisible();
+  await expect(cardIn(column(owner, 'tmm'), title)).toHaveCount(0);
+  await owner.unroute(reads);
+  for (const r of held) await r.continue().catch(() => undefined);
+  expect(await durumOf(title)).toBe('bsl');
+  await apiIn(owner, 'PATCH', `/api/pages/${id}`, { locked: false });
 });
 
 test('hide a column; it appears under Gizli gruplar', async () => {

@@ -9,10 +9,12 @@ import type { AppEnv } from '../env';
 // one GET /api/pages/:id/content (up to 1.8 MB) per card. One D1 statement after the session
 // check: the caller's rank on each page in SQL (`rankOnPageSql`, as every read), so a page they
 // cannot see, a trashed one or an unknown id is simply absent (never an error, never its title).
-// D1 builds the answer: each body's first top-level blocks (at most PREVIEW_BLOCKS of them, so
-// `json_each` reads a bounded number of rows however long the body is) while their JSON stays
-// within PREVIEW_BYTES; a first block alone above that is kept up to FIRST_BLOCK_BYTES (a long
-// first paragraph still previews), else the preview is empty. The Worker passes the text on.
+// D1 builds the answer: each body's first top-level blocks (at most PREVIEW_BLOCKS of them, read
+// by index) while their JSON stays within PREVIEW_BYTES; a first block alone above that is kept up
+// to FIRST_BLOCK_BYTES (a long first paragraph still previews), else the preview is empty; and the
+// body's own edit time (`edited_at`), which a card's cache compares (a body saved after the row's
+// last property write). SQLite still parses each body it reads (up to 50 × 1.8 MB a call, D1's
+// CPU, not the Worker's). The Worker passes the text on.
 
 /** Ids one call may ask for. */
 export const MAX_PREVIEW_IDS = 50;
@@ -25,19 +27,34 @@ export const PREVIEW_BLOCKS = 12;
 
 const MAX_BODY = 4096;
 
+const RANGE = Array.from({ length: PREVIEW_BLOCKS }, (_, i) => i);
+/** A body's first blocks by index, each as JSON text (`$[0]` … `$[11]`: the body's order, no `json_each` rows). */
+const BLOCKS = RANGE.map((i) => `json_extract(pg.body, '$[${i}]') AS v${i}`).join(', ');
+const SIZES = RANGE.map((i) => `COALESCE(length(CAST(v${i} AS BLOB)), 0) AS l${i}`).join(', ');
+/** Block i is kept while the running size of blocks 0..i stays within PREVIEW_BYTES (the first alone up to FIRST_BLOCK_BYTES): a prefix. */
+const KEPT = (i: number) => `v${i} IS NOT NULL AND (${RANGE.slice(0, i + 1).map((j) => `l${j}`).join(' + ')} <= ${PREVIEW_BYTES}${i === 0 ? ` OR l0 <= ${FIRST_BLOCK_BYTES}` : ''})`;
+/** The kept blocks joined as one JSON array's text. */
+const JOINED = `'[' || ${RANGE.map((i) => `CASE WHEN ${KEPT(i)} THEN ${i ? "',' || " : ''}v${i} ELSE '' END`).join(' || ')} || ']'`;
+
+/**
+ * The pages asked for (`?1`, a JSON id list) read once (`AS MATERIALIZED`); the caller's (`?2`)
+ * rank once per distinct (ACL, space) of them, since a rank depends only on those columns
+ * (`rankOnPageSql`) and a database's rows nearly always share one (review M1, as moves.ts does);
+ * then each visible page's first blocks by index, kept while their running JSON size stays within
+ * PREVIEW_BYTES (plain expressions: a window or `json_each` would read a temporary row per block,
+ * review M1/M12), and the body's own edit time (review M2).
+ */
 const PREVIEWS_SQL = `
-SELECT json_object('previews', COALESCE(json_group_array(json_object('id', x.id, 'blocks', json(x.blocks))), json('[]'))) AS answer
+WITH pg AS MATERIALIZED (
+  SELECT p.id, p.acl_id, p.space_kind, p.space_id, COALESCE(p.content_json, '[]') AS body, COALESCE(p.content_edited_at, p.created_at) AS edited_at
+  FROM pages p WHERE p.id IN (SELECT value FROM json_each(?1)) AND p.trashed_at IS NULL
+),
+acc AS MATERIALIZED (SELECT t.acl_id, t.space_kind, t.space_id, ${rankOnPageSql('t', '?2')} AS r FROM (SELECT DISTINCT acl_id, space_kind, space_id FROM pg) t)
+SELECT json_object('previews', COALESCE(json_group_array(json_object('id', x.id, 'edited_at', x.edited_at, 'blocks', json(x.blocks))), json('[]'))) AS answer
 FROM (
-  SELECT p.id, (
-    SELECT COALESCE(json_group_array(json(b.value)), '[]') FROM (
-      SELECT c.value, c.rn, SUM(length(CAST(c.value AS BLOB))) OVER (ORDER BY c.rn ROWS UNBOUNDED PRECEDING) AS upto
-      FROM (SELECT e.value, ROW_NUMBER() OVER () AS rn FROM (SELECT value FROM json_each(COALESCE(p.content_json, '[]')) LIMIT ${PREVIEW_BLOCKS}) e) c
-      ORDER BY c.rn
-    ) b
-    WHERE b.upto <= ${PREVIEW_BYTES} OR (b.rn = 1 AND b.upto <= ${FIRST_BLOCK_BYTES})
-  ) AS blocks
-  FROM pages p
-  WHERE p.id IN (SELECT value FROM json_each(?1)) AND p.trashed_at IS NULL AND ${rankOnPageSql('p', '?2')} > 0
+  SELECT pg.id, pg.edited_at, (SELECT ${JOINED} FROM (SELECT *, ${SIZES} FROM (SELECT ${BLOCKS}))) AS blocks
+  FROM pg JOIN acc ON acc.acl_id = pg.acl_id AND acc.space_kind = pg.space_kind AND acc.space_id IS pg.space_id
+  WHERE acc.r > 0
 ) x`;
 
 export const previews = new Hono<AppEnv>();

@@ -1499,8 +1499,8 @@ export const en: Messages = {
       back: 'Back',
       collapseLane: 'Collapse swimlane',
       expandLane: 'Expand swimlane',
-      board: 'Board',
-      list: 'List',
+      moveLeft: 'Move left',
+      moveRight: 'Move right',
     },
     history: {
       title: 'Version history',

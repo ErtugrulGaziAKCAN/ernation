@@ -1,4 +1,5 @@
 import { groupChange, STATUS_GROUP_PREFIX, type GroupBy, type GroupSettings, type PropertyDef, type RowMove } from '@ernation/shared';
+import type { Regroup } from '../db-store';
 
 // Where a dragged board card lands (Plan 5 Task 6, F23), pure so it is unit tested
 // (web/test/board-dnd.test.ts). A card is one entry of the view (a row in two columns of a
@@ -7,8 +8,9 @@ import { groupChange, STATUS_GROUP_PREFIX, type GroupBy, type GroupSettings, typ
 // moves API takes visible neighbours only; null: first), and always names the group it leaves,
 // even within its own column, so the store moves only that copy (P5-R67). A status board grouped
 // by its groups (`by: 'group'`) moves into `group:<id>` (the group's first option, Notion). A
-// sorted board keeps its order inside a column (only a column change is allowed), and a group the
-// move cannot write (a formula, a date, a number, a text) is refused before any request.
+// sorted board keeps its order inside a column; a column change there writes only the grouped value
+// (the database order stays, review M4); a group the move cannot write (a formula, a date, a
+// number, a text) is refused before any request.
 
 export type BoardCard = { key: string; id: string; column: string; swimlane?: string };
 export type BoardGrouping = { property: PropertyDef; by?: GroupBy['by'] };
@@ -22,9 +24,13 @@ export type BoardState = {
   cards: readonly BoardCard[];
   /** The reader may move this row (their level on it, not locked). */
   canMove(id: string): boolean;
+  /** A row's value of a property as shown (a sorted board's column change writes it, review M4). */
+  valueOf?(id: string, property: string): unknown;
 };
 export type DropOver = { column: string; index: number; swimlane?: string };
 export type Refused = { refused: 'sorted' | 'not_writable' };
+/** A sorted board's column change: only the grouped values are written; the database order stays (Notion; review M4). */
+export type ValueDrop = { id: string; values: Record<string, unknown>; regroup: Regroup };
 
 /** A group key as a move names it: null for the empty group, `group:<id>` for a status board grouped by its groups. */
 export function moveKey(g: BoardGrouping, key: string): string | null {
@@ -51,7 +57,7 @@ const laneOf = (c: BoardCard) => c.swimlane ?? '';
  * The move a drop makes: null when the card stays where it is; a refusal for a sorted column or a
  * group the move cannot write (or a row the reader may not move).
  */
-export function cardDrop(state: BoardState, card: string, over: DropOver): RowMove | Refused | null {
+export function cardDrop(state: BoardState, card: string, over: DropOver): RowMove | ValueDrop | Refused | null {
   const dragged = state.cards.find((c) => c.key === card);
   if (!dragged || !state.canMove(dragged.id)) return { refused: 'not_writable' };
   const lane = state.sub_group ? (over.swimlane ?? laneOf(dragged)) : '';
@@ -66,6 +72,24 @@ export function cardDrop(state: BoardState, card: string, over: DropOver): RowMo
   }
   if (!canWriteGroup(state.group, dragged.column, over.column)) return { refused: 'not_writable' };
   if (state.sub_group && !canWriteGroup(state.sub_group, laneOf(dragged), lane)) return { refused: 'not_writable' };
+  if (state.sorted) {
+    // The sort places the card in its new column: only the value changes, never the database order.
+    const values: Record<string, unknown> = {};
+    const regroup: Regroup = {};
+    for (const [g, from, to, field] of [
+      [state.group, dragged.column, over.column, 'group'],
+      [state.sub_group, laneOf(dragged), lane, 'sub_group'],
+    ] as const) {
+      if (!g || from === to) continue;
+      const target = moveKey(g, to);
+      const current = Object.hasOwn(values, g.property.id) ? values[g.property.id] : (state.valueOf?.(dragged.id, g.property.id) ?? null);
+      const change = groupChange(g.property, target?.startsWith(STATUS_GROUP_PREFIX) ? 'group' : g.by, current, moveKey(g, from), target);
+      if (!change.ok) return { refused: 'not_writable' };
+      values[g.property.id] = change.value;
+      regroup[field] = { from, to };
+    }
+    return { id: dragged.id, values, regroup };
+  }
   // The visible card above the place, never the row itself (its copy in another column).
   let after: string | null = null;
   for (let i = index - 1; i >= 0 && after === null; i--) if (others[i]!.id !== dragged.id) after = others[i]!.id;

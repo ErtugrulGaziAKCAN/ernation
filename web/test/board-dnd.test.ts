@@ -72,7 +72,11 @@ describe('cardDrop', () => {
   it('a sorted board refuses an in-column reorder but allows a column change', () => {
     const sorted = board(cards, { sorted: true });
     expect(cardDrop(sorted, keyOf('a', 'bsl'), { column: 'bsl', index: 1 })).toEqual({ refused: 'sorted' });
-    expect(cardDrop(sorted, keyOf('a', 'bsl'), { column: 'sry', index: 1 })).toEqual({ id: 'a', after: 'c', group: { property: 'durum', from: 'bsl', to: 'sry' } });
+    // A column change on a sorted board writes only the value: the database order stays (Notion; review M4).
+    expect(cardDrop(sorted, keyOf('a', 'bsl'), { column: 'sry', index: 1 })).toEqual({ id: 'a', values: { durum: 'sry' }, regroup: { group: { from: 'bsl', to: 'sry' } } });
+    // A multi-select card leaves only the column it was dragged from.
+    const tags = board([card('r', 'x'), card('r', 'y')], { sorted: true, group: { property: etiket }, valueOf: () => ['x', 'y'] });
+    expect(cardDrop(tags, keyOf('r', 'x'), { column: '', index: 0 })).toEqual({ id: 'r', values: { etiket: ['y'] }, regroup: { group: { from: 'x', to: '' } } });
   });
 
   it('a drop into a formula-grouped board is refused before any request', () => {

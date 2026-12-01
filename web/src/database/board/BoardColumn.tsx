@@ -1,5 +1,5 @@
 import { CALC_FUNCTIONS, calcAllowed, type CalcFunction, type FType, type OptionColor, type PropertyDef } from '@ernation/shared';
-import { ChevronLeft, EyeOff, MoreHorizontal, Plus } from 'lucide-react';
+import { ArrowLeft, ArrowRight, ChevronLeft, EyeOff, MoreHorizontal, Plus } from 'lucide-react';
 import { useState, type PointerEvent, type ReactNode } from 'react';
 import { useT } from '../../i18n';
 import { MenuDivider, MenuItem, Popover } from '../../ui/Popover';
@@ -8,7 +8,8 @@ import { tagClass } from '../cells';
 // A board column (Plan 5 Task 6): its header (the group's tag, coloured with its option when the
 // view colours columns, F30; its count or column calculation from the server; "+" a new page at
 // its top; "⋯" with Gizle and Hesapla) and its cells: one per swimlane, holding the cards, "Yeni
-// sayfa" at the foot and, while the column holds more, "Daha fazla yükle". The calculation menu
+// sayfa" at the foot and, while the column holds more, "Daha fazla yükle". "⋯" also moves the
+// column one place left or right (the keyboard's way; dragging the header is the pointer's). The calculation menu
 // picks one function over one property for every column (`board.column_calc`, a number result or
 // a count: views `calcAllowed`).
 
@@ -29,7 +30,15 @@ export function ColumnHeader(props: {
   dropBefore: boolean;
   onAdd?(): void;
   /** With `edit`: the column's menu, and dragging it. */
-  menu?: { onHide(): void; calc: ColumnCalc; properties: PropertyDef[]; types: ReadonlyMap<string, FType>; onCalc(c: ColumnCalc): void };
+  menu?: {
+    onHide(): void;
+    calc: ColumnCalc;
+    properties: PropertyDef[];
+    types: ReadonlyMap<string, FType>;
+    onCalc(c: ColumnCalc): void;
+    /** The column one place to the left or right (the keyboard's way to reorder columns, review M11); absent at an edge. */
+    onMove?: { left?(): void; right?(): void };
+  };
   onPointerDown?(e: PointerEvent<HTMLElement>): void;
 }) {
   const m = useT();
@@ -90,6 +99,7 @@ function ColumnMenu(props: {
   types: ReadonlyMap<string, FType>;
   onHide(): void;
   onCalc(c: ColumnCalc): void;
+  onMove?: { left?(): void; right?(): void };
   onClose(): void;
 }) {
   const m = useT();
@@ -105,6 +115,8 @@ function ColumnMenu(props: {
       {step === 'main' && (
         <>
           <MenuItem icon={<EyeOff size={16} />} label={mb.hide} onSelect={done(props.onHide)} />
+          {props.onMove?.left && <MenuItem icon={<ArrowLeft size={16} />} label={mb.moveLeft} onSelect={done(props.onMove.left)} />}
+          {props.onMove?.right && <MenuItem icon={<ArrowRight size={16} />} label={mb.moveRight} onSelect={done(props.onMove.right)} />}
           <MenuItem label={mb.calculate} hint={props.calc ? m.database.rollup.functions[props.calc.fn] : mb.none} onSelect={() => setStep('calc')} />
         </>
       )}
