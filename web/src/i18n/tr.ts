@@ -337,6 +337,12 @@ export const tr = {
     restored: 'Sayfa geri yüklendi.',
     note: 'Çöp kutusundaki sayfalar 30 gün sonra kalıcı olarak silinir.',
     inPrivate: 'Özel',
+    deleteForever: 'Kalıcı olarak sil',
+    confirmTitle: 'Kalıcı olarak silinsin mi?',
+    confirmBody: (title: string) => `“${title}” ve altındaki her şey kalıcı olarak silinecek. Bu işlem geri alınamaz.`,
+    confirm: 'Evet, kalıcı olarak sil',
+    cancel: 'Vazgeç',
+    deleted: 'Sayfa kalıcı olarak silindi.',
   },
   inbox: {
     title: 'Gelen Kutusu',

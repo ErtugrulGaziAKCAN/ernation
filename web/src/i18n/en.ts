@@ -517,6 +517,12 @@ export const en: Messages = {
     restored: 'Page restored.',
     note: 'Pages in Trash are permanently deleted after 30 days.',
     inPrivate: 'Private',
+    deleteForever: 'Delete permanently',
+    confirmTitle: 'Delete permanently?',
+    confirmBody: (title: string) => `“${title}” and everything in it will be deleted for good. This can’t be undone.`,
+    confirm: 'Yes, delete permanently',
+    cancel: 'Cancel',
+    deleted: 'Page deleted permanently.',
   },
   inbox: {
     title: 'Inbox',
