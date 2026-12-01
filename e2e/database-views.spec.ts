@@ -32,8 +32,8 @@ const bodyRows = (page: Page) => page.getByTestId('db-table').locator('tbody tr[
 async function openDb(page: Page, path = `/p/${db}`) {
   await page.goto(path);
   await expect(page.getByTestId('database-view')).toBeVisible({ timeout: 15_000 });
-  await expect(page.getByTestId('db-table')).toBeVisible();
-  await expect(bodyRows(page).first()).toBeVisible();
+  // The view shown: the table, or from the first test on the board "Durum panosu", first (its own renderer, Task 6).
+  await expect(page.locator('[data-testid="db-table"] tbody tr[data-row], [data-testid="board-card"], [data-testid="board-ungrouped"]').first()).toBeVisible({ timeout: 15_000 });
 }
 const viewIdOf = (page: Page) => new URL(page.url()).searchParams.get('v');
 
@@ -114,9 +114,7 @@ test('add a Pano view, rename it "Durum panosu", duplicate, drag it first, delet
   // The address named the deleted view: it now names the one shown.
   await expect.poll(() => viewIdOf(owner)).not.toBe(copy);
 
-  // The board is first now: the page opens on it (its own renderer, Task 6).
-  await owner.goto(`/p/${db}`);
-  await expect(owner.locator('[data-testid="board"], [data-testid="board-ungrouped"]')).toBeVisible({ timeout: 15_000 });
+  await openDb(owner);
   expect(await tabNames(owner)).toEqual(['Durum panosu', 'Tablo']);
   await expect(activeTab(owner)).toHaveText('Durum panosu');
 
@@ -131,11 +129,6 @@ test('add a Pano view, rename it "Durum panosu", duplicate, drag it first, delet
   await owner.keyboard.press('ControlOrMeta+Shift+ArrowLeft');
   await saved;
   await expect.poll(() => tabNames(owner)).toEqual(['Durum panosu', 'Tablo']);
-  // The table goes first again: the specs below open the database on its table.
-  saved = viewsSaved(owner);
-  await owner.keyboard.press('ControlOrMeta+Shift+ArrowRight');
-  await saved;
-  await expect.poll(() => tabNames(owner)).toEqual(['Tablo', 'Durum panosu']);
 });
 
 test('copy link to view opens that view in a new tab', async () => {
@@ -193,6 +186,11 @@ test('hide Etiketler from Properties and drag Tarih before Sayı; the member see
 
 test('search "toplantı" leaves the matching rows and the count in the toolbar', async () => {
   await openDb(owner);
+  // The board is the first view (the first test): the table is the second tab.
+  const shown = queried(owner);
+  await tabs(owner).nth(1).click();
+  await shown;
+  await expect(activeTab(owner)).toHaveText('Tablo');
   // The virtual table (Task 5): every row of the view is an item (the ones not loaded yet too), plus the header and calculation rows.
   const grid = owner.getByTestId('db-table').locator('table');
   await expect.poll(async () => Number(await grid.getAttribute('aria-rowcount'))).toBeGreaterThanOrEqual(VIEWS_ROWS + 2);
