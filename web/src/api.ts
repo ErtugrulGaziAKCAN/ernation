@@ -1,4 +1,4 @@
-import { deriveClientKey, newSalt, type CalcFunction, type Computed, type FullView, type RowMove, type Schema, type ViewOp } from '@ernation/shared';
+import { deriveClientKey, newSalt, type Block, type CalcFunction, type Computed, type FullView, type RowMove, type Schema, type ViewOp } from '@ernation/shared';
 import { messages, serverError } from './i18n';
 import type { HistoryRow } from './history/storage';
 
@@ -128,7 +128,11 @@ export type DbRow = {
   /** The row page is locked: its values are not written here. */
   locked: boolean;
   values: Record<string, unknown>;
+  /** The row page's cover (`color:`, `gradient:`, `file:` or `url:`; F12: gallery and board card previews). */
+  cover?: string | null;
 };
+/** A page's first blocks (POST /api/pages/previews, F12): about 2 KB of its body, top-level blocks only. */
+export type PagePreview = { id: string; blocks: Block[] };
 /** GET /api/pages/:id/history/:vid of a database. */
 export type DbVersion = { schema: Schema; views: DbView[]; rows: { id: string; title: string }[]; row_count: number };
 /**
@@ -353,6 +357,8 @@ export const api = {
     request<{ page: PageFull }>('POST', '/api/databases', { parent, ...opts }).then((r) => r.page),
   database: (id: string) => request<{ database: DatabaseInfo }>('GET', `/api/databases/${id}`).then((r) => r.database),
   queryDatabase: (id: string, body: QueryBody) => request<QueryResult>('POST', `/api/databases/${id}/query`, body),
+  /** The first blocks of up to 50 pages, in one call (F12); a page the reader cannot see is absent. */
+  pagePreviews: (ids: string[]) => request<{ previews: PagePreview[] }>('POST', '/api/pages/previews', { ids }),
   createRows: (id: string, rows: NewRow[]) => request<{ rows: DbRow[] }>('POST', `/api/databases/${id}/rows`, { rows }).then((r) => r.rows),
   /**
    * Schema ops (PATCH /api/databases/:id/schema), `edit` on the database: the new schema and views.

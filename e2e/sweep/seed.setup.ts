@@ -195,6 +195,57 @@ async function seedDatabases(owner: import('@playwright/test').Page, genel: stri
   ).views.slice(-4).map((v) => v.id);
   const bigTable = await seedLargeDatabase(owner, { kind: 'teamspace', id: genel }, 3000);
 
+  // The gallery (Plan 5 Task 12): Görevler's "Galeri" (page content previews; two rows with a body,
+  // three with a cover, one with an image in Ekler), "Galeri denemesi" with a gallery view per sweep
+  // screen (changed by no screen), and a gallery view of the member's read-only table.
+  const putBody = (id: string, markdown: string) => apiIn(owner, 'PUT', `/api/pages/${id}/content`, { mode: 'replace', markdown });
+  const setCover = (id: string, cover: string) => apiIn(owner, 'PATCH', `/api/pages/${id}`, { cover });
+  const fileRef = (url: string) => `file:${url.slice('/api/files/'.length)}`;
+  await putBody(made[1]!, '## API planı\n\nGiriş ve oturum uçları.\n\n- Token yenileme\n- Hata kodları');
+  await putBody(made[5]!, 'Aylık maliyet tablosu ve öneriler.');
+  await setCover(made[2]!, 'color:green');
+  await setCover(made[6]!, 'gradient:2');
+  await setCover(made[7]!, fileRef(await uploadIn(owner, made[7]!, 'kapak.png', 'image/png', pngBytes(600, 240, [90, 140, 200]))));
+  const chartImage = await uploadIn(owner, made[5]!, 'grafik.png', 'image/png', pngBytes(320, 200, [200, 150, 60]));
+  await apiIn(owner, 'PATCH', `/api/pages/${made[5]}/properties`, { values: { [id('Ekler')]: [{ name: 'grafik.png', url: chartImage }] } });
+  const taskGallery = (await views(t, [{ op: 'add', view: { type: 'gallery', name: 'Galeri' } }])).views.at(-1)!.id;
+
+  const galleryDb = await create(TITLES.galleryDemo, [
+    { name: 'Durum', type: 'select', config: { options: [{ name: 'Açık', color: 'blue' }, { name: 'Sürüyor', color: 'orange' }, { name: 'Kapalı', color: 'green' }] } },
+    { name: 'Sayı', type: 'number' },
+    { name: 'Görseller', type: 'files' },
+  ]);
+  const gd = galleryDb.page.id;
+  const gp = (name: string) => galleryDb.database.schema.properties.find((p) => p.name === name)!.id;
+  const gopt = (name: string) => (galleryDb.database.schema.properties.find((p) => p.name === 'Durum') as Prop).config.options!.find((o) => o.name === name)!.id;
+  const galleryRows = await rows(
+    gd,
+    ['Ana sayfa', 'Ödeme', 'Arama', 'Bildirimler', 'Profil', 'Raporlar'].map((title, i) => ({ title, values: { [gp('Durum')]: gopt(durumlar[i % 3]!), [gp('Sayı')]: (i + 1) * 3 } })),
+  );
+  const covers = ['color:blue', 'gradient:1', null, 'color:orange', null, 'gradient:4'];
+  for (const [i, cover] of covers.entries()) if (cover) await setCover(galleryRows[i]!, cover);
+  await setCover(galleryRows[2]!, fileRef(await uploadIn(owner, galleryRows[2]!, 'arama.png', 'image/png', pngBytes(480, 300, [120, 170, 140]))));
+  for (const [i, [w, h, rgb]] of ([[480, 200, [64, 128, 192]], [120, 300, [192, 96, 64]], [300, 300, [96, 160, 96]]] as const).entries()) {
+    const url = await uploadIn(owner, galleryRows[i]!, `gorsel-${i + 1}.png`, 'image/png', pngBytes(w, h, [...rgb] as [number, number, number]));
+    await apiIn(owner, 'PATCH', `/api/pages/${galleryRows[i]}/properties`, { values: { [gp('Görseller')]: [{ name: 'notlar.pdf', url: 'https://ornek.test/notlar.pdf' }, { name: `gorsel-${i + 1}.png`, url }] } });
+  }
+  await putBody(galleryRows[3]!, '# Bildirim kuralları\n\nE-posta ve uygulama içi bildirimler.\n\n- [ ] Sessiz saatler');
+  await putBody(galleryRows[4]!, 'Profil fotoğrafı, ad ve dil seçimi.');
+  const shownCards = { hidden: [gp('Görseller')] };
+  const galleryIds = (
+    await views(gd, [
+      { op: 'add', view: { type: 'gallery', name: 'Kapak', ...shownCards, gallery: { preview: 'cover' } } },
+      { op: 'add', view: { type: 'gallery', name: 'Dosyalar', hidden: [gp('Sayı'), gp('Görseller')], gallery: { preview: 'files', files_property: gp('Görseller'), fit_image: true } } },
+      { op: 'add', view: { type: 'gallery', name: 'Küçük', hidden: [gp('Sayı'), gp('Görseller')], gallery: { preview: 'cover', size: 'small' } } },
+      { op: 'add', view: { type: 'gallery', name: 'Büyük', ...shownCards, gallery: { preview: 'content', size: 'large' } } },
+      { op: 'add', view: { type: 'gallery', name: 'Başlıksız', ...shownCards, gallery: { preview: 'cover', show_title: false } } },
+      { op: 'add', view: { type: 'gallery', name: 'Gruplu', ...shownCards, group_by: { property: gp('Durum') }, gallery: { preview: 'none' } } },
+      { op: 'add', view: { type: 'gallery', name: 'Boş', filter: { property: gp('Sayı'), condition: 'greater_than', value: 1000 } } },
+    ])
+  ).views.slice(-7).map((v) => v.id);
+  const galleryKeys = ['cover', 'files', 'small', 'large', 'noTitle', 'grouped', 'empty'] as const;
+  const readonlyGallery = (await views(readonly.page.id, [{ op: 'add', view: { type: 'gallery', name: 'Galeri', hidden: [], gallery: { preview: 'none' } } }])).views.at(-1)!.id;
+
   return {
     tasks: t,
     projects: projects.page.id,
@@ -209,6 +260,10 @@ async function seedDatabases(owner: import('@playwright/test').Page, genel: stri
     tableDemo: d,
     tableViews: { wrapped: tableIds[0]!, frozen: tableIds[1]!, grouped: tableIds[2]!, calculations: tableIds[3]! },
     bigTable,
+    taskGallery,
+    galleryDemo: gd,
+    galleryViews: Object.fromEntries(galleryKeys.map((k, i) => [k, galleryIds[i]!])) as Record<(typeof galleryKeys)[number], string>,
+    readonlyGallery,
   };
 }
 

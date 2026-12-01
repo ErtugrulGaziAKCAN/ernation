@@ -113,6 +113,15 @@
   --db-group-height: 40px; /* tahmin */
   --db-gutter-width: 24px; /* tahmin: the narrow page padding, so it never leaves the page */
   --db-calc-height: 33px; /* topluluk */
+  /* The gallery (Plan 5 Task 12; parity §3.3, topluluk, ölçülemedi): a card's least width by size, the
+     gap between cards, the card radius; the preview is 60 % of the card's width (O). Tags keep Plan
+     4's --<c>-ink on --<c>-bg3 (F30). */
+  --gallery-card-min-small: 180px;
+  --gallery-card-min-medium: 260px;
+  --gallery-card-min-large: 320px;
+  --gallery-gap: 16px;
+  --gallery-card-radius: 8px;
+  --gallery-preview-ratio: 0.6;
 
   /* Radii and shadows (parity 2.22) */
   --radius-control: 6px;
@@ -155,6 +164,10 @@
   --danger-text: #c33d33; /* error text; --danger stays the fill under white text */
   --link: #1d6fbf; /* link text; --accent stays the fill and ring */
   --code-bg: rgba(33, 27, 23, 0.05);
+  --gallery-card-bg: #ffffff;
+  --gallery-card-hover: #f9f8f7;
+  --gallery-preview-bg: #f7f6f5;
+  --gallery-card-edge: 0 0 0 1px rgba(15, 15, 15, 0.1), 0 2px 4px rgba(15, 15, 15, 0.06);
 
   /* 3.2 Colour families: text, background, tertiary background (light) */
   --gray-text: #6f6c67;
@@ -245,6 +258,10 @@
   --toast-bg: #383836;
   --toast-text: #f0efed;
   --code-bg: rgba(255, 255, 255, 0.055);
+  --gallery-card-bg: #252525;
+  --gallery-card-hover: #2c2c2b;
+  --gallery-preview-bg: #2c2c2b;
+  --gallery-card-edge: 0 0 0 1px rgba(255, 255, 255, 0.094), 0 2px 4px rgba(0, 0, 0, 0.3);
   --shadow-menu: 0 0 0 1px rgba(255, 255, 255, 0.094), 0 3px 6px rgba(0, 0, 0, 0.3), 0 9px 24px rgba(0, 0, 0, 0.5);
   --modal-backdrop: rgba(0, 0, 0, 0.6);
 

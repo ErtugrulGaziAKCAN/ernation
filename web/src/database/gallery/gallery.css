@@ -1,0 +1,198 @@
+/* The gallery view (Plan 5 Task 12): rows of cards (Gallery.tsx sets each row's height and columns,
+   each card's height and its preview's), group headings, the drop bar. Sizes: theme.css
+   --gallery-* tokens; tags keep Plan 4's --<c>-ink on --<c>-bg3 (F30). */
+
+.gallery {
+  position: relative;
+  padding: 8px 0 0;
+}
+.gallery-row {
+  display: grid;
+  column-gap: var(--gallery-gap);
+  align-content: start;
+  padding-bottom: var(--gallery-gap);
+}
+.gallery-list {
+  display: block;
+}
+.gallery-card {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  overflow: hidden;
+  border-radius: var(--gallery-card-radius);
+  background: var(--gallery-card-bg);
+  box-shadow: var(--gallery-card-edge);
+  color: var(--text);
+  font-size: var(--db-text-size);
+  cursor: pointer;
+  user-select: none;
+  touch-action: pan-y;
+  transition: background var(--transition-fast);
+}
+.gallery-card:hover {
+  background: var(--gallery-card-hover);
+}
+.gallery-card:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+.gallery-card.dragging {
+  opacity: 0.4;
+}
+.gallery.dragging .gallery-card {
+  cursor: grabbing;
+}
+.gallery-card.placeholder {
+  justify-content: flex-end;
+  padding: 12px;
+  cursor: default;
+}
+/* Where a dragged card lands: a blue bar in the gap before or after the card. */
+.gallery-card.drop-before,
+.gallery-card.drop-after {
+  overflow: visible;
+}
+.gallery-card.drop-before::after,
+.gallery-card.drop-after::after {
+  content: '';
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  width: 3px;
+  border-radius: 2px;
+  background: var(--drop-line);
+}
+.gallery-card.drop-before::after {
+  left: calc(var(--gallery-gap) / -2 - 1.5px);
+}
+.gallery-card.drop-after::after {
+  right: calc(var(--gallery-gap) / -2 - 1.5px);
+}
+.gallery-card.drop-before > .gallery-card-preview,
+.gallery-card.drop-after > .gallery-card-preview {
+  border-radius: var(--gallery-card-radius) var(--gallery-card-radius) 0 0;
+}
+
+/* The preview: an image (filling it, or whole with "Görseli sığdır"), a colour cover, or the page's first blocks. */
+.gallery-card-preview {
+  flex: none;
+  overflow: hidden;
+  background: var(--gallery-preview-bg);
+  border-bottom: 1px solid var(--table-line);
+}
+.gallery-card-image {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  object-position: center;
+}
+.gallery-card-preview.fit .gallery-card-image {
+  object-fit: contain;
+}
+.gallery-card-fill {
+  width: 100%;
+  height: 100%;
+}
+.gallery-content {
+  height: 100%;
+  padding: 10px 14px 0;
+  color: var(--text-secondary);
+  font-size: 11px;
+}
+/* One line per block, cut with an ellipsis; Gallery.tsx draws as many as the preview holds (18 px each). */
+.gallery-content-line {
+  height: 18px;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  line-height: 18px;
+}
+.gallery-content-line.h {
+  color: var(--text);
+  font-weight: 600;
+}
+.gallery-content-line.h1 {
+  font-size: 13px;
+}
+.gallery-content-line.h2,
+.gallery-content-line.h3 {
+  font-size: 12px;
+}
+.gallery-content-line.quote {
+  padding-left: 6px;
+  border-left: 2px solid currentColor;
+}
+.gallery-content-missing {
+  color: var(--text-tertiary);
+}
+
+/* The name and the shown properties: one line each (the card's height is fixed per view). */
+.gallery-card-body {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-height: 0;
+  padding: 8px 10px;
+  overflow: hidden;
+}
+.gallery-card-title {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 6px;
+  height: 24px;
+  font-weight: 500;
+  line-height: 24px;
+}
+.gallery-card-icon {
+  display: inline-flex;
+  flex: none;
+}
+.gallery-card-name,
+.gallery-card-prop {
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.gallery-card-prop {
+  flex: none;
+  height: 24px;
+  font-size: var(--ui-small);
+  line-height: 24px;
+}
+.gallery-card-prop .db-tag {
+  flex: none;
+}
+.gallery-card-prop :is(.db-tags, .db-people, .db-pages, .db-files) {
+  flex-wrap: nowrap;
+  vertical-align: middle;
+}
+
+/* Group headings (Task 5's), "Yeni" at a group's end, and the view's own "Yeni". */
+.gallery-group {
+  display: flex;
+  align-items: center;
+}
+.gallery-group[data-drop] {
+  box-shadow: inset 0 -2px 0 var(--drop-line);
+}
+.gallery-end {
+  display: flex;
+  align-items: flex-start;
+}
+.gallery .db-add-row {
+  width: 100%;
+  margin-left: 0;
+  border-bottom: none;
+  border-radius: var(--radius-control);
+}
+.gallery .db-load-more {
+  margin-left: 0;
+}
+.gallery > .db-empty-note {
+  padding-left: 0;
+}

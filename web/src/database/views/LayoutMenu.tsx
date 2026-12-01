@@ -1,4 +1,4 @@
-import { defaultView, LOAD_LIMITS, SUB_ITEM_DISPLAYS, VIEW_TYPES, type FullView, type Schema, type ViewType } from '@ernation/shared';
+import { defaultView, LOAD_LIMITS, type CardSize, SUB_ITEM_DISPLAYS, VIEW_TYPES, type FullView, type Schema, type ViewType } from '@ernation/shared';
 import { useId, type ReactNode } from 'react';
 import { useT } from '../../i18n';
 import { MenuDivider, MenuItem, Popover, type Anchor } from '../../ui/Popover';
@@ -9,7 +9,9 @@ import { VIEW_ICONS } from './ViewTabs';
 // 100 or "Tümü"). Each choice is one `update` of the view. The type-specific sections (table,
 // board, gallery, calendar, chart, form) are added by their renderer tasks. A table's (Task 5):
 // "Bütün sütunları kaydır", "Dikey çizgileri göster" and, with sub-items on the database, how they
-// show ("Alt öğeler": İç içe, Düz, Kapalı).
+// show ("Alt öğeler": İç içe, Düz, Kapalı). A gallery's (Task 12): "Kart önizlemesi" (Yok, Sayfa
+// kapağı, Sayfa içeriği, and "Dosyalar ve medya: <alan>" for each files property), "Kart boyutu"
+// (Küçük, Orta, Büyük), "Görseli sığdır" and "Sayfa adını göster".
 
 /**
  * The patch that turns `view` into a view of `type`: the type, and what that type cannot be without
@@ -85,6 +87,7 @@ export function LayoutMenu(props: { anchor: Anchor; view: FullView; schema: Sche
       ))}
       </Section>
       {view.type === 'table' && <TableSection view={view} schema={props.schema} onPatch={set} />}
+      {view.type === 'gallery' && <GallerySection view={view} schema={props.schema} onPatch={set} />}
     </Popover>
   );
 }
@@ -109,6 +112,47 @@ function TableSection({ view, schema, onPatch }: { view: FullView; schema: Schem
           </Section>
         </>
       )}
+    </>
+  );
+}
+
+const CARD_SIZES: readonly CardSize[] = ['small', 'medium', 'large'];
+
+/** A gallery's own settings (Plan 5 Task 12). */
+function GallerySection({ view, schema, onPatch }: { view: FullView; schema: Schema; onPatch(patch: Partial<FullView>): void }) {
+  const m = useT();
+  const mg = m.database.galleryView;
+  const g = view.gallery;
+  const set = (patch: Partial<FullView['gallery']>) => onPatch({ gallery: { ...g, ...patch } });
+  const files = schema.properties.filter((p) => p.type === 'files');
+  // "Dosyalar ve medya" without a property shows the first files property.
+  const filesShown = g.preview === 'files' ? (g.files_property ?? files[0]?.id ?? null) : null;
+  return (
+    <>
+      <MenuDivider />
+      <Section title={mg.preview}>
+        {(
+          [
+            ['none', mg.none],
+            ['cover', mg.cover],
+            ['content', mg.content],
+          ] as const
+        ).map(([v, label]) => (
+          <MenuItem key={v} kind="radio" label={label} checked={g.preview === v} onSelect={() => g.preview !== v && set({ preview: v })} />
+        ))}
+        {files.map((p) => (
+          <MenuItem key={p.id} kind="radio" label={mg.files(p.name)} checked={filesShown === p.id} onSelect={() => filesShown !== p.id && set({ preview: 'files', files_property: p.id })} />
+        ))}
+      </Section>
+      <MenuDivider />
+      <Section title={mg.size}>
+        {CARD_SIZES.map((size) => (
+          <MenuItem key={size} kind="radio" label={mg.sizes[size]} checked={g.size === size} onSelect={() => g.size !== size && set({ size })} />
+        ))}
+      </Section>
+      <MenuDivider />
+      <MenuItem kind="checkbox" label={mg.fitImage} checked={g.fit_image} onSelect={() => set({ fit_image: !g.fit_image })} />
+      <MenuItem kind="checkbox" label={mg.showTitle} checked={g.show_title} onSelect={() => set({ show_title: !g.show_title })} />
     </>
   );
 }

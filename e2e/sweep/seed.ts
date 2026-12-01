@@ -31,6 +31,7 @@ export const TITLES = {
   charts: 'Grafik denemesi',
   tableDemo: 'Tablo denemesi',
   bigTable: 'Büyük tablo',
+  galleryDemo: 'Galeri denemesi',
 } as const;
 export type PageKey = keyof typeof TITLES;
 
@@ -74,6 +75,11 @@ export type Seed = {
   tableDemo: string;
   tableViews: Record<'wrapped' | 'frozen' | 'grouped' | 'calculations', string>;
   bigTable: string;
+  /** Plan 5 Task 12: Görevler's "Galeri" (content previews), "Galeri denemesi" with a gallery view per screen (changed by no screen), and the read-only table's gallery. */
+  taskGallery: string;
+  galleryDemo: string;
+  galleryViews: Record<'cover' | 'files' | 'small' | 'large' | 'noTitle' | 'grouped' | 'empty', string>;
+  readonlyGallery: string;
 };
 
 const STATE = process.env.E2E_STATE ? join(__dirname, '..', '..', process.env.E2E_STATE) : join(__dirname, '..', '.state');

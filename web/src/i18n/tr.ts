@@ -1083,6 +1083,9 @@ export const tr = {
       properties: 'Özellikler',
       shown: 'Tabloda gösterilenler',
       hidden: 'Gizli özellikler',
+      /** The same lists of a gallery or board (Task 12). */
+      shownOnCards: 'Kartlarda gösterilenler',
+      hiddenOnCards: 'Kartlarda gizli',
       hideAll: 'Tümünü gizle',
       showAll: 'Tümünü göster',
       layout: 'Düzen',
@@ -1285,6 +1288,23 @@ export const tr = {
       hideSubItems: 'Alt öğeleri gizle',
       hideInView: 'Görünümde gizle',
       wrapColumn: 'Sütunu kaydır',
+    },
+    /** The gallery (Plan 5 Task 12): its layout settings, cards and keyboard. */
+    galleryView: {
+      preview: 'Kart önizlemesi',
+      none: 'Yok',
+      cover: 'Sayfa kapağı',
+      content: 'Sayfa içeriği',
+      files: (property: string) => `Dosyalar ve medya: ${property}`,
+      size: 'Kart boyutu',
+      sizes: { small: 'Küçük', medium: 'Orta', large: 'Büyük' },
+      fitImage: 'Görseli sığdır',
+      showTitle: 'Sayfa adını göster',
+      empty: 'Bu galeride henüz sayfa yok.',
+      /** Accessible names and hints (ours). */
+      cards: 'Kartlar',
+      moveCard: 'Sürükleyerek ya da ⌘/Ctrl+Shift+←/→ ile taşı',
+      moved: (title: string, n: number) => `“${title}” ${n}. sıraya taşındı`,
     },
     /** A database's version history (Plan 4 Task 11, parity §2.17). */
     history: {

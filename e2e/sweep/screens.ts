@@ -215,8 +215,8 @@ async function databaseHistory(page: Page, { seed, m }: Ctx, key: PageKey, rows:
 /** Görevler with its view tabs drawn (the table view and the two the seed added). */
 async function viewTabs(page: Page, seed: Seed) {
   await databasePage(page, seed, 'tasks', 8);
-  // The table view, the two the seed added and the chart view "Durum grafiği" (Task 7).
-  await expect(page.getByTestId('db-view-tab')).toHaveCount(4);
+  // The table view, the two the seed added, the chart view "Durum grafiği" (Task 7) and the gallery "Galeri" (Task 12).
+  await expect(page.getByTestId('db-view-tab')).toHaveCount(5);
 }
 
 /** Görevler with the view bar's "⋯" open (Görünüm ayarları). */
@@ -284,6 +284,18 @@ async function tablePage(page: Page, seed: Seed, key: PageKey, view?: string) {
   await expect(sidebar(page)).toBeVisible({ timeout: 15_000 });
   await expect(page.getByTestId('page-title')).toHaveText(TITLES[key]);
   await expect(page.getByTestId('db-table').locator('tbody tr[data-row]').first()).toBeVisible({ timeout: 15_000 });
+}
+
+/** The gallery's screens (Task 12): a card's name and property lines and the content preview's lines are cut with an ellipsis. */
+const GALLERY_ELLIPSIS = [...VIEW_TAB_ELLIPSIS, '.gallery-card-name', '.gallery-card-prop', '.gallery-content-line'];
+
+/** A gallery view of a seeded database opened by its link, its cards drawn and their images loaded. */
+async function galleryPage(page: Page, seed: Seed, key: PageKey, view: string) {
+  await page.goto(`/p/${seed[key]}?v=${encodeURIComponent(view)}`);
+  await expect(sidebar(page)).toBeVisible({ timeout: 15_000 });
+  await expect(page.getByTestId('page-title')).toHaveText(TITLES[key]);
+  await expect(page.getByTestId('gallery-card').first()).toBeVisible({ timeout: 15_000 });
+  await expect.poll(() => page.locator('.gallery-card-image').evaluateAll((imgs) => imgs.every((i) => (i as HTMLImageElement).complete))).toBe(true);
 }
 
 async function share(page: Page, ctx: Ctx, key: PageKey) {
@@ -927,6 +939,109 @@ export const SCREENS: Screen[] = [
       await page.keyboard.press('ArrowRight');
       await page.keyboard.press('ArrowDown');
       await expect(page.locator('[data-testid="db-table"] tbody [data-nav]:focus')).toHaveCount(1);
+    },
+  },
+
+  // ---- the gallery (Plan 5 Task 12) ----
+  {
+    name: 'gallery',
+    who: 'owner',
+    ellipsis: GALLERY_ELLIPSIS,
+    open: async (page, { seed }) => {
+      await galleryPage(page, seed, 'tasks', seed.taskGallery);
+      await expect(page.getByTestId('gallery-card')).toHaveCount(8);
+      await expect(page.getByTestId('gallery-content').first()).toBeVisible();
+    },
+  },
+  {
+    name: 'gallery-cover',
+    who: 'owner',
+    ellipsis: GALLERY_ELLIPSIS,
+    open: async (page, { seed }) => {
+      await galleryPage(page, seed, 'galleryDemo', seed.galleryViews.cover);
+      await expect(page.locator('[data-testid="gallery-preview"][data-kind="image"] img')).toHaveCount(1);
+      await expect(page.locator('[data-testid="gallery-preview"][data-kind="fill"]')).toHaveCount(4);
+    },
+  },
+  {
+    name: 'gallery-files-fit',
+    who: 'owner',
+    ellipsis: GALLERY_ELLIPSIS,
+    open: async (page, { seed }) => {
+      await galleryPage(page, seed, 'galleryDemo', seed.galleryViews.files);
+      await expect(page.locator('.gallery-card-preview.fit img')).toHaveCount(3);
+    },
+  },
+  {
+    name: 'gallery-small',
+    who: 'owner',
+    ellipsis: GALLERY_ELLIPSIS,
+    open: async (page, { seed }) => {
+      await galleryPage(page, seed, 'galleryDemo', seed.galleryViews.small);
+      await expect(page.getByTestId('gallery')).toHaveClass(/size-small/);
+    },
+  },
+  {
+    name: 'gallery-large',
+    who: 'owner',
+    ellipsis: GALLERY_ELLIPSIS,
+    open: async (page, { seed }) => {
+      await galleryPage(page, seed, 'galleryDemo', seed.galleryViews.large);
+      await expect(page.getByTestId('gallery')).toHaveClass(/size-large/);
+      await expect(page.getByTestId('gallery-content').first()).toBeVisible();
+    },
+  },
+  {
+    name: 'gallery-no-title',
+    who: 'owner',
+    ellipsis: GALLERY_ELLIPSIS,
+    open: async (page, { seed }) => {
+      await galleryPage(page, seed, 'galleryDemo', seed.galleryViews.noTitle);
+      await expect(page.getByTestId('gallery-card-title')).toHaveCount(0);
+    },
+  },
+  {
+    name: 'gallery-grouped',
+    who: 'owner',
+    ellipsis: GALLERY_ELLIPSIS,
+    open: async (page, { seed }) => {
+      await galleryPage(page, seed, 'galleryDemo', seed.galleryViews.grouped);
+      await expect(page.getByTestId('gallery-group')).toHaveCount(3);
+    },
+  },
+  {
+    name: 'gallery-layout-menu',
+    who: 'owner',
+    ellipsis: GALLERY_ELLIPSIS,
+    open: async (page, { seed, m }) => {
+      await galleryPage(page, seed, 'tasks', seed.taskGallery);
+      await page.getByTestId('db-view-settings').click();
+      await page.getByRole('menuitem', { name: new RegExp(`^${m.database.views.layout}`) }).click();
+      const menu = page.getByRole('menu', { name: m.database.views.layout });
+      await expect(menu.getByRole('menuitemradio', { name: m.database.galleryView.content, exact: true })).toHaveAttribute('aria-checked', 'true');
+      await expect(menu.getByRole('menuitemcheckbox', { name: m.database.galleryView.showTitle })).toBeVisible();
+    },
+  },
+  {
+    name: 'gallery-empty',
+    who: 'owner',
+    ellipsis: GALLERY_ELLIPSIS,
+    open: async (page, { seed, m }) => {
+      await page.goto(`/p/${seed.galleryDemo}?v=${encodeURIComponent(seed.galleryViews.empty)}`);
+      await expect(sidebar(page)).toBeVisible({ timeout: 15_000 });
+      await expect(page.getByTestId('page-title')).toHaveText(TITLES.galleryDemo);
+      await expect(page.getByTestId('gallery-empty')).toHaveText(m.database.galleryView.empty);
+    },
+  },
+  {
+    name: 'gallery-readonly',
+    who: 'member',
+    ellipsis: GALLERY_ELLIPSIS,
+    open: async (page, { seed }) => {
+      await galleryPage(page, seed, 'readonlyDb', seed.readonlyGallery);
+      await expect(page.getByTestId('gallery-card')).toHaveCount(2);
+      await expect(page.getByTestId('db-new-row')).toHaveCount(0);
+      await expect(page.getByTestId('gallery-add-row')).toHaveCount(0);
     },
   },
 

@@ -66,7 +66,45 @@ export type GroupNaming = {
   titles: ReadonlyMap<string, string>;
 };
 
-/** A group's header row: its toggle, its name (a tag when it has a colour), its count and, with `edit`, "Gizle". */
+/** A group's heading: its toggle, its name (a tag when it has a colour), its count and, with `edit`, "Gizle" (the table's header row and the gallery's section header, Task 12). */
+export function GroupHead(props: { group: QueryGroup; collapsed: boolean; naming: GroupNaming; onToggle(): void; onHide?(): void }) {
+  const m = useT();
+  const locale = useLocale();
+  const mt = m.database.tableView;
+  const { group, naming } = props;
+  const name = naming.prop ? groupLabel(m, locale, naming.prop, naming.by, group, naming.people, naming.names, naming.titles) : group.key;
+  const color = groupColor(naming.prop, naming.by, group.key);
+  const Chevron = props.collapsed ? ChevronRight : ChevronDown;
+  return (
+    <div className="db-tgroup-head">
+      <button
+        type="button"
+        className="db-tgroup-toggle"
+        aria-expanded={!props.collapsed}
+        aria-label={`${props.collapsed ? mt.expandGroup : mt.collapseGroup}: ${name}`}
+        title={props.collapsed ? mt.expandGroup : mt.collapseGroup}
+        data-testid="db-tgroup-toggle"
+        onClick={props.onToggle}
+      >
+        <Chevron size={16} aria-hidden />
+      </button>
+      <span className={color ? tagClass(color) : 'db-tgroup-name'} data-testid="db-tgroup-name">
+        {name}
+      </span>
+      <span className="db-tgroup-count" data-testid="db-tgroup-count">
+        {mt.groupRows(group.count)}
+      </span>
+      {props.onHide && (
+        <button type="button" className="db-tgroup-hide" data-testid="db-tgroup-hide" aria-label={`${mt.hideGroup}: ${name}`} onClick={props.onHide}>
+          <EyeOff size={14} aria-hidden />
+          {mt.hideGroup}
+        </button>
+      )}
+    </div>
+  );
+}
+
+/** A group's header row: its heading (GroupHead) across the table's columns. */
 export function GroupHeaderRow(props: {
   itemKey: string;
   /** Its place among the table's items, and its row number for assistive tech. */
@@ -80,41 +118,10 @@ export function GroupHeaderRow(props: {
   onToggle(): void;
   onHide?(): void;
 }) {
-  const m = useT();
-  const locale = useLocale();
-  const mt = m.database.tableView;
-  const { group, naming } = props;
-  const name = naming.prop ? groupLabel(m, locale, naming.prop, naming.by, group, naming.people, naming.names, naming.titles) : group.key;
-  const color = groupColor(naming.prop, naming.by, group.key);
-  const Chevron = props.collapsed ? ChevronRight : ChevronDown;
   return (
-    <tr className={`db-tgroup-row level-${props.level}`} data-key={props.itemKey} data-index={props.index} aria-rowindex={props.rowIndex} data-testid="db-tgroup" data-group={group.key}>
+    <tr className={`db-tgroup-row level-${props.level}`} data-key={props.itemKey} data-index={props.index} aria-rowindex={props.rowIndex} data-testid="db-tgroup" data-group={props.group.key}>
       <th colSpan={props.colSpan} scope="rowgroup" className="db-tgroup-cell">
-        <div className="db-tgroup-head">
-          <button
-            type="button"
-            className="db-tgroup-toggle"
-            aria-expanded={!props.collapsed}
-            aria-label={`${props.collapsed ? mt.expandGroup : mt.collapseGroup}: ${name}`}
-            title={props.collapsed ? mt.expandGroup : mt.collapseGroup}
-            data-testid="db-tgroup-toggle"
-            onClick={props.onToggle}
-          >
-            <Chevron size={16} aria-hidden />
-          </button>
-          <span className={color ? tagClass(color) : 'db-tgroup-name'} data-testid="db-tgroup-name">
-            {name}
-          </span>
-          <span className="db-tgroup-count" data-testid="db-tgroup-count">
-            {mt.groupRows(group.count)}
-          </span>
-          {props.onHide && (
-            <button type="button" className="db-tgroup-hide" data-testid="db-tgroup-hide" aria-label={`${mt.hideGroup}: ${name}`} onClick={props.onHide}>
-              <EyeOff size={14} aria-hidden />
-              {mt.hideGroup}
-            </button>
-          )}
-        </div>
+        <GroupHead group={props.group} collapsed={props.collapsed} naming={props.naming} onToggle={props.onToggle} onHide={props.onHide} />
       </th>
     </tr>
   );

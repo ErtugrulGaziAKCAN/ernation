@@ -171,3 +171,11 @@ add('table calculation value: text on bg', 'text', 'bg', TEXT);
 
 // The OAuth consent page the Worker renders (worker/src/oauth/authorize.ts), by its theme tokens.
 for (const [fg, bg, min] of CONSENT_PAIRS) add(`consent page: ${fg} (${CONSENT_TOKENS[fg]}) on ${bg} (${CONSENT_TOKENS[bg]})`, CONSENT_TOKENS[fg], CONSENT_TOKENS[bg], min);
+// The gallery (Plan 5 Task 12): the card's title and values on the card and on a hovered card, the
+// content preview's text (and a page out of reach in it) on the preview, and the drop bar.
+add('gallery card title and values: text on gallery-card-bg', 'text', 'gallery-card-bg', TEXT);
+add('gallery hovered card: text on gallery-card-hover', 'text', 'gallery-card-hover', TEXT);
+add('gallery card property names and empty notes: text-secondary on gallery-card-bg', 'text-secondary', 'gallery-card-bg', TEXT);
+add('gallery content preview: text-secondary on gallery-preview-bg', 'text-secondary', 'gallery-preview-bg', TEXT);
+add('gallery preview, unavailable page: text-tertiary on gallery-preview-bg', 'text-tertiary', 'gallery-preview-bg', TEXT);
+add('gallery drop bar: drop-line on bg', 'drop-line', 'bg', LARGE);

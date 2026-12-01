@@ -14,6 +14,7 @@ import { rememberTitles, useTitles } from './cells/RelationCell';
 import { createDbStore, DraftContext, useDbState, viewerZone } from './db-store';
 import { liveFor } from './live';
 import { ChartView } from './chart/Chart';
+import { Gallery } from './gallery/Gallery';
 import { Table } from './Table';
 import { viewProperties } from './views/PropertiesPanel';
 import { Toolbar } from './views/Toolbar';
@@ -21,8 +22,8 @@ import './database.css';
 
 // A database page's body (Plan 4 Task 10, Plan 5 Task 3): the view tabs and the view bar
 // (views/Toolbar.tsx), then the view shown (`?v=<view>` in the address, else the first): its
-// properties in the view's order without the hidden ones; a chart view draws its chart (Task 7).
-// Views whose renderer a later task adds (board, list, gallery, calendar, form) show as the table
+// properties in the view's order without the hidden ones; a chart view draws its chart (Task 7), a
+// gallery its cards (Task 12). Views whose renderer a later task adds (board, list, calendar, form) show as the table
 // until then (F22). "Yeni" adds a
 // row; live updates from other people come through the store (db-store.ts), one socket per
 // database (live.ts). Who may do what (spec §7): rows and values need `edit_content` (each row's
@@ -134,10 +135,13 @@ export function DatabaseView({ page }: { page: TreePage }) {
     const row = await store.addRow(undefined, init);
     if (row) setFresh(row.id);
   };
-  /** A row opened by its title's Space (Task 5): as the view says, a peek over the view (`?peek=`, Task 9 draws it) or the full page. */
-  const openRow = (rowId: string) => {
+  /**
+   * A row opened by its title's Space (Task 5) or a gallery card (Task 12): as the view says, a peek
+   * over the view (`?peek=`, Task 9 draws it) or the full page; `peek` (a card's Space) always peeks.
+   */
+  const openRow = (rowId: string, peek = false) => {
     const v = state.view;
-    if (!v || v.open_in === 'full') return openPage(rowId);
+    if (!v || (v.open_in === 'full' && !peek)) return openPage(rowId);
     navigate(`/p/${page.id}?v=${encodeURIComponent(v.id)}&peek=${encodeURIComponent(rowId)}`);
   };
   const { shown: properties } = viewProperties(info.schema.properties, state.view);
@@ -168,6 +172,23 @@ export function DatabaseView({ page }: { page: TreePage }) {
           <DatabasePreview version={version} />
         ) : state.view?.type === 'chart' ? (
           <ChartView store={store} state={state} schema={info.schema} canEdit={canEditSchema} ctx={ctx} />
+        ) : state.view?.type === 'gallery' ? (
+          <Gallery
+            key={state.view.id}
+            label={page.title || m.untitled}
+            properties={properties}
+            schema={info.schema}
+            store={store}
+            state={state}
+            ctx={ctx}
+            writable={live}
+            canAddRows={canAddRows}
+            canEditView={canEditSchema}
+            empty={state.status === 'ready' && state.rows.length === 0 && !searching && state.total === 0}
+            fresh={fresh}
+            onAddRow={(init) => void addRow(init)}
+            onOpenRow={openRow}
+          />
         ) : (
           <Table
             label={page.title || m.untitled}

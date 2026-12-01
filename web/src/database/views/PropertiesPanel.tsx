@@ -10,7 +10,8 @@ import { reorderKeys, reorderStep } from './ViewTabs';
 // "⋯ › Özellikler" of a view (Plan 5 Task 3, parity "Alan görünürlüğü ve sırası", `edit`): the
 // properties shown, in the view's order, each with its drag handle (`order`; on the keyboard
 // ⌘⇧↑/↓ on the handle, Ctrl+Shift elsewhere) and eye (`hidden`), then the hidden ones; "Tümünü gizle" / "Tümünü
-// göster". The title is never hidden.
+// göster". The title is never hidden. A gallery's and a board's lists are "Kartlarda gösterilenler"
+// and "Kartlarda gizli" (Task 12).
 
 /** The view's properties in its order (ids `order` names first, the rest in schema order), and which of them it hides. */
 export function viewProperties(properties: PropertyDef[], view: Pick<FullView, 'order' | 'hidden'> | null): { shown: PropertyDef[]; hidden: PropertyDef[] } {
@@ -38,6 +39,10 @@ export function PropertiesPanel(props: { anchor: Anchor; view: FullView; propert
   const { view, properties } = props;
   const { shown, hidden } = viewProperties(properties, view);
   const all = [...shown, ...hidden].map((p) => p.id);
+  // A gallery's and a board's lists name the cards (Task 12).
+  const cards = view.type === 'gallery' || view.type === 'board';
+  const shownTitle = cards ? mv.shownOnCards : mv.shown;
+  const hiddenTitle = cards ? mv.hiddenOnCards : mv.hidden;
   const dragged = useRef<string | null>(null);
   const [drop, setDrop] = useState<{ id: string; side: 'before' | 'after' } | null>(null);
   const setHidden = (ids: string[]) => props.onPatch({ hidden: ids });
@@ -134,25 +139,25 @@ export function PropertiesPanel(props: { anchor: Anchor; view: FullView; propert
     <Popover anchor={props.anchor} onClose={props.onClose} label={mv.properties} width={290} className="db-popover db-props-panel">
       <div ref={list}>
       <div className="db-props-head">
-        <span className="db-menu-title">{mv.shown}</span>
+        <span className="db-menu-title">{shownTitle}</span>
         {shown.some((p) => p.type !== 'title') && (
           <button type="button" className="link-button db-props-all" onClick={() => setHidden(properties.filter((p) => p.type !== 'title').map((p) => p.id))}>
             {mv.hideAll}
           </button>
         )}
       </div>
-      <ul className="db-props-list" aria-label={mv.shown}>
+      <ul className="db-props-list" aria-label={shownTitle}>
         {shown.map((p) => row(p, true, shown))}
       </ul>
       {hidden.length > 0 && (
         <>
           <div className="db-props-head">
-            <span className="db-menu-title">{mv.hidden}</span>
+            <span className="db-menu-title">{hiddenTitle}</span>
             <button type="button" className="link-button db-props-all" onClick={() => setHidden([])}>
               {mv.showAll}
             </button>
           </div>
-          <ul className="db-props-list" aria-label={mv.hidden}>
+          <ul className="db-props-list" aria-label={hiddenTitle}>
             {hidden.map((p) => row(p, false, hidden))}
           </ul>
         </>
