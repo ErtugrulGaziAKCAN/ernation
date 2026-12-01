@@ -319,6 +319,19 @@ for (let i = 0; i < RUNS; i++) {
   }));
 }
 report('DO: ids query (500 rows in one answer)', samples);
+// A calendar's window (Plan 5 Task 13): one `range` query over a month grid's 42 days, up to 500
+// rows in one answer, on the 3,000 rows (8 or 9 a day).
+const calendarInput = { range: { property: pid(gs, 'Tarih').id, from: '2026-03-30', to: '2026-05-10' }, group_by: null, page_size: 500, tz: 'Europe/Istanbul', locale: 'tr', week_start: 'monday' };
+samples = [];
+let windowRows = 0;
+for (let i = 0; i < RUNS; i++) {
+  samples.push(await measure(async () => {
+    const r = await inst.query(caller, gorevler, calendarInput, { level: 'full' });
+    windowRows = JSON.parse(ok(r, 'calendar')).rows.length;
+    return r;
+  }));
+}
+report('DO: calendar window (range, 42 days, page_size 500)', samples, `${windowRows} rows in the window`);
 const movers = someIds.slice(0, 50);
 const moves = movers.map((id, i) => ({ id, after: i === 0 ? someIds[100] : movers[i - 1] }));
 samples = [];

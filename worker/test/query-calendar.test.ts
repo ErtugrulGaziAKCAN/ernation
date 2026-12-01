@@ -67,13 +67,13 @@ describe('a calendar window', () => {
     const warm = await inDo((inst) => inst.query(caller, db, input, { level: 'edit_content' }));
     expect(warm.value.ok).toBe(true);
     const answer = JSON.parse((warm.value as { ok: true; value: string }).value) as Answer;
-    // Measured (spec §12): the window's 540 rows are counted, the first 500 answered in one call.
+    // Measured (spec §12): the window's 540 rows are counted, the first 500 answered in one call;
+    // 5 rows read in 1 D1 call warm (the session-less DO read: the catch-up and the reader's ranks).
     expect(answer.total).toBe(540);
     expect(answer.rows).toHaveLength(500);
     expect(answer.next_cursor).not.toBeNull();
     expect(warm.read).toBeLessThanOrEqual(30);
     expect(warm.calls).toBeLessThanOrEqual(1);
-    console.log(`calendar window warm: ${warm.read} rows read, ${warm.calls} D1 call(s), ${answer.rows.length}/${answer.total} rows answered`);
   });
 
   it("range follows the viewer's tz for tz-bearing values only", async () => {
