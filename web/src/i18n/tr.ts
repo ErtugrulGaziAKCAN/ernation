@@ -1450,6 +1450,8 @@ export const tr = {
       eventLabel: (title: string, date: string) => `${title}, ${date}`,
       moved: (title: string, date: string) => `${title}: ${date}`,
       noDateKeys: 'Klavyeyle: sayfayı açıp tarihini girin.',
+      /** An editable event's tooltip: its move and end keys (P5-R83 M5). */
+      eventKeys: (move: string, extend: string) => `Taşı: ${move} · Bitişi değiştir: ${extend}`,
     },
     /** A row opened over its database: the side or center peek (Plan 5 Task 9). */
     /** A row's "Sil" and "Çoğalt" in a view's row or card menu, a calendar event's and a peek's "⋯" (P5-R83 I3). */
@@ -1469,6 +1471,8 @@ export const tr = {
       more: 'Diğer',
       copyLink: 'Bağlantıyı kopyala',
       label: (title: string) => `${title} önizlemesi`,
+      /** Between the two chords of a peek arrow's tooltip ("⌘⇧J ya da ⌃⇧J"). */
+      keysOr: 'ya da',
     },
     /** The database settings menu (toolbar "⋯ › Veritabanı ayarları", Plan 5 Task 9). */
     settings: {

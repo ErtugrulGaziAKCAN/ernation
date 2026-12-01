@@ -59,7 +59,7 @@ describe('dayAction and eventAction', () => {
     expect(dayAction(key('n', { ctrlKey: true }))).toBeNull();
   });
 
-  it("an event's Enter opens it; ⌘/Ctrl+Shift+arrows move it; Alt+Shift+→/← extend or shrink its end; ↑/↓ step through the day; Esc leaves", () => {
+  it("an event's Enter opens it; ⌘/Ctrl+Shift+arrows move it; Shift+→/← extend or shrink its end (never Alt+Shift, Windows' layout switch, P5-R83 M5); ↑/↓ step through the day; Esc leaves", () => {
     expect(eventAction(key('Enter'), 'mac')).toEqual({ kind: 'open' });
     expect(eventAction(key('ArrowRight', { metaKey: true, shiftKey: true }), 'mac')).toEqual({ kind: 'move', days: 1 });
     expect(eventAction(key('ArrowUp', { metaKey: true, shiftKey: true }), 'mac')).toEqual({ kind: 'move', days: -7 });
@@ -67,8 +67,11 @@ describe('dayAction and eventAction', () => {
     expect(eventAction(key('ArrowLeft', { ctrlKey: true, shiftKey: true }), 'other')).toEqual({ kind: 'move', days: -1 });
     // The other platform's modifier does nothing.
     expect(eventAction(key('ArrowRight', { ctrlKey: true, shiftKey: true }), 'mac')).toBeNull();
-    expect(eventAction(key('ArrowRight', { altKey: true, shiftKey: true }), 'other')).toEqual({ kind: 'extend', days: 1 });
-    expect(eventAction(key('ArrowLeft', { altKey: true, shiftKey: true }), 'mac')).toEqual({ kind: 'extend', days: -1 });
+    expect(eventAction(key('ArrowRight', { shiftKey: true }), 'other')).toEqual({ kind: 'extend', days: 1 });
+    expect(eventAction(key('ArrowLeft', { shiftKey: true }), 'mac')).toEqual({ kind: 'extend', days: -1 });
+    expect(eventAction(key('ArrowRight', { altKey: true, shiftKey: true }), 'other')).toBeNull();
+    expect(eventAction(key('ArrowLeft', { altKey: true, shiftKey: true }), 'mac')).toBeNull();
+    expect(eventAction(key('ArrowUp', { shiftKey: true }), 'other')).toBeNull();
     // ⌘⌥←/→ switch the browser's tabs on a Mac (review M11): no calendar key.
     expect(eventAction(key('ArrowRight', { metaKey: true, altKey: true }), 'mac')).toBeNull();
     expect(eventAction(key('ArrowRight', { ctrlKey: true, altKey: true }), 'other')).toBeNull();

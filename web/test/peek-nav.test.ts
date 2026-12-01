@@ -1,9 +1,10 @@
 import { describe, expect, it } from 'vitest';
-import { focusAfterArrow, loaded, neighbours, peekOrder, peekStep, registerPeekSource, setPeekOpener, sourceOf, type PeekSource } from '../src/database/peek/peek-nav';
+import { focusAfterArrow, loaded, neighbours, peekKeys, peekOrder, peekStep, registerPeekSource, rowOrder, setDrawnOrder, setPeekOpener, sourceOf, type PeekSource } from '../src/database/peek/peek-nav';
 
 // The peek's previous and next row (Plan 5 Task 9): the order the view shows (groups flattened),
-// and the shortcuts: ⌘⇧K / ⌘⇧J on a Mac and in the desktop app, Ctrl+Shift+K / J in other browsers,
-// plus Alt+Shift+K / J there, which the browser never keeps (F28).
+// and the shortcuts: ⌘⇧K / ⌘⇧J on a Mac and in the desktop app, Ctrl+Shift+K / J in other browsers
+// (F28), each with a second chord no browser or system keeps: ⌃⇧ on a Mac, Alt alone elsewhere
+// (never Alt+Shift, Windows' keyboard layout switch, P5-R83 M5).
 
 const key = (key: string, mods: Partial<{ metaKey: boolean; ctrlKey: boolean; shiftKey: boolean; altKey: boolean }> = {}) => ({
   key, code: `Key${key.toUpperCase()}`, metaKey: false, ctrlKey: false, shiftKey: false, altKey: false, ...mods,
@@ -62,27 +63,59 @@ describe('peek navigation', () => {
     expect(focusAfterArrow('r2', 'r1', 'lost')).toEqual({ panel: true, watching: false });
   });
 
-  it('peekStep: ⌘⇧ on a Mac and in the desktop app, Ctrl+Shift or Alt+Shift elsewhere', () => {
+  it('peekStep: ⌘⇧ or ⌃⇧ on a Mac and in the desktop app, Ctrl+Shift or Alt alone elsewhere (P5-R83 M5)', () => {
     expect(peekStep(key('j', { metaKey: true, shiftKey: true }), 'mac')).toBe(1);
     expect(peekStep(key('K', { metaKey: true, shiftKey: true }), 'mac')).toBe(-1);
-    expect(peekStep(key('j', { ctrlKey: true, shiftKey: true }), 'mac')).toBe(0);
+    // ⌃⇧: when the browser keeps ⌘⇧J (Chrome's Downloads, Firefox's Browser Console).
+    expect(peekStep(key('j', { ctrlKey: true, shiftKey: true }), 'mac')).toBe(1);
+    expect(peekStep(key('j', { ctrlKey: true, metaKey: true, shiftKey: true }), 'mac')).toBe(0);
+    expect(peekStep(key('j', { altKey: true, metaKey: true, shiftKey: true }), 'mac')).toBe(0);
     expect(peekStep(key('J', { ctrlKey: true, shiftKey: true }), 'other')).toBe(1);
     expect(peekStep(key('K', { ctrlKey: true, shiftKey: true }), 'other')).toBe(-1);
-    // Alt+Shift: what the browser leaves to the page; the key it types may be another character.
-    expect(peekStep({ ...key('Ĵ', { altKey: true, shiftKey: true }), code: 'KeyJ' }, 'other')).toBe(1);
-    expect(peekStep(key('k', { altKey: true, shiftKey: true }), 'other')).toBe(-1);
+    // Alt alone: what the browser leaves to the page; the key it types may be another character.
+    expect(peekStep({ ...key('∆', { altKey: true }), code: 'KeyJ' }, 'other')).toBe(1);
+    expect(peekStep(key('k', { altKey: true }), 'other')).toBe(-1);
+    // Alt+Shift is Windows' keyboard layout switch: never the peek's.
+    expect(peekStep(key('k', { altKey: true, shiftKey: true }), 'other')).toBe(0);
+    expect(peekStep(key('j', { altKey: true, shiftKey: true }), 'mac')).toBe(0);
+    expect(peekKeys('other', 1, 'ya da')).toEqual({ shown: 'Ctrl+Shift+J ya da Alt+J', aria: 'Control+Shift+J Alt+J' });
+    expect(peekKeys('mac', -1, 'or')).toEqual({ shown: '⌘⇧K or ⌃⇧K', aria: 'Meta+Shift+K Control+Shift+K' });
     // Without Alt the key is the labelled one (Turkish F, Dvorak): the physical QWERTY key does not count (review m4).
     expect(peekStep({ ...key('j', { ctrlKey: true, shiftKey: true }), code: 'KeyC' }, 'other')).toBe(1);
     expect(peekStep({ ...key('J', { metaKey: true, shiftKey: true }), code: 'KeyX' }, 'mac')).toBe(1);
     expect(peekStep({ ...key('x', { metaKey: true, shiftKey: true }), code: 'KeyJ' }, 'mac')).toBe(0);
-    // Without Shift, or with both Ctrl and Alt: not the peek's.
+    // Ctrl without Shift, or with both Ctrl and Alt: not the peek's.
     expect(peekStep(key('j', { ctrlKey: true }), 'other')).toBe(0);
+    expect(peekStep(key('j'), 'other')).toBe(0);
     expect(peekStep(key('j', { ctrlKey: true, altKey: true, shiftKey: true }), 'other')).toBe(0);
     expect(peekStep(key('x', { ctrlKey: true, shiftKey: true }), 'other')).toBe(0);
   });
 });
 
 describe('the view a peek moves through (Plan 5 Task 10, N3)', () => {
+  it('a view that draws its rows in its own order (a calendar) is walked in that order; without it, the store\u2019s (review M4)', () => {
+    const store = { getState: () => ({ rows: [{ id: 'b' }, { id: 'a' }, { id: 'c' }] }) } as never;
+    expect(rowOrder(store)).toEqual(['b', 'a', 'c']);
+    setDrawnOrder(store, ['a', 'b', 'c', 'undated']);
+    expect(rowOrder(store)).toEqual(['a', 'b', 'c', 'undated']);
+    setDrawnOrder(store, null);
+    expect(rowOrder(store)).toEqual(['b', 'a', 'c']);
+  });
+
+  it('an opener that stops showing is let go (its store is not kept, review M8)', () => {
+    const one = source(['r1']);
+    const off = registerPeekSource(one);
+    setPeekOpener(one);
+    off();
+    const again = registerPeekSource(one);
+    // Registered again, it is no longer the opener: the last registered holding the row is found.
+    const other = source(['r1']);
+    const off2 = registerPeekSource(other);
+    expect(sourceOf('r1')).toBe(other);
+    off2();
+    again();
+  });
+
   const source = (rows: string[]): PeekSource => ({ store: { hasRow: (id: string) => rows.includes(id) } as never, mode: () => 'side' });
 
   it('two blocks of one database: the row walks the rows of the block it was opened from', () => {

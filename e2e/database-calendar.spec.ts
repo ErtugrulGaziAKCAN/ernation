@@ -243,7 +243,7 @@ test('a day with 5 events shows 3 and "+2 daha", which lists all 5', async () =>
   const first = list.getByTestId('cal-more-item').filter({ hasText: 'Beşli 1' });
   await first.focus();
   const extended = written(owner, ids['Beşli 1']!);
-  await owner.keyboard.press('Alt+Shift+ArrowRight');
+  await owner.keyboard.press('Shift+ArrowRight');
   await extended;
   await expect(list.getByTestId('cal-more-item').filter({ hasText: 'Beşli 1' })).toBeFocused();
   const moved = written(owner, ids['Beşli 1']!);
@@ -310,9 +310,9 @@ test('keyboard: arrows move the focused day, Shift+Enter creates a row there, Ct
   // The move is said politely, and the event's name holds its date (review I3).
   await expect(owner.getByTestId('cal-live')).toHaveText(new RegExp(`^Klavye: `));
   await expect(barOn(owner, ids['Klavye']!, day(9))).toHaveAccessibleName(new RegExp(`^Klavye, .*${NOW.getFullYear()}`));
-  // Alt+Shift+→ extends its end by a day (⌘⌥→ is the browser's next tab on a Mac, review M11).
+  // Shift+→ extends its end by a day (⌘⌥→ is the browser's next tab on a Mac, review M11; Alt+Shift is Windows' layout switch, P5-R83 M5).
   const ext = written(owner, ids['Klavye']!);
-  await owner.keyboard.press('Alt+Shift+ArrowRight');
+  await owner.keyboard.press('Shift+ArrowRight');
   await ext;
   expect(await valueOf(ids['Klavye']!)).toEqual({ start: day(9), end: day(10), tz: null });
   await owner.keyboard.press('Escape');

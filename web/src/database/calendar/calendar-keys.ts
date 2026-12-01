@@ -5,9 +5,10 @@ import type { Platform } from '../../editor/shortcuts';
 // tabindex); the arrows move it by a day or a week, Home and End to the week's edges, PageUp and
 // PageDown by a month (a week in week mode), `t` to today. On a day, Enter focuses its first event
 // and Shift+Enter or `n` creates a row there; on an event, Enter opens it, ⌘/Ctrl+Shift+arrows move
-// it by a day or a week and Alt+Shift+→/← (⌥⇧ on a Mac) extend or shrink its end by a day (⌘⌥←/→
-// switch the browser's tabs on a Mac, review M11); ↑/↓ go to the day's other events and its "+{n}
-// daha"; Esc goes back to the day.
+// it by a day or a week and Shift+→/← extend or shrink its end by a day (⌘⌥←/→ switch the browser's
+// tabs on a Mac, review M11; Alt+Shift is Windows' keyboard layout switch, P5-R83 M5: an event is a
+// button, so Shift+arrows select no text); ↑/↓ go to the day's other events and its "+{n} daha";
+// Esc goes back to the day.
 
 export type KeyLike = { key: string; metaKey: boolean; ctrlKey: boolean; shiftKey: boolean; altKey: boolean };
 export type DayMods = { shift?: boolean; mod?: boolean; alt?: boolean };
@@ -65,8 +66,20 @@ export function eventAction(e: KeyLike, platform: Platform): EventAction | null 
   if (step === undefined) return null;
   if (!m.mod && !m.shift && !m.alt && Math.abs(step) === 7) return { kind: 'step', by: step > 0 ? 1 : -1 };
   if (m.mod && m.shift && !m.alt) return { kind: 'move', days: step };
-  if (!m.mod && m.alt && m.shift && Math.abs(step) === 1) return { kind: 'extend', days: step };
+  if (!m.mod && !m.alt && m.shift && Math.abs(step) === 1) return { kind: 'extend', days: step };
   return null;
+}
+
+/** The move and extend chords as an event's tooltip and `aria-keyshortcuts` name them. */
+export function eventKeys(platform: Platform): { move: string; extend: string; aria: string } {
+  const mod = platform === 'mac' ? '⌘⇧' : 'Ctrl+Shift+';
+  const ariaMod = platform === 'mac' ? 'Meta+Shift' : 'Control+Shift';
+  const arrows = ['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown'];
+  return {
+    move: `${mod}←/→/↑/↓`,
+    extend: platform === 'mac' ? '⇧←/→' : 'Shift+←/→',
+    aria: [...arrows.map((a) => `${ariaMod}+${a}`), 'Shift+ArrowLeft', 'Shift+ArrowRight'].join(' '),
+  };
 }
 
 const isWeekend = (day: string) => {

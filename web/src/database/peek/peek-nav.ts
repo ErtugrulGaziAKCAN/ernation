@@ -6,8 +6,9 @@ import type { DbStore } from '../db-store';
 // How the peek (Peek.tsx, Plan 5 Task 9) moves: the previous and next row in the order the view
 // shows them (groups flattened, a row in several groups counted at its first place), the shortcuts
 // (Notion's reported ones: ⌘⇧K / ⌘⇧J on a Mac and in the desktop app; Ctrl+Shift+K / J elsewhere,
-// plus Alt+Shift+K / J, which a browser on Windows or Linux never keeps for its developer tools,
-// F28), the views that hold the rows (a database view registers its store while it shows), and the
+// F28; each with a second chord no browser or system keeps, for when the browser takes the first:
+// ⌃⇧K / J on a Mac (Chrome's ⌘⇧J is Downloads, Firefox's the Browser Console), Alt+K / J on Windows
+// and Linux, never Alt+Shift, which is Windows' keyboard layout switch, P5-R83 M5), the views that hold the rows (a database view registers its store while it shows), and the
 // address: `?peek=<row>` is pushed when a row opens (Back closes the peek), replaced when it moves.
 
 export type Mode = 'side' | 'center';
@@ -25,6 +26,21 @@ export function peekOrder(items: Iterable<{ id: string } | { row: { id: string }
   return out;
 }
 
+/**
+ * The order a view draws its rows in when it is not the store's (a calendar: day by day as its grid
+ * reads, then "Tarihsiz"; review M4), kept per store while that view shows.
+ */
+const drawnOrders = new WeakMap<DbStore, readonly string[]>();
+export function setDrawnOrder(store: DbStore, ids: readonly string[] | null): void {
+  if (ids) drawnOrders.set(store, ids);
+  else drawnOrders.delete(store);
+}
+/** The rows a peek walks for `store`: the order its view draws them in, else the store's. */
+export function rowOrder(store: Pick<DbStore, 'getState'>): string[] {
+  const drawn = drawnOrders.get(store as DbStore);
+  return drawn ? [...drawn] : peekOrder(store.getState().rows);
+}
+
 /** The rows before and after `current` in `order` (null at an end, or when `current` is not in it). */
 export function neighbours(order: string[], current: string): { prev: string | null; next: string | null } {
   const i = order.indexOf(current);
@@ -35,24 +51,27 @@ export function neighbours(order: string[], current: string): { prev: string | n
 type KeyLike = { key: string; code?: string; metaKey: boolean; ctrlKey: boolean; shiftKey: boolean; altKey: boolean };
 
 /**
- * The peek's step for a key: -1 previous (K), 1 next (J), 0 none. ⌘⇧ on a Mac; elsewhere Ctrl+Shift
- * or Alt+Shift (never both). The letter is the key's own (its layout's label), except with Alt, which
- * types another character on some layouts: then it is read from `code` (review m4).
+ * The peek's step for a key: -1 previous (K), 1 next (J), 0 none. On a Mac ⌘⇧ or ⌃⇧; elsewhere
+ * Ctrl+Shift or Alt alone (Alt+Shift switches the keyboard layout on Windows, P5-R83 M5). The
+ * letter is the key's own (its layout's label), except with Alt, which types another character on
+ * some layouts: then it is read from `code` (review m4).
  */
 export function peekStep(e: KeyLike, platform: Platform): -1 | 0 | 1 {
-  if (!e.shiftKey) return 0;
   const letter = (e.altKey && e.code && /^Key[A-Z]$/.test(e.code) ? e.code.slice(3) : e.key).toUpperCase();
   if (letter !== 'J' && letter !== 'K') return 0;
-  const ok = platform === 'mac' ? e.metaKey && !e.ctrlKey && !e.altKey : !e.metaKey && e.ctrlKey !== e.altKey;
+  const ok =
+    platform === 'mac'
+      ? e.shiftKey && !e.altKey && e.metaKey !== e.ctrlKey
+      : !e.metaKey && ((e.ctrlKey && e.shiftKey && !e.altKey) || (e.altKey && !e.ctrlKey && !e.shiftKey));
   if (!ok) return 0;
   return letter === 'J' ? 1 : -1;
 }
 
-/** The chords shown in the buttons' tooltips (`aria-keyshortcuts` names the same). */
-export function peekKeys(platform: Platform, step: -1 | 1): { shown: string; aria: string } {
+/** The chords shown in the buttons' tooltips, joined by `or` (`aria-keyshortcuts` names the same). */
+export function peekKeys(platform: Platform, step: -1 | 1, or = '/'): { shown: string; aria: string } {
   const l = step < 0 ? 'K' : 'J';
-  if (platform === 'mac') return { shown: `⌘⇧${l}`, aria: `Meta+Shift+${l}` };
-  return { shown: `Ctrl+Shift+${l} / Alt+Shift+${l}`, aria: `Control+Shift+${l} Alt+Shift+${l}` };
+  if (platform === 'mac') return { shown: `⌘⇧${l} ${or} ⌃⇧${l}`, aria: `Meta+Shift+${l} Control+Shift+${l}` };
+  return { shown: `Ctrl+Shift+${l} ${or} Alt+${l}`, aria: `Control+Shift+${l} Alt+${l}` };
 }
 
 /**

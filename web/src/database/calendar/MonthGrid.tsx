@@ -3,6 +3,8 @@ import { Plus } from 'lucide-react';
 import type { CSSProperties, MouseEvent as ReactMouseEvent, PointerEvent as ReactPointerEvent, ReactNode } from 'react';
 import { useLocale, useT } from '../../i18n';
 import { PageIcon } from '../../page/PageIcon';
+import { currentPlatform } from '../../editor/shortcuts';
+import { eventKeys } from './calendar-keys';
 
 // The calendar's grid rows (Plan 5 Task 13): a row of days with each day's number (its focusable
 // part, roving tabindex) and "+" in the day's top line, the event bars laid out in lanes below it
@@ -82,6 +84,7 @@ function EventBar(props: { ev: CalEvent; bar: BarHandlers; style?: CSSProperties
     </>
   );
   const resizable = ev.editable && !props.timedLine;
+  const keys = ev.editable ? eventKeys(currentPlatform()) : null;
   return (
     <button
       type="button"
@@ -91,6 +94,8 @@ function EventBar(props: { ev: CalEvent; bar: BarHandlers; style?: CSSProperties
       data-testid="cal-event"
       aria-label={m.database.calendar.eventLabel(`${ev.time ? `${ev.time} ` : ''}${ev.title || m.untitled}`, ev.dateText)}
       data-cal-event=""
+      title={keys ? mc.eventKeys(keys.move, keys.extend) : undefined}
+      aria-keyshortcuts={keys?.aria}
       data-row={ev.id}
       data-days={props.days}
       data-lane={props.lane ?? 0}

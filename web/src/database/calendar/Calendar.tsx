@@ -28,6 +28,7 @@ import { currentUser } from '../../me';
 import { claim } from '../../ui/layers';
 import { Popover } from '../../ui/Popover';
 import { formulaTypesOf, type DbState, type DbStore, type ListRow } from '../db-store';
+import { setDrawnOrder } from '../peek/peek-nav';
 import { useRowActions, type RowRef } from '../RowActions';
 import type { CellCtx } from '../cells';
 import { dropDay, writeDate, type Drag } from './calendar-dnd';
@@ -180,6 +181,15 @@ export function CalendarView(props: {
     const loaded = state.noDate ? state.noDate.rows.length : 0;
     return { events, undated, undatedTotal: undated.length + Math.max(0, (state.noDate?.total ?? 0) - loaded) };
   }, [state.rows, state.noDate, prop, tz, props.writable, dateWritable, colorProp, dateText]);
+
+  // A peek walks the rows as the grid reads them: day by day (a longer event first, as its lanes),
+  // then "Tarihsiz" (review M4).
+  useEffect(() => {
+    const length = (e: CalEvent) => daysBetween(e.start, e.end < e.start ? e.start : e.end);
+    const dated = [...events].sort((a, b) => (a.start < b.start ? -1 : a.start > b.start ? 1 : 0) || length(b) - length(a) || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+    setDrawnOrder(store, [...dated.map((e) => e.id), ...undated.map((e) => e.id)]);
+  }, [store, events, undated]);
+  useEffect(() => () => setDrawnOrder(store, null), [store]);
 
   // Each shown day's events, counting only the window's days (a 10-year range costs its 42, review M4).
   const counts = useMemo(() => {

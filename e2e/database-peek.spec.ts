@@ -4,7 +4,7 @@ import { apiIn, createWatch, MEMBER, OWNER, signInViaUi } from './helpers';
 
 // Plan 5 Task 9: a row opens over its view as the view says (`open_in`): the side peek (half the
 // window, at least 480 px) or the center one, with `?peek=<row>` in the address (Back closes it); its
-// previous and next row (⌘⇧K / ⌘⇧J on a Mac, Ctrl+Shift or Alt+Shift elsewhere, F28); Escape in a
+// previous and next row (⌘⇧K / ⌘⇧J on a Mac, Ctrl+Shift or Alt alone elsewhere, F28, P5-R83 M5); Escape in a
 // menu inside it closes the menu first (F20). The row page layout (pinned, hidden when empty, a
 // relation as a table, masked per reader, F19); the database settings menu: lock, sub-items and
 // "Alanları düzenle" with two editors at once (F17). createWatch fails the run on any console
@@ -130,7 +130,7 @@ test('the next/previous shortcut moves between rows', async () => {
   const title = peek(owner).getByTestId('page-title');
   await expect(title).toHaveText('Görev 1');
   const mac = process.platform === 'darwin';
-  /** Presses the peek's chord for J or K: ⌘⇧ on a Mac; elsewhere Ctrl+Shift when the page gets it, else Alt+Shift (F28). */
+  /** Presses the peek's chord for J or K: ⌘⇧ on a Mac; elsewhere Ctrl+Shift when the page gets it, else Alt alone (F28, P5-R83 M5). */
   const press = async (letter: 'J' | 'K') => {
     if (mac) return owner.keyboard.press(`Meta+Shift+${letter}`);
     await owner.evaluate(() => {
@@ -144,7 +144,7 @@ test('the next/previous shortcut moves between rows', async () => {
     await owner.keyboard.press(`Control+Shift+${letter}`);
     const reached = await owner.evaluate(() => ((window as unknown as { ctrlShift: number }).ctrlShift ?? 0) > 0);
     test.info().annotations.push({ type: 'ctrl-shift-reaches-page', description: String(reached) });
-    if (!reached) await owner.keyboard.press(`Alt+Shift+${letter}`);
+    if (!reached) await owner.keyboard.press(`Alt+${letter}`);
   };
   await press('J');
   await expect(title).toHaveText('Görev 2');

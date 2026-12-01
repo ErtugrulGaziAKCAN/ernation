@@ -23,8 +23,8 @@ import {
   movePeek,
   neighbours,
   peekKeys,
-  peekOrder,
   peekStep,
+  rowOrder,
   peekWidth,
   savedPeekWidth,
   savePeekWidth,
@@ -36,8 +36,8 @@ import './peek.css';
 // A database row opened over its view (Plan 5 Task 9, parity "Sayfa açma biçimi"): `?peek=<row>` in
 // the address. The view's `open_in` says how: `side`, a panel on the right half of the window (at
 // least 480 px, resizable, its width kept in this browser), or `center`, a window over the page.
-// The header: "Tam sayfa olarak aç", the previous and next row of the view (⌘⇧K / ⌘⇧J, F28; at the
-// end of the loaded rows the next page loads first), "⋯" and "Kapat". The body is the row page
+// The header: "Tam sayfa olarak aç", the previous and next row of the view (⌘⇧K / ⌘⇧J, F28, or a
+// second chord, peek-nav.ts; at the end of the loaded rows the next page loads first), "⋯" and "Kapat". The body is the row page
 // (PageView: properties, then the body editor). Escape closes it through the layers (a menu open
 // in it closes first, F20); Back closes it too (opening pushed the address, peek-nav.ts).
 
@@ -67,7 +67,7 @@ export function Peek({ pageId, view, rowId }: { pageId: string; view: string | n
   const [layout, setLayout] = useState(false);
   const platform = currentPlatform();
 
-  const order = state ? peekOrder(state.rows) : [];
+  const order = state && source ? rowOrder(source.store) : [];
   const { prev, next } = neighbours(order, rowId);
   const canNext = !!next || (!!state?.hasMore && order.includes(rowId));
   const close = useCallback(() => closePeek(pageId, view), [pageId, view]);
@@ -77,14 +77,14 @@ export function Peek({ pageId, view, rowId }: { pageId: string; view: string | n
     async (dir: -1 | 1) => {
       const store = source?.store;
       if (!store) return;
-      const now = neighbours(peekOrder(store.getState().rows), rowId);
+      const now = neighbours(rowOrder(store), rowId);
       let to = dir < 0 ? now.prev : now.next;
       if (!to && dir > 0 && store.getState().hasMore) {
         // The table under the peek may be loading that page already (its own scroll): loadMore then
         // returns at once, and the page is waited for.
         await store.loadMore();
         await loaded(store);
-        to = neighbours(peekOrder(store.getState().rows), rowId).next;
+        to = neighbours(rowOrder(store), rowId).next;
       }
       if (to) movePeek(pageId, view, to);
     },
@@ -194,8 +194,8 @@ export function Peek({ pageId, view, rowId }: { pageId: string; view: string | n
   const rights = row
     ? rowRights(row, { writable: !row.trashed_at && (!info || dbLive), canAddRows: info ? dbLive && ['edit_content', 'edit', 'full'].includes(info.level) : false })
     : { trash: false, duplicate: false };
-  const prevKeys = peekKeys(platform, -1);
-  const nextKeys = peekKeys(platform, 1);
+  const prevKeys = peekKeys(platform, -1, mp.keysOr);
+  const nextKeys = peekKeys(platform, 1, mp.keysOr);
 
   const header = (
     <header className="peek-header">

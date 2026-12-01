@@ -1601,6 +1601,8 @@ export const en: Messages = {
       eventLabel: (title: string, date: string) => `${title}, ${date}`,
       moved: (title: string, date: string) => `${title}: ${date}`,
       noDateKeys: 'With the keyboard: open the page and enter its date.',
+      /** An editable event's tooltip: its move and end keys (P5-R83 M5). */
+      eventKeys: (move: string, extend: string) => `Move: ${move} · Change the end: ${extend}`,
     },
     /** A row's "Delete" and "Duplicate" in a view's row or card menu, a calendar event's and a peek's "⋯" (P5-R83 I3). */
     rowActions: {
@@ -1619,6 +1621,8 @@ export const en: Messages = {
       more: 'More',
       copyLink: 'Copy link',
       label: (title: string) => `Preview of ${title}`,
+      /** Between the two chords of a peek arrow's tooltip ("⌘⇧J or ⌃⇧J"). */
+      keysOr: 'or',
     },
     settings: {
       title: 'Database settings',
