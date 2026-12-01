@@ -1392,6 +1392,9 @@ export const tr = {
       columnCalc: 'Sütun hesabı',
       none: 'Yok',
       hiddenGroups: 'Gizli gruplar',
+      /** Ours (P5-R84): a board shows its first 200 groups; the rest are named by count. */
+      moreGroups: (n: number) => `${n} grup daha`,
+      moreGroupsHint: 'Pano ilk 200 grubu gösterir. Diğerleri için görünümü süzün ya da grupları gizleyin.',
       newPage: 'Yeni sayfa',
       noGroup: 'Grup yok',
       ungrouped: 'Bu pano gruplanmadı. Gruplamak için bir alan seçin.',

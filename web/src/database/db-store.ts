@@ -151,6 +151,8 @@ export type DbState = {
   /** The sub-groups of a sub-grouped view, and whether the chart caps cut groups or sub-groups (Task 7). */
   subGroups: QueryGroup[];
   groupsTruncated: boolean;
+  /** With `groupsTruncated`: how many groups the server had before its cut (a board's "N grup daha", P5-R84). */
+  groupsTotal: number | null;
   subGroupsTruncated: boolean;
   /** The view's calculations over every row its filter and search keep. */
   calculations: Record<string, Computed>;
@@ -568,6 +570,7 @@ export function createDbStore(dbId: string, deps: DbDeps, source?: ViewSource): 
   let people: Record<string, string> = {};
   let subGroups: QueryGroup[] = [];
   let groupsTruncated = false;
+  let groupsTotal: number | null = null;
   let subGroupsTruncated = false;
   /** The rendered window (F4); the first page until the view says otherwise. */
   let win: [number, number] = [0, PAGE_SIZE - 1];
@@ -614,7 +617,7 @@ export function createDbStore(dbId: string, deps: DbDeps, source?: ViewSource): 
 
   let state: DbState = {
     status, info, rows: [], total: 0, hasMore: false, loadingMore: false, error: null, stale: false, seenVersion: 0,
-    views: [], view: null, draft: null, search: '', searchApplied: '', groups: [], subGroups: [], groupsTruncated: false, subGroupsTruncated: false, calculations: {}, people: {}, staleRows, gap: null,
+    views: [], view: null, draft: null, search: '', searchApplied: '', groups: [], subGroups: [], groupsTruncated: false, groupsTotal: null, subGroupsTruncated: false, calculations: {}, people: {}, staleRows, gap: null,
     calendarWindow: null, noDate: null,
   };
   const listeners = new Set<() => void>();
@@ -714,7 +717,7 @@ export function createDbStore(dbId: string, deps: DbDeps, source?: ViewSource): 
     const range = calendarRange();
     state = {
       status, info, rows: shown(), total, hasMore: cursor !== null, loadingMore, error, stale, seenVersion: Math.max(seen, info?.schema_version ?? 0),
-      views: views(), view: activeView(), draft: currentDraft(), search, searchApplied, groups: shownGroups('group'), subGroups: shownGroups('sub_group'), groupsTruncated, subGroupsTruncated, calculations, people, staleRows, gap,
+      views: views(), view: activeView(), draft: currentDraft(), search, searchApplied, groups: shownGroups('group'), subGroups: shownGroups('sub_group'), groupsTruncated, groupsTotal, subGroupsTruncated, calculations, people, staleRows, gap,
       calendarWindow: range && { from: range.from, to: range.to },
       noDate: range && noDate ? { rows: withPending(noDate.rows), total: noDate.total, hasMore: noDate.cursor !== null } : null,
     };
@@ -898,6 +901,7 @@ export function createDbStore(dbId: string, deps: DbDeps, source?: ViewSource): 
       people = result.people ?? {};
       subGroups = result.sub_groups ?? [];
       groupsTruncated = result.groups_truncated === true;
+      groupsTotal = groupsTruncated ? (result.groups_total ?? null) : null;
       subGroupsTruncated = result.sub_groups_truncated === true;
     };
     if (perGroup && result.groups) {

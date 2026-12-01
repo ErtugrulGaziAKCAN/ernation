@@ -120,6 +120,36 @@ describe('a board in the store', () => {
     ten.store.stop();
   });
 
+  it("keeps the server's group cap: groups_truncated with the total, fewer cards a column, and each column loads on (P5-R84)", async () => {
+    // 300 columns of 3 cards: the server answers 200 columns and 2 cards each (500 rows a call at most).
+    const order = Array.from({ length: 300 }, (_, i) => `g${String(i).padStart(3, '0')}`);
+    const rows = order.flatMap((key) => [0, 1, 2].map((j) => row(`${key}-${j}`, { durum: key })));
+    const server = boardServer(() => rows, (r) => [r.values.durum as string], order);
+    const capped = vi.fn(async (body: QueryBody): Promise<QueryResult> => {
+      if (body.per_group === undefined) return server.fn(body);
+      const per = Math.max(1, Math.min(body.per_group, Math.floor(500 / 200)));
+      const full = await server.fn({ ...body, per_group: per });
+      const kept = new Set(order.slice(0, 200));
+      return { ...full, rows: full.rows.filter((r) => kept.has(r.group!)), groups: full.groups!.filter((g) => kept.has(g.key)), groups_truncated: true, groups_total: 300 };
+    });
+    const { store } = open(boardView(), { ...server, fn: capped });
+    store.start();
+    await flush();
+    expect(server.sent[0]!.per_group).toBe(2);
+    expect(capped.mock.calls[0]![0].per_group).toBe(25);
+    const state = store.getState();
+    expect(state.groupsTruncated).toBe(true);
+    expect(state.groupsTotal).toBe(300);
+    expect(state.groups).toHaveLength(200);
+    expect(state.rows).toHaveLength(400);
+    // A column goes on from the cards the server gave, by its own cursor.
+    await store.loadMore('g007');
+    expect(server.sent.at(-1)).toMatchObject({ group: 'g007' });
+    expect(columnOf(store.getState().rows, 'g007')).toEqual(['g007-0', 'g007-1', 'g007-2']);
+    expect(store.getState().groups.find((g) => g.key === 'g007')!.next_cursor).toBeNull();
+    store.stop();
+  });
+
   it('rows a column loaded survive the next notice re-read, within F4 (≤ 3 queries, ≤ 300 rows), and the column goes on after them (Task 3 M2)', async () => {
     const rows = Array.from({ length: 160 }, (_, i) => row(`r${i}`, { durum: i < 150 ? 'bsl' : 'tmm' }));
     const server = boardServer(() => rows, (r) => [r.values.durum as string], ['bsl', 'tmm']);

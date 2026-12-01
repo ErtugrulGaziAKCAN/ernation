@@ -4,7 +4,10 @@ import {
   calculate,
   encodeCursor,
   matchesSearch,
+  MAX_GROUPS,
+  MAX_PER_GROUP_ROWS,
   pagePerGroup,
+  perGroupSize,
   runQuery,
   validateQuery,
   type QueryCtx,
@@ -247,6 +250,29 @@ describe('group settings, per-group paging and caps', () => {
       ['complete', 2, null],
     ]);
     expect(JSON.parse(atob(paged.groups[1]!.next_cursor!.replace(/-/g, '+').replace(/_/g, '/')))).toEqual({ d: DB, o: 2, v: 9, g: 'in_progress' });
+  });
+
+  it('per_group answers at most MAX_PER_GROUP_ROWS entries: the per-group size shrinks with the number of groups (P5-R84)', () => {
+    // 300 groups (exact titles), 2 rows each: per_group 100 would answer 600 entries.
+    const many: QueryRow[] = [];
+    for (let i = 0; i < 600; i++) many.push({ ...ROWS[0]!, id: `r-${i}`, title: `Kart ${String(i % 300).padStart(3, '0')}`, values: {}, computed: {} });
+    const v = validateQuery(SCHEMA, { group_by: { property: 'title', by: 'exact' } });
+    if (!v.ok) throw new Error(JSON.stringify(v));
+    const r = runQuery(SCHEMA, many, v.query, ctx(), { max_groups: MAX_GROUPS });
+    expect(r.groups).toHaveLength(MAX_GROUPS);
+    expect(r.groups_truncated).toBe(true);
+    expect(r.groups_total).toBe(300);
+    const paged = pagePerGroup(r, 100, (key, offset) => `${key}@${offset}`);
+    expect(paged.entries.length).toBeLessThanOrEqual(MAX_PER_GROUP_ROWS);
+    expect(perGroupSize(100, MAX_GROUPS)).toBe(2);
+    // Each group still pages on from where its first rows stop.
+    expect(paged.groups.every((g) => g.next_cursor === null)).toBe(true);
+    const fewer = pagePerGroup(r, 1, (key, offset) => `${key}@${offset}`);
+    expect(fewer.entries).toHaveLength(MAX_GROUPS);
+    expect(fewer.groups[0]!.next_cursor).toBe(`${fewer.groups[0]!.key}@1`);
+    // Few groups keep the asked size.
+    expect(perGroupSize(25, 4)).toBe(25);
+    expect(perGroupSize(100, 7)).toBe(71);
   });
 
   it('max_groups 3 truncates and sets groups_truncated', () => {

@@ -172,6 +172,8 @@ export type QueryResult = {
   groups?: QueryGroup[];
   sub_groups?: QueryGroup[];
   groups_truncated?: true;
+  /** With `groups_truncated`: the number of groups before the cut. */
+  groups_total?: number;
   sub_groups_truncated?: true;
 };
 export type QueryBody = {
@@ -193,7 +195,10 @@ export type QueryBody = {
   search?: string;
   /** Property id ('title' too) → function; the view's when left out. */
   calculations?: Record<string, CalcFunction>;
-  /** At most this many rows of each group (1..100), in group order, each group with its next_cursor. */
+  /**
+   * At most this many rows of each group (1..100), in group order, each group with its next_cursor;
+   * the server answers at most 200 groups (`groups_truncated`) and 500 rows, fewer a group when needed.
+   */
   per_group?: number;
   /** One group's rows (with `cursor`: its next ones). */
   group?: string;

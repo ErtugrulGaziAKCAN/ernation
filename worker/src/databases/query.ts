@@ -895,7 +895,10 @@ function pagingOf(raw: Record<string, unknown>, dbId: string): Paging {
   if (typeof cells !== 'boolean') return stop(refuse(400, 'invalid_request'));
   return {
     size: size as number, offset, ids, byName, group, perGroup, search, link, cells,
-    maxGroups: count(raw.max_groups, MAX_GROUPS), maxSubGroups: count(raw.max_sub_groups, MAX_SUB_GROUPS),
+    // A per-group read is capped like a chart (P5-R84): MAX_GROUPS groups unless it asks fewer, and
+    // MAX_PER_GROUP_ROWS entries in all (pagePerGroup).
+    maxGroups: count(raw.max_groups, MAX_GROUPS) ?? (perGroup !== undefined ? MAX_GROUPS : undefined),
+    maxSubGroups: count(raw.max_sub_groups, MAX_SUB_GROUPS),
   };
 }
 
@@ -937,7 +940,8 @@ function catching<T>(fn: () => Promise<DbResult<T>>): Promise<DbResult<T>> {
  * `per_group` the first rows of every group, or with `group` one group's next rows (F23).
  * `access.level`: the reader's level on the database, from the Worker's access check (which also
  * checked the link, F24). Answers `{ version, total, rows, titles, calculations, people, groups?,
- * sub_groups?, groups_truncated?, sub_groups_truncated?, next_cursor }`; the calculations run over
+ * sub_groups?, groups_truncated?, groups_total?, sub_groups_truncated?, next_cursor }`; a `per_group`
+ * read answers at most MAX_GROUPS groups and MAX_PER_GROUP_ROWS rows (P5-R84); the calculations run over
  * every kept row and per group, all on the reader's masked rows (F5).
  */
 export function queryRows(ctx: RowsCtx, by: Caller, dbId: string, input: unknown, access: { level: Level }): Promise<DbResult<string>> {
@@ -1103,7 +1107,7 @@ export function queryRows(ctx: RowsCtx, by: Caller, dbId: string, input: unknown
           : {}),
         ...(groups ? { groups } : {}),
         ...(subGroups ? { sub_groups: subGroups } : {}),
-        ...(result.groups_truncated ? { groups_truncated: true } : {}),
+        ...(result.groups_truncated ? { groups_truncated: true, groups_total: result.groups_total } : {}),
         ...(result.sub_groups_truncated ? { sub_groups_truncated: true } : {}),
         next_cursor: next,
       }),

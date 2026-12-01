@@ -1546,6 +1546,8 @@ export const en: Messages = {
       columnCalc: 'Column calculation',
       none: 'None',
       hiddenGroups: 'Hidden groups',
+      moreGroups: (n: number) => `${n} more ${n === 1 ? 'group' : 'groups'}`,
+      moreGroupsHint: 'A board shows its first 200 groups. Filter the view or hide groups to see the others.',
       newPage: 'New page',
       noGroup: 'No group',
       ungrouped: 'This board isn’t grouped. Choose a property to group by.',

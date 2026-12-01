@@ -15,6 +15,7 @@ import {
   MAX_CONDITIONS,
   MAX_FILTER_DEPTH,
   MAX_FILTER_GROUPS,
+  MAX_PER_GROUP_ROWS,
   MAX_RANGE_DAYS,
   MAX_SORTS,
   type Group,
@@ -368,7 +369,7 @@ function grouped(props: Map<string, PropertyDef>, ordered: { row: QueryRow; cont
   let groups = mainLayout.groups;
   let subGroups = subLayout?.groups;
   let kept = raw;
-  let truncated: Pick<QueryResult, 'groups_truncated' | 'sub_groups_truncated'> = {};
+  let truncated: Pick<QueryResult, 'groups_truncated' | 'groups_total' | 'sub_groups_truncated'> = {};
   if (settled) {
     const without = (list: Group[], s: GroupDisplay | undefined) => (s && s.hidden.length ? list.filter((g) => !s.hidden.includes(g.key)) : list);
     groups = without(groups, opts.group_settings);
@@ -382,8 +383,8 @@ function grouped(props: Map<string, PropertyDef>, ordered: { row: QueryRow; cont
     groups = shownGroups(groups, opts.group_settings && { ...opts.group_settings, hidden: [] });
     subGroups = subGroups && shownGroups(subGroups, opts.sub_group_settings && { ...opts.sub_group_settings, hidden: [] });
     if (opts.max_groups !== undefined && groups.length > opts.max_groups) {
+      truncated = { ...truncated, groups_truncated: true, groups_total: groups.length };
       groups = groups.slice(0, opts.max_groups);
-      truncated = { ...truncated, groups_truncated: true };
     }
     if (subGroups && opts.max_sub_groups !== undefined && subGroups.length > opts.max_sub_groups) {
       subGroups = subGroups.slice(0, opts.max_sub_groups);
@@ -418,10 +419,21 @@ function grouped(props: Map<string, PropertyDef>, ordered: { row: QueryRow; cont
 }
 
 /**
- * Per-group paging (board columns, F23): the first `perGroup` entries of each group, in group
- * order, and each group's `next_cursor` (`cursor(key, offset)`) when it holds more, else null.
+ * The entries each group of a `per_group` read answers: the asked size, made smaller so that all
+ * `groups` together stay within MAX_PER_GROUP_ROWS (P5-R84), and at least 1 (`groups` is at most
+ * MAX_GROUPS, so the answer stays within the cap).
  */
-export function pagePerGroup(result: QueryResult, perGroup: number, cursor: (key: string, offset: number) => string): { entries: QueryEntry[]; groups: Group[] } {
+export function perGroupSize(perGroup: number, groups: number): number {
+  return Math.max(1, Math.min(perGroup, Math.floor(MAX_PER_GROUP_ROWS / Math.max(1, groups))));
+}
+
+/**
+ * Per-group paging (board columns, F23): the first `perGroupSize(perGroup, groups)` entries of each
+ * group, in group order, and each group's `next_cursor` (`cursor(key, offset)`) when it holds
+ * more, else null.
+ */
+export function pagePerGroup(result: QueryResult, asked: number, cursor: (key: string, offset: number) => string): { entries: QueryEntry[]; groups: Group[] } {
+  const perGroup = perGroupSize(asked, result.groups?.length ?? 0);
   const seen = new Map<string, number>();
   const entries: QueryEntry[] = [];
   for (const e of result.entries) {

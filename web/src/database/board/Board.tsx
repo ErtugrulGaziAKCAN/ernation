@@ -433,6 +433,12 @@ export function Board(props: {
               />
             );
           })}
+          {state.groupsTruncated && (
+            <div className="board-truncated" data-testid="board-groups-truncated" role="note" title={mb.moreGroupsHint}>
+              <div className="board-hidden-title">{mb.moreGroups(Math.max(0, (state.groupsTotal ?? columns.length) - columns.length))}</div>
+              <p className="board-truncated-hint">{mb.moreGroupsHint}</p>
+            </div>
+          )}
           {hiddenKeys.length > 0 && (
             <div className="board-hidden" data-testid="board-hidden-groups">
               <div className="board-hidden-title">{mb.hiddenGroups}</div>

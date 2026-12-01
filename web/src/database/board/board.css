@@ -273,6 +273,16 @@
   padding: 8px;
   color: var(--text-secondary);
 }
+.board-truncated {
+  flex: none;
+  width: var(--board-col-small);
+  padding: 8px;
+  color: var(--text-secondary);
+}
+.board-truncated-hint {
+  margin: 0;
+  font-size: var(--ui-small);
+}
 .board-hidden-title {
   margin-bottom: 6px;
   font-size: var(--ui-small);

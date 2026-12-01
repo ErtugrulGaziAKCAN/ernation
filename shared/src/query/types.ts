@@ -122,6 +122,8 @@ export type QueryResult = {
   calculations?: Record<string, Computed>;
   /** More groups (sub-groups) were left than `max_groups` (`max_sub_groups`): the rest and their rows are cut. */
   groups_truncated?: true;
+  /** With `groups_truncated`: how many groups there were before the cut (of the reader's masked rows, after the view's hidden groups). */
+  groups_total?: number;
   sub_groups_truncated?: true;
 };
 
@@ -159,6 +161,11 @@ export const MAX_RANGE_DAYS = 62;
 export const MAX_RANGE_PAGE_SIZE = 500;
 /** Rows per group of a board's first read (`per_group`). */
 export const MAX_PER_GROUP = 100;
+/**
+ * Entries one `per_group` read may answer across all its groups (P5-R84, F4): the per-group size
+ * shrinks to fit (`perGroupSize`), and such a read caps its groups at MAX_GROUPS unless it asks fewer.
+ */
+export const MAX_PER_GROUP_ROWS = 500;
 
 export const MAX_FILTER_DEPTH = 3;
 export const MAX_CONDITIONS = 100;

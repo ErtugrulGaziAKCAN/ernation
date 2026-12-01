@@ -301,6 +301,75 @@ describe('per-group paging', () => {
   });
 });
 
+describe('per-group caps on large databases (P5-R84)', () => {
+  // One 10k-row database grouped three ways that each make many groups: a relation to a 300-row
+  // database, a date by day (700 days) and the exact title (10k titles). Every per_group read
+  // answers at most MAX_PER_GROUP_ROWS (500) rows and at most MAX_GROUPS (200) groups, and says how
+  // many groups there were; each column still pages on by its own cursor.
+  let db = '';
+  let projeler = '';
+  let proje = '';
+  let tarih = '';
+  let hiddenRow = '';
+  beforeAll(async () => {
+    projeler = (await newDb(ali, 'Büyük projeler', [], [[bea, 'view']])).id;
+    await bulkRows(projeler, 300);
+    const targets = (await e.DB.prepare('SELECT id FROM pages WHERE parent_id = ? ORDER BY position').bind(projeler).all<{ id: string }>()).results.map((r) => r.id);
+    const made = await newDb(ali, 'On bin satır', [{ name: 'Tarih', type: 'date' }], [[bea, 'view']]);
+    db = made.id;
+    tarih = pid(made.schema, 'Tarih');
+    proje = pid(await ops(ali, db, [{ op: 'add', property: { name: 'Proje', type: 'relation', config: { target: projeler } } }]), 'Proje');
+    const day = (i: number) => new Date(Date.UTC(2025, 0, 1) + (i % 700) * 86_400_000).toISOString().slice(0, 10);
+    await bulkRows(db, 10_000, (i) => ({ [proje]: [targets[i % 300]], [tarih]: { start: day(i), end: null, tz: null } }));
+    // One row only ali sees: bea's answers are those of a database without it.
+    hiddenRow = (await e.DB.prepare(`SELECT id FROM pages WHERE parent_id = ? AND title = 'Satır 0'`).bind(db).first<{ id: string }>())!.id;
+    await ownAcl(hiddenRow, [[ali, 'full']]);
+  }, 120_000);
+
+  type Capped = Answer & { groups_total?: number };
+  const cases: [string, () => Record<string, unknown>, number][] = [
+    ['a relation to a 300-row database', () => ({ group_by: { property: proje } }), 300],
+    ['a date by day', () => ({ group_by: { property: tarih, by: 'day' } }), 700],
+    ['the exact title', () => ({ group_by: { property: 'title', by: 'exact' } }), 10_000],
+  ];
+  for (const [name, by, groups] of cases) {
+    it(`grouped by ${name}: ≤ 500 rows and 200 groups a call, groups_truncated with the total, columns page on`, async () => {
+      const first = await dbQuery<Capped>(ali, db, { ...by(), per_group: 100 });
+      expect(first.rows.length).toBeLessThanOrEqual(500);
+      expect(first.groups).toHaveLength(200);
+      expect(first.groups_truncated).toBe(true);
+      expect(first.groups_total).toBe(groups);
+      const keys = new Set(first.groups!.map((g) => g.key));
+      expect(first.rows.every((r) => keys.has(r.group!))).toBe(true);
+      // A column with more rows than its share pages on by its own cursor, as many as asked.
+      const column = first.groups!.find((g) => g.next_cursor);
+      if (groups < 10_000) {
+        expect(column).toBeDefined();
+        const held = first.rows.filter((r) => r.group === column!.key).length;
+        const next = await dbQuery<Capped>(ali, db, { ...by(), group: column!.key, cursor: column!.next_cursor, page_size: 100 });
+        expect(next.rows.length).toBe(Math.min(100, column!.count - held));
+        expect(next.rows.every((r) => r.group === column!.key)).toBe(true);
+      }
+      // A smaller max_groups is kept; the cap is never over 200.
+      const few = await dbQuery<Capped>(ali, db, { ...by(), per_group: 100, max_groups: 3 });
+      expect(few.groups).toHaveLength(3);
+      expect(few.rows.length).toBeLessThanOrEqual(300);
+      expect(few.groups_total).toBe(groups);
+      expect(await refusal(await queryRaw(ali, db, { ...by(), per_group: 100, max_groups: 201 }))).toEqual({ status: 400, code: 'invalid_request' });
+    }, 60_000);
+  }
+
+  it('a hidden row counts in no group total: bea reads what a database without it gives', async () => {
+    const title = { group_by: { property: 'title', by: 'exact' }, per_group: 100 };
+    const asAli = await dbQuery<Capped>(ali, db, title);
+    const asBea = await dbQuery<Capped>(bea, db, title);
+    expect(asAli.groups_total).toBe(10_000);
+    expect(asBea.groups_total).toBe(9_999);
+    expect(asBea.groups!.some((g) => g.key === 'Satır 0')).toBe(false);
+    expect(asBea.rows.length).toBeLessThanOrEqual(500);
+  }, 60_000);
+});
+
 describe('ids, people', () => {
   it('an ids query answers 500 rows in one call; page_size 101 → invalid_request', async () => {
     const { id: db } = await newDb(ali, 'Beş yüz');
