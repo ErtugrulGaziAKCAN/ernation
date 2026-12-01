@@ -139,7 +139,9 @@ export async function writeContentWithPage(
   input: ContentInput,
 ): Promise<{ edited_at: number; page: PageInfo; level: string }> {
   const checked = checkContentInput(input as unknown as Record<string, unknown>);
-  // Inline database tags: in the same batch, which of their databases are this page's children (F13).
+  // Inline database tags in markdown (an agent's write): in the same batch, which of their databases
+  // are this page's children (F13). Only markdown is filtered: `blocks` come from the app's own
+  // editor actions, and a foreign ref block there only shows the "linked view" prompt (review M4).
   const refs = typeof checked.markdown === 'string' ? refTagIds(checked.markdown) : [];
   const { access, extra } = await pageAccess(
     env.DB,

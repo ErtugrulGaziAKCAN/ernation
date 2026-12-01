@@ -5,8 +5,8 @@ import { subpageEffects, type BlockChange } from '../src/editor/subpage-sync';
 // database, as a subpage block is its page; a linked view block is only a view, whose
 // `linked_views` row goes with it. Only this person's own changes count.
 
-const inline = (databaseId: string) => ({ type: 'database', props: { databaseId, linkId: '' }, children: [] });
-const linked = (databaseId: string, linkId: string) => ({ type: 'database', props: { databaseId, linkId }, children: [] });
+const inline = (databaseId: string) => ({ id: `b-${databaseId}`, type: 'database', props: { databaseId, linkId: '' }, children: [] });
+const linked = (databaseId: string, linkId: string, id = 'b1') => ({ id, type: 'database', props: { databaseId, linkId }, children: [] });
 const para = (children: ReturnType<typeof inline>[] = []) => ({ type: 'paragraph', props: {}, children });
 const ch = (type: BlockChange['type'], block: BlockChange['block'], source = 'local'): BlockChange => ({ type, block, source: { type: source } });
 const none = new Set<string>();
@@ -23,12 +23,19 @@ describe('database blocks in subpageEffects', () => {
     expect(subpageEffects([ch('delete', inline('d1'))], none, none, () => false, () => false).trash).toEqual([]);
   });
 
-  it('deleting a linked block deletes its link row, never the database', () => {
-    expect(subpageEffects([ch('delete', linked('d1', 'l1'))], none, none)).toEqual({ trash: [], restore: [], unlink: ['l1'] });
+  it('deleting a linked block deletes its own link row (named with its block), never the database', () => {
+    expect(subpageEffects([ch('delete', linked('d1', 'l1'))], none, none)).toEqual({ trash: [], restore: [], unlink: [{ link: 'l1', block: 'b1' }] });
     // A move inside the page (deleted and inserted in one change) keeps it.
     expect(subpageEffects([ch('delete', linked('d1', 'l1')), ch('insert', linked('d1', 'l1'))], none, none).unlink).toEqual([]);
     // Another block still showing the link (a copy not rewritten yet) keeps it.
     expect(subpageEffects([ch('delete', linked('d1', 'l1'))], none, none, () => false, () => true, (l) => l === 'l1').unlink).toEqual([]);
+  });
+
+  it('deleting a linked block whose link belongs to another block leaves the link (P5-R77)', () => {
+    const owns = (l: { link: string; block: string }) => !(l.link === 'l1' && l.block === 'copy');
+    expect(subpageEffects([ch('delete', linked('d1', 'l1', 'copy'))], none, none, () => false, () => true, () => false, owns).unlink).toEqual([]);
+    // Undo of a paste is a local delete too: the same rule.
+    expect(subpageEffects([ch('delete', linked('d1', 'l1', 'copy'), 'undo-redo')], none, none, () => false, () => true, () => false, owns).unlink).toEqual([]);
   });
 
   it('a remote change that removes a block causes no write', () => {

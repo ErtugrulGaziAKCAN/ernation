@@ -674,6 +674,10 @@ export async function movePage(
         FROM pages c JOIN ur ON c.parent_id = ur.id AND c.parent_kind IN ('page', 'database'))
       UPDATE pages SET under_row = ur.v FROM ur WHERE pages.id = ur.id AND pages.under_row <> ur.v AND ${MARK}`, p),
   );
+  // A database leaving the pages (to a teamspace or a private section) is a full-page one, as in
+  // Notion: its inline flag goes (Plan 5 Task 10, P5-R78), so a later move under a page links a
+  // subpage block, not an inline database's.
+  if (page.kind === 'database' && parentKind !== 'page') stmts.push(prep(db, `UPDATE databases SET inline = 0 WHERE page_id = ?1 AND inline = 1 AND ${MARK}`, p));
   if (enteringPrivate) {
     stmts.push(
       prep(db, `${SUBTREE} ${changed(`SELECT substr(g.acl_id, 3) AS page_id, 'acl' AS kind, g.principal AS acl_id, ?2 AS actor_id, ?3 AS at

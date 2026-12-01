@@ -1,4 +1,4 @@
-import type { InlineContent, TableContent } from '@ernation/shared';
+import { foldCase, nameOf, type InlineContent, type TableContent } from '@ernation/shared';
 import type { Messages } from '../i18n/tr';
 
 // "Veritabanına dönüştür" on a simple table (Plan 5 Task 10, F14; Notion "Turn into database"):
@@ -10,8 +10,12 @@ import type { Messages } from '../i18n/tr';
 // only after the last one succeeds lets the editor swap the table for the database block; on any
 // failure the new database goes to the trash and the table stays as it was.
 
-/** Rows one import call carries (the server's IMPORT_MAX_ROWS). */
+/** Rows one import call carries at most (the server's IMPORT_MAX_ROWS). */
 export const IMPORT_CHUNK = 200;
+/** One import call's JSON body at most: the server's 60 KB (IMPORT_BODY_BYTES) less a margin (review I3). */
+export const IMPORT_BODY_LIMIT = 58 * 1024;
+/** Characters a property name may have (the server's MAX_NAME_CHARS, `nameOf`). */
+const MAX_NAME = 200;
 /** Rows a table may have to become a database (below its header row). */
 export const MAX_TABLE_ROWS = 1000;
 
@@ -21,6 +25,20 @@ export class TableTooLarge extends Error {
   readonly params = { max: MAX_TABLE_ROWS };
   constructor(m: Messages) {
     super(m.database.inline.tooLarge(MAX_TABLE_ROWS));
+  }
+}
+
+/** A row of the table too large for one import call on its own: nothing is created. */
+export class RowTooLarge extends Error {
+  constructor(m: Messages) {
+    super(m.database.inline.rowTooLarge);
+  }
+}
+
+/** The table changed (or went) while it was being converted: the new database goes, the table stays (review I4). */
+export class TableChanged extends Error {
+  constructor(m: Messages) {
+    super(m.database.inline.tableChanged);
   }
 }
 
@@ -56,10 +74,15 @@ export function tableToDatabase(table: TableContent, m: Messages): { properties:
   const taken = new Set<string>();
   const properties: TableProperty[] = [];
   for (let c = 0; c < width; c++) {
-    const raw = plain(cellContent(head?.cells[c])) || m.database.inline.column(c + 1);
+    // As the server cleans names (`nameOf`: NFC, invisible characters out, at most 200 characters),
+    // so the names sent are the names kept (review I2).
+    const raw = nameOf(plain(cellContent(head?.cells[c]))) || m.database.inline.column(c + 1);
     let name = raw;
-    for (let n = 2; taken.has(name.toLocaleLowerCase('tr')); n++) name = `${raw} ${n}`;
-    taken.add(name.toLocaleLowerCase('tr'));
+    for (let n = 2; taken.has(foldCase(name)); n++) {
+      const suffix = ` ${n}`;
+      name = `${Array.from(raw).slice(0, MAX_NAME - suffix.length).join('').trimEnd()}${suffix}`;
+    }
+    taken.add(foldCase(name));
     properties.push({ name, type: c === 0 ? 'title' : 'rich_text' });
   }
   const rows = body.map((r): TableRow => {
@@ -84,30 +107,69 @@ export type ConvertDeps = {
   progress(done: number, total: number): void;
 };
 
+type ImportRow = { title: string; values?: Record<string, unknown> };
+const bytes = (v: unknown) => new TextEncoder().encode(JSON.stringify(v)).byteLength;
+/** `{"rows":[` … `]}` around the rows. */
+const BODY_FRAME = bytes({ rows: [] });
+
+/** Rows as import calls: at most IMPORT_CHUNK rows and IMPORT_BODY_LIMIT bytes of body each (review I3). */
+export function importChunks(rows: ImportRow[], maxRows = IMPORT_CHUNK, maxBytes = IMPORT_BODY_LIMIT): ImportRow[][] {
+  const out: ImportRow[][] = [];
+  let chunk: ImportRow[] = [];
+  let size = BODY_FRAME;
+  for (const r of rows) {
+    const add = bytes(r) + (chunk.length ? 1 : 0);
+    if (chunk.length && (chunk.length >= maxRows || size + add > maxBytes)) {
+      out.push(chunk);
+      chunk = [];
+      size = BODY_FRAME;
+    }
+    chunk.push(r);
+    size += bytes(r) + (chunk.length > 1 ? 1 : 0);
+  }
+  if (chunk.length) out.push(chunk);
+  return out;
+}
+
+/** The rows keyed by the property ids at the same positions (the title is position 0; review I2). */
+function keyed(properties: TableProperty[], rows: TableRow[], ids: string[]): ImportRow[] {
+  const at = new Map(properties.map((p, i) => [p.name, i]));
+  return rows.map((r) => {
+    const values = Object.fromEntries(Object.entries(r.values).flatMap(([name, v]) => (ids[at.get(name)!] ? [[ids[at.get(name)!]!, v]] : [])));
+    return Object.keys(values).length ? { title: r.title, values } : { title: r.title };
+  });
+}
+
 /**
- * Turns `table` into a database: creates it, imports its rows chunk by chunk, then `swap(db)`
- * replaces the table (the editor's one transaction). Throws (after trashing the new database)
- * when any step fails; the table is never touched then. The new database's id.
+ * Turns `table` into a database: creates it, imports its rows call by call (≤ 200 rows and ≤ 58 KB
+ * each, one after another), then `swap(db)` replaces the table (the editor's one transaction; it
+ * throws TableChanged when the table changed meanwhile). Throws, after trashing the new database,
+ * when any step (the swap too) fails; the table is never touched then. A row too large for a call
+ * of its own refuses before anything is created. The new database's id.
  */
 export async function convertTable(table: TableContent, m: Messages, deps: ConvertDeps, swap: (db: string) => void): Promise<string> {
   const { properties, rows } = tableToDatabase(table, m);
+  // Property ids are 8 characters: sized with stand-ins, a row that fits no call is known now.
+  const stand = properties.map((_, i) => (i === 0 ? 'title' : `p${String(i).padStart(7, '0')}`));
+  if (importChunks(keyed(properties, rows, stand), 1).some((c) => bytes({ rows: c }) > IMPORT_BODY_LIMIT)) throw new RowTooLarge(m);
   const [title, ...rest] = properties;
   const made = await deps.createDatabase({ title_name: title!.name, properties: rest.map((p) => ({ name: p.name, type: p.type })) });
-  const ids = new Map(made.schema.properties.map((p) => [p.name, p.id]));
   try {
+    // The server keeps the order it was given: the title first, then the columns.
+    const ids = made.schema.properties.map((p) => p.id);
+    if (ids.length !== properties.length) throw new Error(m.unexpected);
+    const calls = importChunks(keyed(properties, rows, ids));
+    let done = 0;
     deps.progress(0, rows.length);
-    for (let at = 0; at < rows.length; at += IMPORT_CHUNK) {
-      const chunk = rows.slice(at, at + IMPORT_CHUNK).map((r) => {
-        const values = Object.fromEntries(Object.entries(r.values).flatMap(([name, v]) => (ids.has(name) ? [[ids.get(name)!, v]] : [])));
-        return Object.keys(values).length ? { title: r.title, values } : { title: r.title };
-      });
+    for (const chunk of calls) {
       await deps.importRows(made.id, chunk);
-      deps.progress(Math.min(rows.length, at + IMPORT_CHUNK), rows.length);
+      done += chunk.length;
+      deps.progress(done, rows.length);
     }
+    swap(made.id);
   } catch (e) {
     await deps.trash(made.id).catch(() => undefined);
     throw e;
   }
-  swap(made.id);
   return made.id;
 }

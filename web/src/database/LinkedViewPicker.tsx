@@ -1,7 +1,7 @@
 import { normalizeForSearch } from '@ernation/shared';
 import { Table2 } from 'lucide-react';
-import { useMemo, useState } from 'react';
-import type { TreePage } from '../api';
+import { useEffect, useMemo, useState } from 'react';
+import { api, type TreePage } from '../api';
 import { useT } from '../i18n';
 import { PageIcon } from '../page/PageIcon';
 import type { Model } from '../shell/tree-model';
@@ -9,10 +9,21 @@ import { Popover, type Anchor } from '../ui/Popover';
 
 // "/Bağlantılı görünüm" (Plan 5 Task 10, Notion "Linked view of database"): "Bir veritabanı
 // seçin", the databases this person can see (the sidebar tree's), filtered by title as they type
-// (folded case and Turkish letters); ↑/↓ and Enter work from the search box. The pick becomes a
-// linked view block of that database (POST /api/linked-views, actions.ts).
+// (folded case and Turkish letters); ↑/↓ and Enter work from the search box. A database the tree
+// does not hold (one below a row page) is reached by pasting its address or id: it is read and
+// offered when this person can see it (review M9). The pick becomes a linked view block of that
+// database (POST /api/linked-views, actions.ts).
 
 const MAX_SHOWN = 50;
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/** The page id in a pasted ErNation address (`…/p/<id>`, with or without a view or anchor) or a bare id; null otherwise. */
+export function pastedPageId(text: string): string | null {
+  const t = text.trim();
+  if (UUID.test(t)) return t.toLowerCase();
+  const m = /\/p\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})(?:[/?#]|$)/i.exec(t);
+  return m ? m[1]!.toLowerCase() : null;
+}
 
 export function LinkedViewPicker({ anchor, model, onPick, onClose }: { anchor: Anchor; model: Model; onPick: (db: TreePage) => void; onClose: () => void }) {
   const m = useT();
@@ -23,8 +34,25 @@ export function LinkedViewPicker({ anchor, model, onPick, onClose }: { anchor: A
     () => [...model.byId.values()].filter((p) => p.kind === 'database').sort((a, b) => (a.title || m.untitled).localeCompare(b.title || m.untitled, 'tr')),
     [model, m],
   );
+  // A pasted address of a database the tree does not hold: read it (it shows only when visible).
+  const pasted = pastedPageId(q);
+  const [outside, setOutside] = useState<TreePage | null>(null);
+  useEffect(() => {
+    setOutside(null);
+    if (!pasted || model.byId.has(pasted)) return;
+    let live = true;
+    api.database(pasted).then(
+      (d) => live && setOutside({ id: d.id, title: d.title, icon: d.icon, kind: 'database' } as TreePage),
+      () => undefined,
+    );
+    return () => {
+      live = false;
+    };
+  }, [pasted, model]);
   const needle = normalizeForSearch(q.trim());
-  const shown = (needle ? all.filter((p) => normalizeForSearch(p.title || m.untitled).includes(needle)) : all).slice(0, MAX_SHOWN);
+  const shown = pasted
+    ? [...(model.byId.get(pasted)?.kind === 'database' ? [model.byId.get(pasted)!] : []), ...(outside ? [outside] : [])]
+    : (needle ? all.filter((p) => normalizeForSearch(p.title || m.untitled).includes(needle)) : all).slice(0, MAX_SHOWN);
   const pick = (p: TreePage | undefined) => {
     if (!p) return;
     onClose();

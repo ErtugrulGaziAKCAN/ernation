@@ -693,7 +693,7 @@ export async function duplicatePages(
     ).bind(JSON.stringify([...externalIds]), by.id),
     d1.prepare('SELECT shard, bytes, full_bytes FROM file_shards'),
     // The linked views of the copied bodies (F16): each copy gets its own, with a new id.
-    d1.prepare(`SELECT id, host_id, database_id, length(CAST(views AS BLOB)) AS bytes FROM linked_views WHERE host_id IN (SELECT value FROM json_each(?1))`)
+    d1.prepare(`SELECT id, host_id, database_id, length(CAST(views AS BLOB)) AS bytes FROM linked_views WHERE host_id IN (SELECT value FROM json_each(?1)) AND deleted_at IS NULL`)
       .bind(JSON.stringify(sub.filter((p) => p.kind !== 'database').map((p) => p.id))),
   ]);
   const links = (second[3]?.results ?? []) as { id: string; host_id: string; database_id: string; bytes: number }[];

@@ -7,6 +7,7 @@ import { usePageState } from '../../page/page-state';
 import { toast } from '../../ui/toast';
 import { editorHost, type AnyEditor } from '../actions';
 import { noteInlineHost } from '../subpage-sync';
+import { noteBlockSource } from '../database-blocks';
 
 // A database inside a page's body (Plan 5 Task 10, Notion "inline database" and "linked view of
 // database"). Props `databaseId` and `linkId`:
@@ -53,6 +54,23 @@ function useNear(el: React.RefObject<HTMLElement | null>, margin = '400px'): boo
   return near;
 }
 
+/** The view a reader last picked in a database block (per block, this browser; review M9). */
+const viewKey = (blockId: string) => `ern:block-view:${blockId}`;
+function savedView(blockId: string): string | null {
+  try {
+    return localStorage.getItem(viewKey(blockId));
+  } catch {
+    return null;
+  }
+}
+function saveView(blockId: string, viewId: string) {
+  try {
+    localStorage.setItem(viewKey(blockId), viewId);
+  } catch {
+    // Storage blocked: the block opens on its first view next time.
+  }
+}
+
 /** Sets this block's `linkId` (one editor transaction), when the block is still there. */
 function setLink(editor: AnyEditor, blockId: string, linkId: string) {
   if (editor.getBlock(blockId)) editor.updateBlock(blockId, { props: { linkId } } as never);
@@ -71,13 +89,15 @@ function DatabaseBlock({ block, editor }: { block: BlockLike; editor: AnyEditor 
   const [source, setSource] = useState<{ seen: SourceSeen | null; failure: unknown } | null>(null);
   const [busy, setBusy] = useState(false);
   const [fallback, setFallback] = useState(false);
+  // Moves when a soft-deleted link of this block came back under the same id: the view reads it again.
+  const [epoch, setEpoch] = useState(0);
   const tried = useRef<string | null>(null);
 
   // A new source (the block now shows another database or link): read afresh.
   useEffect(() => {
     setSource(null);
     setFallback(false);
-  }, [databaseId, linkId]);
+  }, [databaseId, linkId, epoch]);
 
   const seen = source?.seen ?? null;
   const missing = !!linkId && source?.failure instanceof ApiError && source.failure.status === 404;
@@ -86,8 +106,17 @@ function DatabaseBlock({ block, editor }: { block: BlockLike; editor: AnyEditor 
   const rewrite = (foreign || missing) && canEdit;
 
   useEffect(() => {
-    if (!linkId && seen?.info.in_page && host) noteInlineHost(databaseId, host);
-  }, [linkId, seen, databaseId, host]);
+    // An off-tree inline database is this page's child only as its read says (review M1).
+    if (!linkId && seen && host) noteInlineHost(databaseId, seen.info.in_page ? host : null);
+    // What the block menu may offer (review M7): only what this read showed.
+    noteBlockSource(
+      block.id,
+      seen
+        ? { database: databaseId, inPage: !!seen.info.in_page, level: seen.info.level, ownLink: linkId ? !!seen.link && seen.link.host === host && seen.link.block === block.id : null }
+        : null,
+    );
+  }, [linkId, seen, databaseId, host, block.id]);
+  useEffect(() => () => noteBlockSource(block.id, null), [block.id]);
 
   // The copy is made once per (block, source link); concurrent openers get the same row back.
   useEffect(() => {
@@ -96,7 +125,13 @@ function DatabaseBlock({ block, editor }: { block: BlockLike; editor: AnyEditor 
     setBusy(true);
     api.linkedViews
       .create({ host, block: block.id, database: databaseId, copy_from: linkId })
-      .then((link) => setLink(editor, block.id, link.id))
+      .then((link) => {
+        // This block's own row came back (undo, a cut pasted here; P5-R77): read it again.
+        if (link.id === linkId) {
+          tried.current = null;
+          setEpoch((n) => n + 1);
+        } else setLink(editor, block.id, link.id);
+      })
       .catch((e: unknown) => {
         // The database is hidden from this person: the block says so (no access), nothing else.
         if (!(e instanceof ApiError && e.status === 404)) toast(errorText(e));
@@ -145,10 +180,12 @@ function DatabaseBlock({ block, editor }: { block: BlockLike; editor: AnyEditor 
   else {
     body = (
       <DatabaseView
-        key={`${databaseId}:${linkId}`}
+        key={`${databaseId}:${linkId}:${epoch}`}
         db={databaseId}
         link={linkId || undefined}
         embedded
+        initialView={savedView(block.id)}
+        onView={(id) => saveView(block.id, id)}
         // Someone who may not copy a foreign link sees it read-only (F15).
         block={{ host, block: block.id, canEdit: canEdit && !foreign }}
         onSource={(s, failure) => setSource({ seen: s, failure })}

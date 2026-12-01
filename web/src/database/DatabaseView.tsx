@@ -72,6 +72,8 @@ export function DatabaseView({
   readOnlyViews = false,
   onSource,
   override = null,
+  initialView = null,
+  onView,
 }: {
   db: string;
   link?: string;
@@ -80,12 +82,15 @@ export function DatabaseView({
   readOnlyViews?: boolean;
   onSource?: (seen: SourceSeen | null, failure: unknown) => void;
   override?: ReactNode;
+  /** Embedded: the view shown first (the block's last pick), and where a pick is kept (review M9). */
+  initialView?: string | null;
+  onView?: (viewId: string) => void;
 }) {
   const m = useT();
   const ctx = useCellCtx();
   const detail = usePageState(embedded ? null : db).detail;
   const route = useRoute();
-  const [localView, setLocalView] = useState<string | null>(null);
+  const [localView, setLocalView] = useState<string | null>(initialView);
   const routeView = embedded ? localView : route.name === 'page' && route.pageId === db ? (route.view ?? null) : null;
   // What the source read answered (the block's gate) and why it failed (a 404 shows as no access).
   const [seen, setSeen] = useState<SourceSeen | null>(null);
@@ -224,7 +229,11 @@ export function DatabaseView({
     if (embedded || !v || v.open_in === 'full') return openPage(rowId);
     navigate(`/p/${db}?v=${encodeURIComponent(v.id)}&peek=${encodeURIComponent(rowId)}`);
   };
-  const selectView = (id: string) => (embedded ? setLocalView(id) : navigate(`/p/${db}?v=${encodeURIComponent(id)}`, { replace: true }));
+  const selectView = (id: string) => {
+    if (!embedded) return navigate(`/p/${db}?v=${encodeURIComponent(id)}`, { replace: true });
+    setLocalView(id);
+    onView?.(id);
+  };
   const { shown: properties } = viewProperties(info.schema.properties, state.view);
   const searching = state.search.trim() !== '';
 

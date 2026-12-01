@@ -392,8 +392,9 @@ export const api = {
       request<{ link: LinkedViews; database: DatabaseInfo }>('GET', `/api/linked-views/${id}?database=${encodeURIComponent(database)}`),
     create: (input: { host: string; block: string; database: string; copy_from?: string }) => request<{ link: LinkedViews }>('POST', '/api/linked-views', input).then((r) => r.link),
     update: (id: string, ops: ViewOp[]) => request<{ views: StoredView[]; version: number }>('PATCH', `/api/linked-views/${id}`, { ops }),
-    /** A linked view block deleted in the editor takes its row along (Plan 5 Task 10, F15). */
-    remove: (id: string) => request<{ ok: true }>('DELETE', `/api/linked-views/${id}`),
+    /** A linked view block deleted in the editor soft-deletes its own row: only the row of that block on that page (P5-R77). */
+    remove: (id: string, at: { block: string; host: string }) =>
+      request<{ ok: true }>('DELETE', `/api/linked-views/${id}?block=${encodeURIComponent(at.block)}&host=${encodeURIComponent(at.host)}`),
   },
   rowProperties: (id: string, opts: { tz?: string; locale?: 'tr' | 'en' } = {}) =>
     request<RowProperties>('GET', `/api/pages/${id}/properties?${new URLSearchParams(Object.entries(opts).filter(([, v]) => !!v) as [string, string][])}`),

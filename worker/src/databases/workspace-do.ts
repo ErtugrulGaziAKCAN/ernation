@@ -97,6 +97,7 @@ export class Workspace extends DurableObject {
     }
     // Row imports of the last hour, per person, with the D1 rows each wrote (IMPORT_ROWS_PER_HOUR).
     ctx.storage.sql.exec('CREATE TABLE IF NOT EXISTS import_log (actor TEXT NOT NULL, at INTEGER NOT NULL, rows INTEGER NOT NULL)');
+    ctx.storage.sql.exec('CREATE INDEX IF NOT EXISTS import_log_actor_at ON import_log (actor, at)');
   }
 
   /**
@@ -338,9 +339,9 @@ export class Workspace extends DurableObject {
     return this.lock(() => createLinkedView(this.d1, by, input));
   }
 
-  /** DELETE /api/linked-views/:id (views.ts): a linked view block deleted in the editor takes its row along (F15). */
-  deleteLinkedView(by: Caller, linkId: string): Promise<DbResult<string>> {
-    return this.lock(() => deleteLinkedView(this.d1, by, linkId));
+  /** DELETE /api/linked-views/:id (views.ts): a linked view block deleted in the editor soft-deletes its own row (F15, P5-R77). */
+  deleteLinkedView(by: Caller, linkId: string, at: { block: string; host: string }): Promise<DbResult<string>> {
+    return this.lock(() => deleteLinkedView(this.d1, by, linkId, at));
   }
 
   /**

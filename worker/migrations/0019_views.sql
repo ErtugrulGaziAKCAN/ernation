@@ -4,7 +4,9 @@
 -- Workspace DO. View writes move their own counters (F7): `databases.views_version` for a
 -- database's views, `linked_views.version` for a link's; never `databases.version` (rows) or
 -- `schema_version` (schema). `inline` marks a database shown inside a page's body, `layout` holds
--- its row page layout (Task 9).
+-- its row page layout (Task 9). A link deleted with its block is soft-deleted (`deleted_at`, Task 10
+-- P5-R77): bringing the block back (undo, cut and paste) revives it with its settings; the weekly
+-- cleanup purges it a day later.
 CREATE TABLE linked_views (
   id TEXT PRIMARY KEY,            -- UUID v4; the database block's linkId
   host_id TEXT NOT NULL,          -- the page whose body holds the block
@@ -14,7 +16,8 @@ CREATE TABLE linked_views (
   version INTEGER NOT NULL DEFAULT 0,
   created_by TEXT NOT NULL,
   created_at INTEGER NOT NULL,
-  edited_at INTEGER NOT NULL
+  edited_at INTEGER NOT NULL,
+  deleted_at INTEGER              -- set when its block was deleted; null while live
 );
 CREATE UNIQUE INDEX linked_views_host_block ON linked_views (host_id, block_id);
 CREATE INDEX linked_views_database ON linked_views (database_id);

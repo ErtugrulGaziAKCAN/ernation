@@ -14,6 +14,8 @@ const { watch, errors, unexpected } = createWatch([
   // A database the member cannot see (Review Focus 4): its block reads it and shows no access.
   /^member 404 GET \/api\/linked-views\/[0-9a-f-]{36}$/,
   /^member 404 GET \/api\/databases\/[0-9a-f-]{36}$/,
+  // A member who may edit the page asks for a link of their own for the hidden database's block: refused as missing.
+  /^member 404 POST \/api\/linked-views$/,
   // A deleted link read back to prove it is gone.
   /^owner 404 GET \/api\/linked-views\/[0-9a-f-]{36}$/,
 ]);
@@ -198,6 +200,74 @@ test('a member who cannot see the database sees "Erişiminiz olmayan bir veritab
   await expect(block).not.toContainText('Gizli maaşlar');
   await expect(block.getByTestId('db-table')).toHaveCount(0);
   expect(await block.innerHTML()).not.toContain(secret.page.id);
+  // A member who may edit the page sees the same, and nothing of it is written (review M10).
+  await shareWith(host, 'edit');
+  await open(member, host);
+  await expect(dbBlocks(member).getByTestId('db-no-access')).toHaveText('Erişiminiz olmayan bir veritabanı', { timeout: 15_000 });
+  await expect(dbBlocks(member)).not.toContainText('Gizli maaşlar');
+  expect((await databaseBlocks(host))[0]!.props.linkId).toBe(link.link.id);
+});
+
+test("undo of a deleted linked block brings back its own view settings (P5-R77)", async () => {
+  const host = await newPage('Geri alınan bağlantı');
+  const made = await apiIn<{ link: Link }>(owner, 'POST', '/api/linked-views', { host, block: crypto.randomUUID(), database: views });
+  await apiIn(owner, 'PATCH', `/api/linked-views/${made.link.id}`, { ops: [{ op: 'update', id: made.link.views[0]!.id, patch: { name: 'Saklanan görünüm' } }] });
+  await apiIn(owner, 'PUT', `/api/pages/${host}/content`, {
+    mode: 'replace',
+    blocks: [
+      { type: 'paragraph', content: [{ type: 'text', text: 'Üst satır', styles: {} }] },
+      { id: made.link.block, type: 'database', props: { databaseId: views, linkId: made.link.id } },
+    ],
+  });
+  await open(owner, host);
+  await expect(dbBlocks(owner).getByTestId('db-embed-title')).toHaveText('Saklanan görünüm', { timeout: 15_000 });
+  const menu = await blockMenu(owner, dbBlocks(owner));
+  const deleted = owner.waitForResponse((r) => r.request().method() === 'DELETE' && new URL(r.url()).pathname === `/api/linked-views/${made.link.id}` && r.ok());
+  await menu.getByRole('menuitem', { name: 'Sil' }).click();
+  await deleted;
+  await expect(dbBlocks(owner)).toHaveCount(0);
+  // ⌘Z in the page: the block comes back with its id, and its own row with it.
+  const revived = linksPosted(owner);
+  await bodyOf(owner).getByText('Üst satır').click();
+  await owner.keyboard.press('ControlOrMeta+Z');
+  expect(((await (await revived).json()) as { link: Link }).link.id).toBe(made.link.id);
+  await expect(dbBlocks(owner).getByTestId('db-embed-title')).toHaveText('Saklanan görünüm', { timeout: 15_000 });
+});
+
+test("deleting a copied linked block that still names the source page's link leaves that link (P5-R77)", async () => {
+  const source = await newPage('Kaynak bağlantı sayfası');
+  const copyPage = await newPage('Kopya bağlantı sayfası');
+  const made = await apiIn<{ link: Link }>(owner, 'POST', '/api/linked-views', { host: source, block: crypto.randomUUID(), database: views });
+  await apiIn(owner, 'PATCH', `/api/linked-views/${made.link.id}`, { ops: [{ op: 'update', id: made.link.views[0]!.id, patch: { name: 'Kaynağın ayarı' } }] });
+  // The paste of the source's block: the same props under a new block id.
+  await apiIn(owner, 'PUT', `/api/pages/${copyPage}/content`, {
+    mode: 'replace',
+    blocks: [
+      { type: 'paragraph', content: [{ type: 'text', text: 'Kopya üstü', styles: {} }] },
+      { type: 'database', props: { databaseId: views, linkId: made.link.id } },
+    ],
+  });
+  // The member types in the copy's page (edit_content) but may not give the block a link of its own:
+  // it keeps naming the source's link while they delete it.
+  await shareWith(copyPage, 'edit_content');
+  await shareWith(source, 'view');
+  await shareWith(views, 'view');
+  const writes: string[] = [];
+  const note = (r: { method(): string; url(): string }) => {
+    if (r.method() !== 'GET' && new URL(r.url()).pathname.startsWith('/api/linked-views')) writes.push(`${r.method()} ${new URL(r.url()).pathname}`);
+  };
+  member.on('request', note);
+  await open(member, copyPage);
+  await expect(dbBlocks(member).getByTestId('db-embed-title')).toHaveText('Kaynağın ayarı', { timeout: 15_000 });
+  const menu = await blockMenu(member, dbBlocks(member));
+  await menu.getByRole('menuitem', { name: 'Sil' }).click();
+  await expect(dbBlocks(member)).toHaveCount(0);
+  await expect.poll(async () => (await databaseBlocks(copyPage)).length, { timeout: 10_000 }).toBe(0);
+  member.off('request', note);
+  // Neither a copy nor a delete was asked for: the link is not this block's.
+  expect(writes).toEqual([]);
+  const still = await apiIn<{ link: Link }>(owner, 'GET', `/api/linked-views/${made.link.id}?database=${views}`);
+  expect(still.link.views[0]!.name).toBe('Kaynağın ayarı');
 });
 
 test('deleting the linked block and reloading leaves no link row', async () => {

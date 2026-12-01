@@ -6,7 +6,7 @@ import { toast } from '../ui/toast';
 import { OPEN_SOURCE } from './blocks/source-popup';
 import { carryFiles } from '../page/file-copies';
 import { isChildOf, linksIn, markSubpageLeaving, noteInlineHost } from './subpage-sync';
-import { convertTable, TableTooLarge } from '../database/table-to-database';
+import { convertTable, RowTooLarge, TableChanged, TableTooLarge } from '../database/table-to-database';
 import type { TableContent } from '@ernation/shared';
 import type { ToolbarMenu } from './EditorPopups';
 import type { PastedUrl } from './paste';
@@ -333,6 +333,8 @@ export async function moveBlockTo(editor: AnyEditor, id: string, dest: { id: str
   const own = block.type === 'subpage' ? block.props.pageId : isRefDatabase(block) && isChildOf(String(block.props.databaseId), editorHost(editor)?.pageId) ? block.props.databaseId : null;
   if (typeof own === 'string' && own) {
     const pageId = own;
+    // It lives under the destination now: this page's note of it goes (review M1).
+    if (block.type === 'database') noteInlineHost(pageId, null);
     try {
       await api.movePage(pageId, { kind: 'page', id: dest.id });
     } catch (e) {
@@ -440,6 +442,8 @@ export async function turnTableIntoDatabase(editor: AnyEditor, id: string): Prom
   const block = editor.getBlock(id) as Block | undefined;
   if (!host || !block || block.type !== 'table' || conversion) return;
   const m = messages();
+  // The table as it is now: the swap happens only if it is still exactly this (review I4).
+  const snapshot = JSON.stringify(block.content);
   try {
     await convertTable(
       block.content as TableContent,
@@ -455,14 +459,15 @@ export async function turnTableIntoDatabase(editor: AnyEditor, id: string): Prom
         progress: (done, total) => setConversion({ done, total }),
       },
       (db) => {
-        const next = { type: 'database', props: { databaseId: db, linkId: '' } };
-        if (editor.getBlock(id)) editor.replaceBlocks([id], [next as never]);
-        else editor.insertBlocks([next as never], editor.document[editor.document.length - 1]!, 'after');
+        const now = editor.getBlock(id) as Block | undefined;
+        // Typed into or deleted meanwhile (here or by someone else): nothing of it is lost.
+        if (!now || now.type !== 'table' || JSON.stringify(now.content) !== snapshot) throw new TableChanged(m);
+        editor.replaceBlocks([id], [{ type: 'database', props: { databaseId: db, linkId: '' } } as never]);
       },
     );
     void refreshTree();
   } catch (e) {
-    toast(e instanceof TableTooLarge ? e.message : `${m.database.inline.convertFailed} ${errorText(e)}`);
+    toast(e instanceof TableTooLarge || e instanceof TableChanged || e instanceof RowTooLarge ? e.message : `${m.database.inline.convertFailed} ${errorText(e)}`);
     void refreshTree();
   } finally {
     setConversion(null);

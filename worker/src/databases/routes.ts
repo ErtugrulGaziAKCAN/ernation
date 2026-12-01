@@ -95,7 +95,8 @@ export function databaseStatements(db: D1Database, me: AuthUser, id: string, hos
     db.prepare(
       `SELECT json_object('id', p.id, 'title', p.title, 'icon', p.icon, 'level', ${levelOfRankSql(rankOnPageSql('p', '?2'))},
               'locked', json(CASE WHEN p.locked THEN 'true' ELSE 'false' END), 'inline', json(CASE WHEN d.inline THEN 'true' ELSE 'false' END),
-              'in_page', json(CASE WHEN p.parent_kind = 'page' AND p.parent_id = ?3 THEN 'true' ELSE 'false' END),
+              'in_page', json(CASE WHEN p.parent_kind = 'page' AND p.parent_id = ?3
+                AND EXISTS (SELECT 1 FROM pages hp WHERE hp.id = ?3 AND ${rankOnPageSql('hp', '?2')} > 0) THEN 'true' ELSE 'false' END),
               'trashed', json(CASE WHEN p.trashed_at IS NULL THEN 'false' ELSE 'true' END),
               'schema', json(d.schema), 'views', json(d.views), 'layout', json(d.layout),
               'version', d.version, 'schema_version', d.schema_version, 'views_version', d.views_version) AS j
@@ -201,7 +202,8 @@ databases.post('/:id/rows/import', async (c) => {
 
 databases.get('/:id', async (c) => {
   const me = await requireUser(c);
-  // ?host=<page>: `in_page` says whether the database is that page's child (a database block's host).
+  // ?host=<page>: `in_page` says whether the database is that page's child (a database block's host);
+  // false for a page the caller cannot see, so it never tells a hidden parent apart (review M6).
   const host = c.req.query('host') ?? null;
   return jsonText(c, await databaseBody(c.env.DB, me, c.req.param('id'), host !== null && UUID.test(host) ? host : null));
 });
@@ -307,7 +309,7 @@ databases.post('/:id/query', async (c) => {
   const link = input.link ?? null;
   if (link !== null && (typeof link !== 'string' || !UUID.test(link))) fail(404, 'page_not_found');
   const linkStmt = link === null ? [] : [
-    c.env.DB.prepare(`SELECT l.database_id, ${rankOnPageSql('h', '?2')} AS hr FROM linked_views l JOIN pages h ON h.id = l.host_id WHERE l.id = ?1`).bind(link, me.id),
+    c.env.DB.prepare(`SELECT l.database_id, ${rankOnPageSql('h', '?2')} AS hr FROM linked_views l JOIN pages h ON h.id = l.host_id WHERE l.id = ?1 AND l.deleted_at IS NULL`).bind(link, me.id),
   ];
   const { access, extra } = await pageAccess(c.env.DB, me, id, linkStmt);
   const { page, level } = checkLevel(access, 'view');

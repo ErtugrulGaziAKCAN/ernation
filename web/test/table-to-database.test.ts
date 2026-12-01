@@ -1,6 +1,6 @@
 import type { TableContent } from '@ernation/shared';
 import { describe, expect, it, vi } from 'vitest';
-import { convertTable, IMPORT_CHUNK, tableToDatabase, TableTooLarge } from '../src/database/table-to-database';
+import { convertTable, IMPORT_BODY_LIMIT, IMPORT_CHUNK, importChunks, RowTooLarge, TableChanged, tableToDatabase, TableTooLarge } from '../src/database/table-to-database';
 import { tr } from '../src/i18n/tr';
 
 // "Veritabanına dönüştür" on a simple table (Plan 5 Task 10, F14): the header row (or the first
@@ -54,6 +54,13 @@ describe('tableToDatabase', () => {
     expect(out.rows[0]!.values.Not).toEqual([txt('çok '), txt('önemli', { bold: true })]);
   });
 
+  it('names are cleaned as the server cleans them: invisible characters out, at most 200 characters, dedupe kept within 200 (review I2)', () => {
+    const long = 'Ç'.repeat(230);
+    const out = tableToDatabase(table([['Ad', 'Ro\u200Bl', long, long], ['a', 'b', 'c', 'd']]), tr);
+    expect(out.properties.map((p) => p.name)).toEqual(['Ad', 'Rol', 'Ç'.repeat(200), `${'Ç'.repeat(198)} 2`]);
+    expect(out.properties.every((p) => Array.from(p.name).length <= 200)).toBe(true);
+  });
+
   it('1,001 rows → table_too_large_for_database', () => {
     const rows = [['Ad'], ...Array.from({ length: 1001 }, (_, i) => [`S${i}`])];
     expect(() => tableToDatabase(table(rows), tr)).toThrow(TableTooLarge);
@@ -103,6 +110,63 @@ describe('convertTable', () => {
     expect(swap).toHaveBeenCalledWith('db-1');
     expect(deps.trash).not.toHaveBeenCalled();
     expect(deps.progress.mock.calls.at(-1)).toEqual([1000, 1000]);
+  });
+
+  it('cells go to the property at the same position, whatever name the server kept (review I2)', async () => {
+    const sent: { values?: Record<string, unknown> }[] = [];
+    const deps = {
+      // The server answers names other than those sent (say, cleaned differently): the order is what counts.
+      createDatabase: async () => ({ id: 'db-p', schema: { properties: [{ id: 'title', name: 'X' }, { id: 'p-a', name: 'Y' }, { id: 'p-b', name: 'Z' }] } }),
+      importRows: async (_db: string, list: { values?: Record<string, unknown> }[]) => (sent.push(...list), { created: list.length }),
+      trash: vi.fn(async () => undefined),
+      progress: () => undefined,
+    };
+    await convertTable(table([['Ad', 'Ro\u200Bl', 'Not'], ['Ayşe', 'Tasarım', 'n1']], 1), tr, deps, () => undefined);
+    expect(sent[0]!.values).toEqual({ 'p-a': [txt('Tasarım')], 'p-b': [txt('n1')] });
+  });
+
+  it('a wide table goes in calls of at most 58 KB as well as 200 rows, all of it imported (review I3)', async () => {
+    const wide = [['Ad', 'A', 'B', 'C', 'D'], ...Array.from({ length: 200 }, (_, i) => [`Satır ${i}`, ...['a', 'b', 'c', 'd'].map((c) => `${c}${'ğ'.repeat(40)}`)])];
+    const bodies: number[] = [];
+    let rowsSent = 0;
+    const deps = {
+      createDatabase: async () => ({ id: 'db-w', schema: { properties: ['title', 'pa000001', 'pb000001', 'pc000001', 'pd000001'].map((id, i) => ({ id, name: String(i) })) } }),
+      importRows: async (_db: string, list: unknown[]) => {
+        bodies.push(new TextEncoder().encode(JSON.stringify({ rows: list })).byteLength);
+        rowsSent += list.length;
+        return { created: list.length };
+      },
+      trash: vi.fn(async () => undefined),
+      progress: vi.fn(),
+    };
+    await convertTable(table(wide, 1), tr, deps, () => undefined);
+    expect(bodies.length).toBeGreaterThan(1);
+    expect(Math.max(...bodies)).toBeLessThanOrEqual(IMPORT_BODY_LIMIT);
+    expect(rowsSent).toBe(200);
+    expect(deps.progress.mock.calls.at(-1)).toEqual([200, 200]);
+  });
+
+  it('a row too large for a call of its own refuses before anything is created', async () => {
+    const huge = [['Ad', 'Not'], ['Satır', 'x'.repeat(IMPORT_BODY_LIMIT + 10)]];
+    const deps = { createDatabase: vi.fn(), importRows: vi.fn(), trash: vi.fn(), progress: () => undefined };
+    await expect(convertTable(table(huge, 1), tr, deps as never, () => undefined)).rejects.toBeInstanceOf(RowTooLarge);
+    expect(deps.createDatabase).not.toHaveBeenCalled();
+    expect(importChunks([{ title: 'a' }, { title: 'b' }, { title: 'c' }], 2)).toEqual([[{ title: 'a' }, { title: 'b' }], [{ title: 'c' }]]);
+  });
+
+  it('a swap that throws (the table changed meanwhile, the editor went) trashes the new database (review I4)', async () => {
+    const deps = {
+      createDatabase: async () => ({ id: 'db-s', schema: { properties: [{ id: 'title', name: 'Ad' }] } }),
+      importRows: async (_db: string, list: unknown[]) => ({ created: list.length }),
+      trash: vi.fn(async () => undefined),
+      progress: () => undefined,
+    };
+    await expect(
+      convertTable(table([['Ad'], ['a']], 1), tr, deps, () => {
+        throw new TableChanged(tr);
+      }),
+    ).rejects.toBeInstanceOf(TableChanged);
+    expect(deps.trash).toHaveBeenCalledWith('db-s');
   });
 
   it('a failed chunk trashes the new database and leaves the table', async () => {

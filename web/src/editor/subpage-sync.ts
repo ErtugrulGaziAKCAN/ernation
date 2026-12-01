@@ -3,6 +3,7 @@ import { errorText, messages } from '../i18n';
 import { refreshTree, treeModel } from '../shell/tree-store';
 import { toast } from '../ui/toast';
 import { editorHost, type AnyEditor } from './actions';
+import { blockSource } from './database-blocks';
 
 // Notion parity (F7): a subpage block is its page. Deleting the block in the editor moves the
 // page to the trash; bringing the block back (⌘Z, redo of an undo, a paste of a cut block) restores
@@ -12,10 +13,14 @@ import { editorHost, type AnyEditor } from './actions';
 // (someone else's editor, a server move that unlinks the block, a version restore) never trashes
 // or restores anything, so the server's relinking and this never loop.
 // A block "Taşı" carries to another page leaves through moveBlockTo, which says so first.
-// Plan 5 Task 10 (F13, F15): an inline database's block (a `database` block with no link) is its
-// database in the same way; deleting a linked view block deletes its `linked_views` row.
+// Plan 5 Task 10 (F13, F15, P5-R77): an inline database's block (a `database` block with no link)
+// is its database in the same way; deleting a linked view block soft-deletes its own
+// `linked_views` row (named by link, block and page: a pasted copy still naming another page's
+// link deletes nothing), and the block coming back revives it (blocks/database.tsx).
 
-type ChangedBlock = { type: string; props: Record<string, unknown>; children?: ChangedBlock[] };
+type ChangedBlock = { id?: string; type: string; props: Record<string, unknown>; children?: ChangedBlock[] };
+/** A linked view block's link and the block's own id. */
+export type LinkOf = { link: string; block: string };
 /** What BlockNote's onChange reports (`getChanges()`), as far as this needs it. */
 export type BlockChange = { type: 'insert' | 'delete' | 'update' | 'move'; block: ChangedBlock; source: { type: string } };
 
@@ -37,6 +42,15 @@ export function linksIn(block: ChangedBlock, into: Set<string>): Set<string> {
   return into;
 }
 
+/** The linked view blocks in a block and below it, as (link, block id) pairs keyed `link block`. */
+function linkBlocksIn(block: ChangedBlock, into: Map<string, LinkOf>): Map<string, LinkOf> {
+  if (block.type === 'database' && typeof block.props.linkId === 'string' && block.props.linkId && block.id) {
+    into.set(`${block.props.linkId} ${block.id}`, { link: block.props.linkId, block: block.id });
+  }
+  for (const c of block.children ?? []) linkBlocksIn(c, into);
+  return into;
+}
+
 /**
  * The pages one editor change trashes and restores: subpage blocks this person deleted (not
  * inserted again in the same change, which is a move inside the page) are trashed, unless their
@@ -52,26 +66,28 @@ export function subpageEffects(
   childHere: (pageId: string) => boolean = () => true,
   /** Whether another linked view block of the page still shows that link (a copy not rewritten yet): its row stays. */
   linkStill: (linkId: string) => boolean = () => false,
-): { trash: string[]; restore: string[]; unlink: string[] } {
+  /** False when the block's read showed its link belongs to another page or block (a pasted copy): its row is not this block's to delete (P5-R77). */
+  ownsLink: (l: LinkOf) => boolean = () => true,
+): { trash: string[]; restore: string[]; unlink: LinkOf[] } {
   const deleted = new Set<string>();
   const inserted = new Set<string>();
-  const linksGone = new Set<string>();
-  const linksBack = new Set<string>();
+  const linksGone = new Map<string, LinkOf>();
+  const linksBack = new Map<string, LinkOf>();
   for (const c of changes) {
     if (c.source.type === 'yjs-remote') continue;
     if (c.type === 'delete') {
       subpagesIn(c.block, deleted);
-      linksIn(c.block, linksGone);
+      linkBlocksIn(c.block, linksGone);
     } else if (c.type === 'insert') {
       subpagesIn(c.block, inserted);
-      linksIn(c.block, linksBack);
+      linkBlocksIn(c.block, linksBack);
     }
   }
   // Another block of the same page left in the page (a "Çoğalt" copy): the page stays.
   const trash = [...deleted].filter((id) => !inserted.has(id) && !leaving.has(id) && !stillLinked(id) && childHere(id));
   const restore = [...inserted].filter((id) => !deleted.has(id) && trashedHere.has(id));
-  // A deleted linked view block takes its link row along (DELETE /api/linked-views/:id, F15).
-  const unlink = [...linksGone].filter((id) => !linksBack.has(id) && !linkStill(id) && !leaving.has(id));
+  // A deleted linked view block takes its own link row along (DELETE /api/linked-views/:id?block=&host=, F15).
+  const unlink = [...linksGone].filter(([k, l]) => !linksBack.has(k) && !linkStill(l.link) && !leaving.has(l.link) && ownsLink(l)).map(([, l]) => l);
   return { trash, restore, unlink };
 }
 
@@ -89,9 +105,11 @@ export const trashedByBlock = (pageId: string) => trashedHere.has(pageId);
  * never its page (a missed trash is undone by hand; a wrong one is not seen).
  */
 export function isChildOf(pageId: string, hostId: string | undefined): boolean {
-  if (hostId !== undefined && inlineHosts.get(pageId) === hostId) return true;
+  if (hostId === undefined) return false;
   const p = treeModel()?.byId.get(pageId);
-  return hostId !== undefined && p?.parent_kind === 'page' && p.parent_id === hostId;
+  // The tree decides for every page it holds; the blocks' reads only for pages it does not (review M1).
+  if (p) return p.parent_kind === 'page' && p.parent_id === hostId;
+  return inlineHosts.get(pageId) === hostId;
 }
 
 /**
@@ -99,8 +117,10 @@ export function isChildOf(pageId: string, hostId: string | undefined): boolean {
  * F13): a database below a row page is in no tree, yet its block is the database there too.
  */
 const inlineHosts = new Map<string, string>();
-export function noteInlineHost(databaseId: string, hostId: string): void {
-  inlineHosts.set(databaseId, hostId);
+/** `hostId` null: the database is not that page's child (any more): its entry goes. */
+export function noteInlineHost(databaseId: string, hostId: string | null): void {
+  if (hostId) inlineHosts.set(databaseId, hostId);
+  else inlineHosts.delete(databaseId);
 }
 
 /** "Taşı" removes a subpage block it moved (or a linked view block it carried: its link stays for the copy there): not a delete. */
@@ -125,10 +145,12 @@ export function watchSubpageBlocks(editor: AnyEditor): () => void {
       stillLinked,
       (id) => isChildOf(id, host),
       linkStill,
+      (l) => blockSource(l.block)?.ownLink !== false,
     );
-    for (const id of unlink) {
-      // A link already gone (another tab, the weekly cleanup) needs no word; neither does one this person may not delete.
-      api.linkedViews.remove(id).catch((e: unknown) => {
+    for (const l of unlink) {
+      if (!host) break;
+      // A link already gone (another tab, the weekly cleanup), another block's, or one this person may not delete needs no word.
+      api.linkedViews.remove(l.link, { block: l.block, host }).catch((e: unknown) => {
         if (!(e instanceof ApiError && (e.status === 404 || e.status === 403))) toast(errorText(e));
       });
     }

@@ -783,6 +783,8 @@ export const tr = {
       column: (n: number) => `Sütun ${n}`,
       /** `table_too_large_for_database`: checked in the browser before anything is sent (the error table holds only the Worker's codes). */
       tooLarge: (max: number) => `Tablo veritabanına çevrilemeyecek kadar büyük (en çok ${max} satır).`,
+      rowTooLarge: 'Tablonun bir satırı tek seferde aktarılamayacak kadar büyük; tablo yerinde kaldı.',
+      tableChanged: 'Tablo çevrilirken değişti; tablo yerinde kaldı.',
       loading: 'Veritabanı yükleniyor…',
     },
     addRow: 'Yeni',

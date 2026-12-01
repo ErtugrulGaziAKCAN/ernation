@@ -6,6 +6,7 @@ import { errorText } from '../i18n';
 import { refreshTree, treeModel } from '../shell/tree-store';
 import { toast } from '../ui/toast';
 import { isChildOf } from './subpage-sync';
+import { blockSource } from './database-blocks';
 import { useRef, useState, type KeyboardEvent, type ReactNode } from 'react';
 import { normalizeForSearch } from '@ernation/shared';
 import { useT, type Messages } from '../i18n';
@@ -306,20 +307,26 @@ async function toLinkedView(editor: AnyEditor, blockId: string, databaseId: stri
   }
 }
 
+/** Levels that may change a database's placement (`edit` on it). */
+const EDITS: ReadonlySet<string> = new Set(['edit', 'full']);
+
 /** The block menu's database items for `block` on page `host` (Plan 5 Task 10). */
 function databaseActions(editor: AnyEditor, block: Block, host: string, t: Messages['editor']['blockMenu']): Action[] {
   if (block.type === 'table') {
     return [{ key: 'toDatabase', label: t.turnIntoDatabase, icon: <Table2 size={16} />, run: () => void turnTableIntoDatabase(editor, block.id) }];
   }
   if (isRefDatabase(block)) {
+    // Only what the block's own read showed (review M7): nothing before it, or for a hidden database.
+    const seen = blockSource(block.id);
     const db = String(block.props.databaseId);
-    return isChildOf(db, host)
-      ? [{ key: 'toPage', label: t.turnIntoPage, icon: <FileText size={16} />, run: place(db, false) }]
-      : [{ key: 'toLinked', label: t.turnIntoLinked, icon: <Link2 size={16} />, run: () => void toLinkedView(editor, block.id, db, host) }];
+    if (!seen || seen.database !== db) return [];
+    if (seen.inPage) return EDITS.has(seen.level) ? [{ key: 'toPage', label: t.turnIntoPage, icon: <FileText size={16} />, run: place(db, false) }] : [];
+    return [{ key: 'toLinked', label: t.turnIntoLinked, icon: <Link2 size={16} />, run: () => void toLinkedView(editor, block.id, db, host) }];
   }
   if (block.type === 'subpage') {
     const id = String(block.props.pageId ?? '');
-    if (id && treeModel()?.byId.get(id)?.kind === 'database' && isChildOf(id, host)) {
+    const page = id ? treeModel()?.byId.get(id) : undefined;
+    if (page?.kind === 'database' && EDITS.has(page.level) && isChildOf(id, host)) {
       return [{ key: 'toInline', label: t.turnIntoInline, icon: <Table2 size={16} />, run: place(id, true) }];
     }
   }

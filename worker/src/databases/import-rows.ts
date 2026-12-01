@@ -16,8 +16,9 @@ export const IMPORT_BODY_BYTES = 60 * 1024;
 /**
  * D1 rows a person's imports may write in an hour (as DUPLICATE_ROWS_PER_HOUR): a 1,000-row table
  * writes about 9,000 (each row's page and change rows with their index entries;
- * worker/test/import-rows.test.ts), so one such table an hour, and a day's 100,000 is never one
- * person's imports away.
+ * worker/test/import-rows.test.ts), so one such table an hour. An hour's budget is 15 % of the
+ * free plan's 100,000 rows a day; seven busy hours of one person could still reach it (no daily cap:
+ * plain row writes have none either, carried to the final review).
  */
 export const IMPORT_ROWS_PER_HOUR = 15_000;
 

@@ -130,6 +130,56 @@ describe('POST /api/databases/:id/placement', () => {
     expect(await refs(parent)).toEqual([['database', id, '']]);
   });
 
+  it('a locked parent page → 409 page_locked and nothing changes (review M3)', async () => {
+    const { id, parent } = await inlineDb(ali, 'Kilitli üst');
+    await e.DB.prepare('UPDATE pages SET locked = 1 WHERE id = ?').bind(parent).run();
+    const changes = () => e.DB.prepare(`SELECT COUNT(*) AS n FROM changes WHERE page_id = ? AND kind = 'schema'`).bind(id).first<number>('n');
+    const before = await changes();
+    expect(await refusal(await placement(ali, id, false))).toEqual({ status: 409, code: 'page_locked' });
+    expect(await e.DB.prepare('SELECT inline FROM databases WHERE page_id = ?').bind(id).first<number>('inline')).toBe(1);
+    expect(await changes()).toBe(before);
+    expect(await refs(parent)).toEqual([['database', id, '']]);
+  });
+
+  it('a parent the caller cannot see answers 403 whether or not it is in the trash (review M3)', async () => {
+    const parent = await pageFor([[ali, 'full']]);
+    const { id } = await inlineDb(ali, 'Gizli üst', parent);
+    // Bea may edit the database itself (its own grants) but cannot see its parent.
+    await e.DB.batch([
+      e.DB.prepare(`UPDATE pages SET acl_id = 'c:' || id, perm_custom = 1 WHERE id = ?1`).bind(id),
+      e.DB.prepare(`INSERT INTO acl_grants (acl_id, principal, level) VALUES (?, ?, 'full')`).bind(`c:${id}`, `u:${bea.id}`),
+    ]);
+    const live = await refusal(await placement(bea, id, false));
+    await e.DB.prepare('UPDATE pages SET trashed_at = ? WHERE id = ?').bind(Date.now(), parent).run();
+    const trashed = await refusal(await placement(bea, id, false));
+    expect(live).toEqual({ status: 403, code: 'forbidden' });
+    expect(trashed).toEqual(live);
+  });
+
+  it('?host= says in_page only for a host the caller can see (review M6)', async () => {
+    const parent = await pageFor([[ali, 'full']]);
+    const { id } = await inlineDb(ali, 'Görünmeyen ev', parent);
+    await e.DB.batch([
+      e.DB.prepare(`UPDATE pages SET acl_id = 'c:' || id, perm_custom = 1 WHERE id = ?1`).bind(id),
+      e.DB.prepare(`INSERT INTO acl_grants (acl_id, principal, level) VALUES (?, ?, 'view')`).bind(`c:${id}`, `u:${bea.id}`),
+      e.DB.prepare(`INSERT INTO acl_grants (acl_id, principal, level) VALUES (?, ?, 'full')`).bind(`c:${id}`, `u:${ali.id}`),
+    ]);
+    expect((await json(await send('GET', `/api/databases/${id}?host=${parent}`, ali))).database.in_page).toBe(true);
+    expect((await json(await send('GET', `/api/databases/${id}?host=${parent}`, bea))).database.in_page).toBe(false);
+  });
+
+  it('moving an inline database out of the pages clears its inline flag; moved back under a page it gets a subpage block (P5-R78)', async () => {
+    const { id, parent } = await inlineDb(ali, 'Dışarı çıkan');
+    expect((await send('POST', `/api/pages/${id}/move`, ali, { parent: { kind: 'private', id: ali.id } })).status).toBe(200);
+    expect(await e.DB.prepare('SELECT inline FROM databases WHERE page_id = ?').bind(id).first<number>('inline')).toBe(0);
+    await until(async () => (await refs(parent)).length === 0, 3000, 'the block gone');
+    const to = await pageFor([[ali, 'full']]);
+    // Back from the private section into a teamspace page.
+    expect((await send('POST', `/api/pages/${id}/move`, ali, { parent: { kind: 'page', id: to } })).status).toBe(200);
+    await until(async () => (await refs(to)).length === 1, 3000, 'the block in the new page');
+    expect(await refs(to)).toEqual([['subpage', id, '']]);
+  });
+
   it('a placement makes two D1 calls and one room call', async () => {
     const { id } = await inlineDb(ali, 'Sayılan');
     const counted = countingDb(e.DB);

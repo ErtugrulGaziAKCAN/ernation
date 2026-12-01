@@ -56,6 +56,29 @@ describe('cleanupLinkedViews', () => {
     expect(await exists(young.id)).toBe(false);
   });
 
+  it('a link soft-deleted over a day ago is purged; one deleted today stays (its block may still come back)', async () => {
+    const { id: db } = await newDb(ali, 'Kaynak 3');
+    const old = await linkOn(db, true);
+    const recent = await linkOn(db, true);
+    await e.DB.batch([
+      e.DB.prepare('UPDATE linked_views SET deleted_at = ? WHERE id = ?').bind(Date.now() - LINKED_CLEANUP_GRACE_MS - 60_000, old.id),
+      e.DB.prepare('UPDATE linked_views SET deleted_at = ? WHERE id = ?').bind(Date.now(), recent.id),
+    ]);
+    await cleanupLinkedViews(e, Date.now());
+    expect(await exists(old.id)).toBe(false);
+    expect(await exists(recent.id)).toBe(true);
+  });
+
+  it('one run deletes at most its limit (review M8)', async () => {
+    // Whatever earlier tests left is purged first: these three are what the runs find.
+    await cleanupLinkedViews(e, later(), 10_000);
+    const { id: db } = await newDb(ali, 'Kaynak 4');
+    const gone = [await linkOn(db, false), await linkOn(db, false), await linkOn(db, false)];
+    expect(await cleanupLinkedViews(e, later(), 2)).toBe(2);
+    expect((await Promise.all(gone.map((g) => exists(g.id)))).filter(Boolean)).toHaveLength(1);
+    expect(await cleanupLinkedViews(e, later(), 2)).toBe(1);
+  });
+
   it('the job makes one D1 call', async () => {
     const counted = countingDb(e.DB);
     await cleanupLinkedViews({ DB: counted.db }, later());

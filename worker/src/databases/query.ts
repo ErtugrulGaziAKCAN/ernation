@@ -935,7 +935,7 @@ export function queryRows(ctx: RowsCtx, by: Caller, dbId: string, input: unknown
     // An agent's filter values (emails, row addresses) are looked up in the same batch.
     const named = paging.byName ? namedValueStatements(ctx.d1, by, input.filter) : { stmts: [], read: () => ({ emails: new Map(), addresses: new Map() }) };
     // A linked block's view set (the Worker checked the link belongs to this database and the reader sees its host).
-    const linkStmt = paging.link ? [ctx.d1.prepare('SELECT views FROM linked_views WHERE id = ?1 AND database_id = ?2').bind(paging.link, dbId)] : [];
+    const linkStmt = paging.link ? [ctx.d1.prepare('SELECT views FROM linked_views WHERE id = ?1 AND database_id = ?2 AND deleted_at IS NULL').bind(paging.link, dbId)] : [];
     // An agent reads emails only of the people it may list (P4-R65): that set rides in the batch too.
     const pre = [...named.stmts, ...linkStmt, ...(agent ? [listableStatement(ctx.d1, by)] : [])];
     const loaded = await load(ctx, by, [dbId], vis, { acls: known, people: knownPeople, pre });
