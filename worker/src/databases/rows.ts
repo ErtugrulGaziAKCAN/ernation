@@ -295,6 +295,26 @@ export function knownRanks(ranks: Map<string, number>, refs: Refs): Map<string, 
   return out;
 }
 
+/** The ACLs of a database's rows other than its own (a row shared on its own has one). */
+export function rowAclsOf(db: DbCache): string[] {
+  const out = new Set<string>();
+  for (const r of db.rows.values()) if (r.acl_id !== db.page.acl_id) out.add(r.acl_id);
+  return [...out];
+}
+
+/**
+ * The writer's rank on every row ACL of `db`, for neighbour positions taken only from rows they
+ * can see (P5-R49 M1): the read batch's ranks (`known`), the database's own (`own`), then one
+ * lookup for the rest, which only a cold write or a row new to the DO needs.
+ */
+export async function rowRanks(ctx: RowsCtx, by: Caller, db: DbCache, known: ReadonlyMap<string, number>, own: { acl: string; rank: number }): Promise<Map<string, number>> {
+  const out = new Map(known);
+  out.set(own.acl, own.rank);
+  const missing = rowAclsOf(db).filter((a) => !out.has(a));
+  if (missing.length > 0) for (const [a, r] of ranksOf(missing, await aclRanksStatement(ctx.d1, by, missing).all())) out.set(a, r);
+  return out;
+}
+
 export function setUsers(ctx: RowsCtx, r: D1Result | undefined): void {
   ctx.computer.users = new Map(((r?.results ?? []) as { id: string; name: string; email: string }[]).map((u) => [u.id, { name: u.name, email: u.email }]));
   ctx.usersAt.at = Date.now();
@@ -484,9 +504,11 @@ const agentValue =
 
 /**
  * Writes `input` (property id → value; 'title' writes the page title) over `values` of a row of
- * `draft`'s database: per key, other keys untouched. Relations: new targets must be live rows of
- * the relation's database the writer can see (`relation_target_not_found`); targets the writer
- * cannot see stay (they never saw them); `limit: 1` keeps the last id.
+ * `draft`'s database: per key, other keys untouched. Relations: every target written must be a live
+ * row of the relation's database the writer can see, also one the cell already holds: a hidden one
+ * is refused exactly as an unknown id (`relation_target_not_found`), so a write cannot test whether
+ * a hidden page is related (P5-R49 I1); targets the writer cannot see and did not write stay (they
+ * never saw them); `limit: 1` keeps the last id.
  */
 export function applyValues(
   draft: SchemaDraft,
@@ -516,7 +538,6 @@ export function applyValues(
       const written = (value as string[] | null) ?? [];
       const target = prop!.config.target;
       for (const id of written) {
-        if (before.includes(id)) continue;
         const ref = refs.pages.get(id);
         if (!ref || ref.r <= 0 || ref.trashed_at !== null || ref.kind !== 'row' || ref.parent_id !== target) stop(refuse(404, 'relation_target_not_found'));
       }
@@ -675,7 +696,9 @@ export function createRows(ctx: RowsCtx, by: Caller, dbId: string, raw: unknown,
     const refIds = [...idsIn(inputs.flatMap((i) => Object.values(i.values ?? {})), inputs.map((i) => i.after)), ...named.ids];
     const people = opts.agent ? [] : answerPeople(ctx.store, [], refIds);
     const others = refStatements(ctx.d1, by, refIds, undefined, opts.agent ? { addresses: named.addresses } : undefined, people);
-    const { access, others: res, ensured, comp, ranks } = await read(ctx, by, dbId, [dbId], others, answerAcls(ctx.store, [], refIds, ctx.store.get(dbId)?.page.acl_id), {
+    const cachedDb = ctx.store.get(dbId);
+    const acls = [...new Set([...answerAcls(ctx.store, [], refIds, cachedDb?.page.acl_id), ...(cachedDb ? rowAclsOf(cachedDb) : [])])];
+    const { access, others: res, ensured, comp, ranks } = await read(ctx, by, dbId, [dbId], others, acls, {
       users: opts.agent !== undefined,
     });
     if (!access || access.r <= 0 || access.trashed_at !== null) return refuse(404, 'page_not_found');
@@ -691,7 +714,9 @@ export function createRows(ctx: RowsCtx, by: Caller, dbId: string, raw: unknown,
     const txn: Txn = { by, now, guard: CREATE_GUARD, subject: dbId, staged: new Map(), schemas: new Map(), uid: new Map(), ...(opts.pages ? { pages: [] } : {}) };
     const uidProp = db.schema.properties.find((p) => p.type === 'unique_id');
     let nextNum = db.next_unique_id;
-    const keys = [...db.rows.values()].map((r) => r.position).sort();
+    // Neighbours only among the rows the writer can see: a new row's key never hints at a hidden one (P5-R49 M1).
+    const seen = await rowRanks(ctx, by, db, ranks, { acl: db.page.acl_id, rank: access.r });
+    const keys = [...db.rows.values()].filter((r) => (seen.get(r.acl_id) ?? 0) > 0).map((r) => r.position).sort();
     let prevAfter: string | null | undefined | symbol = Symbol('none');
     let prevKey: string | null = null;
     const made: string[] = [];

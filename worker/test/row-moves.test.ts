@@ -1,5 +1,5 @@
 import { env } from 'cloudflare:test';
-import type { Level, Schema } from '@ernation/shared';
+import { between, type Level, type Schema } from '@ernation/shared';
 import { beforeAll, describe, expect, it } from 'vitest';
 import type { Env } from '../src/env';
 import { connectLive, dbHelpers, json, ops, pid, query, refusal, rows } from './db-helpers';
@@ -91,6 +91,44 @@ describe('row moves', () => {
     expect((await query(ali, db)).rows.map((r) => [r.title, r.values[durum]])).toEqual([['A', bitti], ['B', bitti]]);
   });
 
+  it('a move within its own column writes no value and keeps the edit stamps (P5-R49 M2)', async () => {
+    const { id: db, schema } = await newDb(ali, 'Aynı sütun', [
+      { name: 'Etiketler', type: 'multi_select', config: { options: [{ name: 'Kırmızı', color: 'red' }, { name: 'Mavi', color: 'blue' }] } },
+    ], [[bea, 'edit_content']]);
+    const etiket = pid(schema, 'Etiketler');
+    const [k, m] = optionsOf(schema, 'Etiketler').map((o) => o.id) as [string, string];
+    const [a, b] = await rows<Row>(ali, db, [{ title: 'A', values: { [etiket]: [k, m] } }, { title: 'B' }]);
+    const stamps = () => e.DB.prepare('SELECT props, edited_at, edited_by, props_edited_at FROM pages WHERE id = ?').bind(a!.id).first();
+    const before = await stamps();
+    const [out] = await moved(bea, db, [{ id: a!.id, after: b!.id, group: { property: etiket, from: k, to: k } }]);
+    expect(out!.values[etiket]).toEqual([k, m]);
+    expect(await stamps()).toEqual(before);
+    expect(await order(bea, db)).toEqual(['B', 'A']);
+  });
+
+  it('neighbour positions come only from rows the writer can see, for moves and creates (P5-R49 M1)', async () => {
+    const { id: db } = await newDb(ali, 'Gizli komşu', [], [[bea, 'edit_content']]);
+    const [a, h1, b, h2, c, x] = await rows<Row>(ali, db, ['A', 'H1', 'B', 'H2', 'C', 'X'].map((title) => ({ title })));
+    const at = async (id: string, position: string) => e.DB.prepare('UPDATE pages SET position = ? WHERE id = ?').bind(position, id).run();
+    // A 'a0', hidden H1 'a0V', B 'a2', hidden H2 'a2V', C 'a4', X 'a8'.
+    for (const [r, p] of [[a, 'a0'], [h1, 'a0V'], [b, 'a2'], [h2, 'a2V'], [c, 'a4'], [x, 'a8']] as const) await at(r!.id, p);
+    for (const h of [h1, h2]) await ownAcl(h!.id, [[ali, 'full']]);
+    // Without the hidden rows a key between A and B starts with between('a0', 'a2'), and between B and C with between('a2', 'a4').
+    const base = (k: string) => k.slice(0, -4);
+    for (let i = 0; i < 3; i++) {
+      const [out] = await moved(bea, db, [{ id: x!.id, after: a!.id }]);
+      expect(base(out!.position)).toBe(between('a0', 'a2'));
+      expect(out!.position > 'a0V').toBe(true);
+      await at(x!.id, 'a8');
+    }
+    for (let i = 0; i < 3; i++) {
+      const [made] = await rows<Row>(bea, db, [{ title: `Yeni ${i}`, after: b!.id }]);
+      expect(base(made!.position)).toBe(between('a2', 'a4'));
+      expect(made!.position > 'a2V').toBe(true);
+      expect((await send('DELETE', `/api/pages/${made!.id}`, ali)).status).toBe(200);
+    }
+  });
+
   it('moving a multi_select card swaps the tag and keeps the others', async () => {
     const { id: db, schema } = await newDb(ali, 'Etiketli', [
       { name: 'Etiketler', type: 'multi_select', config: { options: [{ name: 'Kırmızı', color: 'red' }, { name: 'Mavi', color: 'blue' }, { name: 'Yeşil', color: 'green' }] } },
@@ -132,6 +170,25 @@ describe('row moves', () => {
     expect(hidden.status).toBe(404);
     expect(JSON.stringify(hidden)).not.toContain(gizli!.id);
     expect(await stored(db)).toEqual(before);
+    // A hidden page the cell already holds answers the same (P5-R49 I1): no test of whether it is related.
+    const [b] = await rows<Row>(ali, db, [{ title: 'B', values: { [proje]: [acik!.id, gizli!.id] } }]);
+    const withHidden = await stored(db);
+    const held = await move(can, db, [{ id: b!.id, after: null, group: { property: proje, from: acik!.id, to: gizli!.id } }]);
+    const notHeld = await move(can, db, [{ id: b!.id, after: null, group: { property: proje, from: acik!.id, to: crypto.randomUUID() } }]);
+    const [heldBody, notHeldBody] = [await held.text(), await notHeld.text()];
+    expect([held.status, heldBody]).toEqual([notHeld.status, notHeldBody]);
+    expect(held.status).toBe(404);
+    expect(await stored(db)).toEqual(withHidden);
+    // The same for a cell write naming the hidden page it already holds, as for an unknown id.
+    const write = (values: unknown[]) => send('PATCH', `/api/pages/${b!.id}/properties`, can, { values: { [proje]: values } });
+    const [w1, w2] = [await write([acik!.id, gizli!.id]), await write([acik!.id, crypto.randomUUID()])];
+    expect([w1.status, await w1.text()]).toEqual([w2.status, await w2.text()]);
+    expect(w1.status).toBe(404);
+    expect(await stored(db)).toEqual(withHidden);
+    // Writing what the writer sees keeps the hidden target, as before.
+    expect((await write([acik!.id])).status).toBe(200);
+    const kept = JSON.parse((await e.DB.prepare('SELECT props FROM pages WHERE id = ?').bind(b!.id).first<string>('props'))!);
+    expect(kept[proje]).toEqual([acik!.id, gizli!.id]);
     // The owner, who sees it, may move the card there; the partner list follows (mirror).
     const [out] = await moved(ali, db, [{ id: a!.id, after: null, group: { property: proje, from: acik!.id, to: gizli!.id } }]);
     expect(out!.values[proje]).toEqual([gizli!.id]);

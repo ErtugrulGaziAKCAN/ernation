@@ -34,12 +34,14 @@ const list = (v: unknown): string[] => (Array.isArray(v) ? v.filter((x): x is st
  * - checkbox: `to === 'true'`;
  * - anything else (dates, numbers, text, formulas, times and authors) cannot be written by a move:
  *   `group_not_writable`.
- * Whether the new value is allowed (an option, a person, a page the writer may name) is the value
- * path's check.
+ * A move within its own group (`from` = `to`) leaves the value as it is, whatever the type: no
+ * rewrite, so no edit stamp and no relation mirror (P5-R49 M2). Whether the new value is allowed
+ * (an option, a person, a page the writer may name) is the value path's check.
  */
 export function groupChange(prop: PropertyDef, by: GroupBy['by'], value: unknown, from: string | null, to: string | null): GroupChange {
   const target = to === '' ? null : to;
   const source = from === '' ? null : from;
+  if (source === target) return { ok: true, value };
   switch (prop.type) {
     case 'select':
       return { ok: true, value: target };

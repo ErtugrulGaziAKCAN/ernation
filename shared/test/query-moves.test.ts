@@ -52,6 +52,17 @@ describe('groupChange', () => {
     expect(groupChange(PROPS.checkbox, undefined, true, 'true', 'false')).toEqual({ ok: true, value: false });
   });
 
+  it('a move within its own group leaves the value untouched (P5-R49 M2)', () => {
+    const tags = ['tag-tasa', 'tag-test'];
+    // Removing and re-adding would reorder the list: the value comes back as the same list.
+    expect(groupChange(PROPS.multi_select, undefined, tags, 'tag-tasa', 'tag-tasa')).toEqual({ ok: true, value: tags });
+    expect(groupChange(PROPS.relation, undefined, ['r1', 'r2'], 'r1', 'r1')).toEqual({ ok: true, value: ['r1', 'r2'] });
+    expect(groupChange(PROPS.people, undefined, [USERS[0].id], '', null)).toEqual({ ok: true, value: [USERS[0].id] });
+    expect(groupChange(PROPS.select, undefined, 'opt-yuks', 'opt-orta', 'opt-orta')).toEqual({ ok: true, value: 'opt-yuks' });
+    // A reorder within a read-only column is no write either.
+    expect(groupChange(PROPS.formula, undefined, { t: 'number', v: 2 }, '2', '2')).toEqual({ ok: true, value: { t: 'number', v: 2 } });
+  });
+
   it('formula, created_time, date and text groups → group_not_writable', () => {
     for (const p of [PROPS.formula, PROPS.created_time, PROPS.date, PROPS.rich_text, PROPS.title, PROPS.number, PROPS.rollup, PROPS.created_by, PROPS.unique_id, PROPS.url] as PropertyDef[]) {
       expect(groupChange(p, undefined, null, null, 'x'), p.type).toEqual(NOT_WRITABLE);

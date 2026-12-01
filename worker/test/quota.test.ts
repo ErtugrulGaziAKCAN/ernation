@@ -377,17 +377,20 @@ describe('D1 rows of database rows (Plan 4 Task 6, spec §12)', () => {
     expect(inside.value.ok).toBe(true);
     const one = await inDo((inst) => inst.moveRows(caller, database, moves(ids.slice(0, 1))));
     expect(one.value.ok).toBe(true);
-    // Measured (spec §12): 50 rows 352 written, 1,863 read; 1 row 9 written, 99 read; 2 D1 calls
+    // Measured (spec §12): 50 rows 352 written, 1,112 read; 1 row 9 written, 83 read; 2 D1 calls
     // each. A moved row writes 7: the row, its position and `pages_rows_dbv` index entries (each an
     // old entry out and a new one in) and its 'row' change with that log's indexes; the database
     // row and the log's sequence are written once. The brief's 50 × 6 would need a moved row
-    // without its change row or its version stamp (the 0018 trigger would then write more). Reads:
-    // the caller's rank on each row, in the read batch and again in the write guard (~17 each).
+    // without its change row or its version stamp (the 0018 trigger would then write more; P5-R48).
+    // Reads (P5-R49 M3; before, 1,863 / 99): the moved rows read once per statement with the rank
+    // once per distinct (ACL, space): the read batch 264, the write guard 265; then the rows'
+    // UPDATE 202 and the 50 change rows 356, both per moved row; `after` rows need no lookup.
     expect(inside.calls).toBe(2);
     expect(one.calls).toBe(2);
     expect(inside.written).toBeLessThanOrEqual(50 * 7 + 2);
     expect(one.written).toBeLessThanOrEqual(9);
-    expect(inside.read).toBeLessThanOrEqual(2000);
+    expect(inside.read).toBeLessThanOrEqual(1150);
+    expect(one.read).toBeLessThanOrEqual(90);
   });
 
   it('a rollup cascade into 500 rows writes one row per changed row plus ≤ 12 (P4-R20)', async () => {
