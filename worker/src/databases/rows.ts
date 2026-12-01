@@ -702,13 +702,14 @@ export type FormRow = { minRank: number; maxLinked: number; row(db: DbCache, ref
  * anyone with `form.minRank` (the SQL guard too, `edit_content` and an unlocked database when the
  * answers add options, F11, P5-R69), changing at most `form.maxLinked` other rows (else 400
  * invalid_property_value naming the relation, nothing written), answered with its id alone.
+ * `maxLinked` (an import): the most other rows the whole call's relations may change, refused alike.
  */
 export function createRows(
   ctx: RowsCtx,
   by: Caller,
   dbId: string,
   raw: unknown,
-  opts: { pages?: boolean; agent?: AgentWrite; form?: FormRow; max?: number; count?: boolean } = {},
+  opts: { pages?: boolean; agent?: AgentWrite; form?: FormRow; max?: number; count?: boolean; maxLinked?: number } = {},
 ): Promise<DbResult<string>> {
   return catching(async () => {
     if (!UUID.test(dbId)) return refuse(404, 'page_not_found');
@@ -790,7 +791,10 @@ export function createRows(
       txn.staged.set(id, { db: dbId, row, insert: true, values: true, title: true });
       if (draft.changed) txn.schemas.set(dbId, draft.schema);
       await stageMirrors(ctx, txn, id, relations);
-      if (opts.form && txn.staged.size - 1 > opts.form.maxLinked) return refuse(400, 'invalid_property_value', { property: linkedOver(relations, opts.form.maxLinked) });
+      // Other rows the call's relations change (two-way partners, staged beside the new rows): a
+      // form's cap per submission, an import's per call (final review M2).
+      const cap = opts.form?.maxLinked ?? opts.maxLinked;
+      if (cap !== undefined && txn.staged.size - made.length - 1 > cap) return refuse(400, 'invalid_property_value', { property: linkedOver(relations, opts.form ? cap : 0) });
       made.push(id);
     }
     if (draft.changed) txn.schemas.set(dbId, draft.schema);
