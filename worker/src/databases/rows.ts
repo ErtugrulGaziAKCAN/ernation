@@ -1064,7 +1064,7 @@ export async function commit(ctx: RowsCtx, txn: Txn, changed: Map<string, Set<st
         out.t = s.row.title;
         out.s = normalizeForSearch(s.row.title);
       }
-      if (before && JSON.stringify(before.computed) !== JSON.stringify(s.row.computed)) out.c = s.row.computed;
+      if (before && JSON.stringify(store.storedComputed(before)) !== JSON.stringify(s.row.computed)) out.c = s.row.computed;
       return [s.row.id, out];
     };
     // Live rows, and rows in the trash whose relation list a mirror changed (P4-R60 I3).

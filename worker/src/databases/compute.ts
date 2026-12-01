@@ -1,6 +1,7 @@
 import {
   compileFormula,
   createTypeEnv,
+  FORMULA_STEP_BUDGET,
   inlineText,
   newEvalCtx,
   parseDateValue,
@@ -26,7 +27,8 @@ import { emailEntry, type CachedRow, type DbCache, type DbCacheStore } from './c
 // Cycles are decided per property: a formula or rollup that can reach itself through the
 // properties it reads (in any database) is a `cycle` error in every row, so rounds never chase a
 // loop. Compiled formulas are cached per (database, property, expression, schema revisions of
-// every database it can read). Each run gets its own step budget (`newEvalCtx`, P4-R51).
+// every database it can read). Each run gets its own step budget (`newEvalCtx`, P4-R51), and every
+// call of the DO shares one total across all its runs (FORMULA_CALL_STEPS, P4-R83).
 
 /** The workspace's time zone when `WORKSPACE_TZ` is unset or not an IANA zone (P4-R60; a settings UI comes later). */
 export const DEFAULT_TZ = 'Europe/Istanbul';
@@ -41,6 +43,15 @@ export function workspaceZone(tz: unknown): string {
     return DEFAULT_TZ;
   }
 }
+/**
+ * Formula steps one Workspace DO call may spend across all its rows and formulas (P4-R83 I1): a
+ * run gets min(FORMULA_STEP_BUDGET, what is left), and a run past it is too_complex without being
+ * evaluated. Measured in workerd (worker/test/formula-budget.test.ts, spec §12): the final review's
+ * regex-compile-heavy probe spends the 5 M in ~2.5 s (~0.5 µs a step), an ordinary list formula in
+ * ~0.15 s (~0.03 µs a step); far inside the DO's 30 s CPU limit. A cold load of 3,000 rows leaves
+ * ~1,600 steps a row, a schema save (every row evaluated twice) ~800.
+ */
+export const FORMULA_CALL_STEPS = 5_000_000;
 /** Rounds of one recompute; past it the rest waits for the next write (logged as DB_RECOMPUTE_ROUNDS). */
 export const MAX_ROUNDS = 10;
 /** Compiled formulas kept; past it the cache starts over. */
@@ -48,6 +59,7 @@ const MAX_COMPILED = 4000;
 
 const EMPTY: Computed = { t: 'empty' };
 const CYCLE: Computed = { t: 'error', code: 'cycle' };
+const TOO_COMPLEX: Computed = { t: 'error', code: 'too_complex' };
 
 /** A row a write is about to change or create, before D1 has it (rowId → its database and the row as it will be). */
 export type Overlay = Map<string, { db: string; row: CachedRow }>;
@@ -124,6 +136,19 @@ export class Computer {
   users: ReadonlyMap<string, { name: string; email: string }> = new Map();
   /** The plans of the cached databases, kept while no schema revision changes. */
   private planCache: { key: string; set: PlanSet } | null = null;
+  /** The formula steps the current DO call may still spend (beginCall), shared by every run of the call. */
+  readonly call = { left: FORMULA_CALL_STEPS, spent: 0 };
+
+  /** A DO call starts: its formulas share `steps` (FORMULA_CALL_STEPS; tests lower it). */
+  beginCall(steps: number = FORMULA_CALL_STEPS): void {
+    this.call.left = steps;
+    this.call.spent = 0;
+  }
+
+  /** Steps the formulas of the current (or last) DO call spent. */
+  get callSpent(): number {
+    return this.call.spent;
+  }
 
   /** `tz`: the workspace's zone, which write-time formulas and rollups use (volatile ones are recomputed at read in the reader's zone, Task 7). */
   constructor(
@@ -228,7 +253,9 @@ export class Computer {
     }
     if (todo.length === 0) return;
     const reads = new Map<string, Set<string>>();
-    const run = new Run(this, this.store, new Map(), Date.now(), this.tz, reads);
+    // Values whose run the call's budget cut (P4-R83): what they read is not known.
+    const cut = new Set<string>();
+    const run = new Run(this, this.store, new Map(), Date.now(), this.tz, reads, cut);
     const direct = new Map<string, Map<string, Set<string>>>();
     for (const [db, rows] of todo) for (const row of rows) direct.set(row.id, run.evalRow(db, row).touched);
     const NONE: ReadonlySet<string> = new Set();
@@ -249,18 +276,37 @@ export class Computer {
       full.set(k, out);
       return out;
     };
+    // A cut value, and every value that read one (of its own row or another), may hold what rows
+    // the reader cannot see made of it: it reads as too_complex until a write computes it again.
+    const tainted = new Map<string, boolean>();
+    const taint = (k: string): boolean => {
+      const known = tainted.get(k);
+      if (known !== undefined) return known;
+      tainted.set(k, false);
+      let out = cut.has(k);
+      for (const r of reads.get(k) ?? []) if (!out && taint(r)) out = true;
+      tainted.set(k, out);
+      return out;
+    };
     const { byDb } = this.planSet();
     for (const [db, rows] of todo) {
       const props = (byDb.get(db) ?? []).map((p) => p.prop.id);
+      const cache = this.store.get(db)!;
       for (const row of rows) {
         const m = new Map<string, Set<string>>();
+        let cutHere: Record<string, Computed> | null = null;
         for (const prop of props) {
+          if (cut.size > 0 && taint(key(row.id, prop))) {
+            (cutHere ??= { ...row.computed })[prop] = TOO_COMPLEX;
+            continue;
+          }
           const set = closure(key(row.id, prop));
           if (set.size > 0) m.set(prop, set as Set<string>);
         }
+        if (cutHere) this.store.cutRow(cache, row, cutHere);
         this.store.setTouched(row.id, m);
       }
-      this.store.get(db)!.touchedReady = true;
+      cache.touchedReady = true;
     }
   }
 
@@ -311,7 +357,8 @@ export class Computer {
           const before = run.touched.get(id) ?? this.store.touched.get(id);
           run.touched.set(id, out.touched);
           const valueMoved = !sameComputed(out.computed, run.computedOf(at.row));
-          if (valueMoved) run.working.set(id, out.computed);
+          // A row the budget cut in the cache (P4-R83) is written whatever it now is: D1 still holds its old values.
+          if (valueMoved || this.store.cutStored.has(id)) run.working.set(id, out.computed);
           // A value that now reads other rows (the same value read from another row, say) is a
           // change for every value that read it: their touched sets inherit this one (P4-R62 I1).
           if (valueMoved || !sameTouched(out.touched, before)) add(delta, db, [id]);
@@ -323,7 +370,7 @@ export class Computer {
     const computed = new Map<string, Map<string, Record<string, Computed>>>();
     for (const [id, c] of run.working) {
       const at = run.row(id);
-      if (!at || sameComputed(c, at.row.computed)) continue;
+      if (!at || sameComputed(c, this.store.storedComputed(at.row))) continue;
       let m = computed.get(at.db);
       if (!m) computed.set(at.db, (m = new Map()));
       m.set(id, c);
@@ -348,6 +395,8 @@ class Run {
     private readonly tz: string,
     /** When given (touchAll): for each evaluated value, `${row}\0${prop}`, the computed values (of any row) it read. */
     private readonly reads?: Map<string, Set<string>>,
+    /** When given (touchAll): `${row}\0${prop}` of every formula run the call's budget cut. */
+    private readonly cut?: Set<string>,
   ) {}
 
   newRound(): void {
@@ -501,6 +550,14 @@ class Run {
       return { v, touched };
     }
     if (!plan.compiled) return { v: { t: 'error', code: 'type' }, touched };
+    // The call's budget (P4-R83): past it a run is too_complex without being evaluated; a run that
+    // gets less than its own budget and ends too_complex was cut by the call, not by itself.
+    const call = this.computer.call;
+    if (call.left <= 0) {
+      this.cut?.add(here);
+      return { v: TOO_COMPLEX, touched };
+    }
+    const grant = Math.min(FORMULA_STEP_BUDGET, call.left);
     const self: EvalRow = { id: row.id, db };
     const ctx = newEvalCtx({
       row: self,
@@ -544,8 +601,12 @@ class Run {
         pagesIn(v, touched);
         return v;
       },
-    });
+    }, grant);
     const v = plan.compiled.run(ctx);
+    const used = grant - Math.max(0, ctx.budget.left);
+    call.left -= used;
+    call.spent += used;
+    if (grant < FORMULA_STEP_BUDGET && v.t === 'error' && v.code === 'too_complex') this.cut?.add(here);
     pagesIn(v, touched);
     return { v, touched };
   }

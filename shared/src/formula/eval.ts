@@ -31,9 +31,12 @@ export function textOut(budget: StepBudget, v: string): string {
   return v;
 }
 
-/** The context of one formula run, with a fresh step budget (P4-R51: one budget per run). */
-export function newEvalCtx(world: Omit<EvalCtx, 'budget'>): EvalCtx {
-  return { ...world, budget: { left: FORMULA_STEP_BUDGET } };
+/**
+ * The context of one formula run, with a fresh step budget (P4-R51: one budget per run). `steps`:
+ * a smaller budget for this run (the Workspace DO's per-call total, P4-R83), never a larger one.
+ */
+export function newEvalCtx(world: Omit<EvalCtx, 'budget'>, steps: number = FORMULA_STEP_BUDGET): EvalCtx {
+  return { ...world, budget: { left: Math.min(FORMULA_STEP_BUDGET, steps) } };
 }
 
 /**

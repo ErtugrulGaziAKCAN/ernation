@@ -3,7 +3,7 @@ import type { Level, Schema } from '@ernation/shared';
 import type { Writer } from '../changes';
 import type { Env } from '../env';
 import { DbCacheStore, type DbCache, type Ensured } from './cache';
-import { Computer, workspaceZone } from './compute';
+import { Computer, FORMULA_CALL_STEPS, workspaceZone } from './compute';
 import { acceptLive, expireLive, liveMaxMs, nextExpiry, notify } from './live';
 import { actorView, presentAgentRows, presentRows, queryRows, readRows } from './query';
 import { ok, refuse, type DbResult } from './result';
@@ -71,6 +71,8 @@ export class Workspace extends DurableObject {
   duplicateLimits: DuplicateLimits = duplicateLimits();
   /** What the last duplicate read into the DO (tests, P4-R21). */
   lastDuplicate: DuplicateStats | null = null;
+  /** The formula steps each call may spend across its rows (FORMULA_CALL_STEPS, P4-R83; tests lower it). */
+  callSteps = FORMULA_CALL_STEPS;
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env as never);
@@ -188,9 +190,16 @@ export class Workspace extends DurableObject {
     }
   }
 
-  /** Runs `fn` after every call queued before it; a failure does not stop the calls after it. */
+  /**
+   * Runs `fn` after every call queued before it; a failure does not stop the calls after it. Each
+   * call starts with a fresh formula budget (FORMULA_CALL_STEPS across all its rows, P4-R83).
+   */
   private lock<T>(fn: () => Promise<T>): Promise<T> {
-    const run = this.chain.then(fn, fn);
+    const call = () => {
+      this.computer.beginCall(this.callSteps);
+      return fn();
+    };
+    const run = this.chain.then(call, call);
     this.chain = run.then(
       () => undefined,
       () => undefined,

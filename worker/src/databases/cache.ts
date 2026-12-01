@@ -159,6 +159,12 @@ export class DbCacheStore {
    * it), and the people whose emails it read (`emailEntry`, P4-R67). Memory only, never in D1.
    */
   readonly touched = new Map<string, Map<string, Set<string>>>();
+  /**
+   * Rows whose cached computed values a call's formula budget cut (P4-R83, Computer.touchAll): the
+   * cache shows too_complex for them while D1 still holds these (what a recompute diffs against).
+   * Any write or re-read of the row (`setRow`) ends it.
+   */
+  readonly cutStored = new Map<string, Record<string, Computed>>();
 
   constructor(
     private readonly d1: () => D1Database,
@@ -184,6 +190,7 @@ export class DbCacheStore {
 
   /** Puts a row into a cached database (memory estimate and row index follow). */
   setRow(db: DbCache, row: CachedRow): void {
+    this.cutStored.delete(row.id);
     const old = db.rows.get(row.id);
     if (old) db.bytes -= rowBytes(old);
     db.rows.set(row.id, row);
@@ -199,6 +206,19 @@ export class DbCacheStore {
     db.rows.delete(id);
     this.rowDb.delete(id);
     this.touched.delete(id);
+    this.cutStored.delete(id);
+  }
+
+  /** A cached row's computed values as a call's budget left them (`computed`); D1 keeps what it had until a recompute writes. */
+  cutRow(db: DbCache, row: CachedRow, computed: Record<string, Computed>): void {
+    const stored = this.cutStored.get(row.id) ?? row.computed;
+    this.setRow(db, { ...row, computed });
+    this.cutStored.set(row.id, stored);
+  }
+
+  /** What D1 holds as a cached row's computed values (they differ from the cache's only for a cut row). */
+  storedComputed(row: CachedRow): Record<string, Computed> {
+    return this.cutStored.get(row.id) ?? row.computed;
   }
 
   /** Keeps (or, with an empty map, drops) a cached row's touched sets; they count in its database's estimate. */
@@ -225,6 +245,7 @@ export class DbCacheStore {
     for (const rowId of db.rows.keys()) {
       this.rowDb.delete(rowId);
       this.touched.delete(rowId);
+      this.cutStored.delete(rowId);
     }
     this.dbs.delete(id);
   }

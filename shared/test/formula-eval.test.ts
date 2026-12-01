@@ -7,6 +7,8 @@ import {
   createTypeEnv,
   defaultRegistry,
   FORMULA_MAX_LIST,
+  FORMULA_STEP_BUDGET,
+  newEvalCtx,
   renameInFormula,
   type FnSpec,
   type Registry,
@@ -228,6 +230,20 @@ describe('formula evaluation', () => {
     expect(run('let(a, "aaaaaaaaaa" + "aaaaaaaaaa", range(6000).map(a)) + ""')).toEqual({ t: 'error', code: 'too_complex' });
     expect(compileFormula(`${'['.repeat(65)}${']'.repeat(65)}`, env, registry)).toEqual({ ok: false, error: { code: 'too_complex' } });
     expect(compileFormula(`${'-'.repeat(65)}1`, env, registry)).toEqual({ ok: false, error: { code: 'too_complex' } });
+  });
+
+  it('newEvalCtx takes a smaller budget for one run, never a larger one (P4-R83)', () => {
+    const f = compiled('range(100).map(current + 1)');
+    const small = { ...evalCtx(VALUES), budget: newEvalCtx(evalCtx(VALUES), 50).budget };
+    expect(f.run(small)).toEqual({ t: 'error', code: 'too_complex' });
+    expect(small.budget.left).toBeLessThan(0);
+    const full = evalCtx(VALUES);
+    expect(f.run(full)).toMatchObject({ t: 'list' });
+    const spent = FORMULA_STEP_BUDGET - full.budget.left;
+    const enough = { ...evalCtx(VALUES), budget: newEvalCtx(evalCtx(VALUES), spent).budget };
+    expect(f.run(enough)).toMatchObject({ t: 'list' });
+    expect(enough.budget.left).toBe(0);
+    expect(newEvalCtx(evalCtx(VALUES), 10 * FORMULA_STEP_BUDGET).budget.left).toBe(FORMULA_STEP_BUDGET);
   });
 
   it('a rollup property is typed by rollupResultType', () => {
