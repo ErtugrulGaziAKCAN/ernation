@@ -5,7 +5,7 @@ import { decodeBase64url, fromBase64url, randomToken, sha256, textEqual, toBase6
 import type { GoogleRefusal } from '@ernation/shared';
 import { cleanName, errorBody, normalizeEmail, type Role } from './http';
 import { ACTIVE_USERS, BOOTSTRAP, claimInviteForNewUser } from './invites';
-import { setDesktopFlowCookie } from './desktop';
+import { desktopRefusal, setDesktopFlowCookie } from './desktop';
 import { newSession, setSessionCookie } from './session';
 import { createPendingUser } from './signup';
 
@@ -114,8 +114,9 @@ google.get('/callback', async (c) => {
   c.header('Cache-Control', 'no-store');
   // The flow cookie is single-use: every answer from here clears it.
   c.header('Set-Cookie', `${OAUTH_COOKIE}=; ${OAUTH_ATTRS}; Max-Age=0`, { append: true });
-  const refuse = (code: Refusal) => c.redirect(`/login?error=${code}`, 302);
   const flow = readFlow(getCookie(c, OAUTH_COOKIE));
+  // A desktop flow hands the refusal back to the waiting app (auth/desktop.ts); a web flow shows it on the sign-in page.
+  const refuse = (code: Refusal) => (flow?.dstate ? desktopRefusal(c, code, flow.dstate) : c.redirect(`/login?error=${code}`, 302));
   // No readable flow cookie: its 10 minutes ran out (or it never came back); start over from sign-in.
   if (!flow) return refuse('google-suresi-doldu');
   const state = c.req.query('state');

@@ -6,7 +6,8 @@
 // (src/updates.js): check 10 s after launch and hourly, download and verify
 // in the background, then the web app's update bar offers "Restart and update".
 // Google sign-in runs in the system browser (Google refuses embedded windows)
-// and comes back as ernation://auth with a one-time code (src/handoff.js).
+// and comes back as ernation://auth with a one-time code, or with the refusal
+// code when the browser sign-in failed (src/handoff.js).
 
 const { app, BrowserWindow, Menu, dialog, ipcMain, nativeTheme, session, shell } = require('electron');
 const path = require('node:path');
@@ -14,7 +15,7 @@ const fs = require('node:fs');
 const { appOrigin, classify, fileWindowNavigation, isCloseShortcut, windowOpenTarget } = require('./urls');
 const { menuTemplate } = require('./menu');
 const { onWillPreventUnload, updateAfterStay } = require('./unload');
-const { createStateStore, handoffAction, handoffUrlIn } = require('./handoff');
+const { createStateStore, failedSignInPath, handoffAction, handoffUrlIn } = require('./handoff');
 const { checkUpdate, downloadUpdate, downloadBackoffMs, bundlePath, pruneUpdateLeftovers, prepareInstall } = require('./updates');
 const { tmpdir } = require('node:os');
 
@@ -162,7 +163,9 @@ function receiveHandoff(url) {
  * jar; then the window loads the app. A link whose state this app did not
  * issue (or issued over 5 minutes ago, or already used) is never redeemed
  * (any web page could otherwise sign the app in to someone else's account):
- * the sign-in page says it timed out instead.
+ * the sign-in page says it timed out instead. A failed browser sign-in
+ * (ernation://auth?error=…) with a pending state loads the sign-in page with
+ * that refusal.
  */
 async function redeemHandoff(url) {
   const action = handoffAction(url, signIns);
@@ -172,6 +175,11 @@ async function redeemHandoff(url) {
   win.focus();
   if (action.kind === 'stale') {
     win.loadURL(`${ORIGIN}/login?error=google-suresi-doldu`);
+    return;
+  }
+  // The browser sign-in failed: the sign-in page shows why (and the wait ends).
+  if (action.kind === 'failed') {
+    win.loadURL(`${ORIGIN}${failedSignInPath(action.error)}`);
     return;
   }
   let status = 0;

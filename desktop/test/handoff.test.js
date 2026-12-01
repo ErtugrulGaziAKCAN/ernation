@@ -2,7 +2,7 @@
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { parseHandoff, handoffUrlIn, createStateStore, handoffAction, STATE_TTL_MS } = require('../src/handoff');
+const { parseHandoff, handoffUrlIn, createStateStore, handoffAction, failedSignInPath, STATE_TTL_MS } = require('../src/handoff');
 
 const CODE = 'A'.repeat(21) + '-_' + 'z'.repeat(20); // 43 base64url characters
 const STATE = 'b'.repeat(43);
@@ -127,4 +127,52 @@ test('handoffAction: anything that is not an ernation://auth link is ignored', (
   }
   // An ignored link does not use up the state.
   assert.deepEqual(handoffAction(`ernation://auth?code=${CODE}&state=${state}`, store), { kind: 'redeem', code: CODE });
+});
+
+// A browser sign-in that failed (the Worker's Google callback refused it) hands
+// the app ernation://auth?error=<code>&state=<its state>: the app shows that
+// refusal on its sign-in page instead of waiting.
+
+test('parseHandoff returns the error and state of a failed sign-in link', () => {
+  assert.deepEqual(parseHandoff(`ernation://auth?error=google-hata&state=${STATE}`), { error: 'google-hata', state: STATE });
+  assert.deepEqual(parseHandoff(`ernation://auth/?state=${STATE}&error=kayit-kapali`), { error: 'kayit-kapali', state: STATE });
+  for (const bad of [
+    `ernation://auth?error=google-hata`, // no state
+    `ernation://auth?error=&state=${STATE}`,
+    `ernation://auth?error=Google_Hata&state=${STATE}`, // only the Worker's lowercase slugs
+    `ernation://auth?error=__proto__&state=${STATE}`,
+    `ernation://auth?error=${'a'.repeat(41)}&state=${STATE}`,
+    `ernation://auth?error=google-hata%0A&state=${STATE}`,
+    `ernation://auth?error=a&error=b&state=${STATE}`,
+    `ernation://auth?error=google-hata&code=${CODE}&state=${STATE}`, // a code and an error: neither
+    `ernation://auth?error=google-hata&state=abc`,
+    `ernation://other?error=google-hata&state=${STATE}`,
+  ]) {
+    assert.equal(parseHandoff(bad), null, bad);
+  }
+});
+
+test('handoffAction: a failed sign-in with a state this app issued is shown, once; any other is ignored', () => {
+  const store = createStateStore({ now: clock().now, random });
+  const state = store.issue();
+  const url = `ernation://auth?error=google-hata&state=${state}`;
+  assert.deepEqual(handoffAction(url, store), { kind: 'failed', error: 'google-hata' });
+  // The state is used up: a repeat, or a page that guesses, changes nothing in the app.
+  assert.deepEqual(handoffAction(url, store), { kind: 'ignore' });
+  assert.deepEqual(handoffAction(`ernation://auth?error=google-hata&state=${STATE}`, store), { kind: 'ignore' });
+  // A used-up state also refuses a later code.
+  assert.deepEqual(handoffAction(`ernation://auth?code=${CODE}&state=${state}`, store), { kind: 'stale' });
+});
+
+test('handoffAction: a failed sign-in after the state expired is ignored (the page already said the wait ran out)', () => {
+  const c = clock();
+  const store = createStateStore({ now: c.now, random });
+  const state = store.issue();
+  c.advance(STATE_TTL_MS);
+  assert.deepEqual(handoffAction(`ernation://auth?error=google-iptal&state=${state}`, store), { kind: 'ignore' });
+});
+
+test('failedSignInPath: the sign-in page with the refusal, its code encoded', () => {
+  assert.equal(failedSignInPath('google-hata'), '/login?error=google-hata');
+  assert.equal(failedSignInPath('kayit-kapali'), '/login?error=kayit-kapali');
 });

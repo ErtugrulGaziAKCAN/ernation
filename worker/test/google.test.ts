@@ -529,6 +529,43 @@ describe('Google sign-in', () => {
     expect((await me(res)).body.user?.status).toBe('pending');
   });
 
+  it('a refused desktop sign-in hands the refusal back to the app over ernation:// (no session, no code)', async () => {
+    const dstate = b64url(crypto.getRandomValues(new Uint8Array(32)));
+    const handoffs = async () => (await env.DB.prepare('SELECT COUNT(*) AS c FROM desktop_handoffs').first<{ c: number }>())!.c;
+    const before = await handoffs();
+    const handsBack = async (res: Response, code: string) => {
+      expect(res.status).toBe(200);
+      expect(res.headers.get('content-type')).toBe('text/html; charset=utf-8');
+      expect(res.headers.get('cache-control')).toBe('no-store');
+      expect(res.headers.get('content-security-policy')).toContain("default-src 'none'");
+      const html = await res.text();
+      const link = `ernation://auth?error=${code}&amp;state=${dstate}`;
+      expect(html).toContain(`<meta http-equiv="refresh" content="0;url=${link}">`);
+      expect(html).toContain(`href="${link}"`);
+      expect(html).toContain('Google ile giriş tamamlanamadı');
+      expect(cookie(res, 'ern_session')).toBeNull();
+      expect(cookie(res, 'ern_desktop')).toBeNull();
+      expect(cookie(res, 'ern_oauth')).toBe('ern_oauth=; HttpOnly; Secure; SameSite=Lax; Path=/auth/google; Max-Age=0');
+    };
+    tokenStatus = 400;
+    await handsBack(await signIn('desk.fail@example.test', 'sub-desk-fail', { dstate }), 'google-hata');
+    tokenStatus = 200;
+    const s = await start(undefined, dstate);
+    await handsBack(await get(`/auth/google/callback?error=access_denied&state=${s.state}`, s.oauthCookie), 'google-iptal');
+    await handsBack(await signIn('desk.unverified@example.test', 'sub-desk-unverified', { dstate, claims: { email_verified: false } }), 'eposta-dogrulanmamis');
+    expect(await handoffs()).toBe(before);
+    // A state that is not this flow's stays a plain 400, handed to no one.
+    const t = await start(undefined, dstate);
+    const mismatch = await get(`/auth/google/callback?code=x&state=${t.state}x`, t.oauthCookie);
+    expect(mismatch.status).toBe(400);
+    expect(await mismatch.text()).not.toContain('ernation://');
+  });
+
+  it('a refused web sign-in still goes to the sign-in page with the code', async () => {
+    tokenStatus = 400;
+    expectRefused(await signIn('web.fail@example.test', 'sub-web-fail'), 'google-hata');
+  });
+
   it('desktop=1 without a well-formed state goes back to sign-in with a message (it runs in the system browser); a web start ignores dstate', async () => {
     for (const bad of ['', 'abc', 'A'.repeat(42), 'A'.repeat(44), `${'A'.repeat(42)}.`]) {
       const res = await get(`/auth/google/start?desktop=1&dstate=${encodeURIComponent(bad)}`);

@@ -1,3 +1,4 @@
+import type { GoogleRefusal } from '@ernation/shared';
 import { Hono, type Context } from 'hono';
 import { getCookie } from 'hono/cookie';
 import type { AppEnv } from '../env';
@@ -13,6 +14,11 @@ import { SESSION_INSERT, SESSION_MS, setSessionCookie, userFromSessionCookie } f
 // ernation://auth?code=…&state=<dstate>. The app redeems a code only when the
 // state is one it asked for, and gets its own desktop session from /redeem;
 // the browser keeps its own. The handoff row holds no session token.
+//
+// A refused desktop Google sign-in (the callback's refusal codes) gets a
+// page that opens ernation://auth?error=<code>&state=<dstate> instead of the
+// sign-in page: the app, still waiting, shows the refusal. The link carries
+// no code and no session token; the app acts on it only for a state it issued.
 //
 // /handoff answers only right after a desktop Google callback in this
 // browser: the callback leaves the dstate in a 2-minute, single-use cookie
@@ -79,6 +85,28 @@ a:focus-visible { outline: 2px solid var(--fg); outline-offset: 2px; }
 }
 
 const LOGIN = { tr: 'Giriş yap', en: 'Log in' };
+const OPEN_APP = { tr: "ErNation'ı aç", en: 'Open ErNation' };
+
+/**
+ * The browser's answer to a refused desktop Google sign-in: it hands the
+ * refusal code back to the app (which has the texts) with the app's state.
+ * `code` is one of the fixed refusal codes and `dstate` the flow cookie's
+ * checked 32-byte state, so both are safe in the link.
+ */
+export function desktopRefusal(c: Context, code: GoogleRefusal, dstate: string) {
+  const url = `ernation://auth?error=${code}&state=${dstate}`;
+  return page(
+    c,
+    200,
+    {
+      tr: 'Google ile giriş tamamlanamadı. Nedenini ErNation uygulaması gösterecek.',
+      en: 'Google sign-in did not finish. The ErNation app will show why.',
+      href: url,
+      link: OPEN_APP,
+    },
+    url,
+  );
+}
 
 desktop.get('/handoff', async (c) => {
   // The flow cookie is single-use: every answer from here clears it.
@@ -102,7 +130,7 @@ desktop.get('/handoff', async (c) => {
   return page(
     c,
     200,
-    { tr: 'Giriş tamam. ErNation uygulaması açılıyor…', en: 'You’re signed in. Opening the ErNation app…', href: url, link: { tr: "ErNation'ı aç", en: 'Open ErNation' } },
+    { tr: 'Giriş tamam. ErNation uygulaması açılıyor…', en: 'You’re signed in. Opening the ErNation app…', href: url, link: OPEN_APP },
     url,
   );
 });

@@ -7,13 +7,22 @@
 // code only when its state is one the app issued in the last 5 minutes, once:
 // otherwise any web page could hand the app an attacker's code and sign it in
 // to the attacker's account (login CSRF).
+//
+// A browser sign-in that failed (the Worker's Google callback refused it)
+// comes back as ernation://auth?error=<refusal code>&state=<that state>: the
+// app then shows the refusal on its sign-in page instead of waiting. It needs
+// a pending state too, so no other page can drive the app's window.
 
 const crypto = require('node:crypto');
 
 const STATE_TTL_MS = 5 * 60 * 1000;
 const TOKEN = /^[A-Za-z0-9_-]{43}$/; // 32 random bytes in base64url
+const REFUSAL = /^[a-z-]{1,40}$/; // the Worker's Google refusal codes (shared/src/errors.ts GOOGLE_REFUSALS)
 
-/** { code, state } of an ernation://auth link, else null (other hosts, paths, or malformed values). */
+/**
+ * { code, state } of an ernation://auth sign-in link, or { error, state } of a
+ * failed one; else null (other hosts, paths, malformed values, or both a code and an error).
+ */
 function parseHandoff(value) {
   if (typeof value !== 'string') return null;
   let url;
@@ -25,9 +34,12 @@ function parseHandoff(value) {
   if (url.protocol !== 'ernation:' || url.hostname.toLowerCase() !== 'auth' || url.port || url.username || url.password) return null;
   if (url.pathname !== '' && url.pathname !== '/') return null;
   const codes = url.searchParams.getAll('code');
+  const errors = url.searchParams.getAll('error');
   const states = url.searchParams.getAll('state');
-  if (codes.length !== 1 || states.length !== 1 || !TOKEN.test(codes[0]) || !TOKEN.test(states[0])) return null;
-  return { code: codes[0], state: states[0] };
+  if (states.length !== 1 || !TOKEN.test(states[0])) return null;
+  if (codes.length === 1 && errors.length === 0 && TOKEN.test(codes[0])) return { code: codes[0], state: states[0] };
+  if (errors.length === 1 && codes.length === 0 && REFUSAL.test(errors[0])) return { error: errors[0], state: states[0] };
+  return null;
 }
 
 /** The ernation:// argument of a launch or a second instance (Windows, Linux), else null. */
@@ -78,14 +90,20 @@ function createStateStore({ now = Date.now, random = newState, ttlMs = STATE_TTL
 
 /**
  * What to do with an ernation:// link: 'redeem' its code when the state is a
- * pending one of `store` (using it up); 'stale' for a well-formed link whose
- * state is unknown, expired or used (the app says the sign-in timed out and
- * redeems nothing); 'ignore' for anything else.
+ * pending one of `store` (using it up); 'stale' for a well-formed code link
+ * whose state is unknown, expired or used (the app says the sign-in timed out
+ * and redeems nothing); 'failed' for a failed sign-in with a pending state
+ * (using it up: the app shows the refusal); 'ignore' for anything else,
+ * including a failed sign-in whose state is not pending.
  */
 function handoffAction(url, store) {
   const handoff = parseHandoff(url);
   if (!handoff) return { kind: 'ignore' };
+  if (handoff.error !== undefined) return store.take(handoff.state) ? { kind: 'failed', error: handoff.error } : { kind: 'ignore' };
   return store.take(handoff.state) ? { kind: 'redeem', code: handoff.code } : { kind: 'stale' };
 }
 
-module.exports = { STATE_TTL_MS, parseHandoff, handoffUrlIn, createStateStore, handoffAction };
+/** The app's sign-in page showing a Google refusal (the web app has its text). */
+const failedSignInPath = (error) => `/login?${new URLSearchParams({ error })}`;
+
+module.exports = { STATE_TTL_MS, parseHandoff, handoffUrlIn, createStateStore, handoffAction, failedSignInPath };
