@@ -677,3 +677,90 @@ async function bulkUnder(parent: string, n: number) {
      SELECT ${uuid}, p.id, 'page', p.space_kind, p.space_id, p.acl_id, 'Alt ' || i, 'alt ' || i, '', printf('a%06d', i), ?3, ?4, ?3, ?4 FROM k, pages p WHERE p.id = ?1`,
   ).bind(parent, n, owner.id, Date.now()).run();
 }
+
+// ---- Plan 5 tables (merge of PR #8 into plan-05-views) ----
+
+const linkCount = (id: string) => count('SELECT COUNT(*) AS n FROM linked_views WHERE id = ?', id);
+/** A linked view of `db` on page `host` (POST /api/linked-views): its id. */
+async function linkOf(who: Who, host: string, db: string): Promise<string> {
+  const res = await send('POST', '/api/linked-views', who, { host, block: crypto.randomUUID(), database: db });
+  expect(res.status, JSON.stringify(await res.clone().json())).toBeLessThan(300);
+  return (await json(res)).link.id as string;
+}
+const dbVersions = async (db: string) =>
+  (await e.DB.prepare('SELECT version, views_version FROM databases WHERE page_id = ?').bind(db).first<{ version: number; views_version: number }>())!;
+
+describe('Plan 5 tables: a permanent delete takes them too', () => {
+  it('a host deleted for good takes the linked views it holds (a soft-deleted one too) and its inline database with its layout; links elsewhere stay', async () => {
+    const source = await pageFor([[owner, 'full']], 'Bağ kaynağı');
+    const { id: db } = await dbWith(owner, source, 'Gösterilen', ['s1']);
+    const host = await pageFor([[owner, 'full']], 'Silinecek ev');
+    const elsewhere = await pageFor([[owner, 'full']], 'Kalan ev');
+    const onHost = await linkOf(owner, host, db);
+    const softOnHost = await linkOf(owner, host, db);
+    await e.DB.prepare('UPDATE linked_views SET deleted_at = ? WHERE id = ?').bind(Date.now(), softOnHost).run();
+    const kept = await linkOf(owner, elsewhere, db);
+    // An inline database in the host's body, with a row page layout.
+    const made = await send('POST', '/api/databases', owner, { parent: { kind: 'page', id: host }, title: 'Satır içi', inline: true });
+    expect(made.status).toBe(201);
+    const inlineDb = (await json(made)).page.id as string;
+    expect((await e.DB.prepare('SELECT inline FROM databases WHERE page_id = ?').bind(inlineDb).first('inline'))).toBe(1);
+    const lay = await send('PATCH', `/api/databases/${inlineDb}/layout`, owner, { layout: {} });
+    expect(lay.status).toBe(200);
+
+    await trash(owner, host);
+    expect((await purge(owner, host)).status).toBe(200);
+    expect([await linkCount(onHost), await linkCount(softOnHost), await linkCount(kept)]).toEqual([0, 0, 1]);
+    expect([await exists(host), await exists(inlineDb)]).toEqual([false, false]);
+    expect(await count('SELECT COUNT(*) AS n FROM databases WHERE page_id = ?', inlineDb)).toBe(0);
+    // The database shown elsewhere still reads through its link.
+    expect((await send('GET', `/api/linked-views/${kept}?database=${db}`, owner)).status).toBe(200);
+  });
+
+  it('a database deleted for good takes the links that show it on pages that stay', async () => {
+    const parent = await pageFor([[owner, 'full']], 'Silinecek tablo üstü');
+    const { id: db } = await dbWith(owner, parent, 'Silinecek tablo', ['x']);
+    const host = await pageFor([[owner, 'full']], 'Canlı ev');
+    const shown = await linkOf(owner, host, db);
+    await trash(owner, db);
+    expect((await purge(owner, db)).status).toBe(200);
+    expect(await linkCount(shown)).toBe(0);
+    expect(await exists(host)).toBe(true);
+  });
+
+  it('rows deleted for good: their database’s version and views version stay, a related database moves once with its rows stamped (the row trigger stays off), and views keep reading', async () => {
+    const parent = await pageFor([[owner, 'full']], 'Sürüm üstü');
+    const { id: dbA, rows: [a1] } = await dbWith(owner, parent, 'Sürüm A', ['a1']);
+    const { id: dbB, rows: [b1, b2] } = await dbWith(owner, parent, 'Sürüm B', ['b1', 'b2']);
+    const sa = await schemaOps(owner, dbA, [{ op: 'add', property: { name: 'Bağ', type: 'relation', config: { target: dbB } } }]);
+    const bag = pid(sa, 'Bağ');
+    expect((await send('PATCH', `/api/pages/${a1}/properties`, owner, { values: { [bag]: [b1, b2] } })).status).toBe(200);
+    // A gallery view and a cover on the row (0019's trigger fires on `cover`): both written before the trash.
+    const viewRes = await send('PATCH', `/api/databases/${dbB}/views`, owner, { ops: [{ op: 'add', view: { type: 'gallery', name: 'Galeri' } }] });
+    expect(viewRes.status).toBe(200);
+    const gallery = ((await json(viewRes)).views as { id: string; type: string }[]).find((v) => v.type === 'gallery')!;
+    expect(gallery).toBeDefined();
+    const beforeCover = (await dbVersions(dbB)).version;
+    expect((await send('PATCH', `/api/pages/${b1}`, owner, { cover: 'color:red' })).status).toBe(200);
+    expect((await dbVersions(dbB)).version).toBe(beforeCover + 1);
+    await trash(owner, b1!);
+
+    const beforeB = await dbVersions(dbB);
+    const beforeA = await dbVersions(dbA);
+    expect((await purge(owner, b1!)).status).toBe(200);
+    // The purged row was already out of the DO's cache (trashed rows are dropped): nothing to bump.
+    expect(await dbVersions(dbB)).toEqual(beforeB);
+    // The relation cleanup moved A once and stamped its changed row with that version.
+    const afterA = await dbVersions(dbA);
+    expect(afterA).toEqual({ version: beforeA.version + 1, views_version: beforeA.views_version });
+    expect(await e.DB.prepare('SELECT dbv FROM pages WHERE id = ?').bind(a1).first('dbv')).toBe(afterA.version);
+    expect((await props(a1!))[bag]).toEqual([b2]);
+    // Both databases keep reading through the DO, the gallery view included.
+    const qB = await send('POST', `/api/databases/${dbB}/query`, owner, { view_id: gallery.id });
+    expect(qB.status).toBe(200);
+    expect(((await json(qB)).rows as { id: string }[]).map((r) => r.id)).toEqual([b2]);
+    const qA = await send('POST', `/api/databases/${dbA}/query`, owner, {});
+    expect(qA.status).toBe(200);
+    expect(JSON.stringify(await json(qA))).not.toContain(b1);
+  });
+});
