@@ -215,8 +215,11 @@ async function databaseHistory(page: Page, { seed, m }: Ctx, key: PageKey, rows:
 /** Görevler with its view tabs drawn (the table view and the two the seed added). */
 async function viewTabs(page: Page, seed: Seed) {
   await databasePage(page, seed, 'tasks', 8);
-  // The table view, the two the seed added, the chart view "Durum grafiği" (Task 7), the board "Pano" and the list "Liste" (Task 6).
-  await expect(page.getByTestId('db-view-tab')).toHaveCount(6);
+  // The table view, the two the seed added, the chart view "Durum grafiği" (Task 7), the board "Pano" and the list "Liste" (Task 6):
+  // in the strip, or behind "N daha" when the window is narrow.
+  const more = page.getByTestId('db-view-more');
+  const all = async () => (await page.getByTestId('db-view-tab').count()) + ((await more.count()) ? Number(/\d+/.exec(await more.innerText())?.[0] ?? 0) : 0);
+  await expect.poll(all).toBe(6);
 }
 
 /** Görevler with the view bar's "⋯" open (Görünüm ayarları). */
