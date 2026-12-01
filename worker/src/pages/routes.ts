@@ -100,23 +100,35 @@ tree.get('/tree', async (c) => {
 });
 tree.get('/trash', async (c) => jsonText(c, await trashBody(c.env.DB, (await requireUser(c)).id)));
 
-/** D1 calls "Kalıcı olarak sil" makes before it drains: the session lookup and the purge batch. */
-export const PURGE_D1_CALLS = 2;
 /**
- * DELETE /api/trash/:id ("Kalıcı olarak sil", purgePage). The rooms and file chunks of the deleted
- * pages are drained at once, with what the free plan's 50 subrequests (CRON_SUBREQUESTS: the
- * limit is per invocation, a request's as a cron run's) leave after the two D1
- * calls (all 8 Files shards and the rooms; drainRoomPurges); the rest stays queued for the cron.
- * A failing drain is logged and leaves the queue to the cron: the pages are deleted either way.
+ * Subrequests "Kalıcı olarak sil" spends before it drains: the session lookup, the purge batch and
+ * the Workspace DO call that drops the deleted rows from relations.
+ */
+export const PURGE_CALLS_BEFORE_DRAIN = 3;
+/**
+ * DELETE /api/trash/:id ("Kalıcı olarak sil", purgePage). The deleted rows leave other rows'
+ * relation values through the Workspace DO (`purgedRows`), then the rooms and file chunks of the
+ * deleted pages are drained at once with what the free plan's 50 subrequests (CRON_SUBREQUESTS:
+ * the limit is per invocation, a request's as a cron run's) leave: all 8 Files shards and the rooms
+ * (drainRoomPurges); the rest stays queued for the cron. A failing cleanup or drain is logged; the
+ * pages are deleted either way.
  */
 tree.delete('/trash/:id', async (c) => {
-  const { pages: deleted, queuedAt } = await purgePage(c.env.DB, await requireUser(c), c.req.param('id'));
+  const me = await requireUser(c);
+  const { queuedAt, rows } = await purgePage(c.env.DB, me, c.req.param('id'));
+  if (rows.length) {
+    try {
+      await workspace(c.env).purgedRows(rows, me.connection ? { id: me.id, connection: { id: me.connection.id } } : { id: me.id });
+    } catch (e) {
+      console.error('PURGE_RELATIONS_FAILED', e);
+    }
+  }
   try {
-    await drainRoomPurges(c.env, queuedAt, CRON_SUBREQUESTS - PURGE_D1_CALLS, queuedAt);
+    await drainRoomPurges(c.env, queuedAt, CRON_SUBREQUESTS - PURGE_CALLS_BEFORE_DRAIN, queuedAt);
   } catch (e) {
     console.error('PURGE_DRAIN_FAILED', e);
   }
-  return c.json({ ok: true, pages: deleted });
+  return c.json({ ok: true });
 });
 tree.get('/changes', async (c) => {
   const me = await requireUser(c);

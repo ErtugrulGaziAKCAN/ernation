@@ -171,6 +171,8 @@ export const en: Messages = {
     page_locked: 'This page is locked; unlock it first.',
     parent_trashed: 'The parent page is in the trash; restore it first.',
     not_in_trash: 'This page is not in the trash.',
+    purge_no_full_below: 'Some pages or rows inside this page are not fully yours; it can’t be deleted permanently. Someone with full access to them can.',
+    purge_not_whole: 'Some pages inside this page are not in the trash; it can’t be deleted permanently. Move them out or trash them first.',
     purge_too_large: 'Too large to delete permanently: at most {max} pages or rows. The trash deletes it by itself after 30 days.',
     position_full: 'No more pages fit here; add it somewhere else.',
     rows_not_supported: 'Moving database rows and moving pages into a database aren’t supported yet.',

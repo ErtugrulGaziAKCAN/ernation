@@ -14,6 +14,7 @@ import type { Caller } from './stub';
 import { duplicateLimits, duplicatePages as copyPages, DUPLICATE_ROWS_PER_HOUR, DUPLICATES_PER_HOUR, type DuplicateLimits, type DuplicateStats } from '../pages/duplicate';
 import { roomTiming } from '../rooms/timing';
 import { duplicateRow, restoreRow, trashRow } from './duplicate';
+import { dropFromRelations } from './purged';
 import {
   dueAt,
   gzipText,
@@ -546,6 +547,36 @@ export class Workspace extends DurableObject {
       this.announce(ctx);
       await this.noteWrites(ctx, by);
       return r;
+    });
+  }
+
+  /**
+   * Rows were deleted for good (the trash's "Kalıcı olarak sil" or the daily cron, PR8-R1 e): their
+   * ids leave every relation value that named them (purged.ts), then what read those values is
+   * recomputed and the open views of the changed databases hear of it. A failed recompute is a
+   * pending one (the alarm retries it); the relation values are written either way.
+   */
+  purgedRows(rows: { id: string; db: string }[], by: Writer = { id: 'system' }): Promise<{ databases: number }> {
+    return this.lock(async () => {
+      const ctx = this.rowsCtx();
+      const changed = await dropFromRelations(ctx, rows, by);
+      if (changed.length === 0) return { databases: 0 };
+      try {
+        await reconcile(ctx, changed, by);
+      } catch (e) {
+        console.error(JSON.stringify({ event: 'DB_RECOMPUTE_PENDING', dbs: changed, error: String(e) }));
+        await this.markPending(changed);
+      }
+      this.announce(ctx);
+      await this.noteWrites(ctx, by, changed);
+      for (const dbId of changed) {
+        if (ctx.moved?.has(dbId) || this.ctx.getWebSockets(dbId).length === 0) continue;
+        await this.cache.ensure([dbId]);
+        const v = this.cache.get(dbId)?.version;
+        if (v !== undefined) notify(this.ctx, dbId, 'changed', v);
+      }
+      this.cache.trim(this.cache.component(changed));
+      return { databases: changed.length };
     });
   }
 

@@ -11,7 +11,8 @@ export const CRON_SUBREQUESTS = 50;
  * among the "Cloudflare services" subrequests, so the room purges get what these leave.
  */
 const CRON_D1_CALLS = {
-  trash: 1, auth: 1, register: 1, grants: 1, signups: 1, handoffs: 1, files: 1, thinning: THIN_D1_CALLS, rooms: DRAIN_D1_CALLS,
+  // The trash purge: its D1 batch and the Workspace DO call that drops its rows from relations.
+  trash: 2, auth: 1, register: 1, grants: 1, signups: 1, handoffs: 1, files: 1, thinning: THIN_D1_CALLS, rooms: DRAIN_D1_CALLS,
 };
 export const cronD1Calls = () => Object.values(CRON_D1_CALLS).reduce((a, b) => a + b, 0);
 

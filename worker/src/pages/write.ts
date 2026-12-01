@@ -5,7 +5,7 @@ import type { AuthUser } from '../auth/session';
 import {
   checkLevel, hasFullSql, pageAccess, rankOf, rankOnPageSql, teamspaceRankSql, UUID, type PageAccess,
 } from '../acl/acl';
-import { bumpSeq, bumpSeqUnlessRow, changeRows, insertChangesSql } from '../changes';
+import { bumpSeq, bumpSeqUnlessRow, changeRows, insertChangesSql, SEQ_BASE } from '../changes';
 import { bumpDatabasesSql, databasesChangedSql, STAMP_ROWS } from '../databases/bypass';
 import { unwrap } from '../databases/result';
 import { callerOf, workspace } from '../databases/stub';
@@ -757,22 +757,27 @@ export async function deleteFavorite(db: D1Database, me: AuthUser, pageId: strin
 
 export const TRASH_DAYS = 30;
 
+/** A database row a purge deleted: its id and its database (for the relation cleanup, Workspace `purgedRows`). */
+export type PurgedRow = { id: string; db: string };
+
 /**
- * The statements that delete pages `set` for good (SQL yielding `id` over `binds`, ?1..?n): their
- * room storage and file chunks are queued in `room_purge_queue` for `drainRoomPurges`
- * (rooms/purge.ts), then their own ACLs (c:<id>), favorites, database schemas, comments,
- * notifications, history and `files` rows go (the files' sizes leave meta.files_bytes and their
- * shards' bytes), and the pages last; the FTS rows go with them (trigger). Relation values on other
- * rows that name a deleted row are left to read as gone (the Workspace DO treats a partner it
- * cannot find as gone). Shared by the daily cron (purgeTrash) and the trash's "Kalıcı olarak sil"
- * (purgePage), so both delete the same things. The last statement's `changes` count the pages.
+ * The statements that delete pages `set` for good (SQL yielding `id` over `binds`, ?1..?n). The
+ * first one reads the database rows among them (PurgedRow, for the relation cleanup the caller
+ * asks of the Workspace DO); then their room storage and file chunks are queued in
+ * `room_purge_queue` for `drainRoomPurges` (rooms/purge.ts), their own ACLs (c:<id>), favorites,
+ * database schemas (with their tombstones, `purged_rows`), comments, notifications, history and
+ * `files` rows go (the files' sizes leave meta.files_bytes and their shards' bytes), and the pages
+ * last; the FTS rows go with them (trigger). Shared by the daily cron (purgeTrash) and the trash's
+ * "Kalıcı olarak sil" (purgePage), so both delete the same things.
  */
 function purgeStatements(db: D1Database, set: string, binds: unknown[], now: number): D1PreparedStatement[] {
   const s = (sql: string) => db.prepare(sql).bind(...binds);
   return [
+    s(`SELECT id, parent_id AS db FROM pages WHERE kind = 'row' AND id IN (${set})`),
     db.prepare(`INSERT OR IGNORE INTO room_purge_queue (page_id, queued_at) SELECT id, ?${binds.length + 1} FROM (${set})`).bind(...binds, now),
     s(`DELETE FROM acl_grants WHERE acl_id IN (SELECT 'c:' || id FROM (${set}))`),
     s(`DELETE FROM favorites WHERE page_id IN (${set})`),
+    s(`DELETE FROM purged_rows WHERE database_id IN (${set})`),
     s(`DELETE FROM databases WHERE page_id IN (${set})`),
     s(`DELETE FROM comments WHERE page_id IN (${set})`),
     s(`DELETE FROM notifications WHERE page_id IN (${set})`),
@@ -793,79 +798,108 @@ function purgeStatements(db: D1Database, set: string, binds: unknown[], now: num
 
 /**
  * The daily cron: pages trashed more than 30 days ago are deleted for good (purgeStatements). One
- * D1 call.
+ * D1 call. It writes no tombstones: a database version restore may still re-create such a row
+ * with an empty body (Plan 4 F9); only "Kalıcı olarak sil" is final. Answers the database rows it
+ * deleted, whose ids the caller removes from other rows' relations (Workspace `purgedRows`).
  */
-export async function purgeTrash(db: D1Database, now: number) {
+export async function purgeTrash(db: D1Database, now: number): Promise<{ rows: PurgedRow[] }> {
   const cutoff = now - TRASH_DAYS * 86_400_000;
   const results = await db.batch(purgeStatements(db, `SELECT id FROM pages WHERE trashed_at IS NOT NULL AND trashed_at < ?1`, [cutoff], now));
-  return { pages: results.at(-1)?.meta.changes ?? 0 };
+  return { rows: (results[0]?.results ?? []) as PurgedRow[] };
 }
 
 /**
  * Pages one "Kalıcı olarak sil" deletes at most (the page and its subtree). A larger subtree is
  * refused (413 purge_too_large) and stays for the cron, which deletes it 30 days after it was
- * trashed. Measured (worker/test/purge.test.ts, spec §12): 1,000 pages write 4,050 rows (the page,
- * its index entries and FTS row, its queue row; its history, files and favorites add theirs) and
- * read 53,327, ~4 % and ~1 % of the free plan's day, in one batch of 18 statements.
+ * trashed. Measured (worker/test/purge.test.ts, spec §12): 1,000 pages write ~5,050 rows (the
+ * page, its index entries and FTS row, its queue row and its index entry; its history, files and
+ * favorites add theirs) and read ~52,000.
  */
 export const PURGE_MAX_PAGES = 1000;
+/** Rows a subtree walk yields at most: one past the cap, so an oversize subtree shows as such and nothing walks further. */
+const WALK = PURGE_MAX_PAGES + 1;
 
 /**
- * Trashed page ?1 and what goes with it for good: a row's sub-items trashed with it (the same
- * stamp, the sub-item tree of its database's schema) and every page below those, rows of a
- * database included. `+` keeps the sub-item candidates on the trashed_at index (the rows trashed
- * at that moment), not on the database's whole row list.
+ * Trashed page ?1, when `rootIf` holds for it (SQL over the alias `r`), and what goes with it for
+ * good: a row's sub-items trashed with it (the same stamp, the sub-item tree of its database's
+ * schema) and every page below those, rows of a database included. Nothing is walked when the
+ * root does not qualify, and every walk stops at WALK rows. `+` keeps the sub-item candidates on
+ * the trashed_at index (the rows trashed at that moment), not on the database's whole row list.
  */
-const PURGE_SUBTREE = `WITH RECURSIVE
-    root AS MATERIALIZED (SELECT id, kind, parent_id, trashed_at FROM pages WHERE id = ?1 AND trashed_at IS NOT NULL),
+const purgeSubtree = (rootIf: string) => `WITH RECURSIVE
+    root AS MATERIALIZED (SELECT r.id, r.kind, r.parent_id, r.trashed_at FROM pages r WHERE r.id = ?1 AND r.trashed_at IS NOT NULL AND ${rootIf}),
     sp(prop) AS MATERIALIZED (SELECT json_extract(d.schema, '$.sub_items.parent') FROM databases d, root WHERE root.kind = 'row' AND d.page_id = root.parent_id),
     item(id, up) AS MATERIALIZED (
       SELECT r.id, (SELECT json_extract(k.value, '$[0]') FROM json_each(r.props) k, sp WHERE k.key = sp.prop)
-      FROM root, pages r WHERE root.kind = 'row' AND r.trashed_at = root.trashed_at AND +r.parent_id = root.parent_id AND r.kind = 'row' AND r.id <> root.id),
-    items(id) AS (SELECT id FROM root UNION SELECT i.id FROM item i JOIN items ON i.up = items.id),
-    sub(id) AS (SELECT id FROM items UNION SELECT c.id FROM pages c JOIN sub ON c.parent_id = sub.id AND c.parent_kind IN ('page', 'database'))`;
+      FROM root, pages r WHERE root.kind = 'row' AND r.trashed_at = root.trashed_at AND +r.parent_id = root.parent_id AND r.kind = 'row' AND r.id <> root.id
+      LIMIT ${WALK}),
+    items(id) AS (SELECT id FROM root UNION SELECT i.id FROM item i JOIN items ON i.up = items.id LIMIT ${WALK}),
+    walk(id) AS (SELECT id FROM items UNION SELECT c.id FROM pages c JOIN walk ON c.parent_id = walk.id AND c.parent_kind IN ('page', 'database') LIMIT ${WALK}),
+    sub AS MATERIALIZED (SELECT id FROM walk)`;
 
 /**
- * DELETE /api/trash/:id ("Kalıcı olarak sil"): trashed page ?1 and its subtree (PURGE_SUBTREE)
- * deleted for good through the cron's statements (purgeStatements). `full` on the page (a private
- * page's owner has it); anyone else, and a page they cannot see, gets 404 page_not_found. A page
- * still live is 409 not_in_trash; a page below with its own permissions that the caller does not
- * have full on keeps it all (403); over PURGE_MAX_PAGES 413. The batch first queues the page as
- * its own marker (queued_at = now) under the guard, and every later statement holds only while
- * that marker is there, so a guard that fails deletes nothing (deleting the grants would otherwise
- * change the guard's answer half way). Other clients learn of it from a `gone` change row for
- * everyone who could see the page (its id is masked once it is gone). One D1 call; the caller
- * drains the queued rooms and file chunks (rooms/purge.ts).
+ * DELETE /api/trash/:id ("Kalıcı olarak sil", PR8-R1): trashed page ?1 and its subtree
+ * (purgeSubtree) deleted for good through the cron's statements (purgeStatements), final: its
+ * database rows get tombstones (`purged_rows`), so a database version restore never brings them
+ * back. Only a trash root (what the trash panel lists: its parent is not in the trash, else 409
+ * parent_trashed). The caller needs `full` on the page before anything is walked (a private
+ * page's owner has it): anyone else, and a page they cannot see, gets 404 page_not_found at the
+ * cost of a missing page's. Then `full` on every page of the subtree as they have it (the ACLs
+ * the subtree holds, a database's rows and sub-items included), else 403 purge_no_full_below; a
+ * page below still live is 409 purge_not_whole; over PURGE_MAX_PAGES 413. The batch first queues
+ * the page as its own marker (queued_at = now) under that guard, and every later statement holds
+ * only while the marker is there, so a guard that fails writes nothing (deleting the grants would
+ * otherwise change the guard's answer half way). Everyone who could see a page of the subtree gets
+ * a `gone` change row (the id is masked once the page is gone). One D1 call; the caller drains the
+ * queued rooms and file chunks and has the Workspace DO drop the rows from relations (`rows`).
  */
-export async function purgePage(db: D1Database, me: AuthUser, id: string): Promise<{ pages: number; queuedAt: number }> {
+export async function purgePage(db: D1Database, me: AuthUser, id: string): Promise<{ queuedAt: number; rows: PurgedRow[] }> {
   if (!UUID.test(id)) fail(404, 'page_not_found');
   const now = Date.now();
+  const parentTrashed = `(r.parent_kind IN ('page', 'database') AND EXISTS (SELECT 1 FROM pages pp WHERE pp.id = r.parent_id AND pp.trashed_at IS NOT NULL))`;
+  const allowed = purgeSubtree(`NOT ${parentTrashed} AND ${hasFullSql('?1', '?3', { allowTrashed: true })}`);
   const live = `EXISTS (SELECT 1 FROM pages s WHERE s.id IN (SELECT id FROM sub) AND s.trashed_at IS NULL)`;
-  const blocked = `EXISTS (SELECT 1 FROM pages d WHERE d.id IN (SELECT id FROM sub) AND d.id <> ?1 AND d.perm_custom = 1 AND ${rankOnPageSql('d', '?3')} < ${rankOf('full')})`;
-  const marked = `EXISTS (SELECT 1 FROM room_purge_queue WHERE page_id = ?1 AND queued_at = ?2)`;
+  // The caller's effective level on every ACL the subtree holds (rows inherit their database's).
+  const blocked = `EXISTS (SELECT 1 FROM (SELECT d.acl_id, d.space_kind, d.space_id FROM pages d WHERE d.id IN (SELECT id FROM sub)
+      GROUP BY d.acl_id, d.space_kind, d.space_id) d WHERE ${rankOnPageSql('d', '?3')} < ${rankOf('full')})`;
+  // The subtree is walked twice at most (the check and the queueing); every later statement reads
+  // the queue rows this batch wrote (queued_at = now), and only while the page itself is among them.
+  const marked = `EXISTS (SELECT 1 FROM room_purge_queue mk WHERE mk.page_id = ?1 AND mk.queued_at = ?2)`;
+  const set = `SELECT q.page_id AS id FROM room_purge_queue q WHERE q.queued_at = ?2 AND ${marked}`;
   const binds = [id, now, me.id];
   const { access, extra } = await pageAccess(db, me, id, [
-    db.prepare(`${PURGE_SUBTREE} SELECT (SELECT COUNT(*) FROM sub) AS n, ${live} AS live, ${blocked} AS blocked`).bind(...binds),
+    db.prepare(`SELECT r.trashed_at IS NOT NULL AND ${parentTrashed} AS parent_trashed FROM pages r WHERE r.id = ?1`).bind(id),
+    // Over the cap, nothing else is looked at (the walk itself stopped one past it).
     db.prepare(
-      `${PURGE_SUBTREE} INSERT INTO room_purge_queue (page_id, queued_at) SELECT ?1, ?2
-       WHERE EXISTS (SELECT 1 FROM root) AND ${hasFullSql('?1', '?3', { allowTrashed: true })} AND NOT ${live} AND NOT ${blocked}
-         AND (SELECT COUNT(*) FROM sub) <= ${PURGE_MAX_PAGES}
+      `${allowed}, size(n) AS MATERIALIZED (SELECT COUNT(*) FROM sub)
+       SELECT n, CASE WHEN n <= ${PURGE_MAX_PAGES} THEN ${live} ELSE 0 END AS live, CASE WHEN n <= ${PURGE_MAX_PAGES} THEN ${blocked} ELSE 0 END AS blocked FROM size`,
+    ).bind(...binds),
+    db.prepare(
+      `${allowed} INSERT INTO room_purge_queue (page_id, queued_at) SELECT id, ?2 FROM sub
+       WHERE (SELECT COUNT(*) FROM sub) <= ${PURGE_MAX_PAGES} AND EXISTS (SELECT 1 FROM root) AND NOT ${live} AND NOT ${blocked}
        ON CONFLICT (page_id) DO UPDATE SET queued_at = excluded.queued_at`,
     ).bind(...binds),
     db.prepare(insertChangesSql(
-      `SELECT p.id AS page_id, 'gone' AS kind, g.principal AS acl_id, ?3 AS actor_id, ?2 AS at
-         FROM pages p JOIN acl_grants g ON g.acl_id = p.acl_id AND g.level <> 'none' WHERE p.id = ?1 AND ${marked}
-       UNION SELECT p.id, 'gone', 'u:' || p.space_id, ?3, ?2 FROM pages p WHERE p.id = ?1 AND p.space_kind = 'private' AND ${marked}`,
+      `SELECT ?1 AS page_id, 'gone' AS kind, w.principal AS acl_id, ?3 AS actor_id, ?2 AS at FROM (
+         SELECT DISTINCT g.principal FROM acl_grants g WHERE g.level <> 'none' AND g.acl_id IN (SELECT p.acl_id FROM pages p WHERE p.id IN (${set}))
+         UNION SELECT 'u:' || p.space_id FROM pages p WHERE p.id = ?1 AND p.space_kind = 'private' AND ${marked}) w`,
       me,
     )).bind(...binds),
-    bumpSeq(db),
-    ...purgeStatements(db, `${PURGE_SUBTREE} SELECT id FROM sub WHERE ${marked}`, [id, now], now),
+    db.prepare(`UPDATE meta SET value = CAST(${SEQ_BASE} AS TEXT) WHERE key = 'seq' AND ${marked}`).bind(id, now),
+    // Tombstones: a database version restore never re-creates these rows (their database stays).
+    db.prepare(
+      `INSERT OR IGNORE INTO purged_rows (row_id, database_id, purged_at)
+       SELECT p.id, p.parent_id, ?2 FROM pages p WHERE p.id IN (${set}) AND p.kind = 'row' AND p.parent_id NOT IN (${set})`,
+    ).bind(id, now),
+    ...purgeStatements(db, set, [id, now], now),
   ]);
   if (!access || access.level !== 'full') fail(404, 'page_not_found');
   if (access.page.trashed_at === null) fail(409, 'not_in_trash');
-  const check = extra[0]?.results[0] as { n: number; live: number; blocked: number } | undefined;
-  if (check?.blocked) fail(403, 'forbidden');
+  if ((extra[0]?.results[0] as { parent_trashed: number } | undefined)?.parent_trashed) fail(409, 'parent_trashed');
+  const check = extra[1]?.results[0] as { n: number; live: number; blocked: number } | undefined;
+  if (check?.blocked) fail(403, 'purge_no_full_below');
   if ((check?.n ?? 0) > PURGE_MAX_PAGES) fail(413, 'purge_too_large', { params: { max: PURGE_MAX_PAGES } });
-  if (!wrote(extra[1])) fail(409, 'page_conflict');
-  return { pages: check?.n ?? 0, queuedAt: now };
+  if (check?.live) fail(409, 'purge_not_whole');
+  if (!wrote(extra[2])) fail(409, 'page_conflict');
+  return { queuedAt: now, rows: (extra[6]?.results ?? []) as PurgedRow[] };
 }
