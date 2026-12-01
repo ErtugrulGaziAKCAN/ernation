@@ -142,6 +142,12 @@ test("editing a row's status updates the chart within 2 s", async () => {
 });
 
 test('export PNG and SVG download non-empty files', async () => {
+  // Data labels on: the file shows the formatted counts the screen shows.
+  const saved = viewsSaved(owner);
+  await (await openSettings(owner)).getByTestId('chart-toggle-data_labels').getByRole('switch').check();
+  await saved;
+  await owner.keyboard.press('Escape');
+  await expect(owner.locator('.chart-value').first()).toBeVisible();
   const name = (await owner.locator('[data-testid="db-view-tab"][aria-selected="true"] .db-tab-name').textContent())!.trim();
   for (const [item, ext] of [['PNG olarak indir', 'png'], ['SVG olarak indir', 'svg']] as const) {
     await owner.getByTestId('chart-export').click();
@@ -159,7 +165,11 @@ test('export PNG and SVG download non-empty files', async () => {
       expect(text).toContain('<svg');
       // Colours are inlined: the file needs no stylesheet and names no CSS variable.
       expect(text).not.toContain('var(--');
-      expect(text).toContain('data-category="bsl"');
+      // What the screen shows (an option's name, a formatted count), nothing it does not: no option
+      // ids, raw values, accessible summary, roles or test hooks (review I2).
+      expect(text).toContain('>Başlanmadı<');
+      expect(text).toContain(`>${counts.durum['Engelli']}<`);
+      for (const gone of ['data-', 'aria-', 'role=', '"bsl"', 'tabindex']) expect(text).not.toContain(gone);
     }
   }
 });

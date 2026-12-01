@@ -1391,12 +1391,12 @@ export const en: Messages = {
       noAxis: 'Choose an X axis for the chart.',
       noData: 'No data to show.',
       truncated: 'Showing the first 200 groups.',
+      stacksTruncated: 'Showing the first 50 stacks.',
       settings: 'Chart settings',
       none: 'None',
       groupBy: 'Group by',
       by: { option: 'Option', group: 'Group', relative: 'Relative', day: 'Day', week: 'Week', month: 'Month', year: 'Year', exact: 'Exact', alphabet: 'Alphabetical' },
       empty: (property: string) => `No ${property}`,
-      hidden: 'Hidden',
       checked: 'Checked',
       unchecked: 'Unchecked',
       relative: {

@@ -198,12 +198,13 @@
   --default-ink: #2c2c2b;
 
   /* Charts (Plan 5 Task 7, F30): axis lines, grid lines, axis and data labels, and one series colour
-     per option colour: the colour's -text, which reaches 3:1 on --bg in both themes (its -ink where
-     there is no -text). They name other tokens, so the dark theme follows on its own. */
+     per option colour: the colour's -text, which reaches 3:1 on --bg in both themes. The default
+     colour (and the empty group) is Notion's grey (P5-R57). They name other tokens, so the dark
+     theme follows on its own. */
   --chart-axis: var(--icon-secondary);
   --chart-grid: var(--divider);
   --chart-label: var(--text-secondary);
-  --chart-default: var(--default-ink);
+  --chart-default: var(--gray-text);
   --chart-gray: var(--gray-text);
   --chart-brown: var(--brown-text);
   --chart-orange: var(--orange-text);

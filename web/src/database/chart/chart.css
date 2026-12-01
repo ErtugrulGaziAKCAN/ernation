@@ -67,11 +67,22 @@
   stroke: var(--bg);
   stroke-width: 1;
 }
-.chart-mark.active {
-  stroke: var(--text);
-}
 .chart-hover {
   fill: var(--bg-hover);
+}
+.chart-hover-line {
+  stroke: var(--chart-axis);
+  stroke-width: 1;
+  stroke-dasharray: 3 3;
+}
+.chart-active-ring {
+  fill: none;
+  stroke: var(--text);
+  stroke-width: 2;
+}
+.chart-active-dot {
+  stroke: var(--bg);
+  stroke-width: 2;
 }
 .chart-tooltip {
   position: absolute;
@@ -93,8 +104,9 @@
 .chart-note {
   padding-left: 0;
 }
-/* Every value for screen readers, out of sight (opacity keeps it in the accessibility tree). */
-.chart-data {
+/* Every value for screen readers, and what the keyboard moved to, out of sight (opacity keeps them in the accessibility tree). */
+.chart-data,
+.chart-live {
   position: absolute;
   width: 1px;
   height: 1px;

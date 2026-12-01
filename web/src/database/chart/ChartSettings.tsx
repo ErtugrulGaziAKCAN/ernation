@@ -15,12 +15,13 @@ import { useT } from '../../i18n';
 import { Popover, type Anchor } from '../../ui/Popover';
 import { formulaTypesOf } from '../db-store';
 import { colorName } from '../NumberSettings';
-import { numericY, Y_FUNCTIONS } from './chart-model';
+import { hideEmptyPatch, hidesEmpty, numericY, Y_FUNCTIONS } from './chart-model';
 
 // "Grafik ayarları" (Plan 5 Task 7, `edit`): what to show (Dikey çubuk, Yatay çubuk, Çizgi, Halka,
 // Sayı), the X axis (the view's group property and how it groups), the Y axis (Say, or a number
-// property's sum, average, median, min, max or range), the stack (the sub-group), the colour,
-// the title, data labels, the legend and "Boş grupları gizle". Each choice is one `update` of the
+// property's, number formula's or number rollup's sum, average, median, min, max or range), the stack (the sub-group), the colour,
+// the title, data labels, the legend and "Boş grupları gizle" (the view's group settings, one switch
+// with the group menu's: the server drops empty groups before its cap). Each choice is one `update` of the
 // view through the store (`updateViews`), saved at once like the group menu's changes.
 
 const KINDS: readonly ChartConfig['kind'][] = ['bar_v', 'bar_h', 'line', 'donut', 'number'];
@@ -64,7 +65,12 @@ export function ChartSettings(props: { anchor: Anchor; view: FullView; schema: S
   const toggle = (key: 'data_labels' | 'legend' | 'hide_empty', label: string) => (
     <label className="db-toggle" data-testid={`chart-toggle-${key}`}>
       <span>{label}</span>
-      <input type="checkbox" role="switch" checked={chart[key]} onChange={(e) => setChart({ [key]: e.currentTarget.checked })} />
+      {key === 'hide_empty' ? (
+        // The group settings' switch (the group menu's too): the server drops empty groups before its cap.
+        <input type="checkbox" role="switch" checked={hidesEmpty(view)} onChange={(e) => props.onPatch(hideEmptyPatch(view, e.currentTarget.checked))} />
+      ) : (
+        <input type="checkbox" role="switch" checked={chart[key]} onChange={(e) => setChart({ [key]: e.currentTarget.checked })} />
+      )}
     </label>
   );
 

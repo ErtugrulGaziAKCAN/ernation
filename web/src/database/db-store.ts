@@ -125,9 +125,10 @@ export type DbState = {
   searchApplied: string;
   /** The groups of a grouped view (counts, calculations, a board column's next cursor, a stacked chart's cells). */
   groups: QueryGroup[];
-  /** The sub-groups of a sub-grouped view, and whether the chart caps cut groups (Task 7). */
+  /** The sub-groups of a sub-grouped view, and whether the chart caps cut groups or sub-groups (Task 7). */
   subGroups: QueryGroup[];
   groupsTruncated: boolean;
+  subGroupsTruncated: boolean;
   /** The view's calculations over every row its filter and search keep. */
   calculations: Record<string, Computed>;
   /** Names of people the answer names whom the reader cannot list (never their emails, F29). */
@@ -423,6 +424,7 @@ export function createDbStore(dbId: string, deps: DbDeps, source?: ViewSource): 
   let people: Record<string, string> = {};
   let subGroups: QueryGroup[] = [];
   let groupsTruncated = false;
+  let subGroupsTruncated = false;
   /** The rendered window (F4); the first page until the view says otherwise. */
   let win: [number, number] = [0, PAGE_SIZE - 1];
   let readingStale = false;
@@ -451,7 +453,7 @@ export function createDbStore(dbId: string, deps: DbDeps, source?: ViewSource): 
 
   let state: DbState = {
     status, info, rows: [], total: 0, hasMore: false, loadingMore: false, error: null, stale: false, seenVersion: 0,
-    views: [], view: null, draft: null, search: '', searchApplied: '', groups: [], subGroups: [], groupsTruncated: false, calculations: {}, people: {}, staleRows, gap: null,
+    views: [], view: null, draft: null, search: '', searchApplied: '', groups: [], subGroups: [], groupsTruncated: false, subGroupsTruncated: false, calculations: {}, people: {}, staleRows, gap: null,
   };
   const listeners = new Set<() => void>();
 
@@ -521,7 +523,7 @@ export function createDbStore(dbId: string, deps: DbDeps, source?: ViewSource): 
   const emit = () => {
     state = {
       status, info, rows: shown(), total, hasMore: cursor !== null, loadingMore, error, stale, seenVersion: Math.max(seen, info?.schema_version ?? 0),
-      views: views(), view: activeView(), draft: currentDraft(), search, searchApplied, groups, subGroups, groupsTruncated, calculations, people, staleRows, gap,
+      views: views(), view: activeView(), draft: currentDraft(), search, searchApplied, groups, subGroups, groupsTruncated, subGroupsTruncated, calculations, people, staleRows, gap,
     };
     for (const l of [...listeners]) l();
   };
@@ -606,6 +608,7 @@ export function createDbStore(dbId: string, deps: DbDeps, source?: ViewSource): 
       people = result.people ?? {};
       subGroups = result.sub_groups ?? [];
       groupsTruncated = result.groups_truncated === true;
+      subGroupsTruncated = result.sub_groups_truncated === true;
     };
     if (reset || (pages <= 1 && !gap)) {
       confirmed = first;

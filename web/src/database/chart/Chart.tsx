@@ -1,12 +1,12 @@
 import { defaultChart, formatNumber, type ChartSettings as ChartConfig, type FullView, type GroupBy, type NumberRange, type OptionColor, type Schema } from '@ernation/shared';
 import { Download, SlidersHorizontal } from 'lucide-react';
-import { useEffect, useId, useMemo, useRef, useState, type KeyboardEvent, type ReactNode } from 'react';
+import { memo, useEffect, useId, useMemo, useRef, useState, type CSSProperties, type KeyboardEvent, type ReactNode } from 'react';
 import { errorText, useT, type Locale, type Messages } from '../../i18n';
 import { MenuItem, Popover } from '../../ui/Popover';
 import { toast } from '../../ui/toast';
 import type { CellCtx } from '../cells';
 import type { DbState, DbStore } from '../db-store';
-import { chartSeries, HIDDEN_KEY, type ChartData, type KeyLabels } from './chart-model';
+import { chartSeries, type ChartData, type KeyLabels } from './chart-model';
 import { ChartSettings } from './ChartSettings';
 import { download, fileName, toPng, toSvg } from './export';
 import { CHAR_WIDTH, fitLabel, layoutBars, layoutDonut, layoutLine, type Size } from './layout';
@@ -15,12 +15,16 @@ import './chart.css';
 // The chart view (Plan 5 Task 7, parity "Grafik"): vertical and horizontal bars, a line, a donut or
 // one number, drawn as our own SVG from the query's group counts and calculations (chart-model.ts;
 // the server computes them on the reader's masked rows, F5). The SVG is one tab stop with an
-// accessible summary; the arrow keys (or the pointer) move a tooltip with the value and its share;
-// a visually hidden table holds every value for screen readers. "Grafik ayarları" (`edit`) sets the
+// accessible summary; the arrow keys (or the pointer) move a tooltip with the value and its share,
+// read out politely only when the keyboard moved it; a visually hidden table holds every value for
+// screen readers. The marks are built once per answer and size: hovering redraws only the overlay. "Grafik ayarları" (`edit`) sets the
 // chart through the view's `update`; "Dışa aktar" saves it as PNG or SVG.
 
-/** Series colours when the axis has none of its own: blue first (F30, theme.css `--chart-<c>`). */
-export const PALETTE: readonly OptionColor[] = ['blue', 'orange', 'green', 'purple', 'pink', 'yellow', 'red', 'brown', 'gray', 'default'];
+/** Series colours when the axis has none of its own: blue first (F30, theme.css `--chart-<c>`); grey is the empty group's. */
+export const PALETTE: readonly OptionColor[] = ['blue', 'orange', 'green', 'purple', 'pink', 'yellow', 'red', 'brown'];
+/** One colour ("Renk" other than Otomatik): series and slices tell apart by shade, lines by dash (review M3). */
+export const SHADES = [1, 0.7, 0.45, 0.25] as const;
+export const DASHES = ['', '6 4', '2 3', '10 3 2 3'] as const;
 const chartColor = (c: OptionColor) => `var(--chart-${c})`;
 const HEIGHT = 320;
 const NUMBER_HEIGHT = 160;
@@ -34,9 +38,9 @@ const RELATIVE_KEYS = new Set(['today', 'yesterday', 'tomorrow', 'past_7_days', 
 const isRange = (by: GroupBy['by']): by is NumberRange => typeof by === 'object' && by !== null;
 
 /**
- * The labels of the group keys the schema and `people` do not name: the empty group, a masked
- * "hidden" person or page, status groups, checkboxes, dates by their grouping, number ranges,
- * people the reader may list, related pages by title, text as it is.
+ * The labels of the group keys the schema and `people` do not name: the empty group, status
+ * groups, checkboxes, dates by their grouping, number ranges, people the reader may list, related
+ * pages by title, text (a formula's "hidden" too) as it is.
  */
 export function keyLabels(schema: Schema, m: Messages, locale: Locale, ctx: Pick<CellCtx, 'users' | 'titles'>): KeyLabels {
   const mc = m.database.chart;
@@ -48,8 +52,6 @@ export function keyLabels(schema: Schema, m: Messages, locale: Locale, ctx: Pick
     const name = prop?.name ?? '';
     if (key === '') return mc.empty(name);
     const t = prop?.type;
-    const named = t === 'people' || t === 'created_by' || t === 'last_edited_by' || t === 'relation' || t === 'formula' || t === 'rollup';
-    if (named && key === HIDDEN_KEY) return mc.hidden;
     if (t === 'status' && axis.by === 'group') return (m.database.status.groups as Record<string, string>)[key] ?? key;
     if (t === 'checkbox') return key === 'true' ? mc.checked : mc.unchecked;
     if (t === 'people' || t === 'created_by' || t === 'last_edited_by') return ctx.users.get(key)?.name || '?';
@@ -109,29 +111,33 @@ function useWidth(ref: React.RefObject<HTMLElement | null>): number {
   return width;
 }
 
-type Legend = { label: string; color: string }[];
+/** A mark's paint: its colour, and in one colour its shade (fill) or dash (line), outlined so it keeps 3:1. */
+type Paint = { color: string; shade: number; dash: string; mono: boolean };
+const fillStyle = (p: Paint): CSSProperties => (p.mono ? { fillOpacity: p.shade, stroke: p.color } : {});
+
+type LegendItem = { label: string; paint: Paint };
 
 /** Legend items laid out in rows within `width`. */
-function legendRows(items: Legend, width: number): { x: number; y: number; label: string; full: string; color: string }[] {
-  const out: { x: number; y: number; label: string; full: string; color: string }[] = [];
+function legendRows(items: LegendItem[], width: number): (LegendItem & { x: number; y: number; full: string })[] {
+  const out: (LegendItem & { x: number; y: number; full: string })[] = [];
   let x = 0;
   let row = 0;
   for (const it of items) {
     const label = fitLabel(it.label, 180);
-    const w = 16 + [...label].length * CHAR_WIDTH + 16;
+    const w = 24 + [...label].length * CHAR_WIDTH + 16;
     if (x > 0 && x + w > width) {
       x = 0;
       row++;
     }
-    out.push({ x, y: row * LEGEND_ROW, label, full: it.label, color: it.color });
+    out.push({ ...it, x, y: row * LEGEND_ROW, label, full: it.label });
     x += w;
   }
   return out;
 }
 
-/** One category's tooltip: its label and each series' value with its share. */
-function tooltipLines(data: ChartData, at: number, format: (v: number) => string, m: Messages, kind: ChartConfig['kind'], stacked: boolean): string[] {
-  const pct = new Intl.NumberFormat(undefined, { maximumFractionDigits: 1 });
+/** One category's tooltip: its label and each series' value with its share (in the app's language). */
+export function tooltipLines(data: ChartData, at: number, format: (v: number) => string, m: Messages, locale: Locale, kind: ChartConfig['kind'], stacked: boolean): string[] {
+  const pct = new Intl.NumberFormat(locale, { maximumFractionDigits: 1 });
   const positive = (v: number | null) => (v !== null && v > 0 ? v : 0);
   const whole = stacked
     ? data.series.reduce((s, x) => s + positive(x.values[at] ?? null), 0)
@@ -147,63 +153,71 @@ function tooltipLines(data: ChartData, at: number, format: (v: number) => string
   return lines;
 }
 
-/** The SVG of a chart (not the number kind): axes, marks, labels, legend and title. */
-function ChartSvg(props: { data: ChartData; chart: ChartConfig; view: FullView; width: number; format: (v: number) => string; summary: string; svgRef: React.RefObject<SVGSVGElement | null> }) {
-  const m = useT();
-  const { data, chart, width, format } = props;
-  const [active, setActive] = useState<number | null>(null);
-  const stacked = !!props.view.sub_group_by && chart.kind !== 'donut';
+type Scene = {
+  width: number;
+  height: number;
+  titleHeight: number;
+  /** Axes, marks, labels, legend and title: built once per answer, settings and width. */
+  content: ReactNode;
+  /** The category under a point of the plot, or null. */
+  bandOf: ((x: number, y: number) => number | null) | null;
+  /** Where the tooltip of category i points. */
+  tipAt(i: number): { x: number; y: number };
+  /** What marks the hovered category: a band behind the bars, a ring around a slice, a dot on a line. */
+  overlay(i: number): ReactNode;
+  /** The overlay goes behind the marks (a band) or over them (a ring, dots). */
+  behind: boolean;
+};
+
+/** The chart's whole drawing for `data` at `width` (no hover state: that is the overlay's). */
+function buildScene(data: ChartData, chart: ChartConfig, stacked: boolean, width: number, format: (v: number) => string): Scene {
   const n = data.categories.length;
   const mono = chart.colors !== 'auto' ? chartColor(chart.colors) : null;
   const byCategory = chart.kind !== 'line' && !stacked && data.categories.some((c) => c.color !== null);
-  const seriesColor = (j: number) => mono ?? chartColor(data.series[j]?.color ?? PALETTE[j % PALETTE.length]!);
-  const markColor = (i: number, j: number) => {
-    if (mono) return mono;
-    if (chart.kind === 'donut') return chartColor(data.categories[i]?.color ?? PALETTE[i % PALETTE.length]!);
-    if (byCategory) return chartColor(data.categories[i]?.color ?? PALETTE[0]!);
-    return seriesColor(j);
+  const paint = (color: string, k: number, many: boolean): Paint =>
+    mono && many ? { color: mono, shade: SHADES[k % SHADES.length]!, dash: DASHES[k % DASHES.length]!, mono: true } : { color, shade: 1, dash: '', mono: false };
+  const manySeries = data.series.length > 1;
+  const seriesPaint = (j: number) => paint(mono ?? chartColor(data.series[j]?.color ?? PALETTE[j % PALETTE.length]!), j, manySeries);
+  const markPaint = (i: number, j: number): Paint => {
+    if (chart.kind === 'donut') return paint(mono ?? chartColor(data.categories[i]?.color ?? PALETTE[i % PALETTE.length]!), i, true);
+    if (mono) return seriesPaint(j);
+    if (byCategory) return paint(chartColor(data.categories[i]?.color ?? PALETTE[0]!), 0, false);
+    return seriesPaint(j);
   };
-  const legend: Legend = !chart.legend
+  const legend: LegendItem[] = !chart.legend
     ? []
     : chart.kind === 'donut'
       ? data.categories.map((c, i) => {
           const v = data.series[0]?.values[i];
-          return { label: chart.data_labels && v !== null && v !== undefined ? `${c.label} · ${format(v)}` : c.label, color: markColor(i, 0) };
+          return { label: chart.data_labels && v !== null && v !== undefined ? `${c.label} · ${format(v)}` : c.label, paint: markPaint(i, 0) };
         })
-      : data.series.length > 1 || stacked
-        ? data.series.map((s, j) => ({ label: s.label, color: seriesColor(j) }))
+      : manySeries || stacked
+        ? data.series.map((s, j) => ({ label: s.label, paint: seriesPaint(j) }))
         : [];
   const legendItems = legendRows(legend, Math.max(100, width - 16));
-  const legendHeight = legendItems.length ? (legendItems.at(-1)!.y + LEGEND_ROW + 8) : 0;
+  const legendHeight = legendItems.length ? legendItems.at(-1)!.y + LEGEND_ROW + 8 : 0;
   const titleHeight = chart.title ? TITLE_HEIGHT : 0;
   const horizontal = chart.kind === 'bar_h';
   const plotHeight = horizontal ? Math.max(200, n * 28 + 40) : HEIGHT;
-  const height = titleHeight + plotHeight + legendHeight;
   const size: Size = { width: Math.max(160, width), height: plotHeight };
+  const height = titleHeight + plotHeight + legendHeight;
   const longest = Math.max(0, ...data.categories.map((c) => [...c.label].length));
   const labelWidth = Math.min(160, Math.max(48, longest * CHAR_WIDTH + 8), Math.round(size.width * 0.3));
 
   const marks: ReactNode[] = [];
   const axes: ReactNode[] = [];
   const labels: ReactNode[] = [];
-  let bandOf: ((x: number, y: number) => number | null) | null = null;
-  let tipAt: (i: number) => { x: number; y: number } = () => ({ x: size.width / 2, y: 0 });
+  let bandOf: Scene['bandOf'] = null;
+  let tipAt: Scene['tipAt'] = () => ({ x: size.width / 2, y: 0 });
+  let overlay: Scene['overlay'] = () => null;
 
   if (chart.kind === 'donut') {
     const d = layoutDonut(data.series, size);
     for (const s of d.slices) {
       const c = data.categories[s.category]!;
+      const p = markPaint(s.category, 0);
       marks.push(
-        <path
-          key={c.key}
-          d={s.path}
-          fill={markColor(s.category, 0)}
-          className={`chart-mark${active === s.category ? ' active' : ''}`}
-          data-testid="chart-slice"
-          data-category={c.key}
-          data-value={s.value}
-          onMouseEnter={() => setActive(s.category)}
-        >
+        <path key={c.key} d={s.path} fill={p.color} style={fillStyle(p)} className="chart-mark" data-testid="chart-slice" data-category={c.key} data-value={s.value}>
           <title>{c.label}</title>
         </path>,
       );
@@ -214,9 +228,21 @@ function ChartSvg(props: { data: ChartData; chart: ChartConfig; view: FullView; 
         {format(total)}
       </text>,
     );
-    tipAt = (i) => {
-      const s = d.slices.find((x) => x.category === i);
-      return s ? s.mid : { x: d.cx, y: d.cy };
+    const at = new Map(d.slices.map((x) => [x.category, x]));
+    bandOf = (x, y) => {
+      const dx = x - d.cx;
+      const dy = y - d.cy;
+      const r = Math.hypot(dx, dy);
+      if (r < d.inner || r > d.r) return null;
+      // The angle from 12 o'clock, clockwise, as the slices are laid out.
+      let a = Math.atan2(dy, dx);
+      if (a < -Math.PI / 2) a += 2 * Math.PI;
+      return d.slices.find((x) => a >= x.start && a < x.end)?.category ?? null;
+    };
+    tipAt = (i) => at.get(i)?.mid ?? { x: d.cx, y: d.cy };
+    overlay = (i) => {
+      const s = at.get(i);
+      return s ? <path d={s.path} className="chart-active-ring" /> : null;
     };
   } else {
     const opts = { format, labelWidth, integer: chart.y.fn === 'count' };
@@ -267,25 +293,30 @@ function ChartSvg(props: { data: ChartData; chart: ChartConfig; view: FullView; 
       const lg = geo as ReturnType<typeof layoutLine>;
       for (const l of lg.lines) {
         const s = data.series[l.series]!;
-        marks.push(<path key={`l${s.key}`} d={l.path} fill="none" stroke={seriesColor(l.series)} className="chart-line" data-testid="chart-line" />);
-        for (const p of l.points) {
-          marks.push(
-            <circle key={`p${s.key}:${p.category}`} cx={p.x} cy={p.y} r={active === p.category ? 5 : 3.5} fill={seriesColor(l.series)} data-testid="chart-point" data-category={data.categories[p.category]!.key} data-value={p.value} />,
-          );
+        const p = seriesPaint(l.series);
+        marks.push(<path key={`l${s.key}`} d={l.path} fill="none" stroke={p.color} strokeDasharray={p.dash || undefined} className="chart-line" data-testid="chart-line" />);
+        for (const pt of l.points) {
+          marks.push(<circle key={`p${s.key}:${pt.category}`} cx={pt.x} cy={pt.y} r={3.5} fill={p.color} data-testid="chart-point" data-category={data.categories[pt.category]!.key} data-value={pt.value} />);
           if (chart.data_labels) {
             labels.push(
-              <text key={`v${s.key}:${p.category}`} x={p.x} y={p.y - 9} textAnchor="middle" className="chart-label chart-value">
-                {format(p.value)}
+              <text key={`v${s.key}:${pt.category}`} x={pt.x} y={pt.y - 9} textAnchor="middle" className="chart-label chart-value">
+                {format(pt.value)}
               </text>,
             );
           }
         }
       }
+      overlay = (i) =>
+        lg.lines.flatMap((l) => {
+          const pt = l.points.find((x) => x.category === i);
+          return pt ? [<circle key={l.series} cx={pt.x} cy={pt.y} r={5.5} fill={seriesPaint(l.series).color} className="chart-active-dot" />] : [];
+        });
     } else {
       const bg = geo as ReturnType<typeof layoutBars>;
       for (const b of bg.bars) {
         const c = data.categories[b.category]!;
         const s = data.series[b.series]!;
+        const p = markPaint(b.category, b.series);
         marks.push(
           <rect
             key={`b${s.key}:${c.key}`}
@@ -294,7 +325,8 @@ function ChartSvg(props: { data: ChartData; chart: ChartConfig; view: FullView; 
             width={Math.max(0, b.width)}
             height={Math.max(0, b.height)}
             rx={2}
-            fill={markColor(b.category, b.series)}
+            fill={p.color}
+            style={fillStyle(p)}
             className="chart-mark"
             data-testid="chart-bar"
             data-category={c.key}
@@ -328,6 +360,22 @@ function ChartSvg(props: { data: ChartData; chart: ChartConfig; view: FullView; 
         }
       }
     }
+    if (chart.kind !== 'line') {
+      overlay = (i) =>
+        horizontal ? (
+          <rect className="chart-hover" x={plot.x} width={plot.width} y={centers[i]! - band / 2} height={band} />
+        ) : (
+          <rect className="chart-hover" y={plot.y} height={plot.height} x={centers[i]! - band / 2} width={band} />
+        );
+    } else {
+      const dots = overlay;
+      overlay = (i) => (
+        <>
+          <line className="chart-hover-line" x1={centers[i]} x2={centers[i]} y1={plot.y} y2={plot.y + plot.height} />
+          {dots(i)}
+        </>
+      );
+    }
     bandOf = (x, y) => {
       const along = horizontal ? y - plot.y : x - plot.x;
       const i = Math.floor(along / band);
@@ -335,20 +383,60 @@ function ChartSvg(props: { data: ChartData; chart: ChartConfig; view: FullView; 
     };
     // Below the hovered row (horizontal), or inside the top of the hovered column.
     tipAt = (i) => (horizontal ? { x: plot.x + plot.width / 2, y: centers[i]! + band / 2 } : { x: centers[i]!, y: plot.y });
-    if (active !== null && active < n) {
-      marks.unshift(
-        horizontal ? (
-          <rect key="hover" data-export="skip" className="chart-hover" x={plot.x} width={plot.width} y={centers[active]! - band / 2} height={band} />
-        ) : (
-          <rect key="hover" data-export="skip" className="chart-hover" y={plot.y} height={plot.height} x={centers[active]! - band / 2} width={band} />
-        ),
-      );
-    }
   }
+
+  const content = (
+    <>
+      {chart.title && (
+        <text x={8} y={22} className="chart-title" data-testid="chart-title">
+          <title>{chart.title}</title>
+          {fitLabel(chart.title, size.width - 16, 9)}
+        </text>
+      )}
+      <g transform={`translate(0 ${titleHeight})`}>
+        {axes}
+        <g data-layer="marks">{marks}</g>
+        {labels}
+      </g>
+      {legendItems.length > 0 && (
+        <g transform={`translate(8 ${titleHeight + plotHeight + 4})`} data-testid="chart-legend">
+          {legendItems.map((it, i) => (
+            <g key={i} transform={`translate(${it.x} ${it.y})`}>
+              {chart.kind === 'line' ? (
+                <line x1={0} x2={16} y1={9} y2={9} stroke={it.paint.color} strokeDasharray={it.paint.dash || undefined} className="chart-line" />
+              ) : (
+                <rect width={12} height={12} y={3} rx={2} fill={it.paint.color} style={fillStyle(it.paint)} className="chart-swatch" />
+              )}
+              <text x={22} y={9} dominantBaseline="middle" className="chart-label">
+                <title>{it.full}</title>
+                {it.label}
+              </text>
+            </g>
+          ))}
+        </g>
+      )}
+    </>
+  );
+  return { width: size.width, height, titleHeight, content, bandOf, tipAt, overlay, behind: chart.kind === 'bar_v' || chart.kind === 'bar_h' };
+}
+
+/** The drawing, kept as it is while only the hover changes (review M5). */
+const Drawing = memo(function Drawing({ content }: { content: ReactNode }) {
+  return <>{content}</>;
+});
+
+/** The SVG of a chart (not the number kind): the drawing, the hover overlay and the tooltip. */
+function ChartSvg(props: { data: ChartData; chart: ChartConfig; view: FullView; width: number; format: (v: number) => string; summary: string; locale: Locale; svgRef: React.RefObject<SVGSVGElement | null> }) {
+  const m = useT();
+  const { data, chart, width, format } = props;
+  const [active, setActive] = useState<{ at: number; key: boolean } | null>(null);
+  const stacked = !!props.view.sub_group_by && chart.kind !== 'donut';
+  const n = data.categories.length;
+  const scene = useMemo(() => buildScene(data, chart, stacked, width, format), [data, chart, stacked, width, format]);
 
   const onKey = (e: KeyboardEvent<SVGSVGElement>) => {
     if (n === 0) return;
-    const cur = active ?? -1;
+    const cur = active?.at ?? -1;
     let next: number | null = null;
     if (e.key === 'ArrowRight' || e.key === 'ArrowDown') next = Math.min(n - 1, cur + 1);
     else if (e.key === 'ArrowLeft' || e.key === 'ArrowUp') next = Math.max(0, cur - 1);
@@ -357,9 +445,15 @@ function ChartSvg(props: { data: ChartData; chart: ChartConfig; view: FullView; 
     else if (e.key === 'Escape') return setActive(null);
     if (next === null) return;
     e.preventDefault();
-    setActive(next);
+    setActive({ at: next, key: true });
   };
-  const tip = active !== null && active < n ? { at: tipAt(active), title: data.categories[active]!.label, lines: tooltipLines(data, active, format, m, chart.kind, stacked) } : null;
+  const shown = active !== null && active.at < n ? active : null;
+  const overlayLayer = shown && (
+    <g transform={`translate(0 ${scene.titleHeight})`} data-export="skip" className="chart-overlay">
+      {scene.overlay(shown.at)}
+    </g>
+  );
+  const tip = shown ? { at: scene.tipAt(shown.at), title: data.categories[shown.at]!.label, lines: tooltipLines(data, shown.at, format, m, props.locale, chart.kind, stacked) } : null;
 
   return (
     <div className="chart-canvas">
@@ -369,53 +463,37 @@ function ChartSvg(props: { data: ChartData; chart: ChartConfig; view: FullView; 
         role="img"
         aria-label={props.summary}
         tabIndex={0}
-        width={size.width}
-        height={height}
-        viewBox={`0 0 ${size.width} ${height}`}
+        width={scene.width}
+        height={scene.height}
+        viewBox={`0 0 ${scene.width} ${scene.height}`}
         data-testid="chart-svg"
         data-kind={chart.kind}
         onKeyDown={onKey}
         onBlur={() => setActive(null)}
         onMouseMove={(e) => {
-          if (!bandOf) return;
+          if (!scene.bandOf) return;
           const r = e.currentTarget.getBoundingClientRect();
-          setActive(bandOf(e.clientX - r.left, e.clientY - r.top - titleHeight));
+          const at = scene.bandOf(e.clientX - r.left, e.clientY - r.top - scene.titleHeight);
+          setActive((cur) => (at === null ? null : cur && cur.at === at && !cur.key ? cur : { at, key: false }));
         }}
         onMouseLeave={() => setActive(null)}
       >
-        {chart.title && (
-          <text x={8} y={22} className="chart-title" data-testid="chart-title">
-            <title>{chart.title}</title>
-            {fitLabel(chart.title, size.width - 16, 9)}
-          </text>
-        )}
-        <g transform={`translate(0 ${titleHeight})`}>
-          {axes}
-          {marks}
-          {labels}
-        </g>
-        {legendItems.length > 0 && (
-          <g transform={`translate(8 ${titleHeight + plotHeight + 4})`} data-testid="chart-legend">
-            {legendItems.map((it, i) => (
-              <g key={i} transform={`translate(${it.x} ${it.y})`}>
-                <rect width={10} height={10} y={4} rx={2} fill={it.color} />
-                <text x={16} y={9} dominantBaseline="middle" className="chart-label">
-                  <title>{it.full}</title>
-                  {it.label}
-                </text>
-              </g>
-            ))}
-          </g>
-        )}
+        {shown && scene.behind && overlayLayer}
+        <Drawing content={scene.content} />
+        {shown && !scene.behind && overlayLayer}
       </svg>
       {tip && (
-        <div className="chart-tooltip" role="status" data-testid="chart-tooltip" style={{ left: tip.at.x, top: tip.at.y + titleHeight }}>
+        <div className="chart-tooltip" aria-hidden="true" data-testid="chart-tooltip" style={{ left: tip.at.x, top: tip.at.y + scene.titleHeight }}>
           <div className="chart-tooltip-title">{tip.title}</div>
           {tip.lines.map((l, i) => (
             <div key={i}>{l}</div>
           ))}
         </div>
       )}
+      {/* Read out only what the keyboard moved to, politely (review M6). */}
+      <div className="chart-live" aria-live="polite" data-testid="chart-live">
+        {tip && shown?.key ? [tip.title, ...tip.lines].join(', ') : ''}
+      </div>
     </div>
   );
 }
@@ -451,25 +529,41 @@ export function ChartView(props: { store: DbStore; state: DbState; schema: Schem
   const mc = m.database.chart;
   const { state, schema, ctx } = props;
   const view = state.view!;
-  const chart = view.chart ?? defaultChart();
+  const chart = useMemo(() => view.chart ?? defaultChart(), [view.chart]);
   const host = useRef<HTMLDivElement>(null);
   const svgRef = useRef<SVGSVGElement>(null);
   const width = useWidth(host);
   const [settings, setSettings] = useState<HTMLElement | null>(null);
   const [exporting, setExporting] = useState<HTMLElement | null>(null);
   const tableId = useId();
-  const labels = useMemo(() => keyLabels(schema, m, ctx.locale, ctx), [schema, m, ctx]);
+  const locale = ctx.locale;
+  const { users, titles } = ctx;
+  const labels = useMemo(() => keyLabels(schema, m, locale, { users, titles }), [schema, m, locale, users, titles]);
   const shown = useMemo(() => ({ ...view, chart }), [view, chart]);
   const data = useMemo(
-    () => chartSeries({ groups: state.groups, sub_groups: state.subGroups, groups_truncated: state.groupsTruncated ? true : undefined, calculations: state.calculations, people: state.people }, shown, schema, labels),
-    [state.groups, state.subGroups, state.groupsTruncated, state.calculations, state.people, shown, schema, labels],
+    () =>
+      chartSeries(
+        {
+          groups: state.groups,
+          sub_groups: state.subGroups,
+          groups_truncated: state.groupsTruncated ? true : undefined,
+          sub_groups_truncated: state.subGroupsTruncated ? true : undefined,
+          calculations: state.calculations,
+          people: state.people,
+        },
+        shown,
+        schema,
+        labels,
+      ),
+    [state.groups, state.subGroups, state.groupsTruncated, state.subGroupsTruncated, state.calculations, state.people, shown, schema, labels],
   );
-  const format = useMemo(() => valueFormat(chart, schema, ctx.locale), [chart, schema, ctx.locale]);
+  const format = useMemo(() => valueFormat(chart, schema, locale), [chart, schema, locale]);
   const what = yLabel(chart, schema, m);
   const name = view.name || m.database.views.types.chart;
   const ready = state.status === 'ready';
   const noAxis = chart.kind !== 'number' && !view.group_by;
-  const hasData = chart.kind === 'number' ? data.total !== null : data.categories.length > 0 && data.series.some((s) => s.values.some((v) => v !== null && v !== 0));
+  // Groups whose values are all 0 still draw (zero-height bars, review M11).
+  const hasData = chart.kind === 'number' ? data.total !== null : data.categories.length > 0;
 
   const items = data.categories.slice(0, 10).map((c, i) => {
     const total = data.series.reduce<number | null>((s, x) => (x.values[i] === null || x.values[i] === undefined ? s : (s ?? 0) + x.values[i]!), null);
@@ -519,10 +613,15 @@ export function ChartView(props: { store: DbStore; state: DbState; schema: Schem
         <NumberSvg value={format(data.total!)} label={what} title={chart.title} width={width} summary={summary} svgRef={svgRef} />
       ) : (
         <>
-          <ChartSvg data={data} chart={chart} view={view} width={width} format={format} summary={summary} svgRef={svgRef} />
+          <ChartSvg data={data} chart={chart} view={view} width={width} format={format} summary={summary} locale={locale} svgRef={svgRef} />
           {data.truncated && (
             <p className="db-empty-note chart-note" role="status" data-testid="chart-truncated">
               {mc.truncated}
+            </p>
+          )}
+          {data.stacksTruncated && (
+            <p className="db-empty-note chart-note" role="status" data-testid="chart-stacks-truncated">
+              {mc.stacksTruncated}
             </p>
           )}
           <div className="chart-data">

@@ -1232,13 +1232,13 @@ export const tr = {
       noAxis: 'Grafik için bir X ekseni seçin.',
       noData: 'Gösterilecek veri yok.',
       truncated: 'İlk 200 grup gösteriliyor.',
+      stacksTruncated: 'İlk 50 yığın gösteriliyor.',
       /** Ours: the settings button, choices and the labels of group keys. */
       settings: 'Grafik ayarları',
       none: 'Yok',
       groupBy: 'Gruplama',
       by: { option: 'Seçenek', group: 'Grup', relative: 'Göreli', day: 'Gün', week: 'Hafta', month: 'Ay', year: 'Yıl', exact: 'Tam değer', alphabet: 'Baş harf' },
       empty: (_property: string) => 'Boş',
-      hidden: 'Gizli',
       checked: 'İşaretli',
       unchecked: 'İşaretsiz',
       relative: {

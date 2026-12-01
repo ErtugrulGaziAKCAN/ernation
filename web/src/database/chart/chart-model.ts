@@ -1,4 +1,5 @@
 import {
+  isNumberRollup,
   MAX_GROUPS,
   MAX_SUB_GROUPS,
   type CalcFunction,
@@ -17,14 +18,15 @@ import type { QueryBody, QueryGroup, QueryResult } from '../../api';
 // `sub_group_by`, the y value each group's (each cell's) calculation `chart.y` — all from the
 // query's answer, which the server computes on the reader's masked rows (F5): a hidden row counts
 // nowhere and a hidden page is no group. People the reader cannot list are named from `people`
-// (F29); a masked "hidden" person or page key is one bucket the caller labels.
+// (F29). The empty group ("Boş") is grey, as Notion draws "No value".
 
 export type ChartCategory = { key: string; label: string; color: OptionColor | null };
 export type ChartSeries = { key: string; label: string; color: OptionColor | null; values: (number | null)[] };
-export type ChartData = { categories: ChartCategory[]; series: ChartSeries[]; total: number | null; truncated: boolean };
+/** `truncated`: more groups than the 200 shown; `stacksTruncated`: more stacks than the 50 shown. */
+export type ChartData = { categories: ChartCategory[]; series: ChartSeries[]; total: number | null; truncated: boolean; stacksTruncated: boolean };
 /** What a chart reads from a query's answer. */
-export type ChartAnswer = Pick<QueryResult, 'groups' | 'sub_groups' | 'groups_truncated' | 'calculations' | 'people'>;
-/** A group key's text when the schema and `people` do not name it (dates, numbers, text, status groups, the empty and the "hidden" key). */
+export type ChartAnswer = Pick<QueryResult, 'groups' | 'sub_groups' | 'groups_truncated' | 'sub_groups_truncated' | 'calculations' | 'people'>;
+/** A group key's text when the schema and `people` do not name it (dates, numbers, text, status groups, the empty group). */
 export type KeyLabels = (key: string, axis: GroupBy) => string;
 
 /** The y functions besides `count` ("Say"): numeric calculations of a number property. */
@@ -32,12 +34,12 @@ export const Y_FUNCTIONS = ['sum', 'average', 'median', 'min', 'max', 'range'] a
 
 /** Status groups' colours (Notion's: to-do grey, in progress blue, complete green). */
 const STATUS_GROUP_COLORS: Record<string, OptionColor> = { to_do: 'gray', in_progress: 'blue', complete: 'green' };
-/** The key the server masks a person or page the reader may not see with (views F6). */
-export const HIDDEN_KEY = 'hidden';
+/** The empty group's colour: Notion's grey (theme.css `--chart-default`). */
+const EMPTY_COLOR: OptionColor = 'default';
 
-/** The number properties a y function fits: numbers, and formulas whose result is a number. */
+/** The number properties a y function fits: numbers, formulas whose result is a number, rollups whose function gives one. */
 export function numericY(schema: Schema, formulaTypes: ReadonlyMap<string, FType>): PropertyDef[] {
-  return schema.properties.filter((p) => p.type === 'number' || (p.type === 'formula' && formulaTypes.get(p.id) === 'number'));
+  return schema.properties.filter((p) => p.type === 'number' || (p.type === 'formula' && formulaTypes.get(p.id) === 'number') || isNumberRollup(p));
 }
 
 /**
@@ -57,6 +59,19 @@ export function chartQuery(view: FullView | null): Partial<QueryBody> {
   };
 }
 
+/**
+ * "Boş grupları gizle" of a chart: the view's group settings (the server drops empty groups before
+ * the 200-group cap, review M1), the same setting the group menu shows; `chart.hide_empty` follows.
+ */
+export const hidesEmpty = (view: FullView): boolean => view.group_settings.hide_empty;
+export function hideEmptyPatch(view: FullView, on: boolean): Partial<FullView> {
+  return {
+    group_settings: { ...view.group_settings, hide_empty: on },
+    sub_group_settings: { ...view.sub_group_settings, hide_empty: on },
+    ...(view.chart ? { chart: { ...view.chart, hide_empty: on } } : {}),
+  };
+}
+
 const numberOf = (c: Computed | undefined): number | null => (c && c.t === 'number' && Number.isFinite(c.v) ? c.v : null);
 
 /** A group's (or cell's) y: its row count for `count`, else its calculation when that is a number. */
@@ -66,80 +81,51 @@ function yOf(g: { count: number; calculations?: Record<string, Computed> }, y: {
 
 type Namer = (key: string) => { label: string; color: OptionColor | null };
 
-/** How an axis' keys read: option names and colours, status group colours, people by name, else `labels`. */
+/** How an axis' keys read: option names and colours, status group colours, people by name, the empty group grey, else `labels`. */
 function namer(schema: Schema, axis: GroupBy, answer: ChartAnswer, labels: KeyLabels): Namer {
   const prop = schema.properties.find((p) => p.id === axis.property);
   const byGroup = prop?.type === 'status' && axis.by === 'group';
   const options = prop && (prop.type === 'select' || prop.type === 'status' || prop.type === 'multi_select') && !byGroup ? new Map((prop.config as SelectConfig).options.map((o) => [o.id, o])) : null;
-  const named = prop && (prop.type === 'people' || prop.type === 'created_by' || prop.type === 'last_edited_by' || prop.type === 'relation' || prop.type === 'formula' || prop.type === 'rollup');
+  const named = prop && (prop.type === 'people' || prop.type === 'created_by' || prop.type === 'last_edited_by' || prop.type === 'formula' || prop.type === 'rollup');
   const people = answer.people ?? {};
   return (key) => {
+    if (key === '') return { label: labels(key, axis), color: EMPTY_COLOR };
     const option = options?.get(key);
     if (option) return { label: option.name, color: option.color };
     if (byGroup) return { label: labels(key, axis), color: STATUS_GROUP_COLORS[key] ?? null };
-    // A person the reader cannot list, named by the server; never a "hidden" placeholder's.
-    if (named && key !== HIDDEN_KEY && key !== '' && people[key] !== undefined) return { label: people[key]!, color: null };
+    // A person the reader cannot list, named by the server (F29).
+    if (named && people[key] !== undefined) return { label: people[key]!, color: null };
     return { label: labels(key, axis), color: null };
   };
 }
 
-/** Merges entries with the same key (a masked "hidden" key is one bucket however the answer splits it), adding their values. */
-function merged<T extends { key: string }>(list: T[], add: (into: T, from: T) => void): T[] {
-  const at = new Map<string, T>();
-  const out: T[] = [];
-  for (const x of list) {
-    const have = at.get(x.key);
-    if (have) add(have, x);
-    else {
-      const copy = { ...x };
-      at.set(x.key, copy);
-      out.push(copy);
-    }
-  }
-  return out;
-}
-
 /**
  * A chart's categories (x), series (the stack, or one unnamed series) and total (the `number`
- * kind's whole-set value), from a query's answer. `hide_empty` drops groups (and stack series) with
- * no rows; a donut takes one series, the groups' own values; `truncated`: more groups than shown.
+ * kind's whole-set value), from a query's answer. With "Boş grupları gizle" (`hidesEmpty`) groups
+ * and stack series with no rows stay out (the server drops them already); a donut takes one series,
+ * the groups' own values.
  */
 export function chartSeries(result: ChartAnswer, view: FullView, schema: Schema, labels: KeyLabels): ChartData {
   const chart = view.chart;
-  const none: ChartData = { categories: [], series: [], total: null, truncated: false };
+  const none: ChartData = { categories: [], series: [], total: null, truncated: false, stacksTruncated: false };
   if (!chart) return none;
   const y = chart.y;
   if (chart.kind === 'number') return { ...none, total: numberOf(result.calculations?.[y.property]) };
   if (!view.group_by) return none;
 
+  const hide = hidesEmpty(view);
   const xName = namer(schema, view.group_by, result, labels);
-  type Raw = { key: string; group: QueryGroup; count: number };
-  let groups: Raw[] = merged(
-    (result.groups ?? []).map((g) => ({ key: g.key, group: g, count: g.count })),
-    (into, from) => {
-      into.count += from.count;
-      into.group = { ...into.group, count: into.count, calculations: undefined, cells: [...(into.group.cells ?? []), ...(from.group.cells ?? [])] };
-    },
-  );
-  if (chart.hide_empty) groups = groups.filter((g) => g.count > 0);
+  const groups: QueryGroup[] = (result.groups ?? []).filter((g) => !hide || g.count > 0);
   const categories = groups.map((g) => ({ key: g.key, ...xName(g.key) }));
   const truncated = !!result.groups_truncated;
 
   const stack = view.sub_group_by && chart.kind !== 'donut' ? view.sub_group_by : null;
   if (!stack) {
-    return { categories, series: [{ key: '', label: '', color: null, values: groups.map((g) => yOf(g.group, y)) }], total: null, truncated };
+    return { categories, series: [{ key: '', label: '', color: null, values: groups.map((g) => yOf(g, y)) }], total: null, truncated, stacksTruncated: false };
   }
   const sName = namer(schema, stack, result, labels);
-  const cellsOf = (g: Raw) => merged([...(g.group.cells ?? [])], (into, from) => {
-    into.count += from.count;
-    into.calculations = undefined;
-  });
-  const cells = groups.map((g) => new Map(cellsOf(g).map((c) => [c.key, c])));
-  let subs = merged(
-    (result.sub_groups ?? []).map((s) => ({ key: s.key, count: s.count })),
-    (into, from) => void (into.count += from.count),
-  );
-  if (chart.hide_empty) subs = subs.filter((s) => cells.some((m) => (m.get(s.key)?.count ?? 0) > 0));
+  const cells = groups.map((g) => new Map((g.cells ?? []).map((c) => [c.key, c])));
+  const subs = (result.sub_groups ?? []).filter((s) => !hide || cells.some((m) => (m.get(s.key)?.count ?? 0) > 0));
   const series = subs.map((s) => ({
     key: s.key,
     ...sName(s.key),
@@ -149,5 +135,5 @@ export function chartSeries(result: ChartAnswer, view: FullView, schema: Schema,
       return yOf(c, y);
     }),
   }));
-  return { categories, series, total: null, truncated };
+  return { categories, series, total: null, truncated, stacksTruncated: !!result.sub_groups_truncated };
 }

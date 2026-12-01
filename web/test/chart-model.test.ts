@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { defaultView, type FullView, type Schema } from '@ernation/shared';
 import type { QueryGroup, QueryResult } from '../src/api';
-import { chartQuery, chartSeries, numericY } from '../src/database/chart/chart-model';
+import { chartQuery, chartSeries, hideEmptyPatch, numericY } from '../src/database/chart/chart-model';
 
 // The chart's data (Plan 5 Task 7): categories, series and the total from the query's group counts
 // and calculations, all computed by the server on the reader's masked rows (F5); people the reader
@@ -32,13 +32,18 @@ const SCHEMA: Schema = {
     { id: 'sorumlu', name: 'Sorumlu', type: 'people', config: { limit: null } },
     { id: 'metin', name: 'Metin', type: 'rich_text', config: {} },
     { id: 'iki', name: 'İki kat', type: 'formula', config: { expression: 'prop("Sayı") * 2' } },
+    { id: 'proje', name: 'Proje', type: 'relation', config: { target: 'f0000000-0000-4000-8000-000000000001', partner: null, limit: null } },
+    { id: 'kac', name: 'Proje sayısı', type: 'rollup', config: { relation: 'proje', target: 'title', function: 'count' } },
+    { id: 'liste', name: 'Projeler', type: 'rollup', config: { relation: 'proje', target: 'title', function: 'show_original' } },
   ],
   sub_items: null,
 };
 const n = (v: number) => ({ t: 'number' as const, v });
+/** A chart view; `hide_empty` is "Boş grupları gizle", which lives in the group settings (review M1). */
 const chart = (over: Partial<NonNullable<FullView['chart']>> = {}, view: Partial<FullView> = {}): FullView => {
-  const v = defaultView('chart', SCHEMA, { id: 'c1', name: 'Grafik' });
-  return { ...v, ...view, chart: { ...v.chart!, ...over } };
+  const v = { ...defaultView('chart', SCHEMA, { id: 'c1', name: 'Grafik' }), ...view };
+  const withChart = { ...v, chart: { ...v.chart!, ...over } };
+  return over.hide_empty === undefined ? withChart : { ...withChart, ...hideEmptyPatch(withChart, over.hide_empty) };
 };
 const answer = (groups: QueryGroup[], extra: Partial<QueryResult> = {}): QueryResult => ({ version: 1, total: 0, rows: [], next_cursor: null, groups, ...extra });
 const label = (key: string) => (key === '' ? 'Boş' : `#${key}`);
@@ -82,7 +87,7 @@ describe('chartSeries', () => {
     expect(got.series).toEqual([
       { key: DENIZ, label: 'Deniz Kaya', color: null, values: [10, null] },
       { key: ECE, label: 'Ece Yıldız', color: null, values: [20, 5] },
-      { key: '', label: 'Boş', color: null, values: [null, 0] },
+      { key: '', label: 'Boş', color: 'default', values: [null, 0] },
     ]);
     // A donut takes one series: the groups' own values, whatever the stack.
     const donut = chartSeries(answer([{ key: 'bsl', count: 3, calculations: { sayi: n(30) } }]), chart({ kind: 'donut', y: { fn: 'sum', property: 'sayi' } }, { sub_group_by: { property: 'sorumlu' } }), SCHEMA, label);
@@ -105,7 +110,7 @@ describe('chartSeries', () => {
 
   it('number kind returns the total only', () => {
     const got = chartSeries(answer([{ key: 'bsl', count: 4 }], { calculations: { sayi: n(42) } }), chart({ kind: 'number', y: { fn: 'average', property: 'sayi' } }), SCHEMA, label);
-    expect(got).toEqual({ categories: [], series: [], total: 42, truncated: false });
+    expect(got).toEqual({ categories: [], series: [], total: 42, truncated: false, stacksTruncated: false });
     // Count: the whole set's count, which a multi-valued group would count twice.
     expect(chartSeries(answer([], { calculations: { title: n(9) } }), chart({ kind: 'number' }), SCHEMA, label).total).toBe(9);
     // No number (an empty set's average): no total.
@@ -121,12 +126,28 @@ describe('chartSeries', () => {
     expect(chartSeries(answer(groups), view, SCHEMA, label).truncated).toBe(false);
   });
 
-  it('a masked "hidden" person or page key is one "gizli" bucket; no axis gives nothing', () => {
-    const got = chartSeries(answer([{ key: 'hidden', count: 2 }, { key: DENIZ, count: 1 }]), chart({}, { group_by: { property: 'sorumlu' } }), SCHEMA, (k) => (k === 'hidden' ? 'gizli' : label(k)));
-    expect(got.categories.map((c) => c.label)).toEqual(['gizli', `#${DENIZ}`]);
-    // Text keys are values: a text "hidden" is itself.
-    expect(chartSeries(answer([{ key: 'hidden', count: 2 }]), chart({}, { group_by: { property: 'metin' } }), SCHEMA, label).categories[0]!.label).toBe('#hidden');
-    expect(chartSeries(answer([]), chart({}, { group_by: null }), SCHEMA, label)).toEqual({ categories: [], series: [], total: null, truncated: false });
+  it('the empty group is grey; a formula or text value "hidden" reads as itself; no axis gives nothing (review M7, M8)', () => {
+    const got = chartSeries(answer([{ key: 'bsl', count: 2 }, { key: '', count: 1 }]), chart(), SCHEMA, label);
+    expect(got.categories).toEqual([{ key: 'bsl', label: 'Başlanmadı', color: 'default' }, { key: '', label: 'Boş', color: 'default' }]);
+    const text = chartSeries(answer([{ key: 'hidden', count: 2 }]), chart({}, { group_by: { property: 'iki' } }), SCHEMA, label);
+    expect(text.categories[0]!.label).toBe('#hidden');
+    expect(chartSeries(answer([]), chart({}, { group_by: null }), SCHEMA, label)).toEqual({ categories: [], series: [], total: null, truncated: false, stacksTruncated: false });
+  });
+
+  it('stacksTruncated says stacks past 50 were cut (review M2)', () => {
+    const view = chart({}, { sub_group_by: { property: 'sorumlu' } });
+    const groups = [{ key: 'bsl', count: 1, cells: [{ key: DENIZ, count: 1 }] }];
+    expect(chartSeries(answer(groups, { sub_groups: [{ key: DENIZ, count: 1 }], sub_groups_truncated: true }), view, SCHEMA, label).stacksTruncated).toBe(true);
+    expect(chartSeries(answer(groups, { sub_groups: [{ key: DENIZ, count: 1 }] }), view, SCHEMA, label).stacksTruncated).toBe(false);
+  });
+
+  it('"Boş grupları gizle" writes the group settings the server applies before its cap, and the chart setting with them (review M1)', () => {
+    const v = chart();
+    expect(v.group_settings.hide_empty).toBe(true);
+    const off = hideEmptyPatch(v, false);
+    expect(off.group_settings).toEqual({ ...v.group_settings, hide_empty: false });
+    expect(off.sub_group_settings).toEqual({ ...v.sub_group_settings, hide_empty: false });
+    expect(off.chart!.hide_empty).toBe(false);
   });
 });
 
@@ -142,7 +163,8 @@ describe('chartQuery and numericY', () => {
 
   it('numericY lists the number properties a y function fits, a number formula by its result type', () => {
     const types = new Map([['iki', 'number' as const]]);
-    expect(numericY(SCHEMA, types).map((p) => p.id)).toEqual(['sayi', 'iki']);
-    expect(numericY(SCHEMA, new Map()).map((p) => p.id)).toEqual(['sayi']);
+    // A rollup whose function gives a number too (review M9); a list rollup does not.
+    expect(numericY(SCHEMA, types).map((p) => p.id)).toEqual(['sayi', 'iki', 'kac']);
+    expect(numericY(SCHEMA, new Map()).map((p) => p.id)).toEqual(['sayi', 'kac']);
   });
 });
