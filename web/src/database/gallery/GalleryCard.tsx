@@ -9,6 +9,7 @@ import { PageIcon } from '../../page/PageIcon';
 import { useTree } from '../../shell/tree-store';
 import { cellView, type CellCtx } from '../cells';
 import { CellContent } from '../cells/ReadOnlyCell';
+import { RowMoreButton } from '../RowActions';
 import type { PreviewSource } from './gallery-preview';
 
 // One gallery card (Plan 5 Task 12): the preview on top (gallery-preview.ts; `fit` draws the whole
@@ -44,6 +45,10 @@ export type GalleryCardProps = {
   onOpen(e: MouseEvent<HTMLAnchorElement>): void;
   onKeyDown(e: KeyboardEvent<HTMLAnchorElement>): void;
   onPointerDown?(e: PointerEvent<HTMLAnchorElement>): void;
+  /** The card's "⋯" (its row menu, P5-R83 I3), beside the link (a link holds no button); absent when the reader may do nothing there. */
+  onMenu?(anchor: HTMLElement): void;
+  menuOpen?: boolean;
+  onContextMenu?(e: MouseEvent<HTMLAnchorElement>): void;
 };
 
 /** The card's move keys on this platform (⌘⇧ on a Mac, Ctrl+Shift elsewhere). */
@@ -55,7 +60,7 @@ export function GalleryCard(props: GalleryCardProps) {
   const title = row.title || m.untitled;
   const classes = ['gallery-card', props.dragging ? 'dragging' : '', props.drop ? `drop-${props.drop}` : ''].filter(Boolean).join(' ');
   return (
-    <div role="listitem" className="gallery-item" style={{ height: props.height }}>
+    <div role="listitem" className={`gallery-item${props.menuOpen ? ' menu-open' : ''}`} style={{ height: props.height }}>
       <a
         href={props.href}
         className={classes}
@@ -68,6 +73,7 @@ export function GalleryCard(props: GalleryCardProps) {
         onClick={props.onOpen}
         onKeyDown={props.onKeyDown}
         onPointerDown={props.onPointerDown}
+        onContextMenu={props.onContextMenu}
       >
         {props.previewHeight > 0 && (
           <div className={`gallery-card-preview${props.fit ? ' fit' : ''}`} style={{ height: props.previewHeight }} data-testid="gallery-preview" data-kind={props.source?.kind ?? 'none'}>
@@ -96,6 +102,7 @@ export function GalleryCard(props: GalleryCardProps) {
           })}
         </div>
       </a>
+      {props.onMenu && <RowMoreButton title={title} open={!!props.menuOpen} className="gallery-card-more" onOpen={props.onMenu} />}
     </div>
   );
 }

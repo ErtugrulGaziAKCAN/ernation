@@ -1,6 +1,6 @@
 import { placeEvents, type DateValue, type OptionColor } from '@ernation/shared';
 import { Plus } from 'lucide-react';
-import type { CSSProperties, PointerEvent as ReactPointerEvent, ReactNode } from 'react';
+import type { CSSProperties, MouseEvent as ReactMouseEvent, PointerEvent as ReactPointerEvent, ReactNode } from 'react';
 import { useLocale, useT } from '../../i18n';
 import { PageIcon } from '../../page/PageIcon';
 
@@ -35,6 +35,8 @@ export type BarHandlers = {
   onPointerUp(e: ReactPointerEvent<HTMLElement>): void;
   onPointerCancel(e: ReactPointerEvent<HTMLElement>): void;
   onClick(ev: CalEvent): void;
+  /** A right click: the row's menu ("Çoğalt", "Sil", P5-R83 I3). */
+  onContextMenu?(e: ReactMouseEvent<HTMLElement>, ev: CalEvent): void;
 };
 
 export type DayRowProps = {
@@ -97,6 +99,7 @@ function EventBar(props: { ev: CalEvent; bar: BarHandlers; style?: CSSProperties
       onPointerUp={bar.onPointerUp}
       onPointerCancel={bar.onPointerCancel}
       onClick={() => bar.onClick(ev)}
+      onContextMenu={(e) => bar.onContextMenu?.(e, ev)}
     >
       {resizable && !props.cutStart && (
         <span className="cal-handle start" data-testid="cal-handle-start" title={mc.moveStart} aria-hidden onPointerDown={(e) => bar.onPointerDown(e, ev, 'start')} />

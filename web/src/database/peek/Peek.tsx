@@ -11,9 +11,10 @@ import { copyLink } from '../../shell/actions';
 import { useOffTreePage } from '../../shell/off-tree';
 import { claim, inLaterLayer, tabbables } from '../../ui/layers';
 import { tabWrap } from '../../ui/menu-keys';
-import { MenuItem, Popover } from '../../ui/Popover';
+import { MenuDivider, MenuItem, Popover } from '../../ui/Popover';
 import type { DbState, DbStore } from '../db-store';
 import { RowLayoutEditor } from '../RowLayoutEditor';
+import { anyRight, RowActionItems, rowRights } from '../RowActions';
 import {
   closePeek,
   focusAfterArrow,
@@ -188,6 +189,11 @@ export function Peek({ pageId, view, rowId }: { pageId: string; view: string | n
   const dbLocked = usePageState(info?.id ?? null).detail?.locked ?? !!info?.locked;
   const canLayout = !!info && (info.level === 'edit' || info.level === 'full') && !dbLocked && source?.store.dbId === row?.parent_id;
   const title = row?.title || m.untitled;
+  // "Çoğalt" and "Sil" (P5-R83 I3): the row's own rights, and adding rows to its live database.
+  const dbLive = !!info && !info.trashed && source?.store.dbId === row?.parent_id;
+  const rights = row
+    ? rowRights(row, { writable: !row.trashed_at && (!info || dbLive), canAddRows: info ? dbLive && ['edit_content', 'edit', 'full'].includes(info.level) : false })
+    : { trash: false, duplicate: false };
   const prevKeys = peekKeys(platform, -1);
   const nextKeys = peekKeys(platform, 1);
 
@@ -274,6 +280,20 @@ export function Peek({ pageId, view, rowId }: { pageId: string; view: string | n
         <Popover anchor={more} onClose={() => setMore(null)} role="menu" label={mp.more} placement="bottom-end" width={240}>
           <MenuItem icon={<Link size={16} />} label={mp.copyLink} onSelect={() => (setMore(null), void copyLink(rowId))} />
           {canLayout && <MenuItem icon={<LayoutTemplate size={16} />} label={m.database.settings.layout} onSelect={() => (setMore(null), setLayout(true))} />}
+          {row && anyRight(rights) && (
+            <>
+              <MenuDivider />
+              <RowActionItems
+                row={{ id: row.id, title: row.title, level: row.level, locked: row.locked }}
+                rights={rights}
+                store={source?.store}
+                onDone={() => setMore(null)}
+                // The copy shows in the peek, as the page menu's "Çoğalt" opens it; a row in the trash closes it.
+                onDuplicated={(copy) => movePeek(pageId, view, copy)}
+                onTrashed={close}
+              />
+            </>
+          )}
         </Popover>
       )}
       {layout && info && <RowLayoutEditor dbId={info.id} schema={info.schema} layout={info.layout} onClose={() => setLayout(false)} />}

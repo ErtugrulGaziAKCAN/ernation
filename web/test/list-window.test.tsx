@@ -62,7 +62,7 @@ describe('the list view and the store window', () => {
     const store = { dbId: 'd', setWindow: vi.fn(), loadMore: vi.fn(async () => undefined), jumpToEnd: vi.fn(), loadAt: vi.fn() } as unknown as DbStore;
     function Probe() {
       const ctx = useCellCtx();
-      return <List label="Liste" store={store} state={state} schema={SCHEMA} properties={SCHEMA.properties} ctx={ctx} onOpenRow={() => undefined} />;
+      return <List label="Liste" store={store} state={state} schema={SCHEMA} properties={SCHEMA.properties} ctx={ctx} writable canAddRows onOpenRow={() => undefined} />;
     }
     act(() => root.render(<Probe />));
     const o = observers.at(-1)!;

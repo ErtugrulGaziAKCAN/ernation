@@ -86,6 +86,8 @@ export function registerPeekSource(source: PeekSource): () => void {
   emit();
   return () => {
     sources.delete(source);
+    // The opener goes with its view: its store is not kept alive past it (review M8).
+    if (opener === source) opener = null;
     emit();
   };
 }

@@ -6,7 +6,8 @@ import { useLocale, useT } from '../../i18n';
 import { PageIcon } from '../../page/PageIcon';
 import { cellView, tagClass, type CellCtx } from '../cells';
 import { CellContent } from '../cells/ReadOnlyCell';
-import { PAGE_SIZE, type DbState, type DbStore } from '../db-store';
+import { PAGE_SIZE, type DbState, type DbStore, type ListRow } from '../db-store';
+import { anyRight, RowMoreButton, useRowActions } from '../RowActions';
 import { groupColor, useStoredSet } from '../table/TableGroups';
 import { useStoreWindow } from '../table/use-store-window';
 import { flatten } from '../table/virtual-rows';
@@ -21,6 +22,8 @@ import '../board/board.css';
 // The lines in view tell the store their list indexes (`useStoreWindow`, as the table and the
 // gallery do; P5-R83 I2): a notice re-reads the rows near them, and a stale row scrolled to is read
 // again by id. The list is not virtual, so an IntersectionObserver finds the lines in view.
+// A line's "⋯", a right click on it, or ContextMenu / Shift+F10 on its title opens its menu:
+// "Çoğalt" and "Sil" (RowActions.tsx, P5-R83 I3), as the reader's rights allow.
 
 export function List(props: {
   label: string;
@@ -30,12 +33,17 @@ export function List(props: {
   /** The view's shown properties, in its order (the title among them). */
   properties: PropertyDef[];
   ctx: CellCtx;
+  /** Rows may be written here (a live database), and added (its `edit_content`): the lines' "⋯" (P5-R83 I3). */
+  writable: boolean;
+  canAddRows: boolean;
   onOpenRow(rowId: string): void;
 }) {
   const m = useT();
   const locale = useLocale();
   const { store, state, schema, ctx } = props;
   const view = state.view as FullView;
+  const rowMenu = useRowActions(store, { writable: props.writable, canAddRows: props.canAddRows });
+  const refOf = (r: ListRow) => ({ id: r.id, title: r.title, level: r.level, locked: r.locked });
   const viewKey = `${store.dbId}:${view.id}`;
   const [collapsed, toggleCollapsed] = useStoredSet(`ern:list-collapsed:${viewKey}`);
   const [expanded, toggleExpanded] = useStoredSet(`ern:list-expanded:${viewKey}`);
@@ -131,7 +139,15 @@ export function List(props: {
             return v.kind === 'empty' || (v.kind === 'check' && !v.checked) ? [] : [{ p, v }];
           });
           return (
-            <li key={it.key} className="db-list-row" data-testid="db-list-row" data-row={r.id} data-index={index} style={it.depth ? { paddingLeft: it.depth * 24 } : undefined}>
+            <li
+              key={it.key}
+              className={`db-list-row${rowMenu.openFor === r.id ? ' menu-open' : ''}`}
+              data-testid="db-list-row"
+              data-row={r.id}
+              data-index={index}
+              style={it.depth ? { paddingLeft: it.depth * 24 } : undefined}
+              onContextMenu={(e) => rowMenu.onContextMenu(e, refOf(r))}
+            >
               {it.children ? (
                 <button
                   type="button"
@@ -146,7 +162,7 @@ export function List(props: {
               ) : (
                 subMode === 'nested' && <span className="db-subitem-space" aria-hidden />
               )}
-              <button type="button" className="db-list-open" data-testid="db-list-open" onClick={() => props.onOpenRow(r.id)}>
+              <button type="button" className="db-list-open" data-testid="db-list-open" onClick={() => props.onOpenRow(r.id)} onKeyDown={(e) => rowMenu.onMenuKey(e, refOf(r))}>
                 <span className="db-list-icon">
                   <PageIcon icon={r.icon} size={16} hidden fallback={<FileText size={16} aria-hidden />} />
                 </span>
@@ -161,10 +177,12 @@ export function List(props: {
                   ))}
                 </span>
               )}
+              {anyRight(rowMenu.rightsOf(r)) && <RowMoreButton title={r.title} open={rowMenu.openFor === r.id} className="db-list-more" onOpen={(anchor) => rowMenu.open(anchor, refOf(r))} />}
             </li>
           );
         })}
       </ul>
+      {rowMenu.node}
       {state.hasMore && unloaded > 0 && (
         <button type="button" className="db-load-more" data-testid="db-load-more" disabled={state.loadingMore} onClick={() => void store.loadMore()}>
           {m.database.loadMore}

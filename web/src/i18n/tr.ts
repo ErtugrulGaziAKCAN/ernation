@@ -1452,6 +1452,14 @@ export const tr = {
       noDateKeys: 'Klavyeyle: sayfayı açıp tarihini girin.',
     },
     /** A row opened over its database: the side or center peek (Plan 5 Task 9). */
+    /** A row's "Sil" and "Çoğalt" in a view's row or card menu, a calendar event's and a peek's "⋯" (P5-R83 I3). */
+    rowActions: {
+      more: (title: string) => `${title}: satır işlemleri`,
+      duplicate: 'Çoğalt',
+      delete: 'Sil',
+      trashed: 'Satır çöp kutusuna taşındı.',
+      restored: 'Satır geri yüklendi.',
+    },
     peek: {
       openFull: 'Tam sayfa olarak aç',
       prev: 'Önceki',

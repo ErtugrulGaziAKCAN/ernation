@@ -226,6 +226,16 @@ export type DbStore = {
   /** A field is being typed in (a draft); the returned function ends it. */
   beginDraft(): () => void;
   hasRow(id: string): boolean;
+  /**
+   * A row this window moved to the trash ("Sil" in a view or a peek, P5-R83 I3): it leaves the list
+   * and its groups' counts at once; the notice's re-read brings the server's.
+   */
+  forgetRow(id: string): void;
+  /**
+   * A copy of row `original` this window made ("Çoğalt"): read by id with the view's query and shown
+   * right after the original (each of its groups), until the notice's re-read places it exactly.
+   */
+  showCopy(copy: string, original: string): Promise<void>;
   /** Reads the schema and the rows again now (after an own schema change). */
   refresh(opts?: { schema?: boolean }): Promise<void>;
 };
@@ -1782,7 +1792,56 @@ export function createDbStore(dbId: string, deps: DbDeps, source?: ViewSource): 
         settle();
       };
     },
-    hasRow: (id) => confirmed.some((r) => r.id === id),
+    // A calendar's undated rows are its rows too: a peek opened from "Tarihsiz" walks them (review M4).
+    hasRow: (id) => confirmed.some((r) => r.id === id) || !!noDate?.rows.some((r) => r.id === id),
+    forgetRow(id) {
+      const gone = confirmed.filter((r) => r.id === id);
+      const undated = noDate?.rows.some((r) => r.id === id) ?? false;
+      if (!gone.length && !undated) return;
+      if (gap) gap = { at: gap.at - confirmed.slice(0, gap.at).filter((r) => r.id === id).length, size: gap.size };
+      confirmed = confirmed.filter((r) => r.id !== id);
+      if (gone.length) total = Math.max(0, total - gone.length);
+      const counted = countedProps();
+      for (const r of gone) {
+        if (r.group !== undefined) groups = bumpGroup(groups, r.group, r.sub_group, -1, counted);
+        if (r.sub_group !== undefined) subGroups = bumpGroup(subGroups, r.sub_group, undefined, -1, counted);
+      }
+      if (gone.length) calculations = shiftCounts(calculations, counted, -1) ?? calculations;
+      if (noDate && undated) noDate = { ...noDate, rows: noDate.rows.filter((r) => r.id !== id), total: Math.max(0, noDate.total - 1) };
+      if (staleRows.has(id)) staleRows = new Set([...staleRows].filter((x) => x !== id));
+      emit();
+    },
+    async showCopy(copy, original) {
+      const g = gen;
+      const c = countsRead;
+      try {
+        const { rows: read } = await readIds([copy]);
+        if (g !== gen) return;
+        const counted = countedProps();
+        let changed = false;
+        for (const r of read.values()) {
+          if (confirmed.some((x) => entryKey(x) === entryKey(r))) continue;
+          // Right after the original's entry in the same group; else after its group's last entry held.
+          const at = confirmed.findIndex((x) => x.id === original && (x.group ?? '') === (r.group ?? '') && (x.sub_group ?? '') === (r.sub_group ?? ''));
+          if (at >= 0) {
+            confirmed = [...confirmed.slice(0, at + 1), r, ...confirmed.slice(at + 1)];
+            if (gap && at < gap.at) gap = { at: gap.at + 1, size: gap.size };
+          } else {
+            const before = confirmed.length;
+            confirmed = insertJoined(confirmed, new Map([[entryKey(r), r]]));
+            if (confirmed.length === before) continue;
+          }
+          changed = true;
+          total++;
+          if (countsRead === c && r.group !== undefined) groups = bumpGroup(groups, r.group, r.sub_group, 1, counted);
+          if (countsRead === c && r.sub_group !== undefined) subGroups = bumpGroup(subGroups, r.sub_group, undefined, 1, counted);
+        }
+        if (changed && countsRead === c) calculations = shiftCounts(calculations, counted, 1) ?? calculations;
+        if (changed) emit();
+      } catch {
+        // The notice's re-read shows it.
+      }
+    },
     refresh,
   };
 

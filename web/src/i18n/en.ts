@@ -1602,6 +1602,14 @@ export const en: Messages = {
       moved: (title: string, date: string) => `${title}: ${date}`,
       noDateKeys: 'With the keyboard: open the page and enter its date.',
     },
+    /** A row's "Delete" and "Duplicate" in a view's row or card menu, a calendar event's and a peek's "⋯" (P5-R83 I3). */
+    rowActions: {
+      more: (title: string) => `${title}: row actions`,
+      duplicate: 'Duplicate',
+      delete: 'Delete',
+      trashed: 'Row moved to the trash.',
+      restored: 'Row restored.',
+    },
     peek: {
       openFull: 'Open as full page',
       prev: 'Previous',

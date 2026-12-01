@@ -1,6 +1,6 @@
 import type { PropertyDef } from '@ernation/shared';
 import { FileText } from 'lucide-react';
-import { type KeyboardEvent, type PointerEvent, type ReactNode } from 'react';
+import { type KeyboardEvent, type MouseEvent, type PointerEvent, type ReactNode } from 'react';
 import { useLocale, useT } from '../../i18n';
 import { usePageRef } from '../../editor/blocks/page-ref';
 import { formatMentionDate } from '../../editor/blocks/mention';
@@ -9,6 +9,7 @@ import { isFileUrl } from '../../page/icons';
 import { cellView, type CellCtx } from '../cells';
 import { CellContent } from '../cells/ReadOnlyCell';
 import type { ListRow } from '../db-store';
+import { RowMoreButton } from '../RowActions';
 import type { PreviewSrc } from './card-preview';
 
 // A board card (Plan 5 Task 6, parity §2.12 "Pano"): its preview (cover, first image of a files
@@ -33,6 +34,10 @@ export type CardProps = {
   onOpen(): void;
   onPointerDown(e: PointerEvent<HTMLDivElement>): void;
   onKeyDown(e: KeyboardEvent<HTMLButtonElement>): void;
+  /** The card's "⋯" (its row menu, P5-R83 I3); absent when the reader may do nothing there. */
+  onMenu?(anchor: HTMLElement): void;
+  menuOpen?: boolean;
+  onContextMenu?(e: MouseEvent<HTMLDivElement>): void;
 };
 
 export function Card(props: CardProps) {
@@ -51,12 +56,14 @@ export function Card(props: CardProps) {
       data-key={props.itemKey}
       data-edited={row.edited_at}
       onPointerDown={props.onPointerDown}
+      onContextMenu={props.onContextMenu}
       onClick={(e) => {
         // A click on the card (not a drag) opens it, like its title.
         if (e.target === e.currentTarget || !(e.target as HTMLElement).closest('button, a')) props.onOpen();
       }}
     >
       <CardPreview src={props.preview} blocks={props.blocks} fit={props.fit} />
+      {props.onMenu && <RowMoreButton title={title} open={!!props.menuOpen} className="board-card-more" onOpen={props.onMenu} />}
       <div className="board-card-body">
         <button
           type="button"

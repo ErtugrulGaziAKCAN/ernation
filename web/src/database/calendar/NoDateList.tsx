@@ -46,6 +46,7 @@ export function NoDateList(props: {
                   onPointerUp={props.bar.onPointerUp}
                   onPointerCancel={props.bar.onPointerCancel}
                   onClick={() => props.bar.onClick(ev)}
+                  onContextMenu={(e) => props.bar.onContextMenu?.(e, ev)}
                 >
                   <PageIcon icon={ev.icon} size={16} hidden />
                   <span className="cal-panel-row-title">{ev.title || m.untitled}</span>

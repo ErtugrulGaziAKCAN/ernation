@@ -13,6 +13,7 @@ import { PropertyCell } from './cells/PropertyCell';
 import { clearTyped, typeInto } from './cells/TextCell';
 import { formulaTypesOf, type DbState, type DbStore } from './db-store';
 import { PropertyMenu, type DbEdit } from './PropertyMenu';
+import { anyRight, useRowActions } from './RowActions';
 import { CalcCell } from './table/CalcRow';
 import { cellText, gridMove, keyAction, navKey, pasteValue, seedPickerSearch } from './table/grid-keys';
 import { DEFAULT_SIZES, offsetOf, readSizes, sameSizes, scrollParent, type TableSizes } from './table/layout';
@@ -51,6 +52,8 @@ export { PropertyName } from './table/TableHeader';
 // - Sub-items: nested under their parent with a disclosure triangle, flat, or off (the view's
 //   `table.sub_items`).
 // - Rows move by the handle at their left (`edit_content`, table/row-dnd.ts), never in a sorted view.
+//   A click on the handle, a right click on the row, or ContextMenu / Shift+F10 in it opens the row's
+//   menu: "Çoğalt" and "Sil" (RowActions.tsx, P5-R83 I3), as the reader's rights allow.
 // Sizes come from theme.css tokens (table/layout.ts; parity §3.1, §3.3: 14 px text, 33 px rows,
 // 6 px 8 px cell padding).
 
@@ -103,6 +106,8 @@ export function Table(props: {
   /** The control holding the rows' tab stop: row, property, index in the cell. */
   const active = useRef<string | null>(null);
   const types = formulaTypesOf(store.dbId, schema);
+  const rowMenu = useRowActions(store, { writable: props.writable, canAddRows: props.canAddRows });
+  const refOf = (r: DbRow) => ({ id: r.id, title: r.title, level: r.level, locked: r.locked });
 
   const patchView = (patch: Partial<FullView>) => {
     if (!view || !props.canEditView) return;
@@ -339,8 +344,10 @@ export function Table(props: {
       pasteSink.current.focus();
       return;
     }
-    const action = keyAction(target, e, platform);
     const row = tr ? state.rows.find((r) => r.id === tr.dataset.row) : undefined;
+    // The row's menu from the keyboard (ContextMenu, Shift+F10), at the focused cell.
+    if (row && rowMenu.onMenuKey(e, refOf(row))) return;
+    const action = keyAction(target, e, platform);
     switch (action) {
       case 'open':
         e.preventDefault();
@@ -592,18 +599,31 @@ export function Table(props: {
     }
     const r = it.row;
     const line = dropLine?.index === i ? (dropLine.after ? ' drop-after' : ' drop-before') : '';
+    const movable = canMove && rowEditable(r);
+    const hasMenu = anyRight(rowMenu.rightsOf(r));
     return (
-      <tr key={it.key} className={`db-tr${line}`} data-row={r.id} data-key={it.key} data-index={i} aria-rowindex={rowIndex}>
+      <tr
+        key={it.key}
+        className={`db-tr${line}${rowMenu.openFor === r.id ? ' menu-open' : ''}`}
+        data-row={r.id}
+        data-key={it.key}
+        data-index={i}
+        aria-rowindex={rowIndex}
+        // A right click on a cell being typed in keeps the browser's menu (copy, paste, spelling).
+        onContextMenu={(e) => !(e.target as HTMLElement).closest('input, textarea, [contenteditable="true"]') && rowMenu.onContextMenu(e, refOf(r))}
+      >
         <td className="db-td db-gutter" aria-hidden style={gutterStyle}>
-          {canMove && rowEditable(r) && (
+          {(movable || hasMenu) && (
             <span
               className="db-row-handle"
               data-testid="db-row-handle"
               role="img"
-              aria-label={mt.dragRow}
-              title={mt.dragRow}
-              draggable
+              aria-label={movable ? mt.dragRow : m.database.rowActions.more(r.title || m.untitled)}
+              title={movable ? `${mt.dragRow} · ${m.database.rowActions.more(r.title || m.untitled)}` : m.database.rowActions.more(r.title || m.untitled)}
+              draggable={movable}
+              onClick={(e) => rowMenu.open(e.currentTarget, refOf(r))}
               onDragStart={(e) => {
+                if (!movable) return e.preventDefault();
                 if (sorted) {
                   e.preventDefault();
                   toast(mt.sortedNoMove);
@@ -729,6 +749,7 @@ export function Table(props: {
           onAdded={(prop, type) => addOpen.current && setAdded({ prop, type })}
         />
       )}
+      {rowMenu.node}
       {menu && menuProp && edit && (
         <PropertyMenu key={menu.prop} anchor={menu.anchor} prop={menuProp} db={edit} openFormula={menu.formula} viewItems={viewItems} onClose={() => setMenu(null)} />
       )}

@@ -8,6 +8,7 @@ import { errorText, useLocale, useT } from '../../i18n';
 import { toast } from '../../ui/toast';
 import { tagClass, type CellCtx } from '../cells';
 import { entryKey, formulaTypesOf, type DbState, type DbStore, type ListRow } from '../db-store';
+import { anyRight, useRowActions, type RowRef } from '../RowActions';
 import { rowEditable } from '../Table';
 import { calcText } from '../table/CalcRow';
 import { groupColor, useStoredSet } from '../table/TableGroups';
@@ -27,7 +28,10 @@ import './board.css';
 // - Cards move by dragging (pointer events) or with ⌘/Ctrl+Shift+arrows; board-dnd.ts decides the
 //   move (visible neighbours only, the source group always named, P5-R67) and refuses a sorted
 //   column's reorder or a group the move cannot write before any request. The store shows the move
-//   at once and takes it back with a toast when the server refuses it (F3).
+//   at once and takes it back with a toast when the server refuses it (F3). Escape during a drag
+//   cancels it (as the gallery's, review M7).
+// - A card's "⋯", a right click on it, or ContextMenu / Shift+F10 on its title opens its menu:
+//   "Çoğalt" and "Sil" (RowActions.tsx, P5-R83 I3), as the reader's rights allow.
 // - Columns move by dragging their header (`edit`): the view's manual order (`sort: 'manual'`).
 // - Card previews (card-preview.ts): cover, first image of a files property, or the start of the
 //   body from one batched previews call per window of cards coming into view.
@@ -74,6 +78,8 @@ export function Board(props: {
   const columns = useMemo(() => (grouping ? state.groups : []), [grouping, state.groups]);
   const lanes = useMemo((): (QueryGroup | null)[] => (subGrouping ? state.subGroups : [null]), [subGrouping, state.subGroups]);
   const [collapsedLanes, toggleLane] = useStoredSet(`ern:board-lanes:${store.dbId}:${view.id}`);
+  const rowMenu = useRowActions(store, { writable: props.writable, canAddRows: props.canAddRows });
+  const refOf = (r: ListRow): RowRef => ({ id: r.id, title: r.title, level: r.level, locked: r.locked });
 
   // ---- cards by cell, in the store's order ----
   const cells = useMemo(() => {
@@ -251,7 +257,7 @@ export function Board(props: {
     return { column: inside.dataset.group ?? '', index, ...(inside.dataset.lane !== undefined ? { swimlane: inside.dataset.lane } : {}) };
   };
   const startCardDrag = (e: PointerEvent<HTMLDivElement>, r: ListRow) => {
-    if (e.button !== 0 || !movable(r.id) || (e.target as HTMLElement).closest('a, input')) return;
+    if (e.button !== 0 || !movable(r.id) || (e.target as HTMLElement).closest('a, input, [data-row-more]')) return;
     const key = entryKey(r);
     const box = e.currentTarget.getBoundingClientRect();
     const start = { x: e.clientX, y: e.clientY };
@@ -264,20 +270,29 @@ export function Board(props: {
       last = { key, id: r.id, x: ev.clientX, y: ev.clientY, dx: start.x - box.left, dy: start.y - box.top, width: box.width, over: hitCell(ev.clientX, ev.clientY, key) };
       setDrag(last);
     };
-    const end = (ev: globalThis.PointerEvent) => {
+    const end = (ev: globalThis.PointerEvent | null) => {
       window.removeEventListener('pointermove', move);
       window.removeEventListener('pointerup', end);
       window.removeEventListener('pointercancel', end);
+      window.removeEventListener('keydown', onKey, true);
       setDrag(null);
       if (!active) return;
       suppressClick.current = true;
       setTimeout(() => (suppressClick.current = false), 0);
-      const over = ev.type === 'pointerup' ? hitCell(ev.clientX, ev.clientY, key) : null;
+      const over = ev?.type === 'pointerup' ? hitCell(ev.clientX, ev.clientY, key) : null;
       if (over && last) drop(key, over);
+    };
+    // Escape cancels a drag (the card stays where it was; review M7).
+    const onKey = (ev: globalThis.KeyboardEvent) => {
+      if (ev.key !== 'Escape' || !active) return;
+      ev.preventDefault();
+      ev.stopPropagation();
+      end(null);
     };
     window.addEventListener('pointermove', move);
     window.addEventListener('pointerup', end);
     window.addEventListener('pointercancel', end);
+    window.addEventListener('keydown', onKey, true);
   };
 
   // Dragging a column by its header (`edit`): the view's manual order.
@@ -381,11 +396,16 @@ export function Board(props: {
         fit={view.board.fit_image}
         movable={movable(r.id)}
         dragging={drag?.key === key}
+        menuOpen={rowMenu.openFor === r.id}
+        onMenu={anyRight(rowMenu.rightsOf(r)) ? (anchor) => rowMenu.open(anchor, refOf(r)) : undefined}
+        onContextMenu={(e) => rowMenu.onContextMenu(e, refOf(r))}
         onOpen={() => {
           if (!suppressClick.current) props.onOpenRow(r.id);
         }}
         onPointerDown={(e) => startCardDrag(e, r)}
-        onKeyDown={(e) => onCardKey(e, r)}
+        onKeyDown={(e) => {
+          if (!rowMenu.onMenuKey(e, refOf(r))) onCardKey(e, r);
+        }}
       />,
     ];
   };
@@ -555,6 +575,7 @@ export function Board(props: {
       <div className="db-sr-only" aria-live="polite">
         {announce}
       </div>
+      {rowMenu.node}
     </div>
   );
 }

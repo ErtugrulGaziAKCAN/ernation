@@ -28,6 +28,7 @@ import { currentUser } from '../../me';
 import { claim } from '../../ui/layers';
 import { Popover } from '../../ui/Popover';
 import { formulaTypesOf, type DbState, type DbStore, type ListRow } from '../db-store';
+import { useRowActions, type RowRef } from '../RowActions';
 import type { CellCtx } from '../cells';
 import { dropDay, writeDate, type Drag } from './calendar-dnd';
 import { dayAction, eventAction, modsOf, nextDay, shownDay } from './calendar-keys';
@@ -43,7 +44,9 @@ import './calendar.css';
 // "Tarihsiz" lists the rows with no date (`no_date`). With a writable date property and
 // `edit_content`, events are dragged to another day, resized by their edges, and "+" on a day (or
 // Shift+Enter, `n`) adds a row dated that day; every date is written through the store (F3). The
-// grid is one `role="grid"` with one focusable day (calendar-keys.ts).
+// grid is one `role="grid"` with one focusable day (calendar-keys.ts). A right click on an event or
+// an undated row, or ContextMenu / Shift+F10 on a focused event, opens the row's menu: "Çoğalt" and
+// "Sil" (RowActions.tsx, P5-R83 I3), as the reader's rights allow.
 
 const CONTENT = new Set(['edit_content', 'edit', 'full']);
 /** Pointer travel before a press becomes a drag. */
@@ -257,7 +260,17 @@ export function CalendarView(props: {
     if (!d.ev.value) return null;
     return resizeBy(d.ev.value, d.kind, daysBetween(d.kind === 'start' ? d.ev.start : d.ev.end, over));
   };
+  const rowMenu = useRowActions(store, { writable: props.writable, canAddRows: props.canAddRows });
+  /** The row of an event (dated or not) as its menu needs it. */
+  const refOf = (id: string): RowRef | null => {
+    const r = state.rows.find((x) => x.id === id) ?? state.noDate?.rows.find((x) => x.id === id);
+    return r ? { id: r.id, title: r.title, level: r.level, locked: r.locked } : null;
+  };
   const bar: BarHandlers = {
+    onContextMenu(e, ev) {
+      const r = refOf(ev.id);
+      if (r) rowMenu.onContextMenu(e, r);
+    },
     onPointerDown(e, ev, kind) {
       dragged.current = false;
       if (e.button !== 0 || !ev.editable) return;
@@ -313,6 +326,8 @@ export function CalendarView(props: {
     const platform = currentPlatform();
     const evEl = target.closest<HTMLElement>('[data-cal-event]');
     if (evEl) {
+      const r = evEl.dataset.row ? refOf(evEl.dataset.row) : null;
+      if (r && rowMenu.onMenuKey(e, r)) return;
       const action = eventAction(e, platform);
       const ev = events.find((x) => x.id === evEl.dataset.row);
       if (!action || !ev) return;
@@ -496,6 +511,7 @@ export function CalendarView(props: {
         </div>
         {noDateOpen && <NoDateList rows={undated} hasMore={state.noDate?.hasMore ?? false} bar={bar} onLoadMore={() => void store.loadMoreNoDate()} />}
       </div>
+      {rowMenu.node}
       <p className="db-sr-only" role="status" aria-live="polite" data-testid="cal-live">
         {said}
       </p>

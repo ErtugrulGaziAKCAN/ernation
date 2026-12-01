@@ -7,6 +7,7 @@ import { errorText, useLocale, useT } from '../../i18n';
 import { toast } from '../../ui/toast';
 import type { CellCtx } from '../cells';
 import type { DbState, DbStore } from '../db-store';
+import { anyRight, useRowActions } from '../RowActions';
 import { rowEditable } from '../Table';
 import { scrollParent } from '../table/layout';
 import { GroupHead, useStoredSet, type GroupNaming } from '../table/TableGroups';
@@ -37,6 +38,8 @@ import './gallery.css';
 //   first in that group, which changes the grouped property), or ⌘/Ctrl+Shift+←/→ on a focused
 //   card. A sorted view refuses with Task 5's toast. Writes go through `store.moveRows`
 //   (optimistic; back with a toast when the server refuses, F3).
+// - A card's "⋯", a right click on it, or ContextMenu / Shift+F10 on it opens its menu: "Çoğalt"
+//   and "Sil" (RowActions.tsx, P5-R83 I3), as the reader's rights allow.
 // Card sizes are theme.css tokens (--gallery-card-min-*, --gallery-gap, --gallery-preview-ratio).
 
 /** A group heading's row, and a group end's ("Yeni" or a gap). */
@@ -220,6 +223,8 @@ export function Gallery(props: {
   // ---- reorder: drag and keys ----
   const sorted = (state.draft ? state.draft.sorts : view.sorts).length > 0;
   const canMove = (r: Item & { kind: 'row' }) => props.writable && rowEditable(r.row);
+  const rowMenu = useRowActions(store, { writable: props.writable, canAddRows: props.canAddRows });
+  const refOf = (r: ListRow) => ({ id: r.id, title: r.title, level: r.level, locked: r.locked });
   /** The loaded cards of a section, in order. */
   const sections = useMemo(() => {
     const out = new Map<string | null, string[]>();
@@ -458,8 +463,13 @@ export function Gallery(props: {
           e.preventDefault();
           props.onOpenRow(it.row.id);
         }}
-        onKeyDown={(e) => onCardKey(e, it)}
+        onKeyDown={(e) => {
+          if (!rowMenu.onMenuKey(e, refOf(it.row))) onCardKey(e, it);
+        }}
         onPointerDown={(e) => onCardPointerDown(e, it)}
+        menuOpen={rowMenu.openFor === it.row.id}
+        onMenu={anyRight(rowMenu.rightsOf(it.row)) ? (anchor) => rowMenu.open(anchor, refOf(it.row)) : undefined}
+        onContextMenu={(e) => rowMenu.onContextMenu(e, refOf(it.row))}
       />
     );
   };
@@ -541,6 +551,7 @@ export function Gallery(props: {
           {m.database.loadMore}
         </button>
       )}
+      {rowMenu.node}
     </div>
   );
 }

@@ -371,7 +371,7 @@ export function DatabaseView({
             onOpenRow={openRow}
           />
         ) : state.view?.type === 'list' ? (
-          <List label={title || m.untitled} store={store} state={state} schema={info.schema} properties={properties} ctx={ctx} onOpenRow={openRow} />
+          <List label={title || m.untitled} store={store} state={state} schema={info.schema} properties={properties} ctx={ctx} writable={live} canAddRows={canAddRows} onOpenRow={openRow} />
         ) : state.view?.type === 'calendar' ? (
           <CalendarView
             key={state.view.id}
