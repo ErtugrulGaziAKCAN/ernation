@@ -1,0 +1,223 @@
+import type { FullView, ViewType } from '@ernation/shared';
+import { Calendar, ChartColumn, ClipboardList, Ellipsis, LayoutGrid, List, Plus, SquareKanban, Table, type LucideIcon } from 'lucide-react';
+import { useLayoutEffect, useRef, useState, type DragEvent, type MouseEvent } from 'react';
+import { useT, type Messages } from '../../i18n';
+import { PageIcon } from '../../page/PageIcon';
+import { Popover } from '../../ui/Popover';
+
+// The view tabs of a database (Plan 5 Task 3, parity "Görünüm sekmeleri"): each view's icon and
+// name (an empty name reads as its type), the one shown underlined. A click shows it (the address
+// gets `?v=`); with `edit`, a drag moves it (`move`), "+" adds a view, and a right-click or the
+// shown tab's "⋯" opens its menu. Tabs that do not fit collapse into "{n} daha", whose menu lists
+// them; the shown tab always stays in the row.
+
+export const VIEW_ICONS: Record<ViewType, LucideIcon> = {
+  table: Table,
+  board: SquareKanban,
+  list: List,
+  gallery: LayoutGrid,
+  calendar: Calendar,
+  chart: ChartColumn,
+  form: ClipboardList,
+};
+
+/** A view's name as shown: its own, else its type's. */
+export const viewLabel = (m: Messages, v: Pick<FullView, 'name' | 'type'>) => v.name || m.database.views.types[v.type];
+
+export function ViewIcon({ view, size = 16 }: { view: Pick<FullView, 'icon' | 'type'>; size?: number }) {
+  const Icon = VIEW_ICONS[view.type];
+  return view.icon ? <PageIcon icon={view.icon} size={size} hidden fallback={<Icon size={size} aria-hidden />} /> : <Icon size={size} aria-hidden />;
+}
+
+/** Where a tab dropped on `target`'s `side` goes: after that view (null: first), or undefined when it stays. */
+export function tabMoveAfter(ids: string[], dragged: string, target: string, side: 'before' | 'after'): string | null | undefined {
+  if (dragged === target) return undefined;
+  const rest = ids.filter((id) => id !== dragged);
+  const i = rest.indexOf(target);
+  if (i < 0) return undefined;
+  const after = side === 'after' ? target : i > 0 ? rest[i - 1]! : null;
+  const now = ids.indexOf(dragged);
+  const before = now > 0 ? ids[now - 1]! : null;
+  return after === before ? undefined : after;
+}
+
+/** Width kept for "+" and "{n} daha" when tabs are counted (they are measured once drawn). */
+const RESERVE = 120;
+const DRAG_TYPE = 'application/x-ernation-view';
+
+export function ViewTabs(props: {
+  views: FullView[];
+  active: string | null;
+  canEdit: boolean;
+  onSelect(id: string): void;
+  onAdd(anchor: HTMLElement): void;
+  onMenu(view: FullView, anchor: HTMLElement | { x: number; y: number }): void;
+  onMove(id: string, after: string | null): void;
+}) {
+  const m = useT();
+  const mv = m.database.views;
+  const { views, active, canEdit } = props;
+  const row = useRef<HTMLDivElement>(null);
+  const widths = useRef(new Map<string, number>());
+  const [fit, setFit] = useState(views.length);
+  // The row's width: a change draws again, so the tabs are counted again.
+  const [, setWidth] = useState(0);
+  const [more, setMore] = useState<HTMLElement | null>(null);
+  const [drop, setDrop] = useState<{ id: string; side: 'before' | 'after' } | null>(null);
+  const dragged = useRef<string | null>(null);
+
+  useLayoutEffect(() => {
+    const el = row.current;
+    if (!el || typeof ResizeObserver === 'undefined') return;
+    const watch = new ResizeObserver(() => setWidth(el.clientWidth));
+    watch.observe(el);
+    return () => watch.disconnect();
+  }, []);
+
+  const activeIndex = Math.max(0, views.findIndex((v) => v.id === active));
+  /** The tabs drawn: the first `fit`, the shown one in the last place when it is further. */
+  const drawn = fit >= views.length ? views : activeIndex < fit ? views.slice(0, fit) : [...views.slice(0, Math.max(0, fit - 1)), views[activeIndex]!];
+  const hidden = views.filter((v) => !drawn.includes(v));
+  const key = (v: FullView) => `${v.id}|${v.name}|${v.icon ?? ''}|${v.type}`;
+
+  // Counts the tabs that fit from the widths drawn so far; a tab not drawn yet counts as the widest seen.
+  useLayoutEffect(() => {
+    const el = row.current;
+    if (!el) return;
+    for (const tab of el.querySelectorAll<HTMLElement>('[data-view-tab]')) widths.current.set(tab.dataset.viewTab!, tab.offsetWidth);
+    const room = el.clientWidth - RESERVE;
+    if (room <= 0) return;
+    const guess = Math.max(96, ...widths.current.values());
+    let used = 0;
+    let n = 0;
+    for (const v of views) {
+      used += widths.current.get(key(v)) ?? guess;
+      if (used > room) break;
+      n++;
+    }
+    const next = n >= views.length ? views.length : Math.max(1, n);
+    if (next !== fit) setFit(next);
+  });
+
+  const onDragOver = (e: DragEvent<HTMLElement>, id: string) => {
+    if (!dragged.current || !e.dataTransfer.types.includes(DRAG_TYPE)) return;
+    e.preventDefault();
+    e.dataTransfer.dropEffect = 'move';
+    const r = e.currentTarget.getBoundingClientRect();
+    const side = e.clientX < r.left + r.width / 2 ? 'before' : 'after';
+    if (drop?.id !== id || drop.side !== side) setDrop({ id, side });
+  };
+  const onDrop = (e: DragEvent<HTMLElement>, id: string) => {
+    e.preventDefault();
+    const from = dragged.current;
+    const r = e.currentTarget.getBoundingClientRect();
+    const side = e.clientX < r.left + r.width / 2 ? 'before' : 'after';
+    dragged.current = null;
+    setDrop(null);
+    if (!from) return;
+    const after = tabMoveAfter(
+      views.map((v) => v.id),
+      from,
+      id,
+      side,
+    );
+    if (after !== undefined) props.onMove(from, after);
+  };
+  const contextMenu = (e: MouseEvent, v: FullView) => {
+    if (!canEdit) return;
+    e.preventDefault();
+    props.onMenu(v, { x: e.clientX, y: e.clientY });
+  };
+
+  return (
+    <div className="db-tabs" ref={row} data-testid="db-view-tabs">
+      {drawn.map((v) => {
+        const current = v.id === (views[activeIndex]?.id ?? null);
+        const name = viewLabel(m, v);
+        return (
+          <div
+            key={v.id}
+            className={`db-tab${current ? ' active' : ''}${drop?.id === v.id ? ` drop-${drop.side}` : ''}`}
+            data-view-tab={key(v)}
+            onDragOver={canEdit ? (e) => onDragOver(e, v.id) : undefined}
+            onDragLeave={() => setDrop((d) => (d?.id === v.id ? null : d))}
+            onDrop={canEdit ? (e) => onDrop(e, v.id) : undefined}
+          >
+            <button
+              type="button"
+              className="db-tab-button"
+              aria-current={current ? 'true' : undefined}
+              data-testid="db-view-tab"
+              data-view={v.id}
+              draggable={canEdit}
+              onDragStart={(e) => {
+                dragged.current = v.id;
+                e.dataTransfer.setData(DRAG_TYPE, v.id);
+                e.dataTransfer.effectAllowed = 'move';
+              }}
+              onDragEnd={() => {
+                dragged.current = null;
+                setDrop(null);
+              }}
+              onClick={(e) => (current && canEdit ? props.onMenu(v, e.currentTarget) : props.onSelect(v.id))}
+              onContextMenu={(e) => contextMenu(e, v)}
+            >
+              <ViewIcon view={v} />
+              <span className="db-tab-name">{name}</span>
+            </button>
+            {current && canEdit && (
+              <button
+                type="button"
+                className="db-tab-menu icon-button"
+                aria-label={mv.tabMenu(name)}
+                aria-haspopup="menu"
+                data-testid="db-view-tab-menu"
+                onClick={(e) => props.onMenu(v, e.currentTarget)}
+              >
+                <Ellipsis size={14} aria-hidden />
+              </button>
+            )}
+          </div>
+        );
+      })}
+      {hidden.length > 0 && (
+        <button
+          type="button"
+          className="db-tab-more"
+          aria-haspopup="menu"
+          aria-expanded={!!more}
+          data-testid="db-view-more"
+          onClick={(e) => setMore(more ? null : e.currentTarget)}
+        >
+          {mv.more(hidden.length)}
+        </button>
+      )}
+      {canEdit && (
+        <button type="button" className="db-tab-add icon-button" aria-label={mv.addView} title={mv.addView} aria-haspopup="dialog" data-testid="db-add-view" onClick={(e) => props.onAdd(e.currentTarget)}>
+          <Plus size={16} aria-hidden />
+        </button>
+      )}
+      {more && (
+        <Popover anchor={more} onClose={() => setMore(null)} role="menu" label={mv.views} width={240}>
+          {hidden.map((v) => (
+            <button
+              key={v.id}
+              type="button"
+              role="menuitem"
+              className="menu-item"
+              onClick={() => {
+                setMore(null);
+                props.onSelect(v.id);
+              }}
+            >
+              <span className="menu-icon">
+                <ViewIcon view={v} />
+              </span>
+              <span className="menu-label">{viewLabel(m, v)}</span>
+            </button>
+          ))}
+        </Popover>
+      )}
+    </div>
+  );
+}

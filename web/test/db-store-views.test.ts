@@ -1,0 +1,333 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { cursorJson, type FullView, type Schema, type ViewOp } from '@ernation/shared';
+import { ApiError, type DatabaseInfo, type DbRow, type QueryBody, type QueryResult } from '../src/api';
+import { createDbStore, PAGE_SIZE, type DbDeps, type LiveMessage, type ViewSource } from '../src/database/db-store';
+import { memoryStorage } from './memory-storage';
+
+// The view-aware store (Plan 5 Task 3, F3): the one store of Plan 4 with a view source — the
+// active view of a database or of a linked block, personal filter/sort drafts in localStorage
+// (F16), in-view search, `views` notices (F8), the bounded re-read after a notice (F4: the first
+// page and the rows near the rendered window, ≤ 3 queries; the rest marked stale and re-read when
+// scrolled to), the end of a long list in one page, and optimistic row moves.
+
+const DB = '11111111-1111-4111-8111-111111111111';
+const LINK = '33333333-3333-4333-8333-333333333333';
+const SCHEMA: Schema = {
+  properties: [
+    { id: 'title', name: 'Ad', type: 'title', config: {} },
+    { id: 'num', name: 'Sayı', type: 'number', config: { format: 'number', decimals: null, show_as: 'number', color: 'default', divide_by: 100 } },
+    { id: 'sel', name: 'Durum', type: 'select', config: { options: [{ id: 'a', name: 'A', color: 'red' }, { id: 'b', name: 'B', color: 'blue' }] } },
+  ],
+  sub_items: null,
+};
+const plan4View = (id: string, name = '') => ({ id, name, type: 'table' as const });
+const info = (views = [plan4View('v1'), plan4View('v2', 'İkinci'), plan4View('v3', 'Üçüncü')], viewsVersion = 3): DatabaseInfo => ({
+  id: DB, title: 'Görevler', icon: null, level: 'full', locked: false, schema: SCHEMA, views, version: 1, schema_version: 1, inline: false, layout: {}, views_version: viewsVersion,
+});
+
+let n = 0;
+const row = (id: string, values: Record<string, unknown> = {}): DbRow => ({
+  id, title: id, icon: null, level: 'full', position: `a${n++}`, parent_item: null, unique_id: null,
+  created_at: 1, created_by: 'u1', edited_at: 1, edited_by: 'u1', props_edited_at: 100, locked: false, values,
+});
+const page = (rows: DbRow[], next: string | null = null, total = rows.length): QueryResult => ({ version: 1, total, rows, next_cursor: next });
+
+function deferred<T>() {
+  let resolve!: (v: T) => void;
+  let reject!: (e: unknown) => void;
+  const promise = new Promise<T>((res, rej) => ((resolve = res), (reject = rej)));
+  return { promise, resolve, reject };
+}
+
+function harness(overrides: Partial<DbDeps> = {}, source: ViewSource = { viewId: null }) {
+  let onMessage: ((m: LiveMessage) => void) | null = null;
+  const reports: string[] = [];
+  const deps: DbDeps = {
+    query: vi.fn(async (_body: QueryBody) => page([row('r1', { num: 1 }), row('r2')])),
+    database: vi.fn(async () => info()),
+    connect: vi.fn((cb: (m: LiveMessage) => void) => {
+      onMessage = cb;
+      return () => (onMessage = null);
+    }),
+    now: () => 5000,
+    report: (text: string) => void reports.push(text),
+    random: () => 1,
+    storage: memoryStorage(),
+    ...overrides,
+  };
+  const store = createDbStore(DB, deps, source);
+  return { deps, store, reports, send: (m: LiveMessage) => onMessage?.(m) };
+}
+
+const flush = async () => {
+  for (let i = 0; i < 10; i++) await Promise.resolve();
+};
+const calls = (q: unknown) => (q as ReturnType<typeof vi.fn>).mock.calls.map((c) => c[0] as QueryBody);
+
+/** A server over `count` rows r0…r<count−1> paged by offset like the worker (cursor `{d, o, v}`), answering ids queries too. */
+function server(count: number, version = 1) {
+  const ids = Array.from({ length: count }, (_, i) => `r${i}`);
+  const offsetOf = (c: string | null | undefined) => (c ? (cursorJson(c) as { o: number }).o : 0);
+  return vi.fn(async (body: QueryBody): Promise<QueryResult> => {
+    if (body.ids) return { version, total: ids.length, rows: ids.filter((id) => body.ids!.includes(id)).map((id) => row(id)), next_cursor: null };
+    const o = offsetOf(body.cursor);
+    const size = body.page_size ?? PAGE_SIZE;
+    const next = o + size < ids.length ? btoa(JSON.stringify({ d: DB, o: o + size, v: version })) : null;
+    return { version, total: ids.length, rows: ids.slice(o, o + size).map((id) => row(id)), next_cursor: next };
+  });
+}
+
+beforeEach(() => vi.useFakeTimers());
+afterEach(() => vi.useRealTimers());
+
+describe('db-store views', () => {
+  it('runs normalizeView on the views it reads: a Plan 4 view gets every default', async () => {
+    const { store } = harness();
+    store.start();
+    await flush();
+    const v = store.getState().views[0]!;
+    expect(v).toMatchObject({ id: 'v1', type: 'table', hidden: [], order: [], load_limit: null, open_in: 'side', sub_items: 'parents_and_children' });
+    expect(store.getState().view?.id).toBe('v1');
+  });
+
+  it('an older answer arriving after a newer one is dropped', async () => {
+    const answers = new Map<string, ReturnType<typeof deferred<QueryResult>>>();
+    const query = vi.fn((body: QueryBody) => {
+      if (body.view_id === 'v1') return Promise.resolve(page([row('first')]));
+      const d = deferred<QueryResult>();
+      answers.set(body.view_id!, d);
+      return d.promise;
+    });
+    const { store } = harness({ query });
+    store.start();
+    await flush();
+    store.setViewId('v2');
+    store.setViewId('v3');
+    expect(query).toHaveBeenCalledTimes(3);
+    answers.get('v3')!.resolve(page([row('third')]));
+    await flush();
+    answers.get('v2')!.resolve(page([row('second')]));
+    await flush();
+    expect(store.getState().rows.map((r) => r.id)).toEqual(['third']);
+    expect(store.getState().view?.id).toBe('v3');
+  });
+
+  it('setSearch re-queries once 250 ms after the last keystroke', async () => {
+    const { store, deps } = harness();
+    store.start();
+    await flush();
+    for (const q of ['t', 'to', 'top']) {
+      store.setSearch(q);
+      await vi.advanceTimersByTimeAsync(100);
+    }
+    expect(store.getState().search).toBe('top');
+    await vi.advanceTimersByTimeAsync(149);
+    expect(deps.query).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(deps.query).toHaveBeenCalledTimes(2);
+    expect(calls(deps.query)[1]).toMatchObject({ view_id: 'v1', search: 'top' });
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(deps.query).toHaveBeenCalledTimes(2);
+  });
+
+  it('a views notice with a higher v re-reads the database’s views; an equal v does not', async () => {
+    const database = vi.fn().mockResolvedValueOnce(info()).mockResolvedValue(info([plan4View('v1', 'Yeni ad'), plan4View('v2')], 4));
+    const { store, send } = harness({ database });
+    store.start();
+    await flush();
+    send({ t: 'views', v: 3 });
+    await flush();
+    expect(database).toHaveBeenCalledTimes(1);
+    send({ t: 'views', v: 4 });
+    await flush();
+    expect(database).toHaveBeenCalledTimes(2);
+    expect(store.getState().views.map((v) => v.name)).toEqual(['Yeni ad', '']);
+  });
+
+  it('a linked source re-reads its link set on any views notice of its database', async () => {
+    const link = (names: string[]) => ({ id: LINK, host: 'h', block: 'b', database: DB, views: names.map((name, i) => plan4View(`l${i}`, name)) });
+    const linked = vi.fn().mockResolvedValueOnce({ link: link(['Bağlı']), database: info() }).mockResolvedValue({ link: link(['Bağlı', 'İkinci bağlı']), database: info() });
+    const { store, deps, send } = harness({ linked }, { link: LINK, viewId: 'l0' });
+    store.start();
+    await flush();
+    expect(deps.database).not.toHaveBeenCalled();
+    expect(calls(deps.query)[0]).toMatchObject({ link: LINK, view_id: 'l0' });
+    // A views notice carries the database's views_version, which a link write leaves unchanged.
+    send({ t: 'views', v: 3 });
+    await flush();
+    expect(linked).toHaveBeenCalledTimes(2);
+    expect(linked).toHaveBeenLastCalledWith(LINK, DB);
+    expect(store.getState().views.map((v) => v.name)).toEqual(['Bağlı', 'İkinci bağlı']);
+  });
+
+  const draft = { filter: { property: 'num', condition: 'greater_than', value: 2 }, sorts: [{ property: 'num', direction: 'descending' }] } as unknown as NonNullable<ReturnType<ReturnType<typeof harness>['store']['getState']>['draft']>;
+
+  it('setDraft writes ern:view-draft:<db>:<id> and a new store reads it back', async () => {
+    const storage = memoryStorage();
+    const { store, deps } = harness({ storage }, { viewId: 'v2' });
+    store.start();
+    await flush();
+    store.setDraft(draft);
+    expect(JSON.parse(storage.getItem(`ern:view-draft:${DB}:v2`)!)).toEqual(draft);
+    await flush();
+    expect(calls(deps.query).at(-1)).toMatchObject({ view_id: 'v2', filter: draft.filter, sorts: draft.sorts });
+    const again = harness({ storage }, { viewId: 'v2' });
+    again.store.start();
+    await flush();
+    expect(again.store.getState().draft).toEqual(draft);
+    expect(calls(again.deps.query)[0]).toMatchObject({ filter: draft.filter, sorts: draft.sorts });
+  });
+
+  it('a linked view’s draft key uses the link id', async () => {
+    const storage = memoryStorage();
+    const linked = vi.fn(async () => ({ link: { id: LINK, host: 'h', block: 'b', database: DB, views: [plan4View('l0')] }, database: info() }));
+    const { store } = harness({ storage, linked }, { link: LINK, viewId: 'l0' });
+    store.start();
+    await flush();
+    store.setDraft(draft);
+    expect(storage.getItem(`ern:view-draft:${LINK}:l0`)).not.toBeNull();
+    expect(storage.getItem(`ern:view-draft:${DB}:l0`)).toBeNull();
+  });
+
+  it('saveDraft sends one update op with filter and sorts and clears the draft', async () => {
+    const storage = memoryStorage();
+    const views = vi.fn(async (ops: ViewOp[]) => ({ views: [{ ...plan4View('v1'), ...(ops[0] as { patch: Partial<FullView> }).patch }, plan4View('v2'), plan4View('v3')] as FullView[], views_version: 4 }));
+    const { store } = harness({ storage, views });
+    store.start();
+    await flush();
+    store.setDraft(draft);
+    await store.saveDraft();
+    expect(views).toHaveBeenCalledTimes(1);
+    expect(views).toHaveBeenCalledWith([{ op: 'update', id: 'v1', patch: { filter: draft.filter, sorts: draft.sorts } }]);
+    expect(store.getState().draft).toBeNull();
+    expect(storage.getItem(`ern:view-draft:${DB}:v1`)).toBeNull();
+    expect(store.getState().view?.filter).toEqual(draft.filter);
+  });
+
+  it('a masked "hidden" condition value survives normalizeView and is sent back unchanged (P5-R41)', async () => {
+    const REL: Schema = { ...SCHEMA, properties: [...SCHEMA.properties, { id: 'rel', name: 'Proje', type: 'relation', config: { target: '22222222-2222-4222-8222-222222222222', partner: null, limit: null } }] };
+    const masked = { property: 'rel', condition: 'contains', value: 'hidden' };
+    const database = vi.fn(async () => ({ ...info(), schema: REL, views: [{ ...plan4View('v1'), filter: masked }] as DatabaseInfo['views'] }));
+    const views = vi.fn(async (_ops: ViewOp[]) => ({ views: [{ ...plan4View('v1'), filter: masked }] as FullView[], views_version: 4 }));
+    const { store } = harness({ database, views });
+    store.start();
+    await flush();
+    expect(store.getState().view?.filter).toEqual(masked);
+    store.setDraft({ filter: store.getState().view!.filter, sorts: [{ property: 'num', direction: 'ascending' }] });
+    await store.saveDraft();
+    expect(views).toHaveBeenCalledWith([{ op: 'update', id: 'v1', patch: { filter: masked, sorts: [{ property: 'num', direction: 'ascending' }] } }]);
+  });
+
+  it('storage that throws leaves the draft in memory only', async () => {
+    const { store, deps } = harness({ storage: memoryStorage(true) });
+    store.start();
+    await flush();
+    expect(() => store.setDraft(draft)).not.toThrow();
+    expect(store.getState().draft).toEqual(draft);
+    await flush();
+    expect(calls(deps.query).at(-1)).toMatchObject({ filter: draft.filter });
+    expect(() => store.resetDraft()).not.toThrow();
+    expect(store.getState().draft).toBeNull();
+  });
+
+  it('a notice with 3,000 loaded rows sends at most 3 queries and marks the rest stale (F4)', async () => {
+    const query = server(3000);
+    const { store, send } = harness({ query });
+    store.start();
+    await flush();
+    for (let i = 1; i < 30; i++) await store.loadMore();
+    expect(store.getState().rows).toHaveLength(3000);
+    store.setWindow(1500, 1530);
+    query.mockClear();
+    send({ t: 'changed' });
+    await vi.advanceTimersByTimeAsync(300);
+    await flush();
+    const sent = calls(query);
+    expect(sent.length).toBeLessThanOrEqual(3);
+    const reread = new Set([...sent.flatMap((b) => b.ids ?? [])]);
+    // The window and one viewport above and below it were read again; ≤ 300 rows in all.
+    for (let i = 1469; i <= 1561; i++) expect(reread.has(`r${i}`)).toBe(true);
+    expect(reread.size + PAGE_SIZE).toBeLessThanOrEqual(300);
+    const stale = store.getState().staleRows;
+    expect(stale.size).toBe(3000 - PAGE_SIZE - reread.size);
+    expect(stale.has('r2500')).toBe(true);
+    expect(stale.has('r1500')).toBe(false);
+    // Every row stays in place, in order.
+    expect(store.getState().rows.map((r) => r.id)).toEqual(Array.from({ length: 3000 }, (_, i) => `r${i}`));
+  });
+
+  it('setWindow over stale rows re-reads them by ids', async () => {
+    const query = server(1000);
+    const { store, send } = harness({ query });
+    store.start();
+    await flush();
+    for (let i = 1; i < 10; i++) await store.loadMore();
+    send({ t: 'changed' });
+    await vi.advanceTimersByTimeAsync(300);
+    await flush();
+    expect(store.getState().staleRows.has('r800')).toBe(true);
+    query.mockClear();
+    store.setWindow(790, 820);
+    await flush();
+    expect(query).toHaveBeenCalledTimes(1);
+    const ids = calls(query)[0]!.ids!;
+    expect(ids).toContain('r800');
+    expect(ids.every((id) => Number(id.slice(1)) >= 759 && Number(id.slice(1)) <= 851)).toBe(true);
+    expect(store.getState().staleRows.has('r800')).toBe(false);
+    expect(store.getState().staleRows.has('r950')).toBe(true);
+    // The same window again reads nothing.
+    store.setWindow(790, 820);
+    await flush();
+    expect(query).toHaveBeenCalledTimes(1);
+  });
+
+  it('jumpToEnd loads one page at total − 100', async () => {
+    const query = server(3000, 7);
+    const { store } = harness({ query });
+    store.start();
+    await flush();
+    query.mockClear();
+    await store.jumpToEnd();
+    expect(query).toHaveBeenCalledTimes(1);
+    expect(cursorJson(calls(query)[0]!.cursor!)).toEqual({ d: DB, o: 2900, v: 7 });
+    const s = store.getState();
+    expect(s.rows).toHaveLength(200);
+    expect(s.rows.at(-1)!.id).toBe('r2999');
+    expect(s.gap).toEqual({ at: 100, size: 2800 });
+    expect(s.hasMore).toBe(true);
+    // "Daha fazla yükle" keeps filling the gap from its start.
+    await store.loadMore();
+    expect(cursorJson(calls(query)[1]!.cursor!)).toMatchObject({ o: 100 });
+    expect(store.getState().gap).toEqual({ at: 200, size: 2700 });
+  });
+
+  it('a board write through moveRows rolls back on group_not_writable', async () => {
+    const answer = deferred<{ rows: DbRow[] }>();
+    const move = vi.fn(() => answer.promise);
+    const query = vi.fn(async () => page([row('r1', { sel: 'a' }), row('r2', { sel: 'a' }), row('r3', { sel: 'b' })]));
+    const { store, reports } = harness({ move, query });
+    store.start();
+    await flush();
+    const done = store.moveRows([{ id: 'r3', after: null, group: { property: 'sel', from: 'b', to: 'a' } }]);
+    expect(store.getState().rows.map((r) => r.id)).toEqual(['r3', 'r1', 'r2']);
+    expect(store.getState().rows[0]!.values.sel).toBe('a');
+    expect(store.pendingWrites()).toBe(1);
+    answer.reject(new ApiError(400, 'x', 'group_not_writable', { property: 'Durum' }, 'x'));
+    await done;
+    expect(store.getState().rows.map((r) => r.id)).toEqual(['r1', 'r2', 'r3']);
+    expect(store.getState().rows[2]!.values.sel).toBe('b');
+    expect(reports).toHaveLength(1);
+    expect(store.pendingWrites()).toBe(0);
+  });
+
+  it('a successful move keeps the new order and value', async () => {
+    const move = vi.fn(async () => ({ rows: [{ ...row('r3', { sel: 'a' }), props_edited_at: 200 }] }));
+    const query = vi.fn(async () => page([row('r1', { sel: 'a' }), row('r2', { sel: 'a' }), row('r3', { sel: 'b' })]));
+    const { store } = harness({ move, query });
+    store.start();
+    await flush();
+    await store.moveRows([{ id: 'r3', after: 'r1', group: { property: 'sel', from: 'b', to: 'a' } }]);
+    expect(store.getState().rows.map((r) => r.id)).toEqual(['r1', 'r3', 'r2']);
+    expect(store.getState().rows[1]!.values.sel).toBe('a');
+  });
+});

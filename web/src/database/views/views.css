@@ -1,0 +1,200 @@
+/* The view bar of a database (Plan 5 Task 3): tabs on the left, search, "⋯" and "Yeni" on the
+   right. Sizes from theme.css; tab text is text-secondary on bg (the shown tab: text), hover
+   bg-hover: pairs contrast-lib.ts already checks. */
+
+.db-view-bar {
+  align-items: stretch;
+}
+.db-tabs {
+  display: flex;
+  flex: 1;
+  align-items: stretch;
+  gap: 2px;
+  min-width: 0;
+}
+.db-tab {
+  position: relative;
+  display: flex;
+  align-items: center;
+  flex: none;
+  max-width: 220px;
+  border-bottom: 2px solid transparent;
+  margin-bottom: -1px;
+}
+.db-tab.active {
+  border-bottom-color: var(--text);
+}
+.db-tab-button {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  height: var(--control-height-small);
+  padding: 0 6px;
+  border-radius: var(--radius-control);
+  color: var(--text-secondary);
+  font-weight: var(--db-header-weight);
+}
+.db-tab.active .db-tab-button {
+  color: var(--text);
+}
+.db-tab-button:hover,
+.db-tab-more:hover,
+.db-tool:hover {
+  background: var(--bg-hover);
+}
+.db-tab-button svg,
+.db-tab-button .emoji {
+  flex: none;
+}
+.db-tab-name {
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.db-tab-menu.icon-button {
+  width: 22px;
+  height: 22px;
+}
+.db-tab.drop-before::before,
+.db-tab.drop-after::after {
+  content: '';
+  position: absolute;
+  top: 6px;
+  bottom: 6px;
+  width: 2px;
+  background: var(--drop-line);
+}
+.db-tab.drop-before::before {
+  left: -2px;
+}
+.db-tab.drop-after::after {
+  right: -2px;
+}
+.db-tab-more {
+  flex: none;
+  align-self: center;
+  height: var(--control-height-small);
+  padding: 0 8px;
+  border-radius: var(--radius-control);
+  color: var(--text-secondary);
+  white-space: nowrap;
+}
+.db-tab-add.icon-button {
+  align-self: center;
+}
+.db-tools {
+  display: flex;
+  align-items: center;
+  flex: none;
+  gap: 4px;
+}
+
+/* ---------- Search ---------- */
+
+.db-search-box {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  height: var(--control-height-small);
+  padding: 0 4px 0 8px;
+  border-radius: var(--radius-control);
+  background: var(--input-bg);
+  color: var(--icon-secondary);
+}
+.db-search-icon {
+  flex: none;
+}
+.db-search-input {
+  width: 180px;
+  min-width: 0;
+  border: 0;
+  background: transparent;
+  color: var(--text);
+  font: inherit;
+  outline: none;
+}
+.db-search-input::placeholder {
+  color: var(--text-tertiary);
+}
+.db-search-box:focus-within {
+  box-shadow: 0 0 0 2px var(--accent);
+}
+.db-search-count {
+  flex: none;
+  color: var(--text-secondary);
+  font-size: var(--ui-small);
+  white-space: nowrap;
+}
+.db-search-clear.icon-button {
+  width: 22px;
+  height: 22px;
+}
+
+/* ---------- Menus ---------- */
+
+.db-view-types {
+  display: flex;
+  flex-direction: column;
+}
+.db-props-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding-right: 4px;
+}
+.db-props-all {
+  color: var(--link);
+  font-size: var(--ui-small);
+}
+.db-props-all:hover {
+  text-decoration: underline;
+}
+.db-props-list {
+  margin: 0 0 4px;
+  padding: 0;
+  list-style: none;
+}
+.db-props-row {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-height: 30px;
+  padding: 0 0 0 2px;
+  border-radius: var(--radius-control);
+}
+.db-props-row:hover {
+  background: var(--bg-hover);
+}
+.db-props-row .db-prop-name {
+  flex: 1;
+  min-width: 0;
+}
+.db-props-handle {
+  display: flex;
+  flex: none;
+  color: var(--icon-secondary);
+  cursor: grab;
+}
+.db-props-row.drop-before::before,
+.db-props-row.drop-after::after {
+  content: '';
+  position: absolute;
+  left: 4px;
+  right: 4px;
+  height: 2px;
+  background: var(--drop-line);
+}
+.db-props-row.drop-before::before {
+  top: -1px;
+}
+.db-props-row.drop-after::after {
+  bottom: -1px;
+}
+.db-search-empty {
+  padding: 12px 8px;
+  color: var(--text-tertiary);
+}

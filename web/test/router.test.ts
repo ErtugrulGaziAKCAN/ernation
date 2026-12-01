@@ -24,4 +24,10 @@ describe('router', () => {
     expect(parseRoute('/signup', '')).toEqual({ name: 'signup' });
     expect(parseRoute('/nope', '')).toEqual({ name: 'home' });
   });
+
+  it('/p/<id>?v=<view>&peek=<row> parses view and peek', () => {
+    expect(parseRoute('/p/123', '?v=v-1&peek=r-9')).toEqual({ name: 'page', pageId: '123', view: 'v-1', peek: 'r-9' });
+    expect(parseRoute('/p/123', '?v=v-1')).toEqual({ name: 'page', pageId: '123', view: 'v-1' });
+    expect(parseRoute('/p/123', '?v=')).toStrictEqual({ name: 'page', pageId: '123' });
+  });
 });

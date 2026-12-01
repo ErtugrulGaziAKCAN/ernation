@@ -1,26 +1,32 @@
-import { Plus, Table as TableIcon } from 'lucide-react';
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type RefObject } from 'react';
 import { api, type TreePage } from '../api';
 import { messages, useLocale, useT } from '../i18n';
 import { toast } from '../ui/toast';
 import { closeHistory, useHistoryOpen, usePageState } from '../page/page-state';
+import { navigate, useRoute } from '../router';
 import type { CellCtx } from './cells';
 import { DatabaseHistory, DatabasePreview, type ShownVersion } from './DatabaseHistory';
 import type { DbEdit } from './PropertyMenu';
 import { createSchemaEdit } from './schema-edit';
 import { usePeople } from './cells/PeopleCell';
 import { rememberTitles, useTitles } from './cells/RelationCell';
-import { createDbStore, DraftContext, useDbState, viewerZone } from './db-store';
-import { liveConnect } from './live';
+import { createDbStore, DraftContext, useDbState, viewerZone, type DbStore } from './db-store';
+import { liveFor } from './live';
 import { Table } from './Table';
+import { viewProperties } from './views/PropertiesPanel';
+import { Toolbar } from './views/Toolbar';
 import './database.css';
 
-// A database page's body (Plan 4 Task 10): its one table view (the default view, "Tablo"), "Yeni"
-// to add a row, the rows with their cells, live updates from other people (db-store.ts). Who may
-// do what (spec §7): rows and values need `edit_content` (each row's own level for its values),
-// properties need `edit` on an unlocked database; a viewer sees the same table read-only. With
-// `edit`, the topbar opens the database's version history (Task 11, DatabaseHistory.tsx): a chosen
-// version is previewed in place of the table.
+// A database page's body (Plan 4 Task 10, Plan 5 Task 3): the view tabs and the view bar
+// (views/Toolbar.tsx), then the view shown (`?v=<view>` in the address, else the first): its
+// properties in the view's order without the hidden ones. Views whose renderer a later task adds
+// (board, list, gallery, calendar, chart, form) show as the table until then (F22). "Yeni" adds a
+// row; live updates from other people come through the store (db-store.ts), one socket per
+// database (live.ts). Who may do what (spec §7): rows and values need `edit_content` (each row's
+// own level for its values); properties and views need `edit` on an unlocked database; a viewer
+// sees the same views read-only (their filter and sort changes stay theirs, Task 4). With `edit`,
+// the topbar opens the database's version history (DatabaseHistory.tsx): a chosen version is
+// previewed in place of the view.
 
 const CONTENT = new Set(['edit_content', 'edit', 'full']);
 
@@ -34,26 +40,80 @@ export function useCellCtx(): CellCtx {
   return { m, locale, tz: viewerZone(), now: Date.now(), users, titles };
 }
 
+/**
+ * Tells the store which rows are on screen (F4: a notice re-reads the rows near them): the table's
+ * rows inside the window, found by halving (row rects only). Task 5's virtual rows replace it.
+ */
+function useRowWindow(store: DbStore, host: RefObject<HTMLElement | null>, count: number) {
+  useEffect(() => {
+    let frame = 0;
+    const measure = () => {
+      frame = 0;
+      const rows = host.current?.querySelectorAll<HTMLElement>('tbody tr[data-row]');
+      if (!rows || rows.length === 0) return;
+      const below = (i: number, y: number) => rows[i]!.getBoundingClientRect().bottom < y;
+      const find = (y: number) => {
+        let lo = 0;
+        let hi = rows.length - 1;
+        while (lo < hi) {
+          const mid = (lo + hi) >> 1;
+          if (below(mid, y)) lo = mid + 1;
+          else hi = mid;
+        }
+        return lo;
+      };
+      store.setWindow(find(0), find(window.innerHeight));
+    };
+    const later = () => {
+      if (!frame) frame = requestAnimationFrame(measure);
+    };
+    later();
+    document.addEventListener('scroll', later, { capture: true, passive: true });
+    window.addEventListener('resize', later);
+    return () => {
+      if (frame) cancelAnimationFrame(frame);
+      document.removeEventListener('scroll', later, { capture: true });
+      window.removeEventListener('resize', later);
+    };
+  }, [store, host, count]);
+}
+
 export function DatabaseView({ page }: { page: TreePage }) {
   const m = useT();
   const ctx = useCellCtx();
   const detail = usePageState(page.id).detail;
+  const route = useRoute();
+  const routeView = route.name === 'page' && route.pageId === page.id ? (route.view ?? null) : null;
   const store = useMemo(
     () =>
-      createDbStore(page.id, {
-        // Related pages' titles come with the rows (P4-R76).
-        query: (body) => api.queryDatabase(page.id, body).then((r) => (rememberTitles(Object.entries(r.titles ?? {}).map(([id, title]) => ({ id, title }))), r)),
-        database: () => api.database(page.id),
-        connect: liveConnect(page.id),
-        now: Date.now,
-      }),
+      createDbStore(
+        page.id,
+        {
+          // Related pages' titles come with the rows (P4-R76).
+          query: (body) => api.queryDatabase(page.id, body).then((r) => (rememberTitles(Object.entries(r.titles ?? {}).map(([id, title]) => ({ id, title }))), r)),
+          database: () => api.database(page.id),
+          connect: (onMessage) => liveFor(page.id, onMessage),
+          now: Date.now,
+        },
+        { viewId: routeView },
+      ),
+    // The view in the address is the first one shown; later changes go through setViewId.
     [page.id],
   );
   useEffect(() => {
     store.start();
     return () => store.stop();
   }, [store]);
+  useEffect(() => store.setViewId(routeView), [store, routeView]);
   const state = useDbState(store);
+  const body = useRef<HTMLDivElement>(null);
+  useRowWindow(store, body, state.rows.length);
+  // An address naming a view that is gone (deleted meanwhile) shows the first: the address follows.
+  const shownView = state.view?.id ?? null;
+  useLayoutEffect(() => {
+    if (state.status !== 'ready' || !routeView || !shownView || routeView === shownView) return;
+    if (!state.views.some((v) => v.id === routeView)) navigate(`/p/${page.id}?v=${encodeURIComponent(shownView)}`, { replace: true });
+  }, [state.status, state.views, routeView, shownView, page.id]);
   const [fresh, setFresh] = useState<string | null>(null);
   const [version, setVersion] = useState<ShownVersion | null>(null);
   const historyOpen = useHistoryOpen(page.id);
@@ -111,23 +171,25 @@ export function DatabaseView({ page }: { page: TreePage }) {
     const row = await store.addRow();
     if (row) setFresh(row.id);
   };
-  const viewName = info.views[0]?.name || m.database.defaultView;
+  const { shown: properties } = viewProperties(info.schema.properties, state.view);
+  const searching = state.search.trim() !== '';
 
   return (
     <DraftContext.Provider value={store.beginDraft}>
-      <div className="db-view" data-testid="database-view">
-        <div className="db-toolbar">
-          <span className="db-view-tab" aria-current="page">
-            <TableIcon size={16} aria-hidden />
-            <span>{viewName}</span>
-          </span>
-          {canAddRows && (
-            <button type="button" className="primary-button db-new" data-testid="db-new-row" onClick={() => void addRow()}>
-              <Plus size={16} aria-hidden />
-              {m.database.addRow}
-            </button>
-          )}
-        </div>
+      <div className="db-view" data-testid="database-view" ref={body}>
+        <Toolbar
+          store={store}
+          state={state}
+          canEdit={canEditSchema}
+          canAddRows={canAddRows}
+          schema={info.schema}
+          properties={info.schema.properties}
+          place={{ db: page.id }}
+          iconPage={page.id}
+          newView={info.inline ? { load_limit: 25 } : undefined}
+          onSelect={(id) => navigate(`/p/${page.id}?v=${encodeURIComponent(id)}`, { replace: true })}
+          onAddRow={() => void addRow()}
+        />
         {state.stale && (
           <p className="db-stale" role="status" data-testid="db-stale">
             {m.database.stale}
@@ -138,7 +200,7 @@ export function DatabaseView({ page }: { page: TreePage }) {
         ) : (
           <Table
             label={page.title || m.untitled}
-            properties={info.schema.properties}
+            properties={properties}
             rows={state.rows}
             ctx={ctx}
             writable={live}
@@ -146,12 +208,17 @@ export function DatabaseView({ page }: { page: TreePage }) {
             edit={edit}
             hasMore={state.hasMore}
             loadingMore={state.loadingMore}
-            empty={state.status === 'ready' && state.rows.length === 0}
+            empty={state.status === 'ready' && state.rows.length === 0 && !searching}
             fresh={fresh}
             onWrite={(rowId, propId, value) => void store.write(rowId, { [propId]: value })}
             onAddRow={() => void addRow()}
             onLoadMore={() => void store.loadMore()}
           />
+        )}
+        {!version && searching && state.status === 'ready' && state.rows.length === 0 && (
+          <p className="db-empty-note db-search-empty" data-testid="db-search-empty">
+            {m.database.views.emptySearch}
+          </p>
         )}
         {historyOpen && historyAllowed && (
           <DatabaseHistory

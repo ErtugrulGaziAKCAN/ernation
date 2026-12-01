@@ -206,6 +206,42 @@ async function databaseHistory(page: Page, { seed, m }: Ctx, key: PageKey, rows:
   return panel;
 }
 
+/** Görevler with its view tabs drawn (the table view and the two the seed added). */
+async function viewTabs(page: Page, seed: Seed) {
+  await databasePage(page, seed, 'tasks', 8);
+  await expect(page.getByTestId('db-view-tab')).toHaveCount(3);
+}
+
+/** Görevler with the view bar's "⋯" open (Görünüm ayarları). */
+async function viewSettings(page: Page, { seed, m }: Ctx) {
+  await viewTabs(page, seed);
+  await page.getByTestId('db-view-settings').click();
+  const menu = page.getByRole('menu', { name: m.database.views.settings });
+  await expect(menu).toBeVisible();
+  return menu;
+}
+
+/** Görevler with the shown view's tab menu open. */
+async function viewMenu(page: Page, { seed, m }: Ctx) {
+  await viewTabs(page, seed);
+  await page.getByTestId('db-view-tab-menu').click();
+  const menu = page.getByRole('menu', { name: m.database.views.tabMenu(m.database.views.types.table) });
+  await expect(menu).toBeVisible();
+  return menu;
+}
+
+/** Görevler searched for `text` (the store reads 250 ms after the last keystroke). */
+async function viewSearch(page: Page, { seed }: Ctx, text: string) {
+  await viewTabs(page, seed);
+  await page.getByTestId('db-search-open').click();
+  const answered = page.waitForResponse((r) => r.request().method() === 'POST' && r.url().endsWith(`/api/databases/${seed.tasks}/query`) && r.ok());
+  await page.getByTestId('db-search').fill(text);
+  await answered;
+}
+
+/** Long view names are cut in their tab, the full name in the view menu and the overflow list. */
+const VIEW_TAB_ELLIPSIS = [...SHELL_ELLIPSIS, '.db-tab-name', '.menu-label'];
+
 async function share(page: Page, ctx: Ctx, key: PageKey) {
   await seededPage(page, ctx.seed, key);
   await page.getByTestId('topbar').getByRole('button', { name: ctx.m.topbar.share, exact: true }).click();
@@ -454,6 +490,97 @@ export const SCREENS: Screen[] = [
       await databasePage(page, seed, 'readonlyDb', 2);
       await expect(page.getByTestId('db-new-row')).toHaveCount(0);
       await expect(page.getByTestId('db-table').locator('.db-cell-button')).toHaveCount(0);
+    },
+  },
+
+  // ---- view tabs, the view bar, properties, layout and search (Plan 5 Task 3) ----
+  { name: 'views-tabs', who: 'owner', ellipsis: VIEW_TAB_ELLIPSIS, open: (page, { seed }) => viewTabs(page, seed) },
+  {
+    name: 'views-tabs-overflow',
+    who: 'owner',
+    ellipsis: VIEW_TAB_ELLIPSIS,
+    open: async (page, { seed, m }) => {
+      await databasePage(page, seed, 'viewsOverflow', 2);
+      const more = page.getByTestId('db-view-more');
+      await expect(more).toBeVisible();
+      const shown = await page.getByTestId('db-view-tab').count();
+      expect(shown).toBeLessThan(12);
+      await expect(more).toHaveText(m.database.views.more(12 - shown));
+    },
+  },
+  {
+    name: 'views-add-menu',
+    who: 'owner',
+    ellipsis: VIEW_TAB_ELLIPSIS,
+    open: async (page, { seed, m }) => {
+      await viewTabs(page, seed);
+      await page.getByTestId('db-add-view').click();
+      const add = page.getByRole('dialog', { name: m.database.views.addView });
+      await expect(add.getByTestId('db-add-view-type')).toHaveCount(7);
+      await expect(add.getByTestId('db-add-view-name')).toHaveValue(m.database.views.types.table);
+    },
+  },
+  { name: 'views-view-menu', who: 'owner', ellipsis: VIEW_TAB_ELLIPSIS, open: async (page, ctx) => void (await viewMenu(page, ctx)) },
+  {
+    name: 'views-delete-confirm',
+    who: 'owner',
+    ellipsis: VIEW_TAB_ELLIPSIS,
+    open: async (page, ctx) => {
+      const menu = await viewMenu(page, ctx);
+      await menu.getByRole('menuitem', { name: ctx.m.database.views.delete }).click();
+      await expect(page.getByRole('dialog', { name: ctx.m.database.views.delete })).toContainText(ctx.m.database.views.deleteConfirm(ctx.m.database.views.types.table));
+    },
+  },
+  {
+    name: 'views-properties-panel',
+    who: 'owner',
+    ellipsis: VIEW_TAB_ELLIPSIS,
+    open: async (page, ctx) => {
+      const menu = await viewSettings(page, ctx);
+      await menu.getByRole('menuitem', { name: ctx.m.database.views.properties }).click();
+      const panel = page.getByRole('dialog', { name: ctx.m.database.views.properties });
+      await expect(panel.getByTestId('db-props-row')).toHaveCount(Object.keys(ctx.seed.taskProps).length);
+    },
+  },
+  {
+    name: 'views-layout-menu',
+    who: 'owner',
+    ellipsis: VIEW_TAB_ELLIPSIS,
+    open: async (page, ctx) => {
+      const menu = await viewSettings(page, ctx);
+      await menu.getByRole('menuitem', { name: new RegExp(`^${ctx.m.database.views.layout}`) }).click();
+      const layout = page.getByRole('menu', { name: ctx.m.database.views.layout });
+      await expect(layout.getByRole('menuitemradio', { name: ctx.m.database.views.types.table })).toHaveAttribute('aria-checked', 'true');
+    },
+  },
+  {
+    name: 'views-search',
+    who: 'owner',
+    ellipsis: VIEW_TAB_ELLIPSIS,
+    open: async (page, ctx) => {
+      await viewSearch(page, ctx, 'Kampanya');
+      await expect(page.getByTestId('db-table').locator('tbody tr')).toHaveCount(1);
+      await expect(page.getByTestId('db-search-count')).toHaveText(ctx.m.database.views.searchCount(1));
+    },
+  },
+  {
+    name: 'views-search-empty',
+    who: 'owner',
+    ellipsis: VIEW_TAB_ELLIPSIS,
+    open: async (page, ctx) => {
+      await viewSearch(page, ctx, 'Bulunmayan kelime');
+      await expect(page.getByTestId('db-search-empty')).toHaveText(ctx.m.database.views.emptySearch);
+    },
+  },
+  {
+    name: 'views-readonly',
+    who: 'member',
+    ellipsis: VIEW_TAB_ELLIPSIS,
+    open: async (page, { seed }) => {
+      await viewTabs(page, seed);
+      await expect(page.getByTestId('db-add-view')).toHaveCount(0);
+      await expect(page.getByTestId('db-view-tab-menu')).toHaveCount(0);
+      await expect(page.getByTestId('db-new-row')).toBeVisible();
     },
   },
 

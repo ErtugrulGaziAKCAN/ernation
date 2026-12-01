@@ -1,6 +1,18 @@
 import { createContext, useSyncExternalStore } from 'react';
-import { encodeCursor, type PropertyDef } from '@ernation/shared';
-import { api, ApiError, type DatabaseInfo, type DbRow, type NewRow, type QueryBody, type QueryResult } from '../api';
+import {
+  applyViewOps,
+  encodeCursor,
+  groupChange,
+  normalizeStoredViews,
+  type Computed,
+  type Filter,
+  type FullView,
+  type PropertyDef,
+  type RowMove,
+  type Sort,
+  type ViewOp,
+} from '@ernation/shared';
+import { api, ApiError, type DatabaseInfo, type DbRow, type NewRow, type QueryBody, type QueryGroup, type QueryResult, type StoredView } from '../api';
 import { errorText, getLocale } from '../i18n';
 import { currentUser } from '../me';
 import { addUnloadCheck } from '../page/unsynced';
@@ -27,8 +39,33 @@ import { toast } from '../ui/toast';
 // this write has it) and sends again, at most twice.
 // Writes in flight and fields being typed in (drafts) count as unsynced for the leave guard (P4-R38,
 // `pendingDbWrites`).
+//
+// Plan 5 Task 3 (F3, F4, F8, F16) extends this store, still the only one, with a view source: the
+// database's views or a linked block's own set (`link`), each run through normalizeView on every
+// read (stored Plan 4 views are not upgraded on the server), and the view shown (`viewId`, else the
+// first). Its queries carry the view, the in-view search (250 ms after the last keystroke) and the
+// personal filter/sort draft (localStorage `ern:view-draft:<database or link id>:<viewId>`, read and
+// written inside try/catch; "Herkes için kaydet" writes it as one `update` op). A change of view,
+// search or draft reads the first page again at once; an answer to a request a newer one replaced
+// is dropped. A `views` notice re-reads the database's views when its `v` is above the store's
+// views_version (a linked set: on every one, one D1 call). After `changed` or `schema`, the rows are
+// read again within bounds (F4): the first page plus the loaded rows within one viewport above and
+// below the rendered window (`setWindow`), ≤ 300 rows in ≤ 3 queries; every other loaded row stays
+// as it was, marked stale, and is read again by id when the window reaches it. `jumpToEnd` loads
+// the last page alone and leaves a gap that "Daha fazla yükle" fills from its start. Row moves
+// (`moveRows`) show at once and go back, with a toast, when the server refuses them. The live
+// socket is one per database (live.ts `liveFor`).
 
-export type LiveMessage = { t: 'open' } | { t: 'close'; code: number } | { t: 'changed'; v?: number } | { t: 'schema'; v?: number; sv?: number };
+export type LiveMessage = { t: 'open' } | { t: 'close'; code: number } | { t: 'changed'; v?: number } | { t: 'schema'; v?: number; sv?: number } | { t: 'views'; v?: number };
+
+/** Where a store's views come from: a database's own set, or a linked view block's (`link`); `viewId` null shows the first. */
+export type ViewSource = { link?: string; viewId: string | null };
+/** A personal filter and sort draft of one view (F16), until "Herkes için kaydet" or "Sıfırla". */
+export type ViewDraft = { filter: Filter | null; sorts: Sort[] };
+/** A row as a view's query answers it: its group keys on a grouped view, `context` when shown only as a passing sub-item's ancestor. */
+export type ListRow = QueryResult['rows'][number];
+/** A linked block's views and its database (GET /api/linked-views/:id?database=). */
+export type LinkedAnswer = { link: { id: string; host: string; block: string; database: string; views: StoredView[] }; database: DatabaseInfo };
 
 export type DbDeps = {
   query(body: QueryBody): Promise<QueryResult>;
@@ -43,6 +80,16 @@ export type DbDeps = {
   /** Shows a failure (default: a toast). */
   report?(text: string): void;
   random?(): number;
+  /** PATCH /api/databases/:id/views (default: the API). */
+  views?(ops: ViewOp[]): Promise<{ views: StoredView[]; views_version: number }>;
+  /** GET /api/linked-views/:id?database= (default: the API). */
+  linked?(id: string, database: string): Promise<LinkedAnswer>;
+  /** PATCH /api/linked-views/:id (default: the API). */
+  updateLinked?(id: string, ops: ViewOp[]): Promise<{ views: StoredView[]; version: number }>;
+  /** POST /api/databases/:id/rows/move (default: the API). */
+  move?(moves: RowMove[]): Promise<{ rows: DbRow[] }>;
+  /** Where view drafts are kept (default: localStorage; null keeps them in memory only). */
+  storage?: Pick<Storage, 'getItem' | 'setItem' | 'removeItem'> | null;
 };
 
 export type DbState = {
@@ -62,6 +109,23 @@ export type DbState = {
    * building on it (P4-R82; row writes move `version`, never this).
    */
   seenVersion: number;
+  /** The views of the source (normalized), and the one shown. */
+  views: FullView[];
+  view: FullView | null;
+  /** This reader's unsaved filter and sorts of the view shown, or null. */
+  draft: ViewDraft | null;
+  /** The in-view search as typed. */
+  search: string;
+  /** The groups of a grouped view (counts, calculations, a board column's next cursor). */
+  groups: QueryGroup[];
+  /** The view's calculations over every row its filter and search keep. */
+  calculations: Record<string, Computed>;
+  /** Names of people the answer names whom the reader cannot list (never their emails, F29). */
+  people: Record<string, string>;
+  /** Loaded rows not read again after the last notice (F4): read by id once the window reaches them. */
+  staleRows: ReadonlySet<string>;
+  /** Rows not loaded between the start of the list and its last page (`jumpToEnd`): `rows[at]` is the first row after them. */
+  gap: { at: number; size: number } | null;
 };
 
 export type DbStore = {
@@ -70,7 +134,25 @@ export type DbStore = {
   subscribe(listener: () => void): () => void;
   start(): void;
   stop(): void;
-  loadMore(): Promise<void>;
+  /** The next page (with `group`: that board column's next rows). */
+  loadMore(group?: string): Promise<void>;
+  /** The last page of the list (the rows between stay unloaded: `gap`); never every row (F4). */
+  jumpToEnd(): Promise<void>;
+  /** The rows drawn now (indexes in the list, a gap counted): the re-read after a notice stays near them (F4). */
+  setWindow(firstIndex: number, lastIndex: number): void;
+  /** Shows view `id` (null: the first). */
+  setViewId(id: string | null): void;
+  /** Sets this reader's filter and sort draft of the view shown (null: none). */
+  setDraft(draft: ViewDraft | null): void;
+  resetDraft(): void;
+  /** Saves the draft for everyone: one `update` op (needs `edit`). */
+  saveDraft(): Promise<void>;
+  /** View operations (needs `edit`): the views after them; a refusal throws (the views go back). */
+  updateViews(ops: ViewOp[]): Promise<FullView[]>;
+  /** The in-view search; the rows are read again 250 ms after the last call. */
+  setSearch(q: string): void;
+  /** Moves rows (new place, group values): shown at once, back with a toast when refused. */
+  moveRows(moves: RowMove[]): Promise<void>;
   /** Writes property values (ids as keys, 'title' the title) of a loaded row. */
   write(rowId: string, values: Record<string, unknown>): Promise<void>;
   /** A new row right after `after`, else at the end. */
@@ -97,6 +179,17 @@ export function viewerZone(): string {
 
 export const PAGE_SIZE = 100;
 export const REQUERY_DELAY_MS = 300;
+/** The in-view search reads again this long after the last keystroke. */
+export const SEARCH_DELAY_MS = 250;
+/** Loaded rows read again by id after a notice, besides the first page (F4: ≤ 300 rows in all). */
+const MAX_REREAD = 200;
+/** Ids one query may name (Task 2). */
+const MAX_IDS = 500;
+/** A view query names these parts of the view: a change to any reads the rows again. */
+const QUERY_KEYS = ['filter', 'sorts', 'group_by', 'sub_group_by', 'sub_items', 'calculations', 'group_settings', 'sub_group_settings', 'load_limit'] as const;
+const NO_FORMULA_TYPES = new Map();
+/** The key of a view's draft (F16): by database, or by link for a linked view. */
+export const draftKey = (owner: string, viewId: string) => `ern:view-draft:${owner}:${viewId}`;
 /** The DO's close code of a socket open for DB_LIVE_MAX_MS (worker/src/databases/live.ts). */
 const LIVE_EXPIRED = 4000;
 /** Conflicting writes are merged and sent again at most this many times. */
@@ -213,22 +306,79 @@ addUnloadCheck(anyPending);
 /** Cells reach their store's drafts through this (DatabaseView, RowProperties provide it). */
 export const DraftContext = createContext<(() => () => void) | null>(null);
 
-export function createDbStore(dbId: string, deps: DbDeps): DbStore {
+/** Rows in `rows` order with `moves` applied: each moved after its `after` (null: first) and, with `values`, its group values written as the move writes them. */
+function applyMoves(rows: ListRow[], moves: readonly RowMove[], schema: PropertyDef[] | undefined, view: FullView | null, values: boolean): ListRow[] {
+  const list = [...rows];
+  for (const mv of moves) {
+    const at = list.findIndex((r) => r.id === mv.id);
+    if (at < 0) continue;
+    let r = list[at]!;
+    for (const [part, key] of [
+      [mv.group, 'group'],
+      [mv.sub_group, 'sub_group'],
+    ] as const) {
+      if (!part) continue;
+      r = { ...r, [key]: part.to ?? '' };
+      if (!values) continue;
+      const prop = schema?.find((p) => p.id === part.property);
+      const grouping = key === 'group' ? view?.group_by : view?.sub_group_by;
+      const old = r.values[part.property] ?? null;
+      const change = prop ? groupChange(prop, grouping?.property === part.property ? grouping.by : undefined, old, part.from, part.to) : null;
+      if (!change?.ok) continue;
+      // A relation keeps its count of pages the reader cannot see.
+      const value = prop?.type === 'relation' && Array.isArray(change.value) && hiddenCount(old) > 0 ? [...change.value, { hidden: hiddenCount(old) }] : change.value;
+      r = { ...r, values: { ...r.values, [part.property]: value } };
+    }
+    list.splice(at, 1);
+    const after = mv.after === null ? -1 : list.findIndex((x) => x.id === mv.after);
+    list.splice(mv.after === null ? 0 : after < 0 ? at : after + 1, 0, r);
+  }
+  return list;
+}
+
+/** The parts of a view (and its draft) a query reads, as one comparable text. */
+function queryKey(view: FullView | null, draft: ViewDraft | null, search: string): string {
+  if (!view) return '';
+  const parts: Record<string, unknown> = { id: view.id, search };
+  for (const k of QUERY_KEYS) parts[k] = view[k];
+  if (draft) Object.assign(parts, { filter: draft.filter, sorts: draft.sorts });
+  return JSON.stringify(parts);
+}
+
+/** The default draft storage: localStorage when the browser gives it (it may throw: private mode, blocked storage). */
+function browserStorage(): Pick<Storage, 'getItem' | 'setItem' | 'removeItem'> | null {
+  try {
+    return typeof window !== 'undefined' ? window.localStorage : null;
+  } catch {
+    return null;
+  }
+}
+
+export function createDbStore(dbId: string, deps: DbDeps, source?: ViewSource): DbStore {
   const write = deps.write ?? ((id, values, since) => api.writeProperties(id, values, since));
   const create = deps.create ?? ((rows) => api.createRows(dbId, rows));
   const report = deps.report ?? ((text: string) => toast(text));
+  const sendViews = deps.views ?? ((ops) => api.updateViews(dbId, ops));
+  const readLinked = deps.linked ?? ((id, database) => api.linkedViews.get(id, database));
+  const sendLinked = deps.updateLinked ?? ((id, ops) => api.linkedViews.update(id, ops));
+  const sendMoves = deps.move ?? ((moves) => api.moveRows(dbId, moves));
+  const storage = () => (deps.storage === undefined ? browserStorage() : deps.storage);
+  const link = source?.link;
 
   let info: DatabaseInfo | null = null;
-  /** The rows as the server last answered them. */
-  let confirmed: DbRow[] = [];
+  /** The rows as the server last answered them (a `gap` of unloaded rows may sit at `gap.at`). */
+  let confirmed: ListRow[] = [];
   let pending: Pending[] = [];
   let nextPending = 1;
+  let moving: { moves: RowMove[] }[] = [];
   let inFlight = 0;
   let drafts = 0;
   let cursor: string | null = null;
   /** Pages loaded ("Daha fazla yükle" adds one). */
   let pages = 1;
   let total = 0;
+  /** The version the rows were last read at (a cursor made here starts there). */
+  let version = 0;
   let seen = 0;
   const saw = (v: number | undefined) => {
     if (typeof v === 'number' && v > seen) seen = v;
@@ -237,7 +387,39 @@ export function createDbStore(dbId: string, deps: DbDeps): DbStore {
   let error: string | null = null;
   let stale = false;
   let loadingMore = false;
-  let state: DbState = { status, info, rows: [], total: 0, hasMore: false, loadingMore: false, error: null, stale: false, seenVersion: 0 };
+  let gap: { at: number; size: number } | null = null;
+  let staleRows: ReadonlySet<string> = new Set();
+  let groups: QueryGroup[] = [];
+  let calculations: Record<string, Computed> = {};
+  let people: Record<string, string> = {};
+  /** The rendered window (F4); the first page until the view says otherwise. */
+  let win: [number, number] = [0, PAGE_SIZE - 1];
+  let readingStale = false;
+
+  // The view source.
+  let confirmedViews: FullView[] = [];
+  /** A view write not answered yet, shown meanwhile (moves, renames, settings). */
+  let optimisticViews: FullView[] | null = null;
+  let viewsVersion = 0;
+  let viewId = source?.viewId ?? null;
+  let draft: ViewDraft | null = null;
+  /** The view whose draft `draft` is (read from storage once per view). */
+  let draftFor: string | null = null;
+  let search = '';
+  /** The search the rows were read with. */
+  let searched = '';
+  let searchTimer: ReturnType<typeof setTimeout> | undefined;
+  /** Moves on every request that changes what the list holds: an answer to an older one is dropped. */
+  let gen = 0;
+  /** Moves when the rows are read again after a notice: a stale-row read begun before it no longer applies. */
+  let epoch = 0;
+  let viewsReading: Promise<void> | null = null;
+  let viewsQueued = false;
+
+  let state: DbState = {
+    status, info, rows: [], total: 0, hasMore: false, loadingMore: false, error: null, stale: false, seenVersion: 0,
+    views: [], view: null, draft: null, search: '', groups: [], calculations: {}, people: {}, staleRows, gap: null,
+  };
   const listeners = new Set<() => void>();
 
   let running = false;
@@ -249,14 +431,60 @@ export function createDbStore(dbId: string, deps: DbDeps): DbStore {
   let refreshing: Promise<void> | null = null;
   let queued: { schema: boolean } | null = null;
 
-  const shown = (): DbRow[] => {
-    if (!pending.length) return confirmed;
-    const byRow = new Map<string, Pending[]>();
-    for (const p of pending) byRow.set(p.rowId, [...(byRow.get(p.rowId) ?? []), p]);
-    return confirmed.map((r) => (byRow.get(r.id) ?? []).reduce((acc, p) => applyValues(acc, p.values, deps.now()), r));
+  const views = () => optimisticViews ?? confirmedViews;
+  const activeView = (): FullView | null => {
+    const list = views();
+    return list.find((v) => v.id === viewId) ?? list[0] ?? null;
+  };
+  const draftOwner = link ?? dbId;
+  /** The draft of the view shown, read from storage the first time that view is asked for (sources only). */
+  const currentDraft = (): ViewDraft | null => {
+    const v = source ? activeView() : null;
+    if (!v) return null;
+    if (draftFor !== v.id) {
+      draftFor = v.id;
+      draft = null;
+      try {
+        const raw = storage()?.getItem(draftKey(draftOwner, v.id));
+        const parsed = raw ? (JSON.parse(raw) as Partial<ViewDraft>) : null;
+        if (parsed && typeof parsed === 'object') draft = { filter: parsed.filter ?? null, sorts: Array.isArray(parsed.sorts) ? parsed.sorts : [] };
+      } catch {
+        // No storage (or a broken entry): no draft.
+      }
+    }
+    return draft;
+  };
+  const storeDraft = (v: FullView, d: ViewDraft | null) => {
+    try {
+      const s = storage();
+      if (d) s?.setItem(draftKey(draftOwner, v.id), JSON.stringify(d));
+      else s?.removeItem(draftKey(draftOwner, v.id));
+    } catch {
+      // Storage refused (private mode, quota): the draft lives in memory for this page.
+    }
+  };
+  const setViews = (raw: StoredView[] | undefined) => {
+    confirmedViews = info ? normalizeStoredViews(info.schema, raw ?? [], NO_FORMULA_TYPES) : [];
+  };
+  const pageSize = () => activeView()?.load_limit ?? PAGE_SIZE;
+  /** A row's index in the whole list (the unloaded rows of a gap counted). */
+  const indexAt = (i: number) => (gap && i >= gap.at ? i + gap.size : i);
+
+  const shown = (): ListRow[] => {
+    let rows = confirmed;
+    if (pending.length) {
+      const byRow = new Map<string, Pending[]>();
+      for (const p of pending) byRow.set(p.rowId, [...(byRow.get(p.rowId) ?? []), p]);
+      rows = rows.map((r) => (byRow.get(r.id) ?? []).reduce((acc, p) => applyValues(acc, p.values, deps.now()), r));
+    }
+    for (const m of moving) rows = applyMoves(rows, m.moves, info?.schema.properties, activeView(), true);
+    return rows;
   };
   const emit = () => {
-    state = { status, info, rows: shown(), total, hasMore: cursor !== null, loadingMore, error, stale, seenVersion: Math.max(seen, info?.schema_version ?? 0) };
+    state = {
+      status, info, rows: shown(), total, hasMore: cursor !== null, loadingMore, error, stale, seenVersion: Math.max(seen, info?.schema_version ?? 0),
+      views: views(), view: activeView(), draft: currentDraft(), search, groups, calculations, people, staleRows, gap,
+    };
     for (const l of [...listeners]) l();
   };
   /** Leaves the guard's list once stopped with nothing unsynced. */
@@ -264,56 +492,140 @@ export function createDbStore(dbId: string, deps: DbDeps): DbStore {
     if (!running && inFlight === 0 && drafts === 0) stores.delete(store);
   };
 
-  const body = (extra: Partial<QueryBody> = {}): QueryBody => ({
-    view_id: info?.views[0]?.id ?? null,
-    page_size: PAGE_SIZE,
-    tz: viewerZone(),
-    locale: getLocale(),
-    week_start: currentUser()?.prefs?.week_start ?? 'monday',
-    ...extra,
-  });
+  const body = (extra: Partial<QueryBody> = {}): QueryBody => {
+    const d = currentDraft();
+    return {
+      view_id: activeView()?.id ?? info?.views[0]?.id ?? null,
+      ...(link ? { link } : {}),
+      page_size: pageSize(),
+      tz: viewerZone(),
+      locale: getLocale(),
+      week_start: currentUser()?.prefs?.week_start ?? 'monday',
+      ...(searched ? { search: searched } : {}),
+      ...(d ? { filter: d.filter, sorts: d.sorts } : {}),
+      ...extra,
+    };
+  };
 
   /** A read's rows, each kept as this window last saw it when that is newer (a write answered meanwhile). */
-  const fresher = (rows: DbRow[]): DbRow[] => {
+  const fresher = (rows: ListRow[]): ListRow[] => {
     const have = new Map(confirmed.map((r) => [r.id, r]));
     return rows.map((r) => {
       const mine = have.get(r.id);
-      return mine && newer(mine, r) ? mine : r;
+      return mine && newer(mine, r) ? { ...r, ...mine } : r;
     });
   };
 
+  /** Reads `ids` by id with the view's query (rows that no longer match or are no longer visible are not in the answer). */
+  async function readIds(ids: string[]): Promise<{ rows: Map<string, ListRow>; result: QueryResult | null }> {
+    const rows = new Map<string, ListRow>();
+    let result: QueryResult | null = null;
+    for (let i = 0; i < ids.length; i += MAX_IDS) {
+      result = await deps.query(body({ ids: ids.slice(i, i + MAX_IDS), page_size: PAGE_SIZE }));
+      for (const row of fresher(result.rows)) rows.set(row.id, row);
+    }
+    return { rows, result };
+  }
+
+  /** The loaded rows not in `first`, nearest to the window first, at most `max`, within one viewport of it. */
+  function nearWindow(keep: (r: ListRow) => boolean, max: number): string[] {
+    const [w0, w1] = win;
+    const span = Math.max(1, w1 - w0 + 1);
+    const near: { id: string; d: number }[] = [];
+    confirmed.forEach((r, i) => {
+      if (!keep(r)) return;
+      const x = indexAt(i);
+      if (x < w0 - span || x > w1 + span) return;
+      near.push({ id: r.id, d: x < w0 ? w0 - x : x > w1 ? x - w1 : 0 });
+    });
+    near.sort((a, b) => a.d - b.d);
+    return near.slice(0, max).map((n) => n.id);
+  }
+
+  /** The cursor of the next page after the rows loaded before the gap (or the end), at `v`. */
+  const cursorAfterHead = (v: number) => cursorAt(dbId, gap ? gap.at : confirmed.length, v);
+
   /**
-   * Reads the rows again (P4-R78, P4-R80): the first page as the view orders it, and every other row
-   * loaded before by id (100 ids a query) in the order shown, so a change to any loaded row shows; a row that
-   * no longer matches or is no longer visible drops out. The next page then starts after the rows
-   * loaded, at the current version.
+   * Reads the rows again. `reset` (a new view, search or draft): the first page alone. Otherwise
+   * (P4-R78, P4-R80, F4): the first page as the view orders it, and the other loaded rows within one
+   * viewport of the window by id (one query; ≤ 300 rows in all); the rest stay as they were, marked
+   * stale. Rows read again that no longer match or are no longer visible drop out; the next page
+   * starts after the rows loaded, at the current version. False when a newer request replaced it.
    */
-  async function requery() {
+  async function requery(g: number, reset = false): Promise<boolean> {
     const result = await deps.query(body());
+    if (g !== gen) return false;
     const first = fresher(result.rows);
-    if (pages <= 1) {
+    const meta = () => {
+      total = result.total;
+      version = result.version;
+      groups = result.groups ?? [];
+      calculations = result.calculations ?? {};
+      people = result.people ?? {};
+    };
+    if (reset || (pages <= 1 && !gap)) {
       confirmed = first;
       cursor = result.next_cursor;
+      pages = 1;
+      gap = null;
+      staleRows = new Set();
+      epoch++;
+      meta();
+      return true;
+    }
+    const firstIds = new Set(first.map((r) => r.id));
+    // Every row loaded before that the new first page does not hold stays, in the order shown: rows
+    // of the old first page an insert or a sort pushed down too, so the count of rows held matches
+    // the view again and the next page starts after them (P4-R80).
+    const reread = nearWindow((r) => !firstIds.has(r.id), MAX_REREAD);
+    const { rows: fresh } = await readIds(reread);
+    if (g !== gen) return false;
+    const asked = new Set(reread);
+    const nextStale = new Set<string>();
+    const keep = (r: ListRow): ListRow[] => {
+      if (asked.has(r.id)) return fresh.has(r.id) ? [fresh.get(r.id)!] : [];
+      nextStale.add(r.id);
+      return [r];
+    };
+    const head = (gap ? confirmed.slice(0, gap.at) : confirmed).filter((r) => !firstIds.has(r.id)).flatMap(keep);
+    const end = gap ? confirmed.slice(gap.at).filter((r) => !firstIds.has(r.id)).flatMap(keep) : [];
+    meta();
+    confirmed = [...first, ...head, ...end];
+    staleRows = nextStale;
+    epoch++;
+    if (gap) {
+      const size = Math.max(0, total - first.length - head.length - end.length);
+      gap = size > 0 ? { at: first.length + head.length, size } : null;
+      cursor = gap ? cursorAfterHead(result.version) : null;
     } else {
-      const ids = new Set(first.map((r) => r.id));
-      // Every row loaded before that the new first page does not hold, in the order shown: rows of
-      // the old first page an insert or a sort pushed down stay too, so the count of rows held
-      // matches the view again and the next page starts after them (P4-R80).
-      const tail = confirmed.map((r) => r.id).filter((id) => !ids.has(id));
-      const fresh = new Map<string, DbRow>();
-      for (let i = 0; i < tail.length; i += PAGE_SIZE) {
-        const r = await deps.query(body({ ids: tail.slice(i, i + PAGE_SIZE), page_size: PAGE_SIZE }));
-        for (const row of fresher(r.rows)) fresh.set(row.id, row);
-      }
-      confirmed = [...first, ...tail.flatMap((id) => fresh.get(id) ?? [])];
       cursor = result.next_cursor === null || confirmed.length >= result.total ? null : cursorAt(dbId, confirmed.length, result.version);
     }
-    total = result.total;
+    return true;
+  }
+
+  /** Reads the source's views (and the database): the database's own, or a linked block's set. */
+  async function readSource() {
+    if (link) {
+      const r = await readLinked(link, dbId);
+      info = r.database;
+      setViews(r.link.views);
+    } else {
+      info = await deps.database();
+      viewsVersion = Math.max(viewsVersion, info.views_version ?? 0);
+      setViews(info.views);
+    }
   }
 
   async function load(opts: { schema: boolean }) {
-    if (opts.schema || !info) info = await deps.database();
-    await requery();
+    const g = gen;
+    if (opts.schema || !info) {
+      const before = queryKey(activeView(), currentDraft(), searched);
+      await readSource();
+      // The view shown changed meanwhile (someone else saved it, or deleted it): its rows are read as new.
+      if (source && before && queryKey(activeView(), currentDraft(), searched) !== before) return void (await reload());
+    }
+    if (g !== gen) return;
+    await requery(g);
   }
 
   /** One read at a time; what is asked meanwhile runs once after it. */
@@ -349,10 +661,91 @@ export function createDbStore(dbId: string, deps: DbDeps): DbStore {
     return refreshing;
   }
 
+  /** The first page of the view as it is now (a new view, search or draft); an older such read's answer is dropped. */
+  async function reload(): Promise<void> {
+    const g = ++gen;
+    emit();
+    try {
+      if (!(await requery(g, true))) return;
+      status = 'ready';
+      error = null;
+      stale = false;
+    } catch (e) {
+      if (g !== gen) return;
+      if (status !== 'ready') {
+        status = 'error';
+        error = errorText(e);
+      } else report(errorText(e));
+    } finally {
+      if (g === gen) emit();
+    }
+  }
+
+  /** A `views` notice: the source's views read again (one at a time; one more after it when asked meanwhile). */
+  function refreshViews(): Promise<void> {
+    if (viewsReading) {
+      viewsQueued = true;
+      return viewsReading;
+    }
+    viewsReading = (async () => {
+      try {
+        const before = queryKey(activeView(), currentDraft(), searched);
+        await readSource();
+        if (queryKey(activeView(), currentDraft(), searched) !== before) await reload();
+      } catch {
+        // The views stay as they were; the next notice or reconnect reads them again.
+      } finally {
+        viewsReading = null;
+        emit();
+        if (viewsQueued && running) {
+          viewsQueued = false;
+          void refreshViews();
+        }
+      }
+    })();
+    return viewsReading;
+  }
+
+  /** Re-reads the stale rows within one viewport of the window, by id (one query at a time). */
+  function readStaleNearWindow() {
+    if (readingStale || staleRows.size === 0 || !running) return;
+    const ids = nearWindow((r) => staleRows.has(r.id), MAX_IDS);
+    if (!ids.length) return;
+    readingStale = true;
+    const g = gen;
+    const e = epoch;
+    void (async () => {
+      try {
+        const { rows: fresh, result } = await readIds(ids);
+        if (g !== gen || e !== epoch || !result) return;
+        const asked = new Set(ids);
+        // Rows that no longer match (or are no longer visible) drop out; the gap's start moves with them.
+        let goneBeforeGap = 0;
+        const next: ListRow[] = [];
+        confirmed.forEach((r, i) => {
+          if (!asked.has(r.id)) next.push(r);
+          else if (fresh.has(r.id)) next.push(fresh.get(r.id)!);
+          else if (gap && i < gap.at) goneBeforeGap++;
+        });
+        confirmed = next;
+        if (gap) gap = { at: gap.at - goneBeforeGap, size: gap.size };
+        staleRows = new Set([...staleRows].filter((id) => !asked.has(id)));
+        total = result.total;
+        if (cursor !== null) cursor = gap ? cursorAfterHead(result.version) : confirmed.length >= total ? null : cursorAt(dbId, confirmed.length, result.version);
+      } catch {
+        // They stay stale; the next window change tries again.
+      } finally {
+        readingStale = false;
+        emit();
+      }
+    })();
+  }
+
   const clearTimers = () => {
     if (reconnectTimer !== undefined) clearTimeout(reconnectTimer);
     if (changedTimer !== undefined) clearTimeout(changedTimer);
-    reconnectTimer = changedTimer = undefined;
+    if (searchTimer !== undefined) clearTimeout(searchTimer);
+    reconnectTimer = changedTimer = searchTimer = undefined;
   };
 
   function onMessage(m: LiveMessage) {
@@ -382,6 +775,11 @@ export function createDbStore(dbId: string, deps: DbDeps): DbStore {
         saw(m.sv);
         void refresh({ schema: true });
         return;
+      case 'views':
+        // A linked set's writes move its own version, which the notice does not carry (F8).
+        if (!link && typeof m.v === 'number' && m.v <= viewsVersion) return;
+        void refreshViews();
+        return;
     }
   }
 
@@ -410,6 +808,14 @@ export function createDbStore(dbId: string, deps: DbDeps): DbStore {
     }
   }
 
+  /** Runs `change`, then reads the first page again when what the query names changed. */
+  const requeryIfChanged = (change: () => void) => {
+    const before = queryKey(activeView(), currentDraft(), searched);
+    change();
+    if (queryKey(activeView(), currentDraft(), searched) !== before) void reload();
+    else emit();
+  };
+
   const store: DbStore = {
     dbId,
     getState: () => state,
@@ -435,21 +841,162 @@ export function createDbStore(dbId: string, deps: DbDeps): DbStore {
       // Writes in flight still answer; the store leaves the guard's list once they did.
       settle();
     },
-    async loadMore() {
+    async loadMore(group) {
+      if (group !== undefined) return loadGroup(group);
       if (!cursor || loadingMore) return;
       loadingMore = true;
       emit();
+      const g = gen;
       try {
         const result = await deps.query(body({ cursor }));
+        if (g !== gen) return;
         const have = new Set(confirmed.map((r) => r.id));
-        confirmed = [...confirmed, ...fresher(result.rows).filter((r) => !have.has(r.id))];
-        cursor = result.next_cursor;
+        const rows = fresher(result.rows).filter((r) => !have.has(r.id));
         total = result.total;
+        version = result.version;
+        if (gap) {
+          confirmed = [...confirmed.slice(0, gap.at), ...rows, ...confirmed.slice(gap.at)];
+          const at = gap.at + rows.length;
+          const size = Math.max(0, total - confirmed.length);
+          // The end's rows are the list's end: once the gap is filled (or the server has no more) nothing is left to load.
+          gap = size > 0 && result.next_cursor !== null ? { at, size } : null;
+          cursor = gap ? result.next_cursor : null;
+        } else {
+          confirmed = [...confirmed, ...rows];
+          cursor = result.next_cursor;
+        }
         pages++;
       } catch (e) {
         report(errorText(e));
       } finally {
         loadingMore = false;
+        emit();
+      }
+    },
+    async jumpToEnd() {
+      if (!cursor || loadingMore) return;
+      const offset = Math.max(0, total - PAGE_SIZE);
+      if (offset <= (gap ? gap.at : confirmed.length)) return store.loadMore();
+      loadingMore = true;
+      emit();
+      const g = gen;
+      try {
+        const result = await deps.query(body({ cursor: cursorAt(dbId, offset, version), page_size: PAGE_SIZE }));
+        if (g !== gen) return;
+        const head = gap ? confirmed.slice(0, gap.at) : confirmed;
+        const have = new Set(head.map((r) => r.id));
+        const end = fresher(result.rows).filter((r) => !have.has(r.id));
+        confirmed = [...head, ...end];
+        total = result.total;
+        version = result.version;
+        const size = Math.max(0, total - confirmed.length);
+        gap = size > 0 ? { at: head.length, size } : null;
+        if (!gap) cursor = null;
+        pages = Math.max(pages, 2);
+      } catch (e) {
+        report(errorText(e));
+      } finally {
+        loadingMore = false;
+        emit();
+      }
+    },
+    setWindow(firstIndex, lastIndex) {
+      win = [Math.max(0, Math.floor(firstIndex)), Math.max(0, Math.floor(lastIndex))];
+      readStaleNearWindow();
+    },
+    setViewId(id) {
+      if (id === viewId) return;
+      requeryIfChanged(() => {
+        viewId = id;
+      });
+    },
+    setDraft(d) {
+      const v = activeView();
+      if (!source || !v) return;
+      currentDraft();
+      requeryIfChanged(() => {
+        draft = d;
+        storeDraft(v, d);
+      });
+    },
+    resetDraft() {
+      store.setDraft(null);
+    },
+    async saveDraft() {
+      const v = activeView();
+      const d = currentDraft();
+      if (!v || !d) return;
+      await store.updateViews([{ op: 'update', id: v.id, patch: { filter: d.filter, sorts: d.sorts } }]);
+      // Saved: the view holds what the draft did, so the rows stay as they are.
+      requeryIfChanged(() => {
+        draft = null;
+        storeDraft(v, null);
+      });
+    },
+    async updateViews(ops) {
+      const before = queryKey(activeView(), currentDraft(), searched);
+      // Moves, updates and deletes show at once; adds and copies wait for the ids the server gives.
+      if (info && ops.every((op) => op.op !== 'add' && op.op !== 'duplicate')) {
+        const local = applyViewOps(info.schema, views(), ops, () => '', NO_FORMULA_TYPES);
+        if (local.ok) {
+          optimisticViews = local.views;
+          emit();
+        }
+      }
+      inFlight++;
+      stores.add(store);
+      try {
+        if (link) {
+          const r = await sendLinked(link, ops);
+          setViews(r.views);
+        } else {
+          const r = await sendViews(ops);
+          setViews(r.views);
+          viewsVersion = Math.max(viewsVersion, r.views_version);
+          if (info) info = { ...info, views: r.views, views_version: viewsVersion };
+        }
+        return confirmedViews;
+      } finally {
+        optimisticViews = null;
+        inFlight--;
+        settle();
+        if (queryKey(activeView(), currentDraft(), searched) !== before) void reload();
+        else emit();
+      }
+    },
+    setSearch(q) {
+      search = q;
+      if (searchTimer !== undefined) clearTimeout(searchTimer);
+      searchTimer = setTimeout(() => {
+        searchTimer = undefined;
+        const next = q.trim();
+        if (next === searched) return;
+        searched = next;
+        void reload();
+      }, SEARCH_DELAY_MS);
+      emit();
+    },
+    async moveRows(moves) {
+      if (!moves.length) return;
+      const m = { moves };
+      moving = [...moving, m];
+      inFlight++;
+      stores.add(store);
+      emit();
+      try {
+        const answer = await sendMoves(moves);
+        const byId = new Map(answer.rows.map((r) => [r.id, r]));
+        const merged = confirmed.map((r) => {
+          const a = byId.get(r.id);
+          return a ? { ...r, ...a } : r;
+        });
+        confirmed = applyMoves(merged, moves, info?.schema.properties, activeView(), false);
+      } catch (e) {
+        report(errorText(e));
+      } finally {
+        moving = moving.filter((x) => x !== m);
+        inFlight--;
+        settle();
         emit();
       }
     },
@@ -463,7 +1010,7 @@ export function createDbStore(dbId: string, deps: DbDeps): DbStore {
       emit();
       try {
         const row = await sendWrite(p);
-        confirmed = confirmed.map((r) => (r.id === row.id ? row : r));
+        confirmed = confirmed.map((r) => (r.id === row.id ? { ...r, ...row } : r));
         // New options (a select's "Oluştur") are in the schema now.
         if (info && createsOptions(values, info.schema.properties)) void refresh({ schema: true });
       } catch (e) {
@@ -509,6 +1056,26 @@ export function createDbStore(dbId: string, deps: DbDeps): DbStore {
     hasRow: (id) => confirmed.some((r) => r.id === id),
     refresh,
   };
+
+  /** A board column's next rows (`per_group` paging, F23): appended, the column's cursor moved on. */
+  async function loadGroup(key: string) {
+    const at = groups.findIndex((x) => x.key === key);
+    const next = groups[at]?.next_cursor;
+    if (at < 0 || !next) return;
+    const g = gen;
+    try {
+      const result = await deps.query(body({ group: key, cursor: next }));
+      if (g !== gen) return;
+      const have = new Set(confirmed.map((r) => r.id));
+      confirmed = [...confirmed, ...fresher(result.rows).filter((r) => !have.has(r.id)).map((r) => ({ ...r, group: r.group ?? key }))];
+      groups = groups.map((x, i) => (i === at ? { ...x, next_cursor: result.next_cursor } : x));
+    } catch (e) {
+      report(errorText(e));
+    } finally {
+      emit();
+    }
+  }
+
   return store;
 }
 

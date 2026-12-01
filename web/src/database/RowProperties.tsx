@@ -6,7 +6,7 @@ import { PropertyCell } from './cells/PropertyCell';
 import { rememberTitles } from './cells/RelationCell';
 import { useCellCtx } from './DatabaseView';
 import { createDbStore, DraftContext, useDbState, viewerZone } from './db-store';
-import { liveConnect } from './live';
+import { liveFor } from './live';
 import { PropertyName, rowEditable } from './Table';
 import './database.css';
 
@@ -40,7 +40,7 @@ export function RowProperties({ page }: { page: TreePage }) {
         return { version: 0, total: 1, rows: [r.row], next_cursor: null };
       },
       // Notices need `view` on the database; a reader of this row alone reads it on every open.
-      connect: (onMessage) => (seesDatabase ? liveConnect(dbId)(onMessage) : () => {}),
+      connect: (onMessage) => (seesDatabase ? liveFor(dbId, onMessage) : () => {}),
       now: Date.now,
     });
   }, [page.id, dbId]);

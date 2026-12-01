@@ -365,6 +365,11 @@ Zinciri ölçüm her koşuda doğrular: roll-up ve formül değişikliği 3.000 
 
 20 tekrarda pano sorgusu medyanı 12,4–13,4 ms, düz sıcak sorgu 8,0 ms (Plan 4'ün 6,9–8,5 aralığında; arama, hesaplama ve grup ayarları yokken ölçülebilir ek iş yok).
 
+**Görünüm sekmeleri ve görünüm deposu (Plan 5 Task 3; `e2e/database-views.spec.ts`, `web/test/db-store-views.test.ts`, `web/test/live-pool.test.ts`):**
+- Bir veritabanını açmak (F27, ölçülen): `GET /api/databases/:id`, ilk sayfanın sorgusu, canlı soket ve soket açılınca ilk sayfanın bir kez daha sorgusu (Plan 4'ün M2 kuralı: soket açılmadan önceki bir değişiklik kaçmaz) — 4 istek; planın "3 istek" sayımı bu son sorguyu saymıyordu. Görünüm değiştirmek, arama ve taslak süzgeç **1 istek** (1 Worker isteği + 1 DO çağrısı); veritabanı yeniden okunmaz.
+- Veritabanı başına tek canlı soket (`liveFor`): aynı veritabanının ekrandaki bütün görünümleri ve satır sayfaları onu paylaşır; kopunca her depo kendi geri çekilmesiyle yeniden bağlanır, ilk bağlanan soketi açar, ötekiler ona katılır.
+- Bildirimden sonra okuma sınırlı (F4): ilk sayfa ve çizilen pencerenin bir ekran üstü ile bir ekran altındaki yüklü satırlar (en çok 200, `ids` ile tek sorgu), toplam ≤ 300 satır ve ≤ 3 sorgu; öteki yüklü satırlar "bayat" işaretlenir ve pencere onlara gelince kimlikleriyle okunur. Sonuna atlama (`jumpToEnd`) yalnız son sayfayı yükler.
+
 **Günlük cron'un alt istekleri (F5):** ücretsiz planda bir çağrı en çok 50 alt istek yapar ve D1 çağrıları da sayılır; bütün cron işleri tek çağrıyı paylaşır. Diğer işlerin D1 çağrıları en çok 10 (`CRON_D1_CALLS`; `worker/test/cron.test.ts` bir çalıştırmanın toplamını buna bağlar), oda boşaltmanın kendisi 2; oda boşaltma diğerlerinden sonra çalışır ve kalanı alır: kullanılan her `Files` shard'ı için 1 çağrı, gerisi oda başına 1 çağrı (tek shard'la 37 oda, 8 shard'la 30). Kalan kuyruk sonraki günlere kalır.
 
 ## 13. Yedek ve kurtarma

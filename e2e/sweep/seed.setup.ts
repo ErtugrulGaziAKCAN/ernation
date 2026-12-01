@@ -101,6 +101,24 @@ async function seedDatabases(owner: import('@playwright/test').Page, genel: stri
   ]);
   await apiIn(owner, 'PUT', `/api/pages/${readonly.page.id}/share`, { principal: `u:${memberId}`, level: 'view' });
 
+  // Views (Plan 5 Task 3): Görevler gets two more table views and is the member's to edit rows in
+  // (edit_content: no view controls); "Görünüm taşması" holds 12 table views for the tab overflow.
+  const views = (db: string, ops: object[]) => apiIn<{ views: { id: string }[] }>(owner, 'PATCH', `/api/databases/${db}/views`, { ops });
+  await views(t, ['Bu hafta', 'Arşiv'].map((name) => ({ op: 'add', view: { type: 'table', name } })));
+  await apiIn(owner, 'PUT', `/api/pages/${t}/share`, { principal: `u:${memberId}`, level: 'edit_content' });
+  // The grants Görevler copied from Genel (its members, everyone) may give more: they stop at edit_content too.
+  const grants = (await apiIn<{ grants: { principal: string; level: string }[] }>(owner, 'GET', `/api/pages/${t}/share`)).grants;
+  for (const g of grants) {
+    if ((g.principal.startsWith('tm:') || g.principal === 'w') && (g.level === 'edit' || g.level === 'full')) {
+      await apiIn(owner, 'PUT', `/api/pages/${t}/share`, { principal: g.principal, level: 'edit_content' });
+    }
+  }
+  const overflow = await create(TITLES.viewsOverflow, [{ name: 'Durum', type: 'select', config: { options: [{ name: 'Açık', color: 'blue' }, { name: 'Kapalı', color: 'gray' }] } }]);
+  await rows(overflow.page.id, [{ title: 'Birinci kayıt' }, { title: 'İkinci kayıt' }]);
+  const first = (await apiIn<{ database: { views: { id: string }[] } }>(owner, 'GET', `/api/databases/${overflow.page.id}`)).database.views[0]!.id;
+  const names = ['Bu hafta', 'Gelecek hafta', 'Benim görevlerim', 'Tamamlananlar', 'Engellenenler', 'Yüksek öncelik', 'Tasarım', 'Arka uç', 'Belgeler', 'Taslaklar', 'Arşiv'];
+  await views(overflow.page.id, [{ op: 'update', id: first, patch: { name: 'Tüm kayıtlar' } }, ...names.map((name) => ({ op: 'add', view: { type: 'table', name } }))]);
+
   return {
     tasks: t,
     projects: projects.page.id,
@@ -108,6 +126,7 @@ async function seedDatabases(owner: import('@playwright/test').Page, genel: stri
     readonlyDb: readonly.page.id,
     taskRow: made[0]!,
     taskProps: Object.fromEntries(props.map((p) => [p.name, p.id])),
+    viewsOverflow: overflow.page.id,
   };
 }
 

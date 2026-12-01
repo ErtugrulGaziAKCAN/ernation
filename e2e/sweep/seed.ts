@@ -27,6 +27,7 @@ export const TITLES = {
   emptyDb: 'Boş Tablo',
   readonlyDb: 'Okuma Tablosu',
   taskRow: 'Ana sayfa tasarımı',
+  viewsOverflow: 'Görünüm taşması',
 } as const;
 export type PageKey = keyof typeof TITLES;
 
@@ -60,6 +61,8 @@ export type Seed = {
   taskRow: string;
   /** Property ids of Görevler by name. */
   taskProps: Record<string, string>;
+  /** Plan 5 Task 3: a database of 12 table views (the tab overflow), changed by no later seed. */
+  viewsOverflow: string;
 };
 
 const STATE = join(__dirname, '..', '.state');

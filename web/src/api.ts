@@ -1,4 +1,4 @@
-import { deriveClientKey, newSalt, type CalcFunction, type Computed, type Schema } from '@ernation/shared';
+import { deriveClientKey, newSalt, type CalcFunction, type Computed, type FullView, type RowMove, type Schema, type ViewOp } from '@ernation/shared';
 import { messages, serverError } from './i18n';
 import type { HistoryRow } from './history/storage';
 
@@ -88,9 +88,25 @@ export type TeamspacePatch = Partial<{ name: string; icon: string | null; descri
 
 /** A database view (Plan 4 Task 5); Plan 4's table reads only `id` and `name` ('' is the default view). */
 export type DbView = { id: string; name: string; type: string };
+/**
+ * A view as the server stores it (Plan 5): a FullView once a view write normalized it; a view
+ * written by Plan 4 keeps Plan 4's fields only (the server does not upgrade stored sets), so every
+ * reader runs it through `normalizeView` (db-store.ts) before using any other field.
+ */
+export type StoredView = DbView & Partial<FullView>;
 /** The `database` object of GET /api/databases/:id. */
-/** `version` moves with every row write; `schema_version` only when the schema changes (the base of a schema edit, P4-R82). */
-export type DatabaseInfo = { id: string; title: string; icon: string | null; level: Level; locked: boolean; schema: Schema; views: DbView[]; version: number; schema_version: number };
+/**
+ * `version` moves with every row write; `schema_version` only when the schema changes (the base of a
+ * schema edit, P4-R82); `views_version` with every view write (Plan 5, F7). `inline`, `layout` and
+ * `views_version` are Plan 5's: the server always sends them; they are optional only for Plan 4's
+ * test fixtures.
+ */
+export type DatabaseInfo = {
+  id: string; title: string; icon: string | null; level: Level; locked: boolean; schema: Schema; views: StoredView[]; version: number; schema_version: number;
+  inline?: boolean; layout?: unknown; views_version?: number;
+};
+/** A linked view block's own view set (GET /api/linked-views/:id). */
+export type LinkedViews = { id: string; host: string; block: string; database: string; views: StoredView[] };
 /**
  * A row as the API shows it (`format: 'ids'`): stored values and Computed results by property id
  * (title, unique ID, times and authors are the row's own fields). A relation list may end with
@@ -145,6 +161,8 @@ export type QueryBody = {
   /** Up to 500 ids, answered in one call. */
   ids?: string[];
   filter?: unknown;
+  /** A personal draft's sorts in place of the view's (the server's QUERY_PARTS). */
+  sorts?: unknown;
   properties?: string[];
   tz?: string;
   locale?: 'tr' | 'en';
@@ -339,6 +357,17 @@ export const api = {
   /** Restores a database version (409 page_locked or conversion_restricted, 429 restore_limited with Retry-After). */
   restoreDbVersion: (id: string, vid: string) =>
     request<{ restored: number; trashed: number; recreated: number; skipped: number }>('POST', `/api/pages/${id}/history/${vid}/restore`, {}),
+  /** View operations (PATCH /api/databases/:id/views, `edit`): the new set and its views_version. */
+  updateViews: (id: string, ops: ViewOp[]) => request<{ views: StoredView[]; views_version: number }>('PATCH', `/api/databases/${id}/views`, { ops }),
+  /** Moves rows (a board card, a dragged table row): new positions and group values; refused whole (POST /api/databases/:id/rows/move). */
+  moveRows: (id: string, moves: RowMove[]) => request<{ rows: DbRow[] }>('POST', `/api/databases/${id}/rows/move`, { moves }),
+  /** Linked view blocks (Plan 5 Task 1): one block's own view set of a database. */
+  linkedViews: {
+    get: (id: string, database: string) =>
+      request<{ link: LinkedViews; database: DatabaseInfo }>('GET', `/api/linked-views/${id}?database=${encodeURIComponent(database)}`),
+    create: (input: { host: string; block: string; database: string; copy_from?: string }) => request<{ link: LinkedViews }>('POST', '/api/linked-views', input).then((r) => r.link),
+    update: (id: string, ops: ViewOp[]) => request<{ views: StoredView[]; version: number }>('PATCH', `/api/linked-views/${id}`, { ops }),
+  },
   rowProperties: (id: string, opts: { tz?: string; locale?: 'tr' | 'en' } = {}) =>
     request<RowProperties>('GET', `/api/pages/${id}/properties?${new URLSearchParams(Object.entries(opts).filter(([, v]) => !!v) as [string, string][])}`),
   /**
