@@ -90,8 +90,18 @@ export function registerPeekSource(source: PeekSource): () => void {
   };
 }
 
-/** The view that holds `rowId` (the last registered first), else null. */
+/** The view a row was opened from (Plan 5 Task 10, N3): its own rows are walked first, so two blocks of one database on a page each walk their own. */
+let opener: PeekSource | null = null;
+
+/** The view a row is opened from: the peek moves through its rows while it holds the row. */
+export function setPeekOpener(source: PeekSource | null): void {
+  opener = source;
+  emit();
+}
+
+/** The view that holds `rowId`: the one it was opened from, else the last registered, else null. */
 export function sourceOf(rowId: string): PeekSource | null {
+  if (opener && sources.has(opener) && opener.store.hasRow(rowId)) return opener;
   const list = [...sources].reverse();
   return list.find((s) => s.store.hasRow(rowId)) ?? null;
 }

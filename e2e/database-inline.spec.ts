@@ -412,3 +412,36 @@ test("duplicating the page copies the linked view's settings, not shares them", 
   const original = await apiIn<{ link: Link }>(owner, 'GET', `/api/linked-views/${link.link.id}?database=${views}`);
   expect(original.link.views[0]!.name).toBe('Özet görünümü');
 });
+
+test('a form view in a linked block says it takes answers on its database, with "Kaynağı aç" (N1, P5-R68)', async () => {
+  const host = await newPage('Bağlı form sayfası');
+  const made = await apiIn<{ link: Link }>(owner, 'POST', '/api/linked-views', { host, block: crypto.randomUUID(), database: views });
+  await apiIn(owner, 'PATCH', `/api/linked-views/${made.link.id}`, { ops: [{ op: 'add', view: { type: 'form', name: 'Bağlı form' } }] });
+  await apiIn(owner, 'PUT', `/api/pages/${host}/content`, { mode: 'replace', blocks: [{ id: made.link.block, type: 'database', props: { databaseId: views, linkId: made.link.id } }] });
+  await open(owner, host);
+  const block = dbBlocks(owner);
+  await expect(block.getByTestId('db-table')).toBeVisible({ timeout: 15_000 });
+  await block.getByRole('tab', { name: 'Bağlı form' }).click();
+  const note = block.getByTestId('db-form-on-source');
+  await expect(note).toContainText('Bu form yanıtları kendi veritabanında alır.');
+  await expect(note.getByRole('link', { name: 'Kaynağı aç' })).toHaveAttribute('href', `/p/${views}`);
+  await expect(block.locator('form')).toHaveCount(0);
+});
+
+test("a linked block whose link is gone shows its reader only the source in the settings menu (N2)", async () => {
+  const host = await newPage('Kayıp bağlantı sayfası');
+  const made = await apiIn<{ link: Link }>(owner, 'POST', '/api/linked-views', { host, block: crypto.randomUUID(), database: views });
+  await apiIn(owner, 'PUT', `/api/pages/${host}/content`, { mode: 'replace', blocks: [{ id: made.link.block, type: 'database', props: { databaseId: views, linkId: made.link.id } }] });
+  await apiIn(owner, 'DELETE', `/api/linked-views/${made.link.id}?block=${made.link.block}&host=${host}`);
+  await shareWith(host, 'view');
+  await shareWith(views, 'view');
+  await open(member, host);
+  const block = dbBlocks(member);
+  // The read-only fallback: the database's own first view.
+  await expect(block.getByTestId('db-table')).toBeVisible({ timeout: 15_000 });
+  await block.getByTestId('db-view-settings').click();
+  await member.getByRole('menuitem', { name: 'Veritabanı ayarları' }).click();
+  const menu = member.getByRole('menu', { name: 'Veritabanı ayarları' });
+  await expect(menu.getByRole('menuitem')).toHaveText([`Kaynak: ${VIEWS_DB_TITLE}`]);
+  await member.keyboard.press('Escape');
+});

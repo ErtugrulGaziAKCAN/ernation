@@ -787,6 +787,7 @@ export const tr = {
       tooLarge: (max: number) => `Tablo veritabanına çevrilemeyecek kadar büyük (en çok ${max} satır).`,
       rowTooLarge: 'Tablonun bir satırı tek seferde aktarılamayacak kadar büyük; tablo yerinde kaldı.',
       tableChanged: 'Tablo çevrilirken değişti; tablo yerinde kaldı.',
+      formOnSource: 'Bu form yanıtları kendi veritabanında alır.',
       loading: 'Veritabanı yükleniyor…',
     },
     addRow: 'Yeni',

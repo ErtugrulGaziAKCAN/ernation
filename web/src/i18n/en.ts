@@ -964,6 +964,7 @@ export const en: Messages = {
       tooLarge: (max: number) => `The table is too large to turn into a database (at most ${max} rows).`,
       rowTooLarge: 'A row of the table is too large to import; the table was left as it was.',
       tableChanged: 'The table changed while it was being converted; it was left as it was.',
+      formOnSource: 'This form takes answers on its own database.',
       loading: 'Loading the database…',
     },
     addRow: 'New',

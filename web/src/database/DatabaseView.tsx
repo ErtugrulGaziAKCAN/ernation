@@ -16,7 +16,7 @@ import { createDbStore, DraftContext, useDbState, viewerZone } from './db-store'
 import { liveFor } from './live';
 import { ChartView } from './chart/Chart';
 import { DatabaseSettings } from './DatabaseSettings';
-import { movePeek, openPeek, registerPeekSource } from './peek/peek-nav';
+import { movePeek, openPeek, registerPeekSource, setPeekOpener, type PeekSource } from './peek/peek-nav';
 import { FormView } from './form/FormBuilder';
 import { Table } from './Table';
 import { viewProperties } from './views/PropertiesPanel';
@@ -143,8 +143,10 @@ export function DatabaseView({
     // The block's callback changes every render; what it hears is what changed here.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [seen, failure]);
-  // A peek over this view moves through its rows (an embedded one too: its rows open as a peek over the page, M9).
-  useEffect(() => registerPeekSource({ store, mode: () => store.getState().view?.open_in ?? 'side' }), [store]);
+  // A peek over this view moves through its rows (an embedded one too: its rows open as a peek over
+  // the page, M9). Each view registers its own source, and a row opened here names it (N3).
+  const peekSource = useMemo((): PeekSource => ({ store, mode: () => store.getState().view?.open_in ?? 'side' }), [store]);
+  useEffect(() => registerPeekSource(peekSource), [peekSource]);
   const state = useDbState(store);
   // An address naming a view that is gone (deleted meanwhile) shows the first: the address follows.
   const shownView = state.view?.id ?? null;
@@ -245,6 +247,7 @@ export function DatabaseView({
     // A row of a database block opens as a peek over the page it is shown in, as in Notion (M9).
     const at = embedded && block ? block.host : db;
     const view = embedded ? null : v.id;
+    setPeekOpener(peekSource);
     // A peek already open shows the row in place: Back still closes it (review m2).
     if (route.name === 'page' && route.pageId === at && route.peek) movePeek(at, view, rowId);
     else openPeek(at, view, rowId);
@@ -285,8 +288,9 @@ export function DatabaseView({
             locked={locked}
             live={live}
             edit={readOnlyViews ? null : edit}
-            source={link ? { id: db, title } : undefined}
-            placement={!link && (embedded ? !!info.in_page : parentIsPage) ? { inline: !!info.inline } : undefined}
+            // A linked block (a gone link's read-only fallback too, N2) only names its source.
+            source={link || readOnlyViews ? { id: db, title } : undefined}
+            placement={!link && !readOnlyViews && (embedded ? !!info.in_page : parentIsPage) ? { inline: !!info.inline } : undefined}
             onClose={() => setSettings(null)}
           />
         )}
@@ -299,6 +303,14 @@ export function DatabaseView({
           <DatabasePreview version={version} />
         ) : state.view?.type === 'chart' ? (
           <ChartView store={store} state={state} schema={info.schema} canEdit={canEditViews} ctx={ctx} />
+        ) : state.view?.type === 'form' && link ? (
+          // A form in a linked view takes no answers here (P5-R68): it says where it does (N1).
+          <p className="db-embed-note" data-testid="db-form-on-source">
+            {m.database.inline.formOnSource}{' '}
+            <a href={`/p/${db}`} onClick={(e) => (e.preventDefault(), openPage(db))}>
+              {m.database.inline.openSource}
+            </a>
+          </p>
         ) : state.view?.type === 'form' ? (
           live ? (
             <FormView store={store} view={state.view} schema={info.schema} canEdit={canEditViews} canAddOptions={canAddRows} ctx={ctx} />
