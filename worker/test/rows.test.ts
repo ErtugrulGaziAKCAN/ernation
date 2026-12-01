@@ -537,11 +537,26 @@ describe('computed values', () => {
     await until(async () => (await stored(a1!.id)).computed[pid(sa2, 'Uzak')]?.v === 1);
   });
 
-  it('write-time formulas use the workspace time zone: 22:30 UTC is the next day in Istanbul (P4-R60 M4)', async () => {
+  it('REST takes one strict date format: an offset or Z is refused, as written values only (P5-R79)', async () => {
+    const { id: db, schema } = await newDb(ali, 'Katı tarih', [{ name: 'Tarih', type: 'date' }]);
+    const tarih = pid(schema, 'Tarih');
+    for (const start of ['2026-12-01T10:00Z', '2026-12-01T10:00+03:00', '2026-12-01T10:00:00']) {
+      const res = await send('POST', `/api/databases/${db}/rows`, ali, { rows: [{ title: 'r', values: { [tarih]: { start, end: null, tz: null } } }] });
+      expect(await refusal(res), start).toEqual({ status: 400, code: 'invalid_property_value', params: { property: 'Tarih' } });
+    }
+    expect((await send('POST', `/api/databases/${db}/rows`, ali, { rows: [{ title: 'r', values: { [tarih]: { start: '2026-12-01T10:00', end: null, tz: 'UTC' } } }] })).status).toBe(201);
+  });
+
+  it('write-time formulas use the workspace time zone: 22:30 UTC is the next day in Istanbul (P4-R60 M4); a floating date-time reads as written (P5-R75)', async () => {
     const { id: db, schema } = await newDb(ali, 'Saat dilimi', [{ name: 'Tarih', type: 'date' }]);
-    const s = await ops(ali, db, [{ op: 'add', property: { name: 'Gün', type: 'formula', config: { expression: 'formatDate(prop("Tarih"), "YYYY-MM-DD HH:mm")' } } }]);
+    const s = await ops(ali, db, [
+      { op: 'add', property: { name: 'Gün', type: 'formula', config: { expression: 'formatDate(prop("Tarih"), "YYYY-MM-DD HH:mm")' } } },
+      { op: 'add', property: { name: 'Anı', type: 'formula', config: { expression: 'parseDate("2026-11-29T22:30Z")' } } },
+    ]);
     const [row] = await rows(ali, db, [{ title: 'r', values: { [pid(schema, 'Tarih')]: { start: '2026-11-29T22:30', end: null, tz: null } } }]);
-    expect(row!.values[pid(s, 'Gün')]).toEqual({ t: 'text', v: '2026-11-30 01:30' });
+    expect(row!.values[pid(s, 'Gün')]).toEqual({ t: 'text', v: '2026-11-29 22:30' });
+    // An instant a formula makes keeps the workspace's zone.
+    expect(row!.values[pid(s, 'Anı')]).toEqual({ t: 'date', v: { start: '2026-11-30T01:30', end: null, tz: 'Europe/Istanbul' } });
   });
 
   it('a formula over a retyped property stores a type error and the write succeeds', async () => {

@@ -11,7 +11,7 @@ const str = (v: string): Computed => ({ t: 'text', v });
 /** A built text: charged by length, refused past FORMULA_MAX_TEXT. */
 const out = (budget: StepBudget, v: string): Computed => ({ t: 'text', v: textOut(budget, v) });
 
-function toNumber(v: Computed, budget: StepBudget): Computed {
+function toNumber(v: Computed, budget: StepBudget, zone: string): Computed {
   switch (v.t) {
     case 'number':
       return v;
@@ -21,7 +21,7 @@ function toNumber(v: Computed, budget: StepBudget): Computed {
     case 'boolean':
       return { t: 'number', v: v.v ? 1 : 0 };
     case 'date':
-      return { t: 'number', v: pointMs(v.v.start, v.v.tz) };
+      return { t: 'number', v: pointMs(v.v.start, v.v.tz, zone) };
     case 'empty':
       return EMPTY;
     default:
@@ -106,6 +106,6 @@ export function registerText(r: Registry): void {
   define(r, 'toNumber', {
     params: ['any'],
     returns: ([t], fail) => (t === 'text' || t === 'number' || t === 'boolean' || t === 'date' || loose(t!) ? 'number' : fail('text', t!)),
-    run: ([v], ctx) => toNumber(v!, ctx.budget),
+    run: ([v], ctx) => toNumber(v!, ctx.budget, ctx.tz),
   });
 }

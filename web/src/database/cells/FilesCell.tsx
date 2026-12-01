@@ -25,7 +25,8 @@ export function linkName(url: string): string {
 
 const filesOf = (v: unknown): FileValue[] => (Array.isArray(v) ? (v as FileValue[]) : []);
 
-export function FilesCell({ value, rowId, ...props }: EditProps & { value: unknown; rowId: string }) {
+/** `rowId`: the row page uploads go to; null (a form's answer, its row not made yet): links only. */
+export function FilesCell({ value, rowId, ...props }: EditProps & { value: unknown; rowId: string | null }) {
   const [anchor, setAnchor] = useState<HTMLElement | null>(null);
   return (
     <>
@@ -35,7 +36,7 @@ export function FilesCell({ value, rowId, ...props }: EditProps & { value: unkno
   );
 }
 
-function FilesPicker({ value, rowId, label, anchor, onWrite, onClose }: { value: unknown; rowId: string; label: string; anchor: HTMLElement; onWrite(v: unknown): void; onClose(): void }) {
+function FilesPicker({ value, rowId, label, anchor, onWrite, onClose }: { value: unknown; rowId: string | null; label: string; anchor: HTMLElement; onWrite(v: unknown): void; onClose(): void }) {
   const m = useT();
   // What the cell holds now (also when an upload ends): every change applies to it, never to a copy
   // taken when the picker opened.
@@ -55,7 +56,7 @@ function FilesPicker({ value, rowId, label, anchor, onWrite, onClose }: { value:
     write([...files, { name: linkName(url), url }]);
   };
   const upload = async (list: FileList | null) => {
-    if (!list?.length) return;
+    if (!list?.length || rowId === null) return;
     setBusy(true);
     const added: FileValue[] = [];
     for (const file of list) {
@@ -123,13 +124,17 @@ function FilesPicker({ value, rowId, label, anchor, onWrite, onClose }: { value:
           ))}
         </ul>
       )}
-      <button type="button" className="menu-item" disabled={busy} onClick={() => input.current?.click()}>
-        <span className="menu-icon">
-          <Upload size={16} />
-        </span>
-        <span>{busy ? m.database.files.uploading : m.database.files.upload}</span>
-      </button>
-      <input ref={input} type="file" multiple hidden onChange={(e) => void upload(e.currentTarget.files)} />
+      {rowId !== null && (
+        <>
+          <button type="button" className="menu-item" disabled={busy} onClick={() => input.current?.click()}>
+            <span className="menu-icon">
+              <Upload size={16} />
+            </span>
+            <span>{busy ? m.database.files.uploading : m.database.files.upload}</span>
+          </button>
+          <input ref={input} type="file" multiple hidden onChange={(e) => void upload(e.currentTarget.files)} />
+        </>
+      )}
       <div className="db-link-row">
         <Link2 size={16} className="db-link-row-icon" aria-hidden />
         <input

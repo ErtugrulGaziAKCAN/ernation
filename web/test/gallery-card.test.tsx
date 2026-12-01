@@ -4,7 +4,7 @@ import type { Block, PropertyDef } from '@ernation/shared';
 import { act, StrictMode, useEffect } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import type { DbRow, PagePreview } from '../src/api';
+import type { DbRow } from '../src/api';
 
 // A gallery card (Plan 5 Task 12, fix round 1): its content preview masks pages out of reach as the
 // editor does (review I3, P5-R19), every card has an accessible name and is a link (I6, M6), column
@@ -19,7 +19,8 @@ vi.mock('../src/shell/tree-store', () => ({
 vi.mock('../src/ui/toast', () => ({ toast: () => undefined, Toasts: () => null }));
 
 const { GalleryCard } = await import('../src/database/gallery/GalleryCard');
-const { usePreviewCache } = await import('../src/database/gallery/gallery-preview');
+const { useCardPreviews } = await import('../src/database/gallery/gallery-preview');
+const { api } = await import('../src/api');
 const { useCellCtx } = await import('../src/database/DatabaseView');
 const { messages } = await import('../src/i18n');
 
@@ -106,17 +107,23 @@ describe('GalleryCard content preview', () => {
   });
 });
 
-describe('usePreviewCache', () => {
+describe('useCardPreviews', () => {
   beforeEach(() => vi.useFakeTimers());
-  afterEach(() => vi.useRealTimers());
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+  });
 
-  it('survives StrictMode’s effect replay: the cards drawn get one previews call (review I2)', async () => {
-    const fetch = vi.fn(async (ids: string[]) => ({ previews: ids.map((id): PagePreview => ({ id, blocks: [para(id, text(id))] })) }));
-    let shown: Block[] | undefined;
+  it('asks the shared POST /api/pages/previews (Task 6’s endpoint, P5-R74) once for a window, also under StrictMode (review I2)', async () => {
+    const fetch = vi.spyOn(api, 'pagePreviews').mockImplementation(async (ids: string[]) => ids.map((id) => ({ id, edited_at: 1, blocks: [para(id, text(id))] })));
+    let shown: unknown[] | undefined;
     function Probe() {
-      const cache = usePreviewCache(fetch);
-      useEffect(() => cache?.want([{ id: 'a', edited_at: 1 }]), [cache]);
-      shown = cache?.get('a', 1);
+      const loader = useCardPreviews();
+      useEffect(() => {
+        loader.want('a', 1);
+        loader.want('b', 1);
+      }, [loader]);
+      shown = loader.get('a');
       return null;
     }
     act(() => root.render(<StrictMode><Probe /></StrictMode>));
@@ -124,6 +131,13 @@ describe('usePreviewCache', () => {
       await vi.runOnlyPendingTimersAsync();
     });
     expect(fetch).toHaveBeenCalledTimes(1);
+    expect(fetch.mock.calls[0]![0]).toEqual(['a', 'b']);
     expect(shown).toEqual([para('a', text('a'))]);
+    // Seen again at the same edit time: nothing more is asked.
+    act(() => root.render(<StrictMode><Probe /></StrictMode>));
+    await act(async () => {
+      await vi.runOnlyPendingTimersAsync();
+    });
+    expect(fetch).toHaveBeenCalledTimes(1);
   });
 });

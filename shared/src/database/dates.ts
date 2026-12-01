@@ -40,18 +40,18 @@ export function wallOfInstant(ms: number, tz: string): number {
 export const todayIn = (now: number, tz: string) => Math.floor(wallOfInstant(now, tz) / DAY_MS);
 
 /**
- * Wall time of a stored date point as the viewer sees it (as display.ts shows it): a day at
- * 00:00, a wall time with a zone as written, a UTC time (zone null) in the viewer's zone.
+ * Wall time of a stored date point as everyone sees it (P5-R75, "as written"): a day at 00:00, a
+ * date-time at the wall time written, in its own zone or floating (zone null); never converted to
+ * the viewer's zone. Only instants (created and edited times, `instantDay`) are the viewer's.
  */
-export function shownWall(s: string, tz: string | null, viewTz: string): number | null {
+export function shownWall(s: string, _tz?: string | null, _viewTz?: string): number | null {
   const m = DATE.exec(s);
   if (!m) return null;
-  const wall = utcMs(+m[1]!, +m[2]!, +m[3]!, m[4] === undefined ? 0 : +m[4], m[5] === undefined ? 0 : +m[5]);
-  return m[4] === undefined || tz !== null ? wall : wallOfInstant(wall, viewTz);
+  return utcMs(+m[1]!, +m[2]!, +m[3]!, m[4] === undefined ? 0 : +m[4], m[5] === undefined ? 0 : +m[5]);
 }
 
 /** The shown wall times of a date value's start and end (end = start without one). */
-export function shownSpan(v: DateValue, viewTz: string): { start: number; end: number } | null {
+export function shownSpan(v: DateValue, viewTz?: string): { start: number; end: number } | null {
   const start = shownWall(v.start, v.tz, viewTz);
   if (start === null) return null;
   const end = v.end ? shownWall(v.end, v.tz, viewTz) : start;
@@ -59,6 +59,26 @@ export function shownSpan(v: DateValue, viewTz: string): { start: number; end: n
 }
 
 export const dayOfWall = (wall: number) => Math.floor(wall / DAY_MS);
+
+/** The instant of wall time `wall` in zone `tz` (two passes over the zone's offset, which a DST change may move). */
+export function instantOfWall(wall: number, tz: string): number {
+  let ms = wall - (wallOfInstant(wall, tz) - wall);
+  ms = wall - (wallOfInstant(ms, tz) - ms);
+  return ms;
+}
+
+/**
+ * The calendar days a date value covers (the calendar, Plan 5 Task 13; P5-R75): the days written,
+ * as the table and the filters read them (`shownSpan`), with or without a zone, for every viewer.
+ * An end before the start is the start's day; null when the start is malformed.
+ */
+export function calendarSpan(v: DateValue, _viewTz?: string): { start: number; end: number } | null {
+  const span = shownSpan(v);
+  return span && { start: dayOfWall(span.start), end: dayOfWall(span.end) };
+}
+
+/** The viewer's calendar day of instant `ms` (a created or edited time). */
+export const instantDay = (ms: number, viewTz: string) => dayOfWall(wallOfInstant(ms, viewTz));
 
 /** Day `day` moved by `n` months, clamped to the end of the month (31 Jan + 1 month = 28/29 Feb). */
 export function addMonths(day: number, n: number): number {

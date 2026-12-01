@@ -74,7 +74,17 @@ export type GroupBy = {
 };
 
 export type SubItemScope = 'parents' | 'parents_and_children' | 'children';
-export type Query = { filter?: Filter; sorts?: Sort[]; group_by?: GroupBy; sub_group_by?: GroupBy; sub_items?: SubItemScope };
+/**
+ * A calendar's window (Plan 5 Task 13): the rows whose date value (a day, or `start`…`end`)
+ * overlaps `from`…`to` (ISO days, inclusive) of a date-like property (date, created or edited
+ * time, a formula with a date result). Days follow F26 (database/dates.ts `calendarSpan`).
+ */
+export type DateRange = { property: string; from: string; to: string };
+/**
+ * `range`: only rows in the window; `no_date`: only rows whose date-like `property` is empty (the
+ * calendar's "Tarihsiz"; a restricted formula is empty, F5). Never both.
+ */
+export type Query = { filter?: Filter; sorts?: Sort[]; group_by?: GroupBy; sub_group_by?: GroupBy; sub_items?: SubItemScope; range?: DateRange; no_date?: { property: string } };
 
 export type QueryCtx = {
   /** Epoch ms: "today" for relative dates. */
@@ -143,6 +153,10 @@ export const MAX_SEARCH_CHARS = 200;
 /** Groups and sub-groups a query may cap itself to (a chart: "200 grup, 50 alt grup"). */
 export const MAX_GROUPS = 200;
 export const MAX_SUB_GROUPS = 50;
+/** Days a calendar window may hold (a month grid is 42, Plan 5 Task 13). */
+export const MAX_RANGE_DAYS = 62;
+/** Rows one `range` query may answer (F4: a calendar window is one call). */
+export const MAX_RANGE_PAGE_SIZE = 500;
 /** Rows per group of a board's first read (`per_group`). */
 export const MAX_PER_GROUP = 100;
 

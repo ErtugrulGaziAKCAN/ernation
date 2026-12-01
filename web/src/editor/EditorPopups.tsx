@@ -1,6 +1,7 @@
 import { ShowSelectionExtension } from '@blocknote/core/extensions';
 import { Bookmark, AtSign, Link } from 'lucide-react';
-import { useEffect, useState } from 'react';
+import { useEffect, useState, useSyncExternalStore } from 'react';
+import { LinkedViewPicker } from '../database/LinkedViewPicker';
 import { useT, type Messages } from '../i18n';
 import { PagePicker } from '../shell/MovePicker';
 import { useTree } from '../shell/tree-store';
@@ -8,6 +9,9 @@ import { MenuItem, Popover, type Anchor } from '../ui/Popover';
 import {
   applyTextColor,
   COLORS,
+  conversionNow,
+  insertLinkedView,
+  onConversion,
   focusTextLater,
   lastColor,
   moveBlockTo,
@@ -23,7 +27,8 @@ import { isoDay } from './mention-menus';
 import type { PastedUrl } from './paste';
 
 // The editor's floating menus that outlive the element that opened them, drawn by PageEditor:
-// the block menu, the page pickers of "Taşı" and "Sayfaya bağlantı", the date picker of "@",
+// the block menu, the page pickers of "Taşı" and "Sayfaya bağlantı", the database picker of
+// "Bağlantılı görünüm", the date picker of "@",
 // the selection toolbar's Dönüştür / Bağlantı / Renk menus, a file block's Başlık / Alternatif
 // metin / Bağlantı ekle field and the menu after a pasted address.
 // Each is our Popover (focus inside, Esc and a press outside close it); when one closes the
@@ -40,6 +45,7 @@ export type EditorPopup =
   | { kind: 'blockMenu'; blockId: string; anchor: Anchor }
   | { kind: 'move'; blockId: string; anchor: Anchor }
   | { kind: 'pageLink'; blockId: string; anchor: Anchor }
+  | { kind: 'linkedView'; blockId: string; anchor: Anchor }
   | { kind: 'date'; anchor: Anchor }
   | { kind: 'paste'; anchor: Anchor; pasted: PastedUrl; pageId: string | null }
   | ToolbarMenu;
@@ -297,6 +303,9 @@ export function EditorPopups({ editor, pageId, popup, onClose }: { editor: AnyEd
           }}
         />
       );
+    case 'linkedView':
+      if (!model) return null;
+      return <LinkedViewPicker anchor={popup.anchor} model={model} onClose={back} onPick={(db) => void insertLinkedView(editor, popup.blockId, db.id)} />;
     case 'date':
       return <DatePicker editor={editor} anchor={popup.anchor} m={m} onClose={back} />;
     case 'paste':
@@ -330,3 +339,15 @@ export function EditorPopups({ editor, pageId, popup, onClose }: { editor: AnyEd
   }
 }
 
+
+/** "Tablo veritabanına çevriliyor… (200/1000)" while a table becomes a database (Plan 5 Task 10). */
+export function ConversionStatus() {
+  const m = useT();
+  const c = useSyncExternalStore(onConversion, conversionNow, conversionNow);
+  if (!c) return null;
+  return (
+    <div className="ern-conversion" role="status" aria-live="polite" data-testid="table-conversion">
+      {m.database.inline.converting(c.done, c.total)}
+    </div>
+  );
+}

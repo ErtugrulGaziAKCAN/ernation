@@ -2,7 +2,7 @@ import { expect, type Page, type WebSocketRoute } from '@playwright/test';
 import { en } from '../../web/src/i18n/en';
 import { tr, type Messages } from '../../web/src/i18n/tr';
 import { apiIn, MEMBER, OWNER } from '../helpers';
-import { MENUS_BODY, stateFile, TITLES, type PageKey, type Person, type Seed } from './seed';
+import { LAYOUT_ROW, MENUS_BODY, stateFile, TITLES, type PageKey, type Person, type Seed } from './seed';
 
 // Every screen of the app the sweep visits, and how to get there from a
 // fresh load. Each matrix cell (theme × language × size) opens every screen
@@ -175,6 +175,67 @@ async function databasePage(page: Page, seed: Seed, key: PageKey, rows: number) 
   await expect(page.getByTestId('db-table').locator('tbody tr')).toHaveCount(rows);
 }
 
+/**
+ * "Proje Özeti" (Plan 5 Task 10) with one of its database blocks drawn: the inline Yol Haritası
+ * (three rows) or the linked view of Görevler (its rows read).
+ */
+async function inlineBlock(page: Page, { seed }: Ctx, which: 'inline' | 'linked') {
+  await editorPage(page, seed, 'projectSummary', 'Çeyrek hedefleri');
+  const block = page.getByTestId('database-block').and(page.locator(`[data-link="${which}"]`));
+  await block.scrollIntoViewIfNeeded();
+  await expect(block.getByTestId('db-table')).toBeVisible({ timeout: 15_000 });
+  if (which === 'inline') await expect(block.getByTestId('db-table').locator('tbody tr[data-row]')).toHaveCount(3);
+  else await expect(block.getByTestId('db-table').locator('tbody tr[data-row]').first()).toBeVisible();
+  return block;
+}
+
+/** A fresh page of a two-column table (a header and two rows) with the table's block menu open. */
+async function tableMenu(page: Page, ctx: Ctx) {
+  await menusPage(page, ctx, 'Yazma satırı:');
+  const id = /\/p\/([0-9a-f-]{36})/.exec(page.url())![1]!;
+  await apiIn(page, 'PUT', `/api/pages/${id}/content`, { mode: 'replace', markdown: ['| Ad | Rol |', '| --- | --- |', '| Ayşe | Tasarım |', '| Bora | Yazılım |'].join('\n') });
+  const table = page.getByTestId('editor-body').locator('.bn-block-content[data-content-type="table"]');
+  await expect(table).toHaveCount(1);
+  await table.hover();
+  await page.locator('.bn-side-menu .ern-side-handle').click();
+  const menu = page.getByRole('dialog', { name: ctx.m.editor.blockMenu.label });
+  await expect(menu).toBeVisible();
+  return menu;
+}
+
+/** "Satır düzeni"'s first row in a peek of the side or center view (Plan 5 Task 9): its relation table read, its body synced. */
+async function layoutPeek(page: Page, seed: Seed, view: 'side' | 'center') {
+  await page.goto(`/p/${seed.rowLayout}?v=${seed.layoutViews[view]}&peek=${seed.layoutRows[0]}`);
+  await expect(sidebar(page)).toBeVisible({ timeout: 15_000 });
+  await expect(page.getByTestId('db-table').locator('tbody tr')).toHaveCount(3, { timeout: 15_000 });
+  const pk = page.getByTestId('peek');
+  await expect(pk).toHaveAttribute('data-mode', view);
+  await expect(pk.getByTestId('page-title')).toHaveText(LAYOUT_ROW);
+  await expect(pk.getByTestId('relation-table').locator('tbody tr')).toHaveCount(3);
+  await expect(pk.getByTestId('page-editor')).toHaveAttribute('data-synced', 'true', { timeout: 15_000 });
+  return pk;
+}
+
+/** "Satır düzeni"'s first row as a full page: the pinned header, two sections and the folded Metin. */
+async function layoutRowPage(page: Page, seed: Seed) {
+  await page.goto(`/p/${seed.layoutRows[0]}`);
+  await expect(sidebar(page)).toBeVisible({ timeout: 15_000 });
+  await expect(page.getByTestId('page-title')).toHaveText(LAYOUT_ROW, { timeout: 15_000 });
+  await expect(page.getByTestId('row-pinned')).toBeVisible();
+  await expect(page.getByTestId('relation-table').locator('tbody tr')).toHaveCount(3);
+  await expect(page.getByTestId('page-editor')).toHaveAttribute('data-synced', 'true', { timeout: 15_000 });
+}
+
+/** A database's "⋯ › Veritabanı ayarları" menu, open. */
+async function databaseSettings(page: Page, { seed, m }: Ctx, key: PageKey, rows: number) {
+  await databasePage(page, seed, key, rows);
+  await page.getByTestId('db-view-settings').click();
+  await page.getByRole('menuitem', { name: m.database.settings.title }).click();
+  const menu = page.getByRole('menu', { name: m.database.settings.title });
+  await expect(menu).toBeVisible();
+  return menu;
+}
+
 /** Görevler with the picker of property `name` open on its first row. */
 async function databasePicker(page: Page, { seed }: Ctx, name: string) {
   await databasePage(page, seed, 'tasks', 8);
@@ -215,8 +276,11 @@ async function databaseHistory(page: Page, { seed, m }: Ctx, key: PageKey, rows:
 /** Görevler with its view tabs drawn (the table view and the two the seed added). */
 async function viewTabs(page: Page, seed: Seed) {
   await databasePage(page, seed, 'tasks', 8);
-  // The table view, the two the seed added, the chart view "Durum grafiği" (Task 7) and the gallery "Galeri" (Task 12).
-  await expect(page.getByTestId('db-view-tab')).toHaveCount(5);
+  // The table view, the two the seed added, the chart view "Durum grafiği" (Task 7), the calendar "Takvim" (Task 13), the board
+  // "Pano" and the list "Liste" (Task 6), the gallery "Galeri" (Task 12): in the strip, or behind "N daha" when the window is narrow.
+  const more = page.getByTestId('db-view-more');
+  const all = async () => (await page.getByTestId('db-view-tab').count()) + ((await more.count()) ? Number(/\d+/.exec(await more.innerText())?.[0] ?? 0) : 0);
+  await expect.poll(all).toBe(8);
 }
 
 /** Görevler with the view bar's "⋯" open (Görünüm ayarları). */
@@ -273,8 +337,52 @@ async function chartPage(page: Page, seed: Seed, key: PageKey, view: string, sta
   await expect(page.getByTestId(state)).toBeVisible();
 }
 
+/** A board or list view of a seeded database opened by its link, drawn (`ready`: a test id that shows it). */
+async function boardPage(page: Page, seed: Seed, key: PageKey, view: string, ready = 'board-card') {
+  await page.goto(`/p/${seed[key]}?v=${encodeURIComponent(view)}`);
+  await expect(sidebar(page)).toBeVisible({ timeout: 15_000 });
+  await expect(page.getByTestId('page-title')).toHaveText(TITLES[key]);
+  await expect(page.getByTestId(ready).first()).toBeVisible({ timeout: 15_000 });
+}
+
+/** A calendar view of `db` opened by its link: its grid (or its prompt for a date property) drawn. */
+async function calendarPage(page: Page, seed: Seed, key: PageKey, view: string, state: 'cal-grid' | 'cal-no-date-property' = 'cal-grid') {
+  await page.goto(`/p/${seed[key]}?v=${encodeURIComponent(view)}`);
+  await expect(sidebar(page)).toBeVisible({ timeout: 15_000 });
+  await expect(page.getByTestId('page-title')).toHaveText(TITLES[key]);
+  await expect(page.getByTestId(state)).toBeVisible();
+}
+
+/** The signed-in person's weeks start on Sunday (Tercihler › hafta başlangıcı) for this page only: GET /auth/me answers so. */
+async function sundayWeeks(page: Page) {
+  await page.route('**/auth/me', async (route) => {
+    const res = await route.fetch();
+    const body = (await res.json()) as { user: { prefs?: Record<string, unknown> } };
+    body.user.prefs = { ...body.user.prefs, week_start: 'sunday' };
+    await route.fulfill({ response: res, json: body });
+  });
+}
+
+/** "Form denemesi"'s form view opened by its link: the builder (owner) or the form to fill (member) drawn. */
+async function formPage(page: Page, seed: Seed, state: 'form-builder' | 'form-fill') {
+  await page.goto(`/p/${seed.forms}?v=${encodeURIComponent(seed.formView)}`);
+  await expect(sidebar(page)).toBeVisible({ timeout: 15_000 });
+  await expect(page.getByTestId('page-title')).toHaveText(TITLES.forms);
+  await expect(page.getByTestId(state)).toBeVisible({ timeout: 15_000 });
+}
+
+/** Picks `option` in the form's choice question `label`. */
+async function formChoose(page: Page, label: string, option: string) {
+  await page.getByRole('group', { name: label, exact: true }).getByTestId('db-cell-value').click();
+  const list = page.getByRole('listbox', { name: label });
+  await list.getByRole('option', { name: option }).click();
+  await expect(list).toBeHidden();
+}
+
 /** Long view names are cut in their tab, the full name in the view menu and the overflow list. */
 const VIEW_TAB_ELLIPSIS = [...SHELL_ELLIPSIS, '.db-tab-name', '.menu-label'];
+/** The calendar's screens: an event's title is cut at its bar's end (Notion's), as an undated row's in "Tarihsiz". */
+const CALENDAR_ELLIPSIS = [...SHELL_ELLIPSIS, '.db-tab-name', '.menu-label', '.cal-bar-title', '.cal-panel-row-title'];
 /** The table's screens: a view tab, a menu label or a cell with wrap off (SHELL_ELLIPSIS) may be cut. */
 const TABLE_ELLIPSIS = VIEW_TAB_ELLIPSIS;
 
@@ -505,6 +613,58 @@ export const SCREENS: Screen[] = [
       await expect(page.getByTestId('page-editor')).toHaveAttribute('data-synced', 'true', { timeout: 15_000 });
       // The relation shows its project's title once the related database answered.
       await expect(page.getByTestId('row-properties').locator(`[data-property="${seed.taskProps.Proje}"]`)).toContainText('Web sitesi');
+    },
+  },
+  // ---- the peek, the row page layout, the database settings (Plan 5 Task 9) ----
+  { name: 'peek-side', who: 'owner', open: async (page, { seed }) => void (await layoutPeek(page, seed, 'side')) },
+  { name: 'peek-center', who: 'owner', open: async (page, { seed }) => void (await layoutPeek(page, seed, 'center')) },
+  {
+    // A 1280 px window with the side peek at its least width (480 px): the row page wraps inside it.
+    name: 'peek-side-narrow',
+    who: 'owner',
+    open: async (page, { seed }) => {
+      await page.setViewportSize({ width: 1280, height: 800 });
+      await page.addInitScript(() => localStorage.setItem('ern:peek-width', '480'));
+      const pk = await layoutPeek(page, seed, 'side');
+      expect(Math.round((await pk.boundingBox())!.width)).toBe(480);
+    },
+  },
+  {
+    name: 'row-page-layout',
+    who: 'owner',
+    open: async (page, { seed, m }) => {
+      await layoutRowPage(page, seed);
+      await expect(page.getByTestId('row-properties').getByRole('heading', { name: 'Ayrıntılar' })).toBeVisible();
+      await expect(page.getByTestId('row-more')).toHaveText(m.database.rowLayout.more(1));
+      await page.getByTestId('row-more').click();
+      await expect(page.getByTestId('row-hidden')).toBeVisible();
+    },
+  },
+  {
+    name: 'row-layout-editor',
+    who: 'owner',
+    open: async (page, ctx) => {
+      const menu = await databaseSettings(page, ctx, 'rowLayout', 3);
+      await menu.getByRole('menuitem', { name: ctx.m.database.settings.layout }).click();
+      await expect(page.getByTestId('row-layout-editor').getByTestId('layout-row')).toHaveCount(6);
+    },
+  },
+  {
+    name: 'row-relation-table',
+    who: 'owner',
+    open: async (page, { seed }) => {
+      await layoutRowPage(page, seed);
+      await page.getByTestId('relation-view').scrollIntoViewIfNeeded();
+    },
+  },
+  { name: 'database-settings-menu', who: 'owner', open: async (page, ctx) => void (await databaseSettings(page, ctx, 'rowLayout', 3)) },
+  {
+    name: 'database-locked',
+    who: 'owner',
+    open: async (page, { seed, m }) => {
+      await databasePage(page, seed, 'lockedDb', 2);
+      await expect(page.getByTestId('lock-banner')).toContainText(m.editor.databaseLocked);
+      await expect(page.getByTestId('db-add-property')).toHaveCount(0);
     },
   },
   {
@@ -844,6 +1004,174 @@ export const SCREENS: Screen[] = [
     },
   },
 
+  // ---- the calendar view (Plan 5 Task 13) ----
+  {
+    name: 'calendar-month',
+    who: 'owner',
+    ellipsis: CALENDAR_ELLIPSIS,
+    open: async (page, { seed }) => {
+      await calendarPage(page, seed, 'tasks', seed.taskCalendar);
+      await expect(page.locator(`[data-cal-day="${seed.calendarMonth}-03"]`).getByTestId('cal-more')).toBeVisible();
+    },
+  },
+  {
+    name: 'calendar-month-sunday',
+    who: 'owner',
+    ellipsis: CALENDAR_ELLIPSIS,
+    open: async (page, { seed, m }) => {
+      await sundayWeeks(page);
+      await calendarPage(page, seed, 'tasks', seed.taskCalendar);
+      await expect(page.getByRole('columnheader').first()).toHaveAttribute('aria-label', m === tr ? 'Pazar' : 'Sunday');
+    },
+  },
+  {
+    name: 'calendar-week',
+    who: 'owner',
+    ellipsis: CALENDAR_ELLIPSIS,
+    open: async (page, { seed }) => {
+      await calendarPage(page, seed, 'tasks', seed.taskCalendar);
+      await page.getByTestId('cal-mode-week').click();
+      await expect(page.getByTestId('cal-day')).toHaveCount(7);
+    },
+  },
+  {
+    name: 'calendar-overflow',
+    who: 'owner',
+    ellipsis: CALENDAR_ELLIPSIS,
+    open: async (page, { seed, m }) => {
+      await calendarPage(page, seed, 'tasks', seed.taskCalendar);
+      await page.locator(`[data-cal-day="${seed.calendarMonth}-03"]`).getByTestId('cal-more').click();
+      await expect(page.getByTestId('cal-more-list').getByTestId('cal-more-item')).toHaveCount(5);
+      await expect(page.locator(`[data-cal-day="${seed.calendarMonth}-03"]`).getByTestId('cal-more')).toHaveText(m.database.calendar.more(2));
+    },
+  },
+  {
+    name: 'calendar-no-date',
+    who: 'owner',
+    ellipsis: CALENDAR_ELLIPSIS,
+    open: async (page, { seed }) => {
+      await calendarPage(page, seed, 'tasks', seed.taskCalendar);
+      await page.getByTestId('cal-no-date-toggle').click();
+      await expect(page.getByTestId('cal-no-date-panel').getByTestId('cal-no-date-row')).toHaveCount(2);
+    },
+  },
+  {
+    name: 'calendar-no-weekends',
+    who: 'owner',
+    ellipsis: CALENDAR_ELLIPSIS,
+    open: async (page, { seed }) => {
+      await calendarPage(page, seed, 'calendarDemo', seed.calendarViews.weekdays);
+      await expect(page.getByRole('columnheader')).toHaveCount(5);
+    },
+  },
+  {
+    name: 'calendar-no-date-property',
+    who: 'owner',
+    ellipsis: CALENDAR_ELLIPSIS,
+    open: async (page, { seed, m }) => {
+      await calendarPage(page, seed, 'calendarDemo', seed.calendarViews.noDate, 'cal-no-date-property');
+      await expect(page.getByTestId('cal-no-date-property')).toContainText(m.database.calendar.chooseDate);
+      await expect(page.getByTestId('cal-choose-date')).toBeVisible();
+    },
+  },
+  {
+    name: 'calendar-settings',
+    who: 'owner',
+    ellipsis: CALENDAR_ELLIPSIS,
+    open: async (page, { seed, m }) => {
+      await calendarPage(page, seed, 'tasks', seed.taskCalendar);
+      await page.getByTestId('db-view-settings').click();
+      await page.getByRole('menu', { name: m.database.views.settings }).getByRole('menuitem', { name: new RegExp(`^${m.database.views.layout}`) }).click();
+      const layout = page.getByRole('menu', { name: m.database.views.layout });
+      await expect(layout.getByRole('menuitemradio', { name: 'Bitiş' })).toHaveAttribute('aria-checked', 'true');
+      await expect(layout.getByRole('menuitemcheckbox', { name: m.database.calendar.showWeekends })).toBeVisible();
+    },
+  },
+  {
+    name: 'calendar-keyboard-focus',
+    who: 'owner',
+    ellipsis: CALENDAR_ELLIPSIS,
+    open: async (page, { seed }) => {
+      await calendarPage(page, seed, 'tasks', seed.taskCalendar);
+      const third = page.locator(`[data-cal-day="${seed.calendarMonth}-03"]`);
+      await third.getByTestId('cal-day').click();
+      await page.keyboard.press('ArrowRight');
+      await expect(page.locator(`[data-cal-day="${seed.calendarMonth}-04"]`).getByTestId('cal-day')).toBeFocused();
+      await page.keyboard.press('ArrowLeft');
+      await page.keyboard.press('Enter');
+      await expect(page.locator('[data-testid="cal-event"]:focus')).toHaveCount(1);
+    },
+  },
+  {
+    name: 'calendar-readonly',
+    who: 'member',
+    ellipsis: CALENDAR_ELLIPSIS,
+    open: async (page, { seed }) => {
+      await calendarPage(page, seed, 'calendarDemo', seed.calendarViews.month);
+      await expect(page.getByTestId('cal-event').first()).toBeVisible();
+      await expect(page.getByTestId('cal-handle-end')).toHaveCount(0);
+      await expect(page.getByTestId('cal-add')).toHaveCount(0);
+    },
+  },
+
+  // ---- the form view (Plan 5 Task 8) ----
+  {
+    name: 'form-builder',
+    who: 'owner',
+    // A question card's property name is cut in its header; the full name is its label's placeholder.
+    ellipsis: [...VIEW_TAB_ELLIPSIS, '.form-card-prop span'],
+    open: async (page, { seed }) => {
+      await formPage(page, seed, 'form-builder');
+      await expect(page.getByTestId('form-builder-question')).toHaveCount(4);
+      await expect(page.getByTestId('form-condition')).toHaveText('Durum: Engelli');
+    },
+  },
+  {
+    name: 'form-builder-condition',
+    who: 'owner',
+    ellipsis: [...VIEW_TAB_ELLIPSIS, '.form-card-prop span'],
+    open: async (page, { seed, m }) => {
+      await formPage(page, seed, 'form-builder');
+      await page.getByTestId('form-condition').click();
+      const menu = page.getByRole('dialog', { name: m.database.form.showWhen });
+      await expect(menu.getByTestId('form-condition-answer')).toHaveCount(4);
+    },
+  },
+  {
+    name: 'form-fill',
+    who: 'member',
+    ellipsis: VIEW_TAB_ELLIPSIS,
+    open: async (page, { seed }) => {
+      await formPage(page, seed, 'form-fill');
+      await expect(page.getByTestId('form-builder')).toHaveCount(0);
+      // Engelli shows the conditional "Neden?".
+      await formChoose(page, 'Durum', 'Engelli');
+      await expect(page.getByRole('group', { name: 'Neden?', exact: true })).toBeVisible();
+    },
+  },
+  {
+    name: 'form-fill-error',
+    who: 'member',
+    ellipsis: VIEW_TAB_ELLIPSIS,
+    open: async (page, { seed, m }) => {
+      await formPage(page, seed, 'form-fill');
+      await page.getByTestId('form-submit').click();
+      await expect(page.getByTestId('form-question-error')).toHaveText(m.database.form.requiredError);
+    },
+  },
+  {
+    name: 'form-submitted',
+    who: 'member',
+    ellipsis: VIEW_TAB_ELLIPSIS,
+    open: async (page, { seed, m }) => {
+      await formPage(page, seed, 'form-fill');
+      await formChoose(page, 'Durum', 'Sürüyor');
+      await page.getByTestId('form-submit').click();
+      await expect(page.getByTestId('form-done')).toContainText(m.database.form.submitted);
+      await expect(page.getByTestId('form-another')).toHaveText(m.database.form.another);
+    },
+  },
+
   // ---- the full table (Plan 5 Task 5) ----
   {
     name: 'table-full',
@@ -939,6 +1267,131 @@ export const SCREENS: Screen[] = [
       await page.keyboard.press('ArrowRight');
       await page.keyboard.press('ArrowDown');
       await expect(page.locator('[data-testid="db-table"] tbody [data-nav]:focus')).toHaveCount(1);
+    },
+  },
+
+  // ---- the board and list views (Plan 5 Task 6) ----
+  {
+    name: 'board',
+    who: 'owner',
+    ellipsis: VIEW_TAB_ELLIPSIS,
+    open: async (page, { seed }) => {
+      await boardPage(page, seed, 'tasks', seed.taskBoard);
+      await expect(page.getByTestId('board-card')).toHaveCount(8);
+      await expect(page.getByTestId('board-column-head')).toHaveCount(3);
+    },
+  },
+  {
+    name: 'board-colored-columns',
+    who: 'owner',
+    ellipsis: VIEW_TAB_ELLIPSIS,
+    open: async (page, { seed }) => {
+      await boardPage(page, seed, 'boardDemo', seed.boardViews.colored);
+      await expect(page.locator('.board-cell.tone-blue').first()).toBeVisible();
+      await expect(page.locator('.board-cell.tone-default').first()).toBeVisible();
+    },
+  },
+  {
+    name: 'board-card-preview-content',
+    who: 'owner',
+    ellipsis: VIEW_TAB_ELLIPSIS,
+    open: async (page, { seed }) => {
+      await boardPage(page, seed, 'boardDemo', seed.boardViews.content);
+      await expect(page.locator('[data-testid="board-card-preview"][data-kind="content"]').first()).toContainText('Hedef');
+      await expect(page.locator('[data-testid="board-card-preview"][data-kind="content"]')).toHaveCount(3);
+    },
+  },
+  {
+    name: 'board-card-preview-cover',
+    who: 'owner',
+    ellipsis: VIEW_TAB_ELLIPSIS,
+    open: async (page, { seed }) => {
+      await boardPage(page, seed, 'boardDemo', seed.boardViews.cover);
+      await expect(page.locator('[data-testid="board-card-preview"][data-kind="fill"]')).toHaveCount(2);
+      const image = page.locator('[data-testid="board-card-preview"][data-kind="image"] img');
+      await expect(image).toHaveCount(1);
+      await expect.poll(() => image.evaluate((img) => (img as HTMLImageElement).naturalWidth)).toBeGreaterThan(0);
+    },
+  },
+  {
+    name: 'board-large-cards',
+    who: 'owner',
+    ellipsis: VIEW_TAB_ELLIPSIS,
+    open: async (page, { seed }) => {
+      await boardPage(page, seed, 'boardDemo', seed.boardViews.large);
+      await expect(page.locator('.board.size-large')).toBeVisible();
+      await expect.poll(async () => Math.round((await page.getByTestId('board-column').first().boundingBox())!.width)).toBe(320);
+    },
+  },
+  {
+    name: 'board-swimlanes',
+    who: 'owner',
+    ellipsis: VIEW_TAB_ELLIPSIS,
+    open: async (page, { seed }) => {
+      await boardPage(page, seed, 'boardDemo', seed.boardViews.swimlanes);
+      await expect(page.getByTestId('board-lane')).toHaveCount(3);
+      await page.getByTestId('board-lane-toggle').last().click();
+      await expect(page.getByTestId('board-lane-toggle').last()).toHaveAttribute('aria-expanded', 'false');
+    },
+  },
+  {
+    name: 'board-hidden-groups',
+    who: 'owner',
+    ellipsis: VIEW_TAB_ELLIPSIS,
+    open: async (page, { seed }) => {
+      await boardPage(page, seed, 'boardDemo', seed.boardViews.hidden);
+      await expect(page.getByTestId('board-hidden-group')).toHaveText(['Kapalı']);
+    },
+  },
+  {
+    name: 'board-ungrouped',
+    who: 'owner',
+    ellipsis: VIEW_TAB_ELLIPSIS,
+    open: async (page, { seed, m }) => {
+      await boardPage(page, seed, 'boardDemo', seed.boardViews.ungrouped, 'board-ungrouped');
+      await expect(page.getByTestId('board-ungrouped')).toContainText(m.database.boardView.ungrouped);
+    },
+  },
+  {
+    name: 'board-column-menu',
+    who: 'owner',
+    ellipsis: VIEW_TAB_ELLIPSIS,
+    open: async (page, { seed, m }) => {
+      await boardPage(page, seed, 'boardDemo', seed.boardViews.colored);
+      await page.getByTestId('board-column-menu').first().click();
+      const menu = page.getByRole('menu');
+      await menu.getByRole('menuitem', { name: m.database.boardView.calculate }).click();
+      await expect(menu.getByRole('menuitemradio', { name: m.database.boardView.none })).toBeVisible();
+    },
+  },
+  {
+    name: 'board-readonly',
+    who: 'member',
+    ellipsis: VIEW_TAB_ELLIPSIS,
+    open: async (page, { seed }) => {
+      await boardPage(page, seed, 'readonlyDb', seed.readonlyBoard);
+      await expect(page.getByTestId('board-card')).toHaveCount(2);
+      await expect(page.getByTestId('board-column-menu')).toHaveCount(0);
+      await expect(page.getByTestId('board-column-add')).toHaveCount(0);
+      await expect(page.getByTestId('board-add-card')).toHaveCount(0);
+    },
+  },
+  {
+    name: 'list',
+    who: 'owner',
+    ellipsis: VIEW_TAB_ELLIPSIS,
+    open: async (page, { seed }) => {
+      await boardPage(page, seed, 'tasks', seed.taskList, 'db-list-row');
+      await expect(page.getByTestId('db-list-row')).toHaveCount(8);
+    },
+  },
+  {
+    name: 'list-grouped',
+    who: 'owner',
+    ellipsis: VIEW_TAB_ELLIPSIS,
+    open: async (page, { seed }) => {
+      await boardPage(page, seed, 'boardDemo', seed.boardViews.listGrouped, 'db-list-row');
+      await expect(page.getByTestId('db-list-group')).toHaveCount(4);
     },
   },
 
@@ -1181,6 +1634,92 @@ export const SCREENS: Screen[] = [
     },
   },
 
+  // ---- databases inside pages (Plan 5 Task 10) ----
+  { name: 'inline-database', who: 'owner', open: async (page, ctx) => void (await inlineBlock(page, ctx, 'inline')) },
+  {
+    name: 'inline-database-board',
+    who: 'owner',
+    open: async (page, ctx) => {
+      const block = await inlineBlock(page, ctx, 'inline');
+      await block.getByRole('tab', { name: 'Pano' }).click();
+      await expect(block.getByRole('tab', { name: 'Pano' })).toHaveAttribute('aria-selected', 'true');
+    },
+  },
+  {
+    name: 'linked-view',
+    who: 'owner',
+    open: async (page, ctx) => {
+      const block = await inlineBlock(page, ctx, 'linked');
+      await expect(block.getByTestId('db-embed-source')).toHaveText(`↗ ${TITLES.tasks}`);
+    },
+  },
+  {
+    name: 'linked-view-picker',
+    who: 'owner',
+    open: async (page, ctx) => {
+      await menusPage(page, ctx, 'Yazma satırı:');
+      await page.keyboard.type('/');
+      const menu = page.getByTestId('suggestion-menu');
+      await expect(menu).toBeVisible();
+      await page.keyboard.type(ctx.m.editor.slash.items.linkedView.title);
+      await expect(menu.getByRole('option').first()).toContainText(ctx.m.editor.slash.items.linkedView.title);
+      await page.keyboard.press('Enter');
+      const picker = page.getByTestId('linked-view-picker');
+      await expect(picker.locator(`[role="option"][data-page-id="${ctx.seed.tasks}"]`)).toBeVisible();
+      await expect(picker.getByRole('combobox', { name: ctx.m.database.inline.pickerSearch })).toBeFocused();
+    },
+  },
+  {
+    name: 'inline-database-no-access',
+    who: 'member',
+    open: async (page, ctx) => {
+      await editorPage(page, ctx.seed, 'noAccessSummary', 'Bütçe özeti aşağıda.');
+      const block = page.getByTestId('database-block');
+      await expect(block.getByTestId('db-no-access')).toHaveText(ctx.m.database.inline.noAccess, { timeout: 15_000 });
+      await expect(block).not.toContainText('Kapalı Bütçe');
+    },
+    // The linked view is hidden from the member, who may edit the page: the block asks for a link of
+    // its own (refused as missing, the database being hidden too), then reads the database: missing.
+    expected: [/^404 GET \/api\/linked-views\/[0-9a-f-]{36}$/, /^404 POST \/api\/linked-views$/, /^404 GET \/api\/databases\/[0-9a-f-]{36}$/],
+  },
+  {
+    name: 'inline-database-trashed',
+    who: 'owner',
+    open: async (page, ctx) => {
+      await editorPage(page, ctx.seed, 'trashedSummary', 'Eski liste kaldırıldı.');
+      await expect(page.getByTestId('database-block').getByTestId('db-trashed')).toHaveText(ctx.m.database.inline.trashed, { timeout: 15_000 });
+    },
+  },
+  {
+    name: 'inline-database-elsewhere',
+    who: 'owner',
+    open: async (page, ctx) => {
+      await editorPage(page, ctx.seed, 'elsewhere', 'Buraya yapıştırılan blok:');
+      const prompt = page.getByTestId('database-block').getByTestId('db-elsewhere');
+      await expect(prompt).toContainText(ctx.m.database.inline.elsewhere, { timeout: 15_000 });
+      await expect(prompt.getByRole('button', { name: ctx.m.database.inline.toLinked })).toBeVisible();
+    },
+  },
+  {
+    name: 'block-menu-turn-into-database',
+    who: 'owner',
+    open: async (page, ctx) => {
+      const menu = await tableMenu(page, ctx);
+      await expect(menu.getByRole('menuitem', { name: ctx.m.editor.blockMenu.turnIntoDatabase })).toBeVisible();
+    },
+  },
+  {
+    name: 'table-to-database-progress',
+    who: 'owner',
+    open: async (page, ctx) => {
+      const menu = await tableMenu(page, ctx);
+      // The first import is held, so the progress line stays.
+      await page.route('**/api/databases/*/rows/import', () => undefined);
+      await menu.getByRole('menuitem', { name: ctx.m.editor.blockMenu.turnIntoDatabase }).click();
+      await expect(page.getByTestId('table-conversion')).toHaveText(ctx.m.database.inline.converting(0, 2));
+    },
+  },
+
   // ---- the page body (Plan 3 Task 5) ----
   { name: 'page-editor', who: 'owner', open: (page, { seed }) => editorPage(page, seed, 'editor', 'Proje notları') },
   {
@@ -1295,8 +1834,13 @@ export const SCREENS: Screen[] = [
     open: async (page, ctx) => {
       const panel = await historyPanel(page, ctx);
       await panel.locator('.history-row').nth(1).click();
+      // The chosen version is drawn: BlockNote dims a loading editor (.bn-loading, 40% opacity),
+      // which axe read as low contrast when the capture came first (Task 8 review M9).
+      await expect(page.getByTestId('history-status')).not.toBeEmpty();
+      await expect(page.locator('.bn-editor.bn-loading')).toHaveCount(0);
       await panel.getByRole('button', { name: ctx.m.history.restore }).click();
       await expect(page.getByRole('dialog', { name: ctx.m.history.confirm })).toBeVisible();
+      await expect(page.locator('.bn-editor.bn-loading')).toHaveCount(0);
     },
   },
   {
@@ -1495,7 +2039,8 @@ export const SCREENS: Screen[] = [
     open: async (page, { m }) => {
       await app(page, '/');
       await navButton(page, m.sidebar.trash).click();
-      await expect(page.getByRole('dialog', { name: m.trash.title }).getByTestId('trash-item')).toHaveCount(2);
+      // The two seeded pages and Çöp Özeti's inline database (Plan 5 Task 10).
+      await expect(page.getByRole('dialog', { name: m.trash.title }).getByTestId('trash-item')).toHaveCount(3);
     },
   },
   {

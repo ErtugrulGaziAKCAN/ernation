@@ -1246,3 +1246,239 @@ button.db-calc[aria-expanded='true'] {
   opacity: 0.4;
   cursor: default;
 }
+
+/* ---------- A database inside a page's body (Plan 5 Task 10) ---------- */
+
+.db-view.db-embedded {
+  margin-top: 0;
+  padding-bottom: 8px;
+}
+.db-embed-head {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  min-height: 32px;
+  padding: 4px 0;
+  font-size: 18px;
+  font-weight: 600;
+  line-height: 26px;
+}
+.db-embed-title {
+  min-width: 0;
+  overflow-wrap: anywhere;
+  color: var(--text);
+  text-decoration: none;
+}
+a.db-embed-title:hover,
+.db-embed-source:hover {
+  text-decoration: underline;
+}
+.db-embed-source {
+  font-size: 14px;
+  font-weight: 400;
+  color: var(--text-secondary);
+  text-decoration: none;
+  overflow-wrap: anywhere;
+}
+.db-embed-note {
+  margin: 0;
+  padding: 10px 8px;
+  border-radius: var(--radius-block);
+  background: var(--bg-hover);
+  color: var(--text-secondary);
+}
+.db-embed-placeholder {
+  min-height: 120px;
+}
+.db-embed-elsewhere {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 12px;
+  padding: 4px 0;
+}
+.db-embed-elsewhere .db-embed-note {
+  flex: 1 1 220px;
+}
+
+/* ---------- Row page layout, relation tables, database settings (Plan 5 Task 9) ---------- */
+
+.row-pinned {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px var(--db-pinned-gap);
+  margin: 4px 0 8px;
+  font-size: var(--db-text-size);
+  line-height: var(--db-text-line);
+}
+.row-pinned-prop {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  max-width: 100%;
+}
+.row-pinned-prop .row-prop-name {
+  width: auto;
+  font-size: var(--ui-small);
+}
+.row-section + .row-section {
+  margin-top: var(--db-section-gap);
+}
+.row-section-name {
+  margin: 0 0 4px;
+  color: var(--text-secondary);
+  font-size: var(--ui-small);
+  font-weight: 600;
+  line-height: 20px;
+}
+.row-more {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  align-self: flex-start;
+  min-height: var(--control-height-small);
+  margin-top: 4px;
+  padding: 0 6px;
+  border: 0;
+  border-radius: var(--radius-control);
+  background: none;
+  color: var(--text-secondary);
+  font: inherit;
+  cursor: pointer;
+}
+.row-more:hover {
+  background: var(--button-hover);
+}
+.row-hidden {
+  margin-top: 4px;
+}
+.row-prop-table {
+  flex-wrap: wrap;
+}
+.db-relation-view {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+  padding: 4px 0;
+}
+.db-relation-scroll {
+  max-height: var(--db-relation-table-max);
+  overflow: auto;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-control);
+}
+.db-relation-table {
+  width: 100%;
+  border-collapse: collapse;
+}
+.db-relation-table th,
+.db-relation-table td {
+  padding: var(--db-cell-padding);
+  border-bottom: 1px solid var(--divider);
+  text-align: left;
+  vertical-align: top;
+  font-weight: 400;
+}
+.db-relation-table thead th {
+  color: var(--text-secondary);
+  font-weight: var(--db-header-weight);
+}
+.db-relation-table tbody tr:last-child > * {
+  border-bottom: 0;
+}
+.db-relation-open {
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--text);
+  font: inherit;
+  font-weight: 500;
+  text-align: left;
+  text-decoration: underline;
+  text-decoration-color: var(--border);
+  text-underline-offset: 3px;
+  cursor: pointer;
+}
+.db-relation-foot {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: var(--control-height-small);
+  color: var(--text-secondary);
+}
+.db-layout-body {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 8px 16px 16px;
+  overflow-y: auto;
+}
+.db-layout-note {
+  margin: 0;
+  color: var(--text-secondary);
+}
+.db-layout-list {
+  display: flex;
+  flex-direction: column;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.db-layout-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  min-height: var(--control-height);
+  padding: 2px 0;
+}
+.db-layout-name {
+  flex: 1 1 120px;
+  min-width: 0;
+}
+.db-layout-pin.active {
+  color: var(--accent);
+}
+.db-layout-row .db-layout-select {
+  flex: 0 1 auto;
+  width: auto;
+  min-width: 0;
+  max-width: 180px;
+  height: var(--control-height-small);
+}
+.db-layout-sections {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding-top: 8px;
+  border-top: 1px solid var(--divider);
+}
+.db-layout-section {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.db-layout-section-name {
+  flex: 1;
+  min-width: 0;
+}
+.db-layout-add {
+  align-self: flex-start;
+}
+.db-fields-name {
+  display: flex;
+  flex: 1;
+  min-width: 0;
+  padding: 0 4px;
+  border: 0;
+  border-radius: var(--radius-control);
+  background: none;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+.db-fields-name:hover {
+  background: var(--button-hover);
+}

@@ -25,6 +25,7 @@ import {
   Heading3,
   Image,
   Lightbulb,
+  Link2,
   List,
   ListOrdered,
   ListTodo,
@@ -45,7 +46,7 @@ import {
 } from 'lucide-react';
 import { en } from '../i18n/en';
 import { tr, type Messages } from '../i18n/tr';
-import { COLORS, currentBlockId, deleteBlock, duplicateBlock, editorHost, insertChildPage, openSourceOf, setBlockColor, type AnyEditor, type Color } from './actions';
+import { COLORS, currentBlockId, deleteBlock, duplicateBlock, editorHost, insertChildPage, insertInlineDatabase, openSourceOf, setBlockColor, type AnyEditor, type Color } from './actions';
 import { focusBookmarkInput } from './blocks/bookmark';
 import { openFilePanel } from './blocks/media';
 
@@ -122,6 +123,18 @@ const DEFS: Def[] = [
       const id = currentBlockId(editor);
       void insertChildPage(editor, id, { title: '', at: 'line', database: true });
     },
+  },
+  {
+    key: 'databaseInline',
+    group: 'basic',
+    icon: Table2,
+    run: (editor) => void insertInlineDatabase(editor, currentBlockId(editor)),
+  },
+  {
+    key: 'linkedView',
+    group: 'basic',
+    icon: Link2,
+    run: (editor) => editorHost(editor)?.openLinkedView(currentBlockId(editor), null),
   },
   {
     key: 'pageLink',

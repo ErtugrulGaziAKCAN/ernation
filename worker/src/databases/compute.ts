@@ -6,7 +6,7 @@ import {
   newEvalCtx,
   parseDateValue,
   rollup,
-  utcMinute,
+  zonedValue,
   type Compiled,
   type Computed,
   type EvalRow,
@@ -667,8 +667,9 @@ class Run {
       case 'phone': return text(v);
       case 'place': return v && typeof v === 'object' ? text((v as { name?: string }).name || (v as { address?: string }).address) : EMPTY;
       case 'unique_id': return r.unique_num === null ? EMPTY : { t: 'number', v: r.unique_num };
-      case 'created_time': return { t: 'date', v: { start: utcMinute(r.created_at), end: null, tz: null } };
-      case 'last_edited_time': return { t: 'date', v: { start: utcMinute(r.edited_at), end: null, tz: null } };
+      // Instants keep a zone (P5-R75): the formula's (the workspace's at write time).
+      case 'created_time': return { t: 'date', v: zonedValue(r.created_at, this.tz) };
+      case 'last_edited_time': return { t: 'date', v: zonedValue(r.edited_at, this.tz) };
       case 'created_by': return { t: 'person', v: r.created_by };
       case 'last_edited_by': return { t: 'person', v: r.edited_by };
       case 'formula':

@@ -68,7 +68,7 @@ function fakeEditor(blocks: B[]) {
       for (const id of ids) blocks.splice(blocks.findIndex((b) => b.id === id), 1);
     },
   };
-  setEditorHost(editor as never, { pageId: 'parent', openMove: () => {}, openPageLink: () => {}, openBlockMenu: () => {}, openDatePicker: () => {}, openToolbarMenu: () => {}, openPastedUrl: () => {} });
+  setEditorHost(editor as never, { pageId: 'parent', openMove: () => {}, openPageLink: () => {}, openLinkedView: () => {}, openBlockMenu: () => {}, openDatePicker: () => {}, openToolbarMenu: () => {}, openPastedUrl: () => {} });
   return editor;
 }
 

@@ -5,6 +5,7 @@ import { isNumberRollup, rollupResultType, type FType } from '../database/result
 import { charCount, isObj, MAX_DESCRIPTION_CHARS } from '../database/schema';
 import { MAX_NAME_CHARS, MAX_TEXT_CHARS, OPTION_COLORS, ROLLUP_FUNCTIONS, type PropertyDef, type Schema, type SelectConfig } from '../database/types';
 import { stripInvisible } from '../labels';
+import { isDateLike as dateLikeProperty } from '../query/date-like';
 import { validateQuery } from '../query/run';
 import type { Filter, GroupBy } from '../query/types';
 import { baseView, defaultChart, defaultForm, defaultGroupSettings, firstDateProperty, isWritable } from './defaults';
@@ -99,11 +100,9 @@ export function calcAllowed(prop: PropertyDef | undefined, fn: unknown, types: F
   return rollupResultType(fn as CalcFunction, prop, types.get(prop.id) ?? 'any') !== null;
 }
 
-/** A property a calendar can lay rows out by: a date, a created or edited time, a formula with a date result. */
+/** A property a calendar can lay rows out by (query/date-like.ts, shared with the query's `range`); a view always knows its formulas' types. */
 export function isDateLike(prop: PropertyDef | undefined, types: FormulaTypes): boolean {
-  if (!prop) return false;
-  if (prop.type === 'formula') return types.get(prop.id) === 'date';
-  return prop.type === 'date' || prop.type === 'created_time' || prop.type === 'last_edited_time';
+  return dateLikeProperty(prop, types);
 }
 
 const text = (v: unknown, max: number, field: string): string => {
@@ -186,7 +185,9 @@ function form(v: unknown, schema: Schema, props: Map<string, PropertyDef>): Form
         if (!CHOICE_TYPES.has(on.type) || !questions.some((x) => x.property === s.property)) return bad('form');
         const known = on.type === 'checkbox' ? new Set(['true', 'false']) : new Set((on.config as SelectConfig).options.map((x) => x.id));
         if (on.type === 'checkbox' && Array.isArray(s.any_of) && s.any_of.some((x) => !known.has(x as string))) return bad('form');
-        showIf = { property: s.property, any_of: strings(s.any_of, 'form', (x) => known.has(x)) };
+        const any = strings(s.any_of, 'form', (x) => known.has(x));
+        // A condition listing no answer (its options deleted) is no condition (Task 8 re-review N1).
+        showIf = any.length > 0 ? { property: s.property, any_of: any } : null;
       }
     }
     questions.push({
@@ -422,7 +423,9 @@ function pruneView(schema: Schema, props: Map<string, PropertyDef>, view: FullVi
         if (!on || !CHOICE_TYPES.has(on.type) || !kept.some((x) => x.property === showIf!.property)) showIf = null;
         else if (on.type !== 'checkbox') {
           const ids = new Set((on.config as SelectConfig).options.map((o) => o.id));
-          showIf = { ...showIf, any_of: showIf.any_of.filter((x) => ids.has(x)) };
+          const any = showIf.any_of.filter((x) => ids.has(x));
+          // Every option it listed is gone: the question has no condition left (Task 8 re-review N1).
+          showIf = any.length > 0 ? { ...showIf, any_of: any } : null;
         }
       }
       kept.push(showIf === q.show_if ? q : { ...q, show_if: showIf });
@@ -432,6 +435,29 @@ function pruneView(schema: Schema, props: Map<string, PropertyDef>, view: FullVi
   return out;
 }
 
+/**
+ * What of a stored form still validates (Task 8 review M5): each text that passes (else its
+ * default) and each question that passes after the ones kept before it, in order. Never the
+ * default form's questions: a submission must not answer properties the owner never asked.
+ */
+function salvageForm(schema: Schema, v: unknown): FormSettings {
+  const props = new Map(schema.properties.map((p) => [p.id, p]));
+  const o = isObj(v) ? v : {};
+  const attempt = (x: Record<string, unknown>): FormSettings | null => {
+    try {
+      return form(x, schema, props);
+    } catch (e) {
+      if (e instanceof Invalid) return null;
+      throw e;
+    }
+  };
+  const base: Record<string, unknown> = { questions: [] };
+  for (const k of ['title', 'description', 'submit_label', 'confirmation']) if (attempt({ ...base, [k]: o[k] })) base[k] = o[k];
+  const kept: unknown[] = [];
+  for (const q of Array.isArray(o.questions) ? o.questions.slice(0, MAX_FORM_QUESTIONS) : []) if (attempt({ ...base, questions: [...kept, q] })) kept.push(q);
+  return attempt({ ...base, questions: kept })!;
+}
+
 /** The input fields a failing `field` stands for: dropping them lets the view take their defaults. */
 const FIELD_KEYS: Record<string, string[]> = { group_by: ['group_by', 'sub_group_by'] };
 
@@ -439,7 +465,7 @@ const FIELD_KEYS: Record<string, string[]> = { group_by: ['group_by', 'sub_group
  * A stored view set as FullViews (the Workspace DO before it applies view ops): each view
  * normalized; one that no longer validates is pruned as if every property had changed, then each
  * setting that still fails is reset to its default, the rest kept (its filter and sorts stay while
- * they validate; review M4). Every reset is logged (`VIEW_FIELD_RESET`). A view with no usable id
+ * they validate; review M4); a form keeps what of it still validates (Task 8 review M5). Every reset is logged (`VIEW_FIELD_RESET`). A view with no usable id
  * or type is left out (logged `VIEW_DROPPED`).
  */
 export function normalizeStoredViews(schema: Schema, raw: unknown, types: FormulaTypes): FullView[] {
@@ -456,6 +482,8 @@ export function normalizeStoredViews(schema: Schema, raw: unknown, types: Formul
         console.warn(JSON.stringify({ event: 'VIEW_FIELD_RESET', view: input.id, field }));
         input = { ...input };
         if (field === 'name') input.name = '';
+        // A form keeps the questions that still validate, never the default form's (review M5).
+        else if (field === 'form') input.form = salvageForm(schema, input.form);
         else for (const k of FIELD_KEYS[field] ?? [field]) delete input[k];
         r = normalizeView(schema, input, types);
       }

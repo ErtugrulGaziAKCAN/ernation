@@ -1,7 +1,6 @@
-import { groupChange, type PropertyDef, type RowMove, type Schema } from '@ernation/shared';
+import { groupChange, type Block, type PropertyDef, type RowMove, type Schema } from '@ernation/shared';
 import { Plus } from 'lucide-react';
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type KeyboardEvent, type PointerEvent as ReactPointerEvent, type ReactNode } from 'react';
-import { api } from '../../api';
 import { pagePath } from '../../router';
 import { currentPlatform } from '../../editor/shortcuts';
 import { errorText, useLocale, useT } from '../../i18n';
@@ -18,7 +17,7 @@ import { groupLabel } from '../views/GroupMenu';
 import { reorderStep } from '../views/ViewTabs';
 import { GalleryCard } from './GalleryCard';
 import { cardRows, columnsFor, GALLERY_GAP, gridDrop, gridStep, PREVIEW_RATIO, sectionFirst } from './gallery-layout';
-import { galleryPreviewSrc, usePreviewCache } from './gallery-preview';
+import { galleryPreviewSrc, useCardPreviews } from './gallery-preview';
 import './gallery.css';
 
 // The gallery view (Plan 5 Task 12, parity §2.12 "Galeri"): the view's rows as cards in a
@@ -180,16 +179,15 @@ export function Gallery(props: {
   useStoreWindow(store, state, items, itemStart, itemEnd, limit);
 
   // ---- previews: one batch per window of cards (F12) ----
-  const previews = usePreviewCache(api.pagePreviews);
+  const previews = useCardPreviews();
   useEffect(() => {
-    if (g.preview !== 'content') return;
-    const cards: { id: string; edited_at: number }[] = [];
+    // Once the grid knows its width: the first window then asks once (the loader batches a frame).
+    if (g.preview !== 'content' || !width) return;
     for (let i = itemStart; i < itemEnd; i++) {
       const it = items[i]!;
-      if (it.kind === 'row') cards.push({ id: it.row.id, edited_at: it.row.edited_at });
+      if (it.kind === 'row') previews.want(it.row.id, it.row.edited_at);
     }
-    if (cards.length) previews?.want(cards);
-  }, [previews, g.preview, items, itemStart, itemEnd]);
+  }, [previews, g.preview, items, itemStart, itemEnd, width]);
 
   // ---- groups ----
   const groupProp = view.group_by ? schema.properties.find((p) => p.id === view.group_by!.property) : undefined;
@@ -447,7 +445,7 @@ export function Gallery(props: {
         previewHeight={previewHeight}
         height={cardHeight}
         source={src}
-        blocks={src?.kind === 'content' ? previews?.get(it.row.id, it.row.edited_at) : undefined}
+        blocks={src?.kind === 'content' ? (previews.get(it.row.id) as Block[] | undefined) : undefined}
         fit={g.fit_image}
         dragging={dragId === it.row.id}
         drop={mark}

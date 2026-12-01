@@ -28,7 +28,8 @@ export type BlockType =
   | 'toc'
   | 'breadcrumb'
   | 'pageLink'
-  | 'subpage';
+  | 'subpage'
+  | 'database';
 
 export type BlockSpec = { content: 'inline' | 'none' | 'table'; props: Record<string, string | number | boolean> };
 
@@ -61,6 +62,9 @@ export const BLOCK_SPECS: Record<BlockType, BlockSpec> = {
   breadcrumb: { content: 'none', props: {} },
   pageLink: { content: 'none', props: { pageId: '', label: '' } },
   subpage: { content: 'none', props: { pageId: '', label: '' } },
+  // A database inside the page (Plan 5 Task 10): empty `linkId` = the database's own (ref) block,
+  // which is the database as a subpage block is its page; with `linkId`, a linked view of it.
+  database: { content: 'none', props: { databaseId: '', linkId: '' } },
 };
 
 export const BLOCK_TYPES = Object.keys(BLOCK_SPECS) as BlockType[];

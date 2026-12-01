@@ -1,11 +1,16 @@
 import { createContext, useSyncExternalStore } from 'react';
 import {
   applyViewOps,
+  calendarColorProperty,
+  calendarWindow,
   createTypeEnv,
   encodeCursor,
   groupChange,
+  MAX_PER_GROUP,
+  MAX_RANGE_PAGE_SIZE,
   normalizeStoredViews,
   STATUS_GROUP_PREFIX,
+  todayKey,
   type Computed,
   type Filter,
   type FType,
@@ -22,6 +27,7 @@ import { errorText, getLocale } from '../i18n';
 import { currentUser } from '../me';
 import { addUnloadCheck } from '../page/unsynced';
 import { chartQuery } from './chart/chart-model';
+import { boardQuery, isGroupedBoard, perGroupOf } from './board/board-query';
 import { backoffDelay, FOCUSED_MS } from '../shell/tree-sync';
 import { toast } from '../ui/toast';
 
@@ -61,11 +67,21 @@ import { toast } from '../ui/toast';
 // the last page alone and leaves a gap that "Daha fazla yükle" fills from its start. Row moves
 // (`moveRows`) show at once and go back, with a toast, when the server refuses them. The live
 // socket is one per database (live.ts `liveFor`).
+//
+// Plan 5 Task 13: a calendar view reads no pages. One `range` query (up to 500 rows, ungrouped)
+// covers the days its grid shows (`setCalendarWindow`; until the calendar says, this month's grid,
+// or this week in week mode) and is sent again on navigation, notices and writes' notices; the
+// undated rows ("Tarihsiz") come from a `no_date` query read with it, but not on navigation (the
+// view, its filter and search decide them, the window does not). Writes show at once on both lists.
 
 export type LiveMessage = { t: 'open' } | { t: 'close'; code: number } | { t: 'changed'; v?: number } | { t: 'schema'; v?: number; sv?: number } | { t: 'views'; v?: number };
 
-/** Where a store's views come from: a database's own set, or a linked view block's (`link`); `viewId` null shows the first. */
-export type ViewSource = { link?: string; viewId: string | null };
+/**
+ * Where a store's views come from: a database's own set, or a linked view block's (`link`); `viewId`
+ * null shows the first; `limit`: rows a page loads when the view sets none (a database block's 25,
+ * Plan 5 Task 10; else PAGE_SIZE).
+ */
+export type ViewSource = { link?: string; viewId: string | null; limit?: number };
 /** A personal filter and sort draft of one view (F16), until "Herkes için kaydet" or "Sıfırla". */
 export type ViewDraft = { filter: Filter | null; sorts: Sort[] };
 /** A row as a view's query answers it: its group keys on a grouped view, `context` when shown only as a passing sub-item's ancestor. */
@@ -144,6 +160,10 @@ export type DbState = {
   staleRows: ReadonlySet<string>;
   /** Rows not loaded between the start of the list and its last page (`jumpToEnd`): `rows[at]` is the first row after them. */
   gap: { at: number; size: number } | null;
+  /** A calendar view's window (its `range` query), or null for any other view or a calendar without a date property. */
+  calendarWindow: { from: string; to: string } | null;
+  /** A calendar view's undated rows (its `no_date` query: the first page, the writes in flight shown), or null. */
+  noDate: { rows: ListRow[]; total: number; hasMore: boolean } | null;
 };
 
 export type DbStore = {
@@ -171,10 +191,20 @@ export type DbStore = {
   setSearch(q: string): void;
   /** Moves rows (new place, group values): shown at once, back with a toast when refused. */
   moveRows(moves: RowMove[]): Promise<void>;
-  /** Writes property values (ids as keys, 'title' the title) of a loaded row. */
-  write(rowId: string, values: Record<string, unknown>): Promise<void>;
-  /** A new row right after `after`, else at the end; `init`: its values, and the group it is drawn in (a grouped table's "Yeni", Plan 5 Task 5). */
-  addRow(after?: string, init?: { values?: Record<string, unknown>; group?: string; sub_group?: string }): Promise<DbRow | null>;
+  /**
+   * Writes property values (ids as keys, 'title' the title) of a loaded row. `failure` words the
+   * toast of a refusal (the calendar's "Tarih değiştirilemedi: …"); `regroup`: the entry the write
+   * moves between groups (a sorted board's column change, Task 6 review M4), shown there at once
+   * (at its sorted place by `place`, the column counts moved too, re-review N4) and back with the
+   * values when refused.
+   */
+  write(rowId: string, values: Record<string, unknown>, opts?: { failure?(reason: string): string; regroup?: Regroup; place?: RowOrder }): Promise<void>;
+  /** A calendar's window (the days its grid shows): its rows are read again when it changes (one query). */
+  setCalendarWindow(window: { from: string; to: string }): void;
+  /** The next page of a calendar's undated rows. */
+  loadMoreNoDate(): Promise<void>;
+  /** A new row right after `after` (null: first), else at the end; `init`: its values, and the group it is drawn in (a grouped table's "Yeni", Plan 5 Task 5). */
+  addRow(after?: string | null, init?: { values?: Record<string, unknown>; group?: string; sub_group?: string }): Promise<DbRow | null>;
   /** Writes the server has not answered yet, and fields being typed in. */
   pendingWrites(): number;
   /** A field is being typed in (a draft); the returned function ends it. */
@@ -207,7 +237,7 @@ const MAX_REREAD = 200;
  * a fourth query of the notice (F4; Task 5 review I1). A real scroll moves it further.
  */
 const NOTICE_SLACK = 10;
-/** Rows one notice may read in all (F4): its re-read, then the end or a group's tail it brings. */
+/** Rows one notice may read in all (F4): its re-read, then the end or a group's tail it brings (a board's re-read across every column, Task 6). */
 const MAX_NOTICE_ROWS = 300;
 /** Rows before the end a read of the end takes again, in case stale rows held there were deleted (Task 5 review I1). */
 const TAIL_MARGIN = 10;
@@ -216,17 +246,27 @@ const MAX_IDS = 500;
 /** A view query names these parts of the view: a change to any reads the rows again. */
 const QUERY_KEYS = ['filter', 'sorts', 'group_by', 'sub_group_by', 'sub_items', 'calculations', 'group_settings', 'sub_group_settings', 'load_limit'] as const;
 const formulaTypeCache = new WeakMap<Schema, ReadonlyMap<string, FType>>();
+/** The server's formula types of a schema read with them (`DatabaseInfo.formula_types`). */
+const serverFormulaTypes = new WeakMap<Schema, Readonly<Record<string, FType>>>();
+/** Keeps the formula types the server gave with `schema` (GET /api/databases/:id): `formulaTypesOf` answers with them. */
+export function rememberFormulaTypes(schema: Schema, types: Readonly<Record<string, FType>> | undefined): void {
+  if (!types) return;
+  serverFormulaTypes.set(schema, types);
+  formulaTypeCache.delete(schema);
+}
 /**
  * The result type of each formula of `schema` (database `db`), as the server's type env gives it
  * (Task 3 review M4): views normalize here as they do there (a calendar or chart on a date or
- * number formula keeps its setting). Only this database's schema is known: a formula reading
- * another database's properties is `any`, which keeps every setting a formula may have.
+ * number formula keeps its setting). A formula reading another database is typed by the server,
+ * which knows its relation targets' schemas (`formula_types`, Plan 5 Task 13); without those
+ * (a schema read without them) it is `any`, which keeps every setting a formula may have.
  */
 export function formulaTypesOf(db: string, schema: Schema): ReadonlyMap<string, FType> {
   let types = formulaTypeCache.get(schema);
   if (!types) {
     const env = createTypeEnv(db, new Map([[db, schema]]));
-    types = new Map(schema.properties.filter((p) => p.type === 'formula').map((p) => [p.id, env.propType(db, p)] as const));
+    const server = serverFormulaTypes.get(schema);
+    types = new Map(schema.properties.filter((p) => p.type === 'formula').map((p) => [p.id, server?.[p.id] ?? env.propType(db, p)] as const));
     formulaTypeCache.set(schema, types);
   }
   return types;
@@ -333,7 +373,59 @@ const valuesOf = (row: DbRow | undefined, keys: string[]): Record<string, unknow
 /** `a` is a newer answer for the row than `b` (its properties were written later). */
 const newer = (a: DbRow, b: DbRow) => (a.props_edited_at ?? -1) > (b.props_edited_at ?? -1);
 
-type Pending = { id: number; rowId: string; values: Record<string, unknown>; base: Record<string, unknown> };
+/** The entry keys a write moves a row's entry between (a sorted board's column change). */
+export type Regroup = { group?: { from: string; to: string }; sub_group?: { from: string; to: string } };
+/** The order a sorted view's rows follow (a sorted board places a regrouped card by it, re-review N4). */
+export type RowOrder = (a: ListRow, b: ListRow) => number;
+type Pending = { id: number; rowId: string; values: Record<string, unknown>; base: Record<string, unknown>; regroup?: Regroup; place?: RowOrder };
+
+/**
+ * `rows` with the entry of `rowId` in `regroup`'s source groups put in its target ones (a copy
+ * already there stays alone): with `place`, before the first entry of its new group it sorts
+ * before (else after that group's last), its sorted place; without, where it was.
+ */
+function regrouped(rows: ListRow[], rowId: string, regroup: Regroup, place?: RowOrder): ListRow[] {
+  const at = rows.findIndex((r) => r.id === rowId && (!regroup.group || (r.group ?? '') === regroup.group.from) && (!regroup.sub_group || (r.sub_group ?? '') === regroup.sub_group.from));
+  if (at < 0) return rows;
+  const moved: ListRow = { ...rows[at]!, ...(regroup.group ? { group: regroup.group.to } : {}), ...(regroup.sub_group ? { sub_group: regroup.sub_group.to } : {}) };
+  const out = rows.filter((_, i) => i !== at);
+  if (out.some((r) => r.id === rowId && r.group === moved.group && r.sub_group === moved.sub_group)) return out;
+  let to = at;
+  if (place) {
+    const same = (r: ListRow) => (r.group ?? '') === (moved.group ?? '') && (r.sub_group ?? '') === (moved.sub_group ?? '');
+    const before = out.findIndex((r) => same(r) && place(moved, r) < 0);
+    if (before >= 0) to = before;
+    else {
+      let last = -1;
+      out.forEach((r, i) => same(r) && (last = i));
+      if (last >= 0) to = last + 1;
+    }
+  }
+  out.splice(to, 0, moved);
+  return out;
+}
+
+/** Group counts with a regrouped entry counted in its new group and sub-group (and cell), not its old ones. */
+function recount(list: QueryGroup[], regroup: Regroup, level: 'group' | 'sub_group'): QueryGroup[] {
+  const part = regroup[level];
+  const cell = level === 'group' ? regroup.sub_group : undefined;
+  if (!part || (part.from === part.to && !cell)) return list;
+  const bump = (cells: NonNullable<QueryGroup['cells']>, key: string, by: number) =>
+    by > 0 ? addToCell(cells, key) : cells.map((c) => (c.key === key ? { ...c, count: Math.max(0, c.count - 1) } : c));
+  return list.map((g) => {
+    let out = g;
+    if (g.key === part.from && part.from !== part.to) out = { ...out, count: Math.max(0, out.count - 1) };
+    if (g.key === part.to && part.from !== part.to) out = { ...out, count: out.count + 1 };
+    if (out.cells && level === 'group') {
+      const sub = regroup.sub_group;
+      const fromSub = sub?.from;
+      const toSub = sub?.to;
+      if (g.key === part.from && fromSub !== undefined) out = { ...out, cells: bump(out.cells!, fromSub, -1) };
+      if (g.key === part.to && toSub !== undefined) out = { ...out, cells: bump(out.cells!, toSub, 1) };
+    }
+    return out;
+  });
+}
 
 /** Every live store (and any stopped one with a write still in flight), for the leave guard. */
 const stores = new Set<DbStore>();
@@ -405,16 +497,27 @@ function addToCell(cells: NonNullable<QueryGroup['cells']>, key: string): NonNul
   return cells.some((c) => c.key === key) ? cells.map((c) => (c.key === key ? { ...c, count: c.count + 1 } : c)) : [...cells, { key, count: 1 }];
 }
 
-/** The parts of a view (and its draft) a query reads, as one comparable text. */
-function queryKey(view: FullView | null, draft: ViewDraft | null, search: string): string {
+/**
+ * The parts of a view (and its draft) a query reads, as one comparable text; `window` and
+ * `properties`: a calendar's window and the properties it reads (Task 13; a shown-properties change
+ * that moves its colour property reads again, re-review N1).
+ */
+function queryKey(view: FullView | null, draft: ViewDraft | null, search: string, window: CalendarRange | null = null, properties: readonly string[] | null = null): string {
   if (!view) return '';
-  const parts: Record<string, unknown> = { id: view.id, search };
+  const parts: Record<string, unknown> = { id: view.id, search, window, properties };
   for (const k of QUERY_KEYS) parts[k] = view[k];
   // A chart's y, its caps and its cells (a type change to or from a chart, Task 7).
   parts.chart = chartQuery(view);
+  // A board's column calculation and cards per column (Task 6).
+  parts.board = boardQuery(view);
+  // A form reads no rows (Task 8 review M6): a type change to or from a form reads again.
+  parts.form = view.type === 'form';
   if (draft) Object.assign(parts, { filter: draft.filter, sorts: draft.sorts });
   return JSON.stringify(parts);
 }
+
+/** A calendar view's window query (Task 13): its date property and the days shown. */
+type CalendarRange = { property: string; from: string; to: string };
 
 /** The default draft storage: localStorage when the browser gives it (it may throw: private mode, blocked storage). */
 function browserStorage(): Pick<Storage, 'getItem' | 'setItem' | 'removeItem'> | null {
@@ -481,6 +584,11 @@ export function createDbStore(dbId: string, deps: DbDeps, source?: ViewSource): 
   const spend = (n: number) => {
     if (noticeBudget !== Infinity) noticeBudget = Math.max(0, noticeBudget - n);
   };
+  /** A calendar's window as its grid set it (null: this month's grid, or this week, until it does). */
+  let calWindow: { from: string; to: string } | null = null;
+  /** A calendar's undated rows (`no_date`), the key of the query they answered, and where their next page starts. */
+  let noDate: { rows: ListRow[]; total: number; cursor: string | null } | null = null;
+  let noDateKey: string | null = null;
 
   // The view source.
   let confirmedViews: FullView[] = [];
@@ -507,6 +615,7 @@ export function createDbStore(dbId: string, deps: DbDeps, source?: ViewSource): 
   let state: DbState = {
     status, info, rows: [], total: 0, hasMore: false, loadingMore: false, error: null, stale: false, seenVersion: 0,
     views: [], view: null, draft: null, search: '', searchApplied: '', groups: [], subGroups: [], groupsTruncated: false, subGroupsTruncated: false, calculations: {}, people: {}, staleRows, gap: null,
+    calendarWindow: null, noDate: null,
   };
   const listeners = new Set<() => void>();
 
@@ -559,24 +668,55 @@ export function createDbStore(dbId: string, deps: DbDeps, source?: ViewSource): 
   const setViews = (raw: StoredView[] | undefined) => {
     confirmedViews = info ? normalizeStoredViews(info.schema, raw ?? [], formulaTypesOf(dbId, info.schema)) : [];
   };
-  const pageSize = () => activeView()?.load_limit ?? PAGE_SIZE;
+  const pageSize = () => activeView()?.load_limit ?? source?.limit ?? PAGE_SIZE;
   /** A row's index in the whole list (the unloaded rows of a gap counted). */
   const indexAt = (i: number) => (gap && i >= gap.at ? i + gap.size : i);
 
+  /** `rows` with the writes in flight shown on them. */
+  const withPending = (rows: ListRow[]): ListRow[] => {
+    if (!pending.length) return rows;
+    const byRow = new Map<string, Pending[]>();
+    for (const p of pending) byRow.set(p.rowId, [...(byRow.get(p.rowId) ?? []), p]);
+    return rows.map((r) => (byRow.get(r.id) ?? []).reduce((acc, p) => applyValues(acc, p.values, deps.now()), r));
+  };
   const shown = (): ListRow[] => {
-    let rows = confirmed;
-    if (pending.length) {
-      const byRow = new Map<string, Pending[]>();
-      for (const p of pending) byRow.set(p.rowId, [...(byRow.get(p.rowId) ?? []), p]);
-      rows = rows.map((r) => (byRow.get(r.id) ?? []).reduce((acc, p) => applyValues(acc, p.values, deps.now()), r));
-    }
+    let rows = withPending(confirmed);
+    // A sorted board's column change shows the card in its new column while the write runs (Task 6 review M4).
+    for (const p of pending) if (p.regroup) rows = regrouped(rows, p.rowId, p.regroup, p.place);
     for (const m of moving) rows = applyMoves(rows, m.moves, info?.schema.properties, activeView(), true);
     return rows;
   };
+  /**
+   * A calendar view's window query (Task 13): its date property and the days its grid shows (this
+   * month's grid or this week, in the reader's zone and week start, until the grid sets them); null
+   * for any other view, and for a calendar with no date property yet.
+   */
+  const calendarRange = (): CalendarRange | null => {
+    const v = activeView();
+    const property = v?.type === 'calendar' ? v.calendar.date_property : null;
+    if (!v || !property) return null;
+    const w = calWindow ?? calendarWindow(v.calendar.mode, todayKey(deps.now(), viewerZone()), currentUser()?.prefs?.week_start ?? 'monday');
+    return { property, from: w.from, to: w.to };
+  };
+  /** The properties a calendar view's queries read (review M14): its date property and its colour property; null for any other view. */
+  const drawnProperties = (): string[] | null => {
+    const v = activeView();
+    if (v?.type !== 'calendar' || !v.calendar.date_property) return null;
+    const color = info ? calendarColorProperty(info.schema, v) : undefined;
+    return [v.calendar.date_property, ...(color ? [color.id] : [])];
+  };
+  /** The groups (or sub-groups) with the regroups of writes in flight counted where they show (re-review N4). */
+  const shownGroups = (level: 'group' | 'sub_group'): QueryGroup[] =>
+    pending.reduce((list, p) => (p.regroup ? recount(list, p.regroup, level) : list), level === 'group' ? groups : subGroups);
+  /** What a query reads now (the calendar's window and properties included): a change reads the rows again. */
+  const currentKey = () => queryKey(activeView(), sentDraft(), searched, calendarRange(), drawnProperties());
   const emit = () => {
+    const range = calendarRange();
     state = {
       status, info, rows: shown(), total, hasMore: cursor !== null, loadingMore, error, stale, seenVersion: Math.max(seen, info?.schema_version ?? 0),
-      views: views(), view: activeView(), draft: currentDraft(), search, searchApplied, groups, subGroups, groupsTruncated, subGroupsTruncated, calculations, people, staleRows, gap,
+      views: views(), view: activeView(), draft: currentDraft(), search, searchApplied, groups: shownGroups('group'), subGroups: shownGroups('sub_group'), groupsTruncated, subGroupsTruncated, calculations, people, staleRows, gap,
+      calendarWindow: range && { from: range.from, to: range.to },
+      noDate: range && noDate ? { rows: withPending(noDate.rows), total: noDate.total, hasMore: noDate.cursor !== null } : null,
     };
     for (const l of [...listeners]) l();
   };
@@ -585,8 +725,14 @@ export function createDbStore(dbId: string, deps: DbDeps, source?: ViewSource): 
     if (!running && inFlight === 0 && drafts === 0) stores.delete(store);
   };
 
-  const body = (extra: Partial<QueryBody> = {}): QueryBody => {
+  /** A query's body; `window: false` leaves a calendar's window out (its `no_date` query). */
+  const body = (extra: Partial<QueryBody> = {}, opts: { window?: boolean } = {}): QueryBody => {
     const d = sentDraft();
+    const range = opts.window === false ? null : calendarRange();
+    const calendar = activeView()?.type === 'calendar';
+    // A calendar reads only what it draws (review M14): its date property and its colour (title and icon come with every row).
+    const properties = drawnProperties();
+    const drawn = properties ? { properties } : {};
     return {
       view_id: activeView()?.id ?? info?.views[0]?.id ?? null,
       ...(link ? { link } : {}),
@@ -597,8 +743,13 @@ export function createDbStore(dbId: string, deps: DbDeps, source?: ViewSource): 
       ...(searched ? { search: searched } : {}),
       // A chart reads its y calculation, its group caps and a stack's cells, not rows (Task 7).
       ...chartQuery(activeView()),
+      // A board's column calculation in place of the table's (Task 6).
+      ...boardQuery(activeView()),
       // A sub-grouped table counts each sub-group within its group (its cells, Task 5).
-      ...(activeView()?.type !== 'chart' && activeView()?.sub_group_by ? { cells: true } : {}),
+      ...(activeView()?.type !== 'chart' && !calendar && activeView()?.sub_group_by ? { cells: true } : {}),
+      // A calendar reads its rows ungrouped, the days its grid shows in one call (Task 13, F4).
+      ...(calendar ? { group_by: null, sub_group_by: null, ...drawn } : {}),
+      ...(range ? { range, page_size: MAX_RANGE_PAGE_SIZE } : {}),
       ...(d ? { filter: d.filter, sorts: d.sorts } : {}),
       ...extra,
     };
@@ -606,7 +757,7 @@ export function createDbStore(dbId: string, deps: DbDeps, source?: ViewSource): 
 
   /** A read's rows, each kept as this window last saw it when that is newer (a write answered meanwhile). */
   const fresher = (rows: ListRow[]): ListRow[] => {
-    const have = new Map(confirmed.map((r) => [r.id, r]));
+    const have = new Map([...(noDate?.rows ?? []), ...confirmed].map((r) => [r.id, r]));
     return rows.map((r) => {
       const mine = have.get(r.id);
       if (!mine || !newer(mine, r)) return r;
@@ -671,6 +822,15 @@ export function createDbStore(dbId: string, deps: DbDeps, source?: ViewSource): 
     return [...new Set(near.map((n) => n.id))].slice(0, max);
   }
 
+  /** Per board column: how many of its first cards the last read gave in their place (review M3). */
+  const inPlace = new Map<string, number>();
+  /** Each board column's next cursor: after the cards it holds, while it holds fewer than its count. */
+  const columnCursors = (list: QueryGroup[], v: number): QueryGroup[] =>
+    list.map((x) => {
+      const held = confirmed.filter((r) => r.group === x.key).length;
+      return { ...x, next_cursor: held < x.count ? cursorAt(dbId, held, v, x.key) : null };
+    });
+
   /** The cursor of the next page after the rows loaded before the gap (or the end), at `v`. */
   const cursorAfterHead = (v: number) => cursorAt(dbId, gap ? gap.at : confirmed.length, v);
 
@@ -683,8 +843,51 @@ export function createDbStore(dbId: string, deps: DbDeps, source?: ViewSource): 
    */
   async function requery(g: number, reset = false): Promise<boolean> {
     const askedSearch = searched;
-    const result = await deps.query(body());
+    // A form view shows no rows: it asks for a new one (Task 8 review M6). Nothing is read.
+    if (activeView()?.type === 'form') {
+      confirmed = [];
+      cursor = null;
+      pages = 1;
+      gap = null;
+      staleRows = new Set();
+      epoch++;
+      total = 0;
+      groups = [];
+      subGroups = [];
+      calculations = {};
+      return true;
+    }
+    // A calendar's undated rows, beside its window: on a notice, and when the view, its filter or its
+    // search changed (never for a new window alone: navigation is one query, Task 13).
+    const undatedKey = calendarRange() ? queryKey(activeView(), sentDraft(), searched, null, drawnProperties()) : null;
+    const undated =
+      undatedKey !== null && (!reset || undatedKey !== noDateKey)
+        ? deps.query(body({ no_date: true, page_size: PAGE_SIZE }, { window: false })).then(
+            (r) => ({ ok: true as const, r }),
+            (e: unknown) => ({ ok: false as const, e }),
+          )
+        : null;
+    // A grouped board reads each column's first cards (`per_group`, F23). A re-read stays within F4
+    // across every column: with many columns, fewer cards a column (the rest held stay, stale).
+    const board = activeView();
+    const perGroup = isGroupedBoard(board) ? perGroupOf(board) : 0;
+    // A re-read reads each column as far as the most cards one holds (within the cap), so a card
+    // entering between held cards shows in its place (review M3).
+    const cap = Math.min(MAX_PER_GROUP, Math.floor(MAX_NOTICE_ROWS / Math.max(1, groups.length)));
+    const mostHeld = perGroup && !reset ? Math.max(0, ...groups.map((x) => confirmed.filter((r) => r.group === x.key).length)) : 0;
+    const perColumn = perGroup && !reset ? Math.max(1, Math.min(cap, Math.max(perGroup, mostHeld))) : perGroup;
+    const result = await deps.query(body(perGroup ? { per_group: perColumn } : {}));
     if (g !== gen) return false;
+    if (undated) {
+      const u = await undated;
+      if (g !== gen) return false;
+      if (!u.ok) throw u.e;
+      noDate = { rows: fresher(u.r.rows), total: u.r.total, cursor: u.r.next_cursor };
+      noDateKey = undatedKey;
+    } else if (undatedKey === null) {
+      noDate = null;
+      noDateKey = null;
+    }
     const first = fresher(result.rows);
     const meta = () => {
       searchApplied = askedSearch;
@@ -697,6 +900,36 @@ export function createDbStore(dbId: string, deps: DbDeps, source?: ViewSource): 
       groupsTruncated = result.groups_truncated === true;
       subGroupsTruncated = result.sub_groups_truncated === true;
     };
+    if (perGroup && result.groups) {
+      // Cards a column loaded beyond its first ones (`loadMore(group)`) stay (Task 3 review M2): read
+      // again by id within what is left of the notice's bound, the others kept as they were, stale.
+      const firstKeys = new Set(first.map(entryKey));
+      const columns = new Set(result.groups.map((x) => x.key));
+      const extras = reset ? [] : confirmed.filter((r) => !firstKeys.has(entryKey(r)) && columns.has(r.group ?? ''));
+      const reread = [...new Set(extras.map((r) => r.id))].slice(0, Math.max(0, MAX_NOTICE_ROWS - first.length));
+      const { rows: fresh } = await readIds(reread);
+      if (g !== gen) return false;
+      const named = new Set(reread);
+      const nextStale = new Set<string>();
+      const kept = extras.flatMap((r): ListRow[] => {
+        if (named.has(r.id)) return fresh.has(entryKey(r)) ? [fresh.get(entryKey(r))!] : [];
+        nextStale.add(r.id);
+        return [r];
+      });
+      meta();
+      confirmed = insertJoined([...first, ...kept], new Map([...fresh].filter(([k]) => !firstKeys.has(k))));
+      cursor = null;
+      pages = 1;
+      gap = null;
+      staleRows = nextStale;
+      epoch++;
+      noticeBudget = Math.max(0, MAX_NOTICE_ROWS - first.length - reread.length);
+      // Each column's cards in their place: those the per-group read gave (review M3).
+      inPlace.clear();
+      for (const r of first) inPlace.set(r.group ?? '', (inPlace.get(r.group ?? '') ?? 0) + 1);
+      groups = columnCursors(groups, result.version);
+      return true;
+    }
     if (reset || (pages <= 1 && !gap)) {
       confirmed = first;
       cursor = result.next_cursor;
@@ -821,9 +1054,11 @@ export function createDbStore(dbId: string, deps: DbDeps, source?: ViewSource): 
     if (link) {
       const r = await readLinked(link, dbId);
       info = r.database;
+      rememberFormulaTypes(info.schema, info.formula_types);
       setViews(r.link.views);
     } else {
       info = await deps.database();
+      rememberFormulaTypes(info.schema, info.formula_types);
       viewsVersion = Math.max(viewsVersion, info.views_version ?? 0);
       setViews(info.views);
     }
@@ -832,10 +1067,10 @@ export function createDbStore(dbId: string, deps: DbDeps, source?: ViewSource): 
   async function load(opts: { schema: boolean }) {
     const g = gen;
     if (opts.schema || !info) {
-      const before = queryKey(activeView(), sentDraft(), searched);
+      const before = currentKey();
       await readSource();
       // The view shown changed meanwhile (someone else saved it, or deleted it): its rows are read as new.
-      if (source && before && queryKey(activeView(), sentDraft(), searched) !== before) return void (await reload());
+      if (source && before && currentKey() !== before) return void (await reload());
     }
     if (g !== gen) return;
     await requery(g);
@@ -902,9 +1137,9 @@ export function createDbStore(dbId: string, deps: DbDeps, source?: ViewSource): 
     }
     viewsReading = (async () => {
       try {
-        const before = queryKey(activeView(), sentDraft(), searched);
+        const before = currentKey();
         await readSource();
-        if (queryKey(activeView(), sentDraft(), searched) !== before) await reload();
+        if (currentKey() !== before) await reload();
       } catch {
         // The views stay as they were; the next notice or reconnect reads them again.
       } finally {
@@ -1003,7 +1238,7 @@ export function createDbStore(dbId: string, deps: DbDeps, source?: ViewSource): 
 
   /** Sends a write; on a conflict merges base, this write and theirs, and sends again (at most MAX_CONFLICT_RETRIES times). */
   async function sendWrite(p: Pending): Promise<DbRow> {
-    let since = confirmed.find((r) => r.id === p.rowId)?.props_edited_at ?? null;
+    let since = (confirmed.find((r) => r.id === p.rowId) ?? noDate?.rows.find((r) => r.id === p.rowId))?.props_edited_at ?? null;
     const ours = sendable(p.values, info?.schema.properties);
     let out = ours;
     for (let attempt = 0; ; attempt++) {
@@ -1022,9 +1257,9 @@ export function createDbStore(dbId: string, deps: DbDeps, source?: ViewSource): 
 
   /** Runs `change`, then reads the first page again when what the query names changed. */
   const requeryIfChanged = (change: () => void) => {
-    const before = queryKey(activeView(), sentDraft(), searched);
+    const before = currentKey();
     change();
-    if (queryKey(activeView(), sentDraft(), searched) !== before) void reload();
+    if (currentKey() !== before) void reload();
     else emit();
   };
 
@@ -1144,7 +1379,30 @@ export function createDbStore(dbId: string, deps: DbDeps, source?: ViewSource): 
       if (id === viewId) return;
       requeryIfChanged(() => {
         viewId = id;
+        // Another view's calendar starts on today's grid.
+        calWindow = null;
       });
+    },
+    setCalendarWindow(w) {
+      if (calWindow && calWindow.from === w.from && calWindow.to === w.to) return;
+      requeryIfChanged(() => {
+        calWindow = { from: w.from, to: w.to };
+      });
+    },
+    async loadMoreNoDate() {
+      const at = noDate;
+      if (!at?.cursor) return;
+      const g = gen;
+      try {
+        const result = await deps.query(body({ no_date: true, page_size: PAGE_SIZE, cursor: at.cursor }, { window: false }));
+        if (g !== gen || noDate !== at) return;
+        const have = new Set(at.rows.map((r) => r.id));
+        noDate = { rows: [...at.rows, ...fresher(result.rows).filter((r) => !have.has(r.id))], total: result.total, cursor: result.next_cursor };
+      } catch (e) {
+        report(errorText(e));
+      } finally {
+        emit();
+      }
     },
     setDraft(d) {
       const v = activeView();
@@ -1175,7 +1433,7 @@ export function createDbStore(dbId: string, deps: DbDeps, source?: ViewSource): 
       // The view shown stays shown whatever the ops do to the order (with no `?v=`, the first was shown).
       const shownNow = activeView();
       if (shownNow && viewId !== shownNow.id) viewId = shownNow.id;
-      const before = queryKey(activeView(), sentDraft(), searched);
+      const before = currentKey();
       // Moves, updates and deletes show at once; adds and copies wait for the ids the server gives.
       if (info && ops.every((op) => op.op !== 'add' && op.op !== 'duplicate')) {
         const local = applyViewOps(info.schema, views(), ops, () => '', formulaTypesOf(dbId, info.schema));
@@ -1211,7 +1469,7 @@ export function createDbStore(dbId: string, deps: DbDeps, source?: ViewSource): 
         optimisticViews = null;
         inFlight--;
         settle();
-        if (queryKey(activeView(), sentDraft(), searched) !== before) void reload();
+        if (currentKey() !== before) void reload();
         else emit();
       }
     },
@@ -1251,10 +1509,11 @@ export function createDbStore(dbId: string, deps: DbDeps, source?: ViewSource): 
         emit();
       }
     },
-    async write(rowId, values) {
+    async write(rowId, values, opts) {
       // The base: what this write started from, as shown now (earlier writes in flight included).
-      const base = valuesOf(shown().find((r) => r.id === rowId), Object.keys(values));
-      const p: Pending = { id: nextPending++, rowId, values, base };
+      const base = valuesOf(shown().find((r) => r.id === rowId) ?? (noDate ? withPending(noDate.rows).find((r) => r.id === rowId) : undefined), Object.keys(values));
+      const regroup = opts?.regroup;
+      const p: Pending = { id: nextPending++, rowId, values, base, ...(regroup ? { regroup, ...(opts?.place ? { place: opts.place } : {}) } : {}) };
       pending = [...pending, p];
       inFlight++;
       stores.add(store);
@@ -1262,10 +1521,17 @@ export function createDbStore(dbId: string, deps: DbDeps, source?: ViewSource): 
       try {
         const row = await sendWrite(p);
         confirmed = confirmed.map((r) => (r.id === row.id ? { ...r, ...row } : r));
+        if (regroup) {
+          confirmed = regrouped(confirmed, rowId, regroup, opts?.place);
+          // The counts stay moved until the notice's re-read brings the server's (as a move's do).
+          groups = recount(groups, regroup, 'group');
+          subGroups = recount(subGroups, regroup, 'sub_group');
+        }
+        if (noDate) noDate = { ...noDate, rows: noDate.rows.map((r) => (r.id === row.id ? { ...r, ...row } : r)) };
         // New options (a select's "Oluştur") are in the schema now.
         if (info && createsOptions(values, info.schema.properties)) void refresh({ schema: true });
       } catch (e) {
-        report(errorText(e));
+        report(opts?.failure ? opts.failure(errorText(e)) : errorText(e));
       } finally {
         pending = pending.filter((x) => x.id !== p.id);
         inFlight--;
@@ -1289,8 +1555,9 @@ export function createDbStore(dbId: string, deps: DbDeps, source?: ViewSource): 
               : { ...g, count: g.count + 1, ...(g.cells && init.sub_group !== undefined ? { cells: addToCell(g.cells, init.sub_group) } : {}) },
           );
         }
-        const at = after === undefined ? -1 : confirmed.findIndex((r) => r.id === after);
-        confirmed = at < 0 ? [...confirmed, row] : [...confirmed.slice(0, at + 1), row, ...confirmed.slice(at + 1)];
+        // `after` null: first (a board column's "+", Task 6).
+        const at = after === undefined || after === null ? -1 : confirmed.findIndex((r) => r.id === after);
+        confirmed = after === null ? [row, ...confirmed] : at < 0 ? [...confirmed, row] : [...confirmed.slice(0, at + 1), row, ...confirmed.slice(at + 1)];
         total++;
         return created;
       } catch (e) {
@@ -1318,22 +1585,52 @@ export function createDbStore(dbId: string, deps: DbDeps, source?: ViewSource): 
     refresh,
   };
 
-  /** A board column's next rows (`per_group` paging, F23): appended, the column's cursor moved on. */
+  /** Board columns loading their next cards (one read a column at a time). */
+  const columnsLoading = new Set<string>();
+  /**
+   * A board column's next cards (`per_group` paging, F23), as many as its first read. The cards it
+   * holds past those last read in their place (the per-group read of the last notice, `inPlace`)
+   * are read again by place with them, from the column's own cursor (pages of ≤ 100): a card that
+   * entered between them shows in its place and one gone drops out, so the column follows its count
+   * exactly (Task 3 review M2, Task 6 review M3). A user's request: F4's notice bound does not apply.
+   */
   async function loadGroup(key: string) {
     const at = groups.findIndex((x) => x.key === key);
+    // A table group (no per-group cursor): its tail after a notice (Task 5).
     if (at >= 0 && groups[at]!.next_cursor === undefined) return readGroupTail(key, at);
-    const next = groups[at]?.next_cursor;
-    if (at < 0 || !next) return;
+    if (at < 0 || !groups[at]!.next_cursor || columnsLoading.has(key)) return;
     const g = gen;
+    columnsLoading.add(key);
     try {
-      const result = await deps.query(body({ group: key, cursor: next }));
-      if (g !== gen) return;
-      const have = new Set(confirmed.map(entryKey));
-      confirmed = [...confirmed, ...fresher(result.rows).map((r) => ({ ...r, group: r.group ?? key })).filter((r) => !have.has(entryKey(r)))];
-      groups = groups.map((x, i) => (i === at ? { ...x, next_cursor: result.next_cursor } : x));
+      const view = activeView();
+      const size = isGroupedBoard(view) ? perGroupOf(view) : pageSize();
+      const column = confirmed.filter((r) => r.group === key);
+      const from = Math.min(inPlace.get(key) ?? column.length, column.length);
+      const want = column.length - from + size;
+      const read: ListRow[] = [];
+      let next: string | null = cursorAt(dbId, from, version, key);
+      while (next && read.length < want) {
+        const result = await deps.query(body({ group: key, cursor: next, page_size: Math.min(MAX_PER_GROUP, want - read.length) }));
+        if (g !== gen) return;
+        read.push(...fresher(result.rows).map((r) => ({ ...r, group: r.group ?? key })));
+        next = result.next_cursor;
+      }
+      // The column: its cards before `from` as held, then the read in its order.
+      const kept = new Set(column.slice(0, from).map(entryKey));
+      const fresh = read.filter((r) => !kept.has(entryKey(r)));
+      confirmed = [...confirmed.filter((r) => r.group !== key || kept.has(entryKey(r))), ...fresh];
+      // Cards read again are fresh; one no longer held anywhere is no stale card either.
+      const readIdsSet = new Set(read.map((r) => r.id));
+      if (staleRows.size) {
+        const held = new Set(confirmed.map((r) => r.id));
+        staleRows = new Set([...staleRows].filter((id) => !readIdsSet.has(id) && held.has(id)));
+      }
+      inPlace.set(key, from + fresh.length);
+      groups = groups.map((x) => (x.key === key ? { ...x, next_cursor: next } : x));
     } catch (e) {
       report(errorText(e));
     } finally {
+      columnsLoading.delete(key);
       emit();
     }
   }

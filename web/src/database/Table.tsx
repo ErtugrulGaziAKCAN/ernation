@@ -27,7 +27,8 @@ export { gridMove, keyAction, type KeyAction } from './table/grid-keys';
 export { PropertyName } from './table/TableHeader';
 
 // The table of a database view (Plan 4 Task 10, Plan 5 Task 5). Every property in the view's order,
-// the title as each row's header with "Aç" (opens the row as a page), cells edited in place.
+// the title as each row's header with "Aç" (opens the row as the view says: a peek or the full page,
+// Plan 5 Task 9; ⌘/Ctrl-click a new tab), cells edited in place.
 // - Virtual rows (F4, table/virtual-rows.ts): only the rows near the scroll position are drawn;
 //   group headers, sub-items and the rows not loaded yet (placeholders of a row's height) are items
 //   of one flat list, so the scrollbar reflects the whole view. Every window change tells the store
@@ -544,7 +545,7 @@ export function Table(props: {
             data-testid="db-open-row"
             data-nav=""
             aria-label={`${m.database.openRow}: ${r.title || m.untitled}`}
-            onClick={(e) => openPage(r.id, { newTab: e.metaKey || e.ctrlKey })}
+            onClick={(e) => (e.metaKey || e.ctrlKey ? openPage(r.id, { newTab: true }) : props.onOpenRow(r.id))}
           >
             <PanelTopOpen size={14} aria-hidden />
             {m.database.openRow}

@@ -123,7 +123,7 @@ export function Topbar(props: { model: Model | null; page: TreePage | null; meId
 
 const FONTS: PageFont[] = ['default', 'serif', 'mono'];
 
-/** The "⋯" menu's page options: the style row, the two toggles and the lock (all `edit`; none writes a tree change). */
+/** The "⋯" menu's page options: the style row, the two toggles and the lock (all `edit`, a database's lock `full`; none writes a tree change). */
 function PageOptions({ detail }: { detail: PageDetail }) {
   const m = useT();
   const id = detail.id;
@@ -152,11 +152,24 @@ function PageOptions({ detail }: { detail: PageDetail }) {
       <MenuDivider />
       <MenuItem kind="checkbox" icon={<ALargeSmall size={16} />} checked={detail.small_text} label={m.topbar.smallText} onSelect={() => void savePage(id, { small_text: !detail.small_text })} />
       <MenuItem kind="checkbox" icon={<MoveHorizontal size={16} />} checked={detail.full_width} label={m.topbar.fullWidth} onSelect={() => void savePage(id, { full_width: !detail.full_width })} />
-      <MenuDivider />
-      {detail.locked ? (
-        <MenuItem icon={<LockOpen size={16} />} label={m.topbar.unlockPage} onSelect={() => void savePage(id, { locked: false })} />
-      ) : (
-        <MenuItem icon={<Lock size={16} />} label={m.topbar.lockPage} onSelect={() => void savePage(id, { locked: true })} />
+      {/* A database's lock needs full access (P5-R71); a page's, `edit`. */}
+      {(detail.kind !== 'database' || detail.level === 'full') && (
+        <>
+          <MenuDivider />
+          {detail.locked ? (
+            <MenuItem
+              icon={<LockOpen size={16} />}
+              label={detail.kind === 'database' ? m.database.settings.unlock : m.topbar.unlockPage}
+              onSelect={() => void savePage(id, { locked: false })}
+            />
+          ) : (
+            <MenuItem
+              icon={<Lock size={16} />}
+              label={detail.kind === 'database' ? m.database.settings.lock : m.topbar.lockPage}
+              onSelect={() => void savePage(id, { locked: true })}
+            />
+          )}
+        </>
       )}
     </>
   );

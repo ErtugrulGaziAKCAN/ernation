@@ -1,140 +1,76 @@
-import type { Block } from '@ernation/shared';
 import { Hono } from 'hono';
 import { rankOnPageSql } from '../acl/acl';
 import { fail, jsonBody, requireJson, UUID } from '../auth/http';
 import { requireUser } from '../auth/session';
 import type { AppEnv } from '../env';
 
-// POST /api/pages/previews { ids } (F12; Plan 5 Task 12, the gallery's "Sayfa içeriği" card
-// previews): the first ~2 KB of each page's body, cut at a block boundary, for up to 50 pages in
-// one D1 call. The rank is checked in SQL (`rankOnPageSql > 0`, live pages only): a page the caller
-// cannot see, an unknown id and a page in the trash are simply absent, never an error, so the
-// answer tells nothing about pages out of reach. Only top-level blocks are read (json_each, at most
-// PREVIEW_BLOCKS, at most PAGE_READ bytes in D1); nested blocks are left out, a column list gives
-// its columns' blocks; page references keep their ids but not their stored labels: the web app
-// names them as the editor does (a page out of reach is masked). Task 6 owns this endpoint; this
-// copy goes when Task 6 merges (P5-R74).
+// Card previews (Plan 5 Task 6, F12): POST /api/pages/previews { ids } → { previews: [{ id, blocks }] }.
+// A board or gallery asks once per window of visible cards for the start of each card's body, not
+// one GET /api/pages/:id/content (up to 1.8 MB) per card. One D1 statement after the session
+// check: the caller's rank on each page in SQL (`rankOnPageSql`, as every read), so a page they
+// cannot see, a trashed one or an unknown id is simply absent (never an error, never its title).
+// D1 builds the answer: each body's first top-level blocks (at most PREVIEW_BLOCKS of them, read
+// by index) while their JSON stays within PREVIEW_BYTES; a first block alone above that is kept up
+// to FIRST_BLOCK_BYTES (a long first paragraph still previews), else the preview is empty; and the
+// body's own edit time (`edited_at`), which a card's cache compares (a body saved after the row's
+// last property write). SQLite still parses each body it reads (up to 50 × 1.8 MB a call, D1's
+// CPU, not the Worker's). The Worker passes the text on.
 
-/** Ids in one call. */
+/** Ids one call may ask for. */
 export const MAX_PREVIEW_IDS = 50;
-/** The preview of one page, in UTF-8 bytes of its blocks' JSON. */
+/** The bytes of block JSON a preview keeps (whole blocks only). */
 export const PREVIEW_BYTES = 2048;
-/** Top-level blocks read per page (the budget ends long before on any real page). */
-const PREVIEW_BLOCKS = 24;
-/**
- * What D1 hands over per page (review I4): the first blocks while their JSON adds up to this many
- * bytes, and a first block alone up to FIRST_BLOCK_READ (shortened here); a longer first block
- * gives no preview. So one call of 50 pages reads at most 50 × FIRST_BLOCK_READ into the Worker.
- */
-const PAGE_READ = 8192;
-const FIRST_BLOCK_READ = 16384;
-/** A request body: 50 ids of 36 characters with their quotes and commas. */
+/** A first block longer than PREVIEW_BYTES is still kept up to this size. */
+export const FIRST_BLOCK_BYTES = 4096;
+/** Top-level blocks a preview looks at. */
+export const PREVIEW_BLOCKS = 12;
+
 const MAX_BODY = 4096;
 
-export type PagePreview = { id: string; blocks: Block[] };
-
-const bytes = (v: unknown) => new TextEncoder().encode(JSON.stringify(v)).byteLength;
+const RANGE = Array.from({ length: PREVIEW_BLOCKS }, (_, i) => i);
+/** A body's first blocks by index, each as JSON text (`$[0]` … `$[11]`: the body's order, no `json_each` rows). */
+const BLOCKS = RANGE.map((i) => `json_extract(body, '$[${i}]') AS v${i}`).join(', ');
+const SIZES = RANGE.map((i) => `COALESCE(length(CAST(v${i} AS BLOB)), 0) AS l${i}`).join(', ');
+/** Block i is kept while the running size of blocks 0..i stays within PREVIEW_BYTES (the first alone up to FIRST_BLOCK_BYTES): a prefix. */
+const KEPT = (i: number) => `v${i} IS NOT NULL AND (${RANGE.slice(0, i + 1).map((j) => `l${j}`).join(' + ')} <= ${PREVIEW_BYTES}${i === 0 ? ` OR l0 <= ${FIRST_BLOCK_BYTES}` : ''})`;
+/** The kept blocks joined as one JSON array's text. */
+const JOINED = `'[' || ${RANGE.map((i) => `CASE WHEN ${KEPT(i)} THEN ${i ? "',' || " : ''}v${i} ELSE '' END`).join(' || ')} || ']'`;
 
 /**
- * A block as a preview holds it: without the stored labels of page references (a page mention's,
- * a page link's, a subpage's: the web app names them from what the reader can see, review M8).
+ * The pages asked for (`?1`, a JSON id list): their access columns and body time only, read once
+ * (`AS MATERIALIZED`); the caller's (`?2`) rank once per distinct (ACL, space) of them, since a rank
+ * depends only on those columns (`rankOnPageSql`) and a database's rows nearly always share one
+ * (review M1, as moves.ts does). A trashed page is ranked like any other and left out after, so it
+ * costs what a page the caller cannot see costs. Only then, for each visible page, its body is read
+ * (by id) and its first blocks taken by index, kept while their running JSON size stays within
+ * PREVIEW_BYTES (plain expressions: a window or `json_each` would read a temporary row per block,
+ * review M1/M12): a page out of reach never has its body read or copied (re-review N1). With the
+ * body's own edit time (review M2).
  */
-function unlabelled(block: Block): Block {
-  const props = (block.type === 'subpage' || block.type === 'pageLink') && block.props ? (({ label: _label, ...rest }) => rest)(block.props as Record<string, unknown>) : block.props;
-  const content = Array.isArray(block.content)
-    ? (block.content as { type: string; props?: Record<string, unknown> }[]).map((c) =>
-        c.type === 'mention' && c.props?.kind === 'page' ? { ...c, props: (({ label: _label, ...rest }) => rest)(c.props) } : c,
-      )
-    : block.content;
-  return { ...block, props, content, children: [] } as Block;
-}
+const PREVIEWS_SQL = `
+WITH pg AS MATERIALIZED (
+  SELECT p.id, p.acl_id, p.space_kind, p.space_id, p.trashed_at, COALESCE(p.content_edited_at, p.created_at) AS edited_at
+  FROM pages p WHERE p.id IN (SELECT value FROM json_each(?1))
+),
+acc AS MATERIALIZED (SELECT t.acl_id, t.space_kind, t.space_id, ${rankOnPageSql('t', '?2')} AS r FROM (SELECT DISTINCT acl_id, space_kind, space_id FROM pg) t)
+SELECT json_object('previews', COALESCE(json_group_array(json_object('id', x.id, 'edited_at', x.edited_at, 'blocks', json(x.blocks))), json('[]'))) AS answer
+FROM (
+  SELECT pg.id, pg.edited_at,
+    (SELECT ${JOINED} FROM (SELECT *, ${SIZES} FROM (SELECT ${BLOCKS} FROM (SELECT COALESCE(b.content_json, '[]') AS body FROM pages b WHERE b.id = pg.id)))) AS blocks
+  FROM pg JOIN acc ON acc.acl_id = pg.acl_id AND acc.space_kind = pg.space_kind AND acc.space_id IS pg.space_id
+  -- One term, so the planner never checks the trash before the rank: a trashed page costs a hidden one's reads.
+  WHERE (acc.r > 0) + (pg.trashed_at IS NULL) = 2
+) x`;
 
-/** A block without its children (a column list: its columns' top blocks instead, in order). */
-function flat(block: Block): Block[] {
-  if (block.type === 'columnList') return (block.children ?? []).flatMap((col) => (col.children ?? []).map(unlabelled));
-  return [unlabelled(block)];
-}
-
-/** `block` with its inline text cut so its JSON fits in `room` bytes (a single block longer than the whole preview). */
-function shorten(block: Block, room: number): Block | null {
-  if (!Array.isArray(block.content)) return bytes(block) <= room ? block : null;
-  let keep = 1000;
-  while (keep > 0) {
-    let left = keep;
-    const content = (block.content as { type: string; text?: string }[]).flatMap((c) => {
-      if (left <= 0) return [];
-      if (c.type !== 'text' || typeof c.text !== 'string') return [c];
-      const text = c.text.slice(0, left);
-      left -= text.length;
-      return [{ ...c, text }];
-    });
-    const out = { ...block, content } as Block;
-    if (bytes(out) <= room) return out;
-    keep = Math.floor(keep / 2);
-  }
-  return null;
-}
-
-/** The blocks of a preview: whole blocks in order while they fit in PREVIEW_BYTES; a first block too long alone is shortened. */
-export function cutPreview(blocks: Block[]): Block[] {
-  const out: Block[] = [];
-  let used = 2; // the array's brackets
-  for (const b of blocks.flatMap(flat)) {
-    const size = bytes(b) + (out.length ? 1 : 0);
-    if (used + size > PREVIEW_BYTES) {
-      if (out.length === 0) {
-        const cut = shorten(b, PREVIEW_BYTES - used);
-        if (cut) out.push(cut);
-      }
-      break;
-    }
-    out.push(b);
-    used += size;
-  }
-  return out;
-}
-
-/** The previews of `ids` the caller may see, in the order asked. One D1 call. */
-export async function previewsBody(db: D1Database, me: { id: string }, ids: string[]): Promise<{ previews: PagePreview[] }> {
-  const unique = [...new Set(ids)];
-  if (unique.length === 0) return { previews: [] };
-  const r = await db
-    .prepare(
-      `SELECT p.id AS id,
-         (SELECT json_group_array(json(b.value)) FROM (
-            SELECT value, key, SUM(length(value)) OVER (ORDER BY CAST(key AS INTEGER)) AS run
-            FROM json_each(CASE WHEN json_valid(p.content_json) THEN p.content_json ELSE '[]' END)
-            ORDER BY CAST(key AS INTEGER) LIMIT ${PREVIEW_BLOCKS}) b
-          WHERE b.run <= ${PAGE_READ} OR (b.key = 0 AND length(b.value) <= ${FIRST_BLOCK_READ})) AS blocks
-       FROM pages p
-       WHERE p.id IN (SELECT value FROM json_each(?1)) AND p.trashed_at IS NULL AND p.kind <> 'database'
-         AND ${rankOnPageSql('p', '?2')} > 0`,
-    )
-    .bind(JSON.stringify(unique), me.id)
-    .all<{ id: string; blocks: string | null }>();
-  const found = new Map(r.results.map((row) => [row.id, row.blocks]));
-  const previews: PagePreview[] = [];
-  for (const id of unique) {
-    if (!found.has(id)) continue;
-    let blocks: Block[] = [];
-    try {
-      const parsed = JSON.parse(found.get(id) ?? '[]') as unknown;
-      blocks = Array.isArray(parsed) ? (parsed.filter((b) => b && typeof b === 'object' && typeof (b as Block).type === 'string') as Block[]) : [];
-    } catch {
-      blocks = [];
-    }
-    previews.push({ id, blocks: cutPreview(blocks) });
-  }
-  return { previews };
-}
-
-/** Mounted at /api/pages. */
 export const previews = new Hono<AppEnv>();
 
-previews.post('/previews', async (c) => {
+previews.post('/', async (c) => {
   const me = await requireUser(c);
   requireJson(c);
   const { ids } = await jsonBody(c, MAX_BODY);
-  if (!Array.isArray(ids) || ids.length > MAX_PREVIEW_IDS || !ids.every((x) => typeof x === 'string' && UUID.test(x))) fail(400, 'invalid_request');
-  return c.json(await previewsBody(c.env.DB, me, ids as string[]));
+  if (!Array.isArray(ids) || ids.length > MAX_PREVIEW_IDS || ids.some((id) => typeof id !== 'string' || !UUID.test(id))) fail(400, 'invalid_request');
+  const unique = [...new Set(ids as string[])];
+  if (unique.length === 0) return c.json({ previews: [] });
+  const row = await c.env.DB.prepare(PREVIEWS_SQL).bind(JSON.stringify(unique), me.id).first<{ answer: string }>();
+  return c.body(row?.answer ?? '{"previews":[]}', 200, { 'content-type': 'application/json; charset=UTF-8' });
 });

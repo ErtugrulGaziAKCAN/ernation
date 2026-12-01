@@ -32,7 +32,18 @@ export const TITLES = {
   tableDemo: 'Tablo denemesi',
   bigTable: 'Büyük tablo',
   galleryDemo: 'Galeri denemesi',
+  boardDemo: 'Pano denemesi',
+  projectSummary: 'Proje Özeti',
+  noAccessSummary: 'Erişimsiz Özet',
+  trashedSummary: 'Çöp Özeti',
+  elsewhere: 'Başka Sayfa',
+  calendarDemo: 'Takvim denemesi',
+  rowLayout: 'Satır düzeni',
+  lockedDb: 'Kilitli tablo',
+  forms: 'Form denemesi',
 } as const;
+/** The first row of "Satır düzeni" (Plan 5 Task 9): the row page of the layout screens. */
+export const LAYOUT_ROW = 'Tasarım incelemesi';
 export type PageKey = keyof typeof TITLES;
 
 /** The body of a menus page: a heading, a line to select, a line to paste on and one to type on. */
@@ -80,6 +91,42 @@ export type Seed = {
   galleryDemo: string;
   galleryViews: Record<'cover' | 'files' | 'small' | 'large' | 'noTitle' | 'grouped' | 'empty', string>;
   readonlyGallery: string;
+  /** Plan 5 Task 6: Görevler's board "Pano" (by Aşama) and list "Liste"; "Pano denemesi" with a view per board or list screen; Okuma Tablosu's board (the member views it). Changed by no screen. */
+  taskBoard: string;
+  taskList: string;
+  boardDemo: string;
+  boardViews: Record<'colored' | 'content' | 'cover' | 'large' | 'swimlanes' | 'hidden' | 'ungrouped' | 'listGrouped', string>;
+  readonlyBoard: string;
+  /**
+   * Plan 5 Task 10: "Proje Özeti" holds an inline database (Yol Haritası: a table view and a board
+   * view "Pano") and a linked view of Görevler; "Erişimsiz Özet" a linked view of a database in
+   * Kapalı Ekip (the member sees no access); "Çöp Özeti" an inline database in the trash; "Başka
+   * Sayfa" the block of Yol Haritası outside its page (the "Bağlantılı görünüme çevir" prompt).
+   * Changed by no screen.
+   */
+  projectSummary: string;
+  roadmap: string;
+  noAccessSummary: string;
+  trashedSummary: string;
+  elsewhere: string;
+  /**
+   * Plan 5 Task 13: Görevler's calendar "Takvim" by Bitiş (its rows dated in the month the sweep runs
+   * in: five on the 3rd, a 3-day range across a week's edge, two with none), and "Takvim denemesi"
+   * (the member may only view it) with a calendar per screen; changed by no screen.
+   */
+  taskCalendar: string;
+  calendarDemo: string;
+  calendarViews: Record<'month' | 'weekdays' | 'noDate', string>;
+  /** The month the calendar rows are in (`YYYY-MM`). */
+  calendarMonth: string;
+  /** Plan 5 Task 9: "Satır düzeni" (a row layout, a side and a center view) and its rows (the first is LAYOUT_ROW); "Kilitli tablo", locked. Changed by no screen. */
+  rowLayout: string;
+  layoutRows: string[];
+  layoutViews: Record<'side' | 'center', string>;
+  lockedDb: string;
+  /** Plan 5 Task 8: "Form denemesi" (the owner's, the member may view) and its form view "Talep formu": Durum required, "Neden?" shown when Durum is Engelli. */
+  forms: string;
+  formView: string;
 };
 
 const STATE = process.env.E2E_STATE ? join(__dirname, '..', '..', process.env.E2E_STATE) : join(__dirname, '..', '.state');

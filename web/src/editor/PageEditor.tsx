@@ -21,7 +21,7 @@ import { avatarColor } from '../ui/avatar-model';
 import { setEditorHost, type AnyEditor } from './actions';
 import { EditorSideMenu } from './BlockMenu';
 import { EditorPageContext } from './blocks/page-ref';
-import { caretRect, EditorPopups, type EditorPopup } from './EditorPopups';
+import { caretRect, ConversionStatus, EditorPopups, type EditorPopup } from './EditorPopups';
 import { MediaPanel } from './MediaPanel';
 import { MentionMenus } from './mention-menus';
 import { editorOptions } from './options';
@@ -201,6 +201,7 @@ function LiveEditor({ room, pageId, editable }: { room: Room; pageId: string; ed
       pageId,
       openMove: (blockId, anchor) => setPopup({ kind: 'move', blockId, anchor: anchorOr(anchor) as HTMLElement | DOMRect }),
       openPageLink: (blockId, anchor) => setPopup({ kind: 'pageLink', blockId, anchor: anchorOr(anchor) as HTMLElement | DOMRect }),
+      openLinkedView: (blockId, anchor) => setPopup({ kind: 'linkedView', blockId, anchor: anchorOr(anchor) as HTMLElement | DOMRect }),
       openBlockMenu: (blockId, anchor) => setPopup({ kind: 'blockMenu', blockId, anchor: anchorOr(anchor) as HTMLElement | DOMRect }),
       openDatePicker: () => setPopup({ kind: 'date', anchor: caretRect(ed) }),
       openToolbarMenu: (menu) => setPopup(menu),
@@ -211,7 +212,8 @@ function LiveEditor({ room, pageId, editable }: { room: Room; pageId: string; ed
 
   useBlockAnchor(editor as unknown as AnyEditor, synced);
 
-  // A subpage block is its page (F7): deleting it trashes the page, bringing it back restores it.
+  // A subpage block is its page (F7): deleting it trashes the page, bringing it back restores it;
+  // likewise an inline database's block, and a linked view block's link goes with it (Plan 5 Task 10).
   useEffect(() => watchSubpageBlocks(editor as unknown as AnyEditor), [editor]);
 
   // The other people on the page (Presence.tsx): the topbar's avatars and the ones beside their blocks.
@@ -258,6 +260,7 @@ function LiveEditor({ room, pageId, editable }: { room: Room; pageId: string; ed
           <SideMenuController sideMenu={EditorSideMenu} floatingUIOptions={FLOATING_LAYER} />
         </BlockNoteView>
         <EditorPopups editor={editor as unknown as AnyEditor} pageId={pageId} popup={popup} onClose={closePopup} />
+        <ConversionStatus />
         <MediaPanel editor={editor as unknown as AnyEditor} />
         {historyOpen && <HistoryPanel editor={editor as unknown as AnyEditor} onClose={() => closeHistory(pageId)} />}
       </EditorPageContext.Provider>

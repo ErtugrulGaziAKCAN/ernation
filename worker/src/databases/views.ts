@@ -221,7 +221,7 @@ export async function updateViews(
       `SELECT l.views, l.version, l.database_id, l.host_id, h.locked AS h_locked, h.trashed_at AS h_trashed, ${rankOnPageSql('h', '?2')} AS hr,
               dp.trashed_at AS d_trashed, ${rankOnPageSql('dp', '?2')} AS dr, d.schema, d.views_version
        FROM linked_views l JOIN pages h ON h.id = l.host_id JOIN pages dp ON dp.id = l.database_id JOIN databases d ON d.page_id = l.database_id
-       WHERE l.id = ?1`,
+       WHERE l.id = ?1 AND l.deleted_at IS NULL`,
     ).bind(linkId, by.id),
     d1.prepare(targetSchemasSql('(SELECT database_id FROM linked_views WHERE id = ?1)')).bind(linkId),
     d1.prepare(hiddenViewIdsSql('linked_views l', 'l.id = ?1', 'l.views', by.role)).bind(linkId, by.id),
@@ -245,7 +245,7 @@ export async function updateViews(
   const guard = `EXISTS (SELECT 1 FROM pages g WHERE g.id = ?4 AND g.trashed_at IS NULL AND g.locked = 0 AND ${rankOnPageSql('g', '?2')} >= ${EDIT})
     AND EXISTS (SELECT 1 FROM pages k WHERE k.id = ?5 AND k.kind = 'database' AND k.trashed_at IS NULL AND ${rankOnPageSql('k', '?2')} >= ${VIEW})`;
   const out = await d1.batch([
-    d1.prepare(`UPDATE linked_views SET views = ?3, version = version + 1, edited_at = ?6 WHERE id = ?1 AND database_id = ?5 AND ${guard}`)
+    d1.prepare(`UPDATE linked_views SET views = ?3, version = version + 1, edited_at = ?6 WHERE id = ?1 AND database_id = ?5 AND deleted_at IS NULL AND ${guard}`)
       .bind(linkId, by.id, JSON.stringify(r.views), l.host_id, l.database_id, now),
     // As for a database: the link's version moved to the next value only by the update above.
     d1.prepare(
@@ -293,9 +293,9 @@ export async function createLinkedView(d1: D1Database, by: Caller, input: NewLin
   const copyFrom = input.copy_from !== undefined && UUID.test(input.copy_from) ? input.copy_from : null;
   const linkHidden = (where: string) => hiddenViewIdsSql('linked_views l', where, 'l.views', by.role);
   const res = await d1.batch([
-    d1.prepare(`SELECT ${linkJsonSql('l')} AS j, l.database_id FROM linked_views l WHERE l.host_id = ?1 AND l.block_id = ?3`).bind(host, by.id, block),
+    d1.prepare(`SELECT ${linkJsonSql('l')} AS j, l.database_id, l.deleted_at FROM linked_views l WHERE l.host_id = ?1 AND l.block_id = ?3`).bind(host, by.id, block),
     d1.prepare(
-      `SELECT p.trashed_at, p.locked, ${rankOnPageSql('p', '?2')} AS r, (SELECT COUNT(*) FROM linked_views WHERE host_id = ?1) AS n FROM pages p WHERE p.id = ?1`,
+      `SELECT p.trashed_at, p.locked, ${rankOnPageSql('p', '?2')} AS r, (SELECT COUNT(*) FROM linked_views WHERE host_id = ?1 AND deleted_at IS NULL) AS n FROM pages p WHERE p.id = ?1`,
     ).bind(host, by.id),
     d1.prepare(
       `SELECT p.kind, p.trashed_at, ${rankOnPageSql('p', '?2')} AS r, d.schema, d.views FROM pages p JOIN databases d ON d.page_id = p.id WHERE p.id = ?1`,
@@ -312,15 +312,18 @@ export async function createLinkedView(d1: D1Database, by: Caller, input: NewLin
   const d = res[2]?.results[0] as { kind: string; trashed_at: number | null; r: number; schema: string; views: string } | undefined;
   if (!h || h.r <= 0 || h.trashed_at !== null || !d || d.kind !== 'database' || d.r < VIEW || d.trashed_at !== null) return refuse(404, 'page_not_found');
   // An existing link is answered unchanged, even on a host locked since (review M5).
-  const existing = res[0]?.results[0] as { j: string; database_id: string } | undefined;
-  if (existing) {
+  const existing = res[0]?.results[0] as { j: string; database_id: string; deleted_at: number | null } | undefined;
+  if (existing && existing.deleted_at === null) {
     // The block already shows another database: never answer with that one.
     if (existing.database_id !== database) return refuse(409, 'page_conflict');
     return ok(`{"link":${maskViewsIn(existing.j, idsOf(res[4]))}}`);
   }
+  if (existing && existing.database_id !== database) return refuse(409, 'page_conflict');
   if (h.r < EDIT) return refuse(403, 'forbidden');
   if (h.locked) return refuse(409, 'page_locked');
   if (h.n >= MAX_LINKED_VIEWS_PER_HOST) return refuse(400, 'linked_view_limit', { max: MAX_LINKED_VIEWS_PER_HOST });
+  // The block came back (undo, a cut pasted on its page; P5-R77): its own row lives again, settings and all.
+  if (existing) return reviveLink(d1, by, input, idsOf(res[4]));
 
   const schema = parseSchema(d.schema);
   const types = typesOf(database, schema, res[5]);
@@ -338,7 +341,7 @@ export async function createLinkedView(d1: D1Database, by: Caller, input: NewLin
   const now = Date.now();
   const guard = `EXISTS (SELECT 1 FROM pages g WHERE g.id = ?1 AND g.trashed_at IS NULL AND g.locked = 0 AND ${rankOnPageSql('g', '?2')} >= ${EDIT})
     AND EXISTS (SELECT 1 FROM pages k WHERE k.id = ?4 AND k.kind = 'database' AND k.trashed_at IS NULL AND ${rankOnPageSql('k', '?2')} >= ${VIEW})
-    AND (SELECT COUNT(*) FROM linked_views WHERE host_id = ?1) < ${MAX_LINKED_VIEWS_PER_HOST}`;
+    AND (SELECT COUNT(*) FROM linked_views WHERE host_id = ?1 AND deleted_at IS NULL) < ${MAX_LINKED_VIEWS_PER_HOST}`;
   const out = await d1.batch([
     d1.prepare(
       `INSERT OR IGNORE INTO linked_views (id, host_id, block_id, database_id, views, version, created_by, created_at, edited_at)
@@ -353,4 +356,70 @@ export async function createLinkedView(d1: D1Database, by: Caller, input: NewLin
   const made = out[2]?.results[0] as { j: string; database_id: string } | undefined;
   if (!made || made.database_id !== database) return refuse(409, 'page_conflict');
   return ok(`{"link":${maskViewsIn(made.j, idsOf(out[3]))}}`);
+}
+
+/** The guard of a link's host for writes: live, unlocked, `edit` for caller ?2. */
+const hostEditSql = (host: string) =>
+  `EXISTS (SELECT 1 FROM pages g WHERE g.id = ${host} AND g.trashed_at IS NULL AND g.locked = 0 AND ${rankOnPageSql('g', '?2')} >= ${EDIT})`;
+
+/**
+ * A soft-deleted link whose block came back (createLinkedView, P5-R77): `deleted_at` cleared, its
+ * views as they were, one 'schema' change on the host. The caller's rights were checked; the
+ * batch guards them again with the live-link limit. Answers `{ link }`.
+ */
+async function reviveLink(d1: D1Database, by: Caller, input: NewLink, unseen: ReadonlySet<string>): Promise<DbResult<string>> {
+  const { host, block, database } = input;
+  const now = Date.now();
+  const guard = `${hostEditSql('?1')}
+    AND EXISTS (SELECT 1 FROM pages k WHERE k.id = ?4 AND k.kind = 'database' AND k.trashed_at IS NULL AND ${rankOnPageSql('k', '?2')} >= ${VIEW})
+    AND (SELECT COUNT(*) FROM linked_views WHERE host_id = ?1 AND deleted_at IS NULL) < ${MAX_LINKED_VIEWS_PER_HOST}`;
+  const out = await d1.batch([
+    d1.prepare(
+      insertChangesSql(
+        `SELECT p.id AS page_id, 'schema' AS kind, p.acl_id, ?2 AS actor_id, ?5 AS at FROM pages p
+         WHERE p.id = ?1 AND ${guard} AND EXISTS (SELECT 1 FROM linked_views WHERE host_id = ?1 AND block_id = ?3 AND deleted_at IS NOT NULL)`,
+        by,
+      ),
+    ).bind(host, by.id, block, database, now),
+    d1.prepare(`UPDATE linked_views SET deleted_at = NULL, edited_at = ?5 WHERE host_id = ?1 AND block_id = ?3 AND database_id = ?4 AND deleted_at IS NOT NULL AND ${guard}`)
+      .bind(host, by.id, block, database, now),
+    d1.prepare(`SELECT ${linkJsonSql('l')} AS j, l.deleted_at FROM linked_views l WHERE l.host_id = ?1 AND l.block_id = ?3`).bind(host, by.id, block),
+  ]);
+  const made = out[2]?.results[0] as { j: string; deleted_at: number | null } | undefined;
+  if (!made || made.deleted_at !== null) return refuse(409, 'page_conflict');
+  return ok(`{"link":${maskViewsIn(made.j, unseen)}}`);
+}
+
+/**
+ * DELETE /api/linked-views/:id (Workspace.deleteLinkedView, Plan 5 Task 10, F15, P5-R77): a linked
+ * view block deleted in the editor soft-deletes its own row: only the row of block `at.block` on
+ * page `at.host` (a pasted copy naming another page's link deletes nothing). Needs `edit` on the
+ * host (unlocked, live); no such live row, or a host the caller cannot see → 404 page_not_found.
+ * Logs one 'schema' change on the host. One D1 call. Answers `{ ok: true }`.
+ */
+export async function deleteLinkedView(d1: D1Database, by: Caller, linkId: string, at: { block: string; host: string }): Promise<DbResult<string>> {
+  if (!UUID.test(linkId) || !UUID.test(at.host)) return refuse(404, 'page_not_found');
+  const now = Date.now();
+  const mine = `l.id = ?1 AND l.block_id = ?4 AND l.host_id = ?5 AND l.deleted_at IS NULL`;
+  const res = await d1.batch([
+    d1.prepare(`SELECT h.trashed_at, h.locked, ${rankOnPageSql('h', '?2')} AS hr FROM linked_views l JOIN pages h ON h.id = l.host_id WHERE ${mine}`)
+      .bind(linkId, by.id, now, at.block, at.host),
+    // The change first: it reads the link the update below marks.
+    d1.prepare(
+      insertChangesSql(
+        `SELECT p.id AS page_id, 'schema' AS kind, p.acl_id, ?2 AS actor_id, ?3 AS at FROM linked_views l JOIN pages p ON p.id = l.host_id
+         WHERE ${mine} AND ${hostEditSql('l.host_id')}`,
+        by,
+      ),
+    ).bind(linkId, by.id, now, at.block, at.host),
+    d1.prepare(
+      `UPDATE linked_views SET deleted_at = ?3 WHERE id IN (SELECT l.id FROM linked_views l WHERE ${mine} AND ${hostEditSql('l.host_id')})`,
+    ).bind(linkId, by.id, now, at.block, at.host),
+  ]);
+  const h = res[0]?.results[0] as { trashed_at: number | null; locked: number; hr: number } | undefined;
+  if (!h || h.hr <= 0 || h.trashed_at !== null) return refuse(404, 'page_not_found');
+  if (h.hr < EDIT) return refuse(403, 'forbidden');
+  if (h.locked) return refuse(409, 'page_locked');
+  if ((res[2]?.meta.changes ?? 0) === 0) return refuse(409, 'page_conflict');
+  return ok('{"ok":true}');
 }

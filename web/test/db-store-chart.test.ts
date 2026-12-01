@@ -24,6 +24,7 @@ const views = [
   { id: 'c1', name: 'Grafik', type: 'chart', group_by: { property: 'sel' }, sub_group_by: { property: 'sel' }, chart: { kind: 'bar_v', y: { fn: 'sum', property: 'twice' } } },
   { id: 'k1', name: 'Takvim', type: 'calendar', calendar: { date_property: 'later' } },
   { id: 't1', name: 'Tablo', type: 'table' },
+  { id: 'f1', name: 'Talep formu', type: 'form' },
 ];
 const info = (): DatabaseInfo => ({
   id: DB, title: 'Görevler', icon: null, level: 'full', locked: false, schema: SCHEMA, views: views as never, version: 1, schema_version: 1, inline: false, layout: {}, views_version: 1,
@@ -94,5 +95,21 @@ describe('db-store with a chart view', () => {
     const byId = new Map(store.getState().views.map((v) => [v.id, v]));
     expect(byId.get('k1')!.calendar.date_property).toBe('later');
     expect(byId.get('c1')!.chart!.y).toEqual({ fn: 'sum', property: 'twice' });
+  });
+
+  it('a form view runs no row query; switching to a table reads its rows (Task 8 review M6)', async () => {
+    const { store, deps } = harness('f1');
+    store.start();
+    await flush();
+    expect(bodies(deps.query)).toEqual([]);
+    expect(store.getState()).toMatchObject({ status: 'ready', rows: [], total: 0 });
+    expect(store.getState().view!.type).toBe('form');
+    // A live notice reads nothing either.
+    await store.refresh();
+    await flush();
+    expect(bodies(deps.query)).toEqual([]);
+    store.setViewId('t1');
+    await flush();
+    expect(bodies(deps.query).at(-1)!.view_id).toBe('t1');
   });
 });

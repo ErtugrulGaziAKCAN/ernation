@@ -16,6 +16,7 @@ import { files, recountFilesBytes } from './files/routes';
 import { history } from './history/routes';
 import { thinHistory } from './history/thin';
 import { CRON_SUBREQUESTS, cronD1Calls } from './cron-budget';
+import { cleanupLinkedViews, isCleanupDay } from './databases/linked-cleanup';
 import { pages, tree } from './pages/routes';
 import { previews } from './pages/previews';
 import { purgeTrash } from './pages/write';
@@ -71,8 +72,8 @@ app.route('/api/invites', invites);
 app.route('/api/signups', signups);
 app.route('/api/workspace', workspace);
 app.route('/api/teamspaces', teamspaces);
+app.route('/api/pages/previews', previews);
 app.route('/api/pages', shares);
-app.route('/api/pages', previews);
 app.route('/api/pages', pages);
 app.route('/api/pages', content);
 app.route('/api/pages', history);
@@ -145,7 +146,8 @@ export default {
    * (queued; as many rooms a run as the 50 subrequests leave after every other job's D1 calls and
    * one Files call per shard, the rest by the next runs), recounts the file quota `files_bytes`
    * and each shard's bytes from the `files` rows (a drift from a failed rollback lasts a day at
-   * most), and thins version history while D1 is above 70 % of its size limit (history/thin.ts).
+   * most), and thins version history while D1 is above 70 % of its size limit (history/thin.ts);
+   * on Mondays it deletes linked views whose block left its host's body (databases/linked-cleanup.ts).
    * The room purge runs after the others, so their D1 calls are spent when it takes its share.
    * Each purge runs on its own: one failing is logged and the others still run; the run then
    * fails so the dashboard shows it.
@@ -161,6 +163,8 @@ export default {
       ['desktop handoffs', () => purgeDesktopHandoffs(env.DB, now)],
       ['files quota', () => recountFilesBytes(env.DB)],
       ['history thinning', () => thinHistory(env.DB, now)],
+      // Weekly (Mondays): linked views whose block left its host's body (F15).
+      ['linked views', () => (isCleanupDay(now) ? cleanupLinkedViews(env, now) : Promise.resolve(0))],
     ] as const;
     const first = await Promise.allSettled(purges.map(([, run]) => run()));
     const last = await Promise.allSettled([drainRoomPurges(env, now, CRON_SUBREQUESTS - (cronD1Calls() - DRAIN_D1_CALLS))]);

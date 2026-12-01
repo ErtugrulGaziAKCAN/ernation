@@ -1,8 +1,9 @@
-import type { Block, FullView, Schema } from '@ernation/shared';
-import { useEffect, useState } from 'react';
-import type { DbRow, PagePreview } from '../../api';
+import type { FullView, Schema } from '@ernation/shared';
+import { useMemo } from 'react';
+import { api, type DbRow } from '../../api';
 import { mediaSrc } from '../../editor/media-url';
 import { coverImage, coverStyle } from '../../page/covers';
+import { createPreviewLoader, usePreviewLoader, type PreviewLoader } from '../board/card-preview';
 
 // What a gallery card shows above its title (Plan 5 Task 12, F12, the view's "Kart önizlemesi"):
 // - "Sayfa kapağı": the row page's cover (`row.cover`): an uploaded image through /api/files (the
@@ -10,7 +11,8 @@ import { coverImage, coverStyle } from '../../page/covers';
 // - "Dosyalar ve medya": the first image of the row's own files value (`files_property`, null = the
 //   first files property), a PDF or another file skipped; only /api/files addresses and https;
 // - "Sayfa içeriği": the page's first blocks, from one batched POST /api/pages/previews per window
-//   of cards (createPreviewCache), which answers only the pages the reader may see;
+//   of cards (Task 6's endpoint and loader, `useCardPreviews`), which answers only the pages the
+//   reader may see;
 // - "Yok": nothing.
 
 export type PreviewSource = { kind: 'image'; url: string } | { kind: 'fill'; background: string } | { kind: 'content'; pageId: string } | null;
@@ -60,116 +62,16 @@ export function galleryPreviewSrc(row: DbRow, settings: Pick<FullView['gallery']
   }
 }
 
-/** Ids one previews call takes (the Worker's MAX_PREVIEW_IDS). */
-export const PREVIEW_BATCH = 50;
-/** Cards asked for while a window settles go in one call this long after the last ask. */
-export const PREVIEW_DELAY_MS = 120;
-/** Previews kept (oldest dropped first). */
-const PREVIEW_KEEP = 1000;
-/** A failed call's pages are asked again only after this long (review M1): not on every scroll, not never. */
-export const PREVIEW_RETRY_MS = 30_000;
-
-export type PreviewCache = {
-  /** The cards drawn now: those without a preview for their `edited_at` are asked in the next batch. */
-  want(cards: readonly { id: string; edited_at: number }[]): void;
-  /** A card's blocks for `edited_at`: undefined while not read yet, [] for an empty or unseen page. */
-  get(id: string, editedAt: number): Block[] | undefined;
-  subscribe(listener: () => void): () => void;
-  dispose(): void;
-};
-
 /**
- * Card previews read in batches: every `want` within PREVIEW_DELAY_MS goes into one POST (calls of
- * PREVIEW_BATCH ids), kept per page and `edited_at`, so a card is read again only once its page
- * changed. A page the answer leaves out (out of reach) keeps an empty preview. A failed call keeps
- * nothing: its pages are asked again by a `want` once PREVIEW_RETRY_MS has passed, so a failing
- * server is not asked on every scroll and a passing blip does not blank the cards for good.
+ * The gallery's content previews (P5-R74): Task 6's loader over Task 6's POST /api/pages/previews,
+ * the same as the board's. One batched call per window of cards (≤ 50 ids, the endpoint's byte caps),
+ * read again only when the row's edit time moves (once more shortly after a write, the loader's
+ * recheck); a page the answer leaves out previews as empty. The loader keeps no timer or listener
+ * of its own beyond a call in flight, so React StrictMode's effect replay leaves it working (review
+ * I2): it is made once per mount and redraws the gallery on every answer.
  */
-export function createPreviewCache(fetch: (ids: string[]) => Promise<{ previews: PagePreview[] }>): PreviewCache {
-  const kept = new Map<string, Block[]>();
-  /** The `edited_at` each queued or pending page is read for. */
-  const queued = new Map<string, number>();
-  const pending = new Set<string>();
-  /** Pages of a failed call: when they may be asked again. */
-  const failed = new Map<string, number>();
-  const listeners = new Set<() => void>();
-  let timer: ReturnType<typeof setTimeout> | null = null;
-  let disposed = false;
-  const key = (id: string, editedAt: number) => `${id}\u0000${editedAt}`;
-  const keep = (k: string, blocks: Block[]) => {
-    kept.delete(k);
-    kept.set(k, blocks);
-    if (kept.size > PREVIEW_KEEP) kept.delete(kept.keys().next().value!);
-  };
-  const emit = () => {
-    for (const l of [...listeners]) l();
-  };
-  const flush = () => {
-    timer = null;
-    const batch = [...queued];
-    queued.clear();
-    for (let i = 0; i < batch.length; i += PREVIEW_BATCH) {
-      const part = batch.slice(i, i + PREVIEW_BATCH);
-      for (const [id, at] of part) pending.add(key(id, at));
-      void fetch(part.map(([id]) => id))
-        .then(
-          (r) => new Map(r.previews.map((p) => [p.id, p.blocks])),
-          () => null,
-        )
-        .then((got) => {
-          const retryAt = Date.now() + PREVIEW_RETRY_MS;
-          for (const [id, at] of part) {
-            pending.delete(key(id, at));
-            if (got === null) failed.set(key(id, at), retryAt);
-            else keep(key(id, at), Array.isArray(got.get(id)) ? got.get(id)! : []);
-          }
-          if (!disposed) emit();
-        });
-    }
-  };
-  return {
-    want(cards) {
-      if (disposed) return;
-      for (const c of cards) {
-        const k = key(c.id, c.edited_at);
-        if (kept.has(k) || pending.has(k) || (failed.get(k) ?? 0) > Date.now()) continue;
-        failed.delete(k);
-        queued.set(c.id, c.edited_at);
-      }
-      if (queued.size === 0) return;
-      if (timer) clearTimeout(timer);
-      timer = setTimeout(flush, PREVIEW_DELAY_MS);
-    },
-    get: (id, editedAt) => kept.get(key(id, editedAt)),
-    subscribe(listener) {
-      listeners.add(listener);
-      return () => listeners.delete(listener);
-    },
-    dispose() {
-      disposed = true;
-      if (timer) clearTimeout(timer);
-      listeners.clear();
-    },
-  };
-}
-
-/**
- * A previews cache for as long as the component is mounted: made in an effect and disposed in its
- * cleanup, so React StrictMode's replay (mount, cleanup, mount) ends with a live cache rather than
- * a disposed one that never asks (review I2). Null until the first effect ran; a change of it
- * redraws, and so does every answer.
- */
-export function usePreviewCache(fetch: (ids: string[]) => Promise<{ previews: PagePreview[] }>): PreviewCache | null {
-  const [cache, setCache] = useState<PreviewCache | null>(null);
-  const [, setTick] = useState(0);
-  useEffect(() => {
-    const made = createPreviewCache(fetch);
-    const off = made.subscribe(() => setTick((t) => t + 1));
-    setCache(made);
-    return () => {
-      off();
-      made.dispose();
-    };
-  }, [fetch]);
-  return cache;
+export function useCardPreviews(fetch: (ids: string[]) => Promise<{ id: string; edited_at?: number; blocks: unknown[] }[]> = api.pagePreviews): PreviewLoader {
+  const loader = useMemo(() => createPreviewLoader({ fetch }), [fetch]);
+  usePreviewLoader(loader);
+  return loader;
 }

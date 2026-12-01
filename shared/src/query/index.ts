@@ -5,6 +5,8 @@ export * from './types';
 export { RELATIVE_DAYS, type RelativeDay, type WeekStart } from '../database/dates';
 export { groupSlice, pagePerGroup, runQuery, validateQuery, type QueryCheck } from './run';
 export { cursorJson, encodeCursor } from './cursor';
+// The order of a view's sorts, for a client placing a changed row where the sort puts it (a sorted board, Plan 5 Task 6).
+export { rowComparator } from './sort';
 export { matchesSearch, searcher, shownValue } from './search';
 export { calculate, calculateAll } from './calculate';
 export { groupChange, MAX_MOVES, STATUS_GROUP_PREFIX, type GroupChange, type RowMove } from './moves';

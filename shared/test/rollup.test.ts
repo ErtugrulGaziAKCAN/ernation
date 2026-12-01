@@ -62,9 +62,9 @@ describe('rollup over 5 related values', () => {
     expect(run('latest_date', PROPS.date, dates)).toEqual({ t: 'date', v: { start: '2026-11-20', end: null, tz: null } });
     expect(run('date_range', PROPS.date, dates)).toEqual(n(19));
     expect(run('count_values', PROPS.date, dates)).toEqual(n(4));
-    // created_time values are epoch ms.
+    // created_time values are epoch ms: instants, kept in the rollup's zone (P5-R75).
     const times = [Date.parse('2026-11-02T10:00:00Z'), Date.parse('2026-11-04T10:00:00Z')];
-    expect(run('earliest_date', PROPS.created_time, times)).toEqual({ t: 'date', v: { start: '2026-11-02T10:00', end: null, tz: null } });
+    expect(run('earliest_date', PROPS.created_time, times)).toEqual({ t: 'date', v: { start: '2026-11-02T13:00', end: null, tz: 'Europe/Istanbul' } });
     expect(run('date_range', PROPS.created_time, times)).toEqual(n(2));
   });
 

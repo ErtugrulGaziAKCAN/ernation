@@ -1,7 +1,7 @@
-import type { Block, PropertyDef, Schema } from '@ernation/shared';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import type { DbRow, PagePreview } from '../src/api';
-import { createPreviewCache, galleryPreviewSrc, PREVIEW_DELAY_MS, PREVIEW_RETRY_MS } from '../src/database/gallery/gallery-preview';
+import type { PropertyDef, Schema } from '@ernation/shared';
+import { describe, expect, it } from 'vitest';
+import type { DbRow } from '../src/api';
+import { galleryPreviewSrc } from '../src/database/gallery/gallery-preview';
 
 // The gallery's card previews (Plan 5 Task 12, F12): what a card shows above its title, and one
 // batched previews request for the cards of a window.
@@ -42,71 +42,5 @@ describe('galleryPreviewSrc', () => {
   it('none returns null; content names the page', () => {
     expect(galleryPreviewSrc(row({ cover: 'color:red' }), { preview: 'none', files_property: null }, schema)).toBeNull();
     expect(galleryPreviewSrc(row(), { preview: 'content', files_property: null }, schema)).toEqual({ kind: 'content', pageId: P });
-  });
-});
-
-describe('createPreviewCache', () => {
-  beforeEach(() => vi.useFakeTimers());
-  afterEach(() => vi.useRealTimers());
-  const para = (text: string): Block => ({ id: text, type: 'paragraph', props: {}, content: [{ type: 'text', text, styles: {} }], children: [] }) as Block;
-  const ids = (n: number, from = 0) => Array.from({ length: n }, (_, i) => ({ id: `p${from + i}`, edited_at: 1 }));
-
-  it('content mode asks one previews batch for the visible cards', async () => {
-    const calls: string[][] = [];
-    const fetch = vi.fn(async (list: string[]) => {
-      calls.push(list);
-      return { previews: list.filter((id) => id !== 'p3').map((id): PagePreview => ({ id, blocks: [para(id)] })) };
-    });
-    const cache = createPreviewCache(fetch);
-    const seen = vi.fn();
-    cache.subscribe(seen);
-    // A window drawn, then drawn again while scrolling: one request.
-    cache.want(ids(20));
-    cache.want(ids(30));
-    expect(cache.get('p0', 1)).toBeUndefined();
-    await vi.runAllTimersAsync();
-    expect(calls).toEqual([ids(30).map((x) => x.id)]);
-    expect(cache.get('p0', 1)).toEqual([para('p0')]);
-    // A page the reader cannot see is absent from the answer: an empty preview, not asked again.
-    expect(cache.get('p3', 1)).toEqual([]);
-    expect(seen).toHaveBeenCalled();
-    cache.want(ids(30));
-    await vi.runAllTimersAsync();
-    expect(calls).toHaveLength(1);
-    // An edited page (newer edited_at) is asked again; more than 50 cards go in calls of 50.
-    cache.want([{ id: 'p0', edited_at: 2 }, ...ids(60, 100)]);
-    await vi.runAllTimersAsync();
-    expect(calls.slice(1).map((c) => c.length)).toEqual([50, 11]);
-    cache.dispose();
-  });
-});
-
-describe('createPreviewCache after a failed call (review M1)', () => {
-  beforeEach(() => vi.useFakeTimers());
-  afterEach(() => vi.useRealTimers());
-
-  it('leaves the cards unread and asks again once PREVIEW_RETRY_MS has passed, not on every scroll', async () => {
-    let fail = true;
-    const fetch = vi.fn(async (list: string[]) => {
-      if (fail) throw new Error('503');
-      return { previews: list.map((id): PagePreview => ({ id, blocks: [] })) };
-    });
-    const cache = createPreviewCache(fetch);
-    cache.want([{ id: 'a', edited_at: 1 }]);
-    await vi.runOnlyPendingTimersAsync();
-    expect(fetch).toHaveBeenCalledTimes(1);
-    expect(cache.get('a', 1)).toBeUndefined();
-    // Scrolling right after: not asked again.
-    cache.want([{ id: 'a', edited_at: 1 }]);
-    await vi.advanceTimersByTimeAsync(PREVIEW_DELAY_MS * 2);
-    expect(fetch).toHaveBeenCalledTimes(1);
-    // After the back-off: asked again, and kept.
-    fail = false;
-    await vi.advanceTimersByTimeAsync(PREVIEW_RETRY_MS);
-    cache.want([{ id: 'a', edited_at: 1 }]);
-    await vi.advanceTimersByTimeAsync(PREVIEW_DELAY_MS * 2);
-    expect(fetch).toHaveBeenCalledTimes(2);
-    expect(cache.get('a', 1)).toEqual([]);
-    cache.dispose();
   });
 });
