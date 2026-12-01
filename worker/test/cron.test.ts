@@ -4,7 +4,7 @@ import { beforeAll, expect, it } from 'vitest';
 import worker from '../src/index';
 import { purgeTrash } from '../src/pages/write';
 import { room, type PageRoom } from '../src/rooms/page-room';
-import { bootstrapOwner, type Who } from './helpers';
+import { bootstrapOwner, countingEnv, type Who } from './helpers';
 
 // The daily cron also drops auth leftovers: expired sessions and login backoff
 // rows quiet for over a day (no lockout running), so neither table only grows.
@@ -162,41 +162,6 @@ it('counts every subrequest of a run against the free plan’s 50: the room purg
   expect(left).toBe(60 - n.rooms);
   await env.DB.batch([env.DB.prepare('DELETE FROM room_purge_queue'), env.DB.prepare('DELETE FROM file_shards WHERE shard > 0')]);
 });
-
-/** The cron's bindings with every subrequest counted: D1 calls, room RPCs and Files RPCs. */
-function countingEnv(real: Record<string, unknown> & { DB: D1Database; PAGE_ROOM: DurableObjectNamespace; FILES: DurableObjectNamespace }) {
-  const n = { d1: 0, rooms: 0, files: 0 };
-  const stmt = (s: D1PreparedStatement): D1PreparedStatement => {
-    const bind = s.bind.bind(s);
-    for (const k of ['run', 'all', 'first', 'raw'] as const) {
-      const f = (s[k] as (...a: unknown[]) => unknown).bind(s);
-      Object.assign(s, { [k]: (...a: unknown[]) => (n.d1++, f(...a)) });
-    }
-    return Object.assign(s, { bind: (...v: unknown[]) => stmt(bind(...v)) });
-  };
-  const DB = new Proxy(real.DB, {
-    get(t, k) {
-      if (k === 'prepare') return (sql: string) => stmt(t.prepare(sql));
-      if (k === 'batch' || k === 'exec') return (...a: unknown[]) => (n.d1++, (t[k] as (...x: unknown[]) => unknown).apply(t, a));
-      const v = Reflect.get(t, k);
-      return typeof v === 'function' ? v.bind(t) : v;
-    },
-  });
-  const ns = (target: DurableObjectNamespace, key: 'rooms' | 'files') =>
-    new Proxy(target, {
-      get(t, k) {
-        if (k === 'get') {
-          return (id: DurableObjectId) => {
-            const stub = t.get(id) as unknown as Record<string, (...a: unknown[]) => unknown>;
-            return new Proxy(stub, { get: (s, m) => (...a: unknown[]) => (n[key]++, s[m as string]!(...a)) });
-          };
-        }
-        const v = Reflect.get(t, k);
-        return typeof v === 'function' ? v.bind(t) : v;
-      },
-    });
-  return { counted: { ...real, DB, PAGE_ROOM: ns(real.PAGE_ROOM, 'rooms'), FILES: ns(real.FILES, 'files') }, n };
-}
 
 it('the Worker entry exports only its handler and its Durable Object classes (workerd refuses any other export)', async () => {
   const mod = await import('../src/index');

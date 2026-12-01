@@ -7,7 +7,9 @@ import { changesBody } from '../changes';
 import { treeBody, trashBody } from './tree';
 import { sendPageMeta } from '../rooms/page-room';
 import { appendCopyBlock, type DuplicateAnswer } from './duplicate';
-import { createPage, deleteFavorite, movePage, pageDetail, patchPage, putFavorite, restorePage, trashPage } from './write';
+import { createPage, deleteFavorite, movePage, pageDetail, patchPage, purgePage, putFavorite, restorePage, trashPage } from './write';
+import { drainRoomPurges } from '../rooms/purge';
+import { CRON_SUBREQUESTS } from '../cron-budget';
 import { getProperties, patchProperties } from '../databases/routes';
 import { unwrap } from '../databases/result';
 import { callerOf, workspace } from '../databases/stub';
@@ -97,6 +99,25 @@ tree.get('/tree', async (c) => {
   return jsonText(c, await treeBody(c.env.DB, me.id, me.role));
 });
 tree.get('/trash', async (c) => jsonText(c, await trashBody(c.env.DB, (await requireUser(c)).id)));
+
+/** D1 calls "Kalıcı olarak sil" makes before it drains: the session lookup and the purge batch. */
+export const PURGE_D1_CALLS = 2;
+/**
+ * DELETE /api/trash/:id ("Kalıcı olarak sil", purgePage). The rooms and file chunks of the deleted
+ * pages are drained at once, with what the free plan's 50 subrequests (CRON_SUBREQUESTS: the
+ * limit is per invocation, a request's as a cron run's) leave after the two D1
+ * calls (all 8 Files shards and the rooms; drainRoomPurges); the rest stays queued for the cron.
+ * A failing drain is logged and leaves the queue to the cron: the pages are deleted either way.
+ */
+tree.delete('/trash/:id', async (c) => {
+  const { pages: deleted, queuedAt } = await purgePage(c.env.DB, await requireUser(c), c.req.param('id'));
+  try {
+    await drainRoomPurges(c.env, queuedAt, CRON_SUBREQUESTS - PURGE_D1_CALLS, queuedAt);
+  } catch (e) {
+    console.error('PURGE_DRAIN_FAILED', e);
+  }
+  return c.json({ ok: true, pages: deleted });
+});
 tree.get('/changes', async (c) => {
   const me = await requireUser(c);
   const n = Number(c.req.query('since') ?? 0);

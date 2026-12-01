@@ -16,13 +16,15 @@ export const DRAIN_D1_CALLS = 2;
  * `subrequests` is what this run may spend (the free plan allows 50 an invocation, shared by
  * every cron job: index.ts passes what the others leave): its own D1 calls (DRAIN_D1_CALLS), one
  * Files call per shard, and one call per room, so the rooms taken are what remains.
+ * `queuedAt` takes only the rows queued at that moment: "Kalıcı olarak sil" (pages/routes.ts)
+ * drains what it just deleted, as far as its own request's subrequests reach.
  */
-export async function drainRoomPurges(env: Env, now: number, subrequests = 50): Promise<number> {
+export async function drainRoomPurges(env: Env, now: number, subrequests = 50, queuedAt: number | null = null): Promise<number> {
   const [queue, used] = await env.DB.batch([
     env.DB.prepare(
-      `SELECT page_id FROM room_purge_queue WHERE queued_at <= ?1 ORDER BY queued_at
+      `SELECT page_id FROM room_purge_queue WHERE queued_at <= ?1 AND (?3 IS NULL OR queued_at = ?3) ORDER BY queued_at
        LIMIT max(0, ?2 - max(1, (SELECT COUNT(*) FROM file_shards)))`,
-    ).bind(now, subrequests - DRAIN_D1_CALLS),
+    ).bind(now, subrequests - DRAIN_D1_CALLS, queuedAt),
     env.DB.prepare('SELECT shard FROM file_shards ORDER BY shard'),
   ]);
   const rows = queue!.results as { page_id: string }[];

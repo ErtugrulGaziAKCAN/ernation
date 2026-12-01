@@ -127,6 +127,8 @@ export const ERRORS = {
   invalid_parent: 'Geçersiz üst sayfa.',
   page_locked: 'Sayfa kilitli; önce kilidi açın.',
   parent_trashed: 'Üst sayfa çöp kutusunda; önce onu geri yükleyin.',
+  not_in_trash: 'Bu sayfa çöp kutusunda değil.',
+  purge_too_large: 'Kalıcı olarak silmek için çok büyük: en çok {max} sayfa ya da satır. Çöp kutusu onu 30 gün sonra kendiliğinden siler.',
   position_full: 'Bu konuma daha fazla sayfa eklenemez; başka bir yere ekleyin.',
   rows_not_supported: 'Veritabanı satırlarını taşımak ve veritabanına sayfa taşımak henüz desteklenmiyor.',
   invalid_title: 'Geçersiz başlık.',
