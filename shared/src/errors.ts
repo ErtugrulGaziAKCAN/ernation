@@ -196,6 +196,11 @@ export const ERRORS = {
   // In-view search and row moves (shared/src/query, worker/src/databases/query.ts and moves.ts)
   group_not_writable: 'Bu gruba taşımak için “{property}” alanı elle değiştirilebilir olmalı.',
   invalid_search: 'Arama metni en çok 200 karakter olabilir.',
+  // Form views (shared/src/views/form.ts, worker/src/databases/forms.ts)
+  not_a_form: 'Bu görünüm bir form değil.',
+  form_required: '“{property}” sorusu zorunlu.',
+  form_unknown_question: '“{property}” bu formun sorularından biri değil.',
+  form_rate_limited: 'Çok fazla yanıt gönderildi. Biraz sonra yeniden deneyin.',
 
   // Files and link previews
   file_too_large: 'Dosya çok büyük (en çok {max} MB).',

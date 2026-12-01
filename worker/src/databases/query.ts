@@ -277,6 +277,26 @@ function relatedTitles(schema: Schema, rows: { values: Record<string, unknown> }
   return out;
 }
 
+/**
+ * The databases of relations the reader's schema leaves unnamed (they cannot see the database) that
+ * still hold a related row the reader sees in `rows` (Plan 5 Task 9, F19): property id → database
+ * id, so a row page can read those rows (POST /api/databases/:id/rows/read). Nothing new leaks: the
+ * reader learns that id by opening the related row (its read names its database). Null when none.
+ */
+function seenTargets(store: DbCacheStore, full: Schema, masked: Schema, rows: { values: Record<string, unknown> }[]): Record<string, string> | null {
+  let out: Record<string, string> | null = null;
+  for (const p of full.properties) {
+    if (p.type !== 'relation') continue;
+    const m = masked.properties.find((x) => x.id === p.id);
+    if (m?.type !== 'relation' || m.config.target === p.config.target) continue;
+    // Only a row the reader sees that the cache holds as one of that database's (a stale id left by
+    // a retarget or an import never names a database, review m1).
+    const target = p.config.target;
+    if (rows.some((r) => strings(r.values[p.id]).some((id) => store.findRow(id)?.db.id === target))) (out ??= {})[p.id] = target;
+  }
+  return out;
+}
+
 /** The value toAgentValue reads for a property (page columns for titles, ids, times and authors). */
 function rawValue(p: PropertyDef, r: CachedRow): unknown {
   switch (p.type) {
@@ -1135,15 +1155,17 @@ function unlistedNames(
  * Workspace.rows: rows by id with their values as the reader sees them; the DO checks the reader's
  * access itself (`myAclsSql` on each row's ACL). Rows outside the cache (in the trash) are read
  * from D1 and their computed values evaluated now. Every row must belong to one database (the
- * first one found); others are left out. With `one`: `{ database: { id, title, schema }, row }`
- * and 404 when the row is not visible, else `{ database: { id, title, schema }, rows }`; `title`
- * is null for a reader who sees the row but not the database.
+ * first one found, or `db` when given); others are left out. With `one`: `{ database: { id, title,
+ * schema, layout }, row }` and 404 when the row is not visible, else `{ database: { id, title,
+ * schema, layout }, rows }`; `title` is null for a reader who sees the row but not the database.
+ * `layout`: the row page layout (Plan 5 Task 9, F18), the same for every reader of a row;
+ * `relation_targets` (`seenTargets`): the hidden databases of relations holding rows they see.
  */
 export function readRows(
   ctx: RowsCtx,
   by: Caller,
   ids: unknown,
-  opts: { tz?: unknown; locale?: unknown; format?: unknown; origin?: unknown; one?: boolean },
+  opts: { tz?: unknown; locale?: unknown; format?: unknown; origin?: unknown; one?: boolean; db?: string },
 ): Promise<DbResult<string>> {
   return catching(async () => {
     if (!Array.isArray(ids) || ids.length < 1 || ids.length > MAX_READ_IDS || ids.some((x) => typeof x !== 'string')) return refuse(400, 'invalid_request');
@@ -1152,7 +1174,9 @@ export function readRows(
     const wanted = [...new Set(ids as string[])].filter((id) => UUID.test(id));
     if (wanted.length === 0) return refuse(404, 'page_not_found');
     const vis = new Visibility(store, by.id);
-    const cached = wanted.flatMap((id) => store.findRow(id) ?? []);
+    // `db` (rows/read, F19): rows of other databases are never loaded, read or computed (review I1).
+    const ours = (dbId: string | null | undefined) => opts.db === undefined || dbId === opts.db;
+    const cached = wanted.flatMap((id) => store.findRow(id) ?? []).filter((c) => ours(c.db.id));
     // Every wanted page by id (one row each): a row the cache holds may be trashed by now, and the
     // catch-up then drops it from the cache.
     const agent = common.format === 'agent';
@@ -1170,7 +1194,7 @@ export function readRows(
       more: (res) => {
         found = (res[0]?.results ?? []) as typeof found;
         if (agent) listable = listableOf(ctx, res[1]);
-        return found.filter((r) => r.kind === 'row' && r.parent_id).map((r) => r.parent_id!);
+        return found.filter((r) => r.kind === 'row' && r.parent_id && ours(r.parent_id)).map((r) => r.parent_id!);
       },
     });
     if (listable) vis.listAll(listable);
@@ -1183,6 +1207,7 @@ export function readRows(
     let notRow = false;
     for (const id of wanted) {
       const f = store.findRow(id);
+      if (f && !ours(f.db.id)) continue;
       if (f) {
         const vol = computer.volatileProps(f.db.id);
         picked.push({ db: f.db, row: f.row, ...(vol.size ? { override: computer.evaluate(f.db.id, f.row, { now, tz: common.tz, only: vol }) } : {}) });
@@ -1191,7 +1216,7 @@ export function readRows(
       const r = found.find((x) => x.id === id);
       const db = r?.parent_id ? store.get(r.parent_id) : undefined;
       if (r && r.kind !== 'row') notRow = true;
-      if (!r || r.kind !== 'row' || !db) continue;
+      if (!r || r.kind !== 'row' || !db || !ours(db.id)) continue;
       const row = rowOf(r, db.schema);
       picked.push({ db, row, override: computer.evaluate(db.id, row, { now, tz: common.tz }) });
     }
@@ -1231,8 +1256,11 @@ export function readRows(
         return common.format === 'agent' ? agentRow(db, s, level, db.schema, null, actx) : idsRow(db, s, level, db.schema, null);
       });
     // A row shared on its own: its properties need the schema, but the database's name stays with the database.
-    const database = { id: db.id, title: vis.rank(db.page.acl_id) > 0 ? db.page.title : null, schema: schemaFor(store, vis, db.schema) };
-    const related = common.format === 'ids' ? { titles: relatedTitles(db.schema, out as { values: Record<string, unknown> }[], titles) } : {};
+    const schema = schemaFor(store, vis, db.schema);
+    const database = { id: db.id, title: vis.rank(db.page.acl_id) > 0 ? db.page.title : null, schema, layout: db.layout };
+    const shown = out as { values: Record<string, unknown> }[];
+    const targets = common.format === 'ids' ? seenTargets(store, db.schema, schema, shown) : null;
+    const related = common.format === 'ids' ? { titles: relatedTitles(db.schema, shown, titles), ...(targets ? { relation_targets: targets } : {}) } : {};
     return ok(JSON.stringify(opts.one ? { database, row: out[0], ...related } : { database, rows: out, ...related }));
   });
 }

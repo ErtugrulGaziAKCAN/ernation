@@ -22,6 +22,7 @@ import { pageDetailJson, pageJson } from './tree';
 const MAX_ICON = 100;
 const MAX_COVER = 2048;
 const EDIT = rankOf('edit');
+const FULL = rankOf('full');
 
 type ParentRef = { kind: 'teamspace' | 'private' | 'page'; id: string };
 /** undefined: at the end; null: first; an id: right after that sibling. */
@@ -330,7 +331,8 @@ export type PageMetaOut = { cover: string | null; locked: boolean; font: string;
 const FONTS = new Set(['default', 'serif', 'mono']);
 
 /**
- * PATCH /api/pages/:id {title?, icon?, cover?, locked?, font?, small_text?, full_width?}: `edit`;
+ * PATCH /api/pages/:id {title?, icon?, cover?, locked?, font?, small_text?, full_width?}: `edit`
+ * (a database's `locked` needs `full`, P5-R71);
  * a locked page takes only unlocking and the view options (with or without other fields). One D1
  * call. The view options are not in the tree: a body of only those writes no `changes` row and
  * leaves meta.seq alone (spec §17). After a change to the cover, the lock or an option, `onMeta`
@@ -373,8 +375,11 @@ export async function patchPage(
   const touches = body.title !== undefined || body.icon !== undefined || body.cover !== undefined;
   const logged = touches || body.locked !== undefined;
   const unlocking = body.locked === false;
+  // A database's lock needs full access (Plan 5 Task 9, P5-R71): it freezes the schema and views
+  // `edit` may otherwise change. Pages and rows keep Plan 3's rule (`edit` locks them).
+  const lockRule = body.locked !== undefined ? ` AND (pages.kind <> 'database' OR ${rankOnPageSql('pages', '?2')} >= ${FULL})` : '';
   const guard = `pages.id = ?1 AND pages.trashed_at IS NULL AND ${rankOnPageSql('pages', '?2')} >= ${EDIT}
-    AND (pages.locked = 0 OR ${touches && !unlocking ? 0 : 1})`;
+    AND (pages.locked = 0 OR ${touches && !unlocking ? 0 : 1})${lockRule}`;
   const update = prep(db, `UPDATE pages SET ${sets.join(', ')}, edited_by = ?2, edited_at = ?3 WHERE ${guard}`, params);
   const { access, extra } = await pageAccess(
     db,
@@ -390,7 +395,8 @@ export async function patchPage(
       ]
       : [update, pageDetailSelect(db, id, me.id)],
   );
-  const { page } = requireLive(access, 'edit');
+  const { page, level } = requireLive(access, 'edit');
+  if (body.locked !== undefined && page.kind === 'database' && level !== 'full') fail(403, 'forbidden');
   if (page.locked && touches && !unlocking) fail(409, 'page_locked');
   if (!wrote(extra[logged ? 1 : 0])) fail(409, 'page_conflict');
   const text = pageBody(extra[logged ? 3 : 1]);

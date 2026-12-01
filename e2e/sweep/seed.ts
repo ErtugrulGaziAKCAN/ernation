@@ -35,7 +35,12 @@ export const TITLES = {
   noAccessSummary: 'Erişimsiz Özet',
   trashedSummary: 'Çöp Özeti',
   elsewhere: 'Başka Sayfa',
+  rowLayout: 'Satır düzeni',
+  lockedDb: 'Kilitli tablo',
+  forms: 'Form denemesi',
 } as const;
+/** The first row of "Satır düzeni" (Plan 5 Task 9): the row page of the layout screens. */
+export const LAYOUT_ROW = 'Tasarım incelemesi';
 export type PageKey = keyof typeof TITLES;
 
 /** The body of a menus page: a heading, a line to select, a line to paste on and one to type on. */
@@ -90,6 +95,14 @@ export type Seed = {
   noAccessSummary: string;
   trashedSummary: string;
   elsewhere: string;
+  /** Plan 5 Task 9: "Satır düzeni" (a row layout, a side and a center view) and its rows (the first is LAYOUT_ROW); "Kilitli tablo", locked. Changed by no screen. */
+  rowLayout: string;
+  layoutRows: string[];
+  layoutViews: Record<'side' | 'center', string>;
+  lockedDb: string;
+  /** Plan 5 Task 8: "Form denemesi" (the owner's, the member may view) and its form view "Talep formu": Durum required, "Neden?" shown when Durum is Engelli. */
+  forms: string;
+  formView: string;
 };
 
 const STATE = process.env.E2E_STATE ? join(__dirname, '..', '..', process.env.E2E_STATE) : join(__dirname, '..', '.state');

@@ -28,11 +28,14 @@ import { bodyEditable, loadPage, savePage, usePageState } from './page-state';
 // ⌘F opens the page's find bar (editor/FindBar.tsx, Plan 3 Task 11) over the page's top right.
 // A database shows its table in place of the body (database/DatabaseView.tsx), full width; a
 // database row shows its properties above its body (database/RowProperties.tsx, Plan 4 Task 10).
+// A locked database says so under its title (LockBanner's database copy, Plan 5 Task 9). `embedded`:
+// a row page shown in a peek over its database (database/peek/Peek.tsx): the find bar stays the
+// page's behind it.
 
 const PageEditor = lazy(() => import('../editor/PageEditor'));
 const SAVE_MS = 300;
 
-export function PageView({ page }: { page: TreePage }) {
+export function PageView({ page, embedded = false }: { page: TreePage; embedded?: boolean }) {
   const m = useT();
   const state = usePageState(page.id);
   const detail = state.detail;
@@ -44,13 +47,15 @@ export function PageView({ page }: { page: TreePage }) {
   const iconKind = parseIcon(page.icon)?.kind;
   const [picker, setPicker] = useState<{ kind: 'emoji' | 'cover'; anchor: HTMLElement } | null>(null);
   const [scroller, setScroller] = useState<HTMLDivElement | null>(null);
-  const finding = useFindOpen() === page.id;
+  const finding = useFindOpen() === page.id && !embedded;
 
   useEffect(() => {
     void loadPage(page.id);
-    // The find bar belongs to the page it was opened on.
-    return () => closeFind();
-  }, [page.id]);
+    // The find bar belongs to the page it was opened on (a peek's row never opens one).
+    return () => {
+      if (!embedded) closeFind();
+    };
+  }, [page.id, embedded]);
 
   // A `file:` cover or icon of another page is copied under this one first (page/file-copies.ts).
   const changeCover = (next: string | null) => void carryFileValue(next, page.id).then((cover) => savePage(page.id, { cover }));
@@ -62,7 +67,7 @@ export function PageView({ page }: { page: TreePage }) {
 
   return (
     <>
-      <div ref={setScroller} className="page-scroll" data-testid="page-view">
+      <div ref={setScroller} className="page-scroll" data-testid={embedded ? 'peek-page' : 'page-view'}>
         {cover && (
           <div className="page-cover" style={{ background: coverStyle(cover) }} data-testid="page-cover">
             {coverSrc && <img className="page-cover-image" src={coverSrc} alt="" draggable={false} referrerPolicy="no-referrer" />}
@@ -108,6 +113,7 @@ export function PageView({ page }: { page: TreePage }) {
               )}
               <PageTitle page={page} editable={editable} />
             </div>
+            {isDatabase && detail && locked && <LockBanner page={detail} database />}
             {isDatabase ? (
               <DatabaseView db={page.id} />
             ) : (

@@ -31,7 +31,8 @@ export type SchemaOp =
   | { op: 'update'; id: string; name?: string; description?: string | null; config?: object; two_way?: boolean; partner_name?: string }
   | { op: 'change_type'; id: string; type: PropertyType; config?: object; two_way?: boolean; partner_name?: string }
   | { op: 'delete'; id: string }
-  | { op: 'move'; id: string; after: string | null };
+  | { op: 'move'; id: string; after: string | null }
+  | { op: 'sub_items'; on: boolean; parent_name?: string; children_name?: string };
 
 /**
  * The database the menus edit: its schema as rendered; `latest()`, the newest schema this window

@@ -200,10 +200,19 @@ describe('table spans', () => {
 });
 
 describe('linear time on hostile input', () => {
-  const time = (fn: () => void) => {
-    const t = performance.now();
-    fn();
-    return performance.now() - t;
+  /**
+   * The fastest of up to 3 runs of `fn`, stopping at the first under `bound` ms (Task 8 review M9):
+   * a run slowed by another process's load is not the parser's time, while a parser that is not
+   * linear misses the bound on every run.
+   */
+  const time = (fn: () => void, bound: number) => {
+    let best = Infinity;
+    for (let i = 0; i < 3 && best >= bound; i++) {
+      const t = performance.now();
+      fn();
+      best = Math.min(best, performance.now() - t);
+    }
+    return best;
   };
   const N = 200_000;
   const inputs: [string, string][] = [
@@ -221,15 +230,15 @@ describe('linear time on hostile input', () => {
   ];
   for (const [name, input] of inputs) {
     it(`parses 200k characters of ${name} in under 500 ms`, () => {
-      expect(time(() => markdownToBlocks(input, seq))).toBeLessThan(500);
+      expect(time(() => markdownToBlocks(input, seq), 500)).toBeLessThan(500);
     });
   }
 
   it('writes 40k links and 200k escaped characters in under 200 ms', () => {
     const links: InlineContent[] = [];
     for (let i = 0; i < 40_000; i++) links.push(txt('!'), { type: 'link', href: `https://x.test/${i}`, content: [txt('b')] });
-    expect(time(() => blocksToMarkdown([{ ...para(''), content: links }]))).toBeLessThan(200);
-    expect(time(() => blocksToMarkdown([para('&amp;'.repeat(N / 5) + ' '.repeat(N))]))).toBeLessThan(200);
+    expect(time(() => blocksToMarkdown([{ ...para(''), content: links }]), 200)).toBeLessThan(200);
+    expect(time(() => blocksToMarkdown([para('&amp;'.repeat(N / 5) + ' '.repeat(N))]), 200)).toBeLessThan(200);
   });
 });
 
