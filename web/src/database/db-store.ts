@@ -16,6 +16,7 @@ import {
   type ViewOp,
 } from '@ernation/shared';
 import { api, ApiError, type DatabaseInfo, type DbRow, type NewRow, type QueryBody, type QueryGroup, type QueryResult, type StoredView } from '../api';
+import { completeFilter, unsavedDraft } from './filter-model';
 import { errorText, getLocale } from '../i18n';
 import { currentUser } from '../me';
 import { addUnloadCheck } from '../page/unsynced';
@@ -495,6 +496,11 @@ export function createDbStore(dbId: string, deps: DbDeps, source?: ViewSource): 
       // Storage refused (private mode, quota): the draft lives in memory for this page.
     }
   };
+  /** The draft as a query sends it (Task 4): rules still missing a value left out. */
+  const sentDraft = (): ViewDraft | null => {
+    const d = currentDraft();
+    return d && { filter: info ? completeFilter(info.schema, d.filter) : d.filter, sorts: d.sorts };
+  };
   const setViews = (raw: StoredView[] | undefined) => {
     confirmedViews = info ? normalizeStoredViews(info.schema, raw ?? [], formulaTypesOf(dbId, info.schema)) : [];
   };
@@ -525,7 +531,7 @@ export function createDbStore(dbId: string, deps: DbDeps, source?: ViewSource): 
   };
 
   const body = (extra: Partial<QueryBody> = {}): QueryBody => {
-    const d = currentDraft();
+    const d = sentDraft();
     return {
       view_id: activeView()?.id ?? info?.views[0]?.id ?? null,
       ...(link ? { link } : {}),
@@ -728,10 +734,10 @@ export function createDbStore(dbId: string, deps: DbDeps, source?: ViewSource): 
   async function load(opts: { schema: boolean }) {
     const g = gen;
     if (opts.schema || !info) {
-      const before = queryKey(activeView(), currentDraft(), searched);
+      const before = queryKey(activeView(), sentDraft(), searched);
       await readSource();
       // The view shown changed meanwhile (someone else saved it, or deleted it): its rows are read as new.
-      if (source && before && queryKey(activeView(), currentDraft(), searched) !== before) return void (await reload());
+      if (source && before && queryKey(activeView(), sentDraft(), searched) !== before) return void (await reload());
     }
     if (g !== gen) return;
     await requery(g);
@@ -798,9 +804,9 @@ export function createDbStore(dbId: string, deps: DbDeps, source?: ViewSource): 
     }
     viewsReading = (async () => {
       try {
-        const before = queryKey(activeView(), currentDraft(), searched);
+        const before = queryKey(activeView(), sentDraft(), searched);
         await readSource();
-        if (queryKey(activeView(), currentDraft(), searched) !== before) await reload();
+        if (queryKey(activeView(), sentDraft(), searched) !== before) await reload();
       } catch {
         // The views stay as they were; the next notice or reconnect reads them again.
       } finally {
@@ -918,9 +924,9 @@ export function createDbStore(dbId: string, deps: DbDeps, source?: ViewSource): 
 
   /** Runs `change`, then reads the first page again when what the query names changed. */
   const requeryIfChanged = (change: () => void) => {
-    const before = queryKey(activeView(), currentDraft(), searched);
+    const before = queryKey(activeView(), sentDraft(), searched);
     change();
-    if (queryKey(activeView(), currentDraft(), searched) !== before) void reload();
+    if (queryKey(activeView(), sentDraft(), searched) !== before) void reload();
     else emit();
   };
 
@@ -1026,9 +1032,11 @@ export function createDbStore(dbId: string, deps: DbDeps, source?: ViewSource): 
       const v = activeView();
       if (!source || !v) return;
       currentDraft();
+      // A draft that is the saved view again is no draft (nothing to reset or save, Task 4).
+      const next = d && unsavedDraft(v, d.filter, d.sorts);
       requeryIfChanged(() => {
-        draft = d;
-        storeDraft(v, d);
+        draft = next;
+        storeDraft(v, next);
       });
     },
     resetDraft() {
@@ -1036,7 +1044,7 @@ export function createDbStore(dbId: string, deps: DbDeps, source?: ViewSource): 
     },
     async saveDraft() {
       const v = activeView();
-      const d = currentDraft();
+      const d = sentDraft();
       if (!v || !d) return;
       await store.updateViews([{ op: 'update', id: v.id, patch: { filter: d.filter, sorts: d.sorts } }]);
       // Saved: the view holds what the draft did, so the rows stay as they are.
@@ -1049,7 +1057,7 @@ export function createDbStore(dbId: string, deps: DbDeps, source?: ViewSource): 
       // The view shown stays shown whatever the ops do to the order (with no `?v=`, the first was shown).
       const shownNow = activeView();
       if (shownNow && viewId !== shownNow.id) viewId = shownNow.id;
-      const before = queryKey(activeView(), currentDraft(), searched);
+      const before = queryKey(activeView(), sentDraft(), searched);
       // Moves, updates and deletes show at once; adds and copies wait for the ids the server gives.
       if (info && ops.every((op) => op.op !== 'add' && op.op !== 'duplicate')) {
         const local = applyViewOps(info.schema, views(), ops, () => '', formulaTypesOf(dbId, info.schema));
@@ -1085,7 +1093,7 @@ export function createDbStore(dbId: string, deps: DbDeps, source?: ViewSource): 
         optimisticViews = null;
         inFlight--;
         settle();
-        if (queryKey(activeView(), currentDraft(), searched) !== before) void reload();
+        if (queryKey(activeView(), sentDraft(), searched) !== before) void reload();
         else emit();
       }
     },

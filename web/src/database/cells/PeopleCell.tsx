@@ -57,9 +57,32 @@ export function PeopleCell({ value, limit, ...props }: EditProps & { value: unkn
   );
 }
 
-function PeoplePicker({ value, limit, label, anchor, onWrite, onClose }: { value: unknown; limit: 1 | null; label: string; anchor: HTMLElement; onWrite(v: unknown): void; onClose(): void }) {
+/**
+ * The people picker of a cell; a filter rule (Task 4) reuses it with `extra` people listed first
+ * ("Ben") and `names` for people in the value whom the reader cannot list (the query's `people`, F29).
+ */
+export function PeoplePicker({
+  value,
+  limit,
+  label,
+  anchor,
+  onWrite,
+  onClose,
+  extra = [],
+  names = {},
+}: {
+  value: unknown;
+  limit: 1 | null;
+  label: string;
+  anchor: HTMLElement;
+  onWrite(v: unknown): void;
+  onClose(): void;
+  extra?: readonly Person[];
+  names?: Readonly<Record<string, string>>;
+}) {
   const m = useT();
-  const all = usePeople();
+  const listed = usePeople();
+  const all = extra.length ? [...extra, ...listed] : listed;
   // What the cell holds now: every change applies to it, never to a copy taken when the picker opened.
   const chosen = visibleIds(value);
   const [query, setQuery] = useState('');
@@ -68,7 +91,7 @@ function PeoplePicker({ value, limit, label, anchor, onWrite, onClose }: { value
   const q = normalizeForSearch(query.trim());
   const matches = all.filter((p) => !q || normalizeForSearch(p.name).includes(q) || normalizeForSearch(p.email).includes(q));
   const at = Math.min(active, Math.max(matches.length - 1, 0));
-  const nameOf = (id: string) => all.find((p) => p.id === id)?.name ?? '';
+  const nameOf = (id: string) => all.find((p) => p.id === id)?.name ?? names[id] ?? '';
 
   const write = (next: string[]) => onWrite(next.length ? next : null);
   const toggle = (id: string) => {

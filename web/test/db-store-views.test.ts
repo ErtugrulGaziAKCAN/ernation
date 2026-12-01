@@ -218,6 +218,50 @@ describe('db-store views', () => {
     expect(views).toHaveBeenCalledWith([{ op: 'update', id: 'v1', patch: { filter: masked, sorts: [{ property: 'num', direction: 'ascending' }] } }]);
   });
 
+  it('a draft equal to the saved view is no draft: its key goes and the rows are not read again (Task 4)', async () => {
+    const storage = memoryStorage();
+    const saved = { property: 'num', condition: 'greater_than', value: 2 };
+    const database = vi.fn(async () => ({ ...info(), views: [{ ...plan4View('v1'), filter: saved }] as DatabaseInfo['views'] }));
+    const { store, deps } = harness({ storage, database });
+    store.start();
+    await flush();
+    const reads = calls(deps.query).length;
+    store.setDraft({ filter: { value: 2, condition: 'greater_than', property: 'num' } as never, sorts: [] });
+    expect(store.getState().draft).toBeNull();
+    expect(storage.getItem(`ern:view-draft:${DB}:v1`)).toBeNull();
+    await flush();
+    expect(calls(deps.query)).toHaveLength(reads);
+  });
+
+  it('a draft rule still missing its value is kept in the draft but not sent, and adding it reads nothing (Task 4)', async () => {
+    const { store, deps } = harness();
+    store.start();
+    await flush();
+    const reads = calls(deps.query).length;
+    const unfinished = { property: 'num', condition: 'greater_than' };
+    store.setDraft({ filter: { and: [unfinished] } as never, sorts: [] });
+    expect(store.getState().draft?.filter).toEqual({ and: [unfinished] });
+    await flush();
+    expect(calls(deps.query)).toHaveLength(reads);
+    store.setDraft({ filter: { and: [{ ...unfinished, value: 3 }] } as never, sorts: [] });
+    await flush();
+    expect(calls(deps.query).at(-1)).toMatchObject({ filter: { and: [{ ...unfinished, value: 3 }] } });
+    store.setDraft({ filter: { and: [{ ...unfinished, value: 3 }, unfinished] } as never, sorts: [] });
+    await flush();
+    expect(calls(deps.query).at(-1)).toMatchObject({ filter: { and: [{ ...unfinished, value: 3 }] } });
+  });
+
+  it('saveDraft saves the finished rules only (Task 4)', async () => {
+    const views = vi.fn(async (ops: ViewOp[]) => ({ views: [{ ...plan4View('v1'), ...(ops[0] as { patch: Partial<FullView> }).patch }] as FullView[], views_version: 4 }));
+    const { store } = harness({ views });
+    store.start();
+    await flush();
+    const done = { property: 'num', condition: 'greater_than', value: 3 };
+    store.setDraft({ filter: { and: [done, { property: 'num', condition: 'less_than' }] } as never, sorts: [] });
+    await store.saveDraft();
+    expect(views).toHaveBeenCalledWith([{ op: 'update', id: 'v1', patch: { filter: { and: [done] }, sorts: [] } }]);
+  });
+
   it('storage that throws leaves the draft in memory only', async () => {
     const { store, deps } = harness({ storage: memoryStorage(true) });
     store.start();

@@ -283,6 +283,18 @@ function familyOf(prop: PropertyDef, formulaTypes?: FormulaTypes): Family {
   }
 }
 
+/**
+ * The conditions a filter on `prop` may use (the editor's list; validation reads the same table).
+ * A list rollup (show_original, show_unique) also takes a quantifier over its related values
+ * (`PropertyCondition.rollup`), whose inner condition is any of ANY_CONDITIONS.
+ */
+export function conditionsOf(prop: PropertyDef, formulaTypes?: FormulaTypes): readonly ConditionName[] {
+  return CONDITIONS[familyOf(prop, formulaTypes)];
+}
+
+/** Every condition a formula of unknown type, or a list rollup's quantifier, takes. */
+export const ANY_FILTER_CONDITIONS = ANY_CONDITIONS;
+
 const NO_VALUE: ReadonlySet<string> = new Set([
   'is_empty', 'is_not_empty', 'past_week', 'this_week', 'next_week', 'past_month', 'this_month', 'next_month', 'past_year', 'this_year', 'next_year',
 ]);
@@ -336,6 +348,9 @@ function checkValue(family: Family, condition: ConditionName, v: unknown): { val
     }
   }
 }
+
+/** Whether `condition` takes a value (is_empty, is_not_empty and the relative periods do not). */
+export const conditionTakesValue = (condition: ConditionName): boolean => !NO_VALUE.has(condition);
 
 function checkCondition(family: Family, condition: unknown, value: unknown): { condition: ConditionName; value?: unknown } | undefined {
   if (typeof condition !== 'string' || !CONDITIONS[family].includes(condition as ConditionName)) return undefined;

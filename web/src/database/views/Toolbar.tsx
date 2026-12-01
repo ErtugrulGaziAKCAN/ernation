@@ -1,23 +1,34 @@
-import type { FullView, PropertyDef, Schema, ViewOp } from '@ernation/shared';
-import { Ellipsis, Link, ListChecks, Plus, SlidersHorizontal } from 'lucide-react';
-import { useState } from 'react';
+import type { Computed, Filter, FType, FullView, PropertyDef, Schema, Sort, ViewOp } from '@ernation/shared';
+import { ArrowUpDown, Ellipsis, Link, ListChecks, ListFilter, Plus, Rows3, SlidersHorizontal } from 'lucide-react';
+import { useMemo, useState } from 'react';
 import { errorText, useT } from '../../i18n';
 import { MenuItem, Popover } from '../../ui/Popover';
 import { toast } from '../../ui/toast';
 import type { DbState, DbStore } from '../db-store';
+import { addRule, chipsOf, computedTypeOf, newRule } from '../filter-model';
 import { AddViewMenu } from './AddViewMenu';
+import { FilterChips, type FilterOpen } from './FilterChips';
+import { AdvancedFilter, PropertyMenu } from './FilterMenu';
+import type { RuleEnv } from './FilterRule';
+import { GroupMenu } from './GroupMenu';
 import { LayoutMenu } from './LayoutMenu';
 import { PropertiesPanel } from './PropertiesPanel';
 import { SearchBox } from './SearchBox';
+import { SortMenu } from './SortMenu';
 import { copyViewLink, viewLink, ViewMenu } from './ViewMenu';
 import { ViewTabs, viewLabel } from './ViewTabs';
 import './views.css';
 
 // A database's view bar (Plan 5 Task 3): the view tabs on the left; on the right, in Notion's
-// order, the in-view search (from 3 rows, parity "En az 3 sayfada görünür"), "⋯" (Görünüm
-// ayarları: Düzen and Özellikler with `edit`, and the view's link for everyone; the only "copy
-// link" of a view, F32) and "Yeni". Filter and sort ("Filtre", "Sırala") and the group menu come
-// with their menus in Task 4. Every view change is a view operation through the store.
+// order, "Filtre" and "Sırala" (for everyone: their changes are the reader's draft until "Herkes
+// için kaydet", Task 4), the in-view search (from 3 rows, parity "En az 3 sayfada görünür"), "⋯"
+// (Görünüm ayarları: Düzen, Özellikler and, for a table, board or list, Grupla, with `edit`; the
+// view's link for everyone, the only "copy link" of a view, F32) and "Yeni". Under the bar, the
+// quick filter chips (FilterChips.tsx). Every view change is a view operation through the store;
+// group changes are saved at once, never drafts.
+
+/** Views the group menu serves here (a chart's axes use it in its own settings, Task 7). */
+const GROUPED_TYPES = new Set(['table', 'board', 'list']);
 
 /** In-view search shows from this many rows (parity). */
 const SEARCH_FROM = 3;
@@ -46,7 +57,30 @@ export function Toolbar(props: {
   const [adding, setAdding] = useState<HTMLElement | null>(null);
   const [menu, setMenu] = useState<{ view: FullView; anchor: HTMLElement | { x: number; y: number } } | null>(null);
   const [settings, setSettings] = useState<HTMLElement | null>(null);
-  const [panel, setPanel] = useState<{ kind: 'layout' | 'properties'; anchor: HTMLElement } | null>(null);
+  const [panel, setPanel] = useState<{ kind: 'layout' | 'properties' | 'group'; anchor: HTMLElement } | null>(null);
+  const [filterOpen, setFilterOpen] = useState<FilterOpen | null>(null);
+  // The filter and sorts shown: the reader's draft, else the saved view's.
+  const filter: Filter | null = state.draft ? state.draft.filter : (view?.filter ?? null);
+  const sorts: Sort[] = state.draft ? state.draft.sorts : (view?.sorts ?? []);
+  const env = useMemo((): RuleEnv => {
+    // The client has no formula type map: a formula's type is read from the results loaded.
+    const types = new Map<string, FType>();
+    for (const p of props.schema.properties) {
+      const t = computedTypeOf(p, state.rows.map((r) => r.values[p.id] as Computed | undefined));
+      if (t !== undefined) types.set(p.id, t);
+    }
+    return { properties: props.schema.properties, byId: new Map(props.schema.properties.map((p) => [p.id, p])), types, names: state.people };
+  }, [props.schema, state.rows, state.people]);
+  const setFilter = (f: Filter | null) => store.setDraft({ filter: f, sorts });
+  const setSorts = (s: Sort[]) => store.setDraft({ filter, sorts: s });
+  /** A new rule on `p`: its chip's popover opens (an advanced filter's editor, when the filter is one). */
+  const addFilterRule = (p: PropertyDef, anchor: HTMLElement) => {
+    const next = addRule(filter, [], newRule(p, env.types.get(p.id)));
+    setFilter(next);
+    const chips = chipsOf(next);
+    setFilterOpen(Array.isArray(chips) ? { kind: 'rule', index: chips.length - 1 } : { kind: 'advanced', anchor });
+  };
+  const showChips = !!view && (filter !== null || sorts.length > 0 || state.draft !== null);
 
   /** Sends view operations; a refusal is said in a toast (the views go back). */
   const run = (ops: ViewOp[]) => store.updateViews(ops).catch((e: unknown) => (toast(errorText(e)), null));
@@ -61,6 +95,7 @@ export function Toolbar(props: {
   const link = (id: string) => viewLink(id, props.place);
 
   return (
+    <>
     <div className="db-toolbar db-view-bar" data-testid="db-toolbar">
       {state.views.length > 0 && (
         <ViewTabs
@@ -74,6 +109,32 @@ export function Toolbar(props: {
         />
       )}
       <div className="db-tools">
+        {view && (
+          <>
+            <button
+              type="button"
+              className={`icon-button db-tool${filter ? ' active' : ''}`}
+              aria-label={mv.filter}
+              title={mv.filter}
+              aria-haspopup="menu"
+              data-testid="db-filter-button"
+              onClick={(e) => setFilterOpen(filterOpen?.kind === 'add' ? null : { kind: 'add', anchor: e.currentTarget })}
+            >
+              <ListFilter size={16} aria-hidden />
+            </button>
+            <button
+              type="button"
+              className={`icon-button db-tool${sorts.length ? ' active' : ''}`}
+              aria-label={mv.sort}
+              title={mv.sort}
+              aria-haspopup="dialog"
+              data-testid="db-sort-button"
+              onClick={(e) => setFilterOpen(filterOpen?.kind === 'sort' ? null : { kind: 'sort', anchor: e.currentTarget })}
+            >
+              <ArrowUpDown size={16} aria-hidden />
+            </button>
+          </>
+        )}
         {(state.total >= SEARCH_FROM || state.search !== '') && <SearchBox value={state.search} count={state.search.trim() && state.search.trim() === state.searchApplied ? state.total : null} onChange={store.setSearch} />}
         {view && (
           <button
@@ -117,6 +178,17 @@ export function Toolbar(props: {
                   setSettings(null);
                 }}
               />
+              {GROUPED_TYPES.has(view.type) && (
+                <MenuItem
+                  icon={<Rows3 size={16} />}
+                  label={m.database.groups.group}
+                  hint={(view.group_by && props.schema.properties.find((p) => p.id === view.group_by!.property)?.name) || undefined}
+                  onSelect={() => {
+                    setPanel({ kind: 'group', anchor: settings });
+                    setSettings(null);
+                  }}
+                />
+              )}
             </>
           )}
           <MenuItem
@@ -130,6 +202,9 @@ export function Toolbar(props: {
         </Popover>
       )}
       {panel?.kind === 'layout' && view && canEdit && <LayoutMenu anchor={panel.anchor} view={view} schema={props.schema} onClose={() => setPanel(null)} onPatch={patch} />}
+      {panel?.kind === 'group' && view && canEdit && (
+        <GroupMenu anchor={panel.anchor} view={view} schema={props.schema} groups={state.groups} names={state.people} onClose={() => setPanel(null)} onPatch={patch} />
+      )}
       {panel?.kind === 'properties' && view && canEdit && (
         <PropertiesPanel anchor={panel.anchor} view={view} properties={props.properties} onClose={() => setPanel(null)} onPatch={patch} />
       )}
@@ -160,6 +235,43 @@ export function Toolbar(props: {
           }}
         />
       )}
+      {filterOpen?.kind === 'add' && view && (
+        <PropertyMenu
+          anchor={filterOpen.anchor}
+          label={m.database.filters.add}
+          properties={props.schema.properties}
+          onPick={(p) => addFilterRule(p, filterOpen.anchor)}
+          onAdvanced={() => {
+            const first = props.schema.properties[0];
+            if (filter === null && first) setFilter(addRule(null, [], newRule(first, env.types.get(first.id))));
+            setFilterOpen({ kind: 'advanced', anchor: filterOpen.anchor });
+          }}
+          onClose={() => setFilterOpen(null)}
+        />
+      )}
+      {filterOpen?.kind === 'advanced' && view && <AdvancedFilter anchor={filterOpen.anchor} env={env} filter={filter} onChange={setFilter} onClose={() => setFilterOpen(null)} />}
+      {filterOpen?.kind === 'sort' && view && <SortMenu anchor={filterOpen.anchor} schema={props.schema} sorts={sorts} onChange={setSorts} onClose={() => setFilterOpen(null)} />}
     </div>
+    {showChips && (
+      <FilterChips
+        env={env}
+        filter={filter}
+        sorts={sorts}
+        draft={state.draft !== null}
+        canEdit={canEdit}
+        open={filterOpen}
+        setOpen={setFilterOpen}
+        onFilter={setFilter}
+        onReset={() => {
+          setFilterOpen(null);
+          store.resetDraft();
+        }}
+        onSave={() => {
+          setFilterOpen(null);
+          store.saveDraft().catch((e: unknown) => toast(errorText(e)));
+        }}
+      />
+    )}
+    </>
   );
 }

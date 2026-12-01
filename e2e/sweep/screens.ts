@@ -240,6 +240,25 @@ async function viewSearch(page: Page, { seed }: Ctx, text: string) {
   await answered;
 }
 
+/** Görevler with a new filter rule on `property` (Task 4): its chip's popover open. */
+async function filterRule(page: Page, ctx: Ctx, property: string) {
+  await viewTabs(page, ctx.seed);
+  await page.getByTestId('db-filter-button').click();
+  await page.getByRole('menu', { name: ctx.m.database.filters.add }).getByRole('menuitem', { name: property, exact: true }).click();
+  const pop = page.locator('.db-rule-pop');
+  await expect(pop).toBeVisible();
+  return pop;
+}
+
+/** Görevler filtered by "Durum: Bitti" (the reader's draft), the rule's popover open. */
+async function statusChip(page: Page, ctx: Ctx) {
+  const pop = await filterRule(page, ctx, 'Durum');
+  const answered = page.waitForResponse((r) => r.request().method() === 'POST' && r.url().endsWith(`/api/databases/${ctx.seed.tasks}/query`) && r.ok());
+  await pop.getByTestId('db-rule-pick').click();
+  await page.getByRole('listbox', { name: 'Durum' }).getByRole('option', { name: 'Bitti', exact: true }).click();
+  await answered;
+}
+
 /** A chart view of `db` opened by its link, its chart (or its state) drawn. */
 async function chartPage(page: Page, seed: Seed, key: PageKey, view: string, state: 'chart-svg' | 'chart-empty' | 'chart-no-axis' = 'chart-svg') {
   await page.goto(`/p/${seed[key]}?v=${encodeURIComponent(view)}`);
@@ -590,6 +609,123 @@ export const SCREENS: Screen[] = [
       await expect(page.getByTestId('db-add-view')).toHaveCount(0);
       await expect(page.getByTestId('db-view-tab-menu')).toHaveCount(0);
       await expect(page.getByTestId('db-new-row')).toBeVisible();
+    },
+  },
+
+  // ---- filters, sorts and groups, the quick filter chips and drafts (Plan 5 Task 4) ----
+  {
+    name: 'filters-chips',
+    who: 'owner',
+    ellipsis: VIEW_TAB_ELLIPSIS,
+    open: async (page, ctx) => {
+      await statusChip(page, ctx);
+      await page.keyboard.press('Escape');
+      await expect(page.getByTestId('db-filter-chip')).toHaveText(['Durum: Bitti']);
+    },
+  },
+  {
+    name: 'filters-simple-rule',
+    who: 'owner',
+    ellipsis: VIEW_TAB_ELLIPSIS,
+    open: async (page, ctx) => {
+      await statusChip(page, ctx);
+      await expect(page.locator('.db-rule-pop').getByTestId('db-rule-pick')).toContainText('Bitti');
+    },
+  },
+  {
+    name: 'filters-advanced',
+    who: 'owner',
+    ellipsis: VIEW_TAB_ELLIPSIS,
+    open: async (page, ctx) => {
+      await viewTabs(page, ctx.seed);
+      await page.getByTestId('db-filter-button').click();
+      await page.getByRole('menuitem', { name: ctx.m.database.filters.addAdvanced }).click();
+      const editor = page.getByRole('dialog', { name: ctx.m.database.views.filter });
+      await editor.locator('[data-level="1"] > .db-filter-actions').getByTestId('db-filter-add-group').click();
+      await editor.locator('[data-level="2"] > .db-filter-actions').getByTestId('db-filter-add-group').click();
+      await expect(editor.locator('[data-level="3"] > .db-filter-actions').getByTestId('db-filter-add-group')).toBeDisabled();
+    },
+  },
+  {
+    name: 'filters-date-relative',
+    who: 'owner',
+    ellipsis: VIEW_TAB_ELLIPSIS,
+    open: async (page, ctx) => {
+      const pop = await filterRule(page, ctx, 'Bitiş');
+      await pop.getByLabel(ctx.m.database.filters.value, { exact: true }).selectOption('today');
+      await expect(page.getByTestId('db-filter-chip')).toHaveText([`Bitiş: ${ctx.m.database.filters.relative.today}`]);
+    },
+  },
+  {
+    name: 'filters-person-me',
+    who: 'owner',
+    ellipsis: VIEW_TAB_ELLIPSIS,
+    open: async (page, ctx) => {
+      const pop = await filterRule(page, ctx, 'Sorumlu');
+      await pop.getByTestId('db-rule-pick').click();
+      await expect(page.getByRole('listbox', { name: 'Sorumlu' }).getByRole('option', { name: ctx.m.database.filters.me })).toBeVisible();
+    },
+  },
+  {
+    name: 'sorts-menu',
+    who: 'owner',
+    ellipsis: VIEW_TAB_ELLIPSIS,
+    open: async (page, ctx) => {
+      await viewTabs(page, ctx.seed);
+      await page.getByTestId('db-sort-button').click();
+      await page.getByRole('menu', { name: ctx.m.database.views.sort }).getByRole('menuitem', { name: 'Puan', exact: true }).click();
+      const menu = page.locator('.db-sort-menu');
+      await menu.getByTestId('db-sort-add').click();
+      await page.getByRole('menu', { name: ctx.m.database.sorts.add }).getByRole('menuitem', { name: 'Bitiş', exact: true }).click();
+      await expect(menu.getByTestId('db-sort-row')).toHaveCount(2);
+    },
+  },
+  {
+    name: 'group-menu',
+    who: 'owner',
+    ellipsis: VIEW_TAB_ELLIPSIS,
+    open: async (page, ctx) => {
+      const menu = await viewSettings(page, ctx);
+      await menu.getByRole('menuitem', { name: ctx.m.database.groups.group }).click();
+      await expect(page.getByTestId('db-group-menu').getByLabel(ctx.m.database.groups.group, { exact: true })).toHaveValue('');
+    },
+  },
+  {
+    name: 'group-settings',
+    who: 'owner',
+    ellipsis: VIEW_TAB_ELLIPSIS,
+    open: async (page, ctx) => {
+      // The seed's "Arşiv" view, grouped by Durum here (the first cell saves it; later cells find it so).
+      await viewTabs(page, ctx.seed);
+      await page.locator('[data-testid="db-view-tab"]', { hasText: 'Arşiv' }).click();
+      await expect(page.locator('[data-testid="db-view-tab"][aria-selected="true"]')).toHaveText('Arşiv');
+      await page.getByTestId('db-view-settings').click();
+      await page.getByRole('menu', { name: ctx.m.database.views.settings }).getByRole('menuitem', { name: ctx.m.database.groups.group }).click();
+      const menu = page.getByTestId('db-group-menu');
+      const select = menu.getByLabel(ctx.m.database.groups.group, { exact: true });
+      if ((await select.inputValue()) !== ctx.seed.taskProps.Durum) await select.selectOption(ctx.seed.taskProps.Durum!);
+      await expect(menu.getByRole('list', { name: ctx.m.database.groups.shown }).locator('.db-group-name').first()).toHaveText('Yapılacak');
+    },
+  },
+  {
+    name: 'filters-draft-bar',
+    who: 'owner',
+    ellipsis: VIEW_TAB_ELLIPSIS,
+    open: async (page, ctx) => {
+      await statusChip(page, ctx);
+      await page.keyboard.press('Escape');
+      await expect(page.getByTestId('db-draft-save')).toHaveText(ctx.m.database.drafts.save);
+    },
+  },
+  {
+    name: 'filters-draft-viewer',
+    who: 'member',
+    ellipsis: VIEW_TAB_ELLIPSIS,
+    open: async (page, ctx) => {
+      await statusChip(page, ctx);
+      await page.keyboard.press('Escape');
+      await expect(page.getByTestId('db-draft-bar')).toContainText(ctx.m.database.drafts.onlyYou);
+      await expect(page.getByTestId('db-draft-save')).toHaveCount(0);
     },
   },
 
