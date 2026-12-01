@@ -504,11 +504,12 @@ function peopleFor(refs: Refs, current: unknown): { id: string; name: string; em
   return kept.length ? [...refs.accounts, ...kept.map((id) => ({ id, name: '', email: id }))] : refs.accounts;
 }
 
+/** An agent's values (MCP); a date with Z or an offset is kept in the workspace's zone `tz` (P5-R75). */
 const agentValue =
-  (origin: string): Convert =>
+  (origin: string, tz: string): Convert =>
   (prop, raw, refs, current) =>
     fromAgentValue(prop, prop.type === 'relation' ? withAddresses(raw, refs.addresses) : raw, {
-      newId: randomId, users: prop.type === 'people' ? peopleFor(refs, current) : refs.accounts, optionsByName: new Map(), titles: new Map(), origin,
+      newId: randomId, users: prop.type === 'people' ? peopleFor(refs, current) : refs.accounts, optionsByName: new Map(), titles: new Map(), origin, tz,
     });
 
 /**
@@ -767,7 +768,7 @@ export function createRows(ctx: RowsCtx, by: Caller, dbId: string, raw: unknown,
       const relations: { prop: PropertyDef; before: string[]; after: string[] }[] = [];
       const titleInput = input.title === undefined ? {} : { title: input.title };
       const values = opts.agent ? idKeyed(draft.schema, input.values ?? {}) : (input.values ?? {});
-      const applied = applyValues(draft, { values: {}, title: '' }, { ...titleInput, ...values }, refs, relations, opts.agent ? agentValue(opts.agent.origin) : storedValue);
+      const applied = applyValues(draft, { values: {}, title: '' }, { ...titleInput, ...values }, refs, relations, opts.agent ? agentValue(opts.agent.origin, ctx.computer.tz) : storedValue);
       // Status properties start at their default option.
       for (const p of draft.schema.properties) {
         if (p.type === 'status' && !Object.hasOwn(applied.values, p.id) && p.config.options.some((o) => o.id === p.config.default)) applied.values[p.id] = p.config.default;
@@ -927,7 +928,7 @@ export function writeValues(ctx: RowsCtx, by: Caller, rowId: string, raw: unknow
     const draft = new SchemaDraft(db);
     const relations: { prop: PropertyDef; before: string[]; after: string[] }[] = [];
     const input = agent ? idKeyed(db.schema, raw) : raw;
-    const applied = applyValues(draft, row, input, refs, relations, agent ? agentValue(agent.origin) : storedValue);
+    const applied = applyValues(draft, row, input, refs, relations, agent ? agentValue(agent.origin, ctx.computer.tz) : storedValue);
     const now = Date.now();
     const txn: Txn = { by, now, guard: WRITE_GUARD, subject: rowId, staged: new Map(), schemas: new Map(), uid: new Map() };
     const valuesChanged = JSON.stringify(applied.values) !== JSON.stringify(row.values);

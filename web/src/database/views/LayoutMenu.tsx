@@ -1,4 +1,4 @@
-import { defaultView, LOAD_LIMITS, SUB_ITEM_DISPLAYS, VIEW_TYPES, type CardPreview, type CardSize, type FullView, type Schema, type ViewType } from '@ernation/shared';
+import { defaultView, isDateLike, LOAD_LIMITS, SUB_ITEM_DISPLAYS, VIEW_TYPES, type CardPreview, type CardSize, type FType, type FullView, type Schema, type ViewType } from '@ernation/shared';
 import { useId, type ReactNode } from 'react';
 import { useT } from '../../i18n';
 import { MenuDivider, MenuItem, Popover, type Anchor } from '../../ui/Popover';
@@ -12,7 +12,9 @@ import { VIEW_ICONS } from './ViewTabs';
 // show ("Alt öğeler": İç içe, Düz, Kapalı). A board's (Task 6): "Kart önizlemesi" (Yok, Sayfa kapağı,
 // Sayfa içeriği, Dosyalar ve medya, and which files property), "Kart boyutu", "Görseli sığdır",
 // "Renkli sütunlar" and "Sütun hesabı" (Yok or a count; a column's "⋯ › Hesapla" picks any). A list
-// shows sub-items as a table does.
+// shows sub-items as a table does. A calendar's (Task 13): "Takvimi şuna göre göster" (its
+// date-like properties; with none, "Tarih alanı ekle"), "Varsayılan görünüm" (Ay, Hafta) and "Hafta
+// sonlarını göster".
 
 /**
  * The patch that turns `view` into a view of `type`: the type, and what that type cannot be without
@@ -29,6 +31,8 @@ export function typePatch(view: FullView, type: ViewType, schema: Schema): Parti
       ? { chart: d.chart, group_settings: { ...view.group_settings, hide_empty: true }, sub_group_settings: { ...view.sub_group_settings, hide_empty: true } }
       : {}),
     ...(type === 'form' && !view.form ? { form: d.form } : {}),
+    // A calendar needs a date property: the first date one, as a new calendar starts.
+    ...(type === 'calendar' && !view.calendar.date_property && d.calendar.date_property ? { calendar: { ...view.calendar, date_property: d.calendar.date_property } } : {}),
   };
 }
 
@@ -47,7 +51,17 @@ function Section({ title, children }: { title: string; children: ReactNode }) {
   );
 }
 
-export function LayoutMenu(props: { anchor: Anchor; view: FullView; schema: Schema; onClose(): void; onPatch(patch: Partial<FullView>): void }) {
+export function LayoutMenu(props: {
+  anchor: Anchor;
+  view: FullView;
+  schema: Schema;
+  /** The formulas' result types (db-store `formulaTypesOf`): a calendar may show by a date formula. */
+  types?: ReadonlyMap<string, FType>;
+  onClose(): void;
+  onPatch(patch: Partial<FullView>): void;
+  /** A calendar's "Tarih alanı ekle" (adds a date property through the schema writer, F17). */
+  onAddDateProperty?: () => void;
+}) {
   const m = useT();
   const mv = m.database.views;
   const { view } = props;
@@ -90,6 +104,21 @@ export function LayoutMenu(props: { anchor: Anchor; view: FullView; schema: Sche
       {view.type === 'table' && <TableSection view={view} schema={props.schema} onPatch={set} />}
       {view.type === 'list' && props.schema.sub_items && <SubItemsSection view={view} onPatch={set} />}
       {view.type === 'board' && <BoardSection view={view} schema={props.schema} onPatch={set} />}
+      {view.type === 'calendar' && (
+        <CalendarSection
+          view={view}
+          schema={props.schema}
+          types={props.types ?? new Map()}
+          onPatch={set}
+          onAddDateProperty={
+            props.onAddDateProperty &&
+            (() => {
+              props.onClose();
+              props.onAddDateProperty!();
+            })
+          }
+        />
+      )}
     </Popover>
   );
 }
@@ -183,6 +212,33 @@ function BoardSection({ view, schema, onPatch }: { view: FullView; schema: Schem
         <MenuItem kind="radio" label={m.database.rollup.functions.count} checked={counting} onSelect={() => !counting && set({ column_calc: { fn: 'count', property: 'title' } })} />
         {calc && !counting && calcProp && <MenuItem kind="radio" label={`${m.database.rollup.functions[calc.fn]} · ${calcProp.name}`} checked onSelect={() => undefined} />}
       </Section>
+    </>
+  );
+}
+
+/** A calendar's own settings (Plan 5 Task 13). */
+function CalendarSection(props: { view: FullView; schema: Schema; types: ReadonlyMap<string, FType>; onPatch(patch: Partial<FullView>): void; onAddDateProperty?: () => void }) {
+  const m = useT();
+  const mc = m.database.calendar;
+  const c = props.view.calendar;
+  const dateLike = props.schema.properties.filter((p) => isDateLike(p, props.types));
+  return (
+    <>
+      <MenuDivider />
+      <Section title={mc.showBy}>
+        {dateLike.map((p) => (
+          <MenuItem key={p.id} kind="radio" label={p.name} checked={c.date_property === p.id} onSelect={() => c.date_property !== p.id && props.onPatch({ calendar: { ...c, date_property: p.id } })} />
+        ))}
+        {dateLike.length === 0 && props.onAddDateProperty && <MenuItem label={mc.addDateProperty} onSelect={props.onAddDateProperty} />}
+      </Section>
+      <MenuDivider />
+      <Section title={mc.defaultView}>
+        {(['month', 'week'] as const).map((mode) => (
+          <MenuItem key={mode} kind="radio" label={mode === 'month' ? mc.month : mc.week} checked={c.mode === mode} onSelect={() => c.mode !== mode && props.onPatch({ calendar: { ...c, mode } })} />
+        ))}
+      </Section>
+      <MenuDivider />
+      <MenuItem kind="checkbox" label={mc.showWeekends} checked={c.show_weekends} onSelect={() => props.onPatch({ calendar: { ...c, show_weekends: !c.show_weekends } })} />
     </>
   );
 }

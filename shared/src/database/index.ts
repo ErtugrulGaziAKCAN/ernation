@@ -5,5 +5,5 @@ export { isNumberRollup, ROLLUP_FUNCTIONS_BY_TYPE, rollupResultType, type FType 
 export { cleanName, foldCase, isObj, MAX_DESCRIPTION_CHARS, MAX_ID_CHARS, nameOf, randomId, UNIQUE_ID_PREFIX, validateSchema, type SchemaResult } from './schema';
 export { MAX_FILE_NAME_CHARS, normalizeValue, parseDateValue, type ValueCtx, type ValueResult } from './values';
 export { convertValue, type ConvertCtx, type Converted } from './convert';
-export { displayText, formatDateValue, formatNumber, inlineText, utcMinute, type DisplayCtx, type Locale } from './display';
+export { displayText, formatDateValue, formatNumber, inlineText, utcMinute, zonedValue, type DisplayCtx, type Locale } from './display';
 export { fromAgentValue, pageIdOf, toAgentValue, type AgentCtx } from './agent';

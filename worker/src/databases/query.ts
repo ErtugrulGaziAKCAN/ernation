@@ -10,6 +10,7 @@ import {
   MAX_GROUPS,
   MAX_NAME_CHARS,
   MAX_PER_GROUP,
+  MAX_RANGE_PAGE_SIZE,
   MAX_SEARCH_CHARS,
   MAX_SUB_GROUPS,
   normalizeStoredViews,
@@ -798,11 +799,21 @@ function viewOf(db: DbCache, raw: Record<string, unknown>, linkViews: unknown, t
   return view ?? stop(refuse(400, 'invalid_request'));
 }
 
-/** The query to validate: the view's filter, sorts, groups and sub-item scope, each replaced by the input's when it has that key. */
+/**
+ * The query to validate: the view's filter, sorts, groups and sub-item scope, each replaced by the
+ * input's when it has that key; a calendar's window (`range`) as the input gives it, and `no_date:
+ * true` as the view's calendar date property (Plan 5 Task 13; no view or no date property →
+ * invalid_range).
+ */
 function queryOf(db: DbCache, view: FullView | null, raw: Record<string, unknown>, byName: boolean, users: NamedValues): Record<string, unknown> {
   const q: Record<string, unknown> = {};
   if (view) for (const k of QUERY_PARTS) q[k] = view[k];
   for (const k of QUERY_PARTS) if (Object.hasOwn(raw, k)) q[k] = raw[k];
+  if (raw.range !== undefined && raw.range !== null) q.range = raw.range;
+  if (raw.no_date !== undefined && raw.no_date !== null) {
+    const property = view?.calendar.date_property;
+    q.no_date = raw.no_date === true && property ? { property } : stop(refuse(400, 'invalid_range'));
+  }
   if (byName) {
     if (Object.hasOwn(raw, 'filter')) q.filter = filterByName(db.schema, raw.filter, users);
     if (Object.hasOwn(raw, 'sorts')) q.sorts = sortsByName(db.schema, raw.sorts);
@@ -853,10 +864,11 @@ function count(v: unknown, max: number): number | undefined {
   return Number.isSafeInteger(v) && (v as number) >= 1 && (v as number) <= max ? (v as number) : stop(refuse(400, 'invalid_request'));
 }
 
-/** Validates a query's own fields before anything is read. */
+/** Validates a query's own fields before anything is read. A calendar window (`range`) may answer up to 500 rows in one call (F4). */
 function pagingOf(raw: Record<string, unknown>, dbId: string): Paging {
   const size = raw.page_size ?? MAX_PAGE_SIZE;
-  if (!Number.isSafeInteger(size) || (size as number) < 1 || (size as number) > MAX_PAGE_SIZE) return stop(refuse(400, 'invalid_request'));
+  const max = raw.range !== undefined && raw.range !== null ? MAX_RANGE_PAGE_SIZE : MAX_PAGE_SIZE;
+  if (!Number.isSafeInteger(size) || (size as number) < 1 || (size as number) > max) return stop(refuse(400, 'invalid_request'));
   if (raw.group !== undefined && raw.group !== null && typeof raw.group !== 'string') return stop(refuse(400, 'invalid_request'));
   const group = typeof raw.group === 'string' ? raw.group : undefined;
   const offset = raw.cursor === undefined || raw.cursor === null ? 0 : decodeCursor(raw.cursor, dbId, group);

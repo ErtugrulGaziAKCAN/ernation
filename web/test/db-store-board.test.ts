@@ -296,7 +296,7 @@ describe('a board in the store', () => {
     });
     store.start();
     await flush();
-    let writing = store.write('a', { durum: 'tmm' }, { group: { from: 'bsl', to: 'tmm' } });
+    let writing = store.write('a', { durum: 'tmm' }, { regroup: { group: { from: 'bsl', to: 'tmm' } } });
     await flush();
     expect(sent).toEqual([{ id: 'a', values: { durum: 'tmm' } }]);
     expect(columnOf(store.getState().rows, 'tmm')).toContain('a');
@@ -305,7 +305,7 @@ describe('a board in the store', () => {
     await writing;
     expect(columnOf(store.getState().rows, 'bsl')).toEqual(['a']);
     expect(reported).toHaveLength(1);
-    writing = store.write('a', { durum: 'tmm' }, { group: { from: 'bsl', to: 'tmm' } });
+    writing = store.write('a', { durum: 'tmm' }, { regroup: { group: { from: 'bsl', to: 'tmm' } } });
     await flush();
     answer(true);
     await writing;

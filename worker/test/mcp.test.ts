@@ -609,8 +609,20 @@ describe('databases (Plan 4 Task 8)', () => {
       Ad: 'Rapor yaz', Durum: 'Sürüyor', Etiketler: ['acil', 'yeni etiket'], Puan: 3, 'İki kat': 6, Sorumlu: ['member@mcp.test'], Telefon: '+90 555 000 00 00',
       Proje: [`${ORIGIN}/p/${projectRows[0]}`], 'Toplam bütçe': 100, Tarih: { start: '2026-12-05', end: null, tz: null },
     });
-    // A time with seconds and an offset is stored in UTC.
-    expect((await ok(memberToken, 'fetch', { id: r2!.id })).properties.Tarih).toEqual({ start: '2026-12-01T06:30', end: null, tz: null });
+    // A time with seconds and an offset is an instant: stored in the workspace's zone, which it carries (P5-R75), and read back with it.
+    expect((await ok(memberToken, 'fetch', { id: r2!.id })).properties.Tarih).toEqual({ start: '2026-12-01T09:30', end: null, tz: 'Europe/Istanbul' });
+    // Z, and an offset with the agent's own zone: the instant in that zone; a value read back is written again unchanged.
+    const [z, ny] = await newRows(memberToken, [
+      { title: 'Z', properties: { Tarih: '2026-12-01T10:00:00Z' } },
+      { title: 'New York', properties: { Tarih: { start: '2026-12-01T10:00:00Z', tz: 'America/New_York' } } },
+    ]);
+    const zRead = (await ok(memberToken, 'fetch', { id: z!.id })).properties.Tarih;
+    expect(zRead).toEqual({ start: '2026-12-01T13:00', end: null, tz: 'Europe/Istanbul' });
+    expect((await ok(memberToken, 'fetch', { id: ny!.id })).properties.Tarih).toEqual({ start: '2026-12-01T05:00', end: null, tz: 'America/New_York' });
+    const [again] = await newRows(memberToken, [{ title: 'Yine', properties: { Tarih: zRead } }]);
+    expect((await ok(memberToken, 'fetch', { id: again!.id })).properties.Tarih).toEqual(zRead);
+    // An offset with a zone nobody knows is refused, never stored as a silent UTC time (P5-R79).
+    expect(await refused(memberToken, 'create-pages', { parent: { type: 'database', id: gorevler() }, pages: [{ title: 'X', properties: { Tarih: { start: '2026-12-01T10:00:00Z', tz: 'Foo/Bar' } } }] })).toBe('invalid_property_value');
     // A new status name is refused: status options must exist.
     const bad = await call(memberToken, 'create-pages', { parent: { type: 'database', id: gorevler() }, pages: [{ title: 'X', properties: { Durum: 'Belki' } }] });
     expect(bad.isError).toBe(true);

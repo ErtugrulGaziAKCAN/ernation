@@ -157,7 +157,7 @@ export function Board(props: {
       return false;
     }
     // A sorted board's column change writes only the value (review M4); every other drop is a move.
-    if ('values' in res) void store.write(res.id, res.values, res.regroup);
+    if ('values' in res) void store.write(res.id, res.values, { regroup: res.regroup });
     else void store.moveRows([res]);
     return true;
   };

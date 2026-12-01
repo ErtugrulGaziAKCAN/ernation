@@ -52,6 +52,8 @@ export function Toolbar(props: {
   newView?: Partial<FullView>;
   onSelect(id: string): void;
   onAddRow(): void;
+  /** A calendar's "Tarih alanı ekle" in the Layout menu (Task 13; `edit`). */
+  onAddDateProperty?: () => void;
   /** "Veritabanı ayarları" (Plan 5 Task 9): the database's own settings, opened at this anchor. */
   onDatabaseSettings?(anchor: HTMLElement): void;
 }) {
@@ -218,7 +220,9 @@ export function Toolbar(props: {
           )}
         </Popover>
       )}
-      {panel?.kind === 'layout' && view && canEdit && <LayoutMenu anchor={panel.anchor} view={view} schema={props.schema} onClose={() => setPanel(null)} onPatch={patch} />}
+      {panel?.kind === 'layout' && view && canEdit && (
+        <LayoutMenu anchor={panel.anchor} view={view} schema={props.schema} types={types} onClose={() => setPanel(null)} onPatch={patch} onAddDateProperty={props.onAddDateProperty} />
+      )}
       {panel?.kind === 'group' && view && canEdit && (
         <GroupMenu anchor={panel.anchor} view={view} schema={props.schema} types={types} groups={state.groups} names={state.people} onClose={() => setPanel(null)} onPatch={patch} />
       )}

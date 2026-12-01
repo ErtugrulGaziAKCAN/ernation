@@ -7,6 +7,7 @@ export { CALC_FUNCTIONS, calcAllowed, isDateLike, MAX_STORED_GROUP_KEYS, normali
 export { applyViewOps, parseViewOps, viewsBytes, type ViewOpsResult } from './ops';
 export { checkFormAnswers, visibleQuestions, type FormCheck } from './form';
 export { hasHiddenValue, hiddenPageIds, hiddenValue, isHiddenValue, keepUnseen, maskHiddenIds, type HiddenValue } from './hidden-ids';
+export { addDays, addMonthsTo, calendarColorProperty, calendarWindow, dayOf, daysBetween, monthGrid, MONTH_GRID_DAYS, placeEvents, resizeDate, shiftDate, timeOf, todayKey, weekDays, type CalendarBar } from './calendar';
 export {
   emptyLayout,
   isEmptyLayoutValue,

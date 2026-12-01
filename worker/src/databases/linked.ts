@@ -42,11 +42,11 @@ export async function linkedViewBody(db: D1Database, me: AuthUser, linkId: strin
     db.prepare(hiddenViewIdsSql('linked_views l', 'l.id = ?1', 'l.views', me.role)).bind(linkId, me.id),
   ]);
   checkLevel(access, 'view');
-  const link = extra[3]?.results[0] as { j: string; database_id: string; hr: number } | undefined;
+  const link = extra[4]?.results[0] as { j: string; database_id: string; hr: number } | undefined;
   if (!link || link.database_id !== databaseId || link.hr <= 0) fail(404, 'page_not_found');
   const database = databaseJson(extra);
   if (!database) fail(404, 'page_not_found');
-  const unseen = new Set(((extra[4]?.results ?? []) as { id: string }[]).map((r) => r.id));
+  const unseen = new Set(((extra[5]?.results ?? []) as { id: string }[]).map((r) => r.id));
   return `{"link":${maskViewsIn(link.j, unseen)},"database":${database}}`;
 }
 

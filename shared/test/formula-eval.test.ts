@@ -1,6 +1,8 @@
 import { describe, expect, it } from 'vitest';
 import type { Computed, PropertyDef } from '../src/database';
 import { SCHEMA, DB_ID, PROPS } from './fixtures/database';
+import { formatDateValue } from '../src/database/display';
+import { calendarSpan, dayKey, shownSpan } from '../src/database/dates';
 import {
   compileFormula,
   createRegistry,
@@ -73,7 +75,7 @@ function compiled(src: string) {
   if (!c.ok) throw new Error(`${src}: ${JSON.stringify(c.error)}`);
   return c.formula;
 }
-const run = (src: string, values: Values = VALUES) => compiled(src).run(evalCtx(values));
+const run = (src: string, values: Values = VALUES, tz?: string) => compiled(src).run(tz ? { ...evalCtx(values), tz } : evalCtx(values));
 
 describe('formula evaluation', () => {
   it('let and lets bind names', () => {
@@ -107,16 +109,41 @@ describe('formula evaluation', () => {
     expect(run('[prop("Boş") * 2]')).toEqual(list(n(0)));
   });
 
-  it('dates compare as instants: a wall time in its zone, a UTC time, a day at UTC midnight', () => {
+  it("dates compare as instants: a wall time in its zone, a floating time in the formula's zone (P5-R75), a day at UTC midnight", () => {
     const date = (start: string, tz: string | null): Computed => ({ t: 'date', v: { start, end: null, tz } });
     const values: Values = {
       [ROW]: { db: OWN, props: { [OWN_PROPS.sonTarih.id]: date('2026-12-01T01:00', 'Europe/Istanbul'), [OWN_PROPS.ilgili.id]: pages(...RELATED) } },
       [RELATED[0]]: { db: OTHER, props: { [OTHER_PROPS.tarih.id]: date('2026-11-30T23:30', null) } },
       [RELATED[1]]: { db: OTHER, props: { [OTHER_PROPS.tarih.id]: date('2026-11-30', null) } },
     };
-    // 2026-12-01 01:00 in Istanbul is 2026-11-30 22:00 UTC.
+    // 2026-12-01 01:00 in Istanbul is 2026-11-30 22:00 UTC; the floating 23:30 is read in the formula's
+    // zone (Istanbul: 20:30 UTC, before it), no longer as a UTC time (23:30 UTC, after it).
     expect(run('let(a, prop("Son tarih"), prop("İlgili").map(current.prop("Tarih") < a))', values))
+      .toEqual(list({ t: 'boolean', v: true }, { t: 'boolean', v: true }));
+    // Read in UTC (a caller with no zone) the floating time would come after.
+    expect(run('let(a, prop("Son tarih"), prop("İlgili").map(current.prop("Tarih") < a))', values, 'UTC'))
       .toEqual(list({ t: 'boolean', v: false }, { t: 'boolean', v: true }));
+  });
+
+  it('one date-time reads the same day and time on every surface: the cell, the filter, the calendar and formula fields (P5-R75)', () => {
+    for (const tz of [null, 'UTC', 'America/New_York']) {
+      const v = { start: '2026-12-03T22:30', end: null, tz };
+      for (const viewer of ['Europe/Istanbul', 'Asia/Tokyo', 'America/Los_Angeles']) {
+        expect(formatDateValue(v, { date_format: 'full', time_format: '24' }, { locale: 'en', tz: viewer, now: 0 }), `${tz} ${viewer}`).toBe('December 3, 2026 22:30');
+        expect(dayKey(Math.floor(shownSpan(v, viewer)!.start / 86_400_000))).toBe('2026-12-03');
+        expect(dayKey(calendarSpan(v, viewer)!.start)).toBe('2026-12-03');
+      }
+      const values: Values = { ...VALUES, [RELATED[0]]: { db: OTHER, props: { [OTHER_PROPS.tarih.id]: { t: 'date', v } } } };
+      const first = 'prop("İlgili").map(current.prop("Tarih")).first()';
+      const field = (fn: string) => {
+        const c = compileFormula(`${fn}(${first})`, env, defaultRegistry);
+        if (!c.ok) throw new Error(JSON.stringify(c.error));
+        return c.formula.run(evalCtx(values));
+      };
+      expect(field('date')).toEqual(n(3));
+      expect(field('hour')).toEqual(n(22));
+      expect(field('minute')).toEqual(n(30));
+    }
   });
 
   it('division and remainder by zero are empty', () => {

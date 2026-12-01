@@ -32,6 +32,7 @@ export const TITLES = {
   tableDemo: 'Tablo denemesi',
   bigTable: 'Büyük tablo',
   boardDemo: 'Pano denemesi',
+  calendarDemo: 'Takvim denemesi',
   rowLayout: 'Satır düzeni',
   lockedDb: 'Kilitli tablo',
   forms: 'Form denemesi',
@@ -86,6 +87,16 @@ export type Seed = {
   boardDemo: string;
   boardViews: Record<'colored' | 'content' | 'cover' | 'large' | 'swimlanes' | 'hidden' | 'ungrouped' | 'listGrouped', string>;
   readonlyBoard: string;
+  /**
+   * Plan 5 Task 13: Görevler's calendar "Takvim" by Bitiş (its rows dated in the month the sweep runs
+   * in: five on the 3rd, a 3-day range across a week's edge, two with none), and "Takvim denemesi"
+   * (the member may only view it) with a calendar per screen; changed by no screen.
+   */
+  taskCalendar: string;
+  calendarDemo: string;
+  calendarViews: Record<'month' | 'weekdays' | 'noDate', string>;
+  /** The month the calendar rows are in (`YYYY-MM`). */
+  calendarMonth: string;
   /** Plan 5 Task 9: "Satır düzeni" (a row layout, a side and a center view) and its rows (the first is LAYOUT_ROW); "Kilitli tablo", locked. Changed by no screen. */
   rowLayout: string;
   layoutRows: string[];

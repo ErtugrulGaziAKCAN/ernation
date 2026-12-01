@@ -265,6 +265,52 @@ async function seedDatabases(owner: import('@playwright/test').Page, genel: stri
   const roEtiket = readonly.database.schema.properties.find((p) => p.name === 'Etiket')!.id;
   const readonlyBoard = (await views(readonly.page.id, [{ op: 'add', view: { type: 'board', name: 'Pano', group_by: { property: roEtiket } } }])).views.at(-1)!.id;
 
+  // The calendar (Plan 5 Task 13): Görevler's "Takvim" by Bitiş, its rows dated in the month the
+  // sweep runs in (the calendar opens on today's month): five rows on the 3rd (one at 14:30), a
+  // 3-day range from the second Saturday across the week's edge, two rows with no date.
+  const now = new Date();
+  const month = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}`;
+  const on = (d: number) => `${month}-${String(d).padStart(2, '0')}`;
+  const saturday = [8, 9, 10, 11, 12, 13, 14].find((d) => new Date(now.getFullYear(), now.getMonth(), d).getDay() === 6)!;
+  const bitis = id('Bitiş');
+  const dates: (object | null)[] = [
+    { start: on(3), end: null, tz: null },
+    { start: on(saturday), end: on(saturday + 2), tz: null },
+    { start: on(3), end: null, tz: null },
+    { start: `${on(3)}T14:30`, end: null, tz: 'Europe/Istanbul' },
+    null,
+    { start: on(3), end: null, tz: null },
+    null,
+    { start: on(3), end: null, tz: null },
+  ];
+  for (const [i, value] of dates.entries()) await apiIn(owner, 'PATCH', `/api/pages/${made[i]!}/properties`, { values: { [bitis]: value } });
+  const taskCalendar = (await views(t, [{ op: 'add', view: { type: 'calendar', name: 'Takvim', calendar: { date_property: bitis, mode: 'month', show_weekends: true } } }])).views.at(-1)!.id;
+  // "Takvim denemesi", in the owner's private section and shared with the member to view only (as
+  // Okuma Tablosu): a calendar per screen (by Tarih, weekdays only, and one with no date property chosen yet).
+  const calDemo = await create(
+    TITLES.calendarDemo,
+    [
+      { name: 'Tarih', type: 'date' },
+      { name: 'Durum', type: 'select', config: { options: [{ name: 'Açık', color: 'blue' }, { name: 'Sürüyor', color: 'orange' }, { name: 'Kapalı', color: 'green' }] } },
+    ],
+    priv,
+  );
+  const cd = calDemo.page.id;
+  const calProp = (name: string) => calDemo.database.schema.properties.find((p) => p.name === name)!;
+  const tarihId = calProp('Tarih').id;
+  const cdo = (name: string) => calProp('Durum').config.options!.find((o) => o.name === name)!.id;
+  await rows(cd, [
+    ['Planlama toplantısı', on(4), null, 'Açık'], ['Tasarım incelemesi', on(4), null, 'Sürüyor'], ['Sürüm hazırlığı', on(16), on(18), 'Sürüyor'],
+    ['Müşteri görüşmesi', on(21), null, 'Kapalı'], ['Haftalık rapor', on(25), null, 'Açık'], ['Tarihi belirsiz iş', null, null, 'Açık'],
+  ].map(([title, start, end, durum]) => ({ title, values: { ...(start ? { [tarihId]: { start, end, tz: null } } : {}), [calProp('Durum').id]: cdo(durum as string) } })));
+  const calIds = (
+    await views(cd, [
+      { op: 'add', view: { type: 'calendar', name: 'Takvim', calendar: { date_property: tarihId, mode: 'month', show_weekends: true } } },
+      { op: 'add', view: { type: 'calendar', name: 'İş günleri', calendar: { date_property: tarihId, mode: 'month', show_weekends: false } } },
+      { op: 'add', view: { type: 'calendar', name: 'Tarih seçilmemiş', calendar: { date_property: null, mode: 'month', show_weekends: true } } },
+    ])
+  ).views.slice(-3).map((v) => v.id);
+  await apiIn(owner, 'PUT', `/api/pages/${cd}/share`, { principal: `u:${memberId}`, level: 'view' });
   // The peek and the row page layout (Plan 5 Task 9): "Satır düzeni" with a layout (Durum pinned,
   // two sections, Metin hidden when empty, Proje as a table), a side and a center view; "Kilitli
   // tablo", locked. Changed by no screen.
@@ -373,6 +419,10 @@ async function seedDatabases(owner: import('@playwright/test').Page, genel: stri
     boardDemo: bd,
     boardViews: Object.fromEntries(boardKeys.map((k, i) => [k, boardIds[i]!])) as Seed['boardViews'],
     readonlyBoard,
+    taskCalendar,
+    calendarDemo: cd,
+    calendarViews: { month: calIds[0]!, weekdays: calIds[1]!, noDate: calIds[2]! },
+    calendarMonth: month,
     rowLayout: ld,
     layoutRows,
     layoutViews: { side: layoutSide, center: layoutCenter },

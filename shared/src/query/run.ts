@@ -3,8 +3,10 @@
 // followed by its sub-items, siblings in sort order, so a page of results keeps parents first.
 import { MAX_NAME_CHARS, type PropertyDef, type Schema } from '../database';
 import { clip, isObj } from '../database/schema';
-import { todayIn } from '../database/dates';
+import { calendarSpan, instantDay, isoDay, todayIn } from '../database/dates';
+import { parseDateValue } from '../database/values';
 import { calculateAll } from './calculate';
+import { isDateLike as dateLike } from './date-like';
 import { checkFilter, compileFilter, FilterInvalid, type FormulaTypes, type MatchCtx } from './filter';
 import { checkGroupBy, GroupInvalid, grouper, layoutGroups, type Slot } from './group';
 import { searcher } from './search';
@@ -13,10 +15,12 @@ import {
   MAX_CONDITIONS,
   MAX_FILTER_DEPTH,
   MAX_FILTER_GROUPS,
+  MAX_RANGE_DAYS,
   MAX_SORTS,
   type Group,
   type GroupCell,
   type GroupDisplay,
+  type DateRange,
   type Query,
   type QueryCtx,
   type QueryEntry,
@@ -28,7 +32,8 @@ import {
 
 export type QueryCheck =
   | { ok: true; query: Query }
-  | { ok: false; code: 'invalid_filter' | 'invalid_sort' | 'invalid_group'; params?: { property?: string } };
+  | { ok: false; code: 'invalid_filter' | 'invalid_sort' | 'invalid_group'; params?: { property?: string } }
+  | { ok: false; code: 'invalid_range'; params?: undefined };
 
 const SCOPES: readonly SubItemScope[] = ['parents', 'parents_and_children', 'children'];
 
@@ -42,6 +47,17 @@ const propsOf = (schema: Schema) => new Map<string, PropertyDef>(schema.properti
 
 function refusal(code: 'invalid_filter' | 'invalid_sort' | 'invalid_group', property?: string): QueryCheck {
   return property === undefined ? { ok: false, code } : { ok: false, code, params: { property: clip(property, MAX_NAME_CHARS) } };
+}
+
+/** An untrusted calendar window: a date-like property and two ISO days, `from` ≤ `to`, at most MAX_RANGE_DAYS days; null otherwise. */
+function checkRange(props: Map<string, PropertyDef>, r: unknown, types: FormulaTypes | undefined): DateRange | null {
+  if (!isObj(r) || typeof r.property !== 'string' || !dateLike(props.get(r.property), types)) return null;
+  const DAY = /^\d{4}-\d{2}-\d{2}$/;
+  if (typeof r.from !== 'string' || typeof r.to !== 'string' || !DAY.test(r.from) || !DAY.test(r.to)) return null;
+  const from = isoDay(r.from);
+  const to = isoDay(r.to);
+  if (from === null || to === null || to < from || to - from + 1 > MAX_RANGE_DAYS) return null;
+  return { property: r.property, from: r.from, to: r.to };
 }
 
 /**
@@ -75,6 +91,20 @@ export function validateQuery(schema: Schema, q: unknown, formulaTypes?: Formula
       throw e;
     }
   }
+  // A calendar's window or its rows without a date (Plan 5 Task 13): never both.
+  const hasRange = q.range !== undefined && q.range !== null;
+  const hasNoDate = q.no_date !== undefined && q.no_date !== null;
+  if (hasRange && hasNoDate) return { ok: false, code: 'invalid_range' };
+  if (hasRange) {
+    const r = checkRange(props, q.range, formulaTypes);
+    if (!r) return { ok: false, code: 'invalid_range' };
+    query.range = r;
+  }
+  if (hasNoDate) {
+    const nd = q.no_date;
+    if (!isObj(nd) || typeof nd.property !== 'string' || !dateLike(props.get(nd.property), formulaTypes)) return { ok: false, code: 'invalid_range' };
+    query.no_date = { property: nd.property };
+  }
   try {
     if (q.group_by !== undefined && q.group_by !== null) query.group_by = checkGroupBy(props, q.group_by);
     if (q.sub_group_by !== undefined && q.sub_group_by !== null) {
@@ -86,6 +116,54 @@ export function validateQuery(schema: Schema, q: unknown, formulaTypes?: Formula
     throw e;
   }
   return { ok: true, query };
+}
+
+/**
+ * The days a row's date-like property covers for a viewer in `tz` (day numbers), or null when it
+ * is empty: a restricted or failed formula is empty (F5), a created or edited time is its instant's
+ * day, a date value follows F26 (`calendarSpan`).
+ */
+function rowDays(prop: PropertyDef, row: QueryRow, tz: string): { start: number; end: number } | null {
+  switch (prop.type) {
+    case 'date': {
+      const v = parseDateValue(row.values[prop.id]);
+      return v ? calendarSpan(v, tz) : null;
+    }
+    case 'created_time':
+    case 'last_edited_time': {
+      const ms = prop.type === 'created_time' ? row.created_at : row.edited_at;
+      if (!Number.isFinite(ms)) return null;
+      const d = instantDay(ms, tz);
+      return { start: d, end: d };
+    }
+    case 'formula': {
+      const c = row.computed[prop.id];
+      const v = c?.t === 'date' ? parseDateValue(c.v) : null;
+      return v ? calendarSpan(v, tz) : null;
+    }
+    default:
+      return null;
+  }
+}
+
+/** The calendar's part of a query (`range`, `no_date`) as a row test, or null when it has none. */
+function dated(props: Map<string, PropertyDef>, q: Query, tz: string): ((r: QueryRow) => boolean) | null {
+  if (q.range) {
+    const prop = props.get(q.range.property);
+    const from = isoDay(q.range.from);
+    const to = isoDay(q.range.to);
+    if (!prop || from === null || to === null) return () => false;
+    return (r) => {
+      const d = rowDays(prop, r, tz);
+      return d !== null && d.start <= to && d.end >= from;
+    };
+  }
+  if (q.no_date) {
+    const prop = props.get(q.no_date.property);
+    if (!prop) return () => true;
+    return (r) => rowDays(prop, r, tz) === null;
+  }
+  return null;
 }
 
 /**
@@ -142,7 +220,8 @@ function scoped(rows: readonly QueryRow[], parent: Map<string, string | null>, s
  * ancestors of a match stay as context); the calculations run over every kept row that is not
  * context, before any group setting, and per group over that group's rows; the group settings
  * hide groups and their rows, drop empty groups, order the rest; `max_groups` and
- * `max_sub_groups` cut what is left (`groups_truncated`, `sub_groups_truncated`).
+ * `max_sub_groups` cut what is left (`groups_truncated`, `sub_groups_truncated`). A calendar's
+ * `range` and `no_date` (Plan 5 Task 13) keep rows as the filter does, on the same masked rows.
  */
 export function runQuery(schema: Schema, rows: readonly QueryRow[], q: Query, ctx: QueryCtx, opts: QueryOptions = {}): QueryResult {
   const props = propsOf(schema);
@@ -150,7 +229,8 @@ export function runQuery(schema: Schema, rows: readonly QueryRow[], q: Query, ct
   const mctx: MatchCtx = { props, tz: ctx.tz, today, week_start: ctx.week_start, me: ctx.me, titles: ctx.titles };
   const matches = q.filter ? compileFilter(q.filter, mctx) : null;
   const search = opts.search ? searcher(schema, opts.search, ctx) : null;
-  const pass = (r: QueryRow) => (matches === null || matches(r)) && (search === null || search(r));
+  const window = dated(props, q, ctx.tz);
+  const pass = (r: QueryRow) => (matches === null || matches(r)) && (search === null || search(r)) && (window === null || window(r));
 
   let ordered: { row: QueryRow; context: boolean }[];
   if (schema.sub_items === null) {

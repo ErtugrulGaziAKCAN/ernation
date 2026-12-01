@@ -1,14 +1,17 @@
 // Dates. A date value is a day (`YYYY-MM-DD`, no time and no zone) or a wall time
-// (`YYYY-MM-DDTHH:mm`) in its zone, UTC when the zone is null. Calendar fields (year … minute,
-// day of week, ISO week) are read as the cell shows them: a day as written, a wall time with a
-// zone as written, a UTC time in the formula's zone (ctx.tz, through Intl). For timestamp() a day
-// is its UTC midnight (as Task 2 orders dates); for hour and minute steps, and in a range that
-// mixes a day with a time, it is its midnight in the formula's zone.
+// (`YYYY-MM-DDTHH:mm`) in its zone, or floating when the zone is null (P5-R75). Calendar fields
+// (year … minute, day of week, ISO week) are read as the cell shows them: as written. Where an
+// instant is needed (timestamp(), comparisons, hour and minute steps) a floating time is read in
+// the formula's zone (ctx.tz: the workspace's at write time). For timestamp() a day is its UTC
+// midnight (as Task 2 orders dates); for hour and minute steps, and in a range that mixes a day
+// with a time, it is its midnight in the formula's zone. Every instant a function makes (now(),
+// fromTimestamp(), parseDate() with Z or an offset, a range across zones) carries the formula's
+// zone, never a zone-less UTC time.
 // month() is 1–12, day() 1 (Monday) – 7 (Sunday), date() the day of the month, week() the ISO
 // week. Units: years, quarters, months, weeks, days, hours, minutes (a singular is accepted).
 // formatDate takes day.js tokens and writes English names, as Notion's formula output does.
 import type { Computed, DateValue } from '../../database';
-import { partsIn, utcMinute, utcMs } from '../../database/display';
+import { partsIn, utcMs, zonedValue } from '../../database/display';
 import { validCalendar } from '../../database/values';
 import { pointMs, textOut } from '../eval';
 import type { EvalCtx, Registry } from '../types';
@@ -27,8 +30,8 @@ const wallText = (w: Wall) => `${dayText(w)}T${pad(w.h)}:${pad(w.mi)}`;
 const hasTime = (s: string) => s.includes('T');
 const inRange = (w: Wall) => w.y >= 0 && w.y <= 9999;
 
-/** The instant of a point for hour and minute steps: a day is its midnight in the formula's zone. */
-const stepMs = (s: string, tz: string | null, ctx: EvalCtx) => (hasTime(s) ? pointMs(s, tz) : pointMs(`${s}T00:00`, ctx.tz));
+/** The instant of a point for hour and minute steps: a day (and a floating time) in the formula's zone. */
+const stepMs = (s: string, tz: string | null, ctx: EvalCtx) => (hasTime(s) ? pointMs(s, tz, ctx.tz) : pointMs(`${s}T00:00`, ctx.tz));
 
 function parseWall(s: string): Wall {
   const [date, time] = s.split('T') as [string, string | undefined];
@@ -37,18 +40,13 @@ function parseWall(s: string): Wall {
   return { y, m, d, h, mi };
 }
 
-/** The calendar day and wall time a date point shows (see the file comment). */
-function fieldsOf(s: string, tz: string | null, ctx: EvalCtx): Wall {
-  if (!hasTime(s) || tz !== null) return parseWall(s);
-  return partsIn(pointMs(s, null), ctx.tz);
+/** The calendar day and wall time a date point shows: as written (P5-R75). */
+function fieldsOf(s: string, _tz: string | null, _ctx: EvalCtx): Wall {
+  return parseWall(s);
 }
 
-/** Wall fields of instant `ms`: in zone `tz`, or UTC. */
-function wallAt(ms: number, tz: string | null): Wall {
-  if (tz !== null) return partsIn(ms, tz);
-  const t = new Date(ms);
-  return { y: t.getUTCFullYear(), m: t.getUTCMonth() + 1, d: t.getUTCDate(), h: t.getUTCHours(), mi: t.getUTCMinutes() };
-}
+/** Wall fields of instant `ms` in zone `tz`. */
+const wallAt = (ms: number, tz: string): Wall => partsIn(ms, tz);
 
 const daysIn = (y: number, m: number) => new Date(utcMs(y, m + 1, 1) - DAY_MS).getUTCDate();
 
@@ -73,21 +71,15 @@ function unitOf(v: Computed): Unit {
 /** One point moved by `n` units, kept in its own representation. Null when it leaves years 0–9999. */
 function addPoint(s: string, tz: string | null, n: number, unit: Unit, ctx: EvalCtx): { s: string; tz: string | null } | null {
   if (unit === 'hours' || unit === 'minutes') {
-    // A fixed duration; a day becomes its midnight in the formula's zone.
-    const zone = hasTime(s) ? tz : ctx.tz;
-    const w = wallAt(stepMs(s, tz, ctx) + n * UNIT_MS[unit], zone);
-    return inRange(w) ? { s: wallText(w), tz: zone } : null;
+    // A fixed duration, on the instant: a day becomes its midnight in the formula's zone (and takes
+    // that zone); a floating time is read in the formula's zone and stays floating.
+    const w = wallAt(stepMs(s, tz, ctx) + n * UNIT_MS[unit], hasTime(s) ? (tz ?? ctx.tz) : ctx.tz);
+    return inRange(w) ? { s: wallText(w), tz: hasTime(s) ? tz : ctx.tz } : null;
   }
-  if (!hasTime(s) || tz !== null) {
-    const w = shiftBy(parseWall(s), n, unit);
-    if (!inRange(w)) return null;
-    return { s: hasTime(s) ? wallText(w) : dayText(w), tz };
-  }
-  // A UTC time moves on the calendar of the formula's zone, so "1 day later" keeps its wall time.
-  const w = shiftBy(partsIn(pointMs(s, null), ctx.tz), n, unit);
+  // Calendar units move the written wall time, in any zone (P5-R75): "1 day later" keeps it.
+  const w = shiftBy(parseWall(s), n, unit);
   if (!inRange(w)) return null;
-  const out = wallAt(pointMs(wallText(w), ctx.tz), null);
-  return inRange(out) ? { s: wallText(out), tz: null } : null;
+  return { s: hasTime(s) ? wallText(w) : dayText(w), tz };
 }
 
 /**
@@ -184,7 +176,7 @@ export function formatWall(w: Wall, format: string): string {
 
 const ISO = /^(\d{4})-(\d{2})-(\d{2})(?:[T ](\d{2}):(\d{2})(?::(\d{2})(?:\.\d+)?)?(Z|[+-](\d{2}):?(\d{2}))?)?$/;
 
-/** ISO 8601 text: a day, a wall time in the formula's zone, or (with Z or an offset) an instant. */
+/** ISO 8601 text: a day, a wall time in the formula's zone, or (with Z or an offset) an instant, kept in the formula's zone. */
 function parseDate(s: string, ctx: EvalCtx): Computed {
   const m = ISO.exec(s.trim());
   if (!m) return EMPTY;
@@ -201,8 +193,8 @@ function parseDate(s: string, ctx: EvalCtx): Computed {
     if (Number(m[9]) > 59 || minutes > 14 * 60) return EMPTY;
     ms -= (offset[0] === '-' ? -1 : 1) * minutes * 60_000;
   }
-  const out = wallAt(ms, null);
-  return inRange(out) ? { t: 'date', v: { start: wallText(out), end: null, tz: null } } : EMPTY;
+  const out = wallAt(ms, ctx.tz);
+  return inRange(out) ? { t: 'date', v: { start: wallText(out), end: null, tz: ctx.tz } } : EMPTY;
 }
 
 /** One range from the start of `a` to the end (or start) of `b`, in order. */
@@ -211,20 +203,20 @@ function range(a: DateValue, b: DateValue, ctx: EvalCtx): Computed {
   let start = { s: a.start, tz: a.tz };
   let end = { s: bEnd, tz: b.tz };
   if (hasTime(start.s) !== hasTime(end.s) || (hasTime(start.s) && start.tz !== end.tz)) {
-    // Different kinds or zones: both as UTC times (a day at its midnight in the formula's zone).
-    const utc = (p: { s: string; tz: string | null }) => ({
-      s: wallText(wallAt(stepMs(p.s, p.tz, ctx), null)),
-      tz: null,
+    // Different kinds or zones: both as instants in the formula's zone (a day at its midnight there).
+    const zoned = (p: { s: string; tz: string | null }): { s: string; tz: string | null } => ({
+      s: wallText(wallAt(stepMs(p.s, p.tz, ctx), ctx.tz)),
+      tz: ctx.tz,
     });
-    start = utc(start);
-    end = utc(end);
+    start = zoned(start);
+    end = zoned(end);
   }
-  if (pointMs(end.s, end.tz) < pointMs(start.s, start.tz)) [start, end] = [end, start];
+  if (pointMs(end.s, end.tz, ctx.tz) < pointMs(start.s, start.tz, ctx.tz)) [start, end] = [end, start];
   return { t: 'date', v: { start: start.s, end: end.s, tz: start.tz } };
 }
 
 export function registerDate(r: Registry): void {
-  define(r, 'now', { params: [], volatile: true, returns: 'date', run: (_a, ctx) => ({ t: 'date', v: { start: utcMinute(ctx.now), end: null, tz: null } }) });
+  define(r, 'now', { params: [], volatile: true, returns: 'date', run: (_a, ctx) => ({ t: 'date', v: zonedValue(ctx.now, ctx.tz) }) });
   define(r, 'today', {
     params: [],
     volatile: true,
@@ -243,19 +235,19 @@ export function registerDate(r: Registry): void {
   define(r, 'timestamp', {
     params: ['date'],
     returns: 'number',
-    run: ([v]) => {
+    run: ([v], ctx) => {
       const d = dateArg(v!);
-      return d ? { t: 'number', v: pointMs(d.start, d.tz) } : EMPTY;
+      return d ? { t: 'number', v: pointMs(d.start, d.tz, ctx.tz) } : EMPTY;
     },
   });
   define(r, 'fromTimestamp', {
     params: ['number'],
     returns: 'date',
-    run: ([v]) => {
+    run: ([v], ctx) => {
       const ms = num(v!);
       if (!Number.isFinite(ms)) return EMPTY;
-      const w = wallAt(ms, null);
-      return inRange(w) ? { t: 'date', v: { start: wallText(w), end: null, tz: null } } : EMPTY;
+      const w = wallAt(ms, ctx.tz);
+      return inRange(w) ? { t: 'date', v: { start: wallText(w), end: null, tz: ctx.tz } } : EMPTY;
     },
   });
 
