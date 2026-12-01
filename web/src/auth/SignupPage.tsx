@@ -2,24 +2,25 @@ import { useState, type FormEvent } from 'react';
 import { api } from '../api';
 import { useT } from '../i18n';
 import { navigate } from '../router';
-import { AuthCard, GoogleButton, LegalLinks, nextPaint } from './AuthCard';
+import { AuthCard, GoogleButton, googleErrorText, LegalLinks, nextPaint } from './AuthCard';
 
 // Create an account (/signup): Google, or name + email + a password. The
 // password never leaves the browser (api.signup stretches it like the invite
 // join does). The account waits for the owner's approval. An invited address
 // is applied only through Google or the invite link: a password sign-up for it
 // answers invite_use_link, shown here like every error (its text in the
-// user's language). A closed workspace answers signup_closed.
+// user's language). A closed workspace answers signup_closed. A Google
+// refusal sent here as /signup?error=<code> shows like the sign-in page's.
 
 const MIN_PASSWORD = 8;
 
-export function SignupPage({ onSignedUp }: { onSignedUp: () => void }) {
+export function SignupPage({ error, onSignedUp }: { error: string | null; onSignedUp: () => void }) {
   const m = useT();
   const [name, setName] = useState('');
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [busy, setBusy] = useState(false);
-  const [message, setMessage] = useState<string | null>(null);
+  const [message, setMessage] = useState<string | null>(() => googleErrorText(error));
 
   const submit = async (e: FormEvent) => {
     e.preventDefault();

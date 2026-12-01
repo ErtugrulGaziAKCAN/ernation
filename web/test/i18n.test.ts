@@ -29,6 +29,10 @@ function leaves(v: unknown, path = ''): [string, string][] {
 /** Source files as text (Vite reads them; no Node file APIs in the web tests). */
 const WEB_SOURCES = import.meta.glob<string>('../src/**/*.{ts,tsx}', { query: '?raw', import: 'default', eager: true });
 
+/** The Worker's sign-in routes and the desktop shell, which send the browser or the app's window to /login?error=<code>. */
+const WORKER_AUTH = import.meta.glob<string>('../../worker/src/auth/*.ts', { query: '?raw', import: 'default', eager: true });
+const DESKTOP_SOURCES = import.meta.glob<string>('../../desktop/src/*.js', { query: '?raw', import: 'default', eager: true });
+
 const placeholders = (s: string) => [...s.matchAll(/\{(\w+)\}/g)].map((m) => m[1]).sort();
 
 describe('message files', () => {
@@ -65,6 +69,15 @@ describe('message files', () => {
       expect(en.googleErrors[code], code).toBeTruthy();
     }
     expect(Object.keys(en.googleErrors).sort()).toEqual([...GOOGLE_REFUSALS].sort());
+  });
+
+  it('every Google error code the Worker or the desktop app sends to the sign-in page has a text', () => {
+    // Literal `error=<code>` redirects and loads; the callback's refuse(code) is typed by GoogleRefusal.
+    const sent = [...Object.values(WORKER_AUTH), ...Object.values(DESKTOP_SOURCES)].flatMap((text) =>
+      [...text.matchAll(/[?&]error=([a-z-]+)/g)].map((m) => m[1]!),
+    );
+    expect(sent.length).toBeGreaterThan(0);
+    for (const code of new Set(sent)) expect(GOOGLE_REFUSALS, code).toContain(code);
   });
 });
 

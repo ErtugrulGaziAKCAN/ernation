@@ -1416,6 +1416,28 @@ body.resizing {
 .auth-link:hover {
   text-decoration: underline;
 }
+/* The desktop app's wait for the browser (GoogleButton): Tekrar dene, Vazgeç. */
+.auth-wait-error {
+  margin-top: 12px;
+}
+.auth-wait-actions {
+  display: flex;
+  justify-content: center;
+  gap: 16px;
+  margin-top: 8px;
+}
+.auth-wait-actions .auth-link {
+  padding: 0;
+  border: 0;
+  background: none;
+  font: inherit;
+  font-size: 14px;
+  line-height: 20px;
+  cursor: pointer;
+}
+.auth-continue {
+  margin-top: 16px;
+}
 .auth-legal {
   display: flex;
   justify-content: center;
