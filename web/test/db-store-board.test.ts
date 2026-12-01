@@ -223,6 +223,24 @@ describe('a board in the store', () => {
     store.stop();
   });
 
+  it('a card dropped first in a column (after: null with its target group, P5-R76) lands first in that column only', async () => {
+    const rows = [row('a', { durum: 'bsl' }), row('b', { durum: 'bsl' }), row('c', { durum: 'tmm' }), row('d', { durum: 'tmm' })];
+    const server = boardServer(() => rows, (r) => [r.values.durum as string], ['bsl', 'tmm']);
+    let release!: () => void;
+    const { store } = open(boardView(), server, { move: () => new Promise((done) => (release = () => done({ rows: [] }))) });
+    store.start();
+    await flush();
+    const moving = store.moveRows([{ id: 'b', after: null, group: { property: 'durum', from: 'bsl', to: 'tmm' } }]);
+    await flush();
+    expect(columnOf(store.getState().rows, 'tmm')).toEqual(['b', 'c', 'd']);
+    expect(columnOf(store.getState().rows, 'bsl')).toEqual(['a']);
+    release();
+    await moving;
+    expect(columnOf(store.getState().rows, 'tmm')).toEqual(['b', 'c', 'd']);
+    expect(columnOf(store.getState().rows, 'bsl')).toEqual(['a']);
+    store.stop();
+  });
+
   it('"+" in a column header adds the row at the top of that column', async () => {
     const rows = [row('a', { durum: 'bsl' })];
     const server = boardServer(() => rows, (r) => [r.values.durum as string], ['bsl', 'tmm']);

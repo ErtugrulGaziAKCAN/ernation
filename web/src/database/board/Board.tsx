@@ -14,7 +14,7 @@ import { groupLabel } from '../views/GroupMenu';
 import { canAddTo, canWriteGroup, cardDrop, columnDrop, columnSettings, keyTarget, moveKey, type BoardGrouping, type BoardState, type DropOver } from './board-dnd';
 import { ColumnCell, ColumnFoot, ColumnHeader, columnTone, type ColumnCalc } from './BoardColumn';
 import { Card } from './Card';
-import { cardPreviewSrc, createPreviewLoader, usePreviewLoader } from './card-preview';
+import { cardPreviewSrc, createPreviewLoader, PREVIEW_BATCH, usePreviewLoader } from './card-preview';
 import './board.css';
 
 // The board view (Plan 5 Task 6, parity §2.12 "Pano", "Pano ayarları"): one column per visible
@@ -101,6 +101,14 @@ export function Board(props: {
   usePreviewLoader(loader);
   const root = useRef<HTMLDivElement>(null);
   const contentPreview = view.board.preview === 'content';
+  // The first window: the top cards of every cell, as many as one previews call takes, asked
+  // together, so cards whose empty bodies leave no preview (and let more cards into view) are
+  // already covered; cards further down are asked as they come into view.
+  useEffect(() => {
+    if (!contentPreview) return;
+    const perCell = Math.max(1, Math.floor(PREVIEW_BATCH / Math.max(1, columns.length * lanes.length)));
+    for (const lane of lanes) for (const c of columns) for (const r of (cells.get(cellId(c.key, lane?.key ?? '')) ?? []).slice(0, perCell)) loader.want(r.id, r.edited_at);
+  }, [contentPreview, loader, cells, columns, lanes]);
   useEffect(() => {
     const el = root.current;
     if (!contentPreview || !el || typeof IntersectionObserver === 'undefined') return;

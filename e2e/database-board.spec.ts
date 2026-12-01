@@ -55,6 +55,7 @@ async function durumOf(title: string): Promise<string> {
 }
 /** Drags `from` to `to` (`y` px into it) with the pointer moving in steps. */
 async function drag(page: Page, from: Locator, to: Locator, y = 6) {
+  await from.scrollIntoViewIfNeeded();
   const a = (await from.boundingBox())!;
   await page.mouse.move(a.x + 20, a.y + 10);
   await page.mouse.down();
@@ -122,7 +123,7 @@ test('drag a card from "Başlanmadı" to "Tamamlandı"; the table view shows the
   await openBoard(member, view);
   const title = rowValues(0).title;
   const moved = owner.waitForResponse((r) => isMove(r.request()) && r.ok());
-  const sent = new Promise<unknown>((done) => owner.once('request', (r) => isMove(r) && done(r.postDataJSON())));
+  const sent = owner.waitForRequest(isMove).then((r) => r.postDataJSON() as unknown);
   await drag(owner, cardIn(column(owner, 'bsl'), title), column(owner, 'tmm').getByTestId('board-card').first(), 4);
   // At once on the mover's board, then for good.
   await expect(cardIn(column(owner, 'tmm'), title)).toBeVisible();
@@ -131,6 +132,8 @@ test('drag a card from "Başlanmadı" to "Tamamlandı"; the table view shows the
   expect(await sent).toEqual({ moves: [{ id: await rowId(title), after: null, group: { property: props['Durum'], from: 'bsl', to: 'tmm' } }] });
   expect(await durumOf(title)).toBe('tmm');
   await expect(cardIn(column(member, 'tmm'), title)).toBeVisible({ timeout: 2_000 });
+  // First in Tamamlandı (a move's `after: null` with its target group, P5-R76).
+  await expect(column(member, 'tmm').getByTestId('board-card').first()).toHaveAttribute('data-row', await rowId(title));
   await expect(cardIn(column(member, 'bsl'), title)).toHaveCount(0);
   // The table view (the first) shows the new status.
   await owner.goto(`/p/${db}`);
@@ -173,7 +176,8 @@ test('a refused drop returns the card and shows a toast (board grouped by a form
   let asked = 0;
   const count = (r: Request) => void (isMove(r) && asked++);
   owner.on('request', count);
-  await drag(owner, cardIn(small, title), column(owner, 'Büyük').getByTestId('board-card').first(), 4);
+  // Cards are tall here (every property shows): the target is a card at the same height, in view with the source.
+  await drag(owner, cardIn(small, title), column(owner, 'Büyük').getByTestId('board-card').nth(5), 4);
   await expect(owner.getByText('Bu karta “Durum metni” alanından dolayı taşınamaz.')).toBeVisible();
   await expect(cardIn(small, title)).toBeVisible();
   await expect(cardIn(column(owner, 'Büyük'), title)).toHaveCount(0);
@@ -194,13 +198,16 @@ test('drag the "Sürüyor" column first; reload keeps it', async () => {
   await openBoard(owner, view);
   const heads = owner.locator('.board-head-row [data-testid="board-column-head"]');
   await expect(heads.first()).toHaveAttribute('data-group', 'bsl');
+  // A status lists its options by status group: Başlanmadı, Sürüyor, Engelli, Tamamlandı.
+  const order = () => heads.evaluateAll((els) => els.map((e) => (e as HTMLElement).dataset.group));
+  expect(await order()).toEqual(['bsl', 'sry', 'eng', 'tmm']);
   const saved = owner.waitForResponse((r) => r.request().method() === 'PATCH' && new URL(r.url()).pathname === `/api/databases/${db}/views` && r.ok());
   await drag(owner, head(owner, 'sry').getByTestId('board-column-grip'), head(owner, 'bsl'), 10);
   await saved;
   await expect(heads.first()).toHaveAttribute('data-group', 'sry');
   await owner.reload();
   await expect(owner.getByTestId('board-card').first()).toBeVisible({ timeout: 15_000 });
-  expect(await heads.evaluateAll((els) => els.map((e) => (e as HTMLElement).dataset.group))).toEqual(['sry', 'bsl', 'tmm', 'eng']);
+  expect(await order()).toEqual(['sry', 'bsl', 'eng', 'tmm']);
 });
 
 test('hide a column; it appears under Gizli gruplar', async () => {

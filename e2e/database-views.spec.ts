@@ -75,8 +75,9 @@ test('add a Pano view, rename it "Durum panosu", duplicate, drag it first, delet
   await expect(activeTab(owner)).toContainText('Pano');
   await expect.poll(() => viewIdOf(owner)).not.toBeNull();
   const board = viewIdOf(owner)!;
-  // A board renders as the table until its renderer lands (F22).
-  await expect(owner.getByTestId('db-table')).toBeVisible();
+  // A board draws its own renderer (Task 6): columns when grouped, else the ungrouped note.
+  await expect(owner.locator('[data-testid="board"], [data-testid="board-ungrouped"]')).toBeVisible();
+  await expect(owner.getByTestId('db-table')).toHaveCount(0);
 
   await owner.getByTestId('db-view-tab-menu').click();
   await owner.getByRole('menuitem', { name: 'Yeniden adlandır' }).click();
@@ -113,7 +114,9 @@ test('add a Pano view, rename it "Durum panosu", duplicate, drag it first, delet
   // The address named the deleted view: it now names the one shown.
   await expect.poll(() => viewIdOf(owner)).not.toBe(copy);
 
-  await openDb(owner);
+  // The board is first now: the page opens on it (its own renderer, Task 6).
+  await owner.goto(`/p/${db}`);
+  await expect(owner.locator('[data-testid="board"], [data-testid="board-ungrouped"]')).toBeVisible({ timeout: 15_000 });
   expect(await tabNames(owner)).toEqual(['Durum panosu', 'Tablo']);
   await expect(activeTab(owner)).toHaveText('Durum panosu');
 
@@ -128,6 +131,11 @@ test('add a Pano view, rename it "Durum panosu", duplicate, drag it first, delet
   await owner.keyboard.press('ControlOrMeta+Shift+ArrowLeft');
   await saved;
   await expect.poll(() => tabNames(owner)).toEqual(['Durum panosu', 'Tablo']);
+  // The table goes first again: the specs below open the database on its table.
+  saved = viewsSaved(owner);
+  await owner.keyboard.press('ControlOrMeta+Shift+ArrowRight');
+  await saved;
+  await expect.poll(() => tabNames(owner)).toEqual(['Tablo', 'Durum panosu']);
 });
 
 test('copy link to view opens that view in a new tab', async () => {
