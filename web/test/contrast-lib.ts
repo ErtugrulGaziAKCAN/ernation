@@ -21,6 +21,8 @@ export const DARK = { ...LIGHT, ...block(":root[data-theme='dark']") };
 
 type Rgba = [number, number, number, number];
 function parse(v: string): Rgba {
+  // A token naming another (`var(--x)`) is that token's colour in the same theme (resolve()).
+  if (v.startsWith('var(')) throw new Error(`unresolved ${v}`);
   const hex = /^#([0-9a-f]{6})$/i.exec(v);
   if (hex) {
     const n = parseInt(hex[1]!, 16);
@@ -32,10 +34,19 @@ function parse(v: string): Rgba {
   return [p[0]!, p[1]!, p[2]!, p[3] ?? 1];
 }
 // Composite layers bottom-first into one opaque colour.
+/** A token's value, following `var(--x)` references within the same theme. */
+function resolve(tokens: Record<string, string>, v: string): string {
+  for (let i = 0; i < 10; i++) {
+    const m = /^var\(--([\w-]+)\)$/.exec(v);
+    if (!m) return v;
+    v = tokens[m[1]!] ?? v;
+  }
+  return v;
+}
 export function flatten(tokens: Record<string, string>, layers: string[]): [number, number, number] {
   let acc: [number, number, number] = [255, 255, 255];
   for (const l of layers) {
-    const [r, g, b, a] = parse(tokens[l] ?? l);
+    const [r, g, b, a] = parse(resolve(tokens, tokens[l] ?? l));
     acc = [r * a + acc[0] * (1 - a), g * a + acc[1] * (1 - a), b * a + acc[2] * (1 - a)];
   }
   return acc;
@@ -141,6 +152,13 @@ add('database formula unknown name: danger-text on input-bg', 'danger-text', 'in
 add('database formula chip: blue-ink on blue-bg3 over input-bg', 'blue-ink', ['input-bg', 'blue-bg3'], TEXT);
 add('database formula help and result: text-secondary on menu-bg', 'text-secondary', 'menu-bg', TEXT);
 add('database delete button: accent-text on danger', 'accent-text', 'danger', TEXT);
+
+// Charts (Plan 5 Task 7, F30): every series colour is a chart mark on the page (3:1); axis and
+// data labels are text (4.5:1); the axis line is a UI part (3:1). Grid lines are decoration.
+for (const c of ['default', 'gray', 'brown', 'orange', 'yellow', 'green', 'blue', 'purple', 'pink', 'red']) add(`chart series: chart-${c} vs bg`, `chart-${c}`, 'bg', LARGE);
+add('chart axis and data labels: chart-label on bg', 'chart-label', 'bg', TEXT);
+add('chart tooltip: text on menu-bg', 'text', 'menu-bg', TEXT);
+add('chart axis line: chart-axis vs bg', 'chart-axis', 'bg', LARGE);
 
 // The OAuth consent page the Worker renders (worker/src/oauth/authorize.ts), by its theme tokens.
 for (const [fg, bg, min] of CONSENT_PAIRS) add(`consent page: ${fg} (${CONSENT_TOKENS[fg]}) on ${bg} (${CONSENT_TOKENS[bg]})`, CONSENT_TOKENS[fg], CONSENT_TOKENS[bg], min);

@@ -119,6 +119,37 @@ async function seedDatabases(owner: import('@playwright/test').Page, genel: stri
   const names = ['Bu hafta', 'Gelecek hafta', 'Benim görevlerim', 'Tamamlananlar', 'Engellenenler', 'Yüksek öncelik', 'Tasarım', 'Arka uç', 'Belgeler', 'Taslaklar', 'Arşiv'];
   await views(overflow.page.id, [{ op: 'update', id: first, patch: { name: 'Tüm kayıtlar' } }, ...names.map((name) => ({ op: 'add', view: { type: 'table', name } }))]);
 
+  // Charts (Plan 5 Task 7): Görevler's "Durum grafiği" by Aşama, and "Grafik denemesi" with one
+  // chart view per sweep screen, so no screen changes another's view.
+  const taskChart = (await views(t, [{ op: 'add', view: { type: 'chart', name: 'Durum grafiği', group_by: { property: id('Aşama') } } }])).views.at(-1)!.id;
+  const charts = await create(TITLES.charts, [
+    { name: 'Durum', type: 'select', config: { options: [{ name: 'Açık', color: 'blue' }, { name: 'Sürüyor', color: 'orange' }, { name: 'Kapalı', color: 'green' }] } },
+    { name: 'Etiketler', type: 'multi_select', config: { options: [{ name: 'Tasarım', color: 'purple' }, { name: 'Arka uç', color: 'red' }] } },
+    { name: 'Sayı', type: 'number' },
+  ]);
+  const c = charts.page.id;
+  const cp = (name: string) => charts.database.schema.properties.find((p) => p.name === name)!.id;
+  const co = (prop: string, name: string) => (charts.database.schema.properties.find((p) => p.name === prop) as Prop).config.options!.find((o) => o.name === name)!.id;
+  await rows(c, [
+    ['Ana sayfa', 'Açık', ['Tasarım'], 12], ['Ödeme', 'Sürüyor', ['Arka uç'], 30], ['Arama', 'Sürüyor', ['Tasarım', 'Arka uç'], 18],
+    ['Bildirimler', 'Kapalı', [], 7], ['Profil', 'Açık', ['Arka uç'], 21], ['Raporlar', 'Kapalı', ['Tasarım'], 9],
+  ].map(([title, durum, tags, sayi]) => ({ title, values: { [cp('Durum')]: co('Durum', durum as string), [cp('Etiketler')]: (tags as string[]).map((x) => co('Etiketler', x)), [cp('Sayı')]: sayi } })));
+  const x = { property: cp('Durum') };
+  const chart = (kind: string, more: object = {}) => ({ kind, y: { fn: 'count', property: 'title' }, colors: 'auto', title: null, data_labels: true, hide_empty: true, legend: true, ...more });
+  const chartIds = (
+    await views(c, [
+      { op: 'add', view: { type: 'chart', name: 'Dikey', group_by: x, chart: chart('bar_v', { title: 'Durumlara göre görevler' }) } },
+      { op: 'add', view: { type: 'chart', name: 'Yatay', group_by: x, chart: chart('bar_h') } },
+      { op: 'add', view: { type: 'chart', name: 'Çizgi', group_by: x, chart: chart('line', { y: { fn: 'sum', property: cp('Sayı') } }) } },
+      { op: 'add', view: { type: 'chart', name: 'Halka', group_by: x, chart: chart('donut') } },
+      { op: 'add', view: { type: 'chart', name: 'Sayı', group_by: x, chart: chart('number', { y: { fn: 'sum', property: cp('Sayı') } }) } },
+      { op: 'add', view: { type: 'chart', name: 'Yığılmış', group_by: x, sub_group_by: { property: cp('Etiketler') }, chart: chart('bar_v') } },
+      { op: 'add', view: { type: 'chart', name: 'Boş', group_by: x, filter: { property: cp('Sayı'), condition: 'greater_than', value: 1000 }, chart: chart('bar_v') } },
+      { op: 'add', view: { type: 'chart', name: 'Eksensiz', group_by: null, chart: chart('bar_v') } },
+    ])
+  ).views.slice(-8).map((v) => v.id);
+  const chartKeys = ['vertical', 'horizontal', 'line', 'donut', 'number', 'stacked', 'empty', 'noAxis'] as const;
+
   return {
     tasks: t,
     projects: projects.page.id,
@@ -127,6 +158,9 @@ async function seedDatabases(owner: import('@playwright/test').Page, genel: stri
     taskRow: made[0]!,
     taskProps: Object.fromEntries(props.map((p) => [p.name, p.id])),
     viewsOverflow: overflow.page.id,
+    taskChart,
+    charts: c,
+    chartViews: Object.fromEntries(chartKeys.map((k, i) => [k, chartIds[i]!])) as Record<(typeof chartKeys)[number], string>,
   };
 }
 

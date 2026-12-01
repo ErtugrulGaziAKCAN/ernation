@@ -209,7 +209,8 @@ async function databaseHistory(page: Page, { seed, m }: Ctx, key: PageKey, rows:
 /** Görevler with its view tabs drawn (the table view and the two the seed added). */
 async function viewTabs(page: Page, seed: Seed) {
   await databasePage(page, seed, 'tasks', 8);
-  await expect(page.getByTestId('db-view-tab')).toHaveCount(3);
+  // The table view, the two the seed added and the chart view "Durum grafiği" (Task 7).
+  await expect(page.getByTestId('db-view-tab')).toHaveCount(4);
 }
 
 /** Görevler with the view bar's "⋯" open (Görünüm ayarları). */
@@ -237,6 +238,14 @@ async function viewSearch(page: Page, { seed }: Ctx, text: string) {
   const answered = page.waitForResponse((r) => r.request().method() === 'POST' && r.url().endsWith(`/api/databases/${seed.tasks}/query`) && r.ok());
   await page.getByTestId('db-search').fill(text);
   await answered;
+}
+
+/** A chart view of `db` opened by its link, its chart (or its state) drawn. */
+async function chartPage(page: Page, seed: Seed, key: PageKey, view: string, state: 'chart-svg' | 'chart-empty' | 'chart-no-axis' = 'chart-svg') {
+  await page.goto(`/p/${seed[key]}?v=${encodeURIComponent(view)}`);
+  await expect(sidebar(page)).toBeVisible({ timeout: 15_000 });
+  await expect(page.getByTestId('page-title')).toHaveText(TITLES[key]);
+  await expect(page.getByTestId(state)).toBeVisible();
 }
 
 /** Long view names are cut in their tab, the full name in the view menu and the overflow list. */
@@ -581,6 +590,93 @@ export const SCREENS: Screen[] = [
       await expect(page.getByTestId('db-add-view')).toHaveCount(0);
       await expect(page.getByTestId('db-view-tab-menu')).toHaveCount(0);
       await expect(page.getByTestId('db-new-row')).toBeVisible();
+    },
+  },
+
+  // ---- the chart view (Plan 5 Task 7) ----
+  {
+    name: 'chart-bar-vertical',
+    who: 'owner',
+    ellipsis: VIEW_TAB_ELLIPSIS,
+    open: async (page, { seed }) => {
+      await chartPage(page, seed, 'tasks', seed.taskChart);
+      await expect(page.getByTestId('chart-bar').first()).toBeVisible();
+    },
+  },
+  {
+    name: 'chart-bar-horizontal',
+    who: 'owner',
+    ellipsis: VIEW_TAB_ELLIPSIS,
+    open: async (page, { seed }) => {
+      await chartPage(page, seed, 'charts', seed.chartViews.horizontal);
+      await expect(page.getByTestId('chart-bar')).toHaveCount(3);
+    },
+  },
+  {
+    name: 'chart-line',
+    who: 'owner',
+    ellipsis: VIEW_TAB_ELLIPSIS,
+    open: async (page, { seed }) => {
+      await chartPage(page, seed, 'charts', seed.chartViews.line);
+      await expect(page.getByTestId('chart-point')).toHaveCount(3);
+    },
+  },
+  {
+    name: 'chart-donut',
+    who: 'owner',
+    ellipsis: VIEW_TAB_ELLIPSIS,
+    open: async (page, { seed }) => {
+      await chartPage(page, seed, 'charts', seed.chartViews.donut);
+      await expect(page.getByTestId('chart-slice')).toHaveCount(3);
+    },
+  },
+  {
+    name: 'chart-number',
+    who: 'owner',
+    ellipsis: VIEW_TAB_ELLIPSIS,
+    open: async (page, { seed }) => {
+      await chartPage(page, seed, 'charts', seed.chartViews.number);
+      await expect(page.getByTestId('chart-number')).toHaveText('97');
+    },
+  },
+  {
+    name: 'chart-stacked',
+    who: 'owner',
+    ellipsis: VIEW_TAB_ELLIPSIS,
+    open: async (page, { seed }) => {
+      await chartPage(page, seed, 'charts', seed.chartViews.stacked);
+      await expect(page.getByTestId('chart-legend')).toBeVisible();
+      await page.getByTestId('chart-svg').focus();
+      await page.keyboard.press('ArrowRight');
+      await expect(page.getByTestId('chart-tooltip')).toBeVisible();
+    },
+  },
+  {
+    name: 'chart-settings',
+    who: 'owner',
+    ellipsis: VIEW_TAB_ELLIPSIS,
+    open: async (page, { seed, m }) => {
+      await chartPage(page, seed, 'charts', seed.chartViews.vertical);
+      await page.getByTestId('chart-settings-open').click();
+      await expect(page.getByRole('dialog', { name: m.database.chart.settings }).getByTestId('chart-kind')).toHaveValue('bar_v');
+    },
+  },
+  {
+    name: 'chart-empty',
+    who: 'owner',
+    ellipsis: VIEW_TAB_ELLIPSIS,
+    open: async (page, { seed, m }) => {
+      await chartPage(page, seed, 'charts', seed.chartViews.empty, 'chart-empty');
+      await expect(page.getByTestId('chart-empty')).toHaveText(m.database.chart.noData);
+    },
+  },
+  {
+    name: 'chart-no-axis',
+    who: 'owner',
+    ellipsis: VIEW_TAB_ELLIPSIS,
+    open: async (page, { seed, m }) => {
+      await chartPage(page, seed, 'charts', seed.chartViews.noAxis, 'chart-no-axis');
+      await expect(page.getByTestId('chart-no-axis')).toHaveText(m.database.chart.noAxis);
     },
   },
 

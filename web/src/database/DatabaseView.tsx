@@ -12,6 +12,7 @@ import { usePeople } from './cells/PeopleCell';
 import { rememberTitles, useTitles } from './cells/RelationCell';
 import { createDbStore, DraftContext, useDbState, viewerZone, type DbStore } from './db-store';
 import { liveFor } from './live';
+import { ChartView } from './chart/Chart';
 import { Table } from './Table';
 import { viewProperties } from './views/PropertiesPanel';
 import { Toolbar } from './views/Toolbar';
@@ -19,8 +20,9 @@ import './database.css';
 
 // A database page's body (Plan 4 Task 10, Plan 5 Task 3): the view tabs and the view bar
 // (views/Toolbar.tsx), then the view shown (`?v=<view>` in the address, else the first): its
-// properties in the view's order without the hidden ones. Views whose renderer a later task adds
-// (board, list, gallery, calendar, chart, form) show as the table until then (F22). "Yeni" adds a
+// properties in the view's order without the hidden ones; a chart view draws its chart (Task 7).
+// Views whose renderer a later task adds (board, list, gallery, calendar, form) show as the table
+// until then (F22). "Yeni" adds a
 // row; live updates from other people come through the store (db-store.ts), one socket per
 // database (live.ts). Who may do what (spec §7): rows and values need `edit_content` (each row's
 // own level for its values); properties and views need `edit` on an unlocked database; a viewer
@@ -197,6 +199,8 @@ export function DatabaseView({ page }: { page: TreePage }) {
         )}
         {version ? (
           <DatabasePreview version={version} />
+        ) : state.view?.type === 'chart' ? (
+          <ChartView store={store} state={state} schema={info.schema} canEdit={canEditSchema} ctx={ctx} />
         ) : (
           <Table
             label={page.title || m.untitled}

@@ -1,14 +1,17 @@
 import { createContext, useSyncExternalStore } from 'react';
 import {
   applyViewOps,
+  createTypeEnv,
   encodeCursor,
   groupChange,
   normalizeStoredViews,
   type Computed,
   type Filter,
+  type FType,
   type FullView,
   type PropertyDef,
   type RowMove,
+  type Schema,
   type Sort,
   type ViewOp,
 } from '@ernation/shared';
@@ -16,6 +19,7 @@ import { api, ApiError, type DatabaseInfo, type DbRow, type NewRow, type QueryBo
 import { errorText, getLocale } from '../i18n';
 import { currentUser } from '../me';
 import { addUnloadCheck } from '../page/unsynced';
+import { chartQuery } from './chart/chart-model';
 import { backoffDelay, FOCUSED_MS } from '../shell/tree-sync';
 import { toast } from '../ui/toast';
 
@@ -118,8 +122,11 @@ export type DbState = {
   search: string;
   /** The search the rows shown were read with (it trails `search` while a read is pending). */
   searchApplied: string;
-  /** The groups of a grouped view (counts, calculations, a board column's next cursor). */
+  /** The groups of a grouped view (counts, calculations, a board column's next cursor, a stacked chart's cells). */
   groups: QueryGroup[];
+  /** The sub-groups of a sub-grouped view, and whether the chart caps cut groups (Task 7). */
+  subGroups: QueryGroup[];
+  groupsTruncated: boolean;
   /** The view's calculations over every row its filter and search keep. */
   calculations: Record<string, Computed>;
   /** Names of people the answer names whom the reader cannot list (never their emails, F29). */
@@ -189,7 +196,22 @@ const MAX_REREAD = 200;
 const MAX_IDS = 500;
 /** A view query names these parts of the view: a change to any reads the rows again. */
 const QUERY_KEYS = ['filter', 'sorts', 'group_by', 'sub_group_by', 'sub_items', 'calculations', 'group_settings', 'sub_group_settings', 'load_limit'] as const;
-const NO_FORMULA_TYPES = new Map();
+const formulaTypeCache = new WeakMap<Schema, ReadonlyMap<string, FType>>();
+/**
+ * The result type of each formula of `schema` (database `db`), as the server's type env gives it
+ * (Task 3 review M4): views normalize here as they do there (a calendar or chart on a date or
+ * number formula keeps its setting). Only this database's schema is known: a formula reading
+ * another database's properties is `any`, which keeps every setting a formula may have.
+ */
+export function formulaTypesOf(db: string, schema: Schema): ReadonlyMap<string, FType> {
+  let types = formulaTypeCache.get(schema);
+  if (!types) {
+    const env = createTypeEnv(db, new Map([[db, schema]]));
+    types = new Map(schema.properties.filter((p) => p.type === 'formula').map((p) => [p.id, env.propType(db, p)] as const));
+    formulaTypeCache.set(schema, types);
+  }
+  return types;
+}
 /** The key of a view's draft (F16): by database, or by link for a linked view. */
 export const draftKey = (owner: string, viewId: string) => `ern:view-draft:${owner}:${viewId}`;
 /** The DO's close code of a socket open for DB_LIVE_MAX_MS (worker/src/databases/live.ts). */
@@ -345,6 +367,8 @@ function queryKey(view: FullView | null, draft: ViewDraft | null, search: string
   if (!view) return '';
   const parts: Record<string, unknown> = { id: view.id, search };
   for (const k of QUERY_KEYS) parts[k] = view[k];
+  // A chart's y, its caps and its cells (a type change to or from a chart, Task 7).
+  parts.chart = chartQuery(view);
   if (draft) Object.assign(parts, { filter: draft.filter, sorts: draft.sorts });
   return JSON.stringify(parts);
 }
@@ -396,6 +420,8 @@ export function createDbStore(dbId: string, deps: DbDeps, source?: ViewSource): 
   let groups: QueryGroup[] = [];
   let calculations: Record<string, Computed> = {};
   let people: Record<string, string> = {};
+  let subGroups: QueryGroup[] = [];
+  let groupsTruncated = false;
   /** The rendered window (F4); the first page until the view says otherwise. */
   let win: [number, number] = [0, PAGE_SIZE - 1];
   let readingStale = false;
@@ -424,7 +450,7 @@ export function createDbStore(dbId: string, deps: DbDeps, source?: ViewSource): 
 
   let state: DbState = {
     status, info, rows: [], total: 0, hasMore: false, loadingMore: false, error: null, stale: false, seenVersion: 0,
-    views: [], view: null, draft: null, search: '', searchApplied: '', groups: [], calculations: {}, people: {}, staleRows, gap: null,
+    views: [], view: null, draft: null, search: '', searchApplied: '', groups: [], subGroups: [], groupsTruncated: false, calculations: {}, people: {}, staleRows, gap: null,
   };
   const listeners = new Set<() => void>();
 
@@ -470,7 +496,7 @@ export function createDbStore(dbId: string, deps: DbDeps, source?: ViewSource): 
     }
   };
   const setViews = (raw: StoredView[] | undefined) => {
-    confirmedViews = info ? normalizeStoredViews(info.schema, raw ?? [], NO_FORMULA_TYPES) : [];
+    confirmedViews = info ? normalizeStoredViews(info.schema, raw ?? [], formulaTypesOf(dbId, info.schema)) : [];
   };
   const pageSize = () => activeView()?.load_limit ?? PAGE_SIZE;
   /** A row's index in the whole list (the unloaded rows of a gap counted). */
@@ -489,7 +515,7 @@ export function createDbStore(dbId: string, deps: DbDeps, source?: ViewSource): 
   const emit = () => {
     state = {
       status, info, rows: shown(), total, hasMore: cursor !== null, loadingMore, error, stale, seenVersion: Math.max(seen, info?.schema_version ?? 0),
-      views: views(), view: activeView(), draft: currentDraft(), search, searchApplied, groups, calculations, people, staleRows, gap,
+      views: views(), view: activeView(), draft: currentDraft(), search, searchApplied, groups, subGroups, groupsTruncated, calculations, people, staleRows, gap,
     };
     for (const l of [...listeners]) l();
   };
@@ -508,6 +534,8 @@ export function createDbStore(dbId: string, deps: DbDeps, source?: ViewSource): 
       locale: getLocale(),
       week_start: currentUser()?.prefs?.week_start ?? 'monday',
       ...(searched ? { search: searched } : {}),
+      // A chart reads its y calculation, its group caps and a stack's cells, not rows (Task 7).
+      ...chartQuery(activeView()),
       ...(d ? { filter: d.filter, sorts: d.sorts } : {}),
       ...extra,
     };
@@ -570,6 +598,8 @@ export function createDbStore(dbId: string, deps: DbDeps, source?: ViewSource): 
       groups = result.groups ?? [];
       calculations = result.calculations ?? {};
       people = result.people ?? {};
+      subGroups = result.sub_groups ?? [];
+      groupsTruncated = result.groups_truncated === true;
     };
     if (reset || (pages <= 1 && !gap)) {
       confirmed = first;
@@ -1022,7 +1052,7 @@ export function createDbStore(dbId: string, deps: DbDeps, source?: ViewSource): 
       const before = queryKey(activeView(), currentDraft(), searched);
       // Moves, updates and deletes show at once; adds and copies wait for the ids the server gives.
       if (info && ops.every((op) => op.op !== 'add' && op.op !== 'duplicate')) {
-        const local = applyViewOps(info.schema, views(), ops, () => '', NO_FORMULA_TYPES);
+        const local = applyViewOps(info.schema, views(), ops, () => '', formulaTypesOf(dbId, info.schema));
         if (local.ok) {
           optimisticViews = local.views;
           emit();

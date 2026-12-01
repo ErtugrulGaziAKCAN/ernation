@@ -28,6 +28,7 @@ export const TITLES = {
   readonlyDb: 'Okuma Tablosu',
   taskRow: 'Ana sayfa tasarımı',
   viewsOverflow: 'Görünüm taşması',
+  charts: 'Grafik denemesi',
 } as const;
 export type PageKey = keyof typeof TITLES;
 
@@ -63,6 +64,10 @@ export type Seed = {
   taskProps: Record<string, string>;
   /** Plan 5 Task 3: a database of 12 table views (the tab overflow), changed by no later seed. */
   viewsOverflow: string;
+  /** Plan 5 Task 7: Görevler's chart view "Durum grafiği" (X = Aşama), and a database of one chart view per screen (changed by no screen). */
+  taskChart: string;
+  charts: string;
+  chartViews: Record<'vertical' | 'horizontal' | 'line' | 'donut' | 'number' | 'stacked' | 'empty' | 'noAxis', string>;
 };
 
 const STATE = join(__dirname, '..', '.state');
