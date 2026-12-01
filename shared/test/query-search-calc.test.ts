@@ -236,6 +236,19 @@ describe('group settings, per-group paging and caps', () => {
     expect(tags.groups!.map((g) => g.key)).toEqual(['tag-bos', 'tag-yazi', 'tag-tasa', '']);
   });
 
+  it('whole-set calculations leave out the rows of hidden groups, as the entries do (final review M3)', () => {
+    const q = { group_by: { property: P.durum.id } };
+    const all = run(q, { calculations: { title: 'count', [P.sayi.id]: 'sum' } });
+    const hid = run(q, { calculations: { title: 'count', [P.sayi.id]: 'sum' }, group_settings: settings({ hidden: ['st-basla'] }) });
+    // Başlanmadı holds Toplantı notları (10) and Taslak (20).
+    expect(all.calculations![P.sayi.id]).toEqual(n(42));
+    expect(hid.calculations![P.sayi.id]).toEqual(n(12));
+    expect(hid.calculations!.title).toEqual(n(new Set(hid.entries.map((e) => e.row.id)).size));
+    // A multi-group row counts once while one of its groups is shown.
+    const tags = run({ group_by: { property: P.etiketler.id } }, { calculations: { title: 'count' }, group_settings: settings({ hidden: ['tag-tasa'] }) });
+    expect(tags.calculations!.title).toEqual(n(new Set(tags.entries.map((e) => e.row.id)).size));
+  });
+
   it("per_group 2 returns two rows per group with each group's next_cursor", () => {
     const r = run({ group_by: { property: P.durum.id, by: 'group' } });
     const paged = pagePerGroup(r, 2, (key, offset) => encodeCursor(DB, offset, 9, key));

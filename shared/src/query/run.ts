@@ -264,12 +264,15 @@ export function runQuery(schema: Schema, rows: readonly QueryRow[], q: Query, ct
   }
 
   const calcs = opts.calculations;
-  const calculations = calcs ? { calculations: calculateAll(calcs, props, ordered.flatMap((e) => (e.context ? [] : [e.row])), ctx) } : {};
+  const calculationsOver = (list: QueryRow[]) => (calcs ? { calculations: calculateAll(calcs, props, list, ctx) } : {});
+  const counted = () => ordered.flatMap((e) => (e.context ? [] : [e.row]));
   // A group property deleted since the query was validated: no grouping.
   if (!q.group_by || !props.has(q.group_by.property)) {
-    return { entries: ordered.map(({ row, context }) => (context ? { row, context: true } : { row })), ...calculations };
+    return { entries: ordered.map(({ row, context }) => (context ? { row, context: true } : { row })), ...calculationsOver(counted()) };
   }
-  return { ...grouped(props, ordered, q, ctx, today, opts), ...calculations };
+  // The whole-set calculations leave out the rows of hidden groups, as `total` does (final review M3).
+  const { shownRows, ...result } = grouped(props, ordered, q, ctx, today, opts);
+  return { ...result, ...calculationsOver(shownRows ?? counted()) };
 }
 
 /**
@@ -341,7 +344,8 @@ function withCells(groups: Group[], subGroups: Group[], kept: Raw[], props: Map<
   });
 }
 
-function grouped(props: Map<string, PropertyDef>, ordered: { row: QueryRow; context: boolean }[], q: Query, ctx: QueryCtx, today: number, opts: QueryOptions): QueryResult {
+/** `shownRows`: with hidden groups, the rows (not context) left in the groups that are shown, before any cap. */
+function grouped(props: Map<string, PropertyDef>, ordered: { row: QueryRow; context: boolean }[], q: Query, ctx: QueryCtx, today: number, opts: QueryOptions): QueryResult & { shownRows?: QueryRow[] } {
   const layer = (g: NonNullable<Query['group_by']>) => grouper(props.get(g.property)!, g.by, ctx, today);
   const main = layer(q.group_by!);
   const sub = q.sub_group_by && props.has(q.sub_group_by.property) ? layer(q.sub_group_by) : null;
@@ -370,6 +374,7 @@ function grouped(props: Map<string, PropertyDef>, ordered: { row: QueryRow; cont
   let subGroups = subLayout?.groups;
   let kept = raw;
   let truncated: Pick<QueryResult, 'groups_truncated' | 'groups_total' | 'sub_groups_truncated'> = {};
+  let shownRows: QueryRow[] | undefined;
   if (settled) {
     const without = (list: Group[], s: GroupDisplay | undefined) => (s && s.hidden.length ? list.filter((g) => !s.hidden.includes(g.key)) : list);
     groups = without(groups, opts.group_settings);
@@ -378,6 +383,7 @@ function grouped(props: Map<string, PropertyDef>, ordered: { row: QueryRow; cont
     let mk = keys(groups)!;
     let sk = keys(subGroups);
     kept = raw.filter((e) => mk.has(e.g.key) && (!sk || sk.has(e.s!.key)));
+    if (kept.length < raw.length) shownRows = [...new Map(kept.flatMap((e) => (e.context ? [] : [[e.at, e.row] as const]))).values()];
     groups = finish(groups, kept, (e) => e.g.key, true, props, ctx, {});
     subGroups = subGroups && finish(subGroups, kept, (e) => e.s!.key, false, props, ctx, {});
     groups = shownGroups(groups, opts.group_settings && { ...opts.group_settings, hidden: [] });
@@ -415,7 +421,8 @@ function grouped(props: Map<string, PropertyDef>, ordered: { row: QueryRow; cont
     if (e.context) out.context = true;
     return out;
   });
-  return subGroups ? { entries, groups, sub_groups: subGroups, ...truncated } : { entries, groups, ...truncated };
+  const shown = shownRows ? { shownRows } : {};
+  return subGroups ? { entries, groups, sub_groups: subGroups, ...truncated, ...shown } : { entries, groups, ...truncated, ...shown };
 }
 
 /**
