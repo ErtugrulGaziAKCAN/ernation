@@ -15,8 +15,8 @@ import { useOffTreeChain } from './off-tree';
 
 // The 44 px bar above a page: breadcrumb (space / ancestors / page), then the avatars of the
 // other people on the page (editor/Presence.tsx), "Salt okunur" when the body cannot be edited here, Paylaş (the share menu), Geçmiş (the
-// version history, for content-write levels), the favorite star and the "⋯" page menu: Sürüm
-// geçmişi (content-write levels), Stil (Varsayılan / Serif / Mono), Küçük metin, Tam genişlik
+// version history, for content-write levels; a database's for `edit`), the favorite star and the
+// "⋯" page menu: Sürüm geçmişi (the same levels), Stil (Varsayılan / Serif / Mono), Küçük metin, Tam genişlik
 // and the lock, for `edit` and above (parity 2.5, 2.17).
 
 export function Topbar(props: { model: Model | null; page: TreePage | null; meId: string; sidebarCollapsed: boolean; onExpandSidebar: () => void; onPeek: () => void }) {
@@ -30,7 +30,9 @@ export function Topbar(props: { model: Model | null; page: TreePage | null; meId
   const detail = state.detail;
   const readOnly = !!page && !!detail && !bodyEditable(page, state);
   const favorite = !!page && !!model?.favorites.includes(page.id);
-  const history = !!page && historyAllowed(state);
+  // A page's history needs the content-write level; a database's needs `edit` (P4-R16), and opens DatabaseHistory.
+  const dbHistory = !!detail && detail.kind === 'database' && (detail.level === 'edit' || detail.level === 'full') && detail.trashed_at === null;
+  const history = !!page && (historyAllowed(state) || dbHistory);
   const historyOpen = useHistoryOpen(page?.id ?? null);
 
   return (

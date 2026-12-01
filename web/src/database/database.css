@@ -585,3 +585,381 @@ th.db-td {
 .row-prop-value .db-number.with-bar {
   max-width: 240px;
 }
+
+/* ---------- Property menu, "+" and type settings (Plan 4 Task 11) ---------- */
+
+.db-th-button {
+  display: flex;
+  width: 100%;
+  min-height: var(--db-row-height);
+  border-radius: 0;
+  color: inherit;
+  font-weight: inherit;
+  text-align: left;
+}
+.db-th-button:hover,
+.db-th-button[aria-expanded='true'] {
+  background: var(--bg-hover);
+}
+.db-prop-menu {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.db-menu-title {
+  padding: 4px 8px 2px;
+  color: var(--text-secondary);
+  font-size: 12px;
+  font-weight: 500;
+}
+.db-menu-actions {
+  display: flex;
+  justify-content: flex-end;
+  padding: 6px 4px 2px;
+}
+.db-menu-actions .primary-button {
+  height: var(--control-height-small);
+}
+.db-menu-error {
+  padding: 4px 8px;
+  overflow-wrap: anywhere;
+}
+.db-settings {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.db-setting {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+  padding: 4px;
+}
+.db-setting-value {
+  min-height: 32px;
+  padding: 6px 10px;
+  overflow-wrap: anywhere;
+}
+.db-settings-note {
+  margin: 0;
+  padding: 6px 8px;
+  color: var(--text-secondary);
+  overflow-wrap: anywhere;
+}
+.db-type-row .menu-label {
+  flex: none;
+}
+.db-type-row .menu-hint {
+  flex: 1;
+  min-width: 0;
+  color: var(--text-secondary);
+  font-size: inherit;
+  text-align: right;
+  overflow-wrap: anywhere;
+}
+.db-type-chevron {
+  flex: none;
+  color: var(--icon-secondary);
+}
+.db-type-menu .menu-label {
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.db-formula-open {
+  height: auto;
+  min-height: 32px;
+  padding: 6px 8px;
+}
+.db-formula-preview {
+  flex: 1;
+  min-width: 0;
+  font-family: var(--font-mono);
+  font-size: 13px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.primary-button.db-danger {
+  background: var(--danger);
+}
+
+/* Colour choices: the option's background with a ring of its colour (a UI part, 3:1 on the menu). */
+.db-swatches {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.db-swatch {
+  width: 22px;
+  height: 22px;
+  border-radius: var(--radius-control);
+  box-shadow: inset 0 0 0 1px var(--swatch-ring, var(--default-ink));
+}
+.db-swatch.small {
+  display: block;
+  width: 16px;
+  height: 16px;
+  border-radius: 4px;
+}
+.db-swatch.selected {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+.db-swatch.tag-gray { --swatch-ring: var(--gray-text); }
+.db-swatch.tag-brown { --swatch-ring: var(--brown-text); }
+.db-swatch.tag-orange { --swatch-ring: var(--orange-text); }
+.db-swatch.tag-yellow { --swatch-ring: var(--yellow-text); }
+.db-swatch.tag-green { --swatch-ring: var(--green-text); }
+.db-swatch.tag-blue { --swatch-ring: var(--blue-text); }
+.db-swatch.tag-purple { --swatch-ring: var(--purple-text); }
+.db-swatch.tag-pink { --swatch-ring: var(--pink-text); }
+.db-swatch.tag-red { --swatch-ring: var(--red-text); }
+
+/* Options: a list per status group, each row dragged by its grip. */
+.db-options-editor {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.db-opt-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 2px 4px 0 8px;
+}
+.db-opt-list {
+  min-height: 4px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.db-opt-row {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-height: 30px;
+  padding: 1px 2px;
+  border-radius: var(--radius-control);
+}
+.db-opt-row:hover {
+  background: var(--bg-hover);
+}
+.db-opt-grip {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  width: 20px;
+  height: 24px;
+  border-radius: 4px;
+  color: var(--icon-secondary);
+  cursor: grab;
+}
+.db-opt-tag {
+  display: flex;
+  flex: 1;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+.db-opt-default {
+  color: var(--text-secondary);
+  font-size: 12px;
+}
+.db-opt-more {
+  width: 24px;
+  height: 24px;
+}
+.db-opt-new {
+  margin: 2px 0 4px;
+}
+.db-opt-menu .db-opt-name {
+  margin-bottom: 4px;
+}
+
+/* ---------- Formula editor ---------- */
+
+.modal.db-formula-modal {
+  width: min(720px, calc(100vw - 32px));
+}
+.db-fx {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.db-fx-box {
+  position: relative;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-control);
+  background: var(--input-bg);
+}
+.db-fx-box:focus-within {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 1px var(--accent);
+}
+/* The overlay and the field share every metric, so the drawn text sits under the typed text. */
+.db-fx-overlay,
+.db-fx-input {
+  margin: 0;
+  padding: 8px 10px;
+  border: 0;
+  font-family: var(--font-mono);
+  font-size: 14px;
+  line-height: 22px;
+  letter-spacing: 0;
+  tab-size: 2;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  word-break: normal;
+}
+.db-fx-overlay {
+  min-height: 92px;
+  color: var(--text);
+  pointer-events: none;
+}
+.db-fx-input {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  resize: none;
+  outline: none;
+  background: transparent;
+  color: transparent;
+  -webkit-text-fill-color: transparent;
+  caret-color: var(--text);
+}
+.db-fx-input::selection {
+  background: var(--selection, rgba(35, 131, 226, 0.28));
+}
+.db-fx-chip {
+  border-radius: 4px;
+  background: var(--blue-bg3);
+  color: var(--blue-ink);
+}
+.db-fx-chip-name {
+  font-weight: 600;
+}
+.db-fx-bad {
+  color: var(--danger-text);
+  text-decoration: underline wavy;
+  text-underline-offset: 3px;
+}
+.db-fx-string {
+  color: var(--green-text);
+}
+.db-fx-comment {
+  color: var(--text-secondary);
+  font-style: italic;
+}
+.db-fx-status {
+  min-height: 20px;
+  margin: 0;
+  color: var(--text-secondary);
+  font-size: 14px;
+  line-height: 20px;
+  overflow-wrap: anywhere;
+}
+.db-fx-status.error {
+  color: var(--danger-text);
+}
+.db-fx-lists {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  gap: 12px;
+  min-height: 0;
+}
+.db-fx-pick {
+  max-height: 260px;
+  overflow-y: auto;
+  padding-right: 4px;
+}
+.db-fx-heading {
+  margin: 6px 0 2px;
+  padding: 0 8px;
+  color: var(--text-secondary);
+  font-size: 12px;
+  font-weight: 500;
+}
+.db-fx-item {
+  height: auto;
+  min-height: 28px;
+}
+.db-fx-item-label {
+  flex: 1;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.db-fx-code {
+  font-family: var(--font-mono);
+  font-size: 13px;
+}
+.db-fx-help {
+  padding: 8px 4px;
+  border-left: 1px solid var(--divider);
+  padding-left: 12px;
+}
+.db-fx-syntax {
+  display: block;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+.db-fx-desc {
+  margin: 8px 0 0;
+  color: var(--text-secondary);
+  overflow-wrap: anywhere;
+}
+.db-fx-foot {
+  display: flex;
+  justify-content: flex-end;
+}
+
+/* ---------- A database version in place of the table (history) ---------- */
+
+.db-preview {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding-top: 12px;
+}
+.db-preview-head {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 12px;
+  margin: 0;
+  color: var(--text-secondary);
+  overflow-wrap: anywhere;
+}
+.db-preview-count {
+  color: var(--text);
+  font-weight: 500;
+}
+.db-preview-props {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 8px;
+  padding-bottom: 8px;
+  border-bottom: 1px solid var(--table-line);
+  color: var(--text-secondary);
+}
+.db-preview-prop .db-prop-name {
+  padding: 2px 4px;
+}
+.db-preview-rows {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.db-preview-row {
+  min-height: var(--db-row-height);
+  padding: var(--db-cell-padding);
+  border-bottom: 1px solid var(--table-line);
+  overflow-wrap: anywhere;
+}
+.history-error {
+  margin: 0 0 12px;
+  overflow-wrap: anywhere;
+}

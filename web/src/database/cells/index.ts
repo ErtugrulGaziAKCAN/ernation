@@ -81,15 +81,17 @@ export function formulaErrorText(m: Messages, c: Extract<Computed, { t: 'error' 
   const e = m.database.formulaErrors;
   const p = c.params ?? {};
   const s = (k: string) => String(p[k] ?? '');
+  // Types in the reader's words ("sayı"); the checker's character offset counts from 0.
+  const type = (k: string) => m.database.formula.types[s(k)] ?? s(k);
   switch (c.code) {
     case 'syntax':
-      return e.syntax(Number(p.at ?? 0));
+      return e.syntax(Number(p.at ?? 0) + 1);
     case 'unknown_function':
       return e.unknown_function(s('name'));
     case 'unknown_property':
       return e.unknown_property(s('name'));
     case 'type':
-      return e.type(s('expected'), s('got'));
+      return e.type(type('expected'), type('got'));
     default:
       return e[c.code];
   }

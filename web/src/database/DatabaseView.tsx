@@ -1,11 +1,11 @@
-import type { PropertyType } from '@ernation/shared';
 import { Plus, Table as TableIcon } from 'lucide-react';
 import { useEffect, useMemo, useState } from 'react';
 import { api, type TreePage } from '../api';
-import { errorText, useLocale, useT } from '../i18n';
-import { usePageState } from '../page/page-state';
-import { toast } from '../ui/toast';
+import { useLocale, useT } from '../i18n';
+import { closeHistory, useHistoryOpen, usePageState } from '../page/page-state';
 import type { CellCtx } from './cells';
+import { DatabaseHistory, DatabasePreview, type ShownVersion } from './DatabaseHistory';
+import type { DbEdit } from './PropertyMenu';
 import { usePeople } from './cells/PeopleCell';
 import { rememberTitles, useTitles } from './cells/RelationCell';
 import { createDbStore, DraftContext, useDbState, viewerZone } from './db-store';
@@ -16,7 +16,9 @@ import './database.css';
 // A database page's body (Plan 4 Task 10): its one table view (the default view, "Tablo"), "Yeni"
 // to add a row, the rows with their cells, live updates from other people (db-store.ts). Who may
 // do what (spec §7): rows and values need `edit_content` (each row's own level for its values),
-// properties need `edit` on an unlocked database; a viewer sees the same table read-only.
+// properties need `edit` on an unlocked database; a viewer sees the same table read-only. With
+// `edit`, the topbar opens the database's version history (Task 11, DatabaseHistory.tsx): a chosen
+// version is previewed in place of the table.
 
 const CONTENT = new Set(['edit_content', 'edit', 'full']);
 
@@ -51,7 +53,27 @@ export function DatabaseView({ page }: { page: TreePage }) {
   }, [store]);
   const state = useDbState(store);
   const [fresh, setFresh] = useState<string | null>(null);
+  const [version, setVersion] = useState<ShownVersion | null>(null);
+  const historyOpen = useHistoryOpen(page.id);
+  // The panel belongs to this database: leaving it closes the panel.
+  useEffect(() => () => closeHistory(page.id), [page.id]);
   const info = state.info;
+  const live = !detail?.trashed_at;
+  const canEditSchema = !!info && live && (info.level === 'edit' || info.level === 'full') && !info.locked;
+  const schema = info?.schema;
+  const edit = useMemo((): DbEdit | null => {
+    if (!canEditSchema || !schema) return null;
+    return {
+      id: page.id,
+      title: page.title,
+      schema,
+      async apply(ops) {
+        const r = await api.patchSchema(page.id, ops);
+        await store.refresh({ schema: true });
+        return r.schema ?? null;
+      },
+    };
+  }, [canEditSchema, schema, page.id, page.title, store]);
 
   if (state.status === 'error') {
     return (
@@ -62,20 +84,11 @@ export function DatabaseView({ page }: { page: TreePage }) {
   }
   if (!info) return <div className="db-view" data-testid="database-view" aria-busy="true" />;
 
-  const live = !detail?.trashed_at;
   const canAddRows = live && CONTENT.has(info.level);
-  const canAddProperty = live && (info.level === 'edit' || info.level === 'full') && !info.locked;
+  const historyAllowed = live && (info.level === 'edit' || info.level === 'full');
   const addRow = async () => {
     const row = await store.addRow();
     if (row) setFresh(row.id);
-  };
-  const addProperty = async (type: PropertyType) => {
-    try {
-      await api.patchSchema(page.id, [{ op: 'add', property: { name: m.database.types[type], type } }]);
-      await store.refresh({ schema: true });
-    } catch (e) {
-      toast(errorText(e));
-    }
   };
   const viewName = info.views[0]?.name || m.database.defaultView;
 
@@ -99,23 +112,34 @@ export function DatabaseView({ page }: { page: TreePage }) {
             {m.database.stale}
           </p>
         )}
-        <Table
-          label={page.title || m.untitled}
-          properties={info.schema.properties}
-          rows={state.rows}
-          ctx={ctx}
-          writable={live}
-          canAddRows={canAddRows}
-          canAddProperty={canAddProperty}
-          hasMore={state.hasMore}
-          loadingMore={state.loadingMore}
-          empty={state.status === 'ready' && state.rows.length === 0}
-          fresh={fresh}
-          onWrite={(rowId, propId, value) => void store.write(rowId, { [propId]: value })}
-          onAddRow={() => void addRow()}
-          onLoadMore={() => void store.loadMore()}
-          onAddProperty={(t) => void addProperty(t)}
-        />
+        {version ? (
+          <DatabasePreview version={version} />
+        ) : (
+          <Table
+            label={page.title || m.untitled}
+            properties={info.schema.properties}
+            rows={state.rows}
+            ctx={ctx}
+            writable={live}
+            canAddRows={canAddRows}
+            edit={edit}
+            hasMore={state.hasMore}
+            loadingMore={state.loadingMore}
+            empty={state.status === 'ready' && state.rows.length === 0}
+            fresh={fresh}
+            onWrite={(rowId, propId, value) => void store.write(rowId, { [propId]: value })}
+            onAddRow={() => void addRow()}
+            onLoadMore={() => void store.loadMore()}
+          />
+        )}
+        {historyOpen && historyAllowed && (
+          <DatabaseHistory
+            dbId={page.id}
+            onPreview={setVersion}
+            onRestored={() => void store.refresh({ schema: true })}
+            onClose={() => closeHistory(page.id)}
+          />
+        )}
       </div>
     </DraftContext.Provider>
   );

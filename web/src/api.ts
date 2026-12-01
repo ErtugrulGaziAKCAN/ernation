@@ -1,5 +1,6 @@
 import { deriveClientKey, newSalt, type Schema } from '@ernation/shared';
 import { messages, serverError } from './i18n';
+import type { HistoryRow } from './history/storage';
 
 // The web app's only door to the Worker: /auth/* and /api/*. Every error the
 // server sends is JSON {"error": "<Turkish>", "code": "<code>"}; users see the
@@ -115,6 +116,8 @@ export type DbRow = {
  * POST /api/databases/:id/query. `titles`: the titles of the related pages the rows name, all of
  * which the reader can see (also rows of a database they cannot open, P4-R76).
  */
+/** GET /api/pages/:id/history/:vid of a database. */
+export type DbVersion = { schema: Schema; views: DbView[]; rows: { id: string; title: string }[]; row_count: number };
 export type QueryResult = { version: number; total: number; rows: DbRow[]; next_cursor: string | null; titles?: Record<string, string> };
 export type QueryBody = {
   view_id?: string | null;
@@ -146,6 +149,8 @@ export class ApiError extends Error {
     readonly serverText: string | null = null,
     /** The whole error body (a conflict's `current_properties`, for one). */
     readonly body: Record<string, unknown> | null = null,
+    /** Seconds the server asks to wait (Retry-After of a 429), when it said. */
+    readonly retryAfter: number | null = null,
   ) {
     super(message);
   }
@@ -160,6 +165,13 @@ export const setUnauthorizedHandler = (fn: () => void) => {
 export const setUnauthorized = () => onUnauthorized();
 
 export type WorkspaceUsage = { d1: { bytes: number; limit: number; warn_at: number }; files: { bytes: number; limit: number } };
+
+/** A Retry-After header in seconds (its date form as the seconds until then); null when absent. */
+function retryAfterOf(v: string | null): number | null {
+  if (!v) return null;
+  const n = /^\d+$/.test(v.trim()) ? Number(v) : (Date.parse(v) - Date.now()) / 1000;
+  return Number.isFinite(n) ? Math.max(0, Math.ceil(n)) : null;
+}
 
 async function request<T>(method: string, path: string, body?: unknown): Promise<T> {
   let res: Response;
@@ -189,6 +201,7 @@ async function request<T>(method: string, path: string, body?: unknown): Promise
       body.params && typeof body.params === 'object' ? (body.params as Record<string, unknown>) : null,
       typeof body.error === 'string' ? body.error : null,
       data && typeof data === 'object' ? (data as Record<string, unknown>) : null,
+      retryAfterOf(res.headers.get('retry-after')),
     );
   }
   return data as T;
@@ -277,8 +290,16 @@ export const api = {
   database: (id: string) => request<{ database: DatabaseInfo }>('GET', `/api/databases/${id}`).then((r) => r.database),
   queryDatabase: (id: string, body: QueryBody) => request<QueryResult>('POST', `/api/databases/${id}/query`, body),
   createRows: (id: string, rows: NewRow[]) => request<{ rows: DbRow[] }>('POST', `/api/databases/${id}/rows`, { rows }).then((r) => r.rows),
-  /** Schema ops (PATCH /api/databases/:id/schema), `edit` on the database. */
-  patchSchema: (id: string, ops: unknown[]) => request<unknown>('PATCH', `/api/databases/${id}/schema`, { ops }),
+  /** Schema ops (PATCH /api/databases/:id/schema), `edit` on the database: the new schema and views. */
+  patchSchema: (id: string, ops: unknown[]) => request<{ schema: Schema; views: DbView[]; version: number }>('PATCH', `/api/databases/${id}/schema`, { ops }),
+  /** A database's versions (GET /api/pages/:id/history, `edit`), newest first; `before`: the `next` of the page before. */
+  dbHistory: (id: string, before?: number | null) =>
+    request<{ versions: HistoryRow[]; next: number | null }>('GET', `/api/pages/${id}/history${before ? `?before=${before}` : ''}`),
+  /** One database version as the Workspace DO previews it: its schema, views, the rows the reader may see and how many rows it held. */
+  dbVersion: (id: string, vid: string) => request<DbVersion>('GET', `/api/pages/${id}/history/${vid}`),
+  /** Restores a database version (409 page_locked or conversion_restricted, 429 restore_limited with Retry-After). */
+  restoreDbVersion: (id: string, vid: string) =>
+    request<{ restored: number; trashed: number; recreated: number; skipped: number }>('POST', `/api/pages/${id}/history/${vid}/restore`, {}),
   rowProperties: (id: string, opts: { tz?: string; locale?: 'tr' | 'en' } = {}) =>
     request<RowProperties>('GET', `/api/pages/${id}/properties?${new URLSearchParams(Object.entries(opts).filter(([, v]) => !!v) as [string, string][])}`),
   /**

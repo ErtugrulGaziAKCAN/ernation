@@ -59,6 +59,8 @@ async function seedDatabases(owner: import('@playwright/test').Page, genel: stri
     { name: 'Ekler', type: 'files' },
     { name: 'Yer', type: 'place' },
     { name: 'Oluşturan', type: 'created_by' },
+    // Task 11: a status with its three default options (the property menu's grouped options).
+    { name: 'Aşama', type: 'status' },
   ]);
   const t = tasks.page.id;
   await schemaOps(t, [{ op: 'add', property: { name: 'Proje', type: 'relation', config: { target: projects.page.id }, two_way: true, partner_name: 'Görevler' }, after: 'title' }]);
@@ -82,6 +84,11 @@ async function seedDatabases(owner: import('@playwright/test').Page, genel: stri
     { title: 'Bülten taslağı', values: v({ Etiketler: [opt('Etiketler', 'Belge')], Bitiş: { start: '2027-01-05', end: null, tz: null }, Proje: [ads] }) },
     { title: 'Erişilebilirlik denetimi', values: v({ Durum: opt('Durum', 'Yapılacak'), Etiketler: [opt('Etiketler', 'Tasarım'), opt('Etiketler', 'Acil')], Sorumlu: [memberId], Puan: 5, İlerleme: 0.1 }) },
   ]);
+
+  // Task 11: Görevler's version history holds a version (the Workspace DO saves one 3 s after the
+  // last change on the sweep's timings); the empty database is never changed, so it has none.
+  const dbVersions = (id: string) => apiIn<{ versions: unknown[] }>(owner, 'GET', `/api/pages/${id}/history`).then((r) => r.versions.length);
+  await expect.poll(() => dbVersions(t), { timeout: 30_000 }).toBeGreaterThanOrEqual(1);
 
   const emptyDb = await create(TITLES.emptyDb, [{ name: 'Durum', type: 'select' }, { name: 'Tarih', type: 'date' }]);
 

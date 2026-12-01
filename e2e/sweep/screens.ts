@@ -179,6 +179,33 @@ async function databasePicker(page: Page, { seed }: Ctx, name: string) {
   return picker;
 }
 
+/** Görevler with the property menu of `name` open (Task 11). */
+async function propertyMenu(page: Page, { seed, m }: Ctx, name: string) {
+  await databasePage(page, seed, 'tasks', 8);
+  await page.getByRole('button', { name: m.database.menu.open(name), exact: true }).click();
+  const menu = page.getByRole('dialog', { name: m.database.menu.edit });
+  await expect(menu).toBeVisible();
+  return menu;
+}
+
+/** Görevler's formula "Puan × 2" in the formula editor. */
+async function formulaEditor(page: Page, ctx: Ctx) {
+  const menu = await propertyMenu(page, ctx, 'Puan × 2');
+  await menu.getByTestId('formula-open').click();
+  const editor = page.getByTestId('formula-editor');
+  await expect(editor.getByTestId('formula-input')).toBeFocused();
+  return editor;
+}
+
+/** A database's version history from the topbar. */
+async function databaseHistory(page: Page, { seed, m }: Ctx, key: PageKey, rows: number) {
+  await databasePage(page, seed, key, rows);
+  await page.getByTestId('topbar').getByRole('button', { name: m.topbar.history, exact: true }).click();
+  const panel = page.getByTestId('history-panel');
+  await expect(panel.getByRole('heading', { name: m.database.history.title })).toBeVisible();
+  return panel;
+}
+
 async function share(page: Page, ctx: Ctx, key: PageKey) {
   await seededPage(page, ctx.seed, key);
   await page.getByTestId('topbar').getByRole('button', { name: ctx.m.topbar.share, exact: true }).click();
@@ -427,6 +454,113 @@ export const SCREENS: Screen[] = [
       await databasePage(page, seed, 'readonlyDb', 2);
       await expect(page.getByTestId('db-new-row')).toHaveCount(0);
       await expect(page.getByTestId('db-table').locator('.db-cell-button')).toHaveCount(0);
+    },
+  },
+
+  // ---- the property menu, type settings, formula editor and history (Plan 4 Task 11) ----
+  {
+    name: 'database-add-property',
+    who: 'owner',
+    open: async (page, { seed, m }) => {
+      await databasePage(page, seed, 'tasks', 8);
+      await page.getByTestId('db-add-property').click();
+      await expect(page.getByRole('menu', { name: m.database.menu.add }).getByRole('menuitem')).toHaveCount(21);
+    },
+  },
+  {
+    name: 'database-property-menu',
+    who: 'owner',
+    open: async (page, ctx) => {
+      const menu = await propertyMenu(page, ctx, 'Bitiş');
+      await expect(menu.getByTestId('date-settings')).toBeVisible();
+      await menu.getByTestId('property-type').click();
+      await expect(page.getByRole('menu', { name: ctx.m.database.menu.type }).getByRole('menuitemradio')).toHaveCount(22);
+    },
+  },
+  {
+    name: 'database-type-change-confirm',
+    who: 'owner',
+    open: async (page, ctx) => {
+      const menu = await propertyMenu(page, ctx, 'Not');
+      await menu.getByTestId('property-type').click();
+      await page.getByRole('menu', { name: ctx.m.database.menu.type }).getByRole('menuitemradio', { name: ctx.m.database.types.select, exact: true }).click();
+      await expect(page.getByTestId('property-confirm')).toContainText(ctx.m.database.menu.typeText('Not', ctx.m.database.types.select));
+    },
+  },
+  {
+    name: 'database-options-editor',
+    who: 'owner',
+    open: async (page, ctx) => {
+      const menu = await propertyMenu(page, ctx, 'Aşama');
+      const editor = menu.getByTestId('options-editor');
+      await expect(editor.locator('.db-opt-row')).toHaveCount(3);
+      // The seed's status options are the server's defaults (Turkish data in either language).
+      const first = 'Başlanmadı';
+      await editor.getByRole('button', { name: ctx.m.database.options.edit(first), exact: true }).click();
+      await expect(page.getByRole('dialog', { name: ctx.m.database.options.edit(first) }).getByRole('radio')).toHaveCount(10);
+    },
+  },
+  {
+    name: 'database-number-settings',
+    who: 'owner',
+    open: async (page, ctx) => {
+      const menu = await propertyMenu(page, ctx, 'Puan');
+      await expect(menu.getByTestId('number-settings').getByRole('radio')).toHaveCount(10);
+    },
+  },
+  {
+    name: 'database-formula-editor',
+    who: 'owner',
+    open: async (page, ctx) => {
+      const editor = await formulaEditor(page, ctx);
+      await expect(editor.getByTestId('formula-status')).toHaveText(ctx.m.database.formula.result(ctx.m.database.formula.types.number!));
+      await expect(editor.locator('.db-fx-chip')).toHaveText('prop("Puan")');
+    },
+  },
+  {
+    name: 'database-formula-error',
+    who: 'owner',
+    open: async (page, ctx) => {
+      const editor = await formulaEditor(page, ctx);
+      await editor.getByTestId('formula-input').fill('prop("Yok") + 1');
+      await expect(editor.getByTestId('formula-status')).toHaveText(ctx.m.database.formulaErrors.unknown_property('Yok'));
+    },
+  },
+  {
+    name: 'database-relation-settings',
+    who: 'owner',
+    open: async (page, { seed, m }) => {
+      await databasePage(page, seed, 'tasks', 8);
+      await page.getByTestId('db-add-property').click();
+      await page.getByRole('menu', { name: m.database.menu.add }).getByRole('menuitem', { name: m.database.types.relation, exact: true }).click();
+      const form = page.getByRole('dialog', { name: m.database.types.relation });
+      await form.getByRole('combobox', { name: m.database.relation.target }).selectOption({ label: TITLES.projects });
+      await expect(form.getByRole('switch', { name: m.database.relation.showOn(TITLES.projects) })).toBeVisible();
+    },
+  },
+  {
+    name: 'database-rollup-settings',
+    who: 'owner',
+    open: async (page, ctx) => {
+      const menu = await propertyMenu(page, ctx, 'Proje sayısı');
+      await expect(menu.getByTestId('rollup-settings').getByRole('combobox', { name: ctx.m.database.rollup.calculate })).toHaveValue('count');
+    },
+  },
+  {
+    name: 'database-history',
+    who: 'owner',
+    open: async (page, ctx) => {
+      const panel = await databaseHistory(page, ctx, 'tasks', 8);
+      await panel.locator('.history-row').first().click();
+      await expect(page.getByTestId('db-version-preview')).toContainText(ctx.m.database.history.rows(8));
+    },
+  },
+  {
+    name: 'database-history-empty',
+    who: 'owner',
+    open: async (page, ctx) => {
+      const panel = await databaseHistory(page, ctx, 'emptyDb', 0);
+      await expect(panel.getByTestId('history-empty')).toHaveText(ctx.m.database.history.empty);
     },
   },
 

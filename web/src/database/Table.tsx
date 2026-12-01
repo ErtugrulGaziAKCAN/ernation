@@ -1,76 +1,23 @@
 import type { PropertyDef, PropertyType } from '@ernation/shared';
-import {
-  AlignLeft,
-  ArrowUpRight,
-  AtSign,
-  Calendar,
-  CircleChevronDown,
-  CircleDashed,
-  CircleUser,
-  Clock,
-  Fingerprint,
-  Hash,
-  Link,
-  List,
-  MapPin,
-  PanelTopOpen,
-  Paperclip,
-  Phone,
-  Plus,
-  Search,
-  Sigma,
-  SquareCheck,
-  Type,
-  Users,
-  type LucideIcon,
-} from 'lucide-react';
+import { PanelTopOpen, Plus } from 'lucide-react';
 import { useLayoutEffect, useRef, useState, type CSSProperties, type FocusEvent, type KeyboardEvent } from 'react';
 import type { DbRow } from '../api';
 import { useT } from '../i18n';
 import { openPage } from '../shell/actions';
-import { MenuItem, Popover } from '../ui/Popover';
+import { AddProperty, TYPE_ICONS } from './AddProperty';
 import type { CellCtx } from './cells';
 import { PropertyCell } from './cells/PropertyCell';
+import { PropertyMenu, type DbEdit } from './PropertyMenu';
 
-// The minimal table of a database (Plan 4 Task 10; views, filters, widths and the property menu
-// are Plan 5 and Task 11): every property in schema order, the title as each row's header with
-// "Aç" on hover (opens the row as a page), cells edited in place, "Yeni" below the rows, "+" to add
-// a property and "Daha fazla yükle" while more rows match. Sizes come from theme.css (parity §3.1:
-// 14 px text, 33 px rows, 6 px 8 px cell padding).
+// The minimal table of a database (Plan 4 Task 10; views, filters and widths are Plan 5): every
+// property in schema order, the title as each row's header with "Aç" on hover (opens the row as a
+// page), cells edited in place, "Yeni" below the rows and "Daha fazla yükle" while more rows match.
+// For people who may change the properties (Task 11), a header opens its property menu
+// (PropertyMenu.tsx) and "+" adds a property (AddProperty.tsx), whose menu then opens to name it.
+// Sizes come from theme.css (parity §3.1: 14 px text, 33 px rows, 6 px 8 px cell padding).
 // Keyboard (a grid): the rows are one tab stop (roving tabindex over the cells' controls, marked
 // `data-nav`); the arrows move between cells and the controls inside one, Home and End to the
 // row's ends; Enter or Space opens a cell's editor.
-
-export const TYPE_ICONS: Record<PropertyType, LucideIcon> = {
-  title: Type,
-  rich_text: AlignLeft,
-  number: Hash,
-  select: CircleChevronDown,
-  multi_select: List,
-  status: CircleDashed,
-  date: Calendar,
-  people: Users,
-  files: Paperclip,
-  checkbox: SquareCheck,
-  url: Link,
-  email: AtSign,
-  phone: Phone,
-  formula: Sigma,
-  relation: ArrowUpRight,
-  rollup: Search,
-  created_time: Clock,
-  created_by: CircleUser,
-  last_edited_time: Clock,
-  last_edited_by: CircleUser,
-  unique_id: Fingerprint,
-  place: MapPin,
-};
-
-/** Types "+" adds with their default settings; relations, rollups, formulas and statuses need the property menu (Task 11). */
-export const QUICK_TYPES: PropertyType[] = [
-  'rich_text', 'number', 'select', 'multi_select', 'date', 'people', 'files', 'checkbox', 'url', 'email', 'phone', 'place',
-  'created_time', 'created_by', 'last_edited_time', 'last_edited_by',
-];
 
 const CONTENT_LEVELS = new Set(['edit_content', 'edit', 'full']);
 /** The reader may write this row's values: their level, and the row page is not locked (P4-R76). */
@@ -134,7 +81,8 @@ export function Table(props: {
   /** Rows may be written here at all (a live database the reader may write in). */
   writable: boolean;
   canAddRows: boolean;
-  canAddProperty: boolean;
+  /** The database's properties as this reader may change them (`edit` on an unlocked live database), else null. */
+  edit: DbEdit | null;
   hasMore: boolean;
   loadingMore: boolean;
   empty: boolean;
@@ -143,11 +91,22 @@ export function Table(props: {
   onWrite(rowId: string, propId: string, value: unknown): void;
   onAddRow(): void;
   onLoadMore(): void;
-  onAddProperty(type: PropertyType): void;
 }) {
   const m = useT();
   const [addMenu, setAddMenu] = useState<HTMLElement | null>(null);
-  const { properties, rows, ctx } = props;
+  const [menu, setMenu] = useState<{ prop: string; anchor: HTMLElement; formula?: boolean } | null>(null);
+  /** A property just added: its menu opens once its header is drawn. */
+  const [added, setAdded] = useState<{ prop: string; type: PropertyType } | null>(null);
+  const head = useRef<HTMLTableRowElement>(null);
+  const { properties, rows, ctx, edit } = props;
+  useLayoutEffect(() => {
+    if (!added) return;
+    const button = head.current?.querySelector<HTMLElement>(`th[data-property="${added.prop}"] .db-th-button`);
+    if (!button) return;
+    setAdded(null);
+    setMenu({ prop: added.prop, anchor: button, formula: added.type === 'formula' });
+  });
+  const menuProp = menu && edit?.schema.properties.find((p) => p.id === menu.prop);
   const body = useRef<HTMLTableSectionElement>(null);
   /** The control holding the rows' tab stop: row, property, index in the cell. */
   const active = useRef<string | null>(null);
@@ -181,19 +140,33 @@ export function Table(props: {
           <col className="db-col-add" />
         </colgroup>
         <thead>
-          <tr>
+          <tr ref={head}>
             {properties.map((p) => (
               <th key={p.id} scope="col" className="db-th" data-property={p.id}>
-                <PropertyName prop={p} />
+                {edit ? (
+                  <button
+                    type="button"
+                    className="db-th-button"
+                    aria-label={m.database.menu.open(p.name)}
+                    aria-haspopup="dialog"
+                    aria-expanded={menu?.prop === p.id}
+                    data-testid="db-prop-header"
+                    onClick={(e) => setMenu(menu?.prop === p.id ? null : { prop: p.id, anchor: e.currentTarget })}
+                  >
+                    <PropertyName prop={p} />
+                  </button>
+                ) : (
+                  <PropertyName prop={p} />
+                )}
               </th>
             ))}
             <th className="db-th db-th-add">
-              {props.canAddProperty && (
+              {edit && (
                 <button
                   type="button"
                   className="db-add-property"
-                  aria-label={m.database.addProperty}
-                  title={m.database.addProperty}
+                  aria-label={m.database.menu.add}
+                  title={m.database.menu.add}
                   aria-haspopup="menu"
                   aria-expanded={!!addMenu}
                   data-testid="db-add-property"
@@ -256,23 +229,11 @@ export function Table(props: {
           {m.database.loadMore}
         </button>
       )}
-      {addMenu && (
-        <Popover anchor={addMenu} onClose={() => setAddMenu(null)} role="menu" label={m.database.addProperty} placement="bottom-end" className="db-type-menu">
-          {QUICK_TYPES.map((t) => {
-            const Icon = TYPE_ICONS[t];
-            return (
-              <MenuItem
-                key={t}
-                icon={<Icon size={16} />}
-                label={m.database.types[t]}
-                onSelect={() => {
-                  setAddMenu(null);
-                  props.onAddProperty(t);
-                }}
-              />
-            );
-          })}
-        </Popover>
+      {addMenu && edit && (
+        <AddProperty anchor={addMenu} db={edit} onClose={() => setAddMenu(null)} onAdded={(prop, type) => setAdded({ prop, type })} />
+      )}
+      {menu && menuProp && edit && (
+        <PropertyMenu key={menu.prop} anchor={menu.anchor} prop={menuProp} db={edit} openFormula={menu.formula} onClose={() => setMenu(null)} />
       )}
     </div>
   );
