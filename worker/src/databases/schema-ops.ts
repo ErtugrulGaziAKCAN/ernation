@@ -21,12 +21,14 @@ import {
   type Schema,
   type Sort,
   type StatusConfig,
+  isObj,
 } from '@ernation/shared';
 import { myAclsSql, pageAccess, rankOf, rankOnPageSql, UUID } from '../acl/acl';
 import { listableUserSql } from '../users/routes';
 import { insertChangesSql } from '../changes';
 import { parentItemOf, ROW_COLUMNS, type DbCacheStore, type PageRowOut } from './cache';
 import { formulaCycles } from './compute';
+import { hideTargets } from './schema-mask';
 import { ok, refuse, type DbResult } from './result';
 import type { Caller } from './stub';
 
@@ -96,7 +98,6 @@ function stop(code: ErrorCode, params?: Record<string, string | number>): never 
   throw new Refused(code, params);
 }
 
-const isObj = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null && !Array.isArray(v);
 const isType = (v: unknown): v is PropertyType => (PROPERTY_TYPES as readonly unknown[]).includes(v);
 const optStr = (v: unknown) => v === undefined || typeof v === 'string';
 
@@ -361,7 +362,10 @@ export async function updateSchema(
   const sv = self.schema_version ?? 0;
   if (ifVersion !== undefined && sv !== ifVersion) {
     const current = workOf({ ...self, r: rankOf(access.level) });
-    return { ...refuse(409, 'schema_conflict', { schema_version: sv }), extra: { current_schema: current.schema, schema_version: sv } };
+    // As GET /api/databases/:id: a related database the caller cannot see is not named (P4-R83 m1).
+    const seen = new Set(((res[1]?.results ?? []) as DbRead[]).filter((d) => d.r > 0).map((d) => d.id));
+    const schema = hideTargets(current.schema, (t) => t !== dbId && !seen.has(t));
+    return { ...refuse(409, 'schema_conflict', { schema_version: sv }), extra: { current_schema: schema, schema_version: sv } };
   }
 
   const work = new Map<string, Work>();

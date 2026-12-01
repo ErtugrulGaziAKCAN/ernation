@@ -3,4 +3,5 @@
 export * from './types';
 export { RELATIVE_DAYS, type RelativeDay, type WeekStart } from '../database/dates';
 export { runQuery, validateQuery, type QueryCheck } from './run';
+export { encodeCursor } from './cursor';
 export type { FormulaTypes } from './filter';

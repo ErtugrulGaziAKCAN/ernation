@@ -1,5 +1,5 @@
 import { createContext, useSyncExternalStore } from 'react';
-import type { PropertyDef } from '@ernation/shared';
+import { encodeCursor, type PropertyDef } from '@ernation/shared';
 import { api, ApiError, type DatabaseInfo, type DbRow, type NewRow, type QueryBody, type QueryResult } from '../api';
 import { errorText, getLocale } from '../i18n';
 import { currentUser } from '../me';
@@ -171,7 +171,7 @@ export function mergeValues(schema: PropertyDef[] | undefined, base: Record<stri
  * live re-read the next page starts after every row loaded, at the current version (P4-R33).
  */
 export function cursorAt(db: string, offset: number, version: number): string {
-  return btoa(JSON.stringify({ d: db, o: offset, v: version })).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+  return encodeCursor(db, offset, version);
 }
 
 /** The values as they are sent: relation lists without their hidden count. */

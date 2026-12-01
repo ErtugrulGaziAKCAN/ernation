@@ -8,6 +8,7 @@ import {
   type Locale,
   type OptionColor,
   type PropertyDef,
+  isObj,
 } from '@ernation/shared';
 import type { DbRow } from '../../api';
 import type { Messages } from '../../i18n';
@@ -46,7 +47,6 @@ export type CellView =
 /** An option tag's classes: its colour's ink on its tertiary background (theme.css `--<color>-bg3`). */
 export const tagClass = (color: OptionColor) => `db-tag tag-${color}`;
 
-const isObj = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null && !Array.isArray(v);
 
 /** The value of a property on a row: page fields for titles, IDs, times and authors, else the row's values. */
 export function valueOf(prop: PropertyDef, row: DbRow): unknown {

@@ -40,7 +40,8 @@ function useLinkedSchemas(dbId: string, schema: Schema): Map<string, Schema> {
   useLayoutEffect(() => {
     const want = new Set(ids);
     for (const s of schemas.values()) {
-      for (const p of s.properties) if (p.type === 'relation' && p.config.target !== dbId && want.size < MAX_LINKED) want.add(p.config.target);
+      // A database the reader cannot see comes without its id (target null, P4-R83 m1).
+      for (const p of s.properties) if (p.type === 'relation' && p.config.target && p.config.target !== dbId && want.size < MAX_LINKED) want.add(p.config.target);
     }
     if (want.size !== ids.length) setIds([...want]);
   }, [schemas, ids, dbId]);

@@ -16,6 +16,7 @@ import {
   type PropertyDef,
   type Schema,
   type ValueResult,
+  isObj,
 } from '@ernation/shared';
 import { myAclsSql, rankOf, rankOnPageSql, UUID } from '../acl/acl';
 import { insertChangesSql, type Writer } from '../changes';
@@ -169,7 +170,6 @@ function present(
   return Promise.resolve(rows.map((r) => rowOut(db, r, levelOf(vouched.rank), schema)));
 }
 
-const isObj = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null && !Array.isArray(v);
 /** A page icon as POST /api/pages takes it (pages/write.ts), refused as a value here. */
 function iconOf(v: unknown): string | null {
   try {

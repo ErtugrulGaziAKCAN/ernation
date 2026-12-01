@@ -427,6 +427,24 @@ describe('PATCH /api/databases/:id/schema', () => {
       expect((await schemaOf(x.b)).properties.map((p) => p.name)).toEqual(['Ad', 'Toplam puan']);
     });
 
+    it('GET /api/databases/:id and a 409 schema_conflict name no database the reader cannot see (P4-R83 m1)', async () => {
+      const x = await pair(null, false);
+      const roll = prop((await ops(owner, x.a, [{ op: 'add', property: { name: 'Proje bütçesi', type: 'rollup', config: { relation: x.rel, target: 'title', function: 'count' } } }])).schema, 'Proje bütçesi').id;
+      const read = async (who: Who) => ((await json(await send('GET', `/api/databases/${x.a}`, who))) as { database: { schema: Schema; schema_version: number } }).database;
+      const mine = await read(ali);
+      const rel = mine.schema.properties.find((p) => p.id === x.rel)!;
+      expect(rel.config).toMatchObject({ target: null, partner: null });
+      expect(mine.schema.properties.find((p) => p.id === roll)!.config).toMatchObject({ relation: x.rel, target: null });
+      expect(JSON.stringify(mine)).not.toContain(x.b);
+      // The owner sees it all.
+      expect((await read(owner)).schema.properties.find((p) => p.id === x.rel)!.config).toMatchObject({ target: x.b });
+      const conflict = await send('PATCH', `/api/databases/${x.a}/schema`, ali, { ops: [{ op: 'add', property: { name: 'Z', type: 'number' } }], if_schema_version: mine.schema_version - 1 });
+      expect(conflict.status).toBe(409);
+      const body = await conflict.text();
+      expect(JSON.parse(body).code).toBe('schema_conflict');
+      expect(body).not.toContain(x.b);
+    });
+
     it('a change that leaves the other database as it is needs nothing on it', async () => {
       const x = await pair('view', true);
       // A property of A no formula, rollup or relation of B reads.

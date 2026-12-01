@@ -33,15 +33,19 @@ import { emailEntry, type CachedRow, type DbCache, type DbCacheStore } from './c
 /** The workspace's time zone when `WORKSPACE_TZ` is unset or not an IANA zone (P4-R60; a settings UI comes later). */
 export const DEFAULT_TZ = 'Europe/Istanbul';
 
-/** `tz` when it is an IANA zone Intl knows, else DEFAULT_TZ. */
-export function workspaceZone(tz: unknown): string {
-  if (typeof tz !== 'string' || tz.trim() === '') return DEFAULT_TZ;
+/** Whether `tz` is an IANA zone Intl knows (the query's `tz`, the workspace's). */
+export function isZone(tz: string): boolean {
   try {
     new Intl.DateTimeFormat('en-US', { timeZone: tz });
-    return tz;
+    return true;
   } catch {
-    return DEFAULT_TZ;
+    return false;
   }
+}
+
+/** `tz` when it is an IANA zone Intl knows, else DEFAULT_TZ. */
+export function workspaceZone(tz: unknown): string {
+  return typeof tz === 'string' && tz.trim() !== '' && isZone(tz) ? tz : DEFAULT_TZ;
 }
 /**
  * Formula steps one Workspace DO call may spend across all its rows and formulas (P4-R83 I1): a

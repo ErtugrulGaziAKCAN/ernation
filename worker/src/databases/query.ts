@@ -1,6 +1,8 @@
 import {
   createTypeEnv,
+  encodeCursor,
   foldCase,
+  isObj,
   MAX_FILTER_DEPTH,
   MAX_NAME_CHARS,
   pageIdOf,
@@ -25,6 +27,8 @@ import { aclsOf, emailReadOf, emailsReadOf, parentItemOf, rowOf, ROW_COLUMNS, ty
 import { addressesStmt, addressOf, type AddressRow } from './address';
 import { listableUserSql } from '../users/routes';
 import { ok, refuse, type DbResult } from './result';
+import { hideTargets } from './schema-mask';
+import { isZone } from './compute';
 import { aclRanksStatement, catchUp, complete, levelOf, ranksOf, rowOut, setUsers, USERS_TTL_MS, type KnownPeople, type RowOut, type RowsCtx } from './rows';
 import type { ActorView, View } from './schema-ops';
 import type { Caller } from './stub';
@@ -54,7 +58,6 @@ const MAX_IDS = 1000;
 const MAX_READ_IDS = 100;
 
 const RESTRICTED: Computed = { t: 'error', code: 'restricted' };
-const isObj = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null && !Array.isArray(v);
 const strings = (v: unknown): string[] => (Array.isArray(v) ? v.filter((x): x is string => typeof x === 'string') : []);
 
 /** A refusal thrown from inside the input checks. */
@@ -68,14 +71,6 @@ const stop = (result: ReturnType<typeof refuse>): never => {
 };
 
 /** `tz` when it is an IANA zone Intl knows. */
-function zoneOk(tz: string): boolean {
-  try {
-    new Intl.DateTimeFormat('en-US', { timeZone: tz });
-    return true;
-  } catch {
-    return false;
-  }
-}
 
 // --- visibility ------------------------------------------------------------------------------------
 
@@ -353,17 +348,10 @@ function targetsOf(schema: Schema): string[] {
  * own must not reveal the ids of the databases around it).
  */
 function schemaFor(store: DbCacheStore, vis: Visibility, schema: Schema): Schema {
-  const hidden = (db: string) => {
+  return hideTargets(schema, (db) => {
     const acl = store.get(db)?.page.acl_id;
     return acl === undefined || vis.rank(acl) <= 0;
-  };
-  if (!targetsOf(schema).some(hidden)) return schema;
-  return {
-    ...schema,
-    properties: schema.properties.map((p) =>
-      p.type === 'relation' && hidden(p.config.target) ? ({ ...p, config: { ...p.config, target: null, partner: null } } as unknown as PropertyDef) : p,
-    ),
-  };
+  });
 }
 
 /** The rows a write answers with, as the writer sees them (RowsCtx.present). */
@@ -578,12 +566,7 @@ export function actorView(ctx: RowsCtx, by: Caller, dbId: string): ActorView {
 
 // --- query input ---------------------------------------------------------------------------------
 
-/** The cursor: base64url JSON `{ d: database, o: offset, v: version }` (P4-R33). */
-export function encodeCursor(d: string, o: number, v: number): string {
-  return btoa(JSON.stringify({ d, o, v })).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
-}
-
-/** The cursor's offset; refused when malformed, of another database, or negative. */
+/** The cursor's offset (shared `encodeCursor`: base64url JSON `{ d: database, o: offset, v: version }`, P4-R33); refused when malformed, of another database, or negative. */
 function decodeCursor(raw: unknown, dbId: string): number {
   if (typeof raw !== 'string' || raw.length > 400 || !/^[A-Za-z0-9_-]*$/.test(raw)) return stop(refuse(400, 'invalid_cursor'));
   let c: unknown;
@@ -600,7 +583,7 @@ type Common = { tz: string; locale: 'tr' | 'en'; format: 'ids' | 'agent'; origin
 
 function commonOf(raw: Record<string, unknown>, workspaceTz: string): Common {
   const tz = raw.tz ?? workspaceTz;
-  if (typeof tz !== 'string' || !zoneOk(tz)) return stop(refuse(400, 'invalid_request'));
+  if (typeof tz !== 'string' || !isZone(tz)) return stop(refuse(400, 'invalid_request'));
   const locale = raw.locale ?? 'tr';
   if (locale !== 'tr' && locale !== 'en') return stop(refuse(400, 'invalid_request'));
   const format = raw.format ?? 'ids';

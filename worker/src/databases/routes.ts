@@ -1,4 +1,4 @@
-import { validateSchema, type PropertyType } from '@ernation/shared';
+import { validateSchema, type PropertyType, type Schema } from '@ernation/shared';
 import { Hono, type Context } from 'hono';
 import { levelOfRankSql, pageAccess, rankOnPageSql, checkLevel, UUID } from '../acl/acl';
 import { MAX_TITLE } from '@ernation/shared';
@@ -12,6 +12,7 @@ import { addressesStmt, addressOf, type AddressRow } from './address';
 import { forwardedLive } from './live';
 import { unwrap } from './result';
 import { defaultView, LINKED_TYPES, schemaStatus } from './schema-ops';
+import { hideTargets } from './schema-mask';
 import { callerOf, workspace } from './stub';
 
 // Databases over REST (Plan 4 Tasks 5–7): create a database page, read its schema and views, change
@@ -85,11 +86,22 @@ export async function databaseBody(db: D1Database, me: AuthUser, id: string): Pr
               'locked', json(CASE WHEN p.locked THEN 'true' ELSE 'false' END), 'schema', json(d.schema), 'views', json(d.views), 'version', d.version, 'schema_version', d.schema_version) AS j
        FROM pages p JOIN databases d ON d.page_id = p.id WHERE p.id = ?1 AND p.kind = 'database'`,
     ).bind(id, me.id),
+    // Related databases the caller cannot see (P4-R83 m1): their ids leave the schema.
+    db.prepare(
+      `SELECT DISTINCT x.value ->> '$.config.target' AS t FROM databases d, json_each(d.schema, '$.properties') x
+       WHERE d.page_id = ?1 AND x.value ->> '$.type' = 'relation' AND x.value ->> '$.config.target' <> ?1
+         AND NOT EXISTS (SELECT 1 FROM pages tp WHERE tp.id = x.value ->> '$.config.target' AND ${rankOnPageSql('tp', '?2')} > 0)`,
+    ).bind(id, me.id),
   ]);
   checkLevel(access, 'view');
   const j = (extra[0]?.results[0] as { j: string } | undefined)?.j;
   if (!j) fail(400, 'not_a_database');
-  return `{"database":${j}}`;
+  const hidden = new Set(((extra[1]?.results ?? []) as { t: string }[]).map((r) => r.t));
+  // Nearly always none: D1's JSON passes through untouched.
+  if (hidden.size === 0) return `{"database":${j}}`;
+  const d = JSON.parse(j) as { schema: Schema };
+  d.schema = hideTargets(d.schema, (t) => hidden.has(t));
+  return `{"database":${JSON.stringify(d)}}`;
 }
 
 /** Mounted at /api/databases. */
@@ -142,7 +154,7 @@ databases.post('/:id/duplicate', async (c) => {
     unwrap(await workspace(c.env).duplicatePages(callerOf(me), id, { database: true, ...(after !== undefined ? { after: after as string | null } : {}), ...(clean !== undefined ? { title: clean } : {}) })),
   ) as DuplicateAnswer;
   if (subpageBlock) appendCopyBlock(c.env, (p) => c.executionCtx.waitUntil(p), out, me.id);
-  return c.json({ page: out.page }, 201);
+  return c.json({ page: out.page, ...(out.rewrite_incomplete ? { rewrite_incomplete: true } : {}) }, 201);
 });
 
 /**
