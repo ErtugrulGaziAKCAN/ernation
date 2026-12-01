@@ -7,7 +7,8 @@
 // in the background, then the web app's update bar offers "Restart and update".
 // Google sign-in runs in the system browser (Google refuses embedded windows)
 // and comes back as ernation://auth with a one-time code, or with the refusal
-// code when the browser sign-in failed (src/handoff.js).
+// code when the browser sign-in failed; only the latest attempt can finish
+// (src/signin.js, src/handoff.js).
 
 const { app, BrowserWindow, Menu, dialog, ipcMain, nativeTheme, session, shell } = require('electron');
 const path = require('node:path');
@@ -15,7 +16,8 @@ const fs = require('node:fs');
 const { appOrigin, classify, fileWindowNavigation, isCloseShortcut, windowOpenTarget } = require('./urls');
 const { menuTemplate } = require('./menu');
 const { onWillPreventUnload, updateAfterStay } = require('./unload');
-const { createStateStore, failedSignInPath, handoffAction, handoffUrlIn } = require('./handoff');
+const { handoffUrlIn } = require('./handoff');
+const { createSignIn } = require('./signin');
 const { checkUpdate, downloadUpdate, downloadBackoffMs, bundlePath, pruneUpdateLeftovers, prepareInstall } = require('./updates');
 const { tmpdir } = require('node:os');
 
@@ -31,7 +33,18 @@ let downloadFailures = 0;
 let retryDownloadAt = 0; // after failed downloads the hourly check waits: 1 h, 2 h, 4 h … 24 h
 let started = false; // the first window exists; ernation:// links before that wait in `arrived`
 const arrived = [];
-const signIns = createStateStore(); // the states of the Google sign-ins this app opened
+// Google sign-in in the system browser: only the latest attempt can sign the app in.
+const signIn = createSignIn({
+  origin: ORIGIN,
+  openExternal: (url) => shell.openExternal(url),
+  post: (p, body) =>
+    session.defaultSession.fetch(`${ORIGIN}${p}`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(body),
+      credentials: 'include',
+    }),
+});
 
 function push() {
   if (!win || win.isDestroyed()) return;
@@ -132,21 +145,8 @@ function fromApp(event) {
 
 ipcMain.handle('update:check', (event) => (fromApp(event) ? refreshUpdate({ manual: true }) : null));
 ipcMain.handle('update:install', (event) => (fromApp(event) ? installUpdate() : null));
-ipcMain.handle('auth:google', (event) => (fromApp(event) ? googleSignIn() : null));
-
-/**
- * Opens Google sign-in in the system browser with a fresh state of this app;
- * the browser comes back through ernation://auth with that state.
- */
-async function googleSignIn() {
-  const q = new URLSearchParams({ desktop: '1', dstate: signIns.issue(), next: '/' });
-  try {
-    await shell.openExternal(`${ORIGIN}/auth/google/start?${q}`);
-    return true;
-  } catch {
-    return false;
-  }
-}
+ipcMain.handle('auth:google', (event) => (fromApp(event) ? signIn.start() : null));
+ipcMain.handle('auth:google-cancel', (event) => (fromApp(event) ? signIn.cancel() : null));
 
 /** An ernation:// link from the OS (open-url, launch or second-instance argv). */
 function receiveHandoff(url) {
@@ -158,46 +158,21 @@ function receiveHandoff(url) {
 }
 
 /**
- * Redeems the one-time code for this app's own session: the request goes
- * through the window's session, so its Set-Cookie lands in the app's cookie
- * jar; then the window loads the app. A link whose state this app did not
- * issue (or issued over 5 minutes ago, or already used) is never redeemed
- * (any web page could otherwise sign the app in to someone else's account):
- * the sign-in page says it timed out instead. A failed browser sign-in
- * (ernation://auth?error=…) with a pending state loads the sign-in page with
- * that refusal.
+ * A hand-back from the browser for the pending sign-in (src/signin.js): the
+ * window comes to the front and loads the app once the code is redeemed (the
+ * request goes through the window's session, so its Set-Cookie lands in the
+ * app's cookie jar), or the sign-in page with the browser's refusal. Any other
+ * link (another site, an abandoned or expired attempt) is left alone.
  */
 async function redeemHandoff(url) {
-  const action = handoffAction(url, signIns);
+  const action = signIn.accept(url);
   if (action.kind === 'ignore') return;
   if (!win || win.isDestroyed()) createWindow();
   if (win.isMinimized()) win.restore();
   win.focus();
-  if (action.kind === 'stale') {
-    win.loadURL(`${ORIGIN}/login?error=google-suresi-doldu`);
-    return;
-  }
-  // The browser sign-in failed: the sign-in page shows why (and the wait ends).
-  if (action.kind === 'failed') {
-    win.loadURL(`${ORIGIN}${failedSignInPath(action.error)}`);
-    return;
-  }
-  let status = 0;
-  try {
-    const res = await session.defaultSession.fetch(`${ORIGIN}/auth/desktop/redeem`, {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ code: action.code }),
-      credentials: 'include',
-    });
-    status = res.status;
-  } catch {
-    status = 0;
-  }
+  const target = await signIn.target(action);
   if (!win || win.isDestroyed()) return;
-  // A spent or late code reads as "timed out, try again" on the sign-in page.
-  if (status === 200) win.loadURL(`${ORIGIN}/`);
-  else win.loadURL(`${ORIGIN}/login?error=${status === 400 ? 'google-suresi-doldu' : 'google-hata'}`);
+  win.loadURL(`${ORIGIN}${target}`);
 }
 
 function openOutside(url) {

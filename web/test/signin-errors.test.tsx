@@ -2,6 +2,7 @@
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { GOOGLE_REFUSALS } from '@ernation/shared';
 import { GOOGLE_WAIT_MS, GoogleButton, googleErrorText } from '../src/auth/AuthCard';
 import { SignedInErrorPage } from '../src/auth/SignedInErrorPage';
 import { setLocale } from '../src/i18n';
@@ -27,6 +28,9 @@ afterEach(() => {
   delete window.ernationDesktop;
   vi.useRealTimers();
 });
+
+/** The shell's sign-in state code, as text (the desktop package is not a workspace). */
+const DESKTOP_HANDOFF = Object.values(import.meta.glob<string>('../../desktop/src/handoff.js', { query: '?raw', import: 'default', eager: true }))[0]!;
 
 const byText = (text: string) => [...host.querySelectorAll<HTMLElement>('a, button')].find((el) => el.textContent?.trim() === text);
 const role = (r: string) => host.querySelector<HTMLElement>(`[role="${r}"]`);
@@ -55,8 +59,8 @@ describe('SignedInErrorPage', () => {
 });
 
 describe('GoogleButton in the desktop app', () => {
-  function stub(answers: (boolean | null)[]) {
-    const calls = { n: 0 };
+  function stub(answers: (boolean | null)[], { cancel = true } = {}) {
+    const calls = { n: 0, cancels: 0 };
     window.ernationDesktop = {
       version: '0.1.0',
       platform: 'darwin',
@@ -64,6 +68,7 @@ describe('GoogleButton in the desktop app', () => {
       installUpdate: async () => null,
       checkUpdate: async () => null,
       googleSignIn: async () => answers[Math.min(calls.n++, answers.length - 1)] ?? null,
+      ...(cancel ? { googleCancel: async () => void calls.cancels++ } : {}),
     };
     return calls;
   }
@@ -85,12 +90,22 @@ describe('GoogleButton in the desktop app', () => {
     await click(byText('Tekrar dene'));
     expect(calls.n).toBe(2);
     expect(role('status')?.textContent).toBe('Tarayıcında devam et…');
-    // Vazgeç stops waiting: no hint, no buttons, no error.
+    expect(calls.cancels).toBe(0); // the shell supersedes the earlier attempt itself
+    // Vazgeç stops waiting and tells the shell, so the abandoned attempt can no longer sign the app in.
     await click(byText('Vazgeç'));
+    expect(calls.cancels).toBe(1);
     expect(role('status')).toBeNull();
     expect(role('alert')).toBeNull();
     expect(byText('Tekrar dene')).toBeUndefined();
     expect(calls.n).toBe(2);
+  });
+
+  it('an older shell without googleCancel still lets Vazgeç stop the wait', async () => {
+    stub([true], { cancel: false });
+    act(() => root.render(<GoogleButton next="/" />));
+    await click(byText('G Google ile devam et'));
+    await click(byText('Vazgeç'));
+    expect(role('status')).toBeNull();
   });
 
   it('after the wait runs out it says so and Tekrar dene starts a new wait', async () => {
@@ -103,6 +118,8 @@ describe('GoogleButton in the desktop app', () => {
     act(() => vi.advanceTimersByTime(1));
     expect(role('status')).toBeNull();
     expect(role('alert')?.textContent).toBe(tr.login.googleTimeout);
+    // The ran-out attempt is given up in the shell too.
+    expect(calls.cancels).toBe(1);
     await click(byText('Tekrar dene'));
     expect(calls.n).toBe(2);
     expect(role('alert')).toBeNull();
@@ -123,8 +140,19 @@ describe('GoogleButton in the desktop app', () => {
     expect(role('status')).toBeNull();
   });
 
-  it('the wait matches the app: 5 minutes, the life of the state the shell issued (desktop/src/handoff.js)', () => {
-    expect(GOOGLE_WAIT_MS).toBe(5 * 60 * 1000);
+  it('the wait is the life of the state the shell issues (desktop/src/handoff.js STATE_TTL_MS)', () => {
+    const m = /const STATE_TTL_MS = ([\d\s*]+);/.exec(DESKTOP_HANDOFF);
+    expect(m, 'STATE_TTL_MS in desktop/src/handoff.js').not.toBeNull();
+    const shell = m![1]!.split('*').reduce((a, n) => a * Number(n.trim()), 1);
+    expect(shell).toBeGreaterThan(0);
+    expect(GOOGLE_WAIT_MS).toBe(shell);
+  });
+
+  it("the shell's copy of the refusal codes equals shared/src/errors.ts", () => {
+    const m = /const GOOGLE_REFUSALS = Object\.freeze\(\[([^\]]*)\]\)/.exec(DESKTOP_HANDOFF);
+    expect(m, 'GOOGLE_REFUSALS in desktop/src/handoff.js').not.toBeNull();
+    const copy = [...m![1]!.matchAll(/'([^']+)'/g)].map((x) => x[1]);
+    expect(copy).toEqual([...GOOGLE_REFUSALS]);
   });
 
   it('a shell that cannot open the browser shows an error and Tekrar dene', async () => {

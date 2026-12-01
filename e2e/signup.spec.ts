@@ -169,8 +169,9 @@ test('in the desktop app the Google button hands sign-in to the system browser',
   const desktopPage = async (path: string, opened: boolean | null) => {
     const ctx = await browser.newContext({ locale: 'tr-TR' });
     await ctx.addInitScript((answer) => {
-      const w = window as unknown as { ernationDesktop: unknown; googleCalls: number };
+      const w = window as unknown as { ernationDesktop: unknown; googleCalls: number; cancelCalls: number };
       w.googleCalls = 0;
+      w.cancelCalls = 0;
       w.ernationDesktop = {
         version: '0.1.0',
         platform: 'darwin',
@@ -181,6 +182,9 @@ test('in the desktop app the Google button hands sign-in to the system browser',
           w.googleCalls += 1;
           return answer;
         },
+        googleCancel: async () => {
+          w.cancelCalls += 1;
+        },
       };
     }, opened);
     const page = await ctx.newPage();
@@ -189,6 +193,7 @@ test('in the desktop app the Google button hands sign-in to the system browser',
     return { ctx, page };
   };
   const calls = (page: Page) => page.evaluate(() => (window as unknown as { googleCalls: number }).googleCalls);
+  const cancels = (page: Page) => page.evaluate(() => (window as unknown as { cancelCalls: number }).cancelCalls);
   for (const path of ['/login', '/signup']) {
     const { ctx, page } = await desktopPage(path, true);
     await expect(page.getByRole('status')).toHaveCount(0);
@@ -208,14 +213,17 @@ test('in the desktop app the Google button hands sign-in to the system browser',
     await page.getByRole('button', { name: 'Tekrar dene' }).click();
     await expect(page.getByRole('status')).toHaveText('Tarayıcında devam et…');
     expect(await calls(page)).toBe(2);
+    expect(await cancels(page)).toBe(0); // Tekrar dene: the shell supersedes the earlier attempt itself
     await page.getByRole('button', { name: 'Vazgeç' }).click();
     await expect(page.getByRole('status')).toHaveCount(0);
+    expect(await cancels(page)).toBe(1); // the shell and the server drop the abandoned attempt
     await expect(page.getByRole('button', { name: 'Tekrar dene' })).toHaveCount(0);
     await page.getByRole('link', { name: 'Google ile devam et' }).click();
     await expect(page.getByRole('status')).toHaveText('Tarayıcında devam et…');
     await page.clock.fastForward('05:00');
     await expect(page.getByRole('alert')).toHaveText('Tarayıcıdan yanıt gelmedi. Giriş tamamlanmadıysa tekrar deneyin.');
     await expect(page.getByRole('status')).toHaveCount(0);
+    expect(await cancels(page)).toBe(2);
     await page.getByRole('button', { name: 'Tekrar dene' }).click();
     await expect(page.getByRole('status')).toHaveText('Tarayıcında devam et…');
     await expect(page.getByRole('alert')).toHaveCount(0);

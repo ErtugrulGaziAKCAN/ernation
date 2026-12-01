@@ -46,10 +46,13 @@ export const GOOGLE_WAIT_MS = 5 * 60 * 1000;
 /**
  * "Continue with Google". In the desktop app Google sign-in runs in the
  * system browser (Google refuses embedded windows): the shell opens it and
- * the page says to continue there, with Tekrar dene (open the browser again,
- * a fresh state) and Vazgeç. The wait ends when the shell loads the app (or
- * the sign-in page with the browser's refusal), when the user cancels, or
- * after GOOGLE_WAIT_MS with a message. Anywhere else it is a plain link.
+ * the page says to continue there, with Tekrar dene (open the browser again:
+ * the shell supersedes the earlier attempt) and Vazgeç. The wait ends when the
+ * shell loads the app (or the sign-in page with the browser's refusal), when
+ * the user cancels, or after GOOGLE_WAIT_MS with a message. Vazgeç and the
+ * timeout give the attempt up in the shell too (googleCancel, where the shell
+ * has it), so its browser tab can no longer sign the app in. Anywhere else it
+ * is a plain link.
  */
 export function GoogleButton({ next }: { next: string }) {
   const m = useT();
@@ -59,9 +62,14 @@ export function GoogleButton({ next }: { next: string }) {
   const [attempt, setAttempt] = useState(0);
   const desktop = typeof window === 'undefined' ? undefined : window.ernationDesktop;
 
+  const giveUp = () => void Promise.resolve(desktop?.googleCancel?.()).catch(() => undefined);
+
   useEffect(() => {
     if (handoff !== 'browser') return;
-    const t = setTimeout(() => setHandoff('timeout'), GOOGLE_WAIT_MS);
+    const t = setTimeout(() => {
+      giveUp();
+      setHandoff('timeout');
+    }, GOOGLE_WAIT_MS);
     return () => clearTimeout(t);
   }, [handoff, attempt]);
 
@@ -112,7 +120,14 @@ export function GoogleButton({ next }: { next: string }) {
             {m.login.googleRetry}
           </button>
           {handoff === 'browser' && (
-            <button type="button" className="auth-link" onClick={() => setHandoff('idle')}>
+            <button
+              type="button"
+              className="auth-link"
+              onClick={() => {
+                giveUp();
+                setHandoff('idle');
+              }}
+            >
               {m.login.googleCancel}
             </button>
           )}
