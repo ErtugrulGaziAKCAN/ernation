@@ -78,6 +78,26 @@ export const reorderKeys = (platform: Platform, back: string, forward: string) =
 
 /** Width kept for "+" and "{n} daha" when tabs are counted (they are measured once drawn). */
 const RESERVE = 120;
+/** The shown tab's "⋯" button, added to its width until it was measured shown. */
+const MENU_ALLOWANCE = 28;
+
+/** The tabs drawn for `fit`: the first `fit`, the shown one (`activeIndex`) in the last place when it is further. */
+export function drawnTabs<T>(views: readonly T[], activeIndex: number, fit: number): T[] {
+  return fit >= views.length ? [...views] : activeIndex < fit ? views.slice(0, fit) : [...views.slice(0, Math.max(0, fit - 1)), views[activeIndex]!];
+}
+
+/**
+ * How many tabs fit in `room` px: the most for which the tabs drawn (the shown one in the last place
+ * when it is further, `drawnTabs`) add up to `room` or less, each by `widthOf(view, shown)` (the
+ * shown tab is wider: its "⋯"); at least one.
+ */
+export function tabsThatFit<T>(views: readonly T[], activeIndex: number, room: number, widthOf: (v: T, shown: boolean) => number): number {
+  for (let n = views.length; n > 1; n--) {
+    const used = drawnTabs(views, activeIndex, n).reduce((sum, v) => sum + widthOf(v, v === views[activeIndex]), 0);
+    if (used <= room) return n;
+  }
+  return 1;
+}
 const DRAG_TYPE = 'application/x-ernation-view';
 
 export function ViewTabs(props: {
@@ -111,7 +131,7 @@ export function ViewTabs(props: {
 
   const activeIndex = Math.max(0, views.findIndex((v) => v.id === active));
   /** The tabs drawn: the first `fit`, the shown one in the last place when it is further. */
-  const drawn = fit >= views.length ? views : activeIndex < fit ? views.slice(0, fit) : [...views.slice(0, Math.max(0, fit - 1)), views[activeIndex]!];
+  const drawn = drawnTabs(views, activeIndex, fit);
   const hidden = views.filter((v) => !drawn.includes(v));
   const key = (v: FullView) => `${v.id}|${v.name}|${v.icon ?? ''}|${v.type}`;
 
@@ -119,18 +139,15 @@ export function ViewTabs(props: {
   useLayoutEffect(() => {
     const el = row.current;
     if (!el) return;
-    for (const tab of el.querySelectorAll<HTMLElement>('[data-view-tab]')) widths.current.set(tab.dataset.viewTab!, tab.offsetWidth);
+    // Widths per tab and state: the shown tab is wider by its "⋯" (Task 12 merge: a shown tab
+    // measured unshown made the strip run under "{n} daha").
+    for (const tab of el.querySelectorAll<HTMLElement>('[data-view-tab]')) widths.current.set(`${tab.dataset.viewTab!}|${tab.classList.contains('active') ? 1 : 0}`, tab.offsetWidth);
     const room = el.clientWidth - RESERVE;
     if (room <= 0) return;
     const guess = Math.max(96, ...widths.current.values());
-    let used = 0;
-    let n = 0;
-    for (const v of views) {
-      used += widths.current.get(key(v)) ?? guess;
-      if (used > room) break;
-      n++;
-    }
-    const next = n >= views.length ? views.length : Math.max(1, n);
+    const widthOf = (v: FullView, shown: boolean) =>
+      widths.current.get(`${key(v)}|${shown ? 1 : 0}`) ?? (shown ? (widths.current.get(`${key(v)}|0`) ?? guess) + MENU_ALLOWANCE : (widths.current.get(`${key(v)}|1`) ?? guess));
+    const next = tabsThatFit(views, activeIndex, room, widthOf);
     if (next !== fit) setFit(next);
   });
 

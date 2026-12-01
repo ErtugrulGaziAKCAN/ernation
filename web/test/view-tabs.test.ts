@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { reorderKeys, reorderStep, tabKey, tabMoveAfter } from '../src/database/views/ViewTabs';
+import { drawnTabs, reorderKeys, reorderStep, tabKey, tabMoveAfter, tabsThatFit } from '../src/database/views/ViewTabs';
 
 // Moving view tabs and properties (Plan 5 Task 3): where a dropped tab goes, and the keyboard move,
 // ⌘⇧←/→ on a Mac and Ctrl+Shift elsewhere (Alt+←/→ is the browser's Back and Forward on Windows
@@ -49,5 +49,20 @@ describe('view tab moves', () => {
     expect(tabMoveAfter(['a', 'b', 'c'], 'a', 'b', 'after')).toBe('b');
     expect(tabMoveAfter(['a', 'b', 'c'], 'b', 'a', 'after')).toBeUndefined();
     expect(tabMoveAfter(['a', 'b', 'c'], 'b', 'b', 'before')).toBeUndefined();
+  });
+});
+
+describe('tabsThatFit (Task 12 merge: the shown tab is wider by its menu)', () => {
+  const views = ['a', 'b', 'c', 'd', 'e', 'f'];
+  const width = (v: string, shown: boolean) => 100 + (shown ? 28 : 0) + (v === 'e' ? 40 : 0);
+  it('counts the shown tab at its shown width, in the last place when it is further', () => {
+    // Everything: 6 × 100 + 28 + 40 = 668.
+    expect(tabsThatFit(views, 0, 668, width)).toBe(6);
+    expect(tabsThatFit(views, 0, 667, width)).toBe(5);
+    // e shown (140 + 28) drawn last after the first three: 300 + 168 = 468 fits 4, 467 does not.
+    expect(tabsThatFit(views, 4, 468, width)).toBe(4);
+    expect(tabsThatFit(views, 4, 467, width)).toBe(3);
+    expect(drawnTabs(views, 4, 3)).toEqual(['a', 'b', 'e']);
+    expect(tabsThatFit(views, 4, 10, width)).toBe(1);
   });
 });

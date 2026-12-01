@@ -392,7 +392,6 @@ export const api = {
   importRows: (id: string, rows: { title: string; values?: Record<string, unknown> }[]) =>
     request<{ created: number }>('POST', `/api/databases/${id}/rows/import`, { rows }),
   queryDatabase: (id: string, body: QueryBody) => request<QueryResult>('POST', `/api/databases/${id}/query`, body),
-  /** The first blocks of up to 50 pages, in one call (F12); a page the reader cannot see is absent. */
   createRows: (id: string, rows: NewRow[]) => request<{ rows: DbRow[] }>('POST', `/api/databases/${id}/rows`, { rows }).then((r) => r.rows),
   /** A form view's answers as a new row (Plan 5 Task 8): only its id comes back. */
   submitForm: (id: string, viewId: string, answers: Record<string, unknown>) =>
