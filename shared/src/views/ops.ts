@@ -4,6 +4,7 @@ import { isObj } from '../database/schema';
 import type { Schema } from '../database/types';
 import { defaultView } from './defaults';
 import { MAX_VIEW_OPS, MAX_VIEWS, MAX_VIEWS_BYTES, VIEW_TYPES, type FullView, type ViewOp, type ViewRefusal } from './types';
+import { keepUnseen } from './hidden-ids';
 import { normalizeView, type FormulaTypes } from './validate';
 
 export type ViewOpsResult = { ok: true; views: FullView[] } | ViewRefusal;
@@ -57,9 +58,17 @@ export const viewsBytes = (views: FullView[]) => new TextEncoder().encode(JSON.s
  * `duplicate` puts the copy (new id from `newId`) right after the original; `move` puts a view
  * after another (`after: null`: first). Refusals: a bad op list → invalid_request, an unknown id →
  * view_not_found, deleting the last view → last_view, more than 100 views → view_limit, a set over
- * 256 KB → views_too_large, a view that does not validate → invalid_view {field}.
+ * 256 KB → views_too_large, a view that does not validate → invalid_view {field}. `unseen`: the
+ * stored page ids the writer got masked as "hidden"; an `update` keeps them (`keepUnseen`, P5-R41).
  */
-export function applyViewOps(schema: Schema, views: readonly FullView[], rawOps: unknown, newId: () => string, formulaTypes: FormulaTypes): ViewOpsResult {
+export function applyViewOps(
+  schema: Schema,
+  views: readonly FullView[],
+  rawOps: unknown,
+  newId: () => string,
+  formulaTypes: FormulaTypes,
+  unseen: ReadonlySet<string> = new Set(),
+): ViewOpsResult {
   const ops = parseViewOps(rawOps);
   if (!ops) return { ok: false, code: 'invalid_request' };
   const list = [...views];
@@ -82,7 +91,8 @@ export function applyViewOps(schema: Schema, views: readonly FullView[], rawOps:
     switch (op.op) {
       case 'update': {
         const { id: _id, ...patch } = op.patch as Partial<FullView>;
-        const r = normalizeView(schema, { ...list[i]!, ...patch, id: op.id }, formulaTypes);
+        const kept = keepUnseen(list[i]!, patch as Record<string, unknown>, unseen);
+        const r = normalizeView(schema, { ...list[i]!, ...kept, id: op.id }, formulaTypes);
         if (!r.ok) return r;
         list[i] = r.view;
         break;

@@ -6,6 +6,7 @@ import {
   hiddenPageIds,
   maskHiddenIds,
   MAX_VIEWS,
+  normalizeStoredViews,
   normalizeView,
   pruneViews,
   type FullView,
@@ -268,5 +269,96 @@ describe('hidden page ids', () => {
     expect(out!.group_settings).toEqual({ hidden: [], hide_empty: false, sort: 'manual', manual: [V], colored: true });
     expect(same).toBe(people);
     expect(JSON.stringify(out)).not.toContain(H);
+  });
+});
+
+describe('fix round 1: page-valued formulas and rollups, kept hidden ids, stored-set repair', () => {
+  const H = '0f9e8d7c-6b5a-4c3d-8e2f-1a0b9c8d7e6f';
+  const H2 = '3c4d5e6f-7a8b-4c9d-8e0f-1a2b3c4d5e6f';
+  const A = '1a2b3c4d-5e6f-4a1b-9c2d-3e4f5a6b7c8d';
+  const B = '4d5e6f7a-8b9c-4d0e-8f1a-2b3c4d5e6f7a';
+  const PAGES: Schema = {
+    properties: [
+      ...PROPS,
+      { id: 'sayfa', name: 'Sayfalar', type: 'formula', config: { expression: 'prop("Proje")' } },
+      { id: 'kisi', name: 'Kişi', type: 'formula', config: { expression: 'prop("Ad")' } },
+      { id: 'liste', name: 'Liste', type: 'rollup', config: { relation: 'proje', target: 'title', function: 'show_original' } },
+    ],
+    sub_items: null,
+  };
+  const PTYPES: ReadonlyMap<string, FType> = new Map<string, FType>([...TYPES, ['sayfa', { list: { page: TARGET } }], ['kisi', 'text']]);
+  const norm = (input: unknown) => {
+    const r = normalizeView(PAGES, input, PTYPES);
+    if (!r.ok) throw new Error(`refused: ${JSON.stringify(r)}`);
+    return r.view;
+  };
+
+  it('hiddenPageIds counts a page-valued formula, a list rollup quantifier and a formula-grouped board; maskHiddenIds masks them', () => {
+    const v = norm(plan4View({
+      type: 'board',
+      filter: { and: [
+        { property: 'sayfa', condition: 'contains', value: H },
+        { property: 'liste', condition: 'contains', rollup: { quantifier: 'any', condition: 'equals', value: H2 } },
+        { property: 'kisi', condition: 'equals', value: A },
+      ] },
+      group_by: { property: 'sayfa' },
+      group_settings: { hidden: [H], hide_empty: false, sort: 'manual', manual: [A, H], colored: true },
+    }));
+    // A text formula's id-shaped value is text, not a page; the page formula's keys are pages.
+    expect(hiddenPageIds([v], PAGES, PTYPES).sort()).toEqual([A, H, H2].sort());
+    const [out] = maskHiddenIds([v], new Set([H, H2]));
+    expect(JSON.stringify(out)).not.toMatch(new RegExp(`${H}|${H2}`));
+    expect(out!.filter).toEqual({ and: [
+      { property: 'sayfa', condition: 'contains', value: 'hidden' },
+      { property: 'liste', condition: 'contains', rollup: { quantifier: 'any', condition: 'equals', value: 'hidden' } },
+      { property: 'kisi', condition: 'equals', value: A },
+    ] });
+  });
+
+  it('an update saving the masked filter and group settings keeps the stored hidden ids (P5-R41)', () => {
+    const stored = norm(plan4View({
+      type: 'board',
+      filter: { or: [{ property: 'proje', condition: 'contains', value: H }, { property: 'proje', condition: 'contains', value: A }] },
+      group_by: { property: 'proje' },
+      group_settings: { hidden: [H], hide_empty: false, sort: 'manual', manual: [A, H, B], colored: true },
+    }));
+    const unseen = new Set([H]);
+    const [masked] = maskHiddenIds([stored], unseen);
+    // The member reorders the columns, keeps the masked condition and adds one.
+    const patch = {
+      filter: { or: [...(masked!.filter as { or: unknown[] }).or, { property: 'title', condition: 'contains', value: 'yeni' }] },
+      group_settings: { ...masked!.group_settings, manual: [B, A] },
+    };
+    const r = applyViewOps(PAGES, [stored], [{ op: 'update', id: stored.id, patch } as ViewOp], newId, PTYPES, unseen);
+    if (!r.ok) throw new Error(JSON.stringify(r));
+    expect(r.views[0]!.filter).toEqual({ or: [
+      { property: 'proje', condition: 'contains', value: H },
+      { property: 'proje', condition: 'contains', value: A },
+      { property: 'title', condition: 'contains', value: 'yeni' },
+    ] });
+    expect(r.views[0]!.group_settings).toMatchObject({ hidden: [H], manual: [B, A, H] });
+    // A removed hidden condition stays removed; a new group property drops the old keys.
+    const removed = applyViewOps(PAGES, [stored], [{ op: 'update', id: stored.id, patch: { filter: { property: 'proje', condition: 'contains', value: A } } } as ViewOp], newId, PTYPES, unseen);
+    expect(removed.ok && removed.views[0]!.filter).toEqual({ property: 'proje', condition: 'contains', value: A });
+    const regrouped = applyViewOps(PAGES, [stored], [{ op: 'update', id: stored.id, patch: { group_by: { property: 'etiket' }, group_settings: { hidden: [], hide_empty: false, sort: 'manual', manual: [], colored: true } } } as ViewOp], newId, PTYPES, unseen);
+    expect(regrouped.ok && regrouped.views[0]!.group_settings).toMatchObject({ hidden: [], manual: [] });
+    // An add holding a literal "hidden" stays "hidden": only stored ids come back.
+    const added = applyViewOps(PAGES, [stored], [{ op: 'add', view: { type: 'table', name: 'Yeni', filter: { property: 'proje', condition: 'contains', value: 'hidden' } } } as ViewOp], newId, PTYPES, unseen);
+    expect(added.ok && added.views[1]!.filter).toEqual({ property: 'proje', condition: 'contains', value: 'hidden' });
+  });
+
+  it('a stored view that fails validation keeps its filter and sorts; only the failing setting is reset', () => {
+    const warn = console.warn;
+    const logged: string[] = [];
+    console.warn = (m: string) => void logged.push(m);
+    try {
+      const stored = { ...plan4View({ id: 'bozuk', filter: { property: 'sayi', condition: 'greater_than', value: 2 }, sorts: [{ property: 'tarih', direction: 'ascending' }] }), widths: { sayi: 5 }, load_limit: 7 };
+      const [v] = normalizeStoredViews(SCHEMA, [stored], TYPES);
+      expect(v).toMatchObject({ id: 'bozuk', filter: stored.filter, sorts: stored.sorts, widths: {}, load_limit: null });
+      expect(logged.map((m) => JSON.parse(m).field).sort()).toEqual(['load_limit', 'widths']);
+      expect(logged.every((m) => JSON.parse(m).event === 'VIEW_FIELD_RESET')).toBe(true);
+    } finally {
+      console.warn = warn;
+    }
   });
 });

@@ -7,7 +7,7 @@ import { MAX_NAME_CHARS, MAX_TEXT_CHARS, OPTION_COLORS, ROLLUP_FUNCTIONS, type P
 import { stripInvisible } from '../labels';
 import { validateQuery } from '../query/run';
 import type { Filter, GroupBy } from '../query/types';
-import { baseView, defaultChart, defaultForm, defaultGroupSettings, defaultView, firstDateProperty, isWritable } from './defaults';
+import { baseView, defaultChart, defaultForm, defaultGroupSettings, firstDateProperty, isWritable } from './defaults';
 import {
   LOAD_LIMITS,
   MAX_FORM_QUESTIONS,
@@ -39,8 +39,13 @@ const GROUP_SORTS = ['manual', 'ascending', 'descending'] as const;
 /** A form's show_if reads the answer of one of these. */
 const CHOICE_TYPES = new Set(['select', 'status', 'multi_select', 'checkbox']);
 const MAX_ID_CHARS = 100;
-/** Entries of a list setting (hidden, order, group keys, an any_of). */
+/** Entries of a list setting (hidden, order, an any_of). */
 const MAX_LIST = 1000;
+/**
+ * Keys in one group setting list (`hidden`, `manual`). A reader's view JSON is walked for hidden
+ * page ids (worker views.ts) when such keys are ids, so they stay few (review M3).
+ */
+export const MAX_GROUP_KEYS = 200;
 /** A view icon: an emoji, `icon:…`, `file:…` or `url:…` (the page icon forms). */
 const MAX_ICON_CHARS = 2048;
 
@@ -77,9 +82,9 @@ const oneOf = <T>(v: unknown, list: readonly T[], fallback: T, field: string): T
 const obj = (v: unknown, field: string): Record<string, unknown> => (v === undefined || v === null ? {} : isObj(v) ? v : bad(field));
 
 /** A list of distinct strings (each within MAX_TEXT_CHARS), `keep` deciding which stay. */
-function strings(v: unknown, field: string, keep: (s: string) => boolean = () => true): string[] {
+function strings(v: unknown, field: string, keep: (s: string) => boolean = () => true, max = MAX_LIST): string[] {
   if (v === undefined || v === null) return [];
-  if (!Array.isArray(v) || v.length > MAX_LIST) return bad(field);
+  if (!Array.isArray(v) || v.length > max) return bad(field);
   const out: string[] = [];
   for (const s of v) {
     if (typeof s !== 'string' || s.length > 2 * MAX_TEXT_CHARS) return bad(field);
@@ -92,10 +97,10 @@ function groupSettings(v: unknown, field: string): GroupSettings {
   const d = defaultGroupSettings();
   const o = obj(v, field);
   return {
-    hidden: strings(o.hidden, field),
+    hidden: strings(o.hidden, field, undefined, MAX_GROUP_KEYS),
     hide_empty: bool(o.hide_empty, d.hide_empty, field),
     sort: oneOf(o.sort, GROUP_SORTS, d.sort, field),
-    manual: strings(o.manual, field),
+    manual: strings(o.manual, field, undefined, MAX_GROUP_KEYS),
     colored: bool(o.colored, d.colored, field),
   };
 }
@@ -371,21 +376,36 @@ function pruneView(schema: Schema, props: Map<string, PropertyDef>, view: FullVi
   return out;
 }
 
+/** The input fields a failing `field` stands for: dropping them lets the view take their defaults. */
+const FIELD_KEYS: Record<string, string[]> = { group_by: ['group_by', 'sub_group_by'] };
+
 /**
  * A stored view set as FullViews (the Workspace DO before it applies view ops): each view
- * normalized; one that no longer validates is pruned as if every property had changed, and failing
- * that it starts again as a new view of its type with its id and name.
+ * normalized; one that no longer validates is pruned as if every property had changed, then each
+ * setting that still fails is reset to its default, the rest kept (its filter and sorts stay while
+ * they validate; review M4). Every reset is logged (`VIEW_FIELD_RESET`). A view with no usable id
+ * or type is left out (logged `VIEW_DROPPED`).
  */
 export function normalizeStoredViews(schema: Schema, raw: unknown, types: FormulaTypes): FullView[] {
   const out: FullView[] = [];
   const everything = new Set(schema.properties.map((p) => p.id));
   for (const v of Array.isArray(raw) ? raw : []) {
     let r = normalizeView(schema, v, types);
-    if (!r.ok && isObj(v)) r = normalizeView(schema, pruneViews(schema, [v as FullView], { changed: everything, formulaTypes: types })[0], types);
-    if (r.ok) out.push(r.view);
-    else if (isObj(v) && typeof v.id === 'string' && v.id.length <= MAX_ID_CHARS && (VIEW_TYPES as readonly unknown[]).includes(v.type)) {
-      out.push(defaultView(v.type as ViewType, schema, { id: v.id, name: typeof v.name === 'string' ? stripInvisible(v.name).trim().slice(0, MAX_NAME_CHARS) : '' }));
+    if (!r.ok && isObj(v)) {
+      let input: Record<string, unknown> = pruneViews(schema, [v as FullView], { changed: everything, formulaTypes: types })[0] as Record<string, unknown>;
+      r = normalizeView(schema, input, types);
+      for (let tries = 0; !r.ok && tries < 30; tries++) {
+        const field = r.params?.field;
+        if (field === undefined || field === 'id' || field === 'type' || field === 'view') break;
+        console.warn(JSON.stringify({ event: 'VIEW_FIELD_RESET', view: input.id, field }));
+        input = { ...input };
+        if (field === 'name') input.name = '';
+        else for (const k of FIELD_KEYS[field] ?? [field]) delete input[k];
+        r = normalizeView(schema, input, types);
+      }
     }
+    if (r.ok) out.push(r.view);
+    else console.warn(JSON.stringify({ event: 'VIEW_DROPPED', view: isObj(v) && typeof v.id === 'string' ? v.id.slice(0, MAX_ID_CHARS) : null }));
   }
   return out;
 }

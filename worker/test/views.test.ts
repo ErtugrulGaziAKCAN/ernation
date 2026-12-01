@@ -4,7 +4,9 @@ import { beforeAll, describe, expect, it } from 'vitest';
 import type { Workspace } from '../src/databases/workspace-do';
 import type { Env } from '../src/env';
 import { connectLive, dbHelpers, json, ops, pid, query, refusal, rows } from './db-helpers';
-import { bootstrapOwner, countingDb, createTeamspace, newUser, send, type Who } from './helpers';
+import worker from '../src/index';
+import { createExecutionContext, waitOnExecutionContext } from 'cloudflare:test';
+import { bootstrapOwner, countingDb, createTeamspace, newUser, ORIGIN, send, type Who } from './helpers';
 import { until } from './room-client';
 
 // Database views (Plan 5 Task 1): PATCH /api/databases/:id/views changes a database's view set in
@@ -17,6 +19,7 @@ let ali: Who;
 let bea: Who;
 let can: Who;
 let dan: Who;
+let misafir: Who;
 let ts = '';
 
 beforeAll(async () => {
@@ -25,6 +28,7 @@ beforeAll(async () => {
   bea = await newUser(owner, 'bea@gorunum.test', 'member');
   can = await newUser(owner, 'can@gorunum.test', 'member');
   dan = await newUser(owner, 'dan@gorunum.test', 'member');
+  misafir = await newUser(owner, 'misafir@gorunum.test', 'guest');
   ts = await createTeamspace(owner, 'Görünüm alanı', 'closed');
 });
 
@@ -289,10 +293,153 @@ describe('views and the rest of the database', () => {
       }
     });
     expect(out.ok).toBe(true);
-    // Measured (spec §12 "Görünümler"), 2 D1 calls: the read batch 6 (the database page, the
-    // caller's rank, the databases row; relation targets' schemas from the cache), the write batch
-    // 18 (the guarded UPDATE 6, the change row 11 as every change-log insert, views_version 1).
-    // Written: the databases row 1, the change row with its index 3. The plan's target was ≤ 15 read.
-    expect(out).toEqual({ ok: true, read: 24, written: 4, calls: 2 });
+    // Measured (spec §12 "Görünümler"), 2 D1 calls: the read batch 7 (the database page, the
+    // caller's rank, the databases row; the stored set's hidden ids 1; relation targets' schemas
+    // from the cache), the write batch 18 (the guarded UPDATE 6, the change row 11 as every
+    // change-log insert, views_version 1). Written: the databases row 1, the change row with its
+    // index 3. The plan's target was ≤ 15 read (accepted at 24, P5-R40; +1 for P5-R41's read).
+    expect(out).toEqual({ ok: true, read: 25, written: 4, calls: 2 });
+  });
+});
+
+describe('fix round 1 (review I1–I3, M2, M3)', () => {
+  /** A database "Görevler" related to "Projeler" (an open and a secret project): a relation, a people property, a formula listing the projects, one listing the people and a list rollup. */
+  async function fixture() {
+    const parent = await pageFor([[ali, 'full'], [bea, 'view'], [can, 'edit'], [misafir, 'view']]);
+    const { id: target } = await newDb(ali, 'Projeler', [], [], { parent });
+    const [open_, secret] = await rows(ali, target, [{ title: 'Açık proje' }, { title: 'Gizli proje' }]);
+    await ownAcl(secret!.id, [[ali, 'full']]);
+    const { id: db } = await newDb(ali, 'Görevler', [{ name: 'Sorumlu', type: 'people' }], [], { parent });
+    let s = await ops(ali, db, [{ op: 'add', property: { name: 'Proje', type: 'relation', config: { target } } }]);
+    s = await ops(ali, db, [
+      { op: 'add', property: { name: 'Projeleri', type: 'formula', config: { expression: 'prop("Proje")' } } },
+      { op: 'add', property: { name: 'Kişileri', type: 'formula', config: { expression: 'prop("Sorumlu")' } } },
+      { op: 'add', property: { name: 'Adlar', type: 'rollup', config: { relation: pid(s, 'Proje'), target: 'title', function: 'show_original' } } },
+    ]);
+    return { db, target, open: open_!.id, secret: secret!.id, schema: s };
+  }
+
+  it('formula, rollup and group-key page ids are masked for a member and a guest; listable people stay', async () => {
+    const { db, open, secret, schema } = await fixture();
+    const gone = crypto.randomUUID();
+    const [f, k, r] = [pid(schema, 'Projeleri'), pid(schema, 'Kişileri'), pid(schema, 'Adlar')];
+    const filter = { and: [
+      { property: f, condition: 'contains', value: secret },
+      { property: f, condition: 'contains', value: gone },
+      { property: f, condition: 'contains', value: open },
+      { property: r, condition: 'contains', rollup: { quantifier: 'any', condition: 'equals', value: secret } },
+      { property: k, condition: 'contains', value: dan.id },
+    ] };
+    const group_settings = { hidden: [secret], hide_empty: false, sort: 'manual', manual: [open, secret], colored: true };
+    await viewOps(ali, db, [{ op: 'add', view: { type: 'board', name: 'Formül panosu', filter, group_by: { property: f }, group_settings } }]);
+    const viewOf = async (who: Who) => {
+      const res = await send('GET', `/api/databases/${db}`, who);
+      const text = await res.text();
+      expect(res.status, text).toBe(200);
+      return { text, view: (JSON.parse(text).database as DbBody).views[1]! };
+    };
+    const hide = (i: number, c: Record<string, any>) => (c.rollup ? { ...c, rollup: { ...c.rollup, value: 'hidden' } } : { ...c, value: 'hidden' });
+    // The owner sees the pages they see; an id of nothing reads "hidden".
+    expect((await viewOf(ali)).view.filter).toEqual({ and: filter.and.map((c, i) => (i === 1 ? hide(i, c) : c)) });
+    // A member: the secret project hidden in the formula, the rollup and the group keys; dan is listable.
+    const member = await viewOf(bea);
+    expect(member.text).not.toContain(secret);
+    expect(member.text).not.toContain(gone);
+    expect(member.view.filter).toEqual({ and: filter.and.map((c, i) => (i === 0 || i === 1 || i === 3 ? hide(i, c) : c)) });
+    expect(member.view.group_settings).toMatchObject({ hidden: [], manual: [open] });
+    // A guest cannot list dan (not on their pages): dan reads "hidden" too, as an unknown id would.
+    const guest = await viewOf(misafir);
+    expect(guest.text).not.toContain(secret);
+    expect(guest.text).not.toContain(dan.id);
+    expect(guest.view.filter).toEqual({ and: filter.and.map((c, i) => (i === 2 ? c : hide(i, c))) });
+    expect(guest.view.group_settings).toMatchObject({ hidden: [], manual: [open] });
+  });
+
+  it('the schema PATCH answer masks the views, written or not (review I2)', async () => {
+    const { db, secret, schema } = await fixture();
+    const proje = pid(schema, 'Proje');
+    await viewOps(ali, db, [{ op: 'add', view: { type: 'table', name: 'Gizli süzgeç', filter: { property: proje, condition: 'contains', value: secret } } }]);
+    for (const list of [[{ op: 'update', id: proje, name: 'Proje' }], [{ op: 'update', id: proje, name: 'Projesi' }]]) {
+      const res = await send('PATCH', `/api/databases/${db}/schema`, can, { ops: list });
+      const text = await res.text();
+      expect(res.status, text).toBe(200);
+      expect(text).not.toContain(secret);
+      expect((JSON.parse(text).views as FullView[])[1]!.filter).toEqual({ property: proje, condition: 'contains', value: 'hidden' });
+    }
+    expect((await getDb(ali, db)).views[1]!.filter).toEqual({ property: proje, condition: 'contains', value: secret });
+  });
+
+  it("a member's save of masked filters and group settings keeps the owner's hidden ids (P5-R41), database and link", async () => {
+    const { db, target, open, secret, schema } = await fixture();
+    const proje = pid(schema, 'Proje');
+    const other = (await rows(ali, target, [{ title: 'Üçüncü' }]))[0]!.id;
+    const filter = { or: [{ property: proje, condition: 'contains', value: secret }, { property: proje, condition: 'contains', value: open }] };
+    const group_settings = { hidden: [secret], hide_empty: false, sort: 'manual', manual: [open, secret, other], colored: true };
+    const host = await pageFor([[ali, 'full'], [can, 'edit']], 'Ev');
+    const linkRes = await send('POST', '/api/linked-views', ali, { host, block: crypto.randomUUID(), database: db });
+    const link = (await json(linkRes)).link.id as string;
+    const board = { type: 'board', name: 'Pano', filter, group_by: { property: proje }, group_settings };
+    const dbView = (await viewOps(ali, db, [{ op: 'add', view: board }])).views[1]!.id;
+    const linkView = ((await json(await send('PATCH', `/api/linked-views/${link}`, ali, { ops: [{ op: 'add', view: board }] }))).views as FullView[])[1]!.id;
+    for (const [path, read, id] of [
+      [`/api/databases/${db}/views`, async () => (await getDb(ali, db)).views[1]!, dbView],
+      [`/api/linked-views/${link}`, async () => ((await json(await send('GET', `/api/linked-views/${link}?database=${db}`, ali))).link.views as FullView[])[1]!, linkView],
+    ] as const) {
+      // can reads the board masked, reorders the columns and adds a condition.
+      const masked = path.includes('linked')
+        ? ((await json(await send('GET', `/api/linked-views/${link}?database=${db}`, can))).link.views as FullView[])[1]!
+        : (await getDb(can, db)).views[1]!;
+      expect(JSON.stringify(masked)).not.toContain(secret);
+      const patch = {
+        filter: { or: [...(masked.filter as { or: unknown[] }).or, { property: 'title', condition: 'contains', value: 'yeni' }] },
+        group_settings: { ...masked.group_settings, manual: [other, open] },
+      };
+      const res = await send('PATCH', path, can, { ops: [{ op: 'update', id, patch }, { op: 'add', view: { type: 'table', name: 'Kopya süzgeç', filter: { property: proje, condition: 'contains', value: 'hidden' } } }] });
+      const text = await res.text();
+      expect(res.status, text).toBe(200);
+      expect(text).not.toContain(secret);
+      expect((JSON.parse(text).views as FullView[])[1]!.filter).toEqual({ or: [{ property: proje, condition: 'contains', value: 'hidden' }, filter.or[1], { property: 'title', condition: 'contains', value: 'yeni' }] });
+      const kept = await read();
+      expect(kept.filter).toEqual({ or: [...filter.or, { property: 'title', condition: 'contains', value: 'yeni' }] });
+      expect(kept.group_settings).toMatchObject({ hidden: [secret], manual: [other, open, secret] });
+    }
+    // A new view with a literal "hidden" stays "hidden" for the owner too.
+    expect((await getDb(ali, db)).views[2]!.filter).toEqual({ property: proje, condition: 'contains', value: 'hidden' });
+  });
+
+  it('a schema op that prunes a view set sends a views notice (review M2)', async () => {
+    const { id: db, schema } = await newDb(ali, 'Budanan canlı', [{ name: 'Puan', type: 'number' }], [[bea, 'view']]);
+    const [view] = (await getDb(ali, db)).views;
+    const puan = pid(schema, 'Puan');
+    await viewOps(ali, db, [{ op: 'update', id: view!.id, patch: { hidden: [puan] } }]);
+    const live = await connectLive(db, bea);
+    try {
+      expect((await send('PATCH', `/api/databases/${db}/schema`, ali, { ops: [{ op: 'delete', id: puan }] })).status).toBe(200);
+      await until(() => live.messages.some((m) => m.t === 'views'), 3000, 'a views notice');
+      expect(live.messages.find((m) => m.t === 'views')).toEqual({ t: 'views', db, v: (await dbRow(db))!.views_version });
+    } finally {
+      live.close();
+    }
+  });
+
+  it('GET /api/databases/:id rows read with a relation board holding 200 group keys (review M3)', async () => {
+    const { db, schema } = await fixture();
+    const proje = pid(schema, 'Proje');
+    const keys = Array.from({ length: 200 }, () => crypto.randomUUID());
+    const read = async () => {
+      const counting = countingDb(e.DB);
+      const ctx = createExecutionContext();
+      const res = await worker.fetch(new Request(`${ORIGIN}/api/databases/${db}`, { headers: { cookie: bea.cookie } }), { ...e, DB: counting.db } as never, ctx);
+      await waitOnExecutionContext(ctx);
+      expect(res.status).toBe(200);
+      return counting.rowsRead();
+    };
+    const plain = await read();
+    await viewOps(ali, db, [{ op: 'add', view: { type: 'board', name: 'Kalabalık', group_by: { property: proje }, group_settings: { hidden: [], hide_empty: false, sort: 'manual', manual: keys, colored: true } } }]);
+    expect(await refusal(await send('PATCH', `/api/databases/${db}/views`, ali, { ops: [{ op: 'add', view: { type: 'board', name: 'Fazla', group_by: { property: proje }, group_settings: { manual: [...keys, crypto.randomUUID()] } } }] })))
+      .toEqual({ status: 400, code: 'invalid_view', params: { field: 'group_settings' } });
+    // Measured (spec §12): with no id in the views the hidden-id statement reads 1 row; with the
+    // board, the walk visits its nodes once and looks each key up as a page and as a person.
+    expect({ plain, board: await read() }).toEqual({ plain: 44, board: 299 });
   });
 });

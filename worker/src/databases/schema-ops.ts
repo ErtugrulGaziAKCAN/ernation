@@ -8,6 +8,8 @@ import {
   PROPERTY_TYPES,
   renameInFormula,
   ROLLUP_FUNCTIONS_BY_TYPE,
+  hiddenPageIds,
+  maskHiddenIds,
   pruneViews,
   validateSchema,
   type View,
@@ -26,6 +28,7 @@ import { listableUserSql } from '../users/routes';
 import { insertChangesSql } from '../changes';
 import { parentItemOf, ROW_COLUMNS, type DbCacheStore, type PageRowOut } from './cache';
 import { formulaCycles } from './compute';
+import { hiddenViewIdsSql, idsOf, unseenStatement } from './views';
 import { hideTargets } from './schema-mask';
 import { ok, refuse, type DbResult } from './result';
 import type { Caller } from './stub';
@@ -212,7 +215,7 @@ export async function updateSchema(
   by: Caller,
   dbId: string,
   rawOps: unknown,
-  onWritten?: (written: { id: string; schema: Schema; schema_version?: number }[]) => void,
+  onWritten?: (written: { id: string; schema: Schema; schema_version?: number; views_version?: number }[]) => void,
   view?: ActorView,
   ifVersion?: number,
 ): Promise<DbResult<{ schema: Schema; views: View[]; version: number; schema_version: number }>> {
@@ -257,7 +260,7 @@ export async function updateSchema(
          UNION SELECT value FROM json_each(?2))`,
     ).bind(dbId, JSON.stringify([...newTargets]), by.id),
   ];
-  const at = { dependants: -1, rows: -1, titles: -1, users: -1, prefixes: -1, view: -1, ranks: -1, everyone: -1 };
+  const at = { dependants: -1, rows: -1, titles: -1, users: -1, prefixes: -1, view: -1, ranks: -1, everyone: -1, hidden: -1 };
   if (renames || reshapes) {
     // Every database that can reach this one through relations (P4-R31: read in the op's batch,
     // cached or not), with the caller's rank on each (P4-R83 I4: one the ops alter needs `edit`).
@@ -318,6 +321,9 @@ export async function updateSchema(
       );
     }
   }
+  // The stored views' ids the caller may not see: the answer masks them (F6, review I2).
+  at.hidden = extra.length;
+  extra.push(d1.prepare(hiddenViewIdsSql('databases d', 'd.page_id = ?1', 'd.views', 'd.schema', by.role)).bind(dbId, by.id));
   // A computed value the type change converts is read as the actor reads it (P4-R68); on a warm
   // DO its catch-up and the actor's ranks ride in this batch.
   const viewStmts = retyped.length > 0 && view ? view.stmts(retyped, intoOptions) : [];
@@ -467,7 +473,8 @@ export async function updateSchema(
     (w) => w === A || JSON.stringify(w.schema) !== w.before.schema || JSON.stringify(w.views) !== w.before.views,
   );
   const aChanged = JSON.stringify(A.schema) !== A.before.schema || JSON.stringify(A.views) !== A.before.views || rowWrites.length > 0 || prefix !== (self.uid_prefix ?? null);
-  if (!aChanged && written.length === 1) return ok({ schema: A.schema, views: A.views, version: A.version, schema_version: self.schema_version ?? 0 });
+  const unseen = idsOf(res[at.hidden]);
+  if (!aChanged && written.length === 1) return ok({ schema: A.schema, views: maskHiddenIds(A.views, unseen), version: A.version, schema_version: self.schema_version ?? 0 });
   // Another database the ops alter (a partner dropped or made one-way, rollups repaired, formulas
   // renamed in it) is a schema change of that database: `edit` on it and unlocked, as spec §7 asks
   // of every schema change (P4-R83 I4). One the caller cannot see answers as one they only view,
@@ -523,8 +530,13 @@ export async function updateSchema(
       ),
       JSON.stringify(written.map((w) => w.id)), now,
     ),
+  );
+  // Ids the new set names under the new schema that the caller may not see (the answer masks them; review I2).
+  const candidates = hiddenPageIds(A.views, A.schema, formulaTypes(A.id, schemas));
+  const unseenAt = candidates.length ? stmts.push(unseenStatement(d1, candidates, by)) - 1 : -1;
+  stmts.push(
     // meta.seq stays: a schema is not in the sidebar (P4-R83 I5; the next tree change carries the row).
-    d1.prepare(`SELECT page_id, version, schema_version FROM databases WHERE page_id IN (SELECT value FROM json_each(?1))`).bind(JSON.stringify(written.map((w) => w.id))),
+    d1.prepare(`SELECT page_id, version, schema_version, views_version FROM databases WHERE page_id IN (SELECT value FROM json_each(?1))`).bind(JSON.stringify(written.map((w) => w.id))),
   );
   let out: D1Result[];
   try {
@@ -535,9 +547,11 @@ export async function updateSchema(
     throw e;
   }
   if ((out[0]?.meta.changes ?? 0) === 0) return refuse(409, 'page_conflict');
-  const after = (out.at(-1)?.results ?? []) as { page_id: string; version: number; schema_version: number }[];
+  const after = (out.at(-1)?.results ?? []) as { page_id: string; version: number; schema_version: number; views_version: number }[];
   const versions = new Map(after.map((r) => [r.page_id, r.version]));
   const schemaVersions = new Map(after.map((r) => [r.page_id, r.schema_version]));
+  const viewsVersions = new Map(after.map((r) => [r.page_id, r.views_version]));
+  for (const id of unseenAt >= 0 ? idsOf(out[unseenAt]) : []) unseen.add(id);
 
   // The cache follows: schemas and views always; the version (and A's rows) only when no write
   // bypassed the DO in between, else the next `ensure` reads the rows past the version it holds.
@@ -549,6 +563,7 @@ export async function updateSchema(
     const after = versions.get(w.id);
     const inStep = after === w.version + 1 && c.version === w.version;
     c.views = w.views;
+    c.views_version = viewsVersions.get(w.id) ?? c.views_version;
     if (w === A) {
       c.uid_prefix = prefix;
       if (plan.numberRows) c.next_unique_id = rows.size + 1;
@@ -568,8 +583,11 @@ export async function updateSchema(
     }
     if (inStep) c.version = after;
   }
-  onWritten?.(written.map((w) => ({ id: w.id, schema: w.schema, schema_version: schemaVersions.get(w.id) })));
-  return ok({ schema: A.schema, views: A.views, version: versions.get(dbId) ?? A.version + 1, schema_version: schemaVersions.get(dbId) ?? (self.schema_version ?? 0) });
+  onWritten?.(written.map((w) => ({
+    id: w.id, schema: w.schema, schema_version: schemaVersions.get(w.id),
+    ...(JSON.stringify(w.views) !== w.before.views ? { views_version: viewsVersions.get(w.id) } : {}),
+  })));
+  return ok({ schema: A.schema, views: maskHiddenIds(A.views, unseen), version: versions.get(dbId) ?? A.version + 1, schema_version: schemaVersions.get(dbId) ?? (self.schema_version ?? 0) });
 }
 
 /** JSON objects of `writes` (id → value), each at most CHUNK_JSON characters: one bulk statement's parameter. */

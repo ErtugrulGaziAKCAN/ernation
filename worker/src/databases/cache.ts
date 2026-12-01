@@ -28,11 +28,6 @@ export type DbCache = {
   views: FullView[];
   /** `databases.views_version`: moves with every write of `views` (Plan 5 F7), never with rows or the schema. */
   views_version: number;
-  /**
-   * Linked view sets of this database the DO wrote or read (Plan 5 Task 1), by link id, with the
-   * `linked_views.version` each reflects: a view write re-validates a set only when D1's version moved.
-   */
-  links: Map<string, { views: FullView[]; version: number }>;
   /** `databases.version` this copy reflects: every row with a higher `dbv` is newer than the copy. */
   version: number;
   /** What the stored computed values reflect: rows up to `self`, and each related database up to its version. */
@@ -443,7 +438,7 @@ export class DbCacheStore {
       if (isFresh) {
         if (entry) this.evict(id);
         entry = {
-          id, page: pageOf(d), schema, views, views_version: d.views_version, links: new Map(), version: d.version, synced, next_unique_id: d.next_unique_id, uid_prefix: d.uid_prefix,
+          id, page: pageOf(d), schema, views, views_version: d.views_version, version: d.version, synced, next_unique_id: d.next_unique_id, uid_prefix: d.uid_prefix,
           rows: new Map(), schemaRev: ++this.revs, bytes: 0, used: this.tick, touchedReady: false,
         };
         this.dbs.set(id, entry);

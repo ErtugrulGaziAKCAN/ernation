@@ -247,3 +247,43 @@ describe('changing and reading linked views', () => {
     }
   });
 });
+
+describe('fix round 1 (review I4, M1, M5)', () => {
+  it('a linked set is pruned on its next write after a schema change (no stale cache)', async () => {
+    const { id: db, schema } = await newDb(ali, 'Şeması değişen', [{ name: 'Puan', type: 'number' }]);
+    const puan = pid(schema, 'Puan');
+    // The Workspace DO holds the database (a row written through it), as on a busy day.
+    await rows(ali, db, [{ title: 'Bir', values: { [puan]: 5 } }]);
+    const host = await pageFor([[ali, 'full']], 'Ev');
+    const l = await link(ali, host, db);
+    const filter = { and: [{ property: puan, condition: 'greater_than', value: 3 }, { property: 'title', condition: 'is_not_empty' }] };
+    expect((await patchLink(ali, l.id, [{ op: 'update', id: l.views[0]!.id, patch: { filter, hidden: [puan] } }])).status).toBe(200);
+    expect((await send('PATCH', `/api/databases/${db}/schema`, ali, { ops: [{ op: 'delete', id: puan }] })).status).toBe(200);
+    const res = await patchLink(ali, l.id, [{ op: 'update', id: l.views[0]!.id, patch: { name: 'Yeni ad' } }]);
+    expect(res.status, await res.clone().text()).toBe(200);
+    const [v] = ((await json(res)) as { views: FullView[] }).views;
+    expect(v).toMatchObject({ name: 'Yeni ad', filter: { and: [{ property: 'title', condition: 'is_not_empty' }] }, hidden: [] });
+  });
+
+  it('a copied calendar view keeps a date formula as its date property', async () => {
+    const { id: db } = await newDb(ali, 'Tarihli', [{ name: 'Tarih', type: 'date' }]);
+    const s = await ops(ali, db, [{ op: 'add', property: { name: 'Gün', type: 'formula', config: { expression: 'prop("Tarih")' } } }]);
+    const gun = pid(s, 'Gün');
+    const [first] = await dbViews(db);
+    expect((await send('PATCH', `/api/databases/${db}/views`, ali, { ops: [{ op: 'update', id: first!.id, patch: { calendar: { date_property: gun } } }] })).status).toBe(200);
+    const made = await link(ali, await pageFor([[ali, 'full']], 'Ev'), db);
+    expect(made.views[0]!.calendar.date_property).toBe(gun);
+  });
+
+  it('repeating POST linked-views on a host locked since answers the existing link', async () => {
+    const { id: db } = await newDb(ali, 'Kilitlenen ev');
+    const host = await pageFor([[ali, 'full']], 'Ev');
+    const block = crypto.randomUUID();
+    const made = await link(ali, host, db, { block });
+    expect((await send('PATCH', `/api/pages/${host}`, ali, { locked: true })).status).toBe(200);
+    const again = await create(ali, { host, block, database: db });
+    expect(again.status).toBe(201);
+    expect((await json(again)).link).toEqual(made);
+    expect(await refusal(await create(ali, { host, block: crypto.randomUUID(), database: db }))).toEqual({ status: 409, code: 'page_locked' });
+  });
+});

@@ -39,7 +39,7 @@ export async function linkedViewBody(db: D1Database, me: AuthUser, linkId: strin
       `SELECT ${linkJsonSql('l')} AS j, l.database_id, ${rankOnPageSql('h', '?2')} AS hr
        FROM linked_views l JOIN pages h ON h.id = l.host_id WHERE l.id = ?1`,
     ).bind(linkId, me.id),
-    db.prepare(hiddenViewIdsSql('linked_views l JOIN databases d ON d.page_id = l.database_id', 'l.id = ?1', 'l.views', 'd.schema')).bind(linkId, me.id),
+    db.prepare(hiddenViewIdsSql('linked_views l JOIN databases d ON d.page_id = l.database_id', 'l.id = ?1', 'l.views', 'd.schema', me.role)).bind(linkId, me.id),
   ]);
   checkLevel(access, 'view');
   const link = extra[3]?.results[0] as { j: string; database_id: string; hr: number } | undefined;

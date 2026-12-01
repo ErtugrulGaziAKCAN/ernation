@@ -253,7 +253,7 @@ export class Workspace extends DurableObject {
    */
   updateSchema(by: Caller, dbId: string, ops: unknown, ifVersion?: number): Promise<DbResult<{ schema: Schema; views: View[]; version: number; schema_version: number }>> {
     return this.lock(async () => {
-      let written: { id: string; schema: Schema; schema_version?: number }[] = [];
+      let written: { id: string; schema: Schema; schema_version?: number; views_version?: number }[] = [];
       // A formula or rollup a change_type converts is read as the actor reads it (P4-R68); that
       // read's catch-up shares the call's context, so what it moved is announced too.
       const ctx = this.rowsCtx();
@@ -278,6 +278,8 @@ export class Workspace extends DurableObject {
       for (const w of written) {
         const v = this.cache.get(w.id)?.version ?? ctx.moved?.get(w.id) ?? (w.id === dbId ? r.value.version : undefined);
         if (v !== undefined) notify(this.ctx, w.id, 'schema', v, w.schema_version);
+        // A set the op pruned moved views_version: its view notice too (review M2).
+        if (w.views_version !== undefined) notify(this.ctx, w.id, 'views', w.views_version);
       }
       this.announce(ctx, new Set(ids));
       const v = this.cache.get(dbId)?.version;
@@ -424,8 +426,14 @@ export class Workspace extends DurableObject {
       await this.noteWrites(ctx, by);
       await this.rearmPending();
       // The restored schema's schema_version (the 0018 trigger moved it when the schema changed).
-      const sv = await this.d1.prepare('SELECT schema_version FROM databases WHERE page_id = ?1').bind(dbId).first<number>('schema_version').catch(() => null);
-      notify(this.ctx, dbId, 'schema', this.cache.get(dbId)?.version ?? ctx.moved?.get(dbId) ?? 0, sv ?? undefined);
+      const vs = await this.d1.prepare('SELECT schema_version, views_version FROM databases WHERE page_id = ?1').bind(dbId).first<{ schema_version: number; views_version: number }>().catch(() => null);
+      notify(this.ctx, dbId, 'schema', this.cache.get(dbId)?.version ?? ctx.moved?.get(dbId) ?? 0, vs?.schema_version ?? undefined);
+      // A restore writes the version's views (views_version moves when they differ, review M2).
+      if (vs) {
+        const cached = this.cache.get(dbId);
+        if (cached) cached.views_version = vs.views_version;
+        notify(this.ctx, dbId, 'views', vs.views_version);
+      }
       this.announce(ctx, new Set([dbId]));
       this.cache.trim(this.cache.component([dbId]));
       await this.schedule();

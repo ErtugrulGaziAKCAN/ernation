@@ -97,7 +97,7 @@ export function databaseStatements(db: D1Database, me: AuthUser, id: string): D1
          AND NOT EXISTS (SELECT 1 FROM pages tp WHERE tp.id = x.value ->> '$.config.target' AND ${rankOnPageSql('tp', '?2')} > 0)`,
     ).bind(id, me.id),
     // Page ids in the saved views the caller cannot see (F6): nearly always none.
-    db.prepare(hiddenViewIdsSql('databases d', 'd.page_id = ?1', 'd.views', 'd.schema')).bind(id, me.id),
+    db.prepare(hiddenViewIdsSql('databases d', 'd.page_id = ?1', 'd.views', 'd.schema', me.role)).bind(id, me.id),
   ];
 }
 

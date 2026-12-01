@@ -11,6 +11,8 @@ import {
   type Schema,
 } from '@ernation/shared';
 import { rankOf, rankOnPageSql, UUID } from '../acl/acl';
+import type { Role } from '../auth/http';
+import { listableUserSql } from '../users/routes';
 import { insertChangesSql } from '../changes';
 import { targetsOfSchema, type DbCacheStore } from './cache';
 import { ok, refuse, type DbResult } from './result';
@@ -45,28 +47,43 @@ const ID = '????????-????-????-????-????????????"';
 const mayNameIds = (text: string) => `(${text} GLOB '*"value":"${ID}*' OR ${text} GLOB '*[[,]"${ID}*')`;
 
 /**
- * SQL listing the page ids a view set names that the caller (?2) cannot see: values of relation
- * conditions and group keys of relation-grouped views (shared `hiddenPageIds` with the schema),
- * whether the page is hidden or does not exist, so both read the same (F6). `from` and `where`
- * pick the one row whose views column is `views` and schema column `schema`. A text scan keeps
- * the walk off the set (1 row read: the set's own) unless it may hold such an id, then off every
- * view that does not (json_tree counts each node it visits as a row read).
+ * SQL true when the caller (?2, workspace role `role`) may see id `x` in a view: a page they can
+ * see, or a person they may list (P4-R64/R65). Anything else, a hidden page, a person outside their
+ * listable set or an id of nothing, reads "hidden" alike (F6, review I1): no oracle.
  */
-export function hiddenViewIdsSql(from: string, where: string, views: string, schema: string): string {
-  const isRelation = (path: string) =>
-    `EXISTS (SELECT 1 FROM json_each(${schema}, '$.properties') x WHERE x.value ->> '$.type' = 'relation' AND x.value ->> '$.id' = json_extract(v.value, ${path}))`;
-  return `SELECT DISTINCT t.value AS id FROM ${from}, json_each(${views}) v, json_tree(v.value) t
+const seenSql = (x: string, role: Role) =>
+  `(EXISTS (SELECT 1 FROM pages hp WHERE hp.id = ${x} AND ${rankOnPageSql('hp', '?2')} > 0)
+    OR EXISTS (SELECT 1 FROM users u WHERE u.id = ${x} AND ${listableUserSql('u', '?2', role)}))`;
+
+/**
+ * SQL listing the ids a view set names that the caller (?2) may not see (`seenSql`): values of
+ * conditions on relations and formulas (D1 cannot type a formula: a page or a person result alike),
+ * the inner value of a list rollup's quantifier condition, and the group keys of views grouped by
+ * a relation or a formula; the shared twin is `hiddenPageIds`. `from` and `where` pick the one row
+ * whose views column is `views` and schema column `schema`. A text scan keeps the walk off the set
+ * (1 row read for the set, 1 for its page-valued properties) unless it may hold such an id, then off
+ * every view that does not (json_tree counts each node it visits as a row read); the page-valued
+ * properties are listed once (review M3) and group key lists hold at most MAX_GROUP_KEYS.
+ */
+export function hiddenViewIdsSql(from: string, where: string, views: string, schema: string, role: Role): string {
+  return `WITH pp AS MATERIALIZED (
+      SELECT x.value ->> '$.id' AS id FROM ${from}, json_each(${schema}, '$.properties') x
+      WHERE ${where} AND ${mayNameIds(views)} AND x.value ->> '$.type' IN ('relation', 'formula'))
+    SELECT DISTINCT t.value AS id FROM ${from}, json_each(${views}) v, json_tree(v.value) t
     WHERE ${where} AND ${mayNameIds(views)} AND ${mayNameIds('v.value')} AND t.type = 'text' AND length(t.value) = 36 AND (
-      (t.key = 'value' AND ${isRelation(`t.path || '.property'`)})
-      OR (t.path IN ('$.group_settings.manual', '$.group_settings.hidden') AND ${isRelation(`'$.group_by.property'`)})
-      OR (t.path IN ('$.sub_group_settings.manual', '$.sub_group_settings.hidden') AND ${isRelation(`'$.sub_group_by.property'`)}))
-    AND NOT EXISTS (SELECT 1 FROM pages hp WHERE hp.id = t.value AND ${rankOnPageSql('hp', '?2')} > 0)`;
+      (t.key = 'value' AND (t.path LIKE '%.rollup' OR json_extract(v.value, t.path || '.property') IN (SELECT id FROM pp)))
+      OR (t.path IN ('$.group_settings.manual', '$.group_settings.hidden') AND json_extract(v.value, '$.group_by.property') IN (SELECT id FROM pp))
+      OR (t.path IN ('$.sub_group_settings.manual', '$.sub_group_settings.hidden') AND json_extract(v.value, '$.sub_group_by.property') IN (SELECT id FROM pp)))
+    AND NOT ${seenSql('t.value', role)}`;
 }
 
-/** The ids of `candidates` (a JSON array bound as ?1) that the caller (?2) cannot see as pages. */
-const unseenSql = `SELECT j.value AS id FROM json_each(?1) j WHERE NOT EXISTS (SELECT 1 FROM pages hp WHERE hp.id = j.value AND ${rankOnPageSql('hp', '?2')} > 0)`;
+/** The ids of `candidates` (a JSON array bound as ?1) the caller (?2) may not see (`seenSql`). */
+const unseenSql = (role: Role) => `SELECT j.value AS id FROM json_each(?1) j WHERE NOT ${seenSql('j.value', role)}`;
 
-const idsOf = (r: D1Result | undefined) => new Set(((r?.results ?? []) as { id: string }[]).map((x) => x.id));
+/** The statement answering which of `candidates` the caller may not see (`unseenSql`). */
+export const unseenStatement = (d1: D1Database, candidates: string[], by: Caller) => d1.prepare(unseenSql(by.role)).bind(JSON.stringify(candidates), by.id);
+
+export const idsOf = (r: D1Result | undefined) => new Set(((r?.results ?? []) as { id: string }[]).map((x) => x.id));
 
 /** JSON text of `views` as the caller reads them (`hidden`: page ids they cannot see). */
 function maskedText(views: FullView[], hidden: ReadonlySet<string>): string {
@@ -151,6 +168,8 @@ export async function updateViews(
         `SELECT p.kind, p.trashed_at, p.locked, ${rankOnPageSql('p', '?2')} AS r, d.schema, d.views, d.views_version
          FROM pages p LEFT JOIN databases d ON d.page_id = p.id WHERE p.id = ?1`,
       ).bind(dbId, by.id),
+      // The stored ids the caller gets masked (P5-R41: an update keeps them).
+      d1.prepare(hiddenViewIdsSql('databases d', 'd.page_id = ?1', 'd.views', 'd.schema', by.role)).bind(dbId, by.id),
       ...(known ? [] : [d1.prepare(targetSchemasSql('?1')).bind(dbId)]),
     ]);
     type DbRead = { kind: string; trashed_at: number | null; locked: number; r: number; schema: string | null; views: string | null; views_version: number | null };
@@ -160,10 +179,10 @@ export async function updateViews(
     if (page.r < EDIT) return refuse(403, 'forbidden');
     if (page.locked) return refuse(409, 'page_locked');
     const schema = parseSchema(page.schema);
-    const types = typesOf(dbId, schema, known ?? res[1]);
-    const r = applyViewOps(schema, normalizeStoredViews(schema, parseViews(page.views ?? '[]'), types), ops, () => crypto.randomUUID(), types);
+    const types = typesOf(dbId, schema, known ?? res[2]);
+    const r = applyViewOps(schema, normalizeStoredViews(schema, parseViews(page.views ?? '[]'), types), ops, () => crypto.randomUUID(), types, idsOf(res[1]));
     if (!r.ok) return 'params' in r && r.params ? refuse(viewStatus(r.code), r.code, r.params) : refuse(viewStatus(r.code), r.code);
-    const candidates = hiddenPageIds(r.views, schema);
+    const candidates = hiddenPageIds(r.views, schema, types);
     const guard = `EXISTS (SELECT 1 FROM pages g WHERE g.id = ?1 AND g.kind = 'database' AND g.trashed_at IS NULL AND g.locked = 0 AND ${rankOnPageSql('g', '?2')} >= ${EDIT})`;
     const out = await d1.batch([
       d1.prepare(`UPDATE databases SET views = ?3, views_version = views_version + 1 WHERE page_id = ?1 AND ${guard}`).bind(dbId, by.id, JSON.stringify(r.views)),
@@ -177,7 +196,7 @@ export async function updateViews(
         ),
       ).bind(dbId, by.id, now, (page.views_version ?? 0) + 1),
       d1.prepare(`SELECT views_version FROM databases WHERE page_id = ?1`).bind(dbId),
-      ...(candidates.length ? [d1.prepare(unseenSql).bind(JSON.stringify(candidates), by.id)] : []),
+      ...(candidates.length ? [d1.prepare(unseenSql(by.role)).bind(JSON.stringify(candidates), by.id)] : []),
     ]);
     if ((out[0]?.meta.changes ?? 0) === 0) return refuse(409, 'page_conflict');
     const version = (out[2]?.results[0] as { views_version: number } | undefined)?.views_version ?? (page.views_version ?? 0) + 1;
@@ -199,6 +218,7 @@ export async function updateViews(
        WHERE l.id = ?1`,
     ).bind(linkId, by.id),
     d1.prepare(targetSchemasSql('(SELECT database_id FROM linked_views WHERE id = ?1)')).bind(linkId),
+    d1.prepare(hiddenViewIdsSql('linked_views l JOIN databases d ON d.page_id = l.database_id', 'l.id = ?1', 'l.views', 'd.schema', by.role)).bind(linkId, by.id),
   ]);
   type LinkRead = {
     views: string; version: number; database_id: string; host_id: string; h_locked: number; h_trashed: number | null; hr: number;
@@ -211,11 +231,11 @@ export async function updateViews(
   if (l.h_locked) return refuse(409, 'page_locked');
   const schema = parseSchema(l.schema);
   const types = typesOf(l.database_id, schema, res[1]);
-  const cached = store.get(l.database_id)?.links.get(linkId);
-  const current = cached && cached.version === l.version ? cached.views : normalizeStoredViews(schema, parseViews(l.views), types);
-  const r = applyViewOps(schema, current, ops, () => crypto.randomUUID(), types);
+  // Schema ops never write link sets: each write normalizes (and so prunes) the stored set afresh (review I4).
+  const current = normalizeStoredViews(schema, parseViews(l.views), types);
+  const r = applyViewOps(schema, current, ops, () => crypto.randomUUID(), types, idsOf(res[2]));
   if (!r.ok) return 'params' in r && r.params ? refuse(viewStatus(r.code), r.code, r.params) : refuse(viewStatus(r.code), r.code);
-  const candidates = hiddenPageIds(r.views, schema);
+  const candidates = hiddenPageIds(r.views, schema, types);
   const guard = `EXISTS (SELECT 1 FROM pages g WHERE g.id = ?4 AND g.trashed_at IS NULL AND g.locked = 0 AND ${rankOnPageSql('g', '?2')} >= ${EDIT})
     AND EXISTS (SELECT 1 FROM pages k WHERE k.id = ?5 AND k.kind = 'database' AND k.trashed_at IS NULL AND ${rankOnPageSql('k', '?2')} >= ${VIEW})`;
   const out = await d1.batch([
@@ -230,11 +250,10 @@ export async function updateViews(
       ),
     ).bind(linkId, by.id, now, l.host_id, l.version + 1),
     d1.prepare(`SELECT version FROM linked_views WHERE id = ?1`).bind(linkId),
-    ...(candidates.length ? [d1.prepare(unseenSql).bind(JSON.stringify(candidates), by.id)] : []),
+    ...(candidates.length ? [d1.prepare(unseenSql(by.role)).bind(JSON.stringify(candidates), by.id)] : []),
   ]);
   if ((out[0]?.meta.changes ?? 0) === 0) return refuse(409, 'page_conflict');
   const version = (out[2]?.results[0] as { version: number } | undefined)?.version ?? l.version + 1;
-  store.get(l.database_id)?.links.set(linkId, { views: r.views, version });
   return ok({ text: `{"views":${maskedText(r.views, idsOf(out[3]))},"version":${version}}`, db: l.database_id, views_version: l.views_version });
 }
 
@@ -266,7 +285,7 @@ export async function createLinkedView(d1: D1Database, by: Caller, input: NewLin
   const { host, block, database } = input;
   if (!UUID.test(host) || !UUID.test(database)) return refuse(404, 'page_not_found');
   const copyFrom = input.copy_from !== undefined && UUID.test(input.copy_from) ? input.copy_from : null;
-  const linkHidden = (where: string) => hiddenViewIdsSql('linked_views l JOIN databases d ON d.page_id = l.database_id', where, 'l.views', 'd.schema');
+  const linkHidden = (where: string) => hiddenViewIdsSql('linked_views l JOIN databases d ON d.page_id = l.database_id', where, 'l.views', 'd.schema', by.role);
   const res = await d1.batch([
     d1.prepare(`SELECT ${linkJsonSql('l')} AS j, l.database_id FROM linked_views l WHERE l.host_id = ?1 AND l.block_id = ?3`).bind(host, by.id, block),
     d1.prepare(
@@ -280,28 +299,32 @@ export async function createLinkedView(d1: D1Database, by: Caller, input: NewLin
        FROM linked_views l JOIN pages h ON h.id = l.host_id JOIN pages dp ON dp.id = l.database_id WHERE l.id = ?1`,
     ).bind(copyFrom, by.id),
     d1.prepare(linkHidden('l.host_id = ?1 AND l.block_id = ?3')).bind(host, by.id, block),
+    // The database's relation targets: the copied views are normalized with formula result types (review M1).
+    d1.prepare(targetSchemasSql('?1')).bind(database),
   ]);
   const h = res[1]?.results[0] as { trashed_at: number | null; locked: number; r: number; n: number } | undefined;
   const d = res[2]?.results[0] as { kind: string; trashed_at: number | null; r: number; schema: string; views: string } | undefined;
   if (!h || h.r <= 0 || h.trashed_at !== null || !d || d.kind !== 'database' || d.r < VIEW || d.trashed_at !== null) return refuse(404, 'page_not_found');
-  if (h.r < EDIT) return refuse(403, 'forbidden');
-  if (h.locked) return refuse(409, 'page_locked');
+  // An existing link is answered unchanged, even on a host locked since (review M5).
   const existing = res[0]?.results[0] as { j: string; database_id: string } | undefined;
   if (existing) {
     // The block already shows another database: never answer with that one.
     if (existing.database_id !== database) return refuse(409, 'page_conflict');
     return ok(`{"link":${maskViewsIn(existing.j, idsOf(res[4]))}}`);
   }
+  if (h.r < EDIT) return refuse(403, 'forbidden');
+  if (h.locked) return refuse(409, 'page_locked');
   if (h.n >= MAX_LINKED_VIEWS_PER_HOST) return refuse(400, 'linked_view_limit', { max: MAX_LINKED_VIEWS_PER_HOST });
 
   const schema = parseSchema(d.schema);
+  const types = typesOf(database, schema, res[5]);
   const fresh = (list: FullView[]) => list.map((v) => ({ ...v, id: crypto.randomUUID() }));
   const source = res[3]?.results[0] as { views: string; database_id: string; hr: number; dr: number } | undefined;
   let views: FullView[];
-  if (source && source.hr > 0 && source.dr > 0 && source.database_id === database) views = fresh(normalizeStoredViews(schema, parseViews(source.views), new Map()));
+  if (source && source.hr > 0 && source.dr > 0 && source.database_id === database) views = fresh(normalizeStoredViews(schema, parseViews(source.views), types));
   else {
     const all = parseViews(d.views);
-    views = fresh(normalizeStoredViews(schema, Array.isArray(all) ? all.slice(0, 1) : [], new Map()));
+    views = fresh(normalizeStoredViews(schema, Array.isArray(all) ? all.slice(0, 1) : [], types));
   }
   if (views.length === 0) views = [defaultView('table', schema, { id: crypto.randomUUID(), name: '' })];
 

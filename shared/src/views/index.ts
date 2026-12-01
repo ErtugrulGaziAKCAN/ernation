@@ -5,4 +5,4 @@ export * from './types';
 export { baseView, boardGroupProperty, defaultChart, defaultForm, defaultGroupSettings, defaultView, firstDateProperty, isWritable } from './defaults';
 export { CALC_FUNCTIONS, calcAllowed, isDateLike, normalizeStoredViews, normalizeView, propertiesOf, pruneViews, type FormulaTypes as ViewFormulaTypes, type ViewCheck } from './validate';
 export { applyViewOps, parseViewOps, viewsBytes, type ViewOpsResult } from './ops';
-export { HIDDEN_PAGE_ID, hiddenPageIds, maskHiddenIds } from './hidden-ids';
+export { HIDDEN_PAGE_ID, hiddenPageIds, keepUnseen, maskHiddenIds } from './hidden-ids';
