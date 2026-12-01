@@ -1207,11 +1207,17 @@ export class PageRoom extends YServer {
   }
 
   /**
-   * The page was deleted for good: empty the room's storage and stop writing it. `reset` (a
-   * database restore re-creating the row, P4-R18): once the storage is empty the object ends itself
-   * (`ctx.abort`), so its next use starts afresh and seeds from the row's (empty) D1 body instead of
-   * the document it still held in memory. The call then fails with ROOM_RESET, which means done; an
-   * instance that never loaded (woken by this call) holds nothing and simply answers.
+   * The page was deleted for good: empty the room's storage and stop writing it.
+   *
+   * `reset` (a database restore re-creates the row, P4-R18, P4-R73 C1): the room must come back
+   * clean and writable before the row exists again. Its storage is emptied either way; then
+   * - an instance that loaded (it holds the old document in memory) ends itself (`ctx.abort`, after
+   *   the empty storage is durable), so its next use starts afresh and seeds from the row's empty
+   *   D1 body. The call then fails with ROOM_RESET, which means done; workerd logs that abort as an
+   *   "uncaught exception … outputGateBroken" line: expected, not an error.
+   * - an instance that never loaded (woken by this call, or by the cron's earlier purge, which also
+   *   uses a plain stub) holds nothing: it stops being purged, so its first real use loads and
+   *   seeds normally and its saves, copies and content writes work again.
    * (A timer would answer cleanly but runs only when the next request wakes the object: that
    * request would be the one aborted.)
    */
@@ -1226,10 +1232,10 @@ export class PageRoom extends YServer {
     }
     await this.ctx.storage.deleteAlarm();
     await this.ctx.storage.deleteAll();
-    if (opts.reset && this.loaded) {
-      await this.ctx.storage.sync();
-      this.ctx.abort(ROOM_RESET);
-    }
+    if (!opts.reset) return;
+    await this.ctx.storage.sync();
+    if (this.loaded) this.ctx.abort(ROOM_RESET);
+    this.purged = false;
   }
 }
 

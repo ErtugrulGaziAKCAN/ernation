@@ -6,11 +6,11 @@ import { DbCacheStore, type DbCache, type Ensured } from './cache';
 import { Computer, workspaceZone } from './compute';
 import { acceptLive, expireLive, liveMaxMs, nextExpiry, notify } from './live';
 import { actorView, presentAgentRows, presentRows, queryRows, readRows } from './query';
-import { ok, type DbResult } from './result';
+import { ok, refuse, type DbResult } from './result';
 import { createRows, reconcile, writeValues, type AgentWrite, type RowsCtx } from './rows';
 import { updateSchema, type View } from './schema-ops';
 import type { Caller } from './stub';
-import { duplicateLimits, duplicatePages as copyPages, type DuplicateLimits, type DuplicateStats } from '../pages/duplicate';
+import { duplicateLimits, duplicatePages as copyPages, DUPLICATES_PER_HOUR, type DuplicateLimits, type DuplicateStats } from '../pages/duplicate';
 import { roomTiming } from '../rooms/timing';
 import { duplicateRow, restoreRow, trashRow } from './duplicate';
 import {
@@ -36,6 +36,7 @@ const PENDING_TRIES_KEY = 'pending_recompute_tries';
 const PENDING_AT_KEY = 'pending_recompute_at';
 const RETRY_FIRST_MS = 30_000;
 const RETRY_MAX_MS = 15 * 60_000;
+const HOUR_MS = 3_600_000;
 /** Failed alarm retries before the DO stops retrying; the recompute stays pending until the next schema change (P4-R61 N4). */
 export const RETRY_MAX_TRIES = 8;
 
@@ -76,6 +77,42 @@ export class Workspace extends DurableObject {
     this.cache = new DbCacheStore(() => this.d1);
     this.computer = new Computer(this.cache, workspaceZone(env.WORKSPACE_TZ));
     initVersionTables(ctx.storage.sql);
+    // Duplicates made in the last hour, per person (DUPLICATES_PER_HOUR, P4-R73 I4).
+    ctx.storage.sql.exec('CREATE TABLE IF NOT EXISTS duplicate_log (actor TEXT NOT NULL, at INTEGER NOT NULL)');
+  }
+
+  /** 429 `duplicate_limited` (Retry-After: when the oldest of the hour's duplicates leaves it) once `by` made DUPLICATES_PER_HOUR in an hour. */
+  private duplicateRefusal(by: Caller): DbResult<never> | null {
+    const now = Date.now();
+    const r = this.ctx.storage.sql
+      .exec<{ n: number; first: number | null }>('SELECT COUNT(*) AS n, MIN(at) AS first FROM duplicate_log WHERE actor = ? AND at > ?', by.id, now - HOUR_MS)
+      .one();
+    if (r.n < DUPLICATES_PER_HOUR) return null;
+    const retry = Math.max(1, Math.ceil(((r.first ?? now) + HOUR_MS - now) / 1000));
+    return { ...refuse(429, 'duplicate_limited', { max: DUPLICATES_PER_HOUR }), headers: { 'Retry-After': String(retry) } };
+  }
+
+  /** A duplicate was made: it counts for an hour (older entries leave the table). */
+  private noteDuplicate(by: Caller): void {
+    const now = Date.now();
+    this.ctx.storage.sql.exec('DELETE FROM duplicate_log WHERE at <= ?', now - HOUR_MS);
+    this.ctx.storage.sql.exec('INSERT INTO duplicate_log (actor, at) VALUES (?, ?)', by.id, now);
+  }
+
+  /**
+   * After a write that committed, formulas and rollups of `ids` are recomputed; a failure (D1, the
+   * subrequest budget) is a pending recompute the alarm retries (P4-R60 M2), never the caller's
+   * refusal: the write stands (P4-R73 I2).
+   */
+  private async recomputeAfter(ctx: RowsCtx, ids: string[], by: Caller, all: boolean): Promise<void> {
+    if (ids.length === 0) return;
+    try {
+      await reconcile(ctx, ids, by, { all });
+      await this.cache.ensure(ids);
+    } catch (e) {
+      console.error(JSON.stringify({ event: 'DB_RECOMPUTE_PENDING', dbs: ids, error: String(e) }));
+      await this.markPending(ids);
+    }
   }
 
   /** The D1 binding, read on each use (tests swap `env` for a counting one). */
@@ -233,6 +270,8 @@ export class Workspace extends DurableObject {
     const ctx = this.rowsCtx();
     await this.lock(async () => {
       await this.snapshotsDue(ctx, now);
+      // The catch-up may have read databases no call uses now: the memory budget holds (P4-R73 M9).
+      this.cache.trim(new Set());
       const pending = (await this.ctx.storage.get<string[]>(PENDING_KEY)) ?? [];
       if (pending.length === 0) return;
       // Never before its time (P4-R62 M3): an alarm for a socket, closed meanwhile or not, leaves the backoff alone.
@@ -301,22 +340,25 @@ export class Workspace extends DurableObject {
         markSnapshotted(sql, db.id, db.version);
         return at;
       };
-      let r: DbResult<RestoreCounts>;
+      let out;
       try {
-        r = await restoreDatabase(ctx, { env: this.env as unknown as Env, sql, keepCurrent }, by, dbId, versionId);
+        out = await restoreDatabase(ctx, { env: this.env as unknown as Env, sql, keepCurrent }, by, dbId, versionId);
       } catch (e) {
         console.error(JSON.stringify({ event: 'DB_RESTORE_FAILED', db: dbId, error: String(e) }));
         throw e;
       }
-      if (r.ok) {
-        await this.noteWrites(ctx, by);
-        await this.rearmPending();
-        notify(this.ctx, dbId, 'schema', this.cache.get(dbId)?.version ?? ctx.moved?.get(dbId) ?? 0);
-        this.announce(ctx, new Set([dbId]));
-        this.cache.trim(this.cache.component([dbId]));
-        await this.schedule();
-      }
-      return r;
+      if (!out.ok) return out;
+      const { recompute, ...counts } = out.value;
+      // Written (with its `restore` history row): formulas and rollups follow, a failure is pending (P4-R73 I2).
+      await this.recomputeAfter(ctx, [dbId], by, true);
+      if (recompute.length > 1) await this.cache.ensure(recompute).catch(() => undefined);
+      await this.noteWrites(ctx, by);
+      await this.rearmPending();
+      notify(this.ctx, dbId, 'schema', this.cache.get(dbId)?.version ?? ctx.moved?.get(dbId) ?? 0);
+      this.announce(ctx, new Set([dbId]));
+      this.cache.trim(this.cache.component([dbId]));
+      await this.schedule();
+      return ok(counts);
     });
   }
 
@@ -327,16 +369,21 @@ export class Workspace extends DurableObject {
    */
   duplicatePages(by: Caller, rootId: string, opts: { title?: string; after?: string | null; database?: boolean } = {}): Promise<DbResult<string>> {
     return this.lock(async () => {
+      const limited = this.duplicateRefusal(by);
+      if (limited) return limited;
       const ctx = this.rowsCtx();
       const stats: DuplicateStats = { bodiesRead: [] };
       this.lastDuplicate = stats;
       const r = await copyPages(ctx, this.env as unknown as Env, by, rootId, { ...opts, limits: this.duplicateLimits, stats });
       if ('row' in r) {
         const out = await duplicateRow(ctx, this.env as unknown as Env, by, rootId, { limits: this.duplicateLimits, stats });
+        if (out.ok) this.noteDuplicate(by);
         await this.afterWrite(ctx, by);
         return out.ok ? ok(`{"page":${out.value.page},"parent":${JSON.stringify({ kind: 'database', id: out.value.db })}}`) : out;
       }
       if (!r.ok) return r;
+      this.noteDuplicate(by);
+      await this.recomputeAfter(ctx, r.value.databases, by, true);
       await this.afterWrite(ctx, by, r.value.databases);
       return ok(`{"page":${r.value.page},"parent":${JSON.stringify(r.value.parent)}}`);
     });
@@ -345,10 +392,13 @@ export class Workspace extends DurableObject {
   /** POST /api/databases/:id/rows/:rowId/duplicate (duplicate.ts `duplicateRow`): the row and its sub-items. */
   duplicateRow(by: Caller, dbId: string, rowId: string): Promise<DbResult<string>> {
     return this.lock(async () => {
+      const limited = this.duplicateRefusal(by);
+      if (limited) return limited;
       const ctx = this.rowsCtx();
       const stats: DuplicateStats = { bodiesRead: [] };
       this.lastDuplicate = stats;
       const r = await duplicateRow(ctx, this.env as unknown as Env, by, rowId, { dbId, limits: this.duplicateLimits, stats });
+      if (r.ok) this.noteDuplicate(by);
       await this.afterWrite(ctx, by);
       return r.ok ? ok(`{"page":${r.value.page}}`) : r;
     });
@@ -385,7 +435,8 @@ export class Workspace extends DurableObject {
   }
 
   /** After a write whose rows' columns the 0018 triggers stamped (a trash or restore): as `touched`. */
-  private async afterBypass(ctx: RowsCtx, by: { id: string }, dbId: string): Promise<void> {
+  private async afterBypass(ctx: RowsCtx, by: Caller, dbId: string): Promise<void> {
+    await this.recomputeAfter(ctx, [dbId], by, false);
     await this.noteWrites(ctx, by, [dbId]);
     this.announce(ctx);
     if (!ctx.moved?.has(dbId) && this.ctx.getWebSockets(dbId).length > 0) {

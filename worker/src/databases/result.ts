@@ -7,7 +7,7 @@ import { PropertiesConflict } from '../content/content';
 
 export type DbResult<T> =
   | { ok: true; value: T }
-  | { ok: false; status: number; code: ErrorCode; params?: ErrorParams; extra?: Record<string, unknown> };
+  | { ok: false; status: number; code: ErrorCode; params?: ErrorParams; extra?: Record<string, unknown>; headers?: Record<string, string> };
 
 export const ok = <T>(value: T): DbResult<T> => ({ ok: true, value });
 
@@ -25,5 +25,5 @@ export function unwrap<T>(r: DbResult<T>): T {
   if (r.code === 'page_conflict' && r.extra && 'current_properties' in r.extra && typeof r.params?.edited_at === 'number') {
     throw new PropertiesConflict(r.params.edited_at, r.extra.current_properties as Record<string, unknown>);
   }
-  return fail(r.status, r.code, r.params ? { params: r.params } : {});
+  return fail(r.status, r.code, { ...(r.params ? { params: r.params } : {}), ...(r.headers ? { headers: r.headers } : {}) });
 }

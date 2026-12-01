@@ -1,7 +1,7 @@
 import { env, runInDurableObject, SELF } from 'cloudflare:test';
 import type { Level } from '@ernation/shared';
-import { beforeAll, describe, expect, it, vi } from 'vitest';
-import { DUPLICATE_MAX_PAGES, DUPLICATE_MAX_STREAMED_FILES, DUPLICATE_REWRITE_BYTES } from '../src/pages/duplicate';
+import { beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { DUPLICATE_BODY_BYTES, DUPLICATE_HELD_BYTES, DUPLICATE_MAX_PAGES, DUPLICATE_MAX_STREAMED_FILES, DUPLICATES_PER_HOUR } from '../src/pages/duplicate';
 import type { Workspace } from '../src/databases/workspace-do';
 import type { Env } from '../src/env';
 import { Files } from '../src/files/files-do';
@@ -30,6 +30,12 @@ beforeAll(async () => {
   can = await newUser(owner, 'can@cogalt.test', 'member');
   ts = await createTeamspace(owner, 'Çoğaltma', 'closed');
 });
+// The hourly duplicate limit (P4-R73 I4) is its own test: every other test starts with none made.
+const clearDuplicateLog = () =>
+  runInDurableObject(e.WORKSPACE.get(e.WORKSPACE.idFromName('workspace')), (_inst: Workspace, state) => {
+    state.storage.sql.exec('DELETE FROM duplicate_log');
+  });
+beforeEach(clearDuplicateLog);
 
 async function pageFor(grants: [Who, Level][], title = 'Kök'): Promise<string> {
   const id = await insertPage({ title, createdBy: owner.id, teamspace: ts });
@@ -183,7 +189,7 @@ describe('duplicating a page (P4-R7)', () => {
   });
 
   it('a file whose shard is full is streamed to the first shard with room; more than DUPLICATE_MAX_STREAMED_FILES such files → storage_full and nothing written (P4-R12)', async () => {
-    expect(DUPLICATE_MAX_STREAMED_FILES).toBe(10);
+    expect(DUPLICATE_MAX_STREAMED_FILES).toBe(5);
     const top = await pageFor([[ali, 'full']]);
     const root = await child(top, 'Dolu parça');
     const one = await upload(root, new Uint8Array([4, 4]));
@@ -240,15 +246,16 @@ describe('duplicating a page (P4-R7)', () => {
     expect(JSON.stringify(await blocksOf(kids[0]!.id))).toContain('düz metin');
   });
 
-  it('more than 50 MB of bodies to rewrite → duplicate_too_large', async () => {
-    expect(DUPLICATE_REWRITE_BYTES).toBe(50 * 1024 * 1024);
+  it('more than 20 MB of bodies → duplicate_too_large; at most 16 MB of body text is held while rewriting (P4-R73 I3, I4)', async () => {
+    expect(DUPLICATE_BODY_BYTES).toBe(20 * 1024 * 1024);
+    expect(DUPLICATE_HELD_BYTES).toBe(16 * 1024 * 1024);
     const top = await pageFor([[ali, 'full']]);
     const root = await child(top, 'Büyük gövde');
     const kid = await child(root, 'Çocuk');
     await setBody(root, [sub(kid, 'Çocuk'), para('x'.repeat(5000))]);
     const res = await runInDurableObject(ws(), async (inst: Workspace) => {
       const limits = { ...inst.duplicateLimits };
-      inst.duplicateLimits.rewriteBytes = 1000;
+      inst.duplicateLimits.bodyBytes = 1000;
       try {
         return await inst.duplicatePages({ id: ali.id, role: ali.role }, root);
       } finally {
@@ -256,6 +263,64 @@ describe('duplicating a page (P4-R7)', () => {
       }
     });
     expect(res).toMatchObject({ ok: false, status: 413, code: 'duplicate_too_large' });
+    // Bodies to rewrite are read a few at a time (here one per read): every one is still rewritten.
+    const more = await child(root, 'İkinci çocuk');
+    await setBody(kid, [sub(more, 'İkinci çocuk')]);
+    const copy = await runInDurableObject(ws(), async (inst: Workspace) => {
+      const limits = { ...inst.duplicateLimits };
+      inst.duplicateLimits.readBytes = 10;
+      try {
+        return await inst.duplicatePages({ id: ali.id, role: ali.role }, root);
+      } finally {
+        inst.duplicateLimits = limits;
+      }
+    });
+    expect(copy.ok).toBe(true);
+    const newRoot = JSON.parse((copy as { value: string }).value).page.id as string;
+    const [newKid] = await children(newRoot);
+    expect((await blocksOf(newRoot))[0]!.props.pageId).toBe(newKid!.id);
+    const [newMore] = (await children(newRoot)).filter((k) => k.title === 'İkinci çocuk');
+    expect((await blocksOf(newKid!.id))[0]!.props.pageId).toBe(newMore!.id);
+  });
+
+  it('a file of a page the caller cannot see is not copied and its URL stays (P4-R73 C2)', async () => {
+    const hidden = await pageFor([[owner, 'full']], 'Gizli dosyalı');
+    const secret = await upload(hidden, new Uint8Array([7, 7, 7]), owner);
+    expect((await download(secret.url)).status).toBe(404);
+    const top = await pageFor([[ali, 'full']]);
+    const root = await child(top, 'Başkasının dosyası');
+    await e.DB.prepare('UPDATE pages SET content_json = ?2, icon = ?3 WHERE id = ?1')
+      .bind(root, JSON.stringify([{ id: 'b1', type: 'image', props: { url: secret.url }, children: [] }]), `file:${hidden}/${secret.id}`).run();
+    const files = await fileCount();
+    const copy = await duplicated(root);
+    expect(await fileCount()).toBe(files);
+    expect((await blocksOf(copy.id))[0]!.props.url).toBe(secret.url);
+    expect((await pageRow(copy.id)).icon).toBe(`file:${hidden}/${secret.id}`);
+    expect((await download(secret.url)).status).toBe(404);
+  });
+
+  it('only files of media blocks, files values, icons and covers are copied; a link to a file is not (P4-R73 M2)', async () => {
+    const top = await pageFor([[ali, 'full']]);
+    const root = await child(top, 'Bağlantılı dosya');
+    const f = await upload(root, new Uint8Array([1]));
+    await setBody(root, [{ type: 'paragraph', content: [{ type: 'link', href: f.url, content: [{ type: 'text', text: 'dosya', styles: {} }] }] }]);
+    const files = await fileCount();
+    const copy = await duplicated(root);
+    expect(await fileCount()).toBe(files);
+    expect(JSON.stringify(await blocksOf(copy.id))).toContain(f.url);
+  });
+
+  it('DUPLICATES_PER_HOUR duplicates in an hour, then 429 duplicate_limited with Retry-After (P4-R73 I4)', async () => {
+    expect(DUPLICATES_PER_HOUR).toBe(10);
+    const top = await pageFor([[ali, 'full'], [bea, 'full']]);
+    const root = await child(top, 'Sık kopyalanan');
+    for (let i = 0; i < DUPLICATES_PER_HOUR; i++) await duplicated(root, ali, { subpage_block: false });
+    const res = await duplicate(root, ali, { subpage_block: false });
+    expect(res.status).toBe(429);
+    expect(Number(res.headers.get('retry-after'))).toBeGreaterThan(0);
+    expect(await json(res)).toMatchObject({ code: 'duplicate_limited', params: { max: DUPLICATES_PER_HOUR } });
+    // Per person: someone else still may.
+    expect((await duplicate(root, bea, { subpage_block: false })).status).toBe(201);
   });
 
   it('a sub-page the caller cannot see is not copied and its title is nowhere in the response', async () => {
@@ -392,22 +457,45 @@ describe('duplicate limits (P4-R21)', () => {
     expect(await pageCount()).toBe(before);
   });
 
-  it('a duplicate of DUPLICATE_MAX_PAGES pages writes ≤ 10,000 rows', async () => {
-    const root = await bigTree(DUPLICATE_MAX_PAGES);
-    const written = await runInDurableObject(ws(), async (inst: Workspace) => {
+  it('a duplicate of DUPLICATE_MAX_PAGES pages, each with an image and the root with a subpage block of each, writes ≤ 10,000 rows (P4-R73 I4, M1)', async () => {
+    const top = await pageFor([[ali, 'full']]);
+    const root = await child(top, 'Dolu ağaç');
+    // Every page an image of its own file (rows inserted directly), the root a subpage block per child.
+    const kids = Array.from({ length: DUPLICATE_MAX_PAGES - 1 }, (_, i) => ({ id: crypto.randomUUID(), file: crypto.randomUUID(), i }));
+    for (let at = 0; at < kids.length; at += 250) {
+      const part = kids.slice(at, at + 250).map((k) => ({
+        ...k, json: JSON.stringify([{ id: 'b', type: 'image', props: { url: `/api/files/${k.id}/${k.file}`, name: 'r.png' }, children: [] }]),
+      }));
+      await e.DB.batch([
+        e.DB.prepare(
+          `INSERT INTO pages (id, parent_id, parent_kind, space_kind, space_id, acl_id, title, search_title, search_body, created_by, created_at, edited_by, edited_at, position, content_json, content_md, content_text)
+           SELECT j.value ->> '$.id', ?1, 'page', r.space_kind, r.space_id, r.acl_id, 'Sayfa ' || (j.value ->> '$.i'), 'sayfa', 'metin', r.created_by, r.created_at, r.created_by, r.created_at,
+                  'a' || printf('%05d', j.value ->> '$.i'), j.value ->> '$.json', 'metin', 'metin'
+           FROM json_each(?2) j, pages r WHERE r.id = ?1`,
+        ).bind(root, JSON.stringify(part)),
+        e.DB.prepare(
+          `INSERT INTO files (id, page_id, name, mime, size, chunks, created_by, created_at, shard)
+           SELECT j.value ->> '$.file', j.value ->> '$.id', 'r.png', 'image/png', 3, 1, ?2, 0, 0 FROM json_each(?1) j`,
+        ).bind(JSON.stringify(part), ali.id),
+      ]);
+    }
+    await e.DB.prepare('UPDATE pages SET content_json = ?2 WHERE id = ?1')
+      .bind(root, JSON.stringify(kids.map((k) => ({ id: `s${k.i}`, type: 'subpage', props: { pageId: k.id, label: `Sayfa ${k.i}` }, children: [] })))).run();
+    const { written, ms } = await runInDurableObject(ws(), async (inst: Workspace) => {
       const counting = countingDb(e.DB);
       const own = inst as unknown as { env: Env };
       const real = own.env;
       own.env = { ...real, DB: counting.db };
       try {
+        const t0 = Date.now();
         const r = await inst.duplicatePages({ id: ali.id, role: ali.role }, root);
         expect(r.ok).toBe(true);
-        return counting.rowsWritten();
+        return { written: counting.rowsWritten(), ms: Date.now() - t0 };
       } finally {
         own.env = real;
       }
     });
-    console.log(`duplicate of ${DUPLICATE_MAX_PAGES} pages: ${written} rows written`);
+    console.log(`duplicate of ${DUPLICATE_MAX_PAGES} pages with an image each: ${written} rows written, lock held ${ms} ms`);
     expect(written).toBeLessThanOrEqual(10_000);
   });
 });

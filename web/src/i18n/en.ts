@@ -195,6 +195,7 @@ export const en: Messages = {
     file_too_large: 'The file is too large (at most {max} MB).',
     storage_full: 'File storage is full; delete old files or tell the workspace owner.',
     duplicate_too_large: 'Too large to duplicate: at most {max} pages or rows.',
+    duplicate_limited: 'You can duplicate at most {max} times an hour; try again a little later.',
     file_not_found: 'File not found.',
     invalid_file: 'The file couldn’t be uploaded.',
     invalid_file_limit: 'The file limit must be between 1 and 100 MB.',

@@ -5,24 +5,25 @@ import type { Env } from '../env';
 import { room } from '../rooms/page-room';
 import {
   bodyFlagsStatement,
-  bodyStatements,
   copyFiles,
   copyPagesSql,
   FileCopies,
   fileRowStatements,
   filesFitSql,
   placeCopies,
-  readBodies,
+  mediaFilesStatement,
   removeCopies,
+  rewriteAfter,
   rewriteBody,
   subPagesStatement,
+  visibleFilesStatement,
   type DuplicateLimits,
   type DuplicateStats,
   type SubRow,
 } from '../pages/duplicate';
 import { parentItemOf, type CachedRow, type DbCache } from './cache';
 import { ok, refuse, type DbResult } from './result';
-import { aclRanksStatement, commit, complete, ranksOf, read, reconcile, reconcileSets, stageMirrors, type RowsCtx, type Txn } from './rows';
+import { aclRanksStatement, commit, complete, prefetchMirrors, ranksOf, read, reconcileSets, stageMirrors, type RowsCtx, type Txn } from './rows';
 import { chunks } from './schema-ops';
 import type { Caller } from './stub';
 
@@ -39,7 +40,8 @@ import type { Caller } from './stub';
 //   a parent item goes to the trash with its sub-item descendants under one `trashed_at` stamp
 //   (those the caller may trash: `edit_content`, a locked one `full`; the rest stay, with what is
 //   under them); a restore brings back the rows trashed with that stamp in its sub-item subtree.
-//   Pages under those rows go and come back with them. The DO then catches up (rows.ts `reconcile`).
+//   Pages under those rows go and come back with them. The DO then catches up (rows.ts `reconcile`,
+//   in Workspace.afterBypass).
 
 const EDIT_CONTENT = rankOf('edit_content');
 const FULL = rankOf('full');
@@ -133,35 +135,30 @@ export async function duplicateRow(
   const [subRes, flagsRes] = await d1.batch([subPagesStatement(d1, by, rows, limits.maxPages - rows.length), bodyFlagsStatement(d1, rows)]);
   const pages = (subRes?.results ?? []) as SubRow[];
   if (rows.length + pages.length > limits.maxPages) return refuse(413, 'duplicate_too_large', { max: limits.maxPages });
-  const flags = new Map(((flagsRes?.results ?? []) as { id: string; rewrite: number; body_bytes: number }[]).map((f) => [f.id, f]));
+  const flags = new Map(((flagsRes?.results ?? []) as { id: string; rewrite: number; json_bytes: number; body_bytes: number }[]).map((f) => [f.id, f]));
+  const bodyBytes = [...flags.values()].reduce((n, f) => n + f.body_bytes, 0) + pages.reduce((n, p) => n + p.body_bytes, 0);
+  if (bodyBytes > limits.bodyBytes) return refuse(413, 'duplicate_too_large', { max: limits.maxPages });
   const map = new Map<string, string>([...rows, ...pages.map((p) => p.id)].map((id) => [id, crypto.randomUUID()]));
+  // Files: icons, covers, `files` values and media blocks (P4-R73 M2), only of pages the caller may read (C2).
   const files = new FileCopies();
   for (const id of rows) {
     const r = db.rows.get(id)!;
     files.noteRef(map.get(id)!, r.icon);
-    files.noteText(map.get(id)!, JSON.stringify(r.values));
+    files.noteFilesValues(map.get(id)!, r.values);
   }
   for (const p of pages) {
     files.noteRef(map.get(p.id)!, p.icon);
     files.noteRef(map.get(p.id)!, p.cover);
   }
-  const toRead = [
-    ...rows.filter((id) => flags.get(id)?.rewrite).map((id) => ({ id, bytes: flags.get(id)!.body_bytes })),
-    ...pages.filter((p) => p.rewrite).map((p) => ({ id: p.id, bytes: p.body_bytes })),
+  const rewrite = [
+    ...rows.filter((id) => flags.get(id)?.rewrite).map((id) => ({ id, bytes: flags.get(id)!.json_bytes })),
+    ...pages.filter((p) => p.rewrite).map((p) => ({ id: p.id, bytes: p.json_bytes })),
   ];
-  const bodies = await readBodies(d1, toRead, limits);
-  if (bodies === 'too_large') return refuse(413, 'duplicate_too_large', { max: limits.maxPages });
-  if (opts.stats) opts.stats.bodiesRead = [...bodies.keys()];
-  for (const [id, json] of bodies) files.noteText(map.get(id)!, json);
-  if (files.ids().length) {
-    const res = await d1.prepare(`SELECT id, page_id, size, shard FROM files WHERE id IN (SELECT value FROM json_each(?1))`).bind(JSON.stringify(files.ids())).all<{ id: string; page_id: string; size: number; shard: number }>();
-    files.rows = new Map(res.results.map((r) => [r.id, r]));
-  }
-  const newBodies = new Map<string, { json: string; md: string }>();
-  for (const [id, json] of bodies) {
-    const to = map.get(id)!;
-    const r = rewriteBody(json, map, (url) => files.url(to, url));
-    if (r) newBodies.set(to, r);
+  const [own, media] = await d1.batch([visibleFilesStatement(d1, by, files.ids()), mediaFilesStatement(d1, by, rewrite.map((x) => x.id))]);
+  files.addRows((own?.results ?? []) as { id: string; page_id: string; size: number; shard: number }[]);
+  for (const r of (media?.results ?? []) as { src: string; id: string; page_id: string; size: number; shard: number }[]) {
+    files.note(map.get(r.src)!, r.page_id, r.id);
+    files.addRows([r]);
   }
 
   // The new rows, right after the original, in tree order.
@@ -196,7 +193,9 @@ export async function duplicateRow(
     relations.push({ id: to, changes });
   }
   if (uidProp) txn.uid.set(dbId, nextNum);
-  for (const r of relations) if (r.changes.length) await stageMirrors(ctx, txn, r.id, r.changes);
+  // Partners not cached (in the trash, purged since) are read once for all (P4-R73 I1).
+  const known = await prefetchMirrors(ctx, txn, relations.flatMap((r) => r.changes.flatMap((c) => c.after)));
+  for (const r of relations) if (r.changes.length) await stageMirrors(ctx, txn, r.id, r.changes, known);
 
   // The pages under the rows, copied D1-side after them.
   const entries: [string, Record<string, unknown>][] = pages.map((p) => {
@@ -225,7 +224,6 @@ export async function duplicateRow(
     ...(Object.keys(custom).length
       ? [d1.prepare(`INSERT INTO acl_grants (acl_id, principal, level) SELECT 'c:' || j.value, g.principal, g.level FROM json_each(?1) j JOIN acl_grants g ON g.acl_id = 'c:' || j.key WHERE ${mark}`).bind(JSON.stringify(custom))]
       : []),
-    ...bodyStatements(d1, newBodies, mark),
     ...fileRowStatements(d1, by, now, placed, mark),
     ...(pages.length
       ? [d1.prepare(insertChangesSql(`SELECT p.id AS page_id, 'create' AS kind, p.acl_id, ?2 AS actor_id, ?3 AS at FROM pages p WHERE p.id IN (SELECT value FROM json_each(?1))`, by))
@@ -244,6 +242,8 @@ export async function duplicateRow(
     await removeCopies(env, placed.map((c) => c.shard), newPages);
     return out;
   }
+  // Written: the bodies that name copied children or files follow, chunked (P4-R73 I3).
+  await rewriteAfter(d1, rewrite.map((x) => ({ ...x, to: map.get(x.id)! })), (to, json) => rewriteBody(json, map, (url) => files.url(to, url)), limits.readBytes, opts.stats);
   return ok({ page: out.value.pages[0] ?? 'null', db: dbId });
 }
 
@@ -310,9 +310,18 @@ export async function trashRow(ctx: RowsCtx, by: Caller, rowId: string): Promise
   let below: string[] = [];
   if (db?.schema.sub_items) {
     const acls = [...new Set([...db.rows.values()].map((r) => r.acl_id))];
-    const ranks = ranksOf(acls, (await d1.batch([aclRanksStatement(d1, by, acls)]))[0]);
-    // A locked one below full is left by the write's guard (rowRightSql), with what is under it in the tree.
-    below = subItems(db, rowId, (r) => (ranks.get(r.acl_id) ?? 0) >= EDIT_CONTENT);
+    const [rankRes, lockedRes] = await d1.batch([
+      aclRanksStatement(d1, by, acls),
+      d1.prepare(`SELECT id FROM pages WHERE parent_id = ?1 AND kind = 'row' AND locked = 1 AND trashed_at IS NULL`).bind(dbId),
+    ]);
+    const ranks = ranksOf(acls, rankRes);
+    const locked = new Set(((lockedRes?.results ?? []) as { id: string }[]).map((r) => r.id));
+    // One the caller may not trash (below edit_content, or locked below full) stays, and so does
+    // everything under it in the tree (P4-R73 M3: its own restore could not reach them otherwise).
+    below = subItems(db, rowId, (r) => {
+      const rank = ranks.get(r.acl_id) ?? 0;
+      return rank >= EDIT_CONTENT && (!locked.has(r.id) || rank >= FULL);
+    });
   }
   const now = Date.now();
   const all = JSON.stringify([rowId, ...below]);
@@ -332,7 +341,7 @@ export async function trashRow(ctx: RowsCtx, by: Caller, rowId: string): Promise
     bumpSeq(d1),
   ]);
   if ((first?.meta.changes ?? 0) === 0) return refuse(409, 'page_conflict');
-  await reconcile(ctx, [dbId], by);
+  // Written: the DO recomputes what read these rows (Workspace.afterBypass; a failure there is pending, P4-R73 I2).
   return ok({ db: dbId });
 }
 
@@ -425,6 +434,6 @@ export async function restoreRow(ctx: RowsCtx, by: Caller, rowId: string): Promi
     bumpSeq(d1),
   ]);
   if ((first?.meta.changes ?? 0) === 0) return refuse(409, 'page_conflict');
-  await reconcile(ctx, [dbId], by);
+  // Written: the DO recomputes what read these rows (Workspace.afterBypass; a failure there is pending, P4-R73 I2).
   return ok({ db: dbId });
 }

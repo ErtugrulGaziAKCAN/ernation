@@ -87,7 +87,7 @@ test('duplicating a subpage block creates a page copy', async () => {
   await open(parent);
   const subs = bodyOf(owner).locator('.bn-block-content[data-content-type="subpage"]');
   await expect(subs).toHaveCount(1);
-  // The block menu's "Çoğalt" (⌘D's own action, editor-keys.ts `duplicateBlock`) on the subpage block.
+  // The block menu's "Çoğalt" on the subpage block.
   await subs.first().hover();
   const handle = owner.locator('.bn-side-menu .ern-side-handle');
   await expect(handle).toBeVisible();
@@ -104,4 +104,29 @@ test('duplicating a subpage block creates a page copy', async () => {
   await owner.keyboard.press('ArrowRight');
   await expect(parentRow.locator('[data-testid="page-row"][data-title="Çocuk sayfa"]')).toHaveCount(2);
   expect(await parentRow.locator('[data-testid="page-row"][data-title="Çocuk sayfa"]').evaluateAll((els) => els.map((el) => el.getAttribute('data-page-id')).sort())).toEqual([...ids].sort());
+});
+
+test('⌘D on a selected subpage block copies its page (P4-R73 M7)', async () => {
+  const parent = await newPage('Kısayol sayfası');
+  const kid = (await apiIn<{ page: { id: string } }>(owner, 'POST', '/api/pages', { parent: { kind: 'page', id: parent }, title: 'Kısayol çocuğu', subpage_block: false })).page.id;
+  await apiIn(owner, 'PUT', `/api/pages/${parent}/content`, {
+    mode: 'replace',
+    blocks: [{ type: 'paragraph', content: [{ type: 'text', text: 'Üstteki satır', styles: {} }] }, { type: 'subpage', props: { pageId: kid, label: 'Kısayol çocuğu' } }],
+  });
+  await open(parent);
+  const subs = bodyOf(owner).locator('.bn-block-content[data-content-type="subpage"]');
+  await expect(subs).toHaveCount(1);
+  // The caret in the line above, Esc selects that block, ↓ selects the subpage block, ⌘D.
+  await bodyOf(owner).getByText('Üstteki satır').click();
+  await owner.keyboard.press('End');
+  await owner.keyboard.press('Escape');
+  await owner.keyboard.press('ArrowDown');
+  await expect(bodyOf(owner).locator('.ern-block-selected .bn-block-content[data-content-type="subpage"]')).toHaveCount(1);
+  await owner.keyboard.press('ControlOrMeta+d');
+  await expect(subs).toHaveCount(2);
+  const ids = await subs.evaluateAll((els) => els.map((el) => el.getAttribute('data-page-id')));
+  expect(ids[0]).toBe(kid);
+  expect(ids[1]).not.toBe(kid);
+  const copy = await apiIn<{ page: { title: string; parent_id: string } }>(owner, 'GET', `/api/pages/${ids[1]}`);
+  expect(copy.page).toMatchObject({ title: 'Kısayol çocuğu', parent_id: parent });
 });

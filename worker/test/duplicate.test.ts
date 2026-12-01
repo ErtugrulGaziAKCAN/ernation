@@ -1,6 +1,7 @@
-import { env, SELF } from 'cloudflare:test';
+import { env, runInDurableObject, SELF } from 'cloudflare:test';
 import type { Level, Schema } from '@ernation/shared';
-import { beforeAll, describe, expect, it, vi } from 'vitest';
+import { beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import type { Workspace } from '../src/databases/workspace-do';
 import type { Env } from '../src/env';
 import { Files } from '../src/files/files-do';
 import { bootstrapOwner, createTeamspace, insertPage, newUser, ORIGIN, send, type Who } from './helpers';
@@ -23,6 +24,9 @@ beforeAll(async () => {
   can = await newUser(owner, 'can@vtcogalt.test', 'member');
   ts = await createTeamspace(owner, 'VT çoğaltma', 'closed');
 });
+const ws = () => e.WORKSPACE.get(e.WORKSPACE.idFromName('workspace'));
+// The hourly duplicate limit (P4-R73 I4) is page-duplicate.test.ts's: every test here starts with none made.
+beforeEach(() => runInDurableObject(ws(), (_inst: Workspace, state) => void state.storage.sql.exec('DELETE FROM duplicate_log')));
 
 async function pageFor(grants: [Who, Level][]): Promise<string> {
   const id = await insertPage({ title: 'Üst', createdBy: owner.id, teamspace: ts });
@@ -159,6 +163,34 @@ describe('duplicating a database', () => {
     }
   });
 
+  it('a formula recompute that fails after the copy is written answers 201 and is retried (P4-R73 I2)', async () => {
+    const top = await pageFor([[ali, 'full']]);
+    const { id: db, schema } = await newDb(top, 'Formüllü', [{ name: 'N', type: 'number' }]);
+    await ops(db, [{ op: 'add', property: { name: 'Kat', type: 'formula', config: { expression: 'prop("N") * 2' } } }]);
+    await rows(db, [{ title: 'A', values: { [pid(schema, 'N')]: 2 } }]);
+    const out = await runInDurableObject(ws(), async (inst: Workspace, state) => {
+      type Patched = { recompute: (...x: unknown[]) => unknown; real?: (...x: unknown[]) => unknown };
+      const c = inst.computer as unknown as Patched;
+      c.real = c.recompute;
+      c.recompute = () => {
+        throw new Error('recompute down');
+      };
+      const spy = vi.spyOn(console, 'error').mockImplementation(() => {});
+      try {
+        const r = await inst.duplicatePages({ id: ali.id, role: ali.role }, db, { database: true });
+        return { r, pending: await state.storage.get<string[]>('pending_recompute') };
+      } finally {
+        c.recompute = c.real!;
+        spy.mockRestore();
+        await state.storage.delete(['pending_recompute', 'pending_recompute_tries', 'pending_recompute_at']);
+      }
+    });
+    expect(out.r.ok).toBe(true);
+    const copy = JSON.parse((out.r as { value: string }).value).page.id as string;
+    expect(out.pending).toEqual([copy]);
+    expect(await rowsOf(copy)).toHaveLength(1);
+  });
+
   it('a viewer of the parent cannot duplicate (403)', async () => {
     const top = await pageFor([[ali, 'full'], [can, 'view']]);
     const { id: db } = await newDb(top, 'Salt okunur');
@@ -216,6 +248,18 @@ describe('sub-items (parity "Alt öğe işlemleri", P4-R14)', () => {
     for (const r of [t.p, t.c1, t.c2, t.g]) expect((await pageRow(r.id)).trashed_at).toBeNull();
     const back = await json(await send('POST', `/api/databases/${t.db}/query`, ali, {}));
     expect(back.rows).toHaveLength(5);
+  });
+
+  it('a locked sub-item the caller may not trash keeps its whole subtree out of the trash (P4-R73 M3)', async () => {
+    const top = await pageFor([[ali, 'full'], [bea, 'edit_content']]);
+    const t = await tree(top);
+    expect((await send('PATCH', `/api/pages/${t.c1.id}`, ali, { locked: true })).status).toBe(200);
+    expect((await send('DELETE', `/api/pages/${t.p.id}`, bea)).status).toBe(200);
+    expect((await pageRow(t.p.id)).trashed_at).not.toBeNull();
+    expect((await pageRow(t.c2.id)).trashed_at).not.toBeNull();
+    // C1 is locked (bea is below full): it stays, and so does its sub-item G.
+    expect((await pageRow(t.c1.id)).trashed_at).toBeNull();
+    expect((await pageRow(t.g.id)).trashed_at).toBeNull();
   });
 
   it('an edit_content member trashes and restores a parent item with its sub-items (P4-R14)', async () => {

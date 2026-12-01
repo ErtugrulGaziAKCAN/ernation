@@ -16,7 +16,6 @@ import { addToShardsSql, FILES_MAX_SHARDS, FILES_SHARD_BYTES, filesQuotaSql, mar
 import { appendSubpages } from '../content/content';
 import { room } from '../rooms/page-room';
 import type { RowsCtx } from '../databases/rows';
-import { reconcile } from '../databases/rows';
 import { ok, refuse, type DbResult } from '../databases/result';
 import { chunks } from '../databases/schema-ops';
 import type { Caller } from '../databases/stub';
@@ -49,31 +48,42 @@ import { teamspaceWriteSql } from './write';
 
 /**
  * Pages (rows included) one duplicate copies at most: the largest measured count whose writes stay
- * at or under 10,000 D1 rows (P4-R21; spec §12, worker/test/page-duplicate.test.ts).
+ * at or under 10,000 D1 rows with a body to rewrite and a file on every page (P4-R21, P4-R73 I4;
+ * spec §12, worker/test/page-duplicate.test.ts).
  */
-export const DUPLICATE_MAX_PAGES = 1000;
-/** Files on a full shard a duplicate streams to another shard at most (each one is a Files read and write, P4-R12). */
-export const DUPLICATE_MAX_STREAMED_FILES = 10;
-/** Bodies to rewrite a duplicate reads into the DO at most. */
-export const DUPLICATE_REWRITE_BYTES = 50 * 1024 * 1024;
-/** One read of bodies to rewrite holds at most this much. */
-export const DUPLICATE_READ_BYTES = 20 * 1024 * 1024;
+export const DUPLICATE_MAX_PAGES = 750;
+/** Files on a full shard a duplicate streams to another shard at most (each is a Files read and write; P4-R12, P4-R73 I5). */
+export const DUPLICATE_MAX_STREAMED_FILES = 5;
+/** Body bytes (every copied body column, UTF-8) one duplicate adds to D1 at most (P4-R73 I4). */
+export const DUPLICATE_BODY_BYTES = 20 * 1024 * 1024;
+/**
+ * Body text the DO holds at once while rewriting (P4-R73 I3): one read of sources (at most
+ * DUPLICATE_READ_BYTES of JSON) and their rewritten JSON and markdown, released before the next.
+ */
+export const DUPLICATE_HELD_BYTES = 16 * 1024 * 1024;
+/** One read of bodies to rewrite: a quarter of the held budget (sources, plus about as much JSON and markdown out). */
+export const DUPLICATE_READ_BYTES = DUPLICATE_HELD_BYTES / 4;
+/** Duplicates a person may make in an hour (P4-R73 I4: one at the cap writes ~9 % of a day's D1 rows). */
+export const DUPLICATES_PER_HOUR = 10;
 /** One write statement's JSON (a D1 value holds 2 MB). */
 const WRITE_JSON = 1_400_000;
 
-export type DuplicateLimits = { maxPages: number; rewriteBytes: number; readBytes: number; streamedFiles: number };
+export type DuplicateLimits = { maxPages: number; bodyBytes: number; readBytes: number; streamedFiles: number };
 export const duplicateLimits = (): DuplicateLimits => ({
-  maxPages: DUPLICATE_MAX_PAGES, rewriteBytes: DUPLICATE_REWRITE_BYTES, readBytes: DUPLICATE_READ_BYTES, streamedFiles: DUPLICATE_MAX_STREAMED_FILES,
+  maxPages: DUPLICATE_MAX_PAGES, bodyBytes: DUPLICATE_BODY_BYTES, readBytes: DUPLICATE_READ_BYTES, streamedFiles: DUPLICATE_MAX_STREAMED_FILES,
 });
 /** What the last duplicate read into the DO (tests: only bodies to rewrite, P4-R21). */
 export type DuplicateStats = { bodiesRead: string[] };
 
 const EDIT = rankOf('edit');
 const UUID_RE = '[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}';
-const FILE_URL = new RegExp(`/api/files/(${UUID_RE})/(${UUID_RE})`, 'g');
 const FILE_URL_ONE = new RegExp(`^/api/files/(${UUID_RE})/(${UUID_RE})$`);
 const FILE_REF = new RegExp(`^file:(${UUID_RE})/(${UUID_RE})$`);
 const MEDIA = new Set(['image', 'video', 'audio', 'file', 'pdf']);
+/** A page's body sizes (alias `p`): its JSON (what a rewrite reads) and every body column a copy writes (I4's budget). */
+const BODY_SQL = `COALESCE(length(CAST(p.content_json AS BLOB)), 0) AS json_bytes,
+  COALESCE(length(CAST(p.content_json AS BLOB)), 0) + COALESCE(length(CAST(p.content_md AS BLOB)), 0) + length(CAST(p.content_text AS BLOB))
+    + COALESCE(length(CAST(p.search_body AS BLOB)), 0) AS body_bytes`;
 /** SQL true when page `p`'s body may need rewriting in a copy: it holds a subpage block or a file address. */
 const REWRITE_SQL = (p: string) => `(${p}.content_json LIKE '%"subpage"%' OR ${p}.content_json LIKE '%/api/files/%')`;
 
@@ -84,8 +94,11 @@ type FileRow = { id: string; page_id: string; size: number; shard: number };
 export type FileCopy = { from: string; to: string; page: string; size: number; source: number; shard: number };
 
 /**
- * The files a duplicate copies: each (new page, file) a copied page uses gets one new file id. A
- * reference whose file row is missing (purged) keeps its old address (`url` gives null).
+ * The files a duplicate copies: each (new page, file) a copied page uses through a media block
+ * (file, image, video, audio, pdf), a `files` value, a `file:` icon or cover gets one new file id
+ * (P4-R73 M2). Only files of pages the caller may read are copied (P4-R73 C2, as POST
+ * /api/files/copy): `rows` holds only those. Any other reference, and one whose file row is gone,
+ * keeps its old address (`url` gives null): a link, never a copy.
  */
 export class FileCopies {
   private readonly refs = new Map<string, { page: string; fromPage: string; from: string; to: string }>();
@@ -99,10 +112,20 @@ export class FileCopies {
     const k = `${page}/${from}`;
     if (!this.refs.has(k)) this.refs.set(k, { page, fromPage, from, to: crypto.randomUUID() });
   }
-  /** Every file address in `text` used by new page `page`. */
-  noteText(page: string, text: string | null | undefined): void {
-    if (!text || !text.includes('/api/files/')) return;
-    for (const m of text.matchAll(FILE_URL)) this.note(page, m[1]!, m[2]!);
+  /** The files a row's `files` values name (arrays of `{ name, url }`; P4-R73 M2: nothing else of its values counts). */
+  noteFilesValues(page: string, values: Record<string, unknown>): void {
+    for (const v of Object.values(values)) {
+      if (!Array.isArray(v)) continue;
+      for (const f of v) {
+        if (!f || typeof f !== 'object' || typeof (f as { name?: unknown }).name !== 'string') continue;
+        const m = FILE_URL_ONE.exec(String((f as { url?: unknown }).url));
+        if (m) this.note(page, m[1]!, m[2]!);
+      }
+    }
+  }
+  /** File rows the caller may read (visibleFilesStatement / mediaFilesStatement): only these are copied. */
+  addRows(rows: FileRow[]): void {
+    for (const r of rows) this.rows.set(r.id, r);
   }
   noteRef(page: string, ref: string | null): void {
     const m = ref ? FILE_REF.exec(ref) : null;
@@ -136,6 +159,34 @@ export class FileCopies {
 }
 
 type ShardRow = { shard: number; bytes: number; full_bytes: number | null };
+
+/** The rows of files `ids` whose page the caller may read (?2), trashed pages included (as a download). */
+export function visibleFilesStatement(d1: D1Database, by: Caller, ids: string[]): D1PreparedStatement {
+  return d1
+    .prepare(
+      `SELECT f.id, f.page_id, f.size, f.shard FROM files f JOIN pages fp ON fp.id = f.page_id JOIN (${myAclsSql('?2')}) v ON v.acl_id = fp.acl_id
+       WHERE f.id IN (SELECT value FROM json_each(?1))`,
+    )
+    .bind(JSON.stringify(ids), by.id);
+}
+
+/**
+ * The files the media blocks (file, image, video, audio, pdf) of pages `ids` name, read D1-side
+ * (json_tree: no body enters the DO for this), with the page whose body names each (`src`); only
+ * files of pages the caller may read.
+ */
+export function mediaFilesStatement(d1: D1Database, by: Caller, ids: string[]): D1PreparedStatement {
+  return d1
+    .prepare(
+      `SELECT p.id AS src, f.id, f.page_id, f.size, f.shard
+       FROM pages p, json_tree(CASE WHEN json_valid(p.content_json) THEN p.content_json ELSE '[]' END) t
+         JOIN files f ON f.id = substr(t.value, 49, 36) AND f.page_id = substr(t.value, 12, 36)
+         JOIN pages fp ON fp.id = f.page_id JOIN (${myAclsSql('?2')}) v ON v.acl_id = fp.acl_id
+       WHERE p.id IN (SELECT value FROM json_each(?1)) AND t.key = 'url' AND t.type = 'text' AND t.value LIKE '/api/files/%' AND length(t.value) = 84
+         AND json_extract(p.content_json, substr(t.path, 1, length(t.path) - 6) || '.type') IN ('image', 'video', 'audio', 'file', 'pdf')`,
+    )
+    .bind(JSON.stringify(ids), by.id);
+}
 
 /**
  * Where each copy goes (P4-R12): its source shard while that has room (`full_bytes` NULL and
@@ -223,7 +274,11 @@ export async function copyFiles(env: Env, d1: D1Database, copies: FileCopy[], ne
 
 /** Deletes every chunk the duplicate wrote (its new pages' files) on the shards it used. */
 export async function removeCopies(env: Env, shards: Iterable<number>, newPages: string[]): Promise<void> {
-  await Promise.allSettled([...new Set(shards)].map((n) => filesStub(env, n).deleteForPages(newPages)));
+  const list = [...new Set(shards)];
+  const done = await Promise.allSettled(list.map((n) => filesStub(env, n).deleteForPages(newPages)));
+  // Chunks of pages that never reached D1: no purge will find them. Logged so they can be removed by hand.
+  const left = list.filter((_, i) => done[i]!.status === 'rejected');
+  if (left.length) console.error(JSON.stringify({ event: 'DUPLICATE_ORPHAN_CHUNKS', shards: left, pages: newPages }));
 }
 
 /** The statements that reserve and record the copies' `files` rows (after the pages, under `mark`). */
@@ -319,40 +374,57 @@ export function bodyStatements(d1: D1Database, bodies: Map<string, { json: strin
   return out;
 }
 
-/** Reads the bodies of `ids` (each `bytes` long) in reads of at most `limit` bytes; null when over `total`. */
-export async function readBodies(
+/**
+ * After the copies are written (P4-R73 I3): their bodies that hold a subpage block or a file address
+ * are read in reads of at most `readBytes` of JSON, rewritten (`rewriteBody`) and written back, one
+ * read at a time, so at most DUPLICATE_HELD_BYTES of body text is held; each read's write rides in
+ * the batch of the next read. `items`: source page, its copy, its JSON size. A failure leaves the
+ * rest pointing at the originals (links that still work) and is logged; the duplicate stands.
+ */
+export async function rewriteAfter(
   d1: D1Database,
-  ids: { id: string; bytes: number }[],
-  limits: { readBytes: number; rewriteBytes: number },
-): Promise<Map<string, string | null> | 'too_large'> {
-  const out = new Map<string, string | null>();
-  if (ids.reduce((n, x) => n + x.bytes, 0) > limits.rewriteBytes) return 'too_large';
-  const groups: string[][] = [];
+  items: { id: string; to: string; bytes: number }[],
+  rewrite: (to: string, json: string | null) => { json: string; md: string } | null,
+  readBytes: number,
+  stats?: DuplicateStats,
+): Promise<void> {
+  const groups: { id: string; to: string }[][] = [];
   let size = 0;
-  for (const x of ids) {
-    if (!groups.length || size + x.bytes > limits.readBytes) {
+  for (const x of items) {
+    if (!groups.length || size + x.bytes > readBytes) {
       groups.push([]);
       size = 0;
     }
-    groups[groups.length - 1]!.push(x.id);
+    groups[groups.length - 1]!.push(x);
     size += x.bytes;
   }
-  for (const g of groups) {
+  const read = (g: { id: string }[]) =>
     // Only a body that (still) holds a subpage block or a file address leaves D1.
-    const r = await d1
-      .prepare(`SELECT id, content_json FROM pages WHERE id IN (SELECT value FROM json_each(?1)) AND ${REWRITE_SQL('pages')}`)
-      .bind(JSON.stringify(g))
-      .all<{ id: string; content_json: string | null }>();
-    for (const row of r.results) out.set(row.id, row.content_json);
+    d1.prepare(`SELECT id, content_json FROM pages WHERE id IN (SELECT value FROM json_each(?1)) AND ${REWRITE_SQL('pages')}`).bind(JSON.stringify(g.map((x) => x.id)));
+  let pending: D1PreparedStatement[] = [];
+  try {
+    for (const g of groups) {
+      const res = await d1.batch([...pending, read(g)]);
+      const to = new Map(g.map((x) => [x.id, x.to]));
+      const out = new Map<string, { json: string; md: string }>();
+      for (const row of (res.at(-1)?.results ?? []) as { id: string; content_json: string | null }[]) {
+        stats?.bodiesRead.push(row.id);
+        const r = rewrite(to.get(row.id)!, row.content_json);
+        if (r) out.set(to.get(row.id)!, r);
+      }
+      pending = bodyStatements(d1, out, '1');
+    }
+    if (pending.length) await d1.batch(pending);
+  } catch (e) {
+    console.error(JSON.stringify({ event: 'DUPLICATE_REWRITE_INCOMPLETE', pages: items.map((x) => x.to), error: String(e) }));
   }
-  return out;
 }
 
 // --- page duplicate ---------------------------------------------------------------------------------
 
 export type SubRow = {
   id: string; parent_id: string; parent_kind: string; kind: 'page' | 'database' | 'row'; acl_id: string; perm_custom: number;
-  icon: string | null; cover: string | null; props: string | null; rewrite: number; body_bytes: number; depth: number;
+  icon: string | null; cover: string | null; props: string | null; rewrite: number; json_bytes: number; body_bytes: number; depth: number;
 };
 type RootRow = { id: string; kind: string; parent_id: string; parent_kind: string; trashed_at: number | null; r: number; can: number; prev: string | null; next: string | null; title: string };
 
@@ -385,7 +457,7 @@ function readStatements(d1: D1Database, by: Caller, rootId: string, after: strin
          WHERE +c.trashed_at IS NULL AND +c.acl_id IN (SELECT acl_id FROM vis))
        SELECT p.id, p.parent_id, p.parent_kind, p.kind, p.acl_id, p.perm_custom, p.icon, p.cover, p.props, sub.depth,
          ${REWRITE_SQL('p')} AS rewrite,
-         COALESCE(length(CAST(p.content_json AS BLOB)), 0) AS body_bytes
+         ${BODY_SQL}
        FROM sub JOIN pages p ON p.id = sub.id ORDER BY sub.depth LIMIT ?3`,
     ).bind(rootId, by.id, max + 1),
   ];
@@ -404,14 +476,14 @@ export function subPagesStatement(d1: D1Database, by: Caller, rows: string[], ma
        UNION ALL SELECT c.id, sub.depth + 1 FROM sub JOIN pages c ON c.parent_id = sub.id AND +c.parent_kind IN ('page', 'database')
        WHERE +c.trashed_at IS NULL AND +c.acl_id IN (SELECT acl_id FROM vis))
      SELECT p.id, p.parent_id, p.parent_kind, p.kind, p.acl_id, p.perm_custom, p.icon, p.cover, p.props, sub.depth,
-       ${REWRITE_SQL('p')} AS rewrite, COALESCE(length(CAST(p.content_json AS BLOB)), 0) AS body_bytes
+       ${REWRITE_SQL('p')} AS rewrite, ${BODY_SQL}
      FROM sub JOIN pages p ON p.id = sub.id ORDER BY sub.depth LIMIT ?3`,
   ).bind(JSON.stringify(rows), by.id, max + 1);
 }
 
 /** Rows' body flags (as SubRow's): whether a copy must rewrite them, and their size. */
 export function bodyFlagsStatement(d1: D1Database, ids: string[]): D1PreparedStatement {
-  return d1.prepare(`SELECT p.id, ${REWRITE_SQL('p')} AS rewrite, COALESCE(length(CAST(p.content_json AS BLOB)), 0) AS body_bytes FROM pages p WHERE p.id IN (SELECT value FROM json_each(?1))`).bind(JSON.stringify(ids));
+  return d1.prepare(`SELECT p.id, ${REWRITE_SQL('p')} AS rewrite, ${BODY_SQL} FROM pages p WHERE p.id IN (SELECT value FROM json_each(?1))`).bind(JSON.stringify(ids));
 }
 
 /** A database's schema as its copy has it: self relations on the copy, other relations one-way, no unique-ID prefix. */
@@ -487,9 +559,18 @@ export type DuplicateOut = { page: string; kind: string; parent: { kind: string;
  * Workspace.duplicatePages: a copy of page or database `rootId` (see the header). `title`: another
  * title for the copy (a database's duplicate may send one); `after`: a sibling the copy goes after
  * (default: the original). A row answers `{ row: true }` (rows duplicate through the database,
- * databases/duplicate.ts). D1 calls: the read, the bodies to rewrite (when any, ≤ 3), the page and
- * file rows of other pages' files (when any), the write; then the room flush and the Files calls.
+ * databases/duplicate.ts). D1 calls: the read, the schemas, visibility and file rows, the write, then
+ * the bodies to rewrite (≤ 6, `rewriteAfter`); besides, the room flush and the Files calls.
  */
+const parseValues = (text: string | null): Record<string, unknown> => {
+  try {
+    const v = JSON.parse(text ?? '{}') as unknown;
+    return v && typeof v === 'object' && !Array.isArray(v) ? (v as Record<string, unknown>) : {};
+  } catch {
+    return {};
+  }
+};
+
 export async function duplicatePages(
   ctx: RowsCtx,
   env: Env,
@@ -509,6 +590,7 @@ export async function duplicatePages(
   if (opts.after != null && root.prev === null) return refuse(400, 'invalid_position');
   const sub = (subRes?.results ?? []) as SubRow[];
   if (sub.length > limits.maxPages) return refuse(413, 'duplicate_too_large', { max: limits.maxPages });
+  if (sub.reduce((n, p) => n + p.body_bytes, 0) > limits.bodyBytes) return refuse(413, 'duplicate_too_large', { max: limits.maxPages });
   const title = opts.title === undefined ? null : opts.title.trim() === '' ? '' : opts.title.slice(0, MAX_TITLE);
   // The slot after the original (or `after`).
   const tooLong = (v: string | null) => v !== null && v.length > MAX_POSITION_KEY;
@@ -522,45 +604,35 @@ export async function duplicatePages(
   const map = new Map<string, string>(sub.map((p) => [p.id, crypto.randomUUID()]));
   const newRoot = map.get(rootId)!;
   const files = new FileCopies();
-  // Rows' values and icons/covers name their files here; bodies after they are read.
+  // Icons, covers and rows' `files` values name their files here; media blocks D1-side below.
   for (const p of sub) {
     const to = map.get(p.id)!;
     files.noteRef(to, p.icon);
     files.noteRef(to, p.cover);
-    if (p.kind === 'row') files.noteText(to, p.props);
+    if (p.kind === 'row') files.noteFilesValues(to, parseValues(p.props));
   }
   const dbIds = sub.filter((p) => p.kind === 'database').map((p) => p.id);
   // External relation targets of copied rows: kept only when the caller sees them.
   const externalIds = new Set<string>();
   for (const p of sub) if (p.kind === 'row' && p.props) for (const m of p.props.matchAll(new RegExp(UUID_RE, 'g'))) if (!map.has(m[0])) externalIds.add(m[0]);
+  // Bodies to rewrite: a subpage block or a file address (the root again: its flush may have added one).
+  const rewrite = sub.filter((p) => p.rewrite || p.id === rootId);
   const second = await d1.batch([
     d1.prepare(`SELECT page_id, schema FROM databases WHERE page_id IN (SELECT value FROM json_each(?1))`).bind(JSON.stringify(dbIds)),
     d1.prepare(
       `SELECT p.id FROM pages p JOIN (${myAclsSql('?2')}) v ON v.acl_id = p.acl_id WHERE p.id IN (SELECT value FROM json_each(?1)) AND p.trashed_at IS NULL AND p.kind = 'row'`,
     ).bind(JSON.stringify([...externalIds]), by.id),
     d1.prepare('SELECT shard, bytes, full_bytes FROM file_shards'),
+    visibleFilesStatement(d1, by, files.ids()),
+    mediaFilesStatement(d1, by, rewrite.map((p) => p.id)),
   ]);
   const schemas = new Map(((second[0]?.results ?? []) as { page_id: string; schema: string }[]).map((r) => [r.page_id, JSON.parse(r.schema) as Schema]));
   const seen = new Set(((second[1]?.results ?? []) as { id: string }[]).map((r) => r.id));
   const shards = (second[2]?.results ?? []) as ShardRow[];
-
-  // Bodies to rewrite (a subpage block or a file address), read into the DO; the root again after its flush.
-  const toRead = sub.filter((p) => p.rewrite || p.id === rootId).map((p) => ({ id: p.id, bytes: p.body_bytes }));
-  const bodies = await readBodies(d1, toRead, limits);
-  if (bodies === 'too_large') return refuse(413, 'duplicate_too_large', { max: limits.maxPages });
-  const rewriting = [...bodies];
-  if (opts.stats) opts.stats.bodiesRead = rewriting.map(([id]) => id);
-  for (const [id, json] of rewriting) files.noteText(map.get(id)!, json);
-  const fileIds = files.ids();
-  if (fileIds.length) {
-    const rows = await d1.prepare(`SELECT id, page_id, size, shard FROM files WHERE id IN (SELECT value FROM json_each(?1))`).bind(JSON.stringify(fileIds)).all<FileRow>();
-    files.rows = new Map(rows.results.map((r) => [r.id, r]));
-  }
-  const newBodies = new Map<string, { json: string; md: string }>();
-  for (const [id, json] of rewriting) {
-    const to = map.get(id)!;
-    const r = rewriteBody(json, map, (url) => files.url(to, url));
-    if (r) newBodies.set(to, r);
+  files.addRows((second[3]?.results ?? []) as FileRow[]);
+  for (const r of (second[4]?.results ?? []) as (FileRow & { src: string })[]) {
+    files.note(map.get(r.src)!, r.page_id, r.id);
+    files.addRows([r]);
   }
 
   // The copies' columns that differ from their source.
@@ -626,7 +698,7 @@ export async function duplicatePages(
       ).bind(JSON.stringify(custom)),
     );
   }
-  stmts.push(...bodyStatements(d1, newBodies, MARK), ...fileRowStatements(d1, by, now, placed, MARK));
+  stmts.push(...fileRowStatements(d1, by, now, placed, MARK));
   stmts.push(
     d1.prepare(
       insertChangesSql(
@@ -652,9 +724,10 @@ export async function duplicatePages(
     if (!(out.at(-1)?.results[0] as { fits: number } | undefined)?.fits) return refuse(413, 'storage_full');
     return refuse(409, 'page_conflict');
   }
-  // New databases join the DO's relation edges; their formulas and rollups are computed now.
+  // Written: bodies follow (chunked, P4-R73 I3), then the DO computes the new databases'
+  // formulas and rollups (a failure there is a pending recompute, never a refusal: P4-R73 I2).
+  await rewriteAfter(d1, rewrite.map((p) => ({ id: p.id, to: map.get(p.id)!, bytes: p.json_bytes })), (to, json) => rewriteBody(json, map, (url) => files.url(to, url)), limits.readBytes, opts.stats);
   const newDbs = dbIds.map((id) => map.get(id)!);
   for (const id of dbIds) store.setTargets(map.get(id)!, copySchema(schemas.get(id) ?? { properties: [], sub_items: null }, id, map.get(id)!));
-  if (newDbs.length) await reconcile(ctx, newDbs, by, { all: true });
   return ok({ page, kind: root.kind, parent: { kind: root.parent_kind, id: root.parent_id }, databases: newDbs });
 }

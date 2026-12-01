@@ -5,7 +5,7 @@ import { refreshTree } from '../shell/tree-store';
 import { toast } from '../ui/toast';
 import { OPEN_SOURCE } from './blocks/source-popup';
 import { carryFiles } from '../page/file-copies';
-import { markSubpageLeaving } from './subpage-sync';
+import { isChildOf, markSubpageLeaving } from './subpage-sync';
 import type { ToolbarMenu } from './EditorPopups';
 import type { PastedUrl } from './paste';
 
@@ -111,12 +111,18 @@ export function duplicateBlock(editor: AnyEditor, id: string): string | null {
   return copy?.id ?? null;
 }
 
-/** A subpage block's "Çoğalt": the page's copy, then its block after the original (or at the end, when the original went meanwhile). */
+/**
+ * A subpage block's "Çoğalt": the page's copy, then a block after the original (or at the end, when
+ * the original went meanwhile). In the page's parent the copy's subpage block is written here
+ * (`subpage_block: false`); a subpage block elsewhere is a link (P4-R17 a), so the copy gets its
+ * subpage block in its own parent (the server's) and this page a link to it (P4-R73 M4).
+ */
 async function duplicateSubpage(editor: AnyEditor, blockId: string, pageId: string): Promise<void> {
   toast(messages().rowMenu.duplicating);
+  const inParent = isChildOf(pageId, editorHost(editor)?.pageId);
   try {
-    const page = await api.duplicatePage(pageId, { subpage_block: false });
-    const block = { type: 'subpage', props: { pageId: page.id, label: page.title } };
+    const page = await api.duplicatePage(pageId, inParent ? { subpage_block: false } : {});
+    const block = { type: inParent ? 'subpage' : 'pageLink', props: { pageId: page.id, label: page.title } };
     if (editor.getBlock(blockId)) editor.insertBlocks([block as never], blockId, 'after');
     else editor.insertBlocks([block as never], editor.document[editor.document.length - 1]!, 'after');
     void refreshTree();

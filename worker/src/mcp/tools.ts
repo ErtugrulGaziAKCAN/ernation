@@ -28,7 +28,7 @@ import { LINKED_TYPES, MAX_SCHEMA_OPS, type View } from '../databases/schema-ops
 import { addressesStmt, addressOf, type AddressRow } from '../databases/address';
 import { callerOf, workspace } from '../databases/stub';
 import { createPages, MAX_CREATE, movePage, patchPage, requireLive, restorePage, trashPage, type PageMetaOut } from '../pages/write';
-import { appendCopyBlock, type DuplicateAnswer } from '../pages/duplicate';
+import { appendCopyBlock, DUPLICATE_MAX_PAGES, DUPLICATES_PER_HOUR, type DuplicateAnswer } from '../pages/duplicate';
 import { sendPageMeta } from '../rooms/page-room';
 import { usersJson } from '../users/routes';
 
@@ -1093,7 +1093,7 @@ const duplicateTool: ToolDef<z.ZodObject<{ id: typeof PAGE_ID }>> = {
   name: 'duplicate-page',
   title: 'Duplicate a page',
   description:
-    'Copy a page right after itself with the same title: its body, sub-pages, child databases with their rows, and files. A database copies as a database (two-way relations to other databases become one-way), a row as a row with its sub-items. Needs view on the page and the right to add a page next to it (edit on its parent; a row: edit_content on its database). At most a few thousand pages per copy. / Türkçe: Sayfayı aynı başlıkla hemen yanına kopyalar (gövde, alt sayfalar, alt veritabanları satırlarıyla, dosyalar); veritabanı veritabanı, satır alt öğeleriyle satır olarak kopyalanır.',
+    `Copy a page right after itself with the same title: its body, sub-pages, child databases with their rows, and files. A database copies as a database (two-way relations to other databases become one-way), a row as a row with its sub-items. Needs view on the page and the right to add a page next to it (edit on its parent; a row: edit_content on its database). At most ${DUPLICATE_MAX_PAGES} pages or rows and 20 MB of bodies per copy, ${DUPLICATES_PER_HOUR} copies an hour. / Türkçe: Sayfayı aynı başlıkla hemen yanına kopyalar (gövde, alt sayfalar, alt veritabanları satırlarıyla, dosyalar); veritabanı veritabanı, satır alt öğeleriyle satır olarak kopyalanır; en çok ${DUPLICATE_MAX_PAGES} sayfa ya da satır, saatte ${DUPLICATES_PER_HOUR} kopya.`,
   inputSchema: z.object({ id: PAGE_ID }),
   annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false },
   async run(ctx, { id }) {

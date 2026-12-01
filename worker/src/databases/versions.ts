@@ -8,7 +8,7 @@ import { ROOM_RESET } from '../rooms/page-room';
 import type { RoomTiming } from '../rooms/timing';
 import { parentItemOf, type CachedRow, type DbCache } from './cache';
 import { ok, refuse, type DbResult } from './result';
-import { complete, reconcile, stageMirrors, type RowsCtx, type Txn } from './rows';
+import { complete, prefetchMirrors, stageMirrors, type RowsCtx, type Txn } from './rows';
 import { chunks, type View } from './schema-ops';
 import type { Caller } from './stub';
 
@@ -239,6 +239,8 @@ export async function versionPreview(ctx: RowsCtx, by: Caller, dbId: string, vid
 // --- restore ----------------------------------------------------------------------------------------
 
 export type RestoreCounts = { restored: number; trashed: number; recreated: number; skipped: number };
+/** What restoreDatabase answers: the counts, and the databases whose formulas and rollups the DO recomputes next. */
+export type RestoreOut = RestoreCounts & { recompute: string[] };
 
 const strings = (v: unknown): string[] => (Array.isArray(v) ? v.filter((x): x is string => typeof x === 'string') : []);
 const parseProps = (t: string | null | undefined): Record<string, unknown> => {
@@ -298,7 +300,7 @@ export type RestoreDeps = {
  * POST /api/pages/:id/history/:vid/restore of a database (P4-R15; the Worker checked the lock and
  * the hourly limit). See the header. Answers the counts.
  */
-export async function restoreDatabase(ctx: RowsCtx, deps: RestoreDeps, by: Caller, dbId: string, vid: string): Promise<DbResult<RestoreCounts>> {
+export async function restoreDatabase(ctx: RowsCtx, deps: RestoreDeps, by: Caller, dbId: string, vid: string): Promise<DbResult<RestoreOut>> {
   const { d1, store } = ctx;
   if (!UUID.test(dbId)) return refuse(404, 'page_not_found');
   if (!UUID.test(vid)) return refuse(404, 'version_not_found');
@@ -336,7 +338,8 @@ export async function restoreDatabase(ctx: RowsCtx, deps: RestoreDeps, by: Calle
   const inVersion = new Set(snap.rows.map((r) => r.id));
   // Every row the restorer cannot edit keeps what it holds; a property whose type the version
   // changes would then hold values of another type there (and, into options, show what they hold).
-  const blocked = [...current.values()].some((r) => !editable(r) && (r.trashed_at === null || inVersion.has(r.id)));
+  // Every row counts, in the trash too: brought back later it would hold the old type (P4-R72, P4-R73 M6).
+  const blocked = [...current.values()].some((r) => !editable(r));
   if (blocked) {
     for (const p of schema.properties) {
       const now = db.schema.properties.find((x) => x.id === p.id);
@@ -393,14 +396,17 @@ export async function restoreDatabase(ctx: RowsCtx, deps: RestoreDeps, by: Calle
   counts.trashed = toTrash.length;
 
   // 4. Two-way partners follow every relation the restore changes (in this database and others).
+  //    Partners not in the cache (in the trash, or purged since) are read once for all (P4-R73 I1).
   const relations = schema.properties.filter((p) => p.type === 'relation' && p.config.partner !== null);
-  for (const w of mirrorWork) {
+  const work = mirrorWork.map((w) => {
     const after = txn.staged.get(w.id)!.row.values;
     const changes = relations
       .map((p) => ({ prop: p as PropertyDef, before: strings(w.before[p.id]), after: strings(after[p.id]) }))
       .filter((c) => JSON.stringify(c.before) !== JSON.stringify(c.after));
-    if (changes.length) await stageMirrors(ctx, txn, w.id, changes);
-  }
+    return { id: w.id, changes };
+  });
+  const known = await prefetchMirrors(ctx, txn, work.flatMap((w) => w.changes.flatMap((c) => [...c.before, ...c.after])));
+  for (const w of work) if (w.changes.length) await stageMirrors(ctx, txn, w.id, w.changes, known);
 
   // 5. Nothing refused: the state before the restore becomes a version first, when it changed
   //    since the last one. A purged row's room and files are emptied before it comes back (P4-R18), so the next
@@ -494,6 +500,17 @@ export async function restoreDatabase(ctx: RowsCtx, deps: RestoreDeps, by: Calle
     );
   }
   const rowIds = [...txn.staged.keys(), ...toTrash];
+  // The `restore` row rides in this batch (P4-R73 I2: the hourly limit counts every restore that
+  // landed): the restored state as it will be (P4-R15: restored_from, its time), after the kept one.
+  // Too large (rows grew since): the restored version's own bytes stand for it.
+  let gz = await gzipText(snapshotJson({ schema, views: snap.views, version: db.version + 1, rows: restoredRows(db, txn, dbId, new Set(toTrash)) }));
+  if (gz.byteLength > SNAPSHOT_MAX_GZIP_BYTES) gz = blob!.slice().buffer;
+  stmts.push(
+    d1.prepare(
+      `INSERT INTO history (id, page_id, at, actors, kind, restored_from, restored_from_at, snapshot, bytes, format)
+       SELECT ?1, ?2, ?3, ?4, 'restore', ?5, ?6, ?7, ?8, 'database' WHERE ${MARK}`,
+    ).bind(crypto.randomUUID(), dbId, Math.max(txn.now, (keptAt ?? 0) + 1), JSON.stringify([by.id]), vid, head.at, gz, gz.byteLength),
+  );
   stmts.push(
     d1.prepare(
       insertChangesSql(
@@ -511,17 +528,17 @@ export async function restoreDatabase(ctx: RowsCtx, deps: RestoreDeps, by: Calle
   // Partners' databases changed too: their versions are due (this one's is the restore row below).
   for (const other of otherDbs) ctx.wrote?.add(other);
 
-  // 7. The cache catches up (the rows carry the new version), formulas and rollups follow.
-  await reconcile(ctx, [dbId], by, { all: true });
-  await store.ensure([dbId, ...otherDbs]);
-  // 8. The `restore` row: the restored state, after the kept one (P4-R15: restored_from, its time).
-  const after = store.get(dbId);
-  if (after) {
-    let gz = await gzipText(snapshotJson({ ...after, rows: after.rows.values() }));
-    // Too large to keep (rows grew since): the restored version's own bytes stand for it.
-    if (gz.byteLength > SNAPSHOT_MAX_GZIP_BYTES && blob) gz = blob.slice().buffer;
-    await historyInsert(d1, dbId, Math.max(Date.now(), (keptAt ?? 0) + 1), [by.id], gz, { from: vid, at: head.at }).run();
-    markSnapshotted(deps.sql, dbId, after.version);
-  }
-  return ok(counts);
+  const v = (out.at(-1)?.results as { page_id: string; version: number }[]).find((r) => r.page_id === dbId)?.version ?? null;
+  markSnapshotted(deps.sql, dbId, v);
+  // The cache catches up (the rows carry the new version) and formulas and rollups follow in the DO
+  // (Workspace.restore): written now, a failure there is a pending recompute, not a refusal.
+  return ok({ ...counts, recompute: [dbId, ...otherDbs] });
+}
+
+/** The database's live rows as the restore leaves them (its staged rows over the cached ones, without those it trashes). */
+function restoredRows(db: DbCache, txn: Txn, dbId: string, trashed: ReadonlySet<string>): CachedRow[] {
+  const out = new Map<string, CachedRow>();
+  for (const r of db.rows.values()) if (!trashed.has(r.id)) out.set(r.id, r);
+  for (const [id, st] of txn.staged) if (st.db === dbId && !st.trashed && !trashed.has(id)) out.set(id, st.row);
+  return [...out.values()];
 }

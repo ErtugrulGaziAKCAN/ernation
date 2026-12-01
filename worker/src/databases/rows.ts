@@ -534,13 +534,57 @@ function applyValues(
   return { values, title };
 }
 
+/** Partner rows a call's mirrors need that are not cached, read once for all of them (P4-R73 I1): in the trash, or gone. */
+export type KnownMirrors = { trashed: Map<string, { db: string; row: CachedRow }>; absent: Set<string> };
+
+/**
+ * Reads, in one D1 call, every partner row among `ids` that is neither staged nor cached (rows in the
+ * trash, or rows purged since), so that `stageMirrors` makes no read of its own per row (a restore
+ * or a duplicate stages hundreds). None to read: no call.
+ */
+export async function prefetchMirrors(ctx: RowsCtx, txn: Txn, ids: Iterable<string>): Promise<KnownMirrors> {
+  const out: KnownMirrors = { trashed: new Map(), absent: new Set() };
+  const need = [...new Set(ids)].filter((id) => !txn.staged.has(id) && !ctx.store.findRow(id));
+  if (need.length === 0) return out;
+  for (const r of await trashedRows(ctx, need)) out.trashed.set(r.id, { db: r.db, row: r.row });
+  for (const id of need) if (!out.trashed.has(id)) out.absent.add(id);
+  return out;
+}
+
+/** Rows `ids` in the trash whose database is cached, as stageMirrors writes them. */
+async function trashedRows(ctx: RowsCtx, ids: string[]): Promise<{ id: string; db: string; row: CachedRow }[]> {
+  const res = await ctx.d1
+    .prepare(`SELECT id, parent_id, title, icon, position, created_at, created_by, edited_at, edited_by, unique_num, props, acl_id, props_edited_at
+              FROM pages WHERE id IN (SELECT value FROM json_each(?1)) AND kind = 'row' AND trashed_at IS NOT NULL`)
+    .bind(JSON.stringify(ids))
+    .all<{ id: string; parent_id: string; title: string; icon: string | null; position: string; created_at: number; created_by: string; edited_at: number; edited_by: string; unique_num: number | null; props: string | null; acl_id: string; props_edited_at: number | null }>();
+  const out: { id: string; db: string; row: CachedRow }[] = [];
+  for (const r of res.results) {
+    if (!ctx.store.get(r.parent_id)) continue;
+    let values: Record<string, unknown> = {};
+    try {
+      values = JSON.parse(r.props ?? '{}') as Record<string, unknown>;
+    } catch {
+      values = {};
+    }
+    out.push({ id: r.id, db: r.parent_id, row: { ...r, values, computed: {}, parent_item: null, dbv: 0 } });
+  }
+  return out;
+}
+
 /**
  * Stages the partner-side writes of the relation changes of row `rowId`. A partner or old holder in
  * the trash is not cached: it is read from D1 (one more read, only when one is involved) and its
  * list is written too, so the pair is still two-sided after a restore (P4-R60 I3).
  */
-export async function stageMirrors(ctx: RowsCtx, txn: Txn, rowId: string, changes: { prop: PropertyDef; before: string[]; after: string[] }[]): Promise<void> {
-  const trashed = new Map<string, { db: string; row: CachedRow }>();
+export async function stageMirrors(
+  ctx: RowsCtx,
+  txn: Txn,
+  rowId: string,
+  changes: { prop: PropertyDef; before: string[]; after: string[] }[],
+  known?: KnownMirrors,
+): Promise<void> {
+  const trashed = new Map<string, { db: string; row: CachedRow }>(known?.trashed);
   // Every change of the call sees the partner lists the changes before it produced: two relations
   // reaching the same row (R1↔P1 and R2↔P2, or a pair within one database) both land (P4-R61 N1).
   const run = (missing: Set<string>) => {
@@ -566,26 +610,11 @@ export async function stageMirrors(ctx: RowsCtx, txn: Txn, rowId: string, change
     const missing = new Set<string>();
     writes = run(missing);
     for (const id of trashed.keys()) missing.delete(id);
+    for (const id of known?.absent ?? []) missing.delete(id);
     if (missing.size === 0) break;
-    const res = await ctx.d1
-      .prepare(`SELECT id, parent_id, title, icon, position, created_at, created_by, edited_at, edited_by, unique_num, props, acl_id, props_edited_at
-                FROM pages WHERE id IN (SELECT value FROM json_each(?1)) AND kind = 'row' AND trashed_at IS NOT NULL`)
-      .bind(JSON.stringify([...missing]))
-      .all<{ id: string; parent_id: string; title: string; icon: string | null; position: string; created_at: number; created_by: string; edited_at: number; edited_by: string; unique_num: number | null; props: string | null; acl_id: string; props_edited_at: number | null }>();
-    if (res.results.length === 0) break;
-    for (const r of res.results) {
-      if (!ctx.store.get(r.parent_id)) continue;
-      let values: Record<string, unknown> = {};
-      try {
-        values = JSON.parse(r.props ?? '{}') as Record<string, unknown>;
-      } catch {
-        values = {};
-      }
-      trashed.set(r.id, {
-        db: r.parent_id,
-        row: { ...r, values, computed: {}, parent_item: null, dbv: 0 },
-      });
-    }
+    const found = await trashedRows(ctx, [...missing]);
+    if (found.length === 0) break;
+    for (const r of found) trashed.set(r.id, { db: r.db, row: r.row });
   }
   for (const [id, values] of writes) {
     const s = txn.staged.get(id);

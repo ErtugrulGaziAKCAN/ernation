@@ -8,7 +8,10 @@ import { HEX_CHUNK_BYTES, RESTORES_PER_HOUR } from '../src/history/routes';
 import { purgeTrash } from '../src/pages/write';
 import { drainRoomPurges } from '../src/rooms/purge';
 import { room } from '../src/rooms/page-room';
-import { bootstrapOwner, createTeamspace, insertPage, newUser, ORIGIN, send, type Who } from './helpers';
+import { bootstrapOwner, countingDb, createTeamspace, insertPage, newUser, ORIGIN, send, type Who } from './helpers';
+import { connectRoom, until } from './room-client';
+import { FRAGMENT } from '@ernation/shared';
+import * as Y from 'yjs';
 
 // Database versions (Plan 4 Task 9, P4-R15/R16/R18/R44): the Workspace DO snapshots a database
 // after its writes (gzip JSON in `history`, format 'database'), the history routes list, preview
@@ -278,6 +281,37 @@ describe('restoring a database version (P4-R15, P4-R18)', () => {
     expect(new Uint8Array(await got.arrayBuffer())).toEqual(new Uint8Array([1, 2, 3]));
   });
 
+  it('a purged row restored after the cron emptied its room takes content writes and an editor’s typing (P4-R73 C1)', async () => {
+    const { id: db } = await newDb('Uyuyan oda');
+    const [c] = await rows(db, [{ title: 'Satır' }]);
+    await snapshotNow();
+    const [v] = await versions(db);
+    await purge([c!.id]);
+    // The cron's room purge ran first, as in production: the room object never loaded.
+    await drainRoomPurges(e, Date.now() + DAY);
+    expect((await restore(db, v!.id)).status).toBe(200);
+    const put = await send('PUT', `/api/pages/${c!.id}/content`, ali, { mode: 'replace', markdown: 'yeni gövde' });
+    expect(put.status, JSON.stringify(await put.clone().json())).toBe(200);
+    expect((await e.DB.prepare('SELECT content_md FROM pages WHERE id = ?').bind(c!.id).first<string>('content_md')) ?? '').toContain('yeni gövde');
+    // An editor's typing reaches D1 too (the room saves and copies it).
+    const client = await connectRoom(c!.id, { cookie: ali.cookie, origin: ORIGIN });
+    await client.synced;
+    const walk = (n: Y.XmlElement | Y.XmlFragment): Y.XmlText | null => {
+      for (const x of n.toArray()) {
+        if (x instanceof Y.XmlText) return x;
+        if (x instanceof Y.XmlElement) {
+          const t = walk(x);
+          if (t) return t;
+        }
+      }
+      return null;
+    };
+    walk(client.doc.getXmlFragment(FRAGMENT))!.insert(0, 'yazıldı ');
+    await client.roundTrip();
+    client.close();
+    await until(async () => ((await e.DB.prepare('SELECT content_md FROM pages WHERE id = ?').bind(c!.id).first<string>('content_md')) ?? '').includes('yazıldı'), 5000, 'the typing in D1');
+  });
+
   it("a purged row's files values are dropped", async () => {
     const { id: db, schema } = await newDb('Dosyalı', [{ name: 'Ekler', type: 'files' }, { name: 'Adet', type: 'number' }]);
     const [ekler, adet] = [pid(schema, 'Ekler'), pid(schema, 'Adet')];
@@ -321,6 +355,70 @@ describe('restoring a database version (P4-R15, P4-R18)', () => {
     expect((await stored(g!.id))!.props[proje]).toEqual([p1!.id]);
     expect((await stored(p1!.id))!.props[gorevler]).toEqual([g!.id]);
     expect((await stored(p2!.id))!.props[gorevler] ?? []).toEqual([]);
+  });
+
+  it('a restore whose version relates 40 rows to rows trashed since reads them once (P4-R73 I1)', async () => {
+    const { id: other } = await newDb('Silinenler');
+    const { id: db } = await newDb('Bağlılar');
+    const s = await ops(db, [{ op: 'add', property: { name: 'Bağ', type: 'relation', config: { target: other }, two_way: true, partner_name: 'Geri' } }]);
+    const bag = pid(s, 'Bağ');
+    const bs: string[] = [];
+    for (let i = 0; i < 40; i += 20) bs.push(...(await rows(other, Array.from({ length: 20 }, (_, j) => ({ title: `b${i + j}` })))).map((r) => r.id));
+    const as: string[] = [];
+    for (let i = 0; i < 40; i += 20) as.push(...(await rows(db, Array.from({ length: 20 }, (_, j) => ({ title: `a${i + j}`, values: { [bag]: [bs[i + j]] } })))).map((r) => r.id));
+    await snapshotNow();
+    const [v] = await versions(db);
+    for (const a of as) await write(a, { [bag]: [] });
+    for (const b of bs) expect((await send('DELETE', `/api/pages/${b}`, ali)).status).toBe(200);
+    const { result, calls } = await runInDurableObject(ws(), async (inst: Workspace) => {
+      const counting = countingDb(e.DB);
+      const own = inst as unknown as { env: Env };
+      const real = own.env;
+      own.env = { ...real, DB: counting.db };
+      try {
+        const r = await inst.restore({ id: ali.id, role: ali.role }, db, v!.id);
+        return { result: r, calls: counting.calls() };
+      } finally {
+        own.env = real;
+      }
+    });
+    expect(result).toMatchObject({ ok: true, value: { restored: 40 } });
+    console.log(`restore of 40 rows related to since-trashed rows: ${calls} D1 calls`);
+    // Was 46 (one read per row); the free plan allows 50 subrequests a call.
+    expect(calls).toBeLessThanOrEqual(12);
+    expect((await stored(as[0]!))!.props[bag]).toEqual([bs[0]]);
+  });
+
+  it('a formula recompute that fails after the restore committed answers success and is retried (P4-R73 I2)', async () => {
+    const { id: db, schema } = await newDb('Hesaplı', [{ name: 'N', type: 'number' }]);
+    const n = pid(schema, 'N');
+    await ops(db, [{ op: 'add', property: { name: 'Kat', type: 'formula', config: { expression: 'prop("N") * 2' } } }]);
+    const [a] = await rows(db, [{ title: 'A', values: { [n]: 1 } }]);
+    await snapshotNow();
+    const [v] = await versions(db);
+    await write(a!.id, { [n]: 5 });
+    const out = await runInDurableObject(ws(), async (inst: Workspace, state) => {
+      type Patched = { recompute: (...x: unknown[]) => unknown; real?: (...x: unknown[]) => unknown };
+      const c = inst.computer as unknown as Patched;
+      c.real = c.recompute;
+      c.recompute = () => {
+        throw new Error('recompute down');
+      };
+      const spy = vi.spyOn(console, 'error').mockImplementation(() => {});
+      try {
+        const r = await inst.restore({ id: ali.id, role: ali.role }, db, v!.id);
+        return { r, pending: await state.storage.get<string[]>('pending_recompute') };
+      } finally {
+        c.recompute = c.real!;
+        spy.mockRestore();
+        await state.storage.delete(['pending_recompute', 'pending_recompute_tries', 'pending_recompute_at']);
+      }
+    });
+    expect(out.r).toMatchObject({ ok: true });
+    expect(out.pending).toContain(db);
+    expect((await stored(a!.id))!.props[n]).toBe(1);
+    // The restore row landed with the write: the hourly limit counts it.
+    expect((await versions(db)).filter((x) => x.kind === 'restore')).toHaveLength(1);
   });
 
   it('restore leaves row bodies untouched', async () => {
@@ -394,6 +492,22 @@ describe('restoring a database version (P4-R15, P4-R18)', () => {
     expect(await refusal(await restore(db, v!.id, can))).toEqual({ status: 409, code: 'conversion_restricted' });
     // Someone who can edit every row restores it.
     expect((await restore(db, v!.id, ali)).status).toBe(200);
+  });
+
+  it('a trashed row the restorer cannot edit also refuses a type change (P4-R72, P4-R73 M6)', async () => {
+    const { id: db, schema } = await newDb('Çöpte gizli', [{ name: 'Etiket', type: 'rich_text' }], [[can, 'edit']]);
+    const etiket = pid(schema, 'Etiket');
+    await rows(db, [{ title: 'Açık' }]);
+    await snapshotNow();
+    const [v] = await versions(db);
+    await ops(db, [{ op: 'change_type', id: etiket, type: 'number' }]);
+    const [b] = await rows(db, [{ title: 'Sonradan gizli' }]);
+    await e.DB.batch([
+      e.DB.prepare(`UPDATE pages SET acl_id = 'c:' || id, perm_custom = 1 WHERE id = ?1`).bind(b!.id),
+      e.DB.prepare(`INSERT INTO acl_grants (acl_id, principal, level) VALUES (?1, ?2, 'full')`).bind(`c:${b!.id}`, `u:${ali.id}`),
+    ]);
+    expect((await send('DELETE', `/api/pages/${b!.id}`, ali)).status).toBe(200);
+    expect(await refusal(await restore(db, v!.id, can))).toEqual({ status: 409, code: 'conversion_restricted' });
   });
 
   it('rows with their own ACL the restorer cannot edit are skipped and counted', async () => {
