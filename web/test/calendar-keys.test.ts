@@ -1,6 +1,6 @@
 import { monthGrid } from '@ernation/shared';
 import { describe, expect, it } from 'vitest';
-import { dayAction, eventAction, nextDay } from '../src/database/calendar/calendar-keys';
+import { dayAction, eventAction, nextDay, shownDay } from '../src/database/calendar/calendar-keys';
 
 // The calendar grid's keyboard (Plan 5 Task 13): the focused day moves by day, week, week edge,
 // month (a week in week mode) or to today; a day's and an event's own keys.
@@ -10,7 +10,7 @@ const key = (k: string, more: Partial<{ metaKey: boolean; ctrlKey: boolean; shif
 });
 
 describe('nextDay', () => {
-  it('ArrowRight from Saturday goes to Sunday of the next row (monday start)', () => {
+  it('ArrowRight from Saturday goes to Sunday: the next row with a Sunday start, the same row with a Monday start', () => {
     // Saturday Dec 5, 2026 → Sunday Dec 6; with a Sunday start that Sunday opens the next row.
     expect(nextDay('2026-12-05', 'ArrowRight', {}, 'monday')).toBe('2026-12-06');
     const sunday = monthGrid(2026, 12, 'sunday');
@@ -59,7 +59,7 @@ describe('dayAction and eventAction', () => {
     expect(dayAction(key('n', { ctrlKey: true }))).toBeNull();
   });
 
-  it("an event's Enter opens it; ⌘/Ctrl+Shift+arrows move it; ⌘/Ctrl+Alt+→/← extend or shrink its end; Esc leaves", () => {
+  it("an event's Enter opens it; ⌘/Ctrl+Shift+arrows move it; Alt+Shift+→/← extend or shrink its end; ↑/↓ step through the day; Esc leaves", () => {
     expect(eventAction(key('Enter'), 'mac')).toEqual({ kind: 'open' });
     expect(eventAction(key('ArrowRight', { metaKey: true, shiftKey: true }), 'mac')).toEqual({ kind: 'move', days: 1 });
     expect(eventAction(key('ArrowUp', { metaKey: true, shiftKey: true }), 'mac')).toEqual({ kind: 'move', days: -7 });
@@ -67,9 +67,39 @@ describe('dayAction and eventAction', () => {
     expect(eventAction(key('ArrowLeft', { ctrlKey: true, shiftKey: true }), 'other')).toEqual({ kind: 'move', days: -1 });
     // The other platform's modifier does nothing.
     expect(eventAction(key('ArrowRight', { ctrlKey: true, shiftKey: true }), 'mac')).toBeNull();
-    expect(eventAction(key('ArrowRight', { ctrlKey: true, altKey: true }), 'other')).toEqual({ kind: 'extend', days: 1 });
-    expect(eventAction(key('ArrowLeft', { metaKey: true, altKey: true }), 'mac')).toEqual({ kind: 'extend', days: -1 });
+    expect(eventAction(key('ArrowRight', { altKey: true, shiftKey: true }), 'other')).toEqual({ kind: 'extend', days: 1 });
+    expect(eventAction(key('ArrowLeft', { altKey: true, shiftKey: true }), 'mac')).toEqual({ kind: 'extend', days: -1 });
+    // ⌘⌥←/→ switch the browser's tabs on a Mac (review M11): no calendar key.
+    expect(eventAction(key('ArrowRight', { metaKey: true, altKey: true }), 'mac')).toBeNull();
+    expect(eventAction(key('ArrowRight', { ctrlKey: true, altKey: true }), 'other')).toBeNull();
+    expect(eventAction(key('ArrowDown'), 'mac')).toEqual({ kind: 'step', by: 1 });
+    expect(eventAction(key('ArrowUp'), 'other')).toEqual({ kind: 'step', by: -1 });
     expect(eventAction(key('Escape'), 'mac')).toEqual({ kind: 'leave' });
     expect(eventAction(key('ArrowRight'), 'mac')).toBeNull();
+  });
+});
+
+describe('shownDay (weekends hidden, review M1)', () => {
+  // December 2026: Saturday the 5th, Sunday the 6th.
+  it('End with a Monday start lands on Friday, not on next Monday', () => {
+    const end = nextDay('2026-12-02', 'End', {}, 'monday')!;
+    expect(end).toBe('2026-12-06');
+    expect(shownDay(end, '2026-12-02', 'End', false)).toBe('2026-12-04');
+  });
+
+  it('Home with a Sunday start lands on Monday, not on the previous Friday', () => {
+    const home = nextDay('2026-12-02', 'Home', {}, 'sunday')!;
+    expect(home).toBe('2026-11-29');
+    expect(shownDay(home, '2026-12-02', 'Home', false)).toBe('2026-11-30');
+  });
+
+  it('arrows skip the weekend the way they go; a page key stays in its month', () => {
+    expect(shownDay('2026-12-05', '2026-12-04', 'ArrowRight', false)).toBe('2026-12-07');
+    expect(shownDay('2026-12-06', '2026-12-07', 'ArrowLeft', false)).toBe('2026-12-04');
+    // PageDown from Feb 6 2027 (Saturday) clamps into March 6 (Saturday): back to Friday the 5th.
+    expect(shownDay('2027-03-06', '2027-02-06', 'PageDown', false)).toBe('2027-03-05');
+    // A month whose 1st is a Saturday (May 2027): forward to Monday the 3rd, still May.
+    expect(shownDay('2027-05-01', '2027-04-01', 'PageDown', false)).toBe('2027-05-03');
+    expect(shownDay('2026-12-05', '2026-12-04', 'ArrowRight', true)).toBe('2026-12-05');
   });
 });

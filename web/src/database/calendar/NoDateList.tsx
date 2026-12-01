@@ -28,7 +28,11 @@ export function NoDateList(props: {
         <p className="cal-panel-note">{mc.noDateEmpty}</p>
       ) : (
         <>
-          {canDrag && <p className="cal-panel-note">{mc.noDateHint}</p>}
+          {canDrag && (
+            <p className="cal-panel-note">
+              {mc.noDateHint} {mc.noDateKeys}
+            </p>
+          )}
           <ul className="cal-panel-list">
             {props.rows.map((ev) => (
               <li key={ev.id}>

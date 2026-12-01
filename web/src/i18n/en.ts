@@ -1473,6 +1473,9 @@ export const en: Messages = {
       moveEnd: 'Move the end',
       moveStart: 'Move the start',
       noDateCount: (n: number) => `No date, ${n === 1 ? '1 page' : `${n} pages`}`,
+      eventLabel: (title: string, date: string) => `${title}, ${date}`,
+      moved: (title: string, date: string) => `${title}: ${date}`,
+      noDateKeys: 'With the keyboard: open the page and enter its date.',
     },
     history: {
       title: 'Version history',

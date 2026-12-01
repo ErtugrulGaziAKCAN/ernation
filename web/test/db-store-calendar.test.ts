@@ -50,7 +50,7 @@ function harness(viewId: string, types?: Record<string, unknown>) {
       onMessage = cb;
       return () => (onMessage = null);
     }),
-    now: () => 5000,
+    now: () => Date.now(),
     write: vi.fn(async (id: string, values: Record<string, unknown>) => row(id, values)),
     report: () => {},
     storage: memoryStorage(),
@@ -74,6 +74,8 @@ describe('db-store with a calendar view', () => {
     expect(sent).toHaveLength(2);
     const range = sent.find((b) => b.range)!;
     expect(range).toMatchObject({ view_id: 'k1', range: { property: 'when', from: '2026-11-30', to: '2027-01-10' }, page_size: 500, group_by: null, sub_group_by: null });
+    // Only what the calendar draws (review M14): the date property (this schema has no select or status to colour by).
+    expect(range.properties).toEqual(['when']);
     expect(range).not.toHaveProperty('no_date');
     const undated = sent.find((b) => b.no_date)!;
     expect(undated).toMatchObject({ view_id: 'k1', no_date: true, page_size: 100, group_by: null });

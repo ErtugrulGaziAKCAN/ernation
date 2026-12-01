@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import type { DateValue, Schema } from '@ernation/shared';
+import { dayOf, type DateValue, type Schema } from '@ernation/shared';
 import { ApiError, type DatabaseInfo, type DbRow, type QueryBody, type QueryResult } from '../src/api';
 import { dropDay, resizeTo, writeDate } from '../src/database/calendar/calendar-dnd';
 import { createDbStore, type DbDeps } from '../src/database/db-store';
@@ -21,6 +21,17 @@ describe('dropDay and resizeTo', () => {
       end: '2026-12-01T10:30',
       tz: 'Europe/Istanbul',
     });
+  });
+
+  it('a New York event dragged across a DST change lands on the dropped day (P5-R75)', () => {
+    // 16:30 in New York on Mar 1, 2026; the US moves to summer time on Mar 8. Read as written, it
+    // sits on Mar 1 for an Istanbul reader too, and a drop on Mar 16 keeps its 16:30 there.
+    const v: DateValue = { start: '2026-03-01T16:30', end: null, tz: 'America/New_York' };
+    const grabbed = dayOf(v, 'Europe/Istanbul').start;
+    expect(grabbed).toBe('2026-03-01');
+    const moved = dropDay({ id: 'r', value: v, grabbedDay: grabbed }, '2026-03-16');
+    expect(moved).toEqual({ start: '2026-03-16T16:30', end: null, tz: 'America/New_York' });
+    expect(dayOf(moved, 'Europe/Istanbul')).toEqual({ start: '2026-03-16', end: '2026-03-16' });
   });
 
   it('dropping a no-date row sets a single day', () => {

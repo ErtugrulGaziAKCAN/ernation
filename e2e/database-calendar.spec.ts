@@ -99,6 +99,8 @@ test.beforeAll(async ({ browser }) => {
     ...[1, 2, 3, 4, 5].map((i) => ({ title: `Beşli ${i}`, values: at(22) })),
     { title: 'Tarihsiz 1' },
     { title: 'Tarihsiz 2' },
+    // The reviewer's probe (P5-R75): 22:30 written in UTC shows 22:30 on its own day to an Istanbul reader.
+    { title: 'UTC akşamı', values: { [tarih]: { start: `${day(12)}T22:30`, end: null, tz: 'UTC' } } },
   ];
   const rows = (await apiIn<{ rows: { id: string; title: string }[] }>(owner, 'POST', `/api/databases/${small}/rows`, { rows: list })).rows;
   ids = Object.fromEntries(rows.map((r) => [r.title, r.id]));
@@ -226,7 +228,7 @@ test('a day with 5 events shows 3 and "+2 daha", which lists all 5', async () =>
 
 test("Tarihsiz lists the fixture's undated rows; dragging one onto Dec 20 dates it", async () => {
   await openCalendar(owner, small, smallView);
-  await expect(owner.getByTestId('cal-no-date-toggle')).toContainText('2');
+  await expect(owner.getByTestId('cal-no-date-toggle')).toHaveAccessibleName('Tarihsiz, 2 sayfa');
   await owner.getByTestId('cal-no-date-toggle').click();
   const panel = owner.getByTestId('cal-no-date-panel');
   await expect(panel.getByTestId('cal-no-date-row')).toHaveText(['Tarihsiz 1', 'Tarihsiz 2']);
@@ -236,7 +238,7 @@ test("Tarihsiz lists the fixture's undated rows; dragging one onto Dec 20 dates 
   expect(await valueOf(ids['Tarihsiz 1']!)).toEqual({ start: day(20), end: null, tz: null });
   await expect(barOn(owner, ids['Tarihsiz 1']!, day(20))).toBeVisible();
   await expect(panel.getByTestId('cal-no-date-row')).toHaveText(['Tarihsiz 2']);
-  await expect(owner.getByTestId('cal-no-date-toggle')).toContainText('1');
+  await expect(owner.getByTestId('cal-no-date-toggle')).toHaveAccessibleName('Tarihsiz, 1 sayfa');
 });
 
 test('week mode shows the 7 days of the current week', async () => {
@@ -275,8 +277,28 @@ test('keyboard: arrows move the focused day, Shift+Enter creates a row there, Ct
   await w;
   expect(await valueOf(ids['Klavye']!)).toEqual({ start: day(9), end: null, tz: null });
   await expect(barOn(owner, ids['Klavye']!, day(9))).toBeFocused();
+  // The move is said politely, and the event's name holds its date (review I3).
+  await expect(owner.getByTestId('cal-live')).toHaveText(new RegExp(`^Klavye: `));
+  await expect(barOn(owner, ids['Klavye']!, day(9))).toHaveAccessibleName(new RegExp(`^Klavye, .*${NOW.getFullYear()}`));
+  // Alt+Shift+→ extends its end by a day (⌘⌥→ is the browser's next tab on a Mac, review M11).
+  const ext = written(owner, ids['Klavye']!);
+  await owner.keyboard.press('Alt+Shift+ArrowRight');
+  await ext;
+  expect(await valueOf(ids['Klavye']!)).toEqual({ start: day(9), end: day(10), tz: null });
   await owner.keyboard.press('Escape');
   await expect(owner.locator('[data-testid="cal-day"]:focus')).toHaveCount(1);
+});
+
+test('a date-time written in UTC shows as written in the table and the calendar (P5-R75)', async () => {
+  await openCalendar(owner, small, smallView);
+  const b = barOn(owner, ids['UTC akşamı']!, day(12));
+  await expect(b).toBeVisible();
+  await expect(b).toContainText('22:30');
+  await owner.goto(`/p/${small}`);
+  const tableRow = owner.getByTestId('db-table').locator('tbody tr[data-row]').filter({ hasText: 'UTC akşamı' });
+  const twelfth = new Intl.DateTimeFormat('tr-TR', { day: 'numeric', month: 'long' }).format(new Date(NOW.getFullYear(), NOW.getMonth(), 12));
+  await expect(tableRow).toContainText(twelfth);
+  await expect(tableRow).toContainText('22:30');
 });
 
 test('a calendar by Oluşturulma zamanı has no drag handles and no "+"', async () => {

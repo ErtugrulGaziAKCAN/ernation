@@ -6,6 +6,7 @@ import { clip, isObj } from '../database/schema';
 import { calendarSpan, instantDay, isoDay, todayIn } from '../database/dates';
 import { parseDateValue } from '../database/values';
 import { calculateAll } from './calculate';
+import { isDateLike as dateLike } from './date-like';
 import { checkFilter, compileFilter, FilterInvalid, type FormulaTypes, type MatchCtx } from './filter';
 import { checkGroupBy, GroupInvalid, grouper, layoutGroups, type Slot } from './group';
 import { searcher } from './search';
@@ -46,13 +47,6 @@ const propsOf = (schema: Schema) => new Map<string, PropertyDef>(schema.properti
 
 function refusal(code: 'invalid_filter' | 'invalid_sort' | 'invalid_group', property?: string): QueryCheck {
   return property === undefined ? { ok: false, code } : { ok: false, code, params: { property: clip(property, MAX_NAME_CHARS) } };
-}
-
-/** A property a calendar window reads: a date, a created or edited time, a formula with a date result (any result without `types`). */
-function dateLike(prop: PropertyDef | undefined, types: FormulaTypes | undefined): boolean {
-  if (!prop) return false;
-  if (prop.type === 'formula') return !types || types.get(prop.id) === 'date';
-  return prop.type === 'date' || prop.type === 'created_time' || prop.type === 'last_edited_time';
 }
 
 /** An untrusted calendar window: a date-like property and two ISO days, `from` ≤ `to`, at most MAX_RANGE_DAYS days; null otherwise. */

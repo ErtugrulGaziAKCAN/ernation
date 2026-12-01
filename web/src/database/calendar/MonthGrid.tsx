@@ -21,6 +21,8 @@ export type CalEvent = {
   end: string;
   /** Its start time ('HH:mm') when it has one. */
   time: string | null;
+  /** Its date or range as text, in its accessible name (Task 13 review I3). */
+  dateText: string;
   color: OptionColor | 'gray';
   /** The reader may move and resize it. */
   editable: boolean;
@@ -85,6 +87,7 @@ function EventBar(props: { ev: CalEvent; bar: BarHandlers; style?: CSSProperties
       className={`cal-bar tag-${ev.color}${props.timedLine ? ' cal-timed' : ''}${props.cutStart ? ' cut-start' : ''}${props.cutEnd ? ' cut-end' : ''}${ev.editable ? ' editable' : ''}`}
       style={props.style}
       data-testid="cal-event"
+      aria-label={m.database.calendar.eventLabel(`${ev.time ? `${ev.time} ` : ''}${ev.title || m.untitled}`, ev.dateText)}
       data-cal-event=""
       data-row={ev.id}
       data-days={props.days}
@@ -176,7 +179,7 @@ export function DayRow(props: DayRowProps) {
               </div>
             )}
             {hidden > 0 && (
-              <button type="button" className="cal-more" data-testid="cal-more" aria-haspopup="dialog" onClick={(e) => props.onMore(day, e.currentTarget)}>
+              <button type="button" className="cal-more" data-testid="cal-more" tabIndex={-1} aria-haspopup="dialog" onClick={(e) => props.onMore(day, e.currentTarget)}>
                 {mc.more(hidden)}
               </button>
             )}

@@ -3,7 +3,8 @@ import type { Level } from '@ernation/shared';
 import { beforeAll, describe, expect, it } from 'vitest';
 import type { Workspace } from '../src/databases/workspace-do';
 import type { Env } from '../src/env';
-import { dbHelpers, json, ops, pid, query as dbQuery, queryRaw, refusal, rows } from './db-helpers';
+import { connectLive, dbHelpers, json, ops, pid, query as dbQuery, queryRaw, refusal, rows } from './db-helpers';
+import { until } from './room-client';
 import { bootstrapOwner, countingDb, createTeamspace, newUser, send, type Who } from './helpers';
 
 // The calendar's window queries (Plan 5 Task 13): `range` (a window of at most 62 days, up to 500
@@ -76,7 +77,8 @@ describe('a calendar window', () => {
     expect(warm.calls).toBeLessThanOrEqual(1);
   });
 
-  it("range follows the viewer's tz for tz-bearing values only", async () => {
+  // P5-R75 ("as written") replaces the brief's "range follows the viewer's tz for tz-bearing values only".
+  it('range reads every date as written, zoned or floating, for every viewer (P5-R75); a created time is the viewer\'s day', async () => {
     const { id: db, schema } = await newDb(ali, 'Takvim (saat dilimi)', [{ name: 'Tarih', type: 'date' }]);
     const tarih = pid(schema, 'Tarih');
     await rows(ali, db, [
@@ -85,11 +87,25 @@ describe('a calendar window', () => {
       { title: 'Gün', values: { [tarih]: date('2026-12-01') } },
     ]);
     const window = (day: string, tz: string) => query(ali, db, { range: { property: tarih, from: day, to: day }, tz });
-    expect(titles(await window('2026-12-01', 'Asia/Tokyo'))).toEqual(['Gün', 'UTC']);
-    expect(titles(await window('2026-11-30', 'Asia/Tokyo'))).toEqual(['Duvar']);
-    expect(titles(await window('2026-11-30', 'America/Los_Angeles'))).toEqual(['Duvar', 'UTC']);
-    // Without a zone in the query: the workspace's (WORKSPACE_TZ, Europe/Istanbul by default).
-    expect(titles(await query(ali, db, { range: { property: tarih, from: '2026-12-01', to: '2026-12-01' } }))).toEqual(['Gün', 'UTC']);
+    for (const tz of ['Asia/Tokyo', 'America/Los_Angeles', 'Europe/Istanbul']) {
+      expect(titles(await window('2026-12-01', tz))).toEqual(['Gün']);
+      expect(titles(await window('2026-11-30', tz))).toEqual(['Duvar', 'UTC']);
+    }
+    expect(titles(await query(ali, db, { range: { property: tarih, from: '2026-11-30', to: '2026-11-30' } }))).toEqual(['Duvar', 'UTC']);
+  });
+
+  it('a calendar window projected to its date and colour carries no other value (review M14)', async () => {
+    const { id: db, schema } = await newDb(ali, 'Takvim (uzun metin)', [{ name: 'Tarih', type: 'date' }, { name: 'Durum', type: 'select', config: { options: [{ name: 'Açık', color: 'blue' }] } }, { name: 'Not', type: 'rich_text' }]);
+    const [tarih, durum, not] = [pid(schema, 'Tarih'), pid(schema, 'Durum'), pid(schema, 'Not')];
+    const long = [{ type: 'text', text: 'Uzun açıklama '.repeat(140), styles: {} }];
+    await rows(ali, db, Array.from({ length: 40 }, (_, i) => ({ title: `Satır ${i}`, values: { [tarih]: date(`2026-12-${String((i % 28) + 1).padStart(2, '0')}`), [not]: long } })));
+    const range = { property: tarih, from: '2026-11-30', to: '2027-01-10' };
+    const whole = await (await queryRaw(ali, db, { range, page_size: 500 })).text();
+    const projected = await (await queryRaw(ali, db, { range, page_size: 500, properties: [tarih, durum] })).text();
+    // Measured (40 rows, 2 KB of text each): 97.7 KB with every value, 17.3 KB with the date and the colour only.
+    expect(projected.length).toBeLessThan(whole.length / 5);
+    expect(projected).not.toContain('Uzun açıklama');
+    expect((JSON.parse(projected) as Answer).rows[0]!.values[tarih]).toBeDefined();
   });
 
   it('a range query with page_size 501 → invalid_request', async () => {
@@ -174,6 +190,24 @@ describe('cross-database formula types (Task 3 M4, Task 7 carry)', () => {
       [pid(s, 'İlk proje')]: { page: '' },
     });
     expect(JSON.stringify(got.formula_types)).not.toContain(projeler);
+  });
+
+  it("a change of a related database's schema tells the readers of a database whose formulas read it to read it again (review M9)", async () => {
+    const { id: projeler, schema: ps } = await newDb(ali, 'Projeler (bayat tip)', [{ name: 'Teslim', type: 'date' }]);
+    const { id: db } = await newDb(ali, 'Görevler (bayat tip)');
+    const proje = pid(await ops(ali, db, [{ op: 'add', property: { name: 'Proje', type: 'relation', config: { target: projeler } } }]), 'Proje');
+    const s = await ops(ali, db, [{ op: 'add', property: { name: 'Teslim günü', type: 'formula', config: { expression: 'prop("Proje").first().prop("Teslim")' } } }]);
+    void proje;
+    await query(ali, db, {});
+    const live = await connectLive(db, ali);
+    try {
+      await ops(ali, projeler, [{ op: 'change_type', id: pid(ps, 'Teslim'), type: 'rich_text' }]);
+      await until(() => live.messages.some((m) => m.t === 'schema' && m.db === db), 3000, 'a schema notice to the dependant');
+      const got = (await json(await send('GET', `/api/databases/${db}`, ali))).database as { formula_types: Record<string, unknown> };
+      expect(got.formula_types[pid(s, 'Teslim günü')]).not.toBe('date');
+    } finally {
+      live.close();
+    }
   });
 
   it('a database without a formula over a relation answers as before (no types, D1 JSON untouched)', async () => {

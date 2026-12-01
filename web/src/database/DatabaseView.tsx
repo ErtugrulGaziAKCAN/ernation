@@ -200,6 +200,7 @@ export function DatabaseView({ page }: { page: TreePage }) {
             ctx={ctx}
             canEditView={canEditSchema}
             canAddRows={canAddRows}
+            writable={live}
             onOpenRow={openRow}
             onAddDateProperty={addDateProperty && (() => void addDateProperty())}
             onPatch={patchView}

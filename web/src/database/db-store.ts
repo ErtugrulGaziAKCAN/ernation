@@ -1,6 +1,7 @@
 import { createContext, useSyncExternalStore } from 'react';
 import {
   applyViewOps,
+  calendarColorProperty,
   calendarWindow,
   createTypeEnv,
   encodeCursor,
@@ -609,7 +610,7 @@ export function createDbStore(dbId: string, deps: DbDeps, source?: ViewSource): 
     const v = activeView();
     const property = v?.type === 'calendar' ? v.calendar.date_property : null;
     if (!v || !property) return null;
-    const w = calWindow ?? calendarWindow(v.calendar.mode, todayKey(Date.now(), viewerZone()), currentUser()?.prefs?.week_start ?? 'monday');
+    const w = calWindow ?? calendarWindow(v.calendar.mode, todayKey(deps.now(), viewerZone()), currentUser()?.prefs?.week_start ?? 'monday');
     return { property, from: w.from, to: w.to };
   };
   /** What a query reads now (the calendar's window included): a change reads the rows again. */
@@ -633,7 +634,11 @@ export function createDbStore(dbId: string, deps: DbDeps, source?: ViewSource): 
   const body = (extra: Partial<QueryBody> = {}, opts: { window?: boolean } = {}): QueryBody => {
     const d = sentDraft();
     const range = opts.window === false ? null : calendarRange();
-    const calendar = activeView()?.type === 'calendar';
+    const view = activeView();
+    const calendar = view?.type === 'calendar';
+    // A calendar reads only what it draws (review M14): its date property and its colour (title and icon come with every row).
+    const color = calendar && info ? calendarColorProperty(info.schema, view) : undefined;
+    const drawn = calendar && view.calendar.date_property ? { properties: [view.calendar.date_property, ...(color ? [color.id] : [])] } : {};
     return {
       view_id: activeView()?.id ?? info?.views[0]?.id ?? null,
       ...(link ? { link } : {}),
@@ -647,7 +652,7 @@ export function createDbStore(dbId: string, deps: DbDeps, source?: ViewSource): 
       // A sub-grouped table counts each sub-group within its group (its cells, Task 5).
       ...(activeView()?.type !== 'chart' && !calendar && activeView()?.sub_group_by ? { cells: true } : {}),
       // A calendar reads its rows ungrouped, the days its grid shows in one call (Task 13, F4).
-      ...(calendar ? { group_by: null, sub_group_by: null } : {}),
+      ...(calendar ? { group_by: null, sub_group_by: null, ...drawn } : {}),
       ...(range ? { range, page_size: MAX_RANGE_PAGE_SIZE } : {}),
       ...(d ? { filter: d.filter, sorts: d.sorts } : {}),
       ...extra,

@@ -1320,6 +1320,10 @@ export const tr = {
       moveEnd: 'Bitişi taşı',
       moveStart: 'Başlangıcı taşı',
       noDateCount: (n: number) => `Tarihsiz, ${n} sayfa`,
+      /** Task 13 review I3 and M12 (ours): an event's name with its date, what a move says, the keyboard way to date an undated page. */
+      eventLabel: (title: string, date: string) => `${title}, ${date}`,
+      moved: (title: string, date: string) => `${title}: ${date}`,
+      noDateKeys: 'Klavyeyle: sayfayı açıp tarihini girin.',
     },
     /** A database's version history (Plan 4 Task 11, parity §2.17). */
     history: {
