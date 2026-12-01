@@ -134,7 +134,12 @@ export class Workspace extends DurableObject {
 
   /** Tells the open sockets of every database a call moved. */
   private announce(ctx: RowsCtx, skip: ReadonlySet<string> = new Set()): void {
-    for (const [db, v] of ctx.moved ?? []) if (!skip.has(db)) notify(this.ctx, db, 'changed', v);
+    // A row write that added options changed the schema too: a `schema` notice with its schema_version.
+    for (const [db, v] of ctx.moved ?? []) {
+      if (skip.has(db)) continue;
+      const sv = ctx.schemaMoved?.get(db);
+      notify(this.ctx, db, sv === undefined ? 'changed' : 'schema', v, sv);
+    }
   }
 
   private get timing() {
@@ -204,11 +209,11 @@ export class Workspace extends DurableObject {
 
   /**
    * PATCH /api/databases/:id/schema: up to 20 schema operations, all or none (schema-ops.ts); formulas and rollups follow.
-   * `ifVersion`: the databases.version the edit was built on; another answers 409 schema_conflict (P4-R81).
+   * `ifVersion`: the databases.schema_version the edit was built on; another answers 409 schema_conflict (P4-R81, P4-R82).
    */
-  updateSchema(by: Caller, dbId: string, ops: unknown, ifVersion?: number): Promise<DbResult<{ schema: Schema; views: View[]; version: number }>> {
+  updateSchema(by: Caller, dbId: string, ops: unknown, ifVersion?: number): Promise<DbResult<{ schema: Schema; views: View[]; version: number; schema_version: number }>> {
     return this.lock(async () => {
-      let written: { id: string; schema: Schema }[] = [];
+      let written: { id: string; schema: Schema; schema_version?: number }[] = [];
       // A formula or rollup a change_type converts is read as the actor reads it (P4-R68); that
       // read's catch-up shares the call's context, so what it moved is announced too.
       const ctx = this.rowsCtx();
@@ -230,9 +235,9 @@ export class Workspace extends DurableObject {
       }
       this.cache.trim(this.cache.component(ids));
       // Every written schema is a `schema` notice (its version after the recompute); other databases the recompute moved, `changed`.
-      for (const id of ids) {
-        const v = this.cache.get(id)?.version ?? ctx.moved?.get(id) ?? (id === dbId ? r.value.version : undefined);
-        if (v !== undefined) notify(this.ctx, id, 'schema', v);
+      for (const w of written) {
+        const v = this.cache.get(w.id)?.version ?? ctx.moved?.get(w.id) ?? (w.id === dbId ? r.value.version : undefined);
+        if (v !== undefined) notify(this.ctx, w.id, 'schema', v, w.schema_version);
       }
       this.announce(ctx, new Set(ids));
       const v = this.cache.get(dbId)?.version;
@@ -357,7 +362,9 @@ export class Workspace extends DurableObject {
       if (recompute.length > 1) await this.cache.ensure(recompute).catch(() => undefined);
       await this.noteWrites(ctx, by);
       await this.rearmPending();
-      notify(this.ctx, dbId, 'schema', this.cache.get(dbId)?.version ?? ctx.moved?.get(dbId) ?? 0);
+      // The restored schema's schema_version (the 0018 trigger moved it when the schema changed).
+      const sv = await this.d1.prepare('SELECT schema_version FROM databases WHERE page_id = ?1').bind(dbId).first<number>('schema_version').catch(() => null);
+      notify(this.ctx, dbId, 'schema', this.cache.get(dbId)?.version ?? ctx.moved?.get(dbId) ?? 0, sv ?? undefined);
       this.announce(ctx, new Set([dbId]));
       this.cache.trim(this.cache.component([dbId]));
       await this.schedule();

@@ -32,7 +32,7 @@ export function RowProperties({ page }: { page: TreePage }) {
         stash = await read();
         seesDatabase = stash.database.title !== null;
         const { database, row } = stash;
-        return { id: database.id, title: database.title ?? '', icon: null, level: row.level, locked: false, schema: database.schema, views: [], version: 0 };
+        return { id: database.id, title: database.title ?? '', icon: null, level: row.level, locked: false, schema: database.schema, views: [], version: 0, schema_version: 0 };
       },
       query: async () => {
         const r = stash ?? (await read());

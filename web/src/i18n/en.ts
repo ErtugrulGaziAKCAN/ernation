@@ -1014,6 +1014,7 @@ export const en: Messages = {
       remove: 'Delete',
       colors: 'Colors',
       makeDefault: 'Make default',
+      voided: 'The option changed meanwhile; your change wasn’t applied.',
       removeTitle: 'Delete option',
       removeText: (name: string, rows: number | null) =>
         rows === null

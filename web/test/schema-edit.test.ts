@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import type { PropertyDef, Schema } from '@ernation/shared';
-import { ApiError } from '../src/api';
+import { ApiError, type DatabaseInfo } from '../src/api';
+import { createDbStore, type LiveMessage } from '../src/database/db-store';
 import { applyOptionEdit, configOf, modelOf, type OptionEdit, type OptionProp } from '../src/database/OptionsEditor';
 import type { SchemaOp } from '../src/database/PropertyMenu';
 import { createSchemaEdit, type SchemaBase } from '../src/database/schema-edit';
@@ -18,7 +19,7 @@ function server() {
   const patch = vi.fn(async (ops: SchemaOp[], ifVersion: number): Promise<SchemaBase> => {
     await Promise.resolve();
     if (ifVersion !== db.version) {
-      throw new ApiError(409, 'conflict', 'schema_conflict', { version: db.version }, null, { current_schema: structuredClone(db.schema), version: db.version });
+      throw new ApiError(409, 'conflict', 'schema_conflict', { version: db.version }, null, { current_schema: structuredClone(db.schema), schema_version: db.version });
     }
     for (const op of ops) {
       if (op.op !== 'update' || !op.config) continue;
@@ -92,7 +93,7 @@ describe('schema edits', () => {
     const a = client(srv);
     srv.patch.mockImplementation(async () => {
       srv.db.version++;
-      throw new ApiError(409, 'conflict', 'schema_conflict', null, null, { current_schema: srv.db.schema, version: srv.db.version });
+      throw new ApiError(409, 'conflict', 'schema_conflict', null, null, { current_schema: srv.db.schema, schema_version: srv.db.version });
     });
     await expect(a.edit.apply([{ op: 'delete', id: 's' }])).rejects.toMatchObject({ code: 'schema_conflict' });
     expect(srv.patch).toHaveBeenCalledTimes(3);
@@ -104,10 +105,10 @@ describe('schema edits', () => {
     expect(srv.patch).toHaveBeenCalledTimes(1);
   });
 
-  it('when the store heard of a newer version (rows written), the schema is read first and no conflict is provoked', async () => {
+  it('a schema notice of a newer schema_version: the schema is read first, so no conflict is provoked', async () => {
     const srv = server();
     let held: SchemaBase = { schema: structuredClone(srv.db.schema), version: srv.db.version };
-    srv.db.version = 5; // rows were written: the version moved, the schema did not
+    srv.db.version = 5; // someone changed the schema; the store's re-read has not come back yet
     const read = vi.fn(async () => ({ schema: structuredClone(srv.db.schema), version: srv.db.version }));
     const edit = createSchemaEdit({
       patch: (ops, v) => srv.patch(ops, v),
@@ -119,5 +120,72 @@ describe('schema edits', () => {
     await edit.apply([{ op: 'update', id: 's', config: { color: 'blue' } } as SchemaOp]);
     expect(read).toHaveBeenCalledOnce();
     expect(srv.patch.mock.calls.map((c) => c[1])).toEqual([5]);
+  });
+
+  it('a schema edit after someone else’s cell edit goes through without a pre-read or a 409 (P4-R82)', async () => {
+    // The real store: a cell edit elsewhere is a `changed` notice and a re-query at a newer row
+    // version; the schema_version it holds and has heard of stays.
+    vi.useFakeTimers();
+    try {
+      const info = (v: number): DatabaseInfo => ({ id: 'db', title: 'Görevler', icon: null, level: 'full', locked: false, schema: server().db.schema, views: [{ id: 'v', name: '', type: 'table' }], version: v, schema_version: 3 });
+      let rowVersion = 10;
+      let onMessage: (m: LiveMessage) => void = () => {};
+      const store = createDbStore('db', {
+        query: vi.fn(async () => ({ version: rowVersion, total: 0, rows: [], next_cursor: null })),
+        database: vi.fn(async () => info(rowVersion)),
+        connect: (cb) => ((onMessage = cb), () => {}),
+        now: () => 0,
+        report: () => {},
+      });
+      store.start();
+      await vi.advanceTimersByTimeAsync(0);
+      rowVersion = 11;
+      onMessage({ t: 'changed', v: 11 });
+      await vi.advanceTimersByTimeAsync(400);
+      const read = vi.fn();
+      const patch = vi.fn(async (_ops: SchemaOp[], v: number) => ({ schema: info(12).schema, version: v + 1 }));
+      const edit = createSchemaEdit({
+        patch,
+        store: () => {
+          const i = store.getState().info!;
+          return { schema: i.schema, version: i.schema_version };
+        },
+        refresh: () => store.refresh({ schema: true }),
+        seen: () => store.getState().seenVersion,
+        read,
+      });
+      const applied = edit.apply([{ op: 'update', id: 's', name: 'Önem' }]);
+      await vi.advanceTimersByTimeAsync(0);
+      await applied;
+      expect(read).not.toHaveBeenCalled();
+      expect(patch).toHaveBeenCalledOnce();
+      expect(patch.mock.calls[0]![1]).toBe(3);
+      store.stop();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('an edit that a conflict made void sends nothing and says so (N7)', async () => {
+    const srv = server();
+    const a = client(srv);
+    // Someone deleted option X meanwhile: the recolour, rebuilt on the current options, changes nothing.
+    srv.db.schema = { ...srv.db.schema, properties: srv.db.schema.properties.map((p) => (p.id === 's' ? ({ ...p, config: { options: [] } } as PropertyDef) : p)) };
+    srv.db.version++;
+    let voided = false;
+    const out = await a.edit.apply((schema) => {
+      const p = schema.properties.find((q) => q.id === 's') as OptionProp;
+      const before = modelOf(p);
+      const after = applyOptionEdit(before, { k: 'update', id: 'x', patch: { color: 'red' } });
+      if (after === before) {
+        voided = true;
+        return null;
+      }
+      return [{ op: 'update', id: 's', config: configOf(after) }];
+    });
+    expect(out).toBeNull();
+    expect(voided).toBe(true);
+    // One refused attempt (built on the old options), none after the rebuild.
+    expect(srv.patch).toHaveBeenCalledOnce();
   });
 });

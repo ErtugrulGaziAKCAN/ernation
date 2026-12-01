@@ -57,13 +57,13 @@ describe('schema', () => {
       (await env.DB.prepare('SELECT name, type, "notnull" AS nn FROM pragma_table_info(?)').bind(table).all<{ name: string; type: string; nn: number }>()).results
         .map((c) => [c.name, c.type, c.nn]);
     const dbCols = await colsOf('databases');
-    for (const c of [['version', 'INTEGER', 1], ['synced', 'TEXT', 1], ['uid_prefix', 'TEXT', 0]]) expect(dbCols).toContainEqual(c);
+    for (const c of [['version', 'INTEGER', 1], ['schema_version', 'INTEGER', 1], ['synced', 'TEXT', 1], ['uid_prefix', 'TEXT', 0]]) expect(dbCols).toContainEqual(c);
     const pageCols = await colsOf('pages');
     for (const c of [['dbv', 'INTEGER', 1], ['unique_num', 'INTEGER', 0], ['props_edited_at', 'INTEGER', 0]]) expect(pageCols).toContainEqual(c);
     const indexes = await names('index');
     for (const i of ['databases_uid_prefix', 'pages_rows_dbv', 'pages_unique_num']) expect(indexes, i).toContain(i);
     const triggers = await names('trigger');
-    for (const t of ['rows_version_ai', 'rows_version_au']) expect(triggers, t).toContain(t);
+    for (const t of ['rows_version_ai', 'rows_version_au', 'databases_schema_version']) expect(triggers, t).toContain(t);
     const bad = env.DB.prepare(`INSERT INTO history (id, page_id, at, actors, kind, snapshot, bytes, format) VALUES ('h2', 'p', 1, '[]', 'auto', x'00', 1, 'other')`);
     await expect(bad.run()).rejects.toThrow(/CHECK/);
   });

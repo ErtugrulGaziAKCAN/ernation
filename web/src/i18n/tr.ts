@@ -853,6 +853,7 @@ export const tr = {
       remove: 'Sil',
       colors: 'Renkler',
       makeDefault: 'Varsayılan yap',
+      voided: 'Seçenek bu arada değişti; değişikliğiniz uygulanmadı.',
       removeTitle: 'Seçeneği sil',
       /** `rows`: how many rows the reader sees that hold it; null while counting. */
       removeText: (name: string, rows: number | null) =>

@@ -424,6 +424,18 @@ describe('restoring a database version (P4-R15, P4-R18)', () => {
     expect((await versions(db)).filter((x) => x.kind === 'restore')).toHaveLength(1);
   });
 
+  it('a restore that changes the schema moves schema_version (P4-R82)', async () => {
+    const { id: db } = await newDb('Şema sürümü', [{ name: 'Not', type: 'rich_text' }]);
+    await rows(db, [{ title: 'Bir' }]);
+    await snapshotNow();
+    const [v] = await versions(db, ali);
+    await ops(db, [{ op: 'add', property: { name: 'Sonradan', type: 'number' } }]);
+    const sv = async () => (await e.DB.prepare('SELECT schema_version FROM databases WHERE page_id = ?').bind(db).first<number>('schema_version'))!;
+    const before = await sv();
+    expect((await send('POST', `/api/pages/${db}/history/${v!.id}/restore`, ali, {})).status).toBe(200);
+    expect(await sv()).toBe(before + 1);
+  });
+
   it('restore leaves row bodies untouched', async () => {
     const { id: db } = await newDb('Gövdeler');
     const [a] = await rows(db, [{ title: 'A' }]);

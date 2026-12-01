@@ -28,7 +28,7 @@ import { toast } from '../ui/toast';
 // Writes in flight and fields being typed in (drafts) count as unsynced for the leave guard (P4-R38,
 // `pendingDbWrites`).
 
-export type LiveMessage = { t: 'open' } | { t: 'close'; code: number } | { t: 'changed'; v?: number } | { t: 'schema'; v?: number };
+export type LiveMessage = { t: 'open' } | { t: 'close'; code: number } | { t: 'changed'; v?: number } | { t: 'schema'; v?: number; sv?: number };
 
 export type DbDeps = {
   query(body: QueryBody): Promise<QueryResult>;
@@ -57,9 +57,9 @@ export type DbState = {
   /** The last read failed: the rows shown may be out of date. */
   stale: boolean;
   /**
-   * The newest databases.version this store has heard of (its schema read, its queries, live
-   * notices). Above `info.version`, the database changed since the schema was read: a schema edit
-   * reads it again before building on it (P4-R81).
+   * The newest schema_version this store has heard of (its schema read, `schema` notices). Above
+   * `info.schema_version`, the schema changed since it was read: a schema edit reads it again before
+   * building on it (P4-R82; row writes move `version`, never this).
    */
   seenVersion: number;
 };
@@ -255,7 +255,7 @@ export function createDbStore(dbId: string, deps: DbDeps): DbStore {
     return confirmed.map((r) => (byRow.get(r.id) ?? []).reduce((acc, p) => applyValues(acc, p.values, deps.now()), r));
   };
   const emit = () => {
-    state = { status, info, rows: shown(), total, hasMore: cursor !== null, loadingMore, error, stale, seenVersion: Math.max(seen, info?.version ?? 0) };
+    state = { status, info, rows: shown(), total, hasMore: cursor !== null, loadingMore, error, stale, seenVersion: Math.max(seen, info?.schema_version ?? 0) };
     for (const l of [...listeners]) l();
   };
   /** Leaves the guard's list once stopped with nothing unsynced. */
@@ -289,7 +289,6 @@ export function createDbStore(dbId: string, deps: DbDeps): DbStore {
    */
   async function requery() {
     const result = await deps.query(body());
-    saw(result.version);
     const first = fresher(result.rows);
     if (pages <= 1) {
       confirmed = first;
@@ -371,7 +370,6 @@ export function createDbStore(dbId: string, deps: DbDeps): DbStore {
         reconnectTimer = setTimeout(connect, m.code === LIVE_EXPIRED ? 0 : backoffDelay(failures, FOCUSED_MS, deps.random));
         return;
       case 'changed':
-        saw(m.v);
         if (changedTimer === undefined) {
           changedTimer = setTimeout(() => {
             changedTimer = undefined;
@@ -380,7 +378,7 @@ export function createDbStore(dbId: string, deps: DbDeps): DbStore {
         }
         return;
       case 'schema':
-        saw(m.v);
+        saw(m.sv);
         void refresh({ schema: true });
         return;
     }
@@ -442,7 +440,6 @@ export function createDbStore(dbId: string, deps: DbDeps): DbStore {
       emit();
       try {
         const result = await deps.query(body({ cursor }));
-        saw(result.version);
         const have = new Set(confirmed.map((r) => r.id));
         confirmed = [...confirmed, ...fresher(result.rows).filter((r) => !have.has(r.id))];
         cursor = result.next_cursor;

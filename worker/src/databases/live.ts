@@ -54,9 +54,12 @@ export function acceptLive(state: DurableObjectState, request: Request, now: num
   return new Response(null, { status: 101, webSocket: client });
 }
 
-/** Tells the database's open sockets it changed (`changed`) or its schema did (`schema`). */
-export function notify(state: DurableObjectState, db: string, t: 'changed' | 'schema', v: number): void {
-  const message = JSON.stringify({ t, db, v });
+/**
+ * Tells the database's open sockets it changed (`changed`) or its schema did (`schema`, with `sv`:
+ * its schema_version, the base of the next schema edit, P4-R82).
+ */
+export function notify(state: DurableObjectState, db: string, t: 'changed' | 'schema', v: number, sv?: number): void {
+  const message = JSON.stringify(sv === undefined ? { t, db, v } : { t, db, v, sv });
   for (const ws of state.getWebSockets(db)) {
     try {
       ws.send(message);

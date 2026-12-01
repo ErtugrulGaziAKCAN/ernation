@@ -96,13 +96,15 @@ describe('live database notices', () => {
     live.close();
   });
 
-  it('a schema op sends {"t":"schema"}', async () => {
+  it('a schema op sends {"t":"schema"} with the schema_version to build the next edit on (P4-R82)', async () => {
     const { id: db } = await newDb(ali, 'Şemalı', [], [[bea, 'view']]);
     const live = await connect(db, bea);
     const res = await send('PATCH', `/api/databases/${db}/schema`, ali, { ops: [{ op: 'add', property: { name: 'Yeni', type: 'number' } }] });
     expect(res.status).toBe(200);
     await until(() => live.messages.length > 0, 3000, 'a schema notice');
-    expect(live.messages[0]).toEqual({ t: 'schema', db, v: await dbVersion(db) });
+    const sv = (await e.DB.prepare('SELECT schema_version FROM databases WHERE page_id = ?').bind(db).first<number>('schema_version'))!;
+    expect(sv).toBeGreaterThan(0);
+    expect(live.messages[0]).toEqual({ t: 'schema', db, v: await dbVersion(db), sv });
     live.close();
   });
 

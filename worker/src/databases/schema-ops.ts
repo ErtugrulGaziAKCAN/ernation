@@ -160,7 +160,7 @@ type Work = {
   touched: Set<string>;
 };
 
-type DbRead = { id: string; schema: string; views: string; version: number; title: string; trashed_at: number | null; locked: number; r: number; uid_prefix?: string | null };
+type DbRead = { id: string; schema: string; views: string; version: number; title: string; trashed_at: number | null; locked: number; r: number; uid_prefix?: string | null; schema_version?: number };
 /** An account; `listable`: 1 when the actor may list it (list-users' set, P4-R64). */
 type UserRead = { id: string; name: string; email: string; listable: number | null };
 type RowRead = PageRowOut;
@@ -227,7 +227,7 @@ export type ActorView = {
  * entries of every database written are updated in place (P4-R31). `onWritten` gets the
  * databases written with their new schemas (the DO recomputes their formulas and rollups).
  * `view`: the actor's masking of computed values a `change_type` converts; without it they convert as empty.
- * `ifVersion`: the databases.version the caller built the ops on; another answers 409 schema_conflict.
+ * `ifVersion`: the databases.schema_version the caller built the ops on; another answers 409 schema_conflict.
  */
 export async function updateSchema(
   d1: D1Database,
@@ -235,10 +235,10 @@ export async function updateSchema(
   by: Caller,
   dbId: string,
   rawOps: unknown,
-  onWritten?: (written: { id: string; schema: Schema }[]) => void,
+  onWritten?: (written: { id: string; schema: Schema; schema_version?: number }[]) => void,
   view?: ActorView,
   ifVersion?: number,
-): Promise<DbResult<{ schema: Schema; views: View[]; version: number }>> {
+): Promise<DbResult<{ schema: Schema; views: View[]; version: number; schema_version: number }>> {
   const list = parseOps(rawOps);
   if (!UUID.test(dbId)) return refuse(404, 'page_not_found');
   if (!list) return refuse(400, 'invalid_schema');
@@ -270,7 +270,7 @@ export async function updateSchema(
   const dbCols = (rank: string) =>
     `d.page_id AS id, d.schema, d.views, d.version, p.title, p.trashed_at, p.locked, ${rank} AS r`;
   const extra: D1PreparedStatement[] = [
-    d1.prepare(`SELECT ${dbCols('0')}, d.uid_prefix FROM databases d JOIN pages p ON p.id = d.page_id WHERE d.page_id = ?1`).bind(dbId),
+    d1.prepare(`SELECT ${dbCols('0')}, d.uid_prefix, d.schema_version FROM databases d JOIN pages p ON p.id = d.page_id WHERE d.page_id = ?1`).bind(dbId),
     // Its relation targets and the new ones, with the caller's rank on each.
     d1.prepare(
       `SELECT ${dbCols(rankOnPageSql('p', '?3'))} FROM databases d JOIN pages p ON p.id = d.page_id AND p.kind = 'database'
@@ -354,11 +354,13 @@ export async function updateSchema(
   if (access.page.kind !== 'database' || !self) return refuse(400, 'not_a_database');
   if (rankOf(access.level) < EDIT) return refuse(403, 'forbidden');
   if (access.page.locked) return refuse(409, 'page_locked');
-  // Built on another version (P4-R81): nothing is written; the current schema comes back to rebuild
-  // the edit on. Checked inside the DO's lock, which every schema and row write of the database takes.
-  if (ifVersion !== undefined && self.version !== ifVersion) {
+  // Built on another schema (P4-R81, P4-R82: `schema_version`, which only a schema change moves):
+  // nothing is written; the current schema comes back to rebuild the edit on. Checked inside the
+  // DO's lock, which every schema and row write of the database takes.
+  const sv = self.schema_version ?? 0;
+  if (ifVersion !== undefined && sv !== ifVersion) {
     const current = workOf({ ...self, r: rankOf(access.level) });
-    return { ...refuse(409, 'schema_conflict', { version: self.version }), extra: { current_schema: current.schema, version: self.version } };
+    return { ...refuse(409, 'schema_conflict', { schema_version: sv }), extra: { current_schema: current.schema, schema_version: sv } };
   }
 
   const work = new Map<string, Work>();
@@ -483,7 +485,7 @@ export async function updateSchema(
     (w) => w === A || JSON.stringify(w.schema) !== w.before.schema || JSON.stringify(w.views) !== w.before.views,
   );
   const aChanged = JSON.stringify(A.schema) !== A.before.schema || JSON.stringify(A.views) !== A.before.views || rowWrites.length > 0 || prefix !== (self.uid_prefix ?? null);
-  if (!aChanged && written.length === 1) return ok({ schema: A.schema, views: A.views, version: A.version });
+  if (!aChanged && written.length === 1) return ok({ schema: A.schema, views: A.views, version: A.version, schema_version: self.schema_version ?? 0 });
 
   // One batch. Every statement carries the guard over ?1 (the database), ?2 (the caller) and ?3
   // (the targets that get a two-way partner): a grant revoked or a lock set since the read stops all of it.
@@ -531,7 +533,7 @@ export async function updateSchema(
     ),
     // meta.seq moves only when the write went through (as every statement here, under the guard).
     stmt(`UPDATE meta SET value = CAST(${SEQ_BASE} AS TEXT) WHERE key = 'seq' AND ${guard}`),
-    d1.prepare(`SELECT page_id, version FROM databases WHERE page_id IN (SELECT value FROM json_each(?1))`).bind(JSON.stringify(written.map((w) => w.id))),
+    d1.prepare(`SELECT page_id, version, schema_version FROM databases WHERE page_id IN (SELECT value FROM json_each(?1))`).bind(JSON.stringify(written.map((w) => w.id))),
   );
   let out: D1Result[];
   try {
@@ -542,7 +544,9 @@ export async function updateSchema(
     throw e;
   }
   if ((out[0]?.meta.changes ?? 0) === 0) return refuse(409, 'page_conflict');
-  const versions = new Map(((out.at(-1)?.results ?? []) as { page_id: string; version: number }[]).map((r) => [r.page_id, r.version]));
+  const after = (out.at(-1)?.results ?? []) as { page_id: string; version: number; schema_version: number }[];
+  const versions = new Map(after.map((r) => [r.page_id, r.version]));
+  const schemaVersions = new Map(after.map((r) => [r.page_id, r.schema_version]));
 
   // The cache follows: schemas and views always; the version (and A's rows) only when no write
   // bypassed the DO in between, else the next `ensure` reads the rows past the version it holds.
@@ -573,8 +577,8 @@ export async function updateSchema(
     }
     if (inStep) c.version = after;
   }
-  onWritten?.(written.map((w) => ({ id: w.id, schema: w.schema })));
-  return ok({ schema: A.schema, views: A.views, version: versions.get(dbId) ?? A.version + 1 });
+  onWritten?.(written.map((w) => ({ id: w.id, schema: w.schema, schema_version: schemaVersions.get(w.id) })));
+  return ok({ schema: A.schema, views: A.views, version: versions.get(dbId) ?? A.version + 1, schema_version: schemaVersions.get(dbId) ?? (self.schema_version ?? 0) });
 }
 
 /** JSON objects of `writes` (id → value), each at most CHUNK_JSON characters: one bulk statement's parameter. */

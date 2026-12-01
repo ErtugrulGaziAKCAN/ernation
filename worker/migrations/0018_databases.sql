@@ -5,6 +5,11 @@
 -- (the DO's alone) move the version but not `dbv` (Plan 4 Task 6): never sync rows by `dbv` to
 -- learn computed changes.
 ALTER TABLE databases ADD COLUMN version INTEGER NOT NULL DEFAULT 0;
+-- `schema_version` moves only when the schema itself changes (P4-R82): the precondition of a schema
+-- edit (`if_schema_version`), so a row write (which moves `version`) never refuses one. The trigger
+-- below moves it on every write of a different schema: schema ops, a restore, a row write that adds
+-- an option. `views` is not counted.
+ALTER TABLE databases ADD COLUMN schema_version INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE databases ADD COLUMN synced TEXT NOT NULL DEFAULT '{}'; -- {"self": v, "targets": {"<db>": v}}: what computed values reflect
 ALTER TABLE databases ADD COLUMN uid_prefix TEXT;
 CREATE UNIQUE INDEX databases_uid_prefix ON databases (uid_prefix) WHERE uid_prefix IS NOT NULL;
@@ -31,4 +36,9 @@ CREATE TRIGGER rows_version_au AFTER UPDATE OF title, icon, props, trashed_at, a
 WHEN new.kind = 'row' AND new.dbv IS old.dbv BEGIN
   UPDATE databases SET version = version + 1 WHERE page_id IN (new.parent_id, old.parent_id);
   UPDATE pages SET dbv = COALESCE((SELECT version FROM databases WHERE page_id = new.parent_id), 0) WHERE rid = new.rid;
+END;
+-- `WHEN` keeps a write that sets the schema it already has (rows.ts `COALESCE(?, schema)`) from
+-- moving it; recursive triggers are off, and this one updates another column.
+CREATE TRIGGER databases_schema_version AFTER UPDATE OF schema ON databases WHEN new.schema IS NOT old.schema BEGIN
+  UPDATE databases SET schema_version = schema_version + 1 WHERE page_id = new.page_id;
 END;

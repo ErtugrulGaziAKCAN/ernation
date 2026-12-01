@@ -19,7 +19,7 @@ const SCHEMA: Schema = {
   ],
   sub_items: null,
 };
-const info = (schema: Schema = SCHEMA, version = 1): DatabaseInfo => ({ id: DB, title: 'Görevler', icon: null, level: 'full', locked: false, schema, views: [{ id: 'v1', name: '', type: 'table' }], version });
+const info = (schema: Schema = SCHEMA, version = 1): DatabaseInfo => ({ id: DB, title: 'Görevler', icon: null, level: 'full', locked: false, schema, views: [{ id: 'v1', name: '', type: 'table' }], version, schema_version: version });
 
 let n = 0;
 const row = (id: string, values: Record<string, unknown> = {}, title = id): DbRow => ({

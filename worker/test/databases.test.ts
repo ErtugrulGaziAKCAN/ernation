@@ -39,7 +39,7 @@ async function pageFor(grants: [Who, Level][], title = 'Üst sayfa'): Promise<st
 }
 
 type DbOut = { page: { id: string; kind: string; title: string }; database: { schema: Schema; views: { id: string; name: string; type: string }[] } };
-type SchemaOut = { schema: Schema; views: unknown[]; version: number };
+type SchemaOut = { schema: Schema; views: unknown[]; version: number; schema_version: number };
 
 async function createDb(who: Who, parent: string, body: Record<string, unknown> = {}): Promise<DbOut> {
   const res = await send('POST', '/api/databases', who, { parent: { kind: 'page', id: parent }, title: 'Görevler', ...body });
@@ -57,6 +57,7 @@ async function refusal(res: Response) {
   return { status: res.status, code: body.code, ...(body.params ? { params: body.params } : {}) };
 }
 const prop = (s: Schema, name: string) => s.properties.find((p) => p.name === name)!;
+const json = async (res: Response) => (await res.json()) as any;
 async function newRow(who: Who, db: string, title: string): Promise<string> {
   const res = await send('POST', '/api/pages', who, { parent: { kind: 'page', id: db }, title });
   expect(res.status).toBe(201);
@@ -216,30 +217,58 @@ describe('PATCH /api/databases/:id/schema', () => {
     expect(await refusal(await patch(ali, db, [{ op: 'delete', id: 'yok' }]))).toMatchObject({ status: 404, code: 'property_not_found' });
   });
 
-  it('if_schema_version: a matching version writes; a stale one answers 409 schema_conflict with the current schema; leaving it out writes as before (P4-R81)', async () => {
+  it('if_schema_version: a matching schema_version writes; a stale one answers 409 schema_conflict with the current schema; leaving it out writes as before (P4-R81, P4-R82)', async () => {
     const db = (await createDb(ali, await pageFor([[ali, 'edit']]))).page.id;
-    const v0 = (await e.DB.prepare('SELECT version FROM databases WHERE page_id = ?').bind(db).first<number>('version'))!;
+    const sv0 = (await json(await send('GET', `/api/databases/${db}`, ali))).database.schema_version as number;
     const add = (name: string) => [{ op: 'add', property: { name, type: 'select', config: { options: [{ name: name + ' 1' }] } } }];
-    // Matching: written, and the answer's version is the next one to send.
-    let res = await send('PATCH', `/api/databases/${db}/schema`, ali, { ops: add('Bir'), if_schema_version: v0 });
+    // Matching: written, and the answer's schema_version is the next one to send.
+    let res = await send('PATCH', `/api/databases/${db}/schema`, ali, { ops: add('Bir'), if_schema_version: sv0 });
     expect(res.status).toBe(200);
-    const v1 = ((await res.json()) as SchemaOut).version;
-    expect(v1).toBeGreaterThan(v0);
-    // Stale (built on v0): nothing written; the current schema and version come back to rebuild on.
-    res = await send('PATCH', `/api/databases/${db}/schema`, ali, { ops: add('İki'), if_schema_version: v0 });
+    const sv1 = ((await res.json()) as SchemaOut).schema_version;
+    expect(sv1).toBe(sv0 + 1);
+    // A row write moves `version`, not `schema_version`: an edit built on sv1 still goes through.
+    await newRow(ali, db, 'Satır');
+    // Stale (built on sv0): nothing written; the current schema and schema_version come back to rebuild on.
+    res = await send('PATCH', `/api/databases/${db}/schema`, ali, { ops: add('İki'), if_schema_version: sv0 });
     expect(res.status).toBe(409);
-    const body = (await res.json()) as { code: string; error: string; params: { version: number }; current_schema: Schema; version: number };
+    const body = (await res.json()) as { code: string; error: string; params: { schema_version: number }; current_schema: Schema; schema_version: number };
     expect(body.code).toBe('schema_conflict');
     expect(body.error).toBe('Alanlar aynı anda değişti; yeniden deneyin.');
-    expect(body.version).toBe(v1);
-    expect(body.params.version).toBe(v1);
+    expect(body.schema_version).toBe(sv1);
+    expect(body.params.schema_version).toBe(sv1);
     expect(body.current_schema.properties.map((p) => p.name)).toEqual(['Ad', 'Bir']);
     expect((await schemaOf(db)).properties.map((p) => p.name)).toEqual(['Ad', 'Bir']);
+    res = await send('PATCH', `/api/databases/${db}/schema`, ali, { ops: add('İki'), if_schema_version: sv1 });
+    expect(res.status).toBe(200);
     // Left out: written as before (REST and MCP callers that never send it).
-    expect((await ops(ali, db, add('İki'))).schema.properties.map((p) => p.name)).toEqual(['Ad', 'Bir', 'İki']);
+    expect((await ops(ali, db, add('Üç'))).schema.properties.map((p) => p.name)).toEqual(['Ad', 'Bir', 'İki', 'Üç']);
     // Not a whole number: refused before anything is read.
-    res = await send('PATCH', `/api/databases/${db}/schema`, ali, { ops: add('Üç'), if_schema_version: 'x' });
+    res = await send('PATCH', `/api/databases/${db}/schema`, ali, { ops: add('Dört'), if_schema_version: 'x' });
     expect(await refusal(res)).toMatchObject({ status: 400, code: 'invalid_request' });
+  });
+
+  it('schema_version moves with every write of the schema (schema ops, a row write that creates an option), not with a plain row write or a views change (P4-R82)', async () => {
+    const db = (await createDb(ali, await pageFor([[ali, 'edit']]))).page.id;
+    const sv = async () => (await e.DB.prepare('SELECT schema_version FROM databases WHERE page_id = ?').bind(db).first<number>('schema_version'))!;
+    const s0 = await sv();
+    const out = await ops(ali, db, [{ op: 'add', property: { name: 'Etiket', type: 'select', config: { options: [{ name: 'A' }] } } }]);
+    expect(await sv()).toBe(s0 + 1);
+    expect(out.schema_version).toBe(s0 + 1);
+    const tag = prop(out.schema, 'Etiket');
+    const row = await newRow(ali, db, 'Satır');
+    expect(await sv()).toBe(s0 + 1);
+    // A value write with an existing option: the schema stays.
+    const write = (values: Record<string, unknown>) => send('PATCH', `/api/pages/${row}/properties`, ali, { values });
+    expect((await write({ [tag.id]: (tag.config as { options: { id: string }[] }).options[0]!.id })).status).toBe(200);
+    expect(await sv()).toBe(s0 + 1);
+    // A value naming a new option adds it to the schema.
+    expect((await write({ [tag.id]: { name: 'Yeni' } })).status).toBe(200);
+    expect(await sv()).toBe(s0 + 2);
+    // GET answers it.
+    expect((await json(await send('GET', `/api/databases/${db}`, ali))).database.schema_version).toBe(s0 + 2);
+    // The views column alone does not move it.
+    await e.DB.prepare(`UPDATE databases SET views = '[]' WHERE page_id = ?`).bind(db).run();
+    expect(await sv()).toBe(s0 + 2);
   });
 
   it('the title property cannot be deleted or retyped; limits and names are checked', async () => {

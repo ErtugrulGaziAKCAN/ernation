@@ -113,4 +113,51 @@ describe('Modal focus trap', () => {
     // The first control of the window: its close button in the title bar.
     expect(document.activeElement).toBe(dialog.querySelector('.modal-close'));
   });
+
+  it('a focused control out of the tab order (tabindex -1) stays in the cycle (N6)', async () => {
+    const { Modal } = await import('../src/ui/Modal');
+    act(() =>
+      root.render(
+        <Modal label="Pencere" onClose={() => {}}>
+          <button type="button" tabIndex={0}>
+            Bir
+          </button>
+          <button type="button" tabIndex={-1}>
+            İki
+          </button>
+          <button type="button">Üç</button>
+          <button type="button" tabIndex={-1}>
+            Dört
+          </button>
+        </Modal>,
+      ),
+    );
+    const dialog = document.querySelector<HTMLElement>('[role="dialog"]')!;
+    const [, two, , four] = [...dialog.querySelectorAll<HTMLElement>('button')].filter((b) => b.textContent);
+    // Between controls the browser moves on: the trap does not pull focus back to the first.
+    two!.focus();
+    expect(tab()).toBe(false);
+    // The last one, focused while out of the tab order: Tab wraps to the first control.
+    four!.focus();
+    expect(tab()).toBe(true);
+    expect(document.activeElement).toBe(dialog.querySelector('.modal-close'));
+  });
+
+  it('the same in a Popover (N6)', () => {
+    act(() =>
+      root.render(
+        <Popover anchor={anchor} onClose={() => {}} label="Liste">
+          <button type="button">Bir</button>
+          <button type="button" tabIndex={-1}>
+            İki
+          </button>
+          <button type="button">Üç</button>
+        </Popover>,
+      ),
+    );
+    const buttons = [...document.querySelectorAll<HTMLElement>('[role="dialog"] button')];
+    buttons[1]!.focus();
+    expect(tab()).toBe(false);
+    expect(tab(true)).toBe(false);
+  });
 });

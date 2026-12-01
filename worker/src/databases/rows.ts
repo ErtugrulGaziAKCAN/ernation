@@ -128,6 +128,8 @@ export type RowsCtx = {
   usersAt: { at: number };
   /** Filled by every write batch: database id → its version after the batch, for each database the batch moved (live notices). */
   moved?: Map<string, number>;
+  /** Databases whose schema a row write changed (new options), with their schema_version after it (P4-R82). */
+  schemaMoved?: Map<string, number>;
   /** Filled by every write batch: the databases whose stored values or schema it wrote (the DO snapshots them later, P4-R44). */
   wrote?: Set<string>;
   /** Masks the rows a write answers with (the DO sets it; without it rows go out unmasked). */
@@ -1121,7 +1123,7 @@ export async function commit(ctx: RowsCtx, txn: Txn, changed: Map<string, Set<st
     stmts.push(...txn.extra(`EXISTS (SELECT 1 FROM databases mk WHERE mk.page_id = '${mainId}' AND mk.synced ->> '$.w' = '${nonce}')`));
   }
   const versionsAt = stmts.length;
-  stmts.push(d1.prepare(`SELECT page_id, version FROM databases WHERE page_id IN (SELECT value FROM json_each(?1))`).bind(JSON.stringify(order)));
+  stmts.push(d1.prepare(`SELECT page_id, version, schema_version FROM databases WHERE page_id IN (SELECT value FROM json_each(?1))`).bind(JSON.stringify(order)));
   const pagesAt = stmts.length;
   for (const id of txn.pages ?? []) {
     stmts.push(d1.prepare(`SELECT ${pageJson('p', rankOnPageSql('p', '?2'), '?2')} AS j FROM pages p WHERE p.id = ?1`).bind(id, txn.by.id));
@@ -1131,7 +1133,9 @@ export async function commit(ctx: RowsCtx, txn: Txn, changed: Map<string, Set<st
 
   // The cache follows. A database's version moves only when nothing else wrote it in between
   // (else the next `ensure` reads the rows past the version it holds, ours included).
-  const versions = new Map(((out[versionsAt]?.results ?? []) as { page_id: string; version: number }[]).map((r) => [r.page_id, r.version]));
+  const versionRows = (out[versionsAt]?.results ?? []) as { page_id: string; version: number; schema_version: number }[];
+  const versions = new Map(versionRows.map((r) => [r.page_id, r.version]));
+  const schemaVersions = new Map(versionRows.map((r) => [r.page_id, r.schema_version]));
   for (const id of order) {
     const db = store.get(id);
     if (!db) continue;
@@ -1139,7 +1143,11 @@ export async function commit(ctx: RowsCtx, txn: Txn, changed: Map<string, Set<st
     const inStep = after === db.version + (bumped.has(id) ? 1 : 0);
     db.synced = { self: inStep ? after : db.version, targets: syncs.get(id) ?? db.synced.targets };
     const schema = txn.schemas.get(id);
-    if (schema) store.schemaChanged(id, schema);
+    if (schema) {
+      store.schemaChanged(id, schema);
+      const sv = schemaVersions.get(id);
+      if (sv !== undefined) (ctx.schemaMoved ??= new Map()).set(id, sv);
+    }
     if (txn.uid.has(id)) db.next_unique_id = txn.uid.get(id)!;
     for (const s of byDb.get(id) ?? []) if (!s.trashed) store.setRow(db, { ...s.row, dbv: after, parent_item: parentItemOf(db.schema, s.row.values) });
     for (const [rid, c] of computedOnly.get(id) ?? []) {

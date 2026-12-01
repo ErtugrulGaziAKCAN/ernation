@@ -1,7 +1,8 @@
 import { Plus, Table as TableIcon } from 'lucide-react';
 import { useEffect, useMemo, useState } from 'react';
 import { api, type TreePage } from '../api';
-import { useLocale, useT } from '../i18n';
+import { messages, useLocale, useT } from '../i18n';
+import { toast } from '../ui/toast';
 import { closeHistory, useHistoryOpen, usePageState } from '../page/page-state';
 import type { CellCtx } from './cells';
 import { DatabaseHistory, DatabasePreview, type ShownVersion } from './DatabaseHistory';
@@ -66,14 +67,19 @@ export function DatabaseView({ page }: { page: TreePage }) {
   const schemaEdit = useMemo(
     () =>
       createSchemaEdit({
-        patch: (ops, ifVersion) => api.patchSchema(page.id, ops, ifVersion),
+        patch: (ops, ifVersion) => api.patchSchema(page.id, ops, ifVersion).then((r) => ({ schema: r.schema, version: r.schema_version })),
         store: () => {
           const i = store.getState().info;
-          return i ? { schema: i.schema, version: i.version } : null;
+          return i ? { schema: i.schema, version: i.schema_version } : null;
         },
         refresh: () => store.refresh({ schema: true }),
         seen: () => store.getState().seenVersion,
-        read: () => api.database(page.id).then((d) => ({ schema: d.schema, version: d.version })),
+        read: () => api.database(page.id).then((d) => ({ schema: d.schema, version: d.schema_version })),
+        // The store reports a failed read itself (stale notice and toast); a read that came back
+        // older than the save says the same.
+        behind: () => {
+          if (!store.getState().stale) toast(messages().database.stale);
+        },
       }),
     [page.id, store],
   );

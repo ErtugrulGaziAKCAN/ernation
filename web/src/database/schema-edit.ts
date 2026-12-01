@@ -2,35 +2,38 @@ import type { Schema } from '@ernation/shared';
 import { ApiError } from '../api';
 import type { SchemaOp } from './PropertyMenu';
 
-// How the property menus write a database's schema (Plan 4 Task 11, P4-R79, P4-R81). Every PATCH
-// says which databases.version it was built on (`if_schema_version`); when someone changed the
-// database in between, the server answers 409 schema_conflict with the current schema and
-// version, and the edit is built again on those and sent again (at most twice more). An edit is
-// built on the newest schema this window knows: the store's, or the last save's answer when the
-// store has not caught up (a failed re-read never makes an edit undo an earlier one), read again
-// first when the store heard of a newer version (rows written since move it too), so a conflict
-// is left for edits that really cross. Edits that
-// must not overtake each other (option changes, colour arrows) run one after another (`enqueue`).
-// Once a save answered, the store is read again until it holds that version; a re-read that fails
-// is the store's own stale notice, never this edit's error.
+// How the property menus write a database's schema (Plan 4 Task 11, P4-R79, P4-R81, P4-R82).
+// Every PATCH says which databases.schema_version it was built on (`if_schema_version`; only a
+// schema change moves it, never a row write); when the schema changed in between, the server
+// answers 409 schema_conflict with the current schema and schema_version, and the edit is built
+// again on those and sent again (at most twice more). An edit is built on the newest schema this
+// window knows: the store's, or the last save's answer when the store has not caught up (a failed
+// re-read never makes an edit undo an earlier one), read again first when a `schema` notice told
+// of a newer schema_version than the store holds. Edits that must not overtake each other (option
+// changes, colour arrows) run one after another (`enqueue`). Once a save answered, the store is
+// read again until it holds that schema_version; when it cannot, `behind` says so (the table's
+// stale notice), never this edit's error.
 
 export const MAX_SCHEMA_RETRIES = 2;
 
+/** A schema and its schema_version. */
 export type SchemaBase = { schema: Schema; version: number };
 /** Ops, or how to build them on a schema; a builder that answers null has nothing to send. */
 export type SchemaEditBuild = SchemaOp[] | ((schema: Schema) => SchemaOp[] | null);
 
 export type SchemaEditDeps = {
-  /** PATCH /api/databases/:id/schema with `if_schema_version`. */
+  /** PATCH /api/databases/:id/schema with `if_schema_version`: the new schema and its schema_version. */
   patch(ops: SchemaOp[], ifVersion: number): Promise<SchemaBase>;
   /** The schema and version the store holds now (null before its first read). */
   store(): SchemaBase | null;
   /** Reads the schema and rows again; reports its own failure. */
   refresh(): Promise<void>;
-  /** The newest version heard of (queries, live notices); above the base's, the base is read first. */
+  /** The newest schema_version heard of (`schema` notices); above the base's, the base is read first. */
   seen?(): number;
-  /** GET /api/databases/:id: the schema and version now. */
+  /** GET /api/databases/:id: the schema and schema_version now. */
   read?(): Promise<SchemaBase>;
+  /** A save answered but the store could not be brought to it: the table says its values may be out of date. */
+  behind?(): void;
 };
 
 export type SchemaEdit = {
@@ -45,7 +48,7 @@ export type SchemaEdit = {
 const conflictBase = (e: unknown): SchemaBase | null => {
   if (!(e instanceof ApiError) || e.code !== 'schema_conflict' || !e.body) return null;
   const schema = e.body.current_schema as Schema | undefined;
-  const version = e.body.version;
+  const version = e.body.schema_version;
   return schema && Array.isArray(schema.properties) && typeof version === 'number' ? { schema, version } : null;
 };
 
@@ -62,8 +65,8 @@ export function createSchemaEdit(deps: SchemaEditDeps): SchemaEdit {
   async function apply(build: SchemaEditBuild): Promise<Schema | null> {
     let base = newest();
     if (!base) throw new Error('schema not loaded');
-    // The database moved since the schema was read (a row write moves its version too): read it
-    // now rather than send a version the server is sure to refuse.
+    // A `schema` notice told of a newer schema than the store holds (its re-read is on the way):
+    // read it now rather than send a schema_version the server is sure to refuse.
     if (deps.read && (deps.seen?.() ?? 0) > base.version) {
       try {
         base = await deps.read();
@@ -95,6 +98,7 @@ export function createSchemaEdit(deps: SchemaEditDeps): SchemaEdit {
           break;
         }
       }
+      if ((deps.store()?.version ?? 0) < saved.version) deps.behind?.();
       return saved.schema;
     }
   }

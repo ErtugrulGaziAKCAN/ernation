@@ -32,5 +32,13 @@ function shown(el: HTMLElement, root: HTMLElement): boolean {
  * control hidden by CSS or an attribute is left out, so the wrap never aims at one (P4-R81 N5).
  */
 export function tabbables(root: HTMLElement): HTMLElement[] {
-  return [...root.querySelectorAll<HTMLElement>(FOCUSABLE)].filter((c) => c.tabIndex >= 0 && shown(c, root));
+  const list = [...root.querySelectorAll<HTMLElement>(FOCUSABLE)].filter((c) => c.tabIndex >= 0 && shown(c, root));
+  // The focused control stays in the cycle even when it is out of the tab order (a roving item at
+  // tabindex -1 just focused with the arrows), so Tab goes on from it, not back to the first (N6).
+  const active = document.activeElement;
+  if (active instanceof HTMLElement && active !== root && root.contains(active) && !list.includes(active) && shown(active, root)) {
+    const at = list.findIndex((c) => active.compareDocumentPosition(c) & Node.DOCUMENT_POSITION_FOLLOWING);
+    list.splice(at < 0 ? list.length : at, 0, active);
+  }
+  return list;
 }

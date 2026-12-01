@@ -28,7 +28,7 @@ describe('leave guard and database writes', () => {
     let answer!: (r: DbRow) => void;
     const store = createDbStore(DB, {
       query: async () => ({ version: 1, total: 1, rows: [row({})], next_cursor: null }),
-      database: async () => ({ id: DB, title: 'Db', icon: null, level: 'full', locked: false, schema: { properties: [{ id: 'title', name: 'Ad', type: 'title', config: {} }], sub_items: null }, views: [], version: 1 }),
+      database: async () => ({ id: DB, title: 'Db', icon: null, level: 'full', locked: false, schema: { properties: [{ id: 'title', name: 'Ad', type: 'title', config: {} }], sub_items: null }, views: [], version: 1, schema_version: 1 }),
       connect: () => () => {},
       now: () => 0,
       write: () => new Promise((resolve) => (answer = resolve)),
@@ -60,7 +60,7 @@ describe('leave guard and database writes', () => {
     vi.stubGlobal('window', { ...globalThis.window, ernationDesktop: { leaveGuard: false } });
     const store = createDbStore(DB, {
       query: async () => ({ version: 1, total: 1, rows: [row({})], next_cursor: null }),
-      database: async () => ({ id: DB, title: 'Db', icon: null, level: 'full', locked: false, schema: { properties: [{ id: 'title', name: 'Ad', type: 'title', config: {} }], sub_items: null }, views: [], version: 1 }),
+      database: async () => ({ id: DB, title: 'Db', icon: null, level: 'full', locked: false, schema: { properties: [{ id: 'title', name: 'Ad', type: 'title', config: {} }], sub_items: null }, views: [], version: 1, schema_version: 1 }),
       connect: () => () => {},
       now: () => 0,
       write: () => new Promise((resolve) => (answer = resolve)),

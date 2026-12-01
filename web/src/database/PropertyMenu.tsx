@@ -84,14 +84,28 @@ export function PropertyMenu(props: { anchor: HTMLElement; prop: PropertyDef; db
   // Option edits are deltas built, one after another, on the newest options this window knows
   // (P4-R79 M2, P4-R81): another person's option added meanwhile stays, the queue never undoes its
   // own earlier edit, and a save built on an old version is rebuilt on the current one.
+  // An edit that the options as they are now make void (its option deleted, its new name taken
+  // meanwhile) sends nothing and says so (N7).
   const editOptions = (edit: OptionEdit): Promise<boolean> =>
-    db.enqueue(() =>
-      apply((schema) => {
+    db.enqueue(async () => {
+      let voided = false;
+      const ok = await apply((schema) => {
         const latest = schema.properties.find((p) => p.id === prop.id);
-        if (!latest || (latest.type !== 'select' && latest.type !== 'multi_select' && latest.type !== 'status')) return null;
-        return [{ op: 'update', id: prop.id, config: configOf(applyOptionEdit(modelOf(latest), edit)) }];
-      }),
-    );
+        if (!latest || (latest.type !== 'select' && latest.type !== 'multi_select' && latest.type !== 'status')) {
+          voided = true;
+          return null;
+        }
+        const before = modelOf(latest);
+        const after = applyOptionEdit(before, edit);
+        if (after === before) {
+          voided = true;
+          return null;
+        }
+        return [{ op: 'update', id: prop.id, config: configOf(after) }];
+      });
+      if (voided) setError(m.database.options.voided);
+      return ok && !voided;
+    });
   // The name is saved when it changed, also when the menu closes without Enter or a blur.
   const sentName = useRef(prop.name);
   const commitName = () => {
@@ -275,7 +289,7 @@ function RelationMenu({ prop, db, update }: { prop: Extract<PropertyDef, { type:
             await api.patchSchema(prop.config.target, [{ op: 'update', id: partner, name }], version);
             return;
           } catch (e) {
-            const now = e instanceof ApiError && e.code === 'schema_conflict' ? e.body?.version : undefined;
+            const now = e instanceof ApiError && e.code === 'schema_conflict' ? e.body?.schema_version : undefined;
             if (typeof now !== 'number' || attempt >= MAX_SCHEMA_RETRIES) throw e;
             version = now;
           }

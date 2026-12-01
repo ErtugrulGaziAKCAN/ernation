@@ -100,7 +100,7 @@ export function RelationSettings(props: {
     sent.current = next;
     setRenameError(null);
     try {
-      await props.onRenamePartner(next, typeof partnerInfo === 'object' ? partnerInfo.version : 0);
+      await props.onRenamePartner(next, typeof partnerInfo === 'object' ? partnerInfo.schema_version : 0);
     } catch (e) {
       sent.current = null;
       setRenameError(errorText(e));

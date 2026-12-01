@@ -89,7 +89,8 @@ export type TeamspacePatch = Partial<{ name: string; icon: string | null; descri
 /** A database view (Plan 4 Task 5); Plan 4's table reads only `id` and `name` ('' is the default view). */
 export type DbView = { id: string; name: string; type: string };
 /** The `database` object of GET /api/databases/:id. */
-export type DatabaseInfo = { id: string; title: string; icon: string | null; level: Level; locked: boolean; schema: Schema; views: DbView[]; version: number };
+/** `version` moves with every row write; `schema_version` only when the schema changes (the base of a schema edit, P4-R82). */
+export type DatabaseInfo = { id: string; title: string; icon: string | null; level: Level; locked: boolean; schema: Schema; views: DbView[]; version: number; schema_version: number };
 /**
  * A row as the API shows it (`format: 'ids'`): stored values and Computed results by property id
  * (title, unique ID, times and authors are the row's own fields). A relation list may end with
@@ -292,11 +293,11 @@ export const api = {
   createRows: (id: string, rows: NewRow[]) => request<{ rows: DbRow[] }>('POST', `/api/databases/${id}/rows`, { rows }).then((r) => r.rows),
   /**
    * Schema ops (PATCH /api/databases/:id/schema), `edit` on the database: the new schema and views.
-   * `ifVersion`: the databases.version the ops were built on; another answers 409 schema_conflict
-   * with `current_schema` and `version` in the error body (P4-R81).
+   * `ifVersion`: the databases.schema_version the ops were built on; another answers 409
+   * schema_conflict with `current_schema` and `schema_version` in the error body (P4-R81, P4-R82).
    */
   patchSchema: (id: string, ops: unknown[], ifVersion?: number) =>
-    request<{ schema: Schema; views: DbView[]; version: number }>('PATCH', `/api/databases/${id}/schema`, ifVersion === undefined ? { ops } : { ops, if_schema_version: ifVersion }),
+    request<{ schema: Schema; views: DbView[]; version: number; schema_version: number }>('PATCH', `/api/databases/${id}/schema`, ifVersion === undefined ? { ops } : { ops, if_schema_version: ifVersion }),
   /** A database's versions (GET /api/pages/:id/history, `edit`), newest first; `before`: the `next` of the page before. */
   dbHistory: (id: string, before?: number | null) =>
     request<{ versions: HistoryRow[]; next: number | null }>('GET', `/api/pages/${id}/history${before ? `?before=${before}` : ''}`),

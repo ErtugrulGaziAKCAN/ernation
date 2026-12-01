@@ -74,7 +74,7 @@ export async function createDatabase(db: D1Database, me: AuthUser, input: Record
 }
 
 /**
- * GET /api/databases/:id: `{database: {id, title, icon, level, locked, schema, views, version}}`,
+ * GET /api/databases/:id: `{database: {id, title, icon, level, locked, schema, views, version, schema_version}}`,
  * JSON built by D1 in the batch that reads the access (`view`; a trashed database stays readable,
  * as GET /api/pages/:id). One D1 call.
  */
@@ -82,7 +82,7 @@ export async function databaseBody(db: D1Database, me: AuthUser, id: string): Pr
   const { access, extra } = await pageAccess(db, me, id, [
     db.prepare(
       `SELECT json_object('id', p.id, 'title', p.title, 'icon', p.icon, 'level', ${levelOfRankSql(rankOnPageSql('p', '?2'))},
-              'locked', json(CASE WHEN p.locked THEN 'true' ELSE 'false' END), 'schema', json(d.schema), 'views', json(d.views), 'version', d.version) AS j
+              'locked', json(CASE WHEN p.locked THEN 'true' ELSE 'false' END), 'schema', json(d.schema), 'views', json(d.views), 'version', d.version, 'schema_version', d.schema_version) AS j
        FROM pages p JOIN databases d ON d.page_id = p.id WHERE p.id = ?1 AND p.kind = 'database'`,
     ).bind(id, me.id),
   ]);
@@ -116,7 +116,7 @@ databases.patch('/:id/schema', async (c) => {
   const id = c.req.param('id');
   const input = await body(c);
   if (!UUID.test(id)) fail(404, 'page_not_found');
-  // Optional precondition (P4-R81): the databases.version the edit was built on.
+  // Optional precondition (P4-R81, P4-R82): the databases.schema_version the edit was built on.
   const want = input.if_schema_version;
   if (want !== undefined && (typeof want !== 'number' || !Number.isSafeInteger(want) || want < 0)) fail(400, 'invalid_request');
   return c.json(unwrap(await workspace(c.env).updateSchema(callerOf(me), id, input.ops, want as number | undefined)));
