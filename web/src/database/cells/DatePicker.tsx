@@ -1,8 +1,9 @@
 import { parseDateValue, type DateValue } from '@ernation/shared';
-import { useId, useMemo, useState } from 'react';
+import { useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { useT } from '../../i18n';
 import { Popover } from '../../ui/Popover';
 import { viewerZone } from '../db-store';
+import { useDraft } from './TextCell';
 
 // A date property's picker: the start (and, with "Bitiş tarihi", the end) as the browser's own
 // date or date-and-time fields, "Saati ekle", the time zone of a time, "Bugün" and "Temizle".
@@ -56,13 +57,36 @@ export function DatePicker({ value, label, anchor, onWrite, onClose }: { value: 
   const initial = useMemo(() => draftOf(value), [value]);
   const [draft, setDraft] = useState<Draft>(() => initial ?? { start: '', end: null, time: false, tz: null });
   const zoneList = useMemo(() => [...new Set([draft.tz ?? viewerZone(), viewerZone(), 'UTC', ...allZones()])], [draft.tz]);
-  const set = (patch: Partial<Draft>) => setDraft((x) => ({ ...x, ...patch }));
-
-  const close = () => {
-    const next = valueOf(draft);
+  const pending = useDraft();
+  const latest = useRef(draft);
+  latest.current = draft;
+  const closed = useRef(false);
+  const set = (patch: Partial<Draft>) => {
+    pending.touch();
+    setDraft((x) => ({ ...x, ...patch }));
+  };
+  /** Writes the picked value when it differs from the value the picker opened with. */
+  const save = () => {
+    const next = valueOf(latest.current);
     if (JSON.stringify(next) !== JSON.stringify(valueOf(initial))) onWrite(next);
+  };
+  const close = () => {
+    if (closed.current) return;
+    closed.current = true;
+    pending.release();
+    save();
     onClose();
   };
+  // Gone with the page while open (a tab closed, back): the picked value is saved all the same.
+  useLayoutEffect(() => {
+    closed.current = false;
+    return () => {
+      if (closed.current) return;
+      closed.current = true;
+      pending.release();
+      save();
+    };
+  }, []);
   const type = draft.time ? 'datetime-local' : 'date';
   const today = () => {
     const w = wallTime(Date.now(), draft.tz ?? viewerZone());
@@ -121,6 +145,8 @@ export function DatePicker({ value, label, anchor, onWrite, onClose }: { value: 
           type="button"
           className="menu-item"
           onClick={() => {
+            closed.current = true;
+            pending.release();
             if (initial) onWrite(null);
             onClose();
           }}

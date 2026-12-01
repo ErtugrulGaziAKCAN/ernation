@@ -1,5 +1,5 @@
 import type { FileValue } from '@ernation/shared';
-import { GripVertical, Link2, Paperclip, Upload, X } from 'lucide-react';
+import { ArrowDown, ArrowUp, GripVertical, Link2, Paperclip, Upload, X } from 'lucide-react';
 import { useRef, useState } from 'react';
 import { uploadFile } from '../../editor/uploads';
 import { useT } from '../../i18n';
@@ -8,7 +8,8 @@ import { Popover } from '../../ui/Popover';
 import { CellButton, type EditProps } from './CellButton';
 
 // Files & media (parity §2.10): uploads go to the row page (POST /api/files, Plan 3), a link is
-// added by its address, files are reordered by dragging and removed one by one. Each change writes
+// added by its address, files are reordered by dragging or with their up and down buttons, and
+// removed one by one. Each change writes
 // the whole list.
 
 /** A link's name: its last path part, else its host. */
@@ -22,6 +23,8 @@ export function linkName(url: string): string {
   }
 }
 
+const filesOf = (v: unknown): FileValue[] => (Array.isArray(v) ? (v as FileValue[]) : []);
+
 export function FilesCell({ value, rowId, ...props }: EditProps & { value: unknown; rowId: string }) {
   const [anchor, setAnchor] = useState<HTMLElement | null>(null);
   return (
@@ -34,16 +37,17 @@ export function FilesCell({ value, rowId, ...props }: EditProps & { value: unkno
 
 function FilesPicker({ value, rowId, label, anchor, onWrite, onClose }: { value: unknown; rowId: string; label: string; anchor: HTMLElement; onWrite(v: unknown): void; onClose(): void }) {
   const m = useT();
-  const [files, setFiles] = useState<FileValue[]>(() => (Array.isArray(value) ? (value as FileValue[]) : []));
+  // What the cell holds now (also when an upload ends): every change applies to it, never to a copy
+  // taken when the picker opened.
+  const files = filesOf(value);
+  const latest = useRef(files);
+  latest.current = files;
   const [link, setLink] = useState('');
   const [busy, setBusy] = useState(false);
   const [drag, setDrag] = useState<number | null>(null);
   const input = useRef<HTMLInputElement>(null);
 
-  const write = (next: FileValue[]) => {
-    setFiles(next);
-    onWrite(next.length ? next : null);
-  };
+  const write = (next: FileValue[]) => onWrite(next.length ? next : null);
   const addLink = () => {
     const url = link.trim();
     if (!/^https?:\/\/\S+$/i.test(url)) return;
@@ -53,16 +57,16 @@ function FilesPicker({ value, rowId, label, anchor, onWrite, onClose }: { value:
   const upload = async (list: FileList | null) => {
     if (!list?.length) return;
     setBusy(true);
-    let next = files;
+    const added: FileValue[] = [];
     for (const file of list) {
       try {
-        next = [...next, { name: (file.name || 'file').slice(0, 255), url: await uploadFile(rowId, file) }];
+        added.push({ name: (file.name || 'file').slice(0, 255), url: await uploadFile(rowId, file) });
       } catch (e) {
         toast((e as Error).message);
       }
     }
     setBusy(false);
-    if (next !== files) write(next);
+    if (added.length) write([...latest.current, ...added]);
   };
   const move = (from: number, to: number) => {
     if (from === to) return;
@@ -98,6 +102,20 @@ function FilesPicker({ value, rowId, label, anchor, onWrite, onClose }: { value:
                 <Paperclip size={14} aria-hidden />
                 <span className="db-file-name">{f.name}</span>
               </a>
+              {/* Reordering by keyboard as well as by dragging (WCAG 2.1.1). */}
+              <button type="button" className="db-tag-remove" aria-label={m.database.files.moveUp(f.name)} title={m.database.files.moveUp(f.name)} disabled={i === 0} onClick={() => move(i, i - 1)}>
+                <ArrowUp size={12} aria-hidden />
+              </button>
+              <button
+                type="button"
+                className="db-tag-remove"
+                aria-label={m.database.files.moveDown(f.name)}
+                title={m.database.files.moveDown(f.name)}
+                disabled={i === files.length - 1}
+                onClick={() => move(i, i + 1)}
+              >
+                <ArrowDown size={12} aria-hidden />
+              </button>
               <button type="button" className="db-tag-remove" aria-label={m.database.remove(f.name)} onClick={() => write(files.filter((_, j) => j !== i))}>
                 <X size={12} aria-hidden />
               </button>

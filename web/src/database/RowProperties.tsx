@@ -3,9 +3,9 @@ import { api, type RowProperties as RowRead, type TreePage } from '../api';
 import { getLocale, useT } from '../i18n';
 import { usePageState } from '../page/page-state';
 import { PropertyCell } from './cells/PropertyCell';
-import { useRelationTitles } from './cells/RelationCell';
+import { rememberTitles } from './cells/RelationCell';
 import { useCellCtx } from './DatabaseView';
-import { createDbStore, useDbState, viewerZone } from './db-store';
+import { createDbStore, DraftContext, useDbState, viewerZone } from './db-store';
 import { liveConnect } from './live';
 import { PropertyName, rowEditable } from './Table';
 import './database.css';
@@ -24,7 +24,9 @@ export function RowProperties({ page }: { page: TreePage }) {
     // GET …/properties answers both the schema and the row: one read serves the pair the store asks for.
     let stash: RowRead | null = null;
     let seesDatabase = false;
-    const read = () => api.rowProperties(page.id, { tz: viewerZone(), locale: getLocale() });
+    // Related pages' titles come with the row (P4-R76).
+    const read = () =>
+      api.rowProperties(page.id, { tz: viewerZone(), locale: getLocale() }).then((r) => (rememberTitles(Object.entries(r.titles ?? {}).map(([id, title]) => ({ id, title }))), r));
     return createDbStore(dbId, {
       database: async () => {
         stash = await read();
@@ -49,21 +51,22 @@ export function RowProperties({ page }: { page: TreePage }) {
   const state = useDbState(store);
   const row = state.rows.find((r) => r.id === page.id);
   const props = state.info?.schema.properties.filter((p) => p.type !== 'title') ?? [];
-  useRelationTitles(props, row ? [row] : []);
   if (!row || !props.length) return null;
   const editable = rowEditable(row) && !detail?.trashed_at && !detail?.locked;
   return (
-    <section className="row-props" aria-label={m.database.properties} data-testid="row-properties">
-      {props.map((p) => (
-        <div key={p.id} className="row-prop" data-property={p.id}>
-          <div className="row-prop-name">
-            <PropertyName prop={p} />
+    <DraftContext.Provider value={store.beginDraft}>
+      <section className="row-props" aria-label={m.database.properties} data-testid="row-properties">
+        {props.map((p) => (
+          <div key={p.id} className="row-prop" data-property={p.id}>
+            <div className="row-prop-name">
+              <PropertyName prop={p} />
+            </div>
+            <div className="row-prop-value">
+              <PropertyCell prop={p} row={row} ctx={ctx} place="page" editable={editable} onWrite={(k, v) => void store.write(row.id, { [k]: v })} />
+            </div>
           </div>
-          <div className="row-prop-value">
-            <PropertyCell prop={p} row={row} ctx={ctx} place="page" editable={editable} onWrite={(k, v) => void store.write(row.id, { [k]: v })} />
-          </div>
-        </div>
-      ))}
-    </section>
+        ))}
+      </section>
+    </DraftContext.Provider>
   );
 }

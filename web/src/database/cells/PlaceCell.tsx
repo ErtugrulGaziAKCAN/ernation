@@ -1,8 +1,8 @@
 import type { PlaceValue } from '@ernation/shared';
-import { useId, useState } from 'react';
+import { useId, useLayoutEffect, useRef, useState } from 'react';
 import { useT } from '../../i18n';
 import { Popover } from '../../ui/Popover';
-import { parseNumber } from './TextCell';
+import { parseNumber, useDraft } from './TextCell';
 import { CellButton, type EditProps } from './CellButton';
 
 // A place (parity §2.10 Konum): its name and address, latitude and longitude optional (no
@@ -38,11 +38,32 @@ function PlaceEditor({ value, label, anchor, onWrite, onClose }: { value: unknow
   const m = useT();
   const id = useId();
   const [draft, setDraft] = useState(() => draftOf(value));
+  const opened = useRef(placeOf(draftOf(value)));
+  const latest = useRef(draft);
+  latest.current = draft;
+  const pending = useDraft();
+  const closed = useRef(false);
+  const save = () => {
+    const next = placeOf(latest.current);
+    if (next !== undefined && JSON.stringify(next) !== JSON.stringify(opened.current)) onWrite(next);
+  };
   const close = () => {
-    const next = placeOf(draft);
-    if (next !== undefined && JSON.stringify(next) !== JSON.stringify(placeOf(draftOf(value)))) onWrite(next);
+    if (closed.current) return;
+    closed.current = true;
+    pending.release();
+    save();
     onClose();
   };
+  // Gone with the page while open: the typed place is saved all the same.
+  useLayoutEffect(() => {
+    closed.current = false;
+    return () => {
+      if (closed.current) return;
+      closed.current = true;
+      pending.release();
+      save();
+    };
+  }, []);
   const field = (k: keyof Draft, text: string, mode?: 'decimal') => (
     <label className="db-field" htmlFor={`${id}-${k}`}>
       <span className="field-label">{text}</span>
@@ -55,6 +76,7 @@ function PlaceEditor({ value, label, anchor, onWrite, onClose }: { value: unknow
         autoFocus={k === 'name'}
         onChange={(e) => {
           const v = e.currentTarget.value;
+          pending.touch();
           setDraft((d) => ({ ...d, [k]: v }));
         }}
         onKeyDown={(e) => {

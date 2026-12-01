@@ -16,7 +16,8 @@ import type { View } from './schema-ops';
 // MAX_CACHE_BYTES. The databases a call works on are never evicted by that call.
 
 /** A row as the cache holds it: the query engine's row plus what reads and writes check. */
-export type CachedRow = QueryRow & { acl_id: string; icon: string | null; props_edited_at: number | null; dbv: number };
+/** `locked`: the row page's lock (1), read with ROW_COLUMNS; rows made in the DO start unlocked (absent). */
+export type CachedRow = QueryRow & { acl_id: string; icon: string | null; props_edited_at: number | null; dbv: number; locked?: number };
 
 export type DbCache = {
   id: string;
@@ -52,6 +53,7 @@ type DbRowOut = {
 export type PageRowOut = {
   id: string; title: string; icon: string | null; position: string; created_at: number; created_by: string; edited_at: number; edited_by: string;
   unique_num: number | null; props: string | null; computed: string | null; acl_id: string; props_edited_at: number | null; trashed_at: number | null; dbv: number;
+  locked?: number;
 };
 
 /** The cache's memory budget (estimated): the rest of the DO's 128 MB is the regex cache, compiled formulas and request work. */
@@ -120,10 +122,12 @@ export function rowOf(r: PageRowOut, schema: Schema): CachedRow {
     id: r.id, title: r.title, position: r.position, created_at: r.created_at, created_by: r.created_by, edited_at: r.edited_at,
     edited_by: r.edited_by, unique_num: r.unique_num, values, computed: parseObj<Record<string, Computed>>(r.computed, {}),
     parent_item: parentItemOf(schema, values), acl_id: r.acl_id, icon: r.icon, props_edited_at: r.props_edited_at, dbv: r.dbv,
+    ...(r.locked ? { locked: 1 } : {}),
   };
 }
 
-export const ROW_COLUMNS = `id, title, icon, position, created_at, created_by, edited_at, edited_by, unique_num, props, computed, acl_id, props_edited_at, trashed_at, dbv`;
+// `locked` changes go through PATCH /api/pages/:id, which also sets edited_at: rows_version_au catches them up.
+export const ROW_COLUMNS = `id, title, icon, position, created_at, created_by, edited_at, edited_by, unique_num, props, computed, acl_id, props_edited_at, trashed_at, dbv, locked`;
 
 /** The relation targets of a schema (a self relation included). */
 export function targetsOfSchema(schema: Schema): Set<string> {

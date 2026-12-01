@@ -22,7 +22,7 @@ let member: Page;
 let ts = '';
 let memberId = '';
 
-const cell = (page: Page, rowId: string, propId: string): Locator => page.locator(`tr[data-row="${rowId}"] td[data-property="${propId}"]`);
+const cell = (page: Page, rowId: string, propId: string): Locator => page.locator(`tr[data-row="${rowId}"] [data-property="${propId}"]`);
 const valueOf = (page: Page, rowId: string, propId: string) => cell(page, rowId, propId).getByTestId('db-cell-value');
 const propId = (db: Db, name: string) => db.database.schema.properties.find((p) => p.name === name)!.id;
 const saved = (page: Page) => page.waitForResponse((r) => r.request().method() === 'PATCH' && /\/api\/pages\/[^/]+\/properties$/.test(new URL(r.url()).pathname) && r.ok());
@@ -60,21 +60,33 @@ test.afterAll(async () => {
   expect(unexpected()).toEqual([]);
 });
 
-// The slash item lives in web/src/editor (slash-items.ts, actions.ts), which this task did not
-// change (Task 9's review owns those files meanwhile; see the task report): turned on with it.
-test.fixme('"/Veritabanı" creates a full-page database under the page and opens it', async () => {
+test('"/Veritabanı" creates a full-page database under the page and opens it', async () => {
   const parent = (await apiIn<{ page: { id: string } }>(owner, 'POST', '/api/pages', { parent: { kind: 'teamspace', id: ts }, title: 'Proje sayfası' })).page.id;
   await owner.goto(`/p/${parent}`);
   await expect(owner.getByTestId('page-editor')).toHaveAttribute('data-synced', 'true', { timeout: 15_000 });
   await owner.getByTestId('editor-body').click();
-  await owner.keyboard.type('/Veritaban');
-  await owner.getByRole('option', { name: /Veritabanı - Tam sayfa/ }).click();
-  const sub = owner.getByTestId('editor-body').locator('.bn-block-content[data-content-type="subpage"]');
+  await owner.keyboard.type('/');
+  const menu = owner.getByTestId('suggestion-menu');
+  await expect(menu).toBeVisible();
+  await owner.keyboard.type('veritaban');
+  await expect(menu.getByRole('option').first()).toContainText('Veritabanı - Tam sayfa');
+  const made = owner.waitForResponse((r) => r.request().method() === 'POST' && new URL(r.url()).pathname === '/api/databases' && r.ok());
+  await owner.keyboard.press('Enter');
+  const id = ((await (await made).json()) as { page: { id: string } }).page.id;
+  const sub = owner.getByTestId('editor-body').getByTestId('subpage-block');
   await expect(sub).toHaveCount(1);
+  // The room appends no block of its own (subpage_block: false): it stays one.
+  await owner.waitForTimeout(1500);
+  await expect(sub).toHaveCount(1);
+  const page = await apiIn<{ page: { kind: string; parent_id: string } }>(owner, 'GET', `/api/pages/${id}`);
+  expect(page.page).toMatchObject({ kind: 'database', parent_id: parent });
+  // Its title property is "Ad" (the interface language's name).
+  const db = await apiIn<{ database: { schema: { properties: Prop[] } } }>(owner, 'GET', `/api/databases/${id}`);
+  expect(db.database.schema.properties.map((p) => p.name)).toEqual(['Ad']);
   await sub.click();
+  await expect.poll(() => pageIdOf(owner)).toBe(id);
   await expect(owner.getByTestId('database-view')).toBeVisible();
-  const kind = await apiIn<{ page: { kind: string; parent_id: string } }>(owner, 'GET', `/api/pages/${pageIdOf(owner)}`);
-  expect(kind.page).toMatchObject({ kind: 'database', parent_id: parent });
+  await expect(owner.getByTestId('db-empty')).toBeVisible();
 });
 
 test('add a row, type a title, set Sayı, Seçim (new option), Tarih, Onay kutusu, Kişi; reload keeps them', async () => {
@@ -247,6 +259,20 @@ test('a page under a row is not in the sidebar; its page opens with a breadcrumb
   await owner.locator('.breadcrumb .crumb', { hasText: 'Pazartesi toplantısı' }).click();
   await expect.poll(() => pageIdOf(owner)).toBe(made!.id);
   await expect(owner.getByTestId('row-properties').or(owner.getByTestId('page-body'))).toBeVisible();
+});
+
+test('a locked row is read-only in the table and on its page; the other rows stay editable (P4-R76)', async () => {
+  const db = await newDatabase(owner, 'Kilit Tablosu', { kind: 'teamspace', id: ts }, [{ name: 'Puan', type: 'number' }]);
+  const [open_, locked] = (await apiIn<{ rows: { id: string }[] }>(owner, 'POST', `/api/databases/${db.page.id}/rows`, { rows: [{ title: 'Açık' }, { title: 'Kilitli' }] })).rows;
+  await apiIn(owner, 'PATCH', `/api/pages/${locked!.id}`, { locked: true });
+  await apiIn(owner, 'PUT', `/api/pages/${db.page.id}/share`, { principal: `u:${memberId}`, level: 'edit_content' });
+  await openDb(member, db.page.id);
+  await expect(member.locator(`tr[data-row="${open_!.id}"] .db-cell-button`)).toHaveCount(2);
+  await expect(member.locator(`tr[data-row="${locked!.id}"] .db-cell-button`)).toHaveCount(0);
+  await expect(member.locator(`tr[data-row="${locked!.id}"] .db-cell-static`)).toHaveCount(2);
+  await member.goto(`/p/${locked!.id}`);
+  await expect(member.getByTestId('row-properties')).toBeVisible({ timeout: 15_000 });
+  await expect(member.getByTestId('row-properties').locator('.db-cell-button')).toHaveCount(0);
 });
 
 test('a viewer sees the table read-only', async () => {

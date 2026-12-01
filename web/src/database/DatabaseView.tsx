@@ -7,8 +7,8 @@ import { usePageState } from '../page/page-state';
 import { toast } from '../ui/toast';
 import type { CellCtx } from './cells';
 import { usePeople } from './cells/PeopleCell';
-import { useRelationTitles, useTitles } from './cells/RelationCell';
-import { createDbStore, useDbState, viewerZone } from './db-store';
+import { rememberTitles, useTitles } from './cells/RelationCell';
+import { createDbStore, DraftContext, useDbState, viewerZone } from './db-store';
 import { liveConnect } from './live';
 import { Table } from './Table';
 import './database.css';
@@ -35,7 +35,14 @@ export function DatabaseView({ page }: { page: TreePage }) {
   const ctx = useCellCtx();
   const detail = usePageState(page.id).detail;
   const store = useMemo(
-    () => createDbStore(page.id, { query: (body) => api.queryDatabase(page.id, body), database: () => api.database(page.id), connect: liveConnect(page.id), now: Date.now }),
+    () =>
+      createDbStore(page.id, {
+        // Related pages' titles come with the rows (P4-R76).
+        query: (body) => api.queryDatabase(page.id, body).then((r) => (rememberTitles(Object.entries(r.titles ?? {}).map(([id, title]) => ({ id, title }))), r)),
+        database: () => api.database(page.id),
+        connect: liveConnect(page.id),
+        now: Date.now,
+      }),
     [page.id],
   );
   useEffect(() => {
@@ -45,7 +52,6 @@ export function DatabaseView({ page }: { page: TreePage }) {
   const state = useDbState(store);
   const [fresh, setFresh] = useState<string | null>(null);
   const info = state.info;
-  useRelationTitles(info?.schema.properties ?? [], state.rows);
 
   if (state.status === 'error') {
     return (
@@ -74,36 +80,43 @@ export function DatabaseView({ page }: { page: TreePage }) {
   const viewName = info.views[0]?.name || m.database.defaultView;
 
   return (
-    <div className="db-view" data-testid="database-view">
-      <div className="db-toolbar">
-        <span className="db-view-tab" aria-current="page">
-          <TableIcon size={16} aria-hidden />
-          <span>{viewName}</span>
-        </span>
-        {canAddRows && (
-          <button type="button" className="primary-button db-new" data-testid="db-new-row" onClick={() => void addRow()}>
-            <Plus size={16} aria-hidden />
-            {m.database.addRow}
-          </button>
+    <DraftContext.Provider value={store.beginDraft}>
+      <div className="db-view" data-testid="database-view">
+        <div className="db-toolbar">
+          <span className="db-view-tab" aria-current="page">
+            <TableIcon size={16} aria-hidden />
+            <span>{viewName}</span>
+          </span>
+          {canAddRows && (
+            <button type="button" className="primary-button db-new" data-testid="db-new-row" onClick={() => void addRow()}>
+              <Plus size={16} aria-hidden />
+              {m.database.addRow}
+            </button>
+          )}
+        </div>
+        {state.stale && (
+          <p className="db-stale" role="status" data-testid="db-stale">
+            {m.database.stale}
+          </p>
         )}
+        <Table
+          label={page.title || m.untitled}
+          properties={info.schema.properties}
+          rows={state.rows}
+          ctx={ctx}
+          writable={live}
+          canAddRows={canAddRows}
+          canAddProperty={canAddProperty}
+          hasMore={state.hasMore}
+          loadingMore={state.loadingMore}
+          empty={state.status === 'ready' && state.rows.length === 0}
+          fresh={fresh}
+          onWrite={(rowId, propId, value) => void store.write(rowId, { [propId]: value })}
+          onAddRow={() => void addRow()}
+          onLoadMore={() => void store.loadMore()}
+          onAddProperty={(t) => void addProperty(t)}
+        />
       </div>
-      <Table
-        label={page.title || m.untitled}
-        properties={info.schema.properties}
-        rows={state.rows}
-        ctx={ctx}
-        writable={live}
-        canAddRows={canAddRows}
-        canAddProperty={canAddProperty}
-        hasMore={state.hasMore}
-        loadingMore={state.loadingMore}
-        empty={state.status === 'ready' && state.rows.length === 0}
-        fresh={fresh}
-        onWrite={(rowId, propId, value) => void store.write(rowId, { [propId]: value })}
-        onAddRow={() => void addRow()}
-        onLoadMore={() => void store.loadMore()}
-        onAddProperty={(t) => void addProperty(t)}
-      />
-    </div>
+    </DraftContext.Provider>
   );
 }

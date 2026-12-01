@@ -11,7 +11,7 @@ const DB = '33333333-3333-4333-8333-333333333333';
 const ROW = '44444444-4444-4444-8444-444444444444';
 const row = (values: Record<string, unknown>): DbRow => ({
   id: ROW, title: 'Satır', icon: null, level: 'full', position: 'a0', parent_item: null, unique_id: null,
-  created_at: 1, created_by: 'u', edited_at: 1, edited_by: 'u', props_edited_at: 1, values,
+  created_at: 1, created_by: 'u', edited_at: 1, edited_by: 'u', props_edited_at: 1, locked: false, values,
 });
 
 const flush = async () => {
@@ -63,15 +63,20 @@ describe('leave guard and database writes', () => {
       database: async () => ({ id: DB, title: 'Db', icon: null, level: 'full', locked: false, schema: { properties: [{ id: 'title', name: 'Ad', type: 'title', config: {} }], sub_items: null }, views: [], version: 1 }),
       connect: () => () => {},
       now: () => 0,
-      write: () => new Promise(() => {}),
+      write: () => new Promise((resolve) => (answer = resolve)),
     });
+    let answer!: (r: DbRow) => void;
     store.start();
     await flush();
-    void store.write(ROW, { title: 'Yeni' });
+    const done = store.write(ROW, { title: 'Yeni' });
     const e = { preventDefault: vi.fn() } as unknown as BeforeUnloadEvent;
     onBeforeUnload(e);
     expect(e.preventDefault).not.toHaveBeenCalled();
     store.stop();
+    // The write answers, so the store leaves the guard's list (no leak into later tests).
+    answer(row({}));
+    await done;
+    expect(defaultPending(DB)).toBe(false);
   });
 
   it('unsynced room edits still count', () => {

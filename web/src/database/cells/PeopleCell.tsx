@@ -60,7 +60,8 @@ export function PeopleCell({ value, limit, ...props }: EditProps & { value: unkn
 function PeoplePicker({ value, limit, label, anchor, onWrite, onClose }: { value: unknown; limit: 1 | null; label: string; anchor: HTMLElement; onWrite(v: unknown): void; onClose(): void }) {
   const m = useT();
   const all = usePeople();
-  const [chosen, setChosen] = useState<string[]>(() => visibleIds(value));
+  // What the cell holds now: every change applies to it, never to a copy taken when the picker opened.
+  const chosen = visibleIds(value);
   const [query, setQuery] = useState('');
   const [active, setActive] = useState(0);
   const listId = useId();
@@ -69,10 +70,7 @@ function PeoplePicker({ value, limit, label, anchor, onWrite, onClose }: { value
   const at = Math.min(active, Math.max(matches.length - 1, 0));
   const nameOf = (id: string) => all.find((p) => p.id === id)?.name ?? '';
 
-  const write = (next: string[]) => {
-    setChosen(next);
-    onWrite(next.length ? next : null);
-  };
+  const write = (next: string[]) => onWrite(next.length ? next : null);
   const toggle = (id: string) => {
     if (limit === 1) {
       write(chosen[0] === id ? [] : [id]);

@@ -24,7 +24,7 @@ const info = (schema: Schema = SCHEMA, version = 1): DatabaseInfo => ({ id: DB, 
 let n = 0;
 const row = (id: string, values: Record<string, unknown> = {}, title = id): DbRow => ({
   id, title, icon: null, level: 'full', position: `a${n++}`, parent_item: null, unique_id: null,
-  created_at: 1, created_by: 'u1', edited_at: 1, edited_by: 'u1', props_edited_at: 100, values,
+  created_at: 1, created_by: 'u1', edited_at: 1, edited_by: 'u1', props_edited_at: 100, locked: false, values,
 });
 const page = (rows: DbRow[], next: string | null = null, total = rows.length): QueryResult => ({ version: 1, total, rows, next_cursor: next });
 
@@ -91,7 +91,6 @@ describe('db-store', () => {
     store.start();
     await flush();
     expect(deps.query).toHaveBeenCalledTimes(1);
-    send({ t: 'open' });
     send({ t: 'changed' });
     await vi.advanceTimersByTimeAsync(100);
     send({ t: 'changed' });
@@ -123,7 +122,7 @@ describe('db-store', () => {
     expect(query).toHaveBeenCalledTimes(3);
   });
 
-  it('a re-query reads as many rows as were loaded', async () => {
+  it('a notice re-reads only the first page; rows loaded after it stay (M3)', async () => {
     const query = vi.fn(async (body: QueryBody) => (body.cursor === 'c2' ? page([row('r3')], null, 3) : page([row('r1'), row('r2')], 'c2', 3)));
     const { store, send } = harness({ query });
     store.start();
@@ -133,8 +132,63 @@ describe('db-store', () => {
     send({ t: 'changed' });
     await vi.advanceTimersByTimeAsync(300);
     await flush();
-    expect(query.mock.calls.map((c) => c[0].cursor ?? null)).toEqual([null, 'c2']);
+    expect(query.mock.calls.map((c) => c[0].cursor ?? null)).toEqual([null]);
     expect(store.getState().rows.map((r) => r.id)).toEqual(['r1', 'r2', 'r3']);
+  });
+
+  it('the socket opening re-reads the rows: a change made before it opened is not missed (M2)', async () => {
+    const { store, deps, send } = harness();
+    store.start();
+    await flush();
+    expect(deps.query).toHaveBeenCalledTimes(1);
+    send({ t: 'open' });
+    await flush();
+    expect(deps.query).toHaveBeenCalledTimes(2);
+    // The first open needs no schema read; a reopen does (reconnect test).
+    expect(deps.database).toHaveBeenCalledTimes(1);
+  });
+
+  it('a read that started before a write answered does not take the row back (M1)', async () => {
+    const slow = deferred<QueryResult>();
+    let calls = 0;
+    const query = vi.fn(async () => (++calls === 2 ? slow.promise : page([row('r1', { num: 1 })])));
+    const write = vi.fn(async (id: string, values: Record<string, unknown>) => ({ ...row(id, values), props_edited_at: 500 }));
+    const { store, send } = harness({ query, write });
+    store.start();
+    await flush();
+    send({ t: 'changed' });
+    await vi.advanceTimersByTimeAsync(300);
+    // The read is in flight; the write answers first.
+    await store.write('r1', { num: 9 });
+    expect(store.getState().rows[0]!.values.num).toBe(9);
+    slow.resolve(page([row('r1', { num: 1 })]));
+    await flush();
+    expect(store.getState().rows[0]!.values.num).toBe(9);
+  });
+
+  it('a failed read once the table is shown marks it stale and says so once (M4)', async () => {
+    let fail = false;
+    const query = vi.fn(async () => {
+      if (fail) throw new ApiError(404, 'gone', 'page_not_found', null, 'gone');
+      return page([row('r1')]);
+    });
+    const { store, send, reports } = harness({ query });
+    store.start();
+    await flush();
+    fail = true;
+    for (const _ of [1, 2]) {
+      send({ t: 'changed' });
+      await vi.advanceTimersByTimeAsync(300);
+      await flush();
+    }
+    expect(store.getState().stale).toBe(true);
+    expect(store.getState().rows.map((r) => r.id)).toEqual(['r1']);
+    expect(reports).toHaveLength(1);
+    fail = false;
+    send({ t: 'changed' });
+    await vi.advanceTimersByTimeAsync(300);
+    await flush();
+    expect(store.getState().stale).toBe(false);
   });
 
   it('a failed write rolls back and reports', async () => {
@@ -176,6 +230,106 @@ describe('db-store', () => {
     expect(write).toHaveBeenNthCalledWith(2, 'r1', { tags: ['a', 'c', 'b'], num: 5 }, 200);
     expect(store.getState().rows[0]!.values.tags).toEqual(['a', 'c', 'b']);
     expect(reports).toEqual([]);
+  });
+
+  const conflict = (current: Record<string, unknown>, at: number) =>
+    new ApiError(409, 'x', 'page_conflict', { edited_at: at }, 'x', { code: 'page_conflict', current_properties: current });
+
+  it('a second conflict merges from the write’s own base again: [a] → [a,b], theirs [a,c] then [a] gives [a,b] (I2)', async () => {
+    const write = vi
+      .fn()
+      .mockRejectedValueOnce(conflict({ tags: ['a', 'c'] }, 200))
+      .mockRejectedValueOnce(conflict({ tags: ['a'] }, 300))
+      .mockImplementation(async (id: string, values: Record<string, unknown>) => ({ ...row(id, values), props_edited_at: 400 }));
+    const { store, reports } = harness({ write, query: vi.fn(async () => page([row('r1', { tags: ['a'] })])) });
+    store.start();
+    await flush();
+    await store.write('r1', { tags: ['a', 'b'] });
+    expect(write.mock.calls.map((c) => [c[1], c[2]])).toEqual([
+      [{ tags: ['a', 'b'] }, 100],
+      [{ tags: ['a', 'c', 'b'] }, 200],
+      // The third writer removed c: it stays removed, and b is still ours.
+      [{ tags: ['a', 'b'] }, 300],
+    ]);
+    expect(reports).toEqual([]);
+  });
+
+  it('the retry cap: a third conflict gives up, rolls back and reports (I2)', async () => {
+    const write = vi.fn().mockRejectedValue(conflict({ tags: ['a', 'z'] }, 200));
+    const { store, reports } = harness({ write, query: vi.fn(async () => page([row('r1', { tags: ['a'] })])) });
+    store.start();
+    await flush();
+    await store.write('r1', { tags: ['a', 'b'] });
+    expect(write).toHaveBeenCalledTimes(1 + 2);
+    expect(reports).toHaveLength(1);
+    expect(store.getState().rows[0]!.values.tags).toEqual(['a']);
+    expect(store.pendingWrites()).toBe(0);
+  });
+
+  it('clearing a list while someone adds to it keeps their addition (I2)', async () => {
+    const write = vi
+      .fn()
+      .mockRejectedValueOnce(conflict({ tags: ['a', 'c'] }, 200))
+      .mockImplementation(async (id: string, values: Record<string, unknown>) => ({ ...row(id, values), props_edited_at: 300 }));
+    const { store } = harness({ write, query: vi.fn(async () => page([row('r1', { tags: ['a'] })])) });
+    store.start();
+    await flush();
+    await store.write('r1', { tags: null });
+    expect(write.mock.calls.map((c) => c[1])).toEqual([{ tags: null }, { tags: ['c'] }]);
+    expect(store.getState().rows[0]!.values.tags).toEqual(['c']);
+  });
+
+  it('a relation merge keeps the hidden count out of every attempt (I2)', async () => {
+    const write = vi
+      .fn()
+      .mockRejectedValueOnce(conflict({ rel: ['p2', { hidden: 1 }] }, 200))
+      .mockImplementation(async (id: string, values: Record<string, unknown>) => row(id, values));
+    const { store } = harness({ write, query: vi.fn(async () => page([row('r1', { rel: [{ hidden: 1 }] })])) });
+    store.start();
+    await flush();
+    await store.write('r1', { rel: ['p1'] });
+    expect(write.mock.calls.map((c) => c[1])).toEqual([{ rel: ['p1'] }, { rel: ['p2', 'p1'] }]);
+  });
+
+  it('a write naming a new option reads the schema again (M9)', async () => {
+    const SELECT: Schema = { ...SCHEMA, properties: [...SCHEMA.properties, { id: 'sel', name: 'Seçim', type: 'select', config: { options: [] } }] };
+    const database = vi.fn(async () => info(SELECT));
+    const { store } = harness({ database });
+    store.start();
+    await flush();
+    await store.write('r1', { sel: { name: 'Acil' } });
+    await flush();
+    expect(database).toHaveBeenCalledTimes(2);
+    await store.write('r1', { num: 3 });
+    await flush();
+    expect(database).toHaveBeenCalledTimes(2);
+  });
+
+  it('a store stopped with a write in flight stays pending until it answers, then leaves the guard (M9)', async () => {
+    const answer = deferred<DbRow>();
+    const { store } = harness({ write: vi.fn(() => answer.promise) });
+    store.start();
+    await flush();
+    const done = store.write('r1', { num: 2 });
+    store.stop();
+    expect(pendingDbWrites(DB)).toBe(true);
+    answer.resolve(row('r1', { num: 2 }));
+    await done;
+    expect(pendingDbWrites(DB)).toBe(false);
+  });
+
+  it('a field being typed in counts as pending, also after the store stopped, until it ends (M5)', () => {
+    const { store } = harness();
+    store.start();
+    const end = store.beginDraft();
+    expect(store.pendingWrites()).toBe(1);
+    expect(pendingDbWrites(DB)).toBe(true);
+    store.stop();
+    expect(pendingDbWrites(DB)).toBe(true);
+    end();
+    end();
+    expect(store.pendingWrites()).toBe(0);
+    expect(pendingDbWrites(DB)).toBe(false);
   });
 
   it('reconnect backs off and re-queries', async () => {
@@ -220,7 +374,6 @@ describe('db-store', () => {
     const { store, deps, send } = harness({ database });
     store.start();
     await flush();
-    send({ t: 'open' });
     send({ t: 'schema' });
     await vi.advanceTimersByTimeAsync(300);
     await flush();

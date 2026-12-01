@@ -274,6 +274,48 @@ describe('queries', () => {
     expect(JSON.parse(coldText).rows[0].values[birlesik]).toEqual({ t: 'error', code: 'restricted' });
   });
 
+  it('related titles come with the rows: a row the reader can see in a database they cannot open is named, a hidden one never (P4-R76)', async () => {
+    // Projeler is Ali's alone; one project is shared with Bea on its own, the other stays hidden.
+    const { id: projeler } = await newDb(ali, 'Kapalı Projeler');
+    const [paylasilan, saklı] = await rows(ali, projeler, [{ title: 'Paylaşılan Proje' }, { title: 'Saklı Proje' }]);
+    await ownAcl(paylasilan!.id, [[ali, 'full'], [bea, 'view']]);
+    await ownAcl(saklı!.id, [[ali, 'full']]);
+    const { id: gorevler } = await newDb(ali, 'Açık Görevler', [], [[bea, 'view']]);
+    const proje = pid(await ops(ali, gorevler, [{ op: 'add', property: { name: 'Proje', type: 'relation', config: { target: projeler } } }]), 'Proje');
+    const [g] = await rows(ali, gorevler, [{ title: 'Görev', values: { [proje]: [paylasilan!.id, saklı!.id] } }]);
+    // Bea cannot open Projeler.
+    expect((await queryRaw(bea, projeler)).status).toBe(404);
+
+    const res = await queryRaw(bea, gorevler);
+    const text = await res.clone().text();
+    const answer = (await json(res)) as Answer & { titles: Record<string, string> };
+    expect(answer.rows[0]!.values[proje]).toEqual([paylasilan!.id, { hidden: 1 }]);
+    expect(answer.titles).toEqual({ [paylasilan!.id]: 'Paylaşılan Proje' });
+    expect(text).not.toContain(saklı!.id);
+    expect(text).not.toContain('Saklı Proje');
+
+    // The row's own read names it the same way.
+    const props = await send('GET', `/api/pages/${g!.id}/properties`, bea);
+    const propsText = await props.text();
+    expect(JSON.parse(propsText).titles).toEqual({ [paylasilan!.id]: 'Paylaşılan Proje' });
+    expect(propsText).not.toContain('Saklı Proje');
+    // The owner gets both.
+    expect((await query(ali, gorevler) as Answer & { titles: Record<string, string> }).titles).toEqual({ [paylasilan!.id]: 'Paylaşılan Proje', [saklı!.id]: 'Saklı Proje' });
+  });
+
+  it('query rows say whether the row page is locked; a lock set through PATCH /api/pages/:id shows in the next query (P4-R76)', async () => {
+    const { id: db } = await newDb(ali, 'Kilitli Satırlar', [], [[bea, 'edit_content']]);
+    const [a, b] = await rows(ali, db, [{ title: 'Açık satır' }, { title: 'Kilitlenecek' }]);
+    expect((await query(bea, db)).rows.map((r) => (r as RowOut & { locked: boolean }).locked)).toEqual([false, false]);
+    expect((await send('PATCH', `/api/pages/${b!.id}`, ali, { locked: true })).status).toBe(200);
+    const after = (await query(bea, db)).rows as (RowOut & { locked: boolean })[];
+    expect(after.find((r) => r.id === a!.id)!.locked).toBe(false);
+    expect(after.find((r) => r.id === b!.id)!.locked).toBe(true);
+    // The row read says so too, and the value write is refused.
+    expect(JSON.parse(await (await send('GET', `/api/pages/${b!.id}/properties`, bea)).text()).row.locked).toBe(true);
+    expect(await refusal(await send('PATCH', `/api/pages/${b!.id}/properties`, bea, { values: { title: 'X' } }))).toEqual({ status: 409, code: 'page_locked' });
+  });
+
   it('a now() formula is recomputed at read', async () => {
     const { id: db } = await newDb(ali, 'Saatli');
     const s = await ops(ali, db, [{ op: 'add', property: { name: 'An', type: 'formula', config: { expression: 'timestamp(now())' } } }]);

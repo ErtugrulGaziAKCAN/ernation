@@ -817,7 +817,16 @@ export const tr = {
     personSearch: 'Kişi ara',
     noResults: 'Sonuç yok',
     openLink: 'Bağlantıyı aç',
-    files: { upload: 'Dosya yükle', link: 'Bağlantı ekle', linkPlaceholder: 'Bağlantıyı yapıştırın', add: 'Ekle', uploading: 'Yükleniyor…' },
+    files: {
+      upload: 'Dosya yükle',
+      link: 'Bağlantı ekle',
+      linkPlaceholder: 'Bağlantıyı yapıştırın',
+      add: 'Ekle',
+      uploading: 'Yükleniyor…',
+      moveUp: (name: string) => `Yukarı taşı: ${name}`,
+      moveDown: (name: string) => `Aşağı taşı: ${name}`,
+    },
+    stale: 'Tablo güncellenemedi; gösterilen değerler eski olabilir.',
     place: { name: 'Ad', address: 'Adres', lat: 'Enlem', lng: 'Boylam' },
   },
   /** The update bar of the desktop app (desktop/src/updates.js downloads the new version). */

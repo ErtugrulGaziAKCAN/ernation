@@ -1,10 +1,15 @@
 import { inlineText, type PropertyDef } from '@ernation/shared';
-import { useEffect, useState } from 'react';
+import { useContext, useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent } from 'react';
+import { DraftContext } from '../db-store';
 import { CellButton, type EditProps } from './CellButton';
 
-// Text-like cells edited in place (title, text, URL, e-mail, phone): a click turns the cell into a
-// field; Enter or leaving it saves, Escape cancels. Text is saved as one plain run (formatting of
-// a rich text value written elsewhere is kept until the text itself is changed here).
+// Text-like cells edited in place (title, text, URL, e-mail, phone, number): a click turns the cell
+// into a field. Enter or leaving it saves, Escape cancels; rich text is a multi-line field where
+// Shift+Enter starts a new line (parity: "tablo hücresinde ve alan metninde de"). Only a field the
+// user typed in writes, and only when its text changed: opening and leaving a value whose
+// formatting or mentions the field cannot show leaves it as it is. A field being typed in counts
+// as unsynced (the store's draft) and is saved when it goes away with the page (a tab closed,
+// back), not only when it loses focus.
 
 /** The text a field starts with. */
 export function editText(prop: PropertyDef, value: unknown): string {
@@ -35,47 +40,114 @@ export function parseNumber(t: string): number | null | undefined {
   const dot = s.lastIndexOf('.');
   const comma = s.lastIndexOf(',');
   if (dot >= 0 && comma >= 0) s = dot > comma ? s.replace(/,/g, '') : s.replace(/\./g, '').replace(',', '.');
-  else if (comma >= 0) s = (s.match(/,/g)!.length > 1 ? s.replace(/,/g, '') : s.replace(',', '.'));
+  else if (comma >= 0) s = s.match(/,/g)!.length > 1 ? s.replace(/,/g, '') : s.replace(',', '.');
   const n = Number(s);
   return /^[-+]?(\d+\.?\d*|\.\d+)(e[-+]?\d+)?$/i.test(s) && Number.isFinite(n) ? n : undefined;
 }
 
+/** A field being typed in: counts as a draft of the store (DraftContext) from the first change until it ends. */
+export function useDraft(): { touch(): void; release(): void } {
+  const begin = useContext(DraftContext);
+  const end = useRef<(() => void) | null>(null);
+  return {
+    touch() {
+      if (!end.current && begin) end.current = begin();
+    },
+    release() {
+      end.current?.();
+      end.current = null;
+    },
+  };
+}
+
 export function TextCell({ prop, value, autoEdit = false, ...props }: EditProps & { prop: PropertyDef; value: unknown; autoEdit?: boolean }) {
   const [editing, setEditing] = useState(autoEdit);
+  const button = useRef<HTMLButtonElement>(null);
+  /** The field ended by a key: the cell takes the focus back (the grid's keyboard goes on from it). */
+  const refocus = useRef(false);
   // A row added just now: its title becomes a field once it is known.
   useEffect(() => {
     if (autoEdit) setEditing(true);
   }, [autoEdit]);
-  const initial = editText(prop, value);
-  if (!editing) return <CellButton view={props.view} place={props.place} label={props.label} popup={false} onOpen={() => setEditing(true)} />;
-  const commit = (text: string) => {
-    setEditing(false);
-    if (text === initial) return;
-    const next = parseText(prop, text);
-    if (next !== undefined) props.onWrite(next);
-  };
+  useEffect(() => {
+    if (!editing && refocus.current) {
+      refocus.current = false;
+      button.current?.focus();
+    }
+  }, [editing]);
+  if (!editing) return <CellButton ref={button} view={props.view} place={props.place} label={props.label} popup={false} onOpen={() => setEditing(true)} />;
   return (
-    <input
-      className="db-cell-input"
-      data-testid="db-cell-input"
-      // A field the user just asked for takes the caret.
-      autoFocus
-      defaultValue={initial}
-      aria-label={props.label}
-      inputMode={prop.type === 'number' ? 'decimal' : prop.type === 'email' ? 'email' : prop.type === 'phone' ? 'tel' : prop.type === 'url' ? 'url' : undefined}
-      // The caret starts after the text, as Notion's.
-      onFocus={(e) => e.currentTarget.setSelectionRange(e.currentTarget.value.length, e.currentTarget.value.length)}
-      onKeyDown={(e) => {
-        if (e.key === 'Enter') {
-          e.preventDefault();
-          commit(e.currentTarget.value);
-        } else if (e.key === 'Escape') {
-          e.preventDefault();
-          e.stopPropagation();
-          setEditing(false);
-        }
+    <TextField
+      prop={prop}
+      initial={editText(prop, value)}
+      label={props.label}
+      onWrite={props.onWrite}
+      onDone={(byKey) => {
+        refocus.current = byKey;
+        setEditing(false);
       }}
-      onBlur={(e) => editing && commit(e.currentTarget.value)}
     />
+  );
+}
+
+function TextField({ prop, initial, label, onWrite, onDone }: { prop: PropertyDef; initial: string; label: string; onWrite(v: unknown): void; onDone(byKey: boolean): void }) {
+  const draft = useDraft();
+  const text = useRef(initial);
+  const dirty = useRef(false);
+  const done = useRef(false);
+  const save = () => {
+    if (!dirty.current || text.current === initial) return;
+    const next = parseText(prop, text.current);
+    if (next !== undefined) onWrite(next);
+  };
+  const finish = (commit: boolean, byKey = false) => {
+    if (done.current) return;
+    done.current = true;
+    draft.release();
+    if (commit) save();
+    onDone(byKey);
+  };
+  // Gone with the page while typed in (no blur comes): saved now.
+  useLayoutEffect(() => {
+    done.current = false;
+    return () => {
+      if (done.current) return;
+      done.current = true;
+      draft.release();
+      save();
+    };
+  }, []);
+
+  const multiline = prop.type === 'rich_text';
+  const common = {
+    className: `db-cell-input${multiline ? ' multiline' : ''}`,
+    'data-testid': 'db-cell-input',
+    // A field the user just asked for takes the caret.
+    autoFocus: true,
+    defaultValue: initial,
+    'aria-label': label,
+    // The caret starts after the text, as Notion's.
+    onFocus: (e: { currentTarget: HTMLInputElement | HTMLTextAreaElement }) => e.currentTarget.setSelectionRange(e.currentTarget.value.length, e.currentTarget.value.length),
+    onChange: (e: { currentTarget: HTMLInputElement | HTMLTextAreaElement }) => {
+      text.current = e.currentTarget.value;
+      dirty.current = true;
+      draft.touch();
+    },
+    onBlur: () => finish(true),
+    onKeyDown: (e: KeyboardEvent) => {
+      if (e.key === 'Enter' && !(multiline && e.shiftKey) && !e.nativeEvent.isComposing) {
+        e.preventDefault();
+        finish(true, true);
+      } else if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        finish(false, true);
+      }
+    },
+  };
+  return multiline ? (
+    <textarea {...common} rows={Math.max(1, initial.split('\n').length)} />
+  ) : (
+    <input {...common} inputMode={prop.type === 'number' ? 'decimal' : prop.type === 'email' ? 'email' : prop.type === 'phone' ? 'tel' : prop.type === 'url' ? 'url' : undefined} />
   );
 }

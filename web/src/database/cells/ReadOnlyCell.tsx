@@ -111,7 +111,8 @@ export function CellContent({ view, place, links = true, label }: { view: CellVi
 /** A value nobody writes here: computed, automatic, or beyond the reader's level. */
 export function ReadOnlyCell({ view, place, label }: { view: CellView; place: Place; label: string }) {
   return (
-    <div className="db-cell-static" data-testid="db-cell-value">
+    // A grid stop in the table (Table.tsx gives it its tabindex); plain text on the row page.
+    <div className="db-cell-static" data-testid="db-cell-value" data-nav="">
       <CellContent view={view} place={place} label={label} />
     </div>
   );

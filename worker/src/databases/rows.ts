@@ -56,6 +56,8 @@ export type RowOut = {
   edited_at: number;
   edited_by: string;
   props_edited_at: number | null;
+  /** The row page is locked: its values refuse writes below `full`'s unlock (409 page_locked). */
+  locked: boolean;
   /** Stored values, and Computed for formulas and rollups. */
   values: Record<string, unknown>;
 };
@@ -198,7 +200,7 @@ export function rowOut(db: DbCache, row: CachedRow, level: Level, schema: Schema
     id: row.id, title: row.title, icon: row.icon, level, position: row.position, parent_item: row.parent_item,
     unique_id: row.unique_num === null ? null : db.uid_prefix ? `${db.uid_prefix}-${row.unique_num}` : String(row.unique_num),
     created_at: row.created_at, created_by: row.created_by, edited_at: row.edited_at, edited_by: row.edited_by,
-    props_edited_at: row.props_edited_at, values,
+    props_edited_at: row.props_edited_at, locked: !!row.locked, values,
   };
 }
 

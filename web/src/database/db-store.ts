@@ -1,4 +1,4 @@
-import { useSyncExternalStore } from 'react';
+import { createContext, useSyncExternalStore } from 'react';
 import type { PropertyDef } from '@ernation/shared';
 import { api, ApiError, type DatabaseInfo, type DbRow, type NewRow, type QueryBody, type QueryResult } from '../api';
 import { errorText, getLocale } from '../i18n';
@@ -10,16 +10,22 @@ import { toast } from '../ui/toast';
 // The client side of one database (Plan 4 Task 10): its schema (GET /api/databases/:id), the rows
 // loaded so far (POST …/query, 100 a page, "Daha fazla yükle" follows `next_cursor`), and the
 // writes made here. Live notices (live.ts) carry no data:
-// - `changed`: the rows are read again 300 ms later (one read in flight, one queued; a burst of
-//   notices is one read);
+// - `changed`: the first page is read again 300 ms later (one read in flight, one queued; a burst
+//   of notices is one read); rows loaded after it stay as they are until loaded again;
 // - `schema`: the schema is read again, then the rows (P4-R27);
-// - a closed socket reconnects with the tree sync's backoff (10 s doubling to 2 min); the DO's
-//   hourly close (4000) at once; a reconnect reads schema and rows again in full (P4-R34).
+// - the socket's open reads the rows again (a change made before it opened is not missed); a
+//   closed socket reconnects with the tree sync's backoff (10 s doubling to 2 min), the DO's hourly
+//   close (4000) at once, and the reconnect reads the schema and the rows again (P4-R34).
+// A read that fails once the table is shown keeps the rows, marks them stale and says so once.
+// A read never takes a row back to before a write this window made (the row with the newer
+// `props_edited_at` stays).
 // Cell writes are optimistic: the value shows at once and goes back, with a toast, when the server
-// refuses it. A write sends the row's last property time (`if_unchanged_since`); when someone
-// else wrote the row meanwhile (409 page_conflict) the write is merged into their values (a list
-// keeps what they added and removed, plus what this write added and removed) and sent again.
-// Writes in flight count as unsynced for the leave guard (P4-R38, `pendingDbWrites`).
+// refuses it. Each write keeps its base: the values it started from. It sends the row's last
+// property time (`if_unchanged_since`); when someone wrote the row meanwhile (409 page_conflict) it
+// merges three ways (base, this write, their `current_properties`; a list by the elements each side
+// added and removed, a cleared list included) and sends again, at most twice.
+// Writes in flight and fields being typed in (drafts) count as unsynced for the leave guard (P4-R38,
+// `pendingDbWrites`).
 
 export type LiveMessage = { t: 'open' } | { t: 'close'; code: number } | { t: 'changed'; v?: number } | { t: 'schema'; v?: number };
 
@@ -47,6 +53,8 @@ export type DbState = {
   hasMore: boolean;
   loadingMore: boolean;
   error: string | null;
+  /** The last read failed: the rows shown may be out of date. */
+  stale: boolean;
 };
 
 export type DbStore = {
@@ -60,8 +68,10 @@ export type DbStore = {
   write(rowId: string, values: Record<string, unknown>): Promise<void>;
   /** A new row right after `after`, else at the end. */
   addRow(after?: string): Promise<DbRow | null>;
-  /** Optimistic writes the server has not answered yet. */
+  /** Writes the server has not answered yet, and fields being typed in. */
   pendingWrites(): number;
+  /** A field is being typed in (a draft); the returned function ends it. */
+  beginDraft(): () => void;
   hasRow(id: string): boolean;
   /** Reads the schema and the rows again now (after an own schema change). */
   refresh(opts?: { schema?: boolean }): Promise<void>;
@@ -78,11 +88,12 @@ export function viewerZone(): string {
   }
 }
 
-const PAGE_SIZE = 100;
+export const PAGE_SIZE = 100;
 export const REQUERY_DELAY_MS = 300;
 /** The DO's close code of a socket open for DB_LIVE_MAX_MS (worker/src/databases/live.ts). */
 const LIVE_EXPIRED = 4000;
-const MAX_CONFLICT_RETRIES = 2;
+/** Conflicting writes are merged and sent again at most this many times. */
+export const MAX_CONFLICT_RETRIES = 2;
 const LIST_TYPES = new Set(['multi_select', 'people', 'relation', 'files']);
 
 /** A relation list without its trailing `{ hidden: n }` (a write that contains it is refused). */
@@ -94,7 +105,7 @@ export const hiddenCount = (v: unknown): number => {
   return last && typeof last === 'object' && typeof last.hidden === 'number' ? last.hidden : 0;
 };
 
-/** A list value as a write sends it (relations without their hidden count). */
+/** A list value as a write sends it: relations without their hidden count; null (cleared) is []. */
 const listOf = (v: unknown, type: string): unknown[] => (type === 'relation' ? visibleIds(v) : Array.isArray(v) ? v : []);
 
 /** Whether a write names a new option of a select (`{ name }`): the schema changes with it. */
@@ -107,7 +118,7 @@ const createsOptions = (values: Record<string, unknown>, schema: PropertyDef[]) 
 
 const key = (x: unknown) => (typeof x === 'string' ? x : JSON.stringify(x));
 
-/** The list written after a conflict: theirs, without what this write removed from its base, plus what it added. */
+/** Three-way list merge: theirs, without what ours removed from base, plus what ours added (in order). */
 export function mergeList(base: unknown[], ours: unknown[], theirs: unknown[]): unknown[] {
   const baseKeys = new Set(base.map(key));
   const ourKeys = new Set(ours.map(key));
@@ -115,6 +126,24 @@ export function mergeList(base: unknown[], ours: unknown[], theirs: unknown[]): 
   const out = theirs.filter((x) => !removed.has(key(x)));
   const have = new Set(out.map(key));
   for (const x of ours) if (!baseKeys.has(key(x)) && !have.has(key(x))) out.push(x), have.add(key(x));
+  return out;
+}
+
+/**
+ * A conflicting write's values merged three ways: a list property by the elements each side added
+ * and removed since `base` (an empty result clears it), any other value as this write has it.
+ */
+export function mergeValues(schema: PropertyDef[] | undefined, base: Record<string, unknown>, ours: Record<string, unknown>, theirs: Record<string, unknown>): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(ours)) {
+    const type = schema?.find((p) => p.id === k)?.type;
+    if (!type || !LIST_TYPES.has(type)) {
+      out[k] = v;
+      continue;
+    }
+    const merged = mergeList(listOf(base[k], type), listOf(v, type), listOf(theirs[k], type));
+    out[k] = merged.length ? merged : null;
+  }
   return out;
 }
 
@@ -133,18 +162,28 @@ function applyValues(row: DbRow, values: Record<string, unknown>, now: number): 
   return { ...row, ...(typeof title === 'string' ? { title } : {}), values: { ...row.values, ...rest }, edited_at: now };
 }
 
-type Pending = { id: number; rowId: string; values: Record<string, unknown> };
+/** The current values of `keys` on a row ('title' its title). */
+const valuesOf = (row: DbRow | undefined, keys: string[]): Record<string, unknown> =>
+  Object.fromEntries(keys.map((k) => [k, row ? (k === 'title' ? row.title : (row.values[k] ?? null)) : null]));
 
-/** Every live store, for the leave guard. */
+/** `a` is a newer answer for the row than `b` (its properties were written later). */
+const newer = (a: DbRow, b: DbRow) => (a.props_edited_at ?? -1) > (b.props_edited_at ?? -1);
+
+type Pending = { id: number; rowId: string; values: Record<string, unknown>; base: Record<string, unknown> };
+
+/** Every live store (and any stopped one with a write still in flight), for the leave guard. */
 const stores = new Set<DbStore>();
 
-/** True while a store of database `pageId`, or of the database row `pageId` belongs to, has a write in flight. */
+/** True while a store of database `pageId`, or of the database row `pageId` belongs to, has unsynced writes. */
 export function pendingDbWrites(pageId: string): boolean {
   for (const s of stores) if (s.pendingWrites() > 0 && (s.dbId === pageId || s.hasRow(pageId))) return true;
   return false;
 }
 const anyPending = () => [...stores].some((s) => s.pendingWrites() > 0);
 addUnloadCheck(anyPending);
+
+/** Cells reach their store's drafts through this (DatabaseView, RowProperties provide it). */
+export const DraftContext = createContext<(() => () => void) | null>(null);
 
 export function createDbStore(dbId: string, deps: DbDeps): DbStore {
   const write = deps.write ?? ((id, values, since) => api.writeProperties(id, values, since));
@@ -157,12 +196,17 @@ export function createDbStore(dbId: string, deps: DbDeps): DbStore {
   let pending: Pending[] = [];
   let nextPending = 1;
   let inFlight = 0;
+  let drafts = 0;
   let cursor: string | null = null;
+  /** Pages loaded ("Daha fazla yükle" adds one), and how many rows the first one held. */
+  let pages = 1;
+  let firstCount = 0;
   let total = 0;
   let status: DbState['status'] = 'loading';
   let error: string | null = null;
+  let stale = false;
   let loadingMore = false;
-  let state: DbState = { status, info, rows: [], total: 0, hasMore: false, loadingMore: false, error: null };
+  let state: DbState = { status, info, rows: [], total: 0, hasMore: false, loadingMore: false, error: null, stale: false };
   const listeners = new Set<() => void>();
 
   let running = false;
@@ -174,15 +218,19 @@ export function createDbStore(dbId: string, deps: DbDeps): DbStore {
   let refreshing: Promise<void> | null = null;
   let queued: { schema: boolean } | null = null;
 
+  const shown = (): DbRow[] => {
+    if (!pending.length) return confirmed;
+    const byRow = new Map<string, Pending[]>();
+    for (const p of pending) byRow.set(p.rowId, [...(byRow.get(p.rowId) ?? []), p]);
+    return confirmed.map((r) => (byRow.get(r.id) ?? []).reduce((acc, p) => applyValues(acc, p.values, deps.now()), r));
+  };
   const emit = () => {
-    let rows = confirmed;
-    if (pending.length) {
-      const byRow = new Map<string, Pending[]>();
-      for (const p of pending) byRow.set(p.rowId, [...(byRow.get(p.rowId) ?? []), p]);
-      rows = confirmed.map((r) => (byRow.get(r.id) ?? []).reduce((acc, p) => applyValues(acc, p.values, deps.now()), r));
-    }
-    state = { status, info, rows, total, hasMore: cursor !== null, loadingMore, error };
+    state = { status, info, rows: shown(), total, hasMore: cursor !== null, loadingMore, error, stale };
     for (const l of [...listeners]) l();
+  };
+  /** Leaves the guard's list once stopped with nothing unsynced. */
+  const settle = () => {
+    if (!running && inFlight === 0 && drafts === 0) stores.delete(store);
   };
 
   const body = (extra: Partial<QueryBody> = {}): QueryBody => ({
@@ -194,20 +242,27 @@ export function createDbStore(dbId: string, deps: DbDeps): DbStore {
     ...extra,
   });
 
-  /** Reads the rows again, as many as were loaded (at least one page). */
+  /** A read's rows, each kept as this window last saw it when that is newer (a write answered meanwhile). */
+  const fresher = (rows: DbRow[]): DbRow[] => {
+    const have = new Map(confirmed.map((r) => [r.id, r]));
+    return rows.map((r) => {
+      const mine = have.get(r.id);
+      return mine && newer(mine, r) ? mine : r;
+    });
+  };
+
+  /** Reads the first page again; rows loaded after it stay until they are loaded again. */
   async function requery() {
-    const want = Math.max(confirmed.length, 1);
-    const rows: DbRow[] = [];
-    let next: string | null = null;
-    let result: QueryResult;
-    do {
-      result = await deps.query(body(next ? { cursor: next } : {}));
-      rows.push(...result.rows);
-      next = result.next_cursor;
-    } while (next && rows.length < want && running);
-    const seen = new Set<string>();
-    confirmed = rows.filter((r) => !seen.has(r.id) && !!seen.add(r.id));
-    cursor = next;
+    const result = await deps.query(body());
+    const first = fresher(result.rows);
+    if (pages <= 1) {
+      confirmed = first;
+      cursor = result.next_cursor;
+    } else {
+      const ids = new Set(first.map((r) => r.id));
+      confirmed = [...first, ...confirmed.slice(firstCount).filter((r) => !ids.has(r.id))];
+    }
+    firstCount = first.length;
     total = result.total;
   }
 
@@ -228,11 +283,15 @@ export function createDbStore(dbId: string, deps: DbDeps): DbStore {
         await load(want);
         status = 'ready';
         error = null;
+        stale = false;
       } catch (e) {
-        // A first read that fails is the page's error; a later one keeps what is shown.
+        // A first read that fails is the page's error; a later one keeps what is shown, marked stale.
         if (status !== 'ready') {
           status = 'error';
           error = errorText(e);
+        } else if (!stale) {
+          stale = true;
+          report(errorText(e));
         }
       } finally {
         refreshing = null;
@@ -256,8 +315,9 @@ export function createDbStore(dbId: string, deps: DbDeps): DbStore {
     switch (m.t) {
       case 'open':
         failures = 0;
-        // A reconnect may have missed notices: schema and rows again.
-        if (opened) void refresh({ schema: true });
+        // Changes made before the socket opened (or while it was closed) are read now; a reconnect
+        // may have missed a schema change too.
+        void refresh({ schema: opened });
         opened = true;
         return;
       case 'close':
@@ -285,23 +345,20 @@ export function createDbStore(dbId: string, deps: DbDeps): DbStore {
     disconnect = deps.connect(onMessage);
   }
 
-  async function sendWrite(rowId: string, values: Record<string, unknown>): Promise<DbRow> {
-    const before = confirmed.find((r) => r.id === rowId);
-    let since = before?.props_edited_at ?? null;
-    let out = sendable(values, info?.schema.properties);
+  /** Sends a write; on a conflict merges base, this write and theirs, and sends again (at most MAX_CONFLICT_RETRIES times). */
+  async function sendWrite(p: Pending): Promise<DbRow> {
+    let since = confirmed.find((r) => r.id === p.rowId)?.props_edited_at ?? null;
+    const ours = sendable(p.values, info?.schema.properties);
+    let out = ours;
     for (let attempt = 0; ; attempt++) {
       try {
-        return await write(rowId, out, since);
+        return await write(p.rowId, out, since);
       } catch (e) {
-        const current = e instanceof ApiError && e.code === 'page_conflict' ? (e.body?.current_properties as Record<string, unknown> | undefined) : undefined;
+        const theirs = e instanceof ApiError && e.code === 'page_conflict' ? (e.body?.current_properties as Record<string, unknown> | undefined) : undefined;
         const editedAt = e instanceof ApiError ? e.params?.edited_at : undefined;
-        if (!current || typeof editedAt !== 'number' || attempt >= MAX_CONFLICT_RETRIES) throw e;
-        const merged: Record<string, unknown> = {};
-        for (const [k, v] of Object.entries(out)) {
-          const type = info?.schema.properties.find((p) => p.id === k)?.type;
-          merged[k] = type && LIST_TYPES.has(type) && Array.isArray(v) ? mergeList(listOf(before?.values[k], type), v, listOf(current[k], type)) : v;
-        }
-        out = merged;
+        if (!theirs || typeof editedAt !== 'number' || attempt >= MAX_CONFLICT_RETRIES) throw e;
+        // Always from the write's own base and values: a merge result is never the next "ours".
+        out = mergeValues(info?.schema.properties, p.base, ours, theirs);
         since = editedAt;
       }
     }
@@ -330,7 +387,7 @@ export function createDbStore(dbId: string, deps: DbDeps): DbStore {
       disconnect = null;
       queued = null;
       // Writes in flight still answer; the store leaves the guard's list once they did.
-      if (inFlight === 0) stores.delete(store);
+      settle();
     },
     async loadMore() {
       if (!cursor || loadingMore) return;
@@ -339,9 +396,10 @@ export function createDbStore(dbId: string, deps: DbDeps): DbStore {
       try {
         const result = await deps.query(body({ cursor }));
         const have = new Set(confirmed.map((r) => r.id));
-        confirmed = [...confirmed, ...result.rows.filter((r) => !have.has(r.id))];
+        confirmed = [...confirmed, ...fresher(result.rows).filter((r) => !have.has(r.id))];
         cursor = result.next_cursor;
         total = result.total;
+        pages++;
       } catch (e) {
         report(errorText(e));
       } finally {
@@ -350,12 +408,15 @@ export function createDbStore(dbId: string, deps: DbDeps): DbStore {
       }
     },
     async write(rowId, values) {
-      const p: Pending = { id: nextPending++, rowId, values };
+      // The base: what this write started from, as shown now (earlier writes in flight included).
+      const base = valuesOf(shown().find((r) => r.id === rowId), Object.keys(values));
+      const p: Pending = { id: nextPending++, rowId, values, base };
       pending = [...pending, p];
       inFlight++;
+      stores.add(store);
       emit();
       try {
-        const row = await sendWrite(rowId, values);
+        const row = await sendWrite(p);
         confirmed = confirmed.map((r) => (r.id === row.id ? row : r));
         // New options (a select's "Oluştur") are in the schema now.
         if (info && createsOptions(values, info.schema.properties)) void refresh({ schema: true });
@@ -364,7 +425,7 @@ export function createDbStore(dbId: string, deps: DbDeps): DbStore {
       } finally {
         pending = pending.filter((x) => x.id !== p.id);
         inFlight--;
-        if (!running && inFlight === 0) stores.delete(store);
+        settle();
         emit();
       }
     },
@@ -383,11 +444,22 @@ export function createDbStore(dbId: string, deps: DbDeps): DbStore {
         return null;
       } finally {
         inFlight--;
-        if (!running && inFlight === 0) stores.delete(store);
+        settle();
         emit();
       }
     },
-    pendingWrites: () => inFlight,
+    pendingWrites: () => inFlight + drafts,
+    beginDraft() {
+      drafts++;
+      stores.add(store);
+      let ended = false;
+      return () => {
+        if (ended) return;
+        ended = true;
+        drafts--;
+        settle();
+      };
+    },
     hasRow: (id) => confirmed.some((r) => r.id === id),
     refresh,
   };

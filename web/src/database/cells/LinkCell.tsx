@@ -17,6 +17,7 @@ export function LinkCell({ prop, value, ...props }: EditProps & { prop: Property
       {href && (
         <a
           className="db-link-open"
+          data-nav=""
           href={href}
           aria-label={`${m.database.openLink}: ${props.view.kind === 'link' ? props.view.text : ''}`}
           title={m.database.openLink}

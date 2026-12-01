@@ -9,8 +9,10 @@ import { apiIn, createWatch, MEMBER, OWNER, signInViaUi } from './helpers';
 
 // Every new context asks /auth/me once while signed out; going offline makes the room's
 // WebSocket fail until the network is back (those lines are the browser's own).
-// A page taken away from the member is read once more when its tab shows it (Plan 4 P4-R35): 404.
-const { watch, errors, unexpected } = createWatch([/^(owner|member) 401 GET \/auth\/me$/, /^member 404 GET \/api\/pages\/[0-9a-f-]{36}$/]);
+// The page taken away from the member is read once more when its tab shows it (Plan 4 P4-R35):
+// 404, allowed for that page's id alone.
+const EXPECTED = [/^(owner|member) 401 GET \/auth\/me$/];
+const { watch, errors, unexpected } = createWatch(EXPECTED);
 const offlineNoise = /WebSocket connection to .* failed|ERR_INTERNET_DISCONNECTED/;
 
 test.describe.configure({ mode: 'serial' });
@@ -336,6 +338,7 @@ test('access taken away while the page is open shows the no-access state, with n
   await expect(member.getByTestId('read-only-chip')).toHaveCount(0);
   const sockets: string[] = [];
   member.on('websocket', (ws) => sockets.push(ws.url()));
+  EXPECTED.push(new RegExp(`^member 404 GET /api/pages/${id}$`));
   await apiIn(owner, 'PUT', `/api/pages/${id}/share`, { principal: `u:${memberId}`, level: 'none' });
   // The room rechecks on the member's next message once ROOM_RECHECK_MS (2 s here) passed.
   await member.waitForTimeout(2_200);

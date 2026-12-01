@@ -107,10 +107,15 @@ export type DbRow = {
   edited_at: number;
   edited_by: string;
   props_edited_at: number | null;
+  /** The row page is locked: its values are not written here. */
+  locked: boolean;
   values: Record<string, unknown>;
 };
-/** POST /api/databases/:id/query. */
-export type QueryResult = { version: number; total: number; rows: DbRow[]; next_cursor: string | null };
+/**
+ * POST /api/databases/:id/query. `titles`: the titles of the related pages the rows name, all of
+ * which the reader can see (also rows of a database they cannot open, P4-R76).
+ */
+export type QueryResult = { version: number; total: number; rows: DbRow[]; next_cursor: string | null; titles?: Record<string, string> };
 export type QueryBody = {
   view_id?: string | null;
   cursor?: string | null;
@@ -123,7 +128,7 @@ export type QueryBody = {
   week_start?: 'monday' | 'sunday';
 };
 /** GET /api/pages/:id/properties: the row and its database (`title` null for a reader who sees only the row). */
-export type RowProperties = { database: { id: string; title: string | null; schema: Schema }; row: DbRow };
+export type RowProperties = { database: { id: string; title: string | null; schema: Schema }; row: DbRow; titles?: Record<string, string> };
 export type NewRow = { title?: string; values?: Record<string, unknown>; after?: string | null };
 
 /** GET /api/link-preview: `url` is the address asked for; image and icon are absolute http(s) addresses or null. */

@@ -36,6 +36,7 @@ import {
   Smile,
   SquareCheck,
   Table,
+  Table2,
   TextQuote,
   Trash2,
   Type,
@@ -111,6 +112,15 @@ const DEFS: Def[] = [
     run: (editor) => {
       const id = currentBlockId(editor);
       void insertChildPage(editor, id, { title: '', at: 'line' });
+    },
+  },
+  {
+    key: 'database',
+    group: 'basic',
+    icon: Table2,
+    run: (editor) => {
+      const id = currentBlockId(editor);
+      void insertChildPage(editor, id, { title: '', at: 'line', database: true });
     },
   },
   {

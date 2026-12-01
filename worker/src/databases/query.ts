@@ -228,6 +228,23 @@ function idsRow(db: DbCache, shown: Shown, level: Level, schema: Schema, project
   return out;
 }
 
+/**
+ * The titles of the related pages `rows` name, for the API's shape (Plan 4 P4-R76): relation values
+ * are already masked (a page the reader cannot see is only counted), and `titles` holds only pages
+ * the reader can see, so a reader who sees a related row but not its database still gets its title.
+ */
+function relatedTitles(schema: Schema, rows: { values: Record<string, unknown> }[], titles: ReadonlyMap<string, string>): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const p of schema.properties) {
+    if (p.type !== 'relation') continue;
+    for (const r of rows) for (const id of strings(r.values[p.id])) {
+      const t = titles.get(id);
+      if (t !== undefined) out[id] = t;
+    }
+  }
+  return out;
+}
+
 /** The value toAgentValue reads for a property (page columns for titles, ids, times and authors). */
 function rawValue(p: PropertyDef, r: CachedRow): unknown {
   switch (p.type) {
@@ -866,6 +883,8 @@ export function queryRows(ctx: RowsCtx, by: Caller, dbId: string, input: unknown
     return ok(
       JSON.stringify({
         version: db.version, total, rows: out,
+        // The related pages' titles (API shape): rows of databases the reader cannot open included.
+        ...(common.format === 'ids' ? { titles: relatedTitles(db.schema, out as { values: Record<string, unknown> }[], titles) } : {}),
         ...(groups ? { groups } : {}),
         ...(subGroups ? { sub_groups: subGroups } : {}),
         next_cursor: next,
@@ -977,6 +996,7 @@ export function readRows(
       });
     // A row shared on its own: its properties need the schema, but the database's name stays with the database.
     const database = { id: db.id, title: vis.rank(db.page.acl_id) > 0 ? db.page.title : null, schema: schemaFor(store, vis, db.schema) };
-    return ok(JSON.stringify(opts.one ? { database, row: out[0] } : { database, rows: out }));
+    const related = common.format === 'ids' ? { titles: relatedTitles(db.schema, out as { values: Record<string, unknown> }[], titles) } : {};
+    return ok(JSON.stringify(opts.one ? { database, row: out[0], ...related } : { database, rows: out, ...related }));
   });
 }

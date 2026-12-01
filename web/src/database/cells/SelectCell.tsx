@@ -4,7 +4,6 @@ import { Check, Plus, X } from 'lucide-react';
 import { useId, useMemo, useState } from 'react';
 import { useT } from '../../i18n';
 import { Popover } from '../../ui/Popover';
-import { visibleIds } from '../db-store';
 import { CellButton, type EditProps } from './CellButton';
 import { tagClass } from './index';
 
@@ -15,6 +14,16 @@ import { tagClass } from './index';
 // A new option is written by name ({ name }); the server adds it to the schema.
 
 type Pick = { kind: 'option'; option: Option } | { kind: 'create'; name: string };
+/** A chosen option: its id, or a new one by name (written as `{ name }`, not in the schema yet). */
+type Item = string | { name: string };
+const itemKey = (c: Item) => (typeof c === 'string' ? c : `name:${c.name}`);
+const isItem = (x: unknown): x is Item => typeof x === 'string' || (!!x && typeof x === 'object' && typeof (x as { name?: unknown }).name === 'string');
+
+/** The options a value holds (ids, and new options by name while their write is in flight). */
+export function chosenOf(value: unknown, multi: boolean): Item[] {
+  if (multi) return Array.isArray(value) ? value.filter(isItem) : [];
+  return isItem(value) ? [value] : [];
+}
 
 export function SelectCell({ prop, value, ...props }: EditProps & { prop: Extract<PropertyDef, { type: 'select' | 'multi_select' | 'status' }>; value: unknown }) {
   const m = useT();
@@ -45,7 +54,10 @@ function OptionPicker({
   m: ReturnType<typeof useT>;
 }) {
   const multi = prop.type === 'multi_select';
-  const [chosen, setChosen] = useState<(string | { name: string })[]>(() => (multi ? visibleIds(value) : typeof value === 'string' ? [value] : []));
+  // What the cell holds now (the store's latest value, this window's writes in flight included):
+  // every change applies to it, never to a copy taken when the picker opened (another person's
+  // tag added meanwhile stays).
+  const chosen = chosenOf(value, multi);
   const [query, setQuery] = useState('');
   const [active, setActive] = useState(0);
   const listId = useId();
@@ -53,29 +65,27 @@ function OptionPicker({
   const q = normalizeForSearch(query.trim());
   const picks: Pick[] = useMemo(() => {
     const list: Pick[] = options.filter((o) => !q || normalizeForSearch(o.name).includes(q)).map((option) => ({ kind: 'option', option }));
-    const name = query.trim().replace(/,/g, '，');
+    const name = query.trim().replace(/,/g, '\uff0c');
     if (prop.type !== 'status' && name && !options.some((o) => o.name === name) && !chosen.some((c) => typeof c !== 'string' && c.name === name)) list.push({ kind: 'create', name });
     return list;
   }, [options, q, query, prop.type, chosen]);
   const at = Math.min(active, Math.max(picks.length - 1, 0));
 
-  const nameOf = (c: string | { name: string }) => (typeof c === 'string' ? (options.find((o) => o.id === c)?.name ?? '') : c.name);
-  const colorOf = (c: string | { name: string }) => (typeof c === 'string' ? (options.find((o) => o.id === c)?.color ?? 'default') : 'default');
+  const nameOf = (c: Item) => (typeof c === 'string' ? (options.find((o) => o.id === c)?.name ?? '') : c.name);
+  const colorOf = (c: Item) => (typeof c === 'string' ? (options.find((o) => o.id === c)?.color ?? 'default') : 'default');
 
-  const write = (next: (string | { name: string })[]) => {
-    setChosen(next);
-    onWrite(multi ? (next.length ? next : null) : (next[0] ?? null));
-  };
+  const write = (next: Item[]) => onWrite(multi ? (next.length ? next : null) : (next[0] ?? null));
+  const remove = (item: Item) => write(chosen.filter((c) => itemKey(c) !== itemKey(item)));
   const pick = (p: Pick) => {
-    const item = p.kind === 'option' ? p.option.id : { name: p.name };
+    const item: Item = p.kind === 'option' ? p.option.id : { name: p.name };
     setQuery('');
     if (!multi) {
       write([item]);
       onClose();
       return;
     }
-    const has = typeof item === 'string' && chosen.includes(item);
-    write(has ? chosen.filter((c) => c !== item) : [...chosen, item]);
+    const has = chosen.some((c) => itemKey(c) === itemKey(item));
+    write(has ? chosen.filter((c) => itemKey(c) !== itemKey(item)) : [...chosen, item]);
   };
 
   return (
@@ -85,7 +95,7 @@ function OptionPicker({
           {chosen.map((c, i) => (
             <span key={typeof c === 'string' ? c : `new-${i}`} className={tagClass(colorOf(c))}>
               {nameOf(c)}
-              <button type="button" className="db-tag-remove" aria-label={m.database.remove(nameOf(c))} onClick={() => write(chosen.filter((x) => x !== c))}>
+              <button type="button" className="db-tag-remove" aria-label={m.database.remove(nameOf(c))} onClick={() => remove(c)}>
                 <X size={12} aria-hidden />
               </button>
             </span>
@@ -111,7 +121,7 @@ function OptionPicker({
           if (e.key === 'ArrowDown') setActive((a) => Math.min(a + 1, picks.length - 1));
           else if (e.key === 'ArrowUp') setActive((a) => Math.max(a - 1, 0));
           else if (e.key === 'Enter' && picks[at]) pick(picks[at]!);
-          else if (e.key === 'Backspace' && !query && chosen.length) write(chosen.slice(0, -1));
+          else if (e.key === 'Backspace' && !query && chosen.length) remove(chosen[chosen.length - 1]!);
           else return;
           e.preventDefault();
         }}

@@ -65,7 +65,8 @@ export function RelationPicker({
   const m = useT();
   const titles = useTitles();
   const hidden = hiddenCount(value);
-  const [chosen, setChosen] = useState<string[]>(() => visibleIds(value));
+  // What the cell holds now: every change applies to it, never to a copy taken when the picker opened.
+  const chosen = visibleIds(value);
   const [query, setQuery] = useState('');
   const [results, setResults] = useState<{ id: string; title: string }[] | null>(null);
   const [active, setActive] = useState(0);
@@ -93,10 +94,7 @@ export function RelationPicker({
 
   const list = results ?? [];
   const at = Math.min(active, Math.max(list.length - 1, 0));
-  const write = (next: string[]) => {
-    setChosen(next);
-    onWrite(next.length ? next : null);
-  };
+  const write = (next: string[]) => onWrite(next.length ? next : null);
   const toggle = (id: string) => {
     if (prop.config.limit === 1) {
       write(chosen[0] === id ? [] : [id]);

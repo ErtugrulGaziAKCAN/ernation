@@ -27,6 +27,7 @@ export const CellButton = forwardRef<HTMLButtonElement, { view: CellView; place:
         aria-haspopup={popup ? 'dialog' : undefined}
         aria-expanded={popup ? !!open : undefined}
         data-testid="db-cell-value"
+        data-nav=""
         onClick={(e) => onOpen(e.currentTarget)}
       >
         {children ?? <CellContent view={view} place={place} links={false} label={label} />}

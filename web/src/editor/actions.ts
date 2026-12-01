@@ -328,14 +328,18 @@ export async function moveBlockTo(editor: AnyEditor, id: string, dest: { id: str
  * appends none: `subpage_block: false`). "/Sayfa" (`at: 'line'`) puts the block in place of an
  * empty line, else after the line; "Dönüştür › Sayfa" (`at: 'replace'`) puts it in place of the
  * block, whose children become the page's content (read again just before, so an edit made
- * meanwhile goes along). If the content cannot be written, the new page goes to the trash.
+ * meanwhile goes along). If the content cannot be written, the new page goes to the trash. With
+ * `database`, a full-page database instead ("/Veritabanı - Tam sayfa", Plan 4 Task 10).
  */
-export async function insertChildPage(editor: AnyEditor, blockId: string, opts: { title: string; at: 'line' | 'replace' }): Promise<string | null> {
+export async function insertChildPage(editor: AnyEditor, blockId: string, opts: { title: string; at: 'line' | 'replace'; database?: boolean }): Promise<string | null> {
   const host = editorHost(editor);
   if (!host) return null;
   let page: { id: string; title: string };
   try {
-    page = await api.createPage({ kind: 'page', id: host.pageId }, { title: opts.title, subpage_block: false });
+    // "/Veritabanı - Tam sayfa": a full-page database (its title property named in the interface language).
+    page = opts.database
+      ? await api.createDatabase({ kind: 'page', id: host.pageId }, { title: opts.title, title_name: messages().database.defaultTitle, subpage_block: false })
+      : await api.createPage({ kind: 'page', id: host.pageId }, { title: opts.title, subpage_block: false });
   } catch (e) {
     failToast(e);
     return null;

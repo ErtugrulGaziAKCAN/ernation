@@ -21,7 +21,7 @@ const ctx = (over: Partial<CellCtx> = {}): CellCtx => ({
 });
 const row = (values: Record<string, unknown>, extra: Partial<DbRow> = {}): DbRow => ({
   id: 'r1', title: 'Görev', icon: null, level: 'full', position: 'a0', parent_item: null, unique_id: null,
-  created_at: Date.UTC(2026, 10, 30, 10), created_by: 'u1', edited_at: Date.UTC(2026, 10, 30, 10), edited_by: 'u1', props_edited_at: null, values, ...extra,
+  created_at: Date.UTC(2026, 10, 30, 10), created_by: 'u1', edited_at: Date.UTC(2026, 10, 30, 10), edited_by: 'u1', props_edited_at: null, locked: false, values, ...extra,
 });
 const number = (cfg: Partial<Extract<PropertyDef, { type: 'number' }>['config']> = {}): PropertyDef => ({
   id: 'n', name: 'Puan', type: 'number', config: { format: 'number', decimals: null, show_as: 'number', color: 'green', divide_by: 100, ...cfg },
@@ -75,7 +75,9 @@ describe('cell display', () => {
       hidden: 2,
       hiddenText: 'Erişiminiz olmayan 2 sayfa',
     });
-    expect(cellView(rel, row({ rel: [{ hidden: 1 }] }), ctx({ locale: 'en', m: en }))).toMatchObject({ pages: [], hidden: 1, hiddenText: '1 pages you don’t have access to' });
+    // English counts in the singular and the plural (M10).
+    expect(cellView(rel, row({ rel: [{ hidden: 1 }] }), ctx({ locale: 'en', m: en }))).toMatchObject({ pages: [], hidden: 1, hiddenText: '1 page you don’t have access to' });
+    expect(cellView(rel, row({ rel: [{ hidden: 3 }] }), ctx({ locale: 'en', m: en }))).toMatchObject({ hiddenText: '3 pages you don’t have access to' });
     // A title not known yet reads as untitled, never as the id.
     expect(cellView(rel, row({ rel: ['p9'] }), ctx())).toMatchObject({ pages: [{ id: 'p9', title: '' }], hidden: 0, hiddenText: null });
   });

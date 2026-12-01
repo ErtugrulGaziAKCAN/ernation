@@ -390,7 +390,8 @@ export async function patchPage(
   if (page.locked && touches && !unlocking) fail(409, 'page_locked');
   if (!wrote(extra[logged ? 1 : 0])) fail(409, 'page_conflict');
   const text = pageBody(extra[logged ? 3 : 1]);
-  if (onRow && page.kind === 'row' && page.parent_id && touches) onRow(page.parent_id);
+  // A row's title, icon or lock: its database's open tables read it again.
+  if (onRow && page.kind === 'row' && page.parent_id && (touches || body.locked !== undefined)) onRow(page.parent_id);
   if (onMeta && ['cover', 'locked', 'font', 'small_text', 'full_width'].some((k) => body[k] !== undefined)) {
     const out = (JSON.parse(text) as { page: PageMetaOut | null }).page;
     if (out) onMeta({ cover: out.cover, locked: out.locked, font: out.font, small_text: out.small_text, full_width: out.full_width, at: params[2] as number });
