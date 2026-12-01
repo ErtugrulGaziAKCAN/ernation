@@ -170,6 +170,52 @@ describe('database history routes (P4-R16)', () => {
     expect(owner.row_count).toBe(2);
   });
 
+  it("the preview masks its views' ids of hidden rows; a restore writes the stored ids back (Task 1 fix round 2)", async () => {
+    const own = (id: string) =>
+      e.DB.batch([
+        e.DB.prepare(`UPDATE pages SET acl_id = 'c:' || id, perm_custom = 1 WHERE id = ?1`).bind(id),
+        e.DB.prepare(`INSERT INTO acl_grants (acl_id, principal, level) VALUES (?1, ?2, 'full')`).bind(`c:${id}`, `u:${ali.id}`),
+      ]);
+    const { id: other, parent } = await newDb('Dış veritabanı', [], [[can, 'edit']]);
+    const [outOpen, outSecret] = await rows(other, [{ title: 'Dış açık' }, { title: 'Dış gizli başlık' }]);
+    const { id: db } = await fixtures.newDb(ali, 'Süzgeçli geçmiş', [], [], { parent });
+    let s = await ops(db, [{ op: 'add', property: { name: 'Bağlı', type: 'relation', config: { target: db } } }]);
+    s = await ops(db, [{ op: 'add', property: { name: 'Dış', type: 'relation', config: { target: other } } }]);
+    const [open_, secret] = await rows(db, [{ title: 'Açık satır' }, { title: 'Gizli satır başlığı' }]);
+    await own(secret!.id);
+    await own(outSecret!.id);
+    const [bagli, dis] = [pid(s, 'Bağlı'), pid(s, 'Dış')];
+    const filter = { or: [
+      { property: bagli, condition: 'contains', value: secret!.id },
+      { property: bagli, condition: 'contains', value: open_!.id },
+      { property: dis, condition: 'contains', value: outSecret!.id },
+      { property: dis, condition: 'contains', value: outOpen!.id },
+    ] };
+    const [view] = JSON.parse((await e.DB.prepare('SELECT views FROM databases WHERE page_id = ?').bind(db).first<string>('views'))!);
+    const saved = await send('PATCH', `/api/databases/${db}/views`, ali, { ops: [{ op: 'update', id: view.id, patch: { filter } }] });
+    expect(saved.status).toBe(200);
+    await write(open_!.id, { [bagli]: [secret!.id] });
+    await snapshotNow();
+    const [v] = await versions(db, can);
+    // can edits the database but sees neither hidden row: their ids and titles stay out of the preview.
+    const res = await send('GET', `/api/pages/${db}/history/${v!.id}`, can);
+    const raw = await res.text();
+    expect(res.status, raw).toBe(200);
+    for (const hidden of [secret!.id, outSecret!.id, 'Gizli satır başlığı', 'Dış gizli başlık']) expect(raw).not.toContain(hidden);
+    expect(JSON.parse(raw).views[0].filter).toEqual({ or: [
+      { property: bagli, condition: 'contains', value: 'hidden' }, filter.or[1], { property: dis, condition: 'contains', value: 'hidden' }, filter.or[3],
+    ] });
+    // The owner's preview shows the stored ids.
+    expect(JSON.parse(await (await send('GET', `/api/pages/${db}/history/${v!.id}`, ali)).text()).views[0].filter).toEqual(filter);
+    // The view changes; can restores the version: the stored ids come back, not the masked ones.
+    expect((await send('PATCH', `/api/databases/${db}/views`, ali, { ops: [{ op: 'update', id: view.id, patch: { filter: null } }] })).status).toBe(200);
+    await write(open_!.id, { [bagli]: [] });
+    const restored = await restore(db, v!.id, can);
+    expect(restored.status, await restored.clone().text()).toBe(200);
+    const stored = JSON.parse((await e.DB.prepare('SELECT views FROM databases WHERE page_id = ?').bind(db).first<string>('views'))!);
+    expect(stored[0].filter).toEqual(filter);
+  });
+
   it('history list, version and restore of a database need edit (edit_content → 403 on each)', async () => {
     const { id: db } = await newDb('Seviyeler', [], [[bea, 'edit_content'], [can, 'edit']]);
     await rows(db, [{ title: 'Bir' }]);
