@@ -17,6 +17,7 @@ import { RowLayoutEditor } from '../RowLayoutEditor';
 import {
   closePeek,
   focusAfterArrow,
+  loaded,
   MIN_PEEK,
   movePeek,
   neighbours,
@@ -78,7 +79,10 @@ export function Peek({ pageId, view, rowId }: { pageId: string; view: string | n
       const now = neighbours(peekOrder(store.getState().rows), rowId);
       let to = dir < 0 ? now.prev : now.next;
       if (!to && dir > 0 && store.getState().hasMore) {
+        // The table under the peek may be loading that page already (its own scroll): loadMore then
+        // returns at once, and the page is waited for.
         await store.loadMore();
+        await loaded(store);
         to = neighbours(peekOrder(store.getState().rows), rowId).next;
       }
       if (to) movePeek(pageId, view, to);

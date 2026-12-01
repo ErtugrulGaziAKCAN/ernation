@@ -123,6 +123,18 @@ export function usePeekSource(rowId: string): PeekSource | null {
   return useSyncExternalStore(subscribe, () => sourceOf(rowId), () => null);
 }
 
+/** Resolves once `store` loads no page (at once when it loads none). */
+export function loaded(store: Pick<DbStore, 'getState' | 'subscribe'>): Promise<void> {
+  if (!store.getState().loadingMore) return Promise.resolve();
+  return new Promise((done) => {
+    const off = store.subscribe(() => {
+      if (store.getState().loadingMore) return;
+      off();
+      done();
+    });
+  });
+}
+
 // --- the address ---------------------------------------------------------------------------------
 
 /** The address of `pageId` with the view `view` and the peek of `row` (none when null). */

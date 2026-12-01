@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { focusAfterArrow, neighbours, peekOrder, peekStep } from '../src/database/peek/peek-nav';
+import { focusAfterArrow, loaded, neighbours, peekOrder, peekStep } from '../src/database/peek/peek-nav';
 
 // The peek's previous and next row (Plan 5 Task 9): the order the view shows (groups flattened),
 // and the shortcuts: ⌘⇧K / ⌘⇧J on a Mac and in the desktop app, Ctrl+Shift+K / J in other browsers,
@@ -31,6 +31,22 @@ describe('peek navigation', () => {
     expect(order).toEqual(['r2', 'r1', 'r3', 'r4']);
     expect(neighbours(order, 'r1')).toEqual({ prev: 'r2', next: 'r3' });
     expect(neighbours(order, 'r3')).toEqual({ prev: 'r1', next: 'r4' });
+  });
+
+  it('loaded waits for a page another caller is loading (the table under the peek)', async () => {
+    let state = { loadingMore: true };
+    const listeners = new Set<() => void>();
+    const store = { getState: () => state as never, subscribe: (l: () => void) => (listeners.add(l), () => void listeners.delete(l)) };
+    let done = false;
+    const p = loaded(store).then(() => (done = true));
+    await Promise.resolve();
+    expect(done).toBe(false);
+    state = { loadingMore: false };
+    for (const l of [...listeners]) l();
+    await p;
+    expect(done).toBe(true);
+    expect(listeners.size).toBe(0);
+    await loaded(store);
   });
 
   it('focusAfterArrow: lost focus goes to the panel; a render while the next page loads keeps watching (re-review N1)', () => {
