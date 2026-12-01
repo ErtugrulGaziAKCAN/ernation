@@ -118,7 +118,8 @@ tree.delete('/trash/:id', async (c) => {
   const { queuedAt, rows } = await purgePage(c.env.DB, me, c.req.param('id'));
   if (rows.length) {
     try {
-      await workspace(c.env).purgedRows(rows, me.connection ? { id: me.id, connection: { id: me.connection.id } } : { id: me.id });
+      // As the system, as the cron does: the purger is never credited with edits to related databases (PR8-R2).
+      await workspace(c.env).purgedRows(rows);
     } catch (e) {
       console.error('PURGE_RELATIONS_FAILED', e);
     }

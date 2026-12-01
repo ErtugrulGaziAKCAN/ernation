@@ -4,6 +4,7 @@ import { beforeAll, describe, expect, it } from 'vitest';
 import type { Workspace } from '../src/databases/workspace-do';
 import type { Env } from '../src/env';
 import worker from '../src/index';
+import { PARAM_MAX_CHARS } from '../src/databases/purged';
 import { PURGE_MAX_PAGES } from '../src/pages/write';
 import { room, type PageRoom } from '../src/rooms/page-room';
 import { bootstrapOwner, countingDb, countingEnv, createTeamspace, insertPage, newUser, NOT_FOUND, ORIGIN, send, type Who } from './helpers';
@@ -498,6 +499,172 @@ describe('fix round 1: relation values lose the deleted rows (PR8-R1 e)', () => 
     expect(await exists(b2!)).toBe(false);
     expect((await props(a1!))[bag]).toEqual([b3]);
     expect((await props(c1!))[tek]).toBeUndefined();
+  });
+});
+
+// ---- fix round 2 (re-review 1, ruling PR8-R2) ----
+
+/** The Workspace DO's env, swapped for a test (its D1 binding is read on each use) and put back. */
+async function withDoDb<T>(db: D1Database, run: () => Promise<T>): Promise<T> {
+  const real = await runInDurableObject(workspaceStub(), (inst: Workspace) => (inst as unknown as { env: Env }).env);
+  await runInDurableObject(workspaceStub(), (inst: Workspace) => void ((inst as unknown as { env: Env }).env = { ...real, DB: db }));
+  try {
+    return await run();
+  } finally {
+    await runInDurableObject(workspaceStub(), (inst: Workspace) => void ((inst as unknown as { env: Env }).env = real));
+  }
+}
+/** A D1 binding whose relation-property read for the cleanup fails (as a D1 outage would), the rest real. */
+function failingCleanupDb(real: D1Database, seen: { n: number }): D1Database {
+  return new Proxy(real, {
+    get(target, key) {
+      if (key === 'prepare') return (sql: string) => {
+        if (sql.includes("x.value ->> '$.config.target' IN (SELECT value FROM json_each(?1))")) {
+          seen.n++;
+          throw new Error('D1_ERROR: simulated outage');
+        }
+        return target.prepare(sql);
+      };
+      const v = Reflect.get(target, key);
+      return typeof v === 'function' ? v.bind(target) : v;
+    },
+  });
+}
+/** Runs the DO's alarm with the cleanup retry made due now. */
+const cleanupRetryNow = () =>
+  runInDurableObject(workspaceStub(), async (inst: Workspace, state) => {
+    if ((await state.storage.get('purge_cleanup_at')) !== undefined) await state.storage.put('purge_cleanup_at', 0);
+    await inst.alarm();
+    return {
+      pending: state.storage.sql.exec('SELECT COUNT(*) AS n FROM purge_cleanup').one().n as number,
+      tries: (await state.storage.get<number>('purge_cleanup_tries')) ?? 0,
+      at: (await state.storage.get<number>('purge_cleanup_at')) ?? null,
+    };
+  });
+
+describe('fix round 2 (PR8-R2)', () => {
+  it('the relation cleanup writes as the system: the purging member is not an editor of a related database they cannot see', async () => {
+    const host = (await json(await send('POST', '/api/pages', owner, { parent: { kind: 'private', id: owner.id }, title: 'Sahibin tabloları' }))).page.id as string;
+    const { id: dbB, rows: [b1] } = await dbWith(owner, host, 'Paylaşılan satırlar', ['b1']);
+    const { id: dbA, rows: [a1] } = await dbWith(owner, host, 'Gizli tablo', ['a1']);
+    const sa = await schemaOps(owner, dbA, [{ op: 'add', property: { name: 'Bağ', type: 'relation', config: { target: dbB } } }]);
+    expect((await send('PATCH', `/api/pages/${a1}/properties`, owner, { values: { [pid(sa, 'Bağ')]: [b1] } })).status).toBe(200);
+    expect((await send('PUT', `/api/pages/${b1}/share`, owner, { principal: `u:${member.id}`, level: 'full' })).status).toBe(200);
+    expect((await send('GET', `/api/pages/${dbA}`, member)).status).toBe(404);
+    await snapshotNow();
+    const seq = await count('SELECT COALESCE(MAX(seq), 0) AS n FROM changes');
+    await trash(member, b1!);
+    expect((await purge(member, b1!)).status).toBe(200);
+    expect((await props(a1!))[pid(sa, 'Bağ')]).toBeUndefined();
+    const rows = (await e.DB.prepare(`SELECT actor_id FROM changes WHERE seq > ?1 AND page_id = ?2`).bind(seq, dbA).all<{ actor_id: string }>()).results;
+    expect(rows.length).toBeGreaterThan(0);
+    expect(rows.every((r) => r.actor_id === 'system')).toBe(true);
+    const due = await runInDurableObject(workspaceStub(), (_i: Workspace, state) =>
+      state.storage.sql.exec<{ actors: string }>('SELECT actors FROM snapshot_due WHERE db_id = ?', dbA).toArray()[0]?.actors ?? '[]');
+    expect(JSON.parse(due)).not.toContain(member.id);
+    await snapshotNow();
+    const versions = (await json(await send('GET', `/api/pages/${dbA}/history`, owner))).versions as { actors: { id: string }[] }[];
+    expect(versions.flatMap((v) => v.actors.map((a) => a.id))).not.toContain(member.id);
+  });
+
+  it('restoring a version with a relation the database has dropped since does not bring back the ids deleted for good', async () => {
+    const parent = await pageFor([[owner, 'full']], 'Eski ilişki');
+    const { id: dbB, rows: [b1, b2] } = await dbWith(owner, parent, 'Hedefler', ['b1', 'b2']);
+    const { id: dbA, rows: [a1] } = await dbWith(owner, parent, 'Kaynak', ['a1']);
+    const sa = await schemaOps(owner, dbA, [{ op: 'add', property: { name: 'Eski bağ', type: 'relation', config: { target: dbB } } }]);
+    const old = pid(sa, 'Eski bağ');
+    expect((await send('PATCH', `/api/pages/${a1}/properties`, owner, { values: { [old]: [b1, b2] } })).status).toBe(200);
+    await snapshotNow();
+    const vid = ((await json(await send('GET', `/api/pages/${dbA}/history`, owner))).versions as { id: string }[])[0]!.id;
+    // The relation goes, then b1 is deleted for good: A has no relation to B now.
+    await schemaOps(owner, dbA, [{ op: 'delete', id: old }]);
+    await trash(owner, b1!);
+    expect((await purge(owner, b1!)).status).toBe(200);
+    const restored = await send('POST', `/api/pages/${dbA}/history/${vid}/restore`, owner, {});
+    expect(restored.status).toBe(200);
+    expect((await props(a1!))[old]).toEqual([b2]);
+  });
+
+  it('a cleanup larger than one D1 value is cut into parameters under the 2 MB limit, and every id leaves', async () => {
+    const parent = await pageFor([[owner, 'full']], 'Büyük temizlik');
+    const { id: dbB } = await dbWith(owner, parent, 'Silinenler', []);
+    const { id: dbA, rows } = await dbWith(owner, parent, 'Tutanlar', Array.from({ length: 12 }, (_, i) => `t${i}`));
+    const sa = await schemaOps(owner, dbA, [{ op: 'add', property: { name: 'Çok', type: 'relation', config: { target: dbB } } }]);
+    const rel = pid(sa, 'Çok');
+    // 20,000 purged ids (~780 KB as one list); 12 rows each name 1,500 of them and keep 2,000 live
+    // ones (~80 KB of values left per row, ~0.95 MB of rewritten values in all).
+    const gone = Array.from({ length: 20_000 }, () => crypto.randomUUID());
+    const kept = rows.map(() => Array.from({ length: 2000 }, () => crypto.randomUUID()));
+    await e.DB.batch(rows.map((id, i) => e.DB.prepare(`UPDATE pages SET props = ?2 WHERE id = ?1`).bind(id, JSON.stringify({ [rel]: [...gone.slice(i * 1500, i * 1500 + 1500), ...kept[i]!] }))));
+    let largest = 0;
+    const tracing = new Proxy(e.DB, {
+      get(target, key) {
+        if (key === 'prepare') return (sql: string) => {
+          const st = target.prepare(sql);
+          const bind = st.bind.bind(st);
+          return Object.assign(st, {
+            bind: (...v: unknown[]) => {
+              for (const x of v) if (typeof x === 'string') largest = Math.max(largest, x.length);
+              return bind(...v);
+            },
+          });
+        };
+        const v = Reflect.get(target, key);
+        return typeof v === 'function' ? v.bind(target) : v;
+      },
+    });
+    const out = await withDoDb(tracing, () =>
+      runInDurableObject(workspaceStub(), (inst: Workspace) => inst.purgedRows(gone.map((id) => ({ id, db: dbB })))));
+    expect(out).toEqual({ databases: 1, pending: false });
+    expect(largest).toBeGreaterThan(0);
+    expect(largest).toBeLessThanOrEqual(PARAM_MAX_CHARS);
+    for (const [i, id] of rows.entries()) expect((await props(id))[rel]).toEqual(kept[i]);
+  });
+
+  it('a failed cleanup stays pending and the alarm retries it with backoff; after 8 tries it waits for the next purge', async () => {
+    const parent = await pageFor([[owner, 'full']], 'Yeniden dene');
+    const { id: dbB, rows: [b1, b2] } = await dbWith(owner, parent, 'Hedef', ['b1', 'b2']);
+    const { id: dbA, rows: [a1] } = await dbWith(owner, parent, 'Kaynak', ['a1']);
+    const sa = await schemaOps(owner, dbA, [{ op: 'add', property: { name: 'Bağ', type: 'relation', config: { target: dbB } } }]);
+    const rel = pid(sa, 'Bağ');
+    expect((await send('PATCH', `/api/pages/${a1}/properties`, owner, { values: { [rel]: [b1, b2] } })).status).toBe(200);
+    const seen = { n: 0 };
+    await withDoDb(failingCleanupDb(e.DB, seen), async () => {
+      await trash(owner, b1!);
+      // The purge itself stands; only the cleanup waits.
+      expect((await purge(owner, b1!)).status).toBe(200);
+      expect(await exists(b1!)).toBe(false);
+      expect(seen.n).toBe(1);
+      expect((await props(a1!))[rel]).toEqual([b1, b2]);
+      const before = Date.now();
+      const first = await runInDurableObject(workspaceStub(), async (_i: Workspace, state) => ({
+        tries: await state.storage.get<number>('purge_cleanup_tries'),
+        at: (await state.storage.get<number>('purge_cleanup_at'))!,
+        alarm: await state.storage.getAlarm(),
+      }));
+      expect(first.tries).toBe(1);
+      // 30 s doubling: the first retry about a minute on.
+      expect(first.at).toBeGreaterThan(before + 50_000);
+      expect(first.alarm).not.toBeNull();
+      expect(first.alarm!).toBeLessThanOrEqual(first.at);
+      // Still failing: each due alarm tries once more, until the eighth gives up (no retry is due then).
+      let state = { pending: 0, tries: 0, at: null as number | null };
+      for (let i = 2; i <= 8; i++) {
+        state = await cleanupRetryNow();
+        expect(state.tries).toBe(i);
+      }
+      expect(state.pending).toBe(1);
+      expect(state.at).toBeNull();
+      expect(seen.n).toBe(8);
+      // An alarm with nothing due does not try.
+      await cleanupRetryNow();
+      expect(seen.n).toBe(8);
+    });
+    // D1 is back; the retry that is due (here: forced) cleans it up.
+    await runInDurableObject(workspaceStub(), (_i: Workspace, s) => s.storage.put('purge_cleanup_at', 0));
+    const after = await cleanupRetryNow();
+    expect(after).toEqual({ pending: 0, tries: 0, at: null });
+    expect((await props(a1!))[rel]).toEqual([b2]);
   });
 });
 

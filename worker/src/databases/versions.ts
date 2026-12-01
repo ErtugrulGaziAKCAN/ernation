@@ -197,17 +197,34 @@ export async function writeSnapshots(
 // --- tombstones -------------------------------------------------------------------------------------
 
 /**
- * Rows deleted for good from the trash ("Kalıcı olarak sil", PR8-R1 c) of database ?1 and of the
- * databases its relations target now: a version never shows or brings them back, and their ids
- * leave the relation values a restore writes. The cron's 30-day purge writes none (Plan 4 F9).
+ * Rows of database ?1 deleted for good from the trash ("Kalıcı olarak sil", PR8-R1 c): a version
+ * never shows them. The cron's 30-day purge writes none (Plan 4 F9).
  */
-const tombstonesStatement = (d1: D1Database, dbId: string) =>
-  d1
-    .prepare(
-      `SELECT row_id FROM purged_rows WHERE database_id = ?1 OR database_id IN (
-         SELECT x.value ->> '$.config.target' FROM databases d, json_each(d.schema, '$.properties') x WHERE d.page_id = ?1 AND x.value ->> '$.type' = 'relation')`,
-    )
-    .bind(dbId);
+const tombstonesStatement = (d1: D1Database, dbId: string) => d1.prepare('SELECT row_id FROM purged_rows WHERE database_id = ?1').bind(dbId);
+/** Ids one tombstone read matches (a UUID is 39 characters in a JSON list; D1 takes a 2 MB value). */
+const TOMBSTONE_IDS_PER_READ = 15_000;
+/**
+ * The tombstoned ones among the rows a version holds and every id its relation values name, under
+ * the version's own schema (PR8-R2: a relation the database has dropped since still counts). One D1
+ * batch, one statement per TOMBSTONE_IDS_PER_READ ids.
+ */
+async function tombstonesIn(d1: D1Database, snap: { schema: Schema; rows: { id: string; values: Record<string, unknown> }[] }): Promise<Set<string>> {
+  const rels = snap.schema.properties.filter((p) => p.type === 'relation').map((p) => p.id);
+  const ids = new Set<string>();
+  for (const r of snap.rows) {
+    ids.add(r.id);
+    for (const p of rels) for (const t of strings(r.values[p])) ids.add(t);
+  }
+  const list = [...ids];
+  if (list.length === 0) return new Set();
+  const reads: D1PreparedStatement[] = [];
+  for (let i = 0; i < list.length; i += TOMBSTONE_IDS_PER_READ) {
+    reads.push(d1.prepare('SELECT row_id FROM purged_rows WHERE row_id IN (SELECT value FROM json_each(?1))').bind(JSON.stringify(list.slice(i, i + TOMBSTONE_IDS_PER_READ))));
+  }
+  const out = new Set<string>();
+  for (const r of await d1.batch(reads)) for (const t of tombstonesOf(r)) out.add(t);
+  return out;
+}
 const tombstonesOf = (r: D1Result | undefined) => new Set(((r?.results ?? []) as { row_id: string }[]).map((t) => t.row_id));
 
 /** `values` without the ids of rows deleted for good in its relation properties. */
@@ -351,7 +368,6 @@ export async function restoreDatabase(ctx: RowsCtx, deps: RestoreDeps, by: Calle
     d1.prepare('SELECT shard FROM file_shards'),
     ...(needEdges ? [store.edgesStatement(d1)] : []),
     ...versionStatements(d1, dbId, vid),
-    tombstonesStatement(d1, dbId),
   ]);
   const access = res[0]?.results[0] as Access | undefined;
   if (!access || access.r <= 0 || access.trashed_at !== null) return refuse(404, 'page_not_found');
@@ -366,8 +382,9 @@ export async function restoreDatabase(ctx: RowsCtx, deps: RestoreDeps, by: Calle
   if (!snap || !head) return refuse(404, 'version_not_found');
   const current = new Map(((res[1]?.results ?? []) as RankedRow[]).map((r) => [r.id, r]));
   const shards = new Set([0, ...((res[2]?.results ?? []) as { shard: number }[]).map((r) => r.shard)]);
-  // Rows deleted for good from the trash never come back, nor do their ids in relations (PR8-R1 c).
-  const dead = tombstonesOf(res[at + VERSION_STATEMENTS]);
+  // Rows deleted for good from the trash never come back, nor do their ids in relations, under the
+  // version's relations (PR8-R1 c, PR8-R2). One D1 call more, after the version is read.
+  const dead = await tombstonesIn(d1, snap);
 
   // 2. The cache of the database and of everything related to it.
   await complete(ctx, { changed: new Map(), fresh: new Set() }, new Set(), [dbId]);
