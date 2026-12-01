@@ -12,8 +12,12 @@ import {
 
 const TREE_TITLE = 'İş Ağacı 🧪';
 
-/** The only ≥ 400 answers this run should cause: GET /auth/me while signed out, and the one wrong-password sign-in. */
-const EXPECTED_BAD = [/^(owner|member) 401 GET \/auth\/me$/, /^owner 401 POST \/auth\/login$/];
+/**
+ * The only ≥ 400 answers this run should cause: GET /auth/me while signed out, the one wrong-password
+ * sign-in, and the member's read of the private page's address (a page the tree does not hold is
+ * read with GET /api/pages/:id, Plan 4 P4-R35: 404 is its "not found").
+ */
+const EXPECTED_BAD = [/^(owner|member) 401 GET \/auth\/me$/, /^owner 401 POST \/auth\/login$/, /^member 404 GET \/api\/pages\/[0-9a-f-]{36}$/];
 const { watch: watchConsole, errors, badResponses } = createWatch(EXPECTED_BAD);
 
 async function rowMenu(page: Page, target: Locator, item: string) {

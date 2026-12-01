@@ -1,0 +1,133 @@
+import { parseDateValue, type DateValue } from '@ernation/shared';
+import { useId, useMemo, useState } from 'react';
+import { useT } from '../../i18n';
+import { Popover } from '../../ui/Popover';
+import { viewerZone } from '../db-store';
+
+// A date property's picker: the start (and, with "Bitiş tarihi", the end) as the browser's own
+// date or date-and-time fields, "Saati ekle", the time zone of a time, "Bugün" and "Temizle".
+// The value is written when the picker closes (Temizle at once). A time is kept as wall time in
+// its zone; a time stored without a zone (UTC, written by the API) is shown in the reader's zone.
+
+const pad = (n: number) => String(n).padStart(2, '0');
+/** `YYYY-MM-DD` and `HH:mm` of instant `ms` in zone `tz`. */
+export function wallTime(ms: number, tz: string): { day: string; time: string } {
+  const parts = Object.fromEntries(
+    new Intl.DateTimeFormat('en-US', { timeZone: tz, year: 'numeric', month: 'numeric', day: 'numeric', hour: 'numeric', minute: 'numeric', hourCycle: 'h23' })
+      .formatToParts(ms)
+      .filter((p) => p.type !== 'literal')
+      .map((p) => [p.type, Number(p.value)]),
+  ) as Record<string, number>;
+  return { day: `${String(parts.year).padStart(4, '0')}-${pad(parts.month!)}-${pad(parts.day!)}`, time: `${pad(parts.hour! % 24)}:${pad(parts.minute!)}` };
+}
+
+/** A UTC `YYYY-MM-DDTHH:mm` as wall time in `tz`. */
+const fromUtc = (s: string, tz: string) => {
+  const ms = Date.parse(`${s}:00Z`);
+  if (!Number.isFinite(ms)) return s;
+  const w = wallTime(ms, tz);
+  return `${w.day}T${w.time}`;
+};
+
+type Draft = { start: string; end: string | null; time: boolean; tz: string | null };
+
+function draftOf(v: unknown): Draft | null {
+  const d = parseDateValue(v);
+  if (!d) return null;
+  const time = d.start.includes('T');
+  if (time && d.tz === null) {
+    const tz = viewerZone();
+    return { start: fromUtc(d.start, tz), end: d.end ? fromUtc(d.end, tz) : null, time, tz };
+  }
+  return { start: d.start, end: d.end, time, tz: time ? d.tz : null };
+}
+
+const valueOf = (d: Draft | null): DateValue | null => (d && d.start ? { start: d.start, end: d.end || null, tz: d.time ? d.tz : null } : null);
+
+const withTime = (s: string, on: boolean) => (on ? (s.includes('T') ? s : `${s}T00:00`) : s.split('T')[0]!);
+
+let zones: string[] | null = null;
+const allZones = () => (zones ??= (Intl as unknown as { supportedValuesOf?: (k: string) => string[] }).supportedValuesOf?.('timeZone') ?? []);
+
+export function DatePicker({ value, label, anchor, onWrite, onClose }: { value: unknown; label: string; anchor: HTMLElement; onWrite(v: DateValue | null): void; onClose(): void }) {
+  const m = useT();
+  const d = m.database.date;
+  const id = useId();
+  const initial = useMemo(() => draftOf(value), [value]);
+  const [draft, setDraft] = useState<Draft>(() => initial ?? { start: '', end: null, time: false, tz: null });
+  const zoneList = useMemo(() => [...new Set([draft.tz ?? viewerZone(), viewerZone(), 'UTC', ...allZones()])], [draft.tz]);
+  const set = (patch: Partial<Draft>) => setDraft((x) => ({ ...x, ...patch }));
+
+  const close = () => {
+    const next = valueOf(draft);
+    if (JSON.stringify(next) !== JSON.stringify(valueOf(initial))) onWrite(next);
+    onClose();
+  };
+  const type = draft.time ? 'datetime-local' : 'date';
+  const today = () => {
+    const w = wallTime(Date.now(), draft.tz ?? viewerZone());
+    set({ start: draft.time ? `${w.day}T${w.time}` : w.day });
+  };
+
+  return (
+    <Popover anchor={anchor} onClose={close} label={label} className="db-popover db-date-picker" width={280}>
+      <div className="db-date-fields">
+        <label className="db-field" htmlFor={`${id}-start`}>
+          <span className="field-label">{d.start}</span>
+          <input id={`${id}-start`} className="text-input" type={type} value={draft.start} onChange={(e) => set({ start: e.currentTarget.value })} />
+        </label>
+        {draft.end !== null && (
+          <label className="db-field" htmlFor={`${id}-end`}>
+            <span className="field-label">{d.end}</span>
+            <input id={`${id}-end`} className="text-input" type={type} value={draft.end} onChange={(e) => set({ end: e.currentTarget.value })} />
+          </label>
+        )}
+      </div>
+      <div className="menu-divider" role="separator" />
+      <label className="db-toggle">
+        <span>{d.end}</span>
+        <input type="checkbox" role="switch" checked={draft.end !== null} onChange={(e) => set({ end: e.currentTarget.checked ? draft.start : null })} />
+      </label>
+      <label className="db-toggle">
+        <span>{d.includeTime}</span>
+        <input
+          type="checkbox"
+          role="switch"
+          checked={draft.time}
+          onChange={(e) => {
+            const on = e.currentTarget.checked;
+            set({ time: on, tz: on ? (draft.tz ?? viewerZone()) : null, start: draft.start && withTime(draft.start, on), end: draft.end && withTime(draft.end, on) });
+          }}
+        />
+      </label>
+      {draft.time && (
+        <label className="db-field db-zone" htmlFor={`${id}-tz`}>
+          <span className="field-label">{d.timeZone}</span>
+          <select id={`${id}-tz`} className="text-input" value={draft.tz ?? viewerZone()} onChange={(e) => set({ tz: e.currentTarget.value })}>
+            {zoneList.map((z) => (
+              <option key={z} value={z}>
+                {z}
+              </option>
+            ))}
+          </select>
+        </label>
+      )}
+      <div className="menu-divider" role="separator" />
+      <div className="db-date-actions">
+        <button type="button" className="menu-item" onClick={today}>
+          {d.today}
+        </button>
+        <button
+          type="button"
+          className="menu-item"
+          onClick={() => {
+            if (initial) onWrite(null);
+            onClose();
+          }}
+        >
+          {d.clear}
+        </button>
+      </div>
+    </Popover>
+  );
+}

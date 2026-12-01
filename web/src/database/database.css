@@ -1,0 +1,573 @@
+/*
+ * Databases (Plan 4 Task 10): the table of a database page, its cells and pickers, and the
+ * property list of a row page. Sizes and colours are theme.css tokens (parity §3.1: 14 px text,
+ * 500 weight for property names, 33 px rows, 6 px 8 px cell padding; tags 4 px radius). Long text
+ * wraps instead of being cut.
+ */
+
+.db-view {
+  margin-top: 4px;
+  padding-bottom: 30vh;
+  font-size: var(--db-text-size);
+  line-height: var(--db-text-line);
+}
+
+/* ---------- Toolbar: the view and "Yeni" ---------- */
+
+.db-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-height: 40px;
+  margin-bottom: 0;
+  border-bottom: 1px solid var(--table-line);
+}
+.db-view-tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  align-self: stretch;
+  padding: 0 4px;
+  border-bottom: 2px solid var(--text);
+  margin-bottom: -1px;
+  color: var(--text);
+  font-weight: var(--db-header-weight);
+}
+.primary-button.db-new {
+  height: var(--control-height-small);
+  padding: 0 10px;
+  gap: 4px;
+}
+
+/* ---------- Table ---------- */
+
+.db-scroll {
+  /* Columns after the title (Table.tsx sets it): the table and the rows under it are as wide as the columns. */
+  --db-cols: 0;
+  --db-table-width: calc(var(--db-title-col-width) + var(--db-cols) * var(--db-col-width) + var(--db-add-col-width));
+  overflow-x: auto;
+  padding-bottom: 8px;
+}
+.db-table {
+  table-layout: fixed;
+  border-collapse: collapse;
+  width: var(--db-table-width);
+}
+.db-col {
+  width: var(--db-col-width);
+}
+.db-col-title {
+  width: var(--db-title-col-width);
+}
+.db-col-add {
+  width: var(--db-add-col-width);
+}
+.db-th,
+.db-td {
+  padding: 0;
+  border-bottom: 1px solid var(--table-line);
+  border-right: 1px solid var(--table-line);
+  text-align: left;
+}
+.db-th {
+  height: var(--db-row-height);
+  color: var(--text-secondary);
+  font-weight: var(--db-header-weight);
+  vertical-align: middle;
+}
+.db-td {
+  height: var(--db-row-height);
+  vertical-align: top;
+}
+.db-th-add,
+.db-td-add {
+  border-right: none;
+}
+.db-prop-name {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  padding: var(--db-cell-padding);
+}
+.db-prop-icon {
+  flex: none;
+  color: var(--icon-secondary);
+}
+.db-prop-label {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.db-add-property {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 32px;
+  height: 28px;
+  margin: 0 auto;
+  border-radius: var(--radius-control);
+  color: var(--icon-secondary);
+}
+.db-add-property:hover,
+.db-add-property[aria-expanded='true'] {
+  background: var(--button-hover);
+}
+
+/* A cell: its button (writable) or its value (read-only), the whole cell. */
+.db-cell-button,
+.db-cell-static {
+  display: block;
+  width: 100%;
+  min-height: var(--db-row-height);
+  padding: var(--db-cell-padding);
+  color: var(--text);
+  text-align: left;
+  overflow-wrap: anywhere;
+}
+.db-cell-button {
+  border-radius: 0;
+  cursor: pointer;
+}
+.db-cell-button:hover,
+.db-cell-button.open {
+  background: var(--button-hover);
+}
+.db-cell-input {
+  display: block;
+  width: 100%;
+  min-height: var(--db-row-height);
+  padding: var(--db-cell-padding);
+  border: none;
+  border-radius: 0;
+  background: var(--input-bg);
+  box-shadow: inset 0 0 0 2px var(--accent);
+  color: var(--text);
+  font: inherit;
+  outline: none;
+}
+.db-title-cell {
+  display: flex;
+  align-items: flex-start;
+}
+.db-title-cell > .db-cell-button,
+.db-title-cell > .db-cell-static,
+.db-title-cell > .db-cell-input {
+  flex: 1;
+  min-width: 0;
+}
+.db-td-title .db-cell-button,
+.db-td-title .db-cell-static,
+.db-td-title .db-cell-input {
+  font-weight: var(--db-header-weight);
+}
+/* "Aç" beside the title (never over it), shown on hover or when the title has focus. */
+.db-open-row {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 4px;
+  height: 22px;
+  margin: 6px 6px 0 0;
+  padding: 0 6px;
+  border-radius: var(--radius-tag);
+  background: var(--menu-bg);
+  box-shadow: var(--shadow-menu);
+  color: var(--text-secondary);
+  font-size: var(--ui-small);
+  font-weight: var(--db-header-weight);
+  visibility: hidden;
+}
+.db-tr:hover .db-open-row,
+.db-title-cell:focus-within .db-open-row {
+  visibility: visible;
+}
+.db-td-number .db-cell-button,
+.db-td-number .db-cell-static,
+.db-td-number .db-cell-input {
+  text-align: right;
+}
+.db-cell-static:has(> .db-checkbox) {
+  display: flex;
+  align-items: center;
+}
+.db-link-cell {
+  display: flex;
+  align-items: flex-start;
+}
+.db-link-cell > .db-cell-button,
+.db-link-cell > .db-cell-input {
+  flex: 1;
+  min-width: 0;
+}
+.db-link-open {
+  display: flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  margin: 4px 4px 0 0;
+  border-radius: var(--radius-tag);
+  color: var(--icon-secondary);
+}
+.db-link-open:hover {
+  background: var(--button-hover);
+}
+.db-check-cell {
+  display: flex;
+  align-items: center;
+  min-height: var(--db-row-height);
+  padding: var(--db-cell-padding);
+}
+.db-checkbox {
+  width: 16px;
+  height: 16px;
+  margin: 0;
+  accent-color: var(--accent);
+}
+.db-add-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: var(--db-table-width);
+  height: var(--db-row-height);
+  padding: 0 8px;
+  border-bottom: 1px solid var(--table-line);
+  color: var(--text-secondary);
+}
+.db-add-row:hover {
+  background: var(--button-hover);
+}
+.db-load-more {
+  display: inline-flex;
+  align-items: center;
+  height: var(--control-height-small);
+  margin-top: 8px;
+  padding: 0 10px;
+  border-radius: var(--radius-control);
+  color: var(--text-secondary);
+}
+.db-load-more:hover:not(:disabled) {
+  background: var(--button-hover);
+}
+.db-empty-note {
+  margin: 0;
+  padding: 12px 8px;
+  color: var(--text-tertiary);
+}
+
+/* ---------- Values ---------- */
+
+.db-text {
+  white-space: pre-wrap;
+}
+.db-empty,
+.db-muted {
+  color: var(--text-tertiary);
+}
+.db-error {
+  color: var(--danger-text);
+}
+.db-link {
+  color: var(--text);
+  text-decoration: underline;
+  text-decoration-color: var(--icon-secondary);
+}
+.db-link-text {
+  text-decoration: underline;
+  text-decoration-color: var(--icon-secondary);
+}
+.db-tags,
+.db-people,
+.db-pages,
+.db-files {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 6px;
+}
+.db-tag {
+  display: inline-flex;
+  align-items: center;
+  max-width: 100%;
+  min-height: var(--db-tag-height);
+  padding: var(--db-tag-padding);
+  border-radius: var(--radius-tag);
+  line-height: 20px;
+  overflow-wrap: anywhere;
+}
+.tag-default { background: var(--default-bg3); color: var(--default-ink); }
+.tag-gray { background: var(--gray-bg3); color: var(--gray-ink); }
+.tag-brown { background: var(--brown-bg3); color: var(--brown-ink); }
+.tag-orange { background: var(--orange-bg3); color: var(--orange-ink); }
+.tag-yellow { background: var(--yellow-bg3); color: var(--yellow-ink); }
+.tag-green { background: var(--green-bg3); color: var(--green-ink); }
+.tag-blue { background: var(--blue-bg3); color: var(--blue-ink); }
+.tag-purple { background: var(--purple-bg3); color: var(--purple-ink); }
+.tag-pink { background: var(--pink-bg3); color: var(--pink-ink); }
+.tag-red { background: var(--red-bg3); color: var(--red-ink); }
+.tag-teal { background: var(--teal-bg3); color: var(--teal-ink); }
+.db-person,
+.db-page-chip,
+.db-file {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+  max-width: 100%;
+}
+.db-person {
+  gap: 6px;
+}
+.db-person-name,
+.db-page-title,
+.db-file-name {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.db-page-title {
+  text-decoration: underline;
+  text-decoration-color: var(--icon-secondary);
+}
+.db-file {
+  color: var(--text);
+}
+.db-number {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.db-number.with-bar {
+  display: flex;
+  gap: 8px;
+}
+.db-number-text {
+  flex: none;
+}
+.db-bar {
+  flex: 1;
+  height: 4px;
+  overflow: hidden;
+  border-radius: 2px;
+  background: var(--gray-bg);
+}
+.db-bar-fill {
+  display: block;
+  height: 100%;
+  border-radius: 2px;
+  background: var(--text-tertiary);
+}
+.db-ring {
+  flex: none;
+  fill: none;
+  stroke-width: 3;
+}
+.db-ring-track {
+  stroke: var(--gray-bg);
+}
+.db-ring-fill {
+  stroke: var(--text-tertiary);
+  stroke-linecap: round;
+}
+.db-bar-fill.c-gray { background: var(--gray-text); }
+.db-bar-fill.c-brown { background: var(--brown-text); }
+.db-bar-fill.c-orange { background: var(--orange-text); }
+.db-bar-fill.c-yellow { background: var(--yellow-text); }
+.db-bar-fill.c-green { background: var(--green-text); }
+.db-bar-fill.c-blue { background: var(--blue-text); }
+.db-bar-fill.c-purple { background: var(--purple-text); }
+.db-bar-fill.c-pink { background: var(--pink-text); }
+.db-bar-fill.c-red { background: var(--red-text); }
+.db-bar-fill.c-teal { background: var(--teal-text); }
+.db-ring.c-gray .db-ring-fill { stroke: var(--gray-text); }
+.db-ring.c-brown .db-ring-fill { stroke: var(--brown-text); }
+.db-ring.c-orange .db-ring-fill { stroke: var(--orange-text); }
+.db-ring.c-yellow .db-ring-fill { stroke: var(--yellow-text); }
+.db-ring.c-green .db-ring-fill { stroke: var(--green-text); }
+.db-ring.c-blue .db-ring-fill { stroke: var(--blue-text); }
+.db-ring.c-purple .db-ring-fill { stroke: var(--purple-text); }
+.db-ring.c-pink .db-ring-fill { stroke: var(--pink-text); }
+.db-ring.c-red .db-ring-fill { stroke: var(--red-text); }
+.db-ring.c-teal .db-ring-fill { stroke: var(--teal-text); }
+
+/* ---------- Pickers ---------- */
+
+.db-popover {
+  padding: 6px;
+}
+.db-chosen {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 2px 6px;
+}
+.db-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  max-width: 100%;
+  min-height: var(--db-tag-height);
+  padding: 0 4px;
+  border-radius: var(--radius-tag);
+  background: var(--gray-bg);
+  color: var(--text);
+}
+.db-chip-label {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.db-tag-remove {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  width: 16px;
+  height: 16px;
+  margin-left: 2px;
+  border-radius: 3px;
+  color: inherit;
+}
+.db-tag-remove:hover {
+  background: var(--button-hover);
+}
+.db-search {
+  margin-bottom: 4px;
+}
+.db-options {
+  display: flex;
+  flex-direction: column;
+  max-height: 260px;
+  overflow-y: auto;
+}
+.db-option {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 28px;
+  padding: 2px 8px;
+  border-radius: var(--radius-control);
+  cursor: pointer;
+}
+.db-option.active {
+  background: var(--bg-hover);
+}
+.db-option-check {
+  flex: none;
+  margin-left: auto;
+  color: var(--icon-secondary);
+}
+.db-option-text,
+.db-option-create {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.db-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+  padding: 4px;
+}
+.db-date-fields {
+  display: flex;
+  flex-direction: column;
+}
+.db-toggle {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-height: 28px;
+  padding: 0 8px;
+}
+.db-toggle input {
+  width: 16px;
+  height: 16px;
+  margin: 0;
+  accent-color: var(--accent);
+}
+.db-date-actions {
+  display: flex;
+  flex-direction: column;
+}
+.db-file-list {
+  margin: 0 0 4px;
+  padding: 0;
+  list-style: none;
+}
+.db-file-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 28px;
+  padding: 0 4px;
+  border-radius: var(--radius-control);
+}
+.db-file-row.dragging {
+  opacity: 0.5;
+}
+.db-file-row .db-file {
+  flex: 1;
+}
+.db-grip {
+  flex: none;
+  color: var(--icon-secondary);
+  cursor: grab;
+}
+.db-link-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px;
+}
+.db-link-row-icon {
+  flex: none;
+  color: var(--icon-secondary);
+}
+.secondary-button.db-small-button {
+  flex: none;
+  height: var(--control-height);
+  padding: 0 10px;
+}
+.db-place-coords {
+  display: flex;
+}
+.db-place-coords .db-field {
+  flex: 1;
+}
+
+/* ---------- Row page ---------- */
+
+.row-props {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  margin: 4px 0 8px;
+  padding-bottom: 12px;
+  border-bottom: 1px solid var(--divider);
+  font-size: var(--db-text-size);
+  line-height: var(--db-text-line);
+}
+.row-prop {
+  display: flex;
+  align-items: flex-start;
+  min-height: var(--db-row-height);
+}
+.row-prop-name {
+  flex: none;
+  width: var(--db-prop-name-width);
+  color: var(--text-secondary);
+}
+.row-prop-value {
+  flex: 1;
+  min-width: 0;
+}
+.row-prop-value .db-cell-button,
+.row-prop-value .db-cell-input {
+  border-radius: var(--radius-control);
+}
+.row-prop-value .db-number.with-bar {
+  max-width: 240px;
+}

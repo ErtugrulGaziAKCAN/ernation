@@ -4,6 +4,7 @@ import { messages, useT } from '../i18n';
 import { useTabs, type Tab } from './tabs-store';
 import type { Model } from './tree-model';
 import { PageIcon } from '../page/PageIcon';
+import { peekOffTree, useOffTreeVersion } from './off-tree';
 
 // The top tab strip of Notion's desktop app: icon + title per tab, × on hover
 // and on the active tab, middle click closes, "+" opens a new tab (⌘T).
@@ -13,16 +14,23 @@ import { PageIcon } from '../page/PageIcon';
 // target, not a control inside the tab (a tab's content is presentational):
 // keyboard and screen-reader users close a tab with Delete or ⌘W.
 
-/** Labels from the tree once it is loaded: a page that is gone or hidden shows no stale title. */
+/**
+ * Labels from the tree once it is loaded: a page that is gone or hidden shows no stale title. A
+ * page the tree does not hold (a database row, a page under one) is labelled from its own read
+ * (off-tree.ts), its stored label meanwhile.
+ */
 function live(t: Tab, model: Model | null): Tab {
   const m = messages();
   if (!model || !t.pageId) return t;
-  const p = model.byId.get(t.pageId);
-  return p ? { ...t, title: p.title, icon: p.icon } : { ...t, title: m.page.notFound.replace(/\.$/, ''), icon: null };
+  const p = model.byId.get(t.pageId) ?? peekOffTree(t.pageId)?.page;
+  if (p) return { ...t, title: p.title, icon: p.icon };
+  const off = peekOffTree(t.pageId);
+  return !off || off.status === 'loading' ? t : { ...t, title: m.page.notFound.replace(/\.$/, ''), icon: null };
 }
 
 export function Tabs({ model }: { model: Model | null }) {
   const m = useT();
+  useOffTreeVersion();
   const { tabs, activeId, activate, close, newTab } = useTabs();
   const [focusId, setFocusId] = useState<string | null>(null);
   const strip = useRef<HTMLDivElement>(null);

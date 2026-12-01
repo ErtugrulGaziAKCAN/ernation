@@ -118,5 +118,17 @@ for (const c of ['gray', 'brown', 'orange', 'yellow', 'green', 'blue', 'purple',
   add(`${c} text on its tag background`, `${c}-text`, `${c}-bg`, TEXT);
   add(`${c} avatar initials (ink) on its bg3, 12px`, `${c}-ink`, `${c}-bg3`, TEXT);
 }
+// Database option tags (Plan 4 Task 10, parity "açık pastel dolgu, koyu metin"): the colour's ink
+// on its tertiary background (its `-text` on `-bg3` is under 4.5:1 in both themes), the default
+// colour's neutral pair; number bars and rings are UI parts on the page.
+for (const c of ['default', 'gray', 'brown', 'orange', 'yellow', 'green', 'blue', 'purple', 'pink', 'red', 'teal']) {
+  add(`database tag: ${c}-ink on ${c}-bg3`, `${c}-ink`, `${c}-bg3`, TEXT);
+  if (c !== 'default') add(`database number bar: ${c}-text vs bg`, `${c}-text`, 'bg', LARGE);
+}
+add('database empty and restricted values: text-tertiary on bg', 'text-tertiary', 'bg', TEXT);
+add('database header and property names: text-secondary on bg', 'text-secondary', 'bg', TEXT);
+add('database formula error: danger-text on bg', 'danger-text', 'bg', TEXT);
+add('database open-row button: text-secondary on menu-bg', 'text-secondary', 'menu-bg', TEXT);
+
 // The OAuth consent page the Worker renders (worker/src/oauth/authorize.ts), by its theme tokens.
 for (const [fg, bg, min] of CONSENT_PAIRS) add(`consent page: ${fg} (${CONSENT_TOKENS[fg]}) on ${bg} (${CONSENT_TOKENS[bg]})`, CONSENT_TOKENS[fg], CONSENT_TOKENS[bg], min);

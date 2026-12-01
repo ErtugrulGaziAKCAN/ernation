@@ -162,6 +162,23 @@ async function notFoundPage(page: Page) {
   await expect(page.getByTestId('page-title')).toHaveCount(0);
 }
 
+/** A seeded database's table, its rows drawn (`rows` of them). */
+async function databasePage(page: Page, seed: Seed, key: PageKey, rows: number) {
+  await seededPage(page, seed, key);
+  await expect(page.getByTestId('db-table')).toBeVisible();
+  await expect(page.getByTestId('db-table').locator('tbody tr')).toHaveCount(rows);
+}
+
+/** Görevler with the picker of property `name` open on its first row. */
+async function databasePicker(page: Page, { seed }: Ctx, name: string) {
+  await databasePage(page, seed, 'tasks', 8);
+  const prop = seed.taskProps[name]!;
+  await page.locator(`tr[data-row="${seed.taskRow}"] td[data-property="${prop}"]`).getByTestId('db-cell-value').click();
+  const picker = page.getByRole('dialog', { name });
+  await expect(picker).toBeVisible();
+  return picker;
+}
+
 async function share(page: Page, ctx: Ctx, key: PageKey) {
   await seededPage(page, ctx.seed, key);
   await page.getByTestId('topbar').getByRole('button', { name: ctx.m.topbar.share, exact: true }).click();
@@ -347,7 +364,71 @@ export const SCREENS: Screen[] = [
   { name: 'page-nested', who: 'owner', open: (page, { seed }) => seededPage(page, seed, 'child') },
   { name: 'page-long-title', who: 'owner', open: (page, { seed }) => seededPage(page, seed, 'long') },
   { name: 'page-private', who: 'owner', open: (page, { seed }) => seededPage(page, seed, 'privatePage') },
-  { name: 'page-not-found', who: 'owner', open: (page) => notFoundPage(page) },
+  // A page the tree does not hold is read with GET /api/pages/:id (Plan 4 P4-R35): 404 says "not found".
+  { name: 'page-not-found', who: 'owner', open: (page) => notFoundPage(page), expected: [/^404 GET \/api\/pages\/00000000-0000-4000-8000-000000000000$/] },
+
+  // ---- databases (Plan 4 Task 10) ----
+  { name: 'database-table', who: 'owner', open: (page, { seed }) => databasePage(page, seed, 'tasks', 8) },
+  {
+    name: 'database-empty',
+    who: 'owner',
+    open: async (page, { seed, m }) => {
+      await databasePage(page, seed, 'emptyDb', 0);
+      await expect(page.getByTestId('db-empty')).toHaveText(m.database.emptyDatabase);
+    },
+  },
+  {
+    name: 'database-row-page',
+    who: 'owner',
+    open: async (page, { seed }) => {
+      await seededPage(page, seed, 'taskRow');
+      await expect(page.getByTestId('row-properties')).toBeVisible();
+      await expect(page.getByTestId('page-editor')).toHaveAttribute('data-synced', 'true', { timeout: 15_000 });
+      // The relation shows its project's title once the related database answered.
+      await expect(page.getByTestId('row-properties').locator(`[data-property="${seed.taskProps.Proje}"]`)).toContainText('Web sitesi');
+    },
+  },
+  {
+    name: 'database-select-popover',
+    who: 'owner',
+    open: async (page, ctx) => {
+      const picker = await databasePicker(page, ctx, 'Etiketler');
+      await expect(picker.getByRole('option')).toHaveCount(4);
+    },
+  },
+  {
+    name: 'database-date-picker',
+    who: 'owner',
+    open: async (page, ctx) => {
+      const picker = await databasePicker(page, ctx, 'Bitiş');
+      await expect(picker.getByRole('button', { name: ctx.m.database.date.today })).toBeVisible();
+    },
+  },
+  {
+    name: 'database-person-picker',
+    who: 'owner',
+    open: async (page, ctx) => {
+      const picker = await databasePicker(page, ctx, 'Sorumlu');
+      await expect(picker.getByRole('option', { name: MEMBER.name })).toBeVisible();
+    },
+  },
+  {
+    name: 'database-relation-picker',
+    who: 'owner',
+    open: async (page, ctx) => {
+      const picker = await databasePicker(page, ctx, 'Proje');
+      await expect(picker.getByRole('option')).toHaveCount(3);
+    },
+  },
+  {
+    name: 'database-readonly',
+    who: 'member',
+    open: async (page, { seed }) => {
+      await databasePage(page, seed, 'readonlyDb', 2);
+      await expect(page.getByTestId('db-new-row')).toHaveCount(0);
+      await expect(page.getByTestId('db-table').locator('.db-cell-button')).toHaveCount(0);
+    },
+  },
 
   // ---- the page body (Plan 3 Task 5) ----
   { name: 'page-editor', who: 'owner', open: (page, { seed }) => editorPage(page, seed, 'editor', 'Proje notları') },

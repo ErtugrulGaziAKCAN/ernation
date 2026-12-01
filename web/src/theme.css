@@ -97,6 +97,19 @@
   --slash-menu-width: 324px;
   --slash-menu-max-height: 330px;
 
+  /* Databases (Plan 4 Task 10; parity §3.1 and "32–36 px / 5–8 px", measured in Plan 5) */
+  --db-text-size: 14px;
+  --db-text-line: 21px;
+  --db-header-weight: 500;
+  --db-row-height: 33px;
+  --db-cell-padding: 6px 8px;
+  --db-col-width: 200px; /* tahmin */
+  --db-title-col-width: 280px; /* tahmin */
+  --db-add-col-width: 48px; /* tahmin */
+  --db-tag-height: 20px;
+  --db-tag-padding: 0 6px;
+  --db-prop-name-width: 160px; /* row page, tahmin */
+
   /* Radii and shadows (parity 2.22) */
   --radius-control: 6px;
   --radius-block: 8px;
@@ -180,6 +193,9 @@
   --teal-bg: #e0f3f7;
   --teal-bg3: #cae9f0;
   --teal-ink: #236f7e;
+  /* An option tag of the "default" colour (parity 2.10): a neutral fill, the body text. */
+  --default-bg3: #ebeae7;
+  --default-ink: #2c2c2b;
 }
 :root[data-theme='dark'] {
   color-scheme: dark;
@@ -250,6 +266,8 @@
   --teal-bg: #143d45;
   --teal-bg3: #226471;
   --teal-ink: #aadde7;
+  --default-bg3: #383836;
+  --default-ink: #f0efed;
   --danger-text: #df8b85;
   --link: #61a4e7;
 }

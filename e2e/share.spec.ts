@@ -14,8 +14,10 @@ const MEMBER2 = { email: 'uye2@ernation.test', name: 'İkinci Üye', password: '
 const GUEST = { email: 'misafir@ernation.test', name: 'Misafir Kişi', password: 'e2e-sifre-misafir-1' };
 const SHARED = 'Paylaşılan Not';
 
-// Every new browser context asks /auth/me once while signed out.
-const { watch, errors, unexpected } = createWatch([/^(owner|member|member2|guest) 401 GET \/auth\/me$/]);
+// Every new browser context asks /auth/me once while signed out. A page taken away from the member
+// is read once more when its tab shows it (Plan 4 P4-R35: a page the tree does not hold is read with
+// GET /api/pages/:id): 404 is its "not found".
+const { watch, errors, unexpected } = createWatch([/^(owner|member|member2|guest) 401 GET \/auth\/me$/, /^member 404 GET \/api\/pages\/[0-9a-f-]{36}$/]);
 
 test.describe.configure({ mode: 'serial' });
 

@@ -9,7 +9,8 @@ import { apiIn, createWatch, MEMBER, OWNER, signInViaUi } from './helpers';
 
 // Every new context asks /auth/me once while signed out; going offline makes the room's
 // WebSocket fail until the network is back (those lines are the browser's own).
-const { watch, errors, unexpected } = createWatch([/^(owner|member) 401 GET \/auth\/me$/]);
+// A page taken away from the member is read once more when its tab shows it (Plan 4 P4-R35): 404.
+const { watch, errors, unexpected } = createWatch([/^(owner|member) 401 GET \/auth\/me$/, /^member 404 GET \/api\/pages\/[0-9a-f-]{36}$/]);
 const offlineNoise = /WebSocket connection to .* failed|ERR_INTERNET_DISCONNECTED/;
 
 test.describe.configure({ mode: 'serial' });

@@ -22,6 +22,11 @@ export const TITLES = {
   media: 'Medya Sayfası',
   history: 'Sürüm Notları',
   historyEmpty: 'Taze Not',
+  tasks: 'Görevler',
+  projects: 'Projeler',
+  emptyDb: 'Boş Tablo',
+  readonlyDb: 'Okuma Tablosu',
+  taskRow: 'Ana sayfa tasarımı',
 } as const;
 export type PageKey = keyof typeof TITLES;
 
@@ -47,6 +52,14 @@ export type Seed = {
   media: string;
   history: string;
   historyEmpty: string;
+  /** Databases (Plan 4 Task 10): Görevler (8 rows of mixed types) related to Projeler, an empty one, one the member may only view, and a row of Görevler. */
+  tasks: string;
+  projects: string;
+  emptyDb: string;
+  readonlyDb: string;
+  taskRow: string;
+  /** Property ids of Görevler by name. */
+  taskProps: Record<string, string>;
 };
 
 const STATE = join(__dirname, '..', '.state');

@@ -1,4 +1,4 @@
-import { deriveClientKey, newSalt } from '@ernation/shared';
+import { deriveClientKey, newSalt, type Schema } from '@ernation/shared';
 import { messages, serverError } from './i18n';
 
 // The web app's only door to the Worker: /auth/* and /api/*. Every error the
@@ -85,6 +85,47 @@ export type TeamspaceDetail = {
 };
 export type TeamspacePatch = Partial<{ name: string; icon: string | null; description: string | null; access: TeamspaceAccess; levels: Partial<TeamspaceDetail['levels']> }>;
 
+/** A database view (Plan 4 Task 5); Plan 4's table reads only `id` and `name` ('' is the default view). */
+export type DbView = { id: string; name: string; type: string };
+/** The `database` object of GET /api/databases/:id. */
+export type DatabaseInfo = { id: string; title: string; icon: string | null; level: Level; locked: boolean; schema: Schema; views: DbView[]; version: number };
+/**
+ * A row as the API shows it (`format: 'ids'`): stored values and Computed results by property id
+ * (title, unique ID, times and authors are the row's own fields). A relation list may end with
+ * `{ hidden: n }`: n related rows the reader cannot see.
+ */
+export type DbRow = {
+  id: string;
+  title: string;
+  icon: string | null;
+  level: Level;
+  position: string;
+  parent_item: string | null;
+  unique_id: string | null;
+  created_at: number;
+  created_by: string;
+  edited_at: number;
+  edited_by: string;
+  props_edited_at: number | null;
+  values: Record<string, unknown>;
+};
+/** POST /api/databases/:id/query. */
+export type QueryResult = { version: number; total: number; rows: DbRow[]; next_cursor: string | null };
+export type QueryBody = {
+  view_id?: string | null;
+  cursor?: string | null;
+  page_size?: number;
+  ids?: string[];
+  filter?: unknown;
+  properties?: string[];
+  tz?: string;
+  locale?: 'tr' | 'en';
+  week_start?: 'monday' | 'sunday';
+};
+/** GET /api/pages/:id/properties: the row and its database (`title` null for a reader who sees only the row). */
+export type RowProperties = { database: { id: string; title: string | null; schema: Schema }; row: DbRow };
+export type NewRow = { title?: string; values?: Record<string, unknown>; after?: string | null };
+
 /** GET /api/link-preview: `url` is the address asked for; image and icon are absolute http(s) addresses or null. */
 export type LinkPreview = { url: string; title: string | null; description: string | null; image: string | null; icon: string | null };
 
@@ -98,6 +139,8 @@ export class ApiError extends Error {
     readonly params: Record<string, unknown> | null = null,
     /** The server's own (Turkish) text, shown for a code this build does not know. */
     readonly serverText: string | null = null,
+    /** The whole error body (a conflict's `current_properties`, for one). */
+    readonly body: Record<string, unknown> | null = null,
   ) {
     super(message);
   }
@@ -140,6 +183,7 @@ async function request<T>(method: string, path: string, body?: unknown): Promise
       typeof body.code === 'string' ? body.code : null,
       body.params && typeof body.params === 'object' ? (body.params as Record<string, unknown>) : null,
       typeof body.error === 'string' ? body.error : null,
+      data && typeof data === 'object' ? (data as Record<string, unknown>) : null,
     );
   }
   return data as T;
@@ -220,4 +264,25 @@ export const api = {
   putMember: (id: string, userId: string, role: 'owner' | 'member') => request<{ ok: true }>('POST', `/api/teamspaces/${id}/members`, { user_id: userId, role }),
   removeMember: (id: string, userId: string) => request<{ ok: true }>('DELETE', `/api/teamspaces/${id}/members/${userId}`),
   archiveTeamspace: (id: string, archived: boolean) => request<{ ok: true }>('POST', `/api/teamspaces/${id}/${archived ? 'archive' : 'restore'}`, {}),
+
+  // Databases (Plan 4 Tasks 5–7).
+  /** A full-page database under `parent`; `subpage_block: false` when the caller writes the parent's block itself. */
+  createDatabase: (parent: ParentRef, opts: { title?: string; title_name?: string; after?: After; subpage_block?: boolean } = {}) =>
+    request<{ page: PageFull }>('POST', '/api/databases', { parent, ...opts }).then((r) => r.page),
+  database: (id: string) => request<{ database: DatabaseInfo }>('GET', `/api/databases/${id}`).then((r) => r.database),
+  queryDatabase: (id: string, body: QueryBody) => request<QueryResult>('POST', `/api/databases/${id}/query`, body),
+  createRows: (id: string, rows: NewRow[]) => request<{ rows: DbRow[] }>('POST', `/api/databases/${id}/rows`, { rows }).then((r) => r.rows),
+  /** Schema ops (PATCH /api/databases/:id/schema), `edit` on the database. */
+  patchSchema: (id: string, ops: unknown[]) => request<unknown>('PATCH', `/api/databases/${id}/schema`, { ops }),
+  rowProperties: (id: string, opts: { tz?: string; locale?: 'tr' | 'en' } = {}) =>
+    request<RowProperties>('GET', `/api/pages/${id}/properties?${new URLSearchParams(Object.entries(opts).filter(([, v]) => !!v) as [string, string][])}`),
+  /**
+   * Writes property values of a row (keys are property ids, 'title' the title); with
+   * `ifUnchangedSince` (ms) a write after a newer one is refused: 409 page_conflict with
+   * `current_properties` in the error body.
+   */
+  writeProperties: (id: string, values: Record<string, unknown>, ifUnchangedSince?: number | null) =>
+    request<{ row: DbRow }>('PATCH', `/api/pages/${id}/properties`, ifUnchangedSince == null ? { values } : { values, if_unchanged_since: ifUnchangedSince }).then((r) => r.row),
+  /** A row address (`GOREV-12`) → the row's id; 404 when the caller cannot see it. */
+  resolve: (ref: string) => request<{ id: string }>('GET', `/api/resolve/${encodeURIComponent(ref)}`).then((r) => r.id),
 };
