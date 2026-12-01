@@ -69,7 +69,7 @@ npx wrangler secret put BOOTSTRAP_SECRET --config worker/wrangler.jsonc   # uzun
 npx wrangler deploy --config worker/wrangler.jsonc
 ```
 
-Dağıtım Durable Object göçünü (`worker/wrangler.jsonc` › `migrations`, etiket `v1`: `PageRoom` sayfa odaları ve `Files` dosya deposu, SQLite tabanlı) kendisi uygular; ayrı bir komut gerekmez. D1 göçleri (`worker/migrations`) ise `d1 migrations apply` ile uygulanır (§1; otomatik dağıtımda dağıtım komutu bunu önce yapar, §5).
+Dağıtım Durable Object göçlerini (`worker/wrangler.jsonc` › `migrations`; etiket `v1`: `PageRoom` sayfa odaları ve `Files` dosya deposu; etiket `v2`: `Workspace` veritabanı nesnesi; hepsi SQLite tabanlı) kendisi uygular; ayrı bir komut gerekmez. **Geri alma:** bir DO göç etiketi uygulandıktan sonra o etiketten önceki bir Worker sürümüne dönülemez (Cloudflare izin vermez). Sorunlu bir dağıtımı düzeltmenin yolu, `v2` girdisini koruyan düzeltilmiş bir sürümü yeniden dağıtmaktır. D1 verisi için son çare D1 Time Travel'dır (`npx wrangler d1 time-travel restore ernation --timestamp …`); o andan sonraki bütün yazmalar kaybolur, bu yüzden yalnız veri bozulmasında kullanılır. D1 göçleri (`worker/migrations`) ise `d1 migrations apply` ile uygulanır (§1; otomatik dağıtımda dağıtım komutu bunu önce yapar, §5).
 
 İlk sahip davetini kendi terminalinizde oluşturun (`$BOOTSTRAP_SECRET` sizin kabuğunuzda tanımlı olsun; değer ekrana ya da bir dosyaya yazılmaz):
 
