@@ -84,9 +84,10 @@ function cookie(res: Response, name: string) {
 const pair = (setCookie: string | null) => (setCookie ? setCookie.slice(0, setCookie.indexOf(';')) : '');
 
 type Started = { state: string; nonce: string; challenge: string; oauthCookie: string; location: URL };
-async function start(next?: string, dstate?: string): Promise<Started> {
+async function start(next?: string, dstate?: string, errorLink = false): Promise<Started> {
   const query = new URLSearchParams();
   if (dstate !== undefined) query.set('desktop', '1'), query.set('dstate', dstate);
+  if (errorLink) query.set('derror', '1');
   if (next !== undefined) query.set('next', next);
   const res = await get(`/auth/google/start${query.size ? `?${query}` : ''}`);
   expect(res.status).toBe(302);
@@ -106,9 +107,9 @@ const baseClaims = (s: Started, email: string, sub: string): Claims => {
 async function signIn(
   email: string,
   sub: string,
-  opts: { claims?: Claims; header?: Record<string, unknown>; key?: CryptoKey; next?: string; dstate?: string } = {},
+  opts: { claims?: Claims; header?: Record<string, unknown>; key?: CryptoKey; next?: string; dstate?: string; errorLink?: boolean } = {},
 ) {
-  const s = await start(opts.next, opts.dstate);
+  const s = await start(opts.next, opts.dstate, opts.errorLink);
   const code = `code-${++seq}`;
   codes.set(code, { claims: { ...baseClaims(s, email, sub), ...opts.claims }, challenge: s.challenge, header: opts.header, key: opts.key });
   return get(`/auth/google/callback?code=${code}&state=${s.state}`, s.oauthCookie);
@@ -274,7 +275,11 @@ describe('Google sign-in', () => {
 
     const wrong = await get(`/auth/google/callback?code=code-state&state=${other.state}`, s.oauthCookie);
     expect(wrong.status).toBe(400);
-    expect(await wrong.json()).toEqual({ error: expect.any(String), code: 'google_request_invalid' });
+    // A small bilingual page (a stale tab after Tekrar dene lands here), never raw JSON and never an ernation:// link.
+    expect(wrong.headers.get('content-type')).toBe('text/html; charset=utf-8');
+    const html = await wrong.text();
+    expect(html).toContain('Bu Google girişi artık geçerli değil');
+    expect(html).not.toContain('ernation://');
     expect(cookie(wrong, 'ern_oauth')).toBe('ern_oauth=; HttpOnly; Secure; SameSite=Lax; Path=/auth/google; Max-Age=0');
     expect(cookie(wrong, 'ern_session')).toBeNull();
 
@@ -527,6 +532,88 @@ describe('Google sign-in', () => {
     expect(res.headers.get('location')).toBe(`/auth/desktop/handoff?dstate=${dstate}`);
     expect(cookie(res, 'ern_desktop')).not.toBeNull();
     expect((await me(res)).body.user?.status).toBe('pending');
+  });
+
+  it('a refused desktop sign-in from a new build (derror=1) hands the refusal back to the app over ernation:// (no session, no code)', async () => {
+    const dstate = b64url(crypto.getRandomValues(new Uint8Array(32)));
+    const handoffs = async () => (await env.DB.prepare('SELECT COUNT(*) AS c FROM desktop_handoffs').first<{ c: number }>())!.c;
+    const before = await handoffs();
+    const handsBack = async (res: Response, code: string) => {
+      expect(res.status).toBe(200);
+      expect(res.headers.get('content-type')).toBe('text/html; charset=utf-8');
+      expect(res.headers.get('cache-control')).toBe('no-store');
+      expect(res.headers.get('content-security-policy')).toContain("default-src 'none'");
+      const html = await res.text();
+      const link = `ernation://auth?error=${code}&amp;state=${dstate}`;
+      expect(html).toContain(`<meta http-equiv="refresh" content="0;url=${link}">`);
+      expect(html).toContain(`href="${link}"`);
+      expect(html).toContain('Google ile giriş tamamlanamadı');
+      expect(cookie(res, 'ern_session')).toBeNull();
+      expect(cookie(res, 'ern_desktop')).toBeNull();
+      expect(cookie(res, 'ern_oauth')).toBe('ern_oauth=; HttpOnly; Secure; SameSite=Lax; Path=/auth/google; Max-Age=0');
+    };
+    tokenStatus = 400;
+    await handsBack(await signIn('desk.fail@example.test', 'sub-desk-fail', { dstate, errorLink: true }), 'google-hata');
+    tokenStatus = 200;
+    const s = await start(undefined, dstate, true);
+    await handsBack(await get(`/auth/google/callback?error=access_denied&state=${s.state}`, s.oauthCookie), 'google-iptal');
+    await handsBack(await signIn('desk.unverified@example.test', 'sub-desk-unverified', { dstate, errorLink: true, claims: { email_verified: false } }), 'eposta-dogrulanmamis');
+    expect(await handoffs()).toBe(before);
+    // A state that is not this flow's stays a 400 page, handed to no one.
+    const t = await start(undefined, dstate, true);
+    const mismatch = await get(`/auth/google/callback?code=x&state=${t.state}x`, t.oauthCookie);
+    expect(mismatch.status).toBe(400);
+    expect(await mismatch.text()).not.toContain('ernation://');
+  });
+
+  it('a refused desktop sign-in from an old build (no derror) goes to the sign-in page with the code, as before', async () => {
+    // Shells up to 0.1.2 ignore ernation://auth?error=…; the browser's sign-in page shows the reason instead.
+    const dstate = b64url(crypto.getRandomValues(new Uint8Array(32)));
+    expect((await start(undefined, dstate)).oauthCookie.split('.')).toHaveLength(5);
+    expect((await start(undefined, dstate, true)).oauthCookie.split('.')).toHaveLength(6);
+    tokenStatus = 400;
+    expectRefused(await signIn('desk.old@example.test', 'sub-desk-old', { dstate }), 'google-hata');
+    tokenStatus = 200;
+    const s = await start(undefined, dstate);
+    expectRefused(await get(`/auth/google/callback?error=access_denied&state=${s.state}`, s.oauthCookie), 'google-iptal');
+  });
+
+  it('a desktop flow whose cookie expired goes to the sign-in page (no app state to hand anything back to)', async () => {
+    const dstate = b64url(crypto.getRandomValues(new Uint8Array(32)));
+    const s = await start(undefined, dstate, true);
+    codes.set('code-desk-expired', { claims: baseClaims(s, 'x@example.test', 'sub-x'), challenge: s.challenge });
+    expectRefused(await get(`/auth/google/callback?code=code-desk-expired&state=${s.state}`), 'google-suresi-doldu');
+  });
+
+  it('a desktop attempt the app cancelled signs nothing in: the browser gets a page saying so (no session, no code)', async () => {
+    await invite('desk.cancel@example.test', 'member');
+    const handoffs = async () => (await env.DB.prepare('SELECT COUNT(*) AS c FROM desktop_handoffs').first<{ c: number }>())!.c;
+    const before = await handoffs();
+    const dstate = b64url(crypto.getRandomValues(new Uint8Array(32)));
+    const s = await start(undefined, dstate, true);
+    const cancel = await post('/auth/desktop/cancel', { state: dstate });
+    expect(cancel.status).toBe(200);
+    codes.set('code-desk-cancel', { claims: baseClaims(s, 'desk.cancel@example.test', 'sub-desk-cancel'), challenge: s.challenge });
+    const res = await get(`/auth/google/callback?code=code-desk-cancel&state=${s.state}`, s.oauthCookie);
+    expect(res.status).toBe(400);
+    expect(res.headers.get('content-type')).toBe('text/html; charset=utf-8');
+    const html = await res.text();
+    expect(html).toContain('ErNation uygulaması bu girişi iptal etti');
+    expect(html).not.toContain('ernation://');
+    expect(cookie(res, 'ern_session')).toBeNull();
+    expect(cookie(res, 'ern_desktop')).toBeNull();
+    expect(await handoffs()).toBe(before);
+    // Not signed in: the invite is still unused and no account was made.
+    expect(await userRow('desk.cancel@example.test')).toBeNull();
+    // Another attempt (its own state) is not affected.
+    const other = b64url(crypto.getRandomValues(new Uint8Array(32)));
+    const ok = await signIn('desk.cancel@example.test', 'sub-desk-cancel', { dstate: other, errorLink: true });
+    expect(ok.headers.get('location')).toBe(`/auth/desktop/handoff?dstate=${other}`);
+  });
+
+  it('a refused web sign-in still goes to the sign-in page with the code', async () => {
+    tokenStatus = 400;
+    expectRefused(await signIn('web.fail@example.test', 'sub-web-fail'), 'google-hata');
   });
 
   it('desktop=1 without a well-formed state goes back to sign-in with a message (it runs in the system browser); a web start ignores dstate', async () => {

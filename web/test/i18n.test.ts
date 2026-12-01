@@ -29,6 +29,23 @@ function leaves(v: unknown, path = ''): [string, string][] {
 /** Source files as text (Vite reads them; no Node file APIs in the web tests). */
 const WEB_SOURCES = import.meta.glob<string>('../src/**/*.{ts,tsx}', { query: '?raw', import: 'default', eager: true });
 
+/** The Worker's sign-in routes and the desktop shell, which send the browser or the app's window to /login?error=<code>. */
+const WORKER_AUTH = import.meta.glob<string>('../../worker/src/auth/*.ts', { query: '?raw', import: 'default', eager: true });
+const DESKTOP_SOURCES = import.meta.glob<string>('../../desktop/src/*.js', { query: '?raw', import: 'default', eager: true });
+
+/**
+ * Google error codes a source sends to the sign-in page: `error=<code>`, and
+ * the quoted codes inside `error=${…}` and failedSignInPath(…) (a ternary, say).
+ */
+function sentCodes(text: string): string[] {
+  const quoted = (expr: string) => [...expr.matchAll(/['"]([a-z][a-z-]*)['"]/g)].map((m) => m[1]!);
+  return [
+    ...[...text.matchAll(/[?&]error=([a-z][a-z-]*)/g)].map((m) => m[1]!),
+    ...[...text.matchAll(/[?&]error=\$\{([^}]*)\}/g)].flatMap((m) => quoted(m[1]!)),
+    ...[...text.matchAll(/failedSignInPath\(([^)]*)\)/g)].flatMap((m) => quoted(m[1]!)),
+  ];
+}
+
 const placeholders = (s: string) => [...s.matchAll(/\{(\w+)\}/g)].map((m) => m[1]).sort();
 
 describe('message files', () => {
@@ -65,6 +82,21 @@ describe('message files', () => {
       expect(en.googleErrors[code], code).toBeTruthy();
     }
     expect(Object.keys(en.googleErrors).sort()).toEqual([...GOOGLE_REFUSALS].sort());
+  });
+
+  it('every Google error code the Worker or the desktop app sends to the sign-in page has a text', () => {
+    // The Worker's refuse(code) and desktopRefusal(code) are typed by GoogleRefusal; this reads the rest.
+    const sent = [...Object.values(WORKER_AUTH), ...Object.values(DESKTOP_SOURCES)].flatMap(sentCodes);
+    expect(sent).toContain('google-kapali'); // a literal redirect (worker/src/auth/google.ts)
+    expect(sent).toContain('google-suresi-doldu'); // chosen in a ternary (desktop/src/signin.js)
+    for (const code of new Set(sent)) expect(GOOGLE_REFUSALS, code).toContain(code);
+  });
+
+  it('the code guard reads literal, template and failedSignInPath codes', () => {
+    expect(sentCodes("c.redirect('/login?error=google-hata')")).toEqual(['google-hata']);
+    expect(sentCodes('`/login?error=${s === 400 ? \'a-b\' : "c-d"}`')).toEqual(['a-b', 'c-d']);
+    expect(sentCodes("failedSignInPath(status === 400 ? 'x-y' : 'z')")).toEqual(['x-y', 'z']);
+    expect(sentCodes('`/login?error=${code}`')).toEqual([]);
   });
 });
 

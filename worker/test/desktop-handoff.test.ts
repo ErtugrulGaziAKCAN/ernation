@@ -139,6 +139,70 @@ describe('GET /auth/desktop/handoff', () => {
   });
 });
 
+describe('POST /auth/desktop/cancel', () => {
+  const cancel = (state: unknown, headers: Record<string, string> = {}) => send('POST', '/auth/desktop/cancel', null, { state }, headers);
+  const cancelled = async (state: string) =>
+    (await env.DB.prepare('SELECT expires_at FROM desktop_cancels WHERE state_hash = ?').bind(await sha256Hex(state)).first<{ expires_at: number }>())?.expires_at ?? null;
+
+  it('stores only the hash of the state, for 10 minutes; a repeat is fine', async () => {
+    const state = dstate();
+    const res = await cancel(state);
+    expect(res.status).toBe(200);
+    expect(await res.json()).toEqual({ ok: true });
+    expect(res.headers.get('cache-control')).toBe('no-store');
+    const until = await cancelled(state);
+    expect(until).toBeGreaterThan(Date.now() + 590_000);
+    expect(until).toBeLessThanOrEqual(Date.now() + 600_000);
+    expect(await env.DB.prepare('SELECT 1 FROM desktop_cancels WHERE state_hash = ?').bind(state).first()).toBeNull();
+    expect((await cancel(state)).status).toBe(200);
+  });
+
+  it('refuses a malformed state', async () => {
+    for (const bad of ['', 'abc', 'A'.repeat(44), 42, null, undefined]) {
+      const res = await cancel(bad);
+      expect(res.status, String(bad)).toBe(400);
+      expect(((await res.json()) as { code: string }).code).toBe('invalid_request');
+    }
+  });
+
+  it('is capped per address and per day (it writes D1 without a session)', async () => {
+    const day = new Date().toISOString().slice(0, 10);
+    await env.DB.prepare(`INSERT INTO register_quota (day, key, n) VALUES (?, 'dcancel:ip:203.0.113.9', 60)`).bind(day).run();
+    const state = dstate();
+    const res = await cancel(state, { 'cf-connecting-ip': '203.0.113.9' });
+    expect(res.status).toBe(429);
+    expect(await cancelled(state)).toBeNull();
+    // Another address still can.
+    expect((await cancel(state, { 'cf-connecting-ip': '203.0.113.10' })).status).toBe(200);
+    expect(await cancelled(state)).not.toBeNull();
+  });
+
+  it('a cancelled attempt that already passed the callback gets no code at /handoff', async () => {
+    const state = dstate();
+    expect((await cancel(state)).status).toBe(200);
+    const before = await handoffRows();
+    const res = await handoff(owner.cookie, state);
+    expect(res.status).toBe(400);
+    const html = await res.text();
+    expect(html).toContain('ErNation uygulaması bu girişi iptal etti');
+    expect(html).not.toContain('ernation://');
+    expect(res.headers.get('set-cookie')).toBe(CLEARED);
+    expect(await handoffRows()).toBe(before);
+  });
+
+  it('the daily cron drops expired cancels', async () => {
+    const old = dstate();
+    const live = dstate();
+    await env.DB.batch([
+      env.DB.prepare('INSERT INTO desktop_cancels (state_hash, expires_at) VALUES (?, ?)').bind(await sha256Hex(old), Date.now() - 1),
+      env.DB.prepare('INSERT INTO desktop_cancels (state_hash, expires_at) VALUES (?, ?)').bind(await sha256Hex(live), Date.now() + 60_000),
+    ]);
+    await worker.scheduled(createScheduledController({ scheduledTime: Date.now(), cron: '17 3 * * *' }), env as never);
+    expect(await cancelled(old)).toBeNull();
+    expect(await cancelled(live)).not.toBeNull();
+  });
+});
+
 describe('POST /auth/desktop/redeem', () => {
   it('redeem sets a working desktop session', async () => {
     const code = await codeFor(owner.cookie);

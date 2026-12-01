@@ -272,6 +272,16 @@ export const SCREENS: Screen[] = [
     },
   },
   {
+    name: 'login-google-error-signed-in',
+    who: 'member',
+    // A Google refusal in a browser that already has a session: shown, with a link on to the workspace.
+    open: async (page, { m }) => {
+      await page.goto('/login?error=google-hata');
+      await expect(page.getByRole('alert')).toHaveText(m.googleErrors['google-hata']);
+      await expect(page.getByRole('link', { name: m.login.backToWorkspace })).toBeVisible();
+    },
+  },
+  {
     name: 'login-desktop-google',
     who: 'anon',
     // In the desktop app (its bridge stubbed) Google sign-in goes to the system browser and the page says so.
@@ -289,6 +299,31 @@ export const SCREENS: Screen[] = [
       await page.goto('/login');
       await page.getByRole('link', { name: m.login.google }).click();
       await expect(page.getByRole('status')).toHaveText(m.login.googleInBrowser);
+      await expect(page.getByRole('button', { name: m.login.googleCancel })).toBeVisible();
+    },
+  },
+  {
+    name: 'login-desktop-google-timeout',
+    who: 'anon',
+    // The desktop app's wait for the browser ran out (5 minutes): the page says so and offers Tekrar dene.
+    open: async (page, { m }) => {
+      await page.clock.install();
+      await page.addInitScript(() => {
+        (window as unknown as { ernationDesktop: unknown }).ernationDesktop = {
+          version: '0.1.0',
+          platform: 'darwin',
+          onUpdate: () => () => {},
+          installUpdate: async () => null,
+          checkUpdate: async () => null,
+          googleSignIn: async () => true,
+        };
+      });
+      await page.goto('/login');
+      await page.getByRole('link', { name: m.login.google }).click();
+      await expect(page.getByRole('status')).toHaveText(m.login.googleInBrowser);
+      await page.clock.fastForward('05:00');
+      await expect(page.getByRole('alert')).toHaveText(m.login.googleTimeout);
+      await expect(page.getByRole('button', { name: m.login.googleRetry })).toBeVisible();
     },
   },
   {
