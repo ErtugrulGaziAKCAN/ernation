@@ -55,19 +55,30 @@ const seenSql = (x: string, role: Role) =>
   `(EXISTS (SELECT 1 FROM pages hp WHERE hp.id = ${x} AND ${rankOnPageSql('hp', '?2')} > 0)
     OR EXISTS (SELECT 1 FROM users u WHERE u.id = ${x} AND ${listableUserSql('u', '?2', role)}))`;
 
+/** Where the group keys sit in a view, as path arguments (never compared with json_tree's `path`, see below). */
+const GROUP_KEY_PATHS = ['$.group_settings.manual', '$.group_settings.hidden', '$.sub_group_settings.manual', '$.sub_group_settings.hidden'];
+const groupKeyPathsSql = GROUP_KEY_PATHS.map((p, i) => (i === 0 ? `SELECT '${p}' AS p` : `SELECT '${p}'`)).join(' UNION ALL ');
+
 /**
  * SQL listing the ids a view set names that the caller (?2) may not see (`seenSql`): every
  * id-shaped condition value (a rollup quantifier's too) and every id-shaped group key, whatever the
  * property's type and the view's grouping (P5-R43); the shared twin is `hiddenPageIds`. `from` and
- * `where` pick the one row whose views column is `views`. A text scan keeps the walk off the set (1
- * row read: the set's own) unless it may hold such an id, then off every view that does not
- * (json_tree counts each node it visits as a row read); group key lists hold at most MAX_GROUP_KEYS.
+ * `where` pick the one row whose views column is `views`. A text scan keeps the reads off the set
+ * (2 rows read: the set's own, once per branch) unless it may hold such an id, then off every view
+ * that does not; the walk covers only a view's filter (json_tree counts each node it visits as a
+ * row read) and each group key list is read by its path (at most 2 × MAX_GROUP_KEYS keys). Group
+ * keys are read by path argument because D1's SQLite writes json_tree's `path` with labels holding
+ * `_` quoted (`$."group_settings".manual`): a comparison with `'$.group_settings.manual'` never
+ * matched (review C1). An id may come back more than once (callers read a set): UNION's dedup
+ * would read every row again.
  */
 export function hiddenViewIdsSql(from: string, where: string, views: string, role: Role): string {
-  return `SELECT DISTINCT t.value AS id FROM ${from}, json_each(${views}) v, json_tree(v.value) t
-    WHERE ${where} AND ${mayNameIds(views)} AND ${mayNameIds('v.value')} AND t.type = 'text' AND length(t.value) = 36
-      AND (t.key = 'value' OR t.path IN ('$.group_settings.manual', '$.group_settings.hidden', '$.sub_group_settings.manual', '$.sub_group_settings.hidden'))
-      AND NOT ${seenSql('t.value', role)}`;
+  const scope = `${where} AND ${mayNameIds(views)} AND ${mayNameIds('v.value')}`;
+  return `SELECT t.value AS id FROM ${from}, json_each(${views}) v, json_tree(v.value, '$.filter') t
+    WHERE ${scope} AND t.type = 'text' AND length(t.value) = 36 AND t.key = 'value' AND NOT ${seenSql('t.value', role)}
+    UNION ALL
+    SELECT k.value FROM ${from}, json_each(${views}) v, (${groupKeyPathsSql}) g, json_each(v.value, g.p) k
+    WHERE ${scope} AND k.type = 'text' AND length(k.value) = 36 AND NOT ${seenSql('k.value', role)}`;
 }
 
 /** The ids of `candidates` (a JSON array bound as ?1) the caller (?2) may not see (`seenSql`). */

@@ -191,8 +191,9 @@ describe('changing and reading linked views', () => {
     await waitOnExecutionContext(ctx);
     expect(res.status).toBe(200);
     // Session check (1) + the access batch with the database and the link (1). Measured (spec §12):
-    // 27 rows read; the hidden-id statements read 1 row each while no view names an id.
-    expect({ calls: counting.calls(), read: counting.rowsRead() }).toEqual({ calls: 2, read: 27 });
+    // 29 rows read; the hidden-id statements read 2 rows each (the set's own row, once for the
+    // condition values and once for the group keys) while no view names an id.
+    expect({ calls: counting.calls(), read: counting.rowsRead() }).toEqual({ calls: 2, read: 29 });
   });
 
   it('a saved filter in a linked set naming a hidden page comes back as "hidden"', async () => {

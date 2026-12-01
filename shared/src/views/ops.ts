@@ -4,8 +4,8 @@ import { isObj } from '../database/schema';
 import type { Schema } from '../database/types';
 import { defaultGroupSettings, defaultView } from './defaults';
 import { MAX_VIEW_OPS, MAX_VIEWS, MAX_VIEWS_BYTES, VIEW_TYPES, type FullView, type ViewOp, type ViewRefusal } from './types';
-import { keepUnseen } from './hidden-ids';
-import { normalizeView, type FormulaTypes } from './validate';
+import { keepUnseen, maskHiddenIds } from './hidden-ids';
+import { normalizeView, ownGroupKeysField, type FormulaTypes } from './validate';
 
 const groupProperty = (g: unknown) => (isObj(g) ? g.property : undefined);
 
@@ -55,6 +55,18 @@ export function parseViewOps(raw: unknown): ViewOp[] | null {
 export const viewsBytes = (views: FullView[]) => new TextEncoder().encode(JSON.stringify(views)).length;
 
 /**
+ * Bytes a stored set may reach with the ids its writer got masked restored: the 256 KB cap is
+ * checked on the set as the writer sees it (review M1), this bound only stops sets that pile up
+ * other readers' hidden ids from save to save.
+ */
+const MAX_STORED_VIEWS_BYTES = 2 * MAX_VIEWS_BYTES;
+
+const tooManyKeys = (v: Record<string, unknown>): ViewRefusal | null => {
+  const field = ownGroupKeysField(v);
+  return field ? { ok: false, code: 'invalid_view', params: { field } } : null;
+};
+
+/**
  * Applies `rawOps` (untrusted: at most 20) to `views` in order. `update` replaces only the
  * top-level fields of its patch and re-validates the whole view; `add` starts from `defaultView`;
  * `duplicate` puts the copy (new id from `newId`) right after the original; `move` puts a view
@@ -62,6 +74,9 @@ export const viewsBytes = (views: FullView[]) => new TextEncoder().encode(JSON.s
  * view_not_found, deleting the last view → last_view, more than 100 views → view_limit, a set over
  * 256 KB → views_too_large, a view that does not validate → invalid_view {field}. `unseen`: the
  * stored page ids the writer got masked as "hidden"; an `update` keeps them (`keepUnseen`, P5-R41).
+ * The caps count only what the writer sees (review M1): an added view's or a patch's group key
+ * lists are capped at 200 before the restore, and the 256 KB cap is checked on the set masked with
+ * `unseen`, so neither tells how many hidden ids are stored.
  */
 export function applyViewOps(
   schema: Schema,
@@ -80,6 +95,8 @@ export function applyViewOps(
   for (const op of ops) {
     if (op.op === 'add') {
       const { id: _id, ...given } = op.view as Partial<FullView>;
+      const over = tooManyKeys(given as Record<string, unknown>);
+      if (over) return over;
       const base = defaultView(op.view.type, schema, { id: newId(), name: op.view.name });
       const r = normalizeView(schema, { ...base, ...given, id: base.id }, formulaTypes);
       if (!r.ok) return r;
@@ -97,6 +114,8 @@ export function applyViewOps(
         for (const [g, gs] of [['group_by', 'group_settings'], ['sub_group_by', 'sub_group_settings']] as const) {
           if (g in patch && !(gs in patch) && groupProperty(patch[g]) !== groupProperty(list[i]![g])) patch[gs] = defaultGroupSettings();
         }
+        const over = tooManyKeys(patch as Record<string, unknown>);
+        if (over) return over;
         const kept = keepUnseen(list[i]!, patch as Record<string, unknown>, unseen);
         const r = normalizeView(schema, { ...list[i]!, ...kept, id: op.id }, formulaTypes);
         if (!r.ok) return r;
@@ -124,6 +143,6 @@ export function applyViewOps(
     }
   }
   if (list.length > MAX_VIEWS) return { ok: false, code: 'view_limit', params: { max: MAX_VIEWS } };
-  if (viewsBytes(list) > MAX_VIEWS_BYTES) return { ok: false, code: 'views_too_large' };
+  if (viewsBytes(maskHiddenIds(list, unseen)) > MAX_VIEWS_BYTES || viewsBytes(list) > MAX_STORED_VIEWS_BYTES) return { ok: false, code: 'views_too_large' };
   return { ok: true, views: list };
 }

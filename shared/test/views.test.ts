@@ -6,11 +6,13 @@ import {
   hiddenPageIds,
   maskHiddenIds,
   MAX_VIEWS,
+  MAX_VIEWS_BYTES,
   normalizeStoredViews,
   normalizeView,
   pruneViews,
   type FullView,
   type ViewOp,
+  viewsBytes,
 } from '../src/views';
 
 // Database views (Plan 5 Task 1): the view model, its defaults, validation, the view operations,
@@ -369,5 +371,54 @@ describe('fix round 1: page-valued formulas and rollups, kept hidden ids, stored
     } finally {
       console.warn = warn;
     }
+  });
+});
+
+describe('fix round 4: the caps count the set as the writer sees it (review M1)', () => {
+  // Ids of nothing the writer got masked: the stored keys a save restores.
+  const U = Array.from({ length: 5 }, (_, i) => `00000000-0000-4000-8000-00000000000${i}`);
+  const board = (keys: string[]) => normalized(plan4View({ id: 'pano', type: 'board', group_by: { property: 'etiket' }, group_settings: { ...GROUP_DEFAULTS, hidden: keys, manual: keys } }));
+
+  it('the 200-key cap counts only the writer\'s own list; restored keys go past it', () => {
+    const save = (unseen: string[], n: number) => {
+      const keys = Array.from({ length: n }, (_, i) => `k${i}`);
+      const r = applyViewOps(SCHEMA, [board(unseen)], [{ op: 'update', id: 'pano', patch: { group_settings: { ...GROUP_DEFAULTS, hidden: keys, manual: keys } } } as ViewOp], newId, TYPES, new Set(unseen));
+      return r.ok ? { ok: true, manual: r.views[0]!.group_settings.manual.length, hidden: r.views[0]!.group_settings.hidden.length } : r;
+    };
+    for (const n of [195, 196, 200, 201]) {
+      const none = save([], n);
+      const five = save(U, n);
+      expect(five.ok, `${n}`).toBe(none.ok);
+      if (none.ok) expect(five).toEqual({ ok: true, manual: n + 5, hidden: n + 5 });
+      else expect(five).toEqual(none);
+    }
+    expect(save([], 201)).toEqual({ ok: false, code: 'invalid_view', params: { field: 'group_settings' } });
+    // An add is the writer's own list too; a duplicate copies the stored view, restored keys and all.
+    const many = Array.from({ length: 201 }, (_, i) => `k${i}`);
+    expect(applyViewOps(SCHEMA, [table('a')], [{ op: 'add', view: { type: 'board', name: 'Fazla', group_settings: { manual: many } } } as ViewOp], newId, TYPES))
+      .toEqual({ ok: false, code: 'invalid_view', params: { field: 'group_settings' } });
+    const restored = applyViewOps(SCHEMA, [board(U)], [{ op: 'update', id: 'pano', patch: { group_settings: { ...GROUP_DEFAULTS, manual: many.slice(0, 200) } } } as ViewOp], newId, TYPES, new Set(U));
+    if (!restored.ok) throw new Error(JSON.stringify(restored));
+    const copied = applyViewOps(SCHEMA, restored.views, [{ op: 'duplicate', id: 'pano', name: 'Kopya' }], newId, TYPES, new Set(U));
+    expect(copied.ok && copied.views[1]!.group_settings.manual).toHaveLength(205);
+  });
+
+  it('the 256 KB cap counts the set with the restored ids masked', () => {
+    const filler = (i: number, len: number) => normalized(plan4View({ id: `f${i}`, filter: { property: 'metin', condition: 'contains', value: 'a'.repeat(len) } }));
+    const set = (unseen: string[], last: number) => [board(unseen), ...Array.from({ length: 12 }, (_, i) => filler(i, 20_000)), filler(12, last)];
+    const rename = (unseen: string[], last: number) =>
+      applyViewOps(SCHEMA, set(unseen, last), [{ op: 'update', id: 'pano', patch: { name: 'Yeni' } } as ViewOp], newId, TYPES, new Set(unseen));
+    // The longest last filter value whose set, renamed, fits with no hidden key stored.
+    const fits = MAX_VIEWS_BYTES - viewsBytes(set([], 0).map((v) => (v.id === 'pano' ? { ...v, name: 'Yeni' } : v)));
+    expect(fits).toBeGreaterThan(0);
+    expect(fits).toBeLessThanOrEqual(20_000);
+    for (const last of [fits, fits + 1]) {
+      const none = rename([], last);
+      const five = rename(U, last);
+      expect(five.ok, `${last}`).toBe(none.ok);
+      if (!none.ok) expect(five).toEqual(none);
+    }
+    expect(rename(U, fits).ok && viewsBytes((rename(U, fits) as { views: FullView[] }).views)).toBeGreaterThan(MAX_VIEWS_BYTES);
+    expect(rename([], fits + 1)).toEqual({ ok: false, code: 'views_too_large' });
   });
 });

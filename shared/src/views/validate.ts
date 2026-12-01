@@ -46,6 +46,12 @@ const MAX_LIST = 1000;
  * page ids (worker views.ts) when such keys are ids, so they stay few (review M3).
  */
 export const MAX_GROUP_KEYS = 200;
+/**
+ * Keys a stored group setting list may hold: a writer's own list is capped at MAX_GROUP_KEYS
+ * before the stored keys they got masked come back (`ownGroupKeysField`, `keepUnseen`), so the
+ * cap they meet never counts keys they cannot see (review M1); the restore stops at this bound.
+ */
+export const MAX_STORED_GROUP_KEYS = 2 * MAX_GROUP_KEYS;
 /** A view icon: an emoji, `icon:…`, `file:…` or `url:…` (the page icon forms). */
 const MAX_ICON_CHARS = 2048;
 
@@ -97,12 +103,25 @@ function groupSettings(v: unknown, field: string): GroupSettings {
   const d = defaultGroupSettings();
   const o = obj(v, field);
   return {
-    hidden: strings(o.hidden, field, undefined, MAX_GROUP_KEYS),
+    hidden: strings(o.hidden, field, undefined, MAX_STORED_GROUP_KEYS),
     hide_empty: bool(o.hide_empty, d.hide_empty, field),
     sort: oneOf(o.sort, GROUP_SORTS, d.sort, field),
-    manual: strings(o.manual, field, undefined, MAX_GROUP_KEYS),
+    manual: strings(o.manual, field, undefined, MAX_STORED_GROUP_KEYS),
     colored: bool(o.colored, d.colored, field),
   };
+}
+
+/**
+ * The group setting (`group_settings`, `sub_group_settings`) of a writer's own view or patch whose
+ * `hidden` or `manual` list holds more than MAX_GROUP_KEYS entries, or null. Checked before any
+ * stored key comes back (review M1).
+ */
+export function ownGroupKeysField(view: Record<string, unknown>): 'group_settings' | 'sub_group_settings' | null {
+  for (const field of ['group_settings', 'sub_group_settings'] as const) {
+    const s = view[field];
+    if (isObj(s) && [s.hidden, s.manual].some((list) => Array.isArray(list) && list.length > MAX_GROUP_KEYS)) return field;
+  }
+  return null;
 }
 
 /** A `{ fn, property }` (a chart's y, a board column's total): the function must fit the property. */
