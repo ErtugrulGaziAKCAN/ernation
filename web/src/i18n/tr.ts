@@ -1288,6 +1288,7 @@ export const tr = {
       hideSubItems: 'Alt öğeleri gizle',
       hideInView: 'Görünümde gizle',
       wrapColumn: 'Sütunu kaydır',
+      pasteNoOption: 'Yapıştırılan metin hiçbir seçenekle eşleşmiyor.',
     },
     /** The gallery (Plan 5 Task 12): its layout settings, cards and keyboard. */
     galleryView: {

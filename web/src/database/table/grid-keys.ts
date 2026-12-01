@@ -110,7 +110,8 @@ const FALSE = new Set(['false', 'no', 'hay\u0131r', '0', '']);
  * The value pasted text gives a cell (Notion parity: ⌘/Ctrl+V on a selected cell), or undefined when
  * it gives none: text, numbers, links, e-mails and phones as their field parses them; a select or
  * status by an option's name; a multi-select by comma-separated option names (names no option has
- * are left out, never created); a checkbox by yes/no words. Other types take no paste.
+ * are left out, never created; text naming none gives nothing); a checkbox by yes/no words. Other
+ * types take no paste. Empty text clears a select or multi-select.
  */
 export function pasteValue(prop: PropertyDef, text: string): unknown {
   const line = text.replace(/\r?\n$/, '');
@@ -128,11 +129,13 @@ export function pasteValue(prop: PropertyDef, text: string): unknown {
       return prop.config.options.find((o) => fold(o.name) === fold(line))?.id;
     }
     case 'multi_select': {
+      if (line.trim() === '') return [];
       const ids = line
         .split(',')
         .map((n) => prop.config.options.find((o) => fold(o.name) === fold(n))?.id)
         .filter((id): id is string => !!id);
-      return [...new Set(ids)];
+      // Text that names no option changes nothing (it never clears the cell, re-review M-r2).
+      return ids.length ? [...new Set(ids)] : undefined;
     }
     case 'checkbox': {
       const t = fold(line);
