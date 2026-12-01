@@ -265,7 +265,12 @@ test('a sorted gallery refuses the drag with the toast', async () => {
 
 test('group by Durum and drag a card into another section: its status changes', async () => {
   // Eight rows (Sayı < 8), two in each Durum option, so every section is on screen.
-  await patchView(db, galleryView, { group_by: { property: props.Durum }, filter: { property: props.Sayı, condition: 'less_than', value: 8 } });
+  // Short cards (no preview) so the four sections fit one window of rows (the grid is virtual).
+  await patchView(db, galleryView, {
+    group_by: { property: props.Durum },
+    filter: { property: props.Sayı, condition: 'less_than', value: 8 },
+    gallery: { preview: 'none', files_property: null, size: 'medium', fit_image: true, show_title: true },
+  });
   await openView(owner, db, galleryView);
   const sections = gallery(owner).getByTestId('gallery-group');
   await expect(sections).toHaveCount(4);
@@ -279,7 +284,13 @@ test('group by Durum and drag a card into another section: its status changes', 
   await expect(inList()).toHaveAttribute('aria-label', /Sürüyor/);
   const row = await apiIn<{ rows: { id: string; values: Record<string, unknown> }[] }>(owner, 'POST', `/api/databases/${db}/query`, { ids: [ids['Görev 1']], page_size: 5 });
   expect(row.rows[0]!.values[props.Durum!]).toBe('sry');
-  await patchView(db, galleryView, { group_by: null, filter: null });
+  // Within a section the move still names its group (from = to): the store moves that entry only.
+  await card(owner, 'Görev 2').focus();
+  const within = owner.waitForResponse((r) => isMove(db)(r.request()) && r.ok());
+  await owner.keyboard.press(process.platform === 'darwin' ? 'Meta+Shift+ArrowRight' : 'Control+Shift+ArrowRight');
+  const step = (await within).request().postDataJSON() as { moves: unknown[] };
+  expect(step.moves[0]).toMatchObject({ id: ids['Görev 2'], after: ids['Görev 1'], group: { property: props.Durum, from: 'sry', to: 'sry' } });
+  await patchView(db, galleryView, { group_by: null, filter: null, gallery: { preview: 'files', files_property: props.Dosyalar, size: 'medium', fit_image: true, show_title: true } });
 });
 
 test('Büyük tablo as a gallery keeps at most 15 card rows in the DOM while scrolling', async () => {
@@ -289,8 +300,9 @@ test('Büyük tablo as a gallery keeps at most 15 card rows in the DOM while scr
   const rowsInDom = () => gallery(owner).locator('.gallery-row').count();
   expect(await rowsInDom()).toBeLessThanOrEqual(15);
   const height = await owner.getByTestId('page-view').evaluate((el) => el.scrollHeight);
-  // 3,000 rows in rows of 3 cards: the scrollbar covers them all.
-  expect(height).toBeGreaterThan(300_000);
+  // 3,000 rows in 1,000 rows of 3 cards (each over 150 px high): the scrollbar covers them all.
+  expect(await gallery(owner).getAttribute('data-columns')).toBe('3');
+  expect(height).toBeGreaterThan(150_000);
   let max = 0;
   for (const y of [2_000, 8_000, 20_000, height / 2]) {
     await scrollTo(owner, y);

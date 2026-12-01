@@ -209,7 +209,7 @@ export function Gallery(props: {
       stale: state.staleRows.size,
       pageSize: PAGE_SIZE,
     });
-    if (action) void (action === 'end' ? store.jumpToEnd() : store.loadMore());
+    if (action) void (action === 'end' ? store.jumpToEnd() : action === 'more' ? store.loadMore() : store.loadMore(action.group));
   }, [store, items, itemStart, itemEnd, limit, state.hasMore, state.loadingMore, state.status, state.gap, state.total, state.rows.length, state.staleRows, unloaded]);
 
   // ---- previews: one batch per window of cards (F12) ----
@@ -265,8 +265,13 @@ export function Gallery(props: {
   const canMove = (r: Item & { kind: 'row' }) => props.writable && rowEditable(r.row);
   /** The loaded cards of a section, in order. */
   const sectionIds = (path: string | null) => items.flatMap((i) => (i.kind === 'row' && i.path === path ? [i.row.id] : []));
+  /**
+   * A grouped view's move names the moved entry's own group (`from` = `to` within it; a row in two
+   * groups is two entries and the store moves the one dragged, Task 5 re-review I2b); into another
+   * section it changes the grouped property.
+   */
   const groupMove = (from: Dragging | { path: string | null; group?: string }, toPath: string | null): RowMove['group'] | undefined => {
-    if (!grouped || !groupProp || toPath === null || toPath === from.path) return undefined;
+    if (!grouped || !groupProp || toPath === null) return undefined;
     return { property: groupProp.id, from: moveKey(groupProp, groupBy, from.group ?? ''), to: moveKey(groupProp, groupBy, toPath) };
   };
   const drag = useRef<Dragging | null>(null);
@@ -282,7 +287,7 @@ export function Gallery(props: {
     if (heading && grouped) {
       const key = heading.dataset.galleryGroup!;
       const group = groupMove(d, key);
-      if (!group && d.path === key && sectionIds(key)[0] === d.id) return null;
+      if (d.path === key && sectionIds(key)[0] === d.id) return null;
       return { mark: { group: key }, move: { after: null, ...(group ? { group } : {}) } };
     }
     const card = el.closest<HTMLElement>('[data-card]');
@@ -405,7 +410,8 @@ export function Gallery(props: {
     refocus.current = it.key;
     const at = ids.indexOf(it.row.id) + step;
     setAnnounce(mg.moved(it.row.title || m.untitled, at + 1));
-    void store.moveRows([{ id: it.row.id, after: placed.after }]);
+    const group = groupMove({ path: it.path, ...(it.row.group !== undefined ? { group: it.row.group } : {}) }, it.path);
+    void store.moveRows([{ id: it.row.id, after: placed.after, ...(group ? { group } : {}) }]);
   };
   useLayoutEffect(() => {
     const key = refocus.current;
