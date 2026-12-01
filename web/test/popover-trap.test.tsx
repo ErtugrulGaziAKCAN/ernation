@@ -1,5 +1,6 @@
 // @vitest-environment jsdom
 import { act } from 'react';
+import { flushSync } from 'react-dom';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { Popover } from '../src/ui/Popover';
@@ -159,5 +160,41 @@ describe('Modal focus trap', () => {
     buttons[1]!.focus();
     expect(tab()).toBe(false);
     expect(tab(true)).toBe(false);
+  });
+});
+
+describe('one Escape closes one layer', () => {
+  it('a nested popover closed synchronously does not let the outer one see the same Escape, whatever order their listeners run in', () => {
+    const outerClose = vi.fn();
+    const later = () => outerClose();
+    const ui = (inner: boolean, outerKey: number) => (
+      // A new onClose identity re-registers the outer listener after the inner one (the order a
+      // re-render after a save produces), so the inner listener runs first.
+      <Popover anchor={anchor} onClose={outerKey === 0 ? outerClose : later} label="Alanı düzenle">
+        <button type="button">Seçenek</button>
+        {inner && (
+          <Popover
+            anchor={anchor}
+            onClose={() => {
+              // Commit now, as a discrete event can: the inner layer leaves the DOM before the
+              // outer listener runs, so the outer is the top layer by then.
+              flushSync(() => root.render(ui(false, 1)));
+            }}
+            label="Seçeneği düzenle"
+          >
+            <button type="button">Kırmızı</button>
+          </Popover>
+        )}
+      </Popover>
+    );
+    act(() => root.render(ui(false, 0)));
+    act(() => root.render(ui(true, 0)));
+    act(() => root.render(ui(true, 1)));
+    expect(document.querySelectorAll('[data-layer]').length).toBe(2);
+    act(() => {
+      document.activeElement!.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+    });
+    expect(document.querySelectorAll('[data-layer]').length).toBe(1);
+    expect(outerClose).not.toHaveBeenCalled();
   });
 });

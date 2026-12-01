@@ -1,7 +1,7 @@
 import { Check } from 'lucide-react';
 import { useLayoutEffect, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
-import { inLaterLayer, isTopLayer, tabbables } from './layers';
+import { claim, inLaterLayer, isTopLayer, tabbables } from './layers';
 import { menuMove, tabWrap } from './menu-keys';
 import './layers.css';
 
@@ -110,7 +110,7 @@ export function Popover(props: {
       onClose();
     };
     const key = (e: KeyboardEvent) => {
-      if (e.key === 'Escape' && ref.current && isTopLayer(ref.current)) {
+      if (e.key === 'Escape' && ref.current && isTopLayer(ref.current) && claim(e)) {
         e.stopPropagation();
         onClose();
       }

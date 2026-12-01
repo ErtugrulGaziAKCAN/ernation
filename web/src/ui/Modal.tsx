@@ -2,7 +2,7 @@ import { X } from 'lucide-react';
 import { useEffect, useRef, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
 import { useT } from '../i18n';
-import { inLaterLayer, isTopLayer, tabbables } from './layers';
+import { claim, inLaterLayer, isTopLayer, tabbables } from './layers';
 import { tabWrap } from './menu-keys';
 import './layers.css';
 import './modal.css';
@@ -28,6 +28,7 @@ export function Modal(props: { label: string; onClose: () => void; className?: s
       const layer = ref.current;
       if (!layer || !isTopLayer(layer)) return;
       if (e.key === 'Escape') {
+        if (!claim(e)) return;
         e.stopPropagation();
         close.current();
       } else if (e.key === 'Tab') {
