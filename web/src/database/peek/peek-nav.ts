@@ -8,8 +8,9 @@ import type { DbStore } from '../db-store';
 // (Notion's reported ones: ⌘⇧K / ⌘⇧J on a Mac and in the desktop app; Ctrl+Shift+K / J elsewhere,
 // F28; each with a second chord no browser or system keeps, for when the browser takes the first:
 // ⌃⇧K / J on a Mac (Chrome's ⌘⇧J is Downloads, Firefox's the Browser Console), Alt+K / J on Windows
-// and Linux, never Alt+Shift, which is Windows' keyboard layout switch, P5-R83 M5), the views that hold the rows (a database view registers its store while it shows), and the
-// address: `?peek=<row>` is pushed when a row opens (Back closes the peek), replaced when it moves.
+// and Linux, never Alt+Shift, which is Windows' keyboard layout switch, P5-R83 M5), the views that
+// hold the rows (a database view registers its store while it shows), and the address:
+// `?peek=<row>` is pushed when a row opens (Back closes the peek), replaced when it moves.
 
 export type Mode = 'side' | 'center';
 
@@ -152,6 +153,21 @@ export function usePeekSource(rowId: string): PeekSource | null {
     [v],
   );
   return useSyncExternalStore(subscribe, () => sourceOf(rowId), () => null);
+}
+
+/** A view's control that opens row `id` (a table's "Aç", a card, a list line, a calendar event), when drawn: focus goes back to it when a peek closes (review M6). */
+export function rowControl(id: string, root: ParentNode = document): HTMLElement | null {
+  const q = CSS.escape(id);
+  return root.querySelector<HTMLElement>(
+    [
+      `tr[data-row="${q}"] [data-testid="db-open-row"]`,
+      `.board-card[data-row="${q}"] .board-card-title`,
+      `[data-card="${q}"]`,
+      `li[data-row="${q}"] .db-list-open`,
+      `[data-cal-event][data-row="${q}"]`,
+      `[data-testid="cal-no-date-row"][data-row="${q}"]`,
+    ].join(', '),
+  );
 }
 
 /** Resolves once `store` loads no page (at once when it loads none). */

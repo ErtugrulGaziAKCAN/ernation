@@ -24,6 +24,7 @@ import {
   neighbours,
   peekKeys,
   peekStep,
+  rowControl,
   rowOrder,
   peekWidth,
   savedPeekWidth,
@@ -113,12 +114,19 @@ export function Peek({ pageId, view, rowId }: { pageId: string; view: string | n
     return () => document.removeEventListener('keydown', onKey);
   }, [platform, step, close]);
 
-  // Focus moves into the peek when it opens (and to its new row when it moves), and goes back when it closes.
+  // Focus moves into the peek when it opens (and to its new row when it moves), and goes back when
+  // it closes: to the row last shown when the view draws it (review M6), else where it was.
+  const shownRow = useRef(rowId);
+  shownRow.current = rowId;
   useEffect(() => {
     const before = document.activeElement as HTMLElement | null;
+    const first = shownRow.current;
     ref.current?.querySelector<HTMLElement>('[role="dialog"]')?.focus();
     return () => {
-      if (before?.isConnected) before.focus();
+      const last = shownRow.current;
+      const to = last !== first ? rowControl(last) : null;
+      if (to) to.focus();
+      else if (before?.isConnected) before.focus();
     };
   }, []);
   useEffect(() => {

@@ -21,8 +21,8 @@ import { noteBlockSource } from '../database-blocks';
 //   time someone with `edit` on this page opens it (POST /api/linked-views with `copy_from`,
 //   idempotent on page and block, then one `linkId` write); anyone else sees the source link's
 //   views read-only and writes nothing.
-// The view is drawn only once the block comes near the screen; key and pointer events inside it
-// stop at the block (the editor never takes them).
+// The view is drawn only once the block comes near the screen; pointer events and the keys it takes
+// stop at the block (the editor never takes them); the app's shortcut chords go on (`stopKey`).
 
 const DatabaseView = lazy(() => import('../../database/DatabaseView').then((m) => ({ default: m.DatabaseView })));
 
@@ -34,6 +34,17 @@ type BlockLike = { id: string; props: { databaseId: string; linkId: string } };
  * listener here would keep React (listening at the app's root) from the table's own handlers.
  */
 const stop = (e: { stopPropagation(): void }) => e.stopPropagation();
+
+/**
+ * Keys stop at the block too, but only those the block takes: one its own handlers handled (they run
+ * first, React bubbling from the target, and prevent the default) and plain keys (typing, arrows,
+ * Enter, Escape, Tab). A ⌘/Ctrl or Alt chord the block left alone goes on, so the app's shortcuts on
+ * window and document still work from inside it: ⌘T, ⌘\, ⌘[, the peek's ⌘⇧J/K (React's
+ * stopPropagation also stops the native event at the app's root; review M3).
+ */
+const stopKey = (e: { defaultPrevented: boolean; metaKey: boolean; ctrlKey: boolean; altKey: boolean; stopPropagation(): void }) => {
+  if (e.defaultPrevented || !(e.metaKey || e.ctrlKey || e.altKey)) e.stopPropagation();
+};
 
 /** True once `el` has come within `margin` of the screen (it stays true). */
 function useNear(el: React.RefObject<HTMLElement | null>, margin = '400px'): boolean {
@@ -200,8 +211,8 @@ function DatabaseBlock({ block, editor }: { block: BlockLike; editor: AnyEditor 
       contentEditable={false}
       data-testid="database-block"
       data-link={linkId ? 'linked' : 'inline'}
-      onKeyDown={stop}
-      onKeyUp={stop}
+      onKeyDown={stopKey}
+      onKeyUp={stopKey}
       onPointerDown={stop}
       onMouseDown={stop}
       onPaste={stop}
