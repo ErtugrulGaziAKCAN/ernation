@@ -60,6 +60,36 @@ export function shownSpan(v: DateValue, viewTz: string): { start: number; end: n
 
 export const dayOfWall = (wall: number) => Math.floor(wall / DAY_MS);
 
+/** The instant of wall time `wall` in zone `tz` (two passes over the zone's offset, which a DST change may move). */
+export function instantOfWall(wall: number, tz: string): number {
+  let ms = wall - (wallOfInstant(wall, tz) - wall);
+  ms = wall - (wallOfInstant(ms, tz) - ms);
+  return ms;
+}
+
+/**
+ * The calendar days a date value covers for a viewer in `viewTz` (the calendar, Plan 5 Task 13,
+ * F26): a date-time with a zone is an instant, read on the viewer's calendar; a date, or a
+ * date-time without a zone (`tz: null`, a wall time), keeps its own day for everyone. An end before
+ * the start is the start's day; null when the start is malformed.
+ */
+export function calendarSpan(v: DateValue, viewTz: string): { start: number; end: number } | null {
+  const point = (s: string): number | null => {
+    const m = DATE.exec(s);
+    if (!m) return null;
+    const wall = utcMs(+m[1]!, +m[2]!, +m[3]!, m[4] === undefined ? 0 : +m[4], m[5] === undefined ? 0 : +m[5]);
+    if (m[4] === undefined || v.tz === null) return dayOfWall(wall);
+    return dayOfWall(wallOfInstant(instantOfWall(wall, v.tz), viewTz));
+  };
+  const start = point(v.start);
+  if (start === null) return null;
+  const end = v.end ? point(v.end) : start;
+  return { start, end: end === null || end < start ? start : end };
+}
+
+/** The viewer's calendar day of instant `ms` (a created or edited time). */
+export const instantDay = (ms: number, viewTz: string) => dayOfWall(wallOfInstant(ms, viewTz));
+
 /** Day `day` moved by `n` months, clamped to the end of the month (31 Jan + 1 month = 28/29 Feb). */
 export function addMonths(day: number, n: number): number {
   const { y, m, d } = ymdOf(day);

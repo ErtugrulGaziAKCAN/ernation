@@ -6,3 +6,4 @@ export { baseView, boardGroupProperty, defaultChart, defaultForm, defaultGroupSe
 export { CALC_FUNCTIONS, calcAllowed, isDateLike, MAX_STORED_GROUP_KEYS, normalizeStoredViews, normalizeView, propertiesOf, pruneViews, type FormulaTypes as ViewFormulaTypes, type ViewCheck } from './validate';
 export { applyViewOps, parseViewOps, viewsBytes, type ViewOpsResult } from './ops';
 export { hasHiddenValue, hiddenPageIds, hiddenValue, isHiddenValue, keepUnseen, maskHiddenIds, type HiddenValue } from './hidden-ids';
+export { addDays, addMonthsTo, calendarWindow, dayOf, daysBetween, monthGrid, MONTH_GRID_DAYS, placeEvents, resizeDate, shiftDate, timeOf, todayKey, weekDays, type CalendarBar } from './calendar';

@@ -505,8 +505,10 @@ describe('fix round 1 (review I1–I3, M2, M3)', () => {
       .toEqual({ status: 400, code: 'invalid_view', params: { field: 'group_settings' } });
     // Measured (spec §12): with no id in the views the hidden-id statement reads 2 rows (the set's
     // own, once per branch); with the board, the filter walk visits no keys and each group key is
-    // read once by its path and looked up as a page and as a person (review C1: 299 before).
-    expect({ plain, board: await read() }).toEqual({ plain: 45, board: 256 });
+    // read once by its path and looked up as a page and as a person (review C1: 299 before). The
+    // formulas over a relation add 9 (Plan 5 Task 13: the schema, its relation target's and the walk
+    // of its properties that types them, `formula_types`).
+    expect({ plain, board: await read() }).toEqual({ plain: 54, board: 265 });
   });
 });
 
