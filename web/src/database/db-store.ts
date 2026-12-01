@@ -5,6 +5,7 @@ import {
   encodeCursor,
   groupChange,
   normalizeStoredViews,
+  STATUS_GROUP_PREFIX,
   type Computed,
   type Filter,
   type FType,
@@ -351,13 +352,19 @@ export const DraftContext = createContext<(() => () => void) | null>(null);
 /** Rows in `rows` order with `moves` applied: each moved after its `after` (null: first) and, with `values`, its group values written as the move writes them. */
 function applyMoves(rows: ListRow[], moves: readonly RowMove[], schema: PropertyDef[] | undefined, view: FullView | null, values: boolean): ListRow[] {
   const list = [...rows];
+  /**
+   * A move's group key as the query's entries carry it: a status board grouped by its groups moves
+   * into `group:<id>` and its entries are keyed `<id>` (Plan 5 Task 6).
+   */
+  const entryGroup = (part: NonNullable<RowMove['group']>, key: string | null) =>
+    key !== null && key.startsWith(STATUS_GROUP_PREFIX) && schema?.find((p) => p.id === part.property)?.type === 'status' ? key.slice(STATUS_GROUP_PREFIX.length) : (key ?? '');
   for (const mv of moves) {
     // The entry moved is the row's one in the group it leaves (a row may be in several, P5-R63).
     const at = list.findIndex(
       (r) =>
         r.id === mv.id &&
-        (mv.group === undefined || r.group === undefined || r.group === (mv.group.from ?? '')) &&
-        (mv.sub_group === undefined || r.sub_group === undefined || r.sub_group === (mv.sub_group.from ?? '')),
+        (mv.group === undefined || r.group === undefined || r.group === entryGroup(mv.group, mv.group.from)) &&
+        (mv.sub_group === undefined || r.sub_group === undefined || r.sub_group === entryGroup(mv.sub_group, mv.sub_group.from)),
     );
     if (at < 0) continue;
     let r = list[at]!;
@@ -366,7 +373,7 @@ function applyMoves(rows: ListRow[], moves: readonly RowMove[], schema: Property
       [mv.sub_group, 'sub_group'],
     ] as const) {
       if (!part) continue;
-      r = { ...r, [key]: part.to ?? '' };
+      r = { ...r, [key]: entryGroup(part, part.to) };
       if (!values) continue;
       const prop = schema?.find((p) => p.id === part.property);
       const grouping = key === 'group' ? view?.group_by : view?.sub_group_by;

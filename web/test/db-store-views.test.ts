@@ -648,6 +648,40 @@ describe('db-store views', () => {
     answer.resolve({ rows: [] });
   });
 
+  for (const type of ['table', 'gallery'] as const) {
+    it(`a ${type} grouped by status groups shows a group:<id> move at once, within and across groups (fix round 3)`, async () => {
+      const STATUS: Schema = {
+        ...SCHEMA,
+        properties: [
+          ...SCHEMA.properties,
+          {
+            id: 'st', name: 'Aşama', type: 'status',
+            config: {
+              options: [{ id: 'o1', name: 'Başlanmadı', color: 'default' }, { id: 'o2', name: 'Sürüyor', color: 'blue' }, { id: 'o3', name: 'Bitti', color: 'green' }],
+              groups: [{ id: 'to_do', option_ids: ['o1'] }, { id: 'in_progress', option_ids: ['o2'] }, { id: 'complete', option_ids: ['o3'] }],
+              default: 'o1',
+            },
+          } as Schema['properties'][number],
+        ],
+      };
+      const view = { id: 'v1', name: '', type, group_by: { property: 'st', by: 'group' } };
+      const grouped = (id: string, st: string, group: string) => ({ ...row(id, { st }), group });
+      const query = vi.fn(async () => page([grouped('r1', 'o3', 'complete'), grouped('r2', 'o3', 'complete'), grouped('r3', 'o3', 'complete'), grouped('r4', 'o1', 'to_do')]));
+      const answer = deferred<{ rows: DbRow[] }>();
+      const { store } = harness({ query, database: vi.fn(async () => ({ ...info([view] as never), schema: STATUS })), move: vi.fn(() => answer.promise) });
+      store.start();
+      await flush();
+      const shown = () => store.getState().rows.map((r) => `${r.id}:${(r as { group?: string }).group}:${r.values.st}`);
+      // First in its own group, as the table and the gallery send it (moveKey keys).
+      void store.moveRows([{ id: 'r3', before: 'r1', group: { property: 'st', from: 'group:complete', to: 'group:complete' } }]);
+      expect(shown()).toEqual(['r3:complete:o3', 'r1:complete:o3', 'r2:complete:o3', 'r4:to_do:o1']);
+      // Across groups: the entry joins the bare-keyed group with that group's first option.
+      void store.moveRows([{ id: 'r4', before: 'r3', group: { property: 'st', from: 'group:to_do', to: 'group:complete' } }]);
+      expect(shown()).toEqual(['r4:complete:o3', 'r3:complete:o3', 'r1:complete:o3', 'r2:complete:o3']);
+      answer.resolve({ rows: [] });
+    });
+  }
+
   it('a successful move keeps the new order and value', async () => {
     const move = vi.fn(async () => ({ rows: [{ ...row('r3', { sel: 'a' }), props_edited_at: 200 }] }));
     const query = vi.fn(async () => page([row('r1', { sel: 'a' }), row('r2', { sel: 'a' }), row('r3', { sel: 'b' })]));
