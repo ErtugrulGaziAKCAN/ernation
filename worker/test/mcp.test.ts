@@ -741,6 +741,27 @@ describe('databases (Plan 4 Task 8)', () => {
     expect(await refused(memberToken, 'update-database', { id: gorevler(), changes: [{ rename: { property: 'Yok', name: 'x' } }] })).toBe('property_not_found');
   });
 
+  it('update-database change_type passes relation.two_way: into a two-way relation, then back to one-way (Task 9b)', async () => {
+    const hedef = await ok(memberToken, 'create-database', { parent: { type: 'teamspace', id: genel }, title: 'Hedefler' });
+    const notlar = await ok(memberToken, 'create-database', { parent: { type: 'teamspace', id: genel }, title: 'Not defteri', properties: [{ name: 'Bağ', type: 'rich_text' }] });
+    const on = await ok(memberToken, 'update-database', {
+      id: notlar.page.id,
+      changes: [{ change_type: { property: 'Bağ', type: 'relation', relation: { database: hedef.page.id, two_way: true } } }],
+    });
+    expect(on.properties.find((p: { name: string }) => p.name === 'Bağ')).toMatchObject({ type: 'relation', relation: { database: hedef.page.id, two_way: true } });
+    const other = await ok(memberToken, 'fetch', { id: hedef.page.id });
+    expect(other.properties.find((p: { type: string }) => p.type === 'relation')).toMatchObject({ name: 'Not defteri', relation: { database: notlar.page.id, two_way: true } });
+    // false on the same relation removes the other side (and its values), as switching off does.
+    const off = await ok(memberToken, 'update-database', {
+      id: notlar.page.id,
+      changes: [{ change_type: { property: 'Bağ', type: 'relation', relation: { database: hedef.page.id, two_way: false } } }],
+    });
+    expect(off.properties.find((p: { name: string }) => p.name === 'Bağ')).toMatchObject({ relation: { two_way: false } });
+    expect((await ok(memberToken, 'fetch', { id: hedef.page.id })).properties.map((p: { type: string }) => p.type)).toEqual(['title']);
+    // Only a relation is two-way.
+    expect(await refused(memberToken, 'update-database', { id: notlar.page.id, changes: [{ change_type: { property: 'Bağ', type: 'number', relation: { database: hedef.page.id, two_way: true } } }] })).toBe('invalid_request');
+  });
+
   it('update-page properties with a stale properties_if_unchanged_since → page_conflict with current_properties and properties_edited_at', async () => {
     const [r] = await newRows(memberToken, [{ title: 'Çakışma', properties: { Etiketler: ['acil'] } }]);
     const first = await ok(memberToken, 'fetch', { id: r!.id });

@@ -719,7 +719,7 @@ const PROPERTY_FIELDS = {
   relation: z
     .object({ database: PAGE_ID, two_way: z.boolean().optional(), limit: z.literal(1).nullable().optional() })
     .optional()
-    .describe('relation: the related database; two_way adds the other side there. / İlişki.'),
+    .describe('relation: the related database; two_way adds the other side there (in change_type, false removes it and its values). / İlişki.'),
   rollup: z
     .object({ relation: PROPERTY_NAME, property: PROPERTY_NAME, function: z.enum(ROLLUP_FUNCTIONS) })
     .optional()
@@ -831,8 +831,9 @@ function opOf(st: SchemaState, c: Change, ids: Ids): Record<string, unknown> {
   if ('rename' in c) return { op: 'update', id: propByName(st.schema, c.rename.property).id, name: c.rename.name };
   if ('change_type' in c) {
     const { property, ...rest } = c.change_type;
-    const { type, config } = propertyInput(st, rest, ids);
-    return { op: 'change_type', id: propByName(st.schema, property).id, type, config };
+    const { type, config, two_way } = propertyInput(st, rest, ids);
+    // relation.two_way: true makes the other side there (filled from the links), false removes it and its values (Task 9b).
+    return { op: 'change_type', id: propByName(st.schema, property).id, type, config, ...(two_way !== undefined ? { two_way } : {}) };
   }
   if ('delete' in c) return { op: 'delete', id: propByName(st.schema, c.delete).id };
   if ('add_options' in c) {
