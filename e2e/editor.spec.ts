@@ -198,7 +198,9 @@ test('unsynced edits: leaving asks in the app, closing asks in the browser, and 
   await expect
     .poll(() => third.evaluate(async (page) => (await indexedDB.databases()).map((d) => d.name ?? '').filter((n) => n.endsWith(page)), id), { timeout: 10_000 })
     .toEqual([]);
-  expect(await third.evaluate(() => Object.keys(localStorage).filter((k) => k.startsWith('ern.unsynced.')))).toEqual([]);
+  await expect
+    .poll(() => third.evaluate(() => Object.keys(localStorage).filter((k) => k.startsWith('ern.unsynced.'))), { timeout: 10_000 })
+    .toEqual([]);
   await third.close();
 });
 
