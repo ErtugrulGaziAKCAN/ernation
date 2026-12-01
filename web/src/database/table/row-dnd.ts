@@ -4,7 +4,8 @@ import type { Item } from './virtual-rows';
 // Dragging a table row by its handle (Plan 5 Task 5, `edit_content`): where it lands. The upper
 // half of a row places it before that row, the lower half after; a group header places it first in
 // that group. `after` is the row before it in its group (database order within a group is the
-// view's order there; null: first); in a grouped view the move names the dragged entry's group
+// view's order there; null: first, which with the move's group is first of THAT group, the other
+// rows staying where they are, P5-R76); in a grouped view the move names the dragged entry's group
 // (`RowMove.group`, `from` = `to` within it), and a drop into another group changes the grouped
 // property (Task 2 `groupChange` on the server). A sorted view refuses: its rows follow the
 // sort (the table says "Sıralama açıkken satırlar elle taşınamaz.").

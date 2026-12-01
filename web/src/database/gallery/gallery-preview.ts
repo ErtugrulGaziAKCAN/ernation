@@ -1,4 +1,5 @@
 import type { Block, FullView, Schema } from '@ernation/shared';
+import { useEffect, useState } from 'react';
 import type { DbRow, PagePreview } from '../../api';
 import { mediaSrc } from '../../editor/media-url';
 import { coverImage, coverStyle } from '../../page/covers';
@@ -15,9 +16,20 @@ import { coverImage, coverStyle } from '../../page/covers';
 export type PreviewSource = { kind: 'image'; url: string } | { kind: 'fill'; background: string } | { kind: 'content'; pageId: string } | null;
 
 const IMAGE = /\.(png|jpe?g|gif|webp|avif|bmp|svg)$/i;
+/** A last path part with an extension (a file that names its type). */
+const EXTENSION = /\.[a-z0-9]{1,8}$/i;
 
-/** A file value's name or address says it is an image. */
-const isImage = (f: { name: string; url: string }) => IMAGE.test(f.name) || IMAGE.test(f.url.split(/[?#]/)[0] ?? '');
+/**
+ * A file value that may be an image: its name or address says so, or an https address names no
+ * type at all (a CDN link, review M7: tried; the card hides an image that does not load).
+ */
+function isImage(f: { name: string; url: string }): boolean {
+  const path = f.url.split(/[?#]/)[0] ?? '';
+  if (IMAGE.test(f.name) || IMAGE.test(path)) return true;
+  if (!f.url.startsWith('https://')) return false;
+  const last = path.split('/').at(-1) ?? '';
+  return !EXTENSION.test(f.name) && !EXTENSION.test(last);
+}
 
 export function galleryPreviewSrc(row: DbRow, settings: Pick<FullView['gallery'], 'preview' | 'files_property'>, schema: Pick<Schema, 'properties'>): PreviewSource {
   switch (settings.preview) {
@@ -54,6 +66,8 @@ export const PREVIEW_BATCH = 50;
 export const PREVIEW_DELAY_MS = 120;
 /** Previews kept (oldest dropped first). */
 const PREVIEW_KEEP = 1000;
+/** A failed call's pages are asked again only after this long (review M1): not on every scroll, not never. */
+export const PREVIEW_RETRY_MS = 30_000;
 
 export type PreviewCache = {
   /** The cards drawn now: those without a preview for their `edited_at` are asked in the next batch. */
@@ -67,14 +81,17 @@ export type PreviewCache = {
 /**
  * Card previews read in batches: every `want` within PREVIEW_DELAY_MS goes into one POST (calls of
  * PREVIEW_BATCH ids), kept per page and `edited_at`, so a card is read again only once its page
- * changed. A page the answer leaves out (out of reach) keeps an empty preview; a failed call too, so
- * a failing server is not asked again on every scroll (the gallery reads again when opened again).
+ * changed. A page the answer leaves out (out of reach) keeps an empty preview. A failed call keeps
+ * nothing: its pages are asked again by a `want` once PREVIEW_RETRY_MS has passed, so a failing
+ * server is not asked on every scroll and a passing blip does not blank the cards for good.
  */
 export function createPreviewCache(fetch: (ids: string[]) => Promise<{ previews: PagePreview[] }>): PreviewCache {
   const kept = new Map<string, Block[]>();
   /** The `edited_at` each queued or pending page is read for. */
   const queued = new Map<string, number>();
   const pending = new Set<string>();
+  /** Pages of a failed call: when they may be asked again. */
+  const failed = new Map<string, number>();
   const listeners = new Set<() => void>();
   let timer: ReturnType<typeof setTimeout> | null = null;
   let disposed = false;
@@ -97,12 +114,14 @@ export function createPreviewCache(fetch: (ids: string[]) => Promise<{ previews:
       void fetch(part.map(([id]) => id))
         .then(
           (r) => new Map(r.previews.map((p) => [p.id, p.blocks])),
-          () => new Map<string, Block[]>(),
+          () => null,
         )
         .then((got) => {
+          const retryAt = Date.now() + PREVIEW_RETRY_MS;
           for (const [id, at] of part) {
             pending.delete(key(id, at));
-            keep(key(id, at), Array.isArray(got.get(id)) ? got.get(id)! : []);
+            if (got === null) failed.set(key(id, at), retryAt);
+            else keep(key(id, at), Array.isArray(got.get(id)) ? got.get(id)! : []);
           }
           if (!disposed) emit();
         });
@@ -113,7 +132,8 @@ export function createPreviewCache(fetch: (ids: string[]) => Promise<{ previews:
       if (disposed) return;
       for (const c of cards) {
         const k = key(c.id, c.edited_at);
-        if (kept.has(k) || pending.has(k)) continue;
+        if (kept.has(k) || pending.has(k) || (failed.get(k) ?? 0) > Date.now()) continue;
+        failed.delete(k);
         queued.set(c.id, c.edited_at);
       }
       if (queued.size === 0) return;
@@ -131,4 +151,25 @@ export function createPreviewCache(fetch: (ids: string[]) => Promise<{ previews:
       listeners.clear();
     },
   };
+}
+
+/**
+ * A previews cache for as long as the component is mounted: made in an effect and disposed in its
+ * cleanup, so React StrictMode's replay (mount, cleanup, mount) ends with a live cache rather than
+ * a disposed one that never asks (review I2). Null until the first effect ran; a change of it
+ * redraws, and so does every answer.
+ */
+export function usePreviewCache(fetch: (ids: string[]) => Promise<{ previews: PagePreview[] }>): PreviewCache | null {
+  const [cache, setCache] = useState<PreviewCache | null>(null);
+  const [, setTick] = useState(0);
+  useEffect(() => {
+    const made = createPreviewCache(fetch);
+    const off = made.subscribe(() => setTick((t) => t + 1));
+    setCache(made);
+    return () => {
+      off();
+      made.dispose();
+    };
+  }, [fetch]);
+  return cache;
 }

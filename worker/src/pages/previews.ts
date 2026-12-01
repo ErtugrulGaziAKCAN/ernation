@@ -10,8 +10,10 @@ import type { AppEnv } from '../env';
 // one D1 call. The rank is checked in SQL (`rankOnPageSql > 0`, live pages only): a page the caller
 // cannot see, an unknown id and a page in the trash are simply absent, never an error, so the
 // answer tells nothing about pages out of reach. Only top-level blocks are read (json_each, at most
-// PREVIEW_BLOCKS); nested blocks are left out, a column list gives its columns' blocks. Mentions
-// stay as stored: the web app resolves them as the editor does (a page out of reach is masked).
+// PREVIEW_BLOCKS, at most PAGE_READ bytes in D1); nested blocks are left out, a column list gives
+// its columns' blocks; page references keep their ids but not their stored labels: the web app
+// names them as the editor does (a page out of reach is masked). Task 6 owns this endpoint; this
+// copy goes when Task 6 merges (P5-R74).
 
 /** Ids in one call. */
 export const MAX_PREVIEW_IDS = 50;
@@ -19,6 +21,13 @@ export const MAX_PREVIEW_IDS = 50;
 export const PREVIEW_BYTES = 2048;
 /** Top-level blocks read per page (the budget ends long before on any real page). */
 const PREVIEW_BLOCKS = 24;
+/**
+ * What D1 hands over per page (review I4): the first blocks while their JSON adds up to this many
+ * bytes, and a first block alone up to FIRST_BLOCK_READ (shortened here); a longer first block
+ * gives no preview. So one call of 50 pages reads at most 50 × FIRST_BLOCK_READ into the Worker.
+ */
+const PAGE_READ = 8192;
+const FIRST_BLOCK_READ = 16384;
 /** A request body: 50 ids of 36 characters with their quotes and commas. */
 const MAX_BODY = 4096;
 
@@ -26,10 +35,24 @@ export type PagePreview = { id: string; blocks: Block[] };
 
 const bytes = (v: unknown) => new TextEncoder().encode(JSON.stringify(v)).byteLength;
 
+/**
+ * A block as a preview holds it: without the stored labels of page references (a page mention's,
+ * a page link's, a subpage's: the web app names them from what the reader can see, review M8).
+ */
+function unlabelled(block: Block): Block {
+  const props = (block.type === 'subpage' || block.type === 'pageLink') && block.props ? (({ label: _label, ...rest }) => rest)(block.props as Record<string, unknown>) : block.props;
+  const content = Array.isArray(block.content)
+    ? (block.content as { type: string; props?: Record<string, unknown> }[]).map((c) =>
+        c.type === 'mention' && c.props?.kind === 'page' ? { ...c, props: (({ label: _label, ...rest }) => rest)(c.props) } : c,
+      )
+    : block.content;
+  return { ...block, props, content, children: [] } as Block;
+}
+
 /** A block without its children (a column list: its columns' top blocks instead, in order). */
 function flat(block: Block): Block[] {
-  if (block.type === 'columnList') return (block.children ?? []).flatMap((col) => (col.children ?? []).map((b) => ({ ...b, children: [] })));
-  return [{ ...block, children: [] }];
+  if (block.type === 'columnList') return (block.children ?? []).flatMap((col) => (col.children ?? []).map(unlabelled));
+  return [unlabelled(block)];
 }
 
 /** `block` with its inline text cut so its JSON fits in `room` bytes (a single block longer than the whole preview). */
@@ -79,8 +102,10 @@ export async function previewsBody(db: D1Database, me: { id: string }, ids: stri
     .prepare(
       `SELECT p.id AS id,
          (SELECT json_group_array(json(b.value)) FROM (
-            SELECT value FROM json_each(CASE WHEN json_valid(p.content_json) THEN p.content_json ELSE '[]' END)
-            ORDER BY CAST(key AS INTEGER) LIMIT ${PREVIEW_BLOCKS}) b) AS blocks
+            SELECT value, key, SUM(length(value)) OVER (ORDER BY CAST(key AS INTEGER)) AS run
+            FROM json_each(CASE WHEN json_valid(p.content_json) THEN p.content_json ELSE '[]' END)
+            ORDER BY CAST(key AS INTEGER) LIMIT ${PREVIEW_BLOCKS}) b
+          WHERE b.run <= ${PAGE_READ} OR (b.key = 0 AND length(b.value) <= ${FIRST_BLOCK_READ})) AS blocks
        FROM pages p
        WHERE p.id IN (SELECT value FROM json_each(?1)) AND p.trashed_at IS NULL AND p.kind <> 'database'
          AND ${rankOnPageSql('p', '?2')} > 0`,

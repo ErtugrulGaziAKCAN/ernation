@@ -1,8 +1,9 @@
 import type { Block, PropertyDef } from '@ernation/shared';
 import { FileText } from 'lucide-react';
-import { useState, type KeyboardEvent, type PointerEvent, type ReactNode } from 'react';
+import { useState, type KeyboardEvent, type MouseEvent, type PointerEvent, type ReactNode } from 'react';
 import type { DbRow } from '../../api';
 import { mediaSrc } from '../../editor/media-url';
+import { currentPlatform } from '../../editor/shortcuts';
 import { useLocale, useT } from '../../i18n';
 import { PageIcon } from '../../page/PageIcon';
 import { useTree } from '../../shell/tree-store';
@@ -13,13 +14,17 @@ import type { PreviewSource } from './gallery-preview';
 // One gallery card (Plan 5 Task 12): the preview on top (gallery-preview.ts; `fit` draws the whole
 // image, else it fills the preview), then the page's icon and name (unless the view hides it) and
 // the view's shown properties, one line each, read-only, as the table draws them (cells/: masked
-// values stay masked, people are named only when the reader may list them). The card is a list
-// item with a tab stop; the gallery handles its click, keys and drag (Gallery.tsx). Its height is
-// fixed by the gallery (every card of a view the same), so the grid's rows are virtual.
+// values stay masked, people are named only when the reader may list them). The card is a link to
+// the row's page inside a list item, named by the page's name even when the card hides it (review
+// I6), so ⌘/Ctrl-click and the middle button open it in a new tab (M6); the gallery handles its
+// plain click, keys and drag (Gallery.tsx). Its height is fixed by the gallery (every card of a
+// view the same), so the grid's rows are virtual.
 
 export type GalleryCardProps = {
   row: DbRow;
   itemKey: string;
+  /** The row page's address (the link's). */
+  href: string;
   /** The view's shown properties other than the title, in its order. */
   properties: PropertyDef[];
   ctx: CellCtx;
@@ -35,10 +40,14 @@ export type GalleryCardProps = {
   drop: 'before' | 'after' | null;
   /** The card can be dragged (shown in its accessible description). */
   movable: boolean;
-  onClick(): void;
-  onKeyDown(e: KeyboardEvent<HTMLDivElement>): void;
-  onPointerDown?(e: PointerEvent<HTMLDivElement>): void;
+  /** A click on the card: the gallery opens a plain click itself and leaves a new-tab click to the link. */
+  onOpen(e: MouseEvent<HTMLAnchorElement>): void;
+  onKeyDown(e: KeyboardEvent<HTMLAnchorElement>): void;
+  onPointerDown?(e: PointerEvent<HTMLAnchorElement>): void;
 };
+
+/** The card's move keys on this platform (⌘⇧ on a Mac, Ctrl+Shift elsewhere). */
+const moveKeys = () => (currentPlatform() === 'mac' ? 'Meta+Shift+ArrowLeft Meta+Shift+ArrowRight' : 'Control+Shift+ArrowLeft Control+Shift+ArrowRight');
 
 export function GalleryCard(props: GalleryCardProps) {
   const m = useT();
@@ -46,46 +55,47 @@ export function GalleryCard(props: GalleryCardProps) {
   const title = row.title || m.untitled;
   const classes = ['gallery-card', props.dragging ? 'dragging' : '', props.drop ? `drop-${props.drop}` : ''].filter(Boolean).join(' ');
   return (
-    <div
-      role="listitem"
-      tabIndex={0}
-      className={classes}
-      style={{ height: props.height }}
-      data-testid="gallery-card"
-      data-card={row.id}
-      data-key={props.itemKey}
-      aria-keyshortcuts={props.movable ? 'Meta+Shift+ArrowLeft Meta+Shift+ArrowRight Control+Shift+ArrowLeft Control+Shift+ArrowRight' : undefined}
-      title={props.movable ? m.database.galleryView.moveCard : undefined}
-      onClick={props.onClick}
-      onKeyDown={props.onKeyDown}
-      onPointerDown={props.onPointerDown}
-    >
-      {props.previewHeight > 0 && (
-        <div className={`gallery-card-preview${props.fit ? ' fit' : ''}`} style={{ height: props.previewHeight }} data-testid="gallery-preview" data-kind={props.source?.kind ?? 'none'}>
-          <PreviewBody source={props.source} blocks={props.blocks} height={props.previewHeight} />
-        </div>
-      )}
-      <div className="gallery-card-body">
-        {props.showTitle && (
-          <div className="gallery-card-title" data-testid="gallery-card-title">
-            {row.icon && (
-              <span className="gallery-card-icon">
-                <PageIcon icon={row.icon} size={16} hidden fallback={<FileText size={16} aria-hidden />} />
-              </span>
-            )}
-            <span className="gallery-card-name">{title}</span>
+    <div role="listitem" className="gallery-item" style={{ height: props.height }}>
+      <a
+        href={props.href}
+        className={classes}
+        draggable={false}
+        data-testid="gallery-card"
+        data-card={row.id}
+        data-key={props.itemKey}
+        aria-label={title}
+        aria-keyshortcuts={props.movable ? moveKeys() : undefined}
+        onClick={props.onOpen}
+        onKeyDown={props.onKeyDown}
+        onPointerDown={props.onPointerDown}
+      >
+        {props.previewHeight > 0 && (
+          <div className={`gallery-card-preview${props.fit ? ' fit' : ''}`} style={{ height: props.previewHeight }} data-testid="gallery-preview" data-kind={props.source?.kind ?? 'none'}>
+            <PreviewBody source={props.source} blocks={props.blocks} height={props.previewHeight} />
           </div>
         )}
-        {props.properties.map((p) => {
-          const view = cellView(p, row, props.ctx);
-          if (view.kind === 'empty') return null;
-          return (
-            <div key={p.id} className="gallery-card-prop" data-testid="gallery-card-prop" data-property={p.id}>
-              <CellContent view={view} place="table" links={false} label={p.name} />
+        <div className="gallery-card-body">
+          {props.showTitle && (
+            <div className="gallery-card-title" data-testid="gallery-card-title">
+              {row.icon && (
+                <span className="gallery-card-icon">
+                  <PageIcon icon={row.icon} size={16} hidden fallback={<FileText size={16} aria-hidden />} />
+                </span>
+              )}
+              <span className="gallery-card-name">{title}</span>
             </div>
-          );
-        })}
-      </div>
+          )}
+          {props.properties.map((p) => {
+            const view = cellView(p, row, props.ctx);
+            if (view.kind === 'empty') return null;
+            return (
+              <div key={p.id} className="gallery-card-prop" data-testid="gallery-card-prop" data-property={p.id}>
+                <CellContent view={view} place="table" links={false} label={p.name} />
+              </div>
+            );
+          })}
+        </div>
+      </a>
     </div>
   );
 }
@@ -122,10 +132,14 @@ type Inline = { type: string; text?: string; content?: unknown; props?: Record<s
  * as the preview holds; headings, text, lists and quotes; mentions as the editor draws them.
  */
 function ContentPreview({ blocks, lines }: { blocks: Block[]; lines: number }) {
-  const shown = blocks.flatMap((b) => {
-    const line = previewLine(b);
-    return line ? [{ key: b.id, line }] : [];
-  });
+  const shown: { key: string; line: { kind: string; body: ReactNode } }[] = [];
+  // A numbered list counts its items as the page does; any other block restarts it.
+  let number = 0;
+  for (const b of flatColumns(blocks)) {
+    number = b.type === 'numberedListItem' ? number + 1 : 0;
+    const line = previewLine(b, number);
+    if (line) shown.push({ key: b.id, line });
+  }
   if (shown.length === 0) return null;
   return (
     <div className="gallery-content" data-testid="gallery-content" aria-hidden>
@@ -138,7 +152,12 @@ function ContentPreview({ blocks, lines }: { blocks: Block[]; lines: number }) {
   );
 }
 
-function previewLine(block: Block): { kind: string; body: ReactNode } | null {
+/** A column list as its columns' blocks, in order (review M5: a page that starts with columns still has a preview). */
+function flatColumns(blocks: readonly Block[]): Block[] {
+  return blocks.flatMap((b) => (b.type === 'columnList' ? (b.children ?? []).flatMap((col) => col.children ?? []) : [b]));
+}
+
+function previewLine(block: Block, number: number): { kind: string; body: ReactNode } | null {
   const props = block.props as Record<string, unknown>;
   const text = <InlineText content={block.content} />;
   switch (block.type) {
@@ -147,7 +166,7 @@ function previewLine(block: Block): { kind: string; body: ReactNode } | null {
     case 'bulletListItem':
       return { kind: 'li', body: <>• {text}</> };
     case 'numberedListItem':
-      return { kind: 'li', body: <>– {text}</> };
+      return { kind: 'li', body: <>{number}. {text}</> };
     case 'checkListItem':
       return { kind: 'li', body: <>{props.checked ? '☑' : '☐'} {text}</> };
     case 'quote':

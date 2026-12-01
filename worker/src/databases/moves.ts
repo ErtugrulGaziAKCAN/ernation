@@ -1,5 +1,6 @@
 import {
   betweenRandom,
+  firstOfGroups,
   groupChange,
   isObj,
   isPositionKey,
@@ -169,7 +170,7 @@ export function moveRows(ctx: RowsCtx, by: Caller, dbId: string, raw: unknown): 
     for (const m of moves) {
       const row: CachedRow | undefined = txn.staged.get(m.id)?.row ?? db.rows.get(m.id);
       if (!row) return refuse(404, 'page_not_found');
-      const position = positionAfter(keys, m);
+      const position = placeOf(keys, m, row, changesOf(m).map((g) => ({ prop: draft.prop(g.property), to: g.to })), (id, prop) => (txn.staged.get(id)?.row ?? db.rows.get(id))?.values[prop.id]);
       keys.set(m.id, position);
       // The (sub-)grouped values; a second change of the same property starts from the first's result.
       const input: Record<string, unknown> = {};
@@ -222,6 +223,33 @@ export function moveRows(ctx: RowsCtx, by: Caller, dbId: string, raw: unknown): 
 function relationIds(row: CachedRow, prop: PropertyDef): string[] {
   const v = row.values[prop.id];
   return Array.isArray(v) ? v.filter((x): x is string => typeof x === 'string') : [];
+}
+
+/**
+ * The moved row's new key. `after: null` with a group change goes first of the target group(s) in
+ * database order (P5-R76): before the first row the writer can see whose values put it in every
+ * target group (`firstOfGroups`), so no other row moves; the only row of its group keeps its key.
+ * Without a group, or for a group the values cannot tell (dates, numbers, text, formulas), before
+ * every row, as before.
+ */
+function placeOf(
+  keys: Map<string, string>,
+  m: RowMove,
+  row: CachedRow,
+  targets: { prop: PropertyDef | undefined; to: string | null }[],
+  valueOf: (id: string, prop: PropertyDef) => unknown,
+): string {
+  if (m.after !== null || targets.length === 0 || targets.some((t) => !t.prop)) return positionAfter(keys, m);
+  const others = [...keys.keys()].filter((id) => id !== m.id);
+  const inTo = firstOfGroups(targets as { prop: PropertyDef; to: string | null }[], others, valueOf);
+  if (inTo === null) return positionAfter(keys, m);
+  if (inTo.length === 0) return keys.get(m.id) ?? row.position;
+  const first = inTo.reduce((a, b) => (keys.get(b)! < keys.get(a)! ? b : a));
+  const firstKey = keys.get(first)!;
+  // The row just before that first one (the moved row left out): the move goes after it.
+  let prev: string | null = null;
+  for (const id of others) if (keys.get(id)! < firstKey && (prev === null || keys.get(id)! > keys.get(prev)!)) prev = id;
+  return positionAfter(keys, { ...m, after: prev });
 }
 
 /**

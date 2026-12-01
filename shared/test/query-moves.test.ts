@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { PropertyDef } from '../src/database';
-import { groupChange } from '../src/query';
+import { firstOfGroups, groupChange, inGroup } from '../src/query';
 import { PROPS, USERS } from './fixtures/database';
 
 // Row moves across groups (Plan 5 Task 2, F23): the value a move writes so that the row lands in
@@ -67,5 +67,39 @@ describe('groupChange', () => {
     for (const p of [PROPS.formula, PROPS.created_time, PROPS.date, PROPS.rich_text, PROPS.title, PROPS.number, PROPS.rollup, PROPS.created_by, PROPS.unique_id, PROPS.url] as PropertyDef[]) {
       expect(groupChange(p, undefined, null, null, 'x'), p.type).toEqual(NOT_WRITABLE);
     }
+  });
+});
+
+// "First of a group" (P5-R76): a move with `after: null` and a group goes before the first row of
+// that group, so the rows a move can write tell their groups from their values.
+describe('inGroup', () => {
+  it('tells the groups of the properties a move can write', () => {
+    expect(inGroup(PROPS.select, undefined, 'opt-orta', 'opt-orta')).toBe(true);
+    expect(inGroup(PROPS.select, undefined, 'opt-orta', 'opt-dusu')).toBe(false);
+    expect(inGroup(PROPS.select, undefined, null, '')).toBe(true);
+    expect(inGroup(PROPS.status, 'option', 'st-basla', 'st-basla')).toBe(true);
+    // A status grouped by its groups: the option's group.
+    expect(inGroup(PROPS.status, 'group', 'st-iptal', 'group:complete')).toBe(true);
+    expect(inGroup(PROPS.status, undefined, 'st-basla', 'group:complete')).toBe(false);
+    expect(inGroup(PROPS.multi_select, undefined, ['a', 'b'], 'b')).toBe(true);
+    expect(inGroup(PROPS.multi_select, undefined, [], null)).toBe(true);
+    expect(inGroup(PROPS.people, undefined, ['u1'], 'u2')).toBe(false);
+    expect(inGroup(PROPS.relation, undefined, ['p1', { hidden: 1 }], 'p1')).toBe(true);
+    expect(inGroup(PROPS.checkbox, undefined, true, 'true')).toBe(true);
+    expect(inGroup(PROPS.checkbox, undefined, undefined, 'false')).toBe(true);
+    // A date or number group is the query's to tell.
+    expect(inGroup(PROPS.number, undefined, 5, '0')).toBeNull();
+  });
+
+  it('firstOfGroups keeps the rows in every target group, or null when one cannot be told', () => {
+    const rows = [
+      { id: 'a', v: { [PROPS.select.id]: 'opt-orta', [PROPS.checkbox.id]: true } },
+      { id: 'b', v: { [PROPS.select.id]: 'opt-dusu', [PROPS.checkbox.id]: true } },
+      { id: 'c', v: { [PROPS.select.id]: 'opt-orta', [PROPS.checkbox.id]: false } },
+    ];
+    const valueOf = (r: (typeof rows)[number], p: PropertyDef) => r.v[p.id];
+    expect(firstOfGroups([{ prop: PROPS.select, to: 'opt-orta' }], rows, valueOf)!.map((r) => r.id)).toEqual(['a', 'c']);
+    expect(firstOfGroups([{ prop: PROPS.select, to: 'opt-orta' }, { prop: PROPS.checkbox, to: 'true' }], rows, valueOf)!.map((r) => r.id)).toEqual(['a']);
+    expect(firstOfGroups([{ prop: PROPS.number, to: '0' }], rows, valueOf)).toBeNull();
   });
 });

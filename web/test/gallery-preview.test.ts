@@ -1,7 +1,7 @@
 import type { Block, PropertyDef, Schema } from '@ernation/shared';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { DbRow, PagePreview } from '../src/api';
-import { createPreviewCache, galleryPreviewSrc } from '../src/database/gallery/gallery-preview';
+import { createPreviewCache, galleryPreviewSrc, PREVIEW_DELAY_MS, PREVIEW_RETRY_MS } from '../src/database/gallery/gallery-preview';
 
 // The gallery's card previews (Plan 5 Task 12, F12): what a card shows above its title, and one
 // batched previews request for the cards of a window.
@@ -32,6 +32,9 @@ describe('galleryPreviewSrc', () => {
     expect(galleryPreviewSrc(r, { preview: 'files', files_property: null }, schema)).toEqual({ kind: 'image', url: `/api/files/${P}/${P}` });
     expect(galleryPreviewSrc(r, { preview: 'files', files_property: 'foto' }, schema)).toEqual({ kind: 'image', url: 'https://ornek.test/b.webp' });
     expect(galleryPreviewSrc(row({ values: { ek: [{ name: 'a.pdf', url: 'https://ornek.test/a.pdf' }] } }), { preview: 'files', files_property: null }, schema)).toBeNull();
+    // An https address without an extension may be an image (a CDN link): tried, and hidden if it is not one (review M7).
+    expect(galleryPreviewSrc(row({ values: { ek: [{ name: 'kapak', url: 'https://cdn.ornek.test/i/8f3a' }] } }), { preview: 'files', files_property: null }, schema)).toEqual({ kind: 'image', url: 'https://cdn.ornek.test/i/8f3a' });
+    expect(galleryPreviewSrc(row({ values: { ek: [{ name: 'notlar.txt', url: 'https://cdn.ornek.test/notlar.txt' }] } }), { preview: 'files', files_property: null }, schema)).toBeNull();
     // A masked or odd value shows nothing.
     expect(galleryPreviewSrc(row({ values: { ek: { restricted: true } } }), { preview: 'files', files_property: null }, schema)).toBeNull();
   });
@@ -74,6 +77,36 @@ describe('createPreviewCache', () => {
     cache.want([{ id: 'p0', edited_at: 2 }, ...ids(60, 100)]);
     await vi.runAllTimersAsync();
     expect(calls.slice(1).map((c) => c.length)).toEqual([50, 11]);
+    cache.dispose();
+  });
+});
+
+describe('createPreviewCache after a failed call (review M1)', () => {
+  beforeEach(() => vi.useFakeTimers());
+  afterEach(() => vi.useRealTimers());
+
+  it('leaves the cards unread and asks again once PREVIEW_RETRY_MS has passed, not on every scroll', async () => {
+    let fail = true;
+    const fetch = vi.fn(async (list: string[]) => {
+      if (fail) throw new Error('503');
+      return { previews: list.map((id): PagePreview => ({ id, blocks: [] })) };
+    });
+    const cache = createPreviewCache(fetch);
+    cache.want([{ id: 'a', edited_at: 1 }]);
+    await vi.runOnlyPendingTimersAsync();
+    expect(fetch).toHaveBeenCalledTimes(1);
+    expect(cache.get('a', 1)).toBeUndefined();
+    // Scrolling right after: not asked again.
+    cache.want([{ id: 'a', edited_at: 1 }]);
+    await vi.advanceTimersByTimeAsync(PREVIEW_DELAY_MS * 2);
+    expect(fetch).toHaveBeenCalledTimes(1);
+    // After the back-off: asked again, and kept.
+    fail = false;
+    await vi.advanceTimersByTimeAsync(PREVIEW_RETRY_MS);
+    cache.want([{ id: 'a', edited_at: 1 }]);
+    await vi.advanceTimersByTimeAsync(PREVIEW_DELAY_MS * 2);
+    expect(fetch).toHaveBeenCalledTimes(2);
+    expect(cache.get('a', 1)).toEqual([]);
     cache.dispose();
   });
 });

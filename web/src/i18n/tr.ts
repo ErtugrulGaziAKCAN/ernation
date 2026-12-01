@@ -1303,8 +1303,6 @@ export const tr = {
       showTitle: 'Sayfa adını göster',
       empty: 'Bu galeride henüz sayfa yok.',
       /** Accessible names and hints (ours). */
-      cards: 'Kartlar',
-      moveCard: 'Sürükleyerek ya da ⌘/Ctrl+Shift+←/→ ile taşı',
       moved: (title: string, n: number) => `“${title}” ${n}. sıraya taşındı`,
     },
     /** A database's version history (Plan 4 Task 11, parity §2.17). */

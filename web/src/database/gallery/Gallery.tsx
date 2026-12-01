@@ -2,20 +2,22 @@ import { groupChange, STATUS_GROUP_PREFIX, type GroupBy, type PropertyDef, type 
 import { Plus } from 'lucide-react';
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type KeyboardEvent, type PointerEvent as ReactPointerEvent, type ReactNode } from 'react';
 import { api } from '../../api';
+import { pagePath } from '../../router';
 import { currentPlatform } from '../../editor/shortcuts';
 import { errorText, useLocale, useT } from '../../i18n';
 import { toast } from '../../ui/toast';
 import type { CellCtx } from '../cells';
-import { PAGE_SIZE, type DbState, type DbStore } from '../db-store';
+import type { DbState, DbStore } from '../db-store';
 import { rowEditable } from '../Table';
 import { scrollParent } from '../table/layout';
 import { GroupHead, useStoredSet, type GroupNaming } from '../table/TableGroups';
-import { flatten, loadAction, windowOf, type Item } from '../table/virtual-rows';
+import { unloadedOf, useStoreWindow } from '../table/use-store-window';
+import { flatten, windowOf, type Item } from '../table/virtual-rows';
 import { groupLabel } from '../views/GroupMenu';
 import { reorderStep } from '../views/ViewTabs';
 import { GalleryCard } from './GalleryCard';
 import { cardRows, columnsFor, GALLERY_GAP, gridDrop, gridStep, PREVIEW_RATIO } from './gallery-layout';
-import { createPreviewCache, galleryPreviewSrc } from './gallery-preview';
+import { galleryPreviewSrc, usePreviewCache } from './gallery-preview';
 import './gallery.css';
 
 // The gallery view (Plan 5 Task 12, parity §2.12 "Galeri"): the view's rows as cards in a
@@ -134,7 +136,7 @@ export function Gallery(props: {
     });
     return out;
   }, [rows, cardHeight, canAddInGroup]);
-  const unloaded = state.gap ? state.gap.size : Math.max(0, state.total - state.rows.length);
+  const unloaded = unloadedOf(state);
 
   // ---- the window: rows of cards near the scroll position ----
   const [win, setWin] = useState({ start: 0, end: 0 });
@@ -178,50 +180,11 @@ export function Gallery(props: {
   const itemStart = starts[start] ?? 0;
   const itemEnd = starts[end] ?? 0;
 
-  // ---- the store: the window (list indexes, F4) and the next page ----
-  const reported = useRef('');
-  useEffect(() => {
-    let lo = Infinity;
-    let hi = -Infinity;
-    for (let i = itemStart; i < itemEnd; i++) {
-      const it = items[i]!;
-      const x = it.kind === 'row' ? it.index : it.kind === 'placeholder' ? it.index : null;
-      if (x === null) continue;
-      lo = Math.min(lo, x);
-      hi = Math.max(hi, x);
-    }
-    if (lo === Infinity) return;
-    const key = `${lo}:${hi}`;
-    if (reported.current === key) return;
-    reported.current = key;
-    store.setWindow(lo, hi);
-  }, [store, items, itemStart, itemEnd]);
-  useEffect(() => {
-    if (state.status !== 'ready') return;
-    const action = loadAction(items, itemStart, itemEnd, {
-      limited: limit !== null,
-      hasMore: state.hasMore,
-      unloaded,
-      busy: state.loadingMore,
-      gap: !!state.gap,
-      total: state.total,
-      held: state.rows.length,
-      stale: state.staleRows.size,
-      pageSize: PAGE_SIZE,
-    });
-    if (action) void (action === 'end' ? store.jumpToEnd() : action === 'more' ? store.loadMore() : store.loadMore(action.group));
-  }, [store, items, itemStart, itemEnd, limit, state.hasMore, state.loadingMore, state.status, state.gap, state.total, state.rows.length, state.staleRows, unloaded]);
+  // ---- the store: the window (list indexes, F4) and the next page (table/use-store-window.ts) ----
+  useStoreWindow(store, state, items, itemStart, itemEnd, limit);
 
   // ---- previews: one batch per window of cards (F12) ----
-  const previews = useMemo(() => createPreviewCache(api.pagePreviews), []);
-  const [, setPreviewTick] = useState(0);
-  useEffect(() => {
-    const off = previews.subscribe(() => setPreviewTick((t) => t + 1));
-    return () => {
-      off();
-      previews.dispose();
-    };
-  }, [previews]);
+  const previews = usePreviewCache(api.pagePreviews);
   useEffect(() => {
     if (g.preview !== 'content') return;
     const cards: { id: string; edited_at: number }[] = [];
@@ -229,7 +192,7 @@ export function Gallery(props: {
       const it = items[i]!;
       if (it.kind === 'row') cards.push({ id: it.row.id, edited_at: it.row.edited_at });
     }
-    if (cards.length) previews.want(cards);
+    if (cards.length) previews?.want(cards);
   }, [previews, g.preview, items, itemStart, itemEnd]);
 
   // ---- groups ----
@@ -264,7 +227,12 @@ export function Gallery(props: {
   const sorted = (state.draft ? state.draft.sorts : view.sorts).length > 0;
   const canMove = (r: Item & { kind: 'row' }) => props.writable && rowEditable(r.row);
   /** The loaded cards of a section, in order. */
-  const sectionIds = (path: string | null) => items.flatMap((i) => (i.kind === 'row' && i.path === path ? [i.row.id] : []));
+  const sections = useMemo(() => {
+    const out = new Map<string | null, string[]>();
+    for (const i of items) if (i.kind === 'row') out.set(i.path, [...(out.get(i.path) ?? []), i.row.id]);
+    return out;
+  }, [items]);
+  const sectionIds = (path: string | null) => sections.get(path) ?? [];
   /**
    * A grouped view's move names the moved entry's own group (`from` = `to` within it; a row in two
    * groups is two entries and the store moves the one dragged, Task 5 re-review I2b); into another
@@ -290,18 +258,28 @@ export function Gallery(props: {
       if (d.path === key && sectionIds(key)[0] === d.id) return null;
       return { mark: { group: key }, move: { after: null, ...(group ? { group } : {}) } };
     }
-    const card = el.closest<HTMLElement>('[data-card]');
-    const at = card ? itemByKey.get(card.dataset.key ?? '') : undefined;
-    if (!card || !at || at.it.kind !== 'row') return null;
+    let card = el.closest<HTMLElement>('[data-card]');
+    // The empty places after a section's last card (a short last row) take the drop after that card (review M2).
+    let pastLast = false;
+    if (!card) {
+      const rowEl = el.closest<HTMLElement>('.gallery-row');
+      const cardsInRow = rowEl ? [...rowEl.querySelectorAll<HTMLElement>('[data-card]')] : [];
+      const last = cardsInRow.at(-1);
+      if (!rowEl || !last || cardsInRow.length >= columns || rowEl.querySelector('[data-testid="gallery-placeholder"]') || x < last.getBoundingClientRect().right) return null;
+      card = last;
+      pastLast = true;
+    }
+    const at = itemByKey.get(card.dataset.key ?? '');
+    if (!at || at.it.kind !== 'row') return null;
     const over = at.it;
     const ids = sectionIds(over.path);
     const rect = card.getBoundingClientRect();
-    const left = x - rect.left < rect.width / 2;
+    const left = !pastLast && x - rect.left < rect.width / 2;
     // Beside rows not loaded yet (a placeholder) the neighbours are unknown: no drop (Task 5 review I4).
     const before = items[at.i - 1];
     if (left && before?.kind === 'placeholder' && before.path === over.path) return null;
     const same = over.path === d.path;
-    const placed = gridDrop(ids, columns, { index: ids.indexOf(over.row.id), offsetX: x - rect.left, width: rect.width }, sorted, same ? d.id : undefined);
+    const placed = gridDrop(ids, columns, pastLast ? { index: ids.length, offsetX: 0, width: rect.width } : { index: ids.indexOf(over.row.id), offsetX: x - rect.left, width: rect.width }, sorted, same ? d.id : undefined);
     if (!placed) return null;
     const group = groupMove(d, over.path);
     return { mark: { key: over.key, side: left ? 'before' : 'after' }, move: { after: placed.after, ...(group ? { group } : {}) } };
@@ -322,7 +300,7 @@ export function Gallery(props: {
     clickBlocked.current = true;
     setTimeout(() => (clickBlocked.current = false), 0);
   };
-  const onCardPointerDown = (e: ReactPointerEvent<HTMLDivElement>, it: Item & { kind: 'row' }) => {
+  const onCardPointerDown = (e: ReactPointerEvent<HTMLAnchorElement>, it: Item & { kind: 'row' }) => {
     if (e.button !== 0 || !canMove(it) || drag.current) return;
     drag.current = { id: it.row.id, key: it.key, path: it.path, ...(it.row.group !== undefined ? { group: it.row.group } : {}), x: e.clientX, y: e.clientY, started: false };
     /** The press no longer drags (a sorted view, Esc): its release only ends it. */
@@ -390,20 +368,36 @@ export function Gallery(props: {
   const refocus = useRef<string | null>(null);
   const [announce, setAnnounce] = useState('');
   const platform = currentPlatform();
-  const onCardKey = (e: KeyboardEvent<HTMLDivElement>, it: Item & { kind: 'row' }) => {
+  /** Arrow keys move the focus to the card beside, above or below (the drawn cards, in reading order; review M6). */
+  const focusStep = (from: HTMLElement, key: string) => {
+    const cards = [...(box.current?.querySelectorAll<HTMLElement>('[data-card]') ?? [])];
+    const at = cards.indexOf(from);
+    const to = key === 'ArrowLeft' ? at - 1 : key === 'ArrowRight' ? at + 1 : key === 'ArrowUp' ? at - columns : at + columns;
+    const next = cards[Math.max(0, Math.min(cards.length - 1, to))];
+    if (next && next !== from) next.focus();
+  };
+  // Enter is the link's own click (Gallery opens it); Space opens the peek.
+  const onCardKey = (e: KeyboardEvent<HTMLAnchorElement>, it: Item & { kind: 'row' }) => {
     if (e.target !== e.currentTarget) return;
-    if (e.key === 'Enter' && !e.metaKey && !e.ctrlKey && !e.altKey && !e.shiftKey) {
-      e.preventDefault();
-      return props.onOpenRow(it.row.id);
-    }
     if (e.key === ' ' && !e.metaKey && !e.ctrlKey && !e.altKey) {
       e.preventDefault();
       return props.onOpenRow(it.row.id, true);
     }
     const step = reorderStep(e, platform, 'ArrowLeft', 'ArrowRight');
-    if (step === 0 || !canMove(it)) return;
+    if (step === 0) {
+      if (['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown'].includes(e.key) && !e.metaKey && !e.ctrlKey && !e.altKey && !e.shiftKey) {
+        e.preventDefault();
+        focusStep(e.currentTarget, e.key);
+      }
+      return;
+    }
+    if (!canMove(it)) return;
     e.preventDefault();
     if (sorted) return toast(mt.sortedNoMove);
+    // Beside rows not loaded yet the neighbour is unknown: no move, as for a drop there (review M3, Task 5's I4).
+    const at0 = itemByKey.get(it.key)?.i ?? -1;
+    const near = step < 0 ? [items[at0 - 1], items[at0 - 2]] : [items[at0 + 1]];
+    if (near.some((x) => x?.kind === 'placeholder' && x.path === it.path)) return;
     const ids = sectionIds(it.path);
     const placed = gridStep(ids, it.row.id, step);
     if (!placed) return;
@@ -456,13 +450,18 @@ export function Gallery(props: {
         previewHeight={previewHeight}
         height={cardHeight}
         source={src}
-        blocks={src?.kind === 'content' ? previews.get(it.row.id, it.row.edited_at) : undefined}
+        blocks={src?.kind === 'content' ? previews?.get(it.row.id, it.row.edited_at) : undefined}
         fit={g.fit_image}
         dragging={dragId === it.row.id}
         drop={mark}
         movable={canMove(it) && !sorted}
-        onClick={() => {
-          if (!clickBlocked.current) props.onOpenRow(it.row.id);
+        href={pagePath(it.row.id)}
+        onOpen={(e) => {
+          // A click that ended a drag opens nothing; ⌘/Ctrl, Shift or Alt click is the link's (a new tab or window).
+          if (clickBlocked.current) return e.preventDefault();
+          if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button !== 0) return;
+          e.preventDefault();
+          props.onOpenRow(it.row.id);
         }}
         onKeyDown={(e) => onCardKey(e, it)}
         onPointerDown={(e) => onCardPointerDown(e, it)}

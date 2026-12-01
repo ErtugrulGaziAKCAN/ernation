@@ -11,7 +11,7 @@ import { AddProperty } from './AddProperty';
 import { writable, type CellCtx } from './cells';
 import { PropertyCell } from './cells/PropertyCell';
 import { clearTyped, typeInto } from './cells/TextCell';
-import { formulaTypesOf, PAGE_SIZE, type DbState, type DbStore } from './db-store';
+import { formulaTypesOf, type DbState, type DbStore } from './db-store';
 import { PropertyMenu, type DbEdit } from './PropertyMenu';
 import { CalcCell } from './table/CalcRow';
 import { cellText, gridMove, keyAction, navKey, pasteValue, seedPickerSearch } from './table/grid-keys';
@@ -19,7 +19,8 @@ import { DEFAULT_SIZES, offsetOf, readSizes, sameSizes, scrollParent, type Table
 import { dropTarget } from './table/row-dnd';
 import { GroupEndRows, GroupHeaderRow, useStoredSet, type GroupNaming } from './table/TableGroups';
 import { ColumnViewItems, PropertyName, TableHeader } from './table/TableHeader';
-import { flatten, heightsOf, loadAction, OVERSCAN, windowOf, type Item } from './table/virtual-rows';
+import { unloadedOf, useStoreWindow } from './table/use-store-window';
+import { flatten, heightsOf, OVERSCAN, windowOf, type Item } from './table/virtual-rows';
 import { reorder, viewProperties } from './views/PropertiesPanel';
 
 export { gridMove, keyAction, type KeyAction } from './table/grid-keys';
@@ -155,7 +156,7 @@ export function Table(props: {
     [state.rows, state.gap, state.total, state.groups, state.subGroups, grouped, subGrouped, collapsed, expanded, subMode, limit],
   );
   const itemByKey = useMemo(() => new Map(items.map((it) => [it.key, it])), [items]);
-  const unloaded = state.gap ? state.gap.size : Math.max(0, state.total - state.rows.length);
+  const unloaded = unloadedOf(state);
 
   // ---- heights and the window ----
   const [rowHeight, setRowHeight] = useState(DEFAULT_SIZES.row);
@@ -238,42 +239,8 @@ export function Table(props: {
     return () => watch.disconnect();
   }, []);
 
-  // ---- the store: the window (list indexes, F4) and the next page ----
-  const reported = useRef<string>('');
-  useEffect(() => {
-    let lo = Infinity;
-    let hi = -Infinity;
-    for (let i = start; i < end; i++) {
-      const it = items[i]!;
-      const x = it.kind === 'row' ? it.index : it.kind === 'placeholder' ? it.index : null;
-      if (x === null) continue;
-      lo = Math.min(lo, x);
-      hi = Math.max(hi, x);
-    }
-    if (lo === Infinity) return;
-    const key = `${lo}:${hi}`;
-    if (reported.current === key) return;
-    reported.current = key;
-    store.setWindow(lo, hi);
-  }, [store, items, start, end]);
-  useEffect(() => {
-    // With a load limit "Daha fazla yükle" loads; rows the store holds but has not read again since a
-    // notice (stale) are no rows to load, and at the end of the list the last page is read by offset
-    // rather than settling every stale row (F4; Task 3 re-review, Task 5 review I1).
-    if (state.status !== 'ready') return;
-    const action = loadAction(items, start, end, {
-      limited: limit !== null,
-      hasMore: state.hasMore,
-      unloaded,
-      busy: state.loadingMore,
-      gap: !!state.gap,
-      total: state.total,
-      held: state.rows.length,
-      stale: state.staleRows.size,
-      pageSize: PAGE_SIZE,
-    });
-    if (action) void (action === 'end' ? store.jumpToEnd() : action === 'more' ? store.loadMore() : store.loadMore(action.group));
-  }, [store, items, start, end, limit, state.hasMore, state.loadingMore, state.status, state.gap, state.total, state.rows.length, state.staleRows, unloaded]);
+  // ---- the store: the window (list indexes, F4) and the next page (table/use-store-window.ts) ----
+  useStoreWindow(store, state, items, start, end, limit);
 
   // ---- focus: the roving tab stop, a pending jump, a fresh row ----
   useLayoutEffect(() => {

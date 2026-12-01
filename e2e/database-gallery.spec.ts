@@ -66,6 +66,17 @@ async function dragCard(page: Page, from: Locator, to: Locator, side: 'left' | '
   await page.mouse.move(b.x + (side === 'left' ? b.width * 0.2 : b.width * 0.8), b.y + b.height / 2, { steps: 12 });
   await page.mouse.up();
 }
+/** Görevler's rows in database order (its ungrouped, unsorted table view), all of them. */
+async function dbOrder(): Promise<string[]> {
+  const out: string[] = [];
+  let cursor: string | null = null;
+  do {
+    const page: { rows: { id: string }[]; next_cursor: string | null } = await apiIn(owner, 'POST', `/api/databases/${db}/query`, { view_id: tableView, page_size: 100, ...(cursor ? { cursor } : {}) });
+    out.push(...page.rows.map((r) => r.id));
+    cursor = page.next_cursor;
+  } while (cursor);
+  return out;
+}
 const scrollTo = (page: Page, y: number) => page.getByTestId('page-view').evaluate((el, v) => (el.scrollTop = v), y);
 const settled = (page: Page) => page.evaluate(() => new Promise<void>((done) => requestIdleCallback(() => done(), { timeout: 2000 })));
 
@@ -131,8 +142,9 @@ test('add a Galeri view: cards show the page content preview and the title only'
   await expect(first.getByTestId('gallery-content')).toContainText('Plan');
   // Only the title: a new gallery hides every other property (Notion).
   await expect(gallery(owner).getByTestId('gallery-card-prop')).toHaveCount(0);
-  // Cards are list items with a tab stop.
-  await expect(first).toHaveAttribute('role', 'listitem');
+  // Cards are links to the row's page, inside list items.
+  await expect(first).toHaveAttribute('href', `/p/${ids['Görev 1']}`);
+  await expect(first.locator('xpath=..')).toHaveAttribute('role', 'listitem');
   await expect(gallery(owner).getByRole('list').first()).toBeVisible();
 });
 
@@ -208,6 +220,8 @@ test('hide the page name', async () => {
   await expect(gallery(owner).getByTestId('gallery-card-title').first()).toBeVisible();
   await layoutItem(owner, 'menuitemcheckbox', 'Sayfa adını göster');
   await expect(gallery(owner).getByTestId('gallery-card-title')).toHaveCount(0);
+  // The card keeps its name for assistive tech (review I6).
+  await expect(gallery(owner).getByRole('link', { name: 'Görev 1', exact: true })).toHaveAttribute('data-card', ids['Görev 1']!);
   // The properties stay.
   await expect(card(owner, 'Görev 1').getByTestId('gallery-card-prop').first()).toBeVisible();
   await layoutItem(owner, 'menuitemcheckbox', 'Sayfa adını göster');
@@ -284,6 +298,37 @@ test('group by Durum and drag a card into another section: its status changes', 
   await expect(inList()).toHaveAttribute('aria-label', /Sürüyor/);
   const row = await apiIn<{ rows: { id: string; values: Record<string, unknown> }[] }>(owner, 'POST', `/api/databases/${db}/query`, { ids: [ids['Görev 1']], page_size: 5 });
   expect(row.rows[0]!.values[props.Durum!]).toBe('sry');
+  // "First of a section" (P5-R76): a drop on a section's heading, on the left half of its first card
+  // and ⌘/Ctrl+Shift+← into first place each put the card first of THAT group; every other row of
+  // the database keeps its place (the ungrouped table's order).
+  const firstOf = async (label: RegExp) => (await lists.evaluateAll((els, src) => {
+    const re = new RegExp(src);
+    const list = els.find((l) => re.test(l.getAttribute('aria-label') ?? ''));
+    return list?.querySelector('[data-card]')?.getAttribute('data-card') ?? null;
+  }, label.source));
+  const checkFirst = async (title: string, label: RegExp, act: () => Promise<void>) => {
+    const before = (await dbOrder()).filter((id) => id !== ids[title]);
+    const moved = owner.waitForResponse((r) => isMove(db)(r.request()) && r.ok());
+    await act();
+    const sent = (await moved).request().postDataJSON() as { moves: { after: string | null; group?: unknown }[] };
+    expect(sent.moves[0]!.after).toBeNull();
+    expect(sent.moves[0]!.group).toBeDefined();
+    await expect.poll(() => firstOf(label)).toBe(ids[title]);
+    expect((await dbOrder()).filter((id) => id !== ids[title])).toEqual(before);
+  };
+  const heading = (key: string) => gallery(owner).locator(`[data-gallery-group="${key}"]`);
+  await heading('bsl').evaluate((el) => el.scrollIntoView({ block: 'start' }));
+  await checkFirst('Görev 5', /Sürüyor/, () => dragCard(owner, card(owner, 'Görev 5'), heading('sry'), 'right'));
+  await checkFirst('Görev 6', /Tamamlandı/, async () => {
+    // Sürüyor's heading at the top of the page, so its cards and Tamamlandı's are on screen together.
+    await heading('sry').evaluate((el) => el.scrollIntoView({ block: 'start' }));
+    const tmmFirst = lists.filter({ has: owner.locator(`[data-card="${ids['Görev 3']}"]`) }).getByTestId('gallery-card').first();
+    await dragCard(owner, card(owner, 'Görev 6'), tmmFirst, 'left');
+  });
+  await checkFirst('Görev 8', /Engelli/, async () => {
+    await card(owner, 'Görev 8').focus();
+    await owner.keyboard.press(process.platform === 'darwin' ? 'Meta+Shift+ArrowLeft' : 'Control+Shift+ArrowLeft');
+  });
   // Within a section the move still names its group (from = to): the store moves that entry only.
   await card(owner, 'Görev 2').focus();
   const within = owner.waitForResponse((r) => isMove(db)(r.request()) && r.ok());

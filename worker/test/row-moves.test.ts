@@ -91,6 +91,42 @@ describe('row moves', () => {
     expect((await query(ali, db)).rows.map((r) => [r.title, r.values[durum]])).toEqual([['A', bitti], ['B', bitti]]);
   });
 
+  it('after: null with a group places the row first of that group, not of the database (P5-R76)', async () => {
+    const { id: db, schema } = await newDb(ali, 'Grup başı', [{ name: 'Durum', type: 'status' }, { name: 'Tarih', type: 'date' }]);
+    const durum = pid(schema, 'Durum');
+    const tarih = pid(schema, 'Tarih');
+    const [basla, surer, bitti] = optionsOf(schema, 'Durum').map((o) => o.id) as [string, string, string];
+    const [, , c, d, e2] = await rows<Row>(ali, db, [
+      { title: 'A', values: { [durum]: basla } },
+      { title: 'B', values: { [durum]: surer } },
+      { title: 'C', values: { [durum]: bitti } },
+      { title: 'D', values: { [durum]: surer } },
+      { title: 'E', values: { [durum]: bitti } },
+    ]);
+    const positions = async () => Object.fromEntries((await stored(db)).list.map((r) => [r.title, r.position]));
+    // Into another group, first of it: before B, the first Sürüyor row; A stays first of the database.
+    let before = await positions();
+    await moved(ali, db, [{ id: e2!.id, after: null, group: { property: durum, from: bitti, to: surer } }]);
+    expect(await order(ali, db)).toEqual(['A', 'E', 'B', 'C', 'D']);
+    let after = await positions();
+    for (const t of ['A', 'B', 'C', 'D']) expect(after[t]).toBe(before[t]);
+    // First within its own group: before E, now the first Sürüyor row.
+    await moved(ali, db, [{ id: d!.id, after: null, group: { property: durum, from: surer, to: surer } }]);
+    expect(await order(ali, db)).toEqual(['A', 'D', 'E', 'B', 'C']);
+    // The only row of its group: it stays where it is.
+    before = await positions();
+    await moved(ali, db, [{ id: c!.id, after: null, group: { property: durum, from: bitti, to: bitti } }]);
+    expect(await positions()).toEqual(before);
+    // A status grouped by its groups (`group:<id>`): before the first row of that group.
+    await moved(ali, db, [{ id: c!.id, after: null, group: { property: durum, from: 'group:complete', to: 'group:in_progress' } }]);
+    expect(await order(ali, db)).toEqual(['A', 'C', 'D', 'E', 'B']);
+    // Without a group, or by a group the move cannot tell from values (a date), first of the database.
+    await moved(ali, db, [{ id: e2!.id, after: null }]);
+    expect((await order(ali, db))[0]).toBe('E');
+    await moved(ali, db, [{ id: d!.id, after: null, group: { property: tarih, from: '', to: '' } }]);
+    expect((await order(ali, db))[0]).toBe('D');
+  });
+
   it('a move within its own column writes no value and keeps the edit stamps (P5-R49 M2)', async () => {
     const { id: db, schema } = await newDb(ali, 'Aynı sütun', [
       { name: 'Etiketler', type: 'multi_select', config: { options: [{ name: 'Kırmızı', color: 'red' }, { name: 'Mavi', color: 'blue' }] } },

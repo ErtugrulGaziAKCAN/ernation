@@ -15,11 +15,17 @@
 .gallery-list {
   display: block;
 }
+/* A list item holds each card: the card is a link to the row's page (⌘/Ctrl-click opens a new tab). */
+.gallery-item {
+  min-width: 0;
+}
 .gallery-card {
   position: relative;
   display: flex;
   flex-direction: column;
   min-width: 0;
+  height: 100%;
+  text-decoration: none;
   overflow: hidden;
   border-radius: var(--gallery-card-radius);
   background: var(--gallery-card-bg);

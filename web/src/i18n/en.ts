@@ -1453,8 +1453,6 @@ export const en: Messages = {
       fitImage: 'Fit image',
       showTitle: 'Show page name',
       empty: 'No pages in this gallery yet.',
-      cards: 'Cards',
-      moveCard: 'Drag, or press ⌘/Ctrl+Shift+←/→, to move',
       moved: (title: string, n: number) => `“${title}” moved to place ${n}`,
     },
     history: {

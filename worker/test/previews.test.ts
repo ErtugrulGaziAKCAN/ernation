@@ -101,6 +101,30 @@ describe('POST /api/pages/previews', () => {
     expect(new TextEncoder().encode(JSON.stringify(one)).byteLength).toBeLessThanOrEqual(PREVIEW_BYTES);
   });
 
+  it('bytes are capped in D1, per page and per call; page references carry no stored label (review I4, M8)', async () => {
+    // A first block over the cap (a 40 KB paragraph): no preview rather than a large read.
+    const huge = await pageWith([para('z'.repeat(40_000)), para('Sonra')], [[ali, 'view']]);
+    expect(((await (await post(ali, { ids: [huge] })).json()) as Answer).previews[0]!.blocks).toEqual([]);
+    // 50 pages of 30 blocks of 1 KB each: the answer stays within 50 × PREVIEW_BYTES.
+    const big = Array.from({ length: 30 }, (_, i) => para(`${i}: ${'k'.repeat(1000)}`));
+    const ids: string[] = [];
+    for (let i = 0; i < 50; i++) ids.push(await pageWith(big, [[ali, 'view']]));
+    const res = await post(ali, { ids });
+    const body = await res.text();
+    expect(new TextEncoder().encode(body).byteLength).toBeLessThan(50 * (PREVIEW_BYTES + 200));
+    // A mention, a page link and a subpage keep their page id; their stored labels are left out.
+    const hidden = crypto.randomUUID();
+    const refs: Block[] = [
+      { ...para('x'), content: [{ type: 'mention', props: { kind: 'page', id: hidden, label: 'ESKİ-AD-1', date: '' } }] } as unknown as Block,
+      { id: crypto.randomUUID(), type: 'pageLink', props: { pageId: hidden, label: 'ESKİ-AD-2' }, children: [] } as unknown as Block,
+      { id: crypto.randomUUID(), type: 'subpage', props: { pageId: hidden, label: 'ESKİ-AD-3' }, children: [] } as unknown as Block,
+    ];
+    const withRefs = await pageWith(refs, [[ali, 'view']]);
+    const text = await (await post(ali, { ids: [withRefs] })).text();
+    expect(text).not.toMatch(/ESKİ-AD/);
+    expect(text).toContain(hidden);
+  });
+
   it('nested blocks are left out, a column list shows its columns’ blocks', async () => {
     const toggle: Block = { ...para('Açılır'), type: 'toggleListItem', children: [para('İçeride gizli kalan')] };
     const columns: Block = {

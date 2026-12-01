@@ -5,7 +5,12 @@
 import { STATUS_GROUPS, type PropertyDef, type StatusGroupId } from '../database';
 import type { GroupBy } from './types';
 
-/** One row's move: after row `after` (null: first), and from group `from` into `to` of the (sub-)grouped property ('' / null: the empty group). */
+/**
+ * One row's move: after row `after`, and from group `from` into `to` of the (sub-)grouped property
+ * ('' / null: the empty group). `after: null` places the row first: of the database without a
+ * group change, else first of group `to` (and of sub-group `to`) in database order, so a "first in
+ * this group" drop leaves every other row where it was (P5-R76; `firstOfGroups`).
+ */
 export type RowMove = {
   id: string;
   after: string | null;
@@ -67,4 +72,61 @@ export function groupChange(prop: PropertyDef, by: GroupBy['by'], value: unknown
     default:
       return NOT_WRITABLE;
   }
+}
+
+/**
+ * Whether a row whose `prop` value is `value` is in group `key` ('' / null: the empty group), for
+ * the properties a move can write (keys as `groupChange` takes them: an option id, `group:<id>` for
+ * a status grouped by its groups, a person or page id, 'true'/'false'); null when this property's
+ * groups cannot be told from its value here (dates, numbers, text, formulas: the query's grouper
+ * decides those, with the reader's zone and names).
+ */
+export function inGroup(prop: PropertyDef, by: GroupBy['by'], value: unknown, key: string | null): boolean | null {
+  const target = key === '' ? null : key;
+  switch (prop.type) {
+    case 'select':
+    case 'status': {
+      const v = typeof value === 'string' && value !== '' ? value : null;
+      if (prop.type === 'status' && (by === 'group' || (target ?? '').startsWith(STATUS_GROUP_PREFIX))) {
+        if (target === null) return v === null;
+        const id = target.slice(STATUS_GROUP_PREFIX.length);
+        return v !== null && (prop.config.groups.find((g) => g.id === id)?.option_ids.includes(v) ?? false);
+      }
+      return v === target;
+    }
+    case 'multi_select':
+    case 'people':
+    case 'relation': {
+      const ids = list(value);
+      return target === null ? ids.length === 0 : ids.includes(target);
+    }
+    case 'checkbox':
+      return String(value === true) === (target ?? 'false');
+    default:
+      return null;
+  }
+}
+
+/**
+ * The rows a move's `after: null` must come before (P5-R76): of `candidates` (in any order), those
+ * in every target group of the move, by `valueOf` and `inGroup`; null when a target's membership
+ * cannot be told here (the move then goes first of the database, as before).
+ */
+export function firstOfGroups<R>(
+  targets: readonly { prop: PropertyDef; to: string | null }[],
+  candidates: readonly R[],
+  valueOf: (row: R, prop: PropertyDef) => unknown,
+): R[] | null {
+  const out: R[] = [];
+  for (const r of candidates) {
+    let all = true;
+    for (const t of targets) {
+      const by = (t.to ?? '').startsWith(STATUS_GROUP_PREFIX) ? 'group' : undefined;
+      const hit = inGroup(t.prop, by, valueOf(r, t.prop), t.to);
+      if (hit === null) return null;
+      if (!hit) all = false;
+    }
+    if (all) out.push(r);
+  }
+  return out;
 }
