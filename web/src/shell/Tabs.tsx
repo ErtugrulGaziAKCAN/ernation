@@ -34,7 +34,7 @@ function live(t: Tab, model: Model | null): Tab {
 export function Tabs({ model, meId }: { model: Model | null; meId: string }) {
   const m = useT();
   useOffTreeVersion();
-  const { tabs, activeId, activate, close } = useTabs();
+  const { tabs, activeId, activate, close, newTab } = useTabs();
   const [focusId, setFocusId] = useState<string | null>(null);
   const [picker, setPicker] = useState<HTMLElement | null>(null);
   const strip = useRef<HTMLDivElement>(null);
@@ -93,11 +93,11 @@ export function Tabs({ model, meId }: { model: Model | null; meId: string }) {
         type="button"
         className="icon-button tab-add"
         aria-label={m.tabs.add}
-        title={`${m.tabs.add} (⌘T)`}
+        title={m.tabs.addHint}
         aria-haspopup="dialog"
         aria-expanded={!!picker}
-        disabled={!model}
-        onClick={(e) => setPicker(picker ? null : e.currentTarget)}
+        // Before the tree is there (or when it could not be read) there is nothing to pick from: an empty tab, as ⌘T.
+        onClick={(e) => (model ? setPicker(picker ? null : e.currentTarget) : newTab())}
       >
         <Plus size={16} />
       </button>

@@ -519,6 +519,7 @@ export const tr = {
     close: 'Sekmeyi kapat',
     add: 'Yeni sekme',
     pick: 'Yeni sekmede açılacak sayfa',
+    addHint: 'Yeni sekmede bir sayfa aç',
     pickPlaceholder: 'Sayfa ara…',
     recent: 'Son açılanlar',
     none: 'Sonuç yok',

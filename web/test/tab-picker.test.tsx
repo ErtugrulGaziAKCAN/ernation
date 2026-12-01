@@ -7,6 +7,7 @@ import type { Tree, TreePage } from '../src/api';
 import { setLocale } from '../src/i18n';
 import { recentsStore } from '../src/shell/recents-store';
 import { TabPicker } from '../src/shell/TabPicker';
+import { Tabs } from '../src/shell/Tabs';
 import { initTabs, tabsStore } from '../src/shell/tabs-store';
 import { buildModel } from '../src/shell/tree-model';
 
@@ -84,7 +85,11 @@ describe('TabPicker', () => {
     type('EKİP');
     expect(options()).toEqual(['Ekip Planı', 'Ekip toplantısı']);
     // A long title is cut like the sidebar's; the option's tooltip holds all of it.
-    expect(document.querySelector('[role="option"]')?.getAttribute('title')).toBe('Ekip Planı');
+    expect(document.querySelector('[role="option"] .menu-label')?.getAttribute('title')).toBe('Ekip Planı');
+    expect(document.querySelector('[role="option"]')?.hasAttribute('title')).toBe(false);
+    // The status line is there before it has anything to say (screen readers announce a change, not a mount).
+    expect(document.querySelector('[role="status"]')?.textContent).toBe('');
+    expect(input().getAttribute('aria-expanded')).toBe('true');
     type('ozel');
     expect(options()).toEqual(['Özel Not']);
     type('satırı');
@@ -93,6 +98,8 @@ describe('TabPicker', () => {
     // The empty line is outside the listbox, which then holds nothing but options (axe aria-required-children).
     expect(document.querySelector('[role="listbox"] .menu-empty')).toBeNull();
     expect(document.querySelector<HTMLElement>('[role="listbox"]')?.hidden).toBe(true);
+    expect(input().getAttribute('aria-expanded')).toBe('false');
+    expect(document.querySelector('[role="status"]')?.textContent).toBe('Sonuç yok');
   });
 
   it('↓ and Enter open the chosen page in a new tab after the active one and close the picker', () => {
@@ -114,5 +121,25 @@ describe('TabPicker', () => {
     act(() => void document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true })));
     expect(onClose).toHaveBeenCalledTimes(1);
     expect(tabsStore().getState()).toBe(before);
+  });
+});
+
+describe('the tab strip’s "+"', () => {
+  it('says what it does, and before the tree is read it opens an empty tab instead of staying dead', () => {
+    act(() => root.render(<Tabs model={null} meId={ME} />));
+    const add = document.querySelector<HTMLButtonElement>('.tab-add')!;
+    expect(add.getAttribute('aria-label')).toBe('Yeni sekme');
+    expect(add.title).toBe('Yeni sekmede bir sayfa aç');
+    expect(add.disabled).toBe(false);
+    const before = tabPages().length;
+    act(() => add.click());
+    expect(tabPages().length).toBe(before + 1);
+    expect(activePage()).toBeNull();
+    expect(document.querySelector('[role="dialog"]')).toBeNull();
+    // With the tree, it asks which page.
+    act(() => root.render(<Tabs model={model} meId={ME} />));
+    act(() => add.click());
+    expect(document.querySelector('[role="dialog"]')?.getAttribute('aria-label')).toBe('Yeni sekmede açılacak sayfa');
+    expect(tabPages().length).toBe(before + 1);
   });
 });

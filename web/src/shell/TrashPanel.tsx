@@ -22,6 +22,8 @@ export function TrashPanel({ anchor, model, onClose }: { anchor: Anchor; model: 
   const [q, setQ] = useState('');
   const [confirm, setConfirm] = useState<TrashPage | null>(null);
 
+  // Bumped to read the list again (a refused restore or delete: what the server holds now, never an older copy).
+  const [reads, setReads] = useState(0);
   useEffect(() => {
     let live = true;
     api.trash().then(
@@ -31,7 +33,7 @@ export function TrashPanel({ anchor, model, onClose }: { anchor: Anchor; model: 
     return () => {
       live = false;
     };
-  }, [model]);
+  }, [model, reads]);
 
   const where = (p: TrashPage) => {
     if (p.parent_kind === 'page' && p.parent_id) return model.byId.get(p.parent_id)?.title || m.untitled;
@@ -41,11 +43,10 @@ export function TrashPanel({ anchor, model, onClose }: { anchor: Anchor; model: 
   const needle = normalizeForSearch(q);
   const shown = (pages ?? []).filter((p) => !needle || normalizeForSearch(p.title).includes(needle));
 
-  /** Takes the row out at once; puts the list back when the server refused. */
+  /** Takes the row out at once; when the server refused, the list is read again (a copy from before could be staler than one read since). */
   const without = async (id: string, run: (id: string) => Promise<boolean>) => {
-    const before = pages;
     setPages((list) => list?.filter((x) => x.id !== id) ?? null);
-    if (!(await run(id))) setPages(before);
+    if (!(await run(id))) setReads((n) => n + 1);
   };
 
   return (

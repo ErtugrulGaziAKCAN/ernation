@@ -698,6 +698,7 @@ export const en: Messages = {
     close: 'Close tab',
     add: 'New tab',
     pick: 'Page to open in a new tab',
+    addHint: 'Open a page in a new tab',
     pickPlaceholder: 'Search pages…',
     recent: 'Recent',
     none: 'No results',

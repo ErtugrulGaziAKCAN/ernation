@@ -81,4 +81,16 @@ describe('Kalıcı olarak sil', () => {
     await click(button(confirmDialog()!, 'Evet, kalıcı olarak sil'));
     expect(titles()).toEqual(['Eski plan', 'Taslak']);
   });
+
+  it('after a refusal the list is read again: a fresher list is never replaced by the one from before', async () => {
+    vi.spyOn(api, 'purgePage').mockRejectedValue(new ApiError(409, 'Sayfa aynı anda değişti; yeniden deneyin.', 'page_conflict', null, null, null, null));
+    await open();
+    // Meanwhile someone restored "Eski plan": the server lists only "Taslak".
+    const reads = vi.spyOn(api, 'trash').mockResolvedValue([trashed('t2', 'Taslak')]);
+    await click(deleteButtonOf('Taslak'));
+    await click(button(confirmDialog()!, 'Evet, kalıcı olarak sil'));
+    expect(reads).toHaveBeenCalled();
+    expect(titles()).toEqual(['Taslak']);
+  });
 });
+

@@ -133,7 +133,7 @@ function DestinationPicker(props: {
           placeholder={placeholder}
           value={q}
           role="combobox"
-          aria-expanded
+          aria-expanded={shown.length > 0}
           aria-controls="move-picker-list"
           aria-activedescendant={shown[active] ? `move-dest-${active}` : undefined}
           onChange={(e) => {
@@ -156,11 +156,10 @@ function DestinationPicker(props: {
           </div>
         )}
         {/* The "no results" line stays outside the listbox: a listbox holds only options (axe aria-required-children). */}
-        {shown.length === 0 && (
-          <div className="menu-empty" role="status">
-            {props.none ?? m.move.none}
-          </div>
-        )}
+        {/* Mounted from the start, so screen readers announce the text when it appears. */}
+        <div role="status" className={shown.length === 0 ? 'menu-empty' : undefined}>
+          {shown.length === 0 ? props.none ?? m.move.none : null}
+        </div>
         <div className="move-list" id="move-picker-list" role="listbox" aria-label={heading ?? label} hidden={shown.length === 0}>
           {shown.map((d, i) => (
             <button
@@ -172,10 +171,12 @@ function DestinationPicker(props: {
               className={`menu-item${i === active ? ' active' : ''}`}
               onMouseEnter={() => setActive(i)}
               onClick={() => pick(d)}
-              title={d.label}
             >
               <span className="menu-icon">{d.icon}</span>
-              <span className="menu-label">{d.label}</span>
+              {/* The tooltip shows a title cut by the ellipsis; on the label, it is not read twice. */}
+              <span className="menu-label" title={d.label}>
+                {d.label}
+              </span>
             </button>
           ))}
         </div>
