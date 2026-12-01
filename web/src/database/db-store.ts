@@ -223,6 +223,8 @@ const MAX_REREAD = 200;
  * a fourth query of the notice (F4; Task 5 review I1). A real scroll moves it further.
  */
 const NOTICE_SLACK = 10;
+/** Rows one notice may read in all (F4): its re-read, then the end or a group's tail it brings. */
+const MAX_NOTICE_ROWS = 300;
 /** Rows before the end a read of the end takes again, in case stale rows held there were deleted (Task 5 review I1). */
 const TAIL_MARGIN = 10;
 /** Ids one query may name (Task 2). */
@@ -378,7 +380,12 @@ function applyMoves(rows: ListRow[], moves: readonly RowMove[], schema: Property
   const list = [...rows];
   for (const mv of moves) {
     // The entry moved is the row's one in the group it leaves (a row may be in several, P5-R63).
-    const at = list.findIndex((r) => r.id === mv.id && (mv.group === undefined || r.group === undefined || r.group === (mv.group.from ?? '')));
+    const at = list.findIndex(
+      (r) =>
+        r.id === mv.id &&
+        (mv.group === undefined || r.group === undefined || r.group === (mv.group.from ?? '')) &&
+        (mv.sub_group === undefined || r.sub_group === undefined || r.sub_group === (mv.sub_group.from ?? '')),
+    );
     if (at < 0) continue;
     let r = list[at]!;
     for (const [part, key] of [
@@ -483,6 +490,16 @@ export function createDbStore(dbId: string, deps: DbDeps, source?: ViewSource): 
   let readingStale = false;
   /** The window the last notice's re-read covered (one viewport around it), at its epoch. */
   let covered: { epoch: number; lo: number; hi: number } | null = null;
+  /**
+   * Rows the last notice may still read (F4: ≤ 300 rows a notice): set by its re-read, spent by the
+   * reads that follow it without the reader scrolling (the end, a group's tail); a scroll gives the
+   * reads back to the reader (Infinity). Task 5 re-review M-r4: a hard cap, not just the usual sizes.
+   */
+  let noticeBudget = Infinity;
+  const noticeLeft = () => (staleRows.size > 0 ? noticeBudget : Infinity);
+  const spend = (n: number) => {
+    if (noticeBudget !== Infinity) noticeBudget = Math.max(0, noticeBudget - n);
+  };
   /** A calendar's window as its grid set it (null: this month's grid, or this week, until it does). */
   let calWindow: { from: string; to: string } | null = null;
   /** A calendar's undated rows (`no_date`), the key of the query they answered, and where their next page starts. */
@@ -796,6 +813,7 @@ export function createDbStore(dbId: string, deps: DbDeps, source?: ViewSource): 
     staleRows = nextStale;
     epoch++;
     covered = { epoch, lo: readFor[0], hi: readFor[1] };
+    noticeBudget = Math.max(0, MAX_NOTICE_ROWS - result.rows.length - reread.length);
     if (gap) {
       const size = Math.max(0, total - first.length - head.length - end.length);
       // Stale rows may be gone: the gap stays (maybe empty) until they are read again.
@@ -1153,13 +1171,15 @@ export function createDbStore(dbId: string, deps: DbDeps, source?: ViewSource): 
       const settling = Math.max(0, total - PAGE_SIZE) <= held;
       if (settling && staleRows.size === 0) return store.loadMore();
       const offset = settling ? Math.max(0, Math.min(held, total) - TAIL_MARGIN) : Math.max(0, total - PAGE_SIZE);
-      const size = Math.min(PAGE_SIZE, Math.max(1, total - offset));
+      const size = Math.min(PAGE_SIZE, Math.max(1, total - offset), settling ? noticeLeft() : Infinity);
+      if (size < 1) return;
       loadingMore = true;
       emit();
       const g = gen;
       const e = epoch;
       try {
         const result = await deps.query(body({ cursor: cursorAt(dbId, offset, version), page_size: size }));
+        if (settling) spend(result.rows.length);
         if (g !== gen || e !== epoch) return;
         const head = gap ? confirmed.slice(0, gap.at) : confirmed;
         const read = fresher(result.rows);
@@ -1188,6 +1208,8 @@ export function createDbStore(dbId: string, deps: DbDeps, source?: ViewSource): 
       win = [Math.max(0, Math.floor(firstIndex)), Math.max(0, Math.floor(lastIndex))];
       const c = covered;
       if (c && c.epoch === epoch && Math.abs(win[0] - c.lo) <= NOTICE_SLACK && Math.abs(win[1] - c.hi) <= NOTICE_SLACK) return;
+      // The reader scrolled: what follows is their reading, not the notice's.
+      noticeBudget = Infinity;
       readStaleNearWindow();
     },
     setViewId(id) {
@@ -1395,6 +1417,7 @@ export function createDbStore(dbId: string, deps: DbDeps, source?: ViewSource): 
   /** A board column's next rows (`per_group` paging, F23): appended, the column's cursor moved on. */
   async function loadGroup(key: string) {
     const at = groups.findIndex((x) => x.key === key);
+    if (at >= 0 && groups[at]!.next_cursor === undefined) return readGroupTail(key, at);
     const next = groups[at]?.next_cursor;
     if (at < 0 || !next) return;
     const g = gen;
@@ -1407,6 +1430,61 @@ export function createDbStore(dbId: string, deps: DbDeps, source?: ViewSource): 
     } catch (e) {
       report(errorText(e));
     } finally {
+      emit();
+    }
+  }
+
+  /**
+   * A table group's entries past those held (its placeholders while stale rows are held after a
+   * notice, Task 5 re-review I1b): one query by the group's cursor (F23), from a few entries before
+   * those held (stale ones may have been deleted), within what is left of the notice's F4 rows. The
+   * entries held are replaced in place; the new ones go after the group's last entry held, or before
+   * the first entry of a later group.
+   */
+  async function readGroupTail(key: string, at: number) {
+    if (loadingMore) return;
+    const held = confirmed.filter((r) => (r.group ?? '') === key).length;
+    const offset = Math.max(0, held - TAIL_MARGIN);
+    const size = Math.min(PAGE_SIZE, Math.max(0, groups[at]!.count - offset), noticeLeft());
+    if (size < 1) return;
+    loadingMore = true;
+    emit();
+    const g = gen;
+    const e = epoch;
+    try {
+      const result = await deps.query(body({ group: key, cursor: cursorAt(dbId, offset, version, key), page_size: size }));
+      spend(result.rows.length);
+      if (g !== gen || e !== epoch) return;
+      const read = fresher(result.rows).map((r) => ({ ...r, group: r.group ?? key }));
+      const byKey = new Map(read.map((r) => [entryKey(r), r]));
+      const refreshed = new Set<string>();
+      let list = confirmed.map((r) => {
+        const fresh = byKey.get(entryKey(r));
+        if (!fresh) return r;
+        refreshed.add(r.id);
+        return fresh;
+      });
+      const have = new Set(list.map(entryKey));
+      const order = new Map(groups.map((x, i) => [x.key, i] as const));
+      for (const r of read) {
+        if (have.has(entryKey(r))) continue;
+        let last = -1;
+        for (let i = list.length - 1; i >= 0 && last < 0; i--) if ((list[i]!.group ?? '') === key && (list[i]!.sub_group ?? '') === (r.sub_group ?? '')) last = i;
+        if (last < 0) for (let i = list.length - 1; i >= 0 && last < 0; i--) if ((list[i]!.group ?? '') === key) last = i;
+        if (last < 0) {
+          const later = list.findIndex((x) => (order.get(x.group ?? '') ?? -1) > at);
+          last = (later < 0 ? list.length : later) - 1;
+        }
+        list = [...list.slice(0, last + 1), r, ...list.slice(last + 1)];
+        have.add(entryKey(r));
+      }
+      confirmed = list;
+      if (refreshed.size) staleRows = new Set([...staleRows].filter((id) => !refreshed.has(id)));
+      version = result.version;
+    } catch (err) {
+      report(errorText(err));
+    } finally {
+      loadingMore = false;
       emit();
     }
   }

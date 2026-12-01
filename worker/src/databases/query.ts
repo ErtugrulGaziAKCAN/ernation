@@ -985,7 +985,8 @@ export function queryRows(ctx: RowsCtx, by: Caller, dbId: string, input: unknown
       ...(paging.maxSubGroups !== undefined ? { max_sub_groups: paging.maxSubGroups } : {}),
       ...(paging.cells ? { cells: true } : {}),
       // A table whose sub-items are off shows the top-level rows only: its counts and pages too (review M9).
-      ...(view?.table.sub_items === 'off' && db.schema.sub_items ? { top_level: true } : {}),
+      // Only a table view draws sub-items (a board, calendar or chart that was a table keeps its rows; re-review M-r3).
+      ...(view?.type === 'table' && view.table.sub_items === 'off' && db.schema.sub_items ? { top_level: true } : {}),
     };
 
     const now = Date.now();

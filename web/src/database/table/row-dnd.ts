@@ -4,8 +4,9 @@ import type { Item } from './virtual-rows';
 // Dragging a table row by its handle (Plan 5 Task 5, `edit_content`): where it lands. The upper
 // half of a row places it before that row, the lower half after; a group header places it first in
 // that group. `after` is the row before it in its group (database order within a group is the
-// view's order there; null: first), and a drop into another group changes the grouped property
-// (Task 2 `RowMove.group`, `groupChange` on the server). A sorted view refuses: its rows follow the
+// view's order there; null: first); in a grouped view the move names the dragged entry's group
+// (`RowMove.group`, `from` = `to` within it), and a drop into another group changes the grouped
+// property (Task 2 `groupChange` on the server). A sorted view refuses: its rows follow the
 // sort (the table says "Sıralama açıkken satırlar elle taşınamaz.").
 
 export type Drop = Pick<RowMove, 'after' | 'group' | 'sub_group'>;
@@ -65,10 +66,14 @@ export function dropTarget(
   if (after === undefined) return null;
   const { group, sub } = keysOf(path);
   const out: Drop = { after };
-  if (view.group && group !== null && group !== (drag.group ?? '')) out.group = { property: view.group, from: drag.group ?? '', to: group };
-  if (view.subGroup && sub !== null && sub !== (drag.sub_group ?? '')) out.sub_group = { property: view.subGroup, from: drag.sub_group ?? '', to: sub };
+  // A grouped move always names the entry's own group (and sub-group), even within it: a row in two
+  // groups is two entries, and the store moves the one dragged (Task 5 re-review I2b; the server
+  // writes no value when `from` = `to`, P5-R49 M2).
+  if (view.group && group !== null) out.group = { property: view.group, from: drag.group ?? '', to: group };
+  if (view.subGroup && sub !== null) out.sub_group = { property: view.subGroup, from: drag.sub_group ?? '', to: sub };
+  const moved = (out.group && out.group.from !== out.group.to) || (out.sub_group && out.sub_group.from !== out.sub_group.to);
   // Where it already is (the row before it is `after` in its own group): nothing moves.
-  if (!out.group && !out.sub_group) {
+  if (!moved) {
     const own = items.findIndex((i) => i.kind === 'row' && i.row.id === drag.id && i.path === path);
     if (own >= 0 && rowBefore(own - 1, drag.id) === after) return null;
   }

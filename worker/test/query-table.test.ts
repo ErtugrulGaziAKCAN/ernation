@@ -103,3 +103,23 @@ describe('calculations on masked rows (P5-R12)', () => {
     expect((await query(bea, db, body)).calculations[durum.id]).toEqual({ t: 'groups', v: [{ key: 'to_do', n: 1 }, { key: 'in_progress', n: 1 }, { key: 'complete', n: 1 }] });
   });
 });
+
+describe('sub-items off (Task 5 review M9, re-review M-r3)', () => {
+  it('a table view with sub-items off counts only the top-level rows; any other view type keeps every row', async () => {
+    const { id: db } = await newDb(ali, 'Alt öğeler kapalı', []);
+    const schema = await ops(ali, db, [{ op: 'sub_items', on: true }]);
+    const parent = (schema as unknown as { sub_items: { parent: string } }).sub_items.parent;
+    const [top] = await rows(ali, db, [{ title: 'Üst' }]);
+    await rows(ali, db, [{ title: 'Alt', values: { [parent]: [top!.id] } }, { title: 'Başka' }]);
+    const add = async (view: Record<string, unknown>) => {
+      const res = await (await import('./helpers')).send('PATCH', `/api/databases/${db}/views`, ali, { ops: [{ op: 'add', view: { name: 'G', ...view } }] });
+      expect(res.status).toBe(200);
+      return ((await res.json()) as { views: { id: string }[] }).views.at(-1)!.id;
+    };
+    const off = { table: { wrap: false, vertical_lines: true, frozen: 1, sub_items: 'off', wrapped: [] } };
+    const table = await add({ type: 'table', ...off });
+    const board = await add({ type: 'list', ...off });
+    expect((await query(ali, db, { view_id: table })).total).toBe(2);
+    expect((await query(ali, db, { view_id: board })).total).toBe(3);
+  });
+});

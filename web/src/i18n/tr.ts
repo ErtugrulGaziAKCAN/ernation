@@ -1285,6 +1285,7 @@ export const tr = {
       hideSubItems: 'Alt öğeleri gizle',
       hideInView: 'Görünümde gizle',
       wrapColumn: 'Sütunu kaydır',
+      pasteNoOption: 'Yapıştırılan metin hiçbir seçenekle eşleşmiyor.',
     },
     /** The calendar view (Plan 5 Task 13). */
     calendar: {

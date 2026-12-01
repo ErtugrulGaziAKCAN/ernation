@@ -20,6 +20,9 @@ describe('paste into a cell (review M3)', () => {
     expect(pasteValue(SELECT, 'Bilinmeyen')).toBeUndefined();
     expect(pasteValue(SELECT, '')).toBeNull();
     expect(pasteValue(MULTI, 'Tasarım, arka uç, Yok')).toEqual(['t1', 't2']);
+    // Text naming no option leaves the cell as it is (re-review M-r2); empty text clears it.
+    expect(pasteValue(MULTI, 'Hiçbiri, Yok')).toBeUndefined();
+    expect(pasteValue(MULTI, '')).toEqual([]);
     expect(pasteValue({ id: 'c', name: 'Onay', type: 'checkbox', config: {} } as PropertyDef, 'Evet')).toBe(true);
     expect(pasteValue({ id: 'c', name: 'Onay', type: 'checkbox', config: {} } as PropertyDef, 'false')).toBe(false);
     expect(pasteValue({ id: 'd', name: 'Tarih', type: 'date', config: {} } as PropertyDef, '2026-12-01')).toBeUndefined();

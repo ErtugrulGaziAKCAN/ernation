@@ -1439,6 +1439,7 @@ export const en: Messages = {
       hideSubItems: 'Hide sub-items',
       hideInView: 'Hide in view',
       wrapColumn: 'Wrap column',
+      pasteNoOption: 'The pasted text matches no option.',
     },
     /** The calendar view (Plan 5 Task 13). */
     calendar: {
