@@ -356,6 +356,9 @@ export const api = {
   database: (id: string) => request<{ database: DatabaseInfo }>('GET', `/api/databases/${id}`).then((r) => r.database),
   queryDatabase: (id: string, body: QueryBody) => request<QueryResult>('POST', `/api/databases/${id}/query`, body),
   createRows: (id: string, rows: NewRow[]) => request<{ rows: DbRow[] }>('POST', `/api/databases/${id}/rows`, { rows }).then((r) => r.rows),
+  /** A form view's answers as a new row (Plan 5 Task 8): only its id comes back. */
+  submitForm: (id: string, viewId: string, answers: Record<string, unknown>) =>
+    request<{ row: { id: string } }>('POST', `/api/databases/${id}/forms/${encodeURIComponent(viewId)}/responses`, { answers }).then((r) => r.row),
   /**
    * Schema ops (PATCH /api/databases/:id/schema), `edit` on the database: the new schema and views.
    * `ifVersion`: the databases.schema_version the ops were built on; another answers 409

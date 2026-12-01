@@ -411,6 +411,8 @@ function queryKey(view: FullView | null, draft: ViewDraft | null, search: string
   parts.chart = chartQuery(view);
   // A board's column calculation and cards per column (Task 6).
   parts.board = boardQuery(view);
+  // A form reads no rows (Task 8 review M6): a type change to or from a form reads again.
+  parts.form = view.type === 'form';
   if (draft) Object.assign(parts, { filter: draft.filter, sorts: draft.sorts });
   return JSON.stringify(parts);
 }
@@ -691,6 +693,20 @@ export function createDbStore(dbId: string, deps: DbDeps, source?: ViewSource): 
    */
   async function requery(g: number, reset = false): Promise<boolean> {
     const askedSearch = searched;
+    // A form view shows no rows: it asks for a new one (Task 8 review M6). Nothing is read.
+    if (activeView()?.type === 'form') {
+      confirmed = [];
+      cursor = null;
+      pages = 1;
+      gap = null;
+      staleRows = new Set();
+      epoch++;
+      total = 0;
+      groups = [];
+      subGroups = [];
+      calculations = {};
+      return true;
+    }
     // A grouped board reads each column's first cards (`per_group`, F23). A re-read stays within F4
     // across every column: with many columns, fewer cards a column (the rest held stay, stale).
     const board = activeView();

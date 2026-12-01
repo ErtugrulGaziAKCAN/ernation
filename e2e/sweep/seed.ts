@@ -32,6 +32,7 @@ export const TITLES = {
   tableDemo: 'Tablo denemesi',
   bigTable: 'Büyük tablo',
   boardDemo: 'Pano denemesi',
+  forms: 'Form denemesi',
 } as const;
 export type PageKey = keyof typeof TITLES;
 
@@ -81,6 +82,9 @@ export type Seed = {
   boardDemo: string;
   boardViews: Record<'colored' | 'content' | 'cover' | 'large' | 'swimlanes' | 'hidden' | 'ungrouped' | 'listGrouped', string>;
   readonlyBoard: string;
+  /** Plan 5 Task 8: "Form denemesi" (the owner's, the member may view) and its form view "Talep formu": Durum required, "Neden?" shown when Durum is Engelli. */
+  forms: string;
+  formView: string;
 };
 
 const STATE = process.env.E2E_STATE ? join(__dirname, '..', '..', process.env.E2E_STATE) : join(__dirname, '..', '.state');

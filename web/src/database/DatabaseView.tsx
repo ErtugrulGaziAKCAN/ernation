@@ -15,6 +15,7 @@ import { createDbStore, DraftContext, useDbState, viewerZone } from './db-store'
 import { liveFor } from './live';
 import { Board } from './board/Board';
 import { ChartView } from './chart/Chart';
+import { FormView } from './form/FormBuilder';
 import { List } from './list/List';
 import { Table } from './Table';
 import { viewProperties } from './views/PropertiesPanel';
@@ -23,9 +24,11 @@ import './database.css';
 
 // A database page's body (Plan 4 Task 10, Plan 5 Task 3): the view tabs and the view bar
 // (views/Toolbar.tsx), then the view shown (`?v=<view>` in the address, else the first): its
-// properties in the view's order without the hidden ones; a chart view draws its chart (Task 7).
-// A board and a list draw their own renderers (Task 6). Views whose renderer a later task adds
-// (gallery, calendar, form) show as the table until then (F22). "Yeni" adds a
+// properties in the view's order without the hidden ones; a chart view draws its chart (Task 7); a
+// form view shows its builder with `edit`, else the form to fill, which anyone who can see the
+// database may answer (Task 8); a board and a list draw their own renderers (Task 6).
+// Views whose renderer a later task adds (gallery, calendar) show as the table until then (F22).
+// "Yeni" adds a
 // row; live updates from other people come through the store (db-store.ts), one socket per
 // database (live.ts). Who may do what (spec §7): rows and values need `edit_content` (each row's
 // own level for its values); properties and views need `edit` on an unlocked database; a viewer
@@ -184,6 +187,10 @@ export function DatabaseView({ page }: { page: TreePage }) {
           />
         ) : state.view?.type === 'list' ? (
           <List label={page.title || m.untitled} store={store} state={state} schema={info.schema} properties={properties} ctx={ctx} onOpenRow={openRow} />
+        ) : state.view?.type === 'form' ? (
+          live ? (
+            <FormView store={store} view={state.view} schema={info.schema} canEdit={canEditSchema} canAddOptions={canAddRows} ctx={ctx} />
+          ) : null
         ) : (
           <Table
             label={page.title || m.untitled}
