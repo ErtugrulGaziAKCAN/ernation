@@ -96,7 +96,9 @@ export function RelationSettings(props: {
   const otherDb = existing && value.target && !self ? value.target : null;
   const [partnerInfo, setPartnerInfo] = useState<Linked | undefined>(undefined);
   useEffect(() => {
-    if (!otherDb) return setPartnerInfo(undefined);
+    // Unknown until read: the switch waits for it (it must know which side switching off deletes).
+    setPartnerInfo(undefined);
+    if (!otherDb) return;
     let live = true;
     api.database(otherDb).then(
       (info) => live && setPartnerInfo(info),
@@ -110,14 +112,15 @@ export function RelationSettings(props: {
   const canRename = typeof partnerInfo === 'object' && (partnerInfo.level === 'edit' || partnerInfo.level === 'full') && !partnerInfo.locked;
   // The two-way switch of an existing relation: to another database it needs `edit` there, unlocked
   // (the server asks the same); a self relation's other side is here.
-  const canSwitch = !!existing && !!props.onTwoWay && (self || canRename);
   const [switching, setSwitching] = useState<boolean | null>(null);
   const [confirmOff, setConfirmOff] = useState(false);
   const [switchError, setSwitchError] = useState<string | null>(null);
   // The other side that switching off deletes: in the related database, or here (sub-items); none
   // when the relation is its own partner (its values stay, one-way).
-  const offSide =
-    existing?.partner && existing.partner !== existing.id ? (self ? props.schema?.properties.find((p) => p.id === existing.partner) : partnerProp) : undefined;
+  const hasOtherSide = !!existing?.partner && existing.partner !== existing.id;
+  const offSide = hasOtherSide ? (self ? props.schema?.properties.find((p) => p.id === existing!.partner) : partnerProp) : undefined;
+  // Disabled while the other side is unknown (never switched off without the confirm naming it).
+  const canSwitch = !!existing && !!props.onTwoWay && (self || canRename) && (!hasOtherSide || !!offSide);
   const switchTwoWay = async (on: boolean) => {
     setSwitching(on);
     setSwitchError(null);
@@ -230,7 +233,7 @@ export function RelationSettings(props: {
         <ConfirmDialog
           label={r.twoWay}
           text={r.offText(offSide.name, targetTitle)}
-          action={r.turnOff}
+          action={r.remove}
           danger
           onCancel={() => setConfirmOff(false)}
           onConfirm={async () => {

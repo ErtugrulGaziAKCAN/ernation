@@ -1,14 +1,15 @@
 import { expect, test, type BrowserContext, type Page } from '@playwright/test';
 import { seedViewsDb, VIEWS_DB_TITLE, VIEWS_PROJECTS_TITLE, VIEWS_ROWS } from './database-fixtures';
-import { apiIn, createWatch, OWNER, signInViaUi } from './helpers';
+import { apiIn, createWatch, MEMBER, OWNER, signInViaUi } from './helpers';
 
 // Plan 5 Task 9b: two-way relations after the fact. "Proje" of Görevler (görünümler) is one-way;
 // its settings switch it two-way (Projeler (görünümler) gains the other side, filled from the
 // existing links) and back (after a confirm that names the other side, which goes with its
-// values); a text property becomes a two-way relation in its type change. createWatch fails the
+// values); a text property becomes a two-way relation in its type change; the switch is disabled
+// for a related database the reader cannot change (view only, or locked). createWatch fails the
 // run on any console error or unexpected ≥ 400 answer.
 
-const { watch, errors, unexpected } = createWatch([/^owner 401 GET \/auth\/me$/]);
+const { watch, errors, unexpected } = createWatch([/^(owner|member) 401 GET \/auth\/me$/]);
 
 test.describe.configure({ mode: 'serial' });
 
@@ -95,7 +96,7 @@ test('turn it off after the confirm: the partner disappears', async () => {
 
   await toggle.click();
   const saved = schemaSaved(db);
-  await confirm.getByTestId('property-confirm').getByRole('button', { name: 'Kapat', exact: true }).click();
+  await confirm.getByTestId('property-confirm').getByRole('button', { name: 'Kaldır', exact: true }).click();
   await saved;
   await expect(confirm).toHaveCount(0);
   await expect(toggle).not.toBeChecked();
@@ -127,4 +128,33 @@ test('change a text property into a two-way relation to Projeler', async () => {
   const side = (await schemaOf(projects)).find((p) => p.name === 'Metin bağları')!;
   expect(side).toMatchObject({ type: 'relation', config: { target: db, partner: metin.id } });
   expect(metin.config.partner).toBe(side.id);
+});
+
+test('the switch is disabled when the reader cannot change Projeler (görünümler): view only, or locked', async ({ browser }) => {
+  const memberCtx = await browser.newContext({ locale: 'tr-TR', viewport: { width: 1280, height: 800 } });
+  const member = await memberCtx.newPage();
+  watch(member, 'member');
+  await signInViaUi(member, MEMBER);
+  const memberId = (await apiIn<{ user: { id: string } }>(member, 'GET', '/auth/me')).user.id;
+  await apiIn(owner, 'PUT', `/api/pages/${db}/share`, { principal: `u:${memberId}`, level: 'edit' });
+  await apiIn(owner, 'PUT', `/api/pages/${projects}/share`, { principal: `u:${memberId}`, level: 'view' });
+  /** Opens Proje's menu as `page` and waits until its related database was read (the switch is decided then). */
+  const openSwitch = async (page: Page) => {
+    await page.goto(`/p/${db}`);
+    await expect(page.getByTestId('db-table')).toBeVisible({ timeout: 15_000 });
+    const read = page.waitForResponse((r) => r.request().method() === 'GET' && new URL(r.url()).pathname === `/api/databases/${projects}`);
+    await page.getByRole('button', { name: 'Alanı düzenle: Proje', exact: true }).click();
+    expect((await read).status()).toBe(200);
+    return page.getByRole('dialog', { name: 'Alanı düzenle' }).getByTestId('relation-two-way');
+  };
+  // The member edits Görevler but only views Projeler: switching would change Projeler.
+  await expect(await openSwitch(member)).toBeDisabled();
+  await memberCtx.close();
+  // The owner can, until Projeler is locked.
+  await expect(await openSwitch(owner)).toBeEnabled();
+  await owner.keyboard.press('Escape');
+  await apiIn(owner, 'PATCH', `/api/pages/${projects}`, { locked: true });
+  await expect(await openSwitch(owner)).toBeDisabled();
+  await owner.keyboard.press('Escape');
+  await apiIn(owner, 'PATCH', `/api/pages/${projects}`, { locked: false });
 });

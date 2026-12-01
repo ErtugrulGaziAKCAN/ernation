@@ -1069,7 +1069,7 @@ export const en: Messages = {
       partnerName: (db: string) => `Name on ${db}`,
       twoWay: 'Two-way relation',
       offText: (name: string, db: string) => `The “${name}” property in ${db} and its values will be deleted. Continue?`,
-      turnOff: 'Turn off',
+      remove: 'Remove',
     },
     rollup: {
       relation: 'Relation',

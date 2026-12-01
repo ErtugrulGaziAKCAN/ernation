@@ -775,12 +775,7 @@ function applyOp(o: SchemaOp, ctx: Ctx): void {
         config.partner = null;
         if (p.two_way) {
           if (target === A) config.partner = id;
-          else {
-            if (target.r < EDIT) stop('forbidden');
-            if (target.locked) stop('page_locked');
-            const wanted = p.partner_name !== undefined ? freeName(target.schema, p.partner_name) : uniqueName(target.schema, nameOf(A.title) || UNTITLED);
-            partner = { target, name: wanted };
-          }
+          else partner = { target, name: partnerName(ctx, target, p.partner_name) };
         }
       }
       if (p.type === 'unique_id') ctx.plan.numberRows = true;
@@ -788,11 +783,8 @@ function applyOp(o: SchemaOp, ctx: Ctx): void {
       insertAt(A.schema, def, o.after);
       ctx.opTouched.add(id);
       if (partner) {
-        const pid = randomId();
+        const pid = addPartner(ctx, partner.target, partner.name, id);
         if (def.type === 'relation') def.config.partner = pid;
-        if (partner.target.schema.properties.length >= 500) stop('property_limit', { max: 500 });
-        partner.target.schema.properties.push({ id: pid, name: partner.name, type: 'relation', config: { target: A.id, partner: id, limit: null } });
-        ctx.plan.twoWayTargets.add(partner.target.id);
       }
       return;
     }
@@ -839,7 +831,9 @@ function applyOp(o: SchemaOp, ctx: Ctx): void {
       if (o.type === 'relation') {
         // A relation keeps its database, as `update` rules (its values are pages of that database).
         if (from.type === 'relation' && config.target !== from.config.target) stop('invalid_schema');
-        relationTarget(ctx, config.target);
+        // Switching a relation one-way checks its target as `update` does (setTwoWay): a partner in
+        // a database in the trash can go too.
+        if (!(from.type === 'relation' && o.two_way === false)) relationTarget(ctx, config.target);
         config.partner = from.type === 'relation' ? from.config.partner : null;
       }
       // Leaving a two-way relation deletes its partner (its values stay in the rows, unread).
@@ -905,40 +899,55 @@ function applyOp(o: SchemaOp, ctx: Ctx): void {
   }
 }
 
+/** The other database a two-way partner changes in: `edit` on it (else forbidden), unlocked (else page_locked); P4-R83 I4. */
+function editableTarget(target: Work): void {
+  if (target.r < EDIT) stop('forbidden');
+  if (target.locked) stop('page_locked');
+}
+
+/** The name of a partner to make in `target` (another database): `wanted`, free, or this database's title, numbered when taken (P4-R79). */
+function partnerName(ctx: Ctx, target: Work, wanted: string | undefined): string {
+  editableTarget(target);
+  return wanted !== undefined ? freeName(target.schema, wanted) : uniqueName(target.schema, nameOf(ctx.A.title) || UNTITLED);
+}
+
+/** Makes the partner of A's relation `source` in `target` (another database), named `name`; its id. */
+function addPartner(ctx: Ctx, target: Work, name: string, source: string): string {
+  if (target.schema.properties.length >= 500) stop('property_limit', { max: 500 });
+  const id = randomId();
+  target.schema.properties.push({ id, name, type: 'relation', config: { target: ctx.A.id, partner: source, limit: null } });
+  ctx.plan.twoWayTargets.add(target.id);
+  return id;
+}
+
 /**
  * Switches relation `prop` of A two-way (`on`) or one-way (Task 9b). The target needs what `add`
  * asks of it, with `add`'s answers: one the caller cannot see (or, switching on, one in the trash)
  * is not found whatever its state, so the answer never tells whether the relation was two-way (its
  * partner is masked in the schema that caller reads) or locked; when the partner changes, `edit`
- * on it (else forbidden) and unlocked (else page_locked), as P4-R83 I4 asks. Already so: nothing.
- * On: the partner is made as `add` makes it (named after this database, numbered when taken, or
- * `partnerName`; a self relation is its own partner) and takes the stored links after the ops
- * (`partnerValues`). Off: the partner property goes with its values, as in Notion (re-enabling
+ * on it (else forbidden) and unlocked (else page_locked), as P4-R83 I4 asks. Already so: nothing,
+ * but a partner name for a partner already there is refused (it only names a partner being made).
+ * On: the partner is made as `add` makes it (`partnerName`, `addPartner`: named after this
+ * database, numbered when taken, or `wanted`; a self relation is its own partner) and takes the
+ * stored links after the ops (`partnerValues`). Off: the partner property goes with its values, as in Notion (re-enabling
  * rebuilds it from this side's links, which stay); a self relation that is its own partner keeps
  * its values, now one-way.
  */
-function setTwoWay(ctx: Ctx, prop: PropertyDef, on: boolean, partnerName: string | undefined): void {
+function setTwoWay(ctx: Ctx, prop: PropertyDef, on: boolean, wanted: string | undefined): void {
   const { A } = ctx;
   if (prop.type !== 'relation') return stop('invalid_request');
   const target = prop.config.target === A.id ? A : ctx.work.get(prop.config.target);
   if (!target || target.r === 0 || (on && target.trashed)) return stop('page_not_found');
-  if (on === (prop.config.partner !== null)) return;
-  if (target !== A) {
-    if (target.r < EDIT) stop('forbidden');
-    if (target.locked) stop('page_locked');
+  if (on === (prop.config.partner !== null)) {
+    if (on && wanted !== undefined) stop('invalid_request');
+    return;
   }
   if (on) {
-    let partner = prop.id;
-    if (target !== A) {
-      const name = partnerName !== undefined ? freeName(target.schema, partnerName) : uniqueName(target.schema, nameOf(A.title) || UNTITLED);
-      if (target.schema.properties.length >= 500) stop('property_limit', { max: 500 });
-      partner = randomId();
-      target.schema.properties.push({ id: partner, name, type: 'relation', config: { target: A.id, partner: prop.id, limit: null } });
-      ctx.plan.twoWayTargets.add(target.id);
-    }
+    const partner = target === A ? prop.id : addPartner(ctx, target, partnerName(ctx, target, wanted), prop.id);
     prop.config = { ...prop.config, partner };
     ctx.plan.fills.add(prop.id);
   } else {
+    if (target !== A) editableTarget(target);
     const other = partnerOf(ctx, A, prop);
     prop.config = { ...prop.config, partner: null };
     if (other) {

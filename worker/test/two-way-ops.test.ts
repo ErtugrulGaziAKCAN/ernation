@@ -260,6 +260,65 @@ describe('update two_way on an existing relation', () => {
   });
 });
 
+describe('fix round 1 (P5-R55)', () => {
+  it('partner_name on a relation that is already two-way → invalid_request (it only names a partner being made)', async () => {
+    const { a, b, rel } = await oneWay();
+    await ops(ali, a, [{ op: 'update', id: rel, two_way: true, partner_name: 'Görevleri' }]);
+    const before = (await dbRow(b))!.schema;
+    expect(await refusal(await patch(ali, a, [{ op: 'update', id: rel, two_way: true, partner_name: 'Yeni ad' }]))).toEqual({ status: 400, code: 'invalid_request' });
+    expect(await refusal(await patch(ali, a, [{ op: 'change_type', id: rel, type: 'relation', config: { target: b }, two_way: true, partner_name: 'Yeni ad' }])))
+      .toEqual({ status: 400, code: 'invalid_request' });
+    expect((await dbRow(b))!.schema).toBe(before);
+    // Without a name it stays a no-op.
+    expect((await patch(ali, a, [{ op: 'update', id: rel, two_way: true }])).status).toBe(200);
+  });
+
+  it('a target in the trash: switching on is refused as add refuses it; switching off is allowed by update and change_type alike', async () => {
+    const { id: a } = await newDb(ali, 'Görevler');
+    const { id: b } = await newDb(ali, 'Projeler');
+    const s = await ops(ali, a, [
+      { op: 'add', property: { name: 'Tek', type: 'relation', config: { target: b } } },
+      { op: 'add', property: { name: 'Bir', type: 'relation', config: { target: b }, two_way: true, partner_name: 'Geri 1' } },
+      { op: 'add', property: { name: 'İki', type: 'relation', config: { target: b }, two_way: true, partner_name: 'Geri 2' } },
+    ]);
+    const [tek, bir, iki] = ['Tek', 'Bir', 'İki'].map((n) => pid(s, n)) as [string, string, string];
+    const sb = await schemaOf(b);
+    const [geri1, geri2] = [pid(sb, 'Geri 1'), pid(sb, 'Geri 2')];
+    const [a1] = await rows(ali, a, [{ title: 'a1' }]);
+    const [b1] = await rows(ali, b, [{ title: 'b1' }]);
+    await setProps(a1.id, { [bir]: [b1.id], [iki]: [b1.id] });
+    await setProps(b1.id, { [geri1]: [a1.id], [geri2]: [a1.id] });
+    expect((await send('DELETE', `/api/pages/${b}`, ali)).status).toBe(200);
+    // On: the same answer `add` gives for a database in the trash.
+    const add = await patch(ali, a, [{ op: 'add', property: { name: 'Yeni', type: 'relation', config: { target: b }, two_way: true } }]);
+    const on = await patch(ali, a, [{ op: 'update', id: tek, two_way: true }]);
+    expect([on.status, await on.text()]).toEqual([add.status, await add.text()]);
+    expect(add.status).toBe(404);
+    // Off: both ops remove the partner from the trashed database, with its values.
+    await ops(ali, a, [{ op: 'update', id: bir, two_way: false }]);
+    await ops(ali, a, [{ op: 'change_type', id: iki, type: 'relation', config: { target: b }, two_way: false }]);
+    expect((await schemaOf(b)).properties.map((p) => p.name)).toEqual(['Ad']);
+    expect(await propsOf(b1.id)).toEqual({});
+    expect(relationsOf(await schemaOf(a)).map((p) => p.config.partner)).toEqual([null, null, null]);
+    expect(await propsOf(a1.id)).toEqual({ [bir]: [b1.id], [iki]: [b1.id] });
+  });
+
+  it('switching off one side of a sub-items pair removes the other side and its values, and sub-items', async () => {
+    const { id: a } = await newDb(ali, 'Ağaç');
+    const s = await ops(ali, a, [{ op: 'sub_items', on: true, parent_name: 'Üst', children_name: 'Alt' }]);
+    const [ust, alt] = [pid(s, 'Üst'), pid(s, 'Alt')];
+    const [r1, r2] = await rows(ali, a, [{ title: 'r1' }, { title: 'r2' }]);
+    await setProps(r1.id, { [ust]: [r2.id] });
+    await setProps(r2.id, { [alt]: [r1.id] });
+    const out = await ops(ali, a, [{ op: 'update', id: ust, two_way: false }]);
+    expect(out.properties.map((p) => p.name)).toEqual(['Ad', 'Üst']);
+    expect(out.properties.find((p) => p.id === ust)!.config).toMatchObject({ target: a, partner: null, limit: 1 });
+    expect(out.sub_items).toBeNull();
+    expect(await propsOf(r1.id)).toEqual({ [ust]: [r2.id] });
+    expect(await propsOf(r2.id)).toEqual({});
+  });
+});
+
 describe('the target database (P4-R83 I4): what `add` asks of it', () => {
   /** Görevler (A: owner full, ali edit) with "Metin", and a one-way relation "Bağ" to `target` that the owner made. */
   async function towards(target: string) {

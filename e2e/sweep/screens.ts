@@ -691,6 +691,7 @@ export const SCREENS: Screen[] = [
       await toggle.click();
       const confirm = page.getByRole('dialog', { name: r.twoWay });
       await expect(confirm.getByTestId('property-confirm')).toContainText(r.offText('Görevler', TITLES.projects));
+      await expect(confirm.getByTestId('property-confirm').getByRole('button', { name: r.remove, exact: true })).toBeVisible();
     },
   },
   {
