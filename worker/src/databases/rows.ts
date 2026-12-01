@@ -677,13 +677,23 @@ export function catching<T>(fn: () => DbResult<T> | Promise<DbResult<T>>): Promi
 export type RowInput = { title?: string; icon?: string | null; values?: Record<string, unknown>; after?: string | null };
 
 /**
+ * A row made from a form's answers (forms.ts `submitForm`): who may submit (`minRank` on the
+ * database, below `edit_content`), and the one row to write once the database and the answers'
+ * references are read (`rank`: the submitter's on the database); refusals go through `stop`.
+ */
+export type FormRow = { minRank: number; row(db: DbCache, refs: Refs, rank: number): RowInput };
+
+/**
  * Up to 20 rows in database `dbId` (`edit_content` on it), in the order given: each between its
  * slot's neighbours (`after`: undefined at the end, null first, a row id right after it; rows
  * with the same `after` follow each other), a unique id from `next_unique_id`, the status
  * properties' default option, and its values. Answers `{ rows: RowOut[] }` (and, with `pages`,
- * each row's page JSON as POST /api/pages answers it).
+ * each row's page JSON as POST /api/pages answers it). With `form`: one row from a form's answers
+ * (`raw` holds them as its values, for the references the read looks up), written by anyone with
+ * `form.minRank` (the SQL guard too, `edit_content` when the answers add options, F11), answered
+ * with its id alone.
  */
-export function createRows(ctx: RowsCtx, by: Caller, dbId: string, raw: unknown, opts: { pages?: boolean; agent?: AgentWrite } = {}): Promise<DbResult<string>> {
+export function createRows(ctx: RowsCtx, by: Caller, dbId: string, raw: unknown, opts: { pages?: boolean; agent?: AgentWrite; form?: FormRow } = {}): Promise<DbResult<string>> {
   return catching(async () => {
     if (!UUID.test(dbId)) return refuse(404, 'page_not_found');
     if (!Array.isArray(raw) || raw.length < 1 || raw.length > MAX_ROWS) return refuse(400, 'invalid_request');
@@ -706,15 +716,16 @@ export function createRows(ctx: RowsCtx, by: Caller, dbId: string, raw: unknown,
     });
     if (!access || access.r <= 0 || access.trashed_at !== null) return refuse(404, 'page_not_found');
     if (access.kind !== 'database') return refuse(400, 'not_a_database');
-    if (access.r < EDIT_CONTENT) return refuse(403, 'forbidden');
+    if (access.r < (opts.form?.minRank ?? EDIT_CONTENT)) return refuse(403, 'forbidden');
     const full = await complete(ctx, ensured, comp, [dbId]);
     const db = ctx.store.get(dbId);
     if (!db) return refuse(400, 'not_a_database');
     const refs = refsOf(res);
     if (opts.agent) learnAccounts(ctx, refs);
+    if (opts.form) inputs.splice(0, inputs.length, opts.form.row(db, refs, access.r));
     const now = Date.now();
     const draft = new SchemaDraft(db);
-    const txn: Txn = { by, now, guard: CREATE_GUARD, subject: dbId, staged: new Map(), schemas: new Map(), uid: new Map(), ...(opts.pages ? { pages: [] } : {}) };
+    const txn: Txn = { by, now, guard: createGuard(EDIT_CONTENT), subject: dbId, staged: new Map(), schemas: new Map(), uid: new Map(), ...(opts.pages ? { pages: [] } : {}) };
     const uidProp = db.schema.properties.find((p) => p.type === 'unique_id');
     let nextNum = db.next_unique_id;
     // Neighbours only among the rows the writer can see: a new row's key never hints at a hidden one (P5-R49 M1).
@@ -766,9 +777,13 @@ export function createRows(ctx: RowsCtx, by: Caller, dbId: string, raw: unknown,
     if (draft.changed) txn.schemas.set(dbId, draft.schema);
     if (uidProp) txn.uid.set(dbId, nextNum);
     if (opts.pages) txn.pages = made;
+    // A form's answer writes with the submitter's rank; options it adds change the schema: edit_content.
+    if (opts.form && !draft.changed) txn.guard = createGuard(opts.form.minRank);
     const { changed, stale } = reconcileSets(ctx.store, ctx.computer, ensured, full);
     const out = await commit(ctx, txn, changed, stale, full);
     if (!out.ok) return out;
+    // A form's submitter learns only the new row's id (F11).
+    if (opts.form) return ok(JSON.stringify({ row: { id: made[0] } }));
     const list = made.map((id) => ctx.store.get(dbId)?.rows.get(id) ?? txn.staged.get(id)!.row);
     const vouched = { acl: db.page.acl_id, rank: access.r };
     const known = knownRanks(ranks, refs);
@@ -835,7 +850,8 @@ function learnAccounts(ctx: RowsCtx, refs: Refs): void {
   if (missing.length > 0) ctx.computer.users = new Map([...ctx.computer.users, ...missing.map((a) => [a.id, { name: a.name, email: a.email }] as const)]);
 }
 
-const CREATE_GUARD = `EXISTS (SELECT 1 FROM pages g WHERE g.id = ?1 AND g.kind = 'database' AND g.trashed_at IS NULL AND ${rankOnPageSql('g', '?2')} >= ${EDIT_CONTENT})`;
+/** A row create's permission rule: the database live and the caller's rank on it at least `min`. */
+const createGuard = (min: number) => `EXISTS (SELECT 1 FROM pages g WHERE g.id = ?1 AND g.kind = 'database' AND g.trashed_at IS NULL AND ${rankOnPageSql('g', '?2')} >= ${min})`;
 const WRITE_GUARD = `EXISTS (SELECT 1 FROM pages g WHERE g.id = ?1 AND g.kind = 'row' AND g.trashed_at IS NULL AND g.locked = 0 AND ${rankOnPageSql('g', '?2')} >= ${EDIT_CONTENT})`;
 
 // --- writeValues -----------------------------------------------------------------------------------

@@ -1260,6 +1260,33 @@ export const tr = {
       more: (n: number) => `ve ${n} grup daha`,
       percent: (value: string, percent: string) => `${value} (%${percent})`,
     },
+    /** The form view (Plan 5 Task 8): the builder (`edit`) and the form people fill. */
+    form: {
+      title: 'Form başlığı',
+      addDescription: 'Açıklama ekle',
+      addQuestion: 'Soru ekle',
+      question: 'Soru',
+      required: 'Zorunlu',
+      showWhen: 'Şu durumda göster…',
+      anyOf: 'Şu yanıtlardan biri seçilirse',
+      removeCondition: 'Koşulu kaldır',
+      submitLabel: 'Gönder düğmesi metni',
+      confirmation: 'Onay mesajı',
+      preview: 'Önizle',
+      edit: 'Düzenle',
+      submit: 'Gönder',
+      submitted: 'Yanıtınız gönderildi.',
+      another: 'Başka bir yanıt gönder',
+      requiredError: 'Bu soru zorunlu.',
+      /** Ours: names of the builder's controls and its notes. */
+      questionDescription: 'Soru açıklaması',
+      moveQuestion: (name: string) => `“${name}” sorusunu taşı`,
+      deleteQuestion: (name: string) => `“${name}” sorusunu sil`,
+      noQuestions: 'Bu formda henüz soru yok.',
+      noChoice: 'Koşul için önce bir seçim sorusu ekleyin.',
+      /** A question's condition on its card: "Durum: Engelli, Sürüyor". */
+      condition: (question: string, answers: string) => `${question}: ${answers}`,
+    },
     /** The full table (Plan 5 Task 5): layout, calculations, groups, row drag and the keyboard. */
     tableView: {
       wrap: 'Bütün sütunları kaydır',

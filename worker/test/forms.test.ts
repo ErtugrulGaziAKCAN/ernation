@@ -1,0 +1,239 @@
+import { env, runInDurableObject } from 'cloudflare:test';
+import type { Schema } from '@ernation/shared';
+import { beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import type { Workspace } from '../src/databases/workspace-do';
+import type { Env } from '../src/env';
+import { dbHelpers, json, ops, pid, refusal, rows } from './db-helpers';
+import { bootstrapOwner, countingDb, createTeamspace, newUser, send, type Who } from './helpers';
+
+// Form views (Plan 5 Task 8, F11): POST /api/databases/:id/forms/:viewId/responses creates one row
+// from a form's answers through the Workspace DO's row path. Anyone with `view` on the database may
+// answer (spec §7, as Notion's internal forms); below `edit_content` an answer picks existing
+// options only; people answers follow P4-R65/66; 20 a minute and 200 an hour per person.
+
+const e = env as unknown as Env;
+let owner: Who;
+let ali: Who;
+let bea: Who;
+let can: Who;
+/** A guest: may list only the people on the grants of pages they can see (dan is not one). */
+let misafir: Who;
+let dan: Who;
+let ts = '';
+
+beforeAll(async () => {
+  owner = await bootstrapOwner('sahip@form.test');
+  ali = await newUser(owner, 'ali@form.test', 'member');
+  bea = await newUser(owner, 'bea@form.test', 'member');
+  can = await newUser(owner, 'can@form.test', 'member');
+  misafir = await newUser(owner, 'misafir@form.test', 'guest');
+  dan = await newUser(owner, 'dan@form.test', 'member');
+  ts = await createTeamspace(owner, 'Form alanı', 'closed');
+});
+
+const ws = () => e.WORKSPACE.get(e.WORKSPACE.idFromName('workspace'));
+// Every test starts with no submissions counted against anyone.
+beforeEach(() => runInDurableObject(ws(), (_inst: Workspace, state) => void state.storage.sql.exec('DELETE FROM form_log')));
+
+const { newDb } = dbHelpers(() => ({ owner, teamspace: ts }));
+
+const submit = (who: Who, db: string, view: string, answers: unknown) => send('POST', `/api/databases/${db}/forms/${view}/responses`, who, { answers });
+const text = (s: string) => [{ type: 'text', text: s, styles: {} }];
+const optionsOf = (s: Schema, name: string) => (s.properties.find((p) => p.name === name) as { config: { options: { id: string; name: string }[] } }).config.options;
+const rowsOf = async (db: string) =>
+  (await e.DB.prepare(`SELECT id, title, props, created_by FROM pages WHERE parent_id = ? AND kind = 'row' ORDER BY created_at`).bind(db).all<{ id: string; title: string; props: string; created_by: string }>()).results;
+const schemaOf = async (db: string) => JSON.parse((await e.DB.prepare('SELECT schema FROM databases WHERE page_id = ?').bind(db).first<string>('schema'))!) as Schema;
+
+/**
+ * "Talep" by ali: Durum (status, with Engelli), Neden? (text), Etiket (select), Sorumlu (people)
+ * and Proje (a relation to "Projeler"), shared with bea (view), can (edit_content) and the guest
+ * (view); a form view asking every one of them, Durum required and Neden? shown when Durum is
+ * Engelli; and a table view.
+ */
+async function talep() {
+  const projeler = await newDb(ali, 'Projeler');
+  const [proje] = await rows(ali, projeler.id, [{ title: 'Web sitesi' }]);
+  const { id: db } = await newDb(ali, 'Talep', [
+    { name: 'Durum', type: 'status' },
+    { name: 'Neden?', type: 'rich_text' },
+    { name: 'Etiket', type: 'select', config: { options: [{ name: 'Kırmızı', color: 'red' }] } },
+    { name: 'Sorumlu', type: 'people' },
+  ], [[bea, 'view'], [can, 'edit_content'], [misafir, 'view']]);
+  const schema = await ops(ali, db, [{ op: 'add', property: { name: 'Proje', type: 'relation', config: { target: projeler.id } } }]);
+  const durum = pid(schema, 'Durum');
+  const engelli = optionsOf(schema, 'Durum').find((o) => o.name !== 'Başlanmadı' && o.name !== 'Tamamlandı') ?? optionsOf(schema, 'Durum')[1]!;
+  const q = (name: string, more: Record<string, unknown> = {}) => ({ property: name === 'title' ? 'title' : pid(schema, name), label: null, description: null, required: false, show_if: null, ...more });
+  const res = await send('PATCH', `/api/databases/${db}/views`, ali, {
+    ops: [{
+      op: 'add',
+      view: {
+        type: 'form', name: 'Talep formu',
+        form: {
+          title: 'Talep formu', description: '', submit_label: null, confirmation: null,
+          questions: [q('title'), q('Durum', { required: true }), q('Neden?', { required: true, show_if: { property: durum, any_of: [engelli.id] } }), q('Etiket'), q('Sorumlu'), q('Proje')],
+        },
+      },
+    }],
+  });
+  expect(res.status, await res.clone().text()).toBe(200);
+  const views = (await json(res)).views as { id: string; type: string }[];
+  return {
+    db, schema, projeler: projeler.id, proje: proje.id as string,
+    /** Lets `who` see Projeler and its rows. */
+    showProjects: (who: Who) => e.DB.prepare('INSERT INTO acl_grants (acl_id, principal, level) VALUES (?, ?, ?)').bind(`c:${projeler.parent}`, `u:${who.id}`, 'view').run(),
+    form: views.find((v) => v.type === 'form')!.id, table: views.find((v) => v.type === 'table')!.id,
+    p: (name: string) => pid(schema, name), engelli: engelli.id,
+  };
+}
+
+describe('form submissions', () => {
+  it('a member with view submits; the row has the answers and created_by = the member', async () => {
+    const t = await talep();
+    const kirmizi = optionsOf(t.schema, 'Etiket')[0]!.id;
+    await t.showProjects(bea);
+    const res = await submit(bea, t.db, t.form, { title: 'Yazıcı bozuk', [t.p('Durum')]: t.engelli, [t.p('Neden?')]: text('Toner yok'), [t.p('Etiket')]: kirmizi, [t.p('Sorumlu')]: [ali.id], [t.p('Proje')]: [t.proje] });
+    expect(res.status, await res.clone().text()).toBe(201);
+    const id = (await json(res)).row.id as string;
+    const [row] = await rowsOf(t.db);
+    expect(row).toMatchObject({ id, title: 'Yazıcı bozuk', created_by: bea.id });
+    expect(JSON.parse(row!.props)).toEqual({ [t.p('Durum')]: t.engelli, [t.p('Neden?')]: text('Toner yok'), [t.p('Etiket')]: kirmizi, [t.p('Sorumlu')]: [ali.id], [t.p('Proje')]: [t.proje] });
+    // The owner sees it in the table like any row.
+    const q = await json(await send('POST', `/api/databases/${t.db}/query`, ali, { view_id: t.table }));
+    expect(q.rows.map((r: { id: string }) => r.id)).toEqual([id]);
+  });
+
+  it('a hidden question\'s answer is dropped; a required one missing → 400 form_required', async () => {
+    const t = await talep();
+    const res = await submit(bea, t.db, t.form, { title: 'Bir', [t.p('Durum')]: optionsOf(t.schema, 'Durum')[0]!.id, [t.p('Neden?')]: text('gizli soru') });
+    expect(res.status).toBe(201);
+    expect(JSON.parse((await rowsOf(t.db))[0]!.props)).toEqual({ [t.p('Durum')]: optionsOf(t.schema, 'Durum')[0]!.id });
+    expect(await refusal(await submit(bea, t.db, t.form, { title: 'İki' }))).toEqual({ status: 400, code: 'form_required', params: { property: 'Durum' } });
+    expect(await refusal(await submit(bea, t.db, t.form, { [t.p('Durum')]: t.engelli }))).toEqual({ status: 400, code: 'form_required', params: { property: 'Neden?' } });
+    expect(await refusal(await submit(bea, t.db, t.form, { [t.p('Durum')]: t.engelli, yok: 1 }))).toEqual({ status: 400, code: 'form_unknown_question', params: { property: 'yok' } });
+    expect(await rowsOf(t.db)).toHaveLength(1);
+  });
+
+  it('a member with view cannot add a select option through a form', async () => {
+    const t = await talep();
+    const before = await schemaOf(t.db);
+    const answers = { [t.p('Durum')]: t.engelli, [t.p('Neden?')]: text('x'), [t.p('Etiket')]: { name: 'Sarı' } };
+    expect(await refusal(await submit(bea, t.db, t.form, answers))).toEqual({ status: 400, code: 'invalid_property_value', params: { property: 'Etiket' } });
+    expect(await schemaOf(t.db)).toEqual(before);
+    expect(await rowsOf(t.db)).toEqual([]);
+    // With edit_content it creates the option, as a cell would.
+    expect((await submit(can, t.db, t.form, answers)).status).toBe(201);
+    expect(optionsOf(await schemaOf(t.db), 'Etiket').map((o) => o.name)).toEqual(['Kırmızı', 'Sarı']);
+  });
+
+  it('a person the answerer may not list → invalid_property_value; a relation target they cannot see reads as an unknown one', async () => {
+    const t = await talep();
+    const base = { [t.p('Durum')]: optionsOf(t.schema, 'Durum')[0]!.id };
+    // The guest lists only the people on the grants of the pages they see (ali is, dan is not).
+    expect(await refusal(await submit(misafir, t.db, t.form, { ...base, [t.p('Sorumlu')]: [dan.id] }))).toEqual({ status: 400, code: 'invalid_property_value', params: { property: 'Sorumlu' } });
+    expect((await submit(misafir, t.db, t.form, { ...base, [t.p('Sorumlu')]: [ali.id] })).status).toBe(201);
+    // Projeler is ali's alone: its row is hidden from bea, and refused exactly like an id of nothing.
+    const hidden = await refusal(await submit(bea, t.db, t.form, { ...base, [t.p('Proje')]: [t.proje] }));
+    const unknown = await refusal(await submit(bea, t.db, t.form, { ...base, [t.p('Proje')]: [crypto.randomUUID()] }));
+    expect(hidden).toEqual({ status: 404, code: 'relation_target_not_found' });
+    expect(unknown).toEqual(hidden);
+    expect(await rowsOf(t.db)).toHaveLength(1);
+  });
+
+  it('a non-form view → not_a_form; an unknown view → view_not_found', async () => {
+    const t = await talep();
+    expect(await refusal(await submit(bea, t.db, t.table, { title: 'x' }))).toEqual({ status: 400, code: 'not_a_form' });
+    expect(await refusal(await submit(bea, t.db, crypto.randomUUID(), { title: 'x' }))).toEqual({ status: 404, code: 'view_not_found' });
+    expect(await refusal(await submit(bea, t.db, t.form, 'yanıt'))).toEqual({ status: 400, code: 'invalid_request' });
+    expect(await rowsOf(t.db)).toEqual([]);
+  });
+
+  it('the 21st submission in a minute → 429 form_rate_limited with Retry-After', async () => {
+    const t = await talep();
+    const answers = { [t.p('Durum')]: t.engelli, [t.p('Neden?')]: text('x') };
+    for (let i = 0; i < 20; i++) expect((await submit(bea, t.db, t.form, { ...answers, title: `Yanıt ${i}` })).status).toBe(201);
+    const res = await submit(bea, t.db, t.form, answers);
+    expect(res.status).toBe(429);
+    expect((await json(res)).code).toBe('form_rate_limited');
+    const wait = Number(res.headers.get('retry-after'));
+    expect(wait).toBeGreaterThanOrEqual(1);
+    expect(wait).toBeLessThanOrEqual(60);
+    expect(await rowsOf(t.db)).toHaveLength(20);
+    // Another person still may; refused submissions count for nothing.
+    expect((await submit(can, t.db, t.form, answers)).status).toBe(201);
+  });
+
+  it('the 201st submission in an hour → 429 form_rate_limited', async () => {
+    const t = await talep();
+    // 200 submissions spread over the last hour, none in the last minute, each with its rows written.
+    await runInDurableObject(ws(), (_inst: Workspace, state) => {
+      const now = Date.now();
+      for (let i = 0; i < 200; i++) state.storage.sql.exec('INSERT INTO form_log (actor, at, rows) VALUES (?, ?, ?)', bea.id, now - 3_500_000 + i * 17_000, 9);
+    });
+    const res = await submit(bea, t.db, t.form, { [t.p('Durum')]: t.engelli, [t.p('Neden?')]: text('x') });
+    expect(res.status).toBe(429);
+    expect((await json(res)).code).toBe('form_rate_limited');
+    // The oldest leaves the hour ~100 s from now.
+    const wait = Number(res.headers.get('retry-after'));
+    expect(wait).toBeGreaterThan(90);
+    expect(wait).toBeLessThanOrEqual(101);
+    expect(await rowsOf(t.db)).toEqual([]);
+  });
+
+  it('a trashed database refuses the submission and writes nothing', async () => {
+    const t = await talep();
+    expect((await send('DELETE', `/api/pages/${t.db}`, ali)).status).toBe(200);
+    const version = await e.DB.prepare('SELECT version FROM databases WHERE page_id = ?').bind(t.db).first<number>('version');
+    expect(await refusal(await submit(bea, t.db, t.form, { [t.p('Durum')]: t.engelli, [t.p('Neden?')]: text('x') }))).toEqual({ status: 404, code: 'page_not_found' });
+    expect(await rowsOf(t.db)).toEqual([]);
+    expect(await e.DB.prepare('SELECT version FROM databases WHERE page_id = ?').bind(t.db).first<number>('version')).toBe(version);
+  });
+
+  it('an invisible database → 404, the same as no database', async () => {
+    const t = await talep();
+    const hidden = await refusal(await submit(dan, t.db, t.form, { title: 'x' }));
+    expect(hidden).toEqual({ status: 404, code: 'page_not_found' });
+    expect(await refusal(await submit(dan, crypto.randomUUID(), t.form, { title: 'x' }))).toEqual(hidden);
+    // A view id of a database dan cannot see says nothing about the view either.
+    expect(await refusal(await submit(dan, t.db, t.table, { title: 'x' }))).toEqual(hidden);
+    expect(await refusal(await submit(dan, t.db, 'not-an-id', { title: 'x' }))).toEqual(hidden);
+    expect(await rowsOf(t.db)).toEqual([]);
+  });
+
+  it('the response holds only the row id', async () => {
+    const t = await talep();
+    const res = await submit(bea, t.db, t.form, { title: 'Sadece kimlik', [t.p('Durum')]: t.engelli, [t.p('Neden?')]: text('x') });
+    expect(res.status).toBe(201);
+    const body = await json(res);
+    expect(Object.keys(body)).toEqual(['row']);
+    expect(Object.keys(body.row)).toEqual(['id']);
+    expect(body.row.id).toMatch(/^[0-9a-f-]{36}$/);
+  });
+
+  it('rows read/written per submission (record)', async () => {
+    const t = await talep();
+    const answers = { title: 'Ölçüm', [t.p('Durum')]: t.engelli, [t.p('Neden?')]: text('x'), [t.p('Sorumlu')]: [ali.id] };
+    // Warm: the DO has read the database.
+    expect((await submit(bea, t.db, t.form, answers)).status).toBe(201);
+    const measured = await runInDurableObject(ws(), async (inst: Workspace) => {
+      const holder = inst as unknown as { env: Env };
+      const real = holder.env;
+      const counted = countingDb(real.DB);
+      holder.env = { ...real, DB: counted.db };
+      try {
+        const r = await inst.submitForm({ id: bea.id, role: bea.role }, t.db, t.form, answers);
+        return { ok: r.ok, read: counted.rowsRead(), written: counted.rowsWritten(), calls: counted.calls() };
+      } finally {
+        holder.env = real;
+      }
+    });
+    // Recorded in spec §12 (measured warm: 2 D1 calls, 58 rows read, 11 written): the read batch
+    // (access, references, catch-up) and the write batch (the row, its change, the version).
+    expect(measured.ok).toBe(true);
+    expect(measured.calls).toBe(2);
+    expect(measured.written).toBeLessThanOrEqual(12);
+    expect(measured.read).toBeLessThanOrEqual(65);
+    // The log holds what D1 reported for it.
+    const logged = await runInDurableObject(ws(), (_inst: Workspace, state) => state.storage.sql.exec<{ rows: number }>('SELECT rows FROM form_log WHERE actor = ? ORDER BY at DESC LIMIT 1', bea.id).one().rows);
+    expect(logged).toBe(measured.written);
+  });
+});

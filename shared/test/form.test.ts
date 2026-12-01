@@ -1,0 +1,113 @@
+import { describe, expect, it } from 'vitest';
+import type { PropertyDef, Schema } from '../src/database';
+import { checkFormAnswers, visibleQuestions, type FormQuestion, type FormSettings } from '../src/views';
+
+// The form view (Plan 5 Task 8): which questions show for the answers so far (show_if), and the
+// check of a submission: only visible questions, required ones answered, options and people as
+// the answerer may write them (F11, P4-R65/66).
+
+const ME = '1b0c5a4e-1f2d-4c3b-9a8e-7d6c5b4a3f21';
+const STRANGER = '2b0c5a4e-1f2d-4c3b-9a8e-7d6c5b4a3f21';
+const PROPS: PropertyDef[] = [
+  { id: 'title', name: 'Ad', type: 'title', config: {} },
+  {
+    id: 'durum', name: 'Durum', type: 'status',
+    config: {
+      options: [{ id: 'bsl', name: 'Başlanmadı', color: 'default' }, { id: 'eng', name: 'Engelli', color: 'red' }],
+      groups: [{ id: 'to_do', option_ids: ['bsl'] }, { id: 'in_progress', option_ids: ['eng'] }, { id: 'complete', option_ids: [] }],
+      default: 'bsl',
+    },
+  },
+  { id: 'neden', name: 'Neden?', type: 'rich_text', config: {} },
+  { id: 'etiket', name: 'Etiket', type: 'select', config: { options: [{ id: 'kirmizi', name: 'Kırmızı', color: 'red' }] } },
+  { id: 'etiketler', name: 'Etiketler', type: 'multi_select', config: { options: [{ id: 'a', name: 'A', color: 'red' }, { id: 'b', name: 'B', color: 'blue' }] } },
+  { id: 'onay', name: 'Onay', type: 'checkbox', config: {} },
+  { id: 'sorumlu', name: 'Sorumlu', type: 'people', config: { limit: null } },
+  { id: 'sayi', name: 'Sayı', type: 'number', config: { format: 'number', decimals: null, show_as: 'number', color: 'default', divide_by: 100 } },
+  { id: 'formul', name: 'Formül', type: 'formula', config: { expression: '1' } },
+];
+const SCHEMA: Schema = { properties: PROPS, sub_items: null };
+
+const q = (property: string, more: Partial<FormQuestion> = {}): FormQuestion => ({ property, label: null, description: null, required: false, show_if: null, ...more });
+const formOf = (questions: FormQuestion[]): FormSettings => ({ title: 'Talep formu', description: '', questions, submit_label: null, confirmation: null });
+const FORM = formOf([
+  q('title'),
+  q('durum', { required: true }),
+  q('neden', { label: 'Neden engelli?', required: true, show_if: { property: 'durum', any_of: ['eng'] } }),
+  q('etiket'),
+  q('etiketler'),
+  q('sayi', { show_if: { property: 'etiketler', any_of: ['b'] } }),
+  q('onay'),
+  q('sorumlu', { show_if: { property: 'onay', any_of: ['true'] } }),
+]);
+
+let n = 0;
+const ctx = (canAddOptions: boolean) => ({ newId: () => `yeni${++n}`, isUser: (id: string) => id === ME, canAddOptions });
+const text = (s: string) => [{ type: 'text', text: s, styles: {} }];
+const shown = (answers: Record<string, unknown>) => visibleQuestions(FORM, answers).map((x) => x.property);
+
+describe('visibleQuestions', () => {
+  it('a question with show_if hides until its answer matches', () => {
+    expect(shown({})).toEqual(['title', 'durum', 'etiket', 'etiketler', 'onay']);
+    expect(shown({ durum: 'bsl' })).not.toContain('neden');
+    expect(shown({ durum: 'eng' })).toContain('neden');
+    // Any one of a multi_select's options; a checkbox by "true"/"false".
+    expect(shown({ etiketler: ['a'] })).not.toContain('sayi');
+    expect(shown({ etiketler: ['a', 'b'] })).toContain('sayi');
+    expect(shown({ onay: false })).not.toContain('sorumlu');
+    expect(shown({ onay: true })).toContain('sorumlu');
+  });
+
+  it('a question whose condition reads a hidden question stays hidden', () => {
+    const chain = formOf([q('onay'), q('durum', { show_if: { property: 'onay', any_of: ['true'] } }), q('neden', { show_if: { property: 'durum', any_of: ['eng'] } })]);
+    expect(visibleQuestions(chain, { onay: false, durum: 'eng' }).map((x) => x.property)).toEqual(['onay']);
+    expect(visibleQuestions(chain, { onay: true, durum: 'eng' }).map((x) => x.property)).toEqual(['onay', 'durum', 'neden']);
+  });
+});
+
+describe('checkFormAnswers', () => {
+  it('a hidden required question is not required, and its answer is dropped', () => {
+    const r = checkFormAnswers(FORM, SCHEMA, { title: 'Bir talep', durum: 'bsl', neden: text('gizli kalmalı') }, ctx(false));
+    expect(r).toEqual({ ok: true, title: 'Bir talep', values: { durum: 'bsl' } });
+  });
+
+  it('a missing required answer → form_required {property}', () => {
+    expect(checkFormAnswers(FORM, SCHEMA, { title: 'Bir talep' }, ctx(false))).toEqual({ ok: false, code: 'form_required', params: { property: 'Durum' } });
+    // The question's own label names it; an empty text is no answer.
+    expect(checkFormAnswers(FORM, SCHEMA, { durum: 'eng', neden: text('') }, ctx(false))).toEqual({ ok: false, code: 'form_required', params: { property: 'Neden engelli?' } });
+    expect(checkFormAnswers(FORM, SCHEMA, { durum: 'eng', neden: text('Bekliyor') }, ctx(false))).toEqual({ ok: true, title: '', values: { durum: 'eng', neden: text('Bekliyor') } });
+    // A required checkbox must be ticked.
+    const consent = formOf([q('onay', { required: true })]);
+    expect(checkFormAnswers(consent, SCHEMA, { onay: false }, ctx(false))).toEqual({ ok: false, code: 'form_required', params: { property: 'Onay' } });
+    expect(checkFormAnswers(consent, SCHEMA, { onay: true }, ctx(false))).toEqual({ ok: true, title: '', values: { onay: true } });
+  });
+
+  it('an answer to a property that is not a question → form_unknown_question', () => {
+    const narrow = formOf([q('title')]);
+    expect(checkFormAnswers(narrow, SCHEMA, { title: 'x', sayi: 3 }, ctx(true))).toEqual({ ok: false, code: 'form_unknown_question', params: { property: 'Sayı' } });
+    // A computed property, or no property at all.
+    expect(checkFormAnswers(narrow, SCHEMA, { formul: 1 }, ctx(true))).toEqual({ ok: false, code: 'form_unknown_question', params: { property: 'Formül' } });
+    expect(checkFormAnswers(narrow, SCHEMA, { yok: 1 }, ctx(true))).toEqual({ ok: false, code: 'form_unknown_question', params: { property: 'yok' } });
+  });
+
+  it('a new select name creates an option when canAddOptions', () => {
+    const r = checkFormAnswers(FORM, SCHEMA, { durum: 'bsl', etiket: { name: 'Sarı' }, etiketler: ['a', { name: 'C' }] }, ctx(true));
+    // The answers go to the row write as given: it adds the options.
+    expect(r).toEqual({ ok: true, title: '', values: { durum: 'bsl', etiket: { name: 'Sarı' }, etiketler: ['a', { name: 'C' }] } });
+    // Naming an existing option is not a new one.
+    expect(checkFormAnswers(FORM, SCHEMA, { durum: 'bsl', etiket: { name: 'Kırmızı' } }, ctx(false))).toMatchObject({ ok: true });
+  });
+
+  it('a new select name without canAddOptions → invalid_property_value', () => {
+    expect(checkFormAnswers(FORM, SCHEMA, { durum: 'bsl', etiket: { name: 'Sarı' } }, ctx(false))).toEqual({ ok: false, code: 'invalid_property_value', params: { property: 'Etiket' } });
+    expect(checkFormAnswers(FORM, SCHEMA, { durum: 'bsl', etiketler: ['a', { name: 'C' }] }, ctx(false))).toEqual({ ok: false, code: 'invalid_property_value', params: { property: 'Etiketler' } });
+    // An unknown status option reads the same.
+    expect(checkFormAnswers(FORM, SCHEMA, { durum: 'nope' }, ctx(true))).toEqual({ ok: false, code: 'invalid_property_value', params: { property: 'Durum' } });
+  });
+
+  it('a person outside the listable set → invalid_property_value', () => {
+    const answers = (id: string) => ({ durum: 'bsl', onay: true, sorumlu: [id] });
+    expect(checkFormAnswers(FORM, SCHEMA, answers(STRANGER), ctx(true))).toEqual({ ok: false, code: 'invalid_property_value', params: { property: 'Sorumlu' } });
+    expect(checkFormAnswers(FORM, SCHEMA, answers(ME), ctx(true))).toEqual({ ok: true, title: '', values: { durum: 'bsl', onay: true, sorumlu: [ME] } });
+  });
+});

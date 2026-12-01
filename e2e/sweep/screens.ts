@@ -273,6 +273,22 @@ async function chartPage(page: Page, seed: Seed, key: PageKey, view: string, sta
   await expect(page.getByTestId(state)).toBeVisible();
 }
 
+/** "Form denemesi"'s form view opened by its link: the builder (owner) or the form to fill (member) drawn. */
+async function formPage(page: Page, seed: Seed, state: 'form-builder' | 'form-fill') {
+  await page.goto(`/p/${seed.forms}?v=${encodeURIComponent(seed.formView)}`);
+  await expect(sidebar(page)).toBeVisible({ timeout: 15_000 });
+  await expect(page.getByTestId('page-title')).toHaveText(TITLES.forms);
+  await expect(page.getByTestId(state)).toBeVisible({ timeout: 15_000 });
+}
+
+/** Picks `option` in the form's choice question `label`. */
+async function formChoose(page: Page, label: string, option: string) {
+  await page.getByRole('group', { name: label, exact: true }).getByTestId('db-cell-value').click();
+  const list = page.getByRole('listbox', { name: label });
+  await list.getByRole('option', { name: option }).click();
+  await expect(list).toBeHidden();
+}
+
 /** Long view names are cut in their tab, the full name in the view menu and the overflow list. */
 const VIEW_TAB_ELLIPSIS = [...SHELL_ELLIPSIS, '.db-tab-name', '.menu-label'];
 /** The table's screens: a view tab, a menu label or a cell with wrap off (SHELL_ELLIPSIS) may be cut. */
@@ -829,6 +845,64 @@ export const SCREENS: Screen[] = [
     open: async (page, { seed, m }) => {
       await chartPage(page, seed, 'charts', seed.chartViews.noAxis, 'chart-no-axis');
       await expect(page.getByTestId('chart-no-axis')).toHaveText(m.database.chart.noAxis);
+    },
+  },
+
+  // ---- the form view (Plan 5 Task 8) ----
+  {
+    name: 'form-builder',
+    who: 'owner',
+    // A question card's property name is cut in its header; the full name is its label's placeholder.
+    ellipsis: [...VIEW_TAB_ELLIPSIS, '.form-card-prop span'],
+    open: async (page, { seed }) => {
+      await formPage(page, seed, 'form-builder');
+      await expect(page.getByTestId('form-builder-question')).toHaveCount(4);
+      await expect(page.getByTestId('form-condition')).toHaveText('Durum: Engelli');
+    },
+  },
+  {
+    name: 'form-builder-condition',
+    who: 'owner',
+    ellipsis: [...VIEW_TAB_ELLIPSIS, '.form-card-prop span'],
+    open: async (page, { seed, m }) => {
+      await formPage(page, seed, 'form-builder');
+      await page.getByTestId('form-condition').click();
+      const menu = page.getByRole('dialog', { name: m.database.form.showWhen });
+      await expect(menu.getByTestId('form-condition-answer')).toHaveCount(4);
+    },
+  },
+  {
+    name: 'form-fill',
+    who: 'member',
+    ellipsis: VIEW_TAB_ELLIPSIS,
+    open: async (page, { seed }) => {
+      await formPage(page, seed, 'form-fill');
+      await expect(page.getByTestId('form-builder')).toHaveCount(0);
+      // Engelli shows the conditional "Neden?".
+      await formChoose(page, 'Durum', 'Engelli');
+      await expect(page.getByRole('group', { name: 'Neden?', exact: true })).toBeVisible();
+    },
+  },
+  {
+    name: 'form-fill-error',
+    who: 'member',
+    ellipsis: VIEW_TAB_ELLIPSIS,
+    open: async (page, { seed, m }) => {
+      await formPage(page, seed, 'form-fill');
+      await page.getByTestId('form-submit').click();
+      await expect(page.getByTestId('form-question-error')).toHaveText(m.database.form.requiredError);
+    },
+  },
+  {
+    name: 'form-submitted',
+    who: 'member',
+    ellipsis: VIEW_TAB_ELLIPSIS,
+    open: async (page, { seed, m }) => {
+      await formPage(page, seed, 'form-fill');
+      await formChoose(page, 'Durum', 'Sürüyor');
+      await page.getByTestId('form-submit').click();
+      await expect(page.getByTestId('form-done')).toContainText(m.database.form.submitted);
+      await expect(page.getByTestId('form-another')).toHaveText(m.database.form.another);
     },
   },
 
