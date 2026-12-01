@@ -1,22 +1,26 @@
 // A form view's answers (spec §7, Plan 5 Task 8): which questions show for the answers so far, and
 // the check of a submission before the Workspace DO writes it as a new row (worker forms.ts). The
 // browser (FormFill) and the Worker run the same rules.
-import { clip, isObj } from '../database/schema';
+import { cleanName, clip, isObj } from '../database/schema';
 import { MAX_NAME_CHARS, type PropertyDef, type Schema } from '../database/types';
 import { normalizeValue, type ValueCtx } from '../database/values';
 import type { FormQuestion, FormSettings } from './types';
 
 /**
  * An answer as the keys a show_if lists: a select or status option id, any multi_select id, or a
- * checkbox's "true"/"false". With `schema`, an option named `{ name }` reads as its id, as the row
- * write stores it (Task 8 review M7); a new name matches nothing.
+ * checkbox's "true"/"false". With `schema`, an option named `{ name }` reads as its id, its name
+ * cleaned as the row write cleans it (`cleanName`: trimmed, NFC; review M7, re-review N2); a new
+ * name matches nothing.
  */
 function choiceKeys(answer: unknown, prop: PropertyDef | undefined): string[] {
   if (typeof answer === 'boolean') return [String(answer)];
   const options = prop && (prop.type === 'select' || prop.type === 'multi_select' || prop.type === 'status') ? prop.config.options : [];
   const key = (x: unknown): string[] => {
     if (typeof x === 'string') return [x];
-    if (isObj(x) && typeof x.name === 'string') return options.filter((o) => o.name === x.name).map((o) => o.id);
+    if (isObj(x)) {
+      const name = cleanName(x.name);
+      return name === null ? [] : options.filter((o) => o.name === name).map((o) => o.id);
+    }
     return [];
   };
   return Array.isArray(answer) ? answer.flatMap(key) : key(answer);

@@ -290,7 +290,8 @@ export function FormBuilder(props: { form: FormSettings; schema: Schema; onChang
                 onSave={(description) => update(q.property, { description: description.trim() || null })}
               />
               <div className="form-card-foot">
-                {q.show_if && on ? (
+                {/* A condition listing no answer is none (the server prunes it, re-review N1). */}
+                {q.show_if && q.show_if.any_of.length > 0 && on ? (
                   <>
                     <button type="button" className="form-condition" data-testid="form-condition" onClick={(e) => setCondition({ property: q.property, anchor: e.currentTarget })}>
                       {mf.condition(

@@ -186,7 +186,9 @@ function form(v: unknown, schema: Schema, props: Map<string, PropertyDef>): Form
         if (!CHOICE_TYPES.has(on.type) || !questions.some((x) => x.property === s.property)) return bad('form');
         const known = on.type === 'checkbox' ? new Set(['true', 'false']) : new Set((on.config as SelectConfig).options.map((x) => x.id));
         if (on.type === 'checkbox' && Array.isArray(s.any_of) && s.any_of.some((x) => !known.has(x as string))) return bad('form');
-        showIf = { property: s.property, any_of: strings(s.any_of, 'form', (x) => known.has(x)) };
+        const any = strings(s.any_of, 'form', (x) => known.has(x));
+        // A condition listing no answer (its options deleted) is no condition (Task 8 re-review N1).
+        showIf = any.length > 0 ? { property: s.property, any_of: any } : null;
       }
     }
     questions.push({
@@ -422,7 +424,9 @@ function pruneView(schema: Schema, props: Map<string, PropertyDef>, view: FullVi
         if (!on || !CHOICE_TYPES.has(on.type) || !kept.some((x) => x.property === showIf!.property)) showIf = null;
         else if (on.type !== 'checkbox') {
           const ids = new Set((on.config as SelectConfig).options.map((o) => o.id));
-          showIf = { ...showIf, any_of: showIf.any_of.filter((x) => ids.has(x)) };
+          const any = showIf.any_of.filter((x) => ids.has(x));
+          // Every option it listed is gone: the question has no condition left (Task 8 re-review N1).
+          showIf = any.length > 0 ? { ...showIf, any_of: any } : null;
         }
       }
       kept.push(showIf === q.show_if ? q : { ...q, show_if: showIf });

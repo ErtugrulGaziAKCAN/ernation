@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { PropertyDef, Schema } from '../src/database';
-import { checkFormAnswers, defaultView, normalizeStoredViews, visibleQuestions, type FormQuestion, type FormSettings } from '../src/views';
+import { checkFormAnswers, defaultView, normalizeStoredViews, normalizeView, pruneViews, visibleQuestions, type FormQuestion, type FormSettings } from '../src/views';
 
 // The form view (Plan 5 Task 8): which questions show for the answers so far (show_if), and the
 // check of a submission: only visible questions, required ones answered, options and people as
@@ -78,6 +78,32 @@ describe('conditions on raw and stored answers (review M1, M7)', () => {
     expect(visibleQuestions(FORM, { durum: { name: 'Yeni' } }, SCHEMA).map((x) => x.property)).not.toContain('neden');
     // The server keeps the answer of a question shown that way.
     expect(checkFormAnswers(FORM, SCHEMA, { durum: 'bsl', etiketler: [{ name: 'B' }], sayi: 3 }, ctx(false))).toEqual({ ok: true, title: '', values: { durum: 'bsl', etiketler: [{ name: 'B' }], sayi: 3 } });
+  });
+});
+
+describe('a condition whose options are all deleted (re-review N1)', () => {
+  const view = () => ({
+    ...defaultView('form', SCHEMA, { id: 'f', name: 'Form' }),
+    form: { title: '', description: '', submit_label: null, confirmation: null, questions: [q('durum'), q('neden', { required: true, show_if: { property: 'durum', any_of: ['eng'] } })] },
+  });
+  it('pruning after the schema change clears it: the question has no condition left', () => {
+    const durum = PROPS.find((p) => p.id === 'durum')! as Extract<PropertyDef, { type: 'status' }>;
+    const without = { ...durum, config: { ...durum.config, options: durum.config.options.filter((o) => o.id !== 'eng'), groups: durum.config.groups.map((g) => ({ ...g, option_ids: g.option_ids.filter((x) => x !== 'eng') })) } };
+    const schema: Schema = { ...SCHEMA, properties: PROPS.map((p) => (p.id === 'durum' ? without : p)) as PropertyDef[] };
+    const [pruned] = pruneViews(schema, [view()], { changed: new Set(['durum']), formulaTypes: new Map() });
+    expect(pruned!.form!.questions[1]!.show_if).toBeNull();
+    // A stored condition listing nothing reads as none too.
+    const stored = { ...view(), form: { ...view().form, questions: [q('durum'), q('neden', { show_if: { property: 'durum', any_of: [] } })] } };
+    const r = normalizeView(SCHEMA, stored, new Map());
+    expect(r.ok && r.view.form!.questions[1]!.show_if).toBeNull();
+  });
+});
+
+describe('option names in conditions are cleaned as the row write cleans them (re-review N2)', () => {
+  it('a name with spaces or another Unicode form opens the question its option does', () => {
+    expect(visibleQuestions(FORM, { durum: 'bsl', etiketler: [{ name: '  B ' }] }, SCHEMA).map((x) => x.property)).toContain('sayi');
+    const decomposed = formOf([q('etiket'), q('sayi', { show_if: { property: 'etiket', any_of: ['kirmizi'] } })]);
+    expect(visibleQuestions(decomposed, { etiket: { name: 'Kırmızı'.normalize('NFD') } }, SCHEMA).map((x) => x.property)).toEqual(['etiket', 'sayi']);
   });
 });
 
