@@ -12,6 +12,12 @@
   gap: 2px;
   min-width: 0;
 }
+.db-tablist {
+  display: flex;
+  align-items: stretch;
+  gap: 2px;
+  min-width: 0;
+}
 .db-tab {
   position: relative;
   display: flex;
@@ -176,6 +182,8 @@
 .db-props-handle {
   display: flex;
   flex: none;
+  padding: 2px 0;
+  border-radius: var(--radius-control);
   color: var(--icon-secondary);
   cursor: grab;
 }

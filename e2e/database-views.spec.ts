@@ -21,7 +21,9 @@ let props: Record<string, string> = {};
 
 const tabs = (page: Page) => page.getByTestId('db-view-tab');
 const tabNames = (page: Page) => tabs(page).locator('.db-tab-name').allInnerTexts();
-const activeTab = (page: Page) => page.locator('[data-testid="db-view-tab"][aria-current="true"]');
+const activeTab = (page: Page) => page.locator('[data-testid="db-view-tab"][aria-selected="true"]');
+/** The page has run its idle callbacks: every request the last step started has been sent. */
+const settled = (page: Page) => page.evaluate(() => new Promise<void>((done) => requestIdleCallback(() => done(), { timeout: 2000 })));
 const viewsSaved = (page: Page) => page.waitForResponse((r) => r.request().method() === 'PATCH' && new URL(r.url()).pathname === `/api/databases/${db}/views` && r.ok());
 const queried = (page: Page) => page.waitForResponse((r) => r.request().method() === 'POST' && new URL(r.url()).pathname === `/api/databases/${db}/query` && r.ok());
 const headers = (page: Page) => page.getByTestId('db-table').locator('thead th[data-property]').evaluateAll((ths) => ths.map((th) => (th as HTMLElement).dataset.property!));
@@ -114,6 +116,18 @@ test('add a Pano view, rename it "Durum panosu", duplicate, drag it first, delet
   await openDb(owner);
   expect(await tabNames(owner)).toEqual(['Durum panosu', 'Tablo']);
   await expect(activeTab(owner)).toHaveText('Durum panosu');
+
+  // The keyboard moves a tab too (Alt+→ / Alt+←), and focus stays on it.
+  await activeTab(owner).focus();
+  saved = viewsSaved(owner);
+  await owner.keyboard.press('Alt+ArrowRight');
+  await saved;
+  await expect.poll(() => tabNames(owner)).toEqual(['Tablo', 'Durum panosu']);
+  await expect(activeTab(owner)).toBeFocused();
+  saved = viewsSaved(owner);
+  await owner.keyboard.press('Alt+ArrowLeft');
+  await saved;
+  await expect.poll(() => tabNames(owner)).toEqual(['Durum panosu', 'Tablo']);
 });
 
 test('copy link to view opens that view in a new tab', async () => {
@@ -221,9 +235,13 @@ test('switching views is one query request (F27)', async () => {
     if (ws.url().endsWith(`/api/databases/${db}/live`)) seen.push('WS /live');
   });
   const live = owner.waitForEvent('websocket', (ws) => ws.url().endsWith(`/api/databases/${db}/live`));
+  // The second query is the re-read once the socket is open.
+  let answers = 0;
+  const reread = owner.waitForResponse((r) => r.request().method() === 'POST' && new URL(r.url()).pathname === `/api/databases/${db}/query` && ++answers === 2);
   await openDb(owner);
   await live;
-  await owner.waitForTimeout(500);
+  await reread;
+  await settled(owner);
   // The schema and views, the first page, the live socket, and the first page again once the
   // socket is open (Plan 4's M2: a change made before it opened is not missed).
   expect(seen.sort()).toEqual(['GET /', 'POST /query', 'POST /query', 'WS /live'].sort());
@@ -232,7 +250,7 @@ test('switching views is one query request (F27)', async () => {
   await tabs(owner).nth(1).click();
   await answered;
   await expect(activeTab(owner)).toHaveText('Tablo');
-  await owner.waitForTimeout(1000);
+  await settled(owner);
   expect(seen).toEqual(['POST /query']);
   owner.off('request', onRequest);
 });

@@ -47,7 +47,8 @@ export function ViewMenu(props: {
   const { view } = props;
   const name = viewLabel(m, view);
   const [mode, setMode] = useState<'menu' | 'rename' | 'icon' | 'delete'>('menu');
-  const [text, setText] = useState(view.name || name);
+  const initial = view.name || name;
+  const [text, setText] = useState(initial);
 
   if (mode === 'icon') {
     return <IconPicker anchor={props.anchor} hasIcon={!!view.icon} pageId={props.pageId} onClose={props.onClose} onPick={(v) => props.onIcon(v)} />;
@@ -59,8 +60,9 @@ export function ViewMenu(props: {
   }
   if (mode === 'rename') {
     const save = () => {
+      // Unchanged text keeps the name as it was: an unnamed view stays unnamed (review M1).
       const t = text.trim();
-      if (t !== view.name) props.onRename(t);
+      if (text !== initial && t !== view.name) props.onRename(t);
       props.onClose();
     };
     return (

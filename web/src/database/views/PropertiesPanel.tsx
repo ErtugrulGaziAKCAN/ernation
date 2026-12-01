@@ -1,13 +1,14 @@
 import type { FullView, PropertyDef } from '@ernation/shared';
 import { Eye, EyeOff, GripVertical } from 'lucide-react';
-import { useRef, useState, type DragEvent } from 'react';
+import { useLayoutEffect, useRef, useState, type DragEvent, type KeyboardEvent } from 'react';
 import { useT } from '../../i18n';
 import { Popover, type Anchor } from '../../ui/Popover';
 import { PropertyName } from '../Table';
 
 // "⋯ › Özellikler" of a view (Plan 5 Task 3, parity "Alan görünürlüğü ve sırası", `edit`): the
-// properties shown, in the view's order, each with its drag handle (`order`) and eye (`hidden`),
-// then the hidden ones; "Tümünü gizle" / "Tümünü göster". The title is never hidden.
+// properties shown, in the view's order, each with its drag handle (`order`; on the keyboard
+// Alt+↑/↓ on the handle) and eye (`hidden`), then the hidden ones; "Tümünü gizle" / "Tümünü
+// göster". The title is never hidden.
 
 /** The view's properties in its order (ids `order` names first, the rest in schema order), and which of them it hides. */
 export function viewProperties(properties: PropertyDef[], view: Pick<FullView, 'order' | 'hidden'> | null): { shown: PropertyDef[]; hidden: PropertyDef[] } {
@@ -38,6 +39,26 @@ export function PropertiesPanel(props: { anchor: Anchor; view: FullView; propert
   const dragged = useRef<string | null>(null);
   const [drop, setDrop] = useState<{ id: string; side: 'before' | 'after' } | null>(null);
   const setHidden = (ids: string[]) => props.onPatch({ hidden: ids });
+  const list = useRef<HTMLDivElement>(null);
+  /** A property the keyboard just moved and its new place: focus follows its handle once it is drawn there. */
+  const refocus = useRef<{ id: string; at: number } | null>(null);
+  useLayoutEffect(() => {
+    const r = refocus.current;
+    if (!r || all.indexOf(r.id) !== r.at) return;
+    refocus.current = null;
+    list.current?.querySelector<HTMLElement>(`[data-property="${CSS.escape(r.id)}"] [data-testid="db-props-handle"]`)?.focus();
+  });
+  /** Alt+↑/↓ on a handle: the property one place up or down in its list. */
+  const onHandleKey = (e: KeyboardEvent<HTMLElement>, id: string, group: PropertyDef[]) => {
+    if (!e.altKey || (e.key !== 'ArrowUp' && e.key !== 'ArrowDown')) return;
+    e.preventDefault();
+    const i = group.findIndex((p) => p.id === id);
+    const other = group[e.key === 'ArrowUp' ? i - 1 : i + 1];
+    if (!other) return;
+    const order = reorder(all, id, other.id, e.key === 'ArrowUp' ? 'before' : 'after');
+    refocus.current = { id, at: order.indexOf(id) };
+    props.onPatch({ order });
+  };
 
   const onDragOver = (e: DragEvent<HTMLElement>, id: string) => {
     if (!dragged.current || !e.dataTransfer.types.includes(DRAG_TYPE)) return;
@@ -59,7 +80,7 @@ export function PropertiesPanel(props: { anchor: Anchor; view: FullView; propert
     if (next.join() !== all.join()) props.onPatch({ order: next });
   };
 
-  const row = (p: PropertyDef, on: boolean) => (
+  const row = (p: PropertyDef, on: boolean, group: PropertyDef[]) => (
     <li
       key={p.id}
       className={`db-props-row${drop?.id === p.id ? ` drop-${drop.side}` : ''}`}
@@ -69,12 +90,15 @@ export function PropertiesPanel(props: { anchor: Anchor; view: FullView; propert
       onDragLeave={() => setDrop((d) => (d?.id === p.id ? null : d))}
       onDrop={(e) => onDrop(e, p.id)}
     >
-      <span
+      <button
+        type="button"
         className="db-props-handle"
         draggable
-        aria-hidden
+        aria-label={mv.moveProperty(p.name)}
+        aria-keyshortcuts="Alt+ArrowUp Alt+ArrowDown"
         data-testid="db-props-handle"
         title={mv.moveProperty(p.name)}
+        onKeyDown={(e) => onHandleKey(e, p.id, group)}
         onDragStart={(e) => {
           dragged.current = p.id;
           e.dataTransfer.setData(DRAG_TYPE, p.id);
@@ -85,8 +109,8 @@ export function PropertiesPanel(props: { anchor: Anchor; view: FullView; propert
           setDrop(null);
         }}
       >
-        <GripVertical size={14} />
-      </span>
+        <GripVertical size={14} aria-hidden />
+      </button>
       <PropertyName prop={p} />
       {p.type !== 'title' && (
         <button
@@ -105,6 +129,7 @@ export function PropertiesPanel(props: { anchor: Anchor; view: FullView; propert
 
   return (
     <Popover anchor={props.anchor} onClose={props.onClose} label={mv.properties} width={290} className="db-popover db-props-panel">
+      <div ref={list}>
       <div className="db-props-head">
         <span className="db-menu-title">{mv.shown}</span>
         {shown.some((p) => p.type !== 'title') && (
@@ -114,7 +139,7 @@ export function PropertiesPanel(props: { anchor: Anchor; view: FullView; propert
         )}
       </div>
       <ul className="db-props-list" aria-label={mv.shown}>
-        {shown.map((p) => row(p, true))}
+        {shown.map((p) => row(p, true, shown))}
       </ul>
       {hidden.length > 0 && (
         <>
@@ -125,10 +150,11 @@ export function PropertiesPanel(props: { anchor: Anchor; view: FullView; propert
             </button>
           </div>
           <ul className="db-props-list" aria-label={mv.hidden}>
-            {hidden.map((p) => row(p, false))}
+            {hidden.map((p) => row(p, false, hidden))}
           </ul>
         </>
       )}
+      </div>
     </Popover>
   );
 }

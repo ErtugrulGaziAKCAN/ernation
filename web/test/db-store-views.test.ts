@@ -281,6 +281,153 @@ describe('db-store views', () => {
     expect(query).toHaveBeenCalledTimes(1);
   });
 
+  /** A server over a list the test changes: `rows` is read on every call (deletes and filters drop ids from it). */
+  function liveServer(rows: string[]) {
+    const offsetOf = (c: string | null | undefined) => (c ? (cursorJson(c) as { o: number }).o : 0);
+    return vi.fn(async (body: QueryBody): Promise<QueryResult> => {
+      if (body.ids) return { version: 2, total: rows.length, rows: rows.filter((id) => body.ids!.includes(id)).map((id) => row(id)), next_cursor: null };
+      const o = offsetOf(body.cursor);
+      const next = o + PAGE_SIZE < rows.length ? btoa(JSON.stringify({ d: DB, o: o + PAGE_SIZE, v: 2 })) : null;
+      return { version: 2, total: rows.length, rows: rows.slice(o, o + PAGE_SIZE).map((id) => row(id)), next_cursor: next };
+    });
+  }
+  const ids = (n: number) => Array.from({ length: n }, (_, i) => `r${i}`);
+
+  it('a deleted and a filtered-out stale row shift no page: every real row is reached once (review I1)', async () => {
+    const rows = ids(400);
+    const query = liveServer(rows);
+    const { store, send } = harness({ query });
+    store.start();
+    await flush();
+    await store.loadMore();
+    await store.loadMore();
+    expect(store.getState().rows).toHaveLength(300);
+    // Rows 200–299 stay stale after this notice; meanwhile r250 is deleted and r260 no longer matches.
+    rows.splice(rows.indexOf('r250'), 1);
+    rows.splice(rows.indexOf('r260'), 1);
+    send({ t: 'changed' });
+    await vi.advanceTimersByTimeAsync(300);
+    await flush();
+    expect(store.getState().staleRows.has('r250')).toBe(true);
+    while (store.getState().hasMore) await store.loadMore();
+    const got = store.getState().rows.map((r) => r.id);
+    expect(got).toEqual(rows);
+    expect(new Set(got).size).toBe(got.length);
+  });
+
+  it('paging reaches the last row when the stale rows held outnumber what is left (review I1)', async () => {
+    const rows = ids(350);
+    const query = liveServer(rows);
+    const { store, send } = harness({ query });
+    store.start();
+    await flush();
+    await store.loadMore();
+    await store.loadMore();
+    // 60 stale rows are deleted: 300 held, 290 in the view; the 50 last rows are still to load.
+    rows.splice(200, 60);
+    send({ t: 'changed' });
+    await vi.advanceTimersByTimeAsync(300);
+    await flush();
+    expect(store.getState().hasMore).toBe(true);
+    while (store.getState().hasMore) await store.loadMore();
+    expect(store.getState().rows.map((r) => r.id)).toEqual(rows);
+    expect(store.getState().rows.at(-1)!.id).toBe('r349');
+    expect(store.getState().staleRows.size).toBe(0);
+  });
+
+  it('a window change during a stale-row read is read after it (review I2)', async () => {
+    const base = server(1000);
+    let hold: ReturnType<typeof deferred<void>> | null = null;
+    const query = vi.fn(async (body: QueryBody) => {
+      if (body.ids && hold) await hold.promise;
+      return base(body);
+    });
+    const { store, send } = harness({ query });
+    store.start();
+    await flush();
+    for (let i = 1; i < 10; i++) await store.loadMore();
+    send({ t: 'changed' });
+    await vi.advanceTimersByTimeAsync(300);
+    await flush();
+    query.mockClear();
+    hold = deferred<void>();
+    store.setWindow(500, 530);
+    store.setWindow(900, 930);
+    await flush();
+    expect(query).toHaveBeenCalledTimes(1);
+    const first = hold;
+    hold = null;
+    first.resolve();
+    await flush();
+    await flush();
+    expect(query).toHaveBeenCalledTimes(2);
+    expect(calls(query)[1]!.ids).toContain('r910');
+    expect(store.getState().staleRows.has('r910')).toBe(false);
+  });
+
+  it('a store without a view source ignores views notices (a row page, review I3)', async () => {
+    const database = vi.fn(async () => info());
+    let onMessage: ((m: LiveMessage) => void) | null = null;
+    const store = createDbStore(DB, { query: vi.fn(async () => page([row('r1')])), database, connect: (cb) => ((onMessage = cb), () => undefined), now: () => 1 });
+    store.start();
+    await flush();
+    onMessage!({ t: 'views', v: 9 });
+    onMessage!({ t: 'views' });
+    await flush();
+    expect(database).toHaveBeenCalledTimes(1);
+  });
+
+  it('moving the first view, shown without an id, keeps it shown', async () => {
+    const views = vi.fn(async () => ({ views: [plan4View('v2', 'İkinci'), plan4View('v1'), plan4View('v3', 'Üçüncü')] as FullView[], views_version: 4 }));
+    const { store, deps } = harness({ views });
+    store.start();
+    await flush();
+    await store.updateViews([{ op: 'move', id: 'v1', after: 'v2' }]);
+    expect(store.getState().views.map((v) => v.id)).toEqual(['v2', 'v1', 'v3']);
+    expect(store.getState().view?.id).toBe('v1');
+    expect(deps.query).toHaveBeenCalledTimes(1);
+  });
+
+  it('deleting a view removes its draft (review M8)', async () => {
+    const storage = memoryStorage();
+    storage.setItem(`ern:view-draft:${DB}:v2`, JSON.stringify(draft));
+    const views = vi.fn(async () => ({ views: [plan4View('v1'), plan4View('v3')] as FullView[], views_version: 4 }));
+    const { store } = harness({ storage, views });
+    store.start();
+    await flush();
+    await store.updateViews([{ op: 'delete', id: 'v2' }]);
+    expect(storage.getItem(`ern:view-draft:${DB}:v2`)).toBeNull();
+  });
+
+  it('the applied search trails the typed one until its answer (review M6)', async () => {
+    const answer = deferred<QueryResult>();
+    let calls = 0;
+    const query = vi.fn(async () => (++calls === 2 ? answer.promise : page([row('r1'), row('r2'), row('r3')])));
+    const { store } = harness({ query });
+    store.start();
+    await flush();
+    store.setSearch('üç');
+    await vi.advanceTimersByTimeAsync(250);
+    expect(store.getState().search).toBe('üç');
+    expect(store.getState().searchApplied).toBe('');
+    answer.resolve(page([row('r3')]));
+    await flush();
+    expect(store.getState().searchApplied).toBe('üç');
+  });
+
+  it('a move within its own relation column keeps one hidden count (review M5)', async () => {
+    const REL: Schema = { ...SCHEMA, properties: [...SCHEMA.properties, { id: 'rel', name: 'Proje', type: 'relation', config: { target: '22222222-2222-4222-8222-222222222222', partner: null, limit: null } }] };
+    const answer = deferred<{ rows: DbRow[] }>();
+    const query = vi.fn(async () => page([row('r1', { rel: ['p1', { hidden: 2 }] }), row('r2', { rel: ['p1'] })]));
+    const { store } = harness({ query, database: vi.fn(async () => ({ ...info(), schema: REL })), move: vi.fn(() => answer.promise) });
+    store.start();
+    await flush();
+    const done = store.moveRows([{ id: 'r1', after: 'r2', group: { property: 'rel', from: 'p1', to: 'p1' } }]);
+    expect(store.getState().rows[1]!.values.rel).toEqual(['p1', { hidden: 2 }]);
+    answer.resolve({ rows: [row('r1', { rel: ['p1', { hidden: 2 }] })] });
+    await done;
+  });
+
   it('jumpToEnd loads one page at total − 100', async () => {
     const query = server(3000, 7);
     const { store } = harness({ query });

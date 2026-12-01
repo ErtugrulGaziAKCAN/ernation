@@ -1,15 +1,17 @@
 import type { FullView, ViewType } from '@ernation/shared';
 import { Calendar, ChartColumn, ClipboardList, Ellipsis, LayoutGrid, List, Plus, SquareKanban, Table, type LucideIcon } from 'lucide-react';
-import { useLayoutEffect, useRef, useState, type DragEvent, type MouseEvent } from 'react';
+import { useLayoutEffect, useRef, useState, type DragEvent, type KeyboardEvent, type MouseEvent } from 'react';
 import { useT, type Messages } from '../../i18n';
 import { PageIcon } from '../../page/PageIcon';
 import { Popover } from '../../ui/Popover';
 
-// The view tabs of a database (Plan 5 Task 3, parity "Görünüm sekmeleri"): each view's icon and
-// name (an empty name reads as its type), the one shown underlined. A click shows it (the address
-// gets `?v=`); with `edit`, a drag moves it (`move`), "+" adds a view, and a right-click or the
-// shown tab's "⋯" opens its menu. Tabs that do not fit collapse into "{n} daha", whose menu lists
-// them; the shown tab always stays in the row.
+// The view tabs of a database (Plan 5 Task 3, parity "Görünüm sekmeleri"): a tab list ("Görünümler")
+// of each view's icon and name (an empty name reads as its type), the one shown underlined and
+// selected. A click shows it (the address gets `?v=`); the arrows, Home and End move between the
+// tabs. With `edit`: a drag or Alt+←/→ moves a view (`move`), "+" adds one, and a click on the shown
+// tab (Enter, Space), a right-click or its "⋯" (a pointer shortcut, hidden from assistive tech: the
+// tab itself opens the same menu) opens its menu. Tabs that do not fit collapse into "{n} daha",
+// whose menu lists them; the shown tab always stays in the row.
 
 export const VIEW_ICONS: Record<ViewType, LucideIcon> = {
   table: Table,
@@ -123,6 +125,40 @@ export function ViewTabs(props: {
     );
     if (after !== undefined) props.onMove(from, after);
   };
+  /**
+   * A tab the keyboard just moved and the place it goes to: focus follows it once it is drawn there
+   * (drawing it in its new place may take its focus); the next key or press forgets it.
+   */
+  const refocus = useRef<{ id: string; at: number } | null>(null);
+  useLayoutEffect(() => {
+    const r = refocus.current;
+    if (!r || views.findIndex((v) => v.id === r.id) !== r.at) return;
+    refocus.current = null;
+    row.current?.querySelector<HTMLElement>(`[data-testid="db-view-tab"][data-view="${CSS.escape(r.id)}"]`)?.focus();
+  });
+  const onKeys = (e: KeyboardEvent<HTMLElement>) => {
+    const tab = (e.target as HTMLElement).closest<HTMLElement>('[role="tab"]');
+    if (!tab || e.ctrlKey || e.metaKey) return;
+    const id = tab.dataset.view!;
+    refocus.current = null;
+    if (e.altKey) {
+      if (!canEdit || (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight')) return;
+      e.preventDefault();
+      const ids = views.map((v) => v.id);
+      const i = ids.indexOf(id);
+      const to = e.key === 'ArrowLeft' ? i - 1 : i + 1;
+      if (to < 0 || to >= ids.length) return;
+      refocus.current = { id, at: to };
+      props.onMove(id, e.key === 'ArrowLeft' ? (i >= 2 ? ids[i - 2]! : null) : ids[i + 1]!);
+      return;
+    }
+    const list = [...(row.current?.querySelectorAll<HTMLElement>('[role="tab"]') ?? [])];
+    const at = list.indexOf(tab);
+    const to = e.key === 'ArrowLeft' ? at - 1 : e.key === 'ArrowRight' ? at + 1 : e.key === 'Home' ? 0 : e.key === 'End' ? list.length - 1 : null;
+    if (to === null) return;
+    e.preventDefault();
+    list[Math.max(0, Math.min(list.length - 1, to))]?.focus();
+  };
   const contextMenu = (e: MouseEvent, v: FullView) => {
     if (!canEdit) return;
     e.preventDefault();
@@ -131,6 +167,7 @@ export function ViewTabs(props: {
 
   return (
     <div className="db-tabs" ref={row} data-testid="db-view-tabs">
+      <div className="db-tablist" role="tablist" aria-label={mv.views} onKeyDown={onKeys}>
       {drawn.map((v) => {
         const current = v.id === (views[activeIndex]?.id ?? null);
         const name = viewLabel(m, v);
@@ -138,6 +175,7 @@ export function ViewTabs(props: {
           <div
             key={v.id}
             className={`db-tab${current ? ' active' : ''}${drop?.id === v.id ? ` drop-${drop.side}` : ''}`}
+            role="presentation"
             data-view-tab={key(v)}
             onDragOver={canEdit ? (e) => onDragOver(e, v.id) : undefined}
             onDragLeave={() => setDrop((d) => (d?.id === v.id ? null : d))}
@@ -146,7 +184,11 @@ export function ViewTabs(props: {
             <button
               type="button"
               className="db-tab-button"
-              aria-current={current ? 'true' : undefined}
+              role="tab"
+              aria-selected={current}
+              tabIndex={current ? 0 : -1}
+              aria-haspopup={current && canEdit ? 'menu' : undefined}
+              aria-keyshortcuts={canEdit ? 'Alt+ArrowLeft Alt+ArrowRight' : undefined}
               data-testid="db-view-tab"
               data-view={v.id}
               draggable={canEdit}
@@ -169,8 +211,9 @@ export function ViewTabs(props: {
               <button
                 type="button"
                 className="db-tab-menu icon-button"
-                aria-label={mv.tabMenu(name)}
-                aria-haspopup="menu"
+                aria-hidden
+                tabIndex={-1}
+                title={mv.tabMenu(name)}
                 data-testid="db-view-tab-menu"
                 onClick={(e) => props.onMenu(v, e.currentTarget)}
               >
@@ -180,6 +223,7 @@ export function ViewTabs(props: {
           </div>
         );
       })}
+      </div>
       {hidden.length > 0 && (
         <button
           type="button"

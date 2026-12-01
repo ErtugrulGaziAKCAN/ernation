@@ -74,7 +74,7 @@ export function Toolbar(props: {
         />
       )}
       <div className="db-tools">
-        {(state.total >= SEARCH_FROM || state.search !== '') && <SearchBox value={state.search} count={state.search.trim() ? state.total : null} onChange={store.setSearch} />}
+        {(state.total >= SEARCH_FROM || state.search !== '') && <SearchBox value={state.search} count={state.search.trim() && state.search.trim() === state.searchApplied ? state.total : null} onChange={store.setSearch} />}
         {view && (
           <button
             type="button"
