@@ -113,6 +113,17 @@
   --db-group-height: 40px; /* tahmin */
   --db-gutter-width: 24px; /* tahmin: the narrow page padding, so it never leaves the page */
   --db-calc-height: 33px; /* topluluk */
+  /* Boards (Plan 5 Task 6; parity §3.3 "Pano sütunu": topluluk, ölçülemedi): a column's width by
+     card size, a card's corner and the gap between cards and columns; a card's preview area. */
+  --board-col-small: 180px;
+  --board-col-medium: 260px;
+  --board-col-large: 320px;
+  --board-card-radius: 8px;
+  --board-gap: 8px;
+  --board-preview-height: 120px; /* tahmin */
+  --board-preview-height-large: 160px; /* tahmin */
+  /* The list view (Plan 5 Task 6): a row's height (as the table's). */
+  --list-row-height: 34px; /* tahmin */
 
   /* Radii and shadows (parity 2.22) */
   --radius-control: 6px;
@@ -200,6 +211,12 @@
   /* An option tag of the "default" colour (parity 2.10): a neutral fill, the body text. */
   --default-bg3: #ebeae7;
   --default-ink: #2c2c2b;
+  /* A coloured board column of the default colour (or of a group with none): Notion's grey (F30). */
+  --default-bg: var(--gray-bg);
+  /* A board card (Plan 5 Task 6): white with a hairline and a soft shadow on the page. */
+  --board-card-bg: var(--bg);
+  --board-card-shadow: 0 0 0 1px rgba(15, 15, 15, 0.1), 0 2px 4px rgba(15, 15, 15, 0.08);
+  --board-card-lift: 0 0 0 1px rgba(15, 15, 15, 0.1), 0 6px 18px rgba(15, 15, 15, 0.2);
 
   /* Charts (Plan 5 Task 7, F30): axis lines, grid lines, axis and data labels, and one series colour
      per option colour: the colour's -text, which reaches 3:1 on --bg in both themes. The default
@@ -290,6 +307,9 @@
   --teal-ink: #aadde7;
   --default-bg3: #383836;
   --default-ink: #f0efed;
+  --board-card-bg: var(--menu-bg);
+  --board-card-shadow: 0 0 0 1px rgba(255, 255, 255, 0.094), 0 2px 4px rgba(0, 0, 0, 0.3);
+  --board-card-lift: 0 0 0 1px rgba(255, 255, 255, 0.094), 0 6px 18px rgba(0, 0, 0, 0.5);
   --danger-text: #df8b85;
   --link: #61a4e7;
 }

@@ -31,6 +31,7 @@ export const TITLES = {
   charts: 'Grafik denemesi',
   tableDemo: 'Tablo denemesi',
   bigTable: 'Büyük tablo',
+  boardDemo: 'Pano denemesi',
 } as const;
 export type PageKey = keyof typeof TITLES;
 
@@ -74,6 +75,12 @@ export type Seed = {
   tableDemo: string;
   tableViews: Record<'wrapped' | 'frozen' | 'grouped' | 'calculations', string>;
   bigTable: string;
+  /** Plan 5 Task 6: Görevler's board "Pano" (by Aşama) and list "Liste"; "Pano denemesi" with a view per board or list screen; Okuma Tablosu's board (the member views it). Changed by no screen. */
+  taskBoard: string;
+  taskList: string;
+  boardDemo: string;
+  boardViews: Record<'colored' | 'content' | 'cover' | 'large' | 'swimlanes' | 'hidden' | 'ungrouped' | 'listGrouped', string>;
+  readonlyBoard: string;
 };
 
 const STATE = process.env.E2E_STATE ? join(__dirname, '..', '..', process.env.E2E_STATE) : join(__dirname, '..', '.state');

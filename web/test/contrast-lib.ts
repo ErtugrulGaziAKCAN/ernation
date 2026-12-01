@@ -168,6 +168,23 @@ add('table drop line and column resize line: accent vs bg', 'accent', 'bg', LARG
 add('table calculation names and group counts: text-tertiary on bg', 'text-tertiary', 'bg', TEXT);
 add('table calculation on a hovered row: text-tertiary on button-hover over bg', 'text-tertiary', ['bg', 'button-hover'], TEXT);
 add('table calculation value: text on bg', 'text', 'bg', TEXT);
+// Boards and lists (Plan 5 Task 6, F30): a card's title and its property chips on the card; a
+// column's count, "Yeni sayfa" and "Daha fazla yükle" on a coloured column's background (the
+// option's --<c>-bg, the default colour's grey); column tags are Plan 4's tag (ink on bg3, above).
+add('board card title: text on board-card-bg', 'text', 'board-card-bg', TEXT);
+add('board card property: text-secondary on board-card-bg', 'text-secondary', 'board-card-bg', TEXT);
+add('board card on hover: text on button-hover over board-card-bg', 'text', ['board-card-bg', 'button-hover'], TEXT);
+add('board column count and buttons: text-secondary on bg', 'text-secondary', 'bg', TEXT);
+for (const c of ['default', 'gray', 'brown', 'orange', 'yellow', 'green', 'blue', 'purple', 'pink', 'red', 'teal']) {
+  add(`board coloured column count and buttons: text-secondary on ${c}-bg`, 'text-secondary', `${c}-bg`, TEXT);
+  add(`board coloured column button hover: text-secondary on button-hover over ${c}-bg`, 'text-secondary', [`${c}-bg`, 'button-hover'], TEXT);
+  add(`board column tag on its coloured column: ${c}-ink on ${c}-bg3`, `${c}-ink`, `${c}-bg3`, TEXT);
+  add(`board drop line on a coloured column: link vs ${c}-bg`, 'link', `${c}-bg`, LARGE);
+  add(`board column icons on a coloured column: icon-secondary vs ${c}-bg`, 'icon-secondary', `${c}-bg`, LARGE);
+}
+add('board hidden groups and swimlane names: text-secondary on bg', 'text-secondary', 'bg', TEXT);
+add('board drop line and drop target: link vs bg', 'link', 'bg', LARGE);
+add('list row properties: text-secondary on bg', 'text-secondary', 'bg', TEXT);
 
 // The OAuth consent page the Worker renders (worker/src/oauth/authorize.ts), by its theme tokens.
 for (const [fg, bg, min] of CONSENT_PAIRS) add(`consent page: ${fg} (${CONSENT_TOKENS[fg]}) on ${bg} (${CONSENT_TOKENS[bg]})`, CONSENT_TOKENS[fg], CONSENT_TOKENS[bg], min);

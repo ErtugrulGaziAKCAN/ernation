@@ -5,6 +5,7 @@ import {
   encodeCursor,
   groupChange,
   normalizeStoredViews,
+  STATUS_GROUP_PREFIX,
   type Computed,
   type Filter,
   type FType,
@@ -21,6 +22,7 @@ import { errorText, getLocale } from '../i18n';
 import { currentUser } from '../me';
 import { addUnloadCheck } from '../page/unsynced';
 import { chartQuery } from './chart/chart-model';
+import { boardQuery, isGroupedBoard, perGroupOf } from './board/board-query';
 import { backoffDelay, FOCUSED_MS } from '../shell/tree-sync';
 import { toast } from '../ui/toast';
 
@@ -172,8 +174,8 @@ export type DbStore = {
   moveRows(moves: RowMove[]): Promise<void>;
   /** Writes property values (ids as keys, 'title' the title) of a loaded row. */
   write(rowId: string, values: Record<string, unknown>): Promise<void>;
-  /** A new row right after `after`, else at the end; `init`: its values, and the group it is drawn in (a grouped table's "Yeni", Plan 5 Task 5). */
-  addRow(after?: string, init?: { values?: Record<string, unknown>; group?: string; sub_group?: string }): Promise<DbRow | null>;
+  /** A new row right after `after` (null: first), else at the end; `init`: its values, and the group it is drawn in (a grouped table's "Yeni", Plan 5 Task 5). */
+  addRow(after?: string | null, init?: { values?: Record<string, unknown>; group?: string; sub_group?: string }): Promise<DbRow | null>;
   /** Writes the server has not answered yet, and fields being typed in. */
   pendingWrites(): number;
   /** A field is being typed in (a draft); the returned function ends it. */
@@ -206,6 +208,8 @@ const MAX_REREAD = 200;
  * a fourth query of the notice (F4; Task 5 review I1). A real scroll moves it further.
  */
 const NOTICE_SLACK = 10;
+/** Rows one notice's re-read of a board reads across every column (F4, Plan 5 Task 6). */
+const BOARD_NOTICE_ROWS = PAGE_SIZE + MAX_REREAD;
 /** Rows before the end a read of the end takes again, in case stale rows held there were deleted (Task 5 review I1). */
 const TAIL_MARGIN = 10;
 /** Ids one query may name (Task 2). */
@@ -349,9 +353,15 @@ export const DraftContext = createContext<(() => () => void) | null>(null);
 /** Rows in `rows` order with `moves` applied: each moved after its `after` (null: first) and, with `values`, its group values written as the move writes them. */
 function applyMoves(rows: ListRow[], moves: readonly RowMove[], schema: PropertyDef[] | undefined, view: FullView | null, values: boolean): ListRow[] {
   const list = [...rows];
+  /**
+   * A move's group key as the query's entries carry it: a status board grouped by its groups moves
+   * into `group:<id>` and its entries are keyed `<id>` (Plan 5 Task 6).
+   */
+  const entryGroup = (part: NonNullable<RowMove['group']>, key: string | null) =>
+    key !== null && key.startsWith(STATUS_GROUP_PREFIX) && schema?.find((p) => p.id === part.property)?.type === 'status' ? key.slice(STATUS_GROUP_PREFIX.length) : (key ?? '');
   for (const mv of moves) {
     // The entry moved is the row's one in the group it leaves (a row may be in several, P5-R63).
-    const at = list.findIndex((r) => r.id === mv.id && (mv.group === undefined || r.group === undefined || r.group === (mv.group.from ?? '')));
+    const at = list.findIndex((r) => r.id === mv.id && (mv.group === undefined || r.group === undefined || r.group === entryGroup(mv.group, mv.group.from)));
     if (at < 0) continue;
     let r = list[at]!;
     for (const [part, key] of [
@@ -359,7 +369,7 @@ function applyMoves(rows: ListRow[], moves: readonly RowMove[], schema: Property
       [mv.sub_group, 'sub_group'],
     ] as const) {
       if (!part) continue;
-      r = { ...r, [key]: part.to ?? '' };
+      r = { ...r, [key]: entryGroup(part, part.to) };
       if (!values) continue;
       const prop = schema?.find((p) => p.id === part.property);
       const grouping = key === 'group' ? view?.group_by : view?.sub_group_by;
@@ -394,6 +404,8 @@ function queryKey(view: FullView | null, draft: ViewDraft | null, search: string
   for (const k of QUERY_KEYS) parts[k] = view[k];
   // A chart's y, its caps and its cells (a type change to or from a chart, Task 7).
   parts.chart = chartQuery(view);
+  // A board's column calculation and cards per column (Task 6).
+  parts.board = boardQuery(view);
   if (draft) Object.assign(parts, { filter: draft.filter, sorts: draft.sorts });
   return JSON.stringify(parts);
 }
@@ -569,6 +581,8 @@ export function createDbStore(dbId: string, deps: DbDeps, source?: ViewSource): 
       ...(searched ? { search: searched } : {}),
       // A chart reads its y calculation, its group caps and a stack's cells, not rows (Task 7).
       ...chartQuery(activeView()),
+      // A board's column calculation in place of the table's (Task 6).
+      ...boardQuery(activeView()),
       // A sub-grouped table counts each sub-group within its group (its cells, Task 5).
       ...(activeView()?.type !== 'chart' && activeView()?.sub_group_by ? { cells: true } : {}),
       ...(d ? { filter: d.filter, sorts: d.sorts } : {}),
@@ -643,6 +657,13 @@ export function createDbStore(dbId: string, deps: DbDeps, source?: ViewSource): 
     return [...new Set(near.map((n) => n.id))].slice(0, max);
   }
 
+  /** Each board column's next cursor: after the cards it holds, while it holds fewer than its count. */
+  const columnCursors = (list: QueryGroup[], v: number): QueryGroup[] =>
+    list.map((x) => {
+      const held = confirmed.filter((r) => r.group === x.key).length;
+      return { ...x, next_cursor: held < x.count ? cursorAt(dbId, held, v, x.key) : null };
+    });
+
   /** The cursor of the next page after the rows loaded before the gap (or the end), at `v`. */
   const cursorAfterHead = (v: number) => cursorAt(dbId, gap ? gap.at : confirmed.length, v);
 
@@ -655,7 +676,12 @@ export function createDbStore(dbId: string, deps: DbDeps, source?: ViewSource): 
    */
   async function requery(g: number, reset = false): Promise<boolean> {
     const askedSearch = searched;
-    const result = await deps.query(body());
+    // A grouped board reads each column's first cards (`per_group`, F23). A re-read stays within F4
+    // across every column: with many columns, fewer cards a column (the rest held stay, stale).
+    const board = activeView();
+    const perGroup = isGroupedBoard(board) ? perGroupOf(board) : 0;
+    const perColumn = perGroup && !reset ? Math.max(1, Math.min(perGroup, Math.floor(BOARD_NOTICE_ROWS / Math.max(1, groups.length)))) : perGroup;
+    const result = await deps.query(body(perGroup ? { per_group: perColumn } : {}));
     if (g !== gen) return false;
     const first = fresher(result.rows);
     const meta = () => {
@@ -669,6 +695,32 @@ export function createDbStore(dbId: string, deps: DbDeps, source?: ViewSource): 
       groupsTruncated = result.groups_truncated === true;
       subGroupsTruncated = result.sub_groups_truncated === true;
     };
+    if (perGroup && result.groups) {
+      // Cards a column loaded beyond its first ones (`loadMore(group)`) stay (Task 3 review M2): read
+      // again by id within what is left of the notice's bound, the others kept as they were, stale.
+      const firstKeys = new Set(first.map(entryKey));
+      const columns = new Set(result.groups.map((x) => x.key));
+      const extras = reset ? [] : confirmed.filter((r) => !firstKeys.has(entryKey(r)) && columns.has(r.group ?? ''));
+      const reread = [...new Set(extras.map((r) => r.id))].slice(0, Math.max(0, BOARD_NOTICE_ROWS - first.length));
+      const { rows: fresh } = await readIds(reread);
+      if (g !== gen) return false;
+      const named = new Set(reread);
+      const nextStale = new Set<string>();
+      const kept = extras.flatMap((r): ListRow[] => {
+        if (named.has(r.id)) return fresh.has(entryKey(r)) ? [fresh.get(entryKey(r))!] : [];
+        nextStale.add(r.id);
+        return [r];
+      });
+      meta();
+      confirmed = insertJoined([...first, ...kept], new Map([...fresh].filter(([k]) => !firstKeys.has(k))));
+      cursor = null;
+      pages = 1;
+      gap = null;
+      staleRows = nextStale;
+      epoch++;
+      groups = columnCursors(groups, result.version);
+      return true;
+    }
     if (reset || (pages <= 1 && !gap)) {
       confirmed = first;
       cursor = result.next_cursor;
@@ -1256,8 +1308,9 @@ export function createDbStore(dbId: string, deps: DbDeps, source?: ViewSource): 
               : { ...g, count: g.count + 1, ...(g.cells && init.sub_group !== undefined ? { cells: addToCell(g.cells, init.sub_group) } : {}) },
           );
         }
-        const at = after === undefined ? -1 : confirmed.findIndex((r) => r.id === after);
-        confirmed = at < 0 ? [...confirmed, row] : [...confirmed.slice(0, at + 1), row, ...confirmed.slice(at + 1)];
+        // `after` null: first (a board column's "+", Task 6).
+        const at = after === undefined || after === null ? -1 : confirmed.findIndex((r) => r.id === after);
+        confirmed = after === null ? [row, ...confirmed] : at < 0 ? [...confirmed, row] : [...confirmed.slice(0, at + 1), row, ...confirmed.slice(at + 1)];
         total++;
         return created;
       } catch (e) {
@@ -1285,21 +1338,35 @@ export function createDbStore(dbId: string, deps: DbDeps, source?: ViewSource): 
     refresh,
   };
 
-  /** A board column's next rows (`per_group` paging, F23): appended, the column's cursor moved on. */
+  /** Board columns loading their next cards (one read a column at a time). */
+  const columnsLoading = new Set<string>();
+  /**
+   * A board column's next cards (`per_group` paging, F23), as many as its first read: appended, the
+   * column's cursor moved on. The column's stale cards are read again first (gone ones drop out), so
+   * the offset counts only cards it still holds (Task 3 review M2).
+   */
   async function loadGroup(key: string) {
-    const at = groups.findIndex((x) => x.key === key);
-    const next = groups[at]?.next_cursor;
-    if (at < 0 || !next) return;
+    if (!groups.find((x) => x.key === key)?.next_cursor || columnsLoading.has(key)) return;
     const g = gen;
+    columnsLoading.add(key);
     try {
-      const result = await deps.query(body({ group: key, cursor: next }));
+      const staleHere = [...new Set(confirmed.filter((r) => r.group === key && staleRows.has(r.id)).map((r) => r.id))];
+      if (staleHere.length) {
+        const { rows: fresh } = await readIds(staleHere);
+        if (g !== gen) return;
+        placeRead(new Set(staleHere), fresh);
+      }
+      const view = activeView();
+      const held = confirmed.filter((r) => r.group === key).length;
+      const result = await deps.query(body({ group: key, cursor: cursorAt(dbId, held, version, key), page_size: isGroupedBoard(view) ? perGroupOf(view) : pageSize() }));
       if (g !== gen) return;
       const have = new Set(confirmed.map(entryKey));
       confirmed = [...confirmed, ...fresher(result.rows).map((r) => ({ ...r, group: r.group ?? key })).filter((r) => !have.has(entryKey(r)))];
-      groups = groups.map((x, i) => (i === at ? { ...x, next_cursor: result.next_cursor } : x));
+      groups = groups.map((x) => (x.key === key ? { ...x, next_cursor: result.next_cursor } : x));
     } catch (e) {
       report(errorText(e));
     } finally {
+      columnsLoading.delete(key);
       emit();
     }
   }

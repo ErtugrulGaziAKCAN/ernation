@@ -215,8 +215,8 @@ async function databaseHistory(page: Page, { seed, m }: Ctx, key: PageKey, rows:
 /** Görevler with its view tabs drawn (the table view and the two the seed added). */
 async function viewTabs(page: Page, seed: Seed) {
   await databasePage(page, seed, 'tasks', 8);
-  // The table view, the two the seed added and the chart view "Durum grafiği" (Task 7).
-  await expect(page.getByTestId('db-view-tab')).toHaveCount(4);
+  // The table view, the two the seed added, the chart view "Durum grafiği" (Task 7), the board "Pano" and the list "Liste" (Task 6).
+  await expect(page.getByTestId('db-view-tab')).toHaveCount(6);
 }
 
 /** Görevler with the view bar's "⋯" open (Görünüm ayarları). */
@@ -271,6 +271,14 @@ async function chartPage(page: Page, seed: Seed, key: PageKey, view: string, sta
   await expect(sidebar(page)).toBeVisible({ timeout: 15_000 });
   await expect(page.getByTestId('page-title')).toHaveText(TITLES[key]);
   await expect(page.getByTestId(state)).toBeVisible();
+}
+
+/** A board or list view of a seeded database opened by its link, drawn (`ready`: a test id that shows it). */
+async function boardPage(page: Page, seed: Seed, key: PageKey, view: string, ready = 'board-card') {
+  await page.goto(`/p/${seed[key]}?v=${encodeURIComponent(view)}`);
+  await expect(sidebar(page)).toBeVisible({ timeout: 15_000 });
+  await expect(page.getByTestId('page-title')).toHaveText(TITLES[key]);
+  await expect(page.getByTestId(ready).first()).toBeVisible({ timeout: 15_000 });
 }
 
 /** Long view names are cut in their tab, the full name in the view menu and the overflow list. */
@@ -927,6 +935,131 @@ export const SCREENS: Screen[] = [
       await page.keyboard.press('ArrowRight');
       await page.keyboard.press('ArrowDown');
       await expect(page.locator('[data-testid="db-table"] tbody [data-nav]:focus')).toHaveCount(1);
+    },
+  },
+
+  // ---- the board and list views (Plan 5 Task 6) ----
+  {
+    name: 'board',
+    who: 'owner',
+    ellipsis: VIEW_TAB_ELLIPSIS,
+    open: async (page, { seed }) => {
+      await boardPage(page, seed, 'tasks', seed.taskBoard);
+      await expect(page.getByTestId('board-card')).toHaveCount(8);
+      await expect(page.getByTestId('board-column-head')).toHaveCount(3);
+    },
+  },
+  {
+    name: 'board-colored-columns',
+    who: 'owner',
+    ellipsis: VIEW_TAB_ELLIPSIS,
+    open: async (page, { seed }) => {
+      await boardPage(page, seed, 'boardDemo', seed.boardViews.colored);
+      await expect(page.locator('.board-cell.tone-blue').first()).toBeVisible();
+      await expect(page.locator('.board-cell.tone-default').first()).toBeVisible();
+    },
+  },
+  {
+    name: 'board-card-preview-content',
+    who: 'owner',
+    ellipsis: VIEW_TAB_ELLIPSIS,
+    open: async (page, { seed }) => {
+      await boardPage(page, seed, 'boardDemo', seed.boardViews.content);
+      await expect(page.locator('[data-testid="board-card-preview"][data-kind="content"]').first()).toContainText('Hedef');
+      await expect(page.locator('[data-testid="board-card-preview"][data-kind="content"]')).toHaveCount(3);
+    },
+  },
+  {
+    name: 'board-card-preview-cover',
+    who: 'owner',
+    ellipsis: VIEW_TAB_ELLIPSIS,
+    open: async (page, { seed }) => {
+      await boardPage(page, seed, 'boardDemo', seed.boardViews.cover);
+      await expect(page.locator('[data-testid="board-card-preview"][data-kind="fill"]')).toHaveCount(2);
+      const image = page.locator('[data-testid="board-card-preview"][data-kind="image"] img');
+      await expect(image).toHaveCount(1);
+      await expect.poll(() => image.evaluate((img) => (img as HTMLImageElement).naturalWidth)).toBeGreaterThan(0);
+    },
+  },
+  {
+    name: 'board-large-cards',
+    who: 'owner',
+    ellipsis: VIEW_TAB_ELLIPSIS,
+    open: async (page, { seed }) => {
+      await boardPage(page, seed, 'boardDemo', seed.boardViews.large);
+      await expect(page.locator('.board.size-large')).toBeVisible();
+      await expect.poll(async () => Math.round((await page.getByTestId('board-column').first().boundingBox())!.width)).toBe(320);
+    },
+  },
+  {
+    name: 'board-swimlanes',
+    who: 'owner',
+    ellipsis: VIEW_TAB_ELLIPSIS,
+    open: async (page, { seed }) => {
+      await boardPage(page, seed, 'boardDemo', seed.boardViews.swimlanes);
+      await expect(page.getByTestId('board-lane')).toHaveCount(3);
+      await page.getByTestId('board-lane-toggle').last().click();
+      await expect(page.getByTestId('board-lane-toggle').last()).toHaveAttribute('aria-expanded', 'false');
+    },
+  },
+  {
+    name: 'board-hidden-groups',
+    who: 'owner',
+    ellipsis: VIEW_TAB_ELLIPSIS,
+    open: async (page, { seed }) => {
+      await boardPage(page, seed, 'boardDemo', seed.boardViews.hidden);
+      await expect(page.getByTestId('board-hidden-group')).toHaveText(['Kapalı']);
+    },
+  },
+  {
+    name: 'board-ungrouped',
+    who: 'owner',
+    ellipsis: VIEW_TAB_ELLIPSIS,
+    open: async (page, { seed, m }) => {
+      await boardPage(page, seed, 'boardDemo', seed.boardViews.ungrouped, 'board-ungrouped');
+      await expect(page.getByTestId('board-ungrouped')).toContainText(m.database.boardView.ungrouped);
+    },
+  },
+  {
+    name: 'board-column-menu',
+    who: 'owner',
+    ellipsis: VIEW_TAB_ELLIPSIS,
+    open: async (page, { seed, m }) => {
+      await boardPage(page, seed, 'boardDemo', seed.boardViews.colored);
+      await page.getByTestId('board-column-menu').first().click();
+      const menu = page.getByRole('menu');
+      await menu.getByRole('menuitem', { name: m.database.boardView.calculate }).click();
+      await expect(menu.getByRole('menuitemradio', { name: m.database.boardView.none })).toBeVisible();
+    },
+  },
+  {
+    name: 'board-readonly',
+    who: 'member',
+    ellipsis: VIEW_TAB_ELLIPSIS,
+    open: async (page, { seed }) => {
+      await boardPage(page, seed, 'readonlyDb', seed.readonlyBoard);
+      await expect(page.getByTestId('board-card')).toHaveCount(2);
+      await expect(page.getByTestId('board-column-menu')).toHaveCount(0);
+      await expect(page.getByTestId('board-column-add')).toHaveCount(0);
+      await expect(page.getByTestId('board-add-card')).toHaveCount(0);
+    },
+  },
+  {
+    name: 'list',
+    who: 'owner',
+    ellipsis: VIEW_TAB_ELLIPSIS,
+    open: async (page, { seed }) => {
+      await boardPage(page, seed, 'tasks', seed.taskList, 'db-list-row');
+      await expect(page.getByTestId('db-list-row')).toHaveCount(8);
+    },
+  },
+  {
+    name: 'list-grouped',
+    who: 'owner',
+    ellipsis: VIEW_TAB_ELLIPSIS,
+    open: async (page, { seed }) => {
+      await boardPage(page, seed, 'boardDemo', seed.boardViews.listGrouped, 'db-list-row');
+      await expect(page.getByTestId('db-list-group')).toHaveCount(4);
     },
   },
 

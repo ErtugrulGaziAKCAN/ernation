@@ -1,4 +1,4 @@
-import { defaultView, LOAD_LIMITS, SUB_ITEM_DISPLAYS, VIEW_TYPES, type FullView, type Schema, type ViewType } from '@ernation/shared';
+import { defaultView, LOAD_LIMITS, SUB_ITEM_DISPLAYS, VIEW_TYPES, type CardPreview, type CardSize, type FullView, type Schema, type ViewType } from '@ernation/shared';
 import { useId, type ReactNode } from 'react';
 import { useT } from '../../i18n';
 import { MenuDivider, MenuItem, Popover, type Anchor } from '../../ui/Popover';
@@ -9,7 +9,10 @@ import { VIEW_ICONS } from './ViewTabs';
 // 100 or "Tümü"). Each choice is one `update` of the view. The type-specific sections (table,
 // board, gallery, calendar, chart, form) are added by their renderer tasks. A table's (Task 5):
 // "Bütün sütunları kaydır", "Dikey çizgileri göster" and, with sub-items on the database, how they
-// show ("Alt öğeler": İç içe, Düz, Kapalı).
+// show ("Alt öğeler": İç içe, Düz, Kapalı). A board's (Task 6): "Kart önizlemesi" (Yok, Sayfa kapağı,
+// Sayfa içeriği, Dosyalar ve medya, and which files property), "Kart boyutu", "Görseli sığdır",
+// "Renkli sütunlar" and "Sütun hesabı" (Yok or a count; a column's "⋯ › Hesapla" picks any). A list
+// shows sub-items as a table does.
 
 /**
  * The patch that turns `view` into a view of `type`: the type, and what that type cannot be without
@@ -85,6 +88,8 @@ export function LayoutMenu(props: { anchor: Anchor; view: FullView; schema: Sche
       ))}
       </Section>
       {view.type === 'table' && <TableSection view={view} schema={props.schema} onPatch={set} />}
+      {view.type === 'list' && props.schema.sub_items && <SubItemsSection view={view} onPatch={set} />}
+      {view.type === 'board' && <BoardSection view={view} schema={props.schema} onPatch={set} />}
     </Popover>
   );
 }
@@ -109,6 +114,75 @@ function TableSection({ view, schema, onPatch }: { view: FullView; schema: Schem
           </Section>
         </>
       )}
+    </>
+  );
+}
+
+/** How a list shows sub-items (the table's setting, Task 6). */
+function SubItemsSection({ view, onPatch }: { view: FullView; onPatch(patch: Partial<FullView>): void }) {
+  const mt = useT().database.tableView;
+  const t = view.table;
+  return (
+    <>
+      <MenuDivider />
+      <Section title={mt.subItems}>
+        {SUB_ITEM_DISPLAYS.map((d) => (
+          <MenuItem key={d} kind="radio" label={mt.subItemModes[d]} checked={t.sub_items === d} onSelect={() => t.sub_items !== d && onPatch({ table: { ...t, sub_items: d } })} />
+        ))}
+      </Section>
+    </>
+  );
+}
+
+const PREVIEWS: readonly CardPreview[] = ['none', 'cover', 'content', 'files'];
+const SIZES: readonly CardSize[] = ['small', 'medium', 'large'];
+
+/** A board's own settings (Plan 5 Task 6). */
+function BoardSection({ view, schema, onPatch }: { view: FullView; schema: Schema; onPatch(patch: Partial<FullView>): void }) {
+  const m = useT();
+  const mb = m.database.boardView;
+  const b = view.board;
+  const set = (patch: Partial<FullView['board']>) => onPatch({ board: { ...b, ...patch } });
+  const files = schema.properties.filter((p) => p.type === 'files');
+  const calc = b.column_calc;
+  const counting = calc?.fn === 'count' && calc.property === 'title';
+  const calcProp = calc ? schema.properties.find((p) => p.id === calc.property) : undefined;
+  return (
+    <>
+      <MenuDivider />
+      <Section title={mb.preview}>
+        {PREVIEWS.map((p) => (
+          <MenuItem key={p} kind="radio" label={mb.previews[p]} checked={b.preview === p} onSelect={() => b.preview !== p && set({ preview: p })} />
+        ))}
+      </Section>
+      {b.preview === 'files' && files.length > 1 && (
+        <Section title={mb.filesProperty}>
+          {files.map((p, i) => {
+            const on = b.files_property === p.id || (b.files_property === null && i === 0);
+            return <MenuItem key={p.id} kind="radio" label={p.name} checked={on} onSelect={() => !on && set({ files_property: p.id })} />;
+          })}
+        </Section>
+      )}
+      <MenuDivider />
+      <Section title={mb.size}>
+        {SIZES.map((x) => (
+          <MenuItem key={x} kind="radio" label={mb.sizes[x]} checked={b.size === x} onSelect={() => b.size !== x && set({ size: x })} />
+        ))}
+      </Section>
+      <MenuDivider />
+      <MenuItem kind="checkbox" label={mb.fitImage} checked={b.fit_image} onSelect={() => set({ fit_image: !b.fit_image })} />
+      <MenuItem
+        kind="checkbox"
+        label={mb.colored}
+        checked={view.group_settings.colored}
+        onSelect={() => onPatch({ group_settings: { ...view.group_settings, colored: !view.group_settings.colored } })}
+      />
+      <MenuDivider />
+      <Section title={mb.columnCalc}>
+        <MenuItem kind="radio" label={mb.none} checked={!calc} onSelect={() => calc && set({ column_calc: null })} />
+        <MenuItem kind="radio" label={m.database.rollup.functions.count} checked={counting} onSelect={() => !counting && set({ column_calc: { fn: 'count', property: 'title' } })} />
+        {calc && !counting && calcProp && <MenuItem kind="radio" label={`${m.database.rollup.functions[calc.fn]} · ${calcProp.name}`} checked onSelect={() => undefined} />}
+      </Section>
     </>
   );
 }
