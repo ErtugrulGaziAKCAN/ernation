@@ -1,4 +1,4 @@
-import { deriveClientKey, newSalt, type CalcFunction, type Computed, type FullView, type RowMove, type Schema, type ViewOp } from '@ernation/shared';
+import { deriveClientKey, newSalt, type CalcFunction, type Computed, type FType, type FullView, type RowMove, type Schema, type ViewOp } from '@ernation/shared';
 import { messages, serverError } from './i18n';
 import type { HistoryRow } from './history/storage';
 
@@ -104,6 +104,12 @@ export type StoredView = DbView & Partial<FullView>;
 export type DatabaseInfo = {
   id: string; title: string; icon: string | null; level: Level; locked: boolean; schema: Schema; views: StoredView[]; version: number; schema_version: number;
   inline?: boolean; layout?: unknown; views_version?: number;
+  /**
+   * Result types of this database's formulas as the server types them with its relation targets'
+   * schemas (only when it has a formula and a relation; Plan 5 Task 13): the browser alone knows
+   * only this schema (db-store `formulaTypesOf`).
+   */
+  formula_types?: Record<string, FType>;
 };
 /** A linked view block's own view set (GET /api/linked-views/:id). */
 export type LinkedViews = { id: string; host: string; block: string; database: string; views: StoredView[] };
@@ -190,6 +196,13 @@ export type QueryBody = {
   max_sub_groups?: number;
   /** With a sub-group: each group's `cells` (a stacked chart). */
   cells?: boolean;
+  /** The view's grouping replaced (null: none; a calendar reads its rows ungrouped). */
+  group_by?: unknown;
+  sub_group_by?: unknown;
+  /** A calendar's window (Plan 5 Task 13): the rows whose date overlaps `from`…`to` (ISO days, ≤ 62), up to 500 in one call. */
+  range?: { property: string; from: string; to: string };
+  /** Only the rows whose calendar date property (the view's) is empty: "Tarihsiz". */
+  no_date?: true;
 };
 /** GET /api/pages/:id/properties: the row and its database (`title` null for a reader who sees only the row). */
 export type RowProperties = { database: { id: string; title: string | null; schema: Schema }; row: DbRow; titles?: Record<string, string> };

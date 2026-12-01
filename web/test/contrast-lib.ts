@@ -169,5 +169,15 @@ add('table calculation names and group counts: text-tertiary on bg', 'text-terti
 add('table calculation on a hovered row: text-tertiary on button-hover over bg', 'text-tertiary', ['bg', 'button-hover'], TEXT);
 add('table calculation value: text on bg', 'text', 'bg', TEXT);
 
+// The calendar (Plan 5 Task 13): today's number on its marker; the neighbouring months' days and
+// the weekday names; "+{n} daha", the notes and the Tarihsiz count, also hovered or pressed; a
+// day's number while a drag would drop there. Event bars are Plan 4's tags (above).
+add('calendar today: cal-today-text on cal-today', 'cal-today-text', 'cal-today', TEXT);
+add('calendar outside days and weekday names: cal-outside on bg', 'cal-outside', 'bg', TEXT);
+add('calendar "+n daha", notes and counts: text-secondary on bg', 'text-secondary', 'bg', TEXT);
+add('calendar hovered "+n daha" and pressed Tarihsiz: text-secondary on button-hover over bg', 'text-secondary', ['bg', 'button-hover'], TEXT);
+add('calendar day number on a drop target: text on drop-inside over bg', 'text', ['bg', 'drop-inside'], TEXT);
+add('calendar outside day on a drop target: cal-outside on drop-inside over bg', 'cal-outside', ['bg', 'drop-inside'], TEXT);
+
 // The OAuth consent page the Worker renders (worker/src/oauth/authorize.ts), by its theme tokens.
 for (const [fg, bg, min] of CONSENT_PAIRS) add(`consent page: ${fg} (${CONSENT_TOKENS[fg]}) on ${bg} (${CONSENT_TOKENS[bg]})`, CONSENT_TOKENS[fg], CONSENT_TOKENS[bg], min);

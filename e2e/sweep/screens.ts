@@ -215,8 +215,8 @@ async function databaseHistory(page: Page, { seed, m }: Ctx, key: PageKey, rows:
 /** Görevler with its view tabs drawn (the table view and the two the seed added). */
 async function viewTabs(page: Page, seed: Seed) {
   await databasePage(page, seed, 'tasks', 8);
-  // The table view, the two the seed added and the chart view "Durum grafiği" (Task 7).
-  await expect(page.getByTestId('db-view-tab')).toHaveCount(4);
+  // The table view, the two the seed added, the chart view "Durum grafiği" (Task 7) and the calendar "Takvim" (Task 13).
+  await expect(page.getByTestId('db-view-tab')).toHaveCount(5);
 }
 
 /** Görevler with the view bar's "⋯" open (Görünüm ayarları). */
@@ -273,8 +273,28 @@ async function chartPage(page: Page, seed: Seed, key: PageKey, view: string, sta
   await expect(page.getByTestId(state)).toBeVisible();
 }
 
+/** A calendar view of `db` opened by its link: its grid (or its prompt for a date property) drawn. */
+async function calendarPage(page: Page, seed: Seed, key: PageKey, view: string, state: 'cal-grid' | 'cal-no-date-property' = 'cal-grid') {
+  await page.goto(`/p/${seed[key]}?v=${encodeURIComponent(view)}`);
+  await expect(sidebar(page)).toBeVisible({ timeout: 15_000 });
+  await expect(page.getByTestId('page-title')).toHaveText(TITLES[key]);
+  await expect(page.getByTestId(state)).toBeVisible();
+}
+
+/** The signed-in person's weeks start on Sunday (Tercihler › hafta başlangıcı) for this page only: GET /auth/me answers so. */
+async function sundayWeeks(page: Page) {
+  await page.route('**/auth/me', async (route) => {
+    const res = await route.fetch();
+    const body = (await res.json()) as { user: { prefs?: Record<string, unknown> } };
+    body.user.prefs = { ...body.user.prefs, week_start: 'sunday' };
+    await route.fulfill({ response: res, json: body });
+  });
+}
+
 /** Long view names are cut in their tab, the full name in the view menu and the overflow list. */
 const VIEW_TAB_ELLIPSIS = [...SHELL_ELLIPSIS, '.db-tab-name', '.menu-label'];
+/** The calendar's screens: an event's title is cut at its bar's end (Notion's), as an undated row's in "Tarihsiz". */
+const CALENDAR_ELLIPSIS = [...SHELL_ELLIPSIS, '.db-tab-name', '.menu-label', '.cal-bar-title', '.cal-panel-row-title'];
 /** The table's screens: a view tab, a menu label or a cell with wrap off (SHELL_ELLIPSIS) may be cut. */
 const TABLE_ELLIPSIS = VIEW_TAB_ELLIPSIS;
 
@@ -829,6 +849,116 @@ export const SCREENS: Screen[] = [
     open: async (page, { seed, m }) => {
       await chartPage(page, seed, 'charts', seed.chartViews.noAxis, 'chart-no-axis');
       await expect(page.getByTestId('chart-no-axis')).toHaveText(m.database.chart.noAxis);
+    },
+  },
+
+  // ---- the calendar view (Plan 5 Task 13) ----
+  {
+    name: 'calendar-month',
+    who: 'owner',
+    ellipsis: CALENDAR_ELLIPSIS,
+    open: async (page, { seed }) => {
+      await calendarPage(page, seed, 'tasks', seed.taskCalendar);
+      await expect(page.locator(`[data-cal-day="${seed.calendarMonth}-03"]`).getByTestId('cal-more')).toBeVisible();
+    },
+  },
+  {
+    name: 'calendar-month-sunday',
+    who: 'owner',
+    ellipsis: CALENDAR_ELLIPSIS,
+    open: async (page, { seed, m }) => {
+      await sundayWeeks(page);
+      await calendarPage(page, seed, 'tasks', seed.taskCalendar);
+      await expect(page.getByRole('columnheader').first()).toHaveAttribute('aria-label', m === tr ? 'Pazar' : 'Sunday');
+    },
+  },
+  {
+    name: 'calendar-week',
+    who: 'owner',
+    ellipsis: CALENDAR_ELLIPSIS,
+    open: async (page, { seed }) => {
+      await calendarPage(page, seed, 'tasks', seed.taskCalendar);
+      await page.getByTestId('cal-mode-week').click();
+      await expect(page.getByTestId('cal-day')).toHaveCount(7);
+    },
+  },
+  {
+    name: 'calendar-overflow',
+    who: 'owner',
+    ellipsis: CALENDAR_ELLIPSIS,
+    open: async (page, { seed, m }) => {
+      await calendarPage(page, seed, 'tasks', seed.taskCalendar);
+      await page.locator(`[data-cal-day="${seed.calendarMonth}-03"]`).getByTestId('cal-more').click();
+      await expect(page.getByTestId('cal-more-list').getByTestId('cal-more-item')).toHaveCount(5);
+      await expect(page.locator(`[data-cal-day="${seed.calendarMonth}-03"]`).getByTestId('cal-more')).toHaveText(m.database.calendar.more(2));
+    },
+  },
+  {
+    name: 'calendar-no-date',
+    who: 'owner',
+    ellipsis: CALENDAR_ELLIPSIS,
+    open: async (page, { seed }) => {
+      await calendarPage(page, seed, 'tasks', seed.taskCalendar);
+      await page.getByTestId('cal-no-date-toggle').click();
+      await expect(page.getByTestId('cal-no-date-panel').getByTestId('cal-no-date-row')).toHaveCount(2);
+    },
+  },
+  {
+    name: 'calendar-no-weekends',
+    who: 'owner',
+    ellipsis: CALENDAR_ELLIPSIS,
+    open: async (page, { seed }) => {
+      await calendarPage(page, seed, 'calendarDemo', seed.calendarViews.weekdays);
+      await expect(page.getByRole('columnheader')).toHaveCount(5);
+    },
+  },
+  {
+    name: 'calendar-no-date-property',
+    who: 'owner',
+    ellipsis: CALENDAR_ELLIPSIS,
+    open: async (page, { seed, m }) => {
+      await calendarPage(page, seed, 'calendarDemo', seed.calendarViews.noDate, 'cal-no-date-property');
+      await expect(page.getByTestId('cal-no-date-property')).toContainText(m.database.calendar.chooseDate);
+      await expect(page.getByTestId('cal-choose-date')).toBeVisible();
+    },
+  },
+  {
+    name: 'calendar-settings',
+    who: 'owner',
+    ellipsis: CALENDAR_ELLIPSIS,
+    open: async (page, { seed, m }) => {
+      await calendarPage(page, seed, 'tasks', seed.taskCalendar);
+      await page.getByTestId('db-view-settings').click();
+      await page.getByRole('menu', { name: m.database.views.settings }).getByRole('menuitem', { name: new RegExp(`^${m.database.views.layout}`) }).click();
+      const layout = page.getByRole('menu', { name: m.database.views.layout });
+      await expect(layout.getByRole('menuitemradio', { name: 'Bitiş' })).toHaveAttribute('aria-checked', 'true');
+      await expect(layout.getByRole('menuitemcheckbox', { name: m.database.calendar.showWeekends })).toBeVisible();
+    },
+  },
+  {
+    name: 'calendar-keyboard-focus',
+    who: 'owner',
+    ellipsis: CALENDAR_ELLIPSIS,
+    open: async (page, { seed }) => {
+      await calendarPage(page, seed, 'tasks', seed.taskCalendar);
+      const third = page.locator(`[data-cal-day="${seed.calendarMonth}-03"]`);
+      await third.getByTestId('cal-day').click();
+      await page.keyboard.press('ArrowRight');
+      await expect(page.locator(`[data-cal-day="${seed.calendarMonth}-04"]`).getByTestId('cal-day')).toBeFocused();
+      await page.keyboard.press('ArrowLeft');
+      await page.keyboard.press('Enter');
+      await expect(page.locator('[data-testid="cal-event"]:focus')).toHaveCount(1);
+    },
+  },
+  {
+    name: 'calendar-readonly',
+    who: 'member',
+    ellipsis: CALENDAR_ELLIPSIS,
+    open: async (page, { seed }) => {
+      await calendarPage(page, seed, 'calendarDemo', seed.calendarViews.month);
+      await expect(page.getByTestId('cal-event').first()).toBeVisible();
+      await expect(page.getByTestId('cal-handle-end')).toHaveCount(0);
+      await expect(page.getByTestId('cal-add')).toHaveCount(0);
     },
   },
 

@@ -218,6 +218,19 @@
   --chart-purple: var(--purple-text);
   --chart-pink: var(--pink-text);
   --chart-red: var(--red-text);
+
+  /* The calendar (Plan 5 Task 13): a month's day cell is at least 120 px high, a week's day the
+     full column; event bars are 22 px, Plan 4's tag (--<c>-ink on --<c>-bg3, F30); today's number
+     sits on --blue-text. Days of the neighbouring months read tertiary. */
+  --cal-day-min: 120px;
+  --cal-week-min: 60vh; /* tahmin: the column down to the fold */
+  --cal-head: 30px; /* a day's number row, tahmin */
+  --cal-bar: 22px;
+  --cal-bar-gap: 2px;
+  --cal-today: var(--blue-text);
+  --cal-today-text: var(--bg);
+  --cal-outside: var(--text-tertiary);
+  --cal-panel-width: 260px; /* the Tarihsiz panel, tahmin */
 }
 :root[data-theme='dark'] {
   color-scheme: dark;

@@ -31,6 +31,7 @@ export const TITLES = {
   charts: 'Grafik denemesi',
   tableDemo: 'Tablo denemesi',
   bigTable: 'Büyük tablo',
+  calendarDemo: 'Takvim denemesi',
 } as const;
 export type PageKey = keyof typeof TITLES;
 
@@ -74,6 +75,16 @@ export type Seed = {
   tableDemo: string;
   tableViews: Record<'wrapped' | 'frozen' | 'grouped' | 'calculations', string>;
   bigTable: string;
+  /**
+   * Plan 5 Task 13: Görevler's calendar "Takvim" by Bitiş (its rows dated in the month the sweep runs
+   * in: five on the 3rd, a 3-day range across a week's edge, two with none), and "Takvim denemesi"
+   * (the member may only view it) with a calendar per screen; changed by no screen.
+   */
+  taskCalendar: string;
+  calendarDemo: string;
+  calendarViews: Record<'month' | 'weekdays' | 'noDate', string>;
+  /** The month the calendar rows are in (`YYYY-MM`). */
+  calendarMonth: string;
 };
 
 const STATE = process.env.E2E_STATE ? join(__dirname, '..', '..', process.env.E2E_STATE) : join(__dirname, '..', '.state');

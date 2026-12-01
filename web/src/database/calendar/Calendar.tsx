@@ -1,0 +1,475 @@
+import {
+  addDays,
+  calendarWindow,
+  dayOf,
+  daysBetween,
+  isDateLike,
+  monthGrid,
+  parseDateValue,
+  resizeDate,
+  shiftDate,
+  timeOf,
+  todayKey,
+  utcMinute,
+  weekDays,
+  type DateValue,
+  type FullView,
+  type OptionColor,
+  type PropertyDef,
+  type Schema,
+} from '@ernation/shared';
+import { ChevronLeft, ChevronRight } from 'lucide-react';
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type PointerEvent as ReactPointerEvent } from 'react';
+import { currentPlatform } from '../../editor/shortcuts';
+import { useLocale, useT } from '../../i18n';
+import { currentUser } from '../../me';
+import { claim } from '../../ui/layers';
+import { Popover } from '../../ui/Popover';
+import { formulaTypesOf, type DbState, type DbStore, type ListRow } from '../db-store';
+import type { CellCtx } from '../cells';
+import { viewProperties } from '../views/PropertiesPanel';
+import { dropDay, writeDate, type Drag } from './calendar-dnd';
+import { dayAction, eventAction, modsOf, nextDay } from './calendar-keys';
+import { MonthGrid, type BarHandlers, type CalEvent } from './MonthGrid';
+import { NoDateList } from './NoDateList';
+import { WeekGrid } from './WeekGrid';
+import './calendar.css';
+
+// The calendar view (Plan 5 Task 13, parity "Takvim"): the rows of a database by one date-like
+// property (a date, a created or edited time, a formula with a date result) on a month grid of six
+// weeks or a week of seven days, in the reader's zone and week start (Tercihler, P5-R7). One query
+// covers the days shown (db-store `setCalendarWindow`: `range`, on the reader's masked rows, F5);
+// "Tarihsiz" lists the rows with no date (`no_date`). With a writable date property and
+// `edit_content`, events are dragged to another day, resized by their edges, and "+" on a day (or
+// Shift+Enter, `n`) adds a row dated that day; every date is written through the store (F3). The
+// grid is one `role="grid"` with one focusable day (calendar-keys.ts).
+
+const CONTENT = new Set(['edit_content', 'edit', 'full']);
+/** Pointer travel before a press becomes a drag. */
+const DRAG_PX = 4;
+
+/** The date a row shows under `prop`, as the calendar reads it (null: no date). */
+export function dateOf(prop: PropertyDef, row: ListRow): DateValue | null {
+  switch (prop.type) {
+    case 'date':
+      return parseDateValue(row.values[prop.id]);
+    case 'created_time':
+      return { start: utcMinute(row.created_at), end: null, tz: 'UTC' };
+    case 'last_edited_time':
+      return { start: utcMinute(row.edited_at), end: null, tz: 'UTC' };
+    case 'formula': {
+      const c = row.values[prop.id] as { t?: string; v?: unknown } | undefined;
+      return c?.t === 'date' ? parseDateValue(c.v) : null;
+    }
+    default:
+      return null;
+  }
+}
+
+/** The colour of a row's first select or status among the shown properties, else grey. */
+function colorOf(row: ListRow, colorProp: PropertyDef | undefined): OptionColor | 'gray' {
+  if (!colorProp || (colorProp.type !== 'select' && colorProp.type !== 'status')) return 'gray';
+  const id = row.values[colorProp.id];
+  return colorProp.config.options.find((o) => o.id === id)?.color ?? 'gray';
+}
+
+const isWeekend = (day: string) => {
+  const d = new Date(`${day}T00:00:00Z`).getUTCDay();
+  return d === 0 || d === 6;
+};
+
+/** "Tarih alanı ekle" and the view's date property choice, for the empty prompt and the Layout menu. */
+export function dateLikeProperties(dbId: string, schema: Schema): PropertyDef[] {
+  const types = formulaTypesOf(dbId, schema);
+  return schema.properties.filter((p) => isDateLike(p, types));
+}
+
+export function CalendarView(props: {
+  store: DbStore;
+  state: DbState;
+  schema: Schema;
+  ctx: CellCtx;
+  /** `edit` on an unlocked database: view settings. */
+  canEditView: boolean;
+  /** `edit_content` and a live database: new rows, and dates for rows the reader may edit. */
+  canAddRows: boolean;
+  onOpenRow(rowId: string): void;
+  /** "Tarih alanı ekle" (`edit`): adds a date property and shows the calendar by it. */
+  onAddDateProperty?: () => void;
+  onPatch(patch: Partial<FullView>): void;
+}) {
+  const m = useT();
+  const locale = useLocale();
+  const mc = m.database.calendar;
+  const { store, state, schema } = props;
+  const view = state.view!;
+  const tz = props.ctx.tz;
+  const weekStart = currentUser()?.prefs?.week_start ?? 'monday';
+  const today = todayKey(Date.now(), tz);
+  const prop = schema.properties.find((p) => p.id === view.calendar.date_property && isDateLike(p, formulaTypesOf(store.dbId, schema)));
+  const dateWritable = prop?.type === 'date';
+  const canCreate = props.canAddRows && dateWritable;
+
+  // The view's default mode; the header's Ay/Hafta switches it for this reader until the view's changes.
+  const [mode, setMode] = useState<'month' | 'week'>(view.calendar.mode);
+  useEffect(() => setMode(view.calendar.mode), [view.id, view.calendar.mode]);
+  const [anchor, setAnchor] = useState(today);
+  const [focusDay, setFocusDay] = useState(today);
+  const [noDateOpen, setNoDateOpen] = useState(false);
+  const [more, setMore] = useState<{ day: string; anchor: HTMLElement } | null>(null);
+  const [drop, setDrop] = useState<ReadonlySet<string>>(new Set());
+  const gridRef = useRef<HTMLDivElement>(null);
+  /** What to focus once the grid has drawn: the focused day, or an event. */
+  const pendingFocus = useRef<'day' | { event: string } | null>(null);
+
+  const shownWindow = calendarWindow(mode, anchor, weekStart);
+  useEffect(() => {
+    if (prop) store.setCalendarWindow(shownWindow);
+  }, [store, prop, shownWindow.from, shownWindow.to]);
+
+  const [year, month] = anchor.split('-').map(Number) as [number, number];
+  const weeks = mode === 'month' ? monthGrid(year, month, weekStart) : [weekDays(anchor, weekStart)];
+  const shownDays = (days: string[]) => (view.calendar.show_weekends ? days : days.filter((d) => !isWeekend(d)));
+  const allDays = new Set(weeks.flat());
+
+  const colorProp = useMemo(() => viewProperties(schema.properties, view).shown.find((p) => p.type === 'select' || p.type === 'status'), [schema, view]);
+  // Every row the view's two queries hold, once: a row moved into or out of the window by a write
+  // in flight is drawn where its value now puts it.
+  const { events, undated, undatedTotal } = useMemo(() => {
+    const seen = new Set<string>();
+    const rows: ListRow[] = [];
+    for (const r of [...(state.rows as ListRow[]), ...(state.noDate?.rows ?? [])]) {
+      if (r.context || seen.has(r.id)) continue;
+      seen.add(r.id);
+      rows.push(r);
+    }
+    const events: CalEvent[] = [];
+    const undated: CalEvent[] = [];
+    for (const r of rows) {
+      const value = prop ? dateOf(prop, r) : null;
+      const editable = canCreate && CONTENT.has(r.level) && !r.locked;
+      const base = { id: r.id, title: r.title, icon: r.icon, color: colorOf(r, colorProp), editable };
+      if (!value) {
+        undated.push({ ...base, value: null, start: '', end: '', time: null });
+        continue;
+      }
+      const days = dayOf(value, tz);
+      if (!days.start) continue;
+      events.push({ ...base, value: dateWritable ? value : null, start: days.start, end: days.end, time: timeOf(value, tz) });
+    }
+    const loaded = state.noDate ? state.noDate.rows.length : 0;
+    return { events, undated, undatedTotal: undated.length + Math.max(0, (state.noDate?.total ?? 0) - loaded) };
+  }, [state.rows, state.noDate, prop, tz, canCreate, dateWritable, colorProp]);
+
+  const counts = useMemo(() => {
+    const out = new Map<string, number>();
+    for (const ev of events) for (let d = ev.start; d <= ev.end; d = addDays(d, 1)) out.set(d, (out.get(d) ?? 0) + 1);
+    return out;
+  }, [events]);
+
+  // Focus follows the keyboard once the new grid is drawn.
+  useLayoutEffect(() => {
+    const want = pendingFocus.current;
+    if (!want || !gridRef.current) return;
+    pendingFocus.current = null;
+    const el =
+      want === 'day'
+        ? gridRef.current.querySelector<HTMLElement>(`[data-cal-focus="${focusDay}"]`)
+        : gridRef.current.querySelector<HTMLElement>(`[data-cal-event][data-row="${CSS.escape(want.event)}"]`);
+    el?.focus();
+  });
+
+  /** Focuses `day`, showing the month or week holding it when the grid does not (`turn`: always, a PageUp/PageDown or `t`). */
+  const goTo = (day: string, from: string, turn: boolean) => {
+    let d = day;
+    // Weekends hidden: on to the next shown day the same way.
+    const step = daysBetween(from, d) < 0 ? -1 : 1;
+    for (let i = 0; !view.calendar.show_weekends && isWeekend(d) && i < 3; i++) d = addDays(d, step);
+    if (turn || !allDays.has(d)) setAnchor(d);
+    setFocusDay(d);
+    pendingFocus.current = 'day';
+  };
+
+  const navigate = (dir: -1 | 1) => {
+    const next = mode === 'month' ? `${addMonthsKey(anchor, dir)}` : addDays(anchor, 7 * dir);
+    setAnchor(next);
+    setFocusDay(next);
+  };
+  const goToday = () => {
+    setAnchor(today);
+    setFocusDay(today);
+  };
+
+  const create = async (day: string) => {
+    if (!canCreate || !prop) return;
+    const row = await store.addRow(undefined, { values: { [prop.id]: { start: day, end: null, tz: null } } });
+    if (row) props.onOpenRow(row.id);
+  };
+
+  // ---- dragging (pointer: a press opens, a drag moves or resizes) ----
+  type Live = { kind: 'move' | 'start' | 'end'; ev: CalEvent; grabbed: string | null; over: string | null; moved: boolean; x0: number; y0: number };
+  const live = useRef<Live | null>(null);
+  const dragged = useRef(false);
+  const dayAt = (x: number, y: number): string | null => {
+    for (const cell of gridRef.current?.querySelectorAll<HTMLElement>('[data-cal-day]') ?? []) {
+      const r = cell.getBoundingClientRect();
+      if (x >= r.left && x < r.right && y >= r.top && y < r.bottom) return cell.dataset.calDay!;
+    }
+    return null;
+  };
+  /** The date a drag gives its event over `over`. */
+  const dropped = (d: Live, over: string): DateValue | null => {
+    if (d.kind === 'move') return dropDay({ id: d.ev.id, value: d.ev.value, grabbedDay: d.grabbed } satisfies Drag, over);
+    if (!d.ev.value) return null;
+    return resizeBy(d.ev.value, d.kind, daysBetween(d.kind === 'start' ? d.ev.start : d.ev.end, over));
+  };
+  const bar: BarHandlers = {
+    onPointerDown(e, ev, kind) {
+      dragged.current = false;
+      if (e.button !== 0 || !ev.editable) return;
+      e.stopPropagation();
+      const target = (e.currentTarget.closest('[data-cal-event], [data-testid="cal-no-date-row"]') ?? e.currentTarget) as HTMLElement;
+      try {
+        target.setPointerCapture(e.pointerId);
+      } catch {
+        // No capture (an old engine): moves still reach the bar while the pointer is over it.
+      }
+      live.current = { kind, ev, grabbed: dayAt(e.clientX, e.clientY), over: null, moved: false, x0: e.clientX, y0: e.clientY };
+    },
+    onPointerMove(e) {
+      const d = live.current;
+      if (!d) return;
+      if (!d.moved && Math.hypot(e.clientX - d.x0, e.clientY - d.y0) < DRAG_PX) return;
+      d.moved = true;
+      const over = dayAt(e.clientX, e.clientY);
+      if (over === d.over) return;
+      d.over = over;
+      const v = over ? dropped(d, over) : null;
+      const span = v ? dayOf(v, tz) : null;
+      const days = new Set<string>();
+      if (span?.start) for (let x = span.start; x <= span.end && days.size < 62; x = addDays(x, 1)) days.add(x);
+      setDrop(days);
+    },
+    onPointerUp() {
+      const d = live.current;
+      live.current = null;
+      setDrop(new Set());
+      if (!d?.moved) return;
+      dragged.current = true;
+      const v = d.over ? dropped(d, d.over) : null;
+      if (v && prop && JSON.stringify(v) !== JSON.stringify(d.ev.value)) void writeDate(store, d.ev.id, prop.id, v);
+    },
+    onPointerCancel() {
+      live.current = null;
+      setDrop(new Set());
+    },
+    onClick(ev) {
+      // The press that ended a drag is no click.
+      if (dragged.current) {
+        dragged.current = false;
+        return;
+      }
+      props.onOpenRow(ev.id);
+    },
+  };
+
+  // ---- keyboard ----
+  const onKeyDown = (e: ReactKeyboardEvent<HTMLDivElement>) => {
+    const target = e.target as HTMLElement;
+    const platform = currentPlatform();
+    const evEl = target.closest<HTMLElement>('[data-cal-event]');
+    if (evEl) {
+      const action = eventAction(e, platform);
+      const ev = events.find((x) => x.id === evEl.dataset.row);
+      if (!action || !ev) return;
+      if (action.kind === 'leave') {
+        if (!claim(e.nativeEvent)) return;
+        e.preventDefault();
+        gridRef.current?.querySelector<HTMLElement>(`[data-cal-focus="${focusDay}"]`)?.focus();
+        return;
+      }
+      e.preventDefault();
+      if (action.kind === 'open') return props.onOpenRow(ev.id);
+      if (!ev.editable || !ev.value || !prop) return;
+      const next = action.kind === 'move' ? shiftDate(ev.value, action.days) : resizeBy(ev.value, 'end', action.days);
+      void writeDate(store, ev.id, prop.id, next);
+      if (action.kind === 'move') {
+        const day = addDays(focusDay, action.days);
+        if (!allDays.has(day)) setAnchor(day);
+        setFocusDay(day);
+      }
+      pendingFocus.current = { event: ev.id };
+      return;
+    }
+    const dayEl = target.closest<HTMLElement>('[data-cal-focus]');
+    if (!dayEl) return;
+    const day = dayEl.dataset.calFocus!;
+    const action = dayAction(e);
+    if (action === 'create') {
+      e.preventDefault();
+      void create(day);
+      return;
+    }
+    if (action === 'first-event') {
+      const first = [...(gridRef.current?.querySelectorAll<HTMLElement>('[data-cal-event]') ?? [])]
+        .filter((el) => (el.dataset.days ?? '').split(' ').includes(day))
+        .sort((a, b) => Number(a.dataset.lane) - Number(b.dataset.lane))[0];
+      if (first) {
+        e.preventDefault();
+        first.focus();
+      }
+      return;
+    }
+    const m2 = modsOf(e, platform);
+    const next = nextDay(day, e.key, { shift: m2.shift, mod: m2.mod || m2.other, alt: m2.alt }, weekStart, { mode, today });
+    if (next === null) return;
+    e.preventDefault();
+    goTo(next, day, ['PageUp', 'PageDown', 't', 'T'].includes(e.key));
+  };
+
+  const title = new Intl.DateTimeFormat(locale, { month: 'long', year: 'numeric', timeZone: 'UTC' }).format(new Date(`${anchor.slice(0, 7)}-01T00:00:00Z`));
+  const dateLike = dateLikeProperties(store.dbId, schema);
+  const automatic = !!prop && !dateWritable && props.canAddRows;
+  const truncated = !!prop && state.status === 'ready' && state.total > state.rows.length;
+  const moreEvents = more ? events.filter((ev) => ev.start <= more.day && ev.end >= more.day).sort((a, b) => daysBetween(b.start, b.end) - daysBetween(a.start, a.end) || (a.time ?? '').localeCompare(b.time ?? '')) : [];
+  const fullDate = new Intl.DateTimeFormat(locale, { weekday: 'long', day: 'numeric', month: 'long', year: 'numeric', timeZone: 'UTC' });
+
+  if (!prop) {
+    return (
+      <div className="cal-view" data-testid="calendar">
+        <div className="cal-empty" data-testid="cal-no-date-property">
+          <p className="db-empty-note">{mc.chooseDate}</p>
+          {props.canEditView &&
+            (dateLike.length > 0 ? (
+              <label className="cal-choose">
+                <span>{mc.showBy}</span>
+                <select
+                  className="text-input"
+                  value=""
+                  data-testid="cal-choose-date"
+                  onChange={(e) => e.currentTarget.value && props.onPatch({ calendar: { ...view.calendar, date_property: e.currentTarget.value } })}
+                >
+                  <option value="">{mc.none}</option>
+                  {dateLike.map((p) => (
+                    <option key={p.id} value={p.id}>
+                      {p.name}
+                    </option>
+                  ))}
+                </select>
+              </label>
+            ) : (
+              props.onAddDateProperty && (
+                <button type="button" className="secondary-button db-small-button" data-testid="cal-add-date-property" onClick={props.onAddDateProperty}>
+                  {mc.addDateProperty}
+                </button>
+              )
+            ))}
+        </div>
+      </div>
+    );
+  }
+
+  const header = shownDays(weeks[0]!);
+  const rowProps = {
+    today, focusDay, drop, counts, canCreate, bar,
+    onCreate: (day: string) => void create(day),
+    onMore: (day: string, el: HTMLElement) => setMore({ day, anchor: el }),
+    onFocusDay: (day: string) => setFocusDay(day),
+  };
+  return (
+    <div className="cal-view" data-testid="calendar">
+      <div className="cal-head">
+        <h2 className="cal-title" data-testid="cal-title">
+          {title}
+        </h2>
+        <div className="cal-tools">
+          <button
+            type="button"
+            className={`secondary-button db-small-button cal-no-date-toggle${noDateOpen ? ' open' : ''}`}
+            data-testid="cal-no-date-toggle"
+            aria-pressed={noDateOpen}
+            aria-label={mc.noDateCount(undatedTotal)}
+            onClick={() => setNoDateOpen((o) => !o)}
+          >
+            {mc.noDate}
+            <span className="cal-count" aria-hidden>
+              {undatedTotal}
+            </span>
+          </button>
+          <div className="cal-modes" role="group" aria-label={mc.defaultView}>
+            {(['month', 'week'] as const).map((mm) => (
+              <button key={mm} type="button" className={`text-button cal-mode${mode === mm ? ' active' : ''}`} aria-pressed={mode === mm} data-testid={`cal-mode-${mm}`} onClick={() => setMode(mm)}>
+                {mm === 'month' ? mc.month : mc.week}
+              </button>
+            ))}
+          </div>
+          <button type="button" className="icon-button" data-testid="cal-prev" aria-label={mode === 'month' ? mc.prevMonth : mc.prevWeek} onClick={() => navigate(-1)}>
+            <ChevronLeft size={16} aria-hidden />
+          </button>
+          <button type="button" className="secondary-button db-small-button" data-testid="cal-today" onClick={goToday}>
+            {mc.today}
+          </button>
+          <button type="button" className="icon-button" data-testid="cal-next" aria-label={mode === 'month' ? mc.nextMonth : mc.nextWeek} onClick={() => navigate(1)}>
+            <ChevronRight size={16} aria-hidden />
+          </button>
+        </div>
+      </div>
+      {automatic && (
+        <p className="cal-note" data-testid="cal-automatic">
+          {mc.automatic}
+        </p>
+      )}
+      {truncated && (
+        <p className="cal-note" role="status" data-testid="cal-truncated">
+          {mc.truncated}
+        </p>
+      )}
+      <div className="cal-body">
+        <div ref={gridRef} role="grid" aria-label={view.name || m.database.views.types.calendar} className={`cal-grid cal-${mode}`} data-testid="cal-grid" onKeyDown={onKeyDown}>
+          {mode === 'month' ? (
+            <MonthGrid {...rowProps} month={month} events={events} header={header} weeks={weeks.map(shownDays)} />
+          ) : (
+            <WeekGrid {...rowProps} events={events} days={shownDays(weeks[0]!)} />
+          )}
+        </div>
+        {noDateOpen && <NoDateList rows={undated} hasMore={state.noDate?.hasMore ?? false} bar={bar} onLoadMore={() => void store.loadMoreNoDate()} />}
+      </div>
+      {more && (
+        <Popover anchor={more.anchor} onClose={() => setMore(null)} label={mc.dayPages(fullDate.format(new Date(`${more.day}T00:00:00Z`)))} width={260} className="cal-more-pop">
+          <div className="cal-pop-title">{fullDate.format(new Date(`${more.day}T00:00:00Z`))}</div>
+          <ul className="cal-pop-list" data-testid="cal-more-list">
+            {moreEvents.map((ev) => (
+              <li key={ev.id}>
+                <button
+                  type="button"
+                  className={`cal-pop-item tag-${ev.color}`}
+                  data-testid="cal-more-item"
+                  onClick={() => {
+                    setMore(null);
+                    props.onOpenRow(ev.id);
+                  }}
+                >
+                  {ev.time && <span className="cal-bar-time">{ev.time}</span>}
+                  <span className="cal-bar-title">{ev.title || m.untitled}</span>
+                </button>
+              </li>
+            ))}
+          </ul>
+        </Popover>
+      )}
+    </div>
+  );
+}
+
+/** `anchor` (an ISO day) moved by a month, on the first of that month. */
+function addMonthsKey(anchor: string, n: number): string {
+  const [y, mo] = anchor.split('-').map(Number) as [number, number];
+  const total = y * 12 + (mo - 1) + n;
+  return `${String(Math.floor(total / 12)).padStart(4, '0')}-${String((total % 12) + 1).padStart(2, '0')}-01`;
+}
+
+/** `value` with its `edge` moved by `days` from its own stored day (its time and zone kept; resizeDate clamps). */
+function resizeBy(value: DateValue, edge: 'start' | 'end', days: number): DateValue {
+  const stored = (edge === 'start' ? value.start : (value.end ?? value.start)).slice(0, 10);
+  return resizeDate(value, edge, addDays(stored, days));
+}

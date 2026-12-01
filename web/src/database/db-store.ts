@@ -1,10 +1,13 @@
 import { createContext, useSyncExternalStore } from 'react';
 import {
   applyViewOps,
+  calendarWindow,
   createTypeEnv,
   encodeCursor,
   groupChange,
+  MAX_RANGE_PAGE_SIZE,
   normalizeStoredViews,
+  todayKey,
   type Computed,
   type Filter,
   type FType,
@@ -60,6 +63,12 @@ import { toast } from '../ui/toast';
 // the last page alone and leaves a gap that "Daha fazla yükle" fills from its start. Row moves
 // (`moveRows`) show at once and go back, with a toast, when the server refuses them. The live
 // socket is one per database (live.ts `liveFor`).
+//
+// Plan 5 Task 13: a calendar view reads no pages. One `range` query (up to 500 rows, ungrouped)
+// covers the days its grid shows (`setCalendarWindow`; until the calendar says, this month's grid,
+// or this week in week mode) and is sent again on navigation, notices and writes' notices; the
+// undated rows ("Tarihsiz") come from a `no_date` query read with it, but not on navigation (the
+// view, its filter and search decide them, the window does not). Writes show at once on both lists.
 
 export type LiveMessage = { t: 'open' } | { t: 'close'; code: number } | { t: 'changed'; v?: number } | { t: 'schema'; v?: number; sv?: number } | { t: 'views'; v?: number };
 
@@ -143,6 +152,10 @@ export type DbState = {
   staleRows: ReadonlySet<string>;
   /** Rows not loaded between the start of the list and its last page (`jumpToEnd`): `rows[at]` is the first row after them. */
   gap: { at: number; size: number } | null;
+  /** A calendar view's window (its `range` query), or null for any other view or a calendar without a date property. */
+  calendarWindow: { from: string; to: string } | null;
+  /** A calendar view's undated rows (its `no_date` query: the first page, the writes in flight shown), or null. */
+  noDate: { rows: ListRow[]; total: number; hasMore: boolean } | null;
 };
 
 export type DbStore = {
@@ -170,8 +183,12 @@ export type DbStore = {
   setSearch(q: string): void;
   /** Moves rows (new place, group values): shown at once, back with a toast when refused. */
   moveRows(moves: RowMove[]): Promise<void>;
-  /** Writes property values (ids as keys, 'title' the title) of a loaded row. */
-  write(rowId: string, values: Record<string, unknown>): Promise<void>;
+  /** Writes property values (ids as keys, 'title' the title) of a loaded row; `failure` words the toast of a refusal (the calendar's "Tarih değiştirilemedi: …"). */
+  write(rowId: string, values: Record<string, unknown>, opts?: { failure?(reason: string): string }): Promise<void>;
+  /** A calendar's window (the days its grid shows): its rows are read again when it changes (one query). */
+  setCalendarWindow(window: { from: string; to: string }): void;
+  /** The next page of a calendar's undated rows. */
+  loadMoreNoDate(): Promise<void>;
   /** A new row right after `after`, else at the end; `init`: its values, and the group it is drawn in (a grouped table's "Yeni", Plan 5 Task 5). */
   addRow(after?: string, init?: { values?: Record<string, unknown>; group?: string; sub_group?: string }): Promise<DbRow | null>;
   /** Writes the server has not answered yet, and fields being typed in. */
@@ -213,17 +230,27 @@ const MAX_IDS = 500;
 /** A view query names these parts of the view: a change to any reads the rows again. */
 const QUERY_KEYS = ['filter', 'sorts', 'group_by', 'sub_group_by', 'sub_items', 'calculations', 'group_settings', 'sub_group_settings', 'load_limit'] as const;
 const formulaTypeCache = new WeakMap<Schema, ReadonlyMap<string, FType>>();
+/** The server's formula types of a schema read with them (`DatabaseInfo.formula_types`). */
+const serverFormulaTypes = new WeakMap<Schema, Readonly<Record<string, FType>>>();
+/** Keeps the formula types the server gave with `schema` (GET /api/databases/:id): `formulaTypesOf` answers with them. */
+export function rememberFormulaTypes(schema: Schema, types: Readonly<Record<string, FType>> | undefined): void {
+  if (!types) return;
+  serverFormulaTypes.set(schema, types);
+  formulaTypeCache.delete(schema);
+}
 /**
  * The result type of each formula of `schema` (database `db`), as the server's type env gives it
  * (Task 3 review M4): views normalize here as they do there (a calendar or chart on a date or
- * number formula keeps its setting). Only this database's schema is known: a formula reading
- * another database's properties is `any`, which keeps every setting a formula may have.
+ * number formula keeps its setting). A formula reading another database is typed by the server,
+ * which knows its relation targets' schemas (`formula_types`, Plan 5 Task 13); without those
+ * (a schema read without them) it is `any`, which keeps every setting a formula may have.
  */
 export function formulaTypesOf(db: string, schema: Schema): ReadonlyMap<string, FType> {
   let types = formulaTypeCache.get(schema);
   if (!types) {
     const env = createTypeEnv(db, new Map([[db, schema]]));
-    types = new Map(schema.properties.filter((p) => p.type === 'formula').map((p) => [p.id, env.propType(db, p)] as const));
+    const server = serverFormulaTypes.get(schema);
+    types = new Map(schema.properties.filter((p) => p.type === 'formula').map((p) => [p.id, server?.[p.id] ?? env.propType(db, p)] as const));
     formulaTypeCache.set(schema, types);
   }
   return types;
@@ -387,16 +414,19 @@ function addToCell(cells: NonNullable<QueryGroup['cells']>, key: string): NonNul
   return cells.some((c) => c.key === key) ? cells.map((c) => (c.key === key ? { ...c, count: c.count + 1 } : c)) : [...cells, { key, count: 1 }];
 }
 
-/** The parts of a view (and its draft) a query reads, as one comparable text. */
-function queryKey(view: FullView | null, draft: ViewDraft | null, search: string): string {
+/** The parts of a view (and its draft) a query reads, as one comparable text; `window`: a calendar's (Task 13). */
+function queryKey(view: FullView | null, draft: ViewDraft | null, search: string, window: CalendarRange | null = null): string {
   if (!view) return '';
-  const parts: Record<string, unknown> = { id: view.id, search };
+  const parts: Record<string, unknown> = { id: view.id, search, window };
   for (const k of QUERY_KEYS) parts[k] = view[k];
   // A chart's y, its caps and its cells (a type change to or from a chart, Task 7).
   parts.chart = chartQuery(view);
   if (draft) Object.assign(parts, { filter: draft.filter, sorts: draft.sorts });
   return JSON.stringify(parts);
 }
+
+/** A calendar view's window query (Task 13): its date property and the days shown. */
+type CalendarRange = { property: string; from: string; to: string };
 
 /** The default draft storage: localStorage when the browser gives it (it may throw: private mode, blocked storage). */
 function browserStorage(): Pick<Storage, 'getItem' | 'setItem' | 'removeItem'> | null {
@@ -453,6 +483,11 @@ export function createDbStore(dbId: string, deps: DbDeps, source?: ViewSource): 
   let readingStale = false;
   /** The window the last notice's re-read covered (one viewport around it), at its epoch. */
   let covered: { epoch: number; lo: number; hi: number } | null = null;
+  /** A calendar's window as its grid set it (null: this month's grid, or this week, until it does). */
+  let calWindow: { from: string; to: string } | null = null;
+  /** A calendar's undated rows (`no_date`), the key of the query they answered, and where their next page starts. */
+  let noDate: { rows: ListRow[]; total: number; cursor: string | null } | null = null;
+  let noDateKey: string | null = null;
 
   // The view source.
   let confirmedViews: FullView[] = [];
@@ -479,6 +514,7 @@ export function createDbStore(dbId: string, deps: DbDeps, source?: ViewSource): 
   let state: DbState = {
     status, info, rows: [], total: 0, hasMore: false, loadingMore: false, error: null, stale: false, seenVersion: 0,
     views: [], view: null, draft: null, search: '', searchApplied: '', groups: [], subGroups: [], groupsTruncated: false, subGroupsTruncated: false, calculations: {}, people: {}, staleRows, gap: null,
+    calendarWindow: null, noDate: null,
   };
   const listeners = new Set<() => void>();
 
@@ -535,20 +571,39 @@ export function createDbStore(dbId: string, deps: DbDeps, source?: ViewSource): 
   /** A row's index in the whole list (the unloaded rows of a gap counted). */
   const indexAt = (i: number) => (gap && i >= gap.at ? i + gap.size : i);
 
+  /** `rows` with the writes in flight shown on them. */
+  const withPending = (rows: ListRow[]): ListRow[] => {
+    if (!pending.length) return rows;
+    const byRow = new Map<string, Pending[]>();
+    for (const p of pending) byRow.set(p.rowId, [...(byRow.get(p.rowId) ?? []), p]);
+    return rows.map((r) => (byRow.get(r.id) ?? []).reduce((acc, p) => applyValues(acc, p.values, deps.now()), r));
+  };
   const shown = (): ListRow[] => {
-    let rows = confirmed;
-    if (pending.length) {
-      const byRow = new Map<string, Pending[]>();
-      for (const p of pending) byRow.set(p.rowId, [...(byRow.get(p.rowId) ?? []), p]);
-      rows = rows.map((r) => (byRow.get(r.id) ?? []).reduce((acc, p) => applyValues(acc, p.values, deps.now()), r));
-    }
+    let rows = withPending(confirmed);
     for (const m of moving) rows = applyMoves(rows, m.moves, info?.schema.properties, activeView(), true);
     return rows;
   };
+  /**
+   * A calendar view's window query (Task 13): its date property and the days its grid shows (this
+   * month's grid or this week, in the reader's zone and week start, until the grid sets them); null
+   * for any other view, and for a calendar with no date property yet.
+   */
+  const calendarRange = (): CalendarRange | null => {
+    const v = activeView();
+    const property = v?.type === 'calendar' ? v.calendar.date_property : null;
+    if (!v || !property) return null;
+    const w = calWindow ?? calendarWindow(v.calendar.mode, todayKey(Date.now(), viewerZone()), currentUser()?.prefs?.week_start ?? 'monday');
+    return { property, from: w.from, to: w.to };
+  };
+  /** What a query reads now (the calendar's window included): a change reads the rows again. */
+  const currentKey = () => queryKey(activeView(), sentDraft(), searched, calendarRange());
   const emit = () => {
+    const range = calendarRange();
     state = {
       status, info, rows: shown(), total, hasMore: cursor !== null, loadingMore, error, stale, seenVersion: Math.max(seen, info?.schema_version ?? 0),
       views: views(), view: activeView(), draft: currentDraft(), search, searchApplied, groups, subGroups, groupsTruncated, subGroupsTruncated, calculations, people, staleRows, gap,
+      calendarWindow: range && { from: range.from, to: range.to },
+      noDate: range && noDate ? { rows: withPending(noDate.rows), total: noDate.total, hasMore: noDate.cursor !== null } : null,
     };
     for (const l of [...listeners]) l();
   };
@@ -557,8 +612,11 @@ export function createDbStore(dbId: string, deps: DbDeps, source?: ViewSource): 
     if (!running && inFlight === 0 && drafts === 0) stores.delete(store);
   };
 
-  const body = (extra: Partial<QueryBody> = {}): QueryBody => {
+  /** A query's body; `window: false` leaves a calendar's window out (its `no_date` query). */
+  const body = (extra: Partial<QueryBody> = {}, opts: { window?: boolean } = {}): QueryBody => {
     const d = sentDraft();
+    const range = opts.window === false ? null : calendarRange();
+    const calendar = activeView()?.type === 'calendar';
     return {
       view_id: activeView()?.id ?? info?.views[0]?.id ?? null,
       ...(link ? { link } : {}),
@@ -570,7 +628,10 @@ export function createDbStore(dbId: string, deps: DbDeps, source?: ViewSource): 
       // A chart reads its y calculation, its group caps and a stack's cells, not rows (Task 7).
       ...chartQuery(activeView()),
       // A sub-grouped table counts each sub-group within its group (its cells, Task 5).
-      ...(activeView()?.type !== 'chart' && activeView()?.sub_group_by ? { cells: true } : {}),
+      ...(activeView()?.type !== 'chart' && !calendar && activeView()?.sub_group_by ? { cells: true } : {}),
+      // A calendar reads its rows ungrouped, the days its grid shows in one call (Task 13, F4).
+      ...(calendar ? { group_by: null, sub_group_by: null } : {}),
+      ...(range ? { range, page_size: MAX_RANGE_PAGE_SIZE } : {}),
       ...(d ? { filter: d.filter, sorts: d.sorts } : {}),
       ...extra,
     };
@@ -578,7 +639,7 @@ export function createDbStore(dbId: string, deps: DbDeps, source?: ViewSource): 
 
   /** A read's rows, each kept as this window last saw it when that is newer (a write answered meanwhile). */
   const fresher = (rows: ListRow[]): ListRow[] => {
-    const have = new Map(confirmed.map((r) => [r.id, r]));
+    const have = new Map([...(noDate?.rows ?? []), ...confirmed].map((r) => [r.id, r]));
     return rows.map((r) => {
       const mine = have.get(r.id);
       if (!mine || !newer(mine, r)) return r;
@@ -655,8 +716,28 @@ export function createDbStore(dbId: string, deps: DbDeps, source?: ViewSource): 
    */
   async function requery(g: number, reset = false): Promise<boolean> {
     const askedSearch = searched;
+    // A calendar's undated rows, beside its window: on a notice, and when the view, its filter or its
+    // search changed (never for a new window alone: navigation is one query, Task 13).
+    const undatedKey = calendarRange() ? queryKey(activeView(), sentDraft(), searched) : null;
+    const undated =
+      undatedKey !== null && (!reset || undatedKey !== noDateKey)
+        ? deps.query(body({ no_date: true, page_size: PAGE_SIZE }, { window: false })).then(
+            (r) => ({ ok: true as const, r }),
+            (e: unknown) => ({ ok: false as const, e }),
+          )
+        : null;
     const result = await deps.query(body());
     if (g !== gen) return false;
+    if (undated) {
+      const u = await undated;
+      if (g !== gen) return false;
+      if (!u.ok) throw u.e;
+      noDate = { rows: fresher(u.r.rows), total: u.r.total, cursor: u.r.next_cursor };
+      noDateKey = undatedKey;
+    } else if (undatedKey === null) {
+      noDate = null;
+      noDateKey = null;
+    }
     const first = fresher(result.rows);
     const meta = () => {
       searchApplied = askedSearch;
@@ -792,9 +873,11 @@ export function createDbStore(dbId: string, deps: DbDeps, source?: ViewSource): 
     if (link) {
       const r = await readLinked(link, dbId);
       info = r.database;
+      rememberFormulaTypes(info.schema, info.formula_types);
       setViews(r.link.views);
     } else {
       info = await deps.database();
+      rememberFormulaTypes(info.schema, info.formula_types);
       viewsVersion = Math.max(viewsVersion, info.views_version ?? 0);
       setViews(info.views);
     }
@@ -803,10 +886,10 @@ export function createDbStore(dbId: string, deps: DbDeps, source?: ViewSource): 
   async function load(opts: { schema: boolean }) {
     const g = gen;
     if (opts.schema || !info) {
-      const before = queryKey(activeView(), sentDraft(), searched);
+      const before = currentKey();
       await readSource();
       // The view shown changed meanwhile (someone else saved it, or deleted it): its rows are read as new.
-      if (source && before && queryKey(activeView(), sentDraft(), searched) !== before) return void (await reload());
+      if (source && before && currentKey() !== before) return void (await reload());
     }
     if (g !== gen) return;
     await requery(g);
@@ -873,9 +956,9 @@ export function createDbStore(dbId: string, deps: DbDeps, source?: ViewSource): 
     }
     viewsReading = (async () => {
       try {
-        const before = queryKey(activeView(), sentDraft(), searched);
+        const before = currentKey();
         await readSource();
-        if (queryKey(activeView(), sentDraft(), searched) !== before) await reload();
+        if (currentKey() !== before) await reload();
       } catch {
         // The views stay as they were; the next notice or reconnect reads them again.
       } finally {
@@ -974,7 +1057,7 @@ export function createDbStore(dbId: string, deps: DbDeps, source?: ViewSource): 
 
   /** Sends a write; on a conflict merges base, this write and theirs, and sends again (at most MAX_CONFLICT_RETRIES times). */
   async function sendWrite(p: Pending): Promise<DbRow> {
-    let since = confirmed.find((r) => r.id === p.rowId)?.props_edited_at ?? null;
+    let since = (confirmed.find((r) => r.id === p.rowId) ?? noDate?.rows.find((r) => r.id === p.rowId))?.props_edited_at ?? null;
     const ours = sendable(p.values, info?.schema.properties);
     let out = ours;
     for (let attempt = 0; ; attempt++) {
@@ -993,9 +1076,9 @@ export function createDbStore(dbId: string, deps: DbDeps, source?: ViewSource): 
 
   /** Runs `change`, then reads the first page again when what the query names changed. */
   const requeryIfChanged = (change: () => void) => {
-    const before = queryKey(activeView(), sentDraft(), searched);
+    const before = currentKey();
     change();
-    if (queryKey(activeView(), sentDraft(), searched) !== before) void reload();
+    if (currentKey() !== before) void reload();
     else emit();
   };
 
@@ -1111,7 +1194,30 @@ export function createDbStore(dbId: string, deps: DbDeps, source?: ViewSource): 
       if (id === viewId) return;
       requeryIfChanged(() => {
         viewId = id;
+        // Another view's calendar starts on today's grid.
+        calWindow = null;
       });
+    },
+    setCalendarWindow(w) {
+      if (calWindow && calWindow.from === w.from && calWindow.to === w.to) return;
+      requeryIfChanged(() => {
+        calWindow = { from: w.from, to: w.to };
+      });
+    },
+    async loadMoreNoDate() {
+      const at = noDate;
+      if (!at?.cursor) return;
+      const g = gen;
+      try {
+        const result = await deps.query(body({ no_date: true, page_size: PAGE_SIZE, cursor: at.cursor }, { window: false }));
+        if (g !== gen || noDate !== at) return;
+        const have = new Set(at.rows.map((r) => r.id));
+        noDate = { rows: [...at.rows, ...fresher(result.rows).filter((r) => !have.has(r.id))], total: result.total, cursor: result.next_cursor };
+      } catch (e) {
+        report(errorText(e));
+      } finally {
+        emit();
+      }
     },
     setDraft(d) {
       const v = activeView();
@@ -1142,7 +1248,7 @@ export function createDbStore(dbId: string, deps: DbDeps, source?: ViewSource): 
       // The view shown stays shown whatever the ops do to the order (with no `?v=`, the first was shown).
       const shownNow = activeView();
       if (shownNow && viewId !== shownNow.id) viewId = shownNow.id;
-      const before = queryKey(activeView(), sentDraft(), searched);
+      const before = currentKey();
       // Moves, updates and deletes show at once; adds and copies wait for the ids the server gives.
       if (info && ops.every((op) => op.op !== 'add' && op.op !== 'duplicate')) {
         const local = applyViewOps(info.schema, views(), ops, () => '', formulaTypesOf(dbId, info.schema));
@@ -1178,7 +1284,7 @@ export function createDbStore(dbId: string, deps: DbDeps, source?: ViewSource): 
         optimisticViews = null;
         inFlight--;
         settle();
-        if (queryKey(activeView(), sentDraft(), searched) !== before) void reload();
+        if (currentKey() !== before) void reload();
         else emit();
       }
     },
@@ -1218,9 +1324,9 @@ export function createDbStore(dbId: string, deps: DbDeps, source?: ViewSource): 
         emit();
       }
     },
-    async write(rowId, values) {
+    async write(rowId, values, opts) {
       // The base: what this write started from, as shown now (earlier writes in flight included).
-      const base = valuesOf(shown().find((r) => r.id === rowId), Object.keys(values));
+      const base = valuesOf(shown().find((r) => r.id === rowId) ?? (noDate ? withPending(noDate.rows).find((r) => r.id === rowId) : undefined), Object.keys(values));
       const p: Pending = { id: nextPending++, rowId, values, base };
       pending = [...pending, p];
       inFlight++;
@@ -1229,10 +1335,11 @@ export function createDbStore(dbId: string, deps: DbDeps, source?: ViewSource): 
       try {
         const row = await sendWrite(p);
         confirmed = confirmed.map((r) => (r.id === row.id ? { ...r, ...row } : r));
+        if (noDate) noDate = { ...noDate, rows: noDate.rows.map((r) => (r.id === row.id ? { ...r, ...row } : r)) };
         // New options (a select's "Oluştur") are in the schema now.
         if (info && createsOptions(values, info.schema.properties)) void refresh({ schema: true });
       } catch (e) {
-        report(errorText(e));
+        report(opts?.failure ? opts.failure(errorText(e)) : errorText(e));
       } finally {
         pending = pending.filter((x) => x.id !== p.id);
         inFlight--;
