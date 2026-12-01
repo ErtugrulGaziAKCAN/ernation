@@ -51,11 +51,12 @@ export function workspaceZone(tz: unknown): string {
  * Formula steps one Workspace DO call may spend across all its rows and formulas (P4-R83 I1): a
  * run gets min(FORMULA_STEP_BUDGET, what is left), and a run past it is too_complex without being
  * evaluated. Measured in workerd (worker/test/formula-budget.test.ts, spec §12): the final review's
- * regex-compile-heavy probe spends the 5 M in ~2.5 s (~0.5 µs a step), an ordinary list formula in
- * ~0.15 s (~0.03 µs a step); far inside the DO's 30 s CPU limit. A cold load of 3,000 rows leaves
- * ~1,600 steps a row, a schema save (every row evaluated twice) ~800.
+ * regex-compile-heavy probe spends 5 M steps in ~2.5 s (~0.5 µs a step), an ordinary list formula in
+ * ~0.15 s (~0.03 µs a step). 15 M (P4-R84) keeps that worst case at ~7.5 s, inside the DO's 30 s CPU
+ * limit, and leaves a 3,000-row table ~5,000 steps a row on a cold load and ~2,500 on a schema save
+ * (every row evaluated twice); at 5 M an ordinary ~775-step list formula already hit the limit on save.
  */
-export const FORMULA_CALL_STEPS = 5_000_000;
+export const FORMULA_CALL_STEPS = 15_000_000;
 /** Rounds of one recompute; past it the rest waits for the next write (logged as DB_RECOMPUTE_ROUNDS). */
 export const MAX_ROUNDS = 10;
 /** Compiled formulas kept; past it the cache starts over. */
