@@ -155,8 +155,13 @@ function DestinationPicker(props: {
             {heading}
           </div>
         )}
-        <div className="move-list" id="move-picker-list" role="listbox" aria-label={heading ?? label}>
-          {shown.length === 0 && <div className="menu-empty">{props.none ?? m.move.none}</div>}
+        {/* The "no results" line stays outside the listbox: a listbox holds only options (axe aria-required-children). */}
+        {shown.length === 0 && (
+          <div className="menu-empty" role="status">
+            {props.none ?? m.move.none}
+          </div>
+        )}
+        <div className="move-list" id="move-picker-list" role="listbox" aria-label={heading ?? label} hidden={shown.length === 0}>
           {shown.map((d, i) => (
             <button
               key={d.key}
@@ -167,6 +172,7 @@ function DestinationPicker(props: {
               className={`menu-item${i === active ? ' active' : ''}`}
               onMouseEnter={() => setActive(i)}
               onClick={() => pick(d)}
+              title={d.label}
             >
               <span className="menu-icon">{d.icon}</span>
               <span className="menu-label">{d.label}</span>

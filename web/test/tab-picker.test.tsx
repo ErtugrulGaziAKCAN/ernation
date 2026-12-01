@@ -83,11 +83,16 @@ describe('TabPicker', () => {
     expect(options().sort()).toEqual(['Ekip Planı', 'Ekip toplantısı', 'Özel Not']);
     type('EKİP');
     expect(options()).toEqual(['Ekip Planı', 'Ekip toplantısı']);
+    // A long title is cut like the sidebar's; the option's tooltip holds all of it.
+    expect(document.querySelector('[role="option"]')?.getAttribute('title')).toBe('Ekip Planı');
     type('ozel');
     expect(options()).toEqual(['Özel Not']);
     type('satırı');
     expect(options()).toEqual([]);
     expect(document.querySelector('.menu-empty')?.textContent).toBe('Sonuç yok');
+    // The empty line is outside the listbox, which then holds nothing but options (axe aria-required-children).
+    expect(document.querySelector('[role="listbox"] .menu-empty')).toBeNull();
+    expect(document.querySelector<HTMLElement>('[role="listbox"]')?.hidden).toBe(true);
   });
 
   it('↓ and Enter open the chosen page in a new tab after the active one and close the picker', () => {
