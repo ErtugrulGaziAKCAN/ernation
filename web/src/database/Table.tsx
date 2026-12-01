@@ -1,35 +1,29 @@
-import { displayText, groupChange, type CalcFunction, type FullView, type PropertyDef, type PropertyType, type Schema } from '@ernation/shared';
+import { groupChange, type CalcFunction, type FullView, type PropertyDef, type PropertyType, type Schema } from '@ernation/shared';
 import { ChevronDown, ChevronRight, GripVertical, PanelTopOpen, Plus } from 'lucide-react';
-import {
-  useEffect,
-  useLayoutEffect,
-  useMemo,
-  useRef,
-  useState,
-  type CSSProperties,
-  type DragEvent,
-  type FocusEvent,
-  type KeyboardEvent,
-  type ReactNode,
-} from 'react';
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ClipboardEvent, type CSSProperties, type DragEvent, type FocusEvent, type KeyboardEvent, type ReactNode } from 'react';
 import type { DbRow } from '../api';
-import { currentPlatform, type Platform } from '../editor/shortcuts';
+import { currentPlatform } from '../editor/shortcuts';
 import { errorText, useT } from '../i18n';
 import { openPage } from '../shell/actions';
 import { claim } from '../ui/layers';
 import { toast } from '../ui/toast';
-import { AddProperty, TYPE_ICONS } from './AddProperty';
-import { valueOf, type CellCtx } from './cells';
+import { AddProperty } from './AddProperty';
+import { writable, type CellCtx } from './cells';
 import { PropertyCell } from './cells/PropertyCell';
 import { clearTyped, typeInto } from './cells/TextCell';
 import { formulaTypesOf, PAGE_SIZE, type DbState, type DbStore } from './db-store';
 import { PropertyMenu, type DbEdit } from './PropertyMenu';
 import { CalcCell } from './table/CalcRow';
-import { ColumnResize } from './table/ColumnResize';
+import { cellText, gridMove, keyAction, navKey, pasteValue, seedPickerSearch } from './table/grid-keys';
+import { DEFAULT_SIZES, offsetOf, readSizes, sameSizes, scrollParent, type TableSizes } from './table/layout';
 import { dropTarget } from './table/row-dnd';
 import { GroupEndRows, GroupHeaderRow, useStoredSet, type GroupNaming } from './table/TableGroups';
-import { flatten, heightsOf, LOAD_AHEAD, OVERSCAN, windowOf, type Item } from './table/virtual-rows';
+import { ColumnViewItems, PropertyName, TableHeader } from './table/TableHeader';
+import { flatten, heightsOf, loadAction, OVERSCAN, windowOf, type Item } from './table/virtual-rows';
 import { reorder, viewProperties } from './views/PropertiesPanel';
+
+export { gridMove, keyAction, type KeyAction } from './table/grid-keys';
+export { PropertyName } from './table/TableHeader';
 
 // The table of a database view (Plan 4 Task 10, Plan 5 Task 5). Every property in the view's order,
 // the title as each row's header with "Aç" (opens the row as a page), cells edited in place.
@@ -45,149 +39,24 @@ import { reorder, viewProperties } from './views/PropertiesPanel';
 //   on the title opens the row by the view's "Sayfaları şurada aç", elsewhere the cell's editor;
 //   Backspace/Delete clears (not the title); ⌘/Ctrl+C copies the cell's text; Esc leaves editing,
 //   then the cell.
-// - Columns (`edit`): drag a header's edge to resize (saved on release), drag a header to move it;
-//   "Sütunları buraya kadar dondur" in its menu keeps the columns up to it in place while the table
-//   scrolls sideways; the view's wrap and vertical lines (LayoutMenu).
+//   ⌘/Ctrl+V pastes into the cell (table/grid-keys.ts).
+// - Columns (`edit`, table/TableHeader.tsx): drag a header's edge to resize (saved on release),
+//   drag a header to move it; its menu freezes the columns up to it, hides it, or wraps it; the
+//   view's wrap and vertical lines (LayoutMenu).
 // - Groups (table/TableGroups.tsx): collapsible headers with counts from the server; each group
 //   ends with its calculations and "Yeni" (a row with the group's value). Calculations
 //   (table/CalcRow.tsx) come from the server, under each column and each group.
 // - Sub-items: nested under their parent with a disclosure triangle, flat, or off (the view's
 //   `table.sub_items`).
 // - Rows move by the handle at their left (`edit_content`, table/row-dnd.ts), never in a sorted view.
-// Sizes come from theme.css (parity §3.1, §3.3: 14 px text, 33 px rows, 6 px 8 px cell padding).
+// Sizes come from theme.css tokens (table/layout.ts; parity §3.1, §3.3: 14 px text, 33 px rows,
+// 6 px 8 px cell padding).
 
 const CONTENT_LEVELS = new Set(['edit_content', 'edit', 'full']);
 /** The reader may write this row's values: their level, and the row page is not locked (P4-R76). */
 export const rowEditable = (r: DbRow) => CONTENT_LEVELS.has(r.level) && !r.locked;
 
-/** Column widths in px (theme.css --db-title-col-width, --db-col-width, --db-add-col-width) and the row handle's gutter. */
-const TITLE_WIDTH = 280;
-const COL_WIDTH = 200;
-const ADD_WIDTH = 48;
-const GUTTER = 24;
-/** Nesting of a sub-item, per level (parity §3.3 "İç içe girinti"). */
-const INDENT = 24;
 const ROW_DRAG = 'application/x-ernation-row';
-const COLUMN_DRAG = 'application/x-ernation-column';
-
-/** A grid control's place: its row, its property, its index among the cell's controls. */
-function navKey(n: HTMLElement): string {
-  const cell = n.closest<HTMLElement>('[data-property]');
-  const index = cell ? [...cell.querySelectorAll('[data-nav]')].indexOf(n) : 0;
-  return `${n.closest<HTMLElement>('[data-row]')?.dataset.row}|${cell?.dataset.property}|${index}`;
-}
-
-/** The rows of `body` the keyboard walks: those with a control (not group headers, placeholders or spacers). */
-const navRows = (body: HTMLElement) => [...body.children].filter((tr) => tr.querySelector('[data-nav]'));
-
-/**
- * The control a key moves to from `from` in the rows of `body`, or null: arrows, Home and End
- * (Plan 4), Tab / Shift+Tab (`shift`) to the next / previous control across rows, ⌘/Ctrl+↑/↓
- * (`mod`) to the first / last row drawn.
- */
-export function gridMove(body: HTMLElement, from: HTMLElement, key: string, mods: { shift?: boolean; mod?: boolean } = {}): HTMLElement | null {
-  const cell = from.closest('td, th');
-  const tr = cell?.parentElement;
-  if (!cell || !tr) return null;
-  const navsIn = (c: Element | undefined) => (c ? [...c.querySelectorAll<HTMLElement>('[data-nav]')] : []);
-  const cells = [...tr.children];
-  const col = cells.indexOf(cell);
-  const own = navsIn(cell);
-  const sub = own.indexOf(from);
-  const first = (list: Element[]) => list.map((c) => navsIn(c)[0]).find(Boolean) ?? null;
-  const last = (list: Element[]) => list.map((c) => navsIn(c).at(-1)).find(Boolean) ?? null;
-  const rows = navRows(body);
-  const at = rows.indexOf(tr);
-  switch (key) {
-    case 'ArrowRight':
-      return own[sub + 1] ?? first(cells.slice(col + 1));
-    case 'ArrowLeft':
-      return sub > 0 ? own[sub - 1]! : last(cells.slice(0, col).reverse());
-    case 'ArrowDown':
-    case 'ArrowUp': {
-      const down = key === 'ArrowDown';
-      const to = mods.mod ? (down ? rows.at(-1) : rows[0]) : rows[at + (down ? 1 : -1)];
-      if (!to || to === tr) return null;
-      const there = navsIn(to.children[col]);
-      return there[Math.min(sub, there.length - 1)] ?? null;
-    }
-    case 'Tab':
-      if (!mods.shift) return own[sub + 1] ?? first(cells.slice(col + 1)) ?? first([...(rows[at + 1]?.children ?? [])]);
-      return (sub > 0 ? own[sub - 1]! : null) ?? last(cells.slice(0, col).reverse()) ?? last([...(rows[at - 1]?.children ?? [])].reverse());
-    case 'Home':
-      return first(cells);
-    case 'End':
-      return last([...cells].reverse());
-    default:
-      return null;
-  }
-}
-
-export type KeyAction = 'open' | 'edit' | 'type' | 'clear' | 'copy' | 'leave';
-type KeyLike = { key: string; metaKey: boolean; ctrlKey: boolean; shiftKey: boolean; altKey: boolean };
-
-/**
- * What a key does on a cell control (`target`, a `data-nav`), besides moving: Space on the title
- * opens the row ('open'), on another cell its editor ('edit', the button's own press); Enter edits;
- * a character starts editing with it ('type'); Backspace/Delete clears ('clear', not the title);
- * ⌘C on a Mac, Ctrl+C elsewhere copies; Escape leaves the cell. Only a cell's value control (its
- * button, `db-cell-value`) edits; a read-only value opens (the title) or copies only.
- */
-export function keyAction(target: HTMLElement, e: KeyLike, platform: Platform): KeyAction | null {
-  const cell = target.closest('td, th');
-  if (!cell || !target.matches('[data-nav]')) return null;
-  if (e.key === 'Escape') return 'leave';
-  const value = target.matches('[data-testid="db-cell-value"]');
-  if (!value) return null;
-  const mod = platform === 'mac' ? e.metaKey && !e.ctrlKey : e.ctrlKey && !e.metaKey;
-  if (mod && !e.altKey && !e.shiftKey && e.key.toLowerCase() === 'c') return 'copy';
-  if (e.metaKey || e.ctrlKey || e.altKey) return null;
-  const title = cell.matches('th[scope="row"]');
-  const button = target.tagName === 'BUTTON';
-  if (e.key === ' ') return title ? 'open' : button ? 'edit' : null;
-  if (!button) return null;
-  if (e.key === 'Enter') return 'edit';
-  if (e.key === 'Backspace' || e.key === 'Delete') return title ? null : 'clear';
-  if (e.key.length === 1) return 'type';
-  return null;
-}
-
-export function PropertyName({ prop }: { prop: PropertyDef }) {
-  const Icon = TYPE_ICONS[prop.type];
-  return (
-    <span className="db-prop-name">
-      <Icon size={14} className="db-prop-icon" aria-hidden />
-      <span className="db-prop-label">{prop.name}</span>
-    </span>
-  );
-}
-
-/**
- * The nearest ancestor of `el` that scrolls vertically (the page), else the document's. The table's
- * own sideways scroller (`.db-scroll`: overflow-x auto computes overflow-y auto too) is not it.
- */
-function scrollParent(el: HTMLElement): HTMLElement {
-  for (let p = (el.closest('.db-scroll') ?? el).parentElement; p; p = p.parentElement) {
-    const o = getComputedStyle(p).overflowY;
-    if (o === 'auto' || o === 'scroll') return p;
-  }
-  return (document.scrollingElement as HTMLElement | null) ?? document.documentElement;
-}
-
-/** Where item `index` starts, in px from the list's top. */
-function offsetOf(heights: Float64Array | number, index: number): number {
-  if (typeof heights === 'number') return heights * index;
-  let y = 0;
-  for (let i = 0; i < index; i++) y += heights[i]!;
-  return y;
-}
-
-/** The text a cell copies: what it shows. */
-function cellText(prop: PropertyDef, row: DbRow, ctx: CellCtx): string {
-  if (prop.type === 'title') return row.title;
-  if (prop.type === 'unique_id') return row.unique_id ?? '';
-  return displayText(prop, valueOf(prop, row), ctx);
-}
 
 type Win = { start: number; end: number; offsetTop: number; total: number };
 
@@ -219,8 +88,11 @@ export function Table(props: {
   const mt = m.database.tableView;
   const { properties, store, state, ctx, edit, schema } = props;
   const view: FullView | null = state.view;
-  const settings = view?.table ?? { wrap: false, vertical_lines: true, frozen: 1, sub_items: 'nested' as const };
+  const settings = view?.table ?? { wrap: false, vertical_lines: true, frozen: 1, sub_items: 'nested' as const, wrapped: [] as string[] };
   const [addMenu, setAddMenu] = useState<HTMLElement | null>(null);
+  /** "+"'s dialog is open as of the last render (a save that ends after it closed opens no property menu). */
+  const addOpen = useRef(false);
+  addOpen.current = addMenu !== null;
   const [menu, setMenu] = useState<{ prop: string; anchor: HTMLElement; formula?: boolean } | null>(null);
   /** A property just added: its menu opens once its header is drawn. */
   const [added, setAdded] = useState<{ prop: string; type: PropertyType } | null>(null);
@@ -236,18 +108,28 @@ export function Table(props: {
   };
 
   // ---- columns: widths (a drag shows at once, saved on release), order, freezing ----
+  const scrollBox = useRef<HTMLDivElement>(null);
+  /** The theme's sizes, read from the table's own element (review M11). */
+  const [sizes, setSizes] = useState<TableSizes>(DEFAULT_SIZES);
+  useLayoutEffect(() => {
+    if (!scrollBox.current) return;
+    const read = readSizes(scrollBox.current);
+    if (!sameSizes(read, DEFAULT_SIZES)) setSizes(read);
+  }, []);
   const [live, setLive] = useState<{ prop: string; width: number } | null>(null);
-  const widthOf = (p: PropertyDef) => (live?.prop === p.id ? live.width : (view?.widths[p.id] ?? (p.type === 'title' ? TITLE_WIDTH : COL_WIDTH)));
+  const widthOf = (p: PropertyDef) => (live?.prop === p.id ? live.width : (view?.widths[p.id] ?? (p.type === 'title' ? sizes.title : sizes.col)));
   const widths = properties.map(widthOf);
   const frozen = Math.min(settings.frozen, properties.length);
-  const lefts = widths.reduce<number[]>((acc, w, i) => [...acc, (acc[i] ?? GUTTER) + w], [GUTTER]);
-  const tableWidth = GUTTER + widths.reduce((a, b) => a + b, 0) + ADD_WIDTH;
+  const lefts = widths.reduce<number[]>((acc, w, i) => [...acc, (acc[i] ?? sizes.gutter) + w], [sizes.gutter]);
+  const tableWidth = sizes.gutter + widths.reduce((a, b) => a + b, 0) + sizes.add;
   // Frozen cells stay above what scrolls under them, a column's resize line (z-index 2) included.
   const frozenStyle = (c: number): CSSProperties | undefined => (c < frozen ? { position: 'sticky', left: lefts[c], zIndex: 3 } : undefined);
   const frozenClass = (c: number) => (c < frozen ? ` db-frozen${c === frozen - 1 ? ' last' : ''}` : '');
+  const gutterStyle: CSSProperties | undefined = frozen > 0 ? { position: 'sticky', left: 0, zIndex: 3 } : undefined;
   const colCount = properties.length + 2;
-  const [colDrop, setColDrop] = useState<{ prop: string; side: 'before' | 'after' } | null>(null);
-  const dragCol = useRef<string | null>(null);
+  /** Columns that wrap: every one with the view's wrap, else those its column menus wrap. */
+  const wrappedCols = new Set(settings.wrap ? properties.map((p) => p.id) : settings.wrapped);
+  const anyWrap = wrappedCols.size > 0;
   const allIds = () => {
     const v = viewProperties(schema.properties, view);
     return [...v.shown, ...v.hidden].map((p) => p.id);
@@ -276,7 +158,7 @@ export function Table(props: {
   const unloaded = state.gap ? state.gap.size : Math.max(0, state.total - state.rows.length);
 
   // ---- heights and the window ----
-  const [rowHeight, setRowHeight] = useState(33);
+  const [rowHeight, setRowHeight] = useState(DEFAULT_SIZES.row);
   const [measured, setMeasured] = useState<ReadonlyMap<string, number>>(new Map());
   const canAddInGroup = props.canAddRows;
   const heights = useMemo(() => heightsOf(items, measured, { canAdd: canAddInGroup, row: rowHeight }), [items, measured, canAddInGroup, rowHeight]);
@@ -337,7 +219,7 @@ export function Table(props: {
     for (const [k, h] of sums) {
       const it = itemByKey.get(k);
       if (!it || it.kind === 'placeholder' || h <= 0) continue;
-      if (it.kind === 'row' && !settings.wrap) {
+      if (it.kind === 'row' && !anyWrap) {
         rowsHigh += h;
         rowsCount++;
         continue;
@@ -345,7 +227,7 @@ export function Table(props: {
       if (Math.abs((measured.get(k) ?? -10) - h) >= 1.5) (next ??= new Map(measured)).set(k, h);
     }
     if (rowsCount > 0 && Math.abs(rowsHigh / rowsCount - rowHeight) >= 0.5) setRowHeight(Math.round((rowsHigh / rowsCount) * 4) / 4);
-    if (!settings.wrap) for (const [k, it] of itemByKey) if (it.kind === 'row' && measured.has(k)) (next ??= new Map(measured)).delete(k);
+    if (!anyWrap) for (const [k, it] of itemByKey) if (it.kind === 'row' && measured.has(k)) (next ??= new Map(measured)).delete(k);
     if (next) setMeasured(next);
   });
   useEffect(() => {
@@ -376,21 +258,22 @@ export function Table(props: {
   }, [store, items, start, end]);
   useEffect(() => {
     // With a load limit "Daha fazla yükle" loads; rows the store holds but has not read again since a
-    // notice (stale) are no rows to load (Task 3 re-review: no "Daha fazla yükle" and no read of every
-    // stale row at the end of the list, F4).
-    if (limit !== null || !state.hasMore || unloaded === 0 || state.loadingMore || state.status !== 'ready') return;
-    let near: Item | null = null;
-    for (let i = Math.max(0, start - LOAD_AHEAD); i < Math.min(items.length, end + LOAD_AHEAD); i++) {
-      if (items[i]!.kind === 'placeholder') {
-        near = items[i]!;
-        break;
-      }
-    }
-    if (!near) return;
-    // The window is on the last page while the rows before it are not loaded: that page alone.
-    const tail = !state.gap && near.kind === 'placeholder' && near.index !== null && near.index >= state.total - PAGE_SIZE && near.index > state.rows.length + LOAD_AHEAD;
-    void (tail ? store.jumpToEnd() : store.loadMore());
-  }, [store, items, start, end, limit, state.hasMore, state.loadingMore, state.status, state.gap, state.total, state.rows.length, unloaded]);
+    // notice (stale) are no rows to load, and at the end of the list the last page is read by offset
+    // rather than settling every stale row (F4; Task 3 re-review, Task 5 review I1).
+    if (state.status !== 'ready') return;
+    const action = loadAction(items, start, end, {
+      limited: limit !== null,
+      hasMore: state.hasMore,
+      unloaded,
+      busy: state.loadingMore,
+      gap: !!state.gap,
+      total: state.total,
+      held: state.rows.length,
+      stale: state.staleRows.size,
+      pageSize: PAGE_SIZE,
+    });
+    if (action) void (action === 'end' ? store.jumpToEnd() : action === 'more' ? store.loadMore() : store.loadMore(action.group));
+  }, [store, items, start, end, limit, state.hasMore, state.loadingMore, state.status, state.gap, state.total, state.rows.length, state.staleRows, unloaded]);
 
   // ---- focus: the roving tab stop, a pending jump, a fresh row ----
   useLayoutEffect(() => {
@@ -475,10 +358,17 @@ export function Table(props: {
       if (!next) return;
       e.preventDefault();
       next.focus();
-      const row = next.closest<HTMLElement>('tr[data-index]');
+      // The row's place as the grid tells it (aria-rowindex, the header being 1), not the store's
+      // list index, which skips rows a closed parent hides (review M12).
+      const rowIndex = Number(next.closest<HTMLElement>('tr[aria-rowindex]')?.getAttribute('aria-rowindex'));
       const column = properties.find((p) => p.id === next.closest<HTMLElement>('[data-property]')?.dataset.property);
-      const it = row ? items[Number(row.dataset.index)] : undefined;
-      if (it?.kind === 'row' && column) setAnnounce(mt.cellPosition(it.index + 1, column.name));
+      if (rowIndex > 1 && column) setAnnounce(mt.cellPosition(rowIndex - 1, column.name));
+      return;
+    }
+    if (mod && !e.shiftKey && !e.altKey && e.key.toLowerCase() === 'v' && pasteTarget(target) && pasteSink.current) {
+      pasteFor.current = target;
+      pasteSink.current.value = '';
+      pasteSink.current.focus();
       return;
     }
     const action = keyAction(target, e, platform);
@@ -493,6 +383,8 @@ export function Table(props: {
         typeInto(target, e.key);
         target.click();
         clearTyped();
+        // A picker (select, status, people, relation) starts its search with the character (review M5).
+        if (target.getAttribute('aria-haspopup')) seedPickerSearch(e.key);
         return;
       case 'clear':
         if (!row || !prop) return;
@@ -511,6 +403,33 @@ export function Table(props: {
         return;
       default:
     }
+  };
+  /**
+   * ⌘/Ctrl+V on a cell writes the pasted text through the cell's own parsing (Notion; review M3). A
+   * button gets no paste event, so the key moves the focus to an invisible field for the paste and
+   * back to the cell after it.
+   */
+  const pasteSink = useRef<HTMLTextAreaElement>(null);
+  const pasteFor = useRef<HTMLElement | null>(null);
+  const pasteTarget = (target: HTMLElement) => {
+    if (!target.matches('[data-nav][data-testid="db-cell-value"]') || (target.tagName !== 'BUTTON' && !target.matches('input[type="checkbox"]'))) return null;
+    const tr = target.closest<HTMLElement>('tr[data-row]');
+    const prop = properties.find((p) => p.id === target.closest<HTMLElement>('[data-property]')?.dataset.property);
+    const row = tr ? state.rows.find((r) => r.id === tr.dataset.row) : undefined;
+    return row && prop && writable(prop) && props.writable && rowEditable(row) ? { row, prop } : null;
+  };
+  const onPaste = (e: ClipboardEvent<HTMLTextAreaElement>) => {
+    const target = pasteFor.current;
+    pasteFor.current = null;
+    e.preventDefault();
+    target?.focus();
+    const at = target && pasteTarget(target);
+    if (!at) return;
+    const text = e.clipboardData.getData('text/plain');
+    const value = pasteValue(at.prop, text);
+    if (value !== undefined) props.onWrite(at.row.id, at.prop.id, value);
+    // Text naming no option of a select: the cell stays, and says why (re-review M-r2).
+    else if (text.trim() !== '' && ['select', 'status', 'multi_select'].includes(at.prop.type)) toast(mt.pasteNoOption);
   };
   // Space on a title is the row's opening, never its button's press (the press comes on key up).
   const onKeyUp = (e: KeyboardEvent<HTMLTableSectionElement>) => {
@@ -596,9 +515,9 @@ export function Table(props: {
   const showCalcs = props.canEditView || Object.keys(calcs).some((id) => properties.some((p) => p.id === id));
   const calcCells = (values: Record<string, unknown> | undefined, inGroup: boolean): ReactNode => (
     <>
-      <td className="db-td db-gutter" aria-hidden style={frozen > 0 ? { position: 'sticky', left: 0, zIndex: 3 } : undefined} />
+      <td className="db-td db-gutter" aria-hidden style={gutterStyle} />
       {properties.map((p, c) => (
-        <td key={p.id} className={`db-td db-calc-cell${frozenClass(c)}`} style={frozenStyle(c)} data-property={p.id}>
+        <td key={p.id} className={`db-td db-calc-cell${frozenClass(c)}`} style={frozenStyle(c)} data-property={p.id} aria-colindex={c + 1}>
           <CalcCell
             prop={p}
             fn={calcs[p.id]}
@@ -611,7 +530,7 @@ export function Table(props: {
           />
         </td>
       ))}
-      <td className="db-td db-td-add" />
+      <td className="db-td db-td-add" aria-hidden />
     </>
   );
 
@@ -621,15 +540,15 @@ export function Table(props: {
     const editable = props.writable && rowEditable(r);
     if (p.type !== 'title') {
       return (
-        <td key={p.id} className={`db-td db-td-${p.type}${frozenClass(c)}`} style={frozenStyle(c)} data-property={p.id}>
+        <td key={p.id} className={`db-td db-td-${p.type}${frozenClass(c)}${wrappedCols.has(p.id) ? ' wraps' : ''}`} style={frozenStyle(c)} data-property={p.id} aria-colindex={c + 1}>
           <PropertyCell prop={p} row={r} ctx={ctx} place="table" editable={editable} onWrite={(k, v) => props.onWrite(r.id, k, v)} />
         </td>
       );
     }
     const Toggle = it.expanded ? ChevronDown : ChevronRight;
     return (
-      <th key={p.id} scope="row" className={`db-td db-td-title${frozenClass(c)}`} style={frozenStyle(c)} data-property={p.id}>
-        <div className="db-title-cell" style={it.depth ? { paddingLeft: it.depth * INDENT } : undefined}>
+      <th key={p.id} scope="row" className={`db-td db-td-title${frozenClass(c)}${wrappedCols.has(p.id) ? ' wraps' : ''}`} style={frozenStyle(c)} data-property={p.id} aria-colindex={c + 1}>
+        <div className="db-title-cell" style={it.depth ? { paddingLeft: it.depth * sizes.indent } : undefined}>
           {it.children ? (
             <button
               type="button"
@@ -700,7 +619,7 @@ export function Table(props: {
     const line = dropLine?.index === i ? (dropLine.after ? ' drop-after' : ' drop-before') : '';
     return (
       <tr key={it.key} className={`db-tr${line}`} data-row={r.id} data-key={it.key} data-index={i} aria-rowindex={rowIndex}>
-        <td className="db-td db-gutter" style={frozen > 0 ? { position: 'sticky', left: 0, zIndex: 3 } : undefined}>
+        <td className="db-td db-gutter" aria-hidden style={gutterStyle}>
           {canMove && rowEditable(r) && (
             <span
               className="db-row-handle"
@@ -731,132 +650,48 @@ export function Table(props: {
           )}
         </td>
         {properties.map((p, c) => rowCell(it, p, c))}
-        <td className="db-td db-td-add" />
+        <td className="db-td db-td-add" aria-hidden />
       </tr>
     );
   };
 
-  const header = (p: PropertyDef, c: number) => {
-    const drop = colDrop?.prop === p.id ? ` drop-${colDrop.side}` : '';
-    return (
-      <th
-        key={p.id}
-        scope="col"
-        className={`db-th${frozenClass(c)}${drop}`}
-        style={frozenStyle(c)}
-        data-property={p.id}
-        onDragOver={(e) => {
-          if (!dragCol.current || !e.dataTransfer.types.includes(COLUMN_DRAG)) return;
-          e.preventDefault();
-          const r = e.currentTarget.getBoundingClientRect();
-          const side = e.clientX < r.left + r.width / 2 ? 'before' : 'after';
-          setColDrop((d) => (d && d.prop === p.id && d.side === side ? d : { prop: p.id, side }));
-        }}
-        onDragLeave={() => setColDrop((d) => (d?.prop === p.id ? null : d))}
-        onDrop={(e) => {
-          const from = dragCol.current;
-          const side = colDrop?.prop === p.id ? colDrop.side : 'before';
-          setColDrop(null);
-          dragCol.current = null;
-          if (!from || from === p.id) return;
-          e.preventDefault();
-          patchView({ order: reorder(allIds(), from, p.id, side) });
-        }}
-      >
-        {edit ? (
-          <button
-            type="button"
-            className="db-th-button"
-            aria-label={m.database.menu.open(p.name)}
-            aria-haspopup="dialog"
-            aria-expanded={menu?.prop === p.id}
-            data-testid="db-prop-header"
-            draggable={props.canEditView}
-            onDragStart={(e) => {
-              dragCol.current = p.id;
-              e.dataTransfer.setData(COLUMN_DRAG, p.id);
-              e.dataTransfer.effectAllowed = 'move';
-            }}
-            onDragEnd={() => {
-              dragCol.current = null;
-              setColDrop(null);
-            }}
-            onClick={(e) => setMenu(menu?.prop === p.id ? null : { prop: p.id, anchor: e.currentTarget })}
-          >
-            <PropertyName prop={p} />
-          </button>
-        ) : (
-          <PropertyName prop={p} />
-        )}
-        {props.canEditView && (
-          <ColumnResize
-            name={p.name}
-            width={widths[c]!}
-            onResize={(width) => setLive({ prop: p.id, width })}
-            onDone={(width) => {
-              setLive(null);
-              if (view) patchView({ widths: { ...view.widths, [p.id]: width } });
-            }}
-          />
-        )}
-      </th>
-    );
-  };
   const menuIndex = menu ? properties.findIndex((p) => p.id === menu.prop) : -1;
-  const freezeItems =
-    props.canEditView && menuIndex >= 0 ? (
-      // Plain buttons, as the rest of the property menu (a dialog, not a menu).
-      <>
-        {menuIndex < 5 && (
-          <button type="button" className="menu-item" data-testid="db-freeze" onClick={() => (patchView({ table: { ...settings, frozen: (menuIndex + 1) as 1 } }), setMenu(null))}>
-            <span className="menu-icon" />
-            <span className="menu-label">{mt.freeze}</span>
-          </button>
-        )}
-        {settings.frozen > 0 && (
-          <button type="button" className="menu-item" data-testid="db-unfreeze" onClick={() => (patchView({ table: { ...settings, frozen: 0 } }), setMenu(null))}>
-            <span className="menu-icon" />
-            <span className="menu-label">{mt.unfreeze}</span>
-          </button>
-        )}
-      </>
+  const viewItems =
+    props.canEditView && view && menuIndex >= 0 ? (
+      <ColumnViewItems view={view} prop={properties[menuIndex]!} index={menuIndex} onPatch={patchView} onDone={() => setMenu(null)} />
     ) : undefined;
 
   const bottom = Math.max(0, totalHeight - offsetTop - drawnHeight);
   const showLoadMore = limit !== null && state.hasMore && unloaded > 0;
   const classes = ['db-table', settings.wrap ? 'wrap' : 'nowrap', settings.vertical_lines ? 'vlines' : 'no-vlines'].join(' ');
   return (
-    <div className="db-scroll" data-testid="db-table" style={{ '--db-table-width': `${tableWidth}px` } as CSSProperties}>
-      <table className={classes} role="grid" aria-label={props.label} aria-rowcount={items.length + 1 + (showCalcs ? 1 : 0)} aria-colcount={properties.length} style={{ width: tableWidth }}>
+    <div className="db-scroll" ref={scrollBox} data-testid="db-table" style={{ '--db-table-width': `${tableWidth}px` } as CSSProperties}>
+      {/* Columns for assistive tech: the properties and "+" (the handle gutter and the add column's empty cells are hidden). */}
+      <table className={classes} role="grid" aria-label={props.label} aria-rowcount={items.length + 1 + (showCalcs ? 1 : 0)} aria-colcount={properties.length + 1} style={{ width: tableWidth }}>
         <colgroup>
-          <col style={{ width: GUTTER }} />
+          <col style={{ width: sizes.gutter }} />
           {properties.map((p, c) => (
             <col key={p.id} style={{ width: widths[c] }} />
           ))}
-          <col style={{ width: ADD_WIDTH }} />
+          <col style={{ width: sizes.add }} />
         </colgroup>
-        <thead>
-          <tr ref={head} aria-rowindex={1}>
-            <td className="db-th db-gutter" aria-hidden style={frozen > 0 ? { position: 'sticky', left: 0, zIndex: 3 } : undefined} />
-            {properties.map(header)}
-            <th className="db-th db-th-add">
-              {edit && (
-                <button
-                  type="button"
-                  className="db-add-property"
-                  aria-label={m.database.menu.add}
-                  title={m.database.menu.add}
-                  aria-haspopup="menu"
-                  aria-expanded={!!addMenu}
-                  data-testid="db-add-property"
-                  onClick={(e) => setAddMenu(addMenu ? null : e.currentTarget)}
-                >
-                  <Plus size={16} aria-hidden />
-                </button>
-              )}
-            </th>
-          </tr>
-        </thead>
+        <TableHeader
+          headRef={head}
+          properties={properties}
+          widths={widths}
+          gutterStyle={gutterStyle}
+          frozenStyle={frozenStyle}
+          frozenClass={frozenClass}
+          canEditSchema={!!edit}
+          canEditView={props.canEditView}
+          menuOpen={menu?.prop ?? null}
+          addOpen={!!addMenu}
+          onMenu={(prop, anchor) => setMenu(menu?.prop === prop ? null : { prop, anchor })}
+          onAdd={(anchor) => setAddMenu(addMenu ? null : anchor)}
+          onResize={(prop, width) => setLive(width === null ? null : { prop, width })}
+          onResized={(prop, width) => view && patchView({ widths: { ...view.widths, [prop]: width } })}
+          onMove={(from, to, side) => patchView({ order: reorder(allIds(), from, to, side) })}
+        />
         <tbody ref={body} onFocus={onFocus} onKeyDown={onKeyDown} onKeyUp={onKeyUp} onDragOver={onDragOver} onDrop={onDrop} onDragLeave={(e) => e.currentTarget === e.target && setDropLine(null)}>
           {offsetTop > 0 && (
             <tr className="db-spacer" aria-hidden="true" style={{ height: offsetTop }}>
@@ -881,6 +716,19 @@ export function Table(props: {
       <div className="db-sr-only" aria-live="polite">
         {announce}
       </div>
+      <textarea
+        ref={pasteSink}
+        className="db-paste-sink"
+        aria-hidden
+        tabIndex={-1}
+        onPaste={onPaste}
+        onKeyUp={() => {
+          // Nothing was pasted (an empty clipboard): the cell takes the focus back.
+          const back = pasteFor.current;
+          pasteFor.current = null;
+          back?.focus();
+        }}
+      />
       {props.empty && (
         <p className="db-empty-note" data-testid="db-empty">
           {m.database.emptyDatabase}
@@ -898,10 +746,16 @@ export function Table(props: {
         </button>
       )}
       {addMenu && edit && (
-        <AddProperty anchor={addMenu} db={edit} onClose={() => setAddMenu(null)} onAdded={(prop, type) => setAdded({ prop, type })} />
+        <AddProperty
+          anchor={addMenu}
+          db={edit}
+          onClose={() => setAddMenu(null)}
+          // A property added after its dialog was dismissed (Esc while the save ran) opens no menu then.
+          onAdded={(prop, type) => addOpen.current && setAdded({ prop, type })}
+        />
       )}
       {menu && menuProp && edit && (
-        <PropertyMenu key={menu.prop} anchor={menu.anchor} prop={menuProp} db={edit} openFormula={menu.formula} viewItems={freezeItems} onClose={() => setMenu(null)} />
+        <PropertyMenu key={menu.prop} anchor={menu.anchor} prop={menuProp} db={edit} openFormula={menu.formula} viewItems={viewItems} onClose={() => setMenu(null)} />
       )}
     </div>
   );

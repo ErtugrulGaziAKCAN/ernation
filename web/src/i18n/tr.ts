@@ -1308,10 +1308,11 @@ export const tr = {
       /** Accessible names (ours). */
       calculateFor: (name: string) => `“${name}” sütununu hesapla`,
       resize: (name: string) => `“${name}” sütununun genişliği`,
-      moveColumn: (name: string) => `“${name}” sütununu taşı`,
       showSubItems: 'Alt öğeleri göster',
       hideSubItems: 'Alt öğeleri gizle',
-      loading: 'Yükleniyor',
+      hideInView: 'Görünümde gizle',
+      wrapColumn: 'Sütunu kaydır',
+      pasteNoOption: 'Yapıştırılan metin hiçbir seçenekle eşleşmiyor.',
     },
     /** A database's version history (Plan 4 Task 11, parity §2.17). */
     history: {

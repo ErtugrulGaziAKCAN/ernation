@@ -82,4 +82,12 @@ describe('flatten', () => {
     expect(flat.map((i) => (i.kind === 'row' ? `${i.row.id}:${i.depth}` : ''))).toEqual(['p:0', 'c1:0', 'g1:0', 'c2:0', 'q:0']);
     expect(kinds(flatten(entries, null, new Set(), { mode: 'off', expanded: new Set() }))).toEqual(['p', 'q']);
   });
+
+  it('one row in two groups gives two row items with distinct keys and no leftover placeholder (P5-R63)', () => {
+    const groups: QueryGroup[] = [{ key: 'a', count: 1 }, { key: 'b', count: 1 }];
+    const items = flatten({ rows: [row('x', { group: 'a' }), row('x', { group: 'b' })], gap: null, total: 2 }, { groups }, new Set());
+    expect(kinds(items)).toEqual(['[a]', 'x', '/a', '[b]', 'x', '/b']);
+    const keys = items.filter((i) => i.kind === 'row').map((i) => i.key);
+    expect(new Set(keys).size).toBe(2);
+  });
 });

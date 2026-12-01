@@ -173,6 +173,13 @@ test('arrow keys, Enter to edit, Tab, Esc across 3 cells', async () => {
   await owner.keyboard.press('Enter');
   await saved;
   await expect(cellOf(owner, first, props['Sayı']!)).toHaveText('7');
+  // ⌘/Ctrl+V pastes into the selected cell through its own parsing (Notion).
+  await owner.evaluate(() => navigator.clipboard.writeText('42'));
+  await cellOf(owner, first, props['Sayı']!).focus();
+  const pasted = owner.waitForResponse((r) => r.request().method() === 'PATCH' && r.url().includes(`/properties`) && r.ok());
+  await owner.keyboard.press('ControlOrMeta+V');
+  await pasted;
+  await expect(cellOf(owner, first, props['Sayı']!)).toHaveText('42');
   // Back as it was.
   await apiIn(owner, 'PATCH', `/api/pages/${await rowTitled(owner, first).getAttribute('data-row')}/properties`, { values: { [props['Sayı']!]: 0 } });
 });
@@ -251,6 +258,26 @@ test('freeze 2 columns: they stay while scrolling right', async () => {
   expect(secondId).not.toBe('title');
   // Back to the default (the title frozen).
   await patchView(db, (await firstView(db)).id, { table: { wrap: false, vertical_lines: true, frozen: 1, sub_items: 'nested' } });
+});
+
+test('a column\u2019s menu hides it in the view and wraps it (Notion\u2019s column menu)', async () => {
+  await openDb(owner, db);
+  const header = (id: string) => table(owner).locator(`thead th[data-property="${id}"]`);
+  // "Sütunu kaydır": the Metin column wraps while the table's wrap stays off.
+  await header(props.Metin!).getByTestId('db-prop-header').click();
+  let saved = viewsSaved(owner, db);
+  await owner.getByTestId('db-wrap-column').click();
+  await saved;
+  await expect(table(owner).locator('table.nowrap')).toBeVisible();
+  expect((await firstView(db)) as unknown as { table: { wrapped: string[] } }).toMatchObject({ table: { wrapped: [props.Metin] } });
+  await expect(table(owner).locator(`tbody td.wraps[data-property="${props.Metin}"]`).first()).toBeVisible();
+  // "Görünümde gizle": the column leaves the view (Özellikler lists it as hidden).
+  await header(props.Tarih!).getByTestId('db-prop-header').click();
+  saved = viewsSaved(owner, db);
+  await owner.getByTestId('db-hide-column').click();
+  await saved;
+  await expect(header(props.Tarih!)).toHaveCount(0);
+  await patchView(db, (await firstView(db)).id, { hidden: [], table: { wrap: false, vertical_lines: true, frozen: 1, sub_items: 'nested', wrapped: [] } });
 });
 
 test('wrap on shows a long Metin on several lines', async () => {
@@ -426,4 +453,26 @@ test('with 3,000 rows loaded, a cell edit by the member costs the owner’s page
   console.log(`[measure] Büyük tablo, 3,000 rows loaded: ${asked.length} query requests for one notice (${rowsRead} rows at most)`);
   expect(asked.length).toBeLessThanOrEqual(3);
   expect(rowsRead).toBeLessThanOrEqual(300);
+
+  // At the end of the list, a teammate's new row: the notice reads the first page, the rows near the
+  // window and the last page by offset, never every stale row (F4; review I1).
+  await owner.getByTestId('page-view').evaluate((el) => (el.scrollTop = el.scrollHeight));
+  await expect(rowTitled(owner, 'Satır 3000')).toBeVisible();
+  await settled(owner);
+  const atEnd: { ids: number; size: number }[] = [];
+  const countEnd = (r: Request) => {
+    if (!isQuery(big)(r)) return;
+    const body = r.postDataJSON() as { ids?: string[]; page_size?: number };
+    atEnd.push({ ids: body.ids?.length ?? 0, size: body.page_size ?? 100 });
+  };
+  owner.on('request', countEnd);
+  await apiIn(member, 'POST', `/api/databases/${big}/rows`, { rows: [{ title: 'Satır 3001' }] });
+  await expect(rowTitled(owner, 'Satır 3001')).toBeVisible({ timeout: 15_000 });
+  await settled(owner);
+  await settled(owner);
+  owner.off('request', countEnd);
+  const endRows = atEnd.reduce((n, a) => n + (a.ids || a.size), 0);
+  console.log(`[measure] Büyük tablo, a new row at the end: ${atEnd.length} query requests for one notice (${endRows} rows at most)`);
+  expect(atEnd.length).toBeLessThanOrEqual(3);
+  expect(endRows).toBeLessThanOrEqual(300);
 });

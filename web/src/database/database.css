@@ -370,6 +370,23 @@ th.db-td {
   white-space: nowrap;
   text-overflow: ellipsis;
 }
+/* A column its menu wraps ("Sütunu kaydır") wraps while the table's wrap is off. */
+.db-table.nowrap .db-td.wraps .db-cell-button,
+.db-table.nowrap .db-td.wraps .db-cell-static {
+  height: auto;
+  overflow: visible;
+  white-space: normal;
+}
+.db-table.nowrap .db-td.wraps .db-text {
+  white-space: pre-wrap;
+}
+.db-table.nowrap .db-td.wraps :is(.db-tags, .db-people, .db-pages, .db-files) {
+  flex-wrap: wrap;
+}
+.db-table.nowrap .db-td.wraps :is(.db-page-title, .db-person-name, .db-file-name) {
+  overflow: visible;
+  white-space: normal;
+}
 /* Rows not loaded yet: a faint bar of a row's height. */
 .db-placeholder-cell {
   height: var(--db-row-height);
@@ -503,6 +520,17 @@ button.db-calc[aria-expanded='true'] {
   display: inline-block;
   flex: none;
   width: 22px;
+}
+/* Receives a paste meant for the focused cell (a button gets none), never seen or pointed at. */
+.db-paste-sink {
+  position: fixed;
+  top: 0;
+  left: 0;
+  width: 1px;
+  height: 1px;
+  opacity: 0;
+  pointer-events: none;
+  resize: none;
 }
 .db-sr-only {
   position: absolute;

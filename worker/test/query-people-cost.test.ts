@@ -1,7 +1,8 @@
 import { env, runInDurableObject } from 'cloudflare:test';
 import type { Schema } from '@ernation/shared';
 import { beforeAll, describe, expect, it } from 'vitest';
-import { ListableCache, Visibility } from '../src/databases/query';
+import { emailEntry } from '../src/databases/cache';
+import { Visibility } from '../src/databases/query';
 import type { Workspace } from '../src/databases/workspace-do';
 import type { Env } from '../src/env';
 import { bootstrapOwner, countingDb, createTeamspace, newUser, send, type Who } from './helpers';
@@ -60,54 +61,31 @@ describe('a warm query on a people-heavy database', () => {
     await inDo((inst) => inst.query(caller, db, input, { level: 'edit' }));
     const warm = await inDo((inst) => inst.query(caller, db, input, { level: 'edit' }));
     expect(warm.value.ok).toBe(true);
-    // Measured (spec §12): 185 rows read before the cache (each named person looked up on every
-    // query), 5 with it in 1 D1 call, as a plain warm query.
+    // Measured (spec §12): 185 rows read when each named person was looked up on every query; 5 in
+    // 1 D1 call now that a member's people are named from the active accounts the DO reads.
     expect(warm.read).toBeLessThanOrEqual(50);
     expect(warm.calls).toBe(1);
   });
 });
 
-describe('ListableCache', () => {
+describe('naming people from the active accounts (Task 5 review M1)', () => {
   const A = 'b0000000-0000-4000-8000-0000000000a1';
   const B = 'b0000000-0000-4000-8000-0000000000b2';
-  const reader = { id: 'b0000000-0000-4000-8000-0000000000ff', role: 'member' as const };
-  const vis = () => new Visibility({} as never, reader.id);
+  const reader = 'b0000000-0000-4000-8000-0000000000ff';
 
-  it("gives a member's next read what the last one learnt, until the account names' refresh time passes", () => {
-    let now = 1_000;
-    const cache = new ListableCache(60_000, 10, () => now);
-    const first = vis();
-    first.knowPeople({ asked: [A, B], listable: new Set([A]) });
-    cache.keep(first, reader);
-    const next = vis();
-    cache.seed(next, reader);
-    // A hint names people; an email is still asked (masks reads only this read's answers, P4-R67).
-    expect(next.unhinted([A, B])).toEqual([]);
-    expect([next.listable(A), next.listable(B)]).toEqual([true, false]);
-    expect(next.missingPeople([A, B])).toEqual([A, B]);
-    now += 60_001;
-    const late = vis();
-    cache.seed(late, reader);
-    expect(late.unhinted([A, B])).toEqual([A, B]);
+  it('names an active account without asking, never an inactive one; an email is still asked', () => {
+    const vis = new Visibility({} as never, reader);
+    vis.nameFrom(new Set([A]));
+    expect(vis.unnamed([A, B])).toEqual([]);
+    expect([vis.listable(A), vis.listable(B)]).toEqual([true, false]);
+    // An email read is masked by this read's own answer only (P4-R67): nothing asked yet hides it.
+    expect(vis.missingPeople([A])).toEqual([A]);
+    expect(vis.masks(emailEntry(A))).toBe(true);
   });
 
-  it('never keeps a guest (their set follows page grants), and keeps at most `max` readers', () => {
-    const cache = new ListableCache(60_000, 1);
-    const guest = { id: 'b0000000-0000-4000-8000-0000000000ee', role: 'guest' as const };
-    const g = new Visibility({} as never, guest.id);
-    g.knowPeople({ asked: [A], listable: new Set([A]) });
-    cache.keep(g, guest);
-    const again = new Visibility({} as never, guest.id);
-    cache.seed(again, guest);
-    expect(again.unhinted([A])).toEqual([A]);
-    // A second reader pushes the first out.
-    const first = vis();
-    first.knowPeople({ asked: [A], listable: new Set([A]) });
-    cache.keep(first, reader);
-    const other = { id: 'b0000000-0000-4000-8000-0000000000dd', role: 'member' as const };
-    cache.keep(new Visibility({} as never, other.id), other);
-    const back = vis();
-    cache.seed(back, reader);
-    expect(back.unhinted([A])).toEqual([A]);
+  it('without the active accounts (a guest, or before the DO read them) every person is asked', () => {
+    const vis = new Visibility({} as never, reader);
+    expect(vis.unnamed([A, B])).toEqual([A, B]);
+    expect(vis.listable(A)).toBe(false);
   });
 });

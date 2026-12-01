@@ -31,7 +31,7 @@ const OWN_FORMAT = new Set<CalcFunction>(['sum', 'average', 'median', 'min', 'ma
 
 /** The functions a column's calculation may use, in Notion's order. */
 export function calcFunctionsFor(prop: PropertyDef, types: ReadonlyMap<string, FType>): CalcFunction[] {
-  return [...CALC_FUNCTIONS, ...PER_GROUP].filter((fn) => calcAllowed(prop, fn, types, { perGroup: true }));
+  return [...CALC_FUNCTIONS, ...PER_GROUP].filter((fn) => calcAllowed(prop, fn, types, { column: true }));
 }
 
 /** A calculation's value as the row shows it ('' for an empty one). */
