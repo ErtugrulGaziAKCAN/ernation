@@ -131,11 +131,21 @@ export type DbRow = {
 };
 /** GET /api/pages/:id/history/:vid of a database. */
 export type DbVersion = { schema: Schema; views: DbView[]; rows: { id: string; title: string }[]; row_count: number };
-/** A group of a query's answer: its rows' calculations and, with `per_group`, where its next rows start (Plan 5 Task 2). */
-export type QueryGroup = { key: string; value?: unknown; count: number; calculations?: Record<string, Computed>; next_cursor?: string | null };
 /**
- * POST /api/databases/:id/query. `titles`: the titles of the related pages the rows name, all of
- * which the reader can see (also rows of a database they cannot open, P4-R76). `calculations`: over
+ * A group of a query's answer: its rows' calculations and, with `per_group`, where its next rows
+ * start (Plan 5 Task 2); with `cells`, its rows split by sub-group (a stacked chart, Task 7).
+ */
+export type QueryGroup = {
+  key: string;
+  value?: unknown;
+  count: number;
+  calculations?: Record<string, Computed>;
+  next_cursor?: string | null;
+  cells?: { key: string; count: number; calculations?: Record<string, Computed> }[];
+};
+/**
+ * POST /api/databases/:id/query. `titles`: the titles of the related pages the rows and the page
+ * group keys name, all of which the reader can see (also rows of a database they cannot open, P4-R76). `calculations`: over
  * every row the filter and search keep, not only the page; `people`: names of the people the answer
  * names that the reader cannot list (never their emails, F29).
  */
@@ -178,6 +188,8 @@ export type QueryBody = {
   /** Charts: at most 200 groups and 50 sub-groups. */
   max_groups?: number;
   max_sub_groups?: number;
+  /** With a sub-group: each group's `cells` (a stacked chart). */
+  cells?: boolean;
 };
 /** GET /api/pages/:id/properties: the row and its database (`title` null for a reader who sees only the row). */
 export type RowProperties = { database: { id: string; title: string | null; schema: Schema }; row: DbRow; titles?: Record<string, string> };

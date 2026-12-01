@@ -15,6 +15,7 @@ import {
   MAX_FILTER_GROUPS,
   MAX_SORTS,
   type Group,
+  type GroupCell,
   type GroupDisplay,
   type Query,
   type QueryCtx,
@@ -232,6 +233,32 @@ function finish(groups: Group[], kept: Raw[], key: (e: Raw) => string, distinctR
   });
 }
 
+/**
+ * Each group's `cells` (a stacked chart, Plan 5 Task 7): the kept entries of the group split by
+ * sub-group, in `subGroups` order, each with its count and the query's calculations; a sub-group
+ * the group holds no entry of has no cell. Context rows count nowhere, as in `finish`.
+ */
+function withCells(groups: Group[], subGroups: Group[], kept: Raw[], props: Map<string, PropertyDef>, ctx: QueryCtx, opts: QueryOptions): Group[] {
+  const byGroup = new Map<string, Map<string, QueryRow[]>>();
+  for (const e of kept) {
+    if (e.context) continue;
+    let m = byGroup.get(e.g.key);
+    if (!m) byGroup.set(e.g.key, (m = new Map()));
+    pushTo(m, e.s!.key, e.row);
+  }
+  const calcs = opts.calculations && Object.keys(opts.calculations).length > 0 ? opts.calculations : null;
+  return groups.map((g) => {
+    const mine = byGroup.get(g.key);
+    const cells: GroupCell[] = [];
+    for (const s of subGroups) {
+      const rows = mine?.get(s.key);
+      if (!rows) continue;
+      cells.push(calcs ? { key: s.key, count: rows.length, calculations: calculateAll(calcs, props, rows, ctx) } : { key: s.key, count: rows.length });
+    }
+    return { ...g, cells };
+  });
+}
+
 function grouped(props: Map<string, PropertyDef>, ordered: { row: QueryRow; context: boolean }[], q: Query, ctx: QueryCtx, today: number, opts: QueryOptions): QueryResult {
   const layer = (g: NonNullable<Query['group_by']>) => grouper(props.get(g.property)!, g.by, ctx, today);
   const main = layer(q.group_by!);
@@ -291,6 +318,8 @@ function grouped(props: Map<string, PropertyDef>, ordered: { row: QueryRow; cont
     groups = finish(groups, kept, (e) => e.g.key, true, props, ctx, opts);
     subGroups = subGroups && finish(subGroups, kept, (e) => e.s!.key, false, props, ctx, opts);
   }
+
+  if (subGroups && opts.cells) groups = withCells(groups, subGroups, kept, props, ctx, opts);
 
   kept.sort(
     (a, b) =>

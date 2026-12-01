@@ -266,3 +266,31 @@ describe('group settings, per-group paging and caps', () => {
     expect(sub.sub_groups_truncated).toBe(true);
   });
 });
+
+describe('chart cells (Plan 5 Task 7)', () => {
+  const q = { group_by: { property: P.durum.id, by: 'group' }, sub_group_by: { property: P.etiketler.id } };
+  const cellsOf = (r: ReturnType<typeof run>) => r.groups!.map((g) => [g.key, g.cells?.map((c) => [c.key, c.count, c.calculations?.[P.sayi.id]])]);
+
+  it('cells hold the count and calculations of each (group, sub-group) pair, in sub-group order', () => {
+    const r = run(q, { cells: true, calculations: { [P.sayi.id]: 'sum' } });
+    expect(cellsOf(r)).toEqual([
+      ['to_do', [['tag-tasa', 1, n(10)], ['', 1, n(20)]]],
+      ['in_progress', [['tag-tasa', 2, n(5)], ['tag-yazi', 1, n(4)], ['', 1, n(0)]]],
+      ['complete', [['tag-yazi', 1, n(7)], ['', 1, n(0)]]],
+    ]);
+    // Without the option, or without a sub-group, no cells.
+    expect(run(q, { calculations: { [P.sayi.id]: 'sum' } }).groups!.every((g) => g.cells === undefined)).toBe(true);
+    expect(run({ group_by: q.group_by }, { cells: true }).groups!.every((g) => g.cells === undefined)).toBe(true);
+  });
+
+  it('cells follow the sub-group cap and settings: a cut or hidden sub-group has no cell', () => {
+    const settings = { hidden: ['tag-yazi'], hide_empty: false, sort: 'manual' as const, manual: [] };
+    const r = run(q, { cells: true, max_sub_groups: 1, sub_group_settings: settings });
+    expect(r.sub_groups!.map((g) => g.key)).toEqual(['tag-tasa']);
+    expect(cellsOf(r)).toEqual([
+      ['to_do', [['tag-tasa', 1, undefined]]],
+      ['in_progress', [['tag-tasa', 2, undefined]]],
+      ['complete', []],
+    ]);
+  });
+});

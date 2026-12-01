@@ -91,9 +91,13 @@ export type QueryCtx = {
 
 /**
  * A group of the result; `key` '' is the "empty" group. `calculations`: the query's calculations
- * over the group's rows; `next_cursor`: with per-group paging, where the group's next rows start.
+ * over the group's rows; `next_cursor`: with per-group paging, where the group's next rows start;
+ * `cells` (`QueryOptions.cells`, a stacked chart): its rows split by sub-group, in sub-group order,
+ * only the sub-groups it holds rows of.
  */
-export type Group = { key: string; value: unknown; count: number; calculations?: Record<string, Computed>; next_cursor?: string | null };
+export type Group = { key: string; value: unknown; count: number; calculations?: Record<string, Computed>; next_cursor?: string | null; cells?: GroupCell[] };
+/** The rows of one group that fall in one sub-group: how many, and the query's calculations over them. */
+export type GroupCell = { key: string; count: number; calculations?: Record<string, Computed> };
 
 export type QueryEntry = { row: QueryRow; group?: string; sub_group?: string; context?: true };
 export type QueryResult = {
@@ -124,6 +128,8 @@ export type QueryOptions = {
   sub_group_settings?: GroupDisplay;
   max_groups?: number;
   max_sub_groups?: number;
+  /** With a sub-group: each group's `cells` (a stacked chart's segments, Plan 5 Task 7). */
+  cells?: boolean;
 };
 
 /** In-view search text, in characters. */

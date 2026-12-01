@@ -804,6 +804,8 @@ type Paging = {
   perGroup: number | undefined;
   maxGroups: number | undefined;
   maxSubGroups: number | undefined;
+  /** Each group split by sub-group (a stacked chart, Plan 5 Task 7). */
+  cells: boolean;
   search: string | undefined;
   link: string | undefined;
 };
@@ -840,8 +842,10 @@ function pagingOf(raw: Record<string, unknown>, dbId: string): Paging {
     if (t !== '') search = t;
   }
   const link = raw.link === undefined || raw.link === null ? undefined : typeof raw.link === 'string' && UUID.test(raw.link) ? raw.link : stop(refuse(404, 'page_not_found'));
+  const cells = raw.cells ?? false;
+  if (typeof cells !== 'boolean') return stop(refuse(400, 'invalid_request'));
   return {
-    size: size as number, offset, ids, byName, group, perGroup, search, link,
+    size: size as number, offset, ids, byName, group, perGroup, search, link, cells,
     maxGroups: count(raw.max_groups, MAX_GROUPS), maxSubGroups: count(raw.max_sub_groups, MAX_SUB_GROUPS),
   };
 }
@@ -943,6 +947,7 @@ export function queryRows(ctx: RowsCtx, by: Caller, dbId: string, input: unknown
       ...(paging.search !== undefined ? { search: paging.search } : {}),
       ...(paging.maxGroups !== undefined ? { max_groups: paging.maxGroups } : {}),
       ...(paging.maxSubGroups !== undefined ? { max_sub_groups: paging.maxSubGroups } : {}),
+      ...(paging.cells ? { cells: true } : {}),
     };
 
     const now = Date.now();
@@ -1003,8 +1008,17 @@ export function queryRows(ctx: RowsCtx, by: Caller, dbId: string, input: unknown
     };
     const groupKey = keyOf(q.group_by);
     const subKey = keyOf(q.sub_group_by);
+    // A cell's key is a sub-group's (its value with it: an agent reads the sub-group's form).
+    const subValues = new Map((result.sub_groups ?? []).map((g) => [g.key, g.value]));
     const groupsOut = (list: Group[] | undefined, k: typeof groupKey) =>
-      list && (common.format === 'agent' ? list.map(({ key, value, ...rest }) => ({ ...k(key, value), ...rest })) : list);
+      list &&
+      (common.format === 'agent'
+        ? list.map(({ key, value, cells, ...rest }) => ({
+            ...k(key, value),
+            ...rest,
+            ...(cells ? { cells: cells.map(({ key: c, ...more }) => ({ key: subKey(c, subValues.get(c)).key, ...more })) } : {}),
+          }))
+        : list);
     const out = page.map((e: QueryEntry) => {
       const s = shown.get(e.row.id)!;
       const level = levelOf(vis.rank(s.row.acl_id));
@@ -1022,7 +1036,7 @@ export function queryRows(ctx: RowsCtx, by: Caller, dbId: string, input: unknown
         // The related pages' titles (API shape): rows of databases the reader cannot open included.
         ...(common.format === 'ids'
           ? {
-              titles: relatedTitles(db.schema, out as { values: Record<string, unknown> }[], titles),
+              titles: { ...relatedTitles(db.schema, out as { values: Record<string, unknown> }[], titles), ...groupTitles(db.schema, result, q, kindOf, titles) },
               calculations: result.calculations ?? {},
               people: unlistedNames(db.schema, page, result, q, kindOf, vis, computer.users),
             }
@@ -1035,6 +1049,29 @@ export function queryRows(ctx: RowsCtx, by: Caller, dbId: string, input: unknown
       }),
     );
   });
+}
+
+/**
+ * The titles of the pages a query's group and sub-group keys name (a relation, or a formula or
+ * rollup with a page result): a chart's or a board's labels, whatever rows the page holds. A page
+ * the reader cannot see never makes a group (group.ts), so every key here is one they may read.
+ */
+function groupTitles(
+  schema: Schema,
+  result: QueryResult,
+  q: Query,
+  kindOf: (p: PropertyDef | undefined) => 'person' | 'page' | 'plain',
+  titles: ReadonlyMap<string, string>,
+): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const [g, list] of [[q.group_by, result.groups], [q.sub_group_by, result.sub_groups]] as const) {
+    if (!g || !list || kindOf(schema.properties.find((p) => p.id === g.property)) !== 'page') continue;
+    for (const x of list) {
+      const t = titles.get(x.key);
+      if (t !== undefined) out[x.key] = t;
+    }
+  }
+  return out;
 }
 
 /**

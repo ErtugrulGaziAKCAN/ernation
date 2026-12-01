@@ -333,6 +333,49 @@ describe('ids, people', () => {
   });
 });
 
+describe('chart cells and group titles (Plan 5 Task 7)', () => {
+  it("cells split each group by sub-group over the reader's masked rows; titles name the page group keys", async () => {
+    const { id: projeler } = await newDb(ali, 'Projeler (grafik)', [], [[bea, 'view']]);
+    const [acik, gizli] = await rows(ali, projeler, [{ title: 'Açık grafik projesi' }, { title: 'Gizli grafik projesi' }]);
+    await ownAcl(gizli!.id, [[ali, 'full']]);
+    const { id: db, schema } = await newDb(ali, 'Görevler (grafik)', [{ name: 'Puan', type: 'number' }, { name: 'Onay', type: 'checkbox' }], [[bea, 'view']]);
+    const proje = pid(await ops(ali, db, [{ op: 'add', property: { name: 'Proje', type: 'relation', config: { target: projeler } } }]), 'Proje');
+    const [puan, onay] = [pid(schema, 'Puan'), pid(schema, 'Onay')];
+    const made = await rows(ali, db, [
+      { title: 'a', values: { [puan]: 1, [onay]: true, [proje]: [acik!.id] } },
+      { title: 'b', values: { [puan]: 2, [onay]: false, [proje]: [acik!.id, gizli!.id] } },
+      { title: 'c', values: { [puan]: 4, [onay]: true, [proje]: [gizli!.id] } },
+      { title: 'gizli satır', values: { [puan]: 100, [onay]: true, [proje]: [acik!.id] } },
+    ]);
+    await ownAcl(made[3]!.id, [[ali, 'full']]);
+    const body = { group_by: { property: proje }, sub_group_by: { property: onay }, calculations: { [puan]: 'sum' }, cells: true, page_size: 1, properties: [] };
+    const cells = (a: Answer) => a.groups!.map((g) => [g.key, (g as { cells?: { key: string; count: number; calculations?: Record<string, Computed> }[] }).cells!.map((c) => [c.key, c.count, c.calculations![puan]])]);
+
+    const mine = await query(ali, db, body);
+    expect(cells(mine)).toEqual([
+      [acik!.id, [['false', 1, n(2)], ['true', 2, n(101)]]],
+      [gizli!.id, [['false', 1, n(2)], ['true', 1, n(4)]]],
+    ]);
+    // The titles of the page group keys come with the answer, though the page holds one row.
+    expect((mine as Answer & { titles: Record<string, string> }).titles).toEqual({ [acik!.id]: 'Açık grafik projesi', [gizli!.id]: 'Gizli grafik projesi' });
+
+    const res = await queryRaw(bea, db, body);
+    const text = await res.text();
+    for (const secret of [gizli!.id, 'Gizli grafik projesi', made[3]!.id]) expect(text).not.toContain(secret);
+    const hers = JSON.parse(text) as Answer & { titles: Record<string, string> };
+    // c's only project is hidden from her: it is in the empty group; the hidden row counts nowhere.
+    expect(cells(hers)).toEqual([
+      [acik!.id, [['false', 1, n(2)], ['true', 1, n(1)]]],
+      ['', [['true', 1, n(4)]]],
+    ]);
+    expect(hers.titles).toEqual({ [acik!.id]: 'Açık grafik projesi' });
+
+    // No sub-group: no cells; a cells flag that is no boolean is refused.
+    expect((await query(ali, db, { ...body, sub_group_by: null })).groups!.every((g) => !('cells' in g))).toBe(true);
+    expect(await refusal(await queryRaw(ali, db, { ...body, cells: 'yes' }))).toEqual({ status: 400, code: 'invalid_request' });
+  });
+});
+
 describe('linked views', () => {
   async function linked() {
     const { id: db, schema } = await newDb(ali, 'Bağlı kaynak', [{ name: 'Sayı', type: 'number' }, { name: 'Not', type: 'number' }], [[bea, 'view'], [can, 'view']]);
