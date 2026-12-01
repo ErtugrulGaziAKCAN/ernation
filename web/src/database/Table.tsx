@@ -16,7 +16,7 @@ import { PropertyMenu, type DbEdit } from './PropertyMenu';
 import { CalcCell } from './table/CalcRow';
 import { cellText, gridMove, keyAction, navKey, pasteValue, seedPickerSearch } from './table/grid-keys';
 import { DEFAULT_SIZES, offsetOf, readSizes, sameSizes, scrollParent, type TableSizes } from './table/layout';
-import { dropTarget } from './table/row-dnd';
+import { dropTarget, moveKey } from './table/row-dnd';
 import { GroupEndRows, GroupHeaderRow, useStoredSet, type GroupNaming } from './table/TableGroups';
 import { ColumnViewItems, PropertyName, TableHeader } from './table/TableHeader';
 import { unloadedOf, useStoreWindow } from './table/use-store-window';
@@ -414,7 +414,14 @@ export function Table(props: {
     const index = Number(tr.dataset.index);
     const rect = tr.getBoundingClientRect();
     const offsetY = e.clientY - rect.top;
-    const drop = dropTarget(items, index, offsetY, rect.height, drag, { sorted, group: view?.group_by?.property, subGroup: view?.sub_group_by?.property });
+    // A status grouped by its groups writes `group:<id>` keys (moveKey; the query names the bare id).
+    const drop = dropTarget(items, index, offsetY, rect.height, drag, {
+      sorted,
+      group: view?.group_by?.property,
+      subGroup: view?.sub_group_by?.property,
+      groupKey: (k) => moveKey(groupProp, view?.group_by?.by, k),
+      subGroupKey: (k) => moveKey(subProp, view?.sub_group_by?.by, k),
+    });
     return drop && { drop, index, after: items[index]?.kind !== 'row' || offsetY >= rect.height / 2 };
   };
   const onDragOver = (e: DragEvent<HTMLTableSectionElement>) => {

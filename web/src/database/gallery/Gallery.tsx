@@ -1,4 +1,4 @@
-import { groupChange, STATUS_GROUP_PREFIX, type GroupBy, type PropertyDef, type RowMove, type Schema } from '@ernation/shared';
+import { groupChange, type PropertyDef, type RowMove, type Schema } from '@ernation/shared';
 import { Plus } from 'lucide-react';
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type KeyboardEvent, type PointerEvent as ReactPointerEvent, type ReactNode } from 'react';
 import { api } from '../../api';
@@ -12,11 +12,12 @@ import { rowEditable } from '../Table';
 import { scrollParent } from '../table/layout';
 import { GroupHead, useStoredSet, type GroupNaming } from '../table/TableGroups';
 import { unloadedOf, useStoreWindow } from '../table/use-store-window';
-import { flatten, windowOf, type Item } from '../table/virtual-rows';
+import { moveKey } from '../table/row-dnd';
+import { flatten, windowOf, type Item, type ListRow } from '../table/virtual-rows';
 import { groupLabel } from '../views/GroupMenu';
 import { reorderStep } from '../views/ViewTabs';
 import { GalleryCard } from './GalleryCard';
-import { cardRows, columnsFor, GALLERY_GAP, gridDrop, gridStep, PREVIEW_RATIO } from './gallery-layout';
+import { cardRows, columnsFor, GALLERY_GAP, gridDrop, gridStep, PREVIEW_RATIO, sectionFirst } from './gallery-layout';
 import { galleryPreviewSrc, usePreviewCache } from './gallery-preview';
 import './gallery.css';
 
@@ -55,11 +56,6 @@ const EDGE = 48;
 
 type Drop = { key: string; side: 'before' | 'after' } | { group: string };
 type Dragging = { id: string; key: string; path: string | null; group?: string; x: number; y: number; started: boolean };
-
-/** A group key as a move writes it: a status grouped by its groups takes `group:<id>` (Task 2). */
-function moveKey(prop: PropertyDef | undefined, by: GroupBy['by'], key: string): string {
-  return prop?.type === 'status' && by === 'group' && key !== '' ? `${STATUS_GROUP_PREFIX}${key}` : key;
-}
 
 export function Gallery(props: {
   label: string;
@@ -247,7 +243,7 @@ export function Gallery(props: {
   const [drop, setDrop] = useState<Drop | null>(null);
   const clickBlocked = useRef(false);
   /** Where a drag held at (x, y) lands, and the bar that shows it. */
-  const dropAt = (x: number, y: number): { mark: Drop; move: Pick<RowMove, 'after' | 'group'> } | null => {
+  const dropAt = (x: number, y: number): { mark: Drop; move: Pick<RowMove, 'after' | 'before' | 'group'> } | null => {
     const d = drag.current;
     const el = document.elementFromPoint(x, y) as HTMLElement | null;
     if (!d || !el || !box.current?.contains(el)) return null;
@@ -255,8 +251,9 @@ export function Gallery(props: {
     if (heading && grouped) {
       const key = heading.dataset.galleryGroup!;
       const group = groupMove(d, key);
-      if (d.path === key && sectionIds(key)[0] === d.id) return null;
-      return { mark: { group: key }, move: { after: null, ...(group ? { group } : {}) } };
+      const place = sectionFirst(items, key, d.id, state.rows as readonly ListRow[], state.groups.find((x) => x.key === key)?.count ?? 0);
+      if (!place) return null;
+      return { mark: { group: key }, move: { ...place, ...(group ? { group } : {}) } };
     }
     let card = el.closest<HTMLElement>('[data-card]');
     // The empty places after a section's last card (a short last row) take the drop after that card (review M2).
@@ -282,7 +279,7 @@ export function Gallery(props: {
     const placed = gridDrop(ids, columns, pastLast ? { index: ids.length, offsetX: 0, width: rect.width } : { index: ids.indexOf(over.row.id), offsetX: x - rect.left, width: rect.width }, sorted, same ? d.id : undefined);
     if (!placed) return null;
     const group = groupMove(d, over.path);
-    return { mark: { key: over.key, side: left ? 'before' : 'after' }, move: { after: placed.after, ...(group ? { group } : {}) } };
+    return { mark: { key: over.key, side: left ? 'before' : 'after' }, move: { ...placed, ...(group ? { group } : {}) } };
   };
   const autoScroll = useRef<{ v: number; frame: number; x: number; y: number }>({ v: 0, frame: 0, x: 0, y: 0 });
   const stepScroll = () => {
@@ -405,7 +402,7 @@ export function Gallery(props: {
     const at = ids.indexOf(it.row.id) + step;
     setAnnounce(mg.moved(it.row.title || m.untitled, at + 1));
     const group = groupMove({ path: it.path, ...(it.row.group !== undefined ? { group: it.row.group } : {}) }, it.path);
-    void store.moveRows([{ id: it.row.id, after: placed.after, ...(group ? { group } : {}) }]);
+    void store.moveRows([{ id: it.row.id, ...placed, ...(group ? { group } : {}) }]);
   };
   useLayoutEffect(() => {
     const key = refocus.current;

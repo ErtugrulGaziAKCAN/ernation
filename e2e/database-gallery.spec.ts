@@ -298,9 +298,9 @@ test('group by Durum and drag a card into another section: its status changes', 
   await expect(inList()).toHaveAttribute('aria-label', /Sürüyor/);
   const row = await apiIn<{ rows: { id: string; values: Record<string, unknown> }[] }>(owner, 'POST', `/api/databases/${db}/query`, { ids: [ids['Görev 1']], page_size: 5 });
   expect(row.rows[0]!.values[props.Durum!]).toBe('sry');
-  // "First of a section" (P5-R76): a drop on a section's heading, on the left half of its first card
-  // and ⌘/Ctrl+Shift+← into first place each put the card first of THAT group; every other row of
-  // the database keeps its place (the ungrouped table's order).
+  // "First of a section" (P5-R81): a drop on a section's heading, on the left half of its first card
+  // and ⌘/Ctrl+Shift+← into first place each send `before` the section's first card, so the card is
+  // first of THAT group and every other row of the database keeps its place (the ungrouped order).
   const firstOf = async (label: RegExp) => (await lists.evaluateAll((els, src) => {
     const re = new RegExp(src);
     const list = els.find((l) => re.test(l.getAttribute('aria-label') ?? ''));
@@ -308,10 +308,15 @@ test('group by Durum and drag a card into another section: its status changes', 
   }, label.source));
   const checkFirst = async (title: string, label: RegExp, act: () => Promise<void>) => {
     const before = (await dbOrder()).filter((id) => id !== ids[title]);
+    // The anchor is the section's first card as the gallery shows it.
+    const anchor = await firstOf(label);
+    expect(anchor).not.toBeNull();
+    expect(anchor).not.toBe(ids[title]);
     const moved = owner.waitForResponse((r) => isMove(db)(r.request()) && r.ok());
     await act();
-    const sent = (await moved).request().postDataJSON() as { moves: { after: string | null; group?: unknown }[] };
-    expect(sent.moves[0]!.after).toBeNull();
+    const sent = (await moved).request().postDataJSON() as { moves: { after?: string | null; before?: string; group?: unknown }[] };
+    expect(sent.moves[0]!.after).toBeUndefined();
+    expect(sent.moves[0]!.before).toBe(anchor);
     expect(sent.moves[0]!.group).toBeDefined();
     await expect.poll(() => firstOf(label)).toBe(ids[title]);
     expect((await dbOrder()).filter((id) => id !== ids[title])).toEqual(before);

@@ -1,7 +1,11 @@
 import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
 import type { DbRow } from '../src/api';
-import { CARD_MIN, cardRows, columnsFor, GALLERY_GAP, gridDrop, gridStep, PREVIEW_RATIO } from '../src/database/gallery/gallery-layout';
+import type { PropertyDef } from '@ernation/shared';
+import type { QueryGroup } from '../src/api';
+import { CARD_MIN, cardRows, columnsFor, GALLERY_GAP, gridDrop, gridStep, PREVIEW_RATIO, sectionFirst } from '../src/database/gallery/gallery-layout';
+import { moveKey } from '../src/database/table/row-dnd';
+import { flatten } from '../src/database/table/virtual-rows';
 import type { Item } from '../src/database/table/virtual-rows';
 
 // The gallery's grid (Plan 5 Task 12): columns by card size, rows of cards (a group header on a
@@ -53,16 +57,19 @@ describe('gridDrop', () => {
   it('on the right half of the third card returns after = that card', () => {
     expect(gridDrop(ids, 3, { index: 2, offsetX: 150, width: 200 }, false)).toEqual({ after: 'c' });
   });
-  it('on the left half places before the card: after = the card before it (null for the first)', () => {
+  it('on the left half places before the card: after the card before it, or before the first (P5-R81)', () => {
     expect(gridDrop(ids, 3, { index: 2, offsetX: 40, width: 200 }, false)).toEqual({ after: 'b' });
-    expect(gridDrop(ids, 3, { index: 0, offsetX: 40, width: 200 }, false)).toEqual({ after: null });
+    // First in its section: before the section's first card, never "first of the database".
+    expect(gridDrop(ids, 3, { index: 0, offsetX: 40, width: 200 }, false)).toEqual({ before: 'a' });
   });
   it('on a sorted view returns null', () => {
     expect(gridDrop(ids, 3, { index: 2, offsetX: 150, width: 200 }, true)).toBeNull();
   });
   it('leaves the dragged card out, and its own place moves nothing', () => {
-    // "d" dragged before "a": after null.
-    expect(gridDrop(ids, 3, { index: 0, offsetX: 10, width: 200 }, false, 'd')).toEqual({ after: null });
+    // "d" dragged before "a": before "a".
+    expect(gridDrop(ids, 3, { index: 0, offsetX: 10, width: 200 }, false, 'd')).toEqual({ before: 'a' });
+    // "a" onto the left half of "b" (it is first already): nothing.
+    expect(gridDrop(ids, 3, { index: 1, offsetX: 10, width: 200 }, false, 'a')).toBeNull();
     // "b" dropped on the left half of "c" (right after "a", where it is): nothing.
     expect(gridDrop(ids, 3, { index: 2, offsetX: 10, width: 200 }, false, 'b')).toBeNull();
     expect(gridDrop(ids, 3, { index: 1, offsetX: 150, width: 200 }, false, 'b')).toBeNull();
@@ -75,7 +82,7 @@ describe('gridStep', () => {
   const ids = ['a', 'b', 'c', 'd'];
   it('moves a card one place left or right; at an edge nothing', () => {
     expect(gridStep(ids, 'c', -1)).toEqual({ after: 'a' });
-    expect(gridStep(ids, 'b', -1)).toEqual({ after: null });
+    expect(gridStep(ids, 'b', -1)).toEqual({ before: 'a' });
     expect(gridStep(ids, 'b', 1)).toEqual({ after: 'c' });
     expect(gridStep(ids, 'a', -1)).toBeNull();
     expect(gridStep(ids, 'd', 1)).toBeNull();
@@ -93,5 +100,37 @@ describe('gallery sizes', () => {
     expect(token('gallery-gap')).toBe(GALLERY_GAP);
     expect(token('gallery-preview-ratio')).toBe(PREVIEW_RATIO);
     expect(token('gallery-card-radius')).toBe(8);
+  });
+});
+
+describe('sectionFirst (a drop on a section heading, P5-R81)', () => {
+  const r = (id: string, group: string) => ({ id, title: id, values: {}, group }) as DbRow & { group: string };
+  const groups = (list: [string, number][]): QueryGroup[] => list.map(([key, count]) => ({ key, count }));
+
+  it('anchors before the first card a status group shows, and the move writes group:<id> keys', () => {
+    const rows = [r('a', 'to_do'), r('b', 'complete'), r('c', 'complete')];
+    const items = flatten({ rows, gap: null, total: 3 }, { groups: groups([['to_do', 1], ['complete', 2]]) }, new Set());
+    expect(sectionFirst(items, 'complete', 'a', rows, 2)).toEqual({ before: 'b' });
+    expect(sectionFirst(items, 'complete', 'b', rows, 2)).toBeNull();
+    const status = { id: 'durum', name: 'Durum', type: 'status', config: { options: [], groups: [], default: null } } as unknown as PropertyDef;
+    expect(moveKey(status, 'group', 'complete')).toBe('group:complete');
+    expect(moveKey(status, 'group', '')).toBe('');
+    expect(moveKey(status, 'option', 'st-1')).toBe('st-1');
+  });
+
+  it('a date group anchors on its first card too (no server-side date grouping)', () => {
+    const rows = [r('a', 'today'), r('b', 'yesterday'), r('c', 'yesterday')];
+    const items = flatten({ rows, gap: null, total: 3 }, { groups: groups([['today', 1], ['yesterday', 2]]) }, new Set());
+    expect(sectionFirst(items, 'yesterday', 'c', rows, 2)).toEqual({ before: 'b' });
+  });
+
+  it('an empty relation group takes no anchor; unloaded first rows refuse; a collapsed section uses its first loaded entry', () => {
+    const rows = [r('a', 'p1'), r('b', 'p2')];
+    const items = flatten({ rows, gap: null, total: 5 }, { groups: groups([['p1', 1], ['', 0], ['p2', 1], ['p3', 3]]) }, new Set());
+    expect(sectionFirst(items, '', 'a', rows, 0)).toEqual({});
+    // p3 has three rows, none loaded: its first is unknown.
+    expect(sectionFirst(items, 'p3', 'a', rows, 3)).toBeNull();
+    const shut = flatten({ rows, gap: null, total: 5 }, { groups: groups([['p1', 1], ['', 0], ['p2', 1], ['p3', 3]]) }, new Set(['p2']));
+    expect(sectionFirst(shut, 'p2', 'a', rows, 1)).toEqual({ before: 'b' });
   });
 });

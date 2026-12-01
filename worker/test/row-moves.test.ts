@@ -33,7 +33,7 @@ beforeAll(async () => {
 const { newDb } = dbHelpers(() => ({ owner, teamspace: ts }));
 
 type Row = { id: string; title: string; position: string; values: Record<string, any> };
-type Move = { id: string; after: string | null; group?: { property: string; from: string | null; to: string | null }; sub_group?: { property: string; from: string | null; to: string | null } };
+type Move = { id: string; after?: string | null; before?: string; group?: { property: string; from: string | null; to: string | null }; sub_group?: { property: string; from: string | null; to: string | null } };
 const move = (who: Who, db: string, moves: Move[]) => send('POST', `/api/databases/${db}/rows/move`, who, { moves });
 async function moved(who: Who, db: string, moves: Move[]): Promise<Row[]> {
   const res = await move(who, db, moves);
@@ -91,40 +91,69 @@ describe('row moves', () => {
     expect((await query(ali, db)).rows.map((r) => [r.title, r.values[durum]])).toEqual([['A', bitti], ['B', bitti]]);
   });
 
-  it('after: null with a group places the row first of that group, not of the database (P5-R76)', async () => {
-    const { id: db, schema } = await newDb(ali, 'Grup başı', [{ name: 'Durum', type: 'status' }, { name: 'Tarih', type: 'date' }]);
+  it('before: <row> places the row right before it; no other row moves (P5-R81)', async () => {
+    const { id: db, schema } = await newDb(ali, 'Önce', [{ name: 'Durum', type: 'status' }]);
     const durum = pid(schema, 'Durum');
-    const tarih = pid(schema, 'Tarih');
-    const [basla, surer, bitti] = optionsOf(schema, 'Durum').map((o) => o.id) as [string, string, string];
-    const [, , c, d, e2] = await rows<Row>(ali, db, [
-      { title: 'A', values: { [durum]: basla } },
-      { title: 'B', values: { [durum]: surer } },
-      { title: 'C', values: { [durum]: bitti } },
-      { title: 'D', values: { [durum]: surer } },
-      { title: 'E', values: { [durum]: bitti } },
-    ]);
+    const [basla, surer] = optionsOf(schema, 'Durum').map((o) => o.id) as [string, string];
+    const [a, b, c, d] = await rows<Row>(ali, db, ['A', 'B', 'C', 'D'].map((title) => ({ title, values: { [durum]: basla } })));
     const positions = async () => Object.fromEntries((await stored(db)).list.map((r) => [r.title, r.position]));
-    // Into another group, first of it: before B, the first Sürüyor row; A stays first of the database.
-    let before = await positions();
-    await moved(ali, db, [{ id: e2!.id, after: null, group: { property: durum, from: bitti, to: surer } }]);
-    expect(await order(ali, db)).toEqual(['A', 'E', 'B', 'C', 'D']);
-    let after = await positions();
-    for (const t of ['A', 'B', 'C', 'D']) expect(after[t]).toBe(before[t]);
-    // First within its own group: before E, now the first Sürüyor row.
-    await moved(ali, db, [{ id: d!.id, after: null, group: { property: durum, from: surer, to: surer } }]);
-    expect(await order(ali, db)).toEqual(['A', 'D', 'E', 'B', 'C']);
-    // The only row of its group: it stays where it is.
-    before = await positions();
-    await moved(ali, db, [{ id: c!.id, after: null, group: { property: durum, from: bitti, to: bitti } }]);
-    expect(await positions()).toEqual(before);
-    // A status grouped by its groups (`group:<id>`): before the first row of that group.
-    await moved(ali, db, [{ id: c!.id, after: null, group: { property: durum, from: 'group:complete', to: 'group:in_progress' } }]);
-    expect(await order(ali, db)).toEqual(['A', 'C', 'D', 'E', 'B']);
-    // Without a group, or by a group the move cannot tell from values (a date), first of the database.
-    await moved(ali, db, [{ id: e2!.id, after: null }]);
-    expect((await order(ali, db))[0]).toBe('E');
-    await moved(ali, db, [{ id: d!.id, after: null, group: { property: tarih, from: '', to: '' } }]);
-    expect((await order(ali, db))[0]).toBe('D');
+    const before = await positions();
+    // "First of a group" as the client sends it: before the group's first row, with the group change.
+    const [out] = await moved(ali, db, [{ id: d!.id, before: c!.id, group: { property: durum, from: basla, to: surer } }]);
+    expect(out!.values[durum]).toBe(surer);
+    expect(await order(ali, db)).toEqual(['A', 'B', 'D', 'C']);
+    const after = await positions();
+    for (const t of ['A', 'B', 'C']) expect(after[t]).toBe(before[t]);
+    // Before the first row: first of the database.
+    await moved(ali, db, [{ id: c!.id, before: a!.id }]);
+    expect(await order(ali, db)).toEqual(['C', 'A', 'B', 'D']);
+    // Before the row it already precedes: the same place.
+    await moved(ali, db, [{ id: c!.id, before: a!.id }]);
+    expect(await order(ali, db)).toEqual(['C', 'A', 'B', 'D']);
+    // No anchor (a drop into an empty group): the key stays, only the value changes.
+    const kept = await positions();
+    const [into] = await moved(ali, db, [{ id: b!.id, group: { property: durum, from: basla, to: surer } }]);
+    expect(into!.values[durum]).toBe(surer);
+    expect(await positions()).toEqual(kept);
+    // Bad anchors.
+    expect(await refusal(await move(ali, db, [{ id: a!.id, before: a!.id }]))).toEqual({ status: 400, code: 'invalid_position' });
+    expect(await refusal(await move(ali, db, [{ id: a!.id, before: 'kimlik-değil' } as never]))).toEqual({ status: 400, code: 'invalid_position' });
+    expect(await refusal(await move(ali, db, [{ id: a!.id, after: b!.id, before: c!.id }]))).toEqual({ status: 400, code: 'invalid_request' });
+    expect(await refusal(await move(ali, db, [{ id: a!.id, after: null, before: c!.id }]))).toEqual({ status: 400, code: 'invalid_request' });
+  });
+
+  it('a hidden before-anchor is refused exactly like a missing one (P5-R81)', async () => {
+    const { id: db } = await newDb(ali, 'Gizli çapa', [], [[bea, 'edit_content']]);
+    const [a, h] = await rows<Row>(ali, db, [{ title: 'A' }, { title: 'Gizli' }]);
+    await ownAcl(h!.id, [[ali, 'full']]);
+    const trashed = (await rows<Row>(ali, db, [{ title: 'Çöp' }]))[0]!;
+    expect((await send('DELETE', `/api/pages/${trashed.id}`, ali)).status).toBe(200);
+    const hidden = await move(bea, db, [{ id: a!.id, before: h!.id }]);
+    const missing = await move(bea, db, [{ id: a!.id, before: crypto.randomUUID() }]);
+    const gone = await move(bea, db, [{ id: a!.id, before: trashed.id }]);
+    const body = async (r: Response) => ({ status: r.status, text: await r.text() });
+    const seen = await body(hidden);
+    expect(seen.status).toBe(400);
+    expect(seen).toEqual(await body(missing));
+    expect(seen).toEqual(await body(gone));
+    // The writer who sees it may anchor on it.
+    await moved(ali, db, [{ id: a!.id, before: h!.id }]);
+  });
+
+  it('concurrent before-moves both land before the anchor, and no other row moves (P5-R81)', async () => {
+    const { id: db } = await newDb(ali, 'Eşzamanlı', [], [[bea, 'edit_content']]);
+    const [x, y, z, p, q] = await rows<Row>(ali, db, ['X', 'Y', 'Z', 'P', 'Q'].map((title) => ({ title })));
+    const before = Object.fromEntries((await stored(db)).list.map((r) => [r.title, r.position]));
+    const [r1, r2] = await Promise.all([move(ali, db, [{ id: p!.id, before: y!.id }]), move(bea, db, [{ id: q!.id, before: y!.id }])]);
+    expect([r1.status, r2.status]).toEqual([200, 200]);
+    const now = await order(ali, db);
+    expect(now[0]).toBe('X');
+    expect(now.slice(1, 3).sort()).toEqual(['P', 'Q']);
+    expect(now.slice(3)).toEqual(['Y', 'Z']);
+    const after = Object.fromEntries((await stored(db)).list.map((r) => [r.title, r.position]));
+    for (const t of ['X', 'Y', 'Z']) expect(after[t]).toBe(before[t]);
+    void x;
+    void z;
   });
 
   it('a move within its own column writes no value and keeps the edit stamps (P5-R49 M2)', async () => {

@@ -1,6 +1,5 @@
 import {
   betweenRandom,
-  firstOfGroups,
   groupChange,
   isObj,
   isPositionKey,
@@ -77,10 +76,19 @@ function movesOf(raw: unknown): RowMove[] {
   return raw.map((m): RowMove => {
     if (!isObj(m) || typeof m.id !== 'string' || !UUID.test(m.id) || seen.has(m.id)) return stop(refuse(400, 'invalid_request'));
     seen.add(m.id);
-    if (!(m.after === null || (typeof m.after === 'string' && UUID.test(m.after)))) return stop(refuse(400, 'invalid_position'));
+    // At most one anchor (P5-R81): `after` (a row, or null for first), `before` (a row), or none (the place stays).
+    if (m.after !== undefined && m.before !== undefined) return stop(refuse(400, 'invalid_request'));
+    if (!(m.after === undefined || m.after === null || (typeof m.after === 'string' && UUID.test(m.after)))) return stop(refuse(400, 'invalid_position'));
+    if (!(m.before === undefined || (typeof m.before === 'string' && UUID.test(m.before)))) return stop(refuse(400, 'invalid_position'));
     const group = groupOf(m.group);
     const sub = groupOf(m.sub_group);
-    return { id: m.id, after: m.after as string | null, ...(group ? { group } : {}), ...(sub ? { sub_group: sub } : {}) };
+    return {
+      id: m.id,
+      ...(m.after !== undefined ? { after: m.after as string | null } : {}),
+      ...(m.before !== undefined ? { before: m.before as string } : {}),
+      ...(group ? { group } : {}),
+      ...(sub ? { sub_group: sub } : {}),
+    };
   });
 }
 
@@ -170,7 +178,7 @@ export function moveRows(ctx: RowsCtx, by: Caller, dbId: string, raw: unknown): 
     for (const m of moves) {
       const row: CachedRow | undefined = txn.staged.get(m.id)?.row ?? db.rows.get(m.id);
       if (!row) return refuse(404, 'page_not_found');
-      const position = placeOf(keys, m, row, changesOf(m).map((g) => ({ prop: draft.prop(g.property), to: g.to })), (id, prop) => (txn.staged.get(id)?.row ?? db.rows.get(id))?.values[prop.id]);
+      const position = placeOf(keys, m, row);
       keys.set(m.id, position);
       // The (sub-)grouped values; a second change of the same property starts from the first's result.
       const input: Record<string, unknown> = {};
@@ -226,30 +234,23 @@ function relationIds(row: CachedRow, prop: PropertyDef): string[] {
 }
 
 /**
- * The moved row's new key. `after: null` with a group change goes first of the target group(s) in
- * database order (P5-R76): before the first row the writer can see whose values put it in every
- * target group (`firstOfGroups`), so no other row moves; the only row of its group keeps its key.
- * Without a group, or for a group the values cannot tell (dates, numbers, text, formulas), before
- * every row, as before.
+ * The moved row's new key (P5-R81): right after `after` (null: before every row), right before
+ * `before`, or its own key when the move names no anchor (a drop into an empty group changes only
+ * the value). The server never works out which rows are in a group: a "first in this group" drop
+ * names the group's first row as the client shows it. An anchor the writer cannot see is refused
+ * exactly like one that does not exist (`keys` holds only the rows they can see).
  */
-function placeOf(
-  keys: Map<string, string>,
-  m: RowMove,
-  row: CachedRow,
-  targets: { prop: PropertyDef | undefined; to: string | null }[],
-  valueOf: (id: string, prop: PropertyDef) => unknown,
-): string {
-  if (m.after !== null || targets.length === 0 || targets.some((t) => !t.prop)) return positionAfter(keys, m);
-  const others = [...keys.keys()].filter((id) => id !== m.id);
-  const inTo = firstOfGroups(targets as { prop: PropertyDef; to: string | null }[], others, valueOf);
-  if (inTo === null) return positionAfter(keys, m);
-  if (inTo.length === 0) return keys.get(m.id) ?? row.position;
-  const first = inTo.reduce((a, b) => (keys.get(b)! < keys.get(a)! ? b : a));
-  const firstKey = keys.get(first)!;
-  // The row just before that first one (the moved row left out): the move goes after it.
-  let prev: string | null = null;
-  for (const id of others) if (keys.get(id)! < firstKey && (prev === null || keys.get(id)! > keys.get(prev)!)) prev = id;
-  return positionAfter(keys, { ...m, after: prev });
+function placeOf(keys: Map<string, string>, m: RowMove, row: CachedRow): string {
+  if (m.before !== undefined) {
+    const k = keys.get(m.before);
+    if (m.before === m.id || k === undefined) return stop(refuse(400, 'invalid_position'));
+    // The row just before the anchor (the moved row left out): the move goes after it.
+    let prev: string | null = null;
+    for (const [id, key] of keys) if (id !== m.id && key < k && (prev === null || key > keys.get(prev)!)) prev = id;
+    return positionAfter(keys, { ...m, after: prev });
+  }
+  if (m.after === undefined) return keys.get(m.id) ?? row.position;
+  return positionAfter(keys, { ...m, after: m.after });
 }
 
 /**
@@ -257,7 +258,7 @@ function placeOf(
  * moved row itself left out). `keys` holds the live rows of this database the writer can see, so
  * `after` must be another of them, and no hidden row is ever a neighbour (P5-R49 M1).
  */
-function positionAfter(keys: Map<string, string>, m: RowMove): string {
+function positionAfter(keys: Map<string, string>, m: RowMove & { after: string | null }): string {
   let prev: string | null = null;
   if (m.after !== null) {
     const k = keys.get(m.after);

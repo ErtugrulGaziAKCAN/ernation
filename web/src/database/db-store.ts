@@ -382,9 +382,13 @@ function applyMoves(rows: ListRow[], moves: readonly RowMove[], schema: Property
     list.splice(at, 1);
     // Moved into a group the row is already in: that entry stays, the moved copy goes.
     if (r.group !== undefined && list.some((x) => x.id === r.id && x.group === r.group && x.sub_group === r.sub_group)) continue;
-    const after = mv.after === null ? -1 : list.findIndex((x) => x.id === mv.after && (x.group ?? '') === (r.group ?? '') && (x.sub_group ?? '') === (r.sub_group ?? ''));
-    const anyAfter = after < 0 && mv.after !== null ? list.findIndex((x) => x.id === mv.after) : after;
-    list.splice(mv.after === null ? 0 : anyAfter < 0 ? at : anyAfter + 1, 0, r);
+    // Its place (P5-R81): after `after` (null: first), before `before`, or where it was (no anchor), its
+    // own group's entry of the anchor first.
+    const anchor = mv.before ?? mv.after ?? null;
+    const sameGroup = anchor === null ? -1 : list.findIndex((x) => x.id === anchor && (x.group ?? '') === (r.group ?? '') && (x.sub_group ?? '') === (r.sub_group ?? ''));
+    const found = sameGroup < 0 && anchor !== null ? list.findIndex((x) => x.id === anchor) : sameGroup;
+    const place = mv.before !== undefined ? (found < 0 ? at : found) : mv.after === null ? 0 : mv.after === undefined || found < 0 ? at : found + 1;
+    list.splice(place, 0, r);
   }
   return list;
 }

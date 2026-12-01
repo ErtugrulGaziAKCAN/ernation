@@ -632,6 +632,22 @@ describe('db-store views', () => {
     expect(store.pendingWrites()).toBe(0);
   });
 
+  it('a move before a row shows right before it; a move with no anchor keeps its place (P5-R81)', async () => {
+    const answer = deferred<{ rows: DbRow[] }>();
+    const move = vi.fn(() => answer.promise);
+    const query = vi.fn(async () => page([row('r1', { sel: 'a' }), row('r2', { sel: 'b' }), row('r3', { sel: 'b' }), row('r4', { sel: 'a' })]));
+    const { store } = harness({ move, query });
+    store.start();
+    await flush();
+    void store.moveRows([{ id: 'r4', before: 'r2', group: { property: 'sel', from: 'a', to: 'b' } }]);
+    expect(store.getState().rows.map((r) => r.id)).toEqual(['r1', 'r4', 'r2', 'r3']);
+    expect(store.getState().rows[1]!.values.sel).toBe('b');
+    void store.moveRows([{ id: 'r1', group: { property: 'sel', from: 'a', to: 'c' } }]);
+    expect(store.getState().rows.map((r) => r.id)).toEqual(['r1', 'r4', 'r2', 'r3']);
+    expect(store.getState().rows[0]!.values.sel).toBe('c');
+    answer.resolve({ rows: [] });
+  });
+
   it('a successful move keeps the new order and value', async () => {
     const move = vi.fn(async () => ({ rows: [{ ...row('r3', { sel: 'a' }), props_edited_at: 200 }] }));
     const query = vi.fn(async () => page([row('r1', { sel: 'a' }), row('r2', { sel: 'a' }), row('r3', { sel: 'b' })]));

@@ -1,5 +1,5 @@
 import type { CardSize } from '@ernation/shared';
-import type { Item } from '../table/virtual-rows';
+import type { Item, ListRow } from '../table/virtual-rows';
 
 // The gallery's grid (Plan 5 Task 12): how many cards fit side by side for a card size, the rows
 // of cards the virtual list draws (Task 5's items: a group header takes a row of its own, cards and
@@ -45,11 +45,16 @@ export function cardRows(items: readonly Item[], columns: number): Item[][] {
   return out;
 }
 
+/** Where a card lands in database order: right after a card, or right before one (first of its section, P5-R81). */
+export type GridPlace = { after: string } | { before: string };
+
 /**
  * Where a card dropped on the card at `over.index` of a section (`ids`: its cards in order) lands:
- * the left half of a card places before it, the right half after it; an index past the last card
- * (the empty places of the last row of `columns`) after the last. `dragged` is left out of the
- * neighbours, and its own place moves nothing (null). A sorted view refuses (null).
+ * the left half of a card places before it (after the card before it, or, first in the section,
+ * `before` that card: the server never works out which rows are in a group, P5-R81), the right half
+ * after it; an index past the last card (the empty places of the last row of `columns`) after the
+ * last. `dragged` is left out of the neighbours, and its own place moves nothing (null). A sorted
+ * view refuses (null).
  */
 export function gridDrop(
   ids: readonly string[],
@@ -57,31 +62,54 @@ export function gridDrop(
   over: { index: number; offsetX: number; width: number },
   sorted: boolean,
   dragged?: string,
-): { after: string | null } | null {
+): GridPlace | null {
   if (sorted || ids.length === 0) return null;
-  const lastRowEnd = Math.ceil(ids.length / Math.max(1, columns)) * Math.max(1, columns);
+  const cols = Math.max(1, columns);
+  const lastRowEnd = Math.ceil(ids.length / cols) * cols;
   if (over.index < 0 || over.index >= Math.max(ids.length, lastRowEnd)) return null;
-  // The card the drop goes after, as an index into `ids` (-1: first).
-  const at = over.index >= ids.length ? ids.length - 1 : over.offsetX < over.width / 2 ? over.index - 1 : over.index;
-  let after: string | null = null;
-  for (let i = at; i >= 0; i--) {
-    if (ids[i] !== dragged) {
-      after = ids[i]!;
-      break;
-    }
+  const others = ids.filter((id) => id !== dragged);
+  let place: GridPlace | null;
+  if (over.index >= ids.length) place = others.length ? { after: others.at(-1)! } : null;
+  else {
+    const target = ids[over.index]!;
+    if (target === dragged) return null;
+    const at = others.indexOf(target);
+    place = over.offsetX < over.width / 2 ? (at > 0 ? { after: others[at - 1]! } : { before: target }) : { after: target };
   }
-  if (dragged !== undefined) {
-    const own = ids.indexOf(dragged);
-    if (own >= 0 && (ids[own - 1] ?? null) === after) return null;
-  }
-  return { after };
+  return place && !samePlace(ids, dragged, place) ? place : null;
 }
 
-/** The keyboard move of card `id` one place left (-1) or right (1) among `ids`; null at an edge. */
-export function gridStep(ids: readonly string[], id: string, step: -1 | 1): { after: string | null } | null {
+/** `place` is where `dragged` already is among `ids`. */
+function samePlace(ids: readonly string[], dragged: string | undefined, place: GridPlace): boolean {
+  if (dragged === undefined) return false;
+  const own = ids.indexOf(dragged);
+  if (own < 0) return false;
+  return 'after' in place ? ids[own - 1] === place.after : ids[own + 1] === place.before;
+}
+
+/** The keyboard move of card `id` one place left (-1) or right (1) among `ids`; null at an edge. Into first place it goes before the first card (P5-R81). */
+export function gridStep(ids: readonly string[], id: string, step: -1 | 1): GridPlace | null {
   const i = ids.indexOf(id);
   if (i < 0) return null;
   const to = i + step;
   if (to < 0 || to >= ids.length) return null;
-  return { after: step < 0 ? (ids[to - 1] ?? null) : ids[to]! };
+  if (step > 0) return { after: ids[to]! };
+  return to === 0 ? { before: ids[0]! } : { after: ids[to - 1]! };
+}
+
+/**
+ * "First in section `key`" for the dragged row `id` (a drop on the section's heading, P5-R81): before
+ * the section's first card as this reader sees it; no anchor ({}) when the section has no row (only
+ * the value changes); null when its first rows are not loaded yet (no known neighbour, Task 5's I4)
+ * or the card is first already. A collapsed section draws no items: its first loaded entry
+ * (`loaded`, the store's list) names its first row; `count` is the section's row count.
+ */
+export function sectionFirst(items: readonly Item[], key: string, id: string, loaded: readonly Pick<ListRow, 'id' | 'group'>[], count: number): { before: string } | Record<string, never> | null {
+  const head = items.findIndex((i) => i.kind === 'group' && i.group.key === key);
+  const next = head >= 0 ? items[head + 1] : undefined;
+  if (next?.kind === 'placeholder' && next.path === key) return null;
+  if (next?.kind === 'row' && next.path === key) return next.row.id === id ? null : { before: next.row.id };
+  const first = loaded.find((r) => (r.group ?? '') === key)?.id;
+  if (first !== undefined) return first === id ? null : { before: first };
+  return count > 0 ? null : {};
 }
