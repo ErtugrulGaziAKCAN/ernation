@@ -1,9 +1,10 @@
 // @vitest-environment jsdom
-import { act } from 'react';
+import { act, useState } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { GOOGLE_REFUSALS } from '@ernation/shared';
 import { GOOGLE_WAIT_MS, GoogleButton, googleErrorText } from '../src/auth/AuthCard';
+import { LoginPage } from '../src/auth/LoginPage';
 import { SignedInErrorPage } from '../src/auth/SignedInErrorPage';
 import { setLocale } from '../src/i18n';
 import { en } from '../src/i18n/en';
@@ -154,6 +155,63 @@ describe('GoogleButton in the desktop app', () => {
     const copy = [...m![1]!.matchAll(/'([^']+)'/g)].map((x) => x[1]);
     expect(copy).toEqual([...GOOGLE_REFUSALS]);
   });
+
+  it('leaving the page while it waits (the Google button goes away) gives the attempt up; leaving when not waiting does not', async () => {
+    const calls = stub([true]);
+    act(() => root.render(<GoogleButton next="/" />));
+    await click(byText('G Google ile devam et'));
+    act(() => root.render(null));
+    expect(calls.cancels).toBe(1);
+    // Not waiting (never started, or already cancelled): nothing to give up.
+    act(() => root.render(<GoogleButton next="/" />));
+    act(() => root.render(null));
+    expect(calls.cancels).toBe(1);
+    act(() => root.render(<GoogleButton next="/" />));
+    await click(byText('G Google ile devam et'));
+    await click(byText('Vazgeç'));
+    act(() => root.render(null));
+    expect(calls.cancels).toBe(2);
+  });
+
+  it('a password sign-in during the wait cancels the Google attempt, so finishing Google later cannot switch the account', async () => {
+    const calls = stub([true]);
+    // The browser answers of /auth/salt and /auth/login; the app then leaves the sign-in page (App.tsx).
+    const fetchMock = vi.fn(async (path: string) =>
+      new Response(JSON.stringify(path.startsWith('/auth/salt') ? { salt: 'AAAAAAAAAAAAAAAAAAAAAA' } : { user: { id: 'u1', email: 'b@ernation.test', name: 'B', role: 'member' } }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      }),
+    );
+    vi.stubGlobal('fetch', fetchMock);
+    vi.stubGlobal('requestAnimationFrame', (cb: FrameRequestCallback) => setTimeout(() => cb(0), 0));
+    function Page() {
+      const [signedIn, setSignedIn] = useState(false);
+      return signedIn ? <p>app</p> : <LoginPage error={null} next="/" onSignedIn={() => setSignedIn(true)} />;
+    }
+    try {
+      act(() => root.render(<Page />));
+      await click(byText('G Google ile devam et'));
+      expect(role('status')?.textContent).toBe('Tarayıcında devam et…');
+      const input = (label: string) => [...host.querySelectorAll('label')].find((l) => l.textContent?.includes(label))!.querySelector('input')!;
+      const type = (el: HTMLInputElement, value: string) => {
+        Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(el, value);
+        el.dispatchEvent(new Event('input', { bubbles: true }));
+      };
+      act(() => {
+        type(input('E-posta'), 'b@ernation.test');
+        type(input('Şifre'), 'sifre-123456');
+      });
+      expect(calls.cancels).toBe(0);
+      await act(async () => {
+        host.querySelector('form')!.requestSubmit();
+      });
+      await vi.waitFor(() => expect(host.textContent).toBe('app'), { timeout: 15_000 });
+      // The shell drops the attempt (desktop/test/signin.test.js: its hand-back is then ignored) and tells the server.
+      expect(calls.cancels).toBe(1);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  }, 20_000);
 
   it('a shell that cannot open the browser shows an error and Tekrar dene', async () => {
     const calls = stub([false, true]);

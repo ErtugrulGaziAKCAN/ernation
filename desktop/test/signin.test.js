@@ -3,7 +3,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const { createSignIn } = require('../src/signin');
-const { createStateStore } = require('../src/handoff');
+const { createStateStore, STATE_TTL_MS } = require('../src/handoff');
 
 // The desktop app's Google sign-in (src/signin.js, wired by main.js): only the
 // latest attempt can finish. Tekrar dene supersedes the earlier attempt and
@@ -18,6 +18,7 @@ function harness({ open = async () => {}, answer = async () => ({ status: 200 })
   const opened = [];
   const posts = [];
   let seq = 0;
+  let t = 1_000_000;
   const signIn = createSignIn({
     origin: ORIGIN,
     openExternal: async (url) => {
@@ -28,7 +29,7 @@ function harness({ open = async () => {}, answer = async () => ({ status: 200 })
       posts.push({ path, body });
       return answer(path, body);
     },
-    store: createStateStore({ random: () => String(++seq).padStart(43, 's') }),
+    store: createStateStore({ now: () => t, random: () => String(++seq).padStart(43, 's') }),
   });
   const stateOf = (i) => new URL(opened[i]).searchParams.get('dstate');
   /** An ernation:// link as the browser hands it over, and what the window then loads (null: nothing). */
@@ -38,7 +39,7 @@ function harness({ open = async () => {}, answer = async () => ({ status: 200 })
   };
   const cancels = () => posts.filter((p) => p.path === '/auth/desktop/cancel').map((p) => p.body.state);
   const redeems = () => posts.filter((p) => p.path === '/auth/desktop/redeem').map((p) => p.body.code);
-  return { signIn, opened, posts, stateOf, receive, cancels, redeems };
+  return { signIn, opened, posts, stateOf, receive, cancels, redeems, advance: (ms) => (t += ms) };
 }
 
 test('start opens the Google flow in the browser with a fresh state and says this shell takes refusals (derror=1)', async () => {
@@ -127,4 +128,27 @@ test('a failed cancel post is swallowed; the shell still refuses the attempt', a
   assert.doesNotThrow(() => h.signIn.cancel());
   await new Promise((r) => setImmediate(r));
   assert.equal(await h.receive(`ernation://auth?code=${CODE}&state=${h.stateOf(0)}`), null);
+});
+
+test('the page timed out (the state just expired): cancel still tells the server, and a late hand-back does nothing', async () => {
+  const h = harness();
+  await h.signIn.start();
+  const s1 = h.stateOf(0);
+  h.advance(STATE_TTL_MS);
+  h.signIn.cancel();
+  assert.deepEqual(h.cancels(), [s1]);
+  assert.equal(await h.receive(`ernation://auth?code=${CODE}&state=${s1}`), null);
+  assert.deepEqual(h.redeems(), []);
+});
+
+test('a password sign-in during the wait (the page cancels as the Google button goes away), then Google finishes: no switch', async () => {
+  const h = harness();
+  await h.signIn.start();
+  const s1 = h.stateOf(0);
+  // web/src/auth/AuthCard.tsx: the login page unmounts after the password sign-in and calls googleCancel.
+  h.signIn.cancel();
+  assert.deepEqual(h.cancels(), [s1]);
+  assert.equal(await h.receive(`ernation://auth?code=${CODE}&state=${s1}`), null);
+  assert.equal(await h.receive(`ernation://auth?error=google-hata&state=${s1}`), null);
+  assert.deepEqual(h.redeems(), []);
 });

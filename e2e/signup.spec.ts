@@ -230,6 +230,19 @@ test('in the desktop app the Google button hands sign-in to the system browser',
     expect(await calls(page)).toBe(4);
     await ctx.close();
   }
+  // A password sign-in during the wait gives the Google attempt up (the shell then ignores its hand-back).
+  {
+    const { ctx, page } = await desktopPage('/login', true);
+    await page.getByRole('link', { name: 'Google ile devam et' }).click();
+    await expect(page.getByRole('status')).toHaveText('Tarayıcında devam et…');
+    await page.getByLabel('E-posta').fill(OWNER.email);
+    await page.getByLabel('Şifre').fill(OWNER.password);
+    expect(await cancels(page)).toBe(0);
+    await page.getByRole('button', { name: 'Devam et' }).click();
+    await expect(page.getByTestId('sidebar')).toBeVisible({ timeout: 15_000 });
+    expect(await cancels(page)).toBe(1);
+    await ctx.close();
+  }
   // The shell could not open the browser (false), or refused the page (null): an error, no hint.
   for (const answer of [false, null]) {
     const { ctx, page } = await desktopPage('/login', answer);

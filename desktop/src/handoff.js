@@ -72,42 +72,33 @@ const newState = () => crypto.randomBytes(32).toString('base64url');
 
 /**
  * The state of the sign-in this app is waiting for. issue() makes a new one and
- * drops any earlier one (only the latest attempt may finish); clear() drops
- * the pending one and returns it (none once expired); take(state) is true once
- * for the pending, unexpired state (constant-time compare) and forgets it.
+ * drops any earlier one (only the latest attempt may finish); take(state) is
+ * true once for the held state while it is unexpired (constant-time compare)
+ * and forgets it; clear() drops the held state and returns it, expired too:
+ * the browser's flow cookie outlives it, so the server still needs the cancel
+ * (src/signin.js). An expired state is held, never matched, until then.
  */
 function createStateStore({ now = Date.now, random = newState, ttlMs = STATE_TTL_MS } = {}) {
-  let pending = []; // { state, expiresAt }, oldest first
-
-  const prune = () => {
-    const t = now();
-    pending = pending.filter((p) => p.expiresAt > t);
-  };
+  let held = null; // { state, expiresAt }
 
   return {
     issue() {
       const state = random();
-      pending = [{ state, expiresAt: now() + ttlMs }];
+      held = { state, expiresAt: now() + ttlMs };
       return state;
     },
     clear() {
-      prune();
-      const dropped = pending.map((p) => p.state);
-      pending = [];
+      const dropped = held ? [held.state] : [];
+      held = null;
       return dropped;
     },
     take(state) {
-      prune();
       if (typeof state !== 'string' || !TOKEN.test(state)) return false;
+      if (!held || held.expiresAt <= now()) return false;
+      const mine = Buffer.from(held.state);
       const given = Buffer.from(state);
-      let found = -1;
-      // Every pending state is compared, so the time taken says nothing about which one matched.
-      pending.forEach((p, i) => {
-        const mine = Buffer.from(p.state);
-        if (mine.length === given.length && crypto.timingSafeEqual(mine, given)) found = i;
-      });
-      if (found < 0) return false;
-      pending.splice(found, 1);
+      if (mine.length !== given.length || !crypto.timingSafeEqual(mine, given)) return false;
+      held = null;
       return true;
     },
   };

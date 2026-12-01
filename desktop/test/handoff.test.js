@@ -98,15 +98,22 @@ test('createStateStore: only the latest sign-in is pending; a new one supersedes
   assert.equal(store.take(second), true);
 });
 
-test('createStateStore: clear() drops the pending state and returns it (expired ones are not returned)', () => {
+test('createStateStore: clear() drops the held state and returns it, expired too (its server cancel still matters)', () => {
   const c = clock();
   const store = createStateStore({ now: c.now, random });
   assert.deepEqual(store.clear(), []);
   const s = store.issue();
   assert.deepEqual(store.clear(), [s]);
   assert.equal(store.take(s), false);
-  store.issue();
+  // The page's wait ends when the state expires: the browser's flow cookie lives on, so the cancel is still posted.
+  const late = store.issue();
   c.advance(STATE_TTL_MS);
+  assert.equal(store.take(late), false); // a late hand-back neither redeems nor drops it
+  assert.deepEqual(store.clear(), [late]);
+  assert.deepEqual(store.clear(), []);
+  // A used state is gone: nothing to cancel.
+  const used = store.issue();
+  assert.equal(store.take(used), true);
   assert.deepEqual(store.clear(), []);
 });
 

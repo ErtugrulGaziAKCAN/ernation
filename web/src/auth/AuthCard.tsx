@@ -1,4 +1,4 @@
-import { useEffect, useState, type ReactNode } from 'react';
+import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { api } from '../api';
 import { messages, useT } from '../i18n';
 
@@ -49,8 +49,9 @@ export const GOOGLE_WAIT_MS = 5 * 60 * 1000;
  * the page says to continue there, with Tekrar dene (open the browser again:
  * the shell supersedes the earlier attempt) and Vazgeç. The wait ends when the
  * shell loads the app (or the sign-in page with the browser's refusal), when
- * the user cancels, or after GOOGLE_WAIT_MS with a message. Vazgeç and the
- * timeout give the attempt up in the shell too (googleCancel, where the shell
+ * the user cancels, or after GOOGLE_WAIT_MS with a message. Vazgeç, the
+ * timeout and leaving the page while it waits (a password sign-in, another
+ * route) give the attempt up in the shell too (googleCancel, where the shell
  * has it), so its browser tab can no longer sign the app in. Anywhere else it
  * is a plain link.
  */
@@ -63,6 +64,18 @@ export function GoogleButton({ next }: { next: string }) {
   const desktop = typeof window === 'undefined' ? undefined : window.ernationDesktop;
 
   const giveUp = () => void Promise.resolve(desktop?.googleCancel?.()).catch(() => undefined);
+
+  // Leaving the page mid-wait (a password sign-in, another route) gives the attempt up as well.
+  const waiting = useRef(false);
+  useEffect(() => {
+    waiting.current = handoff === 'browser';
+  }, [handoff]);
+  useEffect(
+    () => () => {
+      if (waiting.current) giveUp();
+    },
+    [],
+  );
 
   useEffect(() => {
     if (handoff !== 'browser') return;
