@@ -117,6 +117,15 @@ describe('ErNation markdown', () => {
     expect(stripIds(markdownToBlocks(md, seq))).toEqual(stripIds(expected));
   });
 
+  it('a database block round-trips as <database id="…"/>, a linked one with link="…"', () => {
+    const blocks: Block[] = [b('database', undefined, { databaseId: 'd-1' }), b('database', undefined, { databaseId: 'd-2', linkId: 'l-9' })];
+    const md = blocksToMarkdown(blocks);
+    expect(md).toBe('<database id="d-1"/>\n<database id="d-2" link="l-9"/>');
+    expect(stripIds(markdownToBlocks(md, seq))).toEqual(stripIds(blocks));
+    // A database block has no text of its own (search, history diff).
+    expect(blocksToText(blocks)).toBe('');
+  });
+
   it('columns, toggles, underline and colors are written as tags, not flattened', () => {
     const md = blocksToMarkdown(ALL_BLOCKS);
     for (const s of ['<columns>', '<details>', '<u>', 'color="red_background"']) expect(md).toContain(s);

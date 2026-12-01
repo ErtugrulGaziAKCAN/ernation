@@ -31,6 +31,10 @@ export const TITLES = {
   charts: 'Grafik denemesi',
   tableDemo: 'Tablo denemesi',
   bigTable: 'Büyük tablo',
+  projectSummary: 'Proje Özeti',
+  noAccessSummary: 'Erişimsiz Özet',
+  trashedSummary: 'Çöp Özeti',
+  elsewhere: 'Başka Sayfa',
 } as const;
 export type PageKey = keyof typeof TITLES;
 
@@ -74,6 +78,18 @@ export type Seed = {
   tableDemo: string;
   tableViews: Record<'wrapped' | 'frozen' | 'grouped' | 'calculations', string>;
   bigTable: string;
+  /**
+   * Plan 5 Task 10: "Proje Özeti" holds an inline database (Yol Haritası: a table view and a board
+   * view "Pano") and a linked view of Görevler; "Erişimsiz Özet" a linked view of a database in
+   * Kapalı Ekip (the member sees no access); "Çöp Özeti" an inline database in the trash; "Başka
+   * Sayfa" the block of Yol Haritası outside its page (the "Bağlantılı görünüme çevir" prompt).
+   * Changed by no screen.
+   */
+  projectSummary: string;
+  roadmap: string;
+  noAccessSummary: string;
+  trashedSummary: string;
+  elsewhere: string;
 };
 
 const STATE = process.env.E2E_STATE ? join(__dirname, '..', '..', process.env.E2E_STATE) : join(__dirname, '..', '.state');

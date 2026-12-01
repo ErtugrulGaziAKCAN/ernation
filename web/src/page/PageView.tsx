@@ -109,7 +109,7 @@ export function PageView({ page }: { page: TreePage }) {
               <PageTitle page={page} editable={editable} />
             </div>
             {isDatabase ? (
-              <DatabaseView page={page} />
+              <DatabaseView db={page.id} />
             ) : (
               <>
                 {page.kind === 'row' && <RowProperties page={page} />}

@@ -80,3 +80,16 @@ linkedViews.patch('/:id', async (c) => {
   if (!UUID.test(id)) fail(404, 'page_not_found');
   return jsonText(c, unwrap(await workspace(c.env).updateViews(callerOf(me), { link: id }, input.ops)));
 });
+
+/**
+ * DELETE /api/linked-views/:id: the link of a linked view block deleted in the editor (F15; `edit`
+ * on the host, unlocked) → `{ ok: true }`; one 'schema' change on the host. One DO call. Rows whose
+ * block went another way (a cut never pasted, an agent's replace) go with the weekly cleanup
+ * (linked-cleanup.ts).
+ */
+linkedViews.delete('/:id', async (c) => {
+  const me = await requireUser(c);
+  const id = c.req.param('id');
+  if (!UUID.test(id)) fail(404, 'page_not_found');
+  return jsonText(c, unwrap(await workspace(c.env).deleteLinkedView(callerOf(me), id)));
+});

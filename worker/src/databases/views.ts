@@ -354,3 +354,34 @@ export async function createLinkedView(d1: D1Database, by: Caller, input: NewLin
   if (!made || made.database_id !== database) return refuse(409, 'page_conflict');
   return ok(`{"link":${maskViewsIn(made.j, idsOf(out[3]))}}`);
 }
+
+/**
+ * DELETE /api/linked-views/:id (Workspace.deleteLinkedView, Plan 5 Task 10, F15): a linked view
+ * block deleted in the editor takes its row along. Needs `edit` on the host (unlocked, live); a
+ * host the caller cannot see, or no such link → 404 page_not_found. Logs one 'schema' change on
+ * the host. One D1 call. Answers `{ ok: true }`.
+ */
+export async function deleteLinkedView(d1: D1Database, by: Caller, linkId: string): Promise<DbResult<string>> {
+  if (!UUID.test(linkId)) return refuse(404, 'page_not_found');
+  const now = Date.now();
+  const guard = (host: string) =>
+    `EXISTS (SELECT 1 FROM pages g WHERE g.id = ${host} AND g.trashed_at IS NULL AND g.locked = 0 AND ${rankOnPageSql('g', '?2')} >= ${EDIT})`;
+  const res = await d1.batch([
+    d1.prepare(`SELECT h.trashed_at, h.locked, ${rankOnPageSql('h', '?2')} AS hr FROM linked_views l JOIN pages h ON h.id = l.host_id WHERE l.id = ?1`).bind(linkId, by.id),
+    // The change first: it reads the link the delete below removes.
+    d1.prepare(
+      insertChangesSql(
+        `SELECT p.id AS page_id, 'schema' AS kind, p.acl_id, ?2 AS actor_id, ?3 AS at FROM linked_views l JOIN pages p ON p.id = l.host_id
+         WHERE l.id = ?1 AND ${guard('l.host_id')}`,
+        by,
+      ),
+    ).bind(linkId, by.id, now),
+    d1.prepare(`DELETE FROM linked_views WHERE id = ?1 AND ${guard('linked_views.host_id')}`).bind(linkId, by.id),
+  ]);
+  const h = res[0]?.results[0] as { trashed_at: number | null; locked: number; hr: number } | undefined;
+  if (!h || h.hr <= 0 || h.trashed_at !== null) return refuse(404, 'page_not_found');
+  if (h.hr < EDIT) return refuse(403, 'forbidden');
+  if (h.locked) return refuse(409, 'page_locked');
+  if ((res[2]?.meta.changes ?? 0) === 0) return refuse(409, 'page_conflict');
+  return ok('{"ok":true}');
+}

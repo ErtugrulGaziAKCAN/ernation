@@ -133,6 +133,41 @@ describe('duplicating a page (P4-R7)', () => {
     expect(md).toContain(`<page-link id="${kid}">`);
   });
 
+  it("an inline database's block points at the copied database; a linked view block gets its own copy of the link's settings, not a share (Plan 5 Task 10, F16)", async () => {
+    const top = await pageFor([[ali, 'full']]);
+    const root = await child(top, 'Proje özeti');
+    const source = await pageFor([[ali, 'full']], 'Kaynak');
+    const dbRes = await send('POST', '/api/databases', ali, { parent: { kind: 'page', id: root }, title: 'Satır içi', inline: true, subpage_block: false });
+    const inline = (await json(dbRes)).page.id as string;
+    const other = (await json(await send('POST', '/api/databases', ali, { parent: { kind: 'page', id: source }, title: 'Görevler', subpage_block: false }))).page.id as string;
+    const block = crypto.randomUUID();
+    const made = (await json(await send('POST', '/api/linked-views', ali, { host: root, block, database: other }))).link as { id: string; views: { id: string }[] };
+    // The link's own filter: the copy must carry it.
+    const patched = await send('PATCH', `/api/linked-views/${made.id}`, ali, { ops: [{ op: 'update', id: made.views[0]!.id, patch: { name: 'Benim görünümüm' } }] });
+    expect(patched.status, await patched.clone().text()).toBe(200);
+    await setBody(root, [
+      { type: 'database', props: { databaseId: inline, linkId: '' } },
+      { id: block, type: 'database', props: { databaseId: other, linkId: made.id } },
+    ]);
+    const copy = await duplicated(root);
+    const [newDb] = await children(copy.id);
+    expect(newDb).toMatchObject({ kind: 'database', title: 'Satır içi' });
+    expect(await e.DB.prepare('SELECT inline FROM databases WHERE page_id = ?').bind(newDb!.id).first<number>('inline')).toBe(1);
+    const blocks = await blocksOf(copy.id);
+    expect(blocks.map((b) => b.props.databaseId)).toEqual([newDb!.id, other]);
+    const newLink = blocks[1]!.props.linkId as string;
+    expect(newLink).not.toBe(made.id);
+    const row = await e.DB.prepare('SELECT host_id, block_id, database_id, views FROM linked_views WHERE id = ?').bind(newLink).first<any>();
+    expect(row).toMatchObject({ host_id: copy.id, block_id: block, database_id: other });
+    expect(JSON.parse(row.views)[0].name).toBe('Benim görünümüm');
+    // Not shared: changing the copy's set leaves the original's alone.
+    const view = JSON.parse(row.views)[0].id as string;
+    expect((await send('PATCH', `/api/linked-views/${newLink}`, ali, { ops: [{ op: 'update', id: view, patch: { name: 'Kopyanın' } }] })).status).toBe(200);
+    const original = await e.DB.prepare('SELECT views FROM linked_views WHERE id = ?').bind(made.id).first<string>('views');
+    expect(JSON.parse(original!)[0].name).toBe('Benim görünümüm');
+    expect((await pageRow(copy.id)).content_md).toContain(`<database id="${other}" link="${newLink}"/>`);
+  });
+
   it('an image block, a files value and a file: icon and cover are copied under the new pages and their URLs rewritten (one copyMany call per used shard); the originals still download', async () => {
     const top = await pageFor([[ali, 'full']]);
     const root = await child(top, 'Dosyalı');

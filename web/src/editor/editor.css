@@ -1336,3 +1336,26 @@
 .ern-editor .ern-bookmark-form .form-error {
   flex-basis: 100%;
 }
+
+/* A database inside the page (Plan 5 Task 10, blocks/database.tsx): full width, its own text. */
+.ern-editor .ern-db-block {
+  width: 100%;
+  min-width: 0;
+  cursor: auto;
+  user-select: text;
+}
+/* "Tablo veritabanına çevriliyor… (200/1000)": above the toasts while a table becomes a database. */
+.ern-conversion {
+  position: fixed;
+  z-index: 2000;
+  bottom: 72px;
+  left: 50%;
+  padding: 8px 14px;
+  border-radius: var(--radius-block);
+  background: var(--toast-bg);
+  color: var(--toast-text);
+  font-size: 14px;
+  line-height: 20px;
+  box-shadow: var(--shadow-menu);
+  transform: translateX(-50%);
+}

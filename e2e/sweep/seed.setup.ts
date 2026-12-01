@@ -212,6 +212,68 @@ async function seedDatabases(owner: import('@playwright/test').Page, genel: stri
   };
 }
 
+/**
+ * Databases inside pages (Plan 5 Task 10): "Proje Özeti" with an inline database (three rows, a
+ * table view and a board view "Pano") and a linked view of Görevler; "Erişimsiz Özet" with a linked
+ * view of a database in Kapalı Ekip; "Çöp Özeti" with an inline database in the trash; "Başka
+ * Sayfa" holding Yol Haritası's own block although it lives in Proje Özeti.
+ */
+async function seedInline(owner: import('@playwright/test').Page, genel: string, closed: string, tasks: string) {
+  const page = async (title: string, icon?: string) =>
+    (await apiIn<{ page: Page }>(owner, 'POST', '/api/pages', { parent: { kind: 'teamspace', id: genel }, title, ...(icon ? { icon } : {}) })).page.id;
+  const blocks = (id: string, list: object[]) => apiIn(owner, 'PUT', `/api/pages/${id}/content`, { mode: 'replace', blocks: list });
+  const text = (t: string) => ({ type: 'paragraph', content: [{ type: 'text', text: t, styles: {} }] });
+  const link = (host: string, database: string) =>
+    apiIn<{ link: { id: string; block: string } }>(owner, 'POST', '/api/linked-views', { host, block: crypto.randomUUID(), database }).then((r) => r.link);
+
+  const summary = await page(TITLES.projectSummary, '🗺️');
+  const roadmap = await apiIn<Db>(owner, 'POST', '/api/databases', {
+    parent: { kind: 'page', id: summary },
+    title: 'Yol Haritası',
+    inline: true,
+    subpage_block: false,
+    properties: [
+      { name: 'Aşama', type: 'select', config: { options: [{ name: 'Planlandı', color: 'gray' }, { name: 'Sürüyor', color: 'blue' }, { name: 'Bitti', color: 'green' }] } },
+      { name: 'Not', type: 'rich_text' },
+    ],
+  });
+  const rm = roadmap.page.id;
+  const props = roadmap.database.schema.properties;
+  const stage = props.find((p) => p.name === 'Aşama')!;
+  const option = (name: string) => stage.config.options!.find((o) => o.name === name)!.id;
+  const note = props.find((p) => p.name === 'Not')!.id;
+  await apiIn(owner, 'POST', `/api/databases/${rm}/rows/import`, {
+    rows: [
+      ['Keşif görüşmeleri', 'Bitti', 'Beş müşteriyle konuşuldu.'],
+      ['Tasarım taslağı', 'Sürüyor', 'İlk ekranlar hazır.'],
+      ['Beta sürümü', 'Planlandı', 'Ocak sonu hedefleniyor.'],
+    ].map(([title, s, n]) => ({ title, values: { [stage.id]: option(s!), [note]: [{ type: 'text', text: n, styles: {} }] } })),
+  });
+  await apiIn(owner, 'PATCH', `/api/databases/${rm}/views`, { ops: [{ op: 'add', view: { type: 'board', name: 'Pano', group_by: { property: stage.id } } }] });
+  const tasksLink = await link(summary, tasks);
+  await blocks(summary, [
+    text('Çeyrek hedefleri ve görevler bir arada.'),
+    { type: 'database', props: { databaseId: rm, linkId: '' } },
+    text('Ekibin görevleri:'),
+    { id: tasksLink.block, type: 'database', props: { databaseId: tasks, linkId: tasksLink.id } },
+  ]);
+
+  const hidden = await apiIn<Db>(owner, 'POST', '/api/databases', { parent: { kind: 'teamspace', id: closed }, title: 'Kapalı Bütçe' });
+  const noAccess = await page(TITLES.noAccessSummary);
+  const hiddenLink = await link(noAccess, hidden.page.id);
+  await blocks(noAccess, [text('Bütçe özeti aşağıda.'), { id: hiddenLink.block, type: 'database', props: { databaseId: hidden.page.id, linkId: hiddenLink.id } }]);
+
+  const trashedSummary = await page(TITLES.trashedSummary);
+  const old = await apiIn<Db>(owner, 'POST', '/api/databases', { parent: { kind: 'page', id: trashedSummary }, title: 'Eski Liste', inline: true, subpage_block: false });
+  await blocks(trashedSummary, [text('Eski liste kaldırıldı.'), { type: 'database', props: { databaseId: old.page.id, linkId: '' } }]);
+  await apiIn(owner, 'DELETE', `/api/pages/${old.page.id}`);
+
+  const elsewhere = await page(TITLES.elsewhere);
+  await blocks(elsewhere, [text('Buraya yapıştırılan blok:'), { type: 'database', props: { databaseId: rm, linkId: '' } }]);
+
+  return { projectSummary: summary, roadmap: rm, noAccessSummary: noAccess, trashedSummary, elsewhere };
+}
+
 test('seed the sweep workspace', async ({ browser }) => {
   // "Büyük tablo" (Plan 5 Task 5): 3,000 rows in 150 calls.
   test.setTimeout(360_000);
@@ -357,8 +419,9 @@ test('seed the sweep workspace', async ({ browser }) => {
   await expect.poll(versions, { timeout: 20_000 }).toBe(2);
   const historyEmpty = await page({ kind: 'teamspace', id: genel }, TITLES.historyEmpty);
   const dbs = await seedDatabases(owner, genel, priv, memberId);
+  const inline = await seedInline(owner, genel, closed, dbs.tasks);
   const seed: Seed = {
-    clientId, redirect: REDIRECT, genel, closed, tree, child, plan, long, privatePage, shared, editor, locked, allBlocks, menus, media, history, historyEmpty, ...dbs,
+    clientId, redirect: REDIRECT, genel, closed, tree, child, plan, long, privatePage, shared, editor, locked, allBlocks, menus, media, history, historyEmpty, ...dbs, ...inline,
   };
   writeFileSync(SEED_FILE, JSON.stringify(seed, null, 2));
   await Promise.all([ctx.close(), memberCtx.close(), guestCtx.close()]);

@@ -175,6 +175,34 @@ async function databasePage(page: Page, seed: Seed, key: PageKey, rows: number) 
   await expect(page.getByTestId('db-table').locator('tbody tr')).toHaveCount(rows);
 }
 
+/**
+ * "Proje Özeti" (Plan 5 Task 10) with one of its database blocks drawn: the inline Yol Haritası
+ * (three rows) or the linked view of Görevler (its rows read).
+ */
+async function inlineBlock(page: Page, { seed }: Ctx, which: 'inline' | 'linked') {
+  await editorPage(page, seed, 'projectSummary', 'Çeyrek hedefleri');
+  const block = page.getByTestId('database-block').and(page.locator(`[data-link="${which}"]`));
+  await block.scrollIntoViewIfNeeded();
+  await expect(block.getByTestId('db-table')).toBeVisible({ timeout: 15_000 });
+  if (which === 'inline') await expect(block.getByTestId('db-table').locator('tbody tr[data-row]')).toHaveCount(3);
+  else await expect(block.getByTestId('db-table').locator('tbody tr[data-row]').first()).toBeVisible();
+  return block;
+}
+
+/** A fresh page of a two-column table (a header and two rows) with the table's block menu open. */
+async function tableMenu(page: Page, ctx: Ctx) {
+  await menusPage(page, ctx, 'Yazma satırı:');
+  const id = /\/p\/([0-9a-f-]{36})/.exec(page.url())![1]!;
+  await apiIn(page, 'PUT', `/api/pages/${id}/content`, { mode: 'replace', markdown: ['| Ad | Rol |', '| --- | --- |', '| Ayşe | Tasarım |', '| Bora | Yazılım |'].join('\n') });
+  const table = page.getByTestId('editor-body').locator('.bn-block-content[data-content-type="table"]');
+  await expect(table).toHaveCount(1);
+  await table.hover();
+  await page.locator('.bn-side-menu .ern-side-handle').click();
+  const menu = page.getByRole('dialog', { name: ctx.m.editor.blockMenu.label });
+  await expect(menu).toBeVisible();
+  return menu;
+}
+
 /** Görevler with the picker of property `name` open on its first row. */
 async function databasePicker(page: Page, { seed }: Ctx, name: string) {
   await databasePage(page, seed, 'tasks', 8);
@@ -1063,6 +1091,91 @@ export const SCREENS: Screen[] = [
     open: async (page, ctx) => {
       const panel = await databaseHistory(page, ctx, 'emptyDb', 0);
       await expect(panel.getByTestId('history-empty')).toHaveText(ctx.m.database.history.empty);
+    },
+  },
+
+  // ---- databases inside pages (Plan 5 Task 10) ----
+  { name: 'inline-database', who: 'owner', open: async (page, ctx) => void (await inlineBlock(page, ctx, 'inline')) },
+  {
+    name: 'inline-database-board',
+    who: 'owner',
+    open: async (page, ctx) => {
+      const block = await inlineBlock(page, ctx, 'inline');
+      await block.getByRole('tab', { name: 'Pano' }).click();
+      await expect(block.getByRole('tab', { name: 'Pano' })).toHaveAttribute('aria-selected', 'true');
+    },
+  },
+  {
+    name: 'linked-view',
+    who: 'owner',
+    open: async (page, ctx) => {
+      const block = await inlineBlock(page, ctx, 'linked');
+      await expect(block.getByTestId('db-embed-source')).toHaveText(`↗ ${TITLES.tasks}`);
+    },
+  },
+  {
+    name: 'linked-view-picker',
+    who: 'owner',
+    open: async (page, ctx) => {
+      await menusPage(page, ctx, 'Yazma satırı:');
+      await page.keyboard.type('/');
+      const menu = page.getByTestId('suggestion-menu');
+      await expect(menu).toBeVisible();
+      await page.keyboard.type(ctx.m.editor.slash.items.linkedView.title);
+      await expect(menu.getByRole('option').first()).toContainText(ctx.m.editor.slash.items.linkedView.title);
+      await page.keyboard.press('Enter');
+      const picker = page.getByTestId('linked-view-picker');
+      await expect(picker.getByRole('option', { name: TITLES.tasks, exact: true })).toBeVisible();
+      await expect(picker.getByRole('combobox', { name: ctx.m.database.inline.pickerSearch })).toBeFocused();
+    },
+  },
+  {
+    name: 'inline-database-no-access',
+    who: 'member',
+    open: async (page, ctx) => {
+      await editorPage(page, ctx.seed, 'noAccessSummary', 'Bütçe özeti aşağıda.');
+      const block = page.getByTestId('database-block');
+      await expect(block.getByTestId('db-no-access')).toHaveText(ctx.m.database.inline.noAccess, { timeout: 15_000 });
+      await expect(block).not.toContainText('Kapalı Bütçe');
+    },
+    // The linked view and then the database itself, both hidden from the member: answered as missing.
+    expected: [/^404 GET \/api\/linked-views\/[0-9a-f-]{36}$/, /^404 GET \/api\/databases\/[0-9a-f-]{36}$/],
+  },
+  {
+    name: 'inline-database-trashed',
+    who: 'owner',
+    open: async (page, ctx) => {
+      await editorPage(page, ctx.seed, 'trashedSummary', 'Eski liste kaldırıldı.');
+      await expect(page.getByTestId('database-block').getByTestId('db-trashed')).toHaveText(ctx.m.database.inline.trashed, { timeout: 15_000 });
+    },
+  },
+  {
+    name: 'inline-database-elsewhere',
+    who: 'owner',
+    open: async (page, ctx) => {
+      await editorPage(page, ctx.seed, 'elsewhere', 'Buraya yapıştırılan blok:');
+      const prompt = page.getByTestId('database-block').getByTestId('db-elsewhere');
+      await expect(prompt).toContainText(ctx.m.database.inline.elsewhere, { timeout: 15_000 });
+      await expect(prompt.getByRole('button', { name: ctx.m.database.inline.toLinked })).toBeVisible();
+    },
+  },
+  {
+    name: 'block-menu-turn-into-database',
+    who: 'owner',
+    open: async (page, ctx) => {
+      const menu = await tableMenu(page, ctx);
+      await expect(menu.getByRole('menuitem', { name: ctx.m.editor.blockMenu.turnIntoDatabase })).toBeVisible();
+    },
+  },
+  {
+    name: 'table-to-database-progress',
+    who: 'owner',
+    open: async (page, ctx) => {
+      const menu = await tableMenu(page, ctx);
+      // The first import is held, so the progress line stays.
+      await page.route('**/api/databases/*/rows/import', () => undefined);
+      await menu.getByRole('menuitem', { name: ctx.m.editor.blockMenu.turnIntoDatabase }).click();
+      await expect(page.getByTestId('table-conversion')).toHaveText(ctx.m.database.inline.converting(0, 2));
     },
   },
 

@@ -288,3 +288,40 @@ describe('fix round 1 (review I4, M1, M5)', () => {
     expect(await refusal(await create(ali, { host, block: crypto.randomUUID(), database: db }))).toEqual({ status: 409, code: 'page_locked' });
   });
 });
+
+describe('deleting linked views (Plan 5 Task 10, F15)', () => {
+  const del = (who: Who, id: string) => send('DELETE', `/api/linked-views/${id}`, who);
+
+  it("DELETE a linked view needs edit on the host; view → 403", async () => {
+    const { id: db } = await newDb(ali, 'Silinecek', [], [[bea, 'view']]);
+    const host = await pageFor([[ali, 'full'], [bea, 'view']], 'Ev');
+    const made = await link(ali, host, db);
+    expect(await refusal(await del(bea, made.id))).toEqual({ status: 403, code: 'forbidden' });
+    expect(await refusal(await del(can, made.id))).toEqual({ status: 404, code: 'page_not_found' });
+    expect(await e.DB.prepare('SELECT COUNT(*) AS n FROM linked_views WHERE id = ?').bind(made.id).first<number>('n')).toBe(1);
+    const res = await del(ali, made.id);
+    expect(res.status).toBe(200);
+    expect(await json(res)).toEqual({ ok: true });
+    expect(await e.DB.prepare('SELECT COUNT(*) AS n FROM linked_views WHERE id = ?').bind(made.id).first<number>('n')).toBe(0);
+    // Gone: the next DELETE (another tab, a retry) is a 404.
+    expect(await refusal(await del(ali, made.id))).toEqual({ status: 404, code: 'page_not_found' });
+  });
+
+  it("DELETE logs one 'schema' change on the host", async () => {
+    const { id: db } = await newDb(ali, 'Günlük');
+    const host = await pageFor([[ali, 'full']], 'Ev');
+    const made = await link(ali, host, db);
+    const count = () => e.DB.prepare(`SELECT COUNT(*) AS n FROM changes WHERE page_id = ? AND kind = 'schema'`).bind(host).first<number>('n');
+    const before = (await count()) ?? 0;
+    expect((await del(ali, made.id)).status).toBe(200);
+    expect(await count()).toBe(before + 1);
+  });
+
+  it('a locked host → 409 page_locked', async () => {
+    const { id: db } = await newDb(ali, 'Kilit');
+    const host = await pageFor([[ali, 'full']], 'Ev');
+    const made = await link(ali, host, db);
+    await e.DB.prepare('UPDATE pages SET locked = 1 WHERE id = ?').bind(host).run();
+    expect(await refusal(await del(ali, made.id))).toEqual({ status: 409, code: 'page_locked' });
+  });
+});

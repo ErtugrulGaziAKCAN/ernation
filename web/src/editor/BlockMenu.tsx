@@ -1,6 +1,11 @@
 import { SideMenuExtension, SuggestionMenu } from '@blocknote/core/extensions';
 import { useBlockNoteEditor, useComponentsContext, useExtension, useExtensionState } from '@blocknote/react';
-import { ChevronRight, Copy, CornerUpRight, GripVertical, Link, Palette, Plus, Repeat2, Trash2 } from 'lucide-react';
+import { ChevronRight, Copy, CornerUpRight, FileText, GripVertical, Link, Link2, Palette, Plus, Repeat2, Table2, Trash2 } from 'lucide-react';
+import { api } from '../api';
+import { errorText } from '../i18n';
+import { refreshTree, treeModel } from '../shell/tree-store';
+import { toast } from '../ui/toast';
+import { isChildOf } from './subpage-sync';
 import { useRef, useState, type KeyboardEvent, type ReactNode } from 'react';
 import { normalizeForSearch } from '@ernation/shared';
 import { useT, type Messages } from '../i18n';
@@ -14,7 +19,9 @@ import {
   duplicateBlock,
   editorHost,
   focusTextLater,
+  isRefDatabase,
   setBlockColor,
+  turnTableIntoDatabase,
   TURN_INTO,
   turnInto,
   turnIntoKeyOf,
@@ -27,7 +34,9 @@ import { currentPlatform, shortcutLabel } from './shortcuts';
 // The block menu (parity 2.8 "Blok tutamacı menüsü", 2.22): a click on a block's handle, or ⌘/,
 // opens it with "Eylem ara…" on top. Sil (Del), Çoğalt (⌘D), Dönüştür ›, Bloğa bağlantı kopyala
 // (⌥⇧L), Taşı (⌘⇧P) and Renk › (10 text colours and 10 backgrounds); a table adds its header
-// and width items. Typing in the search lists every action, turn-into type and colour that
+// and width items. Plan 5 Task 10: a table adds "Veritabanına dönüştür"; an inline database's
+// block "Tam sayfaya çevir"; a full-page database's subpage block "Satır içine çevir"; a database
+// block outside its database's page "Bağlantılı görünüme çevir". Typing in the search lists every action, turn-into type and colour that
 // matches. Each action reads the block when it runs (actions.ts). The side menu in the left
 // gutter shows "+" (on an empty line it opens the slash menu, else it adds a block below) and
 // the handle, which drags the block (with Alt/Option held, a copy stays behind).
@@ -172,6 +181,9 @@ export function BlockMenu({ editor, blockId, anchor, onClose }: { editor: AnyEdi
         ? [{ key: 'moveTo', label: t.moveTo, icon: <CornerUpRight size={16} />, hint: shortcutLabel(platform, { mod: true, shift: true, key: 'P' }), run: () => host.openMove(blockId, anchor instanceof HTMLElement ? anchor : null) }]
         : []),
   ];
+  // Database conversions (Plan 5 Task 10): a table into a database, an inline database into a full
+  // page and back, a database block outside its database's page into a linked view.
+  const extra: Action[] = editor.isEditable && host ? databaseActions(editor, block, host.pageId, t) : [];
   const turnable = canTurnInto(block);
   const colorful = hasColors(editor, block);
   const q = normalizeForSearch(query.trim());
@@ -180,6 +192,7 @@ export function BlockMenu({ editor, blockId, anchor, onClose }: { editor: AnyEdi
   const found: Action[] = q
     ? [
         ...actions,
+        ...extra,
         ...(turnable ? TURN_INTO.map((k) => ({ key: `turn-${k}`, label: turnIntoTitle(m, k), hint: t.turnInto, icon: <Repeat2 size={16} />, run: () => turnInto(editor, blockId, k) })) : []),
         ...(colorful
           ? (['default', ...COLORS] as const).flatMap((c) => [
@@ -248,6 +261,9 @@ export function BlockMenu({ editor, blockId, anchor, onClose }: { editor: AnyEdi
           {editable && turnable && (
             <SubmenuItem icon={<Repeat2 size={16} />} label={t.turnInto} open={sub?.kind === 'turnInto'} onOpen={(el) => setSub({ kind: 'turnInto', anchor: el })} />
           )}
+          {extra.map((a) => (
+            <MenuItem key={a.key} icon={a.icon} label={a.label} onSelect={done(a.run)} />
+          ))}
           <MenuItem icon={<Link size={16} />} label={t.copyLink} hint={actions[2]!.hint} onSelect={done(actions[2]!.run)} />
           {actions[3] && <MenuItem icon={<CornerUpRight size={16} />} label={t.moveTo} hint={actions[3].hint} onSelect={() => (onClose(), actions[3]!.run())} />}
           {editable && colorful && (
@@ -271,6 +287,43 @@ export function BlockMenu({ editor, blockId, anchor, onClose }: { editor: AnyEdi
       {sub?.kind === 'color' && <ColorMenu m={m} anchor={sub.anchor} block={block} onClose={() => setSub(null)} onPick={(c) => done(() => setBlockColor(editor, blockId, c))()} />}
     </Popover>
   );
+}
+
+/** Runs a database placement change (the server swaps the block in this page's body); a refusal is a toast. */
+const place = (db: string, inline: boolean) => () =>
+  void api.placeDatabase(db, inline).then(
+    () => void refreshTree(),
+    (e: unknown) => toast(errorText(e)),
+  );
+
+/** A database block outside its database's page becomes a linked view of it (its own link, F13). */
+async function toLinkedView(editor: AnyEditor, blockId: string, databaseId: string, host: string) {
+  try {
+    const link = await api.linkedViews.create({ host, block: blockId, database: databaseId });
+    if (editor.getBlock(blockId)) editor.updateBlock(blockId, { props: { linkId: link.id } } as never);
+  } catch (e) {
+    toast(errorText(e));
+  }
+}
+
+/** The block menu's database items for `block` on page `host` (Plan 5 Task 10). */
+function databaseActions(editor: AnyEditor, block: Block, host: string, t: Messages['editor']['blockMenu']): Action[] {
+  if (block.type === 'table') {
+    return [{ key: 'toDatabase', label: t.turnIntoDatabase, icon: <Table2 size={16} />, run: () => void turnTableIntoDatabase(editor, block.id) }];
+  }
+  if (isRefDatabase(block)) {
+    const db = String(block.props.databaseId);
+    return isChildOf(db, host)
+      ? [{ key: 'toPage', label: t.turnIntoPage, icon: <FileText size={16} />, run: place(db, false) }]
+      : [{ key: 'toLinked', label: t.turnIntoLinked, icon: <Link2 size={16} />, run: () => void toLinkedView(editor, block.id, db, host) }];
+  }
+  if (block.type === 'subpage') {
+    const id = String(block.props.pageId ?? '');
+    if (id && treeModel()?.byId.get(id)?.kind === 'database' && isChildOf(id, host)) {
+      return [{ key: 'toInline', label: t.turnIntoInline, icon: <Table2 size={16} />, run: place(id, true) }];
+    }
+  }
+  return [];
 }
 
 /** The gutter's "+" and handle; the handle's click opens the block menu (PageEditor draws it). */

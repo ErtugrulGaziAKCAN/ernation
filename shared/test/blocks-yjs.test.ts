@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import * as Y from 'yjs';
-import { copyFragment, FRAGMENT, hasSubpageBlock, readBlocks, removeSubpageBlocks, writeBlocks, type Block } from '../src/blocks';
+import { copyFragment, FRAGMENT, hasSubpageBlock, readBlocks, removeSubpageBlocks, swapRefBlocks, writeBlocks, type Block } from '../src/blocks';
 import { ALL_BLOCKS } from './fixtures/all-blocks';
 
 const para = (id: string, text: string): Block => ({
@@ -113,5 +113,46 @@ describe('subpage blocks in the fragment (F7: a moved page moves its block)', ()
     const blocks = readBlocks(doc);
     expect(blocks).toHaveLength(1);
     expect(blocks[0]).toMatchObject({ type: 'paragraph', content: [] });
+  });
+});
+
+describe('database ref blocks (Plan 5 Task 10, F13: an inline database block is its database)', () => {
+  const sub = (id: string, pageId: string): Block => ({ id, type: 'subpage', props: { pageId, label: 'Alt' }, children: [] });
+  const db = (id: string, databaseId: string, linkId = ''): Block => ({ id, type: 'database', props: { databaseId, linkId }, children: [] });
+
+  it('a database block with no link counts as the database\'s block; a linked one never does', () => {
+    const doc = new Y.Doc();
+    writeBlocks(doc, [para('a', 'Bir'), db('l', 'd-1', 'link-1')], 'replace');
+    expect(hasSubpageBlock(doc, 'd-1')).toBe(false);
+    writeBlocks(doc, [{ ...para('a', 'Bir'), children: [db('r', 'd-1')] }, db('l', 'd-1', 'link-1')], 'replace');
+    expect(hasSubpageBlock(doc, 'd-1')).toBe(true);
+    expect(removeSubpageBlocks(doc, 'd-1')).toBe(1);
+    expect(readBlocks(doc).map((b) => b.id)).toEqual(['a', 'l']);
+  });
+
+  it('swapRefBlocks turns every ref block of the child into the other type in one transaction, children kept, linked blocks left alone', () => {
+    const doc = new Y.Doc();
+    writeBlocks(doc, [{ ...sub('s1', 'd-1'), children: [para('k', 'Çocuk')] }, { ...para('b', 'İki'), children: [sub('s2', 'd-1')] }, db('l', 'd-1', 'link-1'), sub('o', 'p-2')], 'replace');
+    let tx = 0;
+    doc.on('afterTransaction', () => tx++);
+    expect(swapRefBlocks(doc, 'd-1', 'database', 'Görevler', 'origin')).toBe(2);
+    expect(tx).toBe(1);
+    const out = readBlocks(doc);
+    expect(out[0]).toMatchObject({ id: 's1', type: 'database', props: { databaseId: 'd-1', linkId: '' } });
+    expect(out[0]!.children.map((c) => c.id)).toEqual(['k']);
+    expect(out[1]!.children[0]).toMatchObject({ id: 's2', type: 'database', props: { databaseId: 'd-1', linkId: '' } });
+    expect(out[2]).toMatchObject({ id: 'l', type: 'database', props: { databaseId: 'd-1', linkId: 'link-1' } });
+    expect(out[3]).toMatchObject({ id: 'o', type: 'subpage' });
+    // And back: the label is the title given.
+    expect(swapRefBlocks(doc, 'd-1', 'subpage', 'Görevler')).toBe(2);
+    expect(readBlocks(doc)[0]).toMatchObject({ id: 's1', type: 'subpage', props: { pageId: 'd-1', label: 'Görevler' } });
+    expect(readBlocks(doc)[2]).toMatchObject({ id: 'l', type: 'database', props: { linkId: 'link-1' } });
+  });
+
+  it('swapRefBlocks with no ref block of the child appends one', () => {
+    const doc = new Y.Doc();
+    writeBlocks(doc, [para('a', 'Bir')], 'replace');
+    expect(swapRefBlocks(doc, 'd-1', 'database', 'Görevler')).toBe(1);
+    expect(readBlocks(doc).map((b) => [b.type, b.props.databaseId ?? null])).toEqual([['paragraph', null], ['database', 'd-1']]);
   });
 });

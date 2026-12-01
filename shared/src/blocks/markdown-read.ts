@@ -444,6 +444,10 @@ function parseBlock(p: Parser, line: Line, level: number): Block | Block[] | nul
       p.i++;
       return kids(mediaBlock(p, name as BlockType, tag.attrs));
     }
+    if (tag && name === 'database') {
+      p.i++;
+      return kids(mk(p, 'database', { databaseId: tag.attrs.id ?? '', linkId: tag.attrs.link ?? '' }));
+    }
     if (tag && (name === 'page-link' || name === 'page')) {
       p.i++;
       const b = mk(p, name === 'page' ? 'subpage' : 'pageLink', { pageId: tag.attrs.id ?? '', label: unescapeText(innerOf(t, tag.end, name)) });

@@ -11,7 +11,9 @@ import { countWrites } from './count-writes';
 import { createRows, reconcile, writeValues, type AgentWrite, type RowsCtx } from './rows';
 import { moveRows } from './moves';
 import { updateSchema, type View } from './schema-ops';
-import { createLinkedView, updateViews, type NewLink, type ViewsTarget } from './views';
+import { createLinkedView, deleteLinkedView, updateViews, type NewLink, type ViewsTarget } from './views';
+import { importRows, IMPORT_ROWS_PER_HOUR } from './import-rows';
+import { placeDatabase } from './placement';
 import type { Caller } from './stub';
 import { duplicateLimits, duplicatePages as copyPages, DUPLICATE_ROWS_PER_HOUR, DUPLICATES_PER_HOUR, type DuplicateLimits, type DuplicateStats } from '../pages/duplicate';
 import { roomTiming } from '../rooms/timing';
@@ -80,6 +82,8 @@ export class Workspace extends DurableObject {
   lastDuplicate: DuplicateStats | null = null;
   /** D1 rows a person's duplicates may write in an hour (DUPLICATE_ROWS_PER_HOUR, P4-R83 I3; tests lower it). */
   duplicateRowsPerHour = DUPLICATE_ROWS_PER_HOUR;
+  /** D1 rows a person's row imports may write in an hour (IMPORT_ROWS_PER_HOUR, Plan 5 Task 10; tests lower it). */
+  importRowsPerHour = IMPORT_ROWS_PER_HOUR;
   /** The formula steps each call may spend across its rows (FORMULA_CALL_STEPS, P4-R83; tests lower it). */
   callSteps = FORMULA_CALL_STEPS;
 
@@ -93,6 +97,31 @@ export class Workspace extends DurableObject {
     if (!ctx.storage.sql.exec<{ name: string }>('PRAGMA table_info(duplicate_log)').toArray().some((c) => c.name === 'rows')) {
       ctx.storage.sql.exec('ALTER TABLE duplicate_log ADD COLUMN rows INTEGER NOT NULL DEFAULT 0');
     }
+    // Row imports of the last hour, per person, with the D1 rows each wrote (IMPORT_ROWS_PER_HOUR).
+    ctx.storage.sql.exec('CREATE TABLE IF NOT EXISTS import_log (actor TEXT NOT NULL, at INTEGER NOT NULL, rows INTEGER NOT NULL)');
+  }
+
+  /**
+   * 429 `import_limited` once `by`'s imports of the last hour wrote importRowsPerHour D1 rows.
+   * Retry-After: when enough of them have left the hour.
+   */
+  private importRefusal(by: Caller): DbResult<never> | null {
+    const now = Date.now();
+    const log = this.ctx.storage.sql
+      .exec<{ at: number; rows: number }>('SELECT at, rows FROM import_log WHERE actor = ? AND at > ? ORDER BY at', by.id, now - HOUR_MS)
+      .toArray();
+    let rows = log.reduce((n, d) => n + d.rows, 0);
+    if (rows < this.importRowsPerHour) return null;
+    let free = now + HOUR_MS;
+    for (const d of log) {
+      rows -= d.rows;
+      if (rows < this.importRowsPerHour) {
+        free = d.at + HOUR_MS;
+        break;
+      }
+    }
+    const retry = Math.max(1, Math.ceil((free - now) / 1000));
+    return { ...refuse(429, 'import_limited'), headers: { 'Retry-After': String(retry) } };
   }
 
   /**
@@ -311,6 +340,41 @@ export class Workspace extends DurableObject {
     return this.lock(() => createLinkedView(this.d1, by, input));
   }
 
+  /** DELETE /api/linked-views/:id (views.ts): a linked view block deleted in the editor takes its row along (F15). */
+  deleteLinkedView(by: Caller, linkId: string): Promise<DbResult<string>> {
+    return this.lock(() => deleteLinkedView(this.d1, by, linkId));
+  }
+
+  /**
+   * POST /api/databases/:id/placement (placement.ts): an inline database becomes a full page or
+   * back; its ref block in the parent's body changes type through the parent's room.
+   */
+  inline(by: Caller, dbId: string, inline: boolean): Promise<DbResult<{ inline: boolean }>> {
+    return this.lock(() => placeDatabase(this.env as unknown as Env, this.d1, by, dbId, inline));
+  }
+
+  /**
+   * POST /api/databases/:id/rows/import (import-rows.ts): up to 200 rows at the end of the database
+   * (createRows' value path, one insert), counted against the person's hourly rows-written budget.
+   */
+  importRows(by: Caller, dbId: string, rows: unknown): Promise<DbResult<string>> {
+    return this.lock(async () => {
+      const limited = this.importRefusal(by);
+      if (limited) return limited;
+      const { ctx, written } = this.countingCtx();
+      const r = await importRows(ctx, by, dbId, rows);
+      if (r.ok) {
+        const now = Date.now();
+        this.ctx.storage.sql.exec('DELETE FROM import_log WHERE at <= ?', now - HOUR_MS);
+        this.ctx.storage.sql.exec('INSERT INTO import_log (actor, at, rows) VALUES (?, ?, ?)', by.id, now, written());
+      }
+      this.cache.trim(this.cache.component([dbId]));
+      this.announce(ctx);
+      await this.noteWrites(ctx, by);
+      return r;
+    });
+  }
+
   /** Databases whose recompute after a schema change failed: kept in the DO's storage and retried by the alarm. */
   private async markPending(ids: string[]): Promise<void> {
     const pending = new Set((await this.ctx.storage.get<string[]>(PENDING_KEY)) ?? []);
@@ -467,7 +531,7 @@ export class Workspace extends DurableObject {
       await this.recomputeAfter(ctx, r.value.databases, by, true);
       this.noteDuplicate(by, (stats.rowsWritten = written()));
       await this.afterWrite(ctx, by, r.value.databases);
-      return ok(`{"page":${r.value.page},"parent":${JSON.stringify(r.value.parent)}${incomplete(r.value.incomplete)}}`);
+      return ok(`{"page":${r.value.page},"parent":${JSON.stringify(r.value.parent)}${r.value.inline ? ',"inline":true' : ''}${incomplete(r.value.incomplete)}}`);
     });
   }
 

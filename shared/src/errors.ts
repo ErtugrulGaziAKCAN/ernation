@@ -189,6 +189,11 @@ export const ERRORS = {
   view_limit: 'Bir veritabanında en çok {max} görünüm olabilir.',
   views_too_large: 'Görünüm ayarları çok büyük.',
   linked_view_limit: 'Bir sayfada en çok {max} bağlantılı görünüm olabilir.',
+  // Inline databases and table → database (Plan 5 Task 10)
+  not_in_page: 'Bu veritabanı bir sayfanın içinde değil.',
+  table_too_large_for_database: 'Tablo veritabanına çevrilemeyecek kadar büyük (en çok {max} satır).',
+  import_too_large: 'Bir istekte en çok {max} satır aktarılabilir.',
+  import_limited: 'Bu saatin satır aktarma sınırına ulaştınız; biraz sonra yeniden deneyin.',
   // In-view search and row moves (shared/src/query, worker/src/databases/query.ts and moves.ts)
   group_not_writable: 'Bu gruba taşımak için “{property}” alanı elle değiştirilebilir olmalı.',
   invalid_search: 'Arama metni en çok 200 karakter olabilir.',
