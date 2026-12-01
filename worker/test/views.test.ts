@@ -162,7 +162,7 @@ describe('view reads', () => {
     expect(body.views).toHaveLength(1);
     expect(body.views[0]).toMatchObject({
       name: '', type: 'table', sub_items: 'parents_and_children', icon: null, load_limit: null, calculations: {},
-      table: { wrap: false, vertical_lines: true, frozen: 1, sub_items: 'nested' }, calendar: { date_property: pid(schema, 'Tarih'), mode: 'month', show_weekends: true }, chart: null, form: null,
+      table: { wrap: false, vertical_lines: true, frozen: 1, sub_items: 'nested', wrapped: [] }, calendar: { date_property: pid(schema, 'Tarih'), mode: 'month', show_weekends: true }, chart: null, form: null,
     });
   });
 

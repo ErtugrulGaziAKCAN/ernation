@@ -134,6 +134,8 @@ export type QueryOptions = {
   max_sub_groups?: number;
   /** With a sub-group: each group's `cells` (a stacked chart's segments, Plan 5 Task 7). */
   cells?: boolean;
+  /** Sub-items "Kapalı" (a table's `table.sub_items` off, Plan 5 Task 5): only top-level rows, so counts, calculations and paging are of what the view shows. */
+  top_level?: boolean;
 };
 
 /** In-view search text, in characters. */

@@ -49,16 +49,20 @@ export function dropTarget(
     path = over.path;
     afterIndex = overIndex - 1;
   }
-  // The row before the drop place in the same group, the dragged row left out (a header or a placeholder: none).
-  const rowBefore = (from: number, skip: string): string | null => {
+  // The row before the drop place in the same group, the dragged row left out: null at the group's
+  // start (its header, the list's top); undefined beside rows not loaded yet (a placeholder), whose
+  // neighbours are unknown, so no drop there (Task 5 review I4: never "first of the database").
+  const rowBefore = (from: number, skip: string): string | null | undefined => {
     for (let i = from; i >= 0; i--) {
       const it = items[i]!;
+      if (it.kind === 'placeholder' && it.path === path) return undefined;
       if (it.kind !== 'row' || it.path !== path) return null;
       if (it.row.id !== skip) return it.row.id;
     }
     return null;
   };
   const after = rowBefore(afterIndex, drag.id);
+  if (after === undefined) return null;
   const { group, sub } = keysOf(path);
   const out: Drop = { after };
   if (view.group && group !== null && group !== (drag.group ?? '')) out.group = { property: view.group, from: drag.group ?? '', to: group };

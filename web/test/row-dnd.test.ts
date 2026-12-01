@@ -47,4 +47,16 @@ describe('dropTarget', () => {
     // Within its own group: no group change.
     expect(dropTarget(items, 2, 25, 33, { id: 'a', group: 'x' }, { sorted: false, group: 'durum' })).toEqual({ after: 'b' });
   });
+
+  it('a drop beside rows not loaded yet has no known neighbour: refused, never the top of the database (review I4)', () => {
+    // After ⌘↓: r0, r1, a gap of 2,897 placeholders, then the last page r2899…r2901.
+    const rows = [row('r0'), row('r1'), row('r2899'), row('r2900'), row('r2901')];
+    const items = flatten({ rows, gap: { at: 2, size: 2897 }, total: 2902 }, null, new Set());
+    const firstTail = items.findIndex((i) => i.kind === 'row' && i.row.id === 'r2899');
+    expect(dropTarget(items, firstTail, 5, 33, { id: 'r2901' }, { sorted: false })).toBeNull();
+    // Its lower half has a known neighbour: after r2899.
+    expect(dropTarget(items, firstTail, 25, 33, { id: 'r2901' }, { sorted: false })).toEqual({ after: 'r2899' });
+    // A placeholder itself takes no drop either.
+    expect(dropTarget(items, 3, 10, 33, { id: 'r2901' }, { sorted: false })).toBeNull();
+  });
 });

@@ -36,7 +36,7 @@ export function baseView(type: ViewType, schema: Schema, opts: { id: string; nam
     id: opts.id, name: opts.name, type, filter: null, sorts: [], group_by: null, sub_group_by: null, sub_items: 'parents_and_children',
     hidden: [], widths: {}, order: [], open_in: 'side',
     icon: null, load_limit: null, calculations: {}, group_settings: defaultGroupSettings(), sub_group_settings: defaultGroupSettings(),
-    table: { wrap: false, vertical_lines: true, frozen: 1, sub_items: 'nested' },
+    table: { wrap: false, vertical_lines: true, frozen: 1, sub_items: 'nested', wrapped: [] },
     board: { preview: 'cover', files_property: null, size: 'medium', fit_image: false, column_calc: { fn: 'count', property: 'title' } },
     gallery: { preview: 'content', files_property: null, size: 'medium', fit_image: false, show_title: true },
     calendar: { date_property: firstDateProperty(schema), mode: 'month', show_weekends: true },
