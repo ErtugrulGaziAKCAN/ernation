@@ -11,6 +11,8 @@ vi.mock('../src/ui/toast', () => ({ toast: vi.fn() }));
 vi.mock('../src/theme', () => ({ resolvedTheme: vi.fn(), setTheme: vi.fn() }));
 
 const { duplicatePage } = await import('../src/shell/actions');
+const { toast } = await import('../src/ui/toast');
+const { messages } = await import('../src/i18n');
 
 const PAGE = '11111111-1111-4111-8111-111111111111';
 const COPY = '22222222-2222-4222-8222-222222222222';
@@ -28,5 +30,12 @@ describe('duplicatePage in flight', () => {
     api.duplicatePage.mockResolvedValue({ id: COPY, title: 'Kopya', icon: null });
     await duplicatePage(PAGE);
     expect(api.duplicatePage).toHaveBeenCalledTimes(2);
+    expect(toast).not.toHaveBeenCalledWith(messages().rowMenu.duplicateIncomplete);
+  });
+
+  it('a copy whose bodies still point at the original says so (P4-R83 m4)', async () => {
+    api.duplicatePage.mockResolvedValue({ id: COPY, title: 'Kopya', icon: null, rewrite_incomplete: true });
+    await duplicatePage(PAGE);
+    expect(toast).toHaveBeenCalledWith(messages().rowMenu.duplicateIncomplete);
   });
 });

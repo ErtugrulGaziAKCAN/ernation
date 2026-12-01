@@ -129,6 +129,7 @@ export const tr = {
     trashed: 'Sayfa çöp kutusuna taşındı.',
     undo: 'Geri al',
     duplicating: 'Çoğaltılıyor…',
+    duplicateIncomplete: 'Kopya oluşturuldu, ama bazı alt sayfa bağlantıları ve dosyalar hâlâ aslını gösteriyor.',
   },
   move: {
     title: 'Taşı',

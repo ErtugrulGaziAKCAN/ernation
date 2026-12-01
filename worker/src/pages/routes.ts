@@ -85,7 +85,7 @@ pages.post('/:id/duplicate', async (c) => {
   if (typeof subpageBlock !== 'boolean') fail(400, 'invalid_request');
   const out = JSON.parse(unwrap(await workspace(c.env).duplicatePages(callerOf(me), c.req.param('id')))) as DuplicateAnswer;
   if (subpageBlock) appendCopyBlock(c.env, (p) => c.executionCtx.waitUntil(p), out, me.id);
-  return c.json({ page: out.page }, 201);
+  return c.json({ page: out.page, ...(out.rewrite_incomplete ? { rewrite_incomplete: true } : {}) }, 201);
 });
 
 

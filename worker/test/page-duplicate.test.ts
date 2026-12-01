@@ -384,6 +384,47 @@ describe('duplicating a page (P4-R7)', () => {
     }
   });
 
+  it('a body rewrite that fails after the copy is written says so: rewrite_incomplete (P4-R83 m4)', async () => {
+    const top = await pageFor([[ali, 'full']]);
+    const root = await child(top, 'Yarım kalan');
+    const kid = await child(root, 'Çocuk');
+    await setBody(root, [sub(kid, 'Çocuk')]);
+    const answer = await runInDurableObject(ws(), async (inst: Workspace) => {
+      const own = inst as unknown as { env: Env };
+      const real = own.env;
+      const failing = new Set<D1PreparedStatement>();
+      // The rewrite's body read fails, as a D1 error would.
+      const db = new Proxy(real.DB, {
+        get(t, prop) {
+          if (prop === 'prepare') {
+            return (sql: string) => {
+              const st = t.prepare(sql);
+              if (!sql.includes('SELECT id, content_json FROM pages')) return st;
+              const bind = st.bind.bind(st);
+              return Object.assign(st, { bind: (...v: unknown[]) => { const b = bind(...v); failing.add(b); return b; } });
+            };
+          }
+          if (prop === 'batch') return async (list: D1PreparedStatement[]) => { if (list.some((x) => failing.has(x))) throw new Error('D1 is down'); return t.batch(list); };
+          const v = Reflect.get(t, prop);
+          return typeof v === 'function' ? v.bind(t) : v;
+        },
+      });
+      own.env = { ...real, DB: db };
+      try {
+        const r = await inst.duplicatePages({ id: ali.id, role: ali.role }, root);
+        return r.ok ? JSON.parse(r.value) : r;
+      } finally {
+        own.env = real;
+      }
+    });
+    expect(answer).toMatchObject({ rewrite_incomplete: true, page: { title: 'Yarım kalan' } });
+    // The copy stands; its body still points at the original's child.
+    expect(JSON.stringify(await blocksOf(answer.page.id))).toContain(kid);
+    // A normal copy says nothing.
+    const fine = await duplicate(root, ali, { subpage_block: false });
+    expect(await json(fine)).not.toHaveProperty('rewrite_incomplete');
+  });
+
   it('a sub-page the caller cannot see is not copied and its title is nowhere in the response', async () => {
     const top = await pageFor([[ali, 'full'], [bea, 'full']]);
     const root = await child(top, 'Karışık', bea);

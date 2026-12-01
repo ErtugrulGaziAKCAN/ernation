@@ -125,6 +125,7 @@ async function duplicateSubpage(editor: AnyEditor, blockId: string, pageId: stri
   const inParent = isChildOf(pageId, editorHost(editor)?.pageId);
   try {
     const page = await api.duplicatePage(pageId, inParent ? { subpage_block: false } : {});
+    if (page.rewrite_incomplete) toast(messages().rowMenu.duplicateIncomplete);
     const block = { type: inParent ? 'subpage' : 'pageLink', props: { pageId: page.id, label: page.title } };
     if (editor.getBlock(blockId)) editor.insertBlocks([block as never], blockId, 'after');
     else editor.insertBlocks([block as never], editor.document[editor.document.length - 1]!, 'after');

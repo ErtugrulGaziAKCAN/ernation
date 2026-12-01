@@ -309,6 +309,7 @@ export const en: Messages = {
     trashed: 'Page moved to Trash.',
     undo: 'Undo',
     duplicating: 'Duplicating…',
+    duplicateIncomplete: 'Copy made, but some subpage links and files still point at the original.',
   },
   move: {
     title: 'Move to',

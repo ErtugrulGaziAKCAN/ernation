@@ -89,7 +89,7 @@ export async function duplicateRow(
   by: Caller,
   rowId: string,
   opts: { dbId?: string; limits: DuplicateLimits; stats?: DuplicateStats },
-): Promise<DbResult<{ page: string; db: string }>> {
+): Promise<DbResult<{ page: string; db: string; incomplete: boolean }>> {
   const { d1, store } = ctx;
   if (!UUID.test(rowId)) return refuse(404, 'page_not_found');
   const cached = store.findRow(rowId);
@@ -240,8 +240,8 @@ export async function duplicateRow(
     return out;
   }
   // Written: the bodies that name copied children or files follow, chunked (P4-R73 I3).
-  await rewriteAfter(d1, rewrite.map((x) => ({ ...x, to: map.get(x.id)! })), (to, json) => rewriteBody(json, map, (url) => files.url(to, url)), limits.readBytes, opts.stats);
-  return ok({ page: out.value.pages[0] ?? 'null', db: dbId });
+  const rewritten = await rewriteAfter(d1, rewrite.map((x) => ({ ...x, to: map.get(x.id)! })), (to, json) => rewriteBody(json, map, (url) => files.url(to, url)), limits.readBytes, opts.stats);
+  return ok({ page: out.value.pages[0] ?? 'null', db: dbId, incomplete: !rewritten });
 }
 
 /**

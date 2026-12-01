@@ -38,6 +38,8 @@ const PENDING_AT_KEY = 'pending_recompute_at';
 const RETRY_FIRST_MS = 30_000;
 const RETRY_MAX_MS = 15 * 60_000;
 const HOUR_MS = 3_600_000;
+/** The JSON member a duplicate's answer gains when copied bodies still point at the original (P4-R83 m4). */
+const incomplete = (yes: boolean) => (yes ? ',"rewrite_incomplete":true' : '');
 /** Failed alarm retries before the DO stops retrying; the recompute stays pending until the next schema change (P4-R61 N4). */
 export const RETRY_MAX_TRIES = 8;
 
@@ -426,13 +428,13 @@ export class Workspace extends DurableObject {
         const out = await duplicateRow(ctx, this.env as unknown as Env, by, rootId, { limits: this.duplicateLimits, stats });
         if (out.ok) this.noteDuplicate(by, (stats.rowsWritten = written()));
         await this.afterWrite(ctx, by);
-        return out.ok ? ok(`{"page":${out.value.page},"parent":${JSON.stringify({ kind: 'database', id: out.value.db })}}`) : out;
+        return out.ok ? ok(`{"page":${out.value.page},"parent":${JSON.stringify({ kind: 'database', id: out.value.db })}${incomplete(out.value.incomplete)}}`) : out;
       }
       if (!r.ok) return r;
       await this.recomputeAfter(ctx, r.value.databases, by, true);
       this.noteDuplicate(by, (stats.rowsWritten = written()));
       await this.afterWrite(ctx, by, r.value.databases);
-      return ok(`{"page":${r.value.page},"parent":${JSON.stringify(r.value.parent)}}`);
+      return ok(`{"page":${r.value.page},"parent":${JSON.stringify(r.value.parent)}${incomplete(r.value.incomplete)}}`);
     });
   }
 
@@ -447,7 +449,7 @@ export class Workspace extends DurableObject {
       const r = await duplicateRow(ctx, this.env as unknown as Env, by, rowId, { dbId, limits: this.duplicateLimits, stats });
       if (r.ok) this.noteDuplicate(by, (stats.rowsWritten = written()));
       await this.afterWrite(ctx, by);
-      return r.ok ? ok(`{"page":${r.value.page}}`) : r;
+      return r.ok ? ok(`{"page":${r.value.page}${incomplete(r.value.incomplete)}}`) : r;
     });
   }
 

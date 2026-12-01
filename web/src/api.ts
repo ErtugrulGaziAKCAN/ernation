@@ -242,8 +242,11 @@ export const api = {
   movePage: (id: string, parent: ParentRef, after?: After) =>
     request<{ page: PageFull }>('POST', `/api/pages/${id}/move`, after === undefined ? { parent } : { parent, after }).then((r) => r.page),
   /** A copy of the page right after it (body, sub-pages, child databases, files); `subpage_block: false` when the caller writes the parent's block itself. */
+  /** `rewrite_incomplete`: some copied bodies still point at the original's sub-pages and files (P4-R83 m4). */
   duplicatePage: (id: string, opts: { subpage_block?: boolean } = {}) =>
-    request<{ page: PageFull }>('POST', `/api/pages/${id}/duplicate`, opts).then((r) => r.page),
+    request<{ page: PageFull; rewrite_incomplete?: true }>('POST', `/api/pages/${id}/duplicate`, opts).then(
+      (r): PageFull & { rewrite_incomplete?: true } => (r.rewrite_incomplete ? { ...r.page, rewrite_incomplete: true } : r.page),
+    ),
   trashPage: (id: string) => request<unknown>('DELETE', `/api/pages/${id}`),
   restorePage: (id: string) => request<unknown>('POST', `/api/pages/${id}/restore`, {}),
   trash: () => request<{ pages: TrashPage[] }>('GET', '/api/trash').then((r) => r.pages),

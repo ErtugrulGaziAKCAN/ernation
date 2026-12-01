@@ -429,7 +429,8 @@ export function bodyStatements(d1: D1Database, bodies: Map<string, { json: strin
  * are read in reads of at most `readBytes` of JSON, rewritten (`rewriteBody`) and written back, one
  * read at a time, so at most DUPLICATE_HELD_BYTES of body text is held; each read's write rides in
  * the batch of the next read. `items`: source page, its copy, its JSON size. A failure leaves the
- * rest pointing at the originals (links that still work) and is logged; the duplicate stands.
+ * rest pointing at the originals (links that still work) and is logged; the duplicate stands, and
+ * the answer says so (false; P4-R83 m4: their files break once the original is purged).
  */
 export async function rewriteAfter(
   d1: D1Database,
@@ -437,7 +438,7 @@ export async function rewriteAfter(
   rewrite: (to: string, json: string | null) => { json: string; md: string } | null,
   readBytes: number,
   stats?: DuplicateStats,
-): Promise<void> {
+): Promise<boolean> {
   const groups = groupsOf(items, readBytes);
   const read = (g: { id: string }[]) =>
     // Only a body that (still) holds a subpage block or a file address leaves D1.
@@ -456,8 +457,10 @@ export async function rewriteAfter(
       pending = bodyStatements(d1, out, '1');
     }
     if (pending.length) await d1.batch(pending);
+    return true;
   } catch (e) {
     console.error(JSON.stringify({ event: 'DUPLICATE_REWRITE_INCOMPLETE', pages: items.map((x) => x.to), error: String(e) }));
+    return false;
   }
 }
 
@@ -584,8 +587,11 @@ export const copyPagesSql = (where: string) => `INSERT INTO pages (id, parent_id
     s.under_row, s.unique_num, CASE WHEN s.kind = 'row' THEN ?3 END, CASE WHEN s.kind = 'row' THEN 1 ELSE 0 END
   FROM json_each(?1) j JOIN pages s ON s.id = j.key WHERE ${where}`;
 
-/** What Workspace.duplicatePages answers (JSON): the copy, and where it is. */
-export type DuplicateAnswer = { page: { id: string; title: string; kind: string }; parent: { kind: string; id: string } };
+/**
+ * What Workspace.duplicatePages answers (JSON): the copy, and where it is; `rewrite_incomplete`
+ * when some copied bodies still point at the original's sub-pages and files (P4-R83 m4).
+ */
+export type DuplicateAnswer = { page: { id: string; title: string; kind: string }; parent: { kind: string; id: string }; rewrite_incomplete?: true };
 
 /** A copy under a page shows in that page's body as a subpage block (run after the response), as a new page does. */
 export function appendCopyBlock(env: Env, later: (p: Promise<unknown>) => void, out: DuplicateAnswer, actor: string): void {
@@ -594,7 +600,7 @@ export function appendCopyBlock(env: Env, later: (p: Promise<unknown>) => void, 
   }
 }
 
-export type DuplicateOut = { page: string; kind: string; parent: { kind: string; id: string }; databases: string[] };
+export type DuplicateOut = { page: string; kind: string; parent: { kind: string; id: string }; databases: string[]; incomplete: boolean };
 
 /**
  * Workspace.duplicatePages: a copy of page or database `rootId` (see the header). `title`: another
@@ -764,8 +770,8 @@ export async function duplicatePages(
   }
   // Written: bodies follow (chunked, P4-R73 I3), then the DO computes the new databases'
   // formulas and rollups (a failure there is a pending recompute, never a refusal: P4-R73 I2).
-  await rewriteAfter(d1, rewrite.map((p) => ({ id: p.id, to: map.get(p.id)!, bytes: p.json_bytes })), (to, json) => rewriteBody(json, map, (url) => files.url(to, url)), limits.readBytes, opts.stats);
+  const complete = await rewriteAfter(d1, rewrite.map((p) => ({ id: p.id, to: map.get(p.id)!, bytes: p.json_bytes })), (to, json) => rewriteBody(json, map, (url) => files.url(to, url)), limits.readBytes, opts.stats);
   const newDbs = dbIds.map((id) => map.get(id)!);
   for (const id of dbIds) store.setTargets(map.get(id)!, copySchema(schemas.get(id) ?? { properties: [], sub_items: null }, id, map.get(id)!));
-  return ok({ page, kind: root.kind, parent: { kind: root.parent_kind, id: root.parent_id }, databases: newDbs });
+  return ok({ page, kind: root.kind, parent: { kind: root.parent_kind, id: root.parent_id }, databases: newDbs, incomplete: !complete });
 }

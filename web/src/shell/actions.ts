@@ -81,6 +81,7 @@ export async function duplicatePage(id: string, opts: { open?: boolean } = {}) {
   toast(messages().rowMenu.duplicating);
   try {
     const page = await api.duplicatePage(id);
+    if (page.rewrite_incomplete) toast(messages().rowMenu.duplicateIncomplete);
     await refreshTree();
     if (opts.open) openPage(page.id, { title: page.title, icon: page.icon });
     else requestAnimationFrame(() => document.querySelector<HTMLElement>(`[data-testid="sidebar"] [data-page-id="${page.id}"] > [role="treeitem"]`)?.focus());
