@@ -249,9 +249,17 @@ test('options: add, colour, drag to reorder; the table sorts tags in the new ord
   await owner.keyboard.press('Escape');
   expect((await options()).find((o) => o.name === 'Yüksek')!.color).toBe('red');
 
-  // Drag "Yüksek" onto the top half of "Düşük": it goes first.
+  // Drag "Yüksek" onto the top half of "Düşük": it goes first. The option menu closes first
+  // (it can still cover the rows while it animates out), and the drag moves in steps so the
+  // drop target sees every pointer event on a slow runner.
+  await expect(optionMenu).toBeHidden();
+  const from = await editor.locator('.db-opt-row[data-option="Yüksek"]').boundingBox();
+  const to = await editor.locator('.db-opt-row[data-option="Düşük"]').boundingBox();
   done = schemaSaved(db.page.id);
-  await editor.locator('.db-opt-row[data-option="Yüksek"]').dragTo(editor.locator('.db-opt-row[data-option="Düşük"]'), { targetPosition: { x: 40, y: 3 } });
+  await owner.mouse.move(from!.x + 40, from!.y + from!.height / 2);
+  await owner.mouse.down();
+  await owner.mouse.move(to!.x + 40, to!.y + 3, { steps: 12 });
+  await owner.mouse.up();
   await done;
   await expect(editor.locator('.db-opt-row')).toHaveText(['Yüksek', 'Düşük', 'Orta']);
   expect((await options()).map((o) => o.name)).toEqual(['Yüksek', 'Düşük', 'Orta']);
