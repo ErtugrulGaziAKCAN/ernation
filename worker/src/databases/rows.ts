@@ -67,7 +67,7 @@ export type RowOut = {
 
 /** Rows in one create call. */
 export const MAX_ROWS = 20;
-const EDIT_CONTENT = rankOf('edit_content');
+export const EDIT_CONTENT = rankOf('edit_content');
 /** Account names are read again after this long (formulas' name()/email()). */
 export const USERS_TTL_MS = 5 * 60_000;
 
@@ -158,7 +158,7 @@ function presentAgent(
 }
 
 /** The rows a write answers with, as the writer may see them. */
-function present(
+export function present(
   ctx: RowsCtx,
   by: Caller,
   db: DbCache,
@@ -188,7 +188,7 @@ class Refused extends Error {
     super(result.code);
   }
 }
-const stop = (result: ReturnType<typeof refuse>): never => {
+export const stop = (result: ReturnType<typeof refuse>): never => {
   throw new Refused(result);
 };
 
@@ -263,7 +263,7 @@ export async function read(ctx: RowsCtx, by: Caller, pageId: string, seed: strin
  * ACL) needs ranks nobody predicted: then even a warm write's answer costs a third D1 call
  * (presentRows' `vis.load`). It stays correctly masked; only the cost differs (Task 7 N1).
  */
-function answerAcls(store: DbCacheStore, rows: { row: CachedRow; schema: Schema }[], refIds: string[], own: string | undefined): string[] {
+export function answerAcls(store: DbCacheStore, rows: { row: CachedRow; schema: Schema }[], refIds: string[], own: string | undefined): string[] {
   const out = new Set<string>();
   for (const { row, schema } of rows) for (const a of aclsOf(store, schema, [row])) out.add(a);
   for (const id of refIds) {
@@ -279,7 +279,7 @@ function answerAcls(store: DbCacheStore, rows: { row: CachedRow; schema: Schema 
  * (answerAcls' rows and referenced pages; P4-R67): which of them the writer may list rides in the
  * write's read batch. A value that reads a new email after the write is looked up when presented.
  */
-function answerPeople(store: DbCacheStore, rows: CachedRow[], refIds: string[]): string[] {
+export function answerPeople(store: DbCacheStore, rows: CachedRow[], refIds: string[]): string[] {
   const out = emailsReadOf(store, rows);
   for (const id of refIds) {
     const f = store.findRow(id);
@@ -289,7 +289,7 @@ function answerPeople(store: DbCacheStore, rows: CachedRow[], refIds: string[]):
 }
 
 /** The ranks an answer's masking reuses: the read batch's lookup, then each referenced page's own rank. */
-function knownRanks(ranks: Map<string, number>, refs: Refs): Map<string, number> {
+export function knownRanks(ranks: Map<string, number>, refs: Refs): Map<string, number> {
   const out = new Map(ranks);
   for (const p of refs.pages.values()) if (!out.has(p.acl_id)) out.set(p.acl_id, p.r);
   return out;
@@ -374,7 +374,7 @@ export type Txn = {
 };
 
 /** A working copy of a database's schema for one write: options a value creates join it once. */
-class SchemaDraft {
+export class SchemaDraft {
   schema: Schema;
   changed = false;
   constructor(readonly db: DbCache) {
@@ -393,7 +393,7 @@ class SchemaDraft {
   }
 }
 
-type Refs = { pages: Map<string, PageRef>; users: Set<string>; accounts: { id: string; name: string; email: string }[]; addresses: Map<string, string> };
+export type Refs = { pages: Map<string, PageRef>; users: Set<string>; accounts: { id: string; name: string; email: string }[]; addresses: Map<string, string> };
 
 /** A property by its name: the exact name, else the one name equal ignoring case (as query.ts reads names). */
 function propByName(schema: Schema, name: string): PropertyDef | undefined {
@@ -460,7 +460,7 @@ type Convert = (prop: PropertyDef, raw: unknown, refs: Refs, current: unknown) =
  * with the write) or when they are already in that cell before the write (P4-R65/P4-R66: every
  * client, REST, MCP and the web, follows the same rule); anyone else answers as an unknown id.
  */
-const storedValue: Convert = (prop, raw, refs, current) =>
+export const storedValue: Convert = (prop, raw, refs, current) =>
   normalizeValue(prop, raw, { newId: randomId, isUser: (id) => refs.users.has(id) || (Array.isArray(current) && current.includes(id)) });
 
 /**
@@ -488,7 +488,7 @@ const agentValue =
  * the relation's database the writer can see (`relation_target_not_found`); targets the writer
  * cannot see stay (they never saw them); `limit: 1` keeps the last id.
  */
-function applyValues(
+export function applyValues(
   draft: SchemaDraft,
   row: { values: Record<string, unknown>; title: string },
   input: Record<string, unknown>,
@@ -639,7 +639,7 @@ export async function stageMirrors(
   }
 }
 
-function catching<T>(fn: () => DbResult<T> | Promise<DbResult<T>>): Promise<DbResult<T>> {
+export function catching<T>(fn: () => DbResult<T> | Promise<DbResult<T>>): Promise<DbResult<T>> {
   return Promise.resolve()
     .then(fn)
     .catch((e) => {
@@ -758,7 +758,7 @@ export function createRows(ctx: RowsCtx, by: Caller, dbId: string, raw: unknown,
  * write replaces) with the caller's rank on each, and which referenced ids are active accounts.
  * Always two statements (an empty list reads nothing).
  */
-function refStatements(
+export function refStatements(
   d1: D1Database,
   by: Caller,
   ids: string[],
@@ -790,7 +790,7 @@ function refStatements(
   ];
 }
 
-function refsOf(res: D1Result[]): Refs {
+export function refsOf(res: D1Result[]): Refs {
   const accounts = (res[1]?.results ?? []) as { id: string; name: string; email: string }[];
   const pages = new Map(((res[0]?.results ?? []) as PageRef[]).map((p) => [p.id, p]));
   const addresses = new Map<string, string>();
@@ -932,7 +932,8 @@ type CommitOut = { pages: string[] };
  *   checks the mark;
  * - databases with formulas whose related databases moved: their `synced` only;
  * - new rows (one INSERT … SELECT FROM json_each per database), value rows (one UPDATE per ≤ 1.5 MB,
- *   `dbv` = the new version), computed-only rows (one UPDATE per ≤ 1.5 MB, `dbv` untouched);
+ *   `dbv` = the new version; moved rows, moves.ts, in UPDATEs of their own that also write the
+ *   position), computed-only rows (one UPDATE per ≤ 1.5 MB, `dbv` untouched);
  * - the change log: `row` per row whose values changed, one `computed` per database with
  *   computed-only rows, one `schema` per database with new options (P4-R20); meta.seq is left
  *   alone (P4-R83 I5: no kind here is in the sidebar);
@@ -1063,6 +1064,12 @@ export async function commit(ctx: RowsCtx, txn: Txn, changed: Map<string, Set<st
     const update = (s: Staged): [string, unknown] => {
       const before = store.get(db)?.rows.get(s.row.id);
       const out: Record<string, unknown> = { p: s.row.values };
+      // A moved row (moves.ts): its new position; a move that changed no value keeps the row's
+      // edit stamps (`k`), so reordering never turns someone's open property edit into a conflict.
+      if (moved(s)) {
+        out.o = s.row.position;
+        if (!s.title && JSON.stringify(before!.values) === JSON.stringify(s.row.values)) out.k = 1;
+      }
       if (s.title) {
         out.t = s.row.title;
         out.s = normalizeForSearch(s.row.title);
@@ -1070,9 +1077,26 @@ export async function commit(ctx: RowsCtx, txn: Txn, changed: Map<string, Set<st
       if (before && JSON.stringify(store.storedComputed(before)) !== JSON.stringify(s.row.computed)) out.c = s.row.computed;
       return [s.row.id, out];
     };
-    // Live rows, and rows in the trash whose relation list a mirror changed (P4-R60 I3).
-    for (const [rows, live] of [[list.filter((s) => !s.insert && !s.trashed), true], [list.filter((s) => s.trashed), false]] as const) {
+    const moved = (s: Staged) => {
+      const before = store.get(db)?.rows.get(s.row.id);
+      return before !== undefined && s.row.position !== before.position;
+    };
+    // Live rows, and rows in the trash whose relation list a mirror changed (P4-R60 I3). Moved rows
+    // get a statement of their own: a column in SET is written even when it keeps its value, and
+    // `position` is indexed, so the other writes keep the statement that leaves it alone.
+    const live = list.filter((s) => !s.insert && !s.trashed);
+    for (const [rows, alive, move] of [
+      [live.filter((s) => !moved(s)), true, false],
+      [live.filter(moved), true, true],
+      [list.filter((s) => s.trashed), false, false],
+    ] as const) {
       for (const chunk of chunks(rows.map(update))) {
+        const stamps = move
+          ? `position = j.value ->> '$.o',
+               edited_at = CASE WHEN json_type(j.value, '$.k') IS NULL THEN ?6 ELSE edited_at END,
+               edited_by = CASE WHEN json_type(j.value, '$.k') IS NULL THEN ?2 ELSE edited_by END,
+               props_edited_at = CASE WHEN json_type(j.value, '$.k') IS NULL THEN ?6 ELSE props_edited_at END,`
+          : 'edited_at = ?6, edited_by = ?2, props_edited_at = ?6,';
         stmts.push(
           stmt(
             `UPDATE pages SET
@@ -1080,10 +1104,10 @@ export async function commit(ctx: RowsCtx, txn: Txn, changed: Map<string, Set<st
                title = CASE WHEN json_type(j.value, '$.t') IS NULL THEN title ELSE j.value ->> '$.t' END,
                search_title = CASE WHEN json_type(j.value, '$.s') IS NULL THEN search_title ELSE j.value ->> '$.s' END,
                computed = CASE WHEN json_type(j.value, '$.c') IS NULL THEN computed ELSE json_extract(j.value, '$.c') END,
-               edited_at = ?6, edited_by = ?2, props_edited_at = ?6,
+               ${stamps}
                dbv = (SELECT version FROM databases WHERE page_id = ?7)
              FROM json_each(?5) j WHERE pages.id = j.key AND +pages.parent_id = ?7 AND +pages.kind = 'row'
-               AND ${live ? '+pages.trashed_at IS NULL' : '+pages.trashed_at IS NOT NULL'} AND ${MARK}`,
+               AND ${alive ? '+pages.trashed_at IS NULL' : '+pages.trashed_at IS NOT NULL'} AND ${MARK}`,
             chunk, txn.now, db,
           ),
         );

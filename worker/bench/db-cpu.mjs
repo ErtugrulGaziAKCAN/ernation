@@ -16,7 +16,9 @@
 // And the Worker's CPU for POST /api/databases/:id/query with the DO call stubbed (it returns a
 // recorded 100-row answer): the Worker passes the DO's JSON text through without parsing it.
 // Plan 5 Task 1 adds view writes: the DO's PATCH views, the Worker's PATCH views (DO stubbed) and
-// GET /api/linked-views/:id (D1 only).
+// GET /api/linked-views/:id (D1 only). Task 2 adds a board query (search, 3 calculations, a status
+// group, 25 rows per column), a 500-row ids query, 50-row moves in the DO and the Worker's move and
+// linked-view query routes (DO stubbed).
 //
 // Usage: node worker/bench/db-cpu.mjs [--runs 10]
 import { build } from 'esbuild';
@@ -294,4 +296,60 @@ for (let i = 0; i < Math.max(RUNS, 30); i++) {
 }
 const wl = median(samples.map((s) => s.ms));
 report('Worker: GET /api/linked-views/:id (no DO; 10 + 10 views)', samples, `estimate on Workers ${(wl + samples[0].d1).toFixed(1)} ms`);
+
+// Query additions (Plan 5 Task 2): in-view search, 3 calculations over the whole kept set and per
+// group, a status board's first 25 rows per column; a 500-row ids read; 50 row moves.
+const boardInput = {
+  ...input, search: 'görev 1', per_group: 25, page_size: 100,
+  calculations: { title: 'count', [pid(gs, 'Puan').id]: 'sum', [formula]: 'average' },
+};
+const board = await measure(() => inst.query(caller, gorevler, boardInput, { level: 'full' }));
+const boardAnswer = JSON.parse(board.r.value);
+if (!boardAnswer.calculations?.title || boardAnswer.groups.length !== 3 || boardAnswer.rows.length !== 75) throw new Error(`unexpected board answer: ${boardAnswer.rows.length} rows`);
+samples = [];
+for (let i = 0; i < RUNS; i++) samples.push(await measure(() => inst.query(caller, gorevler, boardInput, { level: 'full' })));
+report('DO: warm query (search + 3 calculations + status group, per_group 25)', samples, `kept ${boardAnswer.total} of ${ROWS}`);
+const someIds = sql.prepare(`SELECT id FROM pages WHERE parent_id = ? AND kind = 'row' ORDER BY id LIMIT 500`).all(gorevler).map((r) => r.id);
+samples = [];
+for (let i = 0; i < RUNS; i++) {
+  samples.push(await measure(async () => {
+    const r = await inst.query(caller, gorevler, { ids: someIds, tz: 'Europe/Istanbul', locale: 'tr' }, { level: 'full' });
+    if (JSON.parse(r.value).rows.length !== 500) throw new Error('ids: not 500 rows');
+    return r;
+  }));
+}
+report('DO: ids query (500 rows in one answer)', samples);
+const movers = someIds.slice(0, 50);
+const moves = movers.map((id, i) => ({ id, after: i === 0 ? someIds[100] : movers[i - 1] }));
+samples = [];
+for (let i = 0; i < RUNS; i++) samples.push(await measure(() => inst.moveRows(caller, gorevler, moves)));
+report('DO: moveRows (50 rows, positions only)', samples);
+const statusMoves = movers.slice(0, 50).map((id, i) => ({ id, after: i === 0 ? null : movers[i - 1], group: { property: durum.id, from: null, to: opt(durum, i % 3) } }));
+samples = [];
+for (let i = 0; i < RUNS; i++) samples.push(await measure(() => inst.moveRows(caller, gorevler, statusMoves)));
+report('DO: moveRows (50 rows across status columns)', samples);
+const moveAnswer = samples.at(-1).r.value;
+const moveEnv = { ...env, WORKSPACE: { idFromName: (n) => n, get: () => ({ moveRows: async () => ({ ok: true, value: moveAnswer }) }) } };
+samples = [];
+for (let i = 0; i < Math.max(RUNS, 30); i++) {
+  samples.push(await measure(async () => {
+    const res = await call(`/api/databases/${gorevler}/rows/move`, json('POST', { moves: statusMoves }, { cookie }), moveEnv);
+    if (res.status !== 200) throw new Error(`move: ${res.status} ${await res.text()}`);
+    await res.text();
+  }));
+}
+const wm = median(samples.map((s) => s.ms));
+report('Worker: POST …/rows/move (DO stubbed, 50 rows)', samples, `estimate on Workers ${(wm + samples[0].d1).toFixed(1)} ms`);
+const linkEnv = { ...env, WORKSPACE: { idFromName: (n) => n, get: () => ({ query: async () => ({ ok: true, value: boardAnswer && JSON.stringify(boardAnswer) }) }) } };
+const linkView = JSON.parse(sql.prepare('SELECT views FROM linked_views WHERE id = ?').get(link).views)[0].id;
+samples = [];
+for (let i = 0; i < Math.max(RUNS, 30); i++) {
+  samples.push(await measure(async () => {
+    const res = await call(`/api/databases/${gorevler}/query`, json('POST', { ...boardInput, link, view_id: linkView }, { cookie }), linkEnv);
+    if (res.status !== 200) throw new Error(`link query: ${res.status} ${await res.text()}`);
+    await res.text();
+  }));
+}
+const wq = median(samples.map((s) => s.ms));
+report('Worker: POST …/query with link (DO stubbed, board answer)', samples, `estimate on Workers ${(wq + samples[0].d1).toFixed(1)} ms`);
 console.table(rows);

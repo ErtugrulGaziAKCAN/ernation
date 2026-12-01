@@ -4,17 +4,22 @@
 import { MAX_NAME_CHARS, type PropertyDef, type Schema } from '../database';
 import { clip, isObj } from '../database/schema';
 import { todayIn } from '../database/dates';
+import { calculateAll } from './calculate';
 import { checkFilter, compileFilter, FilterInvalid, type FormulaTypes, type MatchCtx } from './filter';
 import { checkGroupBy, GroupInvalid, grouper, layoutGroups, type Slot } from './group';
+import { searcher } from './search';
 import { checkSort, rowComparator, SortInvalid } from './sort';
 import {
   MAX_CONDITIONS,
   MAX_FILTER_DEPTH,
   MAX_FILTER_GROUPS,
   MAX_SORTS,
+  type Group,
+  type GroupDisplay,
   type Query,
   type QueryCtx,
   type QueryEntry,
+  type QueryOptions,
   type QueryResult,
   type QueryRow,
   type SubItemScope,
@@ -130,13 +135,21 @@ function scoped(rows: readonly QueryRow[], parent: Map<string, string | null>, s
   return shown;
 }
 
-/** Runs a validated query over the rows of one database. */
-export function runQuery(schema: Schema, rows: readonly QueryRow[], q: Query, ctx: QueryCtx): QueryResult {
+/**
+ * Runs a validated query over the rows of one database (the reader's masked rows, in the DO). With
+ * `opts` (Plan 5 Task 2, F5): the search keeps only matching rows, as the filter does (sub-item
+ * ancestors of a match stay as context); the calculations run over every kept row that is not
+ * context, before any group setting, and per group over that group's rows; the group settings
+ * hide groups and their rows, drop empty groups, order the rest; `max_groups` and
+ * `max_sub_groups` cut what is left (`groups_truncated`, `sub_groups_truncated`).
+ */
+export function runQuery(schema: Schema, rows: readonly QueryRow[], q: Query, ctx: QueryCtx, opts: QueryOptions = {}): QueryResult {
   const props = propsOf(schema);
   const today = todayIn(ctx.now, ctx.tz);
   const mctx: MatchCtx = { props, tz: ctx.tz, today, week_start: ctx.week_start, me: ctx.me, titles: ctx.titles };
   const matches = q.filter ? compileFilter(q.filter, mctx) : null;
-  const pass = (r: QueryRow) => matches === null || matches(r);
+  const search = opts.search ? searcher(schema, opts.search, ctx) : null;
+  const pass = (r: QueryRow) => (matches === null || matches(r)) && (search === null || search(r));
 
   let ordered: { row: QueryRow; context: boolean }[];
   if (schema.sub_items === null) {
@@ -167,14 +180,59 @@ export function runQuery(schema: Schema, rows: readonly QueryRow[], q: Query, ct
     }
   }
 
+  const calcs = opts.calculations;
+  const calculations = calcs ? { calculations: calculateAll(calcs, props, ordered.flatMap((e) => (e.context ? [] : [e.row])), ctx) } : {};
   // A group property deleted since the query was validated: no grouping.
   if (!q.group_by || !props.has(q.group_by.property)) {
-    return { entries: ordered.map(({ row, context }) => (context ? { row, context: true } : { row })) };
+    return { entries: ordered.map(({ row, context }) => (context ? { row, context: true } : { row })), ...calculations };
   }
-  return grouped(props, ordered, q, ctx, today);
+  return { ...grouped(props, ordered, q, ctx, today, opts), ...calculations };
 }
 
-function grouped(props: Map<string, PropertyDef>, ordered: { row: QueryRow; context: boolean }[], q: Query, ctx: QueryCtx, today: number): QueryResult {
+/**
+ * The groups of `layout` a view shows (its group settings, F5): hidden keys out, empty groups out
+ * with `hide_empty`, then ordered: `manual` puts the listed keys first in their order and the rest
+ * after in the engine's order; `ascending` is the engine's order, `descending` its reverse; the
+ * empty group stays last either way.
+ */
+function shownGroups(groups: Group[], s: GroupDisplay | undefined): Group[] {
+  if (!s) return groups;
+  const hidden = new Set(s.hidden);
+  let out = groups.filter((g) => !hidden.has(g.key) && !(s.hide_empty && g.count === 0));
+  if (s.sort === 'descending') {
+    const empty = out.filter((g) => g.key === '');
+    out = [...out.filter((g) => g.key !== '').reverse(), ...empty];
+  } else if (s.sort === 'manual' && s.manual.length > 0) {
+    const at = new Map(s.manual.map((k, i) => [k, i] as const));
+    // Array.prototype.sort is stable: unlisted groups keep the engine's order after the listed ones.
+    out = [...out].sort((a, b) => (at.get(a.key) ?? Infinity) - (at.get(b.key) ?? Infinity));
+  }
+  return out;
+}
+
+type Raw = { at: number; row: QueryRow; context: boolean; g: Slot; s?: Slot };
+
+/** `groups` recounted over `kept` (main groups count rows, sub-groups entries, as layoutGroups does), with their calculations. */
+function finish(groups: Group[], kept: Raw[], key: (e: Raw) => string, distinctRows: boolean, props: Map<string, PropertyDef>, ctx: QueryCtx, opts: QueryOptions): Group[] {
+  const rows = new Map<string, Map<number, QueryRow>>();
+  const counts = new Map<string, number>();
+  for (const e of kept) {
+    if (e.context) continue;
+    const k = key(e);
+    counts.set(k, (counts.get(k) ?? 0) + 1);
+    let m = rows.get(k);
+    if (!m) rows.set(k, (m = new Map()));
+    m.set(e.at, e.row);
+  }
+  return groups.map((g) => {
+    const mine = rows.get(g.key);
+    const out: Group = { key: g.key, value: g.value, count: distinctRows ? (mine?.size ?? 0) : (counts.get(g.key) ?? 0) };
+    if (opts.calculations && Object.keys(opts.calculations).length > 0) out.calculations = calculateAll(opts.calculations, props, mine ? [...mine.values()] : [], ctx);
+    return out;
+  });
+}
+
+function grouped(props: Map<string, PropertyDef>, ordered: { row: QueryRow; context: boolean }[], q: Query, ctx: QueryCtx, today: number, opts: QueryOptions): QueryResult {
   const layer = (g: NonNullable<Query['group_by']>) => grouper(props.get(g.property)!, g.by, ctx, today);
   const main = layer(q.group_by!);
   const sub = q.sub_group_by && props.has(q.sub_group_by.property) ? layer(q.sub_group_by) : null;
@@ -185,7 +243,7 @@ function grouped(props: Map<string, PropertyDef>, ordered: { row: QueryRow; cont
   const mainLayout = layoutGroups(main.seeds, mainSlots, counted, ctx.locale);
 
   // One entry per (group, sub-group) a row falls in; the sub-group layout counts those entries.
-  const raw: { at: number; row: QueryRow; context: boolean; g: Slot; s?: Slot }[] = [];
+  const raw: Raw[] = [];
   ordered.forEach(({ row, context }, i) => {
     for (const g of mainSlots[i]!) {
       if (!subSlots) raw.push({ at: i, row, context, g });
@@ -196,17 +254,77 @@ function grouped(props: Map<string, PropertyDef>, ordered: { row: QueryRow; cont
     ? layoutGroups(sub.seeds, raw.map((e) => [e.s!]), raw.map((e) => !e.context), ctx.locale)
     : null;
 
-  raw.sort(
+  // The view's settings and the caps: hidden groups leave with their rows first, so `hide_empty`
+  // and the caps count only what is left.
+  const settled = opts.group_settings || opts.sub_group_settings || opts.max_groups !== undefined || opts.max_sub_groups !== undefined;
+  let groups = mainLayout.groups;
+  let subGroups = subLayout?.groups;
+  let kept = raw;
+  let truncated: Pick<QueryResult, 'groups_truncated' | 'sub_groups_truncated'> = {};
+  if (settled) {
+    const without = (list: Group[], s: GroupDisplay | undefined) => (s && s.hidden.length ? list.filter((g) => !s.hidden.includes(g.key)) : list);
+    groups = without(groups, opts.group_settings);
+    subGroups = subGroups && without(subGroups, opts.sub_group_settings);
+    const keys = (list: Group[] | undefined) => (list ? new Set(list.map((g) => g.key)) : null);
+    let mk = keys(groups)!;
+    let sk = keys(subGroups);
+    kept = raw.filter((e) => mk.has(e.g.key) && (!sk || sk.has(e.s!.key)));
+    groups = finish(groups, kept, (e) => e.g.key, true, props, ctx, {});
+    subGroups = subGroups && finish(subGroups, kept, (e) => e.s!.key, false, props, ctx, {});
+    groups = shownGroups(groups, opts.group_settings && { ...opts.group_settings, hidden: [] });
+    subGroups = subGroups && shownGroups(subGroups, opts.sub_group_settings && { ...opts.sub_group_settings, hidden: [] });
+    if (opts.max_groups !== undefined && groups.length > opts.max_groups) {
+      groups = groups.slice(0, opts.max_groups);
+      truncated = { ...truncated, groups_truncated: true };
+    }
+    if (subGroups && opts.max_sub_groups !== undefined && subGroups.length > opts.max_sub_groups) {
+      subGroups = subGroups.slice(0, opts.max_sub_groups);
+      truncated = { ...truncated, sub_groups_truncated: true };
+    }
+    mk = keys(groups)!;
+    sk = keys(subGroups);
+    kept = kept.filter((e) => mk.has(e.g.key) && (!sk || sk.has(e.s!.key)));
+  }
+  const mainIndex = settled ? new Map(groups.map((g, i) => [g.key, i])) : mainLayout.index;
+  const subIndex = subGroups ? (settled ? new Map(subGroups.map((g, i) => [g.key, i])) : subLayout!.index) : null;
+  if (settled || (opts.calculations && Object.keys(opts.calculations).length > 0)) {
+    groups = finish(groups, kept, (e) => e.g.key, true, props, ctx, opts);
+    subGroups = subGroups && finish(subGroups, kept, (e) => e.s!.key, false, props, ctx, opts);
+  }
+
+  kept.sort(
     (a, b) =>
-      mainLayout.index.get(a.g.key)! - mainLayout.index.get(b.g.key)! ||
-      (subLayout ? subLayout.index.get(a.s!.key)! - subLayout.index.get(b.s!.key)! : 0) ||
+      mainIndex.get(a.g.key)! - mainIndex.get(b.g.key)! ||
+      (subIndex ? subIndex.get(a.s!.key)! - subIndex.get(b.s!.key)! : 0) ||
       a.at - b.at,
   );
-  const entries = raw.map((e): QueryEntry => {
+  const entries = kept.map((e): QueryEntry => {
     const out: QueryEntry = { row: e.row, group: e.g.key };
     if (e.s) out.sub_group = e.s.key;
     if (e.context) out.context = true;
     return out;
   });
-  return subLayout ? { entries, groups: mainLayout.groups, sub_groups: subLayout.groups } : { entries, groups: mainLayout.groups };
+  return subGroups ? { entries, groups, sub_groups: subGroups, ...truncated } : { entries, groups, ...truncated };
+}
+
+/**
+ * Per-group paging (board columns, F23): the first `perGroup` entries of each group, in group
+ * order, and each group's `next_cursor` (`cursor(key, offset)`) when it holds more, else null.
+ */
+export function pagePerGroup(result: QueryResult, perGroup: number, cursor: (key: string, offset: number) => string): { entries: QueryEntry[]; groups: Group[] } {
+  const seen = new Map<string, number>();
+  const entries: QueryEntry[] = [];
+  for (const e of result.entries) {
+    const n = seen.get(e.group!) ?? 0;
+    seen.set(e.group!, n + 1);
+    if (n < perGroup) entries.push(e);
+  }
+  const groups = (result.groups ?? []).map((g) => ({ ...g, next_cursor: (seen.get(g.key) ?? 0) > perGroup ? cursor(g.key, perGroup) : null }));
+  return { entries, groups };
+}
+
+/** One group's entries from `offset` (a board column's next page, F23), at most `size`, and whether more follow. */
+export function groupSlice(result: QueryResult, key: string, offset: number, size: number): { entries: QueryEntry[]; more: boolean } {
+  const mine = result.entries.filter((e) => e.group === key);
+  return { entries: mine.slice(offset, offset + size), more: offset + size < mine.length };
 }

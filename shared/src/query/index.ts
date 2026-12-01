@@ -1,7 +1,11 @@
 // The query engine (parity §2.12, Plan 4 Task 4): filters, sorts, groups and sub-item scopes over
-// one database's rows. Pure code; the Workspace DO runs it, the browser can too.
+// one database's rows. Pure code; the Workspace DO runs it, the browser can too. Plan 5 Task 2 adds
+// in-view search, calculations, group settings and row moves.
 export * from './types';
 export { RELATIVE_DAYS, type RelativeDay, type WeekStart } from '../database/dates';
-export { runQuery, validateQuery, type QueryCheck } from './run';
-export { encodeCursor } from './cursor';
+export { groupSlice, pagePerGroup, runQuery, validateQuery, type QueryCheck } from './run';
+export { cursorJson, encodeCursor } from './cursor';
+export { matchesSearch, searcher, shownValue } from './search';
+export { calculate, calculateAll } from './calculate';
+export { groupChange, MAX_MOVES, STATUS_GROUP_PREFIX, type GroupChange, type RowMove } from './moves';
 export type { FormulaTypes } from './filter';

@@ -221,16 +221,42 @@ databases.post('/:id/rows', async (c) => {
 });
 
 /**
+ * POST /api/databases/:id/rows/move {moves}: up to 50 row moves (moves.ts; `view` on the database
+ * here, `edit_content` on every moved row in the DO, all or none) → {rows}. The Worker checks the
+ * access in one D1 call and makes one DO call.
+ */
+databases.post('/:id/rows/move', async (c) => {
+  const me = await requireUser(c);
+  const id = c.req.param('id');
+  const input = await body(c);
+  const { access } = await pageAccess(c.env.DB, me, id);
+  const { page } = requireLive(access, 'view');
+  if (page.kind !== 'database') fail(400, 'not_a_database');
+  return jsonText(c, unwrap(await workspace(c.env).moveRows(callerOf(me), id, input.moves)));
+});
+
+/**
  * POST /api/databases/:id/query (`view`; body ≤ 64 KB, Workspace.query's input): the DO's JSON
- * text, passed through. The Worker checks the access in one D1 call and makes one DO call.
+ * text, passed through. The Worker checks the access in one D1 call and makes one DO call. With
+ * `link` (a linked view block showing this database, F24) the same batch reads the link: one of
+ * another database, or a host the caller cannot see, answers 404 page_not_found, naming neither.
  */
 databases.post('/:id/query', async (c) => {
   const me = await requireUser(c);
   const id = c.req.param('id');
   const input = await body(c);
-  const { access } = await pageAccess(c.env.DB, me, id);
+  const link = input.link ?? null;
+  if (link !== null && (typeof link !== 'string' || !UUID.test(link))) fail(404, 'page_not_found');
+  const linkStmt = link === null ? [] : [
+    c.env.DB.prepare(`SELECT l.database_id, ${rankOnPageSql('h', '?2')} AS hr FROM linked_views l JOIN pages h ON h.id = l.host_id WHERE l.id = ?1`).bind(link, me.id),
+  ];
+  const { access, extra } = await pageAccess(c.env.DB, me, id, linkStmt);
   const { page, level } = checkLevel(access, 'view');
   if (page.kind !== 'database') fail(400, 'not_a_database');
+  if (link !== null) {
+    const l = extra[0]?.results[0] as { database_id: string; hr: number } | undefined;
+    if (!l || l.database_id !== id || l.hr <= 0) fail(404, 'page_not_found');
+  }
   return jsonText(c, unwrap(await workspace(c.env).query(callerOf(me), id, input, { level })));
 });
 

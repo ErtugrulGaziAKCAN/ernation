@@ -1,7 +1,10 @@
 // The query model (parity §2.12): filters, sorts, groups and sub-item scopes over the rows of one
 // database. validateQuery (run.ts) turns untrusted JSON into these shapes; runQuery runs them.
-import type { Computed } from '../database';
+import type { Computed, RollupFunction } from '../database';
 import type { RelativeDay, WeekStart } from '../database/dates';
+
+/** A bottom calculation (views `CalcFunction`): a rollup function that gives one value. */
+export type CalcFunction = Exclude<RollupFunction, 'show_original' | 'show_unique' | 'count_per_group' | 'percent_per_group'>;
 
 /** A row as the Workspace DO holds it: page columns, stored values and computed results. */
 export type QueryRow = {
@@ -86,11 +89,50 @@ export type QueryCtx = {
   titles: ReadonlyMap<string, string>;
 };
 
-/** A group of the result; `key` '' is the "empty" group. */
-export type Group = { key: string; value: unknown; count: number };
+/**
+ * A group of the result; `key` '' is the "empty" group. `calculations`: the query's calculations
+ * over the group's rows; `next_cursor`: with per-group paging, where the group's next rows start.
+ */
+export type Group = { key: string; value: unknown; count: number; calculations?: Record<string, Computed>; next_cursor?: string | null };
 
 export type QueryEntry = { row: QueryRow; group?: string; sub_group?: string; context?: true };
-export type QueryResult = { entries: QueryEntry[]; groups?: Group[]; sub_groups?: Group[] };
+export type QueryResult = {
+  entries: QueryEntry[];
+  groups?: Group[];
+  sub_groups?: Group[];
+  /** The query's calculations over every row that passed the filter and the search (`QueryOptions.calculations`). */
+  calculations?: Record<string, Computed>;
+  /** More groups (sub-groups) were left than `max_groups` (`max_sub_groups`): the rest and their rows are cut. */
+  groups_truncated?: true;
+  sub_groups_truncated?: true;
+};
+
+/** Board columns and table groups as a view sets them (views `GroupSettings`; repeated here so the query layer does not import views). */
+export type GroupDisplay = { hidden: readonly string[]; hide_empty: boolean; sort: 'manual' | 'ascending' | 'descending'; manual: readonly string[] };
+
+/**
+ * What a query runs besides its filter, sorts and groups (Plan 5 Task 2, F5), all on the reader's
+ * masked rows: an in-view search, bottom and per-group calculations, the view's group settings and
+ * caps on the number of groups (charts).
+ */
+export type QueryOptions = {
+  /** Kept rows match it as well as the filter (search.ts `matchesSearch`); trimmed, at most MAX_SEARCH_CHARS. */
+  search?: string;
+  /** Property id ('title' too) → function (search.ts' sibling calculate.ts). */
+  calculations?: Readonly<Record<string, CalcFunction>>;
+  group_settings?: GroupDisplay;
+  sub_group_settings?: GroupDisplay;
+  max_groups?: number;
+  max_sub_groups?: number;
+};
+
+/** In-view search text, in characters. */
+export const MAX_SEARCH_CHARS = 200;
+/** Groups and sub-groups a query may cap itself to (a chart: "200 grup, 50 alt grup"). */
+export const MAX_GROUPS = 200;
+export const MAX_SUB_GROUPS = 50;
+/** Rows per group of a board's first read (`per_group`). */
+export const MAX_PER_GROUP = 100;
 
 export const MAX_FILTER_DEPTH = 3;
 export const MAX_CONDITIONS = 100;

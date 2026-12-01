@@ -9,6 +9,7 @@ import { actorView, presentAgentRows, presentRows, queryRows, readRows } from '.
 import { ok, refuse, type DbResult } from './result';
 import { countWrites } from './count-writes';
 import { createRows, reconcile, writeValues, type AgentWrite, type RowsCtx } from './rows';
+import { moveRows } from './moves';
 import { updateSchema, type View } from './schema-ops';
 import { createLinkedView, updateViews, type NewLink, type ViewsTarget } from './views';
 import type { Caller } from './stub';
@@ -573,6 +574,22 @@ export class Workspace extends DurableObject {
       const r = await writeValues(ctx, by, rowId, values, opts);
       const db = this.cache.findRow(rowId)?.db.id;
       this.cache.trim(db ? this.cache.component([db]) : new Set());
+      this.announce(ctx);
+      await this.noteWrites(ctx, by);
+      return r;
+    });
+  }
+
+  /**
+   * POST /api/databases/:id/rows/move (moves.ts `moveRows`): up to 50 rows placed after others and,
+   * across groups, their grouped values written; all or none. One `row` change per moved row and
+   * one `changed` notice per database moved.
+   */
+  moveRows(by: Caller, dbId: string, moves: unknown): Promise<DbResult<string>> {
+    return this.lock(async () => {
+      const ctx = this.rowsCtx();
+      const r = await moveRows(ctx, by, dbId, moves);
+      this.cache.trim(this.cache.component([dbId]));
       this.announce(ctx);
       await this.noteWrites(ctx, by);
       return r;

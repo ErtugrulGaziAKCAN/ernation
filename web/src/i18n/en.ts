@@ -232,6 +232,8 @@ export const en: Messages = {
     view_limit: 'A database can have at most {max} views.',
     views_too_large: 'The view settings are too large.',
     linked_view_limit: 'A page can have at most {max} linked views.',
+    group_not_writable: 'To move into this group, “{property}” must be a property you can change by hand.',
+    invalid_search: 'The search text can be at most 200 characters.',
   },
   signup: {
     title: 'Create an account',

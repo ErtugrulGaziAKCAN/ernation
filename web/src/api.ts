@@ -1,4 +1,4 @@
-import { deriveClientKey, newSalt, type Schema } from '@ernation/shared';
+import { deriveClientKey, newSalt, type CalcFunction, type Computed, type Schema } from '@ernation/shared';
 import { messages, serverError } from './i18n';
 import type { HistoryRow } from './history/storage';
 
@@ -113,23 +113,53 @@ export type DbRow = {
   locked: boolean;
   values: Record<string, unknown>;
 };
-/**
- * POST /api/databases/:id/query. `titles`: the titles of the related pages the rows name, all of
- * which the reader can see (also rows of a database they cannot open, P4-R76).
- */
 /** GET /api/pages/:id/history/:vid of a database. */
 export type DbVersion = { schema: Schema; views: DbView[]; rows: { id: string; title: string }[]; row_count: number };
-export type QueryResult = { version: number; total: number; rows: DbRow[]; next_cursor: string | null; titles?: Record<string, string> };
+/** A group of a query's answer: its rows' calculations and, with `per_group`, where its next rows start (Plan 5 Task 2). */
+export type QueryGroup = { key: string; value?: unknown; count: number; calculations?: Record<string, Computed>; next_cursor?: string | null };
+/**
+ * POST /api/databases/:id/query. `titles`: the titles of the related pages the rows name, all of
+ * which the reader can see (also rows of a database they cannot open, P4-R76). `calculations`: over
+ * every row the filter and search keep, not only the page; `people`: names of the people the answer
+ * names that the reader cannot list (never their emails, F29).
+ */
+export type QueryResult = {
+  version: number;
+  total: number;
+  rows: (DbRow & { group?: string; sub_group?: string; context?: true })[];
+  next_cursor: string | null;
+  titles?: Record<string, string>;
+  calculations?: Record<string, Computed>;
+  people?: Record<string, string>;
+  groups?: QueryGroup[];
+  sub_groups?: QueryGroup[];
+  groups_truncated?: true;
+  sub_groups_truncated?: true;
+};
 export type QueryBody = {
   view_id?: string | null;
+  /** A linked view block showing this database: `view_id` then names a view of its set. */
+  link?: string;
   cursor?: string | null;
   page_size?: number;
+  /** Up to 500 ids, answered in one call. */
   ids?: string[];
   filter?: unknown;
   properties?: string[];
   tz?: string;
   locale?: 'tr' | 'en';
   week_start?: 'monday' | 'sunday';
+  /** In-view search, at most 200 characters (trimmed). */
+  search?: string;
+  /** Property id ('title' too) → function; the view's when left out. */
+  calculations?: Record<string, CalcFunction>;
+  /** At most this many rows of each group (1..100), in group order, each group with its next_cursor. */
+  per_group?: number;
+  /** One group's rows (with `cursor`: its next ones). */
+  group?: string;
+  /** Charts: at most 200 groups and 50 sub-groups. */
+  max_groups?: number;
+  max_sub_groups?: number;
 };
 /** GET /api/pages/:id/properties: the row and its database (`title` null for a reader who sees only the row). */
 export type RowProperties = { database: { id: string; title: string | null; schema: Schema }; row: DbRow; titles?: Record<string, string> };

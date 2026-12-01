@@ -169,9 +169,10 @@ export function mergeValues(schema: PropertyDef[] | undefined, base: Record<stri
 /**
  * A query cursor at `offset` of database `db` at `version` (worker query.ts `encodeCursor`): after a
  * live re-read the next page starts after every row loaded, at the current version (P4-R33).
+ * `group`: a board column's cursor, valid only for that group's query (F23).
  */
-export function cursorAt(db: string, offset: number, version: number): string {
-  return encodeCursor(db, offset, version);
+export function cursorAt(db: string, offset: number, version: number, group?: string): string {
+  return encodeCursor(db, offset, version, group);
 }
 
 /** The values as they are sent: relation lists without their hidden count. */
