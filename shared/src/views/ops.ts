@@ -4,7 +4,7 @@ import { isObj } from '../database/schema';
 import type { Schema } from '../database/types';
 import { defaultGroupSettings, defaultView } from './defaults';
 import { MAX_VIEW_OPS, MAX_VIEWS, MAX_VIEWS_BYTES, VIEW_TYPES, type FullView, type ViewOp, type ViewRefusal } from './types';
-import { keepUnseen, maskHiddenIds } from './hidden-ids';
+import { hasHiddenValue, keepUnseen, maskHiddenIds } from './hidden-ids';
 import { normalizeView, ownGroupKeysField, type FormulaTypes } from './validate';
 
 const groupProperty = (g: unknown) => (isObj(g) ? g.property : undefined);
@@ -73,7 +73,11 @@ const tooManyKeys = (v: Record<string, unknown>): ViewRefusal | null => {
  * after another (`after: null`: first). Refusals: a bad op list → invalid_request, an unknown id →
  * view_not_found, deleting the last view → last_view, more than 100 views → view_limit, a set over
  * 256 KB → views_too_large, a view that does not validate → invalid_view {field}. `unseen`: the
- * stored page ids the writer got masked as "hidden"; an `update` keeps them (`keepUnseen`, P5-R41).
+ * stored page ids the writer got masked (`{ "$hidden": n }`); an `update` gives each back to its own
+ * rule (`keepUnseen`, P5-R41/P5-R59). With `unseen` (the server), a placeholder left in a written
+ * filter — on an add, or one no stored id matches — is refused with invalid_view {field: 'filter'}
+ * (P5-R61): it never claims another rule's id and is never stored. Without it (the browser's
+ * optimistic copy) placeholders stay as they are.
  * The caps count only what the writer sees (review M1): an added view's or a patch's group key
  * lists are capped at 200 before the restore, and the 256 KB cap is checked on the set masked with
  * `unseen`, so neither tells how many hidden ids are stored.
@@ -84,8 +88,11 @@ export function applyViewOps(
   rawOps: unknown,
   newId: () => string,
   formulaTypes: FormulaTypes,
-  unseen: ReadonlySet<string> = new Set(),
+  unseen?: ReadonlySet<string>,
 ): ViewOpsResult {
+  const server = unseen !== undefined;
+  const masked = unseen ?? new Set<string>();
+  const forged = (filter: unknown) => server && hasHiddenValue(filter);
   const ops = parseViewOps(rawOps);
   if (!ops) return { ok: false, code: 'invalid_request' };
   const list = [...views];
@@ -97,6 +104,7 @@ export function applyViewOps(
       const { id: _id, ...given } = op.view as Partial<FullView>;
       const over = tooManyKeys(given as Record<string, unknown>);
       if (over) return over;
+      if (forged(given.filter)) return { ok: false, code: 'invalid_view', params: { field: 'filter' } };
       const base = defaultView(op.view.type, schema, { id: newId(), name: op.view.name });
       const r = normalizeView(schema, { ...base, ...given, id: base.id }, formulaTypes);
       if (!r.ok) return r;
@@ -116,7 +124,8 @@ export function applyViewOps(
         }
         const over = tooManyKeys(patch as Record<string, unknown>);
         if (over) return over;
-        const kept = keepUnseen(list[i]!, patch as Record<string, unknown>, unseen);
+        const kept = keepUnseen(list[i]!, patch as Record<string, unknown>, masked);
+        if (forged(kept.filter)) return { ok: false, code: 'invalid_view', params: { field: 'filter' } };
         const r = normalizeView(schema, { ...list[i]!, ...kept, id: op.id }, formulaTypes);
         if (!r.ok) return r;
         list[i] = r.view;
@@ -143,6 +152,6 @@ export function applyViewOps(
     }
   }
   if (list.length > MAX_VIEWS) return { ok: false, code: 'view_limit', params: { max: MAX_VIEWS } };
-  if (viewsBytes(maskHiddenIds(list, unseen)) > MAX_VIEWS_BYTES || viewsBytes(list) > MAX_STORED_VIEWS_BYTES) return { ok: false, code: 'views_too_large' };
+  if (viewsBytes(maskHiddenIds(list, masked)) > MAX_VIEWS_BYTES || viewsBytes(list) > MAX_STORED_VIEWS_BYTES) return { ok: false, code: 'views_too_large' };
   return { ok: true, views: list };
 }

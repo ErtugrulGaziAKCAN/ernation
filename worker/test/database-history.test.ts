@@ -203,7 +203,7 @@ describe('database history routes (P4-R16)', () => {
     expect(res.status, raw).toBe(200);
     for (const hidden of [secret!.id, outSecret!.id, 'Gizli satır başlığı', 'Dış gizli başlık']) expect(raw).not.toContain(hidden);
     expect(JSON.parse(raw).views[0].filter).toEqual({ or: [
-      { property: bagli, condition: 'contains', value: 'hidden:0' }, filter.or[1], { property: dis, condition: 'contains', value: 'hidden:1' }, filter.or[3],
+      { property: bagli, condition: 'contains', value: { $hidden: 0 } }, filter.or[1], { property: dis, condition: 'contains', value: { $hidden: 1 } }, filter.or[3],
     ] });
     // The owner's preview shows the stored ids.
     expect(JSON.parse(await (await send('GET', `/api/pages/${db}/history/${v!.id}`, ali)).text()).views[0].filter).toEqual(filter);

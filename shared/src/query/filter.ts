@@ -355,8 +355,24 @@ export const conditionTakesValue = (condition: ConditionName): boolean => !NO_VA
 export const isNumberOnlyCondition = (condition: ConditionName): boolean => NUMBER_ONLY.has(condition);
 export const isDayCondition = (condition: ConditionName): boolean => DATE_ONLY.has(condition) || condition === 'between';
 
+/**
+ * A masked id in a reader's view (F6, P5-R61): `{ "$hidden": n }`, the `n`th id masked in that
+ * filter. An object, so no typed text can ever be one. It is a value of any condition that takes
+ * one and matches nothing; only a save that gives it back its stored id may store it (views ops).
+ */
+export type HiddenValue = { $hidden: number };
+const MAX_HIDDEN_SLOT = 1000;
+export const hiddenValue = (n: number): HiddenValue => ({ $hidden: n });
+export function isHiddenValue(v: unknown): v is HiddenValue {
+  if (!isObj(v)) return false;
+  const keys = Object.keys(v);
+  const n = v.$hidden;
+  return keys.length === 1 && keys[0] === '$hidden' && typeof n === 'number' && Number.isInteger(n) && n >= 0 && n < MAX_HIDDEN_SLOT;
+}
+
 function checkCondition(family: Family, condition: unknown, value: unknown): { condition: ConditionName; value?: unknown } | undefined {
   if (typeof condition !== 'string' || !CONDITIONS[family].includes(condition as ConditionName)) return undefined;
+  if (isHiddenValue(value) && !NO_VALUE.has(condition)) return { condition: condition as ConditionName, value: hiddenValue(value.$hidden) };
   const v = checkValue(family, condition as ConditionName, value);
   return v && { condition: condition as ConditionName, ...v };
 }
@@ -435,7 +451,8 @@ export type MatchCtx = {
 };
 
 function specDay(spec: unknown, today: number): number | null {
-  if (isObj(spec)) return relativeDay(spec.relative as RelativeDay, today);
+  // A masked id (or anything not a relative day) is no day: the condition matches nothing.
+  if (isObj(spec)) return (RELATIVE_DAYS as readonly unknown[]).includes(spec.relative) ? relativeDay(spec.relative as RelativeDay, today) : null;
   return isoDay(spec);
 }
 

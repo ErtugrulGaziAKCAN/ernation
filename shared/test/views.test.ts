@@ -4,6 +4,7 @@ import {
   applyViewOps,
   defaultView,
   hiddenPageIds,
+  isHiddenValue,
   maskHiddenIds,
   MAX_VIEWS,
   MAX_VIEWS_BYTES,
@@ -14,6 +15,7 @@ import {
   type ViewOp,
   viewsBytes,
 } from '../src/views';
+import { validateQuery } from '../src/query';
 
 // Database views (Plan 5 Task 1): the view model, its defaults, validation, the view operations,
 // pruning after a schema change and the masking of page ids a reader cannot see.
@@ -263,7 +265,7 @@ describe('pruneViews', () => {
 });
 
 describe('hidden page ids', () => {
-  it('maskHiddenIds turns a relation condition value into a numbered "hidden" slot and drops a hidden group key', () => {
+  it('maskHiddenIds turns a relation condition value into a numbered { $hidden } placeholder and drops a hidden group key', () => {
     const H = '0f9e8d7c-6b5a-4c3d-8e2f-1a0b9c8d7e6f';
     const V = '1a2b3c4d-5e6f-4a1b-9c2d-3e4f5a6b7c8d';
     const PERSON = '2b3c4d5e-6f7a-4b2c-8d3e-4f5a6b7c8d9e';
@@ -277,7 +279,7 @@ describe('hidden page ids', () => {
     // Every id-shaped value counts, whatever the property's type (P5-R43): the reader's own rule (a page they see, a person they may list) decides.
     expect(hiddenPageIds([v, people]).sort()).toEqual([H, V, PERSON].sort());
     const [out, same] = maskHiddenIds([v, people], new Set([H]));
-    expect(out!.filter).toEqual({ or: [{ property: 'proje', condition: 'contains', value: 'hidden:0' }, { property: 'proje', condition: 'contains', value: V }] });
+    expect(out!.filter).toEqual({ or: [{ property: 'proje', condition: 'contains', value: { $hidden: 0 } }, { property: 'proje', condition: 'contains', value: V }] });
     expect(out!.group_settings).toEqual({ hidden: [], hide_empty: false, sort: 'manual', manual: [V], colored: true });
     expect(same).toBe(people);
     expect(JSON.stringify(out)).not.toContain(H);
@@ -320,49 +322,80 @@ describe('fix round 1: page-valued formulas and rollups, kept hidden ids, stored
     const [out] = maskHiddenIds([v], new Set([H, H2]));
     expect(JSON.stringify(out)).not.toMatch(new RegExp(`${H}|${H2}`));
     expect(out!.filter).toEqual({ and: [
-      { property: 'sayfa', condition: 'contains', value: 'hidden:0' },
-      { property: 'liste', condition: 'contains', rollup: { quantifier: 'any', condition: 'equals', value: 'hidden:1' } },
+      { property: 'sayfa', condition: 'contains', value: { $hidden: 0 } },
+      { property: 'liste', condition: 'contains', rollup: { quantifier: 'any', condition: 'equals', value: { $hidden: 1 } } },
       { property: 'kisi', condition: 'equals', value: A },
     ] });
   });
 
-  describe('a save gives each masked rule back its own stored id (P5-R59)', () => {
+  describe('a save gives each masked rule back its own stored id; anything else holding a placeholder is refused (P5-R59, P5-R61)', () => {
     const X = H;
     const Y = H2;
-    const rule = (v: string) => ({ property: 'proje', condition: 'contains', value: v });
+    type Rule = { property: string; condition: string; value: unknown };
+    const rule = (v: unknown): Rule => ({ property: 'proje', condition: 'contains', value: v });
+    const hid = (n: number) => ({ $hidden: n });
     const stored = norm(plan4View({ filter: { or: [rule(X), rule(Y), rule(A)] } }));
     const unseen = new Set([X, Y]);
-    const masked = maskHiddenIds([stored], unseen)[0]!.filter as { or: Record<string, unknown>[] };
+    const masked = maskHiddenIds([stored], unseen)[0]!.filter as { or: Rule[] };
+    const write = (op: ViewOp, from = stored) => applyViewOps(PAGES, [from], [op], newId, PTYPES, unseen);
     const save = (filter: unknown, from = stored) => {
-      const r = applyViewOps(PAGES, [from], [{ op: 'update', id: from.id, patch: { filter } } as ViewOp], newId, PTYPES, unseen);
+      const r = write({ op: 'update', id: from.id, patch: { filter } } as ViewOp, from);
       if (!r.ok) throw new Error(JSON.stringify(r));
       return r.views[0]!;
     };
+    const refused = { ok: false, code: 'invalid_view', params: { field: 'filter' } };
 
     it('two hidden rules on one key: deleting the first keeps the second its own id, then deleting it leaves neither', () => {
-      expect(masked.or.map((c) => c.value)).toEqual(['hidden:0', 'hidden:1', A]);
+      expect(masked.or.map((c) => c.value)).toEqual([hid(0), hid(1), A]);
       const once = save({ or: [masked.or[1], masked.or[2]] });
       expect(once.filter).toEqual({ or: [rule(Y), rule(A)] });
       // The member reads the new set and deletes the remaining hidden rule.
-      const again = maskHiddenIds([once], unseen)[0]!.filter as { or: Record<string, unknown>[] };
-      expect(again.or[0]!.value).toBe('hidden:0');
+      const again = maskHiddenIds([once], unseen)[0]!.filter as { or: Rule[] };
+      expect(again.or[0]!.value).toEqual(hid(0));
       const twice = save({ or: [again.or[1]] }, once);
       expect(twice.filter).toEqual({ or: [rule(A)] });
       expect(JSON.stringify(twice)).not.toMatch(new RegExp(`${X}|${Y}`));
     });
 
-    it('reordered rules keep their ids', () => {
+    it('reordered and nested rules keep their ids', () => {
       expect(save({ or: [masked.or[2], masked.or[1], masked.or[0]] }).filter).toEqual({ or: [rule(A), rule(Y), rule(X)] });
-    });
-
-    it('a rule nested into a group keeps its id; a copied slot takes no second id; a slot whose rule changed key takes none', () => {
       expect(save({ or: [{ and: [masked.or[1]] }, masked.or[0]] }).filter).toEqual({ or: [{ and: [rule(Y)] }, rule(X)] });
-      expect(save({ or: [masked.or[1], masked.or[1]] }).filter).toEqual({ or: [rule(Y), rule('hidden')] });
-      expect(save({ or: [{ property: 'proje', condition: 'does_not_contain', value: 'hidden:0' }] }).filter).toEqual({ or: [{ property: 'proje', condition: 'does_not_contain', value: 'hidden' }] });
     });
 
-    it('a plain "hidden" (an older draft) takes the next unclaimed id of its key', () => {
-      expect(save({ or: [rule('hidden'), masked.or[0]] }).filter).toEqual({ or: [rule(Y), rule(X)] });
+    it('re-review probe 1: a stored text "hidden" stays text and takes no id when the hidden rule beside it is deleted', () => {
+      const withText = norm(plan4View({ filter: { or: [rule(Y), rule('hidden'), rule(A)] } }));
+      const seen = maskHiddenIds([withText], unseen)[0]!.filter as { or: Rule[] };
+      expect(seen.or.map((c) => c.value)).toEqual([hid(0), 'hidden', A]);
+      expect(save({ or: [seen.or[1], seen.or[2]] }, withText).filter).toEqual({ or: [rule('hidden'), rule(A)] });
+    });
+
+    it('re-review probe 2: an add holding a placeholder is refused, so none is ever stored to collide with a real one', () => {
+      expect(write({ op: 'add', view: { type: 'table', name: 'Kopya', filter: { or: [rule(hid(0))] } } } as ViewOp)).toEqual(refused);
+      // A slot-looking string is text: it is stored as typed and never taken for a placeholder.
+      const added = write({ op: 'add', view: { type: 'table', name: 'Metin', filter: { or: [rule('hidden:0'), rule(X)] } } } as ViewOp);
+      if (!added.ok) throw new Error(JSON.stringify(added));
+      const text = added.views[1]!;
+      const seen = maskHiddenIds([text], unseen)[0]!.filter as { or: Rule[] };
+      expect(seen.or.map((c) => c.value)).toEqual(['hidden:0', hid(0)]);
+      // Deleting the masked rule leaves the text alone; X goes with its rule.
+      expect(save({ or: [seen.or[0]] }, text).filter).toEqual({ or: [rule('hidden:0')] });
+    });
+
+    it('a forged, copied, out-of-range or re-keyed placeholder is refused on update; nothing moves', () => {
+      expect(write({ op: 'update', id: stored.id, patch: { filter: { or: [masked.or[1], masked.or[1]] } } } as ViewOp)).toEqual(refused);
+      expect(write({ op: 'update', id: stored.id, patch: { filter: { or: [rule(hid(7))] } } } as ViewOp)).toEqual(refused);
+      expect(write({ op: 'update', id: stored.id, patch: { filter: { or: [{ property: 'proje', condition: 'does_not_contain', value: hid(0) }] } } } as ViewOp)).toEqual(refused);
+      expect(write({ op: 'update', id: stored.id, patch: { filter: { or: [{ property: 'title', condition: 'equals', value: hid(0) }] } } } as ViewOp)).toEqual(refused);
+      // A writer who was masked nothing has no placeholder to send.
+      expect(applyViewOps(PAGES, [stored], [{ op: 'update', id: stored.id, patch: { filter: masked } } as ViewOp], newId, PTYPES, new Set())).toEqual(refused);
+    });
+
+    it('the browser\'s optimistic copy (no unseen set) keeps placeholders as they are, and a query never matches one', () => {
+      const r = applyViewOps(PAGES, [stored], [{ op: 'update', id: stored.id, patch: { filter: masked } } as ViewOp], newId, PTYPES);
+      expect(r.ok && r.views[0]!.filter).toEqual(masked);
+      expect(validateQuery(PAGES, { filter: masked }, PTYPES).ok).toBe(true);
+      expect(isHiddenValue({ $hidden: 3 })).toBe(true);
+      for (const v of ['hidden', 'hidden:0', { $hidden: -1 }, { $hidden: 1.5 }, { $hidden: 0, x: 1 }]) expect(isHiddenValue(v)).toBe(false);
     });
   });
 

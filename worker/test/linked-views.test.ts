@@ -211,7 +211,7 @@ describe('changing and reading linked views', () => {
     const text = await res.text();
     expect(res.status).toBe(200);
     expect(text).not.toContain(secret!.id);
-    expect((JSON.parse(text).link as Link).views[0]!.filter).toEqual({ ...filter, value: 'hidden:0' });
+    expect((JSON.parse(text).link as Link).views[0]!.filter).toEqual({ ...filter, value: { $hidden: 0 } });
     expect(((await json(await getLink(ali, l.id, db))).link as Link).views[0]!.filter).toEqual(filter);
   });
 

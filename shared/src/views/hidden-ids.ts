@@ -1,21 +1,18 @@
 // Page ids inside saved views (F6): a relation condition's value and the group keys of a view
 // grouped by a relation are page ids, and the view set goes to every reader of the database. A
-// reader gets each id they cannot see replaced: "hidden:<n>" in a condition (it matches nothing;
-// `n` numbers the masked values of that filter in order, so a save can give each one back its own
-// stored id, P5-R59) and dropped from group keys. The Worker learns which ids those are from D1
-// (one statement in its access batch), so it parses view JSON only in that rare case.
+// reader gets each id they cannot see replaced: `{ "$hidden": n }` in a condition (it matches
+// nothing; `n` numbers the masked values of that filter in order, so a save gives each one back its
+// own stored id, P5-R59/P5-R61; an object, so no typed text is ever taken for one) and dropped from
+// group keys. The Worker learns which ids those are from D1 (one statement in its access batch), so
+// it parses view JSON only in that rare case.
 import { isObj } from '../database/schema';
+import { hiddenValue, isHiddenValue } from '../query/filter';
 import type { Filter } from '../query/types';
 import type { FullView, GroupSettings } from './types';
 import { MAX_STORED_GROUP_KEYS } from './validate';
 
-/** What a masked page id becomes in a condition: this, then ":<n>" (`hiddenSlot`). */
-export const HIDDEN_PAGE_ID = 'hidden';
-const SLOT = /^hidden:(\d{1,4})$/;
-/** The masked value of the `n`th masked id of a filter (in filter order, a rollup's value after its condition's). */
-export const hiddenSlot = (n: number) => `${HIDDEN_PAGE_ID}:${n}`;
-/** A masked value: "hidden:<n>", or plain "hidden" (what a slot becomes when its id is gone, and older drafts). */
-export const isHiddenValue = (v: unknown): v is string => v === HIDDEN_PAGE_ID || (typeof v === 'string' && SLOT.test(v));
+/** The masked value of a filter's `n`th masked id (filter order, a rule's value before its rollup's), and its test. */
+export { hiddenValue, isHiddenValue, type HiddenValue } from '../query/filter';
 
 const UUID_SHAPE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const idLike = (v: unknown): v is string => typeof v === 'string' && UUID_SHAPE.test(v);
@@ -75,8 +72,8 @@ function maskFilter(f: Filter, hidden: ReadonlySet<string>): Filter {
     if ('or' in node && Array.isArray(node.or)) return { or: node.or.map(walk) };
     const c = node as Condition & Filter;
     let out = c as Filter;
-    if (typeof c.value === 'string' && hidden.has(c.value)) out = { ...out, value: hiddenSlot(n++) } as Filter;
-    if (isObj(c.rollup) && typeof c.rollup.value === 'string' && hidden.has(c.rollup.value)) out = { ...out, rollup: { ...c.rollup, value: hiddenSlot(n++) } } as Filter;
+    if (typeof c.value === 'string' && hidden.has(c.value)) out = { ...out, value: hiddenValue(n++) } as Filter;
+    if (isObj(c.rollup) && typeof c.rollup.value === 'string' && hidden.has(c.rollup.value)) out = { ...out, rollup: { ...c.rollup, value: hiddenValue(n++) } } as Filter;
     return out;
   };
   return walk(f);
@@ -89,7 +86,7 @@ function maskGroups(s: GroupSettings, hidden: ReadonlySet<string>): GroupSetting
 
 const mentions = (v: FullView, hidden: ReadonlySet<string>) => hiddenPageIds([v]).some((id) => hidden.has(id));
 
-/** The views with every id of `hidden` replaced by a numbered "hidden:<n>" slot in conditions and dropped from group keys; untouched views stay the same objects. */
+/** The views with every id of `hidden` replaced by a numbered `{ "$hidden": n }` in conditions and dropped from group keys; untouched views stay the same objects. */
 export function maskHiddenIds(views: FullView[], hidden: ReadonlySet<string>): FullView[] {
   if (hidden.size === 0) return views;
   return views.map((v) => {
@@ -109,59 +106,45 @@ function conditionKey(c: Condition & { condition?: unknown }): string {
 }
 
 /**
- * The patch's filter with each masked value given back its own stored id (P5-R59): "hidden:<n>"
- * takes the stored filter's `n`th masked id when that rule still has the same property, condition
- * and quantifier, once at most. Rules the writer deleted take nothing, so no id moves to another
- * rule, however the rest were reordered or nested. A plain "hidden" (a draft from before slots)
- * takes the next unclaimed id of its key in filter order. A slot that finds nothing stays plain
- * "hidden", which matches nothing.
+ * The patch's filter with each masked value given back its own stored id (P5-R59, P5-R61):
+ * `{ "$hidden": n }` takes the stored filter's `n`th masked id when that rule still has the same
+ * property, condition and quantifier, once at most. Rules the writer deleted take nothing, so no id
+ * moves to another rule, however the rest were reordered or nested. A placeholder that finds no
+ * such id (copied, forged, out of range, its rule's key changed) stays as it is, and the view
+ * operation refuses the save (`hasHiddenValue`, invalid_view).
  */
 function restoreFilter(patch: unknown, stored: unknown, unseen: ReadonlySet<string>): unknown {
   const ids = maskedIds(stored, unseen);
   if (ids.length === 0) return patch;
   const used = new Set<number>();
-  const slotOf = (v: unknown, key: string): string | undefined => {
-    if (typeof v !== 'string') return undefined;
-    const m = SLOT.exec(v);
-    if (m) {
-      const n = Number(m[1]);
-      const at = ids[n];
-      if (!at || used.has(n) || at.key !== key) return undefined;
-      used.add(n);
-      return at.id;
-    }
-    return undefined;
-  };
-  const legacy = (key: string): string | undefined => {
-    const n = ids.findIndex((x, i) => !used.has(i) && x.key === key);
-    if (n < 0) return undefined;
+  const claim = (v: unknown, key: string): unknown => {
+    if (!isHiddenValue(v)) return v;
+    const n = v.$hidden;
+    const at = ids[n];
+    if (!at || used.has(n) || at.key !== key) return v;
     used.add(n);
-    return ids[n]!.id;
+    return at.id;
   };
-  // Two walks in the same order over every masked value of the patch: the first claims the slots'
-  // ids (so a plain "hidden" before a slot cannot take its id), the second writes them and lets each
-  // plain "hidden" take the next unclaimed id of its key.
-  const walk = (f: unknown, visit: (v: unknown, key: string) => unknown): unknown => {
+  const walk = (f: unknown): unknown => {
     if (!isObj(f)) return f;
-    for (const key of ['and', 'or'] as const) if (Array.isArray(f[key])) return { ...f, [key]: (f[key] as unknown[]).map((x) => walk(x, visit)) };
+    for (const key of ['and', 'or'] as const) if (Array.isArray(f[key])) return { ...f, [key]: (f[key] as unknown[]).map(walk) };
     const c = f as Condition;
     let out: Record<string, unknown> = f;
     const k = conditionKey(c);
-    if (isHiddenValue(c.value)) out = { ...out, value: visit(c.value, `v${k}`) };
-    if (isObj(c.rollup) && isHiddenValue(c.rollup.value)) out = { ...out, rollup: { ...c.rollup, value: visit(c.rollup.value, `r${k}`) } };
+    if (isHiddenValue(c.value)) out = { ...out, value: claim(c.value, `v${k}`) };
+    if (isObj(c.rollup) && isHiddenValue(c.rollup.value)) out = { ...out, rollup: { ...c.rollup, value: claim(c.rollup.value, `r${k}`) } };
     return out;
   };
-  const claims: (string | undefined)[] = [];
-  walk(patch, (v, key) => {
-    claims.push(v === HIDDEN_PAGE_ID ? undefined : slotOf(v, key));
-    return v;
+  return walk(patch);
+}
+
+/** Whether a filter still holds a masked placeholder (one no stored id was given back for). */
+export function hasHiddenValue(filter: unknown): boolean {
+  let found = false;
+  eachCondition(filter, (c) => {
+    if (isHiddenValue(c.value) || (isObj(c.rollup) && isHiddenValue(c.rollup.value))) found = true;
   });
-  let i = 0;
-  return walk(patch, (v, key) => {
-    const claimed = claims[i++];
-    if (v !== HIDDEN_PAGE_ID) return claimed ?? HIDDEN_PAGE_ID;
-    return legacy(key) ?? HIDDEN_PAGE_ID;
-  });
+  return found;
 }
 
 function restoreGroups(patch: unknown, stored: unknown, unseen: ReadonlySet<string>): unknown {
