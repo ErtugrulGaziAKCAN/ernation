@@ -87,6 +87,7 @@ test.beforeAll(async ({ browser }) => {
     properties: [
       { name: 'Tarih', type: 'date' },
       { name: 'Durum', type: 'select', config: { options: [{ name: 'Açık', color: 'blue' }, { name: 'Kapalı', color: 'green' }] } },
+      { name: 'Not', type: 'rich_text' },
     ],
   });
   small = made.page.id;
@@ -94,7 +95,7 @@ test.beforeAll(async ({ browser }) => {
   const at = (n: number) => ({ [tarih]: { start: day(n), end: null, tz: null } });
   const list = [
     { title: 'Taşınacak', values: at(3) },
-    { title: 'Uzatılacak', values: at(17) },
+    { title: 'Uzatılacak', values: { ...at(17), [made.database.schema.properties.find((p) => p.name === 'Not')!.id]: [{ type: 'text', text: 'Takvimin okumadığı not', styles: {} }] } },
     { title: 'Klavye', values: at(8) },
     ...[1, 2, 3, 4, 5].map((i) => ({ title: `Beşli ${i}`, values: at(22) })),
     { title: 'Tarihsiz 1' },
@@ -212,6 +213,21 @@ test('"+" on Dec 15 creates a row dated Dec 15 and opens it', async () => {
   // Opened as the view says (a side peek: ?peek=, Task 9 draws it).
   await expect(owner).toHaveURL(new RegExp(`peek=${row}`));
   await expect(barOn(owner, row, day(15))).toBeVisible();
+});
+
+test('an event opens in the peek with every property, read from the row, not from the calendar\'s projected rows (Task 9 × M14)', async () => {
+  await openCalendar(owner, small, smallView);
+  // The calendar's window reads only the date and the colour property: its rows hold no "Not".
+  const asked = owner.waitForRequest((r) => r.method() === 'POST' && new URL(r.url()).pathname === `/api/databases/${small}/query`);
+  await owner.getByRole('button', { name: 'Sonraki ay' }).click();
+  expect(JSON.parse((await asked).postData() ?? '{}').properties).toEqual([tarih, expect.any(String)]);
+  await owner.getByTestId('cal-today').click();
+  await barOn(owner, ids['Uzatılacak']!, day(17)).click();
+  await expect(owner).toHaveURL(new RegExp(`peek=${ids['Uzatılacak']}`));
+  const peek = owner.getByTestId('peek');
+  await expect(peek.getByTestId('row-properties')).toContainText('Takvimin okumadığı not');
+  await peek.getByTestId('peek-close').click();
+  await expect(peek).toBeHidden();
 });
 
 test('a day with 5 events shows 3 and "+2 daha", which lists all 5', async () => {
