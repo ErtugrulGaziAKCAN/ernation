@@ -1,8 +1,9 @@
-import { groupChange, STATUS_GROUP_PREFIX, type FullView, type GroupBy, type OptionColor, type PropertyDef, type Schema } from '@ernation/shared';
+import { groupChange, rowComparator, STATUS_GROUP_PREFIX, type FullView, type GroupBy, type OptionColor, type PropertyDef, type QueryRow, type Schema } from '@ernation/shared';
 import { ChevronDown, ChevronRight, Eye } from 'lucide-react';
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type KeyboardEvent, type PointerEvent, type ReactNode } from 'react';
 import { api, type Person, type QueryGroup } from '../../api';
 import { currentPlatform } from '../../editor/shortcuts';
+import { currentUser } from '../../me';
 import { errorText, useLocale, useT } from '../../i18n';
 import { toast } from '../../ui/toast';
 import { tagClass, type CellCtx } from '../cells';
@@ -156,10 +157,36 @@ export function Board(props: {
       }
       return false;
     }
-    // A sorted board's column change writes only the value (review M4); every other drop is a move.
-    if ('values' in res) void store.write(res.id, res.values, { regroup: res.regroup });
+    // A sorted board's column change writes only the value (review M4), the card shown at its sorted
+    // place (re-review N4); every other drop is a move.
+    if ('values' in res) void store.write(res.id, res.values, { regroup: res.regroup, place: sortedOrder(res.id, res.values) });
     else void store.moveRows([res]);
     return true;
+  };
+  /** The view's sort order with row `id` holding `values` (where the server will put it). */
+  const sortedOrder = (id: string, values: Record<string, unknown>) => {
+    const sorts = state.draft ? state.draft.sorts : view.sorts;
+    const computedTypes = new Set(['formula', 'rollup']);
+    const asQueryRow = (r: ListRow, over?: Record<string, unknown>): QueryRow => {
+      const all = over ? { ...r.values, ...over } : r.values;
+      return {
+        id: r.id, title: r.title, position: r.position, created_at: r.created_at, created_by: r.created_by, edited_at: r.edited_at, edited_by: r.edited_by,
+        unique_num: r.unique_id ? Number(/\d+$/.exec(r.unique_id)?.[0] ?? NaN) : null,
+        values: all,
+        computed: Object.fromEntries(schema.properties.filter((p) => computedTypes.has(p.type)).map((p) => [p.id, all[p.id]])) as QueryRow['computed'],
+        parent_item: r.parent_item,
+      };
+    };
+    const byId = new Map((state.rows as ListRow[]).map((r) => [r.id, asQueryRow(r, r.id === id ? values : undefined)]));
+    const compare = rowComparator(new Map(schema.properties.map((p) => [p.id, p])), sorts, [...byId.values()], {
+      now: Date.now(), tz: ctx.tz, week_start: currentUser()?.prefs?.week_start ?? 'monday', locale: ctx.locale, me: currentUser()?.id ?? '',
+      users: new Map([...ctx.users].map(([uid, u]) => [uid, { name: u.name }])), titles: ctx.titles,
+    });
+    return (a: ListRow, b: ListRow) => {
+      const qa = byId.get(a.id);
+      const qb = byId.get(b.id);
+      return qa && qb ? compare(qa, qb) : 0;
+    };
   };
   const platform = currentPlatform();
   const onCardKey = (e: KeyboardEvent<HTMLButtonElement>, r: ListRow) => {

@@ -314,6 +314,36 @@ describe('a board in the store', () => {
     store.stop();
   });
 
+  it('a sorted board\'s column change puts the card at its sorted place and moves the column counts at once (re-review N4)', async () => {
+    // Sorted by Sayı, descending: Tamamlandı holds 9, 5, 1.
+    const rows = [row('a', { durum: 'bsl', sayi: 7 }), row('x', { durum: 'tmm', sayi: 9 }), row('y', { durum: 'tmm', sayi: 5 }), row('z', { durum: 'tmm', sayi: 1 })];
+    const server = boardServer(() => rows, (r) => [r.values.durum as string], ['bsl', 'tmm']);
+    let answer!: (ok: boolean) => void;
+    const { store } = open(boardView({ sorts: [{ property: 'sayi', direction: 'descending' }] }), server, {
+      write: (id) => new Promise((done, fail) => (answer = (ok) => (ok ? done({ ...row(id, { durum: 'tmm', sayi: 7 }), props_edited_at: 200 }) : fail(new Error('reddedildi'))))),
+      report: () => {},
+    });
+    store.start();
+    await flush();
+    const bySayi = (p: { values: Record<string, unknown> }, q: { values: Record<string, unknown> }) => (q.values.sayi as number) - (p.values.sayi as number);
+    const count = (key: string) => store.getState().groups.find((g) => g.key === key)!.count;
+    let writing = store.write('a', { durum: 'tmm' }, { regroup: { group: { from: 'bsl', to: 'tmm' } }, place: bySayi });
+    await flush();
+    expect(columnOf(store.getState().rows, 'tmm')).toEqual(['x', 'a', 'y', 'z']);
+    expect([count('bsl'), count('tmm')]).toEqual([0, 4]);
+    answer(false);
+    await writing;
+    expect(columnOf(store.getState().rows, 'bsl')).toEqual(['a']);
+    expect([count('bsl'), count('tmm')]).toEqual([1, 3]);
+    writing = store.write('a', { durum: 'tmm' }, { regroup: { group: { from: 'bsl', to: 'tmm' } }, place: bySayi });
+    await flush();
+    answer(true);
+    await writing;
+    expect(columnOf(store.getState().rows, 'tmm')).toEqual(['x', 'a', 'y', 'z']);
+    expect([count('bsl'), count('tmm')]).toEqual([0, 4]);
+    store.stop();
+  });
+
   it('"+" in a column header adds the row at the top of that column', async () => {
     const rows = [row('a', { durum: 'bsl' })];
     const server = boardServer(() => rows, (r) => [r.values.durum as string], ['bsl', 'tmm']);

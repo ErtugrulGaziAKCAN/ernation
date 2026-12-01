@@ -190,10 +190,11 @@ export type DbStore = {
   /**
    * Writes property values (ids as keys, 'title' the title) of a loaded row. `failure` words the
    * toast of a refusal (the calendar's "Tarih değiştirilemedi: …"); `regroup`: the entry the write
-   * moves between groups (a sorted board's column change, Task 6 review M4), shown there at once and
-   * back with the values when refused.
+   * moves between groups (a sorted board's column change, Task 6 review M4), shown there at once
+   * (at its sorted place by `place`, the column counts moved too, re-review N4) and back with the
+   * values when refused.
    */
-  write(rowId: string, values: Record<string, unknown>, opts?: { failure?(reason: string): string; regroup?: Regroup }): Promise<void>;
+  write(rowId: string, values: Record<string, unknown>, opts?: { failure?(reason: string): string; regroup?: Regroup; place?: RowOrder }): Promise<void>;
   /** A calendar's window (the days its grid shows): its rows are read again when it changes (one query). */
   setCalendarWindow(window: { from: string; to: string }): void;
   /** The next page of a calendar's undated rows. */
@@ -370,17 +371,56 @@ const newer = (a: DbRow, b: DbRow) => (a.props_edited_at ?? -1) > (b.props_edite
 
 /** The entry keys a write moves a row's entry between (a sorted board's column change). */
 export type Regroup = { group?: { from: string; to: string }; sub_group?: { from: string; to: string } };
-type Pending = { id: number; rowId: string; values: Record<string, unknown>; base: Record<string, unknown>; regroup?: Regroup };
+/** The order a sorted view's rows follow (a sorted board places a regrouped card by it, re-review N4). */
+export type RowOrder = (a: ListRow, b: ListRow) => number;
+type Pending = { id: number; rowId: string; values: Record<string, unknown>; base: Record<string, unknown>; regroup?: Regroup; place?: RowOrder };
 
-/** `rows` with the entry of `rowId` in `regroup`'s source groups put in its target ones (a copy already there stays alone). */
-function regrouped(rows: ListRow[], rowId: string, regroup: Regroup): ListRow[] {
+/**
+ * `rows` with the entry of `rowId` in `regroup`'s source groups put in its target ones (a copy
+ * already there stays alone): with `place`, before the first entry of its new group it sorts
+ * before (else after that group's last), its sorted place; without, where it was.
+ */
+function regrouped(rows: ListRow[], rowId: string, regroup: Regroup, place?: RowOrder): ListRow[] {
   const at = rows.findIndex((r) => r.id === rowId && (!regroup.group || (r.group ?? '') === regroup.group.from) && (!regroup.sub_group || (r.sub_group ?? '') === regroup.sub_group.from));
   if (at < 0) return rows;
   const moved: ListRow = { ...rows[at]!, ...(regroup.group ? { group: regroup.group.to } : {}), ...(regroup.sub_group ? { sub_group: regroup.sub_group.to } : {}) };
   const out = rows.filter((_, i) => i !== at);
   if (out.some((r) => r.id === rowId && r.group === moved.group && r.sub_group === moved.sub_group)) return out;
-  out.splice(at, 0, moved);
+  let to = at;
+  if (place) {
+    const same = (r: ListRow) => (r.group ?? '') === (moved.group ?? '') && (r.sub_group ?? '') === (moved.sub_group ?? '');
+    const before = out.findIndex((r) => same(r) && place(moved, r) < 0);
+    if (before >= 0) to = before;
+    else {
+      let last = -1;
+      out.forEach((r, i) => same(r) && (last = i));
+      if (last >= 0) to = last + 1;
+    }
+  }
+  out.splice(to, 0, moved);
   return out;
+}
+
+/** Group counts with a regrouped entry counted in its new group and sub-group (and cell), not its old ones. */
+function recount(list: QueryGroup[], regroup: Regroup, level: 'group' | 'sub_group'): QueryGroup[] {
+  const part = regroup[level];
+  const cell = level === 'group' ? regroup.sub_group : undefined;
+  if (!part || (part.from === part.to && !cell)) return list;
+  const bump = (cells: NonNullable<QueryGroup['cells']>, key: string, by: number) =>
+    by > 0 ? addToCell(cells, key) : cells.map((c) => (c.key === key ? { ...c, count: Math.max(0, c.count - 1) } : c));
+  return list.map((g) => {
+    let out = g;
+    if (g.key === part.from && part.from !== part.to) out = { ...out, count: Math.max(0, out.count - 1) };
+    if (g.key === part.to && part.from !== part.to) out = { ...out, count: out.count + 1 };
+    if (out.cells && level === 'group') {
+      const sub = regroup.sub_group;
+      const fromSub = sub?.from;
+      const toSub = sub?.to;
+      if (g.key === part.from && fromSub !== undefined) out = { ...out, cells: bump(out.cells!, fromSub, -1) };
+      if (g.key === part.to && toSub !== undefined) out = { ...out, cells: bump(out.cells!, toSub, 1) };
+    }
+    return out;
+  });
 }
 
 /** Every live store (and any stopped one with a write still in flight), for the leave guard. */
@@ -634,7 +674,7 @@ export function createDbStore(dbId: string, deps: DbDeps, source?: ViewSource): 
   const shown = (): ListRow[] => {
     let rows = withPending(confirmed);
     // A sorted board's column change shows the card in its new column while the write runs (Task 6 review M4).
-    for (const p of pending) if (p.regroup) rows = regrouped(rows, p.rowId, p.regroup);
+    for (const p of pending) if (p.regroup) rows = regrouped(rows, p.rowId, p.regroup, p.place);
     for (const m of moving) rows = applyMoves(rows, m.moves, info?.schema.properties, activeView(), true);
     return rows;
   };
@@ -657,13 +697,16 @@ export function createDbStore(dbId: string, deps: DbDeps, source?: ViewSource): 
     const color = info ? calendarColorProperty(info.schema, v) : undefined;
     return [v.calendar.date_property, ...(color ? [color.id] : [])];
   };
+  /** The groups (or sub-groups) with the regroups of writes in flight counted where they show (re-review N4). */
+  const shownGroups = (level: 'group' | 'sub_group'): QueryGroup[] =>
+    pending.reduce((list, p) => (p.regroup ? recount(list, p.regroup, level) : list), level === 'group' ? groups : subGroups);
   /** What a query reads now (the calendar's window and properties included): a change reads the rows again. */
   const currentKey = () => queryKey(activeView(), sentDraft(), searched, calendarRange(), drawnProperties());
   const emit = () => {
     const range = calendarRange();
     state = {
       status, info, rows: shown(), total, hasMore: cursor !== null, loadingMore, error, stale, seenVersion: Math.max(seen, info?.schema_version ?? 0),
-      views: views(), view: activeView(), draft: currentDraft(), search, searchApplied, groups, subGroups, groupsTruncated, subGroupsTruncated, calculations, people, staleRows, gap,
+      views: views(), view: activeView(), draft: currentDraft(), search, searchApplied, groups: shownGroups('group'), subGroups: shownGroups('sub_group'), groupsTruncated, subGroupsTruncated, calculations, people, staleRows, gap,
       calendarWindow: range && { from: range.from, to: range.to },
       noDate: range && noDate ? { rows: withPending(noDate.rows), total: noDate.total, hasMore: noDate.cursor !== null } : null,
     };
@@ -1462,7 +1505,7 @@ export function createDbStore(dbId: string, deps: DbDeps, source?: ViewSource): 
       // The base: what this write started from, as shown now (earlier writes in flight included).
       const base = valuesOf(shown().find((r) => r.id === rowId) ?? (noDate ? withPending(noDate.rows).find((r) => r.id === rowId) : undefined), Object.keys(values));
       const regroup = opts?.regroup;
-      const p: Pending = { id: nextPending++, rowId, values, base, ...(regroup ? { regroup } : {}) };
+      const p: Pending = { id: nextPending++, rowId, values, base, ...(regroup ? { regroup, ...(opts?.place ? { place: opts.place } : {}) } : {}) };
       pending = [...pending, p];
       inFlight++;
       stores.add(store);
@@ -1470,7 +1513,12 @@ export function createDbStore(dbId: string, deps: DbDeps, source?: ViewSource): 
       try {
         const row = await sendWrite(p);
         confirmed = confirmed.map((r) => (r.id === row.id ? { ...r, ...row } : r));
-        if (regroup) confirmed = regrouped(confirmed, rowId, regroup);
+        if (regroup) {
+          confirmed = regrouped(confirmed, rowId, regroup, opts?.place);
+          // The counts stay moved until the notice's re-read brings the server's (as a move's do).
+          groups = recount(groups, regroup, 'group');
+          subGroups = recount(subGroups, regroup, 'sub_group');
+        }
         if (noDate) noDate = { ...noDate, rows: noDate.rows.map((r) => (r.id === row.id ? { ...r, ...row } : r)) };
         // New options (a select's "Oluştur") are in the schema now.
         if (info && createsOptions(values, info.schema.properties)) void refresh({ schema: true });

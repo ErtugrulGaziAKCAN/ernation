@@ -9,8 +9,9 @@ import { isFileUrl } from '../../page/icons';
 // property, or the start of its body. Bodies come from one batched POST /api/pages/previews per
 // window of cards coming into view (≤ 50 ids a call), kept per row and edit time: a card seen again
 // at the same `edited_at` asks nothing, unless the body the answer gave is older than the row's
-// last write (a body saved later, after its room's copy to D1, moves only the body's own time,
-// review M2): then it is asked again when seen, at most once a minute. A page the reader cannot see
+// last write and it was read within a minute of that write (a body saved then reaches D1 within
+// its room's copy delay, moving only the body's own time, review M2): then it is asked again once,
+// when seen a minute later, and never again at that row time (re-review N2). A page the reader cannot see
 // is absent from the answer, so it previews as empty and nothing of it is ever shown.
 
 export type PreviewSrc = { kind: 'image'; url: string } | { kind: 'fill'; background: string } | { kind: 'content'; pageId: string } | null;
@@ -88,8 +89,8 @@ export function createPreviewLoader(deps: {
 }): PreviewLoader {
   const schedule = deps.schedule ?? ((fn) => void setTimeout(fn, FRAME_MS));
   const now = deps.now ?? Date.now;
-  /** Per row: the row time asked at, the body time answered, when it was read, the blocks. */
-  const cache = new Map<string, { at: number; body: number; readAt: number; blocks: unknown[] }>();
+  /** Per row: the row time asked at, the body time answered, when it was read, whether it was asked again at that row time, the blocks. */
+  const cache = new Map<string, { at: number; body: number; readAt: number; rechecked: boolean; blocks: unknown[] }>();
   /** Asked or in flight, by id: the edit time asked for. */
   const asked = new Map<string, number>();
   let waiting = new Map<string, number>();
@@ -117,7 +118,14 @@ export function createPreviewLoader(deps: {
             if (asked.get(id) === at) asked.delete(id);
             const x = got.get(id);
             // Absent (out of reach, or gone): an empty preview, trusted as such.
-            cache.set(id, { at, body: x ? (typeof x.edited_at === 'number' ? x.edited_at : at) : Infinity, readAt, blocks: x && Array.isArray(x.blocks) ? x.blocks : [] });
+            const before = cache.get(id);
+            cache.set(id, {
+              at,
+              body: x ? (typeof x.edited_at === 'number' ? x.edited_at : at) : Infinity,
+              readAt,
+              rechecked: before?.at === at,
+              blocks: x && Array.isArray(x.blocks) ? x.blocks : [],
+            });
           }
           changed();
         })
@@ -134,7 +142,10 @@ export function createPreviewLoader(deps: {
     want(id, editedAt) {
       const c = cache.get(id);
       if (asked.get(id) === editedAt) return;
-      if (c && c.at === editedAt && (c.body >= editedAt || now() - c.readAt < PREVIEW_RECHECK_MS)) return;
+      // Asked again at the same row time only once, and only when the first read came within a
+      // minute of the row's write (its body may not have been in D1 yet): a body older than the
+      // row's write is the usual case (a property changed later, or no body), not a stale one (re-review N2).
+      if (c && c.at === editedAt && (c.body >= editedAt || c.rechecked || c.readAt - editedAt >= PREVIEW_RECHECK_MS || now() - c.readAt < PREVIEW_RECHECK_MS)) return;
       asked.set(id, editedAt);
       waiting.set(id, editedAt);
       if (!scheduled) {

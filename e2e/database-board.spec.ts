@@ -201,6 +201,11 @@ test('a refused drop returns the card and shows a toast (board grouped by a form
   const movingId = await rowId(moving);
   const written = owner.waitForResponse((r) => r.request().method() === 'PATCH' && new URL(r.url()).pathname === `/api/pages/${movingId}/properties` && r.ok());
   await drag(owner, card, column(owner, 'sry').getByTestId('board-card').first(), 4);
+  // At once at its sorted place among Sürüyor's cards (Sayı descending; re-review N4), and so after the write.
+  const sayiOrder = async () => (await column(owner, 'sry').locator('.board-card-name').allInnerTexts()).slice(0, 6).map((t) => Number(t.replace('Görev ', '')) - 1);
+  await expect(cardIn(column(owner, 'sry'), moving)).toBeVisible();
+  expect(await sayiOrder()).toEqual([...(await sayiOrder())].sort((x, y) => y - x));
+  expect((await sayiOrder()).includes(Number(moving.replace('Görev ', '')) - 1)).toBe(true);
   await written;
   await expect(cardIn(column(owner, 'sry'), moving)).toBeVisible();
   owner.off('request', countMoves);

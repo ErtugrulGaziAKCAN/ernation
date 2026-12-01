@@ -97,6 +97,23 @@ describe('cardPreviewSrc', () => {
     late.want('r', 7);
     await late.flush();
     expect(recheck).toHaveLength(2);
+    // Re-review N2: a card whose body stays older than its row's write (a property changed after the
+    // body, or no body at all) is asked again at most once per row time, however many notices
+    // come; and not at all when it was first read long after that write (the body copy was in).
+    const calls: string[][] = [];
+    let t = 100_000;
+    const steady = createPreviewLoader({ fetch: async (ids) => (calls.push(ids), ids.map((id) => ({ id, edited_at: 1, blocks: [] }))), schedule: () => {}, now: () => t });
+    steady.want('fresh', t - 5_000); // read 5 s after its row's write: its body may not be in D1 yet
+    steady.want('old', t - 600_000); // read 10 min after its row's write
+    await steady.flush();
+    for (let notice = 0; notice < 30; notice++) {
+      t += 30_000;
+      steady.want('fresh', 95_000);
+      steady.want('old', -500_000);
+      await steady.flush();
+    }
+    expect(calls.flat().filter((id) => id === 'fresh')).toHaveLength(2);
+    expect(calls.flat().filter((id) => id === 'old')).toHaveLength(1);
     // More than 50 visible cards: one request per 50.
     const many: string[][] = [];
     const big = createPreviewLoader({ fetch: async (ids) => (many.push(ids), []), schedule: () => {} });
