@@ -666,6 +666,33 @@ export const SCREENS: Screen[] = [
       await expect(form.getByRole('textbox', { name: m.database.relation.partnerName(TITLES.projects) })).toBeVisible();
     },
   },
+  // ---- two-way relations after the fact (Plan 5 Task 9b) ----
+  {
+    name: 'relation-two-way-toggle',
+    who: 'owner',
+    open: async (page, ctx) => {
+      const menu = await propertyMenu(page, ctx, 'Proje');
+      const r = ctx.m.database.relation;
+      const toggle = menu.getByRole('switch', { name: r.showOn(TITLES.projects) });
+      await expect(toggle).toBeChecked();
+      await expect(toggle).toBeEnabled();
+      await expect(menu.getByRole('textbox', { name: r.partnerName(TITLES.projects) })).toHaveValue('Görevler');
+    },
+  },
+  {
+    name: 'relation-two-way-off-confirm',
+    who: 'owner',
+    open: async (page, ctx) => {
+      const menu = await propertyMenu(page, ctx, 'Proje');
+      const r = ctx.m.database.relation;
+      const toggle = menu.getByRole('switch', { name: r.showOn(TITLES.projects) });
+      await expect(toggle).toBeEnabled();
+      // Opens the confirm only; nothing is switched off (the seed stays as it is).
+      await toggle.click();
+      const confirm = page.getByRole('dialog', { name: r.twoWay });
+      await expect(confirm.getByTestId('property-confirm')).toContainText(r.offText('Görevler', TITLES.projects));
+    },
+  },
   {
     name: 'database-rollup-settings',
     who: 'owner',

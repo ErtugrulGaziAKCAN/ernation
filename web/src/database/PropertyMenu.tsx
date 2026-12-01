@@ -28,8 +28,8 @@ export type PropertyInput = { name: string; type: PropertyType; config?: object;
 /** The worker's schema ops (worker/src/databases/schema-ops.ts `SchemaOp`). */
 export type SchemaOp =
   | { op: 'add'; property: PropertyInput; after?: string | null }
-  | { op: 'update'; id: string; name?: string; description?: string | null; config?: object }
-  | { op: 'change_type'; id: string; type: PropertyType; config?: object }
+  | { op: 'update'; id: string; name?: string; description?: string | null; config?: object; two_way?: boolean; partner_name?: string }
+  | { op: 'change_type'; id: string; type: PropertyType; config?: object; two_way?: boolean; partner_name?: string }
   | { op: 'delete'; id: string }
   | { op: 'move'; id: string; after: string | null };
 
@@ -278,8 +278,13 @@ function RelationMenu({ prop, db, update }: { prop: Extract<PropertyDef, { type:
       dbId={db.id}
       dbTitle={db.title}
       value={value}
-      existing={{ partner }}
+      existing={{ id: prop.id, partner }}
+      schema={db.schema}
       onChange={(next) => next.limit !== value.limit && update({ limit: next.limit })}
+      onTwoWay={async (on) => {
+        // Task 9b: on makes the other side (named by the server) and fills it; off deletes it.
+        await db.enqueue(() => db.apply([{ op: 'update', id: prop.id, two_way: on }]));
+      }}
       onRenamePartner={async (name, version) => {
         // The other side lives in the related database: renamed there (`edit` on it), built on the
         // version read; a rename stays the same op on a newer one (P4-R81).
@@ -356,6 +361,13 @@ function TypeChange(props: { prop: PropertyDef; to: PropertyType; db: DbEdit; on
   const [rollup, setRollup] = useState<RollupDraft>({ relation: null, target: null, function: null });
   const ready = !NEEDS_SETTINGS.has(to) || (to === 'relation' ? !!relation.target : rollupComplete(rollup));
   const config = to === 'relation' ? { target: relation.target, limit: relation.limit } : to === 'rollup' ? rollup : startConfig(to, m);
+  // Into a two-way relation (Task 9b): the other side is made as "+" makes it; an empty name lets
+  // the server name it (P4-R79), a self relation is its own other side.
+  const partnerName = relation.partner_name?.trim();
+  const sides =
+    to === 'relation' && relation.two_way
+      ? { two_way: true, ...(partnerName && relation.target !== db.id ? { partner_name: partnerName } : {}) }
+      : {};
   return (
     <ConfirmDialog
       label={mm.confirmType}
@@ -364,11 +376,11 @@ function TypeChange(props: { prop: PropertyDef; to: PropertyType; db: DbEdit; on
       disabled={!ready}
       onCancel={props.onClose}
       onConfirm={async () => {
-        await db.apply([{ op: 'change_type', id: prop.id, type: to, ...(config ? { config } : {}) }]);
+        await db.apply([{ op: 'change_type', id: prop.id, type: to, ...(config ? { config } : {}), ...sides }]);
         props.onDone(to);
       }}
     >
-      {to === 'relation' && <RelationSettings dbId={db.id} dbTitle={db.title} value={relation} oneWay onChange={setRelation} />}
+      {to === 'relation' && <RelationSettings dbId={db.id} dbTitle={db.title} value={relation} onChange={setRelation} />}
       {to === 'rollup' && <RollupSettings dbId={db.id} schema={db.schema} value={rollup} onChange={setRollup} />}
     </ConfirmDialog>
   );

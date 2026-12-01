@@ -899,6 +899,9 @@ export const tr = {
       choose: 'Bir veritabanı seçin',
       self: (db: string) => `${db} (bu veritabanı)`,
       partnerName: (db: string) => `${db} üzerindeki adı`,
+      twoWay: 'Çift yönlü ilişki',
+      offText: (name: string, db: string) => `“${name}” alanı ${db} veritabanında silinecek ve değerleri gidecek. Devam edilsin mi?`,
+      turnOff: 'Kapat',
     },
     rollup: {
       relation: 'İlişki',
