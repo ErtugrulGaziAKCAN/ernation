@@ -1285,6 +1285,7 @@ export const tr = {
       hideSubItems: 'Alt öğeleri gizle',
       hideInView: 'Görünümde gizle',
       wrapColumn: 'Sütunu kaydır',
+      pasteNoOption: 'Yapıştırılan metin hiçbir seçenekle eşleşmiyor.',
     },
     /** A database's version history (Plan 4 Task 11, parity §2.17). */
     history: {
