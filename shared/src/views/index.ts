@@ -7,3 +7,16 @@ export { CALC_FUNCTIONS, calcAllowed, isDateLike, MAX_STORED_GROUP_KEYS, normali
 export { applyViewOps, parseViewOps, viewsBytes, type ViewOpsResult } from './ops';
 export { checkFormAnswers, visibleQuestions, type FormCheck } from './form';
 export { hasHiddenValue, hiddenPageIds, hiddenValue, isHiddenValue, keepUnseen, maskHiddenIds, type HiddenValue } from './hidden-ids';
+export {
+  emptyLayout,
+  isEmptyLayoutValue,
+  layoutSections,
+  MAX_PINNED,
+  MAX_SECTION_NAME,
+  MAX_SECTIONS,
+  normalizeLayout,
+  type LayoutSection,
+  type RelationDisplay,
+  type RowLayout,
+  type Visibility as LayoutVisibility,
+} from './layout';

@@ -1,5 +1,5 @@
 import type { Filter, FullView, PropertyDef, Schema, Sort, ViewOp } from '@ernation/shared';
-import { ArrowUpDown, Ellipsis, Link, ListChecks, ListFilter, Plus, Rows3, SlidersHorizontal } from 'lucide-react';
+import { ArrowUpDown, Database, Ellipsis, Link, ListChecks, ListFilter, Plus, Rows3, SlidersHorizontal } from 'lucide-react';
 import { useMemo, useState } from 'react';
 import { errorText, useT } from '../../i18n';
 import { MenuItem, Popover } from '../../ui/Popover';
@@ -52,6 +52,8 @@ export function Toolbar(props: {
   newView?: Partial<FullView>;
   onSelect(id: string): void;
   onAddRow(): void;
+  /** "Veritabanı ayarları" (Plan 5 Task 9): the database's own settings, opened at this anchor. */
+  onDatabaseSettings?(anchor: HTMLElement): void;
 }) {
   const m = useT();
   const mv = m.database.views;
@@ -204,6 +206,16 @@ export function Toolbar(props: {
               void copyViewLink(link(view.id), mv.linkCopied);
             }}
           />
+          {props.onDatabaseSettings && (
+            <MenuItem
+              icon={<Database size={16} />}
+              label={m.database.settings.title}
+              onSelect={() => {
+                props.onDatabaseSettings!(settings);
+                setSettings(null);
+              }}
+            />
+          )}
         </Popover>
       )}
       {panel?.kind === 'layout' && view && canEdit && <LayoutMenu anchor={panel.anchor} view={view} schema={props.schema} onClose={() => setPanel(null)} onPatch={patch} />}

@@ -184,7 +184,10 @@ test('open a row: properties above the body; edit a property and the body', asyn
   await openDb(owner, db.page.id);
   const tr = owner.locator(`tr[data-row="${made!.id}"]`);
   await tr.hover();
+  // "Aç" opens the row as the view says: a side peek by default (Plan 5 Task 9); "Tam sayfa olarak aç" the row page.
   await tr.getByTestId('db-open-row').click();
+  await expect(owner.getByTestId('peek').getByTestId('page-title')).toHaveText('Açılacak satır');
+  await owner.getByTestId('peek').getByTestId('peek-full').click();
   await expect.poll(() => pageIdOf(owner)).toBe(made!.id);
   await expect(owner.getByTestId('page-title')).toHaveText('Açılacak satır');
 

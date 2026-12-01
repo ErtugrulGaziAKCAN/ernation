@@ -10,6 +10,7 @@ import {
   ROLLUP_FUNCTIONS_BY_TYPE,
   hiddenPageIds,
   maskHiddenIds,
+  normalizeLayout,
   pruneViews,
   validateSchema,
   type View,
@@ -19,6 +20,7 @@ import {
   type Option,
   type PropertyDef,
   type PropertyType,
+  type RowLayout,
   type Schema,
   type StatusConfig,
   isObj,
@@ -136,14 +138,17 @@ type Work = {
   /** The caller's rank on it (0 for databases read only as dependants). */
   r: number;
   version: number;
-  before: { schema: string; views: string };
+  /** `layout`: the stored layout normalized for the schema read, `layoutText` the stored text itself. */
+  before: { schema: string; views: string; layout: string; layoutText: string };
   schema: Schema;
   views: View[];
+  /** The row page layout (Plan 5 Task 9): a deleted or retyped property leaves it. */
+  layout: RowLayout;
   /** Property ids whose deletion or new type may break view conditions. */
   touched: Set<string>;
 };
 
-type DbRead = { id: string; schema: string; views: string; version: number; title: string; trashed_at: number | null; locked: number; r: number; uid_prefix?: string | null; schema_version?: number };
+type DbRead = { id: string; schema: string; views: string; layout: string | null; version: number; title: string; trashed_at: number | null; locked: number; r: number; uid_prefix?: string | null; schema_version?: number };
 /** An account; `listable`: 1 when the actor may list it (list-users' set, P4-R64). */
 type UserRead = { id: string; name: string; email: string; listable: number | null };
 type RowRead = PageRowOut;
@@ -164,10 +169,11 @@ function workOf(d: DbRead): Work {
   if (!Array.isArray(schema.properties)) schema.properties = [];
   if (schema.sub_items === undefined) schema.sub_items = null;
   const views = parse<View[]>(d.views, []);
+  const layout = normalizeLayout(schema, parse<Record<string, unknown>>(d.layout ?? '{}', {}));
   return {
     id: d.id, title: d.title, trashed: d.trashed_at !== null, locked: !!d.locked, r: d.r, version: d.version,
-    before: { schema: JSON.stringify(schema), views: JSON.stringify(Array.isArray(views) ? views : []) },
-    schema, views: Array.isArray(views) ? views : [], touched: new Set(),
+    before: { schema: JSON.stringify(schema), views: JSON.stringify(Array.isArray(views) ? views : []), layout: JSON.stringify(layout), layoutText: d.layout ?? '{}' },
+    schema, views: Array.isArray(views) ? views : [], layout, touched: new Set(),
   };
 }
 
@@ -257,7 +263,7 @@ export async function updateSchema(
   for (const t of newTargets) if (!UUID.test(t)) return refuse(404, 'page_not_found');
 
   const dbCols = (rank: string) =>
-    `d.page_id AS id, d.schema, d.views, d.version, p.title, p.trashed_at, p.locked, ${rank} AS r`;
+    `d.page_id AS id, d.schema, d.views, d.layout, d.version, p.title, p.trashed_at, p.locked, ${rank} AS r`;
   const extra: D1PreparedStatement[] = [
     d1.prepare(`SELECT ${dbCols('0')}, d.uid_prefix, d.schema_version FROM databases d JOIN pages p ON p.id = d.page_id WHERE d.page_id = ?1`).bind(dbId),
     // Its relation targets and the new ones, with the caller's rank on each.
@@ -465,6 +471,11 @@ export async function updateSchema(
   // pruned set moves views_version too (Plan 5 F7).
   const schemas = new Map([...work.values()].map((w) => [w.id, w.schema]));
   for (const w of work.values()) if (w.touched.size > 0) w.views = pruneViews(w.schema, w.views, { changed: w.touched, formulaTypes: formulaTypes(w.id, schemas) });
+  // The row page layout keeps only what the new schema holds (a deleted property, a relation retyped); it moves views_version too.
+  for (const w of work.values()) w.layout = normalizeLayout(w.schema, w.layout);
+  const layoutMoved = (w: Work) => JSON.stringify(w.layout) !== w.before.layout;
+  // An unmoved layout is written back as stored (never re-encoded): views_version moves only when it changed.
+  const layoutText = (w: Work) => (layoutMoved(w) ? JSON.stringify(w.layout) : w.before.layoutText);
 
   // Rows: converted values and unique numbers, written once each.
   if (plan.numberRows) {
@@ -481,9 +492,10 @@ export async function updateSchema(
 
   const written = [...work.values()].filter(
     // Trashed databases too: their formulas and rollups are right again when they come back.
-    (w) => w === A || JSON.stringify(w.schema) !== w.before.schema || JSON.stringify(w.views) !== w.before.views,
+    (w) => w === A || JSON.stringify(w.schema) !== w.before.schema || JSON.stringify(w.views) !== w.before.views || layoutMoved(w),
   );
-  const aChanged = JSON.stringify(A.schema) !== A.before.schema || JSON.stringify(A.views) !== A.before.views || rowWrites.length > 0 || prefix !== (self.uid_prefix ?? null);
+  const aChanged =
+    JSON.stringify(A.schema) !== A.before.schema || JSON.stringify(A.views) !== A.before.views || layoutMoved(A) || rowWrites.length > 0 || prefix !== (self.uid_prefix ?? null);
   const unseen = idsOf(res[at.hidden]);
   if (!aChanged && written.length === 1) return ok({ schema: A.schema, views: maskHiddenIds(A.views, unseen), version: A.version, schema_version: self.schema_version ?? 0 });
   // Another database the ops alter (a partner dropped or made one-way, rollups repaired, formulas
@@ -508,8 +520,9 @@ export async function updateSchema(
   for (const w of [A, ...written.filter((w) => w !== A)]) {
     stmts.push(
       stmt(
-        `UPDATE databases SET schema = ?5, views_version = views_version + (views IS NOT ?6), views = ?6, version = version + 1${w === A ? ', uid_prefix = ?7' : ''} WHERE page_id = ?4 AND ${guard}`,
-        w.id, JSON.stringify(w.schema), JSON.stringify(w.views), ...(w === A ? [prefix] : []),
+        `UPDATE databases SET schema = ?5, views_version = views_version + (views IS NOT ?6 OR layout IS NOT ?7), views = ?6, layout = ?7,
+           version = version + 1${w === A ? ', uid_prefix = ?8' : ''} WHERE page_id = ?4 AND ${guard}`,
+        w.id, JSON.stringify(w.schema), JSON.stringify(w.views), layoutText(w), ...(w === A ? [prefix] : []),
       ),
     );
   }
@@ -597,6 +610,7 @@ export async function updateSchema(
     const after = versions.get(w.id);
     const inStep = after === w.version + 1 && c.version === w.version;
     c.views = w.views;
+    c.layout = w.layout;
     c.views_version = viewsVersions.get(w.id) ?? c.views_version;
     if (w === A) {
       c.uid_prefix = prefix;
@@ -633,7 +647,7 @@ export async function updateSchema(
   }
   onWritten?.(written.map((w) => ({
     id: w.id, schema: w.schema, schema_version: schemaVersions.get(w.id),
-    ...(JSON.stringify(w.views) !== w.before.views ? { views_version: viewsVersions.get(w.id) } : {}),
+    ...(JSON.stringify(w.views) !== w.before.views || layoutMoved(w) ? { views_version: viewsVersions.get(w.id) } : {}),
   })));
   return ok({ schema: A.schema, views: maskHiddenIds(A.views, unseen), version: versions.get(dbId) ?? A.version + 1, schema_version: schemaVersions.get(dbId) ?? (self.schema_version ?? 0) });
 }

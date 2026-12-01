@@ -170,6 +170,38 @@ databases.patch('/:id/views', async (c) => {
   return jsonText(c, unwrap(await workspace(c.env).updateViews(callerOf(me), { db: id }, input.ops)));
 });
 
+/** The layout route's bodies: at most 32 KB (a layout names property ids and section names only). */
+const MAX_LAYOUT_BODY = 32_768;
+
+/**
+ * PATCH /api/databases/:id/layout {layout}: the row page layout (spec §4, Plan 5 Task 9; `edit` on
+ * the database, unlocked; the DO checks and normalizes) → `{ layout, views_version }`. One DO call.
+ */
+databases.patch('/:id/layout', async (c) => {
+  const me = await requireUser(c);
+  const id = c.req.param('id');
+  requireJson(c);
+  const input = await jsonBody(c, MAX_LAYOUT_BODY);
+  if (!UUID.test(id)) fail(404, 'page_not_found');
+  return jsonText(c, unwrap(await workspace(c.env).setLayout(callerOf(me), id, input.layout)));
+});
+
+/**
+ * POST /api/databases/:id/rows/read {ids}: up to 100 rows of this database by id, each checked by
+ * its own visibility in the DO (`readRows`), so a reader who sees related rows but not their
+ * database still gets them, with `database.title` null (F19). Ids the reader cannot see, unknown
+ * ones and rows of another database are left out alike; none left → 404 page_not_found. The
+ * Worker checks nothing itself: one DO call.
+ */
+databases.post('/:id/rows/read', async (c) => {
+  const me = await requireUser(c);
+  const id = c.req.param('id');
+  const input = await body(c);
+  if (!UUID.test(id)) fail(404, 'page_not_found');
+  const opt = (k: string) => (typeof input[k] === 'string' ? (input[k] as string) : undefined);
+  return jsonText(c, unwrap(await workspace(c.env).rows(callerOf(me), input.ids, { tz: opt('tz'), locale: opt('locale'), db: id })));
+});
+
 /**
  * POST /api/databases/:id/duplicate {after?, title?, subpage_block?}: a copy of the database right
  * after it (or after the sibling `after`) with the same title (or `title`): schema, views, rows
@@ -312,7 +344,7 @@ resolve.get('/:ref', async (c) => {
 });
 
 /**
- * GET /api/pages/:id/properties?tz=&locale= → `{ database: { id, title, schema }, row }` (`view`
+ * GET /api/pages/:id/properties?tz=&locale= → `{ database: { id, title, schema, layout }, row }` (`view`
  * on the row; the DO checks it): the row's values as the caller sees them, volatile formulas in
  * `tz`. One DO call.
  */
