@@ -64,7 +64,6 @@ export function HistoryPanel({ editor, onClose }: { editor: AnyEditor; onClose: 
   const [confirm, setConfirm] = useState<string | null>(null);
   const [restoring, setRestoring] = useState(false);
   const panel = useRef<HTMLElement>(null);
-  const more = useRef<HTMLDivElement>(null);
   const close = useRef(onClose);
   close.current = onClose;
 
@@ -99,17 +98,6 @@ export function HistoryPanel({ editor, onClose }: { editor: AnyEditor; onClose: 
   // The version the editor shows now (not one still loading), for the live region.
   const displayed = state.mode === 'versions' && state.displayed.type === 'snapshot' ? rows.find((r) => r.id === (state.displayed as { id: string }).id) : undefined;
 
-  // Older versions load as the end of the list comes into view.
-  useEffect(() => {
-    const el = more.current;
-    if (!el || nextCursor === undefined || typeof IntersectionObserver === 'undefined') return;
-    const io = new IntersectionObserver((entries) => {
-      if (entries.some((e) => e.isIntersecting)) void versioning.loadMore();
-    });
-    io.observe(el);
-    return () => io.disconnect();
-  }, [nextCursor, versioning, rows.length]);
-
   /** Shows version `id`, compared with the one before it when `compare` (loading older ones if needed). */
   const show = async (id: string, compare: boolean) => {
     let list = versioning.store.state.mode === 'versions' ? (versioning.store.state.history.data ?? []) : [];
@@ -140,16 +128,6 @@ export function HistoryPanel({ editor, onClose }: { editor: AnyEditor; onClose: 
     else if (r.status === 'error') toast(failureText(r.error, m));
   };
 
-  const onListKey = (e: KeyboardEvent<HTMLUListElement>) => {
-    if (e.key !== 'ArrowDown' && e.key !== 'ArrowUp') return;
-    const buttons = [...e.currentTarget.querySelectorAll<HTMLButtonElement>('.history-row')];
-    const at = buttons.indexOf(document.activeElement as HTMLButtonElement);
-    const to = buttons[Math.max(0, Math.min(buttons.length - 1, at + (e.key === 'ArrowDown' ? 1 : -1)))];
-    if (!to) return;
-    e.preventDefault();
-    to.focus();
-  };
-
   const host = document.querySelector<HTMLElement>('[data-testid="main"]') ?? document.body;
   return createPortal(
     <aside
@@ -177,32 +155,18 @@ export function HistoryPanel({ editor, onClose }: { editor: AnyEditor; onClose: 
       </label>
       <div className="history-list-wrap" aria-busy={versions?.status === 'pending' || undefined}>
         {versions?.status === 'success' && rows.length === 0 && <p className="history-empty">{m.history.empty}</p>}
-        {rows.length > 0 && (
-          <ul className="history-list" aria-label={m.history.versions} onKeyDown={onListKey}>
-            {rows.map((row) => {
-              const meta = row.metadata as HistoryMeta | undefined;
-              const names = (meta?.actors ?? []).map((a) => a.name).filter(Boolean).join(', ');
-              const selected = row.id === shownId;
-              return (
-                <li key={row.id}>
-                  <button
-                    type="button"
-                    className={`history-row${selected ? ' selected' : ''}`}
-                    aria-current={selected ? 'true' : undefined}
-                    onClick={() => void show(row.id, showChanges)}
-                  >
-                    <span className="history-date">{formatDate(row.createdAt, DATE)}</span>
-                    {row.restoredFrom && (
-                      <span className="history-restored">{fillParams(m.history.restoredFrom, { date: formatDate(row.restoredFrom.createdAt, DATE) })}</span>
-                    )}
-                    {names && <span className="history-names">{names}</span>}
-                  </button>
-                </li>
-              );
-            })}
-          </ul>
-        )}
-        {nextCursor !== undefined && <div ref={more} className="history-more" />}
+        <HistoryList
+          items={rows.map((row) => ({
+            id: row.id,
+            at: row.createdAt,
+            names: ((row.metadata as HistoryMeta | undefined)?.actors ?? []).map((a) => a.name).filter(Boolean).join(', '),
+            restoredFrom: row.restoredFrom?.createdAt ?? null,
+          }))}
+          selected={shownId}
+          hasMore={nextCursor !== undefined}
+          onLoadMore={() => void versioning.loadMore()}
+          onSelect={(id) => void show(id, showChanges)}
+        />
       </div>
       <div className="ern-visually-hidden" role="status" aria-live="polite" data-testid="history-status">
         {displayed ? fillParams(m.history.showing, { date: formatDate(displayed.createdAt, DATE) }) : ''}
@@ -215,21 +179,88 @@ export function HistoryPanel({ editor, onClose }: { editor: AnyEditor; onClose: 
         </footer>
       )}
       {confirm && (
-        <Modal label={m.history.confirm} onClose={() => !restoring && setConfirm(null)} className="narrow">
-          <div className="modal-body">
-            <p className="modal-text">{m.history.confirmText}</p>
-            <div className="history-confirm-actions">
-              <button type="button" className="secondary-button" disabled={restoring} onClick={() => setConfirm(null)}>
-                {m.history.cancel}
-              </button>
-              <button type="button" className="primary-button" disabled={restoring} onClick={() => void restore(confirm)}>
-                {m.history.restore}
-              </button>
-            </div>
-          </div>
-        </Modal>
+        <RestoreConfirm text={m.history.confirmText} busy={restoring} onCancel={() => setConfirm(null)} onConfirm={() => void restore(confirm)} />
       )}
     </aside>,
     host,
+  );
+}
+
+/** One version in a history list: its time, who edited, and the version it restored, if any. */
+export type HistoryItem = { id: string; at: number; names: string; restoredFrom: number | null };
+
+/**
+ * The versions, newest first (a page's and a database's panel share it): each a button with its
+ * date, a restore's source date and the editors' names; the arrows move between them; older ones
+ * load as the end of the list comes into view.
+ */
+export function HistoryList(props: { items: HistoryItem[]; selected: string | null; hasMore: boolean; onLoadMore(): void; onSelect(id: string): void }) {
+  const m = useT();
+  const more = useRef<HTMLDivElement>(null);
+  const load = useRef(props.onLoadMore);
+  load.current = props.onLoadMore;
+  useEffect(() => {
+    const el = more.current;
+    if (!el || !props.hasMore || typeof IntersectionObserver === 'undefined') return;
+    const io = new IntersectionObserver((entries) => {
+      if (entries.some((e) => e.isIntersecting)) load.current();
+    });
+    io.observe(el);
+    return () => io.disconnect();
+  }, [props.hasMore, props.items.length]);
+  const onListKey = (e: KeyboardEvent<HTMLUListElement>) => {
+    if (e.key !== 'ArrowDown' && e.key !== 'ArrowUp') return;
+    const buttons = [...e.currentTarget.querySelectorAll<HTMLButtonElement>('.history-row')];
+    const at = buttons.indexOf(document.activeElement as HTMLButtonElement);
+    const to = buttons[Math.max(0, Math.min(buttons.length - 1, at + (e.key === 'ArrowDown' ? 1 : -1)))];
+    if (!to) return;
+    e.preventDefault();
+    to.focus();
+  };
+  return (
+    <>
+      {props.items.length > 0 && (
+        <ul className="history-list" aria-label={m.history.versions} onKeyDown={onListKey}>
+          {props.items.map((row) => {
+            const selected = row.id === props.selected;
+            return (
+              <li key={row.id}>
+                <button type="button" className={`history-row${selected ? ' selected' : ''}`} aria-current={selected ? 'true' : undefined} onClick={() => props.onSelect(row.id)}>
+                  <span className="history-date">{formatDate(row.at, DATE)}</span>
+                  {row.restoredFrom !== null && <span className="history-restored">{fillParams(m.history.restoredFrom, { date: formatDate(row.restoredFrom, DATE) })}</span>}
+                  {row.names && <span className="history-names">{row.names}</span>}
+                </button>
+              </li>
+            );
+          })}
+        </ul>
+      )}
+      {props.hasMore && <div ref={more} className="history-more" />}
+    </>
+  );
+}
+
+/** "Sürümü geri yükle?": the question, "Vazgeç" and "Geri yükle"; a refusal stays in the window. */
+export function RestoreConfirm(props: { text: string; busy: boolean; error?: string | null; onCancel(): void; onConfirm(): void }) {
+  const m = useT();
+  return (
+    <Modal label={m.history.confirm} onClose={() => !props.busy && props.onCancel()} className="narrow">
+      <div className="modal-body">
+        <p className="modal-text">{props.text}</p>
+        {props.error && (
+          <p className="form-error history-error" role="alert">
+            {props.error}
+          </p>
+        )}
+        <div className="history-confirm-actions">
+          <button type="button" className="secondary-button" disabled={props.busy} onClick={props.onCancel}>
+            {m.history.cancel}
+          </button>
+          <button type="button" className="primary-button" disabled={props.busy} onClick={props.onConfirm}>
+            {m.history.restore}
+          </button>
+        </div>
+      </div>
+    </Modal>
   );
 }

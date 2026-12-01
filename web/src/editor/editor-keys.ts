@@ -20,7 +20,7 @@ import {
 import { fillCells } from './blocks/table-ops';
 import { markPlainPaste } from './paste';
 import { isBlockSelection, selectCurrentBlock, selectedBlocks } from './selection';
-import { currentPlatform, shortcutFor, type BlockTypeKey, type EditorShortcut } from './shortcuts';
+import { currentPlatform, ignoresHeldKey, shortcutFor, type BlockTypeKey, type EditorShortcut } from './shortcuts';
 
 // Runs the editor shortcuts of shortcuts.ts on the live editor. It listens on the editor's
 // element in the capture phase, ahead of BlockNote's own block-type keys (which use other
@@ -97,7 +97,10 @@ function run(editor: AnyEditor, view: EditorView, cmd: EditorShortcut, event: Ke
     }
     case 'duplicate': {
       if (!editor.isEditable) return false;
+      // A held ⌘D duplicates once (P4-R83 I3): a subpage block's copy is a server write; repeats are kept from the browser.
+      // Fill-down in a table cell selection stays a local edit, so a held key keeps repeating it.
       if (isTableCellSelection(sel)) return editor.transact((tr) => fillCells(tr, sel, 'down')) || true;
+      if (ignoresHeldKey(cmd, event)) return true;
       const ids = targetIds(editor, view);
       if (ids.length > 1) duplicateBlocks(editor, ids);
       else duplicateBlock(editor, ids[0]!);

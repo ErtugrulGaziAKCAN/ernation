@@ -6,6 +6,9 @@ import { closeFind, FindBar, useFindOpen } from '../editor/FindBar';
 import { consumeFocusTitle, setIcon } from '../shell/actions';
 import { canEdit } from '../shell/tree-model';
 import { patchLocalPage, refreshTree } from '../shell/tree-store';
+import { patchOffTree } from '../shell/off-tree';
+import { DatabaseView } from '../database/DatabaseView';
+import { RowProperties } from '../database/RowProperties';
 import { toast } from '../ui/toast';
 import { CoverPicker } from './CoverPicker';
 import { coverImage, coverStyle, randomCover } from './covers';
@@ -23,6 +26,8 @@ import { bodyEditable, loadPage, savePage, usePageState } from './page-state';
 // a gradient or an image (IconPicker, CoverPicker; Plan 3 Task 9).
 // The editor is its own chunk: the shell does not load BlockNote until a page opens.
 // ⌘F opens the page's find bar (editor/FindBar.tsx, Plan 3 Task 11) over the page's top right.
+// A database shows its table in place of the body (database/DatabaseView.tsx), full width; a
+// database row shows its properties above its body (database/RowProperties.tsx, Plan 4 Task 10).
 
 const PageEditor = lazy(() => import('../editor/PageEditor'));
 const SAVE_MS = 300;
@@ -50,7 +55,8 @@ export function PageView({ page }: { page: TreePage }) {
   // A `file:` cover or icon of another page is copied under this one first (page/file-copies.ts).
   const changeCover = (next: string | null) => void carryFileValue(next, page.id).then((cover) => savePage(page.id, { cover }));
   const changeIcon = (next: string | null) => void carryFileValue(next, page.id).then((icon) => setIcon(page.id, icon));
-  const frame = ['page-frame', detail?.full_width && 'full', detail && detail.font !== 'default' && `font-${detail.font}`, detail?.small_text && 'small-text']
+  const isDatabase = page.kind === 'database';
+  const frame = ['page-frame', (detail?.full_width || isDatabase) && 'full', detail && detail.font !== 'default' && `font-${detail.font}`, detail?.small_text && 'small-text']
     .filter(Boolean)
     .join(' ');
 
@@ -102,14 +108,21 @@ export function PageView({ page }: { page: TreePage }) {
               )}
               <PageTitle page={page} editable={editable} />
             </div>
-            <div className="page-body" data-testid="page-body">
-              {detail && locked && !state.unlocked && <LockBanner page={detail} />}
-              {detail && (
-                <Suspense fallback={null}>
-                  <PageEditor page={page} detail={detail} editable={bodyEditable(page, state)} />
-                </Suspense>
-              )}
-            </div>
+            {isDatabase ? (
+              <DatabaseView page={page} />
+            ) : (
+              <>
+                {page.kind === 'row' && <RowProperties page={page} />}
+                <div className="page-body" data-testid="page-body">
+                  {detail && locked && !state.unlocked && <LockBanner page={detail} />}
+                  {detail && (
+                    <Suspense fallback={null}>
+                      <PageEditor page={page} detail={detail} editable={bodyEditable(page, state)} />
+                    </Suspense>
+                  )}
+                </div>
+              </>
+            )}
           </div>
         </div>
         {picker?.kind === 'emoji' && (
@@ -176,6 +189,7 @@ function PageTitle({ page, editable }: { page: TreePage; editable: boolean }) {
           const title = (el.textContent ?? '').replace(/\n/g, ' ');
           pending.current = title;
           patchLocalPage(page.id, { title });
+          patchOffTree(page.id, { title });
           if (timer.current) clearTimeout(timer.current);
           timer.current = setTimeout(() => void flush(), SAVE_MS);
         }}

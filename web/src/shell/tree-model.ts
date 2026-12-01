@@ -25,11 +25,46 @@ export function parentKeyOf(p: TreePage): string | null {
 
 const byPosition = (a: TreePage, b: TreePage) => (a.position < b.position ? -1 : a.position > b.position ? 1 : a.id < b.id ? -1 : 1);
 
+/**
+ * The pages whose path reaches the top: a page whose parent page is not in the tree (a page under
+ * a database row, which /api/tree leaves out, P4-R35) is dropped with its descendants. A page
+ * whose parent is hidden from the caller has no parent id and stays (Notion's "Shared").
+ */
+function rooted(pages: TreePage[]): Map<string, TreePage> {
+  const all = new Map(pages.map((p) => [p.id, p]));
+  const ok = new Map<string, boolean>();
+  const reaches = (start: TreePage): boolean => {
+    const path: string[] = [];
+    let p: TreePage | undefined = start;
+    let result = true;
+    while (p) {
+      const known = ok.get(p.id);
+      if (known !== undefined) {
+        result = known;
+        break;
+      }
+      if (path.includes(p.id)) break; // a cycle: never from the server; keep what is there
+      path.push(p.id);
+      if ((p.parent_kind !== 'page' && p.parent_kind !== 'database') || !p.parent_id) break;
+      const parent = all.get(p.parent_id);
+      if (!parent) {
+        result = false;
+        break;
+      }
+      p = parent;
+    }
+    for (const id of path) ok.set(id, result);
+    return result;
+  };
+  const out = new Map<string, TreePage>();
+  for (const p of pages) if (reaches(p)) out.set(p.id, p);
+  return out;
+}
+
 export function buildModel(tree: Tree): Model {
-  const byId = new Map<string, TreePage>();
+  const byId = rooted(tree.pages);
   const children = new Map<string, TreePage[]>();
-  for (const p of tree.pages) {
-    byId.set(p.id, p);
+  for (const p of byId.values()) {
     if (p.kind === 'row') continue;
     const key = parentKeyOf(p);
     if (!key) continue;

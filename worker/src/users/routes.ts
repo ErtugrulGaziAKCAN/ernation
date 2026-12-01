@@ -26,20 +26,27 @@ const JSON_TYPE = { 'content-type': 'application/json; charset=UTF-8' };
 export const users = new Hono<AppEnv>();
 
 /**
- * The people the caller may see, as JSON text built by D1: a non-guest sees
- * every active account; a guest sees themselves and the people on the person
- * grants of live pages they can see (R19). One D1 call. Also the MCP
- * list-users tool.
+ * SQL true when account `u` (a users row alias) is one the caller (`me`, an SQL expression of their
+ * id) may see: an active, enabled account; for a guest only themselves and the people on the
+ * person grants of live pages they can see (R19). `list-users`, and the emails an agent may name
+ * in filters and values (MCP, Task 8 I1), use this one set.
+ */
+export function listableUserSql(u: string, me: string, role: Role): string {
+  // `+`: a lookup by id or email stays on that index, never walks the status index.
+  const active = `+${u}.disabled_at IS NULL AND +${u}.status = 'active'`;
+  if (role !== 'guest') return `${active} AND ${me} IS NOT NULL`;
+  return `${active} AND (${u}.id = ${me} OR 'u:' || ${u}.id IN (
+           SELECT g.principal FROM acl_grants g JOIN (${myAclsSql(me)}) m ON m.acl_id = g.acl_id
+           WHERE g.level <> 'none' AND substr(g.principal, 1, 2) = 'u:'
+             AND EXISTS (SELECT 1 FROM pages lp WHERE lp.acl_id = g.acl_id AND lp.trashed_at IS NULL)))`;
+}
+
+/**
+ * The people the caller may see (listableUserSql), as JSON text built by D1. One D1 call. Also
+ * the MCP list-users tool.
  */
 export async function usersJson(db: D1Database, me: { id: string; role: Role }): Promise<string> {
-  const sql =
-    me.role === 'guest'
-      ? `SELECT json_group_array(${USER_JSON} ORDER BY u.name, u.id) AS users FROM users u
-         WHERE u.disabled_at IS NULL AND u.status = 'active' AND (u.id = ?1 OR 'u:' || u.id IN (
-           SELECT g.principal FROM acl_grants g JOIN (${myAclsSql('?1')}) m ON m.acl_id = g.acl_id
-           WHERE g.level <> 'none' AND substr(g.principal, 1, 2) = 'u:'
-             AND EXISTS (SELECT 1 FROM pages lp WHERE lp.acl_id = g.acl_id AND lp.trashed_at IS NULL)))`
-      : `SELECT json_group_array(${USER_JSON} ORDER BY u.name, u.id) AS users FROM users u WHERE u.disabled_at IS NULL AND u.status = 'active' AND ?1 IS NOT NULL`;
+  const sql = `SELECT json_group_array(${USER_JSON} ORDER BY u.name, u.id) AS users FROM users u WHERE ${listableUserSql('u', '?1', me.role)}`;
   const row = await db.prepare(sql).bind(me.id).first<{ users: string }>();
   return `{"users":${row?.users ?? '[]'}}`;
 }

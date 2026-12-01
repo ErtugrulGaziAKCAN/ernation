@@ -23,3 +23,18 @@ export function tabWrap(shift: boolean, index: number, count: number): number | 
   if (shift && index === 0) return count - 1;
   return null;
 }
+
+/**
+ * Radio group keys (WAI-ARIA radio group): the index an arrow moves the checked radio to (Right
+ * and Down forward, Left and Up back, wrapping), or null for another key. The group is one tab
+ * stop: the checked radio (else the first).
+ */
+export function radioMove(key: string, index: number, count: number): number | null {
+  if (count <= 0) return null;
+  const at = index < 0 ? 0 : index;
+  if (key === 'ArrowRight' || key === 'ArrowDown') return (at + 1) % count;
+  if (key === 'ArrowLeft' || key === 'ArrowUp') return (at - 1 + count) % count;
+  if (key === 'Home') return 0;
+  if (key === 'End') return count - 1;
+  return null;
+}

@@ -20,6 +20,96 @@ const b64url = (b: Uint8Array) => Buffer.from(b).toString('base64url');
 
 type Page = { id: string };
 type Ts = { id: string };
+type Prop = { id: string; name: string; type: string; config: { options?: { id: string; name: string }[] } };
+type Db = { page: { id: string }; database: { schema: { properties: Prop[] } } };
+
+/**
+ * The databases of the sweep (Plan 4 Task 10): Projeler (three projects with a budget), Görevler
+ * (8 rows of every common type, a relation to Projeler, a formula and a rollup), an empty one,
+ * and one the member may only view.
+ */
+async function seedDatabases(owner: import('@playwright/test').Page, genel: string, priv: { kind: 'private'; id: string }, memberId: string) {
+  const parent = { kind: 'teamspace', id: genel };
+  const create = (title: string, properties: object[], where: object = parent) => apiIn<Db>(owner, 'POST', '/api/databases', { parent: where, title, properties });
+  const rows = (db: string, list: object[]) => apiIn<{ rows: { id: string }[] }>(owner, 'POST', `/api/databases/${db}/rows`, { rows: list }).then((r) => r.rows.map((x) => x.id));
+  const schemaOps = (db: string, ops: object[]) => apiIn(owner, 'PATCH', `/api/databases/${db}/schema`, { ops });
+  const schemaOf = async (db: string) => (await apiIn<{ database: { schema: { properties: Prop[] } } }>(owner, 'GET', `/api/databases/${db}`)).database.schema.properties;
+
+  const projects = await create(TITLES.projects, [{ name: 'Bütçe', type: 'number', config: { format: 'lira' } }]);
+  const budget = projects.database.schema.properties.find((p) => p.name === 'Bütçe')!.id;
+  const [web, mobile, ads] = await rows(projects.page.id, [
+    { title: 'Web sitesi', values: { [budget]: 120000 } },
+    { title: 'Mobil uygulama', values: { [budget]: 250000 } },
+    { title: 'Pazarlama', values: { [budget]: 40000 } },
+  ]);
+
+  const tasks = await create(TITLES.tasks, [
+    { name: 'Kimlik', type: 'unique_id', config: { prefix: 'GOREV' } },
+    { name: 'Durum', type: 'select', config: { options: [{ name: 'Yapılacak', color: 'gray' }, { name: 'Sürüyor', color: 'blue' }, { name: 'Bitti', color: 'green' }] } },
+    { name: 'Etiketler', type: 'multi_select', config: { options: [{ name: 'Tasarım', color: 'purple' }, { name: 'Arka uç', color: 'orange' }, { name: 'Acil', color: 'red' }, { name: 'Belge', color: 'default' }] } },
+    { name: 'Bitiş', type: 'date' },
+    { name: 'Sorumlu', type: 'people' },
+    { name: 'Puan', type: 'number', config: { show_as: 'bar', divide_by: 10, color: 'green' } },
+    { name: 'İlerleme', type: 'number', config: { format: 'percent', show_as: 'ring', divide_by: 1, color: 'blue' } },
+    { name: 'Tamam', type: 'checkbox' },
+    { name: 'Not', type: 'rich_text' },
+    { name: 'Site', type: 'url' },
+    { name: 'E-posta', type: 'email' },
+    { name: 'Telefon', type: 'phone' },
+    { name: 'Ekler', type: 'files' },
+    { name: 'Yer', type: 'place' },
+    { name: 'Oluşturan', type: 'created_by' },
+    // Task 11: a status with its three default options (the property menu's grouped options).
+    { name: 'Aşama', type: 'status' },
+  ]);
+  const t = tasks.page.id;
+  await schemaOps(t, [{ op: 'add', property: { name: 'Proje', type: 'relation', config: { target: projects.page.id }, two_way: true, partner_name: 'Görevler' }, after: 'title' }]);
+  let props = await schemaOf(t);
+  const id = (name: string) => props.find((p) => p.name === name)!.id;
+  await schemaOps(t, [
+    { op: 'add', property: { name: 'Puan × 2', type: 'formula', config: { expression: 'prop("Puan") * 2' } } },
+    { op: 'add', property: { name: 'Proje sayısı', type: 'rollup', config: { relation: id('Proje'), target: 'title', function: 'count' } } },
+  ]);
+  props = await schemaOf(t);
+  const opt = (prop: string, name: string) => props.find((p) => p.name === prop)!.config.options!.find((o) => o.name === name)!.id;
+  const text = (s: string) => [{ type: 'text', text: s, styles: {} }];
+  const v = (o: Record<string, unknown>) => Object.fromEntries(Object.entries(o).map(([k, x]) => [id(k), x]));
+  const made = await rows(t, [
+    { title: TITLES.taskRow, values: v({ Durum: opt('Durum', 'Sürüyor'), Etiketler: [opt('Etiketler', 'Tasarım'), opt('Etiketler', 'Acil')], Bitiş: { start: '2026-12-15', end: null, tz: null }, Sorumlu: [memberId], Puan: 7, İlerleme: 0.6, Proje: [web], Not: text('Renkler ve yazı tipi seçildi.'), Site: 'https://ornek.test/tasarim', Yer: { name: 'Ofis', address: 'Kadıköy, İstanbul', lat: null, lng: null } }) },
+    { title: 'Giriş sayfası API', values: v({ Durum: opt('Durum', 'Yapılacak'), Etiketler: [opt('Etiketler', 'Arka uç')], Bitiş: { start: '2026-12-20', end: '2026-12-24', tz: null }, Puan: 4, İlerleme: 0.25, Proje: [web, mobile], 'E-posta': 'ekip@ornek.test' }) },
+    { title: 'Mağaza listesi metinleri', values: v({ Durum: opt('Durum', 'Bitti'), Etiketler: [opt('Etiketler', 'Belge')], Tamam: true, Puan: 10, İlerleme: 1, Proje: [mobile], Telefon: '+90 212 555 00 00' }) },
+    { title: 'Kampanya görselleri', values: v({ Durum: opt('Durum', 'Sürüyor'), Etiketler: [opt('Etiketler', 'Tasarım')], Bitiş: { start: '2026-12-10T14:30', end: null, tz: 'Europe/Istanbul' }, Puan: 6, Proje: [ads], Ekler: [{ name: 'taslak.pdf', url: 'https://ornek.test/taslak.pdf' }] }) },
+    { title: 'Ödeme akışının uçtan uca testleri ve hata senaryolarının belgelenmesi', values: v({ Durum: opt('Durum', 'Yapılacak'), Etiketler: [opt('Etiketler', 'Arka uç'), opt('Etiketler', 'Belge')], Puan: 3, Not: text('Kart, havale ve iade senaryoları; zaman aşımı ve yeniden deneme davranışı ayrıca yazılacak.') }) },
+    { title: 'Sunucu maliyet raporu', values: v({ Durum: opt('Durum', 'Bitti'), Tamam: true, Puan: 8, İlerleme: 1, Proje: [web] }) },
+    { title: 'Bülten taslağı', values: v({ Etiketler: [opt('Etiketler', 'Belge')], Bitiş: { start: '2027-01-05', end: null, tz: null }, Proje: [ads] }) },
+    { title: 'Erişilebilirlik denetimi', values: v({ Durum: opt('Durum', 'Yapılacak'), Etiketler: [opt('Etiketler', 'Tasarım'), opt('Etiketler', 'Acil')], Sorumlu: [memberId], Puan: 5, İlerleme: 0.1 }) },
+  ]);
+
+  // Task 11: Görevler's version history holds a version (the Workspace DO saves one 3 s after the
+  // last change on the sweep's timings); the empty database is never changed, so it has none.
+  const dbVersions = (id: string) => apiIn<{ versions: unknown[] }>(owner, 'GET', `/api/pages/${id}/history`).then((r) => r.versions.length);
+  await expect.poll(() => dbVersions(t), { timeout: 30_000 }).toBeGreaterThanOrEqual(1);
+
+  const emptyDb = await create(TITLES.emptyDb, [{ name: 'Durum', type: 'select' }, { name: 'Tarih', type: 'date' }]);
+
+  // In the owner's private section, shared with the member to view only.
+  const readonly = await create(TITLES.readonlyDb, [{ name: 'Puan', type: 'number' }, { name: 'Tamam', type: 'checkbox' }, { name: 'Etiket', type: 'select', config: { options: [{ name: 'Önemli', color: 'red' }] } }], priv);
+  const ro = (name: string) => readonly.database.schema.properties.find((p) => p.name === name)!.id;
+  await rows(readonly.page.id, [
+    { title: 'Okunacak birinci satır', values: { [ro('Puan')]: 3, [ro('Tamam')]: true, [ro('Etiket')]: { name: 'Önemli' } } },
+    { title: 'Okunacak ikinci satır', values: { [ro('Puan')]: 9 } },
+  ]);
+  await apiIn(owner, 'PUT', `/api/pages/${readonly.page.id}/share`, { principal: `u:${memberId}`, level: 'view' });
+
+  return {
+    tasks: t,
+    projects: projects.page.id,
+    emptyDb: emptyDb.page.id,
+    readonlyDb: readonly.page.id,
+    taskRow: made[0]!,
+    taskProps: Object.fromEntries(props.map((p) => [p.name, p.id])),
+  };
+}
 
 test('seed the sweep workspace', async ({ browser }) => {
   test.setTimeout(180_000);
@@ -164,8 +254,9 @@ test('seed the sweep workspace', async ({ browser }) => {
   await write(history, ['# Haftalık rapor', 'İkinci sürüm: gözden geçirildi.', 'Yeni eklenen satır.'].join('\n\n'));
   await expect.poll(versions, { timeout: 20_000 }).toBe(2);
   const historyEmpty = await page({ kind: 'teamspace', id: genel }, TITLES.historyEmpty);
+  const dbs = await seedDatabases(owner, genel, priv, memberId);
   const seed: Seed = {
-    clientId, redirect: REDIRECT, genel, closed, tree, child, plan, long, privatePage, shared, editor, locked, allBlocks, menus, media, history, historyEmpty,
+    clientId, redirect: REDIRECT, genel, closed, tree, child, plan, long, privatePage, shared, editor, locked, allBlocks, menus, media, history, historyEmpty, ...dbs,
   };
   writeFileSync(SEED_FILE, JSON.stringify(seed, null, 2));
   await Promise.all([ctx.close(), memberCtx.close(), guestCtx.close()]);

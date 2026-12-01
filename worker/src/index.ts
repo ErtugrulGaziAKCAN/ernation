@@ -9,6 +9,7 @@ import { purgeAuthLeftovers } from './auth/session';
 import { tokens } from './auth/tokens';
 import type { AppEnv, Env } from './env';
 import { content } from './content/routes';
+import { databases, resolve } from './databases/routes';
 import { linkPreview } from './files/link-preview';
 import { files, recountFilesBytes } from './files/routes';
 import { history } from './history/routes';
@@ -29,6 +30,7 @@ import { purgeRegisterQuota, registerAllowed, registerRefused } from './oauth/re
 
 export { PageRoom } from './rooms/page-room';
 export { Files } from './files/files-do';
+export { Workspace } from './databases/workspace-do';
 
 const app = new Hono<AppEnv>();
 
@@ -71,6 +73,8 @@ app.route('/api/pages', shares);
 app.route('/api/pages', pages);
 app.route('/api/pages', content);
 app.route('/api/pages', history);
+app.route('/api/databases', databases);
+app.route('/api/resolve', resolve);
 app.route('/api/rooms', rooms);
 app.route('/api/files', files);
 app.route('/api/link-preview', linkPreview);
@@ -110,6 +114,21 @@ async function serve(request: Request, env: Env, ctx: ExecutionContext): Promise
   // bind its grants to the wrong /mcp. The copy is shallow (bindings are shared, not cloned).
   const requestEnv: Env = { ...env, OAUTH_PROVIDER: undefined };
   return providerFor(url.origin, appHandler).fetch(request, requestEnv, ctx);
+}
+
+// Pure computation a fresh isolate's first request would otherwise do, done at global scope (the
+// startup limit counts it, not the 10 ms of a request; Plan 4 Task 0, ruling P4-R58). Hono compiles
+// its route matcher (SmartRouter picks a router, RegExpRouter builds its regexes) on the first match:
+// ~1.5 ms of CPU in Node. Nothing here may create a Response, fetch, use crypto randomness or a timer:
+// workerd refuses those at global scope ("Disallowed operation called within global scope").
+// Measured by scripts/first-request.mjs.
+try {
+  app.router.match('GET', '/api/health');
+  // The OAuth provider validates its options and sets up its classes in its constructor (~0.7 ms);
+  // it takes one of providerFor's 8 cached slots for a made-up origin.
+  providerFor('https://warm-up.invalid', appHandler);
+} catch (e) {
+  console.error(e);
 }
 
 export default {

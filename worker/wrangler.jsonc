@@ -8,6 +8,9 @@
   // Daily at 03:17 UTC: pages in the trash for over 30 days are deleted for good (their
   // rooms are emptied a run later at the latest); expired sessions and day-old login backoff rows are dropped.
   "triggers": { "crons": ["17 3 * * *"] },
+  // The workspace's time zone: formulas and rollups computed at write time use it (P4-R60; an IANA
+  // zone, Europe/Istanbul when unset or invalid; a settings screen comes later).
+  "vars": { "WORKSPACE_TZ": "Europe/Istanbul" },
   "build": {
     "command": "cd \"$(git rev-parse --show-toplevel)\" && npm run build -w web"
   },
@@ -35,13 +38,18 @@
   // Create it once with `npx wrangler kv namespace create OAUTH_KV` and put its id here (docs/KURULUM.md).
   "kv_namespaces": [{ "binding": "OAUTH_KV", "id": "7faed6d8061c4806948c0b780ab6629d" }],
   // SQLite-backed Durable Objects (the free plan has no other kind): one live Yjs room per page
-  // (src/rooms/page-room.ts) and the file store (src/files/files-do.ts). `wrangler deploy` applies
-  // the migration itself. A new class needs a new tag (v2, ...); never edit an applied tag.
+  // (src/rooms/page-room.ts), the file store (src/files/files-do.ts) and the one Workspace object
+  // that owns every database write (src/databases/workspace-do.ts). `wrangler deploy` applies the
+  // migrations itself. A new class needs a new tag (v3, ...); never edit an applied tag.
   "durable_objects": {
     "bindings": [
       { "name": "PAGE_ROOM", "class_name": "PageRoom" },
-      { "name": "FILES", "class_name": "Files" }
+      { "name": "FILES", "class_name": "Files" },
+      { "name": "WORKSPACE", "class_name": "Workspace" }
     ]
   },
-  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["PageRoom", "Files"] }]
+  "migrations": [
+    { "tag": "v1", "new_sqlite_classes": ["PageRoom", "Files"] },
+    { "tag": "v2", "new_sqlite_classes": ["Workspace"] }
+  ]
 }

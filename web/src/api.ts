@@ -1,5 +1,6 @@
-import { deriveClientKey, newSalt } from '@ernation/shared';
+import { deriveClientKey, newSalt, type Schema } from '@ernation/shared';
 import { messages, serverError } from './i18n';
+import type { HistoryRow } from './history/storage';
 
 // The web app's only door to the Worker: /auth/* and /api/*. Every error the
 // server sends is JSON {"error": "<Turkish>", "code": "<code>"}; users see the
@@ -85,6 +86,55 @@ export type TeamspaceDetail = {
 };
 export type TeamspacePatch = Partial<{ name: string; icon: string | null; description: string | null; access: TeamspaceAccess; levels: Partial<TeamspaceDetail['levels']> }>;
 
+/** A database view (Plan 4 Task 5); Plan 4's table reads only `id` and `name` ('' is the default view). */
+export type DbView = { id: string; name: string; type: string };
+/** The `database` object of GET /api/databases/:id. */
+/** `version` moves with every row write; `schema_version` only when the schema changes (the base of a schema edit, P4-R82). */
+export type DatabaseInfo = { id: string; title: string; icon: string | null; level: Level; locked: boolean; schema: Schema; views: DbView[]; version: number; schema_version: number };
+/**
+ * A row as the API shows it (`format: 'ids'`): stored values and Computed results by property id
+ * (title, unique ID, times and authors are the row's own fields). A relation list may end with
+ * `{ hidden: n }`: n related rows the reader cannot see.
+ */
+export type DbRow = {
+  id: string;
+  title: string;
+  icon: string | null;
+  level: Level;
+  position: string;
+  parent_item: string | null;
+  unique_id: string | null;
+  created_at: number;
+  created_by: string;
+  edited_at: number;
+  edited_by: string;
+  props_edited_at: number | null;
+  /** The row page is locked: its values are not written here. */
+  locked: boolean;
+  values: Record<string, unknown>;
+};
+/**
+ * POST /api/databases/:id/query. `titles`: the titles of the related pages the rows name, all of
+ * which the reader can see (also rows of a database they cannot open, P4-R76).
+ */
+/** GET /api/pages/:id/history/:vid of a database. */
+export type DbVersion = { schema: Schema; views: DbView[]; rows: { id: string; title: string }[]; row_count: number };
+export type QueryResult = { version: number; total: number; rows: DbRow[]; next_cursor: string | null; titles?: Record<string, string> };
+export type QueryBody = {
+  view_id?: string | null;
+  cursor?: string | null;
+  page_size?: number;
+  ids?: string[];
+  filter?: unknown;
+  properties?: string[];
+  tz?: string;
+  locale?: 'tr' | 'en';
+  week_start?: 'monday' | 'sunday';
+};
+/** GET /api/pages/:id/properties: the row and its database (`title` null for a reader who sees only the row). */
+export type RowProperties = { database: { id: string; title: string | null; schema: Schema }; row: DbRow; titles?: Record<string, string> };
+export type NewRow = { title?: string; values?: Record<string, unknown>; after?: string | null };
+
 /** GET /api/link-preview: `url` is the address asked for; image and icon are absolute http(s) addresses or null. */
 export type LinkPreview = { url: string; title: string | null; description: string | null; image: string | null; icon: string | null };
 
@@ -98,6 +148,10 @@ export class ApiError extends Error {
     readonly params: Record<string, unknown> | null = null,
     /** The server's own (Turkish) text, shown for a code this build does not know. */
     readonly serverText: string | null = null,
+    /** The whole error body (a conflict's `current_properties`, for one). */
+    readonly body: Record<string, unknown> | null = null,
+    /** Seconds the server asks to wait (Retry-After of a 429), when it said. */
+    readonly retryAfter: number | null = null,
   ) {
     super(message);
   }
@@ -112,6 +166,13 @@ export const setUnauthorizedHandler = (fn: () => void) => {
 export const setUnauthorized = () => onUnauthorized();
 
 export type WorkspaceUsage = { d1: { bytes: number; limit: number; warn_at: number }; files: { bytes: number; limit: number } };
+
+/** A Retry-After header in seconds (its date form as the seconds until then); null when absent. */
+export function retryAfterOf(v: string | null): number | null {
+  if (!v) return null;
+  const n = /^\d+$/.test(v.trim()) ? Number(v) : (Date.parse(v) - Date.now()) / 1000;
+  return Number.isFinite(n) ? Math.max(0, Math.ceil(n)) : null;
+}
 
 async function request<T>(method: string, path: string, body?: unknown): Promise<T> {
   let res: Response;
@@ -140,6 +201,8 @@ async function request<T>(method: string, path: string, body?: unknown): Promise
       typeof body.code === 'string' ? body.code : null,
       body.params && typeof body.params === 'object' ? (body.params as Record<string, unknown>) : null,
       typeof body.error === 'string' ? body.error : null,
+      data && typeof data === 'object' ? (data as Record<string, unknown>) : null,
+      retryAfterOf(res.headers.get('retry-after')),
     );
   }
   return data as T;
@@ -178,6 +241,12 @@ export const api = {
   patchPage: (id: string, fields: PagePatch) => request<{ page: PageDetail }>('PATCH', `/api/pages/${id}`, fields).then((r) => r.page),
   movePage: (id: string, parent: ParentRef, after?: After) =>
     request<{ page: PageFull }>('POST', `/api/pages/${id}/move`, after === undefined ? { parent } : { parent, after }).then((r) => r.page),
+  /** A copy of the page right after it (body, sub-pages, child databases, files); `subpage_block: false` when the caller writes the parent's block itself. */
+  /** `rewrite_incomplete`: some copied bodies still point at the original's sub-pages and files (P4-R83 m4). */
+  duplicatePage: (id: string, opts: { subpage_block?: boolean } = {}) =>
+    request<{ page: PageFull; rewrite_incomplete?: true }>('POST', `/api/pages/${id}/duplicate`, opts).then(
+      (r): PageFull & { rewrite_incomplete?: true } => (r.rewrite_incomplete ? { ...r.page, rewrite_incomplete: true } : r.page),
+    ),
   trashPage: (id: string) => request<unknown>('DELETE', `/api/pages/${id}`),
   restorePage: (id: string) => request<unknown>('POST', `/api/pages/${id}/restore`, {}),
   trash: () => request<{ pages: TrashPage[] }>('GET', '/api/trash').then((r) => r.pages),
@@ -217,4 +286,38 @@ export const api = {
   putMember: (id: string, userId: string, role: 'owner' | 'member') => request<{ ok: true }>('POST', `/api/teamspaces/${id}/members`, { user_id: userId, role }),
   removeMember: (id: string, userId: string) => request<{ ok: true }>('DELETE', `/api/teamspaces/${id}/members/${userId}`),
   archiveTeamspace: (id: string, archived: boolean) => request<{ ok: true }>('POST', `/api/teamspaces/${id}/${archived ? 'archive' : 'restore'}`, {}),
+
+  // Databases (Plan 4 Tasks 5–7).
+  /** A full-page database under `parent`; `subpage_block: false` when the caller writes the parent's block itself. */
+  createDatabase: (parent: ParentRef, opts: { title?: string; title_name?: string; after?: After; subpage_block?: boolean } = {}) =>
+    request<{ page: PageFull }>('POST', '/api/databases', { parent, ...opts }).then((r) => r.page),
+  database: (id: string) => request<{ database: DatabaseInfo }>('GET', `/api/databases/${id}`).then((r) => r.database),
+  queryDatabase: (id: string, body: QueryBody) => request<QueryResult>('POST', `/api/databases/${id}/query`, body),
+  createRows: (id: string, rows: NewRow[]) => request<{ rows: DbRow[] }>('POST', `/api/databases/${id}/rows`, { rows }).then((r) => r.rows),
+  /**
+   * Schema ops (PATCH /api/databases/:id/schema), `edit` on the database: the new schema and views.
+   * `ifVersion`: the databases.schema_version the ops were built on; another answers 409
+   * schema_conflict with `current_schema` and `schema_version` in the error body (P4-R81, P4-R82).
+   */
+  patchSchema: (id: string, ops: unknown[], ifVersion?: number) =>
+    request<{ schema: Schema; views: DbView[]; version: number; schema_version: number }>('PATCH', `/api/databases/${id}/schema`, ifVersion === undefined ? { ops } : { ops, if_schema_version: ifVersion }),
+  /** A database's versions (GET /api/pages/:id/history, `edit`), newest first; `before`: the `next` of the page before. */
+  dbHistory: (id: string, before?: number | null) =>
+    request<{ versions: HistoryRow[]; next: number | null }>('GET', `/api/pages/${id}/history${before ? `?before=${before}` : ''}`),
+  /** One database version as the Workspace DO previews it: its schema, views, the rows the reader may see and how many rows it held. */
+  dbVersion: (id: string, vid: string) => request<DbVersion>('GET', `/api/pages/${id}/history/${vid}`),
+  /** Restores a database version (409 page_locked or conversion_restricted, 429 restore_limited with Retry-After). */
+  restoreDbVersion: (id: string, vid: string) =>
+    request<{ restored: number; trashed: number; recreated: number; skipped: number }>('POST', `/api/pages/${id}/history/${vid}/restore`, {}),
+  rowProperties: (id: string, opts: { tz?: string; locale?: 'tr' | 'en' } = {}) =>
+    request<RowProperties>('GET', `/api/pages/${id}/properties?${new URLSearchParams(Object.entries(opts).filter(([, v]) => !!v) as [string, string][])}`),
+  /**
+   * Writes property values of a row (keys are property ids, 'title' the title); with
+   * `ifUnchangedSince` (ms) a write after a newer one is refused: 409 page_conflict with
+   * `current_properties` in the error body.
+   */
+  writeProperties: (id: string, values: Record<string, unknown>, ifUnchangedSince?: number | null) =>
+    request<{ row: DbRow }>('PATCH', `/api/pages/${id}/properties`, ifUnchangedSince == null ? { values } : { values, if_unchanged_since: ifUnchangedSince }).then((r) => r.row),
+  /** A row address (`GOREV-12`) → the row's id; 404 when the caller cannot see it. */
+  resolve: (ref: string) => request<{ id: string }>('GET', `/api/resolve/${encodeURIComponent(ref)}`).then((r) => r.id),
 };

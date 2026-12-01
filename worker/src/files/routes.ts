@@ -39,12 +39,38 @@ const pickShard = (size: string, prefer: string | null) => `pick(n) AS (SELECT C
 const ADD_TO_SHARD = `INSERT INTO file_shards (shard, bytes) SELECT shard, size FROM files WHERE id = ?1
   ON CONFLICT(shard) DO UPDATE SET bytes = bytes + excluded.bytes`;
 
+/** SQL true while `total` more bytes fit the workspace's file storage (meta.files_bytes against FILES_TOTAL_BYTES). */
+export const filesQuotaSql = (total: string) => `(SELECT CAST(value AS INTEGER) FROM meta WHERE key = 'files_bytes') + ${total} <= ${FILES_TOTAL_BYTES}`;
+
+/**
+ * The one reservation rule of every new `files` row (P4-R12): POST /api/files, POST
+ * /api/files/copy and the duplicates (pages/duplicate.ts) insert through it. `columns` are the
+ * nine values (id, page_id, name, mime, size, chunks, created_by, created_at, shard) as SQL over
+ * `from`; the row is written only while `where` holds and `total` more bytes fit the workspace
+ * (`filesQuotaSql`). `pick`: the shard is chosen here (an upload or a single copy; `columns` names
+ * it `pick.n`), never one at FILES_MAX_SHARDS; `maxFile`: the size expression the per-file limit
+ * (meta.max_file_mb) applies to. The caller adds the bytes to `files_bytes` and to the shards
+ * (`addToShardsSql`) in the same batch.
+ */
+export function reserveFilesSql(o: { columns: string; from: string; where: string; total: string; pick?: { size: string; prefer: string | null }; maxFile?: string }): string {
+  return `${o.pick ? `WITH ${pickShard(o.pick.size, o.pick.prefer)} ` : ''}INSERT INTO files (id, page_id, name, mime, size, chunks, created_by, created_at, shard)
+    SELECT ${o.columns} FROM ${o.from}
+    WHERE (${o.where})${o.pick ? ` AND pick.n < ${FILES_MAX_SHARDS}` : ''}
+      ${o.maxFile ? `AND ${o.maxFile} <= (SELECT CAST(value AS INTEGER) FROM meta WHERE key = 'max_file_mb') * ${MB}` : ''}
+      AND ${filesQuotaSql(o.total)}`;
+}
+
+/** Adds the sizes of the files rows `ids` (an SQL list or JSON-array parameter read with json_each) to their shards' bytes. */
+export const addToShardsSql = (ids: string) => `INSERT INTO file_shards (shard, bytes)
+  SELECT shard, SUM(size) FROM files WHERE id IN (SELECT value FROM json_each(${ids})) GROUP BY shard
+  ON CONFLICT(shard) DO UPDATE SET bytes = bytes + excluded.bytes`;
+
 /**
  * A shard's object said it is full though D1 counted room in it: it is marked full (`full_bytes` =
  * its D1 bytes now), so uploads go to the next shard. The mark is sticky: the daily recount clears
  * it only once the shard's real usage dropped FILES_FULL_MARGIN below that (N7).
  */
-async function markShardFull(db: D1Database, shard: number): Promise<void> {
+export async function markShardFull(db: D1Database, shard: number): Promise<void> {
   console.error('FILES_SHARD_FULL', shard);
   try {
     await db.prepare('UPDATE file_shards SET full_bytes = bytes WHERE shard = ?1 AND full_bytes IS NULL').bind(shard).run();
@@ -96,13 +122,11 @@ async function copy(c: Context<AppEnv>): Promise<Response> {
   const id = crypto.randomUUID();
   const [reserved, , , limits, still, placed] = await db.batch([
     db.prepare(
-      `WITH ${pickShard('?8', '?9')}
-       INSERT INTO files (id, page_id, name, mime, size, chunks, created_by, created_at, shard)
-       SELECT ?1, ?2, name, mime, size, chunks, ?3, ?4, pick.n FROM files CROSS JOIN pick
-       WHERE id = ?5 AND page_id = ?6 AND size = ?8 AND pick.n < ${FILES_MAX_SHARDS}
-         AND size <= (SELECT CAST(value AS INTEGER) FROM meta WHERE key = 'max_file_mb') * ${MB}
-         AND (SELECT CAST(value AS INTEGER) FROM meta WHERE key = 'files_bytes') + size <= ?7`,
-    ).bind(id, page.id, me.id, Date.now(), fromFile, fromPage, FILES_TOTAL_BYTES, file.size, file.shard),
+      reserveFilesSql({
+        columns: '?1, ?2, name, mime, size, chunks, ?3, ?4, pick.n', from: 'files CROSS JOIN pick', where: 'id = ?5 AND page_id = ?6 AND size = ?7',
+        total: 'size', pick: { size: '?7', prefer: '?8' }, maxFile: 'size',
+      }),
+    ).bind(id, page.id, me.id, Date.now(), fromFile, fromPage, file.size, file.shard),
     db.prepare(`UPDATE meta SET value = CAST(value AS INTEGER) + ?2 WHERE key = 'files_bytes' AND EXISTS (SELECT 1 FROM files WHERE id = ?1)`).bind(id, file.size),
     db.prepare(ADD_TO_SHARD).bind(id),
     db.prepare(`SELECT CAST(value AS INTEGER) AS max FROM meta WHERE key = 'max_file_mb'`),
@@ -179,12 +203,8 @@ async function upload(c: Context<AppEnv>): Promise<Response> {
   // The file goes to the first shard whose reserved bytes leave room for it (shard 0 first).
   const [reserved, , , limits, placed] = await db.batch([
     db.prepare(
-      `WITH ${pickShard('?5', null)}
-       INSERT INTO files (id, page_id, name, mime, size, chunks, created_by, created_at, shard)
-       SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, pick.n FROM pick
-       WHERE pick.n < ${FILES_MAX_SHARDS} AND ?5 <= (SELECT CAST(value AS INTEGER) FROM meta WHERE key = 'max_file_mb') * ${MB}
-         AND (SELECT CAST(value AS INTEGER) FROM meta WHERE key = 'files_bytes') + ?5 <= ?9`,
-    ).bind(id, page.id, name, mime, size, chunks, me.id, Date.now(), FILES_TOTAL_BYTES),
+      reserveFilesSql({ columns: '?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, pick.n', from: 'pick', where: '1', total: '?5', pick: { size: '?5', prefer: null }, maxFile: '?5' }),
+    ).bind(id, page.id, name, mime, size, chunks, me.id, Date.now()),
     db.prepare(`UPDATE meta SET value = CAST(value AS INTEGER) + ?2 WHERE key = 'files_bytes' AND EXISTS (SELECT 1 FROM files WHERE id = ?1)`).bind(id, size),
     db.prepare(ADD_TO_SHARD).bind(id),
     db.prepare(`SELECT CAST(value AS INTEGER) AS max FROM meta WHERE key = 'max_file_mb'`),

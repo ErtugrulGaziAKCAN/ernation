@@ -1,8 +1,8 @@
 import { Check } from 'lucide-react';
 import { useLayoutEffect, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
-import { inLaterLayer, isTopLayer } from './layers';
-import { menuMove } from './menu-keys';
+import { claim, inLaterLayer, isTopLayer, tabbables } from './layers';
+import { menuMove, tabWrap } from './menu-keys';
 import './layers.css';
 
 // A floating panel anchored to an element or a rectangle (menus, pickers).
@@ -11,8 +11,10 @@ import './layers.css';
 // A press on its anchor is not "outside": the anchor's own click toggles it.
 // Focus: a menu focuses its checked (else first) item and moves with the
 // arrows, Home and End (Enter/Space select, Tab closes); any other popover
-// focuses itself unless a control in it took focus. On close, focus goes back
-// to the anchor element when it was inside the popover.
+// (a dialog: settings, pickers) focuses itself unless a control in it took
+// focus, and keeps Tab and Shift+Tab inside it, wrapping (a focus trap, as
+// Modal). On close (Escape included), focus goes back to the anchor element
+// when it was inside the popover.
 
 export type Anchor = HTMLElement | DOMRect | { x: number; y: number };
 type Placement = 'bottom-start' | 'bottom-end' | 'right-start';
@@ -77,7 +79,17 @@ export function Popover(props: {
   }, []);
 
   const onKeyDown = (e: ReactKeyboardEvent<HTMLDivElement>) => {
-    if (role !== 'menu' || !ref.current) return;
+    // Keys of a layer opened from this one bubble here through React's tree: they are that layer's.
+    if (!ref.current || !ref.current.contains(e.target as Node)) return;
+    if (role !== 'menu') {
+      if (e.key !== 'Tab' || e.defaultPrevented) return;
+      const controls = tabbables(ref.current);
+      const to = tabWrap(e.shiftKey, controls.indexOf(document.activeElement as HTMLElement), controls.length);
+      if (to === null) return;
+      e.preventDefault();
+      (to < 0 ? ref.current : controls[to]!).focus();
+      return;
+    }
     if (e.key === 'Tab') {
       e.preventDefault();
       onClose();
@@ -98,7 +110,7 @@ export function Popover(props: {
       onClose();
     };
     const key = (e: KeyboardEvent) => {
-      if (e.key === 'Escape' && ref.current && isTopLayer(ref.current)) {
+      if (e.key === 'Escape' && ref.current && isTopLayer(ref.current) && claim(e)) {
         e.stopPropagation();
         onClose();
       }

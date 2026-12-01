@@ -3,6 +3,7 @@ import type { Context } from 'hono';
 import type { AppEnv } from '../env';
 import { fail, UUID, type Role } from '../auth/http';
 import { requireUser } from '../auth/session';
+import { bumpDatabasesSql, STAMP_ROWS } from '../databases/bypass';
 
 // The permission engine (spec §7). Every page carries an acl_id:
 //   t:<teamspace>  pages inheriting from a teamspace,
@@ -96,6 +97,10 @@ export function hasFullSql(page: string, uid: string, opts: { change?: { princip
  * grants (a private page's implicit p: ACL is never copied; its owner is seeded
  * with `full` instead), move the inheriting descendants (a page with its own
  * permissions stops the walk; its subtree keeps its ACL), then the page itself.
+ * Database rows among them move with their database's version once, not one
+ * trigger per row (databases/bypass.ts, P4-R83 I2). The `+` keeps SQLite off
+ * the acl_id index: driven by it, the planner built an automatic index for the
+ * walk and read ~4,500 rows per row (3,000 rows: 13.4 M read; now ~15,000).
  */
 export function customizeSql(guard: string): string[] {
   const root = `p.id = ?1 AND p.perm_custom = 0 AND p.acl_id <> 'c:' || ?1`;
@@ -108,12 +113,17 @@ export function customizeSql(guard: string): string[] {
      SELECT 'c:' || ?1, 'u:' || p.space_id, 'full' FROM pages p WHERE ${root} AND p.space_kind = 'private' AND (${guard})
      ON CONFLICT (acl_id, principal) DO UPDATE SET level = 'full'`,
     `WITH RECURSIVE sub(id) AS (
+       SELECT ?1
+       UNION ALL
+       SELECT p.id FROM pages p JOIN sub ON p.parent_id = sub.id WHERE p.perm_custom = 0)
+     ${bumpDatabasesSql('SELECT id FROM sub', `EXISTS (SELECT 1 FROM pages p WHERE ${root}) AND (${guard})`)}`,
+    `WITH RECURSIVE sub(id) AS (
        SELECT c.id FROM pages c WHERE c.parent_id = ?1 AND c.perm_custom = 0
        UNION ALL
        SELECT p.id FROM pages p JOIN sub ON p.parent_id = sub.id WHERE p.perm_custom = 0)
-     UPDATE pages SET acl_id = 'c:' || ?1
+     UPDATE pages SET acl_id = 'c:' || ?1, ${STAMP_ROWS}
      WHERE id IN (SELECT id FROM sub)
-       AND acl_id = (SELECT p.acl_id FROM pages p WHERE ${root})
+       AND +acl_id = (SELECT p.acl_id FROM pages p WHERE ${root})
        AND (${guard})`,
     `UPDATE pages AS p SET acl_id = 'c:' || ?1, perm_custom = 1 WHERE ${root} AND (${guard})`,
   ];

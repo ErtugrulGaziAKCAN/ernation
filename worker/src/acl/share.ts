@@ -4,6 +4,7 @@ import { createInvite, inviteUrl, PAGE_LEVELS } from '../auth/invites';
 import { isAgent, type AuthUser } from '../auth/session';
 import { bumpSeq, changeRows, insertChangesSql, type ChangeRow } from '../changes';
 import { checkLevel, customizeSql, hasFullSql, OWN_ACL, pageAccess, UUID, type Grant, type PageAccess, type PageInfo } from './acl';
+import { bumpDatabasesSql, databasesChangedSql, STAMP_ROWS } from '../databases/bypass';
 
 // Sharing (spec §7 "Devralma"): the first change on an inheriting page copies
 // the grants it inherits to c:<page>, marks it perm_custom and moves it and its
@@ -85,6 +86,10 @@ async function applyChange(db: D1Database, me: AuthUser, access: PageAccess, cha
   if (!page.perm_custom) {
     // Only while the page still has the ACL this request read.
     for (const sql of customizeSql(`(SELECT acl_id FROM pages WHERE id = ?1) = ?2`)) stmts.push(db.prepare(sql).bind(page.id, page.acl_id));
+    // One `row` change per database that moved to c:<page> with its rows (P4-R83 I2), not one per row.
+    stmts.push(
+      db.prepare(insertChangesSql(databasesChangedSql(`SELECT id FROM pages WHERE acl_id = 'c:' || ?1`, '?2', '?3', OWN_ACL), me)).bind(page.id, me.id, Date.now()),
+    );
   }
   // ?1 page, ?2 principal, ?3 new level (NULL: removed), ?4 caller. A page trashed meanwhile is refused.
   const keepsFull = hasFullSql('?1', '?4', { change: { principal: '?2', level: '?3' } });
@@ -213,16 +218,18 @@ export async function resetShare(db: D1Database, me: AuthUser, pageId: string) {
   // ?4: the parent page whose ACL was read as the target; the writes run only while it still has it.
   const parent = page.parent_kind === 'page' || page.parent_kind === 'database' ? page.parent_id : null;
   const parentSame = `(?4 IS NULL OR (SELECT acl_id FROM pages WHERE id = ?4) = ?3)`;
+  // The page and every descendant still on its ACL (a descendant with its own permissions stops the walk).
+  const sub = `WITH RECURSIVE sub(id) AS (
+      SELECT ?1
+      UNION ALL
+      SELECT p.id FROM pages p JOIN sub ON p.parent_id = sub.id WHERE p.perm_custom = 0)`;
   const results = await db.batch([
-    // The page and every descendant still on its ACL move to the parent's
-    // (a descendant with its own permissions stops the walk).
-    db.prepare(
-      `WITH RECURSIVE sub(id) AS (
-         SELECT ?1
-         UNION ALL
-         SELECT p.id FROM pages p JOIN sub ON p.parent_id = sub.id WHERE p.perm_custom = 0)
-       UPDATE pages SET acl_id = ?3 WHERE id IN (SELECT id FROM sub) AND acl_id = ?2 AND ${parentSame}`,
-    ).bind(page.id, own, target, parent),
+    // Databases among them move their version once; their rows are stamped with it below (P4-R83 I2).
+    db.prepare(`${sub} ${bumpDatabasesSql('SELECT id FROM sub', parentSame)}`).bind(page.id, own, target, parent),
+    // They move to the parent's ACL. The `+` keeps SQLite on the walk, not the acl_id index (P4-R83 I2:
+    // that plan read ~4,500 rows per row of a 3,000-row database).
+    db.prepare(`${sub} UPDATE pages SET acl_id = ?3, ${STAMP_ROWS} WHERE id IN (SELECT id FROM sub) AND +acl_id = ?2 AND ${parentSame}`)
+      .bind(page.id, own, target, parent),
     db.prepare(`UPDATE pages SET perm_custom = 0 WHERE id = ?1 AND perm_custom = 1 AND acl_id = ?3 AND ${parentSame}`)
       .bind(page.id, own, target, parent),
     // Before its grants go: an `acl` row under c:<page>, the ACL it now inherits and every principal that had access.
@@ -232,9 +239,14 @@ export async function resetShare(db: D1Database, me: AuthUser, pageId: string) {
        WHERE (SELECT perm_custom FROM pages WHERE id = ?1) = 0 AND (SELECT acl_id FROM pages WHERE id = ?1) = ?3`,
       me,
     )).bind(page.id, own, target, me.id, Date.now()),
+    // One `row` change per database that moved with its rows.
+    db.prepare(`${sub} ${insertChangesSql(
+      databasesChangedSql('SELECT id FROM sub', '?2', '?4', `+d.acl_id = ?3 AND (SELECT perm_custom FROM pages WHERE id = ?1) = 0 AND (SELECT acl_id FROM pages WHERE id = ?1) = ?3`),
+      me,
+    )}`).bind(page.id, me.id, target, Date.now()),
     db.prepare(`DELETE FROM acl_grants WHERE acl_id = ?1 AND NOT EXISTS (SELECT 1 FROM pages WHERE acl_id = ?1)`).bind(own),
     bumpSeq(db),
   ]);
-  if (results[1]?.meta.changes !== 1) fail(409, 'share_conflict');
+  if (results[2]?.meta.changes !== 1) fail(409, 'share_conflict');
   return { ok: true };
 }

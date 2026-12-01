@@ -1,0 +1,571 @@
+import { DurableObject } from 'cloudflare:workers';
+import type { Level, Schema } from '@ernation/shared';
+import type { Writer } from '../changes';
+import type { Env } from '../env';
+import { DbCacheStore, type DbCache, type Ensured } from './cache';
+import { Computer, FORMULA_CALL_STEPS, workspaceZone } from './compute';
+import { acceptLive, expireLive, liveMaxMs, nextExpiry, notify } from './live';
+import { actorView, presentAgentRows, presentRows, queryRows, readRows } from './query';
+import { ok, refuse, type DbResult } from './result';
+import { countWrites } from './count-writes';
+import { createRows, reconcile, writeValues, type AgentWrite, type RowsCtx } from './rows';
+import { updateSchema, type View } from './schema-ops';
+import type { Caller } from './stub';
+import { duplicateLimits, duplicatePages as copyPages, DUPLICATE_ROWS_PER_HOUR, DUPLICATES_PER_HOUR, type DuplicateLimits, type DuplicateStats } from '../pages/duplicate';
+import { roomTiming } from '../rooms/timing';
+import { duplicateRow, restoreRow, trashRow } from './duplicate';
+import {
+  dueAt,
+  gzipText,
+  historyInsert,
+  initVersionTables,
+  lastSnapshotVersion,
+  markSnapshotted,
+  nextSnapshotAt,
+  noteDue,
+  restoreDatabase,
+  SNAPSHOT_MAX_GZIP_BYTES,
+  snapshotJson,
+  versionPreview,
+  writeSnapshots,
+  type RestoreCounts,
+} from './versions';
+
+const PENDING_KEY = 'pending_recompute';
+const PENDING_TRIES_KEY = 'pending_recompute_tries';
+/** When the next retry of the pending recomputes is due (the alarm also serves live socket expiries). */
+const PENDING_AT_KEY = 'pending_recompute_at';
+const RETRY_FIRST_MS = 30_000;
+const RETRY_MAX_MS = 15 * 60_000;
+const HOUR_MS = 3_600_000;
+/** The JSON member a duplicate's answer gains when copied bodies still point at the original (P4-R83 m4). */
+const incomplete = (yes: boolean) => (yes ? ',"rewrite_incomplete":true' : '');
+/** Failed alarm retries before the DO stops retrying; the recompute stays pending until the next schema change (P4-R61 N4). */
+export const RETRY_MAX_TRIES = 8;
+
+/**
+ * The one Workspace Durable Object (spec §3, "tek"; `workspace(env)`): every database write goes
+ * through it, so relation pairs, unique-ID counters, computed values and schemas are written by
+ * one writer. It keeps an in-memory cache of the databases it touched (cache.ts) and computes
+ * formulas and rollups at write time (compute.ts). A D1 `await` lets other calls in, so every
+ * method runs inside `lock`: one promise chain, one call at a time. It keeps nothing in its own
+ * storage (SQLite-backed only because the free plan has no other kind), except the databases whose
+ * recompute after a schema change failed, which its alarm retries.
+ *
+ * Reads go through it too (query.ts: queries and row reads, masked per reader), and it holds the
+ * live database sockets (live.ts): after every write that moved a database it tells that
+ * database's sockets, and its alarm closes sockets older than DB_LIVE_MAX_MS.
+ *
+ * Database versions (versions.ts, Plan 4 Task 9): after every write that changed a database's
+ * stored values or schema it notes the database in its SQLite table `snapshot_due`, and its alarm
+ * writes the due versions; restores, duplicates (pages/duplicate.ts, duplicate.ts) and a parent
+ * item's trash and restore with its sub-items are its writes too. The alarm time is the earliest of
+ * the next socket expiry, the next pending-recompute retry and the next due version.
+ */
+export class Workspace extends DurableObject {
+  /** The databases this instance has read; public for tests (`runInDurableObject`). */
+  readonly cache: DbCacheStore;
+  readonly computer: Computer;
+  private readonly usersAt = { at: 0 };
+  private chain: Promise<unknown> = Promise.resolve();
+  /** The largest version gzip written (SNAPSHOT_MAX_GZIP_BYTES; tests lower it). */
+  snapshotMaxBytes = SNAPSHOT_MAX_GZIP_BYTES;
+  /** The duplicate limits (pages/duplicate.ts; tests lower them). */
+  duplicateLimits: DuplicateLimits = duplicateLimits();
+  /** What the last duplicate read into the DO (tests, P4-R21). */
+  lastDuplicate: DuplicateStats | null = null;
+  /** D1 rows a person's duplicates may write in an hour (DUPLICATE_ROWS_PER_HOUR, P4-R83 I3; tests lower it). */
+  duplicateRowsPerHour = DUPLICATE_ROWS_PER_HOUR;
+  /** The formula steps each call may spend across its rows (FORMULA_CALL_STEPS, P4-R83; tests lower it). */
+  callSteps = FORMULA_CALL_STEPS;
+
+  constructor(ctx: DurableObjectState, env: Env) {
+    super(ctx, env as never);
+    this.cache = new DbCacheStore(() => this.d1);
+    this.computer = new Computer(this.cache, workspaceZone(env.WORKSPACE_TZ));
+    initVersionTables(ctx.storage.sql);
+    // Duplicates made in the last hour, per person, with the D1 rows each wrote (DUPLICATES_PER_HOUR, P4-R73 I4; DUPLICATE_ROWS_PER_HOUR, P4-R83 I3).
+    ctx.storage.sql.exec('CREATE TABLE IF NOT EXISTS duplicate_log (actor TEXT NOT NULL, at INTEGER NOT NULL, rows INTEGER NOT NULL DEFAULT 0)');
+    if (!ctx.storage.sql.exec<{ name: string }>('PRAGMA table_info(duplicate_log)').toArray().some((c) => c.name === 'rows')) {
+      ctx.storage.sql.exec('ALTER TABLE duplicate_log ADD COLUMN rows INTEGER NOT NULL DEFAULT 0');
+    }
+  }
+
+  /**
+   * 429 `duplicate_limited` once `by` made DUPLICATES_PER_HOUR duplicates in an hour, or their
+   * duplicates of the hour wrote duplicateRowsPerHour D1 rows. Retry-After: when enough of the
+   * hour's duplicates have left it.
+   */
+  private duplicateRefusal(by: Caller): DbResult<never> | null {
+    const now = Date.now();
+    const log = this.ctx.storage.sql
+      .exec<{ at: number; rows: number }>('SELECT at, rows FROM duplicate_log WHERE actor = ? AND at > ? ORDER BY at', by.id, now - HOUR_MS)
+      .toArray();
+    let rows = log.reduce((n, d) => n + d.rows, 0);
+    if (log.length < DUPLICATES_PER_HOUR && rows < this.duplicateRowsPerHour) return null;
+    // The first entry whose leaving brings both under their limits.
+    let free = now + HOUR_MS;
+    for (let i = 0; i < log.length; i++) {
+      rows -= log[i]!.rows;
+      if (log.length - i - 1 < DUPLICATES_PER_HOUR && rows < this.duplicateRowsPerHour) {
+        free = log[i]!.at + HOUR_MS;
+        break;
+      }
+    }
+    const retry = Math.max(1, Math.ceil((free - now) / 1000));
+    return { ...refuse(429, 'duplicate_limited', { max: DUPLICATES_PER_HOUR, rows: this.duplicateRowsPerHour }), headers: { 'Retry-After': String(retry) } };
+  }
+
+  /** A duplicate was made: it counts for an hour with the D1 rows it wrote (older entries leave the table). */
+  private noteDuplicate(by: Caller, rows: number): void {
+    const now = Date.now();
+    this.ctx.storage.sql.exec('DELETE FROM duplicate_log WHERE at <= ?', now - HOUR_MS);
+    this.ctx.storage.sql.exec('INSERT INTO duplicate_log (actor, at, rows) VALUES (?, ?, ?)', by.id, now, rows);
+  }
+
+  /** A call's context whose D1 handle adds up the rows written through it (a duplicate's budget, P4-R83 I3). */
+  private countingCtx(): { ctx: RowsCtx; written: () => number } {
+    const ctx = this.rowsCtx();
+    const counted = countWrites(ctx.d1);
+    ctx.d1 = counted.db;
+    return { ctx, written: counted.written };
+  }
+
+  /**
+   * After a write that committed, formulas and rollups of `ids` are recomputed; a failure (D1, the
+   * subrequest budget) is a pending recompute the alarm retries (P4-R60 M2), never the caller's
+   * refusal: the write stands (P4-R73 I2).
+   */
+  private async recomputeAfter(ctx: RowsCtx, ids: string[], by: Caller, all: boolean): Promise<void> {
+    if (ids.length === 0) return;
+    try {
+      await reconcile(ctx, ids, by, { all });
+      await this.cache.ensure(ids);
+    } catch (e) {
+      console.error(JSON.stringify({ event: 'DB_RECOMPUTE_PENDING', dbs: ids, error: String(e) }));
+      await this.markPending(ids);
+    }
+  }
+
+  /** The D1 binding, read on each use (tests swap `env` for a counting one). */
+  private get d1(): D1Database {
+    return (this.env as unknown as Env).DB;
+  }
+
+  /** A call's context for rows.ts and query.ts: it collects the databases the call moved, and masks write answers per writer. */
+  private rowsCtx(): RowsCtx {
+    const ctx: RowsCtx = { d1: this.d1, store: this.cache, computer: this.computer, usersAt: this.usersAt, moved: new Map(), wrote: new Set() };
+    ctx.present = (by, db, rows, vouched, schema, known, people) => presentRows(ctx, by, db, rows, vouched, schema, known, people);
+    ctx.presentAgent = (by, db, rows, vouched, schema, known, origin, listable) => presentAgentRows(ctx, by, db, rows, vouched, schema, known, origin, listable);
+    return ctx;
+  }
+
+  private get liveMax(): number {
+    return liveMaxMs(this.env as unknown as Env);
+  }
+
+  /** Tells the open sockets of every database a call moved. */
+  private announce(ctx: RowsCtx, skip: ReadonlySet<string> = new Set()): void {
+    // A row write that added options changed the schema too: a `schema` notice with its schema_version.
+    for (const [db, v] of ctx.moved ?? []) {
+      if (skip.has(db)) continue;
+      const sv = ctx.schemaMoved?.get(db);
+      notify(this.ctx, db, sv === undefined ? 'changed' : 'schema', v, sv);
+    }
+  }
+
+  private get timing() {
+    return roomTiming(this.env as unknown as Env);
+  }
+
+  /** A write changed these databases' stored values or schema (`ctx.wrote` and `more`): their versions are due (P4-R44). */
+  private async noteWrites(ctx: RowsCtx, by: { id: string }, more: string[] = []): Promise<void> {
+    const ids = new Set([...(ctx.wrote ?? []), ...more]);
+    if (ids.size === 0) return;
+    noteDue(this.ctx.storage.sql, ids, by.id, Date.now());
+    await this.schedule();
+  }
+
+  /** Sets the alarm to the earliest of the next live socket expiry, the next pending retry and the next due version (none: no alarm). */
+  private async schedule(): Promise<void> {
+    const times = [
+      nextExpiry(this.ctx, this.liveMax),
+      (await this.ctx.storage.get<number>(PENDING_AT_KEY)) ?? null,
+      nextSnapshotAt(this.ctx.storage.sql, this.timing),
+    ].filter((t): t is number => t !== null);
+    const current = await this.ctx.storage.getAlarm();
+    if (times.length === 0) {
+      if (current !== null) await this.ctx.storage.deleteAlarm();
+      return;
+    }
+    const at = Math.min(...times);
+    if (current !== at) await this.ctx.storage.setAlarm(at);
+  }
+
+  /** GET /api/databases/:id/live after the Worker's checks (live.ts): a hibernating socket tagged with the database. */
+  async fetch(request: Request): Promise<Response> {
+    const res = acceptLive(this.ctx, request, Date.now());
+    if (res.status === 101) await this.schedule();
+    return res;
+  }
+
+  /** Clients send nothing the DO reads. */
+  webSocketMessage(): void {}
+
+  webSocketClose(ws: WebSocket, code: number, reason: string): void {
+    try {
+      ws.close(code, reason);
+    } catch {
+      // Already closed (or a code that cannot be sent back, such as 1005).
+    }
+  }
+
+  /**
+   * Runs `fn` after every call queued before it; a failure does not stop the calls after it. Each
+   * call starts with a fresh formula budget (FORMULA_CALL_STEPS across all its rows, P4-R83).
+   */
+  private lock<T>(fn: () => Promise<T>): Promise<T> {
+    const call = () => {
+      this.computer.beginCall(this.callSteps);
+      return fn();
+    };
+    const run = this.chain.then(call, call);
+    this.chain = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    return run;
+  }
+
+  /** Brings these databases' cache entries up to date (cache.ts `ensure`); the memory budget is kept afterwards. */
+  ensure(dbIds: string[]): Promise<Ensured> {
+    return this.lock(async () => {
+      const out = await this.cache.ensure(dbIds);
+      this.cache.trim(new Set(dbIds));
+      return out;
+    });
+  }
+
+  /**
+   * PATCH /api/databases/:id/schema: up to 20 schema operations, all or none (schema-ops.ts); formulas and rollups follow.
+   * `ifVersion`: the databases.schema_version the edit was built on; another answers 409 schema_conflict (P4-R81, P4-R82).
+   */
+  updateSchema(by: Caller, dbId: string, ops: unknown, ifVersion?: number): Promise<DbResult<{ schema: Schema; views: View[]; version: number; schema_version: number }>> {
+    return this.lock(async () => {
+      let written: { id: string; schema: Schema; schema_version?: number }[] = [];
+      // A formula or rollup a change_type converts is read as the actor reads it (P4-R68); that
+      // read's catch-up shares the call's context, so what it moved is announced too.
+      const ctx = this.rowsCtx();
+      const view = actorView(ctx, by, dbId);
+      const r = await updateSchema(this.d1, this.cache, by, dbId, ops, (w) => (written = w), view, ifVersion);
+      if (!r.ok || written.length === 0) {
+        this.announce(ctx);
+        return r;
+      }
+      await this.noteWrites(ctx, by, written.map((w) => w.id));
+      await this.rearmPending();
+      const ids = written.map((w) => w.id);
+      try {
+        await reconcile(ctx, ids, by, { all: true });
+      } catch (e) {
+        // The schema is written; its formulas and rollups are recomputed by the alarm (P4-R60 M2).
+        console.error(JSON.stringify({ event: 'DB_RECOMPUTE_PENDING', dbs: ids, error: String(e) }));
+        await this.markPending(ids);
+      }
+      this.cache.trim(this.cache.component(ids));
+      // Every written schema is a `schema` notice (its version after the recompute); other databases the recompute moved, `changed`.
+      for (const w of written) {
+        const v = this.cache.get(w.id)?.version ?? ctx.moved?.get(w.id) ?? (w.id === dbId ? r.value.version : undefined);
+        if (v !== undefined) notify(this.ctx, w.id, 'schema', v, w.schema_version);
+      }
+      this.announce(ctx, new Set(ids));
+      const v = this.cache.get(dbId)?.version;
+      return v !== undefined && v > r.value.version ? { ok: true, value: { ...r.value, version: v } } : r;
+    });
+  }
+
+  /** Databases whose recompute after a schema change failed: kept in the DO's storage and retried by the alarm. */
+  private async markPending(ids: string[]): Promise<void> {
+    const pending = new Set((await this.ctx.storage.get<string[]>(PENDING_KEY)) ?? []);
+    for (const id of ids) pending.add(id);
+    await this.ctx.storage.put(PENDING_KEY, [...pending]);
+    await this.ctx.storage.put(PENDING_TRIES_KEY, 0);
+    await this.ctx.storage.put(PENDING_AT_KEY, Date.now() + RETRY_FIRST_MS);
+    await this.schedule();
+  }
+
+  /** A schema change retries recomputes the alarm gave up on (their tries start again). */
+  private async rearmPending(): Promise<void> {
+    const pending = (await this.ctx.storage.get<string[]>(PENDING_KEY)) ?? [];
+    const tries = (await this.ctx.storage.get<number>(PENDING_TRIES_KEY)) ?? 0;
+    if (pending.length === 0 || tries < RETRY_MAX_TRIES) return;
+    await this.ctx.storage.put(PENDING_TRIES_KEY, 0);
+    await this.ctx.storage.put(PENDING_AT_KEY, Date.now() + RETRY_FIRST_MS);
+    await this.schedule();
+  }
+
+  /**
+   * Closes live sockets older than DB_LIVE_MAX_MS (code 4000), then retries the pending recomputes
+   * (every row of those databases) once their retry is due (an alarm for a socket leaves it); on
+   * failure again later, the wait doubling up to 15 minutes, at most RETRY_MAX_TRIES times. Then it
+   * logs once and stops; the recompute stays pending (the next schema change retries it, a fresh
+   * load reconciles the rows). The next alarm is the earliest of what is left.
+   */
+  async alarm(): Promise<void> {
+    const now = Date.now();
+    expireLive(this.ctx, now, this.liveMax);
+    const ctx = this.rowsCtx();
+    await this.lock(async () => {
+      await this.snapshotsDue(ctx, now);
+      // The catch-up may have read databases no call uses now: the memory budget holds (P4-R73 M9).
+      this.cache.trim(new Set());
+      const pending = (await this.ctx.storage.get<string[]>(PENDING_KEY)) ?? [];
+      if (pending.length === 0) return;
+      // Never before its time (P4-R62 M3): an alarm for a socket, closed meanwhile or not, leaves the backoff alone.
+      const due = (await this.ctx.storage.get<number>(PENDING_AT_KEY)) ?? null;
+      if (due === null || due > now) return;
+      try {
+        await reconcile(ctx, pending, { id: 'system' }, { all: true });
+        await this.ctx.storage.delete([PENDING_KEY, PENDING_TRIES_KEY, PENDING_AT_KEY]);
+      } catch (e) {
+        const tries = ((await this.ctx.storage.get<number>(PENDING_TRIES_KEY)) ?? 0) + 1;
+        await this.ctx.storage.put(PENDING_TRIES_KEY, tries);
+        if (tries >= RETRY_MAX_TRIES) {
+          console.error(JSON.stringify({ event: 'DB_RECOMPUTE_GAVE_UP', dbs: pending, tries, error: String(e) }));
+          await this.ctx.storage.delete(PENDING_AT_KEY);
+          return;
+        }
+        console.error(JSON.stringify({ event: 'DB_RECOMPUTE_RETRY', dbs: pending, tries, error: String(e) }));
+        await this.ctx.storage.put(PENDING_AT_KEY, Date.now() + Math.min(RETRY_FIRST_MS * 2 ** tries, RETRY_MAX_MS));
+      }
+    });
+    this.announce(ctx);
+    await this.schedule();
+  }
+
+  /** Writes the versions due at `now` (versions.ts); a failure leaves them due (the next alarm tries again). */
+  private async snapshotsDue(ctx: RowsCtx, now: number): Promise<void> {
+    const sql = this.ctx.storage.sql;
+    const due = dueAt(sql, now, this.timing);
+    if (due.length === 0) return;
+    try {
+      const done = await writeSnapshots(ctx, sql, due, now, this.snapshotMaxBytes);
+      for (const [id, v] of done) markSnapshotted(sql, id, v);
+    } catch (e) {
+      console.error(JSON.stringify({ event: 'DB_SNAPSHOT_FAILED', dbs: due.map((d) => d.id), error: String(e) }));
+      // Retried one idle time later.
+      for (const d of due) sql.exec('UPDATE snapshot_due SET last_at = ?2, first_at = MIN(first_at, ?2) WHERE db_id = ?1', d.id, now);
+    }
+  }
+
+  /**
+   * GET /api/pages/:id/history/:vid of a database (versions.ts `versionPreview`; `edit`): the
+   * version's schema, views and the row titles the reader can see.
+   */
+  versionPreview(by: Caller, dbId: string, vid: string): Promise<DbResult<string>> {
+    return this.lock(() => versionPreview(this.rowsCtx(), by, dbId, vid));
+  }
+
+  /**
+   * POST /api/pages/:id/history/:vid/restore of a database (versions.ts `restoreDatabase`; the
+   * Worker checked the lock and the hourly limit): counts of rows restored, trashed, re-created and skipped.
+   */
+  restore(by: Caller, dbId: string, versionId: string): Promise<DbResult<RestoreCounts>> {
+    return this.lock(async () => {
+      const ctx = this.rowsCtx();
+      const sql = this.ctx.storage.sql;
+      const keepCurrent = async (db: DbCache) => {
+        if (lastSnapshotVersion(sql, db.id) === db.version) return null;
+        const gz = await gzipText(snapshotJson({ ...db, rows: db.rows.values() }));
+        if (gz.byteLength > this.snapshotMaxBytes) {
+          console.warn('DB_SNAPSHOT_TOO_LARGE', db.id, db.rows.size);
+          return null;
+        }
+        const due = dueAt(sql, Number.MAX_SAFE_INTEGER, this.timing).find((d) => d.id === db.id);
+        const at = Date.now();
+        await historyInsert(this.d1, db.id, at, due?.actors.length ? due.actors : [by.id], gz).run();
+        markSnapshotted(sql, db.id, db.version);
+        return at;
+      };
+      let out;
+      try {
+        out = await restoreDatabase(ctx, { env: this.env as unknown as Env, sql, keepCurrent }, by, dbId, versionId);
+      } catch (e) {
+        console.error(JSON.stringify({ event: 'DB_RESTORE_FAILED', db: dbId, error: String(e) }));
+        throw e;
+      }
+      if (!out.ok) return out;
+      const { recompute, ...counts } = out.value;
+      // Written (with its `restore` history row): formulas and rollups follow, a failure is pending (P4-R73 I2).
+      await this.recomputeAfter(ctx, [dbId], by, true);
+      if (recompute.length > 1) await this.cache.ensure(recompute).catch(() => undefined);
+      await this.noteWrites(ctx, by);
+      await this.rearmPending();
+      // The restored schema's schema_version (the 0018 trigger moved it when the schema changed).
+      const sv = await this.d1.prepare('SELECT schema_version FROM databases WHERE page_id = ?1').bind(dbId).first<number>('schema_version').catch(() => null);
+      notify(this.ctx, dbId, 'schema', this.cache.get(dbId)?.version ?? ctx.moved?.get(dbId) ?? 0, sv ?? undefined);
+      this.announce(ctx, new Set([dbId]));
+      this.cache.trim(this.cache.component([dbId]));
+      await this.schedule();
+      return ok(counts);
+    });
+  }
+
+  /**
+   * POST /api/pages/:id/duplicate and POST /api/databases/:id/duplicate (pages/duplicate.ts): a copy
+   * of a page or a database with what is under it, right after the original; a row duplicates as a
+   * row (`duplicateRow`). Answers `{ page }` and, for the Worker, where the copy is.
+   */
+  duplicatePages(by: Caller, rootId: string, opts: { title?: string; after?: string | null; database?: boolean } = {}): Promise<DbResult<string>> {
+    return this.lock(async () => {
+      const limited = this.duplicateRefusal(by);
+      if (limited) return limited;
+      const { ctx, written } = this.countingCtx();
+      const stats: DuplicateStats = { bodiesRead: [] };
+      this.lastDuplicate = stats;
+      const r = await copyPages(ctx, this.env as unknown as Env, by, rootId, { ...opts, limits: this.duplicateLimits, stats });
+      if ('row' in r) {
+        const out = await duplicateRow(ctx, this.env as unknown as Env, by, rootId, { limits: this.duplicateLimits, stats });
+        if (out.ok) this.noteDuplicate(by, (stats.rowsWritten = written()));
+        await this.afterWrite(ctx, by);
+        return out.ok ? ok(`{"page":${out.value.page},"parent":${JSON.stringify({ kind: 'database', id: out.value.db })}${incomplete(out.value.incomplete)}}`) : out;
+      }
+      if (!r.ok) return r;
+      await this.recomputeAfter(ctx, r.value.databases, by, true);
+      this.noteDuplicate(by, (stats.rowsWritten = written()));
+      await this.afterWrite(ctx, by, r.value.databases);
+      return ok(`{"page":${r.value.page},"parent":${JSON.stringify(r.value.parent)}${incomplete(r.value.incomplete)}}`);
+    });
+  }
+
+  /** POST /api/databases/:id/rows/:rowId/duplicate (duplicate.ts `duplicateRow`): the row and its sub-items. */
+  duplicateRow(by: Caller, dbId: string, rowId: string): Promise<DbResult<string>> {
+    return this.lock(async () => {
+      const limited = this.duplicateRefusal(by);
+      if (limited) return limited;
+      const { ctx, written } = this.countingCtx();
+      const stats: DuplicateStats = { bodiesRead: [] };
+      this.lastDuplicate = stats;
+      const r = await duplicateRow(ctx, this.env as unknown as Env, by, rowId, { dbId, limits: this.duplicateLimits, stats });
+      if (r.ok) this.noteDuplicate(by, (stats.rowsWritten = written()));
+      await this.afterWrite(ctx, by);
+      return r.ok ? ok(`{"page":${r.value.page}${incomplete(r.value.incomplete)}}`) : r;
+    });
+  }
+
+  /** DELETE /api/pages/:id of a row (duplicate.ts `trashRow`): with its sub-items. */
+  trashRow(by: Caller, rowId: string): Promise<DbResult<{ ok: true }>> {
+    return this.lock(async () => {
+      const ctx = this.rowsCtx();
+      const r = await trashRow(ctx, by, rowId);
+      if (!r.ok) return r;
+      await this.afterBypass(ctx, by, r.value.db);
+      return ok({ ok: true as const });
+    });
+  }
+
+  /** POST /api/pages/:id/restore of a row (duplicate.ts `restoreRow`): with the sub-items trashed with it. */
+  restoreRow(by: Caller, rowId: string): Promise<DbResult<{ ok: true }>> {
+    return this.lock(async () => {
+      const ctx = this.rowsCtx();
+      const r = await restoreRow(ctx, by, rowId);
+      if (!r.ok) return r;
+      if (r.value) await this.afterBypass(ctx, by, r.value.db);
+      return ok({ ok: true as const });
+    });
+  }
+
+  /** After a DO write: its databases' versions are due, their sockets hear of it, the cache keeps its budget. */
+  private async afterWrite(ctx: RowsCtx, by: { id: string }, more: string[] = []): Promise<void> {
+    await this.noteWrites(ctx, by, more);
+    this.announce(ctx);
+    const ids = [...(ctx.moved?.keys() ?? []), ...more];
+    if (ids.length) this.cache.trim(this.cache.component(ids));
+  }
+
+  /** After a write whose rows' columns the 0018 triggers stamped (a trash or restore): as `touched`. */
+  private async afterBypass(ctx: RowsCtx, by: Caller, dbId: string): Promise<void> {
+    await this.recomputeAfter(ctx, [dbId], by, false);
+    await this.noteWrites(ctx, by, [dbId]);
+    this.announce(ctx);
+    if (!ctx.moved?.has(dbId) && this.ctx.getWebSockets(dbId).length > 0) {
+      await this.cache.ensure([dbId]);
+      const v = this.cache.get(dbId)?.version;
+      if (v !== undefined) notify(this.ctx, dbId, 'changed', v);
+    }
+    this.cache.trim(this.cache.component([dbId]));
+  }
+
+  /**
+   * POST /api/databases/:id/query (query.ts): the rows the reader can see, filtered, sorted,
+   * grouped and paged. `access.level`: the reader's level on the database (the Worker checked it).
+   */
+  query(by: Caller, dbId: string, input: unknown, access: { level: Level }): Promise<DbResult<string>> {
+    return this.lock(async () => {
+      const ctx = this.rowsCtx();
+      const r = await queryRows(ctx, by, dbId, input, access);
+      this.cache.trim(this.cache.component([dbId]));
+      this.announce(ctx);
+      return r;
+    });
+  }
+
+  /**
+   * Rows by id with their values as the reader sees them (query.ts `readRows`; the DO checks the
+   * access itself). `one`: GET /api/pages/:id/properties, `{ database, row }`.
+   */
+  rows(by: Caller, ids: string[], opts: { tz?: string; locale?: string; format?: 'ids' | 'agent'; origin?: string; one?: boolean } = {}): Promise<DbResult<string>> {
+    return this.lock(async () => {
+      const ctx = this.rowsCtx();
+      const r = await readRows(ctx, by, ids, opts);
+      this.cache.trim(this.cache.component(ids.flatMap((id) => this.cache.findRow(id)?.db.id ?? [])));
+      this.announce(ctx);
+      return r;
+    });
+  }
+
+  /** POST /api/databases/:id/rows and POST /api/pages under a database (rows.ts `createRows`); `agent`: MCP's names and values. */
+  createRows(by: Caller, dbId: string, rows: unknown, opts: { pages?: boolean; agent?: AgentWrite } = {}): Promise<DbResult<string>> {
+    return this.lock(async () => {
+      const ctx = this.rowsCtx();
+      const r = await createRows(ctx, by, dbId, rows, opts);
+      this.cache.trim(this.cache.component([dbId]));
+      this.announce(ctx);
+      await this.noteWrites(ctx, by);
+      return r;
+    });
+  }
+
+  /** PATCH /api/pages/:id/properties and MCP update-page (`agent`) (rows.ts `writeValues`). */
+  writeValues(by: Caller, rowId: string, values: unknown, opts: { ifUnchangedSince?: number; agent?: AgentWrite } = {}): Promise<DbResult<string>> {
+    return this.lock(async () => {
+      const ctx = this.rowsCtx();
+      const r = await writeValues(ctx, by, rowId, values, opts);
+      const db = this.cache.findRow(rowId)?.db.id;
+      this.cache.trim(db ? this.cache.component([db]) : new Set());
+      this.announce(ctx);
+      await this.noteWrites(ctx, by);
+      return r;
+    });
+  }
+
+  /**
+   * A write bypassed the DO on a row of `dbId` (title, icon, trash, restore): bring the cache up to
+   * date and recompute what read the row (P4-R4). `by`: whom the 'computed' change rows name. Open
+   * sockets of the database hear of it (the bypass write moved its version).
+   */
+  touched(dbId: string, by: Writer = { id: 'system' }): Promise<void> {
+    return this.lock(async () => {
+      const ctx = this.rowsCtx();
+      await reconcile(ctx, [dbId], by);
+      this.announce(ctx);
+      await this.noteWrites(ctx, by, [dbId]);
+      if (!ctx.moved?.has(dbId) && this.ctx.getWebSockets(dbId).length > 0) {
+        await this.cache.ensure([dbId]);
+        const v = this.cache.get(dbId)?.version;
+        if (v !== undefined) notify(this.ctx, dbId, 'changed', v);
+      }
+      this.cache.trim(this.cache.component([dbId]));
+    });
+  }
+}

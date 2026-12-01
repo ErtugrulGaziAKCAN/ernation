@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import type { TreePage, User } from '../api';
+import { api, type TreePage, type User } from '../api';
 import { useT } from '../i18n';
 import { HomeView, NotFoundView } from '../page/StateViews';
 import { PageView } from '../page/PageView';
@@ -24,10 +24,16 @@ import { Topbar } from './Topbar';
 import { startTreeSync, useTree } from './tree-store';
 import { ancestors, type Model } from './tree-model';
 import { parseIcon } from '../page/icons';
+import { useOffTreePage } from './off-tree';
 
 // The signed-in app: tab strip on top, sidebar on the left, the active tab's
 // page on the right. The URL (/p/<id>) follows the active tab and the other
-// way round (back/forward, a pasted link).
+// way round (back/forward, a pasted link). A page the tree does not hold (a
+// database row, a page under a row, P4-R35) is read with GET /api/pages/:id
+// (off-tree.ts). A row address (/p/GOREV-12) is resolved first and the address
+// replaced by /p/<uuid>, so tabs, recents and favorites only hold ids (P4-R39).
+
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 const mod = (e: KeyboardEvent) => e.metaKey || e.ctrlKey;
 
@@ -79,7 +85,11 @@ export function Shell({ user }: { user: User }) {
   const [peek, setPeek] = useState(false);
   const active = tabs.find((t) => t.id === activeId) ?? tabs[0]!;
   const model = tree.model;
-  const page = active.pageId && model ? model.byId.get(active.pageId) ?? null : null;
+  const inTree = active.pageId && model ? model.byId.get(active.pageId) ?? null : null;
+  const offTree = useOffTreePage(model && active.pageId && !inTree ? active.pageId : null);
+  const page = inTree ?? offTree.page;
+  // A row address that resolved to nothing: not found, and no tab holds it.
+  const [unresolved, setUnresolved] = useState<string | null>(null);
 
   useEffect(() => startTreeSync(), []);
 
@@ -99,8 +109,22 @@ export function Shell({ user }: { user: User }) {
   // URL → tabs: a pasted /p/<id> link opens that page; "/" on load keeps the
   // saved active tab (its address is put back); later "/" shows home.
   const routePage = route.name === 'page' ? route.pageId : null;
+  const resolving = !!routePage && !UUID.test(routePage);
   const first = useRef(true);
   useEffect(() => {
+    if (routePage && !UUID.test(routePage)) {
+      // A row's address (GOREV-12): its id replaces it, then this effect opens that (P4-R39). The
+      // load is past: a later "/" shows home rather than the saved tab.
+      first.current = false;
+      let live = true;
+      setUnresolved(null);
+      api.resolve(routePage).then(
+        (id) => live && navigate(pagePath(id.toLowerCase()), { replace: true }),
+        () => live && setUnresolved(routePage),
+      );
+      return () => void (live = false);
+    }
+    setUnresolved(null);
     const store = tabsStore();
     const current = store.getState().tabs.find((t) => t.id === store.getState().activeId);
     const onLoad = first.current;
@@ -112,8 +136,10 @@ export function Shell({ user }: { user: User }) {
     }
   }, [routePage]);
 
-  // Active tab → URL (read from the store: the effect above may just have changed it).
+  // Active tab → URL (read from the store: the effect above may just have changed it). An address
+  // being resolved stays until its id replaces it (one that resolved to nothing gives way).
   useEffect(() => {
+    if (resolving && unresolved !== routePage) return;
     const s = tabsStore().getState();
     navigate(pagePath(s.tabs.find((t) => t.id === s.activeId)?.pageId ?? null));
   }, [active.id, active.pageId]);
@@ -125,7 +151,8 @@ export function Shell({ user }: { user: User }) {
       const p = t.pageId ? model.byId.get(t.pageId) : undefined;
       if (p) tabsStore().setPageInfo(p.id, { title: p.title, icon: p.icon });
     }
-  }, [model, tabs.length]);
+    if (offTree.page) tabsStore().setPageInfo(offTree.page.id, { title: offTree.page.title, icon: offTree.page.icon });
+  }, [model, tabs.length, offTree.page]);
 
   // Son açılanlar: every page shown in the active tab.
   useEffect(() => {
@@ -191,8 +218,9 @@ export function Shell({ user }: { user: User }) {
               <div className="empty-title">{tree.error}</div>
             </div>
           )}
-          {model && !active.pageId && <HomeView user={user} />}
-          {model && active.pageId && (page ? <PageView key={page.id} page={page} /> : <NotFoundView />)}
+          {model && unresolved && <NotFoundView />}
+          {model && !unresolved && !resolving && !active.pageId && <HomeView user={user} />}
+          {model && !unresolved && !resolving && active.pageId && (page ? <PageView key={page.id} page={page} /> : offTree.status !== 'loading' && <NotFoundView />)}
         </main>
       </div>
       {user.role !== 'guest' && <TeamspaceWindows meId={user.id} />}

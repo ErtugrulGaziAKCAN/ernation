@@ -1,0 +1,252 @@
+#!/usr/bin/env node
+// CPU of the database engine (Plan 4 Task 7, spec §12 "Veritabanı motoru"). Same harness as
+// mcp-cpu.mjs: the real Worker bundle (esbuild, the same sources) in Node, whose V8 is the engine
+// Workers use, against a D1 stand-in on node:sqlite with every migration applied; the time SQLite
+// spends executing statements is taken out (on Cloudflare that runs in D1).
+//
+// The Workspace DO is instantiated with a fake `ctx` (storage in a Map, no sockets) and called
+// directly, as the Worker's RPC would: a DO request was measured ok up to 22 s of CPU, the Worker's
+// limit is 10 ms (spec §17).
+// Measured over a 3,000-row database ("Görevler": status, number, date, select, a relation to one
+// project, a rollup of the project's budget and a formula):
+// - a cold query (the cache emptied: rows read in, every touched set evaluated) and a warm one,
+//   both with a filter, two sorts and a status group;
+// - a value write on the project that cascades the rollup into all 3,000 rows;
+// - a formula change that recomputes all 3,000 rows.
+// And the Worker's CPU for POST /api/databases/:id/query with the DO call stubbed (it returns a
+// recorded 100-row answer): the Worker passes the DO's JSON text through without parsing it.
+//
+// Usage: node worker/bench/db-cpu.mjs [--runs 10]
+import { build } from 'esbuild';
+import { mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { DatabaseSync } from 'node:sqlite';
+
+const here = dirname(fileURLToPath(import.meta.url));
+const worker = join(here, '..');
+const RUNS = Number(process.argv[process.argv.indexOf('--runs') + 1]) || 10;
+const ROWS = 3000;
+
+// --- bundle the Worker for Node --------------------------------------------
+const out = mkdtempSync(join(tmpdir(), 'ernation-db-cpu-'));
+await build({
+  entryPoints: [join(worker, 'src/index.ts')],
+  bundle: true,
+  platform: 'node',
+  format: 'esm',
+  outfile: join(out, 'worker.mjs'),
+  loader: { '.md': 'text' },
+  logLevel: 'error',
+  banner: { js: "import { createRequire as __cr } from 'node:module'; const require = __cr(import.meta.url);" },
+  plugins: [{
+    name: 'cloudflare-workers-shim',
+    setup(b) {
+      b.onResolve({ filter: /^cloudflare:workers$/ }, () => ({ path: 'cf', namespace: 'shim' }));
+      b.onLoad({ filter: /.*/, namespace: 'shim' }, () => ({
+        contents: 'export class WorkerEntrypoint {} export class DurableObject { constructor(ctx, env) { this.ctx = ctx; this.env = env; } } export const env = {};',
+        loader: 'js',
+      }));
+    },
+  }],
+});
+if (!crypto.subtle.timingSafeEqual) {
+  const { timingSafeEqual } = await import('node:crypto');
+  crypto.subtle.timingSafeEqual = (a, b) => timingSafeEqual(new Uint8Array(a.buffer ?? a, a.byteOffset ?? 0, a.byteLength), new Uint8Array(b.buffer ?? b, b.byteOffset ?? 0, b.byteLength));
+}
+const { default: app, Workspace } = await import(pathToFileURL(join(out, 'worker.mjs')).href);
+rmSync(out, { recursive: true, force: true });
+
+// --- D1 on node:sqlite -------------------------------------------------------
+const sql = new DatabaseSync(':memory:');
+for (const f of readdirSync(join(worker, 'migrations')).filter((f) => f.endsWith('.sql')).sort()) sql.exec(readFileSync(join(worker, 'migrations', f), 'utf8'));
+let sqliteCpu = 0;
+let roundTrips = 0;
+const cpu = () => { const u = process.cpuUsage(); return u.user + u.system; };
+const toSql = (v) => (v === undefined ? null : typeof v === 'boolean' ? (v ? 1 : 0) : v);
+function exec(text, values) {
+  const t0 = cpu();
+  try {
+    const st = sql.prepare(text);
+    if (st.columns().length) {
+      const rows = st.all(...values).map((r) => ({ ...r }));
+      return { results: rows, success: true, meta: { changes: 0, rows_read: rows.length, last_row_id: 0 } };
+    }
+    const r = st.run(...values);
+    return { results: [], success: true, meta: { changes: Number(r.changes), rows_read: 0, last_row_id: Number(r.lastInsertRowid) } };
+  } finally {
+    sqliteCpu += cpu() - t0;
+  }
+}
+function stmt(text, values = []) {
+  return {
+    text, values,
+    bind: (...v) => stmt(text, v.map(toSql)),
+    all: async () => { roundTrips++; return exec(text, values); },
+    run: async () => { roundTrips++; return exec(text, values); },
+    first: async (col) => { roundTrips++; const r = exec(text, values).results[0]; return r === undefined ? null : col ? r[col] ?? null : r; },
+    raw: async () => { roundTrips++; return exec(text, values).results.map((r) => Object.values(r)); },
+  };
+}
+const DB = {
+  prepare: (text) => stmt(text),
+  batch: async (list) => {
+    roundTrips++;
+    const t0 = cpu();
+    sql.exec('BEGIN');
+    sqliteCpu += cpu() - t0;
+    try {
+      const res = list.map((s) => exec(s.text, s.values));
+      const t1 = cpu(); sql.exec('COMMIT'); sqliteCpu += cpu() - t1;
+      return res;
+    } catch (e) { sql.exec('ROLLBACK'); throw e; }
+  },
+};
+const kvMap = new Map();
+const KV = {
+  get: async (k) => kvMap.get(k) ?? null,
+  getWithMetadata: async (k) => ({ value: kvMap.get(k) ?? null, metadata: null }),
+  put: async (k, v) => { kvMap.set(k, v); },
+  delete: async (k) => { kvMap.delete(k); },
+  list: async () => ({ keys: [], list_complete: true }),
+};
+
+// --- the Workspace DO with a fake ctx ----------------------------------------
+const stored = new Map();
+let alarm = null;
+const state = {
+  storage: {
+    get: async (k) => stored.get(k),
+    put: async (k, v) => { stored.set(k, v); },
+    delete: async (k) => { for (const x of [k].flat()) stored.delete(x); },
+    getAlarm: async () => alarm,
+    setAlarm: async (t) => { alarm = t; },
+    deleteAlarm: async () => { alarm = null; },
+  },
+  getWebSockets: () => [],
+  acceptWebSocket: () => {},
+};
+const env = { DB, OAUTH_KV: KV, BOOTSTRAP_SECRET: 'bench-bootstrap', PAGE_ROOM: { idFromName: (n) => n, get: () => ({}) }, WORKSPACE_TZ: 'Europe/Istanbul' };
+const inst = new Workspace(state, env);
+env.WORKSPACE = { idFromName: (n) => n, get: () => inst };
+const ctx = () => ({ waitUntil() {}, passThroughOnException() {}, props: {} });
+const ORIGIN = 'https://ernation.bench';
+const call = (path, init = {}, e = env) => app.fetch(new Request(ORIGIN + path, init), { ...e }, ctx());
+const json = (method, body, headers = {}) => ({ method, headers: { 'content-type': 'application/json', ...headers }, body: JSON.stringify(body) });
+const ok = (r, what) => { if (!r.ok) throw new Error(`${what}: ${r.code} ${JSON.stringify(r.params ?? {})}`); return r.value; };
+
+// --- a workspace with a 3,000-row database -----------------------------------
+const b64 = (n) => Buffer.from(crypto.getRandomValues(new Uint8Array(n))).toString('base64url');
+const inv = await (await call('/auth/invite', json('POST', { email: 'owner@bench.test' }, { 'x-bootstrap': 'bench-bootstrap' }))).json();
+const joined = await call('/auth/join', json('POST', { token: inv.url.split('#')[1], name: 'Sahip', key: b64(32), salt: b64(16) }));
+const cookie = /ern_session=[^;]*/.exec(joined.headers.get('set-cookie'))[0];
+const ts = (await (await call('/api/teamspaces', json('POST', { name: 'Genel', access: 'open' }, { cookie }))).json()).teamspace.id;
+const caller = { ...sql.prepare(`SELECT id, role FROM users WHERE email = 'owner@bench.test'`).get() };
+const newDb = async (title, properties) => {
+  const res = await call('/api/databases', json('POST', { parent: { kind: 'teamspace', id: ts }, title, properties }, { cookie }));
+  if (res.status !== 201) throw new Error(`database: ${await res.text()}`);
+  return (await res.json()).page.id;
+};
+const pid = (schema, name) => schema.properties.find((p) => p.name === name);
+const projeler = await newDb('Projeler', [{ name: 'Bütçe', type: 'number' }]);
+const gorevler = await newDb('Görevler', [
+  { name: 'Durum', type: 'status' },
+  { name: 'Puan', type: 'number' },
+  { name: 'Tarih', type: 'date' },
+  { name: 'Etiket', type: 'select', config: { options: [{ name: 'Kırmızı', color: 'red' }, { name: 'Mavi', color: 'blue' }, { name: 'Yeşil', color: 'green' }] } },
+]);
+const ps = JSON.parse(sql.prepare('SELECT schema FROM databases WHERE page_id = ?').get(projeler).schema);
+const butce = pid(ps, 'Bütçe').id;
+const project = JSON.parse(ok(await inst.createRows(caller, projeler, [{ title: 'Proje', values: { [butce]: 1 } }]), 'project')).rows[0].id;
+let gs = ok(await inst.updateSchema(caller, gorevler, [{ op: 'add', property: { name: 'Proje', type: 'relation', config: { target: projeler } } }]), 'relation').schema;
+const proje = pid(gs, 'Proje').id;
+gs = ok(await inst.updateSchema(caller, gorevler, [
+  { op: 'add', property: { name: 'Bütçesi', type: 'rollup', config: { relation: proje, target: butce, function: 'sum' } } },
+  { op: 'add', property: { name: 'İki kat', type: 'formula', config: { expression: 'prop("Puan") * 2' } } },
+]), 'computed').schema;
+const durum = pid(gs, 'Durum');
+const etiket = pid(gs, 'Etiket');
+const formula = pid(gs, 'İki kat').id;
+const opt = (p, i) => p.config.options[i % p.config.options.length].id;
+sql.prepare(
+  `WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < ?2)
+   INSERT INTO pages (id, parent_id, parent_kind, kind, space_kind, space_id, acl_id, title, search_title, search_body, position, created_by, created_at, edited_by, edited_at, props)
+   SELECT lower(hex(randomblob(4)) || '-' || hex(randomblob(2)) || '-4' || substr(hex(randomblob(2)), 2) || '-a' || substr(hex(randomblob(2)), 2) || '-' || hex(randomblob(6))),
+          d.id, 'database', 'row', d.space_kind, d.space_id, d.acl_id, 'Görev ' || i, 'gorev ' || i, '', 'a' || printf('%05d', i), ?3, 1764000000000 + i, ?3, 1764000000000 + i,
+          json_object(?4, CASE i % 3 WHEN 0 THEN ?5 WHEN 1 THEN ?6 ELSE ?7 END, ?8, i % 100, ?9, json_object('start', date('2026-01-01', '+' || (i % 365) || ' days'), 'end', NULL, 'tz', NULL),
+                      ?10, CASE i % 3 WHEN 0 THEN ?11 WHEN 1 THEN ?12 ELSE ?13 END, ?14, json_array(?15))
+   FROM n, pages d WHERE d.id = ?1`,
+).run(gorevler, ROWS, caller.id, durum.id, opt(durum, 0), opt(durum, 1), opt(durum, 2), pid(gs, 'Puan').id, pid(gs, 'Tarih').id,
+  etiket.id, opt(etiket, 0), opt(etiket, 1), opt(etiket, 2), proje, project);
+
+const input = {
+  filter: { property: pid(gs, 'Puan').id, condition: 'greater_than', value: 20 },
+  sorts: [{ property: etiket.id, direction: 'ascending' }, { property: pid(gs, 'Tarih').id, direction: 'descending' }],
+  group_by: { property: durum.id },
+  page_size: 100, tz: 'Europe/Istanbul', locale: 'tr', week_start: 'monday',
+};
+const query = () => inst.query(caller, gorevler, input, { level: 'full' });
+const evictAll = () => { for (const id of [...inst.cache.all()].map((d) => d.id)) inst.cache.evict(id); };
+
+/** CPU (ms) of one call without SQLite, and its D1 round trips. */
+async function measure(fn) {
+  sqliteCpu = 0; roundTrips = 0;
+  const t0 = cpu();
+  const r = await fn();
+  if (r && r.ok === false) throw new Error(`refused: ${r.code}`);
+  const total = cpu() - t0;
+  return { ms: (total - sqliteCpu) / 1000, sqlite: sqliteCpu / 1000, d1: roundTrips, r };
+}
+const median = (xs) => { const s = [...xs].sort((a, b) => a - b); return s[Math.floor(s.length / 2)]; };
+const p90 = (xs) => { const s = [...xs].sort((a, b) => a - b); return s[Math.floor(s.length * 0.9)]; };
+
+// The first load computes and stores the formula and rollup of every seeded row.
+const first = await measure(query);
+const answer = first.r.value;
+const parsed = JSON.parse(answer);
+if (parsed.total === 0 || parsed.rows.length !== 100) throw new Error(`unexpected answer: total ${parsed.total}, ${parsed.rows.length} rows`);
+
+const rows = [];
+const report = (name, samples, note = '') =>
+  rows.push({
+    case: name, 'first (ms)': samples[0].ms.toFixed(1), 'median (ms)': median(samples.map((s) => s.ms)).toFixed(1), 'p90 (ms)': p90(samples.map((s) => s.ms)).toFixed(1),
+    'D1 round trips': samples[0].d1, 'SQLite here (ms)': median(samples.map((s) => s.sqlite)).toFixed(1), note,
+  });
+report('DO: first load (3,000 rows computed and stored)', [first], `total ${parsed.total}`);
+
+let samples = [];
+for (let i = 0; i < RUNS; i++) samples.push(await measure(async () => { evictAll(); return query(); }));
+report('DO: cold query (filter + 2 sorts + status group, 3,000 rows)', samples);
+samples = [];
+for (let i = 0; i < RUNS; i++) samples.push(await measure(query));
+report('DO: warm query (same)', samples);
+samples = [];
+for (let i = 0; i < RUNS; i++) samples.push(await measure(() => inst.writeValues(caller, project, { [butce]: 10 + i })));
+report('DO: value write cascading a rollup into 3,000 rows', samples);
+const rollupId = pid(gs, 'Bütçesi').id;
+const cascaded = sql.prepare(`SELECT COUNT(*) AS n FROM pages WHERE parent_id = ? AND kind = 'row' AND computed ->> ('$.' || ?) ->> '$.v' = ?`).get(gorevler, rollupId, 10 + RUNS - 1).n;
+if (cascaded !== ROWS) throw new Error(`the cascade reached ${cascaded} rows, not ${ROWS}`);
+samples = [];
+for (let i = 0; i < RUNS; i++) {
+  samples.push(await measure(() => inst.updateSchema(caller, gorevler, [{ op: 'update', id: formula, config: { expression: `prop("Puan") * ${3 + i}` } }])));
+}
+report('DO: formula change recomputing 3,000 rows', samples);
+const k = 3 + RUNS - 1;
+const recomputed = sql.prepare(`SELECT COUNT(*) AS n FROM pages WHERE parent_id = ? AND kind = 'row' AND computed ->> ('$.' || ?) ->> '$.v' = (props ->> ('$.' || ?)) * ?`)
+  .get(gorevler, formula, pid(gs, 'Puan').id, k).n;
+if (recomputed !== ROWS) throw new Error(`the formula change reached ${recomputed} rows, not ${ROWS}`);
+
+// The Worker's side of POST /api/databases/:id/query, the DO stubbed with the recorded answer.
+const stubEnv = { ...env, WORKSPACE: { idFromName: (n) => n, get: () => ({ query: async () => ({ ok: true, value: answer }) }) } };
+samples = [];
+for (let i = 0; i < Math.max(RUNS, 30); i++) {
+  samples.push(await measure(async () => {
+    const res = await call(`/api/databases/${gorevler}/query`, json('POST', input, { cookie }), stubEnv);
+    if (res.status !== 200) throw new Error(`query: ${res.status}`);
+    await res.text();
+  }));
+}
+const w = median(samples.map((s) => s.ms));
+report('Worker: POST …/query (DO stubbed, 100-row answer)', samples, `estimate on Workers ${(w + samples[0].d1).toFixed(1)} ms (median + 1 ms per D1 round trip)`);
+console.table(rows);

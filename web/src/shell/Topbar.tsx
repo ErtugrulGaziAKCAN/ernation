@@ -11,11 +11,12 @@ import { RowMenu } from './RowMenu';
 import { TeamspaceIcon } from './TeamspaceIcon';
 import { ancestors, rootOf, type Model } from './tree-model';
 import { PageIcon } from '../page/PageIcon';
+import { useOffTreeChain } from './off-tree';
 
 // The 44 px bar above a page: breadcrumb (space / ancestors / page), then the avatars of the
 // other people on the page (editor/Presence.tsx), "Salt okunur" when the body cannot be edited here, Paylaş (the share menu), Geçmiş (the
-// version history, for content-write levels), the favorite star and the "⋯" page menu: Sürüm
-// geçmişi (content-write levels), Stil (Varsayılan / Serif / Mono), Küçük metin, Tam genişlik
+// version history, for content-write levels; a database's for `edit`), the favorite star and the
+// "⋯" page menu: Sürüm geçmişi (the same levels), Stil (Varsayılan / Serif / Mono), Küçük metin, Tam genişlik
 // and the lock, for `edit` and above (parity 2.5, 2.17).
 
 export function Topbar(props: { model: Model | null; page: TreePage | null; meId: string; sidebarCollapsed: boolean; onExpandSidebar: () => void; onPeek: () => void }) {
@@ -29,7 +30,9 @@ export function Topbar(props: { model: Model | null; page: TreePage | null; meId
   const detail = state.detail;
   const readOnly = !!page && !!detail && !bodyEditable(page, state);
   const favorite = !!page && !!model?.favorites.includes(page.id);
-  const history = !!page && historyAllowed(state);
+  // A page's history needs the content-write level; a database's needs `edit` (P4-R16), and opens DatabaseHistory.
+  const dbHistory = !!detail && detail.kind === 'database' && (detail.level === 'edit' || detail.level === 'full') && detail.trashed_at === null;
+  const history = !!page && (historyAllowed(state) || dbHistory);
   const historyOpen = useHistoryOpen(page?.id ?? null);
 
   return (
@@ -101,6 +104,7 @@ export function Topbar(props: { model: Model | null; page: TreePage | null; meId
           model={model}
           meId={meId}
           placement="bottom-end"
+          inTopbar
           onClose={() => setMenu(null)}
           extra={
             history || (detail && (detail.level === 'edit' || detail.level === 'full')) ? (
@@ -158,9 +162,17 @@ function PageOptions({ detail }: { detail: PageDetail }) {
   );
 }
 
+/**
+ * Space, ancestors, page. A page the tree does not hold (a row, a page under a row) gets its chain
+ * from GET /api/pages/:id: a row's is its database's chain and the row, a page under a row the
+ * row's chain and the page (P4-R35).
+ */
 function Crumbs({ model, page }: { model: Model; page: TreePage }) {
   const m = useT();
-  const root = rootOf(model, page.id);
+  const offTree = useOffTreeChain(model, page);
+  const above = model.byId.has(page.id) ? ancestors(model, page.id) : offTree;
+  const top = above.find((p) => model.byId.has(p.id)) ?? page;
+  const root = rootOf(model, top.id);
   const items: { key: string; icon: ReactNode; label: string; id?: string }[] = [];
   if (root.kind === 'teamspace') {
     const ts = model.teamspaces.find((t) => t.id === root.id);
@@ -168,7 +180,7 @@ function Crumbs({ model, page }: { model: Model; page: TreePage }) {
   } else if (root.kind === 'private') {
     items.push({ key: 'private', icon: <Lock size={14} />, label: m.sidebar.private });
   }
-  for (const p of [...ancestors(model, page.id), page]) {
+  for (const p of [...above, page]) {
     items.push({ key: p.id, id: p.id, icon: <PageIcon icon={p.icon} size={14} fallback={<FileText size={14} />} />, label: p.title || m.untitled });
   }
   return (

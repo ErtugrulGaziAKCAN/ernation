@@ -12,7 +12,12 @@ import {
 
 const TREE_TITLE = 'İş Ağacı 🧪';
 
-/** The only ≥ 400 answers this run should cause: GET /auth/me while signed out, and the one wrong-password sign-in. */
+/**
+ * The only ≥ 400 answers this run should cause: GET /auth/me while signed out, the one wrong-password
+ * sign-in, and the member's read of the private page's address (a page the tree does not hold is
+ * read with GET /api/pages/:id, Plan 4 P4-R35: 404 is its "not found"; added for that page's id
+ * once it is known).
+ */
 const EXPECTED_BAD = [/^(owner|member) 401 GET \/auth\/me$/, /^owner 401 POST \/auth\/login$/];
 const { watch: watchConsole, errors, badResponses } = createWatch(EXPECTED_BAD);
 
@@ -150,6 +155,7 @@ test('a private page stays hidden from a member; teamspace pages reach the membe
   await hoverClick(section(owner, 'private').locator('> .section-header'), 'Sayfa ekle');
   await typeTitle(owner, 'Gizli not');
   privateId = pageIdOf(owner);
+  EXPECTED_BAD.push(new RegExp(`^member 404 GET /api/pages/${privateId}$`));
   await expect(section(owner, 'private').locator('[data-testid="page-row"][data-title="Gizli not"]')).toBeVisible();
 
   // The member sees the teamspace pages but not the private one, and its address says "not found".

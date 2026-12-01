@@ -1,0 +1,265 @@
+import { validateSchema, type PropertyType, type Schema } from '@ernation/shared';
+import { Hono, type Context } from 'hono';
+import { levelOfRankSql, pageAccess, rankOnPageSql, checkLevel, UUID } from '../acl/acl';
+import { MAX_TITLE } from '@ernation/shared';
+import { cleanLabel, fail, jsonBody, requireJson } from '../auth/http';
+import { appendCopyBlock, type DuplicateAnswer } from '../pages/duplicate';
+import { requireUser, type AuthUser } from '../auth/session';
+import { appendSubpages } from '../content/content';
+import type { AppEnv } from '../env';
+import { createPages, requireLive } from '../pages/write';
+import { addressesStmt, addressOf, type AddressRow } from './address';
+import { forwardedLive } from './live';
+import { unwrap } from './result';
+import { defaultView, LINKED_TYPES, schemaStatus } from './schema-ops';
+import { hideTargets } from './schema-mask';
+import { callerOf, workspace } from './stub';
+
+// Databases over REST (Plan 4 Tasks 5–7): create a database page, read its schema and views, change
+// its schema, query its rows, read a row's values, resolve a `PREFIX-n` address and subscribe to
+// live change notices. Every read and write of row values goes to the Workspace DO, which reads and
+// writes D1 itself; the Worker checks access and body size and passes JSON text through, never
+// parsing a row list or a schema (free plan: 10 ms CPU per request).
+
+/** JSON bodies of these routes: at most 64 KB. */
+const MAX_BODY = 65_536;
+/** Properties a new database may start with (POST /api/databases). */
+const MAX_START_PROPERTIES = 50;
+
+const body = (c: Context<AppEnv>) => {
+  requireJson(c);
+  return jsonBody(c, MAX_BODY);
+};
+const jsonText = (c: Context<AppEnv>, text: string, status: 200 | 201 = 200) => c.body(text, status, { 'content-type': 'application/json; charset=UTF-8' });
+
+/**
+ * POST /api/databases: a database page where `parent` says (a page, a teamspace or the caller's
+ * private section; the rules of POST /api/pages), with its `databases` row in the same batch: a
+ * title property (`title_name`, "Ad" by default), up to 50 starting properties (relations,
+ * rollups and formulas go through the schema route) and one table view. Two D1 calls.
+ */
+export async function createDatabase(db: D1Database, me: AuthUser, input: Record<string, unknown>): Promise<{ text: string; page: { id: string; title: string } | null }> {
+  const props = input.properties ?? [];
+  if (!Array.isArray(props) || props.length > MAX_START_PROPERTIES) fail(400, 'invalid_schema');
+  for (const p of props) {
+    if (!p || typeof p !== 'object' || LINKED_TYPES.has((p as { type?: PropertyType }).type as PropertyType)) fail(400, 'invalid_schema');
+  }
+  const raw = {
+    properties: [
+      { id: 'title', type: 'title', name: input.title_name ?? 'Ad' },
+      ...(props as Record<string, unknown>[]).map((p) => ({ name: p.name, type: p.type, config: p.config, description: p.description })),
+    ],
+    sub_items: null,
+  };
+  const checked = validateSchema(raw, new Map());
+  if (!checked.ok) fail(schemaStatus(checked.code), checked.code, checked.params ? { params: checked.params } : {});
+  const schema = checked.schema;
+  const uid = schema.properties.find((p) => p.type === 'unique_id');
+  const views = [defaultView()];
+  let page: string;
+  try {
+    [page] = (await createPages(db, me, input.parent, [{ title: input.title, icon: input.icon }], input.after, {
+      database: {
+        kind: 'database',
+        schema: JSON.stringify(schema),
+        views: JSON.stringify(views),
+        uid_prefix: uid?.type === 'unique_id' ? uid.config.prefix : null,
+      },
+    })) as [string];
+  } catch (e) {
+    if (/UNIQUE/i.test(String(e)) && /uid_prefix/.test(String(e))) fail(409, 'unique_id_prefix_taken');
+    throw e;
+  }
+  const made = JSON.parse(page) as { id: string; title: string } | null;
+  return { text: `{"page":${page},"database":${JSON.stringify({ schema, views })}}`, page: made };
+}
+
+/**
+ * GET /api/databases/:id: `{database: {id, title, icon, level, locked, schema, views, version, schema_version}}`,
+ * JSON built by D1 in the batch that reads the access (`view`; a trashed database stays readable,
+ * as GET /api/pages/:id). One D1 call.
+ */
+export async function databaseBody(db: D1Database, me: AuthUser, id: string): Promise<string> {
+  const { access, extra } = await pageAccess(db, me, id, [
+    db.prepare(
+      `SELECT json_object('id', p.id, 'title', p.title, 'icon', p.icon, 'level', ${levelOfRankSql(rankOnPageSql('p', '?2'))},
+              'locked', json(CASE WHEN p.locked THEN 'true' ELSE 'false' END), 'schema', json(d.schema), 'views', json(d.views), 'version', d.version, 'schema_version', d.schema_version) AS j
+       FROM pages p JOIN databases d ON d.page_id = p.id WHERE p.id = ?1 AND p.kind = 'database'`,
+    ).bind(id, me.id),
+    // Related databases the caller cannot see (P4-R83 m1): their ids leave the schema.
+    db.prepare(
+      `SELECT DISTINCT x.value ->> '$.config.target' AS t FROM databases d, json_each(d.schema, '$.properties') x
+       WHERE d.page_id = ?1 AND x.value ->> '$.type' = 'relation' AND x.value ->> '$.config.target' <> ?1
+         AND NOT EXISTS (SELECT 1 FROM pages tp WHERE tp.id = x.value ->> '$.config.target' AND ${rankOnPageSql('tp', '?2')} > 0)`,
+    ).bind(id, me.id),
+  ]);
+  checkLevel(access, 'view');
+  const j = (extra[0]?.results[0] as { j: string } | undefined)?.j;
+  if (!j) fail(400, 'not_a_database');
+  const hidden = new Set(((extra[1]?.results ?? []) as { t: string }[]).map((r) => r.t));
+  // Nearly always none: D1's JSON passes through untouched.
+  if (hidden.size === 0) return `{"database":${j}}`;
+  const d = JSON.parse(j) as { schema: Schema };
+  d.schema = hideTargets(d.schema, (t) => hidden.has(t));
+  return `{"database":${JSON.stringify(d)}}`;
+}
+
+/** Mounted at /api/databases. */
+export const databases = new Hono<AppEnv>();
+
+databases.post('/', async (c) => {
+  const me = await requireUser(c);
+  const input = await body(c);
+  // As POST /api/pages: `subpage_block: false` when the caller writes the block itself.
+  const { subpage_block: subpageBlock = true, ...fields } = input;
+  if (typeof subpageBlock !== 'boolean') fail(400, 'invalid_request');
+  const { text, page } = await createDatabase(c.env.DB, me, fields);
+  const parent = fields.parent as { kind?: unknown; id?: unknown };
+  if (subpageBlock && parent.kind === 'page' && typeof parent.id === 'string' && page) {
+    c.executionCtx.waitUntil(appendSubpages(c.env, parent.id, [{ id: page.id, title: page.title }], me.id));
+  }
+  return jsonText(c, text, 201);
+});
+
+databases.get('/:id', async (c) => jsonText(c, await databaseBody(c.env.DB, await requireUser(c), c.req.param('id'))));
+
+databases.patch('/:id/schema', async (c) => {
+  const me = await requireUser(c);
+  const id = c.req.param('id');
+  const input = await body(c);
+  if (!UUID.test(id)) fail(404, 'page_not_found');
+  // Optional precondition (P4-R81, P4-R82): the databases.schema_version the edit was built on.
+  const want = input.if_schema_version;
+  if (want !== undefined && (typeof want !== 'number' || !Number.isSafeInteger(want) || want < 0)) fail(400, 'invalid_request');
+  return c.json(unwrap(await workspace(c.env).updateSchema(callerOf(me), id, input.ops, want as number | undefined)));
+});
+
+/**
+ * POST /api/databases/:id/duplicate {after?, title?, subpage_block?}: a copy of the database right
+ * after it (or after the sibling `after`) with the same title (or `title`): schema, views, rows
+ * with their values, bodies and files (pages/duplicate.ts; `edit` on the database's parent, `view`
+ * on the database; the DO checks). As POST /api/databases, a copy under a page gets a subpage block
+ * in that page's body unless `subpage_block: false`. 201 `{ page }`.
+ */
+databases.post('/:id/duplicate', async (c) => {
+  const me = await requireUser(c);
+  const { after, title, subpage_block: subpageBlock = true } = await body(c);
+  if (typeof subpageBlock !== 'boolean') fail(400, 'invalid_request');
+  if (!(after === undefined || after === null || (typeof after === 'string' && UUID.test(after)))) fail(400, 'invalid_position');
+  if (title !== undefined && typeof title !== 'string') fail(400, 'invalid_title');
+  const clean = typeof title === 'string' ? (title.trim() === '' ? '' : (cleanLabel(title, MAX_TITLE) ?? fail(400, 'title_too_long', { params: { max: MAX_TITLE } }))) : undefined;
+  const id = c.req.param('id');
+  if (!UUID.test(id)) fail(404, 'page_not_found');
+  const out = JSON.parse(
+    unwrap(await workspace(c.env).duplicatePages(callerOf(me), id, { database: true, ...(after !== undefined ? { after: after as string | null } : {}), ...(clean !== undefined ? { title: clean } : {}) })),
+  ) as DuplicateAnswer;
+  if (subpageBlock) appendCopyBlock(c.env, (p) => c.executionCtx.waitUntil(p), out, me.id);
+  return c.json({ page: out.page, ...(out.rewrite_incomplete ? { rewrite_incomplete: true } : {}) }, 201);
+});
+
+/**
+ * POST /api/databases/:id/rows/:rowId/duplicate: the row and its sub-items as new rows right after
+ * it (databases/duplicate.ts; `edit_content` on the database, `view` on the row). 201 `{ page }`.
+ */
+databases.post('/:id/rows/:rowId/duplicate', async (c) => {
+  const me = await requireUser(c);
+  await body(c);
+  const { id, rowId } = c.req.param();
+  if (!UUID.test(id) || !UUID.test(rowId)) fail(404, 'page_not_found');
+  return jsonText(c, unwrap(await workspace(c.env).duplicateRow(callerOf(me), id, rowId)), 201);
+});
+
+/**
+ * POST /api/databases/:id/rows {rows}: up to 20 rows (`edit_content` on the database) → 201
+ * {rows}. The Worker checks the access in one D1 call and makes one DO call, whose JSON text it
+ * passes through.
+ */
+databases.post('/:id/rows', async (c) => {
+  const me = await requireUser(c);
+  const id = c.req.param('id');
+  const input = await body(c);
+  const { access } = await pageAccess(c.env.DB, me, id);
+  const { page } = requireLive(access, 'edit_content');
+  if (page.kind !== 'database') fail(400, 'not_a_database');
+  return jsonText(c, unwrap(await workspace(c.env).createRows(callerOf(me), id, input.rows)), 201);
+});
+
+/**
+ * POST /api/databases/:id/query (`view`; body ≤ 64 KB, Workspace.query's input): the DO's JSON
+ * text, passed through. The Worker checks the access in one D1 call and makes one DO call.
+ */
+databases.post('/:id/query', async (c) => {
+  const me = await requireUser(c);
+  const id = c.req.param('id');
+  const input = await body(c);
+  const { access } = await pageAccess(c.env.DB, me, id);
+  const { page, level } = checkLevel(access, 'view');
+  if (page.kind !== 'database') fail(400, 'not_a_database');
+  return jsonText(c, unwrap(await workspace(c.env).query(callerOf(me), id, input, { level })));
+});
+
+/**
+ * GET /api/databases/:id/live: a WebSocket of change notices (live.ts). The same checks as a page
+ * room's socket (rooms/routes.ts): an upgrade, our own Origin, `view` on the database; then the DO
+ * gets only the handshake headers and the database id. No per-message recheck (P4-R43): the DO
+ * closes the socket within DB_LIVE_MAX_MS and the client comes back through these checks.
+ */
+databases.get('/:id/live', async (c) => {
+  if (c.req.header('upgrade')?.toLowerCase() !== 'websocket') fail(426, 'websocket_required');
+  // A page on another site can open a WebSocket with the victim's cookie (no CORS for sockets).
+  const origin = c.req.header('origin');
+  if (origin !== undefined && origin !== new URL(c.req.url).origin) fail(403, 'forbidden');
+  const me = await requireUser(c);
+  const id = c.req.param('id');
+  const { access } = await pageAccess(c.env.DB, me, id);
+  const { page } = checkLevel(access, 'view');
+  if (page.kind !== 'database') fail(400, 'not_a_database');
+  const res = await workspace(c.env).fetch(forwardedLive(c.req.raw, id));
+  if (res.status !== 101 || !res.webSocket) return res;
+  // A session slid by requireUser re-sends its cookie (Hono's prepared headers are not on a raw Response).
+  const out = new Headers();
+  for (const cookie of c.res.headers.getSetCookie()) out.append('set-cookie', cookie);
+  return new Response(null, { status: 101, webSocket: res.webSocket, headers: out });
+});
+
+/**
+ * GET /api/resolve/:ref → `{ id }` of the row addressed `PREFIX-n` when the caller can see it,
+ * else 404 page_not_found. One D1 call (address.ts).
+ */
+export const resolve = new Hono<AppEnv>();
+resolve.get('/:ref', async (c) => {
+  const me = await requireUser(c);
+  const a = addressOf(c.req.param('ref'));
+  if (!a) fail(404, 'page_not_found');
+  const row = await addressesStmt(c.env.DB, [a], me.id).first<AddressRow>();
+  if (!row) fail(404, 'page_not_found');
+  return c.json({ id: row.id });
+});
+
+/**
+ * GET /api/pages/:id/properties?tz=&locale= → `{ database: { id, title, schema }, row }` (`view`
+ * on the row; the DO checks it): the row's values as the caller sees them, volatile formulas in
+ * `tz`. One DO call.
+ */
+export async function getProperties(c: Context<AppEnv>) {
+  const me = await requireUser(c);
+  const opt = (k: string) => c.req.query(k) || undefined;
+  const out = await workspace(c.env).rows(callerOf(me), [c.req.param('id') ?? ''], { tz: opt('tz'), locale: opt('locale'), one: true });
+  return jsonText(c, unwrap(out));
+}
+
+/**
+ * PATCH /api/pages/:id/properties {values, if_unchanged_since?}: property values of a row (keys are
+ * property ids; 'title' writes the title) → {row}. `if_unchanged_since` (ms) older than the row's
+ * last property write → 409 page_conflict with `current_properties` (P4-R22). One DO call; the DO
+ * checks the access.
+ */
+export async function patchProperties(c: Context<AppEnv>) {
+  const me = await requireUser(c);
+  const input = await body(c);
+  const since = input.if_unchanged_since;
+  if (since !== undefined && !(Number.isSafeInteger(since) && (since as number) >= 0)) fail(400, 'invalid_request');
+  if (!input.values || typeof input.values !== 'object' || Array.isArray(input.values)) fail(400, 'invalid_request');
+  const out = await workspace(c.env).writeValues(callerOf(me), c.req.param('id') ?? '', input.values, since === undefined ? {} : { ifUnchangedSince: since as number });
+  return jsonText(c, unwrap(out));
+}

@@ -41,6 +41,30 @@ export class ContentConflict extends HTTPException {
   }
 }
 
+/**
+ * A refused property write (PATCH /api/pages/:id/properties, MCP update-page properties): the row's
+ * properties changed after `if_unchanged_since` (409 `page_conflict`, P4-R22). It mirrors
+ * ContentConflict: `params.edited_at` in ms, `current_properties` (the row's values, the merge
+ * source) and `properties_edited_at` (ISO 8601); the body is not involved, so no `current_markdown`.
+ */
+export class PropertiesConflict extends HTTPException {
+  constructor(
+    readonly editedAt: number,
+    readonly properties: Record<string, unknown>,
+  ) {
+    super(409, {
+      res: new Response(JSON.stringify({
+        ...errorBody('page_conflict', { edited_at: editedAt }),
+        current_properties: properties,
+        properties_edited_at: new Date(editedAt).toISOString(),
+      }), {
+        status: 409,
+        headers: { 'content-type': 'application/json; charset=UTF-8' },
+      }),
+    });
+  }
+}
+
 /** The input's shape, checked before any D1 read: one of markdown or blocks, the markdown limit, a mode. */
 export function checkContentInput(input: Record<string, unknown>): ContentInput {
   const { mode, markdown, blocks, ifUnchangedSince } = input;
@@ -187,8 +211,11 @@ export async function appendSubpages(env: Env, parentId: string, children: { id:
 /** Where a page was and is now (a move), or where it is (a restore): its parent's kind and id. */
 export type PageParent = { kind: string; id: string | null };
 
+/** Pages that show in their parent page's body as a subpage block: pages and full-page databases, never rows (P4-R13). */
+const LINKED_KINDS: ReadonlySet<string> = new Set(['page', 'database']);
+
 /**
- * A page moved (sidebar drag, "Taşı", MCP move-pages, REST move; F7): as in Notion, its subpage
+ * A page or a full-page database moved (sidebar drag, "Taşı", MCP move-pages, REST move; F7): as in Notion, its subpage
  * block moves along. The old parent page's room removes every block of it and the new parent
  * page's room appends one unless it already has one ("Taşı" or a paste may have put it there).
  * Through the rooms (connected editors see it live; D1 is copied at once), from `waitUntil`; a
@@ -201,7 +228,7 @@ export async function relinkSubpage(
   moved: { id: string; title: string; kind: string; from: PageParent; to: PageParent },
   actor: string,
 ): Promise<void> {
-  if (moved.kind !== 'page') return;
+  if (!LINKED_KINDS.has(moved.kind)) return;
   const { from, to } = moved;
   if (from.kind === to.kind && from.id === to.id) return;
   const work: Promise<void>[] = [];
@@ -215,7 +242,7 @@ export async function relinkSubpage(
  * longer has one (deleting the block in the editor is what trashed it). From `waitUntil`.
  */
 export async function relinkRestored(env: Env, page: { id: string; title: string; kind: string; parent: PageParent }, actor: string): Promise<void> {
-  if (page.kind !== 'page' || page.parent.kind !== 'page' || !page.parent.id) return;
+  if (!LINKED_KINDS.has(page.kind) || page.parent.kind !== 'page' || !page.parent.id) return;
   await subpageWrite(env, page.parent.id, 'link_subpage', page, actor);
 }
 

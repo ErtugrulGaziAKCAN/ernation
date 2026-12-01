@@ -90,4 +90,10 @@ export function shortcutLabel(platform: Platform, keys: { mod?: boolean; alt?: b
 }
 
 /** This browser's platform, read the way ProseMirror and BlockNote read it (navigator.platform), so ⌘ means the same key everywhere. */
+/**
+ * True when a key repeat (the key held down) of `cmd` must do nothing (it is still kept from the
+ * browser): ⌘D duplicates once per press (P4-R83 I3), as a subpage block's copy is a server write.
+ */
+export const ignoresHeldKey = (cmd: EditorShortcut, e: { repeat?: boolean }): boolean => !!e.repeat && cmd.kind === 'duplicate';
+
 export const currentPlatform = (): Platform => platformOf(typeof navigator === 'undefined' ? undefined : navigator.platform);

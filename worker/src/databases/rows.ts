@@ -1,0 +1,1170 @@
+import {
+  betweenRandom,
+  foldCase,
+  fromAgentValue,
+  isPositionKey,
+  LEVELS,
+  MAX_POSITION_KEY,
+  normalizeForSearch,
+  normalizeValue,
+  pageIdOf,
+  randomId,
+  READ_ONLY_TYPES,
+  type Computed,
+  type Level,
+  type Option,
+  type PropertyDef,
+  type Schema,
+  type ValueResult,
+  isObj,
+} from '@ernation/shared';
+import { myAclsSql, rankOf, rankOnPageSql, UUID } from '../acl/acl';
+import { insertChangesSql, type Writer } from '../changes';
+import { pageIcon } from '../pages/write';
+import { pageJson } from '../pages/tree';
+import { listableUserSql } from '../users/routes';
+import { addressesStmt, addressOf, type AddressRow } from './address';
+import { aclsOf, emailsReadOf, parentItemOf, type CachedRow, type DbCache, type DbCacheStore, type Ensured } from './cache';
+import type { Computer, Overlay } from './compute';
+import { mirror } from './relations';
+import { ok, refuse, type DbResult } from './result';
+import { chunks } from './schema-ops';
+import type { Caller } from './stub';
+
+// Database rows (spec §4, Plan 4 Task 6), inside the Workspace DO's lock: create rows, write
+// values, keep two-way relations symmetric and store formula and rollup results. Each call reads
+// in one D1 batch (the caller's access, the referenced pages, the cache's catch-up; a second one
+// only when a database it needs was not cached), computes everything here, and writes in one
+// batch whose first statement carries the permission guard; every later statement checks that
+// statement's mark (a nonce in `databases.synced`), so the guard's ACL reads run once.
+//
+// Freshness (P4-R19): rows whose values the DO writes get `dbv` = the new version in the same
+// statement, so the 0018 triggers skip them. Computed-only results do not move `dbv` (the DO keeps
+// its cache in step and `computed` is not a trigger column): stamping them would rewrite their
+// `pages_rows_dbv` index entry, doubling the rows written of a cascade (P4-R20).
+
+export type RowOut = {
+  id: string;
+  title: string;
+  icon: string | null;
+  level: Level;
+  position: string;
+  parent_item: string | null;
+  /** "PREFIX-7" or "7". */
+  unique_id: string | null;
+  created_at: number;
+  created_by: string;
+  edited_at: number;
+  edited_by: string;
+  props_edited_at: number | null;
+  /** The row page is locked: its values refuse writes below `full`'s unlock (409 page_locked). */
+  locked: boolean;
+  /** Stored values, and Computed for formulas and rollups. */
+  values: Record<string, unknown>;
+};
+
+/** Rows in one create call. */
+export const MAX_ROWS = 20;
+const EDIT_CONTENT = rankOf('edit_content');
+/** Account names are read again after this long (formulas' name()/email()). */
+export const USERS_TTL_MS = 5 * 60_000;
+
+/**
+ * Rows as one reader may see them (query.ts `presentRows`: relation values without the rows they
+ * cannot see, `restricted` for computed values that read such a row). `vouched`: the ACL whose
+ * rank the caller's access check already gave.
+ */
+export type Presenter = (
+  by: Caller,
+  db: DbCache,
+  rows: CachedRow[],
+  vouched: { acl: string; rank: number },
+  schema: Schema,
+  /** The writer's rank on ACLs the write's read batch already looked up. */
+  known: ReadonlyMap<string, number>,
+  /** Whom of the people the write's read batch asked about the writer may list (emails values read, P4-R67). */
+  people: KnownPeople,
+) => Promise<RowOut[]>;
+
+/** People a read batch asked about (P4-R67): `listable` holds those of `asked` the caller may list. */
+export type KnownPeople = { asked: Iterable<string>; listable: ReadonlySet<string> };
+
+/** The caller's rank on `acls`: one row per ACL they can see (what masking reads, query.ts). */
+export function aclRanksStatement(d1: D1Database, by: Caller, acls: string[]): D1PreparedStatement {
+  return d1.prepare(`SELECT acl_id, r FROM (${myAclsSql('?1')}) WHERE acl_id IN (SELECT value FROM json_each(?2))`).bind(by.id, JSON.stringify(acls));
+}
+
+/** aclRanksStatement's result as ACL → rank (an asked ACL the caller cannot see: 0). */
+export function ranksOf(asked: Iterable<string>, result: D1Result | undefined): Map<string, number> {
+  const out = new Map<string, number>();
+  for (const a of asked) out.set(a, 0);
+  for (const r of (result?.results ?? []) as { acl_id: string; r: number }[]) out.set(r.acl_id, r.r);
+  return out;
+}
+/** Rows as an agent reads them (query.ts `agentRow`: values by name, pages as links under `origin`), masked the same way. */
+export type AgentPresenter = (
+  by: Caller,
+  db: DbCache,
+  rows: CachedRow[],
+  vouched: { acl: string; rank: number },
+  schema: Schema,
+  known: ReadonlyMap<string, number>,
+  origin: string,
+  /** The people the writer may list (read with the write); null: the presenter reads them. */
+  listable: ReadonlySet<string> | null,
+) => Promise<Record<string, unknown>[]>;
+
+/**
+ * An agent's write (MCP, Task 8): property names as keys, values in the agent format (option
+ * names, emails, page links; shared `fromAgentValue`), answered in the agent format under `origin`.
+ */
+export type AgentWrite = { origin: string };
+
+/** What the row functions work with: the DO's D1, cache and formula engine. */
+export type RowsCtx = {
+  d1: D1Database;
+  store: DbCacheStore;
+  computer: Computer;
+  /** When the account names were last read (0: never). */
+  usersAt: { at: number };
+  /** Filled by every write batch: database id → its version after the batch, for each database the batch moved (live notices). */
+  moved?: Map<string, number>;
+  /** Databases whose schema a row write changed (new options), with their schema_version after it (P4-R82). */
+  schemaMoved?: Map<string, number>;
+  /** Filled by every write batch: the databases whose stored values or schema it wrote (the DO snapshots them later, P4-R44). */
+  wrote?: Set<string>;
+  /** Masks the rows a write answers with (the DO sets it; without it rows go out unmasked). */
+  present?: Presenter;
+  /** The same for an agent's write (the DO sets it). */
+  presentAgent?: AgentPresenter;
+};
+
+/** The rows an agent's write answers with, as the writer may see them. */
+function presentAgent(
+  ctx: RowsCtx,
+  by: Caller,
+  db: DbCache,
+  rows: CachedRow[],
+  vouched: { acl: string; rank: number },
+  known: ReadonlyMap<string, number>,
+  origin: string,
+  listable: ReadonlySet<string>,
+  schema: Schema = db.schema,
+) {
+  if (!ctx.presentAgent) throw new Error('presentAgent: not set');
+  return ctx.presentAgent(by, db, rows, vouched, schema, known, origin, listable);
+}
+
+/** The rows a write answers with, as the writer may see them. */
+function present(
+  ctx: RowsCtx,
+  by: Caller,
+  db: DbCache,
+  rows: CachedRow[],
+  vouched: { acl: string; rank: number },
+  known: ReadonlyMap<string, number>,
+  people: KnownPeople,
+  schema: Schema = db.schema,
+): Promise<RowOut[]> {
+  if (ctx.present) return ctx.present(by, db, rows, vouched, schema, known, people);
+  return Promise.resolve(rows.map((r) => rowOut(db, r, levelOf(vouched.rank), schema)));
+}
+
+/** A page icon as POST /api/pages takes it (pages/write.ts), refused as a value here. */
+function iconOf(v: unknown): string | null {
+  try {
+    return pageIcon(v);
+  } catch {
+    return stop(refuse(400, 'invalid_icon'));
+  }
+}
+export const levelOf = (rank: number): Level => LEVELS[Math.max(0, Math.min(LEVELS.length - 1, rank))]!;
+
+/** A refusal thrown from deep inside a write's checks; `catching` answers it. */
+class Refused extends Error {
+  constructor(readonly result: ReturnType<typeof refuse>) {
+    super(result.code);
+  }
+}
+const stop = (result: ReturnType<typeof refuse>): never => {
+  throw new Refused(result);
+};
+
+/** The row as the API answers it (values filtered to the schema's stored and computed properties). */
+export function rowOut(db: DbCache, row: CachedRow, level: Level, schema: Schema = db.schema): RowOut {
+  const values: Record<string, unknown> = {};
+  for (const p of schema.properties) {
+    if (p.type === 'formula' || p.type === 'rollup') {
+      if (Object.hasOwn(row.computed, p.id)) values[p.id] = row.computed[p.id];
+    } else if (!READ_ONLY_TYPES.has(p.type) && p.type !== 'title' && Object.hasOwn(row.values, p.id)) values[p.id] = row.values[p.id];
+  }
+  return {
+    id: row.id, title: row.title, icon: row.icon, level, position: row.position, parent_item: row.parent_item,
+    unique_id: row.unique_num === null ? null : db.uid_prefix ? `${db.uid_prefix}-${row.unique_num}` : String(row.unique_num),
+    created_at: row.created_at, created_by: row.created_by, edited_at: row.edited_at, edited_by: row.edited_by,
+    props_edited_at: row.props_edited_at, locked: !!row.locked, values,
+  };
+}
+
+// --- reads -----------------------------------------------------------------------------------------
+
+/** Every UUID-shaped string inside the values (relation and people candidates) and the extra ids. */
+function idsIn(values: Iterable<unknown>, extra: Iterable<unknown> = []): string[] {
+  const out = new Set<string>();
+  for (const v of values) if (Array.isArray(v)) for (const x of v) if (typeof x === 'string' && UUID.test(x)) out.add(x);
+  for (const x of extra) if (typeof x === 'string' && UUID.test(x)) out.add(x);
+  return [...out];
+}
+
+type PageRef = { id: string; parent_id: string | null; kind: string; trashed_at: number | null; acl_id: string; r: number };
+/** The subject page as the DO checks it: the caller's rank (the per-row form of pageAccess, acl.ts). */
+type Access = { id: string; kind: string; parent_id: string | null; trashed_at: number | null; locked: number; r: number };
+
+/**
+ * One read batch: the subject page with the caller's rank on it, `others`, the relation edges
+ * when the DO has not read them yet, account names when formulas or an agent's answer may need them, the caller's rank
+ * on `acls` (what masking the answer needs, known from the cache beforehand, P4-R62 M5), and the
+ * catch-up of the databases linked to `seed`.
+ */
+export async function read(ctx: RowsCtx, by: Caller, pageId: string, seed: string[], others: D1PreparedStatement[], acls: string[] = [], opts: { users?: boolean } = {}) {
+  const { store, d1 } = ctx;
+  const needEdges = !store.hasEdges();
+  const comp = needEdges ? new Set(seed) : store.component(seed);
+  const ens = store.ensureStatements([...comp]);
+  // Account names: for formulas' name()/email(), and for an agent's answer (people as emails).
+  const usersStmt =
+    !needEdges && (opts.users || store.anyComputed(comp)) && Date.now() - ctx.usersAt.at > USERS_TTL_MS ? [d1.prepare('SELECT id, name, email FROM users')] : [];
+  const edgeStmt = needEdges ? [store.edgesStatement(d1)] : [];
+  const aclStmt = acls.length ? [aclRanksStatement(d1, by, acls)] : [];
+  const res = await d1.batch([
+    d1.prepare(`SELECT p.id, p.kind, p.parent_id, p.trashed_at, p.locked, ${rankOnPageSql('p', '?2')} AS r FROM pages p WHERE p.id = ?1`).bind(pageId, by.id),
+    ...others, ...edgeStmt, ...usersStmt, ...aclStmt, ...ens.stmts,
+  ]);
+  const access = (res[0]?.results[0] as Access | undefined) ?? null;
+  let at = 1 + others.length;
+  if (needEdges) store.setEdges((res[at++]?.results ?? []) as { src: string; type: string; dst: string | null }[]);
+  if (usersStmt.length) setUsers(ctx, res[at++]);
+  const ranks = acls.length ? ranksOf(acls, res[at++]) : new Map<string, number>();
+  const ensured = ens.apply(res.slice(at));
+  return { access, others: res.slice(1, 1 + others.length), ensured, comp, ranks };
+}
+
+/**
+ * The ACLs masking a write's answer will need, as far as the cache knows before the write: those
+ * of the rows `rows` relate to or read, and those of each page the write references with what it
+ * relates to and reads (a value's touched set is transitive, so what a new target reads is in
+ * it). `own`: the ACL the write's access check covers. Nothing on a cold cache: the references'
+ * ranks come with them (refStatements) and anything else is one more lookup.
+ *
+ * The prediction uses the touched sets from before the write. A write whose new evaluation reads
+ * rows no set held (a formula branch that flips onto a row two relation hops away, with another
+ * ACL) needs ranks nobody predicted: then even a warm write's answer costs a third D1 call
+ * (presentRows' `vis.load`). It stays correctly masked; only the cost differs (Task 7 N1).
+ */
+function answerAcls(store: DbCacheStore, rows: { row: CachedRow; schema: Schema }[], refIds: string[], own: string | undefined): string[] {
+  const out = new Set<string>();
+  for (const { row, schema } of rows) for (const a of aclsOf(store, schema, [row])) out.add(a);
+  for (const id of refIds) {
+    const f = store.findRow(id);
+    if (f) for (const a of aclsOf(store, f.db.schema, [f.row])) out.add(a);
+  }
+  if (own !== undefined) out.delete(own);
+  return [...out];
+}
+
+/**
+ * The people whose emails the answer's values read, as far as the cache knows before the write
+ * (answerAcls' rows and referenced pages; P4-R67): which of them the writer may list rides in the
+ * write's read batch. A value that reads a new email after the write is looked up when presented.
+ */
+function answerPeople(store: DbCacheStore, rows: CachedRow[], refIds: string[]): string[] {
+  const out = emailsReadOf(store, rows);
+  for (const id of refIds) {
+    const f = store.findRow(id);
+    if (f) for (const p of emailsReadOf(store, [f.row])) out.add(p);
+  }
+  return [...out];
+}
+
+/** The ranks an answer's masking reuses: the read batch's lookup, then each referenced page's own rank. */
+function knownRanks(ranks: Map<string, number>, refs: Refs): Map<string, number> {
+  const out = new Map(ranks);
+  for (const p of refs.pages.values()) if (!out.has(p.acl_id)) out.set(p.acl_id, p.r);
+  return out;
+}
+
+export function setUsers(ctx: RowsCtx, r: D1Result | undefined): void {
+  ctx.computer.users = new Map(((r?.results ?? []) as { id: string; name: string; email: string }[]).map((u) => [u.id, { name: u.name, email: u.email }]));
+  ctx.usersAt.at = Date.now();
+}
+
+/** Ensures every database linked to `dbIds` that the first read did not cover (one more batch only when needed). */
+export async function complete(ctx: RowsCtx, ensured: Ensured, done: Set<string>, dbIds: string[]): Promise<Set<string>> {
+  const comp = ctx.store.component(dbIds);
+  const missing = [...comp].filter((id) => !done.has(id));
+  const needUsers = ctx.store.anyComputed(comp) && Date.now() - ctx.usersAt.at > USERS_TTL_MS;
+  if (missing.length === 0 && !needUsers) return comp;
+  const ens = ctx.store.ensureStatements(missing);
+  const stmts = [...(needUsers ? [ctx.d1.prepare('SELECT id, name, email FROM users')] : []), ...ens.stmts];
+  const res = await ctx.d1.batch(stmts);
+  if (needUsers) setUsers(ctx, res[0]);
+  const more = ens.apply(res.slice(needUsers ? 1 : 0));
+  for (const [db, ids] of more.changed) ensured.changed.set(db, ids);
+  for (const id of more.fresh) ensured.fresh.add(id);
+  return comp;
+}
+
+/**
+ * The rows to evaluate after a catch-up (P4-R4 reconcile). Warm databases: the rows read (written
+ * by something other than the DO: a title PATCH, a body copy, trash, restore) changed. A
+ * database read for the first time: its rows past `synced.self`; and every row when one of the
+ * databases it reads moved past what its computed values reflect, while it or that database was
+ * just read (a warm pair is kept in step by the changes themselves).
+ */
+export function reconcileSets(store: DbCacheStore, computer: Computer, ensured: Ensured, comp: Set<string>) {
+  const changed = new Map<string, Set<string>>();
+  const stale = new Map<string, Set<string>>();
+  for (const id of comp) {
+    const db = store.get(id);
+    if (!db) continue;
+    const read = ensured.changed.get(id);
+    if (!ensured.fresh.has(id)) {
+      if (read && read.size > 0) changed.set(id, read);
+    } else if (computer.hasComputed([id])) {
+      const past = [...db.rows.values()].filter((r) => r.dbv > db.synced.self).map((r) => r.id);
+      if (past.length > 0) changed.set(id, new Set(past));
+    }
+    if (!computer.hasComputed([id])) continue;
+    const forward = store.forward(id);
+    const justRead = ensured.fresh.has(id) || [...forward].some((t) => ensured.fresh.has(t));
+    const behind = [...forward].some((t) => (store.get(t)?.version ?? 0) > (db.synced.targets[t] ?? -1));
+    if (justRead && behind) stale.set(id, new Set(db.rows.keys()));
+  }
+  return { changed, stale };
+}
+
+// --- values ----------------------------------------------------------------------------------------
+
+/** What a write is about to store: rows (new or changed), schemas with new options, unique-id counters. */
+/**
+ * `trashed`: a row in the trash whose relation list a mirror changed (written, never cached or
+ * computed). A new row (`insert`) may name `from`, a page whose body it starts with (a duplicate,
+ * copied D1-side), and `custom`: its own permissions (`acl_id` is then `c:<its id>`).
+ */
+export type Staged = { db: string; row: CachedRow; insert: boolean; values: boolean; title: boolean; trashed?: boolean; from?: string; custom?: boolean };
+export type Txn = {
+  by: Caller | Writer;
+  now: number;
+  /** SQL over ?1 (the subject page) and ?2 (the caller): the write's permission rule (`1` for reconciles). */
+  guard: string;
+  subject: string;
+  staged: Map<string, Staged>;
+  schemas: Map<string, Schema>;
+  /** Database → its next_unique_id after this write (the cached one is expected in D1). */
+  uid: Map<string, number>;
+  /** Rows whose page JSON (POST /api/pages's shape) the batch reads back. */
+  pages?: string[];
+  /**
+   * More statements for the write batch (a duplicate's bodies, sub-pages, files and grants), after
+   * the rows: `mark` is SQL true only when the batch's guard held (they must check it).
+   */
+  extra?: (mark: string) => D1PreparedStatement[];
+};
+
+/** A working copy of a database's schema for one write: options a value creates join it once. */
+class SchemaDraft {
+  schema: Schema;
+  changed = false;
+  constructor(readonly db: DbCache) {
+    this.schema = db.schema;
+  }
+  prop(id: string): PropertyDef | undefined {
+    return this.schema.properties.find((p) => p.id === id);
+  }
+  addOptions(propId: string, options: Option[]): void {
+    if (!this.changed) {
+      this.schema = structuredClone(this.schema);
+      this.changed = true;
+    }
+    const p = this.prop(propId);
+    if (p && (p.type === 'select' || p.type === 'multi_select')) p.config = { ...p.config, options: [...p.config.options, ...options] };
+  }
+}
+
+type Refs = { pages: Map<string, PageRef>; users: Set<string>; accounts: { id: string; name: string; email: string }[]; addresses: Map<string, string> };
+
+/** A property by its name: the exact name, else the one name equal ignoring case (as query.ts reads names). */
+function propByName(schema: Schema, name: string): PropertyDef | undefined {
+  const exact = schema.properties.find((p) => p.name === name);
+  if (exact) return exact;
+  const f = foldCase(name);
+  const like = schema.properties.filter((p) => foldCase(p.name) === f);
+  return like.length === 1 ? like[0] : undefined;
+}
+
+/** An agent's values keyed by property name → keyed by id (404 property_not_found for an unknown name). */
+function idKeyed(schema: Schema, values: Record<string, unknown>): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  for (const [name, v] of Object.entries(values)) {
+    const p = propByName(schema, name);
+    if (!p) stop(refuse(404, 'property_not_found', { property: name.slice(0, 200) }));
+    out[p!.id] = v;
+  }
+  return out;
+}
+
+/**
+ * The page ids (ids or links, also in comma lists) and row addresses an agent's values may name,
+ * read with the write's references before the schema says which property is which.
+ */
+function agentRefs(values: Iterable<unknown>): { ids: string[]; addresses: string[] } {
+  const ids = new Set<string>();
+  const addresses = new Set<string>();
+  const see = (x: unknown) => {
+    const s = isObj(x) ? x.id : x;
+    if (typeof s !== 'string' || s.length > 2000) return;
+    for (const part of s.split(',')) {
+      const t = part.trim();
+      const id = pageIdOf(t);
+      const a = id ? null : addressOf(t);
+      if (id) ids.add(id);
+      else if (a) addresses.add(a);
+    }
+  };
+  for (const v of values) {
+    if (Array.isArray(v)) v.slice(0, 5000).forEach(see);
+    else see(v);
+  }
+  return { ids: [...ids], addresses: [...addresses] };
+}
+
+/** A relation value with its row addresses (`GOREV-12`) replaced by the ids the write's read found; others stay (and are refused as unknown). */
+function withAddresses(v: unknown, addresses: Map<string, string>): unknown {
+  if (addresses.size === 0) return v;
+  const one = (x: unknown) => {
+    if (typeof x !== 'string') return x;
+    const a = addressOf(x);
+    return (a && addresses.get(a)) ?? x;
+  };
+  if (Array.isArray(v)) return v.map(one);
+  if (typeof v === 'string') return v.split(',').map((x) => one(x.trim()));
+  return v;
+}
+
+/** How a write's values are checked: the API's stored shapes, or an agent's (names, emails, links). */
+type Convert = (prop: PropertyDef, raw: unknown, refs: Refs, current: unknown) => ValueResult;
+/**
+ * The API's stored shapes. A person is accepted when the writer may list them (refs.users, read
+ * with the write) or when they are already in that cell before the write (P4-R65/P4-R66: every
+ * client, REST, MCP and the web, follows the same rule); anyone else answers as an unknown id.
+ */
+const storedValue: Convert = (prop, raw, refs, current) =>
+  normalizeValue(prop, raw, { newId: randomId, isUser: (id) => refs.users.has(id) || (Array.isArray(current) && current.includes(id)) });
+
+/**
+ * The people an agent may name in a people cell (P4-R65): those it may list (`refs.accounts`, by
+ * email or id), and those already in that cell before the write (by id, as `{ id, name }` reads
+ * them), so a write-back keeps them, disabled ones included. Anyone else is refused exactly as an
+ * unknown person. A kept person matches only by id (their "email" here is the id).
+ */
+function peopleFor(refs: Refs, current: unknown): { id: string; name: string; email: string }[] {
+  const have = new Set(refs.accounts.map((a) => a.id));
+  const kept = (Array.isArray(current) ? current : []).filter((id): id is string => typeof id === 'string' && !have.has(id));
+  return kept.length ? [...refs.accounts, ...kept.map((id) => ({ id, name: '', email: id }))] : refs.accounts;
+}
+
+const agentValue =
+  (origin: string): Convert =>
+  (prop, raw, refs, current) =>
+    fromAgentValue(prop, prop.type === 'relation' ? withAddresses(raw, refs.addresses) : raw, {
+      newId: randomId, users: prop.type === 'people' ? peopleFor(refs, current) : refs.accounts, optionsByName: new Map(), titles: new Map(), origin,
+    });
+
+/**
+ * Writes `input` (property id → value; 'title' writes the page title) over `values` of a row of
+ * `draft`'s database: per key, other keys untouched. Relations: new targets must be live rows of
+ * the relation's database the writer can see (`relation_target_not_found`); targets the writer
+ * cannot see stay (they never saw them); `limit: 1` keeps the last id.
+ */
+function applyValues(
+  draft: SchemaDraft,
+  row: { values: Record<string, unknown>; title: string },
+  input: Record<string, unknown>,
+  refs: Refs,
+  relationsOut: { prop: PropertyDef; before: string[]; after: string[] }[],
+  convert: Convert = storedValue,
+): { values: Record<string, unknown>; title: string } {
+  const values = { ...row.values };
+  let title = row.title;
+  for (const [key, raw] of Object.entries(input)) {
+    const prop = draft.prop(key);
+    if (!prop) stop(refuse(404, 'property_not_found', { property: key }));
+    let v = raw;
+    if (prop!.type === 'relation' && prop!.config.limit === 1 && Array.isArray(v) && v.length > 1) v = [v[v.length - 1]];
+    const r = convert(prop!, v, refs, values[prop!.id]);
+    if (!r.ok) stop(refuse(400, r.code, r.params));
+    if (r.ok && r.newOptions) draft.addOptions(prop!.id, r.newOptions);
+    const value = r.ok ? r.value : null;
+    if (prop!.type === 'title') {
+      title = (value as string | null) ?? '';
+      continue;
+    }
+    if (prop!.type === 'relation') {
+      const before = Array.isArray(values[prop!.id]) ? (values[prop!.id] as string[]) : [];
+      const written = (value as string[] | null) ?? [];
+      const target = prop!.config.target;
+      for (const id of written) {
+        if (before.includes(id)) continue;
+        const ref = refs.pages.get(id);
+        if (!ref || ref.r <= 0 || ref.trashed_at !== null || ref.kind !== 'row' || ref.parent_id !== target) stop(refuse(404, 'relation_target_not_found'));
+      }
+      // Targets the writer cannot see (or in the trash) stay: they were never shown to them. Gone
+      // ones go. A `limit: 1` relation written with a target holds that one, replacing the old one
+      // even hidden or trashed (P4-R60 I2); written empty it keeps such a target, as a multi-value
+      // relation does (P4-R61 N3).
+      const kept = before.filter((id) => {
+        const ref = refs.pages.get(id);
+        return !written.includes(id) && ref !== undefined && (ref.r <= 0 || ref.trashed_at !== null);
+      });
+      const after = prop!.config.limit === 1 ? (written.length > 0 ? written.slice(-1) : kept.slice(-1)) : [...written, ...kept];
+      if (after.length > 0) values[prop!.id] = after;
+      else delete values[prop!.id];
+      relationsOut.push({ prop: prop!, before, after });
+      continue;
+    }
+    if (value === null || value === undefined) delete values[prop!.id];
+    else values[prop!.id] = value;
+  }
+  return { values, title };
+}
+
+/** Partner rows a call's mirrors need that are not cached, read once for all of them (P4-R73 I1): in the trash, or gone. */
+export type KnownMirrors = { trashed: Map<string, { db: string; row: CachedRow }>; absent: Set<string> };
+
+/**
+ * Reads, in one D1 call, every partner row among `ids` that is neither staged nor cached (rows in the
+ * trash, or rows purged since), so that `stageMirrors` makes no read of its own per row (a restore
+ * or a duplicate stages hundreds). None to read: no call.
+ */
+export async function prefetchMirrors(ctx: RowsCtx, txn: Txn, ids: Iterable<string>): Promise<KnownMirrors> {
+  const out: KnownMirrors = { trashed: new Map(), absent: new Set() };
+  const need = [...new Set(ids)].filter((id) => !txn.staged.has(id) && !ctx.store.findRow(id));
+  if (need.length === 0) return out;
+  for (const r of await trashedRows(ctx, need)) out.trashed.set(r.id, { db: r.db, row: r.row });
+  for (const id of need) if (!out.trashed.has(id)) out.absent.add(id);
+  return out;
+}
+
+/** Rows `ids` in the trash whose database is cached, as stageMirrors writes them. */
+async function trashedRows(ctx: RowsCtx, ids: string[]): Promise<{ id: string; db: string; row: CachedRow }[]> {
+  const res = await ctx.d1
+    .prepare(`SELECT id, parent_id, title, icon, position, created_at, created_by, edited_at, edited_by, unique_num, props, acl_id, props_edited_at
+              FROM pages WHERE id IN (SELECT value FROM json_each(?1)) AND kind = 'row' AND trashed_at IS NOT NULL`)
+    .bind(JSON.stringify(ids))
+    .all<{ id: string; parent_id: string; title: string; icon: string | null; position: string; created_at: number; created_by: string; edited_at: number; edited_by: string; unique_num: number | null; props: string | null; acl_id: string; props_edited_at: number | null }>();
+  const out: { id: string; db: string; row: CachedRow }[] = [];
+  for (const r of res.results) {
+    if (!ctx.store.get(r.parent_id)) continue;
+    let values: Record<string, unknown> = {};
+    try {
+      values = JSON.parse(r.props ?? '{}') as Record<string, unknown>;
+    } catch {
+      values = {};
+    }
+    out.push({ id: r.id, db: r.parent_id, row: { ...r, values, computed: {}, parent_item: null, dbv: 0 } });
+  }
+  return out;
+}
+
+/**
+ * Stages the partner-side writes of the relation changes of row `rowId`. A partner or old holder in
+ * the trash is not cached: it is read from D1 (one more read, only when one is involved) and its
+ * list is written too, so the pair is still two-sided after a restore (P4-R60 I3).
+ */
+export async function stageMirrors(
+  ctx: RowsCtx,
+  txn: Txn,
+  rowId: string,
+  changes: { prop: PropertyDef; before: string[]; after: string[] }[],
+  known?: KnownMirrors,
+): Promise<void> {
+  const trashed = new Map<string, { db: string; row: CachedRow }>(known?.trashed);
+  // Every change of the call sees the partner lists the changes before it produced: two relations
+  // reaching the same row (R1↔P1 and R2↔P2, or a pair within one database) both land (P4-R61 N1).
+  const run = (missing: Set<string>) => {
+    const acc = new Map<string, Record<string, unknown>>();
+    for (const c of changes) {
+      const out = mirror(rowId, c.before, c.after, c.prop, (id) => {
+        const s = txn.staged.get(id);
+        const cached = s ? undefined : ctx.store.findRow(id);
+        const at = s ? { db: s.db, row: s.row } : cached ? { db: cached.db.id, row: cached.row } : trashed.get(id);
+        const schema = at ? txn.schemas.get(at.db) ?? ctx.store.get(at.db)?.schema : undefined;
+        if (!at || !schema) {
+          missing.add(id);
+          return null;
+        }
+        return { db: at.db, schema, values: acc.get(id) ?? at.row.values };
+      });
+      for (const [id, values] of out) acc.set(id, values);
+    }
+    return acc;
+  };
+  let writes = new Map<string, Record<string, unknown>>();
+  for (let pass = 0; pass < 3; pass++) {
+    const missing = new Set<string>();
+    writes = run(missing);
+    for (const id of trashed.keys()) missing.delete(id);
+    for (const id of known?.absent ?? []) missing.delete(id);
+    if (missing.size === 0) break;
+    const found = await trashedRows(ctx, [...missing]);
+    if (found.length === 0) break;
+    for (const r of found) trashed.set(r.id, { db: r.db, row: r.row });
+  }
+  for (const [id, values] of writes) {
+    const s = txn.staged.get(id);
+    if (s) {
+      s.row = { ...s.row, values, parent_item: parentItemOf(txn.schemas.get(s.db) ?? ctx.store.get(s.db)!.schema, values) };
+      s.values = true;
+      continue;
+    }
+    const at = ctx.store.findRow(id);
+    if (at) {
+      txn.staged.set(id, { db: at.db.id, row: { ...at.row, values, parent_item: parentItemOf(at.db.schema, values) }, insert: false, values: true, title: false });
+      continue;
+    }
+    const t = trashed.get(id);
+    if (t) txn.staged.set(id, { db: t.db, row: { ...t.row, values }, insert: false, values: true, title: false, trashed: true });
+  }
+}
+
+function catching<T>(fn: () => DbResult<T> | Promise<DbResult<T>>): Promise<DbResult<T>> {
+  return Promise.resolve()
+    .then(fn)
+    .catch((e) => {
+      if (e instanceof Refused) return e.result;
+      throw e;
+    });
+}
+
+// --- createRows ------------------------------------------------------------------------------------
+
+export type RowInput = { title?: string; icon?: string | null; values?: Record<string, unknown>; after?: string | null };
+
+/**
+ * Up to 20 rows in database `dbId` (`edit_content` on it), in the order given: each between its
+ * slot's neighbours (`after`: undefined at the end, null first, a row id right after it; rows
+ * with the same `after` follow each other), a unique id from `next_unique_id`, the status
+ * properties' default option, and its values. Answers `{ rows: RowOut[] }` (and, with `pages`,
+ * each row's page JSON as POST /api/pages answers it).
+ */
+export function createRows(ctx: RowsCtx, by: Caller, dbId: string, raw: unknown, opts: { pages?: boolean; agent?: AgentWrite } = {}): Promise<DbResult<string>> {
+  return catching(async () => {
+    if (!UUID.test(dbId)) return refuse(404, 'page_not_found');
+    if (!Array.isArray(raw) || raw.length < 1 || raw.length > MAX_ROWS) return refuse(400, 'invalid_request');
+    const inputs: RowInput[] = [];
+    for (const r of raw) {
+      if (!isObj(r)) return refuse(400, 'invalid_request');
+      if (r.title !== undefined && typeof r.title !== 'string') return refuse(400, 'invalid_title');
+      if (r.values !== undefined && !isObj(r.values)) return refuse(400, 'invalid_request');
+      if (!(r.after === undefined || r.after === null || (typeof r.after === 'string' && UUID.test(r.after)))) return refuse(400, 'invalid_position');
+      inputs.push({ title: r.title as string | undefined, icon: r.icon === undefined ? undefined : iconOf(r.icon), values: r.values as Record<string, unknown> | undefined, after: r.after as string | null | undefined });
+    }
+    const named = opts.agent ? agentRefs(inputs.flatMap((i) => Object.values(i.values ?? {}))) : { ids: [], addresses: [] };
+    const refIds = [...idsIn(inputs.flatMap((i) => Object.values(i.values ?? {})), inputs.map((i) => i.after)), ...named.ids];
+    const people = opts.agent ? [] : answerPeople(ctx.store, [], refIds);
+    const others = refStatements(ctx.d1, by, refIds, undefined, opts.agent ? { addresses: named.addresses } : undefined, people);
+    const { access, others: res, ensured, comp, ranks } = await read(ctx, by, dbId, [dbId], others, answerAcls(ctx.store, [], refIds, ctx.store.get(dbId)?.page.acl_id), {
+      users: opts.agent !== undefined,
+    });
+    if (!access || access.r <= 0 || access.trashed_at !== null) return refuse(404, 'page_not_found');
+    if (access.kind !== 'database') return refuse(400, 'not_a_database');
+    if (access.r < EDIT_CONTENT) return refuse(403, 'forbidden');
+    const full = await complete(ctx, ensured, comp, [dbId]);
+    const db = ctx.store.get(dbId);
+    if (!db) return refuse(400, 'not_a_database');
+    const refs = refsOf(res);
+    if (opts.agent) learnAccounts(ctx, refs);
+    const now = Date.now();
+    const draft = new SchemaDraft(db);
+    const txn: Txn = { by, now, guard: CREATE_GUARD, subject: dbId, staged: new Map(), schemas: new Map(), uid: new Map(), ...(opts.pages ? { pages: [] } : {}) };
+    const uidProp = db.schema.properties.find((p) => p.type === 'unique_id');
+    let nextNum = db.next_unique_id;
+    const keys = [...db.rows.values()].map((r) => r.position).sort();
+    let prevAfter: string | null | undefined | symbol = Symbol('none');
+    let prevKey: string | null = null;
+    const made: string[] = [];
+    for (const input of inputs) {
+      // The slot: a row with the same `after` as the one before it follows that one.
+      const firstAbove = (k: string | null) => keys.find((x) => k === null || x > k) ?? null;
+      let prev: string | null;
+      let next: string | null;
+      if (prevKey !== null && input.after === prevAfter) [prev, next] = [prevKey, input.after === undefined ? null : firstAbove(prevKey)];
+      else if (input.after === undefined) [prev, next] = [keys.length ? keys[keys.length - 1]! : null, null];
+      else if (input.after === null) [prev, next] = [null, firstAbove(null)];
+      else {
+        const a = db.rows.get(input.after);
+        if (!a || (refs.pages.get(a.id)?.r ?? 0) <= 0) return refuse(400, 'invalid_position');
+        [prev, next] = [a.position, firstAbove(a.position)];
+      }
+      if ((prev !== null && prev.length > MAX_POSITION_KEY) || (next !== null && next.length > MAX_POSITION_KEY)) return refuse(400, 'position_full');
+      const position = betweenRandom(prev !== null && isPositionKey(prev) ? prev : null, next !== null && isPositionKey(next) ? next : null);
+      if (position.length > MAX_POSITION_KEY) return refuse(400, 'position_full');
+      keys.push(position);
+      keys.sort();
+      prevAfter = input.after;
+      prevKey = position;
+
+      const id = crypto.randomUUID();
+      const relations: { prop: PropertyDef; before: string[]; after: string[] }[] = [];
+      const titleInput = input.title === undefined ? {} : { title: input.title };
+      const values = opts.agent ? idKeyed(draft.schema, input.values ?? {}) : (input.values ?? {});
+      const applied = applyValues(draft, { values: {}, title: '' }, { ...titleInput, ...values }, refs, relations, opts.agent ? agentValue(opts.agent.origin) : storedValue);
+      // Status properties start at their default option.
+      for (const p of draft.schema.properties) {
+        if (p.type === 'status' && !Object.hasOwn(applied.values, p.id) && p.config.options.some((o) => o.id === p.config.default)) applied.values[p.id] = p.config.default;
+      }
+      const row: CachedRow = {
+        id, title: applied.title, icon: input.icon ?? null, position, created_at: now, created_by: by.id, edited_at: now, edited_by: by.id,
+        unique_num: uidProp ? nextNum++ : null, values: applied.values, computed: {}, parent_item: parentItemOf(draft.schema, applied.values),
+        acl_id: db.page.acl_id, props_edited_at: now, dbv: 0,
+      };
+      txn.staged.set(id, { db: dbId, row, insert: true, values: true, title: true });
+      if (draft.changed) txn.schemas.set(dbId, draft.schema);
+      await stageMirrors(ctx, txn, id, relations);
+      made.push(id);
+    }
+    if (draft.changed) txn.schemas.set(dbId, draft.schema);
+    if (uidProp) txn.uid.set(dbId, nextNum);
+    if (opts.pages) txn.pages = made;
+    const { changed, stale } = reconcileSets(ctx.store, ctx.computer, ensured, full);
+    const out = await commit(ctx, txn, changed, stale, full);
+    if (!out.ok) return out;
+    const list = made.map((id) => ctx.store.get(dbId)?.rows.get(id) ?? txn.staged.get(id)!.row);
+    const vouched = { acl: db.page.acl_id, rank: access.r };
+    const known = knownRanks(ranks, refs);
+    const shown = opts.agent
+      ? await presentAgent(ctx, by, ctx.store.get(dbId) ?? db, list, vouched, known, opts.agent.origin, new Set(refs.accounts.map((a) => a.id)), draft.schema)
+      : await present(ctx, by, ctx.store.get(dbId) ?? db, list, vouched, known, { asked: [...refIds, ...people], listable: refs.users }, draft.schema);
+    const rowsJson = shown.map((r) => JSON.stringify(r));
+    const pagesJson = opts.pages ? `,"pages":[${out.value.pages.join(',')}]` : '';
+    return ok(`{"rows":[${rowsJson.join(',')}]${pagesJson}}`);
+  });
+}
+
+/**
+ * The referenced pages (relation targets, `after` rows, and with `before` the relation values the
+ * write replaces) with the caller's rank on each, and which referenced ids are active accounts.
+ * Always two statements (an empty list reads nothing).
+ */
+function refStatements(
+  d1: D1Database,
+  by: Caller,
+  ids: string[],
+  before?: { row: string; props: string[] | null },
+  agent?: { addresses: string[] },
+  people: string[] = [],
+): D1PreparedStatement[] {
+  const list = JSON.stringify(ids);
+  const cols = `p.id, p.parent_id, p.kind, p.trashed_at, p.acl_id, ${rankOnPageSql('p', '?1')} AS r`;
+  const pages = before
+    ? d1.prepare(
+        `SELECT ${cols} FROM pages p WHERE p.id IN (
+           SELECT value FROM json_each(?2)
+           UNION SELECT j.value FROM pages b, json_each(b.props) k, json_each(k.value) j WHERE b.id = ?3 AND k.type = 'array'
+             AND (?4 IS NULL OR k.key IN (SELECT value FROM json_each(?4))))`,
+      ).bind(by.id, list, before.row, before.props === null ? null : JSON.stringify(before.props))
+    : d1.prepare(`SELECT ${cols} FROM pages p WHERE p.id IN (SELECT value FROM json_each(?2))`).bind(by.id, list);
+  // The people a write may name: those the writer may list (list-users' set, P4-R65/P4-R66).
+  // An agent's write reads the whole set (it names people by email, and its answer shows the
+  // emails of exactly these); the API's write looks up only the ids it was given and `people`,
+  // whose emails its answer's values read (P4-R67).
+  return [
+    pages,
+    agent
+      ? d1.prepare(`SELECT u.id, u.name, u.email FROM users u WHERE ${listableUserSql('u', '?1', by.role)}`).bind(by.id)
+      : d1.prepare(`SELECT u.id, u.name, u.email FROM users u WHERE u.id IN (SELECT value FROM json_each(?1)) AND ${listableUserSql('u', '?2', by.role)}`).bind(people.length ? JSON.stringify([...ids, ...people]) : list, by.id),
+    // An agent's row addresses (GOREV-12), only those the writer can see, with their page columns.
+    ...(agent?.addresses.length ? [addressesStmt(d1, agent.addresses, by.id)] : []),
+  ];
+}
+
+function refsOf(res: D1Result[]): Refs {
+  const accounts = (res[1]?.results ?? []) as { id: string; name: string; email: string }[];
+  const pages = new Map(((res[0]?.results ?? []) as PageRef[]).map((p) => [p.id, p]));
+  const addresses = new Map<string, string>();
+  for (const r of (res[2]?.results ?? []) as AddressRow[]) {
+    addresses.set(r.a, r.id);
+    if (!pages.has(r.id)) pages.set(r.id, r);
+  }
+  return { pages, users: new Set(accounts.map((u) => u.id)), accounts, addresses };
+}
+
+/** Accounts a write just read join the DO's account names (an account newer than USERS_TTL_MS reads as its email in the answer at once). */
+function learnAccounts(ctx: RowsCtx, refs: Refs): void {
+  const missing = refs.accounts.filter((a) => !ctx.computer.users.has(a.id));
+  if (missing.length > 0) ctx.computer.users = new Map([...ctx.computer.users, ...missing.map((a) => [a.id, { name: a.name, email: a.email }] as const)]);
+}
+
+const CREATE_GUARD = `EXISTS (SELECT 1 FROM pages g WHERE g.id = ?1 AND g.kind = 'database' AND g.trashed_at IS NULL AND ${rankOnPageSql('g', '?2')} >= ${EDIT_CONTENT})`;
+const WRITE_GUARD = `EXISTS (SELECT 1 FROM pages g WHERE g.id = ?1 AND g.kind = 'row' AND g.trashed_at IS NULL AND g.locked = 0 AND ${rankOnPageSql('g', '?2')} >= ${EDIT_CONTENT})`;
+
+// --- writeValues -----------------------------------------------------------------------------------
+
+/**
+ * PATCH /api/pages/:id/properties: `values` (property id → value; 'title' writes the title) on
+ * row `rowId` (`edit_content` on it, unlocked, live). Keys not sent stay. With `ifUnchangedSince`
+ * older than the row's `props_edited_at`: 409 page_conflict with the current row (P4-R22).
+ * Answers `{ row: RowOut }`.
+ */
+export function writeValues(ctx: RowsCtx, by: Caller, rowId: string, raw: unknown, opts: { ifUnchangedSince?: number; agent?: AgentWrite } = {}): Promise<DbResult<string>> {
+  return catching(async () => {
+    if (!UUID.test(rowId)) return refuse(404, 'page_not_found');
+    if (!isObj(raw)) return refuse(400, 'invalid_request');
+    if (Object.keys(raw).length === 0) return refuse(400, 'nothing_to_change');
+    const cached = ctx.store.findRow(rowId);
+    const named = opts.agent ? agentRefs(Object.values(raw)) : { ids: [], addresses: [] };
+    const refIds = [...idsIn(Object.values(raw)), ...named.ids];
+    // The relation values the write replaces (their targets the writer cannot see are kept): read
+    // from D1 only for keys that are relations, or for every key when the row is not cached (an
+    // agent's names: every array value of the row).
+    const keyIds = opts.agent ? (cached ? Object.keys(raw).map((k) => propByName(cached.db.schema, k)?.id ?? k) : null) : Object.keys(raw);
+    const relKeys = keyIds === null ? null : keyIds.filter((k) => !cached || cached.db.schema.properties.some((p) => p.id === k && p.type === 'relation'));
+    const people = cached && !opts.agent ? answerPeople(ctx.store, [cached.row], refIds) : [];
+    const others = refStatements(ctx.d1, by, refIds, relKeys === null || relKeys.length ? { row: rowId, props: relKeys } : undefined, opts.agent ? { addresses: named.addresses } : undefined, people);
+    const acls = cached ? answerAcls(ctx.store, [{ row: cached.row, schema: cached.db.schema }], refIds, cached.row.acl_id) : [];
+    const { access, others: res, ensured, comp, ranks } = await read(ctx, by, rowId, cached ? [cached.db.id] : [], others, acls, { users: opts.agent !== undefined });
+    const refusal = rowRefusal(access);
+    if (refusal) return refusal;
+    const dbId = access!.parent_id!;
+    const full = await complete(ctx, ensured, comp, [dbId]);
+    const db = ctx.store.get(dbId);
+    const row = db?.rows.get(rowId);
+    if (!db) return refuse(400, 'not_a_row');
+    if (!row) return refuse(404, 'page_not_found');
+    const vouched = { acl: row.acl_id, rank: access!.r };
+    const refs = refsOf(res);
+    if (opts.agent) learnAccounts(ctx, refs);
+    const known = knownRanks(ranks, refs);
+    const agent = opts.agent;
+    const listable = new Set(refs.accounts.map((a) => a.id));
+    const asked: KnownPeople = { asked: [...refIds, ...people], listable: refs.users };
+    /** The row as the answer shows it: the API's shape, or an agent's. */
+    const shownRow = async (r: CachedRow, d: DbCache, schema?: Schema) =>
+      agent ? (await presentAgent(ctx, by, d, [r], vouched, known, agent.origin, listable, schema))[0]! : (await present(ctx, by, d, [r], vouched, known, asked, schema))[0]!;
+    if (opts.ifUnchangedSince !== undefined && row.props_edited_at !== null && opts.ifUnchangedSince < row.props_edited_at) {
+      const current = await shownRow(row, db);
+      return { ok: false, status: 409, code: 'page_conflict', params: { edited_at: row.props_edited_at }, extra: { current_properties: (current as { properties?: unknown; values?: unknown })[agent ? 'properties' : 'values'] } };
+    }
+    const draft = new SchemaDraft(db);
+    const relations: { prop: PropertyDef; before: string[]; after: string[] }[] = [];
+    const input = agent ? idKeyed(db.schema, raw) : raw;
+    const applied = applyValues(draft, row, input, refs, relations, agent ? agentValue(agent.origin) : storedValue);
+    const now = Date.now();
+    const txn: Txn = { by, now, guard: WRITE_GUARD, subject: rowId, staged: new Map(), schemas: new Map(), uid: new Map() };
+    const valuesChanged = JSON.stringify(applied.values) !== JSON.stringify(row.values);
+    const titleChanged = applied.title !== row.title;
+    if (!valuesChanged && !titleChanged && !draft.changed) return ok(JSON.stringify({ row: await shownRow(row, db) }));
+    txn.staged.set(rowId, {
+      db: dbId, insert: false, values: true, title: titleChanged,
+      row: { ...row, values: applied.values, title: applied.title, parent_item: parentItemOf(draft.schema, applied.values), edited_at: now, edited_by: by.id, props_edited_at: now },
+    });
+    if (draft.changed) txn.schemas.set(dbId, draft.schema);
+    await stageMirrors(ctx, txn, rowId, relations);
+    const { changed, stale } = reconcileSets(ctx.store, ctx.computer, ensured, full);
+    const out = await commit(ctx, txn, changed, stale, full);
+    if (!out.ok) return out;
+    const after = ctx.store.get(dbId)?.rows.get(rowId) ?? txn.staged.get(rowId)!.row;
+    return ok(JSON.stringify({ row: await shownRow(after, ctx.store.get(dbId) ?? db, draft.schema) }));
+  });
+}
+
+/** 404 when invisible or trashed, 400 for a page that is not a row, 403 below edit_content, 409 when locked. */
+function rowRefusal(access: Access | null) {
+  if (!access || access.r <= 0 || access.trashed_at !== null) return refuse(404, 'page_not_found');
+  if (access.kind !== 'row' || !access.parent_id) return refuse(400, 'not_a_row');
+  if (access.r < EDIT_CONTENT) return refuse(403, 'forbidden');
+  if (access.locked) return refuse(409, 'page_locked');
+  return null;
+}
+
+// --- reconcile ---------------------------------------------------------------------------------------
+
+/**
+ * Catches the DO up with writes that bypassed it (P4-R4): brings the databases linked to `dbIds`
+ * up to date and recomputes what those writes changed. `all`: every row of `dbIds` counts as
+ * changed (after a schema change). Writes nothing when nothing differs.
+ */
+export async function reconcile(ctx: RowsCtx, dbIds: string[], by: Writer, opts: { all?: boolean } = {}): Promise<void> {
+  const { store, d1 } = ctx;
+  if (!store.hasEdges()) store.setEdges((await store.edgesStatement(d1).all()).results as { src: string; type: string; dst: string | null }[]);
+  const comp = store.component(dbIds);
+  // Nothing to compute: the cache catches up at its next use.
+  if (!store.anyComputed(comp)) return;
+  const ensured: Ensured = { changed: new Map(), fresh: new Set() };
+  const full = await complete(ctx, ensured, new Set(), dbIds);
+  await catchUp(ctx, ensured, full, by, opts.all ? dbIds : []);
+}
+
+/**
+ * After a catch-up (`ensured`), recomputes what writes that bypassed the DO changed in `comp` and
+ * writes the results (P4-R4); `all`: every row of these databases counts as changed. Writes
+ * nothing when nothing differs.
+ */
+export async function catchUp(ctx: RowsCtx, ensured: Ensured, comp: Set<string>, by: Writer, all: string[] = []): Promise<void> {
+  const { store } = ctx;
+  const { changed, stale } = reconcileSets(store, ctx.computer, ensured, comp);
+  for (const id of all) if (store.get(id)) changed.set(id, new Set(store.get(id)!.rows.keys()));
+  if (changed.size === 0 && stale.size === 0) return;
+  await commit(ctx, { by, now: Date.now(), guard: '1', subject: '', staged: new Map(), schemas: new Map(), uid: new Map() }, changed, stale, comp);
+}
+
+// --- the write batch ---------------------------------------------------------------------------------
+
+type CommitOut = { pages: string[] };
+
+/**
+ * Recomputes what the write and the catch-up changed, then writes it all in one D1 batch:
+ * - per database written (values, rows, new options or computed results): `version + 1`, its
+ *   `synced` (what its computed values now reflect) and, with new options, its schema. The first of
+ *   these statements carries the write's guard and sets the batch's mark; every other statement
+ *   checks the mark;
+ * - databases with formulas whose related databases moved: their `synced` only;
+ * - new rows (one INSERT … SELECT FROM json_each per database), value rows (one UPDATE per ≤ 1.5 MB,
+ *   `dbv` = the new version), computed-only rows (one UPDATE per ≤ 1.5 MB, `dbv` untouched);
+ * - the change log: `row` per row whose values changed, one `computed` per database with
+ *   computed-only rows, one `schema` per database with new options (P4-R20); meta.seq is left
+ *   alone (P4-R83 I5: no kind here is in the sidebar);
+ * - unique-id counters (guarded by the expected value), and the versions read back.
+ */
+export async function commit(ctx: RowsCtx, txn: Txn, changed: Map<string, Set<string>>, stale: Map<string, Set<string>>, comp: Set<string>): Promise<DbResult<CommitOut>> {
+  const { store, computer, d1 } = ctx;
+  // Values the run reads from other rows bring those rows' touched sets along: make them known first.
+  computer.touchAll(comp);
+  // Rows in the trash are written but are no row of any database: formulas never see them.
+  const overlay: Overlay = new Map([...txn.staged].filter(([, s]) => !s.trashed).map(([id, s]) => [id, { db: s.db, row: s.row }]));
+  const all = new Map([...changed].map(([db, ids]) => [db, new Set(ids)]));
+  for (const [id, s] of txn.staged) {
+    let set = all.get(s.db);
+    if (!set) all.set(s.db, (set = new Set()));
+    set.add(id);
+  }
+  // A database whose schema gained options: its staged schema is what the formulas read.
+  const restore: [DbCache, Schema][] = [];
+  for (const [id, schema] of txn.schemas) {
+    const db = store.get(id);
+    if (db) {
+      restore.push([db, db.schema]);
+      db.schema = schema;
+    }
+  }
+  let rec;
+  try {
+    rec = computer.recompute(all, overlay, stale, txn.now);
+  } finally {
+    for (const [db, schema] of restore) db.schema = schema;
+  }
+  for (const rows of rec.computed.values()) {
+    for (const [id, c] of rows) {
+      const s = txn.staged.get(id);
+      if (s) s.row = { ...s.row, computed: c };
+    }
+  }
+  const computedOnly = new Map<string, [string, Record<string, Computed>][]>();
+  for (const [db, rows] of rec.computed) {
+    for (const [id, c] of rows) {
+      if (txn.staged.has(id)) continue;
+      let list = computedOnly.get(db);
+      if (!list) computedOnly.set(db, (list = []));
+      list.push([id, c]);
+    }
+  }
+  const bumped = new Set<string>([...[...txn.staged.values()].map((s) => s.db), ...txn.schemas.keys(), ...computedOnly.keys()]);
+  // What each database with formulas reflects after this batch (expected versions).
+  const expected = (t: string) => (store.get(t)?.version ?? 0) + (bumped.has(t) ? 1 : 0);
+  const syncs = new Map<string, Record<string, number>>();
+  for (const id of comp) {
+    const db = store.get(id);
+    if (!db) continue;
+    if (!computer.hasComputed([id])) {
+      if (bumped.has(id)) syncs.set(id, db.synced.targets);
+      continue;
+    }
+    const targets = Object.fromEntries([...store.forward(id)].map((t) => [t, expected(t)]));
+    if (bumped.has(id) || JSON.stringify(targets) !== JSON.stringify(db.synced.targets)) syncs.set(id, targets);
+  }
+  if (syncs.size === 0) {
+    applyTouched(store, rec.touched);
+    return ok({ pages: [] });
+  }
+
+  // The database carrying the guard comes first: the subject's database when there is one.
+  const mainId =
+    txn.subject && txn.staged.size > 0 ? [...txn.staged.values()][0]!.db : [...syncs.keys()].find((id) => bumped.has(id)) ?? [...syncs.keys()][0]!;
+  const order = [mainId, ...[...syncs.keys()].filter((id) => id !== mainId)];
+  const nonce = crypto.randomUUID();
+  const MARK = `EXISTS (SELECT 1 FROM databases mk WHERE mk.page_id = ?4 AND mk.synced ->> '$.w' = ?3)`;
+  const base = [txn.subject, txn.by.id, nonce, mainId];
+  // Each statement binds the parameters its SQL uses (?1..?max).
+  const stmt = (sql: string, ...own: unknown[]) => {
+    let max = 0;
+    for (const m of sql.matchAll(/\?(\d+)/g)) max = Math.max(max, Number(m[1]));
+    return d1.prepare(sql).bind(...[...base, ...own].slice(0, max));
+  };
+  const stmts: D1PreparedStatement[] = [];
+  const uidExpect = JSON.stringify(Object.fromEntries([...txn.uid.keys()].map((id) => [id, store.get(id)!.next_unique_id])));
+  for (const id of order) {
+    const db = store.get(id)!;
+    const schema = txn.schemas.get(id);
+    const cond = id === mainId
+      ? `${txn.guard} AND NOT EXISTS (SELECT 1 FROM json_each(?10) u WHERE (SELECT next_unique_id FROM databases WHERE page_id = u.key) IS NOT u.value)`
+      : MARK;
+    stmts.push(
+      stmt(
+        `UPDATE databases SET version = version + ?5,
+           synced = json_set(?6, '$.w', ?3, '$.self', CASE WHEN version = ?7 THEN version + ?5 ELSE ?7 END),
+           schema = COALESCE(?8, schema)
+         WHERE page_id = ?9 AND ${cond}`,
+        bumped.has(id) ? 1 : 0, JSON.stringify({ targets: syncs.get(id) }), db.version, schema ? JSON.stringify(schema) : null, id, uidExpect,
+      ),
+    );
+  }
+  // New rows, per database.
+  const byDb = new Map<string, Staged[]>();
+  for (const s of txn.staged.values()) {
+    let list = byDb.get(s.db);
+    if (!list) byDb.set(s.db, (list = []));
+    list.push(s);
+  }
+  for (const [db, list] of byDb) {
+    const inserts = list.filter((s) => s.insert).map((s) => ({
+      id: s.row.id, title: s.row.title, search: normalizeForSearch(s.row.title), icon: s.row.icon, position: s.row.position,
+      props: JSON.stringify(s.row.values), computed: Object.keys(s.row.computed).length ? JSON.stringify(s.row.computed) : null, n: s.row.unique_num,
+      ...(s.from ? { from: s.from } : {}), ...(s.custom ? { acl: `c:${s.row.id}` } : {}),
+    }));
+    if (inserts.length > 0) {
+      // A duplicated row starts with its source's body (`from`, copied here, D1-side) and may have its own permissions.
+      stmts.push(
+        stmt(
+          `INSERT INTO pages (id, parent_id, parent_kind, kind, space_kind, space_id, acl_id, perm_custom, title, search_title, search_body, icon, position,
+             created_by, created_at, edited_by, edited_at, under_row, props, computed, unique_num, props_edited_at, dbv,
+             content_json, content_md, content_text, content_edited_at, content_edited_by)
+           SELECT j.value ->> '$.id', d.id, 'database', 'row', d.space_kind, d.space_id, COALESCE(j.value ->> '$.acl', d.acl_id),
+                  CASE WHEN j.value ->> '$.acl' IS NULL THEN 0 ELSE 1 END, j.value ->> '$.title', j.value ->> '$.search', COALESCE(src.search_body, ''),
+                  j.value ->> '$.icon', j.value ->> '$.position', ?2, ?6, ?2, ?6, d.under_row, j.value ->> '$.props', j.value ->> '$.computed',
+                  j.value ->> '$.n', ?6, (SELECT version FROM databases WHERE page_id = d.id),
+                  src.content_json, src.content_md, COALESCE(src.content_text, ''), CASE WHEN src.id IS NOT NULL THEN ?6 END, CASE WHEN src.id IS NOT NULL THEN ?2 END
+           FROM json_each(?5) j JOIN pages d ON d.id = ?7 LEFT JOIN pages src ON src.id = j.value ->> '$.from' WHERE ${MARK}`,
+          JSON.stringify(inserts), txn.now, db,
+        ),
+      );
+    }
+    const update = (s: Staged): [string, unknown] => {
+      const before = store.get(db)?.rows.get(s.row.id);
+      const out: Record<string, unknown> = { p: s.row.values };
+      if (s.title) {
+        out.t = s.row.title;
+        out.s = normalizeForSearch(s.row.title);
+      }
+      if (before && JSON.stringify(store.storedComputed(before)) !== JSON.stringify(s.row.computed)) out.c = s.row.computed;
+      return [s.row.id, out];
+    };
+    // Live rows, and rows in the trash whose relation list a mirror changed (P4-R60 I3).
+    for (const [rows, live] of [[list.filter((s) => !s.insert && !s.trashed), true], [list.filter((s) => s.trashed), false]] as const) {
+      for (const chunk of chunks(rows.map(update))) {
+        stmts.push(
+          stmt(
+            `UPDATE pages SET
+               props = json_extract(j.value, '$.p'),
+               title = CASE WHEN json_type(j.value, '$.t') IS NULL THEN title ELSE j.value ->> '$.t' END,
+               search_title = CASE WHEN json_type(j.value, '$.s') IS NULL THEN search_title ELSE j.value ->> '$.s' END,
+               computed = CASE WHEN json_type(j.value, '$.c') IS NULL THEN computed ELSE json_extract(j.value, '$.c') END,
+               edited_at = ?6, edited_by = ?2, props_edited_at = ?6,
+               dbv = (SELECT version FROM databases WHERE page_id = ?7)
+             FROM json_each(?5) j WHERE pages.id = j.key AND +pages.parent_id = ?7 AND +pages.kind = 'row'
+               AND ${live ? '+pages.trashed_at IS NULL' : '+pages.trashed_at IS NOT NULL'} AND ${MARK}`,
+            chunk, txn.now, db,
+          ),
+        );
+      }
+    }
+  }
+  for (const [db, list] of computedOnly) {
+    for (const chunk of chunks(list)) {
+      stmts.push(
+        stmt(
+          `UPDATE pages SET computed = json(j.value) FROM json_each(?5) j
+           WHERE pages.id = j.key AND +pages.parent_id = ?6 AND +pages.kind = 'row' AND ${MARK}`,
+          chunk, db,
+        ),
+      );
+    }
+  }
+  const rowIds = [...txn.staged.values()].map((s) => s.row.id);
+  // The change log: only the parts that have rows (each part's id list is bound as ?5, ?7, ?8).
+  const parts = [
+    rowIds.length ? `SELECT p.id AS page_id, 'row' AS kind, p.acl_id, ?2 AS actor_id, ?6 AS at FROM pages p WHERE p.id IN (SELECT value FROM json_each(?5))` : null,
+    computedOnly.size ? `SELECT p.id AS page_id, 'computed' AS kind, p.acl_id, ?2 AS actor_id, ?6 AS at FROM pages p WHERE p.id IN (SELECT value FROM json_each(?7))` : null,
+    txn.schemas.size ? `SELECT p.id AS page_id, 'schema' AS kind, p.acl_id, ?2 AS actor_id, ?6 AS at FROM pages p WHERE p.id IN (SELECT value FROM json_each(?8))` : null,
+  ].filter((x): x is string => x !== null);
+  // meta.seq, which /api/changes polls, stays: none of these kinds is in the sidebar (P4-R83 I5).
+  // The rows are numbered past it (SEQ_BASE reads the log's top too) and a poll reads them with the
+  // next change that moves it; open tables learn of the write from the DO's live notices.
+  if (parts.length > 0) {
+    stmts.push(
+      stmt(
+        insertChangesSql(`SELECT * FROM (${parts.map((q) => `SELECT * FROM (${q})`).join(' UNION ALL ')}) WHERE ${MARK}`, txn.by),
+        JSON.stringify(rowIds), txn.now, JSON.stringify([...computedOnly.keys()]), JSON.stringify([...txn.schemas.keys()]),
+      ),
+    );
+  }
+  for (const [id, next] of txn.uid) {
+    stmts.push(stmt(`UPDATE databases SET next_unique_id = ?5 WHERE page_id = ?6 AND next_unique_id = ?7 AND ${MARK}`, next, id, store.get(id)!.next_unique_id));
+  }
+  if (txn.extra) {
+    // Ids the mark names are the DO's own UUIDs (checked): inlined, so the extra statements bind only their own values.
+    if (!UUID.test(mainId) || !UUID.test(nonce)) throw new Error('commit: mark ids');
+    stmts.push(...txn.extra(`EXISTS (SELECT 1 FROM databases mk WHERE mk.page_id = '${mainId}' AND mk.synced ->> '$.w' = '${nonce}')`));
+  }
+  const versionsAt = stmts.length;
+  stmts.push(d1.prepare(`SELECT page_id, version, schema_version FROM databases WHERE page_id IN (SELECT value FROM json_each(?1))`).bind(JSON.stringify(order)));
+  const pagesAt = stmts.length;
+  for (const id of txn.pages ?? []) {
+    stmts.push(d1.prepare(`SELECT ${pageJson('p', rankOnPageSql('p', '?2'), '?2')} AS j FROM pages p WHERE p.id = ?1`).bind(id, txn.by.id));
+  }
+  const out = await d1.batch(stmts);
+  if ((out[0]?.meta.changes ?? 0) === 0) return refuse(409, 'page_conflict');
+
+  // The cache follows. A database's version moves only when nothing else wrote it in between
+  // (else the next `ensure` reads the rows past the version it holds, ours included).
+  const versionRows = (out[versionsAt]?.results ?? []) as { page_id: string; version: number; schema_version: number }[];
+  const versions = new Map(versionRows.map((r) => [r.page_id, r.version]));
+  const schemaVersions = new Map(versionRows.map((r) => [r.page_id, r.schema_version]));
+  for (const id of order) {
+    const db = store.get(id);
+    if (!db) continue;
+    const after = versions.get(id) ?? db.version;
+    const inStep = after === db.version + (bumped.has(id) ? 1 : 0);
+    db.synced = { self: inStep ? after : db.version, targets: syncs.get(id) ?? db.synced.targets };
+    const schema = txn.schemas.get(id);
+    if (schema) {
+      store.schemaChanged(id, schema);
+      const sv = schemaVersions.get(id);
+      if (sv !== undefined) (ctx.schemaMoved ??= new Map()).set(id, sv);
+    }
+    if (txn.uid.has(id)) db.next_unique_id = txn.uid.get(id)!;
+    for (const s of byDb.get(id) ?? []) if (!s.trashed) store.setRow(db, { ...s.row, dbv: after, parent_item: parentItemOf(db.schema, s.row.values) });
+    for (const [rid, c] of computedOnly.get(id) ?? []) {
+      const row = db.rows.get(rid);
+      if (row) store.setRow(db, { ...row, computed: c });
+    }
+    if (inStep) db.version = after;
+    if (bumped.has(id)) ctx.moved?.set(id, after);
+    if ((byDb.get(id)?.length ?? 0) > 0 || schema) ctx.wrote?.add(id);
+  }
+  applyTouched(store, rec.touched);
+  return ok({ pages: (txn.pages ?? []).map((_, i) => (out[pagesAt + i]?.results[0] as { j: string } | undefined)?.j ?? 'null') });
+}
+
+function applyTouched(store: DbCacheStore, touched: Map<string, Map<string, Set<string>>>): void {
+  for (const [id, m] of touched) store.setTouched(id, m);
+}

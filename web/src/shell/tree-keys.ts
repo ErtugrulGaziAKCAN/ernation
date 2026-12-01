@@ -2,7 +2,12 @@ import type { KeyboardEvent } from 'react';
 
 // Keyboard use of the sidebar tree (WAI-ARIA tree pattern): ↑/↓ move between
 // visible items, → opens a closed item or goes to its first child, ← closes an
-// open item or goes to its parent, Home/End jump, Enter opens.
+// open item or goes to its parent, Home/End jump, Enter opens. ⌘D / Ctrl+D
+// duplicates the focused page (`duplicate`, P4-R37): only here, never a shell
+// shortcut, so the editor keeps its own ⌘D and the browser's bookmark dialog
+// does not open. A held ⌘D duplicates once: key repeats are kept from the
+// browser and do nothing (P4-R83 I3; each copy is a server write of up to
+// ~10,000 rows).
 
 const items = (from: HTMLElement) => [...(from.closest('[data-testid="sidebar"]')?.querySelectorAll<HTMLElement>('[role="treeitem"]') ?? [])];
 
@@ -12,8 +17,20 @@ function parentItem(item: HTMLElement): HTMLElement | null {
   return node?.querySelector<HTMLElement>(':scope > [role="treeitem"]') ?? null;
 }
 
-export function onTreeKey(e: KeyboardEvent<HTMLElement>, expanded: boolean, setExpanded: (open: boolean) => void, open?: () => void) {
+export function onTreeKey(
+  e: KeyboardEvent<HTMLElement>,
+  expanded: boolean,
+  setExpanded: (open: boolean) => void,
+  open?: () => void,
+  duplicate?: () => void,
+) {
   if (e.target !== e.currentTarget) return; // keys inside the row's buttons keep their own meaning
+  if ((e.metaKey || e.ctrlKey) && !e.altKey && !e.shiftKey && e.key.toLowerCase() === 'd') {
+    if (!duplicate) return;
+    if (!e.repeat) duplicate();
+    e.preventDefault();
+    return;
+  }
   const item = e.currentTarget;
   const all = items(item);
   const i = all.indexOf(item);

@@ -230,6 +230,8 @@ export class PageRoom extends YServer {
   private localDirty = false;
   private listening = false;
   private purged = false;
+  /** onLoad ran in this instance: it holds a document in memory (a reset purge must end it). */
+  private loaded = false;
   /** Warnings already logged by this instance: once per room wake. */
   private warned = new Set<string>();
   /** runDue calls run one after another (an alarm can arrive while a close flush awaits D1). */
@@ -260,6 +262,7 @@ export class PageRoom extends YServer {
 
   /** Runs on every wake and redeploy, so it must be idempotent. */
   async onLoad(): Promise<void> {
+    this.loaded = true;
     const sql = this.ctx.storage.sql;
     sql.exec('CREATE TABLE IF NOT EXISTS ydoc (i INTEGER PRIMARY KEY, data BLOB NOT NULL)');
     sql.exec('CREATE TABLE IF NOT EXISTS clock (id INTEGER PRIMARY KEY CHECK (id = 1), json TEXT NOT NULL)');
@@ -1203,8 +1206,22 @@ export class PageRoom extends YServer {
     else console.warn(code, this.name, detail);
   }
 
-  /** The page was deleted for good: empty the room's storage and stop writing it. */
-  async purge(): Promise<void> {
+  /**
+   * The page was deleted for good: empty the room's storage and stop writing it.
+   *
+   * `reset` (a database restore re-creates the row, P4-R18, P4-R73 C1): the room must come back
+   * clean and writable before the row exists again. Its storage is emptied either way; then
+   * - an instance that loaded (it holds the old document in memory) ends itself (`ctx.abort`, after
+   *   the empty storage is durable), so its next use starts afresh and seeds from the row's empty
+   *   D1 body. The call then fails with ROOM_RESET, which means done; workerd logs that abort as an
+   *   "uncaught exception … outputGateBroken" line: expected, not an error.
+   * - an instance that never loaded (woken by this call, or by the cron's earlier purge, which also
+   *   uses a plain stub) holds nothing: it stops being purged, so its first real use loads and
+   *   seeds normally and its saves, copies and content writes work again.
+   * (A timer would answer cleanly but runs only when the next request wakes the object: that
+   * request would be the one aborted.)
+   */
+  async purge(opts: { reset?: boolean } = {}): Promise<void> {
     this.purged = true;
     for (const c of this.everyone()) {
       try {
@@ -1215,8 +1232,15 @@ export class PageRoom extends YServer {
     }
     await this.ctx.storage.deleteAlarm();
     await this.ctx.storage.deleteAll();
+    if (!opts.reset) return;
+    await this.ctx.storage.sync();
+    if (this.loaded) this.ctx.abort(ROOM_RESET);
+    this.purged = false;
   }
 }
+
+/** The error a reset room's purge call answers with once its storage is empty (PageRoom.purge `reset`). */
+export const ROOM_RESET = 'ROOM_RESET_DONE';
 
 /** The page's room as a plain stub: one call per RPC; only methods that name the room themselves (`writeContent`) may be called on it. */
 export function roomStub(env: Env, pageId: string): DurableObjectStub<PageRoom> {

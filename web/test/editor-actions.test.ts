@@ -11,12 +11,14 @@ const api = vi.hoisted(() => ({
   trashPage: vi.fn(),
   movePage: vi.fn(),
   copyFile: vi.fn(),
+  duplicatePage: vi.fn(),
 }));
 vi.mock('../src/api', () => ({ api }));
-vi.mock('../src/shell/tree-store', () => ({ refreshTree: vi.fn(async () => {}) }));
+const tree = vi.hoisted(() => ({ byId: new Map<string, { parent_id: string; parent_kind: string }>() }));
+vi.mock('../src/shell/tree-store', () => ({ refreshTree: vi.fn(async () => {}), treeModel: () => tree }));
 vi.mock('../src/ui/toast', () => ({ toast: vi.fn() }));
 
-const { insertChildPage, moveBlockTo, setEditorHost, turnIntoPage } = await import('../src/editor/actions');
+const { duplicateBlock, insertChildPage, moveBlockTo, setEditorHost, turnIntoPage } = await import('../src/editor/actions');
 const { toast } = await import('../src/ui/toast');
 const { messages } = await import('../src/i18n');
 
@@ -208,5 +210,54 @@ describe('files carried to another page (fix round 1, R18)', () => {
     expect(await carryFileValue(`file:${HERE}/${FILE}`, HERE)).toBe(`file:${HERE}/${FILE}`);
     expect(await carryFileValue('🚀', HERE)).toBe('🚀');
     expect(api.copyFile).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('duplicating a subpage block (P4-R17 c)', () => {
+  it('copies its page (no block from the server) and points a new block after it at the copy', async () => {
+    tree.byId.set(CHILD, { parent_id: 'parent', parent_kind: 'page' });
+    api.duplicatePage.mockResolvedValue({ id: COPY, title: 'Alt' });
+    const blocks: B[] = [{ id: 's1', type: 'subpage', props: { pageId: CHILD, label: 'Alt' }, children: [] }, para('p2', 'sonra')];
+    const editor = fakeEditor(blocks);
+    expect(duplicateBlock(editor as never, 's1')).toBeNull();
+    await vi.waitFor(() => expect(blocks).toHaveLength(3));
+    expect(api.duplicatePage).toHaveBeenCalledWith(CHILD, { subpage_block: false });
+    expect(blocks.map((b) => [b.type, b.props.pageId])).toEqual([['subpage', CHILD], ['subpage', COPY], ['paragraph', undefined]]);
+    expect(toast).toHaveBeenCalledWith(messages().rowMenu.duplicating);
+  });
+
+  it('a second ⌘D while the copy is in flight sends no second request (P4-R83 I3)', async () => {
+    tree.byId.set(CHILD, { parent_id: 'parent', parent_kind: 'page' });
+    let answer!: (v: { id: string; title: string }) => void;
+    api.duplicatePage.mockReset();
+    api.duplicatePage.mockReturnValue(new Promise((r) => (answer = r)));
+    const blocks: B[] = [{ id: 's1', type: 'subpage', props: { pageId: CHILD, label: 'Alt' }, children: [] }];
+    const editor = fakeEditor(blocks);
+    for (let i = 0; i < 10; i++) duplicateBlock(editor as never, 's1');
+    expect(api.duplicatePage).toHaveBeenCalledTimes(1);
+    answer({ id: COPY, title: 'Alt' });
+    await vi.waitFor(() => expect(blocks).toHaveLength(2));
+    // Done: the next press copies again.
+    api.duplicatePage.mockResolvedValue({ id: COPY, title: 'Alt' });
+    duplicateBlock(editor as never, 's1');
+    expect(api.duplicatePage).toHaveBeenCalledTimes(2);
+  });
+
+  it('a refused copy shows the error and adds no block', async () => {
+    api.duplicatePage.mockRejectedValue(Object.assign(new Error('Bu işlem için izniniz yok.'), { code: 'forbidden' }));
+    const blocks: B[] = [{ id: 's1', type: 'subpage', props: { pageId: CHILD, label: 'Alt' }, children: [] }];
+    duplicateBlock(fakeEditor(blocks) as never, 's1');
+    await vi.waitFor(() => expect(toast).toHaveBeenCalledTimes(2));
+    expect(blocks).toHaveLength(1);
+  });
+
+  it('a subpage block outside its page\'s parent is a link: the copy gets its block in its own parent, this page a link (P4-R73 M4)', async () => {
+    tree.byId.set(CHILD, { parent_id: OTHER, parent_kind: 'page' });
+    api.duplicatePage.mockResolvedValue({ id: COPY, title: 'Alt' });
+    const blocks: B[] = [{ id: 's1', type: 'subpage', props: { pageId: CHILD, label: 'Alt' }, children: [] }];
+    duplicateBlock(fakeEditor(blocks) as never, 's1');
+    await vi.waitFor(() => expect(blocks).toHaveLength(2));
+    expect(api.duplicatePage).toHaveBeenCalledWith(CHILD, {});
+    expect([blocks[1]!.type, blocks[1]!.props.pageId]).toEqual(['pageLink', COPY]);
   });
 });

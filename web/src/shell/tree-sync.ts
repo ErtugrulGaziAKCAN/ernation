@@ -2,19 +2,27 @@ import type { Changes, Tree } from '../api';
 
 // Keeps the sidebar tree fresh: GET /api/tree gives the tree with the change
 // log's epoch and seq it was read at (R15); from there GET /api/changes?since
-// is polled. Any change, or a new epoch, means "refetch the tree" (and the
-// cursor moves to that tree's seq).
+// is polled. A change, or a new epoch, means "refetch the tree" (and the
+// cursor moves to that tree's seq), except database changes the sidebar does
+// not show (TREE_SILENT_KINDS): those only move the cursor.
 //
 // How often (R23, D1 free plan: 100k requests and 5M rows read a day): every
 // 10 s while the window has focus, every 60 s while it is visible without
 // focus, never while it is hidden. Coming back (focus, or the page becoming
 // visible) polls at once, and the user's own writes refetch the tree at once
 // (refresh). Failures back off to min(interval · 2^n, 2 min) with jitter; a
-// success or coming back resets that. Plan 2's Workspace DO pushes changes over
-// a WebSocket; polling then stays as the fallback. Dependencies are passed in,
-// so this is unit tested with fake timers.
+// success or coming back resets that. The sidebar keeps polling; the Workspace
+// DO pushes only database changes (P4-R5). Dependencies are passed in, so this
+// is unit tested with fake timers.
 
 export const FOCUSED_MS = 10_000;
+/**
+ * Change kinds that never alter the sidebar: row values and bodies, database schemas and computed
+ * results (Plan 4). Refetching the tree for them would cost a tree read per row edit (spec §12).
+ */
+/** Change-log pages one poll reads back to back while they hold only silent kinds (1,000 changes each). */
+export const MAX_PAGES_PER_POLL = 20;
+export const TREE_SILENT_KINDS: ReadonlySet<string> = new Set(['row', 'schema', 'computed']);
 export const BLURRED_MS = 60_000;
 export const MAX_BACKOFF_MS = 120_000;
 
@@ -99,9 +107,18 @@ export function createTreeSync(deps: SyncDeps): TreeSync {
     try {
       if (!cursor) await loadTree();
       else {
-        const r = await deps.fetchChanges(cursor.seq);
-        if (r.epoch !== cursor.epoch || r.changes.length > 0 || r.more) await loadTree();
-        else cursor.seq = Math.max(cursor.seq, r.seq);
+        // A page of only silent changes with more after it reads the next page at once (a burst
+        // of row edits is caught up in one poll), up to MAX_PAGES_PER_POLL pages.
+        for (let page = 1; ; page++) {
+          const r = await deps.fetchChanges(cursor.seq);
+          if (r.epoch !== cursor.epoch || r.changes.some((ch) => !TREE_SILENT_KINDS.has(ch.kind))) {
+            await loadTree();
+            break;
+          }
+          cursor.seq = Math.max(cursor.seq, r.seq);
+          // stop() or a hidden window ends the catch-up between pages.
+          if (!r.more || page >= MAX_PAGES_PER_POLL || !running || deps.activity() === 'hidden') break;
+        }
       }
       failures = 0;
     } catch {

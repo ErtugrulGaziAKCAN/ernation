@@ -1,10 +1,12 @@
+import { pendingDbWrites } from '../database/db-store';
 import { hasUnsynced } from '../page/unsynced';
 import { navigate, pagePath } from '../router';
 import { useSyncExternalStore } from 'react';
 import type { TabsStore } from './tabs-store';
 
 // The in-app leave guard (F2): a tab action that takes the active tab away from a page whose
-// edits the room does not hold yet (offline) first asks in the app's own modal (LeaveConfirm).
+// edits the room does not hold yet (offline), or a database cell write the server has not
+// answered yet (P4-R38), first asks in the app's own modal (LeaveConfirm).
 // Leaving loses nothing while this window stays open (live-rooms.ts keeps the room until it is
 // delivered, and the device keeps a copy), so the question is only a warning; staying puts the
 // address back if it had already changed (back / forward).
@@ -41,8 +43,10 @@ export function askLeave(): Promise<boolean> {
 }
 
 type Guard = { pending(pageId: string): boolean; ask(): Promise<boolean>; stayed(pageId: string): void };
+/** A page with edits not delivered yet: its body's (the room not connected), or a database cell write in flight (P4-R38). */
+export const defaultPending = (id: string) => hasUnsynced(id) || pendingDbWrites(id);
 const defaults: Guard = {
-  pending: (id) => hasUnsynced(id),
+  pending: defaultPending,
   ask: askLeave,
   stayed: (id) => navigate(pagePath(id), { replace: true }),
 };

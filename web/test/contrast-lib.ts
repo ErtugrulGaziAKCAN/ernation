@@ -118,5 +118,29 @@ for (const c of ['gray', 'brown', 'orange', 'yellow', 'green', 'blue', 'purple',
   add(`${c} text on its tag background`, `${c}-text`, `${c}-bg`, TEXT);
   add(`${c} avatar initials (ink) on its bg3, 12px`, `${c}-ink`, `${c}-bg3`, TEXT);
 }
+// Database option tags (Plan 4 Task 10, parity "açık pastel dolgu, koyu metin"): the colour's ink
+// on its tertiary background (its `-text` on `-bg3` is under 4.5:1 in both themes), the default
+// colour's neutral pair; number bars and rings are UI parts on the page.
+for (const c of ['default', 'gray', 'brown', 'orange', 'yellow', 'green', 'blue', 'purple', 'pink', 'red', 'teal']) {
+  add(`database tag: ${c}-ink on ${c}-bg3`, `${c}-ink`, `${c}-bg3`, TEXT);
+  if (c !== 'default') add(`database number bar: ${c}-text vs bg`, `${c}-text`, 'bg', LARGE);
+}
+add('database empty and restricted values: text-tertiary on bg', 'text-tertiary', 'bg', TEXT);
+add('database header and property names: text-secondary on bg', 'text-secondary', 'bg', TEXT);
+add('database formula error: danger-text on bg', 'danger-text', 'bg', TEXT);
+add('database open-row button: text-secondary on menu-bg', 'text-secondary', 'menu-bg', TEXT);
+// The property menu and formula editor (Plan 4 Task 11): colour swatches are the option's bg3 with a
+// ring of the colour's text (the default colour's ink) as a UI part on the menu; the editor draws
+// strings green, comments secondary, unknown names in the error colour and property chips as blue
+// tags on the field's background.
+for (const c of ['gray', 'brown', 'orange', 'yellow', 'green', 'blue', 'purple', 'pink', 'red']) add(`database colour swatch ring: ${c}-text vs menu-bg`, `${c}-text`, 'menu-bg', LARGE);
+add('database colour swatch ring: default-ink vs menu-bg', 'default-ink', 'menu-bg', LARGE);
+add('database formula string: green-text on input-bg', 'green-text', 'input-bg', TEXT);
+add('database formula comment: text-secondary on input-bg', 'text-secondary', 'input-bg', TEXT);
+add('database formula unknown name: danger-text on input-bg', 'danger-text', 'input-bg', TEXT);
+add('database formula chip: blue-ink on blue-bg3 over input-bg', 'blue-ink', ['input-bg', 'blue-bg3'], TEXT);
+add('database formula help and result: text-secondary on menu-bg', 'text-secondary', 'menu-bg', TEXT);
+add('database delete button: accent-text on danger', 'accent-text', 'danger', TEXT);
+
 // The OAuth consent page the Worker renders (worker/src/oauth/authorize.ts), by its theme tokens.
 for (const [fg, bg, min] of CONSENT_PAIRS) add(`consent page: ${fg} (${CONSENT_TOKENS[fg]}) on ${bg} (${CONSENT_TOKENS[bg]})`, CONSENT_TOKENS[fg], CONSENT_TOKENS[bg], min);

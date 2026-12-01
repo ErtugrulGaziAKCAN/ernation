@@ -81,6 +81,14 @@ export function changeRows(
 export const bumpSeq = (db: D1Database) =>
   db.prepare(`UPDATE meta SET value = CAST(${SEQ_BASE} AS TEXT) WHERE key = 'seq'`);
 
+/**
+ * bumpSeq for a batch about page `pageId`, unless it is a database row: a row's title, icon, trash
+ * or restore is not in the sidebar, so it leaves meta.seq (what /api/changes polls) alone, as every
+ * database write does (P4-R83 I5). Its change rows are read with the next change that moves it.
+ */
+export const bumpSeqUnlessRow = (db: D1Database, pageId: string) =>
+  db.prepare(`UPDATE meta SET value = CAST(${SEQ_BASE} AS TEXT) WHERE key = 'seq' AND (SELECT kind FROM pages WHERE id = ?1) IS NOT 'row'`).bind(pageId);
+
 export const CHANGES_PAGE = 1000;
 
 /**

@@ -1,11 +1,11 @@
 import type { BlockNoteEditor } from '@blocknote/core';
 import { api } from '../api';
-import { messages } from '../i18n';
+import { errorText, messages } from '../i18n';
 import { refreshTree } from '../shell/tree-store';
 import { toast } from '../ui/toast';
 import { OPEN_SOURCE } from './blocks/source-popup';
 import { carryFiles } from '../page/file-copies';
-import { markSubpageLeaving } from './subpage-sync';
+import { isChildOf, markSubpageLeaving } from './subpage-sync';
 import type { ToolbarMenu } from './EditorPopups';
 import type { PastedUrl } from './paste';
 
@@ -93,14 +93,51 @@ export function deleteBlock(editor: AnyEditor, id: string) {
   if (editor.getBlock(id)) editor.removeBlocks([id]);
 }
 
-/** "Çoğalt": a copy right after the block (read now), the caret in the copy. */
+/**
+ * "Çoğalt": a copy right after the block (read now), the caret in the copy. A subpage block is its
+ * page (P4-R17 c): the page is duplicated (POST /api/pages/:id/duplicate, the copy's parent block
+ * written here) and a new subpage block after the original points at the copy; null then, as the
+ * block comes later.
+ */
 export function duplicateBlock(editor: AnyEditor, id: string): string | null {
   const block = editor.getBlock(id) as Block | undefined;
   if (!block) return null;
+  if (block.type === 'subpage' && typeof block.props.pageId === 'string' && block.props.pageId) {
+    void duplicateSubpage(editor, block.id, block.props.pageId);
+    return null;
+  }
   const [copy] = editor.insertBlocks(withoutIds([block]) as never, id, 'after') as Block[];
   if (copy) placeCaret(editor, copy.id);
   return copy?.id ?? null;
 }
+
+/**
+ * A subpage block's "Çoğalt": the page's copy, then a block after the original (or at the end, when
+ * the original went meanwhile). In the page's parent the copy's subpage block is written here
+ * (`subpage_block: false`); a subpage block elsewhere is a link (P4-R17 a), so the copy gets its
+ * subpage block in its own parent (the server's) and this page a link to it (P4-R73 M4).
+ */
+async function duplicateSubpage(editor: AnyEditor, blockId: string, pageId: string): Promise<void> {
+  // One copy of a page at a time (P4-R83 I3): another ⌘D on the block while it runs does nothing.
+  if (duplicatingPages.has(pageId)) return;
+  duplicatingPages.add(pageId);
+  toast(messages().rowMenu.duplicating);
+  const inParent = isChildOf(pageId, editorHost(editor)?.pageId);
+  try {
+    const page = await api.duplicatePage(pageId, inParent ? { subpage_block: false } : {});
+    if (page.rewrite_incomplete) toast(messages().rowMenu.duplicateIncomplete);
+    const block = { type: inParent ? 'subpage' : 'pageLink', props: { pageId: page.id, label: page.title } };
+    if (editor.getBlock(blockId)) editor.insertBlocks([block as never], blockId, 'after');
+    else editor.insertBlocks([block as never], editor.document[editor.document.length - 1]!, 'after');
+    void refreshTree();
+  } catch (e) {
+    toast(errorText(e));
+  } finally {
+    duplicatingPages.delete(pageId);
+  }
+}
+/** Pages a subpage block's duplicate is copying now. */
+const duplicatingPages = new Set<string>();
 
 /** The caret at the end of a block, when it has text; otherwise the block stays as it is. */
 function placeCaret(editor: AnyEditor, id: string) {
@@ -299,14 +336,18 @@ export async function moveBlockTo(editor: AnyEditor, id: string, dest: { id: str
  * appends none: `subpage_block: false`). "/Sayfa" (`at: 'line'`) puts the block in place of an
  * empty line, else after the line; "Dönüştür › Sayfa" (`at: 'replace'`) puts it in place of the
  * block, whose children become the page's content (read again just before, so an edit made
- * meanwhile goes along). If the content cannot be written, the new page goes to the trash.
+ * meanwhile goes along). If the content cannot be written, the new page goes to the trash. With
+ * `database`, a full-page database instead ("/Veritabanı - Tam sayfa", Plan 4 Task 10).
  */
-export async function insertChildPage(editor: AnyEditor, blockId: string, opts: { title: string; at: 'line' | 'replace' }): Promise<string | null> {
+export async function insertChildPage(editor: AnyEditor, blockId: string, opts: { title: string; at: 'line' | 'replace'; database?: boolean }): Promise<string | null> {
   const host = editorHost(editor);
   if (!host) return null;
   let page: { id: string; title: string };
   try {
-    page = await api.createPage({ kind: 'page', id: host.pageId }, { title: opts.title, subpage_block: false });
+    // "/Veritabanı - Tam sayfa": a full-page database (its title property named in the interface language).
+    page = opts.database
+      ? await api.createDatabase({ kind: 'page', id: host.pageId }, { title: opts.title, title_name: messages().database.defaultTitle, subpage_block: false })
+      : await api.createPage({ kind: 'page', id: host.pageId }, { title: opts.title, subpage_block: false });
   } catch (e) {
     failToast(e);
     return null;

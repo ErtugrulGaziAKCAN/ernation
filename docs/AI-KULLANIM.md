@@ -101,11 +101,14 @@ Kenar çubuğundaki **Customize** sayfasından (eski sürümlerde **Settings ›
 | Araç | Ne yapar |
 |---|---|
 | `search` | Görebildiğiniz sayfalarda başlığa göre arar (Türkçe harfler katlanır: "is agaci" → "İş Ağacı"); en az 3 harf (birden çok kelimede kelime başına 2); en çok 20 sonuç, en yeniler önce |
-| `fetch` | Bir sayfayı açar: başlık, simge, seviyeniz, yeri, görebildiğiniz üst sayfalar, sıralı alt sayfalar ve sayfanın gövdesi (ErNation markdown, `edited_at` ile; canlı yazımın en çok 30 sn gerisinde olabilir) |
-| `create-pages` | Teamspace'e, özel bölümünüze ya da bir sayfanın altına en çok 20 sayfa ekler, isteğe bağlı markdown gövdesiyle; bir sayfanın altına eklenen sayfa üst sayfanın gövdesinde alt sayfa bloğu olarak görünür |
-| `update-page` | Başlık, simge, kilit; gövdeyi değiştirir (`replace`) ya da sona ekler (`append`) |
+| `fetch` | Bir sayfayı açar (kimlik, bağlantı ya da `GOREV-12` gibi satır kimliğiyle): başlık, simge, seviyeniz, yeri, görebildiğiniz üst sayfalar, sıralı alt sayfalar ve sayfanın gövdesi (ErNation markdown, `edited_at` ile; canlı yazımın en çok 30 sn gerisinde olabilir). Veritabanında alanları (ad, tür, seçenekler) ve görünümleri; satırda alan değerlerini adlarıyla ve `properties_edited_at` |
+| `query` | Bir veritabanının görebildiğiniz satırlarını alan, seçenek adları ve e-postalarla süzer, sıralar, gruplar; çağrı başına en çok 100 satır, devamı `next_cursor` ile |
+| `create-pages` | Teamspace'e, özel bölümünüze ya da bir sayfanın altına en çok 20 sayfa ekler, isteğe bağlı markdown gövdesiyle; bir sayfanın altına eklenen sayfa üst sayfanın gövdesinde alt sayfa bloğu olarak görünür. `parent: {type: "database"}` ile veritabanına satır ekler (`properties` alan adlarıyla; her satır benzersiz kimliğini alır) |
+| `update-page` | Başlık, simge, kilit; gövdeyi değiştirir (`replace`) ya da sona ekler (`append`); satırın alan değerlerini (`properties`) yazar |
+| `create-database` / `update-database` | Veritabanı oluşturur (en çok 50 alan, ilişki, toplama ve formül dahil) / alanlarını adlarıyla ekler, yeniden adlandırır, türünü değiştirir, siler, seçenek ekler (en çok 20 değişiklik) |
 | `move-pages` | En çok 3 sayfayı alt sayfalarıyla taşır |
-| `trash-page` / `restore-page` | Çöp kutusuna taşır (30 gün) / geri getirir |
+| `duplicate-page` | Sayfayı aynı başlıkla hemen yanına kopyalar: gövdesi, alt sayfaları, alt veritabanları satırlarıyla ve dosyaları; veritabanı veritabanı (başka veritabanlarına iki yönlü ilişkiler tek yönlü olur), satır alt öğeleriyle satır olarak kopyalanır; sayfayı görmek ve yanına sayfa ekleme hakkı gerekir; en çok 750 sayfa ya da satır ve 20 MB gövde, kişi başına saatte 10 kopya ve kopyaların yazdığı en çok 15.000 satır (dolunca `duplicate_limited`); yalnız görebildiğiniz sayfaların dosyaları kopyalanır; bazı gövdeler aslını göstermeye devam ediyorsa yanıt `rewrite_incomplete: true` taşır |
+| `trash-page` / `restore-page` | Çöp kutusuna taşır (30 gün) / geri getirir; sayfa için tam erişim, veritabanı satırı için içerik düzenleme yeter (kilitli satırda tam erişim); satır alt öğeleriyle gider ve döner |
 | `list-teamspaces` / `get-teamspace` | Teamspace'ler; bir teamspace'in üyeleri, seviyeleri ve üst düzey sayfaları |
 | `get-share` / `share-page` / `unshare-page` | Kimin erişimi var; paylaş; erişimi kaldır |
 | `list-users` | Görebildiğiniz kişiler |
@@ -115,6 +118,8 @@ Araçların listeleri (alt sayfalar, teamspace sayfaları) kenar çubuğundaki s
 
 **Sayfa gövdesi:** AI sayfanın içeriğini ErNation markdown'ı olarak okur ve yazar: düz markdown'ın yanında sütunlar (`<columns>`), açılır bloklar (`<details>`), callout, renkler, bahsetmeler (`<mention-user>` …) ve medya etiketleri; AI değiştirmediği etiketleri olduğu gibi bırakır. Sayfa o sırada açıksa değişiklik editörde hemen görünür. Gövdeyi baştan yazarken (`replace`) AI, `fetch`'in verdiği `edited_at` değerini `if_unchanged_since` olarak gönderir: o andan sonra biri sayfayı düzenlediyse hiçbir şey yazılmaz, `page_conflict` hatası güncel metni (`current_markdown`) döndürür ve AI değişikliğini onunla birleştirip yeniden dener; böylece kimsenin yazdığı kaybolmaz. Uzun bir gövde `fetch`'te en çok 400.000 karakterlik, bloklar arasından kesilmiş parçalar hâlinde gelir: `more_content` doğruysa AI `content_offset` = `next_offset` ile yeniden çağırır; parçalar art arda eklenince gövdenin tamamıdır (REST `GET /content` tek parça döner). Bir yazma (ve bir `create-pages` çağrısındaki bütün gövdeler birlikte) en çok 200.000 karakterdir; bir sayfanın içeriği toplam en çok 1,8 MB olabilir. Gövde kaydı ağaçta görünen bir değişiklik sayılmaz (kenar çubuğu yenilenmez). Aynı işlemler REST'te de var: `GET /api/pages/:id/content?format=markdown|json` (`{content, edited_at, edited_by}`, zaman milisaniye) ve `PUT /api/pages/:id/content` (`{mode, markdown | blocks, if_unchanged_since?}`, gövde en çok 1 MB).
 
+**Veritabanları:** AI önce veritabanını `fetch` ile açıp alanlarını öğrenir, satırları `query` ile okur. Değerler ada göredir: seçim için seçenek adı (yeni ad yeni seçenek açar; durum alanında seçenek önceden olmalıdır), kişi için e-posta (yalnız `list-users`'ta gördüğünüz kişiler; diğerleri `{id, name}` olarak görünür, hücrede zaten olan kişi geri yazılınca korunur), ilişki için sayfa bağlantısı ya da `GOREV-12` gibi satır kimliği, tarih için `"YYYY-MM-DD"` ya da `{start, end}`. Formül, toplama, benzersiz kimlik ve oluşturma/düzenleme alanları salt okunurdur. Tür adları Notion'unkidir (`phone_number`). Bir satırın gövdesi ile alan değerleri ayrı saatlerle korunur: gövde için `if_unchanged_since` = `edited_at`, alanlar için `properties_if_unchanged_since` = `properties_edited_at`; alanlar arada değiştiyse `page_conflict` güncel değerleri (`current_properties`) döndürür ve AI birleştirip yeniden yazar. AI'ın göremediği satırlara giden ilişkiler gösterilmez, yalnız sayıları (`hidden_pages`) görünür; bu ilişkiler AI yazınca da korunur.
+
 Bağlayıcı, AI'a kendi rehberini de verir (`worker/src/mcp/instructions.md`): ErNation'ın modeli, hangi isteğin hangi araçla yapılacağı, silmeden ve yeni kişiyle paylaşmadan önce kullanıcıya sorulması, özel sayfalara saygı.
 
 ## Sorun giderme
@@ -122,7 +127,10 @@ Bağlayıcı, AI'a kendi rehberini de verir (`worker/src/mcp/instructions.md`): 
 - **401 / "Authenticate" istiyor**: OAuth bağlantısı kaldırılmış, hesap devre dışı ya da anahtar iptal edilmiş. Yeniden bağlanın ya da yeni anahtar oluşturun.
 - **`page_not_found`**: Sayfa yok ya da onu göremiyorsunuz (başkasının özel sayfası, üyesi olmadığınız özel teamspace). AI da göremez.
 - **`forbidden`**: Sayfayı görüyorsunuz ama seviyeniz yetmiyor (ör. yalnız görüntüleme; gövde yazmak için en az "içerik düzenleme" gerekir).
-- **`page_conflict`**: AI'ın okuduğu metinden sonra sayfa düzenlenmiş; AI güncel metinle birleştirip yeniden dener.
+- **`page_conflict`**: AI'ın okuduğu metinden (ya da alan değerlerinden) sonra sayfa düzenlenmiş; AI güncel metinle (`current_markdown`) ya da değerlerle (`current_properties`) birleştirip yeniden dener.
+- **`property_not_found` / `invalid_filter`**: Veritabanında o adda bir alan (ya da süzgeçteki seçenek veya kişi) yok; AI veritabanını `fetch` ile yeniden açıp adları denetler.
+- **`invalid_status_option`**: Durum alanına olmayan bir seçenek yazılmak istendi; durum seçenekleri veritabanı ayarlarında eklenir.
+- **`property_read_only`**: Formül, toplama, benzersiz kimlik ve oluşturma/düzenleme alanlarına yazılamaz.
 - **`content_too_large`**: Yazılan markdown 200.000 karakteri geçiyor (bir `create-pages` çağrısında gövdelerin toplamı).
 - **`page_content_full`**: Sayfa dolu (içerik en fazla 1,8 MB); sayfayı alt sayfalara bölün.
 - **`content_save_retry`**: Gövde sayfaya yazıldı ama veritabanı kopyası yazılamadı; biraz sonra `fetch` ile bakıp gerekirse yeniden deneyin.

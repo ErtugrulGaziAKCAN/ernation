@@ -111,7 +111,18 @@ const KV = {
 // markdown and copies D1 on its own CPU budget; only the Worker's side is measured here.
 const roomStub = { writeContent: async () => ({ ok: true, editedAt: Date.now() }) };
 const PAGE_ROOM = { idFromName: (n) => n, get: () => roomStub };
-const env = { DB, OAUTH_KV: KV, BOOTSTRAP_SECRET: 'bench-bootstrap', PAGE_ROOM };
+// The Workspace DO (Plan 4 Task 8): row values and queries are one RPC each, answered with JSON
+// text the DO builds (recorded shapes below); only the Worker's side is measured here.
+let dbAnswers = {};
+const workspaceStub = {
+  query: async () => ({ ok: true, value: dbAnswers.query }),
+  rows: async () => ({ ok: true, value: dbAnswers.row }),
+  createRows: async (_by, _db, rows) => ({ ok: true, value: dbAnswers.created(rows.length) }),
+  writeValues: async () => ({ ok: true, value: dbAnswers.written }),
+  duplicatePages: async () => ({ ok: true, value: dbAnswers.duplicated }),
+};
+const WORKSPACE = { idFromName: (n) => n, get: () => workspaceStub };
+const env = { DB, OAUTH_KV: KV, BOOTSTRAP_SECRET: 'bench-bootstrap', PAGE_ROOM, WORKSPACE };
 const ctx = () => ({ waitUntil() {}, passThroughOnException() {}, props: {} });
 const ORIGIN = 'https://ernation.bench';
 const call = (path, init = {}) => app.fetch(new Request(ORIGIN + path, init), { ...env }, ctx());
@@ -143,6 +154,60 @@ sql.prepare(`INSERT INTO pages (id, parent_id, parent_kind, space_kind, space_id
 const replace200 = Array.from({ length: 2_000 }, (_, i) => `Paragraf ${i} ${'ğüşıöç '.repeat(13)}`).join('\n').slice(0, 200_000);
 const body10 = (i) => `# Sayfa ${i}\n` + 'Gövde satırı içerik. '.repeat(476).slice(0, 9_980); // 20 of them: just under 200,000
 const append20 = Array.from({ length: 200 }, (_, i) => `- Madde ${i}: ${'ek '.repeat(30)}`).join('\n').slice(0, 20_000);
+
+// A "Görevler" database of 12 properties (a status, options, a relation with a rollup over a
+// "Projeler" database, a formula) and the DO's agent-format answers for it.
+const projeler = crypto.randomUUID();
+const gorevler = crypto.randomUUID();
+const opt = (name, i) => ({ id: `o${i}${name.length}`, name, color: 'default' });
+const durum = ['Yapılacak', 'Sürüyor', 'Bitti'].map(opt);
+const etiket = ['acil', 'sonra', 'müşteri', 'iç', 'hata'].map(opt);
+const schema = {
+  properties: [
+    { id: 'title', name: 'Ad', type: 'title', config: {} },
+    { id: 'durum', name: 'Durum', type: 'status', config: { options: durum, groups: [{ id: 'to_do', option_ids: [durum[0].id] }, { id: 'in_progress', option_ids: [durum[1].id] }, { id: 'complete', option_ids: [durum[2].id] }], default: durum[0].id } },
+    { id: 'etiket', name: 'Etiketler', type: 'multi_select', config: { options: etiket } },
+    { id: 'tarih', name: 'Tarih', type: 'date', config: { date_format: 'full', time_format: '24' } },
+    { id: 'kisi', name: 'Sorumlu', type: 'people', config: { limit: null } },
+    { id: 'puan', name: 'Puan', type: 'number', config: { format: 'number', decimals: null, show_as: 'number', color: 'green', divide_by: 100 } },
+    { id: 'tel', name: 'Telefon', type: 'phone', config: {} },
+    { id: 'tamam', name: 'Tamam', type: 'checkbox', config: {} },
+    { id: 'no', name: 'No', type: 'unique_id', config: { prefix: 'GOREV' } },
+    { id: 'proje', name: 'Proje', type: 'relation', config: { target: projeler, partner: null, limit: null } },
+    { id: 'butce', name: 'Bütçe', type: 'rollup', config: { relation: 'proje', target: 'b', function: 'sum' } },
+    { id: 'iki', name: 'İki kat', type: 'formula', config: { expression: 'prop("Puan") * 2' } },
+  ],
+  sub_items: null,
+};
+const views = [{ id: crypto.randomUUID(), name: '', type: 'table', filter: null, sorts: [], group_by: null, sub_group_by: null, sub_items: 'parents_and_children', hidden: [], widths: {}, order: [], open_in: 'side', calculations: {} }];
+for (const [id, title, sch, prefix] of [[projeler, 'Projeler', { properties: [{ id: 'title', name: 'Ad', type: 'title', config: {} }, { id: 'b', name: 'Bütçe', type: 'number', config: {} }], sub_items: null }, null], [gorevler, 'Görevler', schema, 'GOREV']]) {
+  sql.prepare(`INSERT INTO pages (id, parent_id, parent_kind, kind, space_kind, space_id, acl_id, title, search_title, search_body, position, created_by, created_at, edited_by, edited_at)
+    VALUES (?1, ?2, 'teamspace', 'database', 'teamspace', ?2, 't:' || ?2, ?3, ?3, '', ?4, 'x', 1, 'x', 1)`).run(id, ts, title, `c${title}`);
+  sql.prepare(`INSERT INTO databases (page_id, schema, views, uid_prefix) VALUES (?1, ?2, ?3, ?4)`).run(id, JSON.stringify(sch), JSON.stringify(views), prefix);
+}
+// One row of Görevler (GOREV-1) for update-page, and a page under it as a move target by its address.
+const gorevRow = crypto.randomUUID();
+sql.prepare(`INSERT INTO pages (id, parent_id, parent_kind, kind, space_kind, space_id, acl_id, title, search_title, search_body, position, unique_num, created_by, created_at, edited_by, edited_at)
+  VALUES (?1, ?2, 'database', 'row', 'teamspace', ?3, 't:' || ?3, 'Satır', 'satir', '', 'a0', 1, 'x', 1, 'x', 1)`).run(gorevRow, gorevler, ts);
+const agentRow = (i) => ({
+  id: crypto.randomUUID(), url: `${ORIGIN}/p/${crypto.randomUUID()}`, title: `Görev ${i}: raporu gözden geçir`, icon: null, level: 'full', unique_id: `GOREV-${i + 1}`,
+  properties: {
+    Ad: `Görev ${i}: raporu gözden geçir`, Durum: durum[i % 3].name, Etiketler: [etiket[i % 5].name, etiket[(i + 2) % 5].name],
+    Tarih: { start: '2026-12-0' + ((i % 9) + 1), end: null, tz: null }, Sorumlu: ['owner@bench.test'], Puan: i, Telefon: '+90 555 000 00 00', Tamam: i % 2 === 0,
+    No: { prefix: 'GOREV', number: i + 1 }, Proje: [`${ORIGIN}/p/${projeler}`], Bütçe: 1000 + i, 'İki kat': 2 * i,
+  },
+  properties_edited_at: new Date(1_700_000_000_000 + i).toISOString(),
+});
+const pageRow = (i) => ({ id: crypto.randomUUID(), title: `Satır ${i}`, icon: null, kind: 'row', level: 'full', parent_id: gorevler, position: `a${i}`, locked: false });
+dbAnswers = {
+  query: JSON.stringify({ version: 7, total: 250, rows: Array.from({ length: 100 }, (_, i) => agentRow(i)), next_cursor: 'eyJkIjoieCIsIm8iOjEwMCwidiI6N30' }),
+  row: JSON.stringify({ database: { id: gorevler, title: 'Görevler', schema }, row: agentRow(1) }),
+  created: (n) => JSON.stringify({ rows: Array.from({ length: n }, (_, i) => agentRow(i)), pages: Array.from({ length: n }, (_, i) => pageRow(i)) }),
+  written: JSON.stringify({ row: agentRow(3) }),
+  // Workspace.duplicatePages' answer: the copy's page JSON and where it is (Plan 4 Task 9).
+  duplicated: JSON.stringify({ page: { ...pageRow(1), kind: 'page', parent_id: ts, parent_kind: 'teamspace', cover: null, locked: false }, parent: { kind: 'teamspace', id: ts } }),
+};
+const rowProps = (i) => ({ Durum: 'Sürüyor', Etiketler: ['acil', 'yeni'], Tarih: '2026-12-05', Sorumlu: ['owner@bench.test'], Puan: i, Telefon: '+90 555', Proje: [`${ORIGIN}/p/${projeler}`] });
 
 let rpcId = 1;
 const mcp = (method, params = {}) =>
@@ -184,6 +249,15 @@ const scenarios = [
   ['create-pages ×20 at the body cap (20 × 10,000 chars)', () => mcp('tools/call', { name: 'create-pages', arguments: { parent: { type: 'page', id: bodyPage }, pages: Array.from({ length: 20 }, (_, i) => ({ title: `Gövdeli ${i}`, content: body10(i) })) } })],
   ['fetch (1.7 MB body, first 400,000-char part)', () => mcp('tools/call', { name: 'fetch', arguments: { id: bigPage } })],
   ['fetch (1.7 MB body, last part)', () => mcp('tools/call', { name: 'fetch', arguments: { id: bigPage, content_offset: 1_600_000 } })],
+  // Databases (Plan 4 Task 8); the Workspace DO answers with recorded JSON (its own CPU is db-cpu.mjs's).
+  ['fetch database (12 properties, a rollup target)', () => mcp('tools/call', { name: 'fetch', arguments: { id: gorevler } })],
+  ['query (100 rows, DO stubbed)', () => mcp('tools/call', { name: 'query', arguments: { database: gorevler, filter: { and: [{ property: 'Durum', condition: 'equals', value: 'Sürüyor' }, { property: 'Tarih', condition: 'this_week' }] }, sorts: [{ property: 'Puan', direction: 'descending' }] } })],
+  ['create-pages ×20 rows with properties (DO stubbed)', () => mcp('tools/call', { name: 'create-pages', arguments: { parent: { type: 'database', id: gorevler }, pages: Array.from({ length: 20 }, (_, i) => ({ title: `Satır ${i}`, properties: rowProps(i) })) } })],
+  ['update-page properties of a row (DO stubbed)', () => mcp('tools/call', { name: 'update-page', arguments: { id: gorevRow, properties: rowProps(3), properties_if_unchanged_since: new Date().toISOString() } })],
+  ['update-page properties of GOREV-1 (address; DO stubbed)', () => mcp('tools/call', { name: 'update-page', arguments: { id: 'GOREV-1', properties: rowProps(3) } })],
+  ['move-pages ×3 under GOREV-1 (one address lookup)', 'moveRow'],
+  // Plan 4 Task 9: the Worker resolves the id and passes the DO's JSON through.
+  ['duplicate-page (DO stubbed)', () => mcp('tools/call', { name: 'duplicate-page', arguments: { id: gorevRow } })],
 ];
 
 const rows = [];
@@ -194,7 +268,11 @@ for (const [name, make] of scenarios) {
   let cold = null;
   for (let i = 0; i < RUNS; i++) {
     let fn = make;
-    if (make === 'move') {
+    if (make === 'moveRow') {
+      const made = await tool('create-pages', { parent: { type: 'teamspace', id: ts }, pages: [{ title: 'A' }, { title: 'B' }, { title: 'C' }] });
+      const [a, b, c] = made.pages.map((p) => p.id);
+      fn = () => mcp('tools/call', { name: 'move-pages', arguments: { ids: [a, b, c], parent: { type: 'page', id: 'GOREV-1' } } });
+    } else if (make === 'move') {
       const made = await tool('create-pages', { parent: { type: 'teamspace', id: ts }, pages: [{ title: 'A' }, { title: 'B' }, { title: 'C' }, { title: 'Hedef' }] });
       const [a, b, c, target] = made.pages.map((p) => p.id);
       fn = () => mcp('tools/call', { name: 'move-pages', arguments: { ids: [a, b, c], parent: { type: 'page', id: target } } });

@@ -1,7 +1,11 @@
-import { createExecutionContext, env, waitOnExecutionContext } from 'cloudflare:test';
+import { createExecutionContext, env, runInDurableObject, waitOnExecutionContext } from 'cloudflare:test';
+import type { Schema } from '@ernation/shared';
 import { beforeAll, describe, expect, it } from 'vitest';
 import worker from '../src/index';
 import { changesBody } from '../src/changes';
+import type { Workspace } from '../src/databases/workspace-do';
+import type { Env } from '../src/env';
+import { flushStatements } from '../src/rooms/flush';
 import { bootstrapOwner, countingDb, createTeamspace, insertPage, newUser, ORIGIN, send, type Who } from './helpers';
 
 // D1 free plan: 5M rows read a day (spec §12, R23). An idle /api/changes poll
@@ -14,6 +18,7 @@ const others: Who[] = [];
 let genel = '';
 let arsiv = '';
 let database = '';
+let nested = '';
 
 /** Rows read by one request through the real Worker (session lookup included). */
 async function rowsOf(path: string, who: Who) {
@@ -26,6 +31,8 @@ async function rowsOf(path: string, who: Who) {
 }
 
 const top = async () => Number(await env.DB.prepare(`SELECT value FROM meta WHERE key = 'seq'`).first('value'));
+const TITLE_ONLY = JSON.stringify({ properties: [{ id: 'title', name: 'Ad', type: 'title', config: {} }], sub_items: null });
+const uuidSql = `lower(hex(randomblob(4)) || '-' || hex(randomblob(2)) || '-4' || substr(hex(randomblob(2)), 2) || '-a' || substr(hex(randomblob(2)), 2) || '-' || hex(randomblob(6)))`;
 
 beforeAll(async () => {
   owner = await bootstrapOwner('owner@quota.test');
@@ -38,6 +45,8 @@ beforeAll(async () => {
   // ...and a database whose 500 rows live in its views, not in the sidebar tree (I2).
   database = await insertPage({ title: 'Görevler', createdBy: owner.id, teamspace: genel });
   await env.DB.prepare(`UPDATE pages SET kind = 'database' WHERE id = ?`).bind(database).run();
+  // Its databases row (P4-R40): the Workspace DO reads the schema and version from it.
+  await env.DB.prepare(`INSERT INTO databases (page_id, schema) VALUES (?, ?)`).bind(database, TITLE_ONLY).run();
   // What the member does not see: 890 pages in a closed teamspace (200 with their own
   // permissions, shared with two other people each) and 100 private pages of the owner
   // (20 shared with someone).
@@ -73,7 +82,28 @@ beforeAll(async () => {
     ).bind(`t:${arsiv}`, owner.id, now),
     env.DB.prepare(`UPDATE meta SET value = CAST((SELECT MAX(seq) FROM changes) AS TEXT) WHERE key = 'seq'`),
   ]);
-  expect(await env.DB.prepare(`SELECT COUNT(*) AS n FROM pages WHERE kind <> 'row'`).first('n')).toBe(1000);
+  // A nested tree only the owner sees (a teamspace page, 49 children, 3 grandchildren each: 197
+  // pages, all but one under a page as in a real workspace), and a page with a child below one of
+  // the database's rows (spec §17: not in the sidebar).
+  nested = await createTeamspace(owner, 'İç içe', 'closed');
+  const top = await insertPage({ title: 'Kök', createdBy: owner.id, teamspace: nested });
+  const children = (parent: string, n: number, underRow: number) =>
+    env.DB.prepare(
+      `WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < ?2)
+       INSERT INTO pages (id, parent_id, parent_kind, space_kind, space_id, acl_id, title, search_title, search_body, created_by, created_at, edited_by, edited_at, under_row)
+       SELECT ${uuid}, p.id, 'page', p.space_kind, p.space_id, p.acl_id, 'Alt ' || i, 'alt ' || i, '', ?3, ?4, ?3, ?4, ?5 FROM n, pages p WHERE p.id = ?1`,
+    ).bind(parent, n, owner.id, now, underRow);
+  await children(top, 49, 0).run();
+  await env.DB.prepare(
+    `WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 3)
+     INSERT INTO pages (id, parent_id, parent_kind, space_kind, space_id, acl_id, title, search_title, search_body, created_by, created_at, edited_by, edited_at)
+     SELECT ${uuid}, c.id, 'page', c.space_kind, c.space_id, c.acl_id, 'Torun ' || i, 'torun ' || i, '', ?2, ?3, ?2, ?3 FROM n, pages c WHERE c.parent_id = ?1`,
+  ).bind(top, owner.id, now).run();
+  const aRow = (await env.DB.prepare(`SELECT id FROM pages WHERE parent_id = ? LIMIT 1`).bind(database).first<string>('id'))!;
+  await children(aRow, 1, 1).run();
+  const underRow = (await env.DB.prepare(`SELECT id FROM pages WHERE parent_id = ?`).bind(aRow).first<string>('id'))!;
+  await children(underRow, 1, 1).run();
+  expect(await env.DB.prepare(`SELECT COUNT(*) AS n FROM pages WHERE kind <> 'row'`).first('n')).toBe(1199);
 });
 
 describe('D1 rows read', () => {
@@ -95,10 +125,12 @@ describe('D1 rows read', () => {
     expect(r.body.pages.map((p: { id: string }) => p.id)).toContain(database);
     expect(r.body.pages.some((p: { kind: string }) => p.kind === 'row')).toBe(false);
     expect(r.rows).toBeLessThan(100);
-    // The owner sees 800 of them (not the 200 restricted to two others): still a few rows per page.
+    // The owner sees 997 of them (not the 200 restricted to two others, nor the 2 below a row),
+    // 197 of them nested: still a few rows per page, and no lookup per nested page (pages.under_row).
     const all = await rowsOf('/api/tree', owner);
-    expect(all.body.pages).toHaveLength(800);
+    expect(all.body.pages).toHaveLength(997);
     expect(all.rows).toBeLessThan(all.body.pages.length * 3);
+    // Measured (spec §12): member 74, owner 2,591. Looking the parent up per page read 2,791.
   });
 
   it('a poll that finds a new change reads the new rows, not the whole log or every grant', async () => {
@@ -110,3 +142,325 @@ describe('D1 rows read', () => {
     expect(r.rows).toBeLessThan(80);
   });
 });
+
+/** The Workspace DO's D1 work while `fn` runs (its env's DB swapped for a counting one). */
+async function inDo<T>(fn: (inst: Workspace) => Promise<T>) {
+  return runInDurableObject(env.WORKSPACE.get(env.WORKSPACE.idFromName('workspace')), async (inst: Workspace) => {
+    const holder = inst as unknown as { env: Env };
+    const real = holder.env;
+    const counted = countingDb(real.DB);
+    holder.env = { ...real, DB: counted.db };
+    try {
+      const value = await fn(inst);
+      return { value, read: counted.rowsRead(), written: counted.rowsWritten(), calls: counted.calls() };
+    } finally {
+      holder.env = real;
+    }
+  });
+}
+
+const schemaOf = async (db: string) => JSON.parse((await env.DB.prepare('SELECT schema FROM databases WHERE page_id = ?').bind(db).first<string>('schema'))!) as Schema;
+const ops = async (db: string, list: unknown[]) => {
+  const res = await send('PATCH', `/api/databases/${db}/schema`, owner, { ops: list });
+  expect(res.status, await res.clone().text()).toBe(200);
+  return ((await res.json()) as { schema: Schema }).schema;
+};
+const pid = (s: Schema, name: string) => s.properties.find((p) => p.name === name)!.id;
+
+describe('D1 rows of database queries (Plan 4 Task 7, spec §12)', () => {
+  const input = { page_size: 100, tz: 'Europe/Istanbul', locale: 'tr', week_start: 'monday' };
+  const caller = () => ({ id: member.id, role: member.role });
+
+  it('a cold query on the 500-row database reads ≤ 530 rows; a warm one ≤ 30', async () => {
+    // Cold: the database is read into the DO (its 500 rows, the relation edges, the account names).
+    const cold = await inDo(async (inst) => {
+      inst.cache.evict(database);
+      return inst.query(caller(), database, input, { level: 'edit' });
+    });
+    expect(cold.value.ok).toBe(true);
+    const answer = JSON.parse((cold.value as { value: string }).value) as { total: number; rows: unknown[]; next_cursor: string | null };
+    expect(answer.total).toBe(500);
+    expect(answer.rows).toHaveLength(100);
+    expect(answer.next_cursor).not.toBeNull();
+    const warm = await inDo((inst) => inst.query(caller(), database, input, { level: 'edit' }));
+    expect(warm.value.ok).toBe(true);
+    // Measured (spec §12): cold 513 read in 1 D1 call (the 500 rows, the database, the relation
+    // edges, the account names), warm 5 in 1 call (the version row and the database page; no row
+    // changed since). Nothing is written.
+    expect(cold.read).toBeLessThanOrEqual(530);
+    expect(warm.read).toBeLessThanOrEqual(30);
+    expect(warm.calls).toBe(1);
+    expect(cold.written + warm.written).toBe(0);
+  });
+
+  it('POST /api/databases/:id/query through the Worker: 2 D1 calls there (session, pageAccess) and 1 DO call', async () => {
+    const counting = countingDb(env.DB);
+    const ctx = createExecutionContext();
+    const res = await worker.fetch(
+      new Request(`${ORIGIN}/api/databases/${database}/query`, {
+        method: 'POST', headers: { cookie: member.cookie, 'content-type': 'application/json' }, body: JSON.stringify(input),
+      }),
+      { ...env, DB: counting.db } as never,
+      ctx,
+    );
+    await waitOnExecutionContext(ctx);
+    expect(res.status).toBe(200);
+    expect(((await res.json()) as { total: number }).total).toBe(500);
+    expect(counting.calls()).toBe(2);
+    // Measured (spec §12): 14 rows read in the Worker (session 3, pageAccess 11).
+    expect(counting.rowsRead()).toBeLessThanOrEqual(20);
+  });
+
+  it('database writes leave the polled sequence alone: the next poll stays idle; a tree change brings their rows along (P4-R83 I5)', async () => {
+    const since = await top();
+    const row = (await env.DB.prepare(`SELECT id FROM pages WHERE parent_id = ? AND kind = 'row' AND trashed_at IS NULL LIMIT 1`).bind(database).first<string>('id'))!;
+    const s = await ops(database, [{ op: 'add', property: { name: 'Sessiz', type: 'number' } }]);
+    const w = await send('PATCH', `/api/pages/${row}/properties`, owner, { values: { [pid(s, 'Sessiz')]: 3 } });
+    expect(w.status).toBe(200);
+    const made = await send('POST', `/api/databases/${database}/rows`, owner, { rows: [{ title: 'Sessiz satır' }] });
+    expect(made.status).toBe(201);
+    const fresh = ((await made.json()) as { rows: { id: string }[] }).rows[0]!.id;
+    expect((await send('DELETE', `/api/pages/${fresh}`, owner)).status).toBe(200);
+    expect((await send('POST', `/api/pages/${fresh}/restore`, owner, {})).status).toBe(200);
+    // Schema, value, row create, row trash and restore: the change rows are written, meta.seq stays.
+    expect(await top()).toBe(since);
+    expect(await env.DB.prepare('SELECT COUNT(*) AS n FROM changes WHERE seq > ?').bind(since).first<number>('n')).toBeGreaterThanOrEqual(5);
+    const idle = await rowsOf(`/api/changes?since=${since}`, member);
+    expect(idle.body).toMatchObject({ seq: since, changes: [] });
+    expect(idle.rows).toBeLessThanOrEqual(5);
+    // A change the sidebar shows moves it past them: the next poll reads them with it.
+    expect((await send('PATCH', `/api/pages/${database}`, owner, { title: 'Görevler 2' })).status).toBe(200);
+    const moved = await rowsOf(`/api/changes?since=${since}`, member);
+    const kinds = (moved.body.changes as { kind: string }[]).map((c) => c.kind);
+    expect(kinds).toContain('update');
+    expect(kinds).toEqual(expect.arrayContaining(['schema', 'row']));
+    expect(moved.body.seq).toBe(await top());
+    expect((await send('PATCH', `/api/pages/${database}`, owner, { title: 'Görevler' })).status).toBe(200);
+  });
+
+  it('the idle /api/changes poll still reads 5 rows', async () => {
+    const r = await rowsOf(`/api/changes?since=${await top()}`, member);
+    expect(r.body.changes).toEqual([]);
+    expect(r.rows).toBeLessThanOrEqual(5);
+  });
+});
+
+describe('D1 rows of database rows (Plan 4 Task 6, spec §12)', () => {
+  it('a row under a page without a databases row still inserts (the trigger’s COALESCE)', async () => {
+    const bare = await insertPage({ title: 'Çıplak', createdBy: owner.id, teamspace: genel });
+    await env.DB.prepare(`UPDATE pages SET kind = 'database' WHERE id = ?`).bind(bare).run();
+    const id = crypto.randomUUID();
+    await env.DB.prepare(
+      `INSERT INTO pages (id, parent_id, parent_kind, kind, space_kind, space_id, acl_id, title, search_title, search_body, created_by, created_at, edited_by, edited_at)
+       VALUES (?1, ?2, 'database', 'row', 'teamspace', ?3, ?4, 'r', 'r', '', ?5, 1, ?5, 1)`,
+    ).bind(id, bare, genel, `t:${genel}`, owner.id).run();
+    expect(await env.DB.prepare('SELECT dbv FROM pages WHERE id = ?').bind(id).first('dbv')).toBe(0);
+  });
+
+  it('a value write reads ≤ 70 rows and writes ≤ 12 rows (pages, indexes, change row; the trigger does not fire)', async () => {
+    const s = await ops(database, [{ op: 'add', property: { name: 'Puan', type: 'number' } }]);
+    const puan = pid(s, 'Puan');
+    const row = (await env.DB.prepare(`SELECT id FROM pages WHERE parent_id = ? AND title = 'Görev 7'`).bind(database).first<string>('id'))!;
+    const caller = { id: owner.id, role: owner.role };
+    // The first write reads the database into the DO (500 rows); the next one is warm.
+    const cold = await inDo((inst) => inst.writeValues(caller, row, { [puan]: 1 }));
+    expect(cold.value.ok).toBe(true);
+    const v = await env.DB.prepare('SELECT version FROM databases WHERE page_id = ?').bind(database).first<number>('version');
+    const warm = await inDo((inst) => inst.writeValues(caller, row, { [puan]: 2 }));
+    expect(warm.value.ok).toBe(true);
+    expect(await env.DB.prepare('SELECT version FROM databases WHERE page_id = ?').bind(database).first<number>('version')).toBe(v! + 1);
+    // Measured (spec §12): warm 62 read, 8 written, 2 D1 calls; cold (the 500 rows read into the
+    // DO) 568 read, 3 calls. The reads are mostly the permission rule, evaluated twice (the read and
+    // the write's guard, ~16 rows each for an owner in three teamspaces), and the change row (13).
+    // The written rows: the row and its pages_rows_dbv entry (4), the database row, the change row
+    // with its index and sqlite_sequence (3); meta.seq no longer (P4-R83 I5: before, 66 / 9).
+    expect(warm.read).toBeLessThanOrEqual(70);
+    expect(warm.written).toBeLessThanOrEqual(12);
+    expect(warm.calls).toBe(2);
+  });
+
+  it('creating 20 rows is 2 D1 calls in the Worker (identity, pageAccess) and 1 DO call', async () => {
+    const counting = countingDb(env.DB);
+    let doCalls = 0;
+    const ns = new Proxy(env.WORKSPACE, {
+      get(target, prop) {
+        if (prop === 'get') {
+          return (id: DurableObjectId) => new Proxy(target.get(id), {
+            get(stub, m) {
+              const v = Reflect.get(stub, m);
+              return typeof v === 'function' ? (...args: unknown[]) => (doCalls++, Reflect.apply(v as (...a: unknown[]) => unknown, stub, args)) : v;
+            },
+          });
+        }
+        const v = Reflect.get(target, prop);
+        return typeof v === 'function' ? v.bind(target) : v;
+      },
+    });
+    const ctx = createExecutionContext();
+    const res = await worker.fetch(
+      new Request(`${ORIGIN}/api/databases/${database}/rows`, {
+        method: 'POST', headers: { cookie: owner.cookie, 'content-type': 'application/json' },
+        body: JSON.stringify({ rows: Array.from({ length: 20 }, (_, i) => ({ title: `Toplu ${i}` })) }),
+      }),
+      { ...env, DB: counting.db, WORKSPACE: ns } as never,
+      ctx,
+    );
+    await waitOnExecutionContext(ctx);
+    expect(res.status).toBe(201);
+    expect(((await res.json()) as { rows: unknown[] }).rows).toHaveLength(20);
+    expect(counting.calls()).toBe(2);
+    expect(doCalls).toBe(1);
+  });
+
+  it('a rollup cascade into 500 rows writes one row per changed row plus ≤ 12 (P4-R20)', async () => {
+    // Projeler: one project; every task of the 500-row database relates to it and sums its budget.
+    const projeler = await insertPage({ title: 'Projeler', createdBy: owner.id, teamspace: genel });
+    await env.DB.batch([
+      env.DB.prepare(`UPDATE pages SET kind = 'database' WHERE id = ?`).bind(projeler),
+      env.DB.prepare(`INSERT INTO databases (page_id, schema) VALUES (?, ?)`).bind(projeler, TITLE_ONLY),
+    ]);
+    const sp = await ops(projeler, [{ op: 'add', property: { name: 'Bütçe', type: 'number' } }]);
+    const butce = pid(sp, 'Bütçe');
+    const created = await send('POST', `/api/databases/${projeler}/rows`, owner, { rows: [{ title: 'P', values: { [butce]: 1 } }] });
+    const project = ((await created.json()) as { rows: { id: string }[] }).rows[0]!.id;
+    const sg = await ops(database, [{ op: 'add', property: { name: 'Proje', type: 'relation', config: { target: projeler } } }]);
+    const proje = pid(sg, 'Proje');
+    await env.DB.prepare(`UPDATE pages SET props = json_set(COALESCE(props, '{}'), '$.' || ?2, json_array(?3)) WHERE parent_id = ?1 AND kind = 'row'`).bind(database, proje, project).run();
+    const sg2 = await ops(database, [{ op: 'add', property: { name: 'Bütçesi', type: 'rollup', config: { relation: proje, target: butce, function: 'sum' } } }]);
+    const rollupId = pid(sg2, 'Bütçesi');
+    const sample = async () => JSON.parse((await env.DB.prepare(`SELECT computed FROM pages WHERE parent_id = ? AND title = 'Görev 9'`).bind(database).first<string>('computed')) ?? '{}');
+    expect((await sample())[rollupId]).toEqual({ t: 'number', v: 1 });
+    // The log's top (meta.seq does not move for database writes, P4-R83 I5).
+    const seq = (await env.DB.prepare('SELECT MAX(seq) AS s FROM changes').first<number>('s'))!;
+    const cascade = await inDo((inst) => inst.writeValues({ id: owner.id, role: owner.role }, project, { [butce]: 2 }));
+    expect(cascade.value.ok).toBe(true);
+    expect((await sample())[rollupId]).toEqual({ t: 'number', v: 2 });
+    const rows = (await env.DB.prepare(`SELECT COUNT(*) AS n FROM pages WHERE parent_id = ? AND kind = 'row' AND trashed_at IS NULL`).bind(database).first<number>('n'))!;
+    const logged = await env.DB.prepare('SELECT page_id, kind FROM changes WHERE seq > ? ORDER BY seq').bind(seq).all();
+    expect(logged.results).toEqual([{ page_id: project, kind: 'row' }, { page_id: database, kind: 'computed' }]);
+    // Measured (spec §12): 520 rows (the fixture's 500 and the 20 created above) → 532 written, ~2,165
+    // read, 2 D1 calls. One write per computed row (`dbv` untouched, so no index entry); the fixed
+    // part is the written project row with its pages_rows_dbv entry (4), the two databases' versions
+    // (2), the 'row' and 'computed' change rows with their index and sqlite_sequence (5); meta.seq no
+    // longer (P4-R83 I5).
+    expect(cascade.written).toBeLessThanOrEqual(rows + 11);
+    expect(cascade.read).toBeLessThanOrEqual(5 * rows);
+  });
+
+  it('bypass writes, measured (P4-R19): trashing a 500-row database and one row-body D1 copy', async () => {
+    const other = await insertPage({ title: 'Çöpe gidecek', createdBy: owner.id, teamspace: genel });
+    await env.DB.batch([
+      env.DB.prepare(`UPDATE pages SET kind = 'database' WHERE id = ?`).bind(other),
+      env.DB.prepare(`INSERT INTO databases (page_id, schema) VALUES (?, ?)`).bind(other, TITLE_ONLY),
+      env.DB.prepare(
+        `WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 500)
+         INSERT INTO pages (id, parent_id, parent_kind, kind, space_kind, space_id, acl_id, title, search_title, search_body, created_by, created_at, edited_by, edited_at)
+         SELECT ${uuidSql}, ?1, 'database', 'row', 'teamspace', ?2, ?3, 'Satır ' || i, 'satir ' || i, '', ?4, ?5, ?4, ?5 FROM n`,
+      ).bind(other, genel, `t:${genel}`, owner.id, Date.now()),
+    ]);
+    // One row-body copy (rooms/flush.ts): a page's copy is 3 rows; a row's adds the trigger's 3.
+    const row = (await env.DB.prepare(`SELECT id FROM pages WHERE parent_id = ? LIMIT 1`).bind(other).first<string>('id'))!;
+    const copying = countingDb(env.DB);
+    await copying.db.batch(flushStatements(copying.db, row, [{ id: crypto.randomUUID(), type: 'paragraph', props: {}, content: [{ type: 'text', text: 'gövde', styles: {} }], children: [] }] as never, { lastEditAt: Date.now(), lastEditBy: owner.id } as never));
+    // Trash through the real Worker.
+    const counting = countingDb(env.DB);
+    const ctx = createExecutionContext();
+    const res = await worker.fetch(new Request(`${ORIGIN}/api/pages/${other}`, { method: 'DELETE', headers: { cookie: owner.cookie } }), { ...env, DB: counting.db } as never, ctx);
+    await waitOnExecutionContext(ctx);
+    expect(res.status).toBe(200);
+    // Recorded in spec §12 (± 10 %): 6 for the copy; 1,509 for the trash (per row: its trashed_at with
+    // its index and the pages_rows_dbv entry; one `row` change row for the database, P4-R83 I2; before,
+    // 3,506 with a change row per row and the trigger's 3).
+    expect(copying.rowsWritten()).toBe(6);
+    expect(counting.rowsWritten()).toBeGreaterThanOrEqual(Math.floor(TRASH_500 * 0.9));
+    expect(counting.rowsWritten()).toBeLessThanOrEqual(Math.ceil(TRASH_500 * 1.1));
+  });
+});
+
+/** Rows written by trashing a database with 500 rows (measured, spec §12). */
+const TRASH_500 = 1509;
+
+describe('Plan 1–3 subtree writers on a database’s rows (P4-R83 I2, spec §12)', () => {
+  /** A database at the top of the closed teamspace with `n` rows, inserted as the fixture's are. */
+  async function bigDb(n: number): Promise<string> {
+    const db = await insertPage({ title: `Büyük ${n}`, createdBy: owner.id, teamspace: arsiv });
+    await env.DB.batch([
+      env.DB.prepare(`UPDATE pages SET kind = 'database' WHERE id = ?`).bind(db),
+      env.DB.prepare(`INSERT INTO databases (page_id, schema) VALUES (?, ?)`).bind(db, TITLE_ONLY),
+      env.DB.prepare(
+        `WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < ?1)
+         INSERT INTO pages (id, parent_id, parent_kind, kind, space_kind, space_id, acl_id, title, search_title, search_body, created_by, created_at, edited_by, edited_at)
+         SELECT ${uuidSql}, ?2, 'database', 'row', 'teamspace', ?3, ?4, 'Satır ' || i, 'satir ' || i, '', ?5, ?6, ?5, ?6 FROM n`,
+      ).bind(n, db, arsiv, `t:${arsiv}`, owner.id, Date.now()),
+    ]);
+    return db;
+  }
+  /** Rows written and read by one request through the real Worker. */
+  async function measured(method: string, path: string, who: Who, body?: unknown) {
+    const counting = countingDb(env.DB);
+    const ctx = createExecutionContext();
+    const res = await worker.fetch(
+      new Request(ORIGIN + path, {
+        method, headers: { cookie: who.cookie, ...(body !== undefined ? { 'content-type': 'application/json' } : {}) }, body: body === undefined ? undefined : JSON.stringify(body),
+      }),
+      { ...env, DB: counting.db } as never,
+      ctx,
+    );
+    await waitOnExecutionContext(ctx);
+    expect(res.status, await res.clone().text()).toBe(200);
+    return { written: counting.rowsWritten(), read: counting.rowsRead() };
+  }
+  const version = async (db: string) => (await env.DB.prepare('SELECT version FROM databases WHERE page_id = ?').bind(db).first<number>('version'))!;
+  const total = async (db: string, who: Who) => {
+    const res = await send('POST', `/api/databases/${db}/query`, who, { page_size: 1, tz: 'Europe/Istanbul', locale: 'tr', week_start: 'monday' });
+    return res.status === 200 ? ((await res.json()) as { total: number }).total : res.status;
+  };
+  const rowChanges = async (since: number) =>
+    (await env.DB.prepare(`SELECT page_id, kind FROM changes WHERE seq > ? AND page_id IN (SELECT id FROM pages WHERE kind = 'row')`).bind(since).all()).results.length;
+
+  for (const n of [500, 3000]) {
+    it(`share, reset, move, trash and restore of a ${n}-row database move its version once each, keep the DO’s ACLs right and write ~3–4 rows a row`, async () => {
+      const db = await bigDb(n);
+      const guest = others[2]!;
+      // The DO holds the rows with the teamspace's ACL.
+      expect(await total(db, owner)).toBe(n);
+      expect(await total(db, guest)).toBe(404);
+      const out: Record<string, { written: number; read: number }> = {};
+      const steps: [string, string, string, unknown?][] = [
+        ['share', 'PUT', `/api/pages/${db}/share`, { principal: `u:${guest.id}`, level: 'view' }],
+        ['reset', 'POST', `/api/pages/${db}/share/reset`, {}],
+        ['move', 'POST', `/api/pages/${db}/move`, { parent: { kind: 'teamspace', id: genel } }],
+        ['trash', 'DELETE', `/api/pages/${db}`],
+        ['restore', 'POST', `/api/pages/${db}/restore`, {}],
+      ];
+      const seq = await top();
+      for (const [name, method, path, body] of steps) {
+        const v = await version(db);
+        out[name] = await measured(method, path, owner, body);
+        // One version for the whole subtree, not one per row (the 0018 trigger stays off).
+        expect(await version(db), name).toBe(v + 1);
+        if (name === 'share') expect(await total(db, guest)).toBe(n);
+        if (name === 'reset') expect(await total(db, guest)).toBe(404);
+        // Moved into the open teamspace: everyone there reads every row (the DO re-read their ACLs).
+        if (name === 'move') expect(await total(db, guest)).toBe(n);
+        if (name === 'restore') expect(await total(db, owner)).toBe(n);
+      }
+      // No change row per row: one `row` row on the database per write.
+      expect(await rowChanges(seq)).toBe(0);
+      expect((await env.DB.prepare(`SELECT COUNT(*) AS n FROM changes WHERE seq > ? AND page_id = ? AND kind = 'row'`).bind(seq, db).first<number>('n'))).toBe(5);
+      const recorded = n === 500 ? SUBTREE_500 : SUBTREE_3000;
+      for (const [name, v] of Object.entries(out)) {
+        const r = recorded[name as keyof typeof recorded];
+        expect(v.written, name).toBeLessThanOrEqual(Math.ceil(r.written * 1.1));
+        expect(v.read, name).toBeLessThanOrEqual(Math.ceil(r.read * 1.1));
+      }
+    }, 60_000);
+  }
+});
+
+/** Rows written by each subtree writer on a 500- and a 3,000-row database (measured, spec §12, P4-R83 I2). */
+// Before (the trigger per row, one change row per row): 500 rows wrote 2,523 / 2,520 / 5,013 / 3,506 /
+// 3,507; 3,000 rows 15,023 / 15,020 / 30,013 / 21,006 / 21,007, and a planner trap read 15 M / 15 M /
+// 25 M / 56 k / 18 M rows (an automatic index on the walk); now ~15–42 reads a row.
+const SUBTREE_500 = { share: { written: 1527, read: 7600 }, reset: { written: 1524, read: 8608 }, move: { written: 2016, read: 24079 }, trash: { written: 1509, read: 10267 }, restore: { written: 1510, read: 8640 } };
+const SUBTREE_3000 = { share: { written: 9027, read: 45100 }, reset: { written: 9024, read: 51108 }, move: { written: 12016, read: 127581 }, trash: { written: 9009, read: 53268 }, restore: { written: 9010, read: 51140 } };

@@ -78,6 +78,13 @@ export function useUnsynced(pageId: string | null): boolean {
   return hasUnsynced(pageId);
 }
 
+/** Other unsynced work the window close asks about (database cell writes in flight, P4-R38). */
+const unloadChecks = new Set<() => boolean>();
+export function addUnloadCheck(check: () => boolean): () => void {
+  unloadChecks.add(check);
+  return () => unloadChecks.delete(check);
+}
+
 /**
  * The window (or the desktop app) asks before closing while any edit is unsynced: the browser
  * shows its own prompt; Electron emits `will-prevent-unload`, where the app asks (desktop main.js).
@@ -86,7 +93,7 @@ export function useUnsynced(pageId: string | null): boolean {
  * the next start sends them (N1).
  */
 export function onBeforeUnload(e: BeforeUnloadEvent) {
-  if (pages.size === 0) return;
+  if (pages.size === 0 && ![...unloadChecks].some((check) => check())) return;
   const desktop = typeof window === 'undefined' ? undefined : window.ernationDesktop;
   if (desktop && desktop.leaveGuard !== true) return;
   e.preventDefault();
