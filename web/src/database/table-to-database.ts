@@ -1,4 +1,4 @@
-import { fillParams, type InlineContent, type TableContent } from '@ernation/shared';
+import type { InlineContent, TableContent } from '@ernation/shared';
 import type { Messages } from '../i18n/tr';
 
 // "Veritabanına dönüştür" on a simple table (Plan 5 Task 10, F14; Notion "Turn into database"):
@@ -15,12 +15,12 @@ export const IMPORT_CHUNK = 200;
 /** Rows a table may have to become a database (below its header row). */
 export const MAX_TABLE_ROWS = 1000;
 
-/** A table over MAX_TABLE_ROWS rows: shown through errorText like the server's errors. */
+/** A table over MAX_TABLE_ROWS rows (`table_too_large_for_database`, checked here before anything is sent). */
 export class TableTooLarge extends Error {
   readonly code = 'table_too_large_for_database';
   readonly params = { max: MAX_TABLE_ROWS };
   constructor(m: Messages) {
-    super(fillParams(m.errors.table_too_large_for_database, { max: MAX_TABLE_ROWS }));
+    super(m.database.inline.tooLarge(MAX_TABLE_ROWS));
   }
 }
 

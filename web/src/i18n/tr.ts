@@ -781,6 +781,8 @@ export const tr = {
       converting: (done: number, total: number) => `Tablo veritabanına çevriliyor… (${done}/${total})`,
       convertFailed: 'Tablo çevrilemedi; tablo yerinde kaldı.',
       column: (n: number) => `Sütun ${n}`,
+      /** `table_too_large_for_database`: checked in the browser before anything is sent (the error table holds only the Worker's codes). */
+      tooLarge: (max: number) => `Tablo veritabanına çevrilemeyecek kadar büyük (en çok ${max} satır).`,
       loading: 'Veritabanı yükleniyor…',
     },
     addRow: 'Yeni',
