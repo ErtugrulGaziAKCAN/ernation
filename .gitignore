@@ -13,3 +13,4 @@ e2e/.sweep/
 e2e/.results-sweep/
 desktop/dist/
 desktop/node_modules/
+tools/backup/.tmp/

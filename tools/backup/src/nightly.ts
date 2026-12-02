@@ -1,0 +1,360 @@
+// One nightly backup run: D1 through the backup door, the change-log chain, new history items, new files
+// and lagging rooms, each sealed with age and uploaded as a part to `parca-<date>`; then `d1.tar.gz.age` and
+// the plain `manifest.json.gz` to `gece-<date>` last, so a `gece` set exists only when its night is whole.
+import { createHash } from 'node:crypto';
+import { createReadStream, createWriteStream } from 'node:fs';
+import { mkdir, open, readFile, rm, writeFile } from 'node:fs/promises';
+import { join } from 'node:path';
+import { pipeline } from 'node:stream/promises';
+import { createGzip, gunzipSync, gzipSync } from 'node:zlib';
+import { manifestSchema, type Asset, type Cell, type Manifest, type SegmentItem } from '@ernation/shared';
+import { encryptFile, tar, tarGz } from './crypt';
+import { cellIndex, dumpIds, dumpRows, dumpTable, fetchById, NdjsonWriter, type IdItem } from './dump';
+import { migrationHashes } from './migrations';
+import type { BackupStore, SetInfo } from './store/types';
+import type { CatalogTable, Target } from './target';
+
+/** A part stays under 1.9 GiB (a GitHub release asset holds at most 2 GiB). */
+export const PART_LIMIT_BYTES = Math.floor(1.9 * 1024 ** 3);
+
+export type NightlyContext = {
+  target: Target;
+  store: BackupStore;
+  recipients: string[];
+  previous: Manifest | null;
+  now: number;
+  tmp: string;
+  repoDir: string;
+  log(line: string): void;
+  /** Names of previous parts to re-pack: their live items and files are fetched again into new parts. */
+  compact?: (m: Manifest) => string[];
+};
+
+export class BackupError extends Error {
+  readonly code: string;
+  constructor(code: string) {
+    super(code);
+    this.name = 'BackupError';
+    this.code = code;
+  }
+}
+
+/** Table names, file ids and page ids become file names inside the parts. */
+const SAFE_NAME = /^[A-Za-z0-9_-]+$/;
+const CODE = /^[a-z][a-z0-9_]*$/;
+
+type FileEntry = Manifest['files'][number];
+type SegmentPart = Manifest['segments'][number]['parts'][number];
+type FileRow = { id: string; page_id: string; size: number };
+
+export async function nightly(ctx: NightlyContext): Promise<Manifest> {
+  const started = performance.now();
+  const { target, store, previous } = ctx;
+  let rowsRead = 0;
+  try {
+    await mkdir(ctx.tmp, { recursive: true });
+    const sets = await store.listSets();
+    const id = nightSetId(ctx.now, sets);
+    const tag = id.slice('gece-'.length);
+    const partSet = `parca-${tag}`;
+    const compact = new Set(previous && ctx.compact ? ctx.compact(previous) : []);
+
+    /** Encrypts a local file, uploads it as a part and removes the local copies. */
+    const seal = async (file: string, name: string): Promise<Asset> => {
+      const sealed = `${file}.age`;
+      await encryptFile(file, sealed, ctx.recipients);
+      const asset = await store.put(partSet, name, sealed);
+      await rm(file, { force: true });
+      await rm(sealed, { force: true });
+      ctx.log(`yüklendi: ${partSet}/${name} (${asset.bytes} bayt)`);
+      return asset;
+    };
+
+    // 1. Catalog, full tables and the segment tables' live ids → d1.tar.gz.age.
+    const catalog = await target.catalog();
+    const migrations = await migrationHashes(catalog.migrations, ctx.repoDir);
+    ctx.log(`katalog: ${catalog.tables.length} tablo, şema ${catalog.schema_version}, ${migrations.length} göç`);
+    const d1Root = join(ctx.tmp, 'd1');
+    await mkdir(join(d1Root, 'd1'), { recursive: true });
+    const tables: Manifest['tables'] = [];
+    const live = new Map<string, IdItem[]>();
+    const fileRows: FileRow[] = [];
+    for (const table of catalog.tables) {
+      if (table.kind !== 'full' && table.kind !== 'segment') continue;
+      if (!SAFE_NAME.test(table.name)) throw new BackupError('table_name_invalid');
+      if (table.kind === 'full') {
+        const onRow = table.name === 'files' ? fileRowReader(table, fileRows) : undefined;
+        const dumped = await dumpTable(target, table, join(d1Root, 'd1', `${table.name}.ndjson`), onRow);
+        tables.push({ name: table.name, kind: 'full', rows: dumped.rows, plain_sha256: dumped.plain_sha256 });
+        rowsRead += dumped.rows;
+      } else {
+        const { items, sha256 } = await dumpIds(target, table, join(d1Root, 'd1', `${table.name}.ids`));
+        live.set(table.name, items);
+        tables.push({ name: table.name, kind: 'segment', rows: items.length, plain_sha256: sha256 });
+      }
+    }
+    const d1Plain = join(ctx.tmp, 'd1.tar.gz');
+    const d1Sealed = `${d1Plain}.age`;
+    await tarGz(d1Root, d1Plain);
+    await rm(d1Root, { recursive: true, force: true });
+    await encryptFile(d1Plain, d1Sealed, ctx.recipients);
+    await rm(d1Plain, { force: true });
+    ctx.log(`d1: ${tables.length} tablo, ${rowsRead} satır`);
+
+    // 2. Append tables: the chain of the current epoch continues after `through`; a new epoch starts a new chain.
+    const appends: Manifest['appends'] = [];
+    for (const table of catalog.tables.filter((t) => t.kind === 'append')) {
+      if (!SAFE_NAME.test(table.name)) throw new BackupError('table_name_invalid');
+      const chain = previous?.epoch === catalog.epoch ? previous.appends.find((a) => a.table === table.name) : undefined;
+      const parts = chain ? [...chain.parts] : [];
+      const out = new NdjsonWriter(join(ctx.tmp, `${table.name}.ndjson`));
+      const { last } = await dumpRows(target, table, out, chain ? { after: chain.through } : {});
+      const written = await out.close();
+      if (last !== null && typeof last !== 'number') throw new BackupError('append_cursor_invalid');
+      const through = last ?? chain?.through ?? 0;
+      if (written.rows > 0) {
+        const name = `${table.name}-${catalog.epoch.slice(0, 8)}-${parts.length + 1}.ndjson.gz.age`;
+        const gz = `${out.path}.gz`;
+        await gzipFile(out.path, gz);
+        parts.push(await seal(gz, name));
+      }
+      await rm(out.path, { force: true });
+      appends.push({ table: table.name, epoch: catalog.epoch, through, parts });
+      tables.push({ name: table.name, kind: 'append', rows: written.rows, plain_sha256: written.sha256 });
+      rowsRead += written.rows;
+      ctx.log(`${table.name}: ${chain ? 'zincir sürüyor' : 'yeni zincir'}, ${written.rows} yeni satır`);
+    }
+
+    // 3. Segment tables: live items no kept previous part holds (same id, at and bytes), fetched by id.
+    const segments: Manifest['segments'] = [];
+    for (const table of catalog.tables.filter((t) => t.kind === 'segment')) {
+      const items = live.get(table.name) ?? [];
+      const kept = (previous?.segments.find((s) => s.table === table.name)?.parts ?? []).filter((p) => !compact.has(p.name));
+      const have = new Set(kept.flatMap((p) => p.items.map(([itemId, at, bytes]) => itemKey(itemId, at, bytes))));
+      const wanted = new Map(items.filter(([itemId, bytes, at]) => !have.has(itemKey(itemId, at, bytes))).map((i) => [i[0], i]));
+      const idAt = cellIndex(table, table.key?.[0] ?? '');
+      const parts: SegmentPart[] = [...kept];
+      let writer: NdjsonWriter | null = null;
+      let partItems: SegmentItem[] = [];
+      let fetched = 0;
+      const finish = async () => {
+        if (!writer) return;
+        const { bytes } = await writer.close();
+        const name = `${table.name}-${tag}-${parts.length - kept.length + 1}.ndjson.gz.age`;
+        const gz = `${writer.path}.gz`;
+        await gzipFile(writer.path, gz);
+        await rm(writer.path, { force: true });
+        parts.push({ ...(await seal(gz, name)), items: partItems, total_bytes: bytes });
+        writer = null;
+        partItems = [];
+      };
+      await fetchById(target, table, [...wanted.keys()], async (row) => {
+        const item = wanted.get(String(row[idAt]));
+        if (!item) return;
+        const size = Buffer.byteLength(JSON.stringify(row)) + 1;
+        if (writer && writer.bytes + size > PART_LIMIT_BYTES) await finish();
+        writer ??= new NdjsonWriter(join(ctx.tmp, `${table.name}-${parts.length + 1}.ndjson`));
+        await writer.write([row]);
+        partItems.push([item[0], item[2], item[1]]);
+        fetched++;
+      });
+      await finish();
+      rowsRead += fetched;
+      segments.push({ table: table.name, parts });
+      ctx.log(`${table.name}: ${items.length} canlı öğe, ${fetched} yeni öğe alındı`);
+    }
+
+    // 4. Files: rows of the files table no kept previous part holds, downloaded into tar parts.
+    const keptFileParts = (previous?.file_parts ?? []).filter((p) => !compact.has(p.name));
+    const keptPartNames = new Set(keptFileParts.map((p) => p.name));
+    const liveFileIds = new Set(fileRows.map((f) => f.id));
+    const files: FileEntry[] = (previous?.files ?? []).filter((f) => keptPartNames.has(f.part) && liveFileIds.has(f.id));
+    const haveFiles = new Set(files.map((f) => f.id));
+    const fileParts: Manifest['file_parts'] = [...keptFileParts];
+    const dangling: string[] = [];
+    let filesDir: string | null = null;
+    let pendingFiles: Omit<FileEntry, 'part'>[] = [];
+    let partBytes = 0;
+    const finishFiles = async () => {
+      if (!filesDir) return;
+      const n = fileParts.length - keptFileParts.length + 1;
+      const name = `files-${tag}-${n}.tar.age`;
+      const tarFile = join(ctx.tmp, `files-${n}.tar`);
+      await tar(filesDir, tarFile);
+      await rm(filesDir, { recursive: true, force: true });
+      fileParts.push({ ...(await seal(tarFile, name)), total_bytes: partBytes });
+      files.push(...pendingFiles.map((f) => ({ ...f, part: name })));
+      filesDir = null;
+      pendingFiles = [];
+      partBytes = 0;
+    };
+    const newFiles = fileRows.filter((f) => !haveFiles.has(f.id)).sort((a, b) => compare(a.id, b.id));
+    for (const row of newFiles) {
+      if (!SAFE_NAME.test(row.id)) throw new BackupError('file_id_invalid');
+      if (filesDir && partBytes + row.size > PART_LIMIT_BYTES) await finishFiles();
+      const res = await target.file(row.id);
+      if (!res) {
+        dangling.push(row.id);
+        continue;
+      }
+      if (!filesDir) {
+        filesDir = join(ctx.tmp, `files-${fileParts.length - keptFileParts.length + 1}`);
+        await mkdir(filesDir, { recursive: true });
+      }
+      const saved = await saveBody(res, join(filesDir, row.id));
+      if (saved.bytes !== row.size) throw new BackupError('file_size_mismatch');
+      pendingFiles.push({ id: row.id, page_id: row.page_id, size: row.size, sha256: saved.sha256 });
+      partBytes += saved.bytes;
+    }
+    await finishFiles();
+    files.sort((a, b) => compare(a.id, b.id));
+    ctx.log(`dosyalar: ${liveFileIds.size} canlı, ${newFiles.length - dangling.length} yeni, ${dangling.length} kayıp`);
+
+    // 5. Rooms whose D1 copy lags: their whole state, every night.
+    const rooms: NonNullable<Manifest['rooms']> = [];
+    let roomsPart: Asset | null = null;
+    const lagging = (await target.rooms()).sort((a, b) => compare(a.page_id, b.page_id));
+    if (lagging.length > 0) {
+      const roomsDir = join(ctx.tmp, 'rooms');
+      await mkdir(roomsDir, { recursive: true });
+      for (const room of lagging) {
+        if (!SAFE_NAME.test(room.page_id)) throw new BackupError('room_id_invalid');
+        const state = await target.roomState(room.page_id);
+        if (!state) continue;
+        await writeFile(join(roomsDir, room.page_id), state);
+        rooms.push({ page_id: room.page_id, sha256: createHash('sha256').update(state).digest('hex') });
+      }
+      if (rooms.length > 0) {
+        const tarFile = join(ctx.tmp, 'rooms.tar');
+        await tar(roomsDir, tarFile);
+        roomsPart = await seal(tarFile, 'rooms.tar.age');
+      }
+      await rm(roomsDir, { recursive: true, force: true });
+    }
+    ctx.log(`odalar: ${lagging.length} geride, ${rooms.length} durum alındı`);
+
+    // 6. The night's set, last: d1, then the manifest.
+    const d1 = await store.put(id, 'd1.tar.gz.age', d1Sealed);
+    ctx.log(`yüklendi: ${id}/d1.tar.gz.age (${d1.bytes} bayt)`);
+    const manifest = manifestSchema.parse({
+      v: 1,
+      id,
+      created_at: ctx.now,
+      origin: target.origin,
+      epoch: catalog.epoch,
+      schema_version: catalog.schema_version,
+      migrations,
+      store_sets: sets.length,
+      d1,
+      tables,
+      appends,
+      segments,
+      files,
+      file_parts: fileParts,
+      rooms,
+      rooms_part: roomsPart,
+      dangling: { files: dangling.sort(compare) },
+      stats: {
+        requests: target.requests,
+        rows: rowsRead,
+        seconds: Math.round((performance.now() - started) / 100) / 10,
+        first_night: previous === null,
+      },
+    } satisfies Manifest);
+    const manifestFile = join(ctx.tmp, 'manifest.json.gz');
+    await writeFile(manifestFile, gzipSync(JSON.stringify(manifest)));
+    await store.put(id, 'manifest.json.gz', manifestFile);
+    ctx.log(`yüklendi: ${id}/manifest.json.gz`);
+    await target.report({ ok: true, id, created_at: manifest.created_at, stats: manifest.stats });
+    return manifest;
+  } catch (e) {
+    const code = errorCode(e);
+    ctx.log(`yedek başarısız: ${code}`);
+    try {
+      await target.report({ ok: false, code });
+    } catch {
+      // The door is down too; the Worker's staleness alert covers a night with no report.
+    }
+    throw e;
+  } finally {
+    await rm(ctx.tmp, { recursive: true, force: true });
+  }
+}
+
+/** The newest complete night's manifest in the store (a `gece` set with its manifest), or null. */
+export async function loadPrevious(store: BackupStore, tmp: string): Promise<Manifest | null> {
+  const nights = (await store.listSets())
+    .filter((s) => s.assets.some((a) => a.name === 'manifest.json.gz'))
+    .map((s) => ({ s, order: nightOrder(s.name) }))
+    .filter((n): n is { s: SetInfo; order: [string, number] } => n.order !== null)
+    .sort((a, b) => compare(b.order[0], a.order[0]) || b.order[1] - a.order[1]);
+  const newest = nights[0];
+  if (!newest) return null;
+  await mkdir(tmp, { recursive: true });
+  const file = join(tmp, `previous-${newest.s.name}.json.gz`);
+  try {
+    await store.get(newest.s.name, 'manifest.json.gz', file);
+    return manifestSchema.parse(JSON.parse(gunzipSync(await readFile(file)).toString('utf8')));
+  } finally {
+    await rm(file, { force: true });
+  }
+}
+
+/** `gece-<date>`, or `gece-<date>-<n>` when that night (or its parts) already has a set. */
+export function nightSetId(now: number, sets: SetInfo[]): string {
+  const date = new Date(now).toISOString().slice(0, 10);
+  const taken = new Set(sets.map((s) => s.name));
+  for (let n = 1; ; n++) {
+    const tag = n === 1 ? date : `${date}-${n}`;
+    if (!taken.has(`gece-${tag}`) && !taken.has(`parca-${tag}`)) return `gece-${tag}`;
+  }
+}
+
+function nightOrder(name: string): [string, number] | null {
+  const m = /^gece-(\d{4}-\d{2}-\d{2})(?:-(\d+))?$/.exec(name);
+  return m ? [m[1]!, m[2] ? Number(m[2]) : 1] : null;
+}
+
+function fileRowReader(table: CatalogTable, out: FileRow[]): (row: Cell[]) => void {
+  const at = { id: cellIndex(table, 'id'), page: cellIndex(table, 'page_id'), size: cellIndex(table, 'size') };
+  return (row) => {
+    const size = row[at.size];
+    if (typeof size !== 'number') throw new BackupError('file_size_mismatch');
+    out.push({ id: String(row[at.id]), page_id: row[at.page] === null ? '' : String(row[at.page]), size });
+  };
+}
+
+function itemKey(id: string, at: number, bytes: number): string {
+  return `${id}\u0000${at}\u0000${bytes}`;
+}
+
+function compare(a: string, b: string): number {
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+
+async function gzipFile(src: string, dst: string): Promise<void> {
+  await pipeline(createReadStream(src), createGzip(), createWriteStream(dst));
+}
+
+async function saveBody(res: Response, file: string): Promise<{ bytes: number; sha256: string }> {
+  const hash = createHash('sha256');
+  let bytes = 0;
+  const fh = await open(file, 'w');
+  try {
+    if (res.body) {
+      for await (const chunk of res.body) {
+        hash.update(chunk);
+        bytes += chunk.length;
+        await fh.write(chunk);
+      }
+    }
+  } finally {
+    await fh.close();
+  }
+  return { bytes, sha256: hash.digest('hex') };
+}
+
+function errorCode(e: unknown): string {
+  const code = (e as { code?: unknown } | null)?.code;
+  return typeof code === 'string' && CODE.test(code) ? code : 'backup_failed';
+}

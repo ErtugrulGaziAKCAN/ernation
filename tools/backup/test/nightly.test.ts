@@ -1,0 +1,346 @@
+import { execFileSync } from 'node:child_process';
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
+import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { gunzipSync } from 'node:zlib';
+import { manifestSchema, type Asset, type Manifest } from '@ernation/shared';
+import { afterEach, beforeEach, expect, it } from 'vitest';
+import { decryptFile, untar, untarGz } from '../src/crypt';
+import { nightly, type NightlyContext } from '../src/nightly';
+import { DirStore } from '../src/store/dir';
+import type { BackupStore } from '../src/store/types';
+import { Target } from '../src/target';
+import { describeAge, testKeyPair } from './helpers/age';
+import { FAKE_KEY, FAKE_ORIGIN, FakeTarget } from './fake-target';
+
+const TMP_ROOT = fileURLToPath(new URL('../.tmp/', import.meta.url));
+const DAY = 86_400_000;
+const NIGHT_1 = Date.UTC(2026, 11, 2, 3, 0);
+const MIGRATIONS = { '0001_init.sql': 'CREATE TABLE pages (rid INTEGER PRIMARY KEY);\n', '0002_pages.sql': 'ALTER TABLE pages ADD COLUMN title TEXT;\n' };
+
+/** A DirStore that records every put in order. */
+class RecordingStore implements BackupStore {
+  readonly puts: string[] = [];
+  readonly inner: DirStore;
+  constructor(root: string) {
+    this.inner = new DirStore(root);
+  }
+  listSets() {
+    return this.inner.listSets();
+  }
+  async put(set: string, name: string, file: string) {
+    this.puts.push(`${set}/${name}`);
+    return this.inner.put(set, name, file);
+  }
+  get(set: string, name: string, toFile: string) {
+    return this.inner.get(set, name, toFile);
+  }
+  deleteSet(set: string) {
+    return this.inner.deleteSet(set);
+  }
+}
+
+describeAge('nightly', () => {
+  let dir: string;
+  let fake: FakeTarget;
+  let store: RecordingStore;
+  let keys: { identity: string; recipient: string };
+  let log: string[];
+  let markers: string[];
+  let sleeps: number[];
+  let pageCount: number;
+
+  const marker = (kind: string) => {
+    const m = `MARK${kind}${randomBytes(6).toString('hex')}`;
+    markers.push(m);
+    return m;
+  };
+
+  const addPages = (n: number) => {
+    for (let i = 0; i < n; i++) {
+      pageCount++;
+      const id = `page-${String(pageCount).padStart(4, '0')}`;
+      fake.db.prepare('INSERT INTO pages (rid, id, title, content_md, edited_at) VALUES (?, ?, ?, ?, ?)').run(pageCount, id, marker('title'), marker('body'), 1_000 + pageCount);
+      fake.db.prepare('INSERT INTO changes (page_id, kind, at) VALUES (?, ?, ?)').run(id, 'create', 1_000 + pageCount);
+    }
+  };
+  const addVersion = (id: string, at: number) => {
+    const snapshot = Buffer.concat([Buffer.from(marker('snap')), randomBytes(200)]);
+    fake.db.prepare('INSERT INTO history (id, page_id, at, snapshot, bytes) VALUES (?, ?, ?, ?, ?)').run(id, 'page-0001', at, snapshot, snapshot.length);
+  };
+  const addFile = (withBytes = true) => {
+    const id = randomUUID();
+    const bytes = Buffer.concat([Buffer.from(marker('file')), randomBytes(5_000)]);
+    fake.db.prepare('INSERT INTO files (id, page_id, name, mime, size) VALUES (?, ?, ?, ?, ?)').run(id, 'page-0001', `${marker('name')}.png`, 'image/png', bytes.length);
+    if (withBytes) fake.files.set(id, bytes);
+    return { id, bytes };
+  };
+
+  const ctx = (previous: Manifest | null, now: number, extra: Partial<NightlyContext> = {}): NightlyContext => ({
+    target: new Target(FAKE_ORIGIN, FAKE_KEY, fake.fetch, { sleep: async (ms) => void sleeps.push(ms) }),
+    store,
+    recipients: [keys.recipient],
+    previous,
+    now,
+    tmp: join(dir, 'night'),
+    repoDir: join(dir, 'repo'),
+    log: (line) => void log.push(line),
+    ...extra,
+  });
+
+  /** Decrypts one stored asset into a fresh folder and returns the plain file's path. */
+  const open = async (asset: Asset): Promise<string> => {
+    const out = await mkdtemp(join(dir, 'open-'));
+    const plain = join(out, asset.name.replace(/\.age$/, ''));
+    await decryptFile(join(dir, 'store', asset.set, asset.name), plain, keys.identity);
+    return plain;
+  };
+  const ndjson = async (asset: Asset): Promise<unknown[][]> =>
+    gunzipSync(await readFile(await open(asset)))
+      .toString('utf8')
+      .split('\n')
+      .filter(Boolean)
+      .map((l) => JSON.parse(l) as unknown[]);
+  const d1Files = async (asset: Asset): Promise<string> => {
+    const out = await mkdtemp(join(dir, 'd1-'));
+    await untarGz(await open(asset), out);
+    return join(out, 'd1');
+  };
+  const storedManifest = async (id: string): Promise<Manifest> =>
+    manifestSchema.parse(JSON.parse(gunzipSync(await readFile(join(dir, 'store', id, 'manifest.json.gz'))).toString('utf8')));
+
+  beforeEach(async () => {
+    await mkdir(TMP_ROOT, { recursive: true });
+    dir = await mkdtemp(join(TMP_ROOT, 'nightly-'));
+    keys = await testKeyPair(dir);
+    store = new RecordingStore(join(dir, 'store'));
+    await mkdir(join(dir, 'repo', 'worker', 'migrations'), { recursive: true });
+    for (const [name, sql] of Object.entries(MIGRATIONS)) await writeFile(join(dir, 'repo', 'worker', 'migrations', name), sql);
+    fake = new FakeTarget();
+    log = [];
+    markers = [];
+    sleeps = [];
+    pageCount = 0;
+    addPages(5);
+    addVersion('h-001', 10);
+    addVersion('h-002', 20);
+    addVersion('h-003', 30);
+    addFile();
+    addFile();
+  });
+  afterEach(async () => {
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  it('a first night stores d1, one changes part, one history part, one files part and the manifest last', async () => {
+    const m = await nightly(ctx(null, NIGHT_1));
+    const e8 = fake.epoch.slice(0, 8);
+    expect(store.puts).toEqual([
+      `parca-2026-12-02/changes-${e8}-1.ndjson.gz.age`,
+      'parca-2026-12-02/history-2026-12-02-1.ndjson.gz.age',
+      'parca-2026-12-02/files-2026-12-02-1.tar.age',
+      'gece-2026-12-02/d1.tar.gz.age',
+      'gece-2026-12-02/manifest.json.gz',
+    ]);
+    expect(m.id).toBe('gece-2026-12-02');
+    expect(m.stats.first_night).toBe(true);
+    expect(m.store_sets).toBe(0);
+    expect(m.appends).toEqual([{ table: 'changes', epoch: fake.epoch, through: 5, parts: [expect.objectContaining({ name: `changes-${e8}-1.ndjson.gz.age` })] }]);
+    expect(m.segments[0]!.parts[0]!.items.map((i) => i[0])).toEqual(['h-001', 'h-002', 'h-003']);
+    expect(m.files).toHaveLength(2);
+    expect(m.rooms).toEqual([]);
+    expect(m.rooms_part).toBeNull();
+    expect(await storedManifest(m.id)).toEqual(m);
+    // Each asset's recorded hash is of the stored ciphertext.
+    const stored = await readFile(join(dir, 'store', m.d1.set, m.d1.name));
+    expect(m.d1.sha256).toBe(createHash('sha256').update(stored).digest('hex'));
+    expect(fake.reports).toEqual([{ ok: true, id: m.id, created_at: NIGHT_1, stats: m.stats }]);
+    // The run's temporary folder is gone.
+    await expect(readdir(join(dir, 'night'))).rejects.toMatchObject({ code: 'ENOENT' });
+  });
+
+  it('a second night after 3 new pages, 2 new versions and 1 new file uploads only a changes part with the new rows, a history part with 2 items and a files part with 1 file', async () => {
+    const first = await nightly(ctx(null, NIGHT_1));
+    addPages(3);
+    addVersion('h-004', 40);
+    addVersion('h-005', 50);
+    const added = addFile();
+    store.puts.length = 0;
+
+    const m = await nightly(ctx(first, NIGHT_1 + DAY));
+    const e8 = fake.epoch.slice(0, 8);
+    expect(store.puts).toEqual([
+      `parca-2026-12-03/changes-${e8}-2.ndjson.gz.age`,
+      'parca-2026-12-03/history-2026-12-03-1.ndjson.gz.age',
+      'parca-2026-12-03/files-2026-12-03-1.tar.age',
+      'gece-2026-12-03/d1.tar.gz.age',
+      'gece-2026-12-03/manifest.json.gz',
+    ]);
+    expect(m.stats.first_night).toBe(false);
+    expect(m.store_sets).toBe(2);
+    const chain = m.appends[0]!;
+    expect(chain.through).toBe(8);
+    expect(chain.parts.map((p) => p.name)).toEqual([`changes-${e8}-1.ndjson.gz.age`, `changes-${e8}-2.ndjson.gz.age`]);
+    expect(chain.parts[0]).toEqual(first.appends[0]!.parts[0]);
+    expect((await ndjson(chain.parts[1]!)).map((r) => r[0])).toEqual([6, 7, 8]);
+    expect(m.tables.find((t) => t.name === 'changes')!.rows).toBe(3);
+
+    const history = m.segments[0]!.parts;
+    expect(history).toHaveLength(2);
+    expect(history[1]!.items).toEqual([
+      ['h-004', 40, expect.any(Number)],
+      ['h-005', 50, expect.any(Number)],
+    ]);
+    expect((await ndjson(history[1]!)).map((r) => r[0])).toEqual(['h-004', 'h-005']);
+
+    expect(m.file_parts).toHaveLength(2);
+    const newFiles = m.files.filter((f) => f.part === m.file_parts[1]!.name);
+    expect(newFiles).toEqual([{ id: added.id, page_id: 'page-0001', size: added.bytes.length, sha256: createHash('sha256').update(added.bytes).digest('hex'), part: 'files-2026-12-03-1.tar.age' }]);
+    const untarred = await mkdtemp(join(dir, 'files-'));
+    await untar(await open(m.file_parts[1]!), untarred);
+    expect(await readdir(untarred)).toEqual([added.id]);
+    expect((await readFile(join(untarred, added.id))).equals(added.bytes)).toBe(true);
+    expect(m.files).toHaveLength(3);
+  });
+
+  it('after the change-log epoch changes, the next night starts a new changes chain with every row and the manifest names the new epoch', async () => {
+    const first = await nightly(ctx(null, NIGHT_1));
+    fake.epoch = 'bbbbbbbb-2222-4222-8222-222222222222';
+    addPages(1);
+    const m = await nightly(ctx(first, NIGHT_1 + DAY));
+    expect(m.epoch).toBe('bbbbbbbb-2222-4222-8222-222222222222');
+    expect(m.appends).toHaveLength(1);
+    expect(m.appends[0]!.epoch).toBe('bbbbbbbb-2222-4222-8222-222222222222');
+    expect(m.appends[0]!.through).toBe(6);
+    expect(m.appends[0]!.parts.map((p) => p.name)).toEqual(['changes-bbbbbbbb-1.ndjson.gz.age']);
+    expect((await ndjson(m.appends[0]!.parts[0]!)).map((r) => r[0])).toEqual([1, 2, 3, 4, 5, 6]);
+  });
+
+  it("the night's live history ids are in d1.tar.gz.age as d1/history.ids; an item deleted since an older part is not in them", async () => {
+    const first = await nightly(ctx(null, NIGHT_1));
+    const firstIds = (await readFile(join(await d1Files(first.d1), 'history.ids'), 'utf8')).split('\n').filter(Boolean);
+    expect(firstIds.map((l) => JSON.parse(l)[0])).toEqual(['h-001', 'h-002', 'h-003']);
+
+    fake.db.prepare("DELETE FROM history WHERE id = 'h-002'").run();
+    const m = await nightly(ctx(first, NIGHT_1 + DAY));
+    const d1 = await d1Files(m.d1);
+    const ids = (await readFile(join(d1, 'history.ids'), 'utf8')).split('\n').filter(Boolean).map((l) => JSON.parse(l) as [string, number, number]);
+    const live = fake.db.prepare('SELECT id, bytes, at FROM history ORDER BY id').all() as { id: string; bytes: number; at: number }[];
+    expect(ids).toEqual(live.map((r) => [r.id, r.bytes, r.at]));
+    expect(ids.map((i) => i[0])).not.toContain('h-002');
+    // The dead item stays in its older part (pruned with it); nothing was fetched again.
+    expect(m.segments[0]!.parts).toEqual(first.segments[0]!.parts);
+    expect(m.tables.find((t) => t.name === 'history')).toMatchObject({ kind: 'segment', rows: 2 });
+    // Full tables as NDJSON, segment tables as ids; the append and skip tables are not in d1.
+    expect((await readdir(d1)).sort()).toEqual(['files.ndjson', 'history.ids', 'meta.ndjson', 'notes.ndjson', 'page_links.ndjson', 'pages.ndjson']);
+  });
+
+  it('a history row rewritten with new bytes and at is fetched again and keyed by id + at', async () => {
+    const first = await nightly(ctx(null, NIGHT_1));
+    const snapshot = Buffer.from('yeniden yazılmış anlık görüntü');
+    fake.db.prepare("UPDATE history SET snapshot = ?, bytes = ?, at = 99 WHERE id = 'h-001'").run(snapshot, snapshot.length);
+    const m = await nightly(ctx(first, NIGHT_1 + DAY));
+    const parts = m.segments[0]!.parts;
+    expect(parts).toHaveLength(2);
+    expect(parts[1]!.items).toEqual([['h-001', 99, snapshot.length]]);
+    const rows = await ndjson(parts[1]!);
+    expect(rows).toEqual([['h-001', 'page-0001', 99, { $b: snapshot.toString('hex') }, snapshot.length]]);
+    // The older version stays keyed by its own at.
+    expect(parts[0]!.items[0]).toEqual(['h-001', 10, expect.any(Number)]);
+  });
+
+  it("the manifest records each migration's name and the sha256 of its file; an unknown migration fails with migration_unknown", async () => {
+    // 0003 is only on the fetched `main` (FETCH_HEAD), not in the checkout.
+    const upstream = join(dir, 'upstream');
+    await mkdir(join(upstream, 'worker', 'migrations'), { recursive: true });
+    await writeFile(join(upstream, 'worker', 'migrations', '0003_more.sql'), 'CREATE TABLE more (x);\n');
+    const git = (cwd: string, ...args: string[]) =>
+      execFileSync('git', ['-C', cwd, '-c', 'user.name=t', '-c', 'user.email=t@example.test', '-c', 'commit.gpgsign=false', ...args], { stdio: 'ignore' });
+    git(upstream, 'init', '-q');
+    git(upstream, 'add', '.');
+    git(upstream, 'commit', '-q', '-m', 'm');
+    git(join(dir, 'repo'), 'init', '-q');
+    git(join(dir, 'repo'), 'fetch', '-q', upstream, 'HEAD');
+    fake.migrations = ['0001_init.sql', '0002_pages.sql', '0003_more.sql'];
+
+    const m = await nightly(ctx(null, NIGHT_1));
+    const sha = (text: string) => createHash('sha256').update(text).digest('hex');
+    expect(m.migrations).toEqual([
+      { name: '0001_init.sql', sha256: sha(MIGRATIONS['0001_init.sql']) },
+      { name: '0002_pages.sql', sha256: sha(MIGRATIONS['0002_pages.sql']) },
+      { name: '0003_more.sql', sha256: sha('CREATE TABLE more (x);\n') },
+    ]);
+
+    fake.migrations = [...fake.migrations, '0004_unknown.sql'];
+    fake.reports.length = 0;
+    await expect(nightly(ctx(m, NIGHT_1 + DAY))).rejects.toMatchObject({ code: 'migration_unknown' });
+    expect(fake.reports).toEqual([{ ok: false, code: 'migration_unknown' }]);
+    expect((await store.listSets()).map((s) => s.name)).toEqual(['gece-2026-12-02', 'parca-2026-12-02']);
+  });
+
+  it('a file purged after the files table was read is listed as dangling and the run succeeds', async () => {
+    const purged = addFile(false);
+    const m = await nightly(ctx(null, NIGHT_1));
+    expect(m.dangling.files).toEqual([purged.id]);
+    expect(m.files.map((f) => f.id)).not.toContain(purged.id);
+    expect(m.files).toHaveLength(2);
+    expect(fake.reports).toEqual([expect.objectContaining({ ok: true })]);
+  });
+
+  it('a target that answers 503 four times fails the run, reports ok false with target_unavailable, and leaves no gece set', async () => {
+    fake.failNext = 4;
+    await expect(nightly(ctx(null, NIGHT_1))).rejects.toMatchObject({ code: 'target_unavailable' });
+    expect(sleeps).toEqual([2_000, 4_000, 8_000]);
+    expect(fake.asked.filter((p) => p === '/catalog')).toHaveLength(4);
+    expect(fake.reports).toEqual([{ ok: false, code: 'target_unavailable' }]);
+    expect((await store.listSets()).filter((s) => s.name.startsWith('gece-'))).toEqual([]);
+    expect(log.at(-1)).toBe('yedek başarısız: target_unavailable');
+
+    // Three 503s are retried through.
+    fake.failNext = 3;
+    sleeps.length = 0;
+    const m = await nightly(ctx(null, NIGHT_1));
+    expect(sleeps).toEqual([2_000, 4_000, 8_000]);
+    expect(m.id).toBe('gece-2026-12-02');
+  });
+
+  it('the log never holds a cell value', async () => {
+    fake.rooms.set('page-0002', { page_id: 'page-0002', reason: 'too_large', state: Buffer.from(marker('room')) });
+    const first = await nightly(ctx(null, NIGHT_1));
+    addPages(2);
+    addVersion('h-009', 90);
+    addFile();
+    await nightly(ctx(first, NIGHT_1 + DAY));
+    fake.failNext = 4;
+    await expect(nightly(ctx(first, NIGHT_1 + 2 * DAY))).rejects.toThrow();
+    expect(log.length).toBeGreaterThan(10);
+    const text = log.join('\n');
+    expect(markers.length).toBeGreaterThan(20);
+    for (const m of markers) expect(text).not.toContain(m);
+    expect(text).not.toContain(FAKE_KEY);
+  });
+
+  it('the manifest validates with manifestSchema and holds no title or file name', async () => {
+    const state = Buffer.from(`${marker('room')} oda durumu`);
+    fake.rooms.set('page-0003', { page_id: 'page-0003', reason: 'unreadable', state });
+    fake.rooms.set('page-0004', { page_id: 'page-0004', reason: 'retrying', state: Buffer.from('ikinci') });
+    const m = await nightly(ctx(null, NIGHT_1));
+    const stored = await storedManifest(m.id);
+    expect(manifestSchema.safeParse(stored).success).toBe(true);
+    expect(stored.rooms).toEqual([
+      { page_id: 'page-0003', sha256: createHash('sha256').update(state).digest('hex') },
+      { page_id: 'page-0004', sha256: createHash('sha256').update('ikinci').digest('hex') },
+    ]);
+    expect(stored.rooms_part?.name).toBe('rooms.tar.age');
+    const roomsDir = await mkdtemp(join(dir, 'rooms-'));
+    await untar(await open(stored.rooms_part!), roomsDir);
+    expect((await readFile(join(roomsDir, 'page-0003'))).equals(state)).toBe(true);
+
+    const raw = gunzipSync(await readFile(join(dir, 'store', m.id, 'manifest.json.gz'))).toString('utf8');
+    for (const mk of markers) expect(raw).not.toContain(mk);
+    expect(raw).not.toMatch(/\.png|title|name"\s*:\s*"MARK/);
+    expect(manifestSchema.safeParse({ ...stored, title: 'x' }).success).toBe(false);
+    expect(manifestSchema.safeParse({ ...stored, files: [{ ...stored.files[0], name: 'a.png' }] }).success).toBe(false);
+  });
+});
