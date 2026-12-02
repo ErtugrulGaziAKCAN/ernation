@@ -74,10 +74,15 @@ pages.post('/:id/move', async (c) => {
   const me = await requireUser(c);
   return jsonText(c, await movePage(c.env.DB, me, c.req.param('id'), await body(c), (m) => c.executionCtx.waitUntil(relinkSubpage(c.env, m, me.id))));
 });
+// `subpage_block: false`: the caller brought the block back itself (the editor's ⌘Z), so the room
+// is not asked to: its own Yjs update may not have reached the room yet, and the room would append
+// a second block (seen in CI). Omitted: true.
 pages.post('/:id/restore', async (c) => {
   const me = await requireUser(c);
-  await body(c);
-  return c.json(await restorePage(c.env.DB, me, c.req.param('id'), (p) => c.executionCtx.waitUntil(relinkRestored(c.env, p, me.id)), c.env));
+  const { subpage_block: subpageBlock = true } = await body(c);
+  if (typeof subpageBlock !== 'boolean') fail(400, 'invalid_request');
+  const relink = subpageBlock ? (p: Parameters<typeof relinkRestored>[1]) => c.executionCtx.waitUntil(relinkRestored(c.env, p, me.id)) : () => {};
+  return c.json(await restorePage(c.env.DB, me, c.req.param('id'), relink, c.env));
 });
 /**
  * POST /api/pages/:id/duplicate {subpage_block?}: a copy of the page with what is under it, right

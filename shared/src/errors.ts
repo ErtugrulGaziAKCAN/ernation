@@ -235,6 +235,8 @@ export const ERRORS = {
   thread_full: 'Bir yorum dizisinde en çok {max} yorum olabilir.',
   comment_save_retry: 'Yorum kaydedilemedi; biraz sonra yeniden deneyin.',
   invalid_reaction: 'Tepki geçersiz.',
+  export_too_large: 'Dışa aktarmak için çok büyük: en çok {max} sayfa.',
+  export_not_allowed: 'Misafirler yalnız tam erişimleri olan sayfaları dışa aktarabilir.',
 } satisfies Record<string, string>;
 
 export type ErrorCode = keyof typeof ERRORS;

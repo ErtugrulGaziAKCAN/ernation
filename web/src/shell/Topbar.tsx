@@ -1,4 +1,4 @@
-import { ALargeSmall, ChevronsRight, Eye, FileText, History, Lock, LockOpen, MoreHorizontal, MoveHorizontal, PanelTop, Star } from 'lucide-react';
+import { ALargeSmall, ChevronsRight, Download, Eye, FileText, History, Lock, LockOpen, MoreHorizontal, MoveHorizontal, PanelTop, Star } from 'lucide-react';
 import { Fragment, useEffect, useState, type ReactNode } from 'react';
 import type { PageDetail, PageFont, TreePage } from '../api';
 import { Presence } from '../editor/Presence';
@@ -13,11 +13,13 @@ import { TeamspaceIcon } from './TeamspaceIcon';
 import { ancestors, rootOf, type Model } from './tree-model';
 import { PageIcon } from '../page/PageIcon';
 import { useOffTreeChain } from './off-tree';
+import { currentUser } from '../me';
+import { ExportDialog } from '../io/ExportDialog';
 
 // The 44 px bar above a page: breadcrumb (space / ancestors / page), then the avatars of the
 // other people on the page (editor/Presence.tsx), "Salt okunur" when the body cannot be edited here, Paylaş (the share menu), Geçmiş (the
 // version history, for content-write levels; a database's for `edit`), the favorite star and the
-// "⋯" page menu: Sürüm geçmişi (the same levels), Stil (Varsayılan / Serif / Mono), Küçük metin, Tam genişlik
+// "⋯" page menu: Sürüm geçmişi (the same levels), Dışa aktar (Plan 6 Task 9), Stil (Varsayılan / Serif / Mono), Küçük metin, Tam genişlik
 // and the lock, for `edit` and above (parity 2.5, 2.17).
 
 export function Topbar(props: {
@@ -41,6 +43,10 @@ export function Topbar(props: {
   const dbHistory = !!detail && detail.kind === 'database' && (detail.level === 'edit' || detail.level === 'full') && detail.trashed_at === null;
   const history = !!page && (historyAllowed(state) || dbHistory);
   const historyOpen = useHistoryOpen(page?.id ?? null);
+  // "Dışa aktar" (Plan 6 Task 9): anyone who sees the page; a guest only with full access (parity §2.3).
+  const [exporting, setExporting] = useState<string | null>(null);
+  const level = detail?.level ?? page?.level ?? 'none';
+  const canExport = !!page && level !== 'none' && (currentUser()?.role !== 'guest' || level === 'full');
 
   return (
     <header className="topbar" data-testid="topbar">
@@ -127,10 +133,11 @@ export function Topbar(props: {
           inTopbar
           onClose={() => setMenu(null)}
           extra={
-            history || (detail && (detail.level === 'edit' || detail.level === 'full')) ? (
+            history || canExport || (detail && (detail.level === 'edit' || detail.level === 'full')) ? (
               <>
                 {history && <MenuItem icon={<History size={16} />} label={m.topbar.versionHistory} onSelect={() => (setMenu(null), openHistory(page.id))} />}
-                {history && detail && (detail.level === 'edit' || detail.level === 'full') && <MenuDivider />}
+                {canExport && <MenuItem icon={<Download size={16} />} label={m.exportDialog.title} onSelect={() => (setMenu(null), setExporting(page.id))} />}
+                {(history || canExport) && detail && (detail.level === 'edit' || detail.level === 'full') && <MenuDivider />}
                 {detail && (detail.level === 'edit' || detail.level === 'full') && (
                   <PageOptions detail={detail} onCustomize={() => (setMenu(null), setCustomize(true))} />
                 )}
@@ -139,6 +146,7 @@ export function Topbar(props: {
           }
         />
       )}
+      {exporting && <ExportDialog target={{ page: exporting }} onClose={() => setExporting(null)} />}
     </header>
   );
 }

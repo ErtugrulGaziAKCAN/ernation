@@ -225,6 +225,8 @@ export const en: Messages = {
     thread_full: 'A comment thread can have at most {max} comments.',
     comment_save_retry: 'The comment couldn’t be saved; try again in a moment.',
     invalid_reaction: 'The reaction is not valid.',
+    export_too_large: 'Too large to export: at most {max} pages.',
+    export_not_allowed: 'Guests can export only pages they have full access to.',
 
     // Databases: schema and values
     invalid_schema: 'The property definition isn’t valid.',
@@ -1720,6 +1722,25 @@ export const en: Messages = {
     modes: { expanded: 'Expanded', popover: 'Show in popover', off: 'Off' },
     showAll: 'Show all',
     close: 'Close',
+  },
+  /** Export (Plan 6 Task 9, web/src/io/ExportDialog.tsx): page "⋯ › Export" and the database toolbar's "⋯". */
+  exportDialog: {
+    title: 'Export',
+    format: 'Export format',
+    markdownCsv: 'Markdown & CSV',
+    subpages: 'Include subpages',
+    folders: 'Create folders for subpages',
+    files: 'Include files & images',
+    database: 'Database',
+    currentView: 'Current view',
+    allRows: 'All rows',
+    rowBodies: 'Include row contents',
+    cancel: 'Cancel',
+    progress: (done: number, total: number) => `Preparing… ${done}/${total}`,
+    finished: 'Export finished',
+    failedFiles: (n: number) => `${n} files could not be read`,
+    tooLarge: (pages: number, mb: number) => `Too large: at most ${pages} pages and ${mb} MB of files.`,
+    inaccessible: 'Inaccessible page',
   },
   templates: {
     newRow: 'New',

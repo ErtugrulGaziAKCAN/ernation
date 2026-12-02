@@ -837,3 +837,39 @@ describe('D1 rows of search (Plan 6 Task 1, spec §12)', () => {
 const SEARCH_ROWS = { best: 116, edited: 2126, in: 1746, inSorted: 2046 };
 /** One backfill step over 4 MB of bodies (41 pages of ~96 KB; measured, spec §12): ~10 read and ~3 written a page. */
 const BACKFILL_ROWS = { read: 433, written: 124 };
+
+describe('D1 rows of an export (Plan 6 Task 9, spec §12)', () => {
+  it('the export plan over 5,000 pages reads ≤ 15,000 rows (3 × pages)', async () => {
+    // A root in the open teamspace with 49 children and 4,950 grandchildren: 5,000 pages, the cap.
+    const root = await insertPage({ title: 'Dışa aktarılacak', createdBy: owner.id, teamspace: genel });
+    const now = Date.now();
+    await env.DB.prepare(
+      `WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 49)
+       INSERT INTO pages (id, parent_id, parent_kind, space_kind, space_id, acl_id, title, search_title, search_body, created_by, created_at, edited_by, edited_at)
+       SELECT ${uuidSql}, ?1, 'page', 'teamspace', ?2, ?3, 'Bölüm ' || i, '', '', ?4, ?5, ?4, ?5 FROM n`,
+    ).bind(root, genel, `t:${genel}`, owner.id, now).run();
+    await env.DB.prepare(
+      `WITH RECURSIVE n(i) AS (SELECT 0 UNION ALL SELECT i + 1 FROM n WHERE i < 4949),
+         c AS (SELECT id, ROW_NUMBER() OVER (ORDER BY id) - 1 AS k FROM pages WHERE parent_id = ?1)
+       INSERT INTO pages (id, parent_id, parent_kind, space_kind, space_id, acl_id, title, search_title, search_body, created_by, created_at, edited_by, edited_at)
+       SELECT ${uuidSql}, c.id, 'page', 'teamspace', ?2, ?3, 'Not ' || n.i, '', '', ?4, ?5, ?4, ?5 FROM n JOIN c ON c.k = n.i % 49`,
+    ).bind(root, genel, `t:${genel}`, owner.id, now).run();
+    const counting = countingDb(env.DB);
+    const ctx = createExecutionContext();
+    const res = await worker.fetch(
+      new Request(`${ORIGIN}/api/export/plan`, {
+        method: 'POST',
+        headers: { cookie: member.cookie, 'content-type': 'application/json' },
+        body: JSON.stringify({ root, subpages: true }),
+      }),
+      { ...env, DB: counting.db } as never,
+      ctx,
+    );
+    await waitOnExecutionContext(ctx);
+    expect(res.status).toBe(200);
+    expect(((await res.json()) as { pages: unknown[] }).pages).toHaveLength(5000);
+    console.log(`export plan over 5,000 pages: ${counting.rowsRead()} rows read in ${counting.calls()} D1 calls`);
+    expect(counting.rowsRead()).toBeLessThanOrEqual(15_000);
+    expect(counting.rowsWritten()).toBe(0);
+  });
+});
