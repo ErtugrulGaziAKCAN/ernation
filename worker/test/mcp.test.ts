@@ -515,6 +515,10 @@ describe('page content', () => {
     expect(dropped.text).not.toContain(ownerPrivate);
     const before = await env.DB.prepare('SELECT COUNT(*) AS n FROM pages').first<number>('n');
     expect(await refused(memberToken, 'create-pages', { parent: { type: 'teamspace', id: genel }, pages: [{ title: 'Kopya', content: read.content }] })).toBe('hidden_placeholder_in_body');
+    // Spellings the markdown reader takes as placeholders are refused before any page exists too (P7-R71).
+    for (const content of ['a <hidden-page >x</hidden-page>', 'a <hidden-page foo="1">x</hidden-page>', '<image src="a>b" hidden/>', '<PAGE-LINK HIDDEN>x</PAGE-LINK>']) {
+      expect(await refused(memberToken, 'create-pages', { parent: { type: 'teamspace', id: genel }, pages: [{ title: 'Kopya', content }] }), content).toBe('hidden_placeholder_in_body');
+    }
     expect(await env.DB.prepare('SELECT COUNT(*) AS n FROM pages').first<number>('n')).toBe(before);
     const many = Array.from({ length: 51 }, (_, i) => ({ old_str: `yok ${i}`, new_str: 'x' }));
     expect(await refused(memberToken, 'update-page', { id, content: { mode: 'update', updates: many } })).toBe('too_many_edits');

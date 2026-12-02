@@ -14,6 +14,7 @@ import { unwrap } from '../databases/result';
 import { callerOf, workspace } from '../databases/stub';
 import type { AppEnv, Env } from '../env';
 import { createPages, movePage, pageCover, pageIcon, pageTitle, patchPage, requireTemplateWrite, restorePage, trashPage, type PageMetaOut } from '../pages/write';
+import { copyFits } from '../rooms/flush';
 import { sendPageMeta } from '../rooms/page-room';
 import { listableUserSql } from '../users/routes';
 import { v1Json, v1User } from './door';
@@ -293,7 +294,8 @@ v1Pages.post('/', async (c) => {
     if (cover !== undefined) await patchPage(db, me, id, { cover });
     if (markdown !== null) await editContentWithPage(c.env, me, id, { mode: 'replace', markdown }, { origin, lang });
   } catch (e) {
-    // What was checked cannot fail; anything else (D1 unreachable) takes the new page back.
+    // The checks above cover the refusals a body or cover can get; what remains (D1 or the room
+    // unreachable, a room busy with other agents' edits) takes the new page back to the trash.
     await trashPage(db, me, id, c.env).catch(() => undefined);
     throw e;
   }
@@ -302,14 +304,16 @@ v1Pages.post('/', async (c) => {
 
 /**
  * A new page's body, checked before the page exists (P7-R63, P7-R64): within the size limit, no
- * hidden-reference placeholder, a structure BlockNote holds, and no reference to a page the writer
- * cannot see (or that does not exist).
+ * hidden-reference placeholder, a structure BlockNote holds, a D1 copy that fits one row, and no
+ * reference to a page the writer cannot see (or that does not exist).
  */
 async function checkNewBody(db: D1Database, me: AuthUser, markdown: string, origin: string): Promise<void> {
   checkEdit({ mode: 'replace', markdown });
   const blocks = markdownToBlocks(markdown, () => crypto.randomUUID());
   if (hasPlaceholder(blocks)) fail(400, 'hidden_placeholder_in_body');
   if (structureProblem(blocks) !== null) fail(400, 'invalid_content');
+  // A body one D1 row cannot hold is refused before the page exists, not after (nothing left in the trash).
+  if (!copyFits(blocks)) fail(413, 'page_content_full');
   const refs = refIdsOf(blocks, origin);
   const { seen } = await viewOf(db, me, refs);
   if (refs.some((id) => !seen.has(id))) fail(409, 'content_reference_changed');

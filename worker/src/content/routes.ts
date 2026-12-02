@@ -15,8 +15,10 @@ content.get('/:id/content', async (c) => {
   const me = await requireUser(c);
   const format = c.req.query('format') ?? 'markdown';
   if (format !== 'markdown' && format !== 'json') fail(400, 'invalid_request');
-  // An agent's read is masked like /v1 and MCP (P7-R66).
-  return c.json(await readContent(c.env.DB, me, c.req.param('id'), format, { origin: new URL(c.req.url).origin, lang: langOf(c.req.header('accept-language')) }));
+  // An agent's read is masked like /v1 and MCP, in the same parts (P7-R66, P7-R71; `start_offset`).
+  const raw = c.req.query('start_offset');
+  const offset = raw === undefined || raw === '' ? 0 : /^\d{1,10}$/.test(raw) ? Number(raw) : fail(400, 'invalid_request');
+  return c.json(await readContent(c.env.DB, me, c.req.param('id'), format, { origin: new URL(c.req.url).origin, lang: langOf(c.req.header('accept-language')), offset }));
 });
 
 /** Body `{ mode: 'replace' | 'append', markdown? | blocks?, if_unchanged_since? }` (ms, the `edited_at` GET gave). */

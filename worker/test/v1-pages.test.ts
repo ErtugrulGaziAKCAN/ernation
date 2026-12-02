@@ -461,6 +461,79 @@ describe('the Markdown endpoints', () => {
     expect(await blocks.text()).not.toContain(secret);
   });
 
+  it('a link naming a hidden row in its query (?peek=, any other id) is masked on MCP fetch, /v1 markdown and a token /api read; a view (?v=) is not a page', async () => {
+    const { id: db } = await newDb(ali, 'Görülen tablo', [], [[bea, 'view']]);
+    const [shown, hidden] = await rows<{ id: string }>(ali, db, [{ title: 'Açık satır' }, { title: 'Gizli satır' }]);
+    await ownAcl(hidden!.id, [[ali, 'full']]);
+    const view = crypto.randomUUID();
+    const page = await bodyPage(`[bak](/p/${db}?peek=${hidden!.id})\n[öbür](/p/${db}?satir=${hidden!.id})\n[açık](/p/${db}?peek=${shown!.id})\n[görünüm](/p/${db}?v=${view})`);
+    const expected = `<hidden-page>bak</hidden-page>\n<hidden-page>öbür</hidden-page>\n[açık](/p/${db}?peek=${shown!.id})\n[görünüm](/p/${db}?v=${view})`;
+    expect((await ok(await v1('GET', `/v1/pages/${page}/markdown`, beaToken))).markdown).toBe(expected);
+    const api = (await (await SELF.fetch(`${ORIGIN}/api/pages/${page}/content?format=markdown`, { headers: { authorization: `Bearer ${beaToken}` } })).json()) as { content: string };
+    expect(api.content).toBe(expected);
+    const r = await SELF.fetch(`${ORIGIN}/mcp`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', accept: 'application/json, text/event-stream', 'mcp-protocol-version': '2025-06-18', authorization: `Bearer ${beaToken}` },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'fetch', arguments: { id: page } } }),
+    });
+    const text = await r.text();
+    expect(text).not.toContain(hidden!.id);
+    const line = text.split('\n').find((l) => l.startsWith('data: ')) ?? text;
+    expect(JSON.parse(JSON.parse(line.replace(/^data: /, '')).result.content[0].text).content).toBe(expected);
+  });
+
+  it('a masked part dense with hidden references ends early; the parts join to the whole masked body, on /v1 and a token /api read', async () => {
+    const secret = await insertPage({ title: 'Gizli', createdBy: ali.id, privateOf: ali.id });
+    const lines = Array.from({ length: 800 }, (_, i) => `Satır ${i}: <mention-page id="${secret}">Gizli</mention-page> ${'metin '.repeat(6)}son`);
+    const page = await bodyPage(lines.join('\n'));
+    const masked = lines.map((l) => l.replace(`<mention-page id="${secret}">Gizli</mention-page>`, '<hidden-page>Erişilemeyen sayfa</hidden-page>')).join('\n');
+    const walk = async (read: (offset: number) => Promise<{ markdown: string; next: number | null }>) => {
+      const parts: string[] = [];
+      let offset = 0;
+      for (let n = 0; n < 50; n++) {
+        const r = await read(offset);
+        parts.push(r.markdown);
+        if (r.next === null) break;
+        offset = r.next;
+      }
+      return parts;
+    };
+    const viaV1 = await walk(async (o) => {
+      const r = await ok(await v1('GET', `/v1/pages/${page}/markdown${o ? `?start_offset=${o}` : ''}`, beaToken));
+      return { markdown: r.markdown, next: r.next_offset };
+    });
+    // The body is ~80,000 characters, under one 200,000-character part: it is cut only by the masking budget.
+    expect(viaV1.length).toBeGreaterThan(2);
+    expect(viaV1.join('')).toBe(masked);
+    const viaApi = await walk(async (o) => {
+      const r = (await (await SELF.fetch(`${ORIGIN}/api/pages/${page}/content?format=markdown${o ? `&start_offset=${o}` : ''}`, { headers: { authorization: `Bearer ${beaToken}` } })).json()) as { content: string; next_offset: number | null };
+      return { markdown: r.content, next: r.next_offset };
+    });
+    expect(viaApi.join('')).toBe(masked);
+    expect(viaApi.length).toBe(viaV1.length);
+  });
+
+  it('a body D1 could not hold is refused before the page exists (413 page_content_full), nothing left in the trash', async () => {
+    const under = await pageFor([[ali, 'full'], [bea, 'edit']]);
+    const res = await v1('POST', '/v1/pages', beaToken, { parent: { page_id: under }, properties: { title: { title: rich('Dolu') } }, markdown: 'a\n'.repeat(99_999) + 'a' });
+    expect(await notionError(res)).toEqual({ status: 413, code: 'validation_error', ernation_code: 'page_content_full' });
+    expect(await e.DB.prepare('SELECT COUNT(*) AS n FROM pages WHERE parent_id = ?').bind(under).first<number>('n')).toBe(0);
+  });
+
+  it('token edits on one room past its budget get 429 room_busy with Retry-After (P7-R70)', async () => {
+    const page = await bodyPage('Bütçe');
+    await runInDurableObject(roomOf(page), (inst: PageRoom) => {
+      inst.editCostMs = () => 2_500;
+    });
+    await ok(await v1('PATCH', `/v1/pages/${page}/markdown`, beaToken, { type: 'insert_content', insert_content: { content: 'bir' } }));
+    const busy = await v1('PATCH', `/v1/pages/${page}/markdown`, beaToken, { type: 'insert_content', insert_content: { content: 'iki' } });
+    expect(busy.status).toBe(429);
+    expect(Number(busy.headers.get('retry-after'))).toBeGreaterThan(0);
+    expect(((await busy.json()) as { ernation_code: string }).ernation_code).toBe('room_busy');
+    // The web session's own write is not refused.
+    expect((await send('PUT', `/api/pages/${page}/content`, bea, { mode: 'append', markdown: 'oturum' })).status).toBe(200);
+  });
+
   it('a body holding a placeholder is refused on every write path, and a refused body creates nothing (P7-R63, P7-R64)', async () => {
     const under = await pageFor([[ali, 'full'], [bea, 'edit']]);
     const kids = async () => (await e.DB.prepare('SELECT COUNT(*) AS n FROM pages WHERE parent_id = ?').bind(under).first<number>('n'))!;

@@ -229,6 +229,32 @@ describe('PageRoom.editContent (Plan 7 Task 4)', () => {
     expect(await roomStub(e, page).editContent({ mode: 'insert', markdown: 'x' }, { id: ali.id }, { pageId: frozen, origin: 'https://ernation.test', lang: 'tr' })).toMatchObject({ ok: false, status: 404, code: 'page_not_found' });
   });
 
+  it('a room refuses token edits with 429 room_busy once they used more than 2 s of its CPU in 10 s; web editors never (P7-R70)', async () => {
+    const page = await pageFor([[ali, 'edit']]);
+    expect((await put(ali, page, { mode: 'replace', markdown: 'Bir' })).status).toBe(200);
+    // A fake clock and a fixed cost per edit: 600 ms each.
+    let now = 1_000_000;
+    await runInDurableObject(e.PAGE_ROOM.get(e.PAGE_ROOM.idFromName(page)), (inst: PageRoom) => {
+      inst.budgetNow = () => now;
+      inst.editCostMs = () => 600;
+    });
+    const agent = (markdown: string) => roomStub(e, page).editContent({ mode: 'insert', markdown }, { id: ali.id, agent: true }, { pageId: page, origin: 'https://ernation.test', lang: 'tr' });
+    // 4 × 600 ms = 2.4 s: the fourth crosses the budget; the fifth waits for the window.
+    for (let i = 0; i < 4; i++) {
+      expect(await agent(`t${i}`)).toMatchObject({ ok: true });
+      now += 1_000;
+    }
+    const busy = await agent('t4');
+    expect(busy).toMatchObject({ ok: false, status: 429, code: 'room_busy' });
+    // The oldest edit (at 1,000,000) leaves the window at 1,010,000: now is 1,004,000, so 6 s.
+    expect((busy as { retryAfter?: number }).retryAfter).toBe(6);
+    // A web editor's write (the app's session path) is never counted or refused.
+    expect((await put(ali, page, { mode: 'append', markdown: 'oturum' })).status).toBe(200);
+    expect(await edit(page, { mode: 'insert', markdown: 'oturumlu edit' })).toMatchObject({ ok: true });
+    now += 6_000;
+    expect(await agent('t5')).toMatchObject({ ok: true });
+  });
+
   it('content D1 could not hold is refused before the document is touched (413 page_content_full)', async () => {
     const page = await pageFor([[ali, 'edit']]);
     const chunk = Array.from({ length: 1900 }, (_, i) => `Satır ${i} ${'x'.repeat(90)}`).join('\n\n');

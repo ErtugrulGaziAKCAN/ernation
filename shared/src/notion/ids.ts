@@ -129,10 +129,14 @@ export function ownPathOf(href: string, origin: string): string | null {
   return file ? `/api/files/${file.ids[0]}/${file.ids[1]}` : null;
 }
 
+/** Query parameters whose ids name no page: `v`, a database view the address shows (Plan 5). */
+const NOT_PAGE_PARAMS: ReadonlySet<string> = new Set(['v']);
+
 /**
  * Every page or row of this workspace an address names, however spelled: a page (`/p/<id>`), the
- * page an uploaded file belongs to (`/api/files/<page>/…`) and a peeked row (`?peek=<row>`, the
- * address the app shows while a row is open over its database). A reader must see all of them
+ * page an uploaded file belongs to (`/api/files/<page>/…`), a peeked row (`?peek=<row>`, the
+ * address the app shows while a row is open over its database) and any other id in its query
+ * (P7-R71: every id a link carries counts), except a view's (`?v=`). A reader must see all of them
  * for the address to be shown or written (P7-R12/F5, P7-R52).
  */
 export function refsOfHref(href: string, origin: string): string[] {
@@ -143,7 +147,8 @@ export function refsOfHref(href: string, origin: string): string[] {
     const path = decodedPath(url);
     const page = OWN_PAGE_PATH.exec(path)?.[1];
     const file = OWN_FILE_PATH.exec(path)?.[1];
-    for (const id of [page, file, ...url.searchParams.getAll('peek')]) {
+    const query = [...url.searchParams].filter(([k]) => !NOT_PAGE_PARAMS.has(k)).map(([, v]) => v);
+    for (const id of [page, file, ...query]) {
       const u = uuidOf(id);
       if (u) out.add(u);
     }

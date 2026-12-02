@@ -30,6 +30,11 @@ const CHUNK = 1_048_576;
  */
 export const ROOM_MAX_DOC_BYTES = 8 * 1024 * 1024;
 
+/** The agents' share of a room (P7-R70): their content edits may use this much of its CPU… */
+export const ROOM_AGENT_BUDGET_MS = 2_000;
+/** …in this window; past it they get 429 `room_busy` with Retry-After. People's edits are never counted or refused. */
+export const ROOM_AGENT_WINDOW_MS = 10_000;
+
 /** Transaction origin of the D1 seed: not an edit (nothing to copy back, no snapshot). */
 const SEED = 'seed';
 /** Transaction origin of loading the stored state on a wake. */
@@ -88,6 +93,8 @@ export type WriteContentRequest = {
   blocks?: unknown[];
   /** The user the write is attributed to. */
   actor: string;
+  /** An agent's write (an access token or an AI connection): it counts against the room's agent budget (P7-R70). */
+  agent?: boolean;
   /** Refuse with `page_conflict` when the content changed after this time (ms). */
   ifUnchangedSince?: number;
 };
@@ -95,6 +102,7 @@ export type WriteContentRequest = {
 export type WriteContentResult =
   | { ok: true; editedAt: number }
   | { ok: false; code: 'page_conflict'; editedAt: number; markdown: string }
+  | { ok: false; code: 'room_busy'; retryAfter: number }
   | { ok: false; code: 'page_content_frozen' | 'page_content_full' | 'content_too_large' | 'content_save_retry' | 'invalid_content' | 'page_not_found' | 'hidden_placeholder_in_body' };
 
 export type { EditContentOptions, EditContentResult } from './edit-plan';
@@ -1031,6 +1039,21 @@ export class PageRoom extends YServer {
     await this.setName(req.pageId);
     if (this.purged) return { ok: false, code: 'page_not_found' };
     if (this.clock.seedRejected) return { ok: false, code: 'page_content_frozen' };
+    if (req.agent === true) {
+      const busy = this.agentBusy();
+      if (busy !== null) return { ok: false, code: 'room_busy', retryAfter: busy };
+      const at = this.budgetNow();
+      const t0 = performance.now();
+      try {
+        return await this.writeContentNow(req);
+      } finally {
+        this.chargeAgent(at, performance.now() - t0, { mode: 'replace', markdown: req.markdown ?? '' });
+      }
+    }
+    return this.writeContentNow(req);
+  }
+
+  private async writeContentNow(req: WriteContentRequest): Promise<WriteContentResult> {
     if (req.ifUnchangedSince !== undefined && this.clock.lastEditAt > req.ifUnchangedSince) {
       return { ok: false, code: 'page_conflict', ...this.currentMarkdown() };
     }
@@ -1139,7 +1162,7 @@ export class PageRoom extends YServer {
    *    never touched) and the D1 copy at once, with `writeContent`'s answers when it fails.
    * The caller uses a plain stub; the room names itself from `opts.pageId`.
    */
-  async editContent(edit: ContentEdit, by: { id: string; connection?: string }, opts: EditContentOptions): Promise<EditContentResult> {
+  async editContent(edit: ContentEdit, by: { id: string; connection?: string; agent?: boolean }, opts: EditContentOptions): Promise<EditContentResult> {
     const own = this.ctx.id.name;
     if (typeof opts?.pageId !== 'string' || (own !== undefined && own !== opts.pageId)) return editRefused(404, 'page_not_found');
     await this.setName(opts.pageId);
@@ -1148,9 +1171,63 @@ export class PageRoom extends YServer {
     return run;
   }
 
-  private async editNow(edit: ContentEdit, by: { id: string }, opts: EditContentOptions): Promise<EditContentResult> {
+  private async editNow(edit: ContentEdit, by: { id: string; agent?: boolean }, opts: EditContentOptions): Promise<EditContentResult> {
     if (this.purged) return editRefused(404, 'page_not_found');
     if (this.clock.seedRejected) return editRefused(409, 'page_content_frozen');
+    // An agent's edit waits while agents' edits used the room's CPU budget (P7-R70); people never do.
+    const busy = by.agent ? this.agentBusy() : null;
+    if (busy !== null) return { ok: false, status: 429, code: 'room_busy', params: { seconds: busy }, retryAfter: busy };
+    const started = this.budgetNow();
+    // The synchronous stretches of the edit (not the D1 waits): what it cost the room's CPU, as far as the clock shows.
+    const meter = { from: performance.now(), ms: 0 };
+    try {
+      return await this.editPlanned(edit, by, opts, meter);
+    } finally {
+      if (by.agent) this.chargeAgent(started, meter.ms, edit);
+    }
+  }
+
+  /** The clock of the agents' edit budget (tests set a fake one). */
+  budgetNow: () => number = () => Date.now();
+  /** The room CPU an agent's edit is charged (tests set a fixed one): see `chargeAgent`. */
+  editCostMs: ((stateBytes: number, edit: ContentEdit) => number) | null = null;
+  /** Agents' edits in the budget window: when and how many ms each was charged. */
+  private agentEdits: { at: number; ms: number }[] = [];
+
+  /** Seconds until an agent's edit may run again, or null when it may run now (more than ROOM_AGENT_BUDGET_MS used in ROOM_AGENT_WINDOW_MS refuses it). */
+  private agentBusy(): number | null {
+    const now = this.budgetNow();
+    this.agentEdits = this.agentEdits.filter((e) => e.at + ROOM_AGENT_WINDOW_MS > now);
+    let used = this.agentEdits.reduce((n, e) => n + e.ms, 0);
+    if (used <= ROOM_AGENT_BUDGET_MS) return null;
+    // The time the window must move on for what is left to fit the budget again.
+    let until = now;
+    for (const e of this.agentEdits) {
+      if (used <= ROOM_AGENT_BUDGET_MS) break;
+      used -= e.ms;
+      until = e.at + ROOM_AGENT_WINDOW_MS;
+    }
+    return Math.max(1, Math.ceil((until - now) / 1000));
+  }
+
+  /**
+   * Charges an agent's edit: the CPU measured over its synchronous work where the clock moves (it
+   * does not inside a Worker or DO request), and at least the cost the room's size predicts from the
+   * room bench (worker/bench/room-cpu.mjs: about 40 ms per MB of Yjs state for a read, a plan, an
+   * apply and the D1 copy's statements).
+   */
+  private chargeAgent(at: number, measured: number, edit: ContentEdit): void {
+    const bytes = this.docBytes + this.grownBytes;
+    const predicted = this.editCostMs ? this.editCostMs(bytes, edit) : 5 + (40 * bytes) / 1_048_576;
+    this.agentEdits.push({ at, ms: Math.max(measured, predicted) });
+  }
+
+  private async editPlanned(edit: ContentEdit, by: { id: string }, opts: EditContentOptions, meter: { from: number; ms: number }): Promise<EditContentResult> {
+    const lap = () => {
+      const t = performance.now();
+      meter.ms += t - meter.from;
+      meter.from = t;
+    };
     const markdown = edit.mode === 'update' ? null : edit.markdown;
     if (typeof markdown === 'string' && markdown.length > MAX_MARKDOWN_CHARS) return editRefused(413, 'content_too_large', { max: MAX_MARKDOWN_CHARS });
     let current: Block[];
@@ -1160,9 +1237,11 @@ export class PageRoom extends YServer {
       this.warnOnce('ROOM_INVALID', errorKind(e));
       return editRefused(409, 'page_content_frozen');
     }
+    const read = this.updates;
     // 1. The writer's view: the pages the body and the edit name, one D1 read.
     const ids = [...new Set([...refIdsOf(current, opts.origin), ...editRefIds(edit, opts.origin)])];
     let seen = new Set<string>();
+    lap();
     if (ids.length > 0) {
       try {
         seen = new Set((await visibleIdsStmt(this.roomEnv.DB, ids, by.id).all<{ id: string }>()).results.map((r) => r.id));
@@ -1171,20 +1250,25 @@ export class PageRoom extends YServer {
         return editRefused(503, 'content_save_retry');
       }
     }
+    meter.from = performance.now();
     // A page named only after the read (someone typed it meanwhile) reads as hidden: fail closed.
     const view: RefView = { visible: (id) => seen.has(id), origin: opts.origin, lang: opts.lang === 'en' ? 'en' : 'tr' };
     if (this.purged) return editRefused(404, 'page_not_found');
-    // 2. From here on nothing awaits until the transaction: the document as it is now.
-    try {
-      current = readBlocks(this.document);
-    } catch (e) {
-      this.warnOnce('ROOM_INVALID', errorKind(e));
-      return editRefused(409, 'page_content_frozen');
+    // 2. From here on nothing awaits until the transaction: the document as it is now (read again
+    // only when someone wrote while D1 answered).
+    if (this.updates !== read) {
+      try {
+        current = readBlocks(this.document);
+      } catch (e) {
+        this.warnOnce('ROOM_INVALID', errorKind(e));
+        return editRefused(409, 'page_content_frozen');
+      }
     }
     if (opts.ifUnchangedSince !== undefined && this.clock.lastEditAt > opts.ifUnchangedSince) {
       return { ok: false, status: 409, code: 'page_conflict', params: { edited_at: this.clock.lastEditAt }, markdown: maskedMarkdown(current, view), editedAt: this.clock.lastEditAt };
     }
     const plan = planContentEdit(current, edit, view, opts.foreignRefs);
+    lap();
     if (!plan.ok) {
       // A refusal over the references comes with the body as the writer may see it: a stale read (D1 trails the room) merges into it (P7-R67).
       if (plan.code === 'content_reference_changed') return { ...plan, params: { edited_at: this.clock.lastEditAt }, markdown: maskedMarkdown(current, view), editedAt: this.clock.lastEditAt };
@@ -1198,6 +1282,7 @@ export class PageRoom extends YServer {
     try {
       if (ops !== null) applyBlockEdits(this.document, ops, origin);
       else writeBlocks(this.document, result, 'replace', origin);
+      lap();
       const mark = this.updates;
       const editedAt = this.clock.lastEditAt;
       const { copy } = await this.runDueNow(Date.now(), { force: true });

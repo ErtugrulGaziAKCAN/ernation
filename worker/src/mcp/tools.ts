@@ -3,6 +3,8 @@ import {
   type Capability,
   MAX_MARKDOWN_CHARS,
   MAX_MARKDOWN_UPDATES,
+  hasPlaceholder,
+  markdownToBlocks,
   pageIdOf,
   PROPERTY_TYPES,
   randomId,
@@ -501,7 +503,7 @@ const createTool: ToolDef<z.ZodObject<{
     // parsed and relayed whole), checked before any page exists, so a refusal creates nothing.
     if (pages.reduce((n, p) => n + (p.content?.length ?? 0), 0) > MAX_MARKDOWN_CHARS) fail(413, 'content_too_large', { params: { max: MAX_MARKDOWN_CHARS } });
     // A body holding a hidden reference's placeholder is refused before any page exists (P7-R63, P7-R64; the room refuses it too).
-    if (pages.some((p) => p.content !== undefined && PLACEHOLDER_TAG.test(p.content))) fail(400, 'hidden_placeholder_in_body');
+    if (pages.some((p) => p.content !== undefined && holdsPlaceholder(p.content))) fail(400, 'hidden_placeholder_in_body');
     const ids = await resolveIds(ctx, [parent.type === 'teamspace' ? undefined : parent.id, after]);
     const ref = parentRef(ctx, parent, ids);
     // Rows: a database parent, or values given (createPages refuses them under anything but a database).
@@ -518,7 +520,7 @@ const createTool: ToolDef<z.ZodObject<{
     const writes = rows.flatMap((p, i) => {
       const markdown = pages[i]?.content;
       // A new page has no child database yet: an inline database tag in its body names none of its own (F13).
-      return markdown ? [writeRoomContent(ctx.env, p.id, { mode: 'replace', markdown, foreignRefs: refTagIds(markdown) }, ctx.me.id)] : [];
+      return markdown ? [writeRoomContent(ctx.env, p.id, { mode: 'replace', markdown, foreignRefs: refTagIds(markdown), agent: true }, ctx.me.id)] : [];
     });
     // Whatever a body write fails with, the pages it made are reported.
     const failed = (await Promise.allSettled(writes)).find((r): r is PromiseRejectedResult => r.status === 'rejected');
@@ -558,8 +560,12 @@ const CONTENT = z
   ])
   .describe('The body change, at most 200,000 characters. / Gövde değişikliği.');
 
-/** A hidden reference's placeholder tag in markdown (shared markdown-edit.ts), found without a parse (fail closed: also inside code). */
-const PLACEHOLDER_TAG = /<hidden-page>|<(?:page|page-link|database|image|video|audio|file|pdf|bookmark)\b[^>]*\shidden(?=[\s/>=])/i;
+/**
+ * Whether markdown holds a hidden reference's placeholder, read as the room reads it (P7-R71: the
+ * markdown reader's tags, any spelling it takes). Only text naming `hidden` (any case) can hold one,
+ * so other bodies are not parsed here.
+ */
+const holdsPlaceholder = (markdown: string) => /hidden/i.test(markdown) && hasPlaceholder(markdownToBlocks(markdown, () => crypto.randomUUID()));
 
 const SINCE = (what: string) => z.string().max(64).optional().describe(what);
 

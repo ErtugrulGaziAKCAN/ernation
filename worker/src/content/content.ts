@@ -19,7 +19,7 @@ import { codePoints, cutPart, FETCH_LOOKAHEAD, FETCH_PART_CHARS, firstCutAfter }
 /** PUT /api/pages/:id/content takes at most this many bytes of JSON. */
 export const MAX_CONTENT_BODY = 1_048_576;
 
-export type ContentInput = { mode: 'replace' | 'append'; markdown?: string; blocks?: Block[]; ifUnchangedSince?: number; foreignRefs?: string[] };
+export type ContentInput = { mode: 'replace' | 'append'; markdown?: string; blocks?: Block[]; ifUnchangedSince?: number; foreignRefs?: string[]; agent?: boolean };
 
 /**
  * The databases named by inline database tags (`<database id="…"/>`, no `link`) in ErNation
@@ -116,6 +116,8 @@ function refusal(r: Exclude<WriteContentResult, { ok: true }>): never {
       fail(400, 'invalid_content');
     case 'hidden_placeholder_in_body':
       fail(400, 'hidden_placeholder_in_body');
+    case 'room_busy':
+      roomBusy(r.retryAfter);
     default:
       fail(404, 'page_not_found');
   }
@@ -133,6 +135,7 @@ export async function writeRoomContent(env: Env, pageId: string, input: ContentI
     ...(input.markdown !== undefined ? { markdown: input.markdown } : { blocks: input.blocks }),
     ...(input.ifUnchangedSince !== undefined ? { ifUnchangedSince: input.ifUnchangedSince } : {}),
     ...(input.foreignRefs?.length ? { foreignRefs: input.foreignRefs } : {}),
+    ...(input.agent ? { agent: true } : {}),
   });
   if (!r.ok) refusal(r);
   return { edited_at: r.editedAt };
@@ -166,7 +169,7 @@ export async function writeContentWithPage(
   if (page.locked) fail(409, 'page_locked');
   const children = new Set(((extra[0]?.results ?? []) as { id: string }[]).map((r) => r.id));
   const foreignRefs = refs.filter((id) => !children.has(id));
-  return { ...(await writeRoomContent(env, page.id, { ...checked, foreignRefs }, me.id)), page, level };
+  return { ...(await writeRoomContent(env, page.id, { ...checked, foreignRefs, agent: isAgent(me) }, me.id)), page, level };
 }
 
 /**
@@ -220,15 +223,25 @@ export async function readContent(
   me: AuthUser,
   pageId: string,
   format: 'markdown' | 'json',
-  reader?: { origin: string; lang: 'tr' | 'en' },
-): Promise<{ content: string; edited_at: number; edited_by: string | null }> {
-  const { access, extra } = await pageAccess(db, me, pageId, [contentStmt(db, pageId, format)]);
+  reader?: { origin: string; lang: 'tr' | 'en'; offset?: number },
+): Promise<{ content: string; edited_at: number; edited_by: string | null; next_offset?: number | null }> {
+  // An agent (an access token) reads references to pages it cannot see masked, as on /v1 and MCP
+  // (P7-R66), and its markdown in the same budgeted parts (P7-R71): `next_offset` (null at the end)
+  // is where the next part starts (`start_offset`). The app's session reads the whole copy.
+  const agent = reader !== undefined && isAgent(me);
+  const offset = reader?.offset ?? 0;
+  const stmt = agent && format === 'markdown' ? contentWindowStmt(db, pageId, offset, FETCH_PART_CHARS + FETCH_LOOKAHEAD) : contentStmt(db, pageId, format);
+  const { access, extra } = await pageAccess(db, me, pageId, [stmt]);
   const { page } = checkLevel(access, 'view');
   if (page.kind === 'database') fail(400, 'database_has_no_content');
+  if (agent && format === 'markdown') {
+    const row = extra[0]?.results[0] as { edited_at?: number; edited_by?: string | null } | undefined;
+    const part = await maskedBodyPart(db, me.id, pageId, offset, extra[0], reader.origin, reader.lang);
+    return { content: part.markdown, edited_at: part.edited_at, edited_by: row?.edited_by ?? null, next_offset: part.next };
+  }
   const out = contentOf(extra[0], format);
-  // An agent (an access token) reads references to pages it cannot see masked, as on /v1 and MCP (P7-R66).
-  if (!reader || !isAgent(me)) return out;
-  return { ...out, content: format === 'json' ? await maskJson(db, me.id, out.content, reader.origin, reader.lang) : (await maskPart(db, me.id, out.content, reader.origin, reader.lang, Infinity)).markdown };
+  if (!agent) return out;
+  return { ...out, content: await maskJson(db, me.id, out.content, reader.origin, reader.lang) };
 }
 
 /** The JSON copy (Block[] as text) as a reader may see it: unchanged unless it names a page they cannot see. */
@@ -376,8 +389,15 @@ export function checkEdit(input: unknown): ContentEdit {
   return bad();
 }
 
+/** 429 `room_busy` with Retry-After: agents' edits used the room's budget (P7-R70). */
+function roomBusy(seconds: number): never {
+  const s = Math.max(1, Math.ceil(seconds));
+  return fail(429, 'room_busy', { params: { seconds: s }, headers: { 'retry-after': String(s) } });
+}
+
 /** The room's refusal of an edit as the API's error. */
 function editRefusal(r: Extract<EditContentResult, { ok: false }>): never {
+  if (r.code === 'room_busy') roomBusy(r.retryAfter ?? 1);
   if (r.code === 'page_conflict' || (r.code === 'content_reference_changed' && r.markdown !== undefined)) {
     throw new ContentConflict(r.editedAt ?? 0, r.markdown ?? '', r.code);
   }
@@ -416,7 +436,7 @@ export async function editContentWithPage(
   if (page.locked) fail(409, 'page_locked');
   const children = new Set(((extra[0]?.results ?? []) as { id: string }[]).map((r) => r.id));
   const foreignRefs = refs.filter((id) => !children.has(id));
-  const r = await roomStub(env, page.id).editContent(edit, { id: me.id, ...(me.connection ? { connection: me.connection.id } : {}) }, {
+  const r = await roomStub(env, page.id).editContent(edit, { id: me.id, ...(me.connection ? { connection: me.connection.id } : {}), ...(isAgent(me) ? { agent: true } : {}) }, {
     pageId: page.id,
     origin: opts.origin,
     lang: opts.lang,
@@ -453,7 +473,8 @@ export async function bodyPart(db: D1Database, pageId: string, offset: number, r
 }
 
 /** The canonical forms the app writes: a page path and an uploaded file's path (their page id first). */
-const PAGE_PATH = /^\/p\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})(?:[?#][^%]*)?$/;
+/** Only a bare path: one with a query (`?peek=<row>`, any id) or an anchor goes through refsOfHref (P7-R71). */
+const PAGE_PATH = /^\/p\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/;
 const FILE_PATH = /^\/api\/files\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\/[0-9a-f-]{36}$/;
 /** Tags whose `id` names a page or a database (not `mention-user`, `mention-date`). */
 const PAGE_ID_TAGS: ReadonlySet<string> = new Set(['mention-page', 'page', 'page-link', 'database']);

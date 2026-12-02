@@ -655,7 +655,7 @@ function planUpdate(blocks: Block[], edit: Extract<MarkdownEdit, { mode: 'update
       if (total > 1 && u.replace_all !== true) return { ok: false, code: 'anchor_ambiguous', params: { anchor: shown(old) } };
     }
     if (total === 0) {
-      // The page as the reader sees it, rendered at most once a call.
+      // The page as the reader sees it: rendered once, and again only after an update changed it.
       whole ??= maskedMarkdown(work, view);
       if (old !== '' && whole.includes(old)) return { ok: false, code: 'match_spans_blocks', params: { anchor: shown(old) } };
       warnings.push(`Not found: “${shown(old)}”`);
@@ -696,6 +696,7 @@ function planUpdate(blocks: Block[], edit: Extract<MarkdownEdit, { mode: 'update
       b.content = content;
       mdOf.delete(b);
       mapOf.delete(b);
+      whole = null;
     }
   }
   if (matched === 0) return { ok: false, code: 'match_not_found' };

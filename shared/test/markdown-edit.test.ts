@@ -81,6 +81,13 @@ describe('update', () => {
     expect(planMarkdownEdit(doc(), { mode: 'update', updates: [{ old_str: 'yok', new_str: 'x' }] })).toEqual({ ok: false, code: 'match_not_found' });
   });
 
+  it('the match_spans_blocks check sees what earlier updates of the same call wrote', () => {
+    const blocks = [para('a', t('Bir iki')), para('b', t('üç dört'))];
+    // After the first update "iki yeni" ends block a: the second spans a and b only then.
+    const r = planMarkdownEdit(blocks, { mode: 'update', updates: [{ old_str: 'yok', new_str: 'x' }, { old_str: 'iki', new_str: 'iki yeni' }, { old_str: 'yeni\nüç', new_str: 'x' }] });
+    expect(r).toEqual({ ok: false, code: 'match_spans_blocks', params: { anchor: 'yeni\nüç' } });
+  });
+
   it('a match found twice without replace_all → anchor_ambiguous; replace_all splices every match in a block (right to left)', () => {
     const blocks = [para('p', t('a-b a-b a-b')), para('q', t('a-b'))];
     expect(planMarkdownEdit(blocks, { mode: 'update', updates: [{ old_str: 'a-b', new_str: 'x' }] })).toMatchObject({ ok: false, code: 'anchor_ambiguous' });

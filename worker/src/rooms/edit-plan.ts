@@ -23,7 +23,7 @@ export type EditContentOptions = {
 
 export type EditContentResult =
   | { ok: true; edited_at: number; warnings: string[] }
-  | { ok: false; status: number; code: string; params?: Record<string, string | number>; markdown?: string; editedAt?: number };
+  | { ok: false; status: number; code: string; params?: Record<string, string | number>; markdown?: string; editedAt?: number; retryAfter?: number };
 
 export const editRefused = (status: number, code: string, params?: Record<string, string | number>): EditContentResult => ({ ok: false, status, code, ...(params ? { params } : {}) });
 

@@ -162,6 +162,7 @@ export const ERRORS = {
   match_not_found: 'Değiştirilecek metin bulunamadı.',
   match_spans_blocks: 'Değiştirilecek metin tek bir bloğun içinde olmalı.',
   too_many_edits: 'Bir istekte en çok {max} değişiklik yapılabilir; daha küçük parçalara bölün.',
+  room_busy: 'Bu sayfa şu an çok sayıda yapay zekâ düzenlemesi alıyor; {seconds} sn sonra yeniden deneyin. Sayfayı açık düzenleyen kişiler etkilenmez.',
   hidden_placeholder_in_body: 'Gövde “Erişilemeyen sayfa” yer tutucusu içeriyor; yer tutucular yalnız oldukları yerde kalabilir (insert ya da update ile); yeni gövdeye koymayın.',
   content_reference_changed: 'Gövde göremediğiniz bir sayfaya başvuruyor; “Erişilemeyen sayfa” yer tutucularını aynı sırada ve değiştirmeden bırakın, göremediğiniz bir sayfaya yeni başvuru eklemeyin.',
   // The Notion-shaped API's pages (Plan 7 Task 4)
