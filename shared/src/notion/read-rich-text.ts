@@ -3,11 +3,14 @@
 // fromRichText (a /v1 request, refused whole when one object is wrong) a read never fails: what
 // ErNation cannot hold becomes its plain text. References go through `refs`: a user mention takes
 // the mapped user, a page or database mention stays only for a page ErNation has, a link to such a
-// page becomes its ErNation address; each reference not kept is passed to `refs.lost`.
+// page becomes its ErNation address; each reference not kept, and each unsafe link, is passed to
+// `refs.lost`. Plan 8's page bodies and comments (Task 9's transformRichText) and rich text cells
+// (Task 8's values) are this one implementation.
 import type { InlineContent, Mention, StyledText, Styles } from '../blocks/types';
 import { BLOCK_COLORS } from '../blocks/spec';
 import { instantOf } from '../database/dates';
 import { utcMinute, zonedValue } from '../database/display';
+import { isUnsafeLink } from '../io/split-markdown';
 import { parseRef } from './ids';
 
 export type RichTextRefs = {
@@ -19,8 +22,11 @@ export type RichTextRefs = {
   origin: string | null;
   /** The workspace zone a date mention's wall time is read in. */
   tz: string;
-  /** A user, page or Notion page link not kept (its Notion id). */
-  lost?(kind: 'user' | 'page', id: string): void;
+  /**
+   * A reference not kept: a user or a page (or Notion page link) by its Notion id; an unsafe link
+   * (`kind: 'link'`) with id '' — its address is never passed on.
+   */
+  lost?(kind: 'user' | 'page' | 'link', id: string): void;
 };
 
 /** References kept as Notion wrote them (no people map, every page known): what a plain read gives. */
@@ -60,14 +66,9 @@ function stylesOf(a: NotionRichTextItem['annotations']): Styles {
   return s as Styles;
 }
 
-/**
- * Whether a link may be kept, read as a browser reads it (U+0000–U+0020 removed, case folded): only
- * `http:`, `https:`, `mailto:`, `tel:` and addresses without a scheme pass (Plan 6's Markdown rule).
- */
+/** Whether a link may be kept: not empty, and safe by Plan 6's import rule (shared `isUnsafeLink`). */
 export function safeHref(url: string): boolean {
-  const u = url.replace(/[\u0000- ]/g, '').toLowerCase();
-  if (u === '') return false;
-  return !/^[a-z][a-z0-9+.-]*:/.test(u) || /^(https?|mailto|tel):/.test(u);
+  return url.replace(/[\u0000-\u0020]/g, '') !== '' && !isUnsafeLink(url);
 }
 
 const dashed = (hex: string) => {
@@ -81,11 +82,14 @@ const NOTION_RELATIVE = /^\/(?:[^?#]*-)?([0-9a-f]{32})(?:[?#].*)?$/i;
  * A link as ErNation keeps it: a link to a page ErNation has (notion.so, notion.site, a relative
  * Notion link, an ErNation /p/ link) → `${origin}/p/<id>` with its block anchor as `#b-<block>`; a
  * Notion link to a page ErNation lacks → its absolute notion.so address (`lost('page', id)`); an
- * unsafe address → null.
+ * unsafe address → null (`lost('link', '')`; an empty one is no link at all).
  */
 export function mapNotionHref(url: string, refs: RichTextRefs): string | null {
   const href = url.trim();
-  if (!safeHref(href)) return null;
+  if (!safeHref(href)) {
+    if (href !== '') refs.lost?.('link', '');
+    return null;
+  }
   const rel = NOTION_RELATIVE.exec(href);
   const ref = rel ? { kind: 'id' as const, id: dashed(rel[1]!) } : /^https?:\/\//i.test(href) ? parseRef(href) : null;
   if (ref?.kind !== 'id') return href;
@@ -141,8 +145,12 @@ function mentionItem(item: NotionRichTextItem, styles: Styles, refs: RichTextRef
       return asText();
     }
     case 'date': {
-      const date = mentionDate(str(obj(m.date).start), refs.tz);
-      return date === null ? asText() : [mentionOf('date', '', date, '')];
+      const d = obj(m.date);
+      const date = mentionDate(str(d.start), refs.tz);
+      if (date === null) return asText();
+      // An ErNation date mention holds one date: a range reads as two mentions with Notion's arrow between them.
+      const end = d.end ? mentionDate(str(d.end), refs.tz) : null;
+      return end === null ? [mentionOf('date', '', date, '')] : [mentionOf('date', '', date, ''), run(' → ', styles), mentionOf('date', '', end, '')];
     }
     case 'link_preview':
       return linkOrText(plain || str(obj(m.link_preview).url), styles, str(obj(m.link_preview).url), refs);
@@ -159,7 +167,8 @@ function mentionItem(item: NotionRichTextItem, styles: Styles, refs: RichTextRef
 /**
  * Notion rich text → inline content: annotations and colours kept; a user mention → the mapped
  * user (label without `@`); a page or database mention ErNation has → a page mention, else its
- * text; a date mention → a date mention; a link preview or link mention → a link; links through
+ * text; a date mention → a date mention (a range → start, ' → ', end); a link preview or link
+ * mention → a link; links through
  * mapNotionHref; an inline equation → an inline equation; anything else its plain text. Never fails.
  */
 export function readRichText(rt: unknown, refs: RichTextRefs): InlineContent[] {
@@ -183,4 +192,9 @@ export function readRichText(rt: unknown, refs: RichTextRefs): InlineContent[] {
     }
   }
   return out;
+}
+
+/** The plain text of rich text (captions, code, titles). */
+export function plainRichText(rt: readonly NotionRichTextItem[] | undefined): string {
+  return (rt ?? []).map((i) => i.plain_text ?? i.text?.content ?? '').join('');
 }

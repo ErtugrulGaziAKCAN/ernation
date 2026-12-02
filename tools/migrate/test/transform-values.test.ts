@@ -8,6 +8,8 @@ import { indexDataSources, transformSchema } from '../src/transform/schema';
 import { rowMeta, transformRows, transformValues } from '../src/transform/values';
 import { mapOptionId } from '../src/transform/options';
 import { createTransformCtx, TransformError, type TransformCtx } from '../src/transform/context';
+import { transformRichText } from '../src/transform/rich-text';
+import { ReportSink } from '../src/report-keys';
 import { DB_TASKS, HOSTED_URL, MIGRATED_PROJECT, NOTION_USERS, OPT, PROJECTS, RELATION_ITEMS, ROW, ROW_ID, TASKS, UNMIGRATED_PAGE, USERS } from './fixtures/notion-databases';
 
 // Task 8: row values (F33 read side), people (F47), relations outside the extract, files,
@@ -216,6 +218,27 @@ describe('rich text cells read references as page bodies do (P8-R64)', () => {
       { type: 'link', href: `https://ernation.test/p/${MIGRATED_PROJECT}`, content: [{ type: 'text', text: 'bağlantı', styles: {} }] },
     ]);
     expect(ctx.report.items().filter((i) => i.what === 'mention:unmigrated')).toEqual([{ kind: 'dropped', object: ROW_ID, what: 'mention:unmigrated', detail: UNMIGRATED_PAGE }]);
+  });
+
+  it('an unsafe link in a cell is reported link:unsafe and a date range keeps its end, as in page bodies', () => {
+    const { ctx, schema } = setup();
+    const rich = [
+      { type: 'text', text: { content: 'tıkla', link: { url: 'javascript:alert(1)' } }, plain_text: 'tıkla', href: 'javascript:alert(1)' },
+      { type: 'mention', mention: { type: 'date', date: { start: '2026-03-14', end: '2026-03-16' } }, plain_text: 'March 14 → 16', href: null },
+    ];
+    const row = { ...ROW, properties: { ...ROW.properties, Notlar: { id: 'nt%3Ax', type: 'rich_text', rich_text: rich } } };
+    expect(transformValues(row, schema, ctx)['nt%3Ax']).toEqual([
+      { type: 'text', text: 'tıkla', styles: {} },
+      { type: 'mention', props: { kind: 'date', id: '', date: '2026-03-14', label: '' }, content: undefined },
+      { type: 'text', text: ' → ', styles: {} },
+      { type: 'mention', props: { kind: 'date', id: '', date: '2026-03-16', label: '' }, content: undefined },
+    ]);
+    expect(ctx.report.items().filter((i) => i.what === 'link:unsafe')).toEqual([{ kind: 'dropped', object: ROW_ID, what: 'link:unsafe' }]);
+    expect(JSON.stringify(ctx.report.items())).not.toContain('javascript');
+    // Page bodies read the same way (Task 9's transformRichText is the shared reader).
+    const body = { ...ctx, pageId: ROW_ID, report: new ReportSink() };
+    expect(transformRichText(rich, body)).toEqual(transformValues(row, schema, ctx)['nt%3Ax']);
+    expect(body.report.items()).toEqual([{ kind: 'dropped', object: ROW_ID, what: 'link:unsafe' }]);
   });
 
   it('a title over 2,000 characters is cut and reported content:cut', () => {

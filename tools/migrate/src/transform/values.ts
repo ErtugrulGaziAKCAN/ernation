@@ -16,7 +16,8 @@ const optionOf = (ctx: TransformCtx, id: string) => ctx.options.get(id) ?? mapOp
 /**
  * How rich text in a value of `object` (a row) reads references, as page bodies do (P8-R64): user
  * mentions through `ctx.people`, page mentions and Notion links only to pages in the extract
- * (`${origin}/p/<id>`); every other one keeps its text and is reported `mention:unmigrated`.
+ * (`${origin}/p/<id>`); every other one keeps its text and is reported `mention:unmigrated`; an
+ * unsafe link keeps its text and is reported `link:unsafe` (never its address).
  */
 export function richTextRefs(ctx: TransformCtx, object: string): RichTextRefs {
   return {
@@ -24,7 +25,8 @@ export function richTextRefs(ctx: TransformCtx, object: string): RichTextRefs {
     page: (id) => ctx.migrated.has(id),
     origin: ctx.origin,
     tz: ctx.tz,
-    lost: (_kind, id) => ctx.report.add({ kind: 'dropped', object, what: 'mention:unmigrated', detail: id }),
+    lost: (kind, id) =>
+      kind === 'link' ? ctx.report.add({ kind: 'dropped', object, what: 'link:unsafe' }) : ctx.report.add({ kind: 'dropped', object, what: 'mention:unmigrated', detail: id }),
   };
 }
 

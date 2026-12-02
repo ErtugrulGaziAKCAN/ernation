@@ -26,7 +26,8 @@ export type PeopleOverrides = {
 /**
  * Every Notion user an extract names, with the name it shows when one does: any `{ object: 'user',
  * id }` inside the given objects (row authors and editors, people values and their property items,
- * user mentions in rich text, comment authors, block authors). Walked with an explicit stack.
+ * user mentions in rich text, comment authors, block authors, and the people views name, through
+ * `viewUsers`). Walked with an explicit stack.
  */
 export function referencedUsers(...roots: unknown[]): Map<string, string | null> {
   const out = new Map<string, string | null>();

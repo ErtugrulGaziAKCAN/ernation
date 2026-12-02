@@ -110,9 +110,13 @@ export function fromMcpView(def: unknown): NotionView | null {
 /** Resolves property and option references (ids or Notion names) against the ErNation schema. */
 class Refs {
   private readonly byId: Map<string, PropertyDef>;
+  /** Notion users the views named (filters, group keys). */
+  readonly seenPeople = new Set<string>();
+  /** Notion users named since the last clear that the people map does not have. */
+  readonly unmapped = new Set<string>();
   constructor(
     private readonly schema: Schema,
-    private readonly ctx: TransformCtx,
+    private readonly ctx: Pick<TransformCtx, 'options' | 'people'>,
   ) {
     this.byId = new Map(schema.properties.map((p) => [p.id, p]));
   }
@@ -153,9 +157,14 @@ class Refs {
     return out;
   }
 
-  /** A Notion user's ErNation id (as a people value holds it); an unmapped one as written. */
-  person(id: string): string {
-    return this.ctx.people.get(id) ?? id;
+  /** A Notion user's ErNation id (as a people value holds it); an unmapped one as written (and noted). `user://<id>` is the MCP form. */
+  person(ref: string): string {
+    const id = ref.replace(/^user:\/\//, '');
+    this.seenPeople.add(id);
+    const mapped = this.ctx.people.get(id);
+    if (mapped !== undefined) return mapped;
+    this.unmapped.add(id);
+    return id;
   }
 
   /** A group's key: an option's ErNation id, a status group's id, a person's ErNation id, '' for the empty group, else the value as written. */
@@ -187,6 +196,23 @@ class Refs {
       },
     };
   }
+}
+
+/**
+ * The Notion users views name only as bare ids (people, created_by and last_edited_by filter
+ * values and group keys), as `{ object: 'user', id }` objects, so `referencedUsers` takes them
+ * with the rest of the extract and every one of them gets a people record (P8-R64).
+ */
+export function viewUsers(views: object[] | null, source: 'rest' | 'mcp', schema: Schema): { object: 'user'; id: string }[] {
+  const refs = new Refs(schema, { options: new Map(), people: new Map() });
+  for (const raw of views ?? []) {
+    const v = source === 'mcp' ? fromMcpView(raw) : isObj(raw) ? (raw as NotionView) : null;
+    if (!v) continue;
+    refs.filter(v.filter);
+    refs.group(v.configuration?.group_by);
+    refs.group(v.configuration?.sub_group_by);
+  }
+  return [...refs.seenPeople].map((id) => ({ object: 'user' as const, id }));
 }
 
 const readableGroup = (v: NotionView, refs: Refs) => !!(v.configuration?.group_by && refs.prop(v.configuration.group_by.property_id));
@@ -246,7 +272,8 @@ function viewInput(v: NotionView, type: FullView['type'], schema: Schema, refs: 
  * `null` (no source had the views) → one default table view and one `view:unreadable`. At least
  * one view always comes back. A database in `inventory.templates` gets one `database:template`
  * and one `page:layout` report (parity §4.9). People in filters and group keys are mapped through
- * `ctx.people`. A board with no readable grouping or a calendar with no readable date property is
+ * `ctx.people` (a person it lacks is reported `view:unreadable` with `<view>:people`; viewUsers
+ * gives preflight every such id first). A board with no readable grouping or a calendar with no readable date property is
  * kept with defaults and reported `view:unreadable` (`<view>:group_by`, `<view>:calendar_by`).
  * `related`: the extract's schemas (database id → schema), so formulas that read other databases
  * are typed as the DO types them. Chart settings and gallery card settings are not carried yet:
@@ -289,6 +316,7 @@ export function transformViews(
       ctx.report.add({ kind: 'manual', object: owner, what: 'view:form', detail: v.id });
       continue;
     }
+    refs.unmapped.clear();
     const asTable = Object.hasOwn(AS_TABLE, v.type);
     const type = asTable ? 'table' : (VIEW_TYPES as readonly string[]).includes(v.type) ? (v.type as FullView['type']) : null;
     const input = type === null ? null : viewInput(v, type, schema, refs, asTable);
@@ -304,6 +332,8 @@ export function transformViews(
     if (type === 'calendar' && !(v.configuration?.calendar_by && refs.prop(v.configuration.calendar_by.property_id))) {
       ctx.report.add({ kind: 'manual', object: owner, what: 'view:unreadable', detail: `${v.id}:calendar_by` });
     }
+    // A person the people map lacks keeps the Notion id, which matches nobody: named for the user.
+    if (refs.unmapped.size > 0) ctx.report.add({ kind: 'manual', object: owner, what: 'view:unreadable', detail: `${v.id}:people` });
     out.push(r.view);
   }
   if (out.length === 0) out.push(fallback());

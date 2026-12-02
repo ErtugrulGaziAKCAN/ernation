@@ -63,6 +63,14 @@ export const REPORT_KEYS = {
   'comment:cut': 'dropped',
   'linked_view:cut': 'dropped',
   'text:too_long': 'dropped',
+  // Task 9's fix rounds (blocks, links, comment threads).
+  'block:synced_missing': 'dropped',
+  'link:unsafe': 'dropped',
+  'comment:anchor_page': 'dropped',
+  'comment:anchor_table': 'mapped',
+  'comment:anchor_parent': 'mapped',
+  'comment:anchor_column': 'mapped',
+  'comment:time_invalid': 'mapped',
 } as const satisfies Record<string, ReportClass>;
 
 export type ReportKey = keyof typeof REPORT_KEYS;

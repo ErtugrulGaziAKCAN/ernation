@@ -2,6 +2,7 @@ import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
+import { REPORT_KINDS } from '../src/transform/rich-text';
 import { REPORT_KEYS, ReportRefused, ReportSink, writeReportItems, type ReportKey } from '../src/report-keys';
 
 // F32: the only report keys, each with one class.
@@ -16,10 +17,13 @@ const EXPECTED = {
     'view:timeline', 'view:map', 'view:feed', 'view:dashboard', 'block:embed', 'block:link_preview', 'block:synced_link', 'block:template', 'icon:custom_emoji',
     'property:button', 'property:verification', 'property:place', 'rollup:unknown_function', 'property:unknown', 'code:language',
   ],
-  mapped: ['name:normalized', 'name:empty', 'option:id_mapped', 'schema:default', 'icon:emoji_fallback', 'uid:prefix_changed'],
+  mapped: [
+    'name:normalized', 'name:empty', 'option:id_mapped', 'schema:default', 'icon:emoji_fallback', 'uid:prefix_changed', 'comment:anchor_table', 'comment:anchor_parent',
+    'comment:anchor_column', 'comment:time_invalid',
+  ],
   dropped: [
     'relation:target_missing', 'mention:unmigrated', 'file:too_large', 'file:failed', 'block:empty_media', 'icon:insecure_url', 'formula:unsupported', 'content:cut',
-    'comment:cut', 'linked_view:cut', 'text:too_long',
+    'comment:cut', 'linked_view:cut', 'text:too_long', 'block:synced_missing', 'link:unsafe', 'comment:anchor_page',
   ],
 };
 
@@ -36,6 +40,12 @@ describe('REPORT_KEYS', () => {
     expect(byClass).toEqual(EXPECTED);
     const all = Object.values(EXPECTED).flat();
     expect(new Set(all).size).toBe(all.length);
+  });
+
+  it('every key and kind the block, icon and thread transforms emit is one the sink takes', () => {
+    const sink = new ReportSink();
+    for (const [what, kind] of Object.entries(REPORT_KINDS)) sink.add({ kind, object: 'x', what: what as ReportKey });
+    expect(sink.items()).toHaveLength(Object.keys(REPORT_KINDS).length);
   });
 
   it('the sink refuses an unknown key', () => {

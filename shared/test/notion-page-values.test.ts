@@ -159,4 +159,23 @@ describe('fromNotionPageValue', () => {
     expect(readRichText([rich[2]], { user: (id) => id, page: () => true, origin: null, tz: 'UTC' })).toEqual([{ type: 'mention', props: { kind: 'page', id: page(2), date: '', label: 'Eski' }, content: undefined }]);
     expect(readRichText([textObj('x', { text: { content: 'x', link: { url: 'javascript:alert(1)' } } })], { user: () => null, page: () => false, origin: null, tz: 'UTC' })).toEqual([{ type: 'text', text: 'x', styles: {} }]);
   });
+
+  it('an unsafe link keeps its text and is passed to lost as a link, without its address', () => {
+    const lost: [string, string][] = [];
+    const refs: RichTextRefs = { user: () => null, page: () => false, origin: null, tz: 'UTC', lost: (k, id) => lost.push([k, id]) };
+    expect(readRichText([textObj('tıkla', { text: { content: 'tıkla', link: { url: ' JaVaScRiPt:alert(1)' } } }), textObj('boş', { text: { content: 'boş', link: { url: '  ' } } })], refs)).toEqual([
+      { type: 'text', text: 'tıkla', styles: {} },
+      { type: 'text', text: 'boş', styles: {} },
+    ]);
+    expect(lost).toEqual([['link', '']]);
+  });
+
+  it('a date-range mention keeps start and end with Notion\'s arrow', () => {
+    const range = { type: 'mention', mention: { type: 'date', date: { start: '2026-03-14', end: '2026-03-16' } }, plain_text: 'March 14 → 16', href: null, annotations: { bold: true } };
+    expect(readRichText([range], { user: () => null, page: () => false, origin: null, tz: 'Europe/Istanbul' })).toEqual([
+      { type: 'mention', props: { kind: 'date', id: '', date: '2026-03-14', label: '' }, content: undefined },
+      { type: 'text', text: ' → ', styles: { bold: true } },
+      { type: 'mention', props: { kind: 'date', id: '', date: '2026-03-16', label: '' }, content: undefined },
+    ]);
+  });
 });

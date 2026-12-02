@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { indexDataSources, transformSchema } from '../src/transform/schema';
-import { fromMcpView, transformViews } from '../src/transform/views';
+import { fromMcpView, transformViews, viewUsers } from '../src/transform/views';
+import { buildPeople, referencedUsers } from '../src/transform/people';
 import { mapOptionId } from '../src/transform/options';
 import { createTransformCtx, type TransformCtx } from '../src/transform/context';
 import { DB_TASKS, OPT, PROJECTS, TASKS, USERS } from './fixtures/notion-databases';
@@ -141,6 +142,32 @@ describe('transformViews', () => {
       group_by: { property: 'pp1' },
       group_settings: { manual: [people.get(USERS.bora), people.get(USERS.ayse), ''], hidden: [people.get(USERS.ayse)] },
     });
+  });
+
+  it('a person only a view names gets a people record, and one the map lacks is reported', () => {
+    const ONLY_IN_VIEW = 'a9000000-0000-4000-8000-000000000009';
+    const view = {
+      object: 'view',
+      id: VIEW,
+      name: 'Kişi',
+      type: 'board',
+      filter: { property: 'pp1', people: { contains: ONLY_IN_VIEW } },
+      sorts: [],
+      configuration: { group_by: { property_id: 'cby1', groups: [{ value: USERS.ayse }] } },
+    };
+    const { ctx, schema } = setup();
+    const users = viewUsers([view], 'rest', schema);
+    expect(users.map((u) => u.id).sort()).toEqual([USERS.ayse, ONLY_IN_VIEW].sort());
+    const seen = referencedUsers(users);
+    expect(buildPeople([], { map: {}, placeholders: [] }, seen).find((r) => r.notion_id === ONLY_IN_VIEW)).toMatchObject({ accept_placeholder: true });
+    // Without a mapping the id stays and the view is named for the user.
+    transformViews([view], 'rest', schema, ctx, DB_TASKS);
+    expect(reports(ctx, 'view:')).toEqual([{ kind: 'manual', object: DB_TASKS, what: 'view:unreadable', detail: `${VIEW}:people` }]);
+    // With one, nothing is reported.
+    const mapped = setup({ people: new Map([[ONLY_IN_VIEW, 'e0000000-0000-4000-8000-0000000000f9'], [USERS.ayse, 'e0000000-0000-4000-8000-0000000000a1']]) });
+    const [out] = transformViews([view], 'rest', mapped.schema, mapped.ctx, DB_TASKS);
+    expect(out).toMatchObject({ filter: { property: 'pp1', condition: 'contains', value: 'e0000000-0000-4000-8000-0000000000f9' } });
+    expect(reports(mapped.ctx, 'view:')).toEqual([]);
   });
 
   it('a board with no readable grouping and a calendar with no date are named view:unreadable', () => {
