@@ -637,7 +637,7 @@ export const tr = {
         page: { title: 'Sayfa', subtitle: 'Bu sayfanın içine bir alt sayfa ekleyin.', aliases: 'alt sayfa,yeni sayfa' },
         database: { title: 'Veritabanı - Tam sayfa', subtitle: 'Alt sayfa olarak bir veritabanı ekleyin.', aliases: 'veritabanı,tablo,database' },
         databaseInline: { title: 'Veritabanı - Satır içi', subtitle: 'Sayfanın içinde bir veritabanı ekleyin.', aliases: 'veritabanı,tablo,satır içi,inline' },
-        linkedView: { title: 'Bağlantılı görünüm', subtitle: 'Başka bir veritabanını bu sayfada gösterin.', aliases: 'bağlantılı,görünüm,linked' },
+        linkedView: { title: 'Bağlantılı görünüm', subtitle: 'Başka bir veritabanını burada gösterin.', aliases: 'bağlantılı,görünüm,linked' },
         pageLink: { title: 'Sayfaya bağlantı', subtitle: 'Var olan bir sayfaya bağlantı verin.', aliases: 'bağlantı,link' },
         table: { title: 'Tablo', subtitle: 'Basit bir tablo ekleyin.', aliases: 'tablo,satır,sütun' },
         columns2: { title: '2 sütun', subtitle: 'Blokları yan yana 2 sütuna bölün.', aliases: 'iki sütun,sütunlar' },
