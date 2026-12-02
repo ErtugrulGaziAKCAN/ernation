@@ -92,6 +92,20 @@ const V1: Record<string, Case[]> = {
   ],
 };
 
+/**
+ * A token's reads and writes on /api (P7-R66: masked as /v1; P7-R68: template content is a missing
+ * page there too). Not in the coverage test (the census lists /v1 and MCP); the content routes Task 4
+ * masks and the row properties read.
+ */
+const API: Record<string, Case[]> = {
+  'GET /api/pages/:id/content': [
+    { byId: (id) => rest('GET', `/api/pages/${id}/content`) },
+    { byId: (id) => rest('GET', `/api/pages/${id}/content?format=json`) },
+  ],
+  'PUT /api/pages/:id/content': [{ byId: (id) => rest('PUT', `/api/pages/${id}/content`, { mode: 'append', markdown: 'ajan' }) }],
+  'GET /api/pages/:id/properties': [{ byId: (id) => rest('GET', `/api/pages/${id}/properties`) }],
+};
+
 const MCP: Record<string, Case[]> = {
   search: [{ lists: () => tool('search', { query: 'Şablon' }) }],
   fetch: [{ byId: (id) => tool('fetch', { id }) }],
@@ -160,7 +174,7 @@ describe('template census (P7-R68)', () => {
     expect([...TOOL_NAMES].sort()).toEqual(Object.keys(MCP).sort());
   });
 
-  for (const [surface, table] of [['/v1', V1], ['MCP', MCP]] as const) {
+  for (const [surface, table] of [['/v1', V1], ['MCP', MCP], ['token /api', API]] as const) {
     it(`every ${surface} surface answers template content as a missing page and lists none of it`, async () => {
       const before = await snapshot();
       for (const [name, cases] of Object.entries(table)) {
@@ -182,4 +196,60 @@ describe('template census (P7-R68)', () => {
       expect(await snapshot()).toEqual(before);
     });
   }
+});
+
+// A page body naming template content (Task 4's masked reads and edits, P7-R68): for a token it
+// names a missing page, so every masked read shows exactly what it shows for a missing id, and a
+// token edit that adds a reference to it is refused as one to a missing page.
+describe('template content named in a page body (P7-R68, Task 4 masking)', () => {
+  /** A body naming each piece of template content, or (`ids` random) the same body naming missing pages. */
+  const body = (ids: typeof tc) =>
+    `Bak <mention-page id="${ids.sub}">Alt</mention-page> ve [bağ](/p/${ids.inner}) ve <mention-page id="${ids.template}">Şablon</mention-page>\n` +
+    `[satır](/p/${plain}?peek=${ids.row})\n<page-link id="${ids.sub}">Alt</page-link>\n- son`;
+
+  async function bodyPage(title: string, markdown: string): Promise<string> {
+    const p = await send('POST', '/api/pages', owner, { parent: { kind: 'teamspace', id: ts }, title });
+    const id = ((await json(p)) as { page: { id: string } }).page.id;
+    const put = await send('PUT', `/api/pages/${id}/content`, owner, { mode: 'replace', markdown });
+    expect(put.status, await put.clone().text()).toBe(200);
+    return id;
+  }
+
+  it('MCP fetch, /v1 markdown and a token /api read show it as a missing page, byte for byte; the session reads it as stored', async () => {
+    const missing = { template: crypto.randomUUID(), sub: crypto.randomUUID(), inner: crypto.randomUUID(), row: crypto.randomUUID() };
+    const named = await bodyPage('Şablona bakan', body(tc));
+    const none = await bodyPage('Yoğa bakan', body(missing));
+    const reads: [string, (id: string) => Promise<string>][] = [
+      ['MCP fetch', async (id) => (await call(token, 'fetch', { id })).data.content as string],
+      ['/v1 markdown', async (id) => JSON.parse((await rest('GET', `/v1/pages/${id}/markdown`)).text).markdown as string],
+      ['token /api markdown', async (id) => JSON.parse((await rest('GET', `/api/pages/${id}/content`)).text).content as string],
+      ['token /api json', async (id) => JSON.parse((await rest('GET', `/api/pages/${id}/content?format=json`)).text).content as string],
+    ];
+    // Block ids differ between the two pages; nothing else may.
+    const noIds = (t: string) => t.replaceAll(/"id":"[0-9a-f-]{36}"/g, '');
+    for (const [name, read] of reads) {
+      const a = await read(named);
+      for (const id of Object.values(tc)) expect(a, `${name} names ${id}`).not.toContain(id);
+      if (name === 'token /api json') expect(noIds(a), name).toBe(noIds(await read(none)));
+      else expect(a, name).toBe(await read(none));
+    }
+    expect(JSON.parse((await rest('GET', `/v1/pages/${named}/markdown`)).text).markdown).toContain('<hidden-page>');
+    // The owner's web session reads the body as stored.
+    const own = await send('GET', `/api/pages/${named}/content`, owner);
+    expect(((await own.json()) as { content: string }).content).toContain(tc.sub);
+  });
+
+  it('a token edit adding a reference to template content is refused as one to a missing page', async () => {
+    const page = await bodyPage('Düz gövde', 'Bir satır');
+    for (const [key, id] of [...Object.entries(tc), ['missing', crypto.randomUUID()]] as [string, string][]) {
+      const r = await rest('PATCH', `/v1/pages/${page}/markdown`, { type: 'insert_content', insert_content: { content: `<mention-page id="${id}">x</mention-page>` } });
+      expect({ status: r.status, code: r.code }, key).toEqual({ status: 409, code: 'content_reference_changed' });
+      const m = await call(token, 'update-page', { id: page, content: { mode: 'insert', markdown: `[bağ](/p/${id})` } });
+      expect(m.isError, key).toBe(true);
+      expect(m.data.error.code, key).toBe('content_reference_changed');
+      const made = await rest('POST', '/v1/pages', { parent: { page_id: plain }, properties: {}, markdown: `<mention-page id="${id}">x</mention-page>` });
+      expect({ status: made.status, code: made.code }, key).toEqual({ status: 409, code: 'content_reference_changed' });
+    }
+    expect(JSON.parse((await rest('GET', `/v1/pages/${page}/markdown`)).text).markdown).toBe('Bir satır');
+  });
 });

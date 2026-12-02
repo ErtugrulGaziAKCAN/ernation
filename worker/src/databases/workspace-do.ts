@@ -849,9 +849,10 @@ export class Workspace extends DurableObject {
   /**
    * Rows by id with their values as the reader sees them (query.ts `readRows`; the DO checks the
    * access itself). `one`: GET /api/pages/:id/properties, `{ database, row }`; `db`: POST
-   * /api/databases/:id/rows/read, only that database's rows (F19).
+   * /api/databases/:id/rows/read, only that database's rows (F19); `noTemplates`: a token's read, to
+   * which template content is a missing page (P7-R68).
    */
-  rows(by: Caller, ids: unknown, opts: { tz?: string; locale?: string; format?: 'ids' | 'agent'; origin?: string; one?: boolean; db?: string } = {}): Promise<DbResult<string>> {
+  rows(by: Caller, ids: unknown, opts: { tz?: string; locale?: string; format?: 'ids' | 'agent'; origin?: string; one?: boolean; db?: string; noTemplates?: boolean } = {}): Promise<DbResult<string>> {
     return this.lock(async () => {
       const ctx = this.rowsCtx();
       const r = await readRows(ctx, by, ids, opts);

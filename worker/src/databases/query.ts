@@ -1393,7 +1393,7 @@ async function pickRows(
   ctx: RowsCtx,
   by: Caller,
   wanted: string[],
-  opts: { tz: string; agent: boolean; one: boolean; db?: string; plain?: boolean },
+  opts: { tz: string; agent: boolean; one: boolean; db?: string; plain?: boolean; noTemplates?: boolean },
 ): Promise<DbResult<{ vis: Visibility; comp: Set<string>; visible: Picked[]; listable: Set<string> | undefined; now: number; plain?: PlainPage }>> {
   const { store, computer, d1 } = ctx;
   const vis = new Visibility(store, by);
@@ -1431,12 +1431,14 @@ async function pickRows(
   // A template (F10) is read only as its own page (`one`, its editor) and never by an agent: a list
   // of rows (rows/read, a peek's neighbours) or an agent's fetch finds none, as an unknown id. Nor
   // does an agent find the rows of a database under a template (P6-R68, P7-R57).
-  const templateShown = opts.one && !agent;
+  // `noTemplates`: a token reading by id on /api (P7-R68), which has no connection the DO could tell.
+  const noTemplates = agent || opts.noTemplates === true;
+  const templateShown = opts.one && !noTemplates;
   for (const id of wanted) {
     const f = store.findRow(id);
     if (f && !ours(f.db.id)) continue;
     if (f && f.row.template && !templateShown) continue;
-    if (f && agent && f.db.page.under_template) continue;
+    if (f && noTemplates && f.db.page.under_template) continue;
     if (f) {
       const vol = computer.volatileProps(f.db.id);
       picked.push({ db: f.db, row: f.row, ...(vol.size ? { override: computer.evaluate(f.db.id, f.row, { now, tz: opts.tz, only: vol }) } : {}) });
@@ -1445,7 +1447,7 @@ async function pickRows(
     const r = found.find((x) => x.id === id);
     const db = r?.parent_id ? store.get(r.parent_id) : undefined;
     if (r && r.kind !== 'row') notRow = true;
-    if (!r || r.kind !== 'row' || !db || !ours(db.id) || (r.template && !templateShown) || (agent && (r.under_template || db.page.under_template))) continue;
+    if (!r || r.kind !== 'row' || !db || !ours(db.id) || (r.template && !templateShown) || (noTemplates && (r.under_template || db.page.under_template))) continue;
     const row = rowOf(r, db.schema);
     picked.push({ db, row, override: computer.evaluate(db.id, row, { now, tz: opts.tz }) });
   }
@@ -1467,7 +1469,7 @@ async function pickRows(
     if (notRow && opts.one) {
       const page = found.find((x) => x.kind !== 'row');
       // Template content is no page at all for an agent (P7-R68): not found, as a missing one.
-      if (page && !(by.connection && (page.template || page.under_template))) {
+      if (page && !((by.connection || noTemplates) && (page.template || page.under_template))) {
         await vis.load(d1, by, [page.acl_id]);
         if (vis.rank(page.acl_id) > 0) {
           // `plain` (property items, review m7): a plain page is answered by its title.
@@ -1495,7 +1497,7 @@ export function readRows(
   ctx: RowsCtx,
   by: Caller,
   ids: unknown,
-  opts: { tz?: unknown; locale?: unknown; format?: unknown; origin?: unknown; one?: boolean; db?: string },
+  opts: { tz?: unknown; locale?: unknown; format?: unknown; origin?: unknown; one?: boolean; db?: string; noTemplates?: boolean },
 ): Promise<DbResult<string>> {
   return catching(async () => {
     if (!Array.isArray(ids) || ids.length < 1 || ids.length > MAX_READ_IDS || ids.some((x) => typeof x !== 'string')) return refuse(400, 'invalid_request');
@@ -1503,7 +1505,9 @@ export function readRows(
     const { store, computer } = ctx;
     const wanted = [...new Set(ids as string[])].filter((id) => UUID.test(id));
     if (wanted.length === 0) return refuse(404, 'page_not_found');
-    const loaded = await pickRows(ctx, by, wanted, { tz: common.tz, agent: common.format === 'agent', one: opts.one === true, ...(opts.db !== undefined ? { db: opts.db } : {}) });
+    const loaded = await pickRows(ctx, by, wanted, {
+      tz: common.tz, agent: common.format === 'agent', one: opts.one === true, ...(opts.db !== undefined ? { db: opts.db } : {}), ...(opts.noTemplates ? { noTemplates: true } : {}),
+    });
     if (!loaded.ok) return loaded;
     const { vis, comp, visible, listable, now } = loaded.value;
     const first = visible[0]!;

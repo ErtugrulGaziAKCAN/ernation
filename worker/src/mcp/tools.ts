@@ -304,7 +304,7 @@ const iso = (ms: number) => new Date(ms).toISOString();
  * more follows, `more_content` and `next_offset`; the parts concatenate to the whole markdown.
  */
 async function bodyOut(ctx: { db: D1Database; me: AuthUser; origin: string }, pageId: string, offset: number, res: D1Result | undefined) {
-  const { markdown: content, edited_at, next } = await maskedBodyPart(ctx.db, ctx.me.id, pageId, offset, res, ctx.origin, 'tr');
+  const { markdown: content, edited_at, next } = await maskedBodyPart(ctx.db, ctx.me, pageId, offset, res, ctx.origin, 'tr');
   return next !== null ? { content, edited_at: iso(edited_at), more_content: true, next_offset: next } : { content, edited_at: iso(edited_at), more_content: false };
 }
 

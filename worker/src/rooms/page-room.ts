@@ -1222,7 +1222,7 @@ export class PageRoom extends YServer {
     this.agentEdits.push({ at, ms: Math.max(measured, predicted) });
   }
 
-  private async editPlanned(edit: ContentEdit, by: { id: string }, opts: EditContentOptions, meter: { from: number; ms: number }): Promise<EditContentResult> {
+  private async editPlanned(edit: ContentEdit, by: { id: string; agent?: boolean }, opts: EditContentOptions, meter: { from: number; ms: number }): Promise<EditContentResult> {
     const lap = () => {
       const t = performance.now();
       meter.ms += t - meter.from;
@@ -1244,7 +1244,8 @@ export class PageRoom extends YServer {
     lap();
     if (ids.length > 0) {
       try {
-        seen = new Set((await visibleIdsStmt(this.roomEnv.DB, ids, by.id).all<{ id: string }>()).results.map((r) => r.id));
+        // An agent (a token or AI connection) sees no template content (P7-R68): it is a missing page.
+        seen = new Set((await visibleIdsStmt(this.roomEnv.DB, ids, by.id, by.agent === true).all<{ id: string }>()).results.map((r) => r.id));
       } catch (e) {
         this.warnOnce('ROOM_EDIT_VIEW_FAILED', errorKind(e));
         return editRefused(503, 'content_save_retry');

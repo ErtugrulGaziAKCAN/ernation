@@ -2,7 +2,7 @@ import {
   cutPoints, markdownToBlocks, maskBlocks, maskedMarkdown, MAX_MARKDOWN_CHARS, MAX_MARKDOWN_UPDATES, parseTag, refIdsOf, refsOfHref, uuidOf, type Block, type ContentEdit, type ErrorCode,
 } from '@ernation/shared';
 import { HTTPException } from 'hono/http-exception';
-import { checkLevel, pageAccess, visibleIdsStmt, type PageInfo } from '../acl/acl';
+import { checkLevel, hidesTemplates, pageAccess, visibleIdsStmt, type PageInfo } from '../acl/acl';
 import { errorBody, fail } from '../auth/http';
 import { isAgent, type AuthUser } from '../auth/session';
 import type { Env } from '../env';
@@ -236,27 +236,27 @@ export async function readContent(
   if (page.kind === 'database') fail(400, 'database_has_no_content');
   if (agent && format === 'markdown') {
     const row = extra[0]?.results[0] as { edited_at?: number; edited_by?: string | null } | undefined;
-    const part = await maskedBodyPart(db, me.id, pageId, offset, extra[0], reader.origin, reader.lang);
+    const part = await maskedBodyPart(db, me, pageId, offset, extra[0], reader.origin, reader.lang);
     return { content: part.markdown, edited_at: part.edited_at, edited_by: row?.edited_by ?? null, next_offset: part.next };
   }
   const out = contentOf(extra[0], format);
   if (!agent) return out;
-  return { ...out, content: await maskJson(db, me.id, out.content, reader.origin, reader.lang) };
+  return { ...out, content: await maskJson(db, me, out.content, reader.origin, reader.lang) };
 }
 
 /** The JSON copy (Block[] as text) as a reader may see it: unchanged unless it names a page they cannot see. */
-async function maskJson(db: D1Database, uid: string, json: string, origin: string, lang: 'tr' | 'en'): Promise<string> {
+async function maskJson(db: D1Database, viewer: Viewer, json: string, origin: string, lang: 'tr' | 'en'): Promise<string> {
   const blocks = JSON.parse(json) as Block[];
   const refs = refIdsOf(blocks, origin);
   if (refs.length === 0) return json;
-  const seen = await visibleIds(db, refs, uid);
+  const seen = await visibleIds(db, refs, viewer);
   if (refs.every((id) => seen.has(id))) return json;
   return JSON.stringify(maskBlocks(blocks, { visible: (id) => seen.has(id), origin, lang }));
 }
 
 /** A conflict's current markdown as an agent may see it (P7-R66): the same conflict, masked. */
 export async function maskedConflict(db: D1Database, me: AuthUser, e: unknown, origin: string, lang: 'tr' | 'en'): Promise<never> {
-  if (e instanceof ContentConflict && isAgent(me)) throw new ContentConflict(e.editedAt, (await maskPart(db, me.id, e.markdown, origin, lang, Infinity)).markdown, e.code);
+  if (e instanceof ContentConflict && isAgent(me)) throw new ContentConflict(e.editedAt, (await maskPart(db, me, e.markdown, origin, lang, Infinity)).markdown, e.code);
   throw e;
 }
 
@@ -561,10 +561,16 @@ export function candidateIds(text: string, origin: string): string[] {
   return [...out];
 }
 
-/** Which of `ids` user `uid` can see (none asked: none read). */
-export async function visibleIds(db: D1Database, ids: string[], uid: string): Promise<Set<string>> {
+/**
+ * Whoever reads a masked body: the person's id and the credential (`via`): a token or AI caller sees
+ * no template content (P7-R68), so a reference to one is masked as a missing page.
+ */
+export type Viewer = { id: string; via?: string };
+
+/** Which of `ids` `viewer` can see (none asked: none read). */
+export async function visibleIds(db: D1Database, ids: string[], viewer: Viewer): Promise<Set<string>> {
   if (ids.length === 0) return new Set();
-  return new Set((await visibleIdsStmt(db, ids, uid).all<{ id: string }>()).results.map((r) => r.id));
+  return new Set((await visibleIdsStmt(db, ids, viewer.id, hidesTemplates(viewer)).all<{ id: string }>()).results.map((r) => r.id));
 }
 
 /**
@@ -583,13 +589,13 @@ export const MASK_BUDGET_CHARS = 16_000;
  * the next ones start), at most MASK_BUDGET_CHARS of them: `covered` is how much of `md` the
  * answer stands for (all of it, or a prefix ending after a block when the budget ran out).
  */
-export async function maskPart(db: D1Database, uid: string, md: string, origin: string, lang: 'tr' | 'en', budget = MASK_BUDGET_CHARS): Promise<{ markdown: string; covered: string }> {
+export async function maskPart(db: D1Database, viewer: Viewer, md: string, origin: string, lang: 'tr' | 'en', budget = MASK_BUDGET_CHARS): Promise<{ markdown: string; covered: string }> {
   const whole = { markdown: md, covered: md };
   if (md === '') return whole;
   const hits = idHits(md, origin);
   if (hits.length === 0) return whole;
   const asked = new Set(hits.flatMap((h) => h.ids));
-  const seen = await visibleIds(db, [...asked], uid);
+  const seen = await visibleIds(db, [...asked], viewer);
   const unseen = hits.filter((h) => h.ids.some((id) => !seen.has(id))).sort((x, y) => x.at - y.at);
   if (unseen.length === 0) return whole;
   // The blocks around them: [the cut at or before the name, the next cut), within the budget.
@@ -621,7 +627,7 @@ export async function maskPart(db: D1Database, uid: string, md: string, origin: 
   });
   // Ids only the structural read found (an unusual spelling): asked too, so reads and writes agree.
   const more = [...new Set(parsed.flatMap((p) => refIdsOf(p.blocks, origin)))].filter((id) => !asked.has(id));
-  for (const id of await visibleIds(db, more, uid)) seen.add(id);
+  for (const id of await visibleIds(db, more, viewer)) seen.add(id);
   const view = { visible: (id: string) => seen.has(id), origin, lang };
   let out = '';
   let at = 0;
@@ -639,7 +645,7 @@ export async function maskPart(db: D1Database, uid: string, md: string, origin: 
  */
 export async function maskedBodyPart(
   db: D1Database,
-  uid: string,
+  viewer: Viewer,
   pageId: string,
   offset: number,
   res: D1Result | undefined,
@@ -647,7 +653,7 @@ export async function maskedBodyPart(
   lang: 'tr' | 'en',
 ): Promise<{ markdown: string; edited_at: number; next: number | null }> {
   const { part, edited_at, next } = await bodyPart(db, pageId, offset, res);
-  const masked = await maskPart(db, uid, part, origin, lang);
+  const masked = await maskPart(db, viewer, part, origin, lang);
   if (masked.covered.length === part.length) return { markdown: masked.markdown, edited_at, next };
   return { markdown: masked.markdown, edited_at, next: offset + codePoints(masked.covered) };
 }

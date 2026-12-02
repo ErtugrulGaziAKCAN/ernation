@@ -3,7 +3,7 @@ import {
   type ContentEdit, type ErrorCode, type NotionCtx, type PageMeta, type PropertyDef, type Schema,
 } from '@ernation/shared';
 import { Hono, type Context } from 'hono';
-import { checkLevel, pageAccess, rankOnPageSql, visibleIdsStmt, type PageAccess } from '../acl/acl';
+import { checkLevel, hidesTemplates, pageAccess, rankOnPageSql, visibleIdsStmt, type PageAccess } from '../acl/acl';
 import { fail, jsonBody, requireJson } from '../auth/http';
 import type { AuthUser } from '../auth/session';
 import {
@@ -30,6 +30,7 @@ import { v1Json, v1User } from './door';
 // its database id or its data source id (`COALESCE(data_source_id, page_id)`, Task 3's
 // `resolveDatabase`); a row reads as the Workspace DO's Notion page object (`notionPage`, the code a
 // /v1 query's results use), and its property writes go through the DO's `hiddenPlan` (P7-R75).
+// Template content is missing for a token (P7-R68: `pageAccess`, and the reference lookups here).
 
 export const v1Pages = new Hono<AppEnv>();
 
@@ -88,10 +89,10 @@ async function readRow(env: Env, me: AuthUser, id: string): Promise<RowRead> {
   return JSON.parse(unwrap(await workspace(env).rows(callerOf(me), [id], { format: 'ids', one: true }))) as RowRead;
 }
 
-/** What the caller sees of the pages `ids` name (one D1 call, none when no id). */
+/** What the caller sees of the pages `ids` name (one D1 call, none when no id); template content reads as missing for a token (P7-R68). */
 async function viewOf(db: D1Database, me: AuthUser, ids: string[]): Promise<{ seen: Set<string> }> {
   if (ids.length === 0) return { seen: new Set() };
-  const vis = await visibleIdsStmt(db, ids, me.id).all<{ id: string }>();
+  const vis = await visibleIdsStmt(db, ids, me.id, hidesTemplates(me)).all<{ id: string }>();
   return { seen: new Set(vis.results.map((r) => r.id)) };
 }
 
@@ -400,7 +401,7 @@ v1Pages.get('/:id/markdown', async (c) => {
   const { page } = checkLevel(access, 'view');
   // One code for a database on the markdown read and write (P7-R67).
   if (page.kind === 'database') fail(400, 'database_has_no_content');
-  const { markdown, edited_at, next } = await maskedBodyPart(db, me.id, id, offset, extra[0], originOf(c), langOf(c));
+  const { markdown, edited_at, next } = await maskedBodyPart(db, me, id, offset, extra[0], originOf(c), langOf(c));
   // `edited_at`: the body's own clock, the one `if_unchanged_since` compares (an ErNation extension, P7-R67).
   return v1Json(c, JSON.stringify({ object: 'page_markdown', id, markdown, truncated: next !== null, next_offset: next, edited_at: iso(edited_at) }));
 });
