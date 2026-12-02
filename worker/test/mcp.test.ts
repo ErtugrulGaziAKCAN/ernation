@@ -1422,6 +1422,14 @@ describe('views, files, versions and favorites (Plan 7 Task 7)', () => {
     expect(new Uint8Array(await (await SELF.fetch(urls.files[0].download_url)).arrayBuffer())).toEqual(bytes);
     expect(urls.unresolved.map((u: { url: string }) => u.url)).toEqual([secret.url, 'https://example.com/x.png']);
     expect(await refused(writer, 'get-file-download-urls', { urls: [own] })).toBe('capability_missing');
+    // A file of a page in the trash gets no address (N1).
+    await env.DB.prepare('UPDATE pages SET trashed_at = ? WHERE id = ?').bind(Date.now(), place).run();
+    try {
+      const trashed = await ok(memberToken, 'get-file-download-urls', { urls: [own] });
+      expect(trashed).toEqual({ files: [], unresolved: [{ url: own, reason: 'file_not_found' }] });
+    } finally {
+      await env.DB.prepare('UPDATE pages SET trashed_at = NULL WHERE id = ?').bind(place).run();
+    }
   });
 
   it('create-attachment takes at most 1 MB of data_base64 (P7-R89): just under is stored, just over is the tool\'s own file_too_large', async () => {

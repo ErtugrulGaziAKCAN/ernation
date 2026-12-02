@@ -495,6 +495,13 @@ export async function purgeExpiredUploads(env: Env, now: number, onFilesCalls: (
       db.prepare(`DELETE FROM files WHERE id IN (${staged})`).bind(ids, files),
       db.prepare(`UPDATE file_uploads SET file_id = NULL WHERE id IN (SELECT value FROM json_each(?1)) AND status = 'expired'`).bind(ids),
       db.prepare(`UPDATE file_uploads SET retag_pending = 0 WHERE id IN (SELECT value FROM json_each(?1))`).bind(JSON.stringify(retagged)),
+      // A marked upload whose file is gone (its page purged before the retag): nothing left to retag, so the 30-day cleanup may take it (N2).
+      first
+        ? db.prepare(
+          `UPDATE file_uploads SET retag_pending = 0 WHERE retag_pending = 1 AND status = 'attached'
+             AND NOT EXISTS (SELECT 1 FROM files f WHERE f.id = file_uploads.file_id AND f.page_id IS NOT NULL)`,
+        )
+        : db.prepare('SELECT 1 WHERE 0'),
       first
         ? db.prepare(
           `DELETE FROM file_uploads WHERE id IN (SELECT id FROM file_uploads WHERE status IN ('attached', 'expired') AND created_at < ?1

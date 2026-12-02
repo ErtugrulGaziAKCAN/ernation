@@ -392,8 +392,8 @@ type StoredFile = { name: string; mime: string; size: number; shard: number };
 
 /**
  * GET /api/files/<page>/<file>?exp=&sig=: the file for anyone holding a signed address, while the
- * signature holds, the hour has not passed and the file is still that page's (moved, purged or
- * staged again: 404 file_not_found, as a wrong signature). Cached privately only until it expires.
+ * signature holds, the hour has not passed and the file is still that page's and the page is not in
+ * the trash (moved, purged, staged again or trashed: 404 file_not_found, as a wrong signature). Cached privately only until it expires.
  * One D1 call.
  */
 async function signedDownload(c: Context<AppEnv>, pageId: string, fileId: string): Promise<Response> {
@@ -401,7 +401,7 @@ async function signedDownload(c: Context<AppEnv>, pageId: string, fileId: string
   const exp = c.req.query('exp');
   if (!(await verifyFileSignature(c.env, new URL(c.req.url).origin, pageId, fileId, exp, c.req.query('sig'), now))) fail(404, 'file_not_found');
   const file = await c.env.DB.prepare(
-    'SELECT f.name, f.mime, f.size, f.shard FROM files f JOIN pages p ON p.id = f.page_id WHERE f.id = ?1 AND f.page_id = ?2',
+    'SELECT f.name, f.mime, f.size, f.shard FROM files f JOIN pages p ON p.id = f.page_id WHERE f.id = ?1 AND f.page_id = ?2 AND p.trashed_at IS NULL',
   ).bind(fileId, pageId).first<StoredFile>();
   if (!file) fail(404, 'file_not_found');
   const headers = servingHeaders(file.mime, file.name);

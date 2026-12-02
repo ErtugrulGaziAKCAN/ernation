@@ -218,13 +218,14 @@ export const mcpApi = {
   async fetch(request: Request, env: Env, ctx: ExecutionContext & { props?: McpProps; auth?: { token?: unknown } }): Promise<Response> {
     const origin = new URL(request.url).origin;
     try {
+      // The caller first: nothing of an unauthenticated request's body is read or decoded (N3).
+      const me = await callerOf(env.DB, ctx.props, ctx.auth);
+      if (!me) return invalidToken(origin);
+      if (env.AUTH_PROOF) env.AUTH_PROOF.proven = true; // the rate limit may trust this credential now
       const lift = await liftAttachment(request);
       // A lifted call is one JSON-RPC object (checked when it was lifted): no batch.
       if (lift === null && (await isBatch(request))) return batchRefused();
       const call = lift ? lift.request : request;
-      const me = await callerOf(env.DB, ctx.props, ctx.auth);
-      if (!me) return invalidToken(origin);
-      if (env.AUTH_PROOF) env.AUTH_PROOF.proven = true; // the rate limit may trust this credential now
       callers.set(call, { db: env.DB, me, origin, env, waitUntil: (p) => ctx.waitUntil(p), ...(lift ? { lifted: lift.lifted } : {}) });
       return await handler(call, env, ctx);
     } catch (e) {

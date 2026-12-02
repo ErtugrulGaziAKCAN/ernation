@@ -525,6 +525,11 @@ describe('signed file addresses (P7-R76)', () => {
     expect((await SELF.fetch(signed.url)).status).toBe(404);
     await e.DB.prepare('UPDATE files SET page_id = ? WHERE id = ?').bind(parent, file.id).run();
     expect((await SELF.fetch(signed.url)).status).toBe(200);
+    // Its page in the trash: refused until it comes back (N1).
+    await e.DB.prepare('UPDATE pages SET trashed_at = ? WHERE id = ?').bind(Date.now(), parent).run();
+    expect((await SELF.fetch(signed.url)).status).toBe(404);
+    await e.DB.prepare('UPDATE pages SET trashed_at = NULL WHERE id = ?').bind(parent).run();
+    expect((await SELF.fetch(signed.url)).status).toBe(200);
     // Gone for good: refused.
     await e.DB.prepare('UPDATE files SET page_id = NULL WHERE id = ?').bind(file.id).run();
     expect((await SELF.fetch(signed.url)).status).toBe(404);
@@ -562,6 +567,23 @@ describe('expired uploads', () => {
     await purgeExpiredUploads(e, Date.now());
     expect(await e.DB.prepare('SELECT status, file_id FROM file_uploads WHERE id = ?').bind(up.id).first()).toEqual({ status: 'expired', file_id: null });
     expect(await e.DB.prepare('SELECT 1 AS here FROM files WHERE id = ?').bind(file.id).first('here')).toBeNull();
+  });
+
+  it('an attached upload whose file was purged before its retag is no longer marked, so the 30-day cleanup takes it (N2)', async () => {
+    const now = Date.now();
+    const marked = async (ageDays: number) => {
+      const id = crypto.randomUUID();
+      const at = now - ageDays * 86_400_000;
+      await e.DB.prepare(`INSERT INTO file_uploads (id, user_id, filename, content_type, size, file_id, status, created_at, expires_at, retag_pending) VALUES (?1, ?2, 'a', 'text/plain', 3, ?3, 'attached', ?4, ?5, 1)`)
+        .bind(id, owner.id, crypto.randomUUID(), at, at + 3_600_000).run();
+      return id;
+    };
+    const young = await marked(2);
+    const old = await marked(31);
+    await purgeExpiredUploads(e, now);
+    // Unmarked; the young row stays for GET, the old one is cleaned in the same run.
+    expect(await e.DB.prepare('SELECT retag_pending FROM file_uploads WHERE id = ?').bind(young).first('retag_pending')).toBe(0);
+    expect(await e.DB.prepare('SELECT 1 AS here FROM file_uploads WHERE id = ?').bind(old).first('here')).toBeNull();
   });
 
   it('a run purges more than one batch, within its D1 calls', async () => {

@@ -380,7 +380,7 @@ const downloadUrlsTool: ToolDef<z.ZodObject<{ urls: z.ZodArray<z.ZodString> }>> 
   capability: 'read_content',
   title: 'Download addresses of files',
   description:
-    `Download addresses for files of pages you can see, as fetch shows them in a body (src="/api/files/…") or a files property, up to ${MAX_DOWNLOAD_URLS} a call. Each address works without any credential until its \`expiry_time\` (an hour); call again for fresh ones. Keep the /api/files/… address, not the download one, when you edit a page. A file of a page you cannot see, or one that does not exist, is listed under \`unresolved\`. / Türkçe: Görebildiğiniz sayfaların dosyaları için bir saat geçerli, kimlik istemeyen indirme adresleri; göremediğiniz ya da olmayan dosyalar \`unresolved\` altında.`,
+    `Download addresses for files of pages you can see, as fetch shows them in a body (src="/api/files/…") or a files property, up to ${MAX_DOWNLOAD_URLS} a call. Each address works without any credential until its \`expiry_time\` (an hour); call again for fresh ones. Keep the /api/files/… address, not the download one, when you edit a page. A file of a page you cannot see, in the trash, or one that does not exist, is listed under \`unresolved\`. / Türkçe: Görebildiğiniz sayfaların dosyaları için bir saat geçerli, kimlik istemeyen indirme adresleri; göremediğiniz ya da olmayan dosyalar \`unresolved\` altında.`,
   inputSchema: z.object({ urls: z.array(z.string().min(1).max(2000)).min(1).max(MAX_DOWNLOAD_URLS).describe('File addresses. / Dosya adresleri.') }),
   annotations: { readOnlyHint: true },
   async run(ctx, { urls }) {
@@ -394,7 +394,7 @@ const downloadUrlsTool: ToolDef<z.ZodObject<{ urls: z.ZodArray<z.ZodString> }>> 
     if (pairs.length) {
       const r = await ctx.db.prepare(
         `SELECT f.page_id || '/' || f.id AS k FROM json_each(?1) j CROSS JOIN files f ON f.id = j.value ->> '$.f' AND f.page_id = j.value ->> '$.p'
-         JOIN pages p ON p.id = f.page_id WHERE p.template = 0 AND p.under_template = 0 AND ${rankOnPageSql('p', '?2')} > 0`,
+         JOIN pages p ON p.id = f.page_id WHERE p.trashed_at IS NULL AND p.template = 0 AND p.under_template = 0 AND ${rankOnPageSql('p', '?2')} > 0`,
       ).bind(JSON.stringify(pairs), ctx.me.id).all<{ k: string }>();
       for (const row of r.results) found.add(row.k);
     }

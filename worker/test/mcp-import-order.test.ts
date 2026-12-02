@@ -28,3 +28,22 @@ it('a large create-attachment call has its data_base64 cut out before the SDK re
   const decoy = JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/call', params: { _meta: { data_base64: data }, name: 'create-attachment', arguments: { page: 'p', name: 'a', data_base64: 'QUJD' } } });
   expect(await liftAttachment(req(decoy))).toBeNull();
 });
+
+it('an unauthenticated /mcp request is refused before its body is read (N3)', async () => {
+  const { mcpApi } = await import('../src/mcp/server');
+  const { env } = await import('cloudflare:test');
+  const body = JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'create-attachment', arguments: { page: 'p', name: 'a', data_base64: 'QUJD'.repeat(100_000) } } });
+  const request = new Request('https://ernation.test/mcp', { method: 'POST', headers: { 'content-type': 'application/json', 'content-length': String(body.length) }, body });
+  let reads = 0;
+  const watched = new Proxy(request, {
+    get(t, k) {
+      if (k === 'clone' || k === 'text' || k === 'json' || k === 'arrayBuffer') return (...a: unknown[]) => (reads++, (Reflect.get(t, k) as (...x: unknown[]) => unknown).apply(t, a));
+      if (k === 'body') reads++;
+      const v = Reflect.get(t, k);
+      return typeof v === 'function' ? v.bind(t) : v;
+    },
+  });
+  const res = await mcpApi.fetch(watched as Request, env as never, { props: undefined, waitUntil() {}, passThroughOnException() {} } as never);
+  expect(res.status).toBe(401);
+  expect(reads).toBe(0);
+});
