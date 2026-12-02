@@ -227,7 +227,7 @@ test('a member with edit_content sees no tab menu, no "+" and no Properties togg
   // database settings (whose changes are disabled for them, Task 9).
   await member.getByTestId('db-view-settings').click();
   const settings = member.getByRole('menu', { name: 'Görünüm ayarları' });
-  await expect(settings.getByRole('menuitem')).toHaveText(['Görünüm bağlantısını kopyala', 'Dışa aktar', 'Veritabanı ayarları']);
+  await expect(settings.getByRole('menuitem')).toHaveText(['Görünüm bağlantısını kopyala', 'Dışa aktar', 'CSV ile birleştir', 'Veritabanı ayarları']);
   await member.keyboard.press('Escape');
   await expect(member.getByTestId('db-props-eye')).toHaveCount(0);
   // Rows stay theirs to write.

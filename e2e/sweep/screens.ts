@@ -43,6 +43,8 @@ export const SHELL_ELLIPSIS = [
   '.db-table.nowrap .db-file-name',
 ];
 /** The quick find cuts a long title, path, snippet or filter choice like the sidebar does; the title's and path's tooltips hold all of it. */
+/** A page picker (Taşı, the import target): its rows' labels may be cut like the sidebar's. */
+const PICKER_ELLIPSIS = [...SHELL_ELLIPSIS, '.move-list .menu-label'];
 const SEARCH_ELLIPSIS = [...SHELL_ELLIPSIS, '.search-item-title', '.search-item-path', '.search-item-snippet', '.search-chip-label'];
 export const ellipsisFor = (s: Screen) => s.ellipsis ?? (s.who === 'anon' ? [] : SHELL_ELLIPSIS);
 
@@ -461,6 +463,15 @@ async function account(page: Page, ctx: Ctx, button: string, dialog: string) {
   const win = await settings(page, ctx, 'account', 'settings-account');
   await win.getByRole('button', { name: button, exact: true }).click();
   await expect(page.getByRole('dialog', { name: dialog })).toBeVisible();
+}
+
+/** The sidebar's "İçe aktar" window (Plan 6 Task 10), on the start page. */
+async function importDialog(page: Page, { m }: Ctx) {
+  await app(page, '/');
+  await navButton(page, m.importer.entry).click();
+  const dialog = page.getByTestId('import-dialog');
+  await expect(dialog.getByTestId('import-target')).toHaveText(m.importer.private);
+  return dialog;
 }
 
 async function hoverButton(page: Page, row: ReturnType<typeof pageRow>, label: string) {
@@ -2216,8 +2227,8 @@ export const SCREENS: Screen[] = [
     open: async (page, { m }) => {
       await app(page, '/');
       await navButton(page, m.sidebar.trash).click();
-      // The two seeded pages and Çöp Özeti's inline database (Plan 5 Task 10).
-      await expect(page.getByRole('dialog', { name: m.trash.title }).getByTestId('trash-item')).toHaveCount(3);
+      // The two seeded pages, Çöp Özeti's inline database (Plan 5 Task 10) and Çöpteki Not (its sub-page went with it, Plan 6 Task 13).
+      await expect(page.getByRole('dialog', { name: m.trash.title }).getByTestId('trash-item')).toHaveCount(4);
     },
   },
   {
@@ -2230,6 +2241,28 @@ export const SCREENS: Screen[] = [
       const trash = page.getByRole('dialog', { name: m.trash.title });
       await trash.getByTestId('trash-item').first().getByRole('button', { name: m.trash.deleteForever }).click();
       await expect(page.getByRole('dialog', { name: m.trash.confirmTitle })).toBeVisible();
+    },
+  },
+  {
+    // A page opened from the trash (Plan 6 Task 13): the banner with "Geri yükle" and "Kalıcı olarak sil".
+    name: 'page-in-trash',
+    who: 'owner',
+    open: async (page, ctx) => {
+      await seededPage(page, ctx.seed, 'trashedPage');
+      const banner = page.getByTestId('trash-banner');
+      await expect(banner).toContainText(ctx.m.page.inTrash);
+      await expect(banner.getByRole('button', { name: ctx.m.trash.deleteForever })).toBeVisible();
+    },
+  },
+  {
+    // Its sub-page: only the top page is restored or deleted; the banner opens it.
+    name: 'page-in-trash-child',
+    who: 'owner',
+    open: async (page, ctx) => {
+      await seededPage(page, ctx.seed, 'trashedChild');
+      const banner = page.getByTestId('trash-banner');
+      await expect(banner).toContainText(ctx.m.page.parentInTrash);
+      await expect(banner.getByRole('button', { name: ctx.m.page.openParent })).toBeVisible();
     },
   },
   // ---- quick find (Plan 6 Task 2): ⌘K, the sidebar's search row, the tab "+" ----
@@ -2497,4 +2530,53 @@ export const SCREENS: Screen[] = [
   },
   { name: 'guest-shell', who: 'guest', open: (page, { seed }) => seededPage(page, seed, 'shared') },
   { name: 'guest-settings', who: 'guest', open: async (page, ctx) => void (await settings(page, ctx, 'account', 'settings-account')) },
+  // ---- import (Plan 6 Task 10) ----
+  { name: 'import-dialog', who: 'owner', open: async (page, ctx) => void (await importDialog(page, ctx)) },
+  {
+    name: 'import-target',
+    who: 'owner',
+    ellipsis: PICKER_ELLIPSIS,
+    open: async (page, ctx) => {
+      const dialog = await importDialog(page, ctx);
+      await dialog.getByTestId('import-target').click();
+      await expect(page.getByRole('dialog', { name: ctx.m.importer.where }).getByRole('option').first()).toBeVisible();
+    },
+  },
+  {
+    name: 'csv-mapping',
+    who: 'owner',
+    ellipsis: [...SHELL_ELLIPSIS, '.csv-mapping-name'],
+    open: async (page, ctx) => {
+      await viewSettings(page, ctx);
+      await page.getByRole('menuitem', { name: ctx.m.importer.merge }).click();
+      // Choosing the file only reads its header: nothing is written until "İçe aktar".
+      await page.getByTestId('import-file').setInputFiles({ name: 'ekler.csv', mimeType: 'text/csv', buffer: Buffer.from('Ad,Durum,Fazla sütun\nYeni,Sürüyor,x\n') });
+      await expect(page.getByTestId('csv-unmatched')).toBeVisible();
+    },
+  },
+  {
+    // The summary of a two-file import with one failure; the writes are answered here, so nothing is made.
+    name: 'import-summary',
+    who: 'owner',
+    expected: [/^413 PUT \/api\/pages\/[0-9a-f-]+\/content$/],
+    open: async (page, ctx) => {
+      const dialog = await importDialog(page, ctx);
+      let made = 0;
+      await page.route('**/api/pages', (route) =>
+        route.request().method() === 'POST' ? route.fulfill({ status: 201, json: { page: { id: `00000000-0000-4000-8000-00000000000${++made}` } } }) : route.fallback(),
+      );
+      await page.route(/\/api\/pages\/[0-9a-f-]+(\/content)?$/, (route) => {
+        const req = route.request();
+        if (req.method() === 'DELETE') return route.fulfill({ status: 200, json: { ok: true } });
+        if (req.method() !== 'PUT') return route.fallback();
+        return req.url().endsWith('2/content') ? route.fulfill({ status: 413, json: { error: 'x', code: 'page_content_full' } }) : route.fulfill({ status: 200, json: { edited_at: 1 } });
+      });
+      await dialog.getByTestId('import-file').setInputFiles([
+        { name: 'Toplantı notları.md', mimeType: 'text/markdown', buffer: Buffer.from('# Gündem\n- bütçe\n') },
+        { name: 'Çok uzun bir dosya adı ile gelen notlar.md', mimeType: 'text/markdown', buffer: Buffer.from('Uzun içerik\n') },
+      ]);
+      await expect(dialog.getByTestId('import-summary')).toContainText(ctx.m.importer.pages(1));
+      await expect(dialog.getByTestId('import-problems')).toContainText(ctx.m.importer.tooLargeForPage);
+    },
+  },
 ];

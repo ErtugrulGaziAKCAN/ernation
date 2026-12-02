@@ -404,11 +404,14 @@ test('layout matches the parity values at 1280x800 and 1920x1080; light, dark an
   await owner.getByRole('button', { name: 'Sayfa seçenekleri' }).click();
   await owner.getByRole('menuitemcheckbox', { name: 'Tam genişlik' }).click();
   await owner.keyboard.press('Escape');
+  // The toggle saves over the API and the column follows the saved page, so wait for it to settle.
+  await expect.poll(async () => { const t = await measure(owner); return Math.abs(t.column - (t.main - 192)); }).toBeLessThanOrEqual(2);
   let m = await measure(owner);
   near(m.column, m.main - 192);
   await owner.getByRole('button', { name: 'Sayfa seçenekleri' }).click();
   await owner.getByRole('menuitemcheckbox', { name: 'Tam genişlik' }).click();
   await owner.keyboard.press('Escape');
+  await expect.poll(async () => Math.abs((await measure(owner)).column - 720)).toBeLessThanOrEqual(2);
   m = await measure(owner);
   near(m.column, 720);
 

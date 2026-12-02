@@ -307,6 +307,28 @@ describe('page tree', () => {
     expect(at.find((p) => p.id === kid.id)).toMatchObject({ parent_id: top.id, parent_kind: 'page', space_id: alice.id });
   });
 
+  it('a page under a trashed page names that parent (trashed_parent) to a reader who can see it; a trash root and a live page have none (Plan 6 Task 13)', async () => {
+    const root = await create(alice, inTs(), { title: 'Çöp kökü' });
+    const kid = await create(alice, under(root.id), { title: 'Çöp altı' });
+    const grandkid = await create(alice, under(kid.id), { title: 'Çöp torunu' });
+    const detail = async (who: Who, id: string) => (await api(who, 'GET', `/api/pages/${id}`)).body.page as Record<string, unknown>;
+    expect(await detail(alice, kid.id)).not.toHaveProperty('trashed_parent');
+    expect((await trash(alice, root.id)).status).toBe(200);
+    expect(await detail(alice, root.id)).not.toHaveProperty('trashed_parent');
+    expect((await detail(alice, kid.id)).trashed_parent).toBe(root.id);
+    expect((await detail(alice, grandkid.id)).trashed_parent).toBe(kid.id);
+    // A parent the reader cannot see stays masked: nothing names it.
+    const top = await create(alice, inPrivate(alice), { title: 'Alice’in çöpü' });
+    const shared = await create(alice, under(top.id), { title: 'Bob’a açık' });
+    expect((await shareWith(alice, shared.id, `u:${bob.id}`, 'full')).status).toBe(200);
+    expect((await trash(alice, top.id)).status).toBe(200);
+    const seen = await api(bob, 'GET', `/api/pages/${shared.id}`);
+    expect(seen.status).toBe(200);
+    expect(seen.body.page).not.toHaveProperty('trashed_parent');
+    expect(seen.text).not.toContain(top.id);
+    expect((await detail(alice, shared.id)).trashed_parent).toBe(top.id);
+  });
+
   it('moving a page into my private section is refused while a page below it gives me less than full', async () => {
     const parent = await create(alice, inTs(), { title: 'Bob’un tam erişimli üstü' });
     const restricted = await create(alice, under(parent.id), { title: 'Kısıtlı alt' });

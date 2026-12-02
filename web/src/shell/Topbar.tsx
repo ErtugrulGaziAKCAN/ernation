@@ -1,7 +1,8 @@
-import { ALargeSmall, ChevronsRight, Download, Eye, FileText, History, Lock, LockOpen, MoreHorizontal, MoveHorizontal, PanelTop, Star } from 'lucide-react';
+import { ALargeSmall, ChevronsRight, Download, Eye, FileText, History, Import, Lock, LockOpen, MoreHorizontal, MoveHorizontal, PanelTop, Star } from 'lucide-react';
 import { Fragment, useEffect, useState, type ReactNode } from 'react';
 import type { PageDetail, PageFont, TreePage } from '../api';
 import { Presence } from '../editor/Presence';
+import { openImport } from '../io/import-ui';
 import { useT } from '../i18n';
 import { bodyEditable, closeHistory, historyAllowed, openHistory, savePage, useHistoryOpen, usePageState } from '../page/page-state';
 import { ShareMenu } from '../share/ShareMenu';
@@ -19,8 +20,8 @@ import { ExportDialog } from '../io/ExportDialog';
 // The 44 px bar above a page: breadcrumb (space / ancestors / page), then the avatars of the
 // other people on the page (editor/Presence.tsx), "Salt okunur" when the body cannot be edited here, Paylaş (the share menu), Geçmiş (the
 // version history, for content-write levels; a database's for `edit`), the favorite star and the
-// "⋯" page menu: Sürüm geçmişi (the same levels), Dışa aktar (Plan 6 Task 9), Stil (Varsayılan / Serif / Mono), Küçük metin, Tam genişlik
-// and the lock, for `edit` and above (parity 2.5, 2.17).
+// "⋯" page menu: Sürüm geçmişi (the same levels), Dışa aktar (Plan 6 Task 9), İçe aktar (`edit_content` on a page,
+// Plan 6 Task 10), Stil (Varsayılan / Serif / Mono), Küçük metin, Tam genişlik and the lock, for `edit` and above (parity 2.5, 2.17).
 
 export function Topbar(props: {
   model: Model | null; page: TreePage | null; meId: string; sidebarCollapsed: boolean; onExpandSidebar: () => void; onPeek: () => void; onPeekEnd: () => void;
@@ -47,6 +48,8 @@ export function Topbar(props: {
   const [exporting, setExporting] = useState<string | null>(null);
   const level = detail?.level ?? page?.level ?? 'none';
   const canExport = !!page && level !== 'none' && (currentUser()?.role !== 'guest' || level === 'full');
+  // Import into this page: a live, unlocked page (not a database) whose body this person may write.
+  const importable = !!detail && detail.kind === 'page' && detail.trashed_at === null && !detail.locked && ['edit_content', 'edit', 'full'].includes(detail.level);
 
   return (
     <header className="topbar" data-testid="topbar">
@@ -133,11 +136,13 @@ export function Topbar(props: {
           inTopbar
           onClose={() => setMenu(null)}
           extra={
-            history || canExport || (detail && (detail.level === 'edit' || detail.level === 'full')) ? (
+            history || canExport || importable || (detail && (detail.level === 'edit' || detail.level === 'full')) ? (
               <>
                 {history && <MenuItem icon={<History size={16} />} label={m.topbar.versionHistory} onSelect={() => (setMenu(null), openHistory(page.id))} />}
                 {canExport && <MenuItem icon={<Download size={16} />} label={m.exportDialog.title} onSelect={() => (setMenu(null), setExporting(page.id))} />}
-                {(history || canExport) && detail && (detail.level === 'edit' || detail.level === 'full') && <MenuDivider />}
+                {/* "İçe aktar" (Plan 6 Task 10): files become pages under this page. */}
+                {importable && <MenuItem icon={<Import size={16} />} label={m.importer.entry} onSelect={() => (setMenu(null), openImport({ target: { kind: 'page', id: page.id } }))} />}
+                {(history || canExport || importable) && detail && (detail.level === 'edit' || detail.level === 'full') && <MenuDivider />}
                 {detail && (detail.level === 'edit' || detail.level === 'full') && (
                   <PageOptions detail={detail} onCustomize={() => (setMenu(null), setCustomize(true))} />
                 )}

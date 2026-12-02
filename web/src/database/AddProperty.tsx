@@ -1,4 +1,4 @@
-import { normalizeForSearch, randomId, type PropertyType, type Schema, type StatusConfig } from '@ernation/shared';
+import { boardGroupProperty, normalizeForSearch, randomId, type PropertyType, type Schema, type StatusConfig } from '@ernation/shared';
 import {
   AlignLeft,
   Check,
@@ -27,7 +27,7 @@ import { useId, useState } from 'react';
 import { errorText, useT, type Messages } from '../i18n';
 import { Popover } from '../ui/Popover';
 import { toast } from '../ui/toast';
-import type { DbEdit } from './PropertyMenu';
+import type { DbEdit, SchemaOp } from './PropertyMenu';
 import { RelationSettings, useRelationTargets, type RelationDraft } from './RelationSettings';
 import { rollupComplete, RollupSettings, type RollupDraft } from './RollupSettings';
 
@@ -92,6 +92,32 @@ export function defaultStatus(m: Messages): StatusConfig {
     groups: (['to_do', 'in_progress', 'complete'] as const).map((id, i) => ({ id, option_ids: [options[i]!.id] })),
     default: options[0]!.id,
   };
+}
+
+/**
+ * A new Board on a database with nothing to group it by (Plan 6 Task 13): as in Notion, a status
+ * property named for its type ("Durum" / "Status", numbered when taken) with the three default
+ * options in their groups. Null when a status, select, multi-select or people property is there
+ * (the board groups by the first, shared `boardGroupProperty`).
+ */
+export function boardStatusOps(schema: Schema, m: Messages): SchemaOp[] | null {
+  if (boardGroupProperty(schema)) return null;
+  const name = uniqueName(schema.properties.map((p) => p.name), m.database.types.status);
+  return [{ op: 'add', property: { name, type: 'status', config: defaultStatus(m) } }];
+}
+
+/**
+ * The property a new Board groups by: the database's own, else a status added through the schema
+ * writer (`edit`: only with the right to change the schema of an unlocked database; the server
+ * checks the same and the write retries on a schema conflict). Null without a writer: the board
+ * then says it is not grouped. Throws the server's refusal.
+ */
+export async function ensureBoardGroup(edit: DbEdit | null, m: Messages): Promise<string | null> {
+  if (!edit) return null;
+  const found = boardGroupProperty(edit.latest());
+  if (found) return found;
+  const schema = await edit.apply((s) => boardStatusOps(s, m));
+  return boardGroupProperty(schema ?? edit.latest());
 }
 
 /** The config a type starts with when the user picks no settings (the server fills the rest). */

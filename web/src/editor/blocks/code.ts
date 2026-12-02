@@ -2,7 +2,7 @@ import { createCodeBlockSpec, propsToDataAttributes, wrapInBlockStructure, type 
 import { codeBlockOptions } from '@blocknote/code-block';
 import type { Node as PMNode } from 'prosemirror-model';
 import { messages } from '../../i18n';
-import { knownLanguage, LANGUAGES, searchLanguages } from './logic';
+import { knownLanguage, LANGUAGES, searchLanguages } from './languages';
 
 // The code block (parity 2.6 "Kod bloğu"): BlockNote's `codeBlock` node, with the model's `wrap`
 // and `caption` props (shared/src/blocks BLOCK_SPECS) and its default language `text`. Drawn
