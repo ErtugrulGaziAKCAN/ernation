@@ -367,7 +367,9 @@ export const api = {
       (r): PageFull & { rewrite_incomplete?: true } => (r.rewrite_incomplete ? { ...r.page, rewrite_incomplete: true } : r.page),
     ),
   trashPage: (id: string) => request<unknown>('DELETE', `/api/pages/${id}`),
-  restorePage: (id: string) => request<unknown>('POST', `/api/pages/${id}/restore`, {}),
+  /** `subpageBlock: false`: the caller put the page's subpage block back itself (the editor's ⌘Z); the server then adds none. */
+  restorePage: (id: string, opts: { subpageBlock?: boolean } = {}) =>
+    request<unknown>('POST', `/api/pages/${id}/restore`, opts.subpageBlock === false ? { subpage_block: false } : {}),
   trash: () => request<{ pages: TrashPage[] }>('GET', '/api/trash').then((r) => r.pages),
   /** "Kalıcı olarak sil": a trashed page and its subtree, for good (404 page_not_found, 409 not_in_trash, 413 purge_too_large). */
   purgePage: (id: string) => request<{ ok: true; pages: number }>('DELETE', `/api/trash/${id}`),
