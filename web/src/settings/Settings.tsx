@@ -60,7 +60,7 @@ function SettingsBody({ user, tab }: { user: User; tab: SettingsTab }) {
   };
 
   return (
-    <Modal label={m.settings.title} onClose={closeSettings} bare className="settings-modal">
+    <Modal label={m.settings.title} onClose={closeSettings} bare className="settings-modal" searchOver>
       <div className="settings">
         <div className="settings-nav">
           <div className="settings-nav-me">

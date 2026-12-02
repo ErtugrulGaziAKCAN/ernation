@@ -68,6 +68,16 @@ export function peekStep(e: KeyLike, platform: Platform): -1 | 0 | 1 {
   return letter === 'J' ? 1 : -1;
 }
 
+/** Whether no layer (a menu, a window, the quick find) opened after `el` (the peek's own frame is one: it covers the page on purpose). */
+export const peekOnTop = (el: HTMLElement): boolean =>
+  ![...el.ownerDocument.querySelectorAll('[data-layer]')].some((l) => l !== el && el.compareDocumentPosition(l) & Node.DOCUMENT_POSITION_FOLLOWING);
+
+/**
+ * The step of a key for the peek whose layer is `el`: 0 unless the peek is the top layer, so the
+ * row behind a window opened over it (the quick find, a menu) never moves (fix round 2, N2).
+ */
+export const peekStepOver = (e: KeyLike, platform: Platform, el: HTMLElement | null): -1 | 0 | 1 => (el && peekOnTop(el) ? peekStep(e, platform) : 0);
+
 /** The chords shown in the buttons' tooltips, joined by `or` (`aria-keyshortcuts` names the same). */
 export function peekKeys(platform: Platform, step: -1 | 1, or = '/'): { shown: string; aria: string } {
   const l = step < 0 ? 'K' : 'J';
