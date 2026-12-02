@@ -274,7 +274,19 @@ export class Workspace extends DurableObject {
    * relation-cleanup retry, the next backfill step and the next due version (none: no alarm). The
    * DO's only alarm (F18): nothing else calls setAlarm.
    */
-  private async schedule(): Promise<void> {
+  private schedule(): Promise<void> {
+    // One at a time: the alarm handler calls this after its lock, so without the queue its read of
+    // the inputs could predate a locked writer's (a failed cleanup's retry time) while its write
+    // lands after that writer's setAlarm, deleting it. Queued, the last call always reads after the
+    // last write of an input (every writer calls schedule() after writing).
+    const run = this.scheduling.then(() => this.scheduleNow());
+    this.scheduling = run.catch(() => undefined);
+    return run;
+  }
+
+  private scheduling: Promise<unknown> = Promise.resolve();
+
+  private async scheduleNow(): Promise<void> {
     const times = [
       nextExpiry(this.ctx, this.liveMax),
       (await this.ctx.storage.get<number>(PENDING_AT_KEY)) ?? null,

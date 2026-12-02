@@ -516,6 +516,9 @@ describe('fix round 1: relation values lose the deleted rows (PR8-R1 e)', () => 
     expect(await exists(b2!)).toBe(false);
     expect((await props(a1!))[bag]).toEqual([b3]);
     expect((await props(c1!))[tek]).toBeUndefined();
+    // The cron also started the search backfill (migrations leave meta.backfill not done): it would
+    // step every second over this file's thousands of pages, its alarms landing in later tests.
+    await stopBackfill();
   });
 });
 
@@ -545,6 +548,14 @@ function failingCleanupDb(real: D1Database, seen: { n: number }): D1Database {
       const v = Reflect.get(target, key);
       return typeof v === 'function' ? v.bind(target) : v;
     },
+  });
+}
+/** Ends the search backfill a cron run started (meta.backfill 'done', no step due) and sets the DO's alarm from what is left. */
+async function stopBackfill() {
+  await e.DB.prepare(`UPDATE meta SET value = 'done' WHERE key = 'backfill'`).run();
+  await runInDurableObject(workspaceStub(), async (inst: Workspace, state) => {
+    await state.storage.delete(['backfill_at', 'backfill_tries']);
+    await (inst as unknown as { schedule(): Promise<void> }).schedule();
   });
 }
 /** Runs the DO's alarm with the cleanup retry made due now. */
@@ -646,6 +657,8 @@ describe('fix round 2 (PR8-R2)', () => {
     const rel = pid(sa, 'Bağ');
     expect((await send('PATCH', `/api/pages/${a1}/properties`, owner, { values: { [rel]: [b1, b2] } })).status).toBe(200);
     const seen = { n: 0 };
+    // No other timed job of the DO (a backfill step) may fire while the alarm is checked (CI flake, 2026-12-02).
+    expect(await runInDurableObject(workspaceStub(), (_i: Workspace, st) => st.storage.get('backfill_at'))).toBeUndefined();
     await withDoDb(failingCleanupDb(e.DB, seen), async () => {
       await trash(owner, b1!);
       // The purge itself stands; only the cleanup waits.
