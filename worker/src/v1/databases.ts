@@ -7,7 +7,7 @@ import { appendSubpages, relinkRestored } from '../content/content';
 import { dataSourceStmt, type AddressRow } from '../databases/address';
 import { unwrap } from '../databases/result';
 import { createDatabase } from '../databases/routes';
-import { VISIBLE_SQL } from '../export/export';
+import { VISIBLE_NO_TEMPLATES_SQL } from '../export/export';
 import { callerOf, workspace } from '../databases/stub';
 import type { AppEnv } from '../env';
 import { patchPage, restorePage, trashPage } from '../pages/write';
@@ -116,7 +116,8 @@ async function seenAddresses(c: Context<AppEnv>, me: AuthUser, values: [string |
   const named = values.flatMap(([v, code]) => (typeof v === 'string' && v.startsWith('url:') ? [{ ids: refsOfHref(v.slice(4), origin), code }] : [])).filter((n) => n.ids.length > 0);
   if (named.length === 0) return;
   const ask = [...new Set(named.flatMap((n) => n.ids))];
-  const r = await c.env.DB.prepare(VISIBLE_SQL).bind(JSON.stringify(ask), me.id).first<{ j: string }>();
+  // Template content is no page a token caller may name (P7-R68).
+  const r = await c.env.DB.prepare(VISIBLE_NO_TEMPLATES_SQL).bind(JSON.stringify(ask), me.id).first<{ j: string }>();
   const seen = new Set((JSON.parse(r?.j ?? '{"visible":[]}') as { visible: string[] }).visible);
   for (const n of named) if (n.ids.some((id) => !seen.has(id))) fail(400, n.code);
 }

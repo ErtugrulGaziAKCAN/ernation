@@ -74,13 +74,13 @@ const EDIT = rankOf('edit');
 
 /**
  * A database in a template's tree (an inline database under a template page, P6-R68): its rows are
- * template content, so writing them needs `edit` on it (403 forbidden) and the web session (403
- * account_session_required for an agent: its writes carry a connection). Null elsewhere.
+ * template content, so writing them needs `edit` on it (403 forbidden) and the web session. For an
+ * agent (its calls carry a connection) it does not exist: 404 page_not_found (P7-R68). Null elsewhere.
  */
 export function templateContentRefusal(db: { page: { under_template?: number } } | undefined, rank: number, by: Caller) {
   if (!db?.page.under_template) return null;
+  if (by.connection) return refuse(404, 'page_not_found');
   if (rank < EDIT) return refuse(403, 'forbidden');
-  if (by.connection) return refuse(403, 'account_session_required');
   return null;
 }
 /** Account names are read again after this long (formulas' name()/email()). */

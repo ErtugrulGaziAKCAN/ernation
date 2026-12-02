@@ -920,7 +920,7 @@ export class Workspace extends DurableObject {
       const template = () =>
         session && !opts.agent
           ? writeTemplateValues(ctx, by, rowId, values, opts.ifUnchangedSince === undefined ? {} : { ifUnchangedSince: opts.ifUnchangedSince })
-          : Promise.resolve(refuse(403, 'account_session_required'));
+          : Promise.resolve(by.connection ? refuse(404, 'page_not_found') : refuse(403, 'account_session_required'));
       // A template the cache knows goes straight to its writer: one read, not two (review M3).
       const r = this.cache.findRow(rowId)?.row.template ? await template() : await writeValues(ctx, by, rowId, values, { ...rest, template });
       const db = this.cache.findRow(rowId)?.db.id;

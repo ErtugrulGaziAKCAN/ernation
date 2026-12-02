@@ -15,7 +15,7 @@ import {
 } from '@ernation/shared';
 import { HTTPException } from 'hono/http-exception';
 import { z } from 'zod';
-import { myAclsSql, pageAccess, rankOnPageSql, UUID } from '../acl/acl';
+import { myAclsSql, pageAccess, rankOnPageSql, templateFreeSql, UUID } from '../acl/acl';
 import { deleteShare, putShare, shareState } from '../acl/share';
 import { listTeamspaces, teamspaceView } from '../acl/teamspaces';
 import { errorBody, fail, normalizeEmail } from '../auth/http';
@@ -353,7 +353,7 @@ const describeSql = (names: 'rollups' | 'all') =>
    SELECT d.page_id, NULL,
           CASE WHEN tg.named THEN (SELECT json_group_object(t.value ->> '$.id', t.value ->> '$.name') FROM json_each(d.schema, '$.properties') t) ELSE '{}' END
    FROM targets tg CROSS JOIN databases d CROSS JOIN pages p
-   WHERE d.page_id = tg.target AND p.id = d.page_id AND tg.target <> ?1 AND p.trashed_at IS NULL AND ${rankOnPageSql('p', '?2')} > 0`;
+   WHERE d.page_id = tg.target AND p.id = d.page_id AND tg.target <> ?1 AND p.trashed_at IS NULL AND ${templateFreeSql('p')} AND ${rankOnPageSql('p', '?2')} > 0`;
 
 type ViewOut = Pick<View, 'id' | 'name' | 'type'>;
 /** A database as describeSql read it: its schema, views, and the related databases the caller can see with their property names by id ({} when not read). */

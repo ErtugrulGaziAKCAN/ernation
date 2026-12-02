@@ -59,7 +59,7 @@ import {
 } from '@ernation/shared';
 import { rankOf, UUID } from '../acl/acl';
 import { exportable, INACCESSIBLE, pageMentions, richText, rowFlagsSql, shownProperties } from '../export/csv-rows';
-import { VISIBLE_SQL } from '../export/export';
+import { VISIBLE_NO_TEMPLATES_SQL, VISIBLE_SQL } from '../export/export';
 import { aclsOf, emailReadOf, emailsReadOf, isRow, parentItemOf, rowOf, ROW_COLUMNS, type CachedRow, type DbCache, type DbCacheStore, type Ensured, type PageRowOut } from './cache';
 import { addressesStmt, addressOf, type AddressRow } from './address';
 import { listableUserSql } from '../users/routes';
@@ -135,6 +135,13 @@ export class Visibility {
   private readonly noEmails: boolean;
 
   /**
+   * Template content does not exist for this reader (an agent: its calls carry a connection;
+   * P7-R68): the rows of a database under a template are neither seen nor counted as hidden, and
+   * such a database is no relation target it may name (`templateHidden`).
+   */
+  readonly noTemplates: boolean;
+
+  /**
    * `by`: the reader, who may always list themselves (list-users' set): their own email needs no
    * lookup (P4-R69 I1). A reader without `read_user_email` (`by.emails === false`) may read no
    * email at all: every value that read one (a formula's `email()`) is `restricted`, as for a
@@ -146,6 +153,12 @@ export class Visibility {
   ) {
     this.people.set(by.id, true);
     this.noEmails = by.emails === false;
+    this.noTemplates = by.connection !== undefined;
+  }
+
+  /** A database this reader may not know of: under a template, for an agent (P7-R68). */
+  templateHidden(db: DbCache | undefined): boolean {
+    return this.noTemplates && !!db?.page.under_template;
   }
 
   /** The rank an access check already gave (the Worker's, or the DO's own on the subject row). */
@@ -241,13 +254,13 @@ export class Visibility {
   /** A live row of a cached database the reader can see (a template is no row: neither seen nor counted, F10). */
   visible(id: string): boolean {
     const f = this.store.findRow(id);
-    return f !== null && isRow(f.row) && this.rank(f.row.acl_id) > 0;
+    return f !== null && isRow(f.row) && !this.templateHidden(f.db) && this.rank(f.row.acl_id) > 0;
   }
 
-  /** A live row the reader cannot see: counted as hidden, never named. */
+  /** A live row the reader cannot see: counted as hidden, never named (template content for an agent is neither). */
   hidden(id: string): boolean {
     const f = this.store.findRow(id);
-    return f !== null && isRow(f.row) && this.rank(f.row.acl_id) <= 0;
+    return f !== null && isRow(f.row) && !this.templateHidden(f.db) && this.rank(f.row.acl_id) <= 0;
   }
 }
 
@@ -441,8 +454,8 @@ function targetsOf(schema: Schema): string[] {
  */
 function schemaFor(store: DbCacheStore, vis: Visibility, schema: Schema): Schema {
   return hideTargets(schema, (db) => {
-    const acl = store.get(db)?.page.acl_id;
-    return acl === undefined || vis.rank(acl) <= 0;
+    const d = store.get(db);
+    return d === undefined || vis.rank(d.page.acl_id) <= 0 || vis.templateHidden(d);
   });
 }
 
@@ -1443,7 +1456,8 @@ async function pickRows(
     // A page the reader can see that is not a row: say so (an invisible one stays not found).
     if (notRow && opts.one) {
       const page = found.find((x) => x.kind !== 'row');
-      if (page) {
+      // Template content is no page at all for an agent (P7-R68): not found, as a missing one.
+      if (page && !(by.connection && (page.template || page.under_template))) {
         await vis.load(d1, by, [page.acl_id]);
         if (vis.rank(page.acl_id) > 0) {
           // `plain` (property items, review m7): a plain page is answered by its title.
@@ -1626,12 +1640,13 @@ async function notionCtxOf(
   const { store, computer } = ctx;
   const dbSeen = (id: string) => {
     const d = store.get(id);
-    return d !== undefined && vis.rank(d.page.acl_id) > 0;
+    return d !== undefined && vis.rank(d.page.acl_id) > 0 && !vis.templateHidden(d);
   };
   const ask = [...refs].filter((id) => UUID.test(id) && !vis.visible(id) && !vis.hidden(id) && !store.get(id));
   const seen = new Set<string>();
   if (ask.length > 0) {
-    const r = await ctx.d1.prepare(VISIBLE_SQL).bind(JSON.stringify(ask), by.id).first<{ j: string }>();
+    // Template content is no page an agent's answer may name (P7-R68): as a missing one.
+    const r = await ctx.d1.prepare(vis.noTemplates ? VISIBLE_NO_TEMPLATES_SQL : VISIBLE_SQL).bind(JSON.stringify(ask), by.id).first<{ j: string }>();
     for (const id of (JSON.parse(r?.j ?? '{"visible":[]}') as { visible: string[] }).visible) seen.add(id);
   }
   return {
@@ -1642,7 +1657,7 @@ async function notionCtxOf(
     formulaTypes: computer.formulaTypes(db.id),
     schemaOf: (id) => {
       const d = store.get(id);
-      return d && vis.rank(d.page.acl_id) > 0 ? schemaFor(store, vis, d.schema) : null;
+      return d && vis.rank(d.page.acl_id) > 0 && !vis.templateHidden(d) ? schemaFor(store, vis, d.schema) : null;
     },
   };
 }

@@ -1,4 +1,4 @@
-import { myAclsSql, myPrincipalsSql } from './acl/acl';
+import { myAclsSql, myPrincipalsSql, templateFreeSql } from './acl/acl';
 
 // The ordered change log (spec §4 `changes`, §9; the pattern of Atlas
 // server/sync.js). Every write appends its rows in the batch that makes the
@@ -112,14 +112,18 @@ export const CHANGES_PAGE = 1000;
  * page_id)`), an entry whose page is a database (the aggregated `row`,
  * `computed`, `schema` with view writes, `acl` of a share) `"ds"` and
  * `"db": true`. An entry whose page or database the caller cannot see carries
- * neither (its `page_id` is "" when the page is hidden), nor does a template or
- * template content (`template`, `under_template`; P7-R57: no data source /v1
- * serves). The join to
+ * neither (its `page_id` is "" when the page is hidden); template content is
+ * not listed at all (below). The join to
  * `databases` runs only when the log has moved. The default mode (the web's
  * tree sync) is unchanged.
+ *
+ * Template content (P7-R68): the `rows=1` mode, and any poll by a token caller
+ * (`noTemplates`), leaves out every entry of a template page or a page under
+ * one, as of a page that does not exist. A web session's default poll keeps them.
  */
-export async function changesBody(db: D1Database, userId: string, since: number, opts: { rows?: boolean } = {}): Promise<string> {
+export async function changesBody(db: D1Database, userId: string, since: number, opts: { rows?: boolean; noTemplates?: boolean } = {}): Promise<string> {
   const rows = opts.rows === true;
+  const noTemplates = rows || opts.noTemplates === true;
   // The two meta rows are joined, not put in a CTE: reading a materialized CTE counts as rows read too.
   const top = rows ? 't.v' : 'CAST(s.value AS INTEGER)';
   const moved = `${top} > ?2`;
@@ -128,7 +132,7 @@ export async function changesBody(db: D1Database, userId: string, since: number,
   const picked = rows
     ? `SELECT c.seq, c.kind,
               CASE WHEN ${shown} THEN c.page_id ELSE '' END AS page_id,
-              CASE WHEN NOT ${shown} OR p.template = 1 OR p.under_template = 1 THEN NULL
+              CASE WHEN NOT ${shown} THEN NULL
                    WHEN p.kind = 'database' THEN COALESCE(d.data_source_id, p.id)
                    WHEN p.kind = 'row' AND dp.under_template = 0 AND dp.acl_id IN (SELECT acl_id FROM my_acl) THEN COALESCE(d.data_source_id, dp.id) END AS ds,
               ${shown} AND p.kind = 'database' AS isdb
@@ -149,7 +153,7 @@ export async function changesBody(db: D1Database, userId: string, since: number,
        mine(k) AS MATERIALIZED (SELECT acl_id FROM my_acl UNION SELECT k FROM (${myPrincipalsSql('?1')})),
        picked AS MATERIALIZED (
          ${picked}
-         WHERE c.seq > ?2 AND c.acl_id IN (SELECT k FROM mine)
+         WHERE c.seq > ?2 AND c.acl_id IN (SELECT k FROM mine)${noTemplates ? ` AND (p.id IS NULL OR ${templateFreeSql('p')})` : ''}
          ORDER BY c.seq LIMIT ?3)
      SELECT e.value AS epoch, ${top} AS top,
             CASE WHEN ${moved} THEN (SELECT COUNT(*) FROM picked) ELSE 0 END AS n,

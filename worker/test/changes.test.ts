@@ -1,9 +1,9 @@
-import { createExecutionContext, env, waitOnExecutionContext } from 'cloudflare:test';
+import { createExecutionContext, env, SELF, waitOnExecutionContext } from 'cloudflare:test';
 import { beforeAll, describe, expect, it } from 'vitest';
 import { bumpSeq, insertChangesSql } from '../src/changes';
 import worker from '../src/index';
 import { dbHelpers, ops, pid, rows } from './db-helpers';
-import { bootstrapOwner, countingDb, createTeamspace, newUser, ORIGIN, send, type Who } from './helpers';
+import { bootstrapOwner, countingDb, createTeamspace, mintToken, newUser, ORIGIN, send, type Who } from './helpers';
 
 let owner: Who;
 let alice: Who;
@@ -316,9 +316,10 @@ describe('the database-aware poll (rows=1, P7-R8/F1, P7-R9/F2)', () => {
     expect(r.changes).toEqual([{ seq: expect.any(Number), page_id: task.id, kind: 'schema', ds: task.id, db: true }]);
   });
 
-  it('template content carries no ds or db in the rows=1 poll: a template row, a database under it and its rows (P7-R57)', async () => {
+  it('template content is left out of the rows=1 poll and of any token poll; the web default poll keeps it (P7-R57, P7-R68)', async () => {
     const db = await fixtures.newDb(owner, 'Şablonlu günlük', [], [[alice, 'edit']]);
     const since = await logTop();
+    const metaSince = await top();
     const made = await api(owner, 'POST', `/api/databases/${db.id}/templates`, { title: 'Şablon' });
     expect(made.status, made.text).toBe(201);
     const tpl = made.body.template.id as string;
@@ -328,10 +329,23 @@ describe('the database-aware poll (rows=1, P7-R8/F1, P7-R9/F2)', () => {
     const [row] = await rows(owner, innerId, [{ title: 'Şablon satırı' }]);
     await ok(api(owner, 'PATCH', `/api/pages/${row.id}/properties`, { values: { title: 'Değişti' } }));
     await ok(api(owner, 'PATCH', `/api/pages/${tpl}/properties`, { values: { title: 'Şablon 2' } }));
+    const ours = [tpl, innerId, row.id];
+    // An ordinary page's change in the same span is still listed.
+    const plain = await create(owner, { kind: 'teamspace', id: ts }, 'Sıradan sayfa');
     const r = await poll(alice, since, true);
-    const mine = r.changes.filter((c) => [tpl, innerId, row.id].includes(c.page_id));
-    expect(new Set(mine.map((c) => c.page_id))).toEqual(new Set([tpl, innerId, row.id]));
-    for (const c of mine) expect(c, JSON.stringify(c)).toEqual({ seq: expect.any(Number), page_id: c.page_id, kind: c.kind });
+    expect(r.changes.filter((c) => ours.includes(c.page_id))).toEqual([]);
+    expect(r.text).not.toMatch(new RegExp(ours.join('|')));
+    expect(r.changes.map((c) => c.page_id)).toContain(plain);
+    // A token's poll, either mode, leaves them out too.
+    const token = await mintToken(alice);
+    for (const q of [`since=${since}&rows=1`, `since=${metaSince}`]) {
+      const res = await SELF.fetch(`${ORIGIN}/api/changes?${q}`, { headers: { authorization: `Bearer ${token}` } });
+      const text = await res.text();
+      expect(res.status, text).toBe(200);
+      expect(text, q).not.toMatch(new RegExp(ours.join('|')));
+    }
+    // The web session's default poll (its tree sync) is unchanged: the inline database's entry is there.
+    expect((await changes(alice, metaSince)).changes.map((c) => c.page_id)).toContain(innerId);
   });
 
   it('a row whose database is hidden carries no ds in the rows=1 poll', async () => {

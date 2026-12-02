@@ -471,6 +471,32 @@ describe('template content (P7-R57)', () => {
     // The database that holds the template answers, without its template row.
     expect((await query(db.id, ownerToken)).results).toEqual([]);
   });
+
+  it('a mention of or a link to template content in a returned value reads as a missing page (P7-R68 N3)', async () => {
+    const holder = await newDb(owner, 'Şablonlu kaynak 2', [], [[member, 'edit']]);
+    const { tpl, inner } = await templateDb(holder.id);
+    const db = await newDb(owner, 'Anan', [{ name: 'Notlar', type: 'rich_text' }, { name: 'Bağlantı', type: 'url' }], [[member, 'edit']]);
+    const seen = await pageFor([[owner, 'full']], 'Görülen sayfa');
+    const [row] = await rows(owner, db.id, [{
+      title: 'Anan satır',
+      values: {
+        [pid(db.schema, 'Notlar')]: [
+          { type: 'mention', props: { kind: 'page', id: inner, date: '', label: 'x' } },
+          { type: 'text', text: ' ve ', styles: {} },
+          { type: 'mention', props: { kind: 'page', id: seen, date: '', label: 'y' } },
+        ],
+        [pid(db.schema, 'Bağlantı')]: `${ORIGIN}/p/${tpl}`,
+      },
+    }]);
+    const text = await (await v1('POST', `/v1/data_sources/${db.id}/query`, ownerToken, {})).text();
+    expect(text).not.toContain(inner);
+    expect(text).not.toContain(tpl);
+    expect(text).toContain(seen);
+    const page = (JSON.parse(text) as List).results[0]!;
+    expect(page.properties['Bağlantı']).toMatchObject({ type: 'url', url: null });
+    const items = await v1ok('GET', `/v1/pages/${row.id}/properties/${pid(db.schema, 'Notlar')}`, ownerToken);
+    expect(JSON.stringify(items)).not.toContain(inner);
+  });
 });
 
 describe('review round 1 (Minor)', () => {

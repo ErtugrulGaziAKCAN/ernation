@@ -1,6 +1,6 @@
 import { fromNotionPropertyInput, isObj, typeFromNotion, uuidOf, type Schema } from '@ernation/shared';
 import { Hono, type Context } from 'hono';
-import { rankOnPageSql } from '../acl/acl';
+import { rankOnPageSql, templateFreeSql } from '../acl/acl';
 import { fail } from '../auth/http';
 import type { AuthUser } from '../auth/session';
 import { addressesStmt, type AddressRow } from '../databases/address';
@@ -26,7 +26,7 @@ import { v1Json, v1User } from './door';
  */
 function relatedStmt(db: D1Database, id: string, userId: string): D1PreparedStatement {
   return db.prepare(
-    `SELECT DISTINCT t.page_id AS id, t.data_source_id AS ds, CASE WHEN ${rankOnPageSql('tp', '?2')} > 0 THEN t.schema END AS schema
+    `SELECT DISTINCT t.page_id AS id, t.data_source_id AS ds, CASE WHEN ${templateFreeSql('tp')} AND ${rankOnPageSql('tp', '?2')} > 0 THEN t.schema END AS schema
      FROM databases y, json_each(y.schema, '$.properties') x
      JOIN databases t ON t.page_id = x.value ->> '$.config.target' JOIN pages tp ON tp.id = t.page_id
      WHERE y.page_id = ?1 AND x.value ->> '$.type' = 'relation' AND t.page_id <> ?1`,
