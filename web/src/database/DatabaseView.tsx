@@ -33,6 +33,7 @@ import { viewLabel } from './views/ViewTabs';
 import { ExportDialog } from '../io/ExportDialog';
 import { currentUser } from '../me';
 import './database.css';
+import { DatabaseDescription } from './DatabaseDescription';
 
 // A database page's body (Plan 4 Task 10, Plan 5 Task 3): the view tabs and the view bar
 // (views/Toolbar.tsx), then the view shown (`?v=<view>` in the address, else the first): its
@@ -318,6 +319,8 @@ export function DatabaseView({
     <DraftContext.Provider value={store.beginDraft}>
       <div ref={viewRoot} className={`db-view${embedded ? ' db-embedded' : ''}`} data-testid="database-view" data-database={embedded ? db : undefined}>
         {embedded && <EmbedHead db={db} title={title} viewName={link && state.view ? viewLabel(m, state.view) : null} />}
+        {/* Its description under the title (P7-R78), on the database's own page: `edit`, unlocked and live edits it. */}
+        {!embedded && <DatabaseDescription db={db} value={info.description} canEdit={canEditSchema} />}
         <Toolbar
           store={store}
           state={state}

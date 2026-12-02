@@ -9,6 +9,7 @@ import { appendSubpages } from '../content/content';
 import type { AppEnv } from '../env';
 import { createPages, requireLive } from '../pages/write';
 import { addressesStmt, addressOf, type AddressRow } from './address';
+import { descriptionColumn, descriptionSql } from './description';
 import { forwardedLive } from './live';
 import { unwrap } from './result';
 import { formulaTypes, LINKED_TYPES, schemaStatus } from './schema-ops';
@@ -39,7 +40,8 @@ const jsonText = (c: Context<AppEnv>, text: string, status: 200 | 201 = 200) => 
  * POST /api/databases: a database page where `parent` says (a page, a teamspace or the caller's
  * private section; the rules of POST /api/pages), with its `databases` row in the same batch: a
  * title property (`title_name`, "Ad" by default), up to 50 starting properties (relations,
- * rollups and formulas go through the schema route) and one table view. `inline: true` (only under
+ * rollups and formulas go through the schema route), one table view and its `description` (rich
+ * text, P7-R78; changed later with PATCH /api/pages/:id). `inline: true` (only under
  * a page, else 400 not_in_page) shows it inside the page's body (Plan 5 Task 10), its table view
  * loading 25 rows (`load_limit`, P5-R83); it starts with no rows either way. Two D1 calls.
  */
@@ -60,6 +62,8 @@ export async function createDatabase(db: D1Database, me: AuthUser, input: Record
     ],
     sub_items: null,
   };
+  // Its description (P7-R78): rich text as a rich_text value holds it.
+  const description = input.description === undefined ? null : descriptionColumn(input.description);
   const checked = validateSchema(raw, new Map());
   if (!checked.ok) fail(schemaStatus(checked.code), checked.code, checked.params ? { params: checked.params } : {});
   const schema = checked.schema;
@@ -76,6 +80,7 @@ export async function createDatabase(db: D1Database, me: AuthUser, input: Record
         views: JSON.stringify(views),
         uid_prefix: uid?.type === 'unique_id' ? uid.config.prefix : null,
         inline,
+        description,
       },
     })) as [string];
   } catch (e) {
@@ -103,7 +108,7 @@ export function databaseStatements(db: D1Database, me: AuthUser, id: string, hos
               'in_page', json(CASE WHEN p.parent_kind = 'page' AND p.parent_id = ?3
                 AND EXISTS (SELECT 1 FROM pages hp WHERE hp.id = ?3 AND ${rankOnPageSql('hp', '?2')} > 0) THEN 'true' ELSE 'false' END),
               'trashed', json(CASE WHEN p.trashed_at IS NULL THEN 'false' ELSE 'true' END),
-              'schema', json(d.schema), 'views', json(d.views), 'layout', json(d.layout),
+              'schema', json(d.schema), 'views', json(d.views), 'layout', json(d.layout), 'description', ${descriptionSql('d.description', '?2')},
               'version', d.version, 'schema_version', d.schema_version, 'views_version', d.views_version) AS j
        FROM pages p JOIN databases d ON d.page_id = p.id WHERE p.id = ?1 AND p.kind = 'database'`,
     ).bind(id, me.id, host),

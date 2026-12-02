@@ -879,6 +879,8 @@ export const tr = {
   /** Databases (Plan 4 Task 10): the table, its cells and the row page. */
   database: {
     defaultTitle: 'Ad',
+    /** A database's description under its title (P7-R78). */
+    description: { add: 'Açıklama ekle', edit: 'Açıklamayı düzenle', label: 'Açıklama', placeholder: 'Bu veritabanı ne için?' },
     /** Inline databases and linked views in a page's body (Plan 5 Task 10). */
     inline: {
       pickerTitle: 'Bir veritabanı seçin',

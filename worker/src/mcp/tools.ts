@@ -1,6 +1,10 @@
 import {
   foldCase,
   type Capability,
+  INACCESSIBLE_PAGE,
+  inlineToMarkdown,
+  type InlineContent,
+  markdownToInline,
   MAX_MARKDOWN_CHARS,
   pageIdOf,
   PROPERTY_TYPES,
@@ -26,6 +30,7 @@ import { createDatabase } from '../databases/routes';
 import { unwrap, type DbResult } from '../databases/result';
 import { LINKED_TYPES, MAX_SCHEMA_OPS, type View } from '../databases/schema-ops';
 import { addressesStmt, addressOf, type AddressRow } from '../databases/address';
+import { descriptionSql } from '../databases/description';
 import { callerOf, workspace } from '../databases/stub';
 import { createPages, MAX_CREATE, movePage, patchPage, requireLive, restorePage, trashPage, type PageMetaOut } from '../pages/write';
 import { appendCopyBlock, DUPLICATE_MAX_PAGES, DUPLICATE_ROWS_PER_HOUR, DUPLICATES_PER_HOUR, type DuplicateAnswer } from '../pages/duplicate';
@@ -300,25 +305,46 @@ const describeSql = (names: 'rollups' | 'all') =>
           names === 'all' ? '1' : `v ->> '$.id' IN (SELECT v ->> '$.config.relation' FROM props WHERE v ->> '$.type' = 'rollup')`
         }) AS named FROM props WHERE v ->> '$.type' = 'relation' GROUP BY 1)
    SELECT d.page_id AS id, d.schema AS schema,
-          (SELECT json_group_array(json_object('id', v.value ->> '$.id', 'name', v.value ->> '$.name', 'type', v.value ->> '$.type')) FROM json_each(d.views) v) AS extra
+          (SELECT json_group_array(json_object('id', v.value ->> '$.id', 'name', v.value ->> '$.name', 'type', v.value ->> '$.type')) FROM json_each(d.views) v) AS extra,
+          ${descriptionSql('d.description', '?2')} AS description
    FROM databases d WHERE d.page_id = ?1
    UNION ALL
    SELECT d.page_id, NULL,
-          CASE WHEN tg.named THEN (SELECT json_group_object(t.value ->> '$.id', t.value ->> '$.name') FROM json_each(d.schema, '$.properties') t) ELSE '{}' END
+          CASE WHEN tg.named THEN (SELECT json_group_object(t.value ->> '$.id', t.value ->> '$.name') FROM json_each(d.schema, '$.properties') t) ELSE '{}' END,
+          NULL
    FROM targets tg CROSS JOIN databases d CROSS JOIN pages p
    WHERE d.page_id = tg.target AND p.id = d.page_id AND tg.target <> ?1 AND p.trashed_at IS NULL AND ${rankOnPageSql('p', '?2')} > 0`;
 
 type ViewOut = Pick<View, 'id' | 'name' | 'type'>;
-/** A database as describeSql read it: its schema, views, and the related databases the caller can see with their property names by id ({} when not read). */
-type Described = { id: string; schema: Schema; views: ViewOut[]; names: Map<string, Record<string, string>> };
+/**
+ * A database as describeSql read it: its schema, views, its description as markdown (masked for
+ * the caller; null for none) and the related databases the caller can see with their property
+ * names by id ({} when not read).
+ */
+type Described = { id: string; schema: Schema; views: ViewOut[]; names: Map<string, Record<string, string>>; description: string | null };
 
 function describedOf(id: string, res: D1Result | undefined): Described | null {
-  const rows = (res?.results ?? []) as { id: string; schema: string | null; extra: string }[];
+  const rows = (res?.results ?? []) as { id: string; schema: string | null; extra: string; description: string | null }[];
   const self = rows.find((r) => r.id === id && r.schema !== null);
   if (!self) return null;
   const names = new Map(rows.filter((r) => r.schema === null).map((r) => [r.id, JSON.parse(r.extra) as Record<string, string>]));
-  return { id, schema: JSON.parse(self.schema!) as Schema, views: JSON.parse(self.extra) as ViewOut[], names };
+  return { id, schema: JSON.parse(self.schema!) as Schema, views: JSON.parse(self.extra) as ViewOut[], names, description: descriptionMarkdown(self.description) };
 }
+
+/**
+ * A description (describeSql's masked JSON) as markdown: a page mention the caller cannot see (no
+ * id) reads as an id-less <mention-page> with the inaccessible label (P7-R72's placeholder).
+ */
+function descriptionMarkdown(text: string | null): string | null {
+  if (text === null) return null;
+  const items = (JSON.parse(text) as InlineContent[]).map((i): InlineContent =>
+    i.type === 'mention' && i.props.kind === 'page' && i.props.id === '' ? { ...i, props: { ...i.props, label: INACCESSIBLE_PAGE.tr } } : i,
+  );
+  return inlineToMarkdown(items);
+}
+
+/** A database's answer fields from describeSql: properties, views, and the description when it has one. */
+const describedFields = (d: Described | null) => ({ properties: d ? agentProperties(d) : [], views: d?.views ?? [], ...(d?.description ? { description: d.description } : {}) });
 
 /** Type names as Notion's API spells them (P4-R8): ours is `phone`. */
 const notionType = (t: string) => (t === 'phone' ? 'phone_number' : t);
@@ -452,7 +478,7 @@ const fetchTool: ToolDef<z.ZodObject<{ id: typeof PAGE_ID; content_offset: z.Zod
     };
     if (page.kind === 'database') {
       const d = describedOf(id, extra[3]);
-      return { ...out, content: null, properties: d ? agentProperties(d) : [], views: d?.views ?? [], note: 'rows: use query' };
+      return { ...out, content: null, ...describedFields(d), note: 'rows: use query' };
     }
     if (page.kind !== 'row') return { ...out, ...(await bodyOut(db, id, offset, extra[2])) };
     // A row: its values from the Workspace DO (masked for the caller), its body from D1.
@@ -930,13 +956,16 @@ function partial(e: unknown, done: Record<string, unknown>): PartialError {
 /** A database as create-database and update-database answer it (one D1 call). */
 async function described(ctx: ToolCtx, id: string, page: Record<string, unknown>) {
   const d = describedOf(id, await ctx.db.prepare(describeSql('rollups')).bind(id, ctx.me.id).all());
-  return { page, properties: d ? agentProperties(d) : [], views: d?.views ?? [] };
+  return { page, ...describedFields(d) };
 }
 
 const LINKED_ORDER: Record<string, number> = { relation: 0, rollup: 1, formula: 2 };
 
+const DESCRIPTION = z.string().max(20000).describe('The database’s description under its title, ErNation markdown (inline: bold, links, mentions); "" removes it. / Veritabanının açıklaması.');
+
 const createDatabaseTool: ToolDef<z.ZodObject<{
-  parent: typeof PARENT; title: z.ZodOptional<z.ZodString>; icon: z.ZodOptional<z.ZodNullable<z.ZodString>>; properties: z.ZodOptional<z.ZodArray<typeof PROPERTY_IN>>;
+  parent: typeof PARENT; title: z.ZodOptional<z.ZodString>; icon: z.ZodOptional<z.ZodNullable<z.ZodString>>; description: z.ZodOptional<typeof DESCRIPTION>;
+  properties: z.ZodOptional<z.ZodArray<typeof PROPERTY_IN>>;
 }>> = {
   name: 'create-database',
   capability: 'insert_content',
@@ -947,6 +976,7 @@ const createDatabaseTool: ToolDef<z.ZodObject<{
     parent: PARENT,
     title: z.string().max(2000).optional().describe('The database’s title. / Başlık.'),
     icon: z.string().max(100).nullable().optional().describe('An emoji icon. / Emoji simge.'),
+    description: DESCRIPTION.optional(),
     properties: z
       .array(PROPERTY_IN)
       .max(50)
@@ -954,7 +984,7 @@ const createDatabaseTool: ToolDef<z.ZodObject<{
       .describe('Its properties: the others in order, then relations, rollups and formulas. / Alanları; ilişki, toplama ve formül sonda.'),
   }),
   annotations: { readOnlyHint: false, destructiveHint: false },
-  async run(ctx, { parent, title, icon, properties = [] }) {
+  async run(ctx, { parent, title, icon, description, properties = [] }) {
     const ids = await resolveIds(ctx, [parent.type === 'teamspace' ? undefined : parent.id, ...properties.map((p) => p.relation?.database)]);
     const ref = parentRef(ctx, parent, ids);
     const titleProp = properties.find((p) => p.type === 'title');
@@ -974,6 +1004,7 @@ const createDatabaseTool: ToolDef<z.ZodObject<{
     const input = plain.map((p) => ({ name: p.name, ...propertyInput(st, p, ids) }));
     const made = await createDatabase(ctx.db, ctx.me, {
       parent: ref, title: title ?? '', ...(icon !== undefined ? { icon } : {}), ...(titleProp ? { title_name: titleProp.name } : {}), properties: input,
+      ...(description !== undefined ? { description: markdownToInline(description) } : {}),
     });
     if (!made.page) fail(500, 'unexpected');
     const out = JSON.parse(made.text) as { page: PageJson; database: { schema: Schema } };
@@ -995,7 +1026,7 @@ const createDatabaseTool: ToolDef<z.ZodObject<{
   },
 };
 
-const updateDatabaseTool: ToolDef<z.ZodObject<{ id: typeof PAGE_ID; title: z.ZodOptional<z.ZodString>; changes: z.ZodArray<typeof CHANGE> }>> = {
+const updateDatabaseTool: ToolDef<z.ZodObject<{ id: typeof PAGE_ID; title: z.ZodOptional<z.ZodString>; description: z.ZodOptional<typeof DESCRIPTION>; changes: z.ZodArray<typeof CHANGE> }>> = {
   name: 'update-database',
   capability: 'update_content',
   title: 'Change a database’s properties',
@@ -1004,10 +1035,11 @@ const updateDatabaseTool: ToolDef<z.ZodObject<{ id: typeof PAGE_ID; title: z.Zod
   inputSchema: z.object({
     id: PAGE_ID,
     title: z.string().max(2000).optional().describe('New title. / Yeni başlık.'),
+    description: DESCRIPTION.optional(),
     changes: z.array(CHANGE).max(MAX_SCHEMA_OPS).describe('The changes, in order. / Değişiklikler, sırasıyla.'),
   }),
   annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false },
-  async run(ctx, { id: raw, title, changes }) {
+  async run(ctx, { id: raw, title, description, changes }) {
     const relationDbs = changes.flatMap((c) => ('add' in c ? [c.add.relation?.database] : 'change_type' in c ? [c.change_type.relation?.database] : []));
     const ids = await resolveIds(ctx, [raw, ...relationDbs]);
     const id = ids(raw);
@@ -1021,16 +1053,21 @@ const updateDatabaseTool: ToolDef<z.ZodObject<{ id: typeof PAGE_ID; title: z.Zod
     // Subrequests: the title (1 D1, and 1 kept for a room notice: an over-count), new rollup
     // targets' names (1 D1), one DO call per batch, the answer (1 D1). Not counted: authentication,
     // the address read and the access read above (SUBREQUEST_BUDGET).
-    checkBudget(ctx, (title !== undefined ? 2 : 0) + (targets.length ? 1 : 0) + batches.length + 1);
+    const patching = title !== undefined || description !== undefined;
+    checkBudget(ctx, (patching ? 2 : 0) + (targets.length ? 1 : 0) + batches.length + 1);
     let page: Record<string, unknown> = pageOut(ctx.origin, { id, title: p.title, icon: p.icon, kind: p.kind, level, locked: p.locked === 1 });
-    if (title !== undefined) page = pageOut(ctx.origin, (JSON.parse(await patchPage(ctx.db, ctx.me, id, { title }, notifyRoom(ctx, id), rowTouched(ctx))) as { page: PageJson }).page);
+    if (patching) {
+      // The title and the description (P7-R78) in one page write.
+      const fields = { ...(title !== undefined ? { title } : {}), ...(description !== undefined ? { description: markdownToInline(description) } : {}) };
+      page = pageOut(ctx.origin, (JSON.parse(await patchPage(ctx.db, ctx.me, id, fields, notifyRoom(ctx, id), rowTouched(ctx))) as { page: PageJson }).page);
+    }
     const applied = { n: 0 };
     try {
       await loadNames(ctx, st, targets);
       await applyChanges(ctx, st, batches, ids, applied);
       return await described(ctx, id, page);
     } catch (e) {
-      if (applied.n > 0 || title !== undefined) throw partial(e, { page, changes_applied: applied.n });
+      if (applied.n > 0 || patching) throw partial(e, { page, changes_applied: applied.n });
       throw e;
     }
   },

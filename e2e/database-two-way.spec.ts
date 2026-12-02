@@ -19,6 +19,7 @@ let ctx: BrowserContext;
 let owner: Page;
 let db = '';
 let projects = '';
+let ts = '';
 
 const schemaOf = async (id: string) => (await apiIn<{ database: { schema: { properties: Prop[] } } }>(owner, 'GET', `/api/databases/${id}`)).database.schema.properties;
 const header = (name: string) => owner.getByRole('button', { name: `Alanı düzenle: ${name}`, exact: true });
@@ -39,7 +40,7 @@ test.beforeAll(async ({ browser }) => {
   owner = await ctx.newPage();
   watch(owner, 'owner');
   await signInViaUi(owner, OWNER);
-  const ts = (await apiIn<{ teamspace: { id: string } }>(owner, 'POST', '/api/teamspaces', { name: 'Çift Yönlü Ekip', access: 'open' })).teamspace.id;
+  ts = (await apiIn<{ teamspace: { id: string } }>(owner, 'POST', '/api/teamspaces', { name: 'Çift Yönlü Ekip', access: 'open' })).teamspace.id;
   ({ id: db, projects } = await seedViewsDb(owner, ts));
 });
 
@@ -157,4 +158,39 @@ test('the switch is disabled when the reader cannot change Projeler (görünüml
   await expect(await openSwitch(owner)).toBeDisabled();
   await owner.keyboard.press('Escape');
   await apiIn(owner, 'PATCH', `/api/pages/${projects}`, { locked: false });
+});
+
+test('a self relation with a named other side makes a two-sided pair (P7-R78): 027 depends on 001, 001 waits for 027', async () => {
+  const mech = (await apiIn<{ page: { id: string } }>(owner, 'POST', '/api/databases', { parent: { kind: 'teamspace', id: ts }, title: 'Mekanikler', properties: [] })).page.id;
+  const [m001, m027] = (
+    await apiIn<{ rows: { id: string }[] }>(owner, 'POST', `/api/databases/${mech}/rows`, { rows: [{ title: '001 · Kulüp Finansı' }, { title: '027 · Scout Ağı' }] })
+  ).rows.map((r) => r.id);
+  await openDb(mech);
+  await owner.getByTestId('db-add-property').click();
+  await owner.getByRole('listbox', { name: 'Alan ekle' }).getByRole('option', { name: 'İlişki', exact: true }).click();
+  const rel = owner.getByRole('dialog', { name: 'İlişki' });
+  await rel.getByRole('combobox', { name: 'İlişkili veritabanı' }).selectOption(mech);
+  await rel.getByRole('switch', { name: showOn('Mekanikler') }).check();
+  // Empty, the relation is its own other side; a name makes a second property here.
+  const other = rel.getByRole('textbox', { name: 'Karşı alanın adı' });
+  await expect(other).toHaveAttribute('placeholder', 'Boşsa bu alanın kendisi');
+  await other.fill('Bunu Bekleyen');
+  const saved = schemaSaved(mech);
+  await rel.getByRole('button', { name: 'Alan ekle' }).click();
+  await saved;
+  await owner.keyboard.press('Escape');
+  const props = await schemaOf(mech);
+  const deps = props.find((p) => p.name === 'Mekanikler')!;
+  const waiting = props.find((p) => p.name === 'Bunu Bekleyen')!;
+  expect(deps.config).toMatchObject({ target: mech, partner: waiting.id });
+  expect(waiting.config).toMatchObject({ target: mech, partner: deps.id });
+  await expect(header('Bunu Bekleyen')).toBeVisible();
+
+  await apiIn(owner, 'PATCH', `/api/pages/${m027}/properties`, { values: { [deps.id]: [m001] } });
+  const cell = (row: string, prop: string) => owner.locator(`tr[data-row="${row}"] [data-property="${prop}"]`);
+  await expect(cell(m001!, waiting.id).getByTestId('db-cell-value')).toContainText('027 · Scout Ağı');
+  await expect(cell(m027!, deps.id).getByTestId('db-cell-value')).toContainText('001 · Kulüp Finansı');
+  // 001 gains no dependency, 027 no waiter.
+  await expect(cell(m001!, deps.id)).not.toContainText('·');
+  await expect(cell(m027!, waiting.id)).not.toContainText('·');
 });

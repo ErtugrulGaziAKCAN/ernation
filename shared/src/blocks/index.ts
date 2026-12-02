@@ -24,7 +24,7 @@ export type { Block, InlineContent, InlineEquation, Link, Mention, PmNode, Style
 export { blocksToPmDoc, pmDocToBlocks } from './pm';
 export { copyFragment, hasSubpageBlock, readBlocks, removeSubpageBlocks, swapRefBlocks, writeBlocks } from './yjs';
 export { blocksToMarkdown, markdownToBlocks } from './markdown';
-export { escapeText, parseTag } from './markdown-inline';
+export { escapeText, inlineToMarkdown, markdownToInline, parseTag } from './markdown-inline';
 export { blocksToSearchText, blocksToText, inlineSearchText } from './text';
 export { parseBlocks, parseInline, structureProblem } from './validate';
 export { buttonTemplate, cloneWithNewIds } from './button';

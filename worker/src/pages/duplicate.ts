@@ -709,8 +709,8 @@ export async function planSubtreeCopy(d1: D1Database, by: Caller, pages: SubRow[
       for (const chunk of chunks(copies.map((c) => [c.from, { id: c.id, schema: JSON.stringify(c.schema) }] as [string, unknown]))) {
         out.push(
           d1.prepare(
-            `INSERT INTO databases (page_id, schema, views, next_unique_id, uid_prefix, version, synced, inline, layout, views_version)
-             SELECT j.value ->> '$.id', j.value ->> '$.schema', s.views, s.next_unique_id, NULL, 1, '{}', s.inline, s.layout, s.views_version
+            `INSERT INTO databases (page_id, schema, views, next_unique_id, uid_prefix, version, synced, inline, layout, views_version, description)
+             SELECT j.value ->> '$.id', j.value ->> '$.schema', s.views, s.next_unique_id, NULL, 1, '{}', s.inline, s.layout, s.views_version, s.description
              FROM json_each(?1) j JOIN databases s ON s.page_id = j.key WHERE ${mark}`,
           ).bind(chunk),
         );
@@ -960,8 +960,8 @@ export async function duplicatePages(
     for (const chunk of chunks(dbs)) {
       stmts.push(
         d1.prepare(
-          `INSERT INTO databases (page_id, schema, views, next_unique_id, uid_prefix, version, synced, inline, layout, views_version)
-           SELECT j.value ->> '$.id', j.value ->> '$.schema', s.views, s.next_unique_id, NULL, 1, '{}', s.inline, s.layout, s.views_version
+          `INSERT INTO databases (page_id, schema, views, next_unique_id, uid_prefix, version, synced, inline, layout, views_version, description)
+           SELECT j.value ->> '$.id', j.value ->> '$.schema', s.views, s.next_unique_id, NULL, 1, '{}', s.inline, s.layout, s.views_version, s.description
            FROM json_each(?1) j JOIN databases s ON s.page_id = j.key WHERE ${MARK}`,
         ).bind(chunk),
       );

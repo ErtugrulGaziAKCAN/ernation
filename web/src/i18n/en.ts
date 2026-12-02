@@ -1079,6 +1079,7 @@ export const en: Messages = {
   },
   database: {
     defaultTitle: 'Name',
+    description: { add: 'Add a description', edit: 'Edit the description', label: 'Description', placeholder: 'What is this database for?' },
     inline: {
       pickerTitle: 'Select a data source',
       pickerSearch: 'Search databases…',

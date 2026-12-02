@@ -15,6 +15,8 @@ import { unwrap } from '../databases/result';
 import { callerOf, workspace } from '../databases/stub';
 
 const MAX_BODY = 8192;
+/** PATCH /api/pages/:id: a database's description (P7-R78) is rich text up to a rich_text value's size, as a row's values route takes (64 KB). */
+const PATCH_MAX_BODY = 65_536;
 
 /** A small JSON object body; a cross-site form cannot send application/json without a CORS preflight. */
 const body = (c: Context<AppEnv>) => {
@@ -56,7 +58,9 @@ pages.patch('/:id', async (c) => {
   const me = await requireUser(c);
   const id = c.req.param('id');
   // A new cover, lock or view option reaches the page's open editors after the response.
-  return jsonText(c, await patchPage(c.env.DB, me, id, await body(c), (meta) => c.executionCtx.waitUntil(sendPageMeta(c.env, id, meta)), rowTouched(c, me)));
+  requireJson(c);
+  const input = await jsonBody(c, PATCH_MAX_BODY);
+  return jsonText(c, await patchPage(c.env.DB, me, id, input, (meta) => c.executionCtx.waitUntil(sendPageMeta(c.env, id, meta)), rowTouched(c, me)));
 });
 pages.get('/:id/properties', getProperties);
 pages.patch('/:id/properties', patchProperties);

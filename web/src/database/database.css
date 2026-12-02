@@ -1612,3 +1612,48 @@ a.db-embed-title:hover,
 .db-fields-name:hover {
   background: var(--button-hover);
 }
+
+/* ---------- The description under a database's title (P7-R78) ---------- */
+
+.db-description,
+.db-description-add {
+  display: block;
+  max-width: 100%;
+  margin: 0 0 6px;
+  padding: 2px 4px;
+  margin-left: -4px;
+  border-radius: var(--radius-control);
+  color: var(--text-secondary);
+  font-size: 14px;
+  line-height: 1.5;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.db-description.editable {
+  cursor: text;
+}
+.db-description.editable:hover,
+.db-description-add:hover {
+  background: var(--bg-hover);
+}
+.db-description-add {
+  border: 0;
+  background: none;
+  color: var(--text-tertiary);
+  font: inherit;
+  font-size: 14px;
+  text-align: left;
+  cursor: pointer;
+}
+.db-description-edit {
+  margin: 0 0 6px;
+}
+.db-description-input.text-input {
+  display: block;
+  height: auto;
+  min-height: 30px;
+  padding: 3px 6px;
+  font-size: 14px;
+  line-height: 1.5;
+  resize: vertical;
+}

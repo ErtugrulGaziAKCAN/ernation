@@ -1,4 +1,4 @@
-import { deriveClientKey, newSalt, type CalcFunction, type Capability, type SearchInput, type SearchResult, type Computed, type FType, type FullView, type RowLayout, type RowMove, type Schema, type ViewOp } from '@ernation/shared';
+import { deriveClientKey, newSalt, type CalcFunction, type Capability, type SearchInput, type SearchResult, type Computed, type FType, type FullView, type InlineContent, type RowLayout, type RowMove, type Schema, type ViewOp } from '@ernation/shared';
 import { messages, serverError } from './i18n';
 import type { HistoryRow } from './history/storage';
 
@@ -48,7 +48,11 @@ export type PageDetail = PageFull & {
   /** In the trash under a parent that is in the trash too, when the reader can see it (Plan 6 Task 13). */
   trashed_parent?: string;
 };
-export type PagePatch = { title?: string; icon?: string | null; cover?: string | null; locked?: boolean; font?: PageFont; small_text?: boolean; full_width?: boolean };
+export type PagePatch = {
+  title?: string; icon?: string | null; cover?: string | null; locked?: boolean; font?: PageFont; small_text?: boolean; full_width?: boolean;
+  /** A database's description (P7-R78): rich text, null removes it. */
+  description?: InlineContent[] | null;
+};
 export type TrashPage = Omit<TreePage, 'position' | 'level'> & { trashed_at: number };
 export type Changes = { epoch: string; seq: number; more: boolean; changes: { seq: number; page_id: string; kind: string }[] };
 export type ParentRef = { kind: 'teamspace' | 'private' | 'page'; id: string };
@@ -108,6 +112,8 @@ export type StoredView = DbView & Partial<FullView>;
 export type DatabaseInfo = {
   id: string; title: string; icon: string | null; level: Level; locked: boolean; schema: Schema; views: StoredView[]; version: number; schema_version: number;
   inline?: boolean; layout?: unknown; views_version?: number;
+  /** Its description under the title (P7-R78), null for none; a page mention the reader cannot see has no id or label. */
+  description?: InlineContent[] | null;
   /** In the trash (a trashed database stays readable). */
   trashed?: boolean;
   /** With `api.database(id, { host })`: whether the database is that page's child (a database block's host, Plan 5 Task 10). */
