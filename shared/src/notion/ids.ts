@@ -158,3 +158,17 @@ export function refsOfHref(href: string, origin: string): string[] {
 
 /** Whether an address names a page or row (refsOfHref) the reader cannot see. */
 export const unseenHref = (href: string, origin: string, visible: (id: string) => boolean): boolean => refsOfHref(href, origin).some((id) => !visible(id));
+
+/**
+ * A media block's address while it names a staged upload (`{ type: 'file_upload', file_upload: { id } }`
+ * in Notion's block input, P7-R39/F32): `file_upload:<id>`. The block converter writes it; the Worker
+ * attaches the upload to the page and puts the file's own address in its place before the write
+ * (worker/src/v1/file-uploads.ts `resolveBlockUploads`), so no block is ever stored with one.
+ */
+export const fileUploadAddress = (id: string): string => `file_upload:${id}`;
+
+/** The upload id of a `file_upload:<id>` address (fileUploadAddress), lower-case; null for anything else. */
+export function uploadOfAddress(url: unknown): string | null {
+  if (typeof url !== 'string' || !url.startsWith('file_upload:')) return null;
+  return uuidOf(url.slice('file_upload:'.length));
+}

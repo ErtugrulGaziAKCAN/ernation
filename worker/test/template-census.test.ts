@@ -21,7 +21,7 @@ let token = '';
 /** The template row, a sub-page of it, an inline database under it and that database's row. */
 const tc = { template: '', sub: '', inner: '', row: '' };
 /** A discussion on the template page and its first comment (Plan 7 Task 6's comment surfaces name them by id). */
-const tcc = { thread: '', comment: '' };
+const tcc = { thread: '', comment: '', view: '', file: '' };
 /** An ordinary page the owner may write: moves into template content start here. */
 let plain = '';
 /** An ordinary database the owner may write: rows/read and row moves name template content through it. */
@@ -46,6 +46,18 @@ async function rest(method: string, path: string, body?: unknown): Promise<Answe
     // not JSON
   }
   return { status: res.status, code, text };
+}
+
+/** A tool answer with `id` (an address it was asked about and repeats) taken out; a download address left would still name it. */
+function masked(a: Answer & { text: string }, id: string): Answer & { text: string } {
+  const files = (() => {
+    try {
+      return (JSON.parse(a.text) as { files?: unknown[] }).files ?? [];
+    } catch {
+      return [];
+    }
+  })();
+  return { ...a, code: a.code ?? (files.length > 0 ? 'resolved' : null), text: files.length > 0 ? a.text : a.text.replaceAll(id, '') };
 }
 
 async function tool(name: string, args: Record<string, unknown>): Promise<Answer & { text: string }> {
@@ -104,6 +116,19 @@ const V1: Record<string, Case[]> = {
   ],
   'PATCH /comments/:id': [{ byId: (id) => rest('PATCH', `/v1/comments/${id}`, { rich_text: [{ type: 'text', text: { content: 'Ajan' } }] }), other: 'comment' }],
   'DELETE /comments/:id': [{ byId: (id) => rest('DELETE', `/v1/comments/${id}`), other: 'comment' }],
+  // Plan 7 Task 7: views and staged uploads.
+  'GET /databases/:id/views': [{ byId: (id) => rest('GET', `/v1/databases/${id}/views`) }],
+  'GET /views/:id': [{ byId: (id) => rest('GET', `/v1/views/${id}`), other: 'view' }],
+  'POST /views': [
+    { byId: (id) => rest('POST', '/v1/views', { database_id: id, type: 'table', name: 'Ajan' }) },
+    { byId: (id) => rest('POST', '/v1/views', { data_source_id: id, type: 'table', name: 'Ajan' }) },
+  ],
+  'PATCH /views/:id': [{ byId: (id) => rest('PATCH', `/v1/views/${id}`, { name: 'Ajan' }), other: 'view' }],
+  'DELETE /views/:id': [{ byId: (id) => rest('DELETE', `/v1/views/${id}`), other: 'view' }],
+  // Uploads name no page until they are attached (PATCH/POST /pages above take them); their ids are the uploader's own.
+  'POST /file_uploads': [{ lists: () => rest('POST', '/v1/file_uploads', { filename: 'ajan.txt' }) }],
+  'GET /file_uploads/:id': [{ byId: (id) => rest('GET', `/v1/file_uploads/${id}`) }],
+  'POST /file_uploads/:id/send': [{ byId: (id) => rest('POST', `/v1/file_uploads/${id}/send`, {}) }],
   'PATCH /pages/:id/markdown': [
     { byId: (id) => rest('PATCH', `/v1/pages/${id}/markdown`, { type: 'insert_content', insert_content: { content: 'ajan' } }) },
     { byId: (id) => rest('PATCH', `/v1/pages/${id}/markdown`, { type: 'replace_content', replace_content: { new_str: 'ajan' } }) },
@@ -175,6 +200,11 @@ const API: Record<string, Case[]> = {
     { byId: (id) => rest('POST', `/api/pages/${tc.template}/threads/${id}/comments`, { comment: { body: [{ type: 'paragraph', content: [{ type: 'text', text: 'Ajan', styles: {} }] }] } }), other: 'thread' },
   ],
   'DELETE /api/pages/:id/threads/:t': [{ byId: (id) => rest('DELETE', `/api/pages/${tc.template}/threads/${id}`), other: 'thread' }],
+  // Plan 7 Task 7: a token's file download (a file of template content is a missing file).
+  'GET /api/files/:page/:file': [
+    { byId: (id) => rest('GET', `/api/files/${id}/${crypto.randomUUID()}`) },
+    { byId: (id) => rest('GET', `/api/files/${tc.template}/${id}`), other: 'file' },
+  ],
   'POST /api/linked-views': [{ byId: (id) => rest('POST', '/api/linked-views', { host: plain, block: crypto.randomUUID(), database: id }) }],
 };
 
@@ -254,6 +284,24 @@ const MCP: Record<string, Case[]> = {
   'update-comment': [{ byId: (id) => tool('update-comment', { comment: id, markdown: 'Ajan' }), other: 'comment' }],
   'delete-comment': [{ byId: (id) => tool('delete-comment', { comment: id }), other: 'comment' }],
   'set-discussion-resolved': [{ byId: (id) => tool('set-discussion-resolved', { discussion: id, resolved: true }), other: 'thread' }],
+  // Plan 7 Task 7.
+  'get-view': [{ byId: (id) => tool('get-view', { view: id }), other: 'view' }],
+  'create-view': [{ byId: (id) => tool('create-view', { database: id, type: 'table', name: 'Ajan' }) }],
+  'update-view': [
+    { byId: (id) => tool('update-view', { view: id, name: 'Ajan' }), other: 'view' },
+    { byId: (id) => tool('update-view', { view: id, delete: true }), other: 'view' },
+  ],
+  'create-attachment': [{ byId: (id) => tool('create-attachment', { page: id, name: 'ajan.txt', data_base64: 'YQ==' }) }],
+  // The answer repeats the addresses asked (as unresolved): only a download address would name the file.
+  'get-file-download-urls': [
+    { byId: async (id) => masked(await tool('get-file-download-urls', { urls: [`/api/files/${tc.template}/${id}`] }), id), other: 'file' },
+    { byId: async (id) => masked(await tool('get-file-download-urls', { urls: [`/api/files/${id}/${tcc.file}`] }), id) },
+  ],
+  'list-versions': [{ byId: (id) => tool('list-versions', { page: id }) }],
+  'get-version': [{ byId: (id) => tool('get-version', { page: id, version: crypto.randomUUID() }) }],
+  'restore-version': [{ byId: (id) => tool('restore-version', { page: id, version: crypto.randomUUID() }) }],
+  'list-favorites': [{ lists: () => tool('list-favorites', {}) }],
+  'update-favorites': [{ byId: (id) => tool('update-favorites', { add: [id] }) }],
   'set-comment-reaction': [{ byId: (id) => tool('set-comment-reaction', { comment: id, emoji: '👍', on: true }), other: 'comment' }],
 };
 
@@ -271,7 +319,9 @@ async function snapshot() {
   // Plan 7 Task 6: the template content's discussions and comments (bodies, resolution, reactions, deletion).
   const threads = await env.DB.prepare(`SELECT id, resolved_at, deleted_at, updated_at FROM comment_threads WHERE page_id IN (SELECT value FROM json_each(?1)) ORDER BY id`).bind(JSON.stringify(ids)).all();
   const comments = await env.DB.prepare(`SELECT id, body, reactions, edited_at, deleted_at FROM comments WHERE page_id IN (SELECT value FROM json_each(?1)) ORDER BY id`).bind(JSON.stringify(ids)).all();
-  return { pages: pages.results, grants, children, dbs: dbs.results, links, threads: threads.results, comments: comments.results };
+  // Plan 7 Task 7: the files of template content.
+  const files = await env.DB.prepare(`SELECT id, page_id FROM files WHERE page_id IN (SELECT value FROM json_each(?1)) ORDER BY id`).bind(JSON.stringify(ids)).all();
+  return { pages: pages.results, grants, children, dbs: dbs.results, links, threads: threads.results, comments: comments.results, files: files.results };
 }
 
 beforeAll(async () => {
@@ -304,6 +354,12 @@ beforeAll(async () => {
   const thread = (await json(th)) as { id: string; comments: { id: string }[] };
   tcc.thread = thread.id;
   tcc.comment = thread.comments[0]!.id;
+  // Plan 7 Task 7: the template's inline database's view, a file on the template page, and the owner's favorite of it.
+  tcc.view = ((await json(await send('GET', `/api/databases/${tc.inner}`, owner))) as { database: { views: { id: string }[] } }).database.views[0]!.id;
+  const up = await SELF.fetch(`${ORIGIN}/api/files?page=${tc.template}&name=sablon.txt`, { method: 'POST', body: new Uint8Array([1, 2, 3]), headers: { cookie: owner.cookie, 'content-type': 'text/plain', origin: ORIGIN } });
+  expect(up.status, await up.clone().text()).toBe(201);
+  tcc.file = ((await up.json()) as { file: { id: string } }).file.id;
+  await env.DB.prepare('INSERT INTO favorites (user_id, page_id, position) VALUES (?1, ?2, 0), (?1, ?3, 1)').bind(owner.id, tc.template, tc.sub).run();
   // A page the owner sees that mentions template content: its backlinks must never list it (P7-R68).
   const mentioner = await send('POST', '/api/pages', owner, { parent: { kind: 'teamspace', id: ts }, title: 'Şablona bağlanan' });
   const mid = ((await json(mentioner)) as { page: { id: string } }).page.id;

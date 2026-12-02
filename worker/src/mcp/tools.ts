@@ -49,6 +49,7 @@ import {
   bodyOf, bodyToStore, commentList, commentPlace, commentRowsStmt, inputRefs, markdownOf, maskBody, runOp, threadPlace, visibilityOf, writeAccess,
   type CommentRow,
 } from '../comments/agent';
+import { viewsFilesTools } from './views-files-tools';
 
 // The MCP connector's tools (Plan 1 Task 17, spec §8). Each one runs with the
 // connecting person's permissions through the functions the REST routes use
@@ -79,11 +80,13 @@ export type ToolCtx = {
   waitUntil: (p: Promise<unknown>) => void;
   /** Subrequests a multi-step tool may plan for (default SUBREQUEST_BUDGET; tests lower it). */
   budget?: number;
+  /** Large arguments server.ts lifted out of the JSON-RPC body before the SDK read it (create-attachment's data_base64), by key. */
+  lifted?: ReadonlyMap<string, string>;
 };
 export type ToolResult = { content: { type: 'text'; text: string }[]; isError?: boolean };
 
 type Annotations = { readOnlyHint?: boolean; destructiveHint?: boolean; idempotentHint?: boolean; openWorldHint?: boolean };
-type ToolDef<S extends z.ZodObject> = {
+export type ToolDef<S extends z.ZodObject> = {
   name: string;
   /**
    * What an access token must hold to call the tool (Plan 7 Task 1): reads `read_content`, tools
@@ -151,7 +154,7 @@ type Ids = (v: string) => string;
  * direct id that misses as a page is looked up as a data source by the tools that open it
  * (`accessOrDataSource`). Anything else is not found when it is used.
  */
-async function resolveIds(ctx: { db: D1Database; me: AuthUser }, raws: (string | null | undefined)[]): Promise<Ids> {
+export async function resolveIds(ctx: { db: D1Database; me: AuthUser }, raws: (string | null | undefined)[]): Promise<Ids> {
   const given = raws.filter((v): v is string => typeof v === 'string');
   const sources = given.flatMap((v) => collectionId(v) ?? []);
   const addresses = given.flatMap((v) => (!collectionId(v) && !directId(v) ? (addressOf(v) ?? []) : []));
@@ -192,7 +195,7 @@ async function accessOrDataSource(ctx: { db: D1Database; me: AuthUser }, id: str
 }
 
 /** One page argument (see resolveIds). */
-async function pageId(ctx: { db: D1Database; me: AuthUser }, v: string): Promise<string> {
+export async function pageId(ctx: { db: D1Database; me: AuthUser }, v: string): Promise<string> {
   return (await resolveIds(ctx, [v]))(v);
 }
 
@@ -1577,6 +1580,8 @@ export const TOOLS: ToolDef<any>[] = [
   listTeamspacesTool, getTeamspaceTool, getShareTool, shareTool, unshareTool, listUsersTool, getSelfTool,
   queryTool, createDatabaseTool, updateDatabaseTool, duplicateTool,
   createCommentTool, getCommentsTool, updateCommentTool, deleteCommentTool, resolveTool, reactionTool,
+  // Plan 7 Task 7: views, files, versions and favorites (views-files-tools.ts).
+  ...viewsFilesTools({ pageId, resolveIds }),
 ];
 export const TOOL_NAMES = TOOLS.map((t) => t.name);
 

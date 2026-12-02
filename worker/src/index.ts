@@ -12,6 +12,7 @@ import { purgeTrash } from './pages/write';
 import { workspace as workspaceDo } from './databases/stub';
 import { DRAIN_D1_CALLS, drainRoomPurges } from './rooms/purge';
 import { purgePendingSignups } from './users/signups';
+import { purgeExpiredUploads } from './v1/file-uploads';
 import { purgeOldGrants } from './oauth/connections';
 import { providerFor } from './oauth/provider';
 import { purgeRegisterQuota, registerAllowed, registerRefused } from './oauth/register-cap';
@@ -87,14 +88,17 @@ export default {
    * and each shard's bytes from the `files` rows (a drift from a failed rollback lasts a day at
    * most), and thins version history while D1 is above 70 % of its size limit (history/thin.ts);
    * on Mondays it deletes linked views whose block left its host's body (databases/linked-cleanup.ts);
-   * it starts the Workspace DO's search backfill while `meta.backfill` is not done (P6-R63), and it
-   * deletes notifications archived more than 180 days ago (F48).
+   * it starts the Workspace DO's search backfill while `meta.backfill` is not done (P6-R63), it
+   * deletes notifications archived more than 180 days ago (F48), and it drops staged uploads
+   * (/v1/file_uploads) an hour old and never attached, with their chunks.
    * The room purge runs after the others, so their D1 calls are spent when it takes its share.
    * Each purge runs on its own: one failing is logged and the others still run; the run then
    * fails so the dashboard shows it.
    */
   async scheduled(controller, env) {
     const now = controller.scheduledTime;
+    // The Files calls the upload purge makes (one per shard holding an expired upload): the room purges get 50 less them too.
+    let uploadFiles = 0;
     const purges = [
       // The rows it deleted leave other rows' relation values (one Workspace DO call when there are any).
       ['trash', async () => {
@@ -114,9 +118,11 @@ export default {
       ['search backfill', () => workspaceDo(env).startBackfill()],
       // Archived notifications older than 180 days (Plan 6 Task 7, F48).
       ['notifications', () => purgeArchivedNotifications(env.DB, now)],
+      // Staged uploads (/v1/file_uploads) an hour old and never attached: their chunks and reservations.
+      ['file uploads', () => purgeExpiredUploads(env, now, (n) => (uploadFiles = n))],
     ] as const;
     const first = await Promise.allSettled(purges.map(([, run]) => run()));
-    const last = await Promise.allSettled([drainRoomPurges(env, now, CRON_SUBREQUESTS - (cronD1Calls() - DRAIN_D1_CALLS))]);
+    const last = await Promise.allSettled([drainRoomPurges(env, now, CRON_SUBREQUESTS - (cronD1Calls() - DRAIN_D1_CALLS) - uploadFiles)]);
     const names = [...purges.map(([name]) => name), 'room storage'];
     const results = [...first, ...last];
     const failed = results.flatMap((r, i) => (r.status === 'rejected' ? [[names[i]!, r.reason] as const] : []));

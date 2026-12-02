@@ -1,6 +1,6 @@
 ---
 name: ernation
-description: Work in ErNation, the team's page workspace (a Notion-like wiki with databases). Use when the user asks to find, open, read, write, create, add, rename, change, move, share, unshare, delete (trash) or restore pages in ErNation or their content, to list, filter, add or update database rows (tasks, items) or change a database's properties, to see teamspaces or who has access, to read, write, resolve or react to comments, to see which pages link to a page, or says "ErNation'da ... oluştur / ekle / yaz / değiştir / taşı / paylaş / sil / bul / listele".
+description: Work in ErNation, the team's page workspace (a Notion-like wiki with databases). Use when the user asks to find, open, read, write, create, add, rename, change, move, share, unshare, delete (trash) or restore pages in ErNation or their content, to list, filter, add or update database rows (tasks, items) or change a database's properties or saved views, to attach files, to see or restore page versions, to manage favorites, to see teamspaces or who has access, to read, write, resolve or react to comments, to see which pages link to a page, or says "ErNation'da ... oluştur / ekle / yaz / değiştir / taşı / paylaş / sil / bul / listele".
 ---
 
 # ErNation
@@ -27,8 +27,12 @@ Reply in the user's language (often Turkish).
    - pages linking here → `fetch` (`backlinks`)
    - comments → `get-comments` (open discussions; `include_resolved: true` for resolved ones); comment or reply → `create-comment` (with `discussion` for a reply); edit / delete your comment → `update-comment` / `delete-comment`; resolve or reopen → `set-discussion-resolved`; react → `set-comment-reaction`
    - databases → `fetch` the database first (its `properties`: names, types, options), then `query` for rows (filter/sorts by property name, option names, emails; `next_cursor` for more; at most 1000 groups: `groups_truncated` and a `note` say when more were cut, so narrow the filter); add rows → `create-pages` with `parent: {type: "database", id}` and `properties` by name; set values → `update-page` with `properties` and `properties_if_unchanged_since` = the row's `properties_edited_at` (on `page_conflict` merge into `current_properties`); new database → `create-database`; add/rename/retype/delete properties → `update-database`. Row IDs such as `GOREV-12` work wherever an id does.
+   - saved views → `get-view` (read one), `create-view` / `update-view` (filters, sorts, grouping by property name as in `query`; `delete: true` removes one; keep `{"$hidden": n}` filter values unchanged)
+   - files → `create-attachment` (https `url` ≤ 5 MB, or `data_base64` ≤ 1 MB; larger files: the REST upload) then put its `markdown` into the body with `update-page`; download addresses (an hour, no credential needed) → `get-file-download-urls`
+   - versions → `list-versions`, `get-version` (read-only markdown), `restore-version` (confirm first)
+   - favorites → `list-favorites`, `update-favorites` (`add` / `remove`)
 3. **Comment only when asked**: a comment shows as the user, named with this connection, and notifies the discussion.
-4. **Confirm** before `trash-page` (name the page; its children go too), before `update-database` deletes a property or changes its type (every row changes), before sharing with someone new or widening access (name page, person, level), and before moving a page into a private section (it removes others' access).
+4. **Confirm** before `trash-page` (name the page; its children go too), before `restore-version` or deleting a view, before `update-database` deletes a property or changes its type (every row changes), before sharing with someone new or widening access (name page, person, level), and before moving a page into a private section (it removes others' access).
 5. **Report** what changed with the page titles and their `url` links.
 
 ## Rules

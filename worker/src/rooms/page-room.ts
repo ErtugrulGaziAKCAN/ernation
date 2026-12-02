@@ -1,6 +1,7 @@
 import {
-  applyBlockEdits, blockRefs, blocksToMarkdown, copyFragment, editRefIds, FRAGMENT, THREADS_MAP, hasPlaceholder, hasSubpageBlock, markdownToBlocks, maskedMarkdown, refIdsOf,
-  removeSubpageBlocks, MAX_CONTENT_JSON_BYTES, MAX_MARKDOWN_CHARS, parseBlocks, readBlocks, structureProblem, swapRefBlocks, writeBlocks,
+  applyBlockEdits, blockRefs, blocksToMarkdown, copyFragment, editRefIds, exportBlocks, FRAGMENT, INACCESSIBLE_PAGE, THREADS_MAP, hasPlaceholder, hasSubpageBlock,
+  markdownToBlocks, maskedMarkdown, refIds, refIdsOf, removeSubpageBlocks, MAX_CONTENT_JSON_BYTES, MAX_MARKDOWN_CHARS, parseBlocks, readBlocks, structureProblem,
+  swapRefBlocks, writeBlocks,
   type Block, type ContentEdit, type RefView,
 } from '@ernation/shared';
 import * as decoding from 'lib0/decoding';
@@ -20,6 +21,7 @@ import { refStateChanged, refStatements, type RefState } from './refs';
 import { copyBackoff, dueWork, newClock, nextAlarm, type RoomClock } from './schedule';
 import { clearPending, updateVerdict, withoutThreads } from './threads-guard';
 import { roomTiming, type RoomTiming } from './timing';
+import { VISIBLE_SQL } from '../export/export';
 
 /** DO SQLite keeps a value up to 2 MB; the Yjs state is stored in 1 MiB chunks. */
 const CHUNK = 1_048_576;
@@ -1635,6 +1637,42 @@ export class PageRoom extends YServer {
     await this.ctx.storage.sync();
     if (this.loaded) this.ctx.abort(ROOM_RESET);
     this.purged = false;
+  }
+
+  /**
+   * Version `vid` of page `pageId` as markdown for reader `uid` (MCP get-version, Plan 7 Task 7):
+   * a reference to a page they cannot see says only "Erişilemeyen sayfa" / "Inaccessible page"
+   * (`lang`), with no id, title or address (exportBlocks, Plan 6 F1); pages and files they see are
+   * absolute addresses on `origin`. Read in this object (the Yjs decode of a large version would not
+   * fit a Worker's 10 ms); it uses neither the room's document nor its name, so a plain stub
+   * (`roomStub`) calls it without loading the room. Two D1 calls (the version, the visible ids).
+   */
+  async versionMarkdown(pageId: string, vid: string, uid: string, origin: string, lang: 'tr' | 'en'): Promise<{ ok: true; markdown: string; at: number } | { ok: false; code: 'version_not_found' }> {
+    const db = this.roomEnv.DB;
+    const row = await db.prepare(`SELECT snapshot, at FROM history WHERE id = ?1 AND page_id = ?2 AND format = 'yjs'`).bind(vid, pageId)
+      .first<{ snapshot: ArrayBuffer | number[]; at: number }>();
+    if (!row) return { ok: false, code: 'version_not_found' };
+    const old = new Y.Doc();
+    let blocks: Block[];
+    try {
+      Y.applyUpdate(old, await gunzip(blobBytes(row.snapshot)));
+      blocks = readBlocks(old);
+    } catch (e) {
+      this.warnOnce('ROOM_VERSION_INVALID', errorKind(e));
+      return { ok: false, code: 'version_not_found' };
+    } finally {
+      old.destroy();
+    }
+    const ids = refIds(blocks);
+    let seen = new Set<string>();
+    if (ids.length > 0) {
+      const r = await db.prepare(VISIBLE_SQL).bind(JSON.stringify(ids), uid).first<{ j: string }>();
+      seen = new Set((JSON.parse(r?.j ?? '{"visible":[]}') as { visible: string[] }).visible);
+    }
+    const shown = exportBlocks(blocks, {
+      origin, visible: (id) => seen.has(id), pagePath: () => null, databasePath: () => null, filePath: () => null, inaccessible: INACCESSIBLE_PAGE[lang],
+    });
+    return { ok: true, markdown: blocksToMarkdown(shown), at: row.at };
   }
 }
 

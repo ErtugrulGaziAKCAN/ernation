@@ -13,6 +13,7 @@ import { forwardedLive } from './live';
 import { unwrap } from './result';
 import { formulaTypes, LINKED_TYPES, schemaStatus } from './schema-ops';
 import { hiddenViewIdsSql } from './views';
+import { resolveFileUploads } from '../v1/file-uploads';
 import { hideTargets } from './schema-mask';
 import { IMPORT_BODY_BYTES, IMPORT_MAX_ROWS } from './import-rows';
 import { callerOf, workspace } from './stub';
@@ -568,10 +569,21 @@ export async function patchProperties(c: Context<AppEnv>) {
   const since = input.if_unchanged_since;
   if (since !== undefined && !(Number.isSafeInteger(since) && (since as number) >= 0)) fail(400, 'invalid_request');
   if (!input.values || typeof input.values !== 'object' || Array.isArray(input.values)) fail(400, 'invalid_request');
+  const rowId = c.req.param('id') ?? '';
+  // Staged uploads named by files values (`{ name, file_upload }`, /v1/file_uploads; Plan 7 Task 7)
+  // are attached to the row first and written as its files; a refused write puts them back.
+  const staged = await resolveFileUploads(c.env, me, rowId, input.values as Record<string, unknown>);
   // A template's values need the web session (F26, the DO dispatches them).
-  const out = await workspace(c.env).writeValues(callerOf(me), c.req.param('id') ?? '', input.values, {
-    session: me.via === 'session',
-    ...(since === undefined ? {} : { ifUnchangedSince: since as number }),
-  });
+  let out: Awaited<ReturnType<ReturnType<typeof workspace>['writeValues']>>;
+  try {
+    out = await workspace(c.env).writeValues(callerOf(me), rowId, staged.values, {
+      session: me.via === 'session',
+      ...(since === undefined ? {} : { ifUnchangedSince: since as number }),
+    });
+  } catch (e) {
+    await staged.undo();
+    throw e;
+  }
+  if (!out.ok) await staged.undo();
   return jsonText(c, unwrap(out));
 }

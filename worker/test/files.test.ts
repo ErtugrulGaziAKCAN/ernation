@@ -450,9 +450,14 @@ describe('the Files object', () => {
   it('deleteFile and deleteForPages drop the chunks', async () => {
     const [a, b, p] = [crypto.randomUUID(), crypto.randomUUID(), crypto.randomUUID()];
     await inFiles(async (inst) => {
-      expect(await inst.put(a, p, new Blob([bytes(MB + 1)]).stream(), MB + 1)).toEqual({ ok: true, chunks: 2 });
-      expect(await inst.put(b, p, new Blob([bytes(10)]).stream(), 10)).toEqual({ ok: true, chunks: 1 });
+      expect(await inst.put(a, p, new Blob([bytes(MB + 1)]).stream(), MB + 1)).toEqual({ ok: true, chunks: 2, bytes: MB + 1 });
+      expect(await inst.put(b, p, new Blob([bytes(10)]).stream(), 10)).toEqual({ ok: true, chunks: 1, bytes: 10 });
       expect(await inst.put(crypto.randomUUID(), p, new Blob([bytes(10)]).stream(), 11)).toEqual({ ok: false, reason: 'length_mismatch' });
+      // `upTo` (a multipart part, /v1/file_uploads): a body up to the size is kept as it is.
+      const c = crypto.randomUUID();
+      expect(await inst.put(c, p, new Blob([bytes(MB + 3)]).stream(), MB + 5, { upTo: true })).toEqual({ ok: true, chunks: 2, bytes: MB + 3 });
+      expect(await inst.get(c).then((st) => new Response(st).arrayBuffer()).then((x) => x.byteLength)).toBe(MB + 3);
+      await inst.deleteFile(c);
       await inst.deleteFile(b);
     });
     expect(await chunkCount({ file: b })).toBe(0);

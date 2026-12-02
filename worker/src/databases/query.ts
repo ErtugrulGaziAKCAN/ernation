@@ -1881,3 +1881,27 @@ export function notionPage(
     return ok(JSON.stringify(toNotionPage({ row: notionRowOf(s, trashedAt), meta: rowMetaOf(db, s.row, trashedAt) }, schemaFor(ctx.store, vis, db.schema), nctx)));
   });
 }
+/**
+ * An agent's view settings by name (MCP create-view and update-view, Plan 7 Task 7): `filter`,
+ * `sorts`, `group_by` and `sub_group_by` as `query` takes them by name (P4-R41: properties, options,
+ * people by email, rows by address) → the view model's ids, values kept otherwise (a `{"$hidden": n}`
+ * placeholder passes unchanged). `named` is what `agentNamesStatements` read. A name that fits
+ * nothing is the refusal `query` gives for it.
+ */
+export function agentViewFields(schema: Schema, raw: Record<string, unknown>, named: NamedValues): DbResult<Record<string, unknown>> {
+  try {
+    const out: Record<string, unknown> = { ...raw };
+    if (Object.hasOwn(raw, 'filter') && raw.filter !== null) out.filter = filterByName(schema, raw.filter, named);
+    if (Object.hasOwn(raw, 'sorts')) out.sorts = sortsByName(schema, raw.sorts);
+    if (Object.hasOwn(raw, 'group_by') && raw.group_by !== null) out.group_by = groupByName(schema, raw.group_by);
+    if (Object.hasOwn(raw, 'sub_group_by') && raw.sub_group_by !== null) out.sub_group_by = groupByName(schema, raw.sub_group_by);
+    return ok(out);
+  } catch (e) {
+    if (e instanceof Refused) return e.result;
+    throw e;
+  }
+}
+
+/** The statements that look up the emails and row addresses an agent's filter names (`agentViewFields`), and their reader. */
+export const agentNamesStatements = namedValueStatements;
+export type { NamedValues };

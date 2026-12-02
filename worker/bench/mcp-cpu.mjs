@@ -9,7 +9,7 @@
 // out: on Cloudflare that runs in D1, not in the Worker) and the number of D1
 // round trips (each costs the Worker about 1 ms of CPU, measured on Atlas).
 //
-// Usage: node worker/bench/mcp-cpu.mjs [--runs 30]
+// Usage: node worker/bench/mcp-cpu.mjs [--runs 30] [--only <part of a request's name>]
 import { build } from 'esbuild';
 import { readdirSync, readFileSync, rmSync, mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -20,6 +20,7 @@ import { DatabaseSync } from 'node:sqlite';
 const here = dirname(fileURLToPath(import.meta.url));
 const worker = join(here, '..');
 const RUNS = Number(process.argv[process.argv.indexOf('--runs') + 1]) || 30;
+const ONLY = process.argv.includes('--only') ? process.argv[process.argv.indexOf('--only') + 1] : null;
 
 // --- bundle the Worker for Node --------------------------------------------
 const out = mkdtempSync(join(tmpdir(), 'ernation-cpu-'));
@@ -137,9 +138,14 @@ const workspaceStub = {
   exportCsv: async () => ({ ok: true, value: dbAnswers.csv }),
 };
 const WORKSPACE = { idFromName: (n) => n, get: () => workspaceStub };
-// Workers Rate Limiting (Plan 7 Task 1): every call is under the limit here.
-const API_LIMIT = { limit: async () => ({ success: true }) };
-const env = { DB, OAUTH_KV: KV, BOOTSTRAP_SECRET: 'bench-bootstrap', PAGE_ROOM, WORKSPACE, API_LIMIT };
+// The Files object (Plan 7 Task 7, create-attachment): the bytes stream to it; it runs on its own budget.
+const filesStub = {
+  // The bytes are read by the object (its own CPU budget), not by the Worker: the stub does not read them.
+  put: async (_id, _page, body, size) => { await body.cancel(); return { ok: true, chunks: Math.max(1, Math.ceil(size / 1048576)), bytes: size }; },
+  deleteFile: async () => {},
+};
+const FILES = { idFromName: (n) => n, get: () => filesStub };
+const env = { DB, OAUTH_KV: KV, BOOTSTRAP_SECRET: 'bench-bootstrap', FILE_URL_SECRET: 'bench-file-url-secret-of-32-characters!', PAGE_ROOM, WORKSPACE, FILES, API_LIMIT: { limit: async () => ({ success: true }) } };
 const ctx = () => ({ waitUntil() {}, passThroughOnException() {}, props: {} });
 const ORIGIN = 'https://ernation.bench';
 const call = (path, init = {}) => app.fetch(new Request(ORIGIN + path, init), { ...env }, ctx());
@@ -341,9 +347,15 @@ const v1 = (method, path, body) => call(path, {
   ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
 });
 
+const attachment2mb = Buffer.alloc(1024 * 1024, 0x5a).toString('base64'); // the 1 MiB cap, decoded (P7-R89)
+const attachmentText = JSON.stringify({ jsonrpc: '2.0', id: 0, method: 'tools/call', params: { name: 'create-attachment', arguments: { page: '@PAGE@', name: 'iki.bin', data_base64: attachment2mb } } });
+let attachmentReady = null;
+// As bytes: the client encodes the text, not the Worker (the runtime hands the Worker a byte stream).
+const attachmentBody = () => (attachmentReady ??= new TextEncoder().encode(attachmentText.replace('@PAGE@', bodyPage)));
 const rowProps = (i) => ({ Durum: 'Sürüyor', Etiketler: ['acil', 'yeni'], Tarih: '2026-12-05', Sorumlu: ['owner@bench.test'], Puan: i, Telefon: '+90 555', Proje: [`${ORIGIN}/p/${projeler}`] });
 
 let rpcId = 1;
+const mcpHeaders = { 'content-type': 'application/json', authorization: `Bearer ${token}`, accept: 'application/json, text/event-stream', 'mcp-protocol-version': '2025-06-18' };
 const mcp = (method, params = {}) =>
   call('/mcp', json('POST', { jsonrpc: '2.0', id: rpcId++, method, params }, { authorization: `Bearer ${token}`, accept: 'application/json, text/event-stream', 'mcp-protocol-version': '2025-06-18' }));
 const tool = async (name, args) => {
@@ -368,7 +380,7 @@ async function measure(fn) {
   const t0 = cpu();
   const res = await fn();
   // A refused call would measure the refusal: stop instead.
-  if (res?.status >= 400 || (res?.text && /"isError":true/.test(await res.text()))) throw new Error(`the measured call was refused: ${current}`);
+  if (res?.status >= 400 || (res?.text && /"isError":true/.test(await res.clone().text()))) throw new Error(`the measured call was refused: ${current}: ${res?.status} ${(await res.text()).slice(0, 300)}`);
   const total = cpu() - t0;
   return { worker: (total - sqliteCpu) / 1000, sqlite: sqliteCpu / 1000, d1: roundTrips };
 }
@@ -441,6 +453,12 @@ const scenarios = [
   ['GET /v1/data_sources/:id (12 properties, a relation and a rollup)', () => call(`/v1/data_sources/${gorevler}`, { headers: v1Headers() })],
   ['GET /api/changes?rows=1 (idle)', () => call('/api/changes?since=999999999&rows=1', { headers: { cookie } })],
   // P5-R85: the largest grouped answer (1000 groups + 100 rows, ~150 KB) through the JSON-RPC answer.
+  // Plan 7 Task 7 review (F3, P7-R81): create-attachment at its 1 MB data_base64 cap (a 1.4 MB JSON-RPC body; P7-R89).
+  // The request text is built once, outside the measured call (the client's work, not the Worker's).
+  // Workers hand the Worker the client's Content-Length; Node's Request does not set it, so it is given here.
+  // The Request is built before the measurement (Node copies its body: the client's work).
+  ['create-attachment data_base64 1 MB (Files stubbed)', 'attachment'],
+  ['create-attachment data_base64 3 bytes (Files stubbed; the baseline)', () => mcp('tools/call', { name: 'create-attachment', arguments: { page: bodyPage, name: 'kucuk.bin', data_base64: 'YWJj' } })],
   ['query grouped by exact title (1000 of 10,000 groups; DO stubbed)', () => {
     workspaceStub.query = async () => ({ ok: true, value: dbAnswers.grouped });
     return mcp('tools/call', { name: 'query', arguments: { database: gorevler, group_by: { property: 'Ad', by: 'exact' } } });
@@ -450,6 +468,7 @@ const scenarios = [
 const rows = [];
 let current = '';
 for (const [name, make] of scenarios) {
+  if (ONLY && !name.includes(ONLY)) continue;
   current = name;
   const samples = [];
   let cold = null;
@@ -466,6 +485,9 @@ for (const [name, make] of scenarios) {
     } else if (make === 'update') {
       const id = (await tool('create-pages', { parent: { type: 'teamspace', id: ts }, pages: [{ title: 'Ad' }] })).pages[0].id;
       fn = () => mcp('tools/call', { name: 'update-page', arguments: { id, title: `Ad ${i}` } });
+    } else if (make === 'attachment') {
+      const req = new Request(ORIGIN + '/mcp', { method: 'POST', headers: { ...mcpHeaders, 'content-length': String(attachmentBody().byteLength) }, body: attachmentBody() });
+      fn = () => app.fetch(req, { ...env }, ctx());
     } else if (name === 'fetch') {
       fn = await make();
     }
