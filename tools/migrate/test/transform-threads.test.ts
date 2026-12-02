@@ -161,6 +161,24 @@ describe('transformThreads', () => {
     expect(() => transformThreads([c], makeCtx())).toThrow(/unmapped_user/);
   });
 
+  it("a Turkish thread near the 1 MB map stays within the room's UTF-8 byte count", () => {
+    // 2-byte letters: each body is about 14 KB of UTF-8 but about 7 K UTF-16 units.
+    const many = Array.from({ length: 120 }, (_, i) =>
+      comment({ discussion: DISC_1, author: NOTION_AYSE, at: new Date(Date.UTC(2025, 2, 1, 0, i)).toISOString(), body: ['ğüşıöç'.repeat(1166)] }),
+    );
+    const ctx = makeCtx();
+    const [t] = transformThreads(many, ctx);
+    const enc = new TextEncoder();
+    const charged = t!.comments.reduce((n, c, i) => n + enc.encode(JSON.stringify(c.body)).length + (i === 0 ? 800 : 400), 0);
+    expect(charged).toBeLessThanOrEqual(MAX_THREADS_MAP_BYTES);
+    // The stored entries alone (UTF-8, as threadsMapBytes measures) fit too.
+    expect(enc.encode(JSON.stringify(t!.comments)).length).toBeLessThanOrEqual(MAX_THREADS_MAP_BYTES);
+    // Near the cap: one more comment would not have fitted.
+    expect(charged + enc.encode(JSON.stringify(t!.comments[0]!.body)).length + 400).toBeGreaterThan(MAX_THREADS_MAP_BYTES);
+    expect(t!.comments.length).toBeLessThan(120);
+    expect(ctx.report.items).toEqual([{ kind: 'dropped', object: DISC_1, what: 'comment:cut', detail: String(120 - t!.comments.length) }]);
+  });
+
   it('mentions of a person and of a migrated page stay in a comment body the room accepts', () => {
     const c = {
       ...comment({ discussion: DISC_1, author: NOTION_AYSE, at: '2025-03-01T09:00:00.000Z', body: ['Bak '] }),
@@ -245,7 +263,8 @@ describe('thread anchors against the blocks the page keeps (review I1)', () => {
       [loneList, { kind: 'page' }, 'comment:anchor_page'],
       [reference, { kind: 'page' }, 'comment:anchor_page'],
       [template, { kind: 'page' }, 'comment:anchor_page'],
-      [left, { kind: 'block', block: left.id }, null],
+      [left, { kind: 'block', block: left.children[0]!.id }, 'comment:anchor_column'],
+      [twoCols, { kind: 'block', block: left.children[0]!.id }, 'comment:anchor_column'],
       [toggle.children[0]!, { kind: 'block', block: toggle.id }, 'comment:anchor_parent'],
       [toggle.children[0]!.children[0]!, { kind: 'block', block: toggle.id }, 'comment:anchor_parent'],
       [emptyImage, { kind: 'page' }, 'comment:anchor_page'],
@@ -259,6 +278,32 @@ describe('thread anchors against the blocks the page keeps (review I1)', () => {
     expect(ctx.report.items).toEqual(
       cases.flatMap(([b, , what], i) => (what === null ? [] : [{ kind: what === 'comment:anchor_page' ? 'dropped' : 'mapped', object: disc(i), what, detail: b.id }])),
     );
+    // No thread is ever anchored to a layout block (the room finds blockContainers only).
+    const layout = new Set([twoCols.id, ...twoCols.children.map((c) => c.id)]);
+    for (const t of threads) if (t.anchor.kind === 'block') expect(layout.has(t.anchor.block)).toBe(false);
+  });
+
+  it('a synced block, a template and a nested column list inside a column point at the first regular block of that column', () => {
+    const first = para('İlk');
+    const synced = nb('synced_block', { synced_from: null }, [para('Ortak')]);
+    const tmpl = nb('template', { rich_text: [] }, [para('Şablon')]);
+    const nested = nb('column_list', {}, [nb('column', {}, [para('İç sol')]), nb('column', {}, [para('İç sağ')])]);
+    const colA = nb('column', {}, [first, synced, tmpl, nested]);
+    const onlyContainers = nb('column', {}, [nb('template', { rich_text: [] }, [para('B şablon')])]);
+    const list = nb('column_list', {}, [colA, onlyContainers]);
+    const sink: Sink = { items: [], add(i) { this.items.push(i); } };
+    const { blocks, anchors } = transformBlocks([list], blocksCtx(sink));
+    const bFirst = blocks[0]!.children[1]!.children[0]!.id;
+    expect(bFirst).toBe(onlyContainers.children[0]!.children[0]!.id);
+    for (const x of [synced, tmpl, nested, nested.children[0]!, colA, list]) expect(anchors.moved.get(x.id)).toEqual({ block: first.id, via: 'column' });
+    // A column whose own blocks are all containers: its first regular block is the first one they gave.
+    expect(anchors.moved.get(onlyContainers.children[0]!.id)).toEqual({ block: bFirst, via: 'column' });
+    expect(anchors.kept.has(colA.id) || anchors.kept.has(list.id)).toBe(false);
+    const ctx = makeCtx(anchors);
+    const d = 'd9100000-0000-4000-8000-000000000001';
+    const [t] = transformThreads([comment({ discussion: d, author: NOTION_AYSE, at: '2025-03-01T09:00:00.000Z', body: ['Not'], block: tmpl.id })], ctx);
+    expect(t!.anchor).toEqual({ kind: 'block', block: first.id });
+    expect(ctx.report.items).toEqual([{ kind: 'mapped', object: d, what: 'comment:anchor_column', detail: tmpl.id }]);
   });
 
   it('an unwrapped container inside a kept block points at that block', () => {

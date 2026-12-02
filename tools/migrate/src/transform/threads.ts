@@ -115,10 +115,11 @@ const timeOf = (s: string | undefined): number | null => {
 };
 
 /**
- * What the room charges a comment against the page's 1 MB threads map (worker/src/comments/
- * thread-ops.ts: `ENTRY_BYTES`): its body's JSON length plus 400, twice that for a thread's first.
- * The sum is an upper bound of the map the room builds, so a page the transform passes is never
- * `comments_full`.
+ * What a comment costs against the page's 1 MB threads map, which the room measures in UTF-8 bytes
+ * (worker/src/comments/thread-ops.ts `threadsMapBytes`, `checkBudget`, `ENTRY_BYTES`): its body's
+ * JSON in UTF-8 bytes plus 400, twice that for a thread's first. Never below the room's own add
+ * (which counts the JSON's UTF-16 units) and above what the stored entry takes, so a page the
+ * transform passes is never `comments_full`, Turkish text included (re-review R1-M7).
  */
 const ROOM_ENTRY_BYTES = 400;
 
@@ -129,7 +130,7 @@ function anchorOf(parent: NotionComment['parent'], thread: string, ctx: ThreadsC
   if (ctx.anchors.kept.has(block)) return { kind: 'block', block };
   const moved = ctx.anchors.moved.get(block);
   if (moved) {
-    report(ctx, moved.via === 'table' ? 'comment:anchor_table' : 'comment:anchor_parent', thread, block);
+    report(ctx, moved.via === 'table' ? 'comment:anchor_table' : moved.via === 'column' ? 'comment:anchor_column' : 'comment:anchor_parent', thread, block);
     return { kind: 'block', block: moved.block };
   }
   report(ctx, 'comment:anchor_page', thread, block);
@@ -139,8 +140,8 @@ function anchorOf(parent: NotionComment['parent'], thread: string, ctx: ThreadsC
 /**
  * A page's Notion comments → thread records: grouped by `discussion_id` (threads and their
  * comments in creation order), anchored to the page or the commented block (a block the page does
- * not keep: its stand-in from `ctx.anchors`, else the page — reported `comment:anchor_table`,
- * `comment:anchor_parent` or `comment:anchor_page`), authors through the people map (an author
+ * not keep, or a column: its stand-in from `ctx.anchors`, else the page — reported
+ * `comment:anchor_table`, `comment:anchor_parent`, `comment:anchor_column` or `comment:anchor_page`), authors through the people map (an author
  * missing from it throws: preflight lists people before any transform), bodies cut to 10,000
  * characters and 16 KB of JSON, and the page's threads within the room's 1 MB map budget, 200
  * comments a thread and 1,000 threads; every cut, and every comment left empty, is reported
@@ -183,7 +184,7 @@ export function transformThreads(comments: readonly NotionComment[], ctx: Thread
         dropped++;
         continue;
       }
-      const cost = JSON.stringify(text).length + ROOM_ENTRY_BYTES * (thread.comments.length === 0 ? 2 : 1);
+      const cost = bytes(text) + ROOM_ENTRY_BYTES * (thread.comments.length === 0 ? 2 : 1);
       if (used + cost > MAX_THREADS_MAP_BYTES) {
         full = true;
         dropped++;
