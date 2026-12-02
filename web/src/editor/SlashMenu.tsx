@@ -17,6 +17,15 @@ import { filterSlash, readSlashUse, recordSlashUse, slashItems, type SlashItem }
  */
 export const FLOATING_LAYER = { elementProps: { 'data-layer': '' } as HTMLAttributes<HTMLDivElement> };
 
+/**
+ * The menus a typed character opens ("/", "@", "[[", ":"): shown in full at once. Floating UI
+ * otherwise draws them transparent and fades them in from the next animation frame; a page that
+ * gets no frame then (a background tab or window, a main thread busy right after the body took the
+ * focus) left the "/" typed as text with no menu to see, and only the next "/" showed one (Plan 6
+ * Task 13, the smoke's finding 5). Notion's menus appear at once too.
+ */
+export const SUGGESTION_LAYER = { ...FLOATING_LAYER, useTransitionStylesProps: { initial: {}, duration: 0 } };
+
 /** A row of a suggestion menu: its heading when it starts a group, and what it does. */
 export type MenuEntry = {
   id: string;
@@ -145,7 +154,7 @@ export function SlashMenu({ nested = false }: { nested?: boolean } = {}) {
       getItems={getItems}
       suggestionMenuComponent={Menu}
       onItemClick={(item: MenuEntry) => item.run()}
-      floatingUIOptions={FLOATING_LAYER}
+      floatingUIOptions={SUGGESTION_LAYER}
     />
   );
 }

@@ -26,7 +26,7 @@ export type EditorShortcut =
   | { kind: 'copyBlockLink' } // ⌥⇧L
   | { kind: 'moveTo' } // ⌘⇧P
   | { kind: 'pastePlain' } // ⌘⇧V
-  | { kind: 'link' } // ⌘K on selected text
+  | { kind: 'link' } // ⌘K on selected text (else the shell's search, linkTakesKey)
   | { kind: 'comment' } // ⌘⇧M on text selected inside one block (Plan 6 Task 4)
   | { kind: 'selectBlock' }; // Esc
 
@@ -84,6 +84,14 @@ export function shortcutFor(e: KeyLike, platform: Platform): EditorShortcut | nu
   if (letter === 'r') return { kind: 'fillRight' };
   return null;
 }
+
+/**
+ * True when ⌘K is the editor's link key: an editable page with a non-empty text selection (a block
+ * selection is not text). The editor's listener runs first (capture, on the text) and then stops the
+ * key, so the link box opens and the quick find does not; otherwise the key goes on to the shell,
+ * where ⌘K opens the search (F38).
+ */
+export const linkTakesKey = (s: { editable: boolean; empty: boolean; blockSelection: boolean }): boolean => s.editable && !s.empty && !s.blockSelection;
 
 /** A shortcut as shown in menus: "⌘D" on a Mac, "Ctrl+D" elsewhere. */
 export function shortcutLabel(platform: Platform, keys: { mod?: boolean; alt?: boolean; shift?: boolean; key: string }): string {

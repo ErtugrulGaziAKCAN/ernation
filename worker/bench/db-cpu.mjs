@@ -21,6 +21,10 @@
 // linked-view query routes (DO stubbed). P5-R84/R85 add 10,000 rows grouped by the exact title: a
 // grouped table (1000 of 10,000 groups) and swimlanes (50 of 10,000), in the DO and through the Worker.
 //
+// Plan 6 Task 10 adds a CSV import: POST …/rows/import with 200 rows in the text-cell form (ten
+// typed columns, 49 KB of body) in the DO, and through the Worker with the DO stubbed (the Worker
+// parses the body to check its shape and passes it on).
+//
 // Usage: node worker/bench/db-cpu.mjs [--runs 10]
 import { build } from 'esbuild';
 import { mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
@@ -428,4 +432,40 @@ for (const [name, body, check] of [
   const wc = median(samples.map((s) => s.ms));
   report(`Worker: POST …/query, ${name} (DO stubbed)`, samples, `estimate on Workers ${(wc + samples[0].d1).toFixed(1)} ms`);
 }
+// CSV import (Plan 6 Task 10): 200 rows of ten typed text cells per call, as the browser sends them.
+const aktar = await newDb('Aktarım', [
+  { name: 'Durum', type: 'status' }, { name: 'Bitiş', type: 'date' }, { name: 'Not', type: 'rich_text' }, { name: 'Tür', type: 'select' },
+  { name: 'Etiketler', type: 'multi_select' }, { name: 'Sorumlu', type: 'people' }, { name: 'Puan', type: 'number' }, { name: 'Bitti', type: 'checkbox' },
+  { name: 'Bağlantı', type: 'url' }, { name: 'E-posta', type: 'email' },
+]);
+const aktarSchema = JSON.parse(sql.prepare('SELECT schema FROM databases WHERE page_id = ?').get(aktar).schema);
+const aktarCols = ['title', ...['Durum', 'Bitiş', 'Not', 'Tür', 'Etiketler', 'Sorumlu', 'Puan', 'Bitti', 'Bağlantı', 'E-posta'].map((n) => pid(aktarSchema, n).id)];
+const aktarCells = Array.from({ length: 200 }, (_, i) => [
+  `Görev ${i + 1} ${'ş'.repeat(30)}`, ['Başlanmadı', 'Sürüyor', 'Tamamlandı'][i % 3], `2026-12-${String((i % 28) + 1).padStart(2, '0')}`,
+  `Not ${i}: ${'açıklama '.repeat(8)}`, ['Kitap', 'Dergi', 'Makale'][i % 3], 'a, b, c', 'owner@bench.test', String(i * 3), i % 2 ? 'evet' : 'hayır',
+  `https://ornek.test/${i}`, `kisi${i}@ornek.test`,
+]);
+const aktarBody = JSON.stringify({ columns: aktarCols, cells: aktarCells });
+if (aktarBody.length > 60 * 1024) throw new Error(`import body ${aktarBody.length} bytes`);
+inst.importRowsPerHour = Number.MAX_SAFE_INTEGER;
+samples = [];
+for (let i = 0; i < RUNS; i++) {
+  samples.push(await measure(async () => {
+    const r = await inst.importRows(caller, aktar, { columns: aktarCols, cells: aktarCells });
+    if (JSON.parse(ok(r, 'import')).created !== 200) throw new Error('import: not 200 rows');
+    return r;
+  }));
+}
+report('DO: import 200 rows, text-cell form (10 typed columns)', samples, `${(aktarBody.length / 1024).toFixed(0)} KB body`);
+const importEnv = { ...env, WORKSPACE: { idFromName: (n) => n, get: () => ({ importRows: async () => ({ ok: true, value: '{"created":200,"problems":[]}' }) }) } };
+samples = [];
+for (let i = 0; i < Math.max(RUNS, 30); i++) {
+  samples.push(await measure(async () => {
+    const res = await call(`/api/databases/${aktar}/rows/import`, { method: 'POST', headers: { 'content-type': 'application/json', cookie }, body: aktarBody }, importEnv);
+    if (res.status !== 201) throw new Error(`import route: ${res.status} ${await res.text()}`);
+    await res.text();
+  }));
+}
+const wi = median(samples.map((s) => s.ms));
+report('Worker: POST …/rows/import, 200 rows text-cell form (DO stubbed)', samples, `estimate on Workers ${(wi + samples[0].d1).toFixed(1)} ms`);
 console.table(rows);

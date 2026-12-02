@@ -10,7 +10,7 @@ import { tr } from '../i18n/tr';
 import { treeModel } from '../shell/tree-store';
 import { Avatar } from '../ui/Avatar';
 import { editorHost, type AnyEditor } from './actions';
-import { FLOATING_LAYER, SuggestionList, type MenuEntry } from './SlashMenu';
+import { SUGGESTION_LAYER, SuggestionList, type MenuEntry } from './SlashMenu';
 import { PageIcon } from '../page/PageIcon';
 
 // The "@" and "[[" menus (parity 2.7 "`[[` ile sayfa bağlantısı", 2.8 "`@` menüsü"): "@"
@@ -153,9 +153,9 @@ export function MentionMenus({ comment = false }: { comment?: boolean }) {
   const links = useMemo(() => async (query: string) => pageLinkEntries(editor, m, query), [editor, m]);
   return (
     <>
-      <SuggestionMenuController triggerCharacter="@" getItems={at} suggestionMenuComponent={List} onItemClick={(item: MenuEntry) => item.run()} floatingUIOptions={FLOATING_LAYER} />
+      <SuggestionMenuController triggerCharacter="@" getItems={at} suggestionMenuComponent={List} onItemClick={(item: MenuEntry) => item.run()} floatingUIOptions={SUGGESTION_LAYER} />
       {!comment && (
-        <SuggestionMenuController triggerCharacter="[[" getItems={links} suggestionMenuComponent={PageList} onItemClick={(item: MenuEntry) => item.run()} floatingUIOptions={FLOATING_LAYER} />
+        <SuggestionMenuController triggerCharacter="[[" getItems={links} suggestionMenuComponent={PageList} onItemClick={(item: MenuEntry) => item.run()} floatingUIOptions={SUGGESTION_LAYER} />
       )}
     </>
   );

@@ -36,61 +36,90 @@ function sniff(text: string): CsvDelimiter {
   return ',';
 }
 
-/** RFC 4180 CSV: a BOM is dropped, the delimiter sniffed from the header line, blank lines skipped, rows padded or cut to the header's width. */
-export function parseCsv(input: string): { header: string[]; rows: string[][]; delimiter: CsvDelimiter } {
-  const text = input.startsWith('﻿') ? input.slice(1) : input;
-  const delimiter = sniff(text);
-  const records: string[][] = [];
-  let row: string[] = [];
-  let cell = '';
+/** A CSV file read: its header, its rows, and for each row the file line it starts on and whether it was cut. */
+export type CsvRead = {
+  header: string[];
+  rows: string[][];
+  delimiter: CsvDelimiter;
+  /** The file line (1-based) each row starts on: quoted line breaks and skipped empty lines count (review m5). */
+  lines: number[];
+  /** Indexes of rows that had more cells than the header: the extra cells are dropped, and reported (review m1). */
+  wide: number[];
+};
+
+/**
+ * A CSV file's text: RFC 4180 (quoted fields with `""`, line breaks inside quotes kept), a BOM
+ * stripped, CRLF, LF or CR line ends, the delimiter (`,`, `;` or tab) the one the header line
+ * holds most of outside quotes (`,` on a tie or none). Rows are padded or cut to the header's
+ * width (a cut row is listed in `wide`); an empty line is skipped, a line holding only `""` is a
+ * row with one empty cell.
+ */
+export function readCsv(text: string): CsvRead {
+  const s = text.charCodeAt(0) === 0xfeff ? text.slice(1) : text;
+  const delimiter = sniff(s);
+  const records: { cells: string[]; line: number }[] = [];
+  let field = '';
+  let record: string[] = [];
+  let quotedRecord = false;
+  let quoted = false;
+  let line = 1;
+  let start = 1;
   let i = 0;
-  let started = false;
-  const endCell = () => {
-    row.push(cell);
-    cell = '';
+  // A record is pushed at its end; a lone unquoted empty field on a line is an empty line, skipped.
+  const end = () => {
+    record.push(field);
+    if (!(record.length === 1 && record[0] === '' && !quotedRecord)) records.push({ cells: record, line: start });
+    record = [];
+    field = '';
+    quotedRecord = false;
   };
-  const endRow = () => {
-    endCell();
-    records.push(row);
-    row = [];
-    started = false;
-  };
-  while (i < text.length) {
-    const c = text[i]!;
-    if (c === '"' && cell === '' && (!started || text[i - 1] === delimiter)) {
-      // A quoted field: up to the closing quote; "" is a quote.
-      started = true;
-      i++;
-      while (i < text.length) {
-        if (text[i] === '"') {
-          if (text[i + 1] === '"') {
-            cell += '"';
-            i += 2;
-          } else {
-            i++;
-            break;
-          }
-        } else cell += text[i++]!;
+  while (i < s.length) {
+    const c = s[i]!;
+    if (quoted) {
+      if (c === '"') {
+        if (s[i + 1] === '"') {
+          field += '"';
+          i += 2;
+          continue;
+        }
+        quoted = false;
+      } else {
+        if (c === '\n' || (c === '\r' && s[i + 1] !== '\n')) line++;
+        field += c;
       }
+      i++;
       continue;
     }
-    if (c === delimiter) {
-      started = true;
-      endCell();
-      i++;
+    if (c === '"' && field === '') quoted = quotedRecord = true;
+    else if (c === delimiter) {
+      record.push(field);
+      field = '';
     } else if (c === '\r' || c === '\n') {
-      // A blank line (nothing on it, not even "") is no record (review M10).
-      if (started || row.length > 0) endRow();
-      i += c === '\r' && text[i + 1] === '\n' ? 2 : 1;
-    } else {
-      started = true;
-      cell += c;
-      i++;
-    }
+      end();
+      if (c === '\r' && s[i + 1] === '\n') i++;
+      line++;
+      start = line;
+    } else field += c;
+    i++;
   }
-  if (started || cell !== '' || row.length > 0) endRow();
-  const [header = [], ...rest] = records;
+  if (field !== '' || record.length > 0 || quotedRecord) end();
+  const [head, ...body] = records;
+  const header = head?.cells ?? [];
   const width = header.length;
-  const rows = rest.map((r) => (r.length >= width ? r.slice(0, width) : [...r, ...Array<string>(width - r.length).fill('')]));
+  const wide: number[] = [];
+  const rows = body.map((r, k) => {
+    if (r.cells.length > width) wide.push(k);
+    return r.cells.length === width ? r.cells : r.cells.length > width ? r.cells.slice(0, width) : [...r.cells, ...Array<string>(width - r.cells.length).fill('')];
+  });
+  return { header, rows, delimiter, lines: body.map((r) => r.line), wide };
+}
+
+/**
+ * RFC 4180 CSV (Task 9's contract; the same reader as readCsv, review: one parser for both): a BOM
+ * is dropped, the delimiter sniffed from the header line, blank lines skipped, rows padded or cut to
+ * the header's width.
+ */
+export function parseCsv(input: string): { header: string[]; rows: string[][]; delimiter: CsvDelimiter } {
+  const { header, rows, delimiter } = readCsv(input);
   return { header, rows, delimiter };
 }

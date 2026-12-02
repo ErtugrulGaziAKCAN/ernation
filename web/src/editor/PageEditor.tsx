@@ -49,7 +49,7 @@ import { flashBlock } from './selection';
 import { BlockPresence, useRoomPresence } from './Presence';
 import { acquireRoom, releaseRoom, setRoomsOwner } from './live-rooms';
 import type { Room } from './room';
-import { FLOATING_LAYER, SlashMenu } from './SlashMenu';
+import { FLOATING_LAYER, SlashMenu, SUGGESTION_LAYER } from './SlashMenu';
 import { StatusBanner } from './StatusBanner';
 import { watchSubpageBlocks } from './subpage-sync';
 import { Toolbar } from './Toolbar';
@@ -328,7 +328,7 @@ function LiveEditor({ room, pageId, editable, detail }: { room: Room; pageId: st
         >
           <SlashMenu />
           <MentionMenus />
-          <EmojiPickerController triggerCharacter=":" floatingUIOptions={FLOATING_LAYER} />
+          <EmojiPickerController triggerCharacter=":" floatingUIOptions={SUGGESTION_LAYER} />
           <FormattingToolbarController formattingToolbar={Toolbar} floatingUIOptions={FLOATING_LAYER} />
           <LinkToolbarController floatingUIOptions={FLOATING_LAYER} />
           <SideMenuController sideMenu={EditorSideMenu} floatingUIOptions={FLOATING_LAYER} />

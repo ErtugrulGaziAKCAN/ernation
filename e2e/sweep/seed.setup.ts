@@ -711,6 +711,12 @@ test('seed the sweep workspace', async ({ browser }) => {
   await write(history, ['# Haftalık rapor', 'İkinci sürüm: gözden geçirildi.', 'Yeni eklenen satır.'].join('\n\n'));
   await expect.poll(versions, { timeout: 20_000 }).toBe(2);
   const historyEmpty = await page({ kind: 'teamspace', id: genel }, TITLES.historyEmpty);
+  // A page in the trash with its sub-page (Plan 6 Task 13): the trash banner, and the sub-page's "parent is in the trash".
+  const trashedPage = await page({ kind: 'teamspace', id: genel }, TITLES.trashedPage);
+  await write(trashedPage, 'Bu not çöp kutusuna taşındı.');
+  const trashedChild = await page({ kind: 'page', id: trashedPage }, TITLES.trashedChild);
+  await write(trashedChild, 'Üst sayfasıyla birlikte çöp kutusunda.');
+  await apiIn(owner, 'DELETE', `/api/pages/${trashedPage}`);
   // The button block (Plan 6 Task 11): a page with the button "Toplantı notu" whose template holds a heading, a
   // to-do and an image of this page; the guest may view it (its button shows disabled).
   const buttonPage = await page({ kind: 'teamspace', id: genel }, TITLES.buttonPage, '📝');
@@ -770,10 +776,18 @@ test('seed the sweep workspace', async ({ browser }) => {
   await apiIn(owner, 'PUT', `/api/pages/${commentsPage}/share`, { principal: GUEST.email, level: 'view' });
   const commentsScratch = await page({ kind: 'teamspace', id: genel }, TITLES.commentsScratch);
   await write(commentsScratch, 'Çözülecek cümle burada duruyor.');
+  // Search (Plan 6 Task 2): a teamspace page and a private one whose bodies hold "bütçe kararı"; the
+  // screens wait until the room has written both bodies back to the search index.
+  const meetingNotes = await page({ kind: 'teamspace', id: genel }, TITLES.meetingNotes, '🗒️');
+  await write(meetingNotes, 'Bu toplantıda bütçe kararı alındı.');
+  const secretPlan = await page(priv, TITLES.secretPlan);
+  await write(secretPlan, 'Bütçe kararı gizli ayrıntı içeriyor.');
+  const found = () => apiIn<{ results: { id: string }[] }>(owner, 'POST', '/api/search', { q: 'butce karari' }).then((r) => r.results.map((x) => x.id));
+  await expect.poll(found, { timeout: 20_000 }).toEqual(expect.arrayContaining([meetingNotes, secretPlan]));
   const dbs = await seedDatabases(owner, genel, priv, memberId);
   const inline = await seedInline(owner, genel, closed, dbs.tasks);
   const seed: Seed = {
-    clientId, redirect: REDIRECT, genel, closed, tree, child, plan, long, privatePage, shared, editor, locked, allBlocks, menus, media, history, historyEmpty, buttonPage, commentsPage, commentsScratch, ...dbs, ...inline,
+    clientId, redirect: REDIRECT, genel, closed, tree, child, plan, long, privatePage, shared, editor, locked, allBlocks, menus, media, history, historyEmpty, trashedPage, trashedChild, buttonPage, commentsPage, commentsScratch, meetingNotes, secretPlan, ...dbs, ...inline,
   };
   writeFileSync(SEED_FILE, JSON.stringify(seed, null, 2));
   await Promise.all([ctx.close(), memberCtx.close(), guestCtx.close()]);

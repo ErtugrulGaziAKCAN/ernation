@@ -22,6 +22,8 @@ export const TITLES = {
   media: 'Medya Sayfası',
   history: 'Sürüm Notları',
   historyEmpty: 'Taze Not',
+  trashedPage: 'Çöpteki Not',
+  trashedChild: 'Çöpteki Alt Not',
   buttonPage: 'Toplantı şablonu',
   commentsPage: 'Yorumlu sayfa',
   commentsScratch: 'Çözülecek yorumlar',
@@ -47,6 +49,8 @@ export const TITLES = {
   taskTemplate: 'Toplantı',
   templateDemo: 'Şablon denemesi',
   emptyTemplateRow: 'Şablonsuz satır',
+  meetingNotes: 'Toplantı notları',
+  secretPlan: 'Gizli plan',
 } as const;
 /** The first row of "Satır düzeni" (Plan 5 Task 9): the row page of the layout screens. */
 export const LAYOUT_ROW = 'Tasarım incelemesi';
@@ -74,6 +78,9 @@ export type Seed = {
   media: string;
   history: string;
   historyEmpty: string;
+  /** Plan 6 Task 13: "Çöpteki Not" (in Genel, in the trash) and its sub-page "Çöpteki Alt Not", trashed with it. Changed by no screen. */
+  trashedPage: string;
+  trashedChild: string;
   /** Plan 6 Task 11: "Toplantı şablonu", a button "Toplantı notu" whose template holds a heading, a to-do and an image; the guest may view it. Changed by no screen. */
   buttonPage: string;
   /**
@@ -151,6 +158,12 @@ export type Seed = {
   taskTemplate: string;
   templateDemo: string;
   emptyTemplateRow: string;
+  /**
+   * Plan 6 Task 2 (search): "Toplantı notları" in Genel, whose body holds "bütçe kararı", and the
+   * owner's private "Gizli plan" with the same words (the member never finds it). Changed by no screen.
+   */
+  meetingNotes: string;
+  secretPlan: string;
 };
 
 const STATE = process.env.E2E_STATE ? join(__dirname, '..', '..', process.env.E2E_STATE) : join(__dirname, '..', '.state');

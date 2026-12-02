@@ -21,7 +21,7 @@ import { selectionInOneBlock } from '../comments/anchors';
 import { fillCells } from './blocks/table-ops';
 import { markPlainPaste } from './paste';
 import { isBlockSelection, selectCurrentBlock, selectedBlocks } from './selection';
-import { currentPlatform, ignoresHeldKey, shortcutFor, type BlockTypeKey, type EditorShortcut } from './shortcuts';
+import { currentPlatform, ignoresHeldKey, linkTakesKey, shortcutFor, type BlockTypeKey, type EditorShortcut } from './shortcuts';
 
 // Runs the editor shortcuts of shortcuts.ts on the live editor. It listens on the editor's
 // element in the capture phase, ahead of BlockNote's own block-type keys (which use other
@@ -140,7 +140,7 @@ function run(editor: AnyEditor, view: EditorView, cmd: EditorShortcut, event: Ke
       return true;
     }
     case 'link': {
-      if (!editor.isEditable || !host || sel.empty || isBlockSelection(sel)) return false;
+      if (!host || !linkTakesKey({ editable: editor.isEditable, empty: sel.empty, blockSelection: isBlockSelection(sel) })) return false;
       const view2 = editor.prosemirrorView;
       const start = view2?.coordsAtPos(sel.from);
       const end = view2?.coordsAtPos(sel.to);
