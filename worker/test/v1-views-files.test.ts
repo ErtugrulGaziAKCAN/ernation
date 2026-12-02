@@ -565,6 +565,99 @@ describe('signed file addresses (P7-R76)', () => {
   });
 });
 
+// The Task 4 merge with Task 7: page writes take staged uploads (Notion's `file_upload` items, icons
+// and covers). Each upload is attached to the page before its value is written, and put back as a
+// staged upload when the write is refused (resolveFileUploads / resolveImageUpload, `undo`).
+describe('page writes with staged uploads (Task 4 + Task 7)', () => {
+  let db = '';
+  let ek = '';
+  beforeAll(async () => {
+    const parent = await pageFor([[owner, 'full'], [member, 'edit']]);
+    const made = await newDb(owner, 'Yüklemeli', [{ name: 'Ek', type: 'files' }], [], { parent });
+    db = made.id;
+    ek = pid(made.schema, 'Ek');
+    await ops(owner, db, [{ op: 'add', property: { name: 'Bağ', type: 'relation', config: { target: db } } }]);
+  });
+  const uploadItem = (id: string, name = 'Yüklenen') => ({ name, type: 'file_upload', file_upload: { id } });
+  const live = async (title: string) => e.DB.prepare('SELECT COUNT(*) AS n FROM pages WHERE parent_id = ? AND title = ? AND trashed_at IS NULL').bind(db, title).first<number>('n');
+
+  it('PATCH /v1/pages/:id attaches a files value\'s upload and a file_upload icon and cover; the answer signs them', async () => {
+    const [row] = await rows(owner, db, [{ title: 'Yamalı' }]);
+    const bytes = bytesOf(300, 3);
+    const file = await staged(ownerToken, bytes);
+    const icon = await staged(ownerToken, bytesOf(10), 'simge.png', 'image/png');
+    const cover = await staged(ownerToken, bytesOf(20), 'kapak.png', 'image/png');
+    const page = await ok(await v1('PATCH', `/v1/pages/${row!.id}`, ownerToken, {
+      properties: { Ek: { files: [uploadItem(file.id)] } },
+      icon: { type: 'file_upload', file_upload: { id: icon.id } },
+      cover: { type: 'file_upload', file_upload: { id: cover.id } },
+    }));
+    const value = page.properties.Ek.files[0];
+    expect(value).toMatchObject({ name: 'Yüklenen', type: 'file' });
+    expect(new Uint8Array(await (await SELF.fetch(value.file.url)).arrayBuffer())).toEqual(bytes);
+    expect(page.icon.file.url).toMatch(/\?exp=\d+&sig=/);
+    expect(page.cover.file.url).toMatch(/\?exp=\d+&sig=/);
+    for (const u of [file, icon, cover]) expect(await fileRow(u.id)).toMatchObject({ page_id: row!.id, status: 'attached' });
+    const stored = await e.DB.prepare('SELECT icon, cover FROM pages WHERE id = ?').bind(row!.id).first<{ icon: string; cover: string }>();
+    expect(stored).toEqual({ icon: `file:${row!.id}/${(await fileRow(icon.id))!.id}`, cover: `file:${row!.id}/${(await fileRow(cover.id))!.id}` });
+  });
+
+  it('a PATCH the Workspace DO refuses after the attach puts the uploads back as staged', async () => {
+    const [row] = await rows(owner, db, [{ title: 'Reddedilen' }]);
+    const file = await staged(ownerToken, bytesOf(40));
+    // A relation to a row that does not exist: the DO refuses the values after the Worker attached the upload.
+    const res = await v1('PATCH', `/v1/pages/${row!.id}`, ownerToken, { properties: { Ek: { files: [uploadItem(file.id)] }, Bağ: { relation: [{ id: crypto.randomUUID() }] } } });
+    expect(res.status, await res.clone().text()).toBeGreaterThanOrEqual(400);
+    expect(await fileRow(file.id)).toMatchObject({ page_id: null, status: 'uploaded' });
+    expect((await ok(await v1('GET', `/v1/pages/${row!.id}`, ownerToken))).properties.Ek.files).toEqual([]);
+  });
+
+  it('POST /v1/pages makes a row with an uploaded files value, icon and cover; someone else\'s upload refuses the call and leaves no live row', async () => {
+    const file = await staged(ownerToken, bytesOf(50));
+    const icon = await staged(ownerToken, bytesOf(5), 'i.png', 'image/png');
+    const made = await ok(await v1('POST', '/v1/pages', ownerToken, {
+      parent: { data_source_id: db }, properties: { Ad: { title: [{ text: { content: 'Yüklemeli satır' } }] }, Ek: { files: [uploadItem(file.id, 'Ek dosya')] } },
+      icon: { type: 'file_upload', file_upload: { id: icon.id } },
+    }));
+    expect(made.properties.Ek.files[0]).toMatchObject({ name: 'Ek dosya', type: 'file' });
+    expect(made.icon.file.url).toMatch(/\?exp=\d+&sig=/);
+    expect(await fileRow(file.id)).toMatchObject({ page_id: made.id, status: 'attached' });
+    expect(await fileRow(icon.id)).toMatchObject({ page_id: made.id, status: 'attached' });
+    // A plain page under a page takes a cover upload too.
+    const under = await pageFor([[owner, 'full']]);
+    const cover = await staged(ownerToken, bytesOf(6), 'k.png', 'image/png');
+    const plain = await ok(await v1('POST', '/v1/pages', ownerToken, { parent: { page_id: under }, properties: { title: { title: [{ text: { content: 'Kapaklı' } }] } }, cover: { type: 'file_upload', file_upload: { id: cover.id } } }));
+    expect(plain.cover.file.url).toMatch(/\?exp=\d+&sig=/);
+    expect(await fileRow(cover.id)).toMatchObject({ page_id: plain.id, status: 'attached' });
+
+    const theirs = await staged(memberToken, bytesOf(7));
+    await notionError(await v1('POST', '/v1/pages', ownerToken, { parent: { data_source_id: db }, properties: { Ad: { title: [{ text: { content: 'Başkasınınki' } }] }, Ek: { files: [uploadItem(theirs.id)] } } }), 404, 'upload_not_found');
+    expect(await live('Başkasınınki')).toBe(0);
+    expect(await fileRow(theirs.id)).toMatchObject({ page_id: null, status: 'uploaded' });
+  });
+
+  it('MCP update-page and create-pages attach a files value\'s staged upload ({ name, file_upload })', async () => {
+    const [row] = await rows(owner, db, [{ title: 'MCP yaması' }]);
+    const a = await staged(ownerToken, bytesOf(30));
+    const updated = await call(ownerToken, 'update-page', { id: row!.id, properties: { Ek: [{ name: 'MCP eki', file_upload: a.id }] } });
+    expect(updated.isError, updated.text).toBe(false);
+    expect(await fileRow(a.id)).toMatchObject({ page_id: row!.id, status: 'attached' });
+    expect(updated.data.properties?.Ek ?? updated.data.row?.properties?.Ek).toBeDefined();
+    const b = await staged(ownerToken, bytesOf(31));
+    const made = await call(ownerToken, 'create-pages', { parent: { type: 'database', id: db }, pages: [{ title: 'MCP satırı', properties: { Ek: [{ name: 'Yeni ek', file_upload: b.id }] } }] });
+    expect(made.isError, made.text).toBe(false);
+    const id = made.data.pages[0].id as string;
+    expect(await fileRow(b.id)).toMatchObject({ page_id: id, status: 'attached' });
+    const fetched = await call(ownerToken, 'fetch', { id });
+    expect(JSON.stringify(fetched.data.properties.Ek)).toContain(`/api/files/${id}/`);
+    // A refused update puts the upload back.
+    const c = await staged(ownerToken, bytesOf(32));
+    const refused = await call(ownerToken, 'update-page', { id: row!.id, properties: { Ek: [{ name: 'x', file_upload: c.id }], Bağ: [crypto.randomUUID()] } });
+    expect(refused.isError).toBe(true);
+    expect(await fileRow(c.id)).toMatchObject({ page_id: null, status: 'uploaded' });
+  });
+});
+
 // The Task 3/4 merge with Task 7: every Notion file object a /v1 answer gives is a signed address
 // (NotionCtx.signedFile from signFileUrls, P7-R76) that downloads without any credential; a
 // production host without FILE_URL_SECRET gives no file address at all (503 file_urls_unavailable, P7-R89).

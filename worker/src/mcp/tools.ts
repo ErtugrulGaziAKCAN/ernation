@@ -50,6 +50,7 @@ import {
   type CommentRow,
 } from '../comments/agent';
 import { viewsFilesTools } from './views-files-tools';
+import { resolveFileUploads } from '../v1/file-uploads';
 
 // The MCP connector's tools (Plan 1 Task 17, spec §8). Each one runs with the
 // connecting person's permissions through the functions the REST routes use
@@ -662,13 +663,32 @@ const createTool: ToolDef<z.ZodObject<{
     const ref = parentRef(ctx, parent, ids);
     // Rows: a database parent, or values given (createPages refuses them under anything but a database).
     const asRows = parent.type === 'database' || pages.some((p) => p.properties !== undefined);
-    const items = pages.map((p) => ({ title: p.title, icon: p.icon ?? undefined, ...(p.properties ? { properties: p.properties } : {}) }));
+    // Values naming staged uploads (`{ name, file_upload }`, Task 7) are written once each row exists
+    // and its uploads are attached to it.
+    const uploading = pages.map((p) => Object.fromEntries(Object.entries(p.properties ?? {}).filter(([, v]) => holdsUpload(v))));
+    const items = pages.map((p) => {
+      const rest = p.properties ? Object.fromEntries(Object.entries(p.properties).filter(([, v]) => !holdsUpload(v))) : undefined;
+      return { title: p.title, icon: p.icon ?? undefined, ...(rest ? { properties: rest } : {}) };
+    });
     const made = await createPages(ctx.db, ctx.me, ref, items, afterRef(after, ids), { env: ctx.env, ...(asRows ? { rows: { origin: ctx.origin } } : {}) });
     const rows = made.map((j) => JSON.parse(j) as PageJson);
     const out = { pages: rows.map((p) => ({ ...pageOut(ctx.origin, p), ...(p.unique_id !== undefined ? { unique_id: p.unique_id } : {}) })) };
     if (ref.kind === 'page') {
       const subpages = rows.filter((p) => p.kind === 'page').map((p) => ({ id: p.id, title: p.title }));
       ctx.waitUntil(appendSubpages(ctx.env, ref.id, subpages, ctx.me.id));
+    }
+    for (const [i, p] of rows.entries()) {
+      const later = uploading[i] ?? {};
+      if (Object.keys(later).length === 0) continue;
+      const files = await resolveFileUploads(ctx.env, ctx.me, p.id, later).catch((e: unknown) => {
+        throw new PartialError(e instanceof HTTPException ? e : unexpectedRefusal(e), out);
+      });
+      try {
+        unwrap(await workspace(ctx.env).writeValues(callerOf(ctx.me), p.id, files.values, { agent: { origin: ctx.origin } }));
+      } catch (e) {
+        await files.undo();
+        throw new PartialError(e instanceof HTTPException ? e : unexpectedRefusal(e), out);
+      }
     }
     // The caller just created these pages (edit on the parent, unlocked): their bodies go straight to their rooms.
     const writes = rows.flatMap((p, i) => {
@@ -719,6 +739,9 @@ const CONTENT = z
  * markdown reader's tags, any spelling it takes). Only text naming `hidden` (any case) can hold one,
  * so other bodies are not parsed here.
  */
+/** Whether an agent's value holds a staged upload (`{ name, file_upload }`, Task 7's /v1/file_uploads). */
+const holdsUpload = (v: unknown): boolean => Array.isArray(v) && v.some((f) => typeof f === 'object' && f !== null && typeof (f as { file_upload?: unknown }).file_upload === 'string');
+
 const holdsPlaceholder = (markdown: string) => /hidden/i.test(markdown) && hasPlaceholder(markdownToBlocks(markdown, () => crypto.randomUUID()));
 
 const SINCE = (what: string) => z.string().max(64).optional().describe(what);
@@ -772,13 +795,22 @@ const updateTool: ToolDef<z.ZodObject<{
     let row: AgentRow | null = null;
     if (properties !== undefined) {
       const text = await step(
-        async () =>
-          unwrap(
-            await workspace(ctx.env).writeValues(callerOf(ctx.me), id, properties, {
-              ...(propsSince !== undefined ? { ifUnchangedSince: propsSince } : {}),
-              agent: { origin: ctx.origin },
-            }),
-          ),
+        async () => {
+          // A files value naming a staged upload (`{ name, file_upload }`, Task 7) attaches it to the
+          // row first; a refused write stages it again.
+          const files = await resolveFileUploads(ctx.env, ctx.me, id, properties);
+          try {
+            return unwrap(
+              await workspace(ctx.env).writeValues(callerOf(ctx.me), id, files.values, {
+                ...(propsSince !== undefined ? { ifUnchangedSince: propsSince } : {}),
+                agent: { origin: ctx.origin },
+              }),
+            );
+          } catch (e) {
+            await files.undo();
+            throw e;
+          }
+        },
         (e) => (e instanceof PropertiesConflict ? { current_properties: e.properties, properties_edited_at: iso(e.editedAt) } : null),
       );
       row = (JSON.parse(text) as { row: AgentRow }).row;
