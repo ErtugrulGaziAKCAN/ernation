@@ -489,8 +489,13 @@ test('an inline database of 40 rows shows 25 and "Daha fazla yükle", in a block
   expect(tall).toBeLessThan(26 * 40 + 200);
   // "Daha fazla yükle" reads the rest.
   await block.getByTestId('db-load-more').click();
-  await expect(rows).toHaveCount(40);
   await expect(block.getByTestId('db-load-more')).toHaveCount(0);
+  // The table draws the rows near the screen: the 40th is there once scrolled to.
+  const last = rows.filter({ has: owner.locator('th[data-property="title"] [data-testid="db-cell-value"]', { hasText: /^Satır 40$/ }) });
+  await expect(async () => {
+    await rows.last().scrollIntoViewIfNeeded();
+    await expect(last).toBeVisible({ timeout: 1000 });
+  }).toPass({ timeout: 15_000 });
 });
 
 test('app shortcuts work with the focus inside a database block (⌘\\ folds the sidebar; review M3)', async () => {

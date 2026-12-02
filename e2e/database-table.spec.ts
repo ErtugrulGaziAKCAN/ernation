@@ -237,8 +237,14 @@ test('a locked row’s cells stay read-only', async () => {
   await expect(dataRows(member).first()).toBeVisible({ timeout: 15_000 });
   await expect(rowTitled(member, title).locator('.db-cell-button')).toHaveCount(0);
   await expect(rowTitled(member, rowValues(3).title).locator('.db-cell-button').first()).toBeVisible();
-  // No handle to drag it either; Backspace on its cell clears nothing.
-  await expect(rowTitled(member, title).getByTestId('db-row-handle')).toHaveCount(0);
+  // No handle to drag it either: the handle there only opens its menu, where a locked row can be
+  // copied (edit_content on the database) but not deleted (that needs full on it; P5-R83 I3).
+  const handle = rowTitled(member, title).getByTestId('db-row-handle');
+  await expect(handle).toHaveAttribute('draggable', 'false');
+  await rowTitled(member, title).hover();
+  await handle.click();
+  await expect(member.getByRole('menu', { name: `${title}: satır işlemleri` }).getByRole('menuitem')).toHaveText(['Çoğalt']);
+  await member.keyboard.press('Escape');
   await apiIn(owner, 'PATCH', `/api/pages/${rowId}`, { locked: false });
 });
 
