@@ -153,6 +153,51 @@ test('Büyük tablo: the scrollbar dragged to the middle reads that window in on
   expect(asked.length).toBe(1);
 });
 
+test('Büyük tablo: ⌘↓, ⌘↑, then scrolling down fills the gap in order, every page within the cap, no error (round 4 C1)', async () => {
+  test.setTimeout(180_000);
+  await openDb(owner, big);
+  const asked: { size: number; status: number }[] = [];
+  const onResponse = (r: import('@playwright/test').Response) => {
+    if (!isQuery(big)(r.request())) return;
+    const body = r.request().postDataJSON() as { page_size?: number; ids?: string[] };
+    if (!body.ids) asked.push({ size: body.page_size ?? 100, status: r.status() });
+  };
+  owner.on('response', onResponse);
+  await cellOf(owner, 'Satır 1', 'title').focus();
+  await owner.keyboard.press('ControlOrMeta+ArrowDown');
+  await expect(cellOf(owner, 'Satır 3000', 'title')).toBeFocused({ timeout: 15_000 });
+  await owner.keyboard.press('ControlOrMeta+ArrowUp');
+  await expect(cellOf(owner, 'Satır 1', 'title')).toBeFocused();
+  // Down from the head into the gap the jump to the end left: each screen fills, page by page.
+  const placeholdersInView = () =>
+    owner.evaluate(() => {
+      const view = document.querySelector('[data-testid="page-view"]')!.getBoundingClientRect();
+      return [...document.querySelectorAll('[data-testid="db-table"] tbody tr.db-placeholder')].filter((tr) => {
+        const b = tr.getBoundingClientRect();
+        return b.bottom > view.top && b.top < view.bottom;
+      }).length;
+    });
+  const drawnNumbers = () =>
+    dataRows(owner)
+      .locator('th[data-property="title"] [data-testid="db-cell-value"]')
+      .allInnerTexts()
+      .then((t) => t.map((x) => Number(x.replace('Satır ', ''))));
+  for (let y = 2500; y <= 25_000; y += 2500) {
+    await owner.getByTestId('page-view').evaluate((el, v) => (el.scrollTop = v), y);
+    await expect.poll(placeholdersInView, { timeout: 15_000 }).toBe(0);
+    // The rows drawn follow each other, in order.
+    const shown = await drawnNumbers();
+    expect(shown.length).toBeGreaterThan(0);
+    expect(shown).toEqual(shown.map((_, i) => shown[0]! + i));
+  }
+  await networkQuiet(owner);
+  owner.off('response', onResponse);
+  // Every page asked within the server's cap, and none refused; no error toast.
+  expect(asked.every((a) => a.size <= 100)).toBe(true);
+  expect(asked.filter((a) => a.status >= 400)).toEqual([]);
+  await expect(owner.locator('.toast')).toHaveCount(0);
+});
+
 test('typing fast in search on Büyük tablo shows only the last query’s rows', async () => {
   await openDb(owner, big);
   await owner.getByTestId('db-search-open').click();

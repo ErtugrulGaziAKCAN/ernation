@@ -369,6 +369,7 @@ describe('per-group caps on large databases (P5-R84)', () => {
     expect(table.groups_total).toBe(10_000);
     // `total` counts every match, as the MCP guide says (re-review server N1); the rows page over the groups listed.
     expect(table.total).toBe(10_000);
+    expect((table as { entries_listed?: number }).entries_listed).toBe(1000);
     expect(table.rows).toHaveLength(100);
     expect(table.next_cursor).not.toBeNull();
     const cursorAt = (o: number) => encodeCursor(db, o, (table as { version: number }).version);
@@ -383,6 +384,7 @@ describe('per-group caps on large databases (P5-R84)', () => {
     expect(few.groups).toHaveLength(300);
     expect(few.groups_truncated).toBeUndefined();
     expect(few.groups_total).toBeUndefined();
+    expect((few as { entries_listed?: number }).entries_listed).toBeUndefined();
     // bea, who cannot see one row, reads one group fewer in the total, and one match fewer, as if it did not exist.
     const beas = await dbQuery<Capped>(bea, db, { ...title, page_size: 10 });
     expect(beas.groups_total).toBe(9_999);

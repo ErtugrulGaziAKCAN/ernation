@@ -1,9 +1,11 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { cursorJson, type Schema } from '@ernation/shared';
-import type { DatabaseInfo, DbRow, QueryBody, QueryResult } from '../src/api';
+import { cursorJson, MAX_PAGE_SIZE, type Schema } from '@ernation/shared';
+import { ApiError, type DatabaseInfo, type DbRow, type QueryBody, type QueryResult } from '../src/api';
 import { createDbStore, entryKey, type DbDeps, type LiveMessage } from '../src/database/db-store';
 import { flatten, loadAction } from '../src/database/table/virtual-rows';
+import { unloadedOf } from '../src/database/table/use-store-window';
 import { memoryStorage } from './memory-storage';
+import { enforcePageCap } from './page-cap';
 
 // The store under the virtual table (Plan 5 Task 5):
 // - an `ids` read answers only the rows it names, so its `total` is theirs (worker query.ts: the
@@ -25,6 +27,7 @@ const row = (id: string): DbRow => ({
 function server(count: number) {
   const ids = Array.from({ length: count }, (_, i) => `r${i}`);
   return vi.fn(async (body: QueryBody): Promise<QueryResult> => {
+    enforcePageCap(body);
     if (body.ids) {
       const named = ids.filter((id) => body.ids!.includes(id));
       return { version: 1, total: named.length, rows: named.map(row), next_cursor: null };
@@ -84,6 +87,7 @@ function growing(count: () => number) {
   const sent: QueryBody[] = [];
   const read: number[] = [];
   const fn = vi.fn(async (body: QueryBody): Promise<QueryResult> => {
+    enforcePageCap(body);
     sent.push(body);
     const ids = Array.from({ length: count() }, (_, i) => `r${i}`);
     if (body.ids) {
@@ -161,6 +165,7 @@ function tagged() {
   ];
   const read: number[] = [];
   const fn = vi.fn(async (body: QueryBody): Promise<QueryResult> => {
+    enforcePageCap(body);
     const all = entries();
     const groups = [{ key: 'A', count: 150 }, { key: 'B', count: inB.size }];
     if (body.ids) {
@@ -264,6 +269,7 @@ describe('F4 in a grouped table (re-review I1b, M-r4)', () => {
     const ids = Array.from({ length: 3000 }, (_, i) => `r${i}`);
     const entries = () => [...ids.map((id) => ({ ...row(id), group: 'A' })), ...[...ids.slice(0, 10), ...extra].map((id) => ({ ...row(id), group: 'B' }))];
     const query = vi.fn(async (body: QueryBody): Promise<QueryResult> => {
+      enforcePageCap(body);
       sent.push(body);
       const all = entries();
       const groups = [{ key: 'A', count: 3000 }, { key: 'B', count: 10 + extra.size }];
@@ -461,6 +467,7 @@ describe('a sort value edited after a jump to the middle (re-review N1)', () => 
     const v = new Map(Array.from({ length: 1000 }, (_, i) => [`r${i}`, i]));
     const ordered = () => [...v.keys()].sort((a, b) => v.get(a)! - v.get(b)!);
     const query = vi.fn(async (body: QueryBody): Promise<QueryResult> => {
+      enforcePageCap(body);
       const ids = ordered();
       if (body.ids) {
         const named = ids.filter((id) => body.ids!.includes(id));
@@ -492,6 +499,98 @@ describe('a sort value edited after a jump to the middle (re-review N1)', () => 
     expect(new Set(ids).size).toBe(ids.length);
     expect(ids).toHaveLength(1000);
     expect(ids).toEqual(ordered());
+    store.stop();
+  });
+});
+
+describe('pages within the server cap, and no retry loop (round 4 C1)', () => {
+  it('⌘↓ then filling the gap from the head: every page ≤ MAX_PAGE_SIZE, the gap fills, the rows in order', async () => {
+    const query = server(3000);
+    const reported: string[] = [];
+    const store = createDbStore(DB, { query, database: async () => info, connect: () => () => undefined, now: () => 5000, storage: memoryStorage(), report: (t) => reported.push(t) }, { viewId: null });
+    store.start();
+    await flush();
+    await store.jumpToEnd();
+    expect(store.getState().gap).not.toBeNull();
+    for (let k = 0; k < 60 && store.getState().gap; k++) await store.loadMore(undefined, { auto: true });
+    expect(store.getState().gap).toBeNull();
+    expect(reported).toEqual([]);
+    expect(query.mock.calls.every(([b]) => b.ids || (b.page_size ?? 100) <= MAX_PAGE_SIZE)).toBe(true);
+    expect(store.getState().rows.map((r) => r.id)).toEqual(Array.from({ length: 3000 }, (_, i) => `r${i}`));
+    store.stop();
+  });
+
+  it('a refused page is told once and the window’s loads wait out a backoff; a click asks at once; the retry runs when it ends', async () => {
+    const ok = server(500);
+    let refuse = false;
+    const query = vi.fn(async (body: QueryBody) => {
+      if (refuse && body.cursor) throw new ApiError(400, 'Geçersiz istek.', 'invalid_request');
+      return ok(body);
+    });
+    const reported: string[] = [];
+    const store = createDbStore(DB, { query, database: async () => info, connect: () => () => undefined, now: () => 5000, storage: memoryStorage(), report: (t) => reported.push(t), random: () => 0 }, { viewId: null });
+    store.start();
+    await flush();
+    refuse = true;
+    const before = query.mock.calls.length;
+    // The window asks again on every render: only the first goes out.
+    for (let k = 0; k < 5; k++) await store.loadMore(undefined, { auto: true });
+    expect(query.mock.calls.length - before).toBe(1);
+    expect(reported).toHaveLength(1);
+    const retry = store.getState().loadRetry;
+    // A click is the reader's: it asks (and fails, told no more in this streak).
+    await store.loadMore();
+    expect(query.mock.calls.length - before).toBe(2);
+    expect(reported).toHaveLength(1);
+    // The backoff ends: the view's effect re-runs (loadRetry moved) and the next load goes out.
+    refuse = false;
+    await vi.advanceTimersByTimeAsync(130_000);
+    expect(store.getState().loadRetry).toBeGreaterThan(retry);
+    await store.loadMore(undefined, { auto: true });
+    expect(store.getState().rows).toHaveLength(200);
+    store.stop();
+  });
+});
+
+describe('a group cap and "Daha fazla yükle" (round 4 M1)', () => {
+  it('after a notice, the next page follows the entries listed, not total: no empty page', async () => {
+    let onMessage: ((m: LiveMessage) => void) | null = null;
+    // 1,000 groups listed of 1,200 (one entry each): total 1,200 counts every match, entries_listed 1,000.
+    const listed = Array.from({ length: 1000 }, (_, i) => `r${i}`);
+    const query = vi.fn(async (body: QueryBody): Promise<QueryResult> => {
+      enforcePageCap(body);
+      const groups = listed.map((id) => ({ key: id, count: 1 }));
+      const cut = { groups_truncated: true as const, groups_total: 1200, entries_listed: 1000 };
+      if (body.ids) {
+        const named = listed.filter((id) => body.ids!.includes(id));
+        return { version: 1, total: named.length, rows: named.map((id) => ({ ...row(id), group: id })), next_cursor: null, groups, ...cut };
+      }
+      const o = body.cursor ? (cursorJson(body.cursor) as { o: number }).o : 0;
+      const size = body.page_size ?? 100;
+      return { version: 1, total: 1200, rows: listed.slice(o, o + size).map((id) => ({ ...row(id), group: id })), next_cursor: o + size < listed.length ? btoa(JSON.stringify({ d: DB, o: o + size, v: 1 })) : null, groups, ...cut };
+    });
+    const grouped: DatabaseInfo = { ...info, views: [{ id: 'v1', name: '', type: 'table', group_by: { property: 'title', by: 'exact' } } as never] };
+    const store = createDbStore(DB, { query, database: async () => grouped, connect: (cb) => ((onMessage = cb), () => (onMessage = null)), now: () => 5000, storage: memoryStorage() }, { viewId: null });
+    store.start();
+    await flush();
+    for (let k = 0; k < 12 && store.getState().hasMore; k++) await store.loadMore();
+    expect(store.getState().rows).toHaveLength(1000);
+    expect(store.getState().hasMore).toBe(false);
+    // A notice: the re-read keeps every listed row; no page is left to load.
+    store.setWindow(0, 30);
+    onMessage!({ t: 'changed' });
+    await vi.advanceTimersByTimeAsync(300);
+    await flush();
+    const st = store.getState();
+    expect(st.total).toBe(1200);
+    expect(st.listed).toBe(1000);
+    // Nothing left to load: no "Daha fazla yükle" (it shows only while rows are unloaded).
+    expect(unloadedOf(st)).toBe(0);
+    const n = query.mock.calls.length;
+    await store.loadMore();
+    // Stale rows may be settled by id, but no page past the listed entries is asked, and then none is left.
+    expect(query.mock.calls.slice(n).some(([b]) => !b.ids)).toBe(false);
+    expect(store.getState().hasMore).toBe(false);
     store.stop();
   });
 });

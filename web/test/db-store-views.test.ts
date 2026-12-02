@@ -3,6 +3,7 @@ import { cursorJson, type FullView, type Schema, type ViewOp } from '@ernation/s
 import { ApiError, type DatabaseInfo, type DbRow, type QueryBody, type QueryResult } from '../src/api';
 import { createDbStore, PAGE_SIZE, type DbDeps, type LiveMessage, type ViewSource } from '../src/database/db-store';
 import { memoryStorage } from './memory-storage';
+import { enforcePageCap } from './page-cap';
 
 // The view-aware store (Plan 5 Task 3, F3): the one store of Plan 4 with a view source — the
 // active view of a database or of a linked block, personal filter/sort drafts in localStorage
@@ -69,6 +70,7 @@ function server(count: number, version = 1) {
   const ids = Array.from({ length: count }, (_, i) => `r${i}`);
   const offsetOf = (c: string | null | undefined) => (c ? (cursorJson(c) as { o: number }).o : 0);
   return vi.fn(async (body: QueryBody): Promise<QueryResult> => {
+    enforcePageCap(body);
     if (body.ids) return { version, total: ids.length, rows: ids.filter((id) => body.ids!.includes(id)).map((id) => row(id)), next_cursor: null };
     const o = offsetOf(body.cursor);
     const size = body.page_size ?? PAGE_SIZE;
@@ -608,12 +610,13 @@ describe('db-store views', () => {
     expect(s.gap).toEqual({ at: 100, size: 2800 });
     expect(s.hasMore).toBe(true);
     // "Daha fazla yükle" keeps filling the gap from its start (a few rows before it read again, in
-    // case a head row's sort value moved it later; re-review N1), one page further.
+    // case a head row's sort value moved it later; re-review N1).
     await store.loadMore();
     expect(cursorJson(calls(query)[1]!.cursor!)).toMatchObject({ o: 90 });
-    expect(calls(query)[1]!.page_size).toBe(110);
-    expect(store.getState().rows.slice(0, 200).map((r) => r.id)).toEqual(Array.from({ length: 200 }, (_, i) => `r${i}`));
-    expect(store.getState().gap).toEqual({ at: 200, size: 2700 });
+    // Within the server's page cap (round 4 C1): the overlap is part of the 100 rows, 90 new ones.
+    expect(calls(query)[1]!.page_size).toBe(100);
+    expect(store.getState().rows.slice(0, 190).map((r) => r.id)).toEqual(Array.from({ length: 190 }, (_, i) => `r${i}`));
+    expect(store.getState().gap).toEqual({ at: 190, size: 2710 });
   });
 
   it('a board write through moveRows rolls back on group_not_writable', async () => {
