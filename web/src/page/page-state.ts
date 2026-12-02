@@ -60,6 +60,22 @@ export function applyMeta(id: string, meta: Partial<PageMeta>) {
   );
 }
 
+/**
+ * The room's `meta` message (another tab or person changed the options): applied, and when it turns
+ * backlinks on from 'off' (no count was read) the detail is read again. The room sends it after the
+ * D1 write, so that read sees the new mode (Task 6 re-review m-B).
+ */
+export function applyRoomMeta(id: string, meta: Partial<PageMeta>) {
+  applyMeta(id, meta);
+  reloadStaleBacklinks(id);
+}
+
+/** Reads the detail again when its backlinks were switched on from 'off' here (their count and first 20 were never read). */
+function reloadStaleBacklinks(id: string) {
+  const b = get(id).detail?.backlinks;
+  if (b?.stale && b.mode !== 'off') void loadPage(id);
+}
+
 /** A new backlinks mode over what the detail holds: the count and list stay, unless they were never read (the mode was 'off'). */
 function withBacklinksMode(current: PageDetail['backlinks'], mode: BacklinksMode): NonNullable<PageDetail['backlinks']> {
   if (!current || current.mode === mode) return current ?? { mode, stale: true };
@@ -101,6 +117,8 @@ export async function savePage(id: string, fields: PagePatch): Promise<void> {
     const detail = await api.patchPage(id, fields);
     // A PATCH answers the backlinks mode only: the count and list read on open stay.
     set(id, (s) => ({ ...s, detail: s.detail ? { ...s.detail, ...detail, backlinks: s.detail.backlinks } : detail }));
+    // Switched on from 'off': read the count now that the PATCH landed (a read sent with it could see 'off').
+    reloadStaleBacklinks(id);
   } catch (e) {
     if (before) set(id, (s) => ({ ...s, detail: before }));
     toast(errorText(e));

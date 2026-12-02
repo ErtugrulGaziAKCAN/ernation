@@ -92,4 +92,33 @@ describe('page state', () => {
     applyMeta(id, { backlinks: 'expanded' });
     expect(pageState(id).detail!.backlinks).toMatchObject({ mode: 'expanded', stale: true });
   });
+
+  it('backlinks switched on from off: the detail is read again only after the PATCH landed (re-review m-B)', async () => {
+    const id = 'p-backlinks-on';
+    const { api } = await import('../src/api');
+    const { loadPage, savePage } = await import('../src/page/page-state');
+    const real = { get: api.getPage, patch: api.patchPage };
+    const calls: string[] = [];
+    let landed = false;
+    api.getPage = async () => {
+      calls.push(landed ? 'get-after' : 'get-before');
+      return detail({ id, backlinks: landed ? { mode: 'expanded', count: 3, first: [] } : { mode: 'off', count: 0, first: [] } });
+    };
+    try {
+      await loadPage(id);
+      calls.length = 0;
+      api.patchPage = async () => {
+        calls.push('patch');
+        landed = true;
+        return detail({ id, backlinks: { mode: 'expanded' } });
+      };
+      await savePage(id, { backlinks: 'expanded' });
+      await new Promise((r) => setTimeout(r, 0));
+    } finally {
+      api.getPage = real.get;
+      api.patchPage = real.patch;
+    }
+    expect(calls).toEqual(['patch', 'get-after']);
+    expect(pageState(id).detail!.backlinks).toEqual({ mode: 'expanded', count: 3, first: [] });
+  });
 });
