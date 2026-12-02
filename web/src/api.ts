@@ -47,8 +47,17 @@ export type PageDetail = PageFull & {
   template?: boolean;
   /** A page under a template (P6-R68): its body and comments need `edit` too. */
   under_template?: boolean;
+  /** "Sayfa tartışmaları" (Plan 6 Task 5): the page threads under the title, or none (the panel still lists them). */
+  comments_top?: CommentsTop;
+  /** "Satır içi yorumlar": open text and block threads beside the text, or a count bubble per block. */
+  comments_inline?: CommentsInline;
 };
-export type PagePatch = { title?: string; icon?: string | null; cover?: string | null; locked?: boolean; font?: PageFont; small_text?: boolean; full_width?: boolean };
+export type CommentsTop = 'show' | 'off';
+export type CommentsInline = 'margin' | 'minimal';
+export type PagePatch = {
+  title?: string; icon?: string | null; cover?: string | null; locked?: boolean; font?: PageFont; small_text?: boolean; full_width?: boolean;
+  comments_top?: CommentsTop; comments_inline?: CommentsInline;
+};
 export type TrashPage = Omit<TreePage, 'position' | 'level'> & { trashed_at: number };
 export type Changes = { epoch: string; seq: number; more: boolean; changes: { seq: number; page_id: string; kind: string }[] };
 export type ParentRef = { kind: 'teamspace' | 'private' | 'page'; id: string };

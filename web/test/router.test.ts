@@ -31,4 +31,14 @@ describe('router', () => {
     expect(parseRoute('/p/123', '?v=v-1')).toEqual({ name: 'page', pageId: '123', view: 'v-1' });
     expect(parseRoute('/p/123', '?v=')).toStrictEqual({ name: 'page', pageId: '123' });
   });
+
+  it('?thread=<id> parses onto the page route', () => {
+    expect(parseRoute('/p/123', '?thread=t-1')).toEqual({ name: 'page', pageId: '123', thread: 't-1' });
+    expect(parseRoute('/p/123', '?thread=')).toStrictEqual({ name: 'page', pageId: '123' });
+  });
+
+  it('?peek=<row>&thread=<t> parses both (F27)', () => {
+    expect(parseRoute('/p/db-1', '?peek=r-9&thread=t-2')).toEqual({ name: 'page', pageId: 'db-1', peek: 'r-9', thread: 't-2' });
+    expect(parseRoute('/p/db-1', '?v=v-1&peek=r-9&thread=t-2')).toEqual({ name: 'page', pageId: 'db-1', view: 'v-1', peek: 'r-9', thread: 't-2' });
+  });
 });

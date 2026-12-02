@@ -770,10 +770,70 @@ test('seed the sweep workspace', async ({ browser }) => {
   await apiIn(owner, 'PUT', `/api/pages/${commentsPage}/share`, { principal: GUEST.email, level: 'view' });
   const commentsScratch = await page({ kind: 'teamspace', id: genel }, TITLES.commentsScratch);
   await write(commentsScratch, 'Çözülecek cümle burada duruyor.');
+  // Plan 6 Task 5: the pages above show bubbles at every size ("Yalnız simge"), so their screens
+  // keep the floating thread and the block badge; the comments panel, the discussion and the margin
+  // get pages of their own, and a database row has a thread on its Durum.
+  for (const id of [commentsPage, commentsScratch]) await apiIn(owner, 'PATCH', `/api/pages/${id}`, { comments_inline: 'minimal' });
+  /** A text comment on `word` of the line showing `line`, made in the editor; its thread id. */
+  const commentInEditor = async (pageId: string, line: string, word: string, text: string) => {
+    await owner.goto(`/p/${pageId}`);
+    await expect(owner.getByTestId('page-editor')).toHaveAttribute('data-synced', 'true', { timeout: 15_000 });
+    const content = owner.getByTestId('editor-body').locator('.bn-inline-content', { hasText: line }).first();
+    await content.click();
+    await content.evaluate((el, w) => {
+      const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
+      for (let n = walker.nextNode(); n; n = walker.nextNode()) {
+        const i = n.textContent!.indexOf(w);
+        if (i < 0) continue;
+        const r = document.createRange();
+        r.setStart(n, i);
+        r.setEnd(n, i + w.length);
+        getSelection()!.removeAllRanges();
+        getSelection()!.addRange(r);
+        return;
+      }
+    }, word);
+    await owner.locator('.ern-toolbar').getByRole('button', { name: 'Yorum', exact: true }).click();
+    await owner.getByTestId('comment-composer').locator('[contenteditable="true"]').click();
+    await owner.keyboard.type(text);
+    await owner.keyboard.press('Enter');
+    const marked = owner.getByTestId('editor-body').locator('.bn-thread-mark', { hasText: word }).first();
+    await expect(marked).toBeVisible({ timeout: 10_000 });
+    return (await marked.getAttribute('data-bn-thread-id'))!;
+  };
+  const commentsPanel = await page({ kind: 'teamspace', id: genel }, TITLES.commentsPanel, '🗨️');
+  await write(commentsPanel, ['Yorum paneli toplantı özeti burada.', 'Karar satırı da yorumlu.', 'Son satır çözüldü.'].join('\n\n'));
+  await commentInEditor(commentsPanel, 'Yorum paneli', 'toplantı', 'Özet perşembeye kadar bitsin.');
+  const decision = await commentInEditor(commentsPanel, 'Karar satırı', 'Karar', 'Bu kararı ekiple paylaşalım.');
+  const settled = await commentInEditor(commentsPanel, 'Son satır', 'çözüldü', 'Bu konu kapandı.');
+  const panelThreads = `/api/pages/${commentsPanel}/threads`;
+  await apiIn(member, 'POST', `${panelThreads}/${decision}/comments`, { comment: { body: commentBody('Paylaştım, teşekkürler.') } });
+  await apiIn(owner, 'POST', `${panelThreads}/${settled}/resolve`);
+  const discussion = await apiIn<{ id: string }>(owner, 'POST', panelThreads, { initialComment: { body: commentBody('Bu sayfa haftalık toplantının özeti.') }, metadata: { anchor: 'page' } });
+  await apiIn(member, 'POST', `${panelThreads}/${discussion.id}/comments`, { comment: { body: commentBody('Gelecek hafta ben yazarım.') } });
+  const commentsOrphan = await page({ kind: 'teamspace', id: genel }, TITLES.commentsOrphan);
+  await write(commentsOrphan, 'Bu cümle birazdan değişecek.');
+  await commentInEditor(commentsOrphan, 'Bu cümle', 'birazdan', 'Bu ifadeyi netleştirelim.');
+  await write(commentsOrphan, 'Metin bir ajan tarafından yeniden yazıldı.');
+  const commentsDbMade = await apiIn<{ page: { id: string }; database: { schema: { properties: { id: string; name: string }[] } } }>(owner, 'POST', '/api/databases', {
+    parent: { kind: 'teamspace', id: genel },
+    title: TITLES.commentsDb,
+    properties: [
+      { name: 'Durum', type: 'select', config: { options: [{ id: 'srm', name: 'Sürüyor', color: 'blue' }] } },
+      { name: 'Not', type: 'rich_text' },
+    ],
+  });
+  const commentsDb = commentsDbMade.page.id;
+  const commentsDurum = commentsDbMade.database.schema.properties.find((p) => p.name === 'Durum')!.id;
+  const commentsRow = (await apiIn<{ rows: { id: string }[] }>(owner, 'POST', `/api/databases/${commentsDb}/rows`, { rows: [{ title: TITLES.commentsRow, values: { [commentsDurum]: 'srm' } }] })).rows[0]!.id;
+  const rowThreads = `/api/pages/${commentsRow}/threads`;
+  await apiIn(owner, 'POST', rowThreads, { initialComment: { body: commentBody('Durum hâlâ doğru mu?') }, metadata: { anchor: 'property', property: commentsDurum } });
+  await apiIn(member, 'POST', rowThreads, { initialComment: { body: commentBody('Bu görevi cuma bitirelim.') }, metadata: { anchor: 'page' } });
   const dbs = await seedDatabases(owner, genel, priv, memberId);
   const inline = await seedInline(owner, genel, closed, dbs.tasks);
   const seed: Seed = {
-    clientId, redirect: REDIRECT, genel, closed, tree, child, plan, long, privatePage, shared, editor, locked, allBlocks, menus, media, history, historyEmpty, buttonPage, commentsPage, commentsScratch, ...dbs, ...inline,
+    clientId, redirect: REDIRECT, genel, closed, tree, child, plan, long, privatePage, shared, editor, locked, allBlocks, menus, media, history, historyEmpty, buttonPage, commentsPage, commentsScratch,
+    commentsPanel, commentsOrphan, commentsDb, commentsRow, commentsDurum, ...dbs, ...inline,
   };
   writeFileSync(SEED_FILE, JSON.stringify(seed, null, 2));
   await Promise.all([ctx.close(), memberCtx.close(), guestCtx.close()]);

@@ -985,6 +985,37 @@ button.db-calc[aria-expanded='true'] {
 .row-prop-value .db-number.with-bar {
   max-width: 240px;
 }
+/* A property's comment button (Plan 6 Task 5, comments/PropertyComments.tsx): the open count, or an
+   icon shown on hover and on keyboard focus. */
+.row-prop-comments {
+  display: flex;
+  flex: none;
+  align-items: center;
+  min-height: var(--db-row-height);
+}
+.prop-comment-button {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 24px;
+  padding: 0 6px;
+  border-radius: var(--radius-control);
+  color: var(--text-secondary);
+  font-size: 12px;
+}
+.prop-comment-button:hover,
+.prop-comment-button[aria-expanded='true'] {
+  background: var(--button-hover);
+}
+.prop-comment-button[data-count='0'] {
+  opacity: 0;
+}
+.row-prop:hover .prop-comment-button,
+.row-pinned-prop:hover .prop-comment-button,
+.prop-comment-button[data-count='0']:focus-visible,
+.prop-comment-button[aria-expanded='true'] {
+  opacity: 1;
+}
 
 /* ---------- Property menu, "+" and type settings (Plan 4 Task 11) ---------- */
 

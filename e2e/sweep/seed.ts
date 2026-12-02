@@ -25,6 +25,10 @@ export const TITLES = {
   buttonPage: 'Toplantı şablonu',
   commentsPage: 'Yorumlu sayfa',
   commentsScratch: 'Çözülecek yorumlar',
+  commentsPanel: 'Yorum paneli',
+  commentsOrphan: 'Yeniden yazılan sayfa',
+  commentsDb: 'Yorumlu görevler',
+  commentsRow: 'Yorumlu görev',
   tasks: 'Görevler',
   projects: 'Projeler',
   emptyDb: 'Boş Tablo',
@@ -84,6 +88,20 @@ export type Seed = {
   commentsPage: string;
   /** Plan 6 Task 4: "Çözülecek yorumlar", one line; comment-thread-resolved adds a thread to it and resolves it in every cell (the only screen that opens it). */
   commentsScratch: string;
+  /**
+   * Plan 6 Task 5: "Yorum paneli" (inline comments beside the text, the default): open text threads
+   * on "toplantı" and "Karar" (a member's reply), a resolved one on "Son", a page discussion (a
+   * member's reply). "Yeniden yazılan sayfa": a text thread whose text an agent replaced (it has
+   * lost its context). "Yorumlu görevler" and its row "Yorumlu görev": a thread on its Durum and a
+   * page discussion. Changed by no screen. ("Yorumlu sayfa" and "Çözülecek yorumlar" use "Yalnız
+   * simge": their badge, bubble and floating thread screens look the same at every size.)
+   */
+  commentsPanel: string;
+  commentsOrphan: string;
+  commentsDb: string;
+  commentsRow: string;
+  /** The Durum property of "Yorumlu görevler". */
+  commentsDurum: string;
   /** Databases (Plan 4 Task 10): Görevler (8 rows of mixed types) related to Projeler, an empty one, one the member may only view, and a row of Görevler. */
   tasks: string;
   projects: string;

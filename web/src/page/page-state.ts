@@ -94,12 +94,25 @@ export function bodyEditable(page: TreePage, s: PageState): boolean {
 
 // The version history panel (Plan 3 Task 10): the topbar's "Geçmiş" and "⋯ › Sürüm geçmişi" open
 // it, the editor chunk draws it beside the page. One page at a time, this tab only.
+// The comments panel (Plan 6 Task 5) is the other side panel: the topbar's or the peek's "Yorumlar"
+// opens it for that page (or row); opening one of the two closes the other.
 let historyPage: string | null = null;
+let commentsPage: string | null = null;
 const historyListeners = new Set<() => void>();
+const emitPanels = () => {
+  for (const l of [...historyListeners]) l();
+};
 const setHistoryPage = (id: string | null) => {
   if (historyPage === id) return;
   historyPage = id;
-  for (const l of [...historyListeners]) l();
+  if (id !== null) commentsPage = null;
+  emitPanels();
+};
+const setCommentsPage = (id: string | null) => {
+  if (commentsPage === id) return;
+  commentsPage = id;
+  if (id !== null) historyPage = null;
+  emitPanels();
 };
 const subscribeHistory = (l: () => void) => {
   historyListeners.add(l);
@@ -113,6 +126,15 @@ export const closeHistory = (id?: string) => {
 };
 export const useHistoryOpen = (id: string | null): boolean =>
   useSyncExternalStore(subscribeHistory, () => id !== null && historyPage === id, () => false);
+
+export const openComments = (id: string) => setCommentsPage(id);
+/** Closes the comments panel (of `id` only, when given: a page or peek that closed does not close another's). */
+export const closeComments = (id?: string) => {
+  if (id === undefined || commentsPage === id) setCommentsPage(null);
+};
+export const commentsOpen = (id: string): boolean => commentsPage === id;
+export const useCommentsOpen = (id: string | null): boolean =>
+  useSyncExternalStore(subscribeHistory, () => id !== null && commentsPage === id, () => false);
 
 /**
  * Whether the page's version history may be opened and a version restored: the content-write

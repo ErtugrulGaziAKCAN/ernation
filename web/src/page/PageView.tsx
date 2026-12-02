@@ -1,10 +1,11 @@
-import { Image, Smile } from 'lucide-react';
+import { Image, MessageSquarePlus, Smile } from 'lucide-react';
 import { lazy, Suspense, useEffect, useRef, useState } from 'react';
 import { api, type TreePage } from '../api';
 import { useT } from '../i18n';
 import { closeFind, FindBar, useFindOpen } from '../editor/FindBar';
 import { consumeFocusTitle, setIcon } from '../shell/actions';
 import { canEdit } from '../shell/tree-model';
+import { setComposing, setDiscussionSlot, useCommentPage } from '../comments/comment-state';
 import { patchLocalPage, refreshTree } from '../shell/tree-store';
 import { patchOffTree } from '../shell/off-tree';
 import { DatabaseView } from '../database/DatabaseView';
@@ -34,6 +35,8 @@ import { bodyEditable, loadPage, savePage, usePageState } from './page-state';
 // a row page shown in a peek over its database (database/peek/Peek.tsx): the find bar stays the
 // page's behind it. A database template's page (Plan 6 Task 8) says so above its title
 // (TemplateBanner); an empty row of a database with templates offers them above its body.
+// Plan 6 Task 5: the page's discussion (comments/PageDiscussion.tsx, drawn by the editor chunk) sits
+// under the title, on a row page under its properties; a database page has none.
 
 const PageEditor = lazy(() => import('../editor/PageEditor'));
 const SAVE_MS = 300;
@@ -51,6 +54,8 @@ export function PageView({ page, embedded = false }: { page: TreePage; embedded?
   const [picker, setPicker] = useState<{ kind: 'emoji' | 'cover'; anchor: HTMLElement } | null>(null);
   const [scroller, setScroller] = useState<HTMLDivElement | null>(null);
   const finding = useFindOpen() === page.id && !embedded;
+  // "Yorum ekle" among the title's hover controls (Plan 6 Task 5): a new page discussion, for readers who may comment.
+  const commentable = useCommentPage(page.id).commentable && !!detail && detail.comments_top !== 'off' && page.kind !== 'database';
 
   useEffect(() => {
     void loadPage(page.id);
@@ -101,16 +106,21 @@ export function PageView({ page, embedded = false }: { page: TreePage; embedded?
                   <PageIcon icon={page.icon} size={iconKind === 'image' ? 124 : 78} />
                 </button>
               )}
-              {editable && (
+              {(editable || commentable) && (
                 <div className="page-controls">
-                  {!page.icon && (
+                  {editable && !page.icon && (
                     <button type="button" className="page-control" onClick={() => void setIcon(page.id, randomEmoji())}>
                       <Smile size={16} /> {m.page.addIcon}
                     </button>
                   )}
-                  {detail && !cover && (
+                  {editable && detail && !cover && (
                     <button type="button" className="page-control" onClick={() => changeCover(randomCover())}>
                       <Image size={16} /> {m.page.addCover}
+                    </button>
+                  )}
+                  {commentable && (
+                    <button type="button" className="page-control" data-testid="page-comment-add" onClick={() => setComposing(page.id, true)}>
+                      <MessageSquarePlus size={16} /> {m.commentsPanel.add}
                     </button>
                   )}
                 </div>
@@ -123,6 +133,7 @@ export function PageView({ page, embedded = false }: { page: TreePage; embedded?
             ) : (
               <>
                 {page.kind === 'row' && <RowProperties page={page} />}
+                <DiscussionSlot pageId={page.id} />
                 <div className="page-body" data-testid="page-body">
                   {detail && locked && !state.unlocked && <LockBanner page={detail} />}
                   {page.kind === 'row' && detail && !detail.template && page.parent_id && state.room.empty === true && bodyEditable(page, state) && (
@@ -146,6 +157,16 @@ export function PageView({ page, embedded = false }: { page: TreePage; embedded?
       {finding && <FindBar page={scroller} />}
     </>
   );
+}
+
+/** Where the page's discussion goes (the editor draws it there, so the shell never loads BlockNote for it). */
+function DiscussionSlot({ pageId }: { pageId: string }) {
+  const ref = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    setDiscussionSlot(pageId, ref.current);
+    return () => setDiscussionSlot(pageId, null);
+  }, [pageId]);
+  return <div ref={ref} className="page-discussion-slot" />;
 }
 
 /** The title: plain text, saved 300 ms after typing stops and on blur; the sidebar and tab follow as you type. */

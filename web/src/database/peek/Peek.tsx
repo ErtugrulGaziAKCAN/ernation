@@ -3,11 +3,12 @@ import { useCallback, useEffect, useRef, useState, useSyncExternalStore, type Ke
 import { createPortal } from 'react-dom';
 import { currentPlatform } from '../../editor/shortcuts';
 import { useT } from '../../i18n';
-import { usePageState } from '../../page/page-state';
+import { useCommentsOpen, usePageState } from '../../page/page-state';
 import { NotFoundView } from '../../page/StateViews';
 import { PageView } from '../../page/PageView';
 import { navigate } from '../../router';
 import { copyLink } from '../../shell/actions';
+import { CommentsButton } from '../../shell/Topbar';
 import { useOffTreePage } from '../../shell/off-tree';
 import { claim, inLaterLayer, tabbables } from '../../ui/layers';
 import { tabWrap } from '../../ui/menu-keys';
@@ -41,6 +42,9 @@ import './peek.css';
 // second chord, peek-nav.ts; at the end of the loaded rows the next page loads first), "⋯" and "Kapat". The body is the row page
 // (PageView: properties, then the body editor). Escape closes it through the layers (a menu open
 // in it closes first, F20); Back closes it too (opening pushed the address, peek-nav.ts).
+// Plan 6 Task 5 (F27): "Yorumlar" in the header opens the row's comments panel; the row's editor
+// draws it into the peek's place for it (`data-comments-host`): left of a side peek, over the right
+// of a center one (whose page then moves aside).
 
 /** The store's state, or null without a store. */
 function useMaybeDbState(store: DbStore | null): DbState | null {
@@ -206,6 +210,7 @@ export function Peek({ pageId, view, rowId }: { pageId: string; view: string | n
   const rights = row
     ? rowRights(row, { writable: !row.trashed_at && (!info || dbLive), canAddRows: info ? dbLive && ['edit_content', 'edit', 'full'].includes(info.level) : false })
     : { trash: false, duplicate: false };
+  const commentsOpen = useCommentsOpen(rowId);
   const prevKeys = peekKeys(platform, -1, mp.keysOr);
   const nextKeys = peekKeys(platform, 1, mp.keysOr);
 
@@ -239,6 +244,7 @@ export function Peek({ pageId, view, rowId }: { pageId: string; view: string | n
         <ChevronDown size={16} aria-hidden />
       </button>
       <span className="peek-spacer" />
+      {row && row.kind !== 'database' && <CommentsButton pageId={rowId} testId="peek-comments" />}
       <button
         type="button"
         className="icon-button"
@@ -268,6 +274,7 @@ export function Peek({ pageId, view, rowId }: { pageId: string; view: string | n
       data-testid="peek"
       data-mode={mode}
       data-row={rowId}
+      data-comments={commentsOpen ? 'open' : undefined}
       style={mode === 'side' ? { width } : undefined}
       onKeyDown={onDialogKey}
     >
@@ -288,6 +295,7 @@ export function Peek({ pageId, view, rowId }: { pageId: string; view: string | n
       )}
       {header}
       <div className="peek-body">{body}</div>
+      <div className="peek-comments-host" data-comments-host={rowId} />
       {more && (
         <Popover anchor={more} onClose={() => setMore(null)} role="menu" label={mp.more} placement="bottom-end" width={240}>
           <MenuItem icon={<Link size={16} />} label={mp.copyLink} onSelect={() => (setMore(null), void copyLink(rowId))} />
