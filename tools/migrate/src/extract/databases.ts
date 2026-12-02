@@ -142,7 +142,14 @@ async function fetchPropertyItems(w: Walk, row: NotionPage, ds: NotionDataSource
       head = list;
       return list;
     });
-    for await (const item of pages) results.push(item);
+    try {
+      for await (const item of pages) results.push(item);
+    } catch (e) {
+      // N4: the client refuses a path with an encoded separator or control character; if a real
+      // property id ever decodes to one, the first extract names it here (the row stays failed).
+      if (e instanceof MigrateError && e.code === 'notion_write_refused') w.note({ key: 'path_refused', id: row.id, detail: `property ${propId}` });
+      throw e;
+    }
     if (single) out[propId] = single;
     else if (head) out[propId] = { ...head, results, has_more: false, next_cursor: null };
     else throw new MigrateError('notion_bad_response', 'Notion bir özellik değeri için boş yanıt verdi.');

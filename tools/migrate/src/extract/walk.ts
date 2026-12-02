@@ -10,7 +10,7 @@
 // and the walk goes on — into the failed object's subtree too; a file that fails never hides its page.
 import { randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
-import { chmod, mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, readdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { uuidOf } from '@ernation/shared/src/notion/ids';
 import { MigrateError, type MigrateConfig } from '../config';
@@ -76,6 +76,46 @@ export function overlapSince(readAt: string | Date): string {
 export function readCovers(edited: string, readAt: string): boolean {
   const e = Date.parse(edited);
   return Number.isFinite(e) && e < Date.parse(overlapSince(readAt));
+}
+
+/**
+ * N3: the `since` for a delta after the last finished extract of this run folder —
+ * `overlapSince(<its start>)` — or null when no extract has finished here.
+ */
+export async function deltaSince(dir: string): Promise<string | null> {
+  try {
+    const reached = JSON.parse(await readFile(join(dir, 'report', REACHED_FILE), 'utf8')) as { started?: unknown };
+    return typeof reached.started === 'string' ? overlapSince(reached.started) : null;
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code === 'ENOENT') return null;
+    throw e;
+  }
+}
+
+const LEFTOVER = /^(?:.+\.[0-9a-f-]{36}\.tmp|\.[0-9a-f-]{36}\.part)$/;
+
+/**
+ * N5: temporary files a killed run left behind (`*.<uuid>.tmp` from `writePrivate`, `.<uuid>.part`
+ * from a download). The run lock guarantees no other process is writing them.
+ */
+export async function removeLeftovers(dir: string): Promise<string[]> {
+  const folders = [join(dir, 'files'), join(dir, 'report'), ...EXTRACT_KINDS.map((k) => join(dir, 'extract', k))];
+  const removed: string[] = [];
+  for (const folder of folders) {
+    let names: string[];
+    try {
+      names = await readdir(folder);
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code === 'ENOENT') continue;
+      throw e;
+    }
+    for (const name of names) {
+      if (!LEFTOVER.test(name)) continue;
+      await rm(join(folder, name), { force: true });
+      removed.push(join(folder, name));
+    }
+  }
+  return removed;
 }
 
 export async function extract(ctx: ExtractCtx): Promise<ExtractResult> {
@@ -173,8 +213,10 @@ export function commentFileOwner(w: Walk, c: NotionComment): FileOwner {
 
 /**
  * I3 (P8-R66): a synced reference whose original is not in the extract (trashed, outside the roots,
- * not connected) gets its own children, so the transform keeps its content; only when that read fails
- * is it noted `block:synced_missing`.
+ * not connected) gets its own children, so the transform keeps its content. Their files are downloaded
+ * before the children are written into the page's tree: a failed file leaves the reference empty, so
+ * the next run finds it again and retries (N1). A reference Notion will not serve (404
+ * `object_not_found`) is noted `block:synced_missing` and is not a failure (N2): no rerun can fix it.
  */
 async function fillMissingSynced(w: Walk): Promise<void> {
   for (const ref of w.syncedRefs) {
@@ -188,15 +230,17 @@ async function fillMissingSynced(w: Walk): Promise<void> {
       try {
         children = await fetchBlockTree(w, ref.block);
       } catch (e) {
-        if (e instanceof MigrateError) w.note({ key: 'block:synced_missing', id: ref.block, detail: e.code });
+        if (!(e instanceof MigrateError)) throw e;
+        w.note({ key: 'block:synced_missing', id: ref.block, detail: e.notionCode ?? e.code });
+        if (e.notionCode === 'object_not_found') return null;
         throw e;
       }
+      await w.files.downloadAll(blockFileOwners(w, children));
       const tree = await w.store.read<NotionBlockTree[]>('blocks', ref.page);
       eachBlock(tree, (b) => {
         if (b.id === ref.block) b.children = children;
       });
       await w.store.write('blocks', ref.page, tree);
-      await w.files.downloadAll(blockFileOwners(w, children));
       return pageRead;
     });
   }
@@ -213,6 +257,8 @@ export class Walk {
   readonly store: Store;
   readonly files: FileStore;
   readonly now: () => Date;
+  /** When this run started; written to `extract-reached.json` for the next delta's `since` (N3). */
+  readonly started: string;
   readonly queue: { kind: 'page' | 'database'; id: string; via: 'root' | 'block' }[] = [];
   readonly rows: RowBlocks[] = [];
   /** Every block id in the trees this run holds, and the synced references among them (I3). */
@@ -236,9 +282,11 @@ export class Walk {
     this.store = store;
     this.files = files;
     this.now = ctx.now ?? (() => new Date());
+    this.started = this.now().toISOString();
   }
 
   static async open(ctx: ExtractCtx): Promise<Walk> {
+    await removeLeftovers(ctx.dir);
     const store = new Store(join(ctx.dir, 'extract'));
     const files = await FileStore.open(join(ctx.dir, 'files'), {
       fetchFile: ctx.fetchFile ?? globalThis.fetch,
@@ -305,7 +353,7 @@ export class Walk {
   }
 
   note(n: ExtractNote): void {
-    this.#notes.set(`${n.key} ${n.id}`, n);
+    this.#notes.set(`${n.key} ${n.id} ${n.detail ?? ''}`, n);
   }
 
   async finish(): Promise<void> {
@@ -313,7 +361,7 @@ export class Walk {
     await mkdir(report, { recursive: true, mode: 0o700 });
     await writePrivate(join(report, NOTES_FILE), `${JSON.stringify([...this.#notes.values()], null, 2)}\n`);
     const sorted = (s: Set<string>) => [...s].sort();
-    const reached = { since: this.since ?? null, pages: sorted(this.reached.pages), databases: sorted(this.reached.databases), rows: sorted(this.reached.rows) };
+    const reached = { started: this.started, since: this.since ?? null, pages: sorted(this.reached.pages), databases: sorted(this.reached.databases), rows: sorted(this.reached.rows) };
     await writePrivate(join(report, REACHED_FILE), `${JSON.stringify(reached)}\n`);
   }
 

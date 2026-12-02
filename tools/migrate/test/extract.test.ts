@@ -1,10 +1,10 @@
 import { existsSync } from 'node:fs';
-import { mkdir, mkdtemp, readdir, readFile, rm, stat } from 'node:fs/promises';
+import { mkdir, mkdtemp, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { DEFAULT_CONFIG, type MigrateConfig } from '../src/config';
 import { createHash } from 'node:crypto';
-import { extract, extractExitCode, NOTES_FILE, overlapSince, pool, REACHED_FILE, readCovers, writePrivate, type ExtractResult } from '../src/extract/walk';
+import { deltaSince, extract, extractExitCode, NOTES_FILE, overlapSince, pool, REACHED_FILE, readCovers, writePrivate, type ExtractResult } from '../src/extract/walk';
 import { FileStore, sourceKeyOf, type FileEntry } from '../src/extract/files';
 import type { Inventory } from '../src/inventory';
 import { Ledger } from '../src/ledger';
@@ -414,14 +414,69 @@ describe('extract', () => {
     expect(fake.log.some((r) => r.path === `/v1/blocks/${IDS.syncedRef}/children`)).toBe(false);
   });
 
-  it('a synced reference that cannot be read is noted block:synced_missing (I3)', async () => {
+  it('a synced reference Notion will not serve is noted block:synced_missing, not a failure (I3, N2)', async () => {
     const fake = fakeNotion(workspace());
     fake.fail(`/v1/blocks/${IDS.orphanRef}/children`, 404, 'object_not_found');
     const result = await run(fake);
-    expect(result.failures).toBe(1);
+    expect(result.failures).toBe(0);
     const notes = JSON.parse(await readFile(join(dir, 'report', NOTES_FILE), 'utf8')) as { key: string; id: string }[];
-    expect(notes).toContainEqual({ key: 'block:synced_missing', id: IDS.orphanRef, detail: 'notion_http_error' });
+    expect(notes).toContainEqual({ key: 'block:synced_missing', id: IDS.orphanRef, detail: 'object_not_found' });
     expect((await read<NotionBlockTree[]>('blocks', IDS.child)).find((b) => b.id === IDS.orphanRef)!.children).toEqual([]);
+    // A transient failure stays a failure.
+    fake.fail(`/v1/blocks/${IDS.orphanRef}/children`, 403, 'restricted_resource');
+    expect((await run(fake)).failures).toBe(1);
+  });
+
+  it('a file under a filled orphan reference that fails is retried on the next run (N1)', async () => {
+    const ws = workspace();
+    const pic = '00000000-0000-4000-8000-0000000002a2';
+    const picUrl = 'https://files.notion.test/space/orphan/resim.png';
+    ws.blocks.set(pic, { object: 'block', id: pic, type: 'image', has_children: false, image: { type: 'file', file: { url: `${picUrl}?sig=1` }, caption: [] } });
+    ws.children.get(IDS.orphanRef)!.push(pic);
+    const fake = fakeNotion(ws);
+    const tries = () => fake.fileLog.filter((f) => f.url.startsWith(picUrl)).length;
+
+    // The file host has no such file yet: the unit fails and the reference stays empty.
+    expect((await run(fake)).failures).toBe(1);
+    expect((await read<NotionBlockTree[]>('blocks', IDS.child)).find((b) => b.id === IDS.orphanRef)!.children).toEqual([]);
+    const first = tries();
+    expect(first).toBeGreaterThan(0);
+
+    // Second run: tried again, still failing, still exit 2.
+    const second = await run(fake);
+    expect(second.failures).toBe(1);
+    expect(extractExitCode(second)).toBe(2);
+    expect(tries()).toBeGreaterThan(first);
+
+    // The file appears: the third run fills the reference and downloads it.
+    ws.files.set(picUrl, { bytes: new TextEncoder().encode('orphan picture'), mime: 'image/png' });
+    expect((await run(fake)).failures).toBe(0);
+    expect((await read<NotionBlockTree[]>('blocks', IDS.child)).find((b) => b.id === IDS.orphanRef)!.children.map((c) => c.id)).toEqual([IDS.orphanText, pic]);
+    expect((await readIndex())[sourceKeyOf(picUrl)]).toMatchObject({ size: 14 });
+  });
+
+  it('a refused property-item path is noted path_refused with the property id (N4)', async () => {
+    const ws = workspace();
+    const row = ws.pages.get(IDS.row1)!;
+    row.properties['İlgili']!.id = 'a%2Fb';
+    const result = await run(fakeNotion(ws));
+    expect(result.failures).toBe(1);
+    const notes = JSON.parse(await readFile(join(dir, 'report', NOTES_FILE), 'utf8')) as { key: string; id: string; detail?: string }[];
+    expect(notes).toContainEqual({ key: 'path_refused', id: IDS.row1, detail: 'property a%2Fb' });
+  });
+
+  it('temporary files a killed run left behind are removed on start (N5)', async () => {
+    const leftovers = [
+      join(dir, 'files', '.00000000-0000-4000-8000-00000000abcd.part'),
+      join(dir, 'files', 'index.json.00000000-0000-4000-8000-00000000abce.tmp'),
+      join(dir, 'extract', 'pages', `${IDS.root}.json.00000000-0000-4000-8000-00000000abcf.tmp`),
+    ];
+    await mkdir(join(dir, 'extract', 'pages'), { recursive: true });
+    for (const f of leftovers) await writeFile(f, 'half');
+    await writeFile(join(dir, 'files', 'keep.txt'), 'not ours');
+    await run(fakeNotion(workspace()));
+    for (const f of leftovers) expect(existsSync(f), f).toBe(false);
+    expect(existsSync(join(dir, 'files', 'keep.txt'))).toBe(true);
   });
 
   it('a linked child_database without an override is named, not a failure (M10)', async () => {
@@ -448,10 +503,14 @@ describe('extract', () => {
     expect(items[PROP.related]!.property_item).toMatchObject({ served_from: 28 });
   });
 
-  it('the run records which pages, databases and rows it reached (M6)', async () => {
+  it('the run records when it started and which pages, databases and rows it reached (M6, N3)', async () => {
+    expect(await deltaSince(dir)).toBeNull();
     await run(fakeNotion(workspace()));
     const reached = JSON.parse(await readFile(join(dir, 'report', REACHED_FILE), 'utf8')) as Record<string, unknown>;
+    expect(reached).toMatchObject({ started: expect.stringMatching(/^\d{4}-\d\d-\d\dT/) });
+    expect(await deltaSince(dir)).toBe(overlapSince(reached.started as string));
     expect(reached).toEqual({
+      started: reached.started,
       since: null,
       pages: [IDS.root, IDS.child, IDS.private, IDS.nested].sort(),
       databases: [IDS.database],
@@ -577,5 +636,31 @@ describe('FileStore (I4, M7, M8)', () => {
     await expect(fs.download({ url: 'http://files.notion.test/x.png', name: 'x.png' }, noRefresh)).rejects.toMatchObject({ code: 'file_url_refused' });
     expect(calls).toBe(0);
   });
-});
 
+  it('redirects are followed by hand, each target checked before it is requested, at most 5 hops (N6)', async () => {
+    const asked: string[] = [];
+    const redirect = (to: string) => new Response(null, { status: 302, headers: { location: to } });
+    const routes: Record<string, () => Response> = {
+      'https://files.notion.test/a': () => redirect('/b'),
+      'https://files.notion.test/b': () => new Response(new TextEncoder().encode('ok')),
+      'https://files.notion.test/evil': () => redirect('https://evil.test/x'),
+      'https://files.notion.test/loop': () => redirect('/loop'),
+    };
+    const fs = await store((async (input: string | URL | Request, init?: RequestInit) => {
+      expect(init?.redirect).toBe('manual');
+      asked.push(String(input));
+      return routes[String(input)]!();
+    }) as typeof fetch);
+    await fs.download({ url: 'https://files.notion.test/a', name: 'a' }, noRefresh);
+    expect(asked).toEqual(['https://files.notion.test/a', 'https://files.notion.test/b']);
+    expect(fs.entry(sourceKeyOf('https://files.notion.test/a'))).toMatchObject({ size: 2 });
+
+    asked.length = 0;
+    await expect(fs.download({ url: 'https://files.notion.test/evil', name: 'e' }, noRefresh)).rejects.toMatchObject({ code: 'file_host_refused' });
+    expect(asked).toEqual(['https://files.notion.test/evil']);
+
+    asked.length = 0;
+    await expect(fs.download({ url: 'https://files.notion.test/loop', name: 'l' }, noRefresh)).rejects.toMatchObject({ code: 'file_too_many_redirects' });
+    expect(asked).toHaveLength(6);
+  });
+});

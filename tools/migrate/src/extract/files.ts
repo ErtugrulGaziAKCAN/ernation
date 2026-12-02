@@ -11,7 +11,8 @@
 //   (`size` from `Content-Length`, else the bytes seen before the cut — a lower bound).
 // - A 400/403 re-reads the owning block, page or comment once for a fresh URL (once per owner, M7).
 //   A file that still fails is `{ failed: code }` and fails its owner's files unit (never the page).
-// - Only Notion's file hosts are fetched (M8), and never with the Notion token.
+// - Only Notion's file hosts are fetched (M8), redirects included (checked before each hop, N6), and
+//   never with the Notion token.
 import { createHash, randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { chmod, mkdir, open, readFile, rename, rm } from 'node:fs/promises';
@@ -22,6 +23,8 @@ import { writePrivate } from './walk';
 export const FILE_INDEX = 'index.json';
 const MB = 1024 * 1024;
 const DEFAULT_IDLE_TIMEOUT_MS = 60_000;
+const REDIRECTS = new Set([301, 302, 303, 307, 308]);
+const MAX_REDIRECTS = 5;
 
 /**
  * Hosts Notion serves its files from (a suffix matches the host or any subdomain): S3 for signed
@@ -193,28 +196,39 @@ export class FileStore {
     return outcome;
   }
 
-  /** The response, or an error code when the URL or host is refused or the host cannot be reached. */
+  /**
+   * The response, or an error code when the URL or host is refused or the host cannot be reached.
+   * Redirects are followed by hand (N6): each target is checked against the allowed hosts before it is
+   * requested, and at most `MAX_REDIRECTS` are followed.
+   */
   async #get(url: string): Promise<Response | string> {
-    const u = this.#allowed(url);
-    if (typeof u === 'string') return u;
-    let res: Response;
-    // The timeout covers waiting for the response only; the body has its own per-chunk timeout, so the
-    // signal is never left to cut a long transfer short.
-    const ctrl = new AbortController();
-    const timer = setTimeout(() => ctrl.abort(), this.#idleMs);
-    try {
-      res = await this.#fetch(u.href, { method: 'GET', redirect: 'follow', signal: ctrl.signal });
-    } catch {
-      return 'file_unreachable';
-    } finally {
-      clearTimeout(timer);
-    }
-    // A redirect must end on an allowed host too.
-    if (res.url && typeof this.#allowed(res.url) === 'string') {
+    let target = this.#allowed(url);
+    for (let hop = 0; ; hop++) {
+      if (typeof target === 'string') return target;
+      let res: Response;
+      // The timeout covers waiting for the response only; the body has its own per-chunk timeout, so
+      // the signal is never left to cut a long transfer short.
+      const ctrl = new AbortController();
+      const timer = setTimeout(() => ctrl.abort(), this.#idleMs);
+      try {
+        res = await this.#fetch(target.href, { method: 'GET', redirect: 'manual', signal: ctrl.signal });
+      } catch {
+        return 'file_unreachable';
+      } finally {
+        clearTimeout(timer);
+      }
+      if (!REDIRECTS.has(res.status)) return res;
       await discard(res);
-      return 'file_host_refused';
+      const location = res.headers.get('location');
+      if (location === null || hop >= MAX_REDIRECTS) return location === null ? `file_http_${res.status}` : 'file_too_many_redirects';
+      let next: string;
+      try {
+        next = new URL(location, target).href;
+      } catch {
+        return 'file_url_refused';
+      }
+      target = this.#allowed(next);
     }
-    return res;
   }
 
   #allowed(url: string): URL | string {
