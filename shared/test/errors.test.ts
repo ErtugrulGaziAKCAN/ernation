@@ -26,13 +26,14 @@ describe('the error table', () => {
     expect(GOOGLE_REFUSALS).toContain('google-hata');
   });
 
-  it('has only codes the Worker answers with (passed to fail, errorBody, refuse or an ErrorCode parameter, or returned by the database model)', () => {
+  it('has only codes the Worker answers with (passed to fail, notionErrorResponse, errorBody, refuse or an ErrorCode parameter, or returned by the database model)', () => {
     // Read as text: the Worker's call sites, not any occurrence of the string. `refuse` is the page
     // room's restore refusal (worker/src/rooms/page-room.ts); the restore route answers its code with `fail`.
     const sources = import.meta.glob<string>('../../worker/src/**/*.ts', { query: '?raw', import: 'default', eager: true });
     expect(Object.keys(sources).length).toBeGreaterThan(10);
     const used = new Set<string>();
-    const call = /\b(?:fail\(\s*\d+\s*,|errorBody\(|refuse\(|optional\([^,()]+,[^,()]+,)\s*([^)]*)/g;
+    // `notionErrorResponse(status, code)` is the /v1 door's answer (worker/src/v1/errors.ts, Plan 7).
+    const call = /\b(?:fail\(\s*\d+\s*,|notionErrorResponse\(\s*\d+\s*,|errorBody\(|refuse\(|optional\([^,()]+,[^,()]+,)\s*([^)]*)/g;
     for (const text of Object.values(sources)) {
       for (const m of text.matchAll(call)) for (const c of m[1]!.matchAll(/'([a-z][a-z0-9_]*)'/g)) used.add(c[1]!);
     }

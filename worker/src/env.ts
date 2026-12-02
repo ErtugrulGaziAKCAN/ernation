@@ -30,6 +30,12 @@ export interface Env {
   WORKSPACE_TZ?: string;
   /** How long a live database socket stays open before the Workspace DO closes it (ms; 3,600,000 when unset, P4-R43). */
   DB_LIVE_MAX_MS?: string;
+  /**
+   * Workers Rate Limiting (wrangler.jsonc `ratelimits`): 180 calls a minute per access token or
+   * OAuth connection on /v1, /api and /mcp; web sessions are not limited (spec §7, P7-R34).
+   */
+  API_LIMIT: RateLimit;
 }
 
-export type AppEnv = { Bindings: Env; Variables: { user?: AuthUser } };
+/** `lang` is set by the /v1 door from Accept-Language (Notion-shaped labels such as an inaccessible page's). */
+export type AppEnv = { Bindings: Env; Variables: { user?: AuthUser; lang?: 'tr' | 'en' } };

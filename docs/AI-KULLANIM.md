@@ -17,6 +17,10 @@ https://ernation.chairman-atlas.workers.dev/mcp
 
 Bağlantıyı kesmek: **Ayarlar › Bağlantılar**. OAuth ile bağlanan uygulamalar "Bağlı uygulamalar" listesinde, anahtarlar "Erişim anahtarları" listesindedir; "Kaldır" / "İptal et" anında geçerlidir. Hesabı devre dışı bırakılan kişinin bütün bağlantıları da hemen durur.
 
+**Anahtarın yetenekleri** (Notion'daki adlarla): yeni anahtar oluştururken neler yapabileceğini seçersiniz: İçerik okuma, İçerik güncelleme, İçerik ekleme; Yorum okuma, Yorum ekleme; Kullanıcı bilgisi (Yok / E-postasız / E-postalı). Hepsi varsayılan olarak açıktır; yalnız "İçerik okuma" seçili anahtar listede **Salt okunur** görünür (Atlas gibi yalnız okuyan araçlar için önerilir). Yetenek, sizin izinlerinizi yalnız daraltır: anahtar hiçbir zaman sizin göremediğinizi göremez. Eksik yetenekle yapılan çağrı `capability_missing` ile reddedilir. MCP'de okuma araçları "İçerik okuma", sayfa/satır/veritabanı oluşturan araçlar (`duplicate-page` dahil) "İçerik ekleme", düzenleme, taşıma, çöp, geri yükleme ve paylaşım araçları "İçerik güncelleme", `list-users` "Kullanıcı bilgisi" ister (e-postalar yalnız "E-postalı"da görünür). OAuth ile bağlanan uygulamalar bütün yeteneklere sahiptir.
+
+**İstek sınırı:** her erişim anahtarı ve her OAuth bağlantısı dakikada en çok 180 istek yapabilir (`/v1`, `/api`, `/mcp` birlikte); aşılınca 429 `rate_limited` ve `Retry-After: 60` döner. Uygulamadaki (web oturumu) kullanımınız sınırlanmaz.
+
 Bağlayıcı **yapamadıkları**: erişim anahtarı oluşturmak ya da iptal etmek, çalışma alanına kişi davet etmek (hesabı olmayan bir e-postayla paylaşmak dahil), rol, şifre, çalışma alanı ayarlarını değiştirmek, teamspace oluşturmak, ayarlarını ya da üyelerini değiştirmek, arşivlemek. Bunlar uygulamadan, oturum açarak yapılır.
 
 > Anahtar bir şifre gibidir: sohbete, repoya, ekran görüntüsüne ya da paylaşılan bir dosyaya yazmayın. Aşağıdaki örnekler anahtarı bir ortam değişkeninden (`ERNATION_TOKEN`) okur; değişkeni kendi terminalinizde tanımlayın.
@@ -140,4 +144,6 @@ Bağlayıcı, AI'a kendi rehberini de verir (`worker/src/mcp/instructions.md`): 
 - **`content_save_retry`**: Gövde sayfaya yazıldı ama veritabanı kopyası yazılamadı; biraz sonra `fetch` ile bakıp gerekirse yeniden deneyin.
 - **`page_content_frozen`**: Sayfanın kayıtlı içeriği okunamadı; uygulamada sürüm geçmişinden geri yükleyin.
 - **`invite_link_session_required`**: Hesabı olmayan bir e-postayla paylaşım davet bağlantısı ister; uygulamanın Paylaş menüsünden yapın.
-- **`connector_only`**: OAuth jetonu yalnız `/mcp`'de geçerlidir; REST API (`/api/…`) için erişim anahtarı kullanın.
+- **`connector_only`**: OAuth jetonu yalnız `/mcp`'de geçerlidir; REST API (`/api/…`, `/v1/…`) için erişim anahtarı kullanın.
+- **`capability_missing`**: Anahtarın bu iş için yeteneği yok (hata hangi yeteneğin eksik olduğunu söyler). Ayarlar › Bağlantılar'da o yetenekle yeni bir anahtar oluşturun; yetenekler sonradan değiştirilemez.
+- **`rate_limited` (429)**: Bu anahtar ya da bağlantı son bir dakikada 180 istek yaptı; bir dakika bekleyip yeniden deneyin.

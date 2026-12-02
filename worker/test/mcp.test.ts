@@ -4,7 +4,7 @@ import { runTool, TOOL_NAMES } from '../src/mcp/tools';
 import type { AuthUser } from '../src/auth/session';
 import { bootstrapOwner, countingDb, createTeamspace, insertPage, mintToken, newUser, ORIGIN, send, UUID_V4, type Who } from './helpers';
 import { call, initialize, ok, refused, rpc } from './mcp-helpers';
-import { blocksToMarkdown, blocksToText, markdownToBlocks, readBlocks, writeBlocks, type Block } from '@ernation/shared';
+import { ALL_CAPABILITIES, blocksToMarkdown, blocksToText, markdownToBlocks, readBlocks, writeBlocks, type Block } from '@ernation/shared';
 import type { Env } from '../src/env';
 import { connectRoom, until } from './room-client';
 
@@ -123,6 +123,41 @@ describe('connection and discovery', () => {
     expect((await ok(t2, 'get-self')).id).toBe(someone.id);
     await env.DB.prepare('UPDATE users SET disabled_at = ? WHERE id = ?').bind(Date.now(), someone.id).run();
     expect((await rpc(t2, 'tools/list')).status).toBe(401);
+  });
+});
+
+describe('token capabilities (Plan 7 Task 1)', () => {
+  async function tokenWith(who: Who, capabilities: string[]) {
+    const res = await send('POST', '/api/tokens', who, { label: 'Yetenekli', capabilities });
+    expect(res.status).toBe(200);
+    return ((await res.json()) as { token: string }).token;
+  }
+
+  it('a read_content-only token calls fetch and search but create-pages and duplicate-page answer capability_missing', async () => {
+    const page = (await ok(memberToken, 'create-pages', { parent: { type: 'teamspace', id: genel }, pages: [{ title: 'Yetenek denemesi' }] })).pages[0].id;
+    const reader = await tokenWith(member, ['read_content']);
+    expect((await ok(reader, 'fetch', { id: page })).title).toBe('Yetenek denemesi');
+    expect((await ok(reader, 'search', { query: 'Yetenek denemesi' })).results.map((r: { id: string }) => r.id)).toContain(page);
+    expect(await refused(reader, 'create-pages', { parent: { type: 'private' }, pages: [{ title: 'Yazılamaz' }] })).toBe('capability_missing');
+    const dup = await call(reader, 'duplicate-page', { id: page });
+    expect(dup.data.error).toMatchObject({ code: 'capability_missing', status: 403, params: { capability: 'insert_content' } });
+    expect(await refused(reader, 'update-page', { id: page, title: 'Değişmez' })).toBe('capability_missing');
+    expect(await refused(reader, 'list-users')).toBe('capability_missing');
+    // tools/list is the same for every token.
+    const listed = (await rpc(reader, 'tools/list')).body.result.tools.map((t: { name: string }) => t.name);
+    expect(listed.sort()).toEqual([...EXPECTED_TOOLS].sort());
+  });
+
+  it('an insert-only token creates but cannot edit; list-users shows emails only with read_user_email', async () => {
+    const inserter = await tokenWith(member, ['insert_content']);
+    const made = (await ok(inserter, 'create-pages', { parent: { type: 'private' }, pages: [{ title: 'Yalnız ekleme' }] })).pages[0].id;
+    expect(await refused(inserter, 'update-page', { id: made, title: 'Değişmez' })).toBe('capability_missing');
+    expect(await refused(inserter, 'fetch', { id: made })).toBe('capability_missing');
+    const people = await ok(await tokenWith(member, ['read_user_info']), 'list-users');
+    expect(people.users.length).toBeGreaterThan(0);
+    for (const u of people.users) expect(u).not.toHaveProperty('email');
+    const withEmail = await ok(await tokenWith(member, ['read_user_info', 'read_user_email']), 'list-users');
+    expect(withEmail.users.map((u: { email: string }) => u.email)).toContain('member@mcp.test');
   });
 });
 
@@ -484,7 +519,7 @@ describe('page content', () => {
     });
     return { ns, calls: () => calls };
   }
-  const memberMe = (): AuthUser => ({ id: member.id, email: 'member@mcp.test', name: 'Üye', role: 'member', status: 'active', inbox_seq: 0, via: 'token', connection: { id: `t:${crypto.randomUUID()}`, label: 'Sayım' } });
+  const memberMe = (): AuthUser => ({ id: member.id, email: 'member@mcp.test', name: 'Üye', role: 'member', status: 'active', inbox_seq: 0, capabilities: ALL_CAPABILITIES, via: 'token', connection: { id: `t:${crypto.randomUUID()}`, label: 'Sayım' } });
 
   it('create-pages with 20 bodies under a page calls the rooms at most 22 times (free plan: 50 subrequests)', async () => {
     const parent = await newPage('Yirmi alt');
@@ -709,7 +744,7 @@ describe('databases (Plan 4 Task 8)', () => {
         return typeof v === 'function' ? v.bind(target) : v;
       },
     });
-    const me: AuthUser = { id: member.id, email: 'member@mcp.test', name: 'Üye', role: 'member', status: 'active', inbox_seq: 0, via: 'token', connection: { id: `t:${crypto.randomUUID()}`, label: 'Stub' } };
+    const me: AuthUser = { id: member.id, email: 'member@mcp.test', name: 'Üye', role: 'member', status: 'active', inbox_seq: 0, capabilities: ALL_CAPABILITIES, via: 'token', connection: { id: `t:${crypto.randomUUID()}`, label: 'Stub' } };
     const filter = { and: [{ property: 'Durum', condition: 'equals', value: 'Sürüyor' }, { property: 'Etiketler', condition: 'contains', value: 'acil' }] };
     const out = await runTool(
       { db, me, origin: ORIGIN, env: { ...(env as unknown as Env), DB: db, WORKSPACE: { idFromName: () => 'w', get: () => stub } as never }, waitUntil: () => {} },
@@ -1053,7 +1088,7 @@ describe('databases (Plan 4 Task 8)', () => {
 
   it('create-database plans its subrequests and refuses up front over budget; a failure after it exists names what it wrote (I3)', async () => {
     const meCtx = (budget?: number) => ({
-      db: env.DB, me: { id: member.id, email: 'member@mcp.test', name: 'Üye', role: 'member', status: 'active', inbox_seq: 0, via: 'token', connection: { id: 't:x', label: 'Bütçe' } } as AuthUser,
+      db: env.DB, me: { id: member.id, email: 'member@mcp.test', name: 'Üye', role: 'member', status: 'active', inbox_seq: 0, capabilities: ALL_CAPABILITIES, via: 'token', connection: { id: 't:x', label: 'Bütçe' } } as AuthUser,
       origin: ORIGIN, env: env as unknown as Env, waitUntil: () => {}, ...(budget !== undefined ? { budget } : {}),
     });
     const args = {
@@ -1127,7 +1162,7 @@ describe('read cost per tool (spec §12)', () => {
     const someone = (await env.DB.prepare(`SELECT id FROM pages WHERE parent_id = ? LIMIT 1`).bind(lots).first<{ id: string }>())!.id;
     const mine = (await env.DB.prepare(`SELECT id FROM pages WHERE parent_id = ? AND created_by = ? AND trashed_at IS NULL LIMIT 1`).bind(genel, member.id)
       .first<{ id: string }>())!.id;
-    const me: AuthUser = { id: member.id, email: 'member@mcp.test', name: 'Üye', role: 'member', status: 'active', inbox_seq: 0, via: 'token', connection: { id: `t:${crypto.randomUUID()}`, label: 'Ölçüm' } };
+    const me: AuthUser = { id: member.id, email: 'member@mcp.test', name: 'Üye', role: 'member', status: 'active', inbox_seq: 0, capabilities: ALL_CAPABILITIES, via: 'token', connection: { id: `t:${crypto.randomUUID()}`, label: 'Ölçüm' } };
     const measure = async (name: string, args: Record<string, unknown>) => {
       const counting = countingDb(env.DB);
       const out = await runTool({ db: counting.db, me, origin: ORIGIN, env: { ...(env as unknown as Env), DB: counting.db }, waitUntil: () => {} }, name, args);
@@ -1186,7 +1221,7 @@ describe('search is bounded and never crowded out by hidden pages', () => {
               ?3, ?2, ?2, ?3, ?4, ?5 || ' ' || i, lower(?5) || ' ' || i, '', 'a' || printf('%05d', i), ?6, 1, ?6, 1 FROM n`,
     ).bind(count, kind, space, acl, prefix, createdBy).run();
   }
-  const me = (): AuthUser => ({ id: member.id, email: 'member@mcp.test', name: 'Üye', role: 'member', status: 'active', inbox_seq: 0, via: 'token', connection: { id: `t:${crypto.randomUUID()}`, label: 'Ölçüm' } });
+  const me = (): AuthUser => ({ id: member.id, email: 'member@mcp.test', name: 'Üye', role: 'member', status: 'active', inbox_seq: 0, capabilities: ALL_CAPABILITIES, via: 'token', connection: { id: `t:${crypto.randomUUID()}`, label: 'Ölçüm' } });
 
   it('refuses queries too short to be bounded: one letter, two letters alone, only one-letter words', async () => {
     for (const query of ['a', 'ab', 'İş', 'a b c', '🧪']) expect(await refused(memberToken, 'search', { query }), query).toBe('search_too_short');

@@ -15,6 +15,9 @@ export default defineConfig({
           GOOGLE_CLIENT_ID: 'test-client.apps.googleusercontent.test',
           GOOGLE_CLIENT_SECRET: 'fake-google-secret',
         },
+        // The suite calls far more than 180 times a minute with one token; the limit itself is
+        // tested with a counting stub in place of API_LIMIT (v1-door.test.ts).
+        ratelimits: { API_LIMIT: { namespace_id: '1001', simple: { limit: 1_000_000, period: 60 } } },
       },
     }),
   ],

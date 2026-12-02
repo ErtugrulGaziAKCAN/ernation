@@ -1,5 +1,6 @@
 import {
   foldCase,
+  type Capability,
   MAX_MARKDOWN_CHARS,
   pageIdOf,
   PROPERTY_TYPES,
@@ -17,7 +18,7 @@ import { myAclsSql, pageAccess, rankOnPageSql, UUID } from '../acl/acl';
 import { deleteShare, putShare, shareState } from '../acl/share';
 import { listTeamspaces, teamspaceView } from '../acl/teamspaces';
 import { errorBody, fail, normalizeEmail } from '../auth/http';
-import type { AuthUser } from '../auth/session';
+import { hasCapability, requireCapability, type AuthUser } from '../auth/session';
 import { appendSubpages, contentWindowStmt, ContentConflict, PropertiesConflict, refTagIds, relinkRestored, relinkSubpage, writeContentWithPage, writeRoomContent } from '../content/content';
 import { codePoints, cutPart, FETCH_LOOKAHEAD, FETCH_PART_CHARS, firstCutAfter } from '../content/paging';
 import type { Env } from '../env';
@@ -67,6 +68,13 @@ export type ToolResult = { content: { type: 'text'; text: string }[]; isError?: 
 type Annotations = { readOnlyHint?: boolean; destructiveHint?: boolean; idempotentHint?: boolean; openWorldHint?: boolean };
 type ToolDef<S extends z.ZodObject> = {
   name: string;
+  /**
+   * What an access token must hold to call the tool (Plan 7 Task 1): reads `read_content`, tools
+   * that create pages, rows or databases (duplicate-page too; P7-R20) `insert_content`, edits,
+   * moves, trash, restore and shares `update_content`, list-users `read_user_info`. A call without
+   * it is the tool error `capability_missing`; tools/list still shows every tool.
+   */
+  capability: Capability;
   title: string;
   description: string;
   inputSchema: S;
@@ -198,6 +206,7 @@ function removalOf(raw: string): string | { email: string } {
 
 const search: ToolDef<z.ZodObject<{ query: z.ZodString; limit: z.ZodOptional<z.ZodNumber> }>> = {
   name: 'search',
+  capability: 'read_content',
   title: 'Search pages',
   description:
     'Find pages by title among the pages you can see (Turkish letters fold: "is agaci" finds "İş Ağacı"); each word matches the start of a title word, and words in double quotes match that exact phrase. At least 3 letters, or 2 per word with several words (2 for a Chinese, Japanese or Korean word). Returns up to 20 matches, newest first, with id, title, level and link. Search before you create, so you do not make a duplicate. / Türkçe: Görebildiğiniz sayfalarda başlığa göre arar (Türkçe harfler katlanır; tırnak içi tam ifade); en az 3 harf; en çok 20 sonuç, en yeniler önce.',
@@ -374,6 +383,7 @@ type AgentRow = {
 
 const fetchTool: ToolDef<z.ZodObject<{ id: typeof PAGE_ID; content_offset: z.ZodOptional<z.ZodNumber> }>> = {
   name: 'fetch',
+  capability: 'read_content',
   title: 'Open a page',
   description:
     'Open a page by id, link or row ID (GOREV-12): its title, icon, kind, lock, your level on it, where it is (teamspace or your private section), the breadcrumb of parents you can see, its child pages in sidebar order, and its body as ErNation markdown (`content`) with `edited_at`, the time of the last body edit to pass back as `if_unchanged_since` to update-page. A database gives its `properties` (name, type, options…) and `views`; read its rows with query. A database row also gives `properties` by name, `hidden_pages` (relation targets you cannot see) and `properties_edited_at`, to pass back as `properties_if_unchanged_since`. Markdown plus tags for what markdown cannot say: <columns><column width="1">…</column></columns>, <details><summary>…</summary>…</details> (toggles), <callout icon="💡" color="gray">…</callout>, a trailing {color="red"} / {color="red_background"} on a block, <span color="…" bg="…">, <u>, <mention-user id="…">Name</mention-user>, <mention-page id="…">, <mention-date start="…"/>, <image/>, <video/>, <audio/>, <file/>, <pdf/>, <bookmark/>, <page id="…">, <page-link id="…">, <database id="…"/> (an inline database, kept only in its parent page) and <database id="…" link="…"/> (a linked view; keep its link). Children are indented with tabs. Keep tags you do not change as they are. The copy may trail live typing by up to 30 s. A body over 400,000 characters comes in parts cut between blocks: then `more_content` is true and you call fetch again with `content_offset` = `next_offset`; the parts concatenate to the whole body. / Türkçe: Sayfayı açar: başlık, simge, seviyeniz, yeri, üst ve alt sayfalar ve gövdesi (ErNation markdown, `edited_at` ile; canlı yazımın 30 sn gerisinde olabilir; uzun gövde parçalar hâlinde gelir: `more_content` ise `content_offset` = `next_offset` ile yeniden çağırın). Veritabanı: alanları ve görünümleri; satır: alan değerleri adlarıyla.',
@@ -474,6 +484,7 @@ const createTool: ToolDef<z.ZodObject<{
   after: typeof AFTER;
 }>> = {
   name: 'create-pages',
+  capability: 'insert_content',
   title: 'Create pages',
   description:
     'Create up to 20 pages, in the order given, at the top of a teamspace (you must be a member who can edit it), in your own private section, or under a page you can edit. New pages inherit the parent’s permissions. Each page may get a body (`content`, ErNation markdown as fetch returns it); all bodies of one call together hold at most 200,000 characters (`content_too_large`). A page created under a page also appears in the parent’s body as a subpage block. With `parent: {type: "database"}` the pages are rows (needs edit_content): each gets a unique ID and its `properties` (values by property name; fetch the database first). Use for "create/add a page" or "add a row/task/item". / Türkçe: Bir teamspace’e, özel bölümünüze ya da düzenleyebildiğiniz bir sayfanın altına en çok 20 sayfa ekler (isteğe bağlı markdown gövdesiyle); izinler üstten gelir. Veritabanına satır ekler (`properties` alan adlarıyla).',
@@ -538,6 +549,7 @@ const updateTool: ToolDef<z.ZodObject<{
   properties: z.ZodOptional<typeof VALUES>; properties_if_unchanged_since: z.ZodOptional<z.ZodString>;
 }>> = {
   name: 'update-page',
+  capability: 'update_content',
   title: 'Change a page',
   description:
     'Rename a page, change or remove its emoji icon, lock or unlock it (needs edit access), replace or append to its body (`content`, ErNation markdown as fetch returns it; needs edit_content), or write a database row’s `properties` (values by property name; needs edit_content; keys you leave out stay). A locked page takes only unlocking (you may unlock and rename or write in one call). For a replace, always pass `if_unchanged_since` = the `edited_at` fetch gave: if someone edited the body since, nothing is written and the error `page_conflict` returns `current_markdown` and its `edited_at`; merge your change into it and try again. Properties have their own clock: pass `properties_if_unchanged_since` = the `properties_edited_at` fetch or query gave; a conflict returns `current_properties` and `properties_edited_at`. Properties are written before the body; if the body is then refused, the error says `properties: "written"`. People editing the page see the change at once. Use for "rename/change/write/add to a page" or "set a row’s status/date/…". / Türkçe: Sayfanın adını, simgesini, kilidini, gövdesini (markdown; değiştir ya da sona ekle) ya da satırın alanlarını (adlarıyla) değiştirir; gövde için fetch’in edited_at değerini if_unchanged_since, alanlar için properties_edited_at değerini properties_if_unchanged_since olarak verin.',
@@ -636,6 +648,7 @@ const queryTool: ToolDef<z.ZodObject<{
   cursor: z.ZodOptional<z.ZodString>;
 }>> = {
   name: 'query',
+  capability: 'read_content',
   title: 'Query a database',
   description:
     'The rows of a database you can see, filtered, sorted and grouped, at most 100 per call (`page_size`; then `next_cursor`, passed back as `cursor`). Name properties, options and people by name or email, as fetch shows them. Each row comes with `id`, `url`, `title`, `properties` by name, `hidden_pages` (relation targets you cannot see) and `properties_edited_at`; `total` counts every match; with `group_by` at most 1000 groups (`groups_truncated`, `groups_total` and a `note` when more were cut). Use for "list/find/count tasks where…". / Türkçe: Veritabanının görebildiğiniz satırlarını süzer, sıralar, gruplar (alan ve seçenek adlarıyla); en çok 100 satır, devamı next_cursor ile.',
@@ -914,6 +927,7 @@ const createDatabaseTool: ToolDef<z.ZodObject<{
   parent: typeof PARENT; title: z.ZodOptional<z.ZodString>; icon: z.ZodOptional<z.ZodNullable<z.ZodString>>; properties: z.ZodOptional<z.ZodArray<typeof PROPERTY_IN>>;
 }>> = {
   name: 'create-database',
+  capability: 'insert_content',
   title: 'Create a database',
   description:
     'Create a database (a table of pages with properties) at the top of a teamspace, in your private section or under a page you can edit, with up to 50 properties: title (names the title column, "Ad" by default), rich_text, number, select, multi_select, status, date, people, files, checkbox, url, email, phone_number, relation, rollup, formula, unique_id, created_time, created_by, last_edited_time, last_edited_by, place. The other properties come first in the order given, then the relations, the rollups and the formulas, each in the order given. Answers the database as fetch does. Then add rows with create-pages (parent type "database"). / Türkçe: Bir teamspace’e, özel bölümünüze ya da bir sayfanın altına en çok 50 alanlı bir veritabanı ekler; ilişki, toplama ve formül alanları sona eklenir.',
@@ -971,6 +985,7 @@ const createDatabaseTool: ToolDef<z.ZodObject<{
 
 const updateDatabaseTool: ToolDef<z.ZodObject<{ id: typeof PAGE_ID; title: z.ZodOptional<z.ZodString>; changes: z.ZodArray<typeof CHANGE> }>> = {
   name: 'update-database',
+  capability: 'update_content',
   title: 'Change a database’s properties',
   description:
     'Change a database’s properties by name, up to 20 changes in order: {add: {name, type, …}}, {rename: {property, name}}, {change_type: {property, type, …}} (values are converted), {delete: "name"} (its values go), {add_options: {property, options}}, {sub_items: true|false}; `title` renames the database. Needs edit access. Deleting a property or changing its type changes every row: confirm with the user first. Answers the database as fetch does. / Türkçe: Veritabanının alanlarını adlarıyla ekler, yeniden adlandırır, türünü değiştirir, siler ya da seçenek ekler (en çok 20 değişiklik); silmeden ya da tür değiştirmeden önce kullanıcıya sorun.',
@@ -1011,6 +1026,7 @@ const updateDatabaseTool: ToolDef<z.ZodObject<{ id: typeof PAGE_ID; title: z.Zod
 
 const moveTool: ToolDef<z.ZodObject<{ ids: z.ZodArray<typeof PAGE_ID>; parent: typeof PARENT; after: typeof AFTER }>> = {
   name: 'move-pages',
+  capability: 'update_content',
   title: 'Move pages',
   description:
     'Move up to 3 pages (with everything under them) to a teamspace, your private section or under another page, in the order given. Needs full access on each page and edit on the target; a page never goes under its own child. Moving into your private section removes other people’s access to it: ask first. / Türkçe: En çok 3 sayfayı alt sayfalarıyla taşır; özel bölüme taşımak başkalarının erişimini kaldırır.',
@@ -1046,6 +1062,7 @@ const moveTool: ToolDef<z.ZodObject<{ ids: z.ZodArray<typeof PAGE_ID>; parent: t
 
 const trashTool: ToolDef<z.ZodObject<{ id: typeof PAGE_ID }>> = {
   name: 'trash-page',
+  capability: 'update_content',
   title: 'Move a page to the trash',
   description:
     'Move a page and everything under it to the trash (restorable for 30 days). Needs full access; a database row needs edit_content (a locked row: full) and takes its sub-items along. Always confirm with the user before calling, naming the page. / Türkçe: Sayfayı alt sayfalarıyla çöp kutusuna taşır (30 gün geri alınabilir); tam erişim gerekir, veritabanı satırı için içerik düzenleme yeter (kilitliyse tam erişim) ve alt öğeleri de gider; önce kullanıcıya sorun.',
@@ -1056,6 +1073,7 @@ const trashTool: ToolDef<z.ZodObject<{ id: typeof PAGE_ID }>> = {
 
 const restoreTool: ToolDef<z.ZodObject<{ id: typeof PAGE_ID }>> = {
   name: 'restore-page',
+  capability: 'update_content',
   title: 'Restore a page from the trash',
   description:
     'Bring a trashed page back where it was, with everything trashed with it (a row: its sub-items) and its permissions. Needs full access; a database row needs edit_content (a locked row: full). Its parent must not be in the trash. / Türkçe: Çöpteki sayfayı alt sayfaları (satırda alt öğeleri) ve izinleriyle eski yerine geri getirir; tam erişim gerekir, veritabanı satırı için içerik düzenleme yeter.',
@@ -1066,6 +1084,7 @@ const restoreTool: ToolDef<z.ZodObject<{ id: typeof PAGE_ID }>> = {
 
 const duplicateTool: ToolDef<z.ZodObject<{ id: typeof PAGE_ID }>> = {
   name: 'duplicate-page',
+  capability: 'insert_content',
   title: 'Duplicate a page',
   description:
     `Copy a page right after itself with the same title: its body, sub-pages, child databases with their rows, and files. A database copies as a database (two-way relations to other databases become one-way), a row as a row with its sub-items. Needs view on the page and the right to add a page next to it (edit on its parent; a row: edit_content on its database). At most ${DUPLICATE_MAX_PAGES} pages or rows and 20 MB of bodies per copy, ${DUPLICATES_PER_HOUR} copies an hour (and ${DUPLICATE_ROWS_PER_HOUR} rows written). rewrite_incomplete: some copied bodies still point at the original's sub-pages and files. / Türkçe: Sayfayı aynı başlıkla hemen yanına kopyalar (gövde, alt sayfalar, alt veritabanları satırlarıyla, dosyalar); veritabanı veritabanı, satır alt öğeleriyle satır olarak kopyalanır; en çok ${DUPLICATE_MAX_PAGES} sayfa ya da satır, saatte ${DUPLICATES_PER_HOUR} kopya (ve ${DUPLICATE_ROWS_PER_HOUR} satır yazma).`,
@@ -1080,6 +1099,7 @@ const duplicateTool: ToolDef<z.ZodObject<{ id: typeof PAGE_ID }>> = {
 
 const listTeamspacesTool: ToolDef<z.ZodObject<Record<string, never>>> = {
   name: 'list-teamspaces',
+  capability: 'read_content',
   title: 'List teamspaces',
   description:
     'The teamspaces you can see: open and closed ones, and private ones you belong to, with your role in each (owner, member or none). Guests have none. / Türkçe: Görebildiğiniz teamspace’ler ve rolünüz.',
@@ -1098,6 +1118,7 @@ const listTeamspacesTool: ToolDef<z.ZodObject<Record<string, never>>> = {
 
 const getTeamspaceTool: ToolDef<z.ZodObject<{ id: z.ZodString }>> = {
   name: 'get-teamspace',
+  capability: 'read_content',
   title: 'Open a teamspace',
   description:
     'A teamspace’s settings, members, default levels and its top-level pages you can see, in sidebar order. / Türkçe: Teamspace’in ayarları, üyeleri, varsayılan seviyeleri ve görebildiğiniz üst düzey sayfaları (sıralı).',
@@ -1123,6 +1144,7 @@ const getTeamspaceTool: ToolDef<z.ZodObject<{ id: z.ZodString }>> = {
 
 const getShareTool: ToolDef<z.ZodObject<{ id: typeof PAGE_ID }>> = {
   name: 'get-share',
+  capability: 'read_content',
   title: 'Who has access to a page',
   description:
     'Who can open a page and at which level: inherited or its own permissions, the grants (people, teamspace members/owners, everyone) and pending guest invites. Below full access you see only the grants that let you in. / Türkçe: Sayfaya kimlerin hangi seviyede eriştiğini gösterir.',
@@ -1133,6 +1155,7 @@ const getShareTool: ToolDef<z.ZodObject<{ id: typeof PAGE_ID }>> = {
 
 const shareTool: ToolDef<z.ZodObject<{ id: typeof PAGE_ID; principal: typeof PRINCIPAL; level: typeof LEVEL }>> = {
   name: 'share-page',
+  capability: 'update_content',
   title: 'Share a page',
   description:
     'Give a person, a teamspace’s members or owners, or everyone in the workspace a level on a page (none, view, comment, edit_content, edit, full). Needs full access. A private page is shared with people only. Inviting a new guest by an email with no account is done in the app, not here. Confirm with the user before sharing with someone new. / Türkçe: Sayfayı bir kişiyle, teamspace üyeleri/sahipleriyle ya da herkesle paylaşır; yeni kişiyle paylaşmadan önce kullanıcıya sorun.',
@@ -1146,6 +1169,7 @@ const shareTool: ToolDef<z.ZodObject<{ id: typeof PAGE_ID; principal: typeof PRI
 
 const unshareTool: ToolDef<z.ZodObject<{ id: typeof PAGE_ID; principal: typeof PRINCIPAL }>> = {
   name: 'unshare-page',
+  capability: 'update_content',
   title: 'Remove access to a page',
   description:
     'Remove one grant from a page (a person, "everyone", "tm:<teamspace>" or "to:<teamspace>"), as get-share lists them. Needs full access; you cannot remove your own full access. / Türkçe: Sayfadan bir erişimi kaldırır; tam erişim gerekir.',
@@ -1158,16 +1182,23 @@ const unshareTool: ToolDef<z.ZodObject<{ id: typeof PAGE_ID; principal: typeof P
 
 const listUsersTool: ToolDef<z.ZodObject<Record<string, never>>> = {
   name: 'list-users',
+  capability: 'read_user_info',
   title: 'List people',
   description:
     'The people of the workspace you may see (name, email, role), to share with or mention them. A guest sees only the people on pages shared with them. / Türkçe: Görebildiğiniz kişiler (ad, e-posta, rol).',
   inputSchema: z.object({}),
   annotations: { readOnlyHint: true },
-  run: async ({ db, me }) => JSON.parse(await usersJson(db, me)),
+  // Emails only with read_user_email (a token's user capability; sessions and OAuth hold it).
+  run: async ({ db, me }) => {
+    const out = JSON.parse(await usersJson(db, me)) as { users: Record<string, unknown>[] };
+    if (!hasCapability(me, 'read_user_email')) for (const u of out.users) delete u.email;
+    return out;
+  },
 };
 
 const getSelfTool: ToolDef<z.ZodObject<Record<string, never>>> = {
   name: 'get-self',
+  capability: 'read_content',
   title: 'Who am I',
   description:
     'The person this connection acts for (id, name, email, workspace role) and the connection’s name. Every tool runs with this person’s permissions. / Türkçe: Bağlantının kimin adına çalıştığını ve bağlantının adını verir.',
@@ -1219,6 +1250,7 @@ async function errorResult(e: HTTPException, extra: Record<string, unknown> = {}
 /** Runs one tool for `ctx.me` and turns refusals into error results (the SDK has validated `args`). */
 export async function runValidated(tool: ToolDef<z.ZodObject>, ctx: ToolCtx, args: unknown): Promise<ToolResult> {
   try {
+    requireCapability(ctx.me, tool.capability);
     return text(await tool.run(ctx, args as never));
   } catch (e) {
     if (e instanceof PropertiesConflict) return errorResult(e, { current_properties: e.properties, properties_edited_at: iso(e.editedAt) });

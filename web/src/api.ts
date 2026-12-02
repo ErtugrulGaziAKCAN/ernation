@@ -1,4 +1,4 @@
-import { deriveClientKey, newSalt, type CalcFunction, type SearchInput, type SearchResult, type Computed, type FType, type FullView, type RowLayout, type RowMove, type Schema, type ViewOp } from '@ernation/shared';
+import { deriveClientKey, newSalt, type CalcFunction, type Capability, type SearchInput, type SearchResult, type Computed, type FType, type FullView, type RowLayout, type RowMove, type Schema, type ViewOp } from '@ernation/shared';
 import { messages, serverError } from './i18n';
 import type { HistoryRow } from './history/storage';
 
@@ -72,7 +72,7 @@ export type ManagedPerson = Person & { disabled: boolean; pages: { id: string; t
 export type PendingInvite = {
   id: string; email: string; role: Role; page_id: string | null; page_title: string | null; level: Level | null; created_by: string | null; expires_at: number;
 };
-export type AccessToken = { id: string; label: string; created_at: number; last_used_at: number | null };
+export type AccessToken = { id: string; label: string; created_at: number; last_used_at: number | null; capabilities: Capability[] };
 /** An app connected through OAuth (the AI connector, Task 17): its self-chosen name and use. */
 export type ConnectedApp = { id: string; name: string; created_at: number; last_used_at: number | null };
 export type UserPatch = Partial<{ role: Role; disabled: boolean; name: string; avatar: string | null; prefs: { [K in keyof Prefs]: Prefs[K] | null } }>;
@@ -429,7 +429,7 @@ export const api = {
   patchWorkspace: (fields: Partial<Pick<Workspace, 'name' | 'icon' | 'signup_open' | 'max_file_mb'>>) => request<{ workspace: Workspace }>('PATCH', '/api/workspace', fields).then((r) => r.workspace),
   changePassword: (body: { current_key?: string; key: string; salt: string }) => request<{ ok: true }>('POST', '/auth/password', body),
   tokens: () => request<AccessToken[]>('GET', '/api/tokens'),
-  createToken: (label: string) => request<{ token: string; id: string }>('POST', '/api/tokens', { label }),
+  createToken: (label: string, capabilities: Capability[]) => request<{ token: string; id: string }>('POST', '/api/tokens', { label, capabilities }),
   revokeToken: (id: string) => request<{ ok: true }>('DELETE', `/api/tokens/${id}`),
   connections: () => request<ConnectedApp[]>('GET', '/api/connections'),
   revokeConnection: (id: string) => request<{ ok: true }>('DELETE', `/api/connections/${encodeURIComponent(id)}`),

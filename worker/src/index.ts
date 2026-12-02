@@ -5,7 +5,8 @@ import pkg from '../package.json';
 import { shares, teamspaces } from './acl/routes';
 import { auth } from './auth/routes';
 import { purgeDesktopHandoffs } from './auth/desktop';
-import { purgeAuthLeftovers } from './auth/session';
+import { sha256Hex } from './auth/crypto';
+import { bearerToken, OAUTH_BEARER, purgeAuthLeftovers } from './auth/session';
 import { tokens } from './auth/tokens';
 import type { AppEnv, Env } from './env';
 import { content } from './content/routes';
@@ -34,6 +35,8 @@ import { authorize, unexpectedPage } from './oauth/authorize';
 import { connections, purgeOldGrants } from './oauth/connections';
 import { providerFor } from './oauth/provider';
 import { purgeRegisterQuota, registerAllowed, registerRefused } from './oauth/register-cap';
+import { notionErrorResponse, v1NotFound } from './v1/errors';
+import { v1 } from './v1/routes';
 
 export { PageRoom } from './rooms/page-room';
 export { Files } from './files/files-do';
@@ -59,10 +62,11 @@ function unexpected(request: Request): Response {
   });
 }
 
-// Unknown /api and /auth routes answer in JSON like every other error there
-// (other paths are the web app's static files and never reach the Worker).
+// Unknown /api and /auth routes answer in JSON like every other error there, unknown /v1 routes
+// in Notion's error object (other paths are the web app's static files and never reach the Worker).
 app.notFound((c) => {
   const path = new URL(c.req.url).pathname;
+  if (path === '/v1' || path.startsWith('/v1/')) return v1NotFound();
   if (path.startsWith('/api/') || path.startsWith('/auth/')) return c.json(errorBody('not_found'), 404);
   return c.text('Not Found', 404);
 });
@@ -91,6 +95,7 @@ app.route('/api/files', files);
 app.route('/api/link-preview', linkPreview);
 app.route('/api/export', exportRoutes);
 app.route('/api', tree);
+app.route('/v1', v1);
 app.route('/', authorize);
 
 /**
@@ -113,8 +118,40 @@ async function handleFetch(request: Request, env: Env, ctx: ExecutionContext): P
   }
 }
 
+/** Paths whose agent callers are rate limited (spec §7 "İstek sınırı"). */
+const LIMITED = /^\/(?:v1|api|mcp)(?:\/|$)/;
+
+/**
+ * The rate-limit key of an agent's request (P7-R34/F27): an access token is keyed `t:` + the first
+ * 32 hex digits of its SHA-256 (the token itself never reaches the counter), an OAuth access token
+ * (`userId:grantId:secret`) by its `userId:grantId`. Web sessions and anonymous calls give null:
+ * they are not limited (sessions are people; sign-in has its own backoff).
+ */
+async function rateKey(request: Request, path: string): Promise<string | null> {
+  if (!LIMITED.test(path)) return null;
+  const header = request.headers.get('authorization');
+  if (header === null) return null;
+  const token = bearerToken(header);
+  if (token !== null) return `t:${(await sha256Hex(token)).slice(0, 32)}`;
+  if (!OAUTH_BEARER.test(header)) return null;
+  const [userId, grantId] = header.replace(/^\S+[\t ]+/, '').split(':');
+  return `${userId}:${grantId}`;
+}
+
+/** The 429 of a caller over its 180 calls a minute: Notion's error object on /v1, ErNation's JSON elsewhere. */
+function rateLimited(path: string): Response {
+  if (path === '/v1' || path.startsWith('/v1/')) return notionErrorResponse(429, 'rate_limited', undefined, { 'retry-after': '60' });
+  return new Response(JSON.stringify(errorBody('rate_limited')), {
+    status: 429,
+    headers: { 'content-type': 'application/json; charset=UTF-8', 'cache-control': 'no-store', 'retry-after': '60' },
+  });
+}
+
 async function serve(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
   const url = new URL(request.url);
+  // 180 calls a minute per access token or OAuth connection, before anything reads D1 (Workers Rate Limiting).
+  const key = await rateKey(request, url.pathname);
+  if (key !== null && !(await env.API_LIMIT.limit({ key })).success) return rateLimited(url.pathname);
   // Unauthenticated client registration spends KV writes: capped per address and per day first.
   if (url.pathname === '/register' && request.method === 'POST') {
     const verdict = await registerAllowed(env.DB, request.headers.get('cf-connecting-ip') ?? 'unknown');

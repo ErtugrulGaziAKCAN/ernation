@@ -132,7 +132,7 @@ describe('GET /api/rooms/:id refusals', () => {
     expect(counting.calls()).toBe(2);
     const recheck = countingDb(e.DB);
     const hash = await sha256Hex(/^ern_session=(.*)$/.exec(ali.cookie)![1]!);
-    expect(await checkRoomAccess(recheck.db, page, { kind: 'session', hash })).toEqual({ level: 'edit', trashed: false, template: false });
+    expect(await checkRoomAccess(recheck.db, page, { kind: 'session', hash })).toEqual({ level: 'edit', trashed: false, template: false, contentWrite: true });
     expect(recheck.calls()).toBe(1);
     console.log('room rows_read', JSON.stringify({ upgrade: counting.rowsRead(), recheck: recheck.rowsRead() }));
     // Measured 10 (session 3 + pageAccess 7) and 7 here; both grow only with the page's grants and the caller's teamspaces.
@@ -380,6 +380,33 @@ describe('rechecks of connections that only listen', () => {
     c.sendAwareness();
     await until(() => c.closed !== null, 3000, 'close');
     expect(c.closed!.code).toBe(4403);
+  });
+
+  it('a token without update_content reads the live page but writes nothing, also after a recheck (Plan 7 Task 1)', async () => {
+    const page = await pageFor([[ali, 'edit']]);
+    const minted = await SELF.fetch(`${ORIGIN}/api/tokens`, {
+      method: 'POST',
+      headers: { cookie: ali.cookie, 'content-type': 'application/json' },
+      body: JSON.stringify({ label: 'Salt okunur', capabilities: ['read_content'] }),
+    });
+    const { token } = (await minted.json()) as { token: string };
+    const writer = await open(page, ali);
+    const c = await connectRoom(page, { token });
+    await c.synced;
+    type(c, 'Salt okunur jeton');
+    await c.roundTrip();
+    expect(await roomText(page)).not.toContain('Salt okunur jeton');
+    await recheckAll(page);
+    c.sendAwareness();
+    await c.roundTrip();
+    type(c, 'Denetimden sonra');
+    await c.roundTrip();
+    expect(await roomText(page)).not.toContain('Denetimden sonra');
+    // It still reads what others write.
+    type(writer, 'Sahibin yazısı');
+    await until(() => docText(c.doc).includes('Sahibin yazısı'), 3000, 'the reader');
+    writer.close();
+    c.close();
   });
 
   it('an account set pending while connected is closed out', async () => {

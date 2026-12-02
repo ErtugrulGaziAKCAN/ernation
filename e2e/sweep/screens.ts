@@ -2399,6 +2399,9 @@ export const SCREENS: Screen[] = [
       const win = await settings(page, ctx, 'connections', 'settings-tokens');
       await expect(win.getByTestId('token-row')).toHaveCount(1);
       await expect(win.getByTestId('connected-app-row')).toHaveCount(1);
+      // The new token's capabilities (Plan 7 Task 1) and the listed token's summary.
+      await expect(win.getByTestId('token-capabilities').getByRole('checkbox')).toHaveCount(5);
+      await expect(win.getByTestId('token-row').getByTestId('token-caps')).toBeVisible();
     },
   },
   {

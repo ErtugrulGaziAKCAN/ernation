@@ -52,27 +52,32 @@ export function parseIdentity(value: unknown): RoomIdentity | null {
   return { uid: o.uid, name: o.name, write: o.write, credential: { kind: cred.kind, hash: cred.hash }, checkedAt: o.checkedAt };
 }
 
-/** The active, enabled user still proved by the credential (`me.id`): ?2 is its hash, ?3 now. */
+/**
+ * The active, enabled user still proved by the credential (`me.id`): ?2 is its hash, ?3 now.
+ * `me.w` says whether the credential may write page bodies at all: an access token only with
+ * its `update_content` capability (Plan 7 Task 1), the web session always.
+ */
 const CREDENTIAL_USER = {
-  session: `SELECT u.id FROM sessions s JOIN users u ON u.id = s.user_id
+  session: `SELECT u.id, 1 AS w FROM sessions s JOIN users u ON u.id = s.user_id
     WHERE s.token_hash = ?2 AND s.expires_at > ?3 AND u.disabled_at IS NULL AND u.status = 'active'`,
-  token: `SELECT u.id FROM api_tokens t JOIN users u ON u.id = t.user_id
+  token: `SELECT u.id, EXISTS (SELECT 1 FROM json_each(t.capabilities) WHERE value = 'update_content') AS w FROM api_tokens t JOIN users u ON u.id = t.user_id
     WHERE t.token_hash = ?2 AND t.revoked_at IS NULL AND u.disabled_at IS NULL AND u.status = 'active'`,
 } as const;
 
-export type RoomAccess = { level: Level; trashed: boolean; template: boolean };
+/** `contentWrite`: the credential may write page bodies (a token needs `update_content`); the level still decides. */
+export type RoomAccess = { level: Level; trashed: boolean; template: boolean; contentWrite: boolean };
 
 /** One credential's recheck statement: its user (`me`) joined to page ?1. */
 function accessStmt(db: D1Database, pageId: string, credential: RoomIdentity['credential'], now: number): D1PreparedStatement {
   const sql = `WITH me AS (${CREDENTIAL_USER[credential.kind]} LIMIT 1)
-    SELECT ${rankOnPageSql('p', 'me.id')} AS r, p.trashed_at, (p.template OR p.under_template) AS template FROM pages p, me WHERE p.id = ?1`;
+    SELECT ${rankOnPageSql('p', 'me.id')} AS r, p.trashed_at, (p.template OR p.under_template) AS template, me.w FROM pages p, me WHERE p.id = ?1`;
   // D1 refuses parameters a statement does not use: only the session form reads ?3.
   return credential.kind === 'session' ? db.prepare(sql).bind(pageId, credential.hash, now) : db.prepare(sql).bind(pageId, credential.hash);
 }
 
 function accessOf(res: D1Result | undefined): RoomAccess | null {
-  const row = res?.results[0] as { r: number; trashed_at: number | null; template?: number } | undefined;
-  return row ? { level: LEVELS[row.r] ?? 'none', trashed: row.trashed_at !== null, template: row.template === 1 } : null;
+  const row = res?.results[0] as { r: number; trashed_at: number | null; template?: number; w: number } | undefined;
+  return row ? { level: LEVELS[row.r] ?? 'none', trashed: row.trashed_at !== null, template: row.template === 1, contentWrite: row.w === 1 } : null;
 }
 
 /**

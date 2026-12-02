@@ -233,6 +233,23 @@ export const tr = {
     created: (d: string) => `Oluşturuldu: ${d}`,
     lastUsed: (d: string) => `Son kullanım: ${d}`,
     neverUsed: 'Hiç kullanılmadı',
+    // Erişim anahtarının yetenekleri (Notion'un adları ve gruplaması)
+    capabilities: 'Yetenekler',
+    capabilitiesHint: 'Anahtar yalnız seçtiğiniz işleri yapar; hiçbir zaman sizin izinlerinizin ötesine geçmez.',
+    capabilityGroups: { content: 'İçerik', comments: 'Yorumlar', users: 'Kullanıcı bilgisi' },
+    capabilityNames: {
+      read_content: 'İçerik okuma',
+      update_content: 'İçerik güncelleme',
+      insert_content: 'İçerik ekleme',
+      read_comments: 'Yorum okuma',
+      insert_comments: 'Yorum ekleme',
+    },
+    userInfo: { none: 'Yok', no_email: 'E-postasız', with_email: 'E-postalı' },
+    capabilitiesNone: 'En az bir yetenek seçin.',
+    capabilitiesAll: 'Tüm yetenekler',
+    capabilitiesReadOnly: 'Salt okunur',
+    capabilitiesUserInfo: 'Kullanıcı bilgisi',
+    capabilitiesUserEmail: 'Kullanıcı bilgisi (e-postalı)',
     // Bağlantılar → Bağlı uygulamalar (OAuth ile bağlanan AI uygulamaları)
     connectedApps: 'Bağlı uygulamalar',
     connectedAppsHint: 'Claude gibi uygulamalar ErNation’a “İzin ver” ile bağlanır ve sizin izinlerinizle çalışır. Kaldırdığınız uygulamanın erişimi hemen biter.',

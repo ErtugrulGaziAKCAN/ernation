@@ -62,6 +62,14 @@ export const ERRORS = {
   token_limit: 'En fazla {max} etkin erişim anahtarı olabilir.',
   token_not_found: 'Erişim anahtarı bulunamadı.',
   token_self_only: 'Bir erişim anahtarı yalnız kendini silebilir; diğerleri için oturum açın.',
+  capability_missing: 'Bu erişim anahtarının bu işlem için yeteneği yok ({capability}).',
+  invalid_capabilities: 'Yetenek listesi geçersiz.',
+  rate_limited: 'Çok fazla istek. Bir dakika sonra yeniden deneyin.',
+
+  // Notion-shaped REST API (/v1)
+  missing_version: 'Notion-Version başlığı gerekli.',
+  unsupported_version: 'Bu Notion-Version desteklenmiyor; 2025-09-03 ya da sonrası gerekli.',
+  invalid_request_url: 'Böyle bir API adresi yok.',
 
   // AI connections (MCP connector, OAuth)
   connector_only: 'Bu bağlantı yalnız AI bağlayıcısında (/mcp) geçerli.',

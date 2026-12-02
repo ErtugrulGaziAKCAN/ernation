@@ -249,6 +249,48 @@
   flex: 1;
   min-width: 0;
 }
+/* A new access token's capabilities (Notion's internal-integration form) */
+.settings-token-form {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.token-caps {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 32px;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  min-width: 0;
+}
+.token-caps legend {
+  margin-bottom: 2px;
+}
+.token-caps > .settings-row-hint,
+.token-caps > .form-error {
+  flex-basis: 100%;
+  margin: 0;
+}
+.token-caps-group {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+.token-caps-title {
+  font-weight: 500;
+}
+.token-caps-option {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  cursor: pointer;
+}
+.token-caps-option input {
+  margin: 0;
+  accent-color: var(--accent);
+}
 .settings-copy {
   display: flex;
   flex-direction: column;
