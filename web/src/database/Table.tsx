@@ -283,7 +283,13 @@ export function Table(props: {
     const p = pending.current;
     const b = body.current;
     if (!p || !b) return;
-    if (p.to === 'last' && (state.loadingMore || (limit === null && unloaded > 0 && items.at(-1)?.kind === 'placeholder'))) return;
+    if (p.to === 'last' && state.loadingMore) return;
+    if (p.to === 'last' && limit === null && unloaded > 0 && items.at(-1)?.kind === 'placeholder') {
+      // The last page is not held yet: a jump whose answer a notice's re-read made the store drop
+      // (it moved the list meanwhile) is asked again, as the window's own load (its backoff applies).
+      void store.jumpToEnd({ auto: true });
+      return;
+    }
     let at = -1;
     if (p.to === 'first') at = items.findIndex((i) => i.kind === 'row');
     else for (let i = items.length - 1; i >= 0 && at < 0; i--) if (items[i]!.kind === 'row') at = i;
