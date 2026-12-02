@@ -102,25 +102,59 @@ export const CHANGES_PAGE = 1000;
  * runs only when the log has moved past `since`. An idle poll, the common
  * case, reads the two meta rows and nothing else (a client whose epoch
  * differs refetches its tree from the epoch it gets back).
+ *
+ * `rows` (GET /api/changes?since=N&rows=1, Plan 7 Task 3, P7-R8/F1, P7-R9/F2;
+ * Atlas's sync): database writes leave meta.seq alone (P4-R83 I5), so this
+ * mode moves with the log's top (`MAX(seq)`, one primary-key row) instead and
+ * returns it as `seq`; an idle poll still reads two rows. Each entry the
+ * caller can read names its data source when they can see its database: a row
+ * page's entry gains `"ds"` (its database's `COALESCE(data_source_id,
+ * page_id)`), an entry whose page is a database (the aggregated `row`,
+ * `computed`, `schema` with view writes, `acl` of a share) `"ds"` and
+ * `"db": true`. An entry whose page or database the caller cannot see carries
+ * neither (its `page_id` is "" when the page is hidden). The join to
+ * `databases` runs only when the log has moved. The default mode (the web's
+ * tree sync) is unchanged.
  */
-export async function changesBody(db: D1Database, userId: string, since: number): Promise<string> {
+export async function changesBody(db: D1Database, userId: string, since: number, opts: { rows?: boolean } = {}): Promise<string> {
+  const rows = opts.rows === true;
   // The two meta rows are joined, not put in a CTE: reading a materialized CTE counts as rows read too.
-  const moved = 'CAST(s.value AS INTEGER) > ?2';
+  const top = rows ? 't.v' : 'CAST(s.value AS INTEGER)';
+  const moved = `${top} > ?2`;
+  const shown = `p.acl_id IN (SELECT acl_id FROM my_acl)`;
+  // rows=1: a row page's database (dp) and the database row of the entry's database (d).
+  const picked = rows
+    ? `SELECT c.seq, c.kind,
+              CASE WHEN ${shown} THEN c.page_id ELSE '' END AS page_id,
+              CASE WHEN NOT ${shown} THEN NULL
+                   WHEN p.kind = 'database' THEN COALESCE(d.data_source_id, p.id)
+                   WHEN p.kind = 'row' AND dp.acl_id IN (SELECT acl_id FROM my_acl) THEN COALESCE(d.data_source_id, dp.id) END AS ds,
+              ${shown} AND p.kind = 'database' AS isdb
+       FROM changes c LEFT JOIN pages p ON p.id = c.page_id
+         LEFT JOIN pages dp ON p.kind = 'row' AND dp.id = p.parent_id
+         LEFT JOIN databases d ON d.page_id = (CASE WHEN p.kind = 'database' THEN p.id ELSE dp.id END)`
+    : `SELECT c.seq, c.kind,
+              CASE WHEN ${shown} THEN c.page_id ELSE '' END AS page_id
+       FROM changes c LEFT JOIN pages p ON p.id = c.page_id`;
+  // A CASE drops the JSON subtype of its branches: json() gives it back, so the array holds objects.
+  const entry = rows
+    ? `json(CASE WHEN ds IS NULL THEN json_object('seq', seq, 'page_id', page_id, 'kind', kind)
+                 WHEN isdb THEN json_object('seq', seq, 'page_id', page_id, 'kind', kind, 'ds', ds, 'db', json('true'))
+                 ELSE json_object('seq', seq, 'page_id', page_id, 'kind', kind, 'ds', ds) END)`
+    : `json_object('seq', seq, 'page_id', page_id, 'kind', kind)`;
   const row = await db.prepare(
     `WITH my_acl AS MATERIALIZED (${myAclsSql('?1')}),
        mine(k) AS MATERIALIZED (SELECT acl_id FROM my_acl UNION SELECT k FROM (${myPrincipalsSql('?1')})),
        picked AS MATERIALIZED (
-         SELECT c.seq, c.kind,
-                CASE WHEN p.acl_id IN (SELECT acl_id FROM my_acl) THEN c.page_id ELSE '' END AS page_id
-         FROM changes c LEFT JOIN pages p ON p.id = c.page_id
+         ${picked}
          WHERE c.seq > ?2 AND c.acl_id IN (SELECT k FROM mine)
          ORDER BY c.seq LIMIT ?3)
-     SELECT e.value AS epoch, CAST(s.value AS INTEGER) AS top,
+     SELECT e.value AS epoch, ${top} AS top,
             CASE WHEN ${moved} THEN (SELECT COUNT(*) FROM picked) ELSE 0 END AS n,
             CASE WHEN ${moved} THEN (SELECT MAX(seq) FROM picked) END AS last,
-            CASE WHEN ${moved} THEN (SELECT json_group_array(json_object('seq', seq, 'page_id', page_id, 'kind', kind) ORDER BY seq) FROM picked)
+            CASE WHEN ${moved} THEN (SELECT json_group_array(${entry} ORDER BY seq) FROM picked)
                  ELSE '[]' END AS rows
-     FROM meta e, meta s WHERE e.key = 'epoch' AND s.key = 'seq'`,
+     FROM meta e, ${rows ? '(SELECT COALESCE(MAX(seq), 0) AS v FROM changes) t' : 'meta s'} WHERE e.key = 'epoch'${rows ? '' : ` AND s.key = 'seq'`}`,
   ).bind(userId, since, CHANGES_PAGE).first<{ epoch: string; top: number; n: number; last: number | null; rows: string }>();
   const r = row!;
   const more = r.n === CHANGES_PAGE;

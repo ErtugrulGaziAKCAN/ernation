@@ -1,0 +1,209 @@
+import { fromNotionPropertyInput, isObj, toNotionPage, toRichText, uuidOf, type NotionCtx, type PageMeta, type PropertyInput } from '@ernation/shared';
+import { Hono, type Context } from 'hono';
+import { checkLevel, pageAccess, rankOnPageSql, type PageAccess } from '../acl/acl';
+import { fail, jsonBody } from '../auth/http';
+import type { AuthUser } from '../auth/session';
+import { appendSubpages, relinkRestored } from '../content/content';
+import { dataSourceStmt, type AddressRow } from '../databases/address';
+import { unwrap } from '../databases/result';
+import { createDatabase } from '../databases/routes';
+import { callerOf, workspace } from '../databases/stub';
+import type { AppEnv } from '../env';
+import { patchPage, restorePage, trashPage } from '../pages/write';
+import { sendPageMeta } from '../rooms/page-room';
+import { v1Json, v1User } from './door';
+
+// /v1/databases (Plan 7 Task 3; spec §8): Notion's database object over ErNation's database page.
+// A database has exactly one data source (multiple sources are Aşama 2): its id is
+// `COALESCE(databases.data_source_id, page_id)` (P7-R14/F7), and every route that takes an id takes
+// either. The writes are the functions /api and MCP use (createDatabase, patchPage, trashPage,
+// restorePage, the DO's placement); the Worker parses only the database's own row.
+
+/** JSON bodies of the /v1 database and data source routes: at most 64 KB (as /api/databases). */
+export const V1_MAX_BODY = 65_536;
+
+/** A /v1 request body: JSON (no content type required: the bearer token is no ambient credential), at most 64 KB; none is `{}`. */
+export const v1Body = (c: Context<AppEnv>) => jsonBody(c, V1_MAX_BODY);
+
+/** A database's own row as `databaseRowStmt` reads it. */
+export type DatabaseRow = {
+  id: string; title: string; icon: string | null; cover: string | null; locked: number; trashed_at: number | null;
+  created_at: number; created_by: string; edited_at: number; edited_by: string; parent_kind: string; parent_id: string | null; space_kind: string;
+  schema: string; data_source_id: string | null; inline: number; parent_seen: number;
+};
+
+/** The database page and its `databases` row (?1 the database, ?2 the caller): `parent_seen` says whether the caller sees its parent page. */
+export function databaseRowStmt(db: D1Database, id: string, userId: string): D1PreparedStatement {
+  return db.prepare(
+    `SELECT p.id, p.title, p.icon, p.cover, p.locked, p.trashed_at, p.created_at, p.created_by, p.edited_at, p.edited_by, p.parent_kind, p.parent_id, p.space_kind,
+            d.schema, d.data_source_id, d.inline,
+            (p.parent_kind IN ('page', 'database') AND EXISTS (SELECT 1 FROM pages pp WHERE pp.id = p.parent_id AND ${rankOnPageSql('pp', '?2')} > 0)) AS parent_seen
+     FROM pages p JOIN databases d ON d.page_id = p.id WHERE p.id = ?1 AND p.kind = 'database'`,
+  ).bind(id, userId);
+}
+
+/**
+ * The database a /v1 id names (P7-R14/F7): a database id, or a data source id. One `pageAccess`
+ * batch reads the id's page with `dataSourceStmt` and `extras(id)` (statements over the database
+ * id), so a database id, or a data source id equal to it, costs one D1 call. A Notion data source
+ * id that differs from its database's id (Plan 8) costs one more access read of that database. A
+ * page the caller cannot see and a missing one are both 404 page_not_found; a visible page that is
+ * no database → 400 not_a_database. `extra` holds `extras`' results.
+ */
+export async function resolveDatabase(
+  c: Context<AppEnv>,
+  me: AuthUser,
+  raw: string,
+  extras: (dbId: string) => D1PreparedStatement[] = () => [],
+): Promise<{ id: string; access: PageAccess; extra: D1Result[] }> {
+  const id = uuidOf(raw) ?? fail(404, 'page_not_found');
+  const db = c.env.DB;
+  const first = await pageAccess(db, me, id, [dataSourceStmt(db, id, me.id), ...extras(id)]);
+  const direct = first.access !== null && first.access.level !== 'none' && first.access.page.kind === 'database';
+  const ds = first.extra[0]?.results[0] as AddressRow | undefined;
+  if (!direct && ds && ds.id !== id) {
+    const again = await pageAccess(db, me, ds.id, extras(ds.id));
+    return { id: ds.id, access: databaseLevel(again.access), extra: again.extra };
+  }
+  return { id, access: databaseLevel(first.access), extra: first.extra.slice(1) };
+}
+
+function databaseLevel(access: PageAccess | null): PageAccess {
+  const a = checkLevel(access, 'view');
+  if (a.page.kind !== 'database') fail(400, 'not_a_database');
+  return a;
+}
+
+/** What a Worker-built Notion object knows of its reader: `visible` names the pages they see. */
+export function workerNotionCtx(c: Context<AppEnv>, visible: (id: string) => boolean): NotionCtx {
+  return {
+    origin: new URL(c.req.url).origin, now: Date.now(), tz: c.env.WORKSPACE_TZ ?? 'UTC', lang: c.get('lang') ?? 'tr',
+    dataSourceOf: (id) => id, visible,
+  };
+}
+
+/** Plain text of a Notion rich text array (`plain_text`, else `text.content`); undefined when absent. */
+export function plainOf(v: unknown): string | undefined {
+  if (v === undefined || v === null) return undefined;
+  if (!Array.isArray(v)) fail(400, 'invalid_rich_text');
+  return v.map((t) => (isObj(t) && typeof t.plain_text === 'string' ? t.plain_text : isObj(t) && isObj(t.text) && typeof t.text.content === 'string' ? t.text.content : '')).join('');
+}
+
+/** A Notion icon or cover input as ErNation stores it: an emoji, or an external https address (`url:…`); null removes it. */
+function fileInput(v: unknown, emoji: boolean, code: 'invalid_icon' | 'invalid_cover'): string | null {
+  if (v === null) return null;
+  if (!isObj(v)) return fail(400, code);
+  if (emoji && v.type === 'emoji' && typeof v.emoji === 'string') return v.emoji;
+  if (v.type === 'external' && isObj(v.external) && typeof v.external.url === 'string') return `url:${v.external.url}`;
+  return fail(400, code);
+}
+
+/** Notion's database object (data_sources: its one data source) from its row. */
+export function databaseObject(c: Context<AppEnv>, row: DatabaseRow): Record<string, unknown> {
+  const meta: PageMeta = {
+    id: row.id, parent_kind: row.parent_kind, parent_id: row.parent_id, space_kind: row.space_kind, icon: row.icon, cover: row.cover,
+    locked: row.locked === 1, trashed_at: row.trashed_at, created_at: row.created_at, created_by: row.created_by, edited_at: row.edited_at,
+    edited_by: row.edited_by, title: row.title,
+  };
+  const ctx = workerNotionCtx(c, (id) => id === row.parent_id && row.parent_seen === 1);
+  const page = toNotionPage({ meta }, null, ctx);
+  return {
+    object: 'database',
+    id: row.id,
+    title: toRichText(row.title ? [{ type: 'text', text: row.title, styles: {} }] : [], ctx),
+    description: [],
+    icon: page.icon,
+    cover: page.cover,
+    parent: page.parent,
+    is_inline: row.inline === 1,
+    is_locked: row.locked === 1,
+    in_trash: page.in_trash,
+    archived: page.archived,
+    created_time: page.created_time,
+    last_edited_time: page.last_edited_time,
+    url: page.url,
+    data_sources: [{ id: row.data_source_id ?? row.id, name: row.title }],
+  };
+}
+
+/** The database object of `raw` as `me` sees it: one D1 call (two for a differing data source id). */
+async function databaseAnswer(c: Context<AppEnv>, me: AuthUser, raw: string): Promise<Response> {
+  const { extra } = await resolveDatabase(c, me, raw, (id) => [databaseRowStmt(c.env.DB, id, me.id)]);
+  const row = extra[0]?.results[0] as DatabaseRow | undefined;
+  if (!row) fail(404, 'page_not_found');
+  return c.json(databaseObject(c, row));
+}
+
+export const v1Databases = new Hono<AppEnv>();
+
+v1Databases.get('/:id', (c) => databaseAnswer(c, v1User(c, 'read_content'), c.req.param('id')));
+
+/**
+ * POST /v1/databases { parent: { type: 'page_id', page_id }, title?, icon?, is_inline?,
+ * initial_data_source: { properties } } (`insert_content`): a database under a page, as POST
+ * /api/databases makes it (a workspace parent → 400 invalid_request). The title property takes the
+ * name given there; relations, rollups and formulas go through PATCH /v1/data_sources/:id (Plan 4's
+ * rule). Its data source id is its own id (`data_source_id` stays NULL).
+ */
+v1Databases.post('/', async (c) => {
+  const me = v1User(c, 'insert_content');
+  const body = await v1Body(c);
+  const parent = body.parent;
+  if (!isObj(parent) || (parent.type !== undefined && parent.type !== 'page_id') || parent.page_id === undefined) fail(400, 'invalid_request');
+  const pageId = uuidOf(parent.page_id) ?? fail(404, 'page_not_found');
+  const source = isObj(body.initial_data_source) ? body.initial_data_source : {};
+  const props = source.properties ?? {};
+  if (!isObj(props)) fail(400, 'invalid_schema');
+  let titleName: string | undefined;
+  const properties: PropertyInput[] = [];
+  for (const [name, v] of Object.entries(props)) {
+    const r = fromNotionPropertyInput(name, v);
+    if (!r.ok) fail(400, r.code);
+    if (r.input.type !== 'title') properties.push(r.input);
+    else if (titleName === undefined) titleName = r.input.name;
+    else fail(400, 'invalid_schema');
+  }
+  const inline = body.is_inline ?? false;
+  if (typeof inline !== 'boolean') fail(400, 'invalid_request');
+  const { page } = await createDatabase(c.env.DB, me, {
+    parent: { kind: 'page', id: pageId },
+    title: plainOf(body.title) ?? '',
+    ...(body.icon !== undefined ? { icon: fileInput(body.icon, true, 'invalid_icon') } : {}),
+    inline,
+    properties,
+    ...(titleName !== undefined ? { title_name: titleName } : {}),
+  });
+  if (!page) fail(404, 'page_not_found');
+  // As POST /api/databases: the parent's body gets the database's block after the response.
+  c.executionCtx.waitUntil(appendSubpages(c.env, pageId, [{ id: page.id, title: page.title, inline }], me.id));
+  return databaseAnswer(c, me, page.id);
+});
+
+/**
+ * PATCH /v1/databases/:id { title?, icon?, cover?, is_locked?, is_inline?, in_trash? | archived? }
+ * (`update_content`): the database page's title, icon, cover and lock (patchPage: `edit`, a lock
+ * `full`), its placement (the DO, as POST /api/databases/:id/placement), its trash (trashPage /
+ * restorePage, `full`). Answers the database object.
+ */
+v1Databases.patch('/:id', async (c) => {
+  const me = v1User(c, 'update_content');
+  const body = await v1Body(c);
+  const { id } = await resolveDatabase(c, me, c.req.param('id'));
+  const db = c.env.DB;
+  const trash = body.in_trash ?? body.archived;
+  if (trash !== undefined && typeof trash !== 'boolean') fail(400, 'invalid_request');
+  if (trash === false) await restorePage(db, me, id, (p) => c.executionCtx.waitUntil(relinkRestored(c.env, p, me.id)), c.env);
+  const patch: Record<string, unknown> = {};
+  const title = plainOf(body.title);
+  if (title !== undefined) patch.title = title;
+  if (body.icon !== undefined) patch.icon = fileInput(body.icon, true, 'invalid_icon');
+  if (body.cover !== undefined) patch.cover = fileInput(body.cover, false, 'invalid_cover');
+  if (body.is_locked !== undefined) patch.locked = body.is_locked;
+  if (Object.keys(patch).length > 0) await patchPage(db, me, id, patch, (meta) => c.executionCtx.waitUntil(sendPageMeta(c.env, id, meta)));
+  if (body.is_inline !== undefined) {
+    if (typeof body.is_inline !== 'boolean') fail(400, 'invalid_request');
+    unwrap(await workspace(c.env).inline(callerOf(me), id, body.is_inline));
+  }
+  if (trash === true) await trashPage(db, me, id, c.env);
+  return databaseAnswer(c, me, id);
+});

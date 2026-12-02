@@ -5,7 +5,7 @@ import type { Env } from '../env';
 import { DbCacheStore, type DbCache, type Ensured } from './cache';
 import { Computer, FORMULA_CALL_STEPS, workspaceZone } from './compute';
 import { acceptLive, expireLive, liveMaxMs, nextExpiry, notify } from './live';
-import { actorView, exportRows, presentAgentRows, presentRows, queryRows, readRows } from './query';
+import { actorView, exportRows, presentAgentRows, presentRows, propertyItems, queryRows, readRows } from './query';
 import { ok, refuse, type DbResult } from './result';
 import { countWrites, hourFreeAt } from './count-writes';
 import { createRows, reconcile, writeValues, type AgentWrite, type RowsCtx } from './rows';
@@ -818,6 +818,8 @@ export class Workspace extends DurableObject {
   /**
    * POST /api/databases/:id/query (query.ts): the rows the reader can see, filtered, sorted,
    * grouped and paged. `access.level`: the reader's level on the database (the Worker checked it).
+   * With `format: 'notion'` (POST /v1/data_sources/:id/query, Plan 7 Task 3): Notion's list of page
+   * objects, flat, with a keyset cursor (query.ts `notionList`).
    */
   query(by: Caller, dbId: string, input: unknown, access: { level: Level }): Promise<DbResult<string>> {
     return this.lock(async () => {
@@ -855,6 +857,23 @@ export class Workspace extends DurableObject {
       const r = await readRows(ctx, by, ids, opts);
       const list = Array.isArray(ids) ? ids.filter((id): id is string => typeof id === 'string') : [];
       this.cache.trim(this.cache.component(list.flatMap((id) => this.cache.findRow(id)?.db.id ?? [])));
+      this.announce(ctx);
+      return r;
+    });
+  }
+
+  /**
+   * GET /v1/pages/:id/properties/:propId (query.ts `propertyItems`, Plan 7 Task 3): one property of a
+   * row as the reader sees it, Notion's property items (paged for title, rich_text, people and
+   * relation). The DO checks the reader's access to the row itself. `origin` and `lang`: the
+   * request's, for file addresses and the hidden-page label.
+   */
+  propertyItems(by: Caller, rowId: string, propId: string, opts: { cursor?: string; page_size?: number; origin?: string; lang?: 'tr' | 'en' }): Promise<DbResult<string>> {
+    return this.lock(async () => {
+      const ctx = this.rowsCtx();
+      const r = await propertyItems(ctx, by, rowId, propId, opts);
+      const db = this.cache.findRow(rowId)?.db.id;
+      this.cache.trim(this.cache.component(db ? [db] : []));
       this.announce(ctx);
       return r;
     });

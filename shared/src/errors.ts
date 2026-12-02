@@ -70,6 +70,7 @@ export const ERRORS = {
   missing_version: 'Notion-Version başlığı gerekli.',
   unsupported_version: 'Bu Notion-Version desteklenmiyor; 2025-09-03 ya da sonrası gerekli.',
   invalid_request_url: 'Böyle bir API adresi yok.',
+  single_data_source: "Bir veritabanında tek veri kaynağı olabilir (birden çok kaynak Aşama 2'de).",
 
   // AI connections (MCP connector, OAuth)
   connector_only: 'Bu bağlantı yalnız AI bağlayıcısında (/mcp) geçerli.',

@@ -1,7 +1,9 @@
-import { env } from 'cloudflare:test';
+import { createExecutionContext, env, waitOnExecutionContext } from 'cloudflare:test';
 import { beforeAll, describe, expect, it } from 'vitest';
 import { bumpSeq, insertChangesSql } from '../src/changes';
-import { bootstrapOwner, createTeamspace, newUser, send, type Who } from './helpers';
+import worker from '../src/index';
+import { dbHelpers, ops, pid, rows } from './db-helpers';
+import { bootstrapOwner, countingDb, createTeamspace, newUser, ORIGIN, send, type Who } from './helpers';
 
 let owner: Who;
 let alice: Who;
@@ -232,5 +234,94 @@ describe('change log', () => {
       expect(r.changes.length, who.id).toBeGreaterThan(0);
       expect(r.text).not.toContain(shared);
     }
+  });
+});
+
+describe('the database-aware poll (rows=1, P7-R8/F1, P7-R9/F2)', () => {
+  type Entry = Change & { ds?: string; db?: boolean };
+  const logTop = async () => Number(await env.DB.prepare('SELECT COALESCE(MAX(seq), 0) AS s FROM changes').first('s'));
+  async function poll(who: Who, since: number, rowsMode: boolean): Promise<Changes & { changes: Entry[]; text: string }> {
+    const r = await api(who, 'GET', `/api/changes?since=${since}${rowsMode ? '&rows=1' : ''}`);
+    expect(r.status, r.text).toBe(200);
+    return { ...(r.body as Changes), text: r.text } as Changes & { changes: Entry[]; text: string };
+  }
+  /** Rows read by one poll through the real Worker (the session lookup included). */
+  async function readsOf(who: Who, path: string) {
+    const counting = countingDb(env.DB);
+    const ctx = createExecutionContext();
+    const res = await worker.fetch(new Request(ORIGIN + path, { headers: { cookie: who.cookie } }), { ...env, DB: counting.db } as never, ctx);
+    await waitOnExecutionContext(ctx);
+    expect(res.status).toBe(200);
+    return { rows: counting.rowsRead(), body: (await res.json()) as Changes };
+  }
+  const fixtures = dbHelpers(() => ({ owner, teamspace: ts }));
+
+  it('a value write appears in the rows=1 poll (with ds) and not in the default poll', async () => {
+    const db = await fixtures.newDb(owner, 'Yoklanan', [{ name: 'Puan', type: 'number' }], [[alice, 'edit']]);
+    const [row] = await rows(owner, db.id, [{ title: 'Satır' }]);
+    const since = await logTop();
+    const metaSince = await top();
+    const w = await send('PATCH', `/api/pages/${row.id}/properties`, owner, { values: { [pid(db.schema, 'Puan')]: 3 } });
+    expect(w.status).toBe(200);
+    expect((await poll(alice, metaSince, false)).changes).toEqual([]);
+    const r = await poll(alice, since, true);
+    expect(r.changes).toEqual([{ seq: expect.any(Number), page_id: row.id, kind: 'row', ds: db.id }]);
+    expect(r.seq).toBe(await logTop());
+    // Polling again from there is idle.
+    expect((await poll(alice, r.seq, true)).changes).toEqual([]);
+  });
+
+  it('an idle rows=1 poll reads ≤ 6 rows; the default idle poll still reads 5 rows', async () => {
+    const idle = await readsOf(alice, `/api/changes?since=${await logTop()}&rows=1`);
+    expect(idle.body.changes).toEqual([]);
+    expect(idle.rows).toBeLessThanOrEqual(6);
+    const plain = await readsOf(alice, `/api/changes?since=${await top()}`);
+    expect(plain.body.changes).toEqual([]);
+    expect(plain.rows).toBeLessThanOrEqual(5);
+  });
+
+  it('a database share logs entries with ds and db true: on the database, never one per row', async () => {
+    const db = await fixtures.newDb(owner, 'Paylaşılan veritabanı');
+    await rows(owner, db.id, [{ title: 'Bir' }, { title: 'İki' }, { title: 'Üç' }]);
+    const since = await logTop();
+    await ok(api(owner, 'PUT', `/api/pages/${db.id}/share`, { principal: `u:${carol.id}`, level: 'view' }));
+    const r = await poll(carol, since, true);
+    expect(r.changes.length).toBeGreaterThan(0);
+    // The share's aggregated row entry and its acl entries: each names the database, with ds and db.
+    for (const c of r.changes) expect(c).toEqual({ seq: expect.any(Number), page_id: db.id, kind: expect.stringMatching(/^(acl|row)$/), ds: db.id, db: true });
+    expect(r.changes.map((c) => c.kind)).toContain('acl');
+  });
+
+  it('a computed-only change and a view edit log entries with ds and db true', async () => {
+    const proj = await fixtures.newDb(owner, 'Kaynak projeler', [{ name: 'Bütçe', type: 'number' }], [[alice, 'edit']]);
+    const task = await fixtures.newDb(owner, 'Toplayan görevler', [], [[alice, 'edit']]);
+    const s1 = await ops(owner, task.id, [{ op: 'add', property: { name: 'Proje', type: 'relation', config: { target: proj.id } } }]);
+    await ops(owner, task.id, [{ op: 'add', property: { name: 'Toplam', type: 'rollup', config: { relation: pid(s1, 'Proje'), target: pid(proj.schema, 'Bütçe'), function: 'sum' } } }]);
+    const [p] = await rows(owner, proj.id, [{ title: 'P', values: { [pid(proj.schema, 'Bütçe')]: 5 } }]);
+    await rows(owner, task.id, [{ title: 'G', values: { [pid(s1, 'Proje')]: [p.id] } }]);
+    let since = await logTop();
+    await ok(api(owner, 'PATCH', `/api/pages/${p.id}/properties`, { values: { [pid(proj.schema, 'Bütçe')]: 9 } }));
+    let r = await poll(alice, since, true);
+    expect(r.changes).toContainEqual({ seq: expect.any(Number), page_id: task.id, kind: 'computed', ds: task.id, db: true });
+    expect(r.changes).toContainEqual({ seq: expect.any(Number), page_id: p.id, kind: 'row', ds: proj.id });
+    since = await logTop();
+    const views = (await (await send('GET', `/api/databases/${task.id}`, owner)).json()) as { database: { views: { id: string }[] } };
+    await ok(api(owner, 'PATCH', `/api/databases/${task.id}/views`, { ops: [{ op: 'update', id: views.database.views[0]!.id, patch: { name: 'Tablo' } }] }));
+    r = await poll(alice, since, true);
+    expect(r.changes).toEqual([{ seq: expect.any(Number), page_id: task.id, kind: 'schema', ds: task.id, db: true }]);
+  });
+
+  it('a row whose database is hidden carries no ds in the rows=1 poll', async () => {
+    const db = await fixtures.newDb(owner, 'Gizli tablo', [{ name: 'Puan', type: 'number' }]);
+    const [row] = await rows(owner, db.id, [{ title: 'Paylaşılan satır' }]);
+    await env.DB.batch([
+      env.DB.prepare(`UPDATE pages SET acl_id = 'c:' || id, perm_custom = 1 WHERE id = ?1`).bind(row.id),
+      env.DB.prepare('INSERT INTO acl_grants (acl_id, principal, level) VALUES (?, ?, ?), (?, ?, ?)').bind(`c:${row.id}`, `u:${owner.id}`, 'full', `c:${row.id}`, `u:${carol.id}`, 'edit'),
+    ]);
+    const since = await logTop();
+    await ok(api(owner, 'PATCH', `/api/pages/${row.id}/properties`, { values: { [pid(db.schema, 'Puan')]: 1 } }));
+    const r = await poll(carol, since, true);
+    expect(r.changes).toEqual([{ seq: expect.any(Number), page_id: row.id, kind: 'row' }]);
+    expect(r.text).not.toContain(db.id);
   });
 });

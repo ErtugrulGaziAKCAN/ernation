@@ -3,6 +3,7 @@ import {
   type Capability,
   MAX_MARKDOWN_CHARS,
   pageIdOf,
+  parseRef,
   PROPERTY_TYPES,
   randomId,
   ROLLUP_FUNCTIONS,
@@ -25,7 +26,7 @@ import type { Env } from '../env';
 import { createDatabase } from '../databases/routes';
 import { unwrap, type DbResult } from '../databases/result';
 import { LINKED_TYPES, MAX_SCHEMA_OPS, type View } from '../databases/schema-ops';
-import { addressesStmt, addressOf, type AddressRow } from '../databases/address';
+import { addressesStmt, addressOf, dataSourceStmt, type AddressRow } from '../databases/address';
 import { callerOf, workspace } from '../databases/stub';
 import { createPages, MAX_CREATE, movePage, patchPage, requireLive, restorePage, trashPage, type PageMetaOut } from '../pages/write';
 import { appendCopyBlock, DUPLICATE_MAX_PAGES, DUPLICATE_ROWS_PER_HOUR, DUPLICATES_PER_HOUR, type DuplicateAnswer } from '../pages/duplicate';
@@ -98,31 +99,69 @@ const MAX_TOP_PAGES = 100;
 const pageUrl = (origin: string, id: string) => `${origin}/p/${id}`;
 
 const ID_IN = /[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}/;
-/** A page id written directly: dashed (anywhere in the text, as in an ErNation link) or Notion's 32 hex digits. */
+/**
+ * A page id written directly: an id (dashed or Notion's 32 hex digits), a notion.so or notion.site
+ * link (its page, not a `?v=` view; Task 2's `parseRef`), an ErNation link, or a dashed id anywhere
+ * in the text.
+ */
 function directId(v: string): string | null {
+  const r = parseRef(v);
+  if (r?.kind === 'id' && !COLLECTION.test(v.trim())) return r.id;
   const m = ID_IN.exec(v.trim());
   const id = m ? m[0].toLowerCase() : pageIdOf(v);
   return id && UUID.test(id) ? id : null;
+}
+
+/** `collection://<id>`: a Notion data source id as the skill writes it (P7-R14/F7). */
+const COLLECTION = /^collection:\/\//i;
+/** The data source id of a `collection://` argument; null for anything else. */
+function collectionId(v: string): string | null {
+  if (!COLLECTION.test(v.trim())) return null;
+  const r = parseRef(v);
+  return r?.kind === 'id' ? r.id : null;
 }
 
 /** Page ids from a call's arguments: `get(v)` gives the id of `v`, or fails as page_not_found. */
 type Ids = (v: string) => string;
 
 /**
- * Resolves page arguments: ids and links directly, row addresses (`GOREV-12`) all in one D1 call
- * (address.ts, as GET /api/resolve: a row the caller cannot see is not found). Anything else is
- * not found when it is used.
+ * Resolves page arguments: ids and links directly, row addresses (`GOREV-12`) and `collection://`
+ * data source ids (`databases.data_source_id`, Plan 7 Task 3) all in one D1 call (address.ts, as
+ * GET /api/resolve: a row or database the caller cannot see is not found). A `collection://` id that
+ * names no data source is its database's own id (the column is NULL for databases made here). A
+ * direct id that misses as a page is looked up as a data source by the tools that open it
+ * (`accessOrDataSource`). Anything else is not found when it is used.
  */
 async function resolveIds(ctx: { db: D1Database; me: AuthUser }, raws: (string | null | undefined)[]): Promise<Ids> {
-  const addresses = raws.flatMap((v) => (typeof v === 'string' && !directId(v) ? (addressOf(v) ?? []) : []));
+  const given = raws.filter((v): v is string => typeof v === 'string');
+  const sources = given.flatMap((v) => collectionId(v) ?? []);
+  const addresses = given.flatMap((v) => (!collectionId(v) && !directId(v) ? (addressOf(v) ?? []) : []));
   const found = new Map<string, string>();
-  if (addresses.length > 0) for (const r of (await addressesStmt(ctx.db, addresses, ctx.me.id).all<AddressRow>()).results) found.set(r.a, r.id);
+  if (addresses.length > 0 || sources.length > 0) {
+    for (const r of (await addressesStmt(ctx.db, addresses, ctx.me.id, sources).all<AddressRow>()).results) found.set(r.a, r.id);
+  }
   return (v) => {
+    const ds = collectionId(v);
+    if (ds) return found.get(ds) ?? ds;
     const id = directId(v);
     if (id) return id;
     const a = addressOf(v);
     return (a && found.get(a)) || fail(404, 'page_not_found');
   };
+}
+
+/**
+ * `pageAccess` of a tool's page argument `id` with `extras(id)` in its batch. An id that names no
+ * page the caller can see may be a Notion data source id (Plan 8 keeps them; P7-R14/F7): only then
+ * one `dataSourceStmt` lookup, and the access read again for the database it names. `id` is the
+ * page the answer is about.
+ */
+async function accessOrDataSource(ctx: { db: D1Database; me: AuthUser }, id: string, extras: (id: string) => D1PreparedStatement[]) {
+  const first = await pageAccess(ctx.db, ctx.me, id, extras(id));
+  if (first.access && first.access.level !== 'none') return { id, ...first };
+  const ds = await dataSourceStmt(ctx.db, id, ctx.me.id).first<AddressRow>();
+  if (!ds || ds.id === id) return { id, ...first };
+  return { id: ds.id, ...(await pageAccess(ctx.db, ctx.me, ds.id, extras(ds.id))) };
 }
 
 /** One page argument (see resolveIds). */
@@ -400,21 +439,24 @@ const fetchTool: ToolDef<z.ZodObject<{ id: typeof PAGE_ID; content_offset: z.Zod
   annotations: { readOnlyHint: true },
   async run(ctx, args) {
     const { db, me, origin } = ctx;
-    const id = await pageId(ctx, args.id);
     const offset = args.content_offset ?? 0;
     const seen = `(a.trashed_at IS NULL AND ${rankOnPageSql('a', '?2')} > 0)`;
-    const crumbs = db.prepare(
-      `WITH RECURSIVE up(id, depth) AS (
-         SELECT parent_id, 1 FROM pages WHERE id = ?1 AND parent_kind IN ('page', 'database')
-         UNION ALL
-         SELECT a.parent_id, up.depth + 1 FROM up JOIN pages a ON a.id = up.id WHERE a.parent_kind IN ('page', 'database') AND up.depth < 64)
-       SELECT CASE WHEN s.seen THEN s.id END AS id, CASE WHEN s.seen THEN s.title END AS title, CASE WHEN s.seen THEN s.icon END AS icon, s.depth, s.seen
-       FROM (SELECT a.id, a.title, a.icon, up.depth, ${seen} AS seen FROM up JOIN pages a ON a.id = up.id) s ORDER BY s.depth`,
-    ).bind(id, me.id);
-    // A database's children are its rows: read with query, not listed here (the constant NOT EXISTS skips the walk).
-    const children = db.prepare(visibleChildrenSql(`c.parent_id = ?1 AND NOT EXISTS (SELECT 1 FROM databases WHERE page_id = ?1)`, MAX_CHILDREN + 1)).bind(id, me.id);
-    const describe = db.prepare(describeSql('rollups')).bind(id, me.id);
-    const { access, extra } = await pageAccess(db, me, id, [crumbs, children, contentWindowStmt(db, id, offset, FETCH_PART_CHARS + FETCH_LOOKAHEAD), describe]);
+    const statements = (id: string) => [
+      db.prepare(
+        `WITH RECURSIVE up(id, depth) AS (
+           SELECT parent_id, 1 FROM pages WHERE id = ?1 AND parent_kind IN ('page', 'database')
+           UNION ALL
+           SELECT a.parent_id, up.depth + 1 FROM up JOIN pages a ON a.id = up.id WHERE a.parent_kind IN ('page', 'database') AND up.depth < 64)
+         SELECT CASE WHEN s.seen THEN s.id END AS id, CASE WHEN s.seen THEN s.title END AS title, CASE WHEN s.seen THEN s.icon END AS icon, s.depth, s.seen
+         FROM (SELECT a.id, a.title, a.icon, up.depth, ${seen} AS seen FROM up JOIN pages a ON a.id = up.id) s ORDER BY s.depth`,
+      ).bind(id, me.id),
+      // A database's children are its rows: read with query, not listed here (the constant NOT EXISTS skips the walk).
+      db.prepare(visibleChildrenSql(`c.parent_id = ?1 AND NOT EXISTS (SELECT 1 FROM databases WHERE page_id = ?1)`, MAX_CHILDREN + 1)).bind(id, me.id),
+      contentWindowStmt(db, id, offset, FETCH_PART_CHARS + FETCH_LOOKAHEAD),
+      db.prepare(describeSql('rollups')).bind(id, me.id),
+    ];
+    // A direct id that names no page may be a data source id: then its database (P7-R14/F7).
+    const { id, access, extra } = await accessOrDataSource(ctx, await pageId(ctx, args.id), statements);
     if (!access || access.level === 'none' || access.page.trashed_at !== null) fail(404, 'page_not_found');
     const { page, level, principals } = access;
     // Parents the caller can see, nearest first, stopping at the first hidden one (its title never leaves D1).
@@ -674,13 +716,13 @@ const queryTool: ToolDef<z.ZodObject<{
   }),
   annotations: { readOnlyHint: true },
   async run(ctx, args) {
-    const id = await pageId(ctx, args.database);
     // A view by id or name, looked up by D1 in the access batch (the Worker never reads the views).
-    const viewStmt =
+    const viewStmt = (id: string) =>
       args.view === undefined
         ? []
         : [ctx.db.prepare(`SELECT v.value ->> '$.id' AS id FROM databases d, json_each(d.views) v WHERE d.page_id = ?1 AND (v.value ->> '$.id' = ?2 OR v.value ->> '$.name' = ?2) LIMIT 1`).bind(id, args.view)];
-    const { access, extra } = await pageAccess(ctx.db, ctx.me, id, viewStmt);
+    // A direct id that names no page may be a data source id: then its database (P7-R14/F7).
+    const { id, access, extra } = await accessOrDataSource(ctx, await pageId(ctx, args.database), viewStmt);
     const { page, level } = requireLive(access, 'view');
     if (page.kind !== 'database') fail(400, 'not_a_database');
     const viewId = args.view === undefined ? undefined : ((extra[0]?.results[0] as { id: string } | undefined)?.id ?? fail(400, 'invalid_request'));

@@ -214,6 +214,46 @@ describe('D1 rows of database queries (Plan 4 Task 7, spec §12)', () => {
     expect(counting.rowsRead()).toBeLessThanOrEqual(20);
   });
 
+  it('a warm /v1 query of 100 rows by database id reads ≤ 35 rows and is 2 D1 calls + 1 DO call in the Worker (Plan 7 Task 3)', async () => {
+    const res0 = await send('POST', '/api/tokens', member, { label: 'Atlas', capabilities: ['read_content'] });
+    const token = ((await res0.json()) as { token: string }).token;
+    const body = JSON.stringify({ page_size: 100, sorts: [{ timestamp: 'last_edited_time', direction: 'ascending' }] });
+    const v1 = (e: Record<string, unknown>) =>
+      worker.fetch(
+        new Request(`${ORIGIN}/v1/data_sources/${database}/query`, {
+          method: 'POST', headers: { authorization: `Bearer ${token}`, 'notion-version': '2025-09-03', 'content-type': 'application/json' }, body,
+        }),
+        e as never,
+        createExecutionContext(),
+      );
+    // Warm the DO first.
+    expect((await v1({ ...env })).status).toBe(200);
+    const counting = countingDb(env.DB);
+    let doCalls = 0;
+    const real = env.WORKSPACE;
+    const ns = {
+      idFromName: (n: string) => real.idFromName(n),
+      get: (id: DurableObjectId) => {
+        const stub = real.get(id);
+        return new Proxy(stub, { get: (t, k) => (typeof (t as any)[k] === 'function' ? (...a: unknown[]) => (doCalls++, (t as any)[k](...a)) : (t as any)[k]) });
+      },
+    };
+    const res = await v1({ ...env, DB: counting.db, WORKSPACE: ns });
+    const out = (await res.json()) as { results: unknown[]; has_more: boolean; next_cursor: string | null };
+    expect(res.status).toBe(200);
+    expect(out.results).toHaveLength(100);
+    expect(out.has_more).toBe(true);
+    expect(counting.calls()).toBe(2);
+    expect(doCalls).toBe(1);
+    // Measured (spec §12): the token lookup and pageAccess with the data source lookup.
+    expect(counting.rowsRead()).toBeLessThanOrEqual(35);
+    // The DO's side of a warm Notion-shaped query: the version row and the database page, as a web query.
+    const warm = await inDo((inst) => inst.query({ id: member.id, role: member.role }, database, { format: 'notion', page_size: 100, origin: ORIGIN, lang: 'tr' }, { level: 'edit' }));
+    expect(warm.value.ok).toBe(true);
+    expect(warm.read).toBeLessThanOrEqual(30);
+    expect(warm.calls).toBe(1);
+  });
+
   it('database writes leave the polled sequence alone: the next poll stays idle; a tree change brings their rows along (P4-R83 I5)', async () => {
     const since = await top();
     const row = (await env.DB.prepare(`SELECT id FROM pages WHERE parent_id = ? AND kind = 'row' AND trashed_at IS NULL LIMIT 1`).bind(database).first<string>('id'))!;
