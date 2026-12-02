@@ -112,6 +112,14 @@ export const en: Messages = {
     token_limit: 'You can have at most {max} active access tokens.',
     token_not_found: 'Access token not found.',
     token_self_only: 'An access token can only delete itself; log in for the others.',
+    capability_missing: 'This access token lacks the capability for this action ({capability}).',
+    invalid_capabilities: 'The capability list is invalid.',
+    rate_limited: 'Too many requests. Try again in a minute.',
+
+    // Notion-shaped REST API (/v1)
+    missing_version: 'The Notion-Version header is required.',
+    unsupported_version: 'This Notion-Version is not supported; 2025-09-03 or later is required.',
+    invalid_request_url: 'There is no such API address.',
 
     // AI connections (MCP connector, OAuth)
     connector_only: 'This connection only works in the AI connector (/mcp).',
@@ -449,6 +457,23 @@ export const en: Messages = {
     created: (d: string) => `Created: ${d}`,
     lastUsed: (d: string) => `Last used: ${d}`,
     neverUsed: 'Never used',
+    // Access token capabilities (Notion's names and grouping)
+    capabilities: 'Capabilities',
+    capabilitiesHint: 'The token does only what you select, and never more than your own permissions allow.',
+    capabilityGroups: { content: 'Content', comments: 'Comments', users: 'User information' },
+    capabilityNames: {
+      read_content: 'Read content',
+      update_content: 'Update content',
+      insert_content: 'Insert content',
+      read_comments: 'Read comments',
+      insert_comments: 'Insert comments',
+    },
+    userInfo: { none: 'None', no_email: 'Without email', with_email: 'With email' },
+    capabilitiesNone: 'Choose at least one capability.',
+    capabilitiesAll: 'All capabilities',
+    capabilitiesReadOnly: 'Read-only',
+    capabilitiesUserInfo: 'User information',
+    capabilitiesUserEmail: 'User information (with email)',
     // Connections → Connected apps (AI apps connected through OAuth)
     connectedApps: 'Connected apps',
     connectedAppsHint: 'Apps like Claude connect to ErNation when you choose “Allow” and work with your permissions. Removing an app ends its access at once.',

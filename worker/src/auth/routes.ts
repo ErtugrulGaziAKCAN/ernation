@@ -9,7 +9,7 @@ import { isPendingEmail } from '../users/signups';
 import { createInvite, createReset, inviteUrl, joinInvite, PAGE_LEVELS } from './invites';
 import { createPendingUser } from './signup';
 import { checkLogin, clearAttempts, hashKey, parseKey, parseSalt, saltFor } from './password';
-import { clearSessionCookie, isAgent, newSession, requireUser, sessionToken, setSessionCookie } from './session';
+import { clearSessionCookie, hasCapability, isAgent, newSession, requireUser, sessionToken, setSessionCookie } from './session';
 
 export const auth = new Hono<AppEnv>();
 
@@ -157,7 +157,8 @@ auth.post('/logout', async (c) => {
 auth.get('/me', async (c) => {
   const me = await requireUser(c, { allowPending: true });
   const row = await c.env.DB.prepare(
-    `SELECT json_object('id', id, 'email', email, 'name', name, 'role', ?2, 'status', ?3, 'avatar', avatar, 'prefs', json(prefs),
+    // The email only for a credential holding read_user_email (a token may lack it; P7-R51).
+    `SELECT json_object('id', id,${hasCapability(me, 'read_user_email') ? " 'email', email," : ''} 'name', name, 'role', ?2, 'status', ?3, 'avatar', avatar, 'prefs', json(prefs),
        'has_password', json(CASE WHEN pw_hash IS NULL THEN 'false' ELSE 'true' END),
        'has_google', json(CASE WHEN google_sub IS NULL THEN 'false' ELSE 'true' END)) AS user FROM users WHERE id = ?1`,
   ).bind(me.id, me.role, me.status).first<{ user: string }>();

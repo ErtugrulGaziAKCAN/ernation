@@ -2,7 +2,7 @@ import { Hono } from 'hono';
 import { myAclsSql, UUID } from '../acl/acl';
 import { addToDefaultTeamspaces } from '../acl/teamspaces';
 import { cleanName, fail, jsonBody, requireJson, ROLES, type Role } from '../auth/http';
-import { isAgent, requireUser } from '../auth/session';
+import { hasCapability, isAgent, requireUser, type AuthUser } from '../auth/session';
 import { bumpSeq, changeRows } from '../changes';
 import type { AppEnv } from '../env';
 
@@ -20,7 +20,11 @@ import type { AppEnv } from '../env';
 //                           and preferences. Needs a session (R12).
 // Lists are one D1 call each; D1 builds the JSON.
 
-const USER_JSON = `json_object('id', u.id, 'name', u.name, 'email', u.email, 'role', u.role, 'avatar', u.avatar)`;
+/** A person as the lists give it; `email` only for a caller holding `read_user_email` (P7-R51). */
+const userJson = (email: boolean) =>
+  email
+    ? `json_object('id', u.id, 'name', u.name, 'email', u.email, 'role', u.role, 'avatar', u.avatar)`
+    : `json_object('id', u.id, 'name', u.name, 'role', u.role, 'avatar', u.avatar)`;
 const JSON_TYPE = { 'content-type': 'application/json; charset=UTF-8' };
 
 export const users = new Hono<AppEnv>();
@@ -42,11 +46,12 @@ export function listableUserSql(u: string, me: string, role: Role): string {
 }
 
 /**
- * The people the caller may see (listableUserSql), as JSON text built by D1. One D1 call. Also
- * the MCP list-users tool.
+ * The people the caller may see (listableUserSql), as JSON text built by D1, emails only with
+ * `read_user_email` (a token's capability; sessions and OAuth hold it). One D1 call. Also the MCP
+ * list-users tool.
  */
-export async function usersJson(db: D1Database, me: { id: string; role: Role }): Promise<string> {
-  const sql = `SELECT json_group_array(${USER_JSON} ORDER BY u.name, u.id) AS users FROM users u WHERE ${listableUserSql('u', '?1', me.role)}`;
+export async function usersJson(db: D1Database, me: AuthUser): Promise<string> {
+  const sql = `SELECT json_group_array(${userJson(hasCapability(me, 'read_user_email'))} ORDER BY u.name, u.id) AS users FROM users u WHERE ${listableUserSql('u', '?1', me.role)}`;
   const row = await db.prepare(sql).bind(me.id).first<{ users: string }>();
   return `{"users":${row?.users ?? '[]'}}`;
 }
@@ -65,7 +70,7 @@ users.get('/manage', async (c) => {
   // listed only when the caller can see that ACL too (Review Focus 1).
   const row = await c.env.DB.prepare(
     `WITH mine AS MATERIALIZED (${myAclsSql('?1')})
-     SELECT json_group_array(json_object('id', u.id, 'name', u.name, 'email', u.email, 'role', u.role, 'avatar', u.avatar,
+     SELECT json_group_array(json_object('id', u.id, 'name', u.name,${hasCapability(me, 'read_user_email') ? ` 'email', u.email,` : ''} 'role', u.role, 'avatar', u.avatar,
          'disabled', json(CASE WHEN u.disabled_at IS NULL THEN 'false' ELSE 'true' END),
          'pages', json(CASE WHEN u.role = 'guest' THEN (
            SELECT json_group_array(json_object('id', p.id, 'title', p.title, 'icon', p.icon, 'level', g.level) ORDER BY p.title, p.id)

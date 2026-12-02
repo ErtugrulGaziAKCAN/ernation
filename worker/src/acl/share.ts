@@ -1,7 +1,7 @@
 import { effectiveLevel, isLevel, type Level } from '@ernation/shared';
 import { fail, normalizeEmail } from '../auth/http';
 import { createInvite, inviteUrl, PAGE_LEVELS } from '../auth/invites';
-import { isAgent, type AuthUser } from '../auth/session';
+import { hasCapability, isAgent, type AuthUser } from '../auth/session';
 import { bumpSeq, changeRows, insertChangesSql, type ChangeRow } from '../changes';
 import { checkLevel, customizeSql, hasFullSql, OWN_ACL, pageAccess, UUID, type Grant, type PageAccess, type PageInfo } from './acl';
 import { bumpDatabasesSql, databasesChangedSql, STAMP_ROWS } from '../databases/bypass';
@@ -51,7 +51,9 @@ export async function shareState(db: D1Database, me: AuthUser, pageId: string) {
   // A private page's owner keeps full access whatever is changed; the menu shows their row read-only.
   const owner = page.space_kind === 'private' ? `u:${page.space_id}` : null;
   // `id` lets the menu revoke the invite (DELETE /api/invites/:id, Task 13).
-  const invites = ((extra[0]?.results ?? []) as { id: string; email: string; level: string }[]).map(({ id, email, level }) => ({ id, email, level }));
+  // A pending invite's email only for a caller holding read_user_email (P7-R51).
+  const emails = hasCapability(me, 'read_user_email');
+  const invites = ((extra[0]?.results ?? []) as { id: string; email: string; level: string }[]).map(({ id, email, level }) => (emails ? { id, email, level } : { id, level }));
   return { ...state, teamspace, owner, pending: invites };
 }
 

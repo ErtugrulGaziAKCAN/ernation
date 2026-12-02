@@ -1,5 +1,5 @@
 import { createExecutionContext, env, runInDurableObject, waitOnExecutionContext } from 'cloudflare:test';
-import type { Schema, SearchInput } from '@ernation/shared';
+import { ALL_CAPABILITIES, type Schema, type SearchInput } from '@ernation/shared';
 import type { AuthUser } from '../src/auth/session';
 import { SEARCH_READ_BUDGET, searchPages } from '../src/search/search';
 import { beforeAll, describe, expect, it } from 'vitest';
@@ -635,7 +635,7 @@ const SUBTREE_500 = { share: { written: 2529, read: 7600 }, reset: { written: 25
 const SUBTREE_3000 = { share: { written: 15029, read: 45100 }, reset: { written: 15026, read: 51108 }, move: { written: 18019, read: 128637 }, trash: { written: 18012, read: 53295 }, restore: { written: 18013, read: 51141 } };
 
 describe('D1 rows of search (Plan 6 Task 1, spec §12)', () => {
-  const asMember = (): AuthUser => ({ id: member.id, email: 'member@quota.test', name: 'Üye', role: 'member', status: 'active', inbox_seq: 0, via: 'session' });
+  const asMember = (): AuthUser => ({ id: member.id, email: 'member@quota.test', name: 'Üye', role: 'member', status: 'active', inbox_seq: 0, capabilities: ALL_CAPABILITIES, via: 'session' });
   /** searchPages for the member with its D1 rows counted. */
   async function measuredSearch(input: SearchInput) {
     const counting = countingDb(env.DB);
