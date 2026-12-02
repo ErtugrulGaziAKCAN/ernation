@@ -1,5 +1,5 @@
 import { ChevronRight, FileText, MoreHorizontal, Plus } from 'lucide-react';
-import { useState, type DragEvent, type MouseEvent } from 'react';
+import { useRef, useState, type DragEvent, type MouseEvent } from 'react';
 import type { ParentRef } from '../api';
 import { useT } from '../i18n';
 import { createPage, duplicatePage, movePage, openPage, setFavorite } from './actions';
@@ -10,10 +10,13 @@ import { expandedRows, toggleRow } from './sidebar-prefs';
 import { onTreeKey } from './tree-keys';
 import { canEdit, childrenOf, type Model } from './tree-model';
 import { PageIcon } from '../page/PageIcon';
+import type { Anchor } from '../ui/Popover';
 
 // A sidebar page tree: rows with a chevron (shown over the icon on hover),
 // the title, and hover "⋯" and "+" buttons; HTML5 drag and drop with a blue
-// line between rows and a blue fill on a row (drop inside).
+// line between rows and a blue fill on a row (drop inside). A right-click on a row
+// opens the "⋯" menu at the pointer, Shift+F10 or the context-menu key under the
+// row, as Notion's sidebar does (Plan 6 Task 13).
 
 export type TreeContext = {
   model: Model;
@@ -49,7 +52,8 @@ function PageNode({ ctx, id, depth, favoritesRoot }: { ctx: TreeContext; id: str
   const expandKey = `${ctx.section}:${id}`;
   const expanded = !!expandedRows.use()[expandKey];
   const hint = useDropHint(expandKey);
-  const [menuAt, setMenuAt] = useState<HTMLElement | null>(null);
+  const [menuAt, setMenuAt] = useState<Anchor | null>(null);
+  const rowRef = useRef<HTMLDivElement>(null);
   if (!page) return null;
   const kids = childrenOf(ctx.model, id);
   const title = page.title || m.untitled;
@@ -94,10 +98,38 @@ function PageNode({ ctx, id, depth, favoritesRoot }: { ctx: TreeContext; id: str
 
   const parentForNew: ParentRef = { kind: 'page', id };
   const active = ctx.activePageId === id;
+  /**
+   * The menu closed: the focus goes back to the row. The popover gives it back to an element
+   * anchor itself ("⋯"); a menu opened at the pointer has no element to give it back to.
+   */
+  const closeMenu = () => {
+    const atPointer = !!menuAt && !(menuAt instanceof HTMLElement);
+    setMenuAt(null);
+    if (!atPointer) return;
+    requestAnimationFrame(() => {
+      const now = document.activeElement;
+      if ((!now || now === document.body) && rowRef.current?.isConnected) rowRef.current.focus({ preventScroll: true });
+    });
+  };
 
   return (
-    <div className="tree-node" data-testid="page-row" data-page-id={id} data-title={page.title} data-depth={depth}>
+    <div
+      className="tree-node"
+      data-testid="page-row"
+      data-page-id={id}
+      data-title={page.title}
+      data-depth={depth}
+      onContextMenu={(e) => {
+        // The context-menu key's own event (sent after the menu opened, to its focused item) shows
+        // no browser menu over ours.
+        if ((e.target as Element).closest?.('[role="menu"]')) {
+          e.preventDefault();
+          e.stopPropagation();
+        }
+      }}
+    >
       <div
+        ref={rowRef}
         className={`row page-row${active ? ' active' : ''}${hint ? ` drop-${hint}` : ''}`}
         style={{ paddingLeft: `calc(var(--sidebar-row-padding) + ${depth + (ctx.indent ?? 0)} * var(--sidebar-indent))` }}
         draggable
@@ -127,6 +159,13 @@ function PageNode({ ctx, id, depth, favoritesRoot }: { ctx: TreeContext; id: str
         onMouseDown={(e) => {
           if (e.button === 1) e.preventDefault(); // no autoscroll on middle click
         }}
+        onContextMenu={(e) => {
+          // Notion's page menu, not the browser's: at the pointer for a right-click; under the row
+          // when the keyboard sent it (no secondary button, no Control-click).
+          e.preventDefault();
+          e.stopPropagation();
+          setMenuAt(e.button === 2 || e.ctrlKey ? { x: e.clientX, y: e.clientY } : e.currentTarget);
+        }}
         onKeyDown={(e) =>
           onTreeKey(
             e,
@@ -134,6 +173,7 @@ function PageNode({ ctx, id, depth, favoritesRoot }: { ctx: TreeContext; id: str
             (open) => expandedRows.set((m) => (open ? { ...m, [expandKey]: true } : Object.fromEntries(Object.entries(m).filter(([k]) => k !== expandKey)))),
             () => openPage(id, { newTab: e.metaKey || e.ctrlKey, title: page.title, icon: page.icon }),
             () => void duplicatePage(id),
+            () => setMenuAt(e.currentTarget),
           )
         }
       >
@@ -181,7 +221,7 @@ function PageNode({ ctx, id, depth, favoritesRoot }: { ctx: TreeContext; id: str
           )}
         </span>
       </div>
-      {menuAt && <RowMenu anchor={menuAt} page={page} model={ctx.model} meId={ctx.meId} onClose={() => setMenuAt(null)} />}
+      {menuAt && <RowMenu anchor={menuAt} page={page} model={ctx.model} meId={ctx.meId} onClose={closeMenu} />}
       {expanded && (
         <div className="children" role="group">
           {kids.length ? (
