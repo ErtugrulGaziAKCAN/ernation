@@ -171,9 +171,11 @@ test('arrow keys, Enter to edit, Tab, Esc across 3 cells', async () => {
   const first = rowValues(0).title;
   const title = cellOf(owner, first, 'title');
   await title.focus();
-  // → the title's "Aç", → Durum, → Etiketler; ← back to Durum.
+  // → the title's "Aç", → its row menu "⋯" (re-review N5), → Durum, → Etiketler; ← back to Durum.
   await owner.keyboard.press('ArrowRight');
   await expect(rowTitled(owner, first).getByTestId('db-open-row')).toBeFocused();
+  await owner.keyboard.press('ArrowRight');
+  await expect(rowTitled(owner, first).getByTestId('db-row-menu')).toBeFocused();
   await owner.keyboard.press('ArrowRight');
   await expect(cellOf(owner, first, props.Durum!)).toBeFocused();
   await owner.keyboard.press('ArrowDown');
