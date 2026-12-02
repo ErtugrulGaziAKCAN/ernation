@@ -367,7 +367,10 @@ test('Büyük tablo as a gallery keeps at most 15 card rows in the DOM while scr
 test('content previews of a window of cards cost one previews request', async () => {
   const view = await addView(db, { type: 'gallery', name: 'İçerik' });
   const calls: Request[] = [];
-  const onRequest = (r: Request) => void (isPreviews(r) && calls.push(r));
+  // Only this view's cards count: the page before (the 3,000-row gallery of the last test, its own
+  // previews still due under load) may send one more batch while this one opens (review M9 follow-up).
+  const mine = new Set(Object.values(ids));
+  const onRequest = (r: Request) => void (isPreviews(r) && ((r.postDataJSON() as { ids: string[] }).ids ?? []).some((id) => mine.has(id)) && calls.push(r));
   owner.on('request', onRequest);
   await openView(owner, db, view);
   await expect(card(owner, 'Görev 1').getByTestId('gallery-content')).toContainText('İlk içerik satırı.');
