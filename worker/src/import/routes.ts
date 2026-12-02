@@ -167,7 +167,8 @@ importRoutes.get('/status', async (c) => {
  * Workspace DO clears the marker in its cache, tells the open tables and writes one baseline version
  * per imported database (F9; a database already at its baseline is skipped); open rooms learn at
  * their next access recheck (ROOM_RECHECK_MS); (3) one D1 batch moves the change-log epoch (every
- * client and the Web Atlas read their tree again once) and only then marks the run 'closed'. A step
+ * client and the Web Atlas read their tree again once) and the rooms epoch (device copies and open
+ * pages of the old one are refused by the rooms) and marks the run 'closed'. A step
  * that fails leaves the run 'closing' (an error answer); the owner's retry runs the steps again and
  * finishes. A closed run answers 409 import_closed. No `workspace` change row (F10).
  */
@@ -189,6 +190,9 @@ importRoutes.post('/runs/:id/close', async (c) => {
   const closing = `EXISTS (SELECT 1 FROM import_runs WHERE id = ?2 AND state = 'closing')`;
   await db.batch([
     bumpEpoch(db, closing, [id]),
+    // The rooms epoch (Plan 8 Task 5, P8-R86): in this batch, so a retry from 'closing' that bumped nothing
+    // bumps it now and a closed run never does; a room refuses sockets of the old epoch (4410).
+    db.prepare(`UPDATE meta SET value = CAST(CAST(value AS INTEGER) + 1 AS TEXT) WHERE key = 'rooms_epoch' AND EXISTS (SELECT 1 FROM import_runs WHERE id = ?1 AND state = 'closing')`).bind(id),
     db.prepare(`UPDATE import_runs SET state = 'closed', closed_at = ?2 WHERE id = ?1 AND state = 'closing'`).bind(id, now),
   ]);
   return c.json({ run: { id, state: 'closed', closed_at: now }, pages: pages?.meta.changes ?? 0, ...out });

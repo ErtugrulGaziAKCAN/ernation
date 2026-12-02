@@ -94,7 +94,11 @@ test('an imported page and table are read-only and say so; an ordinary page stay
   expect(unexpected(), errors.join('\n')).toEqual([]);
 });
 
-test('Ayarlar › Notion’dan taşıma shows the run and finishes it; the page then edits', async () => {
+test('Ayarlar › Notion’dan taşıma shows the run and finishes it; the page then edits; a page open across the close is refused and reloads', async () => {
+  // A page open in another tab while the run closes (Plan 8 Task 5, P8-R86): the close bumps the rooms epoch.
+  const watcher = await ctx.newPage();
+  await open(watcher, Q);
+  await expect(watcher.getByTestId('page-editor')).toHaveAttribute('data-synced', 'true', { timeout: 15_000 });
   await sidebar(owner).getByRole('button', { name: /^Ayarlar(, .+)?$/ }).click();
   const win = owner.getByRole('dialog', { name: 'Ayarlar' });
   await win.getByRole('tab', { name: 'Notion\'dan taşıma' }).click();
@@ -110,6 +114,15 @@ test('Ayarlar › Notion’dan taşıma shows the run and finishes it; the page 
   await expect(panel.getByTestId('import-state')).toHaveText('Taşıma tamamlandı.');
   await expect(panel.getByRole('button', { name: 'Taşımayı başlat' })).toHaveCount(0);
   await owner.keyboard.press('Escape');
+
+  // The watcher's socket drops and comes back (the app's own offline/online handling, no real network
+  // loss): its reconnect says the old rooms epoch, the room answers 4410 and the page reloads.
+  const reloaded = watcher.waitForEvent('load');
+  await watcher.evaluate(() => window.dispatchEvent(new Event('offline')));
+  await watcher.evaluate(() => window.dispatchEvent(new Event('online')));
+  await reloaded;
+  await expect(watcher.getByTestId('page-editor')).toHaveAttribute('data-synced', 'true', { timeout: 15_000 });
+  await watcher.close();
 
   await open(owner, P);
   await expect(owner.getByTestId('import-banner')).toHaveCount(0);
