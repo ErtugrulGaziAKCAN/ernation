@@ -2,7 +2,7 @@ import { expect, type Page, type WebSocketRoute } from '@playwright/test';
 import { en } from '../../web/src/i18n/en';
 import { tr, type Messages } from '../../web/src/i18n/tr';
 import { apiIn, MEMBER, OWNER } from '../helpers';
-import { LAYOUT_ROW, MENUS_BODY, stateFile, TITLES, type PageKey, type Person, type Seed } from './seed';
+import { COMMENT_TITLES, LAYOUT_ROW, MENUS_BODY, stateFile, TITLES, type PageKey, type Person, type Seed } from './seed';
 
 // Every screen of the app the sweep visits, and how to get there from a
 // fresh load. Each matrix cell (theme × language × size) opens every screen
@@ -92,7 +92,11 @@ async function editorPage(page: Page, seed: Seed, key: PageKey, text: string) {
 /** Selects `word` in the editor's block that shows `line` (a DOM range the editor reads, as a mouse selection would). */
 async function selectInLine(page: Page, line: string, word: string) {
   const content = page.getByTestId('editor-body').locator('.bn-inline-content', { hasText: line }).first();
-  await content.click();
+  // Focus goes in at the line's start, away from its words: a screen's next click on `word` (its
+  // thread mark) soon after would otherwise land within ProseMirror's double-click reach (500 ms,
+  // 10 px) and select the word instead of opening the thread.
+  const box = (await content.boundingBox())!;
+  await content.click({ position: { x: 1, y: box.height / 2 } });
   await content.evaluate((el, w) => {
     const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
     for (let n = walker.nextNode(); n; n = walker.nextNode()) {
@@ -110,9 +114,24 @@ async function selectInLine(page: Page, line: string, word: string) {
   await expect.poll(() => page.evaluate(() => getSelection()?.toString())).toBe(word);
 }
 
-/** "Yorumlu sayfa" (Plan 6 Task 4) with its body and its comments drawn. */
-async function commentsPage(page: Page, seed: Seed) {
-  await editorPage(page, seed, 'commentsPage', 'Yorumlu toplantı');
+/**
+ * One of this cell's comment pages (Plan 6 Task 4, Seed.commentsPages / commentsScratches), loaded
+ * like seededPage and with its live body connected (the room synced) and `text` shown.
+ */
+async function cellCommentPage(page: Page, { seed, cell }: Ctx, which: 'page' | 'scratch', text: string) {
+  const id = (which === 'page' ? seed.commentsPages : seed.commentsScratches)[cell];
+  if (!id) throw new Error(`no comment ${which} seeded for ${cell}`);
+  await page.goto(`/p/${id}`);
+  await expect(sidebar(page)).toBeVisible({ timeout: 15_000 });
+  await expect(page.getByTestId('page-title')).toHaveText(COMMENT_TITLES[which]);
+  await expect(page.getByTestId('page-not-found')).toHaveCount(0);
+  await expect(page.getByTestId('page-editor')).toHaveAttribute('data-synced', 'true', { timeout: 15_000 });
+  await expect(page.getByTestId('editor-body')).toContainText(text);
+}
+
+/** This cell's "Yorumlu sayfa" (Plan 6 Task 4) with its body and its comments drawn. */
+async function commentsPage(page: Page, ctx: Ctx) {
+  await cellCommentPage(page, ctx, 'page', 'Yorumlu toplantı');
   await expect(page.getByTestId('editor-body').locator('.bn-thread-mark:not([data-orphan="true"])').first()).toBeVisible();
   await expect(page.getByTestId('block-comment-badge')).toBeVisible();
 }
@@ -2044,7 +2063,7 @@ export const SCREENS: Screen[] = [
     name: 'comment-composer',
     who: 'owner',
     open: async (page, ctx) => {
-      await commentsPage(page, ctx.seed);
+      await commentsPage(page, ctx);
       await selectInLine(page, 'Yorumlu toplantı', 'notları');
       await page.locator('.ern-toolbar').getByRole('button', { name: ctx.m.comments.comment, exact: true }).click();
       await expect(page.getByTestId('comment-composer').locator('[contenteditable="true"]')).toBeVisible();
@@ -2054,7 +2073,7 @@ export const SCREENS: Screen[] = [
     name: 'comment-thread-open',
     who: 'owner',
     open: async (page, ctx) => {
-      await commentsPage(page, ctx.seed);
+      await commentsPage(page, ctx);
       await page.getByTestId('editor-body').locator('.bn-thread-mark:not([data-orphan="true"])', { hasText: 'toplantı' }).first().click();
       const thread = page.getByTestId('comment-thread');
       await expect(thread).toContainText('Toplantı tarihini netleştirelim.');
@@ -2067,8 +2086,8 @@ export const SCREENS: Screen[] = [
     name: 'comment-thread-resolved',
     who: 'owner',
     open: async (page, ctx) => {
-      // A thread of this cell's own (a line and a word no other cell uses), resolved: it stays open, with its menu.
-      await editorPage(page, ctx.seed, 'commentsScratch', 'Çözülecek cümle');
+      // A thread on a line of its own in this cell's "Çözülecek yorumlar", resolved: it stays open, with its menu.
+      await cellCommentPage(page, ctx, 'scratch', 'Çözülecek cümle');
       const word = ctx.cell.replace(/[^a-z0-9]/gi, '');
       await page.getByTestId('editor-body').locator('.bn-inline-content').last().click();
       await page.keyboard.press('End');
@@ -2079,6 +2098,9 @@ export const SCREENS: Screen[] = [
       await page.getByTestId('comment-composer').locator('[contenteditable="true"]').click();
       await page.keyboard.type(ctx.m.comments.resolve);
       await page.keyboard.press('Enter');
+      // Sent once the composer closes: the mark shows a moment before (the room's copy), and the send's
+      // last step (the caret after the text) would close a thread clicked open meanwhile.
+      await expect(page.getByTestId('comment-composer')).toHaveCount(0);
       const mark = page.getByTestId('editor-body').locator('.bn-thread-mark:not([data-orphan="true"])', { hasText: word });
       await mark.click();
       const thread = page.getByTestId('comment-thread');
@@ -2095,7 +2117,7 @@ export const SCREENS: Screen[] = [
     name: 'comment-block-badge',
     who: 'owner',
     open: async (page, ctx) => {
-      await commentsPage(page, ctx.seed);
+      await commentsPage(page, ctx);
       await page.getByTestId('block-comment-badge').click();
       await expect(page.getByTestId('block-comment-popover').getByTestId('comment-thread')).toContainText('Bu görsel kapakta kullanılsın.');
     },
@@ -2104,7 +2126,7 @@ export const SCREENS: Screen[] = [
     name: 'comment-reaction-picker',
     who: 'owner',
     open: async (page, ctx) => {
-      await commentsPage(page, ctx.seed);
+      await commentsPage(page, ctx);
       await selectInLine(page, 'Son satır', 'satır');
       await page.locator('.ern-toolbar').getByRole('button', { name: ctx.m.comments.addReaction, exact: true }).click();
       await expect(page.getByRole('dialog', { name: ctx.m.comments.addReaction }).locator('.emoji-cell').first()).toBeVisible();
@@ -2114,7 +2136,7 @@ export const SCREENS: Screen[] = [
     name: 'comment-viewer',
     who: 'guest',
     open: async (page, ctx) => {
-      await commentsPage(page, ctx.seed);
+      await commentsPage(page, ctx);
       await page.getByTestId('editor-body').locator('.bn-thread-mark:not([data-orphan="true"])', { hasText: 'toplantı' }).first().click();
       const thread = page.getByTestId('comment-thread');
       await expect(thread).toContainText('Toplantı tarihini netleştirelim.');
