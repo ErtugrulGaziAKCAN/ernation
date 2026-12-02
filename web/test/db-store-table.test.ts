@@ -454,3 +454,44 @@ describe('a list reporting its window (P5-R83 I2)', () => {
     store.stop();
   });
 });
+
+describe('a sort value edited after a jump to the middle (re-review N1)', () => {
+  it('a head row the server now places in the gap moves there; the gap stays open until it meets the stretch; no row lost, none out of order', async () => {
+    // A view sorted by `v` (the server orders by it): r{i} holds v = i.
+    const v = new Map(Array.from({ length: 1000 }, (_, i) => [`r${i}`, i]));
+    const ordered = () => [...v.keys()].sort((a, b) => v.get(a)! - v.get(b)!);
+    const query = vi.fn(async (body: QueryBody): Promise<QueryResult> => {
+      const ids = ordered();
+      if (body.ids) {
+        const named = ids.filter((id) => body.ids!.includes(id));
+        return { version: 2, total: named.length, rows: named.map((id) => ({ ...row(id), props_edited_at: 100 + v.get(id)! })), next_cursor: null };
+      }
+      const o = body.cursor ? (cursorJson(body.cursor) as { o: number }).o : 0;
+      const size = body.page_size ?? 100;
+      return { version: 2, total: ids.length, rows: ids.slice(o, o + size).map(row), next_cursor: o + size < ids.length ? btoa(JSON.stringify({ d: DB, o: o + size, v: 2 })) : null };
+    });
+    let onMessage: ((m: LiveMessage) => void) | null = null;
+    const store = createDbStore(DB, { query, database: async () => info, connect: (cb) => ((onMessage = cb), () => (onMessage = null)), now: () => 5000, storage: memoryStorage() }, { viewId: null });
+    store.start();
+    await flush();
+    // A jump to the middle: rows 0–99 held, a stretch from 800.
+    await scrollTo(store, 790, 830);
+    expect(store.getState().gap).toMatchObject({ at: 100 });
+    // Someone sets r5's value between r450 and r451; the notice re-reads near the window only.
+    v.set('r5', 450.5);
+    store.setWindow(800, 830);
+    onMessage!({ t: 'changed' });
+    await vi.advanceTimersByTimeAsync(300);
+    await flush();
+    // The reader scrolls down from the head: page after page fills the gap, through the one holding r5.
+    for (let k = 0; k < 20 && store.getState().gap; k++) await store.loadMore();
+    expect(store.getState().gap).toBeNull();
+    // Then on to the end.
+    for (let k = 0; k < 5 && store.getState().hasMore; k++) await store.loadMore();
+    const ids = store.getState().rows.map((r) => r.id);
+    expect(new Set(ids).size).toBe(ids.length);
+    expect(ids).toHaveLength(1000);
+    expect(ids).toEqual(ordered());
+    store.stop();
+  });
+});

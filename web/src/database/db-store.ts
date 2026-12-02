@@ -1079,9 +1079,12 @@ export function createDbStore(dbId: string, deps: DbDeps, source?: ViewSource): 
       nextStale.add(r.id);
       return [r];
     };
+    // Entries held after the gap (the end, or a stretch read in the middle) stay there: a re-read of
+    // them is no row joining the head (re-review N1: they were inserted twice).
+    const endKeys = new Set(gap ? confirmed.slice(gap.at).map(entryKey) : []);
     const head = insertJoined(
       (gap ? confirmed.slice(0, gap.at) : confirmed).filter((r) => !firstKeys.has(entryKey(r))).flatMap(keep),
-      new Map([...fresh].filter(([k]) => !firstKeys.has(k))),
+      new Map([...fresh].filter(([k]) => !firstKeys.has(k) && !endKeys.has(k))),
     );
     const end = gap ? confirmed.slice(gap.at).filter((r) => !firstKeys.has(entryKey(r))).flatMap(keep) : [];
     // Rows after a stretch read in the middle stay after it (`loadAt`); a change in the count goes to the gap.
@@ -1122,7 +1125,9 @@ export function createDbStore(dbId: string, deps: DbDeps, source?: ViewSource): 
       else if (gap && i < gap.at) goneBeforeGap++;
     });
     const before = gap ? next.slice(0, gap.at - goneBeforeGap) : next;
-    const placed = insertJoined(before, fresh);
+    // Entries held after the gap were replaced in place above: only entries held nowhere join the head (re-review N1).
+    const held = new Set(next.map(entryKey));
+    const placed = insertJoined(before, new Map([...fresh].filter(([k]) => !held.has(k))));
     const joinedBeforeGap = placed.length - before.length;
     confirmed = gap ? [...placed, ...next.slice(gap.at - goneBeforeGap)] : placed;
     if (gap) gap = { at: gap.at - goneBeforeGap + joinedBeforeGap, size: gap.size };
@@ -1423,7 +1428,11 @@ export function createDbStore(dbId: string, deps: DbDeps, source?: ViewSource): 
         // The page counts from rows held at this epoch: an answer after a re-read moved it is dropped
         // (the rows it would place may be counted wrong; the next "Daha fazla yükle" reads again).
         const e = epoch;
-        const result = await deps.query(body({ cursor }));
+        // Into a gap: from a few rows before its start, so a head row the server now places later
+        // (its sort value changed) does not make the page skip a row; those read again are put in
+        // the server's order (re-review N1).
+        const from = gap ? Math.max(0, gap.at - TAIL_MARGIN) : null;
+        const result = await deps.query(body(from === null ? { cursor } : { cursor: cursorAt(dbId, from, version), page_size: pageSize() + (gap!.at - from) }));
         if (g !== gen || e !== epoch) return;
         const have = new Set(confirmed.map(entryKey));
         const rows = fresher(result.rows).filter((r) => !have.has(entryKey(r)));
@@ -1431,10 +1440,21 @@ export function createDbStore(dbId: string, deps: DbDeps, source?: ViewSource): 
         total = result.total;
         version = result.version;
         if (gap) {
-          confirmed = [...confirmed.slice(0, gap.at), ...rows, ...confirmed.slice(gap.at)];
-          const at = gap.at + rows.length;
-          // A page reaching rows held after the gap (a stretch read in the middle) closes it.
-          const met = trail > 0 && rows.length < result.rows.length;
+          // The page reaches the stretch held after the gap (read in the middle) only when it holds
+          // that stretch's first entry: then it closes the gap, its entries from there on already
+          // held. Any other entry it shares with what is held is a head row the server now places
+          // here (its sort value changed): it moves here, and the gap stays open (re-review N1).
+          const after = confirmed[gap.at];
+          const cut = trail > 0 && after ? result.rows.findIndex((r) => entryKey(r) === entryKey(after)) : -1;
+          const met = cut >= 0;
+          const page = fresher(met ? result.rows.slice(0, cut) : result.rows);
+          const headKeys = new Set(confirmed.slice(0, gap.at).map(entryKey));
+          const tailKeys = new Set(confirmed.slice(gap.at).map(entryKey));
+          const moved = new Set(page.filter((r) => headKeys.has(entryKey(r))).map(entryKey));
+          const head = confirmed.slice(0, gap.at).filter((r) => !moved.has(entryKey(r)));
+          const placed = page.filter((r) => !tailKeys.has(entryKey(r)));
+          confirmed = [...head, ...placed, ...confirmed.slice(gap.at)];
+          const at = head.length + placed.length;
           const size = met ? 0 : Math.max(0, total - confirmed.length - trail);
           // With the stretch after the gap at the list's end, once the gap is filled (or the server has
           // no more) nothing is left to load; else the next page starts after the stretch.

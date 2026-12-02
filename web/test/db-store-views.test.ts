@@ -607,9 +607,12 @@ describe('db-store views', () => {
     expect(s.rows.at(-1)!.id).toBe('r2999');
     expect(s.gap).toEqual({ at: 100, size: 2800 });
     expect(s.hasMore).toBe(true);
-    // "Daha fazla yükle" keeps filling the gap from its start.
+    // "Daha fazla yükle" keeps filling the gap from its start (a few rows before it read again, in
+    // case a head row's sort value moved it later; re-review N1), one page further.
     await store.loadMore();
-    expect(cursorJson(calls(query)[1]!.cursor!)).toMatchObject({ o: 100 });
+    expect(cursorJson(calls(query)[1]!.cursor!)).toMatchObject({ o: 90 });
+    expect(calls(query)[1]!.page_size).toBe(110);
+    expect(store.getState().rows.slice(0, 200).map((r) => r.id)).toEqual(Array.from({ length: 200 }, (_, i) => `r${i}`));
     expect(store.getState().gap).toEqual({ at: 200, size: 2700 });
   });
 
