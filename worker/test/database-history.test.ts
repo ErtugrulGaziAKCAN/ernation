@@ -425,6 +425,23 @@ describe('restoring a database version (P4-R15, P4-R18)', () => {
     expect((await stored(p2!.id))!.props[gorevler] ?? []).toEqual([]);
   });
 
+  it('restore keeps a self relation pair with a separate partner symmetric (P7-R78): 001 gains no dependency', async () => {
+    const { id: db } = await newDb('Mekanikler');
+    const s = await ops(db, [{ op: 'add', property: { name: 'Bağımlı Olduğu', type: 'relation', config: { target: db }, two_way: true, partner_name: 'Bunu Bekleyen' } }]);
+    const [deps, waiting] = [pid(s, 'Bağımlı Olduğu'), pid(s, 'Bunu Bekleyen')];
+    const [m001, m027] = await rows(db, [{ title: '001' }, { title: '027' }]);
+    await write(m027!.id, { [deps]: [m001!.id] });
+    await snapshotNow();
+    const v = (await versions(db))[0]!;
+    await write(m027!.id, { [deps]: [] });
+    expect((await stored(m001!.id))!.props).toEqual({});
+    expect((await restore(db, v.id)).status).toBe(200);
+    expect((await stored(m027!.id))!.props).toEqual({ [deps]: [m001!.id] });
+    expect((await stored(m001!.id))!.props).toEqual({ [waiting]: [m027!.id] });
+    const schema = (await json(await send('GET', `/api/databases/${db}`, ali))).database.schema as Schema;
+    expect(schema.properties.filter((p) => p.type === 'relation').map((p) => [p.id, (p.config as { partner: string | null }).partner])).toEqual([[deps, waiting], [waiting, deps]]);
+  });
+
   it('a restore whose version relates 40 rows to rows trashed since reads them once (P4-R73 I1)', async () => {
     const { id: other } = await newDb('Silinenler');
     const { id: db } = await newDb('Bağlılar');

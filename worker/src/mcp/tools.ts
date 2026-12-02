@@ -358,6 +358,8 @@ function agentProperties(d: Described): Record<string, unknown>[] {
       case 'relation':
         // A related database the caller cannot see is not named (as REST masks it for row-only readers).
         out.relation = { database: p.config.target === d.id || d.names.has(p.config.target) ? p.config.target : null, two_way: p.config.partner !== null, limit: p.config.limit };
+        // A two-way relation to this database names its other side: itself, or a second property here (P7-R78).
+        if (p.config.target === d.id && p.config.partner !== null) (out.relation as Record<string, unknown>).partner = nameIn(d.id, p.config.partner);
         break;
       case 'rollup': {
         const rel = d.schema.properties.find((x) => x.id === p.config.relation);
@@ -705,7 +707,12 @@ const PROPERTY_FIELDS = {
   date_format: z.string().max(20).optional().describe('date: full, short, mdy, dmy, ymd, relative. / Tarih biçimi.'),
   expression: z.string().max(20000).optional().describe('formula: Notion formula, e.g. prop("Puan") * 2. / Formül.'),
   relation: z
-    .object({ database: PAGE_ID, two_way: z.boolean().optional(), limit: z.literal(1).nullable().optional() })
+    .object({
+      database: PAGE_ID,
+      two_way: z.boolean().optional(),
+      partner: PROPERTY_NAME.optional().describe('With two_way: the other side\'s name. In the same database it is a second property (e.g. "Bağımlı Olduğu" ↔ "Bunu Bekleyen"); left out, a relation to the same database is its own other side. / Karşı alanın adı.'),
+      limit: z.literal(1).nullable().optional(),
+    })
     .optional()
     .describe('relation: the related database; two_way adds the other side there (in change_type, false removes it and its values). / İlişki.'),
   rollup: z
@@ -775,7 +782,7 @@ function namesOf(st: SchemaState, dbId: string): Record<string, string> {
 }
 
 /** A property input (create-database, add, change_type) as the schema API takes it: our type, its config by ids. */
-function propertyInput(st: SchemaState, p: Omit<PropertyIn, 'name'>, ids: Ids): { type: string; config: Record<string, unknown>; two_way?: boolean } {
+function propertyInput(st: SchemaState, p: Omit<PropertyIn, 'name'>, ids: Ids): { type: string; config: Record<string, unknown>; two_way?: boolean; partner_name?: string } {
   const type = ourType(p.type);
   const config: Record<string, unknown> = {};
   if (p.options) Object.assign(config, optionsConfig(type, p.options));
@@ -797,7 +804,11 @@ function propertyInput(st: SchemaState, p: Omit<PropertyIn, 'name'>, ids: Ids): 
     if (!target) fail(404, 'property_not_found', { params: { property: want } });
     Object.assign(config, { relation: rel.id, target, function: p.rollup.function });
   }
-  return { type, config, ...(p.relation?.two_way !== undefined ? { two_way: p.relation.two_way } : {}) };
+  return {
+    type, config,
+    ...(p.relation?.two_way !== undefined ? { two_way: p.relation.two_way } : {}),
+    ...(p.relation?.partner !== undefined ? { partner_name: p.relation.partner } : {}),
+  };
 }
 
 /** Property names a change needs to exist (they may be added or renamed earlier in the same call). */
@@ -813,15 +824,15 @@ function namesUsed(c: Change): string[] {
 /** One change by name → a schema operation (schema-ops.ts) by id. */
 function opOf(st: SchemaState, c: Change, ids: Ids): Record<string, unknown> {
   if ('add' in c) {
-    const { type, config, two_way } = propertyInput(st, c.add, ids);
-    return { op: 'add', property: { name: c.add.name, type, config, ...(two_way !== undefined ? { two_way } : {}) } };
+    const { type, config, two_way, partner_name } = propertyInput(st, c.add, ids);
+    return { op: 'add', property: { name: c.add.name, type, config, ...(two_way !== undefined ? { two_way } : {}), ...(partner_name !== undefined ? { partner_name } : {}) } };
   }
   if ('rename' in c) return { op: 'update', id: propByName(st.schema, c.rename.property).id, name: c.rename.name };
   if ('change_type' in c) {
     const { property, ...rest } = c.change_type;
-    const { type, config, two_way } = propertyInput(st, rest, ids);
+    const { type, config, two_way, partner_name } = propertyInput(st, rest, ids);
     // relation.two_way: true makes the other side there (filled from the links), false removes it and its values (Task 9b).
-    return { op: 'change_type', id: propByName(st.schema, property).id, type, config, ...(two_way !== undefined ? { two_way } : {}) };
+    return { op: 'change_type', id: propByName(st.schema, property).id, type, config, ...(two_way !== undefined ? { two_way } : {}), ...(partner_name !== undefined ? { partner_name } : {}) };
   }
   if ('delete' in c) return { op: 'delete', id: propByName(st.schema, c.delete).id };
   if ('add_options' in c) {

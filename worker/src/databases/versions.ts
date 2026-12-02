@@ -316,16 +316,17 @@ const parseProps = (t: string | null | undefined): Record<string, unknown> => {
 
 /**
  * The version's schema made to fit the databases around it now (as schema-ops `repair` does for a
- * schema op): a two-way relation whose partner in another database is gone or no longer points
- * back becomes one-way; a rollup whose target property in another database is gone shows the
+ * schema op): a two-way relation whose partner (in another database, or a separate property of this
+ * one) is gone or no longer points back becomes one-way; a rollup whose target property in another database is gone shows the
  * related titles; the unique-ID prefix stays the current one (prefixes are workspace-unique).
  */
 function fitSchema(version: Schema, current: Schema, dbId: string, others: (id: string) => Schema | undefined): Schema {
   const s: Schema = structuredClone(version);
   const find = (sc: Schema, id: string) => sc.properties.find((p) => p.id === id);
   for (const p of s.properties) {
-    if (p.type === 'relation' && p.config.partner !== null && p.config.target !== dbId) {
-      const other = others(p.config.target);
+    if (p.type === 'relation' && p.config.partner !== null && p.config.partner !== p.id) {
+      // The partner lives in another database, or in this one (a self pair, P7-R78: the version's own schema).
+      const other = p.config.target === dbId ? version : others(p.config.target);
       const back = other ? find(other, p.config.partner) : undefined;
       if (back?.type !== 'relation' || back.config.target !== dbId || back.config.partner !== p.id) p.config = { ...p.config, partner: null };
     } else if (p.type === 'rollup') {

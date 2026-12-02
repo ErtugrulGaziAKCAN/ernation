@@ -805,12 +805,19 @@ function applyOp(o: SchemaOp, ctx: Ctx): void {
       const name = freeName(A.schema, p.name);
       const config = { ...(p.config ?? {}) } as Record<string, unknown>;
       let partner: { target: Work; name: string } | null = null;
+      // A self relation named a partner: a second property of this database (P7-R78), made once
+      // this one is in place so the two names are checked against each other. Its own name names
+      // itself (a self-partner, as Notion's synced_property_name reads it back).
+      let selfPartner: string | null = null;
+      // A partner name only names a partner being made.
+      if (p.partner_name !== undefined && !(p.type === 'relation' && p.two_way === true)) stop('invalid_request');
       if (p.type === 'relation') {
         const target = relationTarget(ctx, config.target);
         config.partner = null;
         if (p.two_way) {
-          if (target === A) config.partner = id;
-          else partner = { target, name: partnerName(ctx, target, p.partner_name) };
+          if (target !== A) partner = { target, name: partnerName(ctx, target, p.partner_name) };
+          else if (p.partner_name === undefined || cleanName(p.partner_name) === name) config.partner = id;
+          else selfPartner = p.partner_name;
         }
       }
       if (p.type === 'unique_id') ctx.plan.numberRows = true;
@@ -821,6 +828,7 @@ function applyOp(o: SchemaOp, ctx: Ctx): void {
         const pid = addPartner(ctx, partner.target, partner.name, id);
         if (def.type === 'relation') def.config.partner = pid;
       }
+      if (selfPartner !== null && def.type === 'relation') def.config.partner = addSelfPartner(ctx, selfPartner, id);
       return;
     }
     case 'update': {
@@ -956,6 +964,22 @@ function addPartner(ctx: Ctx, target: Work, name: string, source: string): strin
 }
 
 /**
+ * Makes the separate partner of A's self relation `source`, named `wanted` (P7-R78: Notion's
+ * "Bağımlı Olduğu" ↔ "Bunu Bekleyen"): a relation of A to A, no limit, after A's other properties;
+ * its id. Its name is checked as any property name of A (taken → property_name_taken).
+ */
+function addSelfPartner(ctx: Ctx, wanted: string, source: string): string {
+  const { A } = ctx;
+  if (A.schema.properties.length >= 500) stop('property_limit', { max: 500 });
+  const name = freeName(A.schema, wanted);
+  const id = randomId();
+  A.schema.properties.push({ id, name, type: 'relation', config: { target: A.id, partner: source, limit: null } });
+  A.touched.add(id);
+  ctx.opTouched.add(id);
+  return id;
+}
+
+/**
  * Switches relation `prop` of A two-way (`on`) or one-way (Task 9b). The target needs what `add`
  * asks of it, with `add`'s answers: one the caller cannot see (or, switching on, one in the trash)
  * is not found whatever its state, so the answer never tells whether the relation was two-way (its
@@ -963,7 +987,8 @@ function addPartner(ctx: Ctx, target: Work, name: string, source: string): strin
  * on it (else forbidden) and unlocked (else page_locked), as P4-R83 I4 asks. Already so: nothing,
  * but a partner name for a partner already there is refused (it only names a partner being made).
  * On: the partner is made as `add` makes it (`partnerName`, `addPartner`: named after this
- * database, numbered when taken, or `wanted`; a self relation is its own partner) and takes the
+ * database, numbered when taken, or `wanted`; a self relation is its own partner, or with `wanted`
+ * a second property of this database, `addSelfPartner`) and takes the
  * stored links after the ops (`partnerValues`). Off: the partner property goes with its values, as in Notion (re-enabling
  * rebuilds it from this side's links, which stay); a self relation that is its own partner keeps
  * its values, now one-way.
@@ -978,7 +1003,13 @@ function setTwoWay(ctx: Ctx, prop: PropertyDef, on: boolean, wanted: string | un
     return;
   }
   if (on) {
-    const partner = target === A ? prop.id : addPartner(ctx, target, partnerName(ctx, target, wanted), prop.id);
+    // A self relation is its own partner, or with a name a second property of A (P7-R78).
+    const partner =
+      target !== A
+        ? addPartner(ctx, target, partnerName(ctx, target, wanted), prop.id)
+        : wanted === undefined || cleanName(wanted) === prop.name
+          ? prop.id
+          : addSelfPartner(ctx, wanted, prop.id);
     prop.config = { ...prop.config, partner };
     ctx.plan.fills.add(prop.id);
   } else {

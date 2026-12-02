@@ -739,6 +739,26 @@ describe('databases (Plan 4 Task 8)', () => {
     expect(await res.json()).toEqual({ id: made[11]!.id });
   });
 
+  it('a self relation with a separate partner (P7-R78): update-database makes the pair, fetch names each side\'s partner, values mirror', async () => {
+    const mech = await ok(memberToken, 'create-database', { parent: { type: 'teamspace', id: genel }, title: 'Mekanikler' });
+    const made = await ok(memberToken, 'update-database', {
+      id: mech.page.id,
+      changes: [
+        { add: { name: 'Bağımlı Olduğu', type: 'relation', relation: { database: mech.page.id, two_way: true, partner: 'Bunu Bekleyen' } } },
+        { add: { name: 'İlgili', type: 'relation', relation: { database: mech.page.id, two_way: true } } },
+      ],
+    });
+    const rel = (name: string) => made.properties.find((p: { name: string }) => p.name === name)?.relation;
+    expect(rel('Bağımlı Olduğu')).toEqual({ database: mech.page.id, two_way: true, limit: null, partner: 'Bunu Bekleyen' });
+    expect(rel('Bunu Bekleyen')).toEqual({ database: mech.page.id, two_way: true, limit: null, partner: 'Bağımlı Olduğu' });
+    expect(rel('İlgili')).toEqual({ database: mech.page.id, two_way: true, limit: null, partner: 'İlgili' });
+    const [m001, m027] = (await ok(memberToken, 'create-pages', { parent: { type: 'database', id: mech.page.id }, pages: [{ title: '001' }, { title: '027' }] })).pages as { id: string }[];
+    await ok(memberToken, 'update-page', { id: m027!.id, properties: { 'Bağımlı Olduğu': [m001!.id] } });
+    const f001 = await ok(memberToken, 'fetch', { id: m001!.id });
+    expect(sortedIds(f001.properties['Bağımlı Olduğu'])).toEqual([]);
+    expect(sortedIds(f001.properties['Bunu Bekleyen'])).toEqual([m027!.id]);
+  });
+
   it('query with a filter by property name and a sort returns properties by name, page_size 2 and next_cursor', async () => {
     const q = await ok(memberToken, 'query', {
       database: gorevler(), filter: { property: 'Puan', condition: 'greater_than', value: 0 }, sorts: [{ property: 'Puan', direction: 'descending' }], page_size: 2,
