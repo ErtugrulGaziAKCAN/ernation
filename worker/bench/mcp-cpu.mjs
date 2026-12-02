@@ -215,9 +215,9 @@ dbAnswers = {
     next_cursor: 'eyJkIjoieCIsIm8iOjEwMCwidiI6N30',
   }),
 };
-// Export (Plan 6 Task 9): four page bodies of ~500,000 characters (a 1.5 MB answer stops after
-// three), 1,000 page ids to check, and the DO's answer of 1,000 CSV lines.
-const exportBody = (i) => JSON.stringify([{ id: `b${i}`, type: 'paragraph', props: {}, content: [{ type: 'text', text: `Gövde ${i} ${'dışa aktarılan metin '.repeat(25_000)}`.slice(0, 499_000), styles: {} }], children: [] }]);
+// Export (Plan 6 Task 9): four page bodies of ~480 KB (420,000 characters; a 1.5 MB answer stops
+// after three), 1,000 page ids to check, and the DO's answer of 1,000 CSV lines.
+const exportBody = (i) => JSON.stringify([{ id: `b${i}`, type: 'paragraph', props: {}, content: [{ type: 'text', text: `Gövde ${i} ${'dışa aktarılan metin '.repeat(25_000)}`.slice(0, 420_000), styles: {} }], children: [] }]);
 const exportPages = Array.from({ length: 4 }, () => crypto.randomUUID()).sort();
 for (const [i, id] of exportPages.entries()) {
   sql.prepare(`INSERT INTO pages (id, parent_id, parent_kind, space_kind, space_id, acl_id, title, search_title, search_body, content_json, position, created_by, created_at, edited_by, edited_at)
@@ -232,7 +232,9 @@ dbAnswers.csv = JSON.stringify({
 });
 {
   const first = await (await call('/api/export/pages', json('POST', { ids: exportPages }, { cookie }))).json();
-  if (first.pages.length !== 3 || first.next !== exportPages[3]) throw new Error('the export pages case does not answer 3 bodies (1.5 MB)');
+  const bytes = new TextEncoder().encode(JSON.stringify(first)).length;
+  if (first.pages.length !== 3 || first.next === null || bytes < 1_000_000 || bytes > 2_000_000) throw new Error(`the export pages case answers ${first.pages.length} bodies, ${bytes} bytes`);
+  console.log(`export pages case: ${first.pages.length} bodies, ${bytes} bytes`);
 }
 const rowProps = (i) => ({ Durum: 'Sürüyor', Etiketler: ['acil', 'yeni'], Tarih: '2026-12-05', Sorumlu: ['owner@bench.test'], Puan: i, Telefon: '+90 555', Proje: [`${ORIGIN}/p/${projeler}`] });
 

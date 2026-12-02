@@ -2,6 +2,8 @@
 // the page's address, and a reference the reader cannot see says only that it is inaccessible (F1):
 // no link, no label, no id. The result goes through blocksToMarkdown.
 import { buttonTemplate } from '../blocks/button';
+import { escapeText } from '../blocks/markdown-inline';
+import { MAX_BUTTON_BLOCKS_BYTES } from '../blocks/spec';
 import type { Block, InlineContent, Link, StyledText, TableContent } from '../blocks/types';
 
 export type ExportCtx = {
@@ -21,8 +23,16 @@ export type ExportCtx = {
 
 const MEDIA: ReadonlySet<string> = new Set(['image', 'video', 'audio', 'file', 'pdf']);
 const FILES = '/api/files/';
+const UUID_PART = '[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}';
+/** A file of this workspace, exactly `/api/files/<page>/<file>` (as `files` values store it): the only address an export fetches (review M4). */
+const OWN_FILE = new RegExp(`^/api/files/${UUID_PART}/${UUID_PART}$`);
+export const isOwnFileUrl = (url: string): boolean => OWN_FILE.test(url);
+
+/** A Markdown file's first line: the page title as a level-1 heading, its Markdown and HTML escaped (review M2). */
+export const titleHeading = (title: string): string => `# ${escapeText(title)}`;
 const PAGE_HREF = /^(?:https?:\/\/[^/]+)?\/p\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})(?:[?#].*)?$/i;
 const COLORS = { backgroundColor: 'default', textColor: 'default', textAlignment: 'left' } as const;
+const encoder = new TextEncoder();
 
 /** A relative path as a link target: spaces, `%` and `#` encoded in each segment. */
 const pathHref = (path: string) => path.split('/').map((s) => s.replace(/[%# ]/g, encodeURIComponent)).join('/');
@@ -80,7 +90,7 @@ export function exportBlocks(blocks: Block[], ctx: ExportCtx): Block[] {
   };
   const fileHref = (url: string) => {
     if (!url.startsWith(FILES)) return url;
-    const path = ctx.filePath(url);
+    const path = isOwnFileUrl(url) ? ctx.filePath(url) : null;
     return path === null ? origin + url : pathHref(path);
   };
 
@@ -124,9 +134,15 @@ export function exportBlocks(blocks: Block[], ctx: ExportCtx): Block[] {
         const name = path.split('/').pop()!.replace(/\.csv$/i, '');
         return paragraph(b.id, [link(pathHref(path), name)], children);
       }
-      case 'button':
-        // A labelled section: the button's fence, its template rewritten like the page.
-        return { ...b, props: { ...b.props, blocks: JSON.stringify(list(buttonTemplate(b))) }, children };
+      case 'button': {
+        // A labelled section: the button's fence, its template rewritten like the page. A template the
+        // rewrite (longer addresses) took past the cap would be written empty: it follows the button's
+        // name as a paragraph instead, so nothing is lost (review M11).
+        const template = list(buttonTemplate(b));
+        const json = JSON.stringify(template);
+        if (encoder.encode(json).length <= MAX_BUTTON_BLOCKS_BYTES) return { ...b, props: { ...b.props, blocks: json }, children };
+        return paragraph(b.id, [{ type: 'text', text: str(b.props.name), styles: { bold: true } }], [...template, ...children]);
+      }
       default: {
         const out: Block = { ...b, children };
         if (MEDIA.has(b.type) && typeof b.props.url === 'string') out.props = { ...b.props, url: fileHref(b.props.url) };

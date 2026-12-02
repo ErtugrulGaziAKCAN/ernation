@@ -17,7 +17,10 @@ const jsonText = (c: Context<AppEnv>, text: string) => c.body(text, 200, { 'cont
 /** Mounted at /api/export (export.ts). Every route needs the web session (F26). */
 export const exportRoutes = new Hono<AppEnv>();
 
-/** POST /api/export/plan { root, subpages } → { pages: { id, parent_id, kind, title, icon }[] }. */
+/**
+ * POST /api/export/plan { root, subpages } or { roots } (≤ 1,000 rows: the pages under them) →
+ * { pages: { id, parent_id, kind, title, icon }[] }.
+ */
 exportRoutes.post('/plan', async (c) => {
   const me = await requireUser(c);
   requireSession(me);
@@ -31,7 +34,7 @@ exportRoutes.post('/plan', async (c) => {
   );
 });
 
-/** POST /api/export/pages { ids } (≤ 50) → { pages: { id, title, content_json }[]; next } (≤ 1.5 MB of bodies a call). */
+/** POST /api/export/pages { ids } (≤ 50) → { pages: { id, title, content }[]; next } (≤ 1.5 MB of bodies a call; `content`: the blocks). */
 exportRoutes.post('/pages', async (c) => {
   const me = await requireUser(c);
   requireSession(me);

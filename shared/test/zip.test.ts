@@ -76,5 +76,7 @@ describe('zipParts', () => {
     const many = Array.from({ length: 65_536 }, (_, i) => ({ path: `${i}.md`, data: empty, mtime }));
     expect(() => zipParts(many)).toThrow(ZipTooLarge);
     expect(() => zipParts(many.slice(1))).not.toThrow();
+    // A name past its 16-bit length field (review M3).
+    expect(() => zipParts([{ path: 'ş'.repeat(32_768), data: empty, mtime }])).toThrow(ZipTooLarge);
   });
 });

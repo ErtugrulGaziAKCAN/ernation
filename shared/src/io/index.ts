@@ -2,4 +2,4 @@
 export { crc32, zipParts, ZipTooLarge, type ZipEntry } from './zip';
 export { parseCsv, toCsv, type CsvDelimiter } from './csv';
 export { safeFileName, safeName } from './names';
-export { exportBlocks, refIds, type ExportCtx } from './export-blocks';
+export { exportBlocks, isOwnFileUrl, refIds, titleHeading, type ExportCtx } from './export-blocks';

@@ -763,7 +763,7 @@ export class Workspace extends DurableObject {
   /**
    * POST /api/databases/:id/export (query.ts `exportRows`, Plan 6 Task 9): 1,000 rows a call as CSV
    * lines on the reader's masked rows, `{ header, csv, rows, next_cursor }` as JSON text.
-   * `input`: `{ view?, link?, cursor?, tz, locale, origin }` (`link` and `origin` from the Worker's checks).
+   * `input`: `{ view?, link?, cursor?, stale_ok?, tz, locale, origin }` (`link` and `origin` from the Worker's checks).
    */
   exportCsv(by: Caller, dbId: string, input: unknown, access: { level: Level }): Promise<DbResult<string>> {
     return this.lock(async () => {

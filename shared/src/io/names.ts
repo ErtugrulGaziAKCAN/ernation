@@ -2,15 +2,19 @@
 
 const ILLEGAL = /[/\\:*?"<>|\u0000-\u001f\u007f]/g;
 const EDGES = /^[\s.]+|[\s.]+$/g;
-const RESERVED = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])$/i;
+const RESERVED = /^(con|prn|aux|nul|com[1-9]|lpt[1-9]|conin\$|conout\$)$/i;
 const MAX_CHARS = 100;
 
-function clean(title: string): string {
-  let s = title.replace(ILLEGAL, '').replace(EDGES, '');
+/** NFC (an NFD and an NFC "Şirket" are one file on APFS and Windows), without illegal characters, trimmed, at most `max` characters. */
+function clean(title: string, max: number): string {
+  let s = title.normalize('NFC').replace(ILLEGAL, '').replace(EDGES, '');
   const chars = [...s];
-  if (chars.length > MAX_CHARS) s = chars.slice(0, MAX_CHARS).join('').replace(EDGES, '');
+  if (chars.length > max) s = chars.slice(0, max).join('').replace(EDGES, '');
   return s;
 }
+
+/** Windows takes `CON`, `con.txt` and `CON .txt` alike: the part before the first dot, its trailing spaces and dots dropped. */
+const reserved = (s: string) => RESERVED.test(s.split('.')[0]!.replace(/[ .]+$/, ''));
 
 function unique(stem: string, ext: string, used: Set<string>): string {
   let name = stem + ext;
@@ -21,22 +25,23 @@ function unique(stem: string, ext: string, used: Set<string>): string {
 
 /**
  * A name for `title`: without `/ \ : * ? " < > |` and control characters, spaces and dots trimmed,
- * at most 100 characters, `_` after a Windows reserved name (CON, PRN, AUX, NUL, COM1–9, LPT1–9),
+ * in NFC, at most `max` (100) characters, `_` after a Windows reserved name (CON, PRN, AUX, NUL, COM1–9,
+ * LPT1–9, CONIN$, CONOUT$; also before an extension or trailing spaces),
  * and " 2", " 3"… after a name `used` already holds, ignoring case; empty → `untitled`. The name is
  * added to `used`.
  */
-export function safeName(title: string, used: Set<string>, untitled: string): string {
-  let s = clean(title) || clean(untitled) || '_';
-  if (RESERVED.test(s.split('.')[0]!)) s = s.replace(/^[^.]*/, (stem) => stem + '_');
+export function safeName(title: string, used: Set<string>, untitled: string, max = MAX_CHARS): string {
+  let s = clean(title, max) || clean(untitled, max) || '_';
+  if (reserved(s)) s = s.replace(/^[^.]*/, (stem) => stem.replace(/[ .]+$/, '') + '_');
   return unique(s, '', used);
 }
 
 /** As `safeName`, for a file name: a short extension stays at the end ("foto 2.png"). */
-export function safeFileName(name: string, used: Set<string>, untitled: string): string {
-  const s = clean(name) || clean(untitled) || '_';
+export function safeFileName(name: string, used: Set<string>, untitled: string, max = MAX_CHARS): string {
+  const s = clean(name, max) || clean(untitled, max) || '_';
   const m = /^(.+?)(\.[A-Za-z0-9]{1,10})$/.exec(s);
   let stem = m ? m[1]! : s;
   const ext = m ? m[2]! : '';
-  if (RESERVED.test(stem.split('.')[0]!)) stem = stem.replace(/^[^.]*/, (x) => x + '_');
+  if (reserved(stem)) stem = stem.replace(/^[^.]*/, (x) => x.replace(/[ .]+$/, '') + '_');
   return unique(stem, ext, used);
 }

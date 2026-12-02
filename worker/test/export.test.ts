@@ -3,7 +3,7 @@ import { parseCsv, type Level } from '@ernation/shared';
 import { beforeAll, describe, expect, it } from 'vitest';
 import type { Workspace } from '../src/databases/workspace-do';
 import type { Env } from '../src/env';
-import { EXPORT_CHUNK_BYTES, PAGES_SQL, planSql, VISIBLE_SQL } from '../src/export/export';
+import { EXPORT_CHUNK_BYTES, PAGES_SQL, planSql, rowsPlanSql, VISIBLE_SQL } from '../src/export/export';
 import { dbHelpers, json, ops, pid, refusal, rows } from './db-helpers';
 import { bootstrapOwner, countingDb, createTeamspace, insertPage, mintToken, newUser, send, type Who } from './helpers';
 
@@ -46,7 +46,7 @@ const plan = (who: Who, root: string, subpages = true) => send('POST', '/api/exp
 const pagesOf = (who: Who, ids: string[]) => send('POST', '/api/export/pages', who, { ids });
 const visibleOf = (who: Who, ids: string[]) => send('POST', '/api/export/visible', who, { ids });
 const exportDb = (who: Who, db: string, body: Record<string, unknown> = {}) => send('POST', `/api/databases/${db}/export`, who, { tz: 'Europe/Istanbul', locale: 'tr', ...body });
-type CsvAnswer = { header: string[] | null; csv: string; rows: { id: string; title: string; has_body: boolean }[]; next_cursor: string | null };
+type CsvAnswer = { header: string[] | null; csv: string; rows: { id: string; title: string; has_body: boolean; has_pages: boolean }[]; next_cursor: string | null; restarted?: true };
 const csvOf = async (who: Who, db: string, body: Record<string, unknown> = {}) => {
   const res = await exportDb(who, db, body);
   const text = await res.text();
@@ -77,6 +77,7 @@ describe('export plan', () => {
   let torun = '';
   let db = '';
   let rowSub = '';
+  let row1 = '';
   beforeAll(async () => {
     root = await pageFor([[ali, 'full'], [bea, 'view']], 'Kök');
     a = await insertPage({ title: 'A', createdBy: ali.id, parent: root });
@@ -88,6 +89,7 @@ describe('export plan', () => {
     await e.DB.prepare('UPDATE pages SET trashed_at = 1 WHERE id = ?').bind(trashed).run();
     db = (await newDb(ali, 'Görevler', [], [], { parent: root, subpageBlock: false })).id;
     const [row] = await rows(ali, db, [{ title: 'Satır 1' }, { title: 'Satır 2' }]);
+    row1 = row.id;
     rowSub = await insertPage({ title: 'Satır notu', createdBy: ali.id, parent: row.id });
   });
 
@@ -96,17 +98,21 @@ describe('export plan', () => {
     const text = await res.text();
     expect(res.status, text).toBe(200);
     const pages = (JSON.parse(text) as { pages: PlanPage[] }).pages;
-    // Breadth-first: the root (its parent never named), then each level; rows come through the CSV.
+    // Breadth-first: the root (its parent never named), then each level. A database is listed, not
+    // walked into: its rows come through the CSV and the pages under them from those rows (review I2).
     expect(pages[0]).toEqual({ id: root, parent_id: null, kind: 'page', title: 'Kök', icon: null });
     expect(new Set(pages.slice(1, 3).map((p) => p.id))).toEqual(new Set([a, db]));
-    expect(pages.slice(3).map((p) => p.id).sort()).toEqual([a1, rowSub].sort());
+    expect(pages.slice(3).map((p) => p.id)).toEqual([a1]);
     expect(pages.find((p) => p.id === db)!.kind).toBe('database');
-    expect(pages.find((p) => p.id === rowSub)!.parent_id).not.toBe(db);
-    for (const secret of [gizli, torun, 'Gizli', 'Çöpteki', 'Satır 1']) expect(text).not.toContain(secret);
+    for (const secret of [gizli, torun, 'Gizli', 'Çöpteki', 'Satır', rowSub]) expect(text).not.toContain(secret);
+    // From the rows: the pages under them, the row as their parent.
+    const under = await send('POST', '/api/export/plan', bea, { roots: [row1, crypto.randomUUID(), gizli] });
+    expect(((await json(under)) as { pages: PlanPage[] }).pages).toEqual([{ id: rowSub, parent_id: row1, kind: 'page', title: 'Satır notu', icon: null }]);
+    expect(await refusal(await send('POST', '/api/export/plan', bea, { roots: Array.from({ length: 1001 }, () => row1) }))).toEqual({ status: 400, code: 'invalid_request' });
     // The owner of the hidden page gets it and what is under it.
     const hers = ((await json(await plan(ali, root))) as { pages: PlanPage[] }).pages.map((p) => p.id);
     expect(hers).toEqual(expect.arrayContaining([gizli, torun]));
-    expect(hers).toHaveLength(7);
+    expect(hers).toHaveLength(6);
     // Without sub-pages: the root alone; a page the reader cannot see is not found.
     expect(((await json(await plan(bea, root, false))) as { pages: PlanPage[] }).pages.map((p) => p.id)).toEqual([root]);
     expect(await refusal(await plan(bea, gizli))).toEqual({ status: 404, code: 'page_not_found' });
@@ -121,6 +127,12 @@ describe('export plan', () => {
     await e.DB.prepare(`UPDATE acl_grants SET level = 'full' WHERE acl_id = ? AND principal = ?`).bind(`c:${page}`, `u:${misafir.id}`).run();
     expect((await plan(misafir, page)).status).toBe(200);
     expect((await exportDb(misafir, gdb)).status).toBe(200);
+    // A database lower down that the guest may only view is not in their plan (its CSV would be refused; review M6).
+    const viewOnly = await insertPage({ title: 'Yalnız görüntüleme', createdBy: ali.id, parent: page });
+    await ownAcl(viewOnly, [[ali, 'full'], [misafir, 'view']]);
+    const theirs = ((await json(await plan(misafir, page))) as { pages: PlanPage[] }).pages.map((p) => p.id);
+    expect(theirs).toEqual([page, gdb]);
+    expect(((await json(await plan(ali, page))) as { pages: PlanPage[] }).pages.map((p) => p.id)).toContain(viewOnly);
     // A member needs only `view`.
     expect((await plan(bea, root)).status).toBe(200);
   });
@@ -155,13 +167,12 @@ describe('export plan', () => {
       await counted.db.prepare(sql).bind(...args).first();
       return counted.rowsRead();
     };
-    // The 7-page plan above (2 rows walked through): measured, see spec §12.
-    const planRows = await run(planSql(true), root, ali.id, 5001);
+    // The 6-page plan above (the database's rows are not walked): measured, see spec §12.
+    const planRows = await run(planSql(true, 'member'), root, ali.id, 5001);
     const pageRows = await run(PAGES_SQL, JSON.stringify([root, a, a1]), bea.id, EXPORT_CHUNK_BYTES);
     const visibleRows = await run(VISIBLE_SQL, JSON.stringify([root, a, gizli, crypto.randomUUID()]), bea.id);
-    console.log(`export rows read: plan(7 pages) ${planRows}, pages(3) ${pageRows}, visible(4) ${visibleRows}`);
-    // Measured: 59 (7 pages and the 2 rows walked through, the caller's ACLs), 44, 19.
-    expect(planRows).toBeLessThanOrEqual(3 * 9 + 40);
+    console.log(`export rows read: plan(6 pages) ${planRows}, pages(3) ${pageRows}, visible(4) ${visibleRows}`);
+    expect(planRows).toBeLessThanOrEqual(3 * 6 + 40);
     expect(pageRows).toBeLessThanOrEqual(3 * 3 + 40);
     expect(visibleRows).toBeLessThanOrEqual(4 * 3 + 40);
   });
@@ -194,9 +205,9 @@ describe('export pages and visible', () => {
     while (left.length) {
       const res = await pagesOf(bea, left);
       expect(res.status).toBe(200);
-      const answer = (await res.json()) as { pages: { id: string; title: string; content_json: string | null }[]; next: string | null };
+      const answer = (await res.json()) as { pages: { id: string; title: string; content: unknown[] | null }[]; next: string | null };
       calls++;
-      const size = answer.pages.reduce((n, p) => n + (p.content_json?.length ?? 0), 0);
+      const size = answer.pages.reduce((n, p) => n + new TextEncoder().encode(JSON.stringify(p.content)).length, 0);
       if (answer.pages.some((p) => p.id === big)) expect(answer.pages).toHaveLength(1);
       else expect(size).toBeLessThanOrEqual(1_500_000);
       // In id order.
@@ -206,6 +217,28 @@ describe('export pages and visible', () => {
     }
     expect(seen.sort()).toEqual([...ids].sort());
     expect(calls).toBeGreaterThanOrEqual(3);
+  });
+
+  it('a quote-dense body of about 1.8 MB comes alone, as blocks, under D1\'s 2,000,000-byte value limit (review I1)', async () => {
+    const page = await pageFor([[ali, 'full']], 'Tırnaklı');
+    // 880,000 quotes: 1.76 MB as stored JSON; escaped again as a string it would be 3.5 MB.
+    const blocks = [{ id: 'q', type: 'paragraph', props: {}, content: [{ type: 'text', text: '"'.repeat(880_000) + 'şğü', styles: {} }], children: [] }];
+    const stored = JSON.stringify(blocks);
+    expect(new TextEncoder().encode(stored).length).toBeGreaterThan(1_750_000);
+    const id = await insertPage({ title: 'Tırnak', createdBy: ali.id, parent: page });
+    const small = await insertPage({ title: 'Küçük', createdBy: ali.id, parent: page });
+    await e.DB.prepare('UPDATE pages SET content_json = ? WHERE id = ?').bind(stored, id).run();
+    await e.DB.prepare('UPDATE pages SET content_json = ? WHERE id = ?').bind(JSON.stringify([{ id: 's', type: 'paragraph', props: {}, content: [], children: [] }]), small).run();
+    const ordered = [id, small].sort();
+    const res = await pagesOf(ali, ordered);
+    const text = await res.text();
+    expect(res.status, text.slice(0, 200)).toBe(200);
+    expect(new TextEncoder().encode(text).length).toBeLessThan(2_000_000);
+    const answer = JSON.parse(text) as { pages: { id: string; content: unknown[] }[]; next: string | null };
+    const quoted = answer.pages.find((p) => p.id === id) ?? (await json(await pagesOf(ali, [id]))).pages[0];
+    expect(quoted.content).toEqual(blocks);
+    // Budgeted by bytes: it never shares a call with another page.
+    expect(answer.pages).toHaveLength(1);
   });
 
   it('an invisible id is dropped and not named', async () => {
@@ -344,12 +377,20 @@ describe('database export', () => {
     expect((await csvOf(ali, gorevler, { view: stored })).answer.rows.map((r) => r.title)).toEqual(['Görev 2', '=Görev 3']);
   });
 
-  // Plan 6 Task 8 adds templates (`pages.template`, the DO's `template: true`): enable once it merges.
-  it.skip('a template is not exported (F10)', async () => {
+  it('a template is not exported (F10)', async () => {
     const res = await send('POST', `/api/databases/${gorevler}/templates`, ali, { title: 'Toplantı şablonu' });
-    expect(res.status).toBe(201);
-    const { text } = await csvOf(ali, gorevler);
+    expect(res.status, await res.clone().text()).toBe(201);
+    const tpl = ((await res.json()) as { template: { id: string } }).template.id;
+    const sub = await insertPage({ title: 'Şablonun alt sayfası', createdBy: ali.id, parent: tpl });
+    await e.DB.prepare('UPDATE pages SET under_template = 1 WHERE id = ?').bind(sub).run();
+    const { text, answer } = await csvOf(ali, gorevler);
     expect(text).not.toContain('Toplantı şablonu');
+    expect(answer.rows.map((r) => r.id)).not.toContain(tpl);
+    // Nor its pages, planned from rows.
+    expect(((await json(await send('POST', '/api/export/plan', ali, { roots: [tpl] }))) as { pages: unknown[] }).pages).toEqual([]);
+    // Exporting the template page itself (its editor) keeps what is under it.
+    const own = ((await json(await plan(ali, tpl))) as { pages: PlanPage[] }).pages.map((p) => p.id);
+    expect(own).toEqual([tpl, sub]);
   });
 
   it('2,500 rows come in 3 calls with no repeats', async () => {
@@ -399,5 +440,101 @@ describe('database export', () => {
     // has_body: only the row with a body.
     const firstRows = (await measured(null)).answer.rows;
     expect(firstRows.filter((r) => r.has_body).map((r) => r.title)).toEqual(['Satır 7']);
+  });
+
+  it('rows changed between calls start the database again (restarted), unless stale_ok (review M7)', async () => {
+    const { id: db } = await newDb(ali, 'Değişen', [], [[bea, 'view']]);
+    await rows(ali, db, [{ title: 'Bir' }]);
+    expect((await csvOf(ali, db)).answer.rows).toHaveLength(1);
+    const stale = staleCursor(db);
+    await rows(ali, db, [{ title: 'İki' }]);
+    const again = (await csvOf(ali, db, { cursor: stale })).answer;
+    expect(again.restarted).toBe(true);
+    expect(again.header).toEqual(['Ad']);
+    expect(again.rows.map((r) => r.title).sort()).toEqual(['Bir', 'İki']);
+    const kept = (await csvOf(ali, db, { cursor: stale, stale_ok: true })).answer;
+    expect(kept.restarted).toBeUndefined();
+    expect(kept.rows.map((r) => r.title).sort()).toEqual(['Bir', 'İki']);
+  });
+
+  it('has_body sees a body with only an image or a bookmark; an empty paragraph is none (review M8)', async () => {
+    const { id: db } = await newDb(ali, 'Gövdeler', [], [[bea, 'view']]);
+    const made = await rows(ali, db, [{ title: 'Görsel' }, { title: 'Yer imi' }, { title: 'Boş' }, { title: 'Hiç' }]);
+    const set = (i: number, blocks: unknown[]) => e.DB.prepare(`UPDATE pages SET content_json = ?, content_text = '' WHERE id = ?`).bind(JSON.stringify(blocks), made[i].id).run();
+    await set(0, [{ id: 'i', type: 'image', props: { url: 'https://example.test/a.png' }, children: [] }]);
+    await set(1, [{ id: 'p', type: 'paragraph', props: {}, content: [], children: [] }, { id: 'b', type: 'bookmark', props: { url: 'https://example.test' }, children: [] }]);
+    await set(2, [{ id: 'e', type: 'paragraph', props: {}, content: [], children: [] }]);
+    const flags = (await csvOf(bea, db)).answer.rows.map((r) => [r.title, r.has_body]);
+    expect(flags).toEqual([['Görsel', true], ['Yer imi', true], ['Boş', false], ['Hiç', false]]);
+  });
+
+  it('a rich text cell mentioning a page the reader cannot see says "Erişilemeyen sayfa" (review M9)', async () => {
+    const { id: db, schema } = await newDb(ali, 'Notlar', [{ name: 'Not', type: 'rich_text' }], [[bea, 'view']]);
+    const not = pid(schema, 'Not');
+    const secret = await pageFor([[ali, 'full']], 'Gizli plan');
+    const open = await pageFor([[ali, 'full'], [bea, 'view']], 'Açık plan');
+    const mention = (id: string, label: string) => ({ type: 'mention', props: { kind: 'page', id, date: '', label } });
+    await rows(ali, db, [{ title: 'Satır', values: { [not]: [{ type: 'text', text: 'Bkz. ', styles: {} }, mention(secret, 'Gizli plan'), { type: 'text', text: ' ve ', styles: {} }, mention(open, 'Açık plan')] } }]);
+    const { text } = await csvOf(bea, db);
+    expect(text).toContain('Bkz. Erişilemeyen sayfa ve Açık plan');
+    expect(text).not.toContain('Gizli');
+    expect((await csvOf(ali, db)).text).toContain('Bkz. Gizli plan ve Açık plan');
+    expect((await csvOf(bea, db, { locale: 'en' })).text).toContain('Bkz. Inaccessible page ve Açık plan');
+  });
+});
+
+/** A cursor of `db` at offset 0 made at a version the database no longer has. */
+function staleCursor(db: string): string {
+  return btoa(JSON.stringify({ d: db, o: 0, v: -1 })).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+
+describe('a large database in an export (review I2)', () => {
+  it('a 10,000-row database with a few row sub-pages: the plan does not read its rows; the pages come from the rows the CSV flags', async () => {
+    const page = await pageFor([[ali, 'full'], [bea, 'view']], 'Büyük veritabanı sayfası');
+    const { id: db } = await newDb(ali, 'On bin', [], [], { parent: page, subpageBlock: false });
+    await e.DB.prepare(
+      `WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 10000)
+       INSERT INTO pages (id, parent_id, parent_kind, kind, space_kind, space_id, acl_id, title, search_title, search_body, created_by, created_at, edited_by, edited_at, position)
+       SELECT ${uuidSql}, d.id, 'database', 'row', d.space_kind, d.space_id, d.acl_id, 'Satır ' || i, '', '', d.created_by, 1, d.created_by, 1, printf('a%05d', i) FROM n, pages d WHERE d.id = ?1`,
+    ).bind(db).run();
+    const withPages = (await e.DB.prepare(`SELECT id FROM pages WHERE parent_id = ? ORDER BY position LIMIT 3`).bind(db).all<{ id: string }>()).results.map((r) => r.id);
+    const subs: string[] = [];
+    for (const r of withPages) subs.push(await insertPage({ title: 'Satır notu', createdBy: ali.id, parent: r }));
+    // A row page the member cannot see under one of them: not flagged, not planned.
+    const hiddenSub = await insertPage({ title: 'Gizli satır notu', createdBy: ali.id, parent: withPages[0]! });
+    await ownAcl(hiddenSub, [[ali, 'full']]);
+
+    const counted = countingDb(e.DB);
+    const planned = await counted.db.prepare(planSql(true, 'member')).bind(page, bea.id, 5001).first<{ n: number; j: string }>();
+    expect(JSON.parse(planned!.j).map((p: PlanPage) => p.id)).toEqual([page, db]);
+    console.log(`plan of a page holding a 10,000-row database: ${counted.rowsRead()} rows read`);
+    expect(counted.rowsRead()).toBeLessThanOrEqual(100);
+
+    // The CSV calls flag the rows with pages under them; the plan from those rows reads only them.
+    const flagged: string[] = [];
+    let cursor: string | undefined;
+    let calls = 0;
+    do {
+      const { answer } = await csvOf(bea, db, cursor ? { cursor } : {});
+      flagged.push(...answer.rows.filter((r) => r.has_pages).map((r) => r.id));
+      cursor = answer.next_cursor ?? undefined;
+      calls++;
+    } while (cursor);
+    expect(calls).toBe(10);
+    expect(flagged.sort()).toEqual([...withPages].sort());
+    const rowsCounted = countingDb(e.DB);
+    const under = await rowsCounted.db.prepare(rowsPlanSql('member')).bind(JSON.stringify(flagged), bea.id, 5001).first<{ n: number; j: string }>();
+    expect(JSON.parse(under!.j).map((p: PlanPage) => p.id).sort()).toEqual([...subs].sort());
+    // Measured 88: the 3 rows, their 4 children, and the reader's ACLs (myAclsSql: this file grants Bea many pages).
+    console.log(`plan from 3 flagged rows: ${rowsCounted.rowsRead()} rows read`);
+    expect(rowsCounted.rowsRead()).toBeLessThanOrEqual(150);
+  }, 60_000);
+
+  it('more than 5,000 pages under rows → export_too_large', async () => {
+    const page = await pageFor([[ali, 'full']], 'Çok alt sayfa');
+    const { id: db } = await newDb(ali, 'Kalabalık', [], [], { parent: page, subpageBlock: false });
+    const [row] = await rows(ali, db, [{ title: 'Dolu satır' }]);
+    await children(row.id, 5001).run();
+    expect(await refusal(await send('POST', '/api/export/plan', ali, { roots: [row.id] }))).toEqual({ status: 413, code: 'export_too_large', params: { max: 5000 } });
   });
 });

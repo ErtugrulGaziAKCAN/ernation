@@ -1,7 +1,7 @@
 // A store-only ZIP writer (method 0, no compression): the export bundles Markdown, CSV and files
 // the browser already holds, so the archive is built as a list of parts for a Blob without copying
-// the file bytes. Names are UTF-8 (general-purpose flag bit 11). No ZIP64: more than 65,535 entries
-// or 4 GiB throw ZipTooLarge.
+// the file bytes. Names are UTF-8 (general-purpose flag bit 11). No ZIP64: more than 65,535 entries,
+// 4 GiB or a name over 65,535 bytes throw ZipTooLarge.
 
 export class ZipTooLarge extends Error {
   constructor() {
@@ -58,7 +58,8 @@ export function zipParts(entries: ZipEntry[]): Uint8Array[] {
   for (const e of entries) {
     const name = enc.encode(e.path);
     const size = e.data.length;
-    if (size > MAX_BYTES || offset > MAX_BYTES) throw new ZipTooLarge();
+    // A name longer than its 16-bit length field would corrupt the archive (review M3).
+    if (name.length > 0xffff || size > MAX_BYTES || offset > MAX_BYTES) throw new ZipTooLarge();
     const crc = crc32(e.data);
     const { time, date } = dosTime(e.mtime);
     const local = new Uint8Array(30 + name.length);

@@ -38,6 +38,13 @@ describe('csv', () => {
 
   it('cells starting with = are prefixed with \' on export', () => {
     const text = toCsv([['=1+2', '+90 555', '-5', '@SUM(A1)', '\tx', '\ry', 'a=b']]);
-    expect(parseCsv(text).header).toEqual(["'=1+2", "'+90 555", "'-5", "'@SUM(A1)", "'\tx", "'\ry", 'a=b']);
+    expect(parseCsv(text).header).toEqual(["'=1+2", "'+90 555", '-5', "'@SUM(A1)", "'\tx", "'\ry", 'a=b']);
+    // Plain numbers keep their sign (review M1); anything else after a sign is guarded.
+    expect(parseCsv(toCsv([['-5', '+3', '-1.234,5', '12%', '-1+2', '-A1']])).header).toEqual(['-5', '+3', '-1.234,5', '12%', "'-1+2", "'-A1"]);
+  });
+
+  it('blank lines are no records; a quoted empty field is one (review M10)', () => {
+    expect(parseCsv('a,b\r\n1,2\r\n\r\n3,4\n\n').rows).toEqual([['1', '2'], ['3', '4']]);
+    expect(parseCsv('a\n""\n\nb\n').rows).toEqual([[''], ['b']]);
   });
 });

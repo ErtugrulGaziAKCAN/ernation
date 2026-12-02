@@ -34,6 +34,7 @@ export function ExportDialog(props: { target: ExportTarget; onClose(): void }) {
     setProgress({ done: 0, total: 1 });
     const gen = runExport(target, opts, {
       plan: api.export.plan,
+      planRows: api.export.planRows,
       pages: api.export.pages,
       visible: api.export.visible,
       csv: api.export.csv,

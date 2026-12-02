@@ -25,4 +25,14 @@ describe('safeName', () => {
     expect(safeFileName('aux.txt', used, 'dosya')).toBe('aux_.txt');
     expect(safeFileName('', used, 'dosya')).toBe('dosya');
   });
+
+  it('NFC, CON before an extension or spaces, CONIN$, and the length cap (review M3)', () => {
+    const used = new Set<string>();
+    expect(safeName('S\u0327irket', used, 'x')).toBe('Şirket');
+    expect(safeName('Şirket', used, 'x')).toBe('Şirket 2');
+    expect(safeFileName('CON .txt', new Set(), 'x')).toBe('CON_.txt');
+    expect(safeName('conin$', new Set(), 'x')).toBe('conin$_');
+    expect(safeName('CONOUT$', new Set(), 'x')).toBe('CONOUT$_');
+    expect(safeName('a'.repeat(50), new Set(), 'x', 20)).toBe('a'.repeat(20));
+  });
 });

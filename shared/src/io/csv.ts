@@ -1,11 +1,14 @@
 // CSV for export (RFC 4180 with CRLF line ends) and import (delimiter sniffing).
 
-/** A cell that would start a formula in a spreadsheet (OWASP CSV injection): `=`, `+`, `-`, `@`, tab, CR. */
+/** A cell that would start a formula in a spreadsheet (OWASP CSV injection): `=`, `+`, `-`, `@`, tab, CR; plain numbers excepted. */
 const FORMULA_START = /^[=+\-@\t\r]/;
 const NEEDS_QUOTES = /[",\r\n]|^\s|\s$/;
 
+/** A plain number (`-5`, `+3`, `1.234,5`, `12%`): no spreadsheet reads it as a formula, so it keeps its sign (review M1). */
+const PLAIN_NUMBER = /^[+-]?\d[\d.,]*%?$/;
+
 function field(v: string): string {
-  const s = FORMULA_START.test(v) ? `'${v}` : v;
+  const s = FORMULA_START.test(v) && !PLAIN_NUMBER.test(v) ? `'${v}` : v;
   return NEEDS_QUOTES.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
 }
 
@@ -33,7 +36,7 @@ function sniff(text: string): CsvDelimiter {
   return ',';
 }
 
-/** RFC 4180 CSV: a BOM is dropped, the delimiter sniffed from the header line, rows padded or cut to the header's width. */
+/** RFC 4180 CSV: a BOM is dropped, the delimiter sniffed from the header line, blank lines skipped, rows padded or cut to the header's width. */
 export function parseCsv(input: string): { header: string[]; rows: string[][]; delimiter: CsvDelimiter } {
   const text = input.startsWith('﻿') ? input.slice(1) : input;
   const delimiter = sniff(text);
@@ -76,7 +79,8 @@ export function parseCsv(input: string): { header: string[]; rows: string[][]; d
       endCell();
       i++;
     } else if (c === '\r' || c === '\n') {
-      endRow();
+      // A blank line (nothing on it, not even "") is no record (review M10).
+      if (started || row.length > 0) endRow();
       i += c === '\r' && text[i + 1] === '\n' ? 2 : 1;
     } else {
       started = true;

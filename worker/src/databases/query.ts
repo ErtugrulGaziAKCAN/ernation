@@ -41,7 +41,8 @@ import {
   type WeekStart,
 } from '@ernation/shared';
 import { rankOf, UUID } from '../acl/acl';
-import { exportable, shownProperties } from '../export/csv-rows';
+import { exportable, INACCESSIBLE, pageMentions, richText, rowFlagsSql, shownProperties } from '../export/csv-rows';
+import { VISIBLE_SQL } from '../export/export';
 import { aclsOf, emailReadOf, emailsReadOf, isRow, parentItemOf, rowOf, ROW_COLUMNS, type CachedRow, type DbCache, type DbCacheStore, type Ensured, type PageRowOut } from './cache';
 import { addressesStmt, addressOf, type AddressRow } from './address';
 import { listableUserSql } from '../users/routes';
@@ -1170,7 +1171,15 @@ export function queryRows(ctx: RowsCtx, by: Caller, dbId: string, input: unknown
 export const EXPORT_ROWS = 1000;
 
 /** What an export call answers (as JSON text): the header on the first call only. */
-export type ExportCsvAnswer = { header: string[] | null; csv: string; rows: { id: string; title: string; has_body: boolean }[]; next_cursor: string | null };
+export type ExportCsvAnswer = {
+  header: string[] | null;
+  csv: string;
+  /** The rows written; `has_body`: their body holds something, `has_pages`: a live page the reader can see is under them. */
+  rows: { id: string; title: string; has_body: boolean; has_pages: boolean }[];
+  next_cursor: string | null;
+  /** Rows changed since the cursor was made: this answer starts the database again (header included). */
+  restarted?: true;
+};
 
 /**
  * POST /api/databases/:id/export (Workspace.exportCsv): the rows of `dbId` as CSV lines, 1,000 per
@@ -1190,19 +1199,37 @@ export function exportRows(ctx: RowsCtx, by: Caller, dbId: string, input: unknow
     const view = input.view ?? null;
     const cursor = input.cursor ?? null;
     const origin = input.origin ?? '';
-    if ((view !== null && typeof view !== 'string') || typeof origin !== 'string' || origin.length > 200) return refuse(400, 'invalid_request');
-    const offset = cursor === null ? 0 : decodeCursor(cursor, dbId, undefined);
+    const staleOk = input.stale_ok ?? false;
+    if ((view !== null && typeof view !== 'string') || typeof origin !== 'string' || origin.length > 200 || typeof staleOk !== 'boolean') return refuse(400, 'invalid_request');
+    let offset = cursor === null ? 0 : decodeCursor(cursor, dbId, undefined);
     const m = await matchQuery(ctx, by, dbId, { view_id: view, link: input.link ?? null, group_by: null, sub_group_by: null, calculations: {}, tz: input.tz, locale: input.locale }, access);
     if (!m.ok) return m;
     const { db, result, shown, titles, common, now } = m.value;
-    // Rows a sub-item view shows only for context did not match its filter.
+    // Rows written since the cursor was made may repeat or be skipped: the export starts this
+    // database again (`restarted`), unless the caller accepts that (`stale_ok`, after a few restarts; review M7).
+    const restarted = cursor !== null && !staleOk && (cursorJson(cursor as string) as { v?: unknown }).v !== db.version;
+    if (restarted) offset = 0;
+    // Rows a sub-item view shows only for context did not match its filter; templates are none (F10).
     const matched = exportable(result.entries.filter((e) => !e.context).map((e) => shown.get(e.row.id)!.row));
     const page = matched.slice(offset, offset + EXPORT_ROWS);
     const props = shownProperties(db.schema.properties, m.value.view);
+    // Page mentions in text cells say only "Erişilemeyen sayfa" for a page the reader cannot see (F1; review M9).
+    const mentioned = [...new Set(page.flatMap((r) => props.flatMap((p) => (p.type === 'rich_text' ? pageMentions(r.values[p.id]) : []))))];
+    const ids = page.map((r) => r.id);
+    const [flags, seen] = ids.length
+      ? await ctx.d1.batch<Record<string, unknown>>([
+          ctx.d1.prepare(rowFlagsSql(by.role)).bind(JSON.stringify(ids), by.id),
+          ...(mentioned.length ? [ctx.d1.prepare(VISIBLE_SQL).bind(JSON.stringify(mentioned), by.id)] : []),
+        ])
+      : [];
+    const flagOf = new Map(((flags?.results ?? []) as { id: string; has_body: number; has_pages: number }[]).map((r) => [r.id, r]));
+    const visibleMentions = new Set<string>(seen ? (JSON.parse((seen.results[0] as { j: string }).j) as { visible: string[] }).visible : []);
+    const inaccessible = INACCESSIBLE[common.locale];
     // People by name only: the users map without emails (displayText falls back to an email).
     const users = new Map([...ctx.computer.users].map(([id, u]) => [id, { name: u.name, email: '' }] as const));
     const dctx = { locale: common.locale, tz: common.tz, now, users, titles };
     const cell = (p: PropertyDef, r: CachedRow): string => {
+      if (p.type === 'rich_text') return richText(r.values[p.id], (id) => visibleMentions.has(id), inaccessible);
       if (p.type !== 'files') return displayText(p, rawValue(p, r), dctx);
       const files = Array.isArray(r.values[p.id]) ? (r.values[p.id] as unknown[]) : [];
       return files
@@ -1214,19 +1241,12 @@ export function exportRows(ctx: RowsCtx, by: Caller, dbId: string, input: unknow
         .join(', ');
     };
     const csv = toCsv(page.map((r) => props.map((p) => cell(p, r as CachedRow))));
-    const ids = page.map((r) => r.id);
-    const bodies = ids.length
-      ? await ctx.d1
-          .prepare(`SELECT p.id FROM json_each(?1) j CROSS JOIN pages p ON p.id = j.value WHERE COALESCE(p.content_text, '') <> '' OR p.content_json LIKE '%/api/files/%'`)
-          .bind(JSON.stringify(ids))
-          .all<{ id: string }>()
-      : null;
-    const withBody = new Set((bodies?.results ?? []).map((r) => r.id));
     const answer: ExportCsvAnswer = {
       header: offset === 0 ? props.map((p) => p.name) : null,
       csv,
-      rows: page.map((r) => ({ id: r.id, title: r.title, has_body: withBody.has(r.id) })),
+      rows: page.map((r) => ({ id: r.id, title: r.title, has_body: flagOf.get(r.id)?.has_body === 1, has_pages: flagOf.get(r.id)?.has_pages === 1 })),
       next_cursor: offset + EXPORT_ROWS < matched.length ? encodeCursor(dbId, offset + EXPORT_ROWS, db.version) : null,
+      ...(restarted ? { restarted: true as const } : {}),
     };
     return ok(JSON.stringify(answer));
   });

@@ -243,7 +243,15 @@ export type TemplateUse = { template?: string | null; view?: string | null; valu
 /** POST /api/export/plan rows (Plan 6 Task 9). */
 export type ExportPlanPage = { id: string; parent_id: string | null; kind: 'page' | 'database' | 'row'; title: string; icon: string | null };
 /** POST /api/databases/:id/export: CSV lines without the header, the header on the first call only. */
-export type ExportCsvAnswer = { header: string[] | null; csv: string; rows: { id: string; title: string; has_body: boolean }[]; next_cursor: string | null };
+export type ExportCsvAnswer = {
+  header: string[] | null;
+  csv: string;
+  /** `has_body`: the row's body holds something; `has_pages`: a page the reader can see is under it. */
+  rows: { id: string; title: string; has_body: boolean; has_pages: boolean }[];
+  next_cursor: string | null;
+  /** Rows changed since the cursor: the answer starts the database again (header included). */
+  restarted?: true;
+};
 export type LinkPreview = { url: string; title: string | null; description: string | null; image: string | null; icon: string | null };
 
 export class ApiError extends Error {
@@ -483,13 +491,16 @@ export const api = {
     /** The root and (with `subpages`) the live descendants the caller sees, breadth-first (≤ 5,000: 413 export_too_large). */
     plan: (root: string, subpages: boolean, signal?: AbortSignal) =>
       request<{ pages: ExportPlanPage[] }>('POST', '/api/export/plan', { root, subpages }, signal).then((r) => r.pages),
-    /** Bodies of ≤ 50 pages in id order, ≤ 1.5 MB a call; `next`: the first id left. Ids the caller cannot see are absent. */
+    /** The pages under ≤ 1,000 rows (those a CSV call flagged `has_pages`). */
+    planRows: (roots: string[], signal?: AbortSignal) =>
+      request<{ pages: ExportPlanPage[] }>('POST', '/api/export/plan', { roots }, signal).then((r) => r.pages),
+    /** Bodies (`content`: the blocks) of ≤ 50 pages in id order, ≤ 1.5 MB a call; `next`: the first id left. Ids the caller cannot see are absent. */
     pages: (ids: string[], signal?: AbortSignal) =>
-      request<{ pages: { id: string; title: string; content_json: string | null }[]; next: string | null }>('POST', '/api/export/pages', { ids }, signal),
+      request<{ pages: { id: string; title: string; content: unknown[] | null }[]; next: string | null }>('POST', '/api/export/pages', { ids }, signal),
     /** Which of ≤ 1,000 ids the caller can see. */
     visible: (ids: string[], signal?: AbortSignal) => request<{ visible: string[] }>('POST', '/api/export/visible', { ids }, signal).then((r) => r.visible),
     /** 1,000 rows of a database as CSV lines (the header with the first call). */
-    csv: (db: string, body: { view?: string; link?: string; cursor?: string; tz: string; locale: 'tr' | 'en' }, signal?: AbortSignal) =>
+    csv: (db: string, body: { view?: string; link?: string; cursor?: string; stale_ok?: boolean; tz: string; locale: 'tr' | 'en' }, signal?: AbortSignal) =>
       request<ExportCsvAnswer>('POST', `/api/databases/${db}/export`, body, signal),
     /** A file's bytes (GET /api/files/…); a refusal or a network failure throws. */
     file: async (url: string, signal?: AbortSignal) => {
