@@ -2,7 +2,7 @@
 // one database's rows. Pure code; the Workspace DO runs it, the browser can too. Plan 5 Task 2 adds
 // in-view search, calculations, group settings and row moves.
 export * from './types';
-export { RELATIVE_DAYS, type RelativeDay, type WeekStart } from '../database/dates';
+export { instantOfWall, RELATIVE_DAYS, todayIn, type RelativeDay, type WeekStart } from '../database/dates';
 export { groupSlice, pagePerGroup, perGroupSize, runQuery, validateQuery, type QueryCheck } from './run';
 export { cursorJson, encodeCursor } from './cursor';
 // The order of a view's sorts, for a client placing a changed row where the sort puts it (a sorted board, Plan 5 Task 6).

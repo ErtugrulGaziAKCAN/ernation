@@ -740,6 +740,14 @@ test('seed the sweep workspace', async ({ browser }) => {
   const linked = (id: string) => apiIn<{ pages: unknown[] }>(owner, 'GET', `/api/pages/${id}/backlinks`).then((r) => r.pages.length);
   await expect.poll(() => linked(backlinkTarget), { timeout: 20_000 }).toBe(1);
   await expect.poll(() => linked(plan), { timeout: 20_000 }).toBe(1);
+  // Search (Plan 6 Task 2): a teamspace page and a private one whose bodies hold "bütçe kararı"; the
+  // screens wait until the room has written both bodies back to the search index.
+  const meetingNotes = await page({ kind: 'teamspace', id: genel }, TITLES.meetingNotes, '🗒️');
+  await write(meetingNotes, 'Bu toplantıda bütçe kararı alındı.');
+  const secretPlan = await page(priv, TITLES.secretPlan);
+  await write(secretPlan, 'Bütçe kararı gizli ayrıntı içeriyor.');
+  const found = () => apiIn<{ results: { id: string }[] }>(owner, 'POST', '/api/search', { q: 'butce karari' }).then((r) => r.results.map((x) => x.id));
+  await expect.poll(found, { timeout: 20_000 }).toEqual(expect.arrayContaining([meetingNotes, secretPlan]));
   const dbs = await seedDatabases(owner, genel, priv, memberId);
   const inline = await seedInline(owner, genel, closed, dbs.tasks);
   // The Inbox (Plan 6 Task 7): what the seed's shares and assignments sent the member goes to the
@@ -762,7 +770,7 @@ test('seed the sweep workspace', async ({ browser }) => {
   await apiIn(owner, 'POST', '/api/inbox/archive', { scope: 'all', archived: true });
   const seed: Seed = {
     clientId, redirect: REDIRECT, genel, closed, tree, child, plan, long, privatePage, shared, editor, locked, allBlocks, menus, media, history, historyEmpty, buttonPage,
-    backlinkTarget, backlinkSource, ...dbs, ...inline,
+    backlinkTarget, backlinkSource, meetingNotes, secretPlan, ...dbs, ...inline,
   };
   writeFileSync(SEED_FILE, JSON.stringify(seed, null, 2));
   await Promise.all([ctx.close(), memberCtx.close(), guestCtx.close()]);

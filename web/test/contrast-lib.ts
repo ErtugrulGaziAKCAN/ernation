@@ -232,3 +232,23 @@ add('inbox reply box: text on input-bg', 'text', 'input-bg', TEXT);
 add('inbox reply placeholder: text-tertiary on input-bg', 'text-tertiary', 'input-bg', LARGE);
 add('inbox switch on: accent vs menu-bg', 'accent', 'menu-bg', LARGE);
 add('inbox switch off track: switch-off vs menu-bg', 'switch-off', 'menu-bg', LARGE);
+// Quick find (Plan 6 Task 2): the box and its placeholder, the filter buttons (off, on, hovered),
+// a result's title, path, snippet, "Alan değeri" tag and date on the window and on the selected
+// row, "Daha fazla", the truncation hint and the key hint; the date panel's pressed choice.
+add('search box text: text on menu-bg', 'text', 'menu-bg', TEXT);
+add('search box placeholder: text-tertiary on menu-bg', 'text-tertiary', 'menu-bg', LARGE);
+add('search filter button: text-secondary on menu-bg', 'text-secondary', 'menu-bg', TEXT);
+add('search filter button hovered: text-secondary on button-hover over menu-bg', 'text-secondary', ['menu-bg', 'button-hover'], TEXT);
+add('search filter button on: text on blue-bg', 'text', 'blue-bg', TEXT);
+for (const [n, l] of [['menu-bg', ['menu-bg']], ['the selected row (bg-hover over menu-bg)', ['menu-bg', 'bg-hover']]] as const) {
+  add(`search result title: text on ${n}`, 'text', [...l], TEXT);
+  add(`search result snippet: text-secondary on ${n}`, 'text-secondary', [...l], TEXT);
+  add(`search result path and date, truncation and key hints: text-tertiary on ${n}`, 'text-tertiary', [...l], TEXT);
+  add(`search result icon: icon-secondary on ${n}`, 'icon-secondary', [...l], LARGE);
+}
+add('search "Alan değeri" tag: text-secondary on gray-bg', 'text-secondary', 'gray-bg', TEXT);
+add('search date choice pressed: text on blue-bg', 'text', 'blue-bg', TEXT);
+add('search date choice pressed border: accent vs menu-bg', 'accent', 'menu-bg', LARGE);
+// The "İçinde" page chips (fix round 1): the title and the remove button on the chip, hovered too.
+add('search page chip remove: text-secondary on blue-bg', 'text-secondary', 'blue-bg', TEXT);
+add('search page chip remove hovered: text-secondary on button-hover over blue-bg', 'text-secondary', ['blue-bg', 'button-hover'], TEXT);

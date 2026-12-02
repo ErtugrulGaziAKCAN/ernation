@@ -23,7 +23,8 @@ import {
   movePeek,
   neighbours,
   peekKeys,
-  peekStep,
+  peekOnTop,
+  peekStepOver,
   rowControl,
   rowOrder,
   peekWidth,
@@ -48,8 +49,6 @@ function useMaybeDbState(store: DbStore | null): DbState | null {
   return useSyncExternalStore(subscribe, () => store?.getState() ?? null, () => null);
 }
 
-/** Whether no layer (a menu, a window) opened after the peek (its own frame is one: it covers the page on purpose). */
-const onTop = (el: HTMLElement) => ![...document.querySelectorAll('[data-layer]')].some((l) => l !== el && el.compareDocumentPosition(l) & Node.DOCUMENT_POSITION_FOLLOWING);
 
 const editable = (t: EventTarget | null) =>
   t instanceof HTMLElement && (t.isContentEditable || t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.tagName === 'SELECT');
@@ -95,14 +94,15 @@ export function Peek({ pageId, view, rowId }: { pageId: string; view: string | n
   // The keys while the peek is open: the previous and next row anywhere on the page; Escape when no later layer (a menu) holds it.
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      const s = peekStep(e, platform);
+      const el = ref.current;
+      // Only while no later layer (the quick find, a menu) is over the peek, as Escape and Tab.
+      const s = peekStepOver(e, platform, el);
       if (s !== 0) {
         e.preventDefault();
         void step(s);
         return;
       }
-      const el = ref.current;
-      if (e.key !== 'Escape' || e.defaultPrevented || !el || !onTop(el)) return;
+      if (e.key !== 'Escape' || e.defaultPrevented || !el || !peekOnTop(el)) return;
       // A field closed by this Escape (a cell's editor) is gone already: the Escape was its.
       if (e.target instanceof Node && !e.target.isConnected) return;
       if (!claim(e)) return;
@@ -187,7 +187,7 @@ export function Peek({ pageId, view, rowId }: { pageId: string; view: string | n
 
   // The center peek keeps Tab inside it (it is aria-modal, as Modal).
   const onDialogKey = (e: ReactKeyboardEvent<HTMLDivElement>) => {
-    if (mode !== 'center' || e.key !== 'Tab' || !ref.current || !onTop(ref.current)) return;
+    if (mode !== 'center' || e.key !== 'Tab' || !ref.current || !peekOnTop(ref.current)) return;
     const dialog = e.currentTarget;
     const controls = tabbables(dialog);
     const to = tabWrap(e.shiftKey, controls.indexOf(document.activeElement as HTMLElement), controls.length);
@@ -262,6 +262,8 @@ export function Peek({ pageId, view, rowId }: { pageId: string; view: string | n
     <div
       role="dialog"
       aria-modal={mode === 'center' ? 'true' : undefined}
+      // The quick find opens over the peek (shell/shortcuts.ts, searchBlocked).
+      data-search-over=""
       aria-label={mp.label(title)}
       tabIndex={-1}
       className={`peek peek-${mode}`}
