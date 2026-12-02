@@ -11,6 +11,7 @@ import { VISIBLE_NO_TEMPLATES_SQL } from '../export/export';
 import { callerOf, workspace } from '../databases/stub';
 import type { AppEnv } from '../env';
 import { patchPage, restorePage, trashPage } from '../pages/write';
+import { fileSigner, imageFilePath, type FileSigner } from '../files/signed';
 import { sendPageMeta } from '../rooms/page-room';
 import { v1Json, v1User } from './door';
 
@@ -91,12 +92,16 @@ function databaseLevel(access: PageAccess | null): PageAccess {
 }
 
 /** What a Worker-built Notion object knows of its reader: `visible` names the pages they see. */
-export function workerNotionCtx(c: Context<AppEnv>, visible: (id: string) => boolean): NotionCtx {
+export function workerNotionCtx(c: Context<AppEnv>, visible: (id: string) => boolean, signedFile?: FileSigner): NotionCtx {
   return {
     origin: new URL(c.req.url).origin, now: Date.now(), tz: c.env.WORKSPACE_TZ ?? 'UTC', lang: c.get('lang') ?? 'tr',
-    dataSourceOf: (id) => id, visible,
+    dataSourceOf: (id) => id, visible, ...(signedFile ? { signedFile } : {}),
   };
 }
+
+/** The signer of a database's file icon and cover (P7-R76; none when neither is a file). */
+export const databaseSigner = (c: Context<AppEnv>, row: { icon: string | null; cover: string | null }) =>
+  fileSigner(c.env, new URL(c.req.url).origin, [imageFilePath(row.icon), imageFilePath(row.cover)]);
 
 /** Plain text of a Notion rich text array (`plain_text`, else `text.content`); undefined when absent. */
 export function plainOf(v: unknown): string | undefined {
@@ -131,14 +136,14 @@ async function seenAddresses(c: Context<AppEnv>, me: AuthUser, values: [string |
   for (const n of named) if (n.ids.some((id) => !seen.has(id))) fail(400, n.code);
 }
 
-/** Notion's database object (data_sources: its one data source) from its row. */
-export function databaseObject(c: Context<AppEnv>, row: DatabaseRow): Record<string, unknown> {
+/** Notion's database object (data_sources: its one data source) from its row; `signedFile`: its file icon and cover signed (`databaseSigner`). */
+export function databaseObject(c: Context<AppEnv>, row: DatabaseRow, signedFile?: FileSigner): Record<string, unknown> {
   const meta: PageMeta = {
     id: row.id, parent_kind: row.parent_kind, parent_id: row.parent_id, space_kind: row.space_kind, icon: row.icon, cover: row.cover,
     locked: row.locked === 1, trashed_at: row.trashed_at, created_at: row.created_at, created_by: row.created_by, edited_at: row.edited_at,
     edited_by: row.edited_by, title: row.title,
   };
-  const ctx = workerNotionCtx(c, (id) => id === row.parent_id && row.parent_seen === 1);
+  const ctx = workerNotionCtx(c, (id) => id === row.parent_id && row.parent_seen === 1, signedFile);
   const page = toNotionPage({ meta }, null, ctx);
   return {
     object: 'database',
@@ -165,7 +170,7 @@ async function databaseAnswer(c: Context<AppEnv>, me: AuthUser, raw: string): Pr
   const { extra } = await resolveDatabase(c, me, raw, (id) => [databaseRowStmt(c.env.DB, id, me.id)]);
   const row = extra[0]?.results[0] as DatabaseRow | undefined;
   if (!row) fail(404, 'page_not_found');
-  return c.json(databaseObject(c, row));
+  return c.json(databaseObject(c, row, await databaseSigner(c, row)));
 }
 
 export const v1Databases = new Hono<AppEnv>();

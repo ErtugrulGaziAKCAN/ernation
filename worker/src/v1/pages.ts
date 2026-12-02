@@ -14,6 +14,7 @@ import { unwrap } from '../databases/result';
 import { callerOf, workspace } from '../databases/stub';
 import type { AppEnv, Env } from '../env';
 import { createPages, movePage, pageCover, pageIcon, pageTitle, patchPage, requireTemplateWrite, restorePage, trashPage, type PageMetaOut } from '../pages/write';
+import { fileSigner, imageFilePath, type FileSigner } from '../files/signed';
 import { copyFits } from '../rooms/flush';
 import { sendPageMeta } from '../rooms/page-room';
 import { resolveDatabase } from './databases';
@@ -97,8 +98,8 @@ async function viewOf(db: D1Database, me: AuthUser, ids: string[]): Promise<{ se
 }
 
 /** A plain page's Notion context: it names no data source, and its parent page only when the caller sees it. */
-const plainCtx = (env: Env, origin: string, lang: 'tr' | 'en', visible: (id: string) => boolean): NotionCtx => ({
-  origin, now: Date.now(), tz: env.WORKSPACE_TZ ?? 'UTC', lang, dataSourceOf: (id) => id, visible,
+const plainCtx = (env: Env, origin: string, lang: 'tr' | 'en', visible: (id: string) => boolean, signedFile?: FileSigner): NotionCtx => ({
+  origin, now: Date.now(), tz: env.WORKSPACE_TZ ?? 'UTC', lang, dataSourceOf: (id) => id, visible, ...(signedFile ? { signedFile } : {}),
 });
 
 /**
@@ -111,7 +112,9 @@ async function pageObject(env: Env, me: AuthUser, m: MetaRow, origin: string, la
     id: m.id, parent_kind: m.parent_kind, parent_id: m.parent_id, space_kind: m.space_kind, icon: m.icon, cover: m.cover, locked: m.locked === 1,
     trashed_at: m.trashed_at, created_at: m.created_at, created_by: m.created_by, edited_at: m.edited_at, edited_by: m.edited_by, title: m.title,
   };
-  return JSON.stringify(toNotionPage({ meta }, null, plainCtx(env, origin, lang, (id) => id === m.parent_id && m.parent_seen === 1)));
+  // A file icon or cover is a signed address (P7-R76).
+  const signedFile = await fileSigner(env, origin, [imageFilePath(m.icon), imageFilePath(m.cover)]);
+  return JSON.stringify(toNotionPage({ meta }, null, plainCtx(env, origin, lang, (id) => id === m.parent_id && m.parent_seen === 1, signedFile)));
 }
 
 async function readPage(c: Context<AppEnv>, me: AuthUser, id: string): Promise<Response> {

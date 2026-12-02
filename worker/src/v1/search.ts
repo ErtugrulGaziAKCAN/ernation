@@ -4,6 +4,7 @@ import { z } from 'zod';
 import { fail, jsonBody } from '../auth/http';
 import type { AppEnv } from '../env';
 import type { RelatedDb } from '../databases/schema-mask';
+import { fileSigner, imageFilePath, type FileSigner } from '../files/signed';
 import { listRecent, SEARCH_MAX_LIMIT, searchPages } from '../search/search';
 import { dataSourceObject } from './data-sources';
 import type { DatabaseRow } from './databases';
@@ -69,14 +70,17 @@ v1Search.post('/', async (c) => {
     text = await searchPages(c.env.DB, me, { q: query, title_only: true, kinds, limit, cursor, sort }, 'v1', origin);
   }
   const answer = JSON.parse(text) as { results: Item[]; next_cursor: string | null };
+  // File icons and covers, signed in one pass (P7-R76).
+  const signedFile = await fileSigner(c.env, origin, answer.results.flatMap((i) => [imageFilePath(i.icon), imageFilePath(i.cover)]));
   const ctx = (item: Item): NotionCtx => ({
+    ...(signedFile ? { signedFile } : {}),
     origin, now: Date.now(), tz: c.env.WORKSPACE_TZ ?? 'UTC', lang: c.get('lang') ?? 'tr',
     // A row's parent names its data source (v1ItemSql's `parent_ds`, only with a parent the reader sees).
     dataSourceOf: (id) => (id === item.parent_id && item.parent_ds ? item.parent_ds : id),
     // The item names its parent only when the reader sees it (v1ItemSql); titles are plain text.
     visible: (id) => id === item.parent_id,
   });
-  const results = answer.results.map((item) => (item.kind === 'database' ? dataSource(c, item) : pageObject(item, ctx(item))));
+  const results = answer.results.map((item) => (item.kind === 'database' ? dataSource(c, item, signedFile) : pageObject(item, ctx(item))));
   const out = { ...EMPTY, results, next_cursor: answer.next_cursor, has_more: answer.next_cursor !== null };
   return v1Json(c, JSON.stringify(out));
 });
@@ -113,7 +117,7 @@ function pageObject(item: Item, ctx: NotionCtx): Record<string, unknown> {
  * v1ItemSql read: the schema masked against the related databases the reader sees (a hidden one is
  * absent from `related`, so its relations name neither it nor its data source, P7-R12/F5).
  */
-function dataSource(c: Context<AppEnv>, item: Item): Record<string, unknown> {
+function dataSource(c: Context<AppEnv>, item: Item, signedFile?: FileSigner): Record<string, unknown> {
   const db = item.db ?? { schema: '{"properties":[],"sub_items":null}', ds: item.id, inline: 0 };
   const row: DatabaseRow = {
     id: item.id, title: item.title, icon: item.icon, cover: item.cover, locked: item.locked, trashed_at: null,
@@ -122,5 +126,5 @@ function dataSource(c: Context<AppEnv>, item: Item): Record<string, unknown> {
     schema: db.schema, data_source_id: db.ds === item.id ? null : db.ds, inline: db.inline, parent_seen: item.parent_id !== null ? 1 : 0,
   };
   const related = new Map<string, RelatedDb>(Object.entries(item.related ?? {}).map(([id, r]) => [id, { ds: r.ds, schema: r.schema }]));
-  return dataSourceObject(c, row, related);
+  return dataSourceObject(c, row, related, signedFile);
 }

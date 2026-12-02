@@ -1637,6 +1637,38 @@ function referencedPages(schema: Schema, rows: Iterable<CachedRow>, origin: stri
   return out;
 }
 
+/** A stored file path of this workspace (`/api/files/<page>/<file>`): what a Notion file object signs. */
+const FILE_PATH = /^\/api\/files\/[0-9a-f-]{36}\/[0-9a-f-]{36}$/;
+
+/**
+ * The file paths a Notion-shaped answer of `rows` shows (P7-R76): files values of the properties
+ * `keep` names (all when null) and, with `images`, the rows' `file:` icons and covers.
+ */
+function filePathsOf(schema: Schema, rows: Iterable<CachedRow>, keep: ReadonlySet<string> | null, images: boolean): string[] {
+  const out = new Set<string>();
+  const files = schema.properties.filter((p) => p.type === 'files' && (keep === null || keep.has(p.id)));
+  for (const r of rows) {
+    for (const p of files) {
+      const v = r.values[p.id];
+      if (Array.isArray(v)) for (const f of v) if (isObj(f) && typeof f.url === 'string' && FILE_PATH.test(f.url)) out.add(f.url);
+    }
+    if (images) for (const v of [r.icon, r.cover]) if (typeof v === 'string' && v.startsWith('file:')) out.add(`/api/files/${v.slice(5)}`);
+  }
+  return [...out];
+}
+
+/**
+ * The NotionCtx `signedFile` of an answer naming file `paths` (Task 3/4 + Task 7, P7-R76): signed in
+ * one pass by the DO's signer; none when no file is named. A production host without
+ * FILE_URL_SECRET gives no file address: 503 file_urls_unavailable (P7-R89).
+ */
+async function fileSignerOf(ctx: RowsCtx, origin: string, paths: string[]): Promise<DbResult<Pick<NotionCtx, 'signedFile'>>> {
+  if (paths.length === 0 || !ctx.signFiles) return ok({});
+  const signed = await ctx.signFiles(origin, paths);
+  if (!signed) return refuse(503, 'file_urls_unavailable');
+  return ok({ signedFile: (path: string) => signed.get(path) });
+}
+
 /**
  * What a Notion-shaped answer knows of its reader (Task 2's NotionCtx): the DO's visibility for rows
  * and databases, and for any other page a value names by reference (`refs`) one D1 lookup of the
@@ -1735,7 +1767,9 @@ async function notionList(ctx: RowsCtx, by: Caller, m: Matched, input: Record<st
   const more = start + page.length < list.length;
   const last = page[page.length - 1];
   const next = more && last ? base64urlJson({ d: db.id, k: keyOf(last), id: last.row.id }) : null;
-  const nctx = await notionCtxOf(ctx, by, vis, db, common, referencedPages(db.schema, page.map((x) => x.row), common.origin, keep), now);
+  const signer = await fileSignerOf(ctx, common.origin, filePathsOf(db.schema, page.map((x) => x.row), keep, true));
+  if (!signer.ok) return signer;
+  const nctx = { ...(await notionCtxOf(ctx, by, vis, db, common, referencedPages(db.schema, page.map((x) => x.row), common.origin, keep), now)), ...signer.value };
   const pctx = wanted ? { ...nctx, properties: wanted } : nctx;
   const results = page.map((x) => toNotionPage({ row: notionRowOf(x), meta: rowMetaOf(db, x.row) }, schema, pctx));
   return ok(JSON.stringify({ object: 'list', results, next_cursor: next, has_more: more, type: 'page_or_data_source', page_or_data_source: {} }));
@@ -1807,7 +1841,9 @@ export function propertyItems(
     const offset = opts.cursor === undefined ? 0 : decodeItemsCursor(opts.cursor, rowId, propId);
     const s = mask(vis, ctx.store, db.schema, row, override);
     const nrow = notionRowOf(s);
-    const nctx = await notionCtxOf(ctx, by, vis, db, { tz, locale, origin }, referencedPages(db.schema, [s.row], origin, new Set([prop.id])), now);
+    const signer = await fileSignerOf(ctx, origin, filePathsOf(db.schema, [s.row], new Set([prop.id]), false));
+    if (!signer.ok) return signer;
+    const nctx = { ...(await notionCtxOf(ctx, by, vis, db, { tz, locale, origin }, referencedPages(db.schema, [s.row], origin, new Set([prop.id])), now)), ...signer.value };
     const item = (type: string, v: unknown) => ({ object: 'property_item', id: prop.id, type, [type]: v });
     let items: Record<string, unknown>[] | null = null;
     const value = rowValue(prop, nrow);
@@ -1877,7 +1913,9 @@ export function notionPage(
       await vis.load(ctx.d1, by, [], [...people, s.row.created_by, s.row.edited_by]);
     }
     const trashedAt = opts.trashedAt ?? null;
-    const nctx = await notionCtxOf(ctx, by, vis, db, { tz, locale, origin }, referencedPages(db.schema, [s.row], origin), now);
+    const signer = await fileSignerOf(ctx, origin, filePathsOf(db.schema, [s.row], null, true));
+    if (!signer.ok) return signer;
+    const nctx = { ...(await notionCtxOf(ctx, by, vis, db, { tz, locale, origin }, referencedPages(db.schema, [s.row], origin), now)), ...signer.value };
     return ok(JSON.stringify(toNotionPage({ row: notionRowOf(s, trashedAt), meta: rowMetaOf(db, s.row, trashedAt) }, schemaFor(ctx.store, vis, db.schema), nctx)));
   });
 }

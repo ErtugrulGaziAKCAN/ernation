@@ -1,6 +1,7 @@
 import { DurableObject } from 'cloudflare:workers';
 import type { Level, Schema } from '@ernation/shared';
 import { templateFreeSql, UUID } from '../acl/acl';
+import { fileSigningKey, signFileUrls } from '../files/signed';
 import type { Writer } from '../changes';
 import type { Env } from '../env';
 import { DbCacheStore, type DbCache, type Ensured } from './cache';
@@ -230,6 +231,8 @@ export class Workspace extends DurableObject {
     const ctx: RowsCtx = { d1: this.d1, store: this.cache, computer: this.computer, usersAt: this.usersAt, moved: new Map(), wrote: new Set() };
     ctx.present = (by, db, rows, vouched, schema, known, people) => presentRows(ctx, by, db, rows, vouched, schema, known, people);
     ctx.presentAgent = (by, db, rows, vouched, schema, known, origin, listable) => presentAgentRows(ctx, by, db, rows, vouched, schema, known, origin, listable);
+    const env = this.env as unknown as Env;
+    ctx.signFiles = (origin, paths) => (fileSigningKey(env, origin) === null ? Promise.resolve(null) : signFileUrls(env, origin, paths));
     return ctx;
   }
 

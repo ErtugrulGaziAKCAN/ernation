@@ -175,6 +175,11 @@ export type RowsCtx = {
   present?: Presenter;
   /** The same for an agent's write (the DO sets it). */
   presentAgent?: AgentPresenter;
+  /**
+   * Signs file paths for a Notion-shaped answer (P7-R76; the DO sets it): their signed addresses, or
+   * null when `origin` may not sign (a production host without FILE_URL_SECRET, P7-R89).
+   */
+  signFiles?: (origin: string, paths: string[]) => Promise<Map<string, { url: string; expiry_time: string }> | null>;
 };
 
 /** The rows an agent's write answers with, as the writer may see them. */

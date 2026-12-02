@@ -81,3 +81,23 @@ export async function verifyFileSignature(env: Env, origin: string, page: string
   if (at <= now || at > now + SIGNED_FILE_MS + 60_000) return false;
   return textEqual(sig, await signature(key, page, file, at));
 }
+
+/** A NotionCtx's `signedFile`: the address of a file path signed in advance (`signFileUrls`), else none. */
+export type FileSigner = (path: string) => SignedFile | undefined;
+
+/** The file path (`/api/files/<page>/<file>`) of a page column's `file:<page>/<file>` icon or cover; null for anything else. */
+export function imageFilePath(v: string | null | undefined): string | null {
+  return typeof v === 'string' && v.startsWith('file:') ? `/api/files/${v.slice('file:'.length)}` : null;
+}
+
+/**
+ * The signer of a Notion-shaped answer naming file `paths` (Task 3/4 objects, P7-R76): each signed
+ * once, in one pass; undefined when the answer names no file (no key needed then). A production host
+ * without FILE_URL_SECRET refuses with 503 file_urls_unavailable (P7-R89), as `signFileUrls` does.
+ */
+export async function fileSigner(env: Env, origin: string, paths: Iterable<string | null | undefined>): Promise<FileSigner | undefined> {
+  const list = [...new Set([...paths].filter((p): p is string => typeof p === 'string' && FILE_PATH.test(p)))];
+  if (list.length === 0) return undefined;
+  const signed = await signFileUrls(env, origin, list);
+  return (path) => signed.get(path);
+}

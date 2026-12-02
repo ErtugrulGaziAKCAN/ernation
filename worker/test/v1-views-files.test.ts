@@ -565,6 +565,76 @@ describe('signed file addresses (P7-R76)', () => {
   });
 });
 
+// The Task 3/4 merge with Task 7: every Notion file object a /v1 answer gives is a signed address
+// (NotionCtx.signedFile from signFileUrls, P7-R76) that downloads without any credential; a
+// production host without FILE_URL_SECRET gives no file address at all (503 file_urls_unavailable, P7-R89).
+describe('signed file objects in /v1 answers (Task 3/4 + Task 7)', () => {
+  const SIGNED = /\?exp=\d+&sig=[A-Za-z0-9_-]+$/;
+  /** Uploads `bytes` to page `page` as the owner's session; the stored file. */
+  async function fileOn(page: string, bytes: Uint8Array, name = 'ek.txt'): Promise<{ id: string; url: string }> {
+    const res = await SELF.fetch(`${ORIGIN}/api/files?page=${page}&name=${name}`, { method: 'POST', body: bytes, headers: { cookie: owner.cookie, 'content-type': 'text/plain', origin: ORIGIN } });
+    expect(res.status, await res.clone().text()).toBe(201);
+    return ((await res.json()) as { file: { id: string; url: string } }).file;
+  }
+  const download = async (url: string) => {
+    const res = await SELF.fetch(url);
+    return { status: res.status, bytes: new Uint8Array(await res.arrayBuffer()) };
+  };
+
+  it('a row\'s files value, icon and cover, a plain page\'s cover, a query result and property items are signed addresses that download with no credential', async () => {
+    const parent = await pageFor([[owner, 'full']]);
+    const made = await newDb(owner, 'İmzalı ekler', [{ name: 'Ek', type: 'files' }], [], { parent });
+    const ek = pid(made.schema, 'Ek');
+    const [row] = await rows(owner, made.id, [{ title: 'Ekli satır' }]);
+    const a = await fileOn(row!.id, new Uint8Array([1, 2, 3]));
+    const b = await fileOn(row!.id, new Uint8Array([4, 5]), 'kapak.txt');
+    expect((await send('PATCH', `/api/pages/${row!.id}/properties`, owner, { values: { [ek]: [{ name: 'Ek A', url: a.url }] } })).status).toBe(200);
+    expect((await send('PATCH', `/api/pages/${row!.id}`, owner, { cover: `file:${row!.id}/${b.id}`, icon: `file:${row!.id}/${a.id}` })).status).toBe(200);
+
+    const page = await ok(await v1('GET', `/v1/pages/${row!.id}`, ownerToken));
+    const value = page.properties.Ek.files[0];
+    expect(value).toMatchObject({ name: 'Ek A', type: 'file' });
+    expect(value.file.url).toMatch(SIGNED);
+    expect(await download(value.file.url)).toEqual({ status: 200, bytes: new Uint8Array([1, 2, 3]) });
+    expect(page.cover.file.url).toMatch(SIGNED);
+    expect((await download(page.cover.file.url)).bytes).toEqual(new Uint8Array([4, 5]));
+    expect(page.icon.file.url).toMatch(SIGNED);
+    // The data source query and the property items sign the same files.
+    const listed = await ok(await v1('POST', `/v1/data_sources/${made.id}/query`, ownerToken, {}));
+    expect(listed.results[0].properties.Ek.files[0].file.url).toMatch(SIGNED);
+    expect((await download(listed.results[0].properties.Ek.files[0].file.url)).status).toBe(200);
+    const items = await ok(await v1('GET', `/v1/pages/${row!.id}/properties/${ek}`, ownerToken));
+    const item = items.files?.[0] ?? items.results?.[0]?.files?.[0];
+    expect(item.file.url).toMatch(SIGNED);
+    // A plain page's file cover.
+    const plain = await pageFor([[owner, 'full']]);
+    const c = await fileOn(plain, new Uint8Array([9]), 'duz.txt');
+    expect((await send('PATCH', `/api/pages/${plain}`, owner, { cover: `file:${plain}/${c.id}` })).status).toBe(200);
+    const plainPage = await ok(await v1('GET', `/v1/pages/${plain}`, ownerToken));
+    expect(plainPage.cover.file.url).toMatch(SIGNED);
+    expect((await download(plainPage.cover.file.url)).bytes).toEqual(new Uint8Array([9]));
+  });
+
+  it('a production host without FILE_URL_SECRET answers a file object 503 file_urls_unavailable; an answer with no file still works', async () => {
+    const parent = await pageFor([[owner, 'full']]);
+    const made = await newDb(owner, 'Üretim ekleri', [{ name: 'Ek', type: 'files' }], [], { parent });
+    const ek = pid(made.schema, 'Ek');
+    const [withFile, without] = await rows(owner, made.id, [{ title: 'Dosyalı' }, { title: 'Dosyasız' }]);
+    const a = await fileOn(withFile!.id, new Uint8Array([1]));
+    expect((await send('PATCH', `/api/pages/${withFile!.id}/properties`, owner, { values: { [ek]: [{ name: 'Ek', url: a.url }] } })).status).toBe(200);
+    const prod = (path: string, method = 'GET', body?: unknown) =>
+      SELF.fetch(`https://ernation.example.com${path}`, {
+        method,
+        headers: { authorization: `Bearer ${ownerToken}`, 'notion-version': '2025-09-03', ...(body !== undefined ? { 'content-type': 'application/json' } : {}) },
+        ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+      });
+    await notionError(await prod(`/v1/pages/${withFile!.id}`), 503, 'file_urls_unavailable');
+    await notionError(await prod(`/v1/data_sources/${made.id}/query`, 'POST', {}), 503, 'file_urls_unavailable');
+    await notionError(await prod(`/v1/pages/${withFile!.id}/properties/${ek}`), 503, 'file_urls_unavailable');
+    expect((await prod(`/v1/pages/${without!.id}`)).status).toBe(200);
+  });
+});
+
 describe('expired uploads', () => {
   it('the cron claims expired uploads first: a claimed one cannot be attached, and a shard that fails keeps its claim for the next run', async () => {
     const parent = await pageFor([[owner, 'full']]);
