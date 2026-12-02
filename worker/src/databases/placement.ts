@@ -1,3 +1,4 @@
+import { EMBEDDED_LOAD_LIMIT } from '@ernation/shared';
 import { rankOf, rankOnPageSql, UUID } from '../acl/acl';
 import { insertChangesSql } from '../changes';
 import type { Env } from '../env';
@@ -72,12 +73,23 @@ export async function placeDatabase(env: Env, d1: D1Database, by: Caller, dbId: 
     if (refusal === 'page_content_frozen') return refuse(409, 'page_content_frozen');
     return refuse(503, 'content_save_retry');
   }
-  // One 'schema' change, only when the flag moved and the body followed.
+  // One 'schema' change, only when the flag moved and the body followed. A database turned inline
+  // loads 25 rows in its first view, as one made inline does, unless that view chose its own limit
+  // ("Tümü" stored as null cannot be told from never chosen: set, as Notion does; re-review N2).
   if (p.inline !== (inline ? 1 : 0)) {
-    await d1
-      .prepare(insertChangesSql(`SELECT p.id AS page_id, 'schema' AS kind, p.acl_id, ?2 AS actor_id, ?3 AS at FROM pages p WHERE p.id = ?1`, by))
-      .bind(dbId, by.id, now)
-      .run();
+    await d1.batch([
+      d1.prepare(insertChangesSql(`SELECT p.id AS page_id, 'schema' AS kind, p.acl_id, ?2 AS actor_id, ?3 AS at FROM pages p WHERE p.id = ?1`, by)).bind(dbId, by.id, now),
+      ...(inline
+        ? [
+            d1
+              .prepare(
+                `UPDATE databases SET views = json_set(views, '$[0].load_limit', ?2), views_version = views_version + 1
+                 WHERE page_id = ?1 AND json_type(views, '$[0]') = 'object' AND coalesce(json_type(views, '$[0].load_limit'), 'null') = 'null'`,
+              )
+              .bind(dbId, EMBEDDED_LOAD_LIMIT),
+          ]
+        : []),
+    ]);
   }
   return ok({ inline });
 }

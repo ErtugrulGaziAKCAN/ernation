@@ -116,6 +116,30 @@ describe('POST /api/databases/:id/placement', () => {
     expect(await e.DB.prepare('SELECT inline FROM databases WHERE page_id = ?').bind(id).first<number>('inline')).toBe(1);
   });
 
+  it("turning a full-page database inline gives its first view 25 rows when it set none; a chosen limit and the other views stay (re-review N2)", async () => {
+    const parent = await pageFor([[ali, 'full']]);
+    const viewsOf = async (id: string) => JSON.parse((await e.DB.prepare('SELECT views FROM databases WHERE page_id = ?').bind(id).first<string>('views'))!) as { id: string; load_limit: number | null }[];
+    const versionOf = (id: string) => e.DB.prepare('SELECT views_version FROM databases WHERE page_id = ?').bind(id).first<number>('views_version');
+    const made = await json(await send('POST', '/api/databases', ali, { parent: { kind: 'page', id: parent }, title: 'Tam sayfa' }));
+    const id = made.page.id as string;
+    const [first] = await viewsOf(id);
+    const added = await send('PATCH', `/api/databases/${id}/views`, ali, { ops: [{ op: 'add', view: { type: 'list', name: 'Liste' } }] });
+    expect(added.status).toBe(200);
+    expect((await viewsOf(id)).map((v) => v.load_limit)).toEqual([null, null]);
+    const before = await versionOf(id);
+    expect((await placement(ali, id, true)).status).toBe(200);
+    expect((await viewsOf(id)).map((v) => [v.id, v.load_limit])).toEqual([[first!.id, 25], [expect.any(String), null]]);
+    expect(await versionOf(id)).toBe((before ?? 0) + 1);
+    // The read answers it (the DO's cache follows D1).
+    const read = await json(await send('GET', `/api/databases/${id}?host=${parent}`, ali));
+    expect(read.database.views[0].load_limit).toBe(25);
+    // A limit the view chose stays through a round trip.
+    await send('PATCH', `/api/databases/${id}/views`, ali, { ops: [{ op: 'update', id: first!.id, patch: { load_limit: 50 } }] });
+    expect((await placement(ali, id, false)).status).toBe(200);
+    expect((await placement(ali, id, true)).status).toBe(200);
+    expect((await viewsOf(id))[0]!.load_limit).toBe(50);
+  });
+
   it('a block missing from the parent body is appended', async () => {
     const parent = await pageFor([[ali, 'full']]);
     const made = await json(await send('POST', '/api/databases', ali, { parent: { kind: 'page', id: parent }, title: 'Bloksuz', subpage_block: false }));
