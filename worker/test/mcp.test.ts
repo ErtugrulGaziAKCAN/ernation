@@ -1201,6 +1201,19 @@ describe('databases (Plan 4 Task 8)', () => {
     expect(restText).toContain('"restricted"');
     // A token with read_user_email reads the formula's email.
     expect((await ok(memberToken, 'fetch', { id: row!.id })).properties['Sorumlu e-posta']).toBe('member@mcp.test');
+
+    // Naming a person by email is refused as a missing capability, in a filter and in a write (rereview-2 m12):
+    // a guessed email would otherwise answer with that person's id and name.
+    for (const email of ['member@mcp.test', 'kimse@mcp.test']) {
+      const f = await call(editor, 'query', { database: gorevler(), filter: { property: 'Sorumlu', condition: 'contains', value: email } });
+      expect(f.data.error).toMatchObject({ code: 'capability_missing', status: 403, params: { capability: 'read_user_email' } });
+      const w = await call(editor, 'update-page', { id: row!.id, properties: { Sorumlu: [email] } });
+      expect(w.data.error).toMatchObject({ code: 'capability_missing', status: 403, params: { capability: 'read_user_email' } });
+    }
+    // By id both still work.
+    expect((await ok(editor, 'query', { database: gorevler(), filter: { property: 'Sorumlu', condition: 'contains', value: member.id } })).rows.map((r: { id: string }) => r.id)).toContain(row!.id);
+    await ok(editor, 'update-page', { id: row!.id, properties: { Sorumlu: [member.id] } });
+    expect(await refused(memberToken, 'query', { database: gorevler(), filter: { property: 'Sorumlu', condition: 'contains', value: 'kimse@mcp.test' } })).toBe('invalid_filter');
     await ok(memberToken, 'update-database', { id: gorevler(), changes: [{ delete: 'Sorumlu e-posta' }] });
     await ok(memberToken, 'trash-page', { id: row!.id });
   });

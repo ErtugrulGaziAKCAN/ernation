@@ -41,7 +41,7 @@ async function handleFetch(request: Request, env: Env, ctx: ExecutionContext): P
 
 async function serve(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
   // The agents' rate limit wraps everything after it, before anything reads D1 (rate-limit.ts).
-  return withRateLimit(request, env, () => route(request, env, ctx));
+  return withRateLimit(request, env, (limited) => route(request, limited, ctx));
 }
 
 async function route(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {

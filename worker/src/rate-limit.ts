@@ -13,7 +13,7 @@ import { notionErrorResponse } from './v1/errors';
 //   fresh bucket, and each costs a D1 lookup) share one bucket per client address: every 401 such
 //   a call gets counts against `bad:<CF-Connecting-IP>` (review m1). Once that bucket is spent,
 //   this isolate refuses that address's credentials for a minute before any D1 read, except the
-//   ones it has already seen prove someone.
+//   ones it has already seen authenticate (`env.AUTH_PROOF`, set by whoever authenticated them).
 
 /** Paths whose agent callers are rate limited (spec §7 "İstek sınırı"). */
 const LIMITED = /^\/(?:v1|api|mcp)(?:\/|$)/;
@@ -23,7 +23,7 @@ const MEMO_MAX = 1000;
 
 /** Address → until when its unproven credentials are refused here. */
 const blocked = new Map<string, number>();
-/** Rate keys this isolate has seen prove someone (insertion order = age). */
+/** Rate keys this isolate has seen authenticate (insertion order = age). */
 const proven = new Set<string>();
 
 /** Adds (or refreshes) `k`, dropping the oldest entry beyond MEMO_MAX. */
@@ -64,10 +64,10 @@ export function rateLimited(path: string): Response {
  * or its address's failure bucket is spent, else `next`'s answer, whose 401 counts against the
  * address. The path is the one Hono routes (percent-decoded: `/%61pi/…` is `/api/…`).
  */
-export async function withRateLimit(request: Request, env: Env, next: () => Promise<Response>): Promise<Response> {
+export async function withRateLimit(request: Request, env: Env, next: (env: Env) => Promise<Response>): Promise<Response> {
   const path = getPath(request);
   const key = await rateKey(request, path);
-  if (key === null) return next();
+  if (key === null) return next(env);
   const ip = request.headers.get('cf-connecting-ip') ?? 'unknown';
   const now = Date.now();
   const until = blocked.get(ip);
@@ -76,11 +76,12 @@ export async function withRateLimit(request: Request, env: Env, next: () => Prom
     if (until <= now) blocked.delete(ip);
   }
   if (!(await env.API_LIMIT.limit({ key })).success) return rateLimited(path);
-  const res = await next();
-  if (res.status !== 401) {
-    remember(proven, key);
-    return res;
-  }
+  // Proven only when something authenticated the credential (requireUser, the /v1 door, /mcp): an
+  // answer that never looked at it (/api/health, a 404, a /v1 400) proves nothing (review m1).
+  const proof = { proven: false };
+  const res = await next({ ...env, AUTH_PROOF: proof });
+  if (proof.proven) remember(proven, key);
+  if (res.status !== 401) return res;
   // A credential that proves no one: one bucket per address, not one per made-up credential.
   if ((await env.API_LIMIT.limit({ key: `bad:${ip}` })).success) return res;
   remember(blocked, ip, now + MINUTE);
