@@ -56,9 +56,10 @@ import { teamspaceWriteSql, templateRoomOfParentStmt, UNDER_TEMPLATE_SQL } from 
 /**
  * Pages (rows included) one duplicate copies at most: the largest measured count whose writes stay
  * at or under 10,000 D1 rows with a body to rewrite and a file on every page (P4-R21, P4-R73 I4;
- * spec §12, worker/test/page-duplicate.test.ts).
+ * spec §12, worker/test/page-duplicate.test.ts). 700 since Plan 7 Task 6 (P7-R85): each copied page
+ * also enters pages_recent (0031), and 750 pages wrote 10,501 rows.
  */
-export const DUPLICATE_MAX_PAGES = 750;
+export const DUPLICATE_MAX_PAGES = 700;
 /** Files on a full shard a duplicate streams to another shard at most (each is a Files read and write; P4-R12, P4-R73 I5). */
 export const DUPLICATE_MAX_STREAMED_FILES = 5;
 /** Body bytes (every copied body column, UTF-8) one duplicate adds to D1 at most (P4-R73 I4). */

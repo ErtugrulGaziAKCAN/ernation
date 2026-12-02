@@ -422,32 +422,62 @@ describe('review round 1', () => {
   const b64 = (v: unknown) => btoa(String.fromCharCode(...new TextEncoder().encode(JSON.stringify(v)))).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
   const texts = (rt: { plain_text: string }[]) => rt.map((t) => t.plain_text).join('');
 
-  it("I1: an agent's comment past the 200-per-hour budget lands without notifying; a web session comment is not capped", async () => {
+  it("I1, P7-R86: an agent connection has its own 200-per-hour budget, apart from the person's browser budget (both ways)", async () => {
     const page = await pageFor([[member, 'comment'], [owner, 'full']], 'Bütçeli yorumlar');
-    // The agent comment notifications are budgeted like body mentions: they carry their connection.
+    const mine = await insertPage({ title: 'Üyenin paylaştığı', createdBy: member.id, privateOf: member.id });
+    const fresh = async (tag: string) => newUser(owner, `${tag}-${crypto.randomUUID().slice(0, 8)}@v1search.test`, 'member');
+    const toOwner = async () => (await e.DB.prepare(`SELECT COUNT(*) AS n FROM notifications WHERE page_id = ? AND user_id = ? AND via IS NOT 'dolgu'`).bind(page, owner.id).first<number>('n'))!;
+    const sharedWith = async (who: Who) => (await e.DB.prepare(`SELECT via FROM notifications WHERE user_id = ? AND kind = 'share'`).bind(who.id).all<{ via: string | null }>()).results;
+    const share = (who: Who, auth?: string) =>
+      send('PUT', `/api/pages/${mine}/share`, auth ? null : member, { principal: `u:${who.id}`, level: 'view' }, auth ? { authorization: `Bearer ${auth}` } : {});
+    /** 200 notifications of the member's in the last hour: through `via` (a connection) or from the browser (null). */
+    const fill = (via: string | null) =>
+      e.DB.prepare(
+        `WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 200)
+         INSERT INTO notifications (id, user_id, kind, page_id, thread_id, comment_id, actor_id, snippet, created_at, read_at, archived_at, via)
+         SELECT lower(hex(randomblob(16))), ?1, ?2, 'dolgu-sayfa', ?3, ?3, ?4, '', ?5, ?5, ?5, ?6 FROM n`,
+      ).bind(owner.id, via === null ? 'mention' : 'comment', via === null ? null : 'dolgu', member.id, Date.now(), via).run();
+    const unfill = () => e.DB.prepare(`DELETE FROM notifications WHERE page_id = 'dolgu-sayfa'`).run();
+    const other = await mint(member, 'İkinci ajan');
+    const otherId = await tokenIdOf(other);
+
+    // An agent comment's notifications carry its connection.
     const first = await ok(await v1('POST', '/v1/comments', memberToken, { parent: { page_id: page }, rich_text: rich('Bütçeden') }));
     expect(await e.DB.prepare('SELECT via FROM notifications WHERE comment_id = ?').bind(first.id).first<string>('via')).toBe(`t:${memberTokenId}`);
-    // The writer's hour is full: 199 more of their agent comment notifications.
-    const filler = crypto.randomUUID();
-    await e.DB.prepare(
-      `WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 199)
-       INSERT INTO notifications (id, user_id, kind, page_id, thread_id, comment_id, actor_id, snippet, created_at, read_at, archived_at, via)
-       SELECT lower(hex(randomblob(16))), ?1, 'comment', ?2, ?3, ?3, ?4, '', ?5, ?5, ?5, 't:dolgu' FROM n`,
-    ).bind(owner.id, page, filler, member.id, Date.now()).run();
-    const count = async () => (await e.DB.prepare('SELECT COUNT(*) AS n FROM notifications WHERE page_id = ? AND user_id = ? AND thread_id <> ?').bind(page, owner.id, filler).first<number>('n'))!;
-    const before = await count();
+
+    // 1. This connection's hour is full: its comments land and notify nobody…
+    await fill(`t:${memberTokenId}`);
+    let before = await toOwner();
     const over = await ok(await v1('POST', '/v1/comments', memberToken, { parent: { page_id: page }, rich_text: rich('Bütçe doldu') }));
     expect(await viaOf(over.id)).toBe(`t:${memberTokenId}`);
-    expect(await count()).toBe(before);
-    // Through MCP (OAuth) too: the same writer, the same budget.
+    expect(await toOwner()).toBe(before);
+    // …while another connection of the same person, an OAuth one, the person's browser comment and
+    // the person's own browser share still notify.
+    await ok(await v1('POST', '/v1/comments', other, { parent: { page_id: page }, rich_text: rich('Öteki anahtar') }));
+    expect(await toOwner()).toBe(before + 1);
     const me: AuthUser = { id: member.id, email: 'member@v1search.test', name: 'Üye', role: 'member', status: 'active', inbox_seq: 0, capabilities: ALL_CAPABILITIES, via: 'oauth', connection: { id: 'o:grant-budget', label: 'Claude — OAuth' } };
-    const mcpOut = await runTool({ db: e.DB, me, origin: ORIGIN, env: e, waitUntil: () => {} }, 'create-comment', { page, markdown: 'MCP de bütçeli' });
+    const mcpOut = await runTool({ db: e.DB, me, origin: ORIGIN, env: e, waitUntil: () => {} }, 'create-comment', { page, markdown: 'MCP ayrı bütçe' });
     expect(mcpOut.isError, mcpOut.content[0]!.text).toBe(false);
-    expect(await count()).toBe(before);
-    // A comment typed in the browser keeps Plan 6's rule: not capped.
-    await sessionThread(member, page, { anchor: 'page' }, 'Tarayıcıdan, bütçe dışı');
-    expect(await count()).toBe(before + 1);
-    await e.DB.prepare('DELETE FROM notifications WHERE thread_id = ?').bind(filler).run();
+    expect(await toOwner()).toBe(before + 2);
+    await sessionThread(member, page, { anchor: 'page' }, 'Tarayıcıdan');
+    expect(await toOwner()).toBe(before + 3);
+    const a = await fresh('a');
+    expect((await share(a)).status).toBe(200);
+    expect(await sharedWith(a)).toEqual([{ via: null }]);
+    await unfill();
+
+    // 2. The person's browser hour is full: their browser share is dropped, but agents keep their own budget.
+    await fill(null);
+    const b = await fresh('b');
+    expect((await share(b)).status).toBe(200);
+    expect(await sharedWith(b)).toEqual([]);
+    before = await toOwner();
+    await ok(await v1('POST', '/v1/comments', memberToken, { parent: { page_id: page }, rich_text: rich('Ajan bütçesi ayrı') }));
+    expect(await toOwner()).toBe(before + 1);
+    const c = await fresh('c');
+    expect((await share(c, other)).status).toBe(200);
+    expect(await sharedWith(c)).toEqual([{ via: `t:${otherId}` }]);
+    await unfill();
   });
 
   it('F6: the Inbox names the connection from the comment row, also after the token or grant row is gone', async () => {

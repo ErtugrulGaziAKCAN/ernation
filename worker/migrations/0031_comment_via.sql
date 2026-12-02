@@ -7,11 +7,15 @@ ALTER TABLE comments ADD COLUMN via_label TEXT;
 -- GET /v1/comments?block_id= finds a block's threads by their block (leaf blocks included, P7-R38/F31)
 -- through this index instead of reading every thread. Only threads anchored to a block or text have one.
 CREATE INDEX comment_threads_block ON comment_threads (block_id) WHERE block_id IS NOT NULL;
--- Agent comment notifications carry their connection (review I1): they count in the writer's hourly
--- budget (NOTICES_PER_HOUR) next to body mentions, assignments and shares (notifications_actor, 0024),
--- counted through this index; comments typed in the browser stay out of it (NULL, no index write).
+-- Notifications an agent connection caused carry it (comments, shares, assignments; review I1). Each
+-- connection has its own hourly budget (NOTICES_PER_HOUR, P7-R86), counted through notifications_agent;
+-- the person's browser budget (body mentions, assignments, shares) counts only rows without one, so a
+-- busy agent never uses it up: notifications_actor (0024) is rebuilt to hold exactly those rows.
+-- Comments typed in the browser stay out of both (thread set, via NULL: no index write).
 ALTER TABLE notifications ADD COLUMN via TEXT;
-CREATE INDEX notifications_agent ON notifications (actor_id, created_at) WHERE via IS NOT NULL;
+CREATE INDEX notifications_agent ON notifications (via, created_at) WHERE via IS NOT NULL;
+DROP INDEX notifications_actor;
+CREATE INDEX notifications_actor ON notifications (actor_id, created_at) WHERE thread_id IS NULL AND via IS NULL;
 -- /v1/search's empty query (P7-R80): the reader's pages and databases by edit time, one keyset page
 -- per call. Per ACL and kind the newest after the cursor are a seek in this covering index (the
 -- template and trash columns ride along so the seek reads no page row). Database rows stay out: they

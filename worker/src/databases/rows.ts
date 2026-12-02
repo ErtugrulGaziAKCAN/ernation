@@ -1444,7 +1444,7 @@ function assignedNotices(store: DbCacheStore, txn: Txn): Notice[] {
       for (const user of ids(s.row.values[p.id])) {
         if (had.has(user) || told.has(user)) continue;
         told.add(user);
-        out.push({ user, page: s.row.id, actor: txn.by.id, property: p.id, snippet: snippetOf(s.row.title) });
+        out.push({ user, page: s.row.id, actor: txn.by.id, property: p.id, snippet: snippetOf(s.row.title), via: txn.by.connection?.id ?? null });
       }
     }
   }

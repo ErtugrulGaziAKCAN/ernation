@@ -118,7 +118,7 @@ async function applyChange(db: D1Database, me: AuthUser, access: PageAccess, cha
   // level a known one: inlined into the guard.
   if (opts.notify && change.level && change.level !== 'none' && change.principal.startsWith('u:') && UUID.test(page.id) && UUID.test(change.principal.slice(2))) {
     const landed = `EXISTS (SELECT 1 FROM acl_grants WHERE acl_id = 'c:${page.id}' AND principal = '${change.principal}' AND level = '${change.level}')`;
-    stmts.push(...noticeStatements(db, 'share', [{ user: change.principal.slice(2), page: page.id, actor: me.id, snippet: snippetOf(page.title) }], Date.now(), landed));
+    stmts.push(...noticeStatements(db, 'share', [{ user: change.principal.slice(2), page: page.id, actor: me.id, snippet: snippetOf(page.title), via: me.connection?.id ?? null }], Date.now(), landed));
   }
   // Change rows, written only when the grant now is what this request set.
   const rows: ChangeRow[] = [[page.id, 'acl', `c:${page.id}`]];
