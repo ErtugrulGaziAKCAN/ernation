@@ -3,6 +3,7 @@ import { cursorJson, encodeCursor, type PropertyDef, type Schema } from '@ernati
 import type { DatabaseInfo, DbRow, QueryBody, QueryResult, StoredView } from '../src/api';
 import { createDbStore, type DbDeps, type LiveMessage } from '../src/database/db-store';
 import { memoryStorage } from './memory-storage';
+import { enforcePageCap } from './page-cap';
 
 // The store under a board (Plan 5 Task 6): one per-group read (`per_group` = load limit ?? 25) with
 // the column calculation; a column's next rows; rows a column loaded survive a notice's re-read
@@ -43,6 +44,7 @@ function boardServer(all: () => DbRow[], keys: (r: DbRow) => string[], order: st
   const sent: QueryBody[] = [];
   const read: number[] = [];
   const fn = vi.fn(async (body: QueryBody): Promise<QueryResult> => {
+    enforcePageCap(body);
     sent.push(body);
     let entries: Entry[] = all().flatMap((r) => keys(r).map((group) => ({ row: r, group })));
     entries.sort((a, b) => order.indexOf(a.group) - order.indexOf(b.group));

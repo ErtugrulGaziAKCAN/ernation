@@ -6,6 +6,7 @@ import {
   createTypeEnv,
   encodeCursor,
   groupChange,
+  MAX_PAGE_SIZE,
   MAX_PER_GROUP,
   MAX_RANGE_PAGE_SIZE,
   normalizeStoredViews,
@@ -126,6 +127,11 @@ export type DbState = {
   /** The rows loaded, with the writes in flight shown on them. */
   rows: DbRow[];
   total: number;
+  /**
+   * The entries the view lists: `total` but for a group cap's cut, whose rows `total` counts and no
+   * page reaches (round 4 M1). Rows left to load are `listed − rows`.
+   */
+  listed: number;
   hasMore: boolean;
   loadingMore: boolean;
   error: string | null;
@@ -172,7 +178,15 @@ export type DbState = {
   calendarWindow: { from: string; to: string } | null;
   /** A calendar view's undated rows (its `no_date` query: the first page, the writes in flight shown), or null. */
   noDate: { rows: ListRow[]; total: number; hasMore: boolean } | null;
+  /**
+   * Moves when a page load that failed may be tried again (round 4): automatic loads (the window's)
+   * wait out a backoff after a failure instead of asking again at once; a view's effect re-runs on it.
+   */
+  loadRetry: number;
 };
+
+/** A page load's caller: `auto`, the window's own (it waits out the backoff after a failure); else the reader's (a click). */
+export type PageLoad = { auto?: boolean };
 
 export type DbStore = {
   readonly dbId: string;
@@ -181,15 +195,15 @@ export type DbStore = {
   start(): void;
   stop(): void;
   /** The next page (with `group`: that board column's next rows). */
-  loadMore(group?: string): Promise<void>;
+  loadMore(group?: string, opts?: PageLoad): Promise<void>;
   /** The last page of the list (the rows between stay unloaded: `gap`); never every row (F4). */
-  jumpToEnd(): Promise<void>;
+  jumpToEnd(opts?: PageLoad): Promise<void>;
   /**
    * The rows at list index `index` (a placeholder the reader scrolled to): one page read by offset
    * there, not every page before it (a scrollbar dragged to the middle of 10,000 rows is one read).
    * Next to the rows held it reads the next page (or the one before the stretch held after a gap).
    */
-  loadAt(index: number): Promise<void>;
+  loadAt(index: number, opts?: PageLoad): Promise<void>;
   /** The rows drawn now (indexes in the list, a gap counted): the re-read after a notice stays near them (F4). */
   setWindow(firstIndex: number, lastIndex: number): void;
   /**
@@ -645,6 +659,17 @@ export function createDbStore(dbId: string, deps: DbDeps, source?: ViewSource): 
   let groupsTotal: number | null = null;
   /** Moves each time the groups' counts come from the server: a local count change after a write skips when one came meanwhile (review M2). */
   let countsRead = 0;
+  /**
+   * The entries the view lists (its pages page over these): `total` counts every match, the rows of
+   * groups a cap cut included (re-review server N1), so "Daha fazla yükle" follows this (round 4 M1).
+   */
+  let listed = 0;
+  // A failed page load (round 4): the window's automatic loads wait out a backoff (the tree sync's,
+  // 10 s doubling to 2 min) instead of asking again on the next render; a click asks at once.
+  let pageFailures = 0;
+  let pageBackoff = false;
+  let pageRetryTimer: ReturnType<typeof setTimeout> | undefined;
+  let loadRetry = 0;
   let subGroupsTruncated = false;
   let subGroupsTotal: number | null = null;
   /** The rendered window (F4); the first page until the view says otherwise. */
@@ -699,9 +724,9 @@ export function createDbStore(dbId: string, deps: DbDeps, source?: ViewSource): 
   let viewsQueued = false;
 
   let state: DbState = {
-    status, info, rows: [], total: 0, hasMore: false, loadingMore: false, error: null, stale: false, seenVersion: 0,
+    status, info, rows: [], total: 0, listed: 0, hasMore: false, loadingMore: false, error: null, stale: false, seenVersion: 0,
     views: [], view: null, draft: null, search: '', searchApplied: '', groups: [], subGroups: [], groupsTruncated: false, groupsTotal: null, subGroupsTruncated: false, subGroupsTotal: null, calculations: {}, people: {}, staleRows, gap: null,
-    calendarWindow: null, noDate: null,
+    calendarWindow: null, noDate: null, loadRetry: 0,
   };
   const listeners = new Set<() => void>();
 
@@ -754,7 +779,26 @@ export function createDbStore(dbId: string, deps: DbDeps, source?: ViewSource): 
   const setViews = (raw: StoredView[] | undefined) => {
     confirmedViews = info ? normalizeStoredViews(info.schema, raw ?? [], formulaTypesOf(dbId, info.schema)) : [];
   };
-  const pageSize = () => activeView()?.load_limit ?? source?.limit ?? PAGE_SIZE;
+  const pageSize = () => Math.min(MAX_PAGE_SIZE, activeView()?.load_limit ?? source?.limit ?? PAGE_SIZE);
+  /** A page load failed: told once a streak, and the window's next automatic load waits (round 4). */
+  const pageFailed = (e: unknown) => {
+    if (pageFailures === 0) report(errorText(e));
+    const wait = backoffDelay(pageFailures, FOCUSED_MS, deps.random);
+    pageFailures++;
+    pageBackoff = true;
+    if (pageRetryTimer !== undefined) clearTimeout(pageRetryTimer);
+    pageRetryTimer = setTimeout(() => {
+      pageRetryTimer = undefined;
+      pageBackoff = false;
+      loadRetry++;
+      emit();
+    }, wait);
+  };
+  const pageOk = () => {
+    pageFailures = 0;
+  };
+  /** An automatic load waits while a failed one's backoff runs. */
+  const waiting = (opts?: PageLoad) => !!opts?.auto && pageBackoff;
   /** A row's index in the whole list (the unloaded rows of a gap counted). */
   const indexAt = (i: number) => (gap && i >= gap.at ? i + gap.size : i);
   /** Rows of the view after the last row held (a stretch read in the middle leaves some, `loadAt`). */
@@ -816,10 +860,11 @@ export function createDbStore(dbId: string, deps: DbDeps, source?: ViewSource): 
   const emit = () => {
     const range = calendarRange();
     state = {
-      status, info, rows: shown(), total, hasMore: cursor !== null, loadingMore, error, stale, seenVersion: Math.max(seen, info?.schema_version ?? 0),
+      status, info, rows: shown(), total, listed: Math.min(listed || total, total), hasMore: cursor !== null, loadingMore, error, stale, seenVersion: Math.max(seen, info?.schema_version ?? 0),
       views: views(), view: activeView(), draft: currentDraft(), search, searchApplied, groups: shownGroups('group'), subGroups: shownGroups('sub_group'), groupsTruncated, groupsTotal, subGroupsTruncated, subGroupsTotal, calculations, people, staleRows, gap,
       calendarWindow: range && { from: range.from, to: range.to },
       noDate: range && noDate ? { rows: withPending(noDate.rows), total: noDate.total, hasMore: noDate.cursor !== null } : null,
+      loadRetry,
     };
     for (const l of [...listeners]) l();
   };
@@ -1004,6 +1049,7 @@ export function createDbStore(dbId: string, deps: DbDeps, source?: ViewSource): 
       version = result.version;
       groups = result.groups ?? [];
       countsRead++;
+      listed = result.entries_listed ?? result.total;
       calculations = result.calculations ?? {};
       people = result.people ?? {};
       subGroups = result.sub_groups ?? [];
@@ -1099,9 +1145,9 @@ export function createDbStore(dbId: string, deps: DbDeps, source?: ViewSource): 
       const size = Math.max(0, total - first.length - head.length - end.length - trail);
       // Stale rows may be gone: the gap stays (maybe empty) until they are read again.
       gap = size > 0 || nextStale.size > 0 ? { at: first.length + head.length, size } : null;
-      cursor = gap ? cursorAfterHead(result.version) : confirmed.length >= result.total ? null : cursorAt(dbId, confirmed.length, result.version);
+      cursor = gap ? cursorAfterHead(result.version) : confirmed.length >= listed ? null : cursorAt(dbId, confirmed.length, result.version);
     } else {
-      cursor = nextStale.size === 0 && confirmed.length >= result.total ? null : cursorAt(dbId, confirmed.length, result.version);
+      cursor = nextStale.size === 0 && confirmed.length >= listed ? null : cursorAt(dbId, confirmed.length, result.version);
     }
     // The window moved while the rows near the old one were read (re-review I2): the stale rows near
     // it now are read next, within what is left of the notice's F4 bound (≤ 300 rows with the first
@@ -1141,7 +1187,7 @@ export function createDbStore(dbId: string, deps: DbDeps, source?: ViewSource): 
       gap = size > 0 ? { at: gap.at, size } : null;
       if (gap) return cursorAfterHead(v);
     }
-    return confirmed.length >= total ? null : cursorAt(dbId, confirmed.length, v);
+    return confirmed.length >= listed ? null : cursorAt(dbId, confirmed.length, v);
   }
 
   /**
@@ -1319,7 +1365,9 @@ export function createDbStore(dbId: string, deps: DbDeps, source?: ViewSource): 
     if (reconnectTimer !== undefined) clearTimeout(reconnectTimer);
     if (changedTimer !== undefined) clearTimeout(changedTimer);
     if (searchTimer !== undefined) clearTimeout(searchTimer);
-    reconnectTimer = changedTimer = searchTimer = undefined;
+    if (pageRetryTimer !== undefined) clearTimeout(pageRetryTimer);
+    reconnectTimer = changedTimer = searchTimer = pageRetryTimer = undefined;
+    pageBackoff = false;
   };
 
   function onMessage(m: LiveMessage) {
@@ -1417,7 +1465,8 @@ export function createDbStore(dbId: string, deps: DbDeps, source?: ViewSource): 
       // Writes in flight still answer; the store leaves the guard's list once they did.
       settle();
     },
-    async loadMore(group) {
+    async loadMore(group, opts) {
+      if (waiting(opts)) return;
       if (group !== undefined) return loadGroup(group);
       if (!cursor || loadingMore) return;
       loadingMore = true;
@@ -1425,6 +1474,11 @@ export function createDbStore(dbId: string, deps: DbDeps, source?: ViewSource): 
       const g = gen;
       try {
         if (!(await settleStale(g)) || !cursor || staleRows.size > 0) return;
+        // Every listed entry is held (a group cap cut the rest): no page past them (round 4 M1).
+        if (!gap && confirmed.length >= listed) {
+          cursor = null;
+          return;
+        }
         // The page counts from rows held at this epoch: an answer after a re-read moved it is dropped
         // (the rows it would place may be counted wrong; the next "Daha fazla yükle" reads again).
         const e = epoch;
@@ -1432,12 +1486,15 @@ export function createDbStore(dbId: string, deps: DbDeps, source?: ViewSource): 
         // (its sort value changed) does not make the page skip a row; those read again are put in
         // the server's order (re-review N1).
         const from = gap ? Math.max(0, gap.at - TAIL_MARGIN) : null;
-        const result = await deps.query(body(from === null ? { cursor } : { cursor: cursorAt(dbId, from, version), page_size: pageSize() + (gap!.at - from) }));
+        // Within the server's page cap (MAX_PAGE_SIZE: more is refused, round 4 C1): the overlap is
+        // part of the page, not added to it.
+        const result = await deps.query(body(from === null ? { cursor } : { cursor: cursorAt(dbId, from, version), page_size: Math.min(MAX_PAGE_SIZE, pageSize() + (gap!.at - from)) }));
         if (g !== gen || e !== epoch) return;
         const have = new Set(confirmed.map(entryKey));
         const rows = fresher(result.rows).filter((r) => !have.has(entryKey(r)));
         const trail = trailing();
         total = result.total;
+        listed = result.entries_listed ?? result.total;
         version = result.version;
         if (gap) {
           // The page reaches the stretch held after the gap (read in the middle) only when it holds
@@ -1465,15 +1522,16 @@ export function createDbStore(dbId: string, deps: DbDeps, source?: ViewSource): 
           cursor = result.next_cursor;
         }
         pages++;
+        pageOk();
       } catch (e) {
-        report(errorText(e));
+        pageFailed(e);
       } finally {
         loadingMore = false;
         emit();
       }
     },
-    async jumpToEnd() {
-      if (!cursor || loadingMore) return;
+    async jumpToEnd(opts) {
+      if (waiting(opts) || !cursor || loadingMore) return;
       const held = gap ? gap.at : confirmed.length;
       // The rows before the last page are all held: the next page, unless some are stale, whose
       // settling reads every one of them; then only the rows past those held (and a few before, in
@@ -1508,20 +1566,22 @@ export function createDbStore(dbId: string, deps: DbDeps, source?: ViewSource): 
           staleRows = new Set([...staleRows].filter((id) => held.has(id)));
         }
         total = result.total;
+        listed = result.entries_listed ?? result.total;
         version = result.version;
         const missing = Math.max(0, total - confirmed.length);
         gap = missing > 0 && offset > head.length ? { at: head.length, size: missing } : null;
         if (!gap) cursor = staleRows.size > 0 ? cursorAt(dbId, confirmed.length, result.version) : null;
         pages = Math.max(pages, 2);
+        pageOk();
       } catch (e) {
-        report(errorText(e));
+        pageFailed(e);
       } finally {
         loadingMore = false;
         emit();
       }
     },
-    async loadAt(index) {
-      if (loadingMore || status !== 'ready' || total === 0) return;
+    async loadAt(index, opts) {
+      if (waiting(opts) || loadingMore || status !== 'ready' || total === 0) return;
       const at = Math.max(0, Math.min(Math.floor(index), total - 1));
       const head = gap ? gap.at : confirmed.length;
       const tailStart = gap ? gap.at + gap.size : confirmed.length;
@@ -1531,7 +1591,7 @@ export function createDbStore(dbId: string, deps: DbDeps, source?: ViewSource): 
       if (at >= end) {
         // Past every row held: the next page when it is near, else the page at `at`.
         if (at - end < PAGE_SIZE) {
-          if (!gap) return store.loadMore();
+          if (!gap) return store.loadMore(undefined, opts);
           mode = 'after';
           offset = end;
         } else {
@@ -1541,7 +1601,7 @@ export function createDbStore(dbId: string, deps: DbDeps, source?: ViewSource): 
       } else if (gap && at >= head && at < tailStart) {
         // In the gap: from its start when near it (the next page), the page just before the stretch
         // held after it when near that, else the page at `at` (the stretch is dropped for it).
-        if (at - head < PAGE_SIZE) return store.loadMore();
+        if (at - head < PAGE_SIZE) return store.loadMore(undefined, opts);
         if (tailStart - at <= PAGE_SIZE) {
           mode = 'before';
           offset = Math.max(head, tailStart - PAGE_SIZE);
@@ -1563,6 +1623,7 @@ export function createDbStore(dbId: string, deps: DbDeps, source?: ViewSource): 
         spend(result.rows.length);
         if (g !== gen || e !== epoch) return;
         total = result.total;
+        listed = result.entries_listed ?? result.total;
         version = result.version;
         if (mode === 'jump') {
           const base = confirmed.slice(0, head);
@@ -1583,8 +1644,9 @@ export function createDbStore(dbId: string, deps: DbDeps, source?: ViewSource): 
         }
         cursor = gap ? cursorAfterHead(result.version) : confirmed.length < total ? cursorAt(dbId, confirmed.length, result.version) : null;
         pages = Math.max(pages, 2);
+        pageOk();
       } catch (err) {
-        report(errorText(err));
+        pageFailed(err);
       } finally {
         loadingMore = false;
         emit();
@@ -1804,6 +1866,7 @@ export function createDbStore(dbId: string, deps: DbDeps, source?: ViewSource): 
         const at = after === undefined || after === null ? -1 : confirmed.findIndex((r) => r.id === after);
         confirmed = after === null ? [row, ...confirmed] : at < 0 ? [...confirmed, row] : [...confirmed.slice(0, at + 1), row, ...confirmed.slice(at + 1)];
         total++;
+        listed++;
         return created;
       } catch (e) {
         report(errorText(e));
@@ -1834,7 +1897,10 @@ export function createDbStore(dbId: string, deps: DbDeps, source?: ViewSource): 
       if (!gone.length && !undated) return;
       if (gap) gap = { at: gap.at - confirmed.slice(0, gap.at).filter((r) => r.id === id).length, size: gap.size };
       confirmed = confirmed.filter((r) => r.id !== id);
-      if (gone.length) total = Math.max(0, total - gone.length);
+      if (gone.length) {
+        total = Math.max(0, total - gone.length);
+        listed = Math.max(0, listed - gone.length);
+      }
       const counted = countedProps();
       for (const r of gone) {
         if (r.group !== undefined) groups = bumpGroup(groups, r.group, r.sub_group, -1, counted);
@@ -1867,6 +1933,7 @@ export function createDbStore(dbId: string, deps: DbDeps, source?: ViewSource): 
           }
           changed = true;
           total++;
+          listed++;
           if (countsRead === c && r.group !== undefined) groups = bumpGroup(groups, r.group, r.sub_group, 1, counted);
           if (countsRead === c && r.sub_group !== undefined) subGroups = bumpGroup(subGroups, r.sub_group, undefined, 1, counted);
         }
@@ -1921,8 +1988,9 @@ export function createDbStore(dbId: string, deps: DbDeps, source?: ViewSource): 
       }
       inPlace.set(key, from + fresh.length);
       groups = groups.map((x) => (x.key === key ? { ...x, next_cursor: next } : x));
+      pageOk();
     } catch (e) {
-      report(errorText(e));
+      pageFailed(e);
     } finally {
       columnsLoading.delete(key);
       emit();
@@ -1976,8 +2044,9 @@ export function createDbStore(dbId: string, deps: DbDeps, source?: ViewSource): 
       confirmed = list;
       if (refreshed.size) staleRows = new Set([...staleRows].filter((id) => !refreshed.has(id)));
       version = result.version;
+      pageOk();
     } catch (err) {
-      report(errorText(err));
+      pageFailed(err);
     } finally {
       loadingMore = false;
       emit();

@@ -11,6 +11,7 @@ import {
   MAX_GROUPS,
   MAX_NAME_CHARS,
   MAX_PER_GROUP,
+  MAX_PAGE_SIZE,
   MAX_RANGE_PAGE_SIZE,
   MAX_SEARCH_CHARS,
   MAX_SUB_GROUPS,
@@ -67,7 +68,8 @@ import type { Caller } from './stub';
 const SYSTEM = { id: 'system' };
 
 /** Rows a query answers at most per page. */
-export const MAX_PAGE_SIZE = 100;
+/** The shared cap (the web store asks no more, P5-R83 round 4). */
+export { MAX_PAGE_SIZE };
 /** Row ids a query may restrict itself to, all answered in one call (F4); rows one read may ask for. */
 const MAX_IDS = 500;
 /** A cursor's text: a board column's carries its group key, which may be a long text value. */
@@ -1108,6 +1110,8 @@ export function queryRows(ctx: RowsCtx, by: Caller, dbId: string, input: unknown
     return ok(
       JSON.stringify({
         version: db.version, total, rows: out,
+        // A cap cut the listing: the entries listed, which the pages page over (round 4 M1).
+        ...(result.entries_total !== undefined ? { entries_listed: listed } : {}),
         // The related pages' titles (API shape): rows of databases the reader cannot open included.
         ...(common.format === 'ids'
           ? {

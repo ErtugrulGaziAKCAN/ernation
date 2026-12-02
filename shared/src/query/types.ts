@@ -167,6 +167,8 @@ export const MAX_SUB_GROUPS = 50;
 export const DEFAULT_MAX_GROUPS = 1000;
 /** Days a calendar window may hold (a month grid is 42, Plan 5 Task 13). */
 export const MAX_RANGE_DAYS = 62;
+/** Rows one page of a query may answer (any read but a calendar's `range` and an `ids` read); the server refuses more (400 invalid_request). */
+export const MAX_PAGE_SIZE = 100;
 /** Rows one `range` query may answer (F4: a calendar window is one call). */
 export const MAX_RANGE_PAGE_SIZE = 500;
 /** Rows per group of a board's first read (`per_group`). */

@@ -12,7 +12,7 @@ import { loadAction, type Item } from './virtual-rows';
 // no rows to load (Task 3 re-review, Task 5 review I1).
 
 /** Rows of the view not held yet: the gap's, else those past the rows held. */
-export const unloadedOf = (state: Pick<DbState, 'gap' | 'total' | 'rows'>) => Math.max(0, state.total - state.rows.length);
+export const unloadedOf = (state: Pick<DbState, 'gap' | 'total' | 'rows'> & { listed?: number }) => Math.max(0, (state.listed ?? state.total) - state.rows.length);
 
 export function useStoreWindow(store: DbStore, state: DbState, items: readonly Item[], start: number, end: number, limit: number | null): void {
   const reported = useRef('');
@@ -48,9 +48,12 @@ export function useStoreWindow(store: DbStore, state: DbState, items: readonly I
       pageSize: PAGE_SIZE,
     });
     if (!action) return;
-    if (action === 'end') void store.jumpToEnd();
-    else if (action === 'more') void store.loadMore();
-    else if ('at' in action) void store.loadAt(action.at);
-    else void store.loadMore(action.group);
-  }, [store, items, start, end, limit, state.hasMore, state.loadingMore, state.status, state.gap, state.total, state.rows.length, state.staleRows, unloaded]);
+    // The window's own loads: after a failure they wait out the store's backoff (round 4 C1), and run
+    // again when it ends (`loadRetry`).
+    const auto = { auto: true };
+    if (action === 'end') void store.jumpToEnd(auto);
+    else if (action === 'more') void store.loadMore(undefined, auto);
+    else if ('at' in action) void store.loadAt(action.at, auto);
+    else void store.loadMore(action.group, auto);
+  }, [store, items, start, end, limit, state.hasMore, state.loadingMore, state.status, state.gap, state.total, state.rows.length, state.staleRows, state.loadRetry, unloaded]);
 }

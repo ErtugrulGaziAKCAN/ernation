@@ -176,6 +176,8 @@ export type QueryResult = {
   groups_total?: number;
   sub_groups_truncated?: true;
   sub_groups_total?: number;
+  /** With a group cap's cut: the entries listed (the pages page over these; `total` counts every match). */
+  entries_listed?: number;
 };
 export type QueryBody = {
   view_id?: string | null;
