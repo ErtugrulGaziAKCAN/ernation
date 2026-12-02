@@ -184,7 +184,8 @@ test('Büyük tablo: ⌘↓, ⌘↑, then scrolling down fills the gap in order,
       .then((t) => t.map((x) => Number(x.replace('Satır ', ''))));
   for (let y = 2500; y <= 25_000; y += 2500) {
     await owner.getByTestId('page-view').evaluate((el, v) => (el.scrollTop = v), y);
-    await expect.poll(placeholdersInView, { timeout: 15_000 }).toBe(0);
+    // The virtual window redraws after the scroll event: wait until it has drawn rows and no placeholder is in view.
+    await expect.poll(async () => (await placeholdersInView()) === 0 && (await drawnNumbers()).length > 0, { timeout: 15_000 }).toBe(true);
     // The rows drawn follow each other, in order.
     const shown = await drawnNumbers();
     expect(shown.length).toBeGreaterThan(0);
