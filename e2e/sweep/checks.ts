@@ -9,7 +9,8 @@ import type { Page } from '@playwright/test';
 //   An ellipsis is intentional only where the screen allows it (`allowEllipsis`
 //   selectors, screens.ts); those are listed as notes, any other one fails.
 // - overlap: two interactive elements whose boxes intersect where one covers
-//   the other at its centre (or by more than 30 % of the smaller one).
+//   the other at its centre (or by more than 30 % of the smaller one). A card's
+//   own row menu button ("⋯", `data-row-more`) over its card is by design.
 // - reachable: every visible, enabled button / link / control is the topmost
 //   element at its centre (elementFromPoint), unless an overlay opened after it
 //   (a popover or a modal: [data-layer]) covers it on purpose. A control its own
@@ -316,6 +317,8 @@ export async function domFindings(
       const s = stickyOf(over);
       return !!s && !s.part.contains(el) && s.scroller.contains(el) && stickyOf(el)?.part !== s.part;
     };
+    /** `menu` is the "⋯" of the card `card` belongs to (both in one card item, P5-R83 I3). */
+    const ownMenu = (menu: Element, card: Element) => menu.hasAttribute('data-row-more') && !!menu.parentElement && menu.parentElement.contains(card);
     const rects = new Map(controls.map((el) => [el, boxesOf(el).map((r) => visibleRect(el, r))] as const));
     const reportedPairs = new Set<string>();
     const pairKey = (a: Element, b: Element) => [describe(a), describe(b)].sort().join(' | ');
@@ -368,6 +371,9 @@ export async function domFindings(
         const a = controls[i]!;
         const b = controls[j]!;
         if (a.contains(b) || b.contains(a) || layerOf(a) !== layerOf(b)) continue;
+        // A card's own "⋯" (a row's menu, drawn on hover or focus) sits over its card on purpose,
+        // as in Notion; it must still be on top (the reachable check), and over no other control.
+        if (ownMenu(a, b) || ownMenu(b, a)) continue;
         // A control scrolled under a frozen part of its scroller is out of view there, not on top of it.
         if (scrolledUnder(a, b) || scrolledUnder(b, a)) continue;
         // The visible parts only: a row scrolled under the sidebar's top part is not on top of it.
