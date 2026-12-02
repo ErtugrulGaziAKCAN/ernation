@@ -1,6 +1,7 @@
 import { BlockNoteSchema, createHeadingBlockSpec, defaultBlockSpecs, defaultInlineContentSpecs } from '@blocknote/core';
 import { withMultiColumn } from '@blocknote/xl-multi-column';
 import { breadcrumb } from './blocks/breadcrumb';
+import { button } from './blocks/button';
 import { callout } from './blocks/callout';
 import { createCodeBlock } from './blocks/code';
 import { equation, inlineEquation } from './blocks/equation';
@@ -18,7 +19,7 @@ import { pdf } from './blocks/pdf';
 // The editor's block schema: BlockNote's default blocks with toggle headings (parity 2.6
 // "Açılır başlık"), columns (`columnList` / `column`), our code block (blocks/code.ts) and our
 // blocks: callout, equation, mermaid, table of contents, breadcrumb, page link, subpage, database
-// (an inline database or a linked view, Plan 5 Task 10), the
+// (an inline database or a linked view, Plan 5 Task 10), button (Plan 6 Task 11), the
 // media blocks (image, video, audio, file, PDF: blocks/media.tsx, blocks/pdf.tsx), bookmark, and
 // the inline mention and equation. Every type and prop of shared/src/blocks (BLOCK_SPECS,
 // INLINE_SPECS), which the room and the converters read, is declared with the model's default
@@ -73,6 +74,7 @@ export const editorSchema = withMultiColumn(
       pageLink,
       subpage,
       database,
+      button,
     },
     inlineContentSpecs: { ...defaultInlineContentSpecs, mention, inlineEquation },
   }),

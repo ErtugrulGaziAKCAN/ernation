@@ -6,6 +6,7 @@ import {
   blocksToText,
   markdownToBlocks,
   parseBlocks,
+  structureProblem,
   pmDocToBlocks,
   type Block,
   type BlockType,
@@ -124,6 +125,67 @@ describe('ErNation markdown', () => {
     expect(stripIds(markdownToBlocks(md, seq))).toEqual(stripIds(blocks));
     // A database block has no text of its own (search, history diff).
     expect(blocksToText(blocks)).toBe('');
+  });
+
+  it("a button's text is its name; its template is not text", () => {
+    const template = [b('paragraph', 'Gizli şablon metni')];
+    const blocks = [b('button', undefined, { name: 'Toplantı notu', blocks: JSON.stringify(template) })];
+    expect(blocksToText(blocks)).toBe('Toplantı notu');
+  });
+
+  describe('button fence', () => {
+    const tpl = (list: Block[]) => JSON.stringify(list);
+    const button = (list: Block[], props: Block['props'] = {}): Block => b('button', undefined, { name: 'Toplantı notu', icon: '📝', position: 'below', blocks: tpl(list), ...props });
+
+    it('a button round-trips with name, icon, position and a template holding a heading, a to-do and a code fence', () => {
+      const template = [b('heading', 'Gündem', { level: 2 }), b('checkListItem', 'Karar', { checked: false }), b('codeBlock', 'let a = 1;', { language: 'js' })];
+      const blocks = [button(template, { position: 'above', name: 'Not "x" & y' })];
+      const md = blocksToMarkdown(blocks);
+      expect(md).toBe(['````ernation-button name="Not &quot;x&quot; &amp; y" icon="📝" position="above"', '## Gündem', '- [ ] Karar', '```js', 'let a = 1;', '```', '````'].join('\n'));
+      expect(stripIds(markdownToBlocks(md, seq))).toEqual(stripIds(blocks));
+    });
+
+    it('the documented example reads as a button', () => {
+      const md = ['```ernation-button name="Toplantı notu" icon="📝" position="below"', '## Gündem', '- [ ] Karar', '```'].join('\n');
+      const [btn] = markdownToBlocks(md, seq);
+      expect(btn).toMatchObject({ type: 'button', props: { name: 'Toplantı notu', icon: '📝', position: 'below' } });
+      expect(JSON.parse(btn!.props.blocks as string).map((x: Block) => x.type)).toEqual(['heading', 'checkListItem']);
+      expect(blocksToMarkdown([btn!])).toBe(md);
+    });
+
+    it('the fence grows past a backtick run in the template', () => {
+      const template = [b('codeBlock', '````\nx\n````', { language: 'md' })];
+      const md = blocksToMarkdown([button(template)]);
+      expect(md.split('\n')[0]).toMatch(/^`{6}ernation-button /);
+      expect(md.endsWith('\n' + '`'.repeat(6))).toBe(true);
+      expect(stripIds(markdownToBlocks(md, seq))).toEqual(stripIds([button(template)]));
+    });
+
+    it('an empty template and a button among other blocks round-trip', () => {
+      const blocks = [b('paragraph', 'önce'), button([], { name: '', icon: '' }), b('paragraph', 'sonra')];
+      const md = blocksToMarkdown(blocks);
+      expect(stripIds(markdownToBlocks(md, seq))).toEqual(stripIds(blocks));
+    });
+
+    it('a code block in language ernation-button stays a code block', () => {
+      for (const block of [b('codeBlock', 'x', { language: 'ernation-button' }), b('codeBlock', 'x', { language: 'ernation-button', wrap: true }), b('codeBlock', 'x', { language: 'ernation-button', caption: 'c' })]) {
+        const md = blocksToMarkdown([block]);
+        expect(md).toContain('caption=');
+        expect(stripIds(markdownToBlocks(md, seq))).toEqual(stripIds([block]));
+      }
+    });
+
+    it('a nested ernation-button fence → invalid_content', () => {
+      const md = ['`````ernation-button name="A" icon="" position="below"', '````ernation-button name="B" icon="" position="below"', '- [ ] x', '````', '`````'].join('\n');
+      const blocks = markdownToBlocks(md, seq);
+      expect(blocks).toHaveLength(1);
+      expect(structureProblem(blocks)).toMatch(/button/);
+    });
+
+    it('a button holding a sub-page tag is refused too', () => {
+      const md = ['```ernation-button name="A" icon="" position="below"', '<page id="p-1">Alt</page>', '```'].join('\n');
+      expect(structureProblem(markdownToBlocks(md, seq))).toMatch(/subpage/);
+    });
   });
 
   it('columns, toggles, underline and colors are written as tags, not flattened', () => {

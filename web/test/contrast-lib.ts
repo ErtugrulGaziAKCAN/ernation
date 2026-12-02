@@ -136,6 +136,11 @@ for (const c of ['default', 'gray', 'brown', 'orange', 'yellow', 'green', 'blue'
   add(`database tag: ${c}-ink on ${c}-bg3`, `${c}-ink`, `${c}-bg3`, TEXT);
   if (c !== 'default') add(`database number bar: ${c}-text vs bg`, `${c}-text`, 'bg', LARGE);
 }
+// The button block (Plan 6 Task 11): its text and its gear icon on the resting and hovered fill.
+for (const t of ['button-bg', 'button-bg-hover']) {
+  add(`button block: text on ${t}`, 'text', t, TEXT);
+  add(`button block: icon-secondary on ${t}`, 'icon-secondary', t, LARGE);
+}
 add('database empty and restricted values: text-tertiary on bg', 'text-tertiary', 'bg', TEXT);
 add('database header and property names: text-secondary on bg', 'text-secondary', 'bg', TEXT);
 add('database formula error: danger-text on bg', 'danger-text', 'bg', TEXT);

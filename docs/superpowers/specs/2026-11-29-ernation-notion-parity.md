@@ -451,8 +451,8 @@ Tasarım spec'i bu matrise göre güncellendi (2026-11-29): izinler, paylaşım,
 | Şablonda ilişki ön ayarı | Şablondan açılan her satır aynı sayfalara bağlanır | hayır | 1 | 5 |
 | Şablon düzenleme | Şablonu düzenle, çoğalt, sil | evet | 1 | 5 |
 | Tekrarlayan şablonlar | Günlük/haftalık/aylık/yıllık, aralık, başlangıç ve saat; iç içe şablon sınırları | hayır | 2 | 10+ |
-| Buton bloğu | Ad, emoji ve sıralı eylemler; tam erişim/düzenleme gerekir | hayır | 2 | 10+ |
-| Buton eylemi: blok ekleme | Butonun altına/üstüne ya da sayfa başına/sonuna blok | hayır | 2 | 10+ |
+| Buton bloğu | Ad, emoji ve sıralı eylemler; tam erişim/düzenleme gerekir | hayır | 1 | 6 |
+| Buton eylemi: blok ekleme | Butonun altına/üstüne ya da sayfa başına/sonuna blok | hayır | 1 | 6 |
 | Buton eylemi: sayfa ekle ve sayfaları düzenle | Veritabanına satır ekleme, alan değiştirme; hedefe yetki gerekir | hayır | 2 | 10+ |
 | Buton eylemi: bildirim | En çok 20 üyeye ya da kişi alanına, isteğe bağlı mesaj | hayır | 2 | 10+ |
 | Buton eylemi: onay, sayfa/URL açma, değişken | Çalışmadan önce onay; yeni oluşan sayfayı açma; sonraki adımlar için değişken | hayır | 2 | 10+ |
