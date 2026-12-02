@@ -760,6 +760,8 @@ export const en: Messages = {
     sort: 'Sort',
     clear: 'Clear filters',
     chosen: (label: string, first: string, more: number) => `${label}: ${first}${more > 0 ? ` +${more}` : ''}`,
+    removeIn: (title: string) => `Remove ${title}`,
+    limit: (max: number) => `You can choose at most ${max}.`,
     sorts: {
       best: 'Best matches',
       edited_desc: 'Last edited: Newest first',

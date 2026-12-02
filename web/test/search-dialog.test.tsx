@@ -11,6 +11,7 @@ import { recentsStore } from '../src/shell/recents-store';
 import { Tabs } from '../src/shell/Tabs';
 import { initTabs, tabsStore } from '../src/shell/tabs-store';
 import { buildModel } from '../src/shell/tree-model';
+import { Toasts } from '../src/ui/toast';
 
 // The quick find (Plan 6 Task 2): its new-tab mode takes over the tab strip's "+" picker (F25):
 // recent pages while nothing is typed, typing searches through the server, ↑/↓ + Enter open the
@@ -68,7 +69,7 @@ const dialog = () => document.querySelector<HTMLElement>('[role="dialog"]');
 const titles = () => [...document.querySelectorAll('[role="option"] .search-item-title')].map((o) => o.textContent);
 const paths = () => [...document.querySelectorAll('[role="option"]')].map((o) => o.querySelector('.search-item-path')?.textContent ?? '');
 const input = () => document.querySelector<HTMLInputElement>('[role="combobox"]')!;
-const status = () => document.querySelector('[role="status"]')?.textContent;
+const status = () => document.querySelector('[role="dialog"] [role="status"]')?.textContent;
 async function type(text: string) {
   const el = input();
   act(() => {
@@ -82,8 +83,15 @@ const escape = () => act(() => void document.dispatchEvent(new KeyboardEvent('ke
 const tabPages = () => tabsStore().getState().tabs.map((t) => t.pageId);
 const activePage = () => tabsStore().getState().tabs.find((t) => t.id === tabsStore().getState().activeId)?.pageId;
 
-function show(r: Parameters<typeof openSearch>[0], me = ME) {
-  act(() => root.render(<SearchWindow model={model} meId={me} />));
+function show(r: Parameters<typeof openSearch>[0], me = ME, m: typeof model | null = model) {
+  act(() =>
+    root.render(
+      <>
+        <SearchWindow model={m} meId={me} />
+        <Toasts />
+      </>,
+    ),
+  );
   act(() => openSearch(r));
 }
 
@@ -245,6 +253,114 @@ describe('the quick find', () => {
     act(() => button('Filtreleri temizle')!.click());
     expect(search.mock.calls[3]![0]).toEqual({ q: 'bütçe', sort: 'created_asc', limit: 20 });
     expect(button('Filtreleri temizle')).toBeUndefined();
+  });
+});
+
+describe('fix round 1', () => {
+  const chip = (name: string) => [...document.querySelectorAll<HTMLButtonElement>('.search-filters button')].find((b) => b.textContent === name)!;
+  const pickIn = async (title: string) => {
+    act(() => chip('İçinde').click());
+    await act(() => vi.advanceTimersByTimeAsync(10));
+    const picker = document.querySelector<HTMLElement>('[role="dialog"][aria-label="İçinde"]')!;
+    const option = [...picker.querySelectorAll<HTMLElement>('[role="option"]')].find((o) => o.textContent === title)!;
+    act(() => option.click());
+  };
+  const toastText = () => document.querySelector('.toasts')?.textContent ?? '';
+
+  it('"İçinde" takes up to 5 pages, each a chip that removes it alone; a 6th is refused and said (I1)', async () => {
+    const big = buildModel({ ...tree, pages: [...tree.pages, ...['q1', 'q2', 'q3', 'q4'].map((id) => page(id, `Sayfa ${id}`))] });
+    show({ mode: 'open' }, ME, big);
+    await type('bütçe');
+    await pickIn('Ekip toplantısı');
+    await pickIn('Alt not');
+    expect(search.mock.calls.at(-1)![0]).toMatchObject({ q: 'bütçe', in: ['p3', 'p4'] });
+    const chips = () => [...document.querySelectorAll('[data-testid="search-in-page"]')].map((c) => c.textContent);
+    expect(chips()).toEqual(['Ekip toplantısı', 'Alt not']);
+    // Picking a chosen page again changes nothing.
+    const calls = search.mock.calls.length;
+    await pickIn('Alt not');
+    expect(search.mock.calls.length).toBe(calls);
+    for (const t of ['Sayfa q1', 'Sayfa q2', 'Sayfa q3']) await pickIn(t);
+    expect(search.mock.calls.at(-1)![0].in).toEqual(['p3', 'p4', 'q1', 'q2', 'q3']);
+    const before = search.mock.calls.length;
+    await pickIn('Sayfa q4');
+    expect(search.mock.calls.length).toBe(before);
+    expect(chips()).toHaveLength(5);
+    expect(toastText()).toContain('En çok 5 seçebilirsiniz.');
+    // The remove button of one chip: only that page leaves the filter.
+    act(() => document.querySelector<HTMLButtonElement>('[aria-label="Alt not filtresini kaldır"]')!.click());
+    expect(search.mock.calls.at(-1)![0].in).toEqual(['p3', 'q1', 'q2', 'q3']);
+    expect(chips()).toEqual(['Ekip toplantısı', 'Sayfa q1', 'Sayfa q2', 'Sayfa q3']);
+  });
+
+  it('an 11th person is refused and said (m8)', async () => {
+    const people = Array.from({ length: 11 }, (_, i) => ({ id: `u${i}`, name: `Kişi ${i}`, email: `k${i}@x.test`, role: 'member' as const }));
+    vi.spyOn(api, 'users').mockResolvedValue(people);
+    show({ mode: 'open' });
+    await type('bütçe');
+    act(() => chip('Oluşturan').click());
+    await act(() => vi.advanceTimersByTimeAsync(10));
+    const items = () => [...document.querySelectorAll<HTMLElement>('[role="menuitemcheckbox"]')];
+    expect(items()).toHaveLength(11);
+    for (const item of items().slice(0, 10)) act(() => item.click());
+    expect(search.mock.calls.at(-1)![0].created_by).toHaveLength(10);
+    const before = search.mock.calls.length;
+    act(() => items()[10]!.click());
+    expect(search.mock.calls.length).toBe(before);
+    expect(items()[10]!.getAttribute('aria-checked')).toBe('false');
+    expect(toastText()).toContain('En çok 10 seçebilirsiniz.');
+  });
+
+  it('a middle click opens the result in a new tab (m1)', async () => {
+    show({ mode: 'open' });
+    const before = tabPages();
+    answers.set('orta', { results: [hit('m1', 'Orta tık')], next_cursor: null, truncated: false });
+    await type('orta');
+    act(() => void document.querySelector('[role="option"]')!.dispatchEvent(new MouseEvent('auxclick', { button: 1, bubbles: true, cancelable: true })));
+    expect(dialog()).toBeNull();
+    expect(tabPages()).toEqual([...before, 'm1']);
+  });
+
+  it('Enter before the typed query’s answer waits for it and opens its first result, not the older one (m2)', async () => {
+    show({ mode: 'open' });
+    answers.set('eski', { results: [hit('o1', 'Eski sonuç')], next_cursor: null, truncated: false });
+    answers.set('yeni', { results: [hit('n1', 'Yeni sonuç')], next_cursor: null, truncated: false });
+    await type('eski');
+    expect(titles()).toEqual(['Eski sonuç']);
+    // Typed, and Enter at once: the older rows are still on screen during the quiet time.
+    const el = input();
+    act(() => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(el, 'yeni');
+      el.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    key('Enter');
+    expect(dialog()).not.toBeNull();
+    expect(activePage()).not.toBe('o1');
+    await act(() => vi.advanceTimersByTimeAsync(150));
+    expect(dialog()).toBeNull();
+    expect(activePage()).toBe('n1');
+  });
+
+  it('the box takes at most 200 characters; a cut answer is announced (m4, m5)', async () => {
+    show({ mode: 'open' });
+    expect(input().maxLength).toBe(200);
+    const live = document.querySelector('.search-truncated')!;
+    expect(live.getAttribute('role')).toBe('status');
+    expect(live.textContent).toBe('');
+    answers.set('rapor', { results: [hit('a', 'Rapor 1')], next_cursor: null, truncated: true });
+    await type('rapor');
+    expect(live.textContent).toBe('Daha fazla sonuç var; aramayı daraltın.');
+  });
+
+  it('before the tree is read it still searches, with no recent pages and no "no results" for an empty box (I2)', async () => {
+    recentsStore(ME).visit('p2');
+    show({ mode: 'open' }, ME, null);
+    expect(titles()).toEqual([]);
+    expect(status()).toBe('');
+    answers.set('ekip', { results: [hit('p1', 'Ekip Planı', { parent: { id: 'p0', title: 'Üst', kind: 'page' } })], next_cursor: null, truncated: false });
+    await type('ekip');
+    expect(titles()).toEqual(['Ekip Planı']);
+    expect(paths()).toEqual(['Üst']);
   });
 });
 

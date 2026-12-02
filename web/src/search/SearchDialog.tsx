@@ -1,13 +1,15 @@
-import { normalizeForSearch, parseSearchQuery, type SearchHit } from '@ernation/shared';
+import { MAX_SEARCH_CHARS, normalizeForSearch, parseSearchQuery, type SearchHit } from '@ernation/shared';
 import { Database, FileText, Search } from 'lucide-react';
 import { useEffect, useMemo, useRef, useState, useSyncExternalStore, type KeyboardEvent, type ReactNode } from 'react';
-import { api, type TreePage } from '../api';
+import { api, type Tree, type TreePage } from '../api';
 import { currentPlatform } from '../editor/shortcuts';
 import { errorText, formatDate, useT, type Messages } from '../i18n';
 import { PageIcon } from '../page/PageIcon';
 import { openPage } from '../shell/actions';
 import { RECENTS_SHOWN, useRecents, visibleRecents } from '../shell/recents-store';
-import { ancestors, rootOf, type Model } from '../shell/tree-model';
+import { openSettings } from '../settings/settings-ui';
+import { ancestors, buildModel, rootOf, type Model } from '../shell/tree-model';
+import { openTeamspaceView } from '../teamspaces/teamspace-ui';
 import { Modal } from '../ui/Modal';
 import { menuMove } from '../ui/menu-keys';
 import { SearchFilters } from './SearchFilters';
@@ -22,6 +24,8 @@ import './search.css';
 // Up/Down move, Enter opens in the current tab, Cmd/Ctrl+Enter in a new tab, Escape closes.
 // `new_tab`: Enter opens the pick in the new tab. Opened by Cmd+T, the empty tab is already
 // there and Escape leaves it; opened by "+", the tab is made only by a pick and Escape opens nothing.
+// It opens over any other layer (the center peek, Ayarlar, a teamspace window) and before the tree
+// is read (no recent pages or paths then, but the server can search). A pick closes those windows.
 
 export type SearchMode = 'open' | 'new_tab';
 export type SearchRequest = { mode: SearchMode; tabOpened?: boolean };
@@ -50,11 +54,14 @@ const subscribe = (l: () => void) => {
 };
 export const useSearchRequest = () => useSyncExternalStore(subscribe, () => request, () => request);
 
-/** The window, while one is asked for (Shell renders it once the tree is read). */
-export function SearchWindow({ model, meId }: { model: Model; meId: string }) {
+const NO_TREE: Tree = { teamspaces: [], pages: [], favorites: [], shared: [], epoch: '', seq: 0 };
+const EMPTY_MODEL = buildModel(NO_TREE);
+
+/** The window, while one is asked for (Shell renders it; `model` is null until the tree is read). */
+export function SearchWindow({ model, meId }: { model: Model | null; meId: string }) {
   const r = useSearchRequest();
   if (!r) return null;
-  return <SearchDialog key={r.n} mode={r.mode} tabOpened={!!r.tabOpened} model={model} meId={meId} onClose={closeSearch} />;
+  return <SearchDialog key={r.n} mode={r.mode} tabOpened={!!r.tabOpened} model={model ?? EMPTY_MODEL} treeRead={!!model} meId={meId} onClose={closeSearch} />;
 }
 
 type Item = { id: string; title: string; icon: string | null; kind: TreePage['kind']; path: string; hit?: SearchHit };
@@ -130,13 +137,14 @@ export function pathOf(model: Model, hit: Pick<SearchHit, 'id' | 'parent'>, m: M
   return titleOf(hit.parent, m);
 }
 
-export function SearchDialog(props: { mode: SearchMode; tabOpened?: boolean; model: Model; meId: string; onClose: () => void }) {
+export function SearchDialog(props: { mode: SearchMode; tabOpened?: boolean; model: Model; treeRead?: boolean; meId: string; onClose: () => void }) {
   const m = useT();
-  const { mode, tabOpened, model, meId, onClose } = props;
+  const { mode, tabOpened, model, treeRead = true, meId, onClose } = props;
   const store = useMemo(() => createSearchStore({ search: api.search, now: () => Date.now() }), []);
   useEffect(() => () => store.dispose(), [store]);
   const state = useSyncExternalStore(store.subscribe, store.getState, store.getState);
-  const recentIds = visibleRecents(useRecents(meId), (id) => model.byId.has(id));
+  const recents = useRecents(meId);
+  const recentIds = useMemo(() => visibleRecents(recents, (id) => model.byId.has(id)), [recents, model]);
   const [active, setActive] = useState(0);
   const list = useRef<HTMLDivElement>(null);
   const platform = currentPlatform();
@@ -165,17 +173,30 @@ export function SearchDialog(props: { mode: SearchMode; tabOpened?: boolean; mod
       ? m.search.tooShort
       : state.error
         ? errorText({ code: state.error }, m)
-        : items.length === 0 && (!typed || !state.loading)
+        : items.length === 0 && (typed ? !state.loading : treeRead)
           ? m.search.none
           : null;
 
   const open = (item: Item | undefined, inNewTab: boolean) => {
     if (!item) return;
     onClose();
+    // A window the search was opened over would hide the page.
+    openSettings(null);
+    openTeamspaceView(null);
     const info = { title: item.title, icon: item.icon };
     if (mode === 'new_tab') openPage(item.id, { ...info, newTab: !tabOpened });
     else openPage(item.id, { ...info, newTab: inNewTab });
   };
+
+  // Enter while the typed query's answer is still coming (the quiet time, the request) waits for it:
+  // the rows on screen belong to the query before, and opening one would open what was not asked for.
+  const waiting = useRef<{ inNewTab: boolean } | null>(null);
+  useEffect(() => {
+    if (state.loading || !waiting.current) return;
+    const { inNewTab } = waiting.current;
+    waiting.current = null;
+    if (!state.error) open(items[current], inNewTab);
+  });
 
   const onKey = (e: KeyboardEvent<HTMLInputElement>) => {
     const to = e.key === 'ArrowDown' || e.key === 'ArrowUp' ? menuMove(e.key, current, items.length) : null;
@@ -184,7 +205,9 @@ export function SearchDialog(props: { mode: SearchMode; tabOpened?: boolean; mod
       setActive(to);
     } else if (e.key === 'Enter' && !e.nativeEvent.isComposing) {
       e.preventDefault();
-      open(items[current], platform === 'mac' ? e.metaKey : e.ctrlKey);
+      const inNewTab = platform === 'mac' ? e.metaKey : e.ctrlKey;
+      if (typed && state.loading) waiting.current = { inNewTab };
+      else open(items[current], inNewTab);
     }
   };
 
@@ -204,6 +227,7 @@ export function SearchDialog(props: { mode: SearchMode; tabOpened?: boolean; mod
           aria-activedescendant={items[current] ? `search-item-${current}` : undefined}
           autoComplete="off"
           spellCheck={false}
+          maxLength={MAX_SEARCH_CHARS}
           onChange={(e) => store.setQuery(e.target.value)}
           onKeyDown={onKey}
         />
@@ -225,7 +249,10 @@ export function SearchDialog(props: { mode: SearchMode; tabOpened?: boolean; mod
             {m.search.more}
           </button>
         )}
-        {typed && state.truncated && <div className="search-truncated">{m.search.truncated}</div>}
+        {/* Its own live region, mounted from the start: a cut answer is announced too. */}
+        <div className="search-truncated" role="status" aria-live="polite">
+          {typed && state.truncated ? m.search.truncated : null}
+        </div>
       </div>
       <div className="search-foot">{m.search.openHint(platform === 'mac' ? '⌘' : 'Ctrl+')}</div>
     </Modal>
@@ -248,6 +275,12 @@ function ResultRow(props: { item: Item; index: number; active: boolean; words: s
       // The input keeps the focus (the list is read through aria-activedescendant).
       onMouseDown={(e) => e.preventDefault()}
       onClick={(e) => onOpen(e)}
+      // A middle click opens the result in a new tab, as a link would.
+      onAuxClick={(e) => {
+        if (e.button !== 1) return;
+        e.preventDefault();
+        onOpen({ metaKey: true, ctrlKey: true });
+      }}
     >
       <span className="search-item-icon">
         <PageIcon icon={item.icon} size={18} fallback={fallback} />

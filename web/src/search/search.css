@@ -231,3 +231,27 @@
   color: var(--text-secondary);
   font-size: 12px;
 }
+/* The live region stays mounted (so a cut answer is announced) and takes no room while empty. */
+.search-truncated:empty {
+  padding: 0;
+}
+/* A page of the "In" filter, with its own remove button. */
+.search-in-page {
+  cursor: default;
+  padding-right: 2px;
+}
+.search-chip-remove {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+  border: none;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--text-secondary);
+  cursor: pointer;
+}
+.search-chip-remove:hover {
+  background: var(--button-hover);
+}

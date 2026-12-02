@@ -235,3 +235,6 @@ for (const [n, l] of [['menu-bg', ['menu-bg']], ['the selected row (bg-hover ove
 add('search "Alan değeri" tag: text-secondary on gray-bg', 'text-secondary', 'gray-bg', TEXT);
 add('search date choice pressed: text on blue-bg', 'text', 'blue-bg', TEXT);
 add('search date choice pressed border: accent vs menu-bg', 'accent', 'menu-bg', LARGE);
+// The "İçinde" page chips (fix round 1): the title and the remove button on the chip, hovered too.
+add('search page chip remove: text-secondary on blue-bg', 'text-secondary', 'blue-bg', TEXT);
+add('search page chip remove hovered: text-secondary on button-hover over blue-bg', 'text-secondary', ['blue-bg', 'button-hover'], TEXT);

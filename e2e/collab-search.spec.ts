@@ -167,14 +167,26 @@ test('İçinde limits results to a page and its sub-pages', async () => {
   await owner.keyboard.type('budama');
   await expect(option(dialog, 'Budama alt')).toHaveCount(1);
   await expect(option(dialog, 'Budama dış')).toHaveCount(1);
-  await dialog.getByRole('button', { name: 'İçinde' }).click();
+  await dialog.getByRole('button', { name: 'İçinde', exact: true }).click();
   const picker = owner.getByRole('dialog', { name: 'İçinde' });
   await picker.getByRole('combobox').fill('kök sayfa');
   await picker.getByRole('option', { name: 'Kök sayfa' }).click();
-  await expect(dialog.getByRole('button', { name: 'İçinde: Kök sayfa' })).toBeVisible();
+  const chips = dialog.getByTestId('search-in-page');
+  await expect(chips).toHaveText(['Kök sayfa']);
   await expect(option(dialog, 'Budama dış')).toHaveCount(0);
   await expect(option(dialog, 'Budama alt')).toHaveCount(1);
   await expect(option(dialog, 'Budama alt').locator('.search-item-path')).toHaveText(/Kök sayfa$/);
+  // A second page widens it (up to 5); each chip removes its own page.
+  await dialog.getByRole('button', { name: 'İçinde', exact: true }).click();
+  await picker.getByRole('combobox').fill('budama dış');
+  await picker.getByRole('option', { name: 'Budama dış' }).click();
+  await expect(chips).toHaveText(['Kök sayfa', 'Budama dış']);
+  await expect(option(dialog, 'Budama dış')).toHaveCount(1);
+  await expect(option(dialog, 'Budama alt')).toHaveCount(1);
+  await dialog.getByRole('button', { name: 'Kök sayfa filtresini kaldır' }).click();
+  await expect(chips).toHaveText(['Budama dış']);
+  await expect(option(dialog, 'Budama alt')).toHaveCount(0);
+  await expect(option(dialog, 'Budama dış')).toHaveCount(1);
   await owner.keyboard.press('Escape');
   await expect(dialog).toHaveCount(0);
 });
@@ -224,6 +236,50 @@ test('the member does not find the owner\'s "Gizli plan" and sees no snippet of 
   await member.keyboard.press('Escape');
 });
 
+test('⌘K and ⌘P open the search over the center peek and over Ayarlar; Escape closes the search alone; a pick closes them', async () => {
+  const made = await apiIn<{ page: { id: string } }>(owner, 'POST', '/api/databases', { parent: { kind: 'teamspace', id: ts }, title: 'Arama tablosu', properties: [] });
+  const db = made.page.id;
+  const views = (await apiIn<{ database: { views: { id: string }[] } }>(owner, 'GET', `/api/databases/${db}`)).database.views;
+  await apiIn(owner, 'PATCH', `/api/databases/${db}/views`, { ops: [{ op: 'update', id: views[0]!.id, patch: { open_in: 'center' } }] });
+  const [row] = (await apiIn<{ rows: { id: string }[] }>(owner, 'POST', `/api/databases/${db}/rows`, { rows: [{ title: 'Önizlenen satır' }] })).rows;
+  const search = dialogOf(owner);
+
+  // The center peek (aria-modal).
+  await owner.goto(`/p/${db}?peek=${row!.id}`);
+  const peek = owner.getByTestId('peek');
+  await expect(peek).toHaveAttribute('data-mode', 'center');
+  await expect(peek.getByTestId('page-title')).toHaveText('Önizlenen satır');
+  await owner.keyboard.press('ControlOrMeta+k');
+  await expect(search.getByRole('combobox')).toBeFocused();
+  await owner.keyboard.press('Escape');
+  await expect(search).toHaveCount(0);
+  await expect(peek).toBeVisible();
+  await owner.keyboard.press('ControlOrMeta+k');
+  await owner.keyboard.type('budama alt');
+  await arrowTo(owner, search, 'Budama alt');
+  await owner.keyboard.press('Enter');
+  await expect(search).toHaveCount(0);
+  await expect(peek).toHaveCount(0);
+  await expect(titleBox(owner)).toHaveText('Budama alt');
+
+  // Ayarlar (a modal window).
+  await owner.getByTestId('sidebar').getByRole('button', { name: /^Ayarlar/ }).click();
+  const settings = owner.getByRole('dialog', { name: 'Ayarlar' });
+  await expect(settings).toBeVisible();
+  await owner.keyboard.press('ControlOrMeta+p');
+  await expect(search.getByRole('combobox')).toBeFocused();
+  await owner.keyboard.press('Escape');
+  await expect(search).toHaveCount(0);
+  await expect(settings).toBeVisible();
+  await owner.keyboard.press('ControlOrMeta+p');
+  await owner.keyboard.type('budama dış');
+  await arrowTo(owner, search, 'Budama dış');
+  await owner.keyboard.press('Enter');
+  await expect(search).toHaveCount(0);
+  await expect(settings).toHaveCount(0);
+  await expect(titleBox(owner)).toHaveText('Budama dış');
+});
+
 test('the sidebar "Ara" row opens the dialog', async () => {
   await owner.getByTestId('sidebar').getByRole('button', { name: 'Ara', exact: true }).click();
   const dialog = dialogOf(owner);
@@ -241,7 +297,7 @@ test('the tab "+" opens the dialog; Enter opens the pick in the new tab', async 
   await add.click();
   await expect(picker.getByText('Son açılanlar')).toBeVisible();
   await expect(picker.getByRole('combobox')).toBeFocused();
-  await expect(picker.locator('[role="option"] .search-item-title').first()).toHaveText('Sıra elma 2');
+  await expect(picker.locator('[role="option"] .search-item-title').first()).toHaveText('Budama dış');
   await owner.keyboard.press('Escape');
   await expect(picker).toHaveCount(0);
   await expect(tabs(owner)).toHaveCount(start);

@@ -278,7 +278,7 @@ export function retryAfterOf(v: string | null): number | null {
   return Number.isFinite(n) ? Math.max(0, Math.ceil(n)) : null;
 }
 
-async function request<T>(method: string, path: string, body?: unknown): Promise<T> {
+async function request<T>(method: string, path: string, body?: unknown, signal?: AbortSignal): Promise<T> {
   let res: Response;
   try {
     res = await fetch(path, {
@@ -286,6 +286,7 @@ async function request<T>(method: string, path: string, body?: unknown): Promise
       credentials: 'same-origin',
       headers: body !== undefined ? { 'content-type': 'application/json' } : undefined,
       body: body !== undefined ? JSON.stringify(body) : undefined,
+      signal,
     });
   } catch {
     throw new ApiError(0, messages().offline);
@@ -366,7 +367,7 @@ export const api = {
   resetShare: (id: string) => request<{ ok: true }>('POST', `/api/pages/${id}/share/reset`, {}),
   users: () => request<{ users: Person[] }>('GET', '/api/users').then((r) => r.users),
   /** POST /api/search (Plan 6 Task 1): pages, databases and rows the caller can see whose title, body or values match. */
-  search: (input: SearchInput) => request<SearchResult>('POST', '/api/search', input),
+  search: (input: SearchInput, signal?: AbortSignal) => request<SearchResult>('POST', '/api/search', input, signal),
   managedUsers: () => request<{ users: ManagedPerson[] }>('GET', '/api/users/manage').then((r) => r.users),
   patchUser: (id: string, fields: UserPatch) => request<{ user: Person & { disabled: boolean } }>('PATCH', `/api/users/${id}`, fields).then((r) => r.user),
   invites: () => request<{ invites: PendingInvite[] }>('GET', '/api/invites').then((r) => r.invites),

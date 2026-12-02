@@ -1,7 +1,19 @@
 // @vitest-environment jsdom
-import { describe, expect, it } from 'vitest';
+import './jsdom-editor-env';
+import { BlockNoteView } from '@blocknote/mantine';
+import { useCreateBlockNote } from '@blocknote/react';
+import { FRAGMENT, writeBlocks } from '@ernation/shared';
+import { TextSelection } from 'prosemirror-state';
+import type { EditorView } from 'prosemirror-view';
+import { act } from 'react';
+import { createRoot } from 'react-dom/client';
+import { describe, expect, it, vi } from 'vitest';
+import { Awareness } from 'y-protocols/awareness';
+import * as Y from 'yjs';
+import { setEditorHost } from '../src/editor/actions';
+import { editorOptions } from '../src/editor/options';
 import { linkTakesKey, shortcutFor, type KeyLike } from '../src/editor/shortcuts';
-import { ignoresRepeat, modalOpen, shellShortcut, type ShellAction } from '../src/shell/shortcuts';
+import { ignoresRepeat, modalBlocks, modalOpen, shellShortcut, type ShellAction } from '../src/shell/shortcuts';
 
 // The shell's own keys (Plan 3 Task 11): copy the page link, find in page, back and forward,
 // the parent page, a new private page and the light/dark switch. ⌘ on a Mac, Ctrl elsewhere.
@@ -83,35 +95,80 @@ describe('shell shortcuts', () => {
       { editable: false, empty: false, blockSelection: false }, // a page the reader cannot edit
     ]) expect(linkTakesKey(s), JSON.stringify(s)).toBe(false);
 
-    // The event path of the page: the editor listens on its text in the capture phase (editor-keys.ts)
-    // and stops the key it takes; the shell listens on the window.
-    const text = document.createElement('div');
-    document.body.replaceChildren(text);
-    let selection = { editable: true, empty: false, blockSelection: false };
-    let linkBox = 0;
-    text.addEventListener(
-      'keydown',
-      (e) => {
-        if (shortcutFor(e, 'mac')?.kind !== 'link' || !linkTakesKey(selection)) return;
-        linkBox++;
-        e.preventDefault();
-        e.stopPropagation();
-      },
-      { capture: true },
-    );
-    const seen: (ShellAction | null)[] = [];
-    const shell = (e: KeyboardEvent) => void seen.push(shellShortcut(e, 'mac'));
-    window.addEventListener('keydown', shell);
-    const press = () => text.dispatchEvent(new KeyboardEvent('keydown', { key: 'k', code: 'KeyK', metaKey: true, bubbles: true, cancelable: true }));
-    press();
-    expect([linkBox, seen]).toEqual([1, []]);
-    selection = { ...selection, empty: true };
-    press();
-    expect([linkBox, seen]).toEqual([1, ['search']]);
-    window.removeEventListener('keydown', shell);
-    document.body.replaceChildren();
   });
 
+  it('a modal on screen turns the shell keys off, except ⌘P / ⌘K, which open the search over it (fix round 1, I2)', () => {
+    document.body.innerHTML = '<div data-layer=""><div role="dialog" aria-modal="true" aria-label="Ayarlar"></div></div>';
+    for (const action of ['copyLink', 'find', 'back', 'forward', 'parent', 'newPage', 'toggleTheme'] as const) expect(modalBlocks(action, document), action).toBe(true);
+    expect(modalBlocks('search', document)).toBe(false);
+    document.body.replaceChildren();
+    expect(modalBlocks('copyLink', document)).toBe(false);
+  });
+});
+
+/** The real page editor (editorOptions, so editor-keys.ts's listener) on one paragraph, with a host that records the link box. */
+function Editor({ onEditor }: { onEditor: (editor: unknown) => void }) {
+  const doc = new Y.Doc();
+  writeBlocks(doc, [{ id: 'b1', type: 'paragraph', props: {}, content: [{ type: 'text', text: 'bütçe kararı burada', styles: {} }], children: [] }] as never, 'replace');
+  const editor = useCreateBlockNote(
+    editorOptions({
+      locale: 'tr',
+      label: 'Sayfa içeriği',
+      reducedMotion: true,
+      provider: { awareness: new Awareness(doc) } as never,
+      fragment: doc.getXmlFragment(FRAGMENT),
+      user: { name: 'Deneme Kişi', color: 'blue' },
+    }),
+    [],
+  );
+  onEditor(editor);
+  return <BlockNoteView editor={editor} theme="light" />;
+}
+
+describe('⌘K in the editor (editor-keys.ts)', () => {
+  it('⌘K is not a shell key when the editor’s link takes it', async () => {
+    const host = document.createElement('div');
+    document.body.replaceChildren(host);
+    const root = createRoot(host);
+    let editor: { prosemirrorView: EditorView } | null = null;
+    await act(async () => root.render(<Editor onEditor={(e) => void (editor = e as typeof editor)} />));
+    for (let i = 0; i < 5; i++) await act(async () => new Promise((r) => setTimeout(r, 20)));
+    const view = editor!.prosemirrorView;
+    const linkBox = vi.fn();
+    setEditorHost(editor as never, { openToolbarMenu: linkBox } as never);
+    const seen: (ShellAction | null)[] = [];
+    // The shell listens on the window, as Shell.tsx does; jsdom is not a Mac, so Ctrl is the command key.
+    const shell = (e: KeyboardEvent) => void seen.push(shellShortcut(e, 'other'));
+    window.addEventListener('keydown', shell);
+    const press = () => view.dom.dispatchEvent(new KeyboardEvent('keydown', { key: 'k', code: 'KeyK', ctrlKey: true, bubbles: true, cancelable: true }));
+    // Text selected: the editor opens its link box and stops the key there.
+    const text = view.state.doc.textContent;
+    const at = (needle: string) => {
+      let pos = -1;
+      view.state.doc.descendants((n, p) => {
+        if (pos < 0 && n.isText && n.text!.includes(needle)) pos = p + n.text!.indexOf(needle);
+      });
+      return pos;
+    };
+    expect(text).toContain('kararı');
+    act(() => view.dispatch(view.state.tr.setSelection(TextSelection.create(view.state.doc, at('kararı'), at('kararı') + 'kararı'.length))));
+    press();
+    expect(linkBox).toHaveBeenCalledTimes(1);
+    expect(linkBox.mock.calls[0]![0]).toMatchObject({ kind: 'link' });
+    expect(seen).toEqual([]);
+    // A caret (no text selected): the key goes on to the shell's search.
+    act(() => view.dispatch(view.state.tr.setSelection(TextSelection.create(view.state.doc, at('burada')))));
+    press();
+    expect(linkBox).toHaveBeenCalledTimes(1);
+    expect(seen).toEqual(['search']);
+    window.removeEventListener('keydown', shell);
+    setEditorHost(editor as never, null);
+    await act(async () => root.unmount());
+    host.remove();
+  });
+});
+
+describe('shell shortcuts, the rest', () => {
   it('leaves zoom and the editor’s own keys alone', () => {
     for (const k of [
       { key: '=', code: 'Equal' },

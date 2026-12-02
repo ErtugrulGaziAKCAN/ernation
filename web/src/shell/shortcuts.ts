@@ -54,3 +54,10 @@ export const ignoresRepeat = (action: ShellAction, e: { repeat?: boolean }): boo
  * takes the focus out of it.
  */
 export const modalOpen = (doc: Document): boolean => !!doc.querySelector('[aria-modal="true"]');
+
+/**
+ * True when a modal dialog keeps `action` from running. Search is the exception (F38, fix round 1):
+ * ⌘P / ⌘K open the quick find from anywhere, over the center peek, Ayarlar or a teamspace window
+ * (it is a later layer, so one Escape closes it alone), and are always kept from the browser.
+ */
+export const modalBlocks = (action: ShellAction, doc: Document): boolean => action !== 'search' && modalOpen(doc);

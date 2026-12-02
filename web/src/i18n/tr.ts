@@ -552,6 +552,10 @@ export const tr = {
     clear: 'Filtreleri temizle',
     /** A filter button with its choice: "Oluşturan: Ayşe", "Oluşturan: Ayşe +2". */
     chosen: (label: string, first: string, more: number) => `${label}: ${first}${more > 0 ? ` +${more}` : ''}`,
+    /** The "İçinde" filter's page chip: its remove button. */
+    removeIn: (title: string) => `${title} filtresini kaldır`,
+    /** A choice past the server's limit (10 people or teamspaces, 5 pages) is refused. */
+    limit: (max: number) => `En çok ${max} seçebilirsiniz.`,
     sorts: {
       best: 'En iyi eşleşme',
       edited_desc: 'Son düzenleme: en yeni',

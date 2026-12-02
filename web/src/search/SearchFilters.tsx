@@ -7,14 +7,19 @@ import { currentUser } from '../me';
 import { PagePicker } from '../shell/MovePicker';
 import type { Model } from '../shell/tree-model';
 import { MenuItem, Popover } from '../ui/Popover';
+import { toast } from '../ui/toast';
 import type { SearchFilters as Filters } from './search-store';
 
 // The filter row under the quick find's box (parity 2.18): only titles, created by (people), the
-// teamspaces the reader joined, in (a page and everything under it), a date range on the last
+// teamspaces the reader joined, in (up to 5 pages and everything under them, each a chip of its
+// own that removes it), a date range on the last
 // edit or the creation (today, the last 7 or 30 days, or a custom range, in the reader's time
 // zone), the sort, and "clear filters". Each change sends the search again at once (search-store.ts).
 
 const DAY = 86_400_000;
+/** The server's limits (worker/src/search/routes.ts): pages of "in", people of "created by", teamspaces. */
+export const MAX_IN_PAGES = 5;
+export const MAX_CHOICES = 10;
 type Preset = 'today' | 'last7' | 'last30' | 'custom';
 type Panel = 'people' | 'teamspaces' | 'in' | 'date' | 'sort';
 
@@ -65,7 +70,19 @@ export function SearchFilters(props: { model: Model; filters: Filters; sort: Sea
   };
   const close = () => setPanel(null);
   const set = (patch: Partial<Filters>) => onFilters({ ...filters, ...patch });
-  const flip = (list: string[] | undefined, id: string) => (list?.includes(id) ? list.filter((x) => x !== id) : [...(list ?? []), id]);
+  /** `list` with `id` added or removed; a choice past `max` is refused, and the reader is told. */
+  const flip = (list: string[] | undefined, id: string, max: number): string[] | null => {
+    if (list?.includes(id)) return list.filter((x) => x !== id);
+    if ((list?.length ?? 0) >= max) {
+      toast(t.limit(max));
+      return null;
+    }
+    return [...(list ?? []), id];
+  };
+  const choose = (key: 'created_by' | 'teamspaces' | 'in', id: string, max: number) => {
+    const next = flip(filters[key], id, max);
+    if (next) set({ [key]: next });
+  };
   const applyDate = (p: Preset | null, f: 'edited' | 'created', range = custom) => {
     setPreset(p);
     setField(f);
@@ -76,7 +93,6 @@ export function SearchFilters(props: { model: Model; filters: Filters; sort: Sea
 
   const names = (ids: string[] | undefined, nameOf: (id: string) => string | undefined, label: string) =>
     ids?.length ? t.chosen(label, nameOf(ids[0]!) ?? m.untitled, ids.length - 1) : label;
-  const inPage = filters.in?.[0] ? model.byId.get(filters.in[0]) : undefined;
   const any = !!(filters.title_only || filters.created_by?.length || filters.teamspaces?.length || filters.in?.length || filters.date);
   const presetLabel: Record<Preset, string> = { today: t.today, last7: t.last7, last30: t.last30, custom: t.custom };
 
@@ -101,14 +117,20 @@ export function SearchFilters(props: { model: Model; filters: Filters; sort: Sea
           onClick={(el) => toggle('teamspaces', el)}
         />
       )}
-      <Chip
-        icon={<FileText size={14} />}
-        label={filters.in?.length ? t.chosen(t.in, inPage?.title || m.untitled, filters.in.length - 1) : t.in}
-        on={!!filters.in?.length}
-        popup="dialog"
-        open={panel?.kind === 'in'}
-        onClick={(el) => toggle('in', el)}
-      />
+      <Chip icon={<FileText size={14} />} label={t.in} popup="dialog" open={panel?.kind === 'in'} onClick={(el) => toggle('in', el)} />
+      {filters.in?.map((id) => {
+        const title = model.byId.get(id)?.title || m.untitled;
+        return (
+          <span key={id} className="search-chip on search-in-page" data-testid="search-in-page">
+            <span className="search-chip-label" title={title}>
+              {title}
+            </span>
+            <button type="button" className="search-chip-remove" aria-label={t.removeIn(title)} title={t.removeIn(title)} onClick={() => choose('in', id, MAX_IN_PAGES)}>
+              <X size={12} aria-hidden />
+            </button>
+          </span>
+        );
+      })}
       <Chip
         icon={<Calendar size={14} />}
         label={preset && filters.date ? t.chosen(field === 'created' ? t.created : t.edited, presetLabel[preset], 0) : t.date}
@@ -137,19 +159,19 @@ export function SearchFilters(props: { model: Model; filters: Filters; sort: Sea
       {panel?.kind === 'people' && (
         <Popover anchor={panel.anchor} onClose={close} role="menu" label={t.createdBy} width={260}>
           {(people ?? []).map((p) => (
-            <MenuItem key={p.id} kind="checkbox" label={p.name || p.email} checked={!!filters.created_by?.includes(p.id)} onSelect={() => set({ created_by: flip(filters.created_by, p.id).slice(0, 10) })} />
+            <MenuItem key={p.id} kind="checkbox" label={p.name || p.email} checked={!!filters.created_by?.includes(p.id)} onSelect={() => choose('created_by', p.id, MAX_CHOICES)} />
           ))}
         </Popover>
       )}
       {panel?.kind === 'teamspaces' && (
         <Popover anchor={panel.anchor} onClose={close} role="menu" label={t.teamspace} width={260}>
           {joined.map((ts) => (
-            <MenuItem key={ts.id} kind="checkbox" label={ts.name} checked={!!filters.teamspaces?.includes(ts.id)} onSelect={() => set({ teamspaces: flip(filters.teamspaces, ts.id).slice(0, 10) })} />
+            <MenuItem key={ts.id} kind="checkbox" label={ts.name} checked={!!filters.teamspaces?.includes(ts.id)} onSelect={() => choose('teamspaces', ts.id, MAX_CHOICES)} />
           ))}
         </Popover>
       )}
       {panel?.kind === 'in' && (
-        <PagePicker anchor={panel.anchor} model={model} label={t.in} placeholder={t.inPlaceholder} onClose={close} onPick={(p) => set({ in: [p.id] })} />
+        <PagePicker anchor={panel.anchor} model={model} label={t.in} placeholder={t.inPlaceholder} onClose={close} onPick={(p) => !filters.in?.includes(p.id) && choose('in', p.id, MAX_IN_PAGES)} />
       )}
       {panel?.kind === 'date' && (
         <Popover anchor={panel.anchor} onClose={close} label={t.date} width={260}>

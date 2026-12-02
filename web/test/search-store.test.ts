@@ -12,11 +12,11 @@ const hit = (id: string): SearchHit => ({
 
 /** A search whose answers the test releases one by one. */
 function fakeSearch() {
-  const calls: { input: SearchInput; resolve: (r: SearchResult) => void; reject: (e: unknown) => void }[] = [];
+  const calls: { input: SearchInput; signal?: AbortSignal; resolve: (r: SearchResult) => void; reject: (e: unknown) => void }[] = [];
   const search = vi.fn(
-    (input: SearchInput) =>
+    (input: SearchInput, signal?: AbortSignal) =>
       new Promise<SearchResult>((resolve, reject) => {
-        calls.push({ input, resolve, reject });
+        calls.push({ input, signal, resolve, reject });
       }),
   );
   return { search, calls };
@@ -32,7 +32,7 @@ describe('search store', () => {
   it('typing waits 150 ms and sends one request', async () => {
     const { search, calls } = fakeSearch();
     const store = createSearchStore({ search, now: () => Date.now() });
-    for (const q of ['büt', 'bütç', 'bütçe', 'bütçe k']) {
+    for (const q of ['büt', 'bütç', 'bütçe', 'bütçe ka']) {
       store.setQuery(q);
       await vi.advanceTimersByTimeAsync(100);
     }
@@ -42,7 +42,7 @@ describe('search store', () => {
     expect(search).not.toHaveBeenCalled();
     await vi.advanceTimersByTimeAsync(1);
     expect(search).toHaveBeenCalledTimes(1);
-    expect(calls[0]!.input).toEqual({ q: 'bütçe k', sort: 'best', limit: 20 });
+    expect(calls[0]!.input).toEqual({ q: 'bütçe ka', sort: 'best', limit: 20 });
     calls[0]!.resolve(answer(['a', 'b'], null, true));
     await settle();
     expect(store.getState()).toMatchObject({ loading: false, error: null, next: null, truncated: true });
@@ -136,5 +136,33 @@ describe('search store', () => {
     await settle();
     expect(store.getState().results.map((r) => r.id)).toEqual(['a', 'b', 'c']);
     expect(store.getState().next).toBeNull();
+  });
+
+  it('a superseded request is aborted, and a query the server reads the same way is not sent again (fix round 1, m3)', async () => {
+    const { search, calls } = fakeSearch();
+    const store = createSearchStore({ search, now: () => Date.now() });
+    store.setQuery('bütçe');
+    await vi.advanceTimersByTimeAsync(SEARCH_DEBOUNCE_MS);
+    expect(calls[0]!.signal?.aborted).toBe(false);
+    // Spaces, case and accents change nothing the server reads: no new request, the first one stays.
+    for (const q of ['bütçe ', '  bütçe', 'BÜTÇE', 'butce']) {
+      store.setQuery(q);
+      await vi.advanceTimersByTimeAsync(SEARCH_DEBOUNCE_MS);
+    }
+    expect(search).toHaveBeenCalledTimes(1);
+    expect(calls[0]!.signal?.aborted).toBe(false);
+    // A new word: the request on its way is aborted at the keystroke, and its answer is dropped.
+    store.setQuery('bütçe karar');
+    expect(calls[0]!.signal?.aborted).toBe(true);
+    calls[0]!.resolve(answer(['old']));
+    await settle();
+    expect(store.getState()).toMatchObject({ loading: true, results: [] });
+    await vi.advanceTimersByTimeAsync(SEARCH_DEBOUNCE_MS);
+    expect(search).toHaveBeenCalledTimes(2);
+    // A filter change aborts it too; so does closing the window.
+    store.setFilters({ title_only: true });
+    expect(calls[1]!.signal?.aborted).toBe(true);
+    store.dispose();
+    expect(calls[2]!.signal?.aborted).toBe(true);
   });
 });

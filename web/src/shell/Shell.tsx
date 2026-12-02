@@ -18,7 +18,7 @@ import { Sidebar } from './Sidebar';
 import { sidebarLayout } from './sidebar-prefs';
 import { recentsStore } from './recents-store';
 import { Tabs } from './Tabs';
-import { ignoresRepeat, modalOpen, shellShortcut, type ShellAction } from './shortcuts';
+import { ignoresRepeat, modalBlocks, shellShortcut, type ShellAction } from './shortcuts';
 import { initTabs, tabsStore, useTabs } from './tabs-store';
 import { Topbar } from './Topbar';
 import { startTreeSync, useTree } from './tree-store';
@@ -75,9 +75,9 @@ function runShellAction(action: ShellAction, user: User, page: TreePage | null, 
       void toggleTheme(user);
       return true;
     case 'search':
-      // Before the tree is read there is nothing to show (no recent pages, no paths).
-      if (!model) return false;
-      openSearch({ mode: 'open' });
+      // Opens or closes the quick find, also before the tree is read (the server can still search).
+      if (searchOpen()) closeSearch();
+      else openSearch({ mode: 'open' });
       return true;
   }
 }
@@ -203,22 +203,17 @@ export function Shell({ user }: { user: User }) {
   }, [page]);
 
   // The shell's keys (Ctrl on Windows and Linux): ⌘T, ⌘W, ⌘⇧T, ⌘\ here, and shellShortcut's
-  // (shortcuts.ts): ⌘L, ⌘F, ⌘[, ⌘], ⌘⇧U, ⌘N, ⌘⇧L, ⌘P / ⌘K. They read the page shown now. ⌘P and ⌘K
-  // also close the quick find (a modal, which otherwise turns the shell's keys off). In the desktop
-  // app ⌘T opens the new tab with the quick find over it (parity 2.21).
+  // (shortcuts.ts): ⌘L, ⌘F, ⌘[, ⌘], ⌘⇧U, ⌘N, ⌘⇧L, ⌘P / ⌘K. They read the page shown now. A modal
+  // turns them off, except ⌘P / ⌘K, which open or close the quick find from anywhere (modalBlocks).
+  // In the desktop app ⌘T opens the new tab with the quick find over it (parity 2.21).
   const shown = useRef<{ page: TreePage | null; model: Model | null }>({ page, model });
   shown.current = { page, model };
   useEffect(() => {
     const platform = currentPlatform();
     const onKey = (e: KeyboardEvent) => {
       const action = shellShortcut(e, platform);
-      if (action === 'search' && searchOpen()) {
-        e.preventDefault();
-        if (!e.repeat) closeSearch();
-        return;
-      }
       if (action) {
-        if (modalOpen(document)) return;
+        if (modalBlocks(action, document)) return;
         if (ignoresRepeat(action, e)) return void e.preventDefault();
         if (runShellAction(action, user, shown.current.page, shown.current.model)) e.preventDefault();
         return;
@@ -229,7 +224,7 @@ export function Shell({ user }: { user: User }) {
       if (key === 't' && e.shiftKey) store.reopenClosed();
       else if (key === 't') {
         store.newTab();
-        if (inDesktopApp() && shown.current.model) openSearch({ mode: 'new_tab', tabOpened: true });
+        if (inDesktopApp()) openSearch({ mode: 'new_tab', tabOpened: true });
       } else if (key === 'w' && !e.shiftKey) store.close(store.getState().activeId);
       else if (e.key === '\\' || e.code === 'Backslash') sidebarLayout.set((l) => ({ ...l, collapsed: !l.collapsed }));
       else return;
@@ -276,7 +271,7 @@ export function Shell({ user }: { user: User }) {
       </div>
       {user.role !== 'guest' && <TeamspaceWindows meId={user.id} />}
       <SettingsWindow user={user} />
-      {model && <SearchWindow model={model} meId={user.id} />}
+      <SearchWindow model={model} meId={user.id} />
       <LeaveConfirm />
       <Toasts />
     </div>
