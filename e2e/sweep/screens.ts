@@ -652,6 +652,50 @@ export const SCREENS: Screen[] = [
       await expect(page.getByTestId('row-properties').locator(`[data-property="${seed.taskProps.Proje}"]`)).toContainText('Web sitesi');
     },
   },
+  // ---- database templates (Plan 6 Task 8) ----
+  {
+    name: 'database-new-menu',
+    who: 'owner',
+    open: async (page, { seed, m }) => {
+      await databasePage(page, seed, 'tasks', 8);
+      await page.getByTestId('db-new-more').click();
+      const templates = page.getByTestId('db-new-menu').getByTestId('db-template');
+      await expect(templates).toHaveCount(1);
+      await expect(templates).toContainText(m.templates.default);
+    },
+  },
+  {
+    name: 'template-menu-default',
+    who: 'owner',
+    open: async (page, { seed, m }) => {
+      await databasePage(page, seed, 'tasks', 8);
+      await page.getByTestId('db-new-more').click();
+      await page.getByTestId('db-new-menu').getByTestId('db-template-options').click();
+      await page.getByTestId('db-template-menu').getByRole('menuitem', { name: m.templates.setDefault }).click();
+      await expect(page.getByTestId('db-template-defaults').getByRole('menuitem')).toHaveCount(2);
+    },
+  },
+  {
+    name: 'template-editing',
+    who: 'owner',
+    open: async (page, { seed, m }) => {
+      await seededPage(page, seed, 'taskTemplate');
+      await expect(page.getByTestId('template-banner')).toContainText(m.templates.editing(TITLES.tasks));
+      await expect(page.getByTestId('row-properties').locator(`[data-property="${seed.taskProps.Sorumlu}"]`)).toContainText(m.templates.me);
+      await expect(page.getByTestId('row-properties').locator(`[data-property="${seed.taskProps['Bitiş']}"]`)).toContainText(m.templates.today);
+      await expect(page.getByTestId('page-editor')).toHaveAttribute('data-synced', 'true', { timeout: 15_000 });
+      await expect(page.getByTestId('editor-body')).toContainText('Gündem');
+    },
+  },
+  {
+    name: 'row-empty-templates',
+    who: 'owner',
+    open: async (page, { seed, m }) => {
+      await seededPage(page, seed, 'emptyTemplateRow');
+      await expect(page.getByTestId('page-editor')).toHaveAttribute('data-synced', 'true', { timeout: 15_000 });
+      await expect(page.getByTestId('empty-row-templates')).toContainText(m.templates.startWith);
+    },
+  },
   // ---- the peek, the row page layout, the database settings (Plan 5 Task 9) ----
   { name: 'peek-side', who: 'owner', open: async (page, { seed }) => void (await layoutPeek(page, seed, 'side')) },
   { name: 'peek-center', who: 'owner', open: async (page, { seed }) => void (await layoutPeek(page, seed, 'center')) },

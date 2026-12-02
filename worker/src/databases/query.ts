@@ -39,7 +39,7 @@ import {
   type WeekStart,
 } from '@ernation/shared';
 import { rankOf, UUID } from '../acl/acl';
-import { aclsOf, emailReadOf, emailsReadOf, parentItemOf, rowOf, ROW_COLUMNS, type CachedRow, type DbCache, type DbCacheStore, type Ensured, type PageRowOut } from './cache';
+import { aclsOf, emailReadOf, emailsReadOf, isRow, parentItemOf, rowOf, ROW_COLUMNS, type CachedRow, type DbCache, type DbCacheStore, type Ensured, type PageRowOut } from './cache';
 import { addressesStmt, addressOf, type AddressRow } from './address';
 import { listableUserSql } from '../users/routes';
 import { ok, refuse, type DbResult } from './result';
@@ -207,16 +207,16 @@ export class Visibility {
     return !(this.everyone ? this.everyone.has(person) : this.people.get(person) === true);
   }
 
-  /** A live row of a cached database the reader can see. */
+  /** A live row of a cached database the reader can see (a template is no row: neither seen nor counted, F10). */
   visible(id: string): boolean {
     const f = this.store.findRow(id);
-    return f !== null && this.rank(f.row.acl_id) > 0;
+    return f !== null && isRow(f.row) && this.rank(f.row.acl_id) > 0;
   }
 
   /** A live row the reader cannot see: counted as hidden, never named. */
   hidden(id: string): boolean {
     const f = this.store.findRow(id);
-    return f !== null && this.rank(f.row.acl_id) <= 0;
+    return f !== null && isRow(f.row) && this.rank(f.row.acl_id) <= 0;
   }
 }
 
@@ -391,10 +391,10 @@ function agentGroupKey(prop: PropertyDef | undefined, kind: KeyKind, key: string
   }
 }
 
-/** Page id → title of every cached row of `dbs` the reader can see (relation sorts, groups and agent values read titles). */
+/** Page id → title of every cached row of `dbs` the reader can see (relation sorts, groups and agent values read titles); templates are none. */
 function titlesOf(store: DbCacheStore, vis: Visibility, dbs: Iterable<string>): Map<string, string> {
   const out = new Map<string, string>();
-  for (const id of dbs) for (const r of store.get(id)?.rows.values() ?? []) if (vis.rank(r.acl_id) > 0) out.set(r.id, r.title);
+  for (const id of dbs) for (const r of store.get(id)?.rows.values() ?? []) if (isRow(r) && vis.rank(r.acl_id) > 0) out.set(r.id, r.title);
   return out;
 }
 
@@ -1019,7 +1019,8 @@ export function queryRows(ctx: RowsCtx, by: Caller, dbId: string, input: unknown
     };
 
     const now = Date.now();
-    const candidates = [...db.rows.values()].filter((r) => !paging.ids || paging.ids.has(r.id));
+    // Templates are no rows of a query (F10): not listed, counted, grouped or calculated, by id neither.
+    const candidates = [...db.rows.values()].filter((r) => isRow(r) && (!paging.ids || paging.ids.has(r.id)));
     const volatile = computer.volatileProps(dbId);
     const overrides = new Map<string, Override>();
     if (volatile.size > 0) for (const r of candidates) overrides.set(r.id, computer.evaluate(dbId, r, { now, tz: common.tz, only: volatile }));
@@ -1237,9 +1238,13 @@ export function readRows(
     const now = Date.now();
     const picked: { db: DbCache; row: CachedRow; override?: Override }[] = [];
     let notRow = false;
+    // A template (F10) is read only as its own page (`one`, its editor) and never by an agent: a list
+    // of rows (rows/read, a peek's neighbours) or an agent's fetch finds none, as an unknown id.
+    const templateShown = opts.one === true && !agent;
     for (const id of wanted) {
       const f = store.findRow(id);
       if (f && !ours(f.db.id)) continue;
+      if (f && f.row.template && !templateShown) continue;
       if (f) {
         const vol = computer.volatileProps(f.db.id);
         picked.push({ db: f.db, row: f.row, ...(vol.size ? { override: computer.evaluate(f.db.id, f.row, { now, tz: common.tz, only: vol }) } : {}) });
@@ -1248,7 +1253,7 @@ export function readRows(
       const r = found.find((x) => x.id === id);
       const db = r?.parent_id ? store.get(r.parent_id) : undefined;
       if (r && r.kind !== 'row') notRow = true;
-      if (!r || r.kind !== 'row' || !db || !ours(db.id)) continue;
+      if (!r || r.kind !== 'row' || !db || !ours(db.id) || (r.template && !templateShown)) continue;
       const row = rowOf(r, db.schema);
       picked.push({ db, row, override: computer.evaluate(db.id, row, { now, tz: common.tz }) });
     }

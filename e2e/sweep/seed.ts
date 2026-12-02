@@ -41,6 +41,9 @@ export const TITLES = {
   rowLayout: 'Satır düzeni',
   lockedDb: 'Kilitli tablo',
   forms: 'Form denemesi',
+  taskTemplate: 'Toplantı',
+  templateDemo: 'Şablon denemesi',
+  emptyTemplateRow: 'Şablonsuz satır',
 } as const;
 /** The first row of "Satır düzeni" (Plan 5 Task 9): the row page of the layout screens. */
 export const LAYOUT_ROW = 'Tasarım incelemesi';
@@ -127,6 +130,14 @@ export type Seed = {
   /** Plan 5 Task 8: "Form denemesi" (the owner's, the member may view) and its form view "Talep formu": Durum required, "Neden?" shown when Durum is Engelli. */
   forms: string;
   formView: string;
+  /**
+   * Plan 6 Task 8: Görevler's template "Toplantı" (Durum Sürüyor, Sorumlu "Ben", Bitiş "Bugün", a
+   * to-do body), its default; "Şablon denemesi" (one template) and its row with an empty body.
+   * Changed by no screen.
+   */
+  taskTemplate: string;
+  templateDemo: string;
+  emptyTemplateRow: string;
 };
 
 const STATE = process.env.E2E_STATE ? join(__dirname, '..', '..', process.env.E2E_STATE) : join(__dirname, '..', '.state');

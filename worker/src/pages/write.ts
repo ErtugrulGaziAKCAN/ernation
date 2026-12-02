@@ -1,4 +1,4 @@
-import { betweenRandom, COVER_COLORS, COVER_GRADIENT_COUNT, ICON_COLORS, isPositionKey, MAX_POSITION_KEY, MAX_TITLE, normalizeForSearch, type Level } from '@ernation/shared';
+import { betweenRandom, COVER_COLORS, COVER_GRADIENT_COUNT, ICON_COLORS, isPositionKey, MAX_POSITION_KEY, MAX_TITLE, normalizeForSearch, TEMPLATE_MAX_SUBPAGES, type Level } from '@ernation/shared';
 import { cleanLabel, fail } from '../auth/http';
 import type { ErrorCode } from '@ernation/shared';
 import type { AuthUser } from '../auth/session';
@@ -195,6 +195,44 @@ const teamspaceTargetStmt = (db: D1Database, ts: string, uid: string) =>
 const UNDER_ROW_OF_PARENT = `COALESCE((SELECT CASE WHEN up.kind = 'row' OR up.under_row = 1 THEN 1 ELSE 0 END
     FROM pages up WHERE up.id = ?2 AND ?3 IN ('page', 'database')), 0)`;
 
+/**
+ * The sub-page tree of the database template page ?1 is in or under (Plan 6 Task 8, F12): one row
+ * `{ tpl, n }` (the template, its live pages below it) when ?1 is a template or one of its pages,
+ * else none. The walk up stops at the first row (a template or not), so a page under an ordinary
+ * row reads its few ancestors and nothing below.
+ */
+export const templateRoomStmt = (db: D1Database, pageId: string) => db.prepare(`${templateRoomCtes('?1')} SELECT tt.id AS tpl, (SELECT COUNT(*) FROM ts) AS n FROM tt`).bind(pageId);
+
+/** templateRoomStmt for the page parent of page ?1 (none when its parent is no page): where its copy would go. */
+export const templateRoomOfParentStmt = (db: D1Database, pageId: string) =>
+  db.prepare(`${templateRoomCtes(`(SELECT parent_id FROM pages WHERE id = ?1 AND parent_kind = 'page')`)} SELECT tt.id AS tpl, (SELECT COUNT(*) FROM ts) AS n FROM tt`).bind(pageId);
+
+/** templateRoomStmt's CTEs from the page `start` (an SQL expression): `tt` the template (none or one), `ts` its live pages below it. */
+const templateRoomCtes = (start: string) => `WITH RECURSIVE tu(id, parent_id, parent_kind, kind, template, depth) AS (
+       SELECT id, parent_id, parent_kind, kind, template, 0 FROM pages WHERE id = ${start}
+       UNION ALL SELECT p.id, p.parent_id, p.parent_kind, p.kind, p.template, tu.depth + 1 FROM pages p JOIN tu ON p.id = tu.parent_id
+         WHERE tu.parent_kind IN ('page', 'database') AND tu.kind <> 'row' AND tu.depth < 64),
+     tt(id) AS (SELECT id FROM tu WHERE template = 1 LIMIT 1),
+     ts(id) AS (
+       SELECT c.id FROM pages c WHERE c.parent_id IN (SELECT id FROM tt) AND c.parent_kind = 'page' AND +c.trashed_at IS NULL
+       UNION ALL SELECT c.id FROM pages c JOIN ts ON c.parent_id = ts.id AND c.parent_kind IN ('page', 'database') WHERE +c.trashed_at IS NULL)`;
+
+/**
+ * SQL true while restoring page ?1 with the pages trashed with it keeps the template sub-page tree
+ * its parent is in (if any) within TEMPLATE_MAX_SUBPAGES (F12). A row's parent is its database: always true.
+ */
+const RESTORE_ROOM_OK = `NOT EXISTS (${templateRoomCtes(`(SELECT parent_id FROM pages WHERE id = ?1 AND parent_kind = 'page')`)},
+     tr(id) AS (SELECT ?1 UNION SELECT c.id FROM pages c JOIN tr ON c.parent_id = tr.id AND c.parent_kind IN ('page', 'database')
+       WHERE +c.trashed_at = (SELECT trashed_at FROM pages WHERE id = ?1))
+     SELECT 1 FROM tt WHERE (SELECT COUNT(*) FROM ts) + (SELECT COUNT(*) FROM tr) > ${TEMPLATE_MAX_SUBPAGES})`;
+
+/** 413 template_too_large when `adding` pages would take a template's sub-page tree (`templateRoomStmt`'s row) past TEMPLATE_MAX_SUBPAGES. */
+export function checkTemplateRoom(room: D1Result | undefined, adding: number, already?: string | null): void {
+  const r = room?.results[0] as { tpl: string; n: number } | undefined;
+  if (!r || r.tpl === already) return;
+  if (r.n + adding > TEMPLATE_MAX_SUBPAGES) fail(413, 'template_too_large', { params: { max: TEMPLATE_MAX_SUBPAGES } });
+}
+
 /** At most this many pages in one create-pages call (one write batch: two D1 calls in all). */
 export const MAX_CREATE = 20;
 
@@ -256,7 +294,7 @@ export async function createPages(
   let slotRes: D1Result | undefined;
   if (parent.kind === 'page') {
     // The slot is read only for a page parent: a database's rows are placed by the Workspace DO.
-    const { access, extra } = await pageAccess(db, me, parent.id, [slot]);
+    const { access, extra } = await pageAccess(db, me, parent.id, [slot, templateRoomStmt(db, parent.id)]);
     const isDb = access?.page.kind === 'database';
     const { page } = requireLive(access, isDb ? 'edit_content' : 'edit');
     // A database is a page, never a row of another database.
@@ -274,6 +312,8 @@ export async function createPages(
       // An agent learns each new row's address (GOREV-12) from the answer (Task 8 M5).
       return made.pages.map((p, i) => JSON.stringify(opts.rows ? { ...p, unique_id: made.rows[i]?.unique_id ?? null } : p));
     }
+    // A template's sub-page tree holds at most TEMPLATE_MAX_SUBPAGES pages (F12).
+    checkTemplateRoom(extra[1], fields.length);
     [parentKind, kind, spaceKind, spaceId, aclId] = [isDb ? 'database' : 'page', isDb ? 'row' : kind, page.space_kind, page.space_id, page.acl_id];
     guard = `EXISTS (SELECT 1 FROM pages pp WHERE pp.id = ?2 AND pp.trashed_at IS NULL AND pp.acl_id = ?7 AND pp.space_kind = ?5 AND pp.space_id = ?6
       AND ${rankOnPageSql('pp', '?12')} >= ${rankOf(isDb ? 'edit_content' : 'edit')})`;
@@ -504,7 +544,7 @@ export async function restorePage(
   const parentTrashed = (r: string) =>
     `(${r}.parent_kind IN ('page', 'database') AND EXISTS (SELECT 1 FROM pages pp WHERE pp.id = ${r}.parent_id AND pp.trashed_at IS NOT NULL))`;
   const guard = `EXISTS (SELECT 1 FROM pages r WHERE r.id = ?1 AND r.kind <> 'row' AND r.trashed_at IS NOT NULL AND NOT ${parentTrashed('r')})
-    AND ${TRASH_RIGHT(true)}`;
+    AND ${TRASH_RIGHT(true)} AND ${RESTORE_ROOM_OK}`;
   // `+c.trashed_at` keeps the walk on the parent index: on the trashed_at index it read every page of
   // the stamp per page (a 3,000-row database: 9 M rows read per statement, P4-R83 I2).
   const trashedWith = `WITH RECURSIVE sub(id) AS (
@@ -512,7 +552,8 @@ export async function restorePage(
       UNION SELECT c.id FROM pages c JOIN sub ON c.parent_id = sub.id AND c.parent_kind IN ('page', 'database') WHERE +c.trashed_at = ${stamp})`;
   const now = Date.now();
   const { access, extra } = await pageAccess(db, me, id, [
-    db.prepare(`SELECT ${parentTrashed('p')} AS parent_trashed FROM pages p WHERE p.id = ?1`).bind(id),
+    // Read before the writes: whether the restore fits its template's sub-page tree (the guard holds it too).
+    db.prepare(`SELECT ${parentTrashed('p')} AS parent_trashed, ${RESTORE_ROOM_OK} AS room FROM pages p WHERE p.id = ?1`).bind(id),
     db.prepare(`${trashedWith} ${insertChangesSql(
       `SELECT p.id AS page_id, 'restore' AS kind, p.acl_id, ?2 AS actor_id, ?3 AS at FROM pages p
        WHERE p.id IN (SELECT id FROM sub) AND p.trashed_at = ${stamp} AND p.kind <> 'row' AND ${guard}
@@ -530,6 +571,7 @@ export async function restorePage(
   if (page.trashed_at === null) return { ok: true };
   checkRowLock(checked);
   if ((extra[0]?.results[0] as { parent_trashed: number } | undefined)?.parent_trashed) fail(409, 'parent_trashed');
+  if ((extra[0]?.results[0] as { room: number } | undefined)?.room === 0) fail(413, 'template_too_large', { params: { max: TEMPLATE_MAX_SUBPAGES } });
   if (page.kind === 'row') {
     if (!env) throw new Error('restorePage: a row needs env');
     return unwrap(await workspace(env).restoreRow(callerOf(me), id));
@@ -579,9 +621,22 @@ export async function movePage(
      SELECT EXISTS (SELECT 1 FROM up WHERE id = ?2) AS cyc`,
   ).bind(parent.id, id);
   const blockedStmt = db.prepare(`SELECT ${BELOW_NOT_FULL} AS blocked`).bind(id, me.id);
-  const { access, extra } = await pageAccess(db, me, id, [targetStmt, cycleStmt, slotStmt(db, parent.id, after, id, me.id), blockedStmt]);
+  // Into a template's sub-page tree (F12): the room there, the moved pages, and the template the page is under now.
+  const room =
+    parent.kind === 'page'
+      ? [
+          templateRoomStmt(db, parent.id),
+          db.prepare(`${SUBTREE} SELECT COUNT(*) AS n FROM pages WHERE id IN (SELECT id FROM sub) AND trashed_at IS NULL`).bind(id),
+          templateRoomStmt(db, id),
+        ]
+      : [];
+  const { access, extra } = await pageAccess(db, me, id, [targetStmt, cycleStmt, slotStmt(db, parent.id, after, id, me.id), blockedStmt, ...room]);
   const { page } = requireLive(access, 'full');
   if (page.kind === 'row') fail(400, 'rows_not_supported');
+  if (room.length) {
+    const moving = (extra[5]?.results[0] as { n: number } | undefined)?.n ?? 1;
+    checkTemplateRoom(extra[4], moving, (extra[6]?.results[0] as { tpl: string } | undefined)?.tpl ?? null);
+  }
 
   let to: { kind: 'teamspace' | 'private'; id: string };
   let targetAcl: string;

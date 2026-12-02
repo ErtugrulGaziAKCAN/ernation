@@ -63,11 +63,15 @@ export function Topbar(props: {
               <Eye size={14} aria-hidden /> {m.topbar.readOnly}
             </span>
           )}
+          {/* A database template follows its database's sharing (Plan 6 Task 8, F43): its menu says so and opens nothing. */}
           <button
             type="button"
             className={`share-button${share ? ' open' : ''}`}
             aria-haspopup="dialog"
             aria-expanded={!!share}
+            disabled={!!detail?.template}
+            title={detail?.template ? m.templates.shareFollows : undefined}
+            data-testid="share-button"
             onClick={(e) => setShare(share ? null : e.currentTarget)}
           >
             {m.topbar.share}

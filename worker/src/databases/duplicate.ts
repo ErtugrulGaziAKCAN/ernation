@@ -21,7 +21,7 @@ import {
   type DuplicateStats,
   type SubRow,
 } from '../pages/duplicate';
-import { parentItemOf, type CachedRow, type DbCache } from './cache';
+import { isRow, parentItemOf, type CachedRow, type DbCache } from './cache';
 import { ok, refuse, type DbResult } from './result';
 import { aclRanksStatement, commit, complete, prefetchMirrors, ranksOf, read, reconcileSets, stageMirrors, type RowsCtx, type Txn } from './rows';
 import { chunks } from './schema-ops';
@@ -45,13 +45,15 @@ import type { Caller } from './stub';
 
 const EDIT_CONTENT = rankOf('edit_content');
 const FULL = rankOf('full');
+const EDIT = rankOf('edit');
 const strings = (v: unknown): string[] => (Array.isArray(v) ? v.filter((x): x is string => typeof x === 'string') : []);
 
 /** The row ids under `rootId` in the sub-item tree of `db` (parent before child), `keep` deciding which ones (and what under them) count. */
 function subItems(db: DbCache, rootId: string, keep: (r: CachedRow) => boolean): string[] {
   const kids = new Map<string, CachedRow[]>();
   for (const r of db.rows.values()) {
-    if (r.parent_item === null) continue;
+    // A template's parent preset makes it no sub-item (F10): it is never trashed or copied with a row.
+    if (r.parent_item === null || r.template) continue;
     let l = kids.get(r.parent_item);
     if (!l) kids.set(r.parent_item, (l = []));
     l.push(r);
@@ -71,7 +73,7 @@ function subItems(db: DbCache, rootId: string, keep: (r: CachedRow) => boolean):
   return out;
 }
 
-type Access = { id: string; kind: string; parent_id: string | null; trashed_at: number | null; locked: number; r: number };
+type Access = { id: string; kind: string; parent_id: string | null; trashed_at: number | null; locked: number; r: number; template?: number };
 
 /** The caller's rank on the database a row belongs to, with its state (the row's parent). */
 const dbRankStatement = (d1: D1Database, by: Caller, rowId: string) =>
@@ -105,7 +107,8 @@ export async function duplicateRow(
   const full = await complete(ctx, ensured, comp, [dbId]);
   const db = store.get(dbId);
   const original = db?.rows.get(rowId);
-  if (!db || !original) return refuse(404, 'page_not_found');
+  // A template is copied by POST /api/databases/:id/templates {from} (templates.ts), never as a row.
+  if (!db || !original || original.template) return refuse(404, 'page_not_found');
 
   // The ranks on the ACLs of the rows the copy reads (theirs and their relation targets').
   const acls = new Set<string>();
@@ -160,7 +163,7 @@ export async function duplicateRow(
 
   // The new rows, right after the original, in tree order.
   const now = Date.now();
-  const keys = [...db.rows.values()].map((r) => r.position).sort();
+  const keys = [...db.rows.values()].filter(isRow).map((r) => r.position).sort();
   const next = keys.find((k) => k > original.position) ?? null;
   let prev: string | null = original.position;
   if ((prev && prev.length > MAX_POSITION_KEY) || (next && next.length > MAX_POSITION_KEY)) return refuse(400, 'position_full');
@@ -275,8 +278,9 @@ function rowValues(
 
 // --- sub-item trash and restore ----------------------------------------------------------------------
 
-/** SQL true while user ?2 may trash or restore row `r`: edit_content, a locked one full (P4-R14, P4-R60 M6). */
-const rowRightSql = (r: string) => `(${rankOnPageSql(r, '?2')} >= ${EDIT_CONTENT} AND (${r}.locked = 0 OR ${rankOnPageSql(r, '?2')} >= ${FULL}))`;
+/** SQL true while user ?2 may trash or restore row `r`: edit_content, a locked one full (P4-R14, P4-R60 M6), a template edit (Plan 6 Task 8). */
+const rowRightSql = (r: string) =>
+  `(${rankOnPageSql(r, '?2')} >= ${EDIT_CONTENT} AND (${r}.locked = 0 OR ${rankOnPageSql(r, '?2')} >= ${FULL}) AND (${r}.template = 0 OR ${rankOnPageSql(r, '?2')} >= ${EDIT}))`;
 
 /** The refusal for a row the caller may not trash or restore, from its access row. */
 function rowRefusal(access: Access | null, trashed: boolean): ReturnType<typeof refuse> | null {
@@ -284,13 +288,15 @@ function rowRefusal(access: Access | null, trashed: boolean): ReturnType<typeof 
   if (!trashed && access.trashed_at !== null) return refuse(404, 'page_not_found');
   if (access.kind !== 'row' || !access.parent_id) return refuse(400, 'not_a_row');
   if (access.r < EDIT_CONTENT) return refuse(403, 'forbidden');
+  // A template is the database's (Plan 6 Task 8): `edit` on it to trash or restore one.
+  if (access.template && access.r < EDIT) return refuse(403, 'forbidden');
   if (access.locked && access.r < FULL) return refuse(409, 'page_locked');
   return null;
 }
 
 /** The access row of `rowId` (the caller's rank on it). */
 const accessStatement = (d1: D1Database, by: Caller, rowId: string) =>
-  d1.prepare(`SELECT p.id, p.kind, p.parent_id, p.trashed_at, p.locked, ${rankOnPageSql('p', '?2')} AS r FROM pages p WHERE p.id = ?1`).bind(rowId, by.id);
+  d1.prepare(`SELECT p.id, p.kind, p.parent_id, p.trashed_at, p.locked, p.template, ${rankOnPageSql('p', '?2')} AS r FROM pages p WHERE p.id = ?1`).bind(rowId, by.id);
 
 /** DELETE /api/pages/:id of a row (see the header). Answers `{ ok: true }`; `db`: the row's database (its sockets hear of it). */
 export async function trashRow(ctx: RowsCtx, by: Caller, rowId: string): Promise<DbResult<{ db: string }>> {

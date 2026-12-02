@@ -304,7 +304,7 @@ export async function updateSchema(
     at.titles = extra.length;
     extra.push(
       d1.prepare(
-        `SELECT p.id, p.title FROM pages p WHERE p.kind = 'row' AND p.trashed_at IS NULL AND p.parent_id IN (
+        `SELECT p.id, p.title FROM pages p WHERE p.kind = 'row' AND p.trashed_at IS NULL AND p.template = 0 AND p.parent_id IN (
            SELECT x.value ->> '$.config.target' FROM databases y, json_each(y.schema, '$.properties') x
            WHERE y.page_id = ?1 AND x.value ->> '$.type' = 'relation' AND x.value ->> '$.id' IN (SELECT value FROM json_each(?2)))
          AND ${rankOnPageSql('p', '?3')} > 0`,
@@ -480,8 +480,10 @@ export async function updateSchema(
   const layoutText = (w: Work) => (layoutMoved(w) ? JSON.stringify(w.layout) : w.before.layoutText);
 
   // Rows: converted values and unique numbers, written once each.
+  // Templates take no number (F10): only rows are counted.
+  const numbered = [...rows.entries()].filter(([, r]) => !r.template);
   if (plan.numberRows) {
-    const ordered = [...rows.entries()].sort(([ia, a], [ib, b]) => a.created_at - b.created_at || (ia < ib ? -1 : ia > ib ? 1 : 0));
+    const ordered = numbered.sort(([ia, a], [ib, b]) => a.created_at - b.created_at || (ia < ib ? -1 : ia > ib ? 1 : 0));
     ordered.forEach(([, r], i) => (r.num = i + 1));
   }
   const rowWrites: [string, { p?: Record<string, unknown>; n?: number }][] = [];
@@ -569,7 +571,7 @@ export async function updateSchema(
     );
   }
   if (plan.numberRows) {
-    stmts.push(stmt(`UPDATE databases SET next_unique_id = ?4 WHERE page_id = ?1 AND ${guard}`, rows.size + 1));
+    stmts.push(stmt(`UPDATE databases SET next_unique_id = ?4 WHERE page_id = ?1 AND ${guard}`, numbered.length + 1));
   }
   stmts.push(
     stmt(
@@ -616,7 +618,7 @@ export async function updateSchema(
     c.views_version = viewsVersions.get(w.id) ?? c.views_version;
     if (w === A) {
       c.uid_prefix = prefix;
-      if (plan.numberRows) c.next_unique_id = rows.size + 1;
+      if (plan.numberRows) c.next_unique_id = numbered.length + 1;
       if (inStep) {
         for (const [id, wr] of rowWrites) {
           const row = c.rows.get(id);
@@ -992,14 +994,17 @@ const idList = (v: unknown): string[] => (Array.isArray(v) ? v.filter((x): x is 
 function partnerValues(A: Work, rows: Map<string, RowWork>, plan: Plan) {
   const sets = new Map<string, Map<string, Record<string, string[]>>>();
   const clears: { db: string; prop: string }[] = [];
-  const ordered = [...rows.values()].sort((x, y) => (x.position < y.position ? -1 : x.position > y.position ? 1 : x.id < y.id ? -1 : x.id > y.id ? 1 : 0));
+  // A template's relation presets are no links (F10): it fills no partner and is filled by none.
+  const ordered = [...rows.values()]
+    .filter((r) => !r.template)
+    .sort((x, y) => (x.position < y.position ? -1 : x.position > y.position ? 1 : x.id < y.id ? -1 : x.id > y.id ? 1 : 0));
   for (const id of plan.fills) {
     const p = find(A.schema, id);
     if (p?.type !== 'relation' || p.config.partner === null) continue;
     if (p.config.target === A.id) {
       const get: RowLookup = (rid) => {
         const r = rows.get(rid);
-        return r ? { db: A.id, schema: A.schema, values: r.props } : null;
+        return r ? { db: A.id, schema: A.schema, values: r.props, ...(r.template ? { template: true } : {}) } : null;
       };
       for (const r of ordered) for (const [rid, values] of mirror(r.id, [], idList(r.props[p.id]), p, get)) rows.get(rid)!.props = values;
       continue;

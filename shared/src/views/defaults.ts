@@ -42,6 +42,7 @@ export function baseView(type: ViewType, schema: Schema, opts: { id: string; nam
     calendar: { date_property: firstDateProperty(schema), mode: 'month', show_weekends: true },
     chart: null,
     form: null,
+    default_template: null,
   };
 }
 

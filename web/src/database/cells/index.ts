@@ -9,6 +9,9 @@ import {
   type OptionColor,
   type PropertyDef,
   isObj,
+  TEMPLATE_ME,
+  TEMPLATE_NOW,
+  TEMPLATE_TODAY,
 } from '@ernation/shared';
 import type { DbRow } from '../../api';
 import type { Messages } from '../../i18n';
@@ -28,6 +31,8 @@ export type CellCtx = {
   users: ReadonlyMap<string, { name: string; email: string }>;
   /** Titles of related pages the reader can see. */
   titles: ReadonlyMap<string, string>;
+  /** A database template's page (Plan 6 Task 8): people cells offer "Ben", date cells "Bugün" and "Şimdi". */
+  template?: boolean;
 };
 
 export type Tag = { id: string; name: string; className: string };
@@ -97,8 +102,9 @@ export function formulaErrorText(m: Messages, c: Extract<Computed, { t: 'error' 
   }
 }
 
+// A template's "Ben" (Plan 6 Task 8) reads as the word, never as a person.
 const people = (ids: string[], ctx: CellCtx): CellView =>
-  ids.length ? { kind: 'people', people: ids.map((id) => ({ id, name: ctx.users.get(id)?.name ?? '' })) } : { kind: 'empty' };
+  ids.length ? { kind: 'people', people: ids.map((id) => ({ id, name: id === TEMPLATE_ME ? ctx.m.templates.me : (ctx.users.get(id)?.name ?? '') })) } : { kind: 'empty' };
 
 function computedView(prop: PropertyDef, c: unknown, ctx: CellCtx): CellView {
   if (!isObj(c)) return { kind: 'empty' };
@@ -168,6 +174,10 @@ export function cellView(prop: PropertyDef, row: DbRow, ctx: CellCtx): CellView 
       return href ? { kind: 'link', text: value, href } : { kind: 'text', text: value };
     }
     case 'date': {
+      // A template's "Bugün" and "Şimdi" (Plan 6 Task 8): the day or minute the template is used.
+      if (isObj(value) && (value.start === TEMPLATE_TODAY || value.start === TEMPLATE_NOW)) {
+        return { kind: 'text', text: value.start === TEMPLATE_TODAY ? ctx.m.templates.today : ctx.m.templates.now };
+      }
       if (!parseDateValue(value)) return { kind: 'empty' };
       return { kind: 'text', text: displayText(prop, value, ctx) };
     }

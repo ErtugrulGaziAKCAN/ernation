@@ -1,4 +1,4 @@
-import { normalizeForSearch } from '@ernation/shared';
+import { normalizeForSearch, TEMPLATE_ME } from '@ernation/shared';
 import { Check, X } from 'lucide-react';
 import { useEffect, useId, useState, useSyncExternalStore } from 'react';
 import { api, type Person } from '../../api';
@@ -47,12 +47,15 @@ export function usePeople(): Person[] {
   return list ?? [];
 }
 
-export function PeopleCell({ value, limit, ...props }: EditProps & { value: unknown; limit: 1 | null }) {
+export function PeopleCell({ value, limit, template, ...props }: EditProps & { value: unknown; limit: 1 | null; template?: boolean }) {
+  const m = useT();
   const [anchor, setAnchor] = useState<HTMLElement | null>(null);
+  // A template's page offers "Ben": the person who uses the template (Plan 6 Task 8).
+  const me: Person[] = template ? [{ id: TEMPLATE_ME, name: m.templates.me, email: m.templates.meHint, role: 'member' }] : [];
   return (
     <>
       <CellButton view={props.view} place={props.place} label={props.label} open={!!anchor} onOpen={(el) => setAnchor(anchor ? null : el)} />
-      {anchor && <PeoplePicker value={value} limit={limit} label={props.label} anchor={anchor} onWrite={props.onWrite} onClose={() => setAnchor(null)} />}
+      {anchor && <PeoplePicker value={value} limit={limit} label={props.label} anchor={anchor} extra={me} onWrite={props.onWrite} onClose={() => setAnchor(null)} />}
     </>
   );
 }

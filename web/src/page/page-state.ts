@@ -10,7 +10,8 @@ import { toast } from '../ui/toast';
 // too large, ended) and "Bana aç" (this tab only, in memory). PageView, the lazy editor and
 // the topbar's "⋯" menu share it here, so the shell does not load the editor to read it.
 
-export type RoomView = { status: RoomStatus; readonly: boolean; tooLarge: boolean; ended: RoomEnd | null };
+/** `empty`: the synced body holds no content (only empty paragraphs); null until the editor knows (an empty row offers its templates, Plan 6 Task 8). */
+export type RoomView = { status: RoomStatus; readonly: boolean; tooLarge: boolean; ended: RoomEnd | null; empty?: boolean | null };
 export type PageState = { detail: PageDetail | null; failed: boolean; room: RoomView; unlocked: boolean };
 
 const NO_ROOM: RoomView = { status: 'connecting', readonly: false, tooLarge: false, ended: null };

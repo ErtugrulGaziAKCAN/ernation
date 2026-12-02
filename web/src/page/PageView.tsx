@@ -9,6 +9,8 @@ import { patchLocalPage, refreshTree } from '../shell/tree-store';
 import { patchOffTree } from '../shell/off-tree';
 import { DatabaseView } from '../database/DatabaseView';
 import { RowProperties } from '../database/RowProperties';
+import { EmptyRowTemplates } from '../database/templates/EmptyRowTemplates';
+import { TemplateBanner } from '../database/templates/TemplateBanner';
 import { toast } from '../ui/toast';
 import { CoverPicker } from './CoverPicker';
 import { coverImage, coverStyle, randomCover } from './covers';
@@ -30,7 +32,8 @@ import { bodyEditable, loadPage, savePage, usePageState } from './page-state';
 // database row shows its properties above its body (database/RowProperties.tsx, Plan 4 Task 10).
 // A locked database says so under its title (LockBanner's database copy, Plan 5 Task 9). `embedded`:
 // a row page shown in a peek over its database (database/peek/Peek.tsx): the find bar stays the
-// page's behind it.
+// page's behind it. A database template's page (Plan 6 Task 8) says so above its title
+// (TemplateBanner); an empty row of a database with templates offers them above its body.
 
 const PageEditor = lazy(() => import('../editor/PageEditor'));
 const SAVE_MS = 300;
@@ -85,6 +88,7 @@ export function PageView({ page, embedded = false }: { page: TreePage; embedded?
         )}
         <div className={frame} data-testid="page-frame" data-font={detail?.font ?? 'default'}>
           <div className="page-column" data-testid="page-column">
+            {page.kind === 'row' && detail?.template && page.parent_id && <TemplateBanner dbId={page.parent_id} />}
             <div className={`page-header${cover ? ' has-cover' : ''}${page.icon ? ' has-icon' : ''}`}>
               {page.icon && (
                 <button
@@ -121,6 +125,9 @@ export function PageView({ page, embedded = false }: { page: TreePage; embedded?
                 {page.kind === 'row' && <RowProperties page={page} />}
                 <div className="page-body" data-testid="page-body">
                   {detail && locked && !state.unlocked && <LockBanner page={detail} />}
+                  {page.kind === 'row' && detail && !detail.template && page.parent_id && state.room.empty === true && bodyEditable(page, state) && (
+                    <EmptyRowTemplates rowId={page.id} dbId={page.parent_id} />
+                  )}
                   {detail && (
                     <Suspense fallback={null}>
                       <PageEditor page={page} detail={detail} editable={bodyEditable(page, state)} />

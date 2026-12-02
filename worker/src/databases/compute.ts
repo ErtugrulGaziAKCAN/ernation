@@ -408,12 +408,12 @@ class Run {
     this.index.clear();
   }
 
-  /** A live row of a cached database (the overlay's version first). */
+  /** A live row of a cached database (the overlay's version first); a template is none, so no rollup or formula reads one (F10). */
   row(id: string): { db: string; row: CachedRow } | null {
     const o = this.overlay.get(id);
-    if (o) return o;
+    if (o) return o.row.template ? null : o;
     const f = this.store.findRow(id);
-    return f ? { db: f.db.id, row: f.row } : null;
+    return f && !f.row.template ? { db: f.db.id, row: f.row } : null;
   }
 
   computedOf(row: CachedRow): Record<string, Computed> {

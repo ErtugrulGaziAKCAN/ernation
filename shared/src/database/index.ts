@@ -7,3 +7,13 @@ export { MAX_FILE_NAME_CHARS, normalizeValue, parseDateValue, type ValueCtx, typ
 export { convertValue, type ConvertCtx, type Converted } from './convert';
 export { displayText, formatDateValue, formatNumber, inlineText, utcMinute, zonedValue, type DisplayCtx, type Locale } from './display';
 export { fromAgentValue, pageIdOf, toAgentValue, type AgentCtx } from './agent';
+export {
+  isTemplateToken,
+  normalizeTemplateValue,
+  resolveTemplateValues,
+  TEMPLATE_MAX,
+  TEMPLATE_MAX_SUBPAGES,
+  TEMPLATE_ME,
+  TEMPLATE_NOW,
+  TEMPLATE_TODAY,
+} from './templates';
