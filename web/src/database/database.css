@@ -308,9 +308,11 @@ th.db-td {
 .db-row-handle[draggable='false'] {
   cursor: pointer;
 }
-/* A row's "⋯" (RowActions.tsx, P5-R83 I3): on a card or a list line, shown on hover, focus and while its menu is open. */
+/* A row's "⋯" (RowActions.tsx, P5-R83 I3): on a card or a list line, drawn only on hover, while
+   the card or line holds the focus (Tab reaches it from the card) and while its menu is open, so it
+   never lies over the card's link otherwise. */
 .db-row-more {
-  display: inline-flex;
+  display: none;
   flex: none;
   align-items: center;
   justify-content: center;
@@ -319,17 +321,18 @@ th.db-td {
   border-radius: var(--radius-tag);
   color: var(--icon-secondary);
   background: var(--bg);
-  opacity: 0;
 }
 .db-row-more:hover {
   background: var(--button-hover);
 }
-.db-row-more:focus-visible,
 .db-row-more[aria-expanded='true'],
 .board-card:hover > .db-row-more,
+.board-card:focus-within > .db-row-more,
 .gallery-item:hover > .db-row-more,
-.db-list-row:hover > .db-row-more {
-  opacity: 1;
+.gallery-item:focus-within > .db-row-more,
+.db-list-row:hover > .db-row-more,
+.db-list-row:focus-within > .db-row-more {
+  display: inline-flex;
 }
 .board-card-more,
 .gallery-card-more {
@@ -344,7 +347,7 @@ th.db-td {
 }
 @media (hover: none) {
   .db-row-more {
-    opacity: 1;
+    display: inline-flex;
   }
 }
 .db-tr.drop-before > td:not(.db-gutter),
