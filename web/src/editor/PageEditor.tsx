@@ -10,7 +10,6 @@ import { BlockNoteView } from '@blocknote/mantine';
 import {
   ComponentsContext,
   EmojiPickerController,
-  FloatingComposerController,
   FloatingThreadController,
   FormattingToolbarController,
   LinkToolbarController,
@@ -22,7 +21,7 @@ import { api, type PageDetail, type TreePage } from '../api';
 import { bodyCommentTarget, selectBlockText, startTextComment } from '../comments/anchors';
 import { BlockComments, type BlockCommentsOpen } from '../comments/BlockComments';
 import { commentComponents } from '../comments/CommentEditor';
-import { CommentThread, focusAfterDelete, TextComposer } from '../comments/CommentThread';
+import { CommentThread, focusAfterDelete, TextComposer, TextComposerController } from '../comments/CommentThread';
 import { ReactionChips } from '../comments/ReactionChips';
 import { ErnThreadStore, ErnThreadStoreAuth, makeResolveUsers, pageCommentRole } from '../comments/thread-store';
 import { confirmDelete } from '../comments/feedback';
@@ -333,7 +332,7 @@ function LiveEditor({ room, pageId, editable, detail }: { room: Room; pageId: st
           <LinkToolbarController floatingUIOptions={FLOATING_LAYER} />
           <SideMenuController sideMenu={EditorSideMenu} floatingUIOptions={FLOATING_LAYER} />
           <ComponentsContext.Provider value={commentComponents}>
-            {canComment && <FloatingComposerController floatingComposer={TextComposer} floatingUIOptions={FLOATING_LAYER} />}
+            {canComment && <TextComposerController floatingComposer={TextComposer} floatingUIOptions={FLOATING_LAYER} />}
             <FloatingThreadController floatingThread={CommentThread} floatingUIOptions={FLOATING_LAYER} />
             <BlockComments editor={editor as unknown as AnyEditor} body={body} open={blockComments} onOpen={setBlockComments} />
             <ReactionChips editor={editor as unknown as AnyEditor} body={body} />

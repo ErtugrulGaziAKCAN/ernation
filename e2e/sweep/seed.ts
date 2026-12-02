@@ -25,8 +25,7 @@ export const TITLES = {
   trashedPage: 'Çöpteki Not',
   trashedChild: 'Çöpteki Alt Not',
   buttonPage: 'Toplantı şablonu',
-  commentsPage: 'Yorumlu sayfa',
-  commentsScratch: 'Çözülecek yorumlar',
+  commentsRoot: 'Yorumlu sayfa',
   tasks: 'Görevler',
   projects: 'Projeler',
   emptyDb: 'Boş Tablo',
@@ -57,6 +56,8 @@ export const TITLES = {
 /** The first row of "Satır düzeni" (Plan 5 Task 9): the row page of the layout screens. */
 export const LAYOUT_ROW = 'Tasarım incelemesi';
 export type PageKey = keyof typeof TITLES;
+/** The titles of a cell's comment pages (Seed.commentsPages, Seed.commentsScratches). */
+export const COMMENT_TITLES = { page: 'Yorumlu sayfa', scratch: 'Çözülecek yorumlar' } as const;
 
 /** The body of a menus page: a heading, a line to select, a line to paste on and one to type on. */
 export const MENUS_BODY = ['# Haftalık plan', 'Toplantı notları burada duruyor.', 'Bağlantı yapıştırılacak satır:', 'Yazma satırı:'].join('\n\n');
@@ -85,14 +86,17 @@ export type Seed = {
   trashedChild: string;
   /** Plan 6 Task 11: "Toplantı şablonu", a button "Toplantı notu" whose template holds a heading, a to-do and an image; the guest may view it. Changed by no screen. */
   buttonPage: string;
+  /** Plan 6 Task 4: "Yorumlu sayfa", the parent of the cells' comment pages below; shared with the guest (view). Opened by no screen. */
+  commentsRoot: string;
   /**
-   * Plan 6 Task 4: "Yorumlu sayfa": an open inline thread on "toplantı" (the owner's comment, the
+   * Plan 6 Task 4, by matrix cell id (each cell comments on its own pages, seed.setup.ts): "Yorumlu
+   * sayfa" under commentsRoot: an open inline thread on "toplantı" (the owner's comment, the
    * member's reply, the member's 👍 on the first comment) and an image with a block thread; the
    * guest may view it. Changed by no screen.
    */
-  commentsPage: string;
-  /** Plan 6 Task 4: "Çözülecek yorumlar", one line; comment-thread-resolved adds a thread to it and resolves it in every cell (the only screen that opens it). */
-  commentsScratch: string;
+  commentsPages: Record<string, string>;
+  /** Plan 6 Task 4, by matrix cell id: "Çözülecek yorumlar" under commentsRoot, one line; comment-thread-resolved adds a thread to it and resolves it (the only screen that opens it). */
+  commentsScratches: Record<string, string>;
   /** Databases (Plan 4 Task 10): Görevler (8 rows of mixed types) related to Projeler, an empty one, one the member may only view, and a row of Görevler. */
   tasks: string;
   projects: string;
