@@ -482,8 +482,8 @@ function withAddresses(v: unknown, addresses: Map<string, string>): unknown {
   return v;
 }
 
-/** How a write's values are checked: the API's stored shapes, or an agent's (names, emails, links). */
-type Convert = (prop: PropertyDef, raw: unknown, refs: Refs, current: unknown) => ValueResult;
+/** How a write's values are checked: the API's stored shapes, an agent's (names, emails, links), or an import's text cells. */
+export type Convert = (prop: PropertyDef, raw: unknown, refs: Refs, current: unknown) => ValueResult;
 /**
  * The API's stored shapes. A person is accepted when the writer may list them (refs.users, read
  * with the write) or when they are already in that cell before the write (P4-R65/P4-R66: every
@@ -692,6 +692,14 @@ export type RowInput = { title?: string; icon?: string | null; values?: Record<s
 export type FormRow = { minRank: number; maxLinked: number; row(db: DbCache, refs: Refs, rank: number): RowInput };
 
 /**
+ * Rows built once the database and the write's references are read (an import's text cells,
+ * import-rows.ts): the rows, and how their values are written. `refs.accounts` then holds every
+ * person the writer may list (people cells name them by name or email, P4-R64); refusals go
+ * through `stop`.
+ */
+export type BuildRows = (db: DbCache, refs: Refs) => { rows: RowInput[]; convert: Convert };
+
+/**
  * Up to 20 rows (`max`: an import's 200) in database `dbId` (`edit_content` on it), in the order
  * given: each between its slot's neighbours (`after`: undefined at the end, null first, a row id
  * right after it; rows with the same `after` follow each other), a unique id from
@@ -703,13 +711,15 @@ export type FormRow = { minRank: number; maxLinked: number; row(db: DbCache, ref
  * answers add options, F11, P5-R69), changing at most `form.maxLinked` other rows (else 400
  * invalid_property_value naming the relation, nothing written), answered with its id alone.
  * `maxLinked` (an import): the most other rows the whole call's relations may change, refused alike.
+ * With `build` (an import's text cells, Plan 6 Task 10): the rows `build` makes once the database
+ * is read replace `raw` (which then only sizes the call), their values written through its convert.
  */
 export function createRows(
   ctx: RowsCtx,
   by: Caller,
   dbId: string,
   raw: unknown,
-  opts: { pages?: boolean; agent?: AgentWrite; form?: FormRow; max?: number; count?: boolean; maxLinked?: number } = {},
+  opts: { pages?: boolean; agent?: AgentWrite; form?: FormRow; build?: BuildRows; max?: number; count?: boolean; maxLinked?: number } = {},
 ): Promise<DbResult<string>> {
   return catching(async () => {
     if (!UUID.test(dbId)) return refuse(404, 'page_not_found');
@@ -725,7 +735,8 @@ export function createRows(
     const named = opts.agent ? agentRefs(inputs.flatMap((i) => Object.values(i.values ?? {}))) : { ids: [], addresses: [] };
     const refIds = [...idsIn(inputs.flatMap((i) => Object.values(i.values ?? {})), inputs.map((i) => i.after)), ...named.ids];
     const people = opts.agent ? [] : answerPeople(ctx.store, [], refIds);
-    const others = refStatements(ctx.d1, by, refIds, undefined, opts.agent ? { addresses: named.addresses } : undefined, people);
+    // An agent's write and built rows read every person the writer may list (names and emails).
+    const others = refStatements(ctx.d1, by, refIds, undefined, opts.agent || opts.build ? { addresses: named.addresses } : undefined, people);
     const cachedDb = ctx.store.get(dbId);
     const acls = [...new Set([...answerAcls(ctx.store, [], refIds, cachedDb?.page.acl_id), ...(cachedDb ? rowAclsOf(cachedDb) : [])])];
     const { access, others: res, ensured, comp, ranks } = await read(ctx, by, dbId, [dbId], others, acls, {
@@ -740,6 +751,12 @@ export function createRows(
     const refs = refsOf(res);
     if (opts.agent) learnAccounts(ctx, refs);
     if (opts.form) inputs.splice(0, inputs.length, opts.form.row(db, refs, access.r));
+    let convert: Convert = opts.agent ? agentValue(opts.agent.origin, ctx.computer.tz) : storedValue;
+    if (opts.build) {
+      const built = opts.build(db, refs);
+      inputs.splice(0, inputs.length, ...built.rows);
+      convert = built.convert;
+    }
     const now = Date.now();
     const draft = new SchemaDraft(db);
     const txn: Txn = { by, now, guard: createGuard(EDIT_CONTENT), subject: dbId, staged: new Map(), schemas: new Map(), uid: new Map(), ...(opts.pages ? { pages: [] } : {}) };
@@ -778,7 +795,7 @@ export function createRows(
       const relations: { prop: PropertyDef; before: string[]; after: string[] }[] = [];
       const titleInput = input.title === undefined ? {} : { title: input.title };
       const values = opts.agent ? idKeyed(draft.schema, input.values ?? {}) : (input.values ?? {});
-      const applied = applyValues(draft, { values: {}, title: '' }, { ...titleInput, ...values }, refs, relations, opts.agent ? agentValue(opts.agent.origin, ctx.computer.tz) : storedValue);
+      const applied = applyValues(draft, { values: {}, title: '' }, { ...titleInput, ...values }, refs, relations, convert);
       // Status properties start at their default option.
       for (const p of draft.schema.properties) {
         if (p.type === 'status' && !Object.hasOwn(applied.values, p.id) && p.config.options.some((o) => o.id === p.config.default)) applied.values[p.id] = p.config.default;

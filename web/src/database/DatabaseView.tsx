@@ -27,6 +27,7 @@ import { Gallery } from './gallery/Gallery';
 import { Table } from './Table';
 import { viewProperties } from './views/PropertiesPanel';
 import { Toolbar } from './views/Toolbar';
+import { openImport } from '../io/import-ui';
 import { viewLabel } from './views/ViewTabs';
 import './database.css';
 
@@ -310,6 +311,7 @@ export function DatabaseView({
           onAddRow={() => void addRow()}
           onAddDateProperty={addDateProperty && (() => void addDateProperty())}
           onDatabaseSettings={setSettings}
+          onMergeCsv={canAddRows ? () => openImport({ target: null, merge: { id: db, schema: info.schema } }) : undefined}
         />
         {settings && (
           <DatabaseSettings

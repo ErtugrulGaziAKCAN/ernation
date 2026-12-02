@@ -422,13 +422,14 @@ export class Workspace extends DurableObject {
   /**
    * POST /api/databases/:id/rows/import (import-rows.ts): up to 200 rows at the end of the database
    * (createRows' value path, one insert), counted against the person's hourly rows-written budget.
+   * `input`: Plan 5's rows, or a CSV's text cells `{ columns, cells }` (Plan 6 Task 10, ImportRowsInput).
    */
-  importRows(by: Caller, dbId: string, rows: unknown): Promise<DbResult<string>> {
+  importRows(by: Caller, dbId: string, input: unknown): Promise<DbResult<string>> {
     return this.lock(async () => {
       const limited = this.importRefusal(by);
       if (limited) return limited;
       const { ctx, written } = this.countingCtx();
-      const r = await importRows(ctx, by, dbId, rows);
+      const r = await importRows(ctx, by, dbId, input);
       if (r.ok) {
         const now = Date.now();
         this.ctx.storage.sql.exec('DELETE FROM import_log WHERE at <= ?', now - HOUR_MS);

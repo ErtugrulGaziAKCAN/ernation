@@ -1,5 +1,5 @@
 import type { Filter, FullView, PropertyDef, Schema, Sort, ViewOp } from '@ernation/shared';
-import { ArrowUpDown, Database, Ellipsis, Link, ListChecks, ListFilter, Plus, Rows3, SlidersHorizontal } from 'lucide-react';
+import { ArrowUpDown, Database, Ellipsis, Import, Link, ListChecks, ListFilter, Plus, Rows3, SlidersHorizontal } from 'lucide-react';
 import { useMemo, useState } from 'react';
 import { errorText, useT } from '../../i18n';
 import { MenuItem, Popover } from '../../ui/Popover';
@@ -56,6 +56,8 @@ export function Toolbar(props: {
   onAddDateProperty?: () => void;
   /** "Veritabanı ayarları" (Plan 5 Task 9): the database's own settings, opened at this anchor. */
   onDatabaseSettings?(anchor: HTMLElement): void;
+  /** "CSV ile birleştir" (Plan 6 Task 10, `edit_content`): a CSV's rows added to this database. */
+  onMergeCsv?(): void;
 }) {
   const m = useT();
   const mv = m.database.views;
@@ -208,6 +210,16 @@ export function Toolbar(props: {
               void copyViewLink(link(view.id), mv.linkCopied);
             }}
           />
+          {props.onMergeCsv && (
+            <MenuItem
+              icon={<Import size={16} />}
+              label={m.importer.merge}
+              onSelect={() => {
+                setSettings(null);
+                props.onMergeCsv!();
+              }}
+            />
+          )}
           {props.onDatabaseSettings && (
             <MenuItem
               icon={<Database size={16} />}

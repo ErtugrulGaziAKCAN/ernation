@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useRef, useState } from 'react';
 import { api, type TreePage, type User } from '../api';
 import { useT } from '../i18n';
 import { HomeView, NotFoundView } from '../page/StateViews';
@@ -6,6 +6,7 @@ import { PageView } from '../page/PageView';
 import { back, forward, navigate, pagePath, useRoute } from '../router';
 import { reloadMe, setCurrentUser } from '../me';
 import { SettingsWindow } from '../settings/Settings';
+import { useImportRequest } from '../io/import-ui';
 import { TeamspaceWindows } from '../teamspaces/TeamspaceWindows';
 import { LeaveConfirm } from './LeaveConfirm';
 import { setUnsyncedOwner, startUnsyncedFlush } from '../page/unsynced';
@@ -34,6 +35,9 @@ import { Peek } from '../database/peek/Peek';
 // (off-tree.ts). A row address (/p/GOREV-12) is resolved first and the address
 // replaced by /p/<uuid>, so tabs, recents and favorites only hold ids (P4-R39).
 // A page address with `?peek=<row>` (Plan 5 Task 9) shows the page and that row in a peek over it.
+
+// The import window loads when it first opens (Plan 6 Task 10): its CSV and Markdown code stays out of the first load.
+const ImportWindow = lazy(() => import('../io/ImportDialog'));
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
@@ -112,6 +116,7 @@ export function Shell({ user }: { user: User }) {
   const tree = useTree();
   const layout = sidebarLayout.use();
   const peek = usePeek(layout.collapsed);
+  const importOpen = useImportRequest() !== null;
   const active = tabs.find((t) => t.id === activeId) ?? tabs[0]!;
   const model = tree.model;
   const inTree = active.pageId && model ? model.byId.get(active.pageId) ?? null : null;
@@ -258,6 +263,11 @@ export function Shell({ user }: { user: User }) {
       </div>
       {user.role !== 'guest' && <TeamspaceWindows meId={user.id} />}
       <SettingsWindow user={user} />
+      {importOpen && (
+        <Suspense fallback={null}>
+          <ImportWindow user={user} />
+        </Suspense>
+      )}
       <LeaveConfirm />
       <Toasts />
     </div>

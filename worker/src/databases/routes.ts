@@ -214,13 +214,16 @@ databases.post('/:id/placement', async (c) => {
 });
 
 /**
- * POST /api/databases/:id/rows/import {rows}: up to IMPORT_MAX_ROWS rows `{ title, values? }` at
- * the end of the database, in order (import-rows.ts; a table turned into a database, F14) → 201
- * `{ created }`. A body over IMPORT_BODY_BYTES or more rows → 413 import_too_large. The DO checks
+ * POST /api/databases/:id/rows/import {rows} or {columns, cells}: up to IMPORT_MAX_ROWS rows at
+ * the end of the database, in order (import-rows.ts): Plan 5's `{ title, values? }` rows (a table
+ * turned into a database, F14) → 201 `{ created }`, or a CSV's text cells (Plan 6 Task 10, F6) →
+ * 201 `{ created, problems }`. A body over IMPORT_BODY_BYTES or more rows → 413 import_too_large.
+ * The web session only (F26: 403 account_session_required for an access token). The DO checks
  * `edit_content` and the person's hourly rows-written budget (429 import_limited). One DO call.
  */
 databases.post('/:id/rows/import', async (c) => {
   const me = await requireUser(c);
+  if (me.via !== 'session') fail(403, 'account_session_required');
   requireJson(c);
   const id = c.req.param('id');
   const tooLarge = () => fail(413, 'import_too_large', { params: { max: IMPORT_MAX_ROWS } });
@@ -233,11 +236,16 @@ databases.post('/:id/rows/import', async (c) => {
   } catch {
     fail(400, 'invalid_request');
   }
-  const rows = (input as { rows?: unknown } | null)?.rows;
-  if (!Array.isArray(rows)) fail(400, 'invalid_request');
-  if (rows.length > IMPORT_MAX_ROWS) tooLarge();
+  const body = (input && typeof input === 'object' && !Array.isArray(input) ? input : {}) as { rows?: unknown; columns?: unknown; cells?: unknown };
+  // Either form, never both.
+  const rows = body.rows;
+  const cellsForm = body.columns !== undefined || body.cells !== undefined;
+  if (rows === undefined ? !cellsForm : !Array.isArray(rows) || cellsForm) fail(400, 'invalid_request');
+  const count = Array.isArray(rows) ? rows.length : Array.isArray(body.cells) ? body.cells.length : 0;
+  if (count > IMPORT_MAX_ROWS) tooLarge();
   if (!UUID.test(id)) fail(404, 'page_not_found');
-  return jsonText(c, unwrap(await workspace(c.env).importRows(callerOf(me), id, rows)), 201);
+  const forDo = Array.isArray(rows) ? rows : { columns: body.columns, cells: body.cells };
+  return jsonText(c, unwrap(await workspace(c.env).importRows(callerOf(me), id, forDo)), 201);
 });
 
 databases.get('/:id', async (c) => {

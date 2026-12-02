@@ -77,3 +77,20 @@ export function guardTabs(store: TabsStore, guard: Guard = defaults): TabsStore 
     activate: guarded(store.activate, (from, tabId) => (store.getState().tabs.find((t) => t.id === tabId)?.pageId ?? null) !== from),
   };
 }
+
+// Running import and export jobs (F29): a job registers while it runs, so leaving the window asks
+// first. Plan 6 Task 9 owns this registry (and wires `beforeunload` to it); Task 10's import uses
+// the same two functions.
+let ioJobs = 0;
+/** Registers a running import or export job; the returned function ends it (once). */
+export function startIoJob(): () => void {
+  ioJobs++;
+  let ended = false;
+  return () => {
+    if (ended) return;
+    ended = true;
+    ioJobs--;
+  };
+}
+/** True while an import or export job runs. */
+export const ioJobRunning = () => ioJobs > 0;

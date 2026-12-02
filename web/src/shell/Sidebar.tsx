@@ -1,8 +1,9 @@
-import { ChevronsLeft, ChevronsRight, ChevronDown, Home, Inbox, LayoutGrid, Search, Settings, SquarePen, Trash2 } from 'lucide-react';
+import { ChevronsLeft, ChevronsRight, ChevronDown, Home, Import, Inbox, LayoutGrid, Search, Settings, SquarePen, Trash2 } from 'lucide-react';
 import { useRef, useState, type DragEvent, type ReactNode } from 'react';
 import type { User } from '../api';
 import { useT } from '../i18n';
 import { navigate } from '../router';
+import { openImport } from '../io/import-ui';
 import { openSettings } from '../settings/settings-ui';
 import { openTeamspaceView } from '../teamspaces/teamspace-ui';
 import { createPage, movePage } from './actions';
@@ -22,7 +23,7 @@ import { workspaceLabel } from '../settings/settings-model';
 // The Notion-style sidebar, in Notion's order: workspace menu, Ara, Ana sayfa,
 // Gelen Kutusu; sections Son açılanlar, Favoriler, Teamspace'ler (with "Teamspace'lere göz at"
 // and a hover "+" that creates one), Paylaşılanlar, Özel; then
-// Ayarlar (the settings window), Çöp kutusu. Şablonlar stays hidden until Plan 3.
+// Ayarlar (the settings window), İçe aktar (not for guests), Çöp kutusu. Şablonlar stays hidden until Plan 3.
 
 export function Sidebar(props: {
   user: User; model: Model; activePageId: string | null; floating?: boolean; onEnter?: () => void; onLeave?: () => void;
@@ -159,6 +160,8 @@ export function Sidebar(props: {
             badgeLabel={pending ? m.settings.pendingRequests(pending) : undefined}
             onClick={() => (pending ? openSettings('people', 'requests') : openSettings('account'))}
           />
+          {/* "İçe aktar" (Plan 6 Task 10): asks where the result goes; not for guests. */}
+          {!isGuest && <NavRow icon={<Import size={18} />} label={m.importer.entry} onClick={() => openImport({ target: null })} />}
           <NavRow icon={<Trash2 size={18} />} label={m.sidebar.trash} onClick={(el) => togglePanel('trash', el)} />
         </div>
       </div>

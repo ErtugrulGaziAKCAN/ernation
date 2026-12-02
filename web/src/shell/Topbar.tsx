@@ -1,7 +1,8 @@
-import { ALargeSmall, ChevronsRight, Eye, FileText, History, Lock, LockOpen, MoreHorizontal, MoveHorizontal, Star } from 'lucide-react';
+import { ALargeSmall, ChevronsRight, Eye, FileText, History, Import, Lock, LockOpen, MoreHorizontal, MoveHorizontal, Star } from 'lucide-react';
 import { Fragment, useEffect, useState, type ReactNode } from 'react';
 import type { PageDetail, PageFont, TreePage } from '../api';
 import { Presence } from '../editor/Presence';
+import { openImport } from '../io/import-ui';
 import { useT } from '../i18n';
 import { bodyEditable, closeHistory, historyAllowed, openHistory, savePage, useHistoryOpen, usePageState } from '../page/page-state';
 import { ShareMenu } from '../share/ShareMenu';
@@ -16,8 +17,8 @@ import { useOffTreeChain } from './off-tree';
 // The 44 px bar above a page: breadcrumb (space / ancestors / page), then the avatars of the
 // other people on the page (editor/Presence.tsx), "Salt okunur" when the body cannot be edited here, Paylaş (the share menu), Geçmiş (the
 // version history, for content-write levels; a database's for `edit`), the favorite star and the
-// "⋯" page menu: Sürüm geçmişi (the same levels), Stil (Varsayılan / Serif / Mono), Küçük metin, Tam genişlik
-// and the lock, for `edit` and above (parity 2.5, 2.17).
+// "⋯" page menu: Sürüm geçmişi (the same levels), İçe aktar (`edit_content` on a page, Plan 6 Task 10),
+// Stil (Varsayılan / Serif / Mono), Küçük metin, Tam genişlik and the lock, for `edit` and above (parity 2.5, 2.17).
 
 export function Topbar(props: {
   model: Model | null; page: TreePage | null; meId: string; sidebarCollapsed: boolean; onExpandSidebar: () => void; onPeek: () => void; onPeekEnd: () => void;
@@ -36,6 +37,8 @@ export function Topbar(props: {
   const dbHistory = !!detail && detail.kind === 'database' && (detail.level === 'edit' || detail.level === 'full') && detail.trashed_at === null;
   const history = !!page && (historyAllowed(state) || dbHistory);
   const historyOpen = useHistoryOpen(page?.id ?? null);
+  // Import into this page: a live, unlocked page (not a database) whose body this person may write.
+  const importable = !!detail && detail.kind === 'page' && detail.trashed_at === null && !detail.locked && ['edit_content', 'edit', 'full'].includes(detail.level);
 
   return (
     <header className="topbar" data-testid="topbar">
@@ -117,10 +120,12 @@ export function Topbar(props: {
           inTopbar
           onClose={() => setMenu(null)}
           extra={
-            history || (detail && (detail.level === 'edit' || detail.level === 'full')) ? (
+            history || importable || (detail && (detail.level === 'edit' || detail.level === 'full')) ? (
               <>
                 {history && <MenuItem icon={<History size={16} />} label={m.topbar.versionHistory} onSelect={() => (setMenu(null), openHistory(page.id))} />}
-                {history && detail && (detail.level === 'edit' || detail.level === 'full') && <MenuDivider />}
+                {/* "İçe aktar" (Plan 6 Task 10): files become pages under this page. */}
+                {importable && <MenuItem icon={<Import size={16} />} label={m.importer.entry} onSelect={() => (setMenu(null), openImport({ target: { kind: 'page', id: page.id } }))} />}
+                {(history || importable) && detail && (detail.level === 'edit' || detail.level === 'full') && <MenuDivider />}
                 {detail && (detail.level === 'edit' || detail.level === 'full') && <PageOptions detail={detail} />}
               </>
             ) : undefined
