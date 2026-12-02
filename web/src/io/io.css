@@ -76,3 +76,72 @@
 .io-actions {
   margin-top: 16px;
 }
+
+/* The import window (ImportDialog.tsx, CsvMapping.tsx; Task 10). */
+
+.import-choose {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding-top: 12px;
+}
+.import-row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+.import-row-label {
+  color: var(--text-secondary);
+}
+.import-target {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 100%;
+  min-width: 0;
+}
+.import-target-label {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.import-progress {
+  display: block;
+  width: 100%;
+  margin: 0 0 16px;
+  accent-color: var(--accent);
+}
+.import-problems {
+  max-height: 200px;
+  margin: 0 0 16px;
+  padding-left: 20px;
+  overflow-y: auto;
+  color: var(--text-secondary);
+}
+.csv-mapping-table {
+  width: 100%;
+  margin-bottom: 12px;
+  border-collapse: collapse;
+  table-layout: fixed;
+}
+.csv-mapping-table th {
+  padding: 4px 8px 4px 0;
+  color: var(--text-secondary);
+  font-weight: 500;
+  text-align: left;
+}
+.csv-mapping-table td {
+  padding: 4px 8px 4px 0;
+  border-top: 1px solid var(--divider);
+}
+.csv-mapping-name {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.csv-mapping-select {
+  width: 100%;
+}
+.csv-mapping-note {
+  color: var(--text-secondary);
+}

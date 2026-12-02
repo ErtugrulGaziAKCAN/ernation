@@ -1,9 +1,9 @@
-import { codeBlockOptions } from '@blocknote/code-block';
-import { normalizeForSearch } from '@ernation/shared';
 
 // The DOM-free parts of the editor's blocks, unit tested in web/test/editor-blocks.test.ts:
-// numbered-list markers by depth, the table of contents of a document, the code block's
-// language search and how a page reference (page link, subpage, page mention) is drawn.
+// numbered-list markers by depth, the table of contents of a document, how a page reference
+// (page link, subpage, page mention) is drawn and a date mention's text. Pages and database views
+// outside the editor import this module, so it imports no editor library: the code block's
+// languages are in languages.ts (web/test/first-load.test.ts keeps the first load free of them).
 
 /** 1 → a, 26 → z, 27 → aa (lower-alpha, as CSS counts). */
 export function toAlpha(n: number): string {
@@ -79,26 +79,6 @@ export function tocEntries(blocks: readonly BlockLike[]): TocEntry[] {
   return out;
 }
 
-/** The languages of the code block's picker: key and display name, in the package's order. */
-export const LANGUAGES = codeBlockOptions.supportedLanguages as Record<string, { name: string; aliases?: string[] }>;
-
-/** A fence's language as the picker knows it: its key, the key one of its aliases names, else plain text. */
-export function knownLanguage(language: string): string {
-  if (Object.hasOwn(LANGUAGES, language)) return language;
-  const lower = language.toLowerCase();
-  return Object.entries(LANGUAGES).find(([key, l]) => key === lower || l.aliases?.includes(lower))?.[0] ?? 'text';
-}
-
-/** The picker's languages matching a search (name, key or alias, Turkish letters folded); all for an empty query. */
-export function searchLanguages(query: string): { key: string; name: string }[] {
-  const q = normalizeForSearch(query.trim());
-  const all = Object.entries(LANGUAGES).map(([key, l]) => ({ key, name: l.name, aliases: l.aliases ?? [] }));
-  const hits = q ? all.filter((l) => [l.name, l.key, ...l.aliases].some((s) => normalizeForSearch(s).includes(q))) : all;
-  // A name that starts with the query comes first (typing "ja" puts Java before JavaScript's neighbours).
-  if (q) hits.sort((a, b) => Number(!normalizeForSearch(a.name).startsWith(q)) - Number(!normalizeForSearch(b.name).startsWith(q)));
-  return hits.map(({ key, name }) => ({ key, name }));
-}
-
 export type PageRefPage = { id: string; title: string; icon: string | null };
 export type PageRefView = { kind: 'page'; page: PageRefPage } | { kind: 'missing' } | { kind: 'loading'; label: string };
 
@@ -117,3 +97,22 @@ export type TableWidths = { columnWidths: (number | null | undefined)[] };
 
 /** A click that opens a page in a new tab: ⌘/Ctrl-click or the middle button. */
 export const isNewTabClick = (e: { metaKey: boolean; ctrlKey: boolean; button: number }) => e.metaKey || e.ctrlKey || e.button === 1;
+
+/** A `YYYY-MM-DD` date in the interface language ("30 Kasım 2026" / "November 30, 2026"); anything else as stored. */
+export function formatMentionDate(date: string, locale: 'tr' | 'en'): string {
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(date);
+  if (!m) return date;
+  const d = new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3]));
+  if (Number.isNaN(d.getTime())) return date;
+  return new Intl.DateTimeFormat(locale === 'tr' ? 'tr-TR' : 'en-US', { day: 'numeric', month: 'long', year: 'numeric' }).format(d);
+}
+
+/** -1, 0 or 1 when `date` (`YYYY-MM-DD`) is yesterday, today or tomorrow in local time, else null. */
+export function relativeDay(date: string, now = new Date()): -1 | 0 | 1 | null {
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(date);
+  if (!m) return null;
+  const day = Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3]));
+  const today = Date.UTC(now.getFullYear(), now.getMonth(), now.getDate());
+  const diff = Math.round((day - today) / 86_400_000);
+  return diff === -1 || diff === 0 || diff === 1 ? diff : null;
+}

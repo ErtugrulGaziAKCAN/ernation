@@ -12,7 +12,7 @@ import { BLOCK_SPECS, BLOCK_TYPES, blocksToPmDoc, FRAGMENT, INLINE_SPECS, readBl
 import { describe, expect, it } from 'vitest';
 import * as Y from 'yjs';
 import { ALL_BLOCKS, BLOCKNOTE_DEFAULT_BLOCKS } from '../../shared/test/fixtures/all-blocks';
-import { knownLanguage } from '../src/editor/blocks/logic';
+import { knownLanguage } from '../src/editor/blocks/languages';
 import { editorSchema } from '../src/editor/schema';
 
 const editor = ServerBlockNoteEditor.create({ schema: editorSchema });

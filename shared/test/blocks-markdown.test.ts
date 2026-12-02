@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from 'node:util';
 import { describe, expect, it } from 'vitest';
 import {
   BLOCK_SPECS,
@@ -260,5 +261,39 @@ describe('ErNation markdown', () => {
     expect(parseBlocks([{ id: 'x', type: 'heading', props: { level: 'two' } }])).toBeNull();
     expect(parseBlocks({ blocks: [] })).toBeNull();
     expect(parseBlocks([{ id: 'x', type: 'paragraph', content: [{ type: 'blink', text: 'x' }] }])).toBeNull();
+  });
+});
+
+// Task 10 re-review N1: blocks written one after another must read back as the same blocks — a
+// boundary between two blocks may never be lost (two GFM tables merged into one before).
+describe('every pair of adjacent blocks keeps its boundary', () => {
+  const pipes: Block[] = [
+    b('paragraph', 'a | b'),
+    b('heading', 'x | y', { level: 2 }),
+    { ...b('bulletListItem', 'madde | sütun'), props: { ...BLOCK_SPECS.bulletListItem.props } },
+  ];
+  const samples = [...ALL_BLOCKS, ...pipes];
+  // The same numbered item twice: the second's `start` equals the first's, which the writer can only
+  // say as the next number; that is numbering, not a lost boundary.
+  const renumbered = (x: Block, y: Block) => x === y && x.type === 'numberedListItem';
+
+  it(`all ${samples.length}² pairs round-trip`, () => {
+    const lost: string[] = [];
+    for (const x of samples) {
+      for (const y of samples) {
+        if (renumbered(x, y)) continue;
+        const pair = [x, y];
+        const back = markdownToBlocks(blocksToMarkdown(pair), seq);
+        if (!isDeepStrictEqual(stripIds(back), stripIds(pair))) lost.push(`${x.id || x.type} → ${y.id || y.type}`);
+      }
+    }
+    expect(lost).toEqual([]);
+  });
+
+  it('two tables in a row stay two, also when the file separates them only by a blank line', () => {
+    const md = '| a | b |\n| --- | --- |\n| 1 | 2 |\n\n| c | d | e |\n| --- | --- | --- |\n| 3 | 4 | 5 |\n\nSonra | çizgi';
+    const blocks = markdownToBlocks(md, seq);
+    expect(blocks.map((x) => x.type)).toEqual(['table', 'table', 'paragraph']);
+    expect(stripIds(markdownToBlocks(blocksToMarkdown(blocks), seq))).toEqual(stripIds(blocks));
   });
 });
