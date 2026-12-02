@@ -533,6 +533,8 @@ export const tr = {
     changeCover: 'Kapağı değiştir',
     removeCover: 'Kaldır',
     titlePlaceholder: 'Adsız',
+    /** The banner of a page in the trash (Plan 6 Task 13). */
+    inTrash: 'Bu sayfa çöp kutusunda.',
   },
   /** The page body (web/src/editor). */
   editor: {

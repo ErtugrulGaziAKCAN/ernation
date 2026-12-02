@@ -733,6 +733,7 @@ export const en: Messages = {
     changeCover: 'Change cover',
     removeCover: 'Remove',
     titlePlaceholder: 'Untitled',
+    inTrash: 'This page is in Trash.',
   },
   editor: {
     placeholder: "Type '/' for commands",

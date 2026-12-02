@@ -946,6 +946,39 @@ body.resizing {
   background: var(--button-hover);
 }
 
+/* "Bu sayfa çöp kutusunda." (page/TrashBanner.tsx): Notion's red bar across the top of a trashed page. */
+.trash-banner {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: 6px 12px;
+  min-height: 44px;
+  padding: 6px 16px;
+  background: var(--danger);
+  color: var(--accent-text);
+  font-size: var(--menu-text-size);
+  line-height: 20px;
+}
+.trash-banner > svg {
+  flex: none;
+}
+.trash-banner-button {
+  height: var(--control-height-small);
+  padding: 0 10px;
+  border: 1px solid var(--accent-text);
+  border-radius: var(--radius-control);
+  color: var(--accent-text);
+  font-weight: 500;
+}
+.trash-banner-button:hover {
+  background: var(--button-hover);
+}
+.trash-banner-button:focus-visible {
+  outline-color: var(--accent-text);
+  outline-offset: 2px;
+}
+
 /* The "⋯" menu's Stil row: three tiles, an "Ag" sample in each font. */
 .style-row {
   display: flex;
