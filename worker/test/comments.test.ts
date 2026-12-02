@@ -335,7 +335,7 @@ describe('marks are never stale (round 2 N5)', () => {
     expect(await deltaOf(page)).toEqual([{ insert: 'Çözülmüş', attributes: { [commentMarkKey(t.id, true)]: { orphan: true, threadId: t.id } } }, { insert: ' yerleşim' }]);
   });
 
-  it('a version restore brings marks back as the threads are now: a resolved thread\'s orphaned, a deleted thread\'s gone', async () => {
+  it('a version restore brings marks back as the threads are now: a resolved thread\'s and a deleted thread\'s orphaned', async () => {
     const page = await pageFor([[ali, 'comment'], [owner, 'full']]);
     expect((await send('PUT', `/api/pages/${page}/content`, owner, { mode: 'replace', blocks: [para('Birinci ikinci')] })).status).toBe(200);
     const a = await created(ali, page, { metadata: { anchor: 'text', quote: '' } });
@@ -350,10 +350,87 @@ describe('marks are never stale (round 2 N5)', () => {
     expect((await send('PUT', `/api/pages/${page}/content`, owner, { mode: 'replace', markdown: 'Yeni metin.' })).status).toBe(200);
     const restored = await send('POST', `/api/pages/${page}/history/${version!.id}/restore`, owner, {});
     expect(restored.status, await restored.clone().text()).toBe(200);
+    // The deleted thread's mark stays orphaned, drawn as nothing (R2-M1: the map alone cannot tell a deleted thread from one D1 holds).
     expect(await deltaOf(page)).toEqual([
       { insert: 'Birinci', attributes: { [commentMarkKey(a.id, true)]: { orphan: true, threadId: a.id } } },
-      { insert: ' ikinci' },
+      { insert: ' ' },
+      { insert: 'ikinci', attributes: { [commentMarkKey(b.id, true)]: { orphan: true, threadId: b.id } } },
     ]);
+  });
+});
+
+describe('restored marks of threads the map lacks (R2-M1) and the undo-back path', () => {
+  const place = async (page: string, who: Who, t: string, from: number, to: number) => {
+    const sel = await runInDurableObject(roomOf(page), (inst: PageRoom) => {
+      const text = textsOf(inst.document)[0]!;
+      const rel = (i: number) => JSON.parse(JSON.stringify(Y.createRelativePositionFromTypeIndex(text, i)));
+      return { anchor: rel(from), head: rel(to) };
+    });
+    return call(who, 'POST', path(page, `/${t}/addToDocument`), { selection: { yjs: sel } });
+  };
+  const deltaOf = (page: string) =>
+    runInDurableObject(roomOf(page), (inst: PageRoom) => textsOf(inst.document)[0]!.toDelta() as { insert: string; attributes?: Record<string, unknown> }[]);
+  const marked = (id: string, orphan: boolean, text: string, rest: string) => [{ insert: text, attributes: { [commentMarkKey(id, orphan)]: { orphan, threadId: id } } }, { insert: rest }];
+
+  it('a restored mark whose thread D1 holds but the map does not (yet) stays, orphaned; the map\'s repair opens it again', async () => {
+    const page = await pageFor([[ali, 'comment'], [owner, 'full']]);
+    expect((await send('PUT', `/api/pages/${page}/content`, owner, { mode: 'replace', blocks: [para('Kalıcı vurgu')] })).status).toBe(200);
+    const t = await created(ali, page, { metadata: { anchor: 'text', quote: '' } });
+    expect((await place(page, ali, t.id, 0, 6)).status).toBe(200);
+    await runInDurableObject(roomOf(page), (inst: PageRoom) => inst.runDue(Date.now(), { snapshot: true }));
+    const [version] = await rowsOf('SELECT id FROM history WHERE page_id = ? ORDER BY at DESC LIMIT 1', page);
+    // The map loses its Yjs half (as after a failure past the D1 write, F23); D1 still holds the thread.
+    await runInDurableObject(roomOf(page), (inst: PageRoom) => void inst.document.getMap(THREADS_MAP).delete(t.id));
+    const restored = await send('POST', `/api/pages/${page}/history/${version!.id}/restore`, owner, {});
+    expect(restored.status, await restored.clone().text()).toBe(200);
+    expect(await deltaOf(page)).toEqual(marked(t.id, true, 'Kalıcı', ' vurgu'));
+    // A reply repairs the map from D1: the thread is open, and so is its mark.
+    expect((await reply(ali, page, t.id)).status).toBe(200);
+    expect(Object.keys(await mapOf(page))).toContain(t.id);
+    expect(await deltaOf(page)).toEqual(marked(t.id, false, 'Kalıcı', ' vurgu'));
+  });
+
+  it('a restore whose row cannot be written puts the page back with its marks as the threads are now', async () => {
+    const page = await pageFor([[ali, 'comment'], [owner, 'full']]);
+    expect((await send('PUT', `/api/pages/${page}/content`, owner, { mode: 'replace', blocks: [para('Geri dönen metin')] })).status).toBe(200);
+    await runInDurableObject(roomOf(page), (inst: PageRoom) => inst.runDue(Date.now(), { snapshot: true }));
+    const [version] = await rowsOf('SELECT id FROM history WHERE page_id = ? ORDER BY at DESC LIMIT 1', page);
+    const t = await created(ali, page, { metadata: { anchor: 'text', quote: '' } });
+    expect((await place(page, ali, t.id, 0, 10)).status).toBe(200);
+    // The body's mark is stale (open) for a thread the map holds resolved: what an older page may hold.
+    await runInDurableObject(roomOf(page), (inst: PageRoom) => void (inst.document.getMap(THREADS_MAP).get(t.id) as Y.Map<unknown>).set('resolved', true));
+    const r = await runInDurableObject(roomOf(page), async (inst: PageRoom) => {
+      const holder = inst as unknown as { env: Env };
+      const real = holder.env;
+      // The restore row's INSERT fails: the room puts the page back as it was.
+      const db = new Proxy(real.DB, {
+        get(target, key) {
+          if (key === 'prepare') {
+            return (sql: string) => {
+              const st = target.prepare(sql);
+              if (!/'restore'/.test(sql)) return st;
+              return new Proxy(st, {
+                get(ts, k) {
+                  if (k === 'bind') return (...v: unknown[]) => ({ run: async () => { throw new Error('D1_ERROR: network'); }, first: ts.bind(...v).first.bind(ts.bind(...v)) });
+                  const val = Reflect.get(ts, k);
+                  return typeof val === 'function' ? val.bind(ts) : val;
+                },
+              });
+            };
+          }
+          const val = Reflect.get(target, key);
+          return typeof val === 'function' ? val.bind(target) : val;
+        },
+      });
+      holder.env = { ...real, DB: db } as Env;
+      try {
+        return await inst.restore(version!.id, owner.id);
+      } finally {
+        holder.env = real;
+      }
+    });
+    expect(r).toEqual({ ok: false, code: 'restore_unsaved' });
+    expect(await deltaOf(page)).toEqual(marked(t.id, true, 'Geri dönen', ' metin'));
   });
 });
 

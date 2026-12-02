@@ -682,7 +682,9 @@ function reconcile(map: Y.Map<Y.Map<unknown>>, threadId: string, st: Stored | nu
   const { quote: _quote, ...data } = st;
   const y = map.get(threadId);
   const orphan = st.resolved || !!st.deletedAt;
-  if (y && map.doc && (y.get('resolved') === true || y.get('deletedAt') !== undefined) !== orphan) markOrphan(map.doc, threadId, orphan);
+  // A thread back in the map from D1 (a retry's repair) may have marks a restore kept orphaned
+  // meanwhile (reconcileMarks): they follow its state like any other (R2-M1).
+  if (map.doc && (y ? (y.get('resolved') === true || y.get('deletedAt') !== undefined) !== orphan : !orphan)) markOrphan(map.doc, threadId, orphan);
   if (!y) {
     map.set(threadId, threadToY(data));
     return;
@@ -768,8 +770,8 @@ function markOrphan(doc: Y.Doc, threadId: string, orphan: boolean): void {
 
 /**
  * Makes every comment mark of the body match the threads map (a version restore brings back marks
- * as they were then; round 2 N5): a mark of a thread the map no longer holds goes, one whose
- * `orphan` is stale is set again. Run inside the restore's own transaction, so no editor's
+ * as they were then; round 2 N5): a mark whose `orphan` is stale is set again, and a mark of a
+ * thread the map does not hold is kept orphaned (never removed: D1 may still hold the thread). Run inside the restore's own transaction, so no editor's
  * BlockNote rewrites the body for it later. Marks are found by their `comment--` key and their
  * `{ orphan, threadId }` value.
  */
@@ -788,11 +790,9 @@ export function reconcileMarks(doc: Y.Doc): void {
             if (!key.startsWith('comment--') || !isObj(value) || typeof value.threadId !== 'string') continue;
             const id = value.threadId;
             const t = threads.get(id);
-            if (!(t instanceof Y.Map)) {
-              fixes.push([at, len, { [key]: null }]);
-              continue;
-            }
-            const orphan = t.get('resolved') === true || t.get('deletedAt') !== undefined;
+            // A thread the map does not hold may still be in D1 (its Yjs half not applied yet, F23):
+            // its mark stays, orphaned (drawn as nothing); the map's repair opens it again (R2-M1).
+            const orphan = !(t instanceof Y.Map) || t.get('resolved') === true || t.get('deletedAt') !== undefined;
             const want = commentMarkKey(id, orphan);
             if (key !== want) fixes.push([at, len, { [key]: null, [want]: COMMENT_MARK_ATTRS(id, orphan) }]);
           }
