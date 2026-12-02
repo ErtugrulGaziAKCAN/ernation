@@ -410,6 +410,93 @@
     padding: 20px;
   }
 }
+
+/* A phone-sized window (down to 375 px, Plan 6 Task 13): as Notion's narrow settings, the list
+   becomes a strip of tabs above the section and the section's rows stack (text over its control),
+   so no hint wraps a word a line and every toolbar stays on screen. */
+@media (max-width: 600px) {
+  .modal.settings-modal {
+    width: calc(100vw - 16px);
+    height: calc(100vh - 16px);
+  }
+  .settings {
+    flex-direction: column;
+  }
+  .settings-nav {
+    flex-direction: row;
+    width: auto;
+    /* The window's close button sits at the strip's right end. */
+    padding: 6px 44px 6px 8px;
+    overflow-x: auto;
+    overflow-y: hidden;
+    box-shadow: inset 0 -1px 0 var(--divider);
+  }
+  .settings-nav-me,
+  .settings-nav-heading {
+    display: none;
+  }
+  .settings-nav-tabs,
+  .settings-nav-group {
+    flex-direction: row;
+    padding-top: 0;
+  }
+  .settings-nav-tabs {
+    display: flex;
+    gap: 2px;
+  }
+  .settings-nav-item {
+    flex: none;
+    margin: 0;
+    white-space: nowrap;
+  }
+  .settings-content {
+    padding: 16px;
+  }
+  .settings-row {
+    flex-wrap: wrap;
+    row-gap: 8px;
+  }
+  .settings-row-text {
+    flex: 1 1 220px;
+  }
+  .settings-profile {
+    flex-wrap: wrap;
+  }
+  .settings-people-bar {
+    flex-wrap: wrap;
+    padding-bottom: 8px;
+  }
+  .settings-tabs {
+    flex: 1 0 100%;
+    overflow-x: auto;
+  }
+  .settings-tabs .ts-tab {
+    flex: none;
+    white-space: nowrap;
+  }
+  .settings-search {
+    flex: 1;
+    min-width: 0;
+  }
+  .settings-search input {
+    width: 100%;
+    min-width: 0;
+  }
+  .settings-table-head,
+  .settings-table-row,
+  .settings-table-head.guests,
+  .settings-table-row.guests {
+    grid-template-columns: minmax(0, 1fr) auto 32px;
+  }
+  /* A guest's pages go on a line of their own under the person. */
+  .settings-table-head.guests > :nth-child(2) {
+    display: none;
+  }
+  .settings-table-row.guests > .settings-pages {
+    grid-column: 1 / -1;
+    grid-row: 2;
+  }
+}
 .settings-inline-form .primary-button.small,
 .settings-inline-form .secondary-button.small {
   height: var(--control-height);

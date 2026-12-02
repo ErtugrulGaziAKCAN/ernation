@@ -1,5 +1,5 @@
 import { Building2, CircleUserRound, Link2, LayoutGrid, SlidersHorizontal, Users } from 'lucide-react';
-import { useId, type KeyboardEvent, type ReactNode } from 'react';
+import { useId, useSyncExternalStore, type KeyboardEvent, type ReactNode } from 'react';
 import type { User } from '../api';
 import { useT } from '../i18n';
 import { Avatar } from '../ui/Avatar';
@@ -18,7 +18,18 @@ import './settings.css';
 // only: workspace name and icon), Kişiler, Teamspace'ler), the section on the
 // right. Guests get the account part only.
 // The list is a vertical tablist (↑/↓, Home/End); the window is a Modal
-// (focus trap, Escape, focus back to the opener).
+// (focus trap, Escape, focus back to the opener). In a phone-sized window
+// (settings.css, ≤ 600 px) the list is a strip of tabs above the section, a
+// horizontal tablist (←/→ as well).
+
+const NARROW = '(max-width: 600px)';
+const narrowNow = () => typeof matchMedia === 'function' && matchMedia(NARROW).matches;
+const onNarrow = (l: () => void) => {
+  if (typeof matchMedia !== 'function') return () => {};
+  const q = matchMedia(NARROW);
+  q.addEventListener('change', l);
+  return () => q.removeEventListener('change', l);
+};
 
 type Item = { tab: SettingsTab; icon: ReactNode };
 const ACCOUNT: Item[] = [
@@ -45,12 +56,13 @@ function SettingsBody({ user, tab }: { user: User; tab: SettingsTab }) {
   const groups: { label: string; items: Item[] }[] = [{ label: m.settings.account, items: ACCOUNT }];
   if (user.role !== 'guest') groups.push({ label: m.settings.workspace, items: user.role === 'owner' ? [WORKSPACE_GENERAL, ...WORKSPACE] : WORKSPACE });
   const order = groups.flatMap((g) => g.items.map((i) => i.tab));
+  const narrow = useSyncExternalStore(onNarrow, narrowNow, () => false);
 
   const onKey = (e: KeyboardEvent<HTMLDivElement>) => {
     const i = order.indexOf(tab);
     const to =
-      e.key === 'ArrowDown' ? order[(i + 1) % order.length] :
-      e.key === 'ArrowUp' ? order[(i - 1 + order.length) % order.length] :
+      e.key === 'ArrowDown' || e.key === 'ArrowRight' ? order[(i + 1) % order.length] :
+      e.key === 'ArrowUp' || e.key === 'ArrowLeft' ? order[(i - 1 + order.length) % order.length] :
       e.key === 'Home' ? order[0] :
       e.key === 'End' ? order[order.length - 1] : undefined;
     if (!to) return;
@@ -71,7 +83,7 @@ function SettingsBody({ user, tab }: { user: User; tab: SettingsTab }) {
             </span>
           </div>
           {/* Only tabs (and presentational group wrappers) inside the tablist; the headings label their groups. */}
-          <div role="tablist" aria-orientation="vertical" aria-label={m.settings.nav} onKeyDown={onKey} className="settings-nav-tabs">
+          <div role="tablist" aria-orientation={narrow ? 'horizontal' : 'vertical'} aria-label={m.settings.nav} onKeyDown={onKey} className="settings-nav-tabs">
             {groups.map((g) => (
               <div key={g.label} className="settings-nav-group" role="presentation">
                 <div className="settings-nav-heading" role="presentation" aria-hidden>
