@@ -292,8 +292,9 @@ async function checkNewBody(db: D1Database, me: AuthUser, markdown: string, orig
 // --- changing a page ----------------------------------------------------------------------------------
 
 /**
- * PATCH /v1/pages/:id (`update_content`) `{ properties?, icon?, cover?, is_locked?, in_trash? |
- * archived?, properties_if_unchanged_since? }`: a trashed page comes back first and goes to the
+ * PATCH /v1/pages/:id (`update_content`) `{ parent?, properties?, icon?, cover?, is_locked?, in_trash? |
+ * archived?, properties_if_unchanged_since? }`: a `parent` moves the page first, as POST
+ * /v1/pages/:id/move (into a database: its row; Task 4b), and comes without properties or trash; a trashed page comes back first and goes to the
  * trash last; unlocking comes before the other writes and locking after them. A row's properties
  * (its title included) are one `writeValues` call, checked against `properties_if_unchanged_since`
  * (409 `page_conflict`, P4-R23); a page's title, icon, cover and lock one `patchPage` call.
@@ -312,6 +313,10 @@ v1Pages.patch('/:id', async (c) => {
   if (body.in_trash !== undefined && body.archived !== undefined && body.in_trash !== body.archived) fail(400, 'invalid_request');
   const trash = (body.in_trash ?? body.archived) as boolean | undefined;
   if (body.is_locked !== undefined && typeof body.is_locked !== 'boolean') fail(400, 'invalid_request');
+  // A new parent (Notion's move, Task 4b) is the first write: properties depend on where the page
+  // lands and a trashed page does not move, so neither comes with it (move, then write them).
+  if (body.parent !== undefined && (Object.keys(properties).length > 0 || trash !== undefined)) fail(400, 'invalid_request');
+  const target = body.parent === undefined ? undefined : await moveTargetOf(c, me, body.parent);
   const fields: Record<string, unknown> = {};
   if (body.icon !== undefined) fields.icon = pageIcon(imageIn(body.icon, true, 'invalid_icon', origin));
   if (body.cover !== undefined) fields.cover = pageCover(imageIn(body.cover, false, 'invalid_cover', origin));
@@ -348,6 +353,7 @@ v1Pages.patch('/:id', async (c) => {
 
   const notify = (meta: PageMetaOut) => waiter(c)(sendPageMeta(c.env, id, meta));
   const touched = (dbId: string) => waiter(c)(workspace(c.env).touched(dbId, me.connection ? { id: me.id, connection: { id: me.connection.id } } : { id: me.id }));
+  if (target !== undefined) await movePage(db, me, id, { parent: { kind: 'page', id: target } }, (moved) => waiter(c)(relinkSubpage(c.env, moved, me.id)), { env: c.env });
   if (restoring) await restorePage(db, me, id, (p) => waiter(c)(relinkRestored(c.env, p, me.id)), c.env);
   const patch = (b: Record<string, unknown>) => patchPage(db, me, id, b, notify, touched);
   if (Object.keys(fields).length > 0 || body.is_locked === false) await patch({ ...fields, ...(body.is_locked === false ? { locked: false } : {}) });
@@ -364,23 +370,31 @@ v1Pages.patch('/:id', async (c) => {
 });
 
 /**
+ * The page a Notion `parent` names as a move's target: `page_id` a page, `data_source_id` or
+ * `database_id` a database (Task 3's resolver; hidden or missing: 404) whose row the page becomes
+ * (Task 4b). ErNation keeps every page in a teamspace or a private section, so a workspace parent
+ * is refused (400 `workspace_parent`: the app or MCP move-pages move to a teamspace).
+ */
+async function moveTargetOf(c: Context<AppEnv>, me: AuthUser, raw: unknown): Promise<string> {
+  const parent = isObj(raw) ? raw : fail(400, 'invalid_parent');
+  if (parent.type === 'workspace' || parent.workspace === true) fail(400, 'workspace_parent');
+  const id = parent.page_id ?? parent.data_source_id ?? parent.database_id;
+  if (id === undefined) fail(400, 'invalid_parent');
+  return parent.page_id === undefined ? (await resolveDatabase(c, me, typeof id === 'string' ? id : '')).id : uuidOf(id) ?? fail(404, 'page_not_found');
+}
+
+/**
  * POST /v1/pages/:id/move (`update_content`) `{ parent: { page_id } | { data_source_id } |
- * { database_id } | { type: 'workspace' } }`: under another page through `movePage` (its subpage
- * block moves along, F7). ErNation keeps every page in a teamspace or a private section, so a
- * workspace parent is refused (400 `workspace_parent`: the app or MCP move-pages move to a
- * teamspace); a database parent follows movePage's rule (rows do not move and pages do not become rows yet).
+ * { database_id } | { type: 'workspace' } }` through `movePage` (its subpage block moves along,
+ * F7): under a page; under a database the page becomes its row, and a row moved under a page
+ * becomes a page (Task 4b, as Notion).
  */
 v1Pages.post('/:id/move', async (c) => {
   const me = v1User(c, 'update_content');
   const id = idOf(c.req.param('id'));
   const body = await bodyOf(c);
-  const parent = isObj(body.parent) ? body.parent : fail(400, 'invalid_parent');
-  if (parent.type === 'workspace' || parent.workspace === true) fail(400, 'workspace_parent');
-  const raw = parent.page_id ?? parent.data_source_id ?? parent.database_id;
-  if (raw === undefined) fail(400, 'invalid_parent');
-  // A data source id names its database (Task 3's resolver); movePage then gives its rule for a database parent.
-  const target = parent.page_id === undefined ? (await resolveDatabase(c, me, typeof raw === 'string' ? raw : '')).id : uuidOf(raw) ?? fail(404, 'page_not_found');
-  await movePage(c.env.DB, me, id, { parent: { kind: 'page', id: target } }, (moved) => waiter(c)(relinkSubpage(c.env, moved, me.id)));
+  const target = await moveTargetOf(c, me, body.parent);
+  await movePage(c.env.DB, me, id, { parent: { kind: 'page', id: target } }, (moved) => waiter(c)(relinkSubpage(c.env, moved, me.id)), { env: c.env });
   return readPage(c, me, id);
 });
 

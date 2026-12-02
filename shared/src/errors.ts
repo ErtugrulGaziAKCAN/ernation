@@ -141,7 +141,7 @@ export const ERRORS = {
   purge_not_whole: 'Bu sayfanın altındaki bazı sayfalar çöp kutusunda değil; kalıcı olarak silinemez. Önce onları taşıyın ya da çöpe atın.',
   purge_too_large: 'Kalıcı olarak silmek için çok büyük: en çok {max} sayfa ya da satır. Çöp kutusu onu 30 gün sonra kendiliğinden siler.',
   position_full: 'Bu konuma daha fazla sayfa eklenemez; başka bir yere ekleyin.',
-  rows_not_supported: 'Veritabanı satırlarını taşımak ve veritabanına sayfa taşımak henüz desteklenmiyor.',
+  template_not_movable: 'Şablonlar veritabanında kalır; dışarı taşınamaz.',
   invalid_title: 'Geçersiz başlık.',
   title_too_long: 'Başlık en fazla {max} karakter olabilir.',
   invalid_cover: 'Geçersiz kapak.',

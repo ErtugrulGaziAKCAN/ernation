@@ -69,7 +69,7 @@ pages.delete('/:id', async (c) => {
 // A moved page's subpage block moves along, and a restored page's comes back (F7), after the response.
 pages.post('/:id/move', async (c) => {
   const me = await requireUser(c);
-  return jsonText(c, await movePage(c.env.DB, me, c.req.param('id'), await body(c), (m) => c.executionCtx.waitUntil(relinkSubpage(c.env, m, me.id))));
+  return jsonText(c, await movePage(c.env.DB, me, c.req.param('id'), await body(c), (m) => c.executionCtx.waitUntil(relinkSubpage(c.env, m, me.id)), { env: c.env }));
 });
 // `subpage_block: false`: the caller brought the block back itself (the editor's ⌘Z), so the room
 // is not asked to: its own Yjs update may not have reached the room yet, and the room would append

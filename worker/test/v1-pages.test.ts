@@ -278,7 +278,7 @@ describe('PATCH /v1/pages/:id', () => {
 });
 
 describe('POST /v1/pages/:id/move', () => {
-  it('a page moves under another page; a workspace parent is refused; a data source parent follows ErNation\'s rule (rows_not_supported)', async () => {
+  it('a page moves under another page; a workspace parent is refused; under a data source it becomes a row (Task 4b)', async () => {
     const parent = await pageFor([[ali, 'full'], [bea, 'full']]);
     const page = await insertPage({ title: 'Taşınan', createdBy: ali.id, parent });
     const target = await insertPage({ title: 'Hedef', createdBy: ali.id, parent });
@@ -286,7 +286,14 @@ describe('POST /v1/pages/:id/move', () => {
     expect(moved.parent).toEqual({ type: 'page_id', page_id: target });
     expect(await notionError(await v1('POST', `/v1/pages/${page}/move`, beaToken, { parent: { type: 'workspace', workspace: true } }))).toEqual({ status: 400, code: 'validation_error', ernation_code: 'workspace_parent' });
     const { db } = await tasks([[bea, 'full']]);
-    expect(await notionError(await v1('POST', `/v1/pages/${page}/move`, beaToken, { parent: { data_source_id: db } }))).toEqual({ status: 400, code: 'validation_error', ernation_code: 'rows_not_supported' });
+    const row = await ok(await v1('POST', `/v1/pages/${page}/move`, beaToken, { parent: { data_source_id: db } }));
+    expect(row.parent).toMatchObject({ type: 'data_source_id', data_source_id: db });
+    // Back under a page through PATCH's `parent` (Notion's shape): a page again.
+    const back = await ok(await v1('PATCH', `/v1/pages/${page}`, beaToken, { parent: { page_id: target } }));
+    expect(back.parent).toEqual({ type: 'page_id', page_id: target });
+    // A parent comes alone or with page fields, never with properties.
+    expect(await notionError(await v1('PATCH', `/v1/pages/${page}`, beaToken, { parent: { database_id: db }, properties: { Not: { rich_text: [] } } }))).toEqual({ status: 400, code: 'validation_error', ernation_code: 'invalid_request' });
+    expect((await ok(await v1('PATCH', `/v1/pages/${page}`, beaToken, { parent: { database_id: db } }))).parent).toMatchObject({ type: 'data_source_id', data_source_id: db });
   });
 });
 

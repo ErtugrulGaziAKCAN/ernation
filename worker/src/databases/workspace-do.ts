@@ -22,6 +22,8 @@ import { duplicateLimits, duplicatePages as copyPages, DUPLICATE_ROWS_PER_HOUR, 
 import { roomTiming } from '../rooms/timing';
 import { duplicateRow, restoreRow, trashRow } from './duplicate';
 import { dropFromRelations } from './purged';
+import { movePageRows, type MovedRows } from './page-rows';
+import type { Mover } from '../pages/write';
 import { BACKFILL_AT_KEY, BACKFILL_BATCH_BYTES, BACKFILL_STEP_MS, BACKFILL_TRIES_KEY, backfillStep as runBackfillStep } from './backfill';
 import {
   dueAt,
@@ -791,6 +793,32 @@ export class Workspace extends DurableObject {
       if (!r.ok) return r;
       if (r.value) await this.afterBypass(ctx, by, r.value.db);
       return ok({ ok: true as const });
+    });
+  }
+
+  /**
+   * POST /api/pages/:id/move into or out of a database (page-rows.ts, Plan 7 Task 4b): a page that
+   * becomes a row of `hint.into`, a row of `hint.out` that becomes a page (or a row of `hint.into`).
+   * After the write: a row that left is dropped from the cache and its id leaves every relation
+   * value that named it (the purge cleanup: `purge_cleanup`, retried by the alarm on failure, written
+   * as the system, PR8-R2); then both databases are recomputed, noted for their versions and announced.
+   */
+  movePage(by: Mover, id: string, body: Record<string, unknown>, hint: { into: string | null; out: string | null }): Promise<DbResult<MovedRows>> {
+    return this.lock(async () => {
+      const ctx = this.rowsCtx();
+      const r = await movePageRows(ctx, by, id, body, hint);
+      if (!r.ok) return r;
+      const caller: Caller = by.connection ? { id: by.id, role: by.role, connection: { id: by.connection.id } } : { id: by.id, role: by.role };
+      if (hint.out) {
+        const left = this.cache.get(hint.out);
+        if (left) this.cache.dropRow(left, id);
+        this.ctx.storage.sql.exec('INSERT OR IGNORE INTO purge_cleanup (row_id, db) VALUES (?, ?)', id, hint.out);
+        await this.ctx.storage.delete([CLEANUP_TRIES_KEY, CLEANUP_AT_KEY]);
+        await this.runCleanup();
+        await this.afterBypass(ctx, caller, hint.out);
+      }
+      if (hint.into) await this.afterBypass(ctx, caller, hint.into);
+      return r;
     });
   }
 
