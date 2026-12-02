@@ -19,6 +19,8 @@ import { carryFileValue } from './file-copies';
 import { IconPicker, randomEmoji } from './IconPicker';
 import { parseIcon } from './icons';
 import { LockBanner } from './LockBanner';
+import { Backlinks } from './Backlinks';
+import { TrashBanner } from './TrashBanner';
 import { PageIcon } from './PageIcon';
 import { bodyEditable, loadPage, savePage, usePageState } from './page-state';
 
@@ -34,7 +36,8 @@ import { bodyEditable, loadPage, savePage, usePageState } from './page-state';
 // A locked database says so under its title (LockBanner's database copy, Plan 5 Task 9). `embedded`:
 // a row page shown in a peek over its database (database/peek/Peek.tsx): the find bar stays the
 // page's behind it. A database template's page (Plan 6 Task 8) says so above its title
-// (TemplateBanner); an empty row of a database with templates offers them above its body.
+// (TemplateBanner); an empty row of a database with templates offers them above its body. A page
+// in the trash says so across its top, with Geri yükle / Kalıcı olarak sil (TrashBanner, Plan 6 Task 13).
 // Plan 6 Task 5: the page's discussion (comments/PageDiscussion.tsx, drawn by the editor chunk) sits
 // under the title, on a row page under its properties; a database page has none.
 
@@ -76,6 +79,7 @@ export function PageView({ page, embedded = false }: { page: TreePage; embedded?
   return (
     <>
       <div ref={setScroller} className="page-scroll" data-testid={embedded ? 'peek-page' : 'page-view'}>
+        {!!detail?.trashed_at && detail.id === page.id && <TrashBanner page={detail} />}
         {cover && (
           <div className="page-cover" style={{ background: coverStyle(cover) }} data-testid="page-cover">
             {coverSrc && <img className="page-cover-image" src={coverSrc} alt="" draggable={false} referrerPolicy="no-referrer" />}
@@ -126,6 +130,8 @@ export function PageView({ page, embedded = false }: { page: TreePage; embedded?
                 </div>
               )}
               <PageTitle page={page} editable={editable} />
+              {/* Backlinks under the title (Plan 6 Task 6): pages, rows and row pages; a database page and a template show none. */}
+              {detail && !isDatabase && !detail.template && <Backlinks pageId={page.id} backlinks={detail.backlinks} />}
             </div>
             {isDatabase && detail && locked && <LockBanner page={detail} database />}
             {isDatabase ? (
@@ -210,6 +216,7 @@ function PageTitle({ page, editable }: { page: TreePage; editable: boolean }) {
         ref={ref}
         className="page-title"
         data-testid="page-title"
+        data-page-id={page.id}
         data-placeholder={m.page.titlePlaceholder}
         contentEditable={editable ? 'plaintext-only' : false}
         suppressContentEditableWarning

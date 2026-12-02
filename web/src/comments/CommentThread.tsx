@@ -1,7 +1,25 @@
-import { CommentsExtension, type ThreadData } from '@blocknote/core/comments';
-import { FloatingComposer, Thread, useComponentsContext, useExtension, usePortalElement, type ThreadProps } from '@blocknote/react';
+import { CommentEditorSubmitExtension, CommentsExtension, type ThreadData } from '@blocknote/core/comments';
+import {
+  FloatingComposer,
+  PositionPopover,
+  Thread,
+  useBlockNoteEditor,
+  useComponentsContext,
+  useCreateBlockNote,
+  useDictionary,
+  useEditorState,
+  useExtension,
+  useExtensionState,
+  usePortalElement,
+  type FloatingUIOptions,
+  type ThreadProps,
+} from '@blocknote/react';
+import { flip, offset, shift } from '@floating-ui/react';
+import { Menu } from '@mantine/core';
 import { CheckCircle2, Link, MoreHorizontal, RotateCcw, Trash2 } from 'lucide-react';
-import { useEffect, useSyncExternalStore } from 'react';
+import { TextSelection } from 'prosemirror-state';
+import { useEffect, useMemo, useSyncExternalStore, type ComponentType } from 'react';
+import { commentSchema } from './comment-schema';
 import { useT } from '../i18n';
 import { pagePath } from '../router';
 import { toast } from '../ui/toast';
@@ -49,8 +67,19 @@ function ThreadMenu({ thread }: { thread: ThreadData }) {
   };
   // A refusal is the store's toast; nothing else to do here.
   const run = (fn: () => Promise<void>) => () => void fn().catch(() => undefined);
+  // Mantine's Menu as BlockNote's Menu.Root sets it up, without the empty focus placeholder Mantine
+  // puts first in the dropdown (a div that is no menu item, which a role="menu" may not hold): the
+  // menu takes the focus itself, and ↓ goes to its first item.
   return (
-    <Components.Generic.Menu.Root position="bottom-end" portalElement={portal}>
+    <Menu
+      position="bottom-end"
+      withinPortal={!!portal}
+      portalProps={portal ? { target: portal } : undefined}
+      trapFocus
+      returnFocus={false}
+      withInitialFocusPlaceholder={false}
+      middlewares={{ flip: true, shift: true, inline: false, size: true }}
+    >
       <Components.Generic.Menu.Trigger>
         <Components.Generic.Toolbar.Button className="bn-button ern-thread-menu-button" label={m.comments.threadMenu} mainTooltip={m.comments.threadMenu} variant="compact">
           <MoreHorizontal size={16} aria-hidden />
@@ -76,7 +105,7 @@ function ThreadMenu({ thread }: { thread: ThreadData }) {
           </Components.Generic.Menu.Item>
         )}
       </Components.Generic.Menu.Dropdown>
-    </Components.Generic.Menu.Root>
+    </Menu>
   );
 }
 
@@ -112,6 +141,70 @@ export function TextComposer(props: Parameters<typeof FloatingComposer>[0]) {
     <div className="ern-text-composer" data-testid="comment-composer">
       <FloatingComposer {...props} />
     </div>
+  );
+}
+
+/**
+ * BlockNote's FloatingComposerController with the composer as a popover, not a modal: its
+ * controller always turns on Floating UI's focus manager, which hides the whole app from assistive
+ * technology (aria-hidden on the tab strip, sidebar, header and page, all still focusable) and adds
+ * focusable aria-hidden guards. The composer's editor takes the focus itself (autoFocus); Escape
+ * and a click outside dismiss it (asking first about unsaved text, as BlockNote's does); a sent
+ * or dismissed comment puts the focus back in the page's text.
+ */
+export function TextComposerController(props: { floatingComposer: ComponentType<Parameters<typeof FloatingComposer>[0]>; floatingUIOptions?: FloatingUIOptions }) {
+  const editor = useBlockNoteEditor();
+  const dict = useDictionary();
+  const ext = useExtension(CommentsExtension);
+  const pending = useExtensionState(CommentsExtension, { editor, selector: (s) => s.pendingComment }) as boolean;
+  const composer = useCreateBlockNote(
+    {
+      trailingBlock: false,
+      dictionary: { ...dict, placeholders: { ...dict.placeholders, emptyDocument: dict.placeholders.new_comment } },
+      schema: ext.commentEditorSchema ?? commentSchema,
+      extensions: [
+        CommentEditorSubmitExtension({
+          submitOnEnter: ext.submitOnEnter,
+          onSubmit: async (ed) => {
+            await ext.createThread({ initialComment: { body: ed.document } });
+            ext.stopPendingComment();
+            editor.transact((tr) => tr.setSelection(TextSelection.create(tr.doc, tr.selection.to)));
+            editor.focus();
+          },
+        }),
+      ],
+    },
+    [pending],
+  );
+  const position = useEditorState({
+    editor,
+    selector: ({ editor: e }) => (pending ? { from: e.prosemirrorState.selection.from, to: e.prosemirrorState.selection.to } : undefined),
+  });
+  const options = useMemo<FloatingUIOptions>(
+    () => ({
+      ...props.floatingUIOptions,
+      useFloatingOptions: {
+        open: pending,
+        onOpenChange: (open) => {
+          if (open) return;
+          if (ext.confirmBeforeDiscard && !composer.isEmpty && !window.confirm(dict.comments.discard_pending_comment)) return;
+          ext.stopPendingComment();
+          editor.focus();
+        },
+        placement: 'bottom',
+        middleware: [offset(10), shift(), flip()],
+        ...props.floatingUIOptions?.useFloatingOptions,
+      },
+      focusManagerProps: { disabled: true },
+      elementProps: { ...props.floatingUIOptions?.elementProps, style: { zIndex: 60, ...props.floatingUIOptions?.elementProps?.style } },
+    }),
+    [props.floatingUIOptions, pending, composer, ext, editor, dict],
+  );
+  const Composer = props.floatingComposer;
+  return (
+    <PositionPopover position={position} {...options}>
+      <Composer newCommentEditor={composer as never} />
+    </PositionPopover>
   );
 }
 

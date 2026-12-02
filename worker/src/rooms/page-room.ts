@@ -1,5 +1,5 @@
 import {
-  blocksToMarkdown, copyFragment, FRAGMENT, THREADS_MAP, hasSubpageBlock, markdownToBlocks, removeSubpageBlocks, MAX_CONTENT_JSON_BYTES, MAX_MARKDOWN_CHARS, parseBlocks, readBlocks, structureProblem, swapRefBlocks, writeBlocks,
+  blockRefs, blocksToMarkdown, copyFragment, FRAGMENT, THREADS_MAP, hasSubpageBlock, markdownToBlocks, removeSubpageBlocks, MAX_CONTENT_JSON_BYTES, MAX_MARKDOWN_CHARS, parseBlocks, readBlocks, structureProblem, swapRefBlocks, writeBlocks,
   type Block,
 } from '@ernation/shared';
 import * as decoding from 'lib0/decoding';
@@ -9,10 +9,11 @@ import { YServer } from 'y-partyserver';
 import * as awarenessProtocol from 'y-protocols/awareness';
 import * as syncProtocol from 'y-protocols/sync';
 import * as Y from 'yjs';
-import { runThreadOp, type ThreadActor, type ThreadOp, type ThreadOpResult } from '../comments/thread-ops';
+import { reconcileMarks, runThreadOp, type ThreadActor, type ThreadOp, type ThreadOpResult } from '../comments/thread-ops';
 import type { Env } from '../env';
 import { checkRoomAccessMany, IDENTITY_HEADER, parseIdentity, roomWrite, type RoomIdentity } from './access';
 import { copyFits, flushStatements } from './flush';
+import { refStateChanged, refStatements, type RefState } from './refs';
 import { copyBackoff, dueWork, newClock, nextAlarm, type RoomClock } from './schedule';
 import { clearPending, updateVerdict } from './threads-guard';
 import { roomTiming, type RoomTiming } from './timing';
@@ -48,6 +49,8 @@ const MAX_TRIES = 3;
 const TOO_BIG = /TOOBIG|too big/i;
 
 type Due = { flushed: boolean; snapshot: boolean };
+/** `force`: copy whenever the content changed; `snapshot`: snapshot now; `quiet`: the copy notifies no mention (a restore). */
+type RunOpts = { force?: boolean; snapshot?: boolean; quiet?: boolean };
 /**
  * What became of the D1 copy in one run: `none` (nothing to copy), `written`, `retrying` (a D1
  * failure: the alarm retries it with a backoff, `copyBackoff`, until it lands), `refused` (D1 can
@@ -79,6 +82,11 @@ export type WriteContentRequest = {
    * page); such blocks are dropped from what is written, never created.
    */
   foreignRefs?: string[];
+  /**
+   * Template content (a database template applied to a row, Plan 6 Task 6): the forced D1 copy
+   * notifies none of the mentions it brings, as a template used through "Yeni" (copied D1-side) does not.
+   */
+  quiet?: boolean;
   /** ErNation markdown (converted in the room, so the Worker's CPU stays small)… */
   markdown?: string;
   /** …or BlockNote blocks, untrusted JSON checked here. Exactly one of the two. */
@@ -297,6 +305,8 @@ export class PageRoom extends YServer {
     sql.exec('CREATE TABLE IF NOT EXISTS ydoc (i INTEGER PRIMARY KEY, data BLOB NOT NULL)');
     sql.exec('CREATE TABLE IF NOT EXISTS clock (id INTEGER PRIMARY KEY CHECK (id = 1), json TEXT NOT NULL)');
     sql.exec('CREATE TABLE IF NOT EXISTS page_meta (id INTEGER PRIMARY KEY CHECK (id = 1), at INTEGER NOT NULL, json TEXT NOT NULL)');
+    // What the last landed D1 copy held of the body's references (rooms/refs.ts); none: unknown (a baseline).
+    sql.exec('CREATE TABLE IF NOT EXISTS refs (id INTEGER PRIMARY KEY CHECK (id = 1), json TEXT NOT NULL)');
     const saved = sql.exec<{ json: string }>('SELECT json FROM clock WHERE id = 1').toArray()[0];
     if (saved) this.clock = { ...newClock(), ...(JSON.parse(saved.json) as Partial<RoomClock>) };
     this.listen();
@@ -348,6 +358,9 @@ export class PageRoom extends YServer {
       const blocks = row.content_json === null ? [] : parseBlocks(JSON.parse(row.content_json));
       if (blocks === null) throw new TypeError('not blocks');
       writeBlocks(this.document, blocks, 'replace', SEED);
+      // The seed's mentions were there before this room (a copy, a template): they notify nobody. Its
+      // links are written by the first copy (`pages: []`), as a copy made D1-side may lack them.
+      this.saveRefs({ pages: [], users: blockRefs(blocks, this.name).users.map((u) => `${u.block}:${u.user}`) });
     } catch (e) {
       this.warnOnce('ROOM_SEED_REJECTED', errorKind(e));
       writeBlocks(this.document, [], 'replace', SEED);
@@ -381,6 +394,7 @@ export class PageRoom extends YServer {
       if (uid !== null) {
         c.lastEditBy = uid;
         if (!c.snapActors.includes(uid)) c.snapActors.push(uid);
+        if (!c.flushActors.includes(uid)) c.flushActors.push(uid);
       }
       c.snapFirstAt ??= now;
     });
@@ -825,18 +839,18 @@ export class PageRoom extends YServer {
    * big sets the "too large" state. A failed snapshot is retried one flush interval later and
    * given up after the third failure in a row. Public for tests and later tasks.
    */
-  async runDue(now: number, opts: { force?: boolean; snapshot?: boolean } = {}): Promise<Due> {
+  async runDue(now: number, opts: RunOpts = {}): Promise<Due> {
     const { flushed, snapshot } = await this.queueRun(now, opts);
     return { flushed, snapshot };
   }
 
-  private queueRun(now: number, opts: { force?: boolean; snapshot?: boolean }): Promise<Run> {
+  private queueRun(now: number, opts: RunOpts): Promise<Run> {
     const run = this.running.then(() => this.runDueNow(now, opts));
     this.running = run.catch(() => {});
     return run;
   }
 
-  private async runDueNow(now: number, opts: { force?: boolean; snapshot?: boolean }): Promise<Run> {
+  private async runDueNow(now: number, opts: RunOpts): Promise<Run> {
     if (this.purged) return NOTHING;
     if (this.localDirty) this.saveLocal();
     const c = this.clock;
@@ -860,13 +874,18 @@ export class PageRoom extends YServer {
       c.d1Dirty = false;
       c.flushedAt = now;
       const covered = this.updates;
-      const statements = c.seedRejected ? null : this.d1Copy(db);
-      if (statements === null) {
+      // The editors of this window: back into the clock unless the copy lands (F19).
+      const actors = c.flushActors;
+      c.flushActors = [];
+      const prevRefs = this.refState();
+      const out = c.seedRejected ? null : this.d1Copy(db, prevRefs, actors, now, opts.quiet === true);
+      if (out === null) {
         tooLarge = true;
         copy = 'refused';
       } else {
         try {
-          await db.batch(statements);
+          await db.batch(out.statements);
+          if (refStateChanged(prevRefs, out.refs)) this.saveRefs(out.refs);
           flushed = true;
           copy = 'written';
           this.copiedUpdates = Math.max(this.copiedUpdates, covered);
@@ -893,6 +912,7 @@ export class PageRoom extends YServer {
           }
         }
       }
+      if (!flushed) c.flushActors = [...new Set([...actors, ...c.flushActors])];
       if (flushed && c.oversize) {
         c.oversize = false;
         fits = true;
@@ -957,11 +977,15 @@ export class PageRoom extends YServer {
    * The D1 copy's statements, or null when the page cannot be copied: too large for D1, or
    * not readable as blocks (a hostile client can nest a fragment deep enough to overflow
    * the reader). D1 then keeps the last good copy and the editor shows the "too large" banner.
+   * The body's links and new mentions (rooms/refs.ts, against `prev`, notified by `actors`; none
+   * when `quiet`) ride in the same batch; `refs` is what to store once it landed.
    */
-  private d1Copy(db: D1Database): D1PreparedStatement[] | null {
+  private d1Copy(db: D1Database, prev: RefState, actors: string[], now: number, quiet: boolean): { statements: D1PreparedStatement[]; refs: RefState } | null {
     let statements: D1PreparedStatement[];
+    let blocks: Block[];
     try {
-      statements = flushStatements(db, this.name, readBlocks(this.document), this.clock);
+      blocks = readBlocks(this.document);
+      statements = flushStatements(db, this.name, blocks, this.clock);
     } catch (e) {
       this.warnOnce('ROOM_INVALID', errorKind(e));
       return null;
@@ -970,7 +994,19 @@ export class PageRoom extends YServer {
       this.warnOnce('ROOM_OVERSIZE');
       return null;
     }
-    return statements;
+    const refs = refStatements(db, this.name, blockRefs(blocks, this.name), prev, actors, { now, quiet });
+    return { statements: [...statements, ...refs.statements], refs: refs.next };
+  }
+
+  /** What the last landed copy held of the body's references; null before the first one after migration 0024. */
+  private refState(): RefState {
+    const row = this.ctx.storage.sql.exec<{ json: string }>('SELECT json FROM refs WHERE id = 1').toArray()[0];
+    return row ? (JSON.parse(row.json) as RefState) : null;
+  }
+
+  private saveRefs(refs: RefState): void {
+    if (refs === null) this.ctx.storage.sql.exec('DELETE FROM refs');
+    else this.ctx.storage.sql.exec('INSERT INTO refs (id, json) VALUES (1, ?) ON CONFLICT(id) DO UPDATE SET json = excluded.json', JSON.stringify(refs));
   }
 
   /**
@@ -1087,7 +1123,7 @@ export class PageRoom extends YServer {
       apply();
       const mark = this.updates;
       const editedAt = this.clock.lastEditAt;
-      const { copy } = await this.queueRun(Date.now(), { force: true });
+      const { copy } = await this.queueRun(Date.now(), { force: true, quiet: req.quiet === true });
       if (copy === 'retrying') return { ok: false, code: 'content_save_retry' };
       if (copy === 'refused') {
         if (this.updates === mark) undo.undo();
@@ -1195,7 +1231,11 @@ export class PageRoom extends YServer {
     const before = Y.encodeStateAsUpdate(this.document);
     const frozen = c.seedRejected;
     const clockBefore = Y.getState(this.document.store, this.document.clientID);
-    copyFragment(old, this.document, origin);
+    // The restored marks follow the threads as they are now, in the same transaction (N5).
+    this.document.transact(() => {
+      copyFragment(old, this.document, origin);
+      reconcileMarks(this.document);
+    }, origin);
     old.destroy();
     const mark = this.updates;
     const editedAt = c.lastEditAt;
@@ -1224,7 +1264,10 @@ export class PageRoom extends YServer {
       // the version of step 1) and refuse.
       const back = new Y.Doc();
       Y.applyUpdate(back, before);
-      copyFragment(back, this.document, origin);
+      this.document.transact(() => {
+        copyFragment(back, this.document, origin);
+        reconcileMarks(this.document);
+      }, origin);
       back.destroy();
       this.saveLocal();
       refuse(gz.byteLength > MAX_CONTENT_JSON_BYTES ? 'page_content_full' : 'restore_unsaved');
@@ -1241,8 +1284,8 @@ export class PageRoom extends YServer {
       c.seedRejected = false;
       this.thaw();
     }
-    // 4. D1 at once.
-    const { copy } = await this.runDueNow(Date.now(), { force: true });
+    // 4. D1 at once. The restored text's mentions are old: they notify nobody (its links are written).
+    const { copy } = await this.runDueNow(Date.now(), { force: true, quiet: true });
     if (copy === 'retrying') refuse('content_save_retry');
     if (copy === 'refused') refuse('page_content_full');
     return { editedAt, state };
@@ -1344,6 +1387,7 @@ export class PageRoom extends YServer {
       full_width: meta.full_width === true,
       comments_top: meta.comments_top === 'off' ? 'off' : 'show',
       comments_inline: meta.comments_inline === 'minimal' ? 'minimal' : 'margin',
+      backlinks: meta.backlinks === 'expanded' || meta.backlinks === 'off' ? meta.backlinks : 'popover',
     });
     this.ctx.storage.sql.exec('INSERT OR REPLACE INTO page_meta (id, at, json) VALUES (1, ?, ?)', at, message);
     this.broadcastCustomMessage(message);
@@ -1407,6 +1451,8 @@ export type PageMeta = {
   cover: string | null; locked: boolean; font: string; small_text: boolean; full_width: boolean;
   /** Page comment options (Plan 6 Task 3, F39): the discussion above the body, inline comments in the margin or minimal. */
   comments_top?: 'show' | 'off'; comments_inline?: 'margin' | 'minimal';
+  /** How the page shows its backlinks (Plan 6 Task 6, F39). */
+  backlinks?: 'expanded' | 'popover' | 'off';
 };
 
 /**

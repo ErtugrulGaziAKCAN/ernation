@@ -36,11 +36,11 @@ export function TeamspaceBrowser({ onClose }: { onClose: () => void }) {
     } catch (e) {
       toast((e as Error).message || m.unexpected);
     }
-    await Promise.all([load(), refreshTree()]);
+    await Promise.all([load(), refreshTree({ masking: true })]);
   };
 
   return (
-    <Modal label={m.teamspace.browse} onClose={onClose}>
+    <Modal label={m.teamspace.browse} onClose={onClose} searchOver>
       <div className="modal-body">
         <div className="ts-browse-top">
           <p className="ts-hint">{m.teamspace.browseHint}</p>

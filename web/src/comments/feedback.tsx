@@ -1,11 +1,14 @@
 import { useSyncExternalStore } from 'react';
 import { useT } from '../i18n';
 import { Modal } from '../ui/Modal';
+import './feedback.css';
 
 // What the comments say back (Plan 6 Task 4, fix round 1): a polite live region that announces a
 // posted, deleted, resolved or re-opened comment (I6), and the app's own confirm window for
 // deleting a comment or a whole thread ("Sil" / "Vazgeç", in the interface language; I5). Both are
-// drawn once by the page editor (CommentFeedback) and called from anywhere in the comments code.
+// drawn once, by the app shell (CommentFeedback), for every editor mounted (a page and a peeked
+// row's at once: one window, one announcement; round 2 N1), and called from anywhere in the
+// comments code.
 
 type Ask = { question: string; resolve: (yes: boolean) => void };
 
@@ -43,7 +46,7 @@ function answer(yes: boolean) {
   a?.resolve(yes);
 }
 
-/** The live region and the confirm window, once per page editor. */
+/** The live region and the confirm window: rendered once, by the shell. */
 export function CommentFeedback() {
   const m = useT();
   const text = useSyncExternalStore(subscribe, () => said, () => said);

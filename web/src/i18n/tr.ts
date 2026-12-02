@@ -13,6 +13,16 @@ export const tr = {
   retry: 'Yeniden dene',
   unexpected: 'Beklenmeyen bir hata oluştu.',
   offline: 'Sunucuya ulaşılamıyor. Bağlantınızı kontrol edin.',
+  /** A request the server did not answer in time (a page or row being made, Plan 6 Task 13). */
+  timedOut: 'Sunucu zamanında yanıt vermedi. Biraz sonra yeniden deneyin.',
+  /** A page or row create that gave up waiting: the server may still have made it (Plan 6 Task 13). */
+  pageMayExist: 'Sunucu zamanında yanıt vermedi; sayfa yine de oluşturulmuş olabilir. Yeniden denemeden önce kenar çubuğuna bakın.',
+  rowMayExist: 'Sunucu zamanında yanıt vermedi; satır yine de eklenmiş olabilir. Yeniden denemeden önce tabloya bakın.',
+  /** Keys typed while a page or a row was being made (ui/type-ahead.ts). */
+  typeAhead: {
+    label: 'Açılan alana yazılanlar',
+    lost: (text: string) => `Yazdıklarınız açılan alana eklenemedi: “${text}”`,
+  },
 
   login: {
     title: 'Giriş yap',
@@ -97,7 +107,6 @@ export const tr = {
     workspaceMenu: 'Çalışma alanı menüsü',
     newPage: 'Yeni sayfa',
     search: 'Ara',
-    searchSoon: 'Arama sonraki sürümde açılacak.',
     home: 'Ana sayfa',
     inbox: 'Gelen Kutusu',
     recents: 'Son açılanlar',
@@ -348,6 +357,40 @@ export const tr = {
     title: 'Gelen Kutusu',
     empty: 'Gelen kutunuz boş',
     emptyHint: 'Bahsetmeler, yorumlar ve yanıtlar burada görünür.',
+    archive: 'Arşiv',
+    unreadOnly: 'Yalnız okunmamış',
+    markAllRead: 'Tümünü okundu say',
+    archiveRead: 'Okunanları arşivle',
+    archiveAll: 'Tümünü arşivle',
+    show: 'Göster',
+    markRead: 'Okundu say',
+    markUnread: 'Okunmadı say',
+    archiveItem: 'Arşivle',
+    unarchive: 'Arşivden çıkar',
+    reply: 'Yanıtla…',
+    resolve: 'Çöz',
+    resolved: 'Çözüldü',
+    archiveEmpty: 'Arşiv boş',
+    /** The "⋯" button's accessible name (ours). */
+    options: 'Gelen Kutusu seçenekleri',
+    /** The kinds to show (the "⋯" menu's "Göster" part). */
+    kinds: { mention: 'Bahsetmeler', comments: 'Yorumlar ve yanıtlar', assigned: 'Atamalar', share: 'Paylaşımlar' },
+    lines: {
+      mention: (actor: string) => `${actor} sizden bahsetti`,
+      comment: (actor: string) => `${actor} yorum yaptı`,
+      reply: (actor: string) => `${actor} yanıtladı`,
+      assigned: (actor: string, property: string) => `${actor} sizi “${property}” alanına ekledi`,
+      share: (actor: string) => `${actor} sizinle bir sayfa paylaştı`,
+    },
+    /** The badge's meaning, joined to the sidebar row's name: "Gelen Kutusu, 3 okunmamış". */
+    unread: (n: number | string) => `${n} okunmamış`,
+    many: '99+',
+    /** An actor whose account is gone (ours). */
+    someone: 'Biri',
+    /** A refused read or archive: the item is back as it was (ours). */
+    failed: 'Gelen Kutusu güncellenemedi. Tekrar deneyin.',
+    /** The reply box's send button (ours). */
+    send: 'Gönder',
   },
   home: {
     title: 'Ana sayfa',
@@ -523,9 +566,50 @@ export const tr = {
     add: 'Yeni sekme',
     pick: 'Yeni sekmede açılacak sayfa',
     addHint: 'Yeni sekmede bir sayfa aç',
-    pickPlaceholder: 'Sayfa ara…',
+  },
+  /** Quick find (Plan 6 Task 2): the search window of the sidebar's Ara row, ⌘P / ⌘K, the tab "+" and ⌘T. */
+  search: {
+    title: 'Ara',
+    placeholder: 'Ara…',
     recent: 'Son açılanlar',
     none: 'Sonuç yok',
+    tooShort: 'En az 3 harf yazın',
+    more: 'Daha fazla',
+    truncated: 'Daha fazla sonuç var; aramayı daraltın.',
+    propsHit: 'Alan değeri',
+    /** `mod` is ⌘ on a Mac, "Ctrl+" elsewhere. */
+    openHint: (mod: string) => `↵ aç · ${mod}↵ yeni sekmede aç`,
+    results: 'Sonuçlar',
+    filters: 'Arama filtreleri',
+    titleOnly: 'Yalnız başlıklar',
+    createdBy: 'Oluşturan',
+    teamspace: 'Teamspace',
+    in: 'İçinde',
+    inPlaceholder: 'Sayfa ara…',
+    date: 'Tarih',
+    edited: 'Son düzenleme',
+    created: 'Oluşturulma',
+    today: 'Bugün',
+    last7: 'Son 7 gün',
+    last30: 'Son 30 gün',
+    custom: 'Özel aralık',
+    from: 'Başlangıç',
+    to: 'Bitiş',
+    sort: 'Sırala',
+    clear: 'Filtreleri temizle',
+    /** A filter button with its choice: "Oluşturan: Ayşe", "Oluşturan: Ayşe +2". */
+    chosen: (label: string, first: string, more: number) => `${label}: ${first}${more > 0 ? ` +${more}` : ''}`,
+    /** The "İçinde" filter's page chip: its remove button. */
+    removeIn: (title: string) => `${title} filtresini kaldır`,
+    /** A choice past the server's limit (10 people or teamspaces, 5 pages) is refused. */
+    limit: (max: number) => `En çok ${max} seçebilirsiniz.`,
+    sorts: {
+      best: 'En iyi eşleşme',
+      edited_desc: 'Son düzenleme: en yeni',
+      edited_asc: 'Son düzenleme: en eski',
+      created_desc: 'Oluşturulma: en yeni',
+      created_asc: 'Oluşturulma: en eski',
+    },
   },
   page: {
     notFound: 'Sayfa bulunamadı.',
@@ -536,6 +620,11 @@ export const tr = {
     changeCover: 'Kapağı değiştir',
     removeCover: 'Kaldır',
     titlePlaceholder: 'Adsız',
+    /** The banner of a page in the trash (Plan 6 Task 13). */
+    inTrash: 'Bu sayfa çöp kutusunda.',
+    /** A page under a trashed page: only the top one is restored or deleted, from its own banner or the Çöp kutusu. */
+    parentInTrash: 'Bu sayfanın üst sayfası çöp kutusunda.',
+    openParent: 'Üst sayfayı aç',
   },
   /** The page body (web/src/editor). */
   editor: {
@@ -910,6 +999,9 @@ export const tr = {
       /** The property header's button. */
       open: (name: string) => `Alanı düzenle: ${name}`,
       search: 'Alan türü ara',
+      /** A people property's notification setting (Plan 6 Task 6, F44). */
+      notify: 'Bildirim',
+      notifyChoices: { all: 'Kullanıcılar ve gruplar', users: 'Yalnız kullanıcılar', none: 'Yok' },
     },
     options: {
       title: 'Seçenekler',
@@ -1425,6 +1517,8 @@ export const tr = {
       newPage: 'Yeni sayfa',
       noGroup: 'Grup yok',
       ungrouped: 'Bu pano gruplanmadı. Gruplamak için bir alan seçin.',
+      /** The status a new board added stays when the board itself could not be added (Plan 6 Task 13). */
+      statusKept: (name: string) => `“${name}” alanı eklendi, ama pano eklenemedi.`,
       notWritable: (property: string) => `Bu karta “${property}” alanından dolayı taşınamaz.`,
       sortedNoMove: 'Sıralama açıkken kartlar sütun içinde taşınamaz.',
       hide: 'Gizle',
@@ -1574,6 +1668,14 @@ export const tr = {
     inaccessible: 'Erişilemeyen sayfa',
   },
   /** Database templates (Plan 6 Task 8): the "Yeni" menu, a template's page and an empty row's chooser. */
+  /** Backlinks under a page's title and their page option (Plan 6 Task 6, parity §2.5). */
+  backlinks: {
+    count: (n: number) => `${n} geri bağlantı`,
+    title: 'Geri bağlantılar',
+    modes: { expanded: 'Genişletilmiş', popover: 'Açılır pencerede', off: 'Kapalı' },
+    showAll: 'Tümünü göster',
+    close: 'Kapat',
+  },
   templates: {
     newRow: 'Yeni',
     more: 'Şablonlar ve boş sayfa',
@@ -1633,6 +1735,7 @@ export const tr = {
     someone: 'Bir kişi',
     keep: 'Vazgeç',
     deleteThreadConfirm: 'Bu yorum dizisi silinsin mi?',
+    notPlaced: 'Yorum eklenemedi.',
     posted: 'Yorum gönderildi',
     deletedNotice: 'Yorum silindi',
     threadDeleted: 'Yorum dizisi silindi',
@@ -1674,6 +1777,45 @@ export const tr = {
     installing: 'Güncelleniyor…',
     later: 'Sonra',
     failed: (version: string) => `v${version} kurulamadı; bir sonraki denetimde yeniden denenecek.`,
+  },
+  /** Import (Plan 6 Task 10): Markdown and text files as pages, a CSV as a new database or new rows of one. */
+  importer: {
+    entry: 'İçe aktar',
+    merge: 'CSV ile birleştir',
+    markdown: 'Metin ve Markdown',
+    csv: 'CSV',
+    choose: 'Dosya seçin',
+    where: 'Nereye?',
+    private: 'Özel',
+    progress: (done: number, total: number) => `İçe aktarılıyor… ${done}/${total}`,
+    pages: (n: number) => `${n} sayfa içe aktarıldı`,
+    rows: (n: number) => `${n} satır eklendi`,
+    failed: (n: number) => `${n} dosya alınamadı`,
+    tooLargeForPage: 'Bu dosya tek sayfa için çok büyük.',
+    tooManyFiles: (n: number) => `En çok ${n} dosya seçebilirsiniz.`,
+    fileTooLarge: (kb: number) => `Dosya çok büyük (en çok ${kb} KB).`,
+    csvTooLarge: (rows: number, cols: number) => `En çok ${rows} satır ve ${cols} sütun içe aktarılabilir.`,
+    quota: (rows: number, pct: number) => `${rows} satır, günlük yazma kotasının yaklaşık %${pct}'ini kullanır. Devam edilsin mi?`,
+    cancel: 'İptal',
+    continue: 'Devam et',
+    close: 'Kapat',
+    cancelled: 'İçe aktarma durduruldu.',
+    rowTooLarge: 'Dosyanın bir satırı tek seferde aktarılamayacak kadar büyük.',
+    noRows: 'CSV dosyasında başlıktan sonra satır yok.',
+    wideRow: (line: number) => `${line}. satırda başlıktan fazla hücre var; fazlası alınmadı.`,
+    trashFailed: (name: string) => `Yarım kalan “${name}” çöpe atılamadı; elle silin.`,
+    limited: (minutes: number) => `Bu saatin satır aktarma sınırına ulaştınız; ${minutes} dakika sonra yeniden deneyin.`,
+    targetLocked: 'Bu sayfa kilitli; içine aktarılamaz.',
+    noHeader: 'CSV dosyasında başlık satırı yok.',
+    fileProblem: (name: string, reason: string) => `${name}: ${reason}`,
+    cellProblem: (row: number, column: string) => `${row}. satır, “${column}”: değer okunamadı, boş bırakıldı.`,
+    cellCut: (row: number, column: string) => `${row}. satır, “${column}”: metin kısaltıldı.`,
+    moreProblems: (n: number) => `ve ${n} sorun daha`,
+    column: 'Sütun',
+    property: 'Alan',
+    skip: 'Atla',
+    unmatched: 'Eşleşmeyen sütunlar atlanır.',
+    appendOnly: 'Var olan satırlar değişmez; yalnız yeni satırlar eklenir.',
   },
 };
 

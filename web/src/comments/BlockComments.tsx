@@ -97,8 +97,12 @@ function NewBlockThread({ blockId, onDone }: { blockId: string; onDone: (threadI
   );
 }
 
-type Badge = { blockId: string; count: number; label: string; top: number; left: number };
-type AddButton = { blockId: string; label: string; anchored: boolean; top: number; left: number };
+/**
+ * What sits at one block's right edge: its badge (open block threads) and, for a reader who may
+ * comment but not edit, its "Yorum" button, side by side in one row, so a wide count never covers
+ * the button (N4).
+ */
+type Row = { blockId: string; label: string; top: number; left: number; count: number; add: null | { anchored: boolean } };
 
 /** The slash menu's name of a block type (the badge's and the "Yorum" button's block label). */
 const SLASH_KEY: Record<string, string> = {
@@ -109,9 +113,6 @@ export function blockLabel(m: Messages, type: string): string {
   const items = m.editor.slash.items as Record<string, { title: string } | undefined>;
   return items[SLASH_KEY[type] ?? type]?.title ?? type;
 }
-
-/** Width of a badge, so a reader's "Yorum" button sits past it. */
-const BADGE_STEP = 52;
 
 export function BlockComments(props: { editor: AnyEditor; body: HTMLElement | null; open: BlockCommentsOpen | null; onOpen: (open: BlockCommentsOpen | null) => void }) {
   const { editor, body, open, onOpen } = props;
@@ -156,8 +157,7 @@ export function BlockComments(props: { editor: AnyEditor; body: HTMLElement | nu
   }, [readerComments, body]);
 
   const specs = editor.schema.blockSchema as unknown as Record<string, { content: string }>;
-  const [badges, setBadges] = useState<Badge[]>([]);
-  const [adds, setAdds] = useState<AddButton[]>([]);
+  const [rows, setRows] = useState<Row[]>([]);
   useLayoutTick(
     body,
     () => {
@@ -167,14 +167,12 @@ export function BlockComments(props: { editor: AnyEditor; body: HTMLElement | nu
         const box = content.getBoundingClientRect();
         return { top: Math.round(box.top - origin.top), left: Math.round(box.right - origin.left) + 8 };
       };
-      const next: Badge[] = [];
+      const byId = new Map<string, Row>();
       for (const [blockId, list] of byBlock) {
         const content = blockContentOf(body, blockId);
         if (!content) continue;
-        next.push({ blockId, count: list.length, label: blockLabel(m, content.getAttribute('data-content-type') ?? ''), ...place(content) });
+        byId.set(blockId, { blockId, label: blockLabel(m, content.getAttribute('data-content-type') ?? ''), count: list.length, add: null, ...place(content) });
       }
-      setBadges((prev) => (JSON.stringify(prev) === JSON.stringify(next) ? prev : next));
-      const more: AddButton[] = [];
       if (readerComments) {
         for (const block of body.querySelectorAll<HTMLElement>('.bn-block[data-id]')) {
           const id = block.getAttribute('data-id')!;
@@ -183,11 +181,14 @@ export function BlockComments(props: { editor: AnyEditor; body: HTMLElement | nu
           if (!content || type === 'column' || type === 'columnList') continue;
           const anchored = commentAnchorFor(type, specs) === 'block' || type === 'table';
           if (!anchored && id !== hovered) continue;
-          const at = place(content);
-          more.push({ blockId: id, label: blockLabel(m, type), anchored, top: at.top, left: at.left + (byBlock.has(id) ? BADGE_STEP : 0) });
+          const row = byId.get(id) ?? { blockId: id, label: blockLabel(m, type), count: 0, add: null, ...place(content) };
+          row.add = { anchored };
+          byId.set(id, row);
         }
       }
-      setAdds((prev) => (JSON.stringify(prev) === JSON.stringify(more) ? prev : more));
+      // Document order (top to bottom): the tab order of the "Yorum" buttons.
+      const next = [...byId.values()].sort((a, b) => a.top - b.top || a.left - b.left);
+      setRows((prev) => (JSON.stringify(prev) === JSON.stringify(next) ? prev : next));
     },
     [byBlock, readerComments, hovered, m],
   );
@@ -195,6 +196,9 @@ export function BlockComments(props: { editor: AnyEditor; body: HTMLElement | nu
   // A new thread written in the popover: it stays in "writing" until the room's map shows it, then
   // its reply box takes the focus (I6), so focus never falls out of the popover.
   const [posted, setPosted] = useState<string | null>(null);
+  // Closed, or another block's: a post still waiting for the room is no longer this popover's (N4).
+  const openBlock = open?.blockId ?? null;
+  useEffect(() => setPosted(null), [openBlock]);
   const list = open ? (byBlock.get(open.blockId) ?? []) : [];
   useEffect(() => {
     if (!open) return;
@@ -219,48 +223,48 @@ export function BlockComments(props: { editor: AnyEditor; body: HTMLElement | nu
   return (
     <>
       <div ref={layer} className="ern-comment-overlay" data-testid="block-comments">
-        {badges.map((b) => (
-          <button
-            key={b.blockId}
-            ref={(el) => {
-              if (el) badgeRef.current.set(b.blockId, el);
-              else badgeRef.current.delete(b.blockId);
-            }}
-            type="button"
-            className="ern-block-comment-badge"
-            data-testid="block-comment-badge"
-            data-block-id={b.blockId}
-            aria-label={m.comments.countOn(b.count, b.label)}
-            title={m.comments.countOn(b.count, b.label)}
-            aria-expanded={open?.blockId === b.blockId}
-            style={{ top: b.top, left: b.left }}
-            onClick={() => onOpen(open?.blockId === b.blockId ? null : { blockId: b.blockId, compose: false })}
-          >
-            <MessageSquare size={14} aria-hidden />
-            <span>{b.count}</span>
-          </button>
-        ))}
-        {adds.map((a) => (
-          <button
-            key={a.blockId}
-            ref={(el) => {
-              if (el) addRef.current.set(a.blockId, el);
-              else addRef.current.delete(a.blockId);
-            }}
-            type="button"
-            className="ern-block-comment-add"
-            data-testid="block-comment-add"
-            data-block-id={a.blockId}
-            data-shown={a.blockId === hovered || open?.blockId === a.blockId ? 'true' : 'false'}
-            tabIndex={a.anchored ? 0 : -1}
-            aria-label={m.comments.commentOn(a.label)}
-            title={m.comments.commentOn(a.label)}
-            style={{ top: a.top, left: a.left }}
-            onClick={() => host?.comments?.onBlock(a.blockId)}
-          >
-            <MessageSquarePlus size={14} aria-hidden />
-            <span>{m.comments.comment}</span>
-          </button>
+        {rows.map((r) => (
+          <div key={r.blockId} className="ern-block-comment-row" style={{ top: r.top, left: r.left }}>
+            {r.count > 0 && (
+              <button
+                ref={(el) => {
+                  if (el) badgeRef.current.set(r.blockId, el);
+                  else badgeRef.current.delete(r.blockId);
+                }}
+                type="button"
+                className="ern-block-comment-badge"
+                data-testid="block-comment-badge"
+                data-block-id={r.blockId}
+                aria-label={m.comments.countOn(r.count, r.label)}
+                title={m.comments.countOn(r.count, r.label)}
+                aria-expanded={open?.blockId === r.blockId}
+                onClick={() => onOpen(open?.blockId === r.blockId ? null : { blockId: r.blockId, compose: false })}
+              >
+                <MessageSquare size={14} aria-hidden />
+                <span>{r.count}</span>
+              </button>
+            )}
+            {r.add && (
+              <button
+                ref={(el) => {
+                  if (el) addRef.current.set(r.blockId, el);
+                  else addRef.current.delete(r.blockId);
+                }}
+                type="button"
+                className="ern-block-comment-add"
+                data-testid="block-comment-add"
+                data-block-id={r.blockId}
+                data-shown={r.blockId === hovered || open?.blockId === r.blockId ? 'true' : 'false'}
+                tabIndex={r.add.anchored ? 0 : -1}
+                aria-label={m.comments.commentOn(r.label)}
+                title={m.comments.commentOn(r.label)}
+                onClick={() => host?.comments?.onBlock(r.blockId)}
+              >
+                <MessageSquarePlus size={14} aria-hidden />
+                <span>{m.comments.comment}</span>
+              </button>
+            )}
+          </div>
         ))}
       </div>
       {open && anchor && (

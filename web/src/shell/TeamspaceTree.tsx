@@ -4,7 +4,7 @@ import type { Teamspace } from '../api';
 import { useT } from '../i18n';
 import { openTeamspaceView } from '../teamspaces/teamspace-ui';
 import { MenuItem, Popover } from '../ui/Popover';
-import { createPage, movePage } from './actions';
+import { createPage, movePage, useCreatingPage } from './actions';
 import { dropOnSpace } from './dnd';
 import { acceptsDrag, PageTree, type TreeContext } from './PageTree';
 import { endDrag, getDragged, setHint, useDropHint } from './drag-state';
@@ -25,6 +25,7 @@ export function TeamspaceTree({ ts, ctx }: { ts: Teamspace; ctx: Omit<TreeContex
   const treeCtx: TreeContext = { ...ctx, section: key, indent: 1 };
   const canAdd = ts.role !== null;
   const [menu, setMenu] = useState<HTMLElement | null>(null);
+  const addBusy = useCreatingPage({ kind: 'teamspace', id: ts.id });
 
   const onDragOver = (e: DragEvent<HTMLDivElement>) => {
     if (!acceptsDrag(e)) return;
@@ -95,6 +96,7 @@ export function TeamspaceTree({ ts, ctx }: { ts: Teamspace; ctx: Omit<TreeContex
               type="button"
               className="row-button"
               aria-label={m.sidebar.addPage}
+              aria-busy={addBusy}
               onClick={(e) => {
                 e.stopPropagation();
                 void createPage({ kind: 'teamspace', id: ts.id });

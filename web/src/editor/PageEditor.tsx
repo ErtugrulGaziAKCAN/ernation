@@ -10,7 +10,6 @@ import { BlockNoteView } from '@blocknote/mantine';
 import {
   ComponentsContext,
   EmojiPickerController,
-  FloatingComposerController,
   FloatingThreadController,
   FormattingToolbarController,
   LinkToolbarController,
@@ -22,10 +21,10 @@ import { api, type PageDetail, type TreePage } from '../api';
 import { bodyCommentTarget, selectBlockText, startTextComment } from '../comments/anchors';
 import { BlockComments, type BlockCommentsOpen } from '../comments/BlockComments';
 import { commentComponents } from '../comments/CommentEditor';
-import { CommentThread, focusAfterDelete, TextComposer } from '../comments/CommentThread';
+import { CommentThread, focusAfterDelete, TextComposer, TextComposerController } from '../comments/CommentThread';
 import { ReactionChips } from '../comments/ReactionChips';
 import { ErnThreadStore, ErnThreadStoreAuth, makeResolveUsers, pageCommentRole } from '../comments/thread-store';
-import { CommentFeedback, confirmDelete } from '../comments/feedback';
+import { confirmDelete } from '../comments/feedback';
 import { useCommentPage } from '../comments/comment-state';
 import { PageComments } from '../comments/PageComments';
 import { CommentsExtension } from '@blocknote/core/comments';
@@ -35,7 +34,7 @@ import { useLocale, useT } from '../i18n';
 import { currentUser } from '../me';
 import { HistoryPanel } from '../history/HistoryPanel';
 import { createHistoryStorage } from '../history/storage';
-import { applyMeta, clearRoomView, closeComments, closeHistory, historyAllowed, loadPage, setRoomView, useCommentsOpen, useHistoryOpen, usePageState } from '../page/page-state';
+import { applyRoomMeta, clearRoomView, closeComments, closeHistory, historyAllowed, loadPage, setRoomView, useCommentsOpen, useHistoryOpen, usePageState } from '../page/page-state';
 import { refreshTree } from '../shell/tree-store';
 import { useResolvedTheme } from '../theme';
 import { avatarColor } from '../ui/avatar-model';
@@ -51,7 +50,7 @@ import { flashBlock } from './selection';
 import { BlockPresence, useRoomPresence } from './Presence';
 import { acquireRoom, releaseRoom, setRoomsOwner } from './live-rooms';
 import type { Room } from './room';
-import { FLOATING_LAYER, SlashMenu } from './SlashMenu';
+import { FLOATING_LAYER, SlashMenu, SUGGESTION_LAYER } from './SlashMenu';
 import { StatusBanner } from './StatusBanner';
 import { watchSubpageBlocks } from './subpage-sync';
 import { Toolbar } from './Toolbar';
@@ -143,7 +142,7 @@ export default function PageEditor({ page, detail, editable }: { page: TreePage;
       else if (msg.type === 'fits') setRoomView(page.id, { tooLarge: false });
       else if (msg.type === 'meta') {
         const { type: _type, ...meta } = msg;
-        applyMeta(page.id, meta);
+        applyRoomMeta(page.id, meta);
       }
     });
     setRoom(r);
@@ -337,18 +336,17 @@ function LiveEditor({ room, pageId, editable, detail }: { room: Room; pageId: st
         >
           <SlashMenu />
           <MentionMenus />
-          <EmojiPickerController triggerCharacter=":" floatingUIOptions={FLOATING_LAYER} />
+          <EmojiPickerController triggerCharacter=":" floatingUIOptions={SUGGESTION_LAYER} />
           <FormattingToolbarController formattingToolbar={Toolbar} floatingUIOptions={FLOATING_LAYER} />
           <LinkToolbarController floatingUIOptions={FLOATING_LAYER} />
           <SideMenuController sideMenu={EditorSideMenu} floatingUIOptions={FLOATING_LAYER} />
           <ComponentsContext.Provider value={commentComponents}>
-            {canComment && <FloatingComposerController floatingComposer={TextComposer} floatingUIOptions={FLOATING_LAYER} />}
+            {canComment && <TextComposerController floatingComposer={TextComposer} floatingUIOptions={FLOATING_LAYER} />}
             {floatingThread && <FloatingThreadController floatingThread={CommentThread} floatingUIOptions={FLOATING_LAYER} />}
             <BlockComments editor={editor as unknown as AnyEditor} body={body} open={blockComments} onOpen={setBlockComments} />
             <ReactionChips editor={editor as unknown as AnyEditor} body={body} />
             <PageComments pageId={pageId} editor={editor as unknown as AnyEditor} body={body} frame={frame} detail={detail} synced={synced} />
           </ComponentsContext.Provider>
-          <CommentFeedback />
         </BlockNoteView>
         <EditorPopups editor={editor as unknown as AnyEditor} pageId={pageId} popup={popup} onClose={closePopup} />
         <ConversionStatus />

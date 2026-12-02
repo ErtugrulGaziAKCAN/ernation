@@ -314,6 +314,126 @@ describe('the comment mark follows the thread (Plan 6 Task 4, I4)', () => {
   });
 });
 
+describe('marks are never stale (round 2 N5)', () => {
+  const place = async (page: string, who: Who, t: string, from: number, to: number, index = 0) => {
+    const sel = await runInDurableObject(roomOf(page), (inst: PageRoom) => {
+      const text = textsOf(inst.document)[index]!;
+      const rel = (i: number) => JSON.parse(JSON.stringify(Y.createRelativePositionFromTypeIndex(text, i)));
+      return { anchor: rel(from), head: rel(to) };
+    });
+    return call(who, 'POST', path(page, `/${t}/addToDocument`), { selection: { yjs: sel } });
+  };
+  const deltaOf = (page: string) =>
+    runInDurableObject(roomOf(page), (inst: PageRoom) => textsOf(inst.document)[0]!.toDelta() as { insert: string; attributes?: Record<string, unknown> }[]);
+
+  it('a thread resolved before it is placed is placed orphaned', async () => {
+    const page = await pageFor([[ali, 'comment'], [owner, 'full']]);
+    expect((await send('PUT', `/api/pages/${page}/content`, owner, { mode: 'replace', blocks: [para('Çözülmüş yerleşim')] })).status).toBe(200);
+    const t = await created(ali, page, { metadata: { anchor: 'text', quote: '' } });
+    expect((await call(ali, 'POST', path(page, `/${t.id}/resolve`))).status).toBe(200);
+    expect((await place(page, ali, t.id, 0, 8)).status).toBe(200);
+    expect(await deltaOf(page)).toEqual([{ insert: 'Çözülmüş', attributes: { [commentMarkKey(t.id, true)]: { orphan: true, threadId: t.id } } }, { insert: ' yerleşim' }]);
+  });
+
+  it('a version restore brings marks back as the threads are now: a resolved thread\'s and a deleted thread\'s orphaned', async () => {
+    const page = await pageFor([[ali, 'comment'], [owner, 'full']]);
+    expect((await send('PUT', `/api/pages/${page}/content`, owner, { mode: 'replace', blocks: [para('Birinci ikinci')] })).status).toBe(200);
+    const a = await created(ali, page, { metadata: { anchor: 'text', quote: '' } });
+    const b = await created(ali, page, { metadata: { anchor: 'text', quote: '' } });
+    expect((await place(page, ali, a.id, 0, 7)).status).toBe(200);
+    expect((await place(page, ali, b.id, 8, 14)).status).toBe(200);
+    // The version holds both marks open.
+    await runInDurableObject(roomOf(page), (inst: PageRoom) => inst.runDue(Date.now(), { snapshot: true }));
+    const [version] = await rowsOf('SELECT id FROM history WHERE page_id = ? ORDER BY at DESC LIMIT 1', page);
+    expect((await call(ali, 'POST', path(page, `/${a.id}/resolve`))).status).toBe(200);
+    expect((await call(owner, 'DELETE', path(page, `/${b.id}`))).status).toBe(200);
+    expect((await send('PUT', `/api/pages/${page}/content`, owner, { mode: 'replace', markdown: 'Yeni metin.' })).status).toBe(200);
+    const restored = await send('POST', `/api/pages/${page}/history/${version!.id}/restore`, owner, {});
+    expect(restored.status, await restored.clone().text()).toBe(200);
+    // The deleted thread's mark stays orphaned, drawn as nothing (R2-M1: the map alone cannot tell a deleted thread from one D1 holds).
+    expect(await deltaOf(page)).toEqual([
+      { insert: 'Birinci', attributes: { [commentMarkKey(a.id, true)]: { orphan: true, threadId: a.id } } },
+      { insert: ' ' },
+      { insert: 'ikinci', attributes: { [commentMarkKey(b.id, true)]: { orphan: true, threadId: b.id } } },
+    ]);
+  });
+});
+
+describe('restored marks of threads the map lacks (R2-M1) and the undo-back path', () => {
+  const place = async (page: string, who: Who, t: string, from: number, to: number) => {
+    const sel = await runInDurableObject(roomOf(page), (inst: PageRoom) => {
+      const text = textsOf(inst.document)[0]!;
+      const rel = (i: number) => JSON.parse(JSON.stringify(Y.createRelativePositionFromTypeIndex(text, i)));
+      return { anchor: rel(from), head: rel(to) };
+    });
+    return call(who, 'POST', path(page, `/${t}/addToDocument`), { selection: { yjs: sel } });
+  };
+  const deltaOf = (page: string) =>
+    runInDurableObject(roomOf(page), (inst: PageRoom) => textsOf(inst.document)[0]!.toDelta() as { insert: string; attributes?: Record<string, unknown> }[]);
+  const marked = (id: string, orphan: boolean, text: string, rest: string) => [{ insert: text, attributes: { [commentMarkKey(id, orphan)]: { orphan, threadId: id } } }, { insert: rest }];
+
+  it('a restored mark whose thread D1 holds but the map does not (yet) stays, orphaned; the map\'s repair opens it again', async () => {
+    const page = await pageFor([[ali, 'comment'], [owner, 'full']]);
+    expect((await send('PUT', `/api/pages/${page}/content`, owner, { mode: 'replace', blocks: [para('Kalıcı vurgu')] })).status).toBe(200);
+    const t = await created(ali, page, { metadata: { anchor: 'text', quote: '' } });
+    expect((await place(page, ali, t.id, 0, 6)).status).toBe(200);
+    await runInDurableObject(roomOf(page), (inst: PageRoom) => inst.runDue(Date.now(), { snapshot: true }));
+    const [version] = await rowsOf('SELECT id FROM history WHERE page_id = ? ORDER BY at DESC LIMIT 1', page);
+    // The map loses its Yjs half (as after a failure past the D1 write, F23); D1 still holds the thread.
+    await runInDurableObject(roomOf(page), (inst: PageRoom) => void inst.document.getMap(THREADS_MAP).delete(t.id));
+    const restored = await send('POST', `/api/pages/${page}/history/${version!.id}/restore`, owner, {});
+    expect(restored.status, await restored.clone().text()).toBe(200);
+    expect(await deltaOf(page)).toEqual(marked(t.id, true, 'Kalıcı', ' vurgu'));
+    // A reply repairs the map from D1: the thread is open, and so is its mark.
+    expect((await reply(ali, page, t.id)).status).toBe(200);
+    expect(Object.keys(await mapOf(page))).toContain(t.id);
+    expect(await deltaOf(page)).toEqual(marked(t.id, false, 'Kalıcı', ' vurgu'));
+  });
+
+  it('a restore whose row cannot be written puts the page back with its marks as the threads are now', async () => {
+    const page = await pageFor([[ali, 'comment'], [owner, 'full']]);
+    expect((await send('PUT', `/api/pages/${page}/content`, owner, { mode: 'replace', blocks: [para('Geri dönen metin')] })).status).toBe(200);
+    await runInDurableObject(roomOf(page), (inst: PageRoom) => inst.runDue(Date.now(), { snapshot: true }));
+    const [version] = await rowsOf('SELECT id FROM history WHERE page_id = ? ORDER BY at DESC LIMIT 1', page);
+    const t = await created(ali, page, { metadata: { anchor: 'text', quote: '' } });
+    expect((await place(page, ali, t.id, 0, 10)).status).toBe(200);
+    // The body's mark is stale (open) for a thread the map holds resolved: what an older page may hold.
+    await runInDurableObject(roomOf(page), (inst: PageRoom) => void (inst.document.getMap(THREADS_MAP).get(t.id) as Y.Map<unknown>).set('resolved', true));
+    const r = await runInDurableObject(roomOf(page), async (inst: PageRoom) => {
+      const holder = inst as unknown as { env: Env };
+      const real = holder.env;
+      // The restore row's INSERT fails: the room puts the page back as it was.
+      const db = new Proxy(real.DB, {
+        get(target, key) {
+          if (key === 'prepare') {
+            return (sql: string) => {
+              const st = target.prepare(sql);
+              if (!/'restore'/.test(sql)) return st;
+              return new Proxy(st, {
+                get(ts, k) {
+                  if (k === 'bind') return (...v: unknown[]) => ({ run: async () => { throw new Error('D1_ERROR: network'); }, first: ts.bind(...v).first.bind(ts.bind(...v)) });
+                  const val = Reflect.get(ts, k);
+                  return typeof val === 'function' ? val.bind(ts) : val;
+                },
+              });
+            };
+          }
+          const val = Reflect.get(target, key);
+          return typeof val === 'function' ? val.bind(target) : val;
+        },
+      });
+      holder.env = { ...real, DB: db } as Env;
+      try {
+        return await inst.restore(version!.id, owner.id);
+      } finally {
+        holder.env = real;
+      }
+    });
+    expect(r).toEqual({ ok: false, code: 'restore_unsaved' });
+    expect(await deltaOf(page)).toEqual(marked(t.id, true, 'Geri dönen', ' metin'));
+  });
+});
+
 describe('rights (BlockNote DefaultThreadStoreAuth, editor = edit_content)', () => {
   it('a viewer cannot comment (403); a commenter replies, reacts and resolves but cannot delete the thread; an edit_content user can', async () => {
     const page = await pageFor([[ali, 'comment'], [bea, 'comment'], [cem, 'view'], [dan, 'edit_content']]);
@@ -453,6 +573,61 @@ describe('notifications', () => {
     // The credential's row carries it (AuthUser.inbox_seq), so a poll needs no other read.
     const token = await mintToken(ali);
     expect((await userFromTokenHash(e.DB, await sha256Hex(token)))?.inbox_seq).toBe(a0 + 1);
+  });
+});
+
+describe('an edit tells the people it newly mentions (P6-R74)', () => {
+  const edit = (who: Who, page: string, t: string, c: string, content: unknown) => call(who, 'PUT', path(page, `/${t}/comments/${c}`), { comment: { body: content } });
+
+  it('adding a mention notifies that person once (with the thread); people mentioned before, a removed and re-added mention, and a no-op edit notify nobody', async () => {
+    const page = await pageFor([[ali, 'comment'], [bea, 'view'], [cem, 'view']]);
+    const t = await created(ali, page, { content: body(text('Plan '), mention(cem, 'Cem')) });
+    const c = t.comments[0]!.id;
+    const [b0, c0] = [await seqOf(bea), await seqOf(cem)];
+    expect((await edit(ali, page, t.id, c, body(text('Plan '), mention(cem, 'Cem'), text(' ve '), mention(bea, 'Bea')))).status).toBe(200);
+    expect(await noticesOf(bea, page)).toEqual([{ kind: 'mention', actor_id: ali.id, snippet: 'Plan Cem ve Bea', thread_id: t.id, comment_id: c }]);
+    expect([await seqOf(bea), await seqOf(cem)]).toEqual([b0 + 1, c0]);
+    expect((await noticesOf(cem, page)).map((n) => n.kind)).toEqual(['mention']);
+    // Bea read it; her mention removed, then added back: no second row.
+    await e.DB.prepare('UPDATE notifications SET read_at = 1 WHERE user_id = ?').bind(bea.id).run();
+    expect((await edit(ali, page, t.id, c, body(text('Plan '), mention(cem, 'Cem')))).status).toBe(200);
+    expect((await edit(ali, page, t.id, c, body(text('Plan yine '), mention(cem, 'Cem'), mention(bea, 'Bea')))).status).toBe(200);
+    expect((await noticesOf(bea, page)).length).toBe(1);
+    expect(await seqOf(bea)).toBe(b0 + 1);
+  });
+
+  it('the dedupe and the hourly budget apply; nobody without access, and nothing for a refused edit', async () => {
+    const page = await pageFor([[ali, 'comment'], [bea, 'view'], [cem, 'comment']]);
+    // Bea already has an unread mention on this page: an edit naming her adds nothing.
+    const first = await created(cem, page, { content: body(mention(bea, 'Bea')) });
+    expect((await noticesOf(bea, page)).length).toBe(1);
+    const t = await created(ali, page);
+    const c = t.comments[0]!.id;
+    expect((await edit(ali, page, t.id, c, body(mention(bea, 'Bea')))).status).toBe(200);
+    expect((await noticesOf(bea, page)).length).toBe(1);
+    // Someone who cannot see the page (dan) is never told.
+    expect((await edit(ali, page, t.id, c, body(mention(bea, 'Bea'), mention(dan, 'Dan')))).status).toBe(200);
+    expect(await noticesOf(dan, page)).toEqual([]);
+    // Another person's comment cannot be edited: nothing written.
+    const before = await count('SELECT COUNT(*) AS n FROM notifications WHERE page_id = ?', page);
+    expect((await edit(cem, page, t.id, c, body(mention(owner, 'Sahip')))).status).toBe(403);
+    expect(await count('SELECT COUNT(*) AS n FROM notifications WHERE page_id = ?', page)).toBe(before);
+    // The actor has used up the hour's budget (200 body mentions, assignments and shares): no row.
+    await e.DB.prepare('UPDATE notifications SET read_at = 1 WHERE user_id = ?').bind(bea.id).run();
+    const now = Date.now();
+    await e.DB.prepare(
+      `WITH RECURSIVE k(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM k WHERE i < 200)
+       INSERT INTO notifications (id, user_id, kind, page_id, actor_id, created_at, read_at)
+       SELECT lower(hex(randomblob(16))), ?1, 'share', ?2, ?3, ?4, ?4 FROM k`,
+    ).bind(owner.id, page, ali.id, now).run();
+    const t2 = await created(ali, page);
+    expect((await edit(ali, page, t2.id, t2.comments[0]!.id, body(mention(bea, 'Bea')))).status).toBe(200);
+    expect((await noticesOf(bea, page)).map((n) => n.comment_id)).toEqual([first.comments[0]!.id]);
+    // With the budget back, the next comment's edit naming her tells her (the budget was the reason).
+    await e.DB.prepare('DELETE FROM notifications WHERE actor_id = ? AND kind = ?').bind(ali.id, 'share').run();
+    const t3 = await created(ali, page);
+    expect((await edit(ali, page, t3.id, t3.comments[0]!.id, body(mention(bea, 'Bea')))).status).toBe(200);
+    expect((await noticesOf(bea, page)).map((n) => n.comment_id)).toEqual([first.comments[0]!.id, t3.comments[0]!.id]);
   });
 });
 

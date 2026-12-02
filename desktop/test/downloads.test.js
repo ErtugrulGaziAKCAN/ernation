@@ -41,12 +41,16 @@ function harness(answer) {
   return { handle, asked, downloads, page, guest, fileWin };
 }
 
-test('the Save dialog starts in Downloads with the file name, a PNG or SVG filter by its extension', () => {
+test('the Save dialog starts in Downloads with the file name, a filter by its extension (PNG, SVG, ZIP, CSV, Markdown)', () => {
   assert.deepEqual(saveDialog('Durum grafiği.png', DOWNLOADS), {
     defaultPath: path.join(DOWNLOADS, 'Durum grafiği.png'),
     filters: [{ name: 'PNG', extensions: ['png'] }],
   });
   assert.deepEqual(saveDialog('Durum grafiği.svg', DOWNLOADS).filters, [{ name: 'SVG', extensions: ['svg'] }]);
+  // The export's files (Plan 6 Task 9): a ZIP, a CSV, a Markdown page.
+  assert.deepEqual(saveDialog('Proje.zip', DOWNLOADS).filters, [{ name: 'ZIP', extensions: ['zip'] }]);
+  assert.deepEqual(saveDialog('Görevler.CSV', DOWNLOADS).filters, [{ name: 'CSV', extensions: ['csv'] }]);
+  assert.deepEqual(saveDialog('Toplantı notları.md', DOWNLOADS).filters, [{ name: 'Markdown', extensions: ['md'] }]);
   assert.equal(saveDialog('notlar.txt', DOWNLOADS).filters, undefined);
   // A name cannot leave the folder; an empty one gets a plain name.
   assert.equal(saveDialog('../../etc/passwd', DOWNLOADS).defaultPath, path.join(DOWNLOADS, 'passwd'));

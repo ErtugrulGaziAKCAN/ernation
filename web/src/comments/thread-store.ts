@@ -121,6 +121,8 @@ export class ErnThreadStore extends YjsThreadStoreBase {
   private readonly request: ThreadsApi;
   private readonly confirm: (message: string) => Promise<boolean>;
   private readonly onDeleted: (threadId: string, commentId: string | null, meta: ThreadMeta | null) => void;
+  /** Text threads this store made that addThreadToDocument has not placed yet: the create's answer, and whether it is a text reaction. */
+  private readonly unplaced = new Map<string, { thread: ThreadData; reaction: boolean }>();
 
   constructor(pageId: string, threads: Y.Map<unknown>, auth: ErnThreadStoreAuth | DefaultThreadStoreAuth, request: ThreadsApi, opts: ThreadStoreOptions = {}) {
     super(threads, auth);
@@ -164,8 +166,12 @@ export class ErnThreadStore extends YjsThreadStoreBase {
         ...(options.reaction ? { reaction: options.reaction } : {}),
       }),
     );
-    if (!options.reaction) announce(messages().comments.posted);
-    return threadFromWire(wire);
+    const thread = threadFromWire(wire);
+    // A text thread is announced once it is placed (addThreadToDocument); any other at once (N2).
+    const meta = options.metadata ?? { anchor: 'text', quote: '' };
+    if (meta.anchor === 'text') this.unplaced.set(thread.id, { thread, reaction: !!options.reaction });
+    else announce(messages().comments.posted);
+    return thread;
   }
 
   /** Marks the selected text with the thread: the selection goes as Yjs relative positions (RESTYjsThreadStore's way), which the room resolves in its own document. */
@@ -174,15 +180,20 @@ export class ErnThreadStore extends YjsThreadStoreBase {
     if (!binding) throw new Error('The editor is not bound to the room');
     const rel = (pos: number) => Y.relativePositionToJSON(absolutePositionToRelativePosition(pos, binding.type, binding.mapping));
     const { anchor, head } = options.selection;
+    const made = this.unplaced.get(options.threadId);
+    this.unplaced.delete(options.threadId);
     try {
       await this.send(() => this.request.addToDocument(this.pageId, options.threadId, { prosemirror: { anchor, head }, yjs: { anchor: rel(anchor), head: rel(head) } }));
     } catch (e) {
       // The thread was made but cannot be placed (the text went meanwhile): an editor takes it away
       // again, so no unplaced thread stays behind (review M1; a commenter's stays, the room's rule).
-      const thread = this.threadsYMap.has(options.threadId) ? this.getThread(options.threadId) : null;
+      // Decided from the thread the create answered, whether or not the room's broadcast came yet (N3).
+      const thread = made?.thread ?? (this.threadsYMap.has(options.threadId) ? this.getThread(options.threadId) : null);
       if (thread && this.auth.canDeleteThread(thread)) await this.request.deleteThread(this.pageId, options.threadId).catch(() => undefined);
+      if (!made?.reaction) announce(messages().comments.notPlaced);
       throw e;
     }
+    if (!made?.reaction) announce(messages().comments.posted);
   };
 
   async addComment(options: { comment: { body: CommentBody; metadata?: unknown }; threadId: string }): Promise<CommentData> {

@@ -5,12 +5,13 @@ import { useTabs, type Tab } from './tabs-store';
 import type { Model } from './tree-model';
 import { PageIcon } from '../page/PageIcon';
 import { peekOffTree, useOffTreeVersion } from './off-tree';
-import { TabPicker } from './TabPicker';
+import { openSearch, useSearchRequest } from '../search/SearchDialog';
 
 // The top tab strip of Notion's desktop app: icon + title per tab, × on hover
 // and on the active tab, middle click closes, "+" asks which page to open in a
-// new tab (TabPicker: quick find over the pages the reader sees), ⌘T opens an
-// empty one.
+// new tab (the quick find in its new-tab mode, search/SearchDialog.tsx: the tab
+// is made by the pick), ⌘T opens an empty one (in the desktop app with the
+// quick find over it, Shell.tsx).
 // Keyboard: one tab stop (roving tabindex); ←/→/Home/End move between tabs,
 // Enter or Space shows the focused tab, Delete closes it.
 // Only tabs sit in the tablist ("+" is next to it), and the × is a mouse
@@ -31,12 +32,13 @@ function live(t: Tab, model: Model | null): Tab {
   return !off || off.status === 'loading' ? t : { ...t, title: m.page.notFound.replace(/\.$/, ''), icon: null };
 }
 
-export function Tabs({ model, meId }: { model: Model | null; meId: string }) {
+export function Tabs({ model }: { model: Model | null }) {
   const m = useT();
   useOffTreeVersion();
   const { tabs, activeId, activate, close, newTab } = useTabs();
   const [focusId, setFocusId] = useState<string | null>(null);
-  const [picker, setPicker] = useState<HTMLElement | null>(null);
+  const search = useSearchRequest();
+  const picking = search?.mode === 'new_tab' && !search.tabOpened;
   const strip = useRef<HTMLDivElement>(null);
   const stop = tabs.some((t) => t.id === focusId) ? focusId : activeId;
 
@@ -95,13 +97,12 @@ export function Tabs({ model, meId }: { model: Model | null; meId: string }) {
         aria-label={m.tabs.add}
         title={m.tabs.addHint}
         aria-haspopup="dialog"
-        aria-expanded={!!picker}
+        aria-expanded={picking}
         // Before the tree is there (or when it could not be read) there is nothing to pick from: an empty tab, as ⌘T.
-        onClick={(e) => (model ? setPicker(picker ? null : e.currentTarget) : newTab())}
+        onClick={() => (model ? openSearch({ mode: 'new_tab' }) : newTab())}
       >
         <Plus size={16} />
       </button>
-      {picker && model && <TabPicker anchor={picker} model={model} meId={meId} onClose={() => setPicker(null)} />}
     </div>
   );
 }

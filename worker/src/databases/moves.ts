@@ -176,7 +176,8 @@ export function moveRows(ctx: RowsCtx, by: Caller, dbId: string, raw: unknown): 
     // `+` keeps the lookup on the ids: an index on parent_id or trashed_at would walk the database.
     const guard = `(${movedSql("+p.kind = 'row' AND +p.parent_id = ?4 AND +p.trashed_at IS NULL AND +p.locked = 0 AND +p.template = 0")}
       SELECT (SELECT COUNT(*) FROM mr) = json_array_length(?1) AND NOT EXISTS (SELECT 1 FROM mt WHERE mt.r < ${EDIT_CONTENT}))`;
-    const txn: Txn = { by, now, guard, subject: JSON.stringify(ids), staged: new Map(), schemas: new Map(), uid: new Map() };
+    // A row moved into a person's column (a board or a group by person) tells that person (F20).
+    const txn: Txn = { by, now, guard, subject: JSON.stringify(ids), staged: new Map(), schemas: new Map(), uid: new Map(), assign: true };
     // Neighbours only among the rows the writer can see: a move's key never hints at a hidden row (P5-R49 M1).
     const seen = await rowRanks(ctx, by, db, r.ranks, { acl: db.page.acl_id, rank: dbAccess.r });
     // Templates are no neighbours: an anchor naming one is refused as an unknown row (F10).

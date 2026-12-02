@@ -1,0 +1,15 @@
+/* The comments' confirm window and live region (feedback.tsx), drawn by the shell before any editor loads. */
+
+.primary-button.ern-danger {
+  background: var(--danger);
+}
+
+/* Said to screen readers only (the comments' live region). */
+.ern-sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}

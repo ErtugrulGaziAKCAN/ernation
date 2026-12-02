@@ -12,7 +12,11 @@ import { apiIn, createWatch, MEMBER, OWNER, signInViaUi, uploadIn } from './help
 
 const GUEST = { email: 'misafir@ernation.test', name: 'Misafir Kişi', password: 'e2e-sifre-misafir-1' };
 
-const { watch, errors, unexpected } = createWatch([/^(owner|member|guest) 401 GET \/auth\/me$/]);
+const { watch, errors, unexpected } = createWatch([
+  /^(owner|member|guest) 401 GET \/auth\/me$/,
+  // The peek test reads a thread it deleted, on purpose.
+  /^owner 404 GET \/api\/pages\/[0-9a-f-]+\/threads\/[0-9a-f-]+$/,
+]);
 /** The browser's own lines while the member is offline on purpose (the last test), as editor.spec.ts allows them. */
 const offlineNoise = /WebSocket connection to .* failed|ERR_INTERNET_DISCONNECTED/;
 
@@ -572,7 +576,43 @@ test('deleting the commented sentence removes the highlight and keeps the thread
   expect(t.quote).toBe('cümle');
 });
 
+test('with a row peeked over the page (two editors), deleting asks in one window and is announced once (N1)', async () => {
+  const id = await newPage('Gözatmalı sayfa');
+  await write(id, ['Gözat satırı burada.'].join('\n\n'));
+  const db = (await apiIn<{ page: { id: string } }>(owner, 'POST', '/api/databases', { parent: { kind: 'teamspace', id: ts }, title: 'Gözatılan tablo', properties: [] })).page.id;
+  const [row] = (await apiIn<{ rows: { id: string }[] }>(owner, 'POST', `/api/databases/${db}/rows`, { rows: [{ title: 'Gözatılan satır' }] })).rows;
+  await apiIn(owner, 'PUT', `/api/pages/${row!.id}/content`, { mode: 'replace', markdown: 'Satırın gövdesi.' });
+  const blocks = JSON.parse((await apiIn<{ content: string }>(owner, 'GET', `/api/pages/${id}/content?format=json`)).content) as { id: string }[];
+  const t = await apiIn<{ id: string }>(owner, 'POST', `/api/pages/${id}/threads`, {
+    initialComment: { body: [{ type: 'paragraph', content: [{ type: 'text', text: 'Silinecek dizi', styles: {} }] }] },
+    metadata: { anchor: 'block', block: blocks[0]!.id },
+  });
+  await owner.goto(`/p/${id}?peek=${row!.id}`);
+  await expect(owner.getByTestId('peek')).toBeVisible({ timeout: 15_000 });
+  await expect(owner.getByTestId('page-editor')).toHaveCount(2, { timeout: 15_000 });
+  for (const ed of await owner.getByTestId('page-editor').all()) await expect(ed).toHaveAttribute('data-synced', 'true', { timeout: 15_000 });
+  // The side peek covers the page's right margin: the badge is reached with the keyboard.
+  await owner.getByTestId('block-comment-badge').focus();
+  await owner.keyboard.press('Enter');
+  const thread = owner.getByTestId('block-comment-popover').getByTestId('comment-thread');
+  await expect(thread).toContainText('Silinecek dizi');
+  await thread.getByRole('button', { name: 'Dizi işlemleri' }).click();
+  await owner.getByRole('menuitem', { name: 'Diziyi sil' }).click();
+  // One window, not one per editor.
+  await expect(owner.getByRole('dialog', { name: 'Bu yorum dizisi silinsin mi?' })).toHaveCount(1);
+  await owner.getByRole('dialog', { name: 'Bu yorum dizisi silinsin mi?' }).getByRole('button', { name: 'Sil', exact: true }).click();
+  await expect(owner.getByRole('dialog', { name: 'Bu yorum dizisi silinsin mi?' })).toHaveCount(0);
+  await expect(owner.getByTestId('block-comment-badge')).toHaveCount(0);
+  // One live region, saying it once.
+  await expect(live(owner)).toHaveCount(1);
+  await expect(live(owner)).toHaveText('Yorum dizisi silindi');
+  await expect(owner.getByText('Yorum dizisi silindi', { exact: true })).toHaveCount(1);
+  await expect.poll(async () => (await apiIn<{ thread: unknown }>(owner, 'GET', `/api/pages/${id}/threads/${t.id}`).catch(() => null))).toBeNull();
+});
+
 test('offline and back: typing offline and a comment made meanwhile merge, and no socket is closed with 4400', async () => {
+  await open(owner, main);
+  await open(member, main);
   await memberCtx.setOffline(true);
   await blockOf(member, 'İkinci satır').locator('.bn-inline-content').click();
   await member.keyboard.press('End');

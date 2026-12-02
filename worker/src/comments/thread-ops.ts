@@ -5,7 +5,7 @@ import {
 } from '@ernation/shared';
 import * as Y from 'yjs';
 import { UUID } from '../auth/http';
-import { mentionsListableSql, notifyCommentSql } from './notify';
+import { mentionsListableSql, notifyCommentSql, notifyEditSql } from './notify';
 
 // The page room's thread writes (PageRoom.threadOp, spec §3, F2, F23). A REST call becomes one op,
 // run in the room's write queue:
@@ -420,10 +420,14 @@ async function run(room: ThreadRoom, op: ThreadOp, by: ThreadActor, now: number)
       const commentId = uuidOr(op.comment_id, 404, 'comment_not_found');
       const body = bodyOf(op.body, false);
       const yc = yComment(commentId);
+      // Who the body mentioned before the edit (P6-R74: only new mentions notify), when the map holds it.
+      let before: string[] | null = null;
       if (yc) {
         if (yc.get('userId') !== by.id) refuse(403, 'forbidden');
         if (yc.get('deletedAt') !== undefined) refuse(404, 'comment_not_found');
         checkBudget(doc, body.json.length - JSON.stringify(yc.get('body') ?? null).length);
+        const prev = validateCommentBody(yc.get('body'), { allowEmpty: true });
+        before = prev.ok ? (prev as Extract<typeof prev, { ok: true }>).mentions : null;
       }
       params[2] = commentId;
       params[4] = JSON.stringify(body.mentions);
@@ -436,6 +440,8 @@ async function run(room: ThreadRoom, op: ThreadOp, by: ThreadActor, now: number)
           // The Inbox shows what the comment says now, not what an edit took out.
           s(`UPDATE notifications SET snippet = substr(?8, 1, 200) WHERE page_id = ?1 AND comment_id = ?3 AND ${ok}`),
           s(`UPDATE comments SET body = ?7, body_text = ?8, edited_at = ?6 WHERE id = ?3 AND ${ok}`),
+          // People the edit newly mentions are told (P6-R74), only when this batch wrote it.
+          ...notifyEditSql(db, { pageId, threadId, commentId, actor: by.id, mentions: body.mentions, before, snippet: body.text, now }, body.json),
         ],
         held: (st, wrote) => {
           const c = st?.comments.find((x) => x.id === commentId);
@@ -617,7 +623,9 @@ async function run(room: ThreadRoom, op: ThreadOp, by: ThreadActor, now: number)
         yjs: (st) => {
           reconcile(map, threadId, st, now);
           // The map did not show the thread placed (else the stored thread was answered above): the mark.
-          for (const seg of r.segments) seg.text.format(seg.from, seg.to - seg.from, { [commentMarkKey(threadId)]: COMMENT_MARK_ATTRS(threadId) });
+          // The mark says what the thread is now (resolved or deleted between create and place: orphaned; N5).
+          const orphan = !!st && (st.resolved || !!st.deletedAt);
+          for (const seg of r.segments) seg.text.format(seg.from, seg.to - seg.from, { [commentMarkKey(threadId, orphan)]: COMMENT_MARK_ATTRS(threadId, orphan) });
         },
       };
       break;
@@ -680,7 +688,9 @@ function reconcile(map: Y.Map<Y.Map<unknown>>, threadId: string, st: Stored | nu
   const { quote: _quote, ...data } = st;
   const y = map.get(threadId);
   const orphan = st.resolved || !!st.deletedAt;
-  if (y && map.doc && (y.get('resolved') === true || y.get('deletedAt') !== undefined) !== orphan) markOrphan(map.doc, threadId, orphan);
+  // A thread back in the map from D1 (a retry's repair) may have marks a restore kept orphaned
+  // meanwhile (reconcileMarks): they follow its state like any other (R2-M1).
+  if (map.doc && (y ? (y.get('resolved') === true || y.get('deletedAt') !== undefined) !== orphan : !orphan)) markOrphan(map.doc, threadId, orphan);
   if (!y) {
     map.set(threadId, threadToY(data));
     return;
@@ -762,4 +772,40 @@ function unmark(doc: Y.Doc, threadId: string): void {
 function markOrphan(doc: Y.Doc, threadId: string, orphan: boolean): void {
   const attrs = { [commentMarkKey(threadId, !orphan)]: null, [commentMarkKey(threadId, orphan)]: COMMENT_MARK_ATTRS(threadId, orphan) };
   eachMarkRun(doc, threadId, (text, from, len) => text.format(from, len, attrs));
+}
+
+/**
+ * Makes every comment mark of the body match the threads map (a version restore brings back marks
+ * as they were then; round 2 N5): a mark whose `orphan` is stale is set again, and a mark of a
+ * thread the map does not hold is kept orphaned (never removed: D1 may still hold the thread). Run inside the restore's own transaction, so no editor's
+ * BlockNote rewrites the body for it later. Marks are found by their `comment--` key and their
+ * `{ orphan, threadId }` value.
+ */
+export function reconcileMarks(doc: Y.Doc): void {
+  const threads = doc.getMap<Y.Map<unknown>>(THREADS_MAP);
+  const stack: (Y.XmlElement | Y.XmlFragment)[] = [doc.getXmlFragment(FRAGMENT)];
+  while (stack.length > 0) {
+    for (const c of stack.pop()!.toArray()) {
+      if (c instanceof Y.XmlElement) stack.push(c);
+      else if (c instanceof Y.XmlText) {
+        const fixes: [number, number, Record<string, unknown>][] = [];
+        let at = 0;
+        for (const d of c.toDelta() as { insert: unknown; attributes?: Record<string, unknown> }[]) {
+          const len = typeof d.insert === 'string' ? d.insert.length : 1;
+          for (const [key, value] of Object.entries(d.attributes ?? {})) {
+            if (!key.startsWith('comment--') || !isObj(value) || typeof value.threadId !== 'string') continue;
+            const id = value.threadId;
+            const t = threads.get(id);
+            // A thread the map does not hold may still be in D1 (its Yjs half not applied yet, F23):
+            // its mark stays, orphaned (drawn as nothing); the map's repair opens it again (R2-M1).
+            const orphan = !(t instanceof Y.Map) || t.get('resolved') === true || t.get('deletedAt') !== undefined;
+            const want = commentMarkKey(id, orphan);
+            if (key !== want) fixes.push([at, len, { [key]: null, [want]: COMMENT_MARK_ATTRS(id, orphan) }]);
+          }
+          at += len;
+        }
+        for (const [from, len, attrs] of fixes) c.format(from, len, attrs);
+      }
+    }
+  }
 }

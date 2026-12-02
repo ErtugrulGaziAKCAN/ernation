@@ -13,9 +13,18 @@ import './modal.css';
 // focus moves into it when it opens, Tab and Shift+Tab wrap inside it (it is
 // aria-modal), and focus goes back where it was when it closes.
 
-export function Modal(props: { label: string; onClose: () => void; className?: string; title?: ReactNode; bare?: boolean; children: ReactNode }) {
+export function Modal(props: {
+  label: string;
+  onClose: () => void;
+  className?: string;
+  title?: ReactNode;
+  bare?: boolean;
+  /** The quick find may open over this window (it holds no draft a page change would drop): ⌘P / ⌘K open it here. */
+  searchOver?: boolean;
+  children: ReactNode;
+}) {
   const m = useT();
-  const { label, onClose, className, title, bare, children } = props;
+  const { label, onClose, className, title, bare, searchOver, children } = props;
   const ref = useRef<HTMLDivElement>(null);
   const close = useRef(onClose);
   close.current = onClose;
@@ -57,7 +66,14 @@ export function Modal(props: { label: string; onClose: () => void; className?: s
         if (e.target === e.currentTarget && ref.current && !inLaterLayer(ref.current, e.target)) onClose();
       }}
     >
-      <div role="dialog" aria-modal="true" aria-label={label} tabIndex={-1} className={`modal ${bare ? 'bare ' : ''}${className ?? ''}`}>
+      <div
+        role="dialog"
+        aria-modal="true"
+        aria-label={label}
+        tabIndex={-1}
+        className={`modal ${bare ? 'bare ' : ''}${className ?? ''}`}
+        data-search-over={searchOver ? '' : undefined}
+      >
         {bare ? (
           <button type="button" className="icon-button modal-close floating" aria-label={m.teamspace.close} onClick={onClose}>
             <X size={18} />

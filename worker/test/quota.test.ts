@@ -587,9 +587,10 @@ describe('comment writes (Plan 6 Task 3, spec §12)', () => {
       // reachable: the recipient's rank on the page (rankOnPageSql, unchanged, F4/F21) alone reads
       // ~16 rows for an owner in three teamspaces; the rest is the thread, comment, notification and
       // inbox_seq rows, the checks and the read-back (spec §12). Writes: thread 3 (row, 2 indexes),
-      // comment 4 (row, 3 indexes), one notification 4 (row, 3 indexes), inbox_seq 1.
+      // comment 4 (row, 3 indexes), one notification 4 (row, 3 indexes), inbox_seq 1. Plan 6 Task 7:
+      // an unread notification is also in notifications_unread (0027): create 52 / 13, reply 52 / 12.
       expect(m.read).toBeLessThanOrEqual(60);
-      expect(m.written).toBeLessThanOrEqual(12);
+      expect(m.written).toBeLessThanOrEqual(13);
     }
   });
 
@@ -621,7 +622,8 @@ describe('comment writes (Plan 6 Task 3, spec §12)', () => {
 // Read: the mention check twice (the checks row and the thread's guard, ~95 rows each for a guest:
 // their listable set), the notifications (21 recipients × their rank on a page with 22 grants,
 // ~58 each), the inbox_seq bump (~9 a person). Written: thread 3, comment 4, 21 notifications × 4, 21 bumps.
-const COMMENT_20 = { read: 1652, written: 112 };
+// Plan 6 Task 7: each of the 21 notifications also writes its notifications_unread entry (0027): 112 → 133 written.
+const COMMENT_20 = { read: 1656, written: 133 };
 
 /** Rows written by each subtree writer on a 500- and a 3,000-row database (measured, spec §12, P4-R83 I2). */
 // Before (the trigger per row, one change row per row): 500 rows wrote 2,523 / 2,520 / 5,013 / 3,506 /
@@ -871,5 +873,62 @@ describe('D1 rows of an export (Plan 6 Task 9, spec §12)', () => {
     console.log(`export plan over 5,000 pages: ${counting.rowsRead()} rows read in ${counting.calls()} D1 calls`);
     expect(counting.rowsRead()).toBeLessThanOrEqual(15_000);
     expect(counting.rowsWritten()).toBe(0);
+  });
+});
+
+describe('D1 rows of a CSV import (Plan 6 Task 10, spec §12)', () => {
+  it('200 rows in the cells form read and write what Plan 5\'s rows form does (+ the listable people): ≤ 2,700 read, ≤ 9.1 written a row, 2 D1 calls warm; the Worker makes 1 D1 call and 1 DO call', async () => {
+    const caller = { id: owner.id, role: owner.role };
+    const cells = (tag: string) => Array.from({ length: 200 }, (_, i) => [`${tag} ${i}`]);
+    // Warm the database into the DO first (its 500 rows), as an import's first call does.
+    expect((await inDo((inst) => inst.importRows(caller, database, { columns: ['title'], cells: [['Isınma']] }))).value.ok).toBe(true);
+    const warm = await inDo((inst) => inst.importRows(caller, database, { columns: ['title'], cells: cells('İçe') }));
+    expect(warm.value.ok).toBe(true);
+    const plain = await inDo((inst) => inst.importRows(caller, database, cells('Düz').map((c) => ({ title: c[0]! }))));
+    expect(plain.value.ok).toBe(true);
+    // Measured (after Tasks 1 and 8): cells 2,657 read, 1,802 written; rows form 2,651 and 1,802 (each new row's insert
+    // and change row with their index entries, and the permission rule the guard evaluates per row).
+    // The cells form adds only the people the importer may list (refStatements' agent read).
+    // Merged with Task 6 (Task 7 fix round 1): cells 2,885, rows form 2,858. 0024's `pages.backlinks`
+    // column CHECK reads one row per inserted page (measured: the same column without its CHECK
+    // reads 2,687, as before).
+    expect(warm.read).toBeLessThanOrEqual(2_950);
+    // The difference is the people the importer may list: one row per account here.
+    const accounts = (await env.DB.prepare('SELECT COUNT(*) AS n FROM users').first<number>('n'))!;
+    expect(warm.read - plain.read).toBeLessThanOrEqual(accounts + 5);
+    expect(warm.written).toBeLessThanOrEqual(200 * 9.1);
+    expect(warm.written).toBe(plain.written);
+    expect(warm.calls).toBe(2);
+
+    const counting = countingDb(env.DB);
+    let doCalls = 0;
+    const ns = new Proxy(env.WORKSPACE, {
+      get(target, prop) {
+        if (prop === 'get') {
+          return (id: DurableObjectId) => new Proxy(target.get(id), {
+            get(stub, m) {
+              const v = Reflect.get(stub, m);
+              return typeof v === 'function' ? (...args: unknown[]) => (doCalls++, Reflect.apply(v as (...a: unknown[]) => unknown, stub, args)) : v;
+            },
+          });
+        }
+        const v = Reflect.get(target, prop);
+        return typeof v === 'function' ? v.bind(target) : v;
+      },
+    });
+    const ctx = createExecutionContext();
+    const res = await worker.fetch(
+      new Request(`${ORIGIN}/api/databases/${database}/rows/import`, {
+        method: 'POST', headers: { cookie: owner.cookie, 'content-type': 'application/json' },
+        body: JSON.stringify({ columns: ['title'], cells: cells('Worker') }),
+      }),
+      { ...env, DB: counting.db, WORKSPACE: ns } as never,
+      ctx,
+    );
+    await waitOnExecutionContext(ctx);
+    expect(res.status).toBe(201);
+    expect(await res.json()).toEqual({ created: 200, problems: [] });
+    expect(counting.calls()).toBe(1);
+    expect(doCalls).toBe(1);
   });
 });

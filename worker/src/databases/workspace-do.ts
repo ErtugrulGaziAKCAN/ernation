@@ -22,7 +22,7 @@ import { duplicateLimits, duplicatePages as copyPages, DUPLICATE_ROWS_PER_HOUR, 
 import { roomTiming } from '../rooms/timing';
 import { duplicateRow, restoreRow, trashRow } from './duplicate';
 import { dropFromRelations } from './purged';
-import { BACKFILL_AT_KEY, BACKFILL_BATCH_BYTES, BACKFILL_STEP_MS, BACKFILL_TRIES_KEY, backfillStep as runBackfillStep } from './backfill';
+import { BACKFILL_AT_KEY, BACKFILL_BATCH_BYTES, BACKFILL_KICK, BACKFILL_KICK_KEY, BACKFILL_STEP_MS, BACKFILL_TRIES_KEY, backfillStep as runBackfillStep } from './backfill';
 import {
   dueAt,
   gzipText,
@@ -124,6 +124,8 @@ export class Workspace extends DurableObject {
     // Form submissions of the last hour, per person, with the D1 rows each wrote (forms.ts, F11).
     ctx.storage.sql.exec('CREATE TABLE IF NOT EXISTS form_log (actor TEXT NOT NULL, at INTEGER NOT NULL, rows INTEGER NOT NULL)');
     ctx.storage.sql.exec('CREATE INDEX IF NOT EXISTS form_log_actor ON form_log (actor, at)');
+    // After a deploy whose migration started the backfill again, the first wake starts it (Task 6 review m7).
+    if ((env as unknown as Env).BACKFILL_AUTOSTART !== 'off') ctx.waitUntil(this.kickBackfill().catch((e) => console.error('BACKFILL_KICK_FAILED', e)));
   }
 
   /**
@@ -272,7 +274,19 @@ export class Workspace extends DurableObject {
    * relation-cleanup retry, the next backfill step and the next due version (none: no alarm). The
    * DO's only alarm (F18): nothing else calls setAlarm.
    */
-  private async schedule(): Promise<void> {
+  private schedule(): Promise<void> {
+    // One at a time: the alarm handler calls this after its lock, so without the queue its read of
+    // the inputs could predate a locked writer's (a failed cleanup's retry time) while its write
+    // lands after that writer's setAlarm, deleting it. Queued, the last call always reads after the
+    // last write of an input (every writer calls schedule() after writing).
+    const run = this.scheduling.then(() => this.scheduleNow());
+    this.scheduling = run.catch(() => undefined);
+    return run;
+  }
+
+  private scheduling: Promise<unknown> = Promise.resolve();
+
+  private async scheduleNow(): Promise<void> {
     const times = [
       nextExpiry(this.ctx, this.liveMax),
       (await this.ctx.storage.get<number>(PENDING_AT_KEY)) ?? null,
@@ -437,13 +451,14 @@ export class Workspace extends DurableObject {
   /**
    * POST /api/databases/:id/rows/import (import-rows.ts): up to 200 rows at the end of the database
    * (createRows' value path, one insert), counted against the person's hourly rows-written budget.
+   * `input`: Plan 5's rows, or a CSV's text cells `{ columns, cells }` (Plan 6 Task 10, ImportRowsInput).
    */
-  importRows(by: Caller, dbId: string, rows: unknown): Promise<DbResult<string>> {
+  importRows(by: Caller, dbId: string, input: unknown): Promise<DbResult<string>> {
     return this.lock(async () => {
       const limited = this.importRefusal(by);
       if (limited) return limited;
       const { ctx, written } = this.countingCtx();
-      const r = await importRows(ctx, by, dbId, rows);
+      const r = await importRows(ctx, by, dbId, input);
       if (r.ok) {
         const now = Date.now();
         this.ctx.storage.sql.exec('DELETE FROM import_log WHERE at <= ?', now - HOUR_MS);
@@ -535,6 +550,19 @@ export class Workspace extends DurableObject {
       await this.schedule();
       return { started: true };
     });
+  }
+
+  /**
+   * Starts the backfill once per BACKFILL_KICK (the migration that last reset it): a DO storage read
+   * on every wake, a D1 read and the schedule only the first time after such a deploy, so baseline
+   * backlinks do not wait up to a day for the cron. Public for tests (worker tests turn the automatic
+   * call off, BACKFILL_AUTOSTART).
+   */
+  async kickBackfill(): Promise<{ started: boolean } | null> {
+    if ((await this.ctx.storage.get<string>(BACKFILL_KICK_KEY)) === BACKFILL_KICK) return null;
+    const out = await this.startBackfill();
+    await this.ctx.storage.put(BACKFILL_KICK_KEY, BACKFILL_KICK);
+    return out;
   }
 
   /**

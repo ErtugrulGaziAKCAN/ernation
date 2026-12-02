@@ -69,11 +69,12 @@ type CommentsExt = {
   startPendingComment(): void;
   store: { state: { threadPositions: Map<string, { from: number; to: number }> } };
   threadStore: {
-    auth: { canAddReaction(comment: never, emoji?: string): boolean };
+    auth: { canAddReaction(comment: never, emoji?: string): boolean; canDeleteReaction(comment: never, emoji?: string): boolean };
     getThreads(): Map<string, { id: string; resolved: boolean; deletedAt?: Date; metadata: unknown; comments: { id: string; reactions: { emoji: string; userIds: string[] }[] }[] }>;
     createThread(o: { initialComment: { body: unknown }; metadata: unknown; reaction: string }): Promise<{ id: string }>;
     addThreadToDocument?(o: { threadId: string; selection: { anchor: number; head: number }; editor: AnyEditor }): Promise<void>;
     addReaction(o: { threadId: string; commentId: string; emoji: string }): Promise<void>;
+    deleteReaction(o: { threadId: string; commentId: string; emoji: string }): Promise<void>;
   };
 };
 const commentsOf = (editor: AnyEditor) => editor.getExtension('comments') as CommentsExt | undefined;
@@ -121,8 +122,10 @@ export async function reactToText(editor: AnyEditor, selection: { anchor: number
     const first = t.comments[0];
     if (!at || !first || at.from !== from || at.to !== to || t.resolved || t.deletedAt) continue;
     if ((t.metadata as { reaction_only?: boolean } | undefined)?.reaction_only !== true) continue;
-    if (!store.auth.canAddReaction(first as never, emoji)) return;
-    await store.addReaction({ threadId: t.id, commentId: first.id, emoji }).catch(() => undefined);
+    // The reader's own reaction there already: the pick takes it back, as a click on its chip does (Notion; N6).
+    const args = { threadId: t.id, commentId: first.id, emoji };
+    if (store.auth.canAddReaction(first as never, emoji)) await store.addReaction(args).catch(() => undefined);
+    else if (store.auth.canDeleteReaction(first as never, emoji)) await store.deleteReaction(args).catch(() => undefined);
     return;
   }
   try {

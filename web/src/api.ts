@@ -1,4 +1,4 @@
-import { deriveClientKey, newSalt, type CalcFunction, type ThreadMeta, type Computed, type FType, type FullView, type RowLayout, type RowMove, type Schema, type ViewOp } from '@ernation/shared';
+import { deriveClientKey, newSalt, type CalcFunction, type SearchInput, type SearchResult, type ThreadMeta, type Computed, type FType, type FullView, type RowLayout, type RowMove, type Schema, type ViewOp } from '@ernation/shared';
 import { messages, serverError } from './i18n';
 import type { HistoryRow } from './history/storage';
 
@@ -8,7 +8,11 @@ import type { HistoryRow } from './history/storage';
 // this build does not know.
 
 export type Role = 'owner' | 'membership_admin' | 'member' | 'guest';
-export type Prefs = { theme?: 'light' | 'dark' | 'system'; week_start?: 'monday' | 'sunday'; time_zone?: string; lang?: 'tr' | 'en' };
+export type Prefs = {
+  theme?: 'light' | 'dark' | 'system'; week_start?: 'monday' | 'sunday'; time_zone?: string; lang?: 'tr' | 'en';
+  /** Inbox kinds left out of the list and the count: comma-separated notification kinds (Plan 6 Task 7, F33). */
+  inbox_hidden?: string;
+};
 /** The signed-in user; avatar, prefs and has_password come from GET /auth/me (sign-in answers leave them out). */
 export type User = { id: string; email: string; name: string; role: Role; avatar?: string | null; prefs?: Prefs; has_password?: boolean; has_google?: boolean; status?: 'active' | 'pending' };
 export type Level = 'none' | 'view' | 'comment' | 'edit_content' | 'edit' | 'full';
@@ -45,8 +49,16 @@ export type PageDetail = PageFull & {
   trashed_at: number | null;
   /** A database template's page (Plan 6 Task 8). */
   template?: boolean;
+  /**
+   * Backlinks (Plan 6 Task 6, F35): how the page shows them and, when shown, the visible count and
+   * the newest BACKLINKS_FIRST in the GET answer. A PATCH answers `{ mode }` only; `stale`: the
+   * count and list were not read (the mode changed from 'off' here), the list is loaded on show.
+   */
+  backlinks?: { mode: BacklinksMode; count?: number; first?: BacklinkPage[]; stale?: boolean };
   /** A page under a template (P6-R68): its body and comments need `edit` too. */
   under_template?: boolean;
+  /** In the trash under a parent that is in the trash too, when the reader can see it (Plan 6 Task 13). */
+  trashed_parent?: string;
   /** "Sayfa tartışmaları" (Plan 6 Task 5): the page threads under the title, or none (the panel still lists them). */
   comments_top?: CommentsTop;
   /** "Satır içi yorumlar": open text and block threads beside the text, or a count bubble per block. */
@@ -54,12 +66,41 @@ export type PageDetail = PageFull & {
 };
 export type CommentsTop = 'show' | 'off';
 export type CommentsInline = 'margin' | 'minimal';
+export type BacklinksMode = 'expanded' | 'popover' | 'off';
+/** A page that links to the open one (GET /api/pages/:id/backlinks). */
+export type BacklinkPage = { id: string; title: string; icon: string | null; kind: 'page' | 'database' | 'row' };
 export type PagePatch = {
-  title?: string; icon?: string | null; cover?: string | null; locked?: boolean; font?: PageFont; small_text?: boolean; full_width?: boolean;
+  title?: string; icon?: string | null; cover?: string | null; locked?: boolean; font?: PageFont; small_text?: boolean; full_width?: boolean; backlinks?: BacklinksMode;
   comments_top?: CommentsTop; comments_inline?: CommentsInline;
 };
 export type TrashPage = Omit<TreePage, 'position' | 'level'> & { trashed_at: number };
-export type Changes = { epoch: string; seq: number; more: boolean; changes: { seq: number; page_id: string; kind: string }[] };
+/** `inbox`: the caller's Inbox sequence (users.inbox_seq), in every answer; a rise means "refetch the Inbox" (Plan 6 Task 7). */
+export type Changes = { epoch: string; seq: number; more: boolean; inbox?: number; changes: { seq: number; page_id: string; kind: string }[] };
+export type InboxKind = 'mention' | 'comment' | 'reply' | 'assigned' | 'share';
+export type InboxView = 'inbox' | 'archive';
+/**
+ * One Inbox item (GET /api/inbox, Plan 6 Task 7): a notification of the caller on a page they can
+ * see now. `parent_id`/`parent_title` only when the reader can see the parent; `property_name` for
+ * an assignment; `resolved` and `can_reply` for comment kinds.
+ */
+export type InboxItem = {
+  id: string;
+  kind: InboxKind;
+  page: { id: string; title: string; icon: string | null; kind: 'page' | 'database' | 'row'; parent_id: string | null; parent_title: string | null };
+  thread_id: string | null;
+  comment_id: string | null;
+  block_id: string | null;
+  property_id: string | null;
+  property_name: string | null;
+  actor: { id: string; name: string; avatar: string | null };
+  snippet: string;
+  created_at: number;
+  read: boolean;
+  archived: boolean;
+  resolved: boolean;
+  can_reply: boolean;
+};
+export type InboxPage = { items: InboxItem[]; unread: number; next_cursor: string | null };
 export type ParentRef = { kind: 'teamspace' | 'private' | 'page'; id: string };
 /** undefined: at the end; null: first; an id: right after that sibling. */
 export type After = string | null | undefined;
@@ -310,7 +351,33 @@ export function retryAfterOf(v: string | null): number | null {
   return Number.isFinite(n) ? Math.max(0, Math.ceil(n)) : null;
 }
 
-async function request<T>(method: string, path: string, body?: unknown, signal?: AbortSignal): Promise<T> {
+/**
+ * A create the user waits on (a page, a row: its button is busy and the keys typed meanwhile wait for
+ * its title, Plan 6 Task 13) gives up after this long, so a request that never answers never holds
+ * them: the button frees and the error says so. The server may still make it after the client gave
+ * up (the Worker does not see the abort), so the error says it may exist (`timedOut`), and the caller
+ * reads the tree or rows again rather than let a retry make a second one. The Worker takes no
+ * client-made ids for pages or rows (the Workspace DO makes a row's), so a retry cannot be made
+ * idempotent here without a new server path; P6-R71 N2 takes this fallback.
+ */
+export const CREATE_TIMEOUT_MS = 20_000;
+/** ApiError code of a request that gave up waiting (CREATE_TIMEOUT_MS), before or while its answer was read. */
+export const TIMED_OUT = 'timed_out';
+
+/**
+ * `signal`: the caller stops it on purpose ("İptal", Plan 6 Tasks 2 and 9): the abort goes up as it
+ * is. `timeoutMs`: it gives up by itself (TIMED_OUT, with `timedOut` as its message).
+ */
+async function request<T>(
+  method: string,
+  path: string,
+  body?: unknown,
+  signal?: AbortSignal,
+  opts: { timeoutMs?: number; timedOut?: string } = {},
+): Promise<T> {
+  const timer = opts.timeoutMs ? AbortSignal.timeout(opts.timeoutMs) : undefined;
+  const both = timer && signal ? AbortSignal.any([signal, timer]) : (timer ?? signal);
+  const gaveUp = () => new ApiError(0, opts.timedOut ?? messages().timedOut, TIMED_OUT);
   let res: Response;
   try {
     res = await fetch(path, {
@@ -318,17 +385,21 @@ async function request<T>(method: string, path: string, body?: unknown, signal?:
       credentials: 'same-origin',
       headers: body !== undefined ? { 'content-type': 'application/json' } : undefined,
       body: body !== undefined ? JSON.stringify(body) : undefined,
-      ...(signal ? { signal } : {}),
+      ...(both ? { signal: both } : {}),
     });
   } catch (e) {
     // Stopped on purpose ("İptal"): the abort goes up as it is.
     if (signal?.aborted) throw e;
+    if (timer?.aborted) throw gaveUp();
     throw new ApiError(0, messages().offline);
   }
   let data: unknown = null;
   try {
     data = await res.json();
-  } catch {
+  } catch (e) {
+    if (signal?.aborted) throw e;
+    // Given up while the answer was being read: a timeout, never an empty success.
+    if (timer?.aborted) throw gaveUp();
     // an empty or non-JSON body: only the status speaks
   }
   if (!res.ok) {
@@ -372,12 +443,14 @@ export const api = {
   linkPreview: (url: string) => request<LinkPreview>('GET', `/api/link-preview?url=${encodeURIComponent(url)}`),
   changes: (since: number) => request<Changes>('GET', `/api/changes?since=${since}`),
   createPage: (parent: ParentRef, opts: { title?: string; icon?: string; after?: After; subpage_block?: boolean } = {}) =>
-    request<{ page: PageFull }>('POST', '/api/pages', { parent, ...opts }).then((r) => r.page),
+    request<{ page: PageFull }>('POST', '/api/pages', { parent, ...opts }, undefined, { timeoutMs: CREATE_TIMEOUT_MS, timedOut: messages().pageMayExist }).then((r) => r.page),
   getPage: (id: string) => request<{ page: PageDetail }>('GET', `/api/pages/${id}`).then((r) => r.page),
   /** PUT /api/pages/:id/content: replace or append the body (blocks in BlockNote JSON, or ErNation markdown). */
   putContent: (id: string, body: { mode: 'replace' | 'append'; blocks?: unknown[]; markdown?: string }) =>
     request<{ edited_at: number }>('PUT', `/api/pages/${id}/content`, body),
   patchPage: (id: string, fields: PagePatch) => request<{ page: PageDetail }>('PATCH', `/api/pages/${id}`, fields).then((r) => r.page),
+  /** The pages linking to this one that the reader can see, newest first, at most 200 (Plan 6 Task 6). */
+  backlinks: (id: string) => request<{ pages: BacklinkPage[] }>('GET', `/api/pages/${id}/backlinks`).then((r) => r.pages),
   movePage: (id: string, parent: ParentRef, after?: After) =>
     request<{ page: PageFull }>('POST', `/api/pages/${id}/move`, after === undefined ? { parent } : { parent, after }).then((r) => r.page),
   /** A copy of the page right after it (body, sub-pages, child databases, files); `subpage_block: false` when the caller writes the parent's block itself. */
@@ -402,6 +475,8 @@ export const api = {
   deleteShare: (id: string, principal: string) => request<{ ok: true }>('DELETE', `/api/pages/${id}/share/${encodeURIComponent(principal)}`),
   resetShare: (id: string) => request<{ ok: true }>('POST', `/api/pages/${id}/share/reset`, {}),
   users: () => request<{ users: Person[] }>('GET', '/api/users').then((r) => r.users),
+  /** POST /api/search (Plan 6 Task 1): pages, databases and rows the caller can see whose title, body or values match. */
+  search: (input: SearchInput, signal?: AbortSignal) => request<SearchResult>('POST', '/api/search', input, signal),
   managedUsers: () => request<{ users: ManagedPerson[] }>('GET', '/api/users/manage').then((r) => r.users),
   patchUser: (id: string, fields: UserPatch) => request<{ user: Person & { disabled: boolean } }>('PATCH', `/api/users/${id}`, fields).then((r) => r.user),
   invites: () => request<{ invites: PendingInvite[] }>('GET', '/api/invites').then((r) => r.invites),
@@ -444,8 +519,12 @@ export const api = {
   /** Up to 200 rows at the end of a database (a table turned into one; 413 import_too_large, 429 import_limited). */
   importRows: (id: string, rows: { title: string; values?: Record<string, unknown> }[]) =>
     request<{ created: number }>('POST', `/api/databases/${id}/rows/import`, { rows }),
+  /** A CSV's rows as text cells (Plan 6 Task 10): `columns[i]` is the property cell i fills ('title', or null to skip); the server converts each cell. */
+  importCells: (id: string, columns: (string | null)[], cells: string[][]) =>
+    request<{ created: number; problems: ImportProblem[] }>('POST', `/api/databases/${id}/rows/import`, { columns, cells }),
   queryDatabase: (id: string, body: QueryBody) => request<QueryResult>('POST', `/api/databases/${id}/query`, body),
-  createRows: (id: string, rows: NewRow[]) => request<{ rows: DbRow[] }>('POST', `/api/databases/${id}/rows`, { rows }).then((r) => r.rows),
+  createRows: (id: string, rows: NewRow[]) =>
+    request<{ rows: DbRow[] }>('POST', `/api/databases/${id}/rows`, { rows }, undefined, rows.length === 1 ? { timeoutMs: CREATE_TIMEOUT_MS, timedOut: messages().rowMayExist } : {}).then((r) => r.rows),
   // Database templates (Plan 6 Task 8): writes need the web session.
   /** The database's templates in order and its default (`view` on the database). */
   templates: (id: string) => request<{ templates: TemplateInfo[]; default_template: string | null }>('GET', `/api/databases/${id}/templates`),
@@ -456,7 +535,8 @@ export const api = {
   setDefaultTemplate: (id: string, template: string | null, view?: string) =>
     request<{ default_template?: string | null; views?: StoredView[]; views_version?: number }>('PUT', `/api/databases/${id}/default-template`, view ? { template, view } : { template }),
   /** One row made from a template ("Yeni" and every "+"). */
-  rowsFromTemplate: (id: string, body: TemplateUse) => request<{ rows: DbRow[] }>('POST', `/api/databases/${id}/rows/from-template`, body).then((r) => r.rows),
+  rowsFromTemplate: (id: string, body: TemplateUse) =>
+    request<{ rows: DbRow[] }>('POST', `/api/databases/${id}/rows/from-template`, body, undefined, { timeoutMs: CREATE_TIMEOUT_MS, timedOut: messages().rowMayExist }).then((r) => r.rows),
   /** A template applied to an empty row page (409 row_not_empty). */
   applyTemplate: (rowId: string, template: string, tz: string) => request<{ row: DbRow }>('POST', `/api/pages/${rowId}/apply-template`, { template, tz }).then((r) => r.row),
   /** A form view's answers as a new row (Plan 5 Task 8): only its id comes back. */
@@ -518,6 +598,20 @@ export const api = {
     get: (pageId: string, threadId: string) => request<{ thread: ThreadWire & { quote: string } }>('GET', `/api/pages/${pageId}/threads/${threadId}`).then((r) => r.thread),
   },
   /** The first ~2 KB of each body the caller may read and the body's own edit time (≤ 50 ids; a page out of reach is absent): board and gallery card previews (Plan 5 Task 6, F12). */
+  /**
+   * The Inbox (Plan 6 Task 7; web session only): a page of items, the unread count (at most 100,
+   * the badge shows "99+" past 99), and marking items read / archived (only the caller's own).
+   */
+  inbox: {
+    list: (view: InboxView, unreadOnly: boolean, cursor?: string | null) =>
+      request<InboxPage>('GET', `/api/inbox?view=${view}&unread=${unreadOnly ? 1 : 0}${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ''}`),
+    count: () => request<{ unread: number }>('GET', '/api/inbox/count').then((r) => r.unread),
+    /** The newest unread items among the newest 300 unread rows (desktop notifications; no cursor). */
+    peek: () => request<InboxPage>('GET', '/api/inbox?view=inbox&unread=1&peek=1'),
+    /** Both answer the caller's new Inbox sequence (`inbox`). */
+    read: (body: { ids: string[]; read: boolean } | { all: true; read: true }) => request<{ ok: true; inbox: number }>('POST', '/api/inbox/read', body),
+    archive: (body: { ids: string[]; archived: boolean } | { scope: 'read' | 'all'; archived: true }) => request<{ ok: true; inbox: number }>('POST', '/api/inbox/archive', body),
+  },
   pagePreviews: (ids: string[]) => request<{ previews: { id: string; edited_at: number; blocks: unknown[] }[] }>('POST', '/api/pages/previews', { ids }).then((r) => r.previews),
   /** The row page layout (PATCH /api/databases/:id/layout, `edit`, unlocked): the layout as stored (normalized) and the views_version. */
   setLayout: (id: string, layout: RowLayout) => request<{ layout: RowLayout; views_version: number }>('PATCH', `/api/databases/${id}/layout`, { layout }),
@@ -561,3 +655,5 @@ export const api = {
 
 /** The thread routes (comments/thread-store.ts takes them as a parameter, so its tests can stand in for the server). */
 export type ThreadsApi = typeof api.threads;
+/** A cell the server could not convert (left empty) or cut (rows/import text-cell form; row and column in the call). */
+export type ImportProblem = { row: number; column: number; code: 'invalid_property_value' | 'cut' };

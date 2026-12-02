@@ -5,7 +5,8 @@ import { blocksToMarkdown } from '../../shared/src/blocks';
 import { ALL_BLOCKS } from '../../shared/test/fixtures/all-blocks';
 import { pdfBytes, pngBytes, wavBytes } from '../fixtures/media';
 import { apiIn, joinViaUi, MEMBER, OWNER, row, secret, seedLargeDatabase, sidebar, uploadIn } from '../helpers';
-import { GUEST, LAYOUT_ROW, LONG_TEAMSPACE, MENUS_BODY, SEED_FILE, stateFile, TITLES, type Seed } from './seed';
+import { CELLS } from './matrix';
+import { COMMENT_TITLES, GUEST, LAYOUT_ROW, LONG_TEAMSPACE, MENUS_BODY, SEED_FILE, stateFile, TITLES, type Seed } from './seed';
 
 // The sweep's one rich workspace, made once per run on the fresh local D1 of
 // e2e/serve.mjs: an owner, a member and a guest; three teamspaces (open,
@@ -711,6 +712,12 @@ test('seed the sweep workspace', async ({ browser }) => {
   await write(history, ['# Haftalık rapor', 'İkinci sürüm: gözden geçirildi.', 'Yeni eklenen satır.'].join('\n\n'));
   await expect.poll(versions, { timeout: 20_000 }).toBe(2);
   const historyEmpty = await page({ kind: 'teamspace', id: genel }, TITLES.historyEmpty);
+  // A page in the trash with its sub-page (Plan 6 Task 13): the trash banner, and the sub-page's "parent is in the trash".
+  const trashedPage = await page({ kind: 'teamspace', id: genel }, TITLES.trashedPage);
+  await write(trashedPage, 'Bu not çöp kutusuna taşındı.');
+  const trashedChild = await page({ kind: 'page', id: trashedPage }, TITLES.trashedChild);
+  await write(trashedChild, 'Üst sayfasıyla birlikte çöp kutusunda.');
+  await apiIn(owner, 'DELETE', `/api/pages/${trashedPage}`);
   // The button block (Plan 6 Task 11): a page with the button "Toplantı notu" whose template holds a heading, a
   // to-do and an image of this page; the guest may view it (its button shows disabled).
   const buttonPage = await page({ kind: 'teamspace', id: genel }, TITLES.buttonPage, '📝');
@@ -729,51 +736,82 @@ test('seed the sweep workspace', async ({ browser }) => {
     ].join('\n\n'),
   );
   await apiIn(owner, 'PUT', `/api/pages/${buttonPage}/share`, { principal: GUEST.email, level: 'view' });
-  // Comments (Plan 6 Task 4): "Yorumlu sayfa" with an inline thread made in the editor (the owner's
-  // comment on "toplantı", the member's reply and their 👍 on it) and an image with a block thread;
-  // the guest may view it (the viewer's screen).
-  const commentsPage = await page({ kind: 'teamspace', id: genel }, TITLES.commentsPage, '💬');
-  const commentImage = await uploadIn(owner, commentsPage, 'pano.png', 'image/png', pngBytes(320, 180, [180, 140, 90]));
-  await write(commentsPage, ['Yorumlu toplantı notları burada duruyor.', `<image src="${commentImage}" name="pano.png" caption="Proje panosu" width="320"/>`, 'Son satır.'].join('\n\n'));
-  await owner.goto(`/p/${commentsPage}`);
-  await expect(owner.getByTestId('page-editor')).toHaveAttribute('data-synced', 'true', { timeout: 15_000 });
-  const firstLine = owner.getByTestId('editor-body').locator('.bn-inline-content', { hasText: 'Yorumlu toplantı' }).first();
-  await firstLine.click();
-  await firstLine.evaluate((el) => {
-    const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
-    for (let n = walker.nextNode(); n; n = walker.nextNode()) {
-      const i = n.textContent!.indexOf('toplantı');
-      if (i < 0) continue;
-      const r = document.createRange();
-      r.setStart(n, i);
-      r.setEnd(n, i + 'toplantı'.length);
-      getSelection()!.removeAllRanges();
-      getSelection()!.addRange(r);
-      return;
-    }
-  });
-  await owner.locator('.ern-toolbar').getByRole('button', { name: 'Yorum', exact: true }).click();
-  await owner.getByTestId('comment-composer').locator('[contenteditable="true"]').click();
-  await owner.keyboard.type('Toplantı tarihini netleştirelim.');
-  await owner.keyboard.press('Enter');
-  const mark = owner.getByTestId('editor-body').locator('.bn-thread-mark', { hasText: 'toplantı' }).first();
-  await expect(mark).toBeVisible({ timeout: 10_000 });
-  const inlineThread = (await mark.getAttribute('data-bn-thread-id'))!;
+  // Backlinks (Plan 6 Task 6): "Bağlantı Kaynağı" mentions "Bağlı Not" (shown expanded); both under
+  // Ekip Planı with no subpage block. The room's D1 copy writes the link within a second here.
+  const under = async (title: string) =>
+    (await apiIn<{ page: Page }>(owner, 'POST', '/api/pages', { parent: { kind: 'page', id: plan }, title, subpage_block: false })).page.id;
+  const backlinkTarget = await under(TITLES.backlinkTarget);
+  const backlinkSource = await under(TITLES.backlinkSource);
+  await write(backlinkSource, `Toplantı kararları için <mention-page id="${backlinkTarget}">${TITLES.backlinkTarget}</mention-page> sayfasına bakın.`);
+  await apiIn(owner, 'PATCH', `/api/pages/${backlinkTarget}`, { backlinks: 'expanded' });
+  const linked = (id: string) => apiIn<{ pages: unknown[] }>(owner, 'GET', `/api/pages/${id}/backlinks`).then((r) => r.pages.length);
+  await expect.poll(() => linked(backlinkTarget), { timeout: 20_000 }).toBe(1);
+  await expect.poll(() => linked(plan), { timeout: 20_000 }).toBe(1);
+  // Comments (Plan 6 Task 4): under "Yorumlu sayfa", one "Yorumlu sayfa" and one "Çözülecek
+  // yorumlar" per matrix cell. The cells run in parallel and every comment screen puts a caret, a
+  // selection or a new thread in its page, which the other cells would see as another person's
+  // cursor (a name label at the caret, a highlight over the text) or as text and threads of their
+  // own: each cell comments on its own pages. Each "Yorumlu sayfa" has an inline thread made in the
+  // editor (the owner's comment on "toplantı", the member's reply and their 👍 on it) and an image
+  // with a block thread; the guest may view them all (the viewer's screen: shared once, at the top).
+  const commentsRoot = await page({ kind: 'teamspace', id: genel }, TITLES.commentsRoot, '💬');
   const commentBody = (text: string) => [{ type: 'paragraph', content: [{ type: 'text', text, styles: {} }] }];
-  const threads = `/api/pages/${commentsPage}/threads`;
-  await apiIn(member, 'POST', `${threads}/${inlineThread}/comments`, { comment: { body: commentBody('Perşembe uygun mu?') } });
-  const opened = await apiIn<{ thread: { comments: { id: string }[] } }>(owner, 'GET', `${threads}/${inlineThread}`);
-  await apiIn(member, 'POST', `${threads}/${inlineThread}/comments/${opened.thread.comments[0]!.id}/reactions`, { emoji: '👍' });
-  const commentBlocks = JSON.parse((await apiIn<{ content: string }>(owner, 'GET', `/api/pages/${commentsPage}/content?format=json`)).content) as { id: string; type: string }[];
-  const imageBlock = commentBlocks.find((b) => b.type === 'image')!.id;
-  await apiIn(owner, 'POST', threads, { initialComment: { body: commentBody('Bu görsel kapakta kullanılsın.') }, metadata: { anchor: 'block', block: imageBlock } });
-  await apiIn(owner, 'PUT', `/api/pages/${commentsPage}/share`, { principal: GUEST.email, level: 'view' });
-  const commentsScratch = await page({ kind: 'teamspace', id: genel }, TITLES.commentsScratch);
-  await write(commentsScratch, 'Çözülecek cümle burada duruyor.');
-  // Plan 6 Task 5: the pages above show bubbles at every size ("Yalnız simge"), so their screens
-  // keep the floating thread and the block badge; the comments panel, the discussion and the margin
-  // get pages of their own, and a database row has a thread on its Durum.
-  for (const id of [commentsPage, commentsScratch]) await apiIn(owner, 'PATCH', `/api/pages/${id}`, { comments_inline: 'minimal' });
+  const commentsPages: Record<string, string> = {};
+  const commentsScratches: Record<string, string> = {};
+  for (const cell of CELLS) {
+    const commentsPage = await page({ kind: 'page', id: commentsRoot }, COMMENT_TITLES.page, '💬');
+    const commentImage = await uploadIn(owner, commentsPage, 'pano.png', 'image/png', pngBytes(320, 180, [180, 140, 90]));
+    await write(commentsPage, ['Yorumlu toplantı notları burada duruyor.', `<image src="${commentImage}" name="pano.png" caption="Proje panosu" width="320"/>`, 'Son satır.'].join('\n\n'));
+    await owner.goto(`/p/${commentsPage}`);
+    await expect(owner.getByTestId('page-editor')).toHaveAttribute('data-synced', 'true', { timeout: 15_000 });
+    const firstLine = owner.getByTestId('editor-body').locator('.bn-inline-content', { hasText: 'Yorumlu toplantı' }).first();
+    await firstLine.click();
+    await firstLine.evaluate((el) => {
+      const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
+      for (let n = walker.nextNode(); n; n = walker.nextNode()) {
+        const i = n.textContent!.indexOf('toplantı');
+        if (i < 0) continue;
+        const r = document.createRange();
+        r.setStart(n, i);
+        r.setEnd(n, i + 'toplantı'.length);
+        getSelection()!.removeAllRanges();
+        getSelection()!.addRange(r);
+        return;
+      }
+    });
+    await owner.locator('.ern-toolbar').getByRole('button', { name: 'Yorum', exact: true }).click();
+    await owner.getByTestId('comment-composer').locator('[contenteditable="true"]').click();
+    await owner.keyboard.type('Toplantı tarihini netleştirelim.');
+    await owner.keyboard.press('Enter');
+    const mark = owner.getByTestId('editor-body').locator('.bn-thread-mark', { hasText: 'toplantı' }).first();
+    await expect(mark).toBeVisible({ timeout: 10_000 });
+    const inlineThread = (await mark.getAttribute('data-bn-thread-id'))!;
+    const threads = `/api/pages/${commentsPage}/threads`;
+    await apiIn(member, 'POST', `${threads}/${inlineThread}/comments`, { comment: { body: commentBody('Perşembe uygun mu?') } });
+    const opened = await apiIn<{ thread: { comments: { id: string }[] } }>(owner, 'GET', `${threads}/${inlineThread}`);
+    await apiIn(member, 'POST', `${threads}/${inlineThread}/comments/${opened.thread.comments[0]!.id}/reactions`, { emoji: '👍' });
+    const commentBlocks = JSON.parse((await apiIn<{ content: string }>(owner, 'GET', `/api/pages/${commentsPage}/content?format=json`)).content) as { id: string; type: string }[];
+    const imageBlock = commentBlocks.find((b) => b.type === 'image')!.id;
+    await apiIn(owner, 'POST', threads, { initialComment: { body: commentBody('Bu görsel kapakta kullanılsın.') }, metadata: { anchor: 'block', block: imageBlock } });
+    const commentsScratch = await page({ kind: 'page', id: commentsRoot }, COMMENT_TITLES.scratch);
+    await write(commentsScratch, 'Çözülecek cümle burada duruyor.');
+    commentsPages[cell.id] = commentsPage;
+    commentsScratches[cell.id] = commentsScratch;
+  }
+  await owner.goto('/');
+  await apiIn(owner, 'PUT', `/api/pages/${commentsRoot}/share`, { principal: GUEST.email, level: 'view' });
+  // Search (Plan 6 Task 2): a teamspace page and a private one whose bodies hold "bütçe kararı"; the
+  // screens wait until the room has written both bodies back to the search index.
+  const meetingNotes = await page({ kind: 'teamspace', id: genel }, TITLES.meetingNotes, '🗒️');
+  await write(meetingNotes, 'Bu toplantıda bütçe kararı alındı.');
+  const secretPlan = await page(priv, TITLES.secretPlan);
+  await write(secretPlan, 'Bütçe kararı gizli ayrıntı içeriyor.');
+  const found = () => apiIn<{ results: { id: string }[] }>(owner, 'POST', '/api/search', { q: 'butce karari' }).then((r) => r.results.map((x) => x.id));
+  await expect.poll(found, { timeout: 20_000 }).toEqual(expect.arrayContaining([meetingNotes, secretPlan]));
+  // Plan 6 Task 5: the cells' comment pages show bubbles at every size ("Yalnız simge"), so their
+  // screens keep the floating thread and the block badge; the comments panel, the discussion and the
+  // margin get pages of their own, and a database row has a thread on its Durum.
+  for (const id of [...Object.values(commentsPages), ...Object.values(commentsScratches)]) await apiIn(owner, 'PATCH', `/api/pages/${id}`, { comments_inline: 'minimal' });
   /** A text comment on `word` of the line showing `line`, made in the editor; its thread id. */
   const commentInEditor = async (pageId: string, line: string, word: string, text: string) => {
     await owner.goto(`/p/${pageId}`);
@@ -831,9 +869,27 @@ test('seed the sweep workspace', async ({ browser }) => {
   await apiIn(member, 'POST', rowThreads, { initialComment: { body: commentBody('Bu görevi cuma bitirelim.') }, metadata: { anchor: 'page' } });
   const dbs = await seedDatabases(owner, genel, priv, memberId);
   const inline = await seedInline(owner, genel, closed, dbs.tasks);
+  // The Inbox (Plan 6 Task 7): what the seed's shares and assignments sent the member goes to the
+  // archive (inbox-archive); then the member gets exactly a mention, a reply, an assignment and a
+  // share (inbox-items, newest first: share, assignment, reply, mention). The owner's Inbox ends
+  // empty (inbox-empty). Every step leaves pages, rows and shares as they were.
+  await apiIn(member, 'POST', '/api/inbox/archive', { scope: 'all', archived: true });
+  const words = (t: string) => ({ type: 'text', text: t, styles: {} });
+  const thread = (who: import('@playwright/test').Page, content: unknown[]) =>
+    apiIn<{ id: string }>(who, 'POST', `/api/pages/${plan}/threads`, { initialComment: { body: [{ type: 'paragraph', content }] }, metadata: { anchor: 'page' } }).then((r) => r.id);
+  await thread(owner, [words('Sprint planını gözden geçirir misin '), { type: 'mention', props: { kind: 'user', id: memberId, label: MEMBER.name, date: '' } }, words('?')]);
+  const asked = await thread(member, [words('Haftalık toplantı perşembe mi?')]);
+  await apiIn(owner, 'POST', `/api/pages/${plan}/threads/${asked}/comments`, { comment: { body: [{ type: 'paragraph', content: [words('Evet, perşembe 14.00’te.')] }] } });
+  const sorumlu = dbs.taskProps.Sorumlu!;
+  await apiIn(owner, 'PATCH', `/api/pages/${dbs.taskRow}/properties`, { values: { [sorumlu]: [] } });
+  await apiIn(owner, 'PATCH', `/api/pages/${dbs.taskRow}/properties`, { values: { [sorumlu]: [memberId] } });
+  await apiIn(owner, 'DELETE', `/api/pages/${shared}/share/u:${memberId}`);
+  await apiIn(owner, 'PUT', `/api/pages/${shared}/share`, { principal: `u:${memberId}`, level: 'comment' });
+  await expect.poll(() => apiIn<{ unread: number }>(member, 'GET', '/api/inbox/count').then((r) => r.unread)).toBe(4);
+  await apiIn(owner, 'POST', '/api/inbox/archive', { scope: 'all', archived: true });
   const seed: Seed = {
-    clientId, redirect: REDIRECT, genel, closed, tree, child, plan, long, privatePage, shared, editor, locked, allBlocks, menus, media, history, historyEmpty, buttonPage, commentsPage, commentsScratch,
-    commentsPanel, commentsOrphan, commentsDb, commentsRow, commentsDurum, ...dbs, ...inline,
+    clientId, redirect: REDIRECT, genel, closed, tree, child, plan, long, privatePage, shared, editor, locked, allBlocks, menus, media, history, historyEmpty, trashedPage, trashedChild, buttonPage, commentsRoot, commentsPages, commentsScratches,
+    backlinkTarget, backlinkSource, meetingNotes, secretPlan, commentsPanel, commentsOrphan, commentsDb, commentsRow, commentsDurum, ...dbs, ...inline,
   };
   writeFileSync(SEED_FILE, JSON.stringify(seed, null, 2));
   await Promise.all([ctx.close(), memberCtx.close(), guestCtx.close()]);
