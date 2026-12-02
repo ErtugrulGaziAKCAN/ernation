@@ -31,9 +31,17 @@ jobs:
         env:
           ELECTRON_SKIP_BINARY_DOWNLOAD: '1'
       - run: npm test --prefix desktop
-  e2e:
+  # e2e in 4 shards, each on its own runner with its own fresh local D1 (e2e/serve.mjs). Every shard runs the
+  # setup chain shell → … → signup in full and a quarter of the editor and database files, whole files at a
+  # time (playwright.config.ts). `e2e` below is the required check: it passes only when every shard passed.
+  e2e-shard:
+    name: e2e (${{ matrix.shard }}/4)
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -43,18 +51,37 @@ jobs:
       - run: npm ci
       - run: npx playwright install --with-deps chromium
       # wrangler dev + a fresh local D1 + a throwaway bootstrap secret (e2e/serve.mjs).
-      - run: npm run e2e
+      - run: npm run e2e -- --shard=${{ matrix.shard }}/4
       - uses: actions/upload-artifact@v4
         if: failure()
         with:
-          name: e2e-report
+          name: e2e-report-${{ matrix.shard }}
           path: |
             e2e/.report
             e2e/.results
           retention-days: 7
-  sweep:
+  e2e:
+    needs: e2e-shard
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Every e2e shard passed
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: |
+          echo "$NEEDS" | jq -r 'to_entries[] | "\(.key): \(.value.result)"'
+          echo "$NEEDS" | jq -e 'all(.[]; .result == "success")' > /dev/null
+  # The app-wide UI sweep (e2e/sweep), reduced on every push: every screen × light/dark × tr/en at 1440×900.
+  # 4 shards, each on its own runner with its own seeded local D1: every cell, every 4th screen (SWEEP_SLICE).
+  # The full matrix (three sizes) runs nightly: .github/workflows/sweep-nightly.yml.
+  sweep-shard:
+    name: sweep (${{ matrix.slice }}/4)
     runs-on: ubuntu-latest
     timeout-minutes: 50
+    strategy:
+      fail-fast: false
+      matrix:
+        slice: [1, 2, 3, 4]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -63,11 +90,48 @@ jobs:
           cache: npm
       - run: npm ci
       - run: npx playwright install --with-deps chromium
-      # The app-wide UI sweep (e2e/sweep), reduced on every push: every screen × light/dark × tr/en at 1440×900.
-      # The full matrix (three sizes, 5.2 min at 46 screens) runs nightly: .github/workflows/sweep-nightly.yml.
       - run: npm run sweep
         env:
           SWEEP_MATRIX: reduced
+          SWEEP_SLICE: ${{ matrix.slice }}/4
+      # This shard's summary page, failing screenshots and raw results (`sweep` merges every shard's), and
+      # Playwright's error context of a failed test (the seed's among them).
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: ui-sweep-${{ matrix.slice }}
+          path: |
+            e2e/.sweep/index.html
+            e2e/.sweep/failures
+            e2e/.sweep/results
+            e2e/.results-sweep
+          retention-days: 7
+  # The required check: one summary page of every screen and cell from all shards (merge.spec.ts proves they
+  # swept each exactly once), and it passes only when every shard passed.
+  sweep:
+    needs: sweep-shard
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+      - run: npm ci
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: ui-sweep-*
+          path: sweep-parts
+      - name: Merge the shards' results into one summary
+        run: |
+          mkdir -p e2e/.sweep/results e2e/.sweep/shots
+          find sweep-parts -path '*/results/*.json' -exec cp {} e2e/.sweep/results/ \;
+          find sweep-parts -path '*/failures/*' -type f -exec cp {} e2e/.sweep/shots/ \;
+          npm run sweep
+        env:
+          SWEEP_MATRIX: reduced
+          SWEEP_MERGE: '1'
       # The summary page (pass/fail per screen, cell and check), the failing screenshots and the raw results.
       - uses: actions/upload-artifact@v4
         if: always()
@@ -78,6 +142,13 @@ jobs:
             e2e/.sweep/failures
             e2e/.sweep/results
           retention-days: 7
+      - name: Every sweep shard passed
+        if: always()
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: |
+          echo "$NEEDS" | jq -r 'to_entries[] | "\(.key): \(.value.result)"'
+          echo "$NEEDS" | jq -e 'all(.[]; .result == "success")' > /dev/null
   secrets:
     runs-on: ubuntu-latest
     steps:
