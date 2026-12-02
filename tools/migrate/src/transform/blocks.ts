@@ -352,32 +352,60 @@ class Walk {
 }
 
 /**
- * Where a comment anchored to a Notion block of this page can point (review I1): `kept` holds every
- * block id of the output; `moved` maps a Notion block that did not survive to the kept block that
- * stands for it — a table row to its table (the room anchors a table cell's comment to the table
- * block, P6-R73; an import has no text position, so it takes the block anchor), an unwrapped
- * container (column, column list, synced block, legacy template) to its nearest kept ancestor.
- * Any other block that did not survive (dropped media, a `drop` override) has no stand-in.
+ * Where a comment anchored to a Notion block of this page can point (review I1, re-review R1-I1).
+ * The room anchors a thread only to a `blockContainer` (thread-ops.ts `blockElement`); a column
+ * list and a column are layout elements, never one. `kept` holds every regular block id of the
+ * output (layout blocks left out); `moved` maps a Notion block that is not a regular output block
+ * to the regular block that stands for it:
+ * - a table row → its table (the room anchors a table cell's comment to the table block, P6-R73;
+ *   an import has no text position, so it takes the block anchor) — `via: 'table'`;
+ * - an unwrapped container (column, column list, synced block, legacy template) → its nearest
+ *   output ancestor — `via: 'parent'`;
+ * - a column list or column of the output, or a container whose nearest output ancestor is one →
+ *   the first regular block inside that column (a list's first column) — `via: 'column'`.
+ * Any other block that did not survive (dropped media, a `drop` override), or a container with no
+ * stand-in, has no entry: its comment goes to the page.
  */
-export type BlockAnchors = { kept: ReadonlySet<string>; moved: ReadonlyMap<string, { block: string; via: 'table' | 'parent' }> };
+export type BlockAnchors = { kept: ReadonlySet<string>; moved: ReadonlyMap<string, { block: string; via: 'table' | 'parent' | 'column' }> };
 
 const UNWRAPPED: ReadonlySet<string> = new Set(['column', 'column_list', 'synced_block', 'template']);
+const isLayout = (b: Block) => b.type === 'column' || b.type === 'columnList';
+
+/** The first regular block inside a layout block, in document order, or null. */
+function firstRegular(b: Block): string | null {
+  for (const c of b.children) {
+    if (!isLayout(c)) return c.id;
+    const inner = firstRegular(c);
+    if (inner) return inner;
+  }
+  return null;
+}
 
 function anchorsOf(tree: readonly NotionBlockTree[], blocks: Block[]): BlockAnchors {
-  const kept = new Set<string>();
-  const collect = (list: Block[]) => list.forEach((b) => (kept.add(b.id), collect(b.children)));
+  const out = new Map<string, Block>();
+  const collect = (list: Block[]) => list.forEach((b) => (out.set(b.id, b), collect(b.children)));
   collect(blocks);
-  const moved = new Map<string, { block: string; via: 'table' | 'parent' }>();
+  const kept = new Set([...out.values()].filter((b) => !isLayout(b)).map((b) => b.id));
+  const moved = new Map<string, { block: string; via: 'table' | 'parent' | 'column' }>();
+  /** The stand-in for output block `id`: itself when regular, else the first regular block of its column. */
+  const standIn = (id: string, via: 'table' | 'parent') => {
+    const b = out.get(id)!;
+    if (!isLayout(b)) return { block: id, via };
+    const first = firstRegular(b);
+    return first ? { block: first, via: 'column' as const } : null;
+  };
   const visit = (list: readonly NotionBlockTree[], up: string[], parent: NotionBlockTree | null) => {
     for (const b of list) {
       const id = b.id.toLowerCase();
-      if (!kept.has(id)) {
-        if (b.type === 'table_row' && parent?.type === 'table' && kept.has(parent.id.toLowerCase())) moved.set(id, { block: parent.id.toLowerCase(), via: 'table' });
-        else if (UNWRAPPED.has(b.type)) {
-          const near = [...up].reverse().find((a) => kept.has(a));
-          if (near) moved.set(id, { block: near, via: 'parent' });
-        }
+      let to: { block: string; via: 'table' | 'parent' | 'column' } | null = null;
+      if (kept.has(id)) to = null;
+      else if (out.has(id)) to = standIn(id, 'parent');
+      else if (b.type === 'table_row' && parent?.type === 'table' && kept.has(parent.id.toLowerCase())) to = { block: parent.id.toLowerCase(), via: 'table' };
+      else if (UNWRAPPED.has(b.type)) {
+        const near = [...up].reverse().find((a) => out.has(a));
+        to = near ? standIn(near, 'parent') : null;
       }
+      if (to) moved.set(id, to);
       visit(b.children, [...up, id], b);
     }
   };

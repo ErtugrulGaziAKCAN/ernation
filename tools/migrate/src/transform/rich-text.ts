@@ -8,7 +8,7 @@ import { isUnsafeLink, parseRef, utcMinute, type InlineContent, type Mention, ty
  * The report keys these transforms emit, each with its report kind. Every key is one of Task 8's
  * REPORT_KEYS (F32): api_unavailable and phase2 keys are `unsupported`, dropped keys `dropped`,
  * mapped keys `mapped`; a Notion button is `manual` (the user rebuilds it, F49). The keys after
- * `linked_view:cut` are new in Task 9's fix round (review I1, I2, M4, M9): Task 8's REPORT_KEYS
+ * `linked_view:cut` are new in Task 9's fix rounds (review I1, I2, M4, M9; re-review R1-I1): Task 8's REPORT_KEYS
  * gains them with the class written here.
  */
 export const REPORT_KINDS = {
@@ -37,6 +37,7 @@ export const REPORT_KINDS = {
   'link:unsafe': 'dropped',
   'comment:anchor_table': 'mapped',
   'comment:anchor_parent': 'mapped',
+  'comment:anchor_column': 'mapped',
   'comment:anchor_page': 'dropped',
   'comment:time_invalid': 'mapped',
 } as const;
