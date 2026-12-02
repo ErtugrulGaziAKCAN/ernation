@@ -1,11 +1,13 @@
 import { env, runInDurableObject, SELF } from 'cloudflare:test';
-import { TEMPLATE_ME, TEMPLATE_TODAY, type Level } from '@ernation/shared';
+import { readBlocks, TEMPLATE_ME, TEMPLATE_TODAY, writeBlocks, type Block, type Level } from '@ernation/shared';
 import { beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import type { Workspace } from '../src/databases/workspace-do';
 import type { Env } from '../src/env';
 import { dbHelpers, json, ops as dbOps, pid, query, refusal, rows as dbRows } from './db-helpers';
 import { ok as mcpOk, refused as mcpRefused } from './mcp-helpers';
 import { bootstrapOwner, countingDb, createTeamspace, insertPage, mintToken, newUser, ORIGIN, send, type Who } from './helpers';
+import type { PageRoom } from '../src/rooms/page-room';
+import { connectRoom, until, type RoomClient } from './room-client';
 
 // Database templates (Plan 6 Task 8, parity §2.15): a template is a row page of its database with
 // `template = 1`. "Yeni" makes a row from the view's default (else the database's); every row
@@ -239,6 +241,11 @@ describe('templates are no rows (F10)', () => {
     expect(grouped.groups!.some((g) => g.count > 0 && g.key === (schema.properties.find((p) => p.id === etiket)!.config as any).options[1].id)).toBe(false);
     const chart = await query(ali, db, { group_by: { property: etiket }, max_groups: 200 });
     expect(chart.groups!.reduce((n, g) => n + g.count, 0)).toBe(2);
+    // A form view (review M8): its query lists no template, and a submission sees none (a relation answer is a row id).
+    const form = (await json(await send('PATCH', `/api/databases/${db}/views`, ali, { ops: [{ op: 'add', view: { type: 'form', name: 'Form' } }] }))).views.at(-1).id as string;
+    expect((await query(ali, db, { view_id: form })).total).toBe(2);
+    expect((await send('POST', `/api/databases/${db}/forms/${form}/responses`, ali, { answers: { title: 'Formdan' } })).status).toBe(201);
+    expect((await query(ali, db, { view_id: form })).rows.map((r: { id: string }) => r.id)).not.toContain(tpl);
     // A calendar's window.
     const cal = await query(ali, db, { range: { property: gun, from: '2026-12-01', to: '2026-12-31' } });
     expect(cal.rows.map((r: { id: string }) => r.id)).toEqual([r1!.id]);
@@ -251,7 +258,7 @@ describe('templates are no rows (F10)', () => {
     expect(lres.status, await lres.clone().text()).toBe(201);
     const link = (await json(lres)).link as { id: string; views: { id: string }[] };
     const linked = await query(ali, db, { link: link.id, view_id: link.views[0]!.id });
-    expect(linked.total).toBe(2);
+    expect(linked.total).toBe(3);
     // Moves anchored on a template, and a template moved, are refused like unknown rows.
     expect((await send('POST', `/api/databases/${db}/rows/move`, ali, { moves: [{ id: r1!.id, after: tpl }] })).status).toBe(400);
     expect((await send('POST', `/api/databases/${db}/rows/move`, ali, { moves: [{ id: tpl, after: null }] })).status).toBe(404);
@@ -526,12 +533,13 @@ describe('budgets (F12)', () => {
     const h = await measure(heavy);
     // Measured (spec §12): a body-only use is 4 D1 calls (the database's read, the template's flags,
     // createRows' read and write), 57 rows read and 11 written (the row with its FTS and index
-    // entries, the database's version, the change row); one sub-page adds a call (its read, each
-    // page's rank where the walk reaches it), 87 read and 21 written (the sub-page and its change row).
-    expect([l.ok, l.calls, h.ok, h.calls]).toEqual([true, 4, true, 5]);
+    // entries, the database's version, the change row); one sub-page adds two calls (its read, each
+    // page's rank where the walk reaches it; the linked views and inline databases of what is
+    // copied, P6-R65 I5), 91 read and 21 written (the sub-page and its change row).
+    expect([l.ok, l.calls, h.ok, h.calls]).toEqual([true, 4, true, 6]);
     expect(l.read).toBeLessThanOrEqual(70);
     expect(l.written).toBeLessThanOrEqual(15);
-    expect(h.read).toBeLessThanOrEqual(110);
+    expect(h.read).toBeLessThanOrEqual(115);
     expect(h.written).toBeLessThanOrEqual(25);
   });
 });
@@ -593,4 +601,175 @@ describe('sharing, rights and sessions', () => {
 
   // F20: Task 6's assignment notifications are not in this branch's base; the test lands with them.
   it.todo('createFromTemplate with Sorumlu = the member notifies the member (assigned); Sorumlu = @me notifies nobody (the actor); writeTemplateValues notifies nobody');
+});
+
+describe('fix round 1 (P6-R65)', () => {
+  const roomText = (pageId: string) =>
+    runInDurableObject(e.PAGE_ROOM.get(e.PAGE_ROOM.idFromName(pageId)), (inst: PageRoom) => JSON.stringify(readBlocks(inst.document)));
+  const typeIn = (c: RoomClient, text: string) => {
+    const p: Block = { id: crypto.randomUUID(), type: 'paragraph', props: {}, content: [{ type: 'text', text, styles: {} }], children: [] };
+    writeBlocks(c.doc, [p], 'append');
+  };
+
+  it("I1: a template's body needs edit and the web session: an edit_content member's room is read-only, a token is refused", async () => {
+    const { id: db } = await newDb('Gövde hakları', [], [[bea, 'edit_content'], [can, 'edit']]);
+    const tpl = await newTemplate(db, { title: 'Korunan' });
+    // edit_content: the room takes nothing from them; edit does.
+    const b = await connectRoom(tpl, { cookie: bea.cookie });
+    await b.synced;
+    typeIn(b, 'Üyenin satırı');
+    await b.roundTrip();
+    const c = await connectRoom(tpl, { cookie: can.cookie });
+    await c.synced;
+    typeIn(c, 'Düzenleyicinin satırı');
+    await until(async () => (await roomText(tpl)).includes('Düzenleyicinin satırı'), 3000, 'the edit write');
+    expect(await roomText(tpl)).not.toContain('Üyenin satırı');
+    b.close();
+    c.close();
+    // An access token with edit is read-only in the room, and refused on the REST content write.
+    const token = await mintToken(ali);
+    const t = await connectRoom(tpl, { token });
+    await t.synced;
+    typeIn(t, 'Anahtarın satırı');
+    await t.roundTrip();
+    expect(await roomText(tpl)).not.toContain('Anahtarın satırı');
+    t.close();
+    const auth = { authorization: `Bearer ${token}` };
+    expect(await refusal(await send('PUT', `/api/pages/${tpl}/content`, null, { mode: 'replace', markdown: 'ajan' }, auth))).toEqual({ status: 403, code: 'account_session_required' });
+    expect(await refusal(await send('PUT', `/api/pages/${tpl}/content`, bea, { mode: 'replace', markdown: 'üye' }))).toEqual({ status: 403, code: 'forbidden' });
+    // Its title, trash and restore follow the same rule (review M4).
+    expect(await refusal(await send('PATCH', `/api/pages/${tpl}`, null, { title: 'Ajanın adı' }, auth))).toEqual({ status: 403, code: 'account_session_required' });
+    expect((await pageRow(tpl)).title).toBe('Korunan');
+    expect(await refusal(await send('DELETE', `/api/pages/${tpl}`, null, undefined, auth))).toEqual({ status: 403, code: 'account_session_required' });
+    // An ordinary row of the same database stays edit_content's.
+    const [row] = await rows(db, [{ title: 'Sıradan' }]);
+    expect((await send('PUT', `/api/pages/${row!.id}/content`, bea, { mode: 'replace', markdown: 'üye yazdı' })).status).toBe(200);
+  });
+
+  it("I2: a template a type change left stale never writes its old value into a row", async () => {
+    const { id: db, schema } = await newDb('Bayat şablon', [SELECT, { name: 'Puan', type: 'number' }]);
+    const [etiket, puan] = [pid(schema, 'Etiket'), pid(schema, 'Puan')];
+    const tpl = await newTemplate(db, { title: 'Eski' });
+    await setValues(tpl, { [etiket]: { name: 'Mavi' }, [puan]: 5 });
+    // A restore can leave the template's value of another type; written straight to D1 here.
+    const stale = { [etiket]: 'yok-boyle-secenek', [puan]: 'beş' };
+    await e.DB.prepare('UPDATE pages SET props = ?2 WHERE id = ?1').bind(tpl, JSON.stringify(stale)).run();
+    await runInDurableObject(ws(), (inst: Workspace) => void inst.cache.evict(db));
+    const row = await made(db, { template: tpl });
+    expect(await propsOf(row.id)).toEqual({});
+    // A change_type too: number → text converts the template like a row, and a row from it gets text.
+    await setValues(tpl, { [puan]: 7 });
+    await ops(db, [{ op: 'change_type', id: puan, type: 'rich_text' }]);
+    const after = await made(db, { template: tpl });
+    expect(after.values[puan]).toEqual([{ type: 'text', text: '7', styles: {} }]);
+    // apply-template takes only values the schema takes too.
+    await e.DB.prepare('UPDATE pages SET props = ?2 WHERE id = ?1').bind(tpl, JSON.stringify({ [etiket]: 'yok-boyle-secenek' })).run();
+    await runInDurableObject(ws(), (inst: Workspace) => void inst.cache.evict(db));
+    const [empty] = await rows(db, [{ title: '' }]);
+    expect((await send('POST', `/api/pages/${empty!.id}/apply-template`, ali, { template: tpl, tz: TZ })).status).toBe(200);
+    expect((await propsOf(empty!.id))[etiket]).toBeUndefined();
+  });
+
+  it('I3: writeTemplateValues adds no option to a locked database', async () => {
+    const { id: db, schema } = await newDb('Kilitli şablonlar', [SELECT]);
+    const etiket = pid(schema, 'Etiket');
+    const tpl = await newTemplate(db, { title: 'Kilitli' });
+    expect((await send('PATCH', `/api/pages/${db}`, ali, { locked: true })).status).toBe(200);
+    expect(await refusal(await send('PATCH', `/api/pages/${tpl}/properties`, ali, { values: { [etiket]: { name: 'Yepyeni' } } }))).toEqual({ status: 409, code: 'page_locked' });
+    const s = (await json(await send('GET', `/api/databases/${db}`, ali))).database.schema;
+    expect(s.properties.find((p: { id: string }) => p.id === etiket).config.options.map((o: { name: string }) => o.name)).toEqual(['Kırmızı', 'Mavi']);
+    // An existing option is still written.
+    expect((await send('PATCH', `/api/pages/${tpl}/properties`, ali, { values: { [etiket]: { name: 'Mavi' } } })).status).toBe(200);
+    // And a locked database takes no new template (review M4).
+    expect(await refusal(await send('POST', `/api/databases/${db}/templates`, ali, {}))).toEqual({ status: 409, code: 'page_locked' });
+  });
+
+  it('I4: apply-template needs the template to be visible: a hidden one answers as a missing one', async () => {
+    const { id: db } = await newDb('Gizli şablonlar');
+    const tpl = await newTemplate(db, { title: 'Gizli' });
+    await body(tpl, 'Gizli gövde');
+    // bea gets one row of the database on its own, edit_content, and nothing of the database.
+    const [row] = await rows(db, [{ title: '' }]);
+    await e.DB.batch([
+      e.DB.prepare(`UPDATE pages SET acl_id = 'c:' || id, perm_custom = 1 WHERE id = ?1`).bind(row!.id),
+      e.DB.prepare('INSERT INTO acl_grants (acl_id, principal, level) VALUES (?, ?, ?)').bind(`c:${row!.id}`, `u:${bea.id}`, 'edit_content'),
+    ]);
+    await runInDurableObject(ws(), (inst: Workspace) => void inst.cache.evict(db));
+    const hidden = await refusal(await send('POST', `/api/pages/${row!.id}/apply-template`, bea, { template: tpl, tz: TZ }));
+    const missing = await refusal(await send('POST', `/api/pages/${row!.id}/apply-template`, bea, { template: crypto.randomUUID(), tz: TZ }));
+    expect(hidden).toEqual({ status: 404, code: 'template_not_found' });
+    expect(missing).toEqual(hidden);
+    expect((await pageRow(row!.id)).content_md ?? '').not.toContain('Gizli gövde');
+  });
+
+  async function inlineDb(parent: string, title: string) {
+    const res = await send('POST', '/api/databases', ali, { parent: { kind: 'page', id: parent }, title, inline: true, properties: [{ name: 'Adet', type: 'number' }], subpage_block: false });
+    expect(res.status, await res.clone().text()).toBe(201);
+    const out = await json(res);
+    return { id: out.page.id as string, adet: pid(out.database.schema, 'Adet') };
+  }
+
+  it("I5: a template's inline database is copied with its databases row, views and rows", async () => {
+    const { id: db } = await newDb('Satır içi şablon');
+    const tpl = await newTemplate(db, { title: 'Toplantı notu' });
+    const inner = await inlineDb(tpl, 'Aksiyonlar');
+    await rows(inner.id, [{ title: 'İlk aksiyon', values: { [inner.adet]: 2 } }]);
+    const row = await made(db, { template: tpl });
+    const copies = (await childrenOf(row.id)).filter((p) => p.kind === 'database');
+    expect(copies).toHaveLength(1);
+    const copy = copies[0].id as string;
+    expect(copy).not.toBe(inner.id);
+    const read = await json(await send('GET', `/api/databases/${copy}`, ali));
+    expect(read.database.views.length).toBeGreaterThan(0);
+    expect(read.database.inline).toBe(true);
+    const q = await query(ali, copy);
+    expect(q.rows.map((r: { title: string; values: Record<string, unknown> }) => [r.title, r.values[inner.adet]])).toEqual([['İlk aksiyon', 2]]);
+    // The original's rows are untouched, and the copy takes new rows.
+    expect((await query(ali, inner.id)).total).toBe(1);
+    expect((await rows(copy, [{ title: 'Yeni aksiyon' }])).length).toBe(1);
+  });
+
+  it('I5: a row duplicate copies its inline database with its databases row', async () => {
+    const { id: db } = await newDb('Satır içi çoğaltma');
+    const [row] = await rows(db, [{ title: 'Asıl satır' }]);
+    const inner = await inlineDb(row!.id, 'Alt tablo');
+    await rows(inner.id, [{ title: 'Alt satır', values: { [inner.adet]: 9 } }]);
+    const res = await send('POST', `/api/databases/${db}/rows/${row!.id}/duplicate`, ali, {});
+    expect(res.status, await res.clone().text()).toBe(201);
+    const dup = (await json(res)).page.id as string;
+    const copies = (await childrenOf(dup)).filter((p) => p.kind === 'database');
+    expect(copies).toHaveLength(1);
+    const q = await query(ali, copies[0].id);
+    expect(q.rows.map((r: { title: string; values: Record<string, unknown> }) => [r.title, r.values[inner.adet]])).toEqual([['Alt satır', 9]]);
+  });
+
+  it('M1: a type change drops a template\'s tokens instead of turning them into text or options', async () => {
+    const { id: db, schema } = await newDb('Belirteç dönüşümü', [{ name: 'Sorumlu', type: 'people' }, { name: 'Tarih', type: 'date' }]);
+    const [sorumlu, tarih] = [pid(schema, 'Sorumlu'), pid(schema, 'Tarih')];
+    const tpl = await newTemplate(db);
+    await setValues(tpl, { [sorumlu]: [TEMPLATE_ME, ali.id], [tarih]: { start: TEMPLATE_TODAY, end: null, tz: null } });
+    await ops(db, [{ op: 'change_type', id: tarih, type: 'rich_text' }, { op: 'change_type', id: sorumlu, type: 'rich_text' }]);
+    const props = await propsOf(tpl);
+    expect(props[tarih]).toBeUndefined();
+    expect(JSON.stringify(props[sorumlu] ?? '')).not.toContain('@me');
+    // Into options: no option named after a token.
+    const tpl2 = await newTemplate(db);
+    const s2 = await ops(db, [{ op: 'add', property: { name: 'Gün', type: 'date' } }]);
+    await setValues(tpl2, { [pid(s2, 'Gün')]: { start: TEMPLATE_TODAY, end: null, tz: null } });
+    const out = await ops(db, [{ op: 'change_type', id: pid(s2, 'Gün'), type: 'select' }]);
+    expect((out.properties.find((p) => p.id === pid(s2, 'Gün'))!.config as { options: { name: string }[] }).options.map((o) => o.name)).toEqual([]);
+  });
+
+  it('M7: an image-cover template is no duplicate per use', async () => {
+    const { id: db } = await newDb('Kapaklı şablon');
+    const tpl = await newTemplate(db, { title: 'Kapaklı' });
+    const up = await SELF.fetch(`${ORIGIN}/api/files?page=${tpl}&name=k.png`, { method: 'POST', headers: { cookie: ali.cookie, 'content-type': 'image/png' }, body: new Uint8Array([137, 80, 78, 71, 9]) });
+    const file = ((await up.json()) as { file: { id: string } }).file;
+    expect((await send('PATCH', `/api/pages/${tpl}`, ali, { cover: `file:${tpl}/${file.id}` })).status).toBe(200);
+    await runInDurableObject(ws(), (inst: Workspace) => void inst.cache.evict(db));
+    const row = await made(db, { template: tpl });
+    expect((await pageRow(row.id)).cover).toMatch(new RegExp(`^file:${row.id}/`));
+    const logged = await runInDurableObject(ws(), (_i: Workspace, state) => state.storage.sql.exec('SELECT rows FROM duplicate_log').toArray());
+    expect(logged).toEqual([]);
+  });
 });

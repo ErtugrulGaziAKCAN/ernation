@@ -16,4 +16,5 @@ export {
   TEMPLATE_ME,
   TEMPLATE_NOW,
   TEMPLATE_TODAY,
+  usableTemplateValues,
 } from './templates';

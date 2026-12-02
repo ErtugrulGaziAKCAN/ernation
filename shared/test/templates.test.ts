@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { normalizeTemplateValue, resolveTemplateValues, runQuery, TEMPLATE_ME, TEMPLATE_NOW, TEMPLATE_TODAY, type QueryRow, type Schema, type ValueCtx } from '../src';
+import { normalizeTemplateValue, resolveTemplateValues, runQuery, usableTemplateValues, TEMPLATE_ME, TEMPLATE_NOW, TEMPLATE_TODAY, type QueryRow, type Schema, type ValueCtx } from '../src';
 import { PROPS, USERS } from './fixtures/database';
 
 // Database templates (Plan 6 Task 8): tokens a template's values may hold, and what they become
@@ -63,5 +63,23 @@ describe('runQuery and templates (F10)', () => {
     const r = runQuery(s, [row('a', 1), row('t', 100, true), row('b', 2)], {}, ctx, { calculations: { [PROPS.number.id]: 'sum' } });
     expect(r.entries.map((e) => e.row.id)).toEqual(['a', 'b']);
     expect(r.calculations).toEqual({ [PROPS.number.id]: { t: 'number', v: 3 } });
+  });
+});
+
+describe('usableTemplateValues (P6-R65 I2)', () => {
+  it('keeps values the current schema takes and drops wrong-typed ones and unknown options', () => {
+    const s: Schema = { properties: [PROPS.title, PROPS.number, PROPS.select, PROPS.multi_select, PROPS.people, PROPS.date], sub_items: null };
+    const opts = (PROPS.multi_select.config as { options: { id: string }[] }).options.map((o) => o.id);
+    const sel = (PROPS.select.config as { options: { id: string }[] }).options[0]!.id;
+    const out = usableTemplateValues(s, {
+      [PROPS.number.id]: 'beş',
+      [PROPS.select.id]: 'yok-boyle',
+      [PROPS.multi_select.id]: [opts[0], 'yok-boyle'],
+      [PROPS.people.id]: [ME],
+      [PROPS.date.id]: { start: '2026-12-01', end: null, tz: null },
+      silinmis: 'eski',
+    });
+    expect(out).toEqual({ [PROPS.multi_select.id]: [opts[0]], [PROPS.people.id]: [ME], [PROPS.date.id]: { start: '2026-12-01', end: null, tz: null } });
+    expect(usableTemplateValues(s, { [PROPS.select.id]: sel, [PROPS.number.id]: 3 })).toEqual({ [PROPS.select.id]: sel, [PROPS.number.id]: 3 });
   });
 });

@@ -569,6 +569,87 @@ export function subPagesStatement(d1: D1Database, by: Caller, rows: string[], ma
   ).bind(JSON.stringify(rows), by.id, max + 1);
 }
 
+/**
+ * The pages under copied rows or a copied template (`pages`, read by subPagesStatement or
+ * templatePagesStatement; `map` holds every copied id) as one write batch copies them (P6-R65 I5):
+ * sub-pages, and an inline database among them with its `databases` row (schema with self
+ * relations on the copy, views, layout, unique-id counter) and its rows' values (copyValues:
+ * relations to the copied database point at the copied rows, others keep the rows the caller sees,
+ * `files` addresses at the copies), and the linked views of every copied body (`hosts`: the copied
+ * rows or template, which are not in `pages`) with new ids for rewriteBody. One read batch (the
+ * copied databases' schemas, the related rows the caller sees, the linked views), none when there
+ * is nothing to read. `files` notes the rows' `files` values here, before its rows are read.
+ */
+export async function planSubtreeCopy(d1: D1Database, by: Caller, pages: SubRow[], map: ReadonlyMap<string, string>, files: FileCopies, hosts: string[]) {
+  const dbIds = pages.filter((p) => p.kind === 'database').map((p) => p.id);
+  for (const p of pages) if (p.kind === 'row') files.noteFilesValues(map.get(p.id)!, parseValues(p.props));
+  const external = new Set<string>();
+  for (const p of pages) if (p.kind === 'row' && p.props) for (const m of p.props.matchAll(new RegExp(UUID_RE, 'g'))) if (!map.has(m[0])) external.add(m[0]);
+  const linkHosts = [...hosts, ...pages.filter((p) => p.kind !== 'database').map((p) => p.id)];
+  const reads = [
+    ...(dbIds.length ? [d1.prepare(`SELECT page_id, schema FROM databases WHERE page_id IN (SELECT value FROM json_each(?1))`).bind(JSON.stringify(dbIds))] : []),
+    ...(external.size
+      ? [d1.prepare(`SELECT p.id FROM pages p WHERE p.id IN (SELECT value FROM json_each(?1)) AND p.trashed_at IS NULL AND p.kind = 'row' AND p.template = 0 AND ${rankOnPageSql('p', '?2')} > 0`)
+          .bind(JSON.stringify([...external]), by.id)]
+      : []),
+    d1.prepare(`SELECT id, host_id, database_id, length(CAST(views AS BLOB)) AS bytes FROM linked_views WHERE host_id IN (SELECT value FROM json_each(?1)) AND deleted_at IS NULL`)
+      .bind(JSON.stringify(linkHosts)),
+  ];
+  const res = await d1.batch(reads);
+  let at = 0;
+  const schemas = new Map(dbIds.length ? ((res[at++]?.results ?? []) as { page_id: string; schema: string }[]).map((r) => [r.page_id, JSON.parse(r.schema) as Schema]) : []);
+  const seen = new Set(external.size ? ((res[at++]?.results ?? []) as { id: string }[]).map((r) => r.id) : []);
+  const links = (res[at]?.results ?? []) as { id: string; host_id: string; database_id: string; bytes: number }[];
+  const linkMap = new Map(links.map((l) => [l.id, crypto.randomUUID()]));
+  const copies = dbIds.map((id) => ({ from: id, id: map.get(id)!, schema: copySchema(schemas.get(id) ?? { properties: [], sub_items: null }, id, map.get(id)!) }));
+  return {
+    linkMap,
+    /** The copied databases (their formulas and rollups are computed by the DO after the write). */
+    databases: copies.map((c) => ({ id: c.id, schema: c.schema })),
+    /** Bytes the linked views' settings add (they count with the bodies, F16). */
+    linkBytes: links.reduce((n, l) => n + l.bytes, 0),
+    /** The batch's statements under `mark` (built once the files are read: icons, covers and values point at their copies). */
+    statements(mark: string, now: number): D1PreparedStatement[] {
+      const entries: [string, Record<string, unknown>][] = pages.map((p) => {
+        const to = map.get(p.id)!;
+        const e: Record<string, unknown> = { id: to, parent: map.get(p.parent_id) };
+        e.acl = p.perm_custom ? `c:${to}` : p.acl_id.startsWith('c:') && map.has(p.acl_id.slice(2)) ? `c:${map.get(p.acl_id.slice(2))}` : p.acl_id;
+        const icon = files.ref(to, p.icon);
+        if (icon) e.icon = icon;
+        const cover = files.ref(to, p.cover);
+        if (cover) e.cover = cover;
+        if (p.kind === 'row') {
+          const schema = schemas.get(p.parent_id);
+          e.props = JSON.stringify(schema ? copyValues(schema, parseValues(p.props), p.parent_id, map, (id) => seen.has(id), (url) => files.url(to, url)) : {});
+        }
+        return [p.id, e];
+      });
+      const out = [...chunks(entries)].map((chunk) => d1.prepare(copyPagesSql(mark)).bind(chunk, by.id, now));
+      for (const chunk of chunks(copies.map((c) => [c.from, { id: c.id, schema: JSON.stringify(c.schema) }] as [string, unknown]))) {
+        out.push(
+          d1.prepare(
+            `INSERT INTO databases (page_id, schema, views, next_unique_id, uid_prefix, version, synced, inline, layout, views_version)
+             SELECT j.value ->> '$.id', j.value ->> '$.schema', s.views, s.next_unique_id, NULL, 1, '{}', s.inline, s.layout, s.views_version
+             FROM json_each(?1) j JOIN databases s ON s.page_id = j.key WHERE ${mark}`,
+          ).bind(chunk),
+        );
+      }
+      const list = links.map((l) => [l.id, { id: linkMap.get(l.id)!, host: map.get(l.host_id)!, ...(map.has(l.database_id) ? { db: map.get(l.database_id) } : {}) }] as [string, unknown]);
+      for (const chunk of chunks(list)) {
+        out.push(
+          d1.prepare(
+            `INSERT INTO linked_views (id, host_id, block_id, database_id, views, version, created_by, created_at, edited_at)
+             SELECT j.value ->> '$.id', j.value ->> '$.host', l.block_id, COALESCE(j.value ->> '$.db', l.database_id), l.views, 0, ?2, ?3, ?3
+             FROM json_each(?1) j JOIN linked_views l ON l.id = j.key WHERE ${mark}`,
+          ).bind(chunk, by.id, now),
+        );
+      }
+      return out;
+    },
+  };
+}
+export type SubtreeCopy = Awaited<ReturnType<typeof planSubtreeCopy>>;
+
 /** Rows' body flags (as SubRow's): whether a copy must rewrite them, and their size. */
 export function bodyFlagsStatement(d1: D1Database, ids: string[]): D1PreparedStatement {
   return d1.prepare(`SELECT p.id, ${REWRITE_SQL('p')} AS rewrite, ${BODY_SQL} FROM pages p WHERE p.id IN (SELECT value FROM json_each(?1))`).bind(JSON.stringify(ids));

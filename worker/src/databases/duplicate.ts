@@ -6,11 +6,11 @@ import { room } from '../rooms/page-room';
 import {
   bodyFlagsStatement,
   copyFiles,
-  copyPagesSql,
   FileCopies,
   fileRowStatements,
   filesFitSql,
   placeCopies,
+  planSubtreeCopy,
   removeCopies,
   rewriteAfter,
   rewriteBody,
@@ -24,7 +24,6 @@ import {
 import { isRow, parentItemOf, type CachedRow, type DbCache } from './cache';
 import { ok, refuse, type DbResult } from './result';
 import { aclRanksStatement, commit, complete, prefetchMirrors, ranksOf, read, reconcileSets, stageMirrors, type RowsCtx, type Txn } from './rows';
-import { chunks } from './schema-ops';
 import type { Caller } from './stub';
 
 // A database row's duplicate and the sub-item operations (Plan 4 Task 9; parity "Alt öğe
@@ -91,7 +90,7 @@ export async function duplicateRow(
   by: Caller,
   rowId: string,
   opts: { dbId?: string; limits: DuplicateLimits; stats?: DuplicateStats },
-): Promise<DbResult<{ page: string; db: string; incomplete: boolean }>> {
+): Promise<DbResult<{ page: string; db: string; incomplete: boolean; databases: string[] }>> {
   const { d1, store } = ctx;
   if (!UUID.test(rowId)) return refuse(404, 'page_not_found');
   const cached = store.findRow(rowId);
@@ -153,6 +152,9 @@ export async function duplicateRow(
     files.noteRef(map.get(p.id)!, p.icon);
     files.noteRef(map.get(p.id)!, p.cover);
   }
+  // Sub-pages, inline databases with their rows and `databases` rows, the copied bodies' linked views (P6-R65 I5).
+  const below = await planSubtreeCopy(d1, by, pages, map, files, rows);
+  if (bodyBytes + below.linkBytes > limits.bodyBytes) return refuse(413, 'duplicate_too_large', { max: limits.maxPages });
   const rewrite = [
     ...rows.filter((id) => flags.get(id)?.rewrite).map((id) => ({ id, bytes: flags.get(id)!.json_bytes })),
     ...pages.filter((p) => p.rewrite).map((p) => ({ id: p.id, bytes: p.json_bytes })),
@@ -197,17 +199,6 @@ export async function duplicateRow(
   const known = await prefetchMirrors(ctx, txn, relations.flatMap((r) => r.changes.flatMap((c) => c.after)));
   for (const r of relations) if (r.changes.length) await stageMirrors(ctx, txn, r.id, r.changes, known);
 
-  // The pages under the rows, copied D1-side after them.
-  const entries: [string, Record<string, unknown>][] = pages.map((p) => {
-    const to = map.get(p.id)!;
-    const e: Record<string, unknown> = { id: to, parent: map.get(p.parent_id) };
-    e.acl = p.perm_custom ? `c:${to}` : p.acl_id.startsWith('c:') && map.has(p.acl_id.slice(2)) ? `c:${map.get(p.acl_id.slice(2))}` : p.acl_id;
-    const icon = files.ref(to, p.icon);
-    if (icon) e.icon = icon;
-    const cover = files.ref(to, p.cover);
-    if (cover) e.cover = cover;
-    return [p.id, e];
-  });
   const placed = placeCopies(files.list(), shards, limits.streamedFiles);
   if (!placed) return refuse(413, 'storage_full');
   const newPages = [...map.values()];
@@ -220,7 +211,8 @@ export async function duplicateRow(
     AND ${filesFitSql(placed)}`;
   const custom = Object.fromEntries([...rows.filter((id) => db.rows.get(id)!.acl_id === `c:${id}`), ...pages.filter((p) => p.perm_custom).map((p) => p.id)].map((id) => [id, map.get(id)!]));
   txn.extra = (mark) => [
-    ...[...chunks(entries)].map((chunk) => d1.prepare(copyPagesSql(mark)).bind(chunk, by.id, now)),
+    // The pages under the rows, copied D1-side after them.
+    ...below.statements(mark, now),
     ...(Object.keys(custom).length
       ? [d1.prepare(`INSERT INTO acl_grants (acl_id, principal, level) SELECT 'c:' || j.value, g.principal, g.level FROM json_each(?1) j JOIN acl_grants g ON g.acl_id = 'c:' || j.key WHERE ${mark}`).bind(JSON.stringify(custom))]
       : []),
@@ -243,8 +235,15 @@ export async function duplicateRow(
     return out;
   }
   // Written: the bodies that name copied children or files follow, chunked (P4-R73 I3).
-  const rewritten = await rewriteAfter(d1, rewrite.map((x) => ({ ...x, to: map.get(x.id)! })), (to, json) => rewriteBody(json, map, (url) => files.url(to, url)), limits.readBytes, opts.stats);
-  return ok({ page: out.value.pages[0] ?? 'null', db: dbId, incomplete: !rewritten });
+  for (const d of below.databases) store.setTargets(d.id, d.schema);
+  const rewritten = await rewriteAfter(
+    d1,
+    rewrite.map((x) => ({ ...x, to: map.get(x.id)! })),
+    (to, json) => rewriteBody(json, map, (url) => files.url(to, url), below.linkMap),
+    limits.readBytes,
+    opts.stats,
+  );
+  return ok({ page: out.value.pages[0] ?? 'null', db: dbId, incomplete: !rewritten, databases: below.databases.map((d) => d.id) });
 }
 
 /**

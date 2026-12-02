@@ -7,6 +7,7 @@
 import { dayKey, todayIn, wallOfInstant } from './dates';
 import { utcMinute } from './display';
 import { isObj } from './schema';
+import { READ_ONLY_TYPES } from './types';
 import type { PropertyDef, Schema } from './types';
 import { normalizeValue, type ValueCtx, type ValueResult } from './values';
 
@@ -86,3 +87,33 @@ export function isTemplateToken(v: unknown): boolean {
   return TOKENS.has(v);
 }
 
+
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+
+/**
+ * A used template's values (tokens resolved) as a row may hold them under the current schema
+ * (P6-R65 I2): each stored property's value goes through `normalizeValue` for the property as it is
+ * now, and one that fails is left out, so a template made stale by a type change or a restore never
+ * writes a wrong-typed value or an unknown option into a row (the template keeps what it holds).
+ * A multi-select keeps the options that still exist. People keep any well-formed id (a preset is
+ * kept as a duplicate keeps it); relations are cut to visible rows by the writer. Keys of no
+ * stored property (deleted ones, computed and automatic types, the title) are left out.
+ */
+export function usableTemplateValues(schema: Schema, values: Record<string, unknown>): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  const ctx: ValueCtx = { newId: () => '', isUser: (id) => UUID.test(id) };
+  for (const p of schema.properties) {
+    if (p.type === 'title' || READ_ONLY_TYPES.has(p.type) || !Object.hasOwn(values, p.id)) continue;
+    let v = values[p.id];
+    if (p.type === 'multi_select' && Array.isArray(v)) {
+      const known = new Set(p.config.options.map((o) => o.id));
+      v = v.filter((id) => typeof id === 'string' && known.has(id));
+      if ((v as unknown[]).length === 0) continue;
+    }
+    // A stored option is its id: never a new option here (an id the schema lacks fails).
+    if (typeof v === 'object' && v !== null && !Array.isArray(v) && (p.type === 'select' || p.type === 'multi_select')) continue;
+    const r = normalizeValue(p, v, ctx);
+    if (r.ok && r.value !== null && r.value !== undefined && !r.newOptions) out[p.id] = r.value;
+  }
+  return out;
+}

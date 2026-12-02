@@ -24,6 +24,9 @@ import {
   type Schema,
   type StatusConfig,
   isObj,
+  TEMPLATE_ME,
+  TEMPLATE_NOW,
+  TEMPLATE_TODAY,
 } from '@ernation/shared';
 import { myAclsSql, pageAccess, rankOf, rankOnPageSql, UUID } from '../acl/acl';
 import { listableUserSql } from '../users/routes';
@@ -1127,7 +1130,14 @@ function convertRows(ctx: Ctx, from: PropertyDef, to: PropertyDef): void {
   const cctx: ConvertCtx = { newId: randomId, users, optionsByName, titles: ctx.titles, tz: ctx.tz };
   const created: Option[] = [];
   for (const r of ctx.rows.values()) {
-    const c = convertValue(from, to, sourceValue(from, r), cctx);
+    // A template's tokens ("Ben", "Bugün", "Şimdi") mean nothing in another type: they are dropped,
+    // never turned into text or a new option (Plan 6 Task 8, review M1).
+    let source = sourceValue(from, r);
+    if (r.template) {
+      if (from.type === 'people' && Array.isArray(source)) source = source.filter((x) => x !== TEMPLATE_ME);
+      else if (from.type === 'date' && isObj(source) && (source.start === TEMPLATE_TODAY || source.start === TEMPLATE_NOW)) source = undefined;
+    }
+    const c = convertValue(from, to, source, cctx);
     if (!c.ok) stop(c.code);
     if (c.newOptions) created.push(...c.newOptions);
     if (c.value === null || c.value === undefined) delete r.props[from.id];

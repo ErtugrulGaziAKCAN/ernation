@@ -17,6 +17,7 @@ import {
   type Schema,
   type ValueResult,
   isObj,
+  usableTemplateValues,
 } from '@ernation/shared';
 import { myAclsSql, rankOf, rankOnPageSql, UUID } from '../acl/acl';
 import { insertChangesSql, type Writer } from '../changes';
@@ -362,14 +363,15 @@ export function reconcileSets(store: DbCacheStore, computer: Computer, ensured: 
     if (!ensured.fresh.has(id)) {
       if (read && read.size > 0) changed.set(id, read);
     } else if (computer.hasComputed([id])) {
-      const past = [...db.rows.values()].filter((r) => r.dbv > db.synced.self).map((r) => r.id);
+      const past = [...db.rows.values()].filter((r) => isRow(r) && r.dbv > db.synced.self).map((r) => r.id);
       if (past.length > 0) changed.set(id, new Set(past));
     }
     if (!computer.hasComputed([id])) continue;
     const forward = store.forward(id);
     const justRead = ensured.fresh.has(id) || [...forward].some((t) => ensured.fresh.has(t));
     const behind = [...forward].some((t) => (store.get(t)?.version ?? 0) > (db.synced.targets[t] ?? -1));
-    if (justRead && behind) stale.set(id, new Set(db.rows.keys()));
+    // Templates are never recomputed (review M2).
+    if (justRead && behind) stale.set(id, new Set([...db.rows.values()].filter(isRow).map((r) => r.id)));
   }
   return { changed, stale };
 }
@@ -715,9 +717,9 @@ export type RowSeed = {
 
 /** A seed's values with each relation preset cut to the rows the writer can see, and the relation changes those leave on a new row. */
 function seedValues(schema: Schema, seed: RowSeed, refs: Refs, written: ReadonlySet<string>) {
-  // Only the stored values of properties the schema still has (a deleted one's stays in the template's props, read nowhere).
-  const stored = new Set(schema.properties.filter((p) => !READ_ONLY_TYPES.has(p.type) && p.type !== 'title').map((p) => p.id));
-  const values = Object.fromEntries(Object.entries(seed.values).filter(([k]) => stored.has(k)));
+  // Only values the current schema takes (P6-R65 I2): a template a type change or a restore made
+  // stale keeps what it holds, but a row never gets a wrong-typed value or an unknown option.
+  const values = usableTemplateValues(schema, seed.values);
   const relations: { prop: PropertyDef; before: string[]; after: string[] }[] = [];
   for (const p of schema.properties) {
     if (p.type !== 'relation' || !Object.hasOwn(values, p.id)) continue;
@@ -1073,7 +1075,7 @@ export async function reconcile(ctx: RowsCtx, dbIds: string[], by: Writer, opts:
 export async function catchUp(ctx: RowsCtx, ensured: Ensured, comp: Set<string>, by: Writer, all: string[] = []): Promise<void> {
   const { store } = ctx;
   const { changed, stale } = reconcileSets(store, ctx.computer, ensured, comp);
-  for (const id of all) if (store.get(id)) changed.set(id, new Set(store.get(id)!.rows.keys()));
+  for (const id of all) if (store.get(id)) changed.set(id, new Set([...store.get(id)!.rows.values()].filter(isRow).map((r) => r.id)));
   if (changed.size === 0 && stale.size === 0) return;
   await commit(ctx, { by, now: Date.now(), guard: '1', subject: '', staged: new Map(), schemas: new Map(), uid: new Map() }, changed, stale, comp);
 }

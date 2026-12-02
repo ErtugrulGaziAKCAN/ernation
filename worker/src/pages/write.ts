@@ -1,7 +1,7 @@
-import { betweenRandom, COVER_COLORS, COVER_GRADIENT_COUNT, ICON_COLORS, isPositionKey, MAX_POSITION_KEY, MAX_TITLE, normalizeForSearch, TEMPLATE_MAX_SUBPAGES, type Level } from '@ernation/shared';
+import { atLeast, betweenRandom, COVER_COLORS, COVER_GRADIENT_COUNT, ICON_COLORS, isPositionKey, MAX_POSITION_KEY, MAX_TITLE, normalizeForSearch, TEMPLATE_MAX_SUBPAGES, type Level } from '@ernation/shared';
 import { cleanLabel, fail } from '../auth/http';
 import type { ErrorCode } from '@ernation/shared';
-import type { AuthUser } from '../auth/session';
+import { isAgent, type AuthUser } from '../auth/session';
 import {
   checkLevel, hasFullSql, pageAccess, rankOf, rankOnPageSql, teamspaceRankSql, UUID, type PageAccess,
 } from '../acl/acl';
@@ -161,6 +161,17 @@ const pageDetailSelect = (db: D1Database, id: string, uid: string) =>
   db.prepare(`SELECT ${pageDetailJson('p', rankOnPageSql('p', '?2'), '?2')} AS j FROM pages p WHERE p.id = ?1`).bind(id, uid);
 
 const pageBody = (r: D1Result | undefined) => `{"page":${(r?.results[0] as { j: string } | undefined)?.j ?? 'null'}}`;
+
+/**
+ * A database template's own columns and body (Plan 6 Task 8, P6-R65 I1, F26) are the database's to
+ * change: `edit` on it (403 forbidden below) and the web session (403 account_session_required for
+ * an access token or an AI connection). Any other page passes.
+ */
+export function requireTemplateWrite(me: AuthUser, access: PageAccess): void {
+  if (!access.page.template) return;
+  if (!atLeast(access.level, 'edit')) fail(403, 'forbidden');
+  if (isAgent(me)) fail(403, 'account_session_required');
+}
 
 /** The page must be live and the caller at `need`: 404 when invisible or trashed, 403 when below. */
 export function requireLive(access: PageAccess | null, need: Level): PageAccess {
@@ -418,8 +429,10 @@ export async function patchPage(
   // A database's lock needs full access (Plan 5 Task 9, P5-R71): it freezes the schema and views
   // `edit` may otherwise change. Pages and rows keep Plan 3's rule (`edit` locks them).
   const lockRule = body.locked !== undefined ? ` AND (pages.kind <> 'database' OR ${rankOnPageSql('pages', '?2')} >= ${FULL})` : '';
+  // A database template's page needs the web session (P6-R65, F26): an agent's write never lands on one.
+  const templateRule = isAgent(me) ? ' AND pages.template = 0' : '';
   const guard = `pages.id = ?1 AND pages.trashed_at IS NULL AND ${rankOnPageSql('pages', '?2')} >= ${EDIT}
-    AND (pages.locked = 0 OR ${touches && !unlocking ? 0 : 1})${lockRule}`;
+    AND (pages.locked = 0 OR ${touches && !unlocking ? 0 : 1})${lockRule}${templateRule}`;
   const update = prep(db, `UPDATE pages SET ${sets.join(', ')}, edited_by = ?2, edited_at = ?3 WHERE ${guard}`, params);
   const { access, extra } = await pageAccess(
     db,
@@ -435,7 +448,9 @@ export async function patchPage(
       ]
       : [update, pageDetailSelect(db, id, me.id)],
   );
-  const { page, level } = requireLive(access, 'edit');
+  const checked = requireLive(access, 'edit');
+  requireTemplateWrite(me, checked);
+  const { page, level } = checked;
   if (body.locked !== undefined && page.kind === 'database' && level !== 'full') fail(403, 'forbidden');
   if (page.locked && touches && !unlocking) fail(409, 'page_locked');
   if (!wrote(extra[logged ? 1 : 0])) fail(409, 'page_conflict');
@@ -516,6 +531,7 @@ export async function trashPage(db: D1Database, me: AuthUser, id: string, env?: 
     bumpSeqUnlessRow(db, id),
   ]);
   const checked = requireLive(access, access?.page.kind === 'row' ? 'edit_content' : 'full');
+  requireTemplateWrite(me, checked);
   checkRowLock(checked);
   if (checked.page.kind === 'row') {
     if (!env) throw new Error('trashPage: a row needs env');
@@ -567,6 +583,7 @@ export async function restorePage(
     bumpSeqUnlessRow(db, id),
   ]);
   const checked = checkLevel(access, access?.page.kind === 'row' ? 'edit_content' : 'full');
+  requireTemplateWrite(me, checked);
   const { page } = checked;
   if (page.trashed_at === null) return { ok: true };
   checkRowLock(checked);

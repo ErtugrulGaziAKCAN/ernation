@@ -593,8 +593,10 @@ export class Workspace extends DurableObject {
       const r = await copyPages(ctx, this.env as unknown as Env, by, rootId, { ...opts, limits: this.duplicateLimits, stats });
       if ('row' in r) {
         const out = await duplicateRow(ctx, this.env as unknown as Env, by, rootId, { limits: this.duplicateLimits, stats });
+        // Inline databases copied with the rows: their formulas and rollups follow (P6-R65 I5).
+        if (out.ok) await this.recomputeAfter(ctx, out.value.databases, by, true);
         if (out.ok) this.noteDuplicate(by, (stats.rowsWritten = written()));
-        await this.afterWrite(ctx, by);
+        await this.afterWrite(ctx, by, out.ok ? out.value.databases : []);
         return out.ok ? ok(`{"page":${out.value.page},"parent":${JSON.stringify({ kind: 'database', id: out.value.db })}${incomplete(out.value.incomplete)}}`) : out;
       }
       if (!r.ok) return r;
@@ -614,8 +616,9 @@ export class Workspace extends DurableObject {
       const stats: DuplicateStats = { bodiesRead: [] };
       this.lastDuplicate = stats;
       const r = await duplicateRow(ctx, this.env as unknown as Env, by, rowId, { dbId, limits: this.duplicateLimits, stats });
+      if (r.ok) await this.recomputeAfter(ctx, r.value.databases, by, true);
       if (r.ok) this.noteDuplicate(by, (stats.rowsWritten = written()));
-      await this.afterWrite(ctx, by);
+      await this.afterWrite(ctx, by, r.ok ? r.value.databases : []);
       return r.ok ? ok(`{"page":${r.value.page}${incomplete(r.value.incomplete)}}`) : r;
     });
   }
@@ -644,8 +647,9 @@ export class Workspace extends DurableObject {
       const { ctx, written } = this.countingCtx();
       const opts = this.copyOpts(by);
       const r = await createTemplate(ctx, this.env as unknown as Env, by, dbId, input, opts);
+      if (r.ok) await this.recomputeAfter(ctx, r.value.databases, by, true);
       if (r.ok && r.value.counted) this.noteDuplicate(by, (opts.stats.rowsWritten = written()));
-      await this.afterWrite(ctx, by);
+      await this.afterWrite(ctx, by, r.ok ? r.value.databases : []);
       return r.ok ? ok(r.value.text) : r;
     });
   }
@@ -676,10 +680,12 @@ export class Workspace extends DurableObject {
       const { ctx, written } = this.countingCtx();
       const opts = this.copyOpts(by);
       const r = await createFromTemplate(ctx, this.env as unknown as Env, by, dbId, input, opts);
+      // Inline databases copied with the template's sub-pages: their formulas follow (P6-R65 I5).
+      if (r.ok) await this.recomputeAfter(ctx, r.value.databases, by, true);
       if (r.ok && r.value.counted) this.noteDuplicate(by, (opts.stats.rowsWritten = written()));
       this.cache.trim(this.cache.component([dbId]));
       this.announce(ctx);
-      await this.noteWrites(ctx, by);
+      await this.noteWrites(ctx, by, r.ok ? r.value.databases : []);
       return r.ok ? ok(r.value.text) : r;
     });
   }
@@ -690,8 +696,9 @@ export class Workspace extends DurableObject {
       const { ctx, written } = this.countingCtx();
       const opts = this.copyOpts(by);
       const r = await applyTemplate(ctx, this.env as unknown as Env, by, rowId, input, opts);
+      if (r.ok) await this.recomputeAfter(ctx, r.value.databases, by, true);
       if (r.ok && r.value.counted) this.noteDuplicate(by, (opts.stats.rowsWritten = written()));
-      await this.afterWrite(ctx, by);
+      await this.afterWrite(ctx, by, r.ok ? r.value.databases : []);
       return r.ok ? ok(r.value.text) : r;
     });
   }
@@ -811,7 +818,8 @@ export class Workspace extends DurableObject {
         session && !opts.agent
           ? writeTemplateValues(ctx, by, rowId, values, opts.ifUnchangedSince === undefined ? {} : { ifUnchangedSince: opts.ifUnchangedSince })
           : Promise.resolve(refuse(403, 'account_session_required'));
-      const r = await writeValues(ctx, by, rowId, values, { ...rest, template });
+      // A template the cache knows goes straight to its writer: one read, not two (review M3).
+      const r = this.cache.findRow(rowId)?.row.template ? await template() : await writeValues(ctx, by, rowId, values, { ...rest, template });
       const db = this.cache.findRow(rowId)?.db.id;
       this.cache.trim(db ? this.cache.component([db]) : new Set());
       this.announce(ctx);

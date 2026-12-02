@@ -6,6 +6,7 @@ import {
   normalizeTemplateValue,
   randomId,
   resolveTemplateValues,
+  usableTemplateValues,
   TEMPLATE_MAX,
   TEMPLATE_MAX_SUBPAGES,
   type Block,
@@ -17,7 +18,7 @@ import type { Env } from '../env';
 import {
   bodyFlagsStatement,
   copyFiles,
-  copyPagesSql,
+  planSubtreeCopy,
   FileCopies,
   fileRowStatements,
   filesFitSql,
@@ -51,13 +52,13 @@ import {
   refStatements,
   refsOf,
   SchemaDraft,
+  schemaLock,
   stageMirrors,
   stop,
   type Refs,
   type RowsCtx,
   type Txn,
 } from './rows';
-import { chunks } from './schema-ops';
 import type { Caller } from './stub';
 
 // Database templates (Plan 6 Task 8, parity §2.15; spec §4), inside the Workspace DO's lock. A
@@ -124,18 +125,25 @@ export function listTemplates(ctx: RowsCtx, by: Caller, dbId: string): Promise<D
 /**
  * What copying template `tpl` onto page `to` (a new row, a new template, or an empty row the
  * template is applied to) takes: its values, icon and cover with file addresses pointing at the
- * copies, and when it has sub-pages or files (`heavy`, F12), the files already copied to the Files
- * objects, the batch's statements and guard for its sub-pages and file rows, then `finish` (the
- * copied bodies follow, P4-R73 I3) or `abort` (the copies made are deleted).
+ * copies, and when it has sub-pages, files or linked views (`heavy`), the files already copied to
+ * the Files objects, the batch's statements and guard for its sub-pages (inline databases with
+ * their `databases` row and views, P6-R65 I5), linked views and file rows, then `finish` (the copied
+ * bodies follow, P4-R73 I3) or `abort` (the copies made are deleted). `counted`: the use is one
+ * duplicate (F12): it copies sub-pages or files other than the template's own icon and cover
+ * (two small files every row of an image-cover template would otherwise count for, review M7).
  */
 type CopyPlan = {
   heavy: boolean;
+  counted: boolean;
   values: Record<string, unknown>;
   icon: string | null;
   cover: string | null;
   /** Page id map: the template → `to`, its sub-pages → their copies. */
   map: Map<string, string>;
   files: FileCopies;
+  /** Inline databases copied with the sub-pages (the DO computes their formulas after the write). */
+  databases: string[];
+  linkMap: Map<string, string>;
   extra?: (mark: string) => D1PreparedStatement[];
   guard?: string;
   finish(): Promise<boolean>;
@@ -145,11 +153,13 @@ type CopyPlan = {
 type CopyOpts = {
   limits: DuplicateLimits;
   stats?: DuplicateStats;
-  /** The duplicate budget's refusal for the person (asked only when the copy is heavy). */
+  /** The duplicate budget's refusal for the person (asked only when the copy counts). */
   budget(): DbResult<never> | null;
   /** The template's own body is rewritten into `to` after the write (a new page); false when the caller writes it (an applied template). */
   rewriteRoot: boolean;
 };
+
+const FILE_REF = /^file:[0-9a-f-]{36}\/([0-9a-f-]{36})$/;
 
 async function planCopy(ctx: RowsCtx, env: Env, by: Caller, tpl: CachedRow, to: string, opts: CopyOpts): Promise<CopyPlan> {
   const { d1 } = ctx;
@@ -175,6 +185,9 @@ async function planCopy(ctx: RowsCtx, env: Env, by: Caller, tpl: CachedRow, to: 
     files.noteRef(map.get(p.id)!, p.icon);
     files.noteRef(map.get(p.id)!, p.cover);
   }
+  // Sub-pages, inline databases and linked views (P6-R65 I5): read only when the template has
+  // sub-pages or a body that names a page, a database or a file (`rewrite`).
+  const below = pages.length > 0 || flags.rewrite ? await planSubtreeCopy(d1, by, pages, map, files, [tpl.id]) : null;
   const rewrite = [
     ...(flags.rewrite ? [{ id: tpl.id, bytes: flags.json_bytes }] : []),
     ...pages.filter((p) => p.rewrite).map((p) => ({ id: p.id, bytes: p.json_bytes })),
@@ -188,38 +201,38 @@ async function planCopy(ctx: RowsCtx, env: Env, by: Caller, tpl: CachedRow, to: 
       ? v.map((f) => (isObj(f) && typeof f.name === 'string' && typeof f.url === 'string' ? { ...f, url: fileUrl(f.url) ?? f.url } : f))
       : v;
   }
-  const base = { values, icon: files.ref(to, tpl.icon) ?? tpl.icon, cover: files.ref(to, tpl.cover ?? null) ?? tpl.cover ?? null, map, files };
-  const heavy = pages.length > 0 || files.list().length > 0;
-  if (!heavy) return { ...base, heavy, finish: async () => true, abort: async () => {} };
+  const linkMap = below?.linkMap ?? new Map<string, string>();
+  const base = {
+    values, icon: files.ref(to, tpl.icon) ?? tpl.icon, cover: files.ref(to, tpl.cover ?? null) ?? tpl.cover ?? null, map, files, linkMap,
+    databases: below?.databases.map((d) => d.id) ?? [],
+  };
+  const list = files.list();
+  const heavy = pages.length > 0 || list.length > 0 || linkMap.size > 0;
+  if (!heavy) return { ...base, heavy, counted: false, finish: async () => true, abort: async () => {} };
+  const own = new Set([tpl.icon, tpl.cover ?? null].flatMap((r) => (r ? (FILE_REF.exec(r)?.[1] ?? []) : [])));
+  const counted = pages.length > 0 || list.some((c) => c.page !== to || !own.has(c.from));
 
   // A use that copies sub-pages or files counts as a duplicate (F12): refused past the person's budget.
-  const limited = opts.budget();
-  if (limited) return stop(limited as ReturnType<typeof refuse>);
-  if (flags.body_bytes + pages.reduce((n, p) => n + p.body_bytes, 0) > limits.bodyBytes) return stop(refuse(413, 'duplicate_too_large', { max: limits.maxPages }));
-  const placed = placeCopies(files.list(), (shardsRes?.results ?? []) as { shard: number; bytes: number; full_bytes: number | null }[], limits.streamedFiles);
+  if (counted) {
+    const limited = opts.budget();
+    if (limited) return stop(limited as ReturnType<typeof refuse>);
+  }
+  if (flags.body_bytes + pages.reduce((n, p) => n + p.body_bytes, 0) + (below?.linkBytes ?? 0) > limits.bodyBytes) return stop(refuse(413, 'duplicate_too_large', { max: limits.maxPages }));
+  const placed = placeCopies(list, (shardsRes?.results ?? []) as { shard: number; bytes: number; full_bytes: number | null }[], limits.streamedFiles);
   if (!placed) return stop(refuse(413, 'storage_full'));
   const newPages = pages.map((p) => map.get(p.id)!);
   const copied = [...newPages, ...(placed.some((c) => c.page === to) ? [to] : [])];
   if ((await copyFiles(env, d1, placed, copied)) === 'storage_full') return stop(refuse(413, 'storage_full'));
-  // The sub-pages, copied D1-side under the copy (as a row's duplicate copies them).
-  const entries: [string, Record<string, unknown>][] = pages.map((p) => {
-    const id = map.get(p.id)!;
-    const e: Record<string, unknown> = { id, parent: map.get(p.parent_id) };
-    e.acl = p.perm_custom ? `c:${id}` : p.acl_id.startsWith('c:') && map.has(p.acl_id.slice(2)) ? `c:${map.get(p.acl_id.slice(2))}` : p.acl_id;
-    const icon = files.ref(id, p.icon);
-    if (icon) e.icon = icon;
-    const cover = files.ref(id, p.cover);
-    if (cover) e.cover = cover;
-    return [p.id, e];
-  });
   const custom = Object.fromEntries(pages.filter((p) => p.perm_custom).map((p) => [p.id, map.get(p.id)!]));
   const now = Date.now();
   return {
     ...base,
     heavy,
+    counted,
     guard: filesFitSql(placed),
     extra: (mark) => [
-      ...[...chunks(entries)].map((chunk) => d1.prepare(copyPagesSql(mark)).bind(chunk, by.id, now)),
+      // The sub-pages, copied D1-side under the copy (as a row's duplicate copies them).
+      ...(below?.statements(mark, now) ?? []),
       ...(Object.keys(custom).length
         ? [d1.prepare(`INSERT INTO acl_grants (acl_id, principal, level) SELECT 'c:' || j.value, g.principal, g.level FROM json_each(?1) j JOIN acl_grants g ON g.acl_id = 'c:' || j.key WHERE ${mark}`).bind(JSON.stringify(custom))]
         : []),
@@ -228,17 +241,22 @@ async function planCopy(ctx: RowsCtx, env: Env, by: Caller, tpl: CachedRow, to: 
         ? [d1.prepare(insertChangesSql(`SELECT p.id AS page_id, 'create' AS kind, p.acl_id, ?2 AS actor_id, ?3 AS at FROM pages p WHERE p.id IN (SELECT value FROM json_each(?1))`, by)).bind(JSON.stringify(newPages), by.id, now)]
         : []),
     ],
-    finish: () =>
-      rewriteAfter(
+    finish: async () => {
+      for (const d of below?.databases ?? []) ctx.store.setTargets(d.id, d.schema);
+      return rewriteAfter(
         d1,
         rewrite.filter((x) => opts.rewriteRoot || x.id !== tpl.id).map((x) => ({ ...x, to: map.get(x.id)! })),
-        (dest, json) => rewriteBody(json, map, (url) => files.url(dest, url)),
+        (dest, json) => rewriteBody(json, map, (url) => files.url(dest, url), linkMap),
         limits.readBytes,
         opts.stats,
-      ),
+      );
+    },
     abort: () => removeCopies(env, placed.map((c) => c.shard), copied),
   };
 }
+
+/** What a template write answers, and for the DO whether it counted as a duplicate and which inline databases it copied. */
+type TemplateWrite = { text: string; counted: boolean; databases: string[] };
 
 /** Runs `write` with a plan's copies; the copies made go when it refuses or throws. */
 async function withCopies<T>(plan: CopyPlan, write: () => Promise<DbResult<T>>): Promise<DbResult<T>> {
@@ -266,12 +284,14 @@ const databaseGuard = (min: number) =>
  * TEMPLATE_MAX templates (400 template_limit). Answers `{ template: { id, title, icon, position } }`
  * and whether the copy counted.
  */
-export function createTemplate(ctx: RowsCtx, env: Env, by: Caller, dbId: string, input: unknown, opts: Omit<CopyOpts, 'rewriteRoot'>): Promise<DbResult<{ text: string; counted: boolean }>> {
+export function createTemplate(ctx: RowsCtx, env: Env, by: Caller, dbId: string, input: unknown, opts: Omit<CopyOpts, 'rewriteRoot'>): Promise<DbResult<TemplateWrite>> {
   return catching(async () => {
     if (!isObj(input)) return refuse(400, 'invalid_request');
     if (input.title !== undefined && typeof input.title !== 'string') return refuse(400, 'invalid_title');
     if (input.from !== undefined && (typeof input.from !== 'string' || !UUID.test(input.from))) return refuse(404, 'template_not_found');
-    const { ensured, full, db } = await databaseFor(ctx, by, dbId, EDIT);
+    const { access, ensured, full, db } = await databaseFor(ctx, by, dbId, EDIT);
+    // Templates are the database's structure, as its defaults are: a locked database takes none (review M4).
+    if (access.locked) return refuse(409, 'page_locked');
     const list = templatesOf(db);
     if (list.length >= TEMPLATE_MAX) return refuse(400, 'template_limit', { max: TEMPLATE_MAX });
     const source = input.from === undefined ? null : liveTemplate(db, input.from);
@@ -307,7 +327,7 @@ export function createTemplate(ctx: RowsCtx, env: Env, by: Caller, dbId: string,
     // A template is in no version (F10): its write leaves none due.
     ctx.wrote?.delete(dbId);
     if (plan) await plan.finish();
-    return ok({ text: JSON.stringify({ template: templateOut(row) }), counted: plan?.heavy ?? false });
+    return ok({ text: JSON.stringify({ template: templateOut(row) }), counted: plan?.counted ?? false, databases: plan?.databases ?? [] });
   });
 }
 
@@ -332,13 +352,16 @@ function useInput(raw: unknown): UseInput {
  * its values the template's with tokens resolved for the caller in `tz`, `values` written over
  * them. Answers createRows' `{ rows: [RowOut] }`, and whether the use counted as a duplicate.
  */
-export function createFromTemplate(ctx: RowsCtx, env: Env, by: Caller, dbId: string, raw: unknown, opts: Omit<CopyOpts, 'rewriteRoot'>): Promise<DbResult<{ text: string; counted: boolean }>> {
+export function createFromTemplate(ctx: RowsCtx, env: Env, by: Caller, dbId: string, raw: unknown, opts: Omit<CopyOpts, 'rewriteRoot'>): Promise<DbResult<TemplateWrite>> {
   return catching(async () => {
     if (!UUID.test(dbId)) return refuse(404, 'page_not_found');
     const input = useInput(raw);
     const rowInput = { values: input.values, ...(input.after !== undefined ? { after: input.after } : {}) };
     let tpl: CachedRow | null = null;
-    if (input.template !== 'none') {
+    // A warm database with no template and no default: a plain row create, no read of its own (review M3).
+    const warm = ctx.store.get(dbId);
+    const none = input.template === 'none' || (typeof input.template !== 'string' && warm !== undefined && warm.default_template === null && templatesOf(warm).length === 0);
+    if (!none) {
       // Someone who may add rows picks from the cache brought up to date (createRows checks again in its read).
       const { db } = await databaseFor(ctx, by, dbId, EDIT_CONTENT);
       tpl = typeof input.template === 'string' ? liveTemplate(db, input.template) : defaultTemplate(db, input.view);
@@ -346,7 +369,7 @@ export function createFromTemplate(ctx: RowsCtx, env: Env, by: Caller, dbId: str
     }
     if (!tpl) {
       const r = await createRows(ctx, by, dbId, [rowInput]);
-      return r.ok ? ok({ text: r.value, counted: false }) : r;
+      return r.ok ? ok({ text: r.value, counted: false, databases: [] }) : r;
     }
     const t = tpl;
     const id = crypto.randomUUID();
@@ -360,7 +383,7 @@ export function createFromTemplate(ctx: RowsCtx, env: Env, by: Caller, dbId: str
     );
     if (!r.ok) return r;
     await plan.finish();
-    return ok({ text: r.value, counted: plan.heavy });
+    return ok({ text: r.value, counted: plan.counted, databases: plan.databases });
   });
 }
 
@@ -412,6 +435,9 @@ export function writeTemplateValues(ctx: RowsCtx, by: Caller, tplId: string, raw
       staged: new Map([[tplId, { db: dbId, insert: false, values: true, title: changedTitle, row: { ...row, values: applied.values, title: applied.title, edited_at: now, edited_by: by.id, props_edited_at: now } }]]),
     };
     if (draft.changed) txn.schemas.set(dbId, draft.schema);
+    // New options change the database's schema, which its lock refuses (P5-R69, P6-R65 I3).
+    const locked = schemaLock(txn, dbId, db.page.locked);
+    if (locked) return locked;
     const { changed, stale } = reconcileSets(ctx.store, ctx.computer, ensured, full);
     const out = await commit(ctx, txn, changed, stale, full);
     if (!out.ok) return out;
@@ -492,7 +518,7 @@ export function applyTemplate(
   rowId: string,
   raw: unknown,
   opts: Omit<CopyOpts, 'rewriteRoot'>,
-): Promise<DbResult<{ text: string; counted: boolean }>> {
+): Promise<DbResult<TemplateWrite>> {
   return catching(async () => {
     if (!UUID.test(rowId)) return refuse(404, 'page_not_found');
     if (!isObj(raw) || typeof raw.template !== 'string' || !UUID.test(raw.template)) return refuse(404, 'template_not_found');
@@ -502,13 +528,21 @@ export function applyTemplate(
     // The row's latest typing reaches D1 first: only an empty body takes a template.
     await (await room(env, rowId)).runDue(Date.now(), { force: true });
     const cached = ctx.store.findRow(rowId);
-    const { access, others, ensured, comp } = await read(ctx, by, rowId, cached ? [cached.db.id] : [], [ctx.d1.prepare('SELECT content_json FROM pages WHERE id = ?1').bind(rowId)]);
+    const { access, others, ensured, comp } = await read(ctx, by, rowId, cached ? [cached.db.id] : [], [
+      ctx.d1.prepare('SELECT content_json, COALESCE(content_edited_at, created_at) AS body_at FROM pages WHERE id = ?1').bind(rowId),
+      // The caller must see the template (P6-R65 I4): a row shared on its own gives no read of its database's templates.
+      ctx.d1.prepare(`SELECT p.parent_id, ${rankOnPageSql('p', '?2')} AS r FROM pages p WHERE p.id = ?1 AND p.template = 1 AND p.trashed_at IS NULL`).bind(tplId, by.id),
+    ]);
     if (!access || access.r <= 0 || access.trashed_at !== null || access.template) return refuse(404, 'page_not_found');
     if (access.kind !== 'row' || !access.parent_id) return refuse(400, 'not_a_row');
     if (access.r < EDIT_CONTENT) return refuse(403, 'forbidden');
     if (access.locked) return refuse(409, 'page_locked');
-    if (!emptyBody((others[0]?.results[0] as { content_json: string | null } | undefined)?.content_json ?? null)) return refuse(409, 'row_not_empty');
+    const body0 = others[0]?.results[0] as { content_json: string | null; body_at: number } | undefined;
+    if (!emptyBody(body0?.content_json ?? null)) return refuse(409, 'row_not_empty');
     const dbId = access.parent_id;
+    // A template the caller cannot see, of another database, trashed or unknown: the same answer.
+    const seen = others[1]?.results[0] as { parent_id: string; r: number } | undefined;
+    if (!seen || seen.r <= 0 || seen.parent_id !== dbId) return refuse(404, 'template_not_found');
     const full = await complete(ctx, ensured, comp, [dbId]);
     const db = ctx.store.get(dbId);
     const row = db?.rows.get(rowId);
@@ -516,11 +550,14 @@ export function applyTemplate(
     const tpl = liveTemplate(db, tplId);
     if (!tpl) return refuse(404, 'template_not_found');
     const plan = await planCopy(ctx, env, by, tpl, rowId, { ...opts, rewriteRoot: false });
-    const resolved = resolveTemplateValues(db.schema, plan.values, { me: by.id, now: Date.now(), tz });
-    // Only the row's empty properties take the template's values; relation presets keep the rows the caller sees.
-    const fill = Object.fromEntries(Object.entries(resolved).filter(([k]) => isEmptyValue(row.values[k]) && db.schema.properties.some((p) => p.id === k)));
-    const refIds = Object.values(fill).flatMap((v) => (Array.isArray(v) ? v.filter((x): x is string => typeof x === 'string' && UUID.test(x)) : []));
-    const refs = refsOf(await ctx.d1.batch(refStatements(ctx.d1, by, refIds)));
+    // Only values the current schema takes (P6-R65 I2), and only into the row's empty properties;
+    // relation presets keep the rows the caller sees.
+    const resolved = usableTemplateValues(db.schema, resolveTemplateValues(db.schema, plan.values, { me: by.id, now: Date.now(), tz }));
+    const fill = Object.fromEntries(Object.entries(resolved).filter(([k]) => isEmptyValue(row.values[k])));
+    const relIds = new Set(db.schema.properties.filter((p) => p.type === 'relation').map((p) => p.id));
+    const refIds = Object.entries(fill).flatMap(([k, v]) => (relIds.has(k) && Array.isArray(v) ? v.filter((x): x is string => typeof x === 'string') : []));
+    // Only relation presets need the caller's rank on their rows (one batch, none without them).
+    const refs = refIds.length ? refsOf(await ctx.d1.batch(refStatements(ctx.d1, by, refIds))) : refsOf([]);
     const relations: { prop: PropertyDef; before: string[]; after: string[] }[] = [];
     const values = { ...row.values };
     for (const p of db.schema.properties) {
@@ -556,23 +593,34 @@ export function applyTemplate(
     const { changed, stale } = reconcileSets(ctx.store, ctx.computer, ensured, full);
     const out = await withCopies(plan, () => commit(ctx, txn, changed, stale, full));
     if (!out.ok) return out;
-    // Icons and covers are page columns the row write leaves alone: written after it, as PATCH /api/pages would.
+    // Icons and covers are page columns the row write leaves alone: written after it, as PATCH
+    // /api/pages would, only while they are still what was read (nobody set one meanwhile).
     if (staged.icon !== row.icon || (staged.cover ?? null) !== (row.cover ?? null)) {
-      await ctx.d1.prepare('UPDATE pages SET icon = ?2, cover = ?3 WHERE id = ?1').bind(rowId, staged.icon, staged.cover ?? null).run();
+      await ctx.d1
+        .prepare('UPDATE pages SET icon = ?2, cover = ?3 WHERE id = ?1 AND trashed_at IS NULL AND icon IS ?4 AND cover IS ?5')
+        .bind(rowId, staged.icon, staged.cover ?? null, row.icon, row.cover ?? null)
+        .run();
     }
     await plan.finish();
-    // The body: the template's, its sub-pages and files pointing at the copies, written into the row's room.
-    const body = await ctx.d1.prepare('SELECT content_json FROM pages WHERE id = ?1').bind(tpl.id).first<{ content_json: string | null }>();
-    const json = body?.content_json ?? null;
-    const rewritten = plan.heavy ? rewriteBody(json, plan.map, (url) => plan.files.url(rowId, url)) : null;
+    // The body: the template's, its sub-pages and files pointing at the copies, written into the
+    // row's room only while nobody typed in it since it was read empty (`ifUnchangedSince`).
+    const tplBody = await ctx.d1.prepare('SELECT content_json FROM pages WHERE id = ?1').bind(tpl.id).first<{ content_json: string | null }>();
+    const json = tplBody?.content_json ?? null;
+    const rewritten = plan.heavy ? rewriteBody(json, plan.map, (url) => plan.files.url(rowId, url), plan.linkMap) : null;
     const blocks = parseBlocksJson(rewritten?.json ?? json);
     if (blocks.length > 0) {
-      const w = await roomStub(env, rowId).writeContent({ pageId: rowId, mode: 'replace', blocks, actor: by.id });
-      if (!w.ok) return refuse(w.code === 'page_content_full' ? 413 : 409, w.code === 'page_content_full' ? 'page_content_full' : 'content_save_retry');
+      const w = await roomStub(env, rowId).writeContent({ pageId: rowId, mode: 'replace', blocks, actor: by.id, ...(body0 ? { ifUnchangedSince: body0.body_at } : {}) });
+      if (!w.ok) {
+        // The copied sub-pages go to the trash with the failed body, so a retry starts clean.
+        const copies = [...plan.map.values()].filter((id) => id !== rowId);
+        if (copies.length) await ctx.d1.prepare('UPDATE pages SET trashed_at = ?2 WHERE id IN (SELECT value FROM json_each(?1)) AND trashed_at IS NULL').bind(JSON.stringify(copies), Date.now()).run();
+        if (w.code === 'page_conflict') return refuse(409, 'row_not_empty');
+        return refuse(w.code === 'page_content_full' ? 413 : 409, w.code === 'page_content_full' ? 'page_content_full' : 'content_save_retry');
+      }
     }
     const after = ctx.store.get(dbId)?.rows.get(rowId) ?? staged;
     const [shown] = await present(ctx, by, ctx.store.get(dbId) ?? db, [after], { acl: row.acl_id, rank: access.r }, knownRanks(new Map(), refs), { asked: refIds, listable: refs.users });
-    return ok({ text: JSON.stringify({ row: shown }), counted: plan.heavy });
+    return ok({ text: JSON.stringify({ row: shown }), counted: plan.counted, databases: plan.databases });
   });
 }
 
