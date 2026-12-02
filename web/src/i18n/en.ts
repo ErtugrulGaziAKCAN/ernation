@@ -209,6 +209,8 @@ export const en: Messages = {
     invalid_file: 'The file couldn’t be uploaded.',
     invalid_file_limit: 'The file limit must be between 1 and 100 MB.',
     link_preview_failed: 'Couldn’t get a preview of the link.',
+    export_too_large: 'Too large to export: at most {max} pages.',
+    export_not_allowed: 'Guests can export only pages they have full access to.',
 
     // Databases: schema and values
     invalid_schema: 'The property definition isn’t valid.',
@@ -1692,6 +1694,25 @@ export const en: Messages = {
       conversion: (property: string) => `This version gives “${property}” another type; it can’t be restored while some rows aren’t yours to edit.`,
       limited: (max: number, minutes: number) => `You can restore this database at most ${max} times an hour; try again in ${minutes === 1 ? '1 minute' : `${minutes} minutes`}.`,
     },
+  },
+  /** Export (Plan 6 Task 9, web/src/io/ExportDialog.tsx): page "⋯ › Export" and the database toolbar's "⋯". */
+  exportDialog: {
+    title: 'Export',
+    format: 'Export format',
+    markdownCsv: 'Markdown & CSV',
+    subpages: 'Include subpages',
+    folders: 'Create folders for subpages',
+    files: 'Include files & images',
+    database: 'Database',
+    currentView: 'Current view',
+    allRows: 'All rows',
+    rowBodies: 'Include row contents',
+    cancel: 'Cancel',
+    progress: (done: number, total: number) => `Preparing… ${done}/${total}`,
+    finished: 'Export finished',
+    failedFiles: (n: number) => `${n} files could not be read`,
+    tooLarge: (pages: number, mb: number) => `Too large: at most ${pages} pages and ${mb} MB of files.`,
+    inaccessible: 'Inaccessible page',
   },
   desktopUpdate: {
     ready: (version: string) => `New version ready (v${version})`,

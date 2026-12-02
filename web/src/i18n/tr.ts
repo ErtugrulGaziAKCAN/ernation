@@ -1551,6 +1551,25 @@ export const tr = {
       limited: (max: number, minutes: number) => `Bu veritabanını bir saatte en çok ${max} kez geri yükleyebilirsiniz; ${minutes} dakika sonra yeniden deneyin.`,
     },
   },
+  /** Export (Plan 6 Task 9, web/src/io/ExportDialog.tsx): page "⋯ › Dışa aktar" and the database toolbar's "⋯". */
+  exportDialog: {
+    title: 'Dışa aktar',
+    format: 'Biçim',
+    markdownCsv: 'Markdown ve CSV',
+    subpages: 'Alt sayfaları dahil et',
+    folders: 'Alt sayfalar için klasör oluştur',
+    files: 'Dosyaları ve görselleri dahil et',
+    database: 'Veritabanı',
+    currentView: 'Geçerli görünüm',
+    allRows: 'Tüm satırlar',
+    rowBodies: 'Satır içeriklerini dahil et',
+    cancel: 'İptal',
+    progress: (done: number, total: number) => `Hazırlanıyor… ${done}/${total}`,
+    finished: 'Dışa aktarma bitti',
+    failedFiles: (n: number) => `${n} dosya alınamadı`,
+    tooLarge: (pages: number, mb: number) => `Çok büyük: en çok ${pages} sayfa ve ${mb} MB dosya.`,
+    inaccessible: 'Erişilemeyen sayfa',
+  },
   /** The update bar of the desktop app (desktop/src/updates.js downloads the new version). */
   desktopUpdate: {
     ready: (version: string) => `Yeni sürüm hazır (v${version})`,

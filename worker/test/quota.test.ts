@@ -545,3 +545,39 @@ describe('Plan 1–3 subtree writers on a database’s rows (P4-R83 I2, spec §1
 // 25 M / 56 k / 18 M rows (an automatic index on the walk); now ~15–42 reads a row.
 const SUBTREE_500 = { share: { written: 1527, read: 7600 }, reset: { written: 1524, read: 8608 }, move: { written: 2016, read: 24079 }, trash: { written: 1509, read: 10267 }, restore: { written: 1510, read: 8640 } };
 const SUBTREE_3000 = { share: { written: 9027, read: 45100 }, reset: { written: 9024, read: 51108 }, move: { written: 12016, read: 127581 }, trash: { written: 9009, read: 53268 }, restore: { written: 9010, read: 51140 } };
+
+describe('D1 rows of an export (Plan 6 Task 9, spec §12)', () => {
+  it('the export plan over 5,000 pages reads ≤ 15,000 rows (3 × pages)', async () => {
+    // A root in the open teamspace with 49 children and 4,950 grandchildren: 5,000 pages, the cap.
+    const root = await insertPage({ title: 'Dışa aktarılacak', createdBy: owner.id, teamspace: genel });
+    const now = Date.now();
+    await env.DB.prepare(
+      `WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 49)
+       INSERT INTO pages (id, parent_id, parent_kind, space_kind, space_id, acl_id, title, search_title, search_body, created_by, created_at, edited_by, edited_at)
+       SELECT ${uuidSql}, ?1, 'page', 'teamspace', ?2, ?3, 'Bölüm ' || i, '', '', ?4, ?5, ?4, ?5 FROM n`,
+    ).bind(root, genel, `t:${genel}`, owner.id, now).run();
+    await env.DB.prepare(
+      `WITH RECURSIVE n(i) AS (SELECT 0 UNION ALL SELECT i + 1 FROM n WHERE i < 4949),
+         c AS (SELECT id, ROW_NUMBER() OVER (ORDER BY id) - 1 AS k FROM pages WHERE parent_id = ?1)
+       INSERT INTO pages (id, parent_id, parent_kind, space_kind, space_id, acl_id, title, search_title, search_body, created_by, created_at, edited_by, edited_at)
+       SELECT ${uuidSql}, c.id, 'page', 'teamspace', ?2, ?3, 'Not ' || n.i, '', '', ?4, ?5, ?4, ?5 FROM n JOIN c ON c.k = n.i % 49`,
+    ).bind(root, genel, `t:${genel}`, owner.id, now).run();
+    const counting = countingDb(env.DB);
+    const ctx = createExecutionContext();
+    const res = await worker.fetch(
+      new Request(`${ORIGIN}/api/export/plan`, {
+        method: 'POST',
+        headers: { cookie: member.cookie, 'content-type': 'application/json' },
+        body: JSON.stringify({ root, subpages: true }),
+      }),
+      { ...env, DB: counting.db } as never,
+      ctx,
+    );
+    await waitOnExecutionContext(ctx);
+    expect(res.status).toBe(200);
+    expect(((await res.json()) as { pages: unknown[] }).pages).toHaveLength(5000);
+    console.log(`export plan over 5,000 pages: ${counting.rowsRead()} rows read in ${counting.calls()} D1 calls`);
+    expect(counting.rowsRead()).toBeLessThanOrEqual(15_000);
+    expect(counting.rowsWritten()).toBe(0);
+  });
+});

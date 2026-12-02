@@ -5,6 +5,7 @@ import {
   encodeCursor,
   foldCase,
   groupSlice,
+  displayText,
   isObj,
   MAX_FILTER_DEPTH,
   DEFAULT_MAX_GROUPS,
@@ -19,6 +20,7 @@ import {
   pagePerGroup,
   pageIdOf,
   runQuery,
+  toCsv,
   toAgentValue,
   validateQuery,
   type AgentCtx,
@@ -39,6 +41,7 @@ import {
   type WeekStart,
 } from '@ernation/shared';
 import { rankOf, UUID } from '../acl/acl';
+import { exportable, shownProperties } from '../export/csv-rows';
 import { aclsOf, emailReadOf, emailsReadOf, parentItemOf, rowOf, ROW_COLUMNS, type CachedRow, type DbCache, type DbCacheStore, type Ensured, type PageRowOut } from './cache';
 import { addressesStmt, addressOf, type AddressRow } from './address';
 import { listableUserSql } from '../users/routes';
@@ -937,6 +940,119 @@ function catching<T>(fn: () => Promise<DbResult<T>>): Promise<DbResult<T>> {
 // --- query ---------------------------------------------------------------------------------------
 
 
+/** What a query matched, as one reader sees it: queryRows pages it, exportRows writes it as CSV. */
+type Matched = {
+  paging: Paging;
+  common: Common;
+  db: DbCache;
+  vis: Visibility;
+  comp: Set<string>;
+  q: Query;
+  view: FullView | null;
+  project: Set<string> | null;
+  result: QueryResult;
+  shown: Map<string, Shown>;
+  titles: Map<string, string>;
+  listable: Set<string> | undefined;
+  now: number;
+};
+
+/**
+ * The rows of `dbId` that `input` matches for the reader (see queryRows): read, caught up, masked,
+ * then filtered, searched, sorted and grouped by runQuery. Refusals throw (Refused) or come back.
+ */
+async function matchQuery(ctx: RowsCtx, by: Caller, dbId: string, input: unknown, access: { level: Level }): Promise<DbResult<Matched>> {
+  const rank = rankOf(access.level);
+  if (!UUID.test(dbId) || rank <= 0) return refuse(404, 'page_not_found');
+  if (!isObj(input)) return refuse(400, 'invalid_request');
+  const paging = pagingOf(input, dbId);
+  const common = commonOf(input, ctx.computer.tz);
+  const weekStart = (input.week_start ?? 'monday') as WeekStart;
+  const { store, computer } = ctx;
+  const vis = new Visibility(store, by.id);
+  // A member's or admin's listable set is every active account, which the DO reads with the account
+  // names (USERS_TTL_MS): the people the answer names need no lookup (Task 5 review M1). A guest's
+  // set follows the grants of the pages they see, so a guest's are asked.
+  if (by.role !== 'guest' && ctx.usersAt.active) vis.nameFrom(ctx.usersAt.active);
+  // The ACLs of the rows the DO holds ride in the read batch; a row new to the DO may need one more call.
+  const before = store.get(dbId);
+  const known = before ? [...aclsOf(store, before.schema, before.rows.values())].filter((a) => a !== before.page.acl_id) : [];
+  // So do the people whose emails those rows' values read (P4-R67), and those the rows name (the
+  // answer names, by name, the ones the reader may not list, F29), unless the reader is an agent,
+  // which reads its whole listable set.
+  const agent = common.format === 'agent';
+  // The emails are always asked (a disabled account's email hides at once, P4-R67); the people the
+  // answer only names, unless the active accounts name them.
+  const knownPeople = before && !agent ? [...emailsReadOf(store, before.rows.values()), ...vis.unnamed(personIdsOf(before.schema, before.rows.values()))] : [];
+  // An agent's filter values (emails, row addresses) are looked up in the same batch.
+  const named = paging.byName ? namedValueStatements(ctx.d1, by, input.filter) : { stmts: [], read: () => ({ emails: new Map(), addresses: new Map() }) };
+  // A linked block's view set (the Worker checked the link belongs to this database and the reader sees its host).
+  const linkStmt = paging.link ? [ctx.d1.prepare('SELECT views FROM linked_views WHERE id = ?1 AND database_id = ?2 AND deleted_at IS NULL').bind(paging.link, dbId)] : [];
+  // An agent reads emails only of the people it may list (P4-R65): that set rides in the batch too.
+  const pre = [...named.stmts, ...linkStmt, ...(agent ? [listableStatement(ctx.d1, by)] : [])];
+  const loaded = await load(ctx, by, [dbId], vis, { acls: known, people: knownPeople, pre });
+  const { ensured, comp } = loaded;
+  const values = named.read(loaded.pre);
+  let linkViews: unknown;
+  if (paging.link) {
+    const l = loaded.pre[named.stmts.length]?.results[0] as { views: string } | undefined;
+    if (!l) return refuse(404, 'page_not_found');
+    try {
+      linkViews = JSON.parse(l.views);
+    } catch {
+      linkViews = [];
+    }
+  }
+  const listable = agent ? listableOf(ctx, loaded.pre[named.stmts.length + linkStmt.length]) : undefined;
+  if (listable) vis.listAll(listable);
+  const db = store.get(dbId);
+  if (!db) return refuse(400, 'not_a_database');
+  await catchUp(ctx, ensured, comp, SYSTEM);
+  computer.touchAll(comp);
+  vis.vouch(db.page.acl_id, rank);
+
+  const types = computer.formulaTypes(dbId);
+  const view = viewOf(db, input, linkViews, types);
+  const check = validateQuery(db.schema, queryOf(db, view, input, paging.byName, values), types);
+  if (!check.ok) return check.params?.property === undefined ? refuse(400, check.code) : refuse(400, check.code, { property: check.params.property });
+  const q = check.query as Query;
+  const project = projectionOf(db.schema, input.properties, paging.byName);
+  const opts: QueryOptions = {
+    ...settingsOf(view, q),
+    calculations: calculationsOf(db.schema, input, view, types),
+    ...(paging.search !== undefined ? { search: paging.search } : {}),
+    ...(paging.maxGroups !== undefined ? { max_groups: paging.maxGroups } : {}),
+    ...(paging.maxSubGroups !== undefined ? { max_sub_groups: paging.maxSubGroups } : {}),
+    ...(paging.cells ? { cells: true } : {}),
+    // A table whose sub-items are off shows the top-level rows only: its counts and pages too (review M9).
+    // Only a table view draws sub-items (a board, calendar or chart that was a table keeps its rows; re-review M-r3).
+    ...(view?.type === 'table' && view.table.sub_items === 'off' && db.schema.sub_items ? { top_level: true } : {}),
+  };
+
+  const now = Date.now();
+  const candidates = [...db.rows.values()].filter((r) => !paging.ids || paging.ids.has(r.id));
+  const volatile = computer.volatileProps(dbId);
+  const overrides = new Map<string, Override>();
+  if (volatile.size > 0) for (const r of candidates) overrides.set(r.id, computer.evaluate(dbId, r, { now, tz: common.tz, only: volatile }));
+  const people = agent ? [] : personIdsOf(db.schema, candidates.map((r) => (overrides.has(r.id) ? { ...r, computed: { ...r.computed, ...overrides.get(r.id)!.computed } } : r)));
+  await vis.load(ctx.d1, by, aclsOf(store, db.schema, candidates, overrides), [...emailsReadOf(store, candidates, overrides), ...vis.unnamed(people)]);
+
+  const shown = new Map<string, Shown>();
+  const rows: QueryRow[] = [];
+  for (const r of candidates) {
+    if (vis.rank(r.acl_id) <= 0) continue;
+    const s = mask(vis, store, db.schema, r, overrides.get(r.id));
+    shown.set(r.id, s);
+    rows.push(s.row);
+  }
+  const pagesRead = db.schema.properties.some((p) => p.type === 'relation' || p.type === 'formula' || p.type === 'rollup');
+  const titles = pagesRead || common.format === 'agent' ? titlesOf(store, vis, comp) : new Map<string, string>();
+  const result = runQuery(db.schema, rows, q, {
+    now, tz: common.tz, week_start: weekStart, locale: common.locale, me: by.id, users: computer.users, titles,
+  }, opts);
+  return ok({ paging, common, db, vis, comp, q, view, project, result, shown, titles, listable, now });
+}
+
 /**
  * POST /api/databases/:id/query (Workspace.query): the rows of `dbId` the reader can see,
  * filtered, searched, sorted and grouped (the view's settings under the input's own; with `link`,
@@ -951,94 +1067,10 @@ function catching<T>(fn: () => Promise<DbResult<T>>): Promise<DbResult<T>> {
  */
 export function queryRows(ctx: RowsCtx, by: Caller, dbId: string, input: unknown, access: { level: Level }): Promise<DbResult<string>> {
   return catching(async () => {
-    const rank = rankOf(access.level);
-    if (!UUID.test(dbId) || rank <= 0) return refuse(404, 'page_not_found');
-    if (!isObj(input)) return refuse(400, 'invalid_request');
-    const paging = pagingOf(input, dbId);
-    const common = commonOf(input, ctx.computer.tz);
-    const weekStart = (input.week_start ?? 'monday') as WeekStart;
+    const m = await matchQuery(ctx, by, dbId, input, access);
+    if (!m.ok) return m;
+    const { paging, common, db, vis, comp, q, project, result, shown, titles, listable, now } = m.value;
     const { store, computer } = ctx;
-    const vis = new Visibility(store, by.id);
-    // A member's or admin's listable set is every active account, which the DO reads with the account
-    // names (USERS_TTL_MS): the people the answer names need no lookup (Task 5 review M1). A guest's
-    // set follows the grants of the pages they see, so a guest's are asked.
-    if (by.role !== 'guest' && ctx.usersAt.active) vis.nameFrom(ctx.usersAt.active);
-    // The ACLs of the rows the DO holds ride in the read batch; a row new to the DO may need one more call.
-    const before = store.get(dbId);
-    const known = before ? [...aclsOf(store, before.schema, before.rows.values())].filter((a) => a !== before.page.acl_id) : [];
-    // So do the people whose emails those rows' values read (P4-R67), and those the rows name (the
-    // answer names, by name, the ones the reader may not list, F29), unless the reader is an agent,
-    // which reads its whole listable set.
-    const agent = common.format === 'agent';
-    // The emails are always asked (a disabled account's email hides at once, P4-R67); the people the
-    // answer only names, unless the active accounts name them.
-    const knownPeople = before && !agent ? [...emailsReadOf(store, before.rows.values()), ...vis.unnamed(personIdsOf(before.schema, before.rows.values()))] : [];
-    // An agent's filter values (emails, row addresses) are looked up in the same batch.
-    const named = paging.byName ? namedValueStatements(ctx.d1, by, input.filter) : { stmts: [], read: () => ({ emails: new Map(), addresses: new Map() }) };
-    // A linked block's view set (the Worker checked the link belongs to this database and the reader sees its host).
-    const linkStmt = paging.link ? [ctx.d1.prepare('SELECT views FROM linked_views WHERE id = ?1 AND database_id = ?2 AND deleted_at IS NULL').bind(paging.link, dbId)] : [];
-    // An agent reads emails only of the people it may list (P4-R65): that set rides in the batch too.
-    const pre = [...named.stmts, ...linkStmt, ...(agent ? [listableStatement(ctx.d1, by)] : [])];
-    const loaded = await load(ctx, by, [dbId], vis, { acls: known, people: knownPeople, pre });
-    const { ensured, comp } = loaded;
-    const values = named.read(loaded.pre);
-    let linkViews: unknown;
-    if (paging.link) {
-      const l = loaded.pre[named.stmts.length]?.results[0] as { views: string } | undefined;
-      if (!l) return refuse(404, 'page_not_found');
-      try {
-        linkViews = JSON.parse(l.views);
-      } catch {
-        linkViews = [];
-      }
-    }
-    const listable = agent ? listableOf(ctx, loaded.pre[named.stmts.length + linkStmt.length]) : undefined;
-    if (listable) vis.listAll(listable);
-    const db = store.get(dbId);
-    if (!db) return refuse(400, 'not_a_database');
-    await catchUp(ctx, ensured, comp, SYSTEM);
-    computer.touchAll(comp);
-    vis.vouch(db.page.acl_id, rank);
-
-    const types = computer.formulaTypes(dbId);
-    const view = viewOf(db, input, linkViews, types);
-    const check = validateQuery(db.schema, queryOf(db, view, input, paging.byName, values), types);
-    if (!check.ok) return check.params?.property === undefined ? refuse(400, check.code) : refuse(400, check.code, { property: check.params.property });
-    const q = check.query as Query;
-    const project = projectionOf(db.schema, input.properties, paging.byName);
-    const opts: QueryOptions = {
-      ...settingsOf(view, q),
-      calculations: calculationsOf(db.schema, input, view, types),
-      ...(paging.search !== undefined ? { search: paging.search } : {}),
-      ...(paging.maxGroups !== undefined ? { max_groups: paging.maxGroups } : {}),
-      ...(paging.maxSubGroups !== undefined ? { max_sub_groups: paging.maxSubGroups } : {}),
-      ...(paging.cells ? { cells: true } : {}),
-      // A table whose sub-items are off shows the top-level rows only: its counts and pages too (review M9).
-      // Only a table view draws sub-items (a board, calendar or chart that was a table keeps its rows; re-review M-r3).
-      ...(view?.type === 'table' && view.table.sub_items === 'off' && db.schema.sub_items ? { top_level: true } : {}),
-    };
-
-    const now = Date.now();
-    const candidates = [...db.rows.values()].filter((r) => !paging.ids || paging.ids.has(r.id));
-    const volatile = computer.volatileProps(dbId);
-    const overrides = new Map<string, Override>();
-    if (volatile.size > 0) for (const r of candidates) overrides.set(r.id, computer.evaluate(dbId, r, { now, tz: common.tz, only: volatile }));
-    const people = agent ? [] : personIdsOf(db.schema, candidates.map((r) => (overrides.has(r.id) ? { ...r, computed: { ...r.computed, ...overrides.get(r.id)!.computed } } : r)));
-    await vis.load(ctx.d1, by, aclsOf(store, db.schema, candidates, overrides), [...emailsReadOf(store, candidates, overrides), ...vis.unnamed(people)]);
-
-    const shown = new Map<string, Shown>();
-    const rows: QueryRow[] = [];
-    for (const r of candidates) {
-      if (vis.rank(r.acl_id) <= 0) continue;
-      const s = mask(vis, store, db.schema, r, overrides.get(r.id));
-      shown.set(r.id, s);
-      rows.push(s.row);
-    }
-    const pagesRead = db.schema.properties.some((p) => p.type === 'relation' || p.type === 'formula' || p.type === 'rollup');
-    const titles = pagesRead || common.format === 'agent' ? titlesOf(store, vis, comp) : new Map<string, string>();
-    const result = runQuery(db.schema, rows, q, {
-      now, tz: common.tz, week_start: weekStart, locale: common.locale, me: by.id, users: computer.users, titles,
-    }, opts);
     // `total` counts every match: a cap on groups cuts what is listed (and paged), not the count (re-review server N1).
     const listed = result.entries.length;
     const total = result.entries_total ?? listed;
@@ -1128,6 +1160,74 @@ export function queryRows(ctx: RowsCtx, by: Caller, dbId: string, input: unknown
         next_cursor: next,
       }),
     );
+  });
+}
+
+// --- export --------------------------------------------------------------------------------------
+
+/** Rows one CSV export call answers (POST /api/databases/:id/export, Plan 6 Task 9). */
+export const EXPORT_ROWS = 1000;
+
+/** What an export call answers (as JSON text): the header on the first call only. */
+export type ExportCsvAnswer = { header: string[] | null; csv: string; rows: { id: string; title: string; has_body: boolean }[]; next_cursor: string | null };
+
+/**
+ * POST /api/databases/:id/export (Workspace.exportCsv): the rows of `dbId` as CSV lines, 1,000 per
+ * call from `cursor`, on the same masked rows a query reads (F9): a row the reader cannot see is not
+ * there; a related row they cannot see is left out of the titles (its hidden count too), a
+ * `restricted` value is empty, and a view filter's id they may not know matches nothing (the rows
+ * are masked first, P5-R12). With `view`: its filter, sorts and shown properties in its order (no
+ * groups: each row once; with `link`, a view of that linked block's set, which the Worker checked);
+ * without: every row in schema order. Templates are left out (F10). Values
+ * are `displayText` in `locale` and `tz`, except people (names, never emails: P4-R65) and files
+ * (`name (url)`, `origin` before a file address of this workspace). `rows` names the rows written,
+ * with whether each has a body (for "Satır içeriklerini dahil et").
+ */
+export function exportRows(ctx: RowsCtx, by: Caller, dbId: string, input: unknown, access: { level: Level }): Promise<DbResult<string>> {
+  return catching(async () => {
+    if (!isObj(input)) return refuse(400, 'invalid_request');
+    const view = input.view ?? null;
+    const cursor = input.cursor ?? null;
+    const origin = input.origin ?? '';
+    if ((view !== null && typeof view !== 'string') || typeof origin !== 'string' || origin.length > 200) return refuse(400, 'invalid_request');
+    const offset = cursor === null ? 0 : decodeCursor(cursor, dbId, undefined);
+    const m = await matchQuery(ctx, by, dbId, { view_id: view, link: input.link ?? null, group_by: null, sub_group_by: null, calculations: {}, tz: input.tz, locale: input.locale }, access);
+    if (!m.ok) return m;
+    const { db, result, shown, titles, common, now } = m.value;
+    // Rows a sub-item view shows only for context did not match its filter.
+    const matched = exportable(result.entries.filter((e) => !e.context).map((e) => shown.get(e.row.id)!.row));
+    const page = matched.slice(offset, offset + EXPORT_ROWS);
+    const props = shownProperties(db.schema.properties, m.value.view);
+    // People by name only: the users map without emails (displayText falls back to an email).
+    const users = new Map([...ctx.computer.users].map(([id, u]) => [id, { name: u.name, email: '' }] as const));
+    const dctx = { locale: common.locale, tz: common.tz, now, users, titles };
+    const cell = (p: PropertyDef, r: CachedRow): string => {
+      if (p.type !== 'files') return displayText(p, rawValue(p, r), dctx);
+      const files = Array.isArray(r.values[p.id]) ? (r.values[p.id] as unknown[]) : [];
+      return files
+        .flatMap((f) => {
+          if (!isObj(f) || typeof f.url !== 'string') return [];
+          const url = f.url.startsWith('/api/files/') ? origin + f.url : f.url;
+          return [`${typeof f.name === 'string' && f.name ? f.name : url} (${url})`];
+        })
+        .join(', ');
+    };
+    const csv = toCsv(page.map((r) => props.map((p) => cell(p, r as CachedRow))));
+    const ids = page.map((r) => r.id);
+    const bodies = ids.length
+      ? await ctx.d1
+          .prepare(`SELECT p.id FROM json_each(?1) j CROSS JOIN pages p ON p.id = j.value WHERE COALESCE(p.content_text, '') <> '' OR p.content_json LIKE '%/api/files/%'`)
+          .bind(JSON.stringify(ids))
+          .all<{ id: string }>()
+      : null;
+    const withBody = new Set((bodies?.results ?? []).map((r) => r.id));
+    const answer: ExportCsvAnswer = {
+      header: offset === 0 ? props.map((p) => p.name) : null,
+      csv,
+      rows: page.map((r) => ({ id: r.id, title: r.title, has_body: withBody.has(r.id) })),
+      next_cursor: offset + EXPORT_ROWS < matched.length ? encodeCursor(dbId, offset + EXPORT_ROWS, db.version) : null,
+    };
+    return ok(JSON.stringify(answer));
   });
 }
 

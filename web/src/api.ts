@@ -234,6 +234,10 @@ export type RowsRead = { database: { id: string; title: string | null; schema: S
 export type NewRow = { title?: string; values?: Record<string, unknown>; after?: string | null };
 
 /** GET /api/link-preview: `url` is the address asked for; image and icon are absolute http(s) addresses or null. */
+/** POST /api/export/plan rows (Plan 6 Task 9). */
+export type ExportPlanPage = { id: string; parent_id: string | null; kind: 'page' | 'database' | 'row'; title: string; icon: string | null };
+/** POST /api/databases/:id/export: CSV lines without the header, the header on the first call only. */
+export type ExportCsvAnswer = { header: string[] | null; csv: string; rows: { id: string; title: string; has_body: boolean }[]; next_cursor: string | null };
 export type LinkPreview = { url: string; title: string | null; description: string | null; image: string | null; icon: string | null };
 
 export class ApiError extends Error {
@@ -272,7 +276,7 @@ export function retryAfterOf(v: string | null): number | null {
   return Number.isFinite(n) ? Math.max(0, Math.ceil(n)) : null;
 }
 
-async function request<T>(method: string, path: string, body?: unknown): Promise<T> {
+async function request<T>(method: string, path: string, body?: unknown, signal?: AbortSignal): Promise<T> {
   let res: Response;
   try {
     res = await fetch(path, {
@@ -280,8 +284,11 @@ async function request<T>(method: string, path: string, body?: unknown): Promise
       credentials: 'same-origin',
       headers: body !== undefined ? { 'content-type': 'application/json' } : undefined,
       body: body !== undefined ? JSON.stringify(body) : undefined,
+      ...(signal ? { signal } : {}),
     });
-  } catch {
+  } catch (e) {
+    // Stopped on purpose ("İptal"): the abort goes up as it is.
+    if (signal?.aborted) throw e;
     throw new ApiError(0, messages().offline);
   }
   let data: unknown = null;
@@ -452,4 +459,24 @@ export const api = {
     request<{ row: DbRow }>('PATCH', `/api/pages/${id}/properties`, ifUnchangedSince == null ? { values } : { values, if_unchanged_since: ifUnchangedSince }).then((r) => r.row),
   /** A row address (`GOREV-12`) → the row's id; 404 when the caller cannot see it. */
   resolve: (ref: string) => request<{ id: string }>('GET', `/api/resolve/${encodeURIComponent(ref)}`).then((r) => r.id),
+  /** Export (Plan 6 Task 9; the web session only): what web/src/io/export-run.ts builds files from. */
+  export: {
+    /** The root and (with `subpages`) the live descendants the caller sees, breadth-first (≤ 5,000: 413 export_too_large). */
+    plan: (root: string, subpages: boolean, signal?: AbortSignal) =>
+      request<{ pages: ExportPlanPage[] }>('POST', '/api/export/plan', { root, subpages }, signal).then((r) => r.pages),
+    /** Bodies of ≤ 50 pages in id order, ≤ 1.5 MB a call; `next`: the first id left. Ids the caller cannot see are absent. */
+    pages: (ids: string[], signal?: AbortSignal) =>
+      request<{ pages: { id: string; title: string; content_json: string | null }[]; next: string | null }>('POST', '/api/export/pages', { ids }, signal),
+    /** Which of ≤ 1,000 ids the caller can see. */
+    visible: (ids: string[], signal?: AbortSignal) => request<{ visible: string[] }>('POST', '/api/export/visible', { ids }, signal).then((r) => r.visible),
+    /** 1,000 rows of a database as CSV lines (the header with the first call). */
+    csv: (db: string, body: { view?: string; link?: string; cursor?: string; tz: string; locale: 'tr' | 'en' }, signal?: AbortSignal) =>
+      request<ExportCsvAnswer>('POST', `/api/databases/${db}/export`, body, signal),
+    /** A file's bytes (GET /api/files/…); a refusal or a network failure throws. */
+    file: async (url: string, signal?: AbortSignal) => {
+      const res = await fetch(url, { credentials: 'same-origin', ...(signal ? { signal } : {}) });
+      if (!res.ok) throw new ApiError(res.status, messages().unexpected);
+      return new Uint8Array(await res.arrayBuffer());
+    },
+  },
 };

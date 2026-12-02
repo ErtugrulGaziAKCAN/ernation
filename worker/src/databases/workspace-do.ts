@@ -5,7 +5,7 @@ import type { Env } from '../env';
 import { DbCacheStore, type DbCache, type Ensured } from './cache';
 import { Computer, FORMULA_CALL_STEPS, workspaceZone } from './compute';
 import { acceptLive, expireLive, liveMaxMs, nextExpiry, notify } from './live';
-import { actorView, presentAgentRows, presentRows, queryRows, readRows } from './query';
+import { actorView, exportRows, presentAgentRows, presentRows, queryRows, readRows } from './query';
 import { ok, refuse, type DbResult } from './result';
 import { countWrites, hourFreeAt } from './count-writes';
 import { createRows, reconcile, writeValues, type AgentWrite, type RowsCtx } from './rows';
@@ -670,6 +670,21 @@ export class Workspace extends DurableObject {
     return this.lock(async () => {
       const ctx = this.rowsCtx();
       const r = await queryRows(ctx, by, dbId, input, access);
+      this.cache.trim(this.cache.component([dbId]));
+      this.announce(ctx);
+      return r;
+    });
+  }
+
+  /**
+   * POST /api/databases/:id/export (query.ts `exportRows`, Plan 6 Task 9): 1,000 rows a call as CSV
+   * lines on the reader's masked rows, `{ header, csv, rows, next_cursor }` as JSON text.
+   * `input`: `{ view?, link?, cursor?, tz, locale, origin }` (`link` and `origin` from the Worker's checks).
+   */
+  exportCsv(by: Caller, dbId: string, input: unknown, access: { level: Level }): Promise<DbResult<string>> {
+    return this.lock(async () => {
+      const ctx = this.rowsCtx();
+      const r = await exportRows(ctx, by, dbId, input, access);
       this.cache.trim(this.cache.component([dbId]));
       this.announce(ctx);
       return r;

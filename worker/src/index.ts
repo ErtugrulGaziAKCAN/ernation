@@ -12,6 +12,7 @@ import { content } from './content/routes';
 import { linkedViews } from './databases/linked';
 import { databases, resolve } from './databases/routes';
 import { linkPreview } from './files/link-preview';
+import { exportRoutes } from './export/routes';
 import { files, recountFilesBytes } from './files/routes';
 import { history } from './history/routes';
 import { thinHistory } from './history/thin';
@@ -84,6 +85,7 @@ app.route('/api/resolve', resolve);
 app.route('/api/rooms', rooms);
 app.route('/api/files', files);
 app.route('/api/link-preview', linkPreview);
+app.route('/api/export', exportRoutes);
 app.route('/api', tree);
 app.route('/', authorize);
 

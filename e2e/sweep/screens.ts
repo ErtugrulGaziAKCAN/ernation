@@ -228,6 +228,21 @@ async function layoutRowPage(page: Page, seed: Seed) {
   await expect(page.getByTestId('page-editor')).toHaveAttribute('data-synced', 'true', { timeout: 15_000 });
 }
 
+/** The export window (Plan 6 Task 9), open: from a page's "⋯" or from Görevler's toolbar "⋯". */
+async function exportDialog(page: Page, ctx: Ctx, from: 'page' | 'database') {
+  if (from === 'page') {
+    await seededPage(page, ctx.seed, 'plan');
+    await page.getByTestId('topbar').getByRole('button', { name: ctx.m.topbar.more }).click();
+  } else {
+    await databasePage(page, ctx.seed, 'tasks', 8);
+    await page.getByTestId('db-view-settings').click();
+  }
+  await page.getByRole('menuitem', { name: ctx.m.exportDialog.title }).click();
+  const dialog = page.getByTestId('export-dialog');
+  await expect(dialog).toBeVisible();
+  return dialog;
+}
+
 /** A database's "⋯ › Veritabanı ayarları" menu, open. */
 async function databaseSettings(page: Page, { seed, m }: Ctx, key: PageKey, rows: number) {
   await databasePage(page, seed, key, rows);
@@ -2198,6 +2213,21 @@ export const SCREENS: Screen[] = [
       await page.getByTestId('topbar').getByRole('button', { name: m.topbar.more }).click();
       await page.getByRole('menuitem', { name: m.rowMenu.copyLink }).click();
       await expect(page.locator('.toast')).toBeVisible();
+    },
+  },
+
+  // ---- export (Plan 6 Task 9) ----
+  { name: 'export-dialog-page', who: 'owner', open: async (page, ctx) => void (await exportDialog(page, ctx, 'page')) },
+  { name: 'export-dialog-database', who: 'owner', open: async (page, ctx) => void (await exportDialog(page, ctx, 'database')) },
+  {
+    name: 'export-progress',
+    who: 'owner',
+    open: async (page, ctx) => {
+      // The bodies never answer here: the window stays on its progress.
+      await page.route('**/api/export/pages', () => {});
+      const dialog = await exportDialog(page, ctx, 'page');
+      await dialog.getByTestId('export-start').click();
+      await expect(dialog.getByTestId('export-progress')).toBeVisible();
     },
   },
 

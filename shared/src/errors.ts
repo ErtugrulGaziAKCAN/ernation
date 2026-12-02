@@ -215,6 +215,8 @@ export const ERRORS = {
   invalid_file: 'Dosya yüklenemedi.',
   invalid_file_limit: 'Dosya sınırı 1 ile 100 MB arasında olmalı.',
   link_preview_failed: 'Bağlantının önizlemesi alınamadı.',
+  export_too_large: 'Dışa aktarmak için çok büyük: en çok {max} sayfa.',
+  export_not_allowed: 'Misafirler yalnız tam erişimleri olan sayfaları dışa aktarabilir.',
 } satisfies Record<string, string>;
 
 export type ErrorCode = keyof typeof ERRORS;
