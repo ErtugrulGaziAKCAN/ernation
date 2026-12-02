@@ -1,4 +1,4 @@
-import type { Filter, FullView, PropertyDef, Schema, Sort, ViewOp } from '@ernation/shared';
+import { boardGroupProperty, type Filter, type FullView, type PropertyDef, type Schema, type Sort, type ViewOp, type ViewType } from '@ernation/shared';
 import { ArrowUpDown, ChevronDown, Database, Ellipsis, Link, ListChecks, ListFilter, Plus, Rows3, SlidersHorizontal } from 'lucide-react';
 import { useMemo, useState } from 'react';
 import { errorText, useT } from '../../i18n';
@@ -63,6 +63,12 @@ export function Toolbar(props: {
   onAddDateProperty?: () => void;
   /** "Veritabanı ayarları" (Plan 5 Task 9): the database's own settings, opened at this anchor. */
   onDatabaseSettings?(anchor: HTMLElement): void;
+  /**
+   * A Board on a database with nothing to group by (Plan 6 Task 13): makes the "Durum" status it
+   * groups by (AddProperty `ensureBoardGroup`) and gives its id. Only with the right to change the
+   * schema; without it the board says it is not grouped.
+   */
+  onBoardGroup?(): Promise<string | null>;
 }) {
   const m = useT();
   const mv = m.database.views;
@@ -106,6 +112,26 @@ export function Toolbar(props: {
     if (made) props.onSelect(made.id);
   };
   const link = (id: string) => viewLink(id, props.place);
+  /** A board needs a property to group by: on a database without one, Notion adds a Status first. */
+  const boardGroup = async (): Promise<Partial<FullView>> => {
+    if (boardGroupProperty(props.schema) || !props.onBoardGroup) return {};
+    try {
+      const id = await props.onBoardGroup();
+      return id ? { group_by: { property: id } } : {};
+    } catch (e) {
+      toast(errorText(e));
+      return {};
+    }
+  };
+  const addView = async (type: ViewType, name: string) => {
+    const group = type === 'board' ? await boardGroup() : {};
+    await runAndShow([{ op: 'add', view: { ...props.newView, type, name, ...group }, after: state.views.at(-1)?.id ?? null }]);
+  };
+  /** A layout change to Board on a view grouped by nothing groups it as a new board would be. */
+  const patchLayout = async (p: Partial<FullView>) => {
+    if (p.type === 'board' && !p.group_by && !view?.group_by) return patch({ ...p, ...(await boardGroup()) });
+    patch(p);
+  };
 
   return (
     <>
@@ -254,7 +280,7 @@ export function Toolbar(props: {
         </Popover>
       )}
       {panel?.kind === 'layout' && view && canEdit && (
-        <LayoutMenu anchor={panel.anchor} view={view} schema={props.schema} types={types} onClose={() => setPanel(null)} onPatch={patch} onAddDateProperty={props.onAddDateProperty} />
+        <LayoutMenu anchor={panel.anchor} view={view} schema={props.schema} types={types} onClose={() => setPanel(null)} onPatch={(p) => void patchLayout(p)} onAddDateProperty={props.onAddDateProperty} />
       )}
       {panel?.kind === 'group' && view && canEdit && (
         <GroupMenu anchor={panel.anchor} view={view} schema={props.schema} types={types} groups={state.groups} names={state.people} onClose={() => setPanel(null)} onPatch={patch} />
@@ -268,7 +294,7 @@ export function Toolbar(props: {
           onClose={() => setAdding(null)}
           onAdd={(type, name) => {
             setAdding(null);
-            void runAndShow([{ op: 'add', view: { ...props.newView, type, name }, after: state.views.at(-1)?.id ?? null }]);
+            void addView(type, name);
           }}
         />
       )}

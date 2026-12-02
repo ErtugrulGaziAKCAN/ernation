@@ -17,7 +17,7 @@ import { rememberTitles, useTitles } from './cells/RelationCell';
 import { createDbStore, DraftContext, useDbState, viewerZone } from './db-store';
 import { liveFor } from './live';
 import { Board } from './board/Board';
-import { addedId, uniqueName } from './AddProperty';
+import { addedId, ensureBoardGroup, uniqueName } from './AddProperty';
 import { CalendarView } from './calendar/Calendar';
 import { ChartView } from './chart/Chart';
 import { DatabaseSettings } from './DatabaseSettings';
@@ -323,6 +323,7 @@ export function DatabaseView({
           onViewsChanged={() => void store.refresh({ schema: true })}
           onAddDateProperty={addDateProperty && (() => void addDateProperty())}
           onDatabaseSettings={setSettings}
+          onBoardGroup={edit ? () => ensureBoardGroup(edit, m) : undefined}
         />
         {settings && (
           <DatabaseSettings
