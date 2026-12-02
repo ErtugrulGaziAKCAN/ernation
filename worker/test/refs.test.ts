@@ -202,7 +202,8 @@ describe('mentions in the body notify through the D1 copy', () => {
     expect(await linksFrom(page)).toEqual([b]);
   });
 
-  it('an unchanged flush still writes 3 rows', async () => {
+  // Plan 7 Task 6 (P7-R80): the edit moves the page in pages_recent, one more index write (3 before).
+  it('an unchanged flush still writes 4 rows', async () => {
     const target = await pageFor([], 'Hedef');
     const page = await pageFor([[ali, 'edit_content'], [bea, 'view']]);
     const written = await inRoom(page, async (inst) => {
@@ -214,7 +215,7 @@ describe('mentions in the body notify through the D1 copy', () => {
       w.restore();
       return w.written();
     });
-    expect(written).toBe(3);
+    expect(written).toBe(4);
   });
 
   it('an MCP update-page that adds a mention notifies like typing', async () => {

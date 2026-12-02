@@ -38,7 +38,7 @@ export const threadActor = (me: AuthUser, level: ThreadActor['level']): ThreadAc
   id: me.id,
   name: me.name,
   level,
-  ...(me.connection ? { connection: me.connection.id } : {}),
+  ...(me.connection ? { connection: me.connection.id, connectionLabel: me.connection.label } : {}),
 });
 
 async function body(c: Context<AppEnv>): Promise<Record<string, unknown>> {

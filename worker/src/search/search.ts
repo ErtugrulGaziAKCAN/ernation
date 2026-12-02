@@ -227,8 +227,11 @@ export async function searchPages(db: D1Database, me: AuthUser, input: SearchInp
       : `WITH RECURSIVE my_acl AS MATERIALIZED (SELECT a.value ->> '$[0]' AS acl_id, a.value ->> '$[1]' AS r FROM json_each(${q.p(acls)}) a)`;
   /** A visible FTS5 match of `expr` (the reader's ACLs ANDed in). */
   const visibleMatch = (q: Params, expr: string) => `'(' || ${q.p(expr)} || ') AND ' || ${ACL_CLAUSE}`;
-  /** The rowid of the cursor's page when the reader still sees it (else none: an unknown and a hidden id read the same). */
-  const cursorRid = (q: Params, id: string) => `(SELECT cr.rid FROM pages cr WHERE cr.id = ${q.p(id)} AND cr.acl_id IN (SELECT acl_id FROM my_acl))`;
+  /**
+   * The rowid of the cursor's page while it is a live page the reader sees, not template content (else
+   * none: an unknown, hidden, trashed or template id reads the same; review F5, P7-R68).
+   */
+  const cursorRid = (q: Params, id: string) => `(SELECT cr.rid FROM pages cr WHERE cr.id = ${q.p(id)} AND ${liveVisibleSql('cr')})`;
 
   /** A result's JSON over the page row aliased p; for 'rest' its hit column, snippet and visible parent (F3). */
   const result = (q: Params, hit: string) => {
@@ -438,43 +441,43 @@ function decodeRecentCursor(raw: string | undefined): RecentCursor | null {
 export type RecentInput = { kinds?: SearchKind[]; limit: number; cursor?: string; direction?: 'descending' | 'ascending' };
 
 /**
- * The pages `me` can see by `edited_at` (newest first, or oldest with `direction: 'ascending'`; then
- * id), of `kinds` only: /v1/search's empty query (Plan 7 Task 6). JSON text
- * `{ results: [v1 items], next_cursor }` (v1ItemSql). One D1 call. Visibility is the tree's:
- * the reader's ACLs (`my_acl`), each walked through the pages index by ACL, so a hidden page is
- * never read and the rows read grow with the pages the reader can see (rows included unless `kinds`
- * leaves them out: then the tree's own index, without rows, is walked), plus the reader's ACLs and
- * the page answered. Databases only reads the databases table instead (every database once, a
- * hidden one never answered). Trashed pages, templates and the pages under them are not listed.
+ * The pages and databases `me` can see by `edited_at` (newest first, or oldest with `direction:
+ * 'ascending'`; then id), of `kinds` only, never database rows (read through their data source's
+ * query; P7-R80's index leaves them out to spare their writes): /v1/search's empty query. JSON text
+ * `{ results: [v1 items], next_cursor }` (v1ItemSql). One D1 call. Visibility is the tree's: the
+ * reader's ACLs (`my_acl`); a hidden page is never read. Paged by a keyset cursor over
+ * (edited_at, id) backed by pages_recent (0031, P7-R80): every page of results costs the same, about
+ * limit + 1 index entries per ACL and kind, not the number of visible pages. Trashed pages, templates
+ * and the pages under them are not in that index, so never listed.
  */
 export async function listRecent(db: D1Database, me: AuthUser, input: RecentInput): Promise<string> {
-  const kinds = kindsOf(input.kinds) ?? [...SEARCH_KINDS];
+  // Pages and databases only: rows are not in pages_recent (0031), and are read through their data source.
+  const kinds = (kindsOf(input.kinds) ?? [...SEARCH_KINDS]).filter((k) => k !== 'row');
+  if (kinds.length === 0) return '{"results":[],"next_cursor":null}';
   const limit = Math.max(1, Math.min(SEARCH_MAX_LIMIT, Math.trunc(input.limit)));
   const cursor = decodeRecentCursor(input.cursor);
   const asc = input.direction === 'ascending';
   const q = new Params();
-  const noRows = !kinds.includes('row');
-  const after = cursor
-    ? ` AND (c.edited_at ${asc ? '>' : '<'} ${q.p(cursor.e)} OR (c.edited_at = ${q.p(cursor.e)} AND c.id ${asc ? '>' : '<'} ${q.p(cursor.id)}))`
-    : '';
   const dir = asc ? 'ASC' : 'DESC';
-  const live = `c.trashed_at IS NULL AND c.template = 0 AND c.under_template = 0`;
-  // Databases only (Atlas's data source listing): the databases table is far smaller than the
-  // reader's pages, so each database is read with its page and tested against the reader's ACLs.
-  // Otherwise the tree's walk: idx_pages_tree holds the live pages without rows by ACL (0006),
-  // idx_pages_acl every page.
-  const source =
-    kinds.length === 1 && kinds[0] === 'database'
-      ? `SELECT c.id, c.edited_at FROM databases d CROSS JOIN pages c ON c.id = d.page_id
-         WHERE ${live} AND c.kind = 'database' AND c.acl_id IN (SELECT acl_id FROM my_acl)${after}`
-      : `SELECT c.id, c.edited_at FROM my_acl a CROSS JOIN pages c ${noRows ? 'INDEXED BY idx_pages_tree' : 'INDEXED BY idx_pages_acl'} ON c.acl_id = a.acl_id
-         WHERE ${live}${noRows ? ` AND c.kind <> 'row'` : ''} AND c.kind IN (SELECT value FROM json_each(${q.p(JSON.stringify(kinds))}))${after}`;
+  const after = cursor ? ` AND (x.edited_at, x.id) ${asc ? '>' : '<'} (${q.p(cursor.e)}, ${q.p(cursor.id)})` : '';
+  const n = q.p(limit + 1);
+  // Per ACL of the reader and per kind, the newest (or oldest) limit + 1 pages after the cursor: one
+  // seek in pages_recent each (covering: no page row is read), gathered as JSON and merged here. A
+  // page read costs at most limit + 1 index entries per ACL and kind, whatever the page number
+  // (P7-R80), then the reader's ACLs and the pages answered.
   const rows = (
     await db.prepare(
       `WITH RECURSIVE my_acl AS MATERIALIZED (${myAclsSql(q.p(me.id))}),
-       pick AS MATERIALIZED (${source} ORDER BY c.edited_at ${dir}, c.id ${dir} LIMIT ${q.p(limit + 1)})
-       SELECT pick.id AS id, pick.edited_at AS e, ${v1ItemSql()} AS j
-       FROM pick CROSS JOIN pages p ON p.id = pick.id ORDER BY pick.edited_at ${dir}, pick.id ${dir}`,
+       kinds(k) AS MATERIALIZED (SELECT value FROM json_each(${q.p(JSON.stringify(kinds))})),
+       cand AS (
+         SELECT j.value ->> '$[0]' AS e, j.value ->> '$[1]' AS id FROM my_acl a CROSS JOIN kinds k CROSS JOIN json_each((
+           SELECT json_group_array(json_array(x.edited_at, x.id)) FROM (
+             SELECT x.edited_at, x.id FROM pages x INDEXED BY pages_recent
+             WHERE x.acl_id = a.acl_id AND x.kind = k.k AND x.kind <> 'row' AND x.trashed_at IS NULL AND x.template = 0 AND x.under_template = 0${after}
+             ORDER BY x.edited_at ${dir}, x.id ${dir} LIMIT ${n}) x)) j),
+       pick AS MATERIALIZED (SELECT id, e FROM cand ORDER BY e ${dir}, id ${dir} LIMIT ${n})
+       SELECT pick.id AS id, pick.e AS e, ${v1ItemSql()} AS j
+       FROM pick CROSS JOIN pages p ON p.id = pick.id ORDER BY pick.e ${dir}, pick.id ${dir}`,
     ).bind(...q.values).all<{ id: string; e: number; j: string }>()
   ).results;
   const shown = rows.slice(0, limit);

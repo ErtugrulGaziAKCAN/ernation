@@ -408,10 +408,177 @@ describe('read cost (spec §12)', () => {
     // A search reads its ~50 FTS matches and the pages it answers, plus the reader's ACLs.
     expect(found.reads).toBeLessThan(500);
     expect(found.calls).toBe(2);
-    // The recent list reads every page the reader can see (the tree's rule, measured; rows included).
+    // The recent list reads one page through its keyset index (P7-R80), not every visible page.
     expect(recent.calls).toBe(2);
+    expect(recent.reads).toBeLessThan(800);
+    expect(sources.reads).toBeLessThan(300);
     expect(comments.calls).toBe(2);
     expect(comments.reads).toBeLessThan(600);
     expect(posted.calls).toBe(2);
+  });
+});
+
+describe('review round 1', () => {
+  const b64 = (v: unknown) => btoa(String.fromCharCode(...new TextEncoder().encode(JSON.stringify(v)))).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+  const texts = (rt: { plain_text: string }[]) => rt.map((t) => t.plain_text).join('');
+
+  it("I1: an agent's comment past the 200-per-hour budget lands without notifying; a web session comment is not capped", async () => {
+    const page = await pageFor([[member, 'comment'], [owner, 'full']], 'Bütçeli yorumlar');
+    // The agent comment notifications are budgeted like body mentions: they carry their connection.
+    const first = await ok(await v1('POST', '/v1/comments', memberToken, { parent: { page_id: page }, rich_text: rich('Bütçeden') }));
+    expect(await e.DB.prepare('SELECT via FROM notifications WHERE comment_id = ?').bind(first.id).first<string>('via')).toBe(`t:${memberTokenId}`);
+    // The writer's hour is full: 199 more of their agent comment notifications.
+    const filler = crypto.randomUUID();
+    await e.DB.prepare(
+      `WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 199)
+       INSERT INTO notifications (id, user_id, kind, page_id, thread_id, comment_id, actor_id, snippet, created_at, read_at, archived_at, via)
+       SELECT lower(hex(randomblob(16))), ?1, 'comment', ?2, ?3, ?3, ?4, '', ?5, ?5, ?5, 't:dolgu' FROM n`,
+    ).bind(owner.id, page, filler, member.id, Date.now()).run();
+    const count = async () => (await e.DB.prepare('SELECT COUNT(*) AS n FROM notifications WHERE page_id = ? AND user_id = ? AND thread_id <> ?').bind(page, owner.id, filler).first<number>('n'))!;
+    const before = await count();
+    const over = await ok(await v1('POST', '/v1/comments', memberToken, { parent: { page_id: page }, rich_text: rich('Bütçe doldu') }));
+    expect(await viaOf(over.id)).toBe(`t:${memberTokenId}`);
+    expect(await count()).toBe(before);
+    // Through MCP (OAuth) too: the same writer, the same budget.
+    const me: AuthUser = { id: member.id, email: 'member@v1search.test', name: 'Üye', role: 'member', status: 'active', inbox_seq: 0, capabilities: ALL_CAPABILITIES, via: 'oauth', connection: { id: 'o:grant-budget', label: 'Claude — OAuth' } };
+    const mcpOut = await runTool({ db: e.DB, me, origin: ORIGIN, env: e, waitUntil: () => {} }, 'create-comment', { page, markdown: 'MCP de bütçeli' });
+    expect(mcpOut.isError, mcpOut.content[0]!.text).toBe(false);
+    expect(await count()).toBe(before);
+    // A comment typed in the browser keeps Plan 6's rule: not capped.
+    await sessionThread(member, page, { anchor: 'page' }, 'Tarayıcıdan, bütçe dışı');
+    expect(await count()).toBe(before + 1);
+    await e.DB.prepare('DELETE FROM notifications WHERE thread_id = ?').bind(filler).run();
+  });
+
+  it('F6: the Inbox names the connection from the comment row, also after the token or grant row is gone', async () => {
+    const page = await pageFor([[member, 'comment'], [owner, 'full']], 'Etiketli yorumlar');
+    const token = await mint(member, 'Silinecek ajan');
+    const c = await ok(await v1('POST', '/v1/comments', token, { parent: { page_id: page }, rich_text: rich('Etiket kalsın') }));
+    expect(await e.DB.prepare('SELECT via_label FROM comments WHERE id = ?').bind(c.id).first<string>('via_label')).toBe('Silinecek ajan');
+    await e.DB.prepare('DELETE FROM api_tokens WHERE token_hash = ?').bind(await sha256Hex(token)).run();
+    const inbox = (await (await send('GET', '/api/inbox', owner)).json()) as { items: { comment_id: string; actor: { via: string | null } }[] };
+    expect(inbox.items.find((i) => i.comment_id === c.id)?.actor.via).toBe('Silinecek ajan');
+  });
+
+  it('F3: /v1 comments never show a hidden page through a link (URL, bare or undashed id as its text); the placeholder writes back unchanged', async () => {
+    const page = await pageFor([[member, 'comment'], [owner, 'full']], 'Bağlantılı yorumlar');
+    const secret = await insertPage({ title: 'Paylaşılıp geri alınan', createdBy: owner.id, privateOf: owner.id });
+    expect((await send('PUT', `/api/pages/${secret}/share`, owner, { principal: `u:${member.id}`, level: 'view' })).status).toBe(200);
+    const url = `${ORIGIN}/p/${secret}`;
+    const link = (href: string, text: string) => ({ type: 'text', text: { content: text, link: { url: href } } });
+    const made = await ok(await v1('POST', '/v1/comments', memberToken, {
+      parent: { page_id: page },
+      rich_text: [{ type: 'text', text: { content: 'A ' } }, link(url, url), { type: 'text', text: { content: ' B ' } }, link(`/p/${secret}`, `kimlik ${secret}`),
+        { type: 'text', text: { content: ' C ' } }, link(url, secret.replace(/-/g, '').toUpperCase()), { type: 'text', text: { content: ' D ' } }, link(url, 'şu sayfa')],
+    }));
+    expect((await send('DELETE', `/api/pages/${secret}/share/u:${member.id}`, owner)).status).toBe(200);
+    const list = await ok(await v1('GET', `/v1/comments?block_id=${page}`, memberToken));
+    const shown = list.results.find((r: { id: string }) => r.id === made.id);
+    const text = JSON.stringify(shown);
+    expect(text.toLowerCase()).not.toContain(secret);
+    expect(text.toLowerCase()).not.toContain(secret.replace(/-/g, ''));
+    expect(texts(shown.rich_text)).toBe('A Erişilemeyen sayfa B Erişilemeyen sayfa C Erişilemeyen sayfa D şu sayfa');
+    // Sending the placeholders back as read keeps every hidden link as stored.
+    const edited = shown.rich_text.map((t: { plain_text: string; $hidden?: number }) => (t.$hidden === undefined && t.plain_text === 'A ' ? { ...t, text: { content: 'A2 ', link: null }, plain_text: 'A2 ' } : t));
+    const res = await v1('PATCH', `/v1/comments/${made.id}`, memberToken, { rich_text: edited });
+    expect(res.status, await res.clone().text()).toBe(200);
+    const stored = JSON.parse((await e.DB.prepare('SELECT body FROM comments WHERE id = ?').bind(made.id).first<string>('body'))!);
+    const runs = stored.flatMap((b: { content: unknown[] }) => b.content) as { type: string; href?: string; text?: string; content?: { text: string }[] }[];
+    expect(runs[0]).toMatchObject({ type: 'text', text: 'A2 ' });
+    expect(runs.filter((r) => r.type === 'link').map((r) => [r.href, r.content![0]!.text])).toEqual([
+      [url, url], [`/p/${secret}`, `kimlik ${secret}`], [url, secret.replace(/-/g, '').toUpperCase()], [url, 'şu sayfa'],
+    ]);
+  });
+
+  it('F4: MCP search snippets never show the address or id of a page the caller cannot see', async () => {
+    const secret = await insertPage({ title: 'Gizli bütçe planı', createdBy: owner.id, privateOf: owner.id });
+    const open = await insertPage({ title: 'Açık hedef sayfa', createdBy: owner.id, teamspace: genel });
+    const page = await insertPage({ title: 'Kaynak notlar', createdBy: owner.id, teamspace: genel });
+    const body = `mandalinaözeti ${ORIGIN}/p/${secret} ve ${secret.replace(/-/g, '')} ile ${ORIGIN}/p/${open}`;
+    await e.DB.prepare('UPDATE pages SET content_text = ?2, search_body = ?3 WHERE id = ?1').bind(page, body, body.toLowerCase().replace(/ö/g, 'o')).run();
+    const me: AuthUser = { id: member.id, email: 'member@v1search.test', name: 'Üye', role: 'member', status: 'active', inbox_seq: 0, capabilities: ALL_CAPABILITIES, via: 'token', connection: { id: `t:${memberTokenId}`, label: 'Atlas' } };
+    const out = await runTool({ db: e.DB, me, origin: ORIGIN, env: e, waitUntil: () => {} }, 'search', { query: 'mandalinaozeti' });
+    expect(out.isError, out.content[0]!.text).toBe(false);
+    const hit = JSON.parse(out.content[0]!.text).results.find((r: { id: string }) => r.id === page);
+    expect(hit.hit).toBe('body');
+    expect(hit.snippet.toLowerCase()).not.toContain(secret);
+    expect(hit.snippet.toLowerCase()).not.toContain(secret.replace(/-/g, ''));
+    expect(hit.snippet).toContain('Erişilemeyen sayfa');
+    expect(hit.snippet).toContain(`${ORIGIN}/p/${open}`);
+    // An access token reading /api/search gets the same snippet masking.
+    const res = await SELF.fetch(`${ORIGIN}/api/search`, { method: 'POST', headers: { authorization: `Bearer ${memberToken}`, 'content-type': 'application/json' }, body: JSON.stringify({ q: 'mandalinaozeti' }) });
+    expect((await res.text()).toLowerCase()).not.toContain(secret);
+  });
+
+  it('F5: a search cursor at a template, trashed or hidden page answers like one at an unknown id', async () => {
+    const { id: db } = await newDb(owner, 'İmleç şablon tablosu', [], [[member, 'edit']]);
+    const tpl = ((await (await send('POST', `/api/databases/${db}/templates`, owner, { title: 'İmleç kayıt şablonu' })).json()) as { template: { id: string } }).template.id;
+    for (let i = 0; i < 3; i++) await insertPage({ title: `İmleç kayıt ${i}`, createdBy: owner.id, teamspace: genel });
+    const trashed = await insertPage({ title: 'İmleç kayıt çöpte', createdBy: owner.id, teamspace: genel });
+    await e.DB.prepare('UPDATE pages SET trashed_at = 1 WHERE id = ?').bind(trashed).run();
+    const hidden = await insertPage({ title: 'İmleç kayıt gizli', createdBy: owner.id, privateOf: owner.id });
+    const at = async (id: string) => {
+      const res = await v1('POST', '/v1/search', memberToken, { query: 'imlec kayit', start_cursor: b64({ p: 1, id }) });
+      return { status: res.status, results: ((await res.json()) as { results?: { id: string }[] }).results?.map((r) => r.id) ?? null };
+    };
+    const unknown = await at(crypto.randomUUID());
+    for (const id of [tpl, trashed, hidden]) expect(await at(id), id).toEqual(unknown);
+  });
+
+  it("F7: a data source's relation to a database the token cannot see names neither it nor its data source", async () => {
+    const { id: hiddenDb } = await newDb(owner, 'Gizli hedef tablo', []);
+    const { id: seenDb } = await newDb(owner, 'Görünen kaynak tablo', [], [[member, 'view']]);
+    const s = await send('PATCH', `/api/databases/${seenDb}/schema`, owner, { ops: [{ op: 'add', property: { name: 'Gizli bağ', type: 'relation', config: { target: hiddenDb } } }] });
+    expect(s.status, await s.clone().text()).toBe(200);
+    const out = await search(memberToken, { query: 'gorunen kaynak', filter: { property: 'object', value: 'data_source' } });
+    const ds = out.results.find((r: { id: string }) => r.id === seenDb);
+    expect(ds.properties['Gizli bağ']).toMatchObject({ type: 'relation', relation: { type: 'single_property' } });
+    expect(JSON.stringify(out)).not.toContain(hiddenDb);
+    // The owner, who sees both, reads the target.
+    const mine = await search(await mint(owner, 'Sahip araması'), { query: 'gorunen kaynak', filter: { property: 'object', value: 'data_source' } });
+    expect(mine.results.find((r: { id: string }) => r.id === seenDb).properties['Gizli bağ'].relation.database_id).toBe(hiddenDb);
+  });
+
+  it('I2: the recent list pages by its keyset index: the 2nd and the 10th page read about one page each, not every visible page', async () => {
+    const ts = await createTeamspace(owner, 'Sayfalı yakın alan', 'open');
+    // 3,000 visible pages in one statement (edited one millisecond apart, the newest first).
+    await e.DB.prepare(
+      `WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 3000)
+       INSERT INTO pages (id, parent_id, parent_kind, space_kind, space_id, acl_id, title, search_title, search_body, position, created_by, created_at, edited_by, edited_at)
+       SELECT lower(hex(randomblob(4)) || '-' || hex(randomblob(2)) || '-4' || substr(hex(randomblob(2)), 2) || '-a' || substr(hex(randomblob(2)), 2) || '-' || hex(randomblob(6))),
+              ?1, 'teamspace', 'teamspace', ?1, 't:' || ?1, 'Yakın ' || i, 'yakin ' || i, '', 'a' || printf('%05d', i), ?2, ?3 + i, ?2, ?3 + i FROM n`,
+    ).bind(ts, owner.id, Date.now() + 1_000_000).run();
+    const visible = (await e.DB.prepare('SELECT COUNT(*) AS n FROM pages WHERE trashed_at IS NULL').first<number>('n'))!;
+    expect(visible).toBeGreaterThan(3000);
+    const seen = new Set<string>();
+    let cursor: string | null = null;
+    const reads: number[] = [];
+    for (let n = 1; n <= 10; n++) {
+      const counted = countingDb(env.DB);
+      const ctx = createExecutionContext();
+      const req = new Request(`${ORIGIN}/v1/search`, {
+        method: 'POST',
+        headers: { authorization: `Bearer ${memberToken}`, 'notion-version': V, 'content-type': 'application/json' },
+        body: JSON.stringify({ page_size: 20, ...(cursor ? { start_cursor: cursor } : {}) }),
+      });
+      const res = await app.fetch(req, { ...env, DB: counted.db } as never, ctx);
+      await waitOnExecutionContext(ctx);
+      const body = (await res.json()) as { results: { id: string }[]; next_cursor: string | null; has_more: boolean };
+      expect(res.status).toBe(200);
+      expect(body.results).toHaveLength(20);
+      for (const r of body.results) {
+        expect(seen.has(r.id)).toBe(false);
+        seen.add(r.id);
+      }
+      reads.push(counted.rowsRead());
+      cursor = body.next_cursor;
+    }
+    console.log('recent rows_read per page', JSON.stringify(reads));
+    // One page: ≤ 21 index entries per ACL and kind, the 20 pages answered and the reader's ACLs (this
+    // member holds ~40 ACLs from the file's shared pages), never the 3,000+ visible pages; and the 10th
+    // page costs what the 2nd does.
+    expect(reads[1]).toBeLessThan(800);
+    expect(reads[9]).toBeLessThan(800);
+    expect(Math.abs(reads[9]! - reads[1]!)).toBeLessThan(50);
   });
 });

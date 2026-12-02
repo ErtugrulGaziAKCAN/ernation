@@ -50,6 +50,11 @@ export type CommentNotice = {
   snippet: string;
   /** The batch's time: the rows' `created_at`, which also finds them for the `inbox_seq` bump. */
   now: number;
+  /**
+   * The agent connection the comment came through (`comments.via`), null from the browser. An agent's
+   * comment notifications carry it and are budgeted (NOTICES_PER_HOUR, review I1).
+   */
+  via: string | null;
 };
 
 /** Characters of a comment kept as a notification's snippet. */
@@ -66,21 +71,27 @@ export const SNIPPET_CHARS = 200;
  * the actor and its time `now`; a retry's row is older, a refused comment has none), so whatever
  * guarded the comment (live page, listable mentions, thread state) guards its notifications too.
  * The thread's block and property go along, for the Inbox to open the place.
+ *
+ * An agent's comment (Plan 7 Task 6, review I1) notifies within its writer's hourly budget
+ * (NOTICES_PER_HOUR, `usedSql`: past it the comment lands and notifies nobody), and its rows carry the
+ * connection (`notifications.via`), so they count in that budget. A comment typed in the browser keeps
+ * Plan 6's rule: not budgeted.
  */
 export function notifyCommentSql(db: D1Database, n: CommentNotice): D1PreparedStatement[] {
   const mentions = [...new Set(n.mentions)];
   const params = [n.pageId, n.threadId, n.commentId, n.actor, JSON.stringify(mentions), n.now,
-    Array.from(n.snippet).slice(0, SNIPPET_CHARS).join(''), n.newThread ? 1 : 0];
+    Array.from(n.snippet).slice(0, SNIPPET_CHARS).join(''), n.newThread ? 1 : 0, n.via, n.now - HOUR_MS];
+  const budget = n.via === null ? '' : ` LIMIT max(0, ${NOTICES_PER_HOUR} - ${usedSql('?4', '?10')})`;
   const earlier = 'SELECT author_id FROM comments WHERE thread_id = ?2 AND id <> ?3';
   const candidates = `SELECT value FROM json_each(?5) UNION ${earlier} UNION SELECT created_by FROM pages WHERE id = ?1 AND ?8 = 1`;
   const guard = 'EXISTS (SELECT 1 FROM comments WHERE id = ?3 AND thread_id = ?2 AND author_id = ?4 AND created_at = ?6)';
   return [
-    prep(db, `INSERT INTO notifications (id, user_id, kind, page_id, thread_id, comment_id, block_id, property_id, actor_id, snippet, created_at)
+    prep(db, `INSERT INTO notifications (id, user_id, kind, page_id, thread_id, comment_id, block_id, property_id, actor_id, snippet, created_at, via)
        SELECT ${UUID_V4_SQL}, r.user_id,
               CASE WHEN r.user_id IN (SELECT value FROM json_each(?5)) THEN 'mention' WHEN r.user_id IN (${earlier}) THEN 'reply' ELSE 'comment' END,
-              ?1, ?2, ?3, t.block_id, t.property_id, ?4, ?7, ?6
+              ?1, ?2, ?3, t.block_id, t.property_id, ?4, ?7, ?6, ?9
        FROM comment_threads t, (${recipientsSql('?1', `(SELECT json_group_array(value) FROM (${candidates}))`, '?4')}) r
-       WHERE t.id = ?2 AND t.page_id = ?1 AND t.deleted_at IS NULL AND ${guard}`, params),
+       WHERE t.id = ?2 AND t.page_id = ?1 AND t.deleted_at IS NULL AND ${guard}${budget}`, params),
     // The people just notified: each one's new row is found through the user index (not archived,
     // written at this batch's time), so a retry, which notifies nobody, moves nothing.
     prep(db, `UPDATE users SET inbox_seq = inbox_seq + 1 WHERE id IN (
@@ -101,6 +112,8 @@ export type EditNotice = {
   snippet: string;
   /** The batch's time: the edit's `edited_at`. */
   now: number;
+  /** The agent connection of the edit, null from the browser (stored on the rows, counted in the budget). */
+  via: string | null;
 };
 
 /**
@@ -121,17 +134,17 @@ export function notifyEditSql(db: D1Database, n: EditNotice, bodyJson: string): 
   const before = new Set(n.before ?? []);
   const fresh = [...new Set(n.mentions)].filter((u) => !before.has(u));
   if (fresh.length === 0) return [];
-  const params = [n.pageId, n.threadId, n.commentId, n.actor, JSON.stringify(fresh), n.now, snippetOf(n.snippet), bodyJson, n.now - HOUR_MS];
+  const params = [n.pageId, n.threadId, n.commentId, n.actor, JSON.stringify(fresh), n.now, snippetOf(n.snippet), bodyJson, n.now - HOUR_MS, n.via];
   const landed = 'EXISTS (SELECT 1 FROM comments WHERE id = ?3 AND thread_id = ?2 AND author_id = ?4 AND edited_at = ?6 AND body = ?8 AND deleted_at IS NULL)';
   return [
-    prep(db, `INSERT INTO notifications (id, user_id, kind, page_id, thread_id, comment_id, block_id, property_id, actor_id, snippet, created_at)
-       SELECT ${UUID_V4_SQL}, r.user_id, 'mention', ?1, ?2, ?3, t.block_id, t.property_id, ?4, ?7, ?6
+    prep(db, `INSERT INTO notifications (id, user_id, kind, page_id, thread_id, comment_id, block_id, property_id, actor_id, snippet, created_at, via)
+       SELECT ${UUID_V4_SQL}, r.user_id, 'mention', ?1, ?2, ?3, t.block_id, t.property_id, ?4, ?7, ?6, ?10
        FROM comment_threads t, (${recipientsSql('?1', '?5', '?4')}) r
        WHERE t.id = ?2 AND t.page_id = ?1 AND t.deleted_at IS NULL AND ${landed}
          AND NOT EXISTS (SELECT 1 FROM notifications x WHERE x.comment_id = ?3 AND x.user_id = r.user_id)
          AND NOT EXISTS (SELECT 1 FROM notifications x WHERE x.user_id = r.user_id AND x.archived_at IS NULL AND x.page_id = ?1
            AND x.kind = 'mention' AND x.read_at IS NULL)
-       LIMIT max(0, ${NOTICES_PER_HOUR} - (SELECT COUNT(*) FROM notifications b WHERE b.actor_id = ?4 AND b.created_at > ?9 AND b.thread_id IS NULL))`, params),
+       LIMIT max(0, ${NOTICES_PER_HOUR} - ${usedSql('?4', '?9')})`, params),
     prep(db, `UPDATE users SET inbox_seq = inbox_seq + 1 WHERE id IN (
        SELECT nt.user_id FROM notifications nt WHERE nt.user_id IN (SELECT value FROM json_each(?5))
          AND nt.archived_at IS NULL AND nt.created_at = ?6 AND nt.comment_id = ?3)`, params),
@@ -165,6 +178,17 @@ export const NOTICES_PER_HOUR = 200;
 const HOUR_MS = 3_600_000;
 
 /**
+ * The notifications actor `actor` made since `since` (SQL expressions) that count in their budget: body
+ * mentions, assignments and shares (`notifications_actor`, thread_id NULL) and their agent comment
+ * notifications (`notifications_agent`, via set; Plan 7 Task 6). One index range each, ~NOTICES_PER_HOUR
+ * rows at most while the budget holds.
+ */
+export function usedSql(actor: string, since: string): string {
+  return `((SELECT COUNT(*) FROM notifications b WHERE b.actor_id = ${actor} AND b.created_at > ${since} AND b.thread_id IS NULL)
+    + (SELECT COUNT(*) FROM notifications b WHERE b.actor_id = ${actor} AND b.created_at > ${since} AND b.via IS NOT NULL))`;
+}
+
+/**
  * Notifications of `kind` (`mention`, `assigned`, `share`; Task 6), placed in the batch of the
  * write that causes them, after its grants (plan5b-notes: a person granted and named in one write
  * is notified). A notice is written only when
@@ -193,7 +217,7 @@ export function noticeStatements(db: D1Database, kind: 'mention' | 'assigned' | 
          AND NOT EXISTS (SELECT 1 FROM notifications x WHERE x.user_id = ${v('u')} AND x.archived_at IS NULL AND x.page_id = ${v('p')}
            AND x.kind = ?1 AND x.read_at IS NULL)
          AND EXISTS (${recipientsSql(v('p'), `json_array(${v('u')})`, '?4')})
-       LIMIT max(0, ${NOTICES_PER_HOUR} - (SELECT COUNT(*) FROM notifications b WHERE b.actor_id = ?4 AND b.created_at > ?5 AND b.thread_id IS NULL))`,
+       LIMIT max(0, ${NOTICES_PER_HOUR} - ${usedSql('?4', '?5')})`,
     ).bind(kind, now, JSON.stringify(list.map((n) => ({ u: n.user, p: n.page, t: n.snippet, b: n.block ?? null, f: n.property ?? null }))), actor, now - HOUR_MS),
   );
   out.push(

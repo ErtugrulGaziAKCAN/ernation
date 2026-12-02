@@ -109,7 +109,7 @@ v1Comments.patch('/:id', async (c) => {
   // Plan 6's rule (the room checks it again): only the author edits a comment.
   if (place.author_id !== me.id) fail(403, 'forbidden');
   if (parsed.inline && !parsed.inline.ok) fail(400, parsed.inline.code, parsed.inline.params ? { params: parsed.inline.params } : {});
-  const blocks = bodyToStore(parsed, stored, visible, origin(c));
+  const blocks = bodyToStore(parsed, stored, visible, origin(c), lang(c));
   const t = await runOp(c.env, me, place.page_id, level, { op: 'edit', thread_id: place.thread_id, comment_id: id, body: blocks });
   const out = fromThread(t, id, place);
   const shown = await visibilityOf(c.env.DB, me, [out.body], origin(c));

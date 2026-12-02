@@ -36,6 +36,7 @@ import { createPages, MAX_CREATE, movePage, patchPage, requireLive, restorePage,
 import { appendCopyBlock, DUPLICATE_MAX_PAGES, DUPLICATE_ROWS_PER_HOUR, DUPLICATES_PER_HOUR, type DuplicateAnswer } from '../pages/duplicate';
 import { sendPageMeta } from '../rooms/page-room';
 import { searchPages } from '../search/search';
+import { maskSnippets } from '../search/snippets';
 import { listableUserSql, usersJson } from '../users/routes';
 import { backlinksStmt } from '../pages/backlinks';
 import {
@@ -292,8 +293,7 @@ const search: ToolDef<typeof SEARCH_INPUT> = {
     if (date && date.from !== undefined && date.to !== undefined && date.from > date.to) fail(400, 'invalid_request');
     // The shared search (search/search.ts, F16): D1 builds this tool's shape ({id, title, icon, kind,
     // level, url}, with hit and snippet unless title_only), stopping after `limit` visible pages.
-    return new RawJson(
-      await searchPages(
+    const text = await searchPages(
         db,
         me,
         {
@@ -308,8 +308,9 @@ const search: ToolDef<typeof SEARCH_INPUT> = {
         },
         'mcp',
         origin,
-      ),
-    );
+      );
+    // Snippets never show the address or id of a page the caller cannot see (P7-R65, review F4).
+    return new RawJson(title_only ? text : await maskSnippets(db, me, text));
   },
 };
 

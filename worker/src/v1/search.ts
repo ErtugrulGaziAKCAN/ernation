@@ -12,7 +12,8 @@ import { v1Caller, v1Json } from './door';
 // POST /v1/search (Plan 7 Task 6; spec §8): Notion's search over Plan 6's (search/search.ts). A
 // query searches titles as Notion's does (`title_only`, folded, P6-R5's short-query rule: a 1–2
 // character query that is not a CJK word answers an empty list, P7-R37/F30); an empty query lists
-// the visible pages by edit time (listRecent). `filter.value` 'page' keeps pages and rows,
+// the visible pages and databases by edit time (listRecent, one keyset page per call, P7-R80; database
+// rows are read through their data source's query, a documented deviation from Notion). `filter.value` 'page' keeps pages and rows,
 // 'data_source' databases (each database is one data source, as Notion's search answers it).
 // At most 50 results per response (Plan 6's limit); a larger page_size is clamped. Every result is
 // a page the token's person can see now, never a template or a page under one (P7-R57).

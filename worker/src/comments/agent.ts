@@ -172,12 +172,29 @@ export async function visibilityOf(db: D1Database, me: AuthUser, bodies: Block[]
   return (id) => ok.has(id);
 }
 
+type LinkItem = Extract<InlineContent, { type: 'link' }>;
+
+/**
+ * Whether a link's text names its target (P7-R65): its address, or the id of a page it refers to,
+ * dashed or not, in any case. Such text is never shown for a target the reader cannot see.
+ */
+export function revealsTarget(i: LinkItem, origin: string): boolean {
+  const text = i.content.map((c) => c.text).join('').toLowerCase();
+  if (text === '') return false;
+  if (text.includes(i.href.trim().toLowerCase())) return true;
+  return refsOfHref(i.href, origin).some((id) => text.includes(id) || text.includes(id.replace(/-/g, '')));
+}
+
+/** Whether a link refers to a page (or a file of one) the reader cannot see. */
+const hiddenLink = (i: LinkItem, visible: (id: string) => boolean, origin: string) => refsOfHref(i.href, origin).some((id) => !visible(id));
+
+/** A hidden link whose text would name its target, with the generic placeholder as its text (the address stays for the marker). */
+const placeholderLink = (i: LinkItem, lang: 'tr' | 'en'): LinkItem => ({ ...i, content: [{ type: 'text', text: INACCESSIBLE_PAGE[lang], styles: {} }] });
+
 /** A hidden link's text, unless it would name the hidden page (its id or address, P7-R65). */
-function linkText(i: Extract<InlineContent, { type: 'link' }>, origin: string, lang: 'tr' | 'en'): InlineContent[] {
-  const text = i.content.map((c) => c.text).join('');
-  const ids = refsOfHref(i.href, origin);
-  const names = text.includes(i.href) || ids.some((id) => text.includes(id) || text.includes(id.replace(/-/g, '')));
-  return names || text === '' ? [{ type: 'text', text: INACCESSIBLE_PAGE[lang], styles: {} }] : i.content;
+function linkText(i: LinkItem, origin: string, lang: 'tr' | 'en'): InlineContent[] {
+  const empty = i.content.every((c) => c.text === '');
+  return empty || revealsTarget(i, origin) ? [{ type: 'text', text: INACCESSIBLE_PAGE[lang], styles: {} }] : i.content;
 }
 
 /** `blocks` as a reader who sees only `visible` pages may read them (see the header). */
@@ -211,7 +228,10 @@ export function bodyRichText(blocks: Block[], ctx: { origin: string; lang: 'tr' 
       const url = b.props.url.startsWith('/') ? ctx.origin.replace(/\/+$/, '') + b.props.url : b.props.url;
       const name = typeof b.props.name === 'string' && b.props.name ? b.props.name : url;
       inline.push({ type: 'link', href: url, content: [{ type: 'text', text: name, styles: {} }] });
-    } else inline.push(...inlineOf(b));
+    } else {
+      // A hidden link whose text names its target reads as the placeholder (P7-R65; toRichText marks it).
+      for (const i of inlineOf(b)) inline.push(i.type === 'link' && hiddenLink(i, ctx.visible, ctx.origin) && revealsTarget(i, ctx.origin) ? placeholderLink(i, ctx.lang) : i);
+    }
   });
   return toRichText(inline, nctx);
 }
@@ -282,7 +302,7 @@ export function inputRefs(input: BodyInput, origin: string, stored: Block[] | nu
  * references (none for a new comment), markdown checked for unseen pages (an edit of a body holding
  * a reference the writer cannot see is refused: markdown cannot keep it).
  */
-export function bodyToStore(parsed: ReturnType<typeof inputRefs>, stored: Block[] | null, visible: (id: string) => boolean, origin: string): Block[] {
+export function bodyToStore(parsed: ReturnType<typeof inputRefs>, stored: Block[] | null, visible: (id: string) => boolean, origin: string, lang: 'tr' | 'en' = 'tr'): Block[] {
   if (parsed.blocks) {
     checkRefs(parsed.blocks, visible, origin, 'markdown');
     if (stored) checkRefs(stored, visible, origin, 'markdown');
@@ -290,9 +310,20 @@ export function bodyToStore(parsed: ReturnType<typeof inputRefs>, stored: Block[
   }
   const r = parsed.inline!;
   if (!r.ok) fail(400, r.code, r.params ? { params: r.params } : {});
-  const merged = mergeHiddenRefs(stored ? flatInline(stored) : null, (r as Extract<typeof r, { ok: true }>).inline, { visible, origin });
+  // A hidden link the reader saw as the generic placeholder (its text named it) is merged as that text
+  // and stored back as it was (the same object maps back).
+  const original = new Map<InlineContent, InlineContent>();
+  const asRead = stored
+    ? flatInline(stored).map((i) => {
+        if (i.type !== 'link' || !hiddenLink(i, visible, origin) || !revealsTarget(i, origin)) return i;
+        const shown = placeholderLink(i, lang);
+        original.set(shown, i);
+        return shown;
+      })
+    : null;
+  const merged = mergeHiddenRefs(asRead, (r as Extract<typeof r, { ok: true }>).inline, { visible, origin });
   if (!merged.ok) fail(409, 'hidden_reference_changed', { params: { property: 'rich_text' } });
-  return paragraphs((merged as Extract<typeof merged, { ok: true }>).inline);
+  return paragraphs((merged as Extract<typeof merged, { ok: true }>).inline.map((i) => original.get(i) ?? i));
 }
 
 // --- targets ----------------------------------------------------------------------------------

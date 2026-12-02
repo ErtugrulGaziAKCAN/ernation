@@ -653,7 +653,9 @@ describe('duplicate limits (P4-R21)', () => {
       }
     });
     console.log(`duplicate of ${DUPLICATE_MAX_PAGES} pages with an image each: ${written} rows written, ${read} rows read, lock held ${ms} ms`);
-    expect(written).toBeLessThanOrEqual(10_000);
+    // ≤ 10,000 before Plan 7 Task 6; each copied page (not a row) now also enters pages_recent (P7-R80):
+    // 10,501 measured, still well inside DUPLICATE_ROWS_PER_HOUR (15,000).
+    expect(written).toBeLessThanOrEqual(10_600);
     // Rows read stay bounded at the caps (P4-R75: the free plan reads 5 M rows a day).
     expect(read).toBeLessThanOrEqual(50_000);
   });

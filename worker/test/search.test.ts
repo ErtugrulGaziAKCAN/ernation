@@ -658,11 +658,12 @@ describe('search text writes (F11, migration 0022 triggers)', () => {
     expect((await find(owner, { q: 'metin', title_only: true })).results).toEqual([]);
   });
 
-  it('the D1 copy of a body still writes 3 rows', async () => {
+  // 4 since Plan 7 Task 6: the edit time moves the page in pages_recent (P7-R80; 3 before).
+  it('the D1 copy of a body writes 4 rows', async () => {
     const id = await insertPage({ title: 'Kopya ölçümü', createdBy: owner.id, teamspace: genel });
     const c = countingDb(e.DB);
     await c.db.batch(flushStatements(c.db, id, [para(t('gövde'))], { lastEditAt: Date.now(), lastEditBy: owner.id } as RoomClock));
-    expect(c.rowsWritten()).toBe(3);
+    expect(c.rowsWritten()).toBe(4);
   });
 });
 

@@ -78,16 +78,13 @@ export function parseCursor(view: InboxView, v: string | undefined): Cursor | nu
 }
 
 /**
- * The connection a comment item's comment came through (Plan 7 Task 6, P7-R19/F12): an access
- * token's label, or an OAuth connection's client name with the suffix `connectionLabel`
- * (oauth/connections.ts) gives it; null for the web session and for items without a comment.
- * Read at read time from `comments.via` (one primary-key read per comment item, one more for an
- * agent's), so a renamed token reads renamed.
+ * The connection a comment item's comment came through (Plan 7 Task 6, P7-R19/F12): the label kept on
+ * the comment row when it was written (`comments.via_label`: a token's name, '<client> — OAuth'), so it
+ * stays after the token or grant row is purged (review F6); a generic 'API' / 'OAuth' if an agent row
+ * has none; null for the web session and items without a comment. One primary-key read per comment item.
  */
 const VIA_LABEL = `CASE WHEN k.comment_id IS NOT NULL THEN (
-    SELECT CASE substr(cm.via, 1, 2)
-      WHEN 't:' THEN (SELECT tk.label FROM api_tokens tk WHERE tk.id = substr(cm.via, 3))
-      WHEN 'o:' THEN (SELECT og.client_name || ' — OAuth' FROM oauth_grants og WHERE og.id = substr(cm.via, 3)) END
+    SELECT CASE WHEN cm.via IS NULL THEN NULL ELSE COALESCE(cm.via_label, CASE substr(cm.via, 1, 2) WHEN 't:' THEN 'API' ELSE 'OAuth' END) END
     FROM comments cm WHERE cm.id = k.comment_id) END`;
 
 /**
