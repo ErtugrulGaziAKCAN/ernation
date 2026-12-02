@@ -4,7 +4,8 @@ import { beforeAll, describe, expect, it } from 'vitest';
 import type { AuthUser } from '../src/auth/session';
 import type { Env } from '../src/env';
 import { filesStub, type Files } from '../src/files/files-do';
-import { resolveBlockUploads } from '../src/v1/file-uploads';
+import { attachBatch, attachUploads, purgeExpiredUploads, resolveBlockUploads, UPLOAD_QUOTA_BYTES } from '../src/v1/file-uploads';
+import { signFileUrl, fileSigningKey } from '../src/files/signed';
 import { dbHelpers, json, ops, pid, rows } from './db-helpers';
 import { bootstrapOwner, countingDb, createTeamspace, newUser, ORIGIN, send, type Who } from './helpers';
 
@@ -100,6 +101,8 @@ describe('views', () => {
     expect(table.configuration).toMatchObject({ hidden_properties: [], property_order: expect.any(Array), group_by: null, open_in: expect.any(String) });
     expect(table.configuration.table).toBeDefined();
     expect(table.configuration.board).toBeUndefined();
+    // Templates are invisible to tokens (P7-R83, P7-R68): no template id in a view object.
+    expect(table.configuration).not.toHaveProperty('default_template');
 
     // A board grouped by status, its filter and sorts in Notion's shape, properties by name.
     const board = await ok(await v1('POST', '/v1/views', ownerToken, {
@@ -345,6 +348,124 @@ describe('file uploads', () => {
     await notionError(await v1('GET', `/v1/file_uploads/${crypto.randomUUID()}`, ownerToken), 404, 'upload_not_found');
   });
 
+  it('the attach batch refuses a page trashed after the access read: the upload stays staged (PR8-R1 d)', async () => {
+    const [row] = await rows(owner, db, [{ title: 'Belge 6' }]);
+    const up = await staged(ownerToken, bytesOf(32));
+    const file = (await fileRow(up.id))!;
+    // The access read happened (the page was live); the trash lands before the batch.
+    expect((await send('DELETE', `/api/pages/${row!.id}`, owner)).status).toBe(200);
+    const r = await attachBatch(e.DB, owner.id, row!.id, [{ id: up.id, file_id: file.id }], Date.now());
+    expect(r).toEqual({ ok: false, code: 'page_not_found' });
+    expect(await fileRow(up.id)).toMatchObject({ page_id: null, status: 'uploaded' });
+    // On a live page the same batch attaches.
+    const [live] = await rows(owner, db, [{ title: 'Belge 7' }]);
+    expect(await attachBatch(e.DB, owner.id, live!.id, [{ id: up.id, file_id: file.id }], Date.now())).toEqual({ ok: true });
+    expect(await fileRow(up.id)).toMatchObject({ page_id: live!.id, status: 'attached' });
+  });
+
+  it('a template row answers 404 to a token\'s attach, as a page that does not exist (P7-R83)', async () => {
+    const [row] = await rows(owner, db, [{ title: 'Şablon gibi' }]);
+    await e.DB.prepare('UPDATE pages SET template = 1 WHERE id = ?').bind(row!.id).run();
+    const up = await staged(ownerToken, bytesOf(16));
+    const res = await api('PATCH', `/api/pages/${row!.id}/properties`, ownerToken, { values: { [ek]: [{ name: 'x', file_upload: up.id }] } });
+    expect(res.status).toBe(404);
+    expect((await json(res)).code).toBe('page_not_found');
+    expect(await fileRow(up.id)).toMatchObject({ page_id: null, status: 'uploaded' });
+  });
+
+  it('a failed chunk retag leaves the upload marked, and the cron retags it (P7-R82)', async () => {
+    const [row] = await rows(owner, db, [{ title: 'Belge 8' }]);
+    const up = await staged(ownerToken, bytesOf(48));
+    const file = (await fileRow(up.id))!;
+    const failing = {
+      ...e,
+      FILES: new Proxy(e.FILES, {
+        get(t, k) {
+          if (k === 'get') return (id: DurableObjectId) => new Proxy(t.get(id), { get: (s, m) => (m === 'retag' ? async () => { throw new Error('shard down'); } : Reflect.get(s, m)) });
+          const v = Reflect.get(t, k);
+          return typeof v === 'function' ? v.bind(t) : v;
+        },
+      }),
+    } as Env;
+    const me = { id: owner.id, email: 'sahip@v1-gorunum.test', name: 'Sahip', role: 'owner', status: 'active', inbox_seq: 0, capabilities: ALL_CAPABILITIES, via: 'token', connection: { id: 't:x', label: 'Hata' } } as AuthUser;
+    await attachUploads(failing, me, row!.id, [up.id]);
+    expect(await fileRow(up.id)).toMatchObject({ page_id: row!.id, status: 'attached' });
+    expect(await e.DB.prepare('SELECT retag_pending FROM file_uploads WHERE id = ?').bind(up.id).first('retag_pending')).toBe(1);
+    const tag = () => runInDurableObject(filesStub(e, file.shard) as unknown as DurableObjectStub<Files>, async (_i, state) => state.storage.sql.exec('SELECT page_id AS p FROM chunks WHERE file_id = ?', file.id).one().p);
+    expect(await tag()).toBe(up.id);
+    await purgeExpiredUploads(e, Date.now());
+    expect(await tag()).toBe(row!.id);
+    expect(await e.DB.prepare('SELECT retag_pending FROM file_uploads WHERE id = ?').bind(up.id).first('retag_pending')).toBe(0);
+  });
+
+  it('at most 200 MB staged per person: past it a send is 413 upload_quota (P7-R82)', async () => {
+    expect(UPLOAD_QUOTA_BYTES).toBe(200 * 1024 * 1024);
+    // Someone else's staged bytes do not count; the caller's do.
+    const fake = crypto.randomUUID();
+    await e.DB.prepare(`INSERT INTO files (id, page_id, name, mime, size, chunks, created_by, created_at, shard) VALUES (?1, NULL, 'dolu', 'text/plain', ?2, 1, ?3, ?4, 0)`)
+      .bind(fake, UPLOAD_QUOTA_BYTES - 100, member.id, Date.now()).run();
+    try {
+      const mine = await ok(await v1('POST', '/v1/file_uploads', memberToken, { filename: 'a.txt' }));
+      const form = new FormData();
+      form.set('file', new File([new Uint8Array(200)], 'a.txt'));
+      const body = await notionError(await v1('POST', `/v1/file_uploads/${mine.id}/send`, memberToken, form), 413, 'upload_quota');
+      expect(body).toMatchObject({ code: 'validation_error' });
+      // Within the quota: fine.
+      const small = new FormData();
+      small.set('file', new File([new Uint8Array(50)], 'a.txt'));
+      expect((await ok(await v1('POST', `/v1/file_uploads/${mine.id}/send`, memberToken, small))).status).toBe('uploaded');
+      await staged(otherToken, bytesOf(200));
+    } finally {
+      await e.DB.prepare('DELETE FROM files WHERE id = ?').bind(fake).run();
+    }
+  });
+
+  it('the type comes from the create call, else the part, else the file name, else octet-stream (F10)', async () => {
+    const send1 = async (create: Record<string, unknown>, part: File) => {
+      const made = await ok(await v1('POST', '/v1/file_uploads', ownerToken, create));
+      const form = new FormData();
+      form.set('file', part);
+      return ok(await v1('POST', `/v1/file_uploads/${made.id}/send`, ownerToken, form));
+    };
+    expect((await ok(await v1('POST', '/v1/file_uploads', ownerToken, { filename: 'grafik.png' }))).content_type).toBe('image/png');
+    expect((await send1({ filename: 'veri.bin' }, new File([new Uint8Array(4)], 'x', { type: 'image/webp' }))).content_type).toBe('image/webp');
+    expect((await send1({ filename: 'grafik.png' }, new File([new Uint8Array(4)], 'x'))).content_type).toBe('image/png');
+    expect((await send1({ filename: 'notlar.zzz' }, new File([new Uint8Array(4)], 'x'))).content_type).toBe('application/octet-stream');
+    expect((await send1({ filename: 'grafik.png', content_type: 'text/plain' }, new File([new Uint8Array(4)], 'x', { type: 'image/png' }))).content_type).toBe('text/plain');
+  });
+
+  it('a send streams its part: a form with a field before the file works; a cut body and a file that is not the last part are refused', async () => {
+    const made = await ok(await v1('POST', '/v1/file_uploads', ownerToken, { filename: 'akis.txt', content_type: 'text/plain' }));
+    const boundary = '----ernationTestBoundary';
+    const bytes = bytesOf(5000, 3);
+    const enc = new TextEncoder();
+    const head = enc.encode(`--${boundary}\r\nContent-Disposition: form-data; name="note"\r\n\r\nmerhaba\r\n--${boundary}\r\nContent-Disposition: form-data; name="file"; filename="akis.txt"\r\nContent-Type: text/plain\r\n\r\n`);
+    const tail = enc.encode(`\r\n--${boundary}--\r\n`);
+    const whole = new Uint8Array([...head, ...bytes, ...tail]);
+    const post = (id: string, body: Uint8Array) =>
+      SELF.fetch(`${ORIGIN}/v1/file_uploads/${id}/send`, {
+        method: 'POST', body,
+        headers: { authorization: `Bearer ${ownerToken}`, 'notion-version': V, 'content-type': `multipart/form-data; boundary=${boundary}` },
+      });
+    const sent = await ok(await post(made.id, whole));
+    expect(sent).toMatchObject({ status: 'uploaded', content_length: 5000 });
+    const file = (await fileRow(made.id))!;
+    await runInDurableObject(filesStub(e, file.shard) as unknown as DurableObjectStub<Files>, async (_i, state) => {
+      const got = state.storage.sql.exec<{ data: ArrayBuffer }>('SELECT data FROM chunks WHERE file_id = ? ORDER BY i', file.id).toArray();
+      expect(new Uint8Array(got[0]!.data)).toEqual(bytes);
+    });
+    // The closing boundary missing: refused, nothing kept.
+    const cut = await ok(await v1('POST', '/v1/file_uploads', ownerToken, { filename: 'kesik.txt' }));
+    await notionError(await post(cut.id, whole.slice(0, whole.length - tail.length + 4)), 400, 'invalid_file');
+    expect((await ok(await v1('GET', `/v1/file_uploads/${cut.id}`, ownerToken))).status).toBe('pending');
+    // A part after the file: refused.
+    const after = await ok(await v1('POST', '/v1/file_uploads', ownerToken, { filename: 'sonra.txt' }));
+    const extra = enc.encode(`\r\n--${boundary}\r\nContent-Disposition: form-data; name="x"\r\n\r\ny`);
+    await notionError(await post(after.id, new Uint8Array([...head, ...bytes, ...extra, ...tail])), 400, 'invalid_file');
+    // No form at all.
+    await notionError(await post(after.id, enc.encode('just bytes')), 400, 'invalid_file');
+  });
+
   it('only single-part uploads; a send needs insert_content; a second send is refused', async () => {
     await notionError(await v1('POST', '/v1/file_uploads', ownerToken, { mode: 'multi_part', filename: 'a.bin', number_of_parts: 2 }), 400, 'invalid_request');
     await notionError(await v1('POST', '/v1/file_uploads', ownerToken, { mode: 'external_url', filename: 'a.bin', external_url: 'https://example.com/a.bin' }), 400, 'invalid_request');
@@ -372,3 +493,90 @@ describe('file uploads', () => {
 
 // The member token is used by the view tests above.
 void memberToken;
+
+describe('signed file addresses (P7-R76)', () => {
+  it('a signed address downloads without any credential for an hour; a changed signature, a past expiry or a file moved to another page are refused', async () => {
+    const parent = await pageFor([[owner, 'full']]);
+    const res = await SELF.fetch(`${ORIGIN}/api/files?page=${parent}&name=imza.txt`, { method: 'POST', body: new Uint8Array([1, 2, 3, 4]), headers: { cookie: owner.cookie, 'content-type': 'text/plain', origin: ORIGIN } });
+    expect(res.status, await res.clone().text()).toBe(201);
+    const file = ((await res.json()) as { file: { id: string; url: string } }).file;
+    const now = Date.now();
+    const signed = await signFileUrl(e, ORIGIN, file.url, now);
+    expect(signed.url).toMatch(new RegExp(`^${ORIGIN}/api/files/${parent}/${file.id}\\?exp=\\d+&sig=[A-Za-z0-9_-]+$`));
+    expect(Date.parse(signed.expiry_time)).toBe(now + 3_600_000);
+    const got = await SELF.fetch(signed.url);
+    expect(got.status).toBe(200);
+    expect(new Uint8Array(await got.arrayBuffer())).toEqual(new Uint8Array([1, 2, 3, 4]));
+    expect(got.headers.get('cache-control')).toMatch(/^private, max-age=\d+$/);
+    // A changed signature, or another expiry with this signature.
+    const u = new URL(signed.url);
+    const bad = new URL(u);
+    bad.searchParams.set('sig', u.searchParams.get('sig')!.replace(/^./, (c) => (c === 'A' ? 'B' : 'A')));
+    expect((await SELF.fetch(bad)).status).toBe(404);
+    const later = new URL(u);
+    later.searchParams.set('exp', String(Number(u.searchParams.get('exp')) + 1000));
+    expect((await SELF.fetch(later)).status).toBe(404);
+    // Signed for a time already past.
+    const old = await signFileUrl(e, ORIGIN, file.url, now - 2 * 3_600_000);
+    expect((await SELF.fetch(old.url)).status).toBe(404);
+    // The file moved to another page: its old address no longer opens.
+    const other = await pageFor([[owner, 'full']]);
+    await e.DB.prepare('UPDATE files SET page_id = ? WHERE id = ?').bind(other, file.id).run();
+    expect((await SELF.fetch(signed.url)).status).toBe(404);
+    await e.DB.prepare('UPDATE files SET page_id = ? WHERE id = ?').bind(parent, file.id).run();
+    expect((await SELF.fetch(signed.url)).status).toBe(200);
+    // Gone for good: refused.
+    await e.DB.prepare('UPDATE files SET page_id = NULL WHERE id = ?').bind(file.id).run();
+    expect((await SELF.fetch(signed.url)).status).toBe(404);
+  });
+
+  it('without the secret, only a development host signs (the dev fallback); production signs nothing', () => {
+    expect(fileSigningKey({} as Env, 'https://ernation.test')).not.toBeNull();
+    expect(fileSigningKey({} as Env, 'http://localhost:8787')).not.toBeNull();
+    expect(fileSigningKey({} as Env, 'https://ernation.chairman-atlas.workers.dev')).toBeNull();
+    expect(fileSigningKey({ FILE_URL_SECRET: 'x'.repeat(32) } as unknown as Env, 'https://ernation.chairman-atlas.workers.dev')).not.toBeNull();
+  });
+});
+
+describe('expired uploads', () => {
+  it('the cron claims expired uploads first: a claimed one cannot be attached, and a shard that fails keeps its claim for the next run', async () => {
+    const parent = await pageFor([[owner, 'full']]);
+    const up = await staged(ownerToken, bytesOf(20));
+    const file = (await fileRow(up.id))!;
+    await e.DB.prepare('UPDATE file_uploads SET expires_at = ? WHERE id = ?').bind(Date.now() - 1000, up.id).run();
+    const down = {
+      ...e,
+      FILES: new Proxy(e.FILES, {
+        get(t, k) {
+          if (k === 'get') return (id: DurableObjectId) => new Proxy(t.get(id), { get: (s, m) => (m === 'deleteFiles' ? async () => { throw new Error('shard down'); } : Reflect.get(s, m)) });
+          const v = Reflect.get(t, k);
+          return typeof v === 'function' ? v.bind(t) : v;
+        },
+      }),
+    } as Env;
+    await purgeExpiredUploads(down, Date.now());
+    // Claimed: expired, its staged row and bytes still there for the next run.
+    expect(await e.DB.prepare('SELECT status, file_id FROM file_uploads WHERE id = ?').bind(up.id).first()).toEqual({ status: 'expired', file_id: file.id });
+    expect(await e.DB.prepare('SELECT 1 AS here FROM files WHERE id = ?').bind(file.id).first('here')).toBe(1);
+    expect(await attachBatch(e.DB, owner.id, parent, [{ id: up.id, file_id: file.id }], Date.now() - 5000)).toEqual({ ok: false, code: 'upload_not_found' });
+    await purgeExpiredUploads(e, Date.now());
+    expect(await e.DB.prepare('SELECT status, file_id FROM file_uploads WHERE id = ?').bind(up.id).first()).toEqual({ status: 'expired', file_id: null });
+    expect(await e.DB.prepare('SELECT 1 AS here FROM files WHERE id = ?').bind(file.id).first('here')).toBeNull();
+  });
+
+  it('a run purges more than one batch, within its D1 calls', async () => {
+    const { UPLOAD_PURGE_BATCH, UPLOAD_PURGE_D1_CALLS } = await import('../src/v1/file-uploads');
+    const now = Date.now();
+    const n = UPLOAD_PURGE_BATCH + 50;
+    const ids = Array.from({ length: n }, () => crypto.randomUUID());
+    for (let i = 0; i < n; i += 50) {
+      await e.DB.batch(ids.slice(i, i + 50).map((id) =>
+        e.DB.prepare(`INSERT INTO file_uploads (id, user_id, filename, content_type, status, created_at, expires_at) VALUES (?1, ?2, 'a', 'text/plain', 'pending', ?3, ?4)`).bind(id, owner.id, now - 7_200_000, now - 3_600_000)));
+    }
+    const counted = countingDb(e.DB);
+    await purgeExpiredUploads({ ...e, DB: counted.db as D1Database }, now);
+    expect(counted.calls()).toBeLessThanOrEqual(UPLOAD_PURGE_D1_CALLS);
+    const left = await e.DB.prepare(`SELECT COUNT(*) AS n FROM file_uploads WHERE id IN (SELECT value FROM json_each(?)) AND status = 'pending'`).bind(JSON.stringify(ids)).first('n');
+    expect(left).toBe(0);
+  });
+});

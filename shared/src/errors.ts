@@ -239,6 +239,7 @@ export const ERRORS = {
   upload_not_found: 'Yükleme bulunamadı.',
   upload_expired: 'Yüklemenin süresi doldu; yeniden yükleyin.',
   upload_not_ready: 'Dosya henüz gönderilmedi.',
+  upload_quota: 'Bekleyen yüklemeleriniz en çok {max} MB olabilir; önce onları ekleyin ya da bir saat bekleyin.',
 
   // Comments (Plan 6 Task 3: worker/src/comments, PageRoom.threadOp)
   thread_not_found: 'Yorum dizisi bulunamadı.',

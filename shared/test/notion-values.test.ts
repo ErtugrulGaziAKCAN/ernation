@@ -463,6 +463,13 @@ describe('url and files values name only pages the writer sees', () => {
     expect(fromNotionValue(P.url!, { url: `/p/${ROWS.other}?peek=${ROWS.third}` }, W)).toEqual({ ok: true, value: `/p/${ROWS.other}?peek=${ROWS.third}` });
   });
 
+  it('a file is given by its signed address when the context has one (P7-R76)', () => {
+    const path = `/api/files/${ROWS.self}/${FILE}`;
+    const signed = { url: `${ORIGIN}${path}?exp=1&sig=abc`, expiry_time: '2026-12-02T10:00:00.000Z' };
+    const ctx = { ...CTX, signedFile: (p: string) => (p === path ? signed : undefined) };
+    expect(toNotionValue(P.files!, [{ name: 'kendi', url: path }], ctx)).toMatchObject({ files: [{ name: 'kendi', type: 'file', file: signed }] });
+  });
+
   it('a file of an unseen page, or an external address of one, is refused', () => {
     const files = (f: unknown) => fromNotionValue(P.files!, { files: [f] }, W);
     expect(files({ name: 'a', type: 'file', file: { url: `${ORIGIN}/api/files/${HIDDEN_PAGE}/${FILE}` } })).toMatchObject(refused);

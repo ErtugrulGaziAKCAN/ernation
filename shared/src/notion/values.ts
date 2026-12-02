@@ -42,8 +42,10 @@ export function notionUser(id: string, ctx: NotionCtx): NotionUser {
   return name === null ? { object: 'user', id } : { object: 'user', id, name };
 }
 
-/** An uploaded file's address for a reader: absolute, valid for an hour (Notion's `file` object). */
+/** An uploaded file's address for a reader: absolute, valid for an hour (Notion's `file` object): the signed one when the context has it (P7-R76). */
 export function notionFile(url: string, ctx: NotionCtx): { url: string; expiry_time: string } {
+  const signed = ctx.signedFile?.(url);
+  if (signed) return signed;
   return { url: ctx.origin.replace(/\/+$/, '') + url, expiry_time: new Date(ctx.now + HOUR).toISOString() };
 }
 

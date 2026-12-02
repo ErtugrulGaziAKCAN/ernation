@@ -10,3 +10,10 @@ CREATE TABLE file_uploads (
   created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL
 );
 CREATE INDEX file_uploads_expiry ON file_uploads (expires_at) WHERE status IN ('pending', 'uploaded');
+-- Review round 1 (P7-R82): an attach whose chunk retag failed is marked, and the cron retags it;
+-- the 30-day cleanup of attached and expired rows reads by time; a person's staged bytes (at most
+-- 200 MB) are summed from their page-less `files` rows.
+ALTER TABLE file_uploads ADD COLUMN retag_pending INTEGER NOT NULL DEFAULT 0;
+CREATE INDEX file_uploads_retag ON file_uploads (created_at) WHERE retag_pending = 1;
+CREATE INDEX file_uploads_done ON file_uploads (created_at) WHERE status IN ('attached', 'expired');
+CREATE INDEX files_staged ON files (created_by) WHERE page_id IS NULL;

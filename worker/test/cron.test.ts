@@ -215,7 +215,8 @@ it('an upload older than 1 h is expired by the cron, its chunks dropped from the
 
 it('a whole cron run stays within cronD1Calls() and CRON_SUBREQUESTS with CRON_D1_CALLS.uploads counted', async () => {
   const { CRON_D1_CALLS, CRON_SUBREQUESTS, cronD1Calls } = await import('../src/cron-budget');
-  expect(CRON_D1_CALLS.uploads).toBe(2);
+  const { UPLOAD_PURGE_D1_CALLS } = await import('../src/v1/file-uploads');
+  expect(CRON_D1_CALLS.uploads).toBe(UPLOAD_PURGE_D1_CALLS);
   const now = Date.now();
   // A large purge day: 60 rooms queued, all 8 Files shards in use, and an expired upload in each shard.
   await env.DB.batch([

@@ -8,6 +8,7 @@ import type { Env } from '../env';
 import { userFromGrant } from '../oauth/connections';
 import instructions from './instructions.md';
 import { runValidated, TOOLS, type ToolCtx } from './tools';
+import { LIFTED_PREFIX } from './views-files-tools';
 
 // /mcp (spec §2, §8): Streamable HTTP, stateless, through the Cloudflare
 // `agents` package's createMcpHandler (agents/mcp/server, MCP SDK v2
@@ -155,6 +156,55 @@ async function isBatch(request: Request): Promise<boolean> {
   }
 }
 
+/** A body at least this large may carry a create-attachment `data_base64` worth lifting out (review F3). */
+const LIFT_FROM = 256 * 1024;
+/** The MCP transport's own body limit (@modelcontextprotocol/server's default): a larger body is its 413, unread here. */
+const TRANSPORT_LIMIT = 4 * 1024 * 1024;
+
+const isRecord = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null && !Array.isArray(v);
+
+/**
+ * A create-attachment call with a large `data_base64` (up to 2 MB decoded, P7-R81): the SDK reads
+ * and parses a request body twice, which for 2.8 MB of base64 was most of the 10 ms CPU (review
+ * F3). So the argument is cut out of the body text here without parsing it (base64 holds no quote
+ * or backslash, so the value ends at the next quote; one with a backslash is left alone), kept in
+ * `lifted` (key → value), and the SDK gets the same call with `data_base64:
+ * "ernation-lifted:<key>"` (create-attachment reads `ctx.lifted`). The small body is parsed once
+ * to check that the cut value really was the call's argument; anything else goes on as it came
+ * (null). Only for bodies between LIFT_FROM and TRANSPORT_LIMIT bytes that name the tool.
+ */
+export async function liftAttachment(request: Request): Promise<{ request: Request; lifted: Map<string, string> } | null> {
+  if (request.method !== 'POST') return null;
+  const length = Number(request.headers.get('content-length') ?? Number.NaN);
+  if (!(length >= LIFT_FROM && length <= TRANSPORT_LIMIT)) return null;
+  const text = await request.clone().text();
+  const name = text.indexOf('"data_base64"');
+  if (name < 0 || !text.includes('"create-attachment"')) return null;
+  let at = name + '"data_base64"'.length;
+  while (text[at] === ' ' || text[at] === '\n' || text[at] === '\r' || text[at] === '\t') at++;
+  if (text[at++] !== ':') return null;
+  while (text[at] === ' ' || text[at] === '\n' || text[at] === '\r' || text[at] === '\t') at++;
+  if (text[at] !== '"') return null;
+  const start = at + 1;
+  const end = text.indexOf('"', start);
+  const slash = text.indexOf('\\', start);
+  if (end < 0 || (slash >= 0 && slash < end)) return null;
+  const key = crypto.randomUUID();
+  const placeholder = `${LIFTED_PREFIX}${key}`;
+  const small = `${text.slice(0, start)}${placeholder}${text.slice(end)}`;
+  let msg: unknown;
+  try {
+    msg = JSON.parse(small);
+  } catch {
+    return null; // the SDK answers a parse error itself
+  }
+  const params = isRecord(msg) && msg.method === 'tools/call' && isRecord(msg.params) && msg.params.name === 'create-attachment' ? msg.params : null;
+  if (!params || !isRecord(params.arguments) || params.arguments.data_base64 !== placeholder) return null;
+  const headers = new Headers(request.headers);
+  headers.delete('content-length');
+  return { request: new Request(request.url, { method: 'POST', headers, body: small }), lifted: new Map([[key, text.slice(start, end)]]) };
+}
+
 /** JSON-RPC 2.0 "Invalid Request" for a batch. */
 function batchRefused(): Response {
   return new Response(JSON.stringify({ jsonrpc: '2.0', id: null, error: { code: -32600, message: 'Batches of more than one JSON-RPC message are not supported; send one message per request.' } }), {
@@ -168,12 +218,15 @@ export const mcpApi = {
   async fetch(request: Request, env: Env, ctx: ExecutionContext & { props?: McpProps; auth?: { token?: unknown } }): Promise<Response> {
     const origin = new URL(request.url).origin;
     try {
-      if (await isBatch(request)) return batchRefused();
+      const lift = await liftAttachment(request);
+      // A lifted call is one JSON-RPC object (checked when it was lifted): no batch.
+      if (lift === null && (await isBatch(request))) return batchRefused();
+      const call = lift ? lift.request : request;
       const me = await callerOf(env.DB, ctx.props, ctx.auth);
       if (!me) return invalidToken(origin);
       if (env.AUTH_PROOF) env.AUTH_PROOF.proven = true; // the rate limit may trust this credential now
-      callers.set(request, { db: env.DB, me, origin, env, waitUntil: (p) => ctx.waitUntil(p) });
-      return await handler(request, env, ctx);
+      callers.set(call, { db: env.DB, me, origin, env, waitUntil: (p) => ctx.waitUntil(p), ...(lift ? { lifted: lift.lifted } : {}) });
+      return await handler(call, env, ctx);
     } catch (e) {
       // D1 down while resolving the caller, or a failure the SDK let through: JSON, never the platform's page.
       console.error(e);

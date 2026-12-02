@@ -5,6 +5,7 @@ import { requireUser } from '../auth/session';
 import type { AppEnv, Env } from '../env';
 import { requireLive, requireTemplateWrite } from '../pages/write';
 import { CHUNK_BYTES, filesStub, isStorageFull, type PutResult } from './files-do';
+import { verifyFileSignature } from './signed';
 
 // POST /api/files and GET /api/files/:pageId/:fileId (Plan 3 Task 8): images and attachments
 // of a page. D1 keeps the `files` row and the quota (meta `files_bytes`, `max_file_mb`); the
@@ -254,12 +255,16 @@ export async function addPageFile(
   return { id, url: `/api/files/${pageId}/${id}`, name, mime, size };
 }
 
-/** Streams `body` into file `id`'s chunks (tagged with page `pageId`) in shard `shard`; a failure gives the reservation back and refuses. */
-export async function storeBytes(env: Env, id: string, pageId: string, shard: number, body: ReadableStream<Uint8Array> | null, size: number): Promise<void> {
+/**
+ * Streams `body` into file `id`'s chunks (tagged with page `pageId`) in shard `shard`; a failure gives
+ * the reservation back and refuses (400 invalid_file, 413 storage_full). `upTo`: the body may be
+ * shorter than `size` (Files.put); the bytes stored are returned.
+ */
+export async function storeBytes(env: Env, id: string, pageId: string, shard: number, body: ReadableStream<Uint8Array> | null, size: number, upTo = false): Promise<number> {
   const stub = filesStub(env, shard);
   let stored: PutResult;
   try {
-    stored = await stub.put(id, pageId, body ?? new Blob([]).stream(), size);
+    stored = await stub.put(id, pageId, body ?? new Blob([]).stream(), size, upTo ? { upTo } : {});
   } catch (e) {
     // The call itself failed (the object reports its own stream errors as `stream_error`): it may have written chunks.
     await Promise.allSettled([unreserve(env.DB, id, size), stub.deleteFile(id)]);
@@ -277,6 +282,7 @@ export async function storeBytes(env: Env, id: string, pageId: string, shard: nu
     }
     fail(400, 'invalid_file');
   }
+  return stored.bytes;
 }
 
 /**
@@ -369,15 +375,42 @@ export function fileName(raw: string | undefined): string | null {
  * is an `application/octet-stream` attachment, so an uploaded HTML page never runs on our origin.
  */
 files.get('/:pageId/:fileId', async (c) => {
-  const me = await requireUser(c);
   const { pageId, fileId } = c.req.param();
+  // A signed address (`?exp=&sig=`, files/signed.ts, P7-R76) is its own credential: no session or token.
+  if (c.req.query('sig') !== undefined) return signedDownload(c, pageId, fileId);
+  const me = await requireUser(c);
   const db = c.env.DB;
   const { access, extra } = await pageAccess(db, me, pageId, [
     db.prepare('SELECT name, mime, size, shard FROM files WHERE id = ?1 AND page_id = ?2').bind(fileId, pageId),
   ]);
   checkLevel(access, 'view');
-  const file = (extra[0]?.results[0] as { name: string; mime: string; size: number; shard: number } | undefined) ?? fail(404, 'file_not_found');
+  const file = (extra[0]?.results[0] as StoredFile | undefined) ?? fail(404, 'file_not_found');
+  return serveFile(c, fileId, file, servingHeaders(file.mime, file.name));
+});
+
+type StoredFile = { name: string; mime: string; size: number; shard: number };
+
+/**
+ * GET /api/files/<page>/<file>?exp=&sig=: the file for anyone holding a signed address, while the
+ * signature holds, the hour has not passed and the file is still that page's (moved, purged or
+ * staged again: 404 file_not_found, as a wrong signature). Cached privately only until it expires.
+ * One D1 call.
+ */
+async function signedDownload(c: Context<AppEnv>, pageId: string, fileId: string): Promise<Response> {
+  const now = Date.now();
+  const exp = c.req.query('exp');
+  if (!(await verifyFileSignature(c.env, new URL(c.req.url).origin, pageId, fileId, exp, c.req.query('sig'), now))) fail(404, 'file_not_found');
+  const file = await c.env.DB.prepare(
+    'SELECT f.name, f.mime, f.size, f.shard FROM files f JOIN pages p ON p.id = f.page_id WHERE f.id = ?1 AND f.page_id = ?2',
+  ).bind(fileId, pageId).first<StoredFile>();
+  if (!file) fail(404, 'file_not_found');
   const headers = servingHeaders(file.mime, file.name);
+  headers['cache-control'] = `private, max-age=${Math.max(0, Math.floor((Number(exp) - now) / 1000))}`;
+  return serveFile(c, fileId, file, headers);
+}
+
+/** The file's bytes (a HEAD: only its headers), with one `Range` as 206. */
+async function serveFile(c: Context<AppEnv>, fileId: string, file: StoredFile, headers: Record<string, string>): Promise<Response> {
   // HEAD (a file block's size): the row says it all; the Files object is not asked.
   if (c.req.method === 'HEAD') return new Response(null, { status: 200, headers: { ...headers, 'content-length': String(file.size) } });
   const range = byteRange(c.req.header('range'), file.size);
@@ -391,7 +424,21 @@ files.get('/:pageId/:fileId', async (c) => {
   headers['content-length'] = String(length);
   if (range) headers['content-range'] = `bytes ${range.start}-${range.end}/${file.size}`;
   return new Response(fixed.readable, { status: range ? 206 : 200, headers });
-});
+}
+
+const EXTENSION_TYPES: Record<string, string> = {
+  png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', gif: 'image/gif', webp: 'image/webp', svg: 'image/svg+xml', avif: 'image/avif', heic: 'image/heic',
+  pdf: 'application/pdf', mp4: 'video/mp4', webm: 'video/webm', mov: 'video/quicktime', mp3: 'audio/mpeg', wav: 'audio/wav', ogg: 'audio/ogg', m4a: 'audio/mp4',
+  txt: 'text/plain', md: 'text/markdown', csv: 'text/csv', json: 'application/json', html: 'text/html', zip: 'application/zip',
+  doc: 'application/msword', docx: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+  xls: 'application/vnd.ms-excel', xlsx: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+  ppt: 'application/vnd.ms-powerpoint', pptx: 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+};
+
+/** A file's media type by its name's extension; null when the extension is unknown. (`servingHeaders` still decides how it is served.) */
+export function typeOfName(name: string): string | null {
+  return EXTENSION_TYPES[/\.([a-z0-9]+)$/i.exec(name)?.[1]?.toLowerCase() ?? ''] ?? null;
+}
 
 const INLINE_POLICY = "default-src 'none'; frame-ancestors 'self'";
 const SVG_POLICY = "sandbox; default-src 'none'; style-src 'unsafe-inline'; img-src data:; frame-ancestors 'self'";

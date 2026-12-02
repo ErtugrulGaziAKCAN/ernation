@@ -232,6 +232,7 @@ export const en: Messages = {
     upload_not_found: 'Upload not found.',
     upload_expired: 'The upload has expired; upload it again.',
     upload_not_ready: 'The file has not been sent yet.',
+    upload_quota: 'Your pending uploads can take at most {max} MB; attach them first or wait an hour.',
     thread_not_found: 'Comment thread not found.',
     comment_not_found: 'Comment not found.',
     invalid_comment: 'The comment is not valid.',

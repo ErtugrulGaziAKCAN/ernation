@@ -1,11 +1,12 @@
-import { blocksToMarkdown, cutPart, filePageOfHref, firstCutAfter, ownPathOf, type Block, type FullView, type ViewOp } from '@ernation/shared';
+import { blocksToMarkdown, cutPart, filePageOfHref, firstCutAfter, isObj, ownPathOf, type Block, type FullView, type PropertyDef, type ViewOp } from '@ernation/shared';
 import { z } from 'zod';
 import { pageAccess, rankOnPageSql } from '../acl/acl';
 import { fail } from '../auth/http';
 import { agentNamesStatements, agentViewFields } from '../databases/query';
 import { unwrap } from '../databases/result';
 import { callerOf, workspace } from '../databases/stub';
-import { addPageFile, cleanMime, fileName, MB } from '../files/routes';
+import { addPageFile, cleanMime, fileName, MB, typeOfName } from '../files/routes';
+import { signFileUrl, signFileUrls } from '../files/signed';
 import { refusedHost } from '../files/link-preview';
 import { agentPage, levelFor, listVersions, restoreVersion } from '../history/routes';
 import { checkLevel } from '../acl/acl';
@@ -13,7 +14,7 @@ import { codePoints, FETCH_PART_CHARS } from '../content/paging';
 import { listFavorites, MAX_FAVORITE_CHANGES, requireLive, requireTemplateWrite, updateFavorites } from '../pages/write';
 import { roomStub } from '../rooms/page-room';
 import { readView, readViews, viewFieldsIn, viewObject, writeView, type ViewsOf } from '../v1/views';
-import { pageId, resolveIds, type ToolCtx, type ToolDef } from './tools';
+import type { ToolCtx, ToolDef } from './tools';
 
 // MCP tools of Plan 7 Task 7 (parity §2.20 "MCP: veritabanı ve görünüm yönetimi", "sürümler",
 // "dosyalar", "favoriler"): views by property name, attachments, file download addresses, page
@@ -21,8 +22,20 @@ import { pageId, resolveIds, type ToolCtx, type ToolDef } from './tools';
 // files/routes.ts, history/routes.ts, pages/write.ts). As everywhere: a page, database or view the
 // caller cannot see is not found, and content under a template is not shown (P7-R57).
 //
-// This module is loaded by tools.ts (TOOLS) and imports its helpers back: they are used only when a
-// tool runs, never while the modules load.
+// tools.ts lists these tools with `viewsFilesTools(kit)`, handing over its page id resolvers: this
+// module imports nothing but types from tools.ts, so either may load first (review F8).
+
+/** tools.ts's page id resolvers (`pageId`, `resolveIds`). */
+export type ToolKit = {
+  pageId(ctx: { db: D1Database; me: ToolCtx['me'] }, v: string): Promise<string>;
+  resolveIds(ctx: { db: D1Database; me: ToolCtx['me'] }, raws: (string | null | undefined)[]): Promise<(v: string) => string>;
+};
+let kit: ToolKit | null = null;
+const tk = (): ToolKit => kit ?? (() => {
+  throw new Error('viewsFilesTools(kit) was not called');
+})();
+const pageId: ToolKit['pageId'] = (ctx, v) => tk().pageId(ctx, v);
+const resolveIds: ToolKit['resolveIds'] = (ctx, raws) => tk().resolveIds(ctx, raws);
 
 const ISO = (ms: number) => new Date(ms).toISOString();
 
@@ -39,7 +52,7 @@ const pageUrl = (origin: string, id: string) => `${origin}/p/${id}`;
 
 const PAGE = z.string().min(1).max(500).describe('Page id, its link, or a row’s ID such as GOREV-12. / Sayfa kimliği, bağlantısı ya da GOREV-12 gibi satır kimliği.');
 const DATABASE = z.string().min(1).max(500).describe('Database id or link. / Veritabanı kimliği ya da bağlantısı.');
-const VIEW_ID = z.string().min(1).max(100).describe('The view’s id (fetch of the database lists its views). / Görünüm kimliği (veritabanının fetch’i listeler).');
+const VIEW_ID = z.string().min(1).max(100).describe('The view’s id (fetch of the database lists its views; get-view reads one). / Görünüm kimliği (veritabanının fetch’i listeler).');
 const VIEW_TYPE = z.enum(['table', 'board', 'list', 'gallery', 'calendar', 'chart', 'form']);
 const FILTER = z
   .record(z.string(), z.unknown())
@@ -85,6 +98,61 @@ async function viewFields(ctx: ToolCtx, db: ViewsOf, args: ViewArgs): Promise<Pa
   return { ...rest, ...('filter' in fields ? { filter: fields.filter as FullView['filter'] } : {}), ...('sorts' in fields ? { sorts: fields.sorts as FullView['sorts'] } : {}) };
 }
 
+/** A Plan 4 filter as `query` takes it from an agent: properties and options by name, other values as stored, `{"$hidden": n}` kept. */
+function agentFilter(props: Map<string, PropertyDef>, f: unknown): unknown {
+  if (!isObj(f)) return f;
+  for (const k of ['and', 'or'] as const) if (Array.isArray(f[k])) return { [k]: (f[k] as unknown[]).map((x) => agentFilter(props, x)) };
+  const prop = typeof f.property === 'string' ? props.get(f.property) : undefined;
+  if (!prop) return f;
+  const out: Record<string, unknown> = { ...f, property: prop.name };
+  const v = f.value;
+  if (typeof v === 'string' && (prop.type === 'select' || prop.type === 'multi_select' || prop.type === 'status') && !v.startsWith('group:')) {
+    out.value = (prop.config as { options: { id: string; name: string }[] }).options.find((o) => o.id === v)?.name ?? v;
+  }
+  return out;
+}
+
+/**
+ * A view as the MCP view tools read and take it (`get-view`, and the answers of `create-view` and
+ * `update-view`): filter, sorts, grouping, hidden properties and order by property name, as `query`
+ * and the tools' input take them, so a read can be written back; a value naming a page the caller
+ * cannot see is `{"$hidden": n}` (P7-R83). `settings`: the rest as the view API gives it (property
+ * ids). The view's default template is left out (P7-R68).
+ */
+function agentView(v: FullView, db: ViewsOf): Record<string, unknown> {
+  const props = new Map(db.schema.properties.map((p) => [p.id, p]));
+  const name = (id: string) => props.get(id)?.name ?? id;
+  const group = (g: FullView['group_by']) => (g ? { ...g, property: name(g.property) } : null);
+  const { group_by: _g, sub_group_by: _s, hidden_properties: _h, property_order: _o, ...settings } = viewObject(v, db).configuration as Record<string, unknown>;
+  return {
+    id: v.id,
+    name: v.name,
+    type: v.type,
+    database: db.id,
+    filter: v.filter ? agentFilter(props, v.filter) : null,
+    sorts: (v.sorts ?? []).map((s) => ('property' in s ? { property: name(s.property), direction: s.direction } : s)),
+    group_by: group(v.group_by),
+    sub_group_by: group(v.sub_group_by),
+    hidden_properties: (v.hidden ?? []).map(name),
+    property_order: (v.order ?? []).map(name),
+    settings,
+  };
+}
+
+const getViewTool: ToolDef<z.ZodObject<{ view: typeof VIEW_ID }>> = {
+  name: 'get-view',
+  capability: 'read_content',
+  title: 'Read a saved view',
+  description:
+    'A saved view of a database you can see, in the form create-view and update-view take: filter, sorts and grouping by property name. A filter value {"$hidden": n} names a page you cannot see: to change the view without losing it, send the filter back with that value unchanged. / Türkçe: Kayıtlı bir görünümü create-view/update-view’in aldığı biçimde (alan adlarıyla) verir; {"$hidden": n} değerlerini geri gönderirken değiştirmeyin.',
+  inputSchema: z.object({ view: VIEW_ID }),
+  annotations: { readOnlyHint: true },
+  async run(ctx, { view: id }) {
+    const { db, view } = await readView(ctx.env, ctx.me, id);
+    return { view: agentView(view, db) };
+  },
+};
+
 const createViewTool: ToolDef<z.ZodObject<{
   database: typeof DATABASE; type: typeof VIEW_TYPE; name: z.ZodString; filter: typeof FILTER; sorts: typeof SORTS; group_by: typeof GROUP; sub_group_by: typeof GROUP;
   hidden_properties: typeof NAMES; property_order: typeof NAMES; settings: typeof SETTINGS;
@@ -93,7 +161,7 @@ const createViewTool: ToolDef<z.ZodObject<{
   capability: 'update_content',
   title: 'Add a view to a database',
   description:
-    'Add a saved view (table, board, list, gallery, calendar, chart or form) at the end of a database’s views, with its filter, sorts and grouping by property name as query takes them (a board groups by group_by). Needs edit access on the database. Answers the view as the view API gives it (property ids). / Türkçe: Veritabanına kayıtlı görünüm ekler (filtre, sıralama ve gruplama alan adlarıyla); düzenleme erişimi gerekir.',
+    'Add a saved view (table, board, list, gallery, calendar, chart or form) at the end of a database’s views, with its filter, sorts and grouping by property name as query takes them (a board groups by group_by). Needs edit access on the database. Answers the view as get-view reads it. / Türkçe: Veritabanına kayıtlı görünüm ekler (filtre, sıralama ve gruplama alan adlarıyla); düzenleme erişimi gerekir.',
   inputSchema: z.object({
     database: DATABASE,
     type: VIEW_TYPE,
@@ -113,7 +181,7 @@ const createViewTool: ToolDef<z.ZodObject<{
     const before = new Set(db.views.map((v) => v.id));
     const views = await writeView(ctx.env, ctx.me, db.id, { op: 'add', view: { ...fields, name: args.name, type: args.type } as Extract<ViewOp, { op: 'add' }>['view'] });
     const made = views.find((v) => !before.has(v.id)) ?? fail(409, 'page_conflict');
-    return { view: viewObject(made, { ...db, views }) };
+    return { view: agentView(made, { ...db, views }) };
   },
 };
 
@@ -125,7 +193,7 @@ const updateViewTool: ToolDef<z.ZodObject<{
   capability: 'update_content',
   title: 'Change or delete a view',
   description:
-    'Change a saved view of a database: only the fields you give change (filter, sorts and grouping by property name, as query takes them), or `delete: true` removes it (a database keeps at least one view). Filter values read as {"$hidden": n} name pages you cannot see: send them back unchanged to keep them. Needs edit access on the database; confirm a delete with the user. / Türkçe: Görünümü değiştirir ya da `delete: true` ile siler (son görünüm silinemez); {"$hidden": n} değerlerini olduğu gibi bırakın.',
+    'Change a saved view of a database: only the fields you give change (filter, sorts and grouping by property name, as query takes them), or `delete: true` removes it (a database keeps at least one view). Filter values read (get-view) as {"$hidden": n} name pages you cannot see: send them back unchanged to keep them; one you make up is invalid_view. Answers the view as get-view reads it. Needs edit access on the database; confirm a delete with the user. / Türkçe: Görünümü değiştirir ya da `delete: true` ile siler (son görünüm silinemez); {"$hidden": n} değerlerini olduğu gibi bırakın.',
   inputSchema: z.object({
     view: VIEW_ID,
     name: z.string().max(200).optional(),
@@ -149,37 +217,57 @@ const updateViewTool: ToolDef<z.ZodObject<{
     }
     const patch = await viewFields(ctx, db, args);
     const views = await writeView(ctx.env, ctx.me, db.id, { op: 'update', id: view.id, patch });
-    return { view: viewObject(views.find((v) => v.id === view.id) ?? fail(404, 'view_not_found'), { ...db, views }) };
+    return { view: agentView(views.find((v) => v.id === view.id) ?? fail(404, 'view_not_found'), { ...db, views }) };
   },
 };
 
 // --- files -------------------------------------------------------------------------------------------
 
-/** create-attachment's limit (data_base64 and url alike). */
+/** create-attachment's limit for `url` downloads. */
 const MAX_ATTACHMENT_MB = 5;
 const MAX_ATTACHMENT_BYTES = MAX_ATTACHMENT_MB * MB;
+/**
+ * create-attachment's limit for `data_base64` (decoded; P7-R81): its base64 and the JSON-RPC envelope
+ * stay under the MCP transport's 4 MiB request limit. Larger files go through /v1/file_uploads.
+ */
+const MAX_DATA_MB = 2;
+const MAX_DATA_BYTES = MAX_DATA_MB * MB;
 /** How long a url download may take. */
 const DOWNLOAD_MS = 10_000;
-
-const EXTENSION_TYPES: Record<string, string> = {
-  png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', gif: 'image/gif', webp: 'image/webp', svg: 'image/svg+xml', avif: 'image/avif',
-  pdf: 'application/pdf', mp4: 'video/mp4', webm: 'video/webm', mov: 'video/quicktime', mp3: 'audio/mpeg', wav: 'audio/wav', ogg: 'audio/ogg', m4a: 'audio/mp4',
-  txt: 'text/plain', md: 'text/markdown', csv: 'text/csv', json: 'application/json', html: 'text/html', zip: 'application/zip',
-};
-const typeOfName = (name: string) => EXTENSION_TYPES[/\.([a-z0-9]+)$/i.exec(name)?.[1]?.toLowerCase() ?? ''] ?? 'application/octet-stream';
 
 /** The media block a file goes in, by its type. */
 const mediaType = (mime: string): Block['type'] =>
   (mime.startsWith('image/') ? 'image' : mime.startsWith('video/') ? 'video' : mime.startsWith('audio/') ? 'audio' : mime === 'application/pdf' ? 'pdf' : 'file') as Block['type'];
 
-/** Base64 (standard or URL alphabet, padding optional) → bytes, or null when it is not base64. */
-function base64Bytes(text: string): Uint8Array | null {
-  const clean = text.replace(/\s+/g, '').replace(/-/g, '+').replace(/_/g, '/');
-  if (!/^[A-Za-z0-9+/]*={0,2}$/.test(clean)) return null;
-  const from = (Uint8Array as unknown as { fromBase64?: (s: string) => Uint8Array }).fromBase64;
+/**
+ * A `data_base64` server.ts lifted out of a large create-attachment call (review F3): the argument
+ * the SDK sees is this prefix and a key into `ctx.lifted`, so the SDK reads and parses a small body
+ * instead of 2.8 MB twice.
+ */
+export const LIFTED_PREFIX = 'ernation-lifted:';
+
+type FromBase64 = (s: string, o: { alphabet: 'base64' | 'base64url'; lastChunkHandling: 'loose' }) => Uint8Array;
+const fromBase64 = (Uint8Array as unknown as { fromBase64?: FromBase64 }).fromBase64;
+
+/**
+ * Base64 (standard or URL alphabet, padding optional, ASCII whitespace ignored) → bytes, or null when
+ * it is not base64. `Uint8Array.fromBase64` checks the alphabet itself in native code (no regex pass
+ * over the text: review F3, about 0.6 ms for 5 MiB); `atob` is only a fallback for runtimes without it.
+ */
+export function base64Bytes(text: string): Uint8Array | null {
+  if (fromBase64) {
+    // The standard alphabet first (one native pass); the URL alphabet only when that refuses.
+    for (const alphabet of ['base64', 'base64url'] as const) {
+      try {
+        return fromBase64(text, { alphabet, lastChunkHandling: 'loose' });
+      } catch {
+        // the other alphabet, or not base64 at all
+      }
+    }
+    return null;
+  }
   try {
-    if (from) return from(clean.length % 4 === 0 ? clean : clean + '='.repeat(4 - (clean.length % 4)));
-    const bin = atob(clean);
+    const bin = atob(text.replace(/-/g, '+').replace(/_/g, '/'));
     const out = new Uint8Array(bin.length);
     for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
     return out;
@@ -241,12 +329,13 @@ const createAttachmentTool: ToolDef<z.ZodObject<{
   capability: 'insert_content',
   title: 'Attach a file to a page',
   description:
-    `Store a file on a page, from a public https \`url\` (no redirects) or from \`data_base64\`, at most ${MAX_ATTACHMENT_MB} MB, and get its address and the media tag (<image/>, <video/>, <audio/>, <pdf/> or <file/>) to put into the page with update-page. The file belongs to the page: it follows the page’s access and goes with it. Needs edit_content on the page. / Türkçe: Sayfaya dosya ekler (https bağlantısından ya da base64; en çok ${MAX_ATTACHMENT_MB} MB) ve update-page ile gövdeye koyulacak medya etiketini verir.`,
+    `Store a file on a page, from a public https \`url\` (no redirects, at most ${MAX_ATTACHMENT_MB} MB) or from \`data_base64\` (at most ${MAX_DATA_MB} MB; larger files go through the REST upload, POST /v1/file_uploads), and get the media tag (<image/>, <video/>, <audio/>, <pdf/> or <file/>) to put into the page with update-page, and a download address valid for an hour. The file belongs to the page: it follows the page’s access and goes with it. Needs edit_content on the page. / Türkçe: Sayfaya dosya ekler (https bağlantısından en çok ${MAX_ATTACHMENT_MB} MB ya da base64 en çok ${MAX_DATA_MB} MB; daha büyüğü REST yüklemesiyle) ve update-page ile gövdeye koyulacak medya etiketini verir.`,
   inputSchema: z.object({
     page: PAGE,
     name: z.string().min(1).max(255).describe('The file name, with its extension. / Uzantısıyla dosya adı.'),
     url: z.string().max(2000).optional().describe('A public https address of the file. / Dosyanın herkese açık https adresi.'),
-    data_base64: z.string().max(Math.ceil(MAX_ATTACHMENT_BYTES / 3) * 4 + 1024).optional().describe('The file’s bytes in base64. / Dosyanın base64 baytları.'),
+    // A little over the limit still parses, so the tool answers its own file_too_large.
+    data_base64: z.string().max(Math.ceil(MAX_DATA_BYTES / 3) * 4 + 4096).optional().describe(`The file’s bytes in base64, at most ${MAX_DATA_MB} MB decoded. / Dosyanın base64 baytları (en çok ${MAX_DATA_MB} MB).`),
     content_type: z.string().max(127).optional().describe('Its media type; from the name (or the download) when omitted. / Ortam türü.'),
   }),
   annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
@@ -261,30 +350,34 @@ const createAttachmentTool: ToolDef<z.ZodObject<{
     let bytes: Uint8Array;
     let fetched: string | null = null;
     if (args.data_base64 !== undefined) {
-      bytes = base64Bytes(args.data_base64) ?? fail(400, 'invalid_file');
-      if (bytes.byteLength > MAX_ATTACHMENT_BYTES) fail(400, 'file_too_large', { params: { max: MAX_ATTACHMENT_MB } });
+      const raw = args.data_base64.startsWith(LIFTED_PREFIX) ? ctx.lifted?.get(args.data_base64.slice(LIFTED_PREFIX.length)) : args.data_base64;
+      bytes = (raw === undefined ? null : base64Bytes(raw)) ?? fail(400, 'invalid_file');
+      if (bytes.byteLength > MAX_DATA_BYTES) fail(400, 'file_too_large', { params: { max: MAX_DATA_MB } });
     } else {
       const got = await download(args.url!, new URL(ctx.origin).hostname);
       bytes = got.bytes;
       fetched = got.mime;
     }
-    const mime = cleanMime(args.content_type ?? (fetched && !fetched.startsWith('application/octet-stream') ? fetched : typeOfName(name)));
-    const file = await addPageFile(ctx.env, ctx.me, id, { name, mime, size: bytes.byteLength, body: new Blob([bytes]).stream() });
+    const mime = cleanMime(args.content_type ?? (fetched && !fetched.startsWith('application/octet-stream') ? fetched : (typeOfName(name) ?? 'application/octet-stream')));
+    // The bytes as they are (no copy into a Blob).
+    const body = new ReadableStream<Uint8Array>({ start: (c) => (c.enqueue(bytes), c.close()) });
+    const file = await addPageFile(ctx.env, ctx.me, id, { name, mime, size: bytes.byteLength, body });
     const block = { id: crypto.randomUUID(), type: mediaType(mime), props: { url: file.url, name, caption: '' }, children: [] } as unknown as Block;
-    return { url: ctx.origin + file.url, markdown: blocksToMarkdown([block]), file: { id: file.id, name, mime, size: file.size } };
+    // A signed address, valid for an hour without a credential (P7-R76).
+    const signed = await signFileUrl(ctx.env, ctx.origin, file.url);
+    return { url: signed.url, expiry_time: signed.expiry_time, markdown: blocksToMarkdown([block]), file: { id: file.id, name, mime, size: file.size } };
   },
 };
 
 /** At most this many addresses per get-file-download-urls call. */
 const MAX_DOWNLOAD_URLS = 25;
-const HOUR_MS = 3_600_000;
 
 const downloadUrlsTool: ToolDef<z.ZodObject<{ urls: z.ZodArray<z.ZodString> }>> = {
   name: 'get-file-download-urls',
   capability: 'read_content',
   title: 'Download addresses of files',
   description:
-    `Absolute download addresses for files of pages you can see, as fetch shows them in a body (src="/api/files/…") or a files property, up to ${MAX_DOWNLOAD_URLS} a call. Download with this connection’s access token as \`Authorization: Bearer ern_…\`. A file of a page you cannot see, or one that does not exist, is listed under \`unresolved\`. / Türkçe: Görebildiğiniz sayfaların dosyaları için tam indirme adresleri (erişim anahtarıyla indirilir); göremediğiniz ya da olmayan dosyalar \`unresolved\` altında.`,
+    `Download addresses for files of pages you can see, as fetch shows them in a body (src="/api/files/…") or a files property, up to ${MAX_DOWNLOAD_URLS} a call. Each address works without any credential until its \`expiry_time\` (an hour); call again for fresh ones. Keep the /api/files/… address, not the download one, when you edit a page. A file of a page you cannot see, or one that does not exist, is listed under \`unresolved\`. / Türkçe: Görebildiğiniz sayfaların dosyaları için bir saat geçerli, kimlik istemeyen indirme adresleri; göremediğiniz ya da olmayan dosyalar \`unresolved\` altında.`,
   inputSchema: z.object({ urls: z.array(z.string().min(1).max(2000)).min(1).max(MAX_DOWNLOAD_URLS).describe('File addresses. / Dosya adresleri.') }),
   annotations: { readOnlyHint: true },
   async run(ctx, { urls }) {
@@ -302,11 +395,14 @@ const downloadUrlsTool: ToolDef<z.ZodObject<{ urls: z.ZodArray<z.ZodString> }>> 
       ).bind(JSON.stringify(pairs), ctx.me.id).all<{ k: string }>();
       for (const row of r.results) found.add(row.k);
     }
-    const expiry = ISO(Date.now() + HOUR_MS);
+    const shown = asked.filter((a) => a.path && found.has(`${a.page}/${a.file}`));
+    // Signed addresses (P7-R76): one HMAC each, valid for an hour without a credential.
+    const signed = await signFileUrls(ctx.env, ctx.origin, shown.map((a) => a.path!));
     const files: { url: string; download_url: string; expiry_time: string }[] = [];
     const unresolved: { url: string; reason: 'file_not_found' }[] = [];
     for (const a of asked) {
-      if (a.path && found.has(`${a.page}/${a.file}`)) files.push({ url: a.url, download_url: ctx.origin + a.path, expiry_time: expiry });
+      const sig = a.path && found.has(`${a.page}/${a.file}`) ? signed.get(a.path) : undefined;
+      if (sig) files.push({ url: a.url, download_url: sig.url, expiry_time: sig.expiry_time });
       else unresolved.push({ url: a.url, reason: 'file_not_found' });
     }
     return { files, unresolved };
@@ -432,7 +528,14 @@ const updateFavoritesTool: ToolDef<z.ZodObject<{ add: typeof IDS; remove: typeof
   },
 };
 
+/** The tools of this module, with tools.ts's page id resolvers (`kit`). */
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
-export const VIEWS_FILES_TOOLS: ToolDef<any>[] = [
-  createViewTool, updateViewTool, createAttachmentTool, downloadUrlsTool, listVersionsTool, getVersionTool, restoreVersionTool, listFavoritesTool, updateFavoritesTool,
+export function viewsFilesTools(helpers: ToolKit): ToolDef<any>[] {
+  kit = helpers;
+  return VIEWS_FILES_TOOLS;
+}
+
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+const VIEWS_FILES_TOOLS: ToolDef<any>[] = [
+  getViewTool, createViewTool, updateViewTool, createAttachmentTool, downloadUrlsTool, listVersionsTool, getVersionTool, restoreVersionTool, listFavoritesTool, updateFavoritesTool,
 ];

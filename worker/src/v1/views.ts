@@ -51,14 +51,18 @@ const CONFIG_FIELDS: Record<string, keyof FullView> = {
 /** The settings block of each view type (only its own type's goes out). */
 const TYPE_BLOCKS: ReadonlySet<string> = new Set(['table', 'board', 'gallery', 'calendar', 'chart', 'form']);
 
-/** A view as Notion's view object (the database's data source is the database itself until Plan 8 fills `data_source_id`). */
+/**
+ * A view as Notion's view object (the database's data source is the database itself until Plan 8
+ * fills `data_source_id`). Only tokens and connectors read it (/v1, MCP): the view's default
+ * template is left out.
+ */
 export function viewObject(v: FullView, db: ViewsOf): Record<string, unknown> {
   const configuration: Record<string, unknown> = {};
   for (const [key, field] of Object.entries(CONFIG_FIELDS)) {
     if (TYPE_BLOCKS.has(field) && field !== v.type) continue;
     configuration[key] = v[field] ?? null;
   }
-  configuration.default_template = v.default_template ?? null;
+  // No `default_template`: a template is invisible to tokens and connectors, its id included (P7-R83, P7-R68).
   return {
     object: 'view',
     id: v.id,

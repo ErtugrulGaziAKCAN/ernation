@@ -36,6 +36,7 @@ ErNation is a team workspace of pages, like Notion. This connector acts for one 
 | remove someone's access | `unshare-page` |
 | find a person to share with | `list-users` |
 | check who you act for | `get-self` |
+| read a saved view's filter, sorts and grouping | `get-view` |
 | add a saved view to a database (board, calendar…) | `create-view` |
 | change or delete a saved view | `update-view` (`delete: true` removes it) |
 | put a file or image into a page | `create-attachment`, then `update-page` with the `markdown` it gives |
@@ -91,8 +92,8 @@ ErNation is a team workspace of pages, like Notion. This connector acts for one 
 
 ## Görünümler, dosyalar, sürümler / Views, files, versions
 
-- **Views** (`create-view`, `update-view`) take filters, sorts and grouping by property **name**, exactly as `query` does; they answer the view with property ids (as the view API gives it). A filter value read as `{"$hidden": n}` names a page the user cannot see: send it back unchanged to keep it; never make one up (`invalid_view`). A database keeps at least one view (`last_view`). Confirm a view delete with the user.
-- **Files**: `create-attachment` stores a file (a public https `url` without redirects, or `data_base64`, at most 5 MB) on a page and returns `markdown`, the media tag (`<image src="/api/files/…"/>`, `<file …/>`…) to put into the body with `update-page` (append or replace). The file follows the page's access. `get-file-download-urls` turns the `/api/files/…` addresses `fetch` shows into absolute download addresses (fetched with the connection's access token); a file of a page the user cannot see is under `unresolved`.
+- **Views** (`get-view`, `create-view`, `update-view`) read and take filters, sorts and grouping by property **name**, exactly as `query` does; they answer the view with property ids (as the view API gives it). A filter value read as `{"$hidden": n}` names a page the user cannot see: send it back unchanged to keep it; never make one up (`invalid_view`). A database keeps at least one view (`last_view`). Confirm a view delete with the user.
+- **Files**: `create-attachment` stores a file (a public https `url` without redirects, at most 5 MB, or `data_base64`, at most 2 MB decoded; larger files go through the REST upload `POST /v1/file_uploads`) on a page and returns `markdown`, the media tag (`<image src="/api/files/…"/>`, `<file …/>`…) to put into the body with `update-page` (append or replace). The file follows the page's access. `get-file-download-urls` turns the `/api/files/…` addresses `fetch` shows into download addresses that work without any credential for an hour (`expiry_time`; ask again for fresh ones); a file of a page the user cannot see is under `unresolved`. Write the `/api/files/…` address into pages, never a download address.
 - **Versions**: `list-versions` (newest first) and `get-version` (read-only markdown: sub-pages and links are plain links, a page the user cannot see reads "Erişilemeyen sayfa") need the content-write level, as in the app. `restore-version` keeps the current state as a version first; confirm with the user. At most 10 restores an hour per page (`restore_limited`).
 - **Favorites**: `update-favorites` adds pages to the end of the user's sidebar Favorites and removes others (up to 20 each).
 

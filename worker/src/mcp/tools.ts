@@ -32,7 +32,7 @@ import { appendCopyBlock, DUPLICATE_MAX_PAGES, DUPLICATE_ROWS_PER_HOUR, DUPLICAT
 import { sendPageMeta } from '../rooms/page-room';
 import { searchPages } from '../search/search';
 import { usersJson } from '../users/routes';
-import { VIEWS_FILES_TOOLS } from './views-files-tools';
+import { viewsFilesTools } from './views-files-tools';
 
 // The MCP connector's tools (Plan 1 Task 17, spec §8). Each one runs with the
 // connecting person's permissions through the functions the REST routes use
@@ -63,6 +63,8 @@ export type ToolCtx = {
   waitUntil: (p: Promise<unknown>) => void;
   /** Subrequests a multi-step tool may plan for (default SUBREQUEST_BUDGET; tests lower it). */
   budget?: number;
+  /** Large arguments server.ts lifted out of the JSON-RPC body before the SDK read it (create-attachment's data_base64), by key. */
+  lifted?: ReadonlyMap<string, string>;
 };
 export type ToolResult = { content: { type: 'text'; text: string }[]; isError?: boolean };
 
@@ -1222,7 +1224,7 @@ export const TOOLS: ToolDef<any>[] = [
   listTeamspacesTool, getTeamspaceTool, getShareTool, shareTool, unshareTool, listUsersTool, getSelfTool,
   queryTool, createDatabaseTool, updateDatabaseTool, duplicateTool,
   // Plan 7 Task 7: views, files, versions and favorites (views-files-tools.ts).
-  ...VIEWS_FILES_TOOLS,
+  ...viewsFilesTools({ pageId, resolveIds }),
 ];
 export const TOOL_NAMES = TOOLS.map((t) => t.name);
 
