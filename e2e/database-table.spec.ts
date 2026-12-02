@@ -169,25 +169,41 @@ test('Büyük tablo: ⌘↓, ⌘↑, then scrolling down fills the gap in order,
   await owner.keyboard.press('ControlOrMeta+ArrowUp');
   await expect(cellOf(owner, 'Satır 1', 'title')).toBeFocused();
   // Down from the head into the gap the jump to the end left: each screen fills, page by page.
-  const placeholdersInView = () =>
+  // One read of the drawn table: the rows and placeholders in view and the numbers of every row drawn.
+  // Setting scrollTop redraws nothing at once: until the scroll event's frame, the window drawn is
+  // still the one before the scroll, wholly above the view after a 2,500 px step. Its rows (drawn, out
+  // of view) and the lack of placeholders in view must not count as the new screen filled, and the
+  // numbers checked are those of the read that saw it filled, not of a later one.
+  const snapshot = () =>
     owner.evaluate(() => {
       const view = document.querySelector('[data-testid="page-view"]')!.getBoundingClientRect();
-      return [...document.querySelectorAll('[data-testid="db-table"] tbody tr.db-placeholder')].filter((tr) => {
+      const inView = (tr: Element) => {
         const b = tr.getBoundingClientRect();
         return b.bottom > view.top && b.top < view.bottom;
-      }).length;
+      };
+      const body = document.querySelector('[data-testid="db-table"] tbody')!;
+      const rows = [...body.querySelectorAll('tr[data-row]')];
+      return {
+        placeholdersInView: [...body.querySelectorAll('tr.db-placeholder')].filter(inView).length,
+        rowsInView: rows.filter(inView).length,
+        numbers: rows.map((tr) => Number((tr.querySelector('th[data-property="title"] [data-testid="db-cell-value"]') as HTMLElement).innerText.replace('Satır ', ''))),
+      };
     });
-  const drawnNumbers = () =>
-    dataRows(owner)
-      .locator('th[data-property="title"] [data-testid="db-cell-value"]')
-      .allInnerTexts()
-      .then((t) => t.map((x) => Number(x.replace('Satır ', ''))));
   for (let y = 2500; y <= 25_000; y += 2500) {
     await owner.getByTestId('page-view').evaluate((el, v) => (el.scrollTop = v), y);
-    // The virtual window redraws after the scroll event: wait until it has drawn rows and no placeholder is in view.
-    await expect.poll(async () => (await placeholdersInView()) === 0 && (await drawnNumbers()).length > 0, { timeout: 15_000 }).toBe(true);
-    // The rows drawn follow each other, in order.
-    const shown = await drawnNumbers();
+    // The window has redrawn at the new position and its pages have loaded: rows in view, no placeholder in view.
+    let shown: number[] = [];
+    await expect
+      .poll(
+        async () => {
+          const s = await snapshot();
+          shown = s.numbers;
+          return s.placeholdersInView === 0 && s.rowsInView > 0;
+        },
+        { timeout: 15_000 },
+      )
+      .toBe(true);
+    // The rows drawn (that same read) follow each other, in order.
     expect(shown.length).toBeGreaterThan(0);
     expect(shown).toEqual(shown.map((_, i) => shown[0]! + i));
   }
