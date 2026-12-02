@@ -674,7 +674,8 @@ export const SCREENS: Screen[] = [
     open: async (page, { seed, m }) => {
       await seededPage(page, seed, 'plan');
       await page.getByTestId('backlinks-count').click();
-      await expect(page.getByTestId('backlinks-popover').getByTestId('backlink-item')).toHaveText([TITLES.allBlocks]);
+      // An item reads its icon then its title (Tüm Bloklar has the emoji 🧱): the title is checked on its own.
+      await expect(page.getByTestId('backlinks-popover').getByTestId('backlink-item').locator('.backlink-title')).toHaveText([TITLES.allBlocks]);
       await expect(page.getByTestId('backlinks-count')).toContainText(m.backlinks.count(1));
     },
   },
@@ -685,7 +686,7 @@ export const SCREENS: Screen[] = [
       await seededPage(page, seed, 'backlinkTarget');
       const list = page.getByTestId('backlinks');
       await expect(list.getByRole('heading', { name: new RegExp(m.backlinks.title) })).toBeVisible();
-      await expect(list.getByTestId('backlink-item')).toHaveText([TITLES.backlinkSource]);
+      await expect(list.getByTestId('backlink-item').locator('.backlink-title')).toHaveText([TITLES.backlinkSource]);
     },
   },
   {
