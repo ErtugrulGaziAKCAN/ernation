@@ -5,10 +5,13 @@ import { sha256Hex } from '../src/auth/crypto';
 import type { DbResult } from '../src/databases/result';
 import type { Caller } from '../src/databases/stub';
 import { Workspace } from '../src/databases/workspace-do';
+import { TOOLS } from '../src/mcp/tools';
+import { PageRoom } from '../src/rooms/page-room';
 import type { Env } from '../src/env';
 import { checkRoomAccess } from '../src/rooms/access';
 import { json } from './db-helpers';
-import { bootstrapOwner, ORIGIN, send, type Who } from './helpers';
+import { bootstrapOwner, mintToken, ORIGIN, send, type Who } from './helpers';
+import { call as mcpCall, initialize } from './mcp-helpers';
 import { codeOf, importFixture, LOCKED, stampImported, workspaceStub, type ImportFixture } from './import-helpers';
 
 // The route census of the import lock (Plan 8 Task 1, F6, Review Focus 5): every write route of the
@@ -170,6 +173,8 @@ describe('the route census', () => {
     }
     expect(unknown, 'routes the census does not know: refuse imported content through the lock, or list them with a reason').toEqual([]);
     expect(notRefused, 'write routes that do not refuse imported content').toEqual([]);
+    // The inserts under P ride in the batch before the check: nothing landed.
+    expect(await e.DB.prepare('SELECT COUNT(*) AS n FROM pages WHERE parent_id = ?').bind(fx.P).first('n')).toBe(0);
     // Every route the lists name still exists (a renamed route must be listed again).
     for (const route of [...Object.keys(WRITES), ...Object.keys(NOT_CONTENT), ...Object.keys(GET_WRITES)]) expect(routes.has(route), route).toBe(true);
   });
@@ -232,5 +237,66 @@ describe('the route census', () => {
       if (r.ok || r.status !== 409 || r.code !== 'import_locked') notRefused.push(`${name} → ${r.ok ? 'ok' : `${r.status} ${r.code}`}`);
     }
     expect(notRefused, 'Workspace write methods that do not refuse imported content').toEqual([]);
+  });
+
+  it('every MCP write tool refuses the fixture (tool error import_locked)', async () => {
+    const token = await mintToken(owner);
+    await initialize(token);
+    // Each write tool (readOnlyHint false), fired at P, D or R.
+    const writes: Record<string, Record<string, unknown>> = {
+      'create-pages': { parent: { type: 'page', id: fx.P }, pages: [{ title: 'Ajan' }] },
+      'update-page': { id: fx.P, title: 'Ajan' },
+      'create-database': { parent: { type: 'page', id: fx.P }, title: 'Ajan tablosu' },
+      'update-database': { id: fx.D, changes: [{ add: { name: 'Ajan', type: 'rich_text' } }] },
+      'move-pages': { ids: [fx.P], parent: { type: 'teamspace', id: fx.teamspace } },
+      'trash-page': { id: fx.P },
+      'restore-page': { id: fx.P },
+      'duplicate-page': { id: fx.P },
+      'share-page': { id: fx.P, principal: 'everyone', level: 'edit' },
+      'unshare-page': { id: fx.P, principal: 'everyone' },
+    };
+    const reads: Record<string, string> = {
+      search: 'a read', fetch: 'a read', query: 'a read', 'list-teamspaces': 'a read', 'get-teamspace': 'a read', 'get-share': 'a read',
+      'list-users': 'a read', 'get-self': 'a read',
+    };
+    const unknown = TOOLS.filter((t) => !(t.name in writes) && !(t.name in reads)).map((t) => t.name);
+    expect(unknown, 'MCP tools the census does not know').toEqual([]);
+    for (const t of TOOLS) {
+      if (t.name in reads) expect(t.annotations?.readOnlyHint, `${t.name} is listed as a read`).toBe(true);
+    }
+    const notRefused: string[] = [];
+    for (const [name, args] of Object.entries(writes)) {
+      const r = await mcpCall(token, name, args);
+      const code = (r.data as { error?: { code?: string } })?.error?.code;
+      if (!r.isError || code !== 'import_locked') notRefused.push(`${name} → ${r.isError ? code : 'ok'}`);
+    }
+    expect(notRefused, 'MCP write tools that do not refuse imported content').toEqual([]);
+    expect(await e.DB.prepare('SELECT title FROM pages WHERE id = ?').bind(fx.P).first('title')).toBe('Notion sayfası');
+  });
+
+  it('every PageRoom method is known: its writes are reached only through entries this census fires', () => {
+    // A room trusts its caller's checks: each write method names the census entries (routes above, MCP
+    // tools, Workspace methods) that reach it, so a new caller is fired here, and a new method must be listed.
+    const writes: Record<string, string[]> = {
+      writeContent: ['PUT /api/pages/:id/content', 'POST /api/pages', 'POST /api/pages/:id/move', 'POST /api/pages/:id/restore', 'POST /api/pages/:id/apply-template', 'POST /api/databases/:id/placement'],
+      threadOp: ['POST /api/pages/:id/threads', 'POST /api/pages/:id/threads/:t/comments', 'PUT /api/pages/:id/threads/:t/comments/:c'],
+      restore: ['POST /api/pages/:id/history/:vid/restore'],
+      pageMeta: ['PATCH /api/pages/:id'],
+    };
+    const others: Record<string, string> = {
+      constructor: 'the class', roomEnv: 'its bindings', onLoad: 'loading its state', seed: 'loading its state', listen: 'sockets',
+      isReadOnly: 'the socket write right (checkRoomAccess)', wouldOverflow: 'size checks', refuseFull: 'size checks', tooLarge: 'size checks',
+      onConnect: 'sockets: the upgrade route set the right (checkRoomAccess)', onMessage: 'socket updates: the connection’s write right', getConnections: 'sockets',
+      onStart: 'loading its state', sendBlind: 'sockets', everyone: 'sockets', isStale: 'rechecks', holdStale: 'rechecks', applyChecked: 'socket updates after a recheck',
+      recheck: 'rechecks (checkRoomAccess)', recheckNow: 'rechecks (checkRoomAccess)', handleAwareness: 'presence', handleMessage: 'socket updates: the connection’s write right',
+      resync: 'sockets', onCustomMessage: 'sockets', onSave: 'its own D1 copy of what was accepted', saveLocal: 'its own storage', bodyState: 'a read', saveClock: 'its own storage',
+      schedule: 'its alarm', onClose: 'sockets', onAlarm: 'its alarm: the D1 copy and version snapshots', runDue: 'flushes what was accepted', queueRun: 'flushes',
+      runDueNow: 'flushes', d1Copy: 'the D1 copy of what was accepted', currentMarkdown: 'a read', restoreNow: 'inside restore', keepCurrent: 'inside restore',
+      thaw: 'inside restore', storedMeta: 'a read', warnOnce: 'logs', purge: 'the system: rooms of pages deleted for good',
+    };
+    const names = Object.getOwnPropertyNames(PageRoom.prototype);
+    expect(names.filter((m) => !(m in writes) && !(m in others)), 'PageRoom methods the census does not know').toEqual([]);
+    const fired = new Set(Object.keys(WRITES));
+    for (const [m, entries] of Object.entries(writes)) for (const entry of entries) expect(fired.has(entry), `${m} via ${entry}`).toBe(true);
   });
 });

@@ -40,7 +40,8 @@ export async function shareState(db: D1Database, me: AuthUser, pageId: string) {
   ).bind(pageId, Date.now());
   const { access: found, extra } = await pageAccess(db, me, pageId, [pending]);
   const access = liveLevel(found, 'view');
-  const { page, grants, principals, level } = access;
+  // What the menu shows is a read: the level without the import cap (P8-R74); every change is refused.
+  const { page, grants, principals, readLevel: level } = access;
   // Below full, only the grants that give the caller access (their own way in).
   const mine = (g: Grant) => g.level !== 'none' && principals.includes(g.principal);
   // The implicit p: grant is synthesized without a name; only its owner sees it.

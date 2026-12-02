@@ -4,7 +4,8 @@ import { insertChangesSql } from '../changes';
 import type { Env } from '../env';
 import { roomStub } from '../rooms/page-room';
 import { ok, refuse, type DbResult } from './result';
-import { importLocked, isImportLocked } from '../import/lock';
+import { guardWritable } from '../import/lock';
+import type { DbCacheStore } from './cache';
 import type { Caller } from './stub';
 
 // Inline ↔ full page (Plan 5 Task 10, F13; spec §4): a database under a page is shown either
@@ -32,7 +33,7 @@ type Placed = {
  * cannot see answers 403 whether or not it is in the trash. Answers `{ inline }`. Two D1 calls and
  * one room call.
  */
-export async function placeDatabase(env: Env, d1: D1Database, by: Caller, dbId: string, inline: boolean): Promise<DbResult<{ inline: boolean }>> {
+export async function placeDatabase(env: Env, d1: D1Database, by: Caller, dbId: string, inline: boolean, store?: DbCacheStore): Promise<DbResult<{ inline: boolean }>> {
   if (!UUID.test(dbId)) return refuse(404, 'page_not_found');
   const now = Date.now();
   const guard = `EXISTS (SELECT 1 FROM pages g WHERE g.id = ?1 AND g.kind = 'database' AND g.trashed_at IS NULL AND g.locked = 0 AND ${rankOnPageSql('g', '?2')} >= ${EDIT}
@@ -52,7 +53,8 @@ export async function placeDatabase(env: Env, d1: D1Database, by: Caller, dbId: 
   if (!p || p.r <= 0) return refuse(404, 'page_not_found');
   if (p.trashed_at !== null) return refuse(404, 'page_not_found');
   // The database or the page whose body shows it, of the open import run (Plan 8 F6).
-  if (isImportLocked(p) || isImportLocked({ import_run: p.p_import_run })) return importLocked();
+  const locked = guardWritable(store, [dbId], [], [p, { import_run: p.p_import_run }]);
+  if (locked) return locked;
   if (p.r < EDIT) return refuse(403, 'forbidden');
   if (p.locked) return refuse(409, 'page_locked');
   if (p.parent_kind !== 'page') return refuse(400, 'not_in_page');

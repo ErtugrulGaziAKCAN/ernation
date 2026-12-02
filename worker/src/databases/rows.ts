@@ -31,7 +31,7 @@ import type { Computer, Overlay } from './compute';
 import { mirror } from './relations';
 import { ok, refuse, type DbResult } from './result';
 import { chunks } from './schema-ops';
-import { guardWritable, importLocked, isImportLocked } from '../import/lock';
+import { guardWritable, isImportLocked } from '../import/lock';
 import type { Caller } from './stub';
 
 // Database rows (spec §4, Plan 4 Task 6), inside the Workspace DO's lock: create rows, write
@@ -820,7 +820,8 @@ export function createRows(
     });
     if (!access || access.r <= 0 || access.trashed_at !== null) return refuse(404, 'page_not_found');
     if (access.kind !== 'database') return refuse(400, 'not_a_database');
-    if (isImportLocked(access)) return importLocked();
+    const imported = guardWritable(ctx.store, [dbId], [], [access]);
+    if (imported) return imported;
     if (access.r < (opts.form?.minRank ?? EDIT_CONTENT)) return refuse(403, 'forbidden');
     const full = await complete(ctx, ensured, comp, [dbId]);
     const db = ctx.store.get(dbId);
@@ -1042,7 +1043,7 @@ export function writeValues(
     const others = refStatements(ctx.d1, by, refIds, relKeys === null || relKeys.length ? { row: rowId, props: relKeys } : undefined, opts.agent ? { addresses: named.addresses } : undefined, people);
     const acls = cached ? answerAcls(ctx.store, [{ row: cached.row, schema: cached.db.schema }], refIds, cached.row.acl_id) : [];
     const { access, others: res, ensured, comp, ranks } = await read(ctx, by, rowId, cached ? [cached.db.id] : [], others, acls, { users: opts.agent !== undefined });
-    const refusal = rowRefusal(access);
+    const refusal = rowRefusal(access, ctx.store);
     if (refusal) return refusal;
     const dbId = access!.parent_id!;
     const full = await complete(ctx, ensured, comp, [dbId]);
@@ -1094,10 +1095,11 @@ export function writeValues(
 }
 
 /** 404 when invisible or trashed, 400 for a page that is not a row, 403 below edit_content, 409 when locked. */
-function rowRefusal(access: Access | null) {
+function rowRefusal(access: Access | null, store: DbCacheStore) {
   if (!access || access.r <= 0 || access.trashed_at !== null) return refuse(404, 'page_not_found');
   if (access.kind !== 'row' || !access.parent_id) return refuse(400, 'not_a_row');
-  if (isImportLocked(access)) return importLocked();
+  const locked = guardWritable(store, [access.parent_id], [access.id], [access]);
+  if (locked) return locked;
   if (access.r < EDIT_CONTENT) return refuse(403, 'forbidden');
   if (access.locked) return refuse(409, 'page_locked');
   return null;

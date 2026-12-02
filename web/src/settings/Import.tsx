@@ -63,7 +63,7 @@ export function ImportPanel() {
       )}
       {status && (
         <p className="settings-import-state" data-testid="import-state">
-          {run === null ? t.none : run.state === 'open' ? t.open : t.closed}
+          {run === null ? t.none : run.state === 'open' ? t.open : run.state === 'closing' ? t.closing : t.closed}
         </p>
       )}
       {status && run === null && (
@@ -110,11 +110,13 @@ export function ImportPanel() {
           </div>
         </>
       )}
-      {run?.state === 'open' && (
+      {(run?.state === 'open' || run?.state === 'closing') && (
         <div className="settings-import-actions">
-          <button type="button" className="secondary-button small" disabled={busy} onClick={() => void newKey()}>
-            {t.newKey}
-          </button>
+          {run.state === 'open' && (
+            <button type="button" className="secondary-button small" disabled={busy} onClick={() => void newKey()}>
+              {t.newKey}
+            </button>
+          )}
           <button type="button" className="primary-button small" disabled={busy} onClick={() => setConfirm('finish')}>
             {t.finish}
           </button>
@@ -142,7 +144,13 @@ export function ImportPanel() {
           danger
           onCancel={() => setConfirm(null)}
           onConfirm={async () => {
-            await api.closeImport(run.id);
+            try {
+              await api.closeImport(run.id);
+            } catch (e) {
+              // A step that failed leaves the run closing: the panel says so, and finishing again completes it.
+              await load();
+              throw e;
+            }
             setFresh(null);
             setConfirm(null);
             toast(t.finished);

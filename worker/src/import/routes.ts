@@ -21,7 +21,8 @@ importRoutes.use('*', async (c, next) => {
   c.header('Cache-Control', 'no-store');
 });
 
-type RunRow = { id: string; state: 'open' | 'closed'; created_at: number; closed_at: number | null };
+/** `closing`: the close started and a retry finishes it (P8-R73). */
+type RunRow = { id: string; state: 'open' | 'closing' | 'closed'; created_at: number; closed_at: number | null };
 
 /** The import counts by item kind (import_items.kind → the key status answers). */
 const KINDS = { user: 'users', teamspace: 'teamspaces', page: 'pages', database: 'databases', row: 'rows', thread: 'threads', file: 'files' } as const;
@@ -83,7 +84,8 @@ importRoutes.post('/runs', async (c) => {
   ]);
   if (!ins?.meta.changes) {
     const run = existing?.results[0] as RunRow | undefined;
-    if (run?.state === 'open') openRunConflict(run);
+    // A closing run is still the one run: its close is finished, never a new run opened.
+    if (run?.state === 'open' || run?.state === 'closing') openRunConflict(run);
     if (run?.state === 'closed') fail(409, 'import_closed');
     fail(403, 'forbidden');
   }
@@ -97,10 +99,14 @@ function runId(c: Context<AppEnv>): string {
   return id;
 }
 
-/** 409 import_closed for a closed run, 404 not_found for an unknown one (after a guarded write changed nothing). */
+/**
+ * After a guarded write changed nothing: 409 import_closed for a run that is closed or closing (no
+ * new key for it), 403 forbidden while the caller is no enabled owner, 404 not_found for an unknown run.
+ */
 async function refuseRun(db: D1Database, id: string): Promise<never> {
   const run = await db.prepare('SELECT state FROM import_runs WHERE id = ?').bind(id).first<{ state: string }>();
-  if (run?.state === 'closed') fail(409, 'import_closed');
+  if (run?.state === 'closed' || run?.state === 'closing') fail(409, 'import_closed');
+  if (run) fail(403, 'forbidden');
   fail(404, 'not_found');
 }
 
@@ -154,12 +160,15 @@ importRoutes.get('/status', async (c) => {
 });
 
 /**
- * POST /api/import/runs/:id/close (the owner's web session), in this order (F8): (1) one D1 batch
- * clears `import_run` on the run's pages (about 2 rows written each: the row and its index entry),
- * revokes its keys and closes it for good; (2) the Workspace DO clears the marker in its cache, tells
- * the open tables and writes one baseline version per imported database (F9); open rooms learn at
- * their next access recheck (ROOM_RECHECK_MS); (3) the change-log epoch moves, so every client and
- * the Web Atlas read their tree again once. No `workspace` change row (F10).
+ * POST /api/import/runs/:id/close (the owner's web session), in this order (F8), each step safe to
+ * run again (P8-R73): (1) one D1 batch clears `import_run` on the run's pages (about 2 rows written
+ * each: the row and its index entry), revokes its keys and marks the run 'closing'; (2) the
+ * Workspace DO clears the marker in its cache, tells the open tables and writes one baseline version
+ * per imported database (F9; a database already at its baseline is skipped); open rooms learn at
+ * their next access recheck (ROOM_RECHECK_MS); (3) one D1 batch moves the change-log epoch (every
+ * client and the Web Atlas read their tree again once) and only then marks the run 'closed'. A step
+ * that fails leaves the run 'closing' (an error answer); the owner's retry runs the steps again and
+ * finishes. A closed run answers 409 import_closed. No `workspace` change row (F10).
  */
 importRoutes.post('/runs/:id/close', async (c) => {
   const me = await requireOwnerSession(c);
@@ -167,15 +176,20 @@ importRoutes.post('/runs/:id/close', async (c) => {
   const id = runId(c);
   const db = c.env.DB;
   const now = Date.now();
-  const open = OPEN_RUN('?1', '?2');
-  const [pages, , closed] = await db.batch([
-    db.prepare(`UPDATE pages SET import_run = NULL WHERE import_run = ?1 AND ${open}`).bind(id, me.id),
-    db.prepare(`UPDATE import_keys SET revoked_at = ?3 WHERE run_id = ?1 AND revoked_at IS NULL AND ${open}`).bind(id, me.id, now),
-    db.prepare(`UPDATE import_runs SET state = 'closed', closed_at = ?3 WHERE id = ?1 AND ${open}`).bind(id, me.id, now),
+  const owner = `EXISTS (SELECT 1 FROM users WHERE id = ?2 AND role = 'owner' AND disabled_at IS NULL)`;
+  const going = `EXISTS (SELECT 1 FROM import_runs WHERE id = ?1 AND state IN ('open', 'closing')) AND ${owner}`;
+  const [pages, , marked] = await db.batch([
+    db.prepare(`UPDATE pages SET import_run = NULL WHERE import_run = ?1 AND ${going}`).bind(id, me.id),
+    db.prepare(`UPDATE import_keys SET revoked_at = ?3 WHERE run_id = ?1 AND revoked_at IS NULL AND ${going}`).bind(id, me.id, now),
+    db.prepare(`UPDATE import_runs SET state = 'closing' WHERE id = ?1 AND state IN ('open', 'closing') AND ${owner}`).bind(id, me.id),
   ]);
-  if (!closed?.meta.changes) await refuseRun(db, id);
+  if (!marked?.meta.changes) await refuseRun(db, id);
   const out = await workspace(c.env).importClose(id);
-  await bumpEpoch(db).run();
+  const closing = `EXISTS (SELECT 1 FROM import_runs WHERE id = ?2 AND state = 'closing')`;
+  await db.batch([
+    bumpEpoch(db, closing, [id]),
+    db.prepare(`UPDATE import_runs SET state = 'closed', closed_at = ?2 WHERE id = ?1 AND state = 'closing'`).bind(id, now),
+  ]);
   return c.json({ run: { id, state: 'closed', closed_at: now }, pages: pages?.meta.changes ?? 0, ...out });
 });
 

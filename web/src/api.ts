@@ -58,7 +58,8 @@ export type ParentRef = { kind: 'teamspace' | 'private' | 'page'; id: string };
 export type After = string | null | undefined;
 
 /** The Notion import run (Plan 8): opened once, closed for good at cutover. */
-export type ImportRun = { id: string; state: 'open' | 'closed'; created_at: number; closed_at?: number | null };
+/** `closing`: a close started and did not finish; "Taşımayı bitir" again finishes it (P8-R73). */
+export type ImportRun = { id: string; state: 'open' | 'closing' | 'closed'; created_at: number; closed_at?: number | null };
 /** GET /api/import/status: the run (null before one), its items by kind, its files' bytes and the pages it holds read-only. */
 export type ImportStatus = {
   run: ImportRun | null;

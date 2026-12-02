@@ -9,7 +9,8 @@ import type { AppEnv } from '../env';
 // then calls the data routes with an import key, a credential of its own kept by the same rules
 // as access tokens: only its SHA-256 is stored, it is shown once, never logged, revocable (a new
 // key revokes the older ones, close revokes them all), expires after IMPORT_KEY_DAYS and stops
-// working once the owner is disabled or no longer the owner. An import key opens nothing else
+// working while no enabled owner is left. A key belongs to the run, not to the owner who made it
+// (P8-R75): any enabled owner may open, re-key and close the run. An import key opens nothing else
 // (`requireUser` does not know it: 401 everywhere outside /api/import), and the data routes take
 // nothing else (an `ern_` token, an OAuth bearer or a session is 401 import_key_invalid there).
 // The key reaches only the run's own items (F7): `requireRunItems`.
@@ -27,13 +28,17 @@ const USED_AFTER_MS = 60_000;
 /** The import key of a well-formed `Authorization: Bearer eri_…` header, or null. */
 export const importBearer = (header: string | undefined): string | null => (header === undefined ? null : (BEARER.exec(header)?.[1] ?? null));
 
+/**
+ * `ownerId`: whom the key's writes are credited to: the run's opener while an enabled owner, else
+ * the earliest enabled owner.
+ */
 export type ImportCaller = { runId: string; ownerId: string };
 
 /**
  * The run behind the request's import key, or 401 import_key_invalid: no key (a session, an `ern_`
- * token or an OAuth bearer included), an unknown, revoked or expired key, a closed run, or an owner
- * who is disabled or no longer the owner. One D1 round trip; `last_used_at` moves at most once a
- * minute. The stored hash is compared once more in constant time after the lookup.
+ * token or an OAuth bearer included), an unknown, revoked or expired key, a run that is not open,
+ * or no enabled owner left. One D1 round trip; `last_used_at` moves at most once a minute. The
+ * stored hash is compared once more in constant time after the lookup.
  */
 export async function requireImportKey(c: Context<AppEnv>): Promise<ImportCaller> {
   const key = importBearer(c.req.header('authorization'));
@@ -41,14 +46,17 @@ export async function requireImportKey(c: Context<AppEnv>): Promise<ImportCaller
   const hash = await sha256Hex(key);
   const now = Date.now();
   const live = `k.key_hash = ?1 AND k.revoked_at IS NULL AND k.expires_at > ?2
-    AND EXISTS (SELECT 1 FROM import_runs r JOIN users u ON u.id = r.created_by
-      WHERE r.id = k.run_id AND r.state = 'open' AND u.role = 'owner' AND u.disabled_at IS NULL)`;
+    AND EXISTS (SELECT 1 FROM import_runs r WHERE r.id = k.run_id AND r.state = 'open')
+    AND EXISTS (SELECT 1 FROM users u WHERE u.role = 'owner' AND u.disabled_at IS NULL)`;
   const [, found] = await c.env.DB.batch([
     c.env.DB.prepare(
       `UPDATE import_keys AS k SET last_used_at = ?2 WHERE ${live} AND (k.last_used_at IS NULL OR k.last_used_at < ?3)`,
     ).bind(hash, now, now - USED_AFTER_MS),
     c.env.DB.prepare(
-      `SELECT k.key_hash, k.run_id, (SELECT created_by FROM import_runs WHERE id = k.run_id) AS owner FROM import_keys k WHERE ${live}`,
+      `SELECT k.key_hash, k.run_id,
+              COALESCE((SELECT u.id FROM import_runs r JOIN users u ON u.id = r.created_by WHERE r.id = k.run_id AND u.role = 'owner' AND u.disabled_at IS NULL),
+                       (SELECT u.id FROM users u WHERE u.role = 'owner' AND u.disabled_at IS NULL ORDER BY u.created_at, u.id LIMIT 1)) AS owner
+       FROM import_keys k WHERE ${live}`,
     ).bind(hash, now),
   ]);
   const row = found?.results[0] as { key_hash: string; run_id: string; owner: string } | undefined;

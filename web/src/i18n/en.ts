@@ -405,6 +405,7 @@ export const en: Messages = {
       hint: 'The migration tool (tools/migrate) loads the Notion workspace with this key. The import happens once; pages that come from Notion stay read-only until it is finished.',
       none: 'No import has been started.',
       open: 'The import is in progress.',
+      closing: 'Finishing the import did not complete; finish it again.',
       closed: 'The import is finished.',
       start: 'Start the import',
       startConfirm: 'Pages that come from Notion stay read-only until the import is finished; the rest of the workspace stays usable.',

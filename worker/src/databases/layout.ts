@@ -3,7 +3,7 @@ import { rankOf, rankOnPageSql, UUID } from '../acl/acl';
 import { insertChangesSql } from '../changes';
 import type { DbCacheStore } from './cache';
 import { ok, refuse, type DbResult } from './result';
-import { importLocked, isImportLocked } from '../import/lock';
+import { guardWritable } from '../import/lock';
 import type { Caller } from './stub';
 
 // The row page layout (spec §4, Plan 5 Task 9): `databases.layout`, written only by the Workspace
@@ -48,7 +48,8 @@ export async function setLayout(
   const page = read?.results[0] as Read | undefined;
   if (!page || page.r <= 0 || page.trashed_at !== null) return refuse(404, 'page_not_found');
   if (page.kind !== 'database' || page.schema === null) return refuse(400, 'not_a_database');
-  if (isImportLocked(page)) return importLocked();
+  const locked = guardWritable(store, [dbId], [], [page]);
+  if (locked) return locked;
   if (page.r < EDIT) return refuse(403, 'forbidden');
   if (page.locked) return refuse(409, 'page_locked');
   if (input === null || typeof input !== 'object' || Array.isArray(input)) return refuse(400, 'invalid_request');

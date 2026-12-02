@@ -63,7 +63,12 @@ export type PageInfo = PageRow & {
 
 export type Grant = { principal: string; level: Level; name: string | null };
 
-export type PageAccess = { page: PageInfo; level: Level; grants: Grant[]; principals: string[] };
+/**
+ * `level`: what the caller may do; a page of the open import run is at most `view` (Plan 8 F6, the
+ * cap applied once here). `readLevel`: the same without that cap, for reads gated on a level (the
+ * history of a page, a guest's export, what a query shows): the lock caps writes only (P8-R74).
+ */
+export type PageAccess = { page: PageInfo; level: Level; readLevel: Level; grants: Grant[]; principals: string[] };
 
 /**
  * SQL that is true when principal column `col` is one of user `uid`'s
@@ -241,7 +246,8 @@ export async function pageAccess(
   } else {
     level = effectiveLevel(grants, principals);
   }
-  return { access: { page, level, grants, principals }, extra: rest };
+  const capped = page.import_run !== null && rankOf(level) > rankOf('view') ? 'view' : level;
+  return { access: { page, level: capped, readLevel: level, grants, principals }, extra: rest };
 }
 
 /** The caller's level on a page; `none` for a missing page. One batched D1 call. */
@@ -312,9 +318,10 @@ export function rankOnPageSql(p: string, uid: string): string {
 }
 
 /**
- * `rankOnPageSql` without the import cap, over a row aliased `p` that carries only `acl_id`,
+ * `rankOnPageSql` without the import cap: over a row aliased `p` that carries only `acl_id`,
  * `space_kind` and `space_id` (a set of ACLs, not pages: the rank is the same for every page of an
- * ACL). Its callers check the import lock on the pages themselves.
+ * ACL), and for reads gated on a level (the trash list, a database version's preview; the lock caps
+ * writes only, P8-R74). Its write callers check the import lock on the pages themselves.
  */
 export function aclRankSql(p: string, uid: string): string {
   return rankOnPageUncappedSql(p, uid);
@@ -366,6 +373,16 @@ export function checkLevel(access: PageAccess | null, need: Level): PageAccess {
   if (!access || access.level === 'none') fail(404, 'page_not_found');
   if (need !== 'view' && need !== 'none') requireNotImported(access.page);
   if (!atLeast(access.level, need)) fail(403, 'forbidden');
+  return access;
+}
+
+/**
+ * A read gated on a level (a page's history, P8-R74): 404 when invisible, 403 when `readLevel` is
+ * below `need`. The import lock caps writes only, so it never answers 409 here.
+ */
+export function checkReadLevel(access: PageAccess | null, need: Level): PageAccess {
+  if (!access || access.level === 'none') fail(404, 'page_not_found');
+  if (!atLeast(access.readLevel, need)) fail(403, 'forbidden');
   return access;
 }
 

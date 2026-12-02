@@ -55,6 +55,8 @@ const HOUR_MS = 3_600_000;
 const incomplete = (yes: boolean) => (yes ? ',"rewrite_incomplete":true' : '');
 /** Failed alarm retries before the DO stops retrying; the recompute stays pending until the next schema change (P4-R61 N4). */
 export const RETRY_MAX_TRIES = 8;
+/** Imported databases a close reads and snapshots at a time (the cache is trimmed between, P8-R73). */
+const IMPORT_CLOSE_CHUNK = 4;
 
 /**
  * The one Workspace Durable Object (spec §3, "tek"; `workspace(env)`): every database write goes
@@ -99,6 +101,8 @@ export class Workspace extends DurableObject {
   importRowsPerHour = IMPORT_ROWS_PER_HOUR;
   /** D1 rows a person's form submissions may write in an hour (FORM_ROWS_PER_HOUR, P5-R69). */
   formRowsPerHour = FORM_ROWS_PER_HOUR;
+  /** The next importClose calls that fail before doing anything (tests of a close retried, P8-R73). */
+  importCloseFailures = 0;
   /** The formula steps each call may spend across its rows (FORMULA_CALL_STEPS, P4-R83; tests lower it). */
   callSteps = FORMULA_CALL_STEPS;
   /** Bytes of page bodies one backfill step reads (BACKFILL_BATCH_BYTES; tests lower it). */
@@ -418,12 +422,12 @@ export class Workspace extends DurableObject {
 
   /** POST /api/linked-views (views.ts): the link of a database block, idempotent on (host, block). Answers `{ link }`. */
   createLinkedView(by: Caller, input: NewLink): Promise<DbResult<string>> {
-    return this.lock(() => createLinkedView(this.d1, by, input));
+    return this.lock(() => createLinkedView(this.d1, by, input, this.cache));
   }
 
   /** DELETE /api/linked-views/:id (views.ts): a linked view block deleted in the editor soft-deletes its own row (F15, P5-R77). */
   deleteLinkedView(by: Caller, linkId: string, at: { block: string; host: string }): Promise<DbResult<string>> {
-    return this.lock(() => deleteLinkedView(this.d1, by, linkId, at));
+    return this.lock(() => deleteLinkedView(this.d1, by, linkId, at, this.cache));
   }
 
   /**
@@ -431,7 +435,7 @@ export class Workspace extends DurableObject {
    * back; its ref block in the parent's body changes type through the parent's room.
    */
   inline(by: Caller, dbId: string, inline: boolean): Promise<DbResult<{ inline: boolean }>> {
-    return this.lock(() => placeDatabase(this.env as unknown as Env, this.d1, by, dbId, inline));
+    return this.lock(() => placeDatabase(this.env as unknown as Env, this.d1, by, dbId, inline, this.cache));
   }
 
   /**
@@ -996,8 +1000,14 @@ export class Workspace extends DurableObject {
    * version (history `format = 'database'`, F9: the import wrote none while it ran), credited to the
    * run's owner. The run's databases come from `import_items` (D1 no longer marks them). Rooms learn
    * at their next access recheck (ROOM_RECHECK_MS). Answers how many databases and versions.
+   * Safe to run again (the close's retry, P8-R73): a database whose last version is its current one
+   * gets none, and the databases are read and snapshotted a few at a time, the cache trimmed between.
    */
-  importClose(runId: string): Promise<{ databases: number; versions: number }> {
+  async importClose(runId: string): Promise<{ databases: number; versions: number }> {
+    if (this.importCloseFailures > 0) {
+      this.importCloseFailures--;
+      throw new Error('importClose failed (test)');
+    }
     return this.lock(async () => {
       for (const db of this.cache.all()) {
         if (db.page.import_run === runId) db.page.import_run = null;
@@ -1012,18 +1022,22 @@ export class Workspace extends DurableObject {
       const ctx = this.rowsCtx();
       const owner = found.results[0]!.owner;
       const sql = this.ctx.storage.sql;
-      const done = await writeSnapshots(ctx, sql, ids.map((id) => ({ id, actors: [owner] })), Date.now(), this.snapshotMaxBytes);
       let versions = 0;
-      for (const [id, v] of done) {
-        if (v === null) continue;
-        markSnapshotted(sql, id, v);
-        versions++;
+      for (let i = 0; i < ids.length; i += IMPORT_CLOSE_CHUNK) {
+        const chunk = ids.slice(i, i + IMPORT_CLOSE_CHUNK);
+        const before = new Map(chunk.map((id) => [id, lastSnapshotVersion(sql, id)]));
+        const done = await writeSnapshots(ctx, sql, chunk.map((id) => ({ id, actors: [owner] })), Date.now(), this.snapshotMaxBytes);
+        for (const [id, v] of done) {
+          if (v === null) continue;
+          if (before.get(id) !== v) versions++;
+          markSnapshotted(sql, id, v);
+        }
+        for (const id of chunk) {
+          const v = this.cache.get(id)?.version;
+          if (v !== undefined) notify(this.ctx, id, 'changed', v);
+        }
+        this.cache.trim(new Set());
       }
-      for (const id of ids) {
-        const v = this.cache.get(id)?.version;
-        if (v !== undefined) notify(this.ctx, id, 'changed', v);
-      }
-      this.cache.trim(new Set());
       return { databases: ids.length, versions };
     });
   }

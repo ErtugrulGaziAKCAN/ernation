@@ -442,6 +442,8 @@ const fetchTool: ToolDef<z.ZodObject<{ id: typeof PAGE_ID; content_offset: z.Zod
       kind: page.kind,
       locked: page.locked === 1,
       level,
+      // Made by the open Notion import (Plan 8): read-only until the move ends.
+      ...(page.import_run !== null ? { imported: true } : {}),
       url: pageUrl(origin, page.id),
       space,
       breadcrumb: trail,
@@ -681,7 +683,8 @@ const queryTool: ToolDef<z.ZodObject<{
         ? []
         : [ctx.db.prepare(`SELECT v.value ->> '$.id' AS id FROM databases d, json_each(d.views) v WHERE d.page_id = ?1 AND (v.value ->> '$.id' = ?2 OR v.value ->> '$.name' = ?2) LIMIT 1`).bind(id, args.view)];
     const { access, extra } = await pageAccess(ctx.db, ctx.me, id, viewStmt);
-    const { page, level } = requireLive(access, 'view');
+    // A read: the reader's level without the import cap (P8-R74).
+    const { page, readLevel: level } = requireLive(access, 'view');
     if (page.kind !== 'database') fail(400, 'not_a_database');
     const viewId = args.view === undefined ? undefined : ((extra[0]?.results[0] as { id: string } | undefined)?.id ?? fail(400, 'invalid_request'));
     const { database: _db, view: _view, ...rest } = args;
