@@ -140,6 +140,7 @@
   --peek-center-width: 970px; /* O */
   --peek-center-gutter: 96px; /* the window narrower than this: 48 px each side, O */
   --peek-center-top: 48px; /* O */
+  --comments-panel-width: 400px; /* the comments panel (Plan 6 Task 5), O */
   --peek-header-height: 44px; /* as the topbar */
   --peek-resize-width: 8px; /* the grab strip on the side peek's edge, tahmin */
   --peek-shadow: 0 0 0 1px rgba(15, 15, 15, 0.05), -4px 0 16px rgba(15, 15, 15, 0.08);

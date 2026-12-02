@@ -25,6 +25,8 @@ import { CommentThread, focusAfterDelete, TextComposer, TextComposerController }
 import { ReactionChips } from '../comments/ReactionChips';
 import { ErnThreadStore, ErnThreadStoreAuth, makeResolveUsers, pageCommentRole } from '../comments/thread-store';
 import { confirmDelete } from '../comments/feedback';
+import { useCommentPage } from '../comments/comment-state';
+import { PageComments } from '../comments/PageComments';
 import { CommentsExtension } from '@blocknote/core/comments';
 import type { ThreadMeta } from '@ernation/shared';
 import '../comments/comments.css';
@@ -32,7 +34,7 @@ import { useLocale, useT } from '../i18n';
 import { currentUser } from '../me';
 import { HistoryPanel } from '../history/HistoryPanel';
 import { createHistoryStorage } from '../history/storage';
-import { applyRoomMeta, clearRoomView, closeHistory, historyAllowed, loadPage, setRoomView, useHistoryOpen, usePageState } from '../page/page-state';
+import { applyRoomMeta, clearRoomView, closeComments, closeHistory, historyAllowed, loadPage, setRoomView, useCommentsOpen, useHistoryOpen, usePageState } from '../page/page-state';
 import { refreshTree } from '../shell/tree-store';
 import { useResolvedTheme } from '../theme';
 import { avatarColor } from '../ui/avatar-model';
@@ -75,6 +77,9 @@ import { toast } from '../ui/toast';
 // thread on commented text, block comments (BlockComments.tsx), text reactions (ReactionChips.tsx)
 // and the entry points (toolbar "Yorum" / "Tepki ekle", the block menu, the media toolbar, ⌘⇧M),
 // for readers with the `comment` level and up (`edit` on a template, P6-R68).
+// Plan 6 Task 5 adds what is not on the text (comments/PageComments.tsx): the comments panel, the
+// page discussion, property comments and the margin threads; the floating thread is not used while
+// the panel is open or the threads sit in the margin (they show the selected thread there).
 
 const PALETTE = new Set(['gray', 'brown', 'orange', 'yellow', 'green', 'blue', 'purple', 'pink', 'red', 'teal']);
 
@@ -147,6 +152,7 @@ export default function PageEditor({ page, detail, editable }: { page: TreePage;
       offCustom();
       releaseRoom(page.id);
       closeHistory(page.id);
+      closeComments(page.id);
       clearRoomView(page.id);
       setRoom(null);
     };
@@ -233,6 +239,9 @@ function LiveEditor({ room, pageId, editable, detail }: { room: Room; pageId: st
   );
   created.current = editor as unknown as AnyEditor;
   const historyOpen = useHistoryOpen(pageId) && historyAllowed(state) && synced;
+  const commentsPanelOpen = useCommentsOpen(pageId);
+  const commentsInMargin = useCommentPage(pageId).margin;
+  const floatingThread = !commentsPanelOpen && !commentsInMargin;
 
   const [popup, setPopup] = useState<EditorPopup | null>(null);
   const closePopup = useCallback(() => {
@@ -333,9 +342,10 @@ function LiveEditor({ room, pageId, editable, detail }: { room: Room; pageId: st
           <SideMenuController sideMenu={EditorSideMenu} floatingUIOptions={FLOATING_LAYER} />
           <ComponentsContext.Provider value={commentComponents}>
             {canComment && <TextComposerController floatingComposer={TextComposer} floatingUIOptions={FLOATING_LAYER} />}
-            <FloatingThreadController floatingThread={CommentThread} floatingUIOptions={FLOATING_LAYER} />
+            {floatingThread && <FloatingThreadController floatingThread={CommentThread} floatingUIOptions={FLOATING_LAYER} />}
             <BlockComments editor={editor as unknown as AnyEditor} body={body} open={blockComments} onOpen={setBlockComments} />
             <ReactionChips editor={editor as unknown as AnyEditor} body={body} />
+            <PageComments pageId={pageId} editor={editor as unknown as AnyEditor} body={body} frame={frame} detail={detail} synced={synced} />
           </ComponentsContext.Provider>
         </BlockNoteView>
         <EditorPopups editor={editor as unknown as AnyEditor} pageId={pageId} popup={popup} onClose={closePopup} />

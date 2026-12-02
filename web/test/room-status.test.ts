@@ -99,6 +99,13 @@ describe('room messages', () => {
     expect(parseRoomMessage('{"type":"meta","cover":"gradient:3","locked":true,"font":"serif","small_text":false,"full_width":true,"extra":1}')).toEqual({
       type: 'meta', cover: 'gradient:3', locked: true, font: 'serif', small_text: false, full_width: true,
     });
+    // The page's comment options (Plan 6 Task 5, F39); an unknown value is left out, the rest still applies.
+    expect(parseRoomMessage('{"type":"meta","cover":null,"locked":false,"font":"default","small_text":false,"full_width":false,"comments_top":"off","comments_inline":"minimal"}')).toEqual({
+      type: 'meta', cover: null, locked: false, font: 'default', small_text: false, full_width: false, comments_top: 'off', comments_inline: 'minimal',
+    });
+    expect(parseRoomMessage('{"type":"meta","cover":null,"locked":false,"font":"default","small_text":false,"full_width":false,"comments_top":"hide","comments_inline":"margin"}')).toEqual({
+      type: 'meta', cover: null, locked: false, font: 'default', small_text: false, full_width: false, comments_inline: 'margin',
+    });
     for (const bad of ['', 'x', 'null', '[]', '{"type":"boom"}', '{"type":"meta","font":"comic","locked":false,"cover":null,"small_text":false,"full_width":false}', '{"type":"meta","locked":"yes"}']) {
       expect(parseRoomMessage(bad), bad).toBeNull();
     }

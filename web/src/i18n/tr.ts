@@ -432,6 +432,8 @@ export const tr = {
     versionHistory: 'Sürüm geçmişi',
     duplicate: 'Çoğalt',
     customize: 'Sayfayı özelleştir',
+    comments: 'Yorumlar',
+    openComments: (n: number) => `${n} açık yorum`,
   },
   /** The other people on a page (web/src/editor/Presence.tsx): topbar avatars and the ones at their blocks. */
   presence: {
@@ -1757,6 +1759,33 @@ export const tr = {
     reopened: 'Yorum yeniden açıldı',
     commentOn: (label: string) => `Yorum: ${label}`,
     countOn: (n: number, label: string) => `${n} yorum: ${label}`,
+  },
+  /** The comments panel, the page discussion and property comments (Plan 6 Task 5, web/src/comments). */
+  commentsPanel: {
+    title: 'Yorumlar',
+    status: 'Yorum durumu',
+    open: 'Açık',
+    resolved: 'Çözülmüş',
+    person: 'Kişi',
+    everyone: 'Herkes',
+    contextDeleted: 'Bağlamı silinmiş',
+    noOpen: 'Bu sayfada açık yorum yok',
+    noResolved: 'Çözülmüş yorum yok',
+    close: 'Paneli kapat',
+    discussion: 'Sayfa tartışması',
+    addComment: 'Yorum ekle…',
+    add: 'Yorum ekle',
+    propertyCount: (n: number) => `${n} yorum`,
+    onProperty: (label: string, name: string) => `${label}: ${name}`,
+  },
+  /** "⋯ › Sayfayı özelleştir" (web/src/page/CustomizePage.tsx): the page's comment options (Plan 6 Task 5). */
+  customize: {
+    discussions: 'Sayfa tartışmaları',
+    show: 'Göster',
+    off: 'Kapalı',
+    inline: 'Satır içi yorumlar',
+    margin: 'Metnin yanında',
+    minimal: 'Yalnız simge',
   },
   /** The update bar of the desktop app (desktop/src/updates.js downloads the new version). */
   desktopUpdate: {

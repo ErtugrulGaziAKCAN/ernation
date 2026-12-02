@@ -1,12 +1,13 @@
-import { ALargeSmall, ChevronsRight, Download, Eye, FileText, History, Import, Lock, LockOpen, MoreHorizontal, MoveHorizontal, PanelTop, Star } from 'lucide-react';
+import { ALargeSmall, ChevronsRight, Download, Eye, FileText, History, Import, Lock, LockOpen, MessageSquare, MoreHorizontal, MoveHorizontal, PanelTop, Star } from 'lucide-react';
 import { Fragment, useEffect, useState, type ReactNode } from 'react';
 import type { PageDetail, PageFont, TreePage } from '../api';
 import { Presence } from '../editor/Presence';
 import { openImport } from '../io/import-ui';
 import { useT } from '../i18n';
-import { bodyEditable, closeHistory, historyAllowed, openHistory, savePage, useHistoryOpen, usePageState } from '../page/page-state';
+import { bodyEditable, closeComments, closeHistory, historyAllowed, openComments, openHistory, savePage, useCommentsOpen, useHistoryOpen, usePageState } from '../page/page-state';
 import { ShareMenu } from '../share/ShareMenu';
 import { CustomizePage } from '../page/CustomizePage';
+import { useCommentPage } from '../comments/comment-state';
 import { MenuDivider, MenuItem } from '../ui/Popover';
 import { openPage, setFavorite } from './actions';
 import { RowMenu } from './RowMenu';
@@ -22,6 +23,8 @@ import { ExportDialog } from '../io/ExportDialog';
 // version history, for content-write levels; a database's for `edit`), the favorite star and the
 // "⋯" page menu: Sürüm geçmişi (the same levels), Dışa aktar (Plan 6 Task 9), İçe aktar (`edit_content` on a page,
 // Plan 6 Task 10), Stil (Varsayılan / Serif / Mono), Küçük metin, Tam genişlik and the lock, for `edit` and above (parity 2.5, 2.17).
+// Plan 6 Task 5: "Yorumlar" between Paylaş and Geçmiş (a page or a row page: the comments panel, with the open count)
+// and "⋯ › Sayfayı özelleştir" (the page's comment options, `edit`).
 
 export function Topbar(props: {
   model: Model | null; page: TreePage | null; meId: string; sidebarCollapsed: boolean; onExpandSidebar: () => void; onPeek: () => void; onPeekEnd: () => void;
@@ -90,6 +93,7 @@ export function Topbar(props: {
           >
             {m.topbar.share}
           </button>
+          {detail && detail.id === page.id && detail.kind !== 'database' && <CommentsButton pageId={page.id} />}
           {history && (
             <button
               type="button"
@@ -212,6 +216,32 @@ function PageOptions({ detail, onCustomize }: { detail: PageDetail; onCustomize:
         </>
       )}
     </>
+  );
+}
+
+/**
+ * "Yorumlar" (Plan 6 Task 5): opens and closes the comments panel of a page or row (the topbar's, or
+ * the peek's for its row), with the page's open comment count once its editor has read the threads.
+ */
+export function CommentsButton({ pageId, testId = 'comments-button' }: { pageId: string; testId?: string }) {
+  const m = useT();
+  const open = useCommentsOpen(pageId);
+  const count = useCommentPage(pageId).open ?? 0;
+  const label = count > 0 ? `${m.topbar.comments}, ${m.topbar.openComments(count)}` : m.topbar.comments;
+  return (
+    <button
+      type="button"
+      className={`icon-button comments-button${open ? ' open' : ''}`}
+      aria-label={label}
+      title={count > 0 ? m.topbar.openComments(count) : m.topbar.comments}
+      aria-pressed={open}
+      data-testid={testId}
+      data-count={count}
+      onClick={() => (open ? closeComments(pageId) : openComments(pageId))}
+    >
+      <MessageSquare size={18} aria-hidden />
+      {count > 0 && <span className="comments-count">{count}</span>}
+    </button>
   );
 }
 

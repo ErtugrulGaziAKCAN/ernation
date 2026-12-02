@@ -59,12 +59,19 @@ export type PageDetail = PageFull & {
   under_template?: boolean;
   /** In the trash under a parent that is in the trash too, when the reader can see it (Plan 6 Task 13). */
   trashed_parent?: string;
+  /** "Sayfa tartışmaları" (Plan 6 Task 5): the page threads under the title, or none (the panel still lists them). */
+  comments_top?: CommentsTop;
+  /** "Satır içi yorumlar": open text and block threads beside the text, or a count bubble per block. */
+  comments_inline?: CommentsInline;
 };
+export type CommentsTop = 'show' | 'off';
+export type CommentsInline = 'margin' | 'minimal';
 export type BacklinksMode = 'expanded' | 'popover' | 'off';
 /** A page that links to the open one (GET /api/pages/:id/backlinks). */
 export type BacklinkPage = { id: string; title: string; icon: string | null; kind: 'page' | 'database' | 'row' };
 export type PagePatch = {
   title?: string; icon?: string | null; cover?: string | null; locked?: boolean; font?: PageFont; small_text?: boolean; full_width?: boolean; backlinks?: BacklinksMode;
+  comments_top?: CommentsTop; comments_inline?: CommentsInline;
 };
 export type TrashPage = Omit<TreePage, 'position' | 'level'> & { trashed_at: number };
 /** `inbox`: the caller's Inbox sequence (users.inbox_seq), in every answer; a rise means "refetch the Inbox" (Plan 6 Task 7). */
