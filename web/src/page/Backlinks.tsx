@@ -6,7 +6,7 @@ import { openPage } from '../shell/actions';
 import { Popover } from '../ui/Popover';
 import { toast } from '../ui/toast';
 import { PageIcon } from './PageIcon';
-import { setBacklinks } from './page-state';
+import { loadPage, setBacklinks } from './page-state';
 import './backlinks.css';
 
 // Backlinks under a page's title (Plan 6 Task 6, parity §2.5 "Geri bağlantılar"): the pages whose
@@ -69,9 +69,13 @@ export function Backlinks({ pageId, backlinks }: { pageId: string; backlinks: Pa
   const [anchor, setAnchor] = useState<HTMLElement | null>(null);
   const [all, setAll] = useState(false);
   const mode = backlinks?.mode ?? 'popover';
-  // The mode changed from 'off' here (no count read on open): the list is read now.
+  // The mode changed from 'off' here (no count read on open): the page's detail is read again
+  // (its exact visible count and first 20; the list is capped at 200).
   const stale = !!backlinks?.stale && mode !== 'off';
-  const full = useFullList(pageId, stale || all || !!anchor);
+  useEffect(() => {
+    if (stale) void loadPage(pageId);
+  }, [pageId, stale]);
+  const full = useFullList(pageId, all || !!anchor);
   if (!backlinks || mode === 'off') return null;
   const count = backlinks.count ?? 0;
   if (count === 0) return null;

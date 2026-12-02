@@ -182,6 +182,30 @@ describe('who is not told', () => {
   });
 });
 
+describe('repeats and templates (P6-R72)', () => {
+  it('toggling a person does not re-notify while the first is unread; once read, adding them again notifies', async () => {
+    const { db, s } = await gorevler();
+    const [row] = await rows<Row>(ali, db, [{ title: 'Gidip gelen' }]);
+    const got = await during(bea, async () => {
+      for (let i = 0; i < 3; i++) {
+        await patch(row!.id, { [s]: [bea.id] });
+        await patch(row!.id, { [s]: [] });
+      }
+    });
+    expect(got).toHaveLength(1);
+    await e.DB.prepare('UPDATE notifications SET read_at = 1 WHERE user_id = ?1 AND page_id = ?2').bind(bea.id, row!.id).run();
+    expect(await during(bea, () => patch(row!.id, { [s]: [bea.id] }))).toHaveLength(1);
+  });
+
+  it('an assignment on template content (a row under a template page) notifies nobody', async () => {
+    const { db, s } = await gorevler();
+    const [row] = await rows<Row>(ali, db, [{ title: 'Şablonda' }]);
+    await e.DB.prepare('UPDATE pages SET under_template = 1 WHERE id IN (?1, ?2)').bind(db, row!.id).run();
+    await evictDurableObject(ws());
+    expect(await during(bea, () => patch(row!.id, { [s]: [bea.id] }))).toEqual([]);
+  });
+});
+
 describe('the people notify config (F44)', () => {
   it('the notify config is a schema update: it moves schema_version, a stale if_schema_version → schema_conflict, a missing notify reads as all, MCP fetch shows it', async () => {
     const { db, s } = await gorevler('Bildirimli');

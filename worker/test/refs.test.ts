@@ -7,6 +7,7 @@ import type { Workspace } from '../src/databases/workspace-do';
 import type { Env } from '../src/env';
 import { BACKLINKS_FIRST } from '../src/pages/backlinks';
 import { pageDetail, purgeTrash } from '../src/pages/write';
+import { NOTICES_PER_HOUR, UUID_V4_SQL } from '../src/comments/notify';
 import { room, type PageRoom } from '../src/rooms/page-room';
 import { json } from './db-helpers';
 import { bootstrapOwner, countingDb, createTeamspace, insertPage, mintToken, newUser, send, type Who } from './helpers';
@@ -123,7 +124,8 @@ describe('mentions in the body notify through the D1 copy', () => {
       expect(inst.clock.flushActors).toEqual([ali.id, bea.id]);
       await flush(inst);
       expect(inst.clock.flushActors).toEqual([]);
-      // B typed first this time, then A mentions B: the actor is still A.
+      // B read it; B typed first this time, then A mentions B: the actor is still A.
+      await e.DB.prepare('UPDATE notifications SET read_at = 1 WHERE user_id = ?1 AND page_id = ?2').bind(bea.id, page).run();
       append(inst, bea, para('m3', text('Önce Bea')));
       append(inst, ali, para('m4', userMention(bea)));
       await flush(inst);
@@ -237,6 +239,74 @@ describe('mentions in the body notify through the D1 copy', () => {
   });
 });
 
+describe('repeats, budgets and templates (P6-R72)', () => {
+  it('toggling a mention does not re-notify while the first is unread; once read, a new mention notifies again', async () => {
+    const page = await pageFor([[ali, 'edit_content'], [bea, 'view']]);
+    const toggle = async (inst: PageRoom, id: string) => {
+      append(inst, ali, para(id, userMention(bea)));
+      await flush(inst);
+      replace(inst, ali, para(`${id}-x`, text('Silindi')));
+      await flush(inst);
+    };
+    const seq = (await inboxSeq(bea))!;
+    await inRoom(page, async (inst) => {
+      for (const id of ['t1', 't2', 't3']) await toggle(inst, id);
+    });
+    expect((await noticesOn(page)).map((n) => n.block_id)).toEqual(['t1']);
+    expect(await inboxSeq(bea)).toBe(seq + 1);
+    await e.DB.prepare('UPDATE notifications SET read_at = 1 WHERE page_id = ?').bind(page).run();
+    await inRoom(page, (inst) => toggle(inst, 't4'));
+    expect((await noticesOn(page)).map((n) => n.block_id)).toEqual(['t1', 't4']);
+  });
+
+  it(`one write that mentions 500 people stays within the actor's hourly budget (${NOTICES_PER_HOUR})`, async () => {
+    const writer = await newUser(owner, 'toplu@bag.test', 'member');
+    const page = await pageFor([[writer, 'edit_content']]);
+    // 500 members who can all see the page (everyone in the workspace may view it).
+    await e.DB.prepare(
+      `WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 500)
+       INSERT INTO users (id, email, name, role, created_at, status) SELECT ${UUID_V4_SQL}, 'kisi' || i || '@toplu.test', 'Kişi ' || i, 'member', 1, 'active' FROM n`,
+    ).run();
+    await e.DB.prepare(`INSERT INTO acl_grants (acl_id, principal, level) VALUES ('c:' || ?1, 'w', 'view')`).bind(page).run();
+    const people = (await e.DB.prepare(`SELECT id FROM users WHERE email LIKE '%@toplu.test' AND email <> 'toplu@bag.test'`).all<{ id: string }>()).results;
+    expect(people).toHaveLength(500);
+    await inRoom(page, async (inst) => {
+      append(inst, writer, para('bulk', ...people.map((p) => ({ type: 'mention', props: { kind: 'user', id: p.id, label: 'Kişi', date: '' } }))));
+      expect((await flush(inst)).flushed).toBe(true);
+      // The body is copied all the same; the budget is spent: the next mention adds nothing.
+      append(inst, writer, para('more', userMention(bea)));
+      expect((await flush(inst)).flushed).toBe(true);
+    });
+    expect(await e.DB.prepare('SELECT COUNT(*) AS n FROM notifications WHERE actor_id = ?').bind(writer.id).first('n')).toBe(NOTICES_PER_HOUR);
+    expect(await e.DB.prepare(`SELECT COUNT(*) AS n FROM notifications WHERE user_id = ? AND page_id = ?`).bind(bea.id, page).first('n')).toBe(0);
+    expect((await e.DB.prepare('SELECT content_text FROM pages WHERE id = ?').bind(page).first<string>('content_text'))).toContain('Kişi');
+    await e.DB.prepare(`DELETE FROM users WHERE email LIKE '%@toplu.test' AND email <> 'toplu@bag.test'`).run();
+  });
+
+  it('a body mention on a template or a page under one notifies nobody; a comment there still does (P6-R68)', async () => {
+    const tpl = await pageFor([[ali, 'edit'], [bea, 'view']], 'Şablon gövdesi');
+    const under = await pageFor([[ali, 'edit'], [bea, 'view']], 'Şablonun altı');
+    await e.DB.batch([
+      e.DB.prepare('UPDATE pages SET template = 1 WHERE id = ?').bind(tpl),
+      e.DB.prepare('UPDATE pages SET under_template = 1 WHERE id = ?').bind(under),
+    ]);
+    for (const page of [tpl, under]) {
+      await inRoom(page, async (inst) => {
+        append(inst, ali, para('tm', userMention(bea)));
+        await flush(inst);
+      });
+      expect(await noticesOn(page)).toEqual([]);
+      // A comment that mentions Bea on the same page: Task 3's notification, kept.
+      const res = await send('POST', `/api/pages/${page}/threads`, ali, {
+        initialComment: { body: [{ type: 'paragraph', content: [text('Bak '), userMention(bea)] }] }, metadata: { anchor: 'page' },
+      });
+      expect(res.status, await res.clone().text()).toBe(200);
+      // (The page's creator, the owner, is told of the new thread too.)
+      expect((await noticesOn(page)).map((n) => [n.user_id, n.kind]).sort()).toEqual([[bea.id, 'mention'], [owner.id, 'comment']].sort());
+    }
+  });
+});
+
 describe('backlinks', () => {
   /** `from` mentions `to` in its body, written by its room. */
   async function link(from: string, to: string) {
@@ -290,6 +360,23 @@ describe('backlinks', () => {
     // Off reads no link and no linking page; on, the links, their pages and the reader's ACLs.
     expect(off.read).toBeLessThan(on.read - 22);
     expect(lone.read).toBeLessThanOrEqual(off.read + 3);
+  });
+
+  it('a linking template, or a page under one, is neither listed nor counted; an id that names no page is never stored', async () => {
+    const target = await pageFor([[bea, 'view']], 'Şablonların hedefi');
+    const seen = await pageFor([[bea, 'view']], 'Görünen kaynak');
+    const tpl = await pageFor([[bea, 'view']], 'Şablon kaynak');
+    const under = await pageFor([[bea, 'view']], 'Şablon altı kaynak');
+    for (const from of [seen, tpl, under]) await link(from, target);
+    await e.DB.batch([
+      e.DB.prepare('UPDATE pages SET template = 1 WHERE id = ?').bind(tpl),
+      e.DB.prepare('UPDATE pages SET under_template = 1 WHERE id = ?').bind(under),
+    ]);
+    expect((await json(await send('GET', `/api/pages/${target}/backlinks`, bea))).pages.map((p: { id: string }) => p.id)).toEqual([seen]);
+    expect((await json(await send('GET', `/api/pages/${target}`, bea))).page.backlinks).toMatchObject({ count: 1 });
+    const ghost = crypto.randomUUID();
+    await link(seen, ghost);
+    expect(await linksFrom(seen)).toEqual([target]);
   });
 
   it('PATCH backlinks reaches an open editor as meta; copyPagesSql copies it', async () => {

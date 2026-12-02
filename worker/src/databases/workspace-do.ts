@@ -22,7 +22,7 @@ import { duplicateLimits, duplicatePages as copyPages, DUPLICATE_ROWS_PER_HOUR, 
 import { roomTiming } from '../rooms/timing';
 import { duplicateRow, restoreRow, trashRow } from './duplicate';
 import { dropFromRelations } from './purged';
-import { BACKFILL_AT_KEY, BACKFILL_BATCH_BYTES, BACKFILL_STEP_MS, BACKFILL_TRIES_KEY, backfillStep as runBackfillStep } from './backfill';
+import { BACKFILL_AT_KEY, BACKFILL_BATCH_BYTES, BACKFILL_KICK, BACKFILL_KICK_KEY, BACKFILL_STEP_MS, BACKFILL_TRIES_KEY, backfillStep as runBackfillStep } from './backfill';
 import {
   dueAt,
   gzipText,
@@ -124,6 +124,8 @@ export class Workspace extends DurableObject {
     // Form submissions of the last hour, per person, with the D1 rows each wrote (forms.ts, F11).
     ctx.storage.sql.exec('CREATE TABLE IF NOT EXISTS form_log (actor TEXT NOT NULL, at INTEGER NOT NULL, rows INTEGER NOT NULL)');
     ctx.storage.sql.exec('CREATE INDEX IF NOT EXISTS form_log_actor ON form_log (actor, at)');
+    // After a deploy whose migration started the backfill again, the first wake starts it (Task 6 review m7).
+    if ((env as unknown as Env).BACKFILL_AUTOSTART !== 'off') ctx.waitUntil(this.kickBackfill().catch((e) => console.error('BACKFILL_KICK_FAILED', e)));
   }
 
   /**
@@ -535,6 +537,19 @@ export class Workspace extends DurableObject {
       await this.schedule();
       return { started: true };
     });
+  }
+
+  /**
+   * Starts the backfill once per BACKFILL_KICK (the migration that last reset it): a DO storage read
+   * on every wake, a D1 read and the schedule only the first time after such a deploy, so baseline
+   * backlinks do not wait up to a day for the cron. Public for tests (worker tests turn the automatic
+   * call off, BACKFILL_AUTOSTART).
+   */
+  async kickBackfill(): Promise<{ started: boolean } | null> {
+    if ((await this.ctx.storage.get<string>(BACKFILL_KICK_KEY)) === BACKFILL_KICK) return null;
+    const out = await this.startBackfill();
+    await this.ctx.storage.put(BACKFILL_KICK_KEY, BACKFILL_KICK);
+    return out;
   }
 
   /**

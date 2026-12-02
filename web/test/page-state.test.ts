@@ -70,4 +70,26 @@ describe('page state', () => {
     applyMeta(id, { locked: true });
     expect(pageState(id).unlocked).toBe(false);
   });
+
+  it('backlinks: a loaded list keeps a count past 200; a shorter list is all of them; a mode from off marks the list stale', async () => {
+    const id = 'p-backlinks';
+    const { api } = await import('../src/api');
+    const { loadPage, setBacklinks } = await import('../src/page/page-state');
+    const link = (i: number) => ({ id: `l${i}`, title: `Bağlanan ${i}`, icon: null, kind: 'page' as const });
+    const real = api.getPage;
+    api.getPage = async () => detail({ id, backlinks: { mode: 'popover', count: 250, first: [link(0)] } });
+    try {
+      await loadPage(id);
+    } finally {
+      api.getPage = real;
+    }
+    setBacklinks(id, Array.from({ length: 200 }, (_, i) => link(i)));
+    expect(pageState(id).detail!.backlinks).toMatchObject({ mode: 'popover', count: 250 });
+    expect(pageState(id).detail!.backlinks!.first).toHaveLength(20);
+    setBacklinks(id, [link(1), link(2)]);
+    expect(pageState(id).detail!.backlinks!.count).toBe(2);
+    applyMeta(id, { backlinks: 'off' });
+    applyMeta(id, { backlinks: 'expanded' });
+    expect(pageState(id).detail!.backlinks).toMatchObject({ mode: 'expanded', stale: true });
+  });
 });

@@ -18,6 +18,13 @@ import { CHUNK_JSON, chunks } from './schema-ops';
 
 /** When the next backfill step is due (DO storage): one more input to the Workspace DO's `schedule()`. */
 export const BACKFILL_AT_KEY = 'backfill_at';
+/**
+ * The last migration that started the backfill again (0024: baseline `page_links`). The Workspace DO
+ * keeps the one it already kicked under BACKFILL_KICK_KEY, so after the deploy that brings a new one
+ * its first wake starts the job (`kickBackfill`) instead of waiting for the daily cron (Task 6 review m7).
+ */
+export const BACKFILL_KICK = '0024';
+export const BACKFILL_KICK_KEY = 'backfill_kick';
 /** Failed steps in a row (the alarm retries with the pending recompute's backoff). */
 export const BACKFILL_TRIES_KEY = 'backfill_tries';
 /** Bytes of page bodies (`content_json`, UTF-8) one step reads at most (a BLOB length: SQLite reads only the header). */
@@ -130,7 +137,8 @@ export async function backfillStep(d1: D1Database, batchBytes = BACKFILL_BATCH_B
     stmts.push(
       d1.prepare(
         `INSERT OR IGNORE INTO page_links (from_id, to_id) SELECT j.key, t.value FROM json_each(?1) j, json_each(j.value, '$.to') t
-         WHERE EXISTS (SELECT 1 FROM pages lp WHERE lp.id = j.key AND lp.content_edited_at IS (j.value ->> '$.ce'))`,
+         WHERE EXISTS (SELECT 1 FROM pages lp WHERE lp.id = j.key AND lp.content_edited_at IS (j.value ->> '$.ce'))
+           AND t.value IN (SELECT id FROM pages)`,
       ).bind(chunk),
     );
   }

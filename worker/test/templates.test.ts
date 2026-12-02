@@ -622,6 +622,25 @@ describe('sharing, rights and sessions', () => {
   });
 });
 
+describe('applyTemplate notifies like createFromTemplate (P6-R72 I1)', () => {
+  it('applying a template to an empty row tells the member it assigns; @me and a notify-none property tell nobody; its body mentions notify nobody', async () => {
+    const { id: db, schema } = await newDb('Uygulanan şablon', [{ name: 'Sorumlu', type: 'people' }, { name: 'Gözlemci', type: 'people' }], [[bea, 'edit_content'], [can, 'view']]);
+    const sorumlu = pid(schema, 'Sorumlu');
+    const gozlemci = pid(schema, 'Gözlemci');
+    expect((await send('PATCH', `/api/databases/${db}/schema`, ali, { ops: [{ op: 'update', id: gozlemci, config: { notify: 'none' } }] })).status).toBe(200);
+    const tpl = await newTemplate(db, { title: 'Atayan' });
+    await setValues(tpl, { [sorumlu]: [bea.id, TEMPLATE_ME], [gozlemci]: [can.id] });
+    await body(tpl, `Hazırlayan <mention-user id="${can.id}">Can</mention-user>`);
+    const [row] = await rows(db, [{ title: '' }]);
+    const notices = (page: string) => e.DB.prepare('SELECT user_id, kind, actor_id, property_id FROM notifications WHERE page_id = ?1 ORDER BY user_id').bind(page).all<any>().then((r) => r.results);
+    const res = await send('POST', `/api/pages/${row!.id}/apply-template`, ali, { template: tpl, tz: TZ });
+    expect(res.status, await res.clone().text()).toBe(200);
+    expect([...(await json(res)).row.values[sorumlu]].sort()).toEqual([bea.id, ali.id].sort());
+    // Bea (assigned); not Ali (@me, the actor), not Can (Gözlemci notifies none; the body's mention is template content).
+    expect(await notices(row!.id)).toEqual([{ user_id: bea.id, kind: 'assigned', actor_id: ali.id, property_id: sorumlu }]);
+  });
+});
+
 describe('fix round 1 (P6-R65)', () => {
   const roomText = (pageId: string) =>
     runInDurableObject(e.PAGE_ROOM.get(e.PAGE_ROOM.idFromName(pageId)), (inst: PageRoom) => JSON.stringify(readBlocks(inst.document)));

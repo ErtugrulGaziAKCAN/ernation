@@ -16,6 +16,8 @@ export type PageState = { detail: PageDetail | null; failed: boolean; room: Room
 
 /** Backlinks GET /api/pages/:id carries (the worker's BACKLINKS_FIRST). */
 export const BACKLINKS_FIRST = 20;
+/** Backlinks GET /api/pages/:id/backlinks lists at most (the worker's BACKLINKS_MAX). */
+export const BACKLINKS_MAX = 200;
 
 const NO_ROOM: RoomView = { status: 'connecting', readonly: false, tooLarge: false, ended: null };
 const EMPTY: PageState = { detail: null, failed: false, room: NO_ROOM, unlocked: false };
@@ -64,9 +66,17 @@ function withBacklinksMode(current: PageDetail['backlinks'], mode: BacklinksMode
   return { ...current, mode, stale: current.stale || current.mode === 'off' };
 }
 
-/** The backlink list the page loaded on show (`Backlinks`): its count and newest ones replace a stale detail's. */
+/**
+ * The backlink list the page loaded on show (`Backlinks`, at most BACKLINKS_MAX): its newest ones
+ * replace the detail's. A list shorter than the cap is all of them (its length is the count); a full
+ * one keeps the count the detail read (a page with more than 200 backlinks still says so).
+ */
 export function setBacklinks(id: string, pages: BacklinkPage[]) {
-  set(id, (s) => (s.detail?.backlinks ? { ...s, detail: { ...s.detail, backlinks: { mode: s.detail.backlinks.mode, count: pages.length, first: pages.slice(0, BACKLINKS_FIRST) } } } : s));
+  set(id, (s) => {
+    const b = s.detail?.backlinks;
+    if (!s.detail || !b) return s;
+    return { ...s, detail: { ...s.detail, backlinks: { ...b, count: pages.length < BACKLINKS_MAX ? pages.length : Math.max(b.count ?? 0, pages.length), first: pages.slice(0, BACKLINKS_FIRST) } } };
+  });
 }
 
 export function setRoomView(id: string, patch: Partial<RoomView>) {

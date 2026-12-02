@@ -82,6 +82,11 @@ export type WriteContentRequest = {
    * page); such blocks are dropped from what is written, never created.
    */
   foreignRefs?: string[];
+  /**
+   * Template content (a database template applied to a row, Plan 6 Task 6): the forced D1 copy
+   * notifies none of the mentions it brings, as a template used through "Yeni" (copied D1-side) does not.
+   */
+  quiet?: boolean;
   /** ErNation markdown (converted in the room, so the Worker's CPU stays small)… */
   markdown?: string;
   /** …or BlockNote blocks, untrusted JSON checked here. Exactly one of the two. */
@@ -1115,7 +1120,7 @@ export class PageRoom extends YServer {
       apply();
       const mark = this.updates;
       const editedAt = this.clock.lastEditAt;
-      const { copy } = await this.queueRun(Date.now(), { force: true });
+      const { copy } = await this.queueRun(Date.now(), { force: true, quiet: req.quiet === true });
       if (copy === 'retrying') return { ok: false, code: 'content_save_retry' };
       if (copy === 'refused') {
         if (this.updates === mark) undo.undo();

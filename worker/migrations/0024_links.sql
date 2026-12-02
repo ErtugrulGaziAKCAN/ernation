@@ -7,6 +7,9 @@
 CREATE TABLE page_links (from_id TEXT NOT NULL, to_id TEXT NOT NULL, PRIMARY KEY (to_id, from_id)) WITHOUT ROWID;
 CREATE INDEX page_links_from ON page_links (from_id);
 ALTER TABLE pages ADD COLUMN backlinks TEXT NOT NULL DEFAULT 'popover' CHECK (backlinks IN ('expanded', 'popover', 'off'));
+-- The body mentions, assignments and shares an actor made in the last hour (Task 6's per-actor
+-- budget, NOTICES_PER_HOUR). Partial: comment notifications (thread_id set) cost no index write.
+CREATE INDEX notifications_actor ON notifications (actor_id, created_at) WHERE thread_id IS NULL;
 -- The backfill writes every page's baseline links: started again where 0022 already finished it
 -- (it rewrites only columns that change, so the search text it wrote before costs no writes).
 UPDATE meta SET value = '0' WHERE key = 'backfill';

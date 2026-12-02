@@ -20,7 +20,8 @@ const sameList = (a: string[], b: string[]) => a.length === b.length && a.every(
 /**
  * The statements one D1 copy of page `pageId` adds for `refs` (blockRefs of the body), given `prev`:
  * - links: when the set changed (or `prev` is null), the links the body no longer has are deleted and
- *   the new ones inserted (`INSERT OR IGNORE`: only the difference is written), while the page exists;
+ *   the new ones inserted (`INSERT OR IGNORE`: only the difference is written), while the page exists,
+ *   and only to pages that exist (an id that names no page is never stored);
  * - mentions: a user whose `<block>:<user>` key is new and whose number of mentioning blocks grew
  *   (so a body rewritten with new block ids, as an AI's markdown write does, or a mention moved to
  *   another block, notifies nobody again) gets one `mention` (the first new block and its text),
@@ -46,7 +47,8 @@ export function refStatements(
     statements.push(
       db.prepare(`DELETE FROM page_links WHERE from_id = ?1 AND to_id NOT IN (SELECT value FROM json_each(?2))`).bind(pageId, list),
       ...(pages.length
-        ? [db.prepare(`INSERT OR IGNORE INTO page_links (from_id, to_id) SELECT ?1, value FROM json_each(?2) WHERE EXISTS (SELECT 1 FROM pages WHERE id = ?1)`).bind(pageId, list)]
+        ? [db.prepare(`INSERT OR IGNORE INTO page_links (from_id, to_id) SELECT ?1, value FROM json_each(?2)
+           WHERE EXISTS (SELECT 1 FROM pages WHERE id = ?1) AND value IN (SELECT id FROM pages)`).bind(pageId, list)]
         : []),
     );
   }

@@ -16,14 +16,13 @@ export const UUID_V4_SQL = `lower(hex(randomblob(4)) || '-' || hex(randomblob(2)
  * The people of JSON array `users` (an SQL expression, usually a bound parameter) who may be
  * notified about page `page` by `actor` (SQL expressions): active, enabled accounts other than
  * the actor who can see the page now (rank ≥ view, the same rule as every read), while the page
- * is live and no database template or page under one (Task 6: templates notify nobody). One row
- * per person given (pass each once). Tasks 6 and 8 insert through it too.
+ * is live. One row per person given (pass each once). Tasks 6 and 8 insert through it too.
  */
 export function recipientsSql(page: string, users: string, actor: string): string {
   // `+`: each person is found by id; without it SQLite walks the status index (every active account).
   return `SELECT u.value AS user_id FROM json_each(${users}) u
     JOIN users ru ON ru.id = u.value AND +ru.status = 'active' AND +ru.disabled_at IS NULL
-    JOIN pages rp ON rp.id = ${page} AND rp.trashed_at IS NULL AND +rp.template = 0 AND +rp.under_template = 0
+    JOIN pages rp ON rp.id = ${page} AND rp.trashed_at IS NULL
     WHERE u.value <> ${actor} AND ${rankOnPageSql('rp', 'u.value')} >= 1`;
 }
 
@@ -107,29 +106,53 @@ export type Notice = { user: string; page: string; actor: string; snippet: strin
 export const snippetOf = (text: string): string => Array.from(text).slice(0, SNIPPET_CHARS).join('');
 
 /**
+ * Notifications an actor's writes may make in an hour (Plan 6 Task 6, P6-R72 I2): body mentions,
+ * assignments and shares together, whoever writes (a person in the browser, an access token over
+ * REST, an AI over MCP). Past it the write still lands and its notices are dropped; one write naming
+ * 500 people writes at most this many. Counted from `notifications` itself (`notifications_actor`,
+ * a partial index without comment notifications, which are not part of the budget).
+ */
+export const NOTICES_PER_HOUR = 200;
+const HOUR_MS = 3_600_000;
+
+/**
  * Notifications of `kind` (`mention`, `assigned`, `share`; Task 6), placed in the batch of the
  * write that causes them, after its grants (plan5b-notes: a person granted and named in one write
- * is notified): one row per notice whose user `recipientsSql` keeps on its page now (live, no
- * template, rank ≥ view, active, not the actor), then `inbox_seq` moves once for each person
- * notified (found through `notifications_user`, as `notifyCommentSql` finds them). `guard`: SQL
- * that must hold, without parameters of its own (a batch's mark inlined). No statement when there
- * is no notice.
+ * is notified). A notice is written only when
+ * - `recipientsSql` keeps its user on its page now (live, rank ≥ view, active, not the actor);
+ * - the page is no database template or page under one (template content is a placeholder until a
+ *   row uses it; comments on templates still notify, P6-R72 I3);
+ * - its user has no unread, unarchived notification of the same kind on that page yet (a toggled
+ *   mention or person, an AI rewriting in a loop, adds nothing; the Inbox shows one item anyway);
+ * - its actor has not used up NOTICES_PER_HOUR (one INSERT per actor, LIMIT to what is left).
+ * Then `inbox_seq` moves once for each person notified (found through `notifications_user`, as
+ * `notifyCommentSql` finds them). `guard`: SQL that must hold, without parameters of its own (a
+ * batch's mark inlined). No statement when there is no notice.
  */
 export function noticeStatements(db: D1Database, kind: 'mention' | 'assigned' | 'share', notices: Notice[], now: number, guard = '1'): D1PreparedStatement[] {
   if (notices.length === 0) return [];
-  const list = JSON.stringify(notices.map((n) => ({ u: n.user, p: n.page, a: n.actor, t: n.snippet, b: n.block ?? null, f: n.property ?? null })));
+  const byActor = new Map<string, Notice[]>();
+  for (const n of notices) byActor.set(n.actor, [...(byActor.get(n.actor) ?? []), n]);
   const v = (k: string) => `(j.value ->> '$.${k}')`;
-  return [
+  const out = [...byActor].map(([actor, list]) =>
     db.prepare(
       `INSERT INTO notifications (id, user_id, kind, page_id, block_id, property_id, actor_id, snippet, created_at)
-       SELECT ${UUID_V4_SQL}, ${v('u')}, ?1, ${v('p')}, ${v('b')}, ${v('f')}, ${v('a')}, ${v('t')}, ?2
+       SELECT ${UUID_V4_SQL}, ${v('u')}, ?1, ${v('p')}, ${v('b')}, ${v('f')}, ?4, ${v('t')}, ?2
        FROM json_each(?3) j
-       WHERE (${guard}) AND EXISTS (${recipientsSql(v('p'), `json_array(${v('u')})`, v('a'))})`,
-    ).bind(kind, now, list),
+       WHERE (${guard})
+         AND EXISTS (SELECT 1 FROM pages tp WHERE tp.id = ${v('p')} AND tp.template = 0 AND tp.under_template = 0)
+         AND NOT EXISTS (SELECT 1 FROM notifications x WHERE x.user_id = ${v('u')} AND x.archived_at IS NULL AND x.page_id = ${v('p')}
+           AND x.kind = ?1 AND x.read_at IS NULL)
+         AND EXISTS (${recipientsSql(v('p'), `json_array(${v('u')})`, '?4')})
+       LIMIT max(0, ${NOTICES_PER_HOUR} - (SELECT COUNT(*) FROM notifications b WHERE b.actor_id = ?4 AND b.created_at > ?5 AND b.thread_id IS NULL))`,
+    ).bind(kind, now, JSON.stringify(list.map((n) => ({ u: n.user, p: n.page, t: n.snippet, b: n.block ?? null, f: n.property ?? null }))), actor, now - HOUR_MS),
+  );
+  out.push(
     db.prepare(
       `UPDATE users SET inbox_seq = inbox_seq + 1 WHERE id IN (
-         SELECT nt.user_id FROM notifications nt WHERE nt.user_id IN (SELECT j.value ->> '$.u' FROM json_each(?3) j)
+         SELECT nt.user_id FROM notifications nt WHERE nt.user_id IN (SELECT value FROM json_each(?3))
            AND nt.archived_at IS NULL AND nt.created_at = ?2 AND nt.kind = ?1)`,
-    ).bind(kind, now, list),
-  ];
+    ).bind(kind, now, JSON.stringify([...new Set(notices.map((n) => n.user))])),
+  );
+  return out;
 }
