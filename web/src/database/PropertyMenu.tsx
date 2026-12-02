@@ -11,7 +11,7 @@ import { DateSettings } from './DateSettings';
 import { FormulaEditor } from './FormulaEditor';
 import { NumberSettings } from './NumberSettings';
 import { applyOptionEdit, configOf, modelOf, OptionsEditor, type OptionEdit, type OptionProp } from './OptionsEditor';
-import { RelationSettings, type RelationDraft } from './RelationSettings';
+import { relationSides, RelationSettings, type RelationDraft } from './RelationSettings';
 import { rollupComplete, RollupSettings, type RollupDraft } from './RollupSettings';
 
 // The property menu (Plan 4 Task 11, parity §2.10), opened from a column header by people with
@@ -377,12 +377,8 @@ function TypeChange(props: { prop: PropertyDef; to: PropertyType; db: DbEdit; on
   const ready = !NEEDS_SETTINGS.has(to) || (to === 'relation' ? !!relation.target : rollupComplete(rollup));
   const config = to === 'relation' ? { target: relation.target, limit: relation.limit } : to === 'rollup' ? rollup : startConfig(to, m);
   // Into a two-way relation (Task 9b): the other side is made as "+" makes it; an empty name lets
-  // the server name it (P4-R79), a self relation is its own other side.
-  const partnerName = relation.partner_name?.trim();
-  const sides =
-    to === 'relation' && relation.two_way
-      ? { two_way: true, ...(partnerName && relation.target !== db.id ? { partner_name: partnerName } : {}) }
-      : {};
+  // the server name it (P4-R79), a self relation is its own other side or a second property (P7-R78).
+  const sides = to === 'relation' ? relationSides(relation) : {};
   return (
     <ConfirmDialog
       label={mm.confirmType}

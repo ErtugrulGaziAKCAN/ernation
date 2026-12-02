@@ -1229,6 +1229,8 @@ export const en: Messages = {
       choose: 'Choose a database',
       self: (db: string) => `${db} (this database)`,
       partnerName: (db: string) => `Name on ${db}`,
+      partnerSelf: 'Other side’s name',
+      partnerSelfHint: 'Empty: this same property',
       twoWay: 'Two-way relation',
       offText: (name: string, db: string) => `The “${name}” property in ${db} and its values will be deleted. Continue?`,
       remove: 'Remove',

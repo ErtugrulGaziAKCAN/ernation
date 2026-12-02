@@ -1036,6 +1036,8 @@ export const tr = {
       choose: 'Bir veritabanı seçin',
       self: (db: string) => `${db} (bu veritabanı)`,
       partnerName: (db: string) => `${db} üzerindeki adı`,
+      partnerSelf: 'Karşı alanın adı',
+      partnerSelfHint: 'Boşsa bu alanın kendisi',
       twoWay: 'Çift yönlü ilişki',
       offText: (name: string, db: string) => `“${name}” alanı ${db} veritabanında silinecek ve değerleri gidecek. Devam edilsin mi?`,
       remove: 'Kaldır',

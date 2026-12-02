@@ -63,8 +63,23 @@ export function useRelationTargets(selfId: string, selfTitle: string): { id: str
   }, [tree, selfId, selfTitle, m]);
 }
 
-/** `partner_name`: the other side's name as typed; empty lets the server name it (this database's title, numbered). */
+/**
+ * `partner_name`: the other side's name as typed; empty lets the server name it (this database's
+ * title, numbered), or for a self relation keeps it its own other side.
+ */
 export type RelationDraft = { target: string | null; limit: 1 | null; two_way: boolean; partner_name?: string };
+
+/**
+ * The two-way part of a new relation's input (a schema `add` or `change_type`): `two_way` and the
+ * typed partner name. For a self relation the name makes a second property of this database, each
+ * the other's partner (P7-R78: "Bağımlı Olduğu" ↔ "Bunu Bekleyen"); left empty, the relation is its
+ * own other side.
+ */
+export function relationSides(value: RelationDraft): { two_way?: true; partner_name?: string } {
+  if (!value.two_way) return {};
+  const name = value.partner_name?.trim();
+  return { two_way: true, ...(name ? { partner_name: name } : {}) };
+}
 
 export function RelationSettings(props: {
   dbId: string;
@@ -176,7 +191,8 @@ export function RelationSettings(props: {
         </select>
       </label>
       {value.target && (
-        // A self relation's two-way side is the same property (parity §2.14 "tek alan iki yönlü").
+        // A self relation's two-way side is the same property (parity §2.14 "tek alan iki yönlü"),
+        // or a second one when a name is typed below ("iki alanlı çift", P7-R78).
         <label className="db-toggle">
           <span>{r.showOn(targetTitle)}</span>
           <input
@@ -194,14 +210,15 @@ export function RelationSettings(props: {
           />
         </label>
       )}
-      {!existing && !self && value.two_way && (
+      {!existing && value.two_way && (
         <label className="db-setting" htmlFor={`${id}-partner`}>
-          <span className="field-label">{r.partnerName(targetTitle)}</span>
+          <span className="field-label">{self ? r.partnerSelf : r.partnerName(targetTitle)}</span>
           <input
             id={`${id}-partner`}
             className="text-input"
+            data-testid="relation-partner-name"
             value={value.partner_name ?? ''}
-            placeholder={props.dbTitle || m.untitled}
+            placeholder={self ? r.partnerSelfHint : props.dbTitle || m.untitled}
             onChange={(e) => props.onChange({ ...value, partner_name: e.currentTarget.value })}
           />
         </label>

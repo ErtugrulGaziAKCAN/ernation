@@ -28,7 +28,7 @@ import { errorText, useT, type Messages } from '../i18n';
 import { Popover } from '../ui/Popover';
 import { toast } from '../ui/toast';
 import type { DbEdit, SchemaOp } from './PropertyMenu';
-import { RelationSettings, useRelationTargets, type RelationDraft } from './RelationSettings';
+import { relationSides, RelationSettings, useRelationTargets, type RelationDraft } from './RelationSettings';
 import { rollupComplete, RollupSettings, type RollupDraft } from './RollupSettings';
 
 // "+" at the end of the table's header (Plan 4 Task 11, parity §2.10): every property type but
@@ -186,13 +186,13 @@ export function AddProperty(props: { anchor: HTMLElement; db: DbEdit; onAdded(pr
             onClick={() => {
               const targetTitle = target === db.id ? db.title : (targets.find((t) => t.id === target)?.title ?? '');
               // The other side's name is the server's (this database's title, numbered when taken)
-              // unless the user typed one (P4-R79 I1); a self relation's two-way side is itself.
-              const partner = relation.partner_name?.trim();
+              // unless the user typed one (P4-R79 I1); a self relation's two-way side is itself, or
+              // a second property named as typed (P7-R78).
               void add('relation', {
                 name: uniqueName(names, targetTitle || m.database.types.relation),
                 config: { target, limit: relation.limit },
                 two_way: relation.two_way,
-                ...(relation.two_way && target !== db.id && partner ? { partner_name: partner } : {}),
+                ...relationSides(relation),
               });
             }}
           >
