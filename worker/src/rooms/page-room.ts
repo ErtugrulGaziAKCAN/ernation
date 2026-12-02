@@ -14,7 +14,7 @@ import type { Env } from '../env';
 import { checkRoomAccessMany, IDENTITY_HEADER, parseIdentity, roomWrite, type RoomIdentity } from './access';
 import { copyFits, flushStatements } from './flush';
 import { copyBackoff, dueWork, newClock, nextAlarm, type RoomClock } from './schedule';
-import { clearPending, threadsWriteRefused } from './threads-guard';
+import { clearPending, updateVerdict } from './threads-guard';
 import { roomTiming, type RoomTiming } from './timing';
 
 /** DO SQLite keeps a value up to 2 MB; the Yjs state is stored in 1 MiB chunks. */
@@ -646,9 +646,16 @@ export class PageRoom extends YServer {
         // Content from a writer (sync step 2 or an update): never under `threads` (the room is its
         // only writer, F2), and within the in-memory cap.
         if (kind === MESSAGE_SYNC && decoding.readVarUint(d) !== syncProtocol.messageYjsSyncStep1 && !this.isReadOnly(connection)) {
-          if (threadsWriteRefused(this.document, decoding.readVarUint8Array(d))) {
+          const verdict = updateVerdict(this.document, decoding.readVarUint8Array(d));
+          if (verdict === 'threads' || verdict === 'forged') {
             console.warn('ROOM_THREADS_WRITE_REFUSED', this.name);
             closeQuietly(connection, 4400, 'threads_write_refused');
+            return;
+          }
+          // Built on what the room does not hold yet (typed right after a reconnect, before the
+          // offline edits' sync step 2): dropped, and the client asked to send what is missing.
+          if (verdict === 'dangling') {
+            this.resync(connection);
             return;
           }
           if (this.wouldOverflow(bytes.byteLength)) {
@@ -671,11 +678,26 @@ export class PageRoom extends YServer {
     // Backstop (defence in depth): an applied writer update must leave nothing pending. Nothing was
     // pending before it (every update is checked, and a load clears the queue), so whatever Yjs
     // parked now is this update's: dropped at once, before it can land under a later write or reach
-    // a client in the room's state, and the socket is refused. Honest clients never trip it.
-    if (writerUpdate && clearPending(this.document)) {
-      console.warn('ROOM_PENDING_REFUSED', this.name);
-      closeQuietly(connection, 4400, 'threads_write_refused');
-    }
+    // a client in the room's state, and the client asked to sync again (like a dangling update).
+    if (!writerUpdate) return;
+    if (clearPending(this.document)) {
+      this.warnOnce('ROOM_PENDING_DROPPED_UPDATE');
+      this.resync(connection);
+    } else this.resyncing.delete(connection.id);
+  }
+
+  /** Connections asked to sync again (a sync step 1) since their last update the room applied. */
+  private resyncing = new Set<string>();
+
+  /**
+   * Asks `connection` for what the room lacks (a sync step 1); its sync step 2, diffed against the
+   * room's state, brings the missing items with the dropped update. Once until it next writes.
+   */
+  private resync(connection: Connection): void {
+    this.warnOnce('ROOM_UPDATE_RESYNC');
+    if (this.resyncing.has(connection.id)) return;
+    this.resyncing.add(connection.id);
+    sendQuietly(connection, syncStep1(this.document));
   }
 
   /**
@@ -761,6 +783,7 @@ export class PageRoom extends YServer {
    */
   async onClose(connection: Connection, code: number, reason: string, wasClean: boolean): Promise<void> {
     super.onClose(connection, code, reason, wasClean);
+    this.resyncing.delete(connection.id);
     let others = 0;
     for (const c of this.everyone()) if (c.id !== connection.id) others++;
     if (others > 0 || this.purged) return;

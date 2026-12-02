@@ -1,7 +1,7 @@
 import { FRAGMENT, THREADS_MAP, threadToY, writeBlocks, type Block, type ThreadData } from '@ernation/shared';
 import { describe, expect, it } from 'vitest';
 import * as Y from 'yjs';
-import { clearPending, threadsWriteRefused } from '../src/rooms/threads-guard';
+import { clearPending, threadsWriteRefused, updateVerdict } from '../src/rooms/threads-guard';
 import { deletionUpdate, duplicateClientUpdate, forgedChildUpdate, gapUpdate } from './room-client';
 
 // F2: the page room is the only writer of the `threads` map. A socket update that adds, changes
@@ -241,6 +241,24 @@ describe('threadsWriteRefused', () => {
     }
   });
 
+  it('verdicts: a threads write and a repeated client close the socket; an update built on what the room lacks is only dropped', () => {
+    const { room, client } = setup();
+    const R = room.clientID;
+    expect(updateVerdict(room, updateOf(client, () => threadsOf(client).set('t9', new Y.Map())))).toBe('threads');
+    expect(updateVerdict(room, duplicateClientUpdate(Y.encodeStateAsUpdate(room), R, 'targets-last'))).toBe('forged');
+    for (const dangling of [forgedChildUpdate(Y.encodeStateAsUpdate(room), R, 9_999_005), deletionUpdate(R, Y.getState(room.store, R), 3), gapUpdate(Y.encodeStateAsUpdate(room), R)]) {
+      expect(updateVerdict(room, dangling)).toBe('dangling');
+    }
+    // An honest writer's keystroke on top of offline edits the room has not got yet.
+    const offline = new Y.Doc();
+    Y.applyUpdate(offline, Y.encodeStateAsUpdate(room));
+    const text = (((offline.getXmlFragment(FRAGMENT).get(0) as Y.XmlElement).get(0) as Y.XmlElement).get(0) as Y.XmlElement).get(0) as Y.XmlText;
+    offline.transact(() => text.insert(text.length, ' çevrimdışı'));
+    const key = updateOf(offline, () => text.insert(text.length, '!'));
+    expect(updateVerdict(room, key)).toBe('dangling');
+    expect(updateVerdict(room, Y.encodeStateAsUpdate(offline, Y.encodeStateVector(room)))).toBe('ok');
+  });
+
   it('clearPending drops what a stored state left pending, so clients synced from it write again', () => {
     const { room, client } = setup();
     const R = room.clientID;
@@ -299,7 +317,22 @@ describe('honest editing never trips the guard (a seeded simulation)', () => {
       writeBlocks(room, [para('Bir'), para('İki'), para('Üç')], 'replace', SERVER);
       type Client = { doc: Y.Doc; online: boolean; out: Uint8Array[]; in: Uint8Array[] };
       const clients: Client[] = [];
+      let races = 0;
       const connect = (c: Client) => {
+        // Sometimes a keystroke reaches the room before the client's sync step 2 (its offline edits):
+        // never a threads refusal; when it builds on the offline edits it is dropped (the room asks for
+        // a resync, which the sync step 2 below is), else applied.
+        if (rnd() < 0.3) {
+          const before = Y.encodeStateVector(c.doc);
+          const t = pick(textsIn(c.doc));
+          c.doc.transact(() => t.insert(t.length, 'k'), 'remote');
+          const key = Y.encodeStateAsUpdate(c.doc, before);
+          const verdict = updateVerdict(room, key);
+          expect(['ok', 'dangling'], `seed ${seed}: a keystroke before sync step 2`).toContain(verdict);
+          if (verdict === 'ok') Y.applyUpdate(room, key, c);
+          expect([room.store.pendingStructs, room.store.pendingDs]).toEqual([null, null]);
+          races++;
+        }
         // Sync step 1/2 both ways: the room's diff to the client, the client's diff (step 2) to the room.
         Y.applyUpdate(c.doc, Y.encodeStateAsUpdate(room, Y.encodeStateVector(c.doc)), 'remote');
         const step2 = Y.encodeStateAsUpdate(c.doc, Y.encodeStateVector(room));
@@ -396,6 +429,7 @@ describe('honest editing never trips the guard (a seeded simulation)', () => {
       }
       expect([room.store.pendingStructs, room.store.pendingDs]).toEqual([null, null]);
       expect(delivered).toBeGreaterThan(100);
+      expect(races).toBeGreaterThan(5);
     });
   }
 });

@@ -52,17 +52,16 @@ export function roomRequest(pageId: string, cred: Credential = {}, upgrade = tru
 }
 
 /** Connects to the room of `pageId` and starts the sync; fails unless the upgrade succeeds. */
-export async function connectRoom(pageId: string, cred: Credential): Promise<RoomClient> {
+export async function connectRoom(pageId: string, cred: Credential, doc?: Y.Doc): Promise<RoomClient> {
   const res = await roomRequest(pageId, cred);
   if (res.status !== 101 || !res.webSocket) throw new Error(`upgrade failed: ${res.status} ${await res.text()}`);
-  return attach(res.webSocket);
+  return attach(res.webSocket, doc);
 }
 
-/** A client over an upgrade response's WebSocket (accepted here). */
-export function attach(ws: WebSocket): RoomClient {
+/** A client over an upgrade response's WebSocket (accepted here), on `doc` (a reconnect keeps its document, as a provider does). */
+export function attach(ws: WebSocket, doc: Y.Doc = new Y.Doc()): RoomClient {
   ws.binaryType = 'arraybuffer'; // binary frames would otherwise arrive as Blobs
   ws.accept();
-  const doc = new Y.Doc();
   const awareness = new awarenessProtocol.Awareness(doc);
   let resolveSynced!: () => void;
   /** The highest clock of this client's own awareness state the room echoed back. */

@@ -31,6 +31,21 @@ type Root = string | typeof GONE | typeof UNKNOWN;
  * Items and deletions the room already holds pass (a sync step 2 after a reconnect repeats them).
  */
 export function threadsWriteRefused(doc: Y.Doc, update: Uint8Array): boolean {
+  return updateVerdict(doc, update) !== 'ok';
+}
+
+/**
+ * Why a writer's update may not be applied, or `ok`:
+ * - `threads`: it writes under `threads` (new items there, or deletes live ones): the socket is refused;
+ * - `forged`: a client listed in two blocks (no honest encoder writes one): the socket is refused;
+ * - `dangling`: it builds on items or clocks the room does not hold (unknown parent or neighbour, a
+ *   clock gap, a deletion past the room's state). An honest client sends this when it typed right
+ *   after a reconnect, before its sync step 2 (its offline edits) arrived: the update is dropped and
+ *   the client asked to sync again, which brings the missing items and the dropped update together.
+ */
+export type UpdateVerdict = 'ok' | 'threads' | 'forged' | 'dangling';
+
+export function updateVerdict(doc: Y.Doc, update: Uint8Array): UpdateVerdict {
   const store = doc.store;
   const { structs, ds } = Y.decodeUpdate(update);
   const threads = doc.share.get(THREADS_MAP);
@@ -47,7 +62,7 @@ export function threadsWriteRefused(doc: Y.Doc, update: Uint8Array): boolean {
     if (!list) byClient.set(s.id.client, (list = []));
     list.push(s);
   }
-  if (decoding.readVarUint(decoding.createDecoder(update)) !== byClient.size) return true;
+  if (decoding.readVarUint(decoding.createDecoder(update)) !== byClient.size) return 'forged';
   const runEnd = new Map<number, number>();
   const fresh = new Map<number, Y.Item[]>();
   for (const [client, list] of byClient) {
@@ -56,7 +71,7 @@ export function threadsWriteRefused(doc: Y.Doc, update: Uint8Array): boolean {
     for (const s of list) {
       const end = s.id.clock + s.length;
       if (end <= at) continue; // held already (or a skip over held clocks)
-      if (s instanceof Y.Skip || s.id.clock > at) return true; // a gap
+      if (s instanceof Y.Skip || s.id.clock > at) return 'dangling'; // a gap
       at = end;
       if (s instanceof Y.Item) {
         let items = fresh.get(client);
@@ -128,10 +143,12 @@ export function threadsWriteRefused(doc: Y.Doc, update: Uint8Array): boolean {
     return root;
   };
 
+  let dangling = false;
   for (const list of fresh.values()) {
     for (const item of list) {
       const root = rootOfNew(item);
-      if (root === THREADS_MAP || root === UNKNOWN) return true;
+      if (root === THREADS_MAP) return 'threads';
+      if (root === UNKNOWN) dangling = true;
     }
   }
 
@@ -141,7 +158,7 @@ export function threadsWriteRefused(doc: Y.Doc, update: Uint8Array): boolean {
     const held = Y.getState(store, client);
     const reach = runEnd.get(client) ?? held;
     for (const r of ranges) {
-      if (r.clock + r.len > reach) return true;
+      if (r.clock + r.len > reach) dangling = true; // its held part is still checked below
       if (!threads) continue;
       const structsOf = store.clients.get(client);
       const heldEnd = Math.min(r.clock + r.len, held);
@@ -149,11 +166,11 @@ export function threadsWriteRefused(doc: Y.Doc, update: Uint8Array): boolean {
       for (let i = Y.findIndexSS(structsOf, r.clock); i < structsOf.length; i++) {
         const st = structsOf[i]!;
         if (st.id.clock >= heldEnd) break;
-        if (st instanceof Y.Item && !st.deleted && rootOfHeld(st) === THREADS_MAP) return true;
+        if (st instanceof Y.Item && !st.deleted && rootOfHeld(st) === THREADS_MAP) return 'threads';
       }
     }
   }
-  return false;
+  return dangling ? 'dangling' : 'ok';
 }
 
 /**

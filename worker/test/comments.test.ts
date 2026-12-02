@@ -381,7 +381,7 @@ describe('the room is the only writer of threads (F2, fix round 1)', () => {
     await client.roundTrip();
   }
 
-  it('a forged key hung on the room\'s next thread item is refused (4400) and never lands or reaches anyone', async () => {
+  it('a forged key hung on the room\'s next thread item is dropped and never lands or reaches anyone', async () => {
     const page = await pageFor([[ali, 'comment'], [bea, 'edit_content'], [dan, 'edit_content']]);
     await created(ali, page); // the room is open
     const watcher = await connectRoom(page, { cookie: ali.cookie });
@@ -389,8 +389,11 @@ describe('the room is the only writer of threads (F2, fix round 1)', () => {
     await Promise.all([watcher.synced, attacker.synced]);
     const { R, state } = await roomDoc(page);
     attacker.sendRaw(updateMessage(forgedChildUpdate(state, R, attacker.doc.clientID)));
-    await until(() => attacker.closed !== null, 3000, 'the attacker\'s close');
-    expect(attacker.closed!.code).toBe(4400);
+    // It builds on clocks the room does not hold: dropped (nothing applied), the socket asked to
+    // sync again instead of closed (an honest client typing before its offline edits arrive looks
+    // the same).
+    await attacker.roundTrip();
+    expect(attacker.closed).toBeNull();
     // The room's next thread is written at the id the forged key named; honest writers go on.
     const t = await created(ali, page);
     const honest = await connectRoom(page, { cookie: dan.cookie });
@@ -404,18 +407,21 @@ describe('the room is the only writer of threads (F2, fix round 1)', () => {
     expect((await roomDoc(page)).pending).toEqual([null, null]);
     await until(() => watcher.doc.getMap(THREADS_MAP).has(t.id), 3000, 'the thread at the watcher');
     expect(JSON.stringify(watcher.doc.getMap(THREADS_MAP).toJSON())).not.toContain('forged');
-    for (const c of [watcher, honest]) c.close();
+    for (const c of [watcher, honest, attacker]) c.close();
   });
 
-  it('a deletion aimed at the room\'s next items is refused (4400); honest writers keep writing and the thread stays', async () => {
+  it('a deletion aimed at the room\'s next items is dropped; honest writers keep writing and the thread stays', async () => {
     const page = await pageFor([[ali, 'comment'], [bea, 'edit_content'], [dan, 'edit_content']]);
     await created(ali, page);
     const attacker = await connectRoom(page, { cookie: bea.cookie });
     await attacker.synced;
     const { R, S } = await roomDoc(page);
     attacker.sendRaw(updateMessage(deletionUpdate(R, S, 3)));
-    await until(() => attacker.closed !== null, 3000, 'the attacker\'s close');
-    expect(attacker.closed!.code).toBe(4400);
+    // It builds on clocks the room does not hold: dropped (nothing applied), the socket asked to
+    // sync again instead of closed (an honest client typing before its offline edits arrive looks
+    // the same).
+    await attacker.roundTrip();
+    expect(attacker.closed).toBeNull();
     const t = await created(ali, page);
     // A writer who joins now syncs the room's whole state and sends its own back (sync step 2), then types.
     const honest = await connectRoom(page, { cookie: dan.cookie });
@@ -425,9 +431,10 @@ describe('the room is the only writer of threads (F2, fix round 1)', () => {
     expect((await mapOf(page))[t.id].comments).toHaveLength(1);
     expect((await roomDoc(page)).pending).toEqual([null, null]);
     honest.close();
+    attacker.close();
   });
 
-  it('items forged as the room at a clock gap, with a deletion they cover, are refused (4400); the next thread stays whole, also after a reload', async () => {
+  it('items forged as the room at a clock gap, with a deletion they cover, are dropped; the next thread stays whole, also after a reload', async () => {
     const page = await pageFor([[ali, 'comment'], [bea, 'edit_content'], [dan, 'edit_content']]);
     expect((await send('PUT', `/api/pages/${page}/content`, dan, { mode: 'replace', blocks: [para('Gövde metni')] })).status).toBe(200);
     await created(ali, page);
@@ -435,8 +442,11 @@ describe('the room is the only writer of threads (F2, fix round 1)', () => {
     await attacker.synced;
     const { R, state } = await roomDoc(page);
     attacker.sendRaw(updateMessage(gapUpdate(state, R)));
-    await until(() => attacker.closed !== null, 3000, 'the attacker\'s close');
-    expect(attacker.closed!.code).toBe(4400);
+    // It builds on clocks the room does not hold: dropped (nothing applied), the socket asked to
+    // sync again instead of closed (an honest client typing before its offline edits arrive looks
+    // the same).
+    await attacker.roundTrip();
+    expect(attacker.closed).toBeNull();
     // The room's next thread takes the clocks the forged deletion aimed at.
     const t = await created(ali, page, { content: body(text('Bütün kalmalı')) });
     const whole = (await mapOf(page))[t.id];
@@ -453,7 +463,7 @@ describe('the room is the only writer of threads (F2, fix round 1)', () => {
     expect((await roomDoc(page)).pending).toEqual([null, null]);
     // A reload applies the stored state: nothing parked, the thread as D1 has it.
     expect(await reloadedThread(page, t.id)).toEqual({ thread: whole, pending: [null, null] });
-    for (const c of [honest, late]) c.close();
+    for (const c of [honest, late, attacker]) c.close();
   });
 
   for (const order of ['targets-last', 'filler-last'] as const) {
@@ -483,7 +493,7 @@ describe('the room is the only writer of threads (F2, fix round 1)', () => {
     });
   }
 
-  it('backstop: a writer update after which anything is pending (a decoder mismatch, simulated) is cleared and its socket refused (4400)', async () => {
+  it('backstop: a writer update after which anything is pending (a decoder mismatch, simulated) is cleared at once', async () => {
     const page = await pageFor([[ali, 'comment'], [bea, 'edit_content'], [dan, 'edit_content']]);
     expect((await send('PUT', `/api/pages/${page}/content`, dan, { mode: 'replace', blocks: [para('Gövde metni')] })).status).toBe(200);
     await created(ali, page);
@@ -496,8 +506,9 @@ describe('the room is the only writer of threads (F2, fix round 1)', () => {
       expect(inst.document.store.pendingDs).not.toBeNull();
     });
     await typeOver(sender, 'sıradan yazı');
-    await until(() => sender.closed !== null, 3000, 'the sender\'s close');
-    expect(sender.closed!.code).toBe(4400);
+    // Cleared at once; the sender is asked to sync again, not closed.
+    await sender.roundTrip();
+    expect(sender.closed).toBeNull();
     expect((await roomDoc(page)).pending).toEqual([null, null]);
     // The parked deletion never reaches the next thread; honest writers go on.
     const t = await created(ali, page, { content: body(text('Duruyor')) });
@@ -509,6 +520,34 @@ describe('the room is the only writer of threads (F2, fix round 1)', () => {
     expect(honest.closed).toBeNull();
     expect((await mapOf(page))[t.id]).toEqual(whole);
     honest.close();
+    sender.close();
+  });
+
+  it('a writer who edited offline and types right after reconnecting, before the offline edits arrive, is asked to resync, not closed, and ends fully synced', async () => {
+    const page = await pageFor([[dan, 'edit_content']]);
+    expect((await send('PUT', `/api/pages/${page}/content`, dan, { mode: 'replace', blocks: [para('Gövde')] })).status).toBe(200);
+    const first = await connectRoom(page, { cookie: dan.cookie });
+    await first.synced;
+    const doc = first.doc;
+    first.close();
+    await until(() => first.closed !== null, 3000, 'the first socket\'s close');
+    // Offline: the provider sends nothing of these edits until the next sync step 2.
+    const text = () => textsOf(doc)[0]!;
+    doc.transact(() => text().insert(text().length, ' çevrimdışı'));
+    // Reconnect on the same document and type at once: this keystroke reaches the room before the
+    // client's sync step 2 (its answer to the room's sync step 1), and builds on the offline text.
+    const again = await connectRoom(page, { cookie: dan.cookie }, doc);
+    doc.transact(() => text().insert(text().length, '!'));
+    const roomText = () => runInDurableObject(roomOf(page), (inst: PageRoom) => (textsOf(inst.document)[0]!.toDelta() as { insert: string }[]).map((d) => d.insert).join(''));
+    await until(async () => (await roomText()) === 'Gövde çevrimdışı!', 3000, 'everything in the room');
+    await again.roundTrip();
+    expect(again.closed).toBeNull();
+    expect((await roomDoc(page)).pending).toEqual([null, null]);
+    // And the room keeps taking its edits.
+    doc.transact(() => text().insert(0, '» '));
+    await until(async () => (await roomText()) === '» Gövde çevrimdışı!', 3000, 'the next edit');
+    expect(again.closed).toBeNull();
+    again.close();
   });
 
   it('a stored state with something pending is cleaned when the room loads; writers are not locked out', async () => {
