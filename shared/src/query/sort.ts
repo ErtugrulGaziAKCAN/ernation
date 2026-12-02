@@ -161,18 +161,21 @@ export function compareSortKeys(ka: readonly SortKey[], kb: readonly SortKey[], 
   return 0;
 }
 
-/** The order of `sorts` over rows; rows absent from `rows` must not be compared. */
+/** The order of `sorts` over rows; rows absent from `rows` must not be compared. `byId`: ties by id alone (a keyset's order). */
 export function rowComparator(
   props: ReadonlyMap<string, PropertyDef>,
   sorts: readonly Sort[],
   rows: readonly QueryRow[],
   ctx: QueryCtx,
+  byId = false,
 ): (a: QueryRow, b: QueryRow) => number {
   const collator = collatorFor(ctx.locale);
   const keys = sortKeysOf(props, sorts, rows, ctx);
   return (a, b) => {
     const c = compareSortKeys(keys.get(a.id)!, keys.get(b.id)!, sorts, collator);
     if (c !== 0) return c;
+    // A keyset listing (`flat`): the id alone breaks ties, as its cursor does.
+    if (byId) return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
     if (a.position !== b.position) return a.position < b.position ? -1 : 1;
     if (a.created_at !== b.created_at) return a.created_at - b.created_at;
     return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;

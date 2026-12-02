@@ -1,4 +1,4 @@
-import { fromNotionPropertyInput, isObj, toNotionPage, toRichText, uuidOf, type NotionCtx, type PageMeta, type PropertyInput } from '@ernation/shared';
+import { atLeast, fromNotionPropertyInput, isObj, refsOfHref, toNotionPage, toRichText, uuidOf, type NotionCtx, type PageMeta, type PropertyInput } from '@ernation/shared';
 import { Hono, type Context } from 'hono';
 import { checkLevel, pageAccess, rankOnPageSql, type PageAccess } from '../acl/acl';
 import { fail, jsonBody } from '../auth/http';
@@ -7,6 +7,7 @@ import { appendSubpages, relinkRestored } from '../content/content';
 import { dataSourceStmt, type AddressRow } from '../databases/address';
 import { unwrap } from '../databases/result';
 import { createDatabase } from '../databases/routes';
+import { VISIBLE_SQL } from '../export/export';
 import { callerOf, workspace } from '../databases/stub';
 import type { AppEnv } from '../env';
 import { patchPage, restorePage, trashPage } from '../pages/write';
@@ -68,8 +69,14 @@ export async function resolveDatabase(
   return { id, access: databaseLevel(first.access), extra: first.extra.slice(1) };
 }
 
+/**
+ * The reader's access to a database: missing, hidden, a template or template content (P6-R68
+ * `under_template`: an inline database inside a template, read only in the template's editor;
+ * P7-R57) → 404 page_not_found alike; a visible page that is no database → 400 not_a_database.
+ */
 function databaseLevel(access: PageAccess | null): PageAccess {
   const a = checkLevel(access, 'view');
+  if (a.page.template || a.page.under_template) fail(404, 'page_not_found');
   if (a.page.kind !== 'database') fail(400, 'not_a_database');
   return a;
 }
@@ -98,6 +105,22 @@ function fileInput(v: unknown, emoji: boolean, code: 'invalid_icon' | 'invalid_c
   return fail(400, code);
 }
 
+/**
+ * Refuses (400 its code) an external icon or cover whose address names a page or file of this
+ * workspace (`refsOfHref`: `/p/<id>`, `/api/files/<page>/…`, `?peek=<row>`, however spelled) that
+ * the writer cannot see, as url and files values are (P7-R52; review m8). One D1 call, only when an
+ * address names one.
+ */
+async function seenAddresses(c: Context<AppEnv>, me: AuthUser, values: [string | null | undefined, 'invalid_icon' | 'invalid_cover'][]): Promise<void> {
+  const origin = new URL(c.req.url).origin;
+  const named = values.flatMap(([v, code]) => (typeof v === 'string' && v.startsWith('url:') ? [{ ids: refsOfHref(v.slice(4), origin), code }] : [])).filter((n) => n.ids.length > 0);
+  if (named.length === 0) return;
+  const ask = [...new Set(named.flatMap((n) => n.ids))];
+  const r = await c.env.DB.prepare(VISIBLE_SQL).bind(JSON.stringify(ask), me.id).first<{ j: string }>();
+  const seen = new Set((JSON.parse(r?.j ?? '{"visible":[]}') as { visible: string[] }).visible);
+  for (const n of named) if (n.ids.some((id) => !seen.has(id))) fail(400, n.code);
+}
+
 /** Notion's database object (data_sources: its one data source) from its row. */
 export function databaseObject(c: Context<AppEnv>, row: DatabaseRow): Record<string, unknown> {
   const meta: PageMeta = {
@@ -122,6 +145,7 @@ export function databaseObject(c: Context<AppEnv>, row: DatabaseRow): Record<str
     created_time: page.created_time,
     last_edited_time: page.last_edited_time,
     url: page.url,
+    public_url: null,
     data_sources: [{ id: row.data_source_id ?? row.id, name: row.title }],
   };
 }
@@ -165,10 +189,12 @@ v1Databases.post('/', async (c) => {
   }
   const inline = body.is_inline ?? false;
   if (typeof inline !== 'boolean') fail(400, 'invalid_request');
+  const icon = body.icon !== undefined ? fileInput(body.icon, true, 'invalid_icon') : undefined;
+  await seenAddresses(c, me, [[icon, 'invalid_icon']]);
   const { page } = await createDatabase(c.env.DB, me, {
     parent: { kind: 'page', id: pageId },
     title: plainOf(body.title) ?? '',
-    ...(body.icon !== undefined ? { icon: fileInput(body.icon, true, 'invalid_icon') } : {}),
+    ...(icon !== undefined ? { icon } : {}),
     inline,
     properties,
     ...(titleName !== undefined ? { title_name: titleName } : {}),
@@ -184,26 +210,41 @@ v1Databases.post('/', async (c) => {
  * (`update_content`): the database page's title, icon, cover and lock (patchPage: `edit`, a lock
  * `full`), its placement (the DO, as POST /api/databases/:id/placement), its trash (trashPage /
  * restorePage, `full`). Answers the database object.
+ *
+ * Every input, level and state the writes check is checked before the first write (review m5):
+ * a refusal writes nothing. Then: restore, an unlock (with the title, icon and cover: a locked
+ * page takes them only with its unlock), the placement, the title, icon and cover with a lock (a
+ * lock comes last, so it never refuses this call's own placement), the trash.
  */
 v1Databases.patch('/:id', async (c) => {
   const me = v1User(c, 'update_content');
   const body = await v1Body(c);
-  const { id } = await resolveDatabase(c, me, c.req.param('id'));
-  const db = c.env.DB;
   const trash = body.in_trash ?? body.archived;
   if (trash !== undefined && typeof trash !== 'boolean') fail(400, 'invalid_request');
-  if (trash === false) await restorePage(db, me, id, (p) => c.executionCtx.waitUntil(relinkRestored(c.env, p, me.id)), c.env);
-  const patch: Record<string, unknown> = {};
+  if (body.is_inline !== undefined && typeof body.is_inline !== 'boolean') fail(400, 'invalid_request');
+  if (body.is_locked !== undefined && typeof body.is_locked !== 'boolean') fail(400, 'invalid_lock');
+  const inline = body.is_inline as boolean | undefined;
+  const lock = body.is_locked as boolean | undefined;
+  const meta: Record<string, unknown> = {};
   const title = plainOf(body.title);
-  if (title !== undefined) patch.title = title;
-  if (body.icon !== undefined) patch.icon = fileInput(body.icon, true, 'invalid_icon');
-  if (body.cover !== undefined) patch.cover = fileInput(body.cover, false, 'invalid_cover');
-  if (body.is_locked !== undefined) patch.locked = body.is_locked;
-  if (Object.keys(patch).length > 0) await patchPage(db, me, id, patch, (meta) => c.executionCtx.waitUntil(sendPageMeta(c.env, id, meta)));
-  if (body.is_inline !== undefined) {
-    if (typeof body.is_inline !== 'boolean') fail(400, 'invalid_request');
-    unwrap(await workspace(c.env).inline(callerOf(me), id, body.is_inline));
-  }
+  if (title !== undefined) meta.title = title;
+  if (body.icon !== undefined) meta.icon = fileInput(body.icon, true, 'invalid_icon');
+  if (body.cover !== undefined) meta.cover = fileInput(body.cover, false, 'invalid_cover');
+  const { id, access } = await resolveDatabase(c, me, c.req.param('id'));
+  const named = Object.keys(meta).length > 0;
+  const edits = named || inline !== undefined;
+  // A database's lock and trash need `full` (P5-R71), the rest `edit`; a trashed one takes nothing
+  // but its restore; a locked one takes edits only with its unlock.
+  if (!atLeast(access.level, trash !== undefined || lock !== undefined ? 'full' : 'edit')) fail(403, 'forbidden');
+  if (access.page.trashed_at !== null && trash !== false && (edits || lock !== undefined)) fail(404, 'page_not_found');
+  if (access.page.locked && lock !== false && edits) fail(409, 'page_locked');
+  await seenAddresses(c, me, [[meta.icon as string | null | undefined, 'invalid_icon'], [meta.cover as string | null | undefined, 'invalid_cover']]);
+  const db = c.env.DB;
+  const onMeta = (m: Parameters<typeof sendPageMeta>[2]) => c.executionCtx.waitUntil(sendPageMeta(c.env, id, m));
+  if (trash === false) await restorePage(db, me, id, (p) => c.executionCtx.waitUntil(relinkRestored(c.env, p, me.id)), c.env);
+  if (lock === false) await patchPage(db, me, id, { ...meta, locked: false }, onMeta);
+  if (inline !== undefined) unwrap(await workspace(c.env).inline(callerOf(me), id, inline));
+  if (lock !== false && (named || lock === true)) await patchPage(db, me, id, { ...meta, ...(lock === true ? { locked: true } : {}) }, onMeta);
   if (trash === true) await trashPage(db, me, id, c.env);
   return databaseAnswer(c, me, id);
 });

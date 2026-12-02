@@ -54,3 +54,28 @@ describe('the option set of a property', () => {
     expect(ids(one)).toEqual(['r2']);
   });
 });
+
+describe('flat (a keyset listing, Plan 7 Task 3 review m9)', () => {
+  const tree: Schema = { properties: [{ id: 'title', name: 'Ad', type: 'title', config: {} }], sub_items: { parent: 'ust', children: 'alt' } };
+  const item = (id: string, position: string, created: number, parent: string | null): QueryRow => ({
+    id, title: id, position, created_at: created, created_by: 'u', edited_at: 1, edited_by: 'u', unique_num: null, values: {}, computed: {}, parent_item: parent,
+  });
+  const all = [item('p1', 'a', 3, null), item('c1', 'b', 1, 'p1'), item('c2', 'z', 2, 'p1'), item('r', 'c', 2, null)];
+  const list = (q: unknown, flat: boolean) => {
+    const v = validateQuery(tree, q);
+    if (!v.ok) throw new Error(JSON.stringify(v));
+    return runQuery(tree, all, v.query, ctx, flat ? { flat: true } : {}).entries.map((e) => (e.context ? `(${e.row.id})` : e.row.id));
+  };
+  const byCreated = { sorts: [{ timestamp: 'created_time', direction: 'ascending' }] };
+
+  it('lists every passing row in one sorted list, ties broken by id alone (no tree order, no position)', () => {
+    expect(list(byCreated, false)).toEqual(['r', 'p1', 'c1', 'c2']);
+    expect(list(byCreated, true)).toEqual(['c1', 'c2', 'r', 'p1']);
+  });
+
+  it('leaves out the context ancestors of a passing sub-item', () => {
+    const q = { ...byCreated, filter: { property: 'title', condition: 'equals', value: 'c2' } };
+    expect(list(q, false)).toEqual(['(p1)', 'c2']);
+    expect(list(q, true)).toEqual(['c2']);
+  });
+});

@@ -9,6 +9,7 @@ import { notionProperties, type RelatedDb } from '../databases/schema-mask';
 import { callerOf, workspace } from '../databases/stub';
 import type { AppEnv } from '../env';
 import { patchPage } from '../pages/write';
+import { sendPageMeta } from '../rooms/page-room';
 import { databaseObject, databaseRowStmt, plainOf, resolveDatabase, v1Body, type DatabaseRow } from './databases';
 import { v1Json, v1User } from './door';
 
@@ -61,11 +62,16 @@ function dataSourceObject(c: Context<AppEnv>, row: DatabaseRow, related: Map<str
     properties: notionProperties(schema, { id: row.id, ds }, related),
     parent: { type: 'database_id', database_id: row.id },
     database_parent: db.parent,
+    icon: db.icon,
+    cover: db.cover,
     created_time: db.created_time,
+    created_by: { object: 'user', id: row.created_by },
     last_edited_time: db.last_edited_time,
+    last_edited_by: { object: 'user', id: row.edited_by },
     in_trash: db.in_trash,
     archived: db.archived,
     url: db.url,
+    public_url: null,
   };
 }
 
@@ -146,13 +152,15 @@ function schemaOps(schema: Schema, props: Record<string, unknown>, ctx: Paramete
  * PATCH /v1/data_sources/:id { title?, properties? } (`update_content`): the title is the database
  * page's (patchPage), the properties become schema ops in one `updateSchema` call (the DO checks
  * `edit` and refuses what Plan 4 refuses). A relation input's data source id is resolved in the read
- * batch, as everywhere (P7-R14/F7). Answers the data source object.
+ * batch, as everywhere (P7-R14/F7). Every input is checked first and the schema ops run before the
+ * title, so a refused op writes no title (review m5). Answers the data source object.
  */
 v1DataSources.patch('/:id', async (c) => {
   const me = v1User(c, 'update_content');
   const body = await v1Body(c);
   const props = body.properties ?? {};
   if (!isObj(props)) fail(400, 'invalid_schema');
+  const title = plainOf(body.title);
   const refs = relationRefs(props);
   const db = c.env.DB;
   const { id, extra } = await resolveDatabase(c, me, c.req.param('id'), (dbId) => [
@@ -170,9 +178,8 @@ v1DataSources.patch('/:id', async (c) => {
     schema,
     schemaOf: (t) => (t === id ? schema : related.get(t)?.schema ?? null),
   });
-  const title = plainOf(body.title);
-  if (title !== undefined) await patchPage(db, me, id, { title });
   if (ops.length > 0) unwrap(await workspace(c.env).updateSchema(callerOf(me), id, ops));
+  if (title !== undefined) await patchPage(db, me, id, { title }, (m) => c.executionCtx.waitUntil(sendPageMeta(c.env, id, m)));
   return dataSourceAnswer(c, me, id);
 });
 

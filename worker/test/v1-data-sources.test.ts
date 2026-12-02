@@ -1,9 +1,10 @@
-import { env, SELF } from 'cloudflare:test';
+import { env, runInDurableObject, SELF } from 'cloudflare:test';
 import type { Schema } from '@ernation/shared';
 import { beforeAll, describe, expect, it } from 'vitest';
 import { dbHelpers, json, ops, pid, rows } from './db-helpers';
 import { bootstrapOwner, createTeamspace, newUser, ORIGIN, send, type Who } from './helpers';
-import { ok as mcpOk } from './mcp-helpers';
+import { ok as mcpOk, refused as mcpRefused } from './mcp-helpers';
+import type { Workspace } from '../src/databases/workspace-do';
 
 // Data sources, databases, queries and property items on /v1 (Plan 7 Task 3; spec §8): Notion's
 // shapes over the Workspace DO's masked rows, data source ids (`databases.data_source_id`, else the
@@ -411,5 +412,160 @@ describe('visibility', () => {
     expect(masked.length).toBeGreaterThan(0);
     for (const c of masked) expect(c).not.toHaveProperty('ds');
     expect(log.changes.filter((c) => c.page_id === open.id).every((c) => c.ds === db.id)).toBe(true);
+  });
+});
+
+describe('template content (P7-R57)', () => {
+  /** A template of `db` (Task 8's route) and an inline database under it with one row. */
+  async function templateDb(db: string) {
+    const made = await send('POST', `/api/databases/${db}/templates`, owner, { title: 'Şablon' });
+    expect(made.status, await made.clone().text()).toBe(201);
+    const tpl = ((await json(made)) as { template: { id: string } }).template.id;
+    const res = await send('POST', '/api/databases', owner, {
+      parent: { kind: 'page', id: tpl }, title: 'Şablon görevleri', inline: true, properties: [{ name: 'Notlar', type: 'rich_text' }], subpage_block: false,
+    });
+    expect(res.status, await res.clone().text()).toBe(201);
+    const inner = ((await json(res)) as { page: { id: string } }).page.id;
+    const [row] = await rows(owner, inner, [{ title: 'Şablon görevi' }]);
+    expect(await env.DB.prepare('SELECT under_template FROM pages WHERE id = ?').bind(inner).first('under_template')).toBe(1);
+    return { tpl, inner, row: row.id as string };
+  }
+
+  it('a database under a template, its rows and their property items answer as missing in /v1, MCP and the Workspace DO', async () => {
+    const db = await newDb(owner, 'Şablonlu kaynak', [], [[member, 'edit']]);
+    const { tpl, inner, row } = await templateDb(db.id);
+    for (const token of [ownerToken, memberRead]) {
+      await v1err(await v1('GET', `/v1/databases/${inner}`, token), 404, 'object_not_found', 'page_not_found');
+      await v1err(await v1('GET', `/v1/data_sources/${inner}`, token), 404, 'object_not_found', 'page_not_found');
+      await v1err(await v1('POST', `/v1/data_sources/${inner}/query`, token, {}), 404, 'object_not_found', 'page_not_found');
+      await v1err(await v1('GET', `/v1/pages/${row}/properties/title`, token), 404, 'object_not_found', 'page_not_found');
+      await v1err(await v1('GET', `/v1/pages/${tpl}/properties/title`, token), 404, 'object_not_found', 'page_not_found');
+    }
+    await v1err(await v1('PATCH', `/v1/databases/${inner}`, ownerToken, { title: [{ type: 'text', text: { content: 'Yeni ad' } }] }), 404, 'object_not_found', 'page_not_found');
+    await v1err(await v1('PATCH', `/v1/data_sources/${inner}`, ownerToken, { properties: { Notlar: null } }), 404, 'object_not_found', 'page_not_found');
+    // A data source id that names it resolves to nothing either.
+    const ds = crypto.randomUUID();
+    await env.DB.prepare('UPDATE databases SET data_source_id = ? WHERE page_id = ?').bind(ds, inner).run();
+    await v1err(await v1('GET', `/v1/data_sources/${ds}`, ownerToken), 404, 'object_not_found', 'page_not_found');
+    // MCP: query and fetch, of the database and of its row.
+    expect(await mcpRefused(ownerToken, 'query', { database: inner })).toBe('page_not_found');
+    expect(await mcpRefused(ownerToken, 'fetch', { id: inner })).toBe('page_not_found');
+    expect(await mcpRefused(ownerToken, 'fetch', { id: row })).toBe('page_not_found');
+    // The Workspace DO refuses the agent and Notion formats itself, whatever level the Worker vouched for.
+    const out = await runInDurableObject(env.WORKSPACE.get(env.WORKSPACE.idFromName('workspace')), async (inst: Workspace) => {
+      const by = { id: owner.id, role: owner.role };
+      return {
+        notion: await inst.query(by, inner, { format: 'notion', origin: ORIGIN }, { level: 'full' }),
+        agent: await inst.query(by, inner, { format: 'agent', by_name: true, origin: ORIGIN }, { level: 'full' }),
+        web: await inst.query(by, inner, { page_size: 10, tz: 'UTC', locale: 'tr' }, { level: 'full' }),
+        items: await inst.propertyItems(by, row, 'title', { origin: ORIGIN }),
+        rows: await inst.rows(by, [row], { format: 'agent', origin: ORIGIN, one: true }),
+      };
+    });
+    expect(out.notion).toMatchObject({ ok: false, status: 404, code: 'page_not_found' });
+    expect(out.agent).toMatchObject({ ok: false, status: 404, code: 'page_not_found' });
+    expect(out.items).toMatchObject({ ok: false, status: 404, code: 'page_not_found' });
+    expect(out.rows).toMatchObject({ ok: false, status: 404, code: 'page_not_found' });
+    // The web's template editor still reads it.
+    expect(out.web.ok).toBe(true);
+    // The database that holds the template answers, without its template row.
+    expect((await query(db.id, ownerToken)).results).toEqual([]);
+  });
+});
+
+describe('review round 1 (Minor)', () => {
+  it('m4: the data source object carries icon, cover, created_by, last_edited_by and public_url; the database object public_url', async () => {
+    const db = await newDb(owner, 'Biçimli', [], [[member, 'edit']]);
+    await send('PATCH', `/api/pages/${db.id}`, owner, { icon: '📚', cover: 'url:https://example.com/kapak.png' });
+    const ds = await v1ok('GET', `/v1/data_sources/${db.id}`, memberRead);
+    expect(ds).toMatchObject({
+      icon: { type: 'emoji', emoji: '📚' }, cover: { type: 'external', external: { url: 'https://example.com/kapak.png' } },
+      created_by: { object: 'user', id: owner.id }, last_edited_by: { object: 'user', id: owner.id }, public_url: null,
+    });
+    expect(await v1ok('GET', `/v1/databases/${db.id}`, memberRead)).toMatchObject({ public_url: null });
+  });
+
+  it('m4: a list of property items names its type in property_item; a rollup is a paged list with its result in property_item', async () => {
+    const target = await newDb(owner, 'Toplanan', [{ name: 'Tutar', type: 'number' }], [[member, 'edit']]);
+    const sources = await rows(owner, target.id, Array.from({ length: 30 }, (_, i) => ({ title: `T${i}`, values: { [pid(target.schema, 'Tutar')]: i } })));
+    const db = await newDb(owner, 'Toplayan', [], [[member, 'edit']]);
+    let schema = await ops(owner, db.id, [{ op: 'add', property: { name: 'Kaynak', type: 'relation', config: { target: target.id } } }]);
+    schema = await ops(owner, db.id, [
+      { op: 'add', property: { name: 'Toplam', type: 'rollup', config: { relation: pid(schema, 'Kaynak'), target: pid(target.schema, 'Tutar'), function: 'sum' } } },
+      { op: 'add', property: { name: 'Tutarlar', type: 'rollup', config: { relation: pid(schema, 'Kaynak'), target: pid(target.schema, 'Tutar'), function: 'show_original' } } },
+    ]);
+    const [row] = await rows(owner, db.id, [{ title: 'Toplu', values: { [pid(schema, 'Kaynak')]: sources.map((s: { id: string }) => s.id) } }]);
+    const title = await v1ok('GET', `/v1/pages/${row.id}/properties/title`, memberRead);
+    expect(title.property_item).toEqual({ id: 'title', type: 'title', next_url: null, title: {} });
+    const sum = await v1ok('GET', `/v1/pages/${row.id}/properties/${pid(schema, 'Toplam')}`, memberRead);
+    expect(sum).toMatchObject({
+      object: 'list', type: 'property_item', results: [], has_more: false, next_cursor: null,
+      property_item: { id: pid(schema, 'Toplam'), type: 'rollup', next_url: null, rollup: { type: 'number', number: 435, function: 'sum' } },
+    });
+    const list = await v1ok('GET', `/v1/pages/${row.id}/properties/${pid(schema, 'Tutarlar')}`, memberRead);
+    expect(list).toMatchObject({ object: 'list', type: 'property_item', has_more: true, property_item: { type: 'rollup', rollup: { type: 'array', function: 'show_original' } } });
+    expect(list.results).toHaveLength(25);
+    expect(list.results[0]).toEqual({ object: 'property_item', id: pid(schema, 'Tutarlar'), type: 'number', number: 0 });
+    const rest = await v1ok('GET', `/v1/pages/${row.id}/properties/${pid(schema, 'Tutarlar')}?start_cursor=${list.next_cursor}`, memberRead);
+    expect(rest.results.map((r: { number: number }) => r.number)).toEqual([25, 26, 27, 28, 29]);
+  });
+
+  it('m5: PATCH /v1/data_sources writes no title when a schema op is refused', async () => {
+    const db = await newDb(owner, 'Bütün ya da hiç', [{ name: 'Puan', type: 'number' }], [[member, 'edit']]);
+    const res = await v1('PATCH', `/v1/data_sources/${db.id}`, memberToken, {
+      title: [{ type: 'text', text: { content: 'Yazılmamalı' } }],
+      properties: { Ad: { number: {} } },
+    });
+    expect(res.status, await res.clone().text()).toBeGreaterThanOrEqual(400);
+    expect(await env.DB.prepare('SELECT title FROM pages WHERE id = ?').bind(db.id).first('title')).toBe('Bütün ya da hiç');
+  });
+
+  it('m5: PATCH /v1/databases { is_locked: true, is_inline: true } applies both; a refused lock writes nothing else', async () => {
+    const db = await newDb(owner, 'Kilit sırası', [], [[member, 'full']]);
+    const both = await v1ok('PATCH', `/v1/databases/${db.id}`, memberToken, { is_locked: true, is_inline: true, title: [{ type: 'text', text: { content: 'Kilitli satır içi' } }] });
+    expect(both).toMatchObject({ is_locked: true, is_inline: true, data_sources: [{ name: 'Kilitli satır içi' }] });
+    // Unlocking comes first: an unlock with a placement change and a rename all land.
+    const back = await v1ok('PATCH', `/v1/databases/${db.id}`, memberToken, { is_locked: false, is_inline: false, title: [{ type: 'text', text: { content: 'Açık' } }] });
+    expect(back).toMatchObject({ is_locked: false, is_inline: false, data_sources: [{ name: 'Açık' }] });
+    // A member with edit (not full) may not lock a database: refused before the title or placement is written.
+    const other = await newDb(owner, 'Yalnız düzenleme', [], [[member, 'edit']]);
+    await v1err(
+      await v1('PATCH', `/v1/databases/${other.id}`, memberToken, { title: [{ type: 'text', text: { content: 'Yazılmamalı' } }], is_inline: true, is_locked: true }),
+      403, 'restricted_resource', 'forbidden',
+    );
+    expect(await env.DB.prepare('SELECT p.title, d.inline FROM pages p JOIN databases d ON d.page_id = p.id WHERE p.id = ?').bind(other.id).first()).toEqual({ title: 'Yalnız düzenleme', inline: 0 });
+    // A locked database takes no rename or placement without the unlock: refused before anything is written.
+    await v1ok('PATCH', `/v1/databases/${other.id}`, ownerToken, { is_locked: true });
+    await v1err(await v1('PATCH', `/v1/databases/${other.id}`, ownerToken, { title: [{ type: 'text', text: { content: 'Yazılmamalı' } }], is_inline: true }), 409, 'conflict_error', 'page_locked');
+    expect(await env.DB.prepare('SELECT p.title, d.inline FROM pages p JOIN databases d ON d.page_id = p.id WHERE p.id = ?').bind(other.id).first()).toEqual({ title: 'Yalnız düzenleme', inline: 0 });
+  });
+
+  it("m7: a plain page's title is served as property items; any other property of it is not found", async () => {
+    const page = await pageFor([[member, 'view']], 'Düz sayfa başlığı');
+    const title = await v1ok('GET', `/v1/pages/${page}/properties/title`, memberRead);
+    expect(title).toMatchObject({ object: 'list', type: 'property_item', has_more: false, property_item: { id: 'title', type: 'title' } });
+    expect(title.results.map((r: { title: { plain_text: string } }) => r.title.plain_text).join('')).toBe('Düz sayfa başlığı');
+    await v1err(await v1('GET', `/v1/pages/${page}/properties/abcd`, memberRead), 404, 'object_not_found', 'property_not_found');
+    // A plain page the token's person cannot see stays not found.
+    const hidden = await pageFor([[owner, 'full']], 'Gizli düz sayfa');
+    await v1err(await v1('GET', `/v1/pages/${hidden}/properties/title`, memberRead), 404, 'object_not_found', 'page_not_found');
+  });
+
+  it("m8: an icon or cover address naming a page of this workspace must name one the writer sees", async () => {
+    const hidden = await pageFor([[owner, 'full']], 'Görülmeyen');
+    const seen = await pageFor([[member, 'view']], 'Görülen');
+    const db = await newDb(owner, 'Kapaklı', [], [[member, 'edit']]);
+    const external = (url: string) => ({ type: 'external', external: { url } });
+    await v1err(await v1('PATCH', `/v1/databases/${db.id}`, memberToken, { cover: external(`${ORIGIN}/p/${hidden}`) }), 400, 'validation_error', 'invalid_cover');
+    await v1err(await v1('PATCH', `/v1/databases/${db.id}`, memberToken, { icon: external(`${ORIGIN}/api/files/${hidden}/${crypto.randomUUID()}`) }), 400, 'validation_error', 'invalid_icon');
+    await v1err(await v1('PATCH', `/v1/databases/${db.id}`, memberToken, { cover: external(`${ORIGIN}/p/${seen}?peek=${hidden}`) }), 400, 'validation_error', 'invalid_cover');
+    const parent = await pageFor([[member, 'full']], 'Simge evi');
+    await v1err(
+      await v1('POST', '/v1/databases', memberToken, { parent: { type: 'page_id', page_id: parent }, icon: external(`${ORIGIN}/p/${hidden}`), initial_data_source: { properties: {} } }),
+      400, 'validation_error', 'invalid_icon',
+    );
+    // A page they see, and any other address, are kept.
+    const ok = await v1ok('PATCH', `/v1/databases/${db.id}`, memberToken, { cover: external(`${ORIGIN}/p/${seen}`), icon: external('https://example.com/i.png') });
+    expect(ok).toMatchObject({ cover: external(`${ORIGIN}/p/${seen}`), icon: external('https://example.com/i.png') });
   });
 });

@@ -112,7 +112,9 @@ export const CHANGES_PAGE = 1000;
  * page_id)`), an entry whose page is a database (the aggregated `row`,
  * `computed`, `schema` with view writes, `acl` of a share) `"ds"` and
  * `"db": true`. An entry whose page or database the caller cannot see carries
- * neither (its `page_id` is "" when the page is hidden). The join to
+ * neither (its `page_id` is "" when the page is hidden), nor does a template or
+ * template content (`template`, `under_template`; P7-R57: no data source /v1
+ * serves). The join to
  * `databases` runs only when the log has moved. The default mode (the web's
  * tree sync) is unchanged.
  */
@@ -126,9 +128,9 @@ export async function changesBody(db: D1Database, userId: string, since: number,
   const picked = rows
     ? `SELECT c.seq, c.kind,
               CASE WHEN ${shown} THEN c.page_id ELSE '' END AS page_id,
-              CASE WHEN NOT ${shown} THEN NULL
+              CASE WHEN NOT ${shown} OR p.template = 1 OR p.under_template = 1 THEN NULL
                    WHEN p.kind = 'database' THEN COALESCE(d.data_source_id, p.id)
-                   WHEN p.kind = 'row' AND dp.acl_id IN (SELECT acl_id FROM my_acl) THEN COALESCE(d.data_source_id, dp.id) END AS ds,
+                   WHEN p.kind = 'row' AND dp.under_template = 0 AND dp.acl_id IN (SELECT acl_id FROM my_acl) THEN COALESCE(d.data_source_id, dp.id) END AS ds,
               ${shown} AND p.kind = 'database' AS isdb
        FROM changes c LEFT JOIN pages p ON p.id = c.page_id
          LEFT JOIN pages dp ON p.kind = 'row' AND dp.id = p.parent_id

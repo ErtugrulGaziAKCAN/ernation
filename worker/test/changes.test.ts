@@ -280,16 +280,21 @@ describe('the database-aware poll (rows=1, P7-R8/F1, P7-R9/F2)', () => {
     expect(plain.rows).toBeLessThanOrEqual(5);
   });
 
-  it('a database share logs entries with ds and db true: on the database, never one per row', async () => {
-    const db = await fixtures.newDb(owner, 'Paylaşılan veritabanı');
-    await rows(owner, db.id, [{ title: 'Bir' }, { title: 'İki' }, { title: 'Üç' }]);
-    const since = await logTop();
-    await ok(api(owner, 'PUT', `/api/pages/${db.id}/share`, { principal: `u:${carol.id}`, level: 'view' }));
-    const r = await poll(carol, since, true);
-    expect(r.changes.length).toBeGreaterThan(0);
-    // The share's aggregated row entry and its acl entries: each names the database, with ds and db.
-    for (const c of r.changes) expect(c).toEqual({ seq: expect.any(Number), page_id: db.id, kind: expect.stringMatching(/^(acl|row)$/), ds: db.id, db: true });
-    expect(r.changes.map((c) => c.kind)).toContain('acl');
+  it('a database share logs entries with ds and db true on the database page: as many for 30 rows as for 3 (P7-R59)', async () => {
+    const shared = async (n: number, who: Who) => {
+      const db = await fixtures.newDb(owner, `Paylaşılan veritabanı ${n}`);
+      await rows(owner, db.id, Array.from({ length: n }, (_, i) => ({ title: `Satır ${i}` })));
+      const since = await logTop();
+      await ok(api(owner, 'PUT', `/api/pages/${db.id}/share`, { principal: `u:${who.id}`, level: 'view' }));
+      const r = await poll(who, since, true);
+      // The share's aggregated row entry and its acl entries: each names the database, with ds and db.
+      for (const c of r.changes) expect(c).toEqual({ seq: expect.any(Number), page_id: db.id, kind: expect.stringMatching(/^(acl|row)$/), ds: db.id, db: true });
+      return r.changes.map((c) => c.kind).sort();
+    };
+    const few = await shared(3, carol);
+    expect(few).toContain('acl');
+    expect(few.length).toBeLessThanOrEqual(3);
+    expect(await shared(30, bob)).toEqual(few);
   });
 
   it('a computed-only change and a view edit log entries with ds and db true', async () => {
@@ -309,6 +314,24 @@ describe('the database-aware poll (rows=1, P7-R8/F1, P7-R9/F2)', () => {
     await ok(api(owner, 'PATCH', `/api/databases/${task.id}/views`, { ops: [{ op: 'update', id: views.database.views[0]!.id, patch: { name: 'Tablo' } }] }));
     r = await poll(alice, since, true);
     expect(r.changes).toEqual([{ seq: expect.any(Number), page_id: task.id, kind: 'schema', ds: task.id, db: true }]);
+  });
+
+  it('template content carries no ds or db in the rows=1 poll: a template row, a database under it and its rows (P7-R57)', async () => {
+    const db = await fixtures.newDb(owner, 'Şablonlu günlük', [], [[alice, 'edit']]);
+    const since = await logTop();
+    const made = await api(owner, 'POST', `/api/databases/${db.id}/templates`, { title: 'Şablon' });
+    expect(made.status, made.text).toBe(201);
+    const tpl = made.body.template.id as string;
+    const inner = await api(owner, 'POST', '/api/databases', { parent: { kind: 'page', id: tpl }, title: 'İç', inline: true, properties: [], subpage_block: false });
+    expect(inner.status, inner.text).toBe(201);
+    const innerId = inner.body.page.id as string;
+    const [row] = await rows(owner, innerId, [{ title: 'Şablon satırı' }]);
+    await ok(api(owner, 'PATCH', `/api/pages/${row.id}/properties`, { values: { title: 'Değişti' } }));
+    await ok(api(owner, 'PATCH', `/api/pages/${tpl}/properties`, { values: { title: 'Şablon 2' } }));
+    const r = await poll(alice, since, true);
+    const mine = r.changes.filter((c) => [tpl, innerId, row.id].includes(c.page_id));
+    expect(new Set(mine.map((c) => c.page_id))).toEqual(new Set([tpl, innerId, row.id]));
+    for (const c of mine) expect(c, JSON.stringify(c)).toEqual({ seq: expect.any(Number), page_id: c.page_id, kind: c.kind });
   });
 
   it('a row whose database is hidden carries no ds in the rows=1 poll', async () => {

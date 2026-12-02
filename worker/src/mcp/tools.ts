@@ -155,6 +155,14 @@ async function resolveIds(ctx: { db: D1Database; me: AuthUser }, raws: (string |
  * page the caller can see may be a Notion data source id (Plan 8 keeps them; P7-R14/F7): only then
  * one `dataSourceStmt` lookup, and the access read again for the database it names. `id` is the
  * page the answer is about.
+ *
+ * HAND-OFF TO PLAN 8 (P7-R59): only `fetch` and `query` take a bare data source id through this
+ * fallback; every tool takes `collection://<id>` (resolveIds). Until Plan 8's import fills
+ * `databases.data_source_id` every data source id equals its database id, so nothing misses. Plan 8
+ * must give the fallback (best as one helper next to `pageAccess`) to every tool that takes a
+ * database by id: `create-pages` and `move-pages` with a database parent (rows), `update-database`,
+ * and the page tools a database is also given to (`duplicate-page`, `trash-page`, `restore-page`,
+ * `get-share`, `share-page`, `unshare-page`), and to any later tool that names a database by id.
  */
 async function accessOrDataSource(ctx: { db: D1Database; me: AuthUser }, id: string, extras: (id: string) => D1PreparedStatement[]) {
   const first = await pageAccess(ctx.db, ctx.me, id, extras(id));
@@ -458,6 +466,8 @@ const fetchTool: ToolDef<z.ZodObject<{ id: typeof PAGE_ID; content_offset: z.Zod
     // A direct id that names no page may be a data source id: then its database (P7-R14/F7).
     const { id, access, extra } = await accessOrDataSource(ctx, await pageId(ctx, args.id), statements);
     if (!access || access.level === 'none' || access.page.trashed_at !== null) fail(404, 'page_not_found');
+    // A template and everything under it (P6-R68) are read only in the template's editor: not found here (P7-R57).
+    if (access.page.template || access.page.under_template) fail(404, 'page_not_found');
     const { page, level, principals } = access;
     // Parents the caller can see, nearest first, stopping at the first hidden one (its title never leaves D1).
     const trail: { id: string; title: string; icon: string | null; url: string }[] = [];
@@ -724,6 +734,8 @@ const queryTool: ToolDef<z.ZodObject<{
     // A direct id that names no page may be a data source id: then its database (P7-R14/F7).
     const { id, access, extra } = await accessOrDataSource(ctx, await pageId(ctx, args.database), viewStmt);
     const { page, level } = requireLive(access, 'view');
+    // A database under a template (P6-R68) is template content: not found, as the DO says too (P7-R57).
+    if (page.template || page.under_template) fail(404, 'page_not_found');
     if (page.kind !== 'database') fail(400, 'not_a_database');
     const viewId = args.view === undefined ? undefined : ((extra[0]?.results[0] as { id: string } | undefined)?.id ?? fail(400, 'invalid_request'));
     const { database: _db, view: _view, ...rest } = args;
