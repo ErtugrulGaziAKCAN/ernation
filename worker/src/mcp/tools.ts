@@ -712,7 +712,7 @@ const PROPERTY_FIELDS = {
     .object({ relation: PROPERTY_NAME, property: PROPERTY_NAME, function: z.enum(ROLLUP_FUNCTIONS) })
     .optional()
     .describe('rollup: a relation property here, a property of the related database, a function. / Toplama.'),
-  prefix: z.string().max(10).nullable().optional().describe('unique_id: an ID prefix such as GOREV. / Kimlik öneki.'),
+  prefix: z.string().max(10).nullable().optional().describe('unique_id: an ID prefix such as GOREV or TCH-TST (capital letters, digits, hyphens inside). / Kimlik öneki.'),
 };
 const TYPE_IN = z.enum([...PROPERTY_TYPES, 'phone_number']);
 const PROPERTY_IN = z.object({ name: PROPERTY_NAME, type: TYPE_IN, ...PROPERTY_FIELDS });

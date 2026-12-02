@@ -30,6 +30,9 @@ let ownerPrivate = '';
 let hiddenParent = '';
 let sharedChild = '';
 
+/** Page ids of a relation value as fetch gives it (page links), sorted. */
+const sortedIds = (v: unknown) => ((v as string[]) ?? []).map((x) => x.slice(x.lastIndexOf('/') + 1)).sort();
+
 const tokenId = async (token: string) =>
   (await env.DB.prepare('SELECT id FROM api_tokens WHERE token_hash = ?').bind(await sha256(token)).first<{ id: string }>())!.id;
 async function sha256(s: string) {
@@ -711,6 +714,29 @@ describe('databases (Plan 4 Task 8)', () => {
     expect(new Date(row.edited_at).toISOString()).toBe(row.edited_at);
     expect(new Date(row.properties_edited_at).toISOString()).toBe(row.properties_edited_at);
     expect(row.breadcrumb.map((c: { id: string }) => c.id)).toEqual([gorevler()]);
+  });
+
+  it('a prefix with hyphens (TCH-TST, P7-R78): rows read TCH-TST-n, and fetch, relation values and filters resolve TCH-TST-12', async () => {
+    const bugs = await ok(memberToken, 'create-database', {
+      parent: { type: 'teamspace', id: genel }, title: 'Hatalar', properties: [{ name: 'Kod', type: 'unique_id', prefix: 'TCH-TST' }],
+    });
+    expect(bugs.properties.find((p: { name: string }) => p.name === 'Kod')).toMatchObject({ type: 'unique_id', prefix: 'TCH-TST' });
+    await ok(memberToken, 'update-database', { id: bugs.page.id, changes: [{ add: { name: 'Bağlı', type: 'relation', relation: { database: bugs.page.id } } }] });
+    const made = (await ok(memberToken, 'create-pages', {
+      parent: { type: 'database', id: bugs.page.id }, pages: Array.from({ length: 12 }, (_, i) => ({ title: `Hata ${i + 1}` })),
+    })).pages as { id: string; unique_id: string }[];
+    expect(made.map((r) => r.unique_id)).toEqual(Array.from({ length: 12 }, (_, i) => `TCH-TST-${i + 1}`));
+    expect((await ok(memberToken, 'fetch', { id: 'TCH-TST-12' })).id).toBe(made[11]!.id);
+    expect((await ok(memberToken, 'fetch', { id: 'tch-tst-012' })).id).toBe(made[11]!.id);
+    expect((await ok(memberToken, 'fetch', { id: made[0]!.id })).properties.Kod).toEqual({ prefix: 'TCH-TST', number: 1 });
+    expect(await refused(memberToken, 'fetch', { id: 'TCH-TST-99' })).toBe('page_not_found');
+    // A relation value and a filter value by address.
+    await ok(memberToken, 'update-page', { id: made[0]!.id, properties: { Bağlı: ['TCH-TST-12', 'TCH-TST-2'] } });
+    expect(sortedIds((await ok(memberToken, 'fetch', { id: made[0]!.id })).properties.Bağlı)).toEqual(sortedIds([made[11]!.id, made[1]!.id]));
+    const q = await ok(memberToken, 'query', { database: bugs.page.id, filter: { property: 'Bağlı', condition: 'contains', value: 'TCH-TST-12' } });
+    expect(q.rows.map((r: { id: string; unique_id: string }) => [r.id, r.unique_id])).toEqual([[made[0]!.id, 'TCH-TST-1']]);
+    const res = await send('GET', '/api/resolve/TCH-TST-12', member);
+    expect(await res.json()).toEqual({ id: made[11]!.id });
   });
 
   it('query with a filter by property name and a sort returns properties by name, page_size 2 and next_cursor', async () => {

@@ -70,12 +70,15 @@ describe('validateSchema', () => {
       .toBe('option_name_comma');
     expect(refusal(input([titleProp, { id: 'u1', name: 'K1', type: 'unique_id' }, { id: 'u2', name: 'K2', type: 'unique_id' }])).code)
       .toBe('unique_id_exists');
-    for (const prefix of ['grv', '1AB', 'ABCDEFGHIJK', 'A-B', '']) {
+    // Notion's characters (P7-R78): capital letters, digits and hyphens, no hyphen at either end, at most 10.
+    for (const prefix of ['grv', 'Tch-TST', 'ABCDEFGHIJK', 'ABCD-EFGHIJ', '-AB', 'AB-', '-', 'A_B', 'A B', 'ÇAĞ', '']) {
       expect(refusal(input([titleProp, { id: 'u1', name: 'K1', type: 'unique_id', config: { prefix } }])).code, prefix)
         .toBe('invalid_unique_id_prefix');
     }
-    expect(ok(input([titleProp, { id: 'u1', name: 'K1', type: 'unique_id', config: { prefix: 'A123456789' } }])).properties[1]!.config)
-      .toEqual({ prefix: 'A123456789' });
+    for (const prefix of ['A123456789', 'TCH-TST', 'A-B', '1AB', 'A--B', 'X', 'AB-CD-EF-G']) {
+      expect(ok(input([titleProp, { id: 'u1', name: 'K1', type: 'unique_id', config: { prefix } }])).properties[1]!.config, prefix)
+        .toEqual({ prefix });
+    }
   });
 
   it('keeps the title fixed: a missing or retyped title property is refused', () => {

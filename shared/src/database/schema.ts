@@ -29,7 +29,16 @@ import {
 
 export const MAX_ID_CHARS = 64;
 export const MAX_DESCRIPTION_CHARS = 2000;
-export const UNIQUE_ID_PREFIX = /^[A-Z][A-Z0-9]{0,9}$/;
+/**
+ * A unique ID prefix (P7-R78, Notion's characters): capital ASCII letters, digits and hyphens, at
+ * most 10, never a hyphen first or last (`TCH-TST` → `TCH-TST-12`).
+ */
+export const UNIQUE_ID_PREFIX = /^[A-Z0-9](?:[A-Z0-9-]{0,8}[A-Z0-9])?$/;
+/**
+ * A row's address `PREFIX-n` in any case: the prefix as UNIQUE_ID_PREFIX allows it (case aside),
+ * the number after the last hyphen (a number holds none, so the split is unambiguous).
+ */
+export const ROW_ADDRESS = /^([A-Za-z0-9](?:[A-Za-z0-9-]{0,8}[A-Za-z0-9])?)-(\d{1,15})$/;
 
 export type SchemaResult = { ok: true; schema: Schema } | { ok: false; code: ErrorCode; params?: ErrorParams };
 

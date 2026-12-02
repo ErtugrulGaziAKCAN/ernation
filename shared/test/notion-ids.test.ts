@@ -39,6 +39,14 @@ describe('parseRef', () => {
     expect(parseRef('grv-012')).toEqual({ kind: 'unique', ref: 'GRV-12' });
   });
 
+  it('a prefix with hyphens (TCH-TST-12, P7-R78): the number is after the last hyphen', () => {
+    expect(parseRef('TCH-TST-12')).toEqual({ kind: 'unique', ref: 'TCH-TST-12' });
+    expect(parseRef(' tch-tst-012 ')).toEqual({ kind: 'unique', ref: 'TCH-TST-12' });
+    expect(parseRef('1AB-3')).toEqual({ kind: 'unique', ref: '1AB-3' });
+    expect(parseRef('A-B-C-D-E-1')).toEqual({ kind: 'unique', ref: 'A-B-C-D-E-1' });
+    for (const s of ['-AB-1', 'AB--1', 'AB-', 'TCH-TST', 'ABCDEFGHIJK-1', 'A_B-1']) expect(parseRef(s), s).toBeNull();
+  });
+
   it('anything else → null', () => {
     expect(parseRef('hello')).toBeNull();
     expect(parseRef('')).toBeNull();

@@ -1,6 +1,7 @@
 // Ids and links as Notion clients and the AI skill write them (Plan 7 Task 2). parseRef only
 // parses: the Worker's one resolver (`resolveIds` + `addressesStmt`) turns them into pages and
 // databases the caller can see (P7-R14/F7).
+import { ROW_ADDRESS } from '../database/schema';
 import { UUID_PART } from './util';
 
 export type ParsedRef = { kind: 'id'; id: string } | { kind: 'unique'; ref: string };
@@ -15,8 +16,8 @@ const NOTION_LINK = new RegExp(`^https://(?:www\\.)?notion\\.so/(?:[^?#]*[/-])?(
 const PEEK = new RegExp(`[?&]p=(${HEX32})(?:[&#]|$)`, 'i');
 /** An ErNation page link of any origin. */
 const PAGE_LINK = new RegExp(`^https?://[^/?#\\s]+/p/(${DASHED})/?(?:[?#].*)?$`, 'i');
-/** `PREFIX-n`, as worker/src/databases/address.ts reads a row address (any-case prefix). */
-const UNIQUE = /^([A-Za-z][A-Za-z0-9]{0,9})-(\d{1,15})$/;
+/** `PREFIX-n`, as worker/src/databases/address.ts reads a row address (any-case prefix, hyphens inside it). */
+const UNIQUE = ROW_ADDRESS;
 
 /** A UUID's 32 hex digits, lower-case and dashed 8-4-4-4-12. */
 function dashed(id: string): string {
