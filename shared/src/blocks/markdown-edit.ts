@@ -19,7 +19,7 @@
 // moved, altered or forged, or a new reference to a page the writer cannot see in any spelling
 // (refsOfHref), refuses the write (`content_reference_changed`). A missing page reads as a hidden one.
 import { refsOfHref, unseenHref } from '../notion/ids';
-import { INACCESSIBLE_PAGE, mergeHiddenRefs, type RichInline } from '../notion/rich-text';
+import { INACCESSIBLE_PAGE, mergeHiddenRefs, revealsTarget, type RichInline } from '../notion/rich-text';
 import { buttonTemplate } from './button';
 import { HIDDEN_REF, inlineToMarkdown, markdownToInline } from './markdown-inline';
 import { markdownToBlocks } from './markdown-read';
@@ -30,8 +30,10 @@ import type { Block, InlineContent, Link, Mention, StyledText, Styles, TableCont
 
 export { HIDDEN_REF };
 
-/** Updates per call. */
-export const MAX_MARKDOWN_UPDATES = 100;
+/** Updates per call (P7-R61): more is `too_many_edits`. */
+export const MAX_MARKDOWN_UPDATES = 50;
+/** Text ranges one call may replace in all (`replace_all` included): more is `too_many_edits`, so a call's work in the room stays bounded. */
+export const MAX_EDIT_SPLICES = 1000;
 
 export type MarkdownEdit =
   | { mode: 'insert'; markdown: string; after?: string; before?: string }
@@ -48,7 +50,8 @@ export type ContentEdit = MarkdownEdit | { mode: 'replace'; markdown: string };
  */
 export type BlockEditOp = { op: 'insert'; after: string | null; blocks: Block[] } | { op: 'splice'; id: string; from: number; to: number; inline: InlineContent[] };
 
-export type EditRefusal = 'anchor_not_found' | 'anchor_ambiguous' | 'match_not_found' | 'match_spans_blocks' | 'content_reference_changed' | 'invalid_request';
+export type EditRefusal =
+  | 'anchor_not_found' | 'anchor_ambiguous' | 'match_not_found' | 'match_spans_blocks' | 'content_reference_changed' | 'hidden_placeholder_in_body' | 'too_many_edits' | 'invalid_request';
 
 /** `blocks`: the body once the ops are applied (for the size and structure checks). */
 export type EditPlan =
@@ -104,10 +107,20 @@ function inlineRefIds(i: InlineContent, origin: string): string[] {
 /** A block that names a page the reader cannot see. */
 const blockHidden = (b: Block, view: RefView) => blockRefIds(b, view.origin).some((id) => !view.visible(id));
 
+/** Per view, whether each link address names a page it cannot see (an address is resolved once per call). */
+const hrefMemo = new WeakMap<RefView, Map<string, boolean>>();
+function hiddenHref(href: string, view: RefView): boolean {
+  let memo = hrefMemo.get(view);
+  if (!memo) hrefMemo.set(view, (memo = new Map()));
+  let v = memo.get(href);
+  if (v === undefined) memo.set(href, (v = unseenHref(href, view.origin, view.visible)));
+  return v;
+}
+
 /** An inline reference the reader cannot see: exactly what mergeHiddenRefs counts as one. */
 function inlineHidden(i: InlineContent, view: RefView): boolean {
   if (i.type === 'mention') return i.props.kind === 'page' && !view.visible(i.props.id);
-  if (i.type === 'link') return unseenHref(i.href, view.origin, view.visible);
+  if (i.type === 'link') return hiddenHref(i.href, view);
   return false;
 }
 
@@ -161,9 +174,15 @@ export function editRefIds(edit: ContentEdit, origin: string): string[] {
 const placeholder = (label: string): Mention => ({ type: 'mention', props: { kind: 'page', id: HIDDEN_REF, date: '', label }, content: undefined });
 const linkText = (l: Link) => l.content.map((c) => c.text).join('');
 
+/** A hidden link's placeholder text: its own text, unless that names the page (then the label, P7-R65). */
+const hiddenLinkText = (l: Link, view: RefView) => {
+  const text = linkText(l);
+  return revealsTarget(text, l.href, view.origin) ? INACCESSIBLE_PAGE[view.lang] : text;
+};
+
 /** Inline content as its reader may see it: hidden references as placeholders (same item count). */
 function maskInline(items: InlineContent[], view: RefView): InlineContent[] {
-  return items.map((i) => (!inlineHidden(i, view) ? i : placeholder(i.type === 'link' ? linkText(i) : INACCESSIBLE_PAGE[view.lang])));
+  return items.map((i) => (!inlineHidden(i, view) ? i : placeholder(i.type === 'link' ? hiddenLinkText(i, view) : INACCESSIBLE_PAGE[view.lang])));
 }
 
 function hiddenProps(b: Block, view: RefView): Block['props'] {
@@ -255,13 +274,31 @@ function resolveHidden(incoming: Block[], slots: Slot[], view: RefView): Block[]
   }
 }
 
+/** Whether blocks hold a placeholder (a hidden reference's tag read from markdown), templates and table cells included. */
+export function hasPlaceholder(blocks: Block[]): boolean {
+  let found = false;
+  eachBlock(blocks, (b) => {
+    if (found) return;
+    if (blockPlaceholder(b) || inlineArrays(b).some((list) => list.some(isPlaceholder))) found = true;
+  });
+  return found;
+}
+
 /**
- * A whole-body replace (markdown that may hold the placeholders a masked read gave) over `stored`:
- * the blocks to write, or the refusal (see the header).
+ * A whole-body replace over `stored` (P7-R63): a body holding a placeholder is refused
+ * (`hidden_placeholder_in_body`: a placeholder only stays where it stands, through `insert` or
+ * `update`), and so is one that drops a stored reference the writer cannot see or names a page they
+ * cannot see (`content_reference_changed`). The blocks to write otherwise.
  */
-export function planReplace(stored: Block[], markdown: string, opts: PlanOptions = {}): { ok: true; blocks: Block[] } | { ok: false; code: 'content_reference_changed' } {
+export function planReplace(
+  stored: Block[],
+  markdown: string,
+  opts: PlanOptions = {},
+): { ok: true; blocks: Block[] } | { ok: false; code: 'content_reference_changed' | 'hidden_placeholder_in_body' } {
   const view = opts.view ?? OPEN_VIEW;
-  const resolved = resolveHidden(markdownToBlocks(markdown, opts.newId ?? defaultId), opts.view ? hiddenSlots(stored, view) : [], view);
+  const incoming = markdownToBlocks(markdown, opts.newId ?? defaultId);
+  if (hasPlaceholder(incoming)) return { ok: false, code: 'hidden_placeholder_in_body' };
+  const resolved = resolveHidden(incoming, opts.view ? hiddenSlots(stored, view) : [], view);
   return resolved ? { ok: true, blocks: resolved } : { ok: false, code: 'content_reference_changed' };
 }
 
@@ -546,7 +583,10 @@ function textBlocks(blocks: Block[]): Block[] {
 const shown = (s: string) => (s.length > 100 ? `${s.slice(0, 100)}…` : s);
 
 function planInsert(blocks: Block[], edit: Extract<MarkdownEdit, { mode: 'insert' }>, view: RefView, opts: PlanOptions): EditPlan {
-  const incoming = resolveHidden(markdownToBlocks(edit.markdown, opts.newId ?? defaultId), [], view);
+  const parsed = markdownToBlocks(edit.markdown, opts.newId ?? defaultId);
+  // New blocks hold no placeholder (P7-R63): one has no stored reference to stand for.
+  if (hasPlaceholder(parsed)) return { ok: false, code: 'hidden_placeholder_in_body' };
+  const incoming = resolveHidden(parsed, [], view);
   if (!incoming) return { ok: false, code: 'content_reference_changed' };
   const anchor = edit.after ?? edit.before;
   let after: string | null = blocks.at(-1)?.id ?? null;
@@ -565,34 +605,66 @@ function planInsert(blocks: Block[], edit: Extract<MarkdownEdit, { mode: 'insert
   return { ok: true, ops, warnings: [], blocks: applyEditOps(blocks, ops) };
 }
 
+/** The tree's block objects copied (inline content shared): a plan writes the copies' content in place. */
+const cloneTree = (blocks: Block[]): Block[] => blocks.map((b) => ({ ...b, children: cloneTree(b.children ?? []) }));
+
+/** A text block's inline markdown as its reader sees it (what `mapInline` maps). */
+function blockMarkdown(b: Block, view: RefView): string {
+  const items = b.content as InlineContent[];
+  if (PLAIN_TEXT_BLOCKS.has(b.type)) {
+    const text = items.map((i) => (i.type === 'text' ? i.text : '')).join('');
+    if (!text.includes('\r')) return text;
+  }
+  return inlineToMarkdown(maskInline(items, view));
+}
+
 function planUpdate(blocks: Block[], edit: Extract<MarkdownEdit, { mode: 'update' }>, view: RefView): EditPlan {
-  let work = blocks;
+  if (edit.updates.length > MAX_MARKDOWN_UPDATES) return { ok: false, code: 'too_many_edits', params: { max: String(MAX_MARKDOWN_UPDATES) } };
+  // One pass over the page (P7-R61): each text block's markdown is rendered once, its position map
+  // built only when an update matches it, and both dropped only for a block an update changed.
+  const work = cloneTree(blocks);
+  const texts = textBlocks(work);
+  const mdOf = new Map<Block, string>();
+  const mapOf = new Map<Block, ReturnType<typeof mapInline>>();
+  const md = (b: Block) => {
+    let v = mdOf.get(b);
+    if (v === undefined) mdOf.set(b, (v = blockMarkdown(b, view)));
+    return v;
+  };
+  const mapped = (b: Block) => {
+    let v = mapOf.get(b);
+    if (v === undefined) mapOf.set(b, (v = mapInline(b.content as InlineContent[], view, PLAIN_TEXT_BLOCKS.has(b.type))));
+    return v;
+  };
+  let whole: string | null = null;
   const ops: BlockEditOp[] = [];
   const warnings: string[] = [];
   let matched = 0;
   for (const u of edit.updates) {
     const old = u.old_str;
-    // Every block with text, as its reader sees it, and where `old` stands in it.
-    const found: { b: Block; map: ReturnType<typeof mapInline>; at: number[] }[] = [];
+    // Where `old` stands, in every block with text as its reader sees it.
+    const found: { b: Block; at: number[] }[] = [];
     let total = 0;
-    for (const b of textBlocks(work)) {
-      const map = mapInline(b.content as InlineContent[], view, PLAIN_TEXT_BLOCKS.has(b.type));
+    for (const b of texts) {
+      const text = md(b);
+      if (old === '' || !text.includes(old)) continue;
       const at: number[] = [];
-      for (let i = map.md.indexOf(old); i >= 0 && old !== ''; i = map.md.indexOf(old, i + old.length)) at.push(i);
-      if (at.length > 0) {
-        found.push({ b, map, at });
-        total += at.length;
-      }
+      for (let i = text.indexOf(old); i >= 0; i = text.indexOf(old, i + old.length)) at.push(i);
+      found.push({ b, at });
+      total += at.length;
+      if (total > 1 && u.replace_all !== true) return { ok: false, code: 'anchor_ambiguous', params: { anchor: shown(old) } };
     }
     if (total === 0) {
-      if (old !== '' && maskedMarkdown(work, view).includes(old)) return { ok: false, code: 'match_spans_blocks', params: { anchor: shown(old) } };
+      // The page as the reader sees it, rendered at most once a call.
+      whole ??= maskedMarkdown(work, view);
+      if (old !== '' && whole.includes(old)) return { ok: false, code: 'match_spans_blocks', params: { anchor: shown(old) } };
       warnings.push(`Not found: “${shown(old)}”`);
       continue;
     }
-    if (total > 1 && u.replace_all !== true) return { ok: false, code: 'anchor_ambiguous', params: { anchor: shown(old) } };
     matched++;
-    for (const { b, map, at } of found) {
+    for (const { b, at } of found) {
       const plain = PLAIN_TEXT_BLOCKS.has(b.type);
+      const map = mapped(b);
       // The ranges, widened where an edge falls in markup; later ones first, so earlier offsets hold.
       const ranges: { from: number; to: number; run: MapNode['run'] | null }[] = [];
       for (const i of at) {
@@ -603,12 +675,13 @@ function planUpdate(blocks: Block[], edit: Extract<MarkdownEdit, { mode: 'update
         if (prev && s.p < prev.to) continue;
         ranges.push({ from: s.p, to: Math.max(s.p, e.p), run: s.leaf && s.leaf === e.leaf ? (s.leaf.run ?? null) : null });
       }
+      if (ops.length + ranges.length > MAX_EDIT_SPLICES) return { ok: false, code: 'too_many_edits', params: { max: String(MAX_EDIT_SPLICES) } };
       let content = b.content as InlineContent[];
       for (const r of ranges.reverse()) {
         let inline: InlineContent[];
         if (plain) inline = u.new_str === '' ? [] : [{ type: 'text', text: u.new_str, styles: {} }];
         else {
-          // The replaced range's hidden references come back only through their placeholders (P7-R52).
+          // The replaced range's hidden references come back only through their placeholders, in place (P7-R52, P7-R63).
           const stored = sliceInline(content, r.from, r.to);
           let n = 0;
           const rich: RichInline[] = markdownToInline(u.new_str).map((i) => (isPlaceholder(i) ? { type: 'hidden', n: n++, text: { type: 'text', text: i.props.label, styles: {} } } : i));
@@ -619,7 +692,10 @@ function planUpdate(blocks: Block[], edit: Extract<MarkdownEdit, { mode: 'update
         ops.push({ op: 'splice', id: b.id, from: r.from, to: r.to, inline });
         content = spliceInline(content, r.from, r.to, inline);
       }
-      work = applyEditOps(work, [{ op: 'splice', id: b.id, from: 0, to: contentLength(b.content as InlineContent[]), inline: content }]);
+      // The copy holds the new text; only this block is rendered and mapped again.
+      b.content = content;
+      mdOf.delete(b);
+      mapOf.delete(b);
     }
   }
   if (matched === 0) return { ok: false, code: 'match_not_found' };

@@ -21,7 +21,7 @@ import { listTeamspaces, teamspaceView } from '../acl/teamspaces';
 import { errorBody, fail, normalizeEmail } from '../auth/http';
 import { hasCapability, requireCapability, type AuthUser } from '../auth/session';
 import {
-  appendSubpages, bodyPart, contentWindowStmt, ContentConflict, editContentWithPage, maskPart, PropertiesConflict, refTagIds, relinkRestored, relinkSubpage, writeRoomContent,
+  appendSubpages, contentWindowStmt, ContentConflict, editContentWithPage, maskedBodyPart, PropertiesConflict, refTagIds, relinkRestored, relinkSubpage, writeRoomContent,
 } from '../content/content';
 import { FETCH_LOOKAHEAD, FETCH_PART_CHARS } from '../content/paging';
 import type { Env } from '../env';
@@ -255,8 +255,7 @@ const iso = (ms: number) => new Date(ms).toISOString();
  * more follows, `more_content` and `next_offset`; the parts concatenate to the whole markdown.
  */
 async function bodyOut(ctx: { db: D1Database; me: AuthUser; origin: string }, pageId: string, offset: number, res: D1Result | undefined) {
-  const { part, edited_at, next } = await bodyPart(ctx.db, pageId, offset, res);
-  const content = await maskPart(ctx.db, ctx.me.id, part, ctx.origin, 'tr');
+  const { markdown: content, edited_at, next } = await maskedBodyPart(ctx.db, ctx.me.id, pageId, offset, res, ctx.origin, 'tr');
   return next !== null ? { content, edited_at: iso(edited_at), more_content: true, next_offset: next } : { content, edited_at: iso(edited_at), more_content: false };
 }
 
@@ -378,7 +377,7 @@ const fetchTool: ToolDef<z.ZodObject<{ id: typeof PAGE_ID; content_offset: z.Zod
   capability: 'read_content',
   title: 'Open a page',
   description:
-    'Open a page by id, link or row ID (GOREV-12): its title, icon, kind, lock, your level on it, where it is (teamspace or your private section), the breadcrumb of parents you can see, its child pages in sidebar order, and its body as ErNation markdown (`content`) with `edited_at`, the time of the last body edit to pass back as `if_unchanged_since` to update-page. A database gives its `properties` (name, type, options…) and `views`; read its rows with query. A database row also gives `properties` by name, `hidden_pages` (relation targets you cannot see) and `properties_edited_at`, to pass back as `properties_if_unchanged_since`. Markdown plus tags for what markdown cannot say: <columns><column width="1">…</column></columns>, <details><summary>…</summary>…</details> (toggles), <callout icon="💡" color="gray">…</callout>, a trailing {color="red"} / {color="red_background"} on a block, <span color="…" bg="…">, <u>, <mention-user id="…">Name</mention-user>, <mention-page id="…">, <mention-date start="…"/>, <image/>, <video/>, <audio/>, <file/>, <pdf/>, <bookmark/>, <page id="…">, <page-link id="…">, <database id="…"/> (an inline database, kept only in its parent page) and <database id="…" link="…"/> (a linked view; keep its link). Children are indented with tabs. Keep tags you do not change as they are. The copy may trail live typing by up to 30 s. A body over 400,000 characters comes in parts cut between blocks: then `more_content` is true and you call fetch again with `content_offset` = `next_offset`; the parts concatenate to the whole body. / Türkçe: Sayfayı açar: başlık, simge, seviyeniz, yeri, üst ve alt sayfalar ve gövdesi (ErNation markdown, `edited_at` ile; canlı yazımın 30 sn gerisinde olabilir; uzun gövde parçalar hâlinde gelir: `more_content` ise `content_offset` = `next_offset` ile yeniden çağırın). Veritabanı: alanları ve görünümleri; satır: alan değerleri adlarıyla.',
+    'Open a page by id, link or row ID (GOREV-12): its title, icon, kind, lock, your level on it, where it is (teamspace or your private section), the breadcrumb of parents you can see, its child pages in sidebar order, and its body as ErNation markdown (`content`) with `edited_at`, the time of the last body edit to pass back as `if_unchanged_since` to update-page. A database gives its `properties` (name, type, options…) and `views`; read its rows with query. A database row also gives `properties` by name, `hidden_pages` (relation targets you cannot see) and `properties_edited_at`, to pass back as `properties_if_unchanged_since`. Markdown plus tags for what markdown cannot say: <columns><column width="1">…</column></columns>, <details><summary>…</summary>…</details> (toggles), <callout icon="💡" color="gray">…</callout>, a trailing {color="red"} / {color="red_background"} on a block, <span color="…" bg="…">, <u>, <mention-user id="…">Name</mention-user>, <mention-page id="…">, <mention-date start="…"/>, <image/>, <video/>, <audio/>, <file/>, <pdf/>, <bookmark/>, <page id="…">, <page-link id="…">, <database id="…"/> (an inline database, kept only in its parent page) and <database id="…" link="…"/> (a linked view; keep its link). Children are indented with tabs. Keep tags you do not change as they are; a page you cannot see shows as a placeholder with no id (<hidden-page>Erişilemeyen sayfa</hidden-page>, <page hidden>…): leave it where it is. The copy may trail live typing by up to 30 s. A body over 200,000 characters comes in parts cut between blocks (a part may be shorter when it names many pages you cannot see): then `more_content` is true and you call fetch again with `content_offset` = `next_offset`; the parts concatenate to the whole body. / Türkçe: Sayfayı açar: başlık, simge, seviyeniz, yeri, üst ve alt sayfalar ve gövdesi (ErNation markdown, `edited_at` ile; canlı yazımın 30 sn gerisinde olabilir; uzun gövde parçalar hâlinde gelir: `more_content` ise `content_offset` = `next_offset` ile yeniden çağırın). Veritabanı: alanları ve görünümleri; satır: alan değerleri adlarıyla.',
   inputSchema: z.object({
     id: PAGE_ID,
     content_offset: z
@@ -501,6 +500,8 @@ const createTool: ToolDef<z.ZodObject<{
     // All bodies of a call together stay within one write's limit (Worker CPU: the request is
     // parsed and relayed whole), checked before any page exists, so a refusal creates nothing.
     if (pages.reduce((n, p) => n + (p.content?.length ?? 0), 0) > MAX_MARKDOWN_CHARS) fail(413, 'content_too_large', { params: { max: MAX_MARKDOWN_CHARS } });
+    // A body holding a hidden reference's placeholder is refused before any page exists (P7-R63, P7-R64; the room refuses it too).
+    if (pages.some((p) => p.content !== undefined && PLACEHOLDER_TAG.test(p.content))) fail(400, 'hidden_placeholder_in_body');
     const ids = await resolveIds(ctx, [parent.type === 'teamspace' ? undefined : parent.id, after]);
     const ref = parentRef(ctx, parent, ids);
     // Rows: a database parent, or values given (createPages refuses them under anything but a database).
@@ -550,13 +551,15 @@ const CONTENT = z
           replace_all: z.boolean().optional().describe('Replace every match (else old_str must match once). / Tüm eşleşmeleri değiştirir.'),
         }))
         .min(1)
-        .max(MAX_MARKDOWN_UPDATES)
-        .describe('Applied in order. / Sırayla uygulanır.'),
+        .describe(`At most ${MAX_MARKDOWN_UPDATES} (more: too_many_edits), applied in order. / En çok ${MAX_MARKDOWN_UPDATES}, sırayla uygulanır.`),
     }),
     z.object({ mode: z.literal('replace').describe('The whole body (comments on it are lost: prefer insert or update). / Tüm gövde.'), markdown: MARKDOWN }),
     z.object({ mode: z.literal('append').describe('After the last block. / Sona ekler.'), markdown: MARKDOWN }),
   ])
   .describe('The body change, at most 200,000 characters. / Gövde değişikliği.');
+
+/** A hidden reference's placeholder tag in markdown (shared markdown-edit.ts), found without a parse (fail closed: also inside code). */
+const PLACEHOLDER_TAG = /<hidden-page>|<(?:page|page-link|database|image|video|audio|file|pdf|bookmark)\b[^>]*\shidden(?=[\s/>=])/i;
 
 const SINCE = (what: string) => z.string().max(64).optional().describe(what);
 
@@ -569,7 +572,7 @@ const updateTool: ToolDef<z.ZodObject<{
   capability: 'update_content',
   title: 'Change a page',
   description:
-    'Rename a page, change or remove its emoji icon, lock or unlock it (needs edit access), change its body (`content`, ErNation markdown as fetch returns it; needs edit_content), or write a database row’s `properties` (values by property name; needs edit_content; keys you leave out stay). Body modes: `insert` adds blocks after (`after`) or before (`before`) the one top-level block whose markdown starts with the given text, or at the end; `update` replaces `old_str` with `new_str` inside one block’s text (each must match once unless `replace_all`; an unmatched one comes back in `warnings`); both keep the rest of the body, its comments included, so prefer them; `replace` rewrites the whole body and `append` adds at the end. Pages you cannot see show as <hidden-page>Erişilemeyen sayfa</hidden-page> (or <page hidden>…): keep those placeholders as they are and in order. A locked page takes only unlocking (you may unlock and rename or write in one call). For a body change, always pass `if_unchanged_since` = the `edited_at` fetch gave: if someone edited the body since, nothing is written and the error `page_conflict` returns `current_markdown` and its `edited_at`; merge your change into it and try again. Properties have their own clock: pass `properties_if_unchanged_since` = the `properties_edited_at` fetch or query gave; a conflict returns `current_properties` and `properties_edited_at`. Properties are written before the body; if the body is then refused, the error says `properties: "written"`. People editing the page see the change at once. Use for "rename/change/write/add to a page" or "set a row’s status/date/…". / Türkçe: Sayfanın adını, simgesini, kilidini, gövdesini (markdown; insert: bir çapanın ardına/önüne ekle, update: blok içindeki metni değiştir, ikisi de yorumları korur; replace: tümünü değiştir; append: sona ekle) ya da satırın alanlarını (adlarıyla) değiştirir; gövde için fetch’in edited_at değerini if_unchanged_since, alanlar için properties_edited_at değerini properties_if_unchanged_since olarak verin.',
+    'Rename a page, change or remove its emoji icon, lock or unlock it (needs edit access), change its body (`content`, ErNation markdown as fetch returns it; needs edit_content), or write a database row’s `properties` (values by property name; needs edit_content; keys you leave out stay). Body modes: `insert` adds blocks after (`after`) or before (`before`) the one top-level block whose markdown starts with the given text, or at the end; `update` replaces `old_str` with `new_str` inside one block’s text (each must match once unless `replace_all`; an unmatched one comes back in `warnings`); both keep the rest of the body, its comments included, so prefer them; `replace` rewrites the whole body and `append` adds at the end. Pages you cannot see show as <hidden-page>Erişilemeyen sayfa</hidden-page> (or <page hidden>…): such a placeholder stays where it is (edit around it with update); a body holding one is refused (`hidden_placeholder_in_body`) and a replace dropping one too (`content_reference_changed`, with `current_markdown`). At most 50 updates a call (`too_many_edits`). A locked page takes only unlocking (you may unlock and rename or write in one call). For a body change, always pass `if_unchanged_since` = the `edited_at` fetch gave: if someone edited the body since, nothing is written and the error `page_conflict` returns `current_markdown` and its `edited_at`; merge your change into it and try again. Properties have their own clock: pass `properties_if_unchanged_since` = the `properties_edited_at` fetch or query gave; a conflict returns `current_properties` and `properties_edited_at`. Properties are written before the body; if the body is then refused, the error says `properties: "written"`. People editing the page see the change at once. Use for "rename/change/write/add to a page" or "set a row’s status/date/…". / Türkçe: Sayfanın adını, simgesini, kilidini, gövdesini (markdown; insert: bir çapanın ardına/önüne ekle, update: blok içindeki metni değiştir, ikisi de yorumları korur; replace: tümünü değiştir; append: sona ekle) ya da satırın alanlarını (adlarıyla) değiştirir; gövde için fetch’in edited_at değerini if_unchanged_since, alanlar için properties_edited_at değerini properties_if_unchanged_since olarak verin.',
   inputSchema: z.object({
     id: PAGE_ID,
     title: z.string().max(2000).optional().describe('New title. / Yeni başlık.'),

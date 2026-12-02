@@ -1,7 +1,7 @@
 import {
-  applyBlockEdits, applyEditOps, blocksToMarkdown, copyFragment, editRefIds, FRAGMENT, THREADS_MAP, hasSubpageBlock, markdownToBlocks, maskedMarkdown, planMarkdownEdit, planReplace, refIdsOf,
+  applyBlockEdits, blocksToMarkdown, copyFragment, editRefIds, FRAGMENT, THREADS_MAP, hasPlaceholder, hasSubpageBlock, markdownToBlocks, maskedMarkdown, refIdsOf,
   removeSubpageBlocks, MAX_CONTENT_JSON_BYTES, MAX_MARKDOWN_CHARS, parseBlocks, readBlocks, structureProblem, swapRefBlocks, writeBlocks,
-  type Block, type BlockEditOp, type ContentEdit, type RefView,
+  type Block, type ContentEdit, type RefView,
 } from '@ernation/shared';
 import * as decoding from 'lib0/decoding';
 import * as encoding from 'lib0/encoding';
@@ -14,6 +14,7 @@ import { visibleIdsStmt } from '../acl/acl';
 import { runThreadOp, type ThreadActor, type ThreadOp, type ThreadOpResult } from '../comments/thread-ops';
 import type { Env } from '../env';
 import { checkRoomAccessMany, IDENTITY_HEADER, parseIdentity, roomWrite, type RoomIdentity } from './access';
+import { editRefused, freshIds, planContentEdit, withoutRefs, type EditContentOptions, type EditContentResult } from './edit-plan';
 import { copyFits, flushStatements } from './flush';
 import { copyBackoff, dueWork, newClock, nextAlarm, type RoomClock } from './schedule';
 import { clearPending, updateVerdict, withoutThreads } from './threads-guard';
@@ -94,41 +95,9 @@ export type WriteContentRequest = {
 export type WriteContentResult =
   | { ok: true; editedAt: number }
   | { ok: false; code: 'page_conflict'; editedAt: number; markdown: string }
-  | { ok: false; code: 'page_content_frozen' | 'page_content_full' | 'content_too_large' | 'content_save_retry' | 'invalid_content' | 'page_not_found' };
+  | { ok: false; code: 'page_content_frozen' | 'page_content_full' | 'content_too_large' | 'content_save_retry' | 'invalid_content' | 'page_not_found' | 'hidden_placeholder_in_body' };
 
-/** Where an anchor or match edit (`editContent`, Plan 7 Task 4) goes and what it may see. */
-export type EditContentOptions = {
-  /** The page id, the room's name (as `WriteContentRequest.pageId`). */
-  pageId: string;
-  /** Refuse with `page_conflict` when the content changed after this time (ms). */
-  ifUnchangedSince?: number;
-  /** The workspace's origin (which `/p/` links are its pages) and the placeholder label's language. */
-  origin: string;
-  lang: 'tr' | 'en';
-  /** Databases whose inline `<database>` block the edit may not write here (F13; as `WriteContentRequest.foreignRefs`). */
-  foreignRefs?: string[];
-};
-
-export type EditContentResult =
-  | { ok: true; edited_at: number; warnings: string[] }
-  | { ok: false; status: number; code: string; params?: Record<string, string | number>; markdown?: string; editedAt?: number };
-
-const editRefused = (status: number, code: string, params?: Record<string, string | number>): EditContentResult => ({ ok: false, status, code, ...(params ? { params } : {}) });
-
-/**
- * `blocks` without the ref blocks (`database` blocks with no `linkId`) of databases in `ids`, at
- * any depth (F13: an agent's write never creates the block of a database that is not a child of
- * the page); their children move up in their place.
- */
-function withoutRefs(blocks: Block[], ids: ReadonlySet<string>): Block[] {
-  const out: Block[] = [];
-  for (const b of blocks) {
-    const children = withoutRefs(b.children ?? [], ids);
-    if (b.type === 'database' && !b.props.linkId && ids.has(String(b.props.databaseId))) out.push(...children);
-    else out.push({ ...b, children });
-  }
-  return out;
-}
+export type { EditContentOptions, EditContentResult } from './edit-plan';
 
 /** The user id in a transaction origin (`{ uid }`, used by server-side writes from Task 4 on). */
 function originUid(origin: unknown): string | null {
@@ -237,25 +206,6 @@ class Refused extends Error {
 const refuse = (code: RestoreRefusal): never => {
   throw new Refused(code);
 };
-
-/** Every block id in `blocks` and below. */
-function idsOf(blocks: Block[], into = new Set<string>()): Set<string> {
-  const stack = [...blocks];
-  while (stack.length > 0) {
-    const b = stack.pop()!;
-    into.add(b.id);
-    stack.push(...b.children);
-  }
-  return into;
-}
-
-/** `added` with new ids for blocks whose id the page already has (BlockNote ids are unique per document). */
-function freshIds(added: Block[], existing: Block[]): Block[] {
-  const taken = idsOf(existing);
-  if (taken.size === 0) return added;
-  const renew = (b: Block): Block => ({ ...b, id: taken.has(b.id) ? crypto.randomUUID() : b.id, children: b.children.map(renew) });
-  return added.map(renew);
-}
 
 /**
  * The live document of one page (spec §9, spike `spikes/yjs-room`): a hibernating y-partyserver
@@ -1133,6 +1083,8 @@ export class PageRoom extends YServer {
         blocks = parseBlocks(req.blocks);
       } else blocks = null;
       if (blocks === null || structureProblem(blocks) !== null) return { ok: false, code: 'invalid_content' };
+      // A hidden reference's placeholder (a masked read's) stands for nothing here: never stored (P7-R63).
+      if (hasPlaceholder(blocks)) return { ok: false, code: 'hidden_placeholder_in_body' };
       if (Array.isArray(req.foreignRefs) && req.foreignRefs.length > 0) blocks = withoutRefs(blocks, new Set(req.foreignRefs));
       let current: Block[] = [];
       if (req.mode === 'append') {
@@ -1232,23 +1184,13 @@ export class PageRoom extends YServer {
     if (opts.ifUnchangedSince !== undefined && this.clock.lastEditAt > opts.ifUnchangedSince) {
       return { ok: false, status: 409, code: 'page_conflict', params: { edited_at: this.clock.lastEditAt }, markdown: maskedMarkdown(current, view), editedAt: this.clock.lastEditAt };
     }
-    const foreign = new Set(Array.isArray(opts.foreignRefs) ? opts.foreignRefs : []);
-    let ops: BlockEditOp[] | null = null;
-    let result: Block[];
-    let warnings: string[] = [];
-    if (edit.mode === 'replace') {
-      const r = planReplace(current, edit.markdown, { view });
-      if (!r.ok) return editRefused(409, r.code);
-      result = foreign.size ? withoutRefs(r.blocks, foreign) : r.blocks;
-    } else {
-      const plan = planMarkdownEdit(current, edit, { view });
-      if (!plan.ok) return editRefused(plan.code === 'content_reference_changed' ? 409 : 400, plan.code, plan.params);
-      warnings = plan.warnings;
-      ops = plan.ops.map((op) => (op.op === 'insert' ? { ...op, blocks: freshIds(foreign.size ? withoutRefs(op.blocks, foreign) : op.blocks, current) } : op));
-      result = applyEditOps(current, ops);
+    const plan = planContentEdit(current, edit, view, opts.foreignRefs);
+    if (!plan.ok) {
+      // A refusal over the references comes with the body as the writer may see it: a stale read (D1 trails the room) merges into it (P7-R67).
+      if (plan.code === 'content_reference_changed') return { ...plan, params: { edited_at: this.clock.lastEditAt }, markdown: maskedMarkdown(current, view), editedAt: this.clock.lastEditAt };
+      return plan;
     }
-    if (structureProblem(result) !== null) return editRefused(400, 'invalid_content');
-    if (!copyFits(result)) return editRefused(413, 'page_content_full');
+    const { ops, result, warnings } = plan;
     if (ops !== null && ops.every((op) => op.op === 'insert' && op.blocks.length === 0)) return { ok: true, edited_at: this.clock.lastEditAt, warnings };
     // 3. One transaction, then D1 at once.
     const origin = { uid: by.id };

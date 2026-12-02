@@ -1,19 +1,19 @@
 import {
-  filePageOfHref, fromNotionValue, isObj, ownPathOf, toNotionPage, uuidOf,
+  atLeast, filePageOfHref, fromNotionValue, hasPlaceholder, isObj, markdownToBlocks, ownPathOf, refIdsOf, structureProblem, toNotionPage, uuidOf,
   type ContentEdit, type ErrorCode, type NotionCtx, type NotionRowInput, type PageMeta, type PropertyDef, type Schema,
 } from '@ernation/shared';
 import { Hono, type Context } from 'hono';
-import { checkLevel, pageAccess, rankOnPageSql, visibleIdsStmt } from '../acl/acl';
+import { checkLevel, pageAccess, rankOnPageSql, visibleIdsStmt, type PageAccess } from '../acl/acl';
 import { fail, jsonBody, requireJson } from '../auth/http';
 import type { AuthUser } from '../auth/session';
 import {
-  appendSubpages, bodyPart, candidateIds, contentWindowStmt, editContentWithPage, maskPart, MAX_CONTENT_BODY, relinkRestored, relinkSubpage,
+  appendSubpages, candidateIds, checkEdit, contentWindowStmt, editContentWithPage, maskedBodyPart, MAX_CONTENT_BODY, relinkRestored, relinkSubpage,
 } from '../content/content';
 import { FETCH_LOOKAHEAD, FETCH_PART_CHARS } from '../content/paging';
 import { unwrap } from '../databases/result';
 import { callerOf, workspace } from '../databases/stub';
 import type { AppEnv, Env } from '../env';
-import { createPages, movePage, patchPage, restorePage, trashPage, type PageMetaOut } from '../pages/write';
+import { createPages, movePage, pageCover, pageIcon, pageTitle, patchPage, requireTemplateWrite, restorePage, trashPage, type PageMetaOut } from '../pages/write';
 import { sendPageMeta } from '../rooms/page-room';
 import { listableUserSql } from '../users/routes';
 import { v1Json, v1User } from './door';
@@ -65,15 +65,16 @@ const metaStmt = (db: D1Database, id: string, uid: string) =>
      FROM pages p WHERE p.id = ?1`,
   ).bind(id, uid);
 
-/** The page with the caller's level, or 404 (invisible or missing) / 400 not_a_page (a database). */
-async function readMeta(db: D1Database, me: AuthUser, id: string): Promise<MetaRow> {
+/** The page with the caller's access on it, or 404 (invisible or missing) / 400 not_a_page (a database). */
+async function readAccess(db: D1Database, me: AuthUser, id: string): Promise<{ m: MetaRow; access: PageAccess }> {
   const { access, extra } = await pageAccess(db, me, id, [metaStmt(db, id, me.id)]);
-  checkLevel(access, 'view');
+  const checked = checkLevel(access, 'view');
   const m = extra[0]?.results[0] as MetaRow | undefined;
   if (!m) fail(404, 'page_not_found');
   if (m.kind === 'database') fail(400, 'not_a_page');
-  return m;
+  return { m, access: checked };
 }
+const readMeta = async (db: D1Database, me: AuthUser, id: string): Promise<MetaRow> => (await readAccess(db, me, id)).m;
 
 /** A row as the DO's `ids` format answers it (rows.ts RowOut). */
 type RowOut = {
@@ -248,6 +249,9 @@ v1Pages.post('/', async (c) => {
   const me = v1User(c, 'insert_content');
   const body = await bodyOf(c);
   const origin = originOf(c);
+  const lang = langOf(c);
+  const db = c.env.DB;
+  // Everything is checked before the first write (P7-R64): a refused request leaves nothing behind.
   if (body.children !== undefined) fail(400, 'invalid_request');
   if (body.markdown !== undefined && typeof body.markdown !== 'string') fail(400, 'invalid_request');
   const parent = isObj(body.parent) ? body.parent : fail(400, 'invalid_parent');
@@ -256,34 +260,60 @@ v1Pages.post('/', async (c) => {
   const dbParent = parent.database_id ?? parent.data_source_id;
   if ((pageParent === undefined) === (dbParent === undefined)) fail(400, 'invalid_parent');
   const properties = propertiesOf(body.properties);
-  const icon = body.icon === undefined ? undefined : imageIn(body.icon, true, 'invalid_icon', origin);
-  const cover = body.cover === undefined ? undefined : imageIn(body.cover, false, 'invalid_cover', origin);
+  const icon = body.icon === undefined ? undefined : pageIcon(imageIn(body.icon, true, 'invalid_icon', origin));
+  const cover = body.cover === undefined ? undefined : pageCover(imageIn(body.cover, false, 'invalid_cover', origin));
+  const markdown = typeof body.markdown === 'string' && body.markdown !== '' ? body.markdown : null;
+  if (markdown !== null) await checkNewBody(db, me, markdown, origin);
   let id: string;
   if (pageParent !== undefined) {
     const parentId = uuidOf(pageParent) ?? fail(404, 'page_not_found');
     const title = plainTitle(properties);
-    const [made] = await createPages(c.env.DB, me, { kind: 'page', id: parentId }, [{ ...(title !== undefined ? { title } : {}), ...(icon !== undefined ? { icon } : {}) }], undefined, { env: c.env });
+    if (title !== undefined) pageTitle(title);
+    const [made] = await createPages(db, me, { kind: 'page', id: parentId }, [{ ...(title !== undefined ? { title } : {}), ...(icon !== undefined ? { icon } : {}) }], undefined, { env: c.env });
     const page = JSON.parse(made!) as { id: string; title: string; kind: string };
     id = page.id;
     // A page made under a page shows in its body as a subpage block (as the app and MCP do).
     if (page.kind === 'page') waiter(c)(appendSubpages(c.env, parentId, [{ id, title: page.title }], me.id));
   } else {
     const dbId = uuidOf(dbParent) ?? fail(404, 'page_not_found');
-    const { access, extra } = await pageAccess(c.env.DB, me, dbId, [c.env.DB.prepare('SELECT schema FROM databases WHERE page_id = ?1').bind(dbId)]);
-    const { page } = checkLevel(access, 'view');
+    const { access, extra } = await pageAccess(db, me, dbId, [db.prepare('SELECT schema FROM databases WHERE page_id = ?1').bind(dbId)]);
+    const { page, level } = checkLevel(access, 'view');
     if (page.trashed_at !== null) fail(404, 'page_not_found');
     const schemaText = (extra[0]?.results[0] as { schema: string } | undefined)?.schema;
     if (page.kind !== 'database' || !schemaText) fail(400, 'not_a_database');
-    const { title, values } = await valuesIn(c.env.DB, me, JSON.parse(schemaText) as Schema, properties, {}, origin);
+    if (!atLeast(level, 'edit_content')) fail(403, 'forbidden');
+    // A cover is a page write (`edit`): known before the row exists.
+    if (cover !== undefined && !atLeast(level, 'edit')) fail(403, 'forbidden');
+    const { title, values } = await valuesIn(db, me, JSON.parse(schemaText) as Schema, properties, {}, origin);
+    if (title !== undefined) pageTitle(title);
     const text = unwrap(await workspace(c.env).createRows(callerOf(me), dbId, [{ title: title ?? '', ...(icon !== undefined ? { icon } : {}), values }], { pages: true }));
     id = (JSON.parse(text) as { rows: { id: string }[] }).rows[0]!.id;
   }
-  if (cover !== undefined) await patchPage(c.env.DB, me, id, { cover });
-  if (typeof body.markdown === 'string' && body.markdown !== '') {
-    await editContentWithPage(c.env, me, id, { mode: 'replace', markdown: body.markdown }, { origin, lang: langOf(c) });
+  try {
+    if (cover !== undefined) await patchPage(db, me, id, { cover });
+    if (markdown !== null) await editContentWithPage(c.env, me, id, { mode: 'replace', markdown }, { origin, lang });
+  } catch (e) {
+    // What was checked cannot fail; anything else (D1 unreachable) takes the new page back.
+    await trashPage(db, me, id, c.env).catch(() => undefined);
+    throw e;
   }
   return readPage(c, me, id);
 });
+
+/**
+ * A new page's body, checked before the page exists (P7-R63, P7-R64): within the size limit, no
+ * hidden-reference placeholder, a structure BlockNote holds, and no reference to a page the writer
+ * cannot see (or that does not exist).
+ */
+async function checkNewBody(db: D1Database, me: AuthUser, markdown: string, origin: string): Promise<void> {
+  checkEdit({ mode: 'replace', markdown });
+  const blocks = markdownToBlocks(markdown, () => crypto.randomUUID());
+  if (hasPlaceholder(blocks)) fail(400, 'hidden_placeholder_in_body');
+  if (structureProblem(blocks) !== null) fail(400, 'invalid_content');
+  const refs = refIdsOf(blocks, origin);
+  const { seen } = await viewOf(db, me, refs);
+  if (refs.some((id) => !seen.has(id))) fail(409, 'content_reference_changed');
+}
 
 // --- changing a page ----------------------------------------------------------------------------------
 
@@ -300,6 +330,7 @@ v1Pages.patch('/:id', async (c) => {
   const body = await bodyOf(c);
   const origin = originOf(c);
   const db = c.env.DB;
+  // Everything is checked before the first write (P7-R64): a refused request leaves the page as it was.
   const properties = propertiesOf(body.properties);
   const since = timeIn(body.properties_if_unchanged_since);
   if (body.in_trash !== undefined && typeof body.in_trash !== 'boolean') fail(400, 'invalid_request');
@@ -308,23 +339,42 @@ v1Pages.patch('/:id', async (c) => {
   const trash = (body.in_trash ?? body.archived) as boolean | undefined;
   if (body.is_locked !== undefined && typeof body.is_locked !== 'boolean') fail(400, 'invalid_request');
   const fields: Record<string, unknown> = {};
-  if (body.icon !== undefined) fields.icon = imageIn(body.icon, true, 'invalid_icon', origin);
-  if (body.cover !== undefined) fields.cover = imageIn(body.cover, false, 'invalid_cover', origin);
+  if (body.icon !== undefined) fields.icon = pageIcon(imageIn(body.icon, true, 'invalid_icon', origin));
+  if (body.cover !== undefined) fields.cover = pageCover(imageIn(body.cover, false, 'invalid_cover', origin));
 
-  const m = await readMeta(db, me, id);
-  const notify = (meta: PageMetaOut) => waiter(c)(sendPageMeta(c.env, id, meta));
-  const touched = (dbId: string) => waiter(c)(workspace(c.env).touched(dbId, me.connection ? { id: me.id, connection: { id: me.connection.id } } : { id: me.id }));
-  if (trash === false && m.trashed_at !== null) await restorePage(db, me, id, (p) => waiter(c)(relinkRestored(c.env, p, me.id)), c.env);
+  const { m, access } = await readAccess(db, me, id);
+  const level = access.level;
+  const isRow = m.kind === 'row';
   let rowWrite: { title?: string; titleId?: string; values: Record<string, unknown> } | null = null;
   if (Object.keys(properties).length > 0) {
-    if (m.kind === 'row') {
+    if (isRow) {
       const read = await readRow(c.env, me, id);
       rowWrite = await valuesIn(db, me, read.database.schema, properties, read.row.values, origin);
+      if (rowWrite.title !== undefined) pageTitle(rowWrite.title);
+      // A stale properties clock is refused before anything is written (writeValues checks it again in its write).
+      if (since !== undefined && read.row.props_edited_at !== null && since < read.row.props_edited_at) fail(409, 'page_conflict', { params: { edited_at: read.row.props_edited_at } });
     } else {
       const title = plainTitle(properties);
-      if (title !== undefined) fields.title = title;
+      if (title !== undefined) fields.title = pageTitle(title);
     }
   }
+  const pageWrite = Object.keys(fields).length > 0 || body.is_locked !== undefined;
+  const restoring = trash === false && m.trashed_at !== null;
+  const trashing = trash === true && m.trashed_at === null;
+  if (pageWrite || rowWrite || restoring || trashing) {
+    // A trashed page takes writes only once it comes back; a template's only from the web session.
+    if (m.trashed_at !== null && !restoring) fail(404, 'page_not_found');
+    requireTemplateWrite(me, access);
+    if (pageWrite && !atLeast(level, 'edit')) fail(403, 'forbidden');
+    if (rowWrite && !atLeast(level, 'edit_content')) fail(403, 'forbidden');
+    if ((restoring || trashing) && !atLeast(level, isRow ? 'edit_content' : 'full')) fail(403, 'forbidden');
+    const unlocking = body.is_locked === false;
+    if (m.locked === 1 && !unlocking && (Object.keys(fields).length > 0 || rowWrite || ((restoring || trashing) && isRow && level !== 'full'))) fail(409, 'page_locked');
+  }
+
+  const notify = (meta: PageMetaOut) => waiter(c)(sendPageMeta(c.env, id, meta));
+  const touched = (dbId: string) => waiter(c)(workspace(c.env).touched(dbId, me.connection ? { id: me.id, connection: { id: me.connection.id } } : { id: me.id }));
+  if (restoring) await restorePage(db, me, id, (p) => waiter(c)(relinkRestored(c.env, p, me.id)), c.env);
   const patch = (b: Record<string, unknown>) => patchPage(db, me, id, b, notify, touched);
   if (Object.keys(fields).length > 0 || body.is_locked === false) await patch({ ...fields, ...(body.is_locked === false ? { locked: false } : {}) });
   if (rowWrite) {
@@ -333,7 +383,7 @@ v1Pages.patch('/:id', async (c) => {
     unwrap(await workspace(c.env).writeValues(callerOf(me), id, values, since !== undefined ? { ifUnchangedSince: since } : {}));
   }
   if (body.is_locked === true) await patch({ locked: true });
-  if (trash === true && m.trashed_at === null) await trashPage(db, me, id, c.env);
+  if (trashing) await trashPage(db, me, id, c.env);
   return readPage(c, me, id);
 });
 
@@ -360,7 +410,7 @@ v1Pages.post('/:id/move', async (c) => {
 // --- the body as Markdown -------------------------------------------------------------------------------
 
 /**
- * GET /v1/pages/:id/markdown?start_offset= (`read_content`): the body in parts of at most 400,000
+ * GET /v1/pages/:id/markdown?start_offset= (`read_content`): the body in parts of at most 200,000
  * characters cut between blocks (Plan 3's windows), references to pages the caller cannot see
  * masked (P7-R12/F5). `next_offset` (null at the end) is where the next part starts.
  */
@@ -372,10 +422,11 @@ v1Pages.get('/:id/markdown', async (c) => {
   const db = c.env.DB;
   const { access, extra } = await pageAccess(db, me, id, [contentWindowStmt(db, id, offset, FETCH_PART_CHARS + FETCH_LOOKAHEAD)]);
   const { page } = checkLevel(access, 'view');
-  if (page.kind === 'database') fail(400, 'not_a_page');
-  const { part, next } = await bodyPart(db, id, offset, extra[0]);
-  const markdown = await maskPart(db, me.id, part, originOf(c), langOf(c));
-  return v1Json(c, JSON.stringify({ object: 'page_markdown', id, markdown, truncated: next !== null, next_offset: next }));
+  // One code for a database on the markdown read and write (P7-R67).
+  if (page.kind === 'database') fail(400, 'database_has_no_content');
+  const { markdown, edited_at, next } = await maskedBodyPart(db, me.id, id, offset, extra[0], originOf(c), langOf(c));
+  // `edited_at`: the body's own clock, the one `if_unchanged_since` compares (an ErNation extension, P7-R67).
+  return v1Json(c, JSON.stringify({ object: 'page_markdown', id, markdown, truncated: next !== null, next_offset: next, edited_at: iso(edited_at) }));
 });
 
 /** The body edit of a PATCH markdown request (Notion's MCP update-page shape). */

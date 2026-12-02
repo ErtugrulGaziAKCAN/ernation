@@ -161,6 +161,8 @@ export const ERRORS = {
   anchor_ambiguous: '“{anchor}” birden çok yerde geçiyor; daha uzun bir parça verin.',
   match_not_found: 'Değiştirilecek metin bulunamadı.',
   match_spans_blocks: 'Değiştirilecek metin tek bir bloğun içinde olmalı.',
+  too_many_edits: 'Bir istekte en çok {max} değişiklik yapılabilir; daha küçük parçalara bölün.',
+  hidden_placeholder_in_body: 'Gövde “Erişilemeyen sayfa” yer tutucusu içeriyor; yer tutucular yalnız oldukları yerde kalabilir (insert ya da update ile); yeni gövdeye koymayın.',
   content_reference_changed: 'Gövde göremediğiniz bir sayfaya başvuruyor; “Erişilemeyen sayfa” yer tutucularını aynı sırada ve değiştirmeden bırakın, göremediğiniz bir sayfaya yeni başvuru eklemeyin.',
   // The Notion-shaped API's pages (Plan 7 Task 4)
   not_a_page: 'Bu bir veritabanı; sayfa değil.',

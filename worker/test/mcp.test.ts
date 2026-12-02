@@ -500,6 +500,26 @@ describe('page content', () => {
     expect(r.data.content).toBe('Bak <hidden-page>Erişilemeyen sayfa</hidden-page>\n<page-link hidden>Erişilemeyen sayfa</page-link>');
   });
 
+  it('placeholders: kept in place by update; refused in a new body (create-pages, replace); a dropped hidden reference returns the masked body and its time', async () => {
+    const id = await newPage('Yer tutuculu');
+    expect((await send('PUT', `/api/pages/${id}/content`, member, { mode: 'replace', markdown: `Bak <mention-page id="${ownerPrivate}">Sahibin gizli planı</mention-page> sonra` })).status).toBe(200);
+    const read = await ok(memberToken, 'fetch', { id });
+    expect(read.content).toBe('Bak <hidden-page>Erişilemeyen sayfa</hidden-page> sonra');
+    await ok(memberToken, 'update-page', { id, content: { mode: 'update', updates: [{ old_str: 'sonra', new_str: 'en son' }] }, if_unchanged_since: read.edited_at });
+    expect(await refused(memberToken, 'update-page', { id, content: { mode: 'replace', markdown: read.content } })).toBe('hidden_placeholder_in_body');
+    const dropped = await call(memberToken, 'update-page', { id, content: { mode: 'replace', markdown: 'Yepyeni' } });
+    expect(dropped.isError).toBe(true);
+    expect(dropped.data.error.code).toBe('content_reference_changed');
+    expect(dropped.data.current_markdown).toBe('Bak <hidden-page>Erişilemeyen sayfa</hidden-page> en son');
+    expect(Number.isNaN(Date.parse(dropped.data.edited_at))).toBe(false);
+    expect(dropped.text).not.toContain(ownerPrivate);
+    const before = await env.DB.prepare('SELECT COUNT(*) AS n FROM pages').first<number>('n');
+    expect(await refused(memberToken, 'create-pages', { parent: { type: 'teamspace', id: genel }, pages: [{ title: 'Kopya', content: read.content }] })).toBe('hidden_placeholder_in_body');
+    expect(await env.DB.prepare('SELECT COUNT(*) AS n FROM pages').first<number>('n')).toBe(before);
+    const many = Array.from({ length: 51 }, (_, i) => ({ old_str: `yok ${i}`, new_str: 'x' }));
+    expect(await refused(memberToken, 'update-page', { id, content: { mode: 'update', updates: many } })).toBe('too_many_edits');
+  });
+
   it('replace without if_unchanged_since merges into the open room', async () => {
     const id = await newPage('Birleşen');
     const person = await connectRoom(id, { cookie: member.cookie });

@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import * as Y from 'yjs';
 import {
-  applyBlockEdits, applyEditOps, blocksToMarkdown, editRefIds, FRAGMENT, HIDDEN_REF, maskedMarkdown, markdownToBlocks, planMarkdownEdit, planReplace, readBlocks, refIdsOf,
+  applyBlockEdits, applyEditOps, blocksToMarkdown, editRefIds, FRAGMENT, hasPlaceholder, HIDDEN_REF, maskedMarkdown, markdownToBlocks, planMarkdownEdit, planReplace, readBlocks, refIdsOf,
   writeBlocks, type Block, type BlockEditOp, type InlineContent, type RefView,
 } from '../src/blocks';
 import { commentMarkKey, COMMENT_MARK_ATTRS } from '../src/comments';
@@ -163,19 +163,37 @@ describe('hidden references', () => {
     expect(editRefIds({ mode: 'insert', markdown: `[x](/p/${HIDDEN.replace(/-/g, '')})` }, ORIGIN)).toEqual([HIDDEN]);
   });
 
-  it('a replace with the masked markdown read back keeps every hidden reference; one moved or removed is refused', () => {
+  it('a body holding a placeholder is refused on replace and insert (hidden_placeholder_in_body, P7-R63); a replace that drops a hidden reference is refused', () => {
     const stored = body();
     const md = maskedMarkdown(stored, view);
-    const same = planReplace(stored, md.replace('Bak:', 'Bakınız:'), { view, newId });
-    if (!same.ok) throw new Error(same.code);
-    expect(same.blocks.map((b) => [b.type, b.props.pageId, b.content])).toEqual([
-      ['paragraph', undefined, [t('Bakınız: '), mention(HIDDEN, 'Gizli plan'), t(' ve '), mention(SEEN, 'Açık')]],
-      ['subpage', HIDDEN, undefined],
-      ['paragraph', undefined, [t('Bağ: '), { type: 'link', href: `/p/${OTHER_HIDDEN}`, content: [t('oraya')] }]],
-    ]);
-    expect(planReplace(stored, md.replace('<page hidden>Erişilemeyen sayfa</page>\n', ''), { view })).toEqual({ ok: false, code: 'content_reference_changed' });
-    const lines = md.split('\n');
-    expect(planReplace(stored, [lines[2], lines[1], lines[0]].join('\n'), { view })).toEqual({ ok: false, code: 'content_reference_changed' });
+    expect(planReplace(stored, md, { view, newId })).toEqual({ ok: false, code: 'hidden_placeholder_in_body' });
+    expect(planMarkdownEdit(stored, { mode: 'insert', markdown: '<page hidden>Erişilemeyen sayfa</page>' }, { view, newId })).toEqual({ ok: false, code: 'hidden_placeholder_in_body' });
+    expect(planMarkdownEdit(stored, { mode: 'insert', markdown: 'a <hidden-page>x</hidden-page>' }, { view, newId })).toEqual({ ok: false, code: 'hidden_placeholder_in_body' });
+    expect(planReplace(stored, 'Hepsi yeni', { view, newId })).toEqual({ ok: false, code: 'content_reference_changed' });
+    // A page holding no hidden reference is replaced as before.
+    const open = [para('a', t('Açık '), mention(SEEN, 'Açık'))];
+    const r = planReplace(open, 'Yeni <mention-page id="' + SEEN + '">Açık</mention-page>', { view, newId });
+    expect(r.ok).toBe(true);
+    expect(hasPlaceholder(markdownToBlocks('```ernation-button name="b"\n<page-link hidden>x</page-link>\n```', newId))).toBe(true);
+    expect(hasPlaceholder(markdownToBlocks('| a |\n| --- |\n| <hidden-page>x</hidden-page> |', newId))).toBe(true);
+  });
+
+  it('a hidden link whose text names its target reads as the generic label (P7-R65); kept in place it keeps the link', () => {
+    const own = { type: 'link', href: `${ORIGIN}/p/${HIDDEN}`, content: [t(`${ORIGIN}/p/${HIDDEN}`)] } as InlineContent;
+    const byId = { type: 'link', href: `/p/${HIDDEN}`, content: [t(`bak ${HIDDEN.replace(/-/g, '')}`)] } as InlineContent;
+    const page = [para('p', t('A '), own, t(' B '), byId, t(' C'))];
+    const md = maskedMarkdown(page, view);
+    expect(md).toBe('A <hidden-page>Erişilemeyen sayfa</hidden-page> B <hidden-page>Erişilemeyen sayfa</hidden-page> C');
+    const r = okPlan(planMarkdownEdit(page, { mode: 'update', updates: [{ old_str: 'A <hidden-page>Erişilemeyen sayfa</hidden-page> B', new_str: 'Ö <hidden-page>Erişilemeyen sayfa</hidden-page> B' }] }, { view }));
+    expect(r.ops[0]).toMatchObject({ op: 'splice', inline: [t('Ö '), own, t(' B')] });
+  });
+
+  it('more than 50 updates, or more than 1,000 replaced ranges, → too_many_edits', () => {
+    const updates = Array.from({ length: 51 }, (_, i) => ({ old_str: `x${i}`, new_str: 'y' }));
+    expect(planMarkdownEdit(doc(), { mode: 'update', updates })).toEqual({ ok: false, code: 'too_many_edits', params: { max: '50' } });
+    const many = Array.from({ length: 1001 }, (_, i) => para(`b${i}`, t('kelime')));
+    expect(planMarkdownEdit(many, { mode: 'update', updates: [{ old_str: 'kelime', new_str: 'söz', replace_all: true }] })).toEqual({ ok: false, code: 'too_many_edits', params: { max: '1000' } });
+    expect(okPlan(planMarkdownEdit(many.slice(0, 1000), { mode: 'update', updates: [{ old_str: 'kelime', new_str: 'söz', replace_all: true }] })).ops).toHaveLength(1000);
   });
 
   it('the placeholder syntax reads back as HIDDEN_REF and is never a real id', () => {

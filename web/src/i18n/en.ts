@@ -210,6 +210,8 @@ export const en: Messages = {
     anchor_ambiguous: '“{anchor}” appears more than once; give a longer piece.',
     match_not_found: 'The text to change wasn’t found.',
     match_spans_blocks: 'The text to change must lie inside one block.',
+    too_many_edits: 'One request can make at most {max} changes; split it into smaller ones.',
+    hidden_placeholder_in_body: 'The body holds an “Inaccessible page” placeholder; placeholders may only stay where they are (with insert or update), never go into a new body.',
     content_reference_changed: 'The body refers to a page you can’t see; keep its “Inaccessible page” placeholders unchanged and in the same order, and add no new reference to a page you can’t see.',
     not_a_page: 'This is a database, not a page.',
     workspace_parent: 'In ErNation a page lives in a teamspace or under a page; to move it to a teamspace use the app or the MCP move-pages tool.',

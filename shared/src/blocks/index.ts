@@ -28,7 +28,9 @@ export { escapeText, parseTag } from './markdown-inline';
 export {
   applyEditOps,
   editRefIds,
+  hasPlaceholder,
   HIDDEN_REF,
+  MAX_EDIT_SPLICES,
   MAX_MARKDOWN_UPDATES,
   maskBlocks,
   maskedMarkdown,

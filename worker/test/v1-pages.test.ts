@@ -252,6 +252,20 @@ describe('PATCH /v1/pages/:id', () => {
     expect(renamed).toMatchObject({ icon: { type: 'emoji', emoji: '🔥' }, properties: { Ad: { title: [{ plain_text: 'Yeni ad' }] } } });
   });
 
+  it('a refused PATCH writes nothing: no restore before a bad property, no icon before a stale properties clock (P7-R64)', async () => {
+    const { db } = await tasks([[bea, 'full']]);
+    const [row] = await rows<{ id: string }>(ali, db, [{ title: 'Kalan' }]);
+    const first = await ok(await v1('PATCH', `/v1/pages/${row!.id}`, beaToken, { properties: { Not: { rich_text: rich('bir') } } }));
+    await ok(await v1('PATCH', `/v1/pages/${row!.id}`, beaToken, { properties: { Not: { rich_text: rich('iki') } } }));
+    const stale = await v1('PATCH', `/v1/pages/${row!.id}`, beaToken, { icon: { type: 'emoji', emoji: '🐢' }, properties: { Not: { rich_text: rich('üç') } }, properties_if_unchanged_since: new Date(Date.parse(first.last_edited_time) - 1000).toISOString() });
+    expect(await notionError(stale)).toEqual({ status: 409, code: 'conflict_error', ernation_code: 'page_conflict' });
+    expect(await e.DB.prepare('SELECT icon FROM pages WHERE id = ?').bind(row!.id).first<string | null>('icon')).toBeNull();
+    await ok(await v1('PATCH', `/v1/pages/${row!.id}`, beaToken, { in_trash: true }));
+    const bad = await v1('PATCH', `/v1/pages/${row!.id}`, beaToken, { in_trash: false, properties: { Yok: { rich_text: rich('x') } } });
+    expect(await notionError(bad)).toMatchObject({ status: 400, code: 'validation_error', ernation_code: 'property_not_found' });
+    expect(await e.DB.prepare('SELECT trashed_at FROM pages WHERE id = ?').bind(row!.id).first<number | null>('trashed_at')).not.toBeNull();
+  });
+
   it('PATCH in_trash true then false trashes and restores', async () => {
     const parent = await pageFor([[ali, 'full'], [bea, 'full']]);
     const page = await insertPage({ title: 'Çöpe gidecek', createdBy: ali.id, parent });
@@ -300,6 +314,11 @@ describe('the Markdown endpoints', () => {
     expect(parts.length).toBeGreaterThan(2);
     expect(parts.join('')).toBe(md);
     expect(await notionError(await v1('GET', `/v1/pages/${page}/markdown?start_offset=-1`, beaToken))).toMatchObject({ status: 400, code: 'validation_error' });
+    // One code for a database on the markdown read and write (P7-R67).
+    const { db } = await tasks();
+    const dbCode = { status: 400, code: 'validation_error', ernation_code: 'database_has_no_content' };
+    expect(await notionError(await v1('GET', `/v1/pages/${db}/markdown`, beaToken))).toEqual(dbCode);
+    expect(await notionError(await v1('PATCH', `/v1/pages/${db}/markdown`, beaToken, { type: 'insert_content', insert_content: { content: 'x' } }))).toEqual(dbCode);
   });
 
   it('GET markdown renders a mention of a hidden page as "Erişilemeyen sayfa" with no id or link', async () => {
@@ -362,19 +381,111 @@ describe('the Markdown endpoints', () => {
     expect(await refused({ type: 'insert_content', insert_content: { content: 'x', after: '## Yok' } })).toEqual({ status: 400, code: 'validation_error', ernation_code: 'anchor_not_found' });
     // A stale if_unchanged_since: 409.
     expect(await refused({ type: 'replace_content', replace_content: { new_str: 'x' }, if_unchanged_since: 1 })).toEqual({ status: 409, code: 'conflict_error', ernation_code: 'page_conflict' });
+    // At most 50 updates a request (P7-R61).
+    const many = Array.from({ length: 51 }, (_, i) => ({ old_str: `yok ${i}`, new_str: 'x' }));
+    expect(await refused({ type: 'update_content', update_content: { content_updates: many } })).toEqual({ status: 400, code: 'validation_error', ernation_code: 'too_many_edits' });
   });
 
-  it('a body edit keeps a hidden reference: a replace with the masked markdown read back, and a new reference to a hidden page refused', async () => {
+  it('a body edit keeps a hidden reference: a placeholder left in place by an update keeps it; a body holding one is refused (P7-R63); a drop or a new reference is refused with the markdown to merge into', async () => {
     const secret = await insertPage({ title: 'Gizli hedef', createdBy: ali.id, privateOf: ali.id });
     const page = await bodyPage(`Önce <mention-page id="${secret}">Gizli hedef</mention-page> sonra`);
-    const md = (await ok(await v1('GET', `/v1/pages/${page}/markdown`, beaToken))).markdown as string;
-    await ok(await v1('PATCH', `/v1/pages/${page}/markdown`, beaToken, { type: 'replace_content', replace_content: { new_str: md.replace('Önce', 'Şimdi') } }));
+    const read = await ok(await v1('GET', `/v1/pages/${page}/markdown`, beaToken));
+    expect(read.markdown).toBe('Önce <hidden-page>Erişilemeyen sayfa</hidden-page> sonra');
+    // An update around the placeholder, with the read's own clock (P7-R67).
+    await ok(await v1('PATCH', `/v1/pages/${page}/markdown`, beaToken, { type: 'update_content', update_content: { content_updates: [{ old_str: 'Önce <hidden-page>Erişilemeyen sayfa</hidden-page>', new_str: 'Şimdi <hidden-page>Erişilemeyen sayfa</hidden-page>' }] }, if_unchanged_since: read.edited_at }));
     expect((await ok(await v1('GET', `/v1/pages/${page}/markdown`, aliToken))).markdown).toBe(`Şimdi <mention-page id="${secret}">Gizli hedef</mention-page> sonra`);
+    // The read written back whole holds a placeholder: refused, fail closed.
+    const back = await ok(await v1('GET', `/v1/pages/${page}/markdown`, beaToken));
+    expect(await notionError(await v1('PATCH', `/v1/pages/${page}/markdown`, beaToken, { type: 'replace_content', replace_content: { new_str: back.markdown } })))
+      .toEqual({ status: 400, code: 'validation_error', ernation_code: 'hidden_placeholder_in_body' });
+    expect(await notionError(await v1('PATCH', `/v1/pages/${page}/markdown`, beaToken, { type: 'insert_content', insert_content: { content: '<hidden-page>Erişilemeyen sayfa</hidden-page>' } })))
+      .toEqual({ status: 400, code: 'validation_error', ernation_code: 'hidden_placeholder_in_body' });
+    // Dropping it: 409 with the body to merge into and its time.
     const dropped = await v1('PATCH', `/v1/pages/${page}/markdown`, beaToken, { type: 'replace_content', replace_content: { new_str: 'Hepsi silindi' } });
-    expect(await notionError(dropped)).toEqual({ status: 409, code: 'conflict_error', ernation_code: 'content_reference_changed' });
+    const body = (await dropped.json()) as Record<string, string>;
+    expect(dropped.status).toBe(409);
+    expect(body).toMatchObject({ code: 'conflict_error', ernation_code: 'content_reference_changed', current_markdown: back.markdown, edited_at: back.edited_at });
+    expect(JSON.stringify(body)).not.toContain(secret);
     const added = await v1('PATCH', `/v1/pages/${page}/markdown`, beaToken, { type: 'insert_content', insert_content: { content: `[yeni](${ORIGIN}/p/${secret.replace(/-/g, '')})` } });
     expect(await notionError(added)).toEqual({ status: 409, code: 'conflict_error', ernation_code: 'content_reference_changed' });
     expect((await ok(await v1('GET', `/v1/pages/${page}/markdown`, aliToken))).markdown).toBe(`Şimdi <mention-page id="${secret}">Gizli hedef</mention-page> sonra`);
+    // A stale clock: the masked body to merge into.
+    const stale = await v1('PATCH', `/v1/pages/${page}/markdown`, beaToken, { type: 'insert_content', insert_content: { content: 'x' }, if_unchanged_since: 1 });
+    expect(stale.status).toBe(409);
+    expect(await stale.json()).toMatchObject({ ernation_code: 'page_conflict', current_markdown: back.markdown, edited_at: back.edited_at });
+  });
+
+  it('a hidden page and a missing one read byte for byte alike, on /v1 and MCP', async () => {
+    const secret = await insertPage({ title: 'Gizli', createdBy: ali.id, privateOf: ali.id });
+    const missing = crypto.randomUUID();
+    const body = (id: string) => `Bak <mention-page id="${id}">Ad</mention-page> ve [bağ](/p/${id})\n<page id="${id}">Ad</page>\n<image src="/api/files/${id}/${crypto.randomUUID()}"/>`;
+    const a = await bodyPage(body(secret));
+    const b = await bodyPage(body(missing));
+    const ra = await ok(await v1('GET', `/v1/pages/${a}/markdown`, beaToken));
+    const rb = await ok(await v1('GET', `/v1/pages/${b}/markdown`, beaToken));
+    expect(ra.markdown).toBe(rb.markdown);
+    expect(ra.markdown).toBe('Bak <hidden-page>Erişilemeyen sayfa</hidden-page> ve <hidden-page>bağ</hidden-page>\n<page hidden>Erişilemeyen sayfa</page>\n<image hidden/>');
+    const mcp = async (id: string) => {
+      const r = await SELF.fetch(`${ORIGIN}/mcp`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', accept: 'application/json, text/event-stream', 'mcp-protocol-version': '2025-06-18', authorization: `Bearer ${beaToken}` },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'fetch', arguments: { id } } }),
+      });
+      const text = await r.text();
+      const line = text.split('\n').find((l) => l.startsWith('data: ')) ?? text;
+      return JSON.parse(JSON.parse(line.replace(/^data: /, '')).result.content[0].text).content as string;
+    };
+    expect(await mcp(a)).toBe(ra.markdown);
+    expect(await mcp(b)).toBe(ra.markdown);
+  });
+
+  it('an access token reads /api content masked too, and its /api conflict reply is masked (P7-R66)', async () => {
+    const secret = await insertPage({ title: 'Gizli plan', createdBy: ali.id, privateOf: ali.id });
+    const page = await bodyPage(`Bak <mention-page id="${secret}">Gizli plan</mention-page>`);
+    const api = (path: string, init: RequestInit = {}) => SELF.fetch(ORIGIN + path, { ...init, headers: { authorization: `Bearer ${beaToken}`, 'content-type': 'application/json', ...(init.headers ?? {}) } });
+    const md = (await (await api(`/api/pages/${page}/content?format=markdown`)).json()) as { content: string; edited_at: number };
+    expect(md.content).toBe('Bak <hidden-page>Erişilemeyen sayfa</hidden-page>');
+    const json = await (await api(`/api/pages/${page}/content?format=json`)).text();
+    expect(json).not.toContain(secret);
+    expect(json).not.toContain('Gizli plan');
+    // The person's own session (the app) reads the page as stored.
+    expect(((await (await send('GET', `/api/pages/${page}/content`, bea)).json()) as { content: string }).content).toContain(secret);
+    const conflict = await api(`/api/pages/${page}/content`, { method: 'PUT', body: JSON.stringify({ mode: 'append', markdown: 'x', if_unchanged_since: 1 }) });
+    const body = await conflict.text();
+    expect(conflict.status).toBe(409);
+    expect(JSON.parse(body)).toMatchObject({ code: 'page_conflict', current_markdown: 'Bak <hidden-page>Erişilemeyen sayfa</hidden-page>' });
+    expect(body).not.toContain(secret);
+    // A block write's conflict (the app's shapes) is masked for a token as well.
+    const blocks = await api(`/api/pages/${page}/content`, { method: 'PUT', body: JSON.stringify({ mode: 'append', blocks: [], if_unchanged_since: 1 }) });
+    expect(blocks.status).toBe(409);
+    expect(await blocks.text()).not.toContain(secret);
+  });
+
+  it('a body holding a placeholder is refused on every write path, and a refused body creates nothing (P7-R63, P7-R64)', async () => {
+    const under = await pageFor([[ali, 'full'], [bea, 'edit']]);
+    const kids = async () => (await e.DB.prepare('SELECT COUNT(*) AS n FROM pages WHERE parent_id = ?').bind(under).first<number>('n'))!;
+    const create = (markdown: string) => v1('POST', '/v1/pages', beaToken, { parent: { page_id: under }, properties: { title: { title: rich('Yeni') } }, markdown });
+    expect(await notionError(await create('a <hidden-page>Erişilemeyen sayfa</hidden-page>'))).toEqual({ status: 400, code: 'validation_error', ernation_code: 'hidden_placeholder_in_body' });
+    const secret = await insertPage({ title: 'Gizli', createdBy: ali.id, privateOf: ali.id });
+    expect(await notionError(await create(`<mention-page id="${secret}">x</mention-page>`))).toEqual({ status: 409, code: 'conflict_error', ernation_code: 'content_reference_changed' });
+    expect(await notionError(await create('x'.repeat(200_001)))).toEqual({ status: 413, code: 'validation_error', ernation_code: 'content_too_large' });
+    const { db } = await tasks();
+    expect(await notionError(await v1('POST', '/v1/pages', beaToken, { parent: { data_source_id: db }, properties: { Ad: { title: rich('x') } }, markdown: '<page hidden>x</page>' })))
+      .toEqual({ status: 400, code: 'validation_error', ernation_code: 'hidden_placeholder_in_body' });
+    // A cover is a page write: an edit_content member cannot add a row with one, and no row is left.
+    expect(await notionError(await v1('POST', '/v1/pages', beaToken, { parent: { data_source_id: db }, properties: {}, cover: { type: 'external', external: { url: 'https://ornek.test/k.png' } } })))
+      .toEqual({ status: 403, code: 'restricted_resource', ernation_code: 'forbidden' });
+    expect(await kids()).toBe(0);
+    expect(await e.DB.prepare('SELECT COUNT(*) AS n FROM pages WHERE parent_id = ?').bind(db).first<number>('n')).toBe(0);
+    // The generic /api write and MCP create-pages refuse it too.
+    const page = await bodyPage('Gövde');
+    for (const who of [bea]) {
+      const r = await send('PUT', `/api/pages/${page}/content`, who, { mode: 'append', markdown: '<image hidden/>' });
+      expect([r.status, ((await r.json()) as { code: string }).code]).toEqual([400, 'hidden_placeholder_in_body']);
+    }
+    const viaToken = await SELF.fetch(`${ORIGIN}/api/pages/${page}/content`, { method: 'PUT', headers: { authorization: `Bearer ${beaToken}`, 'content-type': 'application/json' }, body: JSON.stringify({ mode: 'replace', markdown: 'x <hidden-page>y</hidden-page>' }) });
+    expect([viaToken.status, ((await viaToken.json()) as { code: string }).code]).toEqual([400, 'hidden_placeholder_in_body']);
+    expect((await ok(await v1('GET', `/v1/pages/${page}/markdown`, beaToken))).markdown).toBe('Gövde');
   });
 
   it('markdown insert of a <database> tag and a button follows Plan 5 and Plan 6 rules', async () => {

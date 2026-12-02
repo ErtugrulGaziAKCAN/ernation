@@ -1,10 +1,10 @@
 import {
-  cutPoints, markdownToBlocks, maskedMarkdown, MAX_MARKDOWN_CHARS, MAX_MARKDOWN_UPDATES, parseTag, refIdsOf, refsOfHref, uuidOf, type Block, type ContentEdit, type ErrorCode,
+  cutPoints, markdownToBlocks, maskBlocks, maskedMarkdown, MAX_MARKDOWN_CHARS, MAX_MARKDOWN_UPDATES, parseTag, refIdsOf, refsOfHref, uuidOf, type Block, type ContentEdit, type ErrorCode,
 } from '@ernation/shared';
 import { HTTPException } from 'hono/http-exception';
 import { checkLevel, pageAccess, visibleIdsStmt, type PageInfo } from '../acl/acl';
 import { errorBody, fail } from '../auth/http';
-import type { AuthUser } from '../auth/session';
+import { isAgent, type AuthUser } from '../auth/session';
 import type { Env } from '../env';
 import { requireLive, requireTemplateWrite } from '../pages/write';
 import { roomStub, type EditContentResult, type WriteContentResult } from '../rooms/page-room';
@@ -47,10 +47,12 @@ export class ContentConflict extends HTTPException {
   constructor(
     readonly editedAt: number,
     readonly markdown: string,
+    /** `content_reference_changed` (Plan 7 Task 4, P7-R67) carries the same body to merge into. */
+    readonly code: 'page_conflict' | 'content_reference_changed' = 'page_conflict',
   ) {
     super(409, {
       res: new Response(JSON.stringify({
-        ...errorBody('page_conflict', { edited_at: editedAt }),
+        ...errorBody(code, { edited_at: editedAt }),
         current_markdown: markdown,
         edited_at: new Date(editedAt).toISOString(),
       }), {
@@ -112,6 +114,8 @@ function refusal(r: Exclude<WriteContentResult, { ok: true }>): never {
       fail(409, 'page_content_frozen');
     case 'invalid_content':
       fail(400, 'invalid_content');
+    case 'hidden_placeholder_in_body':
+      fail(400, 'hidden_placeholder_in_body');
     default:
       fail(404, 'page_not_found');
   }
@@ -216,11 +220,31 @@ export async function readContent(
   me: AuthUser,
   pageId: string,
   format: 'markdown' | 'json',
+  reader?: { origin: string; lang: 'tr' | 'en' },
 ): Promise<{ content: string; edited_at: number; edited_by: string | null }> {
   const { access, extra } = await pageAccess(db, me, pageId, [contentStmt(db, pageId, format)]);
   const { page } = checkLevel(access, 'view');
   if (page.kind === 'database') fail(400, 'database_has_no_content');
-  return contentOf(extra[0], format);
+  const out = contentOf(extra[0], format);
+  // An agent (an access token) reads references to pages it cannot see masked, as on /v1 and MCP (P7-R66).
+  if (!reader || !isAgent(me)) return out;
+  return { ...out, content: format === 'json' ? await maskJson(db, me.id, out.content, reader.origin, reader.lang) : (await maskPart(db, me.id, out.content, reader.origin, reader.lang, Infinity)).markdown };
+}
+
+/** The JSON copy (Block[] as text) as a reader may see it: unchanged unless it names a page they cannot see. */
+async function maskJson(db: D1Database, uid: string, json: string, origin: string, lang: 'tr' | 'en'): Promise<string> {
+  const blocks = JSON.parse(json) as Block[];
+  const refs = refIdsOf(blocks, origin);
+  if (refs.length === 0) return json;
+  const seen = await visibleIds(db, refs, uid);
+  if (refs.every((id) => seen.has(id))) return json;
+  return JSON.stringify(maskBlocks(blocks, { visible: (id) => seen.has(id), origin, lang }));
+}
+
+/** A conflict's current markdown as an agent may see it (P7-R66): the same conflict, masked. */
+export async function maskedConflict(db: D1Database, me: AuthUser, e: unknown, origin: string, lang: 'tr' | 'en'): Promise<never> {
+  if (e instanceof ContentConflict && isAgent(me)) throw new ContentConflict(e.editedAt, (await maskPart(db, me.id, e.markdown, origin, lang, Infinity)).markdown, e.code);
+  throw e;
 }
 
 /** A failure is logged by kind only: a message could quote page content. */
@@ -335,7 +359,8 @@ export function checkEdit(input: unknown): ContentEdit {
   }
   if (e.mode === 'update') {
     const list = e.updates;
-    if (!Array.isArray(list) || list.length === 0 || list.length > MAX_MARKDOWN_UPDATES) return bad();
+    if (!Array.isArray(list) || list.length === 0) return bad();
+    if (list.length > MAX_MARKDOWN_UPDATES) fail(400, 'too_many_edits', { params: { max: MAX_MARKDOWN_UPDATES } });
     let chars = 0;
     const updates = list.map((u: unknown) => {
       if (!u || typeof u !== 'object') return bad();
@@ -353,7 +378,9 @@ export function checkEdit(input: unknown): ContentEdit {
 
 /** The room's refusal of an edit as the API's error. */
 function editRefusal(r: Extract<EditContentResult, { ok: false }>): never {
-  if (r.code === 'page_conflict') throw new ContentConflict(r.editedAt ?? 0, r.markdown ?? '');
+  if (r.code === 'page_conflict' || (r.code === 'content_reference_changed' && r.markdown !== undefined)) {
+    throw new ContentConflict(r.editedAt ?? 0, r.markdown ?? '', r.code);
+  }
   fail(r.status, r.code as ErrorCode, r.params ? { params: r.params } : undefined);
 }
 
@@ -425,30 +452,92 @@ export async function bodyPart(db: D1Database, pageId: string, offset: number, r
   return { part, edited_at, next: next < total ? next : null };
 }
 
+/** The canonical forms the app writes: a page path and an uploaded file's path (their page id first). */
+const PAGE_PATH = /^\/p\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})(?:[?#][^%]*)?$/;
+const FILE_PATH = /^\/api\/files\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\/[0-9a-f-]{36}$/;
+/** Tags whose `id` names a page or a database (not `mention-user`, `mention-date`). */
+const PAGE_ID_TAGS: ReadonlySet<string> = new Set(['mention-page', 'page', 'page-link', 'database']);
+/** Address attributes of media and bookmark tags (`link` of a database tag is a linked view, not a page). */
+const ADDRESS_ATTRS = new Set(['src', 'url', 'link', 'image', 'icon']);
+
+/** The pages an address in the body names: its canonical path read directly, anything else resolved as a browser would. */
+function addressIds(raw: string, origin: string, host: string): string[] {
+  const value = raw.replace(/&amp;/g, '&').replace(/&quot;/g, '"');
+  const page = PAGE_PATH.exec(value);
+  if (page) return [page[1]!];
+  const file = FILE_PATH.exec(value);
+  if (file) return [file[1]!];
+  const lower = value.toLowerCase();
+  // Another site's address names no page here (a percent-escape or this host's name may still hide one).
+  if (/^[a-z][a-z0-9+.-]*:/.test(lower) && !lower.includes('%') && (host === '' || !lower.includes(host))) return [];
+  return refsOfHref(value, origin);
+}
+
+/**
+ * Where a body's markdown (as the room writes it: blocksToMarkdown) may name a page, and which: the
+ * `id` of a page mention, sub-page, page link or database tag, an address attribute of a media or
+ * bookmark tag, and a link's target. Text that only looks like an id names nothing (it is not a
+ * reference), and a person's or a linked view's id, or an uploaded file's own id, is never asked about
+ * (P7-R62). A superset of the body's references; the structural read decides.
+ */
+function idHits(text: string, origin: string): { at: number; ids: string[] }[] {
+  const out: { at: number; ids: string[] }[] = [];
+  const host = (() => {
+    try {
+      return new URL(origin).hostname.toLowerCase();
+    } catch {
+      return '';
+    }
+  })();
+  for (let i = text.indexOf('="'); i >= 0; i = text.indexOf('="', i + 2)) {
+    const close = text.indexOf('"', i + 2);
+    if (close < 0) break;
+    const before = text.slice(Math.max(0, i - 24), i);
+    const name = /([a-z][\w-]*)$/i.exec(before)?.[1]?.toLowerCase() ?? '';
+    const value = text.slice(i + 2, close);
+    let ids: string[] = [];
+    if (name === 'id') {
+      // The writer puts a tag's `id` first: `<mention-page id="…">`, `<page id=…`, `<page-link id=…`, `<database id=…`.
+      const tag = /<([a-z][\w-]*) id$/i.exec(before)?.[1]?.toLowerCase() ?? '';
+      if (PAGE_ID_TAGS.has(tag)) ids = [uuidOf(value) ?? value];
+    } else if (ADDRESS_ATTRS.has(name)) {
+      // A database tag's `link` is a linked view (its `id` comes right before it), never a page.
+      const lt = text.lastIndexOf('<', i);
+      const linked = name === 'link' && lt >= 0 && /^<database\b/i.test(text.slice(lt, lt + 10));
+      if (!linked) ids = addressIds(value, origin, host);
+    }
+    if (ids.length) out.push({ at: i, ids });
+  }
+  for (let i = text.indexOf(']('); i >= 0; i = text.indexOf('](', i + 2)) {
+    const angled = text[i + 2] === '<';
+    // The writer escapes `(`, `)`, `<` and `>` in a target with a backslash: the first unescaped closer ends it.
+    let close = angled ? text.indexOf('>', i + 3) : text.indexOf(')', i + 2);
+    while (close > 0 && text[close - 1] === '\\') close = text.indexOf(angled ? '>' : ')', close + 1);
+    if (close < 0) continue;
+    const target = text.slice(i + (angled ? 3 : 2), close).replace(/\\(.)/g, '$1');
+    const ids = addressIds(target, origin, host);
+    if (ids.length) out.push({ at: i, ids });
+  }
+  return out;
+}
+
 /** Anything that may be a page id: a UUID dashed or as 32 hex digits. */
 const ID_LIKE = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|[0-9a-f]{32}/gi;
 /** A run of address characters holding a percent-escape (an address that may spell an id escaped). */
 const ESCAPED = /[^\s"'<>()[\]]*%[0-9a-f]{2}[^\s"'<>()[\]]*/gi;
 
-/** Where `text` may name a page, and which (a cheap superset of its references; the structural read decides). */
-function idHits(text: string, origin: string): { at: number; ids: string[] }[] {
-  const out: { at: number; ids: string[] }[] = [];
+/**
+ * The page ids any text (JSON values: a row's properties, a write's input) may name, however
+ * spelled: every UUID-like run and every percent-escaped address. A cheap superset.
+ */
+export function candidateIds(text: string, origin: string): string[] {
+  const out = new Set<string>();
   for (const m of text.matchAll(ID_LIKE)) {
     const id = uuidOf(m[0]);
-    if (id) out.push({ at: m.index, ids: [id] });
+    if (id) out.add(id);
   }
-  if (text.includes('%')) {
-    for (const m of text.matchAll(ESCAPED)) {
-      const ids = refsOfHref(m[0], origin);
-      if (ids.length) out.push({ at: m.index, ids });
-    }
-  }
-  return out;
-}
-
-/** The page ids `text` may name, however spelled (a cheap superset; the structural read decides). */
-export function candidateIds(text: string, origin: string): string[] {
-  return [...new Set(idHits(text, origin).flatMap((h) => h.ids))];
+  if (text.includes('%')) for (const m of text.matchAll(ESCAPED)) for (const id of refsOfHref(m[0], origin)) out.add(id);
+  return [...out];
 }
 
 /** Which of `ids` user `uid` can see (none asked: none read). */
@@ -458,31 +547,50 @@ export async function visibleIds(db: D1Database, ids: string[], uid: string): Pr
 }
 
 /**
+ * Characters of blocks naming hidden pages one masked read parses and writes again (P7-R62): past
+ * it, the part ends after the block that crossed it (the caller continues from there), so a part
+ * dense with hidden references costs a bounded parse, as a smaller part.
+ */
+export const MASK_BUDGET_CHARS = 16_000;
+
+/**
  * A part of a body's markdown as its reader may see it (P7-R12/F5, Plan 6 F1 carry): a reference
  * to a page they cannot see (or that does not exist) becomes its placeholder, with no id, title or
  * address (shared markdown-edit.ts). A part naming no page, or only pages they see, passes through
  * as it is. Otherwise only the top-level blocks around the names they cannot see are read as
  * blocks, masked and written again (a part starts at a top-level block; `cutPoints` says where
- * the next ones start), so a long body costs a parse of those blocks, not of the whole part.
+ * the next ones start), at most MASK_BUDGET_CHARS of them: `covered` is how much of `md` the
+ * answer stands for (all of it, or a prefix ending after a block when the budget ran out).
  */
-export async function maskPart(db: D1Database, uid: string, md: string, origin: string, lang: 'tr' | 'en'): Promise<string> {
-  if (md === '') return md;
+export async function maskPart(db: D1Database, uid: string, md: string, origin: string, lang: 'tr' | 'en', budget = MASK_BUDGET_CHARS): Promise<{ markdown: string; covered: string }> {
+  const whole = { markdown: md, covered: md };
+  if (md === '') return whole;
   const hits = idHits(md, origin);
-  if (hits.length === 0) return md;
+  if (hits.length === 0) return whole;
   const asked = new Set(hits.flatMap((h) => h.ids));
   const seen = await visibleIds(db, [...asked], uid);
   const unseen = hits.filter((h) => h.ids.some((id) => !seen.has(id))).sort((x, y) => x.at - y.at);
-  if (unseen.length === 0) return md;
-  // The blocks around them: [the cut at or before the name, the next cut).
+  if (unseen.length === 0) return whole;
+  // The blocks around them: [the cut at or before the name, the next cut), within the budget.
   const cuts = [0, ...cutPoints(md), md.length];
   const spans: [number, number][] = [];
+  let used = 0;
+  let end = md.length;
+  let i = 0;
   for (const h of unseen) {
-    let i = 0;
+    if (h.at >= end) break;
     while (i + 1 < cuts.length && cuts[i + 1]! <= h.at) i++;
     const span: [number, number] = [cuts[i]!, cuts[i + 1]!];
     const last = spans.at(-1);
-    if (last && span[0] <= last[1]) last[1] = Math.max(last[1], span[1]);
-    else spans.push(span);
+    if (last && span[0] <= last[1]) {
+      used += Math.max(0, span[1] - last[1]);
+      last[1] = Math.max(last[1], span[1]);
+    } else {
+      spans.push(span);
+      used += span[1] - span[0];
+    }
+    // Budget spent: the part ends after this block (always at least one, so the reader moves on).
+    if (used >= budget) end = spans.at(-1)![1];
   }
   const parsed = spans.map(([a, b]) => {
     const text = md.slice(a, b);
@@ -500,7 +608,27 @@ export async function maskPart(db: D1Database, uid: string, md: string, origin: 
     out += md.slice(at, p.a) + p.lead + maskedMarkdown(p.blocks, view) + p.trail;
     at = p.b;
   }
-  return out + md.slice(at);
+  const covered = md.slice(0, end);
+  return { markdown: out + md.slice(at, end), covered };
+}
+
+/**
+ * A body part as a reader may see it (MCP fetch, GET /v1/pages/:id/markdown, a token's GET
+ * /api/pages/:id/content): `bodyPart` then `maskPart`; `next` moves back when masking ended the part early.
+ */
+export async function maskedBodyPart(
+  db: D1Database,
+  uid: string,
+  pageId: string,
+  offset: number,
+  res: D1Result | undefined,
+  origin: string,
+  lang: 'tr' | 'en',
+): Promise<{ markdown: string; edited_at: number; next: number | null }> {
+  const { part, edited_at, next } = await bodyPart(db, pageId, offset, res);
+  const masked = await maskPart(db, uid, part, origin, lang);
+  if (masked.covered.length === part.length) return { markdown: masked.markdown, edited_at, next };
+  return { markdown: masked.markdown, edited_at, next: offset + codePoints(masked.covered) };
 }
 
 /** The caller's language for placeholder labels (Accept-Language, as /v1 reads it). */
