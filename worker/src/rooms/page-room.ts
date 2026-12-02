@@ -632,6 +632,8 @@ export class PageRoom extends YServer {
   }
 
   handleMessage(connection: Connection, message: WSMessage): void {
+    /** A writer's content update: checked again once applied (the backstop below). */
+    let writerUpdate = false;
     if (typeof message !== 'string') {
       const bytes = message instanceof ArrayBuffer ? new Uint8Array(message) : new Uint8Array(message.buffer, message.byteOffset, message.byteLength);
       try {
@@ -653,6 +655,7 @@ export class PageRoom extends YServer {
             this.refuseFull(connection);
             return;
           }
+          writerUpdate = true;
         }
       } catch (e) {
         console.error('ROOM_BAD_MESSAGE', this.name, errorKind(e));
@@ -664,6 +667,14 @@ export class PageRoom extends YServer {
       super.handleMessage(connection, message);
     } finally {
       this.editor = null;
+    }
+    // Backstop (defence in depth): an applied writer update must leave nothing pending. Nothing was
+    // pending before it (every update is checked, and a load clears the queue), so whatever Yjs
+    // parked now is this update's: dropped at once, before it can land under a later write or reach
+    // a client in the room's state, and the socket is refused. Honest clients never trip it.
+    if (writerUpdate && clearPending(this.document)) {
+      console.warn('ROOM_PENDING_REFUSED', this.name);
+      closeQuietly(connection, 4400, 'threads_write_refused');
     }
   }
 

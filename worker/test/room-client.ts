@@ -249,3 +249,47 @@ export function gapUpdate(roomState: Uint8Array, client: number, fragment = FRAG
   fake.destroy();
   return update;
 }
+
+/**
+ * Variant D of the threads guard re-review: the room's client listed twice in one V1 update. One
+ * block is a filler at the room's next clock S, the other three body items at S+1..S+3 (next to a
+ * held letter); the delete set removes S+1..S+3. Yjs keeps only the last block of a client, so
+ * `order: 'targets-last'` parks the targets and the deletion (the deletion then wipes the room's
+ * next thread: a forged delete) and `'filler-last'` parks the deletion alone (every writer who
+ * syncs carries it back: the lock).
+ */
+export function duplicateClientUpdate(roomState: Uint8Array, roomClient: number, order: 'targets-last' | 'filler-last'): Uint8Array {
+  const fake = new Y.Doc();
+  Y.applyUpdate(fake, roomState);
+  fake.clientID = roomClient;
+  const texts: Y.XmlText[] = [];
+  const walk = (el: Y.XmlFragment | Y.XmlElement) => {
+    for (const c of el.toArray()) {
+      if (c instanceof Y.XmlText) texts.push(c);
+      else if (c instanceof Y.XmlElement) walk(c);
+    }
+  };
+  walk(fake.getXmlFragment(FRAGMENT));
+  const text = texts[0]!;
+  /** The struct block of one client (an update of one client, without its client count and delete set). */
+  const blockOf = (change: () => void) => {
+    const before = Y.encodeStateVector(fake);
+    fake.transact(change);
+    const update = Y.encodeStateAsUpdate(fake, before);
+    const ds = Y.encodeStateAsUpdate(fake, Y.encodeStateVector(fake)).slice(1); // [0 clients][delete set]
+    return { block: update.slice(1, update.length - ds.length), ds };
+  };
+  const filler = blockOf(() => text.insert(text.length, '.'));
+  const targets = blockOf(() => {
+    text.insert(1, 'abc');
+    text.delete(1, 3);
+  });
+  fake.destroy();
+  const blocks = order === 'targets-last' ? [filler.block, targets.block] : [targets.block, filler.block];
+  const out = new Uint8Array(1 + blocks[0]!.length + blocks[1]!.length + targets.ds.length);
+  out[0] = 2; // two client blocks (both the room's)
+  out.set(blocks[0]!, 1);
+  out.set(blocks[1]!, 1 + blocks[0]!.length);
+  out.set(targets.ds, 1 + blocks[0]!.length + blocks[1]!.length);
+  return out;
+}

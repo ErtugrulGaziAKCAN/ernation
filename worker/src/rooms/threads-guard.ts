@@ -1,4 +1,5 @@
 import { THREADS_MAP } from '@ernation/shared';
+import * as decoding from 'lib0/decoding';
 import * as Y from 'yjs';
 
 // The page room is the only writer of the `threads` map (F2): comment threads change through
@@ -23,8 +24,8 @@ type Root = string | typeof GONE | typeof UNKNOWN;
  *   document or the update itself (its parent is a root name, a parent item, or for a map entry
  *   or list item the neighbour it was inserted next to, `origin` / `rightOrigin`, which shares
  *   its parent);
- * - for any client, structs that do not continue from the clock the room holds without a gap
- *   (Yjs would park them as pending);
+ * - a client listed in two blocks (Yjs keeps only the last one), or structs of a client that do
+ *   not continue from the clock the room holds without a gap (Yjs would park them as pending);
  * - a deletion of an item under `threads` that is not deleted yet, or of clocks past the room's
  *   state that the update's gap-free run of that client does not bring.
  * Items and deletions the room already holds pass (a sync step 2 after a reconnect repeats them).
@@ -37,12 +38,16 @@ export function threadsWriteRefused(doc: Y.Doc, update: Uint8Array): boolean {
   // Per client, the update's structs must continue from the clock the room holds, with no gap
   // (Yjs would park anything past a gap as pending, and whatever the room later writes at the
   // missing clocks would complete it). `runEnd`: where that gap-free run ends.
+  // A V1 update starts with its number of client blocks. Yjs keeps only the last block of a client
+  // listed twice and would park the rest, while the structs read here merge both: a block count
+  // other than the number of clients the structs name is refused (no honest encoder repeats a client).
   const byClient = new Map<number, Struct[]>();
   for (const s of structs as Struct[]) {
     let list = byClient.get(s.id.client);
     if (!list) byClient.set(s.id.client, (list = []));
     list.push(s);
   }
+  if (decoding.readVarUint(decoding.createDecoder(update)) !== byClient.size) return true;
   const runEnd = new Map<number, number>();
   const fresh = new Map<number, Y.Item[]>();
   for (const [client, list] of byClient) {

@@ -11,7 +11,7 @@ import { purgeTrash } from '../src/pages/write';
 import type { PageRoom } from '../src/rooms/page-room';
 import { dbHelpers, ops, pid, rows } from './db-helpers';
 import { bootstrapOwner, createTeamspace, insertPage, mintToken, newUser, NOT_FOUND, send, sha256Hex, type Who } from './helpers';
-import { connectRoom, deletionUpdate, forgedChildUpdate, gapUpdate, until, updateMessage } from './room-client';
+import { connectRoom, deletionUpdate, duplicateClientUpdate, forgedChildUpdate, gapUpdate, until, updateMessage } from './room-client';
 
 // Comment threads (Plan 6 Task 3): REST → PageRoom.threadOp, which writes D1 (comment_threads,
 // comments, notifications) first and then the room's `threads` map; the room is the map's only
@@ -452,21 +452,63 @@ describe('the room is the only writer of threads (F2, fix round 1)', () => {
     expect(whole.comments[0].body[0].content[0].text).toBe('Bütün kalmalı');
     expect((await roomDoc(page)).pending).toEqual([null, null]);
     // A reload applies the stored state: nothing parked, the thread as D1 has it.
-    const reloaded = await runInDurableObject(roomOf(page), async (inst: PageRoom, ctx) => {
-      await inst.onSave();
-      const chunks = ctx.storage.sql.exec<{ data: ArrayBuffer }>('SELECT data FROM ydoc ORDER BY i').toArray();
-      const state = new Uint8Array(chunks.reduce((n, c) => n + c.data.byteLength, 0));
-      let at = 0;
-      for (const c of chunks) {
-        state.set(new Uint8Array(c.data), at);
-        at += c.data.byteLength;
-      }
-      const doc = new Y.Doc();
-      Y.applyUpdate(doc, state);
-      return { thread: doc.getMap(THREADS_MAP).toJSON()[t.id], pending: [doc.store.pendingStructs, doc.store.pendingDs] };
-    });
-    expect(reloaded).toEqual({ thread: whole, pending: [null, null] });
+    expect(await reloadedThread(page, t.id)).toEqual({ thread: whole, pending: [null, null] });
     for (const c of [honest, late]) c.close();
+  });
+
+  for (const order of ['targets-last', 'filler-last'] as const) {
+    it(`the room's client listed twice (${order}) is refused (4400); the next thread stays whole, also after a reload, and writers keep writing`, async () => {
+      const page = await pageFor([[ali, 'comment'], [bea, 'edit_content'], [dan, 'edit_content']]);
+      expect((await send('PUT', `/api/pages/${page}/content`, dan, { mode: 'replace', blocks: [para('Gövde metni')] })).status).toBe(200);
+      await created(ali, page);
+      const attacker = await connectRoom(page, { cookie: bea.cookie });
+      await attacker.synced;
+      const { R, state } = await roomDoc(page);
+      attacker.sendRaw(updateMessage(duplicateClientUpdate(state, R, order)));
+      await until(() => attacker.closed !== null, 3000, 'the attacker\'s close');
+      expect(attacker.closed!.code).toBe(4400);
+      const t = await created(ali, page, { content: body(text('Silinmemeli')) });
+      const whole = (await mapOf(page))[t.id];
+      const honest = await connectRoom(page, { cookie: dan.cookie });
+      await honest.synced;
+      await typeOver(honest, 'yazıyorum');
+      const late = await connectRoom(page, { cookie: dan.cookie });
+      await late.synced;
+      await typeOver(late, 'sonradan gelen');
+      expect([honest.closed, late.closed]).toEqual([null, null]);
+      expect((await mapOf(page))[t.id]).toEqual(whole);
+      expect((await roomDoc(page)).pending).toEqual([null, null]);
+      expect(await reloadedThread(page, t.id)).toEqual({ thread: whole, pending: [null, null] });
+      for (const c of [honest, late]) c.close();
+    });
+  }
+
+  it('backstop: a writer update after which anything is pending (a decoder mismatch, simulated) is cleared and its socket refused (4400)', async () => {
+    const page = await pageFor([[ali, 'comment'], [bea, 'edit_content'], [dan, 'edit_content']]);
+    expect((await send('PUT', `/api/pages/${page}/content`, dan, { mode: 'replace', blocks: [para('Gövde metni')] })).status).toBe(200);
+    await created(ali, page);
+    const sender = await connectRoom(page, { cookie: bea.cookie });
+    await sender.synced;
+    // What a guard-passing update that Yjs parks would leave: a pending deletion of the room's next clocks.
+    await runInDurableObject(roomOf(page), (inst: PageRoom) => {
+      const R = inst.document.clientID;
+      Y.applyUpdate(inst.document, deletionUpdate(R, Y.getState(inst.document.store, R), 3));
+      expect(inst.document.store.pendingDs).not.toBeNull();
+    });
+    await typeOver(sender, 'sıradan yazı');
+    await until(() => sender.closed !== null, 3000, 'the sender\'s close');
+    expect(sender.closed!.code).toBe(4400);
+    expect((await roomDoc(page)).pending).toEqual([null, null]);
+    // The parked deletion never reaches the next thread; honest writers go on.
+    const t = await created(ali, page, { content: body(text('Duruyor')) });
+    const whole = (await mapOf(page))[t.id];
+    const honest = await connectRoom(page, { cookie: dan.cookie });
+    await honest.synced;
+    await typeOver(honest, 'devam');
+    await typeOver(honest, 'bir daha');
+    expect(honest.closed).toBeNull();
+    expect((await mapOf(page))[t.id]).toEqual(whole);
+    honest.close();
   });
 
   it('a stored state with something pending is cleaned when the room loads; writers are not locked out', async () => {
@@ -826,5 +868,22 @@ async function fillTo(page: string, bytes: number): Promise<number> {
       if (bytes - now > overhead) add(bytes - now - overhead);
     });
     return size();
+  });
+}
+
+/** Thread `id` in a document rebuilt from the room's stored state (what a reload applies), and what it leaves pending. */
+async function reloadedThread(page: string, id: string) {
+  return runInDurableObject(roomOf(page), async (inst: PageRoom, ctx) => {
+    await inst.onSave();
+    const chunks = ctx.storage.sql.exec<{ data: ArrayBuffer }>('SELECT data FROM ydoc ORDER BY i').toArray();
+    const state = new Uint8Array(chunks.reduce((n, c) => n + c.data.byteLength, 0));
+    let at = 0;
+    for (const c of chunks) {
+      state.set(new Uint8Array(c.data), at);
+      at += c.data.byteLength;
+    }
+    const doc = new Y.Doc();
+    Y.applyUpdate(doc, state);
+    return { thread: doc.getMap(THREADS_MAP).toJSON()[id], pending: [doc.store.pendingStructs, doc.store.pendingDs] };
   });
 }

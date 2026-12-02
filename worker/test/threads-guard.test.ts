@@ -2,7 +2,7 @@ import { FRAGMENT, THREADS_MAP, threadToY, writeBlocks, type Block, type ThreadD
 import { describe, expect, it } from 'vitest';
 import * as Y from 'yjs';
 import { clearPending, threadsWriteRefused } from '../src/rooms/threads-guard';
-import { deletionUpdate, forgedChildUpdate, gapUpdate } from './room-client';
+import { deletionUpdate, duplicateClientUpdate, forgedChildUpdate, gapUpdate } from './room-client';
 
 // F2: the page room is the only writer of the `threads` map. A socket update that adds, changes
 // or deletes anything under it is refused; body edits and repeats of what the room holds pass.
@@ -200,6 +200,47 @@ describe('threadsWriteRefused', () => {
     expect([room.store.pendingStructs, room.store.pendingDs]).toEqual([null, null]);
   });
 
+  it('variant D: the room\'s client listed twice is refused; let in, Yjs keeps one block and parks the rest (a forged delete, or a lock)', () => {
+    for (const order of ['targets-last', 'filler-last'] as const) {
+      const { room, client } = setup();
+      const R = room.clientID;
+      const forged = duplicateClientUpdate(Y.encodeStateAsUpdate(room), R, order);
+      expect(threadsWriteRefused(room, forged), order).toBe(true);
+
+      // On a copy that applies it, Yjs parks what the guard used to see as one gap-free run.
+      const copy = new Y.Doc();
+      Y.applyUpdate(copy, Y.encodeStateAsUpdate(room));
+      copy.clientID = R;
+      Y.applyUpdate(copy, forged);
+      expect(copy.store.pendingDs, order).not.toBeNull();
+      copy.transact(() => threadsOf(copy).set('t2', threadToY(thread('t2', ['c9']))), SERVER);
+      const intact = JSON.stringify(threadsOf(copy).get('t2')!.toJSON());
+      // A writer who syncs now carries the parked deletion back: refused (the lock).
+      const victim = new Y.Doc();
+      Y.applyUpdate(victim, Y.encodeStateAsUpdate(copy));
+      expect(threadsWriteRefused(copy, Y.encodeStateAsUpdate(victim)), order).toBe(true);
+      if (order === 'targets-last') {
+        // The next honest update makes Yjs apply the parked deletion: the thread is wiped.
+        const next = new Y.Doc();
+        Y.applyUpdate(next, Y.encodeStateAsUpdate(room));
+        Y.applyUpdate(copy, updateOf(next, () => (((next.getXmlFragment(FRAGMENT).get(0) as Y.XmlElement).get(0) as Y.XmlElement).get(0) as Y.XmlElement)
+          .insert(0, [new Y.XmlText('dürüst')])));
+        expect(JSON.stringify(threadsOf(copy).get('t2')?.toJSON() ?? null), order).not.toBe(intact);
+      }
+
+      // The room refused it: its next thread stays whole; honest incremental and full updates pass.
+      room.transact(() => threadsOf(room).set('t2', threadToY(thread('t2', ['c9']))), SERVER);
+      Y.applyUpdate(client, Y.encodeStateAsUpdate(room, Y.encodeStateVector(client)));
+      const typing = updateOf(client, () => (((client.getXmlFragment(FRAGMENT).get(0) as Y.XmlElement).get(0) as Y.XmlElement).get(0) as Y.XmlElement)
+        .insert(0, [new Y.XmlText('dürüst')]));
+      expect(threadsWriteRefused(room, typing), order).toBe(false);
+      Y.applyUpdate(room, typing);
+      expect(threadsWriteRefused(room, Y.encodeStateAsUpdate(client)), order).toBe(false);
+      expect(JSON.stringify(threadsOf(room).get('t2')!.toJSON()), order).toBe(intact);
+      expect([room.store.pendingStructs, room.store.pendingDs], order).toEqual([null, null]);
+    }
+  });
+
   it('clearPending drops what a stored state left pending, so clients synced from it write again', () => {
     const { room, client } = setup();
     const R = room.clientID;
@@ -264,6 +305,7 @@ describe('honest editing never trips the guard (a seeded simulation)', () => {
         const step2 = Y.encodeStateAsUpdate(c.doc, Y.encodeStateVector(room));
         expect(threadsWriteRefused(room, step2), `seed ${seed}: a sync step 2`).toBe(false);
         Y.applyUpdate(room, step2, c);
+        expect([room.store.pendingStructs, room.store.pendingDs], `seed ${seed}: pending after a sync step 2`).toEqual([null, null]);
         c.online = true;
       };
       const listen = (c: Client) => c.doc.on('update', (u: Uint8Array, origin: unknown) => {
@@ -302,6 +344,8 @@ describe('honest editing never trips the guard (a seeded simulation)', () => {
           if (u) {
             expect(threadsWriteRefused(room, u), `seed ${seed}, step ${step}: an update`).toBe(false);
             Y.applyUpdate(room, u, c);
+            // The room's post-apply backstop would refuse the socket if anything were left pending.
+            expect([room.store.pendingStructs, room.store.pendingDs], `seed ${seed}, step ${step}: pending`).toEqual([null, null]);
             delivered++;
           }
           const back = c.in.shift();
