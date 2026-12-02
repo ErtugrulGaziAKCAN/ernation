@@ -136,6 +136,36 @@ describe('importMarkdownParts', () => {
   });
 });
 
+describe('importMarkdownParts: adjacent tables and hidden schemes (re-review N1, N2)', () => {
+  const uuid = () => crypto.randomUUID();
+  const table = (tag: string, rows: number) => [`| ${tag} | b |`, '| --- | --- |', ...Array.from({ length: rows }, (_, i) => `| ${tag}${i} | ${'z'.repeat(40)} |`)].join('\n');
+
+  it('two tables separated by a blank line stay two, in a file that is split and in one that is not', () => {
+    const md = [table('a', 50), '', table('c', 50), '', 'Sonra | çizgi'].join('\n');
+    const whole = markdownToBlocks(md, uuid);
+    expect(whole.map((x) => x.type)).toEqual(['table', 'table', 'paragraph']);
+    for (const cap of [200_000, md.indexOf('| c0 |') + 10]) {
+      const parts = importMarkdownParts(md, cap);
+      expect(parts.length, String(cap)).toBe(cap === 200_000 ? 1 : 2);
+      expect(stripIds(parts.flatMap((p) => markdownToBlocks(p, uuid))), String(cap)).toEqual(stripIds(whole));
+    }
+  });
+
+  it('java\\tscript:, a leading U+0001, &#x09; and VBScript links lose their link; C:\\ paths and other schemes stay', () => {
+    const link = (href: string, text: string) => ({ type: 'link' as const, href, content: [{ type: 'text' as const, text, styles: {} }] });
+    const para = { id: 'p', type: 'paragraph' as const, props: {}, children: [], content: [
+      link('java\tscript:alert(1)', 'sekme'), link('\u0001javascript:alert(1)', 'kontrol'), link(' JavaScript:alert(1)', 'büyük'),
+      link('vbscript:msgbox(1)', 'vb'), link('C:\\dosya.md', 'yol'), link('ftp://ornek.test/a', 'ftp'),
+    ] };
+    const md = `${blocksToMarkdown([para])}\n[varlık](java&#x09;script:alert(1))`;
+    const blocks = importMarkdownParts(md, 200_000).flatMap((p) => markdownToBlocks(p, uuid));
+    const links = blocks.flatMap((x) => (Array.isArray(x.content) ? x.content : [])).filter((i) => i.type === 'link');
+    expect(links.map((l) => (l as { href: string }).href)).toEqual(['C:\\dosya.md', 'ftp://ornek.test/a']);
+    const text = blocks.map((x) => (Array.isArray(x.content) ? x.content : []).map((i) => (i.type === 'text' ? i.text : i.type === 'link' ? i.content.map((c) => c.text).join('') : '')).join('')).join('|');
+    for (const word of ['sekme', 'kontrol', 'büyük', 'vb', 'varlık']) expect(text).toContain(word);
+  });
+});
+
 describe('MARKDOWN_IMPORT_MAX_BYTES', () => {
   it(`MARKDOWN_IMPORT_MAX_BYTES (${MARKDOWN_IMPORT_MAX_BYTES}) is the largest dense file, to 10 KB, whose blocks fit one page`, () => {
     expect(MARKDOWN_IMPORT_MAX_BYTES % 10_240).toBe(0);

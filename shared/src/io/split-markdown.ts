@@ -54,10 +54,14 @@ export function splitMarkdown(md: string, max: number): string[] {
   return parts;
 }
 
-/** Link and media address schemes an imported file keeps; any other (javascript:, data:, …) is dropped. */
-const SAFE_SCHEME = /^(https?|mailto|tel):/i;
-const HAS_SCHEME = /^[a-z][a-z0-9+.-]*:/i;
-const unsafe = (url: string) => HAS_SCHEME.test(url.trim()) && !SAFE_SCHEME.test(url.trim());
+/**
+ * A link or media address that would run or embed code: `javascript:`, `vbscript:` or `data:`.
+ * Checked as a browser reads the address (re-review N2): ASCII whitespace and control characters
+ * (U+0000–U+0020: tabs, line breaks, spaces) are removed first, and case is folded, so
+ * `java\tscript:` or a leading U+0001 cannot hide the scheme. Relative paths, `C:\…` and any other
+ * scheme stay as written.
+ */
+const unsafe = (url: string) => /^(javascript|vbscript|data):/.test(url.replace(/[\u0000-\u0020]/g, '').toLowerCase());
 
 /** Inline content with unsafe links turned into their plain text. */
 function safeInline(items: InlineContent[]): InlineContent[] {
@@ -82,8 +86,8 @@ function safeBlock(b: Block): Block {
  * read into blocks first, as the server reads it (space-indented children, `~~~` fences, longer
  * fence closers), then written back as ErNation markdown (tab children, backtick fences), so
  * splitMarkdown's cut points, which know only that form, can never fall inside a child or a fence.
- * The parts read back as the file's own blocks. Links and media addresses with a scheme other than
- * http, https, mailto or tel are dropped on the way (a link keeps its text).
+ * The parts read back as the file's own blocks. Links and media addresses with a `javascript:`,
+ * `vbscript:` or `data:` scheme are dropped on the way (a link keeps its text).
  */
 export function importMarkdownParts(md: string, max: number): string[] {
   const blocks = markdownToBlocks(md, () => crypto.randomUUID()).map(safeBlock);
