@@ -290,3 +290,61 @@ describe('tree sync', () => {
     h.sync.stop();
   });
 });
+
+describe('the Inbox sequence and the desktop shell (Plan 6 Task 7, P6-R3)', () => {
+  it('hands the inbox number of every changes answer to onInbox, also when seq has not moved', async () => {
+    const seen: number[] = [];
+    let inbox = 3;
+    const h = harness({ fetchChanges: vi.fn(async (since: number) => ({ ...noChanges(since), inbox })), onInbox: (n) => seen.push(n) });
+    h.sync.start();
+    await flush();
+    await vi.advanceTimersByTimeAsync(FOCUSED_MS);
+    inbox = 4;
+    await vi.advanceTimersByTimeAsync(FOCUSED_MS);
+    expect(seen).toEqual([3, 4]);
+    // Nothing else changed: no tree read past the first.
+    expect(h.trees).toHaveLength(1);
+    h.sync.stop();
+  });
+
+  it('in the desktop shell a hidden window polls every 60 s; on the web a hidden window does not poll', async () => {
+    const web = harness({}, 'hidden');
+    web.sync.start();
+    await flush();
+    await vi.advanceTimersByTimeAsync(BLURRED_MS * 3);
+    expect(web.deps.fetchChanges).not.toHaveBeenCalled();
+    web.sync.stop();
+
+    const desktop = harness({ desktop: true }, 'focused');
+    desktop.sync.start();
+    await flush();
+    desktop.set('hidden');
+    await vi.advanceTimersByTimeAsync(BLURRED_MS - 1);
+    expect(desktop.deps.fetchChanges).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(desktop.deps.fetchChanges).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(BLURRED_MS);
+    expect(desktop.deps.fetchChanges).toHaveBeenCalledTimes(2);
+    desktop.sync.stop();
+  });
+
+  it('a trash, restore, move or access change and an own masking write tell onMasking; a title change and an own plain write do not (review I1, N4)', async () => {
+    const answers: Changes[] = [];
+    const fetchChanges = vi.fn(async (since: number) => answers.shift() ?? noChanges(since));
+    let masked = 0;
+    const h = harness({ fetchChanges, fetchTree: vi.fn(async () => tree(10)), onMasking: () => masked++ });
+    h.sync.start();
+    await flush();
+    answers.push({ epoch: 'e1', seq: 11, more: false, changes: [{ seq: 11, page_id: 'p', kind: 'update' }] });
+    await vi.advanceTimersByTimeAsync(FOCUSED_MS);
+    expect(masked).toBe(0);
+    answers.push({ epoch: 'e1', seq: 12, more: false, changes: [{ seq: 12, page_id: 'p', kind: 'acl' }] });
+    await vi.advanceTimersByTimeAsync(FOCUSED_MS);
+    expect(masked).toBe(1);
+    await h.sync.refresh(); // a create, rename or favorite
+    expect(masked).toBe(1);
+    await h.sync.refresh({ masking: true }); // a trash, share, move or membership change
+    expect(masked).toBe(2);
+    h.sync.stop();
+  });
+});

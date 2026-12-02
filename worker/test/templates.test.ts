@@ -599,8 +599,46 @@ describe('sharing, rights and sessions', () => {
     expect((await made(db, { template: tpl }, bea)).title).toBe('Ortak');
   });
 
-  // F20: Task 6's assignment notifications are not in this branch's base; the test lands with them.
-  it.todo('createFromTemplate with Sorumlu = the member notifies the member (assigned); Sorumlu = @me notifies nobody (the actor); writeTemplateValues notifies nobody');
+  it('createFromTemplate with Sorumlu = the member notifies the member (assigned); Sorumlu = @me notifies nobody (the actor); writeTemplateValues notifies nobody', async () => {
+    const { id: db, schema } = await newDb('Atamalı şablon', [{ name: 'Sorumlu', type: 'people' }], [[bea, 'edit_content']]);
+    const sorumlu = pid(schema, 'Sorumlu');
+    const assigned = async (who: Who) =>
+      (await e.DB.prepare(`SELECT page_id, actor_id, property_id, snippet FROM notifications WHERE user_id = ?1 AND kind = 'assigned' ORDER BY created_at`).bind(who.id).all<any>()).results;
+    const beaBefore = (await assigned(bea)).length;
+    const aliBefore = (await assigned(ali)).length;
+    const tpl = await newTemplate(db, { title: 'Bea için' });
+    // Writing the template's own values (writeTemplateValues) notifies nobody.
+    await setValues(tpl, { [sorumlu]: [bea.id] });
+    expect(await assigned(bea)).toHaveLength(beaBefore);
+    const row = await made(db, { template: tpl });
+    const mine = (await assigned(bea)).slice(beaBefore);
+    expect(mine).toEqual([{ page_id: row.id, actor_id: ali.id, property_id: sorumlu, snippet: 'Bea için' }]);
+    // "Ben" (@me) resolves to the person who uses the template: the actor, never notified.
+    const me = await newTemplate(db, { title: 'Benim' });
+    await setValues(me, { [sorumlu]: [TEMPLATE_ME] });
+    const own = await made(db, { template: me });
+    expect(own.values[sorumlu]).toEqual([ali.id]);
+    expect(await assigned(ali)).toHaveLength(aliBefore);
+  });
+});
+
+describe('applyTemplate notifies like createFromTemplate (P6-R72 I1)', () => {
+  it('applying a template to an empty row tells the member it assigns; @me and a notify-none property tell nobody; its body mentions notify nobody', async () => {
+    const { id: db, schema } = await newDb('Uygulanan şablon', [{ name: 'Sorumlu', type: 'people' }, { name: 'Gözlemci', type: 'people' }], [[bea, 'edit_content'], [can, 'view']]);
+    const sorumlu = pid(schema, 'Sorumlu');
+    const gozlemci = pid(schema, 'Gözlemci');
+    expect((await send('PATCH', `/api/databases/${db}/schema`, ali, { ops: [{ op: 'update', id: gozlemci, config: { notify: 'none' } }] })).status).toBe(200);
+    const tpl = await newTemplate(db, { title: 'Atayan' });
+    await setValues(tpl, { [sorumlu]: [bea.id, TEMPLATE_ME], [gozlemci]: [can.id] });
+    await body(tpl, `Hazırlayan <mention-user id="${can.id}">Can</mention-user>`);
+    const [row] = await rows(db, [{ title: '' }]);
+    const notices = (page: string) => e.DB.prepare('SELECT user_id, kind, actor_id, property_id FROM notifications WHERE page_id = ?1 ORDER BY user_id').bind(page).all<any>().then((r) => r.results);
+    const res = await send('POST', `/api/pages/${row!.id}/apply-template`, ali, { template: tpl, tz: TZ });
+    expect(res.status, await res.clone().text()).toBe(200);
+    expect([...(await json(res)).row.values[sorumlu]].sort()).toEqual([bea.id, ali.id].sort());
+    // Bea (assigned); not Ali (@me, the actor), not Can (Gözlemci notifies none; the body's mention is template content).
+    expect(await notices(row!.id)).toEqual([{ user_id: bea.id, kind: 'assigned', actor_id: ali.id, property_id: sorumlu }]);
+  });
 });
 
 describe('fix round 1 (P6-R65)', () => {

@@ -341,7 +341,7 @@ export async function moveBlockTo(editor: AnyEditor, id: string, dest: { id: str
       failToast(e);
       return;
     }
-    void refreshTree();
+    void refreshTree({ masking: true });
     const done = markSubpageLeaving(pageId);
     try {
       deleteBlock(editor, id);
@@ -510,11 +510,11 @@ export async function insertChildPage(editor: AnyEditor, blockId: string, opts: 
     } catch (e) {
       failToast(e);
       await api.trashPage(page.id).catch(() => undefined);
-      void refreshTree();
+      void refreshTree({ masking: true });
       return null;
     }
   }
-  void refreshTree();
+  void refreshTree({ masking: true });
   const subpage = { type: 'subpage', props: { pageId: page.id, label: page.title } };
   const now = editor.getBlock(blockId) as Block | undefined;
   const empty = !!now && Array.isArray(now.content) && now.content.length === 0 && now.children.length === 0;

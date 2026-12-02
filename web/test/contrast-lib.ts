@@ -218,6 +218,20 @@ add('template banner "Geri dön": text on gray-bg', 'text', 'gray-bg', TEXT);
 add('empty row templates heading: text-tertiary on bg', 'text-tertiary', 'bg', TEXT);
 add('empty row template: text-secondary on bg', 'text-secondary', 'bg', TEXT);
 add('empty row template hovered: text on bg-hover', 'text', 'bg-hover', TEXT);
+// The Inbox panel (Plan 6 Task 7): its rows on the menu surface, resting and hovered (the hover
+// is bg-hover over menu-bg); the unread dot (on the resting row only: a hovered or focused row
+// shows its actions there instead) and the "Yalnız okunmamış" switch are UI parts; the reply box
+// is an input.
+for (const [n, l] of [['menu-bg', ['menu-bg']], ['bg-hover over menu-bg', ['menu-bg', 'bg-hover']]] as const) {
+  add(`inbox line: text on ${n}`, 'text', [...l], TEXT);
+  add(`inbox snippet and tabs: text-secondary on ${n}`, 'text-secondary', [...l], TEXT);
+  add(`inbox time and parent title: text-tertiary on ${n}`, 'text-tertiary', [...l], TEXT);
+}
+add('inbox unread dot: accent on menu-bg', 'accent', 'menu-bg', LARGE);
+add('inbox reply box: text on input-bg', 'text', 'input-bg', TEXT);
+add('inbox reply placeholder: text-tertiary on input-bg', 'text-tertiary', 'input-bg', LARGE);
+add('inbox switch on: accent vs menu-bg', 'accent', 'menu-bg', LARGE);
+add('inbox switch off track: switch-off vs menu-bg', 'switch-off', 'menu-bg', LARGE);
 // Quick find (Plan 6 Task 2): the box and its placeholder, the filter buttons (off, on, hovered),
 // a result's title, path, snippet, "Alan değeri" tag and date on the window and on the selected
 // row, "Daha fazla", the truncation hint and the key hint; the date panel's pressed choice.

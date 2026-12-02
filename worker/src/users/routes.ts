@@ -4,6 +4,7 @@ import { addToDefaultTeamspaces } from '../acl/teamspaces';
 import { cleanName, fail, jsonBody, requireJson, ROLES, type Role } from '../auth/http';
 import { isAgent, requireUser } from '../auth/session';
 import { bumpSeq, changeRows } from '../changes';
+import { INBOX_KINDS } from '../inbox/inbox';
 import type { AppEnv } from '../env';
 
 // People (Task 12 read-only list, Task 13 settings):
@@ -83,12 +84,21 @@ const MAX_BODY = 1024;
 const MAX_PREFS = 1024;
 const MAX_AVATAR = 16;
 const FIELDS = ['role', 'disabled', 'name', 'avatar', 'prefs'];
-const PREF_VALUES: Record<string, readonly string[] | 'tz'> = {
+const PREF_VALUES: Record<string, readonly string[] | 'tz' | 'kinds'> = {
   theme: ['light', 'dark', 'system'],
   week_start: ['monday', 'sunday'],
   time_zone: 'tz',
   lang: ['tr', 'en'],
+  // The Inbox kinds the person does not want listed or counted (Plan 6 Task 7, F33): a
+  // comma-separated list of notification kinds ("mention,assigned"), each once.
+  inbox_hidden: 'kinds',
 };
+
+/** A non-empty comma-separated list of notification kinds, none repeated. */
+function validKinds(v: string): boolean {
+  const kinds = v.split(',');
+  return new Set(kinds).size === kinds.length && kinds.every((k) => (INBOX_KINDS as readonly string[]).includes(k));
+}
 
 /** An emoji avatar (exactly one emoji grapheme), null for initials, or a 400. */
 function parseAvatar(v: unknown): string | null {
@@ -124,7 +134,7 @@ function parsePrefs(v: unknown): string {
     if (!allowed) fail(400, 'invalid_prefs');
     if (val === null) out[k] = null;
     else if (typeof val !== 'string') fail(400, 'invalid_prefs');
-    else if (allowed === 'tz' ? !validTimeZone(val) : !allowed.includes(val)) fail(400, k === 'time_zone' ? 'invalid_time_zone' : 'invalid_prefs');
+    else if (allowed === 'tz' ? !validTimeZone(val) : allowed === 'kinds' ? !validKinds(val) : !allowed.includes(val)) fail(400, k === 'time_zone' ? 'invalid_time_zone' : 'invalid_prefs');
     else out[k] = val;
   }
   return JSON.stringify(out);

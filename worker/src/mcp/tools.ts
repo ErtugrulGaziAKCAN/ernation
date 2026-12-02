@@ -2,6 +2,7 @@ import {
   foldCase,
   MAX_MARKDOWN_CHARS,
   pageIdOf,
+  peopleNotify,
   PROPERTY_TYPES,
   randomId,
   ROLLUP_FUNCTIONS,
@@ -341,6 +342,8 @@ function agentProperties(d: Described): Record<string, unknown>[] {
         break;
       case 'people':
         if (p.config.limit === 1) out.limit = 1;
+        // Who an added person is told by (F44): all, users or none; a schema without it reads all.
+        out.notify = peopleNotify(p.config);
         break;
       case 'formula':
         out.expression = p.config.expression;

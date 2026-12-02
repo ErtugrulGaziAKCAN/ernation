@@ -14,7 +14,7 @@ import { useLocale, useT } from '../i18n';
 import { currentUser } from '../me';
 import { HistoryPanel } from '../history/HistoryPanel';
 import { createHistoryStorage } from '../history/storage';
-import { applyMeta, clearRoomView, closeHistory, historyAllowed, loadPage, setRoomView, useHistoryOpen, usePageState } from '../page/page-state';
+import { applyRoomMeta, clearRoomView, closeHistory, historyAllowed, loadPage, setRoomView, useHistoryOpen, usePageState } from '../page/page-state';
 import { refreshTree } from '../shell/tree-store';
 import { useResolvedTheme } from '../theme';
 import { avatarColor } from '../ui/avatar-model';
@@ -114,7 +114,7 @@ export default function PageEditor({ page, editable }: { page: TreePage; detail:
       else if (msg.type === 'fits') setRoomView(page.id, { tooLarge: false });
       else if (msg.type === 'meta') {
         const { type: _type, ...meta } = msg;
-        applyMeta(page.id, meta);
+        applyRoomMeta(page.id, meta);
       }
     });
     setRoom(r);

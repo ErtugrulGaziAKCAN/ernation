@@ -5,7 +5,7 @@ import {
 } from '@ernation/shared';
 import * as Y from 'yjs';
 import { UUID } from '../auth/http';
-import { mentionsListableSql, notifyCommentSql } from './notify';
+import { mentionsListableSql, notifyCommentSql, notifyEditSql } from './notify';
 
 // The page room's thread writes (PageRoom.threadOp, spec §3, F2, F23). A REST call becomes one op,
 // run in the room's write queue:
@@ -395,10 +395,14 @@ async function run(room: ThreadRoom, op: ThreadOp, by: ThreadActor, now: number)
       const commentId = uuidOr(op.comment_id, 404, 'comment_not_found');
       const body = bodyOf(op.body, false);
       const yc = yComment(commentId);
+      // Who the body mentioned before the edit (P6-R74: only new mentions notify), when the map holds it.
+      let before: string[] | null = null;
       if (yc) {
         if (yc.get('userId') !== by.id) refuse(403, 'forbidden');
         if (yc.get('deletedAt') !== undefined) refuse(404, 'comment_not_found');
         checkBudget(doc, body.json.length - JSON.stringify(yc.get('body') ?? null).length);
+        const prev = validateCommentBody(yc.get('body'), { allowEmpty: true });
+        before = prev.ok ? (prev as Extract<typeof prev, { ok: true }>).mentions : null;
       }
       params[2] = commentId;
       params[4] = JSON.stringify(body.mentions);
@@ -411,6 +415,8 @@ async function run(room: ThreadRoom, op: ThreadOp, by: ThreadActor, now: number)
           // The Inbox shows what the comment says now, not what an edit took out.
           s(`UPDATE notifications SET snippet = substr(?8, 1, 200) WHERE page_id = ?1 AND comment_id = ?3 AND ${ok}`),
           s(`UPDATE comments SET body = ?7, body_text = ?8, edited_at = ?6 WHERE id = ?3 AND ${ok}`),
+          // People the edit newly mentions are told (P6-R74), only when this batch wrote it.
+          ...notifyEditSql(db, { pageId, threadId, commentId, actor: by.id, mentions: body.mentions, before, snippet: body.text, now }, body.json),
         ],
         held: (st, wrote) => {
           const c = st?.comments.find((x) => x.id === commentId);

@@ -20,7 +20,10 @@ import * as Y from 'yjs';
 
 export type RoomStatus = 'connecting' | 'synced' | 'reconnecting';
 export type PageFont = 'default' | 'serif' | 'mono';
-export type PageMeta = { cover: string | null; locked: boolean; font: PageFont; small_text: boolean; full_width: boolean };
+/** `backlinks`: how the page shows them (Plan 6 Task 6, F39); absent from an older room's message. */
+export type PageMeta = { cover: string | null; locked: boolean; font: PageFont; small_text: boolean; full_width: boolean; backlinks?: BacklinksMode };
+export type BacklinksMode = 'expanded' | 'popover' | 'off';
+const BACKLINK_MODES: ReadonlySet<unknown> = new Set(['expanded', 'popover', 'off']);
 export type RoomMessage =
   | { type: 'readonly'; full?: true }
   | { type: 'writable' | 'too_large' | 'fits' }
@@ -135,7 +138,8 @@ export function parseRoomMessage(text: string): RoomMessage | null {
   const { cover, locked, font, small_text, full_width } = m;
   if ((cover !== null && typeof cover !== 'string') || typeof locked !== 'boolean' || typeof font !== 'string' || !FONTS.has(font)) return null;
   if (typeof small_text !== 'boolean' || typeof full_width !== 'boolean') return null;
-  return { type: 'meta', cover, locked, font: font as PageFont, small_text, full_width };
+  const backlinks = BACKLINK_MODES.has(m.backlinks) ? { backlinks: m.backlinks as BacklinksMode } : {};
+  return { type: 'meta', cover, locked, font: font as PageFont, small_text, full_width, ...backlinks };
 }
 
 export type Room = {

@@ -14,6 +14,8 @@ export default defineConfig({
           BOOTSTRAP_SECRET: 'test-bootstrap',
           GOOGLE_CLIENT_ID: 'test-client.apps.googleusercontent.test',
           GOOGLE_CLIENT_SECRET: 'fake-google-secret',
+          // The backfill starts only when a test asks (Workspace.kickBackfill / startBackfill).
+          BACKFILL_AUTOSTART: 'off',
         },
       },
     }),

@@ -8,7 +8,11 @@ import type { HistoryRow } from './history/storage';
 // this build does not know.
 
 export type Role = 'owner' | 'membership_admin' | 'member' | 'guest';
-export type Prefs = { theme?: 'light' | 'dark' | 'system'; week_start?: 'monday' | 'sunday'; time_zone?: string; lang?: 'tr' | 'en' };
+export type Prefs = {
+  theme?: 'light' | 'dark' | 'system'; week_start?: 'monday' | 'sunday'; time_zone?: string; lang?: 'tr' | 'en';
+  /** Inbox kinds left out of the list and the count: comma-separated notification kinds (Plan 6 Task 7, F33). */
+  inbox_hidden?: string;
+};
 /** The signed-in user; avatar, prefs and has_password come from GET /auth/me (sign-in answers leave them out). */
 export type User = { id: string; email: string; name: string; role: Role; avatar?: string | null; prefs?: Prefs; has_password?: boolean; has_google?: boolean; status?: 'active' | 'pending' };
 export type Level = 'none' | 'view' | 'comment' | 'edit_content' | 'edit' | 'full';
@@ -45,12 +49,51 @@ export type PageDetail = PageFull & {
   trashed_at: number | null;
   /** A database template's page (Plan 6 Task 8). */
   template?: boolean;
+  /**
+   * Backlinks (Plan 6 Task 6, F35): how the page shows them and, when shown, the visible count and
+   * the newest BACKLINKS_FIRST in the GET answer. A PATCH answers `{ mode }` only; `stale`: the
+   * count and list were not read (the mode changed from 'off' here), the list is loaded on show.
+   */
+  backlinks?: { mode: BacklinksMode; count?: number; first?: BacklinkPage[]; stale?: boolean };
   /** In the trash under a parent that is in the trash too, when the reader can see it (Plan 6 Task 13). */
   trashed_parent?: string;
 };
-export type PagePatch = { title?: string; icon?: string | null; cover?: string | null; locked?: boolean; font?: PageFont; small_text?: boolean; full_width?: boolean };
+export type BacklinksMode = 'expanded' | 'popover' | 'off';
+/** A page that links to the open one (GET /api/pages/:id/backlinks). */
+export type BacklinkPage = { id: string; title: string; icon: string | null; kind: 'page' | 'database' | 'row' };
+export type PagePatch = {
+  title?: string; icon?: string | null; cover?: string | null; locked?: boolean; font?: PageFont; small_text?: boolean; full_width?: boolean; backlinks?: BacklinksMode;
+};
 export type TrashPage = Omit<TreePage, 'position' | 'level'> & { trashed_at: number };
-export type Changes = { epoch: string; seq: number; more: boolean; changes: { seq: number; page_id: string; kind: string }[] };
+/** `inbox`: the caller's Inbox sequence (users.inbox_seq), in every answer; a rise means "refetch the Inbox" (Plan 6 Task 7). */
+export type Changes = { epoch: string; seq: number; more: boolean; inbox?: number; changes: { seq: number; page_id: string; kind: string }[] };
+export type InboxKind = 'mention' | 'comment' | 'reply' | 'assigned' | 'share';
+export type InboxView = 'inbox' | 'archive';
+/**
+ * One Inbox item (GET /api/inbox, Plan 6 Task 7): a notification of the caller on a page they can
+ * see now. `parent_id`/`parent_title` only when the reader can see the parent; `property_name` for
+ * an assignment; `resolved` and `can_reply` for comment kinds.
+ */
+export type InboxItem = {
+  id: string;
+  kind: InboxKind;
+  page: { id: string; title: string; icon: string | null; kind: 'page' | 'database' | 'row'; parent_id: string | null; parent_title: string | null };
+  thread_id: string | null;
+  comment_id: string | null;
+  block_id: string | null;
+  property_id: string | null;
+  property_name: string | null;
+  actor: { id: string; name: string; avatar: string | null };
+  snippet: string;
+  created_at: number;
+  read: boolean;
+  archived: boolean;
+  resolved: boolean;
+  can_reply: boolean;
+};
+export type InboxPage = { items: InboxItem[]; unread: number; next_cursor: string | null };
+/** A comment thread as the thread routes answer it (Plan 6 Task 3; Task 4 types it fully). */
+export type ThreadWire = { id: string; comments: { id: string; [key: string]: unknown }[]; [key: string]: unknown };
 export type ParentRef = { kind: 'teamspace' | 'private' | 'page'; id: string };
 /** undefined: at the end; null: first; an id: right after that sibling. */
 export type After = string | null | undefined;
@@ -390,6 +433,8 @@ export const api = {
   putContent: (id: string, body: { mode: 'replace' | 'append'; blocks?: unknown[]; markdown?: string }) =>
     request<{ edited_at: number }>('PUT', `/api/pages/${id}/content`, body),
   patchPage: (id: string, fields: PagePatch) => request<{ page: PageDetail }>('PATCH', `/api/pages/${id}`, fields).then((r) => r.page),
+  /** The pages linking to this one that the reader can see, newest first, at most 200 (Plan 6 Task 6). */
+  backlinks: (id: string) => request<{ pages: BacklinkPage[] }>('GET', `/api/pages/${id}/backlinks`).then((r) => r.pages),
   movePage: (id: string, parent: ParentRef, after?: After) =>
     request<{ page: PageFull }>('POST', `/api/pages/${id}/move`, after === undefined ? { parent } : { parent, after }).then((r) => r.page),
   /** A copy of the page right after it (body, sub-pages, child databases, files); `subpage_block: false` when the caller writes the parent's block itself. */
@@ -511,6 +556,29 @@ export const api = {
       request<{ ok: true }>('DELETE', `/api/linked-views/${id}?block=${encodeURIComponent(at.block)}&host=${encodeURIComponent(at.host)}`),
   },
   /** The first ~2 KB of each body the caller may read and the body's own edit time (≤ 50 ids; a page out of reach is absent): board and gallery card previews (Plan 5 Task 6, F12). */
+  /**
+   * The Inbox (Plan 6 Task 7; web session only): a page of items, the unread count (at most 100,
+   * the badge shows "99+" past 99), and marking items read / archived (only the caller's own).
+   */
+  inbox: {
+    list: (view: InboxView, unreadOnly: boolean, cursor?: string | null) =>
+      request<InboxPage>('GET', `/api/inbox?view=${view}&unread=${unreadOnly ? 1 : 0}${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ''}`),
+    count: () => request<{ unread: number }>('GET', '/api/inbox/count').then((r) => r.unread),
+    /** The newest unread items among the newest 300 unread rows (desktop notifications; no cursor). */
+    peek: () => request<InboxPage>('GET', '/api/inbox?view=inbox&unread=1&peek=1'),
+    /** Both answer the caller's new Inbox sequence (`inbox`). */
+    read: (body: { ids: string[]; read: boolean } | { all: true; read: true }) => request<{ ok: true; inbox: number }>('POST', '/api/inbox/read', body),
+    archive: (body: { ids: string[]; archived: boolean } | { scope: 'read' | 'all'; archived: true }) => request<{ ok: true; inbox: number }>('POST', '/api/inbox/archive', body),
+  },
+  /**
+   * The comment thread routes the Inbox uses (Plan 6 Task 3, `/api/pages/:id/threads`): a reply, a
+   * resolve, and the thread itself. Task 4's `api.threads` has the same methods (and the rest).
+   */
+  threads: {
+    add: (pageId: string, threadId: string, input: { id: string; comment: { body: unknown } }) => request<ThreadWire>('POST', `/api/pages/${pageId}/threads/${threadId}/comments`, input),
+    resolve: (pageId: string, threadId: string) => request<ThreadWire>('POST', `/api/pages/${pageId}/threads/${threadId}/resolve`),
+    get: (pageId: string, threadId: string) => request<{ thread: ThreadWire & { quote: string } }>('GET', `/api/pages/${pageId}/threads/${threadId}`).then((r) => r.thread),
+  },
   pagePreviews: (ids: string[]) => request<{ previews: { id: string; edited_at: number; blocks: unknown[] }[] }>('POST', '/api/pages/previews', { ids }).then((r) => r.previews),
   /** The row page layout (PATCH /api/databases/:id/layout, `edit`, unlocked): the layout as stored (normalized) and the views_version. */
   setLayout: (id: string, layout: RowLayout) => request<{ layout: RowLayout; views_version: number }>('PATCH', `/api/databases/${id}/layout`, { layout }),

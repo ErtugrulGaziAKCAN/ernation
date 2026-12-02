@@ -93,17 +93,20 @@ export const CHANGES_PAGE = 1000;
 
 /**
  * GET /api/changes?since=N as JSON text built by D1 (no re-encoding here):
- * {epoch, seq, more, changes:[{seq, page_id, kind}]}, at most CHANGES_PAGE
+ * {epoch, seq, more, inbox, changes:[{seq, page_id, kind}]}, at most CHANGES_PAGE
  * rows after `since`, only rows under an ACL the caller sees or a principal
  * they hold. `seq` is the last row's when there are more, else the latest
- * overall, so a client that sees few rows still advances. One D1 call.
+ * overall, so a client that sees few rows still advances. `inbox` is the caller's
+ * `users.inbox_seq` as the session lookup read it (`AuthUser.inbox_seq`, Plan 6 Task 7): it is in
+ * every answer, also when `seq` has not moved (notification writes do not move meta.seq), and a
+ * rise tells the client to refetch its Inbox. One D1 call.
  *
  * Read cost (R23): meta's epoch and seq are read first; the visibility query
  * runs only when the log has moved past `since`. An idle poll, the common
  * case, reads the two meta rows and nothing else (a client whose epoch
  * differs refetches its tree from the epoch it gets back).
  */
-export async function changesBody(db: D1Database, userId: string, since: number): Promise<string> {
+export async function changesBody(db: D1Database, userId: string, since: number, inbox = 0): Promise<string> {
   // The two meta rows are joined, not put in a CTE: reading a materialized CTE counts as rows read too.
   const moved = 'CAST(s.value AS INTEGER) > ?2';
   const row = await db.prepare(
@@ -125,5 +128,5 @@ export async function changesBody(db: D1Database, userId: string, since: number)
   const r = row!;
   const more = r.n === CHANGES_PAGE;
   const seq = more ? r.last! : Math.max(r.top, since);
-  return `{"epoch":${JSON.stringify(r.epoch)},"seq":${seq},"more":${more},"changes":${r.rows}}`;
+  return `{"epoch":${JSON.stringify(r.epoch)},"seq":${seq},"more":${more},"inbox":${inbox},"changes":${r.rows}}`;
 }

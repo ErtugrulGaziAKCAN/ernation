@@ -81,7 +81,8 @@ async function importValueRows(ctx: RowsCtx, by: Caller, dbId: string, rows: unk
     // Only these fields: never `after` or an icon (the rows go at the end, in order).
     clean.push(values === undefined ? { title } : { title, values: values as Record<string, unknown> });
   }
-  const r = await createRows(ctx, by, dbId, clean, { max: IMPORT_MAX_ROWS, count: true, maxLinked: IMPORT_MAX_LINKED_ROWS });
+  // An import notifies nobody it names (F20).
+  const r = await createRows(ctx, by, dbId, clean, { max: IMPORT_MAX_ROWS, count: true, maxLinked: IMPORT_MAX_LINKED_ROWS, quiet: true });
   return r;
 }
 
@@ -122,7 +123,7 @@ async function importCells(ctx: RowsCtx, by: Caller, dbId: string, input: unknow
   };
   const build = (db: DbCache, refs: Refs, locked: boolean) => ({ rows: cellRows(db, refs, columns, cells, ctx.computer.tz, locked, report), convert: cellValue });
   // `raw` only sizes the call: the rows are built from the cells once the database is read.
-  const r = await createRows(ctx, by, dbId, cells.map(() => ({})), { max: IMPORT_MAX_ROWS, count: true, maxLinked: IMPORT_MAX_LINKED_ROWS, build });
+  const r = await createRows(ctx, by, dbId, cells.map(() => ({})), { max: IMPORT_MAX_ROWS, count: true, maxLinked: IMPORT_MAX_LINKED_ROWS, build, quiet: true });
   if (!r.ok) return r;
   return ok(`{"created":${cells.length},"problems":${JSON.stringify(problems)}}`);
 }

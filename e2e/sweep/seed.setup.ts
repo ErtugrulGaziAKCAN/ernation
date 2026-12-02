@@ -735,6 +735,17 @@ test('seed the sweep workspace', async ({ browser }) => {
     ].join('\n\n'),
   );
   await apiIn(owner, 'PUT', `/api/pages/${buttonPage}/share`, { principal: GUEST.email, level: 'view' });
+  // Backlinks (Plan 6 Task 6): "Bağlantı Kaynağı" mentions "Bağlı Not" (shown expanded); both under
+  // Ekip Planı with no subpage block. The room's D1 copy writes the link within a second here.
+  const under = async (title: string) =>
+    (await apiIn<{ page: Page }>(owner, 'POST', '/api/pages', { parent: { kind: 'page', id: plan }, title, subpage_block: false })).page.id;
+  const backlinkTarget = await under(TITLES.backlinkTarget);
+  const backlinkSource = await under(TITLES.backlinkSource);
+  await write(backlinkSource, `Toplantı kararları için <mention-page id="${backlinkTarget}">${TITLES.backlinkTarget}</mention-page> sayfasına bakın.`);
+  await apiIn(owner, 'PATCH', `/api/pages/${backlinkTarget}`, { backlinks: 'expanded' });
+  const linked = (id: string) => apiIn<{ pages: unknown[] }>(owner, 'GET', `/api/pages/${id}/backlinks`).then((r) => r.pages.length);
+  await expect.poll(() => linked(backlinkTarget), { timeout: 20_000 }).toBe(1);
+  await expect.poll(() => linked(plan), { timeout: 20_000 }).toBe(1);
   // Search (Plan 6 Task 2): a teamspace page and a private one whose bodies hold "bütçe kararı"; the
   // screens wait until the room has written both bodies back to the search index.
   const meetingNotes = await page({ kind: 'teamspace', id: genel }, TITLES.meetingNotes, '🗒️');
@@ -745,8 +756,27 @@ test('seed the sweep workspace', async ({ browser }) => {
   await expect.poll(found, { timeout: 20_000 }).toEqual(expect.arrayContaining([meetingNotes, secretPlan]));
   const dbs = await seedDatabases(owner, genel, priv, memberId);
   const inline = await seedInline(owner, genel, closed, dbs.tasks);
+  // The Inbox (Plan 6 Task 7): what the seed's shares and assignments sent the member goes to the
+  // archive (inbox-archive); then the member gets exactly a mention, a reply, an assignment and a
+  // share (inbox-items, newest first: share, assignment, reply, mention). The owner's Inbox ends
+  // empty (inbox-empty). Every step leaves pages, rows and shares as they were.
+  await apiIn(member, 'POST', '/api/inbox/archive', { scope: 'all', archived: true });
+  const words = (t: string) => ({ type: 'text', text: t, styles: {} });
+  const thread = (who: import('@playwright/test').Page, content: unknown[]) =>
+    apiIn<{ id: string }>(who, 'POST', `/api/pages/${plan}/threads`, { initialComment: { body: [{ type: 'paragraph', content }] }, metadata: { anchor: 'page' } }).then((r) => r.id);
+  await thread(owner, [words('Sprint planını gözden geçirir misin '), { type: 'mention', props: { kind: 'user', id: memberId, label: MEMBER.name, date: '' } }, words('?')]);
+  const asked = await thread(member, [words('Haftalık toplantı perşembe mi?')]);
+  await apiIn(owner, 'POST', `/api/pages/${plan}/threads/${asked}/comments`, { comment: { body: [{ type: 'paragraph', content: [words('Evet, perşembe 14.00’te.')] }] } });
+  const sorumlu = dbs.taskProps.Sorumlu!;
+  await apiIn(owner, 'PATCH', `/api/pages/${dbs.taskRow}/properties`, { values: { [sorumlu]: [] } });
+  await apiIn(owner, 'PATCH', `/api/pages/${dbs.taskRow}/properties`, { values: { [sorumlu]: [memberId] } });
+  await apiIn(owner, 'DELETE', `/api/pages/${shared}/share/u:${memberId}`);
+  await apiIn(owner, 'PUT', `/api/pages/${shared}/share`, { principal: `u:${memberId}`, level: 'comment' });
+  await expect.poll(() => apiIn<{ unread: number }>(member, 'GET', '/api/inbox/count').then((r) => r.unread)).toBe(4);
+  await apiIn(owner, 'POST', '/api/inbox/archive', { scope: 'all', archived: true });
   const seed: Seed = {
-    clientId, redirect: REDIRECT, genel, closed, tree, child, plan, long, privatePage, shared, editor, locked, allBlocks, menus, media, history, historyEmpty, trashedPage, trashedChild, buttonPage, meetingNotes, secretPlan, ...dbs, ...inline,
+    clientId, redirect: REDIRECT, genel, closed, tree, child, plan, long, privatePage, shared, editor, locked, allBlocks, menus, media, history, historyEmpty, trashedPage, trashedChild, buttonPage,
+    backlinkTarget, backlinkSource, meetingNotes, secretPlan, ...dbs, ...inline,
   };
   writeFileSync(SEED_FILE, JSON.stringify(seed, null, 2));
   await Promise.all([ctx.close(), memberCtx.close(), guestCtx.close()]);

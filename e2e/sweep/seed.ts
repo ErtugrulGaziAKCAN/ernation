@@ -47,6 +47,8 @@ export const TITLES = {
   taskTemplate: 'Toplantı',
   templateDemo: 'Şablon denemesi',
   emptyTemplateRow: 'Şablonsuz satır',
+  backlinkTarget: 'Bağlı Not',
+  backlinkSource: 'Bağlantı Kaynağı',
   meetingNotes: 'Toplantı notları',
   secretPlan: 'Gizli plan',
 } as const;
@@ -148,6 +150,13 @@ export type Seed = {
   taskTemplate: string;
   templateDemo: string;
   emptyTemplateRow: string;
+  /**
+   * Plan 6 Task 6: "Bağlı Not" (backlinks expanded) and "Bağlantı Kaynağı", whose body mentions it,
+   * both under Ekip Planı (no subpage block). Ekip Planı itself has one backlink in a popover (Tüm
+   * Bloklar' page link). Changed by no screen.
+   */
+  backlinkTarget: string;
+  backlinkSource: string;
   /**
    * Plan 6 Task 2 (search): "Toplantı notları" in Genel, whose body holds "bütçe kararı", and the
    * owner's private "Gizli plan" with the same words (the member never finds it). Changed by no screen.

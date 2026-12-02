@@ -55,8 +55,9 @@ export const pageJson = (p: string, rank: string, uid: string) =>
 /**
  * A page as GET /api/pages/:id and PATCH answer it: pageJson plus the view and comment options (font,
  * comments_top, comments_inline, small_text, full_width), the body's own edit time and editor (content_edited_*, else the
- * creation: the value an AI passes back as if_unchanged_since), trashed_at and `template` (a
- * database template's page, Plan 6 Task 8). A trashed page whose parent is in the trash too also
+ * creation: the value an AI passes back as if_unchanged_since), trashed_at, `template` (a
+ * database template's page, Plan 6 Task 8) and `backlinks: { mode }` (Task 6; GET /api/pages/:id adds
+ * the visible count and the first ones, pages/backlinks.ts). A trashed page whose parent is in the trash too also
  * names that parent (`trashed_parent`, Plan 6 Task 13: only the top page is restored or deleted,
  * as the trash lists it), when the reader can see it; the parent's id is masked otherwise, and a
  * live page or a trash root has no such key. The subquery runs only for a trashed page.
@@ -66,7 +67,8 @@ export const pageDetailJson = (p: string, rank: string, uid: string) =>
      '$.small_text', json(CASE WHEN ${p}.small_text THEN 'true' ELSE 'false' END),
      '$.full_width', json(CASE WHEN ${p}.full_width THEN 'true' ELSE 'false' END),
      '$.edited_at', COALESCE(${p}.content_edited_at, ${p}.created_at), '$.edited_by', COALESCE(${p}.content_edited_by, ${p}.created_by),
-     '$.trashed_at', ${p}.trashed_at, '$.template', json(CASE WHEN ${p}.template THEN 'true' ELSE 'false' END)),
+     '$.trashed_at', ${p}.trashed_at, '$.template', json(CASE WHEN ${p}.template THEN 'true' ELSE 'false' END),
+     '$.backlinks', json_object('mode', ${p}.backlinks)),
    CASE WHEN ${p}.trashed_at IS NOT NULL AND ${p}.parent_kind IN ('page', 'database') THEN json_object('trashed_parent',
      (SELECT tp.id FROM pages tp WHERE tp.id = ${p}.parent_id AND tp.trashed_at IS NOT NULL AND ${rankOnPageSql('tp', uid)} > 0)) ELSE '{}' END)`;
 
