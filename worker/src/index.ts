@@ -1,102 +1,26 @@
-import { Hono } from 'hono';
-import { HTTPException } from 'hono/http-exception';
+import { getPath } from 'hono/utils/url';
+import { app, unexpected } from './app';
 import { errorBody } from './auth/http';
-import pkg from '../package.json';
-import { shares, teamspaces } from './acl/routes';
-import { auth } from './auth/routes';
 import { purgeDesktopHandoffs } from './auth/desktop';
 import { sha256Hex } from './auth/crypto';
 import { bearerToken, OAUTH_BEARER, purgeAuthLeftovers } from './auth/session';
-import { tokens } from './auth/tokens';
-import type { AppEnv, Env } from './env';
-import { content } from './content/routes';
-import { threads } from './comments/routes';
-import { linkedViews } from './databases/linked';
-import { databases, resolve } from './databases/routes';
-import { linkPreview } from './files/link-preview';
-import { exportRoutes } from './export/routes';
-import { files, recountFilesBytes } from './files/routes';
-import { history } from './history/routes';
+import type { Env } from './env';
+import { recountFilesBytes } from './files/routes';
 import { thinHistory } from './history/thin';
 import { CRON_SUBREQUESTS, cronD1Calls } from './cron-budget';
 import { cleanupLinkedViews, isCleanupDay } from './databases/linked-cleanup';
-import { pages, tree } from './pages/routes';
-import { previews } from './pages/previews';
 import { purgeTrash } from './pages/write';
 import { workspace as workspaceDo } from './databases/stub';
 import { DRAIN_D1_CALLS, drainRoomPurges } from './rooms/purge';
-import { rooms } from './rooms/routes';
-import { search } from './search/routes';
-import { invites } from './users/invites';
-import { users } from './users/routes';
-import { purgePendingSignups, signups } from './users/signups';
-import { workspace } from './workspace';
-import { authorize, unexpectedPage } from './oauth/authorize';
-import { connections, purgeOldGrants } from './oauth/connections';
+import { purgePendingSignups } from './users/signups';
+import { purgeOldGrants } from './oauth/connections';
 import { providerFor } from './oauth/provider';
 import { purgeRegisterQuota, registerAllowed, registerRefused } from './oauth/register-cap';
-import { notionErrorResponse, v1NotFound } from './v1/errors';
-import { v1 } from './v1/routes';
+import { notionErrorResponse } from './v1/errors';
 
 export { PageRoom } from './rooms/page-room';
 export { Files } from './files/files-do';
 export { Workspace } from './databases/workspace-do';
-
-const app = new Hono<AppEnv>();
-
-// Known errors keep their status and JSON body; anything else is a 500 that
-// does not leak the cause (it goes to the Worker log instead): JSON for API
-// callers, an HTML page for the consent page's browser.
-app.onError((err, c) => {
-  if (err instanceof HTTPException) return err.getResponse();
-  console.error(err);
-  return unexpected(c.req.raw);
-});
-
-/** The 500 for a failure nobody handled, in the caller's format. */
-function unexpected(request: Request): Response {
-  if (new URL(request.url).pathname === '/authorize') return unexpectedPage();
-  return new Response(JSON.stringify(errorBody('unexpected')), {
-    status: 500,
-    headers: { 'content-type': 'application/json', 'cache-control': 'no-store' },
-  });
-}
-
-// Unknown /api and /auth routes answer in JSON like every other error there, unknown /v1 routes
-// in Notion's error object (other paths are the web app's static files and never reach the Worker).
-app.notFound((c) => {
-  const path = new URL(c.req.url).pathname;
-  if (path === '/v1' || path.startsWith('/v1/')) return v1NotFound();
-  if (path.startsWith('/api/') || path.startsWith('/auth/')) return c.json(errorBody('not_found'), 404);
-  return c.text('Not Found', 404);
-});
-
-app.get('/api/health', (c) => c.json({ ok: true, version: pkg.version }));
-app.route('/auth', auth);
-app.route('/api/tokens', tokens);
-app.route('/api/connections', connections);
-app.route('/api/users', users);
-app.route('/api/invites', invites);
-app.route('/api/signups', signups);
-app.route('/api/workspace', workspace);
-app.route('/api/teamspaces', teamspaces);
-app.route('/api/pages/previews', previews);
-app.route('/api/pages', shares);
-app.route('/api/pages', pages);
-app.route('/api/pages', content);
-app.route('/api/pages', history);
-app.route('/api/pages', threads);
-app.route('/api/databases', databases);
-app.route('/api/linked-views', linkedViews);
-app.route('/api/resolve', resolve);
-app.route('/api/search', search);
-app.route('/api/rooms', rooms);
-app.route('/api/files', files);
-app.route('/api/link-preview', linkPreview);
-app.route('/api/export', exportRoutes);
-app.route('/api', tree);
-app.route('/v1', v1);
-app.route('/', authorize);
 
 /**
  * Every request goes through the OAuth provider (oauth/provider.ts): it serves
@@ -150,8 +74,10 @@ function rateLimited(path: string): Response {
 async function serve(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
   const url = new URL(request.url);
   // 180 calls a minute per access token or OAuth connection, before anything reads D1 (Workers Rate Limiting).
-  const key = await rateKey(request, url.pathname);
-  if (key !== null && !(await env.API_LIMIT.limit({ key })).success) return rateLimited(url.pathname);
+  // The path as Hono routes it (percent-decoded, dot segments resolved): `/%61pi/…` is `/api/…` here too.
+  const routed = getPath(request);
+  const key = await rateKey(request, routed);
+  if (key !== null && !(await env.API_LIMIT.limit({ key })).success) return rateLimited(routed);
   // Unauthenticated client registration spends KV writes: capped per address and per day first.
   if (url.pathname === '/register' && request.method === 'POST') {
     const verdict = await registerAllowed(env.DB, request.headers.get('cf-connecting-ip') ?? 'unknown');

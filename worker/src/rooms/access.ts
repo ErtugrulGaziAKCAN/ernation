@@ -8,12 +8,15 @@ export const IDENTITY_HEADER = 'x-ern-identity';
  * Who a room connection belongs to, set by the Worker route (`x-ern-identity`) and kept as the
  * connection's state: `write` is the content-write right, `credential` the SHA-256 of the
  * session or access token that proved it (rechecked while the socket is open), `checkedAt`
- * when the access was last read from D1.
+ * when the access was last read from D1. `comments` false: an access token without
+ * `read_comments` (Plan 7 Task 1, P7-R51): the room sends it no `threads` content. A token's
+ * capabilities never change, so the flag holds for the connection's life.
  */
 export type RoomIdentity = {
   uid: string;
   name: string;
   write: boolean;
+  comments: boolean;
   credential: { kind: 'session' | 'token'; hash: string };
   checkedAt: number;
 };
@@ -49,7 +52,9 @@ export function parseIdentity(value: unknown): RoomIdentity | null {
   if (typeof o.uid !== 'string' || typeof o.name !== 'string' || typeof o.write !== 'boolean'
     || typeof o.checkedAt !== 'number' || !cred || typeof cred !== 'object'
     || (cred.kind !== 'session' && cred.kind !== 'token') || typeof cred.hash !== 'string') return null;
-  return { uid: o.uid, name: o.name, write: o.write, credential: { kind: cred.kind, hash: cred.hash }, checkedAt: o.checkedAt };
+  if (o.comments !== undefined && typeof o.comments !== 'boolean') return null;
+  // A connection stored before the flag existed was a session's or an all-capability token's.
+  return { uid: o.uid, name: o.name, write: o.write, comments: o.comments !== false, credential: { kind: cred.kind, hash: cred.hash }, checkedAt: o.checkedAt };
 }
 
 /**
@@ -60,7 +65,9 @@ export function parseIdentity(value: unknown): RoomIdentity | null {
 const CREDENTIAL_USER = {
   session: `SELECT u.id, 1 AS w FROM sessions s JOIN users u ON u.id = s.user_id
     WHERE s.token_hash = ?2 AND s.expires_at > ?3 AND u.disabled_at IS NULL AND u.status = 'active'`,
-  token: `SELECT u.id, EXISTS (SELECT 1 FROM json_each(t.capabilities) WHERE value = 'update_content') AS w FROM api_tokens t JOIN users u ON u.id = t.user_id
+  // A malformed list holds nothing (as parseCapabilities): json_each never reads it, so the batch cannot fail on it.
+  token: `SELECT u.id, CASE WHEN json_valid(t.capabilities) THEN EXISTS (SELECT 1 FROM json_each(t.capabilities) WHERE value = 'update_content') ELSE 0 END AS w
+    FROM api_tokens t JOIN users u ON u.id = t.user_id
     WHERE t.token_hash = ?2 AND t.revoked_at IS NULL AND u.disabled_at IS NULL AND u.status = 'active'`,
 } as const;
 

@@ -1,5 +1,6 @@
 import { beforeAll, describe, expect, it } from 'vitest';
-import { apiCapability } from '../src/v1/api-capability';
+import { app } from '../src/app';
+import { apiCapability, apiCapabilityRow } from '../src/v1/api-capability';
 import { bootstrapOwner, createTeamspace, insertPage, ORIGIN, send, type Who } from './helpers';
 import { SELF } from 'cloudflare:test';
 
@@ -27,6 +28,26 @@ describe('apiCapability: one case per row of the table', () => {
     ['DELETE', `/api/pages/${page}`, ['update_content', 'insert_content']],
   ] as const)('%s %s', (method, path, caps) => {
     expect(apiCapability(method, path)).toEqual(caps);
+  });
+
+  it('Plan 6 routes not merged here yet have their rows: the Inbox needs read_comments, backlinks read_content (P7-R51)', () => {
+    expect(apiCapability('GET', '/api/inbox')).toEqual(['read_content', 'read_comments']);
+    expect(apiCapability('GET', '/api/inbox/count')).toEqual(['read_content']);
+    expect(apiCapability('POST', '/api/inbox/read')).toEqual(['update_content', 'insert_content']);
+    expect(apiCapability('POST', '/api/inbox/archive')).toEqual(['update_content', 'insert_content']);
+    expect(apiCapability('GET', `/api/pages/${page}/backlinks`)).toEqual(['read_content']);
+    expect(apiCapability('GET', `/api/rooms/${page}`)).toEqual(['read_content']);
+    expect(apiCapability('GET', '/api/invites')).toEqual(['read_content', 'read_user_info']);
+  });
+
+  it('every mounted /api route has its own row: none falls to a default', () => {
+    const routes = app.routes.filter((r) => r.path.startsWith('/api/') && r.method !== 'ALL');
+    expect(routes.length).toBeGreaterThan(80);
+    const missing = routes
+      .map((r) => ({ name: `${r.method} ${r.path}`, row: apiCapabilityRow(r.method, r.path.replace(/:[^/]+/g, 'x1').replace(/\/\*$/, '')) }))
+      .filter((r) => r.row === null)
+      .map((r) => r.name);
+    expect(missing).toEqual([]);
   });
 
   it('a trailing slash and a lower-case method read the same; look-alike paths fall to the general rows', () => {
@@ -100,6 +121,56 @@ describe('the gate on /api', () => {
     // Without it the gate refuses first.
     const none = await as(await tokenWith(['read_content', 'read_comments']), 'POST', `/api/pages/${page}/threads`, { body: 'Yorum' });
     expect(await none.json()).toEqual(missing('insert_comments'));
+  });
+
+  // P7-R51: people's emails only with read_user_email, on every route that names people.
+  describe('emails need read_user_email', () => {
+    const json = async (res: Response) => {
+      expect(res.status).toBe(200);
+      return (await res.json()) as Record<string, any>;
+    };
+    let noEmail = '';
+    let withEmail = '';
+    beforeAll(async () => {
+      noEmail = await tokenWith(['read_content', 'read_user_info']);
+      withEmail = await tokenWith(['read_content', 'read_user_info', 'read_user_email']);
+    });
+
+    it('GET /api/users and /api/users/manage', async () => {
+      for (const path of ['/api/users', '/api/users/manage']) {
+        const hidden = await json(await as(noEmail, 'GET', path));
+        expect(hidden.users.length).toBeGreaterThan(0);
+        for (const u of hidden.users) expect(u, path).not.toHaveProperty('email');
+        expect((await json(await as(withEmail, 'GET', path))).users.map((u: { email: string }) => u.email)).toContain('owner@capability.test');
+      }
+    });
+
+    it('GET /api/teamspaces/:id (members)', async () => {
+      const ts = (await json(await as(noEmail, 'GET', '/api/teamspaces'))).teamspaces[0].id as string;
+      const hidden = await json(await as(noEmail, 'GET', `/api/teamspaces/${ts}`));
+      expect(hidden.members.length).toBeGreaterThan(0);
+      for (const m of hidden.members) expect(m).not.toHaveProperty('email');
+      expect((await json(await as(withEmail, 'GET', `/api/teamspaces/${ts}`))).members.map((m: { email: string }) => m.email)).toContain('owner@capability.test');
+    });
+
+    it('GET /api/pages/:id/share (pending invites)', async () => {
+      expect((await send('PUT', `/api/pages/${page}/share`, owner, { principal: 'davetli@capability.test', level: 'view' })).status).toBe(200);
+      expect((await json(await as(noEmail, 'GET', `/api/pages/${page}/share`))).pending).toEqual([{ id: expect.any(String), level: 'view' }]);
+      expect((await json(await as(withEmail, 'GET', `/api/pages/${page}/share`))).pending).toEqual([{ id: expect.any(String), email: 'davetli@capability.test', level: 'view' }]);
+    });
+
+    it('GET /api/invites (and it needs read_user_info)', async () => {
+      const hidden = await json(await as(noEmail, 'GET', '/api/invites'));
+      expect(hidden.invites.length).toBeGreaterThan(0);
+      for (const i of hidden.invites) expect(i).not.toHaveProperty('email');
+      expect((await json(await as(withEmail, 'GET', '/api/invites'))).invites.map((i: { email: string }) => i.email)).toContain('davetli@capability.test');
+      expect(await (await as(await tokenWith(['read_content']), 'GET', '/api/invites')).json()).toEqual(missing('read_user_info'));
+    });
+
+    it('GET /auth/me (the token\'s own person)', async () => {
+      expect((await json(await as(noEmail, 'GET', '/auth/me'))).user).not.toHaveProperty('email');
+      expect((await json(await as(withEmail, 'GET', '/auth/me'))).user.email).toBe('owner@capability.test');
+    });
   });
 
   it('the web session holds every capability', async () => {

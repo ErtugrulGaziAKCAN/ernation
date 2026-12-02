@@ -72,9 +72,10 @@ type ToolDef<S extends z.ZodObject> = {
    * What an access token must hold to call the tool (Plan 7 Task 1): reads `read_content`, tools
    * that create pages, rows or databases (duplicate-page too; P7-R20) `insert_content`, edits,
    * moves, trash, restore and shares `update_content`, list-users `read_user_info`. A call without
-   * it is the tool error `capability_missing`; tools/list still shows every tool.
+   * it is the tool error `capability_missing`; tools/list still shows every tool. `null`: none
+   * (get-self, the connection's own person, as /v1/users/me).
    */
-  capability: Capability;
+  capability: Capability | null;
   title: string;
   description: string;
   inputSchema: S;
@@ -1188,23 +1189,20 @@ const listUsersTool: ToolDef<z.ZodObject<Record<string, never>>> = {
     'The people of the workspace you may see (name, email, role), to share with or mention them. A guest sees only the people on pages shared with them. / Türkçe: Görebildiğiniz kişiler (ad, e-posta, rol).',
   inputSchema: z.object({}),
   annotations: { readOnlyHint: true },
-  // Emails only with read_user_email (a token's user capability; sessions and OAuth hold it).
-  run: async ({ db, me }) => {
-    const out = JSON.parse(await usersJson(db, me)) as { users: Record<string, unknown>[] };
-    if (!hasCapability(me, 'read_user_email')) for (const u of out.users) delete u.email;
-    return out;
-  },
+  // Emails only with read_user_email (a token's user capability; sessions and OAuth hold it): usersJson leaves them out.
+  run: async ({ db, me }) => new RawJson(await usersJson(db, me)),
 };
 
 const getSelfTool: ToolDef<z.ZodObject<Record<string, never>>> = {
   name: 'get-self',
-  capability: 'read_content',
+  capability: null,
   title: 'Who am I',
   description:
     'The person this connection acts for (id, name, email, workspace role) and the connection’s name. Every tool runs with this person’s permissions. / Türkçe: Bağlantının kimin adına çalıştığını ve bağlantının adını verir.',
   inputSchema: z.object({}),
   annotations: { readOnlyHint: true },
-  run: async ({ me }) => ({ id: me.id, name: me.name, email: me.email, role: me.role, connection: me.connection?.label ?? null }),
+  // The connection's own person needs no capability (as /v1/users/me); the email only with read_user_email.
+  run: async ({ me }) => ({ id: me.id, name: me.name, ...(hasCapability(me, 'read_user_email') ? { email: me.email } : {}), role: me.role, connection: me.connection?.label ?? null }),
 };
 
 /** A refusal after part of the work was done (or with what the caller needs next, as a conflict's current body): the error plus those fields. */
@@ -1250,7 +1248,7 @@ async function errorResult(e: HTTPException, extra: Record<string, unknown> = {}
 /** Runs one tool for `ctx.me` and turns refusals into error results (the SDK has validated `args`). */
 export async function runValidated(tool: ToolDef<z.ZodObject>, ctx: ToolCtx, args: unknown): Promise<ToolResult> {
   try {
-    requireCapability(ctx.me, tool.capability);
+    if (tool.capability !== null) requireCapability(ctx.me, tool.capability);
     return text(await tool.run(ctx, args as never));
   } catch (e) {
     if (e instanceof PropertiesConflict) return errorResult(e, { current_properties: e.properties, properties_edited_at: iso(e.editedAt) });

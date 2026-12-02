@@ -52,6 +52,8 @@ rooms.get('/:id', async (c) => {
     write:
       (me.via !== 'token' || hasCapability(me, 'update_content')) &&
       roomWrite(access.level, access.page.trashed_at !== null, !!access.page.template || !!access.page.under_template, me.via === 'token' ? 'token' : 'session'),
+    // Without read_comments the room sends this socket no comment threads (P7-R51).
+    comments: me.via !== 'token' || hasCapability(me, 'read_comments'),
     credential: { kind: me.via === 'token' ? 'token' : 'session', hash: await sha256Hex(token) },
     checkedAt: Date.now(),
   };

@@ -479,9 +479,13 @@ export async function presentAgentRows(
   // The whole listable set: the emails values read need no lookup (P4-R67).
   vis.listAll(people ?? new Set());
   const titles = titlesOf(ctx.store, vis, comp);
-  const actx: AgentCtx = { locale: 'en', tz: ctx.computer.tz, now: Date.now(), users: ctx.computer.users, titles, origin, listable: people ?? new Set() };
+  const actx: AgentCtx = { locale: 'en', tz: ctx.computer.tz, now: Date.now(), users: ctx.computer.users, titles, origin, listable: emailsShown(by, people ?? new Set()) };
   return rows.map((r) => agentRow(db, mask(vis, ctx.store, schema, r), levelOf(vis.rank(r.acl_id)), schema, null, actx));
 }
+
+/** Whom an agent read shows as an email: the listable people, or no one for a caller without `read_user_email` (P7-R51; everyone reads as `{ id, name }`). */
+const NO_ONE: ReadonlySet<string> = new Set();
+const emailsShown = (by: Caller, listable: ReadonlySet<string>): ReadonlySet<string> => (by.emails === false ? NO_ONE : listable);
 
 /** The ids of the people the reader may list (list-users' set): whom an agent read shows as emails (P4-R65). */
 function listableStatement(d1: D1Database, by: Caller): D1PreparedStatement {
@@ -1093,7 +1097,7 @@ export function queryRows(ctx: RowsCtx, by: Caller, dbId: string, input: unknown
       page = slice.entries;
       next = slice.more ? encodeCursor(dbId, paging.offset + size, db.version, paging.group) : null;
     }
-    const actx: AgentCtx = { locale: common.locale, tz: common.tz, now, users: computer.users, titles, origin: common.origin, ...(listable ? { listable } : {}) };
+    const actx: AgentCtx = { locale: common.locale, tz: common.tz, now, users: computer.users, titles, origin: common.origin, ...(listable ? { listable: emailsShown(by, listable) } : {}) };
     // Group keys as an agent reads values (option names, emails, page links), else the engine's.
     let typeEnv: TypeEnv | null = null;
     const kindOf = (prop: PropertyDef | undefined): KeyKind => {
@@ -1404,7 +1408,7 @@ export function readRows(
     }
     const db = first.db;
     const titles = titlesOf(store, vis, comp);
-    const actx: AgentCtx = { locale: common.locale, tz: common.tz, now, users: computer.users, titles, origin: common.origin, ...(listable ? { listable } : {}) };
+    const actx: AgentCtx = { locale: common.locale, tz: common.tz, now, users: computer.users, titles, origin: common.origin, ...(listable ? { listable: emailsShown(by, listable) } : {}) };
     const out = visible
       .filter((p) => p.db.id === db.id)
       .map((p) => {

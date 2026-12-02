@@ -66,6 +66,9 @@ describe('Notion-Version and the credential', () => {
     expect(none.message).toBe('Notion-Version başlığı gerekli.');
     await notionError(await v1('/v1/users/me', token, { version: '2022-06-28' }), 400, 'validation_error', 'unsupported_version');
     await notionError(await v1('/v1/users/me', token, { version: 'latest' }), 400, 'validation_error', 'unsupported_version');
+    // Only a real day: month 13 or day 45 is no version.
+    await notionError(await v1('/v1/users/me', token, { version: '2025-13-45' }), 400, 'validation_error', 'unsupported_version');
+    await notionError(await v1('/v1/users/me', token, { version: '2026-02-30' }), 400, 'validation_error', 'unsupported_version');
     // A later version is accepted (answers stay in 2025-09-03's shapes).
     const later = await v1('/v1/users/me', token, { version: '2026-03-11' });
     expect(later.status).toBe(200);
@@ -87,6 +90,14 @@ describe('Notion-Version and the credential', () => {
   it('an OAuth-shaped bearer → 401 unauthorized with ernation_code connector_only', async () => {
     const res = await SELF.fetch(`${ORIGIN}/v1/users/me`, { headers: { authorization: `Bearer ${owner.id}:grant:secret`, 'notion-version': V } });
     await notionError(res, 401, 'unauthorized', 'connector_only');
+  });
+
+  it("a disabled member's token → 401 unauthorized (ernation_code session_required)", async () => {
+    const leaving = await newUser(owner, 'leaving@v1.test', 'member');
+    const token = await mint(leaving, 'Ayrılan');
+    expect((await v1('/v1/users/me', token)).status).toBe(200);
+    await env.DB.prepare('UPDATE users SET disabled_at = ? WHERE id = ?').bind(Date.now(), leaving.id).run();
+    await notionError(await v1('/v1/users/me', token), 401, 'unauthorized', 'session_required');
   });
 
   it("a pending account's token → 403 restricted_resource (ernation_code account_pending)", async () => {
@@ -262,6 +273,19 @@ describe('the rate limit', () => {
     expect(await api.json()).toEqual({ error: 'Çok fazla istek. Bir dakika sonra yeniden deneyin.', code: 'rate_limited' });
     const mcp = await run(new Request(`${ORIGIN}/mcp`, { method: 'POST', headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' }, body: '{}' }), c.binding);
     expect(mcp.status).toBe(429);
+  });
+
+  it('a percent-encoded path is counted as the path Hono routes (/%61pi/changes is /api/changes)', async () => {
+    const token = await mint(owner, 'Kodlu yol');
+    const c = counter(0);
+    const api = await run(new Request(`${ORIGIN}/%61pi/changes`, { headers: { authorization: `Bearer ${token}` } }), c.binding);
+    expect(api.status).toBe(429);
+    expect(await api.json()).toMatchObject({ code: 'rate_limited' });
+    const v1 = await run(new Request(`${ORIGIN}/%76%31/users/me`, { headers: { authorization: `Bearer ${token}`, 'notion-version': V } }), c.binding);
+    await notionError(v1, 429, 'rate_limited', 'rate_limited');
+    expect(c.keys).toEqual([`t:${(await sha256Hex(token)).slice(0, 32)}`, `t:${(await sha256Hex(token)).slice(0, 32)}`]);
+    // With room left, the same encoded path reaches the route.
+    expect((await run(new Request(`${ORIGIN}/%61pi/changes`, { headers: { authorization: `Bearer ${token}` } }), counter().binding)).status).toBe(200);
   });
 
   it('an OAuth connection is counted by its userId:grantId', async () => {

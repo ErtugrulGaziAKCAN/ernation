@@ -1,7 +1,8 @@
+import type { Capability } from '@ernation/shared';
 import type { Context, MiddlewareHandler } from 'hono';
 import { sha256Hex } from '../auth/crypto';
 import { fail } from '../auth/http';
-import { bearerToken, OAUTH_BEARER, userFromTokenHash } from '../auth/session';
+import { bearerToken, OAUTH_BEARER, requireCapability, userFromTokenHash, type AuthUser } from '../auth/session';
 import type { AppEnv } from '../env';
 import { NOTION_VERSION, V1_HEADERS } from './errors';
 
@@ -11,7 +12,16 @@ import { NOTION_VERSION, V1_HEADERS } from './errors';
 // checks its own capability (`requireCapability`). Errors become Notion's error object in
 // `v1.onError` (errors.ts).
 
-const VERSION = /^\d{4}-\d{2}-\d{2}$/;
+const VERSION = /^(\d{4})-(\d{2})-(\d{2})$/;
+
+/** A `YYYY-MM-DD` that names a real day (2025-13-45 does not). */
+function realDate(v: string): boolean {
+  const m = VERSION.exec(v);
+  if (!m) return false;
+  const [y, mo, d] = [Number(m[1]), Number(m[2]), Number(m[3])];
+  const t = new Date(Date.UTC(y, mo - 1, d));
+  return t.getUTCFullYear() === y && t.getUTCMonth() === mo - 1 && t.getUTCDate() === d;
+}
 
 /**
  * Checks `Notion-Version` (present, `YYYY-MM-DD`, not older than 2025-09-03; no D1 read is spent on
@@ -23,12 +33,13 @@ const VERSION = /^\d{4}-\d{2}-\d{2}$/;
 export const v1Door: MiddlewareHandler<AppEnv> = async (c, next) => {
   const version = c.req.header('notion-version');
   if (version === undefined) fail(400, 'missing_version');
-  if (!VERSION.test(version.trim()) || version.trim() < NOTION_VERSION) fail(400, 'unsupported_version');
+  if (!realDate(version.trim()) || version.trim() < NOTION_VERSION) fail(400, 'unsupported_version');
   const header = c.req.header('authorization');
   const token = bearerToken(header);
   if (token === null) fail(401, header !== undefined && OAUTH_BEARER.test(header) ? 'connector_only' : 'session_required');
   const user = await userFromTokenHash(c.env.DB, await sha256Hex(token));
-  if (!user) fail(401, 'session_required');
+  // A token row without a public id (none exist: 0003 came before any token) cannot be named as Notion's bot user.
+  if (!user || !user.connection) fail(401, 'session_required');
   if (user.status === 'pending') fail(403, 'account_pending');
   c.set('user', user);
   c.set('lang', (c.req.header('accept-language') ?? '').trim().toLowerCase().startsWith('en') ? 'en' : 'tr');
@@ -36,10 +47,15 @@ export const v1Door: MiddlewareHandler<AppEnv> = async (c, next) => {
   for (const [name, value] of Object.entries(V1_HEADERS)) c.header(name, value);
 };
 
-/** The caller the door let in (every /v1 route runs behind it). */
-export function v1User(c: Context<AppEnv>) {
+/**
+ * The caller the door let in, once it holds `capability` (null: none needed, as `users/me`).
+ * Every /v1 route reads its caller only through this, so none can be written without naming
+ * the capability it needs (default-deny, review m2).
+ */
+export function v1User(c: Context<AppEnv>, capability: Capability | null): AuthUser {
   const me = c.get('user');
   if (!me) fail(401, 'session_required');
+  if (capability !== null) requireCapability(me, capability);
   return me;
 }
 

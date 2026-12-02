@@ -148,6 +148,22 @@ describe('token capabilities (Plan 7 Task 1)', () => {
     expect(listed.sort()).toEqual([...EXPECTED_TOOLS].sort());
   });
 
+  it('get-teamspace, get-share and get-self show no email without read_user_email; get-self needs no capability (P7-R51)', async () => {
+    const blind = await tokenWith(member, ['read_content']);
+    const ts = await ok(blind, 'get-teamspace', { id: genel });
+    expect(ts.members.length).toBeGreaterThan(0);
+    for (const m of ts.members) expect(m).not.toHaveProperty('email');
+    expect((await ok(memberToken, 'get-teamspace', { id: genel })).members.some((m: { email?: string }) => m.email === 'member@mcp.test')).toBe(true);
+    const page = (await ok(memberToken, 'create-pages', { parent: { type: 'private' }, pages: [{ title: 'Davetli sayfa' }] })).pages[0].id;
+    expect((await send('PUT', `/api/pages/${page}/share`, member, { principal: 'davetli@disari.test', level: 'view' })).status).toBe(200);
+    const share = await ok(blind, 'get-share', { id: page });
+    expect(share.pending).toEqual([{ id: expect.any(String), level: 'view' }]);
+    expect((await ok(memberToken, 'get-share', { id: page })).pending).toEqual([{ id: expect.any(String), email: 'davetli@disari.test', level: 'view' }]);
+    const self = await ok(await tokenWith(member, ['insert_content']), 'get-self');
+    expect(self).toEqual({ id: member.id, name: expect.any(String), role: 'member', connection: 'Yetenekli' });
+    expect((await ok(memberToken, 'get-self')).email).toBe('member@mcp.test');
+  });
+
   it('an insert-only token creates but cannot edit; list-users shows emails only with read_user_email', async () => {
     const inserter = await tokenWith(member, ['insert_content']);
     const made = (await ok(inserter, 'create-pages', { parent: { type: 'private' }, pages: [{ title: 'Yalnız ekleme' }] })).pages[0].id;
@@ -1152,6 +1168,23 @@ describe('databases (Plan 4 Task 8)', () => {
       options: ['Yapılacak', 'Sürüyor', 'Bitti', 'Beklemede'], groups: { to_do: ['Yapılacak'], in_progress: ['Sürüyor', 'Beklemede'], complete: ['Bitti'] },
     });
     expect(await refused(memberToken, 'query', { database: gorevler(), filter: { property: 'Sorumlu', condition: 'contains', value: 'kimse@mcp.test' } })).toBe('invalid_filter');
+  });
+
+  it('without read_user_email, fetch and query read people as {id, name}, never an email (P7-R51)', async () => {
+    const res = await send('POST', '/api/tokens', member, { label: 'E-postasız', capabilities: ['read_content', 'read_user_info'] });
+    const blind = ((await res.json()) as { token: string }).token;
+    const [row] = await newRows(memberToken, [{ title: 'E-postasız satır', properties: { Sorumlu: ['member@mcp.test'] } }]);
+    const shown = await ok(blind, 'fetch', { id: row!.id });
+    expect(shown.properties.Sorumlu).toEqual([{ id: member.id, name: expect.any(String) }]);
+    const q = await ok(blind, 'query', { database: gorevler(), filter: { property: 'Ad', condition: 'equals', value: 'E-postasız satır' }, group_by: { property: 'Sorumlu' } });
+    expect(q.rows[0].properties.Sorumlu).toEqual([{ id: member.id, name: expect.any(String) }]);
+    // (Test names hold the email after "Kişi "; the email itself is never a value or key.)
+    expect(JSON.stringify(q)).not.toContain('"member@mcp.test"');
+    expect(JSON.stringify(shown)).not.toContain('"member@mcp.test"');
+    expect(q.groups).toEqual([{ key: member.id, value: expect.any(String), count: 1 }]);
+    // With read_user_email the same reads show the email.
+    expect((await ok(memberToken, 'fetch', { id: row!.id })).properties.Sorumlu).toEqual(['member@mcp.test']);
+    await ok(memberToken, 'trash-page', { id: row!.id });
   });
 });
 

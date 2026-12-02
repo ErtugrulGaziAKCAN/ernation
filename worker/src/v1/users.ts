@@ -1,7 +1,7 @@
 import { Hono } from 'hono';
 import { UUID } from '../acl/acl';
 import { fail } from '../auth/http';
-import { hasCapability, requireCapability } from '../auth/session';
+import { hasCapability } from '../auth/session';
 import type { AppEnv } from '../env';
 import { listableUserSql } from '../users/routes';
 import { v1Json, v1User } from './door';
@@ -40,7 +40,7 @@ function pageSize(raw: string | undefined): number {
 }
 
 v1Users.get('/me', async (c) => {
-  const me = v1User(c);
+  const me = v1User(c, null);
   const tokenId = me.connection?.id.startsWith('t:') ? me.connection.id.slice(2) : null;
   if (!tokenId) fail(401, 'session_required');
   const row = await c.env.DB.prepare(
@@ -54,8 +54,7 @@ v1Users.get('/me', async (c) => {
 // Keyset pages by id: `next_cursor` is the last id of the page; a person added or removed between
 // pages neither repeats nor hides another.
 v1Users.get('/', async (c) => {
-  const me = v1User(c);
-  requireCapability(me, 'read_user_info');
+  const me = v1User(c, 'read_user_info');
   const size = pageSize(c.req.query('page_size'));
   const rawCursor = c.req.query('start_cursor');
   const cursor = rawCursor === undefined || rawCursor === '' ? null : userIdOf(rawCursor);
@@ -76,8 +75,7 @@ v1Users.get('/', async (c) => {
 });
 
 v1Users.get('/:id', async (c) => {
-  const me = v1User(c);
-  requireCapability(me, 'read_user_info');
+  const me = v1User(c, 'read_user_info');
   const id = userIdOf(c.req.param('id'));
   if (!id) fail(404, 'person_not_found');
   const row = await c.env.DB.prepare(
