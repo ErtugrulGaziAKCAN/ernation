@@ -151,18 +151,19 @@ describe('importMarkdownParts: adjacent tables and hidden schemes (re-review N1,
     }
   });
 
-  it('java\\tscript:, a leading U+0001, &#x09; and VBScript links lose their link; C:\\ paths and other schemes stay', () => {
+  it('only http, https, mailto, tel and addresses with no scheme keep their link, read after removing controls and case', () => {
     const link = (href: string, text: string) => ({ type: 'link' as const, href, content: [{ type: 'text' as const, text, styles: {} }] });
-    const para = { id: 'p', type: 'paragraph' as const, props: {}, children: [], content: [
-      link('java\tscript:alert(1)', 'sekme'), link('\u0001javascript:alert(1)', 'kontrol'), link(' JavaScript:alert(1)', 'büyük'),
-      link('vbscript:msgbox(1)', 'vb'), link('C:\\dosya.md', 'yol'), link('ftp://ornek.test/a', 'ftp'),
-    ] };
+    const kept = ['https://ornek.test/a', 'HTTP://ornek.test/b', 'mailto:a@ornek.test', 'tel:+905550000000', './not.md', '../üst/sayfa.md', '#bolum', '?q=1', '//ornek.test/c'];
+    const dropped = ['java\tscript:alert(1)', '\u0001javascript:alert(1)', ' JavaScript:alert(1)', 'vbscript:msgbox(1)', 'data:text/html,x', 'file:///etc/passwd', 'blob:https://ornek.test/1', 'ornekapp://ac', 'ftp://ornek.test/a', 'C:\\dosya.md'];
+    const para = { id: 'p', type: 'paragraph' as const, props: {}, children: [], content: [...kept, ...dropped].flatMap((href, i) => [link(href, `bağ${i}`), { type: 'text' as const, text: ' ', styles: {} }]) };
     const md = `${blocksToMarkdown([para])}\n[varlık](java&#x09;script:alert(1))`;
     const blocks = importMarkdownParts(md, 200_000).flatMap((p) => markdownToBlocks(p, uuid));
-    const links = blocks.flatMap((x) => (Array.isArray(x.content) ? x.content : [])).filter((i) => i.type === 'link');
-    expect(links.map((l) => (l as { href: string }).href)).toEqual(['C:\\dosya.md', 'ftp://ornek.test/a']);
-    const text = blocks.map((x) => (Array.isArray(x.content) ? x.content : []).map((i) => (i.type === 'text' ? i.text : i.type === 'link' ? i.content.map((c) => c.text).join('') : '')).join('')).join('|');
-    for (const word of ['sekme', 'kontrol', 'büyük', 'vb', 'varlık']) expect(text).toContain(word);
+    const inline = blocks.flatMap((x) => (Array.isArray(x.content) ? x.content : []));
+    expect(inline.filter((i) => i.type === 'link').map((l) => (l as { href: string }).href)).toEqual(kept);
+    // A dropped link keeps its text.
+    const text = inline.map((i) => (i.type === 'text' ? i.text : i.type === 'link' ? i.content.map((c) => c.text).join('') : '')).join('');
+    for (let i = 0; i < kept.length + dropped.length; i++) expect(text).toContain(`bağ${i}`);
+    expect(text).toContain('varlık');
   });
 });
 
