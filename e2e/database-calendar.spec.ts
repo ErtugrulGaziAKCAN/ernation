@@ -275,9 +275,11 @@ test('week mode shows the 7 days of the current week', async () => {
   await openCalendar(owner, small, smallView);
   await owner.getByTestId('cal-mode-week').click();
   await expect(owner.getByTestId('cal-day')).toHaveCount(7);
-  // The week of the page's own today (its focused day), not the test process's clock at load: the
-  // spec passes across midnight too (review M9).
+  // The week of today as the test knows it: the page's focused day must be the test's own day (or,
+  // run across midnight, the day before or after it), and the week shown is that day's (re-review N6).
   const focus = (await owner.locator('[data-testid="cal-day"][tabindex="0"]').getAttribute('data-cal-focus'))!;
+  const near = [-1, 0, 1].map((d) => localDay(new Date(NOW.getFullYear(), NOW.getMonth(), NOW.getDate() + d)));
+  expect(near).toContain(focus);
   const [fy, fm, fd] = focus.split('-').map(Number) as [number, number, number];
   const shown = new Date(fy, fm - 1, fd);
   const monday = new Date(shown.getFullYear(), shown.getMonth(), shown.getDate() - ((shown.getDay() + 6) % 7));

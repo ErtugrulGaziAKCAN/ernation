@@ -118,13 +118,17 @@ export function Peek({ pageId, view, rowId }: { pageId: string; view: string | n
   // it closes: to the row last shown when the view draws it (review M6), else where it was.
   const shownRow = useRef(rowId);
   shownRow.current = rowId;
+  // The view the row was walked in: focus goes back inside it (two blocks of one database, re-review N4).
+  const shownIn = useRef(source);
+  shownIn.current = source;
   useEffect(() => {
     const before = document.activeElement as HTMLElement | null;
     const first = shownRow.current;
     ref.current?.querySelector<HTMLElement>('[role="dialog"]')?.focus();
     return () => {
       const last = shownRow.current;
-      const to = last !== first ? rowControl(last) : null;
+      const root = shownIn.current?.root?.() ?? null;
+      const to = last !== first ? rowControl(last, root?.isConnected ? root : document) : null;
       if (to) to.focus();
       else if (before?.isConnected) before.focus();
     };

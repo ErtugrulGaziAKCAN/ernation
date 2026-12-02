@@ -90,7 +90,12 @@ export function focusAfterArrow(from: string | null, rowId: string, focus: 'lost
 // --- the views a peek moves through ----------------------------------------------------------------
 
 /** A database view while it shows: its store (rows in the order shown, `loadMore`) and where its rows open. */
-export type PeekSource = { store: DbStore; mode(): Mode | 'full' };
+export type PeekSource = {
+  store: DbStore;
+  mode(): Mode | 'full';
+  /** The view's own element: a closed peek gives focus back to a row control inside it (two blocks of one database on a page, re-review N4). */
+  root?(): HTMLElement | null;
+};
 
 const sources = new Set<PeekSource>();
 const listeners = new Set<() => void>();

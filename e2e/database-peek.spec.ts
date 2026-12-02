@@ -409,7 +409,7 @@ test('the peek’s "⋯" duplicates the row (the copy opens in the peek) and del
   await expect(rowTitled(owner, 'Görev 5')).toHaveCount(1, { timeout: 10_000 });
 });
 
-test('the table’s row handle and Shift+F10 open the row menu (P5-R83 I3)', async () => {
+test('the table’s row handle, Shift+F10 and the "⋯" beside "Aç" open the row menu (P5-R83 I3, re-review N5)', async () => {
   await openDb(owner);
   const tr = rowTitled(owner, 'Görev 6');
   await tr.hover();
@@ -421,6 +421,21 @@ test('the table’s row handle and Shift+F10 open the row menu (P5-R83 I3)', asy
   // From the keyboard: Shift+F10 on the row's "Aç".
   await tr.getByTestId('db-open-row').focus();
   await owner.keyboard.press('Shift+F10');
+  await expect(menu).toBeVisible();
+  await owner.keyboard.press('Escape');
+  await expect(menu).toHaveCount(0);
+  // And with Tab: "⋯" right after "Aç", named, opened by Enter and by Space (re-review N5).
+  await tr.getByTestId('db-open-row').focus();
+  await owner.keyboard.press('Tab');
+  const more = tr.getByTestId('db-row-menu');
+  await expect(more).toBeFocused();
+  await expect(more).toHaveAccessibleName('Görev 6: satır işlemleri');
+  await expect(more).toBeVisible();
+  await owner.keyboard.press('Enter');
+  await expect(menu).toBeVisible();
+  await owner.keyboard.press('Escape');
+  await expect(more).toBeFocused();
+  await owner.keyboard.press('Space');
   await expect(menu).toBeVisible();
   await owner.keyboard.press('Escape');
 });

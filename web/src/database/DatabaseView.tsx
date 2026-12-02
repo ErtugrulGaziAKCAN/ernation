@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useMemo, useState, type MouseEvent, type ReactNode } from 'react';
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type MouseEvent, type ReactNode } from 'react';
 import { EMBEDDED_LOAD_LIMIT, type FullView } from '@ernation/shared';
 import { api, ApiError, type DatabaseInfo, type LinkedViews } from '../api';
 import { errorText, messages, useLocale, useT } from '../i18n';
@@ -151,7 +151,8 @@ export function DatabaseView({
   }, [seen, failure]);
   // A peek over this view moves through its rows (an embedded one too: its rows open as a peek over
   // the page, M9). Each view registers its own source, and a row opened here names it (N3).
-  const peekSource = useMemo((): PeekSource => ({ store, mode: () => store.getState().view?.open_in ?? 'side' }), [store]);
+  const viewRoot = useRef<HTMLDivElement>(null);
+  const peekSource = useMemo((): PeekSource => ({ store, mode: () => store.getState().view?.open_in ?? 'side', root: () => viewRoot.current }), [store]);
   useEffect(() => registerPeekSource(peekSource), [peekSource]);
   const state = useDbState(store);
   // An address naming a view that is gone (deleted meanwhile) shows the first: the address follows.
@@ -293,7 +294,7 @@ export function DatabaseView({
 
   return (
     <DraftContext.Provider value={store.beginDraft}>
-      <div className={`db-view${embedded ? ' db-embedded' : ''}`} data-testid="database-view" data-database={embedded ? db : undefined}>
+      <div ref={viewRoot} className={`db-view${embedded ? ' db-embedded' : ''}`} data-testid="database-view" data-database={embedded ? db : undefined}>
         {embedded && <EmbedHead db={db} title={title} viewName={link && state.view ? viewLabel(m, state.view) : null} />}
         <Toolbar
           store={store}

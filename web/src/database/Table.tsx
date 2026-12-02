@@ -1,5 +1,5 @@
 import { groupChange, type CalcFunction, type FullView, type PropertyDef, type PropertyType, type Schema } from '@ernation/shared';
-import { ChevronDown, ChevronRight, GripVertical, PanelTopOpen, Plus } from 'lucide-react';
+import { ChevronDown, ChevronRight, Ellipsis, GripVertical, PanelTopOpen, Plus } from 'lucide-react';
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ClipboardEvent, type CSSProperties, type DragEvent, type FocusEvent, type KeyboardEvent, type ReactNode } from 'react';
 import type { DbRow } from '../api';
 import { currentPlatform } from '../editor/shortcuts';
@@ -52,8 +52,9 @@ export { PropertyName } from './table/TableHeader';
 // - Sub-items: nested under their parent with a disclosure triangle, flat, or off (the view's
 //   `table.sub_items`).
 // - Rows move by the handle at their left (`edit_content`, table/row-dnd.ts), never in a sorted view.
-//   A click on the handle, a right click on the row, or ContextMenu / Shift+F10 in it opens the row's
-//   menu: "Çoğalt" and "Sil" (RowActions.tsx, P5-R83 I3), as the reader's rights allow.
+//   A click on the handle, "⋯" beside "Aç" (a grid control: Tab, the arrows, Enter or Space), a right
+//   click on the row, or ContextMenu / Shift+F10 in it opens the row's menu: "Çoğalt" and "Sil"
+//   (RowActions.tsx, P5-R83 I3), as the reader's rights allow.
 // Sizes come from theme.css tokens (table/layout.ts; parity §3.1, §3.3: 14 px text, 33 px rows,
 // 6 px 8 px cell padding).
 
@@ -557,6 +558,23 @@ export function Table(props: {
             <PanelTopOpen size={14} aria-hidden />
             {m.database.openRow}
           </button>
+          {anyRight(rowMenu.rightsOf(r)) && (
+            // The row's menu from the keyboard too (re-review N5): beside "Aç", in the grid's roving
+            // tab stop (Tab and the arrows reach it), shown on hover or focus; Enter or Space opens it.
+            <button
+              type="button"
+              className="db-open-row db-row-menu"
+              data-testid="db-row-menu"
+              data-nav=""
+              aria-label={m.database.rowActions.more(r.title || m.untitled)}
+              title={m.database.rowActions.more(r.title || m.untitled)}
+              aria-haspopup="menu"
+              aria-expanded={rowMenu.openFor === r.id}
+              onClick={(e) => rowMenu.open(e.currentTarget, refOf(r))}
+            >
+              <Ellipsis size={14} aria-hidden />
+            </button>
+          )}
         </div>
       </th>
     );
