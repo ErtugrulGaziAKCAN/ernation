@@ -138,6 +138,13 @@ test('settings from 375 px to the full window: the People toolbar and every row 
         expect(t.x >= line.x - 0.5 && t.x + t.width <= line.x + line.width + 0.5, `${at}: ${await tab.textContent()}`).toBe(true);
       }
       expect(await panel.evaluate((el) => el.scrollWidth - el.clientWidth), at).toBeLessThanOrEqual(0);
+      if (width === 1280) {
+        // A desktop window keeps Notion's one-line toolbar: the tabs, the search and "Üye ekle" side by side.
+        const middle = (b: { y: number; height: number }) => b.y + b.height / 2;
+        const line = middle((await tabs.boundingBox())!);
+        expect(Math.abs(middle((await search.boundingBox())!) - line), at).toBeLessThanOrEqual(8);
+        expect(Math.abs(middle((await add.boundingBox())!) - line), at).toBeLessThanOrEqual(8);
+      }
     }
     await win.getByRole('tab', { name: 'Kişiler' }).click();
     await win.getByTestId('settings-people').getByRole('textbox', { name: 'Ad ya da e-posta ile arayın' }).fill('uye@');

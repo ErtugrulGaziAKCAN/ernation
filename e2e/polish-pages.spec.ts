@@ -1,4 +1,4 @@
-import { expect, test, type BrowserContext, type Locator, type Page, type Route } from '@playwright/test';
+import { expect, test, type BrowserContext, type Locator, type Page, type Request, type Route } from '@playwright/test';
 import { apiIn, createWatch, OWNER, signInViaUi, titleBox } from './helpers';
 import { altGr, compose, TURKISH_Q_ALTGR } from './polish-keys';
 
@@ -162,17 +162,25 @@ test('"Yeni" in an inline database puts the caret in the new row\'s title cell: 
     expect(await bodyText(owner)).not.toMatch(/Yeni|日本|@|Çift|Sonra/);
   }
 
-  // A double "Yeni": two rows, and what was typed lands once, in the first.
+  // A double "Yeni": two rows, and what was typed lands once, in the row of the press made last.
   await reopen();
-  const both = [created(), created()];
+  // The two rows' ids, in the order their requests were sent.
+  const sent: Request[] = [];
+  const onSent = (r: Request) => void (r.method() === 'POST' && rows.test(new URL(r.url()).pathname) && sent.push(r));
+  owner.on('request', onSent);
   const add = dbBlocks(owner).getByTestId('db-new-row');
   await add.click();
   await add.click({ force: true });
   await owner.keyboard.type('Çift');
-  await Promise.all(both);
+  await expect.poll(() => sent.length).toBe(2);
+  owner.off('request', onSent);
+  const answers = await Promise.all(sent.map(async (r) => (await r.response())!));
+  const second = await rowIdOf(Promise.resolve(answers[1]!));
+  await expect(cell()).toHaveValue('Çift', { timeout: 10_000 });
+  expect(await cell().evaluate((el) => el.closest<HTMLElement>('tr[data-row]')?.dataset.row)).toBe(second);
+  await owner.keyboard.press('Enter');
   await expect(titled('Çift')).toHaveCount(1, { timeout: 10_000 });
   await expect(dbBlocks(owner).getByText('ÇiftÇift')).toHaveCount(0);
-  await owner.keyboard.press('Escape');
   expect(await bodyText(owner)).not.toMatch(/Yeni|日本|@|Çift|Sonra/);
 
   // "Yeni" then ⌘N while the row is being made: the newest press owns the text; the row's cell opens
