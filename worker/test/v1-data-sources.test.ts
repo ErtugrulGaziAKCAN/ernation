@@ -2,7 +2,7 @@ import { env, runInDurableObject, SELF } from 'cloudflare:test';
 import type { Schema } from '@ernation/shared';
 import { beforeAll, describe, expect, it } from 'vitest';
 import { dbHelpers, json, ops, pid, rows } from './db-helpers';
-import { bootstrapOwner, createTeamspace, newUser, ORIGIN, send, type Who } from './helpers';
+import { bootstrapOwner, createTeamspace, insertPage, newUser, ORIGIN, send, type Who } from './helpers';
 import { ok as mcpOk, refused as mcpRefused } from './mcp-helpers';
 import type { Workspace } from '../src/databases/workspace-do';
 
@@ -745,5 +745,91 @@ describe('MCP url, files and new rows keep hidden data (P7-R75)', () => {
       pages: [{ title: 'Yazılır', properties: { Notlar: `<mention-page id="${f.seen}">Görülen</mention-page>`, Bağlantı: `${ORIGIN}/p/${f.seen}` } }],
     });
     expect(await rowCount(f.db.id)).toBe(before + 1);
+  });
+});
+
+describe('database description and self relation pairs (P7-R78)', () => {
+  const text = (t: string) => ({ type: 'text', text: t, styles: {} });
+  const mention = (id: string, label: string) => ({ type: 'mention', props: { kind: 'page', id, date: '', label } });
+  const stored = async (db: string) => JSON.parse((await env.DB.prepare('SELECT description FROM databases WHERE page_id = ?').bind(db).first<string>('description')) ?? 'null');
+  const plain = (rt: { plain_text: string }[]) => rt.map((t) => t.plain_text).join('');
+
+  /** A database the member edits whose description mentions a page they see and one only the owner sees. */
+  async function described() {
+    const secret = await insertPage({ title: 'Sahibin notu', createdBy: owner.id, privateOf: owner.id });
+    const open = await pageFor([[member, 'view']], 'Kurallar');
+    const db = await newDb(owner, 'Açıklamalı', [], [[member, 'edit']]);
+    const desc = [text('Kurallar: '), mention(open, 'Kurallar'), text(' ve '), mention(secret, 'Sahibin notu')];
+    expect((await send('PATCH', `/api/pages/${db.id}`, owner, { description: desc })).status).toBe(200);
+    return { db: db.id, secret, open, desc };
+  }
+
+  it('GET database and data source give the description as rich text; a page the reader cannot see is the inaccessible placeholder', async () => {
+    const { db, secret, open } = await described();
+    for (const path of [`/v1/databases/${db}`, `/v1/data_sources/${db}`]) {
+      const res = await v1(`GET`, path, memberRead);
+      const body = await res.text();
+      expect(res.status, body).toBe(200);
+      expect(body).not.toContain(secret);
+      expect(body).not.toContain('Sahibin notu');
+      const d = (JSON.parse(body) as { description: { type: string; plain_text: string; mention?: unknown; $hidden?: number }[] }).description;
+      expect(plain(d)).toBe('Kurallar: Kurallar ve Erişilemeyen sayfa');
+      expect(d[1]).toMatchObject({ type: 'mention', mention: { type: 'page', page: { id: open } } });
+      expect(d[3]).toMatchObject({ type: 'text', $hidden: 0 });
+    }
+    // The owner sees both mentions; none is an empty array.
+    const full = await v1ok('GET', `/v1/data_sources/${db}`, ownerToken);
+    expect(full.description[3]).toMatchObject({ type: 'mention', mention: { type: 'page', page: { id: secret } } });
+    expect((await v1ok('GET', `/v1/databases/${gorevler.id}`, memberRead)).description).toEqual([]);
+  });
+
+  it('POST and PATCH /v1/databases and PATCH /v1/data_sources write it; a placeholder written back keeps the hidden mention; a forged one or a new hidden mention → 409 hidden_reference_changed', async () => {
+    const parent = await pageFor([[member, 'full']], 'Açıklama evi');
+    const made = await v1ok('POST', '/v1/databases', memberToken, {
+      parent: { type: 'page_id', page_id: parent }, title: [{ type: 'text', text: { content: 'Hatalar' } }],
+      description: [{ type: 'text', text: { content: 'Açık ' } }, { type: 'text', text: { content: 'hatalar' }, annotations: { bold: true } }],
+      initial_data_source: { properties: {} },
+    });
+    expect(plain(made.description)).toBe('Açık hatalar');
+    expect(await stored(made.id)).toEqual([text('Açık '), { type: 'text', text: 'hatalar', styles: { bold: true } }]);
+    const patched = await v1ok('PATCH', `/v1/databases/${made.id}`, memberToken, { description: [{ type: 'text', text: { content: 'Kapalı' } }] });
+    expect(plain(patched.description)).toBe('Kapalı');
+    const ds = await v1ok('PATCH', `/v1/data_sources/${made.id}`, memberToken, { description: [] });
+    expect(ds.description).toEqual([]);
+    expect(await stored(made.id)).toBeNull();
+
+    // Read, changed around the placeholder and written back: the stored hidden mention stays.
+    const { db, secret, open, desc } = await described();
+    const read = (await v1ok('GET', `/v1/databases/${db}`, memberToken)).description as Record<string, unknown>[];
+    const back = [{ type: 'text', text: { content: 'Kurallar (güncel): ' } }, ...read.slice(1)];
+    await v1ok('PATCH', `/v1/data_sources/${db}`, memberToken, { description: back });
+    expect(await stored(db)).toEqual([text('Kurallar (güncel): '), mention(open, 'Kurallar'), text(' ve '), mention(secret, 'Sahibin notu')]);
+    // Dropping, forging or adding a hidden reference is refused, and nothing is written.
+    const before = await stored(db);
+    await v1err(await v1('PATCH', `/v1/databases/${db}`, memberToken, { description: read.slice(0, 3) }), 409, 'conflict_error', 'hidden_reference_changed');
+    await v1err(await v1('PATCH', `/v1/databases/${db}`, memberToken, { description: [...read, { type: 'text', text: { content: 'x' }, $hidden: 1 }] }), 409, 'conflict_error', 'hidden_reference_changed');
+    await v1err(
+      await v1('PATCH', `/v1/databases/${db}`, memberToken, { description: [{ type: 'mention', mention: { type: 'page', page: { id: secret } } }] }),
+      409, 'conflict_error', 'hidden_reference_changed',
+    );
+    expect(await stored(db)).toEqual(before);
+    expect(desc).toHaveLength(4);
+    // Not rich text → 400.
+    await v1err(await v1('PATCH', `/v1/databases/${db}`, memberToken, { description: 'düz' }), 400, 'validation_error', 'invalid_rich_text');
+  });
+
+  it('a self relation pair: dual_property names the partner; PATCH data source with synced_property_name makes the pair, its own name a self-partner', async () => {
+    const db = await newDb(owner, 'Mekanikler', [], [[member, 'edit']]);
+    const out = await v1ok('PATCH', `/v1/data_sources/${db.id}`, memberToken, {
+      properties: {
+        'Bağımlı Olduğu': { relation: { data_source_id: db.id, type: 'dual_property', dual_property: { synced_property_name: 'Bunu Bekleyen' } } },
+        İlgili: { relation: { data_source_id: db.id, type: 'dual_property', dual_property: { synced_property_name: 'İlgili' } } },
+      },
+    });
+    const p = out.properties;
+    expect(Object.keys(p).sort()).toEqual(['Ad', 'Bağımlı Olduğu', 'Bunu Bekleyen', 'İlgili'].sort());
+    expect(p['Bağımlı Olduğu'].relation).toEqual({ data_source_id: db.id, database_id: db.id, type: 'dual_property', dual_property: { synced_property_id: p['Bunu Bekleyen'].id, synced_property_name: 'Bunu Bekleyen' } });
+    expect(p['Bunu Bekleyen'].relation).toMatchObject({ type: 'dual_property', dual_property: { synced_property_id: p['Bağımlı Olduğu'].id, synced_property_name: 'Bağımlı Olduğu' } });
+    expect(p.İlgili.relation).toMatchObject({ dual_property: { synced_property_id: p.İlgili.id, synced_property_name: 'İlgili' } });
   });
 });

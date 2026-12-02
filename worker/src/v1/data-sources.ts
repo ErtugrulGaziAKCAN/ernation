@@ -10,7 +10,7 @@ import { callerOf, workspace } from '../databases/stub';
 import type { AppEnv } from '../env';
 import { patchPage } from '../pages/write';
 import { sendPageMeta } from '../rooms/page-room';
-import { databaseObject, databaseRowStmt, plainOf, resolveDatabase, v1Body, type DatabaseRow } from './databases';
+import { databaseObject, databaseRowStmt, descriptionInput, descriptionOf, plainOf, resolveDatabase, v1Body, type DatabaseRow } from './databases';
 import { v1Json, v1User } from './door';
 
 // /v1/data_sources and /v1/pages/:id/properties/:propId (Plan 7 Task 3; spec §8). A database's one
@@ -50,15 +50,16 @@ function relatedOf(r: D1Result | undefined): Map<string, RelatedDb> {
 }
 
 /** Notion's data source object of a database's row and its related databases. */
-function dataSourceObject(c: Context<AppEnv>, row: DatabaseRow, related: Map<string, RelatedDb>): Record<string, unknown> {
-  const db = databaseObject(c, row);
+function dataSourceObject(c: Context<AppEnv>, row: DatabaseRow, related: Map<string, RelatedDb>, seen: (id: string) => boolean): Record<string, unknown> {
+  const db = databaseObject(c, row, seen);
   const ds = row.data_source_id ?? row.id;
   const schema = parseSchema(row.schema) ?? { properties: [], sub_items: null };
   return {
     object: 'data_source',
     id: ds,
     title: db.title,
-    description: [],
+    // The database's description (P7-R78): a database has one data source.
+    description: db.description,
     properties: notionProperties(schema, { id: row.id, ds }, related),
     parent: { type: 'database_id', database_id: row.id },
     database_parent: db.parent,
@@ -80,7 +81,7 @@ async function dataSourceAnswer(c: Context<AppEnv>, me: AuthUser, raw: string): 
   const { extra } = await resolveDatabase(c, me, raw, (id) => [databaseRowStmt(c.env.DB, id, me.id), relatedStmt(c.env.DB, id, me.id)]);
   const row = extra[0]?.results[0] as DatabaseRow | undefined;
   if (!row) fail(404, 'page_not_found');
-  return c.json(dataSourceObject(c, row, relatedOf(extra[1])));
+  return c.json(dataSourceObject(c, row, relatedOf(extra[1]), await descriptionOf(c, me, row)));
 }
 
 export const v1DataSources = new Hono<AppEnv>();
@@ -149,8 +150,8 @@ function schemaOps(schema: Schema, props: Record<string, unknown>, ctx: Paramete
 }
 
 /**
- * PATCH /v1/data_sources/:id { title?, properties? } (`update_content`): the title is the database
- * page's (patchPage), the properties become schema ops in one `updateSchema` call (the DO checks
+ * PATCH /v1/data_sources/:id { title?, description?, properties? } (`update_content`): the title and
+ * the description (P7-R78) are the database page's (patchPage), the properties become schema ops in one `updateSchema` call (the DO checks
  * `edit` and refuses what Plan 4 refuses). A relation input's data source id is resolved in the read
  * batch, as everywhere (P7-R14/F7). Every input is checked first and the schema ops run before the
  * title, so a refused op writes no title (review m5). Answers the data source object.
@@ -161,6 +162,7 @@ v1DataSources.patch('/:id', async (c) => {
   const props = body.properties ?? {};
   if (!isObj(props)) fail(400, 'invalid_schema');
   const title = plainOf(body.title);
+  if (body.description !== undefined && body.description !== null && !Array.isArray(body.description)) fail(400, 'invalid_rich_text');
   const refs = relationRefs(props);
   const db = c.env.DB;
   const { id, extra } = await resolveDatabase(c, me, c.req.param('id'), (dbId) => [
@@ -173,13 +175,18 @@ v1DataSources.patch('/:id', async (c) => {
   const schema = parseSchema(row.schema) ?? fail(409, 'schema_conflict');
   const related = relatedOf(extra[1]);
   const sources = new Map(((extra[2]?.results ?? []) as AddressRow[]).map((r) => [r.a, r.id] as const));
+  // The description (P7-R78) over the stored one, checked before any write.
+  const description = body.description !== undefined ? await descriptionInput(c, me, body.description, row.description) : undefined;
   const ops = schemaOps(schema, props, {
     dbOf: (ds) => sources.get(ds) ?? ds,
     schema,
     schemaOf: (t) => (t === id ? schema : related.get(t)?.schema ?? null),
   });
   if (ops.length > 0) unwrap(await workspace(c.env).updateSchema(callerOf(me), id, ops));
-  if (title !== undefined) await patchPage(db, me, id, { title }, (m) => c.executionCtx.waitUntil(sendPageMeta(c.env, id, m)));
+  if (title !== undefined || description !== undefined) {
+    const fields = { ...(title !== undefined ? { title } : {}), ...(description !== undefined ? { description } : {}) };
+    await patchPage(db, me, id, fields, (m) => c.executionCtx.waitUntil(sendPageMeta(c.env, id, m)));
+  }
   return dataSourceAnswer(c, me, id);
 });
 

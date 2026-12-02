@@ -1,9 +1,14 @@
-import { databaseDescription } from '@ernation/shared';
+import { agentMergeHiddenRefs, databaseDescription, mergeHiddenRefs, pageRefsOf, type InlineContent, type RichInline } from '@ernation/shared';
 import { rankOnPageSql } from '../acl/acl';
 import { fail } from '../auth/http';
+import type { AuthUser } from '../auth/session';
+import { visibleIds } from '../content/content';
 
 // A database's description (P7-R78): `databases.description`, the JSON of its inline content
-// (shared `databaseDescription`), or NULL. Reads mask in D1, so the Worker never parses it.
+// (shared `databaseDescription`), or NULL. The web's read (GET /api/databases/:id) masks page
+// mentions in D1 (`descriptionSql`), so the Worker never parses it; /v1 and MCP read it raw and mask
+// in the Worker with the caller's visibility of the pages it names (`descriptionSeen`), so their
+// placeholders round-trip through a write (`mergedDescription`).
 
 /** A page mention the reader cannot see, as every read of a description gives it: no id, no label. */
 export const MASKED_PAGE_MENTION = { type: 'mention', props: { kind: 'page', id: '', date: '', label: '' } } as const;
@@ -26,4 +31,49 @@ export function descriptionColumn(input: unknown): string | null {
   const r = databaseDescription(input);
   if (!r.ok) return fail(400, 'invalid_request');
   return r.value === null ? null : JSON.stringify(r.value);
+}
+
+/** A stored description column, parsed (null for none, or a value that is not a list). */
+export function parseDescription(text: string | null | undefined): InlineContent[] | null {
+  if (!text) return null;
+  try {
+    const v = JSON.parse(text) as unknown;
+    return Array.isArray(v) ? (v as InlineContent[]) : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Which pages the caller sees among those `values` name (page mentions and links of this workspace,
+ * `pageRefsOf`): one D1 call, none when they name none. For the reads and writes that mask in the
+ * Worker (/v1, MCP), where Notion's and the agent's placeholders must round-trip (P7-R52, P7-R72);
+ * a template reads as missing for a token or AI caller (P7-R68).
+ */
+export async function descriptionSeen(db: D1Database, me: AuthUser, origin: string, ...values: unknown[]): Promise<(id: string) => boolean> {
+  const ids = [...new Set(values.flatMap((v) => pageRefsOf(v, origin)))];
+  const seen = await visibleIds(db, ids, me);
+  return (id) => seen.has(id);
+}
+
+/**
+ * A description written over the `stored` one through /v1 (Notion rich text, `$hidden` placeholders)
+ * or MCP (markdown, id-less mention placeholders; `agent`): each placeholder takes back the stored
+ * reference it stands for; a placeholder dropped, moved, changed or forged, or a new reference to a
+ * page the writer cannot see → 409 hidden_reference_changed (mergeHiddenRefs, P7-R52/R72).
+ */
+export async function mergedDescription(
+  db: D1Database,
+  me: AuthUser,
+  origin: string,
+  stored: InlineContent[] | null,
+  incoming: readonly RichInline[],
+  agent = false,
+): Promise<InlineContent[]> {
+  const written = incoming.filter((i): i is InlineContent => i.type !== 'hidden');
+  const visible = await descriptionSeen(db, me, origin, stored, written);
+  const ctx = { visible, origin };
+  const r = agent ? agentMergeHiddenRefs(stored, written, ctx) : mergeHiddenRefs(stored, incoming, ctx);
+  if (!r.ok) return fail(409, 'hidden_reference_changed', { params: { property: 'description' } });
+  return r.inline;
 }

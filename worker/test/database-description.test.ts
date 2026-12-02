@@ -5,7 +5,7 @@ import { databaseStatements } from '../src/databases/routes';
 import type { Env } from '../src/env';
 import { dbHelpers, json, refusal } from './db-helpers';
 import { bootstrapOwner, countingDb, createTeamspace, mintToken, newUser, send, type Who } from './helpers';
-import { ok as mcpOk } from './mcp-helpers';
+import { ok as mcpOk, refused as mcpRefused } from './mcp-helpers';
 
 // A database's description (P7-R78; Notion's rich-text description under the title): stored in
 // `databases.description` as rich text with a rich_text value's limits, written with the database
@@ -118,6 +118,25 @@ describe('database description', () => {
     // A database without one has none in fetch.
     const { id: plain } = await newDb(ali, 'Boş', [], [[bea, 'view']]);
     expect((await mcpOk(token, 'fetch', { id: plain })).description).toBeUndefined();
+  });
+
+  it('MCP: a masked description written back keeps its hidden mention; a dropped or forged placeholder, or a new hidden mention, is refused', async () => {
+    const secret = await pageFor([[ali, 'full']], 'Gizli plan');
+    const { id: db } = await newDb(ali, 'Ortak', [], [[bea, 'edit']]);
+    expect((await describe_(ali, db, [text('Bkz. '), pageMention(secret, 'Gizli plan')])).status).toBe(200);
+    const token = await mintToken(bea);
+    const read = (await mcpOk(token, 'fetch', { id: db })).description as string;
+    expect(read).toBe('Bkz. <mention-page>Erişilemeyen sayfa</mention-page>');
+    const out = await mcpOk(token, 'update-database', { id: db, description: `Bakınız: ${read.slice(5)}`, changes: [] });
+    expect(out.description).toBe('Bakınız: <mention-page>Erişilemeyen sayfa</mention-page>');
+    expect(await stored(db)).toEqual([text('Bakınız: '), pageMention(secret, 'Gizli plan')]);
+    for (const bad of ['Bakınız: yok', 'Bakınız: <mention-page>Başka</mention-page>', `<mention-page id="${secret}">Gizli plan</mention-page>`]) {
+      expect(await mcpRefused(token, 'update-database', { id: db, description: bad, changes: [] }), bad).toBe('hidden_reference_changed');
+    }
+    expect(await stored(db)).toEqual([text('Bakınız: '), pageMention(secret, 'Gizli plan')]);
+    // A new database's description may name only pages the agent sees.
+    expect(await mcpRefused(token, 'create-database', { parent: { type: 'page', id: await pageFor([[bea, 'full']]) }, title: 'Yeni', description: `<mention-page id="${secret}">x</mention-page>` }))
+      .toBe('hidden_reference_changed');
   });
 
   it('MCP create-database and update-database take it as markdown', async () => {

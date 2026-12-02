@@ -1,4 +1,4 @@
-import { atLeast, fromNotionPropertyInput, isObj, refsOfHref, toNotionPage, toRichText, uuidOf, type NotionCtx, type PageMeta, type PropertyInput } from '@ernation/shared';
+import { atLeast, fromNotionPropertyInput, fromRichText, isObj, refsOfHref, toNotionPage, toRichText, uuidOf, type InlineContent, type NotionCtx, type PageMeta, type PropertyInput } from '@ernation/shared';
 import { Hono, type Context } from 'hono';
 import { checkLevel, pageAccess, rankOnPageSql, type PageAccess } from '../acl/acl';
 import { fail, jsonBody } from '../auth/http';
@@ -7,6 +7,7 @@ import { appendSubpages, relinkRestored } from '../content/content';
 import { dataSourceStmt, type AddressRow } from '../databases/address';
 import { unwrap } from '../databases/result';
 import { createDatabase } from '../databases/routes';
+import { descriptionSeen, mergedDescription, parseDescription } from '../databases/description';
 import { VISIBLE_NO_TEMPLATES_SQL } from '../export/export';
 import { callerOf, workspace } from '../databases/stub';
 import type { AppEnv } from '../env';
@@ -31,13 +32,15 @@ export type DatabaseRow = {
   id: string; title: string; icon: string | null; cover: string | null; locked: number; trashed_at: number | null;
   created_at: number; created_by: string; edited_at: number; edited_by: string; parent_kind: string; parent_id: string | null; space_kind: string;
   schema: string; data_source_id: string | null; inline: number; parent_seen: number;
+  /** Its description's stored JSON (P7-R78), unmasked: databaseObject masks it with `seen`. */
+  description: string | null;
 };
 
 /** The database page and its `databases` row (?1 the database, ?2 the caller): `parent_seen` says whether the caller sees its parent page. */
 export function databaseRowStmt(db: D1Database, id: string, userId: string): D1PreparedStatement {
   return db.prepare(
     `SELECT p.id, p.title, p.icon, p.cover, p.locked, p.trashed_at, p.created_at, p.created_by, p.edited_at, p.edited_by, p.parent_kind, p.parent_id, p.space_kind,
-            d.schema, d.data_source_id, d.inline,
+            d.schema, d.data_source_id, d.inline, d.description,
             (p.parent_kind IN ('page', 'database') AND EXISTS (SELECT 1 FROM pages pp WHERE pp.id = p.parent_id AND ${rankOnPageSql('pp', '?2')} > 0)) AS parent_seen
      FROM pages p JOIN databases d ON d.page_id = p.id WHERE p.id = ?1 AND p.kind = 'database'`,
   ).bind(id, userId);
@@ -123,7 +126,11 @@ async function seenAddresses(c: Context<AppEnv>, me: AuthUser, values: [string |
 }
 
 /** Notion's database object (data_sources: its one data source) from its row. */
-export function databaseObject(c: Context<AppEnv>, row: DatabaseRow): Record<string, unknown> {
+/**
+ * The database object of `row`. `seen`: which pages its description names the reader sees
+ * (`descriptionOf`); a page they cannot see reads as Notion's inaccessible placeholder (P7-R78).
+ */
+export function databaseObject(c: Context<AppEnv>, row: DatabaseRow, seen: (id: string) => boolean = () => false): Record<string, unknown> {
   const meta: PageMeta = {
     id: row.id, parent_kind: row.parent_kind, parent_id: row.parent_id, space_kind: row.space_kind, icon: row.icon, cover: row.cover,
     locked: row.locked === 1, trashed_at: row.trashed_at, created_at: row.created_at, created_by: row.created_by, edited_at: row.edited_at,
@@ -135,7 +142,7 @@ export function databaseObject(c: Context<AppEnv>, row: DatabaseRow): Record<str
     object: 'database',
     id: row.id,
     title: toRichText(row.title ? [{ type: 'text', text: row.title, styles: {} }] : [], ctx),
-    description: [],
+    description: toRichText(parseDescription(row.description) ?? [], workerNotionCtx(c, seen)),
     icon: page.icon,
     cover: page.cover,
     parent: page.parent,
@@ -151,12 +158,31 @@ export function databaseObject(c: Context<AppEnv>, row: DatabaseRow): Record<str
   };
 }
 
-/** The database object of `raw` as `me` sees it: one D1 call (two for a differing data source id). */
+/**
+ * Which pages the description of `row` names the caller sees (P7-R78): one D1 call when it names
+ * any, none otherwise.
+ */
+export const descriptionOf = (c: Context<AppEnv>, me: AuthUser, row: DatabaseRow) =>
+  descriptionSeen(c.env.DB, me, new URL(c.req.url).origin, parseDescription(row.description));
+
+/**
+ * A /v1 description input (Notion rich text; null or [] removes it) written over `stored`: its
+ * placeholders take back the stored hidden references; a changed one or a new reference to a page
+ * the writer cannot see → 409 hidden_reference_changed (P7-R52, P7-R78).
+ */
+export async function descriptionInput(c: Context<AppEnv>, me: AuthUser, raw: unknown, stored: string | null): Promise<InlineContent[] | null> {
+  if (raw === null) return null;
+  const r = fromRichText(raw);
+  if (!r.ok) return fail(400, r.code, r.params ? { params: r.params } : {});
+  return mergedDescription(c.env.DB, me, new URL(c.req.url).origin, parseDescription(stored), r.inline);
+}
+
+/** The database object of `raw` as `me` sees it: one D1 call (two for a differing data source id; one more when its description names pages). */
 async function databaseAnswer(c: Context<AppEnv>, me: AuthUser, raw: string): Promise<Response> {
   const { extra } = await resolveDatabase(c, me, raw, (id) => [databaseRowStmt(c.env.DB, id, me.id)]);
   const row = extra[0]?.results[0] as DatabaseRow | undefined;
   if (!row) fail(404, 'page_not_found');
-  return c.json(databaseObject(c, row));
+  return c.json(databaseObject(c, row, await descriptionOf(c, me, row)));
 }
 
 export const v1Databases = new Hono<AppEnv>();
@@ -164,7 +190,7 @@ export const v1Databases = new Hono<AppEnv>();
 v1Databases.get('/:id', (c) => databaseAnswer(c, v1User(c, 'read_content'), c.req.param('id')));
 
 /**
- * POST /v1/databases { parent: { type: 'page_id', page_id }, title?, icon?, is_inline?,
+ * POST /v1/databases { parent: { type: 'page_id', page_id }, title?, description?, icon?, is_inline?,
  * initial_data_source: { properties } } (`insert_content`): a database under a page, as POST
  * /api/databases makes it (a workspace parent → 400 invalid_request). The title property takes the
  * name given there; relations, rollups and formulas go through PATCH /v1/data_sources/:id (Plan 4's
@@ -192,10 +218,13 @@ v1Databases.post('/', async (c) => {
   if (typeof inline !== 'boolean') fail(400, 'invalid_request');
   const icon = body.icon !== undefined ? fileInput(body.icon, true, 'invalid_icon') : undefined;
   await seenAddresses(c, me, [[icon, 'invalid_icon']]);
+  // Its description (P7-R78): no stored value, so no placeholder and no hidden reference passes.
+  const description = body.description !== undefined ? await descriptionInput(c, me, body.description, null) : undefined;
   const { page } = await createDatabase(c.env.DB, me, {
     parent: { kind: 'page', id: pageId },
     title: plainOf(body.title) ?? '',
     ...(icon !== undefined ? { icon } : {}),
+    ...(description !== undefined ? { description } : {}),
     inline,
     properties,
     ...(titleName !== undefined ? { title_name: titleName } : {}),
@@ -207,8 +236,8 @@ v1Databases.post('/', async (c) => {
 });
 
 /**
- * PATCH /v1/databases/:id { title?, icon?, cover?, is_locked?, is_inline?, in_trash? | archived? }
- * (`update_content`): the database page's title, icon, cover and lock (patchPage: `edit`, a lock
+ * PATCH /v1/databases/:id { title?, description?, icon?, cover?, is_locked?, is_inline?, in_trash? | archived? }
+ * (`update_content`): the database page's title, description (P7-R78), icon, cover and lock (patchPage: `edit`, a lock
  * `full`), its placement (the DO, as POST /api/databases/:id/placement), its trash (trashPage /
  * restorePage, `full`). Answers the database object.
  *
@@ -231,8 +260,9 @@ v1Databases.patch('/:id', async (c) => {
   if (title !== undefined) meta.title = title;
   if (body.icon !== undefined) meta.icon = fileInput(body.icon, true, 'invalid_icon');
   if (body.cover !== undefined) meta.cover = fileInput(body.cover, false, 'invalid_cover');
-  const { id, access } = await resolveDatabase(c, me, c.req.param('id'));
-  const named = Object.keys(meta).length > 0;
+  const describes = body.description !== undefined;
+  const { id, access, extra } = await resolveDatabase(c, me, c.req.param('id'), (dbId) => (describes ? [databaseRowStmt(c.env.DB, dbId, me.id)] : []));
+  const named = Object.keys(meta).length > 0 || describes;
   const edits = named || inline !== undefined;
   // A database's lock and trash need `full` (P5-R71), the rest `edit`; a trashed one takes nothing
   // but its restore; a locked one takes edits only with its unlock.
@@ -240,6 +270,8 @@ v1Databases.patch('/:id', async (c) => {
   if (access.page.trashed_at !== null && trash !== false && (edits || lock !== undefined)) fail(404, 'page_not_found');
   if (access.page.locked && lock !== false && edits) fail(409, 'page_locked');
   await seenAddresses(c, me, [[meta.icon as string | null | undefined, 'invalid_icon'], [meta.cover as string | null | undefined, 'invalid_cover']]);
+  // The description (P7-R78) over the stored one, checked before any write.
+  if (describes) meta.description = await descriptionInput(c, me, body.description, (extra[0]?.results[0] as DatabaseRow | undefined)?.description ?? null);
   const db = c.env.DB;
   const onMeta = (m: Parameters<typeof sendPageMeta>[2]) => c.executionCtx.waitUntil(sendPageMeta(c.env, id, m));
   if (trash === false) await restorePage(db, me, id, (p) => c.executionCtx.waitUntil(relinkRestored(c.env, p, me.id)), c.env);

@@ -1,10 +1,10 @@
 import {
   foldCase,
   type Capability,
-  INACCESSIBLE_PAGE,
   inlineToMarkdown,
   type InlineContent,
   markdownToInline,
+  maskAgentInline,
   MAX_MARKDOWN_CHARS,
   MAX_MARKDOWN_UPDATES,
   hasPlaceholder,
@@ -36,7 +36,7 @@ import { createDatabase } from '../databases/routes';
 import { unwrap, type DbResult } from '../databases/result';
 import { LINKED_TYPES, MAX_SCHEMA_OPS, type View } from '../databases/schema-ops';
 import { addressesStmt, addressOf, dataSourceStmt, type AddressRow } from '../databases/address';
-import { descriptionSql } from '../databases/description';
+import { descriptionSeen, mergedDescription, parseDescription } from '../databases/description';
 import { callerOf, workspace } from '../databases/stub';
 import { createPages, MAX_CREATE, movePage, patchPage, requireLive, restorePage, trashPage, type PageMetaOut } from '../pages/write';
 import { appendCopyBlock, DUPLICATE_MAX_PAGES, DUPLICATE_ROWS_PER_HOUR, DUPLICATES_PER_HOUR, type DuplicateAnswer } from '../pages/duplicate';
@@ -345,7 +345,7 @@ const describeSql = (names: 'rollups' | 'all') =>
         }) AS named FROM props WHERE v ->> '$.type' = 'relation' GROUP BY 1)
    SELECT d.page_id AS id, d.schema AS schema,
           (SELECT json_group_array(json_object('id', v.value ->> '$.id', 'name', v.value ->> '$.name', 'type', v.value ->> '$.type')) FROM json_each(d.views) v) AS extra,
-          ${descriptionSql('d.description', '?2')} AS description
+          d.description AS description
    FROM databases d WHERE d.page_id = ?1
    UNION ALL
    SELECT d.page_id, NULL,
@@ -356,34 +356,31 @@ const describeSql = (names: 'rollups' | 'all') =>
 
 type ViewOut = Pick<View, 'id' | 'name' | 'type'>;
 /**
- * A database as describeSql read it: its schema, views, its description as markdown (masked for
- * the caller; null for none) and the related databases the caller can see with their property
- * names by id ({} when not read).
+ * A database as describeSql read it: its schema, views, its stored description (P7-R78; null for
+ * none) and the related databases the caller can see with their property names by id ({} when not
+ * read).
  */
-type Described = { id: string; schema: Schema; views: ViewOut[]; names: Map<string, Record<string, string>>; description: string | null };
+type Described = { id: string; schema: Schema; views: ViewOut[]; names: Map<string, Record<string, string>>; description: InlineContent[] | null };
 
 function describedOf(id: string, res: D1Result | undefined): Described | null {
   const rows = (res?.results ?? []) as { id: string; schema: string | null; extra: string; description: string | null }[];
   const self = rows.find((r) => r.id === id && r.schema !== null);
   if (!self) return null;
   const names = new Map(rows.filter((r) => r.schema === null).map((r) => [r.id, JSON.parse(r.extra) as Record<string, string>]));
-  return { id, schema: JSON.parse(self.schema!) as Schema, views: JSON.parse(self.extra) as ViewOut[], names, description: descriptionMarkdown(self.description) };
+  return { id, schema: JSON.parse(self.schema!) as Schema, views: JSON.parse(self.extra) as ViewOut[], names, description: parseDescription(self.description) };
 }
 
 /**
- * A description (describeSql's masked JSON) as markdown: a page mention the caller cannot see (no
- * id) reads as an id-less <mention-page> with the inaccessible label (P7-R72's placeholder).
+ * A database's answer fields from describeSql: properties, views, and its description as markdown
+ * when it has one (P7-R78), a page the caller cannot see as the id-less <mention-page> placeholder
+ * (maskAgentInline, P7-R72; update-database takes it back). One D1 call when it names pages.
  */
-function descriptionMarkdown(text: string | null): string | null {
-  if (text === null) return null;
-  const items = (JSON.parse(text) as InlineContent[]).map((i): InlineContent =>
-    i.type === 'mention' && i.props.kind === 'page' && i.props.id === '' ? { ...i, props: { ...i.props, label: INACCESSIBLE_PAGE.tr } } : i,
-  );
-  return inlineToMarkdown(items);
+async function describedFields(ctx: ToolCtx, d: Described | null) {
+  const out = { properties: d ? agentProperties(d) : [], views: d?.views ?? [] };
+  if (!d?.description) return out;
+  const visible = await descriptionSeen(ctx.db, ctx.me, ctx.origin, d.description);
+  return { ...out, description: inlineToMarkdown(maskAgentInline(d.description, visible, ctx.origin, 'tr')) };
 }
-
-/** A database's answer fields from describeSql: properties, views, and the description when it has one. */
-const describedFields = (d: Described | null) => ({ properties: d ? agentProperties(d) : [], views: d?.views ?? [], ...(d?.description ? { description: d.description } : {}) });
 
 /** Type names as Notion's API spells them (P4-R8): ours is `phone`. */
 const notionType = (t: string) => (t === 'phone' ? 'phone_number' : t);
@@ -522,7 +519,7 @@ const fetchTool: ToolDef<z.ZodObject<{ id: typeof PAGE_ID; content_offset: z.Zod
     };
     if (page.kind === 'database') {
       const d = describedOf(id, extra[3]);
-      return { ...out, content: null, ...describedFields(d), note: 'rows: use query' };
+      return { ...out, content: null, ...(await describedFields(ctx, d)), note: 'rows: use query' };
     }
     if (page.kind !== 'row') return { ...out, ...(await bodyOut(ctx, id, offset, extra[2])) };
     // A row: its values from the Workspace DO (masked for the caller), its body from D1.
@@ -1042,7 +1039,7 @@ function partial(e: unknown, done: Record<string, unknown>): PartialError {
 /** A database as create-database and update-database answer it (one D1 call). */
 async function described(ctx: ToolCtx, id: string, page: Record<string, unknown>) {
   const d = describedOf(id, await ctx.db.prepare(describeSql('rollups')).bind(id, ctx.me.id).all());
-  return { page, ...describedFields(d) };
+  return { page, ...(await describedFields(ctx, d)) };
 }
 
 const LINKED_ORDER: Record<string, number> = { relation: 0, rollup: 1, formula: 2 };
@@ -1084,13 +1081,14 @@ const createDatabaseTool: ToolDef<z.ZodObject<{
     // A related database given by an address that does not resolve is refused before anything exists.
     for (const p of linked) if (p.relation) ids(p.relation.database);
     // Subrequests: createPages (2 D1), the subpage block (1 DO), the rollup targets' names (1 D1),
-    // one DO call per batch, the answer (1 D1). Not counted: authentication and the address read
+    // one DO call per batch, the answer (1 D1), a description's page lookups (2 D1). Not counted: authentication and the address read
     // (SUBREQUEST_BUDGET).
-    checkBudget(ctx, 2 + (ref.kind === 'page' ? 1 : 0) + (targets.length ? 1 : 0) + batches.length + 1);
+    checkBudget(ctx, 2 + (ref.kind === 'page' ? 1 : 0) + (targets.length ? 1 : 0) + batches.length + 1 + (description !== undefined ? 2 : 0));
     const input = plain.map((p) => ({ name: p.name, ...propertyInput(st, p, ids) }));
     const made = await createDatabase(ctx.db, ctx.me, {
       parent: ref, title: title ?? '', ...(icon !== undefined ? { icon } : {}), ...(titleProp ? { title_name: titleProp.name } : {}), properties: input,
-      ...(description !== undefined ? { description: markdownToInline(description) } : {}),
+      // No stored value: a placeholder or a reference to a page the agent cannot see is refused (P7-R72).
+      ...(description !== undefined ? { description: await mergedDescription(ctx.db, ctx.me, ctx.origin, null, markdownToInline(description), true) } : {}),
     });
     if (!made.page) fail(500, 'unexpected');
     const out = JSON.parse(made.text) as { page: PageJson; database: { schema: Schema } };
@@ -1140,11 +1138,13 @@ const updateDatabaseTool: ToolDef<z.ZodObject<{ id: typeof PAGE_ID; title: z.Zod
     // targets' names (1 D1), one DO call per batch, the answer (1 D1). Not counted: authentication,
     // the address read and the access read above (SUBREQUEST_BUDGET).
     const patching = title !== undefined || description !== undefined;
-    checkBudget(ctx, (patching ? 2 : 0) + (targets.length ? 1 : 0) + batches.length + 1);
+    // A description reads which pages it names twice at most (the write's merge, the answer).
+    checkBudget(ctx, (patching ? 2 : 0) + (description !== undefined ? 2 : 0) + (targets.length ? 1 : 0) + batches.length + 1);
     let page: Record<string, unknown> = pageOut(ctx.origin, { id, title: p.title, icon: p.icon, kind: p.kind, level, locked: p.locked === 1 });
     if (patching) {
       // The title and the description (P7-R78) in one page write.
-      const fields = { ...(title !== undefined ? { title } : {}), ...(description !== undefined ? { description: markdownToInline(description) } : {}) };
+      const written = description !== undefined ? await mergedDescription(ctx.db, ctx.me, ctx.origin, d.description, markdownToInline(description), true) : undefined;
+      const fields = { ...(title !== undefined ? { title } : {}), ...(written !== undefined ? { description: written } : {}) };
       page = pageOut(ctx.origin, (JSON.parse(await patchPage(ctx.db, ctx.me, id, fields, notifyRoom(ctx, id), rowTouched(ctx))) as { page: PageJson }).page);
     }
     const applied = { n: 0 };
