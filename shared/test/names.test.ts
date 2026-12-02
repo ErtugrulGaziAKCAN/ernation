@@ -34,5 +34,7 @@ describe('safeName', () => {
     expect(safeName('conin$', new Set(), 'x')).toBe('conin$_');
     expect(safeName('CONOUT$', new Set(), 'x')).toBe('CONOUT$_');
     expect(safeName('a'.repeat(50), new Set(), 'x', 20)).toBe('a'.repeat(20));
+    // A long file name is cut before its extension (review O1).
+    expect(safeFileName(`${'b'.repeat(150)}.png`, new Set(), 'x', 30)).toBe(`${'b'.repeat(26)}.png`);
   });
 });

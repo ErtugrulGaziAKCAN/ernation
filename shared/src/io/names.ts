@@ -38,10 +38,11 @@ export function safeName(title: string, used: Set<string>, untitled: string, max
 
 /** As `safeName`, for a file name: a short extension stays at the end ("foto 2.png"). */
 export function safeFileName(name: string, used: Set<string>, untitled: string, max = MAX_CHARS): string {
-  const s = clean(name, max) || clean(untitled, max) || '_';
-  const m = /^(.+?)(\.[A-Za-z0-9]{1,10})$/.exec(s);
-  let stem = m ? m[1]! : s;
+  // The extension is kept whole; the stem is cut to what is left of `max`.
+  const whole = clean(name, Number.MAX_SAFE_INTEGER) || clean(untitled, Number.MAX_SAFE_INTEGER) || '_';
+  const m = /^(.+?)(\.[A-Za-z0-9]{1,10})$/.exec(whole);
   const ext = m ? m[2]! : '';
+  let stem = clean(m ? m[1]! : whole, Math.max(1, max - ext.length)) || '_';
   if (reserved(stem)) stem = stem.replace(/^[^.]*/, (x) => x.replace(/[ .]+$/, '') + '_');
   return unique(stem, ext, used);
 }

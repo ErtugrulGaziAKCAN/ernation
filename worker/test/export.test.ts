@@ -530,6 +530,19 @@ describe('a large database in an export (review I2)', () => {
     expect(rowsCounted.rowsRead()).toBeLessThanOrEqual(150);
   }, 60_000);
 
+  it('a database inside a row\'s sub-page is planned from the row and its CSV holds its rows (review N1)', async () => {
+    const page = await pageFor([[ali, 'full'], [bea, 'view']], 'İç içe veritabanı');
+    const { id: db } = await newDb(ali, 'Dış', [], [], { parent: page, subpageBlock: false });
+    const [row] = await rows(ali, db, [{ title: 'Satır' }]);
+    const note = await insertPage({ title: 'Satır notu', createdBy: ali.id, parent: row.id });
+    const { id: inner } = await newDb(ali, 'İç', [], [], { parent: note, subpageBlock: false });
+    await rows(ali, inner, [{ title: 'İç 1' }, { title: 'İç 2' }]);
+    expect((await csvOf(bea, db)).answer.rows.map((r) => r.has_pages)).toEqual([true]);
+    const planned = ((await json(await send('POST', '/api/export/plan', bea, { roots: [row.id] }))) as { pages: PlanPage[] }).pages;
+    expect(planned.map((p) => [p.id, p.kind])).toEqual([[note, 'page'], [inner, 'database']]);
+    expect(table((await csvOf(bea, inner)).answer)).toEqual([['Ad'], ['İç 1'], ['İç 2']]);
+  });
+
   it('more than 5,000 pages under rows → export_too_large', async () => {
     const page = await pageFor([[ali, 'full']], 'Çok alt sayfa');
     const { id: db } = await newDb(ali, 'Kalabalık', [], [], { parent: page, subpageBlock: false });

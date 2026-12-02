@@ -162,51 +162,59 @@ export async function* runExport(target: ExportTarget, opts: ExportOptions, deps
     placeChildren(rest);
 
     // --- databases: CSV, and the rows that get their own file ---
+    // Repeated until no new database turns up: a page under a row may hold a database of its own,
+    // which the plan from rows lists (review N1). Every round counts against the same cap.
     const csvFiles = new Map<string, string>();
-    const withPages: string[] = [];
-    for (const db of [...byId.values()].filter((n) => n.kind === 'database')) {
-      const own = 'database' in target && target.database === db.id && opts.db_scope === 'view';
-      const view = own ? { ...(target.view ? { view: target.view } : {}), ...(target.link ? { link: target.link } : {}) } : {};
-      let header: string[] = [];
-      let text = '';
-      let cursor: string | undefined;
-      let restarts = 0;
-      let rows: ExportCsvAnswer['rows'] = [];
-      do {
-        aborted(signal);
-        total++;
-        const a = await deps.csv(db.id, { ...view, ...(cursor ? { cursor } : {}), ...(restarts >= MAX_RESTARTS ? { stale_ok: true } : {}), tz: deps.tz, locale: deps.locale }, signal);
-        if (a.restarted) {
-          // Rows changed since the last call: this database starts again (review M7).
-          restarts++;
-          if (rowBodies) count(-rows.filter((r) => r.has_body || r.has_pages).length);
-          text = '';
-          rows = [];
-        }
-        if (a.header) header = a.header;
-        text += a.csv;
-        rows.push(...a.rows);
-        if (rowBodies) count(a.rows.filter((r) => r.has_body || r.has_pages).length);
-        cursor = a.next_cursor ?? undefined;
-        yield step();
-      } while (cursor);
-      csvFiles.set(db.id, toCsv([header], { bom: true }) + text);
-      if (rowBodies) {
-        for (const r of rows) {
-          if (!r.has_body && !r.has_pages) continue;
-          db.children.push(place({ id: r.id, kind: 'row', title: r.title }, db.folder));
-          if (r.has_pages && subpages) withPages.push(r.id);
+    const exported = new Set<string>();
+    for (;;) {
+      const fresh = [...byId.values()].filter((n) => n.kind === 'database' && !exported.has(n.id));
+      if (fresh.length === 0) break;
+      const withPages: string[] = [];
+      for (const db of fresh) {
+        exported.add(db.id);
+        const own = 'database' in target && target.database === db.id && opts.db_scope === 'view';
+        const view = own ? { ...(target.view ? { view: target.view } : {}), ...(target.link ? { link: target.link } : {}) } : {};
+        let header: string[] = [];
+        let text = '';
+        let cursor: string | undefined;
+        let restarts = 0;
+        let rows: ExportCsvAnswer['rows'] = [];
+        do {
+          aborted(signal);
+          total++;
+          const a = await deps.csv(db.id, { ...view, ...(cursor ? { cursor } : {}), ...(restarts >= MAX_RESTARTS ? { stale_ok: true } : {}), tz: deps.tz, locale: deps.locale }, signal);
+          if (a.restarted) {
+            // Rows changed since the last call: this database starts again (review M7).
+            restarts++;
+            if (rowBodies) count(-rows.filter((r) => r.has_body || r.has_pages).length);
+            text = '';
+            rows = [];
+          }
+          if (a.header) header = a.header;
+          text += a.csv;
+          rows.push(...a.rows);
+          if (rowBodies) count(a.rows.filter((r) => r.has_body || r.has_pages).length);
+          cursor = a.next_cursor ?? undefined;
+          yield step();
+        } while (cursor);
+        csvFiles.set(db.id, toCsv([header], { bom: true }) + text);
+        if (rowBodies) {
+          for (const r of rows) {
+            if ((!r.has_body && !r.has_pages) || byId.has(r.id)) continue;
+            db.children.push(place({ id: r.id, kind: 'row', title: r.title }, db.folder));
+            if (r.has_pages && subpages) withPages.push(r.id);
+          }
         }
       }
-    }
-    // Pages under rows: planned from the rows the CSV flagged (review I2), counted before any body is read.
-    for (let i = 0; i < withPages.length; i += PLAN_ROOTS) {
-      aborted(signal);
-      total++;
-      const under = await deps.planRows(withPages.slice(i, i + PLAN_ROOTS), signal);
-      count(under.length);
-      placeChildren(under);
-      yield step();
+      // Pages under rows: planned from the rows the CSV flagged (review I2), counted before any body is read.
+      for (let i = 0; i < withPages.length; i += PLAN_ROOTS) {
+        aborted(signal);
+        total++;
+        const under = (await deps.planRows(withPages.slice(i, i + PLAN_ROOTS), signal)).filter((p) => !byId.has(p.id));
+        count(under.length);
+        placeChildren(under);
+        yield step();
+      }
     }
 
     // --- bodies ---
@@ -261,7 +269,10 @@ export async function* runExport(target: ExportTarget, opts: ExportOptions, deps
           const data = await deps.file(url, signal);
           bytes += data.length;
           if (bytes > EXPORT_MAX_FILE_BYTES) throw new ExportTooLarge();
-          const path = job.node.folder + safeFileName(job.name, usedIn(job.node.folder), deps.text.untitled);
+          // Within MAX_PATH as the pages are (review O1): a shorter name, or with too little room the top folder.
+          const room = MAX_PATH - job.node.folder.length;
+          const folder = room >= 16 ? job.node.folder : top.folder;
+          const path = folder + safeFileName(job.name, usedIn(folder), deps.text.untitled, Math.min(100, MAX_PATH - folder.length));
           for (const id of job.pages) (filePaths.get(id) ?? (filePaths.set(id, new Map()), filePaths.get(id)!)).set(url, path);
           entries.push({ path, data, mtime: new Date() });
         } catch (e) {

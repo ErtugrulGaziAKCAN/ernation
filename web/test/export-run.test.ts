@@ -235,6 +235,58 @@ describe('runExport', () => {
     for (const path of files.keys()) expect(path.length).toBeLessThanOrEqual(240);
   });
 
+  it('a database inside a page under a row gets its own CSV with its rows (review N1)', async () => {
+    const DB = '77777777-7777-4777-8777-777777777777';
+    const R1 = '88888888-8888-4888-8888-888888888888';
+    const NOTE = '99999999-9999-4999-8999-999999999999';
+    const INNER = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
+    const { deps, calls } = fake([
+      { id: DB, parent_id: null, kind: 'database', title: 'Görevler', body: [] },
+      { id: R1, parent_id: DB, kind: 'row', title: 'Satır 1', body: [] },
+      { id: NOTE, parent_id: R1, kind: 'page', title: 'Not', body: [para('Satırın notu')] },
+      { id: INNER, parent_id: NOTE, kind: 'database', title: 'İç tablo', body: [] },
+    ]);
+    // The plan from rows lists the inner database (it does not walk into it).
+    deps.planRows = async (rows) => (calls.push(`planRows ${rows.join(',')}`), rows.includes(R1) ? [
+      { id: NOTE, parent_id: R1, kind: 'page', title: 'Not', icon: null },
+      { id: INNER, parent_id: NOTE, kind: 'database', title: 'İç tablo', icon: null },
+    ] : []);
+    deps.csv = async (db) =>
+      db === DB
+        ? { header: ['Ad'], csv: 'Satır 1\r\n', rows: [{ id: R1, title: 'Satır 1', has_body: false, has_pages: true }], next_cursor: null }
+        : { header: ['Ad'], csv: 'İç 1\r\nİç 2\r\n', rows: [{ id: 'i1', title: 'İç 1', has_body: false, has_pages: false }, { id: 'i2', title: 'İç 2', has_body: false, has_pages: false }], next_cursor: null };
+    const files = await unzip((await drain(runExport({ database: DB }, { ...ALL, row_bodies: true }, deps))).result.blob);
+    expect(files.get('Görevler/Satır 1/Not/İç tablo.csv')).toBe('\uFEFFAd\r\nİç 1\r\nİç 2\r\n');
+    expect(files.get('Görevler/Satır 1/Not.md')).toBeDefined();
+    expect(calls.filter((c) => c.startsWith('planRows'))).toEqual([`planRows ${R1}`]);
+
+    // The cap holds across rounds: the inner database's 5,000 row files go past it.
+    deps.csv = async (db) =>
+      db === DB
+        ? { header: ['Ad'], csv: '', rows: [{ id: R1, title: 'Satır 1', has_body: false, has_pages: true }], next_cursor: null }
+        : { header: ['Ad'], csv: '', next_cursor: null, rows: Array.from({ length: 5000 }, (_, i) => ({ id: `x${i}`, title: `İç ${i}`, has_body: true, has_pages: false })) };
+    await expect(drain(runExport({ database: DB }, { ...ALL, row_bodies: true }, deps))).rejects.toBeInstanceOf(ExportTooLarge);
+    expect(ioJobRunning()).toBe(false);
+  });
+
+  it('a file in a deep folder keeps its path within 240 characters (review O1)', async () => {
+    const ids = Array.from({ length: 8 }, (_, i) => `cccccccc-cccc-4ccc-8ccc-${String(i).padStart(12, '0')}`);
+    const deepFile = `/api/files/${ids[7]}/dddddddd-dddd-4ddd-8ddd-dddddddddddd`;
+    const { deps } = fake(
+      ids.map((id, i) => ({
+        id, parent_id: i === 0 ? null : ids[i - 1]!, kind: 'page' as const, title: `${i} ${'uzun başlık '.repeat(10)}`,
+        body: i === 7 ? [image(deepFile, `${'çok uzun dosya adı '.repeat(8)}.png`)] : [para('x')],
+      })),
+      { files: { [deepFile]: new Uint8Array([1]) } },
+    );
+    const { result } = await drain(runExport({ page: ids[0]! }, ALL, deps));
+    expect(result.problems).toEqual([]);
+    const files = await unzip(result.blob);
+    const png = [...files.keys()].filter((k) => k.endsWith('.png'));
+    expect(png).toHaveLength(1);
+    for (const path of files.keys()) expect(path.length).toBeLessThanOrEqual(240);
+  });
+
   it('a running export holds the leave guard; it is released at the end and on cancel', async () => {
     const pages: Page[] = [{ id: ROOT, parent_id: null, kind: 'page', title: 'Sayfa', body: [para('x')] }];
     const beforeUnload = () => {
