@@ -16,6 +16,7 @@ import { hiddenViewIdsSql } from './views';
 import { hideTargets } from './schema-mask';
 import { IMPORT_BODY_BYTES, IMPORT_MAX_ROWS } from './import-rows';
 import { callerOf, workspace } from './stub';
+import { requireExportLevel, requireSession } from '../export/export';
 
 // Databases over REST (Plan 4 Tasks 5–7): create a database page, read its schema and views, change
 // its schema, query its rows, read a row's values, resolve a `PREFIX-n` address and subscribe to
@@ -466,6 +467,35 @@ databases.post('/:id/query', async (c) => {
     if (!l || l.database_id !== id || l.hr <= 0) fail(404, 'page_not_found');
   }
   return jsonText(c, unwrap(await workspace(c.env).query(callerOf(me), id, input, { level })));
+});
+
+/**
+ * POST /api/databases/:id/export { view?, link?, cursor?, stale_ok?, tz, locale } (Plan 6 Task 9): 1,000 rows a call as
+ * CSV lines, `{ header, csv, rows, next_cursor }` (Workspace.exportCsv). The web session only (F26);
+ * `view` on the database, guests `full`.
+ */
+databases.post('/:id/export', async (c) => {
+  const me = await requireUser(c);
+  requireSession(me);
+  const id = c.req.param('id');
+  const input = await body(c);
+  // A linked view block's view (`link`): checked as the query route checks it (F24).
+  const link = input.link ?? null;
+  if (link !== null && (typeof link !== 'string' || !UUID.test(link))) fail(404, 'page_not_found');
+  const linkStmt = link === null ? [] : [
+    c.env.DB.prepare(`SELECT l.database_id, ${rankOnPageSql('h', '?2')} AS hr FROM linked_views l JOIN pages h ON h.id = l.host_id WHERE l.id = ?1 AND l.deleted_at IS NULL`).bind(link, me.id),
+  ];
+  const { access, extra } = await pageAccess(c.env.DB, me, id, linkStmt);
+  const { page, level } = checkLevel(access, 'view');
+  if (page.kind !== 'database') fail(400, 'not_a_database');
+  if (link !== null) {
+    const l = extra[0]?.results[0] as { database_id: string; hr: number } | undefined;
+    if (!l || l.database_id !== id || l.hr <= 0) fail(404, 'page_not_found');
+  }
+  requireExportLevel(me, level);
+  const { view, cursor, tz, locale, stale_ok } = input;
+  const origin = new URL(c.req.url).origin;
+  return jsonText(c, unwrap(await workspace(c.env).exportCsv(callerOf(me), id, { view, link, cursor, tz, locale, stale_ok, origin }, { level })));
 });
 
 /**

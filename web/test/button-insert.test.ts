@@ -5,7 +5,7 @@
 import './jsdom-editor-env';
 import { BlockNoteEditor } from '@blocknote/core';
 import { buttonTemplate, fileRefs, type Block } from '@ernation/shared';
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const api = vi.hoisted(() => ({ copyFile: vi.fn() }));
 vi.mock('../src/api', () => ({ api }));
@@ -36,9 +36,14 @@ const button = (template: Block[], position = 'below', id = 'btn'): Block => ({
   children: [],
 });
 
+/** Editors mounted by a test: destroyed after it, so no ProseMirror timer (DOMObserver's flush) outlives jsdom. */
+const mounted: { editor: BlockNoteEditor<any, any, any>; host: HTMLElement }[] = [];
+
 function editorWith(blocks: Block[]) {
   const editor = BlockNoteEditor.create({ schema: editorSchema });
-  editor.mount(document.createElement('div'));
+  const host = document.body.appendChild(document.createElement('div'));
+  editor.mount(host);
+  mounted.push({ editor, host });
   editor.replaceBlocks(editor.document, blocks as never);
   return editor;
 }
@@ -49,6 +54,15 @@ const types = (editor: ReturnType<typeof editorWith>) => editor.document.map((b)
 beforeEach(() => {
   api.copyFile.mockReset();
   carry.mockClear();
+});
+
+afterEach(() => {
+  // Unmount and destroy: the view's destroy stops its DOM observer and clears its pending flush.
+  for (const { editor, host } of mounted.splice(0)) {
+    editor.unmount();
+    editor._tiptapEditor.destroy();
+    host.remove();
+  }
 });
 
 describe('insertButtonBlocks', () => {

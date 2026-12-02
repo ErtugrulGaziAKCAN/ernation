@@ -131,6 +131,7 @@ const workspaceStub = {
   createRows: async (_by, _db, rows) => ({ ok: true, value: dbAnswers.created(rows.length) }),
   writeValues: async () => ({ ok: true, value: dbAnswers.written }),
   duplicatePages: async () => ({ ok: true, value: dbAnswers.duplicated }),
+  exportCsv: async () => ({ ok: true, value: dbAnswers.csv }),
 };
 const WORKSPACE = { idFromName: (n) => n, get: () => workspaceStub };
 const env = { DB, OAUTH_KV: KV, BOOTSTRAP_SECRET: 'bench-bootstrap', PAGE_ROOM, WORKSPACE };
@@ -239,6 +240,27 @@ dbAnswers = {
     next_cursor: 'eyJkIjoieCIsIm8iOjEwMCwidiI6N30',
   }),
 };
+// Export (Plan 6 Task 9): four page bodies of ~480 KB (420,000 characters; a 1.5 MB answer stops
+// after three), 1,000 page ids to check, and the DO's answer of 1,000 CSV lines.
+const exportBody = (i) => JSON.stringify([{ id: `b${i}`, type: 'paragraph', props: {}, content: [{ type: 'text', text: `Gövde ${i} ${'dışa aktarılan metin '.repeat(25_000)}`.slice(0, 420_000), styles: {} }], children: [] }]);
+const exportPages = Array.from({ length: 4 }, () => crypto.randomUUID()).sort();
+for (const [i, id] of exportPages.entries()) {
+  sql.prepare(`INSERT INTO pages (id, parent_id, parent_kind, space_kind, space_id, acl_id, title, search_title, search_body, content_json, position, created_by, created_at, edited_by, edited_at)
+    VALUES (?1, ?2, 'teamspace', 'teamspace', ?2, 't:' || ?2, ?3, '', '', ?4, ?5, 'x', 1, 'x', 1)`).run(id, ts, `Dışa ${i}`, exportBody(i), `e${i}`);
+}
+const visibleIds = sql.prepare(`SELECT id FROM pages WHERE parent_id = ? LIMIT 1000`).all(ts).map((r) => r.id);
+dbAnswers.csv = JSON.stringify({
+  header: null,
+  csv: Array.from({ length: 1000 }, (_, i) => `"Görev ${i}: raporu gözden geçir",Sürüyor,"acil, iç",2 Aralık 2026,Sahip,${i},+90 555 000 00 00,Evet,GOREV-${i + 1},Proje A,${1000 + i},${2 * i}\r\n`).join(''),
+  rows: Array.from({ length: 1000 }, (_, i) => ({ id: crypto.randomUUID(), title: `Görev ${i}: raporu gözden geçir`, has_body: i % 3 === 0 })),
+  next_cursor: 'eyJkIjoieCIsIm8iOjEwMDAsInYiOjd9',
+});
+{
+  const first = await (await call('/api/export/pages', json('POST', { ids: exportPages }, { cookie }))).json();
+  const bytes = new TextEncoder().encode(JSON.stringify(first)).length;
+  if (first.pages.length !== 3 || first.next === null || bytes < 1_000_000 || bytes > 2_000_000) throw new Error(`the export pages case answers ${first.pages.length} bodies, ${bytes} bytes`);
+  console.log(`export pages case: ${first.pages.length} bodies, ${bytes} bytes`);
+}
 const rowProps = (i) => ({ Durum: 'Sürüyor', Etiketler: ['acil', 'yeni'], Tarih: '2026-12-05', Sorumlu: ['owner@bench.test'], Puan: i, Telefon: '+90 555', Proje: [`${ORIGIN}/p/${projeler}`] });
 
 let rpcId = 1;
@@ -309,6 +331,10 @@ const scenarios = [
   ['POST /api/pages/:id/threads, a 16 KB comment (room stubbed)', () => call(`/api/pages/${bodyPage}/threads`, json('POST', {
     initialComment: { body: [{ type: 'paragraph', content: [{ type: 'text', text: 'uzun yorum '.repeat(1450), styles: {} }] }] }, metadata: { anchor: 'page' },
   }, { cookie }))],
+  // Plan 6 Task 9: export through the web session (an access token is refused, F26); D1 builds the JSON.
+  ['POST /api/export/pages (1.5 MB answer)', () => call('/api/export/pages', json('POST', { ids: exportPages }, { cookie }))],
+  ['POST /api/export/visible (1,000 ids)', () => call('/api/export/visible', json('POST', { ids: visibleIds }, { cookie }))],
+  ['POST /api/databases/:id/export (DO stubbed with 1,000 recorded CSV lines)', () => call(`/api/databases/${gorevler}/export`, json('POST', { tz: 'Europe/Istanbul', locale: 'tr', cursor: 'eyJkIjoieCIsIm8iOjEwMDAsInYiOjd9' }, { cookie }))],
   // P5-R85: the largest grouped answer (1000 groups + 100 rows, ~150 KB) through the JSON-RPC answer.
   ['query grouped by exact title (1000 of 10,000 groups; DO stubbed)', () => {
     workspaceStub.query = async () => ({ ok: true, value: dbAnswers.grouped });
