@@ -4,6 +4,7 @@ import { errorBody } from './auth/http';
 import pkg from '../package.json';
 import { shares, teamspaces } from './acl/routes';
 import { auth } from './auth/routes';
+import { backup } from './backup/routes';
 import { purgeDesktopHandoffs } from './auth/desktop';
 import { purgeAuthLeftovers } from './auth/session';
 import { tokens } from './auth/tokens';
@@ -90,6 +91,7 @@ app.route('/api/rooms', rooms);
 app.route('/api/files', files);
 app.route('/api/link-preview', linkPreview);
 app.route('/api/export', exportRoutes);
+app.route('/api/backup', backup);
 app.route('/api', tree);
 app.route('/', authorize);
 
