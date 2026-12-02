@@ -1,0 +1,65 @@
+# tools/migrate
+
+Notion çalışma alanını ErNation'a bir kez taşıyan yerel komut satırı aracı (Plan 8). Kullanıcının Mac'inde çalışır; Notion'u **yalnız okur**.
+
+```sh
+npm run migrate -w tools/migrate -- <komut> --run <ad> [--target local|staging|production]
+```
+
+Komutlar: `preflight`, `extract`, `load`, `verify`, `delta`, `rehearse-sql`, `clean`. Bilinmeyen komut ya da eksik `--run` kullanım metnini yazar ve 64 koduyla çıkar. Bu sürüm iskelettir: komutların işi Plan 8'in sonraki görevlerinde gelir (şimdilik 69 koduyla çıkarlar).
+
+## Anahtarlar
+
+Anahtarlar macOS anahtar zincirinde durur; komut satırına, dosyaya ya da repoya yazılmaz, araç onları hiçbir çıktıda göstermez.
+
+```sh
+security add-generic-password -s ernation-migrate-notion -a ernation -w   # Notion entegrasyon anahtarı (salt okunur entegrasyon)
+security add-generic-password -s ernation-migrate-import -a ernation -w   # ErNation içe aktarma anahtarı
+```
+
+`-w` en sonda olunca `security` değeri sorar; değer kabuk geçmişine girmez. Kayıt yoksa araç `secret_missing` hatasıyla bu komutu gösterir.
+
+Notion entegrasyonu yalnız şu yetkilerle oluşturulur: *Read content*, *Read comments*, *Read user information including email addresses*. Araç da Notion'a yalnız `GET`, `POST /v1/search` ve `POST /v1/data_sources/:id/query` gönderir; başka her istek gönderilmeden `notion_write_refused` ile reddedilir. İstekler saniyede `rps` (varsayılan 2,5) ile sınırlıdır; 429'da `Retry-After` kadar beklenir, 5xx ve ağ hatalarında 1, 2, 4, 8, 16 sn arayla 6 kez denenir.
+
+## Çalıştırma klasörü
+
+Her çalıştırmanın verisi repo dışında, yalnız sizin okuyabileceğiniz (0700) bir klasörde durur:
+
+```text
+~/Library/Application Support/ErNation/migrate/<ad>/
+  migrate.config.json   ayarlar (isteğe bağlı; yoksa varsayılanlar)
+  ledger.jsonl          kaldığı yerden devam için günlük (yalnız eklenir)
+  extract/              Notion'dan okunan ham JSON
+  files/                dosya kopyaları
+  map/                  kimlik eşlemeleri
+  report/               karşılaştırma raporu
+```
+
+`extract` başlarken diğer çalıştırmaların `extract/` ve `files/` klasörlerini siler (raporlar, eşlemeler ve günlükler kalır). Elle temizlik: `npm run migrate -w tools/migrate -- clean [--run <korunacak>] [--older-than-days <n>]`.
+
+## `migrate.config.json`
+
+Her anahtar isteğe bağlıdır; bilinmeyen anahtar ya da geçersiz değer `config_invalid` ile reddedilir.
+
+| Anahtar | Varsayılan | Anlamı |
+|---|---|---|
+| `targets` | `local`: `http://localhost:8787`, `staging` ve `production` boş | Hedeflerin kök adresleri |
+| `rps` | 2,5 | Notion'a saniyedeki istek (≤ 3) |
+| `d1WriteBudget` | boş = hesaplanır | Günlük D1 yazma bütçesi |
+| `otherWritesPerDay` | boş (30.000 varsayılır) | Hesabın son 3 gündeki en yüksek diğer günlük D1 yazması (Cloudflare panelinden) |
+| `batchWriteReserve` | 600 | Bir batch'in yazabileceği satır (staging ölçene kadar) |
+| `measuredRowsPerPage` | boş | Sayfa başına yazılan D1 satırı (staging'de ölçülür) |
+| `blockComments` | `auto` | Satırlardaki blok yorumları: `auto`, `all`, `none` |
+| `blockCommentCallCap` | 30.000 | `auto`'da blok yorumu çağrısı üst sınırı |
+| `maxFileMb` | 20 | Kopyalanan en büyük dosya (≤ 100 MB) |
+
+Bütçe: `d1WriteBudget` verilmemişse `min(70.000, 100.000 − otherWritesPerDay − 10.000)`. Yazılan satırlar UTC gününe göre `ledger.jsonl`'da sayılır. Hesaplamalar (settle) 00:00–07:00 (Europe/Istanbul) penceresinde çalışır.
+
+## Geliştirme
+
+```sh
+npm test -w tools/migrate        # birim testleri: Notion, anahtar zinciri ve ağ hep sahte
+npm run typecheck -w tools/migrate
+```
+
+Testler gerçek Notion'a, `security`'ye ya da ağa hiç gitmez; çalıştırma klasörlerini `tools/migrate/.runs/` altında açıp kapatırlar (git'e girmez).
