@@ -292,3 +292,12 @@ export function duplicateClientUpdate(roomState: Uint8Array, roomClient: number,
   out.set(targets.ds, 1 + blocks[0]!.length + blocks[1]!.length);
   return out;
 }
+
+/** A sync step 2 message (y-protocols: messageSync, messageYjsSyncStep2) carrying `update`. */
+export function syncStep2Message(update: Uint8Array): Uint8Array {
+  const e = encoding.createEncoder();
+  encoding.writeVarUint(e, MESSAGE_SYNC);
+  encoding.writeVarUint(e, syncProtocol.messageYjsSyncStep2);
+  encoding.writeVarUint8Array(e, update);
+  return encoding.toUint8Array(e);
+}

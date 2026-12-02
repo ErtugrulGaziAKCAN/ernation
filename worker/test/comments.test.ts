@@ -11,7 +11,7 @@ import { purgeTrash } from '../src/pages/write';
 import type { PageRoom } from '../src/rooms/page-room';
 import { dbHelpers, ops, pid, rows } from './db-helpers';
 import { bootstrapOwner, createTeamspace, insertPage, mintToken, newUser, NOT_FOUND, send, sha256Hex, type Who } from './helpers';
-import { connectRoom, deletionUpdate, duplicateClientUpdate, forgedChildUpdate, gapUpdate, until, updateMessage } from './room-client';
+import { connectRoom, deletionUpdate, duplicateClientUpdate, forgedChildUpdate, gapUpdate, syncStep2Message, until, updateMessage } from './room-client';
 
 // Comment threads (Plan 6 Task 3): REST → PageRoom.threadOp, which writes D1 (comment_threads,
 // comments, notifications) first and then the room's `threads` map; the room is the map's only
@@ -548,6 +548,30 @@ describe('the room is the only writer of threads (F2, fix round 1)', () => {
     await until(async () => (await roomText()) === '» Gövde çevrimdışı!', 3000, 'the next edit');
     expect(again.closed).toBeNull();
     again.close();
+  });
+
+  it('a sync step 2 that still dangles after the room asked for a resync closes the socket (4400)', async () => {
+    const page = await pageFor([[ali, 'comment'], [bea, 'edit_content']]);
+    expect((await send('PUT', `/api/pages/${page}/content`, bea, { mode: 'replace', blocks: [para('Gövde metni')] })).status).toBe(200);
+    await created(ali, page);
+    const sender = await connectRoom(page, { cookie: bea.cookie });
+    await sender.synced;
+    const { R, state } = await roomDoc(page);
+    const dangling = gapUpdate(state, R);
+    // A dangling update: dropped, the socket asked to resync. Its next "sync step 2" (sent before the
+    // client's own answer to that request) still dangles: it cannot converge, so it is closed.
+    sender.sendRaw(updateMessage(dangling));
+    sender.sendRaw(syncStep2Message(dangling));
+    await until(() => sender.closed !== null, 3000, 'the close');
+    expect(sender.closed!.code).toBe(4400);
+    expect((await roomDoc(page)).pending).toEqual([null, null]);
+    // A dangling step 2 from a connection not asked to resync is only dropped (its first resync).
+    const other = await connectRoom(page, { cookie: bea.cookie });
+    await other.synced;
+    other.sendRaw(syncStep2Message(dangling));
+    await other.roundTrip();
+    expect(other.closed).toBeNull();
+    other.close();
   });
 
   it('a stored state with something pending is cleaned when the room loads; writers are not locked out', async () => {

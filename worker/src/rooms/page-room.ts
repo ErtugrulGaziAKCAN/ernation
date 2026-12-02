@@ -645,7 +645,8 @@ export class PageRoom extends YServer {
         }
         // Content from a writer (sync step 2 or an update): never under `threads` (the room is its
         // only writer, F2), and within the in-memory cap.
-        if (kind === MESSAGE_SYNC && decoding.readVarUint(d) !== syncProtocol.messageYjsSyncStep1 && !this.isReadOnly(connection)) {
+        const sub = kind === MESSAGE_SYNC ? decoding.readVarUint(d) : -1;
+        if (kind === MESSAGE_SYNC && sub !== syncProtocol.messageYjsSyncStep1 && !this.isReadOnly(connection)) {
           const verdict = updateVerdict(this.document, decoding.readVarUint8Array(d));
           if (verdict === 'threads' || verdict === 'forged') {
             console.warn('ROOM_THREADS_WRITE_REFUSED', this.name);
@@ -655,6 +656,12 @@ export class PageRoom extends YServer {
           // Built on what the room does not hold yet (typed right after a reconnect, before the
           // offline edits' sync step 2): dropped, and the client asked to send what is missing.
           if (verdict === 'dangling') {
+            // A sync step 2 that still dangles after the room asked for one cannot converge: closed.
+            if (sub === syncProtocol.messageYjsSyncStep2 && this.resyncing.has(connection.id)) {
+              console.warn('ROOM_RESYNC_FAILED', this.name);
+              closeQuietly(connection, 4400, 'threads_write_refused');
+              return;
+            }
             this.resync(connection);
             return;
           }

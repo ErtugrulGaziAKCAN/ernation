@@ -259,6 +259,16 @@ describe('threadsWriteRefused', () => {
     expect(updateVerdict(room, Y.encodeStateAsUpdate(offline, Y.encodeStateVector(room)))).toBe('ok');
   });
 
+  it('a threads write that also carries a clock gap is still a threads write (4400), not only dropped', () => {
+    const { room, client } = setup();
+    const entry = updateOf(client, () => threadsOf(client).set('t9', threadToY(thread('t9', ['x']))));
+    expect(updateVerdict(room, entry)).toBe('threads');
+    const both = Y.mergeUpdates([gapUpdate(Y.encodeStateAsUpdate(room), room.clientID), entry]);
+    expect(updateVerdict(room, both)).toBe('threads');
+    // And the gap alone stays dangling.
+    expect(updateVerdict(room, gapUpdate(Y.encodeStateAsUpdate(room), room.clientID))).toBe('dangling');
+  });
+
   it('clearPending drops what a stored state left pending, so clients synced from it write again', () => {
     const { room, client } = setup();
     const R = room.clientID;

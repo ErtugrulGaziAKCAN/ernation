@@ -65,14 +65,18 @@ export function updateVerdict(doc: Y.Doc, update: Uint8Array): UpdateVerdict {
   if (decoding.readVarUint(decoding.createDecoder(update)) !== byClient.size) return 'forged';
   const runEnd = new Map<number, number>();
   const fresh = new Map<number, Y.Item[]>();
+  /** Built on what the room does not hold: a gap, an unknown root, a deletion past the state. Checks go on, so a threads write still wins. */
+  let dangling = false;
   for (const [client, list] of byClient) {
     list.sort((a, b) => a.id.clock - b.id.clock);
     let at = Y.getState(store, client);
+    let gapped = false;
     for (const s of list) {
       const end = s.id.clock + s.length;
       if (end <= at) continue; // held already (or a skip over held clocks)
-      if (s instanceof Y.Skip || s.id.clock > at) return 'dangling'; // a gap
-      at = end;
+      if (s instanceof Y.Skip || s.id.clock > at) gapped = true; // a gap: the run ends at `at`
+      if (gapped) dangling = true;
+      else at = end;
       if (s instanceof Y.Item) {
         let items = fresh.get(client);
         if (!items) fresh.set(client, (items = []));
@@ -143,7 +147,6 @@ export function updateVerdict(doc: Y.Doc, update: Uint8Array): UpdateVerdict {
     return root;
   };
 
-  let dangling = false;
   for (const list of fresh.values()) {
     for (const item of list) {
       const root = rootOfNew(item);
