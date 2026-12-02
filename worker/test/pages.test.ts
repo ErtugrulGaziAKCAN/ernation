@@ -3,7 +3,7 @@ import { normalizeForSearch } from '@ernation/shared';
 import { beforeAll, describe, expect, it } from 'vitest';
 import { levelOn } from '../src/acl/acl';
 import worker from '../src/index';
-import { aclOf, bootstrapOwner, createTeamspace, FORBIDDEN, grantsOf, insertPage, newUser, NOT_FOUND, send, type Who } from './helpers';
+import { aclOf, bootstrapOwner, createTeamspace, FORBIDDEN, grantsOf, insertPage, newUser, NOT_FOUND, send, aclInvariantViolations, type Who } from './helpers';
 import { connectRoom, until } from './room-client';
 import { room } from '../src/rooms/page-room';
 
@@ -769,4 +769,9 @@ describe('page icons and covers (Plan 3 Task 9)', () => {
     }
     expect((await patch(alice, page.id, { cover: null })).body.page.cover).toBeNull();
   });
+});
+
+// Last in the file, after every write above: the ACL invariant the search `in` walk relies on (P6-R62).
+it('leaves every page under a page or database on its parent’s ACL or its own c:<id>', async () => {
+  expect(await aclInvariantViolations()).toEqual([]);
 });

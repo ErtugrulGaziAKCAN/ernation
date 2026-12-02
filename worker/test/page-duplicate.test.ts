@@ -7,7 +7,7 @@ import type { Env } from '../src/env';
 import { Files } from '../src/files/files-do';
 import { FILES_SHARD_BYTES, FILES_TOTAL_BYTES } from '../src/files/routes';
 import { room } from '../src/rooms/page-room';
-import { bootstrapOwner, countingDb, createTeamspace, insertPage, newUser, ORIGIN, send, type Who } from './helpers';
+import { bootstrapOwner, countingDb, createTeamspace, insertPage, newUser, ORIGIN, send, aclInvariantViolations, type Who } from './helpers';
 import { connectRoom, until } from './room-client';
 import { FRAGMENT } from '@ernation/shared';
 import * as Y from 'yjs';
@@ -657,4 +657,9 @@ describe('duplicate limits (P4-R21)', () => {
     // Rows read stay bounded at the caps (P4-R75: the free plan reads 5 M rows a day).
     expect(read).toBeLessThanOrEqual(50_000);
   });
+});
+
+// Last in the file, after every write above: the ACL invariant the search `in` walk relies on (P6-R62).
+it('leaves every page under a page or database on its parent’s ACL or its own c:<id>', async () => {
+  expect(await aclInvariantViolations()).toEqual([]);
 });

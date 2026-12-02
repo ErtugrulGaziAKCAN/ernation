@@ -225,3 +225,18 @@ export function countingEnv(real: Record<string, unknown> & { DB: D1Database; PA
     });
   return { counted: { ...real, DB, PAGE_ROOM: ns(real.PAGE_ROOM, 'rooms'), FILES: ns(real.FILES, 'files') }, n };
 }
+
+/**
+ * Pages that break the ACL invariant the search `in` walk relies on (search.ts, P6-R62): a page under
+ * a page or a database either inherits its parent's `acl_id` or has its own `c:<its id>`. A violation
+ * would not leak anything, but `in` would miss that page. One statement over the pages table (a test
+ * database is small); run it after the writers that set ACLs: share, move, duplicate, template copies.
+ */
+export async function aclInvariantViolations(db: D1Database = env.DB) {
+  return (
+    await db.prepare(
+      `SELECT c.id, c.acl_id, p.acl_id AS parent_acl FROM pages c JOIN pages p ON p.id = c.parent_id
+       WHERE c.parent_kind IN ('page', 'database') AND c.acl_id <> p.acl_id AND c.acl_id <> 'c:' || c.id LIMIT 5`,
+    ).all<{ id: string; acl_id: string; parent_acl: string }>()
+  ).results;
+}
