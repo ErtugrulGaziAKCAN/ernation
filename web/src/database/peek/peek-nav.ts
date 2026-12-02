@@ -197,6 +197,28 @@ export function loaded(store: Pick<DbStore, 'getState' | 'subscribe'>): Promise<
   });
 }
 
+/** How many times `nextRow` asks for the next page when the store drops its answer. */
+export const NEXT_PAGE_TRIES = 3;
+
+/**
+ * The row after `rowId` in the order the peek walks (null at the view's end). At the end of the rows
+ * held the next page loads first: one the table under the peek is loading already is waited for
+ * (`loadMore` returns at once then). A page whose answer the store dropped because a re-read
+ * replaced its rows meanwhile (the live socket's first `open` re-reads the first page right after
+ * the view loads; a notice does too: db-store's `loadMore` drops it, "the next one reads again") is
+ * asked for again, a few times at most, so a step pressed then still moves.
+ */
+export async function nextRow(store: Pick<DbStore, 'getState' | 'subscribe' | 'loadMore'>, rowId: string, tries = NEXT_PAGE_TRIES): Promise<string | null> {
+  const next = () => neighbours(rowOrder(store), rowId).next;
+  let to = next();
+  for (let i = 0; !to && i < tries && store.getState().hasMore && rowOrder(store).includes(rowId); i++) {
+    await store.loadMore();
+    await loaded(store);
+    to = next();
+  }
+  return to;
+}
+
 // --- the address ---------------------------------------------------------------------------------
 
 /** The address of `pageId` with the view `view` and the peek of `row` (none when null). */
