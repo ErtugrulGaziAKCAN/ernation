@@ -45,6 +45,9 @@ export default defineConfig({
     { name: 'database', testMatch: /database.*\.spec\.ts/, dependencies: ['signup'], use: { ...devices['Desktop Chrome'], viewport: { width: 1280, height: 800 } } },
     // collab*.spec.ts (plan 6): comments, search, templates, import/export and the button block; a leaf off 'signup' so CI shards it.
     { name: 'collab', testMatch: /collab.*\.spec\.ts/, dependencies: ['signup'], use: { ...devices['Desktop Chrome'], viewport: { width: 1280, height: 800 } } },
+    // polish*.spec.ts (plan 6 Task 13): the smoke's UI findings (narrow settings, Home "Yeni sayfa", sidebar context menu,
+    // the trash banner, the first "/", an inline database's new row, a board's Status); a leaf off 'signup'.
+    { name: 'polish', testMatch: /polish.*\.spec\.ts/, dependencies: ['signup'], use: { ...devices['Desktop Chrome'], viewport: { width: 1280, height: 800 } } },
   ],
   webServer: {
     command: 'node e2e/serve.mjs',
