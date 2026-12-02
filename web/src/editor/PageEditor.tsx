@@ -117,8 +117,8 @@ export default function PageEditor({ page, editable }: { page: TreePage; detail:
     const reloadIfStale = () => {
       if (!r.stale.get()) return;
       markUnsynced(page.id, { pending: false, atRisk: false });
-      if (shouldReloadForStale()) {
-        noteStaleReload();
+      if (shouldReloadForStale(Date.now(), page.id)) {
+        noteStaleReload(Date.now(), page.id);
         allowReload();
         location.reload();
       } else {

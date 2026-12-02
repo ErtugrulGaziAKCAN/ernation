@@ -80,9 +80,9 @@ const flush = async () => {
   for (let i = 0; i < 6; i++) await Promise.resolve();
 };
 
-async function open(persist = true) {
+async function open(persist = true, ready?: Promise<unknown>) {
   const { openRoom } = await import('../src/editor/room');
-  const room = openRoom('p1', persist ? { persistAs: NAME, account: 'u' } : {});
+  const room = openRoom('p1', persist ? { persistAs: NAME, account: 'u', ...(ready ? { ready } : {}) } : {});
   const provider = FakeProvider.all[FakeProvider.all.length - 1]!;
   return { room, provider, claim: () => provider.opts.params() };
 }
@@ -111,6 +111,25 @@ describe('room.ts and the rooms epoch', () => {
     hello(provider, '3');
     await vi.advanceTimersByTimeAsync(0);
     expect(await claim()).toEqual({ epoch: '3' });
+  });
+
+  it('a hello that comes before the copy opens sets the epoch the document holds: a reconnect claims it, never `new` (O1)', async () => {
+    // The copy cannot open yet (its lock is not granted): the document holds only what the room sent.
+    const { provider, claim } = await open(true, new Promise(() => {}));
+    expect(await claim()).toEqual({ epoch: 'new' });
+    hello(provider, '3');
+    await vi.advanceTimersByTimeAsync(0);
+    expect(await claim()).toEqual({ epoch: '3' });
+  });
+
+  it('a 4410 sets the room closed: a copy the pending wait would open afterwards is never recreated (O4)', async () => {
+    copies.set(NAME, '1');
+    const { room, provider } = await open();
+    provider.emit('connection-close', { code: 4410 });
+    await vi.advanceTimersByTimeAsync(10_000); // past the 2.5 s wait of the copy that never got its hello
+    await flush();
+    expect(opened).toEqual([]);
+    expect(room.stale.get()).toBe(true);
   });
 
   it('a device copy that has not opened yet claims its own stamp, a legacy one claims 0, never `new` (N1)', async () => {

@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   addNoticeName, backoffMs, createRetry, createStale, EPOCH_WAIT_MS, hasNotice, judgeHello, lastEpoch, loadCopy, noteStaleReload,
-  noticeDropped, rememberEpoch, shouldReloadForStale, STALE_RELOAD_WINDOW_MS, takeNotice, takeNoticeName,
+  noticeDropped, peekCopy, rememberEpoch, shouldReloadForStale, STALE_RELOAD_WINDOW_MS, takeNotice, takeNoticeName,
 } from '../src/editor/room-epoch';
 import { parseRoomMessage } from '../src/editor/room';
 import { memoryStorage } from './memory-storage';
@@ -200,6 +200,72 @@ describe('the reload loop guard', () => {
     vi.stubGlobal('history', { state: null, replaceState: () => { throw new Error('blocked'); } });
     noteStaleReload(1);
     expect(shouldReloadForStale(2)).toBe(true);
+  });
+});
+
+describe('the reload loop guard per page (O3)', () => {
+  beforeEach(() => {
+    vi.stubGlobal('sessionStorage', memoryStorage());
+    vi.stubGlobal('history', { state: null, replaceState: () => { throw new Error('wiped or blocked'); } });
+  });
+  afterEach(() => vi.unstubAllGlobals());
+
+  it('with a history state that cannot hold it, sessionStorage still refuses a second reload within a minute', () => {
+    expect(shouldReloadForStale(1_000, 'p1')).toBe(true);
+    noteStaleReload(1_000, 'p1');
+    expect(shouldReloadForStale(2_000, 'p1')).toBe(false);
+    expect(shouldReloadForStale(2_000, 'p2')).toBe(true); // another page has its own count
+    expect(shouldReloadForStale(1_000 + STALE_RELOAD_WINDOW_MS, 'p1')).toBe(true);
+  });
+
+  it('bounds the reloads of a page over ten minutes: at most three', () => {
+    const t = (n: number) => 1_000 + n * STALE_RELOAD_WINDOW_MS;
+    for (let n = 0; n < 3; n++) {
+      expect(shouldReloadForStale(t(n), 'p1')).toBe(true);
+      noteStaleReload(t(n), 'p1');
+    }
+    expect(shouldReloadForStale(t(3), 'p1')).toBe(false);
+    expect(shouldReloadForStale(t(10), 'p1')).toBe(true); // ten minutes after the first
+  });
+});
+
+// O2: peekCopy with a fake IndexedDB.
+describe('peekCopy', () => {
+  afterEach(() => vi.unstubAllGlobals());
+
+  function fakeDb(o: { stores: string[]; stamp?: unknown }) {
+    const calls = { closed: 0, deleted: [] as string[] };
+    const db = {
+      objectStoreNames: { contains: (n: string) => o.stores.includes(n) },
+      close: () => void calls.closed++,
+      transaction: () => ({ objectStore: () => ({ get: () => { const r: { result: unknown; onsuccess?: () => void } = { result: o.stamp }; queueMicrotask(() => r.onsuccess?.()); return r; } }) }),
+    };
+    vi.stubGlobal('indexedDB', {
+      open: () => {
+        const req: { result: unknown; onsuccess?: () => void; onerror?: () => void; onupgradeneeded?: () => void } = { result: db };
+        queueMicrotask(() => req.onsuccess?.());
+        return req;
+      },
+      deleteDatabase: (n: string) => void calls.deleted.push(n),
+    });
+    return calls;
+  }
+
+  it('a copy with its stores reads its stamp, closes the connection and deletes nothing', async () => {
+    const calls = fakeDb({ stores: ['updates', 'custom'], stamp: '3' });
+    expect(await peekCopy('c')).toEqual({ exists: true, stamp: '3' });
+    expect(calls).toMatchObject({ closed: 1, deleted: [] });
+  });
+
+  it('a copy with no stamp is a legacy copy', async () => {
+    fakeDb({ stores: ['updates', 'custom'] });
+    expect(await peekCopy('c')).toEqual({ exists: true, stamp: null });
+  });
+
+  it('a database with no Yjs stores (what an aborted open leaves in some browsers) is no copy, and is deleted', async () => {
+    const calls = fakeDb({ stores: [] });
+    expect(await peekCopy('c')).toEqual({ exists: false, stamp: null });
+    expect(calls).toMatchObject({ closed: 1, deleted: ['c'] });
   });
 });
 

@@ -407,7 +407,11 @@ export function openRoom(pageId: string, opts: { persistAs?: string; ready?: Pro
   });
   const goStale = createStale({
     name: persistAs ?? null,
-    disconnect: () => provider.disconnect(),
+    // Closed first: a copy the pending wait would open after this must not be recreated (O4).
+    disconnect: () => {
+      closed = true;
+      provider.disconnect();
+    },
     closeLocal: async () => {
       const l = local as IndexeddbPersistence | null;
       local = null;

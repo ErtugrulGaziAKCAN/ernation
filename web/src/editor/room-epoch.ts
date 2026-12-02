@@ -37,7 +37,16 @@ export function peekCopy(name: string): Promise<CopyPeek> {
         resolve({ exists: true, stamp });
       };
       try {
-        if (!db.objectStoreNames.contains('custom')) return done(null);
+        // No Yjs stores: a leftover of an aborted open (some browsers keep the empty database). It is no copy.
+        if (!db.objectStoreNames.contains('updates') || !db.objectStoreNames.contains('custom')) {
+          db.close();
+          try {
+            indexedDB.deleteDatabase(name);
+          } catch {
+            // it stays; the next peek says the same
+          }
+          return resolve(none);
+        }
         const get = db.transaction('custom', 'readonly').objectStore('custom').get(STAMP_KEY);
         get.onsuccess = () => done(typeof get.result === 'string' ? get.result : null);
         get.onerror = () => done(null);
@@ -48,24 +57,50 @@ export function peekCopy(name: string): Promise<CopyPeek> {
   });
 }
 
-/** A page reloads for a 4410 at most once in this long (the history state remembers it across the reload). */
+/** A page reloads for a 4410 at most once in this long, and at most `STALE_RELOAD_MAX` times in ten of these. */
 export const STALE_RELOAD_WINDOW_MS = 60_000;
+const STALE_RELOAD_MAX = 3;
+const reloadsKey = (page: string) => `ern.epoch.reloads.${page}`;
 
-/** Whether this page may reload for a 4410 now; false when it already did within the last minute. */
-export function shouldReloadForStale(now = Date.now()): boolean {
+/** The times this tab reloaded `page` for a 4410 (sessionStorage; empty when it is not available). */
+function reloadsOf(page: string, now: number): number[] {
   try {
-    const at = (history.state as { ernStaleAt?: unknown } | null)?.ernStaleAt;
-    return !(typeof at === 'number' && now - at < STALE_RELOAD_WINDOW_MS);
+    const v = JSON.parse(sessionStorage.getItem(reloadsKey(page)) ?? '[]') as unknown;
+    return Array.isArray(v) ? v.filter((t): t is number => typeof t === 'number' && now - t < STALE_RELOAD_WINDOW_MS * STALE_RELOAD_MAX * 3) : [];
   } catch {
-    return true;
+    return [];
   }
 }
 
-export function noteStaleReload(now = Date.now()): void {
+/**
+ * Whether this page may reload for a 4410 now. Two memories, either refuses: the history state
+ * (survives the reload; the router keeps it) says the last reload was within a minute, and
+ * sessionStorage, per page, says it already reloaded three times in ten minutes.
+ */
+export function shouldReloadForStale(now = Date.now(), page = ''): boolean {
+  try {
+    const at = (history.state as { ernStaleAt?: unknown } | null)?.ernStaleAt;
+    if (typeof at === 'number' && now - at < STALE_RELOAD_WINDOW_MS) return false;
+  } catch {
+    // no history state to read
+  }
+  if (!page) return true;
+  const times = reloadsOf(page, now);
+  if (times.some((t) => now - t < STALE_RELOAD_WINDOW_MS)) return false;
+  return times.filter((t) => now - t < STALE_RELOAD_WINDOW_MS * 10).length < STALE_RELOAD_MAX;
+}
+
+export function noteStaleReload(now = Date.now(), page = ''): void {
   try {
     history.replaceState({ ...((history.state as object | null) ?? {}), ernStaleAt: now }, '');
   } catch {
-    // The guard cannot see it next time; the reload still happens (the stamp no longer lives in localStorage).
+    // The history memory is gone; sessionStorage below still counts it.
+  }
+  if (!page) return;
+  try {
+    sessionStorage.setItem(reloadsKey(page), JSON.stringify([...reloadsOf(page, now), now]));
+  } catch {
+    // no session storage
   }
 }
 

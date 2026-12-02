@@ -30,7 +30,8 @@ function fakeRoom(): Fake {
   rooms.push(r);
   return r;
 }
-vi.mock('../src/editor/room', () => ({ openRoom: () => fakeRoom() }));
+const openedWith: { persistAs?: string }[] = [];
+vi.mock('../src/editor/room', () => ({ openRoom: (_id: string, o: { persistAs?: string }) => (openedWith.push(o), fakeRoom()) }));
 
 const deleted: string[] = [];
 vi.mock('../src/page/unsynced', async (orig) => ({
@@ -64,5 +65,20 @@ describe('a stale room nobody watches', () => {
     const second = live.acquireRoom('p1');
     expect(second).not.toBe(first);
     live.releaseRoom('p1');
+  });
+
+  it('openFresh makes the next room of that page open without a device copy, once (N2)', async () => {
+    const live = await import('../src/editor/live-rooms');
+    live.setRoomsOwner('u');
+    openedWith.length = 0;
+    live.openFresh('p9');
+    live.acquireRoom('p9');
+    await new Promise((r) => setTimeout(r, 0)); // its copy loaded
+    rooms[rooms.length - 1]!.pending.set(false); // nothing to deliver: it closes when released
+    live.releaseRoom('p9');
+    live.acquireRoom('p9');
+    live.releaseRoom('p9');
+    expect(openedWith[0]!.persistAs).toBeUndefined();
+    expect(openedWith[1]!.persistAs).toBe('ern-page-u-p9');
   });
 });

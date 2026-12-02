@@ -1,5 +1,6 @@
+// @vitest-environment jsdom
 import { describe, expect, it } from 'vitest';
-import { isServerPage, parseRoute, safeNext } from '../src/router';
+import { isServerPage, navigate, parseRoute, safeNext } from '../src/router';
 
 describe('router', () => {
   it('safeNext keeps same-origin paths only, by the server rule', () => {
@@ -30,5 +31,13 @@ describe('router', () => {
     expect(parseRoute('/p/123', '?v=v-1&peek=r-9')).toEqual({ name: 'page', pageId: '123', view: 'v-1', peek: 'r-9' });
     expect(parseRoute('/p/123', '?v=v-1')).toEqual({ name: 'page', pageId: '123', view: 'v-1' });
     expect(parseRoute('/p/123', '?v=')).toStrictEqual({ name: 'page', pageId: '123' });
+  });
+
+  it('navigate keeps what else lives in the history state, so the stale-reload guard survives a replace or a push (O3)', () => {
+    history.replaceState({ ernDepth: 0, ernStaleAt: 12345 }, '', '/p/a');
+    navigate('/p/b', { replace: true });
+    expect(history.state).toMatchObject({ ernDepth: 0, ernStaleAt: 12345 });
+    navigate('/p/c');
+    expect(history.state).toMatchObject({ ernDepth: 1, ernStaleAt: 12345 });
   });
 });
