@@ -22,10 +22,10 @@ import {
   type DuplicateStats,
   type SubRow,
 } from '../pages/duplicate';
-import { isRow, parentItemOf, type CachedRow, type DbCache } from './cache';
+import { isRow, parentItemOf, type CachedRow, type DbCache, type DbCacheStore } from './cache';
 import { ok, refuse, type DbResult } from './result';
 import { aclRanksStatement, commit, complete, prefetchMirrors, ranksOf, read, reconcileSets, stageMirrors, templateContentRefusal, type RowsCtx, type Txn } from './rows';
-import { importLocked, isImportLocked } from '../import/lock';
+import { guardWritable } from '../import/lock';
 import type { Caller } from './stub';
 
 // A database row's duplicate and the sub-item operations (Plan 4 Task 9; parity "Alt öğe
@@ -103,7 +103,8 @@ export async function duplicateRow(
   const dbAccess = others[0]?.results[0] as { id: string; trashed_at: number | null; locked: number; r: number; import_run: string | null } | undefined;
   if (!dbAccess || dbAccess.trashed_at !== null) return refuse(404, 'page_not_found');
   // A row of the open import run's database, or a copy into it (Plan 8 F6).
-  if (isImportLocked(access) || isImportLocked(dbAccess)) return importLocked();
+  const locked = guardWritable(store, [access.parent_id], [rowId], [access, dbAccess]);
+  if (locked) return locked;
   if (dbAccess.r < EDIT_CONTENT) return refuse(dbAccess.r > 0 ? 403 : 404, dbAccess.r > 0 ? 'forbidden' : 'page_not_found');
   const shards = (others[1]?.results ?? []) as { shard: number; bytes: number; full_bytes: number | null }[];
   const dbId = access.parent_id;
@@ -292,11 +293,12 @@ const rowRightSql = (r: string) =>
   `(${rankOnPageSql(r, '?2')} >= ${EDIT_CONTENT} AND (${r}.locked = 0 OR ${rankOnPageSql(r, '?2')} >= ${FULL}) AND (${r}.template = 0 OR ${rankOnPageSql(r, '?2')} >= ${EDIT}))`;
 
 /** The refusal for a row the caller may not trash or restore, from its access row. */
-function rowRefusal(access: Access | null, trashed: boolean): ReturnType<typeof refuse> | null {
+function rowRefusal(access: Access | null, trashed: boolean, store: DbCacheStore): DbResult<never> | null {
   if (!access || access.r <= 0) return refuse(404, 'page_not_found');
   if (!trashed && access.trashed_at !== null) return refuse(404, 'page_not_found');
   if (access.kind !== 'row' || !access.parent_id) return refuse(400, 'not_a_row');
-  if (isImportLocked(access)) return importLocked();
+  const locked = guardWritable(store, [access.parent_id], [access.id], [access]);
+  if (locked) return locked;
   if (access.r < EDIT_CONTENT) return refuse(403, 'forbidden');
   // A template is the database's (Plan 6 Task 8): `edit` on it to trash or restore one.
   if (access.template && access.r < EDIT) return refuse(403, 'forbidden');
@@ -315,7 +317,7 @@ export async function trashRow(ctx: RowsCtx, by: Caller, rowId: string): Promise
   const cached = store.findRow(rowId);
   const { access: a, ensured, comp } = await read(ctx, by, rowId, cached ? [cached.db.id] : [], []);
   const access = a as Access | null;
-  const refusal = rowRefusal(access, false);
+  const refusal = rowRefusal(access, false, store);
   if (refusal) return refusal;
   const dbId = access!.parent_id!;
   await complete(ctx, ensured, comp, [dbId]);
@@ -386,7 +388,7 @@ export async function restoreRow(ctx: RowsCtx, by: Caller, rowId: string): Promi
     d1.prepare(`SELECT d.trashed_at, d.under_template, db.schema FROM pages d JOIN databases db ON db.page_id = d.id WHERE d.id = (SELECT parent_id FROM pages WHERE id = ?1)`).bind(rowId),
   ]);
   const access = (accessRes?.results[0] as Access | undefined) ?? null;
-  const refusal = rowRefusal(access, true);
+  const refusal = rowRefusal(access, true, store);
   if (refusal) return refusal;
   if (access!.trashed_at === null) return ok(null);
   const dbRow = dbRes?.results[0] as { trashed_at: number | null; under_template: number; schema: string } | undefined;

@@ -756,6 +756,9 @@ describe('placeholders of the Notion import are named, never listable (Plan 8 Ta
     expect(text).not.toContain('notion-kisi@sorgu.test');
     const named = await e.DB.prepare(`SELECT email FROM (${USERS_SQL}) WHERE id = ?`).bind(ph).first<{ email: string }>();
     expect(named).toEqual({ email: '' });
+    // The row page's read names it too (review 2): GET …/properties answers `people` like a query.
+    const props = (await json(await send('GET', `/api/pages/${row!.id}/properties`, bea))) as { people?: Record<string, string> };
+    expect(props.people).toEqual({ [ph]: 'Notion Kişisi' });
 
     // Not in the people picker (GET /api/users), MCP list-users or a filter by its email.
     const listed = (await json(await send('GET', '/api/users', bea))) as { users: { id: string }[] };

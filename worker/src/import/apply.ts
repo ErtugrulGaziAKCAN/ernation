@@ -294,7 +294,8 @@ function readStatements(d1: D1Database, run: string, lines: ImportLine[]) {
   return d1.batch([
     d1.prepare(`SELECT created_by, state FROM import_runs WHERE id = ?1`).bind(run),
     d1.prepare(`SELECT source_id, kind, target_id, hash, run_id FROM import_items WHERE source_id IN (SELECT value FROM json_each(?1))`).bind(keys),
-    d1.prepare(`SELECT DISTINCT target_id, kind FROM import_items WHERE run_id = ?2 AND target_id IN (SELECT value FROM json_each(?1))`).bind(pages, run),
+    // `+run_id`: driven by import_items_run_kind the planner would read every item of the run (a trap that grows with the load).
+    d1.prepare(`SELECT DISTINCT target_id, kind FROM import_items WHERE +run_id = ?2 AND target_id IN (SELECT value FROM json_each(?1))`).bind(pages, run),
     d1.prepare(
       `SELECT id, kind, parent_id, space_kind, space_id, acl_id, perm_custom, under_row, import_run, trashed_at FROM pages WHERE id IN (SELECT value FROM json_each(?1))`,
     ).bind(ids(ref.pages)),

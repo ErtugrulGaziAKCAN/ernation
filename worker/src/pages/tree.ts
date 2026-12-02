@@ -1,4 +1,4 @@
-import { levelOfRankSql, myAclsSql, rankOnPageSql, teamspaceVisibleSql } from '../acl/acl';
+import { aclRankSql, levelOfRankSql, myAclsSql, rankOnPageSql, teamspaceVisibleSql } from '../acl/acl';
 import { importCapSql } from '../import/lock';
 
 // Read side of the page tree (spec §6 sidebar, §7). Responses are JSON text
@@ -175,7 +175,8 @@ export async function treeBody(db: D1Database, userId: string, role: string): Pr
 /**
  * GET /api/trash for user ?1: trashed pages they have `full` on whose parent
  * is not in the trash too (a trashed subtree is listed, and restored, by its
- * top page), newest first. One D1 call.
+ * top page), newest first; pages of the open import run too (a read: the lock caps writes only,
+ * P8-R74; restoring or deleting one answers 409 import_locked). One D1 call.
  */
 export async function trashBody(db: D1Database, userId: string): Promise<string> {
   const parent = parentVisibleSql('p', '?1', visiblePageSql('?1'));
@@ -187,7 +188,7 @@ export async function trashBody(db: D1Database, userId: string): Promise<string>
      FROM pages p
      WHERE p.trashed_at IS NOT NULL
        AND NOT EXISTS (SELECT 1 FROM pages pp WHERE p.parent_kind IN ('page', 'database') AND pp.id = p.parent_id AND pp.trashed_at IS NOT NULL)
-       AND ${rankOnPageSql('p', '?1')} = 5`,
+       AND ${aclRankSql('p', '?1')} = 5`,
   ).bind(userId).first<{ pages: string }>();
   return `{"pages":${row!.pages}}`;
 }

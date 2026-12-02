@@ -64,13 +64,16 @@ export function parseImportUsers(v: unknown): Parsed[] {
   });
 }
 
-type Account = { id: string; source: string | null; email: string; status: 'active' | 'pending'; placeholder: number };
+type Account = { id: string; source: string | null; email: string; status: 'active' | 'pending'; placeholder: number; disabled_at: number | null };
+/** How a row reads in the map: a placeholder, or a disabled account (a person who left: named, no account to use), reads `placeholder`. */
+const statusOf = (a: Account): ImportUserStatus => (a.placeholder || a.disabled_at !== null ? 'placeholder' : a.status);
 
 /**
- * Maps the people records (rules in this order): a `user_id` override must name an active account
- * (else the whole request is refused with `invalid_import_record`, before anything is written); a
- * person already imported (`source`) keeps their row; an email matching an account (active or
- * pending, any letter case) maps to it and stamps its `source` if empty; a bot, a person without
+ * Maps the people records (rules in this order): a `user_id` override must name an active account,
+ * and not a person the run already imported as another row (else the whole request is refused with
+ * `invalid_import_record`, before anything is written); a person already imported (`source`) keeps
+ * their row; an email matching an account (active or pending, any letter case; never for a bot) maps
+ * to it and stamps its `source` if empty; a disabled account (a person who left) reads `placeholder`; a bot, a person without
  * email or a person accepted as a placeholder gets a placeholder row; anyone else is `unmatched` and
  * nothing is written for them. Idempotent by `source`. `dryRun` writes nothing (a placeholder not
  * made yet reads `{ user_id: null, status: 'placeholder' }`). One D1 read batch, one write batch.
@@ -80,8 +83,8 @@ export async function importUsers(db: D1Database, people: Parsed[], dryRun: bool
   const emails = [...new Set(people.flatMap((p) => (p.email ? [p.email] : [])))];
   const overrides = [...new Set(people.flatMap((p) => (p.userId ? [p.userId] : [])))];
   const [bySourceRes, byEmailRes, activeRes, claimedRes] = await db.batch([
-    db.prepare('SELECT id, source, email, status, placeholder FROM users WHERE source IN (SELECT value FROM json_each(?1))').bind(JSON.stringify(sources)),
-    db.prepare('SELECT id, source, email, status, placeholder FROM users WHERE email IN (SELECT value FROM json_each(?1)) AND placeholder = 0').bind(JSON.stringify(emails)),
+    db.prepare('SELECT id, source, email, status, placeholder, disabled_at FROM users WHERE source IN (SELECT value FROM json_each(?1))').bind(JSON.stringify(sources)),
+    db.prepare('SELECT id, source, email, status, placeholder, disabled_at FROM users WHERE email IN (SELECT value FROM json_each(?1)) AND placeholder = 0').bind(JSON.stringify(emails)),
     db.prepare(`SELECT id FROM users WHERE id IN (SELECT value FROM json_each(?1)) AND status = 'active' AND disabled_at IS NULL AND placeholder = 0`)
       .bind(JSON.stringify(overrides)),
     // Real emails other placeholders already wait for (a claim email is unique among placeholders).
@@ -91,7 +94,14 @@ export async function importUsers(db: D1Database, people: Parsed[], dryRun: bool
   const byEmail = new Map(((byEmailRes?.results ?? []) as Account[]).map((a) => [a.email.toLowerCase(), a]));
   const active = new Set(((activeRes?.results ?? []) as { id: string }[]).map((a) => a.id));
   const claimTaken = new Set(((claimedRes?.results ?? []) as { e: string }[]).map((a) => a.e));
-  for (const p of people) if (p.userId && !active.has(p.userId)) refuse(p.notionId);
+  for (const p of people) {
+    if (!p.userId) continue;
+    if (!active.has(p.userId)) refuse(p.notionId);
+    // A person already imported as another row (a placeholder made before the override): the override
+    // would split them across two people; the run's earlier content stays with that row.
+    const known = bySource.get(sourceOf(p.notionId));
+    if (known && known.id !== p.userId) refuse(p.notionId);
+  }
 
   const map: ImportUserMap = {};
   const stamps: D1PreparedStatement[] = [];
@@ -103,14 +113,15 @@ export async function importUsers(db: D1Database, people: Parsed[], dryRun: bool
   for (const p of people) {
     const source = sourceOf(p.notionId);
     const known = bySource.get(source);
-    const match = p.email ? byEmail.get(p.email) : undefined;
+    // A bot never matches an account by email (it would become claimable through a rejection).
+    const match = p.email && !p.bot ? byEmail.get(p.email) : undefined;
     if (p.userId) {
       map[p.notionId] = { user_id: p.userId, status: 'active' };
       if (!known) stamp(p.userId, source);
     } else if (known) {
-      map[p.notionId] = { user_id: known.id, status: known.placeholder ? 'placeholder' : known.status };
+      map[p.notionId] = { user_id: known.id, status: statusOf(known) };
     } else if (match) {
-      map[p.notionId] = { user_id: match.id, status: match.status };
+      map[p.notionId] = { user_id: match.id, status: statusOf(match) };
       if (match.source === null) stamp(match.id, source);
     } else if (p.bot || p.email === null || p.accept) {
       const id = crypto.randomUUID();
@@ -144,13 +155,19 @@ export async function importUsers(db: D1Database, people: Parsed[], dryRun: bool
         ]
       : []),
     // The rows as they are after the writes: a racing call's placeholder answers with its own id.
-    db.prepare('SELECT id, source, placeholder, status FROM users WHERE source IN (SELECT value FROM json_each(?1))').bind(JSON.stringify(fresh.map((f) => f.source))),
+    db.prepare('SELECT id, source, email, placeholder, status, disabled_at FROM users WHERE source IN (SELECT value FROM json_each(?1))').bind(JSON.stringify(fresh.map((f) => f.source))),
   ]);
-  for (const row of (results.at(-1)?.results ?? []) as { id: string; source: string; placeholder: number; status: 'active' | 'pending' }[]) {
-    map[row.source.slice('notion:'.length)] = { user_id: row.id, status: row.placeholder ? 'placeholder' : row.status };
-  }
+  for (const row of (results.at(-1)?.results ?? []) as Account[]) map[row.source!.slice('notion:'.length)] = { user_id: row.id, status: statusOf(row) };
   return map;
 }
+
+/**
+ * SQL of the name row `u` (an alias) shows to its own pending session: a pending request of an
+ * imported row (an unverified sign-up that took a placeholder) sees its email's local part, never
+ * the imported person's name, which only the owner's approval hands over.
+ */
+export const ownNameSql = (u: string) =>
+  `CASE WHEN ${u}.status = 'pending' AND ${u}.source IS NOT NULL THEN substr(${u}.email, 1, instr(${u}.email, '@') - 1) ELSE ${u}.name END`;
 
 /** SQL: the id of the placeholder waiting for the email `email` (an SQL expression), if any. */
 export const placeholderIdSql = (email: string) => `SELECT id FROM users WHERE claim_email = ${email} AND placeholder = 1`;
@@ -169,24 +186,61 @@ export type Claim = {
   /** How a pending request signed up; null for an account made from an invite. */
   via: 'password' | 'google' | null;
   now: number;
+  /**
+   * The address is proven (an invite, Google): the claim may also take over a pending request that
+   * an unverified password sign-up made of an imported row for this email (its sessions end). An
+   * unverified claim (a password sign-up) takes only a row that is still a placeholder.
+   */
+  verified: boolean;
 };
 
 /**
- * The statement that turns placeholder `c.id` into the account an account-creating path would have
+ * SQL true when row `u` (an alias, or `users` in an UPDATE) is what a claim for email `email` may
+ * take: a placeholder waiting for it, or, for a verified claim, a pending request an unverified
+ * password sign-up made of an imported row with that email.
+ */
+const claimableSql = (u: string, email: string, verified: boolean) =>
+  `((${u}.placeholder = 1 AND ${u}.claim_email = ${email})${verified
+    ? ` OR (${u}.placeholder = 0 AND ${u}.status = 'pending' AND ${u}.signup_via = 'password' AND ${u}.source IS NOT NULL AND ${u}.email = ${email})`
+    : ''})`;
+
+/** SQL: the id of the row a verified claim for `email` (an SQL expression) may take, if any. */
+export const claimTargetSql = (email: string) => `SELECT u.id FROM users u WHERE ${claimableSql('u', email, true)} LIMIT 1`;
+
+/**
+ * The error a claim's batch fails with when the claim did not happen (another claim took the row
+ * first, or the claim's own guard failed): the gate statement after the claim then breaks a NOT NULL
+ * constraint on purpose, so the whole batch rolls back and nothing after the claim (the session, the
+ * used invite, memberships, page grants, quota, change rows) is written for an account this request
+ * does not own.
+ */
+const CLAIM_LOST = 'NOT NULL constraint failed: users.email';
+export const isClaimLost = (e: unknown) => String(e).includes(CLAIM_LOST);
+
+/**
+ * The statements that turn placeholder `c.id` into the account an account-creating path would have
  * inserted (invite join of a new account, self sign-up, Google first sign-in; approval then
  * activates a pending one): the real email, the credentials or Google `sub`, the role and status,
  * enabled, no longer a placeholder. Its id, name, `source` and memberships stay; `created_at` is the
- * claim's time (the account starts now). Only while the row is still a placeholder waiting for
- * `c.email` and `guard` holds (its parameters bound from ?10 on). Callers run it in place of their INSERT and check
- * its `changes`.
+ * claim's time (the account starts now). Only while the row is still claimable (`claimableSql`) and
+ * `guard` holds (its parameters bound from ?10 on). Callers run them in place of their INSERT, first
+ * in their batch: when the claim does not happen the batch fails with `isClaimLost` and nothing of it
+ * is written.
  */
 export function claimPlaceholder(db: D1Database, c: Claim, guard = '1', params: unknown[] = []): D1PreparedStatement[] {
   return [
+    // A verified claim over an unverified pending request: that request's sessions end.
+    ...(c.verified
+      ? [db.prepare(`DELETE FROM sessions WHERE user_id = ?1 AND EXISTS (SELECT 1 FROM users WHERE id = ?1 AND ${claimableSql('users', '?2', true)})`).bind(c.id, c.email)]
+      : []),
     db.prepare(
       `UPDATE users SET email = ?2, role = ?3, status = ?4, pw_salt = ?5, pw_hash = ?6, google_sub = ?7, signup_via = ?8, created_at = ?9,
          disabled_at = NULL, placeholder = 0, claim_email = NULL
-       WHERE id = ?1 AND placeholder = 1 AND claim_email = ?2 AND (${guard})`,
+       WHERE id = ?1 AND ${claimableSql('users', '?2', c.verified)} AND (${guard})`,
     ).bind(c.id, c.email, c.role, c.status, c.pwSalt, c.pwHash, c.googleSub, c.via, c.now, ...params),
+    // The gate: right after the claim, `changes()` is 1 only when it took the row; otherwise this
+    // insert breaks NOT NULL and the batch rolls back (CLAIM_LOST).
+    db.prepare(`INSERT INTO users (id, email, name, role, created_at) SELECT 'claim-lost', NULL, '', 'member', 0 WHERE changes() = 0`),
   ];
 }
 

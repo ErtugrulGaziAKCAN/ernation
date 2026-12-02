@@ -31,7 +31,7 @@ import {
   TEMPLATE_TODAY,
 } from '@ernation/shared';
 import { myAclsSql, pageAccess, rankOf, rankOnPageSql, UUID } from '../acl/acl';
-import { importLocked, isImportLocked } from '../import/lock';
+import { guardWritable } from '../import/lock';
 import { listableUserSql } from '../users/routes';
 import { insertChangesSql } from '../changes';
 import { parentItemOf, ROW_COLUMNS, type DbCacheStore, type PageRowOut } from './cache';
@@ -141,8 +141,8 @@ type Work = {
   title: string;
   trashed: boolean;
   locked: boolean;
-  /** Made by the open Notion import run (Plan 8 F6): its schema is read-only, a two-way partner included. */
-  imported: boolean;
+  /** The open Notion import run that made it (Plan 8 F6): its schema is read-only, a two-way partner included. */
+  import_run: string | null;
   /** The caller's rank on it (0 for databases read only as dependants). */
   r: number;
   version: number;
@@ -182,7 +182,7 @@ function workOf(d: DbRead): Work {
   const views = parse<View[]>(d.views, []);
   const layout = normalizeLayout(schema, parse<Record<string, unknown>>(d.layout ?? '{}', {}));
   return {
-    id: d.id, title: d.title, trashed: d.trashed_at !== null, locked: !!d.locked, imported: isImportLocked(d), r: d.r, version: d.version,
+    id: d.id, title: d.title, trashed: d.trashed_at !== null, locked: !!d.locked, import_run: d.import_run ?? null, r: d.r, version: d.version,
     before: { schema: JSON.stringify(schema), views: JSON.stringify(Array.isArray(views) ? views : []), layout: JSON.stringify(layout), layoutText: d.layout ?? '{}' },
     schema, views: Array.isArray(views) ? views : [], layout, touched: new Set(),
   };
@@ -370,7 +370,8 @@ export async function updateSchema(
   if (!access || access.level === 'none' || access.page.trashed_at !== null) return refuse(404, 'page_not_found');
   const self = res[0]?.results[0] as DbRead | undefined;
   if (access.page.kind !== 'database' || !self) return refuse(400, 'not_a_database');
-  if (isImportLocked(access.page)) return importLocked();
+  const locked = guardWritable(cache, [dbId], [], [access.page]);
+  if (locked) return locked;
   if (rankOf(access.level) < EDIT) return refuse(403, 'forbidden');
   if (access.page.locked) return refuse(409, 'page_locked');
   // Built on another schema (P4-R81, P4-R82: `schema_version`, which only a schema change moves):
@@ -529,7 +530,8 @@ export async function updateSchema(
   // whatever its lock (no oracle); its id is already in A's own schema.
   const others = written.filter((w) => w !== A);
   // A database of the open import run is never changed by another's ops (Plan 8 F6: a partner, a repair, a rename).
-  if (others.some((w) => w.imported)) return importLocked();
+  const othersLocked = guardWritable(cache, others.map((w) => w.id), [], others);
+  if (othersLocked) return othersLocked;
   for (const w of others) if (w.r < EDIT) return refuse(403, 'forbidden');
   for (const w of others) if (w.locked) return refuse(409, 'page_locked');
 
@@ -945,7 +947,7 @@ function applyOp(o: SchemaOp, ctx: Ctx): void {
 
 /** The other database a two-way partner changes in: `edit` on it (else forbidden), unlocked (else page_locked); P4-R83 I4. */
 function editableTarget(target: Work): void {
-  if (target.imported) stop('import_locked');
+  if (guardWritable(null, [], [], [target])) stop('import_locked');
   if (target.r < EDIT) stop('forbidden');
   if (target.locked) stop('page_locked');
 }

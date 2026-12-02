@@ -38,7 +38,7 @@ import {
   type RowsCtx,
   type Txn,
 } from './rows';
-import { importLocked, isImportLocked } from '../import/lock';
+import { guardWritable } from '../import/lock';
 import type { Caller } from './stub';
 
 // Row moves (Plan 5 Task 2, F23), inside the Workspace DO's lock: POST /api/databases/:id/rows/move.
@@ -138,7 +138,8 @@ export function moveRows(ctx: RowsCtx, by: Caller, dbId: string, raw: unknown): 
     if (!dbAccess || dbAccess.r <= 0 || dbAccess.trashed_at !== null) return refuse(404, 'page_not_found');
     if (dbAccess.kind !== 'database') return refuse(400, 'not_a_database');
     // Rows of the open import run's database (Plan 8 F6); their per-ACL ranks are not capped.
-    if (isImportLocked(dbAccess)) return importLocked();
+    const imported = guardWritable(ctx.store, [dbId], ids, [dbAccess]);
+    if (imported) return imported;
     // The statement's rows, then its (ACL, space) triples with their rank, joined here (a join in SQL read more).
     type Part = Omit<RowAccess, 'r' | 'id'> & { id: string | null; space_kind: string; space_id: string; r: number | null };
     const parts = (r.others[0]?.results ?? []) as Part[];

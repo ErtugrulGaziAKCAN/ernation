@@ -1,6 +1,6 @@
 import { inviteGrantStatements } from '../acl/acl';
 import { addToDefaultTeamspaces } from '../acl/teamspaces';
-import { claimPlaceholder } from '../import/users';
+import { claimPlaceholder, claimTargetSql, isClaimLost } from '../import/users';
 import { randomToken, sha256Hex } from './crypto';
 import { fail, type Role } from './http';
 import { clearAttempts, hashKey } from './password';
@@ -70,7 +70,7 @@ export async function createReset(db: D1Database, email: string, createdBy: stri
 type InviteRow = {
   email: string; role: Role; page_id: string | null; expires_at: number; used_at: number | null; created_by: string; has_users: number;
   user_id: string | null; user_name: string | null; user_role: Role | null; user_created_at: number | null; disabled_at: number | null;
-  /** The placeholder waiting for this email (Notion import), which a new account claims. */
+  /** The imported row this email's new account claims (`claimTargetSql`: a placeholder, or an unverified pending request of one). */
   ph_id: string | null; ph_name: string | null;
 };
 
@@ -95,8 +95,9 @@ export type ClaimResult =
  */
 async function claim(db: D1Database, hash: string, userId: string, email: string, now: number, writes: D1PreparedStatement[]): Promise<ClaimResult> {
   const session = await newSession(db, userId, 'web', now);
-  // The session and the used mark need the account to exist and be no placeholder: a placeholder
-  // claim another request won first leaves the row a placeholder, and this claim then fails ('used').
+  // The session and the used mark need the account to exist and be no placeholder (an INSERT the
+  // invite stopped made none). A placeholder claim that did not happen fails the whole batch first
+  // (`claimPlaceholder`'s gate), so neither is written for a row another claim took.
   const account = (u: number) => `EXISTS (SELECT 1 FROM users WHERE id = ?${u} AND placeholder = 0)`;
   const stmts = [
     ...writes,
@@ -113,6 +114,12 @@ async function claim(db: D1Database, hash: string, userId: string, email: string
   } catch (e) {
     const msg = String(e);
     if (msg.includes('UNIQUE')) return { ok: false, reason: msg.includes('google_sub') ? 'sub_taken' : 'taken' };
+    // The placeholder claim did not happen and nothing was written: the invite stopped being live
+    // meanwhile ('used'), or another claim took the imported row first ('taken'; the invite stays unused).
+    if (isClaimLost(e)) {
+      const stillLive = await db.prepare(`SELECT 1 AS x FROM invites WHERE ${live(1, 2, 3)}`).bind(hash, now, userId).first();
+      return { ok: false, reason: stillLive ? 'taken' : 'used' };
+    }
     throw e;
   }
   return results.at(-1)?.meta.changes === 1 ? { ok: true, userId, sessionToken: session.token } : { ok: false, reason: 'used' };
@@ -122,7 +129,7 @@ export type NewAccount = { name: string; pwSalt: string | null; pwHash: string |
 
 /**
  * The invite being used: its hash, email, role and (for a guest invite tied to a page) page id, and
- * the placeholder waiting for that email (Notion import, `placeholderIdSql`), if any.
+ * the imported row the new account claims (Notion import, `claimTargetSql`), if any.
  */
 export type InviteRef = { hash: string; email: string; role: Role; pageId: string | null; placeholderId: string | null };
 
@@ -140,7 +147,7 @@ export async function claimInviteForNewUser(db: D1Database, inv: InviteRef, acco
   const create = inv.placeholderId
     ? claimPlaceholder(
         db,
-        { id: userId, email: inv.email, role: inv.role, status: 'active', pwSalt: account.pwSalt, pwHash: account.pwHash, googleSub: account.googleSub, via: null, now },
+        { id: userId, email: inv.email, role: inv.role, status: 'active', pwSalt: account.pwSalt, pwHash: account.pwHash, googleSub: account.googleSub, via: null, now, verified: true },
         // ?9 is the claim's time: only while the invite (this email, this role) is live.
         `EXISTS (SELECT 1 FROM invites WHERE ${live(10, 9, 1)} AND email = ?2 AND role = ?3)`,
         [inv.hash],
@@ -174,7 +181,7 @@ export async function joinInvite(
               u.id AS user_id, u.name AS user_name, u.role AS user_role, u.created_at AS user_created_at, u.disabled_at,
               ph.id AS ph_id, ph.name AS ph_name
        FROM invites i LEFT JOIN users u ON u.email = i.email
-         LEFT JOIN users ph ON ph.claim_email = i.email AND ph.placeholder = 1
+         LEFT JOIN users ph ON ph.id = (${claimTargetSql('i.email')})
        WHERE i.token_hash = ?`,
     )
     .bind(hash)
@@ -188,7 +195,9 @@ export async function joinInvite(
   const pwHash = await hashKey(input.key);
   let result: ClaimResult;
   let role: Role = inv.role;
-  if (inv.user_id) {
+  // An account with this email (a reset link) — unless it is an unverified pending request of an
+  // imported row, which this invite (proof of the address) takes over as a new account.
+  if (inv.user_id && inv.user_id !== inv.ph_id) {
     // Only a link made after the account existed (a reset) may set its password;
     // an older join invite for the same email is stale.
     if (inv.user_created_at !== null && inv.expires_at - INVITE_MS < inv.user_created_at) {
@@ -216,7 +225,7 @@ export async function joinInvite(
     fail(409, 'account_exists');
   }
   // A claimed placeholder keeps the name the import gave it.
-  const name = inv.user_id ? (input.name ?? inv.user_name ?? '') : (inv.ph_name ?? input.name ?? '');
+  const name = inv.ph_id ? (inv.ph_name ?? '') : inv.user_id ? (input.name ?? inv.user_name ?? '') : (input.name ?? '');
   const user: User = { id: result.userId, email: inv.email, name, role };
   return { user, sessionToken: result.sessionToken };
 }

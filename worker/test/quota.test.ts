@@ -929,45 +929,45 @@ describe('D1 rows of a CSV import (Plan 6 Task 10, spec §12)', () => {
 });
 
 describe('the import lock (Plan 8 Task 1, F6)', () => {
-  /** Rows read by `init` on `path` through the real Worker (session lookup included), with its status. */
-  async function measured(path: string, init: RequestInit) {
+  /** Rows read by `init` on `path` through the real Worker as `who` (session lookup included), with its status. */
+  async function measured(who: Who, path: string, init: RequestInit) {
     const counting = countingDb(env.DB);
     const ctx = createExecutionContext();
-    const res = await worker.fetch(new Request(ORIGIN + path, { ...init, headers: { cookie: owner.cookie, ...(init.headers as Record<string, string>) } }), { ...env, DB: counting.db } as never, ctx);
+    const res = await worker.fetch(new Request(ORIGIN + path, { ...init, headers: { cookie: who.cookie, ...(init.headers as Record<string, string>) } }), { ...env, DB: counting.db } as never, ctx);
     await waitOnExecutionContext(ctx);
     res.webSocket?.accept();
     res.webSocket?.close();
     return { status: res.status, rows: counting.rowsRead(), calls: counting.calls() };
   }
-  const patch = (id: string, title: string) =>
-    measured(`/api/pages/${id}`, { method: 'PATCH', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ title }) });
-  const upgrade = (id: string) => measured(`/api/rooms/${id}`, { headers: { upgrade: 'websocket' } });
+  const patch = (who: Who, id: string, title: string) =>
+    measured(who, `/api/pages/${id}`, { method: 'PATCH', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ title }) });
+  const upgrade = (who: Who, id: string) => measured(who, `/api/rooms/${id}`, { headers: { upgrade: 'websocket' } });
+
+  // Measured on the base of Plan 8 Task 1 (d501518, no lock) with this very probe (a fresh member in
+  // their own new teamspace), four runs: write 65–76 rows in 2 D1 calls, upgrade 13–15, recheck 17–21.
+  // The spread is the data, not the lock: random ids move the permission subqueries' scans by a few
+  // rows from run to run (the same statements gave [2,7,3,23,14,4,20] and [2,7,2,21,12,4,18]). The
+  // ceilings are the base's highest plus 10 %; the exact "nothing more" is the twin test below.
+  const BASE_MAX = { write: 84, upgrade: 17, recheck: 23 };
 
   it('the lock check adds no D1 row read to a page write or a room upgrade', async () => {
-    const ordinary = await insertPage({ title: 'Sıradan', createdBy: owner.id, teamspace: genel });
-    const imported = await insertPage({ title: 'Taşınan', createdBy: owner.id, teamspace: genel });
+    const who = await newUser(owner, 'kilit@quota.test', 'member');
+    const ts = await createTeamspace(who, 'Kilit', 'open');
+    const page = async (title: string) => (await (await send('POST', '/api/pages', who, { parent: { kind: 'teamspace', id: ts }, title })).json() as { page: { id: string } }).page.id;
+    const ordinary = await page('Sıradan');
+    const imported = await page('Taşınan');
     const run = crypto.randomUUID();
     await env.DB.batch([
       env.DB.prepare(`INSERT INTO import_runs (id, state, created_by, created_at) VALUES (?1, 'open', ?2, ?3)`).bind(run, owner.id, Date.now()),
       env.DB.prepare('UPDATE pages SET import_run = ?1 WHERE id = ?2').bind(run, imported),
     ]);
-    const write = await patch(ordinary, 'Yeni ad');
-    const refused = await patch(imported, 'Yeni ad');
+    const write = await patch(who, ordinary, 'Yeni ad');
+    const refused = await patch(who, imported, 'Yeni ad');
     expect([write.status, refused.status]).toEqual([200, 409]);
-    // `import_run` is a column of the page row the access check reads anyway: the same requests read
-    // the same rows before the lock existed (measured on the base of Plan 8 Task 1 with a fresh
-    // workspace: a title write 58 rows, an upgrade 12, a recheck 14, before and after). Here: a write
-    // stays at 2 D1 calls, a refused one reads no more than a write, an imported page's upgrade and
-    // recheck read what an ordinary page's do.
-    expect(write.calls).toBe(2);
-    expect(refused.rows).toBeLessThanOrEqual(write.rows);
-    expect(refused.calls).toBe(write.calls);
-    const open = await upgrade(ordinary);
-    const view = await upgrade(imported);
+    const open = await upgrade(who, ordinary);
+    const view = await upgrade(who, imported);
     expect([open.status, view.status]).toEqual([101, 101]);
-    expect(view.rows).toBe(open.rows);
-    // A room's access recheck: the same statement for both.
-    const hash = (await env.DB.prepare('SELECT token_hash FROM sessions WHERE user_id = ? ORDER BY created_at DESC LIMIT 1').bind(owner.id).first<string>('token_hash'))!;
+    const hash = (await env.DB.prepare('SELECT token_hash FROM sessions WHERE user_id = ? ORDER BY created_at DESC LIMIT 1').bind(who.id).first<string>('token_hash'))!;
     const recheck = async (id: string) => {
       const counting = countingDb(env.DB);
       const { checkRoomAccess } = await import('../src/rooms/access');
@@ -976,7 +976,49 @@ describe('the import lock (Plan 8 Task 1, F6)', () => {
     };
     const [a, b] = [await recheck(ordinary), await recheck(imported)];
     expect([a.level, b.level]).toEqual(['full', 'view']);
+    console.log(`import lock: page write ${write.rows} rows / ${write.calls} calls, refused ${refused.rows}; room upgrade ${open.rows}/${view.rows}; recheck ${a.rows}/${b.rows}`);
+    // Within what the same requests read before the lock existed.
+    expect(write.rows).toBeLessThanOrEqual(BASE_MAX.write);
+    expect(open.rows).toBeLessThanOrEqual(BASE_MAX.upgrade);
+    expect(a.rows).toBeLessThanOrEqual(BASE_MAX.recheck);
+    expect(write.calls).toBe(2);
+    expect(refused.rows).toBeLessThanOrEqual(write.rows);
+    expect(refused.calls).toBe(write.calls);
+    expect(view.rows).toBe(open.rows);
     expect(b.rows).toBe(a.rows);
-    console.log(`import lock: page write ${write.rows} rows / ${write.calls} calls, refused ${refused.rows}; room upgrade ${open.rows}; recheck ${a.rows}`);
+  });
+
+  it('the cap reads exactly what the uncapped rank reads, on an ordinary and an imported page (no extra row)', async () => {
+    const { aclRankSql, rankOnPageSql } = await import('../src/acl/acl');
+    const ids = (await env.DB.prepare(`SELECT id FROM pages WHERE import_run IS NOT NULL LIMIT 1`).all<{ id: string }>()).results.map((r) => r.id);
+    const plain = (await env.DB.prepare(`SELECT id FROM pages WHERE import_run IS NULL AND kind = 'page' LIMIT 1`).all<{ id: string }>()).results.map((r) => r.id);
+    for (const id of [...ids, ...plain]) {
+      const rows = async (rank: string) =>
+        (await env.DB.prepare(`SELECT ${rank} AS r FROM pages p WHERE p.id = ?1`).bind(id, owner.id).all()).meta.rows_read;
+      expect(await rows(rankOnPageSql('p', '?2'))).toBe(await rows(aclRankSql('p', '?2')));
+    }
+    expect(ids.length + plain.length).toBe(2);
+  });
+
+  it('GET /api/import/status reads the run’s items through import_items(run_id, kind), not every item', async () => {
+    const run = crypto.randomUUID();
+    const other = crypto.randomUUID();
+    const statusOwner = owner;
+    // 300 items of this run and 3,000 of another run id (only one run ever exists; the rest stand for any other rows).
+    await env.DB.prepare(
+      `WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 3300)
+       INSERT INTO import_items (source_id, kind, target_id, hash, run_id, at)
+       SELECT 's' || i, CASE i % 3 WHEN 0 THEN 'page' WHEN 1 THEN 'row' ELSE 'database' END, 't' || i, 'h', CASE WHEN i <= 300 THEN ?1 ELSE ?2 END, 0 FROM n`,
+    ).bind(run, other).run();
+    await env.DB.prepare(`INSERT INTO import_runs (id, state, created_by, created_at) VALUES (?1, 'closed', ?2, 9e15)`).bind(run, statusOwner.id).run();
+    const r = await measured(statusOwner, '/api/import/status', {});
+    expect(r.status).toBe(200);
+    console.log(`import status: ${r.rows} rows read in ${r.calls} D1 calls`);
+    // The run's 300 items (covering index), its locked pages and files (none), the run row and the session.
+    expect(r.rows).toBeLessThanOrEqual(330);
+    await env.DB.batch([
+      env.DB.prepare('DELETE FROM import_items WHERE run_id IN (?1, ?2)').bind(run, other),
+      env.DB.prepare('DELETE FROM import_runs WHERE id = ?1').bind(run),
+    ]);
   });
 });

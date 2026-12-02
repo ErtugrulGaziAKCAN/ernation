@@ -23,7 +23,7 @@ import { ok, refuse, type DbResult } from '../databases/result';
 import { chunks } from '../databases/schema-ops';
 import type { Caller } from '../databases/stub';
 import { pageJson } from './tree';
-import { importLocked, isImportLocked } from '../import/lock';
+import { guardWritable } from '../import/lock';
 import { teamspaceWriteSql, templateRoomOfParentStmt, UNDER_TEMPLATE_SQL } from './write';
 
 // Duplicating pages (spec §4, Plan 4 Task 9; P4-R7, P4-R12, P4-R21; parity §2.5 "Sayfayı
@@ -850,7 +850,8 @@ export async function duplicatePages(
   if (!root || root.r <= 0 || root.trashed_at !== null) return refuse(404, 'page_not_found');
   if (opts.database && root.kind !== 'database') return refuse(400, 'not_a_database');
   if (root.kind === 'row') return { row: true };
-  if (isImportLocked(root)) return importLocked();
+  const locked = guardWritable(store, [], [], [root]);
+  if (locked) return locked;
   if (!root.can) return refuse(403, 'forbidden');
   // A copy inside a template's tree is template content (P6-R68): never an agent's.
   if (root.under_tpl && by.connection) return refuse(403, 'account_session_required');

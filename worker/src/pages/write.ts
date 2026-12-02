@@ -1033,7 +1033,7 @@ export async function purgePage(db: D1Database, me: AuthUser, id: string): Promi
     ).bind(id, now),
     ...purgeStatements(db, set, [id, now], now),
   ]);
-  if (!access || access.level !== 'full') fail(404, 'page_not_found');
+  if (!access || access.readLevel !== 'full') fail(404, 'page_not_found');
   // A page of the open import run is never deleted (Plan 8 F25): the batch's guard (hasFullSql) held it already.
   requireNotImported(access.page);
   if (access.page.trashed_at === null) fail(409, 'not_in_trash');
