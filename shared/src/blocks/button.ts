@@ -4,19 +4,22 @@
 // `databaseId` or `linkId` would point two blocks at one page, database or linked view.
 import { MAX_BUTTON_BLOCKS_BYTES } from './spec';
 import type { Block } from './types';
-import { parseBlocks } from './validate';
+import { NOT_IN_TEMPLATE, parseBlocks } from './validate';
 
 export { MAX_BUTTON_BLOCKS_BYTES };
 
+const holdsForbidden = (blocks: Block[]): boolean => blocks.some((b) => NOT_IN_TEMPLATE.has(b.type) || holdsForbidden(b.children));
+
 const encoder = new TextEncoder();
 
-/** The template of a button block; a missing, oversized or invalid value gives `[]`. */
+/** The template of a button block; a missing, oversized or invalid value, or one holding a button, sub-page, database or column (F13: the room does not validate what a client writes into Yjs), gives `[]`. */
 export function buttonTemplate(block: Pick<Block, 'props'>): Block[] {
   const json = block.props?.blocks;
   if (typeof json !== 'string' || json === '') return [];
   if (json.length > MAX_BUTTON_BLOCKS_BYTES || encoder.encode(json).length > MAX_BUTTON_BLOCKS_BYTES) return [];
   try {
-    return parseBlocks(JSON.parse(json)) ?? [];
+    const template = parseBlocks(JSON.parse(json)) ?? [];
+    return holdsForbidden(template) ? [] : template;
   } catch {
     return [];
   }

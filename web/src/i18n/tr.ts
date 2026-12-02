@@ -561,7 +561,6 @@ export const tr = {
       settings: 'Düğme ayarları',
       name: 'Düğme adı',
       icon: 'Simge',
-      remove: 'Kaldır',
       action: 'Eylem',
       actionInsert: 'Blok ekle',
       where: 'Nereye',

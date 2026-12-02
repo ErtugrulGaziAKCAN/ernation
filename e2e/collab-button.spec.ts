@@ -267,8 +267,15 @@ test('duplicate a page whose button template has an image, purge the original, c
   await expect(bodyOf(owner).locator('.bn-block-content[data-content-type="image"] img')).toBeVisible();
 });
 
-test('deleting an inserted copy trashes nothing', async () => {
+test('deleting an inserted copy trashes nothing; a template holding a sub-page or a button is refused (F13)', async () => {
   const id = await newPage('Silinecek kopya');
+  const kid = await newPage('Alt sayfa', ts);
+  // A sub-page (or a button) in a template cannot be saved: a copy would share the page's id.
+  for (const bad of [{ type: 'subpage', props: { pageId: kid, label: 'Alt sayfa' } }, buttonBlock([])]) {
+    const res = await owner.request.put(`/api/pages/${id}/content`, { data: { mode: 'replace', blocks: [buttonBlock([heading('Kopya başlığı'), bad])] } });
+    expect(res.status()).toBe(400);
+    expect((await res.json()).code).toBe('invalid_content');
+  }
   await setBlocks(id, [buttonBlock([heading('Kopya başlığı')])]);
   const before = (await apiIn<{ pages: { id: string }[] }>(owner, 'GET', '/api/trash')).pages.length;
   await open(owner, id);
@@ -283,6 +290,23 @@ test('deleting an inserted copy trashes nothing', async () => {
   await expect(buttonOf(owner)).toBeVisible();
   await owner.waitForTimeout(1_500);
   expect((await apiIn<{ pages: { id: string }[] }>(owner, 'GET', '/api/trash')).pages.length).toBe(before);
-  // The page itself is still in the tree (a trashed page would have left it).
-  expect((await apiIn<{ pages: { id: string }[] }>(owner, 'GET', '/api/tree')).pages.some((p) => p.id === id)).toBe(true);
+  // Both pages are still in the tree (a trashed page would have left it).
+  const tree = (await apiIn<{ pages: { id: string }[] }>(owner, 'GET', '/api/tree')).pages;
+  expect(tree.some((p) => p.id === id) && tree.some((p) => p.id === kid)).toBe(true);
+});
+
+test('the block menu\'s "Düğmeyi düzenle" opens the settings with the name focused; the gear pressed again closes them', async () => {
+  const id = await newPage('Menüden düzenle');
+  await setBlocks(id, [buttonBlock([heading('Gündem')])]);
+  await open(owner, id);
+  await buttonOf(owner).hover();
+  await owner.locator('.bn-side-menu .ern-side-handle').click();
+  await owner.getByRole('dialog', { name: 'Blok menüsü' }).getByRole('menuitem', { name: 'Düğmeyi düzenle' }).click();
+  await expect(settingsOf(owner)).toBeVisible();
+  await expect(owner.getByLabel('Düğme adı')).toBeFocused();
+  // A press on the gear while the settings are open closes them and does not reopen them (nothing changed: nothing written).
+  await bodyOf(owner).getByTestId('button-gear').click();
+  await expect(settingsOf(owner)).toHaveCount(0);
+  await owner.waitForTimeout(300);
+  await expect(settingsOf(owner)).toHaveCount(0);
 });

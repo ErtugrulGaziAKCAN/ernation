@@ -37,6 +37,9 @@ function ButtonBlock({ block, editor }: { block: Block; editor: AnyEditor }) {
   const root = useRef<HTMLDivElement>(null);
   const trigger = useRef<HTMLButtonElement>(null);
   const [open, setOpen] = useState(false);
+  // When the settings last closed: a press on the gear while they are open closes them (an outside press, which comes
+  // before the click), and the click that follows must not open them again.
+  const closedAt = useRef(0);
 
   const openNow = () => {
     if (editor.isEditable) setOpen(true);
@@ -96,13 +99,18 @@ function ButtonBlock({ block, editor }: { block: Block; editor: AnyEditor }) {
           aria-haspopup="dialog"
           data-testid="button-gear"
           onMouseDownCapture={keepPressFromEditor}
-          onClick={() => setOpen((o) => !o)}
+          onClick={() => {
+            if (Date.now() - closedAt.current > 400) setOpen(true);
+          }}
         >
           <Settings size={16} aria-hidden />
         </button>
       )}
       {open && editable && host && trigger.current && (
-        <ButtonSettings editor={editor} block={editor.getBlock(block.id) as unknown as Block} pageId={host.pageId} anchor={trigger.current} onClose={() => setOpen(false)} />
+        <ButtonSettings editor={editor} block={editor.getBlock(block.id) as unknown as Block} pageId={host.pageId} anchor={trigger.current} onClose={() => {
+            closedAt.current = Date.now();
+            setOpen(false);
+          }} />
       )}
     </div>
   );

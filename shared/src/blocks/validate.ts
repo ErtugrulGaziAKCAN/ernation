@@ -7,6 +7,7 @@ import {
   isBlockType,
   LAYOUT_BLOCKS,
   MAX_BUTTON_BLOCKS_BYTES,
+  MAX_BUTTON_NAME,
   MAX_DEPTH,
   MAX_TABLE_SPAN,
   MENTION_KINDS,
@@ -191,7 +192,7 @@ function block(v: unknown, parent: BlockType | null, level: number, seen: Set<st
 }
 
 /** Block types a button's template may not hold: their ids or links would be copied with the blocks. */
-const NOT_IN_TEMPLATE: ReadonlySet<BlockType> = new Set<BlockType>(['button', 'subpage', 'database', 'columnList', 'column']);
+export const NOT_IN_TEMPLATE: ReadonlySet<BlockType> = new Set<BlockType>(['button', 'subpage', 'database', 'columnList', 'column']);
 
 /** Why a button's template (`blocks` prop) is not acceptable, or null; `room` is how many levels it may
  * have below the button, so an inserted copy never gets deeper than MAX_DEPTH. */
@@ -226,7 +227,7 @@ export function structureProblem(blocks: Block[], maxDepth = MAX_DEPTH): string 
   while (stack.length > 0) {
     const [list, parent, level] = stack.pop()!;
     for (const b of list) {
-      if (level > maxDepth) return `blocks are nested deeper than ${MAX_DEPTH} levels`;
+      if (level > maxDepth) return `blocks are nested deeper than ${maxDepth} levels`;
       if ((b.type === 'column') !== (parent === 'columnList')) return b.type === 'column' ? 'a column outside a column list' : 'a column list holds something other than columns';
       if (parent === 'column' && LAYOUT_BLOCKS.has(b.type)) return 'a column list inside a column';
       if (b.type === 'columnList' && b.children.length < 2) return 'a column list with fewer than two columns';
@@ -236,6 +237,8 @@ export function structureProblem(blocks: Block[], maxDepth = MAX_DEPTH): string 
         if (!tc || Array.isArray(tc) || tc.rows.length === 0 || tc.rows.some((r) => r.cells.length === 0)) return 'a table without rows or cells';
       }
       if (b.type === 'button') {
+        if (b.props.position !== 'below' && b.props.position !== 'above') return "a button's position is neither below nor above";
+        if (typeof b.props.name === 'string' && b.props.name.length > MAX_BUTTON_NAME) return `a button's name is over ${MAX_BUTTON_NAME} characters`;
         const problem = templateProblem(b.props.blocks, maxDepth - level + 1);
         if (problem !== null) return problem;
       }

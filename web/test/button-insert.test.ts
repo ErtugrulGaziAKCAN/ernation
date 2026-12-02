@@ -134,6 +134,13 @@ describe('insertButtonBlocks', () => {
     expect(api.copyFile).toHaveBeenCalledWith(theirs, HERE);
   });
 
+  it('a template a client wrote into Yjs with a sub-page or a database inserts nothing (F13)', async () => {
+    const sub: Block = { id: 's', type: 'subpage', props: { pageId: OTHER, label: 'Alt' }, children: [] };
+    const editor = editorWith([button([text('t', 'Not'), sub])]);
+    await insertButtonBlocks(editor as never, 'btn', HERE);
+    expect(editor.document.map((b) => b.type)).toEqual(['button']);
+  });
+
   it('does nothing for a block that is not a button, or one deleted meanwhile', async () => {
     const editor = editorWith([text('a', 'önce')]);
     await insertButtonBlocks(editor as never, 'a', HERE);

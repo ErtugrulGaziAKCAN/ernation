@@ -35,6 +35,10 @@ describe('button template', () => {
     expect(buttonTemplate(button([{ id: 'x', type: 'nope', props: {}, children: [] }]))).toEqual([]);
     expect(buttonTemplate({ props: {} })).toEqual([]);
     expect(buttonTemplate(button([para('a', 'Bir')]))).toEqual([para('a', 'Bir')]);
+    // A template a client wrote into Yjs with a sub-page, database, column or button gives [] (F13).
+    const sub: Block = { id: 's', type: 'subpage', props: { pageId: 'p-1', label: 'Alt' }, children: [] };
+    expect(buttonTemplate(button([para('a', 'x', [sub])]))).toEqual([]);
+    expect(buttonTemplate(button([button([])]))).toEqual([]);
   });
 
   it('a button inside a template → invalid_content', () => {
@@ -75,7 +79,15 @@ describe('button template', () => {
     expect(structureProblem([button([deep])])).toBeNull(); // 63 levels at the top
     let level: Block = button([deep]);
     for (let i = 0; i < 5; i++) level = para(`w${i}`, 'x', [level]);
-    expect(structureProblem([level])).toMatch(/deeper/);
+    expect(structureProblem([level])).toMatch(/deeper than \d+ levels/);
+    // The message names the limit that applied.
+    expect(structureProblem([button([deep])], 10)).toMatch(/deeper than 10/);
+  });
+
+  it('a button position other than below or above, and a name over 200 characters → invalid_content', () => {
+    expect(structureProblem([button([], { position: 'left' })])).toMatch(/position/);
+    expect(structureProblem([button([], { position: 'above', name: 'a'.repeat(200) })])).toBeNull();
+    expect(structureProblem([button([], { name: 'a'.repeat(201) })])).toMatch(/name/);
   });
 
   it('parseBlocks keeps a button and fills its defaults', () => {

@@ -752,7 +752,6 @@ export const en: Messages = {
       settings: 'Button settings',
       name: 'Button name',
       icon: 'Icon',
-      remove: 'Remove',
       action: 'Action',
       actionInsert: 'Insert blocks',
       where: 'Where',

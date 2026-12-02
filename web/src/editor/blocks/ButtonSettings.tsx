@@ -1,7 +1,7 @@
 import { BlockNoteSchema } from '@blocknote/core';
 import { BlockNoteView } from '@blocknote/mantine';
 import { EmojiPickerController, FormattingToolbarController, LinkToolbarController, useCreateBlockNote } from '@blocknote/react';
-import { buttonTemplate, MAX_BUTTON_BLOCKS_BYTES, structureProblem, type Block } from '@ernation/shared';
+import { buttonTemplate, MAX_BUTTON_BLOCKS_BYTES, MAX_DEPTH, structureProblem, type Block } from '@ernation/shared';
 import { Smile } from 'lucide-react';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { useT } from '../../i18n';
@@ -45,20 +45,33 @@ function trimEnd(blocks: Block[]): Block[] {
   return out;
 }
 
+/** The nesting level of block `id` in `blocks` (top level = 1), or 1 when it is not found. */
+function levelOf(blocks: Block[], id: string, level = 1): number | null {
+  for (const b of blocks) {
+    if (b.id === id) return level;
+    const found = levelOf(b.children, id, level + 1);
+    if (found !== null) return found;
+  }
+  return null;
+}
+
 export function ButtonSettings({ editor, block, pageId, anchor, onClose }: { editor: AnyEditor; block: Block; pageId: string; anchor: HTMLElement; onClose: () => void }) {
   const m = useT();
   const t = m.editor.button;
   const theme = useResolvedTheme();
-  const [name, setName] = useState(String(block.props.name ?? ''));
-  const [icon, setIcon] = useState(String(block.props.icon ?? ''));
-  const [position, setPosition] = useState<'below' | 'above'>(block.props.position === 'above' ? 'above' : 'below');
+  // What the button was when the settings opened: "unchanged?" is judged against this, never against the
+  // live block, so a collaborator's save meanwhile is not written over by a close that changed nothing (I1).
+  const seen = useRef(block.props);
+  const [name, setName] = useState(String(seen.current.name ?? ''));
+  const [icon, setIcon] = useState(String(seen.current.icon ?? ''));
+  const [position, setPosition] = useState<'below' | 'above'>(seen.current.position === 'above' ? 'above' : 'below');
   const [picker, setPicker] = useState<HTMLElement | null>(null);
   const [error, setError] = useState<string | null>(null);
   const blocksChanged = useRef(false);
   const nameInput = useRef<HTMLInputElement>(null);
 
   const schema = useMemo(() => templateSchema(editor), []); // eslint-disable-line react-hooks/exhaustive-deps
-  const initial = useMemo(() => buttonTemplate(block), []); // eslint-disable-line react-hooks/exhaustive-deps
+  const initial = useMemo(() => buttonTemplate({ props: seen.current }), []); // eslint-disable-line react-hooks/exhaustive-deps
   const nested = useCreateBlockNote(
     {
       schema,
@@ -82,14 +95,18 @@ export function ButtonSettings({ editor, block, pageId, anchor, onClose }: { edi
   }, []);
 
   const unchanged = () =>
-    !blocksChanged.current && name === String(block.props.name ?? '') && icon === String(block.props.icon ?? '') && position === (block.props.position === 'above' ? 'above' : 'below');
+    !blocksChanged.current && name === String(seen.current.name ?? '') && icon === String(seen.current.icon ?? '') && position === (seen.current.position === 'above' ? 'above' : 'below');
 
   /** Writes the settings (one update) and closes; a template the room would refuse keeps the popover open. */
   const save = () => {
     if (unchanged() || !editor.getBlock(block.id)) return onClose();
-    const blocks = blocksChanged.current ? JSON.stringify(trimEnd(nested.document as unknown as Block[])) : String(block.props.blocks ?? '[]');
+    const live = editor.getBlock(block.id) as unknown as Block;
+    const blocks = blocksChanged.current ? JSON.stringify(trimEnd(nested.document as unknown as Block[])) : String(live.props.blocks ?? '[]');
     const props = { name: name.trim() === '' ? t.newName : name, icon, position, blocks };
-    const refused = new TextEncoder().encode(blocks).length > MAX_BUTTON_BLOCKS_BYTES || structureProblem([{ ...block, props: { ...block.props, ...props } }]) !== null;
+    // Checked where the button sits: a template must fit under the page's depth limit there.
+    const level = levelOf(editor.document as unknown as Block[], block.id) ?? 1;
+    const refused =
+      new TextEncoder().encode(blocks).length > MAX_BUTTON_BLOCKS_BYTES || structureProblem([{ ...live, props: { ...live.props, ...props } }], MAX_DEPTH - level + 1) !== null;
     if (refused) return setError(t.invalidBlocks);
     editor.updateBlock(block.id, { props } as never);
     onClose();
