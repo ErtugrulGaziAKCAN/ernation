@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { copyEpoch, EPOCH_WAIT_MS, hasNotice, isStale, loadCopy, noticeDropped, storeCopyEpoch, takeNotice } from '../src/editor/room-epoch';
+import { copyEpoch, EPOCH_WAIT_MS, hasNotice, hearHello, isStale, lastEpoch, loadCopy, noticeDropped, rememberEpoch, storeCopyEpoch, takeNotice } from '../src/editor/room-epoch';
 import { parseRoomMessage } from '../src/editor/room';
 import { memoryStorage } from './memory-storage';
 
@@ -89,5 +89,60 @@ describe('the rooms epoch of a device copy', () => {
     expect(hasNotice(NAME)).toBe(true);
     expect(takeNotice(NAME)).toBe(true);
     expect(hasNotice(NAME)).toBe(false);
+  });
+});
+
+// P8-R77: the client remembers the last epoch it saw, per account; a copy made after that point is
+// stamped with it, and only an unstamped copy that was there before counts as '0'.
+describe('the last epoch the client saw', () => {
+  beforeEach(() => {
+    vi.stubGlobal('localStorage', memoryStorage());
+  });
+  const ACCOUNT = 'u';
+  const open = (hello: string | null, exists: boolean) => {
+    const steps: string[] = [];
+    return loadCopy({
+      name: NAME,
+      account: ACCOUNT,
+      hello: Promise.resolve(hello),
+      exists: async () => exists,
+      drop: async () => void steps.push('drop'),
+      open: async () => void steps.push('open'),
+      notice: () => steps.push('notice'),
+    }).then(() => steps);
+  };
+
+  it('a copy made after an epoch was seen is stamped with it, so a later hello of another epoch drops it', async () => {
+    rememberEpoch(ACCOUNT, '3');
+    expect(await open(null, false)).toEqual(['open']); // new copy, offline
+    expect(copyEpoch(NAME)).toBe('3');
+    expect(isStale(NAME, '3')).toBe(false);
+    expect(isStale(NAME, '4')).toBe(true);
+    // The same on another account sees nothing.
+    expect(lastEpoch('other')).toBeNull();
+  });
+
+  it('a new copy made offline before the client ever saw an epoch is never dropped', async () => {
+    expect(lastEpoch(ACCOUNT)).toBeNull();
+    expect(await open(null, false)).toEqual(['open']);
+    expect(isStale(NAME, '9')).toBe(false);
+    // The first hello adopts: the copy is stamped with it and judged from then on.
+    expect(hearHello(NAME, ACCOUNT, '9')).toBe('ok');
+    expect(copyEpoch(NAME)).toBe('9');
+    expect(lastEpoch(ACCOUNT)).toBe('9');
+    expect(hearHello(NAME, ACCOUNT, '10')).toBe('stale');
+  });
+
+  it("only an unstamped copy that was there before counts as '0', whatever the client saw since", async () => {
+    rememberEpoch(ACCOUNT, '5');
+    expect(await open('5', true)).toEqual(['drop', 'notice', 'open']);
+    expect(copyEpoch(NAME)).toBe('5');
+  });
+
+  it('a new copy opened while online is stamped with the epoch of that hello, not dropped for an older memory', async () => {
+    rememberEpoch(ACCOUNT, '3');
+    expect(await open('4', false)).toEqual(['open']);
+    expect(copyEpoch(NAME)).toBe('4');
+    expect(lastEpoch(ACCOUNT)).toBe('4');
   });
 });

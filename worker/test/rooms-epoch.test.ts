@@ -36,15 +36,15 @@ describe('the rooms epoch in the hello', () => {
     expect(first).toEqual({ type: 'hello', roomsEpoch: '7' });
   });
 
-  it('after a bump a new socket gets the new epoch', async () => {
+  it('after a bump a new socket gets the new epoch, also from a room that stays awake', async () => {
     await setEpoch('1');
     const id = await insertPage({ title: 'Oda', createdBy: owner.id, teamspace: ts });
-    expect((await hello(id)).first.roomsEpoch).toBe('1');
-    // The bump command of the runbook.
+    const first = await connectRoom(id, { cookie: owner.cookie });
+    await until(() => first.custom.length > 0, 3000, 'the hello');
+    expect(first.custom[0]).toEqual({ type: 'hello', roomsEpoch: '1' });
+    // The bump command of the runbook; the first socket keeps the room awake.
     await e.DB.prepare(`UPDATE meta SET value = CAST(CAST(value AS INTEGER) + 1 AS TEXT) WHERE key = 'rooms_epoch'`).run();
-    // The room reads it once per wake: a room that is awake keeps what it read.
-    expect((await hello(id)).first.roomsEpoch).toBe('1');
-    await evictDurableObject(e.PAGE_ROOM.get(e.PAGE_ROOM.idFromName(id)));
     expect((await hello(id)).first.roomsEpoch).toBe('2');
+    first.close();
   });
 });

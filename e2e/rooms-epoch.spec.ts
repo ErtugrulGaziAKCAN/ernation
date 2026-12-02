@@ -94,3 +94,37 @@ test('a device copy from before a rollback does not reappear, and the page says 
   await expect(editorOf(back)).toHaveAttribute('data-synced', 'true', { timeout: 15_000 });
   await expect(back.getByTestId('room-offline-dropped')).toHaveCount(0);
 });
+
+// P8-R78: the stale epoch is noticed after the copy has opened (the page was open while the room
+// was rolled back, or it started offline): the socket is cut before the sync, the copy is deleted
+// and the page reloads, showing the notice. The rollback is simulated by stamping the open page's
+// copy with another epoch while it is offline; the reconnect's hello then disagrees with it.
+test('a stale epoch noticed after the copy opened cuts the socket before sync, deletes the copy and reloads', async () => {
+  const page = await ctx.newPage();
+  watch(page, 'owner');
+  await page.goto('/');
+  const id = (await apiIn<{ page: { id: string } }>(page, 'POST', '/api/pages', { parent: { kind: 'teamspace', id: ts }, title: 'Geç fark' })).page.id;
+  const uid = (await apiIn<{ user: { id: string } }>(page, 'GET', '/auth/me')).user.id;
+  const copy = `ern-page-${uid}-${id}`;
+  const roomHas = async (text: string) => (await apiIn<{ content: string }>(page, 'GET', `/api/pages/${id}/content`)).content.includes(text);
+
+  await open(page, id);
+  await typeAtEnd(page, 'Temel metin.');
+  await expect.poll(() => roomHas('Temel metin.'), { timeout: 10_000 }).toBe(true);
+  await ctx.setOffline(true);
+  await expect(page.getByTestId('room-reconnecting')).toBeVisible();
+  await typeAtEnd(page, ' Geç yazılan.');
+  await page.waitForTimeout(500);
+  // The copy on the device now belongs to another epoch.
+  await page.evaluate((name) => localStorage.setItem(`ern.epoch.${name}`, '99'), copy);
+  const reloaded = page.waitForEvent('load');
+  await ctx.setOffline(false);
+  await reloaded;
+  await expect(editorOf(page)).toHaveAttribute('data-synced', 'true', { timeout: 15_000 });
+  await expect(page.getByTestId('room-offline-dropped')).toHaveText('Çevrimdışı düzenlemeler atıldı: sayfa geri alındı.');
+  await expect(bodyOf(page)).toContainText('Temel metin.');
+  await expect(bodyOf(page)).not.toContainText('Geç yazılan.');
+  // The socket was cut before the sync: the edit never reached the room's copy of D1.
+  await page.waitForTimeout(3_000);
+  expect(await roomHas('Geç yazılan.')).toBe(false);
+});

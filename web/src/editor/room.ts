@@ -3,7 +3,7 @@ import { IndexeddbPersistence } from 'y-indexeddb';
 import YProvider from 'y-partyserver/provider';
 import * as Y from 'yjs';
 import { deleteCopy } from '../page/unsynced';
-import { dropCopyEpoch, hasNotice, isStale, loadCopy, noticeDropped, NOTICE_KEY, takeNotice } from './room-epoch';
+import { dropCopyEpoch, hasNotice, hearHello, loadCopy, rememberEpoch, noticeDropped, NOTICE_KEY, takeNotice } from './room-epoch';
 
 // A page's live room (spec §9, §14): the Yjs document, the y-partyserver provider on
 // /api/rooms/<id> (the Worker checks the session or token there and the room the write
@@ -324,7 +324,7 @@ function withoutUnloadListener<T>(make: () => T): T {
  * `ready` resolves (live-rooms.ts holds the copy's lock first); what the device kept merges in and
  * goes up to the room like any edit.
  */
-export function openRoom(pageId: string, opts: { persistAs?: string; ready?: Promise<unknown> } = {}): Room {
+export function openRoom(pageId: string, opts: { persistAs?: string; ready?: Promise<unknown>; account?: string | null } = {}): Room {
   const doc = new Y.Doc();
   let local: IndexeddbPersistence | null = null;
   let closed = false;
@@ -349,6 +349,7 @@ export function openRoom(pageId: string, opts: { persistAs?: string; ready?: Pro
       ? (opts.ready ?? Promise.resolve()).then(() =>
           loadCopy({
             name: persistAs,
+            account: opts.account ?? null,
             hello,
             exists: async () => {
               try {
@@ -404,7 +405,8 @@ export function openRoom(pageId: string, opts: { persistAs?: string; ready?: Pro
       gotHello(msg.roomsEpoch);
       // The copy is open already (offline start, or the room was rolled back while this page was
       // open) and another epoch is told: stop before the sync step, and the page starts over.
-      if (persistAs && copyOpen && isStale(persistAs, msg.roomsEpoch)) {
+      if (!(persistAs && copyOpen)) rememberEpoch(opts.account ?? null, msg.roomsEpoch);
+      else if (hearHello(persistAs, opts.account ?? null, msg.roomsEpoch) === 'stale') {
         provider.disconnect();
         void (async () => {
           await (local as IndexeddbPersistence | null)?.destroy().catch(() => undefined);

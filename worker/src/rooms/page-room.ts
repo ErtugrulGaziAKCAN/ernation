@@ -293,21 +293,9 @@ export class PageRoom extends YServer {
     return this.env as unknown as Env;
   }
 
-  /**
-   * `meta.rooms_epoch` as read on this wake (Plan 8 Task 5, F24): the hello tells it to every
-   * socket, so a device copy made under another epoch is dropped before it syncs. A bump reaches
-   * a room that is already awake at its next wake.
-   */
-  private roomsEpoch: string | null = null;
-
   /** Runs on every wake and redeploy, so it must be idempotent. */
   async onLoad(): Promise<void> {
     this.loaded = true;
-    // One D1 row read per wake.
-    if (this.roomsEpoch === null) {
-      const row = await this.roomEnv.DB.prepare(`SELECT value FROM meta WHERE key = 'rooms_epoch'`).first<{ value: string }>();
-      this.roomsEpoch = row?.value ?? '0';
-    }
     const sql = this.ctx.storage.sql;
     sql.exec('CREATE TABLE IF NOT EXISTS ydoc (i INTEGER PRIMARY KEY, data BLOB NOT NULL)');
     sql.exec('CREATE TABLE IF NOT EXISTS clock (id INTEGER PRIMARY KEY CHECK (id = 1), json TEXT NOT NULL)');
@@ -451,15 +439,28 @@ export class PageRoom extends YServer {
    * content or presence is sent. Then the library's sync start, plus the "too large" state for
    * a client joining late.
    */
-  onConnect(connection: Connection, ctx: ConnectionContext): void {
+  async onConnect(connection: Connection, ctx: ConnectionContext): Promise<void> {
     const identity = parseIdentity(ctx.request.headers.get(IDENTITY_HEADER));
     if (!identity) {
       closeQuietly(connection, 1008, 'identity_required');
       return;
     }
     connection.setState(identity);
-    // The hello: the first message on every socket, before the sync starts.
-    this.sendCustomMessage(connection, JSON.stringify({ type: 'hello', roomsEpoch: this.roomsEpoch ?? '0' }));
+    // The hello: the first message on every socket, before the sync starts. The epoch is read for
+    // each connection (P8-R76), so a room that stays awake through a bump tells the new one: one
+    // meta lookup per connection, none per wake.
+    let roomsEpoch: string;
+    try {
+      const row = await this.roomEnv.DB.prepare(`SELECT value FROM meta WHERE key = 'rooms_epoch'`).first<{ value: string }>();
+      roomsEpoch = row?.value ?? '0';
+    } catch (e) {
+      // Without the epoch a device copy could not be judged: the client reconnects and asks again.
+      this.warnOnce('ROOM_EPOCH_UNREADABLE', errorKind(e));
+      closeQuietly(connection, 1011, 'epoch_unreadable');
+      return;
+    }
+    if (connection.readyState !== OPEN) return;
+    this.sendCustomMessage(connection, JSON.stringify({ type: 'hello', roomsEpoch }));
     super.onConnect(connection, ctx);
     if (this.clock.oversize) this.sendCustomMessage(connection, JSON.stringify({ type: 'too_large' }));
     // A frozen room takes no edits from anyone (isReadOnly): a writer is told so, until a restore thaws it.

@@ -539,9 +539,9 @@ describe('presence and forwarded requests', () => {
       const seen = inst as unknown as { seen: { url: string; headers: string[]; id: string }[] };
       seen.seen = [];
       const real = inst.onConnect.bind(inst);
-      inst.onConnect = (connection, ctx) => {
+      inst.onConnect = async (connection, ctx) => {
         seen.seen.push({ url: ctx.request.url, headers: [...ctx.request.headers.keys()], id: connection.id });
-        real(connection, ctx);
+        await real(connection, ctx);
       };
     });
     const c = await connectRoom(page, {

@@ -28,6 +28,7 @@ import { editorOptions } from './options';
 import { pageIdOfUrl } from './paste';
 import { flashBlock } from './selection';
 import { BlockPresence, useRoomPresence } from './Presence';
+import { markUnsynced } from '../page/unsynced';
 import { acquireRoom, releaseRoom, setRoomsOwner } from './live-rooms';
 import type { Room } from './room';
 import { FLOATING_LAYER, SlashMenu, SUGGESTION_LAYER } from './SlashMenu';
@@ -109,7 +110,10 @@ export default function PageEditor({ page, editable }: { page: TreePage; detail:
     if (r.dropped.get()) setRoomView(page.id, { droppedOffline: true });
     // A copy found stale after it was open: the page starts over without it (its notice shows then).
     const offStale = r.stale.subscribe(() => {
-      if (r.stale.get()) location.reload();
+      if (!r.stale.get()) return;
+      // The copy is gone and its edits with it: nothing is left to ask about when the page reloads.
+      markUnsynced(page.id, { pending: false, atRisk: false });
+      location.reload();
     });
     const offCustom = r.onCustom((msg) => {
       // The write right changed (level raised or lowered, page trashed or restored): the page is

@@ -9,6 +9,7 @@ import type { Workspace } from '../src/databases/workspace-do';
 import type { Env } from '../src/env';
 import { flushStatements } from '../src/rooms/flush';
 import type { PageRoom } from '../src/rooms/page-room';
+import { identityHeader, IDENTITY_HEADER } from '../src/rooms/access';
 import { bootstrapOwner, countingDb, countingEnv, createTeamspace, insertPage, newUser, ORIGIN, send, type Who } from './helpers';
 
 // D1 free plan: 5M rows read a day (spec §12, R23). An idle /api/changes poll
@@ -981,12 +982,12 @@ describe('the import lock (Plan 8 Task 1, F6)', () => {
   });
 });
 
-describe('the rooms epoch (Plan 8 Task 5)', () => {
-  it('a room wake reads one extra D1 row for the epoch and a room upgrade none', async () => {
+describe('the rooms epoch (Plan 8 Task 5, P8-R76)', () => {
+  it('a room wake reads no epoch row and each connection one meta lookup', async () => {
     const id = await insertPage({ title: 'Epoch', createdBy: owner.id, teamspace: genel });
     const stub = env.PAGE_ROOM.get(env.PAGE_ROOM.idFromName(id));
     const rows = await runInDurableObject(stub, async (inst: PageRoom) => {
-      const holder = inst as unknown as { env: Env; roomsEpoch: string | null };
+      const holder = inst as unknown as { env: Env };
       const live = holder.env;
       const measure = async (fn: () => Promise<unknown> | unknown) => {
         const counting = countingDb(env.DB);
@@ -996,23 +997,24 @@ describe('the rooms epoch (Plan 8 Task 5)', () => {
         } finally {
           holder.env = live;
         }
-        return counting.rowsRead();
+        return { rows: counting.rowsRead(), calls: counting.calls() };
       };
-      // The state is stored (the room is awake): a wake again loads it and reads D1 for nothing but the epoch.
       await inst.onLoad(); // the first load stores the page's seed
-      holder.roomsEpoch = null;
       const wake = await measure(() => inst.onLoad());
-      // The epoch is held: a connection reads nothing from D1.
-      const fake = { id: 'c1', state: undefined, readyState: 1, send() {}, close() {}, setState(v: unknown) { (this as { state: unknown }).state = v; } };
-      const upgrade = await measure(() => { try { inst.onConnect(fake as never, { request: new Request('https://ernation.test/') } as never); } catch { /* no identity: closed */ } });
-      return { wake, upgrade, epoch: holder.roomsEpoch };
+      const sent: string[] = [];
+      const identity = identityHeader({ uid: owner.id, name: 'Ali', write: true, comments: true, credential: { kind: 'session', hash: 'h' }, checkedAt: Date.now() });
+      const connect = () => {
+        const fake = { id: 'c' + Math.random(), state: undefined, readyState: 1, send: (m: unknown) => void sent.push(String(m)), close() {}, setState(v: unknown) { (this as { state: unknown }).state = v; } };
+        return inst.onConnect(fake as never, { request: new Request('https://ernation.test/', { headers: { [IDENTITY_HEADER]: identity } }) } as never);
+      };
+      const first = await measure(connect);
+      const second = await measure(connect);
+      return { wake, first, second, hellos: sent.filter((m) => m.includes('"hello"')).length };
     });
-    // One meta row by its key; D1 counts the key's index entry and the table row, as for any other meta lookup.
-    const lookup = countingDb(env.DB);
-    await lookup.db.prepare(`SELECT value FROM meta WHERE key = 'rooms_epoch'`).first();
-    expect(rows.wake).toBe(lookup.rowsRead());
-    expect(rows.wake).toBeLessThanOrEqual(2);
-    expect(rows.upgrade).toBe(0);
-    expect(typeof rows.epoch).toBe('string');
+    expect(rows.wake).toEqual({ rows: 0, calls: 0 });
+    expect(rows.first.calls).toBe(1);
+    expect(rows.first.rows).toBeLessThanOrEqual(2);
+    expect(rows.second).toEqual(rows.first);
+    expect(rows.hellos).toBe(2);
   });
 });

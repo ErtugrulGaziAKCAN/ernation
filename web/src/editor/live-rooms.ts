@@ -29,7 +29,7 @@ export function acquireRoom(pageId: string): Room {
   const name = owner ? localCopyName(owner, pageId) : null;
   // The copy opens once this tab holds its shared lock, so no other tab deletes it meanwhile.
   const lock = name ? holdShared(name) : null;
-  const room = openRoom(pageId, name ? { persistAs: name, ready: lock!.granted } : {});
+  const room = openRoom(pageId, name ? { persistAs: name, ready: lock!.granted, account: owner } : {});
   const entry: Live = { room, users: 1, off: () => {}, unlock: lock?.release ?? (() => Promise.resolve()), name, loaded: false };
   const follow = () => {
     const pending = room.pending.get() && !room.ended.get();

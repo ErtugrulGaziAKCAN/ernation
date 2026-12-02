@@ -484,7 +484,7 @@ describe('PageRoom review fixes', () => {
       expect(inst.isReadOnly(conn(ALI))).toBe(true);
       // A late joiner is told at once.
       const sent = vi.spyOn(inst, 'sendCustomMessage');
-      inst.onConnect(conn(ALI), { request: joinRequest(ALI) });
+      await inst.onConnect(conn(ALI), { request: joinRequest(ALI) });
       expect(sent).toHaveBeenCalledWith(expect.anything(), JSON.stringify({ type: 'too_large' }));
       // Even a server-side write is not copied over the unreadable D1 value.
       writeBlocks(inst.document, md('Üstüne yazma.'), 'replace', { uid: ALI });
