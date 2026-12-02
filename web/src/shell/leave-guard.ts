@@ -1,5 +1,5 @@
 import { pendingDbWrites } from '../database/db-store';
-import { hasUnsynced } from '../page/unsynced';
+import { addUnloadCheck, hasUnsynced } from '../page/unsynced';
 import { navigate, pagePath } from '../router';
 import { useSyncExternalStore } from 'react';
 import type { TabsStore } from './tabs-store';
@@ -77,3 +77,24 @@ export function guardTabs(store: TabsStore, guard: Guard = defaults): TabsStore 
     activate: guarded(store.activate, (from, tabId) => (store.getState().tabs.find((t) => t.id === tabId)?.pageId ?? null) !== from),
   };
 }
+
+// Import and export jobs (F29): while one runs, closing or reloading the window would lose it, so
+// the window asks first (unsynced.ts `onBeforeUnload`; the desktop app shows its
+// `will-prevent-unload` dialog). Moving between pages inside the app does not stop a job.
+let ioJobs = 0;
+
+/** Registers a running import or export job; the returned function releases it (once). */
+export function startIoJob(): () => void {
+  ioJobs++;
+  let released = false;
+  return () => {
+    if (released) return;
+    released = true;
+    ioJobs--;
+  };
+}
+
+/** Whether an import or export job is running. */
+export const ioJobRunning = (): boolean => ioJobs > 0;
+
+addUnloadCheck(ioJobRunning);
