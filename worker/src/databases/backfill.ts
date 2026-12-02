@@ -1,0 +1,115 @@
+import { blocksToSearchText, MAX_CONTENT_JSON_BYTES, MAX_SEARCH_BODY, normalizeForSearch, searchPropsText, type Block, type Schema } from '@ernation/shared';
+import { CHUNK_JSON, chunks } from './schema-ops';
+
+// The search backfill (Plan 6 Task 1, F17): one resumable job of the Workspace DO that brings every
+// page written before migration 0022 to what the write paths now keep. Per page it rewrites
+// `content_text` and `search_body` from `blocksToSearchText` (no page-reference labels, F1), and
+// for database rows `search_props` from the values and the schema. It reads pages in `rid` order
+// in batches whose bodies add up to BACKFILL_BATCH_BYTES (a page larger than that comes alone),
+// keeps the last `rid` done in `meta.backfill`, and writes `'done'` there when no page is left.
+// Pages written since by the new code are rewritten to the same text, so nothing changes for them
+// (the UPDATE skips a row whose columns already hold it). The DO's alarm runs the steps (F18).
+
+/** When the next backfill step is due (DO storage): one more input to the Workspace DO's `schedule()`. */
+export const BACKFILL_AT_KEY = 'backfill_at';
+/** Failed steps in a row (the alarm retries with the pending recompute's backoff). */
+export const BACKFILL_TRIES_KEY = 'backfill_tries';
+/** Characters of page bodies (`content_json`) one step reads at most. */
+export const BACKFILL_BATCH_BYTES = 4_000_000;
+/** Pages one step looks at at most (the body-size window reads their lengths). */
+export const BACKFILL_MAX_PAGES = 500;
+/** The wait between two steps: the DO's lock is free for other calls between them. */
+export const BACKFILL_STEP_MS = 1000;
+
+type PageRead = { rid: number; id: string; kind: string; parent_id: string | null; json: string | null; md: number; props: string | null; ce: number | null };
+
+/** True when the copied columns (json, markdown, text, search body) stay within one D1 row (rooms/flush.ts's rule). */
+function fits(json: string, mdChars: number, text: string, search: string): boolean {
+  const chars = json.length + mdChars + text.length + search.length;
+  if (chars * 3 <= MAX_CONTENT_JSON_BYTES) return true;
+  const enc = new TextEncoder();
+  // The markdown's bytes are not read: counted at 3 per character, the most UTF-8 takes.
+  return enc.encode(json).byteLength + mdChars * 3 + enc.encode(text).byteLength + enc.encode(search).byteLength <= MAX_CONTENT_JSON_BYTES;
+}
+
+/** What one step did: the pages it read and whether the job is done. */
+export type BackfillStep = { done: boolean; pages: number };
+
+const parse = (text: string | null): unknown => {
+  if (text === null) return null;
+  try {
+    return JSON.parse(text) as unknown;
+  } catch {
+    return null;
+  }
+};
+
+/**
+ * One step: one D1 read batch (the progress, the next pages up to `batchBytes` of bodies, the
+ * schemas of their databases, the highest rid) and one write batch (the changed pages and the
+ * progress). Rows' `search_props` are written under the DO's lock, which every value write takes;
+ * a body is rewritten only while `content_edited_at` is still the one read (a room copy written
+ * meanwhile already holds the new text).
+ */
+export async function backfillStep(d1: D1Database, batchBytes = BACKFILL_BATCH_BYTES): Promise<BackfillStep> {
+  const after = `(SELECT CAST(value AS INTEGER) FROM meta WHERE key = 'backfill' AND value <> 'done')`;
+  const [progress, pages, schemas, top] = await d1.batch([
+    d1.prepare(`SELECT value FROM meta WHERE key = 'backfill'`),
+    // The window holds only rids and lengths (not the bodies); the bodies are read for the rows kept.
+    d1.prepare(
+      `WITH w AS (SELECT rid, SUM(len) OVER (ORDER BY rid ROWS UNBOUNDED PRECEDING) AS run, row_number() OVER (ORDER BY rid) AS k
+                  FROM (SELECT rid, COALESCE(length(content_json), 0) AS len FROM pages WHERE rid > ${after} ORDER BY rid LIMIT ?2))
+       SELECT p.rid, p.id, p.kind, p.parent_id, p.content_json AS json, COALESCE(length(p.content_md), 0) AS md, p.props, p.content_edited_at AS ce
+       FROM w CROSS JOIN pages p ON p.rid = w.rid WHERE w.k = 1 OR w.run <= ?1 ORDER BY p.rid`,
+    ).bind(batchBytes, BACKFILL_MAX_PAGES),
+    d1.prepare(
+      `SELECT page_id, schema FROM databases WHERE page_id IN (
+         SELECT parent_id FROM (SELECT parent_id FROM pages WHERE rid > ${after} AND kind = 'row' ORDER BY rid LIMIT ?1))`,
+    ).bind(BACKFILL_MAX_PAGES),
+    d1.prepare(`SELECT MAX(rid) AS top FROM pages`),
+  ]);
+  const state = (progress?.results[0] as { value?: string } | undefined)?.value;
+  if (state === undefined || state === 'done') return { done: true, pages: 0 };
+  const read = (pages?.results ?? []) as PageRead[];
+  const schemaOf = new Map(((schemas?.results ?? []) as { page_id: string; schema: string }[]).map((s) => [s.page_id, parse(s.schema) as Schema | null]));
+  const highest = (top?.results[0] as { top: number | null } | undefined)?.top ?? 0;
+
+  const small: [string, unknown][] = [];
+  const large: { id: string; v: { t: string; s: string; sp: string | null; ce: number | null } }[] = [];
+  for (const p of read) {
+    const blocks = parse(p.json);
+    const text = Array.isArray(blocks) ? blocksToSearchText(blocks as Block[]) : '';
+    const schema = p.kind === 'row' && p.parent_id ? schemaOf.get(p.parent_id) : null;
+    const values = schema ? parse(p.props) : null;
+    const sp = schema && values && typeof values === 'object' ? searchPropsText(schema, values as Record<string, unknown>) || null : null;
+    const search = normalizeForSearch(text).slice(0, MAX_SEARCH_BODY);
+    // A body that is not block JSON, or whose new copy would not fit its row, keeps its text (`ce` -1
+    // matches no edit time).
+    const keep = p.json !== null && (!Array.isArray(blocks) || !fits(p.json, p.md, text, search));
+    const v = { t: text, s: search, sp, ce: keep ? -1 : p.ce };
+    // A body whose text alone nears a chunk goes in a statement of its own (D1: 2 MB a value).
+    if (v.t.length + v.s.length > CHUNK_JSON / 2) large.push({ id: p.id, v });
+    else small.push([p.id, v]);
+  }
+  const last = read.length ? read[read.length - 1]!.rid : null;
+  const done = last === null || last >= highest;
+  // Only rows whose columns change are written; a room copy written since the read keeps its body.
+  const set = (v: (k: string) => string) => `content_text = CASE WHEN content_edited_at IS ${v('ce')} THEN ${v('t')} ELSE content_text END,
+       search_body = CASE WHEN content_edited_at IS ${v('ce')} THEN ${v('s')} ELSE search_body END,
+       search_props = ${v('sp')}`;
+  const changed = (v: (k: string) => string) =>
+    `((content_edited_at IS ${v('ce')} AND (content_text IS NOT ${v('t')} OR search_body IS NOT ${v('s')})) OR search_props IS NOT ${v('sp')})`;
+  const fromJson = (k: string) => `(j.value ->> '$.${k}')`;
+  const stmts: D1PreparedStatement[] = [];
+  for (const chunk of chunks(small)) {
+    stmts.push(d1.prepare(`UPDATE pages SET ${set(fromJson)} FROM json_each(?1) j WHERE pages.id = j.key AND ${changed(fromJson)}`).bind(chunk));
+  }
+  const bound: Record<string, string> = { t: '?2', s: '?3', sp: '?4', ce: '?5' };
+  for (const { id, v } of large) {
+    stmts.push(d1.prepare(`UPDATE pages SET ${set((k) => bound[k]!)} WHERE id = ?1 AND ${changed((k) => bound[k]!)}`).bind(id, v.t, v.s, v.sp, v.ce));
+  }
+  // The last rid done, or 'done' (a 'done' is never moved back here).
+  stmts.push(d1.prepare(`UPDATE meta SET value = ?1 WHERE key = 'backfill' AND value <> 'done'`).bind(done ? 'done' : String(last)));
+  await d1.batch(stmts);
+  return { done, pages: read.length };
+}

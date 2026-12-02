@@ -6,6 +6,7 @@ import {
   LEVELS,
   MAX_POSITION_KEY,
   normalizeForSearch,
+  searchPropsText,
   normalizeValue,
   pageIdOf,
   randomId,
@@ -1139,8 +1140,11 @@ export async function commit(ctx: RowsCtx, txn: Txn, changed: Map<string, Set<st
     list.push(s);
   }
   for (const [db, list] of byDb) {
+    // Search reads the rows' text values (search_props, Plan 6 F11): written with every value write,
+    // from the schema the batch writes (a value write may add options) or the one cached.
+    const searchSchema = txn.schemas.get(db) ?? store.get(db)!.schema;
     const inserts = list.filter((s) => s.insert).map((s) => ({
-      id: s.row.id, title: s.row.title, search: normalizeForSearch(s.row.title), icon: s.row.icon, position: s.row.position,
+      id: s.row.id, title: s.row.title, search: normalizeForSearch(s.row.title), sp: searchPropsText(searchSchema, s.row.values) || null, icon: s.row.icon, position: s.row.position,
       props: JSON.stringify(s.row.values), computed: Object.keys(s.row.computed).length ? JSON.stringify(s.row.computed) : null, n: s.row.unique_num,
       ...(s.from ? { from: s.from } : {}), ...(s.custom ? { acl: `c:${s.row.id}` } : {}),
     }));
@@ -1148,11 +1152,11 @@ export async function commit(ctx: RowsCtx, txn: Txn, changed: Map<string, Set<st
       // A duplicated row starts with its source's body (`from`, copied here, D1-side) and may have its own permissions.
       stmts.push(
         stmt(
-          `INSERT INTO pages (id, parent_id, parent_kind, kind, space_kind, space_id, acl_id, perm_custom, title, search_title, search_body, icon, position,
+          `INSERT INTO pages (id, parent_id, parent_kind, kind, space_kind, space_id, acl_id, perm_custom, title, search_title, search_body, search_props, icon, position,
              created_by, created_at, edited_by, edited_at, under_row, props, computed, unique_num, props_edited_at, dbv,
              content_json, content_md, content_text, content_edited_at, content_edited_by)
            SELECT j.value ->> '$.id', d.id, 'database', 'row', d.space_kind, d.space_id, COALESCE(j.value ->> '$.acl', d.acl_id),
-                  CASE WHEN j.value ->> '$.acl' IS NULL THEN 0 ELSE 1 END, j.value ->> '$.title', j.value ->> '$.search', COALESCE(src.search_body, ''),
+                  CASE WHEN j.value ->> '$.acl' IS NULL THEN 0 ELSE 1 END, j.value ->> '$.title', j.value ->> '$.search', COALESCE(src.search_body, ''), j.value ->> '$.sp',
                   j.value ->> '$.icon', j.value ->> '$.position', ?2, ?6, ?2, ?6, d.under_row, j.value ->> '$.props', j.value ->> '$.computed',
                   j.value ->> '$.n', ?6, (SELECT version FROM databases WHERE page_id = d.id),
                   src.content_json, src.content_md, COALESCE(src.content_text, ''), CASE WHEN src.id IS NOT NULL THEN ?6 END, CASE WHEN src.id IS NOT NULL THEN ?2 END
@@ -1163,7 +1167,7 @@ export async function commit(ctx: RowsCtx, txn: Txn, changed: Map<string, Set<st
     }
     const update = (s: Staged): [string, unknown] => {
       const before = store.get(db)?.rows.get(s.row.id);
-      const out: Record<string, unknown> = { p: s.row.values };
+      const out: Record<string, unknown> = { p: s.row.values, sp: searchPropsText(searchSchema, s.row.values) || null };
       // A moved row (moves.ts): its new position; a move that changed no value keeps the row's
       // edit stamps (`k`), so reordering never turns someone's open property edit into a conflict.
       if (moved(s)) {
@@ -1200,7 +1204,7 @@ export async function commit(ctx: RowsCtx, txn: Txn, changed: Map<string, Set<st
         stmts.push(
           stmt(
             `UPDATE pages SET
-               props = json_extract(j.value, '$.p'),
+               props = json_extract(j.value, '$.p'), search_props = j.value ->> '$.sp',
                title = CASE WHEN json_type(j.value, '$.t') IS NULL THEN title ELSE j.value ->> '$.t' END,
                search_title = CASE WHEN json_type(j.value, '$.s') IS NULL THEN search_title ELSE j.value ->> '$.s' END,
                computed = CASE WHEN json_type(j.value, '$.c') IS NULL THEN computed ELSE json_extract(j.value, '$.c') END,

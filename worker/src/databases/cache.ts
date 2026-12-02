@@ -468,7 +468,8 @@ export class DbCacheStore {
 
   /**
    * Brings the given databases up to date in one D1 batch (`ensureStatements`). `changed`: per
-   * database, the ids of the rows read.
+   * database, the ids of the rows read. A read only: even a cold `ensure` writes nothing (rows'
+   * search_props are filled by the backfill, backfill.ts, never by a read; Plan 6 F17).
    */
   async ensure(dbIds: string[]): Promise<Ensured> {
     const { stmts, apply } = this.ensureStatements(dbIds);

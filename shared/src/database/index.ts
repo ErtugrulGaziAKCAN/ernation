@@ -7,3 +7,4 @@ export { MAX_FILE_NAME_CHARS, normalizeValue, parseDateValue, type ValueCtx, typ
 export { convertValue, type ConvertCtx, type Converted } from './convert';
 export { displayText, formatDateValue, formatNumber, inlineText, utcMinute, zonedValue, type DisplayCtx, type Locale } from './display';
 export { fromAgentValue, pageIdOf, toAgentValue, type AgentCtx } from './agent';
+export { MAX_SEARCH_PROPS, SEARCHED_TYPES, searchPropsText } from './search-props';
