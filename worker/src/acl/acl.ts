@@ -232,24 +232,34 @@ export async function pageAccess(
   // keep their own SQL guard (agentTemplateRule and the like), so none lands on one.
   if (hidesTemplates(user) && (page.template || page.under_template)) return { access: null, extra: rest };
   const principals = principalsFrom(user, (memberRes?.results ?? []) as Membership[]);
-  let grants = (grantRes?.results ?? []) as Grant[];
-  let level: Level;
-  if (page.space_kind === 'private') {
-    if (page.acl_id.startsWith('c:')) {
-      // Shared by its owner (R13): the owner stays full; anyone else only through a u: grant.
-      level = page.space_id === user.id ? 'full' : effectiveLevel(grants, [`u:${user.id}`]);
-    } else {
-      // Implicit p: ACL: only the section's owner, always full; stored rows are ignored.
-      grants = [{ principal: `u:${page.space_id}`, level: 'full', name: null }];
-      level = page.space_id === user.id ? 'full' : 'none';
-    }
-  } else if (!page.ts_exists || page.ts_archived_at !== null) {
-    level = 'none';
-  } else {
-    level = effectiveLevel(grants, principals);
-  }
+  const { level, grants } = levelFrom(page, user, (grantRes?.results ?? []) as Grant[], principals);
   return { access: { page, level, grants, principals }, extra: rest };
 }
+
+/**
+ * `pageAccess`'s rule: the caller's level on a page from its space, ACL, teamspace state, the ACL's
+ * grants and the caller's principals; and the grants that apply (an implicit `p:` ACL has its
+ * owner's only). Also for a route that reads these in its own statement (Plan 7 Task 5's blocks).
+ */
+export function levelFrom<G extends { principal: string; level: Level; name?: string | null }>(
+  page: { space_kind: string; space_id: string; acl_id: string; ts_exists: number; ts_archived_at: number | null },
+  user: { id: string },
+  stored: G[],
+  principals: string[],
+): { level: Level; grants: (G | Grant)[] } {
+  if (page.space_kind === 'private') {
+    // Shared by its owner (R13): the owner stays full; anyone else only through a u: grant.
+    if (page.acl_id.startsWith('c:')) return { level: page.space_id === user.id ? 'full' : effectiveLevel(stored, [`u:${user.id}`]), grants: stored };
+    // Implicit p: ACL: only the section's owner, always full; stored rows are ignored.
+    return { level: page.space_id === user.id ? 'full' : 'none', grants: [{ principal: `u:${page.space_id}`, level: 'full', name: null }] };
+  }
+  if (!page.ts_exists || page.ts_archived_at !== null) return { level: 'none', grants: stored };
+  return { level: effectiveLevel(stored, principals), grants: stored };
+}
+
+/** The caller's principals from their teamspace memberships (`teamspace_id`, `role`), as pageAccess reads them. */
+export const principalsOfMemberships = (user: Caller, memberships: { teamspace_id: string; role: string }[]): string[] =>
+  principalsFrom(user, memberships as Membership[]);
 
 /** The caller's level on a page; `none` for a missing page. One batched D1 call. */
 export async function levelOn(db: D1Database, user: Caller, pageId: string): Promise<Level> {
@@ -361,6 +371,16 @@ export async function visibleAclIds(db: D1Database, user: Caller): Promise<strin
 export function visibleIdsStmt(db: D1Database, ids: string[], uid: string, noTemplates = false): D1PreparedStatement {
   return db
     .prepare(`SELECT p.id FROM pages p WHERE p.id IN (SELECT value FROM json_each(?1)) AND ${rankOnPageSql('p', '?2')} > 0${noTemplates ? ` AND ${templateFreeSql('p')}` : ''}`)
+    .bind(JSON.stringify(ids), uid);
+}
+
+/**
+ * `visibleIdsStmt` with each visible page's title and kind (Plan 7 Task 5: a sub-page, page link or
+ * inline database block shows its target's current title, and a link names a page or a database).
+ */
+export function visibleTitlesStmt(db: D1Database, ids: string[], uid: string, noTemplates = false): D1PreparedStatement {
+  return db
+    .prepare(`SELECT p.id, p.title, p.kind FROM pages p WHERE p.id IN (SELECT value FROM json_each(?1)) AND ${rankOnPageSql('p', '?2')} > 0${noTemplates ? ` AND ${templateFreeSql('p')}` : ''}`)
     .bind(JSON.stringify(ids), uid);
 }
 

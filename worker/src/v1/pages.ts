@@ -1,13 +1,13 @@
 import {
-  atLeast, filePageOfHref, fromNotionValue, hasPlaceholder, isObj, markdownToBlocks, ownPathOf, refIdsOf, structureProblem, toNotionPage, uuidOf,
-  type ContentEdit, type ErrorCode, type NotionCtx, type PageMeta, type PropertyDef, type Schema,
+  atLeast, filePageOfHref, fromNotionValue, hasPlaceholder, isObj, markdownToBlocks, notionBlockType, ownPathOf, refIdsOf, structureProblem, toNotionPage, uuidOf,
+  type Block, type ContentEdit, type ErrorCode, type NotionCtx, type PageMeta, type PropertyDef, type Schema,
 } from '@ernation/shared';
 import { Hono, type Context } from 'hono';
 import { checkLevel, hidesTemplates, pageAccess, rankOnPageSql, visibleIdsStmt, type PageAccess } from '../acl/acl';
 import { fail, jsonBody, requireJson } from '../auth/http';
-import type { AuthUser } from '../auth/session';
+import { isAgent, type AuthUser } from '../auth/session';
 import {
-  appendSubpages, candidateIds, checkEdit, contentWindowStmt, editContentWithPage, maskedBodyPart, MAX_CONTENT_BODY, relinkRestored, relinkSubpage,
+  appendSubpages, candidateIds, checkEdit, contentWindowStmt, editContentWithPage, maskedBodyPart, MAX_CONTENT_BODY, relinkRestored, relinkSubpage, writeRoomContent,
 } from '../content/content';
 import { FETCH_LOOKAHEAD, FETCH_PART_CHARS } from '../content/paging';
 import { unwrap } from '../databases/result';
@@ -15,7 +15,9 @@ import { callerOf, workspace } from '../databases/stub';
 import type { AppEnv, Env } from '../env';
 import { createPages, movePage, pageCover, pageIcon, pageTitle, patchPage, requireTemplateWrite, restorePage, trashPage, type PageMetaOut } from '../pages/write';
 import { copyFits } from '../rooms/flush';
+import { newBlocksRefused } from '../rooms/block-plan';
 import { sendPageMeta } from '../rooms/page-room';
+import { blocksIn } from './blocks';
 import { resolveDatabase } from './databases';
 import { v1Json, v1User } from './door';
 
@@ -210,7 +212,8 @@ function timeIn(v: unknown): number | undefined {
  * properties, icon?, cover?, markdown? }`: under a page, a page (its title only); under a database
  * (or its data source), a row created by the Workspace DO with the values (an option named that
  * does not exist is added). The body goes through the room as a whole-body edit (no reference to a
- * page the writer cannot see). `children` (Notion's blocks) arrive with Task 5.
+ * page the writer cannot see), or as Notion's `children` blocks (Task 5; the same hidden-reference rule
+ * as a block write, 409 `hidden_reference_changed`).
  */
 v1Pages.post('/', async (c) => {
   const me = v1User(c, 'insert_content');
@@ -219,8 +222,10 @@ v1Pages.post('/', async (c) => {
   const lang = langOf(c);
   const db = c.env.DB;
   // Everything is checked before the first write (P7-R64): a refused request leaves nothing behind.
-  if (body.children !== undefined) fail(400, 'invalid_request');
   if (body.markdown !== undefined && typeof body.markdown !== 'string') fail(400, 'invalid_request');
+  // The body as Notion's blocks (Task 5) or as markdown, not both.
+  if (body.children !== undefined && body.markdown !== undefined) fail(400, 'invalid_request');
+  const children = body.children === undefined ? null : blocksIn(body.children, origin);
   const parent = isObj(body.parent) ? body.parent : fail(400, 'invalid_parent');
   if (parent.type === 'workspace' || parent.workspace === true) fail(400, 'workspace_parent');
   const pageParent = parent.page_id !== undefined ? parent.page_id : undefined;
@@ -231,6 +236,7 @@ v1Pages.post('/', async (c) => {
   const cover = body.cover === undefined ? undefined : pageCover(imageIn(body.cover, false, 'invalid_cover', origin));
   const markdown = typeof body.markdown === 'string' && body.markdown !== '' ? body.markdown : null;
   if (markdown !== null) await checkNewBody(db, me, markdown, origin);
+  if (children !== null && children.length > 0) await checkNewBlocks(db, me, children, origin, lang);
   let id: string;
   if (pageParent !== undefined) {
     const parentId = uuidOf(pageParent) ?? fail(404, 'page_not_found');
@@ -263,6 +269,7 @@ v1Pages.post('/', async (c) => {
   try {
     if (cover !== undefined) await patchPage(db, me, id, { cover });
     if (markdown !== null) await editContentWithPage(c.env, me, id, { mode: 'replace', markdown }, { origin, lang });
+    if (children !== null && children.length > 0) await writeRoomContent(c.env, id, { mode: 'replace', blocks: children, agent: isAgent(me) }, me.id);
   } catch (e) {
     // The checks above cover the refusals a body or cover can get; what remains (D1 or the room
     // unreachable, a room busy with other agents' edits) takes the new page back to the trash.
@@ -287,6 +294,19 @@ async function checkNewBody(db: D1Database, me: AuthUser, markdown: string, orig
   const refs = refIdsOf(blocks, origin);
   const { seen } = await viewOf(db, me, refs);
   if (refs.some((id) => !seen.has(id))) fail(409, 'content_reference_changed');
+}
+
+/**
+ * A new page's body as Notion's blocks (Task 5), checked before the page exists: a structure
+ * BlockNote holds, a D1 copy that fits one row, and no placeholder nor reference to a page the
+ * writer cannot see (409 `hidden_reference_changed`, the block writes' rule).
+ */
+async function checkNewBlocks(db: D1Database, me: AuthUser, blocks: Block[], origin: string, lang: 'tr' | 'en'): Promise<void> {
+  if (structureProblem(blocks) !== null) fail(400, 'invalid_block');
+  if (!copyFits(blocks)) fail(413, 'page_content_full');
+  const { seen } = await viewOf(db, me, refIdsOf(blocks, origin));
+  const bad = newBlocksRefused(blocks, { visible: (id) => seen.has(id), origin, lang });
+  if (bad) fail(409, 'hidden_reference_changed', { params: { property: notionBlockType(bad) } });
 }
 
 // --- changing a page ----------------------------------------------------------------------------------

@@ -1,4 +1,4 @@
-import { blocksToSearchText, MAX_CONTENT_JSON_BYTES, MAX_SEARCH_BODY, normalizeForSearch, searchPropsText, type Block, type Schema } from '@ernation/shared';
+import { blocksToSearchText, containerIds, MAX_CONTENT_JSON_BYTES, MAX_SEARCH_BODY, normalizeForSearch, searchPropsText, type Block, type Schema } from '@ernation/shared';
 import { CHUNK_JSON, chunks } from './schema-ops';
 
 // The search backfill (Plan 6 Task 1, F17): one resumable job of the Workspace DO that brings every
@@ -34,8 +34,8 @@ function fits(json: string, mdChars: number, text: string, search: string): bool
   return enc.encode(json).byteLength + mdChars * 3 + enc.encode(text).byteLength + enc.encode(search).byteLength <= MAX_CONTENT_JSON_BYTES;
 }
 
-/** What one step did: the pages it read and whether the job is done. */
-export type BackfillStep = { done: boolean; pages: number };
+/** What one step did: the pages it read, whether the job is done, and (the block_index pass) the container rows it wrote at most. */
+export type BackfillStep = { done: boolean; pages: number; containers?: number };
 
 const parse = (text: string | null): unknown => {
   if (text === null) return null;
@@ -118,4 +118,74 @@ export async function backfillStep(d1: D1Database, batchBytes = BACKFILL_BATCH_B
   stmts.push(d1.prepare(`UPDATE meta SET value = ?1 WHERE key = 'backfill' AND value <> 'done'`).bind(done ? 'done' : String(last)));
   await d1.batch(stmts);
   return { done, pages: read.length };
+}
+
+// ---------- the block_index pass (Plan 7 Task 5, P7-R25/F18) ----------
+//
+// Migration 0030 starts the container index empty. A page room writes its page's rows with its next
+// D1 copy (rooms/block-index.ts); this second pass of the same job writes them for pages no room
+// copied since: their D1 body's container ids (`containerIds`), in `rid` order, BLOCK_INDEX_PAGES
+// pages (and at most BACKFILL_BATCH_BYTES of bodies) a step, from the DO's one alarm. Its own
+// watermark is `meta.block_index_backfill` (the last rid done, then 'done'); it runs once the search
+// pass is done (that pass finished in production before Plan 7, so it waits for nothing there).
+
+/** Pages one block_index step reads at most. */
+export const BLOCK_INDEX_PAGES = 200;
+/**
+ * Container rows the block_index pass writes in one UTC day at most (~3 rows written each, the row
+ * and its two indexes: ~30,000 of D1's 100,000 a day); past it the pass waits for the next daily
+ * cron. Pages it has not reached meanwhile are indexed when their walk starts (the page room's
+ * baseline) or their room copies.
+ */
+export const BLOCK_INDEX_DAY_CONTAINERS = 10_000;
+/** DO storage: the UTC day and the containers the block_index pass wrote on it. */
+export const BLOCK_INDEX_DAY_KEY = 'block_index_day';
+
+type IndexRead = { rid: number; id: string; json: string | null; ce: number | null };
+
+/**
+ * One block_index step: one read batch (the watermark, the next pages' bodies, the highest rid) and
+ * one write batch (their container rows and the watermark). A page's rows are written only while
+ * its body is still the one read (`content_edited_at`): a room that copied a newer body meanwhile
+ * wrote its own rows. A row already there is left alone (a room's copy is newer than this read).
+ */
+export async function blockIndexStep(d1: D1Database, batchBytes = BACKFILL_BATCH_BYTES): Promise<BackfillStep> {
+  const after = `(SELECT CAST(value AS INTEGER) FROM meta WHERE key = 'block_index_backfill' AND value <> 'done')`;
+  const [progress, pages, top] = await d1.batch([
+    d1.prepare(`SELECT value FROM meta WHERE key = 'block_index_backfill'`),
+    d1.prepare(
+      `WITH w AS (SELECT rid, SUM(len) OVER (ORDER BY rid ROWS UNBOUNDED PRECEDING) AS run, row_number() OVER (ORDER BY rid) AS k
+                  FROM (SELECT rid, COALESCE(length(CAST(content_json AS BLOB)), 0) AS len FROM pages WHERE rid > ${after} ORDER BY rid LIMIT ?2))
+       SELECT p.rid, p.id, p.content_json AS json, p.content_edited_at AS ce
+       FROM w CROSS JOIN pages p ON p.rid = w.rid WHERE w.k = 1 OR w.run <= ?1 ORDER BY p.rid`,
+    ).bind(batchBytes, BLOCK_INDEX_PAGES),
+    d1.prepare(`SELECT MAX(rid) AS top FROM pages`),
+  ]);
+  const state = (progress?.results[0] as { value?: string } | undefined)?.value;
+  if (state === undefined || state === 'done') return { done: true, pages: 0 };
+  const read = (pages?.results ?? []) as IndexRead[];
+  const highest = (top?.results[0] as { top: number | null } | undefined)?.top ?? 0;
+  const rows: { b: string; p: string; ce: number | null }[] = [];
+  for (const p of read) {
+    // Only block bodies with blocks that hold others (most pages have none, rows rarely a body).
+    if (p.json === null || !/"children"\s*:\s*\[\s*\{|"tableContent"|"columnList"/.test(p.json)) continue;
+    const blocks = parse(p.json);
+    if (!Array.isArray(blocks)) continue;
+    for (const b of containerIds(blocks as Block[])) rows.push({ b, p: p.id, ce: p.ce });
+  }
+  const last = read.length ? read[read.length - 1]!.rid : null;
+  const done = last === null || last >= highest;
+  const stmts: D1PreparedStatement[] = [];
+  for (const chunk of chunks(rows.map((r) => [r.b, r] as [string, unknown]))) {
+    stmts.push(
+      d1.prepare(
+        `INSERT INTO block_index (block_id, page_id) SELECT j.key, j.value ->> '$.p' FROM json_each(?1) j
+         WHERE (SELECT content_edited_at FROM pages WHERE id = j.value ->> '$.p') IS (j.value ->> '$.ce')
+         ON CONFLICT (block_id) DO NOTHING`,
+      ).bind(chunk),
+    );
+  }
+  stmts.push(d1.prepare(`UPDATE meta SET value = ?1 WHERE key = 'block_index_backfill' AND value <> 'done'`).bind(done ? 'done' : String(last)));
+  await d1.batch(stmts);
+  return { done, pages: read.length, containers: rows.length };
 }

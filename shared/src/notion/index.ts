@@ -54,3 +54,23 @@ export {
   type NotionSortsResult,
   type ToNotionFilterOptions,
 } from './filters';
+export {
+  containerIds,
+  findBlock,
+  fromNotionBlocks,
+  fromNotionBlockUpdate,
+  MAX_BLOCKS_IN_REQUEST,
+  MAX_BLOCKS_PER_REQUEST,
+  MAX_REQUEST_LEVELS,
+  notionBlockType,
+  notionChildCount,
+  notionChildren,
+  tableRowId,
+  toNotionBlock,
+  type BlockCtx,
+  type BlockPlace,
+  type BlockTimes,
+  type BlockUpdateResult,
+  type FromNotionBlocksResult,
+  type NotionBlock,
+} from './blocks';

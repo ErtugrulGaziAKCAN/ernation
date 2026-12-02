@@ -122,7 +122,20 @@ const roomStub = {
   // Plan 7 Task 4: anchor / match edits plan and apply in the room (its CPU is the DO's).
   editContent: async () => ({ ok: true, edited_at: Date.now(), warnings: [] }),
   threadOp: async (op) => ({ ok: true, thread: threadAnswer(op.body) }),
+  // Plan 7 Task 5: block reads and writes build Notion's JSON in the room (its CPU is blocks-cpu.mjs's).
+  blockChildren: async () => ({ ok: true, text: blockList }),
+  blockOps: async () => ({ ok: true, text: blockList }),
 };
+/** A room's answer to GET children: 100 paragraph blocks (recorded shape). */
+const blockList = JSON.stringify({
+  object: 'list',
+  results: Array.from({ length: 100 }, (_, i) => ({
+    object: 'block', id: crypto.randomUUID(), parent: { type: 'page_id', page_id: crypto.randomUUID() }, created_time: '2026-12-01T00:00:00.000Z', last_edited_time: '2026-12-01T00:00:00.000Z',
+    created_by: { object: 'user', id: 'x' }, last_edited_by: { object: 'user', id: 'x' }, has_children: false, archived: false, in_trash: false, type: 'paragraph',
+    paragraph: { rich_text: [{ type: 'text', text: { content: `Paragraf ${i} ${'metin '.repeat(30)}`, link: null }, annotations: { bold: false, italic: false, strikethrough: false, underline: false, code: false, color: 'default' }, plain_text: `Paragraf ${i}`, href: null }], color: 'default' },
+  })),
+  next_cursor: '100', has_more: true, type: 'block', block: {},
+});
 const PAGE_ROOM = { idFromName: (n) => n, get: () => roomStub };
 // The Workspace DO (Plan 4 Task 8): row values and queries are one RPC each, answered with JSON
 // text the DO builds (recorded shapes below); only the Worker's side is measured here.
@@ -407,6 +420,18 @@ const scenarios = [
     });
   }],
   ['GET /v1/data_sources/:id (12 properties, a relation and a rollup)', () => call(`/v1/data_sources/${gorevler}`, { headers: v1Headers() })],
+  // Plan 7 Task 5: a block walk's call (token, one statement finding the page with the caller's
+  // level, one room call whose 100 blocks pass through), and an append of 100 blocks (parsed here).
+  ['GET /v1/blocks/:page/children (100 blocks, room stubbed with recorded text)', () => call(`/v1/blocks/${bodyPage}/children`, { headers: v1Headers() })],
+  ['PATCH /v1/blocks/:page/children, 100 blocks (34 toggles with 2 children; room stubbed)', () => call(`/v1/blocks/${bodyPage}/children`, {
+    method: 'PATCH', headers: v1Headers(),
+    body: JSON.stringify({ children: Array.from({ length: 100 }, (_, i) => (i % 3 === 0
+      ? { type: 'toggle', toggle: { rich_text: [{ type: 'text', text: { content: `Yeni bölüm ${i}` } }], children: [
+        { type: 'paragraph', paragraph: { rich_text: [{ text: { content: 'iç '.repeat(30) } }] } },
+        { type: 'to_do', to_do: { rich_text: [{ text: { content: 'yapılacak' } }], checked: false } },
+      ] } }
+      : { type: 'paragraph', paragraph: { rich_text: [{ type: 'text', text: { content: `Yeni paragraf ${i} ${'metin '.repeat(25)}` }, annotations: { bold: i % 2 === 0 } }] } })) }),
+  })],
   ['GET /api/changes?rows=1 (idle)', () => call('/api/changes?since=999999999&rows=1', { headers: { cookie } })],
   // P5-R85: the largest grouped answer (1000 groups + 100 rows, ~150 KB) through the JSON-RPC answer.
   ['query grouped by exact title (1000 of 10,000 groups; DO stubbed)', () => {

@@ -1,7 +1,8 @@
 import {
-  applyBlockEdits, blocksToMarkdown, copyFragment, editRefIds, FRAGMENT, THREADS_MAP, hasPlaceholder, hasSubpageBlock, markdownToBlocks, maskedMarkdown, refIdsOf,
-  removeSubpageBlocks, MAX_CONTENT_JSON_BYTES, MAX_MARKDOWN_CHARS, parseBlocks, readBlocks, structureProblem, swapRefBlocks, writeBlocks,
-  type Block, type ContentEdit, type RefView,
+  applyBlockEdits, applyBlockOps, blocksToMarkdown, containerIds, copyFragment, editRefIds, findBlock, FRAGMENT, THREADS_MAP, hasPlaceholder, hasSubpageBlock,
+  markdownToBlocks, maskedMarkdown, notionChildCount, notionChildren, refIdsOf, removeSubpageBlocks, MAX_CONTENT_JSON_BYTES, MAX_MARKDOWN_CHARS, parseBlocks,
+  readBlocks, structureProblem, swapRefBlocks, toNotionBlock, writeBlocks,
+  type Block, type BlockCtx, type BlockTimes, type ContentEdit, type NotionBlock, type RefView,
 } from '@ernation/shared';
 import * as decoding from 'lib0/decoding';
 import * as encoding from 'lib0/encoding';
@@ -10,10 +11,12 @@ import { YServer } from 'y-partyserver';
 import * as awarenessProtocol from 'y-protocols/awareness';
 import * as syncProtocol from 'y-protocols/sync';
 import * as Y from 'yjs';
-import { visibleIdsStmt } from '../acl/acl';
+import { visibleIdsStmt, visibleTitlesStmt } from '../acl/acl';
 import { runThreadOp, type ThreadActor, type ThreadOp, type ThreadOpResult } from '../comments/thread-ops';
 import type { Env } from '../env';
 import { checkRoomAccessMany, IDENTITY_HEADER, parseIdentity, roomWrite, type RoomIdentity } from './access';
+import { blockIndexStatements, indexStateChanged, type IndexState } from './block-index';
+import { planBlockOps, type BlockOp, type BlockRefusal } from './block-plan';
 import { editRefused, freshIds, planContentEdit, withoutRefs, type EditContentOptions, type EditContentResult } from './edit-plan';
 import { copyFits, flushStatements } from './flush';
 import { copyBackoff, dueWork, newClock, nextAlarm, type RoomClock } from './schedule';
@@ -106,6 +109,18 @@ export type WriteContentResult =
   | { ok: false; code: 'page_content_frozen' | 'page_content_full' | 'content_too_large' | 'content_save_retry' | 'invalid_content' | 'page_not_found' | 'hidden_placeholder_in_body' };
 
 export type { EditContentOptions, EditContentResult } from './edit-plan';
+export type { BlockOp } from './block-plan';
+
+/**
+ * Who reads or writes blocks through /v1/blocks (Plan 7 Task 5) and how: the page (the room names
+ * itself from it), the reader (`uid`; an agent sees no template content, P7-R68), the workspace's
+ * origin and the labels' language, the reader's time zone, and the page's times and authors (every
+ * block's; the room's own clock is newer while people type).
+ */
+export type BlockView = { pageId: string; uid: string; agent: boolean; origin: string; lang: 'tr' | 'en'; tz: string; times: BlockTimes };
+
+/** A /v1/blocks answer from the room: Notion's JSON text, or a refusal (as the API's error). */
+export type BlockResult = { ok: true; text: string } | (BlockRefusal & { retryAfter?: number });
 
 /** The user id in a transaction origin (`{ uid }`, used by server-side writes from Task 4 on). */
 function originUid(origin: unknown): string | null {
@@ -279,6 +294,8 @@ export class PageRoom extends YServer {
     sql.exec('CREATE TABLE IF NOT EXISTS ydoc (i INTEGER PRIMARY KEY, data BLOB NOT NULL)');
     sql.exec('CREATE TABLE IF NOT EXISTS clock (id INTEGER PRIMARY KEY CHECK (id = 1), json TEXT NOT NULL)');
     sql.exec('CREATE TABLE IF NOT EXISTS page_meta (id INTEGER PRIMARY KEY CHECK (id = 1), at INTEGER NOT NULL, json TEXT NOT NULL)');
+    // The container ids the last landed D1 copy indexed (block-index.ts); none: unknown (a baseline is due).
+    sql.exec('CREATE TABLE IF NOT EXISTS containers (id INTEGER PRIMARY KEY CHECK (id = 1), json TEXT NOT NULL)');
     const saved = sql.exec<{ json: string }>('SELECT json FROM clock WHERE id = 1').toArray()[0];
     if (saved) this.clock = { ...newClock(), ...(JSON.parse(saved.json) as Partial<RoomClock>) };
     this.listen();
@@ -886,13 +903,15 @@ export class PageRoom extends YServer {
       c.d1Dirty = false;
       c.flushedAt = now;
       const covered = this.updates;
-      const statements = c.seedRejected ? null : this.d1Copy(db);
-      if (statements === null) {
+      const prevIndex = this.indexState();
+      const out = c.seedRejected ? null : this.d1Copy(db, prevIndex);
+      if (out === null) {
         tooLarge = true;
         copy = 'refused';
       } else {
         try {
-          await db.batch(statements);
+          await db.batch(out.statements);
+          if (indexStateChanged(prevIndex, out.index)) this.saveIndex(out.index);
           flushed = true;
           copy = 'written';
           this.copiedUpdates = Math.max(this.copiedUpdates, covered);
@@ -983,11 +1002,15 @@ export class PageRoom extends YServer {
    * The D1 copy's statements, or null when the page cannot be copied: too large for D1, or
    * not readable as blocks (a hostile client can nest a fragment deep enough to overflow
    * the reader). D1 then keeps the last good copy and the editor shows the "too large" banner.
+   * The difference of the page's container ids (block-index.ts, against `prevIndex`) rides in the
+   * same batch (Plan 7 Task 5); `index` is what to store once it landed.
    */
-  private d1Copy(db: D1Database): D1PreparedStatement[] | null {
+  private d1Copy(db: D1Database, prevIndex: IndexState): { statements: D1PreparedStatement[]; index: string[] } | null {
     let statements: D1PreparedStatement[];
+    let blocks: Block[];
     try {
-      statements = flushStatements(db, this.name, readBlocks(this.document), this.clock);
+      blocks = readBlocks(this.document);
+      statements = flushStatements(db, this.name, blocks, this.clock);
     } catch (e) {
       this.warnOnce('ROOM_INVALID', errorKind(e));
       return null;
@@ -996,7 +1019,18 @@ export class PageRoom extends YServer {
       this.warnOnce('ROOM_OVERSIZE');
       return null;
     }
-    return statements;
+    const index = containerIds(blocks);
+    return { statements: [...statements, ...blockIndexStatements(db, this.name, index, prevIndex)], index };
+  }
+
+  /** The container ids the last landed copy indexed; null before the room's first one since migration 0030. */
+  private indexState(): IndexState {
+    const row = this.ctx.storage.sql.exec<{ json: string }>('SELECT json FROM containers WHERE id = 1').toArray()[0];
+    return row ? (JSON.parse(row.json) as string[]) : null;
+  }
+
+  private saveIndex(index: string[]): void {
+    this.ctx.storage.sql.exec('INSERT INTO containers (id, json) VALUES (1, ?) ON CONFLICT(id) DO UPDATE SET json = excluded.json', JSON.stringify(index));
   }
 
   /**
@@ -1190,7 +1224,7 @@ export class PageRoom extends YServer {
   /** The clock of the agents' edit budget (tests set a fake one). */
   budgetNow: () => number = () => Date.now();
   /** The room CPU an agent's edit is charged (tests set a fixed one): see `chargeAgent`. */
-  editCostMs: ((stateBytes: number, edit: ContentEdit) => number) | null = null;
+  editCostMs: ((stateBytes: number, edit: ContentEdit | BlockOp[]) => number) | null = null;
   /** Agents' edits in the budget window: when and how many ms each was charged. */
   private agentEdits: { at: number; ms: number }[] = [];
 
@@ -1216,7 +1250,7 @@ export class PageRoom extends YServer {
    * room bench (worker/bench/room-cpu.mjs: about 40 ms per MB of Yjs state for a read, a plan, an
    * apply and the D1 copy's statements).
    */
-  private chargeAgent(at: number, measured: number, edit: ContentEdit): void {
+  private chargeAgent(at: number, measured: number, edit: ContentEdit | BlockOp[]): void {
     const bytes = this.docBytes + this.grownBytes;
     const predicted = this.editCostMs ? this.editCostMs(bytes, edit) : 5 + (40 * bytes) / 1_048_576;
     this.agentEdits.push({ at, ms: Math.max(measured, predicted) });
@@ -1294,6 +1328,250 @@ export class PageRoom extends YServer {
       }
       if (copy === 'none' && (this.clock.oversize || this.copiedUpdates < mark)) return editRefused(503, 'content_save_retry');
       return { ok: true, edited_at: editedAt, warnings };
+    } finally {
+      undo.destroy();
+    }
+  }
+
+  // ---------- /v1/blocks (Plan 7 Task 5) ----------
+
+  /** The blocks read at `updates` (a walk asks the room once per container): reused until the document changes. */
+  private blockCache: { updates: number; blocks: Block[] } | null = null;
+
+  /** The document's blocks (cached while nothing changes; never mutated by a reader). Throws for a document it cannot read. */
+  private currentBlocks(): Block[] {
+    if (this.blockCache?.updates !== this.updates) this.blockCache = { updates: this.updates, blocks: readBlocks(this.document) };
+    return this.blockCache.blocks;
+  }
+
+  /** A stub addressed by another page's id is refused; otherwise the room names itself. */
+  private async blockRoom(view: BlockView): Promise<BlockResult | null> {
+    const own = this.ctx.id.name;
+    if (typeof view?.pageId !== 'string' || (own !== undefined && own !== view.pageId)) return { ok: false, status: 404, code: 'block_not_found' };
+    await this.setName(view.pageId);
+    return this.purged ? { ok: false, status: 404, code: 'block_not_found' } : null;
+  }
+
+  /**
+   * A room whose container ids were never indexed since migration 0030 (no copy landed since) writes
+   * them now, in one D1 batch, before it answers (P7-R25/F18: the walk of a page nobody opened since
+   * deploy starts at the page, so its containers resolve on the walk's next calls). Rows the backfill
+   * wrote already cost no write. A frozen room never writes (its document is not the page's). A failure
+   * is logged and the read goes on: the next copy is a baseline too.
+   */
+  private async ensureIndexed(): Promise<void> {
+    if (this.clock.seedRejected || this.indexState() !== null) return;
+    const run = this.running.then(async () => {
+      if (this.purged || this.clock.seedRejected || this.indexState() !== null) return;
+      let next: string[];
+      try {
+        next = containerIds(this.currentBlocks());
+      } catch {
+        return;
+      }
+      const db = this.roomEnv.DB;
+      try {
+        await db.batch(blockIndexStatements(db, this.name, next, null));
+        this.saveIndex(next);
+      } catch (e) {
+        this.warnOnce('ROOM_INDEX_FAILED', errorKind(e));
+      }
+    });
+    this.running = run.catch(() => {});
+    await run;
+  }
+
+  /**
+   * What `view`'s reader sees of the pages `blocks` name (their own content, not their children's):
+   * one D1 read, none when they name none. The page itself is seen (the Worker checked it).
+   */
+  private async blockContext(blocks: Block[], view: BlockView, parentId: string | null): Promise<BlockCtx> {
+    const ids = refIdsOf(blocks.map((b) => ({ ...b, children: [] })), view.origin).filter((id) => id !== view.pageId);
+    const refs = new Map<string, { title: string; kind: string }>();
+    if (ids.length > 0) {
+      const rows = await visibleTitlesStmt(this.roomEnv.DB, ids, view.uid, view.agent).all<{ id: string; title: string; kind: string }>();
+      for (const r of rows.results) refs.set(r.id, { title: r.title, kind: r.kind });
+    }
+    const c = this.clock;
+    // The room's own edit is newer than D1's page row while people type.
+    const times = c.lastEditAt > view.times.edited_at && c.lastEditBy ? { ...view.times, edited_at: c.lastEditAt, edited_by: c.lastEditBy } : view.times;
+    return {
+      origin: view.origin, now: Date.now(), tz: view.tz, lang: view.lang === 'en' ? 'en' : 'tr', dataSourceOf: (id) => id,
+      visible: (id) => id === view.pageId || refs.has(id), ref: (id) => refs.get(id) ?? null,
+      pageId: view.pageId, parentId, times,
+    };
+  }
+
+  /**
+   * GET /v1/blocks/:id/children (Plan 7 Task 5): the children of the page (`parentId` null) or of one
+   * of its blocks, from `cursor` (a position) on, at most `size`, as Notion's list (JSON text); built
+   * from the room's document, not D1's copy. 404 `block_not_found` for a block the page does not hold
+   * or that shows no children of its own.
+   */
+  async blockChildren(parentId: string | null, cursor: number, size: number, view: BlockView): Promise<BlockResult> {
+    const gone = await this.blockRoom(view);
+    if (gone) return gone;
+    await this.ensureIndexed();
+    let blocks: Block[];
+    try {
+      blocks = this.currentBlocks();
+    } catch (e) {
+      this.warnOnce('ROOM_INVALID', errorKind(e));
+      return { ok: false, status: 409, code: 'page_content_frozen' };
+    }
+    const from = Math.max(0, Math.floor(cursor));
+    const n = Math.min(100, Math.max(1, Math.floor(size)));
+    let results: NotionBlock[];
+    let total: number;
+    if (parentId === null) {
+      total = blocks.length;
+      const slice = blocks.slice(from, from + n);
+      const ctx = await this.blockContext(slice, view, null);
+      results = slice.map((b) => toNotionBlock(b, ctx));
+    } else {
+      const place = findBlock(blocks, parentId);
+      if (!place) return { ok: false, status: 404, code: 'block_not_found' };
+      const parent = place.block;
+      total = notionChildCount(parent);
+      const slice = parent.type === 'table' ? [] : parent.children.slice(from, from + n);
+      const ctx = await this.blockContext(parent.type === 'table' ? [{ ...parent, children: [] }] : slice, view, place.parent?.id ?? null);
+      const shown = toNotionBlock(parent, ctx);
+      // A block that shows no children of its own (a sub-page or database block is its page).
+      if (!shown.has_children || shown.id !== parent.id) return { ok: false, status: 404, code: 'block_not_found' };
+      results = parent.type === 'table' ? notionChildren(parent, ctx).slice(from, from + n) : slice.map((b) => toNotionBlock(b, { ...ctx, parentId: parent.id }));
+    }
+    const more = from + n < total;
+    return { ok: true, text: JSON.stringify({ object: 'list', results, next_cursor: more ? String(from + n) : null, has_more: more, type: 'block', block: {} }) };
+  }
+
+  /** GET /v1/blocks/:id of a block with children (Plan 7 Task 5): that block as Notion's block object; 404 `block_not_found` otherwise. */
+  async blockRead(id: string, view: BlockView): Promise<BlockResult> {
+    const gone = await this.blockRoom(view);
+    if (gone) return gone;
+    await this.ensureIndexed();
+    let blocks: Block[];
+    try {
+      blocks = this.currentBlocks();
+    } catch (e) {
+      this.warnOnce('ROOM_INVALID', errorKind(e));
+      return { ok: false, status: 409, code: 'page_content_frozen' };
+    }
+    const place = findBlock(blocks, id);
+    if (!place) return { ok: false, status: 404, code: 'block_not_found' };
+    const block = toNotionBlock(place.block, await this.blockContext([place.block], view, place.parent?.id ?? null));
+    if (block.id !== id) return { ok: false, status: 404, code: 'block_not_found' };
+    return { ok: true, text: JSON.stringify(block) };
+  }
+
+  /**
+   * PATCH /v1/blocks/:id/children, PATCH and DELETE /v1/blocks/:id (Plan 7 Task 5): `ops` (block-plan.ts)
+   * in the room's run queue, as an anchor edit: the refusals `editContent` gives (a frozen room, an
+   * agent past the room's budget, P7-R70; `page_content_full`; the D1 copy's answers), the hidden
+   * reference rules of block-plan.ts against what `by` sees (one D1 read), then one Yjs transaction
+   * with origin `{ uid }` (open editors get it live) and the D1 copy at once, the container index's
+   * difference in its batch. The answer is Notion's: the appended blocks as a list, or the updated or
+   * deleted block (`in_trash` for a delete). The caller uses a plain stub; the room names itself.
+   */
+  async blockOps(ops: BlockOp[], by: { id: string; connection?: string; agent?: boolean }, view: BlockView): Promise<BlockResult> {
+    const gone = await this.blockRoom(view);
+    if (gone) return gone;
+    const run = this.running.then(() => this.blockOpsNow(ops, by, view));
+    this.running = run.catch(() => {});
+    return run;
+  }
+
+  private async blockOpsNow(ops: BlockOp[], by: { id: string; agent?: boolean }, view: BlockView): Promise<BlockResult> {
+    if (this.purged) return { ok: false, status: 404, code: 'block_not_found' };
+    if (this.clock.seedRejected) return { ok: false, status: 409, code: 'page_content_frozen' };
+    const busy = by.agent ? this.agentBusy() : null;
+    if (busy !== null) return { ok: false, status: 429, code: 'room_busy', params: { seconds: busy }, retryAfter: busy };
+    const started = this.budgetNow();
+    const meter = { from: performance.now(), ms: 0 };
+    try {
+      return await this.blockOpsPlanned(ops, by, view, meter);
+    } finally {
+      if (by.agent) this.chargeAgent(started, meter.ms, ops);
+    }
+  }
+
+  private async blockOpsPlanned(ops: BlockOp[], by: { id: string }, view: BlockView, meter: { from: number; ms: number }): Promise<BlockResult> {
+    const lap = () => {
+      const t = performance.now();
+      meter.ms += t - meter.from;
+      meter.from = t;
+    };
+    let current: Block[];
+    try {
+      current = this.currentBlocks();
+    } catch (e) {
+      this.warnOnce('ROOM_INVALID', errorKind(e));
+      return { ok: false, status: 409, code: 'page_content_frozen' };
+    }
+    const read = this.updates;
+    // 1. What the writer sees of the pages the touched blocks and the new ones name: one D1 read.
+    const named: Block[] = [];
+    for (const op of ops) {
+      if (op.op === 'append') named.push(...op.blocks);
+      else {
+        const place = findBlock(current, op.id);
+        if (place) named.push(op.op === 'update' ? { ...place.block, children: [] } : place.block);
+        if (op.op === 'update' && op.block.content) named.push({ id: '', type: 'paragraph', props: {}, content: op.block.content, children: [] });
+      }
+    }
+    const ids = refIdsOf(named, view.origin).filter((id) => id !== view.pageId);
+    const refs = new Map<string, { title: string; kind: string }>();
+    lap();
+    if (ids.length > 0) {
+      try {
+        // An agent sees no template content (P7-R68): it is a missing page.
+        const rows = await visibleTitlesStmt(this.roomEnv.DB, ids, view.uid, view.agent).all<{ id: string; title: string; kind: string }>();
+        for (const r of rows.results) refs.set(r.id, { title: r.title, kind: r.kind });
+      } catch (e) {
+        this.warnOnce('ROOM_EDIT_VIEW_FAILED', errorKind(e));
+        return { ok: false, status: 503, code: 'content_save_retry' };
+      }
+    }
+    meter.from = performance.now();
+    if (this.purged) return { ok: false, status: 404, code: 'block_not_found' };
+    // 2. From here nothing awaits until the transaction: the document as it is now.
+    if (this.updates !== read) {
+      try {
+        current = this.currentBlocks();
+      } catch (e) {
+        this.warnOnce('ROOM_INVALID', errorKind(e));
+        return { ok: false, status: 409, code: 'page_content_frozen' };
+      }
+    }
+    // A page named only after the read reads as hidden: fail closed.
+    const refView: RefView = { visible: (id) => id === view.pageId || refs.has(id), origin: view.origin, lang: view.lang === 'en' ? 'en' : 'tr' };
+    const plan = planBlockOps(current, ops, refView, (id) => refs.get(id)?.title);
+    lap();
+    if (!plan.ok) return plan;
+    // 3. One transaction, then D1 at once.
+    const origin = { uid: by.id };
+    const undo = new Y.UndoManager(this.document.getXmlFragment(FRAGMENT), { trackedOrigins: new Set([origin]), captureTimeout: 0 });
+    try {
+      applyBlockOps(this.document, plan.ops, origin);
+      lap();
+      const mark = this.updates;
+      const editedAt = this.clock.lastEditAt;
+      const { copy } = await this.runDueNow(Date.now(), { force: true });
+      if (copy === 'retrying') return { ok: false, status: 503, code: 'content_save_retry' };
+      if (copy === 'refused') {
+        if (this.updates === mark) undo.undo();
+        return { ok: false, status: 413, code: 'page_content_full' };
+      }
+      if (copy === 'none' && (this.clock.oversize || this.copiedUpdates < mark)) return { ok: false, status: 503, code: 'content_save_retry' };
+      const ctx: BlockCtx = {
+        origin: view.origin, now: Date.now(), tz: view.tz, lang: refView.lang, dataSourceOf: (id) => id, visible: refView.visible, ref: (id) => refs.get(id) ?? null,
+        pageId: view.pageId, times: { ...view.times, edited_at: Math.max(view.times.edited_at, editedAt), edited_by: by.id },
+      };
+      const objects = plan.touched.flatMap((t) => t.blocks.map((b) => {
+        const o = toNotionBlock(b, { ...ctx, parentId: t.parent });
+        return t.op === 'delete' ? { ...o, archived: true, in_trash: true } : o;
+      }));
+      if (ops.length === 1 && ops[0]!.op !== 'append') return { ok: true, text: JSON.stringify(objects[0]) };
+      return { ok: true, text: JSON.stringify({ object: 'list', results: objects, next_cursor: null, has_more: false, type: 'block', block: {} }) };
     } finally {
       undo.destroy();
     }

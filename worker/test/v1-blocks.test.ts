@@ -1,0 +1,361 @@
+import { env, runInDurableObject, SELF } from 'cloudflare:test';
+import { blocksToText, readBlocks, type Block, type InlineContent, type Level } from '@ernation/shared';
+import { beforeAll, describe, expect, it } from 'vitest';
+import type { Env } from '../src/env';
+import type { PageRoom } from '../src/rooms/page-room';
+import { dbHelpers } from './db-helpers';
+import { bootstrapOwner, createTeamspace, insertPage, newUser, ORIGIN, send, type Who } from './helpers';
+import { connectRoom, until } from './room-client';
+
+// /v1/blocks (Plan 7 Task 5, spec §8): Notion's block objects read from the page room's document,
+// block writes through one Yjs transaction, and the container index (migration 0030) that resolves a
+// block id to its page. Only blocks with children are indexed: a leaf answers 404 `block_not_found`
+// (a documented deviation, P7-R4) and is read through its parent's children.
+
+const e = env as unknown as Env;
+const V = '2025-09-03';
+let owner: Who;
+let ali: Who;
+let bea: Who;
+let ts = '';
+let aliToken = '';
+let beaToken = '';
+let readToken = '';
+
+async function mint(who: Who, capabilities?: string[]): Promise<string> {
+  const res = await send('POST', '/api/tokens', who, { label: 'v1 blok', ...(capabilities ? { capabilities } : {}) });
+  expect(res.status).toBe(200);
+  return ((await res.json()) as { token: string }).token;
+}
+function v1(method: string, path: string, token: string, body?: unknown) {
+  return SELF.fetch(ORIGIN + path, {
+    method,
+    headers: { authorization: `Bearer ${token}`, 'notion-version': V, ...(body !== undefined ? { 'content-type': 'application/json' } : {}) },
+    ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+  });
+}
+async function ok(res: Response, status = 200): Promise<any> {
+  const text = await res.text();
+  expect(res.status, text).toBe(status);
+  return JSON.parse(text);
+}
+async function refused(res: Response): Promise<{ status: number; code: string; ernation_code: string }> {
+  const body = (await res.json()) as { object: string; code: string; ernation_code: string };
+  expect(body.object).toBe('error');
+  return { status: res.status, code: body.code, ernation_code: body.ernation_code };
+}
+
+beforeAll(async () => {
+  owner = await bootstrapOwner('sahip@v1blok.test');
+  ali = await newUser(owner, 'ali@v1blok.test', 'member');
+  bea = await newUser(owner, 'bea@v1blok.test', 'member');
+  ts = await createTeamspace(owner, 'v1 blok alanı', 'closed');
+  aliToken = await mint(ali);
+  beaToken = await mint(bea);
+  readToken = await mint(bea, ['read_content']);
+});
+
+const { pageFor, newDb } = dbHelpers(() => ({ owner, teamspace: ts }));
+
+const t = (text: string): InlineContent => ({ type: 'text', text, styles: {} });
+const b = (type: Block['type'], content?: Block['content'], children: Block[] = [], props: Block['props'] = {}): Block =>
+  ({ id: crypto.randomUUID(), type, props, ...(content !== undefined ? { content } : {}), children }) as Block;
+const p = (text: string, children: Block[] = []) => b('paragraph', [t(text)], children);
+const cell = (text: string) => ({ type: 'tableCell', props: {}, content: [t(text)] });
+const mention = (id: string, label: string): InlineContent => ({ type: 'mention', props: { kind: 'page', id, date: '', label }, content: undefined });
+
+/** A page under a fresh page ali owns (bea at `level`), with `blocks` as its body (through the room, as the app writes it). */
+async function bodyPage(blocks: Block[], level: Level = 'edit'): Promise<string> {
+  const parent = await pageFor([[ali, 'full'], [bea, level]]);
+  const id = await insertPage({ title: 'Bloklu sayfa', createdBy: ali.id, parent });
+  const res = await send('PUT', `/api/pages/${id}/content`, ali, { mode: 'replace', blocks });
+  expect(res.status, await res.clone().text()).toBe(200);
+  return id;
+}
+const roomOf = (page: string) => e.PAGE_ROOM.get(e.PAGE_ROOM.idFromName(page));
+const roomBlocks = (page: string) => runInDurableObject(roomOf(page), (inst: PageRoom) => readBlocks(inst.document));
+const d1Blocks = async (page: string) => JSON.parse((await e.DB.prepare('SELECT content_json FROM pages WHERE id = ?').bind(page).first<string>('content_json'))!) as Block[];
+const indexed = async (page: string) =>
+  (await e.DB.prepare('SELECT block_id FROM block_index WHERE page_id = ? ORDER BY block_id').bind(page).all<{ block_id: string }>()).results.map((r) => r.block_id);
+const plain = (rich: { plain_text: string }[]) => rich.map((r) => r.plain_text).join('');
+/** Every child of `id`, page after page (what notion-export's `children()` does). */
+async function children(token: string, id: string, size?: number): Promise<any[]> {
+  const out: any[] = [];
+  let cursor: string | null = null;
+  do {
+    const q = new URLSearchParams({ ...(size ? { page_size: String(size) } : {}), ...(cursor ? { start_cursor: cursor } : {}) });
+    const list = await ok(await v1('GET', `/v1/blocks/${id}/children?${q}`, token));
+    expect(list).toMatchObject({ object: 'list', type: 'block', block: {} });
+    out.push(...list.results);
+    cursor = list.has_more ? list.next_cursor : null;
+  } while (cursor);
+  return out;
+}
+
+describe('GET /v1/blocks', () => {
+  it("notion-export's walk: children of the page, then of a toggle, a column_list, each column and a table, all reachable by id", async () => {
+    const toggle = b('toggleListItem', [t('Aç beni')], [p('İçerideki'), b('bulletListItem', [t('madde')])]);
+    const left = b('column', undefined, [p('Sol')]);
+    const right = b('column', undefined, [p('Sağ'), b('checkListItem', [t('iş')], [], { checked: true })]);
+    const columns = b('columnList', undefined, [left, right]);
+    const table = b('table', { type: 'tableContent', columnWidths: [null, null], headerRows: 1, rows: [{ cells: [cell('Ad'), cell('Puan')] }, { cells: [cell('Ali'), cell('9')] }] } as never);
+    const page = await bodyPage([p('Giriş'), toggle, columns, table]);
+
+    const top = await children(beaToken, page);
+    expect(top.map((x) => x.type)).toEqual(['paragraph', 'toggle', 'column_list', 'table']);
+    expect(top.map((x) => x.has_children)).toEqual([false, true, true, true]);
+    expect(top[0]).toMatchObject({ object: 'block', parent: { type: 'page_id', page_id: page }, in_trash: false, created_by: { object: 'user', id: ali.id } });
+    expect(plain(top[1].toggle.rich_text)).toBe('Aç beni');
+
+    const inToggle = await children(beaToken, toggle.id);
+    expect(inToggle.map((x) => [x.type, x.parent])).toEqual([['paragraph', { type: 'block_id', block_id: toggle.id }], ['bulleted_list_item', { type: 'block_id', block_id: toggle.id }]]);
+    const cols = await children(beaToken, columns.id);
+    expect(cols.map((x) => [x.id, x.type])).toEqual([[left.id, 'column'], [right.id, 'column']]);
+    expect((await children(beaToken, left.id)).map((x) => plain(x.paragraph.rich_text))).toEqual(['Sol']);
+    expect((await children(beaToken, right.id)).map((x) => x.type)).toEqual(['paragraph', 'to_do']);
+    const rows = await children(beaToken, table.id);
+    expect(top[3].table).toEqual({ table_width: 2, has_column_header: true, has_row_header: false });
+    expect(rows.map((r) => r.table_row.cells.map(plain))).toEqual([['Ad', 'Puan'], ['Ali', '9']]);
+
+    // Each container is a block of its own; a page id names its child_page block.
+    expect(await ok(await v1('GET', `/v1/blocks/${toggle.id}`, beaToken))).toMatchObject({ id: toggle.id, type: 'toggle', has_children: true, parent: { type: 'page_id', page_id: page } });
+    expect(await ok(await v1('GET', `/v1/blocks/${right.id}`, beaToken))).toMatchObject({ id: right.id, type: 'column', parent: { type: 'block_id', block_id: columns.id } });
+    expect(await ok(await v1('GET', `/v1/blocks/${page}`, beaToken))).toMatchObject({ id: page, type: 'child_page', child_page: { title: 'Bloklu sayfa' }, has_children: true });
+    // Undashed ids work as Notion's do.
+    expect((await children(beaToken, toggle.id.replace(/-/g, ''))).length).toBe(2);
+    // A leaf is not indexed (documented deviation): read through its parent, 404 by id.
+    const leaf = await refused(await v1('GET', `/v1/blocks/${top[0].id}`, beaToken));
+    expect(leaf).toEqual({ status: 404, code: 'object_not_found', ernation_code: 'block_not_found' });
+  });
+
+  it('paging 150 blocks in 100 + 50', async () => {
+    const page = await bodyPage(Array.from({ length: 150 }, (_, i) => p(`Satır ${i}`)));
+    const first = await ok(await v1('GET', `/v1/blocks/${page}/children`, beaToken));
+    expect(first.results).toHaveLength(100);
+    expect(first.has_more).toBe(true);
+    expect(typeof first.next_cursor).toBe('string');
+    const second = await ok(await v1('GET', `/v1/blocks/${page}/children?start_cursor=${first.next_cursor}&page_size=100`, beaToken));
+    expect(second.results).toHaveLength(50);
+    expect(second).toMatchObject({ has_more: false, next_cursor: null });
+    expect(plain(second.results[49].paragraph.rich_text)).toBe('Satır 149');
+    // A page size over 100, or a cursor that is not one of ours, is refused.
+    expect((await refused(await v1('GET', `/v1/blocks/${page}/children?page_size=101`, beaToken))).status).toBe(400);
+    expect((await refused(await v1('GET', `/v1/blocks/${page}/children?start_cursor=abc`, beaToken))).status).toBe(400);
+  });
+
+  it('a block of a page the token cannot see → 404 object_not_found, as a missing id', async () => {
+    const toggle = b('toggleListItem', [t('gizli')], [p('içerik')]);
+    const parent = await pageFor([[ali, 'full']]);
+    const page = await insertPage({ title: 'Ali’nin', createdBy: ali.id, parent });
+    expect((await send('PUT', `/api/pages/${page}/content`, ali, { mode: 'replace', blocks: [toggle] })).status).toBe(200);
+    const missing = await refused(await v1('GET', `/v1/blocks/${crypto.randomUUID()}/children`, beaToken));
+    expect(missing).toEqual({ status: 404, code: 'object_not_found', ernation_code: 'block_not_found' });
+    for (const path of [`/v1/blocks/${page}`, `/v1/blocks/${page}/children`, `/v1/blocks/${toggle.id}`, `/v1/blocks/${toggle.id}/children`]) {
+      expect(await refused(await v1('GET', path, beaToken)), path).toEqual(missing);
+    }
+    for (const [method, path, body] of [
+      ['PATCH', `/v1/blocks/${toggle.id}/children`, { children: [{ type: 'paragraph', paragraph: { rich_text: [] } }] }],
+      ['PATCH', `/v1/blocks/${toggle.id}`, { toggle: { rich_text: [] } }],
+      ['DELETE', `/v1/blocks/${toggle.id}`, undefined],
+    ] as const) expect(await refused(await v1(method, path, beaToken, body)), `${method} ${path}`).toEqual(missing);
+    expect((await ok(await v1('GET', `/v1/blocks/${toggle.id}/children`, aliToken))).results).toHaveLength(1);
+  });
+
+  it('a database page → 400 database_has_no_content; its block is a child_database', async () => {
+    const db = await newDb(ali, 'Görevler', [], [[bea, 'edit']]);
+    expect(await refused(await v1('GET', `/v1/blocks/${db.id}/children`, beaToken))).toEqual({ status: 400, code: 'validation_error', ernation_code: 'database_has_no_content' });
+    expect(await ok(await v1('GET', `/v1/blocks/${db.id}`, beaToken))).toMatchObject({ id: db.id, type: 'child_database', child_database: { title: 'Görevler' }, has_children: false });
+  });
+
+  it('a page never opened since deploy serves a toggle’s children (the backfill not done, P7-R25/F18)', async () => {
+    // A body as D1 held it before migration 0030: no room, no index row.
+    const toggle = b('toggleListItem', [t('Eski')], [p('Eski içerik')]);
+    const parent = await pageFor([[ali, 'full'], [bea, 'view']]);
+    const page = await insertPage({ title: 'Hiç açılmamış', createdBy: ali.id, parent });
+    await e.DB.prepare('UPDATE pages SET content_json = ? WHERE id = ?').bind(JSON.stringify([p('Önce'), toggle]), page).run();
+    expect(await e.DB.prepare(`SELECT value FROM meta WHERE key = 'block_index_backfill'`).first('value')).not.toBe('done');
+    expect(await indexed(page)).toEqual([]);
+    // The walk starts at the page: the room seeds from content_json once and writes its container rows.
+    const top = await children(beaToken, page);
+    expect(top.map((x) => [x.type, x.has_children])).toEqual([['paragraph', false], ['toggle', true]]);
+    expect(await indexed(page)).toEqual([toggle.id]);
+    expect((await children(beaToken, toggle.id)).map((x) => plain(x.paragraph.rich_text))).toEqual(['Eski içerik']);
+  });
+});
+
+describe('block writes', () => {
+  it('append 3 blocks after a given block appears live in an open room, and in D1', async () => {
+    const first = p('Bir');
+    const second = p('İki');
+    const page = await bodyPage([first, second, p('Son')]);
+    const client = await connectRoom(page, { cookie: ali.cookie });
+    await client.synced;
+    const list = await ok(await v1('PATCH', `/v1/blocks/${page}/children`, beaToken, {
+      after: second.id.replace(/-/g, ''),
+      children: [
+        { type: 'paragraph', paragraph: { rich_text: [{ type: 'text', text: { content: 'Yeni 1' } }] } },
+        { type: 'to_do', to_do: { rich_text: [{ text: { content: 'Yeni 2' } }], checked: true } },
+        { type: 'toggle', toggle: { rich_text: [{ text: { content: 'Yeni 3' } }], children: [{ type: 'paragraph', paragraph: { rich_text: [{ text: { content: 'iç' } }] } }] } },
+      ],
+    }));
+    expect(list).toMatchObject({ object: 'list', type: 'block', has_more: false, next_cursor: null });
+    expect(list.results.map((x: any) => [x.type, x.has_children, x.parent])).toEqual([
+      ['paragraph', false, { type: 'page_id', page_id: page }], ['to_do', false, { type: 'page_id', page_id: page }], ['toggle', true, { type: 'page_id', page_id: page }],
+    ]);
+    const order = ['Bir', 'İki', 'Yeni 1', 'Yeni 2', 'Yeni 3', 'Son'];
+    await until(() => readBlocks(client.doc).map((x) => blocksToText([{ ...x, children: [] }])).join('|') === order.join('|'), 3000, 'the live append');
+    client.close();
+    expect((await d1Blocks(page)).map((x) => blocksToText([{ ...x, children: [] }]))).toEqual(order);
+    // The new toggle is a container: indexed with the copy, its children reachable.
+    expect(await indexed(page)).toEqual([list.results[2].id]);
+    expect((await children(beaToken, list.results[2].id)).map((x) => plain(x.paragraph.rich_text))).toEqual(['iç']);
+    // Into a container, at its end.
+    const added = await ok(await v1('PATCH', `/v1/blocks/${list.results[2].id}/children`, beaToken, { children: [{ type: 'quote', quote: { rich_text: [{ text: { content: 'alıntı' } }] } }] }));
+    expect(added.results[0]).toMatchObject({ type: 'quote', parent: { type: 'block_id', block_id: list.results[2].id } });
+    expect((await children(beaToken, list.results[2].id)).map((x) => x.type)).toEqual(['paragraph', 'quote']);
+    // `after` must be a child of the parent.
+    expect(await refused(await v1('PATCH', `/v1/blocks/${page}/children`, beaToken, { after: crypto.randomUUID(), children: [{ type: 'divider', divider: {} }] }))).toMatchObject({ status: 400 });
+  });
+
+  it("update a paragraph's rich_text (a paragraph with children: a container); its children and id stay", async () => {
+    const para = p('Eski metin', [p('alt satır')]);
+    const page = await bodyPage([para]);
+    const out = await ok(await v1('PATCH', `/v1/blocks/${para.id}`, beaToken, { paragraph: { rich_text: [{ type: 'text', text: { content: 'Yeni metin' }, annotations: { bold: true } }], color: 'blue' } }));
+    expect(out).toMatchObject({ id: para.id, type: 'paragraph', has_children: true, paragraph: { color: 'blue' } });
+    expect(plain(out.paragraph.rich_text)).toBe('Yeni metin');
+    const stored = (await d1Blocks(page))[0]!;
+    expect(stored).toMatchObject({ id: para.id, content: [{ type: 'text', text: 'Yeni metin', styles: { bold: true } }], props: expect.objectContaining({ textColor: 'blue' }) });
+    expect(stored.children.map((c) => c.id)).toEqual([para.children[0]!.id]);
+    // The type must be the block's own.
+    expect(await refused(await v1('PATCH', `/v1/blocks/${para.id}`, beaToken, { toggle: { rich_text: [] } }))).toMatchObject({ status: 400, ernation_code: 'invalid_block' });
+  });
+
+  it('delete a block: it leaves the page, the index and every reader', async () => {
+    const toggle = b('toggleListItem', [t('Silinecek')], [p('iç')]);
+    const page = await bodyPage([p('Kalan'), toggle]);
+    expect(await indexed(page)).toEqual([toggle.id]);
+    const out = await ok(await v1('DELETE', `/v1/blocks/${toggle.id}`, beaToken));
+    expect(out).toMatchObject({ id: toggle.id, type: 'toggle', in_trash: true, archived: true });
+    expect((await roomBlocks(page)).map((x) => x.id)).not.toContain(toggle.id);
+    expect((await d1Blocks(page)).map((x) => x.id)).not.toContain(toggle.id);
+    expect(await indexed(page)).toEqual([]);
+    expect(await refused(await v1('GET', `/v1/blocks/${toggle.id}`, beaToken))).toMatchObject({ status: 404, ernation_code: 'block_not_found' });
+    // PATCH in_trash does the same.
+    const other = b('toggleListItem', [t('Bu da')], [p('iç')]);
+    const page2 = await bodyPage([other]);
+    expect(await ok(await v1('PATCH', `/v1/blocks/${other.id}`, beaToken, { in_trash: true }))).toMatchObject({ in_trash: true });
+    expect((await d1Blocks(page2)).map((x) => x.id)).not.toContain(other.id);
+  });
+
+  it('capabilities and levels: a read-only token cannot write; a viewer gets 403; a locked page 409', async () => {
+    const toggle = b('toggleListItem', [t('T')], [p('iç')]);
+    const page = await bodyPage([toggle], 'view');
+    const append = { children: [{ type: 'paragraph', paragraph: { rich_text: [] } }] };
+    expect((await refused(await v1('PATCH', `/v1/blocks/${toggle.id}/children`, readToken, append))).status).toBe(403);
+    expect(await refused(await v1('PATCH', `/v1/blocks/${toggle.id}/children`, beaToken, append))).toMatchObject({ status: 403, ernation_code: 'forbidden' });
+    expect((await ok(await v1('GET', `/v1/blocks/${toggle.id}/children`, readToken))).results).toHaveLength(1);
+    await e.DB.prepare('UPDATE pages SET locked = 1 WHERE id = ?').bind(page).run();
+    expect(await refused(await v1('PATCH', `/v1/blocks/${toggle.id}/children`, aliToken, append))).toMatchObject({ status: 409, ernation_code: 'page_locked' });
+  });
+
+  it('invalid input is refused before anything is written: unknown types, 101 blocks, a file upload (until Task 7)', async () => {
+    const page = await bodyPage([p('Tek')]);
+    const before = JSON.stringify(await d1Blocks(page));
+    const para = { type: 'paragraph', paragraph: { rich_text: [] } };
+    expect(await refused(await v1('PATCH', `/v1/blocks/${page}/children`, beaToken, { children: [{ type: 'synced_block', synced_block: {} }] }))).toMatchObject({ status: 400, ernation_code: 'invalid_block' });
+    expect(await refused(await v1('PATCH', `/v1/blocks/${page}/children`, beaToken, { children: Array(101).fill(para) }))).toMatchObject({ status: 400, ernation_code: 'too_many_blocks' });
+    expect(await refused(await v1('PATCH', `/v1/blocks/${page}/children`, beaToken, { children: [{ type: 'image', image: { type: 'file_upload', file_upload: { id: crypto.randomUUID() } } }] }))).toMatchObject({ status: 400, ernation_code: 'invalid_block' });
+    expect(await refused(await v1('PATCH', `/v1/blocks/${page}/children`, beaToken, { nope: [] }))).toMatchObject({ status: 400 });
+    expect(JSON.stringify(await d1Blocks(page))).toBe(before);
+  });
+
+  it('agents’ block writes count against the room’s budget (P7-R70): past it, 429 room_busy with Retry-After', async () => {
+    const page = await bodyPage([p('Bir')]);
+    await runInDurableObject(roomOf(page), (inst: PageRoom) => {
+      inst.editCostMs = () => 2_500;
+    });
+    const append = { children: [{ type: 'paragraph', paragraph: { rich_text: [{ text: { content: 'ajan' } }] } }] };
+    await ok(await v1('PATCH', `/v1/blocks/${page}/children`, beaToken, append));
+    const busy = await v1('PATCH', `/v1/blocks/${page}/children`, beaToken, append);
+    expect(busy.status).toBe(429);
+    expect(Number(busy.headers.get('retry-after'))).toBeGreaterThan(0);
+    expect((await refused(busy)).ernation_code).toBe('room_busy');
+    // People are never refused: the app's write still lands.
+    expect((await send('PUT', `/api/pages/${page}/content`, ali, { mode: 'append', markdown: 'kişi' })).status).toBe(200);
+  });
+});
+
+describe('hidden references in blocks (P7-R12/F5, P7-R52)', () => {
+  /** A toggle holding a mention of ali's private page (bea cannot see it), on a page bea edits. */
+  async function hiddenToggle() {
+    const secret = await insertPage({ title: 'Gizli bordro', createdBy: ali.id, privateOf: ali.id });
+    const toggle = b('toggleListItem', [t('Bak '), mention(secret, 'Gizli bordro')], [p('iç'), b('subpage', undefined, [], { pageId: secret, label: 'Gizli bordro' })]);
+    const page = await bodyPage([toggle]);
+    return { secret, toggle, page };
+  }
+
+  it('reads show placeholders, never the page; the same as a missing page', async () => {
+    const { secret, toggle, page } = await hiddenToggle();
+    const top = await children(beaToken, page);
+    const kids = await children(beaToken, toggle.id);
+    const text = JSON.stringify([top, kids]);
+    expect(text).not.toContain(secret);
+    expect(text).not.toContain('Gizli');
+    expect(top[0].toggle.rich_text[1]).toMatchObject({ plain_text: 'Erişilemeyen sayfa', $hidden: 0 });
+    expect(kids[1]).toMatchObject({ type: 'child_page', child_page: { title: 'Erişilemeyen sayfa' }, has_children: false });
+    // ali sees it.
+    expect((await children(aliToken, toggle.id))[1]).toMatchObject({ id: secret, child_page: { title: 'Gizli bordro' } });
+  });
+
+  it('a write keeps a hidden reference or refuses with 409 hidden_reference_changed; nothing is written then', async () => {
+    const { secret, toggle, page } = await hiddenToggle();
+    const stored = JSON.stringify(await d1Blocks(page));
+    const read = (await children(beaToken, page))[0].toggle.rich_text;
+    // Deleting the toggle would delete the hidden mention and sub-page block.
+    expect(await refused(await v1('DELETE', `/v1/blocks/${toggle.id}`, beaToken))).toEqual({ status: 409, code: 'conflict_error', ernation_code: 'hidden_reference_changed' });
+    // Its text without the placeholder, a forged placeholder, a new mention of the hidden page.
+    for (const rich of [
+      [{ text: { content: 'Bak ' } }],
+      [...read, { type: 'text', text: { content: 'x' }, $hidden: 1 }],
+      [{ text: { content: 'Bak ' } }, { type: 'mention', mention: { type: 'page', page: { id: secret } } }],
+    ]) expect(await refused(await v1('PATCH', `/v1/blocks/${toggle.id}`, beaToken, { toggle: { rich_text: rich } }))).toMatchObject({ status: 409, ernation_code: 'hidden_reference_changed' });
+    // Appending a mention of it, or a link to it.
+    for (const block of [
+      { type: 'paragraph', paragraph: { rich_text: [{ type: 'mention', mention: { type: 'page', page: { id: secret } } }] } },
+      { type: 'paragraph', paragraph: { rich_text: [{ text: { content: 'bağ', link: { url: `${ORIGIN}/p/${secret}` } } }] } },
+      { type: 'link_to_page', link_to_page: { type: 'page_id', page_id: secret } },
+      { type: 'paragraph', paragraph: { rich_text: [{ type: 'text', text: { content: 'Erişilemeyen sayfa' }, $hidden: 0 }] } },
+    ]) expect(await refused(await v1('PATCH', `/v1/blocks/${page}/children`, beaToken, { children: [block] })), JSON.stringify(block)).toMatchObject({ status: 409, ernation_code: 'hidden_reference_changed' });
+    expect(JSON.stringify(await d1Blocks(page))).toBe(stored);
+    // The text around a kept placeholder may change: the stored mention comes back in its place.
+    const out = await ok(await v1('PATCH', `/v1/blocks/${toggle.id}`, beaToken, { toggle: { rich_text: [{ text: { content: 'Şuna bak: ' } }, read[1]] } }));
+    expect(plain(out.toggle.rich_text)).toBe('Şuna bak: Erişilemeyen sayfa');
+    expect((await d1Blocks(page))[0]!.content).toEqual([t('Şuna bak: '), mention(secret, 'Gizli bordro')]);
+  });
+});
+
+describe('POST /v1/pages with children', () => {
+  it('the new page’s body is the blocks; a hidden reference refuses before the page exists', async () => {
+    const parent = await pageFor([[ali, 'full'], [bea, 'edit']]);
+    const page = await ok(await v1('POST', '/v1/pages', beaToken, {
+      parent: { page_id: parent },
+      properties: { title: { title: [{ text: { content: 'Bloklarla' } }] } },
+      children: [
+        { type: 'heading_1', heading_1: { rich_text: [{ text: { content: 'Başlık' } }] } },
+        { type: 'toggle', toggle: { rich_text: [{ text: { content: 'T' } }], children: [{ type: 'paragraph', paragraph: { rich_text: [{ text: { content: 'iç' } }] } }] } },
+      ],
+    }));
+    const top = await children(beaToken, page.id);
+    expect(top.map((x) => x.type)).toEqual(['heading_1', 'toggle']);
+    expect((await children(beaToken, top[1].id)).map((x) => plain(x.paragraph.rich_text))).toEqual(['iç']);
+    const secret = await insertPage({ title: 'Gizli', createdBy: ali.id, privateOf: ali.id });
+    const count = async () => Number(await e.DB.prepare('SELECT COUNT(*) AS n FROM pages WHERE parent_id = ?').bind(parent).first('n'));
+    const before = await count();
+    expect(await refused(await v1('POST', '/v1/pages', beaToken, {
+      parent: { page_id: parent }, properties: {}, children: [{ type: 'link_to_page', link_to_page: { type: 'page_id', page_id: secret } }],
+    }))).toMatchObject({ status: 409, ernation_code: 'hidden_reference_changed' });
+    expect(await refused(await v1('POST', '/v1/pages', beaToken, { parent: { page_id: parent }, properties: {}, children: [{ type: 'nope' }] }))).toMatchObject({ status: 400, ernation_code: 'invalid_block' });
+    expect(await refused(await v1('POST', '/v1/pages', beaToken, { parent: { page_id: parent }, properties: {}, children: [], markdown: 'iki' }))).toMatchObject({ status: 400 });
+    expect(await count()).toBe(before);
+  });
+});

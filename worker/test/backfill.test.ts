@@ -2,7 +2,7 @@ import { createScheduledController, env, runDurableObjectAlarm, runInDurableObje
 import worker from '../src/index';
 import { blocksToText, normalizeForSearch, type Block, type InlineContent, type Schema } from '@ernation/shared';
 import { beforeAll, describe, expect, it } from 'vitest';
-import { BACKFILL_AT_KEY } from '../src/databases/backfill';
+import { BACKFILL_AT_KEY, BLOCK_INDEX_DAY_KEY, BLOCK_INDEX_PAGES } from '../src/databases/backfill';
 import type { Workspace } from '../src/databases/workspace-do';
 import type { Env } from '../src/env';
 import { dbHelpers, pid, rows } from './db-helpers';
@@ -20,6 +20,8 @@ let genel = '';
 beforeAll(async () => {
   owner = await bootstrapOwner('owner@backfill.test');
   genel = await createTeamspace(owner, 'Genel', 'open');
+  // The search pass's tests run it alone: the block_index pass (Plan 7 Task 5) has its own describe below.
+  await e.DB.prepare(`UPDATE meta SET value = 'done' WHERE key = 'block_index_backfill'`).run();
 });
 
 const { newDb } = dbHelpers(() => ({ owner, teamspace: genel }));
@@ -279,5 +281,143 @@ describe('the search backfill', () => {
     expect(found.results[0]!.snippet).toContain('kumbara');
     expect(found.results[0]!.snippet).not.toContain('ikramiye');
     expect((await find('ikramiye')).results).toEqual([]);
+  });
+});
+
+describe('the block_index pass (Plan 7 Task 5, P7-R25/F18)', () => {
+  const blockProgress = () => e.DB.prepare(`SELECT value FROM meta WHERE key = 'block_index_backfill'`).first<string>('value');
+  const toggle = (text: string, kids: Block[]): Block => ({ id: crypto.randomUUID(), type: 'toggleListItem', props: {}, content: [t(text)], children: kids });
+
+  it("indexes the containers of a page nobody opened, 200 pages a step through schedule(), and ends with meta.block_index_backfill = 'done'", async () => {
+    // 1,000 pages written before migration 0030 (no room ever opened them): a toggle each; every
+    // tenth also a column list (3 containers) and a nested toggle; every fifth no container at all.
+    const n = 1000;
+    const bodies: { id: string; blocks: Block[]; containers: string[] }[] = [];
+    for (let i = 0; i < n; i++) {
+      const inner = toggle('iç', [para(t('derin'))]);
+      const outer = toggle(`Sayfa ${i}`, [para(t('içerik')), ...(i % 10 === 0 ? [inner] : [])]);
+      const cols: Block = {
+        id: crypto.randomUUID(), type: 'columnList', props: {}, children: [
+          { id: crypto.randomUUID(), type: 'column', props: { width: 1 }, children: [para(t('sol'))] },
+          { id: crypto.randomUUID(), type: 'column', props: { width: 1 }, children: [para(t('sağ'))] },
+        ],
+      };
+      const blocks = i % 5 === 1 ? [para(t('düz'))] : [para(t('giriş')), outer, ...(i % 10 === 0 ? [cols] : [])];
+      const containers = i % 5 === 1 ? [] : [outer.id, ...(i % 10 === 0 ? [inner.id, cols.id, ...cols.children.map((c) => c.id)] : [])];
+      bodies.push({ id: crypto.randomUUID(), blocks, containers });
+    }
+    for (let i = 0; i < n; i += 100) {
+      await e.DB.prepare(
+        `INSERT INTO pages (id, parent_id, parent_kind, space_kind, space_id, acl_id, title, search_title, search_body, content_json, content_edited_at, created_by, created_at, edited_by, edited_at)
+         SELECT j.value ->> '$.id', ?1, 'teamspace', 'teamspace', ?1, ?2, 'Eski', 'eski', '', j.value ->> '$.json', 5, ?3, 1, ?3, 1 FROM json_each(?4) j`,
+      ).bind(genel, `t:${genel}`, owner.id, JSON.stringify(bodies.slice(i, i + 100).map((b) => ({ id: b.id, json: JSON.stringify(b.blocks) })))).run();
+    }
+    const first = await ridOf(bodies[0]!.id);
+    await e.DB.prepare(`UPDATE meta SET value = ? WHERE key = 'block_index_backfill'`).bind(String(first - 1)).run();
+    await setProgress('done');
+    // A page whose room already wrote its rows keeps them (nothing written twice).
+    await e.DB.prepare('INSERT INTO block_index (block_id, page_id) VALUES (?, ?)').bind(bodies[2]!.containers[0], bodies[2]!.id).run();
+
+    // Each step as the alarm runs it (backfill(): the step, then schedule() sets the DO's one alarm to
+    // the next one, BACKFILL_STEP_MS on; an hour here, so no alarm runs one behind the test's back).
+    const steps: { progress: string | null; alarm: number | null; at: number | undefined }[] = [];
+    const counting = { written: 0, read: 0 };
+    for (let i = 0; i < 10 && (await blockProgress()) !== 'done'; i++) {
+      steps.push(await runInDurableObject(ws(), async (inst: Workspace, state: DurableObjectState) => {
+        inst.backfillStepMs = 3_600_000;
+        const holder = inst as unknown as { env: Env };
+        const real = holder.env;
+        const c = countingDb(real.DB);
+        holder.env = { ...real, DB: c.db };
+        try {
+          await inst.backfill();
+        } finally {
+          holder.env = real;
+        }
+        counting.written += c.rowsWritten();
+        counting.read += c.rowsRead();
+        return { progress: await blockProgress(), alarm: await state.storage.getAlarm(), at: await state.storage.get<number>(BACKFILL_AT_KEY) };
+      }));
+    }
+    // 200 pages a step (the last rid of each 200 is the watermark), the next step due through the alarm.
+    const rid = async (k: number) => String(await ridOf(bodies[k]!.id));
+    expect(steps.map((s) => s.progress)).toEqual([await rid(199), await rid(399), await rid(599), await rid(799), 'done']);
+    expect(BLOCK_INDEX_PAGES).toBe(200);
+    for (const s of steps.slice(0, -1)) {
+      expect(s.at).toBeGreaterThan(Date.now() + 3_000_000);
+      expect(s.alarm).toBe(s.at);
+    }
+    expect(steps.at(-1)).toMatchObject({ at: undefined });
+    // Every container indexed to its page, nothing else.
+    const rows = (await e.DB.prepare(`SELECT block_id, page_id FROM block_index WHERE page_id IN (SELECT value FROM json_each(?))`).bind(JSON.stringify(bodies.map((b) => b.id))).all<{ block_id: string; page_id: string }>()).results;
+    const expected = bodies.flatMap((b) => b.containers.map((c) => ({ block_id: c, page_id: b.id })));
+    const key = (r: { block_id: string }) => r.block_id;
+    expect(rows.sort((a, b) => key(a).localeCompare(key(b)))).toEqual(expected.sort((a, b) => key(a).localeCompare(key(b))));
+    console.log(`BLOCK_INDEX_BACKFILL 1000 pages, ${expected.length} containers: ${counting.written} rows written, ${counting.read} read, ${steps.length} steps`);
+    // Spec §12: ~3 rows written a container (the row and its two indexes) plus the progress row a step.
+    expect(counting.written).toBeLessThanOrEqual(expected.length * 3 + steps.length);
+    // Done stays done; the cron starts nothing more.
+    expect(await runInDurableObject(ws(), (inst: Workspace) => inst.startBackfill())).toEqual({ started: false });
+  });
+
+  it('past its daily budget of container rows the pass waits for the next daily cron, then goes on', async () => {
+    const ids: { id: string; toggle: string }[] = [];
+    const bodies = Array.from({ length: 300 }, () => {
+      const tg = toggle('T', [para(t('iç'))]);
+      const id = crypto.randomUUID();
+      ids.push({ id, toggle: tg.id });
+      return { id, json: JSON.stringify([tg]) };
+    });
+    for (let i = 0; i < bodies.length; i += 100) {
+      await e.DB.prepare(
+        `INSERT INTO pages (id, parent_id, parent_kind, space_kind, space_id, acl_id, title, search_title, search_body, content_json, created_by, created_at, edited_by, edited_at)
+         SELECT j.value ->> '$.id', ?1, 'teamspace', 'teamspace', ?1, ?2, 'Bütçe', 'butce', '', j.value ->> '$.json', ?3, 1, ?3, 1 FROM json_each(?4) j`,
+      ).bind(genel, `t:${genel}`, owner.id, JSON.stringify(bodies.slice(i, i + 100))).run();
+    }
+    await e.DB.prepare(`UPDATE meta SET value = ? WHERE key = 'block_index_backfill'`).bind(String((await ridOf(ids[0]!.id)) - 1)).run();
+    await setProgress('done');
+    // Nothing spent today yet (the DO's storage outlives a test).
+    await runInDurableObject(ws(), (_i: Workspace, state: DurableObjectState) => state.storage.delete(BLOCK_INDEX_DAY_KEY));
+    const step = () => runInDurableObject(ws(), async (inst: Workspace, state: DurableObjectState) => {
+      inst.backfillStepMs = 3_600_000;
+      inst.blockIndexDayContainers = 150;
+      const r = await inst.backfill();
+      return { ...r, at: await state.storage.get<number>(BACKFILL_AT_KEY), progress: await blockProgress() };
+    });
+    // 200 pages (200 containers) in the first step: the day's 150 are spent, so the second step waits.
+    expect(await step()).toMatchObject({ done: false, progress: String(await ridOf(ids[199]!.id)) });
+    expect(await step()).toEqual({ done: false, at: undefined, progress: String(await ridOf(ids[199]!.id)) });
+    // The next day (the cron starts it again), the rest.
+    await runInDurableObject(ws(), (_i: Workspace, state: DurableObjectState) => state.storage.put(BLOCK_INDEX_DAY_KEY, { day: '2000-01-01', containers: 10_000 }));
+    expect(await step()).toMatchObject({ done: true, progress: 'done' });
+    expect(await e.DB.prepare('SELECT COUNT(*) AS n FROM block_index WHERE block_id IN (SELECT value FROM json_each(?))').bind(JSON.stringify(ids.map((x) => x.toggle))).first('n')).toBe(300);
+  });
+
+  it('a body written meanwhile is not indexed from the old read; a page without a body costs nothing', async () => {
+    const old = toggle('eski', [para(t('iç'))]);
+    const page = await insertPage({ title: 'Yarış', createdBy: owner.id, teamspace: genel });
+    const empty = await insertPage({ title: 'Boş', createdBy: owner.id, teamspace: genel });
+    await e.DB.prepare('UPDATE pages SET content_json = ?, content_edited_at = 5 WHERE id = ?').bind(JSON.stringify([old]), page).run();
+    await e.DB.prepare(`UPDATE meta SET value = ? WHERE key = 'block_index_backfill'`).bind(String((await ridOf(page)) - 1)).run();
+    await setProgress('done');
+    // The room copies a new body between the step's read and its write: the write sees another content_edited_at.
+    const { blockIndexStep } = await import('../src/databases/backfill');
+    let n = 0;
+    const racing = new Proxy(e.DB, {
+      get(target, key) {
+        if (key === 'batch') {
+          return async (s: D1PreparedStatement[]) => {
+            if (n++ === 1) await target.prepare('UPDATE pages SET content_edited_at = 6 WHERE id = ?').bind(page).run();
+            return target.batch(s);
+          };
+        }
+        const v = Reflect.get(target, key);
+        return typeof v === 'function' ? v.bind(target) : v;
+      },
+    });
+    const r = await blockIndexStep(racing as D1Database);
+    expect(r.done).toBe(true);
+    expect(await e.DB.prepare('SELECT COUNT(*) AS n FROM block_index WHERE page_id IN (?, ?)').bind(page, empty).first('n')).toBe(0);
+    expect(await blockProgress()).toBe('done');
   });
 });

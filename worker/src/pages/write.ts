@@ -904,7 +904,8 @@ export type PurgedRow = { id: string; db: string };
  * asks of the Workspace DO); then their room storage and file chunks are queued in
  * `room_purge_queue` for `drainRoomPurges` (rooms/purge.ts), their own ACLs (c:<id>), favorites,
  * database schemas (with their tombstones, `purged_rows`), the linked views they host or show
- * (Plan 5: `linked_views` rows whose host or database goes), comment threads, comments, notifications, history and
+ * (Plan 5: `linked_views` rows whose host or database goes), comment threads, comments, notifications, history, container
+ * block index rows (Plan 7 Task 5) and
  * `files` rows go (the files' sizes leave meta.files_bytes and their shards' bytes), and the pages
  * last; the FTS rows go with them (trigger). Shared by the daily cron (purgeTrash) and the trash's
  * "Kalıcı olarak sil" (purgePage), so both delete the same things.
@@ -923,6 +924,8 @@ function purgeStatements(db: D1Database, set: string, binds: unknown[], now: num
     s(`DELETE FROM comments WHERE page_id IN (${set})`),
     s(`DELETE FROM notifications WHERE page_id IN (${set})`),
     s(`DELETE FROM history WHERE page_id IN (${set})`),
+    // Their container blocks (Plan 7 Task 5): /v1/blocks finds no block of a page deleted for good.
+    s(`DELETE FROM block_index WHERE page_id IN (${set})`),
     // The files' bytes leave the quota (the total and each shard's) now; their chunks go with the room purge (drainRoomPurges).
     s(
       `UPDATE file_shards SET bytes = bytes - (SELECT COALESCE(SUM(size), 0) FROM files WHERE page_id IN (${set}) AND files.shard = file_shards.shard)

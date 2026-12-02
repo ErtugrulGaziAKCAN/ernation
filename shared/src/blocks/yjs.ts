@@ -388,3 +388,111 @@ export function applyBlockEdits(doc: Y.Doc, ops: BlockEditOp[], origin?: unknown
     }
   }, origin);
 }
+
+// ---------- block operations (Plan 7 Task 5: /v1/blocks writes) ----------
+
+/**
+ * One block write (the page room's `blockOps`, already checked): `append` puts new blocks into the
+ * page (`parent` null) or a block (a block's child group, opened when it has none, or a column), after
+ * child `after` (null: at the end); `update` gives block `id` the props of `block`, and when `content`
+ * its content too (the block keeps its id and children); `delete` removes block `id` and its children.
+ */
+export type YBlockOp =
+  | { op: 'append'; parent: string | null; after: string | null; blocks: Block[] }
+  | { op: 'update'; id: string; block: Block; content: boolean }
+  | { op: 'delete'; id: string };
+
+const isGroup = (c: unknown): c is Y.XmlElement => c instanceof Y.XmlElement && c.nodeName === 'blockGroup';
+
+/** The content node's attributes of `block` as pmToY writes them (props with their defaults; no nulls). */
+function contentAttrs(block: Block): Record<string, unknown> {
+  const node = blocksToPmDoc([{ ...block, children: [] }]).content![0]!.content![0]!;
+  const content = node.type === 'blockContainer' ? node.content![0]! : node;
+  return Object.fromEntries(Object.entries(content.attrs ?? {}).filter(([, v]) => v !== null && v !== undefined));
+}
+
+/**
+ * Applies `ops` in one transaction (origin `origin`). Every block an op names is found, and every new
+ * element built, before the transaction: an unknown block, an `after` that is not a child of the
+ * parent, a column list as a parent, or blocks BlockNote cannot hold throw and nothing is written.
+ * A nested group left empty goes (BlockNote's schema wants a block or more in a group); a page left
+ * without blocks gets one empty paragraph. The caller checks the result's layout (structureProblem).
+ */
+export function applyBlockOps(doc: Y.Doc, ops: YBlockOp[], origin?: unknown): void {
+  const frag = doc.getXmlFragment(FRAGMENT);
+  const top = blockGroupOf(frag);
+  const byId = blockElements(frag);
+  const known = (id: string) => byId.get(id) ?? (() => {
+    throw new Error('applyBlockOps: unknown block');
+  })();
+  const work = ops.map((op) => {
+    if (op.op === 'append') {
+      const problem = structureProblem(op.blocks);
+      if (problem) throw new Error(`applyBlockOps: ${problem}`);
+      const items = op.blocks.length ? (blocksToPmDoc(op.blocks).content![0]!.content ?? []).map(pmToY) : [];
+      let group: Y.XmlElement | null;
+      let owner: Y.XmlElement | null = null;
+      if (op.parent === null) {
+        if (!top) throw new Error('applyBlockOps: the page has no blocks');
+        group = top;
+      } else {
+        const el = known(op.parent);
+        if (el.nodeName === 'column') group = el;
+        else if (el.nodeName === 'blockContainer') {
+          group = el.toArray().find(isGroup) ?? null;
+          owner = el;
+        } else throw new Error('applyBlockOps: not a parent');
+      }
+      if (op.after !== null && (!group || known(op.after).parent !== group)) throw new Error('applyBlockOps: after is not a child');
+      return { op, items, group, owner };
+    }
+    const el = known(op.id);
+    if (op.op === 'delete') return { op, el };
+    if (el.nodeName !== 'blockContainer') return { op, el, attrs: {} as Record<string, unknown>, swap: null };
+    const swap = op.content ? contentElement(op.block) : null;
+    return { op, el, attrs: swap ? {} : contentAttrs(op.block), swap };
+  });
+  const filler = () => pmToY(blocksToPmDoc([emptyParagraph()]).content![0]!.content![0]!);
+  doc.transact(() => {
+    for (const w of work) {
+      if (w.op.op === 'append') {
+        const { items, owner } = w as { items: Y.XmlElement[]; owner: Y.XmlElement | null };
+        let group = (w as { group: Y.XmlElement | null }).group;
+        if (items.length === 0) continue;
+        if (!group) {
+          // A block without children opens its group after its content node.
+          group = new Y.XmlElement('blockGroup');
+          group.insert(0, items);
+          owner!.insert(owner!.length, [group]);
+          continue;
+        }
+        const at = w.op.after === null ? group.length : group.toArray().indexOf(byId.get(w.op.after)!) + 1;
+        group.insert(at, items);
+        continue;
+      }
+      const el = (w as { el: Y.XmlElement }).el;
+      if (w.op.op === 'delete') {
+        const parent = el.parent as Y.XmlElement | null;
+        if (!parent) continue;
+        const i = parent.toArray().indexOf(el);
+        if (i >= 0) parent.delete(i, 1);
+        if (parent !== top && isGroup(parent) && parent.length === 0 && parent.parent instanceof Y.XmlElement) {
+          const holder = parent.parent;
+          const j = holder.toArray().indexOf(parent);
+          if (j >= 0) holder.delete(j, 1);
+        }
+        if (top && top.length === 0) top.insert(0, [filler()]);
+        continue;
+      }
+      const { attrs, swap } = w as { attrs: Record<string, unknown>; swap: Y.XmlElement | null };
+      if (swap) {
+        el.delete(0, 1);
+        el.insert(0, [swap]);
+        continue;
+      }
+      const content = el.get(0);
+      if (!(content instanceof Y.XmlElement)) continue;
+      for (const [k, v] of Object.entries(attrs)) if (content.getAttribute(k) !== v) content.setAttribute(k, v as never);
+    }
+  }, origin);
+}

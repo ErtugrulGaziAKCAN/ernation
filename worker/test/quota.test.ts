@@ -412,6 +412,33 @@ describe('D1 rows of database queries (Plan 4 Task 7, spec §12)', () => {
   });
 });
 
+describe('D1 rows of /v1 blocks (Plan 7 Task 5, spec §12)', () => {
+  it('GET children of a container reads ≤ 12 rows and makes 1 room call; of the page, the same', async () => {
+    const res0 = await send('POST', '/api/tokens', member, { label: 'Atlas blok', capabilities: ['read_content'] });
+    const token = ((await res0.json()) as { token: string }).token;
+    const page = await insertPage({ title: 'Bloklu', createdBy: owner.id, teamspace: genel });
+    const toggle = { id: crypto.randomUUID(), type: 'toggleListItem', props: {}, content: [{ type: 'text', text: 'Aç', styles: {} }], children: Array.from({ length: 30 }, (_, i) => ({ id: crypto.randomUUID(), type: 'paragraph', props: {}, content: [{ type: 'text', text: `Satır ${i}`, styles: {} }], children: [] })) };
+    expect((await send('PUT', `/api/pages/${page}/content`, owner, { mode: 'replace', blocks: [toggle] })).status).toBe(200);
+    const get = (path: string, e: Record<string, unknown>) =>
+      worker.fetch(new Request(ORIGIN + path, { headers: { authorization: `Bearer ${token}`, 'notion-version': '2025-09-03' } }), e as never, createExecutionContext());
+    // Warm (the room's document loaded, as in a walk).
+    expect((await get(`/v1/blocks/${page}/children`, { ...env })).status).toBe(200);
+    for (const [what, id, results] of [['container', toggle.id, 30], ['page', page, 1]] as const) {
+      const counting = countingDb(env.DB);
+      const { counted, n } = countingEnv(env as never);
+      const res = await get(`/v1/blocks/${id}/children`, { ...counted, DB: counting.db });
+      const out = (await res.json()) as { results: unknown[] };
+      expect(res.status).toBe(200);
+      expect(out.results).toHaveLength(results);
+      console.log(`GET /v1/blocks/<${what}>/children: ${counting.rowsRead()} rows read, ${counting.calls()} D1 calls, ${n.rooms} room calls`);
+      // The token, then the block's page (block_index) with the caller's rank and the page's times in one statement.
+      expect(counting.calls()).toBe(2);
+      expect(counting.rowsRead()).toBeLessThanOrEqual(12);
+      expect(n.rooms).toBe(1);
+    }
+  });
+});
+
 describe('D1 rows of database rows (Plan 4 Task 6, spec §12)', () => {
   it('a row under a page without a databases row still inserts (the trigger’s COALESCE)', async () => {
     const bare = await insertPage({ title: 'Çıplak', createdBy: owner.id, teamspace: genel });
