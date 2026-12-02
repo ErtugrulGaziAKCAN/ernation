@@ -27,6 +27,7 @@ import {
   rowRanks,
   reconcileSets,
   refStatements,
+  templateContentRefusal,
   refsOf,
   SchemaDraft,
   schemaLock,
@@ -151,6 +152,8 @@ export function moveRows(ctx: RowsCtx, by: Caller, dbId: string, raw: unknown): 
     const full = await complete(ctx, r.ensured, r.comp, [dbId]);
     const db = ctx.store.get(dbId);
     if (!db) return refuse(400, 'not_a_database');
+    const inTemplate = templateContentRefusal(db, Math.min(...list.map((a) => a!.r)), by);
+    if (inTemplate) return inTemplate;
     const refs = refsOf(r.others.slice(1));
     // A cold cache did not know the moved rows' relation targets: they are read now (one more call, cold only).
     const unread = new Set<string>();

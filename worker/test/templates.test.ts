@@ -773,3 +773,116 @@ describe('fix round 1 (P6-R65)', () => {
     expect(logged).toEqual([]);
   });
 });
+
+describe('fix round 2 (P6-R68)', () => {
+  const roomText = (pageId: string) =>
+    runInDurableObject(e.PAGE_ROOM.get(e.PAGE_ROOM.idFromName(pageId)), (inst: PageRoom) => JSON.stringify(readBlocks(inst.document)));
+  const typeIn = (c: RoomClient, text: string) => {
+    const p: Block = { id: crypto.randomUUID(), type: 'paragraph', props: {}, content: [{ type: 'text', text, styles: {} }], children: [] };
+    writeBlocks(c.doc, [p], 'append');
+  };
+  const put = (page: string, who: Who | null, markdown: string, headers: Record<string, string> = {}) =>
+    send('PUT', `/api/pages/${page}/content`, who, { mode: 'replace', markdown }, headers);
+
+  it("I1-r: a template's sub-page is template content: edit_content and tokens cannot write it; moved out, it is writable again", async () => {
+    const { id: db, parent } = await newDb('Alt sayfa hakları', [], [[bea, 'edit_content']]);
+    const tpl = await newTemplate(db, { title: 'Şablon' });
+    const sub = await subPage(tpl, 'Gündem');
+    const deep = await subPage(sub, 'Ayrıntı');
+    expect([(await pageRow(sub)).under_template, (await pageRow(deep)).under_template]).toEqual([1, 1]);
+    // edit_content: REST refused, the room read-only.
+    expect(await refusal(await put(sub, bea, 'üye'))).toEqual({ status: 403, code: 'forbidden' });
+    expect(await refusal(await put(deep, bea, 'üye'))).toEqual({ status: 403, code: 'forbidden' });
+    const b = await connectRoom(sub, { cookie: bea.cookie });
+    await b.synced;
+    typeIn(b, 'Üyenin alt satırı');
+    await b.roundTrip();
+    expect(await roomText(sub)).not.toContain('Üyenin alt satırı');
+    b.close();
+    // A token, even with full: refused on REST, read-only in the room, and its MCP-style writes too.
+    const token = await mintToken(ali);
+    const auth = { authorization: `Bearer ${token}` };
+    expect(await refusal(await put(sub, null, 'ajan', auth))).toEqual({ status: 403, code: 'account_session_required' });
+    expect(await refusal(await send('PATCH', `/api/pages/${sub}`, null, { title: 'Ajan' }, auth))).toEqual({ status: 403, code: 'account_session_required' });
+    expect(await refusal(await send('POST', '/api/pages', null, { parent: { kind: 'page', id: sub }, title: 'Ajanın sayfası', subpage_block: false }, auth))).toEqual({ status: 403, code: 'account_session_required' });
+    expect(await refusal(await send('DELETE', `/api/pages/${deep}`, null, undefined, auth))).toEqual({ status: 403, code: 'account_session_required' });
+    expect((await pageRow(deep)).trashed_at).toBeNull();
+    const t = await connectRoom(sub, { token });
+    await t.synced;
+    typeIn(t, 'Anahtarın alt satırı');
+    await t.roundTrip();
+    expect(await roomText(sub)).not.toContain('Anahtarın alt satırı');
+    t.close();
+    // The web session with edit writes it.
+    expect((await put(sub, ali, 'sahip yazdı')).status).toBe(200);
+    // Moved out of the template (by its owner), it and its sub-page are ordinary pages again.
+    expect(await refusal(await send('POST', `/api/pages/${sub}/move`, null, { parent: { kind: 'page', id: parent } }, auth))).toEqual({ status: 403, code: 'account_session_required' });
+    const moved = await send('POST', `/api/pages/${sub}/move`, ali, { parent: { kind: 'page', id: parent } });
+    expect(moved.status, await moved.clone().text()).toBe(200);
+    expect([(await pageRow(sub)).under_template, (await pageRow(deep)).under_template]).toEqual([0, 0]);
+    expect((await put(sub, bea, 'üye artık yazar')).status).toBe(200);
+    expect((await put(deep, null, 'ajan artık yazar', auth)).status).toBe(200);
+    // And moved back in, template content again.
+    expect((await send('POST', `/api/pages/${sub}/move`, ali, { parent: { kind: 'page', id: tpl } })).status).toBe(200);
+    expect(await refusal(await put(deep, bea, 'yine üye'))).toEqual({ status: 403, code: 'forbidden' });
+  });
+
+  it("I1-r: an inline database's rows under a template are template content too, and copies keep the flag", async () => {
+    const { id: db } = await newDb('Satır içi haklar', [], [[bea, 'edit_content']]);
+    const tpl = await newTemplate(db, { title: 'Şablon' });
+    const res = await send('POST', '/api/databases', ali, { parent: { kind: 'page', id: tpl }, title: 'Görevler', inline: true, properties: [], subpage_block: false });
+    const inner = (await json(res)).page.id as string;
+    expect((await pageRow(inner)).under_template).toBe(1);
+    const [r] = await rows(inner, [{ title: 'Şablon görevi' }]);
+    expect((await pageRow(r!.id)).under_template).toBe(1);
+    expect(await refusal(await send('POST', `/api/databases/${inner}/rows`, bea, { rows: [{ title: 'Üye görevi' }] }))).toEqual({ status: 403, code: 'forbidden' });
+    expect(await refusal(await send('PATCH', `/api/pages/${r!.id}/properties`, bea, { values: { title: 'Değişti' } }))).toEqual({ status: 403, code: 'forbidden' });
+    // A copy of the template keeps its tree template content; a row made from it does not.
+    const copy = await newTemplate(db, { from: tpl });
+    const copiedDb = (await childrenOf(copy)).find((p) => p.kind === 'database')!.id as string;
+    expect((await pageRow(copiedDb)).under_template).toBe(1);
+    const row = await made(db, { template: tpl });
+    const rowDb = (await childrenOf(row.id)).find((p) => p.kind === 'database')!.id as string;
+    expect((await pageRow(rowDb)).under_template).toBe(0);
+    expect((await send('POST', `/api/databases/${rowDb}/rows`, bea, { rows: [{ title: 'Üye görevi' }] })).status).toBe(201);
+  });
+
+  it("m1: a row duplicate with nothing under it reads no subtree", async () => {
+    const { id: db } = await newDb('Düz çoğaltma');
+    const [row] = await rows(db, [{ title: 'Düz' }]);
+    const calls = await runInDurableObject(ws(), async (inst: Workspace) => {
+      const holder = inst as unknown as { env: Env };
+      const real = holder.env;
+      const counted = countingDb(real.DB);
+      holder.env = { ...real, DB: counted.db };
+      try {
+        const r = await inst.duplicateRow({ id: ali.id, role: ali.role }, db, row!.id);
+        expect(r.ok).toBe(true);
+        return counted.calls();
+      } finally {
+        holder.env = real;
+      }
+    });
+    // The read, the sub-pages and body flags, the write: 3 D1 calls, no linked-view or schema read (4 before this round).
+    expect(calls).toBe(3);
+  });
+
+  it("m2: a copied inline database keeps its own default template", async () => {
+    const { id: db } = await newDb('İç varsayılan');
+    const tpl = await newTemplate(db, { title: 'Dış şablon' });
+    const res = await send('POST', '/api/databases', ali, { parent: { kind: 'page', id: tpl }, title: 'İç tablo', inline: true, properties: [], subpage_block: false });
+    const inner = (await json(res)).page.id as string;
+    const innerTpl = await newTemplate(inner, { title: 'İç şablon' });
+    await setDefault(inner, { template: innerTpl });
+    const [view] = await viewsOf(inner);
+    await setDefault(inner, { template: innerTpl, view: view!.id });
+    const row = await made(db, { template: tpl });
+    const copy = (await childrenOf(row.id)).find((p) => p.kind === 'database')!.id as string;
+    const copiedTpl = (await childrenOf(copy)).find((p) => p.template === 1)!.id as string;
+    expect(copiedTpl).not.toBe(innerTpl);
+    const d = await e.DB.prepare('SELECT default_template, views FROM databases WHERE page_id = ?').bind(copy).first<{ default_template: string; views: string }>();
+    expect(d!.default_template).toBe(copiedTpl);
+    expect(JSON.parse(d!.views)[0].default_template).toBe(copiedTpl);
+    expect((await made(copy)).title).toBe('İç şablon');
+  });
+});

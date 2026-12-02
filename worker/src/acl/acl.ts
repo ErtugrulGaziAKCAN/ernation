@@ -38,6 +38,8 @@ export type PageRow = {
   trashed_at: number | null;
   /** A database template (Plan 6 Task 8): it follows its database's sharing (F43). */
   template?: number;
+  /** A page under a template page (P6-R68): template content, written as the template is. */
+  under_template?: number;
 };
 
 /** The page's row plus what the share menu needs about its teamspace, parent and ACL source. */
@@ -190,7 +192,7 @@ export async function pageAccess(
   }
   const [pageRes, grantRes, memberRes, ...rest] = await db.batch<Record<string, unknown>>([
     db.prepare(
-      `SELECT p.id, p.parent_id, p.parent_kind, p.kind, p.space_kind, p.space_id, p.acl_id, p.perm_custom, p.locked, p.title, p.icon, p.trashed_at, p.template,
+      `SELECT p.id, p.parent_id, p.parent_kind, p.kind, p.space_kind, p.space_id, p.acl_id, p.perm_custom, p.locked, p.title, p.icon, p.trashed_at, p.template, p.under_template,
               t.name AS ts_name, t.access AS ts_access, t.archived_at AS ts_archived_at, (t.id IS NOT NULL) AS ts_exists,
               pp.acl_id AS parent_acl_id, src.id AS src_id, src.title AS src_title
        FROM pages p

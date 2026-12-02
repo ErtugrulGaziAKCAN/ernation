@@ -48,7 +48,7 @@ rooms.get('/:id', async (c) => {
   const identity: RoomIdentity = {
     uid: me.id,
     name: me.name,
-    write: roomWrite(access.level, access.page.trashed_at !== null, !!access.page.template, me.via === 'token' ? 'token' : 'session'),
+    write: roomWrite(access.level, access.page.trashed_at !== null, !!access.page.template || !!access.page.under_template, me.via === 'token' ? 'token' : 'session'),
     credential: { kind: me.via === 'token' ? 'token' : 'session', hash: await sha256Hex(token) },
     checkedAt: Date.now(),
   };

@@ -521,9 +521,9 @@ export async function restoreDatabase(ctx: RowsCtx, deps: RestoreDeps, by: Calle
     stmts.push(
       d1.prepare(
         `INSERT INTO pages (id, parent_id, parent_kind, kind, space_kind, space_id, acl_id, title, search_title, search_body, icon, position,
-           created_by, created_at, edited_by, edited_at, under_row, props, unique_num, props_edited_at, dbv)
+           created_by, created_at, edited_by, edited_at, under_row, props, unique_num, props_edited_at, dbv, under_template)
          SELECT j.key, d.id, 'database', 'row', d.space_kind, d.space_id, d.acl_id, j.value ->> '$.t', j.value ->> '$.s', '', j.value ->> '$.i', j.value ->> '$.o',
-                ?2, ?3, ?2, ?3, d.under_row, j.value ->> '$.p', j.value ->> '$.n', ?3, ${version(dbId)}
+                ?2, ?3, ?2, ?3, d.under_row, j.value ->> '$.p', j.value ->> '$.n', ?3, ${version(dbId)}, d.under_template
          FROM json_each(?1) j JOIN pages d ON d.id = ?4 WHERE ${MARK}`,
       ).bind(chunk, by.id, txn.now, dbId),
     );

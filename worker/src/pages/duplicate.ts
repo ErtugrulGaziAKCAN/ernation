@@ -21,7 +21,7 @@ import { ok, refuse, type DbResult } from '../databases/result';
 import { chunks } from '../databases/schema-ops';
 import type { Caller } from '../databases/stub';
 import { pageJson } from './tree';
-import { teamspaceWriteSql, templateRoomOfParentStmt } from './write';
+import { teamspaceWriteSql, templateRoomOfParentStmt, UNDER_TEMPLATE_SQL } from './write';
 
 // Duplicating pages (spec §4, Plan 4 Task 9; P4-R7, P4-R12, P4-R21; parity §2.5 "Sayfayı
 // çoğaltma", Notion "Çoğalt"), run inside the Workspace DO (bodies may need rewriting; the Worker
@@ -494,6 +494,8 @@ export type SubRow = {
 type RootRow = {
   id: string; kind: string; parent_id: string; parent_kind: string; trashed_at: number | null; r: number; can: number; prev: string | null; next: string | null; title: string;
   inline: number | null;
+  /** The copy lands in a template's tree (P6-R68). */
+  under_tpl: number | null;
 };
 
 /** SQL true while user ?2 may add a page next to page `r` (its parent's rules in createPages: P4-R7). */
@@ -514,6 +516,7 @@ function readStatements(d1: D1Database, by: Caller, rootId: string, after: strin
     d1.prepare(
       `SELECT r.id, r.kind, r.parent_id, r.parent_kind, r.trashed_at, r.title, ${rankOnPageSql('r', '?2')} AS r, ${siblingRightSql('r')} AS can,
          (SELECT d.inline FROM databases d WHERE d.page_id = r.id) AS inline,
+         (SELECT ${UNDER_TEMPLATE_SQL('ut')} FROM pages ut WHERE ut.id = r.parent_id AND r.parent_kind IN ('page', 'database')) AS under_tpl,
          a.position AS prev, (SELECT MIN(s.position) FROM pages s WHERE s.parent_id = r.parent_id AND s.trashed_at IS NULL AND s.position > a.position) AS next
        FROM pages r LEFT JOIN pages a ON a.id = COALESCE(?3, r.id) AND a.parent_id = r.parent_id AND a.trashed_at IS NULL AND ${rankOnPageSql('a', '?2')} > 0
        WHERE r.id = ?1`,
@@ -545,7 +548,7 @@ export function templatePagesStatement(d1: D1Database, by: Caller, template: str
        SELECT c.id, 1 FROM pages c WHERE c.parent_id = ?1 AND +c.parent_kind = 'page' AND +c.trashed_at IS NULL AND ${rankOnPageSql('c', '?2')} > 0
        UNION ALL SELECT c.id, sub.depth + 1 FROM sub JOIN pages c ON c.parent_id = sub.id AND +c.parent_kind IN ('page', 'database')
        WHERE +c.trashed_at IS NULL AND ${rankOnPageSql('c', '?2')} > 0)
-     SELECT p.id, p.parent_id, p.parent_kind, p.kind, p.acl_id, p.perm_custom, p.icon, p.cover, p.props, sub.depth,
+     SELECT p.id, p.parent_id, p.parent_kind, p.kind, p.acl_id, p.perm_custom, p.icon, p.cover, p.props, p.template, sub.depth,
        ${REWRITE_SQL('p')} AS rewrite, ${BODY_SQL}
      FROM sub CROSS JOIN pages p ON p.id = sub.id ORDER BY sub.depth LIMIT ?3`,
   ).bind(template, by.id, max + 1);
@@ -563,10 +566,37 @@ export function subPagesStatement(d1: D1Database, by: Caller, rows: string[], ma
          AND +c.acl_id IN (SELECT acl_id FROM vis)
        UNION ALL SELECT c.id, sub.depth + 1 FROM sub JOIN pages c ON c.parent_id = sub.id AND +c.parent_kind IN ('page', 'database')
        WHERE +c.trashed_at IS NULL AND +c.acl_id IN (SELECT acl_id FROM vis))
-     SELECT p.id, p.parent_id, p.parent_kind, p.kind, p.acl_id, p.perm_custom, p.icon, p.cover, p.props, sub.depth,
+     SELECT p.id, p.parent_id, p.parent_kind, p.kind, p.acl_id, p.perm_custom, p.icon, p.cover, p.props, p.template, sub.depth,
        ${REWRITE_SQL('p')} AS rewrite, ${BODY_SQL}
      FROM sub JOIN pages p ON p.id = sub.id ORDER BY sub.depth LIMIT ?3`,
   ).bind(JSON.stringify(rows), by.id, max + 1);
+}
+
+/**
+ * A copied database's templates are its copy's (F11, review m2): its `default_template` and its
+ * views' `default_template` name the copies. One UPDATE per copied database that has templates,
+ * under `mark`; `dbRows`: the copied databases' rows (`default_template` read with their schema).
+ */
+export function templateRemapStatements(
+  d1: D1Database,
+  dbRows: { page_id: string; default_template: string | null }[],
+  sub: SubRow[],
+  map: ReadonlyMap<string, string>,
+  mark: string,
+): D1PreparedStatement[] {
+  const out: D1PreparedStatement[] = [];
+  for (const d of dbRows) {
+    const copies = sub.filter((p) => p.template && p.parent_id === d.page_id).map((p) => [p.id, map.get(p.id)!] as const);
+    if (copies.length === 0) continue;
+    if (!copies.every(([a, b]) => UUID.test(a) && UUID.test(b))) throw new Error('duplicate: template ids');
+    // Ids are UUIDs (checked): inlined, so the statement binds only its own values.
+    const views = copies.reduce((sql, [a, b]) => `replace(${sql}, '${a}', '${b}')`, 'views');
+    out.push(
+      d1.prepare(`UPDATE databases SET views = ${views}, default_template = (SELECT value FROM json_each(?2) WHERE key = ?3) WHERE page_id = ?1 AND ${mark}`)
+        .bind(map.get(d.page_id)!, JSON.stringify(Object.fromEntries(copies)), d.default_template ?? ''),
+    );
+  }
+  return out;
 }
 
 /**
@@ -579,15 +609,16 @@ export function subPagesStatement(d1: D1Database, by: Caller, rows: string[], ma
  * rows or template, which are not in `pages`) with new ids for rewriteBody. One read batch (the
  * copied databases' schemas, the related rows the caller sees, the linked views), none when there
  * is nothing to read. `files` notes the rows' `files` values here, before its rows are read.
+ * `under`: the copies land in a template's tree (P6-R68 `under_template`).
  */
-export async function planSubtreeCopy(d1: D1Database, by: Caller, pages: SubRow[], map: ReadonlyMap<string, string>, files: FileCopies, hosts: string[]) {
+export async function planSubtreeCopy(d1: D1Database, by: Caller, pages: SubRow[], map: ReadonlyMap<string, string>, files: FileCopies, hosts: string[], under: boolean) {
   const dbIds = pages.filter((p) => p.kind === 'database').map((p) => p.id);
   for (const p of pages) if (p.kind === 'row') files.noteFilesValues(map.get(p.id)!, parseValues(p.props));
   const external = new Set<string>();
   for (const p of pages) if (p.kind === 'row' && p.props) for (const m of p.props.matchAll(new RegExp(UUID_RE, 'g'))) if (!map.has(m[0])) external.add(m[0]);
   const linkHosts = [...hosts, ...pages.filter((p) => p.kind !== 'database').map((p) => p.id)];
   const reads = [
-    ...(dbIds.length ? [d1.prepare(`SELECT page_id, schema FROM databases WHERE page_id IN (SELECT value FROM json_each(?1))`).bind(JSON.stringify(dbIds))] : []),
+    ...(dbIds.length ? [d1.prepare(`SELECT page_id, schema, default_template FROM databases WHERE page_id IN (SELECT value FROM json_each(?1))`).bind(JSON.stringify(dbIds))] : []),
     ...(external.size
       ? [d1.prepare(`SELECT p.id FROM pages p WHERE p.id IN (SELECT value FROM json_each(?1)) AND p.trashed_at IS NULL AND p.kind = 'row' AND p.template = 0 AND ${rankOnPageSql('p', '?2')} > 0`)
           .bind(JSON.stringify([...external]), by.id)]
@@ -597,7 +628,8 @@ export async function planSubtreeCopy(d1: D1Database, by: Caller, pages: SubRow[
   ];
   const res = await d1.batch(reads);
   let at = 0;
-  const schemas = new Map(dbIds.length ? ((res[at++]?.results ?? []) as { page_id: string; schema: string }[]).map((r) => [r.page_id, JSON.parse(r.schema) as Schema]) : []);
+  const dbRows = dbIds.length ? ((res[at++]?.results ?? []) as { page_id: string; schema: string; default_template: string | null }[]) : [];
+  const schemas = new Map(dbRows.map((r) => [r.page_id, JSON.parse(r.schema) as Schema]));
   const seen = new Set(external.size ? ((res[at++]?.results ?? []) as { id: string }[]).map((r) => r.id) : []);
   const links = (res[at]?.results ?? []) as { id: string; host_id: string; database_id: string; bytes: number }[];
   const linkMap = new Map(links.map((l) => [l.id, crypto.randomUUID()]));
@@ -612,7 +644,7 @@ export async function planSubtreeCopy(d1: D1Database, by: Caller, pages: SubRow[
     statements(mark: string, now: number): D1PreparedStatement[] {
       const entries: [string, Record<string, unknown>][] = pages.map((p) => {
         const to = map.get(p.id)!;
-        const e: Record<string, unknown> = { id: to, parent: map.get(p.parent_id) };
+        const e: Record<string, unknown> = { id: to, parent: map.get(p.parent_id), ...(under ? { ut: 1 } : {}) };
         e.acl = p.perm_custom ? `c:${to}` : p.acl_id.startsWith('c:') && map.has(p.acl_id.slice(2)) ? `c:${map.get(p.acl_id.slice(2))}` : p.acl_id;
         const icon = files.ref(to, p.icon);
         if (icon) e.icon = icon;
@@ -634,6 +666,8 @@ export async function planSubtreeCopy(d1: D1Database, by: Caller, pages: SubRow[
           ).bind(chunk),
         );
       }
+      // An inline database's own templates stay its default (review m2).
+      out.push(...templateRemapStatements(d1, dbRows, pages, map, mark));
       const list = links.map((l) => [l.id, { id: linkMap.get(l.id)!, host: map.get(l.host_id)!, ...(map.has(l.database_id) ? { db: map.get(l.database_id) } : {}) }] as [string, unknown]);
       for (const chunk of chunks(list)) {
         out.push(
@@ -649,6 +683,8 @@ export async function planSubtreeCopy(d1: D1Database, by: Caller, pages: SubRow[
   };
 }
 export type SubtreeCopy = Awaited<ReturnType<typeof planSubtreeCopy>>;
+/** A copy with nothing under it (no sub-pages, no body naming a page, database or file): nothing read, nothing written. */
+export const NO_SUBTREE: SubtreeCopy = { linkMap: new Map(), databases: [], linkBytes: 0, statements: () => [] };
 
 /** Rows' body flags (as SubRow's): whether a copy must rewrite them, and their size. */
 export function bodyFlagsStatement(d1: D1Database, ids: string[]): D1PreparedStatement {
@@ -703,7 +739,7 @@ export function copyValues(
  */
 export const copyPagesSql = (where: string) => `INSERT INTO pages (id, parent_id, parent_kind, kind, space_kind, space_id, acl_id, perm_custom, locked, title, search_title, search_body,
     icon, cover, position, props, computed, content_json, content_md, content_text, font, small_text, full_width,
-    created_by, created_at, edited_by, edited_at, content_edited_at, content_edited_by, under_row, unique_num, props_edited_at, dbv, template)
+    created_by, created_at, edited_by, edited_at, content_edited_at, content_edited_by, under_row, unique_num, props_edited_at, dbv, template, under_template)
   SELECT j.value ->> '$.id', j.value ->> '$.parent', s.parent_kind, s.kind, s.space_kind, s.space_id, j.value ->> '$.acl', s.perm_custom, 0,
     COALESCE(j.value ->> '$.title', s.title), CASE WHEN json_type(j.value, '$.title') IS NULL THEN s.search_title ELSE j.value ->> '$.st' END, s.search_body,
     CASE WHEN json_type(j.value, '$.icon') IS NULL THEN s.icon ELSE j.value ->> '$.icon' END,
@@ -711,7 +747,8 @@ export const copyPagesSql = (where: string) => `INSERT INTO pages (id, parent_id
     COALESCE(j.value ->> '$.pos', s.position), CASE WHEN s.kind = 'row' THEN j.value ->> '$.props' END, NULL,
     s.content_json, s.content_md, s.content_text, s.font, s.small_text, s.full_width,
     ?2, ?3, ?2, ?3, CASE WHEN s.content_json IS NOT NULL THEN ?3 END, CASE WHEN s.content_json IS NOT NULL THEN ?2 END,
-    s.under_row, s.unique_num, CASE WHEN s.kind = 'row' THEN ?3 END, CASE WHEN s.kind = 'row' THEN 1 ELSE 0 END, s.template
+    s.under_row, s.unique_num, CASE WHEN s.kind = 'row' THEN ?3 END, CASE WHEN s.kind = 'row' THEN 1 ELSE 0 END, s.template,
+    COALESCE(j.value ->> '$.ut', 0)
   FROM json_each(?1) j JOIN pages s ON s.id = j.key WHERE ${where}`;
 
 /**
@@ -761,6 +798,8 @@ export async function duplicatePages(
   if (opts.database && root.kind !== 'database') return refuse(400, 'not_a_database');
   if (root.kind === 'row') return { row: true };
   if (!root.can) return refuse(403, 'forbidden');
+  // A copy inside a template's tree is template content (P6-R68): never an agent's.
+  if (root.under_tpl && by.connection) return refuse(403, 'account_session_required');
   if (opts.after != null && root.prev === null) return refuse(400, 'invalid_position');
   const sub = (subRes?.results ?? []) as SubRow[];
   if (sub.length > limits.maxPages) return refuse(413, 'duplicate_too_large', { max: limits.maxPages });
@@ -821,7 +860,7 @@ export async function duplicatePages(
   const entries: [string, Record<string, unknown>][] = [];
   for (const p of sub) {
     const to = map.get(p.id)!;
-    const e: Record<string, unknown> = { id: to };
+    const e: Record<string, unknown> = { id: to, ...(root.under_tpl ? { ut: 1 } : {}) };
     e.parent = p.id === rootId ? root.parent_id : map.get(p.parent_id);
     e.acl = p.perm_custom ? `c:${to}` : p.acl_id.startsWith('c:') && map.has(p.acl_id.slice(2)) ? `c:${map.get(p.acl_id.slice(2))}` : p.acl_id;
     if (p.id === rootId) {
@@ -873,17 +912,7 @@ export async function duplicatePages(
     }
   }
   // A copied database's templates are its copy's (F11): its default and its views' defaults name the copies.
-  for (const d of dbRows) {
-    const copies = sub.filter((p) => p.template && p.parent_id === d.page_id).map((p) => [p.id, map.get(p.id)!] as const);
-    if (copies.length === 0) continue;
-    if (!copies.every(([a, b]) => UUID.test(a) && UUID.test(b))) throw new Error('duplicate: template ids');
-    // Ids are UUIDs (checked): inlined, so the statement binds only its own values.
-    const views = copies.reduce((sql, [a, b]) => `replace(${sql}, '${a}', '${b}')`, 'views');
-    stmts.push(
-      d1.prepare(`UPDATE databases SET views = ${views}, default_template = (SELECT value FROM json_each(?2) WHERE key = ?3) WHERE page_id = ?1 AND ${MARK}`)
-        .bind(map.get(d.page_id)!, JSON.stringify(Object.fromEntries(copies)), d.default_template ?? ''),
-    );
-  }
+  stmts.push(...templateRemapStatements(d1, dbRows, sub, map, MARK));
   if (links.length) {
     // Each copied host's linked views, with new ids; a link of a database copied along shows the copy.
     const list = links.map((l) => [l.id, { id: linkMap.get(l.id)!, host: map.get(l.host_id)!, ...(map.has(l.database_id) ? { db: map.get(l.database_id) } : {}) }] as [string, unknown]);

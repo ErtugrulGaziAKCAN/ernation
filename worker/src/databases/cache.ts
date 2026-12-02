@@ -22,7 +22,7 @@ export type CachedRow = QueryRow & { acl_id: string; icon: string | null; cover?
 
 export type DbCache = {
   id: string;
-  page: { acl_id: string; space_kind: 'teamspace' | 'private'; space_id: string; locked: number; trashed_at: number | null; title: string };
+  page: { acl_id: string; space_kind: 'teamspace' | 'private'; space_id: string; locked: number; trashed_at: number | null; title: string; under_template?: number };
   schema: Schema;
   /** The stored views as D1 holds them (a Plan 4 view lacks Plan 5's fields until a view write normalizes it). */
   views: FullView[];
@@ -56,7 +56,7 @@ export type DbCache = {
 type DbRowOut = {
   id: string; schema: string; views: string; layout: string | null; views_version: number; version: number; synced: string; next_unique_id: number; uid_prefix: string | null;
   default_template: string | null;
-  acl_id: string; space_kind: 'teamspace' | 'private'; space_id: string; locked: number; trashed_at: number | null; title: string;
+  acl_id: string; space_kind: 'teamspace' | 'private'; space_id: string; locked: number; trashed_at: number | null; title: string; under_template: number;
 };
 /** A `pages` row as ROW_COLUMNS reads it. */
 export type PageRowOut = {
@@ -410,7 +410,7 @@ export class DbCacheStore {
         : [
             db.prepare(
               `SELECT d.page_id AS id, d.schema, d.views, d.layout, d.views_version, d.version, d.synced, d.next_unique_id, d.uid_prefix, d.default_template,
-                      p.acl_id, p.space_kind, p.space_id, p.locked, p.trashed_at, p.title
+                      p.acl_id, p.space_kind, p.space_id, p.locked, p.trashed_at, p.title, p.under_template
                FROM databases d JOIN pages p ON p.id = d.page_id AND p.kind = 'database' WHERE d.page_id IN (SELECT value FROM json_each(?1))`,
             ).bind(JSON.stringify(ids)),
             ...ids.map((id, i) =>
@@ -490,7 +490,7 @@ export class DbCacheStore {
 }
 
 function pageOf(d: DbRowOut): DbCache['page'] {
-  return { acl_id: d.acl_id, space_kind: d.space_kind, space_id: d.space_id, locked: d.locked, trashed_at: d.trashed_at, title: d.title };
+  return { acl_id: d.acl_id, space_kind: d.space_kind, space_id: d.space_id, locked: d.locked, trashed_at: d.trashed_at, title: d.title, under_template: d.under_template };
 }
 
 /**

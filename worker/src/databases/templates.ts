@@ -157,6 +157,8 @@ type CopyOpts = {
   budget(): DbResult<never> | null;
   /** The template's own body is rewritten into `to` after the write (a new page); false when the caller writes it (an applied template). */
   rewriteRoot: boolean;
+  /** `to` is a template or under one: the copied sub-pages are template content (P6-R68 `under_template`). */
+  under: boolean;
 };
 
 const FILE_REF = /^file:[0-9a-f-]{36}\/([0-9a-f-]{36})$/;
@@ -187,7 +189,7 @@ async function planCopy(ctx: RowsCtx, env: Env, by: Caller, tpl: CachedRow, to: 
   }
   // Sub-pages, inline databases and linked views (P6-R65 I5): read only when the template has
   // sub-pages or a body that names a page, a database or a file (`rewrite`).
-  const below = pages.length > 0 || flags.rewrite ? await planSubtreeCopy(d1, by, pages, map, files, [tpl.id]) : null;
+  const below = pages.length > 0 || flags.rewrite ? await planSubtreeCopy(d1, by, pages, map, files, [tpl.id], opts.under) : null;
   const rewrite = [
     ...(flags.rewrite ? [{ id: tpl.id, bytes: flags.json_bytes }] : []),
     ...pages.filter((p) => p.rewrite).map((p) => ({ id: p.id, bytes: p.json_bytes })),
@@ -284,7 +286,7 @@ const databaseGuard = (min: number) =>
  * TEMPLATE_MAX templates (400 template_limit). Answers `{ template: { id, title, icon, position } }`
  * and whether the copy counted.
  */
-export function createTemplate(ctx: RowsCtx, env: Env, by: Caller, dbId: string, input: unknown, opts: Omit<CopyOpts, 'rewriteRoot'>): Promise<DbResult<TemplateWrite>> {
+export function createTemplate(ctx: RowsCtx, env: Env, by: Caller, dbId: string, input: unknown, opts: Omit<CopyOpts, 'rewriteRoot' | 'under'>): Promise<DbResult<TemplateWrite>> {
   return catching(async () => {
     if (!isObj(input)) return refuse(400, 'invalid_request');
     if (input.title !== undefined && typeof input.title !== 'string') return refuse(400, 'invalid_title');
@@ -309,7 +311,7 @@ export function createTemplate(ctx: RowsCtx, env: Env, by: Caller, dbId: string,
     const position = betweenRandom(last !== null && isPositionKey(last) ? last : null, null);
     const id = crypto.randomUUID();
     const now = Date.now();
-    const plan = source ? await planCopy(ctx, env, by, source, id, { ...opts, rewriteRoot: true }) : null;
+    const plan = source ? await planCopy(ctx, env, by, source, id, { ...opts, rewriteRoot: true, under: true }) : null;
     const row: CachedRow = {
       id, title, icon: plan?.icon ?? null, position, created_at: now, created_by: by.id, edited_at: now, edited_by: by.id, unique_num: null,
       values: plan?.values ?? {}, computed: {}, parent_item: null, acl_id: db.page.acl_id, props_edited_at: now, dbv: 0, template: true,
@@ -352,7 +354,7 @@ function useInput(raw: unknown): UseInput {
  * its values the template's with tokens resolved for the caller in `tz`, `values` written over
  * them. Answers createRows' `{ rows: [RowOut] }`, and whether the use counted as a duplicate.
  */
-export function createFromTemplate(ctx: RowsCtx, env: Env, by: Caller, dbId: string, raw: unknown, opts: Omit<CopyOpts, 'rewriteRoot'>): Promise<DbResult<TemplateWrite>> {
+export function createFromTemplate(ctx: RowsCtx, env: Env, by: Caller, dbId: string, raw: unknown, opts: Omit<CopyOpts, 'rewriteRoot' | 'under'>): Promise<DbResult<TemplateWrite>> {
   return catching(async () => {
     if (!UUID.test(dbId)) return refuse(404, 'page_not_found');
     const input = useInput(raw);
@@ -373,7 +375,7 @@ export function createFromTemplate(ctx: RowsCtx, env: Env, by: Caller, dbId: str
     }
     const t = tpl;
     const id = crypto.randomUUID();
-    const plan = await planCopy(ctx, env, by, t, id, { ...opts, rewriteRoot: true });
+    const plan = await planCopy(ctx, env, by, t, id, { ...opts, rewriteRoot: true, under: !!ctx.store.get(dbId)?.page.under_template });
     const schema = ctx.store.get(dbId)!.schema;
     const values = resolveTemplateValues(schema, plan.values, { me: by.id, now: Date.now(), tz: input.tz });
     const r = await withCopies(plan, () =>
@@ -517,7 +519,7 @@ export function applyTemplate(
   by: Caller,
   rowId: string,
   raw: unknown,
-  opts: Omit<CopyOpts, 'rewriteRoot'>,
+  opts: Omit<CopyOpts, 'rewriteRoot' | 'under'>,
 ): Promise<DbResult<TemplateWrite>> {
   return catching(async () => {
     if (!UUID.test(rowId)) return refuse(404, 'page_not_found');
@@ -549,7 +551,7 @@ export function applyTemplate(
     if (!db || !row) return refuse(404, 'page_not_found');
     const tpl = liveTemplate(db, tplId);
     if (!tpl) return refuse(404, 'template_not_found');
-    const plan = await planCopy(ctx, env, by, tpl, rowId, { ...opts, rewriteRoot: false });
+    const plan = await planCopy(ctx, env, by, tpl, rowId, { ...opts, rewriteRoot: false, under: !!db.page.under_template });
     // Only values the current schema takes (P6-R65 I2), and only into the row's empty properties;
     // relation presets keep the rows the caller sees.
     const resolved = usableTemplateValues(db.schema, resolveTemplateValues(db.schema, plan.values, { me: by.id, now: Date.now(), tz }));

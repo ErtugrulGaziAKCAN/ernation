@@ -7,3 +7,8 @@
 ALTER TABLE pages ADD COLUMN template INTEGER NOT NULL DEFAULT 0 CHECK (template IN (0, 1));
 ALTER TABLE databases ADD COLUMN default_template TEXT;
 CREATE INDEX pages_templates ON pages (parent_id, position) WHERE template = 1;
+-- P6-R68: every page under a template page is template content (writes need `edit` and the web
+-- session). `under_template` says so without a walk: 1 on a page whose parent is a template or is
+-- under one, kept by page create, row create, copies and moves (as `under_row` is). No template
+-- exists before this migration, so 0 is right for every existing page.
+ALTER TABLE pages ADD COLUMN under_template INTEGER NOT NULL DEFAULT 0 CHECK (under_template IN (0, 1));

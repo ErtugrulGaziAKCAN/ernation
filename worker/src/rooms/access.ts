@@ -20,7 +20,7 @@ export type RoomIdentity = {
 
 /**
  * Content writes need `edit_content`; a trashed page is read-only for everyone (spec §9). A
- * database template's body (`template`) needs `edit` and the web session (P6-R65 I1, F26): an
+ * database template's body or a page under it (`template`, P6-R68) needs `edit` and the web session (P6-R65 I1, F26): an
  * access token's connection is read-only there.
  */
 export function roomWrite(level: Level, trashed: boolean, template = false, credential: RoomIdentity['credential']['kind'] = 'session'): boolean {
@@ -65,7 +65,7 @@ export type RoomAccess = { level: Level; trashed: boolean; template: boolean };
 /** One credential's recheck statement: its user (`me`) joined to page ?1. */
 function accessStmt(db: D1Database, pageId: string, credential: RoomIdentity['credential'], now: number): D1PreparedStatement {
   const sql = `WITH me AS (${CREDENTIAL_USER[credential.kind]} LIMIT 1)
-    SELECT ${rankOnPageSql('p', 'me.id')} AS r, p.trashed_at, p.template FROM pages p, me WHERE p.id = ?1`;
+    SELECT ${rankOnPageSql('p', 'me.id')} AS r, p.trashed_at, (p.template OR p.under_template) AS template FROM pages p, me WHERE p.id = ?1`;
   // D1 refuses parameters a statement does not use: only the session form reads ?3.
   return credential.kind === 'session' ? db.prepare(sql).bind(pageId, credential.hash, now) : db.prepare(sql).bind(pageId, credential.hash);
 }

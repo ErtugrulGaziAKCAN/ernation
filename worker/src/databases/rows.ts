@@ -69,6 +69,19 @@ export type RowOut = {
 /** Rows in one create call. */
 export const MAX_ROWS = 20;
 export const EDIT_CONTENT = rankOf('edit_content');
+const EDIT = rankOf('edit');
+
+/**
+ * A database in a template's tree (an inline database under a template page, P6-R68): its rows are
+ * template content, so writing them needs `edit` on it (403 forbidden) and the web session (403
+ * account_session_required for an agent: its writes carry a connection). Null elsewhere.
+ */
+export function templateContentRefusal(db: { page: { under_template?: number } } | undefined, rank: number, by: Caller) {
+  if (!db?.page.under_template) return null;
+  if (rank < EDIT) return refuse(403, 'forbidden');
+  if (by.connection) return refuse(403, 'account_session_required');
+  return null;
+}
 /** Account names are read again after this long (formulas' name()/email()). */
 export const USERS_TTL_MS = 5 * 60_000;
 
@@ -782,6 +795,8 @@ export function createRows(
     const full = await complete(ctx, ensured, comp, [dbId]);
     const db = ctx.store.get(dbId);
     if (!db) return refuse(400, 'not_a_database');
+    const inTemplate = templateContentRefusal(db, access.r, by);
+    if (inTemplate) return inTemplate;
     const refs = refsOf(res);
     if (opts.agent) learnAccounts(ctx, refs);
     if (opts.form) inputs.splice(0, inputs.length, opts.form.row(db, refs, access.r));
@@ -999,6 +1014,8 @@ export function writeValues(
     const row = db?.rows.get(rowId);
     if (!db) return refuse(400, 'not_a_row');
     if (!row) return refuse(404, 'page_not_found');
+    const inTemplate = templateContentRefusal(db, access!.r, by);
+    if (inTemplate && !row.template) return inTemplate;
     // A template's values (Plan 6 Task 8) are written by `template` (templates.ts writeTemplateValues): no recompute, mirror or notice.
     if (row.template) return opts.template ? opts.template() : refuse(404, 'page_not_found');
     const vouched = { acl: row.acl_id, rank: access!.r };
@@ -1210,13 +1227,13 @@ export async function commit(ctx: RowsCtx, txn: Txn, changed: Map<string, Set<st
         stmt(
           `INSERT INTO pages (id, parent_id, parent_kind, kind, space_kind, space_id, acl_id, perm_custom, title, search_title, search_body, icon, position,
              created_by, created_at, edited_by, edited_at, under_row, props, computed, unique_num, props_edited_at, dbv,
-             content_json, content_md, content_text, content_edited_at, content_edited_by, template, cover)
+             content_json, content_md, content_text, content_edited_at, content_edited_by, template, cover, under_template)
            SELECT j.value ->> '$.id', d.id, 'database', 'row', d.space_kind, d.space_id, COALESCE(j.value ->> '$.acl', d.acl_id),
                   CASE WHEN j.value ->> '$.acl' IS NULL THEN 0 ELSE 1 END, j.value ->> '$.title', j.value ->> '$.search', COALESCE(src.search_body, ''),
                   j.value ->> '$.icon', j.value ->> '$.position', ?2, ?6, ?2, ?6, d.under_row, j.value ->> '$.props', j.value ->> '$.computed',
                   j.value ->> '$.n', ?6, (SELECT version FROM databases WHERE page_id = d.id),
                   src.content_json, src.content_md, COALESCE(src.content_text, ''), CASE WHEN src.id IS NOT NULL THEN ?6 END, CASE WHEN src.id IS NOT NULL THEN ?2 END,
-                  COALESCE(j.value ->> '$.tpl', 0), j.value ->> '$.cover'
+                  COALESCE(j.value ->> '$.tpl', 0), j.value ->> '$.cover', d.under_template
            FROM json_each(?5) j JOIN pages d ON d.id = ?7 LEFT JOIN pages src ON src.id = j.value ->> '$.from' WHERE ${MARK}`,
           JSON.stringify(inserts), txn.now, db,
         ),
