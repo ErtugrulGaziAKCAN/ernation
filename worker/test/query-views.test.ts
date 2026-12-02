@@ -1,3 +1,4 @@
+import { encodeCursor } from '@ernation/shared';
 import { createExecutionContext, env, waitOnExecutionContext } from 'cloudflare:test';
 import type { FullView, Level } from '@ernation/shared';
 import { beforeAll, describe, expect, it } from 'vitest';
@@ -366,8 +367,15 @@ describe('per-group caps on large databases (P5-R84)', () => {
     expect(table.groups).toHaveLength(1000);
     expect(table.groups_truncated).toBe(true);
     expect(table.groups_total).toBe(10_000);
-    expect(table.total).toBe(1000);
+    // `total` counts every match, as the MCP guide says (re-review server N1); the rows page over the groups listed.
+    expect(table.total).toBe(10_000);
     expect(table.rows).toHaveLength(100);
+    expect(table.next_cursor).not.toBeNull();
+    const cursorAt = (o: number) => encodeCursor(db, o, (table as { version: number }).version);
+    const last = await dbQuery<Capped>(ali, db, { ...title, page_size: 100, cursor: cursorAt(900) });
+    expect(last.rows).toHaveLength(100);
+    expect(last.next_cursor).toBeNull();
+    expect(last.total).toBe(10_000);
     const keys = new Set(table.groups!.map((g) => g.key));
     expect(table.rows.every((r) => keys.has(r.group!))).toBe(true);
     // A cap that cuts nothing: no flag (300 relation groups).
@@ -375,8 +383,10 @@ describe('per-group caps on large databases (P5-R84)', () => {
     expect(few.groups).toHaveLength(300);
     expect(few.groups_truncated).toBeUndefined();
     expect(few.groups_total).toBeUndefined();
-    // bea, who cannot see one row, reads one group fewer in the total, as if it did not exist.
-    expect((await dbQuery<Capped>(bea, db, { ...title, page_size: 10 })).groups_total).toBe(9_999);
+    // bea, who cannot see one row, reads one group fewer in the total, and one match fewer, as if it did not exist.
+    const beas = await dbQuery<Capped>(bea, db, { ...title, page_size: 10 });
+    expect(beas.groups_total).toBe(9_999);
+    expect(beas.total).toBe(9_999);
   }, 60_000);
 
   it('board swimlanes (sub-groups) stop at 50 with the total; the per_group rows stay ≤ 500 (P5-R85)', async () => {

@@ -1037,7 +1037,9 @@ export function queryRows(ctx: RowsCtx, by: Caller, dbId: string, input: unknown
     const result = runQuery(db.schema, rows, q, {
       now, tz: common.tz, week_start: weekStart, locale: common.locale, me: by.id, users: computer.users, titles,
     }, opts);
-    const total = result.entries.length;
+    // `total` counts every match: a cap on groups cuts what is listed (and paged), not the count (re-review server N1).
+    const listed = result.entries.length;
+    const total = result.entries_total ?? listed;
     // The page: every group's first rows, one group's rows from the cursor, or the rows from the cursor.
     let page: QueryEntry[];
     let groupList = result.groups;
@@ -1051,7 +1053,7 @@ export function queryRows(ctx: RowsCtx, by: Caller, dbId: string, input: unknown
       // An ids read answers every entry of the rows it names (up to MAX_IDS rows) in one call (F4):
       // a row in two groups is two entries (P5-R63, Task 5 review I2).
       const size = paging.ids ? Math.max(paging.size, result.entries.length) : paging.size;
-      const slice = paging.group !== undefined ? groupSlice(result, paging.group, paging.offset, size) : { entries: result.entries.slice(paging.offset, paging.offset + size), more: paging.offset + size < total };
+      const slice = paging.group !== undefined ? groupSlice(result, paging.group, paging.offset, size) : { entries: result.entries.slice(paging.offset, paging.offset + size), more: paging.offset + size < listed };
       page = slice.entries;
       next = slice.more ? encodeCursor(dbId, paging.offset + size, db.version, paging.group) : null;
     }

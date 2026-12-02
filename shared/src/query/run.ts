@@ -378,7 +378,7 @@ function grouped(props: Map<string, PropertyDef>, ordered: { row: QueryRow; cont
   let groups = mainLayout.groups;
   let subGroups = subLayout?.groups;
   let kept = raw;
-  let truncated: Pick<QueryResult, 'groups_truncated' | 'groups_total' | 'sub_groups_truncated' | 'sub_groups_total'> = {};
+  let truncated: Pick<QueryResult, 'groups_truncated' | 'groups_total' | 'sub_groups_truncated' | 'sub_groups_total' | 'entries_total'> = {};
   let shownRows: QueryRow[] | undefined;
   if (settled) {
     const without = (list: Group[], s: GroupDisplay | undefined) => (s && s.hidden.length ? list.filter((g) => !s.hidden.includes(g.key)) : list);
@@ -403,6 +403,8 @@ function grouped(props: Map<string, PropertyDef>, ordered: { row: QueryRow; cont
     }
     mk = keys(groups)!;
     sk = keys(subGroups);
+    // A cap cuts the listing, not the matches: the entries before it stay counted (re-review server N1).
+    if (truncated.groups_truncated || truncated.sub_groups_truncated) truncated = { ...truncated, entries_total: kept.length };
     kept = kept.filter((e) => mk.has(e.g.key) && (!sk || sk.has(e.s!.key)));
   }
   const mainIndex = settled ? new Map(groups.map((g, i) => [g.key, i])) : mainLayout.index;

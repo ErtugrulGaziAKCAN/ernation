@@ -127,6 +127,8 @@ export type QueryResult = {
   sub_groups_truncated?: true;
   /** With `sub_groups_truncated`: how many sub-groups there were before the cut. */
   sub_groups_total?: number;
+  /** With a cut: how many entries there were before it (the answer's `total` counts every match; re-review server N1). */
+  entries_total?: number;
 };
 
 /** Board columns and table groups as a view sets them (views `GroupSettings`; repeated here so the query layer does not import views). */
