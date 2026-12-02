@@ -1,5 +1,7 @@
+import { blocksToMarkdown, markdownToBlocks } from '../blocks/markdown';
 import { escapeText, keepEdgeSpace } from '../blocks/markdown-inline';
 import { cutPart, firstCutAfter } from '../blocks/paging';
+import type { Block, InlineContent, TableContent } from '../blocks/types';
 
 // Markdown and text import (Task 10): the browser makes one page per file and writes its body in
 // content appends of at most 200,000 characters (MAX_MARKDOWN_CHARS). A file is split only between
@@ -50,6 +52,43 @@ export function splitMarkdown(md: string, max: number): string[] {
     rest = rest.slice(part.length);
   }
   return parts;
+}
+
+/** Link and media address schemes an imported file keeps; any other (javascript:, data:, …) is dropped. */
+const SAFE_SCHEME = /^(https?|mailto|tel):/i;
+const HAS_SCHEME = /^[a-z][a-z0-9+.-]*:/i;
+const unsafe = (url: string) => HAS_SCHEME.test(url.trim()) && !SAFE_SCHEME.test(url.trim());
+
+/** Inline content with unsafe links turned into their plain text. */
+function safeInline(items: InlineContent[]): InlineContent[] {
+  return items.flatMap((i) => (i.type === 'link' && unsafe(i.href) ? i.content : [i]));
+}
+
+/** A block with unsafe link targets and media addresses removed (children too). */
+function safeBlock(b: Block): Block {
+  const props = { ...b.props };
+  for (const k of ['url', 'link', 'image', 'icon']) if (typeof props[k] === 'string' && unsafe(props[k] as string)) props[k] = '';
+  let content = b.content;
+  if (Array.isArray(content)) content = safeInline(content);
+  else if (content && content.type === 'tableContent') {
+    const t: TableContent = content;
+    content = { ...t, rows: t.rows.map((r) => ({ ...r, cells: r.cells.map((c) => ({ ...c, content: safeInline(c.content) })) })) };
+  }
+  return { ...b, props, ...(content === undefined ? {} : { content }), children: b.children.map(safeBlock) };
+}
+
+/**
+ * An imported Markdown file as the parts its page's content appends write (Task 10, review I1):
+ * read into blocks first, as the server reads it (space-indented children, `~~~` fences, longer
+ * fence closers), then written back as ErNation markdown (tab children, backtick fences), so
+ * splitMarkdown's cut points, which know only that form, can never fall inside a child or a fence.
+ * The parts read back as the file's own blocks. Links and media addresses with a scheme other than
+ * http, https, mailto or tel are dropped on the way (a link keeps its text).
+ */
+export function importMarkdownParts(md: string, max: number): string[] {
+  const blocks = markdownToBlocks(md, () => crypto.randomUUID()).map(safeBlock);
+  const canonical = blocksToMarkdown(blocks);
+  return canonical === '' ? [] : splitMarkdown(canonical, max);
 }
 
 /**

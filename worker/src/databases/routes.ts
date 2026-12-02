@@ -4,7 +4,7 @@ import { levelOfRankSql, pageAccess, rankOnPageSql, checkLevel, UUID } from '../
 import { MAX_TITLE } from '@ernation/shared';
 import { cleanLabel, fail, jsonBody, requireJson } from '../auth/http';
 import { appendCopyBlock, type DuplicateAnswer } from '../pages/duplicate';
-import { requireUser, type AuthUser } from '../auth/session';
+import { isAgent, requireUser, type AuthUser } from '../auth/session';
 import { appendSubpages } from '../content/content';
 import type { AppEnv } from '../env';
 import { createPages, requireLive } from '../pages/write';
@@ -223,7 +223,7 @@ databases.post('/:id/placement', async (c) => {
  */
 databases.post('/:id/rows/import', async (c) => {
   const me = await requireUser(c);
-  if (me.via !== 'session') fail(403, 'account_session_required');
+  if (isAgent(me)) fail(403, 'account_session_required');
   requireJson(c);
   const id = c.req.param('id');
   const tooLarge = () => fail(413, 'import_too_large', { params: { max: IMPORT_MAX_ROWS } });

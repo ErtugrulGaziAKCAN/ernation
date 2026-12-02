@@ -1,7 +1,7 @@
-import { csvImportPlan, readCsv } from '@ernation/shared';
+import { CSV_IMPORT_MAX_BYTES, csvImportPlan, readCsv } from '@ernation/shared';
 import { ChevronDown } from 'lucide-react';
 import { useRef, useState } from 'react';
-import type { ParentRef, User } from '../api';
+import { api, type ParentRef, type User } from '../api';
 import { errorText, useT, type Messages } from '../i18n';
 import { TargetPicker } from '../shell/MovePicker';
 import { useTree } from '../shell/tree-store';
@@ -74,7 +74,7 @@ export function ImportDialog(props: { request: ImportRequest; model: Model; meId
         const r = await it.next();
         if (r.done) {
           // A declined quota question made nothing: back to the start.
-          if (r.value.created === 0 && r.value.problems.length === 0 && !r.value.cancelled && job.kind !== 'markdown') setPhase({ name: 'choose' });
+          if (r.value.declined) setPhase({ name: 'choose' });
           else setPhase({ name: 'done', kind: job.kind === 'markdown' ? 'markdown' : 'csv', result: r.value });
           return;
         }
@@ -92,7 +92,8 @@ export function ImportDialog(props: { request: ImportRequest; model: Model; meId
     if (kind === 'markdown') return void start({ kind: 'markdown', files });
     const file = files[0]!;
     if (!merge) return void start({ kind: 'csv_new', file });
-    // A merge shows the column mapping first, auto-matched by name.
+    // A merge shows the column mapping first, auto-matched by name (a huge file is never read, review m2).
+    if (file.size > CSV_IMPORT_MAX_BYTES) return setError(m.importer.fileTooLarge(CSV_IMPORT_MAX_BYTES / 1024));
     try {
       const { header } = readCsv(await file.text());
       if (header.length === 0) return setError(m.importer.noHeader);
@@ -219,8 +220,14 @@ export function ImportDialog(props: { request: ImportRequest; model: Model; meId
           meId={meId}
           onClose={() => setPicking(null)}
           onPick={(parent) => {
-            setTarget(parent);
             setPicking(null);
+            setError(null);
+            if (parent.kind !== 'page') return setTarget(parent);
+            // The tree does not say whether a page is locked: ask, as the page's "⋯" does (review m8).
+            void api.getPage(parent.id).then(
+              (p) => (p.locked ? setError(m.importer.targetLocked) : setTarget(parent)),
+              (e) => setError(errorText(e, m)),
+            );
           }}
         />
       )}

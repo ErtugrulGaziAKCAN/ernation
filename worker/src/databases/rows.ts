@@ -694,10 +694,11 @@ export type FormRow = { minRank: number; maxLinked: number; row(db: DbCache, ref
 /**
  * Rows built once the database and the write's references are read (an import's text cells,
  * import-rows.ts): the rows, and how their values are written. `refs.accounts` then holds every
- * person the writer may list (people cells name them by name or email, P4-R64); refusals go
- * through `stop`.
+ * person the writer may list (people cells name them by name or email, P4-R64); `locked`: the
+ * database page's lock as this write read it (its rows may not add options); refusals go through
+ * `stop`.
  */
-export type BuildRows = (db: DbCache, refs: Refs) => { rows: RowInput[]; convert: Convert };
+export type BuildRows = (db: DbCache, refs: Refs, locked: boolean) => { rows: RowInput[]; convert: Convert };
 
 /**
  * Up to 20 rows (`max`: an import's 200) in database `dbId` (`edit_content` on it), in the order
@@ -753,7 +754,7 @@ export function createRows(
     if (opts.form) inputs.splice(0, inputs.length, opts.form.row(db, refs, access.r));
     let convert: Convert = opts.agent ? agentValue(opts.agent.origin, ctx.computer.tz) : storedValue;
     if (opts.build) {
-      const built = opts.build(db, refs);
+      const built = opts.build(db, refs, !!access.locked);
       inputs.splice(0, inputs.length, ...built.rows);
       convert = built.convert;
     }

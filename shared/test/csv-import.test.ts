@@ -70,17 +70,25 @@ describe('csvImportPlan', () => {
 
 describe('readCsv', () => {
   it('sniffs ; and tab delimiters, strips a BOM, keeps quoted newlines', () => {
-    expect(readCsv('﻿Ad;Not\r\nA;"çok\r\nsatır"\r\nB;"a;b"\r\n')).toEqual({ header: ['Ad', 'Not'], rows: [['A', 'çok\r\nsatır'], ['B', 'a;b']], delimiter: ';' });
-    expect(readCsv('Ad\tNot\nA\t"x ""tırnak"""\n')).toEqual({ header: ['Ad', 'Not'], rows: [['A', 'x "tırnak"']], delimiter: '\t' });
+    expect(readCsv('﻿Ad;Not\r\nA;"çok\r\nsatır"\r\nB;"a;b"\r\n')).toEqual({ header: ['Ad', 'Not'], rows: [['A', 'çok\r\nsatır'], ['B', 'a;b']], delimiter: ';', lines: [2, 4], wide: [] });
+    expect(readCsv('Ad\tNot\nA\t"x ""tırnak"""\n')).toEqual({ header: ['Ad', 'Not'], rows: [['A', 'x "tırnak"']], delimiter: '\t', lines: [2], wide: [] });
     // Commas inside quotes in the header do not count as delimiters.
     expect(readCsv('"a,b";c;d\n1;2;3').delimiter).toBe(';');
   });
 
-  it('rows are padded or cut to the header width; blank lines are skipped', () => {
-    expect(readCsv('a,b,c\n1\n\n1,2,3,4\n').rows).toEqual([
+  it('rows are padded or cut to the header width (a cut row is listed); blank lines are skipped and counted', () => {
+    const read = readCsv('a,b,c\n1\n\n1,2,3,4\n');
+    expect(read.rows).toEqual([
       ['1', '', ''],
       ['1', '2', '3'],
     ]);
-    expect(readCsv('')).toEqual({ header: [], rows: [], delimiter: ',' });
+    expect(read.wide).toEqual([1]);
+    expect(read.lines).toEqual([2, 4]);
+    expect(readCsv('')).toEqual({ header: [], rows: [], delimiter: ',', lines: [], wide: [] });
+  });
+
+  it('a line holding only "" is a row with one empty cell (review m1)', () => {
+    expect(readCsv('a\n""\nb').rows).toEqual([[''], ['b']]);
+    expect(readCsv('a\n""').rows).toEqual([['']]);
   });
 });

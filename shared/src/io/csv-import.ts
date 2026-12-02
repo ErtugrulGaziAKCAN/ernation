@@ -26,6 +26,11 @@ export const CSV_IMPORT_MAX_ROWS = Math.floor(IMPORT_ROWS_PER_HOUR / IMPORT_ROWS
 export const DAILY_ROWS_WRITTEN = 100_000;
 /** Columns one CSV file may hold: the title and MAX_PROPERTIES − 1 text properties. */
 export const CSV_IMPORT_MAX_COLUMNS = MAX_PROPERTIES;
+/**
+ * The largest CSV file read (review m2): checked on the file's size before it is read, so a huge
+ * file never freezes the tab. 1,400 rows of ~15 KB each, far beyond an ordinary table.
+ */
+export const CSV_IMPORT_MAX_BYTES = 20 * 1024 * 1024;
 
 /** Properties a CSV column never fills: computed, automatic, relations (titles are ambiguous), files and places (no text form). */
 const NOT_FROM_TEXT: ReadonlySet<PropertyType> = new Set([
@@ -82,26 +87,42 @@ export function csvImportPlan(header: string[], target: Schema | null, names: Cs
 /** Whether a property can be a CSV column's target (the mapping's choices). */
 export const fillsFromText = (type: PropertyType) => !NOT_FROM_TEXT.has(type);
 
+/** A CSV file read: its header, its rows, and for each row the file line it starts on and whether it was cut. */
+export type CsvRead = {
+  header: string[];
+  rows: string[][];
+  delimiter: ',' | ';' | '\t';
+  /** The file line (1-based) each row starts on: quoted line breaks and skipped empty lines count (review m5). */
+  lines: number[];
+  /** Indexes of rows that had more cells than the header: the extra cells are dropped, and reported (review m1). */
+  wide: number[];
+};
+
 /**
  * A CSV file's text: RFC 4180 (quoted fields with `""`, line breaks inside quotes kept), a BOM
  * stripped, CRLF, LF or CR line ends, the delimiter (`,`, `;` or tab) the one the header line
  * holds most of outside quotes (`,` on a tie or none). Rows are padded or cut to the header's
- * width; empty lines are skipped.
+ * width (a cut row is listed in `wide`); an empty line is skipped, a line holding only `""` is a
+ * row with one empty cell.
  */
-export function readCsv(text: string): { header: string[]; rows: string[][]; delimiter: ',' | ';' | '\t' } {
+export function readCsv(text: string): CsvRead {
   const s = text.charCodeAt(0) === 0xfeff ? text.slice(1) : text;
   const delimiter = sniff(s);
-  const records: string[][] = [];
+  const records: { cells: string[]; line: number }[] = [];
   let field = '';
   let record: string[] = [];
+  let quotedRecord = false;
   let quoted = false;
+  let line = 1;
+  let start = 1;
   let i = 0;
-  // A record is pushed at its end; a lone empty field on a line is an empty line, skipped.
+  // A record is pushed at its end; a lone unquoted empty field on a line is an empty line, skipped.
   const end = () => {
     record.push(field);
-    if (!(record.length === 1 && record[0] === '')) records.push(record);
+    if (!(record.length === 1 && record[0] === '' && !quotedRecord)) records.push({ cells: record, line: start });
     record = [];
     field = '';
+    quotedRecord = false;
   };
   while (i < s.length) {
     const c = s[i]!;
@@ -113,24 +134,35 @@ export function readCsv(text: string): { header: string[]; rows: string[][]; del
           continue;
         }
         quoted = false;
-      } else field += c;
+      } else {
+        if (c === '\n' || (c === '\r' && s[i + 1] !== '\n')) line++;
+        field += c;
+      }
       i++;
       continue;
     }
-    if (c === '"' && field === '') quoted = true;
+    if (c === '"' && field === '') quoted = quotedRecord = true;
     else if (c === delimiter) {
       record.push(field);
       field = '';
     } else if (c === '\r' || c === '\n') {
       end();
       if (c === '\r' && s[i + 1] === '\n') i++;
+      line++;
+      start = line;
     } else field += c;
     i++;
   }
-  if (field !== '' || record.length > 0) end();
-  const [header = [], ...rows] = records;
+  if (field !== '' || record.length > 0 || quotedRecord) end();
+  const [head, ...body] = records;
+  const header = head?.cells ?? [];
   const width = header.length;
-  return { header, rows: rows.map((r) => (r.length === width ? r : r.length > width ? r.slice(0, width) : [...r, ...Array<string>(width - r.length).fill('')])), delimiter };
+  const wide: number[] = [];
+  const rows = body.map((r, k) => {
+    if (r.cells.length > width) wide.push(k);
+    return r.cells.length === width ? r.cells : r.cells.length > width ? r.cells.slice(0, width) : [...r.cells, ...Array<string>(width - r.cells.length).fill('')];
+  });
+  return { header, rows, delimiter, lines: body.map((r) => r.line), wide };
 }
 
 /** The delimiter the first line holds most of outside quotes. */

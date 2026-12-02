@@ -46,6 +46,7 @@ export function MovePicker({ anchor, page, model, meId, onClose }: { anchor: Anc
 /**
  * "İçe aktar › Nereye?" (Plan 6 Task 10): where imported pages or a CSV's database go — a
  * teamspace, the private section, or a page whose body this person may write (`edit_content`).
+ * The tree does not hold the lock: the import window refuses a locked page when it is picked.
  */
 export function TargetPicker({ anchor, model, meId, onPick, onClose }: { anchor: Anchor; model: Model; meId: string; onPick: (parent: ParentRef, label: string) => void; onClose: () => void }) {
   const m = useT();

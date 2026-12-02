@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { blocksToMarkdown, blocksToText, markdownToBlocks, MAX_CONTENT_JSON_BYTES, MAX_SEARCH_BODY, type Block } from '../src/blocks';
-import { MARKDOWN_IMPORT_MAX_BYTES, splitMarkdown } from '../src/io';
+import { importMarkdownParts, MARKDOWN_IMPORT_MAX_BYTES, splitMarkdown } from '../src/io';
+import { stripIds } from './fixtures/all-blocks';
 import { normalizeForSearch } from '../src/search';
 import { denseMarkdown } from './fixtures/dense-markdown';
 
@@ -63,6 +64,79 @@ describe('splitMarkdown', () => {
     for (const p of parts) expect(p.length).toBeLessThanOrEqual(1_000);
   });
 
+});
+
+// Imported Markdown is arbitrary (review I1): the server reads 2- and 4-space children, `~~~`
+// fences and closers longer than the opener, which splitMarkdown's cut points (made for ErNation's
+// own tab-indented, backtick-fenced form) do not know. importMarkdownParts reads the file into
+// blocks first and writes them back in that form, so the parts read back as the file's blocks.
+describe('importMarkdownParts', () => {
+  const uuid = () => crypto.randomUUID();
+  /** The file's blocks as the server reads it, and the parts' blocks read one part at a time. */
+  const same = (md: string, parts: string[]) =>
+    expect(stripIds(parts.flatMap((p) => markdownToBlocks(p, uuid)))).toEqual(stripIds(markdownToBlocks(md, uuid)));
+
+  it('a 230 KB file with 2-space (and 4-space) nested lists keeps every child under its parent', () => {
+    const lines: string[] = [];
+    let size = 0;
+    for (let i = 0; size < 230_000; i++) {
+      const unit = [`- point ${i} with a few words of text`, `  - sub point ${i} under it, two spaces in`, `    - deeper ${i}, four spaces in`, `    - deeper still ${i}, four spaces in`];
+      lines.push(...unit);
+      size += unit.reduce((n, l) => n + l.length + 1, 0);
+    }
+    const md = lines.join('\n');
+    expect(new TextEncoder().encode(md).byteLength).toBeGreaterThan(229_000);
+    expect(new TextEncoder().encode(md).byteLength).toBeLessThanOrEqual(MARKDOWN_IMPORT_MAX_BYTES);
+    // The plain cut (ErNation's own form assumed) puts a child at the top of a part, making it top-level.
+    const plain = splitMarkdown(md, 200_000);
+    expect(plain.slice(1).some((p) => p.startsWith(' '))).toBe(true);
+    expect(plain.reduce((n, p) => n + markdownToBlocks(p, uuid).length, 0)).not.toBe(markdownToBlocks(md, uuid).length);
+    const parts = importMarkdownParts(md, 200_000);
+    expect(parts.length).toBe(2);
+    for (const p of parts) {
+      expect(p.length).toBeLessThanOrEqual(200_000);
+      expect(p.startsWith('\t')).toBe(false);
+    }
+    same(md, parts);
+  });
+
+  it('a ~~~ fence across the cut point stays one code block', () => {
+    const filler = Array.from({ length: 900 }, (_, i) => `Dolgu ${i} ${'x'.repeat(90)}`).join('\n');
+    const fence = ['~~~ts', ...Array.from({ length: 300 }, (_, i) => `# not a heading ${i} <mention-page id="x">y</mention-page>`), '~~~'].join('\n');
+    const md = [filler, fence, filler].join('\n');
+    const cap = md.indexOf('# not a heading 150');
+    const parts = importMarkdownParts(md, cap);
+    expect(parts.length).toBeGreaterThan(1);
+    for (const p of parts) expect(p.length).toBeLessThanOrEqual(cap);
+    same(md, parts);
+    expect(parts.flatMap((p) => markdownToBlocks(p, uuid)).filter((b) => b.type === 'codeBlock')).toHaveLength(1);
+    expect(parts.flatMap((p) => markdownToBlocks(p, uuid)).filter((b) => b.type === 'heading')).toHaveLength(0);
+  });
+
+  it('a fence closed by a longer backtick run with trailing spaces still imports in parts within the cap', () => {
+    const filler = Array.from({ length: 900 }, (_, i) => `Dolgu ${i} ${'x'.repeat(90)}`).join('\n');
+    const fence = ['```', ...Array.from({ length: 300 }, (_, i) => `kod ${i} ${'y'.repeat(40)}`), '`````   '].join('\n');
+    const md = [filler, fence, filler, filler].join('\n');
+    const cap = 100_000;
+    const parts = importMarkdownParts(md, cap);
+    expect(parts.length).toBeGreaterThan(2);
+    for (const p of parts) expect(p.length).toBeLessThanOrEqual(cap);
+    same(md, parts);
+  });
+
+  it('a javascript: link keeps its text without the link; http, mailto and relative links stay', () => {
+    const md = '[tıkla](javascript:alert(1)) [site](https://ornek.test) [posta](mailto:a@ornek.test) [yerel](./not.md)\n![resim](data:image/png;base64,AAAA)';
+    const [part] = importMarkdownParts(md, 200_000);
+    expect(part).not.toContain('javascript:');
+    expect(part).not.toContain('data:');
+    expect(part).toContain('tıkla');
+    expect(part).toContain('(https://ornek.test)');
+    expect(part).toContain('(mailto:a@ornek.test)');
+    expect(part).toContain('(./not.md)');
+  });
+});
+
+describe('MARKDOWN_IMPORT_MAX_BYTES', () => {
   it(`MARKDOWN_IMPORT_MAX_BYTES (${MARKDOWN_IMPORT_MAX_BYTES}) is the largest dense file, to 10 KB, whose blocks fit one page`, () => {
     expect(MARKDOWN_IMPORT_MAX_BYTES % 10_240).toBe(0);
     expect(fitsOnePage(MARKDOWN_IMPORT_MAX_BYTES)).toBe(true);
@@ -79,7 +153,7 @@ function fitsOnePage(bytes: number): boolean {
   const md = denseMarkdown(bytes);
   const enc = new TextEncoder();
   expect(enc.encode(md).byteLength).toBeLessThanOrEqual(bytes);
-  const blocks: Block[] = splitMarkdown(md, 200_000).flatMap((p) => markdownToBlocks(p, () => crypto.randomUUID()));
+  const blocks: Block[] = importMarkdownParts(md, 200_000).flatMap((p) => markdownToBlocks(p, () => crypto.randomUUID()));
   const text = blocksToText(blocks);
   const columns = [JSON.stringify(blocks), blocksToMarkdown(blocks), text, normalizeForSearch(text).slice(0, MAX_SEARCH_BODY)];
   return columns.reduce((n, c) => n + enc.encode(c).byteLength, 0) <= MAX_CONTENT_JSON_BYTES;

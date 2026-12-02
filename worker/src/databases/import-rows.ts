@@ -120,7 +120,7 @@ async function importCells(ctx: RowsCtx, by: Caller, dbId: string, input: unknow
   const report = (row: number, column: number, code: ImportProblem['code']) => {
     if (problems.length < IMPORT_MAX_PROBLEMS) problems.push({ row, column, code });
   };
-  const build = (db: DbCache, refs: Refs) => ({ rows: cellRows(db, refs, columns, cells, ctx.computer.tz, report), convert: cellValue });
+  const build = (db: DbCache, refs: Refs, locked: boolean) => ({ rows: cellRows(db, refs, columns, cells, ctx.computer.tz, locked, report), convert: cellValue });
   // `raw` only sizes the call: the rows are built from the cells once the database is read.
   const r = await createRows(ctx, by, dbId, cells.map(() => ({})), { max: IMPORT_MAX_ROWS, count: true, maxLinked: IMPORT_MAX_LINKED_ROWS, build });
   if (!r.ok) return r;
@@ -131,8 +131,10 @@ async function importCells(ctx: RowsCtx, by: Caller, dbId: string, input: unknow
  * The rows the cells make, against the database as read: each column's property must exist
  * (404 property_not_found) and take text (no computed, automatic, relation, files or place
  * property: 400 invalid_request). Options a select or multi-select cell names are created once
- * for the call; a status cell picks an existing option only (a status never gains one here).
- * People match by name or email among those the writer may list (`refs.accounts`, P4-R64).
+ * for the call; a status cell picks an existing option only (a status never gains one here), and
+ * so does any option cell of a locked database (its schema takes no new option, P5-R84 M1): an
+ * unknown name there is reported and left out, the cell's known names kept (review m6). People
+ * match by name or email among those the writer may list (`refs.accounts`, P4-R64).
  */
 function cellRows(
   db: DbCache,
@@ -140,6 +142,7 @@ function cellRows(
   columns: (string | null)[],
   cells: string[][],
   tz: string,
+  locked: boolean,
   report: (row: number, column: number, code: ImportProblem['code']) => void,
 ): RowInput[] {
   const props = columns.map((id) => {
@@ -173,14 +176,20 @@ function cellRows(
       const kept = long ? Array.from(text).slice(0, MAX_TEXT_CHARS).join('') : text;
       const out = convertValue(TEXT, prop, [{ type: 'text', text: kept, styles: {} }], cctx);
       if (!out.ok) return;
-      if (prop.type === 'status' && out.newOptions) {
-        // An unknown status name: no option is added (the status groups are the database's own).
-        for (const o of out.newOptions) cctx.optionsByName.delete(o.name);
-        return report(r, c, 'invalid_property_value');
-      }
-      if (out.value === null || out.value === undefined) return report(r, c, 'invalid_property_value');
+      let value = out.value;
+      let newOptions = out.newOptions;
+      if (newOptions && (prop.type === 'status' || locked)) {
+        // An unknown name where no option may be added (a status's groups are the database's own;
+        // a locked database's schema is fixed): reported, the cell keeps only the names it knows.
+        const fresh = new Set(newOptions.map((o) => o.id));
+        for (const o of newOptions) cctx.optionsByName.delete(o.name);
+        newOptions = undefined;
+        report(r, c, 'invalid_property_value');
+        value = Array.isArray(value) ? value.filter((id) => !fresh.has(id as string)) : fresh.has(value as string) ? null : value;
+        if (value === null || (Array.isArray(value) && value.length === 0)) return;
+      } else if (value === null || value === undefined) return report(r, c, 'invalid_property_value');
       if (long && TEXT_TYPES.has(prop.type)) report(r, c, 'cut');
-      values[prop.id] = new Cell(out.newOptions ? { ok: true, value: out.value, newOptions: out.newOptions } : { ok: true, value: out.value });
+      values[prop.id] = new Cell(newOptions ? { ok: true, value, newOptions } : { ok: true, value });
     });
     return title === undefined ? { values } : { title, values };
   });

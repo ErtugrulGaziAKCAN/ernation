@@ -4,7 +4,7 @@ import { beforeAll, describe, expect, it } from 'vitest';
 import type { Env } from '../src/env';
 import { IMPORT_ROWS_PER_HOUR } from '../src/databases/import-rows';
 import type { Workspace } from '../src/databases/workspace-do';
-import { dbHelpers, json, pid, query, refusal } from './db-helpers';
+import { dbHelpers, json, ops, pid, query, refusal } from './db-helpers';
 import { bootstrapOwner, createTeamspace, mintToken, newUser, send, type Who } from './helpers';
 
 // CSV import (Plan 6 Task 10, F6): Plan 5's POST /api/databases/:id/rows/import gains a text-cell
@@ -195,12 +195,19 @@ describe('POST /api/databases/:id/rows/import { columns, cells }', () => {
     expect((await importCells(ali, t.id, ['title', t.not], [['kısa']])).status).toBe(201);
   });
 
-  it('a locked database refuses new select options (409 page_locked); known ones import', async () => {
+  it('a locked database gains no option: a new select name is reported per cell and left empty, known ones import (review m6)', async () => {
     const t = await tasks(ali, 'Kilitli hücreler');
+    const multi = pid(await ops(ali, t.id, [{ op: 'add', property: { name: 'Etiketler', type: 'multi_select', config: { options: [{ name: 'a' }] } } }]), 'Etiketler');
+    const before = await schemaOf(t.id);
     expect((await send('PATCH', `/api/pages/${t.id}`, ali, { locked: true })).status).toBe(200);
-    expect(await refusal(await importCells(ali, t.id, ['title', t.tur], [['A', 'Kitap'], ['B', 'Dergi']]))).toEqual({ status: 409, code: 'page_locked' });
-    expect((await query(ali, t.id)).total).toBe(0);
-    expect((await importCells(ali, t.id, ['title', t.tur], [['A', 'Kitap']])).status).toBe(201);
+    const res = await importCells(ali, t.id, ['title', t.tur, multi], [['A', 'Kitap', 'a'], ['B', 'Dergi', 'a, yeni']]);
+    expect(res.status, await res.clone().text()).toBe(201);
+    expect(await json(res)).toEqual({ created: 2, problems: [{ row: 1, column: 1, code: 'invalid_property_value' }, { row: 1, column: 2, code: 'invalid_property_value' }] });
+    expect(await schemaOf(t.id)).toEqual(before);
+    const [a, b] = (await stored(t.id)).map((r) => JSON.parse(r.props) as Record<string, unknown>);
+    expect(a![t.tur]).toBe(optionId(before, t.tur, 'Kitap'));
+    expect(b![t.tur]).toBeUndefined();
+    expect(b![multi]).toEqual([optionId(before, multi, 'a')]);
   });
 
   it('an unknown status name is reported and the row keeps the default (no status option is ever added)', async () => {

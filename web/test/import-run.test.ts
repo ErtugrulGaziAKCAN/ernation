@@ -1,4 +1,4 @@
-import { CSV_IMPORT_MAX_ROWS, IMPORT_ROWS_WRITTEN_PER_ROW, MARKDOWN_IMPORT_MAX_BYTES } from '@ernation/shared';
+import { CSV_IMPORT_MAX_BYTES, CSV_IMPORT_MAX_ROWS, IMPORT_ROWS_WRITTEN_PER_ROW, MARKDOWN_IMPORT_MAX_BYTES } from '@ernation/shared';
 import { describe, expect, it, vi } from 'vitest';
 import { ApiError, type ParentRef } from '../src/api';
 import { tr } from '../src/i18n/tr';
@@ -38,6 +38,7 @@ function fakeDeps(over: Partial<ImportDeps> = {}): ImportDeps & { calls: Call[];
       id: 'db-1',
       schema: { properties: [{ id: 'title' }, ...input.properties.map((_, i) => ({ id: `p${String(i).padStart(7, '0')}` }))] },
     })),
+    schemaVersion: note('schemaVersion', async () => 3),
     patchSchema: note('patchSchema', async (_db: string, ops: unknown[], ifVersion: number) => ({
       schema: { properties: [{ id: 'title' }, ...Array.from({ length: 49 + ops.length }, (_, i) => ({ id: `p${String(i).padStart(7, '0')}` }))] },
       schema_version: ifVersion + 1,
@@ -128,19 +129,20 @@ describe('runImport: CSV', () => {
   it('a CSV with 60 columns creates the database with 49 columns, adds 10 through one schema call, then imports the rows in calls of ≤ 200 (F7)', async () => {
     const deps = fakeDeps();
     const { steps, result } = await run({ kind: 'csv_new', file: file('Kişiler.csv', csv(60, 450)) }, deps);
-    expect(ops(deps)).toEqual(['createDatabase', 'patchSchema', 'importCells', 'importCells', 'importCells']);
+    expect(ops(deps)).toEqual(['createDatabase', 'schemaVersion', 'patchSchema', 'importCells', 'importCells', 'importCells']);
     const [parent, input] = deps.calls[0]!.args as [ParentRef, { title: string; title_name: string; properties: { name: string; type: string }[] }];
     expect(parent).toEqual(TARGET);
     expect(input.title).toBe('Kişiler');
     expect(input.title_name).toBe('Sütun başlığı 0');
     expect(input.properties).toHaveLength(49);
     expect(input.properties.every((p) => p.type === 'rich_text')).toBe(true);
-    const [db, schemaOps, ifVersion] = deps.calls[1]!.args as [string, { op: string; property: { name: string; type: string } }[], number];
+    const [db, schemaOps, ifVersion] = deps.calls[2]!.args as [string, { op: string; property: { name: string; type: string } }[], number];
     expect(db).toBe('db-1');
-    expect(ifVersion).toBe(0);
+    // The precondition is the new database's own schema_version (review m7).
+    expect(ifVersion).toBe(3);
     expect(schemaOps).toHaveLength(10);
     expect(schemaOps[0]).toEqual({ op: 'add', property: { name: 'Sütun başlığı 50', type: 'rich_text' } });
-    const calls = deps.calls.slice(2).map((c) => c.args as [string, (string | null)[], string[][]]);
+    const calls = deps.calls.slice(3).map((c) => c.args as [string, (string | null)[], string[][]]);
     expect(calls.map((c) => c[2].length)).toEqual([200, 200, 50]);
     // Columns by position: the title, then the properties in schema order.
     expect(calls[0]![1]).toEqual(['title', ...Array.from({ length: 59 }, (_, i) => `p${String(i).padStart(7, '0')}`)]);
@@ -173,7 +175,7 @@ describe('runImport: CSV', () => {
     const deps = fakeDeps({ confirm: vi.fn(async () => false) });
     const { result } = await run({ kind: 'csv_new', file: file('Büyük.csv', csv(2, rows)) }, deps);
     expect(deps.confirm).toHaveBeenCalledWith(tr.importer.quota(rows, Math.round((rows * IMPORT_ROWS_WRITTEN_PER_ROW) / 1_000)));
-    expect(result).toEqual({ created: 0, problems: [] });
+    expect(result).toEqual({ created: 0, problems: [], declined: true });
     expect(ops(deps)).toEqual([]);
     // Below a tenth: no question.
     const small = fakeDeps();
@@ -202,10 +204,58 @@ describe('runImport: CSV', () => {
         throw new ApiError(429, 'Sınır', 'import_limited');
       },
     });
-    await expect(run({ kind: 'csv_new', file: file('Yeni.csv', csv(2, 3)) }, deps)).rejects.toThrow(ApiError);
+    await expect(run({ kind: 'csv_new', file: file('Yeni.csv', csv(2, 3)) }, deps)).rejects.toThrow(new ImportRefused(tr.errors.import_limited));
     expect(ops(deps)).toEqual(['createDatabase', 'importCells', 'trash']);
     expect(deps.calls.at(-1)!.args).toEqual(['db-1']);
     expect(ioJobRunning()).toBe(false);
+  });
+
+  it('the hourly limit says how long to wait (review m11); a trash that fails is reported (review m4)', async () => {
+    const deps = fakeDeps({
+      importCells: async () => {
+        deps.calls.push({ op: 'importCells', args: [] });
+        throw new ApiError(429, 'Sınır', 'import_limited', null, null, null, 120);
+      },
+      trash: async () => {
+        throw new ApiError(0, 'Çevrimdışı');
+      },
+    });
+    await expect(run({ kind: 'csv_new', file: file('Yeni.csv', csv(2, 3)) }, deps)).rejects.toThrow(
+      new ImportRefused(`${tr.importer.limited(2)} ${tr.importer.trashFailed('Yeni')}`),
+    );
+    const md = fakeDeps({
+      appendMarkdown: async () => {
+        throw new ApiError(413, 'Dolu', 'page_content_full');
+      },
+      trash: async () => {
+        throw new ApiError(0, 'Çevrimdışı');
+      },
+    });
+    const { result } = await run({ kind: 'markdown', files: [file('Dolu.md', 'x')] }, md);
+    expect(result.problems).toEqual([tr.importer.fileProblem('Dolu.md', tr.importer.tooLargeForPage), tr.importer.trashFailed('Dolu')]);
+  });
+
+  it('a CSV over CSV_IMPORT_MAX_BYTES and a header-only CSV are refused before any request (review m2, m3)', async () => {
+    const deps = fakeDeps({ readText: vi.fn(async (f: File) => f.text()) });
+    await expect(run({ kind: 'csv_new', file: new File([new Uint8Array(CSV_IMPORT_MAX_BYTES + 1)], 'Dev.csv') }, deps)).rejects.toThrow(
+      new ImportRefused(tr.importer.fileTooLarge(CSV_IMPORT_MAX_BYTES / 1024)),
+    );
+    expect(deps.readText).not.toHaveBeenCalled();
+    await expect(run({ kind: 'csv_new', file: file('Boş.csv', 'Ad,Not\r\n') }, deps)).rejects.toThrow(new ImportRefused(tr.importer.noRows));
+    expect(deps.calls).toEqual([]);
+  });
+
+  it('problems name the file line each row starts on; a row wider than the header is reported (review m1, m5)', async () => {
+    const deps = fakeDeps({
+      importCells: async (db: string, columns: (string | null)[], cells: string[][]) => {
+        deps.calls.push({ op: 'importCells', args: [db, columns, cells] });
+        return { created: cells.length, problems: [{ row: 2, column: 1, code: 'invalid_property_value' }] };
+      },
+    });
+    // Row 2 holds a quoted line break and a blank line follows it: row 3 starts on line 6.
+    const text = 'Ad,Puan\nA,1\nB,"iki\nsatır"\n\nC,çok,fazla\n';
+    const { result } = await run({ kind: 'csv_merge', file: file('Satırlar.csv', text), database: 'db-9', columns: ['title', 'p-puan'] }, deps);
+    expect(result.problems).toEqual([tr.importer.wideRow(6), tr.importer.cellProblem(6, 'Puan')]);
   });
 });
 

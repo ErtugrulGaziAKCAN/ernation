@@ -1,13 +1,14 @@
 import {
+  CSV_IMPORT_MAX_BYTES,
   CSV_IMPORT_MAX_COLUMNS,
   CSV_IMPORT_MAX_ROWS,
   csvImportPlan,
   DAILY_ROWS_WRITTEN,
   IMPORT_ROWS_WRITTEN_PER_ROW,
+  importMarkdownParts,
   MARKDOWN_IMPORT_MAX_BYTES,
   MAX_MARKDOWN_CHARS,
   readCsv,
-  splitMarkdown,
   textToMarkdown,
 } from '@ernation/shared';
 import { api, type ImportProblem, type ParentRef } from '../api';
@@ -18,8 +19,9 @@ import { startIoJob } from '../shell/leave-guard';
 // Import (Plan 6 Task 10, parity §2.19), run in the browser one request after another:
 // - Markdown and text (.md, .markdown, .txt): at most MAX_IMPORT_FILES files of at most
 //   MARKDOWN_IMPORT_MAX_BYTES each (F31). Each file becomes a page titled with its name without the
-//   extension (as Notion names them), its body written in content appends of at most 200,000
-//   characters cut between blocks (splitMarkdown). A file that fails (page_content_full included)
+//   extension (as Notion names them), its body read into blocks and written back in ErNation's own
+//   form, then sent in content appends of at most 200,000 characters cut between top-level blocks
+//   (importMarkdownParts, review I1). A file that fails (page_content_full included)
 //   is reported and its half-made page trashed; relative image paths stay as written.
 // - CSV as a new database (F7): POST /api/databases with the title and the first 49 text columns,
 //   the other columns through schema `add` calls of ≤ 20 with if_schema_version, then the rows
@@ -48,7 +50,7 @@ export type ImportJob =
   | { kind: 'csv_merge'; file: File; database: string; columns: (string | null)[] };
 export type ImportProgress = { done: number; total: number };
 /** What an import did: pages or rows made, and what could not be read, in the reader's words. */
-export type ImportResult = { created: number; problems: string[]; cancelled?: true };
+export type ImportResult = { created: number; problems: string[]; cancelled?: true; declined?: true };
 
 type SchemaLike = { properties: { id: string }[] };
 export type ImportDeps = {
@@ -58,6 +60,8 @@ export type ImportDeps = {
   appendMarkdown(page: string, markdown: string): Promise<unknown>;
   trash(page: string): Promise<unknown>;
   createDatabase(parent: ParentRef, input: { title: string; title_name: string; properties: { name: string; type: 'rich_text' }[] }): Promise<{ id: string; schema: SchemaLike }>;
+  /** The new database's schema_version, the first schema call's precondition (review m7). */
+  schemaVersion(db: string): Promise<number>;
   patchSchema(db: string, ops: unknown[], ifVersion: number): Promise<{ schema: SchemaLike; schema_version: number }>;
   importCells(db: string, columns: (string | null)[], cells: string[][]): Promise<{ created: number; problems: ImportProblem[] }>;
   /** The leave guard's job registry (F29). */
@@ -82,6 +86,7 @@ export function importDeps(m: Messages, opts: Pick<ImportDeps, 'cancelled' | 'co
     appendMarkdown: (page, markdown) => api.putContent(page, { mode: 'append', markdown }),
     trash: (page) => api.trashPage(page),
     createDatabase: (parent, input) => api.createDatabase(parent, input),
+    schemaVersion: (db) => api.database(db).then((d) => d.schema_version),
     patchSchema: (db, ops, ifVersion) => api.patchSchema(db, ops, ifVersion),
     importCells: (db, columns, cells) => api.importCells(db, columns, cells),
     startIoJob,
@@ -98,10 +103,21 @@ export async function* runImport(job: ImportJob, target: ParentRef, deps: Import
   return job.kind === 'markdown' ? yield* importMarkdown(job.files, target, deps) : yield* importCsv(job, target, deps);
 }
 
-/** Why a file failed: a body too large for one page in plain words, else the server's text. */
+/** Why a call failed: a body too large for one page in plain words, the hourly limit with its wait (review m11), else the server's text. */
 function reasonOf(e: unknown, m: Messages): string {
-  const code = (e as { code?: unknown } | null)?.code;
-  return code === 'page_content_full' || code === 'content_too_large' ? m.importer.tooLargeForPage : errorText(e, m);
+  const { code, retryAfter } = (e ?? {}) as { code?: unknown; retryAfter?: unknown };
+  if (code === 'page_content_full' || code === 'content_too_large') return m.importer.tooLargeForPage;
+  if (code === 'import_limited' && typeof retryAfter === 'number') return m.importer.limited(Math.max(1, Math.ceil(retryAfter / 60)));
+  return errorText(e, m);
+}
+
+/** Trashes a half-made page or database; a failure is reported, never swallowed (review m4). */
+async function trashOrReport(deps: ImportDeps, id: string, name: string, problems: string[]): Promise<void> {
+  try {
+    await deps.trash(id);
+  } catch {
+    problems.push(deps.m.importer.trashFailed(name));
+  }
 }
 
 async function* importMarkdown(files: File[], target: ParentRef, deps: ImportDeps): AsyncGenerator<ImportProgress, ImportResult> {
@@ -113,7 +129,7 @@ async function* importMarkdown(files: File[], target: ParentRef, deps: ImportDep
   for (const f of files) {
     const text = await deps.readText(f);
     const md = isText(f.name) ? textToMarkdown(text) : text;
-    docs.push({ name: f.name, parts: md === '' ? [] : splitMarkdown(md, deps.partChars ?? PART_CHARS) });
+    docs.push({ name: f.name, parts: importMarkdownParts(md, deps.partChars ?? PART_CHARS) });
   }
   const total = docs.reduce((n, d) => n + 1 + d.parts.length, 0);
   const problems: string[] = [];
@@ -132,7 +148,7 @@ async function* importMarkdown(files: File[], target: ParentRef, deps: ImportDep
         yield { done: ++done, total };
         for (const part of doc.parts) {
           if (deps.cancelled()) {
-            await deps.trash(page).catch(() => undefined);
+            await trashOrReport(deps, page, titleOf(doc.name), problems);
             return { created, problems, cancelled: true };
           }
           await deps.appendMarkdown(page, part);
@@ -141,8 +157,8 @@ async function* importMarkdown(files: File[], target: ParentRef, deps: ImportDep
         }
         created++;
       } catch (e) {
-        if (page) await deps.trash(page).catch(() => undefined);
         problems.push(m.importer.fileProblem(doc.name, reasonOf(e, m)));
+        if (page) await trashOrReport(deps, page, titleOf(doc.name), problems);
         done += left;
         yield { done, total };
       }
@@ -177,8 +193,10 @@ export function cellChunks(columns: (string | null)[], rows: string[][]): string
 
 async function* importCsv(job: Exclude<ImportJob, { kind: 'markdown' }>, target: ParentRef, deps: ImportDeps): AsyncGenerator<ImportProgress, ImportResult> {
   const { m } = deps;
-  const { header, rows } = readCsv(await deps.readText(job.file));
+  if (job.file.size > CSV_IMPORT_MAX_BYTES) throw new ImportRefused(m.importer.fileTooLarge(CSV_IMPORT_MAX_BYTES / 1024));
+  const { header, rows, lines, wide } = readCsv(await deps.readText(job.file));
   if (header.length === 0) throw new ImportRefused(m.importer.noHeader);
+  if (rows.length === 0) throw new ImportRefused(m.importer.noRows);
   if (rows.length > CSV_IMPORT_MAX_ROWS || header.length > CSV_IMPORT_MAX_COLUMNS) throw new ImportRefused(m.importer.csvTooLarge(CSV_IMPORT_MAX_ROWS, CSV_IMPORT_MAX_COLUMNS));
   const plan = job.kind === 'csv_new' ? csvImportPlan(header, null, { title: m.database.defaultTitle, column: m.database.inline.column }) : null;
   if (job.kind === 'csv_merge' && job.columns.length !== header.length) throw new Error(m.unexpected);
@@ -188,14 +206,15 @@ async function* importCsv(job: Exclude<ImportJob, { kind: 'markdown' }>, target:
   const chunks = cellChunks(sizing, rows);
   const writes = rows.length * IMPORT_ROWS_WRITTEN_PER_ROW;
   if (writes > DAILY_ROWS_WRITTEN / 10 && !(await deps.confirm(m.importer.quota(rows.length, Math.round((writes / DAILY_ROWS_WRITTEN) * 100))))) {
-    return { created: 0, problems: [] };
+    return { created: 0, problems: [], declined: true };
   }
-  const problems: string[] = [];
+  // Rows with more cells than the header lose the extra ones: said, not silent (review m1).
+  const problems: string[] = wide.map((k) => m.importer.wideRow(lines[k]!));
   let created = 0;
-  /** The server's problems of the call that began at row `start`, as file lines (the header is line 1). */
+  /** The server's problems of the call that began at row `start`, at the file line each row starts on (review m5). */
   const note = (start: number, list: ImportProblem[]) => {
     for (const p of list) {
-      const line = start + p.row + 2;
+      const line = lines[start + p.row] ?? start + p.row + 2;
       const column = header[p.column] ?? '';
       problems.push(p.code === 'cut' ? m.importer.cellCut(line, column) : m.importer.cellProblem(line, column));
     }
@@ -214,7 +233,7 @@ async function* importCsv(job: Exclude<ImportJob, { kind: 'markdown' }>, target:
           note(start, r.problems);
         } catch (e) {
           // The rows already added stay (a merge never takes rows back): say why it stopped.
-          problems.push(errorText(e, m));
+          problems.push(reasonOf(e, m));
           return { created, problems };
         }
         start += chunk.length;
@@ -237,15 +256,16 @@ async function* importCsv(job: Exclude<ImportJob, { kind: 'markdown' }>, target:
       title_name: columns[0]!.name,
       properties: columns.slice(1, 1 + CREATE_PROPERTIES).map((c) => ({ name: c.name, type: 'rich_text' as const })),
     });
+    const title = titleOf(job.file.name);
     const gone = async (): Promise<ImportResult> => {
-      await deps.trash(made.id).catch(() => undefined);
+      await trashOrReport(deps, made.id, title, problems);
       return { created: 0, problems, cancelled: true };
     };
     try {
       yield { done: ++done, total };
       let schema = made.schema;
-      // A new database starts at schema_version 0.
-      let version = 0;
+      // The first schema call is built on the new database's own schema_version (review m7).
+      let version = schemaCalls.length ? await deps.schemaVersion(made.id) : 0;
       for (const ops of schemaCalls) {
         if (deps.cancelled()) return await gone();
         const r = await deps.patchSchema(made.id, ops, version);
@@ -267,8 +287,10 @@ async function* importCsv(job: Exclude<ImportJob, { kind: 'markdown' }>, target:
       }
       return { created, problems };
     } catch (e) {
-      await deps.trash(made.id).catch(() => undefined);
-      throw e;
+      // The new database goes; the reason in the reader's words, and a failed trash said too.
+      const after: string[] = [];
+      await trashOrReport(deps, made.id, title, after);
+      throw new ImportRefused([reasonOf(e, m), ...after].join(' '));
     }
   } finally {
     release();
