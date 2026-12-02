@@ -1,7 +1,8 @@
 name: UI sweep (full)
 # The app-wide UI sweep's full matrix: every screen × light/dark × tr/en ×
 # 1280×800, 1440×900, 1920×1080 (e2e/sweep). CI runs the reduced matrix on
-# every push; this runs all of it nightly and on demand.
+# every push; this runs all of it nightly and on demand, in 6 shards like CI's
+# (every cell, every 6th screen: SWEEP_SLICE), merged into one summary page.
 on:
   schedule:
     - cron: '30 2 * * *'
@@ -9,9 +10,14 @@ on:
 permissions:
   contents: read
 jobs:
-  sweep:
+  sweep-shard:
+    name: sweep (${{ matrix.slice }}/6)
     runs-on: ubuntu-latest
-    timeout-minutes: 120
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        slice: [1, 2, 3, 4, 5, 6]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -23,6 +29,43 @@ jobs:
       - run: npm run sweep
         env:
           SWEEP_MATRIX: full
+          SWEEP_SLICE: ${{ matrix.slice }}/6
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: ui-sweep-full-${{ matrix.slice }}
+          path: |
+            e2e/.sweep/index.html
+            e2e/.sweep/failures
+            e2e/.sweep/results
+            e2e/.results-sweep
+          retention-days: 7
+  # One summary page of every screen and cell from all shards (merge.spec.ts proves they swept each exactly
+  # once); it passes only when every shard passed.
+  sweep:
+    needs: sweep-shard
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+      - run: npm ci
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: ui-sweep-full-*
+          path: sweep-parts
+      - name: Merge the shards' results into one summary
+        run: |
+          mkdir -p e2e/.sweep/results e2e/.sweep/shots
+          find sweep-parts -path '*/results/*.json' -exec cp {} e2e/.sweep/results/ \;
+          find sweep-parts -path '*/failures/*' -type f -exec cp {} e2e/.sweep/shots/ \;
+          npm run sweep
+        env:
+          SWEEP_MATRIX: full
+          SWEEP_MERGE: '1'
       # The summary page (pass/fail per screen, cell and check), the failing screenshots and the raw results.
       - uses: actions/upload-artifact@v4
         if: always()
@@ -33,3 +76,10 @@ jobs:
             e2e/.sweep/failures
             e2e/.sweep/results
           retention-days: 7
+      - name: Every sweep shard passed
+        if: always()
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: |
+          echo "$NEEDS" | jq -r 'to_entries[] | "\(.key): \(.value.result)"'
+          echo "$NEEDS" | jq -e 'all(.[]; .result == "success")' > /dev/null

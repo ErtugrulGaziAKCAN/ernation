@@ -20,8 +20,9 @@ export default function summary() {
     .flatMap((f) => JSON.parse(readFileSync(join(dir, f), 'utf8')) as ScreenResult[]);
   if (!results.length) return;
   mkdirSync(join(OUT, 'failures'), { recursive: true });
-  const started = Number(existsSync(join(OUT, 'started')) ? readFileSync(join(OUT, 'started'), 'utf8') : Date.now());
-  const minutes = ((Date.now() - started) / 60_000).toFixed(1);
+  // A merge of CI's shards (SWEEP_MERGE) has no start of its own: its page names no run time.
+  const started = existsSync(join(OUT, 'started')) ? Number(readFileSync(join(OUT, 'started'), 'utf8')) : null;
+  const minutes = started === null ? null : ((Date.now() - started) / 60_000).toFixed(1);
   const cells = CELLS.filter((c) => results.some((r) => r.cell === c.id));
   const screens = [...new Set(results.map((r) => r.screen))];
   const failing = results.filter((r) => r.findings.length);
@@ -72,10 +73,10 @@ td.bad{background:var(--bad-bg)}.who,.ms{color:var(--muted);font-weight:400;font
 details{margin-top:4px;font-size:12px}ul{margin:4px 0;padding-left:16px}li{word-break:break-word}.notes{font-weight:400}
 </style></head><body>
 <h1>ErNation UI sweep</h1>
-<p class="sum">${screens.length} screens × ${cells.length} cells = ${results.length} screenshots · ${failing.length ? `<b>${failing.length} failing</b>` : 'all passing'} · ${minutes} min · checks: ${CHECKS.join(', ')}</p>
+<p class="sum">${screens.length} screens × ${cells.length} cells = ${results.length} screenshots · ${failing.length ? `<b>${failing.length} failing</b>` : 'all passing'} · ${minutes === null ? 'merged from the CI shards' : `${minutes} min`} · checks: ${CHECKS.join(', ')}</p>
 <div class="wrap"><table><thead><tr><th>screen</th>${cells.map((c) => `<th>${esc(c.id)}</th>`).join('')}</tr></thead><tbody>
 ${rows}
 </tbody></table></div></body></html>`;
   writeFileSync(join(OUT, 'index.html'), html);
-  console.log(`sweep summary: ${join(OUT, 'index.html')} (${screens.length} screens × ${cells.length} cells, ${failing.length} failing, ${minutes} min)`);
+  console.log(`sweep summary: ${join(OUT, 'index.html')} (${screens.length} screens × ${cells.length} cells, ${failing.length} failing${minutes === null ? '' : `, ${minutes} min`})`);
 }
