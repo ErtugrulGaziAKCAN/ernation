@@ -1,4 +1,4 @@
-import { cursorJson, isObj, parseSearchQuery, type SearchInput, type SearchSort } from '@ernation/shared';
+import { cursorJson, isObj, parseSearchQuery, SEARCH_KINDS, type SearchInput, type SearchKind, type SearchSort } from '@ernation/shared';
 import { myAclsSql, UUID } from '../acl/acl';
 import { fail } from '../auth/http';
 import type { AuthUser } from '../auth/session';
@@ -32,6 +32,11 @@ import { spaceVisibleSql } from '../pages/tree';
 //   reader's own tree (a hidden or trashed page stops the walk, P6-R62; at most SEARCH_SUBTREE_CAP
 //   pages, else `truncated`), each tested against FTS5 by rowid (no row counted), then sorted.
 //
+// `kinds` (Plan 7 Task 6) is a filter like the others: a `best` narrowed by it takes the filtered
+// path. Shapes: 'rest' (POST /api/search), 'mcp' (the MCP tool; `hit` and `snippet` unless
+// title_only) and 'v1' (the columns /v1/search builds Notion's page and data source objects from,
+// v1ItemSql). `listRecent` is /v1/search's empty query: the visible pages by edit time.
+//
 // Bodies are indexed without page-reference labels (F1), and a page's body is searched only once
 // it was written so (0022 cleared every `search_body`; the backfill or the room's next copy writes
 // it, P6-R63). D1 builds each result's JSON; the Worker joins the rows' strings (F16).
@@ -53,7 +58,7 @@ const SNIPPET_CHARS = 180;
 const SNIPPET_BEFORE = 60;
 const MAX_CURSOR_CHARS = 200;
 
-type Shape = 'rest' | 'mcp';
+type Shape = 'rest' | 'mcp' | 'v1';
 /** `best`: the phase and the id of the last page returned or read (never a rowid); date sorts: an offset. */
 type Cursor = { p: 1 | 2; id: string } | { o: number };
 
@@ -64,6 +69,42 @@ type Cursor = { p: 1 | 2; id: string } | { o: number };
  */
 export function notTemplate(p: string): string {
   return `${p}.template = 0 AND ${p}.under_template = 0`;
+}
+
+/**
+ * The page row aliased `a` is live and the reader's (`my_acl` in scope), with its template rule.
+ * `walk`: inside a recursive walk, where `+` keeps SQLite on the walk's own lookups, not
+ * idx_pages_trashed (P4-R83 I2).
+ */
+function liveVisibleSql(a: string, walk = false): string {
+  return [`${walk ? '+' : ''}${a}.trashed_at IS NULL`, `${a}.acl_id IN (SELECT acl_id FROM my_acl)`, notTemplate(a)].join(' AND ');
+}
+
+/**
+ * The 'v1' item of the page row aliased `p` (`my_acl` in scope): what /v1/search needs for Notion's
+ * page or data source object (v1/search.ts). `parent_id` only when the reader sees the parent (else
+ * null: a workspace parent, P7-R12/F5); a row's title property name only then too; a database's
+ * schema and the schemas of the databases its relations point at that the reader can see (`related`;
+ * a hidden one is left out, so its relations are masked).
+ */
+export function v1ItemSql(): string {
+  const parent = `(SELECT pp.id FROM pages pp WHERE p.parent_kind IN ('page', 'database') AND pp.id = p.parent_id AND ${liveVisibleSql('pp')})`;
+  return `json_object('id', p.id, 'kind', p.kind, 'title', p.title, 'icon', p.icon, 'cover', p.cover, 'locked', p.locked,
+    'parent_kind', p.parent_kind, 'parent_id', ${parent},
+    'created_at', p.created_at, 'created_by', p.created_by, 'edited_at', p.edited_at, 'edited_by', p.edited_by,
+    'title_name', CASE WHEN p.kind = 'row' AND ${parent} IS NOT NULL THEN (SELECT j.value ->> '$.name' FROM databases d, json_each(d.schema, '$.properties') j
+      WHERE d.page_id = p.parent_id AND j.value ->> '$.type' = 'title' LIMIT 1) END,
+    'schema', CASE WHEN p.kind = 'database' THEN (SELECT json(d.schema) FROM databases d WHERE d.page_id = p.id) END,
+    'related', CASE WHEN p.kind = 'database' THEN (SELECT json_group_object(r.id, json(r.schema)) FROM (
+      SELECT DISTINCT t.page_id AS id, t.schema AS schema FROM databases y, json_each(y.schema, '$.properties') x
+        JOIN databases t ON t.page_id = x.value ->> '$.config.target' JOIN pages tp ON tp.id = t.page_id
+      WHERE y.page_id = p.id AND x.value ->> '$.type' = 'relation' AND t.page_id <> p.id AND ${liveVisibleSql('tp')}) r) END)`;
+}
+
+/** `kinds` as a list to filter by, or null when it filters nothing (absent, empty, or every kind). */
+function kindsOf(kinds: readonly SearchKind[] | undefined): SearchKind[] | null {
+  const set = SEARCH_KINDS.filter((k) => kinds?.includes(k));
+  return set.length === 0 || set.length === SEARCH_KINDS.length ? null : set;
 }
 
 /**
@@ -93,7 +134,7 @@ function expressions(terms: string[], phrases: string[]) {
 /** The reader's ACLs as an FTS5 clause, from `my_acl` (the token migration 0022 indexes: ':' and '-' dropped). */
 const ACL_CLAUSE = `(SELECT '{search_acl} : (' || group_concat('"' || replace(replace(acl_id, ':', ''), '-', '') || '"', ' OR ') || ')' FROM my_acl)`;
 
-export function encodeSearchCursor(c: Cursor): string {
+export function encodeSearchCursor(c: Cursor | RecentCursor): string {
   let bin = '';
   for (const b of new TextEncoder().encode(JSON.stringify(c))) bin += String.fromCharCode(b);
   return btoa(bin).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
@@ -153,18 +194,19 @@ export async function searchPages(db: D1Database, me: AuthUser, input: SearchInp
   const x = expressions(parsed.terms, parsed.phrases);
   const titleOnly = input.title_only === true;
   const within = (input.in?.length ?? 0) > 0;
-  const filtered = !!(input.created_by?.length || input.teamspaces?.length || input.date);
+  const kinds = kindsOf(input.kinds);
+  const filtered = !!(input.created_by?.length || input.teamspaces?.length || input.date || kinds);
   const anchors = [...parsed.terms, ...parsed.phrases];
 
   /**
    * The page row aliased `a` is live and the reader's (with its template rule). `walk`: inside a
    * recursive walk, where `+` keeps SQLite on the walk's own lookups, not idx_pages_trashed (P4-R83 I2).
    */
-  const visibleSql = (a: string, walk = false) =>
-    [`${walk ? '+' : ''}${a}.trashed_at IS NULL`, `${a}.acl_id IN (SELECT acl_id FROM my_acl)`, notTemplate(a)].join(' AND ');
+  const visibleSql = liveVisibleSql;
   /** The filters over columns named by `col` (a page row, or the `in` walk's copy of them). */
-  const filtersSql = (q: Params, col: (name: 'created_by' | 'space_kind' | 'space_id' | 'edited_at' | 'created_at') => string) => {
+  const filtersSql = (q: Params, col: (name: 'created_by' | 'space_kind' | 'space_id' | 'edited_at' | 'created_at' | 'kind') => string) => {
     const conds: string[] = [];
+    if (kinds) conds.push(`${col('kind')} IN (SELECT value FROM json_each(${q.p(JSON.stringify(kinds))}))`);
     if (input.created_by?.length) conds.push(`${col('created_by')} IN (SELECT value FROM json_each(${q.p(JSON.stringify(input.created_by))}))`);
     if (input.teamspaces?.length) conds.push(`${col('space_kind')} = 'teamspace' AND ${col('space_id')} IN (SELECT value FROM json_each(${q.p(JSON.stringify(input.teamspaces))}))`);
     if (input.date) {
@@ -185,17 +227,34 @@ export async function searchPages(db: D1Database, me: AuthUser, input: SearchInp
       : `WITH RECURSIVE my_acl AS MATERIALIZED (SELECT a.value ->> '$[0]' AS acl_id, a.value ->> '$[1]' AS r FROM json_each(${q.p(acls)}) a)`;
   /** A visible FTS5 match of `expr` (the reader's ACLs ANDed in). */
   const visibleMatch = (q: Params, expr: string) => `'(' || ${q.p(expr)} || ') AND ' || ${ACL_CLAUSE}`;
-  /** The rowid of the cursor's page when the reader still sees it (else none: an unknown and a hidden id read the same). */
-  const cursorRid = (q: Params, id: string) => `(SELECT cr.rid FROM pages cr WHERE cr.id = ${q.p(id)} AND cr.acl_id IN (SELECT acl_id FROM my_acl))`;
+  /**
+   * The rowid of the cursor's page while it is a live page the reader sees, not template content (else
+   * none: an unknown, hidden, trashed or template id reads the same; review F5, P7-R68).
+   */
+  const cursorRid = (q: Params, id: string) => `(SELECT cr.rid FROM pages cr WHERE cr.id = ${q.p(id)} AND ${liveVisibleSql('cr')})`;
 
   /** A result's JSON over the page row aliased p; for 'rest' its hit column, snippet and visible parent (F3). */
   const result = (q: Params, hit: string) => {
+    if (shape === 'v1') return v1ItemSql();
     if (shape === 'mcp') {
-      return `json_object('id', p.id, 'title', p.title, 'icon', p.icon, 'kind', p.kind,
+      // Title-only answers keep the tool's first shape (no hit, no snippet).
+      const found = titleOnly ? '' : `, 'hit', h.hit, 'snippet', ${snippetSql(q)}`;
+      const obj = `json_object('id', p.id, 'title', p.title, 'icon', p.icon, 'kind', p.kind,
         'level', (CASE (SELECT a.r FROM my_acl a WHERE a.acl_id = p.acl_id)
           WHEN 5 THEN 'full' WHEN 4 THEN 'edit' WHEN 3 THEN 'edit_content' WHEN 2 THEN 'comment' ELSE 'view' END),
-        'url', ${q.p(origin)} || '/p/' || p.id)`;
+        'url', ${q.p(origin)} || '/p/' || p.id${found})`;
+      return titleOnly ? obj : `(SELECT ${obj} FROM (SELECT ${hit} AS hit) h)`;
     }
+    return `(SELECT json_object('id', p.id, 'title', p.title, 'icon', p.icon, 'kind', p.kind,
+        'parent', (SELECT json_object('id', pp.id, 'title', pp.title, 'kind', pp.kind) FROM pages pp
+          WHERE p.parent_kind IN ('page', 'database') AND pp.id = p.parent_id AND ${visibleSql('pp')}),
+        'space_kind', p.space_kind, 'space_id', CASE WHEN ${spaceVisibleSql('p', q.p(me.id))} THEN p.space_id END,
+        'hit', h.hit, 'snippet', ${snippetSql(q)},
+        'created_at', p.created_at, 'created_by', p.created_by, 'edited_at', p.edited_at)
+      FROM (SELECT ${hit} AS hit) h)`;
+  };
+  /** A body hit's snippet over the page row aliased p and the hit aliased h.hit (null for other hits). */
+  const snippetSql = (q: Params) => {
     // Where the snippet starts: the first word found in the body as written (lower-cased; a CJK word
     // recomposed), else its place in the folded copy (the same length for Turkish and Latin). SQLite's
     // lower() folds ASCII only, on purpose: an upper-case Turkish or other non-ASCII word is not found
@@ -205,13 +264,7 @@ export async function searchPages(db: D1Database, me: AuthUser, input: SearchInp
     const at = `COALESCE(
         (SELECT MIN(instr(lower(p.content_text), t.value)) FROM json_each(${shown}) t WHERE instr(lower(p.content_text), t.value) > 0),
         (SELECT MIN(instr(p.search_body, t.value)) FROM json_each(${folded}) t WHERE instr(p.search_body, t.value) > 0), 1)`;
-    return `(SELECT json_object('id', p.id, 'title', p.title, 'icon', p.icon, 'kind', p.kind,
-        'parent', (SELECT json_object('id', pp.id, 'title', pp.title, 'kind', pp.kind) FROM pages pp
-          WHERE p.parent_kind IN ('page', 'database') AND pp.id = p.parent_id AND ${visibleSql('pp')}),
-        'space_kind', p.space_kind, 'space_id', CASE WHEN ${spaceVisibleSql('p', q.p(me.id))} THEN p.space_id END,
-        'hit', h.hit, 'snippet', CASE WHEN h.hit = 'body' THEN substr(p.content_text, max(1, ${at} - ${SNIPPET_BEFORE}), ${SNIPPET_CHARS}) END,
-        'created_at', p.created_at, 'created_by', p.created_by, 'edited_at', p.edited_at)
-      FROM (SELECT ${hit} AS hit) h)`;
+    return `CASE WHEN h.hit = 'body' THEN substr(p.content_text, max(1, ${at} - ${SNIPPET_BEFORE}), ${SNIPPET_CHARS}) END`;
   };
   /** Whether the page row aliased p matches `expr` (an FTS5 lookup by rowid: D1 counts no row for it). */
   const has = (q: Params, expr: string) => `EXISTS (SELECT 1 FROM pages_fts m WHERE m.pages_fts MATCH ${q.p(expr)} AND m.rowid = p.rid)`;
@@ -372,4 +425,63 @@ export async function searchPages(db: D1Database, me: AuthUser, input: SearchInp
   if (picked.length === 0 && lowest === null) return answer([], null, false);
   const built = await build(acls, picked.map((r) => ({ ph: 0, rid: r.rid })), lowest === null ? undefined : { expr: expr!, below: lowest });
   return answer(built.items, next, built.truncated);
+}
+
+/** listRecent's cursor: the edit time and id of the last page returned. */
+type RecentCursor = { e: number; id: string };
+
+function decodeRecentCursor(raw: string | undefined): RecentCursor | null {
+  if (raw === undefined) return null;
+  if (raw.length > MAX_CURSOR_CHARS || !/^[A-Za-z0-9_-]+$/.test(raw)) fail(400, 'invalid_cursor');
+  const c = cursorJson(raw);
+  if (isObj(c) && Number.isSafeInteger(c.e) && typeof c.id === 'string' && UUID.test(c.id) && Object.keys(c).length === 2) return { e: c.e as number, id: c.id };
+  return fail(400, 'invalid_cursor');
+}
+
+export type RecentInput = { kinds?: SearchKind[]; limit: number; cursor?: string; direction?: 'descending' | 'ascending' };
+
+/**
+ * The pages and databases `me` can see by `edited_at` (newest first, or oldest with `direction:
+ * 'ascending'`; then id), of `kinds` only, never database rows (read through their data source's
+ * query; P7-R80's index leaves them out to spare their writes): /v1/search's empty query. JSON text
+ * `{ results: [v1 items], next_cursor }` (v1ItemSql). One D1 call. Visibility is the tree's: the
+ * reader's ACLs (`my_acl`); a hidden page is never read. Paged by a keyset cursor over
+ * (edited_at, id) backed by pages_recent (0031, P7-R80): every page of results costs the same, about
+ * limit + 1 index entries per ACL and kind, not the number of visible pages. Trashed pages, templates
+ * and the pages under them are not in that index, so never listed.
+ */
+export async function listRecent(db: D1Database, me: AuthUser, input: RecentInput): Promise<string> {
+  // Pages and databases only: rows are not in pages_recent (0031), and are read through their data source.
+  const kinds = (kindsOf(input.kinds) ?? [...SEARCH_KINDS]).filter((k) => k !== 'row');
+  if (kinds.length === 0) return '{"results":[],"next_cursor":null}';
+  const limit = Math.max(1, Math.min(SEARCH_MAX_LIMIT, Math.trunc(input.limit)));
+  const cursor = decodeRecentCursor(input.cursor);
+  const asc = input.direction === 'ascending';
+  const q = new Params();
+  const dir = asc ? 'ASC' : 'DESC';
+  const after = cursor ? ` AND (x.edited_at, x.id) ${asc ? '>' : '<'} (${q.p(cursor.e)}, ${q.p(cursor.id)})` : '';
+  const n = q.p(limit + 1);
+  // Per ACL of the reader and per kind, the newest (or oldest) limit + 1 pages after the cursor: one
+  // seek in pages_recent each (covering: no page row is read), gathered as JSON and merged here. A
+  // page read costs at most limit + 1 index entries per ACL and kind, whatever the page number
+  // (P7-R80), then the reader's ACLs and the pages answered.
+  const rows = (
+    await db.prepare(
+      `WITH RECURSIVE my_acl AS MATERIALIZED (${myAclsSql(q.p(me.id))}),
+       kinds(k) AS MATERIALIZED (SELECT value FROM json_each(${q.p(JSON.stringify(kinds))})),
+       cand AS (
+         SELECT j.value ->> '$[0]' AS e, j.value ->> '$[1]' AS id FROM my_acl a CROSS JOIN kinds k CROSS JOIN json_each((
+           SELECT json_group_array(json_array(x.edited_at, x.id)) FROM (
+             SELECT x.edited_at, x.id FROM pages x INDEXED BY pages_recent
+             WHERE x.acl_id = a.acl_id AND x.kind = k.k AND x.kind <> 'row' AND x.trashed_at IS NULL AND x.template = 0 AND x.under_template = 0${after}
+             ORDER BY x.edited_at ${dir}, x.id ${dir} LIMIT ${n}) x)) j),
+       pick AS MATERIALIZED (SELECT id, e FROM cand ORDER BY e ${dir}, id ${dir} LIMIT ${n})
+       SELECT pick.id AS id, pick.e AS e, ${v1ItemSql()} AS j
+       FROM pick CROSS JOIN pages p ON p.id = pick.id ORDER BY pick.e ${dir}, pick.id ${dir}`,
+    ).bind(...q.values).all<{ id: string; e: number; j: string }>()
+  ).results;
+  const shown = rows.slice(0, limit);
+  const last = shown[shown.length - 1];
+  const next = rows.length > limit && last ? encodeSearchCursor({ e: last.e, id: last.id }) : null;
+  return `{"results":[${shown.map((r) => r.j).join(',')}],"next_cursor":${next ? JSON.stringify(next) : 'null'}}`;
 }

@@ -4,6 +4,7 @@ import { sha256Hex } from '../auth/crypto';
 import { fail } from '../auth/http';
 import { bearerToken, OAUTH_BEARER, requireCapability, userFromTokenHash, type AuthUser } from '../auth/session';
 import type { AppEnv } from '../env';
+import { apiCapabilityRow } from './api-capability';
 import { NOTION_VERSION, V1_HEADERS } from './errors';
 
 // The /v1 door (Plan 7 Task 1, spec §7): the Notion-shaped REST API takes only an integration
@@ -63,4 +64,17 @@ export function v1User(c: Context<AppEnv>, capability: Capability | null): AuthU
 /** A JSON answer whose text D1 or a Durable Object built: passed through without a parse. */
 export function v1Json(c: Context<AppEnv>, text: string, status: 200 | 201 = 200): Response {
   return c.body(text, status, { 'content-type': 'application/json; charset=UTF-8' });
+}
+
+/**
+ * The caller the door let in, holding every capability its route's row in the capability table
+ * names (api-capability.ts; Plan 7 Task 6 onward). A /v1 route without a row is a 500: a route
+ * never runs on a default.
+ */
+export function v1Caller(c: Context<AppEnv>): AuthUser {
+  const me = v1User(c, null);
+  const row = apiCapabilityRow(c.req.method, c.req.path);
+  if (!row) throw new Error(`no capability row for ${c.req.method} ${c.req.routePath}`);
+  for (const cap of row.caps) requireCapability(me, cap);
+  return me;
 }

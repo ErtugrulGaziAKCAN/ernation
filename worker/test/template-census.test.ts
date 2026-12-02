@@ -20,6 +20,8 @@ let ts = '';
 let token = '';
 /** The template row, a sub-page of it, an inline database under it and that database's row. */
 const tc = { template: '', sub: '', inner: '', row: '' };
+/** A discussion on the template page and its first comment (Plan 7 Task 6's comment surfaces name them by id). */
+const tcc = { thread: '', comment: '' };
 /** An ordinary page the owner may write: moves into template content start here. */
 let plain = '';
 /** An ordinary database the owner may write: rows/read and row moves name template content through it. */
@@ -52,7 +54,7 @@ async function tool(name: string, args: Record<string, unknown>): Promise<Answer
 }
 
 /** A surface naming one id: asked with each piece of template content, it must answer as for a missing id. */
-type ById = { byId: (id: string) => Promise<Answer & { text: string }>; ids?: (keyof typeof tc)[] };
+type ById = { byId: (id: string) => Promise<Answer & { text: string }>; ids?: (keyof typeof tc)[]; other?: keyof typeof tcc };
 /** A surface that lists: its answer must name no template content. */
 type Listing = { lists: () => Promise<{ text: string }> };
 type Case = ById | Listing;
@@ -89,6 +91,19 @@ const V1: Record<string, Case[]> = {
     { byId: (id) => rest('POST', `/v1/pages/${plain}/move`, { parent: { data_source_id: id } }) },
   ],
   'GET /pages/:id/markdown': [{ byId: (id) => rest('GET', `/v1/pages/${id}/markdown`) }],
+  // Plan 7 Task 6: search and comments.
+  'POST /search': [
+    { lists: () => rest('POST', '/v1/search', { query: 'Şablon' }) },
+    { lists: () => rest('POST', '/v1/search', {}) },
+    { lists: () => rest('POST', '/v1/search', { filter: { property: 'object', value: 'data_source' } }) },
+  ],
+  'GET /comments': [{ byId: (id) => rest('GET', `/v1/comments?block_id=${id}`) }],
+  'POST /comments': [
+    { byId: (id) => rest('POST', '/v1/comments', { parent: { page_id: id }, rich_text: [{ type: 'text', text: { content: 'Ajan' } }] }) },
+    { byId: (id) => rest('POST', '/v1/comments', { discussion_id: id, rich_text: [{ type: 'text', text: { content: 'Ajan' } }] }), other: 'thread' },
+  ],
+  'PATCH /comments/:id': [{ byId: (id) => rest('PATCH', `/v1/comments/${id}`, { rich_text: [{ type: 'text', text: { content: 'Ajan' } }] }), other: 'comment' }],
+  'DELETE /comments/:id': [{ byId: (id) => rest('DELETE', `/v1/comments/${id}`), other: 'comment' }],
   'PATCH /pages/:id/markdown': [
     { byId: (id) => rest('PATCH', `/v1/pages/${id}/markdown`, { type: 'insert_content', insert_content: { content: 'ajan' } }) },
     { byId: (id) => rest('PATCH', `/v1/pages/${id}/markdown`, { type: 'replace_content', replace_content: { new_str: 'ajan' } }) },
@@ -147,6 +162,19 @@ const API: Record<string, Case[]> = {
   'POST /api/databases/:id/rows/from-template': [{ byId: (id) => rest('POST', `/api/databases/${id}/rows/from-template`, { template: 'none' }) }],
   'POST /api/databases/:id/rows/import': [{ byId: (id) => rest('POST', `/api/databases/${id}/rows/import`, { rows: [{ title: 'Ajan' }] }) }],
   'POST /api/databases/:id/forms/:viewId/responses': [{ byId: (id) => rest('POST', `/api/databases/${id}/forms/${crypto.randomUUID()}/responses`, { answers: {} }) }],
+  // Plan 6 / Plan 7 Task 6: backlinks, search, threads (open to tokens with insert_comments) and the Inbox.
+  'GET /api/pages/:id/backlinks': [{ byId: (id) => rest('GET', `/api/pages/${id}/backlinks`) }, { lists: () => rest('GET', `/api/pages/${plain}/backlinks`) }],
+  'POST /api/search': [{ lists: () => rest('POST', '/api/search', { q: 'Şablon' }) }, { lists: () => rest('POST', '/api/search', { q: 'Şablon alt sayfası' }) }],
+  'GET /api/inbox': [{ lists: () => rest('GET', '/api/inbox') }],
+  'POST /api/pages/:id/threads': [{ byId: (id) => rest('POST', `/api/pages/${id}/threads`, { initialComment: { body: [{ type: 'paragraph', content: [{ type: 'text', text: 'Ajan', styles: {} }] }] }, metadata: { anchor: 'page' } }) }],
+  'GET /api/pages/:id/threads/:t': [
+    { byId: (id) => rest('GET', `/api/pages/${id}/threads/${crypto.randomUUID()}`) },
+    { byId: (id) => rest('GET', `/api/pages/${tc.template}/threads/${id}`), other: 'thread' },
+  ],
+  'POST /api/pages/:id/threads/:t/comments': [
+    { byId: (id) => rest('POST', `/api/pages/${tc.template}/threads/${id}/comments`, { comment: { body: [{ type: 'paragraph', content: [{ type: 'text', text: 'Ajan', styles: {} }] }] } }), other: 'thread' },
+  ],
+  'DELETE /api/pages/:id/threads/:t': [{ byId: (id) => rest('DELETE', `/api/pages/${tc.template}/threads/${id}`), other: 'thread' }],
   'POST /api/linked-views': [{ byId: (id) => rest('POST', '/api/linked-views', { host: plain, block: crypto.randomUUID(), database: id }) }],
 };
 
@@ -156,7 +184,7 @@ const API: Record<string, Case[]> = {
  */
 const DO_ROUTES: Record<string, string[] | string> = {
   fetch: 'GET /api/databases/:id/live: a WebSocket, behind pageAccess (the central guard) before the DO',
-  webSocketMessage: 'the live socket', webSocketClose: 'the live socket', alarm: 'no caller', startBackfill: 'no caller', backfill: 'no caller',
+  webSocketMessage: 'the live socket', webSocketClose: 'the live socket', alarm: 'no caller', startBackfill: 'no caller', backfill: 'no caller', kickBackfill: 'no caller',
   ensure: 'internal', touched: 'a notice after a write the Worker checked', purgedRows: 'the purge of a page the Worker checked',
   updateSchema: ['PATCH /api/databases/:id/schema'],
   updateViews: ['PATCH /api/databases/:id/views'],
@@ -190,12 +218,12 @@ const DO_ROUTES: Record<string, string[] | string> = {
 const DO_PRIVATE = new Set([
   'lock', 'lockFor', 'importRefusal', 'formRefusal', 'noteForm', 'duplicateRefusal', 'noteDuplicate', 'countingCtx', 'recomputeAfter', 'rowsCtx',
   'dependantTypes', 'announce', 'noteWrites', 'schedule', 'markPending', 'rearmPending', 'backfillStep', 'snapshotsDue', 'copyOpts', 'afterWrite',
-  'afterBypass', 'runCleanup',
+  'afterBypass', 'runCleanup', 'scheduleNow',
 ]);
 
 const MCP: Record<string, Case[]> = {
   search: [{ lists: () => tool('search', { query: 'Şablon' }) }],
-  fetch: [{ byId: (id) => tool('fetch', { id }) }],
+  fetch: [{ byId: (id) => tool('fetch', { id }) }, { lists: () => tool('fetch', { id: plain }) }],
   'create-pages': [
     { byId: (id) => tool('create-pages', { parent: { type: 'page', id }, pages: [{ title: 'Ajan' }] }) },
     { byId: (id) => tool('create-pages', { parent: { type: 'database', id }, pages: [{ title: 'Ajan' }] }) },
@@ -218,6 +246,15 @@ const MCP: Record<string, Case[]> = {
   'create-database': [{ byId: (id) => tool('create-database', { parent: { type: 'page', id }, title: 'Ajan' }) }],
   'update-database': [{ byId: (id) => tool('update-database', { id, title: 'Ajan', changes: [] }) }],
   'duplicate-page': [{ byId: (id) => tool('duplicate-page', { id }) }],
+  'create-comment': [
+    { byId: (id) => tool('create-comment', { page: id, markdown: 'Ajan' }) },
+    { byId: (id) => tool('create-comment', { page: plain, discussion: id, markdown: 'Ajan' }), other: 'thread' },
+  ],
+  'get-comments': [{ byId: (id) => tool('get-comments', { page: id, include_resolved: true }) }],
+  'update-comment': [{ byId: (id) => tool('update-comment', { comment: id, markdown: 'Ajan' }), other: 'comment' }],
+  'delete-comment': [{ byId: (id) => tool('delete-comment', { comment: id }), other: 'comment' }],
+  'set-discussion-resolved': [{ byId: (id) => tool('set-discussion-resolved', { discussion: id, resolved: true }), other: 'thread' }],
+  'set-comment-reaction': [{ byId: (id) => tool('set-comment-reaction', { comment: id, emoji: '👍', on: true }), other: 'comment' }],
 };
 
 /** The template content's own columns and grants: nothing the census sends may change them. */
@@ -231,7 +268,10 @@ async function snapshot() {
   // The inline database's schema, views, layout and placement, and the linked views showing it (P7-R88: DO writes too).
   const dbs = await env.DB.prepare(`SELECT page_id, schema, views, layout, inline FROM databases WHERE page_id IN (SELECT value FROM json_each(?1)) ORDER BY page_id`).bind(JSON.stringify(ids)).all();
   const links = await env.DB.prepare(`SELECT COUNT(*) AS n FROM linked_views WHERE database_id IN (SELECT value FROM json_each(?1))`).bind(JSON.stringify(ids)).first('n');
-  return { pages: pages.results, grants, children, dbs: dbs.results, links };
+  // Plan 7 Task 6: the template content's discussions and comments (bodies, resolution, reactions, deletion).
+  const threads = await env.DB.prepare(`SELECT id, resolved_at, deleted_at, updated_at FROM comment_threads WHERE page_id IN (SELECT value FROM json_each(?1)) ORDER BY id`).bind(JSON.stringify(ids)).all();
+  const comments = await env.DB.prepare(`SELECT id, body, reactions, edited_at, deleted_at FROM comments WHERE page_id IN (SELECT value FROM json_each(?1)) ORDER BY id`).bind(JSON.stringify(ids)).all();
+  return { pages: pages.results, grants, children, dbs: dbs.results, links, threads: threads.results, comments: comments.results };
 }
 
 beforeAll(async () => {
@@ -256,6 +296,20 @@ beforeAll(async () => {
   const p = await send('POST', '/api/pages', owner, { parent: { kind: 'teamspace', id: ts }, title: 'Sıradan' });
   plain = ((await json(p)) as { page: { id: string } }).page.id;
   otherDb = (await newDb(owner, 'Sıradan tablo')).id;
+  // A discussion on the template page, written in the web session (template content takes comments there).
+  const th = await send('POST', `/api/pages/${tc.template}/threads`, owner, {
+    initialComment: { body: [{ type: 'paragraph', content: [{ type: 'text', text: 'Şablon yorumu', styles: {} }] }] }, metadata: { anchor: 'page' },
+  });
+  expect(th.status, await th.clone().text()).toBe(200);
+  const thread = (await json(th)) as { id: string; comments: { id: string }[] };
+  tcc.thread = thread.id;
+  tcc.comment = thread.comments[0]!.id;
+  // A page the owner sees that mentions template content: its backlinks must never list it (P7-R68).
+  const mentioner = await send('POST', '/api/pages', owner, { parent: { kind: 'teamspace', id: ts }, title: 'Şablona bağlanan' });
+  const mid = ((await json(mentioner)) as { page: { id: string } }).page.id;
+  expect((await send('PUT', `/api/pages/${mid}/content`, owner, { mode: 'replace', markdown: `<mention-page id="${tc.sub}">Alt</mention-page>` })).status).toBe(200);
+  // And a template sub-page that mentions the ordinary page: its backlinks must never list the sub-page.
+  expect((await send('PUT', `/api/pages/${tc.sub}/content`, owner, { mode: 'replace', markdown: `<mention-page id="${plain}">Sıradan</mention-page>` })).status).toBe(200);
 });
 
 describe('template census (P7-R68)', () => {
@@ -282,18 +336,20 @@ describe('template census (P7-R68)', () => {
             continue;
           }
           const missing = await c.byId(crypto.randomUUID());
-          for (const key of c.ids ?? all) {
-            const got = await c.byId(tc[key]);
+          // `other`: the surface takes a discussion or comment id, asked with the template's.
+          const named: [string, string][] = c.other ? [[c.other, tcc[c.other]]] : (c.ids ?? all).map((k) => [k, tc[k]]);
+          for (const [key, value] of named) {
+            const got = await c.byId(value);
             if (got.status !== missing.status || got.code !== missing.code) {
               problems.push(`${name} #${i} with the ${key}: ${got.status} ${got.code} (missing: ${missing.status} ${missing.code}) ${got.text.slice(0, 160)}`);
-            } else if (got.text.includes(tc[key])) problems.push(`${name} #${i} with the ${key}: names it`);
+            } else if (got.text.includes(value)) problems.push(`${name} #${i} with the ${key}: names it`);
           }
         }
       }
       expect(problems).toEqual([]);
       // Nothing was written to template content.
       expect(await snapshot()).toEqual(before);
-    });
+    }, 120_000);
   }
 });
 
@@ -352,3 +408,5 @@ describe('template content named in a page body (P7-R68, Task 4 masking)', () =>
     expect(JSON.parse((await rest('GET', `/v1/pages/${page}/markdown`)).text).markdown).toBe('Bir satır');
   });
 });
+
+

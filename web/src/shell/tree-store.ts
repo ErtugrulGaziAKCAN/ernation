@@ -2,10 +2,13 @@ import { useSyncExternalStore } from 'react';
 import { api, type Tree, type TreePage } from '../api';
 import { buildModel, type Model } from './tree-model';
 import { createTreeSync, type TreeSync } from './tree-sync';
+import { inbox } from '../inbox/inbox-store';
+import { startDesktopNotifications } from '../inbox/desktop-notify';
 
 // The page tree of the sidebar for components: the latest GET /api/tree as a
 // model, kept fresh by tree-sync (change-log polling: 10 s focused, 60 s
-// visible, none hidden; with backoff).
+// visible, none hidden — 60 s in the desktop shell; with backoff). The same
+// polls carry the Inbox sequence to the Inbox store (Plan 6 Task 7).
 
 export type TreeState = { status: 'loading' | 'ready' | 'error'; tree: Tree | null; model: Model | null; error: string | null };
 
@@ -24,10 +27,13 @@ export const treeModel = (): Model | null => state.model;
 /** The workspace settings of the latest tree (the per-file upload limit); null while loading. */
 export const treeWorkspace = () => state.tree?.workspace ?? null;
 
-/** Refetch the tree now (after an own write). */
-export async function refreshTree(): Promise<void> {
+/**
+ * Refetch the tree now (after an own write). `masking`: the write can hide or show pages (trash,
+ * restore, move, share, membership): the Inbox's count is read again too.
+ */
+export async function refreshTree(opts: { masking?: boolean } = {}): Promise<void> {
   try {
-    await sync?.refresh();
+    await sync?.refresh(opts);
   } catch (e) {
     if (!state.tree) set({ ...state, status: 'error', error: (e as Error).message });
   }
@@ -48,9 +54,13 @@ export function setLocalFavorite(id: string, on: boolean) {
   set({ ...state, tree, model: buildModel(tree) });
 }
 
-/** Load the tree and keep it in sync; returns a stop function. */
+/** Load the tree and keep it in sync (and the Inbox count, and desktop notifications); returns a stop function. */
 export function startTreeSync(): () => void {
+  const desktop = typeof window !== 'undefined' && !!window.ernationDesktop;
   const mine = createTreeSync({
+    desktop,
+    onInbox: (n) => inbox.onInboxSeq(n),
+    onMasking: () => inbox.onMasking(),
     fetchTree: async () => {
       try {
         return await api.tree();
@@ -75,8 +85,12 @@ export function startTreeSync(): () => void {
   });
   sync = mine;
   mine.start();
+  void inbox.start();
+  const stopNotify = startDesktopNotifications();
   return () => {
     mine.stop();
+    stopNotify();
+    inbox.reset();
     if (sync === mine) sync = null;
   };
 }

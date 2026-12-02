@@ -653,6 +653,8 @@ describe('duplicate limits (P4-R21)', () => {
       }
     });
     console.log(`duplicate of ${DUPLICATE_MAX_PAGES} pages with an image each: ${written} rows written, ${read} rows read, lock held ${ms} ms`);
+    // P7-R85: each copied page also enters pages_recent (P7-R80), so the cap is 700 pages to stay ≤ 10,000.
+    expect(DUPLICATE_MAX_PAGES).toBe(700);
     expect(written).toBeLessThanOrEqual(10_000);
     // Rows read stay bounded at the caps (P4-R75: the free plan reads 5 M rows a day).
     expect(read).toBeLessThanOrEqual(50_000);

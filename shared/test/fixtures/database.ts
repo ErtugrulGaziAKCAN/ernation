@@ -75,7 +75,7 @@ export const PROPS = {
     },
   },
   date: { id: 'teslim01', name: 'Teslim', type: 'date', config: DATE_CFG },
-  people: { id: 'sorumlu1', name: 'Sorumlu', type: 'people', config: { limit: null } },
+  people: { id: 'sorumlu1', name: 'Sorumlu', type: 'people', config: { limit: null, notify: 'all' } },
   files: { id: 'ekler001', name: 'Ekler', type: 'files', config: {} },
   checkbox: { id: 'onayli01', name: 'Onaylı', type: 'checkbox', config: {} },
   url: { id: 'baglanti', name: 'Bağlantı', type: 'url', config: {} },
