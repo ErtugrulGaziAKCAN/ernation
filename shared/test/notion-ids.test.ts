@@ -1,0 +1,44 @@
+import { describe, expect, it } from 'vitest';
+import { parseRef } from '../src/notion';
+
+// Plan 7 Task 2: ids and links as Notion clients and the skill write them. parseRef only parses
+// (P7-R14/F7); the Worker's resolveIds resolves.
+
+const ID = '41d12a4d-760b-818c-b21e-f9ac452e877e';
+
+describe('parseRef', () => {
+  it('a UUID with or without dashes, any version and case → lowercase dashed', () => {
+    expect(parseRef('41d12a4d760b818cb21ef9ac452e877e')).toEqual({ kind: 'id', id: ID });
+    expect(parseRef(ID.toUpperCase())).toEqual({ kind: 'id', id: ID });
+    expect(parseRef(`  ${ID}  `)).toEqual({ kind: 'id', id: ID });
+  });
+
+  it('collection://<uuid> → the lowercase id', () => {
+    expect(parseRef('collection://41D12A4D-760B-818C-B21E-F9AC452E877E')).toEqual({ kind: 'id', id: ID });
+    expect(parseRef('collection://41d12a4d760b818cb21ef9ac452e877e')).toEqual({ kind: 'id', id: ID });
+  });
+
+  it('notion.so and notion.site links → the id at the end of the path', () => {
+    expect(parseRef('https://www.notion.so/Merkez-41d12a4d760b818cb21ef9ac452e877e?pvs=4')).toEqual({ kind: 'id', id: ID });
+    expect(parseRef('https://www.notion.so/ekip/41d12a4d760b818cb21ef9ac452e877e?v=0a1b2c3d4e5f60718293a4b5c6d7e8f9')).toEqual({ kind: 'id', id: ID });
+    expect(parseRef('https://ekip.notion.site/Kurallar-41d12a4d760b818cb21ef9ac452e877e')).toEqual({ kind: 'id', id: ID });
+  });
+
+  it('an ErNation /p/<uuid> link of any origin → the id', () => {
+    expect(parseRef(`https://ernation.example/p/${ID}`)).toEqual({ kind: 'id', id: ID });
+    expect(parseRef(`http://localhost:9081/p/${ID.toUpperCase()}#blok`)).toEqual({ kind: 'id', id: ID });
+  });
+
+  it('PREFIX-n → a unique id reference, prefix upper-cased', () => {
+    expect(parseRef('GOREV-2')).toEqual({ kind: 'unique', ref: 'GOREV-2' });
+    expect(parseRef('grv-012')).toEqual({ kind: 'unique', ref: 'GRV-12' });
+  });
+
+  it('anything else → null', () => {
+    expect(parseRef('hello')).toBeNull();
+    expect(parseRef('')).toBeNull();
+    expect(parseRef('41d12a4d760b818cb21ef9ac452e877')).toBeNull();
+    expect(parseRef('https://evil.example/Merkez-41d12a4d760b818cb21ef9ac452e877e')).toBeNull();
+    expect(parseRef('collection://nope')).toBeNull();
+  });
+});

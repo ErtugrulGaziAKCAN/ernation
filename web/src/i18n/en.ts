@@ -245,6 +245,8 @@ export const en: Messages = {
     invalid_property_value: 'The value of “{property}” isn’t valid.',
     property_read_only: '“{property}” is calculated automatically and can’t be edited.',
     invalid_status_option: '“{option}” isn’t one of this status property’s options.',
+    text_too_long: 'A text piece can have at most {max} characters.',
+    invalid_rich_text: 'The rich text isn’t valid.',
     rollup_of_rollup: 'A rollup can’t summarize another rollup.',
     unique_id_exists: 'This database already has an ID property.',
     invalid_unique_id_prefix: 'The prefix must start with a capital letter and have at most 10 letters and digits.',

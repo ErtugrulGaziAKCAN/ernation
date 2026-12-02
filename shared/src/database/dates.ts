@@ -125,6 +125,48 @@ export function relativeDay(name: RelativeDay, today: number): number {
   }
 }
 
+// Instants (P7-R10/F3): a date-time with a zone names one moment, which filters compare in epoch
+// ms; a day (or a floating `YYYY-MM-DDTHH:mm`) keeps the day semantics above.
+const INSTANT = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})(?::(\d{2})(?:\.(\d{1,3}))?)?(Z|[+-]\d{2}:\d{2})$/;
+
+/** Epoch ms of `YYYY-MM-DDTHH:mm[:ss[.sss]](Z|±hh:mm)`; null for anything else (a day, a time without a zone, a date that does not exist). */
+export function instantOf(s: unknown): number | null {
+  if (typeof s !== 'string') return null;
+  const m = INSTANT.exec(s);
+  if (!m) return null;
+  const y = +m[1]!, mo = +m[2]!, d = +m[3]!, h = +m[4]!, mi = +m[5]!;
+  const sec = m[6] === undefined ? 0 : +m[6];
+  if (mo < 1 || mo > 12 || d < 1 || d > daysInMonth(y, mo) || h > 23 || mi > 59 || sec > 59) return null;
+  const zone = m[8]!;
+  let offset = 0;
+  if (zone !== 'Z') {
+    const oh = +zone.slice(1, 3), om = +zone.slice(4, 6);
+    if (oh > 23 || om > 59) return null;
+    offset = (zone[0] === '-' ? -1 : 1) * (oh * 60 + om);
+  }
+  const ms = m[7] === undefined ? 0 : +m[7].padEnd(3, '0');
+  return utcMs(y, mo, d, h, mi) + sec * 1000 + ms - offset * 60_000;
+}
+
+/** The instant of a stored date point: a `YYYY-MM-DDTHH:mm` wall time in `tz` (UTC when null); null for a day. */
+export function pointInstant(s: string, tz: string | null): number | null {
+  if (!s.includes('T')) return null;
+  const wall = shownWall(s);
+  return wall === null ? null : instantOfWall(wall, tz ?? 'UTC');
+}
+
+/**
+ * A stored date point as an ISO 8601 string (Notion's date `start`/`end`): a day as written, a
+ * wall time in `tz` (UTC when null) with that zone's offset at that moment, `…T00:30:00.000+03:00`.
+ */
+export function isoPoint(s: string, tz: string | null): string {
+  const wall = s.includes('T') ? shownWall(s) : null;
+  if (wall === null) return s;
+  const offset = Math.round((wall - instantOfWall(wall, tz ?? 'UTC')) / 60_000);
+  const abs = Math.abs(offset);
+  return `${s}:00.000${offset < 0 ? '-' : '+'}${pad(Math.floor(abs / 60))}:${pad(abs % 60)}`;
+}
+
 /** The day of an ISO `YYYY-MM-DD` (or `YYYY-MM-DDTHH:mm`, whose time is ignored); null when it is not a real date. */
 export function isoDay(s: unknown): number | null {
   if (typeof s !== 'string') return null;

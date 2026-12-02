@@ -167,6 +167,9 @@ export const ERRORS = {
   invalid_property_value: '“{property}” alanının değeri geçersiz.',
   property_read_only: '“{property}” alanı otomatik hesaplanır; elle değiştirilemez.',
   invalid_status_option: '“{option}” bu durum alanının seçenekleri arasında yok.',
+  // Notion-shaped rich text (shared/src/notion)
+  text_too_long: 'Bir metin parçası en çok {max} karakter olabilir.',
+  invalid_rich_text: 'Zengin metin geçersiz.',
   rollup_of_rollup: "Roll-up başka bir roll-up'ı özetleyemez.",
   unique_id_exists: 'Bu veritabanında zaten bir kimlik alanı var.',
   invalid_unique_id_prefix: 'Önek büyük harfle başlamalı; en çok 10 harf ve rakam.',
