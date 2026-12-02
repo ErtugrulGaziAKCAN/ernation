@@ -597,14 +597,14 @@ export function copyValues(
  * is stamped `dbv` 1 (its new database's first version), so the 0018 triggers skip it.
  */
 export const copyPagesSql = (where: string) => `INSERT INTO pages (id, parent_id, parent_kind, kind, space_kind, space_id, acl_id, perm_custom, locked, title, search_title, search_body,
-    icon, cover, position, props, computed, content_json, content_md, content_text, font, small_text, full_width,
+    icon, cover, position, props, computed, content_json, content_md, content_text, font, small_text, full_width, comments_top, comments_inline,
     created_by, created_at, edited_by, edited_at, content_edited_at, content_edited_by, under_row, unique_num, props_edited_at, dbv)
   SELECT j.value ->> '$.id', j.value ->> '$.parent', s.parent_kind, s.kind, s.space_kind, s.space_id, j.value ->> '$.acl', s.perm_custom, 0,
     COALESCE(j.value ->> '$.title', s.title), CASE WHEN json_type(j.value, '$.title') IS NULL THEN s.search_title ELSE j.value ->> '$.st' END, s.search_body,
     CASE WHEN json_type(j.value, '$.icon') IS NULL THEN s.icon ELSE j.value ->> '$.icon' END,
     CASE WHEN json_type(j.value, '$.cover') IS NULL THEN s.cover ELSE j.value ->> '$.cover' END,
     COALESCE(j.value ->> '$.pos', s.position), CASE WHEN s.kind = 'row' THEN j.value ->> '$.props' END, NULL,
-    s.content_json, s.content_md, s.content_text, s.font, s.small_text, s.full_width,
+    s.content_json, s.content_md, s.content_text, s.font, s.small_text, s.full_width, s.comments_top, s.comments_inline,
     ?2, ?3, ?2, ?3, CASE WHEN s.content_json IS NOT NULL THEN ?3 END, CASE WHEN s.content_json IS NOT NULL THEN ?2 END,
     s.under_row, s.unique_num, CASE WHEN s.kind = 'row' THEN ?3 END, CASE WHEN s.kind = 'row' THEN 1 ELSE 0 END
   FROM json_each(?1) j JOIN pages s ON s.id = j.key WHERE ${where}`;

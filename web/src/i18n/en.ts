@@ -209,6 +209,17 @@ export const en: Messages = {
     invalid_file: 'The file couldn’t be uploaded.',
     invalid_file_limit: 'The file limit must be between 1 and 100 MB.',
     link_preview_failed: 'Couldn’t get a preview of the link.',
+    thread_not_found: 'Comment thread not found.',
+    comment_not_found: 'Comment not found.',
+    invalid_comment: 'The comment is not valid.',
+    comment_too_large: 'The comment is too long (at most {max} characters).',
+    comments_full: 'This page has reached its comment limit; delete or resolve old threads.',
+    comment_range_invalid: 'An inline comment can only be added to text inside one block.',
+    comment_anchor_invalid: 'You can’t comment here.',
+    thread_limit: 'A page can have at most {max} comment threads.',
+    thread_full: 'A comment thread can have at most {max} comments.',
+    comment_save_retry: 'The comment couldn’t be saved; try again in a moment.',
+    invalid_reaction: 'The reaction is not valid.',
 
     // Databases: schema and values
     invalid_schema: 'The property definition isn’t valid.',

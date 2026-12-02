@@ -1,0 +1,693 @@
+import {
+  atLeast, COMMENT_MARK_ATTRS, commentMarkKey, commentToY, FRAGMENT, isReactionEmoji, MAX_COMMENTS_PER_THREAD, MAX_QUOTE_CHARS,
+  MAX_THREADS_MAP_BYTES, MAX_THREADS_PER_PAGE, reactionKey, reactionToY, THREADS_MAP, threadToY, validateCommentBody, yToThread,
+  type Block, type CommentData, type ErrorCode, type ErrorParams, type Level, type ThreadData, type ThreadMeta,
+} from '@ernation/shared';
+import * as Y from 'yjs';
+import { UUID } from '../auth/http';
+import { mentionsListableSql, notifyCommentSql } from './notify';
+
+// The page room's thread writes (PageRoom.threadOp, spec §3, F2, F23). A REST call becomes one op,
+// run in the room's write queue:
+// 1. the op is checked against the room's Yjs document and the caller's level (BlockNote's
+//    DefaultThreadStoreAuth, "editor" = edit_content and above), and against the threads budget;
+// 2. one D1 batch writes the thread and comment rows and the notifications. Every write is
+//    guarded in SQL by the same rules (page live, mentions listable, thread and comment state), and
+//    holds only while its effect is not in D1 yet; the batch ends by reading the thread back;
+// 3. only after D1 succeeded, one Yjs transaction makes the `threads` map match what D1 holds for
+//    that thread (plus the comment mark for `add_to_document`). D1 is the source of truth: a retry
+//    whose effect D1 already holds writes nothing and applies the Yjs half the first try missed.
+
+/** A thread write, as the REST routes build it (ids are lowercase UUIDs; bodies are untrusted JSON). */
+export type ThreadOp =
+  | { op: 'create'; thread_id: string; comment_id: string; meta: ThreadMeta; body: unknown; reaction?: string }
+  | { op: 'add_to_document'; thread_id: string; selection: { anchor: unknown; head: unknown } /* Y.RelativePosition JSON */ }
+  | { op: 'add'; thread_id: string; comment_id: string; body: unknown }
+  | { op: 'edit'; thread_id: string; comment_id: string; body: unknown }
+  | { op: 'delete_comment'; thread_id: string; comment_id: string; soft: boolean }
+  | { op: 'delete_thread'; thread_id: string }
+  | { op: 'resolve' | 'unresolve'; thread_id: string }
+  | { op: 'react' | 'unreact'; thread_id: string; comment_id: string; emoji: string };
+
+/** Who writes: the Worker read their level on the page (`pageAccess`) just before the call. */
+export type ThreadActor = { id: string; name: string; level: Level };
+
+export type ThreadOpResult = { ok: true; thread: ThreadData } | { ok: false; status: number; code: ErrorCode; params?: ErrorParams };
+
+/** What the room gives an op: its document, D1, its page, and how to apply a thread transaction. */
+export type ThreadRoom = {
+  doc: Y.Doc;
+  db: D1Database;
+  pageId: string;
+  /** Runs `fn` as one Yjs transaction of the room's own thread writes and stores the room's state. */
+  apply: (fn: () => void) => void;
+};
+
+class Refusal extends Error {
+  constructor(readonly status: number, readonly code: ErrorCode, readonly params?: ErrorParams) {
+    super(code);
+  }
+}
+const refuse = (status: number, code: ErrorCode, params?: ErrorParams): never => {
+  throw new Refusal(status, code, params);
+};
+
+const isObj = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null && !Array.isArray(v);
+const ID = /^[A-Za-z0-9_-]{1,100}$/;
+
+/** A thread's metadata from the client: one of the four anchors, nothing else kept. */
+function parseMeta(v: unknown): ThreadMeta {
+  if (!isObj(v)) refuse(400, 'invalid_request');
+  const m = v as Record<string, unknown>;
+  const flag = m.reaction_only === true ? { reaction_only: true as const } : {};
+  switch (m.anchor) {
+    case 'page':
+      return { anchor: 'page', ...flag };
+    case 'text':
+      // The quote is the room's own, taken from the marked text (add_to_document).
+      return { anchor: 'text', quote: '', ...flag };
+    case 'block':
+      if (typeof m.block !== 'string' || !ID.test(m.block)) refuse(400, 'comment_anchor_invalid');
+      return { anchor: 'block', block: m.block as string, ...flag };
+    case 'property':
+      if (typeof m.property !== 'string' || !ID.test(m.property)) refuse(400, 'comment_anchor_invalid');
+      return { anchor: 'property', property: m.property as string, ...flag };
+    default:
+      return refuse(400, 'invalid_request');
+  }
+}
+
+/** A comment body, or the refusal validateCommentBody gives. */
+function bodyOf(v: unknown, allowEmpty: boolean): { blocks: Block[]; json: string; text: string; mentions: string[] } {
+  const r = validateCommentBody(v, { allowEmpty });
+  if (!r.ok) {
+    if (r.code === 'comment_too_large') refuse(413, 'comment_too_large', r.params);
+    refuse(400, 'invalid_comment');
+  }
+  const ok = r as Extract<typeof r, { ok: true }>;
+  return { blocks: ok.blocks, json: JSON.stringify(ok.blocks), text: ok.text, mentions: ok.mentions };
+}
+
+const uuidOr = (v: unknown, status: number, code: ErrorCode): string => (typeof v === 'string' && UUID.test(v) ? v : refuse(status, code));
+
+/** The size of the `threads` map as its JSON in bytes: what F22's 1 MB budget counts. */
+export function threadsMapBytes(doc: Y.Doc): number {
+  return new TextEncoder().encode(JSON.stringify(doc.getMap(THREADS_MAP).toJSON())).byteLength;
+}
+
+/** About what an added comment or thread costs the map besides its body (ids, times, metadata). */
+const ENTRY_BYTES = 400;
+
+function checkBudget(doc: Y.Doc, adds: number): void {
+  if (adds > 0 && threadsMapBytes(doc) + adds > MAX_THREADS_MAP_BYTES) refuse(413, 'comments_full');
+}
+
+/** The element of block `id` (its `blockContainer`), searched through the whole body. */
+function blockElement(doc: Y.Doc, id: string): Y.XmlElement | null {
+  const stack: Y.XmlElement[] = doc.getXmlFragment(FRAGMENT).toArray().filter((c): c is Y.XmlElement => c instanceof Y.XmlElement);
+  while (stack.length > 0) {
+    const el = stack.pop()!;
+    if (el.nodeName === 'blockContainer' && el.getAttribute('id') === id) return el;
+    for (const c of el.toArray()) if (c instanceof Y.XmlElement) stack.push(c);
+  }
+  return null;
+}
+
+type Range = { segments: { text: Y.XmlText; from: number; to: number }[]; quote: string; block: string };
+
+/** Plain text of a run of Y.XmlText (formatting and embeds dropped). */
+const plain = (t: Y.XmlText) => (t.toDelta() as { insert: unknown }[]).map((d) => (typeof d.insert === 'string' ? d.insert : ' ')).join('');
+
+/**
+ * The text between two Y.RelativePosition JSONs, when both lie in the inline content of one block
+ * (the same content element, whose parent is a `blockContainer` of the body) and the range is not
+ * empty: its Y.XmlText segments, the quote (≤ MAX_QUOTE_CHARS) and the block's id. Else null.
+ */
+function textRange(doc: Y.Doc, selection: unknown): Range | null {
+  if (!isObj(selection)) return null;
+  const abs = (json: unknown) => {
+    if (!isObj(json)) return null;
+    try {
+      const p = Y.createAbsolutePositionFromRelativePosition(Y.createRelativePositionFromJSON(json), doc);
+      return p && p.type instanceof Y.XmlText ? { text: p.type, index: p.index } : null;
+    } catch {
+      return null;
+    }
+  };
+  const a = abs(selection.anchor);
+  const h = abs(selection.head);
+  if (!a || !h) return null;
+  const content = a.text.parent;
+  if (!(content instanceof Y.XmlElement) || h.text.parent !== content) return null;
+  const container = content.parent;
+  if (!(container instanceof Y.XmlElement) || container.nodeName !== 'blockContainer') return null;
+  let root: unknown = container;
+  while (root instanceof Y.AbstractType && root._item) root = root._item.parent;
+  if (root !== doc.getXmlFragment(FRAGMENT)) return null;
+  const children = content.toArray();
+  const pos = (p: { text: Y.XmlText; index: number }) => ({ ...p, child: children.indexOf(p.text) });
+  let [start, end] = [pos(a), pos(h)];
+  if (start.child > end.child || (start.child === end.child && start.index > end.index)) [start, end] = [end, start];
+  const segments: Range['segments'] = [];
+  let quote = '';
+  for (let i = start.child; i <= end.child; i++) {
+    const c = children[i];
+    if (!(c instanceof Y.XmlText)) continue;
+    const from = c === start.text ? start.index : 0;
+    const to = c === end.text ? end.index : c.length;
+    if (to <= from) continue;
+    segments.push({ text: c, from, to });
+    quote += plain(c).slice(from, to);
+  }
+  if (segments.length === 0) return null;
+  const block = container.getAttribute('id');
+  if (typeof block !== 'string') return null;
+  return { segments, quote: Array.from(quote).slice(0, MAX_QUOTE_CHARS).join(''), block };
+}
+
+// ---- The D1 copy -------------------------------------------------------------------------------
+
+/** An ISO 8601 time (ms precision) of ms column `x`, or NULL. */
+const iso = (x: string) => `CASE WHEN ${x} IS NULL THEN NULL ELSE strftime('%Y-%m-%dT%H:%M:%fZ', ${x} / 1000.0, 'unixepoch') END`;
+
+/**
+ * The thread `thread` of page `page` (SQL expressions) as ThreadData JSON built by D1, plus its
+ * `quote`: what the room reads back after a write and what GET /api/pages/:id/threads/:t answers.
+ * Times are ISO 8601; author names are the accounts' current names; absent fields are left out
+ * (`json_patch('{}', …)` drops nulls).
+ */
+export function threadJsonSql(thread: string, page: string): string {
+  const reactions = `(SELECT json_group_array(json_object('emoji', r.value ->> '$.emoji', 'createdAt', ${iso('c.created_at')},
+      'userIds', json(r.value -> '$.users'))) FROM json_each(c.reactions) r)`;
+  const comment = `json_patch('{}', json_object('type', 'comment', 'id', c.id, 'userId', c.author_id, 'createdAt', ${iso('c.created_at')},
+      'updatedAt', ${iso('COALESCE(c.edited_at, c.created_at)')}, 'reactions', json(${reactions}),
+      'metadata', json_object('author', json_object('id', c.author_id, 'name', COALESCE(cu.name, ''))),
+      'body', CASE WHEN c.deleted_at IS NULL THEN json(c.body) END, 'deletedAt', ${iso('c.deleted_at')}))`;
+  const meta = `json_patch('{}', json_object('anchor', t.anchor, 'quote', CASE WHEN t.anchor = 'text' THEN COALESCE(t.quote, '') END,
+      'block', CASE WHEN t.anchor = 'block' THEN t.block_id END, 'property', CASE WHEN t.anchor = 'property' THEN t.property_id END,
+      'reaction_only', CASE WHEN t.reaction_only = 1 THEN json('true') END))`;
+  return `SELECT json_patch('{}', json_object('type', 'thread', 'id', t.id, 'createdAt', ${iso('t.created_at')}, 'updatedAt', ${iso('t.updated_at')},
+      'comments', json(COALESCE((SELECT json_group_array(json(${comment}) ORDER BY c.created_at, c.rowid)
+        FROM comments c LEFT JOIN users cu ON cu.id = c.author_id WHERE c.thread_id = t.id), '[]')),
+      'resolved', json(CASE WHEN t.resolved_at IS NULL THEN 'false' ELSE 'true' END),
+      'resolvedUpdatedAt', ${iso('t.resolved_at')}, 'resolvedBy', t.resolved_by, 'metadata', json(${meta}),
+      'deletedAt', ${iso('t.deleted_at')}, 'quote', COALESCE(t.quote, ''))) AS j
+    FROM comment_threads t WHERE t.id = ${thread} AND t.page_id = ${page}`;
+}
+
+type Stored = ThreadData & { quote: string };
+
+/** ThreadData from threadJsonSql's text (ISO times → Date). */
+export function threadFromJson(j: string | null | undefined): Stored | null {
+  if (!j) return null;
+  const raw = JSON.parse(j) as Record<string, unknown>;
+  const date = (v: unknown) => new Date(v as string);
+  const comments = (raw.comments as Record<string, unknown>[]).map((c): CommentData => {
+    const base = {
+      type: 'comment' as const,
+      id: c.id as string,
+      userId: c.userId as string,
+      createdAt: date(c.createdAt),
+      updatedAt: date(c.updatedAt),
+      reactions: (c.reactions as { emoji: string; createdAt: string; userIds: string[] }[]).map((r) => ({ ...r, createdAt: date(r.createdAt) })),
+      metadata: c.metadata as CommentData['metadata'],
+    };
+    return c.deletedAt !== undefined ? { ...base, deletedAt: date(c.deletedAt), body: undefined } : { ...base, body: c.body };
+  });
+  const t: Stored = {
+    type: 'thread',
+    id: raw.id as string,
+    createdAt: date(raw.createdAt),
+    updatedAt: date(raw.updatedAt),
+    comments,
+    resolved: raw.resolved === true,
+    metadata: raw.metadata as ThreadMeta,
+    quote: raw.quote as string,
+  };
+  if (raw.resolvedUpdatedAt !== undefined) t.resolvedUpdatedAt = date(raw.resolvedUpdatedAt);
+  if (typeof raw.resolvedBy === 'string') t.resolvedBy = raw.resolvedBy;
+  if (raw.deletedAt !== undefined) t.deletedAt = date(raw.deletedAt);
+  return t;
+}
+
+// ?1 page, ?2 thread, ?3 comment, ?4 actor, ?5 mentions (JSON), ?6 now, ?7 body (JSON), ?8 body text,
+// ?9 editor (1/0), ?10…?15 the op's own values.
+const LIVE = `EXISTS (SELECT 1 FROM pages WHERE id = ?1 AND trashed_at IS NULL AND kind <> 'database')`;
+const MENTIONS_OK = mentionsListableSql('?5', '?4');
+
+/** A statement bound to the parameters its SQL uses (`?1` … the highest it names). */
+function prep(db: D1Database, sql: string, params: unknown[]): D1PreparedStatement {
+  let max = 0;
+  for (const m of sql.matchAll(/\?(\d+)/g)) max = Math.max(max, Number(m[1]));
+  return db.prepare(sql).bind(...params.slice(0, max));
+}
+
+/** The anchor rule of a property thread (?10 the property): a row page, a property that takes comments, a value. */
+const PROPERTY_OK = `EXISTS (SELECT 1 FROM pages r JOIN databases d ON d.page_id = r.parent_id
+    WHERE r.id = ?1 AND r.kind = 'row'
+      AND EXISTS (SELECT 1 FROM json_each(d.schema, '$.properties') p
+        WHERE p.value ->> '$.id' = ?10 AND p.value ->> '$.type' NOT IN ('title', 'formula', 'rollup', 'unique_id'))
+      AND EXISTS (SELECT 1 FROM json_each(r.props) v WHERE v.key = ?10 AND v.type <> 'null'
+        AND NOT (v.type = 'text' AND v.atom = '') AND NOT (v.type = 'array' AND json_array_length(v.value) = 0)))`;
+
+type Plan = {
+  /** The writes, guarded; the batch is [checks, ...writes, read back]. */
+  writes: D1PreparedStatement[];
+  /** Whether D1 holds the op's effect after the batch: `wrote` (a guarded write changed rows now) or an earlier try's. */
+  held: (stored: Stored | null, wrote: boolean) => boolean;
+  /** Why nothing was written, when the effect is not held. */
+  refusal: (stored: Stored | null, checks: Checks) => never;
+  /** The Yjs half: makes the map's entry match D1 (and anything else the op adds). */
+  yjs: (stored: Stored | null) => void;
+};
+
+type Checks = { live: number | null; kind: string | null; mentions_ok: number; anchor_ok: number };
+
+/** The refusals every op shares, from the checks the batch read before writing. */
+function pageRefusal(checks: Checks): void {
+  if (checks.live !== 1) refuse(404, 'page_not_found');
+  if (checks.kind === 'database') refuse(400, 'database_has_no_content');
+}
+
+/**
+ * Runs `op` for `by` in room `room` (the caller holds the room's write queue). D1 failures
+ * answer `comment_save_retry` and change nothing in the room; a failure after D1 wrote leaves the
+ * Yjs half to the retry (D1 is the source of truth, F23).
+ */
+export async function runThreadOp(room: ThreadRoom, op: ThreadOp, by: ThreadActor, now = Date.now()): Promise<ThreadOpResult> {
+  try {
+    return await run(room, op, by, now);
+  } catch (e) {
+    if (e instanceof Refusal) return { ok: false, status: e.status, code: e.code, ...(e.params ? { params: e.params } : {}) };
+    throw e;
+  }
+}
+
+async function run(room: ThreadRoom, op: ThreadOp, by: ThreadActor, now: number): Promise<ThreadOpResult> {
+  const { doc, db, pageId } = room;
+  if (!atLeast(by.level, 'comment')) refuse(403, 'forbidden');
+  const threadId = uuidOr(op.thread_id, 404, 'thread_not_found');
+  const map = doc.getMap<Y.Map<unknown>>(THREADS_MAP);
+  const yThread = map.get(threadId);
+  const yComments = () => (yThread?.get('comments') as Y.Array<Y.Map<unknown>> | undefined)?.toArray() ?? [];
+  const yComment = (id: string) => yComments().find((c) => c.get('id') === id);
+  const editor = atLeast(by.level, 'edit_content');
+  const stored = () => ({ ok: true as const, thread: yToThread(map.get(threadId)!) });
+
+  // ?1 … ?9; the op adds its own from ?10.
+  const params: unknown[] = [pageId, threadId, '', by.id, '[]', now, '', '', editor ? 1 : 0];
+  const s = (sql: string) => prep(db, sql, params);
+  /** Mentions are checked only when the body has some (the check reads the actor's role). */
+  const mentionsOk = () => (params[4] === '[]' ? '1' : MENTIONS_OK);
+  let anchorOk = '1';
+  let plan: Plan;
+
+  switch (op.op) {
+    case 'create': {
+      const commentId = uuidOr(op.comment_id, 400, 'invalid_request');
+      const meta = parseMeta(op.meta);
+      if (op.reaction !== undefined && !isReactionEmoji(op.reaction)) refuse(400, 'invalid_reaction');
+      const reaction = op.reaction;
+      if (meta.reaction_only && reaction === undefined) refuse(400, 'invalid_comment');
+      const body = bodyOf(op.body, reaction !== undefined);
+      if (yThread) {
+        // A retry whose thread the map holds: the stored thread, nothing written.
+        if (yComments()[0]?.get('id') === commentId) return stored();
+        refuse(400, 'invalid_request');
+      }
+      if (map.size >= MAX_THREADS_PER_PAGE) refuse(409, 'thread_limit', { max: MAX_THREADS_PER_PAGE });
+      if (meta.anchor === 'block' && !blockElement(doc, meta.block)) refuse(400, 'comment_anchor_invalid');
+      checkBudget(doc, body.json.length + ENTRY_BYTES * 2);
+      const anchorValue = meta.anchor === 'block' ? meta.block : meta.anchor === 'property' ? meta.property : null;
+      params[2] = commentId;
+      params[4] = JSON.stringify(body.mentions);
+      params[6] = body.json;
+      params[7] = body.text;
+      params.push(anchorValue, meta.anchor, meta.reaction_only ? 1 : 0, reaction === undefined ? '[]' : JSON.stringify([{ emoji: reaction, users: [by.id] }]));
+      if (meta.anchor === 'property') anchorOk = PROPERTY_OK;
+      const fresh = `NOT EXISTS (SELECT 1 FROM comment_threads WHERE id = ?2) AND NOT EXISTS (SELECT 1 FROM comments WHERE id = ?3)`;
+      plan = {
+        writes: [
+          s(`INSERT INTO comment_threads (id, page_id, anchor, block_id, property_id, quote, reaction_only, created_by, created_at, updated_at)
+             SELECT ?2, ?1, ?11, CASE WHEN ?11 = 'block' THEN ?10 END, CASE WHEN ?11 = 'property' THEN ?10 END,
+                    CASE WHEN ?11 = 'text' THEN '' END, ?12, ?4, ?6, ?6
+             WHERE ${fresh} AND ${LIVE} AND ${mentionsOk()} AND ${anchorOk}`),
+          ...notifyCommentSql(db, { pageId, threadId, commentId, actor: by.id, mentions: body.mentions, earlierAuthors: [], newThread: true, snippet: body.text, now }),
+          // Only into the thread this batch created (a reused thread id gets nothing).
+          s(`INSERT INTO comments (id, page_id, thread_id, block_id, author_id, body, body_text, reactions, created_at)
+             SELECT ?3, ?1, ?2, t.block_id, ?4, ?7, ?8, ?13, ?6 FROM comment_threads t
+             WHERE t.id = ?2 AND t.page_id = ?1 AND t.created_by = ?4 AND t.created_at = ?6
+               AND NOT EXISTS (SELECT 1 FROM comments WHERE thread_id = ?2 OR id = ?3)`),
+        ],
+        held: (st) => st?.comments[0]?.id === commentId,
+        refusal: (_st, checks) => {
+          pageRefusal(checks);
+          if (!checks.mentions_ok) refuse(400, 'invalid_comment');
+          if (!checks.anchor_ok) refuse(400, 'comment_anchor_invalid');
+          // A thread id another thread already has.
+          return refuse(400, 'invalid_request');
+        },
+        yjs: (st) => reconcile(map, threadId, st, now),
+      };
+      break;
+    }
+
+    case 'add': {
+      const commentId = uuidOr(op.comment_id, 400, 'invalid_request');
+      const body = bodyOf(op.body, false);
+      if (yThread) {
+        if (yComment(commentId)) return stored();
+        if (yThread.get('deletedAt') !== undefined) refuse(404, 'thread_not_found');
+        if (yComments().length >= MAX_COMMENTS_PER_THREAD) refuse(409, 'thread_full', { max: MAX_COMMENTS_PER_THREAD });
+      }
+      checkBudget(doc, body.json.length + ENTRY_BYTES);
+      params[2] = commentId;
+      params[4] = JSON.stringify(body.mentions);
+      params[6] = body.json;
+      params[7] = body.text;
+      const earlierAuthors = [...new Set(yComments().map((c) => c.get('userId') as string))];
+      const space = `(SELECT COUNT(*) FROM comments WHERE thread_id = ?2) < ${MAX_COMMENTS_PER_THREAD}`;
+      const ok = `EXISTS (SELECT 1 FROM comment_threads WHERE id = ?2 AND page_id = ?1 AND deleted_at IS NULL)
+        AND NOT EXISTS (SELECT 1 FROM comments WHERE id = ?3) AND ${space} AND ${LIVE} AND ${mentionsOk()}`;
+      plan = {
+        writes: [
+          ...notifyCommentSql(db, { pageId, threadId, commentId, actor: by.id, mentions: body.mentions, earlierAuthors, newThread: false, snippet: body.text, now, guard: space }),
+          s(`UPDATE comment_threads SET updated_at = ?6 WHERE id = ?2 AND ${ok}`),
+          s(`INSERT INTO comments (id, page_id, thread_id, block_id, author_id, body, body_text, created_at)
+             SELECT ?3, ?1, ?2, t.block_id, ?4, ?7, ?8, ?6 FROM comment_threads t WHERE t.id = ?2 AND ${ok}`),
+        ],
+        held: (st) => st?.comments.some((c) => c.id === commentId) === true,
+        refusal: (st, checks) => {
+          pageRefusal(checks);
+          if (!st || st.deletedAt) refuse(404, 'thread_not_found');
+          if (st!.comments.length >= MAX_COMMENTS_PER_THREAD) refuse(409, 'thread_full', { max: MAX_COMMENTS_PER_THREAD });
+          if (!checks.mentions_ok) refuse(400, 'invalid_comment');
+          return refuse(400, 'invalid_request');
+        },
+        yjs: (st) => reconcile(map, threadId, st, now),
+      };
+      break;
+    }
+
+    case 'edit': {
+      const commentId = uuidOr(op.comment_id, 404, 'comment_not_found');
+      const body = bodyOf(op.body, false);
+      const yc = yComment(commentId);
+      if (yc) {
+        if (yc.get('userId') !== by.id) refuse(403, 'forbidden');
+        if (yc.get('deletedAt') !== undefined) refuse(404, 'comment_not_found');
+        checkBudget(doc, body.json.length - JSON.stringify(yc.get('body') ?? null).length);
+      }
+      params[2] = commentId;
+      params[4] = JSON.stringify(body.mentions);
+      params[6] = body.json;
+      params[7] = body.text;
+      const ok = `EXISTS (SELECT 1 FROM comments WHERE id = ?3 AND thread_id = ?2 AND page_id = ?1 AND author_id = ?4
+          AND deleted_at IS NULL AND body <> ?7) AND ${LIVE} AND ${mentionsOk()}`;
+      plan = {
+        writes: [
+          // The Inbox shows what the comment says now, not what an edit took out.
+          s(`UPDATE notifications SET snippet = substr(?8, 1, 200) WHERE page_id = ?1 AND comment_id = ?3 AND ${ok}`),
+          s(`UPDATE comments SET body = ?7, body_text = ?8, edited_at = ?6 WHERE id = ?3 AND ${ok}`),
+        ],
+        held: (st, wrote) => {
+          const c = st?.comments.find((x) => x.id === commentId);
+          return wrote || (!!c && !c.deletedAt && c.userId === by.id && JSON.stringify(c.body) === body.json);
+        },
+        refusal: (st, checks) => {
+          pageRefusal(checks);
+          if (!st) refuse(404, 'thread_not_found');
+          const c = st!.comments.find((x) => x.id === commentId);
+          if (!c || c.deletedAt) refuse(404, 'comment_not_found');
+          if (c!.userId !== by.id) refuse(403, 'forbidden');
+          if (!checks.mentions_ok) refuse(400, 'invalid_comment');
+          return refuse(400, 'invalid_request');
+        },
+        yjs: (st) => reconcile(map, threadId, st, now, { edited: commentId }),
+      };
+      break;
+    }
+
+    case 'delete_comment': {
+      const commentId = uuidOr(op.comment_id, 404, 'comment_not_found');
+      const soft = op.soft === true;
+      const yc = yComment(commentId);
+      if (yc) {
+        if (yc.get('userId') !== by.id && !editor) refuse(403, 'forbidden');
+        if (yc.get('deletedAt') !== undefined) {
+          if (soft) return stored();
+          refuse(404, 'comment_not_found');
+        }
+      }
+      params[2] = commentId;
+      const ok = `EXISTS (SELECT 1 FROM comments WHERE id = ?3 AND thread_id = ?2 AND page_id = ?1 AND deleted_at IS NULL
+          AND (author_id = ?4 OR ?9 = 1)) AND EXISTS (SELECT 1 FROM pages WHERE id = ?1 AND trashed_at IS NULL)`;
+      // The comment is the thread's last one not deleted.
+      const last = `NOT EXISTS (SELECT 1 FROM comments WHERE thread_id = ?2 AND id <> ?3 AND deleted_at IS NULL)`;
+      const writes = [s(`DELETE FROM notifications WHERE page_id = ?1 AND comment_id = ?3 AND ${ok}`)];
+      if (soft) {
+        writes.push(
+          s(`UPDATE comment_threads SET updated_at = ?6, deleted_at = CASE WHEN ${last} THEN ?6 ELSE deleted_at END WHERE id = ?2 AND page_id = ?1 AND ${ok}`),
+          s(`UPDATE comments SET deleted_at = ?6, body = 'null', body_text = '' WHERE id = ?3 AND ${ok}`),
+        );
+      } else {
+        // BlockNote: when no comment is left alive, the thread goes with its soft-deleted ones.
+        writes.push(
+          s(`DELETE FROM notifications WHERE page_id = ?1 AND thread_id = ?2 AND ${last} AND ${ok}`),
+          s(`UPDATE comment_threads SET updated_at = ?6 WHERE id = ?2 AND page_id = ?1 AND NOT ${last} AND ${ok}`),
+          s(`DELETE FROM comments WHERE thread_id = ?2 AND id <> ?3 AND ${last} AND ${ok}`),
+          s(`DELETE FROM comment_threads WHERE id = ?2 AND page_id = ?1 AND ${last} AND ${ok}`),
+          s(`DELETE FROM comments WHERE id = ?3 AND ${ok}`),
+        );
+      }
+      plan = {
+        writes,
+        // A hard delete is held when it deleted now, or D1 lost the comment while the map still shows it.
+        held: (st, wrote) => {
+          const c = st?.comments.find((x) => x.id === commentId);
+          return wrote || (soft ? !!c?.deletedAt : !c && !!yc);
+        },
+        refusal: (st, checks) => {
+          pageRefusal(checks);
+          if (!st && !yThread) refuse(404, 'thread_not_found');
+          const c = st?.comments.find((x) => x.id === commentId);
+          if (!c || c.deletedAt) refuse(404, 'comment_not_found');
+          if (c!.userId !== by.id && !editor) refuse(403, 'forbidden');
+          return refuse(400, 'invalid_request');
+        },
+        yjs: (st) => reconcile(map, threadId, st, now),
+      };
+      break;
+    }
+
+    case 'delete_thread': {
+      if (!editor) refuse(403, 'forbidden');
+      const ok = `EXISTS (SELECT 1 FROM comment_threads WHERE id = ?2 AND page_id = ?1) AND EXISTS (SELECT 1 FROM pages WHERE id = ?1 AND trashed_at IS NULL)`;
+      plan = {
+        writes: [
+          s(`DELETE FROM notifications WHERE page_id = ?1 AND thread_id = ?2 AND ${ok}`),
+          s(`DELETE FROM comments WHERE thread_id = ?2 AND ${ok}`),
+          s(`DELETE FROM comment_threads WHERE id = ?2 AND ${ok}`),
+        ],
+        held: (st, wrote) => wrote || (!st && !!yThread),
+        refusal: (_st, checks) => {
+          pageRefusal(checks);
+          return refuse(404, 'thread_not_found');
+        },
+        yjs: (st) => reconcile(map, threadId, st, now),
+      };
+      break;
+    }
+
+    case 'resolve':
+    case 'unresolve': {
+      const resolve = op.op === 'resolve';
+      const ok = `id = ?2 AND page_id = ?1 AND deleted_at IS NULL AND EXISTS (SELECT 1 FROM pages WHERE id = ?1 AND trashed_at IS NULL)`;
+      plan = {
+        writes: [s(resolve
+          ? `UPDATE comment_threads SET resolved_at = ?6, resolved_by = ?4 WHERE resolved_at IS NULL AND ${ok}`
+          : `UPDATE comment_threads SET resolved_at = NULL WHERE resolved_at IS NOT NULL AND ${ok}`)],
+        held: (st) => !!st && !st.deletedAt && st.resolved === resolve,
+        refusal: (_st, checks) => {
+          pageRefusal(checks);
+          return refuse(404, 'thread_not_found');
+        },
+        yjs: (st) => reconcile(map, threadId, st, now),
+      };
+      break;
+    }
+
+    case 'react':
+    case 'unreact': {
+      const commentId = uuidOr(op.comment_id, 404, 'comment_not_found');
+      if (!isReactionEmoji(op.emoji)) refuse(400, 'invalid_reaction');
+      const add = op.op === 'react';
+      const yc = yComment(commentId);
+      if (yc) {
+        if (yc.get('deletedAt') !== undefined) refuse(404, 'comment_not_found');
+        const has = (yc.get('reactionsByUser') as Y.Map<unknown>).has(reactionKey(by.id, op.emoji));
+        if (has === add) return stored();
+      }
+      if (add) checkBudget(doc, ENTRY_BYTES);
+      params[2] = commentId;
+      params.push(op.emoji);
+      const mine = `EXISTS (SELECT 1 FROM json_each(c.reactions) r, json_each(r.value, '$.users') ru WHERE r.value ->> '$.emoji' = ?10 AND ru.value = ?4)`;
+      const ok = `EXISTS (SELECT 1 FROM comments c WHERE c.id = ?3 AND c.thread_id = ?2 AND c.page_id = ?1 AND c.deleted_at IS NULL
+          AND ${add ? 'NOT ' : ''}${mine}) AND EXISTS (SELECT 1 FROM pages WHERE id = ?1 AND trashed_at IS NULL)`;
+      const write = add
+        ? `UPDATE comments SET reactions = CASE
+             WHEN EXISTS (SELECT 1 FROM json_each(reactions) r WHERE r.value ->> '$.emoji' = ?10)
+             THEN (SELECT json_group_array(CASE WHEN r.value ->> '$.emoji' = ?10 THEN json_insert(r.value, '$.users[#]', ?4) ELSE json(r.value) END)
+                   FROM json_each(reactions) r)
+             ELSE json_insert(reactions, '$[#]', json_object('emoji', ?10, 'users', json_array(?4))) END
+           WHERE id = ?3 AND ${ok}`
+        : `UPDATE comments SET reactions = (SELECT json_group_array(json(x.v)) FROM (
+               SELECT CASE WHEN r.value ->> '$.emoji' = ?10
+                 THEN json_set(r.value, '$.users', (SELECT json_group_array(ru.value) FROM json_each(r.value, '$.users') ru WHERE ru.value <> ?4))
+                 ELSE json(r.value) END AS v FROM json_each(reactions) r) x
+             WHERE json_array_length(x.v, '$.users') > 0)
+           WHERE id = ?3 AND ${ok}`;
+      plan = {
+        writes: [s(write)],
+        held: (st) => {
+          const c = st?.comments.find((x) => x.id === commentId);
+          return !!c && !c.deletedAt && c.reactions.some((r) => r.emoji === op.emoji && r.userIds.includes(by.id)) === add;
+        },
+        refusal: (st, checks) => {
+          pageRefusal(checks);
+          if (!st) refuse(404, 'thread_not_found');
+          return refuse(404, 'comment_not_found');
+        },
+        yjs: (st) => reconcile(map, threadId, st, now),
+      };
+      break;
+    }
+
+    case 'add_to_document': {
+      const range = textRange(doc, op.selection);
+      if (!range) refuse(400, 'comment_range_invalid');
+      const r = range!;
+      if (yThread) {
+        const meta = yThread.get('metadata') as ThreadMeta | undefined;
+        if (meta?.anchor !== 'text' || yComments()[0]?.get('userId') !== by.id) refuse(400, 'comment_anchor_invalid');
+        if ((meta as { quote: string }).quote !== '') return stored();
+      }
+      checkBudget(doc, r.quote.length);
+      params.push(r.quote, r.block);
+      const ok = `EXISTS (SELECT 1 FROM comment_threads WHERE id = ?2 AND page_id = ?1 AND anchor = 'text' AND created_by = ?4
+          AND block_id IS NULL AND deleted_at IS NULL) AND ${LIVE}`;
+      plan = {
+        writes: [
+          s(`UPDATE comments SET block_id = ?11 WHERE thread_id = ?2 AND ${ok}`),
+          s(`UPDATE comment_threads SET quote = ?10, block_id = ?11 WHERE id = ?2 AND ${ok}`),
+        ],
+        held: (st) => !!st && st.metadata.anchor === 'text' && st.quote !== '' && st.comments[0]?.userId === by.id,
+        refusal: (st, checks) => {
+          pageRefusal(checks);
+          if (!st || st.deletedAt) refuse(404, 'thread_not_found');
+          return refuse(400, 'comment_anchor_invalid');
+        },
+        yjs: (st) => {
+          reconcile(map, threadId, st, now);
+          // The map did not show the thread placed (else the stored thread was answered above): the mark.
+          for (const seg of r.segments) seg.text.format(seg.from, seg.to - seg.from, { [commentMarkKey(threadId)]: COMMENT_MARK_ATTRS(threadId) });
+        },
+      };
+      break;
+    }
+
+    default:
+      return refuse(400, 'invalid_request');
+  }
+
+  const checks = s(`SELECT (SELECT trashed_at IS NULL FROM pages WHERE id = ?1) AS live, (SELECT kind FROM pages WHERE id = ?1) AS kind,
+      ${mentionsOk()} AS mentions_ok, ${anchorOk} AS anchor_ok`);
+  const readBack = s(threadJsonSql('?2', '?1'));
+  let results: D1Result[];
+  try {
+    results = await db.batch([checks, ...plan.writes, readBack]);
+  } catch (e) {
+    console.warn('ROOM_THREAD_SAVE_FAILED', pageId, e instanceof Error ? e.name : typeof e);
+    return refuse(503, 'comment_save_retry');
+  }
+  const st = threadFromJson((results.at(-1)?.results[0] as { j?: string } | undefined)?.j);
+  const wrote = results.slice(1, -1).some((r) => (r.meta.changes ?? 0) > 0);
+  if (!plan.held(st, wrote)) plan.refusal(st, results[0]!.results[0] as Checks);
+  try {
+    room.apply(() => plan.yjs(st));
+  } catch (e) {
+    // D1 holds the write: the retry applies what is missing here (F23).
+    console.error('ROOM_THREAD_APPLY_FAILED', pageId, e instanceof Error ? e.name : typeof e);
+    return refuse(503, 'comment_save_retry');
+  }
+  const now2 = map.get(threadId);
+  if (now2) return { ok: true, thread: yToThread(now2) };
+  // Deleted: the thread as it was, marked deleted.
+  const gone = st ?? (yThread ? yToThread(yThread) : null);
+  return { ok: true, thread: gone ? { ...gone, deletedAt: new Date(now) } : refuse(404, 'thread_not_found') };
+}
+
+/** Sets `key` when its value differs (an unchanged map writes no Yjs update). */
+function setIf(m: Y.Map<unknown>, key: string, v: unknown): void {
+  if (m.get(key) !== v || !m.has(key)) m.set(key, v);
+}
+
+const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
+
+/**
+ * Makes the map's entry for `threadId` match D1's thread `st` (null: D1 has none, so neither does
+ * the map). Comments missing in the map are inserted in D1's order, deleted ones removed or
+ * marked, reactions and the resolve state copied; `edited`'s body is copied when it differs.
+ */
+function reconcile(map: Y.Map<Y.Map<unknown>>, threadId: string, st: Stored | null, now: number, opts: { edited?: string } = {}): void {
+  if (!st) {
+    if (map.has(threadId)) map.delete(threadId);
+    return;
+  }
+  const { quote: _quote, ...data } = st;
+  const y = map.get(threadId);
+  if (!y) {
+    map.set(threadId, threadToY(data));
+    return;
+  }
+  setIf(y, 'updatedAt', st.updatedAt.getTime());
+  if (y.get('resolved') !== st.resolved) {
+    y.set('resolved', st.resolved);
+    y.set('resolvedUpdatedAt', st.resolved ? st.resolvedUpdatedAt!.getTime() : now);
+    if (st.resolved) y.set('resolvedBy', st.resolvedBy);
+  }
+  if (st.deletedAt) setIf(y, 'deletedAt', st.deletedAt.getTime());
+  if (!same(y.get('metadata'), st.metadata)) y.set('metadata', st.metadata);
+  const arr = y.get('comments') as Y.Array<Y.Map<unknown>>;
+  const want = new Map(st.comments.map((c) => [c.id, c]));
+  for (let i = arr.length - 1; i >= 0; i--) if (!want.has(arr.get(i).get('id') as string)) arr.delete(i, 1);
+  st.comments.forEach((c, i) => {
+    const ids = arr.toArray().map((x) => x.get('id'));
+    const at = ids.indexOf(c.id);
+    if (at === -1) {
+      arr.insert(Math.min(i, arr.length), [commentToY(c)]);
+      return;
+    }
+    const yc = arr.get(at);
+    if (c.deletedAt) {
+      if (yc.get('deletedAt') === undefined) {
+        yc.set('deletedAt', c.deletedAt.getTime());
+        yc.set('body', undefined);
+      }
+    } else if (opts.edited === c.id && !same(yc.get('body'), c.body)) {
+      yc.set('body', c.body);
+      yc.set('updatedAt', c.updatedAt.getTime());
+      yc.set('metadata', c.metadata);
+    }
+    const reactions = yc.get('reactionsByUser') as Y.Map<unknown>;
+    const keys = new Set<string>();
+    for (const r of c.reactions) {
+      for (const u of r.userIds) {
+        const k = reactionKey(u, r.emoji);
+        keys.add(k);
+        if (!reactions.has(k)) reactions.set(k, reactionToY(r.emoji, r.createdAt.getTime(), u));
+      }
+    }
+    for (const k of [...reactions.keys()]) if (!keys.has(k)) reactions.delete(k);
+  });
+}

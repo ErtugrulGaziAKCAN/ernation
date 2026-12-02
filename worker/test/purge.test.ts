@@ -238,8 +238,10 @@ describe('limits (free plan)', () => {
     expect(await res.json()).toEqual({ ok: true });
     console.log(`purge of ${PURGE_MAX_PAGES} pages: ${counting.rowsWritten()} rows written, ${counting.rowsRead()} read, ${counting.calls()} D1 calls`);
     // Measured 2026-12-01 (fix round 1): 5,049 rows written, ~52,300 read, 4 D1 calls (session, purge batch, the drain's two).
+    // Re-measured 2026-12-02 with comment_threads in purgeStatements (Plan 6 Task 3, F37): 5,049 written
+    // (no thread rows here), ~60,300 read (each statement walks the 1,000-page set again), 4 D1 calls.
     expect(counting.rowsWritten()).toBeLessThanOrEqual(5_500);
-    expect(counting.rowsRead()).toBeLessThanOrEqual(60_000);
+    expect(counting.rowsRead()).toBeLessThanOrEqual(66_000);
     expect(counting.calls()).toBeLessThanOrEqual(4);
     expect(await count(`SELECT COUNT(*) AS n FROM pages WHERE parent_id = ?`, page)).toBe(0);
     // The rooms the request could not drain wait for the cron.

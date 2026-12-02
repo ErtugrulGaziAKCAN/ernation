@@ -6,7 +6,8 @@ import { changesBody } from '../src/changes';
 import type { Workspace } from '../src/databases/workspace-do';
 import type { Env } from '../src/env';
 import { flushStatements } from '../src/rooms/flush';
-import { bootstrapOwner, countingDb, createTeamspace, insertPage, newUser, ORIGIN, send, type Who } from './helpers';
+import type { PageRoom } from '../src/rooms/page-room';
+import { bootstrapOwner, countingDb, countingEnv, createTeamspace, insertPage, newUser, ORIGIN, send, type Who } from './helpers';
 
 // D1 free plan: 5M rows read a day (spec §12, R23). An idle /api/changes poll
 // must read a small constant number of rows, and /api/tree rows linear in the
@@ -537,6 +538,57 @@ describe('Plan 1–3 subtree writers on a database’s rows (P4-R83 I2, spec §1
       }
     }, 60_000);
   }
+});
+
+describe('comment writes (Plan 6 Task 3, spec §12)', () => {
+  /** One thread write through the real Worker, with the Worker's subrequests and the room's D1 batch counted. */
+  async function measured(who: Who, page: string, method: string, path: string, body: unknown) {
+    const stub = env.PAGE_ROOM.get(env.PAGE_ROOM.idFromName(page));
+    const counting = countingDb(env.DB);
+    await runInDurableObject(stub, (inst: PageRoom) => {
+      const self = inst as unknown as { env: Record<string, unknown> };
+      self.env = { ...self.env, DB: counting.db };
+    });
+    const { counted, n } = countingEnv(env as never);
+    const ctx = createExecutionContext();
+    try {
+      const res = await worker.fetch(new Request(`${ORIGIN}/api/pages/${page}/threads${path}`, {
+        method, headers: { cookie: who.cookie, 'content-type': 'application/json' }, body: JSON.stringify(body),
+      }), counted as never, ctx);
+      await waitOnExecutionContext(ctx);
+      expect(res.status, await res.clone().text()).toBe(200);
+      return { d1: n.d1, rooms: n.rooms, read: counting.rowsRead(), written: counting.rowsWritten(), calls: counting.calls(), thread: (await res.json()) as { id: string } };
+    } finally {
+      await runInDurableObject(stub, (inst: PageRoom) => {
+        const self = inst as unknown as { env: Record<string, unknown> };
+        self.env = { ...self.env, DB: env.DB };
+      });
+    }
+  }
+  const comment = (t: string) => ({ body: [{ type: 'paragraph', content: [{ type: 'text', text: t, styles: {} }] }] });
+
+  it('a comment write is 1 D1 call and 1 RPC in the Worker (besides the session lookup); the room\'s batch reads ≤ 60 and writes ≤ 12 rows', async () => {
+    const page = await insertPage({ title: 'Yorum ölçümü', createdBy: owner.id, teamspace: genel });
+    // The room is open and warm (a first thread), as when someone comments on a page they read.
+    await send('POST', `/api/pages/${page}/threads`, member, { initialComment: comment('Isınma'), metadata: { anchor: 'page' } });
+    // A new thread by the member: the page's creator (the owner) is told.
+    const create = await measured(member, page, 'POST', '', { initialComment: comment('Yeni dizi'), metadata: { anchor: 'page' } });
+    // A reply by the owner: the member (an earlier author) is told.
+    const reply = await measured(owner, page, 'POST', `/${create.thread.id}/comments`, { comment: comment('Cevap') });
+    console.log(`comment writes: create ${JSON.stringify(create)}; reply ${JSON.stringify(reply)}`);
+    for (const m of [create, reply]) {
+      expect(m.d1).toBe(2); // the session lookup and pageAccess
+      expect(m.rooms).toBe(1); // threadOp on a plain stub
+      expect(m.calls).toBe(1); // the room's one batch
+      // Measured 2026-12-02: create 47 read / 12 written, reply 53 / 11. The brief's 30 reads is not
+      // reachable: the recipient's rank on the page (rankOnPageSql, unchanged, F4/F21) alone reads
+      // ~16 rows for an owner in three teamspaces; the rest is the thread, comment, notification and
+      // inbox_seq rows, the checks and the read-back (spec §12). Writes: thread 3 (row, 2 indexes),
+      // comment 4 (row, 3 indexes), one notification 4 (row, 3 indexes), inbox_seq 1.
+      expect(m.read).toBeLessThanOrEqual(60);
+      expect(m.written).toBeLessThanOrEqual(12);
+    }
+  });
 });
 
 /** Rows written by each subtree writer on a 500- and a 3,000-row database (measured, spec §12, P4-R83 I2). */

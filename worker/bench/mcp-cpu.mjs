@@ -108,8 +108,19 @@ const KV = {
 };
 
 // Page rooms: content writes are one RPC to the page's Durable Object, which converts the
-// markdown and copies D1 on its own CPU budget; only the Worker's side is measured here.
-const roomStub = { writeContent: async () => ({ ok: true, editedAt: Date.now() }) };
+// markdown and copies D1 on its own CPU budget; only the Worker's side is measured here. A
+// comment-thread write (Plan 6 Task 3) is one `threadOp` RPC too, answered with the thread.
+const threadAnswer = (body) => {
+  const at = new Date();
+  return {
+    type: 'thread', id: crypto.randomUUID(), createdAt: at, updatedAt: at, resolved: false, metadata: { anchor: 'page' },
+    comments: [{ type: 'comment', id: crypto.randomUUID(), userId: 'x', createdAt: at, updatedAt: at, reactions: [], metadata: { author: { id: 'x', name: 'Sahip' } }, body }],
+  };
+};
+const roomStub = {
+  writeContent: async () => ({ ok: true, editedAt: Date.now() }),
+  threadOp: async (op) => ({ ok: true, thread: threadAnswer(op.body) }),
+};
 const PAGE_ROOM = { idFromName: (n) => n, get: () => roomStub };
 // The Workspace DO (Plan 4 Task 8): row values and queries are one RPC each, answered with JSON
 // text the DO builds (recorded shapes below); only the Worker's side is measured here.
@@ -234,7 +245,7 @@ async function measure(fn) {
   const t0 = cpu();
   const res = await fn();
   // A refused call would measure the refusal: stop instead.
-  if (res?.text && /"isError":true/.test(await res.text())) throw new Error(`the measured call was refused: ${current}`);
+  if (res?.status >= 400 || (res?.text && /"isError":true/.test(await res.text()))) throw new Error(`the measured call was refused: ${current}`);
   const total = cpu() - t0;
   return { worker: (total - sqliteCpu) / 1000, sqlite: sqliteCpu / 1000, d1: roundTrips };
 }
@@ -265,6 +276,13 @@ const scenarios = [
   ['move-pages ×3 under GOREV-1 (one address lookup)', 'moveRow'],
   // Plan 4 Task 9: the Worker resolves the id and passes the DO's JSON through.
   ['duplicate-page (DO stubbed)', () => mcp('tools/call', { name: 'duplicate-page', arguments: { id: gorevRow } })],
+  // Plan 6 Task 3: a comment write over REST (session, pageAccess, one threadOp RPC; the room stubbed).
+  ['POST /api/pages/:id/threads, a short comment (room stubbed)', () => call(`/api/pages/${bodyPage}/threads`, json('POST', {
+    initialComment: { body: [{ type: 'paragraph', content: [{ type: 'text', text: 'Bu bölümü gözden geçirelim.', styles: {} }] }] }, metadata: { anchor: 'page' },
+  }, { cookie }))],
+  ['POST /api/pages/:id/threads, a 16 KB comment (room stubbed)', () => call(`/api/pages/${bodyPage}/threads`, json('POST', {
+    initialComment: { body: [{ type: 'paragraph', content: [{ type: 'text', text: 'uzun yorum '.repeat(1450), styles: {} }] }] }, metadata: { anchor: 'page' },
+  }, { cookie }))],
   // P5-R85: the largest grouped answer (1000 groups + 100 rows, ~150 KB) through the JSON-RPC answer.
   ['query grouped by exact title (1000 of 10,000 groups; DO stubbed)', () => {
     workspaceStub.query = async () => ({ ok: true, value: dbAnswers.grouped });

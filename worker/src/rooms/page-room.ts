@@ -9,10 +9,12 @@ import { YServer } from 'y-partyserver';
 import * as awarenessProtocol from 'y-protocols/awareness';
 import * as syncProtocol from 'y-protocols/sync';
 import * as Y from 'yjs';
+import { runThreadOp, type ThreadActor, type ThreadOp, type ThreadOpResult } from '../comments/thread-ops';
 import type { Env } from '../env';
 import { checkRoomAccessMany, IDENTITY_HEADER, parseIdentity, roomWrite, type RoomIdentity } from './access';
 import { copyFits, flushStatements } from './flush';
 import { copyBackoff, dueWork, newClock, nextAlarm, type RoomClock } from './schedule';
+import { threadsWriteRefused } from './threads-guard';
 import { roomTiming, type RoomTiming } from './timing';
 
 /** DO SQLite keeps a value up to 2 MB; the Yjs state is stored in 1 MiB chunks. */
@@ -29,6 +31,8 @@ export const ROOM_MAX_DOC_BYTES = 8 * 1024 * 1024;
 const SEED = 'seed';
 /** Transaction origin of loading the stored state on a wake. */
 const LOAD = Symbol('load');
+/** Transaction origin of the room's own comment-thread writes (threadOp): no content edit. */
+const THREAD_OP = Symbol('threads');
 
 /** WebSocket readyState OPEN. */
 const OPEN = 1;
@@ -358,6 +362,8 @@ export class PageRoom extends YServer {
       this.holdStale();
       for (const list of this.held.values()) list.push(update);
       this.localDirty = true;
+      // A comment is not a content edit: no D1 copy, no edit time, no version (the threads are in D1 already).
+      if (origin === THREAD_OP) return;
       const uid = this.editor ?? originUid(origin);
       const now = Date.now();
       const c = this.clock;
@@ -629,11 +635,18 @@ export class PageRoom extends YServer {
           this.handleAwareness(connection, decoding.readVarUint8Array(d));
           return;
         }
-        // Content from a writer (sync step 2 or an update): within the in-memory cap only.
-        if (kind === MESSAGE_SYNC && decoding.readVarUint(d) !== syncProtocol.messageYjsSyncStep1 && !this.isReadOnly(connection)
-          && this.wouldOverflow(bytes.byteLength)) {
-          this.refuseFull(connection);
-          return;
+        // Content from a writer (sync step 2 or an update): never under `threads` (the room is its
+        // only writer, F2), and within the in-memory cap.
+        if (kind === MESSAGE_SYNC && decoding.readVarUint(d) !== syncProtocol.messageYjsSyncStep1 && !this.isReadOnly(connection)) {
+          if (threadsWriteRefused(this.document, decoding.readVarUint8Array(d))) {
+            console.warn('ROOM_THREADS_WRITE_REFUSED', this.name);
+            closeQuietly(connection, 4400, 'threads_write_refused');
+            return;
+          }
+          if (this.wouldOverflow(bytes.byteLength)) {
+            this.refuseFull(connection);
+            return;
+          }
         }
       } catch (e) {
         console.error('ROOM_BAD_MESSAGE', this.name, errorKind(e));
@@ -1022,6 +1035,33 @@ export class PageRoom extends YServer {
   }
 
   /**
+   * A comment-thread write (REST /api/pages/:id/threads…, Plan 6 Task 3; comments/thread-ops.ts):
+   * in the room's write queue, D1 first, then one Yjs transaction on `threads` that the normal
+   * update path broadcasts; the room's state is stored at once (D1 already holds the write). The
+   * Worker checked the caller's level on the live page (`by.level`). Like `writeContent`, the
+   * caller uses a plain stub and the room names itself from `pageId`.
+   */
+  async threadOp(op: ThreadOp, by: ThreadActor, pageId: string): Promise<ThreadOpResult> {
+    const own = this.ctx.id.name;
+    if (typeof pageId !== 'string' || (own !== undefined && own !== pageId)) return { ok: false, status: 404, code: 'page_not_found' };
+    await this.setName(pageId);
+    const run = this.running.then(async (): Promise<ThreadOpResult> => {
+      if (this.purged) return { ok: false, status: 404, code: 'page_not_found' };
+      return runThreadOp({
+        doc: this.document,
+        db: this.roomEnv.DB,
+        pageId: this.name,
+        apply: (fn) => {
+          this.document.transact(fn, THREAD_OP);
+          if (this.localDirty) this.saveLocal();
+        },
+      }, op, by);
+    });
+    this.running = run.catch(() => {});
+    return run;
+  }
+
+  /**
    * Restores version `vid` of this page (POST /api/pages/:id/history/:vid/restore; the Worker
    * checked the content-write level). In the room's run queue, so no alarm or close run lands
    * between the steps:
@@ -1218,8 +1258,8 @@ export class PageRoom extends YServer {
   /**
    * The page's cover, lock or view options changed (PATCH /api/pages/:id, MCP update-page):
    * every open editor gets them as one `meta` message and applies them without a reload. Only
-   * the five known fields go out. The room keeps the newest (by `at`, the write's time; one DO
-   * row) and sends it to every client that connects later; an older one arriving late (two
+   * the known fields go out (the comment options too, F39). The room keeps the newest (by `at`,
+   * the write's time; one DO row) and sends it to every client that connects later; an older one arriving late (two
    * PATCHes' waitUntil calls reordered) is dropped. The lock is not enforced here (Notion's
    * lock is no security control); write rights stay those of the identity.
    */
@@ -1234,6 +1274,8 @@ export class PageRoom extends YServer {
       font: meta.font === 'serif' || meta.font === 'mono' ? meta.font : 'default',
       small_text: meta.small_text === true,
       full_width: meta.full_width === true,
+      comments_top: meta.comments_top === 'off' ? 'off' : 'show',
+      comments_inline: meta.comments_inline === 'minimal' ? 'minimal' : 'margin',
     });
     this.ctx.storage.sql.exec('INSERT OR REPLACE INTO page_meta (id, at, json) VALUES (1, ?, ?)', at, message);
     this.broadcastCustomMessage(message);
@@ -1293,7 +1335,11 @@ export function roomStub(env: Env, pageId: string): DurableObjectStub<PageRoom> 
 }
 
 /** What PageRoom.pageMeta broadcasts: the page fields an open editor shows besides its content. */
-export type PageMeta = { cover: string | null; locked: boolean; font: string; small_text: boolean; full_width: boolean };
+export type PageMeta = {
+  cover: string | null; locked: boolean; font: string; small_text: boolean; full_width: boolean;
+  /** Page comment options (Plan 6 Task 3, F39): the discussion above the body, inline comments in the margin or minimal. */
+  comments_top?: 'show' | 'off'; comments_inline?: 'margin' | 'minimal';
+};
 
 /**
  * Tells the page's open editors its new cover, lock and options (run from `waitUntil` after the

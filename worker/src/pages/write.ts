@@ -326,12 +326,20 @@ export async function createPages(
 }
 
 /** The page fields an open editor shows besides its content, and the write's time; PATCH reports them to the page's room. */
-export type PageMetaOut = { cover: string | null; locked: boolean; font: string; small_text: boolean; full_width: boolean; at: number };
+export type PageMetaOut = {
+  cover: string | null; locked: boolean; font: string; small_text: boolean; full_width: boolean;
+  comments_top: 'show' | 'off'; comments_inline: 'margin' | 'minimal'; at: number;
+};
 
 const FONTS = new Set(['default', 'serif', 'mono']);
+/** Page comment options (Plan 6 Task 3, F39): their allowed values. */
+const COMMENT_OPTIONS = { comments_top: new Set(['show', 'off']), comments_inline: new Set(['margin', 'minimal']) } as const;
+/** The PATCH fields an open editor is told about (PageRoom.pageMeta). */
+const META_KEYS = ['cover', 'locked', 'font', 'small_text', 'full_width', 'comments_top', 'comments_inline'] as const;
 
 /**
- * PATCH /api/pages/:id {title?, icon?, cover?, locked?, font?, small_text?, full_width?}: `edit`
+ * PATCH /api/pages/:id {title?, icon?, cover?, locked?, font?, small_text?, full_width?, comments_top?,
+ * comments_inline?}: `edit`
  * (a database's `locked` needs `full`, P5-R71);
  * a locked page takes only unlocking and the view options (with or without other fields). One D1
  * call. The view options are not in the tree: a body of only those writes no `changes` row and
@@ -371,6 +379,11 @@ export async function patchPage(
     if (typeof body[key] !== 'boolean') fail(400, 'invalid_request');
     set(`${key} = $1`, body[key] ? 1 : 0);
   }
+  for (const key of ['comments_top', 'comments_inline'] as const) {
+    if (body[key] === undefined) continue;
+    if (typeof body[key] !== 'string' || !COMMENT_OPTIONS[key].has(body[key])) fail(400, 'invalid_request');
+    set(`${key} = $1`, body[key]);
+  }
   if (!sets.length) fail(400, 'nothing_to_change');
   const touches = body.title !== undefined || body.icon !== undefined || body.cover !== undefined;
   const logged = touches || body.locked !== undefined;
@@ -402,9 +415,14 @@ export async function patchPage(
   const text = pageBody(extra[logged ? 3 : 1]);
   // A row's title, icon or lock: its database's open tables read it again.
   if (onRow && page.kind === 'row' && page.parent_id && (touches || body.locked !== undefined)) onRow(page.parent_id);
-  if (onMeta && ['cover', 'locked', 'font', 'small_text', 'full_width'].some((k) => body[k] !== undefined)) {
+  if (onMeta && META_KEYS.some((k) => body[k] !== undefined)) {
     const out = (JSON.parse(text) as { page: PageMetaOut | null }).page;
-    if (out) onMeta({ cover: out.cover, locked: out.locked, font: out.font, small_text: out.small_text, full_width: out.full_width, at: params[2] as number });
+    if (out) {
+      onMeta({
+        cover: out.cover, locked: out.locked, font: out.font, small_text: out.small_text, full_width: out.full_width,
+        comments_top: out.comments_top, comments_inline: out.comments_inline, at: params[2] as number,
+      });
+    }
   }
   return text;
 }
@@ -779,7 +797,7 @@ export type PurgedRow = { id: string; db: string };
  * asks of the Workspace DO); then their room storage and file chunks are queued in
  * `room_purge_queue` for `drainRoomPurges` (rooms/purge.ts), their own ACLs (c:<id>), favorites,
  * database schemas (with their tombstones, `purged_rows`), the linked views they host or show
- * (Plan 5: `linked_views` rows whose host or database goes), comments, notifications, history and
+ * (Plan 5: `linked_views` rows whose host or database goes), comment threads, comments, notifications, history and
  * `files` rows go (the files' sizes leave meta.files_bytes and their shards' bytes), and the pages
  * last; the FTS rows go with them (trigger). Shared by the daily cron (purgeTrash) and the trash's
  * "Kalıcı olarak sil" (purgePage), so both delete the same things.
@@ -794,6 +812,7 @@ function purgeStatements(db: D1Database, set: string, binds: unknown[], now: num
     s(`DELETE FROM purged_rows WHERE database_id IN (${set})`),
     s(`DELETE FROM databases WHERE page_id IN (${set})`),
     s(`DELETE FROM linked_views WHERE host_id IN (${set}) OR database_id IN (${set})`),
+    s(`DELETE FROM comment_threads WHERE page_id IN (${set})`),
     s(`DELETE FROM comments WHERE page_id IN (${set})`),
     s(`DELETE FROM notifications WHERE page_id IN (${set})`),
     s(`DELETE FROM history WHERE page_id IN (${set})`),
@@ -828,7 +847,7 @@ export async function purgeTrash(db: D1Database, now: number): Promise<{ rows: P
  * refused (413 purge_too_large) and stays for the cron, which deletes it 30 days after it was
  * trashed. Measured (worker/test/purge.test.ts, spec §12): 1,000 pages write ~5,050 rows (the
  * page, its index entries and FTS row, its queue row and its index entry; its history, files and
- * favorites add theirs) and read ~52,000.
+ * favorites add theirs) and read ~60,000 (each statement walks the set again).
  */
 export const PURGE_MAX_PAGES = 1000;
 /** Rows a subtree walk yields at most: one past the cap, so an oversize subtree shows as such and nothing walks further. */
