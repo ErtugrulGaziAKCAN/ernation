@@ -5,12 +5,14 @@ import { axeFindings, domFindings, themeFindings, type Finding, type Note } from
 import { catalog, ellipsisFor, SCREENS, type Screen } from './screens';
 import { SEED_FILE, stateFile, type Seed } from './seed';
 import { CELLS, OUT, type Cell } from './matrix';
+import { sliceError, sliceScreens as screens, sliceTag, unknownScreens as unknown } from './select';
 
 // The app-wide UI sweep (Plan 1 Task 18): every screen of screens.ts in every
 // matrix cell (matrix.ts: light/dark × tr/en × sizes), each in a fresh
 // browser context with the seeded person's session. Per screen: a full-page
 // screenshot and the checks (console errors, unexpected ≥ 400 answers, text,
 // overlap, reachability, axe). One test per cell; the cells run in parallel.
+// SWEEP_SCREENS and SWEEP_SLICE narrow the screens (select.ts).
 // summary.ts tiles the screenshots into e2e/.sweep/index.html.
 
 export type ScreenResult = {
@@ -112,13 +114,9 @@ async function settle(page: Page) {
 
 test.describe.configure({ mode: 'parallel' });
 
-/** SWEEP_SCREENS=a,b limits a run to those screens; an unknown name fails the run (no silent empty sweep). */
-const only = process.env.SWEEP_SCREENS?.split(',').map((n) => n.trim()).filter(Boolean);
-const unknown = (only ?? []).filter((n) => !SCREENS.some((s) => s.name === n));
-const screens = only ? SCREENS.filter((s) => only.includes(s.name)) : SCREENS;
-
 test('SWEEP_SCREENS names known screens', () => {
   expect(unknown, `unknown screens in SWEEP_SCREENS; known: ${SCREENS.map((s) => s.name).join(', ')}`).toEqual([]);
+  expect(sliceError).toBeNull();
   expect(screens.length).toBeGreaterThan(0);
 });
 
@@ -134,7 +132,7 @@ for (const cell of CELLS) {
     for (const screen of screens) {
       results.push(await openScreen(browser, cell, screen, seed, shotDir));
     }
-    writeFileSync(join(OUT, 'results', `${cell.id}.json`), JSON.stringify(results, null, 2));
+    writeFileSync(join(OUT, 'results', `${cell.id}${sliceTag}.json`), JSON.stringify(results, null, 2));
     const failed = results.flatMap((r) => r.findings.map((f) => `${r.screen} [${f.check}] ${f.detail}`));
     expect(failed, `${failed.length} findings in ${cell.id} (see e2e/.sweep/index.html)`).toEqual([]);
   });
