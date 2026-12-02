@@ -1,6 +1,6 @@
 // Block[] -> ErNation markdown (see markdown.ts for the dialect).
 import { buttonTemplate } from './button';
-import { attrs, escAttr, escapeLabel, inlineToMarkdown, keepEdgeSpace } from './markdown-inline';
+import { attrs, escAttr, escapeLabel, HIDDEN_REF, inlineToMarkdown, keepEdgeSpace } from './markdown-inline';
 import type { Block, InlineContent, TableContent } from './types';
 
 const COLOR_ATTR = (bg: string) => (bg === 'default' ? 'default' : `${bg}_background`);
@@ -94,6 +94,8 @@ function table(b: Block, ind: string, out: string[]): void {
 
 function mediaTag(b: Block): string {
   const p = b.props;
+  // A file of a page the reader cannot see (markdown-edit.ts maskBlocks): nothing of it.
+  if (p.url === HIDDEN_REF) return `<${b.type} hidden/>`;
   const opt = (v: unknown, d: unknown) => (v !== undefined && v !== d ? String(v) : undefined);
   return `<${b.type}${attrs([
     ['src', str(p.url)],
@@ -173,6 +175,11 @@ function writeBlock(b: Block, depth: number, out: string[], number: number | und
       table(b, ind, out);
       return children();
     case 'bookmark':
+      // A bookmark of a page the reader cannot see (markdown-edit.ts maskBlocks): nothing of it.
+      if (p.url === HIDDEN_REF) {
+        out.push(`${ind}<bookmark hidden/>`);
+        return children();
+      }
       out.push(
         `${ind}<bookmark${attrs([
           ['url', str(p.url)],
@@ -205,7 +212,8 @@ function writeBlock(b: Block, depth: number, out: string[], number: number | und
     case 'pageLink':
     case 'subpage': {
       const tag = b.type === 'pageLink' ? 'page-link' : 'page';
-      out.push(`${ind}<${tag}${attrs([['id', str(p.pageId)]])}>${escapeLabel(str(p.label))}</${tag}>`);
+      const ref = p.pageId === HIDDEN_REF ? ' hidden' : attrs([['id', str(p.pageId)]]);
+      out.push(`${ind}<${tag}${ref}>${escapeLabel(str(p.label))}</${tag}>`);
       return children();
     }
     case 'button': {
@@ -218,7 +226,7 @@ function writeBlock(b: Block, depth: number, out: string[], number: number | und
     }
     case 'database':
       // An inline database (its own block) or a linked view of one (F32): no text of its own.
-      out.push(`${ind}<database${attrs([['id', str(p.databaseId)], ['link', str(p.linkId) || undefined]])}/>`);
+      out.push(p.databaseId === HIDDEN_REF ? `${ind}<database hidden/>` : `${ind}<database${attrs([['id', str(p.databaseId)], ['link', str(p.linkId) || undefined]])}/>`);
       return children();
     default:
       if (MEDIA.has(b.type)) out.push(ind + mediaTag(b));

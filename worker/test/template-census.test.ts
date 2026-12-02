@@ -68,6 +68,28 @@ const V1: Record<string, Case[]> = {
   'PATCH /data_sources/:id': [{ byId: (id) => rest('PATCH', `/v1/data_sources/${id}`, { title: [{ type: 'text', text: { content: 'Ajan' } }] }) }],
   'POST /data_sources/:id/query': [{ byId: (id) => rest('POST', `/v1/data_sources/${id}/query`, {}) }],
   'GET /pages/:id/properties/:propId': [{ byId: (id) => rest('GET', `/v1/pages/${id}/properties/title`) }],
+  // Task 4's pages and Markdown routes (merged with Task 3).
+  'GET /pages/:id': [{ byId: (id) => rest('GET', `/v1/pages/${id}`) }],
+  'POST /pages': [
+    { byId: (id) => rest('POST', '/v1/pages', { parent: { page_id: id }, properties: { title: { title: [{ type: 'text', text: { content: 'Ajan' } }] } }, markdown: 'ajan' }) },
+    { byId: (id) => rest('POST', '/v1/pages', { parent: { data_source_id: id }, properties: {} }) },
+    { byId: (id) => rest('POST', '/v1/pages', { parent: { database_id: id }, properties: {} }) },
+  ],
+  'PATCH /pages/:id': [
+    { byId: (id) => rest('PATCH', `/v1/pages/${id}`, { icon: { type: 'emoji', emoji: '🤖' } }) },
+    { byId: (id) => rest('PATCH', `/v1/pages/${id}`, { in_trash: true }) },
+    { byId: (id) => rest('PATCH', `/v1/pages/${id}`, { properties: { title: { title: [{ type: 'text', text: { content: 'Ajan' } }] } } }) },
+  ],
+  'POST /pages/:id/move': [
+    { byId: (id) => rest('POST', `/v1/pages/${id}/move`, { parent: { page_id: plain } }) },
+    { byId: (id) => rest('POST', `/v1/pages/${plain}/move`, { parent: { page_id: id } }) },
+    { byId: (id) => rest('POST', `/v1/pages/${plain}/move`, { parent: { data_source_id: id } }) },
+  ],
+  'GET /pages/:id/markdown': [{ byId: (id) => rest('GET', `/v1/pages/${id}/markdown`) }],
+  'PATCH /pages/:id/markdown': [
+    { byId: (id) => rest('PATCH', `/v1/pages/${id}/markdown`, { type: 'insert_content', insert_content: { content: 'ajan' } }) },
+    { byId: (id) => rest('PATCH', `/v1/pages/${id}/markdown`, { type: 'replace_content', replace_content: { new_str: 'ajan' } }) },
+  ],
 };
 
 const MCP: Record<string, Case[]> = {

@@ -5,7 +5,7 @@ import type { Env } from '../env';
 import { DbCacheStore, type DbCache, type Ensured } from './cache';
 import { Computer, FORMULA_CALL_STEPS, workspaceZone } from './compute';
 import { acceptLive, expireLive, liveMaxMs, nextExpiry, notify } from './live';
-import { actorView, exportRows, presentAgentRows, presentRows, propertyItems, queryRows, readRows } from './query';
+import { actorView, exportRows, notionPage, presentAgentRows, presentRows, propertyItems, queryRows, readRows } from './query';
 import { ok, refuse, type DbResult } from './result';
 import { countWrites, hourFreeAt } from './count-writes';
 import { createRows, reconcile, writeValues, type AgentWrite, type RowsCtx } from './rows';
@@ -857,6 +857,22 @@ export class Workspace extends DurableObject {
       const r = await readRows(ctx, by, ids, opts);
       const list = Array.isArray(ids) ? ids.filter((id): id is string => typeof id === 'string') : [];
       this.cache.trim(this.cache.component(list.flatMap((id) => this.cache.findRow(id)?.db.id ?? [])));
+      this.announce(ctx);
+      return r;
+    });
+  }
+
+  /**
+   * GET /v1/pages/:id of a row (query.ts `notionPage`): Notion's page object as the reader sees it,
+   * built as a /v1 query's results are. The DO checks the reader's access to the row itself.
+   * `trashedAt`: the page's, from the Worker's access read.
+   */
+  notionPage(by: Caller, rowId: string, opts: { origin?: string; lang?: 'tr' | 'en'; trashedAt?: number | null }): Promise<DbResult<string>> {
+    return this.lock(async () => {
+      const ctx = this.rowsCtx();
+      const r = await notionPage(ctx, by, rowId, opts);
+      const db = this.cache.findRow(rowId)?.db.id;
+      this.cache.trim(this.cache.component(db ? [db] : []));
       this.announce(ctx);
       return r;
     });

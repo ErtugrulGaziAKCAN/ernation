@@ -89,7 +89,7 @@ function joinText(nodes: PmNode[]): PmNode[] {
   return out;
 }
 
-function inlineToNodes(items: InlineContent[], plain = false): PmNode[] {
+export function inlineToNodes(items: InlineContent[], plain = false): PmNode[] {
   const nodes: PmNode[] = [];
   for (const item of items) {
     if (item.type === 'text') nodes.push(...styledTextToNodes(item, plain));

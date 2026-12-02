@@ -6,8 +6,12 @@
 // Offsets count Unicode code points, as SQLite's substr() and length() do on TEXT: D1 sends only
 // the window a part needs, never the whole body.
 
-/** At most this many characters of markdown per `fetch` call. */
-export const FETCH_PART_CHARS = 400_000;
+/**
+ * At most this many characters of markdown per `fetch` / `GET /v1/pages/:id/markdown` call. A part
+ * is masked for its reader (content.ts maskPart, Plan 7 Task 4): 200,000 characters keep a masked
+ * read under 8 ms p90 of Worker CPU on a dense body (P7-R62; 400,000 measured 8–12 ms).
+ */
+export const FETCH_PART_CHARS = 200_000;
 /** Characters read past the cap, so the line after a cut point can be checked. */
 export const FETCH_LOOKAHEAD = 64;
 

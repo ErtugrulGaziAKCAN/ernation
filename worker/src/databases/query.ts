@@ -1839,3 +1839,43 @@ export function propertyItems(
     return ok(itemsPage(prop, rowId, items, offset, size));
   });
 }
+
+/**
+ * GET /v1/pages/:id of a row (Workspace.notionPage; the Task 3 + Task 4 merge): the row as Notion's
+ * page object, built by the code a /v1 query's results use (notionRowOf, rowMetaOf, notionCtxOf), so
+ * both answers agree: the parent's data source id (`COALESCE(data_source_id, page_id)`), formula
+ * result types, typed rollup items, hidden relation counts, people named only when the reader may
+ * list them, and pages the values name that the reader cannot see masked (one D1 lookup, only when
+ * a value names one). `trashedAt`: the page's own, from the Worker's access read (a trashed row is
+ * read from D1 here). A row the reader cannot see → 404 page_not_found; a template or a row of a
+ * database under one (P7-R57) → 404 alike; a page that is no row → 400 not_a_row.
+ */
+export function notionPage(
+  ctx: RowsCtx,
+  by: Caller,
+  rowId: string,
+  opts: { origin?: string; lang?: 'tr' | 'en'; trashedAt?: number | null },
+): Promise<DbResult<string>> {
+  return catching(async () => {
+    if (!UUID.test(rowId)) return refuse(404, 'page_not_found');
+    const origin = opts.origin ?? '';
+    if (typeof origin !== 'string' || origin.length > 200) return refuse(400, 'invalid_request');
+    const locale = opts.lang === 'en' ? 'en' : 'tr';
+    const tz = ctx.computer.tz;
+    const loaded = await pickRows(ctx, by, [rowId], { tz, agent: false, one: true });
+    if (!loaded.ok) return loaded;
+    const { vis, visible, now } = loaded.value;
+    const { db, row, override } = visible[0]!;
+    if (row.template || db.page.under_template) return refuse(404, 'page_not_found');
+    const s = mask(vis, ctx.store, db.schema, row, override);
+    // People the page names: a member's or admin's from the active accounts the DO holds, a guest's asked.
+    if (by.role !== 'guest' && ctx.usersAt.active) vis.nameFrom(ctx.usersAt.active);
+    else {
+      const people = db.schema.properties.filter((p) => p.type === 'people').flatMap((p) => strings(s.row.values[p.id]));
+      await vis.load(ctx.d1, by, [], [...people, s.row.created_by, s.row.edited_by]);
+    }
+    const trashedAt = opts.trashedAt ?? null;
+    const nctx = await notionCtxOf(ctx, by, vis, db, { tz, locale, origin }, referencedPages(db.schema, [s.row], origin), now);
+    return ok(JSON.stringify(toNotionPage({ row: notionRowOf(s, trashedAt), meta: rowMetaOf(db, s.row, trashedAt) }, schemaFor(ctx.store, vis, db.schema), nctx)));
+  });
+}

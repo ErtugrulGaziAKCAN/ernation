@@ -120,6 +120,19 @@ function textObjects(text: string, annotations: NotionAnnotations, url: string |
   }));
 }
 
+/**
+ * Whether a link's text names its own target: the address itself, the id of a page it names
+ * (dashed or not, any case) or another address of one. A reader who cannot see the target never
+ * reads such text: its placeholder shows the inaccessible-page label instead (P7-R65).
+ */
+export function revealsTarget(text: string, href: string, origin: string): boolean {
+  const ids = refsOfHref(href, origin);
+  const t = text.toLowerCase();
+  if (href.trim() !== '' && t.includes(href.trim().toLowerCase())) return true;
+  if (ids.some((id) => t.includes(id) || t.includes(id.replace(/-/g, '')))) return true;
+  return t.split(/\s+/).some((tok) => tok !== '' && refsOfHref(tok, origin).some((id) => ids.includes(id)));
+}
+
 /** Inline content as Notion rich text, complete (long runs split, never cut short). */
 export function toRichText(inline: InlineContent[], ctx: NotionCtx): NotionRichText[] {
   const origin = ctx.origin.replace(/\/+$/, '');
@@ -134,7 +147,12 @@ export function toRichText(inline: InlineContent[], ctx: NotionCtx): NotionRichT
         // A page, a file of a page or a peeked row the reader cannot see: never named.
         if (unseenHref(i.href, origin, ctx.visible)) {
           // Only its text, never the page (Plan 6 F1); every run of it carries the same placeholder.
+          // Text that names the page itself reads as the inaccessible-page label (P7-R65).
           const n = hidden++;
+          if (revealsTarget(i.content.map((c) => c.text).join(''), i.href, origin)) {
+            out.push(...textObjects(INACCESSIBLE_PAGE[ctx.lang], PLAIN, null, n));
+            break;
+          }
           const runs = i.content.length ? i.content : [{ type: 'text', text: '', styles: {} } as StyledText];
           for (const c of runs) out.push(...textObjects(c.text, annotationsOf(c.styles), null, n));
           break;
@@ -296,8 +314,8 @@ export function fromRichText(input: unknown, opts: RichTextOptions = {}): RichTe
   }
 }
 
-/** A stored reference the writer cannot see: a page mention, or a link to a page, with the text the read showed of it. */
-type StoredRef = { item: InlineContent; mention: boolean; text: string };
+/** A stored reference the writer cannot see: a page mention, or a link to a page, with the text the read showed of it (`labelled`: the inaccessible-page label). */
+type StoredRef = { item: InlineContent; labelled: boolean; text: string };
 
 /** Who writes: whether they see page `id`, and the workspace's origin (which `/p/` links are its pages). */
 export type MergeCtx = { visible(id: string): boolean; origin: string };
@@ -307,9 +325,11 @@ function hiddenRefsOf(stored: unknown, ctx: MergeCtx): StoredRef[] {
   const out: StoredRef[] = [];
   for (const i of stored as InlineContent[]) {
     if (!isObj(i)) continue;
-    if (i.type === 'mention' && i.props?.kind === 'page' && !ctx.visible(i.props.id)) out.push({ item: i, mention: true, text: '' });
+    if (i.type === 'mention' && i.props?.kind === 'page' && !ctx.visible(i.props.id)) out.push({ item: i, labelled: true, text: '' });
     else if (i.type === 'link' && typeof i.href === 'string') {
-      if (unseenHref(i.href, ctx.origin, ctx.visible)) out.push({ item: i, mention: false, text: (i.content ?? []).map((c) => c.text).join('') });
+      if (!unseenHref(i.href, ctx.origin, ctx.visible)) continue;
+      const text = (i.content ?? []).map((c) => c.text).join('');
+      out.push({ item: i, labelled: revealsTarget(text, i.href, ctx.origin), text });
     }
   }
   return out;
@@ -397,7 +417,7 @@ export function mergeHiddenRefs(stored: unknown, incoming: readonly RichInline[]
     if (i.n !== next || !ref) return refused;
     let text = i.text.text;
     while (at + 1 < incoming.length && (incoming[at + 1] as HiddenRef).type === 'hidden' && (incoming[at + 1] as HiddenRef).n === i.n) text += (incoming[++at] as HiddenRef).text.text;
-    if (ref.mention ? !LABELS.has(text) : text !== ref.text) return refused;
+    if (ref.labelled ? !LABELS.has(text) : text !== ref.text) return refused;
     out.push(ref.item);
     next++;
   }

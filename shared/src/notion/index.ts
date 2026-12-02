@@ -14,6 +14,7 @@ export {
   NOTION_COLORS,
   notionDate,
   pageRefsOf,
+  revealsTarget,
   toRichText,
   type HiddenRef,
   type MergeCtx,

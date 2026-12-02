@@ -92,6 +92,16 @@ export function pageIcon(v: unknown): string | null {
   return iconOf(v);
 }
 
+/** A page cover value, or null; 400 invalid_cover otherwise (callers that check a write before making it, Plan 7 P7-R64). */
+export function pageCover(v: unknown): string | null {
+  return coverOf(v);
+}
+
+/** A page title as a write keeps it; 400 invalid_title / title_too_long otherwise (as pageCover). */
+export function pageTitle(v: unknown): string {
+  return cleanTitle(v);
+}
+
 function iconOf(v: unknown): string | null {
   if (v === null) return null;
   if (typeof v !== 'string') fail(400, 'invalid_icon');
