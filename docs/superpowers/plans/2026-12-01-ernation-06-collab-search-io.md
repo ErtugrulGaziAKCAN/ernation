@@ -164,6 +164,7 @@ INSERT INTO meta (key, value) VALUES ('backfill', '0'); -- the last rid done, or
 | `databases/moves.ts` | fresh value from the rewritten `props` | unchanged | unchanged |
 | Plan 5 `importRows`, `submitForm`, `moveRows` | from the written `props` | defaults | 0 |
 | T8 `createFromTemplate` | from the resolved values | defaults | 0 |
+| Plan 8 `worker/src/import/apply.ts` (`Workspace.importBatch`) | from the imported `props` (insert and update) | defaults (`backlinks` and `page_links` once Task 6's migration is on the branch) | 0 |
 
 **Interfaces:**
 - Consumes: `normalizeForSearch`; `myAclsSql` and `rankOnPageSql` unchanged (the MCP search SQL moves here from `mcp/tools.ts`; no row grant exists, F4); Plan 4 `Schema`, `PropertyDef`, `InlineContent`; `blocksToText`; the DO write paths of Plan 4 Tasks 6 and 9 and Plan 5 Tasks 2 (`moveRows`), 8 (`submitForm`) and 10 (`importRows`); the DO's `schedule()`/`alarm()`.

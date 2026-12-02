@@ -255,7 +255,7 @@ importRoutes.post('/users', async (c) => {
 
 /**
  * POST /api/import/batch (import key; `Content-Type: application/x-ndjson`, at most
- * IMPORT_MAX_BATCH_BYTES by its Content-Length, else 413 import_batch_too_large): one batch of
+ * IMPORT_MAX_BATCH_BYTES by its Content-Length or as the DO reads it, else 413 import_batch_too_large): one batch of
  * import records (Task 3, import/apply.ts). The Worker only checks the key (one D1 call) and hands
  * the request body stream to `Workspace.importBatch` unread (F41: no text read, no JSON parse within
  * its 10 ms); the answer is the DO's JSON text as it is. The records' scope (F7: parents are run
@@ -264,8 +264,9 @@ importRoutes.post('/users', async (c) => {
 importRoutes.post('/batch', async (c) => {
   const { runId: run } = await keyRun(c);
   if (!(c.req.header('content-type') ?? '').toLowerCase().startsWith('application/x-ndjson')) fail(415, 'json_required');
-  const length = Number(c.req.header('content-length') ?? NaN);
-  if (!Number.isSafeInteger(length) || length > IMPORT_MAX_BATCH_BYTES) fail(413, 'import_batch_too_large', { params: { max: IMPORT_MAX_BATCH_BYTES } });
+  // A declared size over the limit is refused here; a chunked body (no Content-Length) is counted by the DO as it reads.
+  const declared = c.req.header('content-length');
+  if (declared !== undefined && !(Number(declared) <= IMPORT_MAX_BATCH_BYTES)) fail(413, 'import_batch_too_large', { params: { max: IMPORT_MAX_BATCH_BYTES } });
   const body = c.req.raw.body;
   if (body === null) fail(400, 'invalid_request');
   const text = unwrap(await workspace(c.env).importBatch(run, body));

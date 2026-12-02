@@ -1,4 +1,5 @@
 import { env, runInDurableObject, SELF } from 'cloudflare:test';
+import { IMPORT_MAX_STATEMENTS } from '@ernation/shared';
 import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import { app } from '../src/app';
 import type { Workspace } from '../src/databases/workspace-do';
@@ -535,6 +536,20 @@ describe('limits (F18, F29, F35, F41)', () => {
     // Over the byte limit by its Content-Length, or not NDJSON: refused before the DO.
     expect((await post('x', { 'content-length': '2000001' })).status).toBe(413);
     expect((await post('{}', { 'content-type': 'application/json' })).status).toBe(415);
+    // A chunked body (no Content-Length) over the limit: the DO stops reading and refuses it.
+    const chunk = new TextEncoder().encode('x'.repeat(100_000));
+    let sent = 0;
+    const stream = new ReadableStream<Uint8Array>({
+      pull(ctl) {
+        if (sent >= 21) ctl.close();
+        else (sent++, ctl.enqueue(chunk));
+      },
+    });
+    const chunked = await SELF.fetch(`${ORIGIN}/api/import/batch`, {
+      method: 'POST', headers: { 'content-type': 'application/x-ndjson', authorization: `Bearer ${key}` }, body: stream, duplex: 'half',
+    } as RequestInit);
+    expect(chunked.status).toBe(413);
+    expect((await chunked.json()) as Rec).toMatchObject({ code: 'import_batch_too_large', params: { max: 2_000_000 } });
     // Too many estimated statements (14 rows: 42 > 40).
     const rows = Array.from({ length: 14 }, () => rowRec(uuid(), NOTLAR, 'Satır'));
     const over = await post(ndjson(rows));
@@ -645,6 +660,78 @@ describe('limits (F18, F29, F35, F41)', () => {
       return sql.exec<{ n: number }>('SELECT COUNT(*) AS n FROM snapshot_due').one().n;
     });
     expect(due).toBe(0);
+  });
+});
+
+describe('cost (spec §12)', () => {
+  /** One batch with the Workspace DO's D1 counted (rows read and written, calls, statements). */
+  async function measured(records: unknown[]) {
+    const n = { calls: 0, statements: 0, read: 0, written: 0 };
+    await runInDurableObject(workspaceStub(), (w: Workspace) => {
+      const self = w as unknown as { env: Env };
+      const real = self.env.DB;
+      const count = (r: D1Result) => ((n.read += r.meta.rows_read ?? 0), (n.written += r.meta.rows_written ?? 0));
+      const counted = new Proxy(real, {
+        get(t, k) {
+          if (k === 'batch') return async (stmts: D1PreparedStatement[]) => {
+            n.calls++;
+            n.statements += stmts.length;
+            const res = await t.batch(stmts);
+            res.forEach(count);
+            return res;
+          };
+          if (k === 'prepare') return (q: string) => {
+            const s = t.prepare(q);
+            const wrap = (x: D1PreparedStatement): D1PreparedStatement => {
+              const bind = x.bind.bind(x);
+              const all = x.all.bind(x);
+              return Object.assign(x, { bind: (...a: unknown[]) => wrap(bind(...a)), all: async () => { n.calls++; n.statements++; const r = await all(); count(r); return r; } });
+            };
+            return wrap(s);
+          };
+          const v = Reflect.get(t, k);
+          return typeof v === 'function' ? v.bind(t) : v;
+        },
+      });
+      self.env = { ...self.env, DB: counted };
+    });
+    try {
+      const a = await batch(records);
+      return { ...n, answer: a };
+    } finally {
+      await runInDurableObject(workspaceStub(), (w: Workspace) => {
+        const self = w as unknown as { env: Env };
+        self.env = { ...self.env, DB: e.DB };
+      });
+    }
+  }
+
+  it('a full batch of 13 rows, of 13 pages, and the same batch again (numbers in the Task 3 report)', async () => {
+    const rows = Array.from({ length: 13 }, (_, i) =>
+      rowRec(uuid(), GOREVLER, `Ölçüm ${i}`, { durum: ACIK, puan: i, kisi: [ayse.id], proje: [PROJE_ROW] }, { unique_num: 100 + i, position: `b6${'0123456789ABC'[i]}` }));
+    const r = await measured(rows);
+    expect(r.answer.applied, JSON.stringify(r.answer.results.slice(0, 2))).toBe(13);
+    const again = await measured(rows);
+    expect(again.answer).toMatchObject({ unchanged: 13, rows_written: 0 });
+    const pages = Array.from({ length: 13 }, (_, i) =>
+      pageRec(uuid(), { kind: 'teamspace', id: TS }, { title: `Ölçüm sayfası ${i}`, position: `b7${'0123456789ABC'[i]}`, content: Array.from({ length: 40 }, (_, k) => paragraph(`Paragraf ${k}: ${'içerik '.repeat(40)}`)) }));
+    const p = await measured(pages);
+    expect(p.answer.applied).toBe(13);
+    console.log(JSON.stringify({
+      rows13: { calls: r.calls, statements: r.statements, read: r.read, written: r.written, per_row: +(r.written / 13).toFixed(1) },
+      rows13_again: { calls: again.calls, statements: again.statements, read: again.read, written: again.written },
+      pages13: { calls: p.calls, statements: p.statements, read: p.read, written: p.written, per_page: +(p.written / 13).toFixed(1) },
+    }));
+    // Bounds (spec §12): one read and one write call; rows read grow with the batch, not the workspace.
+    expect([r.calls, p.calls, again.calls]).toEqual([2, 2, 1]);
+    expect(r.statements + p.statements).toBeLessThanOrEqual(2 * IMPORT_MAX_STATEMENTS);
+    expect(again.written).toBe(0);
+    // D1 counts json_each elements as rows read: about 2 rows per id named, in each read and write statement.
+    expect(r.read).toBeLessThan(400);
+    expect(again.read).toBeLessThan(250);
+    // About 12–13 rows written a record: the page row, its index entries and FTS rows, its import_items row and index entry.
+    expect(r.written / 13).toBeLessThan(14);
+    expect(p.written / 13).toBeLessThan(15);
   });
 });
 
