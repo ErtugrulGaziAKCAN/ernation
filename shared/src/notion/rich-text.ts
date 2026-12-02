@@ -20,8 +20,8 @@ import type { Schema } from '../database/types';
 import { dateKind, isScriptUrl } from '../database/values';
 import { instantOf, isoPoint } from '../database/dates';
 import { utcMinute } from '../database/display';
-import { uuidOf } from './ids';
-import { bad, Invalid, UUID_PART } from './util';
+import { ownAddress, ownPathOf, pageOfHref, uuidOf, workspaceHost } from './ids';
+import { bad, Invalid } from './util';
 
 export const MAX_TEXT_OBJECT_CHARS = 2000;
 export const MAX_RICH_TEXT_ITEMS = 100;
@@ -75,25 +75,8 @@ export type NotionCtx = {
 };
 
 const PLAIN: NotionAnnotations = { bold: false, italic: false, strikethrough: false, underline: false, code: false, color: 'default' };
-/** `/p/<id>` with what follows it, relative or on some origin (group 1). */
-const PAGE_HREF = new RegExp(`^(https?://[^/?#]+)?/p/(${UUID_PART})(?:[/?#].*)?$`, 'i');
 const LABELS: ReadonlySet<string> = new Set(Object.values(INACCESSIBLE_PAGE));
-const originOf = (url: string): string | null => {
-  try {
-    return new URL(url).origin;
-  } catch {
-    return null;
-  }
-};
 const isBlockColor = (c: unknown): c is (typeof BLOCK_COLORS)[number] => (BLOCK_COLORS as readonly unknown[]).includes(c);
-
-/** The page of this workspace a link's href names: `/p/<id>` relative or on `origin` (the workspace's); null for anything else. */
-export function pageOfHref(href: string, origin: string): string | null {
-  const m = PAGE_HREF.exec(href);
-  if (!m) return null;
-  if (m[1] !== undefined && originOf(m[1]) !== originOf(origin)) return null;
-  return m[2]!.toLowerCase();
-}
 
 /**
  * A Notion date object of a stored date point pair: days as written, wall times with their zone's
@@ -156,8 +139,10 @@ export function toRichText(inline: InlineContent[], ctx: NotionCtx): NotionRichT
           for (const c of runs) out.push(...textObjects(c.text, annotationsOf(c.styles), null, n));
           break;
         }
-        // Relative addresses become absolute here; absolute ones (and their anchors) stay as written.
-        const url = i.href.startsWith('/') ? origin + i.href : i.href;
+        // A workspace address reads as its canonical absolute form; any other stays as written.
+        const path = ownPathOf(i.href, origin);
+        const own = path === null ? ownAddress(i.href, origin) : null;
+        const url = path !== null ? origin + path : own ? `${origin}${own.pathname}${own.search}${own.hash}` : i.href;
         for (const c of i.content) out.push(...textObjects(c.text, annotationsOf(c.styles), url));
         break;
       }
@@ -351,9 +336,11 @@ function unseenTarget(i: InlineContent, ctx: MergeCtx): boolean {
  * the write (`hidden_reference_changed`). `stored`: null when there is none (a new value).
  */
 export function mergeHiddenRefs(stored: unknown, incoming: readonly RichInline[], ctx: MergeCtx): MergeResult {
+  const refused: MergeResult = { ok: false, code: 'hidden_reference_changed' };
+  // Fail closed: without a real workspace origin, its absolute addresses cannot be told apart.
+  if (typeof ctx?.visible !== 'function' || workspaceHost(ctx.origin) === null) return refused;
   const refs = hiddenRefsOf(stored, ctx);
   const out: InlineContent[] = [];
-  const refused: MergeResult = { ok: false, code: 'hidden_reference_changed' };
   let next = 0;
   for (let at = 0; at < incoming.length; at++) {
     const i = incoming[at]!;

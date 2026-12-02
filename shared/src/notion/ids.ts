@@ -47,3 +47,78 @@ export function parseRef(input: string): ParsedRef | null {
 export function uuidOf(v: unknown): string | null {
   return typeof v === 'string' && UUID.test(v) ? dashed(v) : null;
 }
+
+// Addresses of this workspace (P7-R12/F5, P7-R52). A link is resolved as a browser on one of the
+// workspace's screens would resolve it (relative, protocol-relative, dot segments, backslashes,
+// surrounding spaces, percent-escapes, either scheme), so every spelling of an address of the same
+// page is one page: the reads that hide it and the writes that refuse it agree. A relative path is
+// read from both a page (`/p/<id>`) and the root, since the app shows text on either.
+const OWN_PAGE_PATH = new RegExp(`^/p/(${UUID_PART})(?:/|$)`, 'i');
+const OWN_FILE_PATH = new RegExp(`^/api/files/(${UUID_PART})/${UUID_PART}$`, 'i');
+
+/** The workspace's host (`name[:port]`) from its origin; null when the origin is not an http(s) address (writes then fail closed). */
+export function workspaceHost(origin: string): string | null {
+  try {
+    const u = new URL(origin);
+    return (u.protocol === 'https:' || u.protocol === 'http:') && u.host !== '' ? u.host : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * `href` resolved from a screen of the workspace at `origin` (a page, `/p/_`, unless `from` says
+ * otherwise), when it lands on the workspace's own host (any scheme); else null.
+ */
+export function ownAddress(href: string, origin: string, from = '/p/_'): URL | null {
+  const host = workspaceHost(origin);
+  if (typeof href !== 'string') return null;
+  // Without a usable origin only relative addresses are known to be the workspace's.
+  const base = host === null ? 'https://workspace.invalid' : new URL(origin).origin;
+  let u: URL;
+  try {
+    u = new URL(href, `${base}${from}`);
+  } catch {
+    return null;
+  }
+  if (u.protocol !== 'https:' && u.protocol !== 'http:') return null;
+  if (u.host !== (host ?? 'workspace.invalid')) return null;
+  return u;
+}
+
+function decodedPath(u: URL): string {
+  try {
+    return decodeURIComponent(u.pathname);
+  } catch {
+    return u.pathname;
+  }
+}
+
+/** `href` resolved from a page or from the root, where `path` matches its decoded path: the captured page id, the path and the address. */
+function ownMatch(href: string, origin: string, path: RegExp): { id: string; path: string; url: URL } | null {
+  for (const from of ['/p/_', '/_']) {
+    const url = ownAddress(href, origin, from);
+    const decoded = url ? decodedPath(url) : '';
+    const id = url ? path.exec(decoded)?.[1] : undefined;
+    if (url && id) return { id: id.toLowerCase(), path: decoded, url };
+  }
+  return null;
+}
+
+/** The page of this workspace a link names (`/p/<id>` however it is spelled, relative or on the workspace's host); null for anything else. */
+export const pageOfHref = (href: string, origin: string): string | null => ownMatch(href, origin, OWN_PAGE_PATH)?.id ?? null;
+
+/** The page an uploaded file of this workspace belongs to (`/api/files/<page>/<file>`, however spelled); null for anything else. */
+export const filePageOfHref = (href: string, origin: string): string | null => ownMatch(href, origin, OWN_FILE_PATH)?.id ?? null;
+
+/**
+ * A page or file address of this workspace, however spelled, in the form the app stores it: a
+ * page as `/p/<id>` with its query and anchor, a file as `/api/files/<page>/<file>`; null for
+ * any other address.
+ */
+export function ownPathOf(href: string, origin: string): string | null {
+  const page = ownMatch(href, origin, OWN_PAGE_PATH);
+  if (page) return `/p/${page.id}${page.url.search}${page.url.hash}`;
+  const file = ownMatch(href, origin, OWN_FILE_PATH);
+  return file ? file.path.toLowerCase() : null;
+}

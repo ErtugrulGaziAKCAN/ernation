@@ -262,3 +262,47 @@ describe('hidden references survive a read and a write (P7-R52)', () => {
     expect(r.ok && mergeHiddenRefs(stored, r.inline, M)).toEqual({ ok: true, inline: stored });
   });
 });
+
+describe('every spelling of an address of this workspace is one page (read and write agree)', () => {
+  const M = { visible: CTX.visible, origin: ORIGIN };
+  const SPELLINGS = [
+    `/p/${HIDDEN_PAGE}`,
+    `//ernation.example/p/${HIDDEN_PAGE}`,
+    `p/${HIDDEN_PAGE}`,
+    `/x/../p/${HIDDEN_PAGE}`,
+    `/./p/${HIDDEN_PAGE}`,
+    `\\p\\${HIDDEN_PAGE}`,
+    `   /p/${HIDDEN_PAGE}`,
+    `http://ernation.example/p/${HIDDEN_PAGE}`,
+    `https://ERNATION.example:443/p/${HIDDEN_PAGE.toUpperCase()}/`,
+    `/%70/${HIDDEN_PAGE}#b`,
+    // From a page (/p/<current>): a bare id and ../p/ name the page too.
+    HIDDEN_PAGE,
+    `../p/${HIDDEN_PAGE}`,
+  ];
+
+  for (const href of SPELLINGS) {
+    it(`${JSON.stringify(href)}: read with no id and no href, written refused`, () => {
+      const read = toRichText([{ type: 'link', href, content: [run('bağ') as never] }], CTX);
+      expect(read).toEqual([{ type: 'text', text: { content: 'bağ', link: null }, annotations: plain, plain_text: 'bağ', href: null, $hidden: 0 }]);
+      const r = fromRichText([{ text: { content: 'bağ', link: { url: href } } }]);
+      expect(r.ok && mergeHiddenRefs(null, r.inline, M)).toEqual({ ok: false, code: 'hidden_reference_changed' });
+    });
+  }
+
+  it('a visible page in any spelling reads as its canonical address; another site is an outside link', () => {
+    const out = toRichText(
+      [
+        { type: 'link', href: `//ernation.example/x/../p/${ROWS.other}?a=1#b`, content: [run('a') as never] },
+        { type: 'link', href: `https://ernation.example.evil.test/p/${HIDDEN_PAGE}`, content: [run('b') as never] },
+      ],
+      CTX,
+    );
+    expect(out.map((o) => o.href)).toEqual([`${ORIGIN}/p/${ROWS.other}?a=1#b`, `https://ernation.example.evil.test/p/${HIDDEN_PAGE}`]);
+  });
+
+  it('an empty or unusable origin fails closed', () => {
+    const r = fromRichText([{ text: { content: 'düz' } }]);
+    for (const origin of ['', 'ernation.example', 'javascript:x']) expect(r.ok && mergeHiddenRefs(null, r.inline, { visible: CTX.visible, origin })).toEqual({ ok: false, code: 'hidden_reference_changed' });
+  });
+});

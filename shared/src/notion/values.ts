@@ -13,7 +13,7 @@ import { dateKind, isTimeZone, parseDateValue } from '../database/values';
 import { instantOf, pointInstant } from '../database/dates';
 import { isHiddenValue, rollupKind } from '../query/filter';
 import type { InlineContent, Link } from '../blocks/types';
-import { uuidOf } from './ids';
+import { filePageOfHref, ownPathOf, pageOfHref, uuidOf, workspaceHost } from './ids';
 import { notionType, typeFromNotion } from './properties';
 import {
   fromRichText,
@@ -309,12 +309,26 @@ function dateInput(v: unknown): DateValue | null {
   return parseDateValue(value) ?? bad();
 }
 
-/** A link to this workspace written absolute (as reads give it) → its path, as the editor stores it. */
-function ownPath(i: InlineContent, origin: string | undefined): InlineContent {
-  if (i.type !== 'link' || !origin) return i;
-  const base = origin.replace(/\/+$/, '');
-  const rest = i.href.startsWith(base + '/') ? i.href.slice(base.length) : null;
-  return rest !== null && (rest.startsWith('/p/') || rest.startsWith('/api/files/')) ? ({ ...i, href: rest } satisfies Link) : i;
+/** A link to a page or file of this workspace, however spelled (reads give it absolute) → its path, as the editor stores it. */
+function ownPath(i: InlineContent, origin: string): InlineContent {
+  const path = i.type === 'link' ? ownPathOf(i.href, origin) : null;
+  return path === null ? i : ({ ...(i as Link), href: path } satisfies Link);
+}
+
+/** A write's context, checked: the writer's view and a real workspace origin; refused (fail closed) without them. */
+function writerView(ctx: Partial<NotionWriteCtx>): { visible(id: string): boolean; origin: string } | null {
+  return typeof ctx.visible === 'function' && typeof ctx.origin === 'string' && workspaceHost(ctx.origin) !== null ? { visible: ctx.visible, origin: ctx.origin } : null;
+}
+
+/**
+ * An address a url or files value stores: one of a page or file of this workspace (however
+ * spelled) must name a page the writer sees, as rich text must (P7-R52); refused without the
+ * writer's view. Unseen and unknown pages are refused alike.
+ */
+function seenAddress(href: string, ctx: Partial<NotionWriteCtx>): void {
+  const view = writerView(ctx) ?? bad();
+  const page = pageOfHref(href, view.origin) ?? filePageOfHref(href, view.origin);
+  if (page !== null && !view.visible(page)) bad();
 }
 
 /** A title's rich text as text: placeholders and references read as their text. */
@@ -334,11 +348,12 @@ function richTextInput(v: unknown, ctx: NotionWriteCtx, stored: unknown): Inline
     if (r.code === 'text_too_long') throw new TooLong();
     return bad();
   }
-  // Fail closed: without the writer's view every page counts as unseen and nothing stored is known.
-  if (typeof ctx.visible !== 'function' || ctx.stored === undefined || typeof ctx.origin !== 'string') throw new HiddenChanged();
-  const merged = mergeHiddenRefs(stored, r.inline, { visible: ctx.visible, origin: ctx.origin });
+  // Fail closed: without the writer's view (a real origin included) nothing stored is known.
+  const view = writerView(ctx);
+  if (view === null || ctx.stored === undefined) throw new HiddenChanged();
+  const merged = mergeHiddenRefs(stored, r.inline, view);
   if (!merged.ok) throw new HiddenChanged();
-  return merged.inline.map((i) => ownPath(i, ctx.origin));
+  return merged.inline.map((i) => ownPath(i, view.origin));
 }
 
 /** `[{ id }]` (or bare ids) → lower-case dashed ids. */
@@ -352,25 +367,26 @@ function optionRef(prop: PropertyDef & { config: { options: { id: string }[] } }
   return v.color === undefined ? { name: v.name } : { name: v.name, color: v.color };
 }
 
-function fileInput(f: unknown): unknown {
+function fileInput(f: unknown, ctx: Partial<NotionWriteCtx>): unknown {
   if (!isObj(f) || typeof f.name !== 'string') return bad();
   const type = f.type ?? (['external', 'file_upload', 'file'] as const).find((k) => f[k] !== undefined);
   switch (type) {
-    case 'external':
-      return isObj(f.external) && typeof f.external.url === 'string' ? { name: f.name, url: f.external.url } : bad();
+    case 'external': {
+      if (!isObj(f.external) || typeof f.external.url !== 'string') return bad();
+      seenAddress(f.external.url, ctx);
+      // An uploaded file of this workspace given by its address is stored by its path.
+      const own = filePageOfHref(f.external.url, ctx.origin!) !== null ? ownPathOf(f.external.url, ctx.origin!) : null;
+      return { name: f.name, url: own ?? f.external.url };
+    }
     case 'file_upload':
       // Resolved to its stored file by the upload route (Task 7) before normalizeValue.
       return isObj(f.file_upload) && typeof f.file_upload.id === 'string' ? { name: f.name, file_upload: f.file_upload.id } : bad();
     case 'file': {
-      // A file read back as written: an uploaded file of this workspace, by its path.
+      // A file read back as written: an uploaded file of this workspace (of a page the writer sees), by its path.
       if (!isObj(f.file) || typeof f.file.url !== 'string') return bad();
-      let path: string;
-      try {
-        path = new URL(f.file.url).pathname;
-      } catch {
-        return bad();
-      }
-      return OWN_FILE.test(path) ? { name: f.name, url: path } : bad();
+      seenAddress(f.file.url, ctx);
+      const path = filePageOfHref(f.file.url, ctx.origin!) === null ? null : ownPathOf(f.file.url, ctx.origin!);
+      return path !== null && OWN_FILE.test(path) ? { name: f.name, url: path } : bad();
     }
     default:
       return bad();
@@ -402,10 +418,12 @@ function valueInput(prop: PropertyDef, v: unknown, ctx: Partial<NotionWriteCtx>)
     case 'relation':
       return v === null ? null : refs(v);
     case 'files':
-      return Array.isArray(v) ? v.map(fileInput) : bad();
+      return Array.isArray(v) ? v.map((f) => fileInput(f, ctx)) : bad();
     case 'checkbox':
       return typeof v === 'boolean' ? v : bad();
     case 'url':
+      if (typeof v === 'string' && v.trim() !== '') seenAddress(v, ctx);
+      return v === null || typeof v === 'string' ? v : bad();
     case 'email':
     case 'phone':
       return v === null || typeof v === 'string' ? v : bad();
