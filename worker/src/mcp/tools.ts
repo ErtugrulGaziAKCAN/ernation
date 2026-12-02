@@ -1,7 +1,6 @@
 import {
   foldCase,
   MAX_MARKDOWN_CHARS,
-  normalizeForSearch,
   pageIdOf,
   PROPERTY_TYPES,
   randomId,
@@ -30,6 +29,7 @@ import { callerOf, workspace } from '../databases/stub';
 import { createPages, MAX_CREATE, movePage, patchPage, requireLive, restorePage, trashPage, type PageMetaOut } from '../pages/write';
 import { appendCopyBlock, DUPLICATE_MAX_PAGES, DUPLICATE_ROWS_PER_HOUR, DUPLICATES_PER_HOUR, type DuplicateAnswer } from '../pages/duplicate';
 import { sendPageMeta } from '../rooms/page-room';
+import { searchPages } from '../search/search';
 import { usersJson } from '../users/routes';
 
 // The MCP connector's tools (Plan 1 Task 17, spec §8). Each one runs with the
@@ -196,48 +196,20 @@ function removalOf(raw: string): string | { email: string } {
   return { email: normalizeEmail(v) ?? '' };
 }
 
-/**
- * Search terms for FTS5: folded like the stored copies, each a quoted prefix
- * on the title column. Words under 2 letters are dropped and a lone word needs
- * 3, so no query expands to a prefix that matches most of the workspace
- * (`search_too_short` otherwise).
- */
-function ftsQuery(q: string): string {
-  const terms = normalizeForSearch(q).split(/[^\p{L}\p{N}]+/u).filter((t) => Array.from(t).length >= 2).slice(0, 8);
-  if (!terms.length || (terms.length === 1 && Array.from(terms[0]!).length < 3)) fail(400, 'search_too_short');
-  return terms.map((t) => `search_title : "${t.replace(/"/g, '""')}"*`).join(' AND ');
-}
-
 const search: ToolDef<z.ZodObject<{ query: z.ZodString; limit: z.ZodOptional<z.ZodNumber> }>> = {
   name: 'search',
   title: 'Search pages',
   description:
-    'Find pages by title among the pages you can see (Turkish letters fold: "is agaci" finds "İş Ağacı"); each word matches the start of a title word. At least 3 letters, or 2 per word with several words. Returns up to 20 matches, newest first, with id, title, level and link. Search before you create, so you do not make a duplicate. / Türkçe: Görebildiğiniz sayfalarda başlığa göre arar (Türkçe harfler katlanır); en az 3 harf; en çok 20 sonuç, en yeniler önce.',
+    'Find pages by title among the pages you can see (Turkish letters fold: "is agaci" finds "İş Ağacı"); each word matches the start of a title word, and words in double quotes match that exact phrase. At least 3 letters, or 2 per word with several words (2 for a Chinese, Japanese or Korean word). Returns up to 20 matches, newest first, with id, title, level and link. Search before you create, so you do not make a duplicate. / Türkçe: Görebildiğiniz sayfalarda başlığa göre arar (Türkçe harfler katlanır; tırnak içi tam ifade); en az 3 harf; en çok 20 sonuç, en yeniler önce.',
   inputSchema: z.object({
     query: z.string().min(1).max(200).describe('Words of the title. / Başlıktan kelimeler.'),
     limit: z.number().int().min(1).max(MAX_SEARCH).optional().describe('At most this many results (default 20). / En çok sonuç (varsayılan 20).'),
   }),
   annotations: { readOnlyHint: true },
   async run({ db, me, origin }, { query, limit }) {
-    const match = ftsQuery(query);
-    // Visibility is checked inside the FTS scan (newest first), so the scan stops
-    // after `limit` pages the caller can see: hidden matches never crowd a
-    // visible one out, and rows read grow with the hits returned plus the
-    // hidden matches skipped on the way, never with the whole workspace.
-    // CROSS JOIN keeps the FTS scan the outer loop: with a plain JOIN SQLite may
-    // walk every live page and run MATCH per row (measured: 234 ms vs 0.1 ms
-    // for 3,000 matches, worker/bench/mcp-cpu.mjs). Database templates are no
-    // search results (Plan 6 Task 8).
-    const r = await db.prepare(
-      `WITH my_acl AS MATERIALIZED (${myAclsSql('?1')})
-       SELECT p.id, p.title, p.icon, p.kind,
-              (CASE (SELECT m.r FROM my_acl m WHERE m.acl_id = p.acl_id)
-                 WHEN 5 THEN 'full' WHEN 4 THEN 'edit' WHEN 3 THEN 'edit_content' WHEN 2 THEN 'comment' ELSE 'view' END) AS level
-       FROM pages_fts f CROSS JOIN pages p ON p.rid = f.rowid
-       WHERE pages_fts MATCH ?2 AND p.trashed_at IS NULL AND p.template = 0 AND p.acl_id IN (SELECT acl_id FROM my_acl)
-       ORDER BY f.rowid DESC LIMIT ?3`,
-    ).bind(me.id, match, limit ?? MAX_SEARCH).all<PageJson>();
-    return { results: r.results.map((p) => pageOut(origin, p)) };
+    // The shared search (search/search.ts, F16): title matches, newest first, stopping after
+    // `limit` pages the caller can see; D1 builds this tool's shape ({id, title, icon, kind, level, url}).
+    return new RawJson(await searchPages(db, me, { q: query, title_only: true, limit: limit ?? MAX_SEARCH }, 'mcp', origin));
   },
 };
 

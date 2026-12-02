@@ -110,7 +110,7 @@ export const en: Messages = {
     connector_only: 'This connection only works in the AI connector (/mcp).',
     connection_session_required: 'Log in to manage connected apps.',
     connection_not_found: 'Connected app not found.',
-    search_too_short: 'Type at least 3 letters to search (at least 2 per word with several words).',
+    search_too_short: 'Type at least 3 letters to search (at least 2 per word with several words, or 2 for a Chinese, Japanese or Korean word).',
 
     // People and preferences
     people_session_required: 'Log in for people and account settings; an access token isn’t enough.',

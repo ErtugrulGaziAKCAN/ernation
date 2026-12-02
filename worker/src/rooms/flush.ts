@@ -1,4 +1,4 @@
-import { blocksToMarkdown, blocksToText, MAX_CONTENT_JSON_BYTES, MAX_SEARCH_BODY, normalizeForSearch, type Block } from '@ernation/shared';
+import { blocksToMarkdown, blocksToSearchText, MAX_CONTENT_JSON_BYTES, MAX_SEARCH_BODY, normalizeForSearch, type Block } from '@ernation/shared';
 import type { RoomClock } from './schedule';
 
 /**
@@ -18,13 +18,15 @@ function rowFits(columns: string[]): boolean {
 export function copyFits(blocks: Block[]): boolean {
   const json = JSON.stringify(blocks);
   if (json.length > MAX_CONTENT_JSON_BYTES) return false;
-  const text = blocksToText(blocks);
+  const text = blocksToSearchText(blocks);
   return rowFits([json, blocksToMarkdown(blocks), text, normalizeForSearch(text).slice(0, MAX_SEARCH_BODY)]);
 }
 
 /**
  * The room's D1 copy of a page (spec §4): BlockNote JSON is the source, markdown, plain text and
- * the folded search body are derived from it. One UPDATE; no `changes` row and no `bumpSeq`
+ * the folded search body are derived from it. The plain text and the search body leave out
+ * page-reference labels (`blocksToSearchText`, F1): a reader who cannot see a referenced page
+ * never matches its title, nor reads it in a snippet. One UPDATE; no `changes` row and no `bumpSeq`
  * (spec §17: a content save does not change the tree). Returns `[]` when the row would be too
  * large for D1; the caller then keeps the last copy and sets `oversize`.
  */
@@ -32,7 +34,7 @@ export function flushStatements(db: D1Database, pageId: string, blocks: Block[],
   const json = JSON.stringify(blocks);
   if (json.length > MAX_CONTENT_JSON_BYTES) return [];
   const md = blocksToMarkdown(blocks);
-  const text = blocksToText(blocks);
+  const text = blocksToSearchText(blocks);
   const search = normalizeForSearch(text).slice(0, MAX_SEARCH_BODY);
   if (!rowFits([json, md, text, search])) return [];
   // edited_at never goes back past a later write of the row (a title or icon change);

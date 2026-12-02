@@ -142,6 +142,20 @@ sql.prepare(`WITH RECURSIVE n(i, h) AS (SELECT 1, lower(hex(randomblob(16))) UNI
   INSERT INTO pages (id, parent_id, parent_kind, space_kind, space_id, acl_id, title, search_title, search_body, position, created_by, created_at, edited_by, edited_at)
   SELECT substr(h, 1, 8) || '-' || substr(h, 9, 4) || '-4' || substr(h, 14, 3) || '-8' || substr(h, 18, 3) || '-' || substr(h, 21, 12), ?1, 'teamspace', 'teamspace', ?1, 't:' || ?1, 'Belge ' || i, 'belge ' || i, '', 'b' || printf('%05d', i), 'x', 1, 'x', 1 FROM n`).run(ts);
 
+// A 401-page subtree for the search `in` filter: a root, 20 children, 19 grandchildren under each.
+const dalRoot = crypto.randomUUID();
+sql.prepare(`INSERT INTO pages (id, parent_id, parent_kind, space_kind, space_id, acl_id, title, search_title, search_body, position, created_by, created_at, edited_by, edited_at)
+  VALUES (?1, ?2, 'teamspace', 'teamspace', ?2, 't:' || ?2, 'Dal kökü', 'dal koku', '', 'a2', 'x', 1, 'x', 1)`).run(dalRoot, ts);
+for (let i = 0; i < 20; i++) {
+  const kid = crypto.randomUUID();
+  sql.prepare(`INSERT INTO pages (id, parent_id, parent_kind, space_kind, space_id, acl_id, title, search_title, search_body, position, created_by, created_at, edited_by, edited_at)
+    VALUES (?1, ?2, 'page', 'teamspace', ?3, 't:' || ?3, ?4, ?5, '', ?6, 'x', 1, 'x', 1)`).run(kid, dalRoot, ts, `Dal belgesi ${i}`, `dal belgesi ${i}`, `c${i}`);
+  for (let j = 0; j < 19; j++) {
+    sql.prepare(`INSERT INTO pages (id, parent_id, parent_kind, space_kind, space_id, acl_id, title, search_title, search_body, position, created_by, created_at, edited_by, edited_at)
+      VALUES (?1, ?2, 'page', 'teamspace', ?3, 't:' || ?3, ?4, ?5, '', ?6, 'x', 1, 'x', 1)`).run(crypto.randomUUID(), kid, ts, `Dal belgesi alt ${j}`, `dal belgesi alt ${j}`, `d${j}`);
+  }
+}
+
 // A page with a 50 KB body (markdown in D1, as the room copies it).
 const body50 = Array.from({ length: 500 }, (_, i) => `Paragraf ${i}: ${'içerik '.repeat(13)}`).join('\n').slice(0, 50_000);
 const bodyPage = crypto.randomUUID();
@@ -250,6 +264,13 @@ const tool = async (name, args) => {
   return JSON.parse(result.content[0].text);
 };
 
+/** A REST call with the owner's session that must answer 200. */
+const rest = async (path, body) => {
+  const res = await call(path, json('POST', body, { cookie }));
+  if (res.status !== 200) throw new Error(`${path}: ${res.status} ${await res.text()}`);
+  return res;
+};
+
 /** CPU (ms) of one request: total minus SQLite, and its D1 round trips. */
 async function measure(fn) {
   sqliteCpu = 0; roundTrips = 0;
@@ -267,6 +288,11 @@ const scenarios = [
   ['initialize', () => mcp('initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'bench', version: '0' } })],
   ['tools/list', () => mcp('tools/list')],
   ['search "bel" (3,000 matches)', () => mcp('tools/call', { name: 'search', arguments: { query: 'bel' } })],
+  // Plan 6 Task 1: POST /api/search (REST shape; the MCP tool above is its 'mcp' shape).
+  ['POST /api/search best "bel" (3,000 matches)', () => rest('/api/search', { q: 'bel' })],
+  ['POST /api/search edited_desc "bel" (1,000 of 3,000 matches)', () => rest('/api/search', { q: 'bel', sort: 'edited_desc' })],
+  ['POST /api/search "belgesi" in a 401-page subtree', () => rest('/api/search', { q: 'belgesi', in: [dalRoot] })],
+  ['POST /api/search best "bel", a filter no one matches (1,000 matches read)', () => rest('/api/search', { q: 'bel', created_by: ['00000000-0000-4000-8000-000000000000'] })],
   ['fetch', async () => { const id = (await tool('search', { query: 'belge 17' })).results[0].id; return () => mcp('tools/call', { name: 'fetch', arguments: { id } }); }],
   ['get-teamspace (≤ 100 of 3,000 top pages)', () => mcp('tools/call', { name: 'get-teamspace', arguments: { id: ts } })],
   ['create-pages ×20', () => mcp('tools/call', { name: 'create-pages', arguments: { parent: { type: 'teamspace', id: ts }, pages: Array.from({ length: 20 }, (_, i) => ({ title: `Yeni ${i}` })) } })],

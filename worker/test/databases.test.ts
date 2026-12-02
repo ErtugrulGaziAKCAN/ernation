@@ -852,7 +852,9 @@ describe('row freshness (0018 triggers)', () => {
     // a database with 501 rows keep the trigger off (P4-R83 I2: the version moves once, each row is
     // stamped in the same statement) and write ~3 rows per row (trashed_at with its index, the
     // pages_rows_dbv entry) and one `row` change row for the database; before, ~7 (3,513 and 3,514).
-    expect({ created: created.written, copy, trash: trash.written, restore: restore.written }).toEqual({ created: 0, copy: 6, trash: 1512, restore: 1513 });
+    // Plan 6 (P6-R61, P6-R62): the trash state is in the search index, so each row's index is rewritten
+    // too (+2 a row), and in idx_pages_acl, which now holds it (+1; before Plan 6, 1,512 and 1,513).
+    expect({ created: created.written, copy, trash: trash.written, restore: restore.written }).toEqual({ created: 0, copy: 6, trash: 3018, restore: 3019 });
   });
 
   it('a row title PATCH moves databases.version and the row’s dbv; rows under a page without a databases row still insert', async () => {

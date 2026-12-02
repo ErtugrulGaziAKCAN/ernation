@@ -6,6 +6,7 @@ import {
   MAX_POSITION_KEY,
   MAX_TITLE,
   normalizeForSearch,
+  searchPropsText,
   TEMPLATE_MAX_SUBPAGES,
   type Block,
   type Schema,
@@ -779,17 +780,18 @@ export function copyValues(
 
 /**
  * The copy of pages D1-side (P4-R21): ?1 is a JSON object, source id → the copy's columns that
- * differ (id, parent, acl; root only: pos, title, st; rewritten icon, cover; a row's props),
+ * differ (id, parent, acl; root only: pos, title, st; rewritten icon, cover; a row's props and sp, its search_props),
  * ?2 the caller, ?3 now. Bodies, view options and the rest come from the source row; a copied row
  * is stamped `dbv` 1 (its new database's first version), so the 0018 triggers skip it. `template`
  * comes from the source too (F11): only a database's duplicate copies rows this way, and its
  * templates stay templates; every other page is 0 (a row's own duplicate is rows.ts `commit`'s).
  */
 export const copyPagesSql = (where: string) => `INSERT INTO pages (id, parent_id, parent_kind, kind, space_kind, space_id, acl_id, perm_custom, locked, title, search_title, search_body,
-    icon, cover, position, props, computed, content_json, content_md, content_text, font, small_text, full_width,
+    search_props, icon, cover, position, props, computed, content_json, content_md, content_text, font, small_text, full_width,
     created_by, created_at, edited_by, edited_at, content_edited_at, content_edited_by, under_row, unique_num, props_edited_at, dbv, template, under_template)
   SELECT j.value ->> '$.id', j.value ->> '$.parent', s.parent_kind, s.kind, s.space_kind, s.space_id, j.value ->> '$.acl', s.perm_custom, 0,
     COALESCE(j.value ->> '$.title', s.title), CASE WHEN json_type(j.value, '$.title') IS NULL THEN s.search_title ELSE j.value ->> '$.st' END, s.search_body,
+    CASE WHEN s.kind = 'row' THEN j.value ->> '$.sp' END,
     CASE WHEN json_type(j.value, '$.icon') IS NULL THEN s.icon ELSE j.value ->> '$.icon' END,
     CASE WHEN json_type(j.value, '$.cover') IS NULL THEN s.cover ELSE j.value ->> '$.cover' END,
     COALESCE(j.value ->> '$.pos', s.position), CASE WHEN s.kind = 'row' THEN j.value ->> '$.props' END, NULL,
@@ -925,7 +927,10 @@ export async function duplicatePages(
     if (p.kind === 'row') {
       const schema = schemas.get(p.parent_id);
       const values = JSON.parse(p.props ?? '{}') as Record<string, unknown>;
-      e.props = JSON.stringify(schema ? copyValues(schema, values, p.parent_id, map, (id) => seen.has(id), (url) => files.url(to, url)) : {});
+      const copied = schema ? copyValues(schema, values, p.parent_id, map, (id) => seen.has(id), (url) => files.url(to, url)) : {};
+      e.props = JSON.stringify(copied);
+      // Search's copy of the text values, from the copied values (Plan 6 F11).
+      if (schema) e.sp = searchPropsText(schema, copied) || null;
     }
     entries.push([p.id, e]);
   }
