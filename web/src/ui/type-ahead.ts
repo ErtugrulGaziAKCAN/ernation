@@ -45,10 +45,10 @@ type Owner = {
 
 let owner: Owner | null = null;
 let proxy: HTMLTextAreaElement | null = null;
-/** The last pointer press (where, when): the proxy goes there, and a focus right after it is a click's. */
-let press: { x: number; y: number; at: number } | null = null;
+/** The last pointer press (where, on what, when): the proxy goes there, and a focus on what it pressed right after it is a click's. */
+let press: { x: number; y: number; on: EventTarget | null; at: number } | null = null;
 if (typeof window !== 'undefined') {
-  window.addEventListener('pointerdown', (e) => void (press = { x: e.clientX, y: e.clientY, at: Date.now() }), { capture: true, passive: true });
+  window.addEventListener('pointerdown', (e) => void (press = { x: e.clientX, y: e.clientY, on: e.target, at: Date.now() }), { capture: true, passive: true });
 }
 
 /** Puts `text` at the caret of `el` as typing would: input events fire, so its handlers save it. */
@@ -135,7 +135,9 @@ function onFocusIn(e: FocusEvent) {
   if (!proxy) return;
   // A pointer press on a button or row (the same "Yeni sayfa" again, a "Yeni" in a database block):
   // typing goes on into the proxy, which takes the focus back once that press is done.
-  const clicked = !!press && Date.now() - press.at < POINTER_MS;
+  // Only a focus on what was pressed (or holds it, an icon in a button) is the click's; a Tab soon
+  // after a press elsewhere is still the keyboard (P6-R71 re-review 2, R1).
+  const clicked = !!press && Date.now() - press.at < POINTER_MS && press.on instanceof Node && (el === press.on || el.contains(press.on));
   if (clicked && !isTextField(el) && !el.closest('[aria-modal="true"], [data-layer]')) {
     setTimeout(() => {
       if (owner === o && proxy && document.activeElement === el) proxy.focus({ preventScroll: true });
@@ -173,11 +175,25 @@ function handOver(o: Owner, el: HTMLElement) {
   });
 }
 
+/**
+ * A mouse press on a control (the same "Yeni sayfa" again, a "Yeni" in a database block) while the
+ * proxy has the focus: the press still clicks, but the focus stays in the proxy, so no key typed
+ * right after it reaches the control. (The focus-back in onFocusIn covers browsers where it moved.)
+ */
+function onMouseDown(e: MouseEvent) {
+  const el = e.target;
+  if (!owner || !proxy || document.activeElement !== proxy || !(el instanceof Element)) return;
+  const control = el.closest('button, [role="button"], [role="treeitem"], [role="tab"], a[href]');
+  if (!(control instanceof HTMLElement) || isTextField(control) || control.closest('[aria-modal="true"], [data-layer]')) return;
+  e.preventDefault();
+}
+
 function finish(o: Owner) {
   if (owner !== o) return;
   owner = null;
   clearTimeout(o.timer);
   window.removeEventListener('focusin', onFocusIn, true);
+  window.removeEventListener('mousedown', onMouseDown, true);
 }
 
 /**
@@ -196,6 +212,7 @@ export function startTypeAhead(opts: { target: (el: HTMLElement) => boolean }): 
   if (before) finish(before);
   owner = me;
   window.addEventListener('focusin', onFocusIn, true);
+  window.addEventListener('mousedown', onMouseDown, true);
   if (!proxy) proxy = makeProxy();
   if (document.activeElement !== proxy) proxy.focus({ preventScroll: true });
 

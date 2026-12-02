@@ -130,6 +130,37 @@ describe('type-ahead', () => {
     t.stop('failed');
   });
 
+  it('a mouse press on a button meanwhile keeps the focus in the proxy (no key reaches the button), and still clicks', () => {
+    const t = startTypeAhead({ target: isTitle });
+    const button = document.createElement('button');
+    document.body.append(button);
+    const down = new MouseEvent('mousedown', { bubbles: true, cancelable: true });
+    button.dispatchEvent(down);
+    expect(down.defaultPrevented).toBe(true);
+    // A press in a field or a menu is left alone.
+    const input = document.createElement('input');
+    document.body.append(input);
+    const inField = new MouseEvent('mousedown', { bubbles: true, cancelable: true });
+    input.dispatchEvent(inField);
+    expect(inField.defaultPrevented).toBe(false);
+    t.stop('failed');
+  });
+
+  it('a Tab right after a pointer press elsewhere is still the keyboard: the focus stays where it went (R1)', async () => {
+    const t = startTypeAhead({ target: isTitle });
+    type('a');
+    const pressed = document.createElement('button');
+    const next = document.createElement('button');
+    document.body.append(pressed, next);
+    pressed.dispatchEvent(new MouseEvent('pointerdown', { bubbles: true, clientX: 5, clientY: 5 }));
+    // Within the click window, but the focus lands on another control (Tab), not on the one pressed.
+    next.focus();
+    vi.advanceTimersByTime(10);
+    expect(document.activeElement).toBe(next);
+    expect(proxy()).toBeNull();
+    t.stop('failed');
+  });
+
   it('another field taking the focus (a password field, a dialog) gets nothing; the text waits for the target', async () => {
     startTypeAhead({ target: isTitle });
     type('xyz');
