@@ -119,6 +119,8 @@ const threadAnswer = (body) => {
 };
 const roomStub = {
   writeContent: async () => ({ ok: true, editedAt: Date.now() }),
+  // Plan 7 Task 4: anchor / match edits plan and apply in the room (its CPU is the DO's).
+  editContent: async () => ({ ok: true, edited_at: Date.now(), warnings: [] }),
   threadOp: async (op) => ({ ok: true, thread: threadAnswer(op.body) }),
 };
 const PAGE_ROOM = { idFromName: (n) => n, get: () => roomStub };
@@ -134,7 +136,9 @@ const workspaceStub = {
   exportCsv: async () => ({ ok: true, value: dbAnswers.csv }),
 };
 const WORKSPACE = { idFromName: (n) => n, get: () => workspaceStub };
-const env = { DB, OAUTH_KV: KV, BOOTSTRAP_SECRET: 'bench-bootstrap', PAGE_ROOM, WORKSPACE };
+// The Workers Rate Limiting binding (Plan 7 Task 1): never limits here (its cost is Cloudflare's).
+const API_LIMIT = { limit: async () => ({ success: true }) };
+const env = { DB, OAUTH_KV: KV, BOOTSTRAP_SECRET: 'bench-bootstrap', PAGE_ROOM, WORKSPACE, API_LIMIT };
 const ctx = () => ({ waitUntil() {}, passThroughOnException() {}, props: {} });
 const ORIGIN = 'https://ernation.bench';
 const call = (path, init = {}) => app.fetch(new Request(ORIGIN + path, init), { ...env }, ctx());
@@ -177,6 +181,17 @@ const body17 = Array.from({ length: 17_000 }, (_, i) => `Satır ${i}: ${'çok uz
 const bigPage = crypto.randomUUID();
 sql.prepare(`INSERT INTO pages (id, parent_id, parent_kind, space_kind, space_id, acl_id, title, search_title, search_body, content_md, content_edited_at, position, created_by, created_at, edited_by, edited_at)
   VALUES (?1, ?2, 'teamspace', 'teamspace', ?2, 't:' || ?2, 'Dolu gövde', 'dolu govde', '', ?3, 1, 'a1', 'x', 1, 'x', 1)`).run(bigPage, ts, body17);
+// Plan 7 Task 4: bodies naming pages (a page mention a paragraph, one of a page that does not exist,
+// so the reader cannot see it): fetch masks it, reading the part as blocks and writing it again.
+const missing = crypto.randomUUID();
+const mentions50 = Array.from({ length: 300 }, (_, i) => `Paragraf ${i}: <mention-page id="${dalRoot}">Dal kökü</mention-page> ${'içerik '.repeat(8)}`).join('\n') + `\nSon: <mention-page id="${missing}">Gizli</mention-page>`;
+const mentionPage = crypto.randomUUID();
+sql.prepare(`INSERT INTO pages (id, parent_id, parent_kind, space_kind, space_id, acl_id, title, search_title, search_body, content_md, content_edited_at, position, created_by, created_at, edited_by, edited_at)
+  VALUES (?1, ?2, 'teamspace', 'teamspace', ?2, 't:' || ?2, 'Anan gövde', 'anan govde', '', ?3, 1, 'a3', 'x', 1, 'x', 1)`).run(mentionPage, ts, mentions50);
+const hidden17 = `<mention-page id="${missing}">Gizli</mention-page> başta\n` + body17.slice(0, 1_650_000);
+const hiddenBigPage = crypto.randomUUID();
+sql.prepare(`INSERT INTO pages (id, parent_id, parent_kind, space_kind, space_id, acl_id, title, search_title, search_body, content_md, content_edited_at, position, created_by, created_at, edited_by, edited_at)
+  VALUES (?1, ?2, 'teamspace', 'teamspace', ?2, 't:' || ?2, 'Gizli anan dolu gövde', 'gizli anan dolu govde', '', ?3, 1, 'a4', 'x', 1, 'x', 1)`).run(hiddenBigPage, ts, hidden17);
 const replace200 = Array.from({ length: 2_000 }, (_, i) => `Paragraf ${i} ${'ğüşıöç '.repeat(13)}`).join('\n').slice(0, 200_000);
 const body10 = (i) => `# Sayfa ${i}\n` + 'Gövde satırı içerik. '.repeat(476).slice(0, 9_980); // 20 of them: just under 200,000
 const append20 = Array.from({ length: 200 }, (_, i) => `- Madde ${i}: ${'ek '.repeat(30)}`).join('\n').slice(0, 20_000);
@@ -311,9 +326,13 @@ const scenarios = [
   ['update-page', 'update'],
   ['fetch (50 KB body)', () => mcp('tools/call', { name: 'fetch', arguments: { id: bodyPage } })],
   ['update-page append 20 KB', () => mcp('tools/call', { name: 'update-page', arguments: { id: bodyPage, content: { mode: 'append', markdown: append20 } } })],
+  ['update-page insert (after an anchor, 20 KB)', () => mcp('tools/call', { name: 'update-page', arguments: { id: bodyPage, content: { mode: 'insert', markdown: append20, after: '## Başlık' }, if_unchanged_since: new Date().toISOString() } })],
+  ['update-page update (5 matches)', () => mcp('tools/call', { name: 'update-page', arguments: { id: bodyPage, content: { mode: 'update', updates: Array.from({ length: 5 }, (_, i) => ({ old_str: `eski ${i}`, new_str: `yeni ${i}` })) } } })],
   ['update-page replace 200,000 chars', () => mcp('tools/call', { name: 'update-page', arguments: { id: bodyPage, content: { mode: 'replace', markdown: replace200 }, if_unchanged_since: new Date().toISOString() } })],
   ['create-pages ×20 at the body cap (20 × 10,000 chars)', () => mcp('tools/call', { name: 'create-pages', arguments: { parent: { type: 'page', id: bodyPage }, pages: Array.from({ length: 20 }, (_, i) => ({ title: `Gövdeli ${i}`, content: body10(i) })) } })],
   ['fetch (1.7 MB body, first 400,000-char part)', () => mcp('tools/call', { name: 'fetch', arguments: { id: bigPage } })],
+  ['fetch (50 KB body, 300 mentions, one of a page the reader cannot see: masked)', () => mcp('tools/call', { name: 'fetch', arguments: { id: mentionPage } })],
+  ['fetch (1.7 MB body with a hidden mention, first 400,000-char part: masked)', () => mcp('tools/call', { name: 'fetch', arguments: { id: hiddenBigPage } })],
   ['fetch (1.7 MB body, last part)', () => mcp('tools/call', { name: 'fetch', arguments: { id: bigPage, content_offset: 1_600_000 } })],
   // Databases (Plan 4 Task 8); the Workspace DO answers with recorded JSON (its own CPU is db-cpu.mjs's).
   ['fetch database (12 properties, a rollup target)', () => mcp('tools/call', { name: 'fetch', arguments: { id: gorevler } })],

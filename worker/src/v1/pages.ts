@@ -1,0 +1,419 @@
+import {
+  filePageOfHref, fromNotionValue, isObj, ownPathOf, toNotionPage, uuidOf,
+  type ContentEdit, type ErrorCode, type NotionCtx, type NotionRowInput, type PageMeta, type PropertyDef, type Schema,
+} from '@ernation/shared';
+import { Hono, type Context } from 'hono';
+import { checkLevel, pageAccess, rankOnPageSql, visibleIdsStmt } from '../acl/acl';
+import { fail, jsonBody, requireJson } from '../auth/http';
+import type { AuthUser } from '../auth/session';
+import {
+  appendSubpages, bodyPart, candidateIds, contentWindowStmt, editContentWithPage, maskPart, MAX_CONTENT_BODY, relinkRestored, relinkSubpage,
+} from '../content/content';
+import { FETCH_LOOKAHEAD, FETCH_PART_CHARS } from '../content/paging';
+import { unwrap } from '../databases/result';
+import { callerOf, workspace } from '../databases/stub';
+import type { AppEnv, Env } from '../env';
+import { createPages, movePage, patchPage, restorePage, trashPage, type PageMetaOut } from '../pages/write';
+import { sendPageMeta } from '../rooms/page-room';
+import { listableUserSql } from '../users/routes';
+import { v1Json, v1User } from './door';
+
+// /v1/pages (Plan 7 Task 4, spec §8): Notion's page object (shared/src/notion toNotionPage) over
+// the functions /api and MCP use: page writes (pages/write.ts), row values (the Workspace DO's
+// writeValues with the stored-value rules every client follows: relation targets the writer cannot
+// see stay, people must be listable or already in the cell, P7-R23/F16), and the body through the
+// page room (content.ts: masked reads, anchor / match / whole-body edits, P7-R24/F17).
+//
+// A page the token's person cannot see and a missing one are both 404 `object_not_found`; a row
+// whose database they cannot see has a `workspace` parent (P7-R12/F5). Until Task 3's data source
+// ids land, a database's data source id is its own id.
+
+export const v1Pages = new Hono<AppEnv>();
+
+const iso = (ms: number) => new Date(ms).toISOString();
+const originOf = (c: Context<AppEnv>) => new URL(c.req.url).origin;
+const langOf = (c: Context<AppEnv>): 'tr' | 'en' => (c.get('lang') === 'en' ? 'en' : 'tr');
+const waiter = (c: Context<AppEnv>) => (p: Promise<unknown>) => {
+  try {
+    c.executionCtx.waitUntil(p);
+  } catch {
+    void p;
+  }
+};
+
+/** A page id as Notion writes it (dashed or 32 hex digits, any case); anything else names no page. */
+const idOf = (raw: string | undefined): string => uuidOf(raw ?? '') ?? fail(404, 'page_not_found');
+
+/** A JSON body (Notion's requests are JSON), at most the content write's limit. */
+async function bodyOf(c: Context<AppEnv>): Promise<Record<string, unknown>> {
+  requireJson(c);
+  return jsonBody(c, MAX_CONTENT_BODY);
+}
+
+// --- reading a page --------------------------------------------------------------------------------
+
+type MetaRow = {
+  id: string; kind: string; parent_kind: string; parent_id: string | null; space_kind: string; icon: string | null; cover: string | null; locked: number;
+  trashed_at: number | null; created_at: number; created_by: string; edited_at: number; edited_by: string; title: string; parent_seen: number;
+};
+
+/** A page's columns and whether the caller sees its parent page (?1 the page, ?2 the caller). */
+const metaStmt = (db: D1Database, id: string, uid: string) =>
+  db.prepare(
+    `SELECT p.id, p.kind, p.parent_kind, p.parent_id, p.space_kind, p.icon, p.cover, p.locked, p.trashed_at, p.created_at, p.created_by, p.edited_at, p.edited_by, p.title,
+            COALESCE((SELECT ${rankOnPageSql('pp', '?2')} > 0 FROM pages pp WHERE pp.id = p.parent_id AND p.parent_kind IN ('page', 'database')), 0) AS parent_seen
+     FROM pages p WHERE p.id = ?1`,
+  ).bind(id, uid);
+
+/** The page with the caller's level, or 404 (invisible or missing) / 400 not_a_page (a database). */
+async function readMeta(db: D1Database, me: AuthUser, id: string): Promise<MetaRow> {
+  const { access, extra } = await pageAccess(db, me, id, [metaStmt(db, id, me.id)]);
+  checkLevel(access, 'view');
+  const m = extra[0]?.results[0] as MetaRow | undefined;
+  if (!m) fail(404, 'page_not_found');
+  if (m.kind === 'database') fail(400, 'not_a_page');
+  return m;
+}
+
+/** A row as the DO's `ids` format answers it (rows.ts RowOut). */
+type RowOut = {
+  id: string; title: string; icon: string | null; cover: string | null; unique_id: string | null; locked: boolean;
+  created_at: number; created_by: string; edited_at: number; edited_by: string; props_edited_at: number | null; values: Record<string, unknown>;
+};
+type RowRead = { database: { id: string; title: string | null; schema: Schema }; row: RowOut };
+
+const hiddenCount = (x: unknown): number | null => (isObj(x) && typeof x.hidden === 'number' ? x.hidden : null);
+
+/** The DO's row as the Notion object model takes it (P7-R15/F8): stored values, computed results, hidden relation counts. */
+function rowInput(row: RowOut, schema: Schema, trashedAt: number | null): NotionRowInput {
+  const values: Record<string, unknown> = {};
+  const computed: Record<string, unknown> = {};
+  const hidden: Record<string, number> = {};
+  for (const p of schema.properties) {
+    if (!Object.hasOwn(row.values, p.id)) continue;
+    let v = row.values[p.id];
+    if (p.type === 'relation' && Array.isArray(v)) {
+      const n = v.map(hiddenCount).find((x) => x !== null);
+      if (n) hidden[p.id] = n;
+      v = v.filter((x) => typeof x === 'string');
+    }
+    if (p.type === 'formula' || p.type === 'rollup') computed[p.id] = v;
+    else values[p.id] = v;
+  }
+  const num = row.unique_id === null ? null : Number(/(\d+)$/.exec(row.unique_id)?.[1] ?? NaN);
+  return {
+    id: row.id, title: row.title ? [{ type: 'text', text: row.title, styles: {} }] : [], icon: row.icon, cover: row.cover,
+    created_at: row.created_at, created_by: row.created_by, edited_at: row.edited_at, edited_by: row.edited_by,
+    trashed_at: trashedAt, locked: row.locked, unique_num: Number.isInteger(num) ? num : null, values, computed, hidden,
+  };
+}
+
+/** A row read as the caller sees it (masked by the DO), or null when the DO does not hold it as a row. */
+async function readRow(env: Env, me: AuthUser, id: string): Promise<RowRead> {
+  return JSON.parse(unwrap(await workspace(env).rows(callerOf(me), [id], { format: 'ids', one: true }))) as RowRead;
+}
+
+/** What the caller sees of the pages `ids` name, and the names of those people they may list (one D1 batch, none when no id). */
+async function viewOf(db: D1Database, me: AuthUser, ids: string[]): Promise<{ seen: Set<string>; names: Map<string, string> }> {
+  if (ids.length === 0) return { seen: new Set(), names: new Map() };
+  const [vis, people] = await db.batch([
+    visibleIdsStmt(db, ids, me.id),
+    db.prepare(`SELECT u.id, u.name FROM users u WHERE u.id IN (SELECT value FROM json_each(?2)) AND ${listableUserSql('u', '?1', me.role)}`).bind(me.id, JSON.stringify(ids)),
+  ]);
+  return {
+    seen: new Set(((vis?.results ?? []) as { id: string }[]).map((r) => r.id)),
+    names: new Map(((people?.results ?? []) as { id: string; name: string }[]).map((r) => [r.id, r.name])),
+  };
+}
+
+const ctxOf = (origin: string, lang: 'tr' | 'en', visible: (id: string) => boolean, userName?: (id: string) => string | null): NotionCtx => ({
+  origin, now: Date.now(), tz: 'UTC', lang, dataSourceOf: (id) => id, visible, ...(userName ? { userName } : {}),
+});
+
+/** The page object of a page whose meta `m` the caller may read. */
+async function pageObject(env: Env, me: AuthUser, m: MetaRow, origin: string, lang: 'tr' | 'en'): Promise<Record<string, unknown>> {
+  const meta: PageMeta = {
+    id: m.id, parent_kind: m.parent_kind, parent_id: m.parent_id, space_kind: m.space_kind, icon: m.icon, cover: m.cover, locked: m.locked === 1,
+    trashed_at: m.trashed_at, created_at: m.created_at, created_by: m.created_by, edited_at: m.edited_at, edited_by: m.edited_by, title: m.title,
+    ...(m.kind === 'row' && m.parent_id ? { db_id: m.parent_id } : {}),
+  };
+  if (m.kind !== 'row') return toNotionPage({ meta }, null, ctxOf(origin, lang, (id) => id === m.parent_id && m.parent_seen === 1));
+  const read = await readRow(env, me, m.id);
+  const { seen, names } = await viewOf(env.DB, me, candidateIds(JSON.stringify(read.row.values), origin));
+  // The DO names the database only to a reader who sees it.
+  if (read.database.title !== null) seen.add(read.database.id);
+  const ctx = ctxOf(origin, lang, (id) => seen.has(id), (id) => names.get(id) ?? null);
+  return toNotionPage({ row: rowInput(read.row, read.database.schema, m.trashed_at), meta }, read.database.schema, ctx);
+}
+
+async function readPage(c: Context<AppEnv>, me: AuthUser, id: string): Promise<Response> {
+  const m = await readMeta(c.env.DB, me, id);
+  return c.json(await pageObject(c.env, me, m, originOf(c), langOf(c)));
+}
+
+v1Pages.get('/:id', async (c) => {
+  const me = v1User(c, 'read_content');
+  return readPage(c, me, idOf(c.req.param('id')));
+});
+
+// --- Notion inputs ------------------------------------------------------------------------------------
+
+/** A Notion icon or cover object → the page column's value (`url:`, `file:`, an emoji for icons); null removes it. */
+function imageIn(v: unknown, emoji: boolean, code: 'invalid_icon' | 'invalid_cover', origin: string): string | null {
+  if (v === null) return null;
+  if (!isObj(v)) return fail(400, code);
+  const type = v.type ?? (['emoji', 'external', 'file'] as const).find((k) => v[k] !== undefined);
+  if (type === 'emoji' && emoji && typeof v.emoji === 'string') return v.emoji;
+  const inner = type === 'external' || type === 'file' ? v[type] : null;
+  const url = isObj(inner) && typeof inner.url === 'string' ? inner.url : fail(400, code);
+  if (type === 'external') return `url:${url}`;
+  // A file read back from a page object: an uploaded file of this workspace, by its path.
+  const path = filePageOfHref(url, origin) !== null ? ownPathOf(url, origin) : null;
+  return path ? `file:${path.slice('/api/files/'.length)}` : fail(400, code);
+}
+
+const TITLE: PropertyDef = { id: 'title', name: 'title', type: 'title', config: {} } as PropertyDef;
+
+/** A Notion value's refusal as the API's error (a hidden reference changed is 409, as on /api). */
+function valueRefusal(r: { code: string; params?: Record<string, string | number> }): never {
+  return fail(r.code === 'hidden_reference_changed' ? 409 : 400, r.code as ErrorCode, r.params ? { params: r.params } : undefined);
+}
+
+/** A property of `schema` by id or name (Notion clients use either). */
+const propOf = (schema: Schema, key: string): PropertyDef =>
+  schema.properties.find((p) => p.id === key) ?? schema.properties.find((p) => p.name === key) ?? fail(400, 'property_not_found', { params: { property: key.slice(0, 200) } });
+
+/** A relation list without the masked `{hidden: n}` / `{"$hidden": n}` items a read gave (they never reach the write, P7-R23/F16). */
+function withoutHidden(input: unknown): unknown {
+  if (!isObj(input) || !Array.isArray(input.relation)) return input;
+  return { ...input, relation: input.relation.filter((x) => !(isObj(x) && (x.hidden !== undefined || x.$hidden !== undefined))) };
+}
+
+/**
+ * Notion property values over a row's `stored` values → ErNation's stored-value input by property
+ * id, and the title when given. Rich text keeps the references the writer cannot see (P7-R52).
+ */
+async function valuesIn(
+  db: D1Database,
+  me: AuthUser,
+  schema: Schema,
+  input: Record<string, unknown>,
+  stored: Record<string, unknown>,
+  origin: string,
+): Promise<{ title?: string; titleId?: string; values: Record<string, unknown> }> {
+  const { seen } = await viewOf(db, me, candidateIds(JSON.stringify([input, stored]), origin));
+  const out: { title?: string; titleId?: string; values: Record<string, unknown> } = { values: {} };
+  for (const [key, raw] of Object.entries(input)) {
+    const prop = propOf(schema, key);
+    const r = fromNotionValue(prop, prop.type === 'relation' ? withoutHidden(raw) : raw, { stored: stored[prop.id] ?? null, visible: (id) => seen.has(id), origin });
+    if (!r.ok) valueRefusal(r);
+    if (prop.type === 'title') {
+      out.title = r.value as string;
+      out.titleId = prop.id;
+    } else out.values[prop.id] = r.value;
+  }
+  return out;
+}
+
+/** A plain page's title from Notion's `properties` (`title` as a property value or as bare rich text); anything else is refused. */
+function plainTitle(properties: Record<string, unknown>): string | undefined {
+  const keys = Object.keys(properties);
+  if (keys.length === 0) return undefined;
+  if (keys.length > 1 || keys[0] !== 'title') fail(400, 'property_not_found', { params: { property: (keys.find((k) => k !== 'title') ?? keys[0]!).slice(0, 200) } });
+  const raw = properties.title;
+  const r = fromNotionValue(TITLE, Array.isArray(raw) ? { title: raw } : raw);
+  if (!r.ok) valueRefusal(r);
+  return r.value as string;
+}
+
+const propertiesOf = (v: unknown): Record<string, unknown> => (v === undefined ? {} : isObj(v) ? v : fail(400, 'invalid_request'));
+
+/** A time as `if_unchanged_since` takes it: ms, or an ISO 8601 string. */
+function timeIn(v: unknown): number | undefined {
+  if (v === undefined || v === null) return undefined;
+  const ms = typeof v === 'number' ? v : typeof v === 'string' ? Date.parse(v) : NaN;
+  return Number.isSafeInteger(ms) && ms >= 0 ? ms : fail(400, 'invalid_request');
+}
+
+// --- creating a page ----------------------------------------------------------------------------------
+
+/**
+ * POST /v1/pages (`insert_content`) `{ parent: { page_id } | { database_id } | { data_source_id },
+ * properties, icon?, cover?, markdown? }`: under a page, a page (its title only); under a database
+ * (or its data source), a row created by the Workspace DO with the values (an option named that
+ * does not exist is added). The body goes through the room as a whole-body edit (no reference to a
+ * page the writer cannot see). `children` (Notion's blocks) arrive with Task 5.
+ */
+v1Pages.post('/', async (c) => {
+  const me = v1User(c, 'insert_content');
+  const body = await bodyOf(c);
+  const origin = originOf(c);
+  if (body.children !== undefined) fail(400, 'invalid_request');
+  if (body.markdown !== undefined && typeof body.markdown !== 'string') fail(400, 'invalid_request');
+  const parent = isObj(body.parent) ? body.parent : fail(400, 'invalid_parent');
+  if (parent.type === 'workspace' || parent.workspace === true) fail(400, 'workspace_parent');
+  const pageParent = parent.page_id !== undefined ? parent.page_id : undefined;
+  const dbParent = parent.database_id ?? parent.data_source_id;
+  if ((pageParent === undefined) === (dbParent === undefined)) fail(400, 'invalid_parent');
+  const properties = propertiesOf(body.properties);
+  const icon = body.icon === undefined ? undefined : imageIn(body.icon, true, 'invalid_icon', origin);
+  const cover = body.cover === undefined ? undefined : imageIn(body.cover, false, 'invalid_cover', origin);
+  let id: string;
+  if (pageParent !== undefined) {
+    const parentId = uuidOf(pageParent) ?? fail(404, 'page_not_found');
+    const title = plainTitle(properties);
+    const [made] = await createPages(c.env.DB, me, { kind: 'page', id: parentId }, [{ ...(title !== undefined ? { title } : {}), ...(icon !== undefined ? { icon } : {}) }], undefined, { env: c.env });
+    const page = JSON.parse(made!) as { id: string; title: string; kind: string };
+    id = page.id;
+    // A page made under a page shows in its body as a subpage block (as the app and MCP do).
+    if (page.kind === 'page') waiter(c)(appendSubpages(c.env, parentId, [{ id, title: page.title }], me.id));
+  } else {
+    const dbId = uuidOf(dbParent) ?? fail(404, 'page_not_found');
+    const { access, extra } = await pageAccess(c.env.DB, me, dbId, [c.env.DB.prepare('SELECT schema FROM databases WHERE page_id = ?1').bind(dbId)]);
+    const { page } = checkLevel(access, 'view');
+    if (page.trashed_at !== null) fail(404, 'page_not_found');
+    const schemaText = (extra[0]?.results[0] as { schema: string } | undefined)?.schema;
+    if (page.kind !== 'database' || !schemaText) fail(400, 'not_a_database');
+    const { title, values } = await valuesIn(c.env.DB, me, JSON.parse(schemaText) as Schema, properties, {}, origin);
+    const text = unwrap(await workspace(c.env).createRows(callerOf(me), dbId, [{ title: title ?? '', ...(icon !== undefined ? { icon } : {}), values }], { pages: true }));
+    id = (JSON.parse(text) as { rows: { id: string }[] }).rows[0]!.id;
+  }
+  if (cover !== undefined) await patchPage(c.env.DB, me, id, { cover });
+  if (typeof body.markdown === 'string' && body.markdown !== '') {
+    await editContentWithPage(c.env, me, id, { mode: 'replace', markdown: body.markdown }, { origin, lang: langOf(c) });
+  }
+  return readPage(c, me, id);
+});
+
+// --- changing a page ----------------------------------------------------------------------------------
+
+/**
+ * PATCH /v1/pages/:id (`update_content`) `{ properties?, icon?, cover?, is_locked?, in_trash? |
+ * archived?, properties_if_unchanged_since? }`: a trashed page comes back first and goes to the
+ * trash last; unlocking comes before the other writes and locking after them. A row's properties
+ * (its title included) are one `writeValues` call, checked against `properties_if_unchanged_since`
+ * (409 `page_conflict`, P4-R23); a page's title, icon, cover and lock one `patchPage` call.
+ */
+v1Pages.patch('/:id', async (c) => {
+  const me = v1User(c, 'update_content');
+  const id = idOf(c.req.param('id'));
+  const body = await bodyOf(c);
+  const origin = originOf(c);
+  const db = c.env.DB;
+  const properties = propertiesOf(body.properties);
+  const since = timeIn(body.properties_if_unchanged_since);
+  if (body.in_trash !== undefined && typeof body.in_trash !== 'boolean') fail(400, 'invalid_request');
+  if (body.archived !== undefined && typeof body.archived !== 'boolean') fail(400, 'invalid_request');
+  if (body.in_trash !== undefined && body.archived !== undefined && body.in_trash !== body.archived) fail(400, 'invalid_request');
+  const trash = (body.in_trash ?? body.archived) as boolean | undefined;
+  if (body.is_locked !== undefined && typeof body.is_locked !== 'boolean') fail(400, 'invalid_request');
+  const fields: Record<string, unknown> = {};
+  if (body.icon !== undefined) fields.icon = imageIn(body.icon, true, 'invalid_icon', origin);
+  if (body.cover !== undefined) fields.cover = imageIn(body.cover, false, 'invalid_cover', origin);
+
+  const m = await readMeta(db, me, id);
+  const notify = (meta: PageMetaOut) => waiter(c)(sendPageMeta(c.env, id, meta));
+  const touched = (dbId: string) => waiter(c)(workspace(c.env).touched(dbId, me.connection ? { id: me.id, connection: { id: me.connection.id } } : { id: me.id }));
+  if (trash === false && m.trashed_at !== null) await restorePage(db, me, id, (p) => waiter(c)(relinkRestored(c.env, p, me.id)), c.env);
+  let rowWrite: { title?: string; titleId?: string; values: Record<string, unknown> } | null = null;
+  if (Object.keys(properties).length > 0) {
+    if (m.kind === 'row') {
+      const read = await readRow(c.env, me, id);
+      rowWrite = await valuesIn(db, me, read.database.schema, properties, read.row.values, origin);
+    } else {
+      const title = plainTitle(properties);
+      if (title !== undefined) fields.title = title;
+    }
+  }
+  const patch = (b: Record<string, unknown>) => patchPage(db, me, id, b, notify, touched);
+  if (Object.keys(fields).length > 0 || body.is_locked === false) await patch({ ...fields, ...(body.is_locked === false ? { locked: false } : {}) });
+  if (rowWrite) {
+    // The title property writes the row page's title (rows.ts applyValues).
+    const values = { ...rowWrite.values, ...(rowWrite.title !== undefined && rowWrite.titleId ? { [rowWrite.titleId]: rowWrite.title } : {}) };
+    unwrap(await workspace(c.env).writeValues(callerOf(me), id, values, since !== undefined ? { ifUnchangedSince: since } : {}));
+  }
+  if (body.is_locked === true) await patch({ locked: true });
+  if (trash === true && m.trashed_at === null) await trashPage(db, me, id, c.env);
+  return readPage(c, me, id);
+});
+
+/**
+ * POST /v1/pages/:id/move (`update_content`) `{ parent: { page_id } | { data_source_id } |
+ * { database_id } | { type: 'workspace' } }`: under another page through `movePage` (its subpage
+ * block moves along, F7). ErNation keeps every page in a teamspace or a private section, so a
+ * workspace parent is refused (400 `workspace_parent`: the app or MCP move-pages move to a
+ * teamspace); a database parent follows movePage's rule (rows do not move and pages do not become rows yet).
+ */
+v1Pages.post('/:id/move', async (c) => {
+  const me = v1User(c, 'update_content');
+  const id = idOf(c.req.param('id'));
+  const body = await bodyOf(c);
+  const parent = isObj(body.parent) ? body.parent : fail(400, 'invalid_parent');
+  if (parent.type === 'workspace' || parent.workspace === true) fail(400, 'workspace_parent');
+  const raw = parent.page_id ?? parent.data_source_id ?? parent.database_id;
+  if (raw === undefined) fail(400, 'invalid_parent');
+  const target = uuidOf(raw) ?? fail(404, 'page_not_found');
+  await movePage(c.env.DB, me, id, { parent: { kind: 'page', id: target } }, (moved) => waiter(c)(relinkSubpage(c.env, moved, me.id)));
+  return readPage(c, me, id);
+});
+
+// --- the body as Markdown -------------------------------------------------------------------------------
+
+/**
+ * GET /v1/pages/:id/markdown?start_offset= (`read_content`): the body in parts of at most 400,000
+ * characters cut between blocks (Plan 3's windows), references to pages the caller cannot see
+ * masked (P7-R12/F5). `next_offset` (null at the end) is where the next part starts.
+ */
+v1Pages.get('/:id/markdown', async (c) => {
+  const me = v1User(c, 'read_content');
+  const id = idOf(c.req.param('id'));
+  const raw = c.req.query('start_offset');
+  const offset = raw === undefined || raw === '' ? 0 : /^\d{1,10}$/.test(raw) ? Number(raw) : fail(400, 'invalid_request');
+  const db = c.env.DB;
+  const { access, extra } = await pageAccess(db, me, id, [contentWindowStmt(db, id, offset, FETCH_PART_CHARS + FETCH_LOOKAHEAD)]);
+  const { page } = checkLevel(access, 'view');
+  if (page.kind === 'database') fail(400, 'not_a_page');
+  const { part, next } = await bodyPart(db, id, offset, extra[0]);
+  const markdown = await maskPart(db, me.id, part, originOf(c), langOf(c));
+  return v1Json(c, JSON.stringify({ object: 'page_markdown', id, markdown, truncated: next !== null, next_offset: next }));
+});
+
+/** The body edit of a PATCH markdown request (Notion's MCP update-page shape). */
+function editOf(body: Record<string, unknown>): ContentEdit {
+  const part = (key: string) => (isObj(body[key]) ? (body[key] as Record<string, unknown>) : fail(400, 'invalid_request'));
+  switch (body.type) {
+    case 'replace_content':
+      return { mode: 'replace', markdown: part('replace_content').new_str as string };
+    case 'insert_content': {
+      const p = part('insert_content');
+      return { mode: 'insert', markdown: p.content as string, ...(p.after !== undefined ? { after: p.after as string } : {}), ...(p.before !== undefined ? { before: p.before as string } : {}) };
+    }
+    case 'update_content': {
+      const list = part('update_content').content_updates;
+      if (!Array.isArray(list)) fail(400, 'invalid_request');
+      return {
+        mode: 'update',
+        updates: list.map((u: unknown) => {
+          const x = isObj(u) ? u : fail(400, 'invalid_request');
+          return { old_str: x.old_str as string, new_str: x.new_str as string, ...(x.replace_all_matches !== undefined ? { replace_all: x.replace_all_matches as boolean } : {}) };
+        }),
+      };
+    }
+    default:
+      return fail(400, 'invalid_request');
+  }
+}
+
+/**
+ * PATCH /v1/pages/:id/markdown (`update_content`) `{ type: 'replace_content' | 'insert_content' |
+ * 'update_content', …, if_unchanged_since? }` → `{ object: 'page_markdown', id, edited_at, warnings }`
+ * (content.ts editContentWithPage; the shape follows Notion's MCP update-page).
+ */
+v1Pages.patch('/:id/markdown', async (c) => {
+  const me = v1User(c, 'update_content');
+  const id = idOf(c.req.param('id'));
+  const body = await bodyOf(c);
+  const since = timeIn(body.if_unchanged_since);
+  const r = await editContentWithPage(c.env, me, id, editOf(body), { ...(since !== undefined ? { ifUnchangedSince: since } : {}), origin: originOf(c), lang: langOf(c) });
+  return v1Json(c, JSON.stringify({ object: 'page_markdown', id, edited_at: iso(r.edited_at), warnings: r.warnings }));
+});

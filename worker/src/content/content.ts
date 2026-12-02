@@ -1,11 +1,14 @@
-import { MAX_MARKDOWN_CHARS, parseTag, type Block } from '@ernation/shared';
+import {
+  cutPoints, markdownToBlocks, maskedMarkdown, MAX_MARKDOWN_CHARS, MAX_MARKDOWN_UPDATES, parseTag, refIdsOf, refsOfHref, uuidOf, type Block, type ContentEdit, type ErrorCode,
+} from '@ernation/shared';
 import { HTTPException } from 'hono/http-exception';
-import { checkLevel, pageAccess, type PageInfo } from '../acl/acl';
+import { checkLevel, pageAccess, visibleIdsStmt, type PageInfo } from '../acl/acl';
 import { errorBody, fail } from '../auth/http';
 import type { AuthUser } from '../auth/session';
 import type { Env } from '../env';
 import { requireLive, requireTemplateWrite } from '../pages/write';
-import { roomStub, type WriteContentResult } from '../rooms/page-room';
+import { roomStub, type EditContentResult, type WriteContentResult } from '../rooms/page-room';
+import { codePoints, cutPart, FETCH_LOOKAHEAD, FETCH_PART_CHARS, firstCutAfter } from './paging';
 
 // Page content outside an open editor (spec §4, §8): REST (content/routes.ts) and the MCP
 // tools read the D1 copy and write through the page's room. The Worker checks the caller and
@@ -304,3 +307,201 @@ async function subpageWrite(env: Env, parentId: string, mode: 'link_subpage' | '
     console.warn('SUBPAGE_RELINK_FAILED', parentId, mode, errorKind(e));
   }
 }
+
+// --- anchor and match edits (Plan 7 Task 4) ----------------------------------------------------
+
+/** The longest `after` / `before` anchor an insert takes. */
+const MAX_ANCHOR = 10_000;
+
+/**
+ * An edit's shape, checked before any D1 read: `replace` / `insert` markdown within the markdown
+ * limit (413 `content_too_large`), one anchor at most, 1 to 100 updates with a non-empty
+ * `old_str` each, all their text within the markdown limit. Anything else is 400 `invalid_request`.
+ */
+export function checkEdit(input: unknown): ContentEdit {
+  const bad = (): never => fail(400, 'invalid_request');
+  const tooLarge = (): never => fail(413, 'content_too_large', { params: { max: MAX_MARKDOWN_CHARS } });
+  if (!input || typeof input !== 'object') return bad();
+  const e = input as Record<string, unknown>;
+  if (e.mode === 'replace' || e.mode === 'insert') {
+    if (typeof e.markdown !== 'string') return bad();
+    if (e.markdown.length > MAX_MARKDOWN_CHARS) return tooLarge();
+    if (e.mode === 'replace') return { mode: 'replace', markdown: e.markdown };
+    const anchor = (v: unknown) => (v === undefined || v === null ? undefined : typeof v === 'string' && v.length <= MAX_ANCHOR ? v : bad());
+    const after = anchor(e.after);
+    const before = anchor(e.before);
+    if (after !== undefined && before !== undefined) return bad();
+    return { mode: 'insert', markdown: e.markdown, ...(after !== undefined ? { after } : {}), ...(before !== undefined ? { before } : {}) };
+  }
+  if (e.mode === 'update') {
+    const list = e.updates;
+    if (!Array.isArray(list) || list.length === 0 || list.length > MAX_MARKDOWN_UPDATES) return bad();
+    let chars = 0;
+    const updates = list.map((u: unknown) => {
+      if (!u || typeof u !== 'object') return bad();
+      const { old_str, new_str, replace_all } = u as Record<string, unknown>;
+      if (typeof old_str !== 'string' || old_str === '' || typeof new_str !== 'string') return bad();
+      if (replace_all !== undefined && typeof replace_all !== 'boolean') return bad();
+      chars += old_str.length + new_str.length;
+      return { old_str, new_str, ...(replace_all ? { replace_all: true } : {}) };
+    });
+    if (chars > MAX_MARKDOWN_CHARS) return tooLarge();
+    return { mode: 'update', updates };
+  }
+  return bad();
+}
+
+/** The room's refusal of an edit as the API's error. */
+function editRefusal(r: Extract<EditContentResult, { ok: false }>): never {
+  if (r.code === 'page_conflict') throw new ContentConflict(r.editedAt ?? 0, r.markdown ?? '');
+  fail(r.status, r.code as ErrorCode, r.params ? { params: r.params } : undefined);
+}
+
+/**
+ * An anchor, match or whole-body edit of a page (MCP update-page, PATCH /v1/pages/:id/markdown;
+ * PageRoom.editContent): the checks `writeContentWithPage` makes (a live page and `edit_content`,
+ * a template's body only from the web session, not a database, not locked; inline database tags of
+ * databases that are not this page's children dropped, F13), in one D1 batch, then one room call.
+ * `origin` and `lang`: the workspace's address and the placeholder label's language.
+ */
+export async function editContentWithPage(
+  env: Env,
+  me: AuthUser,
+  pageId: string,
+  input: unknown,
+  opts: { ifUnchangedSince?: number; origin: string; lang: 'tr' | 'en' },
+): Promise<{ edited_at: number; warnings: string[]; page: PageInfo; level: string }> {
+  const edit = checkEdit(input);
+  if (opts.ifUnchangedSince !== undefined && !(Number.isSafeInteger(opts.ifUnchangedSince) && opts.ifUnchangedSince >= 0)) fail(400, 'invalid_request');
+  const refs = edit.mode === 'update' ? [] : refTagIds(edit.markdown);
+  const { access, extra } = await pageAccess(
+    env.DB,
+    me,
+    pageId,
+    refs.length
+      ? [env.DB.prepare(`SELECT id FROM pages WHERE id IN (SELECT value FROM json_each(?1)) AND parent_id = ?2 AND parent_kind = 'page' AND kind = 'database'`).bind(JSON.stringify(refs), pageId)]
+      : [],
+  );
+  const live = requireLive(access, 'edit_content');
+  requireTemplateWrite(me, live);
+  const { page, level } = live;
+  if (page.kind === 'database') fail(400, 'database_has_no_content');
+  if (page.locked) fail(409, 'page_locked');
+  const children = new Set(((extra[0]?.results ?? []) as { id: string }[]).map((r) => r.id));
+  const foreignRefs = refs.filter((id) => !children.has(id));
+  const r = await roomStub(env, page.id).editContent(edit, { id: me.id, ...(me.connection ? { connection: me.connection.id } : {}) }, {
+    pageId: page.id,
+    origin: opts.origin,
+    lang: opts.lang,
+    ...(opts.ifUnchangedSince !== undefined ? { ifUnchangedSince: opts.ifUnchangedSince } : {}),
+    ...(foreignRefs.length ? { foreignRefs } : {}),
+  });
+  if (!r.ok) editRefusal(r);
+  return { edited_at: r.edited_at, warnings: r.warnings, page, level };
+}
+
+// --- body parts as a reader sees them (MCP fetch, GET /v1/pages/:id/markdown) -----------------------
+
+type WindowRow = { content: string | null; total: number; edited_at: number };
+
+/**
+ * One part of a page body from the window `contentWindowStmt` read (Ruling R9: a whole 1.7 MB body
+ * measured a p90 over the 10 ms CPU limit): at most FETCH_PART_CHARS characters from `offset`, cut
+ * between two top-level blocks, `next` the offset of the rest (null at the end). The parts
+ * concatenate to the whole markdown. A single block longer than a part is read whole with one more D1 call.
+ */
+export async function bodyPart(db: D1Database, pageId: string, offset: number, res: D1Result | undefined): Promise<{ part: string; edited_at: number; next: number | null }> {
+  const row = res?.results[0] as WindowRow | undefined;
+  const window = row?.content ?? '';
+  const total = row?.total ?? 0;
+  const edited_at = row?.edited_at ?? 0;
+  if (offset >= total) return { part: '', edited_at, next: null };
+  let part = cutPart(window, FETCH_PART_CHARS, offset + FETCH_PART_CHARS + FETCH_LOOKAHEAD >= total);
+  if (part === null) {
+    const rest = await db.prepare('SELECT substr(content_md, ?2) AS content FROM pages WHERE id = ?1').bind(pageId, offset + 1).first<{ content: string | null }>();
+    part = firstCutAfter(rest?.content ?? '', FETCH_PART_CHARS);
+  }
+  const next = offset + codePoints(part);
+  return { part, edited_at, next: next < total ? next : null };
+}
+
+/** Anything that may be a page id: a UUID dashed or as 32 hex digits. */
+const ID_LIKE = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|[0-9a-f]{32}/gi;
+/** A run of address characters holding a percent-escape (an address that may spell an id escaped). */
+const ESCAPED = /[^\s"'<>()[\]]*%[0-9a-f]{2}[^\s"'<>()[\]]*/gi;
+
+/** Where `text` may name a page, and which (a cheap superset of its references; the structural read decides). */
+function idHits(text: string, origin: string): { at: number; ids: string[] }[] {
+  const out: { at: number; ids: string[] }[] = [];
+  for (const m of text.matchAll(ID_LIKE)) {
+    const id = uuidOf(m[0]);
+    if (id) out.push({ at: m.index, ids: [id] });
+  }
+  if (text.includes('%')) {
+    for (const m of text.matchAll(ESCAPED)) {
+      const ids = refsOfHref(m[0], origin);
+      if (ids.length) out.push({ at: m.index, ids });
+    }
+  }
+  return out;
+}
+
+/** The page ids `text` may name, however spelled (a cheap superset; the structural read decides). */
+export function candidateIds(text: string, origin: string): string[] {
+  return [...new Set(idHits(text, origin).flatMap((h) => h.ids))];
+}
+
+/** Which of `ids` user `uid` can see (none asked: none read). */
+export async function visibleIds(db: D1Database, ids: string[], uid: string): Promise<Set<string>> {
+  if (ids.length === 0) return new Set();
+  return new Set((await visibleIdsStmt(db, ids, uid).all<{ id: string }>()).results.map((r) => r.id));
+}
+
+/**
+ * A part of a body's markdown as its reader may see it (P7-R12/F5, Plan 6 F1 carry): a reference
+ * to a page they cannot see (or that does not exist) becomes its placeholder, with no id, title or
+ * address (shared markdown-edit.ts). A part naming no page, or only pages they see, passes through
+ * as it is. Otherwise only the top-level blocks around the names they cannot see are read as
+ * blocks, masked and written again (a part starts at a top-level block; `cutPoints` says where
+ * the next ones start), so a long body costs a parse of those blocks, not of the whole part.
+ */
+export async function maskPart(db: D1Database, uid: string, md: string, origin: string, lang: 'tr' | 'en'): Promise<string> {
+  if (md === '') return md;
+  const hits = idHits(md, origin);
+  if (hits.length === 0) return md;
+  const asked = new Set(hits.flatMap((h) => h.ids));
+  const seen = await visibleIds(db, [...asked], uid);
+  const unseen = hits.filter((h) => h.ids.some((id) => !seen.has(id))).sort((x, y) => x.at - y.at);
+  if (unseen.length === 0) return md;
+  // The blocks around them: [the cut at or before the name, the next cut).
+  const cuts = [0, ...cutPoints(md), md.length];
+  const spans: [number, number][] = [];
+  for (const h of unseen) {
+    let i = 0;
+    while (i + 1 < cuts.length && cuts[i + 1]! <= h.at) i++;
+    const span: [number, number] = [cuts[i]!, cuts[i + 1]!];
+    const last = spans.at(-1);
+    if (last && span[0] <= last[1]) last[1] = Math.max(last[1], span[1]);
+    else spans.push(span);
+  }
+  const parsed = spans.map(([a, b]) => {
+    const text = md.slice(a, b);
+    const lead = /^\n*/.exec(text)![0];
+    const trail = /\n*$/.exec(text.slice(lead.length))![0];
+    return { a, b, lead, trail, blocks: markdownToBlocks(text.slice(lead.length, text.length - trail.length), () => crypto.randomUUID()) };
+  });
+  // Ids only the structural read found (an unusual spelling): asked too, so reads and writes agree.
+  const more = [...new Set(parsed.flatMap((p) => refIdsOf(p.blocks, origin)))].filter((id) => !asked.has(id));
+  for (const id of await visibleIds(db, more, uid)) seen.add(id);
+  const view = { visible: (id: string) => seen.has(id), origin, lang };
+  let out = '';
+  let at = 0;
+  for (const p of parsed) {
+    out += md.slice(at, p.a) + p.lead + maskedMarkdown(p.blocks, view) + p.trail;
+    at = p.b;
+  }
+  return out + md.slice(at);
+}
+
+/** The caller's language for placeholder labels (Accept-Language, as /v1 reads it). */
+export const langOf = (header: string | undefined): 'tr' | 'en' => ((header ?? '').trim().toLowerCase().startsWith('en') ? 'en' : 'tr');

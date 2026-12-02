@@ -1,6 +1,7 @@
 import {
-  blocksToMarkdown, copyFragment, FRAGMENT, THREADS_MAP, hasSubpageBlock, markdownToBlocks, removeSubpageBlocks, MAX_CONTENT_JSON_BYTES, MAX_MARKDOWN_CHARS, parseBlocks, readBlocks, structureProblem, swapRefBlocks, writeBlocks,
-  type Block,
+  applyBlockEdits, applyEditOps, blocksToMarkdown, copyFragment, editRefIds, FRAGMENT, THREADS_MAP, hasSubpageBlock, markdownToBlocks, maskedMarkdown, planMarkdownEdit, planReplace, refIdsOf,
+  removeSubpageBlocks, MAX_CONTENT_JSON_BYTES, MAX_MARKDOWN_CHARS, parseBlocks, readBlocks, structureProblem, swapRefBlocks, writeBlocks,
+  type Block, type BlockEditOp, type ContentEdit, type RefView,
 } from '@ernation/shared';
 import * as decoding from 'lib0/decoding';
 import * as encoding from 'lib0/encoding';
@@ -9,6 +10,7 @@ import { YServer } from 'y-partyserver';
 import * as awarenessProtocol from 'y-protocols/awareness';
 import * as syncProtocol from 'y-protocols/sync';
 import * as Y from 'yjs';
+import { visibleIdsStmt } from '../acl/acl';
 import { runThreadOp, type ThreadActor, type ThreadOp, type ThreadOpResult } from '../comments/thread-ops';
 import type { Env } from '../env';
 import { checkRoomAccessMany, IDENTITY_HEADER, parseIdentity, roomWrite, type RoomIdentity } from './access';
@@ -93,6 +95,25 @@ export type WriteContentResult =
   | { ok: true; editedAt: number }
   | { ok: false; code: 'page_conflict'; editedAt: number; markdown: string }
   | { ok: false; code: 'page_content_frozen' | 'page_content_full' | 'content_too_large' | 'content_save_retry' | 'invalid_content' | 'page_not_found' };
+
+/** Where an anchor or match edit (`editContent`, Plan 7 Task 4) goes and what it may see. */
+export type EditContentOptions = {
+  /** The page id, the room's name (as `WriteContentRequest.pageId`). */
+  pageId: string;
+  /** Refuse with `page_conflict` when the content changed after this time (ms). */
+  ifUnchangedSince?: number;
+  /** The workspace's origin (which `/p/` links are its pages) and the placeholder label's language. */
+  origin: string;
+  lang: 'tr' | 'en';
+  /** Databases whose inline `<database>` block the edit may not write here (F13; as `WriteContentRequest.foreignRefs`). */
+  foreignRefs?: string[];
+};
+
+export type EditContentResult =
+  | { ok: true; edited_at: number; warnings: string[] }
+  | { ok: false; status: number; code: string; params?: Record<string, string | number>; markdown?: string; editedAt?: number };
+
+const editRefused = (status: number, code: string, params?: Record<string, string | number>): EditContentResult => ({ ok: false, status, code, ...(params ? { params } : {}) });
 
 /**
  * `blocks` without the ref blocks (`database` blocks with no `linkId`) of databases in `ids`, at
@@ -1144,6 +1165,107 @@ export class PageRoom extends YServer {
       // success only if that copy landed and covered the write (it may have failed or been refused).
       if (copy === 'none' && (this.clock.oversize || this.copiedUpdates < mark)) return { ok: false, code: 'content_save_retry' };
       return { ok: true, editedAt };
+    } finally {
+      undo.destroy();
+    }
+  }
+
+  /**
+   * An edit of the body from outside an open editor that leaves the rest of it alone (Plan 7 Task
+   * 4, P7-R24/F17; MCP update-page, PATCH /v1/pages/:id/markdown): `insert` (new top-level blocks
+   * at an anchor), `update` (matched text spliced in place, so block ids, marks outside the range
+   * and comment marks stay) or `replace` (the whole body). In the room's run queue, as a restore:
+   * 1. what the writer `by` sees of the pages the body and the edit name is read from D1 once
+   *    (`visibleIdsStmt`): anchors and matches run on the body as they may see it, hidden
+   *    references come back only through their placeholders, and a new reference to a page they
+   *    cannot see is refused (`content_reference_changed`, markdown-edit.ts);
+   * 2. the refusals `writeContent` gives: a frozen room, `page_conflict` (with the current markdown
+   *    as the writer may see it), `content_too_large`, `invalid_content` (writeContent's block
+   *    validation: BlockNote's structure, Plan 6 button templates), `page_content_full`; an inline
+   *    database tag of a database in `foreignRefs` is dropped (F13);
+   * 3. one Yjs transaction with origin `{ uid }` (connected editors get it live; the `threads` map is
+   *    never touched) and the D1 copy at once, with `writeContent`'s answers when it fails.
+   * The caller uses a plain stub; the room names itself from `opts.pageId`.
+   */
+  async editContent(edit: ContentEdit, by: { id: string; connection?: string }, opts: EditContentOptions): Promise<EditContentResult> {
+    const own = this.ctx.id.name;
+    if (typeof opts?.pageId !== 'string' || (own !== undefined && own !== opts.pageId)) return editRefused(404, 'page_not_found');
+    await this.setName(opts.pageId);
+    const run = this.running.then(() => this.editNow(edit, by, opts));
+    this.running = run.catch(() => {});
+    return run;
+  }
+
+  private async editNow(edit: ContentEdit, by: { id: string }, opts: EditContentOptions): Promise<EditContentResult> {
+    if (this.purged) return editRefused(404, 'page_not_found');
+    if (this.clock.seedRejected) return editRefused(409, 'page_content_frozen');
+    const markdown = edit.mode === 'update' ? null : edit.markdown;
+    if (typeof markdown === 'string' && markdown.length > MAX_MARKDOWN_CHARS) return editRefused(413, 'content_too_large', { max: MAX_MARKDOWN_CHARS });
+    let current: Block[];
+    try {
+      current = readBlocks(this.document);
+    } catch (e) {
+      this.warnOnce('ROOM_INVALID', errorKind(e));
+      return editRefused(409, 'page_content_frozen');
+    }
+    // 1. The writer's view: the pages the body and the edit name, one D1 read.
+    const ids = [...new Set([...refIdsOf(current, opts.origin), ...editRefIds(edit, opts.origin)])];
+    let seen = new Set<string>();
+    if (ids.length > 0) {
+      try {
+        seen = new Set((await visibleIdsStmt(this.roomEnv.DB, ids, by.id).all<{ id: string }>()).results.map((r) => r.id));
+      } catch (e) {
+        this.warnOnce('ROOM_EDIT_VIEW_FAILED', errorKind(e));
+        return editRefused(503, 'content_save_retry');
+      }
+    }
+    // A page named only after the read (someone typed it meanwhile) reads as hidden: fail closed.
+    const view: RefView = { visible: (id) => seen.has(id), origin: opts.origin, lang: opts.lang === 'en' ? 'en' : 'tr' };
+    if (this.purged) return editRefused(404, 'page_not_found');
+    // 2. From here on nothing awaits until the transaction: the document as it is now.
+    try {
+      current = readBlocks(this.document);
+    } catch (e) {
+      this.warnOnce('ROOM_INVALID', errorKind(e));
+      return editRefused(409, 'page_content_frozen');
+    }
+    if (opts.ifUnchangedSince !== undefined && this.clock.lastEditAt > opts.ifUnchangedSince) {
+      return { ok: false, status: 409, code: 'page_conflict', params: { edited_at: this.clock.lastEditAt }, markdown: maskedMarkdown(current, view), editedAt: this.clock.lastEditAt };
+    }
+    const foreign = new Set(Array.isArray(opts.foreignRefs) ? opts.foreignRefs : []);
+    let ops: BlockEditOp[] | null = null;
+    let result: Block[];
+    let warnings: string[] = [];
+    if (edit.mode === 'replace') {
+      const r = planReplace(current, edit.markdown, { view });
+      if (!r.ok) return editRefused(409, r.code);
+      result = foreign.size ? withoutRefs(r.blocks, foreign) : r.blocks;
+    } else {
+      const plan = planMarkdownEdit(current, edit, { view });
+      if (!plan.ok) return editRefused(plan.code === 'content_reference_changed' ? 409 : 400, plan.code, plan.params);
+      warnings = plan.warnings;
+      ops = plan.ops.map((op) => (op.op === 'insert' ? { ...op, blocks: freshIds(foreign.size ? withoutRefs(op.blocks, foreign) : op.blocks, current) } : op));
+      result = applyEditOps(current, ops);
+    }
+    if (structureProblem(result) !== null) return editRefused(400, 'invalid_content');
+    if (!copyFits(result)) return editRefused(413, 'page_content_full');
+    if (ops !== null && ops.every((op) => op.op === 'insert' && op.blocks.length === 0)) return { ok: true, edited_at: this.clock.lastEditAt, warnings };
+    // 3. One transaction, then D1 at once.
+    const origin = { uid: by.id };
+    const undo = new Y.UndoManager(this.document.getXmlFragment(FRAGMENT), { trackedOrigins: new Set([origin]), captureTimeout: 0 });
+    try {
+      if (ops !== null) applyBlockEdits(this.document, ops, origin);
+      else writeBlocks(this.document, result, 'replace', origin);
+      const mark = this.updates;
+      const editedAt = this.clock.lastEditAt;
+      const { copy } = await this.runDueNow(Date.now(), { force: true });
+      if (copy === 'retrying') return editRefused(503, 'content_save_retry');
+      if (copy === 'refused') {
+        if (this.updates === mark) undo.undo();
+        return editRefused(413, 'page_content_full');
+      }
+      if (copy === 'none' && (this.clock.oversize || this.copiedUpdates < mark)) return editRefused(503, 'content_save_retry');
+      return { ok: true, edited_at: editedAt, warnings };
     } finally {
       undo.destroy();
     }

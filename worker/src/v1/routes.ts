@@ -2,6 +2,7 @@ import { Hono } from 'hono';
 import type { AppEnv } from '../env';
 import { v1Door } from './door';
 import { v1NotFound, v1OnError } from './errors';
+import { v1Pages } from './pages';
 import { v1Users } from './users';
 
 // The Notion-shaped REST API (Plan 7; spec §7, §8), mounted at /v1 by index.ts. Every route sits
@@ -15,3 +16,4 @@ v1.notFound(v1NotFound);
 v1.use('*', v1Door);
 
 v1.route('/users', v1Users);
+v1.route('/pages', v1Pages);

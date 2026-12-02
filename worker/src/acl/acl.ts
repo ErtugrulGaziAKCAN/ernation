@@ -334,6 +334,16 @@ export async function visibleAclIds(db: D1Database, user: Caller): Promise<strin
   return r.results.map((x) => x.acl_id);
 }
 
+/**
+ * Which of `ids` (pages, databases, rows) user `uid` can see: the ones that exist and on which
+ * they hold a level above none (trashed or not). A missing id is never returned, so a missing page
+ * reads exactly as a hidden one (P7-R12/F5). Content reads mask, and content writes refuse, the
+ * references outside this set (Plan 7 Task 4).
+ */
+export function visibleIdsStmt(db: D1Database, ids: string[], uid: string): D1PreparedStatement {
+  return db.prepare(`SELECT p.id FROM pages p WHERE p.id IN (SELECT value FROM json_each(?1)) AND ${rankOnPageSql('p', '?2')} > 0`).bind(JSON.stringify(ids), uid);
+}
+
 /** 404 when the level is `none` (invisible), 403 when visible but below `need`. */
 export function checkLevel(access: PageAccess | null, need: Level): PageAccess {
   if (!access || access.level === 'none') fail(404, 'page_not_found');

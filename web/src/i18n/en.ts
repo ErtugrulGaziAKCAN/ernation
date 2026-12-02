@@ -206,6 +206,13 @@ export const en: Messages = {
     content_too_large: 'The content is too large (at most {max} characters).',
     invalid_content: 'The content could not be read.',
     page_content_frozen: 'This page’s content can’t be edited right now; restore it from the version history.',
+    anchor_not_found: 'No block starts with “{anchor}”.',
+    anchor_ambiguous: '“{anchor}” appears more than once; give a longer piece.',
+    match_not_found: 'The text to change wasn’t found.',
+    match_spans_blocks: 'The text to change must lie inside one block.',
+    content_reference_changed: 'The body refers to a page you can’t see; keep its “Inaccessible page” placeholders unchanged and in the same order, and add no new reference to a page you can’t see.',
+    not_a_page: 'This is a database, not a page.',
+    workspace_parent: 'In ErNation a page lives in a teamspace or under a page; to move it to a teamspace use the app or the MCP move-pages tool.',
     page_content_full: 'The page is full: its content can be at most 1.8 MB.',
     content_save_retry: 'The content was saved but couldn’t be written to the database; try again in a moment.',
 

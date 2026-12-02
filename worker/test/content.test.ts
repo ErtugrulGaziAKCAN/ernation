@@ -2,7 +2,7 @@ import { env, runInDurableObject } from 'cloudflare:test';
 import { blocksToText, MAX_MARKDOWN_CHARS, readBlocks, writeBlocks, type Block, type Level } from '@ernation/shared';
 import { beforeAll, describe, expect, it, vi } from 'vitest';
 import type { Env } from '../src/env';
-import { room, type PageRoom } from '../src/rooms/page-room';
+import { room, roomStub, type PageRoom } from '../src/rooms/page-room';
 import { bootstrapOwner, createTeamspace, insertPage, newUser, send, type Who } from './helpers';
 import { connectRoom, until, type RoomClient } from './room-client';
 
@@ -189,6 +189,56 @@ describe('PUT and GET /api/pages/:id/content', () => {
     const d1 = (await markdownOf(ali, page)).length;
     // Nothing D1 never got: the room holds what D1 holds.
     expect((await roomText(page)).length).toBeLessThanOrEqual(d1);
+  });
+});
+
+describe('PageRoom.editContent (Plan 7 Task 4)', () => {
+  const edit = (page: string, e2: Parameters<PageRoom['editContent']>[0], opts: Partial<Parameters<PageRoom['editContent']>[2]> = {}, who: Who = ali) =>
+    roomStub(e, page).editContent(e2, { id: who.id }, { pageId: page, origin: 'https://ernation.test', lang: 'tr', ...opts });
+
+  it('an update splice reaches a connected editor as one Yjs update and is copied to D1 at once (markdown, text, search body)', async () => {
+    const page = await pageFor([[ali, 'edit'], [bea, 'view']]);
+    expect((await put(ali, page, { mode: 'replace', markdown: '# Plan\nEski satır burada.' })).status).toBe(200);
+    const client: RoomClient = await connectRoom(page, { cookie: bea.cookie });
+    await client.synced;
+    const r = await edit(page, { mode: 'update', updates: [{ old_str: 'Eski', new_str: 'Yepyeni' }] });
+    expect(r).toMatchObject({ ok: true, warnings: [] });
+    await until(() => blocksToText(readBlocks(client.doc)).includes('Yepyeni satır burada.'), 3000, 'the splice in the editor');
+    client.close();
+    const row = await e.DB.prepare('SELECT content_md, content_text, search_body, content_edited_by FROM pages WHERE id = ?').bind(page).first<Record<string, string>>();
+    expect(row).toMatchObject({ content_md: '# Plan\nYepyeni satır burada.', content_edited_by: ali.id });
+    expect(row!.content_text).toContain('Yepyeni');
+    expect(row!.search_body).toContain('yepyeni');
+    // No change rows for a content edit (spec §17).
+    expect(await e.DB.prepare(`SELECT COUNT(*) AS n FROM changes WHERE page_id = ? AND kind = 'update'`).bind(page).first<number>('n')).toBe(0);
+  });
+
+  it('a stale ifUnchangedSince is refused with the current markdown as the writer may see it; a frozen room refuses every edit', async () => {
+    const secret = await insertPage({ title: 'Gizli', createdBy: owner.id, privateOf: owner.id });
+    const page = await pageFor([[ali, 'edit']]);
+    const first = (await (await put(ali, page, { mode: 'replace', markdown: `Bir <mention-page id="${secret}">Gizli</mention-page>` })).json()) as { edited_at: number };
+    expect((await put(ali, page, { mode: 'append', markdown: 'İki' })).status).toBe(200);
+    const r = await edit(page, { mode: 'insert', markdown: 'x' }, { ifUnchangedSince: first.edited_at });
+    expect(r).toMatchObject({ ok: false, status: 409, code: 'page_conflict', markdown: 'Bir <hidden-page>Erişilemeyen sayfa</hidden-page>\nİki' });
+    const frozen = await pageFor([[ali, 'edit']]);
+    await e.DB.prepare('UPDATE pages SET content_json = ? WHERE id = ?').bind('[{"bozuk":', frozen).run();
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+    expect(await edit(frozen, { mode: 'insert', markdown: 'x' })).toMatchObject({ ok: false, status: 409, code: 'page_content_frozen' });
+    vi.restoreAllMocks();
+    // A stub of another page refuses.
+    expect(await roomStub(e, page).editContent({ mode: 'insert', markdown: 'x' }, { id: ali.id }, { pageId: frozen, origin: 'https://ernation.test', lang: 'tr' })).toMatchObject({ ok: false, status: 404, code: 'page_not_found' });
+  });
+
+  it('content D1 could not hold is refused before the document is touched (413 page_content_full)', async () => {
+    const page = await pageFor([[ali, 'edit']]);
+    const chunk = Array.from({ length: 1900 }, (_, i) => `Satır ${i} ${'x'.repeat(90)}`).join('\n\n');
+    let refused: Awaited<ReturnType<typeof edit>> | null = null;
+    for (let i = 0; i < 12 && !refused; i++) {
+      const r = await edit(page, { mode: 'insert', markdown: chunk });
+      if (!r.ok) refused = r;
+    }
+    expect(refused).toMatchObject({ ok: false, status: 413, code: 'page_content_full' });
+    expect((await roomText(page)).length).toBeLessThanOrEqual((await markdownOf(ali, page)).length);
   });
 });
 

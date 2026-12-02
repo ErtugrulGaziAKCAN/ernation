@@ -156,6 +156,15 @@ export const ERRORS = {
   content_too_large: 'İçerik çok büyük (en çok {max} karakter).',
   invalid_content: 'İçerik okunamadı.',
   page_content_frozen: 'Bu sayfanın içeriği şu an düzenlenemiyor; sürüm geçmişinden geri yükleyin.',
+  // Anchor and match edits of a page body (Plan 7 Task 4, shared/src/blocks/markdown-edit.ts)
+  anchor_not_found: '“{anchor}” ile başlayan blok bulunamadı.',
+  anchor_ambiguous: '“{anchor}” birden çok yerde geçiyor; daha uzun bir parça verin.',
+  match_not_found: 'Değiştirilecek metin bulunamadı.',
+  match_spans_blocks: 'Değiştirilecek metin tek bir bloğun içinde olmalı.',
+  content_reference_changed: 'Gövde göremediğiniz bir sayfaya başvuruyor; “Erişilemeyen sayfa” yer tutucularını aynı sırada ve değiştirmeden bırakın, göremediğiniz bir sayfaya yeni başvuru eklemeyin.',
+  // The Notion-shaped API's pages (Plan 7 Task 4)
+  not_a_page: 'Bu bir veritabanı; sayfa değil.',
+  workspace_parent: 'ErNation’da sayfa bir teamspace’te ya da bir sayfanın altında durur; teamspace’e taşımak için uygulamayı ya da MCP move-pages aracını kullanın.',
   page_content_full: 'Sayfa dolu: içerik en fazla 1,8 MB olabilir.',
   content_save_retry: 'İçerik kaydedildi ama veritabanına yazılamadı; biraz sonra yeniden deneyin.',
 

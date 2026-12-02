@@ -455,6 +455,51 @@ describe('page content', () => {
     person.close();
   });
 
+  it('update-page content insert after an anchor', async () => {
+    const id = await newPage('Günlüklü');
+    await ok(memberToken, 'update-page', { id, content: { mode: 'replace', markdown: '## Notlar\nBir satır\n## Değişiklik günlüğü\nSon' } });
+    const r = await ok(memberToken, 'update-page', { id, content: { mode: 'insert', markdown: '- yeni madde', after: '## Değişiklik günlüğü' } });
+    expect(r).toMatchObject({ page: { id }, warnings: [] });
+    expect((await ok(memberToken, 'fetch', { id })).content).toBe('## Notlar\nBir satır\n## Değişiklik günlüğü\n- yeni madde\nSon');
+    // before an anchor, and update with one match missing (a warning).
+    await ok(memberToken, 'update-page', { id, content: { mode: 'insert', markdown: 'Giriş', before: '## Notlar' } });
+    const u = await ok(memberToken, 'update-page', { id, content: { mode: 'update', updates: [{ old_str: 'Bir satır', new_str: 'İlk satır' }, { old_str: 'yok', new_str: 'x' }] } });
+    expect(u.warnings).toEqual(['Not found: “yok”']);
+    expect((await ok(memberToken, 'fetch', { id })).content).toBe('Giriş\n## Notlar\nİlk satır\n## Değişiklik günlüğü\n- yeni madde\nSon');
+    expect(await refused(memberToken, 'update-page', { id, content: { mode: 'insert', markdown: 'x', after: '## Yok' } })).toBe('anchor_not_found');
+    expect(await refused(memberToken, 'update-page', { id, content: { mode: 'update', updates: [{ old_str: 'l', new_str: 'x' }] } })).toBe('anchor_ambiguous');
+    expect(await refused(viewerToken, 'update-page', { id: sharedChild, content: { mode: 'update', updates: [{ old_str: 'a', new_str: 'b' }] } })).toBe('forbidden');
+  });
+
+  it('update-page content update with a stale if_unchanged_since → page_conflict with current_markdown', async () => {
+    const id = await newPage('Eşleşmeli çakışma');
+    await ok(memberToken, 'update-page', { id, content: { mode: 'replace', markdown: 'AI okudu.' } });
+    const fetched = await ok(memberToken, 'fetch', { id });
+    const person = await connectRoom(id, { cookie: member.cookie });
+    await person.synced;
+    writeBlocks(person.doc, [para('Kişi yazdı.')], 'append');
+    await person.roundTrip();
+    person.close();
+    const r = await call(memberToken, 'update-page', { id, content: { mode: 'update', updates: [{ old_str: 'okudu', new_str: 'yazdı' }] }, if_unchanged_since: fetched.edited_at });
+    expect(r.isError, r.text).toBe(true);
+    expect(r.data.error.code).toBe('page_conflict');
+    expect(r.data.current_markdown).toBe('AI okudu.\nKişi yazdı.');
+    const again = await ok(memberToken, 'update-page', { id, content: { mode: 'update', updates: [{ old_str: 'okudu', new_str: 'yazdı' }] }, if_unchanged_since: r.data.edited_at });
+    expect(again.warnings).toEqual([]);
+    expect((await ok(memberToken, 'fetch', { id })).content).toBe('AI yazdı.\nKişi yazdı.');
+  });
+
+  it('fetch masks a mention of a hidden page', async () => {
+    const id = await newPage('Anan sayfa');
+    // Someone who could see the page wrote the mention; the member cannot see it.
+    expect((await send('PUT', `/api/pages/${id}/content`, member, { mode: 'replace', markdown: `Bak <mention-page id="${ownerPrivate}">Sahibin gizli planı</mention-page>\n<page-link id="${ownerPrivate}">Sahibin gizli planı</page-link>` })).status).toBe(200);
+    const r = await call(memberToken, 'fetch', { id });
+    expect(r.isError).toBe(false);
+    expect(r.text).not.toContain(ownerPrivate);
+    expect(r.text).not.toContain('Sahibin gizli');
+    expect(r.data.content).toBe('Bak <hidden-page>Erişilemeyen sayfa</hidden-page>\n<page-link hidden>Erişilemeyen sayfa</page-link>');
+  });
+
   it('replace without if_unchanged_since merges into the open room', async () => {
     const id = await newPage('Birleşen');
     const person = await connectRoom(id, { cookie: member.cookie });

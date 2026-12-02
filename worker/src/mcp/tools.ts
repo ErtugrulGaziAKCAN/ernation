@@ -2,6 +2,7 @@ import {
   foldCase,
   type Capability,
   MAX_MARKDOWN_CHARS,
+  MAX_MARKDOWN_UPDATES,
   pageIdOf,
   PROPERTY_TYPES,
   randomId,
@@ -19,8 +20,10 @@ import { deleteShare, putShare, shareState } from '../acl/share';
 import { listTeamspaces, teamspaceView } from '../acl/teamspaces';
 import { errorBody, fail, normalizeEmail } from '../auth/http';
 import { hasCapability, requireCapability, type AuthUser } from '../auth/session';
-import { appendSubpages, contentWindowStmt, ContentConflict, PropertiesConflict, refTagIds, relinkRestored, relinkSubpage, writeContentWithPage, writeRoomContent } from '../content/content';
-import { codePoints, cutPart, FETCH_LOOKAHEAD, FETCH_PART_CHARS, firstCutAfter } from '../content/paging';
+import {
+  appendSubpages, bodyPart, contentWindowStmt, ContentConflict, editContentWithPage, maskPart, PropertiesConflict, refTagIds, relinkRestored, relinkSubpage, writeRoomContent,
+} from '../content/content';
+import { FETCH_LOOKAHEAD, FETCH_PART_CHARS } from '../content/paging';
 import type { Env } from '../env';
 import { createDatabase } from '../databases/routes';
 import { unwrap, type DbResult } from '../databases/result';
@@ -245,28 +248,16 @@ type Crumb = { id: string | null; title: string | null; icon: string | null; dep
 
 const iso = (ms: number) => new Date(ms).toISOString();
 
-type WindowRow = { content: string | null; total: number; edited_at: number };
-
 /**
- * A page body for the AI, one part at a time (Ruling R9: a whole 1.7 MB body measured a p90
- * over the 10 ms CPU limit): at most FETCH_PART_CHARS characters from `offset`, cut between two
- * top-level blocks (content/paging.ts), with the content's own edit time (ISO 8601). When more
- * follows, `more_content` and `next_offset`; the parts concatenate to the whole markdown.
- * A single block longer than the part (rare) is read whole with one more D1 call.
+ * A page body for the AI, one part at a time (content.ts `bodyPart`: at most FETCH_PART_CHARS
+ * characters from `offset`, cut between two top-level blocks), with the content's own edit time
+ * (ISO 8601) and references to pages the caller cannot see masked (`maskPart`, P7-R12/F5). When
+ * more follows, `more_content` and `next_offset`; the parts concatenate to the whole markdown.
  */
-async function bodyOut(db: D1Database, pageId: string, offset: number, res: D1Result | undefined) {
-  const row = res?.results[0] as WindowRow | undefined;
-  const window = row?.content ?? '';
-  const total = row?.total ?? 0;
-  const edited_at = iso(row?.edited_at ?? 0);
-  if (offset >= total) return { content: '', edited_at, more_content: false };
-  let part = cutPart(window, FETCH_PART_CHARS, offset + FETCH_PART_CHARS + FETCH_LOOKAHEAD >= total);
-  if (part === null) {
-    const rest = await db.prepare('SELECT substr(content_md, ?2) AS content FROM pages WHERE id = ?1').bind(pageId, offset + 1).first<{ content: string | null }>();
-    part = firstCutAfter(rest?.content ?? '', FETCH_PART_CHARS);
-  }
-  const next = offset + codePoints(part);
-  return next < total ? { content: part, edited_at, more_content: true, next_offset: next } : { content: part, edited_at, more_content: false };
+async function bodyOut(ctx: { db: D1Database; me: AuthUser; origin: string }, pageId: string, offset: number, res: D1Result | undefined) {
+  const { part, edited_at, next } = await bodyPart(ctx.db, pageId, offset, res);
+  const content = await maskPart(ctx.db, ctx.me.id, part, ctx.origin, 'tr');
+  return next !== null ? { content, edited_at: iso(edited_at), more_content: true, next_offset: next } : { content, edited_at: iso(edited_at), more_content: false };
 }
 
 /** `if_unchanged_since` (ISO 8601, as fetch returned it) in ms; 400 `invalid_request` when it is not a time. */
@@ -452,11 +443,11 @@ const fetchTool: ToolDef<z.ZodObject<{ id: typeof PAGE_ID; content_offset: z.Zod
       const d = describedOf(id, extra[3]);
       return { ...out, content: null, properties: d ? agentProperties(d) : [], views: d?.views ?? [], note: 'rows: use query' };
     }
-    if (page.kind !== 'row') return { ...out, ...(await bodyOut(db, id, offset, extra[2])) };
+    if (page.kind !== 'row') return { ...out, ...(await bodyOut(ctx, id, offset, extra[2])) };
     // A row: its values from the Workspace DO (masked for the caller), its body from D1.
     const [values, body] = await Promise.all([
       workspace(ctx.env).rows(callerOf(me), [id], { format: 'agent', origin, one: true }),
-      bodyOut(db, id, offset, extra[2]),
+      bodyOut(ctx, id, offset, extra[2]),
     ]);
     const r = JSON.parse(unwrap(values)) as { database: { id: string; title: string | null }; row: AgentRow };
     return {
@@ -535,12 +526,37 @@ const createTool: ToolDef<z.ZodObject<{
   },
 };
 
+const ANCHOR = (where: string) =>
+  z
+    .string()
+    .min(1)
+    .max(10_000)
+    .optional()
+    .describe(`Insert ${where} the top-level block whose markdown starts with this text (as fetch shows it, e.g. "## Değişiklik günlüğü"); it must start exactly one block. / Bu metinle başlayan üst düzey bloğun ${where === 'after' ? 'ardına' : 'önüne'} ekler.`);
 const CONTENT = z
-  .object({
-    mode: z.enum(['replace', 'append']).describe('replace: the whole body; append: after the last block. / replace: tüm gövde; append: sona ekle.'),
-    markdown: MARKDOWN,
-  })
-  .describe('The new body or what to add, at most 200,000 characters. / Yeni gövde ya da eklenecek kısım.');
+  .discriminatedUnion('mode', [
+    z.object({
+      mode: z.literal('insert').describe('New blocks at an anchor (or at the end); nothing else changes. / Bir çapada (ya da sonda) yeni bloklar.'),
+      markdown: MARKDOWN,
+      after: ANCHOR('after'),
+      before: ANCHOR('before'),
+    }),
+    z.object({
+      mode: z.literal('update').describe('Replace text inside blocks; everything else (ids, comments) stays. / Blok içindeki metni değiştirir; gerisi (yorumlar dahil) kalır.'),
+      updates: z
+        .array(z.object({
+          old_str: z.string().min(1).max(MAX_MARKDOWN_CHARS).describe('Text as fetch shows it, inside one block (not its `##` / `-` marker). / fetch’te göründüğü gibi, tek bloğun içindeki metin.'),
+          new_str: z.string().max(MAX_MARKDOWN_CHARS).describe('Its replacement (inline markdown). / Yerine gelecek metin.'),
+          replace_all: z.boolean().optional().describe('Replace every match (else old_str must match once). / Tüm eşleşmeleri değiştirir.'),
+        }))
+        .min(1)
+        .max(MAX_MARKDOWN_UPDATES)
+        .describe('Applied in order. / Sırayla uygulanır.'),
+    }),
+    z.object({ mode: z.literal('replace').describe('The whole body (comments on it are lost: prefer insert or update). / Tüm gövde.'), markdown: MARKDOWN }),
+    z.object({ mode: z.literal('append').describe('After the last block. / Sona ekler.'), markdown: MARKDOWN }),
+  ])
+  .describe('The body change, at most 200,000 characters. / Gövde değişikliği.');
 
 const SINCE = (what: string) => z.string().max(64).optional().describe(what);
 
@@ -553,7 +569,7 @@ const updateTool: ToolDef<z.ZodObject<{
   capability: 'update_content',
   title: 'Change a page',
   description:
-    'Rename a page, change or remove its emoji icon, lock or unlock it (needs edit access), replace or append to its body (`content`, ErNation markdown as fetch returns it; needs edit_content), or write a database row’s `properties` (values by property name; needs edit_content; keys you leave out stay). A locked page takes only unlocking (you may unlock and rename or write in one call). For a replace, always pass `if_unchanged_since` = the `edited_at` fetch gave: if someone edited the body since, nothing is written and the error `page_conflict` returns `current_markdown` and its `edited_at`; merge your change into it and try again. Properties have their own clock: pass `properties_if_unchanged_since` = the `properties_edited_at` fetch or query gave; a conflict returns `current_properties` and `properties_edited_at`. Properties are written before the body; if the body is then refused, the error says `properties: "written"`. People editing the page see the change at once. Use for "rename/change/write/add to a page" or "set a row’s status/date/…". / Türkçe: Sayfanın adını, simgesini, kilidini, gövdesini (markdown; değiştir ya da sona ekle) ya da satırın alanlarını (adlarıyla) değiştirir; gövde için fetch’in edited_at değerini if_unchanged_since, alanlar için properties_edited_at değerini properties_if_unchanged_since olarak verin.',
+    'Rename a page, change or remove its emoji icon, lock or unlock it (needs edit access), change its body (`content`, ErNation markdown as fetch returns it; needs edit_content), or write a database row’s `properties` (values by property name; needs edit_content; keys you leave out stay). Body modes: `insert` adds blocks after (`after`) or before (`before`) the one top-level block whose markdown starts with the given text, or at the end; `update` replaces `old_str` with `new_str` inside one block’s text (each must match once unless `replace_all`; an unmatched one comes back in `warnings`); both keep the rest of the body, its comments included, so prefer them; `replace` rewrites the whole body and `append` adds at the end. Pages you cannot see show as <hidden-page>Erişilemeyen sayfa</hidden-page> (or <page hidden>…): keep those placeholders as they are and in order. A locked page takes only unlocking (you may unlock and rename or write in one call). For a body change, always pass `if_unchanged_since` = the `edited_at` fetch gave: if someone edited the body since, nothing is written and the error `page_conflict` returns `current_markdown` and its `edited_at`; merge your change into it and try again. Properties have their own clock: pass `properties_if_unchanged_since` = the `properties_edited_at` fetch or query gave; a conflict returns `current_properties` and `properties_edited_at`. Properties are written before the body; if the body is then refused, the error says `properties: "written"`. People editing the page see the change at once. Use for "rename/change/write/add to a page" or "set a row’s status/date/…". / Türkçe: Sayfanın adını, simgesini, kilidini, gövdesini (markdown; insert: bir çapanın ardına/önüne ekle, update: blok içindeki metni değiştir, ikisi de yorumları korur; replace: tümünü değiştir; append: sona ekle) ya da satırın alanlarını (adlarıyla) değiştirir; gövde için fetch’in edited_at değerini if_unchanged_since, alanlar için properties_edited_at değerini properties_if_unchanged_since olarak verin.',
   inputSchema: z.object({
     id: PAGE_ID,
     title: z.string().max(2000).optional().describe('New title. / Yeni başlık.'),
@@ -607,13 +623,20 @@ const updateTool: ToolDef<z.ZodObject<{
       done.properties_edited_at = row.properties_edited_at;
     }
     let edited: string | undefined;
+    let warnings: string[] | undefined;
     let page = (done.page as Record<string, unknown> | undefined) ?? null;
     if (content !== undefined) {
       const r = await step(
-        () => writeContentWithPage({ ...ctx.env, DB: ctx.db }, ctx.me, id, { mode: content.mode, markdown: content.markdown, ifUnchangedSince: since }),
+        () =>
+          editContentWithPage({ ...ctx.env, DB: ctx.db }, ctx.me, id, content.mode === 'append' ? { mode: 'insert', markdown: content.markdown } : content, {
+            ifUnchangedSince: since,
+            origin: ctx.origin,
+            lang: 'tr',
+          }),
         (e) => (e instanceof ContentConflict ? { current_markdown: e.markdown, edited_at: iso(e.editedAt) } : null),
       );
       edited = iso(r.edited_at);
+      warnings = r.warnings;
       done.edited_at = edited;
       page ??= pageOut(ctx.origin, { id: r.page.id, title: r.page.title, icon: r.page.icon, kind: r.page.kind, level: r.level as PageJson['level'], locked: r.page.locked === 1 });
     }
@@ -622,7 +645,7 @@ const updateTool: ToolDef<z.ZodObject<{
     page ??= row && { ...pageOut(ctx.origin, { id: row.id, title: row.title, icon: row.icon, kind: 'row', level: row.level, locked: false }), unique_id: row.unique_id };
     return {
       page,
-      ...(edited !== undefined ? { edited_at: edited } : {}),
+      ...(edited !== undefined ? { edited_at: edited, warnings: warnings ?? [] } : {}),
       ...(row ? { properties: row.properties, ...(row.hidden_pages ? { hidden_pages: row.hidden_pages } : {}), properties_edited_at: row.properties_edited_at } : {}),
     };
   },
