@@ -1,5 +1,9 @@
 import {
+  agentMergeHiddenRefs,
   betweenRandom,
+  markdownToInline,
+  pageRefsOf,
+  type InlineContent,
   foldCase,
   fromAgentValue,
   isPositionKey,
@@ -31,6 +35,7 @@ import type { Computer, Overlay } from './compute';
 import { mirror } from './relations';
 import { ok, refuse, type DbResult } from './result';
 import { chunks } from './schema-ops';
+import { VISIBLE_NO_TEMPLATES_SQL } from '../export/export';
 import type { Caller } from './stub';
 
 // Database rows (spec §4, Plan 4 Task 6), inside the Workspace DO's lock: create rows, write
@@ -1012,6 +1017,40 @@ const WRITE_GUARD = `EXISTS (SELECT 1 FROM pages g WHERE g.id = ?1 AND g.kind = 
  * older than the row's `props_edited_at`: 409 page_conflict with the current row (P4-R22).
  * Answers `{ row: RowOut }`.
  */
+/**
+ * An agent's rich text writes (MCP update-page, P7-R72) over the row's stored values. The agent
+ * read each hidden reference (a mention of or link to a page it cannot see, a template or a
+ * missing one) as an id-less `<mention-page>` placeholder; written back, each placeholder takes the
+ * stored reference back in order (agentMergeHiddenRefs, P7-R52's rule). A placeholder removed,
+ * moved or forged, or a new reference to a page it cannot see, is 409 hidden_reference_changed.
+ * One D1 lookup of the referenced pages, only when a written or stored text names one.
+ */
+async function keepHiddenRefs(ctx: RowsCtx, by: Caller, schema: Schema, row: CachedRow, input: Record<string, unknown>, origin: string): Promise<DbResult<Record<string, unknown>>> {
+  const incoming = new Map<string, InlineContent[]>();
+  for (const p of schema.properties) {
+    if (p.type !== 'rich_text' || !(p.id in input)) continue;
+    const v = input[p.id];
+    if (typeof v === 'string') incoming.set(p.id, markdownToInline(v));
+    else if (Array.isArray(v)) incoming.set(p.id, v as InlineContent[]);
+    else if (v === null) incoming.set(p.id, []);
+  }
+  if (incoming.size === 0) return ok(input);
+  const ids = new Set<string>();
+  for (const [id, value] of incoming) for (const ref of [...pageRefsOf(row.values[id], origin), ...pageRefsOf(value, origin)]) if (UUID.test(ref)) ids.add(ref);
+  const seen = new Set<string>();
+  if (ids.size > 0) {
+    const r = await ctx.d1.prepare(VISIBLE_NO_TEMPLATES_SQL).bind(JSON.stringify([...ids]), by.id).first<{ j: string }>();
+    for (const id of (JSON.parse(r?.j ?? '{"visible":[]}') as { visible: string[] }).visible) seen.add(id);
+  }
+  const out = { ...input };
+  for (const [id, value] of incoming) {
+    const merged = agentMergeHiddenRefs(row.values[id] ?? null, value, { visible: (x) => seen.has(x), origin });
+    if (!merged.ok) return refuse(409, 'hidden_reference_changed', { property: schema.properties.find((p) => p.id === id)!.name });
+    out[id] = merged.inline;
+  }
+  return ok(out);
+}
+
 export function writeValues(
   ctx: RowsCtx,
   by: Caller,
@@ -1063,7 +1102,12 @@ export function writeValues(
     }
     const draft = new SchemaDraft(db);
     const relations: { prop: PropertyDef; before: string[]; after: string[] }[] = [];
-    const input = agent ? idKeyed(db.schema, raw) : raw;
+    let input = agent ? idKeyed(db.schema, raw) : raw;
+    if (agent) {
+      const kept = await keepHiddenRefs(ctx, by, db.schema, row, input, agent.origin);
+      if (!kept.ok) return kept;
+      input = kept.value;
+    }
     const applied = applyValues(draft, row, input, refs, relations, agent ? agentValue(agent.origin, ctx.computer.tz, by) : storedValue);
     const now = Date.now();
     const txn: Txn = { by, now, guard: WRITE_GUARD, subject: rowId, staged: new Map(), schemas: new Map(), uid: new Map() };

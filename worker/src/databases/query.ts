@@ -519,8 +519,11 @@ export async function presentAgentRows(
   // The whole listable set: the emails values read need no lookup (P4-R67).
   vis.listAll(people ?? new Set());
   const titles = titlesOf(ctx.store, vis, comp);
-  const actx: AgentCtx = { locale: 'en', tz: ctx.computer.tz, now: Date.now(), users: ctx.computer.users, titles, origin, listable: emailsShown(by, people ?? new Set()) };
-  return rows.map((r) => agentRow(db, mask(vis, ctx.store, schema, r), levelOf(vis.rank(r.acl_id)), schema, null, actx));
+  const shown = rows.map((r) => mask(vis, ctx.store, schema, r));
+  // Pages its text, url and files values name that the writer cannot see read as missing (P7-R72): one lookup, only when a value names one.
+  const visible = await referenceVisibility(ctx, by, vis, referencedPages(schema, shown.map((s) => s.row), origin));
+  const actx: AgentCtx = { locale: 'en', tz: ctx.computer.tz, now: Date.now(), users: ctx.computer.users, titles, origin, listable: emailsShown(by, people ?? new Set()), visible };
+  return shown.map((s, i) => agentRow(db, s, levelOf(vis.rank(rows[i]!.acl_id)), schema, null, actx));
 }
 
 /** Whom an agent read shows as an email: the listable people, or no one for a caller without `read_user_email` (P7-R51; everyone reads as `{ id, name }`). */
@@ -1155,7 +1158,14 @@ export function queryRows(ctx: RowsCtx, by: Caller, dbId: string, input: unknown
       page = slice.entries;
       next = slice.more ? encodeCursor(dbId, paging.offset + size, db.version, paging.group) : null;
     }
-    const actx: AgentCtx = { locale: common.locale, tz: common.tz, now, users: computer.users, titles, origin: common.origin, ...(listable ? { listable: emailsShown(by, listable) } : {}) };
+    // An agent's page: pages its returned values name that it cannot see read as missing (P7-R72),
+    // one lookup for the whole answer, only when a returned value names one.
+    const agentVisible =
+      common.format === 'agent' ? await referenceVisibility(ctx, by, vis, referencedPages(db.schema, page.map((e: QueryEntry) => shown.get(e.row.id)!.row), common.origin, project)) : undefined;
+    const actx: AgentCtx = {
+      locale: common.locale, tz: common.tz, now, users: computer.users, titles, origin: common.origin,
+      ...(listable ? { listable: emailsShown(by, listable) } : {}), ...(agentVisible ? { visible: agentVisible } : {}),
+    };
     // Group keys as an agent reads values (option names, emails, page links), else the engine's.
     let typeEnv: TypeEnv | null = null;
     const kindOf = (prop: PropertyDef | undefined): KeyKind => {
@@ -1499,14 +1509,17 @@ export function readRows(
     const first = visible[0]!;
     const db = first.db;
     const titles = titlesOf(store, vis, comp);
-    const actx: AgentCtx = { locale: common.locale, tz: common.tz, now, users: computer.users, titles, origin: common.origin, ...(listable ? { listable: emailsShown(by, listable) } : {}) };
-    const out = visible
-      .filter((p) => p.db.id === db.id)
-      .map((p) => {
-        const s = mask(vis, store, db.schema, p.row, p.override);
-        const level = levelOf(vis.rank(p.row.acl_id));
-        return common.format === 'agent' ? agentRow(db, s, level, db.schema, null, actx) : idsRow(db, s, level, db.schema, null);
-      });
+    const picked = visible.filter((p) => p.db.id === db.id).map((p) => ({ p, s: mask(vis, store, db.schema, p.row, p.override) }));
+    // An agent's rows: pages their values name that it cannot see read as missing (P7-R72), one lookup only when one is named.
+    const agentVisible = common.format === 'agent' ? await referenceVisibility(ctx, by, vis, referencedPages(db.schema, picked.map((x) => x.s.row), common.origin)) : undefined;
+    const actx: AgentCtx = {
+      locale: common.locale, tz: common.tz, now, users: computer.users, titles, origin: common.origin,
+      ...(listable ? { listable: emailsShown(by, listable) } : {}), ...(agentVisible ? { visible: agentVisible } : {}),
+    };
+    const out = picked.map(({ p, s }) => {
+      const level = levelOf(vis.rank(p.row.acl_id));
+      return common.format === 'agent' ? agentRow(db, s, level, db.schema, null, actx) : idsRow(db, s, level, db.schema, null);
+    });
     // A row shared on its own: its properties need the schema, but the database's name stays with the database.
     const schema = schemaFor(store, vis, db.schema);
     const database = { id: db.id, title: vis.rank(db.page.acl_id) > 0 ? db.page.title : null, schema, layout: db.layout };
@@ -1628,16 +1641,14 @@ function referencedPages(schema: Schema, rows: Iterable<CachedRow>, origin: stri
  * ones it does not know (VISIBLE_SQL; none when no value names one). People are named only when the
  * reader may list them (P4-R65); formulas whose result is `restricted` read as null of their type.
  */
-async function notionCtxOf(
-  ctx: RowsCtx,
-  by: Caller,
-  vis: Visibility,
-  db: DbCache,
-  common: { tz: string; locale: 'tr' | 'en'; origin: string },
-  refs: Set<string>,
-  now: number,
-): Promise<NotionCtx> {
-  const { store, computer } = ctx;
+/**
+ * Whether the reader sees a page a returned value names by reference (`refs`): the DO's visibility
+ * for rows and databases, and for any other page one D1 lookup (VISIBLE_SQL; for an agent without
+ * template content, P7-R68) of the ones it does not know: none when `refs` holds none. Hidden,
+ * template and missing pages all answer false (P7-R72).
+ */
+async function referenceVisibility(ctx: RowsCtx, by: Caller, vis: Visibility, refs: ReadonlySet<string>): Promise<(id: string) => boolean> {
+  const { store } = ctx;
   const dbSeen = (id: string) => {
     const d = store.get(id);
     return d !== undefined && vis.rank(d.page.acl_id) > 0 && !vis.templateHidden(d);
@@ -1649,10 +1660,24 @@ async function notionCtxOf(
     const r = await ctx.d1.prepare(vis.noTemplates ? VISIBLE_NO_TEMPLATES_SQL : VISIBLE_SQL).bind(JSON.stringify(ask), by.id).first<{ j: string }>();
     for (const id of (JSON.parse(r?.j ?? '{"visible":[]}') as { visible: string[] }).visible) seen.add(id);
   }
+  return (id) => vis.visible(id) || dbSeen(id) || seen.has(id);
+}
+
+async function notionCtxOf(
+  ctx: RowsCtx,
+  by: Caller,
+  vis: Visibility,
+  db: DbCache,
+  common: { tz: string; locale: 'tr' | 'en'; origin: string },
+  refs: Set<string>,
+  now: number,
+): Promise<NotionCtx> {
+  const { store, computer } = ctx;
+  const visible = await referenceVisibility(ctx, by, vis, refs);
   return {
     origin: common.origin, now, tz: common.tz, lang: common.locale,
     dataSourceOf: (id) => store.get(id)?.data_source_id ?? id,
-    visible: (id) => vis.visible(id) || dbSeen(id) || seen.has(id),
+    visible,
     userName: (id) => (vis.listable(id) ? computer.users.get(id)?.name ?? null : null),
     formulaTypes: computer.formulaTypes(db.id),
     schemaOf: (id) => {

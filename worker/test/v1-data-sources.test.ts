@@ -415,21 +415,22 @@ describe('visibility', () => {
   });
 });
 
+/** A template of `db` (Task 8's route) and an inline database under it with one row. */
+async function templateDb(db: string) {
+  const made = await send('POST', `/api/databases/${db}/templates`, owner, { title: 'Şablon' });
+  expect(made.status, await made.clone().text()).toBe(201);
+  const tpl = ((await json(made)) as { template: { id: string } }).template.id;
+  const res = await send('POST', '/api/databases', owner, {
+    parent: { kind: 'page', id: tpl }, title: 'Şablon görevleri', inline: true, properties: [{ name: 'Notlar', type: 'rich_text' }], subpage_block: false,
+  });
+  expect(res.status, await res.clone().text()).toBe(201);
+  const inner = ((await json(res)) as { page: { id: string } }).page.id;
+  const [row] = await rows(owner, inner, [{ title: 'Şablon görevi' }]);
+  expect(await env.DB.prepare('SELECT under_template FROM pages WHERE id = ?').bind(inner).first('under_template')).toBe(1);
+  return { tpl, inner, row: row.id as string };
+}
+
 describe('template content (P7-R57)', () => {
-  /** A template of `db` (Task 8's route) and an inline database under it with one row. */
-  async function templateDb(db: string) {
-    const made = await send('POST', `/api/databases/${db}/templates`, owner, { title: 'Şablon' });
-    expect(made.status, await made.clone().text()).toBe(201);
-    const tpl = ((await json(made)) as { template: { id: string } }).template.id;
-    const res = await send('POST', '/api/databases', owner, {
-      parent: { kind: 'page', id: tpl }, title: 'Şablon görevleri', inline: true, properties: [{ name: 'Notlar', type: 'rich_text' }], subpage_block: false,
-    });
-    expect(res.status, await res.clone().text()).toBe(201);
-    const inner = ((await json(res)) as { page: { id: string } }).page.id;
-    const [row] = await rows(owner, inner, [{ title: 'Şablon görevi' }]);
-    expect(await env.DB.prepare('SELECT under_template FROM pages WHERE id = ?').bind(inner).first('under_template')).toBe(1);
-    return { tpl, inner, row: row.id as string };
-  }
 
   it('a database under a template, its rows and their property items answer as missing in /v1, MCP and the Workspace DO', async () => {
     const db = await newDb(owner, 'Şablonlu kaynak', [], [[member, 'edit']]);
@@ -593,5 +594,79 @@ describe('review round 1 (Minor)', () => {
     // A page they see, and any other address, are kept.
     const ok = await v1ok('PATCH', `/v1/databases/${db.id}`, memberToken, { cover: external(`${ORIGIN}/p/${seen}`), icon: external('https://example.com/i.png') });
     expect(ok).toMatchObject({ cover: external(`${ORIGIN}/p/${seen}`), icon: external('https://example.com/i.png') });
+  });
+});
+
+describe('MCP rich text masks pages the caller cannot see (P7-R72)', () => {
+  const PLACEHOLDER = /^<mention-page>(Erişilemeyen sayfa|Inaccessible page)<\/mention-page>$/;
+  const mention = (id: string, label: string) => ({ type: 'mention', props: { kind: 'page', id, date: '', label } });
+  const text = (t: string) => ({ type: 'text', text: t, styles: {} });
+
+  /** A database with a text property, a hidden page, a page the member sees and a template sub-page. */
+  async function fixture() {
+    const db = await newDb(owner, 'Anan MCP', [{ name: 'Notlar', type: 'rich_text' }], [[member, 'edit']]);
+    const notes = pid(db.schema, 'Notlar');
+    const hidden = await pageFor([[owner, 'full']], 'Gizli başlık sayfası');
+    const seen = await pageFor([[owner, 'full'], [member, 'view']], 'Görülen sayfa');
+    const holder = await newDb(owner, 'Şablon tutan', [], [[member, 'edit']]);
+    const { tpl } = await templateDb(holder.id);
+    const sub = await send('POST', '/api/pages', owner, { parent: { kind: 'page', id: tpl }, title: 'Şablon alt sayfası', subpage_block: false });
+    expect(sub.status, await sub.clone().text()).toBe(201);
+    const subId = ((await json(sub)) as { page: { id: string } }).page.id;
+    const [withHidden, withTemplate, withMissing, plain] = await rows(owner, db.id, [
+      { title: 'Gizliyi anan', values: { [notes]: [mention(hidden, 'Gizli başlık'), text(' / '), mention(seen, 'Görülen'), text(' / '), { type: 'link', href: `/p/${hidden}`, content: [text('gizli bağlantı')] }] } },
+      { title: 'Şablonu anan', values: { [notes]: [mention(subId, 'Şablon alt')] } },
+      { title: 'Yoku anan', values: { [notes]: [mention(crypto.randomUUID(), 'Silinmiş')] } },
+      { title: 'Düz', values: { [notes]: [text('yalnız metin')] } },
+    ]);
+    return { db, notes, hidden, seen, subId, withHidden, withTemplate, withMissing, plain };
+  }
+  const parts = (md: string) => md.split(' / ');
+
+  it('fetch and query of a row that mentions a hidden page, a template sub-page or a missing page: each reads as the same placeholder', async () => {
+    const f = await fixture();
+    const fetched = async (token: string, id: string) => (await mcpOk(token, 'fetch', { id })).properties.Notlar as string;
+    // A hidden page (the member's view): no id, no title; the link keeps its text only.
+    const h = await fetched(memberToken, f.withHidden.id);
+    expect(h).not.toContain(f.hidden);
+    expect(h).not.toContain('Gizli başlık');
+    const [m, s, l] = parts(h);
+    expect(m).toMatch(PLACEHOLDER);
+    expect(s).toContain(f.seen);
+    expect(l).toBe('<mention-page>gizli bağlantı</mention-page>');
+    // A template sub-page, even for its owner's token (P7-R68).
+    const t = await fetched(ownerToken, f.withTemplate.id);
+    expect(t).not.toContain(f.subId);
+    expect(t).toMatch(PLACEHOLDER);
+    // A missing page reads exactly the same: hidden looks like missing.
+    expect(await fetched(memberToken, f.withMissing.id)).toBe(m);
+    expect(t).toBe(m);
+    // query: the same values.
+    const q = (await mcpOk(memberToken, 'query', { database: f.db.id })) as { rows: { id: string; properties: { Notlar: string } }[] };
+    const byId = new Map(q.rows.map((r) => [r.id, r.properties.Notlar]));
+    expect(byId.get(f.withHidden.id)).toBe(h);
+    expect(byId.get(f.withMissing.id)).toBe(m);
+    expect(byId.get(f.withTemplate.id)).toBe(m);
+    expect(JSON.stringify(q)).not.toMatch(new RegExp(`${f.hidden}|${f.subId}|Gizli başlık|Şablon alt`));
+    // The web session still reads the stored mentions.
+    const web = await json(await send('GET', `/api/pages/${f.withHidden.id}/properties`, owner));
+    expect(JSON.stringify(web)).toContain(f.hidden);
+  });
+
+  it('a masked value written back keeps its hidden references; dropping or forging one is refused (hidden_reference_changed)', async () => {
+    const f = await fixture();
+    const read = (await mcpOk(memberToken, 'fetch', { id: f.withHidden.id })).properties.Notlar as string;
+    await mcpOk(memberToken, 'update-page', { id: f.withHidden.id, properties: { Notlar: `${read} (düzenlendi)` } });
+    const stored = JSON.parse((await env.DB.prepare('SELECT props FROM pages WHERE id = ?').bind(f.withHidden.id).first<string>('props'))!) as Record<string, unknown[]>;
+    const ids = JSON.stringify(stored[f.notes]);
+    expect(ids).toContain(`"id":"${f.hidden}"`);
+    expect(ids).toContain(`/p/${f.hidden}`);
+    expect(ids).toContain('(düzenlendi)');
+    // Dropped, or a new mention of a page the writer cannot see: refused, nothing written.
+    expect(await mcpRefused(memberToken, 'update-page', { id: f.withHidden.id, properties: { Notlar: 'hepsi gitti' } })).toBe('hidden_reference_changed');
+    expect(await mcpRefused(memberToken, 'update-page', { id: f.plain.id, properties: { Notlar: `<mention-page id="${f.hidden}">x</mention-page>` } })).toBe('hidden_reference_changed');
+    expect(JSON.stringify(JSON.parse((await env.DB.prepare('SELECT props FROM pages WHERE id = ?').bind(f.withHidden.id).first<string>('props'))!)[f.notes])).toBe(ids);
+    // A value with nothing hidden writes as before.
+    await mcpOk(memberToken, 'update-page', { id: f.plain.id, properties: { Notlar: `yeni <mention-page id="${f.seen}">Görülen</mention-page>` } });
   });
 });

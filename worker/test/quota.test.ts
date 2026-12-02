@@ -307,6 +307,39 @@ describe('D1 rows of database queries (Plan 4 Task 7, spec §12)', () => {
     expect(JSON.stringify((withNotes.value as { value: string }).value)).not.toContain(hidden[0]!);
   });
 
+  it('an MCP query looks up mentioned pages only when a returned value mentions one: no extra D1 call without (P7-R72)', async () => {
+    const notes = await insertPage({ title: 'Notlu', createdBy: owner.id, teamspace: genel });
+    const schema = { properties: [{ id: 'title', name: 'Ad', type: 'title', config: {} }, { id: 'notes', name: 'Notlar', type: 'rich_text', config: {} }], sub_items: null };
+    await env.DB.batch([
+      env.DB.prepare(`UPDATE pages SET kind = 'database' WHERE id = ?`).bind(notes),
+      env.DB.prepare(`INSERT INTO databases (page_id, schema) VALUES (?, ?)`).bind(notes, JSON.stringify(schema)),
+    ]);
+    const hidden = (await env.DB.prepare(`SELECT id FROM pages WHERE space_id = ? LIMIT 1`).bind(arsiv).first<string>('id'))!;
+    const now = Date.now();
+    const row = (i: number, value: unknown[]) =>
+      env.DB.prepare(
+        `INSERT INTO pages (id, parent_id, parent_kind, kind, space_kind, space_id, acl_id, title, search_title, search_body, created_by, created_at, edited_by, edited_at, props)
+         VALUES (?1, ?2, 'database', 'row', 'teamspace', ?3, ?4, ?5, ?5, '', ?6, ?7, ?6, ?7, ?8)`,
+      ).bind(crypto.randomUUID(), notes, genel, `t:${genel}`, `Not ${i}`, owner.id, now + i, JSON.stringify({ notes: value }));
+    await env.DB.batch(Array.from({ length: 50 }, (_, i) => row(i, [{ type: 'text', text: `yalnız metin ${i}`, styles: {} }])));
+    const by = { id: member.id, role: member.role, connection: { id: 't:quota' } };
+    const ask = () => inDo((inst) => inst.query(by, notes, { format: 'agent', by_name: true, page_size: 100, origin: ORIGIN }, { level: 'edit' }));
+    expect((await ask()).value.ok).toBe(true);
+    // Warm, no mention in any value: the version row and the database page, one call, as before.
+    const plain = await ask();
+    expect(plain.value.ok).toBe(true);
+    expect(plain.calls).toBe(1);
+    // One row mentions a page the member cannot see: one lookup for the whole answer, not one per value.
+    await env.DB.batch([
+      row(50, [{ type: 'mention', props: { kind: 'page', id: hidden, date: '', label: 'Gizli' }, content: undefined }]),
+      row(51, [{ type: 'mention', props: { kind: 'page', id: hidden, date: '', label: 'Gizli' }, content: undefined }, { type: 'link', href: `/p/${hidden}`, content: [{ type: 'text', text: 'bağ', styles: {} }] }]),
+    ]);
+    expect((await ask()).value.ok).toBe(true);
+    const mentioned = await ask();
+    expect(mentioned.calls).toBe(2);
+    expect((mentioned.value as { value: string }).value).not.toContain(hidden);
+  });
+
   it('database writes leave the polled sequence alone: the next poll stays idle; a tree change brings their rows along (P4-R83 I5)', async () => {
     const since = await top();
     const row = (await env.DB.prepare(`SELECT id FROM pages WHERE parent_id = ? AND kind = 'row' AND trashed_at IS NULL LIMIT 1`).bind(database).first<string>('id'))!;

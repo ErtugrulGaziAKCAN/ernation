@@ -20,7 +20,7 @@ import type { Schema } from '../database/types';
 import { dateKind, isScriptUrl } from '../database/values';
 import { instantOf, isoPoint } from '../database/dates';
 import { utcMinute } from '../database/display';
-import { ownAddress, ownPathOf, unseenHref, uuidOf, workspaceHost } from './ids';
+import { ownAddress, ownPathOf, refsOfHref, unseenHref, uuidOf, workspaceHost } from './ids';
 import { bad, Invalid } from './util';
 
 export const MAX_TEXT_OBJECT_CHARS = 2000;
@@ -316,6 +316,52 @@ function hiddenRefsOf(stored: unknown, ctx: MergeCtx): StoredRef[] {
 }
 
 export type MergeResult = { ok: true; inline: InlineContent[] } | { ok: false; code: 'hidden_reference_changed' };
+
+/**
+ * The pages and rows inline content names by reference: page mentions (with an id) and the pages a
+ * link of this workspace names (refsOfHref). What a reader must see for the reference to be shown.
+ */
+export function pageRefsOf(value: unknown, origin: string): string[] {
+  if (!Array.isArray(value)) return [];
+  const out = new Set<string>();
+  for (const i of value as InlineContent[]) {
+    if (!isObj(i)) continue;
+    if (i.type === 'mention' && isObj(i.props) && i.props.kind === 'page' && typeof i.props.id === 'string' && i.props.id !== '') out.add(i.props.id);
+    else if (i.type === 'link' && typeof i.href === 'string') for (const id of refsOfHref(i.href, origin)) out.add(id);
+  }
+  return [...out];
+}
+
+/**
+ * Inline content as an agent reads it (MCP, P7-R72): a page mention of a page the reader cannot
+ * see, or a link naming one, becomes an id-less page mention, `<mention-page>Label</mention-page>`
+ * in markdown: a mention's label is the inaccessible label of `lang`, a link's its text. A hidden
+ * page, a template and a missing page read alike. `agentMergeHiddenRefs` takes them back.
+ */
+export function maskAgentInline(value: InlineContent[], visible: (id: string) => boolean, origin: string, lang: 'tr' | 'en'): InlineContent[] {
+  return value.map((i): InlineContent => {
+    if (i.type === 'mention' && i.props.kind === 'page' && !visible(i.props.id)) {
+      return { type: 'mention', props: { kind: 'page', id: '', date: '', label: INACCESSIBLE_PAGE[lang] }, content: undefined } as InlineContent;
+    }
+    if (i.type === 'link' && unseenHref(i.href, origin, visible)) {
+      return { type: 'mention', props: { kind: 'page', id: '', date: '', label: i.content.map((c) => c.text).join('') }, content: undefined } as InlineContent;
+    }
+    return i;
+  });
+}
+
+/**
+ * An agent's written inline content (markdown, P7-R72) over the `stored` value: its id-less page
+ * mentions are the placeholders `maskAgentInline` wrote, in order; mergeHiddenRefs puts the stored
+ * hidden references back in their place and refuses any other change to them.
+ */
+export function agentMergeHiddenRefs(stored: unknown, incoming: readonly InlineContent[], ctx: MergeCtx): MergeResult {
+  let n = 0;
+  const marked: RichInline[] = incoming.map((i) =>
+    i.type === 'mention' && i.props.kind === 'page' && i.props.id === '' ? ({ type: 'hidden', n: n++, text: { type: 'text', text: i.props.label, styles: {} } } satisfies HiddenRef) : i,
+  );
+  return mergeHiddenRefs(stored, marked, ctx);
+}
 
 /** Whether a written item is a new reference to a page or row the writer cannot see (a page mention, or a link naming one: refsOfHref). */
 function unseenTarget(i: InlineContent, ctx: MergeCtx): boolean {
