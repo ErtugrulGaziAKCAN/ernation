@@ -29,7 +29,8 @@ import { pageIdOfUrl } from './paste';
 import { flashBlock } from './selection';
 import { BlockPresence, useRoomPresence } from './Presence';
 import { allowReload, markUnsynced } from '../page/unsynced';
-import { acquireRoom, releaseRoom, setRoomsOwner } from './live-rooms';
+import { acquireRoom, openFresh, releaseRoom, setRoomsOwner } from './live-rooms';
+import { noteStaleReload, shouldReloadForStale } from './room-epoch';
 import type { Room } from './room';
 import { FLOATING_LAYER, SlashMenu, SUGGESTION_LAYER } from './SlashMenu';
 import { StatusBanner } from './StatusBanner';
@@ -85,6 +86,8 @@ const reducedMotion = () => typeof matchMedia === 'function' && matchMedia('(pre
 /** `detail` is the page's GET /api/pages/:id answer (the media and history tasks read it); `editable` comes from page-state.ts. */
 export default function PageEditor({ page, editable }: { page: TreePage; detail: PageDetail; editable: boolean }) {
   const [room, setRoom] = useState<Room | null>(null);
+  // Bumped when the room goes stale again within a minute of a reload: the page then opens without its copy.
+  const [attempt, setAttempt] = useState(0);
 
   useEffect(() => {
     // The page's room from live-rooms.ts: still open if edits made here earlier wait to be delivered.
@@ -114,8 +117,15 @@ export default function PageEditor({ page, editable }: { page: TreePage; detail:
     const reloadIfStale = () => {
       if (!r.stale.get()) return;
       markUnsynced(page.id, { pending: false, atRisk: false });
-      allowReload();
-      location.reload();
+      if (shouldReloadForStale()) {
+        noteStaleReload();
+        allowReload();
+        location.reload();
+      } else {
+        // Refused again right after a reload (N2): no copy this time, the room connects fresh.
+        openFresh(page.id);
+        setAttempt((n) => n + 1);
+      }
     };
     const offStale = r.stale.subscribe(reloadIfStale);
     reloadIfStale(); // a room that went stale before this editor took it
@@ -145,7 +155,7 @@ export default function PageEditor({ page, editable }: { page: TreePage; detail:
       clearRoomView(page.id);
       setRoom(null);
     };
-  }, [page.id]);
+  }, [page.id, attempt]);
 
   if (!room) return null;
   return <LiveEditor key={page.id} room={room} pageId={page.id} editable={editable} />;

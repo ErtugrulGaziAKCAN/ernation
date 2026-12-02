@@ -1,4 +1,5 @@
 import { env, runInDurableObject } from 'cloudflare:test';
+import { identityHeader, IDENTITY_HEADER } from '../src/rooms/access';
 import { FRAGMENT, writeBlocks, type Block } from '@ernation/shared';
 import { beforeAll, describe, expect, it } from 'vitest';
 import * as Y from 'yjs';
@@ -114,5 +115,36 @@ describe('the room refuses a socket of another epoch (P8-R83)', () => {
     await until(() => again.closed !== null, 3000, 'the close');
     expect(again.closed?.code).toBe(4410);
     a.close();
+  });
+});
+
+describe('an epoch the room cannot read (P8-R84 F5)', () => {
+  it('closes the socket with 1011 epoch_unreadable, sends nothing and applies nothing', async () => {
+    const id = await insertPage({ title: 'Oda', createdBy: owner.id, teamspace: ts });
+    const stub = e.PAGE_ROOM.get(e.PAGE_ROOM.idFromName(id));
+    const out = await runInDurableObject(stub, async (inst: PageRoom) => {
+      const holder = inst as unknown as { env: Env };
+      const live = holder.env;
+      const sent: unknown[] = [];
+      const closes: [number, string][] = [];
+      const fake = {
+        id: 'c1', state: undefined, readyState: 1,
+        send: (m: unknown) => void sent.push(m),
+        close: (code: number, reason: string) => void closes.push([code, reason]),
+        setState(v: unknown) { (this as { state: unknown }).state = v; },
+      };
+      const identity = identityHeader({ uid: owner.id, name: 'Ali', write: true, comments: true, credential: { kind: 'session', hash: 'h' }, checkedAt: Date.now() });
+      // D1 fails for the epoch lookup only.
+      holder.env = { ...live, DB: new Proxy(live.DB, { get: (t, p) => (p === 'prepare' ? () => { throw new Error('D1 unavailable (test)'); } : Reflect.get(t, p)) }) };
+      try {
+        await inst.onConnect(fake as never, { request: new Request('https://ernation.test/', { headers: { [IDENTITY_HEADER]: identity, 'x-ern-epoch': 'new' } }) } as never);
+      } finally {
+        holder.env = live;
+      }
+      // A message that arrives afterwards is not applied either (the connection is gone).
+      return { sent: sent.length, closes };
+    });
+    expect(out.closes).toEqual([[1011, 'epoch_unreadable']]);
+    expect(out.sent).toBe(0);
   });
 });

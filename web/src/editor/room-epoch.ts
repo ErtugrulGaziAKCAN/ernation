@@ -1,42 +1,73 @@
-// The rooms epoch of a device copy (Plan 8 Task 5, F24). The room tells its `meta.rooms_epoch` in
-// its hello; the copy's own epoch is kept beside it (localStorage, per copy name). A copy made
-// under another epoch (the room was rolled back, reset or re-imported since) is deleted before
-// it opens, so its old edits can never merge into the room. A copy with no stored epoch (made
-// before this existed) counts as '0'.
-
-const key = (name: string) => `ern.epoch.${name}`;
+// The rooms epoch of a device copy (Plan 8 Task 5, F24). The room tells its `meta.rooms_epoch` in its
+// hello and refuses (4410) a socket whose URL claims another one. The copy's own epoch is kept in the
+// copy's IndexedDB database, in y-indexeddb's `custom` store beside the Yjs updates (N2), so it
+// shares the copy's lifetime and storage: a copy that exists has its stamp or none (legacy = '0'),
+// and a blocked or full localStorage can neither lose it nor make a reload loop. A copy made under
+// another epoch is deleted before it opens, so its old edits can never merge into the room.
 
 /** How long a copy waits for the room's hello before it opens anyway (offline: nothing will come). */
 export const EPOCH_WAIT_MS = 2500;
 /** sessionStorage: the copies dropped as stale whose notice the next start shows (one entry per copy). */
 const NOTICES_KEY = 'ern.epoch.notices';
+/** The key of the epoch stamp in the copy's `custom` object store. */
+export const STAMP_KEY = 'rooms_epoch';
 
-export function copyEpoch(name: string): string {
+export type CopyPeek = { exists: boolean; stamp: string | null };
+
+/**
+ * Reads the device copy `name` without creating it: whether the database exists and the epoch it
+ * is stamped with (null: none, a legacy copy). A database that does not exist is not created (the
+ * open's upgrade is aborted). Without IndexedDB nothing exists.
+ */
+export function peekCopy(name: string): Promise<CopyPeek> {
+  const none: CopyPeek = { exists: false, stamp: null };
+  return new Promise((resolve) => {
+    let req: IDBOpenDBRequest;
+    try {
+      req = indexedDB.open(name);
+    } catch {
+      return resolve(none);
+    }
+    req.onupgradeneeded = () => req.transaction?.abort(); // it did not exist: do not make it
+    req.onerror = () => resolve(none);
+    req.onsuccess = () => {
+      const db = req.result;
+      const done = (stamp: string | null) => {
+        db.close();
+        resolve({ exists: true, stamp });
+      };
+      try {
+        if (!db.objectStoreNames.contains('custom')) return done(null);
+        const get = db.transaction('custom', 'readonly').objectStore('custom').get(STAMP_KEY);
+        get.onsuccess = () => done(typeof get.result === 'string' ? get.result : null);
+        get.onerror = () => done(null);
+      } catch {
+        done(null);
+      }
+    };
+  });
+}
+
+/** A page reloads for a 4410 at most once in this long (the history state remembers it across the reload). */
+export const STALE_RELOAD_WINDOW_MS = 60_000;
+
+/** Whether this page may reload for a 4410 now; false when it already did within the last minute. */
+export function shouldReloadForStale(now = Date.now()): boolean {
   try {
-    return localStorage.getItem(key(name)) ?? '0';
+    const at = (history.state as { ernStaleAt?: unknown } | null)?.ernStaleAt;
+    return !(typeof at === 'number' && now - at < STALE_RELOAD_WINDOW_MS);
   } catch {
-    return '0';
+    return true;
   }
 }
 
-export function storeCopyEpoch(name: string, epoch: string): void {
+export function noteStaleReload(now = Date.now()): void {
   try {
-    localStorage.setItem(key(name), epoch);
+    history.replaceState({ ...((history.state as object | null) ?? {}), ernStaleAt: now }, '');
   } catch {
-    // Storage blocked: the copy counts as '0' next time.
+    // The guard cannot see it next time; the reload still happens (the stamp no longer lives in localStorage).
   }
 }
-
-export function dropCopyEpoch(name: string): void {
-  try {
-    localStorage.removeItem(key(name));
-  } catch {
-    // nothing stored
-  }
-}
-
-/** Whether the copy `name` was made under another epoch than the room's `hello` (no stamp = legacy = '0'). */
-export const isStale = (name: string, hello: string): boolean => copyEpoch(name) !== hello;
 
 const lastKey = (account: string) => `ern.epoch.last.${account}`;
 
@@ -58,14 +89,6 @@ export function rememberEpoch(account: string | null, epoch: string): void {
   }
 }
 
-const hasStamp = (name: string): boolean => {
-  try {
-    return localStorage.getItem(key(name)) !== null;
-  } catch {
-    return false;
-  }
-};
-
 /**
  * A hello judged against the epoch this document was loaded under (null: nothing loaded yet). It is
  * kept in memory by the room and never read from the shared stamp, which another tab may have
@@ -75,24 +98,24 @@ export const judgeHello = (docEpoch: string | null, hello: string): 'ok' | 'stal
 
 /**
  * Opens the device copy once the room's epoch is known: `hello` resolves with it (null when the
- * room cannot be reached). A copy that was there before and has another epoch is dropped first
- * (`drop` deletes it) and the notice is raised; then `open` brings the (possibly empty) copy into
- * the document. A copy that is new is stamped with the epoch of the hello, or offline with the last
- * epoch this account's client saw; one that was there with no stamp is legacy and counts as '0'
- * (P8-R77, R77b).
+ * room cannot be reached). `peek` says whether the copy exists and its stamp (none = legacy = '0').
+ * A copy that was there with another epoch is dropped first (`drop` deletes it) and the notice is
+ * raised; then `open(epoch)` brings the (possibly empty) copy into the document and stamps it with
+ * `epoch`: the hello's, offline the copy's own, a new copy's the last epoch this account's client
+ * saw. A new copy with no epoch known yet waits for the first hello (P8-R77, R77b). The epoch the
+ * copy opens with is handed over, never read back from storage (N2).
  */
 export async function loadCopy(o: {
   name: string;
   account?: string | null;
   hello: Promise<string | null>;
-  /** Whether the device holds a copy of this page at all. */
-  exists(): Promise<boolean>;
+  peek(): Promise<CopyPeek>;
   drop(): Promise<void>;
-  open(): Promise<void>;
+  open(epoch: string): Promise<void>;
   notice(): void;
 }): Promise<void> {
-  const had = await o.exists();
-  const stamped = hasStamp(o.name);
+  const { exists, stamp } = await o.peek();
+  const own = stamp ?? '0';
   const seen = o.account ? lastEpoch(o.account) : null;
   let timer: ReturnType<typeof setTimeout> | undefined;
   let epoch = await Promise.race([
@@ -104,20 +127,19 @@ export async function loadCopy(o: {
   clearTimeout(timer);
   // A new copy with no epoch known yet cannot be stamped: it opens (and saves) only once the first
   // hello says which epoch it belongs to. It never adopts one at open time (P8-R77b).
-  if (epoch === null && !had && !stamped && seen === null) epoch = await o.hello;
+  if (epoch === null && !exists && seen === null) epoch = await o.hello;
+  let use: string;
   if (epoch !== null) {
-    if (had && isStale(o.name, epoch)) {
+    if (exists && own !== epoch) {
       await o.drop();
-      dropCopyEpoch(o.name);
       o.notice();
     }
-    storeCopyEpoch(o.name, epoch);
+    use = epoch;
     rememberEpoch(o.account ?? null, epoch);
-  } else if (!had && !stamped && seen !== null) {
-    // Offline: the copy belongs to the last epoch this client saw.
-    storeCopyEpoch(o.name, seen);
+  } else {
+    use = exists ? own : seen!; // offline: the copy keeps its own epoch
   }
-  await o.open();
+  await o.open(use);
 }
 
 // The notice outlives the room that dropped the copy: a room opened in the background at the
@@ -175,7 +197,6 @@ export function createStale(o: {
       await o.closeLocal().catch(() => undefined);
       if (o.name) {
         await o.deleteCopy();
-        dropCopyEpoch(o.name);
         addNoticeName(o.name);
       }
       o.markStale();

@@ -18,6 +18,10 @@ export function setRoomsOwner(uid: string | null) {
   owner = uid;
 }
 
+/** Pages whose next room opens without a device copy (a second 4410 within a minute, room-epoch.ts). */
+const fresh = new Set<string>();
+export const openFresh = (pageId: string) => void fresh.add(pageId);
+
 export function acquireRoom(pageId: string): Room {
   const had = live.get(pageId);
   if (had) {
@@ -26,7 +30,7 @@ export function acquireRoom(pageId: string): Room {
     if (had.room.provider.awareness.getLocalState() === null) had.room.provider.awareness.setLocalState({});
     return had.room;
   }
-  const name = owner ? localCopyName(owner, pageId) : null;
+  const name = owner && !fresh.delete(pageId) ? localCopyName(owner, pageId) : null;
   // The copy opens once this tab holds its shared lock, so no other tab deletes it meanwhile.
   const lock = name ? holdShared(name) : null;
   const room = openRoom(pageId, name ? { persistAs: name, ready: lock!.granted, account: owner } : {});

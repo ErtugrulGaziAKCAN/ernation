@@ -1,22 +1,29 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { copyEpoch, addNoticeName, backoffMs, createRetry, createStale, EPOCH_WAIT_MS, hasNotice, isStale, judgeHello, lastEpoch, loadCopy, noticeDropped, rememberEpoch, storeCopyEpoch, takeNotice, takeNoticeName } from '../src/editor/room-epoch';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import {
+  addNoticeName, backoffMs, createRetry, createStale, EPOCH_WAIT_MS, hasNotice, judgeHello, lastEpoch, loadCopy, noteStaleReload,
+  noticeDropped, rememberEpoch, shouldReloadForStale, STALE_RELOAD_WINDOW_MS, takeNotice, takeNoticeName,
+} from '../src/editor/room-epoch';
 import { parseRoomMessage } from '../src/editor/room';
 import { memoryStorage } from './memory-storage';
 
-// The rooms epoch (Plan 8 Task 5, F24): a device copy made under another epoch is deleted
-// before it opens (and so before any sync), with a notice; the room says its epoch in its hello.
+// The rooms epoch (Plan 8 Task 5, F24; P8-R77b, R83, R84, N1/N2): the epoch of a device copy is kept in
+// the copy's own IndexedDB (loadCopy's `peek` reads it, `open(epoch)` writes it); a copy of another epoch is
+// deleted before it opens (and so before any sync), with a notice; a copy with no stamp is legacy = '0'.
 
 const NAME = 'ern-page-u-p';
+const ACCOUNT = 'u';
 
-function setup(hello: string | null, exists = true) {
+type Peek = { exists: boolean; stamp: string | null };
+function setup(o: { hello: string | null; peek: Peek; account?: string | null }) {
   const steps: string[] = [];
   const run = () =>
     loadCopy({
       name: NAME,
-      hello: Promise.resolve(hello),
-      exists: async () => exists,
+      account: o.account === undefined ? ACCOUNT : o.account,
+      hello: Promise.resolve(o.hello),
+      peek: async () => o.peek,
       drop: async () => void steps.push('drop'),
-      open: async () => void steps.push('open'),
+      open: async (epoch) => void steps.push(`open:${epoch}`),
       notice: () => steps.push('notice'),
     }).then(() => steps);
   return { steps, run };
@@ -25,38 +32,59 @@ function setup(hello: string | null, exists = true) {
 describe('the rooms epoch of a device copy', () => {
   beforeEach(() => {
     vi.stubGlobal('localStorage', memoryStorage());
+    vi.stubGlobal('sessionStorage', memoryStorage());
   });
+  afterEach(() => vi.unstubAllGlobals());
 
   it('a stored copy with another epoch is discarded before sync and the notice shows', async () => {
-    storeCopyEpoch(NAME, '1');
-    const { run } = setup('2');
-    // The copy goes first, the (empty) copy opens after it: nothing old can reach the room.
-    expect(await run()).toEqual(['drop', 'notice', 'open']);
-    expect(copyEpoch(NAME)).toBe('2');
+    // The copy goes first, the (empty) copy opens after it, stamped with the room's epoch.
+    expect(await setup({ hello: '2', peek: { exists: true, stamp: '1' } }).run()).toEqual(['drop', 'notice', 'open:2']);
   });
 
   it('a copy with the same epoch syncs', async () => {
-    storeCopyEpoch(NAME, '3');
-    expect(await setup('3').run()).toEqual(['open']);
-    expect(copyEpoch(NAME)).toBe('3');
+    expect(await setup({ hello: '3', peek: { exists: true, stamp: '3' } }).run()).toEqual(['open:3']);
   });
 
-  it("a copy with no stored epoch counts as '0'", async () => {
-    expect(copyEpoch(NAME)).toBe('0');
-    expect(await setup('0').run()).toEqual(['open']);
-    vi.stubGlobal('localStorage', memoryStorage());
-    expect(await setup('1').run()).toEqual(['drop', 'notice', 'open']);
+  it("a copy with no stored epoch is legacy and counts as '0': kept at 0, dropped above 0 (P8-R77b)", async () => {
+    expect(await setup({ hello: '0', peek: { exists: true, stamp: null } }).run()).toEqual(['open:0']);
+    expect(await setup({ hello: '1', peek: { exists: true, stamp: null } }).run()).toEqual(['drop', 'notice', 'open:1']);
   });
 
-  it('no notice for a page that has no copy on this device', async () => {
-    expect(await setup('2', false).run()).toEqual(['open']);
-    expect(copyEpoch(NAME)).toBe('2');
+  it('no notice for a page that has no copy on this device; it is stamped with the hello', async () => {
+    expect(await setup({ hello: '2', peek: { exists: false, stamp: null } }).run()).toEqual(['open:2']);
+    expect(lastEpoch(ACCOUNT)).toBe('2');
   });
 
-  it('without a hello (offline) the copy opens and keeps what it has', async () => {
-    storeCopyEpoch(NAME, '1');
-    expect(await setup(null).run()).toEqual(['open']);
-    expect(copyEpoch(NAME)).toBe('1');
+  it('without a hello (offline) a copy opens with its own stamp and keeps what it has', async () => {
+    expect(await setup({ hello: null, peek: { exists: true, stamp: '1' } }).run()).toEqual(['open:1']);
+    expect(await setup({ hello: null, peek: { exists: true, stamp: null } }).run()).toEqual(['open:0']);
+  });
+
+  it('a new copy made offline after an epoch was seen is stamped with the last seen epoch', async () => {
+    rememberEpoch(ACCOUNT, '2');
+    expect(await setup({ hello: null, peek: { exists: false, stamp: null } }).run()).toEqual(['open:2']);
+  });
+
+  it('a new copy with no epoch known yet is not opened until the first hello (P8-R77b)', async () => {
+    vi.useFakeTimers();
+    expect(lastEpoch(ACCOUNT)).toBeNull();
+    const steps: string[] = [];
+    let hello: (e: string) => void = () => {};
+    const done = loadCopy({
+      name: NAME,
+      account: ACCOUNT,
+      hello: new Promise((r) => (hello = r)),
+      peek: async () => ({ exists: false, stamp: null }),
+      drop: async () => void steps.push('drop'),
+      open: async (e) => void steps.push(`open:${e}`),
+      notice: () => steps.push('notice'),
+    });
+    await vi.advanceTimersByTimeAsync(EPOCH_WAIT_MS * 3);
+    expect(steps).toEqual([]);
+    hello('9');
+    await done;
+    vi.useRealTimers();
+    expect(steps).toEqual(['open:9']);
   });
 
   it('the wait for the hello ends after EPOCH_WAIT_MS', async () => {
@@ -65,23 +93,36 @@ describe('the rooms epoch of a device copy', () => {
     const done = loadCopy({
       name: NAME,
       hello: new Promise(() => {}),
-      exists: async () => true,
+      peek: async () => ({ exists: true, stamp: '4' }),
       drop: async () => void steps.push('drop'),
-      open: async () => void steps.push('open'),
+      open: async (e) => void steps.push(`open:${e}`),
       notice: () => steps.push('notice'),
     });
     await vi.advanceTimersByTimeAsync(EPOCH_WAIT_MS);
     await done;
-    expect(steps).toEqual(['open']);
     vi.useRealTimers();
+    expect(steps).toEqual(['open:4']);
   });
 
-  it('a hello that comes after the copy opened tells a stale copy from a current one', () => {
-    storeCopyEpoch(NAME, '5');
-    expect([isStale(NAME, '5'), isStale(NAME, '6')]).toEqual([false, true]);
+  it('blocked or full storage changes nothing about the copy: the epoch it opens with comes from the hello, never a storage read (N2)', async () => {
+    const full = memoryStorage();
+    full.setItem = () => {
+      throw new Error('QuotaExceededError');
+    };
+    vi.stubGlobal('localStorage', full);
+    vi.stubGlobal('sessionStorage', memoryStorage(true));
+    expect(await setup({ hello: '5', peek: { exists: true, stamp: '5' } }).run()).toEqual(['open:5']);
+    expect(await setup({ hello: '5', peek: { exists: false, stamp: null } }).run()).toEqual(['open:5']);
+    expect(lastEpoch(ACCOUNT)).toBeNull(); // not remembered, and nothing threw
+    // The notice and the reload guard fall back quietly too.
+    addNoticeName('x');
+    expect(takeNoticeName('x')).toBe(false);
+  });
+
+  it('the room parses the hello message', () => {
+    expect(parseRoomMessage('{"type":"hello","roomsEpoch":"4"}')).toEqual({ type: 'hello', roomsEpoch: '4' });
     expect(parseRoomMessage('{"type":"hello"}')).toBeNull();
     expect(parseRoomMessage('{"type":"hello","roomsEpoch":4}')).toBeNull();
-    expect(parseRoomMessage('{"type":"hello","roomsEpoch":"4"}')).toEqual({ type: 'hello', roomsEpoch: '4' });
   });
 
   it('the notice waits for an editor even when the room that dropped the copy closed first', () => {
@@ -92,111 +133,21 @@ describe('the rooms epoch of a device copy', () => {
   });
 });
 
-// P8-R77: the client remembers the last epoch it saw, per account; a copy made after that point is
-// stamped with it, and only an unstamped copy that was there before counts as '0'.
-describe('the last epoch the client saw', () => {
-  beforeEach(() => {
-    vi.stubGlobal('localStorage', memoryStorage());
-  });
-  const ACCOUNT = 'u';
-  const open = (hello: string | null, exists: boolean) => {
-    const steps: string[] = [];
-    return loadCopy({
-      name: NAME,
-      account: ACCOUNT,
-      hello: Promise.resolve(hello),
-      exists: async () => exists,
-      drop: async () => void steps.push('drop'),
-      open: async () => void steps.push('open'),
-      notice: () => steps.push('notice'),
-    }).then(() => steps);
-  };
-
-  it('a copy made after an epoch was seen is stamped with it, so a later hello of another epoch drops it', async () => {
-    rememberEpoch(ACCOUNT, '3');
-    expect(await open(null, false)).toEqual(['open']); // new copy, offline
-    expect(copyEpoch(NAME)).toBe('3');
-    expect(isStale(NAME, '3')).toBe(false);
-    expect(isStale(NAME, '4')).toBe(true);
-    // The same on another account sees nothing.
-    expect(lastEpoch('other')).toBeNull();
-  });
-
-  it('a new copy with no epoch known yet is not opened for sync until the first hello, which stamps it (P8-R77b)', async () => {
-    vi.useFakeTimers();
-    expect(lastEpoch(ACCOUNT)).toBeNull();
-    const steps: string[] = [];
-    let hello: (e: string) => void = () => {};
-    const done = loadCopy({
-      name: NAME,
-      account: ACCOUNT,
-      hello: new Promise((r) => (hello = r)),
-      exists: async () => false,
-      drop: async () => void steps.push('drop'),
-      open: async () => void steps.push('open'),
-      notice: () => steps.push('notice'),
-    });
-    // Past the wait for the hello: still closed, nothing adopted, nothing stamped.
-    await vi.advanceTimersByTimeAsync(EPOCH_WAIT_MS * 3);
-    expect(steps).toEqual([]);
-    expect(copyEpoch(NAME)).toBe('0');
-    hello('9');
-    await done;
-    vi.useRealTimers();
-    expect(steps).toEqual(['open']);
-    expect(copyEpoch(NAME)).toBe('9');
-    expect(lastEpoch(ACCOUNT)).toBe('9');
-    expect(isStale(NAME, '10')).toBe(true);
-  });
-
-  it('a new copy made offline after an epoch was seen is kept: stamped with the last seen epoch', async () => {
-    rememberEpoch(ACCOUNT, '2');
-    expect(await open(null, false)).toEqual(['open']);
-    expect(copyEpoch(NAME)).toBe('2');
-    expect(isStale(NAME, '2')).toBe(false);
-  });
-
-  it('a legacy copy with no stamp is dropped once the epoch is above 0, and kept at 0', async () => {
-    expect(await open('0', true)).toEqual(['open']);
-    vi.stubGlobal('localStorage', memoryStorage());
-    expect(await open('1', true)).toEqual(['drop', 'notice', 'open']);
-    expect(copyEpoch(NAME)).toBe('1');
-  });
-
-  it("only an unstamped copy that was there before counts as '0', whatever the client saw since", async () => {
-    rememberEpoch(ACCOUNT, '5');
-    expect(await open('5', true)).toEqual(['drop', 'notice', 'open']);
-    expect(copyEpoch(NAME)).toBe('5');
-  });
-
-  it('a new copy opened while online is stamped with the epoch of that hello, not dropped for an older memory', async () => {
-    rememberEpoch(ACCOUNT, '3');
-    expect(await open('4', false)).toEqual(['open']);
-    expect(copyEpoch(NAME)).toBe('4');
-    expect(lastEpoch(ACCOUNT)).toBe('4');
-  });
-});
-
-// P8-R83/R84: the room closes a stale socket with 4410; the late hello is judged against the epoch
-// this document was loaded under, never the shared stamp.
 describe('the stale path', () => {
   beforeEach(() => {
     vi.stubGlobal('localStorage', memoryStorage());
     vi.stubGlobal('sessionStorage', memoryStorage());
   });
+  afterEach(() => vi.unstubAllGlobals());
 
-  it('a hello is judged against the epoch the document was loaded under, not the shared stamp', () => {
-    // Tab A re-stamped the shared copy with '2'; tab B's document was loaded under '1'.
-    storeCopyEpoch(NAME, '2');
+  it('a hello is judged against the epoch the document was loaded under', () => {
     expect(judgeHello('1', '2')).toBe('stale');
     expect(judgeHello('2', '2')).toBe('ok');
-    // A document with nothing loaded yet (new) accepts the first hello.
     expect(judgeHello(null, '2')).toBe('ok');
   });
 
   it('goes stale once: socket cut first, then the copy closed and deleted, the notice kept, stale set', async () => {
     const steps: string[] = [];
-    storeCopyEpoch(NAME, '1');
     const go = createStale({
       name: NAME,
       disconnect: () => void steps.push('disconnect'),
@@ -206,10 +157,9 @@ describe('the stale path', () => {
     });
     go();
     go();
-    await Promise.resolve();
     await new Promise((r) => setTimeout(r, 0));
     expect(steps).toEqual(['disconnect', 'close', 'delete', 'stale']);
-    expect(copyEpoch(NAME)).toBe('0'); // the stamp went with the copy
+    expect(takeNoticeName(NAME)).toBe(true);
   });
 
   it('keeps one notice per copy, so two stale pages both show it after a reload', () => {
@@ -218,6 +168,38 @@ describe('the stale path', () => {
     expect(takeNoticeName('a')).toBe(true);
     expect(takeNoticeName('a')).toBe(false);
     expect(takeNoticeName('b')).toBe(true);
+  });
+});
+
+// N2: a page reloads for a 4410 at most once a minute; a second one inside it opens without its copy.
+describe('the reload loop guard', () => {
+  afterEach(() => vi.unstubAllGlobals());
+
+  it('allows the first reload, refuses a second within a minute, allows one after it', () => {
+    const state: { value: unknown } = { value: null };
+    vi.stubGlobal('history', {
+      get state() {
+        return state.value;
+      },
+      replaceState: (s: unknown) => void (state.value = s),
+    });
+    expect(shouldReloadForStale(1_000)).toBe(true);
+    noteStaleReload(1_000);
+    expect(shouldReloadForStale(1_000 + STALE_RELOAD_WINDOW_MS - 1)).toBe(false);
+    expect(shouldReloadForStale(1_000 + STALE_RELOAD_WINDOW_MS)).toBe(true);
+  });
+
+  it('keeps what else lives in the history state', () => {
+    const state: { value: unknown } = { value: { route: 'p' } };
+    vi.stubGlobal('history', { get state() { return state.value; }, replaceState: (s: unknown) => void (state.value = s) });
+    noteStaleReload(5);
+    expect(state.value).toMatchObject({ route: 'p' });
+  });
+
+  it('with a history that cannot be written the guard cannot see the last reload and allows it', () => {
+    vi.stubGlobal('history', { state: null, replaceState: () => { throw new Error('blocked'); } });
+    noteStaleReload(1);
+    expect(shouldReloadForStale(2)).toBe(true);
   });
 });
 
@@ -231,7 +213,7 @@ describe('a room whose epoch cannot be read (close 1011, P8-R84 F5)', () => {
     const provider = { shouldConnect: true, connects: 0, connect() { this.connects++; this.shouldConnect = true; } };
     const retry = createRetry(provider, () => true);
     retry.failed();
-    expect(provider.shouldConnect).toBe(false); // the library's own 100 ms retry is off
+    expect(provider.shouldConnect).toBe(false);
     vi.advanceTimersByTime(999);
     expect(provider.connects).toBe(0);
     vi.advanceTimersByTime(1);

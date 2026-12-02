@@ -7,8 +7,7 @@ import { apiIn, createWatch, signInViaUi, stateDir } from './helpers';
 // syncs, with a notice, so offline edits kept from before a rollback cannot come back. The room tells
 // its epoch in its hello and reads it for every connection; every socket says in its URL the epoch its
 // document was loaded under, and the room closes a socket of another epoch with 4410 (the page then
-// reloads without the copy). The first case stamps a copy with another epoch by hand; the others bump
-// `meta.rooms_epoch` in the run's local D1, as the runbook does.
+// reloads without the copy). The cases bump `meta.rooms_epoch` in the run's local D1, as a rollback's runbook step does.
 
 const { watch, errors, unexpected } = createWatch([/^owner 401 GET \/auth\/me$/]);
 const offlineNoise = /WebSocket connection to .* failed|ERR_INTERNET_DISCONNECTED/;
@@ -63,8 +62,6 @@ test.afterAll(async () => {
 
 test('a device copy from before a rollback does not reappear, and the page says so', async () => {
   const id = (await apiIn<{ page: { id: string } }>(owner, 'POST', '/api/pages', { parent: { kind: 'teamspace', id: ts }, title: 'Geri alınan' })).page.id;
-  const uid = (await apiIn<{ user: { id: string } }>(owner, 'GET', '/auth/me')).user.id;
-  const copy = `ern-page-${uid}-${id}`;
   const roomHas = async (text: string, page: Page = owner) => (await apiIn<{ content: string }>(page, 'GET', `/api/pages/${id}/content`)).content.includes(text);
 
   await open(owner, id);
@@ -82,22 +79,15 @@ test('a device copy from before a rollback does not reappear, and the page says 
   await asked;
   await closed;
 
-  // The copy on the device now belongs to another epoch (the room was rolled back since).
-  await ctx.addInitScript((name) => {
-    try {
-      // Once per tab: a reload of the same tab keeps what the room stamped.
-      if (sessionStorage.getItem('epoch-stamped')) return;
-      sessionStorage.setItem('epoch-stamped', '1');
-      localStorage.setItem(`ern.epoch.${name}`, '99');
-    } catch {
-      // storage blocked
-    }
-  }, copy);
+  // The room is rolled back meanwhile: the copy on the device belongs to another epoch. Its stamp lives
+  // in the copy's own IndexedDB, and a new start claims it, so the room refuses (4410) before any sync.
+  bumpEpoch();
   await ctx.setOffline(false);
   const back = await ctx.newPage();
   watch(back, 'owner');
   await back.goto(`/p/${id}`);
-  await expect(editorOf(back)).toHaveAttribute('data-synced', 'true', { timeout: 15_000 });
+  // The 4410 reload happens on its own; the page ends synced with the notice.
+  await expect(editorOf(back)).toHaveAttribute('data-synced', 'true', { timeout: 20_000 });
   await expect(back.getByTestId('room-offline-dropped')).toHaveText('Çevrimdışı düzenlemeler atıldı: sayfa geri alındı.');
   await expect(bodyOf(back)).toContainText('Temel metin.');
   await expect(bodyOf(back)).not.toContainText('Bekleyen.');

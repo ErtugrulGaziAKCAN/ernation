@@ -3,7 +3,7 @@ import { IndexeddbPersistence } from 'y-indexeddb';
 import YProvider from 'y-partyserver/provider';
 import * as Y from 'yjs';
 import { deleteCopy } from '../page/unsynced';
-import { copyEpoch, createRetry, createStale, hasNotice, judgeHello, loadCopy, noticeDropped, rememberEpoch, takeNotice, takeNoticeName } from './room-epoch';
+import { createRetry, createStale, hasNotice, judgeHello, loadCopy, noticeDropped, peekCopy, rememberEpoch, STAMP_KEY, takeNotice, takeNoticeName } from './room-epoch';
 
 // A page's live room (spec §9, §14): the Yjs document, the y-partyserver provider on
 // /api/rooms/<id> (the Worker checks the session or token there and the room the write
@@ -351,30 +351,35 @@ export function openRoom(pageId: string, opts: { persistAs?: string; ready?: Pro
             name: persistAs,
             account: opts.account ?? null,
             hello,
-            exists: async () => {
-              try {
-                const dbs = (await indexedDB.databases?.()) ?? null;
-                return dbs === null ? true : dbs.some((d) => d.name === persistAs);
-              } catch {
-                return true;
-              }
-            },
+            peek: () => peekCopy(persistAs),
             drop: () => deleteCopy(persistAs),
             notice: () => {
               noticeDropped(persistAs);
               dropped.set(true);
             },
-            open: async () => {
+            open: async (epoch) => {
               if (closed) return;
-              // The copy brings the epoch it was stamped with (loadCopy stamped it just now).
-              docEpoch = copyEpoch(persistAs);
+              // The copy opens under the epoch it was judged for (handed over, not read back).
+              docEpoch = epoch;
               local = new IndexeddbPersistence(persistAs, doc);
               copyOpen = true;
               await local.whenSynced;
+              // The stamp lives in the copy's own database, beside its updates.
+              await local.set(STAMP_KEY, epoch).catch(() => undefined);
             },
           }),
         )
       : Promise.resolve();
+  // The epoch a connect claims (P8-R83): the document's own once it has one; before that the stamp of
+  // the device copy that is still to open (a legacy copy counts '0'), read from IndexedDB before the
+  // socket connects, so a copy's content can never go up on a socket the room accepted as `new`; `new`
+  // only for a document that truly has no copy (N1).
+  const claim = async () => {
+    if (docEpoch !== null) return { epoch: docEpoch };
+    if (!persistAs || typeof indexedDB === 'undefined') return { epoch: 'new' };
+    const copy = await peekCopy(persistAs);
+    return { epoch: copy.exists ? (copy.stamp ?? '0') : 'new' };
+  };
   const provider = withoutUnloadListener(
     () =>
       new YProvider(location.host, pageId, doc, {
@@ -387,7 +392,7 @@ export function openRoom(pageId: string, opts: { persistAs?: string; ready?: Pro
         // network failure in the browser: attempts back off to one per 30 s, not 2.5 s, so a
         // forgotten tab does not spend the free plan's daily requests.
         maxBackoffTime: 30_000,
-        params: () => ({ epoch: docEpoch ?? 'new' }),
+        params: claim,
       }),
   );
   // The provider's goodbye to the room (its presence leaves at once) on the page's way out.
@@ -426,10 +431,12 @@ export function openRoom(pageId: string, opts: { persistAs?: string; ready?: Pro
       retry.ok();
       gotHello(msg.roomsEpoch);
       rememberEpoch(opts.account ?? null, msg.roomsEpoch);
-      if (!persistAs || typeof indexedDB === 'undefined') docEpoch ??= msg.roomsEpoch;
       // The copy is open already (offline start, or the room was rolled back while this page was
-      // open) and another epoch is told: stop before the sync step; the page starts over.
-      else if (copyOpen && judgeHello(docEpoch, msg.roomsEpoch) === 'stale') goStale();
+      // open) and another epoch is told: stop before the sync step; the page starts over. Before it
+      // opens the document holds only what this room sent: it belongs to the hello's epoch.
+      if (copyOpen) {
+        if (judgeHello(docEpoch, msg.roomsEpoch) === 'stale') goStale();
+      } else docEpoch ??= msg.roomsEpoch;
       return;
     }
     // The room drops this connection's updates while it is read-only: nothing to wait for. Refused
