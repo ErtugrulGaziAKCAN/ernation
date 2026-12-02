@@ -194,7 +194,7 @@ export const ERRORS = {
   hidden_reference_changed: '“{property}” göremediğiniz bir sayfaya başvuruyor; “Erişilemeyen sayfa” yer tutucularını aynı sırada ve değiştirmeden bırakın.',
   rollup_of_rollup: "Roll-up başka bir roll-up'ı özetleyemez.",
   unique_id_exists: 'Bu veritabanında zaten bir kimlik alanı var.',
-  invalid_unique_id_prefix: 'Önek en çok 10 büyük harf, rakam ve kısa çizgidir; kısa çizgiyle başlayamaz ya da bitemez.',
+  invalid_unique_id_prefix: 'Önek harfle başlar; en çok 10 büyük harf, rakam ve kısa çizgidir, kısa çizgiyle bitemez.',
 
   // Databases: pages and schema changes (worker/src/databases)
   not_a_database: 'Bu sayfa bir veritabanı değil.',

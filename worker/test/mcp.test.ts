@@ -1,6 +1,7 @@
 import { env, SELF } from 'cloudflare:test';
 import { beforeAll, describe, expect, it, vi } from 'vitest';
 import { runTool, TOOL_NAMES } from '../src/mcp/tools';
+import { addressOf } from '../src/databases/address';
 import type { AuthUser } from '../src/auth/session';
 import { bootstrapOwner, countingDb, createTeamspace, insertPage, mintToken, newUser, ORIGIN, send, UUID_V4, type Who } from './helpers';
 import { call, initialize, ok, refused, rpc } from './mcp-helpers';
@@ -847,6 +848,11 @@ describe('databases (Plan 4 Task 8)', () => {
     expect(q.rows.map((r: { id: string; unique_id: string }) => [r.id, r.unique_id])).toEqual([[made[0]!.id, 'TCH-TST-1']]);
     const res = await send('GET', '/api/resolve/TCH-TST-12', member);
     expect(await res.json()).toEqual({ id: made[11]!.id });
+    // A date is never a row address (P7-R92): a prefix starts with a letter.
+    expect(addressOf('2026-11-19')).toBeNull();
+    expect((await send('GET', '/api/resolve/2026-11-19', member)).status).toBe(404);
+    const dated = await ok(memberToken, 'query', { database: bugs.page.id, filter: { property: 'Bağlı', condition: 'contains', value: '2026-11-19' } });
+    expect(dated.rows).toEqual([]);
   });
 
   it('a self relation with a separate partner (P7-R78): update-database makes the pair, fetch names each side\'s partner, values mirror', async () => {

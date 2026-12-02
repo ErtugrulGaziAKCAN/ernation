@@ -42,9 +42,11 @@ describe('parseRef', () => {
   it('a prefix with hyphens (TCH-TST-12, P7-R78): the number is after the last hyphen', () => {
     expect(parseRef('TCH-TST-12')).toEqual({ kind: 'unique', ref: 'TCH-TST-12' });
     expect(parseRef(' tch-tst-012 ')).toEqual({ kind: 'unique', ref: 'TCH-TST-12' });
-    expect(parseRef('1AB-3')).toEqual({ kind: 'unique', ref: '1AB-3' });
+    expect(parseRef('A1-2-3')).toEqual({ kind: 'unique', ref: 'A1-2-3' });
     expect(parseRef('A-B-C-D-E-1')).toEqual({ kind: 'unique', ref: 'A-B-C-D-E-1' });
     for (const s of ['-AB-1', 'AB--1', 'AB-', 'TCH-TST', 'ABCDEFGHIJK-1', 'A_B-1']) expect(parseRef(s), s).toBeNull();
+    // A prefix starts with a letter (P7-R92): dates and numbers are never row addresses.
+    for (const s of ['2026-11-19', '2024-12', '1AB-3', '12-5', '2026-11-19T10:00']) expect(parseRef(s), s).toBeNull();
   });
 
   it('anything else → null', () => {
