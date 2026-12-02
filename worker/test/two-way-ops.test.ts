@@ -371,9 +371,58 @@ describe('a self relation with a separate partner property (P7-R78, Atlas: Bağ�
     await writeValues(m001, { [waiting]: [m014] });
     expect(await propsOf(m027)).toEqual({ [waiting]: [m014] });
     expect(await propsOf(m014)).toEqual({ [deps]: [m001, m027] });
-    // A self link mirrors nothing into the row itself.
+    // A row related to itself (P7-R92 F1): both sides list it, as Notion shows one link from both ends.
     await writeValues(m001, { [deps]: [m001] });
-    expect(await propsOf(m001)).toEqual({ [deps]: [m001], [waiting]: [m014] });
+    expect(await propsOf(m001)).toEqual({ [deps]: [m001], [waiting]: [m014, m001] });
+  });
+
+  it('a self link stays on both sides: set, clear and toggle from either side never drift or loop (F1)', async () => {
+    const { deps, waiting, m001, m014 } = await mechanics();
+    // Set on B, then clear it on A: both sides follow.
+    await writeValues(m001, { [waiting]: [m001] });
+    expect(await propsOf(m001)).toEqual({ [deps]: [m001], [waiting]: [m001] });
+    await writeValues(m001, { [deps]: [] });
+    expect(await propsOf(m001)).toEqual({});
+    // Toggle it on and off a few times with another link beside it.
+    for (let i = 0; i < 3; i++) {
+      await writeValues(m001, { [deps]: [m014, m001] });
+      expect(await propsOf(m001)).toEqual({ [deps]: [m014, m001], [waiting]: [m001] });
+      expect(await propsOf(m014)).toEqual({ [waiting]: [m001] });
+      await writeValues(m001, { [deps]: [m014] });
+      expect(await propsOf(m001)).toEqual({ [deps]: [m014] });
+    }
+    // Both lists written as an import writes them (the self link on both): removing it from one side clears the other.
+    await writeValues(m001, { [deps]: [m001], [waiting]: [m001] });
+    expect(await propsOf(m001)).toEqual({ [deps]: [m001], [waiting]: [m001] });
+    expect(await propsOf(m014)).toEqual({});
+    await writeValues(m001, { [waiting]: [] });
+    expect(await propsOf(m001)).toEqual({});
+  });
+
+  it('switching a self relation on with partner_name fills a row\'s link to itself on both sides (F1)', async () => {
+    const { id: db } = await newDb(ali, 'Döngüler');
+    const rel = pid(await ops(ali, db, [{ op: 'add', property: { name: 'Bağlı', type: 'relation', config: { target: db } } }]), 'Bağlı');
+    const [r1, r2] = await rows(ali, db, [{ title: 'r1' }, { title: 'r2' }]);
+    await setProps(r1.id, { [rel]: [r1.id, r2.id] });
+    const back = pid(await ops(ali, db, [{ op: 'update', id: rel, two_way: true, partner_name: 'Geri' }]), 'Geri');
+    expect(await propsOf(r1.id)).toEqual({ [rel]: [r1.id, r2.id], [back]: [r1.id] });
+    expect(await propsOf(r2.id)).toEqual({ [back]: [r1.id] });
+  });
+
+  it('a rollup and a formula over either side of a pair recompute on the row the mirror wrote (F12)', async () => {
+    const { db, deps, waiting, m001, m027 } = await mechanics();
+    const s = await ops(ali, db, [
+      { op: 'add', property: { name: 'Bekleyen sayısı', type: 'rollup', config: { relation: waiting, target: 'title', function: 'count' } } },
+      { op: 'add', property: { name: 'Bağımlılık', type: 'formula', config: { expression: 'prop("Bağımlı Olduğu").length()' } } },
+    ]);
+    await writeValues(m027, { [deps]: [m001] });
+    const read = async (row: string) => (await json(await send('GET', `/api/pages/${row}/properties`, ali))).row.values as Record<string, unknown>;
+    const num = (v: number) => ({ t: 'number', v });
+    expect((await read(m001))[pid(s, 'Bekleyen sayısı')]).toEqual(num(1));
+    expect((await read(m001))[pid(s, 'Bağımlılık')]).toEqual(num(0));
+    expect((await read(m027))[pid(s, 'Bağımlılık')]).toEqual(num(1));
+    await writeValues(m027, { [deps]: [] });
+    expect((await read(m001))[pid(s, 'Bekleyen sayısı')]).toEqual(num(0));
   });
 
   it('switching a one-way self relation on with partner_name makes the partner and fills it from the stored links; off deletes it and its values', async () => {
