@@ -103,9 +103,16 @@ export async function setIcon(id: string, icon: string | null) {
   await refreshTree();
 }
 
-export async function movePage(id: string, parent: ParentRef, after?: After) {
+/**
+ * Moves a page (or a database row, `wasRow`) under `parent`. Under a database a page becomes its
+ * row, and a row moved anywhere else becomes a page without its values (Plan 7 Task 4b): a toast
+ * says which. Open views hear of their rows from the Workspace DO.
+ */
+export async function movePage(id: string, parent: ParentRef, after?: After, opts: { wasRow?: boolean } = {}) {
   try {
-    await api.movePage(id, parent, after);
+    const page = await api.movePage(id, parent, after);
+    if (page.kind === 'row') toast(messages().move.intoDatabase);
+    else if (opts.wasRow) toast(messages().move.outOfDatabase);
   } catch (e) {
     fail(e);
   }

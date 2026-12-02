@@ -1,9 +1,10 @@
 import { layoutSections, normalizeLayout, type PropertyDef } from '@ernation/shared';
 import { ChevronDown, ChevronRight } from 'lucide-react';
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { api, type DbRow, type RowProperties as RowRead, type TreePage } from '../api';
+import { api, ApiError, type DbRow, type RowProperties as RowRead, type TreePage } from '../api';
 import { getLocale, useT } from '../i18n';
 import { usePageState } from '../page/page-state';
+import { loadOffTree } from '../shell/off-tree';
 import type { CellCtx } from './cells';
 import { PropertyCell } from './cells/PropertyCell';
 import { rememberTitles } from './cells/RelationCell';
@@ -38,9 +39,16 @@ export function RowProperties({ page }: { page: TreePage }) {
     // GET …/properties answers both the schema and the row: one read serves the pair the store asks for.
     let stash: RowRead | null = null;
     let seesDatabase = false;
-    // Related pages' titles come with the row (P4-R76).
+    // Related pages' titles come with the row (P4-R76). A row moved out of its database meanwhile
+    // (Plan 7 Task 4b) is a page now: its page is read again, and the view shows it as one.
     const read = () =>
-      api.rowProperties(page.id, { tz: viewerZone(), locale: getLocale() }).then((r) => (rememberTitles(Object.entries(r.titles ?? {}).map(([id, title]) => ({ id, title }))), r));
+      api.rowProperties(page.id, { tz: viewerZone(), locale: getLocale() }).then(
+        (r) => (rememberTitles(Object.entries(r.titles ?? {}).map(([id, title]) => ({ id, title }))), r),
+        (e: unknown) => {
+          if (e instanceof ApiError && e.code === 'not_a_row') void loadOffTree(page.id, true);
+          throw e;
+        },
+      );
     let made: DbStore | null = null;
     made = createDbStore(dbId, {
       database: async () => {

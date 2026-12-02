@@ -3,7 +3,10 @@ import { childrenOf, isWithin, parentKeyOf, parentRefOf, type Model } from './tr
 
 // Sidebar drag and drop, Notion style: the top quarter of a row drops before
 // it, the bottom quarter after it (a blue line), the middle drops inside it
-// (the row turns blue). Pure functions, unit tested.
+// (the row turns blue). Inside a database the page becomes its row; a row
+// dragged out of a table (`rowDb`: its database, Plan 7 Task 4b) is in no tree
+// and drops anywhere a page does but into its own database, where it already is.
+// Pure functions, unit tested.
 
 export type Zone = 'before' | 'inside' | 'after';
 
@@ -16,14 +19,19 @@ export function zoneAt(offsetY: number, height: number, canNest = true): Zone {
 
 export type MoveTarget = { parent: ParentRef; after: After };
 
-/** The move API call for dropping page `dragged` at `zone` of page row `targetId`, or null when it is not allowed. */
-export function dropOnPage(m: Model, dragged: string, targetId: string, zone: Zone): MoveTarget | null {
+/**
+ * The move API call for dropping page `dragged` (or, with `rowDb`, a row of that database) at
+ * `zone` of page row `targetId`, or null when it is not allowed.
+ */
+export function dropOnPage(m: Model, dragged: string, targetId: string, zone: Zone, rowDb: string | null = null): MoveTarget | null {
   const target = m.byId.get(targetId);
-  if (!target || !m.byId.has(dragged)) return null;
+  if (!target || (rowDb === null && !m.byId.has(dragged))) return null;
   // Not onto itself, not below itself (no cycle).
   if (isWithin(m, targetId, dragged)) return null;
   if (zone === 'inside') {
-    if (target.kind !== 'page') return null;
+    if (target.kind !== 'page' && target.kind !== 'database') return null;
+    // A row is in its own database already.
+    if (target.id === rowDb) return null;
     return { parent: { kind: 'page', id: targetId }, after: undefined };
   }
   const parent = parentRefOf(target);
@@ -35,9 +43,9 @@ export function dropOnPage(m: Model, dragged: string, targetId: string, zone: Zo
   return { parent, after: i > 0 ? siblings[i - 1]!.id : null };
 }
 
-/** Dropping a page on a teamspace row or the Private header: to the end of that space's top level. */
-export function dropOnSpace(m: Model, dragged: string, parent: ParentRef): MoveTarget | null {
-  if (!m.byId.has(dragged)) return null;
+/** Dropping a page (or, with `rowDb`, a row) on a teamspace row or the Private header: to the end of that space's top level. */
+export function dropOnSpace(m: Model, dragged: string, parent: ParentRef, rowDb: string | null = null): MoveTarget | null {
+  if (rowDb === null && !m.byId.has(dragged)) return null;
   return { parent, after: undefined };
 }
 

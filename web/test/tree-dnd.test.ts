@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { Tree, TreePage } from '../src/api';
-import { dropOnPage, favoriteAfter, zoneAt } from '../src/shell/dnd';
+import { dropOnPage, dropOnSpace, favoriteAfter, zoneAt } from '../src/shell/dnd';
 import { ancestors, buildModel, childrenOf, rootOf, teamspaceKey } from '../src/shell/tree-model';
 
 const TS = 'ts1';
@@ -89,6 +89,19 @@ describe('sidebar drag and drop', () => {
   it('a shared root with a hidden parent only takes drops inside', () => {
     expect(dropOnPage(m, 'c', 'lone', 'before')).toBeNull();
     expect(dropOnPage(m, 'c', 'lone', 'inside')).toEqual({ parent: { kind: 'page', id: 'lone' }, after: undefined });
+  });
+
+  it('inside a database the page becomes its row; a row from a table drops like a page, but not into its own database (Task 4b)', () => {
+    const withDb = buildModel({ ...tree, pages: [...tree.pages, page('db1', TS, 'teamspace', 'a3', { kind: 'database' }), page('db2', 'a', 'page', 'a2', { kind: 'database' })] });
+    expect(dropOnPage(withDb, 'c', 'db1', 'inside')).toEqual({ parent: { kind: 'page', id: 'db1' }, after: undefined });
+    // A row is in no tree: only with its database is it a known drag.
+    expect(dropOnPage(withDb, 'r1', 'b', 'inside')).toBeNull();
+    expect(dropOnPage(withDb, 'r1', 'b', 'inside', 'db1')).toEqual({ parent: { kind: 'page', id: 'b' }, after: undefined });
+    expect(dropOnPage(withDb, 'r1', 'b', 'after', 'db1')).toEqual({ parent: { kind: 'teamspace', id: TS }, after: 'b' });
+    expect(dropOnPage(withDb, 'r1', 'db2', 'inside', 'db1')).toEqual({ parent: { kind: 'page', id: 'db2' }, after: undefined });
+    expect(dropOnPage(withDb, 'r1', 'db1', 'inside', 'db1')).toBeNull();
+    expect(dropOnSpace(withDb, 'r1', { kind: 'private', id: ME })).toBeNull();
+    expect(dropOnSpace(withDb, 'r1', { kind: 'private', id: ME }, 'db1')).toEqual({ parent: { kind: 'private', id: ME }, after: undefined });
   });
 
   it('reorders favorites', () => {

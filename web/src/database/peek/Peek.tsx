@@ -8,7 +8,7 @@ import { NotFoundView } from '../../page/StateViews';
 import { PageView } from '../../page/PageView';
 import { navigate } from '../../router';
 import { copyLink } from '../../shell/actions';
-import { useOffTreePage } from '../../shell/off-tree';
+import { loadOffTree, useOffTreePage } from '../../shell/off-tree';
 import { claim, inLaterLayer, tabbables } from '../../ui/layers';
 import { tabWrap } from '../../ui/menu-keys';
 import { MenuDivider, MenuItem, Popover } from '../../ui/Popover';
@@ -71,6 +71,26 @@ export function Peek({ pageId, view, rowId }: { pageId: string; view: string | n
   const { prev, next } = neighbours(order, rowId);
   const canNext = !!next || (!!state?.hasMore && order.includes(rowId));
   const close = useCallback(() => closePeek(pageId, view), [pageId, view]);
+
+  // A row moved out of its database (or into another) by anyone (Plan 7 Task 4b) is no row of this
+  // view: its peek closes. The row leaving the view's rows reads it again (one read, not one per
+  // database change); a peek whose row was in another database (a relation's) closes only if it moves.
+  const inView = !!state?.rows.some((r) => r.id === rowId);
+  const wasInView = useRef(false);
+  useEffect(() => {
+    if (inView) wasInView.current = true;
+    else if (wasInView.current) {
+      wasInView.current = false;
+      void loadOffTree(rowId, true);
+    }
+  }, [inView, rowId]);
+  const firstDb = useRef<{ row: string; db: string | null } | null>(null);
+  useEffect(() => {
+    if (!row || row.id !== rowId) return;
+    const db = row.kind === 'row' ? row.parent_id : null;
+    if (firstDb.current?.row !== rowId) firstDb.current = { row: rowId, db };
+    else if (firstDb.current.db !== null && db !== firstDb.current.db) close();
+  }, [row, rowId, close]);
 
   /** One row up or down the view; at the end of the loaded rows the next page loads first. */
   const step = useCallback(
