@@ -115,6 +115,7 @@ export const TASKS: NotionDataSource = {
     Oluşturma: { id: 'ct1', name: 'Oluşturma', type: 'created_time', description: '', created_time: {} },
     Oluşturan: { id: 'cby1', name: 'Oluşturan', type: 'created_by', description: '', created_by: {} },
     Düzenleme: { id: 'et1', name: 'Düzenleme', type: 'last_edited_time', description: '', last_edited_time: {} },
+    Konum: { id: 'pl1', name: 'Konum', type: 'place', description: '', place: {} },
     Onay: { id: 'btn1', name: 'Onay', type: 'button', description: '', button: {} },
   },
 };
@@ -194,6 +195,7 @@ export const ROW: NotionPage = {
     Oluşturma: { id: 'ct1', type: 'created_time', created_time: '2026-02-01T08:15:00.000Z' },
     Oluşturan: { id: 'cby1', type: 'created_by', created_by: user(USERS.ayse) },
     Düzenleme: { id: 'et1', type: 'last_edited_time', last_edited_time: '2026-03-04T10:20:00.000Z' },
+    Konum: { id: 'pl1', type: 'place', place: { lat: 41.0422, lon: 29.0083, name: 'Ofis', address: 'Beşiktaş, İstanbul', google_place_id: null } },
     Onay: { id: 'btn1', type: 'button', button: {} },
   },
 };

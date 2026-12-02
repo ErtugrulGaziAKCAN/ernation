@@ -14,7 +14,7 @@ const EXPECTED = {
   ],
   phase2: [
     'view:timeline', 'view:map', 'view:feed', 'view:dashboard', 'block:embed', 'block:link_preview', 'block:synced_link', 'block:template', 'icon:custom_emoji',
-    'property:button', 'property:verification', 'property:place', 'rollup:unknown_function', 'code:language',
+    'property:button', 'property:verification', 'property:place', 'rollup:unknown_function', 'property:unknown', 'code:language',
   ],
   mapped: ['name:normalized', 'name:empty', 'option:id_mapped', 'schema:default', 'icon:emoji_fallback', 'uid:prefix_changed'],
   dropped: [

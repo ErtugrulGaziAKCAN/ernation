@@ -13,8 +13,8 @@ import {
   type PropertyDef,
   type Schema,
 } from '@ernation/shared';
-import type { ReportItem, ReportKey } from '../report-keys';
-import { TransformError, type NotionDataSource, type NotionPropertySchema, type TransformCtx } from './context';
+import { kindFor, type ReportItem, type ReportKey } from '../report-keys';
+import { TransformError, type Drop, type NotionDataSource, type NotionPropertySchema, type TransformCtx } from './context';
 import { formulaTokens, resolverFor, rewriteFormula } from './formula';
 import { mapOptionId } from './options';
 
@@ -22,8 +22,14 @@ import { mapOptionId } from './options';
 const UNSUPPORTED: Record<string, ReportKey> = {
   button: 'property:button',
   verification: 'property:verification',
-  place: 'property:place',
-  location: 'property:place',
+};
+
+const safeDecode = (s: string) => {
+  try {
+    return decodeURIComponent(s);
+  } catch {
+    return s;
+  }
 };
 
 type Named = { name: string; change: 'none' | 'normalized' | 'empty' };
@@ -45,40 +51,57 @@ const configOf = (p: NotionPropertySchema): Record<string, unknown> => {
   return typeof c === 'object' && c !== null && !Array.isArray(c) ? (c as Record<string, unknown>) : {};
 };
 
-/** Whether a property can be kept on its own (type, function, relation target); rollups are checked against what stays. */
-function standalone(p: NotionPropertySchema, ctx: TransformCtx): boolean {
-  if (Object.hasOwn(UNSUPPORTED, p.type)) return false;
+/** Why a property cannot be kept on its own (type, function, relation target), or null; rollups are checked against what stays. */
+function ownDrop(p: NotionPropertySchema, ctx: TransformCtx): Drop | null {
+  if (Object.hasOwn(UNSUPPORTED, p.type)) return { what: UNSUPPORTED[p.type]!, detail: p.id };
   const r = fromNotionPropertySchema(p);
   if (!r.ok) {
-    if (r.code === 'unknown_rollup_function') return false;
-    throw new TransformError(r.code === 'unsupported_property' ? 'property_type_unknown' : 'property_unreadable', p.id, p.type);
+    if (r.code === 'unknown_rollup_function') return { what: 'rollup:unknown_function', detail: `${p.id}:${r.params.function}` };
+    if (p.type === 'relation') return { what: 'relation:target_missing', detail: `${p.id}→?` };
+    return { what: 'property:unknown', detail: `${p.id}:${p.type}` };
   }
-  if (r.def.type === 'relation') return ctx.dataSources.has(r.def.config.target);
-  return true;
+  if (r.def.type === 'relation' && !ctx.dataSources.has(r.def.config.target)) return { what: 'relation:target_missing', detail: `${p.id}→${r.def.config.target}` };
+  return null;
 }
 
 /**
  * Registers every data source of the extract in `ctx.dataSources` with the properties ErNation
- * keeps and their cleaned names (what formulas are rewritten with). A relation to a data source
- * outside the extract is not kept, nor a rollup over a property that is not kept (repeated until
- * nothing changes, as rollups read other databases).
+ * keeps and their cleaned names (what formulas are rewritten with), and why each other property
+ * goes. A button, a verification, a type ErNation does not know, a rollup function it lacks and a
+ * relation to a data source outside the extract are not kept; nor is a rollup over a property that
+ * is not kept (repeated until nothing changes, as rollups read other databases), which goes for
+ * the same reason as that property.
  */
 export function indexDataSources(list: NotionDataSource[], ctx: TransformCtx): void {
-  for (const ds of list) ctx.dataSources.set(ds.id, { databaseId: ds.parent.database_id, props: new Map() });
+  for (const ds of list) ctx.dataSources.set(ds.id, { databaseId: ds.parent.database_id, props: new Map(), dropped: new Map() });
   const kept = new Map<string, Map<string, NotionPropertySchema>>();
-  for (const ds of list) kept.set(ds.id, new Map(Object.values(ds.properties).filter((p) => standalone(p, ctx)).map((p) => [p.id, p])));
+  for (const ds of list) {
+    const own = new Map<string, NotionPropertySchema>();
+    const dropped = ctx.dataSources.get(ds.id)!.dropped!;
+    for (const p of Object.values(ds.properties)) {
+      const why = ownDrop(p, ctx);
+      if (why) dropped.set(p.id, why);
+      else own.set(p.id, p);
+    }
+    kept.set(ds.id, own);
+  }
   for (let changed = true; changed; ) {
     changed = false;
-    for (const own of kept.values()) {
+    for (const [dsId, own] of kept) {
+      const dropped = ctx.dataSources.get(dsId)!.dropped!;
       for (const p of [...own.values()]) {
         if (p.type !== 'rollup') continue;
         const c = configOf(p);
-        const rel = own.get(c.relation_property_id as string);
-        const target = rel ? kept.get(configOf(rel).data_source_id as string) : undefined;
-        if (!target?.has(c.rollup_property_id as string)) {
-          own.delete(p.id);
-          changed = true;
-        }
+        const relId = c.relation_property_id as string;
+        const targetId = c.rollup_property_id as string;
+        const rel = own.get(relId);
+        const targetDs = rel ? (configOf(rel).data_source_id as string) : null;
+        if (rel && kept.get(targetDs!)?.has(targetId)) continue;
+        // The same reason as the property it reads.
+        const cause = rel ? ctx.dataSources.get(targetDs!)?.dropped?.get(targetId) : dropped.get(relId);
+        dropped.set(p.id, { what: cause?.what ?? 'relation:target_missing', detail: `${p.id}:${rel ? targetId : relId}` });
+        own.delete(p.id);
+        changed = true;
       }
     }
   }
@@ -96,9 +119,11 @@ export type SchemaTransform = { phaseA: Schema; full: Schema; uidPrefix: string 
  * data source of the extract first. Reports: `name:normalized`/`name:empty`, `option:id_mapped`
  * (once per property), `schema:default` (each default the API could not give), `uid:prefix_changed`,
  * `relation:target_missing` (a relation outside the extract, and every rollup and formula reading
- * it), `rollup:unknown_function`, `property:button|verification|place`, `formula:unsupported`
- * (a token that names nothing ErNation keeps). Warnings name what preflight must stop on: a
- * unique-id prefix ErNation refuses, two properties with one cleaned name.
+ * it), `rollup:unknown_function`, `property:button|verification|unknown`, `formula:unsupported`
+ * (a token that names nothing ErNation keeps); a property that goes is reported for its reason
+ * (indexDataSources), and so is every formula that reads it. Warnings name what preflight must
+ * stop on: a unique-id prefix ErNation refuses, two properties or two options of one property with
+ * one cleaned name.
  */
 export function transformSchema(ds: NotionDataSource, ctx: TransformCtx): SchemaTransform {
   const index = ctx.dataSources.get(ds.id);
@@ -107,31 +132,20 @@ export function transformSchema(ds: NotionDataSource, ctx: TransformCtx): Schema
   const report = (kind: ReportItem['kind'], what: ReportKey, detail?: string) => ctx.report.add({ kind, object: db, what, ...(detail === undefined ? {} : { detail }) });
   const names = cleanedNames(ds);
   const warnings: string[] = [];
-  const byId = new Map(Object.values(ds.properties).map((p) => [p.id, p]));
-  /** The relation that made `propId` go (itself, or the relation of a rollup), if a relation did. */
-  const lostRelation = (propId: string): string | null => {
-    const p = byId.get(propId);
-    if (!p || index.props.has(propId)) return null;
-    if (p.type === 'relation') return p.id;
-    if (p.type === 'rollup') return (configOf(p).relation_property_id as string | undefined) ?? null;
-    return null;
+  /** Why a property of the extract goes (any data source; a token's property id in either URL encoding). */
+  const dropOf = (dsId: string, propId: string): Drop | undefined => {
+    const dropped = ctx.dataSources.get(dsId)?.dropped;
+    return dropped?.get(propId) ?? dropped?.get(safeDecode(propId)) ?? dropped?.get(encodeURIComponent(propId));
   };
 
   const properties: PropertyDef[] = [];
   let uidPrefix: string | null = null;
   for (const p of Object.values(ds.properties)) {
-    if (Object.hasOwn(UNSUPPORTED, p.type)) {
-      report('unsupported', UNSUPPORTED[p.type]!, p.id);
-      continue;
-    }
+    const drop = index.dropped?.get(p.id);
     const r = fromNotionPropertySchema(p);
-    if (!r.ok) {
-      if (r.code === 'unknown_rollup_function') report('unsupported', 'rollup:unknown_function', `${p.id}:${r.params.function}`);
-      continue;
-    }
-    if (!index.props.has(p.id)) {
-      if (r.def.type === 'relation') report('dropped', 'relation:target_missing', `${p.id}→${r.def.config.target}`);
-      else report('dropped', 'relation:target_missing', `${p.id}:${lostRelation(p.id) ?? (configOf(p).relation_property_id as string)}`);
+    if (drop || !r.ok || !index.props.has(p.id)) {
+      const why = drop ?? { what: 'property:unknown' as const, detail: `${p.id}:${p.type}` };
+      report(kindFor(why.what), why.what, why.detail);
       continue;
     }
     const named = names.get(p.id)!;
@@ -142,7 +156,7 @@ export function transformSchema(ds: NotionDataSource, ctx: TransformCtx): Schema
       case 'select':
       case 'multi_select':
       case 'status':
-        mapOptions(def, ctx, report);
+        mapOptions(def, ctx, report, warnings);
         if (def.type === 'status') report('mapped', 'schema:default', `${p.id}:status`);
         break;
       case 'number':
@@ -167,8 +181,11 @@ export function transformSchema(ds: NotionDataSource, ctx: TransformCtx): Schema
         else {
           // Kept without its expression, so the column and its Notion values stay for verify.
           def.config = { expression: '' };
-          const own = formulaTokens(source, ds.id).find((t) => t.dataSourceId === ds.id && lostRelation(t.propId) !== null);
-          if (own) report('dropped', 'relation:target_missing', `${p.id}:${lostRelation(own.propId)}`);
+          // The reason of the first property it reads that goes, else a name nothing has.
+          const read = formulaTokens(source, ds.id)
+            .map((t) => ({ t, why: dropOf(t.dataSourceId, t.propId) }))
+            .find((x) => x.why !== undefined);
+          if (read) report(kindFor(read.why!.what), read.why!.what, `${p.id}:${read.t.propId}`);
           else report('dropped', 'formula:unsupported', `${p.id}:unknown_property`);
         }
         break;
@@ -197,9 +214,15 @@ export function transformSchema(ds: NotionDataSource, ctx: TransformCtx): Schema
 }
 
 /** Option names cleaned and ids mapped (status groups and default too), every id recorded in `ctx.options`. */
-function mapOptions(def: PropertyDef & { config: { options: Option[] } }, ctx: TransformCtx, report: (kind: ReportItem['kind'], what: ReportKey, detail?: string) => void): void {
+function mapOptions(
+  def: PropertyDef & { config: { options: Option[] } },
+  ctx: TransformCtx,
+  report: (kind: ReportItem['kind'], what: ReportKey, detail?: string) => void,
+  warnings: string[],
+): void {
   let changed = false;
   let empty = 0;
+  const names = new Set<string>();
   const map = (id: string) => {
     const to = mapOptionId(id);
     ctx.options.set(id, to);
@@ -210,7 +233,11 @@ function mapOptions(def: PropertyDef & { config: { options: Option[] } }, ctx: T
     const name = cleanName(o.name);
     if (name === null) report('mapped', 'name:empty', `${def.id}:${o.id}`);
     else if (name !== o.name) report('mapped', 'name:normalized', `${def.id}:${o.id}`);
-    return { ...o, id: map(o.id), name: name ?? `Adsız ${++empty}` };
+    const kept = name ?? `Adsız ${++empty}`;
+    // Two options one name after cleaning: validateSchema refuses the property, so preflight stops.
+    if (names.has(kept)) warnings.push(`option_name_taken:${def.id}:${o.id}`);
+    names.add(kept);
+    return { ...o, id: map(o.id), name: kept };
   });
   if (def.type === 'status') def.config = { options, groups: def.config.groups.map((g) => ({ id: g.id, option_ids: g.option_ids.map(map) })), default: map(def.config.default) };
   else def.config = { options };

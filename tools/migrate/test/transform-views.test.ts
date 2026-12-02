@@ -3,7 +3,7 @@ import { indexDataSources, transformSchema } from '../src/transform/schema';
 import { fromMcpView, transformViews } from '../src/transform/views';
 import { mapOptionId } from '../src/transform/options';
 import { createTransformCtx, type TransformCtx } from '../src/transform/context';
-import { DB_TASKS, OPT, PROJECTS, TASKS } from './fixtures/notion-databases';
+import { DB_TASKS, OPT, PROJECTS, TASKS, USERS } from './fixtures/notion-databases';
 
 // Task 8: database views (F20) — REST view objects and the MCP inventory's view definitions →
 // Plan 5 FullViews, option ids mapped (F2), unsupported view types reported.
@@ -113,6 +113,45 @@ describe('transformViews', () => {
     const byGroup = { ...BOARD_REST, filter: null, configuration: { group_by: { property_id: 'st1', type: 'group', groups: [{ value: 'Complete', hidden: true }, { value: 'To-do' }, { value: 'In progress' }] } } };
     const [view] = transformViews([byGroup], 'rest', schema, ctx, DB_TASKS);
     expect(view).toMatchObject({ group_by: { property: 'st1', by: 'group' }, group_settings: { hidden: ['complete'], manual: ['complete', 'to_do', 'in_progress'] } });
+  });
+
+  it('people in a filter and in board group keys take their ErNation ids', () => {
+    const people = new Map([
+      [USERS.ayse, 'e0000000-0000-4000-8000-0000000000a1'],
+      [USERS.bora, 'e0000000-0000-4000-8000-0000000000b2'],
+    ]);
+    const { ctx, schema } = setup({ people });
+    const byPerson = {
+      object: 'view',
+      id: VIEW,
+      name: 'Kişiye göre',
+      type: 'board',
+      filter: { or: [{ property: 'pp1', people: { contains: USERS.ayse } }, { property: 'cby1', created_by: { contains: USERS.bora } }] },
+      sorts: [],
+      configuration: { group_by: { property_id: 'pp1', groups: [{ value: USERS.bora }, { value: USERS.ayse, hidden: true }, { value: null }] } },
+    };
+    const [view] = transformViews([byPerson], 'rest', schema, ctx, DB_TASKS);
+    expect(view).toMatchObject({
+      filter: {
+        or: [
+          { property: 'pp1', condition: 'contains', value: people.get(USERS.ayse) },
+          { property: 'cby1', condition: 'contains', value: people.get(USERS.bora) },
+        ],
+      },
+      group_by: { property: 'pp1' },
+      group_settings: { manual: [people.get(USERS.bora), people.get(USERS.ayse), ''], hidden: [people.get(USERS.ayse)] },
+    });
+  });
+
+  it('a board with no readable grouping and a calendar with no date are named view:unreadable', () => {
+    const { ctx, schema } = setup();
+    const board = { object: 'view', id: 'f5000000-0000-4000-8000-000000000005', name: 'Pano', type: 'board', filter: null, sorts: [] };
+    const cal = { object: 'view', id: 'f6000000-0000-4000-8000-000000000006', name: 'Takvim', type: 'calendar', filter: null, sorts: [], configuration: { calendar_by: { property_id: 'yok' } } };
+    expect(transformViews([board, cal], 'rest', schema, ctx, DB_TASKS).map((v) => v.type)).toEqual(['board', 'calendar']);
+    expect(reports(ctx, 'view:')).toEqual([
+      { kind: 'manual', object: DB_TASKS, what: 'view:unreadable', detail: 'f5000000-0000-4000-8000-000000000005:group_by' },
+      { kind: 'manual', object: DB_TASKS, what: 'view:unreadable', detail: 'f6000000-0000-4000-8000-000000000006:calendar_by' },
+    ]);
   });
 
   it('a form view is skipped and reported view:form', () => {

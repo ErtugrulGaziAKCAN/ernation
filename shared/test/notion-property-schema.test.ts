@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
-import { fromNotionPropertySchema } from '../src/notion';
+import { fromNotionPropertySchema, toNotionProperty } from '../src/notion';
+import { CTX, DB, DS, P, SCHEMA } from './fixtures/notion-objects';
 
 // Plan 8: a data source's property schema as Notion reads it → a PropertyDef with Notion's ids
 // and Plan 4's defaults for what the API does not give. Invented data.
@@ -70,6 +71,22 @@ describe('fromNotionPropertySchema', () => {
   });
 
   it('types ErNation does not take are refused by type', () => {
-    for (const type of ['button', 'verification', 'place', 'location']) expect(fromNotionPropertySchema({ id: 'x', name: 'X', type, [type]: {} })).toEqual({ ok: false, code: 'unsupported_property', params: { type } });
+    for (const type of ['button', 'verification', 'location']) expect(fromNotionPropertySchema({ id: 'x', name: 'X', type, [type]: {} })).toEqual({ ok: false, code: 'unsupported_property', params: { type } });
+  });
+
+  it('a place is kept', () => {
+    expect(fromNotionPropertySchema({ id: 'yer', name: 'Yer', type: 'place', place: {} })).toEqual({ ok: true, def: { id: 'yer', name: 'Yer', type: 'place', config: {} } });
+  });
+
+  it('round-trips with toNotionProperty: every type of the fixture schema comes back as it was', () => {
+    const pctx = { dataSourceOf: CTX.dataSourceOf, dbOf: (ds: string) => (ds === DS ? DB : ds), schema: SCHEMA, schemaOf: (db: string) => (db === DB ? SCHEMA : null) };
+    // Masked relations (target null) have no Notion schema to read back.
+    const props = SCHEMA.properties.filter((p) => p !== P.hidden_relation && p !== P.hidden_rollup);
+    for (const def of props) {
+      const notion = toNotionProperty(def, pctx);
+      expect(fromNotionPropertySchema(notion, { dbOf: pctx.dbOf }), def.name).toEqual({ ok: true, def });
+    }
+    // Without dbOf a relation's target is its data source.
+    expect(fromNotionPropertySchema(toNotionProperty(P.relation!, pctx))).toMatchObject({ ok: true, def: { config: { target: DS } } });
   });
 });

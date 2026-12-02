@@ -57,6 +57,10 @@ export type NotionView = {
 /** Views ErNation lacks (phase 2): kept as a table with the same filter and sorts. */
 const AS_TABLE: Record<string, ReportKey> = { timeline: 'view:timeline', map: 'view:map', feed: 'view:feed', dashboard: 'view:dashboard' };
 
+const OPTION_TYPES: ReadonlySet<string> = new Set(['select', 'multi_select', 'status']);
+/** Properties whose values and group keys are people (Notion user ids before the people map). */
+const PERSON_TYPES: ReadonlySet<string> = new Set(['people', 'created_by', 'last_edited_by']);
+
 const isObj = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null && !Array.isArray(v);
 const str = (v: unknown): string | null => (typeof v === 'string' ? v : null);
 
@@ -135,18 +139,29 @@ class Refs {
     const prop = this.prop(f.property);
     if (!prop) return f;
     const out: Record<string, unknown> = { ...f, property: prop.id };
-    if (prop.type === 'select' || prop.type === 'multi_select' || prop.type === 'status') {
+    const value = OPTION_TYPES.has(prop.type)
+      ? (v: string) => this.option(prop, v)?.name ?? v
+      : PERSON_TYPES.has(prop.type)
+        ? (v: string) => this.person(v)
+        : null;
+    if (value) {
       for (const [k, body] of Object.entries(f)) {
         if (k === 'property' || !isObj(body)) continue;
-        out[k] = Object.fromEntries(Object.entries(body).map(([cond, v]) => [cond, typeof v === 'string' ? (this.option(prop, v)?.name ?? v) : v]));
+        out[k] = Object.fromEntries(Object.entries(body).map(([cond, v]) => [cond, typeof v === 'string' ? value(v) : v]));
       }
     }
     return out;
   }
 
-  /** A group's key: an option's ErNation id, a status group's id, '' for the empty group, else the value as written. */
+  /** A Notion user's ErNation id (as a people value holds it); an unmapped one as written. */
+  person(id: string): string {
+    return this.ctx.people.get(id) ?? id;
+  }
+
+  /** A group's key: an option's ErNation id, a status group's id, a person's ErNation id, '' for the empty group, else the value as written. */
   groupKey(prop: PropertyDef, by: GroupSpec['type'], value: string | null): string {
     if (value === null) return '';
+    if (PERSON_TYPES.has(prop.type)) return this.person(value);
     if (prop.type === 'status' && by === 'group') {
       if ((STATUS_GROUPS as readonly string[]).includes(value)) return value;
       const folded = value.toLowerCase().replace(/[\s-]+/g, '');
@@ -173,6 +188,8 @@ class Refs {
     };
   }
 }
+
+const readableGroup = (v: NotionView, refs: Refs) => !!(v.configuration?.group_by && refs.prop(v.configuration.group_by.property_id));
 
 /** A deterministic view id for a database's default view (rerunning the transform gives the same record). */
 function defaultViewId(owner: string): string {
@@ -228,9 +245,21 @@ function viewInput(v: NotionView, type: FullView['type'], schema: Schema, refs: 
  * (`view:<type>`); a view that does not read is skipped (`view:unreadable` with its name and type).
  * `null` (no source had the views) → one default table view and one `view:unreadable`. At least
  * one view always comes back. A database in `inventory.templates` gets one `database:template`
- * and one `page:layout` report (parity §4.9).
+ * and one `page:layout` report (parity §4.9). People in filters and group keys are mapped through
+ * `ctx.people`. A board with no readable grouping or a calendar with no readable date property is
+ * kept with defaults and reported `view:unreadable` (`<view>:group_by`, `<view>:calendar_by`).
+ * `related`: the extract's schemas (database id → schema), so formulas that read other databases
+ * are typed as the DO types them. Chart settings and gallery card settings are not carried yet:
+ * the F20 confirmation decides their shape.
  */
-export function transformViews(views: object[] | null, source: 'rest' | 'mcp', schema: Schema, ctx: TransformCtx, owner: string): FullView[] {
+export function transformViews(
+  views: object[] | null,
+  source: 'rest' | 'mcp',
+  schema: Schema,
+  ctx: TransformCtx,
+  owner: string,
+  related: ReadonlyMap<string, Schema> = new Map(),
+): FullView[] {
   if (ctx.inventory?.templates.includes(owner)) {
     ctx.report.add({ kind: 'manual', object: owner, what: 'database:template' });
     ctx.report.add({ kind: 'manual', object: owner, what: 'page:layout' });
@@ -240,7 +269,8 @@ export function transformViews(views: object[] | null, source: 'rest' | 'mcp', s
     ctx.report.add({ kind: 'manual', object: owner, what: 'view:unreadable' });
     return [fallback()];
   }
-  const env = createTypeEnv(owner, new Map([[owner, schema]]));
+  // Formulas typed with the schemas they read through relations, as the DO types them.
+  const env = createTypeEnv(owner, new Map([...related, [owner, schema]]));
   const formulaTypes = new Map<string, FType>(schema.properties.filter((p) => p.type === 'formula').map((p) => [p.id, env.propType(owner, p)]));
   const refs = new Refs(schema, ctx);
   const out: FullView[] = [];
@@ -268,6 +298,12 @@ export function transformViews(views: object[] | null, source: 'rest' | 'mcp', s
       continue;
     }
     if (asTable) ctx.report.add({ kind: 'unsupported', object: owner, what: AS_TABLE[v.type]!, detail: v.id });
+    // A board without its grouping or a calendar without its date read as something the view
+    // shape did not carry (F20): kept with defaults, and named so the user can set it again.
+    if (type === 'board' && r.view.group_by === null && !readableGroup(v, refs)) ctx.report.add({ kind: 'manual', object: owner, what: 'view:unreadable', detail: `${v.id}:group_by` });
+    if (type === 'calendar' && !(v.configuration?.calendar_by && refs.prop(v.configuration.calendar_by.property_id))) {
+      ctx.report.add({ kind: 'manual', object: owner, what: 'view:unreadable', detail: `${v.id}:calendar_by` });
+    }
     out.push(r.view);
   }
   if (out.length === 0) out.push(fallback());

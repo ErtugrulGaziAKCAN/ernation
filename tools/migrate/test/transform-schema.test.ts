@@ -33,7 +33,7 @@ describe('transformSchema', () => {
     expect(types).toEqual({
       title: 'title', 'nt%3Ax': 'rich_text', 'pr%40c': 'number', sel1: 'select', ms1: 'multi_select', st1: 'status', cb1: 'checkbox', dt1: 'date', url1: 'url',
       em1: 'email', ph1: 'phone', pp1: 'people', fl1: 'files', rel1: 'relation', rel2: 'relation', ru1: 'rollup', fx1: 'formula', fx2: 'formula', uid1: 'unique_id',
-      ct1: 'created_time', cby1: 'created_by', et1: 'last_edited_time',
+      ct1: 'created_time', cby1: 'created_by', et1: 'last_edited_time', pl1: 'place',
     });
     expect(prop(full, 'pr%40c')!.config).toMatchObject({ format: 'euro' });
     expect(prop(full, 'st1')!.config).toMatchObject({
@@ -156,6 +156,43 @@ describe('transformSchema', () => {
     const { full } = transformSchema(src, ctx);
     expect(full.properties.map((p) => p.id)).toEqual(['title', 's1']);
     expect(items(ctx, 'rollup:unknown_function')).toEqual([{ kind: 'unsupported', object: 'd5000000-0000-4000-8000-000000000005', what: 'rollup:unknown_function', detail: 'm1:mode' }]);
+  });
+});
+
+describe('why a property goes (review minors 1, 4, 9)', () => {
+  const DB = 'd6000000-0000-4000-8000-000000000006';
+  const DS = 'e6000000-0000-4000-8000-000000000006';
+
+  it('a formula reading a rollup with an unknown function, and a rollup over a button, are reported for that reason', () => {
+    const src = ds(DS, DB, {
+      Self: { id: 's1', name: 'Self', type: 'relation', relation: { data_source_id: DS, type: 'single_property', single_property: {} } },
+      Mod: { id: 'm1', name: 'Mod', type: 'rollup', rollup: { relation_property_id: 's1', rollup_property_id: 'title', function: 'mode' } },
+      Onay: { id: 'b1', name: 'Onay', type: 'button', button: {} },
+      Onaylar: { id: 'r2', name: 'Onaylar', type: 'rollup', rollup: { relation_property_id: 's1', rollup_property_id: 'b1', function: 'count' } },
+      Kaç: { id: 'f1', name: 'Kaç', type: 'formula', formula: { expression: `{{notion:block_property:m1:${ZERO}:x}}` } },
+    });
+    const ctx = ctxFor([src]);
+    const { full } = transformSchema(src, ctx);
+    expect(full.properties.map((p) => p.id)).toEqual(['title', 's1', 'f1']);
+    expect(ctx.report.items().filter((i) => i.what !== 'schema:default')).toEqual([
+      { kind: 'unsupported', object: DB, what: 'rollup:unknown_function', detail: 'm1:mode' },
+      { kind: 'unsupported', object: DB, what: 'property:button', detail: 'b1' },
+      { kind: 'unsupported', object: DB, what: 'property:button', detail: 'r2:b1' },
+      { kind: 'unsupported', object: DB, what: 'rollup:unknown_function', detail: 'f1:m1' },
+    ]);
+  });
+
+  it('a property type ErNation does not know is skipped and reported property:unknown', () => {
+    const src = ds(DS, DB, { Yeni: { id: 'n1', name: 'Yeni', type: 'hologram', hologram: {} } });
+    const ctx = ctxFor([src]);
+    expect(transformSchema(src, ctx).full.properties.map((p) => p.id)).toEqual(['title']);
+    expect(items(ctx, 'property:unknown')).toEqual([{ kind: 'unsupported', object: DB, what: 'property:unknown', detail: 'n1:hologram' }]);
+  });
+
+  it('two options with one cleaned name are a warning for preflight', () => {
+    const src = ds(DS, DB, { Tür: { id: 't1', name: 'Tür', type: 'select', select: { options: [{ id: 'o1', name: 'Hata', color: 'red' }, { id: 'o2', name: 'Hata ', color: 'blue' }] } } });
+    const ctx = ctxFor([src]);
+    expect(transformSchema(src, ctx).warnings).toEqual(['option_name_taken:t1:o2']);
   });
 });
 

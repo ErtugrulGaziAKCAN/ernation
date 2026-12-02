@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { fromNotionPageValue } from '../src/notion';
+import { fromNotionPageValue, readRichText, type RichTextRefs } from '../src/notion';
 
 // Plan 8 F33: Notion's read shapes (a page object's property values and property items) → stored
 // values. Invented data; shapes as Notion-Version 2025-09-03 returns them.
@@ -113,5 +113,50 @@ describe('fromNotionPageValue', () => {
       ok: true,
       value: [{ type: 'link', href: 'https://figma.test/f', content: [{ type: 'text', text: 'figma.test/f', styles: {} }] }],
     });
+  });
+
+  it('a time with a named zone and no offset keeps that zone', () => {
+    expect(fromNotionPageValue({ id: 'd', type: 'date', date: { start: '2026-03-14T09:30:00.000', end: null, time_zone: 'Europe/Berlin' } })).toEqual({
+      ok: true,
+      value: { start: '2026-03-14T09:30', end: null, tz: 'Europe/Berlin' },
+    });
+    expect(fromNotionPageValue({ id: 'd', type: 'date', date: { start: '2026-03-14T09:30:00.000', end: null, time_zone: null } })).toEqual({
+      ok: true,
+      value: { start: '2026-03-14T09:30', end: null, tz: null },
+    });
+  });
+
+  it('a place reads as ErNation keeps it', () => {
+    expect(fromNotionPageValue({ id: 'pl', type: 'place', place: { lat: 41.0422, lon: 29.0083, name: 'Ofis', address: 'Beşiktaş', google_place_id: null } })).toEqual({
+      ok: true,
+      value: { name: 'Ofis', address: 'Beşiktaş', lat: 41.0422, lng: 29.0083 },
+    });
+    expect(fromNotionPageValue({ id: 'pl', type: 'place', place: null })).toEqual({ ok: true, value: null });
+  });
+
+  it('rich text references go through the reader\'s refs', () => {
+    const lost: string[] = [];
+    const refs: RichTextRefs = { user: (id) => (id === USER_A ? 'ern-a' : null), page: (id) => id === page(1), origin: 'https://ernation.test', tz: 'Europe/Istanbul', lost: (k, id) => lost.push(`${k}:${id}`) };
+    const rich = [
+      { type: 'mention', mention: { type: 'user', user: { object: 'user', id: USER_A } }, plain_text: '@Ada', href: null },
+      { type: 'mention', mention: { type: 'user', user: { object: 'user', id: USER_B } }, plain_text: '@Bora', href: null },
+      { type: 'mention', mention: { type: 'page', page: { id: page(2) } }, plain_text: 'Eski', href: null },
+      textObj('git', { text: { content: 'git', link: { url: `https://acme.notion.site/Sayfa-${page(1).replace(/-/g, '')}#${page(3).replace(/-/g, '')}` } } }),
+      { type: 'mention', mention: { type: 'date', date: { start: '2026-03-14T09:30:00.000+03:00', end: null } }, plain_text: 'March 14', href: null },
+    ];
+    expect(fromNotionPageValue({ id: 'n', type: 'rich_text', rich_text: rich }, undefined, { refs })).toEqual({
+      ok: true,
+      value: [
+        { type: 'mention', props: { kind: 'user', id: 'ern-a', date: '', label: 'Ada' }, content: undefined },
+        { type: 'text', text: '@Bora', styles: {} },
+        { type: 'text', text: 'Eski', styles: {} },
+        { type: 'link', href: `https://ernation.test/p/${page(1)}#b-${page(3)}`, content: [{ type: 'text', text: 'git', styles: {} }] },
+        { type: 'mention', props: { kind: 'date', id: '', date: '2026-03-14T09:30', label: '' }, content: undefined },
+      ],
+    });
+    expect(lost).toEqual([`user:${USER_B}`, `page:${page(2)}`]);
+    // Without refs every reference is kept as written.
+    expect(readRichText([rich[2]], { user: (id) => id, page: () => true, origin: null, tz: 'UTC' })).toEqual([{ type: 'mention', props: { kind: 'page', id: page(2), date: '', label: 'Eski' }, content: undefined }]);
+    expect(readRichText([textObj('x', { text: { content: 'x', link: { url: 'javascript:alert(1)' } } })], { user: () => null, page: () => false, origin: null, tz: 'UTC' })).toEqual([{ type: 'text', text: 'x', styles: {} }]);
   });
 });

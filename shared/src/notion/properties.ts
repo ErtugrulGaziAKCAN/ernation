@@ -305,21 +305,23 @@ function schemaConfig(type: PropertyType, c: Record<string, unknown>): PropertyD
  * A property of a data source as Notion reads it (`{ id, name, type, description, [type]: config }`)
  * → a PropertyDef with Notion's id and name as given (the import cleans names and maps option ids),
  * `phone_number` as `phone` (P4-R8), status groups by Notion's group names, a relation's target as
- * its **data source** id (the caller maps it to the database), and Plan 4's defaults for what the
+ * its **data source** id unless `ctx.dbOf` maps it, and Plan 4's defaults for what the
  * API does not give: number decimals and display, date format, relation and people limits, the
- * status default (the first to-do option). Notion's `place`, `button`, `verification` and any other
- * type ErNation has no property for → `unsupported_property`; a rollup function ErNation lacks →
- * `unknown_rollup_function`.
+ * status default (the first to-do option). With `ctx.dbOf` a relation's target is that data
+ * source's database (as fromNotionPropertyInput reads it). Notion's `button`, `verification` and
+ * any other type ErNation has no property for → `unsupported_property`; a rollup function ErNation
+ * lacks → `unknown_rollup_function`.
  */
-export function fromNotionPropertySchema(prop: unknown): PropertySchemaResult {
+export function fromNotionPropertySchema(prop: unknown, ctx: Pick<NotionPropertyInputCtx, 'dbOf'> = {}): PropertySchemaResult {
   try {
     if (!isObj(prop) || typeof prop.id !== 'string' || typeof prop.name !== 'string' || typeof prop.type !== 'string') return bad();
     const type = typeFromNotion(prop.type);
-    if (type === null || type === 'place' || prop.type === 'phone') return { ok: false, code: 'unsupported_property', params: { type: prop.type } };
+    if (type === null || prop.type === 'phone') return { ok: false, code: 'unsupported_property', params: { type: prop.type } };
     const raw = prop[prop.type];
     const config = schemaConfig(type, raw === undefined || raw === null ? {} : isObj(raw) ? raw : bad());
     if ('unknownFunction' in config) return { ok: false, code: 'unknown_rollup_function', params: { function: config.unknownFunction } };
     const def = { id: prop.id, name: prop.name, type, config } as PropertyDef;
+    if (def.type === 'relation' && ctx.dbOf) def.config = { ...def.config, target: ctx.dbOf(def.config.target) };
     if (typeof prop.description === 'string' && prop.description !== '') def.description = prop.description;
     return { ok: true, def };
   } catch (e) {

@@ -1,12 +1,7 @@
 // Formulas: Notion's expression tokens rewritten to ErNation's `prop("…")` (F13), and the strict
 // check every rewritten formula passes before any load (F14). A refusal names the database, the
 // property and the construct ErNation cannot run, never the formula's text.
-import { createTypeEnv, defaultRegistry, type Schema } from '@ernation/shared';
-import { check } from '@ernation/shared/src/formula/check';
-import { compileRegex, RegexUnsupported } from '@ernation/shared/src/formula/functions/regex-engine';
-import { REGEX_MAX_PATTERN, REGEX_MAX_PROGRAM, REGEX_MAX_REPEAT } from '@ernation/shared/src/formula/functions/regex';
-import { lex, SyntaxFail } from '@ernation/shared/src/formula/lexer';
-import { parse, type Node } from '@ernation/shared/src/formula/parser';
+import { strictFormulaCheck, type FormulaConstruct, type Schema, type StrictCheck } from '@ernation/shared';
 import type { TransformCtx } from './context';
 
 /** `{{notion:block_property:<propId>:<dataSourceId>:…}}`: the data source is all zeros for the formula's own. */
@@ -72,80 +67,13 @@ export function resolverFor(ctx: TransformCtx, ownDs: string): (dataSourceId: st
   };
 }
 
-export type FormulaConstruct = 'syntax' | 'unknown_function' | 'regex_unsupported' | 'chained_comparison' | 'unknown_property' | 'type' | 'too_complex';
-
-const COMPARISONS = new Set(['==', '!=', '<', '<=', '>', '>=']);
-/** Functions whose second argument is a pattern. */
-const REGEX_FUNCTIONS = new Set(['test', 'match', 'replace', 'replaceAll']);
-
-/** A syntax error at a comparison operator that follows an operand: `a < b < c` (no chaining, as in Notion's parser). */
-function chainedAt(src: string, at: number): boolean {
-  let toks;
-  try {
-    toks = lex(src);
-  } catch (e) {
-    if (e instanceof SyntaxFail) return false;
-    throw e;
-  }
-  const i = toks.findIndex((t) => t.start === at);
-  if (i <= 0) return false;
-  const t = toks[i]!;
-  const prev = toks[i - 1]!;
-  const operand = prev.k === 'num' || prev.k === 'str' || prev.k === 'ident' || (prev.k === 'op' && (prev.v === ')' || prev.v === ']'));
-  return t.k === 'op' && COMPARISONS.has(t.v) && operand;
-}
-
-/** The first literal pattern of a regex call that ErNation's engine refuses (back-references, lookaround, …). */
-function refusedPattern(node: Node): boolean {
-  const stack: Node[] = [node];
-  while (stack.length) {
-    const n = stack.pop()!;
-    if (n.k === 'call') {
-      const pattern = n.args[1];
-      if (REGEX_FUNCTIONS.has(n.name) && pattern?.k === 'str') {
-        if (pattern.v.length > REGEX_MAX_PATTERN) return true;
-        try {
-          compileRegex(pattern.v, { maxProgram: REGEX_MAX_PROGRAM, maxRepeat: REGEX_MAX_REPEAT }, () => {});
-        } catch (e) {
-          if (e instanceof RegexUnsupported) return true;
-          throw e;
-        }
-      }
-      stack.push(...n.args);
-    } else if (n.k === 'list') stack.push(...n.items);
-    else if (n.k === 'unary') stack.push(n.arg);
-    else if (n.k === 'binary') stack.push(n.left, n.right);
-    else if (n.k === 'cond') stack.push(n.test, n.then, n.else);
-  }
-  return false;
-}
-
 /**
- * The shared formula parser and type checker, strict (not the rename's lenient mode), plus a
- * compile of every literal regex pattern: what a formula would show as a cell error in ErNation is
- * refused here with its construct. `env`: the formula's database and every schema it may read
- * through relations (default: `schema` alone).
+ * The shared strict formula check (`strictFormulaCheck`): what a formula would show as a cell
+ * error in ErNation is refused here with its construct. `env`: the formula's database and every
+ * schema it may read through relations (default: `schema` alone).
  */
-export function checkFormula(
-  text: string,
-  schema: Schema,
-  env?: { db: string; schemas: ReadonlyMap<string, Schema> },
-): { ok: true } | { ok: false; construct: FormulaConstruct } {
-  const parsed = parse(text);
-  if (!parsed.ok) {
-    const { code, params } = parsed.error;
-    if (code === 'syntax' && params?.at !== undefined && chainedAt(text, params.at)) return { ok: false, construct: 'chained_comparison' };
-    return { ok: false, construct: code === 'too_complex' ? 'too_complex' : 'syntax' };
-  }
-  if (refusedPattern(parsed.node)) return { ok: false, construct: 'regex_unsupported' };
-  const db = env?.db ?? 'self';
-  const schemas = env?.schemas ?? new Map([[db, schema]]);
-  const checked = check(parsed.node, createTypeEnv(db, schemas), defaultRegistry);
-  if (checked.ok) return { ok: true };
-  const code = checked.error.code;
-  const construct: FormulaConstruct =
-    code === 'unknown_function' || code === 'unknown_property' || code === 'type' || code === 'too_complex' || code === 'regex_unsupported' ? code : 'syntax';
-  return { ok: false, construct };
+export function checkFormula(text: string, schema: Schema, env?: { db: string; schemas: ReadonlyMap<string, Schema> }): StrictCheck {
+  return strictFormulaCheck(text, env ?? { db: 'self', schemas: new Map([['self', schema]]) });
 }
 
 /**

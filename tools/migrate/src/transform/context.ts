@@ -1,7 +1,7 @@
 // What every transform reads (TransformCtx) and the Notion objects they take. The Notion types are
 // the subset the transforms read, as Notion-Version 2025-09-03 returns them; Task 7's
 // `src/notion/types.ts` (the extract's types) should take them over when it lands.
-import { ReportSink } from '../report-keys';
+import { ReportSink, type ReportKey } from '../report-keys';
 
 export type NotionUserRef = { object: 'user'; id: string; name?: string | null };
 
@@ -51,10 +51,15 @@ export type InventoryPart = {
   date_formats?: Record<string, string>;
 };
 
+/** Why a property is not kept: the report key and its detail. */
+export type Drop = { what: ReportKey; detail: string };
+
 export type DataSourceIndex = {
   databaseId: string;
   /** The properties ErNation keeps, by Notion id → cleaned name (formulas are rewritten with these). */
   props: Map<string, string>;
+  /** The properties that go, by Notion id → why (indexDataSources). */
+  dropped?: Map<string, Drop>;
 };
 
 export type TransformCtx = {
@@ -97,7 +102,7 @@ export class TransformError extends Error {
   constructor(
     readonly code: string,
     readonly object: string,
-    detail?: string,
+    readonly detail?: string,
   ) {
     super(`${code}: ${object}${detail ? ` (${detail})` : ''}`);
   }

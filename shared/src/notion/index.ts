@@ -38,3 +38,4 @@ export { fromNotionValue, MAX_INLINE_REFS, notionFile, notionUser, toNotionValue
 export { toNotionPage, type NotionRowInput, type PageMeta } from './page';
 export { fromNotionFilter, fromNotionSorts, MAX_NOTION_FILTER_DEPTH, toNotionFilter, toNotionSorts, type NotionFilterResult, type NotionSortsResult } from './filters';
 export { fromNotionPageValue, WORKSPACE_TZ, type PageValueResult, type ReadFile } from './page-values';
+export { keepRefs, mapNotionHref, mentionDate, notionColor, readRichText, safeHref, type NotionRichTextItem, type RichTextRefs } from './read-rich-text';

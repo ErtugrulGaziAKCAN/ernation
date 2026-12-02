@@ -8,12 +8,11 @@
 import { inlineText, zonedValue } from '../database/display';
 import { instantOf } from '../database/dates';
 import { charCount, isObj } from '../database/schema';
-import { MAX_TEXT_CHARS, type DateValue } from '../database/types';
+import { MAX_TEXT_CHARS, type DateValue, type PlaceValue } from '../database/types';
 import { dateKind, inlineChars, isTimeZone } from '../database/values';
-import type { InlineContent } from '../blocks/types';
 import { MAX_TITLE } from '../labels';
 import { uuidOf } from './ids';
-import { fromRichText } from './rich-text';
+import { keepRefs, readRichText, type RichTextRefs } from './read-rich-text';
 
 /** The workspace's zone when the reader names none (the Worker's DEFAULT_TZ). */
 export const WORKSPACE_TZ = 'Europe/Istanbul';
@@ -41,20 +40,6 @@ const bad = (): never => {
 /** Computed types: ErNation derives them; the extract keeps Notion's values for verify. */
 const COMPUTED = new Set(['formula', 'rollup']);
 
-/** One rich text object as read: an object ErNation cannot hold (a link preview, a template mention) keeps its text, and its link when it has one. */
-function readRichItem(raw: unknown): InlineContent {
-  const r = fromRichText([raw]);
-  if (r.ok) return r.inline[0]!;
-  if (!isObj(raw) || typeof raw.plain_text !== 'string') return bad();
-  const run = { type: 'text' as const, text: raw.plain_text, styles: {} };
-  return typeof raw.href === 'string' && raw.href !== '' ? { type: 'link', href: raw.href, content: [run] } : run;
-}
-
-function readRichText(list: unknown): InlineContent[] {
-  if (!Array.isArray(list)) return bad();
-  return list.map(readRichItem);
-}
-
 /** The values of a list property's items (`{ type, [type]: value }` each). */
 function itemValues(items: object[], type: string): unknown[] {
   return items.map((i) => (isObj(i) && i[type] !== undefined ? i[type] : bad()));
@@ -73,15 +58,15 @@ function readDate(v: unknown, tz: string): DateValue | null {
     if (end !== null && dateKind(end) !== 'date') bad();
     return { start, end, tz: null };
   }
+  const named = typeof v.time_zone === 'string' && isTimeZone(v.time_zone) ? v.time_zone : null;
   const ms = instantOf(start);
   if (ms === null) {
-    // A time without an offset is floating: read as written.
+    // A time without an offset is read as written: in its named zone, else floating.
     const wall = wallOf(start) ?? bad();
     const endWall = end === null ? null : wallOf(end) ?? bad();
     if (dateKind(wall) !== 'time' || (endWall !== null && dateKind(endWall) !== 'time')) bad();
-    return { start: wall, end: endWall, tz: null };
+    return { start: wall, end: endWall, tz: named };
   }
-  const named = typeof v.time_zone === 'string' && isTimeZone(v.time_zone) ? v.time_zone : null;
   // The written wall time is the workspace zone's at that instant: the offset is the zone's.
   const zone = named ?? (zonedValue(ms, tz).start === wallOf(start) ? tz : 'UTC');
   const endMs = end === null ? null : instantOf(end) ?? bad();
@@ -106,11 +91,25 @@ function text(v: unknown): string | null {
   return v;
 }
 
-function read(type: string, v: unknown, items: object[] | undefined, tz: string): unknown {
+/** Notion's place (`{ name, address, lat, lon }`) → a PlaceValue; nothing in it → null. */
+function readPlace(v: unknown): PlaceValue | null {
+  if (v === null) return null;
+  if (!isObj(v)) return bad();
+  const coord = (x: unknown) => (x === undefined || x === null ? null : typeof x === 'number' && Number.isFinite(x) ? x : bad());
+  const name = v.name === undefined || v.name === null ? '' : typeof v.name === 'string' ? v.name : bad();
+  const address = v.address === undefined || v.address === null ? '' : typeof v.address === 'string' ? v.address : bad();
+  if (charCount(name) > MAX_TEXT_CHARS || charCount(address) > MAX_TEXT_CHARS) throw new TooLong(MAX_TEXT_CHARS);
+  const out = { name, address, lat: coord(v.lat), lng: coord(v.lon ?? v.lng) };
+  return out.name === '' && out.address === '' && out.lat === null && out.lng === null ? null : out;
+}
+
+function read(type: string, v: unknown, items: object[] | undefined, tz: string, refs: RichTextRefs): unknown {
   switch (type) {
     case 'title':
     case 'rich_text': {
-      const inline = readRichText(items ? itemValues(items, type) : v);
+      const list = items ? itemValues(items, type) : v;
+      if (!Array.isArray(list)) return bad();
+      const inline = readRichText(list, refs);
       const max = type === 'title' ? MAX_TITLE : MAX_TEXT_CHARS;
       if (inlineChars(inline) > max) throw new TooLong(max);
       if (type === 'title') return inlineText(inline);
@@ -150,6 +149,8 @@ function read(type: string, v: unknown, items: object[] | undefined, tz: string)
     case 'created_by':
     case 'last_edited_by':
       return userId(v);
+    case 'place':
+      return readPlace(v);
     default:
       return bad();
   }
@@ -158,21 +159,24 @@ function read(type: string, v: unknown, items: object[] | undefined, tz: string)
 /**
  * A property value of a page object as read (`{ id, type, [type]: value }`; with `item`, the
  * property's items, which replace a title, rich text, people or relation list of more than 25)
- * → its stored shape: title as text, rich text as inline content (no 100-object cap), options by
+ * → its stored shape: title as text, rich text as inline content (no 100-object cap; mentions and
+ * links through `opts.refs`, readRichText, default keepRefs), options by
  * Notion's option id, people and relations as ids, files as ReadFile, dates as stored date values,
- * unique_id as its number, timestamps as epoch ms and their authors as user ids. Formula and rollup
+ * unique_id as its number, timestamps as epoch ms and their authors as user ids, a place as a
+ * PlaceValue. Formula and rollup
  * are `property_read_only` (ErNation computes them); a type ErNation has no value for is
  * `unsupported_property`; text over ErNation's limit (MAX_TEXT_CHARS, a title MAX_TITLE) is
  * `text_too_long`, never cut. `opts.tz`: the workspace zone (WORKSPACE_TZ).
  */
-export function fromNotionPageValue(prop: object, item?: object[], opts: { tz?: string } = {}): PageValueResult {
+export function fromNotionPageValue(prop: object, item?: object[], opts: { tz?: string; refs?: RichTextRefs } = {}): PageValueResult {
   if (!isObj(prop) || typeof prop.type !== 'string') return { ok: false, code: 'invalid_property_value' };
   const type = prop.type;
   const name = typeof prop.id === 'string' ? prop.id : type;
   if (COMPUTED.has(type)) return { ok: false, code: 'property_read_only', params: { property: name } };
   if (!KNOWN.has(type)) return { ok: false, code: 'unsupported_property', params: { type } };
   try {
-    return { ok: true, value: read(type, prop[type] ?? null, item, opts.tz ?? WORKSPACE_TZ) };
+    const tz = opts.tz ?? WORKSPACE_TZ;
+    return { ok: true, value: read(type, prop[type] ?? null, item, tz, opts.refs ?? keepRefs(tz)) };
   } catch (e) {
     if (e instanceof TooLong) return { ok: false, code: 'text_too_long', params: { property: name, max: e.max } };
     if (e instanceof Invalid) return { ok: false, code: 'invalid_property_value', params: { property: name } };
@@ -182,5 +186,5 @@ export function fromNotionPageValue(prop: object, item?: object[], opts: { tz?: 
 
 const KNOWN: ReadonlySet<string> = new Set([
   'title', 'rich_text', 'number', 'checkbox', 'select', 'status', 'multi_select', 'date', 'people', 'relation', 'files', 'url',
-  'email', 'phone_number', 'unique_id', 'created_time', 'last_edited_time', 'created_by', 'last_edited_by',
+  'email', 'phone_number', 'unique_id', 'created_time', 'last_edited_time', 'created_by', 'last_edited_by', 'place',
 ]);

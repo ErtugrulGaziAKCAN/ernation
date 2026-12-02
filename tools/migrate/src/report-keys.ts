@@ -41,6 +41,8 @@ export const REPORT_KEYS = {
   'property:verification': 'phase2',
   'property:place': 'phase2',
   'rollup:unknown_function': 'phase2',
+  /** A property type Notion added that ErNation does not know (P8-R64 minor 4). */
+  'property:unknown': 'phase2',
   'code:language': 'phase2',
   // Carried in another form (informational).
   'name:normalized': 'mapped',
@@ -81,6 +83,12 @@ const KINDS: Record<ReportClass, readonly ReportItem['kind'][]> = {
   mapped: ['mapped'],
   dropped: ['dropped'],
 };
+
+/** The kind an item of `what` takes by default: its class's own (`mapped`, `dropped`), else `unsupported`. */
+export function kindFor(what: ReportKey): ReportItem['kind'] {
+  const cls = REPORT_KEYS[what];
+  return cls === 'mapped' ? 'mapped' : cls === 'dropped' ? 'dropped' : 'unsupported';
+}
 
 export class ReportRefused extends Error {}
 

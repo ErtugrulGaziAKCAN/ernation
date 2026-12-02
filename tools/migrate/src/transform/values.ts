@@ -4,7 +4,7 @@
 // load swaps in the uploaded file. Computed values and page columns are not written: ErNation
 // derives them (the extract keeps Notion's for verify).
 import { createHash } from 'node:crypto';
-import { fromNotionPageValue, READ_ONLY_TYPES, type ReadFile, type Schema } from '@ernation/shared';
+import { fromNotionPageValue, inlineText, MAX_TITLE, readRichText, READ_ONLY_TYPES, type ReadFile, type RichTextRefs, type Schema } from '@ernation/shared';
 import { personOf, TransformError, type NotionPage, type TransformCtx } from './context';
 import { mapOptionId } from './options';
 
@@ -14,11 +14,33 @@ export const sourceKey = (url: string): string => createHash('sha256').update(ur
 const optionOf = (ctx: TransformCtx, id: string) => ctx.options.get(id) ?? mapOptionId(id);
 
 /**
+ * How rich text in a value of `object` (a row) reads references, as page bodies do (P8-R64): user
+ * mentions through `ctx.people`, page mentions and Notion links only to pages in the extract
+ * (`${origin}/p/<id>`); every other one keeps its text and is reported `mention:unmigrated`.
+ */
+export function richTextRefs(ctx: TransformCtx, object: string): RichTextRefs {
+  return {
+    user: (id) => ctx.people.get(id) ?? null,
+    page: (id) => ctx.migrated.has(id),
+    origin: ctx.origin,
+    tz: ctx.tz,
+    lost: (_kind, id) => ctx.report.add({ kind: 'dropped', object, what: 'mention:unmigrated', detail: id }),
+  };
+}
+
+/** A title over MAX_TITLE: its text cut at the limit (the row keeps a title). */
+function cutTitle(raw: Record<string, unknown>, items: object[] | undefined, refs: RichTextRefs): string {
+  const list = items ? items.map((i) => (i as Record<string, unknown>).title) : raw.title;
+  return Array.from(inlineText(readRichText(list, refs)).trim()).slice(0, MAX_TITLE).join('');
+}
+
+/**
  * A row's property values, keyed by property id, for the properties `schema` keeps: `title` holds
  * the row title (the page's title column); an empty value is left out. `items`: property id → its
- * property items (a list Notion cut at 25). A relation id outside the extract is dropped and
- * reported `relation:target_missing`; a text over ErNation's limit is left out and reported
- * `text:too_long` (preflight counts them first).
+ * property items (a list Notion cut at 25). Rich text reads references as page bodies do
+ * (richTextRefs). A relation id outside the extract is dropped and reported
+ * `relation:target_missing`; a text over ErNation's limit is left out and reported `text:too_long`
+ * (preflight counts them first); a title over it is cut and reported `content:cut`.
  */
 export function transformValues(row: NotionPage, schema: Schema, ctx: TransformCtx, items: Record<string, object[]> = {}): Record<string, unknown> {
   const props = new Map(schema.properties.map((p) => [p.id, p]));
@@ -26,8 +48,14 @@ export function transformValues(row: NotionPage, schema: Schema, ctx: TransformC
   for (const raw of Object.values(row.properties)) {
     const prop = props.get(raw.id);
     if (!prop || READ_ONLY_TYPES.has(prop.type)) continue;
-    const r = fromNotionPageValue(raw, items[raw.id], { tz: ctx.tz });
+    const refs = richTextRefs(ctx, row.id);
+    const r = fromNotionPageValue(raw, items[raw.id], { tz: ctx.tz, refs });
     if (!r.ok) {
+      if (r.code === 'text_too_long' && prop.type === 'title') {
+        out.title = cutTitle(raw, items[raw.id], refs);
+        ctx.report.add({ kind: 'dropped', object: row.id, what: 'content:cut', detail: prop.id });
+        continue;
+      }
       if (r.code === 'text_too_long') {
         ctx.report.add({ kind: 'dropped', object: row.id, what: 'text:too_long', detail: prop.id });
         continue;
@@ -97,4 +125,30 @@ export function rowMeta(page: NotionPage, ctx: TransformCtx): RowMeta {
     locked,
     unique_num: num?.ok && typeof num.value === 'number' ? num.value : null,
   };
+}
+
+export type RowResult = { id: string; values: Record<string, unknown>; meta: RowMeta };
+
+/**
+ * Every row of a database through transformValues and rowMeta, collecting each row that fails
+ * (an unmapped person, an unreadable value) instead of stopping at the first: preflight lists them
+ * all, then stops (P8-R64). `items`: row id → property id → property items.
+ */
+export function transformRows(
+  rows: NotionPage[],
+  schema: Schema,
+  ctx: TransformCtx,
+  items: Record<string, Record<string, object[]>> = {},
+): { rows: RowResult[]; errors: TransformError[] } {
+  const out: RowResult[] = [];
+  const errors: TransformError[] = [];
+  for (const row of rows) {
+    try {
+      out.push({ id: row.id, values: transformValues(row, schema, ctx, items[row.id]), meta: rowMeta(row, ctx) });
+    } catch (e) {
+      if (!(e instanceof TransformError)) throw e;
+      errors.push(e);
+    }
+  }
+  return { rows: out, errors };
 }

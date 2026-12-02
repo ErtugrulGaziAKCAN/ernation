@@ -3,9 +3,9 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
-import { buildPeople, readPeopleOverrides } from '../src/transform/people';
+import { buildPeople, readPeopleOverrides, referencedUsers } from '../src/transform/people';
 import { indexDataSources, transformSchema } from '../src/transform/schema';
-import { rowMeta, transformValues } from '../src/transform/values';
+import { rowMeta, transformRows, transformValues } from '../src/transform/values';
 import { mapOptionId } from '../src/transform/options';
 import { createTransformCtx, TransformError, type TransformCtx } from '../src/transform/context';
 import { DB_TASKS, HOSTED_URL, MIGRATED_PROJECT, NOTION_USERS, OPT, PROJECTS, RELATION_ITEMS, ROW, ROW_ID, TASKS, UNMIGRATED_PAGE, USERS } from './fixtures/notion-databases';
@@ -93,7 +93,7 @@ describe('transformValues', () => {
     const { ctx, schema } = setup();
     const values = transformValues(ROW, schema, ctx);
     for (const id of ['ru1', 'fx1', 'fx2', 'uid1', 'ct1', 'cby1', 'et1', 'btn1']) expect(values, id).not.toHaveProperty(id);
-    expect(Object.keys(values).sort()).toEqual(['cb1', 'dt1', 'em1', 'fl1', 'ms1', 'nt%3Ax', 'ph1', 'pp1', 'pr%40c', 'rel1', 'rel2', 'sel1', 'st1', 'title', 'url1'].sort());
+    expect(Object.keys(values).sort()).toEqual(['cb1', 'dt1', 'em1', 'fl1', 'ms1', 'nt%3Ax', 'ph1', 'pl1', 'pp1', 'pr%40c', 'rel1', 'rel2', 'sel1', 'st1', 'title', 'url1'].sort());
     expect(values.title).toBe('Menüyü bitir');
     expect(values.dt1).toEqual({ start: '2026-03-14T09:30', end: null, tz: 'Europe/Istanbul' });
   });
@@ -147,5 +147,91 @@ describe('rowMeta', () => {
     expect(rowMeta(ROW, ctx).locked).toBe(false);
     rowMeta({ ...ROW, id: 'c1000000-0000-4000-8000-000000000002' }, ctx);
     expect(ctx.report.items().filter((i) => i.what === 'lock:unknown')).toEqual([{ kind: 'unsupported', object: DB_TASKS, what: 'lock:unknown' }]);
+  });
+});
+
+describe('people the user list leaves out (P8-R64)', () => {
+  const GUEST = 'a5000000-0000-4000-8000-000000000005';
+  const FRIEND = 'a6000000-0000-4000-8000-000000000006';
+  const NOTE_ID = 'a7000000-0000-4000-8000-000000000007';
+  const mention = (id: string, name: string) => ({ type: 'mention', mention: { type: 'user', user: { object: 'user', id } }, plain_text: `@${name}`, href: null });
+
+  it('every user id seen in the data gets a placeholder, and rowMeta maps a departed editor without seeding', () => {
+    const row = { ...ROW, properties: { ...ROW.properties, Notlar: { id: 'nt%3Ax', type: 'rich_text', rich_text: [mention(GUEST, 'Misafir')] } } };
+    const seen = referencedUsers(row);
+    expect([...seen.keys()].sort()).toEqual([USERS.ayse, USERS.bora, USERS.bot, USERS.gone, GUEST].sort());
+    const records = buildPeople(NOTION_USERS, { map: {}, placeholders: [] }, seen);
+    const byId = (a: { notion_id: string }, b: { notion_id: string }) => (a.notion_id < b.notion_id ? -1 : 1);
+    expect(records.filter((r) => r.notion_id === USERS.gone || r.notion_id === GUEST).sort(byId)).toEqual([
+      { notion_id: USERS.gone, email: null, name: 'Adsız', avatar_url: null, bot: false, accept_placeholder: true },
+      { notion_id: GUEST, email: null, name: 'Adsız', avatar_url: null, bot: false, accept_placeholder: true },
+    ]);
+    // Task 2 answers each record with an ErNation id; the people map is built from that.
+    const people = new Map(records.map((r, i) => [r.notion_id, `e1000000-0000-4000-8000-${String(i).padStart(12, '0')}`]));
+    const ctx = createTransformCtx({ origin: 'https://ernation.test', people, migrated: new Set([ROW_ID, MIGRATED_PROJECT]) });
+    indexDataSources([TASKS, PROJECTS], ctx);
+    expect(rowMeta(row, ctx).edited_by).toBe(people.get(USERS.gone));
+    const schema = transformSchema(TASKS, ctx).full;
+    expect(transformValues(row, schema, ctx)['nt%3Ax']).toEqual([{ type: 'mention', props: { kind: 'user', id: people.get(GUEST), date: '', label: 'Misafir' }, content: undefined }]);
+  });
+
+  it('a seen name is kept, and a people.json placeholder or mapping always applies', () => {
+    const seen = referencedUsers([{ object: 'user', id: GUEST, name: 'Misafir Kişi' }]);
+    const records = buildPeople(NOTION_USERS.slice(0, 1), { map: { [FRIEND]: ERN.bora }, placeholders: [NOTE_ID] }, seen);
+    expect(records.slice(1)).toEqual([
+      { notion_id: GUEST, email: null, name: 'Misafir Kişi', avatar_url: null, bot: false, accept_placeholder: true },
+      { notion_id: NOTE_ID, email: null, name: 'Adsız', avatar_url: null, bot: false, accept_placeholder: true },
+      { notion_id: FRIEND, email: null, name: 'Adsız', avatar_url: null, bot: false, user_id: ERN.bora },
+    ]);
+  });
+
+  it('transformRows lists every row that fails before stopping', () => {
+    const { ctx, schema } = setup();
+    const STRANGER = 'a8000000-0000-4000-8000-000000000008';
+    const bad = (n: number) => ({ ...ROW, id: `c1000000-0000-4000-8000-00000000010${n}`, last_edited_by: { object: 'user' as const, id: STRANGER } });
+    const { rows, errors } = transformRows([ROW, bad(1), bad(2)], schema, ctx);
+    expect(rows.map((r) => r.id)).toEqual([ROW_ID]);
+    expect(errors.map((e) => [e.code, e.object, e.detail])).toEqual([
+      ['person_unmapped', bad(1).id, STRANGER],
+      ['person_unmapped', bad(2).id, STRANGER],
+    ]);
+  });
+});
+
+describe('rich text cells read references as page bodies do (P8-R64)', () => {
+  it('user and page mentions are mapped or reported mention:unmigrated, and Notion links point at ErNation', () => {
+    const { ctx, schema } = setup();
+    const t = (content: string, url: string | null = null) => ({ type: 'text', text: { content, link: url ? { url } : null }, plain_text: content, href: url });
+    const rich = [
+      { type: 'mention', mention: { type: 'user', user: { object: 'user', id: USERS.bora } }, plain_text: '@Bora', href: null },
+      { type: 'mention', mention: { type: 'page', page: { id: MIGRATED_PROJECT } }, plain_text: 'Proje', href: `https://www.notion.so/${MIGRATED_PROJECT.replace(/-/g, '')}` },
+      { type: 'mention', mention: { type: 'page', page: { id: UNMIGRATED_PAGE } }, plain_text: 'Eski sayfa', href: null },
+      t('bağlantı', `https://www.notion.so/Proje-${MIGRATED_PROJECT.replace(/-/g, '')}`),
+    ];
+    const row = { ...ROW, properties: { ...ROW.properties, Notlar: { id: 'nt%3Ax', type: 'rich_text', rich_text: rich } } };
+    expect(transformValues(row, schema, ctx)['nt%3Ax']).toEqual([
+      { type: 'mention', props: { kind: 'user', id: ERN.bora, date: '', label: 'Bora' }, content: undefined },
+      { type: 'mention', props: { kind: 'page', id: MIGRATED_PROJECT, date: '', label: 'Proje' }, content: undefined },
+      { type: 'text', text: 'Eski sayfa', styles: {} },
+      { type: 'link', href: `https://ernation.test/p/${MIGRATED_PROJECT}`, content: [{ type: 'text', text: 'bağlantı', styles: {} }] },
+    ]);
+    expect(ctx.report.items().filter((i) => i.what === 'mention:unmigrated')).toEqual([{ kind: 'dropped', object: ROW_ID, what: 'mention:unmigrated', detail: UNMIGRATED_PAGE }]);
+  });
+
+  it('a title over 2,000 characters is cut and reported content:cut', () => {
+    const { ctx, schema } = setup();
+    const long = [{ type: 'text', text: { content: 'a'.repeat(2000), link: null }, plain_text: 'a'.repeat(2000) }, { type: 'text', text: { content: 'b'.repeat(500), link: null }, plain_text: 'b'.repeat(500) }];
+    const row = { ...ROW, properties: { ...ROW.properties, Ad: { id: 'title', type: 'title', title: long } } };
+    expect(transformValues(row, schema, ctx).title).toBe('a'.repeat(2000));
+    expect(ctx.report.items().filter((i) => i.what === 'content:cut')).toEqual([{ kind: 'dropped', object: ROW_ID, what: 'content:cut', detail: 'title' }]);
+  });
+});
+
+describe('place (P8-R64)', () => {
+  it('a place value is kept as ErNation\'s place', () => {
+    const { ctx, schema } = setup();
+    expect(schema.properties.find((p) => p.id === 'pl1')).toEqual({ id: 'pl1', name: 'Konum', type: 'place', config: {} });
+    expect(transformValues(ROW, schema, ctx).pl1).toEqual({ name: 'Ofis', address: 'Beşiktaş, İstanbul', lat: 41.0422, lng: 29.0083 });
+    expect(ctx.report.items().some((i) => i.what === 'property:place')).toBe(false);
   });
 });
