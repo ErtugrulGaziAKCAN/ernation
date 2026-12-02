@@ -336,6 +336,16 @@ export const tr = {
     rejected: (name: string) => `${name} için gelen istek reddedildi.`,
     rejectTitle: 'İstek reddedilsin mi?',
     rejectText: (name: string, email: string) => `${name} (${email}) için oluşturulan hesap silinir. Kişi isterse yeniden istek gönderebilir.`,
+    rejectClaimText: (name: string, email: string) =>
+      `${name} (${email}) isteği reddedilir. Notion’dan gelen kişi kaydı silinmez; içerikteki adıyla hesapsız kalır.`,
+    claimsImported: 'Taşımadan gelen kişiyi üstlenir',
+    // Taşımadan gelen kişiler (Notion içe aktarması)
+    importedPeople: 'Taşımadan gelen kişiler',
+    importedPeopleHint:
+      'Notion’dan taşınan içerikte adı geçen, henüz hesabı olmayan kişiler. Davet ettiğiniz kişi aynı e-postayla katılınca bu kaydı üstlenir; içerikteki adı onunla kalır.',
+    inviteImported: 'Davet et',
+    inviteImportedOf: (name: string) => `Davet et: ${name}`,
+    noImportedEmail: 'E-postası yok',
     pendingRequests: (n: number) => `${n} bekleyen katılma isteği`,
     noMembers: 'Bu aramayla eşleşen kimse yok.',
     noGuests: 'Misafir yok.',

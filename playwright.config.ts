@@ -50,7 +50,7 @@ export default defineConfig({
     { name: 'polish', testMatch: /polish.*\.spec\.ts/, dependencies: ['signup'], use: { ...devices['Desktop Chrome'], viewport: { width: 1280, height: 800 } } },
     // api-*.spec.ts (plan 7): access token capabilities, the /v1 door; a leaf off 'signup'.
     { name: 'api', testMatch: /\/api-[^/]*\.spec\.ts$/, dependencies: ['signup'], use: { ...devices['Desktop Chrome'], viewport: { width: 1280, height: 800 } } },
-    // import-*.spec.ts (plan 8): the Notion import's lock on imported content and its settings; a leaf off 'signup'.
+    // import-*.spec.ts (plan 8): the Notion import's lock and settings (Task 1) and its people (Task 2: placeholders, "Davet et", claiming); a leaf off 'signup'.
     { name: 'import', testMatch: /\/import-[^/]*\.spec\.ts$/, dependencies: ['signup'], use: { ...devices['Desktop Chrome'], viewport: { width: 1280, height: 800 } } },
   ],
   webServer: {

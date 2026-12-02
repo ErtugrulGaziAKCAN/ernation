@@ -13,7 +13,9 @@ import type { AppEnv } from '../env';
 //                           grants of live pages they can see (R19).
 //   GET /api/users/manage   owner and membership admins: every account (the
 //                           disabled ones too) and, for guests, the pages
-//                           shared with them that the caller can also see.
+//                           shared with them that the caller can also see;
+//                           for the owner also `placeholders`, the people of
+//                           the Notion import without an account (import/users.ts).
 //   PATCH /api/users/:id    role / disabled (owner; a membership admin only
 //                           member↔guest and disabling non-owners; the last
 //                           owner stays), and the caller's own name, avatar
@@ -66,21 +68,29 @@ const isAdmin = (role: Role) => role === 'owner' || role === 'membership_admin';
 users.get('/manage', async (c) => {
   const me = await requireUser(c);
   if (!isAdmin(me.role)) fail(403, 'forbidden');
+  const emails = hasCapability(me, 'read_user_email');
+  // The owner's "Taşımadan gelen kişiler": placeholders, with the real email each waits for (only
+  // with read_user_email, P7-R51), for "Davet et".
+  const placeholders = me.role === 'owner'
+    ? `(SELECT json_group_array(json_object('id', p.id, 'name', p.name,${emails ? ` 'claim_email', p.claim_email,` : ''} 'role', p.role) ORDER BY p.name, p.id)
+        FROM users p WHERE p.placeholder = 1)`
+    : 'NULL';
   // A guest's pages: the roots of the c: ACLs holding their person grant,
   // listed only when the caller can see that ACL too (Review Focus 1).
   const row = await c.env.DB.prepare(
     `WITH mine AS MATERIALIZED (${myAclsSql('?1')})
-     SELECT json_group_array(json_object('id', u.id, 'name', u.name,${hasCapability(me, 'read_user_email') ? ` 'email', u.email,` : ''} 'role', u.role, 'avatar', u.avatar,
+     SELECT ${placeholders} AS placeholders, (SELECT json_group_array(json_object('id', u.id, 'name', u.name,${emails ? ` 'email', u.email,` : ''} 'role', u.role, 'avatar', u.avatar,
          'disabled', json(CASE WHEN u.disabled_at IS NULL THEN 'false' ELSE 'true' END),
          'pages', json(CASE WHEN u.role = 'guest' THEN (
            SELECT json_group_array(json_object('id', p.id, 'title', p.title, 'icon', p.icon, 'level', g.level) ORDER BY p.title, p.id)
            FROM acl_grants g JOIN pages p ON substr(g.acl_id, 1, 2) = 'c:' AND p.id = substr(g.acl_id, 3) AND p.acl_id = g.acl_id
            WHERE g.principal = 'u:' || u.id AND g.level <> 'none' AND p.trashed_at IS NULL
              AND g.acl_id IN (SELECT acl_id FROM mine)) ELSE '[]' END))
-       ORDER BY u.disabled_at IS NOT NULL, u.name, u.id) AS users
-     FROM users u WHERE u.status = 'active'`,
-  ).bind(me.id).first<{ users: string }>();
-  return c.body(`{"users":${row?.users ?? '[]'}}`, 200, JSON_TYPE);
+       ORDER BY u.disabled_at IS NOT NULL, u.name, u.id)
+     FROM users u WHERE u.status = 'active' AND u.placeholder = 0) AS users`,
+  ).bind(me.id).first<{ users: string; placeholders: string | null }>();
+  const extra = row?.placeholders ? `,"placeholders":${row.placeholders}` : '';
+  return c.body(`{"users":${row?.users ?? '[]'}${extra}}`, 200, JSON_TYPE);
 });
 
 /** Small body: a name, an avatar and the preferences (stored prefs stay ≤ 1 KB). */
@@ -135,7 +145,7 @@ function parsePrefs(v: unknown): string {
   return JSON.stringify(out);
 }
 
-type Target = { id: string; role: Role; disabled_at: number | null; status: string; owners: number };
+type Target = { id: string; role: Role; disabled_at: number | null; status: string; placeholder: number; owners: number };
 
 users.patch('/:id', async (c) => {
   requireJson(c);
@@ -166,9 +176,10 @@ users.patch('/:id', async (c) => {
   let target: Target | null = null;
   if (admin) {
     target = await db.prepare(
-      `SELECT id, role, disabled_at, status, (SELECT COUNT(*) FROM users WHERE role = 'owner' AND disabled_at IS NULL) AS owners FROM users WHERE id = ?`,
+      `SELECT id, role, disabled_at, status, placeholder, (SELECT COUNT(*) FROM users WHERE role = 'owner' AND disabled_at IS NULL) AS owners FROM users WHERE id = ?`,
     ).bind(id).first<Target>();
-    if (!target) fail(404, 'person_not_found');
+    // A placeholder is no account: it is enabled or given a role only by being claimed (import/users.ts).
+    if (!target || target.placeholder) fail(404, 'person_not_found');
     if (target.status === 'pending') fail(409, 'account_pending_approval');
     if (me.role === 'membership_admin') {
       const plain = (r: Role) => r === 'member' || r === 'guest';

@@ -5,6 +5,7 @@ import { fail, jsonBody, requireJson, ROLES, type Role } from '../auth/http';
 import { isAgent, requireUser, type AuthUser } from '../auth/session';
 import { bumpSeq, changeRows } from '../changes';
 import type { AppEnv } from '../env';
+import { REVERT_SQL, revertClaim } from '../import/users';
 
 // Sign-up requests (spec §7), mounted at /api/signups. A person who signed up
 // by themselves is a 'pending' guest account until the owner or a membership
@@ -13,7 +14,9 @@ import type { AppEnv } from '../env';
 //   POST /:id/approve     {role}: the account becomes active with that role (a
 //                         member or membership admin joins the default
 //                         teamspaces); the same session keeps working.
-//   POST /:id/reject      the account and its sessions are deleted.
+//   POST /:id/reject      the account and its sessions are deleted; a request that
+//                         claimed a placeholder of the Notion import (`source` set)
+//                         turns back into that placeholder instead (import/users.ts).
 // Admins only, with a web session (an agent never decides who gets in, R12).
 // A membership admin may grant only member or guest.
 
@@ -39,7 +42,9 @@ async function requireAdmin(c: Parameters<typeof requireUser>[0]): Promise<AuthU
 signups.get('/', async (c) => {
   await requireAdmin(c);
   const row = await c.env.DB.prepare(
-    `SELECT json_group_array(json_object('id', id, 'email', email, 'name', name, 'via', signup_via, 'created_at', created_at)
+    // `claimed`: the request took over a person of the Notion import (its row came from the import).
+    `SELECT json_group_array(json_object('id', id, 'email', email, 'name', name, 'via', signup_via, 'created_at', created_at,
+         'claimed', json(CASE WHEN source IS NULL THEN 'false' ELSE 'true' END))
        ORDER BY created_at DESC, id) AS signups
      FROM users WHERE status = 'pending'`,
   ).first<{ signups: string }>();
@@ -73,22 +78,29 @@ signups.post('/:id/reject', async (c) => {
   const id = c.req.param('id');
   if (!UUID.test(id)) fail(404, 'not_found');
   const db = c.env.DB;
+  const now = Date.now();
   const results = await db.batch([
     db.prepare(`DELETE FROM sessions WHERE user_id = ?1 AND EXISTS (SELECT 1 FROM users WHERE id = ?1 AND status = 'pending')`).bind(id),
-    db.prepare(`DELETE FROM users WHERE id = ?1 AND status = 'pending'`).bind(id),
-    changeRows(db, me, Date.now(), [['', 'workspace', 'w']], `NOT EXISTS (SELECT 1 FROM users WHERE id = ?1)`, [id]),
+    // A row from the import stays, as the placeholder the imported content names; any other goes.
+    ...revertClaim(db, id, now),
+    db.prepare(`DELETE FROM users WHERE id = ?1 AND status = 'pending' AND source IS NULL`).bind(id),
+    changeRows(db, me, now, [['', 'workspace', 'w']], `NOT EXISTS (SELECT 1 FROM users WHERE id = ?1 AND status = 'pending')`, [id]),
     bumpSeq(db),
   ]);
-  if (results[1]?.meta.changes !== 1) fail(404, 'not_found');
+  if ((results[1]?.meta.changes ?? 0) + (results[2]?.meta.changes ?? 0) !== 1) fail(404, 'not_found');
   return c.json({ ok: true });
 });
 
-/** Cron: delete pending requests (their sessions go with them) older than 30 days. One batched D1 call. */
+/**
+ * Cron: delete pending requests (their sessions go with them) older than 30 days; one that claimed a
+ * placeholder of the Notion import turns back into it (as a rejection does). One batched D1 call.
+ */
 export async function purgePendingSignups(db: D1Database, now: number): Promise<void> {
   const cutoff = now - PENDING_MS;
   await db.batch([
     db.prepare(`DELETE FROM sessions WHERE user_id IN (SELECT id FROM users WHERE status = 'pending' AND created_at < ?1)`).bind(cutoff),
-    db.prepare(`DELETE FROM users WHERE status = 'pending' AND created_at < ?1`).bind(cutoff),
+    db.prepare(`${REVERT_SQL} WHERE status = 'pending' AND created_at < ?1 AND source IS NOT NULL`).bind(cutoff, now),
+    db.prepare(`DELETE FROM users WHERE status = 'pending' AND created_at < ?1 AND source IS NULL`).bind(cutoff),
   ]);
 }
 
