@@ -272,7 +272,8 @@ export function DatabaseView({
         ? startTypeAhead({ target: (el) => el.classList.contains('db-cell-input') && !!viewRoot.current?.contains(el) })
         : null;
     const row = await store.addRow(undefined, init);
-    if (!row) return typed?.stop();
+    // A refused row says so itself (the store's notice).
+    if (!row) return typed?.stop('failed');
     setFresh(row.id);
     // The cell takes the focus (and the kept keys) on its first render; never hold the keys longer.
     if (typed) setTimeout(() => typed.stop(), 3000);

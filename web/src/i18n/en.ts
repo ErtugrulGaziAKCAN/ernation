@@ -13,6 +13,11 @@ export const en: Messages = {
   retry: 'Try again',
   unexpected: 'Something went wrong.',
   offline: 'Can’t reach the server. Check your connection.',
+  timedOut: 'The server didn’t answer in time. Try again in a moment.',
+  typeAhead: {
+    label: 'Typed into the field that is opening',
+    lost: (text: string) => `What you typed couldn’t be added to the new field: “${text}”`,
+  },
 
   login: {
     title: 'Log in',

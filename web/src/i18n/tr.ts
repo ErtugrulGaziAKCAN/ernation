@@ -13,6 +13,13 @@ export const tr = {
   retry: 'Yeniden dene',
   unexpected: 'Beklenmeyen bir hata oluştu.',
   offline: 'Sunucuya ulaşılamıyor. Bağlantınızı kontrol edin.',
+  /** A request the server did not answer in time (a page or row being made, Plan 6 Task 13). */
+  timedOut: 'Sunucu zamanında yanıt vermedi. Biraz sonra yeniden deneyin.',
+  /** Keys typed while a page or a row was being made (ui/type-ahead.ts). */
+  typeAhead: {
+    label: 'Açılan alana yazılanlar',
+    lost: (text: string) => `Yazdıklarınız açılan alana eklenemedi: “${text}”`,
+  },
 
   login: {
     title: 'Giriş yap',

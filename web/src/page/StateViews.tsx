@@ -1,9 +1,8 @@
 import { FileQuestion, SquarePen } from 'lucide-react';
-import { useSyncExternalStore } from 'react';
 import type { User } from '../api';
 import { useT } from '../i18n';
 import { navigate } from '../router';
-import { createPage, creatingPage } from '../shell/actions';
+import { createPage, useCreatingPage } from '../shell/actions';
 
 // The views a tab shows when it has no page to show: home, not found.
 
@@ -25,7 +24,7 @@ export function HomeView({ user }: { user: User }) {
   const m = useT();
   // While a page is being made the button waits (a second press would make a second page); what
   // is typed meanwhile goes to the new page's title (shell/actions.ts createPage).
-  const busy = useSyncExternalStore(creatingPage.subscribe, creatingPage.get, creatingPage.get);
+  const busy = useCreatingPage({ kind: 'private', id: user.id });
   return (
     <div className="page-scroll" data-testid="home-view">
       <div className="page-frame">

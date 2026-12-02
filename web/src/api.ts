@@ -278,7 +278,14 @@ export function retryAfterOf(v: string | null): number | null {
   return Number.isFinite(n) ? Math.max(0, Math.ceil(n)) : null;
 }
 
-async function request<T>(method: string, path: string, body?: unknown): Promise<T> {
+/**
+ * A create the user waits on (a page, a row: its button is busy and the keys typed meanwhile wait for
+ * its title, Plan 6 Task 13) gives up after this long, so a request that never answers never holds
+ * them: the button frees and the error says so.
+ */
+export const CREATE_TIMEOUT_MS = 20_000;
+
+async function request<T>(method: string, path: string, body?: unknown, opts: { timeoutMs?: number } = {}): Promise<T> {
   let res: Response;
   try {
     res = await fetch(path, {
@@ -286,8 +293,10 @@ async function request<T>(method: string, path: string, body?: unknown): Promise
       credentials: 'same-origin',
       headers: body !== undefined ? { 'content-type': 'application/json' } : undefined,
       body: body !== undefined ? JSON.stringify(body) : undefined,
+      ...(opts.timeoutMs ? { signal: AbortSignal.timeout(opts.timeoutMs) } : {}),
     });
-  } catch {
+  } catch (e) {
+    if (e instanceof DOMException && (e.name === 'TimeoutError' || e.name === 'AbortError')) throw new ApiError(0, messages().timedOut);
     throw new ApiError(0, messages().offline);
   }
   let data: unknown = null;
@@ -337,7 +346,7 @@ export const api = {
   linkPreview: (url: string) => request<LinkPreview>('GET', `/api/link-preview?url=${encodeURIComponent(url)}`),
   changes: (since: number) => request<Changes>('GET', `/api/changes?since=${since}`),
   createPage: (parent: ParentRef, opts: { title?: string; icon?: string; after?: After; subpage_block?: boolean } = {}) =>
-    request<{ page: PageFull }>('POST', '/api/pages', { parent, ...opts }).then((r) => r.page),
+    request<{ page: PageFull }>('POST', '/api/pages', { parent, ...opts }, { timeoutMs: CREATE_TIMEOUT_MS }).then((r) => r.page),
   getPage: (id: string) => request<{ page: PageDetail }>('GET', `/api/pages/${id}`).then((r) => r.page),
   /** PUT /api/pages/:id/content: replace or append the body (blocks in BlockNote JSON, or ErNation markdown). */
   putContent: (id: string, body: { mode: 'replace' | 'append'; blocks?: unknown[]; markdown?: string }) =>
@@ -408,7 +417,8 @@ export const api = {
   importRows: (id: string, rows: { title: string; values?: Record<string, unknown> }[]) =>
     request<{ created: number }>('POST', `/api/databases/${id}/rows/import`, { rows }),
   queryDatabase: (id: string, body: QueryBody) => request<QueryResult>('POST', `/api/databases/${id}/query`, body),
-  createRows: (id: string, rows: NewRow[]) => request<{ rows: DbRow[] }>('POST', `/api/databases/${id}/rows`, { rows }).then((r) => r.rows),
+  createRows: (id: string, rows: NewRow[]) =>
+    request<{ rows: DbRow[] }>('POST', `/api/databases/${id}/rows`, { rows }, rows.length === 1 ? { timeoutMs: CREATE_TIMEOUT_MS } : {}).then((r) => r.rows),
   // Database templates (Plan 6 Task 8): writes need the web session.
   /** The database's templates in order and its default (`view` on the database). */
   templates: (id: string) => request<{ templates: TemplateInfo[]; default_template: string | null }>('GET', `/api/databases/${id}/templates`),
@@ -419,7 +429,8 @@ export const api = {
   setDefaultTemplate: (id: string, template: string | null, view?: string) =>
     request<{ default_template?: string | null; views?: StoredView[]; views_version?: number }>('PUT', `/api/databases/${id}/default-template`, view ? { template, view } : { template }),
   /** One row made from a template ("Yeni" and every "+"). */
-  rowsFromTemplate: (id: string, body: TemplateUse) => request<{ rows: DbRow[] }>('POST', `/api/databases/${id}/rows/from-template`, body).then((r) => r.rows),
+  rowsFromTemplate: (id: string, body: TemplateUse) =>
+    request<{ rows: DbRow[] }>('POST', `/api/databases/${id}/rows/from-template`, body, { timeoutMs: CREATE_TIMEOUT_MS }).then((r) => r.rows),
   /** A template applied to an empty row page (409 row_not_empty). */
   applyTemplate: (rowId: string, template: string, tz: string) => request<{ row: DbRow }>('POST', `/api/pages/${rowId}/apply-template`, { template, tz }).then((r) => r.row),
   /** A form view's answers as a new row (Plan 5 Task 8): only its id comes back. */

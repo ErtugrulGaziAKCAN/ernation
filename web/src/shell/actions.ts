@@ -1,3 +1,4 @@
+import { useSyncExternalStore } from 'react';
 import { api, type After, type ParentRef, type User } from '../api';
 import { errorText, messages } from '../i18n';
 import { updateMe } from '../me';
@@ -20,14 +21,17 @@ export function openPage(pageId: string, opts: { newTab?: boolean; title?: strin
 }
 
 /**
- * A new page under `parent`; it opens in the active tab with its title focused. One at a time
- * (Plan 6 Task 13): pressing "Yeni sayfa" again (Enter on the button, a double click) while one is
- * being made makes none. What is typed meanwhile is kept and lands in the new title, as in Notion
- * (ui/type-ahead.ts).
+ * A new page under `parent`; it opens in the active tab with its title focused. One at a time per
+ * parent (Plan 6 Task 13, P6-R71 I1): pressing the same "Yeni sayfa" or "+" again while its page is
+ * being made makes none (that button shows it is busy), while another parent's "+" makes its own
+ * page, as in Notion. What is typed meanwhile lands in the new title (ui/type-ahead.ts). The
+ * request gives up after CREATE_TIMEOUT_MS, so a stuck one never keeps a button busy.
  */
 export async function createPage(parent: ParentRef, opts: { after?: After; expandKey?: string } = {}) {
-  if (creating) return null;
-  setCreating(true);
+  const key = parentKey(parent);
+  if (creating.has(key)) return null;
+  setCreating(key, true);
+  // In the press's own handler: the keyboard leaves the button (or the page body) at once.
   const typed = startTypeAhead({ target: (el) => el.classList.contains('page-title') });
   try {
     const page = await api.createPage(parent, { after: opts.after });
@@ -39,25 +43,30 @@ export async function createPage(parent: ParentRef, opts: { after?: After; expan
     setTimeout(() => typed.stop(), 3000);
     return page;
   } catch (e) {
-    typed.stop();
+    typed.stop('failed');
     fail(e);
     return null;
   } finally {
-    setCreating(false);
+    setCreating(key, false);
   }
 }
 
-/** A page is being made (createPage): its buttons show it and do nothing meanwhile. */
-let creating = false;
+const parentKey = (p: ParentRef) => `${p.kind}:${p.id}`;
+/** Parents a page is being made under (createPage): their buttons show it and do nothing meanwhile. */
+const creating = new Set<string>();
 const creatingListeners = new Set<() => void>();
-function setCreating(on: boolean) {
-  creating = on;
+function setCreating(key: string, on: boolean) {
+  if (on) creating.add(key);
+  else creating.delete(key);
   for (const l of [...creatingListeners]) l();
 }
-export const creatingPage = {
-  get: () => creating,
-  subscribe: (l: () => void) => (creatingListeners.add(l), () => void creatingListeners.delete(l)),
-};
+const subscribeCreating = (l: () => void) => (creatingListeners.add(l), () => void creatingListeners.delete(l));
+/** Whether a page is being made under `parent` (null: never): its "Yeni sayfa" or "+" is busy. */
+export function useCreatingPage(parent: ParentRef | null): boolean {
+  const key = parent ? parentKey(parent) : null;
+  const read = () => key !== null && creating.has(key);
+  return useSyncExternalStore(subscribeCreating, read, read);
+}
 
 /** The page whose title should take focus when it opens (just created). */
 export let focusTitleOf: string | null = null;

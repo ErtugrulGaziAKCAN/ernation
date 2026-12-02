@@ -2,7 +2,7 @@ import { ChevronRight, FileText, MoreHorizontal, Plus } from 'lucide-react';
 import { useRef, useState, type DragEvent, type MouseEvent } from 'react';
 import type { ParentRef } from '../api';
 import { useT } from '../i18n';
-import { createPage, duplicatePage, movePage, openPage, setFavorite } from './actions';
+import { createPage, duplicatePage, movePage, openPage, setFavorite, useCreatingPage } from './actions';
 import { dropOnPage, favoriteAfter, zoneAt, type Zone } from './dnd';
 import { DRAG_TYPE, endDrag, getDragged, setHint, startDrag, useDropHint } from './drag-state';
 import { RowMenu } from './RowMenu';
@@ -54,6 +54,7 @@ function PageNode({ ctx, id, depth, favoritesRoot }: { ctx: TreeContext; id: str
   const hint = useDropHint(expandKey);
   const [menuAt, setMenuAt] = useState<Anchor | null>(null);
   const rowRef = useRef<HTMLDivElement>(null);
+  const addBusy = useCreatingPage({ kind: 'page', id });
   if (!page) return null;
   const kids = childrenOf(ctx.model, id);
   const title = page.title || m.untitled;
@@ -211,6 +212,7 @@ function PageNode({ ctx, id, depth, favoritesRoot }: { ctx: TreeContext; id: str
               type="button"
               className="row-button"
               aria-label={m.sidebar.addInside}
+              aria-busy={addBusy}
               onClick={(e) => {
                 e.stopPropagation();
                 void createPage(parentForNew, { expandKey });
