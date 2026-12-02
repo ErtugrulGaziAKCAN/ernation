@@ -94,7 +94,8 @@ jobs:
         env:
           SWEEP_MATRIX: reduced
           SWEEP_SLICE: ${{ matrix.slice }}/4
-      # This shard's summary page, failing screenshots and raw results; `sweep` merges every shard's.
+      # This shard's summary page, failing screenshots and raw results (`sweep` merges every shard's), and
+      # Playwright's error context of a failed test (the seed's among them).
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -103,6 +104,7 @@ jobs:
             e2e/.sweep/index.html
             e2e/.sweep/failures
             e2e/.sweep/results
+            e2e/.results-sweep
           retention-days: 7
   # The required check: one summary page of every screen and cell from all shards (merge.spec.ts proves they
   # swept each exactly once), and it passes only when every shard passed.

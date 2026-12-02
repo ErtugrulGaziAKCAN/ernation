@@ -38,6 +38,7 @@ jobs:
             e2e/.sweep/index.html
             e2e/.sweep/failures
             e2e/.sweep/results
+            e2e/.results-sweep
           retention-days: 7
   # One summary page of every screen and cell from all shards (merge.spec.ts proves they swept each exactly
   # once); it passes only when every shard passed.
