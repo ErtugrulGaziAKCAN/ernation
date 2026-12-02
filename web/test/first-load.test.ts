@@ -7,9 +7,18 @@ import { describe, expect, it } from 'vitest';
 // (a board card's mention date, a page reference's helpers) once put a 1.2 MB chunk, React DOM
 // merged with the whole editor, into every first load (Plan 6 Task 10). This walks the source's
 // static imports (not `import()`, not type-only imports) and lists any path that reaches them.
+//
+// The walk follows `@ernation/shared` and its subpaths (through shared/package.json's `exports`) into
+// shared's sources, so it also proves the first load never reaches `shared/src/backup`: the backup
+// manifest's zod schema once added zod to the web bundle (Plan 9 Task 4); the backup tool imports it
+// from `@ernation/shared/backup`, which the root export does not re-export.
 
 const HEAVY = /^(@blocknote\/|@tiptap\/|prosemirror-|shiki|@shikijs\/)/;
 const SRC = new URL('../src/', import.meta.url);
+const ROOT = new URL('../../', import.meta.url);
+const SHARED = new URL('../../shared/', import.meta.url);
+const SHARED_EXPORTS = (JSON.parse(readFileSync(new URL('package.json', SHARED), 'utf8')) as { exports: Record<string, string> }).exports;
+const BACKUP = new URL('src/backup/', SHARED);
 
 /** The static, value-carrying module specifiers of a source file. */
 function staticImports(code: string): string[] {
@@ -30,8 +39,12 @@ function staticImports(code: string): string[] {
   return out;
 }
 
-/** A relative specifier's file (.ts, .tsx or an index), or null for a package or a stylesheet. */
+/** A relative or `@ernation/shared[/sub]` specifier's file (.ts, .tsx or an index); null for another package or a stylesheet. */
 function resolve(spec: string, from: URL): URL | null {
+  if (spec === '@ernation/shared' || spec.startsWith('@ernation/shared/')) {
+    const target = SHARED_EXPORTS[`.${spec.slice('@ernation/shared'.length)}`];
+    return target ? new URL(target, SHARED) : null;
+  }
   if (!spec.startsWith('.')) return null;
   for (const ext of ['', '.ts', '.tsx', '/index.ts', '/index.tsx']) {
     const u = new URL(spec + ext, from);
@@ -40,13 +53,14 @@ function resolve(spec: string, from: URL): URL | null {
   return null;
 }
 
-function heavyPaths(entry: URL): string[] {
+/** Every static import path from `entry` that names a HEAVY package or reaches a file under shared/src/backup. */
+function forbiddenPaths(entry: URL): string[] {
   const seen = new Map<string, string | null>([[entry.href, null]]);
   const queue = [entry];
   const found: string[] = [];
   const path = (href: string) => {
     const out: string[] = [];
-    for (let h: string | null = href; h; h = seen.get(h) ?? null) out.unshift(h.slice(SRC.href.length));
+    for (let h: string | null = href; h; h = seen.get(h) ?? null) out.unshift(h.slice(ROOT.href.length));
     return out.join(' → ');
   };
   while (queue.length) {
@@ -59,15 +73,34 @@ function heavyPaths(entry: URL): string[] {
       const next = resolve(spec, file);
       if (!next || seen.has(next.href)) continue;
       seen.set(next.href, file.href);
+      if (next.href.startsWith(BACKUP.href)) {
+        found.push(path(next.href));
+        continue;
+      }
       queue.push(next);
     }
   }
   return found;
 }
 
+const heavyPaths = (entry: URL) => forbiddenPaths(entry).filter((p) => !p.includes('shared/src/backup/'));
+const backupPaths = (entry: URL) => forbiddenPaths(entry).filter((p) => p.includes('shared/src/backup/'));
+
 describe('the first load', () => {
   it('reaches no editor library through static imports', () => {
     expect(heavyPaths(new URL('main.tsx', SRC))).toEqual([]);
+  });
+
+  it('reaches no backup module (shared/src/backup: the manifest schema and zod) through static imports', () => {
+    expect(backupPaths(new URL('main.tsx', SRC))).toEqual([]);
+  });
+
+  it('the check follows @ernation/shared and its subpaths into shared (the backup probe works)', () => {
+    expect(resolve('@ernation/shared', SRC)?.href).toBe(new URL('src/index.ts', SHARED).href);
+    expect(resolve('@ernation/shared/backup', SRC)?.href).toBe(new URL('src/backup/index.ts', SHARED).href);
+    expect(resolve('@ernation/shared/src/index.ts', SRC)).toBeNull();
+    // The backup subpath's own index is found from an entry that imports it.
+    expect(backupPaths(new URL('tools/backup/src/nightly.ts', ROOT))).not.toEqual([]);
   });
 
   it('the check sees a static import into an editor block (the probe works)', () => {

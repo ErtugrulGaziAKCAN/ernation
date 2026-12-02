@@ -7,7 +7,7 @@ import { mkdir, open, readFile, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { pipeline } from 'node:stream/promises';
 import { createGzip, gunzipSync, gzipSync } from 'node:zlib';
-import { manifestSchema, type Asset, type Cell, type Manifest, type SegmentItem } from '@ernation/shared';
+import { manifestSchema, type Asset, type Cell, type Manifest, type SegmentItem } from '@ernation/shared/backup';
 import { encryptFile, tar, tarGz } from './crypt';
 import { cellIndex, dumpIds, dumpRows, dumpTable, fetchById, NdjsonWriter, type IdItem } from './dump';
 import { migrationHashes } from './migrations';

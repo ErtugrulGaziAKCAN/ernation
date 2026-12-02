@@ -3,7 +3,7 @@
 // `{"$b": hex}`). The SHA-256 of that NDJSON is the table's `plain_sha256`. No cell value is ever logged.
 import { createHash, type Hash } from 'node:crypto';
 import { open, type FileHandle } from 'node:fs/promises';
-import { BY_ID_MAX, type Cell, type Cursor } from '@ernation/shared';
+import { BY_ID_MAX, type Cell, type Cursor } from '@ernation/shared/backup';
 import { TargetError, type CatalogTable, type Target } from './target';
 
 /** The by-id body limit of the door (≤ 500 ids, ≤ 40,000 bytes). */

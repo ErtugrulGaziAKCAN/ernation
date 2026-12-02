@@ -4,7 +4,7 @@ import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promis
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { gunzipSync } from 'node:zlib';
-import { manifestSchema, type Asset, type Manifest } from '@ernation/shared';
+import { manifestSchema, type Asset, type Manifest } from '@ernation/shared/backup';
 import { afterEach, beforeEach, expect, it } from 'vitest';
 import { decryptFile, untar, untarGz } from '../src/crypt';
 import { nightly, type NightlyContext } from '../src/nightly';

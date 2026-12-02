@@ -2,7 +2,7 @@
 // answer or a network failure is retried 3 times (after 2, 4 and 8 s), then the run fails with
 // `target_unavailable`. The backup key is sent only as the bearer and never logged.
 import { execFile } from 'node:child_process';
-import type { Cell, Cursor, TableKind } from '@ernation/shared';
+import type { Cell, Cursor, TableKind } from '@ernation/shared/backup';
 
 export type CatalogTable = {
   name: string;

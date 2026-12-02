@@ -2,7 +2,7 @@
 // (catalog, byte-limited row windows in paging-key order, ids, by-id, cell pieces) plus a files map, a
 // lagging-room map and the report sink. Its schema is a small mirror of ErNation's tables.
 import { DatabaseSync } from 'node:sqlite';
-import { BIG_CELL_BYTES, IDS_PER_ANSWER, PIECE_BYTES, WINDOW_BYTES, WINDOW_ROWS, type Cell, type Cursor, type TableKind } from '@ernation/shared';
+import { BIG_CELL_BYTES, IDS_PER_ANSWER, PIECE_BYTES, WINDOW_BYTES, WINDOW_ROWS, type Cell, type Cursor, type TableKind } from '@ernation/shared/backup';
 import type { Catalog, CatalogTable, LaggingRoom } from '../src/target';
 
 export const FAKE_KEY = 'erb_test-key-for-the-fake-backup-door-0000000';

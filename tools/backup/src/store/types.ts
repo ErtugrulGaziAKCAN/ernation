@@ -1,5 +1,5 @@
 // Where backup sets live: one set per night (`gece-…`, `parca-…`), each a flat list of named assets.
-import type { Asset } from '@ernation/shared';
+import type { Asset } from '@ernation/shared/backup';
 
 export type SetInfo = { name: string; created_at: number; assets: { name: string; bytes: number }[] };
 

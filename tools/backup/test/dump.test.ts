@@ -2,7 +2,7 @@ import { createHash, randomBytes } from 'node:crypto';
 import { mkdir, mkdtemp, readFile, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { PIECE_BYTES, WINDOW_ROWS } from '@ernation/shared';
+import { PIECE_BYTES, WINDOW_ROWS } from '@ernation/shared/backup';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { dumpTable } from '../src/dump';
 import { Target } from '../src/target';

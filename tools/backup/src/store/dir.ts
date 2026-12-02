@@ -5,7 +5,7 @@ import { createHash } from 'node:crypto';
 import { createReadStream } from 'node:fs';
 import { copyFile, mkdir, readdir, rename, rm, stat } from 'node:fs/promises';
 import { join } from 'node:path';
-import type { Asset } from '@ernation/shared';
+import type { Asset } from '@ernation/shared/backup';
 import { STORE_NAME, type BackupStore, type SetInfo } from './types';
 
 export class DirStore implements BackupStore {
