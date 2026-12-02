@@ -37,7 +37,7 @@ import { mirror } from './relations';
 import { ok, refuse, type DbResult } from './result';
 import { chunks } from './schema-ops';
 import { VISIBLE_NO_TEMPLATES_SQL } from '../export/export';
-import type { Caller } from './stub';
+import { noTemplatesFor, type Caller } from './stub';
 
 // Database rows (spec §4, Plan 4 Task 6), inside the Workspace DO's lock: create rows, write
 // values, keep two-way relations symmetric and store formula and rollup results. Each call reads
@@ -85,7 +85,7 @@ const EDIT = rankOf('edit');
  */
 export function templateContentRefusal(db: { page: { under_template?: number } } | undefined, rank: number, by: Caller) {
   if (!db?.page.under_template) return null;
-  if (by.connection) return refuse(404, 'page_not_found');
+  if (noTemplatesFor(by)) return refuse(404, 'page_not_found');
   if (rank < EDIT) return refuse(403, 'forbidden');
   return null;
 }

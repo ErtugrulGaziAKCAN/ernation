@@ -1,6 +1,6 @@
 import { defaultView, embeddedView, maskHiddenIds, validateSchema, type FType, type FullView, type PropertyType, type Schema } from '@ernation/shared';
 import { Hono, type Context } from 'hono';
-import { hidesTemplates, levelOfRankSql, pageAccess, rankOnPageSql, checkLevel, UUID } from '../acl/acl';
+import { levelOfRankSql, pageAccess, rankOnPageSql, checkLevel, UUID } from '../acl/acl';
 import { MAX_TITLE } from '@ernation/shared';
 import { cleanLabel, fail, jsonBody, requireJson } from '../auth/http';
 import { appendCopyBlock, type DuplicateAnswer } from '../pages/duplicate';
@@ -552,8 +552,7 @@ resolve.get('/:ref', async (c) => {
 export async function getProperties(c: Context<AppEnv>) {
   const me = await requireUser(c);
   const opt = (k: string) => c.req.query(k) || undefined;
-  // A token sees no template content (P7-R68): a template row, or a row of a database under one, is a missing page.
-  const out = await workspace(c.env).rows(callerOf(me), [c.req.param('id') ?? ''], { tz: opt('tz'), locale: opt('locale'), one: true, ...(hidesTemplates(me) ? { noTemplates: true } : {}) });
+  const out = await workspace(c.env).rows(callerOf(me), [c.req.param('id') ?? ''], { tz: opt('tz'), locale: opt('locale'), one: true });
   return jsonText(c, unwrap(out));
 }
 
