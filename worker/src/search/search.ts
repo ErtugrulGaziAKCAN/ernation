@@ -85,18 +85,23 @@ function liveVisibleSql(a: string, walk = false): string {
  * page or data source object (v1/search.ts). `parent_id` only when the reader sees the parent (else
  * null: a workspace parent, P7-R12/F5); a row's title property name only then too; a database's
  * schema and the schemas of the databases its relations point at that the reader can see (`related`;
- * a hidden one is left out, so its relations are masked).
+ * a hidden one is left out, so its relations are masked). Data source ids are Task 3's
+ * (`COALESCE(databases.data_source_id, page_id)`, P7-R14/F7): a database's own (`db.ds`), each
+ * related database's, and a row's database's (`parent_ds`, only with its parent). A database's columns
+ * (`db`) are the ones Task 3's data source builder takes (`DatabaseRow`: the schema as text).
  */
 export function v1ItemSql(): string {
   const parent = `(SELECT pp.id FROM pages pp WHERE p.parent_kind IN ('page', 'database') AND pp.id = p.parent_id AND ${liveVisibleSql('pp')})`;
   return `json_object('id', p.id, 'kind', p.kind, 'title', p.title, 'icon', p.icon, 'cover', p.cover, 'locked', p.locked,
     'parent_kind', p.parent_kind, 'parent_id', ${parent},
     'created_at', p.created_at, 'created_by', p.created_by, 'edited_at', p.edited_at, 'edited_by', p.edited_by,
+    'space_kind', p.space_kind,
     'title_name', CASE WHEN p.kind = 'row' AND ${parent} IS NOT NULL THEN (SELECT j.value ->> '$.name' FROM databases d, json_each(d.schema, '$.properties') j
       WHERE d.page_id = p.parent_id AND j.value ->> '$.type' = 'title' LIMIT 1) END,
-    'schema', CASE WHEN p.kind = 'database' THEN (SELECT json(d.schema) FROM databases d WHERE d.page_id = p.id) END,
-    'related', CASE WHEN p.kind = 'database' THEN (SELECT json_group_object(r.id, json(r.schema)) FROM (
-      SELECT DISTINCT t.page_id AS id, t.schema AS schema FROM databases y, json_each(y.schema, '$.properties') x
+    'parent_ds', CASE WHEN p.kind = 'row' AND ${parent} IS NOT NULL THEN (SELECT COALESCE(d.data_source_id, d.page_id) FROM databases d WHERE d.page_id = p.parent_id) END,
+    'db', CASE WHEN p.kind = 'database' THEN (SELECT json_object('schema', d.schema, 'ds', COALESCE(d.data_source_id, d.page_id), 'inline', d.inline) FROM databases d WHERE d.page_id = p.id) END,
+    'related', CASE WHEN p.kind = 'database' THEN (SELECT json_group_object(r.id, json_object('ds', r.ds, 'schema', json(r.schema))) FROM (
+      SELECT DISTINCT t.page_id AS id, COALESCE(t.data_source_id, t.page_id) AS ds, t.schema AS schema FROM databases y, json_each(y.schema, '$.properties') x
         JOIN databases t ON t.page_id = x.value ->> '$.config.target' JOIN pages tp ON tp.id = t.page_id
       WHERE y.page_id = p.id AND x.value ->> '$.type' = 'relation' AND t.page_id <> p.id AND ${liveVisibleSql('tp')}) r) END)`;
 }

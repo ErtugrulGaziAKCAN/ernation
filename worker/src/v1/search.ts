@@ -1,12 +1,12 @@
-import {
-  MAX_SEARCH_CHARS, parseSearchQuery, toNotionPage, toNotionProperty,
-  type NotionCtx, type PageMeta, type PropertyDef, type Schema, type SearchKind,
-} from '@ernation/shared';
-import { Hono } from 'hono';
+import { MAX_SEARCH_CHARS, parseSearchQuery, toNotionPage, type NotionCtx, type PageMeta, type Schema, type SearchKind } from '@ernation/shared';
+import { Hono, type Context } from 'hono';
 import { z } from 'zod';
 import { fail, jsonBody } from '../auth/http';
 import type { AppEnv } from '../env';
+import type { RelatedDb } from '../databases/schema-mask';
 import { listRecent, SEARCH_MAX_LIMIT, searchPages } from '../search/search';
+import { dataSourceObject } from './data-sources';
+import type { DatabaseRow } from './databases';
 import { v1Caller, v1Json } from './door';
 
 // POST /v1/search (Plan 7 Task 6; spec §8): Notion's search over Plan 6's (search/search.ts). A
@@ -18,8 +18,9 @@ import { v1Caller, v1Json } from './door';
 // At most 50 results per response (Plan 6's limit); a larger page_size is clamped. Every result is
 // a page the token's person can see now, never a template or a page under one (P7-R57).
 //
-// Data source objects are built here (merge item: Plan 7 Task 3's builder, v1/data-sources.ts, and
-// its data_source_id column replace `dataSourceObject` and `ds = database id` when both land).
+// Data source objects are Task 3's (v1/data-sources.ts `dataSourceObject`: the object GET
+// /v1/data_sources/:id answers), and every data source id is `COALESCE(data_source_id, page_id)`
+// (P7-R14/F7): a database's own, its relations' targets' and a row's parent's.
 
 export const v1Search = new Hono<AppEnv>();
 
@@ -39,7 +40,8 @@ type Item = {
   id: string; kind: SearchKind; title: string; icon: string | null; cover: string | null; locked: number;
   parent_kind: string; parent_id: string | null;
   created_at: number; created_by: string; edited_at: number; edited_by: string;
-  title_name: string | null; schema: Schema | null; related: Record<string, Schema> | null;
+  space_kind: string; title_name: string | null; parent_ds: string | null;
+  db: { schema: string; ds: string; inline: number } | null; related: Record<string, { ds: string; schema: Schema }> | null;
 };
 
 const EMPTY = { object: 'list', results: [], next_cursor: null, has_more: false, type: 'page_or_data_source', page_or_data_source: {} };
@@ -68,13 +70,13 @@ v1Search.post('/', async (c) => {
   }
   const answer = JSON.parse(text) as { results: Item[]; next_cursor: string | null };
   const ctx = (item: Item): NotionCtx => ({
-    origin, now: Date.now(), tz: 'UTC', lang: c.get('lang') ?? 'tr',
-    // Each database is its own data source until Task 3's data_source_id lands (merge item).
-    dataSourceOf: (id) => id,
+    origin, now: Date.now(), tz: c.env.WORKSPACE_TZ ?? 'UTC', lang: c.get('lang') ?? 'tr',
+    // A row's parent names its data source (v1ItemSql's `parent_ds`, only with a parent the reader sees).
+    dataSourceOf: (id) => (id === item.parent_id && item.parent_ds ? item.parent_ds : id),
     // The item names its parent only when the reader sees it (v1ItemSql); titles are plain text.
     visible: (id) => id === item.parent_id,
   });
-  const results = answer.results.map((item) => (item.kind === 'database' ? dataSourceObject(item, ctx(item)) : pageObject(item, ctx(item))));
+  const results = answer.results.map((item) => (item.kind === 'database' ? dataSource(c, item) : pageObject(item, ctx(item))));
   const out = { ...EMPTY, results, next_cursor: answer.next_cursor, has_more: answer.next_cursor !== null };
   return v1Json(c, JSON.stringify(out));
 });
@@ -83,7 +85,7 @@ const metaOf = (item: Item): PageMeta => ({
   id: item.id,
   parent_kind: item.parent_kind,
   parent_id: item.parent_id,
-  space_kind: 'teamspace',
+  space_kind: item.space_kind,
   icon: item.icon,
   cover: item.cover,
   locked: item.locked === 1,
@@ -93,6 +95,7 @@ const metaOf = (item: Item): PageMeta => ({
   edited_at: item.edited_at,
   edited_by: item.edited_by,
   title: item.title,
+  ...(item.kind === 'row' && item.parent_id ? { db_id: item.parent_id } : {}),
 });
 
 /** A page or row as Notion's page object: its title property only (a row's under its database's title property name). */
@@ -106,43 +109,18 @@ function pageObject(item: Item, ctx: NotionCtx): Record<string, unknown> {
 }
 
 /**
- * A relation to a database the reader cannot see (absent from `related`) names neither it nor its
- * partner, and a rollup over it no property of it (Plan 4's hideTargets, P7-R12/F5).
+ * A database as Notion's data source object, built by Task 3's `dataSourceObject` from the columns
+ * v1ItemSql read: the schema masked against the related databases the reader sees (a hidden one is
+ * absent from `related`, so its relations name neither it nor its data source, P7-R12/F5).
  */
-function properties(schema: Schema, self: string, related: Record<string, Schema>): Record<string, unknown> {
-  const seen = (db: string) => db === self || Object.hasOwn(related, db);
-  const masked = new Set(schema.properties.flatMap((p) => (p.type === 'relation' && !seen(p.config.target) ? [p.id] : [])));
-  const props = schema.properties.map((p): PropertyDef => {
-    if (p.type === 'relation' && masked.has(p.id)) return { ...p, config: { ...p.config, target: null, partner: null } } as unknown as PropertyDef;
-    if (p.type === 'rollup' && masked.has(p.config.relation)) return { ...p, config: { ...p.config, target: null } } as unknown as PropertyDef;
-    return p;
-  });
-  const own: Schema = { ...schema, properties: props };
-  const ctx = { dataSourceOf: (db: string) => db, schema: own, schemaOf: (db: string) => (db === self ? own : related[db] ?? null) };
-  return Object.fromEntries(props.map((p) => [p.name, toNotionProperty(p, ctx)]));
-}
-
-/** A database as Notion's data source object (the shape Task 3's GET /v1/data_sources/:id answers). */
-function dataSourceObject(item: Item, ctx: NotionCtx): Record<string, unknown> {
-  const page = toNotionPage({ meta: metaOf(item) }, null, ctx) as Record<string, unknown> & { properties: { title: { title: unknown } } };
-  const schema: Schema = item.schema ?? ({ properties: [] } as unknown as Schema);
-  return {
-    object: 'data_source',
-    id: item.id,
-    title: page.properties.title.title,
-    description: [],
-    properties: properties(schema, item.id, item.related ?? {}),
-    parent: { type: 'database_id', database_id: item.id },
-    database_parent: page.parent,
-    icon: page.icon,
-    cover: page.cover,
-    created_time: page.created_time,
-    created_by: page.created_by,
-    last_edited_time: page.last_edited_time,
-    last_edited_by: page.last_edited_by,
-    in_trash: false,
-    archived: false,
-    url: page.url,
-    public_url: null,
+function dataSource(c: Context<AppEnv>, item: Item): Record<string, unknown> {
+  const db = item.db ?? { schema: '{"properties":[],"sub_items":null}', ds: item.id, inline: 0 };
+  const row: DatabaseRow = {
+    id: item.id, title: item.title, icon: item.icon, cover: item.cover, locked: item.locked, trashed_at: null,
+    created_at: item.created_at, created_by: item.created_by, edited_at: item.edited_at, edited_by: item.edited_by,
+    parent_kind: item.parent_kind, parent_id: item.parent_id, space_kind: item.space_kind,
+    schema: db.schema, data_source_id: db.ds === item.id ? null : db.ds, inline: db.inline, parent_seen: item.parent_id !== null ? 1 : 0,
   };
+  const related = new Map<string, RelatedDb>(Object.entries(item.related ?? {}).map(([id, r]) => [id, { ds: r.ds, schema: r.schema }]));
+  return dataSourceObject(c, row, related);
 }

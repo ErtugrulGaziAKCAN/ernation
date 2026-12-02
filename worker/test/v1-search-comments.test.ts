@@ -5,7 +5,7 @@ import type { AuthUser } from '../src/auth/session';
 import type { Env } from '../src/env';
 import { app } from '../src/app';
 import { runTool } from '../src/mcp/tools';
-import { dbHelpers } from './db-helpers';
+import { dbHelpers, rows } from './db-helpers';
 import { bootstrapOwner, countingDb, createTeamspace, insertPage, newUser, ORIGIN, send, sha256Hex, type Who } from './helpers';
 
 // Plan 7 Task 6: Notion-shaped search (POST /v1/search) and comments (/v1/comments) over Plan 6's
@@ -101,6 +101,27 @@ describe('POST /v1/search', () => {
     expect(named.results.map((r: { id: string }) => r.id)).toEqual([seen]);
     const none = await search(memberToken, { query: 'gizli butce', filter: { property: 'object', value: 'data_source' } });
     expect(none.results).toEqual([]);
+  });
+
+  it('data sources and rows name the data source id (COALESCE(data_source_id, page_id)) and answer what GET /v1/data_sources answers (Task 3 merge)', async () => {
+    const a = await newDb(owner, 'Kaynaklı Liste', [], [[member, 'edit_content']]);
+    const b = await newDb(owner, 'Bağlı Liste', [], [[member, 'view']]);
+    await send('PATCH', `/api/databases/${b.id}/schema`, owner, { ops: [{ op: 'add', property: { name: 'Kaynağa', type: 'relation', config: { target: a.id } } }] });
+    const ds = crypto.randomUUID();
+    await env.DB.prepare('UPDATE databases SET data_source_id = ? WHERE page_id = ?').bind(ds, a.id).run();
+    const [row] = await rows<{ id: string }>(owner, a.id, [{ title: 'Kaynaklı satır' }]);
+    const sources = await search(memberToken, { query: 'liste', filter: { property: 'object', value: 'data_source' } });
+    const got = sources.results.find((r: { parent: { database_id: string } }) => r.parent.database_id === a.id);
+    expect(got.id).toBe(ds);
+    expect(got).toEqual(await ok(await v1('GET', `/v1/data_sources/${ds}`, memberToken)));
+    const other = sources.results.find((r: { id: string }) => r.id === b.id);
+    expect(other).toEqual(await ok(await v1('GET', `/v1/data_sources/${b.id}`, memberToken)));
+    expect(other.properties.Kaynağa.relation).toMatchObject({ data_source_id: ds, database_id: a.id });
+    const pages = await search(memberToken, { query: 'kaynakli satir', filter: { property: 'object', value: 'page' } });
+    expect(pages.results.find((r: { id: string }) => r.id === row!.id).parent).toEqual({ type: 'data_source_id', data_source_id: ds, database_id: a.id });
+    // The empty-query list names it the same way.
+    const recent = await search(memberToken, { filter: { property: 'object', value: 'data_source' }, page_size: 50 });
+    expect(recent.results.map((r: { id: string }) => r.id)).toContain(ds);
   });
 
   it('a query finds a page by a folded title', async () => {
