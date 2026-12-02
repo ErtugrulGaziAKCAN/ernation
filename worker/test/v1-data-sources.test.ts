@@ -670,3 +670,80 @@ describe('MCP rich text masks pages the caller cannot see (P7-R72)', () => {
     await mcpOk(memberToken, 'update-page', { id: f.plain.id, properties: { Notlar: `yeni <mention-page id="${f.seen}">Görülen</mention-page>` } });
   });
 });
+
+describe('MCP url, files and new rows keep hidden data (P7-R75)', () => {
+  /** A database with text, url and files properties; a page only the owner sees and one the member sees too. */
+  async function fixture() {
+    const db = await newDb(owner, 'Dosyalı MCP', [{ name: 'Notlar', type: 'rich_text' }, { name: 'Bağlantı', type: 'url' }, { name: 'Dosyalar', type: 'files' }], [[member, 'edit']]);
+    const hidden = await pageFor([[owner, 'full']], 'Gizli dosya sayfası');
+    const seen = await pageFor([[owner, 'full'], [member, 'view']], 'Görülen dosya sayfası');
+    const [row, plain] = await rows(owner, db.id, [{ title: 'Gizli dosyalı' }, { title: 'Düz satır' }]);
+    const files = [
+      { name: 'gizli.pdf', url: `/api/files/${hidden}/${crypto.randomUUID()}` },
+      { name: 'açık.pdf', url: `/api/files/${seen}/${crypto.randomUUID()}` },
+    ];
+    // Stored as the app keeps them (the agent cannot write them: that is the point).
+    await env.DB.prepare('UPDATE pages SET props = ?2 WHERE id = ?1')
+      .bind(row.id, JSON.stringify({ [pid(db.schema, 'Bağlantı')]: `${ORIGIN}/p/${hidden}`, [pid(db.schema, 'Dosyalar')]: files }))
+      .run();
+    return { db, hidden, seen, row: row.id as string, plain: plain.id as string, files };
+  }
+  const propsOf = async (id: string) => JSON.parse((await env.DB.prepare('SELECT props FROM pages WHERE id = ?').bind(id).first<string>('props')) ?? '{}') as Record<string, any>;
+  const rowCount = async (db: string) => Number(await env.DB.prepare(`SELECT COUNT(*) AS n FROM pages WHERE parent_id = ? AND kind = 'row'`).bind(db).first('n'));
+
+  it('update-page: a masked url or files value written back keeps its hidden items; a visible change applies and keeps them; a new hidden reference is refused and writes nothing', async () => {
+    const f = await fixture();
+    const [url, files] = [pid(f.db.schema, 'Bağlantı'), pid(f.db.schema, 'Dosyalar')];
+    const read = (await mcpOk(memberToken, 'fetch', { id: f.row })).properties;
+    expect(read.Bağlantı).toBeNull();
+    expect(read.Dosyalar.map((x: { name: string }) => x.name)).toEqual(['açık.pdf']);
+    // Written back as read: nothing hidden is lost.
+    await mcpOk(memberToken, 'update-page', { id: f.row, properties: { Bağlantı: read.Bağlantı, Dosyalar: read.Dosyalar } });
+    let stored = await propsOf(f.row);
+    expect(stored[url]).toBe(`${ORIGIN}/p/${f.hidden}`);
+    expect(stored[files].map((x: { name: string }) => x.name)).toEqual(['gizli.pdf', 'açık.pdf']);
+    // A visible change applies, the hidden file stays.
+    await mcpOk(memberToken, 'update-page', { id: f.row, properties: { Dosyalar: [{ name: 'yeni.pdf', url: 'https://example.com/yeni.pdf' }] } });
+    stored = await propsOf(f.row);
+    expect(stored[files].map((x: { name: string }) => x.name)).toEqual(['gizli.pdf', 'yeni.pdf']);
+    // Replacing the hidden url, or naming a page the member cannot see: refused, nothing written.
+    const before = JSON.stringify(stored);
+    for (const properties of [
+      { Bağlantı: 'https://example.com/baska' },
+      { Dosyalar: [{ name: 'sahte.pdf', url: `${ORIGIN}/api/files/${f.hidden}/${crypto.randomUUID()}` }] },
+    ]) {
+      expect(await mcpRefused(memberToken, 'update-page', { id: f.row, properties }), JSON.stringify(properties)).toBe('hidden_reference_changed');
+      expect(JSON.stringify(await propsOf(f.row))).toBe(before);
+    }
+    const plainBefore = JSON.stringify(await propsOf(f.plain));
+    expect(await mcpRefused(memberToken, 'update-page', { id: f.plain, properties: { Bağlantı: `${ORIGIN}/p/${f.hidden}` } })).toBe('hidden_reference_changed');
+    expect(JSON.stringify(await propsOf(f.plain))).toBe(plainBefore);
+    // An ordinary url still writes.
+    await mcpOk(memberToken, 'update-page', { id: f.plain, properties: { Bağlantı: `${ORIGIN}/p/${f.seen}` } });
+  });
+
+  it('create-pages refuses a forged placeholder and any reference to a page the agent cannot see (409 hidden_reference_changed); nothing is written', async () => {
+    const f = await fixture();
+    const holder = await newDb(owner, 'Şablon tutan 3', [], [[member, 'edit']]);
+    const { tpl } = await templateDb(holder.id);
+    const before = await rowCount(f.db.id);
+    const cases: [string, Record<string, unknown>][] = [
+      [memberToken, { Notlar: '<mention-page>Inaccessible page</mention-page>' }],
+      [memberToken, { Notlar: `<mention-page id="${f.hidden}">x</mention-page>` }],
+      [memberToken, { Notlar: `[bağ](${ORIGIN}/p/${f.hidden})` }],
+      [memberToken, { Bağlantı: `${ORIGIN}/p/${f.hidden}` }],
+      [memberToken, { Dosyalar: [{ name: 'sahte.pdf', url: `${ORIGIN}/api/files/${f.hidden}/${crypto.randomUUID()}` }] }],
+      [ownerToken, { Notlar: `<mention-page id="${tpl}">şablon</mention-page>` }],
+    ];
+    for (const [token, properties] of cases) {
+      expect(await mcpRefused(token, 'create-pages', { parent: { type: 'database', id: f.db.id }, pages: [{ title: 'Yazılmamalı', properties }] }), JSON.stringify(properties)).toBe('hidden_reference_changed');
+      expect(await rowCount(f.db.id)).toBe(before);
+    }
+    // References the agent sees are written.
+    await mcpOk(memberToken, 'create-pages', {
+      parent: { type: 'database', id: f.db.id },
+      pages: [{ title: 'Yazılır', properties: { Notlar: `<mention-page id="${f.seen}">Görülen</mention-page>`, Bağlantı: `${ORIGIN}/p/${f.seen}` } }],
+    });
+    expect(await rowCount(f.db.id)).toBe(before + 1);
+  });
+});

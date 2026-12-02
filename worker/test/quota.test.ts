@@ -338,6 +338,17 @@ describe('D1 rows of database queries (Plan 4 Task 7, spec §12)', () => {
     const mentioned = await ask();
     expect(mentioned.calls).toBe(2);
     expect((mentioned.value as { value: string }).value).not.toContain(hidden);
+    // An agent's new row looks referenced pages up only when a value names one (P7-R75).
+    const make = (value: string) => inDo((inst) => inst.createRows(by, notes, [{ title: 'Yeni', values: { Notlar: value } }], { pages: true, agent: { origin: ORIGIN } }));
+    expect((await make('ısınma')).value.ok).toBe(true);
+    const plainRow = await make('yalnız metin');
+    expect(plainRow.value.ok).toBe(true);
+    const seenPage = (await env.DB.prepare(`SELECT id FROM pages WHERE space_id = ? AND kind = 'page' LIMIT 1`).bind(genel).first<string>('id'))!;
+    const withRef = await make(`<mention-page id="${seenPage}">Görünür</mention-page>`);
+    expect(withRef.value.ok).toBe(true);
+    // Measured: 2 calls (the read batch and the commit) without a reference; with one, the check and the answer's masking add one lookup each.
+    expect(plainRow.calls).toBe(2);
+    expect(withRef.calls).toBe(4);
   });
 
   it('database writes leave the polled sequence alone: the next poll stays idle; a tree change brings their rows along (P4-R83 I5)', async () => {
