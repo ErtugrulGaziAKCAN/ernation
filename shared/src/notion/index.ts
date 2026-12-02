@@ -2,7 +2,7 @@
 // rich text, filters and sorts into the objects of Notion's API (Notion-Version 2025-09-03) and
 // Notion's inputs back into ErNation's. The Workspace DO, the /v1 routes and Plan 8's import share
 // it; it never imports Worker code (P7-R15/F8).
-export { filePageOfHref, ownAddress, ownPathOf, pageOfHref, refsOfHref, unseenHref, parseRef, uuidOf, workspaceHost, type ParsedRef } from './ids';
+export { fileUploadAddress, filePageOfHref, ownAddress, ownPathOf, pageOfHref, refsOfHref, unseenHref, parseRef, uploadOfAddress, uuidOf, workspaceHost, type ParsedRef } from './ids';
 export {
   fromRichText,
   INACCESSIBLE_PAGE,

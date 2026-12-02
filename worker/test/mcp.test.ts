@@ -7,6 +7,7 @@ import { call, initialize, ok, refused, rpc } from './mcp-helpers';
 import { ALL_CAPABILITIES, blocksToMarkdown, blocksToText, markdownToBlocks, readBlocks, writeBlocks, type Block } from '@ernation/shared';
 import type { Env } from '../src/env';
 import { connectRoom, until } from './room-client';
+import * as Y from 'yjs';
 
 // The MCP connector (Task 17, spec §8): every tool runs with the connecting
 // person's permissions, through the same functions as the REST routes. A page
@@ -17,6 +18,8 @@ const EXPECTED_TOOLS = [
   'search', 'fetch', 'create-pages', 'update-page', 'move-pages', 'trash-page', 'restore-page',
   'list-teamspaces', 'get-teamspace', 'get-share', 'share-page', 'unshare-page', 'list-users', 'get-self',
   'query', 'create-database', 'update-database', 'duplicate-page',
+  // Plan 7 Task 7.
+  'create-view', 'update-view', 'create-attachment', 'get-file-download-urls', 'list-versions', 'get-version', 'restore-version', 'list-favorites', 'update-favorites',
 ];
 
 let owner: Who;
@@ -1316,5 +1319,119 @@ describe('search is bounded and never crowded out by hidden pages', () => {
       expect(counting.rowsRead(), query).toBeLessThan(max);
       expect(n).toBeGreaterThan(0);
     }
+  });
+});
+
+describe('views, files, versions and favorites (Plan 7 Task 7)', () => {
+  let place = '';
+  let db = '';
+  let reader = '';
+  let writer = '';
+
+  /** A gzip Yjs version of `blocks` on page `pageId`, inserted as the room writes it. */
+  async function addVersion(pageId: string, blocks: Block[], at = Date.now() - 60_000): Promise<string> {
+    const d = new Y.Doc();
+    writeBlocks(d, blocks, 'replace');
+    const gz = await new Response(new Response(Y.encodeStateAsUpdate(d)).body!.pipeThrough(new CompressionStream('gzip'))).arrayBuffer();
+    const id = crypto.randomUUID();
+    await env.DB.prepare(`INSERT INTO history (id, page_id, at, actors, kind, snapshot, bytes) VALUES (?1, ?2, ?3, ?4, 'auto', ?5, ?6)`)
+      .bind(id, pageId, at, JSON.stringify([owner.id]), gz, gz.byteLength).run();
+    return id;
+  }
+
+  beforeAll(async () => {
+    place = await insertPage({ title: 'Görünüm yeri', createdBy: owner.id, teamspace: genel });
+    const res = await send('POST', '/api/databases', owner, { parent: { kind: 'page', id: place }, title: 'İşler', properties: [{ name: 'Durum', type: 'status' }, { name: 'Puan', type: 'number' }] });
+    expect(res.status).toBe(201);
+    db = ((await res.json()) as { page: { id: string } }).page.id;
+    const r = await send('POST', '/api/tokens', owner, { label: 'Okur', capabilities: ['read_content'] });
+    reader = ((await r.json()) as { token: string }).token;
+    const w = await send('POST', '/api/tokens', owner, { label: 'Yalnız ekler', capabilities: ['insert_content'] });
+    writer = ((await w.json()) as { token: string }).token;
+  });
+
+  it('create-view adds a board by property names; update-view changes and deletes it; a reader cannot', async () => {
+    const made = await ok(ownerToken, 'create-view', { database: db, type: 'board', name: 'Pano', group_by: { property: 'Durum' }, filter: { property: 'Puan', condition: 'greater_than', value: 2 }, sorts: [{ property: 'Puan', direction: 'ascending' }] });
+    expect(made.view).toMatchObject({ object: 'view', type: 'board', name: 'Pano' });
+    expect(made.view.filter).toMatchObject({ number: { greater_than: 2 } });
+    expect(made.view.configuration.group_by.property).not.toBe('Durum');
+    const changed = await ok(ownerToken, 'update-view', { view: made.view.id, name: 'Pano 2', filter: null });
+    expect(changed.view).toMatchObject({ name: 'Pano 2', filter: null });
+    expect(await refused(reader, 'create-view', { database: db, type: 'list', name: 'Liste' })).toBe('capability_missing');
+    expect(await refused(ownerToken, 'create-view', { database: db, type: 'list', name: 'Liste', filter: { property: 'Yok', condition: 'equals', value: 1 } })).toBe('invalid_filter');
+    expect(await refused(reader, 'update-view', { view: made.view.id, name: 'x' })).toBe('capability_missing');
+    expect(await ok(ownerToken, 'update-view', { view: made.view.id, delete: true })).toEqual({ deleted: true, view: made.view.id });
+    expect(await refused(ownerToken, 'update-view', { view: made.view.id, name: 'x' })).toBe('view_not_found');
+    expect(await refused(memberToken, 'create-view', { database: ownerPrivate, type: 'table', name: 'x' })).toBe('page_not_found');
+  });
+
+  it('create-attachment stores base64 bytes on a page and gives its media tag; get-file-download-urls resolves only files the caller sees', async () => {
+    const bytes = Uint8Array.from({ length: 300 }, (_, i) => i % 256);
+    const b64 = btoa(String.fromCharCode(...bytes));
+    const out = await ok(ownerToken, 'create-attachment', { page: place, name: 'grafik.png', data_base64: b64 });
+    expect(out.file).toMatchObject({ name: 'grafik.png', mime: 'image/png', size: 300 });
+    expect(out.url).toBe(`${ORIGIN}/api/files/${place}/${out.file.id}`);
+    expect(out.markdown).toBe(`<image src="/api/files/${place}/${out.file.id}" name="grafik.png"/>`);
+    const download = await SELF.fetch(out.url, { headers: { authorization: `Bearer ${ownerToken}` } });
+    expect(new Uint8Array(await download.arrayBuffer())).toEqual(bytes);
+    expect(await refused(reader, 'create-attachment', { page: place, name: 'a.txt', data_base64: 'YQ==' })).toBe('capability_missing');
+    expect(await refused(memberToken, 'create-attachment', { page: ownerPrivate, name: 'a.txt', data_base64: 'YQ==' })).toBe('page_not_found');
+    expect(await refused(ownerToken, 'create-attachment', { page: place, name: 'a.txt', url: 'https://127.0.0.1/a.txt' })).toBe('invalid_file');
+
+    const secret = await ok(ownerToken, 'create-attachment', { page: ownerPrivate, name: 'gizli.txt', data_base64: 'Z2l6bGk=' });
+    const urls = await ok(memberToken, 'get-file-download-urls', { urls: [`/api/files/${place}/${out.file.id}`, secret.url, 'https://example.com/x.png'] });
+    expect(urls.files).toEqual([{ url: `/api/files/${place}/${out.file.id}`, download_url: out.url, expiry_time: expect.any(String) }]);
+    expect(urls.unresolved.map((u: { url: string }) => u.url)).toEqual([secret.url, 'https://example.com/x.png']);
+    expect(JSON.stringify(urls)).not.toContain(`"download_url":"${secret.url}"`);
+    expect(await refused(writer, 'get-file-download-urls', { urls: [out.url] })).toBe('capability_missing');
+  });
+
+  it('list-versions, get-version (hidden references masked) and restore-version; a page the caller cannot see is page_not_found', async () => {
+    const page = await insertPage({ title: 'Sürümlü', createdBy: owner.id, teamspace: genel });
+    const mention: Block = {
+      id: crypto.randomUUID(), type: 'paragraph', props: {}, children: [],
+      content: [{ type: 'text', text: 'Bkz. ', styles: {} }, { type: 'mention', props: { kind: 'page', id: ownerPrivate, date: '', label: 'Sahibin gizli planı' }, content: undefined }],
+    } as unknown as Block;
+    const vid = await addVersion(page, [{ id: crypto.randomUUID(), type: 'paragraph', props: {}, content: [{ type: 'text', text: 'İlk hâl', styles: {} }], children: [] } as unknown as Block, mention]);
+    const listed = await ok(memberToken, 'list-versions', { page });
+    expect(listed.versions).toEqual([expect.objectContaining({ id: vid, kind: 'auto', at: expect.any(String) })]);
+    expect(listed.next).toBeNull();
+
+    const seen = await ok(memberToken, 'get-version', { page, version: vid });
+    expect(seen.content).toContain('İlk hâl');
+    expect(seen.content).toContain('Erişilemeyen sayfa');
+    expect(seen.content).not.toContain(ownerPrivate);
+    expect(seen.content).not.toContain('Sahibin gizli planı');
+    expect((await ok(ownerToken, 'get-version', { page, version: vid })).content).toContain(ownerPrivate);
+    expect(await refused(memberToken, 'get-version', { page, version: crypto.randomUUID() })).toBe('version_not_found');
+    expect(await refused(memberToken, 'list-versions', { page: ownerPrivate })).toBe('page_not_found');
+    expect(await refused(memberToken, 'get-version', { page: ownerPrivate, version: vid })).toBe('page_not_found');
+
+    expect(await refused(reader, 'restore-version', { page, version: vid })).toBe('capability_missing');
+    const restored = await ok(ownerToken, 'restore-version', { page, version: vid });
+    expect(restored).toMatchObject({ restored: true, page });
+    expect(await refused(memberToken, 'restore-version', { page: ownerPrivate, version: vid })).toBe('page_not_found');
+  });
+
+  it('list-favorites and update-favorites: add, keep the order, remove; a page the caller cannot see is page_not_found and nothing is written', async () => {
+    const a = await insertPage({ title: 'Favori A', createdBy: owner.id, teamspace: genel });
+    const b = await insertPage({ title: 'Favori B', createdBy: owner.id, teamspace: genel });
+    const first = await ok(memberToken, 'update-favorites', { add: [a, b] });
+    expect(first.favorites.map((f: { id: string }) => f.id)).toEqual([a, b]);
+    expect((await ok(memberToken, 'list-favorites')).favorites.map((f: { title: string }) => f.title)).toEqual(['Favori A', 'Favori B']);
+    // The app reads the same favorites.
+    const tree = (await (await send('GET', '/api/tree', member)).json()) as { favorites: string[] };
+    expect(tree.favorites).toEqual([a, b]);
+
+    expect(await refused(memberToken, 'update-favorites', { add: [ownerPrivate], remove: [a] })).toBe('page_not_found');
+    expect((await ok(memberToken, 'list-favorites')).favorites.map((f: { id: string }) => f.id)).toEqual([a, b]);
+    const after = await ok(memberToken, 'update-favorites', { remove: [a] });
+    expect(after.favorites.map((f: { id: string }) => f.id)).toEqual([b]);
+    expect(await refused(reader, 'update-favorites', { add: [a] })).toBe('capability_missing');
+    expect(await refused(writer, 'list-favorites')).toBe('capability_missing');
+    // A favorite of a page later hidden from the caller is left out of the list.
+    await send('PUT', `/api/favorites/${ownerPrivate}`, owner, {});
+    expect((await ok(ownerToken, 'list-favorites')).favorites.map((f: { id: string }) => f.id)).toContain(ownerPrivate);
+    expect(JSON.stringify(await ok(memberToken, 'list-favorites'))).not.toContain(ownerPrivate);
   });
 });

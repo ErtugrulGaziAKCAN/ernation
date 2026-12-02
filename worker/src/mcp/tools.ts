@@ -32,6 +32,7 @@ import { appendCopyBlock, DUPLICATE_MAX_PAGES, DUPLICATE_ROWS_PER_HOUR, DUPLICAT
 import { sendPageMeta } from '../rooms/page-room';
 import { searchPages } from '../search/search';
 import { usersJson } from '../users/routes';
+import { VIEWS_FILES_TOOLS } from './views-files-tools';
 
 // The MCP connector's tools (Plan 1 Task 17, spec §8). Each one runs with the
 // connecting person's permissions through the functions the REST routes use
@@ -66,7 +67,7 @@ export type ToolCtx = {
 export type ToolResult = { content: { type: 'text'; text: string }[]; isError?: boolean };
 
 type Annotations = { readOnlyHint?: boolean; destructiveHint?: boolean; idempotentHint?: boolean; openWorldHint?: boolean };
-type ToolDef<S extends z.ZodObject> = {
+export type ToolDef<S extends z.ZodObject> = {
   name: string;
   /**
    * What an access token must hold to call the tool (Plan 7 Task 1): reads `read_content`, tools
@@ -113,7 +114,7 @@ type Ids = (v: string) => string;
  * (address.ts, as GET /api/resolve: a row the caller cannot see is not found). Anything else is
  * not found when it is used.
  */
-async function resolveIds(ctx: { db: D1Database; me: AuthUser }, raws: (string | null | undefined)[]): Promise<Ids> {
+export async function resolveIds(ctx: { db: D1Database; me: AuthUser }, raws: (string | null | undefined)[]): Promise<Ids> {
   const addresses = raws.flatMap((v) => (typeof v === 'string' && !directId(v) ? (addressOf(v) ?? []) : []));
   const found = new Map<string, string>();
   if (addresses.length > 0) for (const r of (await addressesStmt(ctx.db, addresses, ctx.me.id).all<AddressRow>()).results) found.set(r.a, r.id);
@@ -126,7 +127,7 @@ async function resolveIds(ctx: { db: D1Database; me: AuthUser }, raws: (string |
 }
 
 /** One page argument (see resolveIds). */
-async function pageId(ctx: { db: D1Database; me: AuthUser }, v: string): Promise<string> {
+export async function pageId(ctx: { db: D1Database; me: AuthUser }, v: string): Promise<string> {
   return (await resolveIds(ctx, [v]))(v);
 }
 
@@ -1220,6 +1221,8 @@ export const TOOLS: ToolDef<any>[] = [
   search, fetchTool, createTool, updateTool, moveTool, trashTool, restoreTool,
   listTeamspacesTool, getTeamspaceTool, getShareTool, shareTool, unshareTool, listUsersTool, getSelfTool,
   queryTool, createDatabaseTool, updateDatabaseTool, duplicateTool,
+  // Plan 7 Task 7: views, files, versions and favorites (views-files-tools.ts).
+  ...VIEWS_FILES_TOOLS,
 ];
 export const TOOL_NAMES = TOOLS.map((t) => t.name);
 

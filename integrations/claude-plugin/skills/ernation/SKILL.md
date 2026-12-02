@@ -1,6 +1,6 @@
 ---
 name: ernation
-description: Work in ErNation, the team's page workspace (a Notion-like wiki with databases). Use when the user asks to find, open, read, write, create, add, rename, change, move, share, unshare, delete (trash) or restore pages in ErNation or their content, to list, filter, add or update database rows (tasks, items) or change a database's properties, to see teamspaces or who has access, or says "ErNation'da ... oluştur / ekle / yaz / değiştir / taşı / paylaş / sil / bul / listele".
+description: Work in ErNation, the team's page workspace (a Notion-like wiki with databases). Use when the user asks to find, open, read, write, create, add, rename, change, move, share, unshare, delete (trash) or restore pages in ErNation or their content, to list, filter, add or update database rows (tasks, items) or change a database's properties or saved views, to attach files, to see or restore page versions, to manage favorites, to see teamspaces or who has access, or says "ErNation'da ... oluştur / ekle / yaz / değiştir / taşı / paylaş / sil / bul / listele".
 ---
 
 # ErNation
@@ -25,7 +25,11 @@ Reply in the user's language (often Turkish).
    - who has access → `get-share`; share → `share-page`; remove access → `unshare-page`; people → `list-users`
    - teamspaces → `list-teamspaces`, `get-teamspace`; who am I → `get-self`
    - databases → `fetch` the database first (its `properties`: names, types, options), then `query` for rows (filter/sorts by property name, option names, emails; `next_cursor` for more; at most 1000 groups: `groups_truncated` and a `note` say when more were cut, so narrow the filter); add rows → `create-pages` with `parent: {type: "database", id}` and `properties` by name; set values → `update-page` with `properties` and `properties_if_unchanged_since` = the row's `properties_edited_at` (on `page_conflict` merge into `current_properties`); new database → `create-database`; add/rename/retype/delete properties → `update-database`. Row IDs such as `GOREV-12` work wherever an id does.
-3. **Confirm** before `trash-page` (name the page; its children go too), before `update-database` deletes a property or changes its type (every row changes), before sharing with someone new or widening access (name page, person, level), and before moving a page into a private section (it removes others' access).
+   - saved views → `create-view` / `update-view` (filters, sorts, grouping by property name as in `query`; `delete: true` removes one; keep `{"$hidden": n}` filter values unchanged)
+   - files → `create-attachment` (https `url` or `data_base64`, ≤ 5 MB) then put its `markdown` into the body with `update-page`; download addresses → `get-file-download-urls`
+   - versions → `list-versions`, `get-version` (read-only markdown), `restore-version` (confirm first)
+   - favorites → `list-favorites`, `update-favorites` (`add` / `remove`)
+3. **Confirm** before `trash-page` (name the page; its children go too), before `restore-version` or deleting a view, before `update-database` deletes a property or changes its type (every row changes), before sharing with someone new or widening access (name page, person, level), and before moving a page into a private section (it removes others' access).
 4. **Report** what changed with the page titles and their `url` links.
 
 ## Rules

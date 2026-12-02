@@ -235,6 +235,11 @@ export const ERRORS = {
   invalid_file_limit: 'Dosya sınırı 1 ile 100 MB arasında olmalı.',
   link_preview_failed: 'Bağlantının önizlemesi alınamadı.',
 
+  // Staged uploads (Plan 7 Task 7: POST /v1/file_uploads)
+  upload_not_found: 'Yükleme bulunamadı.',
+  upload_expired: 'Yüklemenin süresi doldu; yeniden yükleyin.',
+  upload_not_ready: 'Dosya henüz gönderilmedi.',
+
   // Comments (Plan 6 Task 3: worker/src/comments, PageRoom.threadOp)
   thread_not_found: 'Yorum dizisi bulunamadı.',
   comment_not_found: 'Yorum bulunamadı.',

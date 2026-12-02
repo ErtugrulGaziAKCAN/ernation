@@ -175,6 +175,23 @@ export class Files extends DurableObject {
     }
   }
 
+  /**
+   * Gives these files' chunks to page `toPageId` (staged uploads attached to a page, or put back
+   * under their upload when the write that attached them was refused: `/v1/file_uploads`, Plan 7
+   * Task 7), so a purge of that page deletes them. The bytes stay where they are; the number of
+   * chunks retagged.
+   */
+  async retag(fileIds: string[], toPageId: string): Promise<number> {
+    if (fileIds.length === 0) return 0;
+    return this.ctx.storage.sql.exec('UPDATE chunks SET page_id = ? WHERE file_id IN (SELECT value FROM json_each(?)) RETURNING i', toPageId, JSON.stringify(fileIds)).toArray().length;
+  }
+
+  /** Deletes the chunks of these files (expired staged uploads: the daily cron); the number of chunks deleted. */
+  async deleteFiles(fileIds: string[]): Promise<number> {
+    if (fileIds.length === 0) return 0;
+    return this.ctx.storage.sql.exec('DELETE FROM chunks WHERE file_id IN (SELECT value FROM json_each(?)) RETURNING i', JSON.stringify(fileIds)).toArray().length;
+  }
+
   /** Deletes one file's chunks (a failed or abandoned upload). */
   async deleteFile(fileId: string): Promise<void> {
     this.drop(fileId);

@@ -37,7 +37,7 @@ const pickShard = (size: string, prefer: string | null) => `pick(n) AS (SELECT C
     (SELECT COALESCE(MAX(shard), -1) + 1 FROM file_shards)))`;
 
 /** Adds the size of file ?1 (its row just reserved) to its shard's bytes. */
-const ADD_TO_SHARD = `INSERT INTO file_shards (shard, bytes) SELECT shard, size FROM files WHERE id = ?1
+export const ADD_TO_SHARD = `INSERT INTO file_shards (shard, bytes) SELECT shard, size FROM files WHERE id = ?1
   ON CONFLICT(shard) DO UPDATE SET bytes = bytes + excluded.bytes`;
 
 /** SQL true while `total` more bytes fit the workspace's file storage (meta.files_bytes against FILES_TOTAL_BYTES). */
@@ -79,7 +79,7 @@ export async function markShardFull(db: D1Database, shard: number): Promise<void
     console.error('FILES_SHARD_MARK_FAILED', shard, e instanceof Error ? e.name : typeof e);
   }
 }
-const MB = 1024 * 1024;
+export const MB = 1024 * 1024;
 const MAX_NAME = 255;
 
 export const files = new Hono<AppEnv>();
@@ -209,19 +209,36 @@ async function upload(c: Context<AppEnv>): Promise<Response> {
   // A database template's files are its body's (P6-R65 I1, P6-R68): `edit` and the web session, comments too.
   requireTemplateWrite(me, writable);
   const { page } = writable;
+  return c.json({ file: await addPageFile(c.env, me, page.id, { name, mime, size, body: c.req.raw.body }) }, 201);
+}
 
+/**
+ * A new file of page `pageId` (POST /api/files, MCP create-attachment): one D1 batch checks the
+ * per-file limit and the total and reserves the size (the `files` row, `files_bytes`, its shard);
+ * `body` then streams to `Files.put`; a failed stream gives the reservation back. The caller
+ * checked the page and the caller's level on it; a page trashed or deleted since is 404
+ * page_not_found (PR8-R1 d). Answers the file as POST /api/files does.
+ */
+export async function addPageFile(
+  env: Env,
+  me: { id: string },
+  pageId: string,
+  f: { name: string; mime: string; size: number; body: ReadableStream<Uint8Array> | null },
+): Promise<{ id: string; url: string; name: string; mime: string; size: number }> {
+  const { name, mime, size } = f;
+  const db = env.DB;
   const id = crypto.randomUUID();
   const chunks = Math.max(1, Math.ceil(size / CHUNK_BYTES));
   // The file goes to the first shard whose reserved bytes leave room for it (shard 0 first).
   const [reserved, , , limits, placed, live] = await db.batch([
     db.prepare(
       reserveFilesSql({ columns: '?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, pick.n', from: 'pick', where: LIVE_PAGE, total: '?5', pick: { size: '?5', prefer: null }, maxFile: '?5' }),
-    ).bind(id, page.id, name, mime, size, chunks, me.id, Date.now()),
+    ).bind(id, pageId, name, mime, size, chunks, me.id, Date.now()),
     db.prepare(`UPDATE meta SET value = CAST(value AS INTEGER) + ?2 WHERE key = 'files_bytes' AND EXISTS (SELECT 1 FROM files WHERE id = ?1)`).bind(id, size),
     db.prepare(ADD_TO_SHARD).bind(id),
     db.prepare(`SELECT CAST(value AS INTEGER) AS max FROM meta WHERE key = 'max_file_mb'`),
     db.prepare('SELECT shard FROM files WHERE id = ?1').bind(id),
-    db.prepare(`SELECT 1 AS live FROM pages p WHERE p.id = ?1 AND p.trashed_at IS NULL`).bind(page.id),
+    db.prepare(`SELECT 1 AS live FROM pages p WHERE p.id = ?1 AND p.trashed_at IS NULL`).bind(pageId),
   ]);
   if (!reserved!.meta.changes) {
     // The page was trashed or deleted since it was read (PR8-R1 d).
@@ -232,12 +249,13 @@ async function upload(c: Context<AppEnv>): Promise<Response> {
   }
 
   const shard = (placed!.results[0] as { shard: number }).shard;
-  await storeBytes(c.env, id, page.id, shard, c.req.raw.body, size);
-  await settle(c.env, id, page.id, size, shard);
-  return c.json({ file: { id, url: `/api/files/${page.id}/${id}`, name, mime, size } }, 201);
+  await storeBytes(env, id, pageId, shard, f.body, size);
+  await settle(env, id, pageId, size, shard);
+  return { id, url: `/api/files/${pageId}/${id}`, name, mime, size };
 }
 
-async function storeBytes(env: Env, id: string, pageId: string, shard: number, body: ReadableStream<Uint8Array> | null, size: number): Promise<void> {
+/** Streams `body` into file `id`'s chunks (tagged with page `pageId`) in shard `shard`; a failure gives the reservation back and refuses. */
+export async function storeBytes(env: Env, id: string, pageId: string, shard: number, body: ReadableStream<Uint8Array> | null, size: number): Promise<void> {
   const stub = filesStub(env, shard);
   let stored: PutResult;
   try {
@@ -295,7 +313,7 @@ async function settle(env: Env, id: string, pageId: string, size: number, shard:
  * Removes an upload's `files` row and gives its size back to `files_bytes` (only if the row was
  * still there). A failure is logged, never thrown: the daily `recountFilesBytes` repairs the sum.
  */
-async function unreserve(db: D1Database, id: string, size: number): Promise<void> {
+export async function unreserve(db: D1Database, id: string, size: number): Promise<void> {
   try {
     await db.batch([
       db.prepare(`UPDATE meta SET value = CAST(value AS INTEGER) - ?2 WHERE key = 'files_bytes' AND EXISTS (SELECT 1 FROM files WHERE id = ?1)`).bind(id, size),
@@ -402,7 +420,7 @@ function attachment(name: string): string {
 }
 
 /** A media type without parameters, lower case; anything that is not `type/subtype` is application/octet-stream. */
-function cleanMime(v: string | undefined): string {
+export function cleanMime(v: string | undefined): string {
   const t = (v ?? '').split(';')[0]!.trim().toLowerCase();
   return /^[a-z0-9][a-z0-9!#$&^_.+-]{0,63}\/[a-z0-9][a-z0-9!#$&^_.+-]{0,63}$/.test(t) ? t : 'application/octet-stream';
 }
