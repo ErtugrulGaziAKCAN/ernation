@@ -1,5 +1,6 @@
 import { expect, test, type BrowserContext, type Page, type Route } from '@playwright/test';
-import { apiIn, createWatch, MEMBER, OWNER, row, sidebar, signInViaUi, titleBox } from './helpers';
+import { apiIn, createWatch, hoverClick, MEMBER, OWNER, row, sidebar, signInViaUi, titleBox } from './helpers';
+import { altGr, compose, TURKISH_Q_ALTGR } from './polish-keys';
 
 // Plan 6 Task 13: shell findings of the Plan 5 smoke. The settings window works down to a 375 px
 // window (its list becomes a strip above the section, rows and the People toolbar wrap); Home's
@@ -68,57 +69,79 @@ test.afterAll(async () => {
   expect(unexpected()).toEqual([]);
 });
 
-test('settings at 375 px: the list is a strip above the section, the password hint keeps whole lines, the People toolbar fits', async () => {
+test('settings from 375 px to the full window: the People toolbar and every row fit the section (a strip of tabs above it on a phone)', async () => {
   await admin.goto('/');
   await expect(sidebar(admin)).toBeVisible({ timeout: 15_000 });
   await settingsRow(admin).click();
   const win = settings(admin);
   await expect(win).toBeVisible();
-  await admin.setViewportSize({ width: 375, height: 720 });
+  const panel = win.locator('.settings-content');
+  const nav = win.getByRole('tablist', { name: 'Ayarlar bölümleri' });
   try {
-    // The window fits the screen; the list sits above the section, not beside it.
-    const box = (await win.boundingBox())!;
-    expect(box.x).toBeGreaterThanOrEqual(0);
-    expect(box.x + box.width).toBeLessThanOrEqual(375);
-    const nav = win.getByRole('tablist', { name: 'Ayarlar bölümleri' });
-    const content = win.getByRole('tabpanel').first();
-    const navBox = (await nav.boundingBox())!;
-    const contentBox = (await content.boundingBox())!;
-    expect(navBox.y + navBox.height).toBeLessThanOrEqual(contentBox.y + 0.5);
-    expect(contentBox.width).toBeGreaterThan(300);
-    // Every tab is reachable from the strip, and the arrows move along it.
-    await win.getByRole('tab', { name: 'Hesabım' }).click();
-    await expect(win.getByRole('tab', { name: 'Hesabım' })).toBeFocused();
-    await admin.keyboard.press('ArrowRight');
-    await expect(win.getByRole('tab', { name: 'Tercihler' })).toBeFocused();
-    await expect(win.getByRole('tab', { name: 'Tercihler' })).toHaveAttribute('aria-selected', 'true');
-    await win.getByRole('tab', { name: 'Hesabım' }).click();
+    for (const width of [375, 640, 700, 800, 900, 1280]) {
+      await admin.setViewportSize({ width, height: 720 });
+      const at = `${width} px`;
+      // The window fits the screen.
+      const box = (await win.boundingBox())!;
+      expect(box.x, at).toBeGreaterThanOrEqual(0);
+      expect(box.x + box.width, at).toBeLessThanOrEqual(width);
+      if (width === 375) {
+        // A phone: the list is a strip of tabs above the section, and the arrows move along it.
+        await expect(nav).toHaveAttribute('aria-orientation', 'horizontal');
+        const navBox = (await nav.boundingBox())!;
+        const panelBox = (await panel.boundingBox())!;
+        expect(navBox.y + navBox.height, at).toBeLessThanOrEqual(panelBox.y + 0.5);
+        expect(panelBox.width, at).toBeGreaterThan(300);
+        await win.getByRole('tab', { name: 'Hesabım' }).click();
+        await expect(win.getByRole('tab', { name: 'Hesabım' })).toBeFocused();
+        await admin.keyboard.press('ArrowRight');
+        await expect(win.getByRole('tab', { name: 'Tercihler' })).toBeFocused();
+        await expect(win.getByRole('tab', { name: 'Tercihler' })).toHaveAttribute('aria-selected', 'true');
+        // No tab of the strip scrolls under the window's close button.
+        const close = (await win.getByRole('button', { name: 'Kapat' }).boundingBox())!;
+        for (const tab of await nav.getByRole('tab').all()) {
+          await tab.evaluate((el) => el.scrollIntoView({ block: 'nearest', inline: 'nearest' }));
+          const t = (await tab.boundingBox())!;
+          expect(t.x + t.width <= close.x + 0.5 || t.x >= close.x + close.width - 0.5, `${await tab.textContent()} under Kapat`).toBe(true);
+        }
+      } else {
+        await expect(nav, at).toHaveAttribute('aria-orientation', 'vertical');
+      }
 
-    // Hesabım: the password hint is a line of words, not a word a line (Notion's narrow settings stack the row).
-    const hint = win.locator('.settings-row-hint', { hasText: 'Şifreyle giriş için bir şifre belirleyin ya da değiştirin.' });
-    await expect(hint).toBeVisible();
-    const lines = await hint.evaluate((el) => Math.round(el.getBoundingClientRect().height / parseFloat(getComputedStyle(el).lineHeight)));
-    expect(lines).toBeLessThanOrEqual(2);
-    // Nothing in the section runs out sideways.
-    const panel = win.locator('.settings-content');
-    expect(await panel.evaluate((el) => el.scrollWidth - el.clientWidth)).toBeLessThanOrEqual(0);
-    const button = win.getByRole('button', { name: 'Şifreyi değiştir' });
-    expect(await inside(button, panel)).toBe(true);
+      // Hesabım: the password hint is a line of words, not a word a line; its button is inside the section.
+      await win.getByRole('tab', { name: 'Hesabım' }).click();
+      const hint = win.locator('.settings-row-hint', { hasText: 'Şifreyle giriş için bir şifre belirleyin ya da değiştirin.' });
+      await expect(hint).toBeVisible();
+      const lines = await hint.evaluate((el) => Math.round(el.getBoundingClientRect().height / parseFloat(getComputedStyle(el).lineHeight)));
+      expect(lines, at).toBeLessThanOrEqual(2);
+      expect(await panel.evaluate((el) => el.scrollWidth - el.clientWidth), at).toBeLessThanOrEqual(0);
+      expect(await inside(win.getByRole('button', { name: 'Şifreyi değiştir' }), panel), at).toBe(true);
 
-    // Kişiler: the tabs, the search and "Üye ekle" are all on screen inside the section.
+      // Kişiler: its tabs, the search and "Üye ekle" are all inside the section.
+      await win.getByRole('tab', { name: 'Kişiler' }).click();
+      const people = win.getByTestId('settings-people');
+      const search = people.getByRole('textbox', { name: 'Ad ya da e-posta ile arayın' });
+      const add = people.getByRole('button', { name: 'Üye ekle' });
+      await expect(search).toBeVisible();
+      await expect(add).toBeVisible();
+      expect(await inside(search, panel), at).toBe(true);
+      expect(await inside(add, panel), at).toBe(true);
+      expect((await search.boundingBox())!.width, at).toBeGreaterThanOrEqual(120);
+      // The tabs' line is inside the section; on a narrow one it scrolls, and every tab shows when scrolled to.
+      const tabs = people.getByRole('tablist');
+      expect(await inside(tabs, panel), at).toBe(true);
+      const line = (await tabs.boundingBox())!;
+      for (const tab of await people.getByRole('tab').all()) {
+        await tab.evaluate((el) => el.scrollIntoView({ block: 'nearest', inline: 'nearest' }));
+        // Across: within the line (a tab's underline may sit on the line's bottom border).
+        const t = (await tab.boundingBox())!;
+        expect(t.x >= line.x - 0.5 && t.x + t.width <= line.x + line.width + 0.5, `${at}: ${await tab.textContent()}`).toBe(true);
+      }
+      expect(await panel.evaluate((el) => el.scrollWidth - el.clientWidth), at).toBeLessThanOrEqual(0);
+    }
     await win.getByRole('tab', { name: 'Kişiler' }).click();
-    const people = win.getByTestId('settings-people');
-    await expect(people).toBeVisible();
-    const search = people.getByRole('textbox', { name: 'Ad ya da e-posta ile arayın' });
-    const add = people.getByRole('button', { name: 'Üye ekle' });
-    await expect(search).toBeVisible();
-    await expect(add).toBeVisible();
-    expect(await inside(search, panel)).toBe(true);
-    expect(await inside(add, panel)).toBe(true);
-    expect((await search.boundingBox())!.width).toBeGreaterThanOrEqual(120);
-    expect(await panel.evaluate((el) => el.scrollWidth - el.clientWidth)).toBeLessThanOrEqual(0);
-    await search.fill('uye@');
-    await expect(people.locator('[data-testid="person-row"]')).toHaveCount(1);
+    await win.getByTestId('settings-people').getByRole('textbox', { name: 'Ad ya da e-posta ile arayın' }).fill('uye@');
+    await expect(win.getByTestId('settings-people').locator('[data-testid="person-row"]')).toHaveCount(1);
     await admin.keyboard.press('Escape');
     await expect(win).toHaveCount(0);
   } finally {
@@ -126,9 +149,12 @@ test('settings at 375 px: the list is a strip above the section, the password hi
   }
 });
 
-test('Home "Yeni sayfa": one page however often it is pressed while it opens; keys typed meanwhile land in its title', async () => {
+test('Home "Yeni sayfa": one page however often it is pressed while it opens; what is typed meanwhile (an IME, AltGr, Enter) lands in its title once', async () => {
   await owner.goto('/');
   const home = owner.getByTestId('home-view');
+  if (!(await home.isVisible())) {
+    await sidebar(owner).getByRole('button', { name: 'Ana sayfa' }).click();
+  }
   await expect(home).toBeVisible({ timeout: 15_000 });
   let posts = 0;
   const count = (r: { method(): string; url(): string }) => {
@@ -137,30 +163,66 @@ test('Home "Yeni sayfa": one page however often it is pressed while it opens; ke
   owner.on('request', count);
   // The create is slow on purpose: the user keeps typing while it runs.
   const slow = async (route: Route) => {
-    if (route.request().method() === 'POST') await new Promise((done) => setTimeout(done, 1200));
+    if (route.request().method() === 'POST') await new Promise((done) => setTimeout(done, 1500));
     await route.continue();
   };
   await owner.route('**/api/pages', slow);
   try {
     const button = home.getByRole('button', { name: 'Yeni sayfa' });
     await button.click();
-    // A second press (Enter on the button, a double click) makes no second page.
+    await expect(button).toHaveAttribute('aria-busy', 'true');
+    // A second press makes no second page, and typing goes on.
+    await button.click({ force: true });
+    await owner.keyboard.type('Erken ');
+    // An IME composing and committing, then Turkish-Q's AltGr and a Mac's Option characters.
+    await compose(owner, 'にほん', '日本');
+    await altGr(owner, TURKISH_Q_ALTGR);
+    await owner.keyboard.type(' çağ');
+    // Enter is kept for the title: pressed on the button it would have made a second page.
     await owner.keyboard.press('Enter');
-    await button.click({ force: true }).catch(() => undefined);
-    // Keys a keyboard sends (Playwright types letters off the US layout as bare text input, which
-    // a button never receives: the Turkish letters come once the title has the focus).
-    await owner.keyboard.type('Erken not');
-    await expect(titleBox(owner)).toBeFocused({ timeout: 10_000 });
-    await expect(titleBox(owner)).toHaveText('Erken not');
+    const want = 'Erken 日本@#{ çağ';
+    await expect(titleBox(owner)).toHaveText(want, { timeout: 10_000 });
     // The title is saved and the page is in the sidebar under that name.
-    await expect(row(owner, 'Erken not')).toHaveCount(1, { timeout: 10_000 });
-    await owner.keyboard.type(' ve sonrası');
-    await expect(titleBox(owner)).toHaveText('Erken not ve sonrası');
+    await expect(row(owner, want)).toHaveCount(1, { timeout: 10_000 });
+    await expect(home.getByRole('button', { name: 'Yeni sayfa' })).toHaveCount(0);
     expect(posts).toBe(1);
   } finally {
     owner.off('request', count);
     await owner.unroute('**/api/pages', slow);
   }
+});
+
+test('"+" on two parents while the first page is still being made: each makes its page (one at a time per parent, not app-wide)', async () => {
+  const left = await newPage('Sol üst');
+  const right = await newPage('Sağ üst');
+  await owner.goto(`/p/${left}`);
+  await expect(row(owner, 'Sağ üst')).toBeVisible({ timeout: 15_000 });
+  const made: string[] = [];
+  const note = (r: { method(): string; url(): string; postDataJSON(): unknown }) => {
+    if (r.method() === 'POST' && new URL(r.url()).pathname === '/api/pages') made.push((r.postDataJSON() as { parent: { id: string } }).parent.id);
+  };
+  owner.on('request', note);
+  const slow = async (route: Route) => {
+    if (route.request().method() === 'POST') await new Promise((done) => setTimeout(done, 1500));
+    await route.continue();
+  };
+  await owner.route('**/api/pages', slow);
+  try {
+    await hoverClick(row(owner, 'Sol üst').locator('> .row'), 'İçine sayfa ekle');
+    const leftAdd = row(owner, 'Sol üst').locator('> .row').getByRole('button', { name: 'İçine sayfa ekle', exact: true });
+    await expect(leftAdd).toHaveAttribute('aria-busy', 'true');
+    // The same "+" again does nothing; the other parent's "+" makes its own page.
+    await leftAdd.click({ force: true });
+    await hoverClick(row(owner, 'Sağ üst').locator('> .row'), 'İçine sayfa ekle');
+    await expect.poll(() => made.length, { timeout: 10_000 }).toBe(2);
+    expect(made.sort()).toEqual([left, right].sort());
+    await expect.poll(async () => (await apiIn<{ pages: { parent_id: string | null }[] }>(owner, 'GET', '/api/tree')).pages.filter((p) => p.parent_id === left || p.parent_id === right).length, { timeout: 10_000 }).toBe(2);
+  } finally {
+    owner.off('request', note);
+    await owner.unroute('**/api/pages', slow);
+  }
+  // Nothing was typed: no notice about lost text.
+  await expect(owner.locator('.toast').filter({ hasText: 'eklenemedi' })).toHaveCount(0);
 });
 
 test('a right-click on a sidebar page opens its "⋯" menu at the pointer; Shift+F10 and the context-menu key open it from the keyboard', async () => {
@@ -252,4 +314,22 @@ test('a page in the trash shows "Bu sayfa çöp kutusunda." with Geri yükle and
   await expect(owner.getByTestId('home-view')).toBeVisible();
   const trash = await apiIn<{ pages: { id: string }[] }>(owner, 'GET', '/api/trash');
   expect(trash.pages.map((p) => p.id)).not.toContain(id);
+});
+
+test('a page under a trashed page says its parent is in the trash and opens it; only the parent offers Geri yükle and Kalıcı olarak sil (as Çöp kutusu)', async () => {
+  const parent = await newPage('Çöpteki üst');
+  const child = (await apiIn<{ page: { id: string } }>(owner, 'POST', '/api/pages', { parent: { kind: 'page', id: parent }, title: 'Çöpteki alt' })).page.id;
+  await apiIn(owner, 'DELETE', `/api/pages/${parent}`);
+  await owner.goto(`/p/${child}`);
+  await expect(banner(owner)).toContainText('Bu sayfanın üst sayfası çöp kutusunda.', { timeout: 15_000 });
+  await expect(banner(owner).getByRole('button', { name: 'Geri yükle' })).toHaveCount(0);
+  await expect(banner(owner).getByRole('button', { name: 'Kalıcı olarak sil' })).toHaveCount(0);
+  await banner(owner).getByRole('button', { name: 'Üst sayfayı aç' }).click();
+  await expect(owner).toHaveURL(new RegExp(`/p/${parent}`));
+  await expect(titleBox(owner)).toHaveText('Çöpteki üst');
+  await expect(banner(owner)).toContainText('Bu sayfa çöp kutusunda.');
+  // The parent brings its sub-page back with it.
+  await banner(owner).getByRole('button', { name: 'Geri yükle' }).click();
+  await expect(banner(owner)).toHaveCount(0);
+  await expect.poll(async () => (await apiIn<{ page: { trashed_at: number | null } }>(owner, 'GET', `/api/pages/${child}`)).page.trashed_at).toBeNull();
 });

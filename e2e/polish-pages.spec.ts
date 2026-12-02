@@ -1,5 +1,6 @@
 import { expect, test, type BrowserContext, type Locator, type Page, type Route } from '@playwright/test';
-import { apiIn, createWatch, OWNER, signInViaUi } from './helpers';
+import { apiIn, createWatch, OWNER, signInViaUi, titleBox } from './helpers';
+import { altGr, compose, TURKISH_Q_ALTGR } from './polish-keys';
 
 // Plan 6 Task 13: editor and database findings of the Plan 5 smoke. The first "/" shows the slash
 // menu at once, also where no animation frame comes (never a literal slash with no menu); keys
@@ -118,34 +119,83 @@ test('"Yeni" in an inline database puts the caret in the new row\'s title cell: 
     await route.continue();
   };
   await owner.route(rows, slow);
-  for (const [n, button] of [
-    [1, () => dbBlocks(owner).getByTestId('db-new-row')],
-    [2, () => dbBlocks(owner).getByTestId('db-add-row')],
-  ] as const) {
+  const reopen = async () => {
     await open(owner, host);
     await expect(dbBlocks(owner).getByTestId('db-table')).toBeVisible({ timeout: 15_000 });
     await line(owner, 'Üst metin').click();
     await expect(bodyOf(owner)).toBeFocused();
-    const created = owner.waitForResponse((r) => r.request().method() === 'POST' && rows.test(new URL(r.url()).pathname) && r.ok());
-    await button().click();
-    await owner.keyboard.type(`Yeni satır ${n}`);
-    const body = (await (await created).json()) as { rows?: { id: string }[] };
-    const rowId = body.rows![0]!.id;
-    const input = dbBlocks(owner).getByTestId('db-cell-input');
-    await expect(input).toBeFocused();
-    await expect(input).toHaveValue(`Yeni satır ${n}`);
+  };
+  const created = () => owner.waitForResponse((r) => r.request().method() === 'POST' && rows.test(new URL(r.url()).pathname) && r.ok());
+  const rowIdOf = async (answer: Promise<{ json(): Promise<unknown> }>) => ((await (await answer).json()) as { rows: { id: string }[] }).rows[0]!.id;
+  const cell = () => dbBlocks(owner).getByTestId('db-cell-input');
+  const titled = (text: string) => dbBlocks(owner).getByRole('button', { name: text, exact: true });
+  // Round 1: "Yeni" on the view bar and plain typing; round 2: "Yeni" under the table and an IME
+  // composition, Turkish-Q AltGr and a Mac's Option characters (they went to the page body before).
+  const rounds = [
+    { button: () => dbBlocks(owner).getByTestId('db-new-row'), type: async () => owner.keyboard.type('Yeni satır 1'), want: 'Yeni satır 1' },
+    {
+      button: () => dbBlocks(owner).getByTestId('db-add-row'),
+      type: async () => {
+        await owner.keyboard.type('Yeni ');
+        await compose(owner, 'にほん', '日本');
+        await altGr(owner, TURKISH_Q_ALTGR);
+      },
+      want: 'Yeni 日本@#{',
+    },
+  ];
+  for (const round of rounds) {
+    await reopen();
+    const answer = created();
+    await round.button().click();
+    await round.type();
+    const rowId = await rowIdOf(answer);
+    await expect(cell()).toBeFocused();
+    await expect(cell()).toHaveValue(round.want);
     // Typing goes on in the cell itself.
     await owner.keyboard.type('!');
-    await expect(input).toHaveValue(`Yeni satır ${n}!`);
+    await expect(cell()).toHaveValue(`${round.want}!`);
     const saved = owner.waitForResponse((r) => r.request().method() === 'PATCH' && r.url().endsWith(`/api/pages/${rowId}/properties`) && r.ok());
     await owner.keyboard.press('Enter');
     await saved;
-    await expect(dbBlocks(owner).getByRole('button', { name: `Yeni satır ${n}!`, exact: true })).toBeVisible();
+    await expect(titled(`${round.want}!`)).toBeVisible();
     // The page's own text did not change.
-    expect(await bodyText(owner)).not.toContain('Yeni satır');
+    expect(await bodyText(owner)).not.toMatch(/Yeni|日本|@|Çift|Sonra/);
   }
+
+  // A double "Yeni": two rows, and what was typed lands once, in the first.
+  await reopen();
+  const both = [created(), created()];
+  const add = dbBlocks(owner).getByTestId('db-new-row');
+  await add.click();
+  await add.click({ force: true });
+  await owner.keyboard.type('Çift');
+  await Promise.all(both);
+  await expect(titled('Çift')).toHaveCount(1, { timeout: 10_000 });
+  await expect(dbBlocks(owner).getByText('ÇiftÇift')).toHaveCount(0);
+  await owner.keyboard.press('Escape');
+  expect(await bodyText(owner)).not.toMatch(/Yeni|日本|@|Çift|Sonra/);
+
+  // "Yeni" then ⌘N while the row is being made: the newest press owns the text; the row's cell opens
+  // empty and the new page's title gets it, once.
+  await reopen();
+  const slowPage = async (route: Route) => {
+    if (route.request().method() === 'POST') await new Promise((done) => setTimeout(done, 1500));
+    await route.continue();
+  };
+  await owner.route('**/api/pages', slowPage);
+  const rowMade = created();
+  await dbBlocks(owner).getByTestId('db-new-row').click();
+  await owner.keyboard.type('Sonra');
+  await owner.keyboard.press('ControlOrMeta+n');
+  await owner.keyboard.type(' gelen');
+  const rowId = await rowIdOf(rowMade);
+  await expect(titleBox(owner)).toHaveText('Sonra gelen', { timeout: 10_000 });
+  await owner.unroute('**/api/pages', slowPage);
+  const rowTitle = await apiIn<{ page: { title: string } }>(owner, 'GET', `/api/pages/${rowId}`);
+  expect(rowTitle.page.title).toBe('');
+
   await owner.unroute(rows, slow);
-  await expect.poll(async () => JSON.stringify(await blocksOf(host)), { timeout: 10_000 }).not.toContain('Yeni satır');
+  await expect.poll(async () => JSON.stringify(await blocksOf(host)), { timeout: 10_000 }).not.toMatch(/Yeni satır|Çift|Sonra/);
 });
 
 test('a new Board view on a database with no select or status makes a "Durum" status property and groups by it', async () => {
