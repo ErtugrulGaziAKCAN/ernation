@@ -4,7 +4,7 @@
 // ErNation form is never dropped silently: an inventory override decides, or it becomes a warning
 // callout that keeps its id and children, and it is reported.
 import { BLOCK_SPECS, type Block, type BlockType, type FullView, type InlineContent, type StyledText, type TableCell, type TableContent } from '@ernation/shared';
-import { fileSourceKey } from './icons';
+import { calloutIcon, fileSourceKey, type NotionIcon } from './icons';
 import { fitViewSet, linkedViewId, MAX_LINKED_VIEWS_ON_PAGE, uuidv5, type LinkedViewRecord } from './linked-views';
 import { notionColor, plainText, report, safeHref, transformRichText, type NotionRichTextItem, type ReportKey, type RichTextCtx } from './rich-text';
 
@@ -53,7 +53,7 @@ const CODE_LANGUAGES: Readonly<Record<string, string>> = {
   'plain text': 'text', text: 'text', c: 'c', 'c++': 'cpp', cpp: 'cpp', 'c#': 'csharp', csharp: 'csharp', css: 'css', glsl: 'glsl',
   graphql: 'graphql', haml: 'haml', html: 'html', markup: 'html', java: 'java', javascript: 'javascript', json: 'json', julia: 'julia',
   less: 'less', markdown: 'markdown', php: 'php', python: 'python', r: 'r', sass: 'sass', scss: 'scss', shell: 'shellscript',
-  bash: 'shellscript', powershell: 'text', sql: 'sql', typescript: 'typescript', xml: 'xml', yaml: 'yaml', haskell: 'haskell',
+  bash: 'shellscript', sql: 'sql', typescript: 'typescript', xml: 'xml', yaml: 'yaml', haskell: 'haskell',
   latex: 'latex', lua: 'lua', ruby: 'ruby', rust: 'rust', scala: 'scala', swift: 'swift', kotlin: 'kotlin', 'objective-c': 'objective-c',
   webassembly: 'wasm', wasm: 'wasm', jsx: 'jsx', tsx: 'tsx', vue: 'vue', svelte: 'svelte', regex: 'regexp',
 };
@@ -87,6 +87,12 @@ export function fileName(url: string): string {
 }
 
 const isWebUrl = (u: string) => /^https?:\/\//i.test(u.trim()) && safeHref(u);
+
+/** Inline content with `color` as the text colour of every run that has none (a callout's text colour, which its box cannot hold). */
+function tint(content: InlineContent[], color: string): InlineContent[] {
+  const run1 = (r: StyledText): StyledText => (r.styles.textColor ? r : { ...r, styles: { ...r.styles, textColor: color } });
+  return content.map((i) => (i.type === 'text' ? run1(i) : i.type === 'link' ? { ...i, content: i.content.map(run1) } : i));
+}
 
 class Walk {
   readonly linkedViews: LinkedViewRecord[] = [];
@@ -136,7 +142,7 @@ class Walk {
     const o = Object.hasOwn(this.ctx.overrides, b.id) ? this.ctx.overrides[b.id] : undefined;
     if (!o) return null;
     if (o.type === 'drop') return [];
-    if (o.type === 'bookmark') return [mk('bookmark', id, { url: isWebUrl(o.url) ? o.url.trim() : '' })];
+    if (o.type === 'bookmark') return [mk('bookmark', id, { url: this.webUrl(o.url, b.id) })];
     const database = this.ctx.dataSources.get(o.data_source_id)?.databaseId;
     if (!database) {
       report(this.ctx, 'block:unsupported', b.id, 'linked_view');
@@ -154,6 +160,22 @@ class Walk {
     if (fitted.cut) report(this.ctx, 'linked_view:cut', b.id, 'views');
     this.linkedViews.push({ kind: 'linked_view', id: linkId, host: this.ctx.pageId, block: id, database, views: fitted.views, hash: '' });
     return [mk('database', id, { databaseId: database, linkId })];
+  }
+
+  /** An http(s) address a bookmark keeps, else '' — reported `link:unsafe` when an address was there. */
+  private webUrl(raw: string, object: string): string {
+    const u = raw.trim();
+    if (isWebUrl(u)) return u;
+    if (u !== '') report(this.ctx, 'link:unsafe', object);
+    return '';
+  }
+
+  /** A bookmark, and its Notion caption (which a bookmark cannot hold) as the paragraph after it. */
+  private bookmark(b: NotionBlockTree, id: string, url: string): Block[] {
+    const caption = transformRichText((payloadOf(b).caption as NotionRichTextItem[] | undefined) ?? [], this.ctx);
+    const out = [mk('bookmark', id, { url: this.webUrl(url, b.id) })];
+    if (caption.length > 0) out.push(mk('paragraph', uuidv5(`${id}:caption`), {}, caption));
+    return out;
   }
 
   private media(type: BlockType, b: NotionBlockTree, id: string): Block[] {
@@ -218,13 +240,19 @@ class Walk {
     // The original: its children in its place, with their own ids.
     if (!payloadOf(b).synced_from) return this.list(b.children, ids, inCopy);
     const originalId = str(from.block_id).toLowerCase();
-    report(this.ctx, 'block:synced_link', b.id, originalId);
     const original = this.originals.get(originalId) ?? this.ctx.synced?.get(originalId);
-    if (!original || this.copying.includes(originalId)) return [this.warning(id, 'synced_block', [])];
     // A reference: a copy of the original's children, ids uuidv5(reference + ':' + child) (parity §4.12).
+    const copyIds = (n: string) => uuidv5(`${id}:${n}`);
+    if (!original || this.copying.includes(originalId)) {
+      // The original is outside the extract (or holds this reference): the children Notion read under the
+      // reference are its content, copied the same way; the lost link is reported apart from a good copy.
+      report(this.ctx, 'block:synced_missing', b.id, originalId);
+      return b.children.length > 0 ? this.list(b.children, copyIds, true) : [this.warning(id, 'synced_block', [])];
+    }
+    report(this.ctx, 'block:synced_link', b.id, originalId);
     this.copying.push(originalId);
     try {
-      return this.list(original.children, (n) => uuidv5(`${id}:${n}`), true);
+      return this.list(original.children, copyIds, true);
     } finally {
       this.copying.pop();
     }
@@ -237,7 +265,8 @@ class Walk {
     if (target !== '' && this.ctx.migrated.has(target)) return [mk('pageLink', id, { pageId: target, label: '' })];
     if (target === '') return this.unsupported(b, id, ids, inCopy);
     report(this.ctx, 'mention:unmigrated', b.id, target);
-    return [mk('paragraph', id, {}, run(`https://www.notion.so/${target.replace(/-/g, '')}`))];
+    const href = `https://www.notion.so/${target.replace(/-/g, '')}`;
+    return [mk('paragraph', id, {}, [{ type: 'link', href, content: run(href) }])];
   }
 
   block(b: NotionBlockTree, ids: (notionId: string) => string, inCopy: boolean): Block[] {
@@ -266,8 +295,10 @@ class Walk {
       case 'quote':
         return [mk('quote', id, colors, this.rich(p), kids())];
       case 'callout': {
-        const icon = obj(p.icon);
-        return [mk('callout', id, { icon: str(icon.type) === 'emoji' && str(icon.emoji) ? str(icon.emoji) : '💡', backgroundColor: colors.backgroundColor ?? colors.textColor ?? 'default' }, this.rich(p), kids())];
+        const icon = calloutIcon((p.icon as NotionIcon | null | undefined) ?? null, { report: this.ctx.report, pageId: b.id }) ?? '💡';
+        // The callout box has a background only: a text colour colours its text instead.
+        const content = colors.textColor ? tint(this.rich(p), colors.textColor) : this.rich(p);
+        return [mk('callout', id, { icon, backgroundColor: colors.backgroundColor ?? 'default' }, content, kids())];
       }
       case 'code':
         return this.code(b, id);
@@ -284,11 +315,11 @@ class Walk {
       case 'pdf':
         return this.media(b.type as BlockType, b, id);
       case 'bookmark':
-        return [mk('bookmark', id, { url: isWebUrl(str(p.url)) ? str(p.url).trim() : '' })];
+        return this.bookmark(b, id, str(p.url));
       case 'embed':
       case 'link_preview':
         report(this.ctx, b.type === 'embed' ? 'block:embed' : 'block:link_preview', b.id);
-        return [mk('bookmark', id, { url: isWebUrl(str(p.url)) ? str(p.url).trim() : '' })];
+        return this.bookmark(b, id, str(p.url));
       case 'child_page':
         // The page's own blocks are its own body (Task 7 walks it); a copy links to it instead of owning it.
         return [mk(inCopy ? 'pageLink' : 'subpage', id, { pageId: b.id.toLowerCase(), label: str(p.title) })];
@@ -321,13 +352,47 @@ class Walk {
 }
 
 /**
+ * Where a comment anchored to a Notion block of this page can point (review I1): `kept` holds every
+ * block id of the output; `moved` maps a Notion block that did not survive to the kept block that
+ * stands for it — a table row to its table (the room anchors a table cell's comment to the table
+ * block, P6-R73; an import has no text position, so it takes the block anchor), an unwrapped
+ * container (column, column list, synced block, legacy template) to its nearest kept ancestor.
+ * Any other block that did not survive (dropped media, a `drop` override) has no stand-in.
+ */
+export type BlockAnchors = { kept: ReadonlySet<string>; moved: ReadonlyMap<string, { block: string; via: 'table' | 'parent' }> };
+
+const UNWRAPPED: ReadonlySet<string> = new Set(['column', 'column_list', 'synced_block', 'template']);
+
+function anchorsOf(tree: readonly NotionBlockTree[], blocks: Block[]): BlockAnchors {
+  const kept = new Set<string>();
+  const collect = (list: Block[]) => list.forEach((b) => (kept.add(b.id), collect(b.children)));
+  collect(blocks);
+  const moved = new Map<string, { block: string; via: 'table' | 'parent' }>();
+  const visit = (list: readonly NotionBlockTree[], up: string[], parent: NotionBlockTree | null) => {
+    for (const b of list) {
+      const id = b.id.toLowerCase();
+      if (!kept.has(id)) {
+        if (b.type === 'table_row' && parent?.type === 'table' && kept.has(parent.id.toLowerCase())) moved.set(id, { block: parent.id.toLowerCase(), via: 'table' });
+        else if (UNWRAPPED.has(b.type)) {
+          const near = [...up].reverse().find((a) => kept.has(a));
+          if (near) moved.set(id, { block: near, via: 'parent' });
+        }
+      }
+      visit(b.children, [...up, id], b);
+    }
+  };
+  visit(tree, [], null);
+  return { kept, moved };
+}
+
+/**
  * A Notion page body → ErNation blocks with Notion's ids, and the `linked_view` records its linked
  * database views need (at most 50 per page, each set within 100 views / 256 KB; the rest is cut
- * and reported `linked_view:cut`).
+ * and reported `linked_view:cut`), and the block anchors its comments may use (`transformThreads`).
  */
-export function transformBlocks(tree: readonly NotionBlockTree[], ctx: BlocksCtx): { blocks: Block[]; linkedViews: LinkedViewRecord[] } {
+export function transformBlocks(tree: readonly NotionBlockTree[], ctx: BlocksCtx): { blocks: Block[]; linkedViews: LinkedViewRecord[]; anchors: BlockAnchors } {
   const walk = new Walk(ctx);
   walk.index(tree);
   const blocks = walk.list(tree, (n) => n, false);
-  return { blocks, linkedViews: walk.linkedViews };
+  return { blocks, linkedViews: walk.linkedViews, anchors: anchorsOf(tree, blocks) };
 }

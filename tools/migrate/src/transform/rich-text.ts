@@ -2,12 +2,14 @@
 // (Plan 8 Task 9). Unlike Plan 7's fromRichText (a /v1 request, refused whole when one item is
 // wrong) a read never fails: what ErNation cannot hold becomes plain text, and every lost
 // reference is reported. Ids of migrated pages are kept; user ids go through the people map.
-import { parseRef, utcMinute, type InlineContent, type Mention, type StyledText, type Styles } from '@ernation/shared';
+import { isUnsafeLink, parseRef, utcMinute, type InlineContent, type Mention, type StyledText, type Styles } from '@ernation/shared';
 
 /**
  * The report keys these transforms emit, each with its report kind. Every key is one of Task 8's
  * REPORT_KEYS (F32): api_unavailable and phase2 keys are `unsupported`, dropped keys `dropped`,
- * mapped keys `mapped`; a Notion button is `manual` (the user rebuilds it, F49).
+ * mapped keys `mapped`; a Notion button is `manual` (the user rebuilds it, F49). The keys after
+ * `linked_view:cut` are new in Task 9's fix round (review I1, I2, M4, M9): Task 8's REPORT_KEYS
+ * gains them with the class written here.
  */
 export const REPORT_KINDS = {
   'block:button': 'manual',
@@ -31,6 +33,12 @@ export const REPORT_KINDS = {
   'icon:insecure_url': 'dropped',
   'comment:cut': 'dropped',
   'linked_view:cut': 'dropped',
+  'block:synced_missing': 'dropped',
+  'link:unsafe': 'dropped',
+  'comment:anchor_table': 'mapped',
+  'comment:anchor_parent': 'mapped',
+  'comment:anchor_page': 'dropped',
+  'comment:time_invalid': 'mapped',
 } as const;
 export type ReportKey = keyof typeof REPORT_KINDS;
 
@@ -96,15 +104,12 @@ export function plainText(rt: readonly NotionRichTextItem[] | undefined): string
 }
 
 /**
- * Whether a link address may be kept: read as a browser reads it (every U+0000–U+0020 character
- * removed, case folded), only `http:`, `https:`, `mailto:`, `tel:` and addresses without a scheme
- * (relative paths, anchors) pass — the rule of Plan 6 Task 10's Markdown import
- * (shared/src/io/split-markdown.ts).
+ * Whether a link address may be kept: not empty, and safe by Plan 6 Task 10's import rule
+ * (shared `isUnsafeLink`: read as a browser reads it, only http, https, mailto, tel and addresses
+ * without a scheme pass).
  */
 export function safeHref(url: string): boolean {
-  const u = url.replace(/[\u0000- ]/g, '').toLowerCase();
-  if (u === '') return false;
-  return !/^[a-z][a-z0-9+.-]*:/.test(u) || /^(https?|mailto|tel):/.test(u);
+  return url.replace(/[\u0000-\u0020]/g, '') !== '' && !isUnsafeLink(url);
 }
 
 const dashed = (hex: string) => {
@@ -119,11 +124,15 @@ const NOTION_RELATIVE = /^\/(?:[^?#]*-)?([0-9a-f]{32})(?:[?#].*)?$/i;
  * A link address as ErNation keeps it: a link to a page in the migration (a notion.so or
  * notion.site link, a relative Notion link, an ErNation /p/ link) → `${origin}/p/<id>`, its block
  * anchor as ErNation's `#b-<block id>`; a Notion link to a page outside it → its absolute
- * notion.so address, reported `mention:unmigrated`; an unsafe address → null.
+ * notion.so address, reported `mention:unmigrated`; an unsafe address → null, reported
+ * `link:unsafe` (the address is not written into the report).
  */
-export function mapHref(url: string, ctx: RichTextCtx): string | null {
+export function mapHref(url: string, ctx: RichTextCtx, object = ctx.pageId): string | null {
   const href = url.trim();
-  if (!safeHref(href)) return null;
+  if (!safeHref(href)) {
+    if (href !== '') report(ctx, 'link:unsafe', object);
+    return null;
+  }
   const rel = NOTION_RELATIVE.exec(href);
   const ref = rel ? { kind: 'id' as const, id: dashed(rel[1]!) } : /^https?:\/\//i.test(href) ? parseRef(href) : null;
   if (ref?.kind !== 'id') return href;
@@ -189,8 +198,12 @@ function mentionItem(item: NotionRichTextItem, styles: Styles, ctx: RichTextCtx)
       return asText();
     }
     case 'date': {
-      const date = mentionDate(str(obj(m.date).start), ctx.tz);
-      return date === null ? asText() : [mentionOf('date', '', date, '')];
+      const d = obj(m.date);
+      const date = mentionDate(str(d.start), ctx.tz);
+      if (date === null) return asText();
+      // An ErNation date mention holds one date: a range reads as two mentions with Notion's arrow between them.
+      const end = d.end ? mentionDate(str(d.end), ctx.tz) : null;
+      return end === null ? [mentionOf('date', '', date, '')] : [mentionOf('date', '', date, ''), run(' → ', styles), mentionOf('date', '', end, '')];
     }
     case 'link_preview':
       return linkOrText(plain || str(obj(m.link_preview).url), styles, str(obj(m.link_preview).url), ctx);

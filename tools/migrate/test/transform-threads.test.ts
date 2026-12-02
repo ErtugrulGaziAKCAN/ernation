@@ -2,6 +2,7 @@ import { blocksToSearchText, MAX_COMMENT_BODY_BYTES, MAX_COMMENT_CHARS, MAX_THRE
 import { describe, expect, it } from 'vitest';
 import { fileSourceKey } from '../src/transform/icons';
 import type { ReportItem } from '../src/transform/rich-text';
+import { transformBlocks, type BlocksCtx, type NotionBlockTree } from '../src/transform/blocks';
 import { transformThreads, type NotionComment, type ThreadsCtx } from '../src/transform/threads';
 
 // Plan 8 Task 9 (F17, F48): Notion comments (unresolved only, page and block level) become
@@ -10,6 +11,7 @@ import { transformThreads, type NotionComment, type ThreadsCtx } from '../src/tr
 
 const PAGE = '1f000000-0000-4000-8000-000000000001';
 const BLOCK = 'b1000000-0000-4000-8000-000000000001';
+const OTHER_PAGE = '1f000000-0000-4000-8000-000000000002';
 const DISC_1 = 'd1000000-0000-4000-8000-000000000001';
 const DISC_2 = 'd1000000-0000-4000-8000-000000000002';
 const NOTION_AYSE = '4e000000-0000-4000-8000-000000000001';
@@ -18,12 +20,13 @@ const ERN_AYSE = '5e000000-0000-4000-8000-000000000001';
 const ERN_BORA = '5e000000-0000-4000-8000-000000000002';
 
 type Sink = { items: ReportItem[]; add(i: ReportItem): void };
-const makeCtx = (): ThreadsCtx & { report: Sink } => ({
+const makeCtx = (anchors: ThreadsCtx['anchors'] = { kept: new Set([BLOCK]), moved: new Map() }): ThreadsCtx & { report: Sink } => ({
+  anchors,
   people: new Map([
     [NOTION_AYSE, ERN_AYSE],
     [NOTION_BORA, ERN_BORA],
   ]),
-  migrated: new Set([PAGE]),
+  migrated: new Set([PAGE, OTHER_PAGE]),
   origin: 'https://ernation.test',
   tz: 'Europe/Istanbul',
   pageId: PAGE,
@@ -113,6 +116,9 @@ describe('transformThreads', () => {
     const [t] = transformThreads(big, ctx);
     const bytes = new TextEncoder().encode(JSON.stringify(t!.comments)).length;
     expect(bytes).toBeLessThanOrEqual(MAX_THREADS_MAP_BYTES);
+    // The room's own accounting (thread-ops.ts ENTRY_BYTES): body JSON + 400 a comment, + 800 for the thread's first.
+    const charged = t!.comments.reduce((n, c, i) => n + JSON.stringify(c.body).length + (i === 0 ? 800 : 400), 0);
+    expect(charged).toBeLessThanOrEqual(MAX_THREADS_MAP_BYTES);
     expect(t!.comments.length).toBeLessThan(150);
     expect(t!.comments.map((c) => c.id)).toEqual(big.slice(0, t!.comments.length).map((c) => c.id));
     expect(ctx.report.items).toEqual([{ kind: 'dropped', object: DISC_1, what: 'comment:cut', detail: String(150 - t!.comments.length) }]);
@@ -153,5 +159,114 @@ describe('transformThreads', () => {
   it('an author missing from the people map stops the transform (preflight lists people first)', () => {
     const c = comment({ discussion: DISC_1, author: '4e000000-0000-4000-8000-0000000000ee', at: '2025-03-01T09:00:00.000Z', body: ['?'] });
     expect(() => transformThreads([c], makeCtx())).toThrow(/unmapped_user/);
+  });
+
+  it('mentions of a person and of a migrated page stay in a comment body the room accepts', () => {
+    const c = {
+      ...comment({ discussion: DISC_1, author: NOTION_AYSE, at: '2025-03-01T09:00:00.000Z', body: ['Bak '] }),
+      rich_text: [
+        text('Bak '),
+        { type: 'mention', mention: { type: 'user', user: { object: 'user', id: NOTION_BORA } }, annotations: ann, plain_text: '@Bora Kaya', href: null },
+        text(' ve '),
+        { type: 'mention', mention: { type: 'page', page: { id: OTHER_PAGE } }, annotations: ann, plain_text: 'Plan', href: null },
+      ],
+    } as NotionComment;
+    const [t] = transformThreads([c], makeCtx());
+    const content = t!.comments[0]!.body[0]!.content as { type: string; props?: { kind: string; id: string } }[];
+    expect(content.filter((i) => i.type === 'mention').map((i) => [i.props!.kind, i.props!.id])).toEqual([
+      ['user', ERN_BORA],
+      ['page', OTHER_PAGE],
+    ]);
+    const checked = validateCommentBody(t!.comments[0]!.body, { allowEmpty: false });
+    expect(checked.ok && checked.mentions).toEqual([ERN_BORA]);
+  });
+
+  it('a comment with nothing the room would take is dropped and reported; its thread goes when it was the only one', () => {
+    const empty = comment({ discussion: DISC_1, author: NOTION_AYSE, at: '2025-03-01T09:00:00.000Z', body: [] });
+    const kept = comment({ discussion: DISC_2, author: NOTION_AYSE, at: '2025-03-01T10:00:00.000Z', body: ['Var'] });
+    const ctx = makeCtx();
+    const threads = transformThreads([empty, kept], ctx);
+    expect(threads.map((t) => t.id)).toEqual([DISC_2]);
+    expect(ctx.report.items).toEqual([{ kind: 'dropped', object: DISC_1, what: 'comment:cut', detail: '1' }]);
+  });
+
+  it("a comment time that does not parse takes the time before it and is reported", () => {
+    const a = comment({ discussion: DISC_1, author: NOTION_AYSE, at: '2025-03-01T09:00:00.000Z', body: ['Bir'] });
+    const b = comment({ discussion: DISC_1, author: NOTION_BORA, at: 'dün', body: ['İki'] });
+    const ctx = makeCtx();
+    const [t] = transformThreads([b, a], ctx);
+    expect(t!.comments.map((c) => [c.id, c.created_at])).toEqual([
+      [a.id, Date.parse('2025-03-01T09:00:00.000Z')],
+      [b.id, Date.parse('2025-03-01T09:00:00.000Z')],
+    ]);
+    expect(ctx.report.items).toEqual([{ kind: 'mapped', object: b.id, what: 'comment:time_invalid', detail: DISC_1 }]);
+  });
+});
+
+describe('thread anchors against the blocks the page keeps (review I1)', () => {
+  let n = 0;
+  const id = () => `b9000000-0000-4000-8000-${String(++n).padStart(12, '0')}`;
+  const nb = (type: string, payload: Record<string, unknown>, children: NotionBlockTree[] = []) =>
+    ({ object: 'block', id: id(), type, [type]: payload, has_children: children.length > 0, children }) as NotionBlockTree;
+  const para = (s: string) => nb('paragraph', { rich_text: [text(s)], color: 'default' });
+
+  // A page body with a table, a one-column list (unwrapped), a synced original and its reference, a
+  // legacy template, a column list that stays, an empty image (dropped) and a dropped override.
+  const row = nb('table_row', { cells: [[text('Ad')], [text('Puan')]] });
+  const table = nb('table', { table_width: 2, has_column_header: false, has_row_header: false }, [row]);
+  const lone = nb('column', {}, [para('Yalnız')]);
+  const loneList = nb('column_list', {}, [lone]);
+  const original = nb('synced_block', { synced_from: null }, [para('Ortak')]);
+  const reference = nb('synced_block', { synced_from: { type: 'block_id', block_id: original.id } });
+  const template = nb('template', { rich_text: [] }, [para('Şablon')]);
+  const left = nb('column', {}, [para('Sol')]);
+  const twoCols = nb('column_list', {}, [left, nb('column', {}, [para('Sağ')])]);
+  const toggle = nb('toggle', { rich_text: [text('Aç')], color: 'default' }, [nb('column_list', {}, [nb('column', {}, [para('İç')])])]);
+  const emptyImage = nb('image', { type: 'external', external: { url: '' }, caption: [] });
+  const dropped = nb('unsupported', {});
+  const kept = para('Yorumlanan');
+  const tree = [kept, table, loneList, original, reference, template, twoCols, toggle, emptyImage, dropped];
+
+  const blocksCtx = (report: Sink) =>
+    ({
+      people: new Map(), migrated: new Set([PAGE]), origin: 'https://ernation.test', tz: 'Europe/Istanbul', pageId: PAGE, report,
+      dataSources: new Map(), overrides: { [dropped.id]: { type: 'drop' } }, inlineDatabases: new Set(), viewsOf: () => [],
+    }) as BlocksCtx;
+
+  it('each comment points at a kept block, its stand-in or the page, and every move is reported', () => {
+    const sink: Sink = { items: [], add(i) { this.items.push(i); } };
+    const { anchors } = transformBlocks(tree, blocksCtx(sink));
+    const on = (block: string, d: string) => comment({ discussion: d, author: NOTION_AYSE, at: '2025-03-01T09:00:00.000Z', body: ['Not'], block });
+    const disc = (i: number) => `d9000000-0000-4000-8000-${String(i).padStart(12, '0')}`;
+    const cases: [NotionBlockTree, { kind: 'page' } | { kind: 'block'; block: string }, string | null][] = [
+      [kept, { kind: 'block', block: kept.id }, null],
+      [row, { kind: 'block', block: table.id }, 'comment:anchor_table'],
+      [lone, { kind: 'page' }, 'comment:anchor_page'],
+      [loneList, { kind: 'page' }, 'comment:anchor_page'],
+      [reference, { kind: 'page' }, 'comment:anchor_page'],
+      [template, { kind: 'page' }, 'comment:anchor_page'],
+      [left, { kind: 'block', block: left.id }, null],
+      [toggle.children[0]!, { kind: 'block', block: toggle.id }, 'comment:anchor_parent'],
+      [toggle.children[0]!.children[0]!, { kind: 'block', block: toggle.id }, 'comment:anchor_parent'],
+      [emptyImage, { kind: 'page' }, 'comment:anchor_page'],
+      [dropped, { kind: 'page' }, 'comment:anchor_page'],
+    ];
+    const ctx = makeCtx(anchors);
+    const threads = transformThreads(cases.map(([b], i) => on(b.id, disc(i))), ctx);
+    expect(threads.map((t) => t.anchor)).toEqual(cases.map(([, a]) => a));
+    // Every block anchor names a block the transformed page holds (the room's comment_anchor_invalid check).
+    for (const t of threads) if (t.anchor.kind === 'block') expect(anchors.kept.has(t.anchor.block)).toBe(true);
+    expect(ctx.report.items).toEqual(
+      cases.flatMap(([b, , what], i) => (what === null ? [] : [{ kind: what === 'comment:anchor_page' ? 'dropped' : 'mapped', object: disc(i), what, detail: b.id }])),
+    );
+  });
+
+  it('an unwrapped container inside a kept block points at that block', () => {
+    const inner = nb('template', { rich_text: [] }, [para('İç şablon')]);
+    const host = nb('toggle', { rich_text: [text('Kap')], color: 'default' }, [inner, nb('synced_block', { synced_from: null }, [para('Ortak')])]);
+    const sink: Sink = { items: [], add(i) { this.items.push(i); } };
+    const { anchors } = transformBlocks([host], blocksCtx(sink));
+    expect(anchors.moved.get(inner.id)).toEqual({ block: host.id, via: 'parent' });
+    expect(anchors.moved.get(host.children[1]!.id)).toEqual({ block: host.id, via: 'parent' });
   });
 });

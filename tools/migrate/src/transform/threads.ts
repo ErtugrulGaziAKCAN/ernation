@@ -14,7 +14,7 @@ import {
   type Block,
   type InlineContent,
 } from '@ernation/shared';
-import { fileName, mk } from './blocks';
+import { fileName, mk, type BlockAnchors } from './blocks';
 import { fileSourceKey } from './icons';
 import { uuidv5 } from './linked-views';
 import { report, transformRichText, type NotionRichTextItem, type RichTextCtx } from './rich-text';
@@ -43,8 +43,11 @@ export type ThreadRecord = {
   hash: string;
 };
 
-/** `pageId`: the page (or row) whose comments these are, as Task 7 extracts them (one file per page). */
-export type ThreadsCtx = RichTextCtx;
+/**
+ * `pageId`: the page (or row) whose comments these are, as Task 7 extracts them (one file per
+ * page); `anchors`: what transformBlocks gave for that page's body.
+ */
+export type ThreadsCtx = RichTextCtx & { anchors: BlockAnchors };
 
 const enc = new TextEncoder();
 const bytes = (v: unknown) => enc.encode(JSON.stringify(v)).length;
@@ -73,8 +76,16 @@ function cutInline(items: InlineContent[], n: number): InlineContent[] {
 
 const fits = (body: Block[]) => chars(blocksToSearchText(body)) <= MAX_COMMENT_CHARS && bytes(body) <= MAX_COMMENT_BODY_BYTES;
 
-/** A comment's body: one paragraph of its text, then its attachments; cut to the caps (and reported) when over. */
-function body(c: NotionComment, thread: string, ctx: ThreadsCtx): Block[] {
+/** No text, no attachment and no person mentioned: a body the room refuses (validateCommentBody without allowEmpty). */
+const isEmpty = (body: Block[]) =>
+  blocksToSearchText(body).trim() === '' &&
+  body.every((b) => b.type === 'paragraph' && Array.isArray(b.content) && !b.content.some((i) => i.type === 'mention' && i.props.kind === 'user'));
+
+/**
+ * A comment's body: one paragraph of its text, then its attachments; cut to the caps (and
+ * reported) when over; null when nothing is left that the room would take.
+ */
+function body(c: NotionComment, thread: string, ctx: ThreadsCtx): Block[] | null {
   // Comments hold no equations (Plan 6's comment schema): an inline equation reads as code text.
   const inline = transformRichText(c.rich_text, ctx).map((i): InlineContent => (i.type === 'inlineEquation' ? { type: 'text', text: i.props.latex, styles: { code: true } } : i));
   const files = (c.attachments ?? []).flatMap((a, n) => {
@@ -84,7 +95,7 @@ function body(c: NotionComment, thread: string, ctx: ThreadsCtx): Block[] {
   });
   const make = (content: InlineContent[]) => [mk('paragraph', uuidv5(`${c.id}:body`), {}, content), ...files];
   const whole = make(inline);
-  if (fits(whole)) return whole;
+  if (fits(whole)) return isEmpty(whole) ? null : whole;
   // The longest start of the text that fits both caps (a longer start never fits when a shorter one does not).
   let lo = 0;
   let hi = chars(inlineSearchText(inline));
@@ -94,7 +105,8 @@ function body(c: NotionComment, thread: string, ctx: ThreadsCtx): Block[] {
     else hi = mid - 1;
   }
   report(ctx, 'comment:cut', c.id, thread);
-  return make(cutInline(inline, lo));
+  const cut = make(cutInline(inline, lo));
+  return isEmpty(cut) ? null : cut;
 }
 
 const timeOf = (s: string | undefined): number | null => {
@@ -103,11 +115,36 @@ const timeOf = (s: string | undefined): number | null => {
 };
 
 /**
+ * What the room charges a comment against the page's 1 MB threads map (worker/src/comments/
+ * thread-ops.ts: `ENTRY_BYTES`): its body's JSON length plus 400, twice that for a thread's first.
+ * The sum is an upper bound of the map the room builds, so a page the transform passes is never
+ * `comments_full`.
+ */
+const ROOM_ENTRY_BYTES = 400;
+
+/** A thread's anchor: the page, the commented block when the page keeps it, else its stand-in or the page — the move reported. */
+function anchorOf(parent: NotionComment['parent'], thread: string, ctx: ThreadsCtx): ThreadRecord['anchor'] {
+  if (parent.type !== 'block_id') return { kind: 'page' };
+  const block = parent.block_id.toLowerCase();
+  if (ctx.anchors.kept.has(block)) return { kind: 'block', block };
+  const moved = ctx.anchors.moved.get(block);
+  if (moved) {
+    report(ctx, moved.via === 'table' ? 'comment:anchor_table' : 'comment:anchor_parent', thread, block);
+    return { kind: 'block', block: moved.block };
+  }
+  report(ctx, 'comment:anchor_page', thread, block);
+  return { kind: 'page' };
+}
+
+/**
  * A page's Notion comments → thread records: grouped by `discussion_id` (threads and their
- * comments in creation order), anchored to the page or the commented block, authors through the
- * people map (an author missing from it throws: preflight lists people before any transform),
- * bodies cut to 10,000 characters and 16 KB of JSON, and the page's threads within one 1 MB map,
- * 200 comments a thread and 1,000 threads; every cut is reported `comment:cut`.
+ * comments in creation order), anchored to the page or the commented block (a block the page does
+ * not keep: its stand-in from `ctx.anchors`, else the page — reported `comment:anchor_table`,
+ * `comment:anchor_parent` or `comment:anchor_page`), authors through the people map (an author
+ * missing from it throws: preflight lists people before any transform), bodies cut to 10,000
+ * characters and 16 KB of JSON, and the page's threads within the room's 1 MB map budget, 200
+ * comments a thread and 1,000 threads; every cut, and every comment left empty, is reported
+ * `comment:cut`.
  */
 export function transformThreads(comments: readonly NotionComment[], ctx: ThreadsCtx): ThreadRecord[] {
   const groups = new Map<string, NotionComment[]>();
@@ -115,42 +152,48 @@ export function transformThreads(comments: readonly NotionComment[], ctx: Thread
     const key = c.discussion_id.toLowerCase();
     groups.set(key, [...(groups.get(key) ?? []), c]);
   }
-  const first = (list: NotionComment[]) => timeOf(list[0]!.created_time) ?? 0;
-  const ordered = [...groups.entries()]
-    .map(([id, list]) => [id, [...list].sort((a, b) => (timeOf(a.created_time) ?? 0) - (timeOf(b.created_time) ?? 0))] as const)
-    .sort((a, b) => first(a[1]) - first(b[1]));
+  // Creation order; a comment whose time does not parse goes after the ones that do.
+  const at = (c: NotionComment) => timeOf(c.created_time) ?? Number.POSITIVE_INFINITY;
+  const ordered = [...groups.entries()].map(([id, list]) => [id, [...list].sort((a, b) => at(a) - at(b))] as const).sort((a, b) => at(a[1][0]!) - at(b[1][0]!));
 
   const out: ThreadRecord[] = [];
-  let used = 2; // the map's own brackets
+  let used = 0;
   for (const [id, list] of ordered) {
-    const parent = list[0]!.parent;
-    const thread: ThreadRecord = {
-      kind: 'thread',
-      id,
-      page: ctx.pageId,
-      anchor: parent.type === 'block_id' ? { kind: 'block', block: parent.block_id.toLowerCase() } : { kind: 'page' },
-      resolved_at: null,
-      comments: [],
-      hash: '',
-    };
     if (out.length >= MAX_THREADS_PER_PAGE) {
       report(ctx, 'comment:cut', id, String(list.length));
       continue;
     }
-    used += bytes(thread) + 1;
+    const thread: ThreadRecord = { kind: 'thread', id, page: ctx.pageId, anchor: anchorOf(list[0]!.parent, id, ctx), resolved_at: null, comments: [], hash: '' };
+    let lastTime = 0;
+    let full = false;
+    let dropped = 0;
     for (const c of list) {
-      if (thread.comments.length >= MAX_COMMENTS_PER_THREAD) break;
+      if (full || thread.comments.length >= MAX_COMMENTS_PER_THREAD) {
+        dropped++;
+        continue;
+      }
       const author = ctx.people.get(c.created_by.id);
       if (!author) throw new Error(`unmapped_user: ${c.created_by.id}`);
-      const created = timeOf(c.created_time) ?? 0;
+      const given = timeOf(c.created_time);
+      if (given === null) report(ctx, 'comment:time_invalid', c.id, id);
+      const created = given ?? lastTime;
+      lastTime = created;
+      const text = body(c, id, ctx);
+      if (text === null) {
+        dropped++;
+        continue;
+      }
+      const cost = JSON.stringify(text).length + ROOM_ENTRY_BYTES * (thread.comments.length === 0 ? 2 : 1);
+      if (used + cost > MAX_THREADS_MAP_BYTES) {
+        full = true;
+        dropped++;
+        continue;
+      }
+      used += cost;
       const edited = timeOf(c.last_edited_time);
-      const comment = { id: c.id.toLowerCase(), author, body: body(c, id, ctx), created_at: created, edited_at: edited !== null && edited !== created ? edited : null };
-      const size = bytes(comment) + 1;
-      if (used + size > MAX_THREADS_MAP_BYTES) break;
-      used += size;
-      thread.comments.push(comment);
+      thread.comments.push({ id: c.id.toLowerCase(), author, body: text, created_at: created, edited_at: edited !== null && edited !== created ? edited : null });
     }
-    if (thread.comments.length < list.length) report(ctx, 'comment:cut', id, String(list.length - thread.comments.length));
+    if (dropped > 0) report(ctx, 'comment:cut', id, String(dropped));
     if (thread.comments.length > 0) out.push(thread);
   }
   return out;

@@ -64,20 +64,20 @@ export function splitMarkdown(md: string, max: number): string[] {
  * `C:\dosya.md` reads as scheme `c:` and is dropped too: it names a file on the writer's computer,
  * which no reader can open.
  */
-const unsafe = (url: string) => {
+export const isUnsafeLink = (url: string): boolean => {
   const u = url.replace(/[\u0000-\u0020]/g, '').toLowerCase();
   return /^[a-z][a-z0-9+.-]*:/.test(u) && !/^(https?|mailto|tel):/.test(u);
 };
 
 /** Inline content with unsafe links turned into their plain text. */
 function safeInline(items: InlineContent[]): InlineContent[] {
-  return items.flatMap((i) => (i.type === 'link' && unsafe(i.href) ? i.content : [i]));
+  return items.flatMap((i) => (i.type === 'link' && isUnsafeLink(i.href) ? i.content : [i]));
 }
 
 /** A block with unsafe link targets and media addresses removed (children too). */
 function safeBlock(b: Block): Block {
   const props = { ...b.props };
-  for (const k of ['url', 'link', 'image', 'icon']) if (typeof props[k] === 'string' && unsafe(props[k] as string)) props[k] = '';
+  for (const k of ['url', 'link', 'image', 'icon']) if (typeof props[k] === 'string' && isUnsafeLink(props[k] as string)) props[k] = '';
   let content = b.content;
   if (Array.isArray(content)) content = safeInline(content);
   else if (content && content.type === 'tableContent') {

@@ -219,6 +219,28 @@ export function mapIcon(icon: NotionIcon | null | undefined, ctx: IconCtx): stri
 }
 
 /**
+ * A callout's icon: ErNation's callout draws an emoji only. An emoji is kept; a built-in Notion
+ * icon with an emoji fallback gives that emoji (`icon:emoji_fallback`); any other icon gives null
+ * (the callout's default 💡) and is reported — `icon:custom_emoji` for a custom emoji, else
+ * `icon:notion` with the icon's name or kind.
+ */
+export function calloutIcon(icon: NotionIcon | null | undefined, ctx: IconCtx): string | null {
+  if (!icon) return null;
+  if (icon.type === 'emoji') return icon.emoji || null;
+  if (icon.type === 'custom_emoji') {
+    report(ctx, 'icon:custom_emoji', ctx.pageId, icon.custom_emoji.name || icon.custom_emoji.id);
+    return null;
+  }
+  const named = icon.type === 'icon' ? (icon.icon.name ? { name: icon.icon.name.toLowerCase() } : null) : icon.type === 'external' ? builtInIcon(icon.external.url ?? '') : null;
+  if (named && Object.hasOwn(NOTION_ICON_EMOJI, named.name)) {
+    report(ctx, 'icon:emoji_fallback', ctx.pageId, named.name);
+    return NOTION_ICON_EMOJI[named.name]!;
+  }
+  report(ctx, 'icon:notion', ctx.pageId, named?.name ?? icon.type);
+  return null;
+}
+
+/**
  * A Notion cover → ErNation's cover value: an uploaded file → `ernfile:<sourceKey>`; one of
  * Notion's gallery covers (`/images/page-cover/…`) → null (`cover:notion_gallery`); an external
  * https address → `url:https://…`; anything else → null (`icon:insecure_url`).

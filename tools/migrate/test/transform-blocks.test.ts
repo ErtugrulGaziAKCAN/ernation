@@ -110,7 +110,7 @@ function everyType(): NotionBlockTree[] {
     nb('audio', fileObj('https://prod-files-secure.s3.us-west-2.amazonaws.com/ws/f2/ses.mp3?X-Amz-Signature=def')),
     nb('file', { ...fileObj('https://prod-files-secure.s3.us-west-2.amazonaws.com/ws/f3/rapor.xlsx?sig=1'), name: 'rapor.xlsx' }),
     nb('pdf', fileObj('https://prod-files-secure.s3.us-west-2.amazonaws.com/ws/f4/sozlesme.pdf?sig=2')),
-    nb('bookmark', { url: 'https://example.test/makale', caption: [] }),
+    nb('bookmark', { url: 'https://example.test/makale', caption: [text('Açıklama')] }),
     nb('embed', { url: 'https://example.test/gomulu' }),
     nb('link_preview', { url: 'https://example.test/onizleme' }),
     nb('child_page', { title: 'Alt sayfa' }, [], OTHER_PAGE),
@@ -130,6 +130,7 @@ function everyType(): NotionBlockTree[] {
     nb('tab', {}, [para('Sekme içeriği')]),
     nb('form', {}),
     nb('kanban_magic', {}),
+    nb('paragraph', { rich_text: [mention({ type: 'date', date: { start: '2025-03-01', end: '2025-03-05', time_zone: null } }, 'x')], color: 'default' }),
   ];
 }
 
@@ -241,6 +242,88 @@ describe('transformBlocks', () => {
     const ctx = makeCtx({ synced: new Map([[original.id, original]]) });
     const { blocks } = transformBlocks([reference], ctx);
     expect(blocks.map((x) => [x.id, textOf(x)])).toEqual([[uuidv5(`${reference.id}:${original.children[0]!.id}`), 'Başka sayfadan']]);
+  });
+
+  it('a synced reference whose original is missing keeps its own children and is reported as missing', () => {
+    const missing = '5c000000-0000-4000-8000-0000000000aa';
+    const withKids = nb('synced_block', { synced_from: { type: 'block_id', block_id: missing } }, [para('Notion okudu'), para('İkinci')]);
+    const bare = nb('synced_block', { synced_from: { type: 'block_id', block_id: missing } });
+    const ctx = makeCtx();
+    const { blocks } = transformBlocks([withKids, bare], ctx);
+    expect(blocks.map((x) => [x.id, x.type, textOf(x)])).toEqual([
+      [uuidv5(`${withKids.id}:${withKids.children[0]!.id}`), 'paragraph', 'Notion okudu'],
+      [uuidv5(`${withKids.id}:${withKids.children[1]!.id}`), 'paragraph', 'İkinci'],
+      [bare.id, 'callout', "Notion'daki «synced_block» bloğu taşınamadı."],
+    ]);
+    // A lost link is never reported as a good copy (block:synced_link).
+    expect(ctx.report.items).toEqual([
+      { kind: 'dropped', object: withKids.id, what: 'block:synced_missing', detail: missing },
+      { kind: 'dropped', object: bare.id, what: 'block:synced_missing', detail: missing },
+    ]);
+  });
+
+  it("a callout keeps an emoji icon, takes a Notion icon's emoji fallback, and reports any other icon", () => {
+    const tree = [
+      nb('callout', { rich_text: [text('a')], icon: { type: 'external', external: { url: 'https://www.notion.so/icons/soccer_gray.svg' } }, color: 'gray_background' }),
+      nb('callout', { rich_text: [text('b')], icon: { type: 'external', external: { url: 'https://www.notion.so/icons/checklist_green.svg' } }, color: 'gray_background' }),
+      nb('callout', { rich_text: [text('c')], icon: { type: 'external', external: { url: 'https://example.test/i.png' } }, color: 'gray_background' }),
+    ];
+    const ctx = makeCtx();
+    const { blocks } = transformBlocks(tree, ctx);
+    expect(blocks.map((x) => x.props.icon)).toEqual(['⚽', '💡', '💡']);
+    expect(ctx.report.items).toEqual([
+      { kind: 'mapped', object: tree[0]!.id, what: 'icon:emoji_fallback', detail: 'soccer' },
+      { kind: 'unsupported', object: tree[1]!.id, what: 'icon:notion', detail: 'checklist' },
+      { kind: 'unsupported', object: tree[2]!.id, what: 'icon:notion', detail: 'external' },
+    ]);
+  });
+
+  it("a callout's text colour colours its text, not its box", () => {
+    const tree = [nb('callout', { rich_text: [text('Kırmızı'), text('mavi', { color: 'blue' }), text('bağ', {}, 'https://example.test')], icon: { type: 'emoji', emoji: '🔥' }, color: 'red' })];
+    const { blocks } = transformBlocks(tree, makeCtx());
+    expect(blocks[0]!.props.backgroundColor).toBe('default');
+    expect(blocks[0]!.content).toEqual([
+      { type: 'text', text: 'Kırmızı', styles: { textColor: 'red' } },
+      { type: 'text', text: 'mavi', styles: { textColor: 'blue' } },
+      { type: 'link', href: 'https://example.test', content: [{ type: 'text', text: 'bağ', styles: { textColor: 'red' } }] },
+    ]);
+  });
+
+  it('PowerShell code is plain code and reported like any language the code block lacks', () => {
+    const tree = [nb('code', { rich_text: [text('Get-Item .')], language: 'powershell', caption: [] })];
+    const ctx = makeCtx();
+    const { blocks } = transformBlocks(tree, ctx);
+    expect(blocks[0]!.props.language).toBe('text');
+    expect(ctx.report.items).toEqual([{ kind: 'unsupported', object: tree[0]!.id, what: 'code:language', detail: 'powershell' }]);
+  });
+
+  it("a bookmark's caption follows it as a paragraph; an unsafe address is emptied and reported without the address", () => {
+    const tree = [
+      nb('bookmark', { url: 'https://example.test/makale', caption: [text('Okunacak', { bold: true })] }),
+      nb('embed', { url: 'javascript:alert(1)', caption: [] }),
+      nb('unsupported', {}),
+    ];
+    const ctx = makeCtx({ overrides: { [tree[2]!.id]: { type: 'bookmark', url: 'data:text/html,x' } } });
+    const { blocks } = transformBlocks(tree, ctx);
+    expect(blocks.map((x) => [x.id, x.type, x.props.url ?? textOf(x)])).toEqual([
+      [tree[0]!.id, 'bookmark', 'https://example.test/makale'],
+      [uuidv5(`${tree[0]!.id}:caption`), 'paragraph', 'Okunacak'],
+      [tree[1]!.id, 'bookmark', ''],
+      [tree[2]!.id, 'bookmark', ''],
+    ]);
+    expect(blocks[1]!.content).toEqual([{ type: 'text', text: 'Okunacak', styles: { bold: true } }]);
+    expect(ctx.report.items).toEqual([
+      { kind: 'unsupported', object: tree[1]!.id, what: 'block:embed' },
+      { kind: 'dropped', object: tree[1]!.id, what: 'link:unsafe' },
+      { kind: 'dropped', object: tree[2]!.id, what: 'link:unsafe' },
+    ]);
+  });
+
+  it('a link block to an unmigrated page is a paragraph linking to its Notion address', () => {
+    const tree = [nb('link_to_page', { type: 'page_id', page_id: UNMIGRATED })];
+    const { blocks } = transformBlocks(tree, makeCtx());
+    const href = `https://www.notion.so/${hex(UNMIGRATED)}`;
+    expect(blocks[0]!.content).toEqual([{ type: 'link', href, content: [{ type: 'text', text: href, styles: {} }] }]);
   });
 
   it('a mermaid code block becomes a mermaid block', () => {
@@ -479,6 +562,21 @@ describe('transformRichText', () => {
       'text:d',
       'text:e',
       '/docs/rehber',
+    ]);
+  });
+
+  it('an unsafe link keeps its text and is reported without its address', () => {
+    const c = ctx();
+    transformRichText([text('x', {}, 'javascript:alert(1)')], c);
+    expect(c.report.items).toEqual([{ kind: 'dropped', object: PAGE, what: 'link:unsafe' }]);
+  });
+
+  it('a date range mention reads as two date mentions with an arrow', () => {
+    const out = transformRichText([mention({ type: 'date', date: { start: '2025-03-01', end: '2025-03-05', time_zone: null } }, 'x')], ctx());
+    expect(out).toEqual([
+      { type: 'mention', props: { kind: 'date', id: '', date: '2025-03-01', label: '' }, content: undefined },
+      { type: 'text', text: ' → ', styles: {} },
+      { type: 'mention', props: { kind: 'date', id: '', date: '2025-03-05', label: '' }, content: undefined },
     ]);
   });
 
