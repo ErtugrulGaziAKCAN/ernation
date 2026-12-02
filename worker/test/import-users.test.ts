@@ -1,5 +1,7 @@
 import { env, SELF } from 'cloudflare:test';
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { joinInvite } from '../src/auth/invites';
+import { createPendingUser } from '../src/auth/signup';
 import { purgePendingSignups, PENDING_MS } from '../src/users/signups';
 import { b64url, bootstrapOwner, cookieOf, createTeamspace, insertPage, joinWith, newUser, ORIGIN, send, sha256Hex, type Who } from './helpers';
 
@@ -46,7 +48,7 @@ async function mapOf(users: Person[], dryRun = false): Promise<Record<string, { 
   return ((await res.json()) as { map: Record<string, { user_id: string | null; status: string }> }).map;
 }
 type Row = { id: string; email: string; name: string; role: string; status: string; avatar: string | null; placeholder: number; source: string | null;
-  claim_email: string | null; disabled_at: number | null; pw_hash: string | null; google_sub: string | null };
+  claim_email: string | null; disabled_at: number | null; pw_hash: string | null; google_sub: string | null; signup_via: string | null };
 const userById = (id: string) => e.DB.prepare('SELECT * FROM users WHERE id = ?').bind(id).first<Row>();
 const userCount = async () => (await e.DB.prepare('SELECT COUNT(*) AS n FROM users').first<{ n: number }>())!.n;
 /** A placeholder for `email` (an accepted person), made through the import. */
@@ -60,6 +62,56 @@ const creds = () => ({ key: b64url(crypto.getRandomValues(new Uint8Array(32))), 
 let ip = 0;
 const signup = (email: string, name = 'Kayıt Olan') =>
   send('POST', '/auth/signup', null, { email, name, ...creds() }, { 'CF-Connecting-IP': `198.51.100.${++ip}` });
+/**
+ * A D1 binding whose first batch runs `stmts` first: another request's writes landing between this
+ * request's read and its write batch.
+ */
+function interleaved(stmts: () => D1PreparedStatement[]): D1Database {
+  let done = false;
+  return new Proxy(e.DB, {
+    get(target, key) {
+      if (key === 'batch') {
+        return async (list: D1PreparedStatement[]) => {
+          if (!done) {
+            done = true;
+            await target.batch(stmts());
+          }
+          return target.batch(list);
+        };
+      }
+      const v = Reflect.get(target, key) as unknown;
+      return typeof v === 'function' ? (v as (...a: unknown[]) => unknown).bind(target) : v;
+    },
+  });
+}
+/** What an unverified password sign-up's claim writes into placeholder `id` for `email`, with a session. */
+const pendingClaim = (id: string, email: string) => [
+  e.DB.prepare(
+    `UPDATE users SET email = ?2, status = 'pending', role = 'guest', pw_salt = 'x', pw_hash = 'saldirgan', signup_via = 'password',
+       placeholder = 0, claim_email = NULL, disabled_at = NULL, created_at = ?3 WHERE id = ?1`,
+  ).bind(id, email, Date.now()),
+  e.DB.prepare(`INSERT INTO sessions (token_hash, user_id, created_at, expires_at, last_seen_at, client) VALUES (?1, ?2, 0, ?3, 0, 'web')`)
+    .bind(`saldirgan-${id}`, id, Date.now() + 86_400_000),
+];
+/** What a verified claim (another invite's join) writes into placeholder `id` for `email`. */
+const activeClaim = (id: string, email: string) => [
+  e.DB.prepare(
+    `UPDATE users SET email = ?2, status = 'active', role = 'member', pw_salt = 'x', pw_hash = 'kazanan', placeholder = 0, claim_email = NULL,
+       disabled_at = NULL, created_at = ?3 WHERE id = ?1`,
+  ).bind(id, email, Date.now()),
+];
+const inviteToken = async (body: Record<string, unknown>) => {
+  const res = await send('POST', '/auth/invite', owner, body);
+  expect(res.status).toBe(200);
+  const url = ((await res.json()) as { url: string }).url;
+  return url.slice(url.indexOf('#') + 1);
+};
+const joinInput = (token: string, name: string) => ({
+  token, name, key: crypto.getRandomValues(new Uint8Array(32)) as Uint8Array<ArrayBuffer>, salt: b64url(crypto.getRandomValues(new Uint8Array(16))),
+});
+const sessionsOf = async (id: string) =>
+  ((await e.DB.prepare('SELECT token_hash FROM sessions WHERE user_id = ? ORDER BY token_hash').bind(id).all<{ token_hash: string }>()).results).map((r) => r.token_hash);
+const usedAt = async (token: string) => (await e.DB.prepare('SELECT used_at FROM invites WHERE token_hash = ?').bind(await sha256Hex(token)).first<{ used_at: number | null }>())!.used_at;
 const isMember = async (tsId: string, userId: string) =>
   (await e.DB.prepare('SELECT 1 AS x FROM teamspace_members WHERE teamspace_id = ? AND user_id = ?').bind(tsId, userId).first()) !== null;
 
@@ -258,6 +310,96 @@ describe('a placeholder is no account', () => {
   });
 });
 
+describe('review round 1: races, names and mapping edges', () => {
+  it('a verified join wins over an unverified pending claim that lands between its read and its write (review 1)', async () => {
+    const id = await placeholderFor('Fırat Notion', 'firat@ernation.test');
+    const token = await inviteToken({ email: 'firat@ernation.test', role: 'member' });
+    const r = await joinInvite(interleaved(() => pendingClaim(id, 'firat@ernation.test')), joinInput(token, 'Fırat'));
+    expect(r.user).toMatchObject({ id, name: 'Fırat Notion', role: 'member' });
+    const row = (await userById(id))!;
+    expect(row).toMatchObject({ status: 'active', role: 'member', placeholder: 0, signup_via: null });
+    expect(row.pw_hash).not.toBe('saldirgan');
+    // The unverified request's session is gone; only the join's own remains.
+    expect(await sessionsOf(id)).toEqual([await sha256Hex(r.sessionToken)]);
+    expect(await usedAt(token)).not.toBeNull();
+  });
+
+  it('a join that loses its placeholder to another verified claim signs no one in and keeps its invite (review 1)', async () => {
+    const id = await placeholderFor('Gizem Notion', 'gizem@ernation.test');
+    const page = await insertPage({ title: 'Misafir sayfası', createdBy: owner.id, teamspace: ts });
+    const first = await inviteToken({ email: 'gizem@ernation.test', role: 'member' });
+    const second = await inviteToken({ email: 'gizem@ernation.test', role: 'guest', page_id: page, level: 'edit' });
+    expect(first).not.toBe(second);
+    await expect(joinInvite(interleaved(() => activeClaim(id, 'gizem@ernation.test')), joinInput(second, 'Gizem'))).rejects.toMatchObject({ status: 409 });
+    expect((await userById(id))!.pw_hash).toBe('kazanan');
+    expect(await sessionsOf(id)).toEqual([]);
+    expect(await usedAt(second)).toBeNull();
+    expect(await e.DB.prepare('SELECT COUNT(*) AS n FROM acl_grants WHERE principal = ?').bind(`u:${id}`).first()).toEqual({ n: 0 });
+  });
+
+  it('a pending sign-up that loses its placeholder to a verified claim writes nothing and answers exists (review 1)', async () => {
+    const id = await placeholderFor('Hande Notion', 'hande@ernation.test');
+    const changesBefore = await e.DB.prepare('SELECT COUNT(*) AS n FROM changes').first<{ n: number }>();
+    const r = await createPendingUser(
+      interleaved(() => activeClaim(id, 'hande@ernation.test')),
+      { email: 'hande@ernation.test', name: 'Hande', pwSalt: 'x', pwHash: 'h', googleSub: null, via: 'password' },
+      '203.0.113.77',
+    );
+    expect(r).toEqual({ ok: false, reason: 'exists' });
+    expect(await sessionsOf(id)).toEqual([]);
+    expect(await e.DB.prepare(`SELECT COUNT(*) AS n FROM register_quota WHERE key = 'signup:203.0.113.77'`).first()).toEqual({ n: 0 });
+    expect(await e.DB.prepare('SELECT COUNT(*) AS n FROM changes').first()).toEqual(changesBefore);
+  });
+
+  it('an unverified sign-up that claims a placeholder does not learn the imported name (review 3)', async () => {
+    await placeholderFor('Gizli Ad Soyad', 'ilker@ernation.test');
+    const c = creds();
+    const res = await send('POST', '/auth/signup', null, { email: 'ilker@ernation.test', name: 'Yazılan', ...c }, { 'CF-Connecting-IP': '203.0.113.78' });
+    expect(res.status).toBe(200);
+    const me = (await (await send('GET', '/auth/me', { id: '', role: 'guest', cookie: cookieOf(res) })).json()) as { user: { name: string } };
+    expect(me.user.name).toBe('ilker');
+    const login = await send('POST', '/auth/login', null, { email: 'ilker@ernation.test', key: c.key });
+    expect(login.status).toBe(200);
+    const text = await login.text();
+    expect(text).not.toContain('Gizli');
+    expect((JSON.parse(text) as { user: { name: string } }).user.name).toBe('ilker');
+    // The owner still sees whom the request claims.
+    const list = (await (await send('GET', '/api/signups', owner)).json()) as { signups: { email: string; name: string }[] };
+    expect(list.signups.find((x) => x.email === 'ilker@ernation.test')?.name).toBe('Gizli Ad Soyad');
+  });
+
+  it('an override for a person the run already made a placeholder of is refused (review 4)', async () => {
+    const p = person('Ali Notion', 'ali-notion@ernation.test', { accept_placeholder: true });
+    const placeholder = (await mapOf([p]))[p.notion_id]!.user_id!;
+    const res = await importPeople([{ ...p, user_id: ayse.id }]);
+    expect(res.status).toBe(400);
+    expect(await res.json()).toMatchObject({ code: 'invalid_import_record', params: { notion_id: p.notion_id } });
+    expect((await userById(placeholder))?.source).toBe(`notion:${p.notion_id}`);
+    // An override naming the account the person already maps to stays fine.
+    const q = person('Ayşe Tekrar', 'ayse.tekrar@ernation.test', { user_id: ayse.id });
+    expect((await mapOf([q]))[q.notion_id]).toEqual({ user_id: ayse.id, status: 'active' });
+    expect((await mapOf([q]))[q.notion_id]).toEqual({ user_id: ayse.id, status: 'active' });
+  });
+
+  it('an email matching a disabled account maps to it as a placeholder (review 5)', async () => {
+    const gone = await newUser(owner, 'ayrildi@ernation.test', 'member');
+    expect((await send('PATCH', `/api/users/${gone.id}`, owner, { disabled: true })).status).toBe(200);
+    const p = person('Ayrıldı', 'Ayrildi@Ernation.test');
+    expect(await mapOf([p])).toEqual({ [p.notion_id]: { user_id: gone.id, status: 'placeholder' } });
+    expect(await mapOf([p])).toEqual({ [p.notion_id]: { user_id: gone.id, status: 'placeholder' } });
+  });
+
+  it('a bot never maps to an account by email, so it never becomes claimable (review 6)', async () => {
+    const pending = await signup('bot-adresi@ernation.test');
+    expect(pending.status).toBe(200);
+    const bot = person('Otomasyon İki', 'bot-adresi@ernation.test', { bot: true });
+    const id = (await mapOf([bot]))[bot.notion_id]!.user_id!;
+    const row = (await userById(id))!;
+    expect(row).toMatchObject({ placeholder: 1, role: 'guest', claim_email: null });
+    expect(await e.DB.prepare('SELECT source FROM users WHERE email = ?').bind('bot-adresi@ernation.test').first()).toEqual({ source: null });
+  });
+});
+
 // --- Google first sign-in (a fake Google, as in google.test.ts) ---------------------------------
 
 const CLIENT_ID = 'test-client.apps.googleusercontent.test';
@@ -329,6 +471,17 @@ describe('claiming through Google', () => {
     // Signs in again with Google as an active account.
     const again = await googleSignIn('deniz@ernation.test', 'sub-deniz');
     expect(again.headers.get('location')).toBe('/');
+  });
+
+  it('a Google sign-in with a live invite takes over an unverified pending claim of the placeholder (review 1)', async () => {
+    const id = await placeholderFor('Jale Notion', 'jale@ernation.test');
+    expect((await send('POST', '/auth/invite', owner, { email: 'jale@ernation.test', role: 'member' })).status).toBe(200);
+    await e.DB.batch(pendingClaim(id, 'jale@ernation.test'));
+    const res = await googleSignIn('jale@ernation.test', 'sub-jale');
+    expect(res.headers.get('location')).toBe('/');
+    expect(await userById(id)).toMatchObject({ status: 'active', role: 'member', google_sub: 'sub-jale', pw_hash: null, name: 'Jale Notion' });
+    expect(await sessionsOf(id)).not.toContain(`saldirgan-${id}`);
+    expect(await isMember(ts, id)).toBe(true);
   });
 
   it('a Google first sign-in with a live invite claims the placeholder as an active account', async () => {

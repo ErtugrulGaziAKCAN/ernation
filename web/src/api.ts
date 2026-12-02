@@ -235,6 +235,8 @@ export type RowProperties = {
   titles?: Record<string, string>;
   /** Relation property → its database, for relations whose database the schema leaves unnamed but which hold rows the reader sees (F19). */
   relation_targets?: Record<string, string>;
+  /** Names of the people the row names whom the reader may not list (as a query's `people`). */
+  people?: Record<string, string>;
 };
 /** POST /api/databases/:id/rows/read: the rows of those ids the reader can see (F19). */
 export type RowsRead = { database: { id: string; title: string | null; schema: Schema; layout?: unknown }; rows: DbRow[]; titles?: Record<string, string> };
