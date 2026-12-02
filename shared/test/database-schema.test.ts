@@ -6,7 +6,9 @@ import {
   ROLLUP_FUNCTIONS,
   ROLLUP_FUNCTIONS_BY_TYPE,
   rollupResultType,
+  peopleNotify,
   validateSchema,
+  type PeopleConfig,
   type FType,
   type PropertyDef,
   type Schema,
@@ -254,5 +256,17 @@ describe('rollup result types', () => {
         expect(rollupResultType(fn, p(type), 'any'), `${type} ${fn}`).toBeNull();
       }
     }
+  });
+});
+
+describe('people notify (F44)', () => {
+  it('a missing notify is all; users and none are kept; anything else is refused', () => {
+    const people = (config: unknown) => ok(input([titleProp, { id: 'kisi0001', name: 'Sorumlu', type: 'people', config }]), new Map()).properties[1]!.config;
+    expect(people(undefined)).toEqual({ limit: null, notify: 'all' });
+    expect(people({ notify: 'users' })).toEqual({ limit: null, notify: 'users' });
+    expect(people({ limit: 1, notify: 'none' })).toEqual({ limit: 1, notify: 'none' });
+    expect(validateSchema(input([titleProp, { id: 'kisi0001', name: 'Sorumlu', type: 'people', config: { notify: 'groups' } }]), new Map()).ok).toBe(false);
+    expect(peopleNotify({ limit: null } as PeopleConfig)).toBe('all');
+    expect(peopleNotify({ limit: null, notify: 'none' })).toBe('none');
   });
 });

@@ -751,9 +751,10 @@ describe('comment writes (Plan 6 Task 3, spec §12)', () => {
       // reachable: the recipient's rank on the page (rankOnPageSql, unchanged, F4/F21) alone reads
       // ~16 rows for an owner in three teamspaces; the rest is the thread, comment, notification and
       // inbox_seq rows, the checks and the read-back (spec §12). Writes: thread 3 (row, 2 indexes),
-      // comment 4 (row, 3 indexes), one notification 4 (row, 3 indexes), inbox_seq 1.
+      // comment 4 (row, 3 indexes), one notification 4 (row, 3 indexes), inbox_seq 1. Plan 6 Task 7:
+      // an unread notification is also in notifications_unread (0027): create 52 / 13, reply 52 / 12.
       expect(m.read).toBeLessThanOrEqual(60);
-      expect(m.written).toBeLessThanOrEqual(12);
+      expect(m.written).toBeLessThanOrEqual(13);
     }
   });
 
@@ -785,7 +786,8 @@ describe('comment writes (Plan 6 Task 3, spec §12)', () => {
 // Read: the mention check twice (the checks row and the thread's guard, ~95 rows each for a guest:
 // their listable set), the notifications (21 recipients × their rank on a page with 22 grants,
 // ~58 each), the inbox_seq bump (~9 a person). Written: thread 3, comment 4, 21 notifications × 4, 21 bumps.
-const COMMENT_20 = { read: 1652, written: 112 };
+// Plan 6 Task 7: each of the 21 notifications also writes its notifications_unread entry (0027): 112 → 133 written.
+const COMMENT_20 = { read: 1656, written: 133 };
 
 /** Rows written by each subtree writer on a 500- and a 3,000-row database (measured, spec §12, P4-R83 I2). */
 // Before (the trigger per row, one change row per row): 500 rows wrote 2,523 / 2,520 / 5,013 / 3,506 /
@@ -1051,7 +1053,10 @@ describe('D1 rows of a CSV import (Plan 6 Task 10, spec §12)', () => {
     // Measured (after Tasks 1 and 8): cells 2,657 read, 1,802 written; rows form 2,651 and 1,802 (each new row's insert
     // and change row with their index entries, and the permission rule the guard evaluates per row).
     // The cells form adds only the people the importer may list (refStatements' agent read).
-    expect(warm.read).toBeLessThanOrEqual(2_700);
+    // Merged with Task 6 (Task 7 fix round 1): cells 2,885, rows form 2,858. 0024's `pages.backlinks`
+    // column CHECK reads one row per inserted page (measured: the same column without its CHECK
+    // reads 2,687, as before).
+    expect(warm.read).toBeLessThanOrEqual(2_950);
     // The difference is the people the importer may list: one row per account here.
     const accounts = (await env.DB.prepare('SELECT COUNT(*) AS n FROM users').first<number>('n'))!;
     expect(warm.read - plain.read).toBeLessThanOrEqual(accounts + 5);

@@ -1,18 +1,23 @@
 import { Hono, type Context } from 'hono';
 import { checkLevel, pageAccess } from '../acl/acl';
 import { fail, jsonBody, requireJson, UUID } from '../auth/http';
-import { requireUser, type AuthUser } from '../auth/session';
+import type { Block, CommentData, ThreadData } from '@ernation/shared';
+import { hasCapability, isAgent, requireUser, type AuthUser } from '../auth/session';
+import { langOf } from '../content/content';
+import { maskBody, visibilityOf } from './agent';
 import type { AppEnv } from '../env';
 import { requireLive, requireTemplateWrite } from '../pages/write';
 import { roomStub } from '../rooms/page-room';
-import { threadJsonSql, type ThreadOp, type ThreadOpResult } from './thread-ops';
+import { threadJsonSql, type ThreadActor, type ThreadOp, type ThreadOpResult } from './thread-ops';
 
 // Comment threads over REST (Plan 6 Task 3), mounted at /api/pages: the paths of BlockNote's
 // RESTYjsThreadStore under /api/pages/:id/threads. A write costs the session lookup, one D1 call
 // (`pageAccess`: the caller's level on the live page) and one `PageRoom.threadOp` RPC, which writes
-// D1 and then the room's `threads` map (open editors get it live). Writes need the web session
-// (F26: access tokens may read a thread, not write one). Ids are optional and client-made (UUID
-// v4), so a retried request finds what the first one wrote.
+// D1 and then the room's `threads` map (open editors get it live). Access tokens write threads too
+// since Plan 7 Task 6 (P7-R19/F12; F26's session rule is lifted for them): the capability table
+// gates them (`insert_comments`, api-capability.ts) and their comments store the token as
+// `comments.via`. A token without `read_comments` gets only the thread's id back, never the thread.
+// Ids are optional and client-made (UUID v4), so a retried request finds what the first one wrote.
 
 export const threads = new Hono<AppEnv>();
 
@@ -28,12 +33,16 @@ function idOr(v: unknown): string {
   return v as string;
 }
 
-/** The caller of a thread write: a web session (F26). */
-async function writer(c: Context<AppEnv>): Promise<AuthUser> {
-  const me = await requireUser(c);
-  if (me.via !== 'session') fail(403, 'account_session_required');
-  return me;
-}
+/** The caller of a thread write: a web session, or an access token that holds `insert_comments` (requireUser's gate). */
+const writer = (c: Context<AppEnv>): Promise<AuthUser> => requireUser(c);
+
+/** Who writes, as the room takes it: with the agent's connection (stored as comments.via). */
+export const threadActor = (me: AuthUser, level: ThreadActor['level']): ThreadActor => ({
+  id: me.id,
+  name: me.name,
+  level,
+  ...(me.connection ? { connection: me.connection.id, connectionLabel: me.connection.label } : {}),
+});
 
 async function body(c: Context<AppEnv>): Promise<Record<string, unknown>> {
   requireJson(c);
@@ -48,13 +57,29 @@ async function body(c: Context<AppEnv>): Promise<Record<string, unknown>> {
 async function write(c: Context<AppEnv>, me: AuthUser, pageId: string, op: ThreadOp): Promise<Response> {
   const access = requireLive((await pageAccess(c.env.DB, me, pageId)).access, 'comment');
   // A database template and every page under it are the database's to change (P6-R65, P6-R68):
-  // their comments too need `edit` (and the web session, already required).
+  // their comments too need `edit` and the web session (an agent: account_session_required).
   requireTemplateWrite(me, access);
   const { page, level } = access;
   if (page.kind === 'database') fail(400, 'database_has_no_content');
-  const r = (await roomStub(c.env, page.id).threadOp(op, { id: me.id, name: me.name, level }, page.id)) as ThreadOpResult;
+  const r = (await roomStub(c.env, page.id).threadOp(op, threadActor(me, level), page.id)) as ThreadOpResult;
   if (!r.ok) fail(r.status, r.code, r.params ? { params: r.params } : {});
-  return c.json(r.thread);
+  // A token that may write comments but not read them learns nothing of the thread but its id.
+  if (!hasCapability(me, 'read_comments')) return c.json({ id: r.thread.id });
+  return c.json(await threadFor(c, me, r.thread));
+}
+
+/**
+ * A thread as a token caller may read it (P7-R66, P7-R68): a mention of or a link to a page it
+ * cannot see, template content included, reads as the placeholder, as on /v1 and MCP (`maskBody`);
+ * one D1 call, only when a body names a page. A web session reads the thread as stored.
+ */
+async function threadFor(c: Context<AppEnv>, me: AuthUser, thread: ThreadData): Promise<ThreadData> {
+  if (!isAgent(me)) return thread;
+  const origin = new URL(c.req.url).origin;
+  const bodies = thread.comments.flatMap((x) => (Array.isArray(x.body) ? [x.body as Block[]] : []));
+  const visible = await visibilityOf(c.env.DB, me, bodies, origin);
+  const lang = langOf(c.req.header('accept-language'));
+  return { ...thread, comments: thread.comments.map((x) => (Array.isArray(x.body) ? ({ ...x, body: maskBody(x.body as Block[], visible, origin, lang) }) as CommentData : x)) };
 }
 
 /** A thread or comment id from the path: an odd one is a thread or comment that does not exist. */
@@ -154,5 +179,6 @@ threads.get('/:id/threads/:t', async (c) => {
   checkLevel(access, 'view');
   const j = (extra[0]?.results[0] as { j?: string } | undefined)?.j;
   if (!j) fail(404, 'thread_not_found');
+  if (isAgent(me)) return c.json({ thread: await threadFor(c, me, JSON.parse(j) as ThreadData) });
   return c.body(`{"thread":${j}}`, 200, { 'content-type': 'application/json; charset=UTF-8' });
 });

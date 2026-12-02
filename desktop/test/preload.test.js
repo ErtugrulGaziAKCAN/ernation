@@ -10,11 +10,11 @@ const path = require('node:path');
 // web app blocks a close only in shells that ask; older shells lack the flag and close normally.
 
 /** Runs preload.js with a stubbed electron and page; what it exposed (undefined when nothing). */
-function loadPreload(pageOrigin, appOrigin = 'https://app.example.test') {
+function loadPreload(pageOrigin, appOrigin = 'https://app.example.test', invoked = []) {
   const exposed = {};
   const electron = {
     contextBridge: { exposeInMainWorld: (key, api) => (exposed[key] = api) },
-    ipcRenderer: { on() {}, invoke: async () => null },
+    ipcRenderer: { on() {}, invoke: async (channel) => (invoked.push(channel), null) },
   };
   const file = path.join(__dirname, '..', 'src', 'preload.js');
   const realLoad = Module._load;
@@ -52,4 +52,12 @@ test('the bridge can start and cancel Google sign-in (auth:google, auth:google-c
   const bridge = loadPreload('https://app.example.test');
   assert.equal(typeof bridge.googleSignIn, 'function');
   assert.equal(typeof bridge.googleCancel, 'function');
+});
+
+test('focusWindow asks the main process to bring the window forward (window:focus; Plan 6 Task 7)', async () => {
+  const invoked = [];
+  const bridge = loadPreload('https://app.example.test', 'https://app.example.test', invoked);
+  assert.equal(typeof bridge.focusWindow, 'function');
+  await bridge.focusWindow();
+  assert.deepEqual(invoked, ['window:focus']);
 });

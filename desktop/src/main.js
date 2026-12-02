@@ -17,6 +17,7 @@ const { appOrigin, classify, fileWindowNavigation, isCloseShortcut, windowOpenTa
 const { menuTemplate } = require('./menu');
 const { onWillPreventUnload, updateAfterStay } = require('./unload');
 const { createDownloadHandler } = require('./downloads');
+const { bringToFront } = require('./focus');
 const { handoffUrlIn } = require('./handoff');
 const { createSignIn } = require('./signin');
 const { checkUpdate, downloadUpdate, downloadBackoffMs, bundlePath, pruneUpdateLeftovers, prepareInstall } = require('./updates');
@@ -148,6 +149,8 @@ ipcMain.handle('update:check', (event) => (fromApp(event) ? refreshUpdate({ manu
 ipcMain.handle('update:install', (event) => (fromApp(event) ? installUpdate() : null));
 ipcMain.handle('auth:google', (event) => (fromApp(event) ? signIn.start() : null));
 ipcMain.handle('auth:google-cancel', (event) => (fromApp(event) ? signIn.cancel() : null));
+// A system notification's click (Plan 6 Task 7): the app's window comes to the front.
+ipcMain.handle('window:focus', (event) => (fromApp(event) ? bringToFront(win) : null));
 
 /** An ernation:// link from the OS (open-url, launch or second-instance argv). */
 function receiveHandoff(url) {

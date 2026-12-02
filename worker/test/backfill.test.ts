@@ -2,7 +2,7 @@ import { createScheduledController, env, runDurableObjectAlarm, runInDurableObje
 import worker from '../src/index';
 import { blocksToText, normalizeForSearch, type Block, type InlineContent, type Schema } from '@ernation/shared';
 import { beforeAll, describe, expect, it } from 'vitest';
-import { BACKFILL_AT_KEY, BLOCK_INDEX_DAY_KEY, BLOCK_INDEX_PAGES } from '../src/databases/backfill';
+import { BACKFILL_AT_KEY, BACKFILL_KICK, BACKFILL_KICK_KEY, BLOCK_INDEX_DAY_KEY, BLOCK_INDEX_PAGES } from '../src/databases/backfill';
 import type { Workspace } from '../src/databases/workspace-do';
 import type { Env } from '../src/env';
 import { dbHelpers, pid, rows } from './db-helpers';
@@ -281,6 +281,38 @@ describe('the search backfill', () => {
     expect(found.results[0]!.snippet).toContain('kumbara');
     expect(found.results[0]!.snippet).not.toContain('ikramiye');
     expect((await find('ikramiye')).results).toEqual([]);
+  });
+});
+
+describe('the backfill after a deploy (Task 6 review m7)', () => {
+  it('the first wake after the migration that reset it starts the job once; later wakes read only DO storage', async () => {
+    await setProgress('0');
+    try {
+      const first = await runInDurableObject(ws(), async (inst: Workspace, state) => {
+        await state.storage.delete(BACKFILL_KICK_KEY);
+        await state.storage.delete(BACKFILL_AT_KEY);
+        const out = await inst.kickBackfill();
+        return { out, at: await state.storage.get(BACKFILL_AT_KEY), kick: await state.storage.get(BACKFILL_KICK_KEY) };
+      });
+      expect(first.out).toEqual({ started: true });
+      expect(first.at).toEqual(expect.any(Number));
+      expect(first.kick).toBe(BACKFILL_KICK);
+      const counted = await runInDurableObject(ws(), async (inst: Workspace) => {
+        const holder = inst as unknown as { env: Env };
+        const real = holder.env;
+        const c = countingDb(real.DB);
+        holder.env = { ...real, DB: c.db };
+        try {
+          return { out: await inst.kickBackfill(), calls: c.calls() };
+        } finally {
+          holder.env = real;
+        }
+      });
+      expect(counted).toEqual({ out: null, calls: 0 });
+    } finally {
+      await setProgress('done');
+      await runInDurableObject(ws(), (_inst: Workspace, state) => state.storage.delete(BACKFILL_AT_KEY));
+    }
   });
 });
 

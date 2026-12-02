@@ -41,6 +41,8 @@ if (origin && location.origin === origin) {
     googleSignIn: () => ipcRenderer.invoke('auth:google'),
     /** Gives up the pending Google sign-in (Vazgeç, the page's timeout): its browser tab can no longer sign the app in. */
     googleCancel: () => ipcRenderer.invoke('auth:google-cancel'),
+    /** Brings the window to the front (shown and focused): a system notification's click (Plan 6 Task 7). */
+    focusWindow: () => ipcRenderer.invoke('window:focus'),
   });
 
   // The web app's CSS makes room for the macOS window buttons and a drag area.

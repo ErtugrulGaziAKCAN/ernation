@@ -2,7 +2,7 @@ import { expect, type Page, type WebSocketRoute } from '@playwright/test';
 import { en } from '../../web/src/i18n/en';
 import { tr, type Messages } from '../../web/src/i18n/tr';
 import { apiIn, MEMBER, OWNER } from '../helpers';
-import { LAYOUT_ROW, MENUS_BODY, stateFile, TITLES, type PageKey, type Person, type Seed } from './seed';
+import { COMMENT_TITLES, LAYOUT_ROW, MENUS_BODY, stateFile, TITLES, type PageKey, type Person, type Seed } from './seed';
 
 // Every screen of the app the sweep visits, and how to get there from a
 // fresh load. Each matrix cell (theme × language × size) opens every screen
@@ -65,6 +65,15 @@ async function app(page: Page, path: string) {
   await expect(sidebar(page)).toBeVisible({ timeout: 15_000 });
 }
 
+/** The signed-in app with the Inbox panel open and its first page of items (or its empty state) shown. */
+async function inboxPanel(page: Page, m: Messages) {
+  await app(page, '/');
+  await navButton(page, m.sidebar.inbox).click();
+  const box = page.getByRole('dialog', { name: m.inbox.title });
+  await expect(box.getByTestId('inbox-item').or(box.getByTestId('inbox-empty')).first()).toBeVisible();
+  return box;
+}
+
 /** A seeded page, loaded: its own title shows (a 404 or another page is a failure, not a pass). */
 async function seededPage(page: Page, seed: Seed, key: PageKey) {
   await page.goto(`/p/${seed[key]}`);
@@ -78,6 +87,53 @@ async function editorPage(page: Page, seed: Seed, key: PageKey, text: string) {
   await seededPage(page, seed, key);
   await expect(page.getByTestId('page-editor')).toHaveAttribute('data-synced', 'true', { timeout: 15_000 });
   await expect(page.getByTestId('editor-body')).toContainText(text);
+}
+
+/** Selects `word` in the editor's block that shows `line` (a DOM range the editor reads, as a mouse selection would). */
+async function selectInLine(page: Page, line: string, word: string) {
+  const content = page.getByTestId('editor-body').locator('.bn-inline-content', { hasText: line }).first();
+  // Focus goes in at the line's start, away from its words: a screen's next click on `word` (its
+  // thread mark) soon after would otherwise land within ProseMirror's double-click reach (500 ms,
+  // 10 px) and select the word instead of opening the thread.
+  const box = (await content.boundingBox())!;
+  await content.click({ position: { x: 1, y: box.height / 2 } });
+  await content.evaluate((el, w) => {
+    const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
+    for (let n = walker.nextNode(); n; n = walker.nextNode()) {
+      const i = n.textContent!.indexOf(w);
+      if (i < 0) continue;
+      const r = document.createRange();
+      r.setStart(n, i);
+      r.setEnd(n, i + w.length);
+      getSelection()!.removeAllRanges();
+      getSelection()!.addRange(r);
+      return;
+    }
+    throw new Error(`no "${w}"`);
+  }, word);
+  await expect.poll(() => page.evaluate(() => getSelection()?.toString())).toBe(word);
+}
+
+/**
+ * One of this cell's comment pages (Plan 6 Task 4, Seed.commentsPages / commentsScratches), loaded
+ * like seededPage and with its live body connected (the room synced) and `text` shown.
+ */
+async function cellCommentPage(page: Page, { seed, cell }: Ctx, which: 'page' | 'scratch', text: string) {
+  const id = (which === 'page' ? seed.commentsPages : seed.commentsScratches)[cell];
+  if (!id) throw new Error(`no comment ${which} seeded for ${cell}`);
+  await page.goto(`/p/${id}`);
+  await expect(sidebar(page)).toBeVisible({ timeout: 15_000 });
+  await expect(page.getByTestId('page-title')).toHaveText(COMMENT_TITLES[which]);
+  await expect(page.getByTestId('page-not-found')).toHaveCount(0);
+  await expect(page.getByTestId('page-editor')).toHaveAttribute('data-synced', 'true', { timeout: 15_000 });
+  await expect(page.getByTestId('editor-body')).toContainText(text);
+}
+
+/** This cell's "Yorumlu sayfa" (Plan 6 Task 4) with its body and its comments drawn. */
+async function commentsPage(page: Page, ctx: Ctx) {
+  await cellCommentPage(page, ctx, 'page', 'Yorumlu toplantı');
+  await expect(page.getByTestId('editor-body').locator('.bn-thread-mark:not([data-orphan="true"])').first()).toBeVisible();
+  await expect(page.getByTestId('block-comment-badge')).toBeVisible();
 }
 
 /** The history page with its version history open: both seeded versions listed. */
@@ -676,6 +732,36 @@ export const SCREENS: Screen[] = [
       await expect(page.getByTestId('page-editor')).toHaveAttribute('data-synced', 'true', { timeout: 15_000 });
       // The relation shows its project's title once the related database answered.
       await expect(page.getByTestId('row-properties').locator(`[data-property="${seed.taskProps.Proje}"]`)).toContainText('Web sitesi');
+    },
+  },
+  // ---- backlinks and the people notify setting (Plan 6 Task 6) ----
+  {
+    name: 'backlinks-popover',
+    who: 'owner',
+    open: async (page, { seed, m }) => {
+      await seededPage(page, seed, 'plan');
+      await page.getByTestId('backlinks-count').click();
+      // An item reads its icon then its title (Tüm Bloklar has the emoji 🧱): the title is checked on its own.
+      await expect(page.getByTestId('backlinks-popover').getByTestId('backlink-item').locator('.backlink-title')).toHaveText([TITLES.allBlocks]);
+      await expect(page.getByTestId('backlinks-count')).toContainText(m.backlinks.count(1));
+    },
+  },
+  {
+    name: 'backlinks-expanded',
+    who: 'owner',
+    open: async (page, { seed, m }) => {
+      await seededPage(page, seed, 'backlinkTarget');
+      const list = page.getByTestId('backlinks');
+      await expect(list.getByRole('heading', { name: new RegExp(m.backlinks.title) })).toBeVisible();
+      await expect(list.getByTestId('backlink-item').locator('.backlink-title')).toHaveText([TITLES.backlinkSource]);
+    },
+  },
+  {
+    name: 'property-people-notify',
+    who: 'owner',
+    open: async (page, ctx) => {
+      const menu = await propertyMenu(page, ctx, 'Sorumlu');
+      await expect(menu.getByTestId('people-notify').getByRole('combobox')).toHaveValue('all');
     },
   },
   // ---- database templates (Plan 6 Task 8) ----
@@ -1972,6 +2058,92 @@ export const SCREENS: Screen[] = [
       await page.mouse.move(4, 4);
     },
   },
+  // ---- comments in the editor (Plan 6 Task 4) ----
+  {
+    name: 'comment-composer',
+    who: 'owner',
+    open: async (page, ctx) => {
+      await commentsPage(page, ctx);
+      await selectInLine(page, 'Yorumlu toplantı', 'notları');
+      await page.locator('.ern-toolbar').getByRole('button', { name: ctx.m.comments.comment, exact: true }).click();
+      await expect(page.getByTestId('comment-composer').locator('[contenteditable="true"]')).toBeVisible();
+    },
+  },
+  {
+    name: 'comment-thread-open',
+    who: 'owner',
+    open: async (page, ctx) => {
+      await commentsPage(page, ctx);
+      await page.getByTestId('editor-body').locator('.bn-thread-mark:not([data-orphan="true"])', { hasText: 'toplantı' }).first().click();
+      const thread = page.getByTestId('comment-thread');
+      await expect(thread).toContainText('Toplantı tarihini netleştirelim.');
+      await expect(thread).toContainText('Perşembe uygun mu?');
+      await expect(thread.locator('.bn-comment-reaction')).toBeVisible();
+      await page.mouse.move(4, 4);
+    },
+  },
+  {
+    name: 'comment-thread-resolved',
+    who: 'owner',
+    open: async (page, ctx) => {
+      // A thread on a line of its own in this cell's "Çözülecek yorumlar", resolved: it stays open, with its menu.
+      await cellCommentPage(page, ctx, 'scratch', 'Çözülecek cümle');
+      const word = ctx.cell.replace(/[^a-z0-9]/gi, '');
+      await page.getByTestId('editor-body').locator('.bn-inline-content').last().click();
+      await page.keyboard.press('End');
+      await page.keyboard.press('Enter');
+      await page.keyboard.type(`Hücre ${word} satırı`);
+      await selectInLine(page, `Hücre ${word}`, word);
+      await page.locator('.ern-toolbar').getByRole('button', { name: ctx.m.comments.comment, exact: true }).click();
+      await page.getByTestId('comment-composer').locator('[contenteditable="true"]').click();
+      await page.keyboard.type(ctx.m.comments.resolve);
+      await page.keyboard.press('Enter');
+      // Sent once the composer closes: the mark shows a moment before (the room's copy), and the send's
+      // last step (the caret after the text) would close a thread clicked open meanwhile.
+      await expect(page.getByTestId('comment-composer')).toHaveCount(0);
+      const mark = page.getByTestId('editor-body').locator('.bn-thread-mark:not([data-orphan="true"])', { hasText: word });
+      await mark.click();
+      const thread = page.getByTestId('comment-thread');
+      const first = thread.locator('.bn-thread-comment').first();
+      await first.hover();
+      await first.getByRole('button', { name: ctx.m.comments.resolve }).click();
+      await expect(thread).toHaveAttribute('data-resolved', 'true');
+      await expect(thread).toContainText(ctx.m.comments.resolvedBy(OWNER.name));
+      await thread.getByRole('button', { name: ctx.m.comments.threadMenu }).click();
+      await expect(page.getByRole('menuitem', { name: ctx.m.comments.reopen })).toBeVisible();
+    },
+  },
+  {
+    name: 'comment-block-badge',
+    who: 'owner',
+    open: async (page, ctx) => {
+      await commentsPage(page, ctx);
+      await page.getByTestId('block-comment-badge').click();
+      await expect(page.getByTestId('block-comment-popover').getByTestId('comment-thread')).toContainText('Bu görsel kapakta kullanılsın.');
+    },
+  },
+  {
+    name: 'comment-reaction-picker',
+    who: 'owner',
+    open: async (page, ctx) => {
+      await commentsPage(page, ctx);
+      await selectInLine(page, 'Son satır', 'satır');
+      await page.locator('.ern-toolbar').getByRole('button', { name: ctx.m.comments.addReaction, exact: true }).click();
+      await expect(page.getByRole('dialog', { name: ctx.m.comments.addReaction }).locator('.emoji-cell').first()).toBeVisible();
+    },
+  },
+  {
+    name: 'comment-viewer',
+    who: 'guest',
+    open: async (page, ctx) => {
+      await commentsPage(page, ctx);
+      await page.getByTestId('editor-body').locator('.bn-thread-mark:not([data-orphan="true"])', { hasText: 'toplantı' }).first().click();
+      const thread = page.getByTestId('comment-thread');
+      await expect(thread).toContainText('Toplantı tarihini netleştirelim.');
+      await expect(thread.locator('.bn-thread-composer')).toHaveCount(0);
+      await page.mouse.move(4, 4);
+    },
+  },
   // ---- the button block (Plan 6 Task 11) ----
   {
     name: 'button-block',
@@ -2182,13 +2354,59 @@ export const SCREENS: Screen[] = [
       await expect(page.getByRole('menu', { name: m.sidebar.workspaceMenu })).toBeVisible();
     },
   },
+  // ---- the Inbox (Plan 6 Task 7): the owner's is empty; the member has a mention, a reply, an assignment and a share ----
   {
-    name: 'inbox',
+    name: 'inbox-empty',
     who: 'owner',
     open: async (page, { m }) => {
+      const box = await inboxPanel(page, m);
+      await expect(box.getByTestId('inbox-empty')).toContainText(m.inbox.empty);
+    },
+  },
+  {
+    name: 'inbox-items',
+    who: 'member',
+    open: async (page, { m }) => {
+      const box = await inboxPanel(page, m);
+      await expect(box.getByTestId('inbox-item')).toHaveCount(4);
+      await expect(box.getByTestId('inbox-item').first()).toHaveAttribute('data-kind', 'share');
+    },
+  },
+  {
+    name: 'inbox-reply',
+    who: 'member',
+    open: async (page, { m }) => {
+      const box = await inboxPanel(page, m);
+      const reply = box.locator('[data-testid="inbox-item"][data-kind="reply"]');
+      await reply.getByRole('textbox', { name: m.inbox.reply }).fill('Tamam, orada olurum.');
+      await expect(reply.getByRole('button', { name: m.inbox.send })).toBeVisible();
+    },
+  },
+  {
+    name: 'inbox-archive',
+    who: 'member',
+    open: async (page, { m }) => {
+      const box = await inboxPanel(page, m);
+      await box.getByRole('tab', { name: m.inbox.archive }).click();
+      await expect(box.getByRole('tab', { name: m.inbox.archive })).toHaveAttribute('aria-selected', 'true');
+      await expect(box.getByTestId('inbox-item').first()).toBeVisible();
+    },
+  },
+  {
+    name: 'inbox-menu',
+    who: 'member',
+    open: async (page, { m }) => {
+      const box = await inboxPanel(page, m);
+      await box.getByRole('button', { name: m.inbox.options }).click();
+      await expect(page.getByRole('menu', { name: m.inbox.options }).getByRole('menuitemcheckbox')).toHaveCount(4);
+    },
+  },
+  {
+    name: 'sidebar-inbox-badge',
+    who: 'member',
+    open: async (page, { m }) => {
       await app(page, '/');
-      await navButton(page, m.sidebar.inbox).click();
-      await expect(page.getByRole('dialog', { name: m.inbox.title })).toBeVisible();
+      await expect(navButton(page, m.sidebar.inbox)).toHaveAccessibleName(`${m.sidebar.inbox}, ${m.inbox.unread(4)}`);
     },
   },
   {

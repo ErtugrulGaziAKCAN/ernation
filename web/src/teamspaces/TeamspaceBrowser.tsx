@@ -36,7 +36,7 @@ export function TeamspaceBrowser({ onClose }: { onClose: () => void }) {
     } catch (e) {
       toast((e as Error).message || m.unexpected);
     }
-    await Promise.all([load(), refreshTree()]);
+    await Promise.all([load(), refreshTree({ masking: true })]);
   };
 
   return (

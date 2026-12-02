@@ -11,6 +11,7 @@ import { unwrap } from '../databases/result';
 import { callerOf, workspace } from '../databases/stub';
 import type { Env } from '../env';
 import { pageDetailJson, pageJson } from './tree';
+import { pageDetailWithBacklinksSql } from './backlinks';
 
 // Page tree writes (spec §4, §7). Each route reads what it needs and writes in
 // as few D1 round trips as it can (one when no position has to be computed
@@ -399,18 +400,20 @@ export async function createPages(
 /** The page fields an open editor shows besides its content, and the write's time; PATCH reports them to the page's room. */
 export type PageMetaOut = {
   cover: string | null; locked: boolean; font: string; small_text: boolean; full_width: boolean;
-  comments_top: 'show' | 'off'; comments_inline: 'margin' | 'minimal'; at: number;
+  comments_top: 'show' | 'off'; comments_inline: 'margin' | 'minimal'; backlinks: 'expanded' | 'popover' | 'off'; at: number;
 };
 
 const FONTS = new Set(['default', 'serif', 'mono']);
 /** Page comment options (Plan 6 Task 3, F39): their allowed values. */
 const COMMENT_OPTIONS = { comments_top: new Set(['show', 'off']), comments_inline: new Set(['margin', 'minimal']) } as const;
+/** How a page shows its backlinks (Plan 6 Task 6, F39). */
+const BACKLINK_MODES = new Set(['expanded', 'popover', 'off']);
 /** The PATCH fields an open editor is told about (PageRoom.pageMeta). */
-const META_KEYS = ['cover', 'locked', 'font', 'small_text', 'full_width', 'comments_top', 'comments_inline'] as const;
+const META_KEYS = ['cover', 'locked', 'font', 'small_text', 'full_width', 'comments_top', 'comments_inline', 'backlinks'] as const;
 
 /**
  * PATCH /api/pages/:id {title?, icon?, cover?, locked?, font?, small_text?, full_width?, comments_top?,
- * comments_inline?}: `edit`
+ * comments_inline?, backlinks?}: `edit`
  * (a database's `locked` needs `full`, P5-R71);
  * a locked page takes only unlocking and the view options (with or without other fields). One D1
  * call. The view options are not in the tree: a body of only those writes no `changes` row and
@@ -455,6 +458,10 @@ export async function patchPage(
     if (typeof body[key] !== 'string' || !COMMENT_OPTIONS[key].has(body[key])) fail(400, 'invalid_request');
     set(`${key} = $1`, body[key]);
   }
+  if (body.backlinks !== undefined) {
+    if (typeof body.backlinks !== 'string' || !BACKLINK_MODES.has(body.backlinks)) fail(400, 'invalid_request');
+    set('backlinks = $1', body.backlinks);
+  }
   if (!sets.length) fail(400, 'nothing_to_change');
   const touches = body.title !== undefined || body.icon !== undefined || body.cover !== undefined;
   const logged = touches || body.locked !== undefined;
@@ -491,11 +498,12 @@ export async function patchPage(
   // A row's title, icon or lock: its database's open tables read it again.
   if (onRow && page.kind === 'row' && page.parent_id && (touches || body.locked !== undefined)) onRow(page.parent_id);
   if (onMeta && META_KEYS.some((k) => body[k] !== undefined)) {
-    const out = (JSON.parse(text) as { page: PageMetaOut | null }).page;
+    // The answer's `backlinks` is `{ mode }` (pageDetailJson); the editors are told the mode.
+    const out = (JSON.parse(text) as { page: (Omit<PageMetaOut, 'backlinks'> & { backlinks: { mode: PageMetaOut['backlinks'] } }) | null }).page;
     if (out) {
       onMeta({
         cover: out.cover, locked: out.locked, font: out.font, small_text: out.small_text, full_width: out.full_width,
-        comments_top: out.comments_top, comments_inline: out.comments_inline, at: params[2] as number,
+        comments_top: out.comments_top, comments_inline: out.comments_inline, backlinks: out.backlinks.mode, at: params[2] as number,
       });
     }
   }
@@ -504,11 +512,11 @@ export async function patchPage(
 
 /**
  * GET /api/pages/:id: the page with its cover, lock, view options and the body's own edit time
- * (pageDetailJson). `view`; a trashed page stays readable (its `trashed_at` says so, and the
- * editor stays read-only). One D1 batch.
+ * (pageDetailJson), and its backlinks (`{ mode, count, first }`, pages/backlinks.ts, F35). `view`;
+ * a trashed page stays readable (its `trashed_at` says so, and the editor stays read-only). One D1 batch.
  */
 export async function pageDetail(db: D1Database, me: AuthUser, id: string): Promise<string> {
-  const { access, extra } = await pageAccess(db, me, id, [pageDetailSelect(db, id, me.id)]);
+  const { access, extra } = await pageAccess(db, me, id, [db.prepare(pageDetailWithBacklinksSql()).bind(id, me.id)]);
   checkLevel(access, 'view');
   return pageBody(extra[0]);
 }
@@ -904,8 +912,8 @@ export type PurgedRow = { id: string; db: string };
  * asks of the Workspace DO); then their room storage and file chunks are queued in
  * `room_purge_queue` for `drainRoomPurges` (rooms/purge.ts), their own ACLs (c:<id>), favorites,
  * database schemas (with their tombstones, `purged_rows`), the linked views they host or show
- * (Plan 5: `linked_views` rows whose host or database goes), comment threads, comments, notifications, history, container
- * block index rows (Plan 7 Task 5) and
+ * (Plan 5: `linked_views` rows whose host or database goes), comment threads, comments, notifications, their links both ways (`page_links`), history,
+ * container block index rows (Plan 7 Task 5) and
  * `files` rows go (the files' sizes leave meta.files_bytes and their shards' bytes), and the pages
  * last; the FTS rows go with them (trigger). Shared by the daily cron (purgeTrash) and the trash's
  * "Kalıcı olarak sil" (purgePage), so both delete the same things.
@@ -923,6 +931,8 @@ function purgeStatements(db: D1Database, set: string, binds: unknown[], now: num
     s(`DELETE FROM comment_threads WHERE page_id IN (${set})`),
     s(`DELETE FROM comments WHERE page_id IN (${set})`),
     s(`DELETE FROM notifications WHERE page_id IN (${set})`),
+    // Backlinks both ways (F37): what the pages linked to, and links to them from pages that stay.
+    s(`DELETE FROM page_links WHERE from_id IN (${set}) OR to_id IN (${set})`),
     s(`DELETE FROM history WHERE page_id IN (${set})`),
     // Their container blocks (Plan 7 Task 5): /v1/blocks finds no block of a page deleted for good.
     s(`DELETE FROM block_index WHERE page_id IN (${set})`),
