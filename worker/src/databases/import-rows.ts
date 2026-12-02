@@ -45,6 +45,7 @@ export async function importRows(ctx: RowsCtx, by: Caller, dbId: string, rows: u
     // Only these fields: never `after` or an icon (the rows go at the end, in order).
     clean.push(values === undefined ? { title } : { title, values: values as Record<string, unknown> });
   }
-  const r = await createRows(ctx, by, dbId, clean, { max: IMPORT_MAX_ROWS, count: true, maxLinked: IMPORT_MAX_LINKED_ROWS });
+  // An import notifies nobody it names (F20).
+  const r = await createRows(ctx, by, dbId, clean, { max: IMPORT_MAX_ROWS, count: true, maxLinked: IMPORT_MAX_LINKED_ROWS, quiet: true });
   return r;
 }

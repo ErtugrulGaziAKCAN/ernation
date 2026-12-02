@@ -729,10 +729,22 @@ test('seed the sweep workspace', async ({ browser }) => {
     ].join('\n\n'),
   );
   await apiIn(owner, 'PUT', `/api/pages/${buttonPage}/share`, { principal: GUEST.email, level: 'view' });
+  // Backlinks (Plan 6 Task 6): "Bağlantı Kaynağı" mentions "Bağlı Not" (shown expanded); both under
+  // Ekip Planı with no subpage block. The room's D1 copy writes the link within a second here.
+  const under = async (title: string) =>
+    (await apiIn<{ page: Page }>(owner, 'POST', '/api/pages', { parent: { kind: 'page', id: plan }, title, subpage_block: false })).page.id;
+  const backlinkTarget = await under(TITLES.backlinkTarget);
+  const backlinkSource = await under(TITLES.backlinkSource);
+  await write(backlinkSource, `Toplantı kararları için <mention-page id="${backlinkTarget}">${TITLES.backlinkTarget}</mention-page> sayfasına bakın.`);
+  await apiIn(owner, 'PATCH', `/api/pages/${backlinkTarget}`, { backlinks: 'expanded' });
+  const linked = (id: string) => apiIn<{ pages: unknown[] }>(owner, 'GET', `/api/pages/${id}/backlinks`).then((r) => r.pages.length);
+  await expect.poll(() => linked(backlinkTarget), { timeout: 20_000 }).toBe(1);
+  await expect.poll(() => linked(plan), { timeout: 20_000 }).toBe(1);
   const dbs = await seedDatabases(owner, genel, priv, memberId);
   const inline = await seedInline(owner, genel, closed, dbs.tasks);
   const seed: Seed = {
-    clientId, redirect: REDIRECT, genel, closed, tree, child, plan, long, privatePage, shared, editor, locked, allBlocks, menus, media, history, historyEmpty, buttonPage, ...dbs, ...inline,
+    clientId, redirect: REDIRECT, genel, closed, tree, child, plan, long, privatePage, shared, editor, locked, allBlocks, menus, media, history, historyEmpty, buttonPage,
+    backlinkTarget, backlinkSource, ...dbs, ...inline,
   };
   writeFileSync(SEED_FILE, JSON.stringify(seed, null, 2));
   await Promise.all([ctx.close(), memberCtx.close(), guestCtx.close()]);

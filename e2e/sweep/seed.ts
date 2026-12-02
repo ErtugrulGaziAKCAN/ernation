@@ -45,6 +45,8 @@ export const TITLES = {
   taskTemplate: 'Toplantı',
   templateDemo: 'Şablon denemesi',
   emptyTemplateRow: 'Şablonsuz satır',
+  backlinkTarget: 'Bağlı Not',
+  backlinkSource: 'Bağlantı Kaynağı',
 } as const;
 /** The first row of "Satır düzeni" (Plan 5 Task 9): the row page of the layout screens. */
 export const LAYOUT_ROW = 'Tasarım incelemesi';
@@ -141,6 +143,13 @@ export type Seed = {
   taskTemplate: string;
   templateDemo: string;
   emptyTemplateRow: string;
+  /**
+   * Plan 6 Task 6: "Bağlı Not" (backlinks expanded) and "Bağlantı Kaynağı", whose body mentions it,
+   * both under Ekip Planı (no subpage block). Ekip Planı itself has one backlink in a popover (Tüm
+   * Bloklar' page link). Changed by no screen.
+   */
+  backlinkTarget: string;
+  backlinkSource: string;
 };
 
 const STATE = process.env.E2E_STATE ? join(__dirname, '..', '..', process.env.E2E_STATE) : join(__dirname, '..', '.state');

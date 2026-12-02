@@ -585,6 +585,7 @@ export const en: Messages = {
     history: 'History',
     versionHistory: 'Version history',
     duplicate: 'Duplicate',
+    customize: 'Customize page',
   },
   presence: {
     label: 'People on this page',
@@ -1098,6 +1099,9 @@ export const en: Messages = {
       typeText: (name: string, type: string) => `Change “${name}” to ${type}? Values are converted; those that can’t be are cleared.`,
       open: (name: string) => `Edit property: ${name}`,
       search: 'Search property types',
+      /** A people property's notification setting (Plan 6 Task 6, F44). */
+      notify: 'Notify',
+      notifyChoices: { all: 'Users and groups', users: 'Only users', none: 'None' },
     },
     options: {
       title: 'Options',
@@ -1708,6 +1712,14 @@ export const en: Messages = {
       conversion: (property: string) => `This version gives “${property}” another type; it can’t be restored while some rows aren’t yours to edit.`,
       limited: (max: number, minutes: number) => `You can restore this database at most ${max} times an hour; try again in ${minutes === 1 ? '1 minute' : `${minutes} minutes`}.`,
     },
+  },
+  /** Backlinks under a page's title and their page option (Plan 6 Task 6, parity §2.5). */
+  backlinks: {
+    count: (n: number) => (n === 1 ? '1 backlink' : `${n} backlinks`),
+    title: 'Backlinks',
+    modes: { expanded: 'Expanded', popover: 'Show in popover', off: 'Off' },
+    showAll: 'Show all',
+    close: 'Close',
   },
   templates: {
     newRow: 'New',

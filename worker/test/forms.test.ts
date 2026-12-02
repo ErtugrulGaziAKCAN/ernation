@@ -342,11 +342,15 @@ describe('form submissions', () => {
       }
     });
     // Recorded in spec §12 (measured warm: 2 D1 calls, 58 rows read, 11 written): the read batch
-    // (access, references, catch-up) and the write batch (the row, its change, the version).
+    // (access, references, catch-up) and the write batch (the row, its change, the version). Plan 6
+    // Task 6: Sorumlu names Ali, who is told (kind `assigned`): the notification row with its index
+    // entries and the `inbox_seq` move write 5 rows more, recipientsSql's rank check reads 23 more
+    // (measured: 81 read, 16 written).
+    console.log('FORM_SUBMISSION_ROWS', JSON.stringify(measured));
     expect(measured.ok).toBe(true);
     expect(measured.calls).toBe(2);
-    expect(measured.written).toBeLessThanOrEqual(12);
-    expect(measured.read).toBeLessThanOrEqual(65);
+    expect(measured.written).toBeLessThanOrEqual(16);
+    expect(measured.read).toBeLessThanOrEqual(90);
     // The log holds what D1 reported for it.
     const logged = await runInDurableObject(ws(), (_inst: Workspace, state) => state.storage.sql.exec<{ rows: number }>('SELECT rows FROM form_log WHERE actor = ? ORDER BY at DESC LIMIT 1', bea.id).one().rows);
     expect(logged).toBe(measured.written);

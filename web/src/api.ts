@@ -45,8 +45,19 @@ export type PageDetail = PageFull & {
   trashed_at: number | null;
   /** A database template's page (Plan 6 Task 8). */
   template?: boolean;
+  /**
+   * Backlinks (Plan 6 Task 6, F35): how the page shows them and, when shown, the visible count and
+   * the newest BACKLINKS_FIRST in the GET answer. A PATCH answers `{ mode }` only; `stale`: the
+   * count and list were not read (the mode changed from 'off' here), the list is loaded on show.
+   */
+  backlinks?: { mode: BacklinksMode; count?: number; first?: BacklinkPage[]; stale?: boolean };
 };
-export type PagePatch = { title?: string; icon?: string | null; cover?: string | null; locked?: boolean; font?: PageFont; small_text?: boolean; full_width?: boolean };
+export type BacklinksMode = 'expanded' | 'popover' | 'off';
+/** A page that links to the open one (GET /api/pages/:id/backlinks). */
+export type BacklinkPage = { id: string; title: string; icon: string | null; kind: 'page' | 'database' | 'row' };
+export type PagePatch = {
+  title?: string; icon?: string | null; cover?: string | null; locked?: boolean; font?: PageFont; small_text?: boolean; full_width?: boolean; backlinks?: BacklinksMode;
+};
 export type TrashPage = Omit<TreePage, 'position' | 'level'> & { trashed_at: number };
 export type Changes = { epoch: string; seq: number; more: boolean; changes: { seq: number; page_id: string; kind: string }[] };
 export type ParentRef = { kind: 'teamspace' | 'private' | 'page'; id: string };
@@ -343,6 +354,8 @@ export const api = {
   putContent: (id: string, body: { mode: 'replace' | 'append'; blocks?: unknown[]; markdown?: string }) =>
     request<{ edited_at: number }>('PUT', `/api/pages/${id}/content`, body),
   patchPage: (id: string, fields: PagePatch) => request<{ page: PageDetail }>('PATCH', `/api/pages/${id}`, fields).then((r) => r.page),
+  /** The pages linking to this one that the reader can see, newest first, at most 200 (Plan 6 Task 6). */
+  backlinks: (id: string) => request<{ pages: BacklinkPage[] }>('GET', `/api/pages/${id}/backlinks`).then((r) => r.pages),
   movePage: (id: string, parent: ParentRef, after?: After) =>
     request<{ page: PageFull }>('POST', `/api/pages/${id}/move`, after === undefined ? { parent } : { parent, after }).then((r) => r.page),
   /** A copy of the page right after it (body, sub-pages, child databases, files); `subpage_block: false` when the caller writes the parent's block itself. */

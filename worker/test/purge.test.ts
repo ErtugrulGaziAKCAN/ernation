@@ -214,6 +214,14 @@ describe('what goes', () => {
   });
 });
 
+/**
+ * What the largest purge spends on backlinks (Plan 6 Task 6, F37): its 1,998 `page_links` rows (one
+ * per row deleted) and one more statement over the set. Re-measured 2026-12-02: 7,047 written (was
+ * 5,049), ~71,300 read (was ~60,300), 4 D1 calls.
+ */
+const PURGE_LINKS_WRITTEN = 2_000;
+const PURGE_LINKS_READ = 8_000;
+
 describe('limits (free plan)', () => {
   it(`a subtree over PURGE_MAX_PAGES (${PURGE_MAX_PAGES}) is refused (413) and left to the cron; nothing is deleted`, async () => {
     const page = await pageFor([[owner, 'full']], 'Çok büyük');
@@ -229,6 +237,12 @@ describe('limits (free plan)', () => {
   it('the largest subtree: rows written, rows read and D1 calls within the measured bounds (spec §12)', async () => {
     const page = await pageFor([[owner, 'full']], 'En büyük');
     await bulkUnder(page, PURGE_MAX_PAGES - 1);
+    // Backlinks (Plan 6 Task 6, F37): every page links to the root, and a page outside to each of them.
+    const outside = await pageFor([[owner, 'full']], 'Dışarıdan bağlanan');
+    await e.DB.prepare(
+      `INSERT INTO page_links (from_id, to_id) SELECT id, ?1 FROM pages WHERE parent_id = ?1 UNION ALL SELECT ?2, id FROM pages WHERE parent_id = ?1`,
+    ).bind(page, outside).run();
+    expect(await count('SELECT COUNT(*) AS n FROM page_links WHERE to_id = ?1 OR from_id = ?2', page, outside)).toBe(2 * (PURGE_MAX_PAGES - 1));
     await trash(owner, page);
     const counting = countingDb(e.DB);
     const ctx = createExecutionContext();
@@ -240,10 +254,11 @@ describe('limits (free plan)', () => {
     // Measured 2026-12-01 (fix round 1): 5,049 rows written, ~52,300 read, 4 D1 calls (session, purge batch, the drain's two).
     // Re-measured 2026-12-02 with comment_threads in purgeStatements (Plan 6 Task 3, F37): 5,049 written
     // (no thread rows here), ~60,300 read (each statement walks the 1,000-page set again), 4 D1 calls.
-    expect(counting.rowsWritten()).toBeLessThanOrEqual(5_500);
-    expect(counting.rowsRead()).toBeLessThanOrEqual(66_000);
+    expect(counting.rowsWritten()).toBeLessThanOrEqual(5_500 + PURGE_LINKS_WRITTEN);
+    expect(counting.rowsRead()).toBeLessThanOrEqual(66_000 + PURGE_LINKS_READ);
     expect(counting.calls()).toBeLessThanOrEqual(4);
     expect(await count(`SELECT COUNT(*) AS n FROM pages WHERE parent_id = ?`, page)).toBe(0);
+    expect(await count('SELECT COUNT(*) AS n FROM page_links WHERE to_id = ?1 OR from_id = ?2', page, outside)).toBe(0);
     // The rooms the request could not drain wait for the cron.
     expect(await count('SELECT COUNT(*) AS n FROM room_purge_queue')).toBeGreaterThan(0);
     await e.DB.prepare('DELETE FROM room_purge_queue').run();

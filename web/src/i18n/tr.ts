@@ -371,6 +371,7 @@ export const tr = {
     history: 'Geçmiş',
     versionHistory: 'Sürüm geçmişi',
     duplicate: 'Çoğalt',
+    customize: 'Sayfayı özelleştir',
   },
   /** The other people on a page (web/src/editor/Presence.tsx): topbar avatars and the ones at their blocks. */
   presence: {
@@ -907,6 +908,9 @@ export const tr = {
       /** The property header's button. */
       open: (name: string) => `Alanı düzenle: ${name}`,
       search: 'Alan türü ara',
+      /** A people property's notification setting (Plan 6 Task 6, F44). */
+      notify: 'Bildirim',
+      notifyChoices: { all: 'Kullanıcılar ve gruplar', users: 'Yalnız kullanıcılar', none: 'Yok' },
     },
     options: {
       title: 'Seçenekler',
@@ -1552,6 +1556,14 @@ export const tr = {
     },
   },
   /** Database templates (Plan 6 Task 8): the "Yeni" menu, a template's page and an empty row's chooser. */
+  /** Backlinks under a page's title and their page option (Plan 6 Task 6, parity §2.5). */
+  backlinks: {
+    count: (n: number) => `${n} geri bağlantı`,
+    title: 'Geri bağlantılar',
+    modes: { expanded: 'Genişletilmiş', popover: 'Açılır pencerede', off: 'Kapalı' },
+    showAll: 'Tümünü göster',
+    close: 'Kapat',
+  },
   templates: {
     newRow: 'Yeni',
     more: 'Şablonlar ve boş sayfa',

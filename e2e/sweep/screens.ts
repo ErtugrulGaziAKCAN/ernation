@@ -652,6 +652,35 @@ export const SCREENS: Screen[] = [
       await expect(page.getByTestId('row-properties').locator(`[data-property="${seed.taskProps.Proje}"]`)).toContainText('Web sitesi');
     },
   },
+  // ---- backlinks and the people notify setting (Plan 6 Task 6) ----
+  {
+    name: 'backlinks-popover',
+    who: 'owner',
+    open: async (page, { seed, m }) => {
+      await seededPage(page, seed, 'plan');
+      await page.getByTestId('backlinks-count').click();
+      await expect(page.getByTestId('backlinks-popover').getByTestId('backlink-item')).toHaveText([TITLES.allBlocks]);
+      await expect(page.getByTestId('backlinks-count')).toContainText(m.backlinks.count(1));
+    },
+  },
+  {
+    name: 'backlinks-expanded',
+    who: 'owner',
+    open: async (page, { seed, m }) => {
+      await seededPage(page, seed, 'backlinkTarget');
+      const list = page.getByTestId('backlinks');
+      await expect(list.getByRole('heading', { name: new RegExp(m.backlinks.title) })).toBeVisible();
+      await expect(list.getByTestId('backlink-item')).toHaveText([TITLES.backlinkSource]);
+    },
+  },
+  {
+    name: 'property-people-notify',
+    who: 'owner',
+    open: async (page, ctx) => {
+      const menu = await propertyMenu(page, ctx, 'Sorumlu');
+      await expect(menu.getByTestId('people-notify').getByRole('combobox')).toHaveValue('all');
+    },
+  },
   // ---- database templates (Plan 6 Task 8) ----
   {
     name: 'database-new-menu',

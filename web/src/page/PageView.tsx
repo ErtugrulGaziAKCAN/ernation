@@ -18,6 +18,7 @@ import { carryFileValue } from './file-copies';
 import { IconPicker, randomEmoji } from './IconPicker';
 import { parseIcon } from './icons';
 import { LockBanner } from './LockBanner';
+import { Backlinks } from './Backlinks';
 import { PageIcon } from './PageIcon';
 import { bodyEditable, loadPage, savePage, usePageState } from './page-state';
 
@@ -116,6 +117,8 @@ export function PageView({ page, embedded = false }: { page: TreePage; embedded?
                 </div>
               )}
               <PageTitle page={page} editable={editable} />
+              {/* Backlinks under the title (Plan 6 Task 6): pages, rows and row pages; a database page and a template show none. */}
+              {detail && !isDatabase && !detail.template && <Backlinks pageId={page.id} backlinks={detail.backlinks} />}
             </div>
             {isDatabase && detail && locked && <LockBanner page={detail} database />}
             {isDatabase ? (

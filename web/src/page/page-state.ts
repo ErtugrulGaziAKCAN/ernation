@@ -1,6 +1,6 @@
 import { useSyncExternalStore } from 'react';
-import { api, type PageDetail, type PagePatch, type TreePage } from '../api';
-import type { PageMeta, RoomEnd, RoomStatus } from '../editor/room';
+import { api, type BacklinkPage, type PageDetail, type PagePatch, type TreePage } from '../api';
+import type { BacklinksMode, PageMeta, RoomEnd, RoomStatus } from '../editor/room';
 import { errorText } from '../i18n';
 import { canEdit, canEditContent } from '../shell/tree-model';
 import { toast } from '../ui/toast';
@@ -13,6 +13,9 @@ import { toast } from '../ui/toast';
 /** `empty`: the synced body holds no content (only empty paragraphs); null until the editor knows (an empty row offers its templates, Plan 6 Task 8). */
 export type RoomView = { status: RoomStatus; readonly: boolean; tooLarge: boolean; ended: RoomEnd | null; empty?: boolean | null };
 export type PageState = { detail: PageDetail | null; failed: boolean; room: RoomView; unlocked: boolean };
+
+/** Backlinks GET /api/pages/:id carries (the worker's BACKLINKS_FIRST). */
+export const BACKLINKS_FIRST = 20;
 
 const NO_ROOM: RoomView = { status: 'connecting', readonly: false, tooLarge: false, ended: null };
 const EMPTY: PageState = { detail: null, failed: false, room: NO_ROOM, unlocked: false };
@@ -46,8 +49,24 @@ export async function loadPage(id: string): Promise<void> {
 
 /** The room sent new page fields (`meta`), or this tab saved some. */
 export function applyMeta(id: string, meta: Partial<PageMeta>) {
+  const { backlinks: mode, ...rest } = meta;
   // Locked again (by anyone): this tab's "Bana aç" ends with it.
-  set(id, (s) => (s.detail ? { ...s, detail: { ...s.detail, ...meta }, unlocked: meta.locked === true && !s.detail.locked ? false : s.unlocked } : s));
+  set(id, (s) =>
+    s.detail
+      ? { ...s, detail: { ...s.detail, ...rest, ...(mode ? { backlinks: withBacklinksMode(s.detail.backlinks, mode) } : {}) }, unlocked: meta.locked === true && !s.detail.locked ? false : s.unlocked }
+      : s,
+  );
+}
+
+/** A new backlinks mode over what the detail holds: the count and list stay, unless they were never read (the mode was 'off'). */
+function withBacklinksMode(current: PageDetail['backlinks'], mode: BacklinksMode): NonNullable<PageDetail['backlinks']> {
+  if (!current || current.mode === mode) return current ?? { mode, stale: true };
+  return { ...current, mode, stale: current.stale || current.mode === 'off' };
+}
+
+/** The backlink list the page loaded on show (`Backlinks`): its count and newest ones replace a stale detail's. */
+export function setBacklinks(id: string, pages: BacklinkPage[]) {
+  set(id, (s) => (s.detail?.backlinks ? { ...s, detail: { ...s.detail, backlinks: { mode: s.detail.backlinks.mode, count: pages.length, first: pages.slice(0, BACKLINKS_FIRST) } } } : s));
 }
 
 export function setRoomView(id: string, patch: Partial<RoomView>) {
@@ -70,7 +89,8 @@ export async function savePage(id: string, fields: PagePatch): Promise<void> {
   applyMeta(id, fields);
   try {
     const detail = await api.patchPage(id, fields);
-    set(id, (s) => ({ ...s, detail: s.detail ? { ...s.detail, ...detail } : detail }));
+    // A PATCH answers the backlinks mode only: the count and list read on open stay.
+    set(id, (s) => ({ ...s, detail: s.detail ? { ...s.detail, ...detail, backlinks: s.detail.backlinks } : detail }));
   } catch (e) {
     if (before) set(id, (s) => ({ ...s, detail: before }));
     toast(errorText(e));
