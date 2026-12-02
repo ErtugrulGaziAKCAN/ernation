@@ -26,8 +26,11 @@ const MARGIN_WIDTH = 260;
 const MARGIN_GAP = 32;
 /** Room kept between two margin threads. */
 const STACK_GAP = 8;
-/** A block's badge (its block threads) sits where a bubble would: the bubble goes past it. */
+/** A block's badge (its block threads) sits where a bubble would: the bubble goes past it (before the badge is drawn: its usual width). */
 const BADGE_ROOM = 56;
+/** A bubble's box, for keeping it off the badges and chips beside it. */
+const BUBBLE_HEIGHT = 26;
+const BUBBLE_WIDTH = 48;
 
 type Item = { id: string; top: number };
 type Bubble = { blockId: string; ids: string[]; label: string; top: number; left: number };
@@ -180,6 +183,18 @@ function Bubbles({ editor, body }: { editor: AnyEditor; body: HTMLElement | null
   const positions = useExtensionState(CommentsExtension, { selector: (s) => s.threadPositions }) as Map<string, { from: number; to: number }>;
   const layer = useRef<HTMLDivElement>(null);
   const [bubbles, setBubbles] = useState<Bubble[]>([]);
+  // The block badges and reaction chips sit at the same right edge (BlockComments, ReactionChips):
+  // a bubble goes past them, so it is placed again whenever they move.
+  const [others, setOthers] = useState(0);
+  useEffect(() => {
+    const root = body?.closest('.bn-container');
+    if (!root || typeof MutationObserver === 'undefined') return;
+    const watch = new MutationObserver((records) => {
+      if (records.some((r) => !layer.current?.contains(r.target))) setOthers((n) => n + 1);
+    });
+    for (const el of root.querySelectorAll('.ern-comment-overlay')) if (el !== layer.current) watch.observe(el, { childList: true, subtree: true, attributes: true, attributeFilter: ['style'] });
+    return () => watch.disconnect();
+  }, [body]);
 
   useLayoutTick(
     body,
@@ -209,23 +224,35 @@ function Bubbles({ editor, body }: { editor: AnyEditor; body: HTMLElement | null
         }
         if (blockId) byBlock.set(blockId, [...(byBlock.get(blockId) ?? []), t]);
       }
+      // What else sits beside the blocks: the badges' rows and the reaction chips' lines.
+      const taken = [...(body.closest('.bn-container')?.querySelectorAll('.ern-comment-overlay > *') ?? [])]
+        .filter((el) => !layer.current?.contains(el))
+        .map((el) => el.getBoundingClientRect())
+        .filter((r) => r.width > 0 && r.height > 0)
+        .map((r) => ({ top: r.top - origin.top, bottom: r.bottom - origin.top, left: r.left - origin.left, right: r.right - origin.left }));
       const next: Bubble[] = [];
       for (const [blockId, list] of byBlock) {
         const content = blockContentOf(body, blockId);
         if (!content) continue;
         const box = content.getBoundingClientRect();
         list.sort((a, b) => (positions.get(a.id)?.from ?? 0) - (positions.get(b.id)?.from ?? 0));
-        next.push({
-          blockId,
-          ids: list.map((t) => t.id),
-          label: m.comments.countOn(list.length, blockLabel(m, content.getAttribute('data-content-type') ?? '')),
-          top: Math.round(box.top - origin.top),
-          left: Math.round(box.right - origin.left) + 8 + (badged.has(blockId) ? BADGE_ROOM : 0),
-        });
+        const top = Math.round(box.top - origin.top);
+        let left = Math.round(box.right - origin.left) + 8 + (badged.has(blockId) && taken.length === 0 ? BADGE_ROOM : 0);
+        // Past anything already on this line (a badge row, a chip line), however many there are.
+        for (let moved = true; moved; ) {
+          moved = false;
+          for (const r of taken) {
+            if (r.bottom > top + 2 && r.top < top + BUBBLE_HEIGHT && r.right > left && r.left < left + BUBBLE_WIDTH) {
+              left = Math.round(r.right) + 4;
+              moved = true;
+            }
+          }
+        }
+        next.push({ blockId, ids: list.map((t) => t.id), label: m.comments.countOn(list.length, blockLabel(m, content.getAttribute('data-content-type') ?? '')), top, left });
       }
       setBubbles((prev) => (JSON.stringify(prev) === JSON.stringify(next) ? prev : next));
     },
-    [threads, positions, m],
+    [threads, positions, m, others],
   );
 
   // One click opens the block's first thread, the next click its next one.

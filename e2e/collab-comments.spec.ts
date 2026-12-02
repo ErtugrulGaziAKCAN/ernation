@@ -459,11 +459,11 @@ test('a commenter comments on an image block with the keyboard alone (badge 1); 
   await open(member, commentPage);
   // Hovering a text block shows its "Yorum" (no block menu on a page the reader cannot edit).
   await blockOf(member, 'Diğer satır').locator('.bn-block-content').hover();
-  await expect(member.getByRole('button', { name: 'Yorum: Metin' })).toBeVisible();
+  await expect(member.getByRole('button', { name: 'Yorum: Metin', exact: true })).toBeVisible();
   // Keyboard only from the text on: Tab reaches the image's "Yorum", which opens the composer.
   await blockOf(member, 'Diğer satır').locator('.bn-inline-content').click();
   await member.mouse.move(2, 2);
-  const button = member.getByRole('button', { name: 'Yorum: Görsel' });
+  const button = member.getByRole('button', { name: 'Yorum: Görsel', exact: true });
   for (let i = 0; i < 40 && !(await button.evaluate((el) => el === document.activeElement)); i++) await member.keyboard.press('Tab');
   await expect(button).toBeFocused();
   await expect(button).toBeVisible();
