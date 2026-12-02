@@ -394,6 +394,17 @@ test('a subpage block is its page: deleting it trashes the page, ⌘Z brings bot
   const dest = await newPage('Başka üst');
   const inTree = async (id: string) =>
     (await apiIn<{ pages: { id: string; parent_id: string | null }[] }>(owner, 'GET', '/api/tree')).pages.find((p) => p.id === id) ?? null;
+  // The parent's room socket, passed through; while `hold` is on, this browser's updates wait (a
+  // slow socket: CI once saw the restore's answer beat the ⌘Z update to the room).
+  let hold = false;
+  const held: (string | Buffer)[] = [];
+  let toRoom: ((m: string | Buffer) => void) | null = null;
+  await owner.routeWebSocket(new RegExp(`/api/rooms/${parent}`), (ws) => {
+    const server = ws.connectToServer();
+    toRoom = (m) => server.send(m);
+    ws.onMessage((m) => (hold ? held.push(m) : server.send(m)));
+    server.onMessage((m) => ws.send(m));
+  });
   await open(owner, parent);
   await expect(bodyOf(owner).getByTestId('subpage-block')).toHaveCount(1);
 
@@ -404,12 +415,23 @@ test('a subpage block is its page: deleting it trashes the page, ⌘Z brings bot
   await expect(owner.getByText('Sayfa çöp kutusuna taşındı.')).toBeVisible();
   await expect.poll(() => inTree(child)).toBeNull();
 
-  // ⌘Z: the block is back and so is the page, under the same parent.
+  // ⌘Z: the block is back and so is the page, under the same parent, once. The update reaches the
+  // room only after the restore has been answered and its after-work has had time to run: the room
+  // must not add a block of its own meanwhile (the editor's restore asks for none).
   await caretAtEnd(owner, 'Üst metin');
+  hold = true;
+  const restored = owner.waitForResponse((r) => r.request().method() === 'POST' && new URL(r.url()).pathname === `/api/pages/${child}/restore`);
   await owner.keyboard.press(`${MOD}+KeyZ`);
-  await expect(bodyOf(owner).getByTestId('subpage-block')).toHaveCount(1);
+  expect((await restored).status()).toBe(200);
   await expect.poll(async () => (await inTree(child))?.parent_id).toBe(parent);
+  await owner.waitForTimeout(1000);
+  hold = false;
+  for (const m of held.splice(0)) toRoom!(m);
+  await expect(bodyOf(owner).getByTestId('subpage-block')).toHaveCount(1);
   await expect.poll(async () => (await blocksOf(parent)).filter((b) => b.type === 'subpage').map((b) => b.props.pageId)).toEqual([child]);
+  await owner.waitForTimeout(1000);
+  await expect(bodyOf(owner).getByTestId('subpage-block')).toHaveCount(1);
+  expect((await blocksOf(parent)).filter((b) => b.type === 'subpage').map((b) => b.props.pageId)).toEqual([child]);
 
   // Moved elsewhere (the sidebar's drag sends this move): the block leaves this open page live,
   // and that removal trashes nothing.
