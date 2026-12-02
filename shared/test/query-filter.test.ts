@@ -190,8 +190,11 @@ describe('instant precision (P7-R10/F3)', () => {
     expect(kept({ property: 'teslim01', condition: 'after', value: '2026-11-30' })).toEqual(['i1', 'i2', 'i3']);
   });
 
-  it('a time with seconds but no zone is UTC, and fractions past milliseconds are read (as Notion reads them)', () => {
+  it('a time without a zone is UTC, with or without seconds, and fractions past milliseconds are read (as Notion reads them)', () => {
     expect(edited('after', '2026-12-01T10:03:00')).toEqual(['i2', 'i3']);
+    expect(edited('after', '2026-12-01T10:03')).toEqual(['i2', 'i3']);
+    expect(edited('before', '2026-12-01T10:03')).toEqual(['i1']);
+    expect(kept({ property: 'teslim01', condition: 'equals', value: '2026-12-01T07:00' })).toEqual(['i1', 'i3']);
     expect(edited('on_or_before', '2026-12-01T10:05:00.000999+00:00')).toEqual(['i1', 'i2']);
     expect(edited('before', '2026-12-01T10:05:00.123456Z')).toEqual(['i1', 'i2']);
   });

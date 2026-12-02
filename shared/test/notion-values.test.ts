@@ -200,7 +200,7 @@ describe('fromNotionValue', () => {
       [P.place!, { place: { name: 'Ev', address: 'Sok. 2', lat: 1, lon: 2 } }, { name: 'Ev', address: 'Sok. 2', lat: 1, lng: 2 }],
     ];
     for (const [prop, input, value] of cases) {
-      const r = fromNotionValue(prop, input);
+      const r = fromNotionValue(prop, input, { stored: null, visible: CTX.visible, origin: ORIGIN });
       expect(r, `${prop.name} ${JSON.stringify(input)}`).toEqual({ ok: true, value });
       if (prop.type !== 'files' || !JSON.stringify(input).includes('file_upload')) expect(normalizeValue(prop, value, vctx).ok, prop.name).toBe(true);
     }
@@ -209,7 +209,7 @@ describe('fromNotionValue', () => {
   it('reads of a row write back unchanged (title, rich text, select, people, relation, files, place)', () => {
     for (const prop of [P.title!, P.rich_text!, P.select!, P.multi_select!, P.status!, P.date!, P.people!, P.relation!, P.files!, P.checkbox!, P.place!]) {
       const read = toNotionValue(prop, cell(prop, ROW), CTX);
-      const r = fromNotionValue(prop, read);
+      const r = fromNotionValue(prop, read, { stored: cell(prop, ROW), visible: CTX.visible, origin: ORIGIN });
       expect(r.ok, prop.name).toBe(true);
       const n = normalizeValue(prop, (r as { value: unknown }).value, vctx);
       expect(n.ok, prop.name).toBe(true);
@@ -402,13 +402,30 @@ describe('rich text values keep hidden references (P7-R52)', () => {
     expect(fromNotionValue(P.rich_text!, r, WCTX)).toEqual({ ok: true, value: [run('Bakınız: '), ...STORED.slice(1), run(' (güncel)')] });
   });
 
-  it('deleting a placeholder is refused, and so is a placeholder with no stored value to merge over', () => {
+  it('deleting a placeholder is refused', () => {
     const r = read();
     const without = { rich_text: r.rich_text.filter((o) => o.$hidden !== 1) };
     expect(fromNotionValue(P.rich_text!, without, WCTX)).toEqual({ ok: false, code: 'hidden_reference_changed', params: { property: 'Notlar' } });
-    expect(fromNotionValue(P.rich_text!, r)).toMatchObject({ ok: false, code: 'hidden_reference_changed' });
-    // A plain label with nothing hidden to stand for is text, in rich text and in a title.
-    expect(fromNotionValue(P.rich_text!, { rich_text: [{ text: { content: 'Erişilemeyen sayfa' } }] })).toEqual({ ok: true, value: [run('Erişilemeyen sayfa')] });
+  });
+
+  it('a rich text write without its context (stored value, the writer’s view) is refused: it cannot delete a hidden mention', () => {
+    // An echo rebuilt from plain_text (markers dropped) would replace the hidden mention with the label.
+    const stripped = { rich_text: read().rich_text.map((o) => ({ text: { content: o.plain_text } })) };
+    expect(fromNotionValue(P.rich_text!, stripped)).toEqual({ ok: false, code: 'hidden_reference_changed', params: { property: 'Notlar' } });
+    expect(fromNotionValue(P.rich_text!, stripped, { stored: STORED, origin: ORIGIN })).toMatchObject({ ok: false, code: 'hidden_reference_changed' });
+    expect(fromNotionValue(P.rich_text!, stripped, { visible: CTX.visible, origin: ORIGIN })).toMatchObject({ ok: false, code: 'hidden_reference_changed' });
+    expect(fromNotionValue(P.rich_text!, stripped, WCTX)).toMatchObject({ ok: false, code: 'hidden_reference_changed' });
+    // Even a plain overwrite needs the context; with it, and nothing hidden stored, it goes through.
+    expect(fromNotionValue(P.rich_text!, { rich_text: [{ text: { content: 'yeni' } }] })).toMatchObject({ ok: false, code: 'hidden_reference_changed' });
+    expect(fromNotionValue(P.rich_text!, { rich_text: [{ text: { content: 'Erişilemeyen sayfa' } }] }, { ...WCTX, stored: null })).toEqual({ ok: true, value: [run('Erişilemeyen sayfa')] });
+    // A title holds no reference: no context needed, a label or a mention is text.
     expect(fromNotionValue(P.title!, { title: [{ text: { content: 'Inaccessible page' } }] })).toEqual({ ok: true, value: 'Inaccessible page' });
+  });
+
+  it('a new mention of, or link to, a page the writer cannot see is refused', () => {
+    const add = (item: unknown) => fromNotionValue(P.rich_text!, { rich_text: [item] }, { ...WCTX, stored: null });
+    expect(add({ mention: { page: { id: HIDDEN_PAGE } }, plain_text: 'Sahte' })).toMatchObject({ ok: false, code: 'hidden_reference_changed' });
+    expect(add({ text: { content: 'bağ', link: { url: `${ORIGIN}/p/${HIDDEN_PAGE}` } } })).toMatchObject({ ok: false, code: 'hidden_reference_changed' });
+    expect(add({ mention: { page: { id: ROWS.other } }, plain_text: 'Diğer' })).toMatchObject({ ok: true });
   });
 });

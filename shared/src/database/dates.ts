@@ -126,18 +126,18 @@ export function relativeDay(name: RelativeDay, today: number): number {
 }
 
 // Instants (P7-R10/F3): a date-time with a zone names one moment, which filters compare in epoch
-// ms; a day (or a floating `YYYY-MM-DDTHH:mm`) keeps the day semantics above. As in Notion, a time
-// with seconds but no zone is UTC, and any number of fraction digits is read to the millisecond.
+// ms; a day keeps the day semantics above. As in Notion, a time without a zone (`THH:mm` or
+// `THH:mm:ss`) is UTC, and any number of fraction digits is read to the millisecond.
 const INSTANT = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})(?::(\d{2})(?:\.(\d+))?)?(Z|[+-]\d{2}:\d{2})?$/;
 
 /**
- * Epoch ms of `YYYY-MM-DDTHH:mm[:ss[.fff…]](Z|±hh:mm)`, or of `YYYY-MM-DDTHH:mm:ss[.fff…]` read as
- * UTC; null for anything else (a day, a floating `YYYY-MM-DDTHH:mm`, a date that does not exist).
+ * Epoch ms of `YYYY-MM-DDTHH:mm[:ss[.fff…]][Z|±hh:mm]`, a time without a zone read as UTC; null
+ * for anything else (a day, a date or time that does not exist).
  */
 export function instantOf(s: unknown): number | null {
   if (typeof s !== 'string') return null;
   const m = INSTANT.exec(s);
-  if (!m || (m[8] === undefined && m[6] === undefined)) return null;
+  if (!m) return null;
   const y = +m[1]!, mo = +m[2]!, d = +m[3]!, h = +m[4]!, mi = +m[5]!;
   const sec = m[6] === undefined ? 0 : +m[6];
   if (mo < 1 || mo > 12 || d < 1 || d > daysInMonth(y, mo) || h > 23 || mi > 59 || sec > 59) return null;

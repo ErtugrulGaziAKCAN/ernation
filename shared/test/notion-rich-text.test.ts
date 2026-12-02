@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { InlineContent } from '../src/blocks/types';
-import { fromRichText, MAX_RICH_TEXT_ITEMS, MAX_TEXT_OBJECT_CHARS, mergeHiddenRefs, toRichText, type RichInline } from '../src/notion';
+import { fromRichText, MAX_RICH_TEXT_ITEMS, MAX_TEXT_OBJECT_CHARS, mergeHiddenRefs, toRichText } from '../src/notion';
 import { CTX, HIDDEN_PAGE, ORIGIN, PEOPLE, ROWS } from './fixtures/notion-objects';
 
 // Plan 7 Task 2: rich text both ways. Text objects hold at most 2,000 characters (Notion's limit):
@@ -98,17 +98,17 @@ describe('toRichText', () => {
     expect(JSON.stringify(out)).not.toContain(HIDDEN_PAGE);
   });
 
-  it('a visible page link keeps its anchor, and an absolute one its origin', () => {
+  it('a page link keeps its anchor; only a relative or own-origin /p/ link is a page of this workspace', () => {
     const out = toRichText(
       [
         { type: 'link', href: `/p/${ROWS.other}#blok-1`, content: [run('çapa') as never] },
-        { type: 'link', href: `https://eski.example/p/${ROWS.other}?x=1`, content: [run('eski') as never] },
-        { type: 'link', href: `https://eski.example/p/${HIDDEN_PAGE}`, content: [run('gizli eski') as never] },
+        { type: 'link', href: `${ORIGIN}/p/${HIDDEN_PAGE}?x=1`, content: [run('kendi') as never] },
+        { type: 'link', href: `https://github.com/p/${HIDDEN_PAGE}`, content: [run('dış') as never] },
       ],
       CTX,
     );
-    expect(out.map((o) => o.href)).toEqual([`${ORIGIN}/p/${ROWS.other}#blok-1`, `https://eski.example/p/${ROWS.other}?x=1`, null]);
-    expect(out[2]!.$hidden).toBe(0);
+    expect(out.map((o) => o.href)).toEqual([`${ORIGIN}/p/${ROWS.other}#blok-1`, null, `https://github.com/p/${HIDDEN_PAGE}`]);
+    expect(out.map((o) => o.$hidden)).toEqual([undefined, 0, undefined]);
   });
 
   it('a run with a text and a background colour reads as its text colour (Notion holds one)', () => {
@@ -195,13 +195,13 @@ describe('hidden references survive a read and a write (P7-R52)', () => {
     run(' ve '),
     mention(ROWS.other, 'Diğer'),
   ];
-  const visible = CTX.visible;
+  const M = { visible: CTX.visible, origin: ORIGIN };
   /** A read written back through fromRichText, as an agent echoes it. */
   const echo = (edit: (items: Record<string, unknown>[]) => unknown[] = (x) => x) => {
     const read = JSON.parse(JSON.stringify(toRichText(STORED, CTX))) as Record<string, unknown>[];
     const r = fromRichText(edit(read));
     if (!r.ok) throw new Error(JSON.stringify(r));
-    return mergeHiddenRefs(STORED, r.inline, visible);
+    return mergeHiddenRefs(STORED, r.inline, M);
   };
 
   it('a round trip keeps the hidden mention and the hidden link', () => {
@@ -230,13 +230,35 @@ describe('hidden references survive a read and a write (P7-R52)', () => {
     expect(echo((items) => items.map((o) => (o.$hidden === 0 ? { ...o, text: { content: 'Başka sayfa', link: null } } : o)))).toEqual(changed);
     // Forged: a placeholder over a value that holds no hidden reference.
     const r = fromRichText([{ text: { content: 'Erişilemeyen sayfa' }, $hidden: 0 }]);
-    expect(r.ok && mergeHiddenRefs([run('düz')], r.inline, visible)).toEqual(changed);
+    expect(r.ok && mergeHiddenRefs([run('düz')], r.inline, M)).toEqual(changed);
   });
 
-  it('a label with its marker dropped still stands for the next hidden mention; with none left it is text', () => {
-    const items: RichInline[] = [{ type: 'hidden', n: null, text: run('Inaccessible page') as never }];
-    expect(mergeHiddenRefs([mention(HIDDEN_PAGE, 'Gizli')], items, visible)).toEqual({ ok: true, inline: [mention(HIDDEN_PAGE, 'Gizli')] });
-    expect(mergeHiddenRefs(null, items, visible)).toEqual({ ok: true, inline: [run('Inaccessible page')] });
-    expect(fromRichText([{ text: { content: 'Erişilemeyen sayfa' } }])).toEqual({ ok: true, inline: [{ type: 'hidden', n: null, text: run('Erişilemeyen sayfa') }] });
+  it('a new mention of, or link to, a page the writer cannot see is refused (as Notion refuses it)', () => {
+    const changed = { ok: false, code: 'hidden_reference_changed' };
+    const write = (items: unknown[], stored: unknown = null) => {
+      const r = fromRichText(items);
+      if (!r.ok) throw new Error(JSON.stringify(r));
+      return mergeHiddenRefs(stored, r.inline, M);
+    };
+    expect(write([{ mention: { page: { id: HIDDEN_PAGE } }, plain_text: 'Sahte başlık' }])).toEqual(changed);
+    expect(write([{ text: { content: 'bağ', link: { url: `/p/${HIDDEN_PAGE}` } } }])).toEqual(changed);
+    expect(write([{ text: { content: 'bağ', link: { url: `${ORIGIN}/p/${HIDDEN_PAGE}#x` } } }])).toEqual(changed);
+    // Next to the stored one's placeholder too: the placeholder brings back only what was stored.
+    expect(echo((items) => [...items, { mention: { page: { id: HIDDEN_PAGE } } }])).toEqual(changed);
+    // A page the writer sees, and a /p/ address on another site, are fine.
+    expect(write([{ mention: { page: { id: ROWS.other } } }])).toMatchObject({ ok: true });
+    expect(write([{ text: { content: 'dış', link: { url: `https://github.com/p/${HIDDEN_PAGE}` } } }])).toMatchObject({ ok: true });
+  });
+
+  it('only the marked form is a placeholder: the label as text is text', () => {
+    const label = fromRichText([{ text: { content: 'Erişilemeyen sayfa' } }]);
+    expect(label).toEqual({ ok: true, inline: [run('Erişilemeyen sayfa')] });
+    // A marker dropped (a client rebuilt the object from plain_text): the hidden mention is gone, so refused.
+    expect(label.ok && mergeHiddenRefs([mention(HIDDEN_PAGE, 'Gizli')], label.inline, M)).toEqual({ ok: false, code: 'hidden_reference_changed' });
+    expect(label.ok && mergeHiddenRefs(null, label.inline, M)).toEqual({ ok: true, inline: [run('Erişilemeyen sayfa')] });
+    // Literal label text before a hidden mention does not take its place: an unchanged echo goes through.
+    const stored = [run('Erişilemeyen sayfa'), run(' x '), mention(HIDDEN_PAGE, 'Gizli')];
+    const r = fromRichText(JSON.parse(JSON.stringify(toRichText(stored, CTX))));
+    expect(r.ok && mergeHiddenRefs(stored, r.inline, M)).toEqual({ ok: true, inline: stored });
   });
 });

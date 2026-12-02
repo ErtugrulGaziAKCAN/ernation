@@ -271,12 +271,13 @@ export type NotionValueResult =
   | { ok: false; code: 'invalid_property_value' | 'property_read_only' | 'text_too_long' | 'hidden_reference_changed'; params?: Record<string, string | number> };
 
 /**
- * What a write knows besides the input: the value it replaces (`stored`) and whether the writer
- * sees page `id` (`visible`), so a rich text keeps the references the writer cannot see (P7-R52);
- * without them a hidden-reference placeholder is refused. `origin`: this workspace's address, so
- * a link read back absolute (`${origin}/p/…`, `${origin}/api/files/…`) is stored as its path again.
+ * What a write knows besides the input: the value it replaces (`stored`, null for none) and
+ * whether the writer sees page `id` (`visible`), so a rich text keeps the references the writer
+ * cannot see and adds none (P7-R52). A rich text write without them is refused (fail closed).
+ * `origin`: this workspace's address, which `/p/` links are its pages, and so a link read back
+ * absolute (`${origin}/p/…`, `${origin}/api/files/…`) is stored as its path again.
  */
-export type NotionWriteCtx = { stored?: unknown; visible?(id: string): boolean; origin?: string };
+export type NotionWriteCtx = { stored: unknown; visible(id: string): boolean; origin: string };
 
 class TooLong extends Error {}
 class HiddenChanged extends Error {}
@@ -316,6 +317,16 @@ function ownPath(i: InlineContent, origin: string | undefined): InlineContent {
   return rest !== null && (rest.startsWith('/p/') || rest.startsWith('/api/files/')) ? ({ ...i, href: rest } satisfies Link) : i;
 }
 
+/** A title's rich text as text: placeholders and references read as their text. */
+function titleInput(v: unknown): InlineContent[] {
+  const r = fromRichText(v);
+  if (!r.ok) {
+    if (r.code === 'text_too_long') throw new TooLong();
+    return bad();
+  }
+  return r.inline.map((i) => (i.type === 'hidden' ? i.text : i));
+}
+
 /** Rich text over the stored value: hidden references merged back (P7-R52), own links made paths again. */
 function richTextInput(v: unknown, ctx: NotionWriteCtx, stored: unknown): InlineContent[] {
   const r = fromRichText(v);
@@ -323,7 +334,9 @@ function richTextInput(v: unknown, ctx: NotionWriteCtx, stored: unknown): Inline
     if (r.code === 'text_too_long') throw new TooLong();
     return bad();
   }
-  const merged = mergeHiddenRefs(stored, r.inline, ctx.visible ?? (() => true));
+  // Fail closed: without the writer's view every page counts as unseen and nothing stored is known.
+  if (typeof ctx.visible !== 'function' || ctx.stored === undefined || typeof ctx.origin !== 'string') throw new HiddenChanged();
+  const merged = mergeHiddenRefs(stored, r.inline, { visible: ctx.visible, origin: ctx.origin });
   if (!merged.ok) throw new HiddenChanged();
   return merged.inline.map((i) => ownPath(i, ctx.origin));
 }
@@ -364,13 +377,13 @@ function fileInput(f: unknown): unknown {
   }
 }
 
-function valueInput(prop: PropertyDef, v: unknown, ctx: NotionWriteCtx): unknown {
+function valueInput(prop: PropertyDef, v: unknown, ctx: Partial<NotionWriteCtx>): unknown {
   switch (prop.type) {
     case 'title':
-      // A title is plain text: it never holds a reference, so a label in it is only text.
-      return inlineText(richTextInput(v, ctx, null));
+      // A title is plain text: it never holds a reference (a mention is kept as its text).
+      return inlineText(titleInput(v));
     case 'rich_text':
-      return richTextInput(v, ctx, ctx.stored ?? null);
+      return richTextInput(v, ctx as NotionWriteCtx, ctx.stored ?? null);
     case 'number':
       return v === null || (typeof v === 'number' && Number.isFinite(v)) ? v : bad();
     case 'select':
@@ -413,7 +426,7 @@ function valueInput(prop: PropertyDef, v: unknown, ctx: NotionWriteCtx): unknown
  * `property_read_only`; a text object over 2,000 characters is `text_too_long`; a hidden
  * reference removed, moved or altered is `hidden_reference_changed` (409, P7-R52).
  */
-export function fromNotionValue(prop: PropertyDef, input: unknown, ctx: NotionWriteCtx = {}): NotionValueResult {
+export function fromNotionValue(prop: PropertyDef, input: unknown, ctx: Partial<NotionWriteCtx> = {}): NotionValueResult {
   if (READ_ONLY_TYPES.has(prop.type)) return { ok: false, code: 'property_read_only', params: { property: prop.name } };
   try {
     if (!isObj(input)) return bad();

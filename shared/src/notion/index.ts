@@ -14,6 +14,7 @@ export {
   pageOfHref,
   toRichText,
   type HiddenRef,
+  type MergeCtx,
   type MergeResult,
   type NotionAnnotations,
   type NotionColor,

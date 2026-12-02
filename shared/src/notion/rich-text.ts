@@ -8,7 +8,10 @@
 // value, from 0; a documented non-Notion field, as P7-R22's filter placeholders), so a read that is
 // written back does not turn them into literal text: fromRichText marks them (HiddenRef) and
 // mergeHiddenRefs puts the stored references back where their placeholders still stand, in the
-// same order, or refuses the write when one was removed, moved or altered.
+// same order, or refuses the write when one was removed, moved or altered, or when the write adds
+// a reference to a page the writer cannot see (as Notion refuses one). Only the marked form is a
+// placeholder: the label typed as text is text. A `/p/<id>` link is a page of this workspace only
+// when it is relative or on the workspace's own origin; on any other site it is an outside link.
 import { BLOCK_COLORS } from '../blocks/spec';
 import type { InlineContent, Link, Mention, StyledText, Styles } from '../blocks/types';
 import type { FType } from '../database/result-types';
@@ -72,13 +75,25 @@ export type NotionCtx = {
 };
 
 const PLAIN: NotionAnnotations = { bold: false, italic: false, strikethrough: false, underline: false, code: false, color: 'default' };
-/** `/p/<id>`, here or on any origin (one workspace can answer on several), with what follows it. */
-const PAGE_HREF = new RegExp(`^(?:https?://[^/]+)?/p/(${UUID_PART})(?:[/?#].*)?$`, 'i');
+/** `/p/<id>` with what follows it, relative or on some origin (group 1). */
+const PAGE_HREF = new RegExp(`^(https?://[^/?#]+)?/p/(${UUID_PART})(?:[/?#].*)?$`, 'i');
 const LABELS: ReadonlySet<string> = new Set(Object.values(INACCESSIBLE_PAGE));
+const originOf = (url: string): string | null => {
+  try {
+    return new URL(url).origin;
+  } catch {
+    return null;
+  }
+};
 const isBlockColor = (c: unknown): c is (typeof BLOCK_COLORS)[number] => (BLOCK_COLORS as readonly unknown[]).includes(c);
 
-/** The page id a link's href names (`/p/<id>` on any origin), or null. */
-export const pageOfHref = (href: string): string | null => PAGE_HREF.exec(href)?.[1]?.toLowerCase() ?? null;
+/** The page of this workspace a link's href names: `/p/<id>` relative or on `origin` (the workspace's); null for anything else. */
+export function pageOfHref(href: string, origin: string): string | null {
+  const m = PAGE_HREF.exec(href);
+  if (!m) return null;
+  if (m[1] !== undefined && originOf(m[1]) !== originOf(origin)) return null;
+  return m[2]!.toLowerCase();
+}
 
 /**
  * A Notion date object of a stored date point pair: days as written, wall times with their zone's
@@ -133,7 +148,7 @@ export function toRichText(inline: InlineContent[], ctx: NotionCtx): NotionRichT
         out.push(...textObjects(i.text, annotationsOf(i.styles), null));
         break;
       case 'link': {
-        const page = pageOfHref(i.href);
+        const page = pageOfHref(i.href, origin);
         if (page !== null && !ctx.visible(page)) {
           // Only its text, never the page (Plan 6 F1); every run of it carries the same placeholder.
           const n = hidden++;
@@ -170,11 +185,10 @@ export function toRichText(inline: InlineContent[], ctx: NotionCtx): NotionRichT
 }
 
 /**
- * A hidden reference's placeholder as a write brings it back: `n` from its `$hidden` marker, or
- * null for an unmarked text object that is exactly the inaccessible-page label (a client that
- * rebuilt the object from `plain_text`). Never stored: mergeHiddenRefs resolves it.
+ * A hidden reference's placeholder as a write brings it back: `n` from its `$hidden` marker. Never
+ * stored: mergeHiddenRefs resolves it (parseInline refuses the type).
  */
-export type HiddenRef = { type: 'hidden'; n: number | null; text: StyledText };
+export type HiddenRef = { type: 'hidden'; n: number; text: StyledText };
 export type RichInline = InlineContent | HiddenRef;
 
 export type RichTextResult =
@@ -264,7 +278,7 @@ function item(raw: unknown, opts: RichTextOptions): RichInline {
         if (!Number.isInteger(marker) || (marker as number) < 0 || (link !== undefined && link !== null)) return bad();
         return { type: 'hidden', n: marker as number, text: run };
       }
-      if (link === undefined || link === null) return LABELS.has(t.content) ? { type: 'hidden', n: null, text: run } : run;
+      if (link === undefined || link === null) return run;
       if (!isObj(link)) return bad();
       return { type: 'link', href: linkUrl(link.url), content: [run] } satisfies Link;
     }
@@ -300,15 +314,18 @@ export function fromRichText(input: unknown, opts: RichTextOptions = {}): RichTe
 /** A stored reference the writer cannot see: a page mention, or a link to a page, with the text the read showed of it. */
 type StoredRef = { item: InlineContent; mention: boolean; text: string };
 
-function hiddenRefsOf(stored: unknown, visible: (id: string) => boolean): StoredRef[] {
+/** Who writes: whether they see page `id`, and the workspace's origin (which `/p/` links are its pages). */
+export type MergeCtx = { visible(id: string): boolean; origin: string };
+
+function hiddenRefsOf(stored: unknown, ctx: MergeCtx): StoredRef[] {
   if (!Array.isArray(stored)) return [];
   const out: StoredRef[] = [];
   for (const i of stored as InlineContent[]) {
     if (!isObj(i)) continue;
-    if (i.type === 'mention' && i.props?.kind === 'page' && !visible(i.props.id)) out.push({ item: i, mention: true, text: '' });
+    if (i.type === 'mention' && i.props?.kind === 'page' && !ctx.visible(i.props.id)) out.push({ item: i, mention: true, text: '' });
     else if (i.type === 'link' && typeof i.href === 'string') {
-      const page = pageOfHref(i.href);
-      if (page !== null && !visible(page)) out.push({ item: i, mention: false, text: (i.content ?? []).map((c) => c.text).join('') });
+      const page = pageOfHref(i.href, ctx.origin);
+      if (page !== null && !ctx.visible(page)) out.push({ item: i, mention: false, text: (i.content ?? []).map((c) => c.text).join('') });
     }
   }
   return out;
@@ -316,30 +333,34 @@ function hiddenRefsOf(stored: unknown, visible: (id: string) => boolean): Stored
 
 export type MergeResult = { ok: true; inline: InlineContent[] } | { ok: false; code: 'hidden_reference_changed' };
 
+/** Whether a written item is a new reference to a page the writer cannot see (a page mention, or a link to one of this workspace's pages). */
+function unseenTarget(i: InlineContent, ctx: MergeCtx): boolean {
+  if (i.type === 'mention') return i.props.kind === 'page' && !ctx.visible(i.props.id);
+  if (i.type === 'link') {
+    const page = pageOfHref(i.href, ctx.origin);
+    return page !== null && !ctx.visible(page);
+  }
+  return false;
+}
+
 /**
  * A written rich text value (fromRichText's) over the `stored` one (P7-R52): each placeholder takes
  * back the stored hidden reference it stands for, in order (a mention's placeholder is the label;
  * a link's is its text, unchanged); text around them may change freely. A placeholder removed,
- * moved, edited or forged refuses the write (`hidden_reference_changed`). An unmarked label with
- * no hidden mention left to stand for is plain text.
+ * moved, edited or forged, or a new mention of or link to a page the writer cannot see, refuses
+ * the write (`hidden_reference_changed`). `stored`: null when there is none (a new value).
  */
-export function mergeHiddenRefs(stored: unknown, incoming: readonly RichInline[], visible: (id: string) => boolean): MergeResult {
-  const refs = hiddenRefsOf(stored, visible);
+export function mergeHiddenRefs(stored: unknown, incoming: readonly RichInline[], ctx: MergeCtx): MergeResult {
+  const refs = hiddenRefsOf(stored, ctx);
   const out: InlineContent[] = [];
   const refused: MergeResult = { ok: false, code: 'hidden_reference_changed' };
   let next = 0;
   for (let at = 0; at < incoming.length; at++) {
     const i = incoming[at]!;
     if (i.type !== 'hidden') {
+      // Stored hidden references come back only through their placeholders.
+      if (unseenTarget(i, ctx)) return refused;
       out.push(i);
-      continue;
-    }
-    if (i.n === null) {
-      const ref = refs[next];
-      if (ref?.mention) {
-        out.push(ref.item);
-        next++;
-      } else out.push(i.text);
       continue;
     }
     // A marked placeholder: the next stored reference, all of its runs together.
