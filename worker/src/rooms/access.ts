@@ -19,6 +19,8 @@ export type RoomIdentity = {
   comments: boolean;
   credential: { kind: 'session' | 'token'; hash: string };
   checkedAt: number;
+  /** The agent connection of a token's socket (`t:…`): its body mentions use that connection's budget (P7-C1). */
+  via?: string;
 };
 
 /**
@@ -54,7 +56,10 @@ export function parseIdentity(value: unknown): RoomIdentity | null {
     || (cred.kind !== 'session' && cred.kind !== 'token') || typeof cred.hash !== 'string') return null;
   if (o.comments !== undefined && typeof o.comments !== 'boolean') return null;
   // A connection stored before the flag existed was a session's or an all-capability token's.
-  return { uid: o.uid, name: o.name, write: o.write, comments: o.comments !== false, credential: { kind: cred.kind, hash: cred.hash }, checkedAt: o.checkedAt };
+  return {
+    uid: o.uid, name: o.name, write: o.write, comments: o.comments !== false, credential: { kind: cred.kind, hash: cred.hash }, checkedAt: o.checkedAt,
+    ...(typeof o.via === 'string' && o.via !== '' ? { via: o.via } : {}),
+  };
 }
 
 /**

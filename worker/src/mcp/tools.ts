@@ -694,7 +694,7 @@ const createTool: ToolDef<z.ZodObject<{
     const writes = rows.flatMap((p, i) => {
       const markdown = pages[i]?.content;
       // A new page has no child database yet: an inline database tag in its body names none of its own (F13).
-      return markdown ? [writeRoomContent(ctx.env, p.id, { mode: 'replace', markdown, foreignRefs: refTagIds(markdown), agent: true }, ctx.me.id)] : [];
+      return markdown ? [writeRoomContent(ctx.env, p.id, { mode: 'replace', markdown, foreignRefs: refTagIds(markdown), agent: true, ...(ctx.me.connection ? { via: ctx.me.connection.id } : {}) }, ctx.me.id)] : [];
     });
     // Whatever a body write fails with, the pages it made are reported.
     const failed = (await Promise.allSettled(writes)).find((r): r is PromiseRejectedResult => r.status === 'rejected');
