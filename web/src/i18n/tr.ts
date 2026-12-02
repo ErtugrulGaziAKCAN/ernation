@@ -542,6 +542,9 @@ export const tr = {
     titlePlaceholder: 'Adsız',
     /** The banner of a page in the trash (Plan 6 Task 13). */
     inTrash: 'Bu sayfa çöp kutusunda.',
+    /** A page under a trashed page: only the top one is restored or deleted, from its own banner or the Çöp kutusu. */
+    parentInTrash: 'Bu sayfanın üst sayfası çöp kutusunda.',
+    openParent: 'Üst sayfayı aç',
   },
   /** The page body (web/src/editor). */
   editor: {

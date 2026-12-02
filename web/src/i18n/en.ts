@@ -739,6 +739,8 @@ export const en: Messages = {
     removeCover: 'Remove',
     titlePlaceholder: 'Untitled',
     inTrash: 'This page is in Trash.',
+    parentInTrash: 'The parent page is in Trash.',
+    openParent: 'Open parent page',
   },
   editor: {
     placeholder: "Type '/' for commands",

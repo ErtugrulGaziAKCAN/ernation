@@ -4,25 +4,30 @@ import { flushSync } from 'react-dom';
 import type { PageDetail } from '../api';
 import { useT } from '../i18n';
 import { navigate } from '../router';
-import { purgePage, restorePage } from '../shell/actions';
+import { openPage, purgePage, restorePage } from '../shell/actions';
 import { canEditContent } from '../shell/tree-model';
 import { PurgeConfirm } from '../shell/TrashPanel';
 import { loadPage } from './page-state';
 
 // "Bu sayfa çöp kutusunda." over a page opened from the trash (Notion's red banner, Plan 6 Task
-// 13): the page stays read-only; "Geri yükle" brings it back where it was and "Kalıcı olarak sil"
-// deletes it for good after the trash's own confirmation (it cannot be undone). The buttons follow
-// the trash's rights (worker pages/write.ts): `full` restores and deletes a page; a database row
-// comes back with `edit_content` and is deleted for good only with its database. Anyone else who
-// can read the page sees the banner alone. The server checks the same and says why it refused.
+// 13): the page stays read-only. On the top page of what was trashed (what Çöp kutusu lists),
+// "Geri yükle" brings it back where it was and "Kalıcı olarak sil" deletes it for good after the
+// trash's own confirmation. The buttons follow the server's rights (worker pages/write.ts
+// TRASH_RIGHT, purgePage): `full` restores and deletes; a database row also comes back with
+// `edit_content` unless it is locked. A page under a trashed page (P6-R71 I5; the server names that
+// parent as `trashed_parent`) is restored or deleted only with it, as in Çöp kutusu: its banner
+// says the parent is in the trash and opens it. A parent the reader cannot see stays masked (the
+// server then refuses a restore and says why). Anyone else who can read the page sees the banner alone.
 
 export function TrashBanner({ page }: { page: PageDetail }) {
   const m = useT();
   const [busy, setBusy] = useState(false);
   const [confirm, setConfirm] = useState(false);
+  const parent = page.trashed_parent ?? null;
   const row = page.kind === 'row';
-  const canRestore = row ? canEditContent(page) : page.level === 'full';
-  const canPurge = !row && page.level === 'full';
+  const full = page.level === 'full';
+  const canRestore = !parent && (full || (row && canEditContent(page) && !page.locked));
+  const canPurge = !parent && full;
 
   const restore = async () => {
     setBusy(true);
@@ -41,7 +46,12 @@ export function TrashBanner({ page }: { page: PageDetail }) {
   return (
     <div className="trash-banner" role="status" data-testid="trash-banner">
       <Trash2 size={16} aria-hidden />
-      <span className="trash-banner-text">{m.page.inTrash}</span>
+      <span className="trash-banner-text">{parent ? m.page.parentInTrash : m.page.inTrash}</span>
+      {parent && (
+        <button type="button" className="trash-banner-button" onClick={() => openPage(parent)}>
+          {m.page.openParent}
+        </button>
+      )}
       {canRestore && (
         <button type="button" className="trash-banner-button" disabled={busy} onClick={() => void restore()}>
           {m.trash.restore}

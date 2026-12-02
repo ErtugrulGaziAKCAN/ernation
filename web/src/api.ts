@@ -45,6 +45,8 @@ export type PageDetail = PageFull & {
   trashed_at: number | null;
   /** A database template's page (Plan 6 Task 8). */
   template?: boolean;
+  /** In the trash under a parent that is in the trash too, when the reader can see it (Plan 6 Task 13). */
+  trashed_parent?: string;
 };
 export type PagePatch = { title?: string; icon?: string | null; cover?: string | null; locked?: boolean; font?: PageFont; small_text?: boolean; full_width?: boolean };
 export type TrashPage = Omit<TreePage, 'position' | 'level'> & { trashed_at: number };
