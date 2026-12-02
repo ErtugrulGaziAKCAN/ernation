@@ -3,6 +3,8 @@ import { useRef, useState, type DragEvent, type ReactNode } from 'react';
 import type { User } from '../api';
 import { useT } from '../i18n';
 import { navigate } from '../router';
+import { currentPlatform, shortcutLabel } from '../editor/shortcuts';
+import { openSearch } from '../search/SearchDialog';
 import { openSettings } from '../settings/settings-ui';
 import { openTeamspaceView } from '../teamspaces/teamspace-ui';
 import { createPage, movePage, useCreatingPage } from './actions';
@@ -107,7 +109,12 @@ export function Sidebar(props: {
             </button>
           )}
         </div>
-        <NavRow icon={<Search size={18} />} label={m.sidebar.search} disabled title={m.sidebar.searchSoon} />
+        <NavRow
+          icon={<Search size={18} />}
+          label={m.sidebar.search}
+          title={`${m.sidebar.search} (${shortcutLabel(currentPlatform(), { mod: true, key: 'K' })})`}
+          onClick={() => openSearch({ mode: 'open' })}
+        />
         <NavRow
           icon={<Home size={18} />}
           label={m.sidebar.home}

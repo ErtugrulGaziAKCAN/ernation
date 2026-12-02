@@ -42,8 +42,8 @@ export const SHELL_ELLIPSIS = [
   '.db-table.nowrap .db-person-name',
   '.db-table.nowrap .db-file-name',
 ];
-/** A page picker cuts a long title like the sidebar does; the option's tooltip holds all of it. */
-const PICKER_ELLIPSIS = [...SHELL_ELLIPSIS, '.move-list .menu-label'];
+/** The quick find cuts a long title, path, snippet or filter choice like the sidebar does; the title's and path's tooltips hold all of it. */
+const SEARCH_ELLIPSIS = [...SHELL_ELLIPSIS, '.search-item-title', '.search-item-path', '.search-item-snippet', '.search-chip-label'];
 export const ellipsisFor = (s: Screen) => s.ellipsis ?? (s.who === 'anon' ? [] : SHELL_ELLIPSIS);
 
 export const catalog = (lang: 'tr' | 'en'): Messages => (lang === 'tr' ? tr : en);
@@ -226,6 +226,21 @@ async function layoutRowPage(page: Page, seed: Seed) {
   await expect(page.getByTestId('row-pinned')).toBeVisible();
   await expect(page.getByTestId('relation-table').locator('tbody tr')).toHaveCount(3);
   await expect(page.getByTestId('page-editor')).toHaveAttribute('data-synced', 'true', { timeout: 15_000 });
+}
+
+/** The export window (Plan 6 Task 9), open: from a page's "⋯" or from Görevler's toolbar "⋯". */
+async function exportDialog(page: Page, ctx: Ctx, from: 'page' | 'database') {
+  if (from === 'page') {
+    await seededPage(page, ctx.seed, 'plan');
+    await page.getByTestId('topbar').getByRole('button', { name: ctx.m.topbar.more }).click();
+  } else {
+    await databasePage(page, ctx.seed, 'tasks', 8);
+    await page.getByTestId('db-view-settings').click();
+  }
+  await page.getByRole('menuitem', { name: ctx.m.exportDialog.title }).click();
+  const dialog = page.getByTestId('export-dialog');
+  await expect(dialog).toBeVisible();
+  return dialog;
 }
 
 /** A database's "⋯ › Veritabanı ayarları" menu, open. */
@@ -2209,39 +2224,81 @@ export const SCREENS: Screen[] = [
       await expect(banner.getByRole('button', { name: ctx.m.page.openParent })).toBeVisible();
     },
   },
+  // ---- quick find (Plan 6 Task 2): ⌘K, the sidebar's search row, the tab "+" ----
   {
-    // The tab strip's "+": which page the new tab opens (empty search: the pages, or the recent ones).
-    name: 'tab-picker',
-    ellipsis: PICKER_ELLIPSIS,
+    // Nothing typed: the recent pages (or the tree's first pages), no server call.
+    name: 'search-empty',
+    ellipsis: SEARCH_ELLIPSIS,
+    who: 'owner',
+    open: async (page, { m }) => {
+      await app(page, '/');
+      await navButton(page, m.sidebar.search).click();
+      await expect(page.getByRole('dialog', { name: m.search.title }).getByRole('option').first()).toBeVisible();
+    },
+  },
+  {
+    // A body hit: its snippet with the words marked, its path and date.
+    name: 'search-results',
+    ellipsis: SEARCH_ELLIPSIS,
+    who: 'owner',
+    open: async (page, { m }) => {
+      await app(page, '/');
+      await page.keyboard.press('ControlOrMeta+k');
+      const dialog = page.getByRole('dialog', { name: m.search.title });
+      await dialog.getByRole('combobox').fill('butce karari');
+      await expect(dialog.getByRole('option').filter({ hasText: TITLES.meetingNotes }).locator('.search-item-snippet')).toBeVisible();
+    },
+  },
+  {
+    // The "created by" filter's people menu, open over the results.
+    name: 'search-filter-people',
+    ellipsis: SEARCH_ELLIPSIS,
+    who: 'owner',
+    open: async (page, { m }) => {
+      await app(page, '/');
+      await page.keyboard.press('ControlOrMeta+k');
+      const dialog = page.getByRole('dialog', { name: m.search.title });
+      await dialog.getByRole('combobox').fill('butce karari');
+      await expect(dialog.getByRole('option').first()).toBeVisible();
+      await dialog.getByRole('button', { name: m.search.createdBy }).click();
+      await expect(page.getByRole('menu', { name: m.search.createdBy }).getByRole('menuitemcheckbox').first()).toBeVisible();
+    },
+  },
+  {
+    // The member, a query nothing in the workspace holds (words that are not words: the seeded
+    // bodies hold "gizli" and "ayrıntı" in pages the member may see, e.g. Tüm Bloklar).
+    name: 'search-no-results',
+    ellipsis: SEARCH_ELLIPSIS,
+    who: 'member',
+    open: async (page, { m }) => {
+      await app(page, '/');
+      await page.keyboard.press('ControlOrMeta+k');
+      const dialog = page.getByRole('dialog', { name: m.search.title });
+      await dialog.getByRole('combobox').fill('qzxwv jkqzp');
+      await expect(dialog.getByText(m.search.none)).toBeVisible();
+    },
+  },
+  {
+    name: 'search-too-short',
+    ellipsis: SEARCH_ELLIPSIS,
+    who: 'owner',
+    open: async (page, { m }) => {
+      await app(page, '/');
+      await page.keyboard.press('ControlOrMeta+k');
+      const dialog = page.getByRole('dialog', { name: m.search.title });
+      await dialog.getByRole('combobox').fill('bu');
+      await expect(dialog.getByText(m.search.tooShort)).toBeVisible();
+    },
+  },
+  {
+    // The tab strip's "+": the quick find in its new-tab mode (which page the new tab opens).
+    name: 'search-new-tab',
+    ellipsis: SEARCH_ELLIPSIS,
     who: 'owner',
     open: async (page, { m }) => {
       await app(page, '/');
       await page.locator('.tab-strip').getByRole('button', { name: m.tabs.add }).click();
       await expect(page.getByRole('dialog', { name: m.tabs.pick }).getByRole('option').first()).toBeVisible();
-    },
-  },
-  {
-    name: 'tab-picker-search',
-    ellipsis: PICKER_ELLIPSIS,
-    who: 'owner',
-    open: async (page, { m }) => {
-      await app(page, '/');
-      await page.locator('.tab-strip').getByRole('button', { name: m.tabs.add }).click();
-      const picker = page.getByRole('dialog', { name: m.tabs.pick });
-      await picker.getByRole('combobox').fill('ekip');
-      await expect(picker.getByRole('option', { name: 'Ekip Planı' })).toBeVisible();
-    },
-  },
-  {
-    name: 'tab-picker-no-results',
-    ellipsis: PICKER_ELLIPSIS,
-    who: 'member',
-    open: async (page, { m }) => {
-      await app(page, '/');
-      await page.locator('.tab-strip').getByRole('button', { name: m.tabs.add }).click();
-      const picker = page.getByRole('dialog', { name: m.tabs.pick });
-      await picker.getByRole('combobox').fill('böyle bir sayfa yok');
-      await expect(picker.getByText(m.tabs.none)).toBeVisible();
     },
   },
   {
@@ -2264,6 +2321,21 @@ export const SCREENS: Screen[] = [
       await page.getByTestId('topbar').getByRole('button', { name: m.topbar.more }).click();
       await page.getByRole('menuitem', { name: m.rowMenu.copyLink }).click();
       await expect(page.locator('.toast')).toBeVisible();
+    },
+  },
+
+  // ---- export (Plan 6 Task 9) ----
+  { name: 'export-dialog-page', who: 'owner', open: async (page, ctx) => void (await exportDialog(page, ctx, 'page')) },
+  { name: 'export-dialog-database', who: 'owner', open: async (page, ctx) => void (await exportDialog(page, ctx, 'database')) },
+  {
+    name: 'export-progress',
+    who: 'owner',
+    open: async (page, ctx) => {
+      // The bodies never answer here: the window stays on its progress.
+      await page.route('**/api/export/pages', () => {});
+      const dialog = await exportDialog(page, ctx, 'page');
+      await dialog.getByTestId('export-start').click();
+      await expect(dialog.getByTestId('export-progress')).toBeVisible();
     },
   },
 

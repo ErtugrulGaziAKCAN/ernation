@@ -25,7 +25,7 @@ export { blocksToPmDoc, pmDocToBlocks } from './pm';
 export { copyFragment, hasSubpageBlock, readBlocks, removeSubpageBlocks, swapRefBlocks, writeBlocks } from './yjs';
 export { blocksToMarkdown, markdownToBlocks } from './markdown';
 export { parseTag } from './markdown-inline';
-export { blocksToText } from './text';
+export { blocksToSearchText, blocksToText, inlineSearchText } from './text';
 export { parseBlocks, parseInline, structureProblem } from './validate';
 export { buttonTemplate, cloneWithNewIds } from './button';
 export { fileRefs } from './file-refs';

@@ -735,10 +735,18 @@ test('seed the sweep workspace', async ({ browser }) => {
     ].join('\n\n'),
   );
   await apiIn(owner, 'PUT', `/api/pages/${buttonPage}/share`, { principal: GUEST.email, level: 'view' });
+  // Search (Plan 6 Task 2): a teamspace page and a private one whose bodies hold "bütçe kararı"; the
+  // screens wait until the room has written both bodies back to the search index.
+  const meetingNotes = await page({ kind: 'teamspace', id: genel }, TITLES.meetingNotes, '🗒️');
+  await write(meetingNotes, 'Bu toplantıda bütçe kararı alındı.');
+  const secretPlan = await page(priv, TITLES.secretPlan);
+  await write(secretPlan, 'Bütçe kararı gizli ayrıntı içeriyor.');
+  const found = () => apiIn<{ results: { id: string }[] }>(owner, 'POST', '/api/search', { q: 'butce karari' }).then((r) => r.results.map((x) => x.id));
+  await expect.poll(found, { timeout: 20_000 }).toEqual(expect.arrayContaining([meetingNotes, secretPlan]));
   const dbs = await seedDatabases(owner, genel, priv, memberId);
   const inline = await seedInline(owner, genel, closed, dbs.tasks);
   const seed: Seed = {
-    clientId, redirect: REDIRECT, genel, closed, tree, child, plan, long, privatePage, shared, editor, locked, allBlocks, menus, media, history, historyEmpty, trashedPage, trashedChild, buttonPage, ...dbs, ...inline,
+    clientId, redirect: REDIRECT, genel, closed, tree, child, plan, long, privatePage, shared, editor, locked, allBlocks, menus, media, history, historyEmpty, trashedPage, trashedChild, buttonPage, meetingNotes, secretPlan, ...dbs, ...inline,
   };
   writeFileSync(SEED_FILE, JSON.stringify(seed, null, 2));
   await Promise.all([ctx.close(), memberCtx.close(), guestCtx.close()]);

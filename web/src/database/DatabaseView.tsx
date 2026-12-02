@@ -29,6 +29,8 @@ import { Table } from './Table';
 import { viewProperties } from './views/PropertiesPanel';
 import { Toolbar } from './views/Toolbar';
 import { viewLabel } from './views/ViewTabs';
+import { ExportDialog } from '../io/ExportDialog';
+import { currentUser } from '../me';
 import './database.css';
 
 // A database page's body (Plan 4 Task 10, Plan 5 Task 3): the view tabs and the view bar
@@ -165,6 +167,8 @@ export function DatabaseView({
   const [fresh, setFresh] = useState<string | null>(null);
   const [version, setVersion] = useState<ShownVersion | null>(null);
   const [settings, setSettings] = useState<HTMLElement | null>(null);
+  // "⋯ › Dışa aktar" (Plan 6 Task 9): `view` on the database; a guest only with full access.
+  const [exporting, setExporting] = useState(false);
   const historyOpen = useHistoryOpen(db);
   // The panel belongs to this database's page: leaving it closes the panel.
   useEffect(() => (embedded ? undefined : () => closeHistory(db)), [db, embedded]);
@@ -330,7 +334,14 @@ export function DatabaseView({
           onAddDateProperty={addDateProperty && (() => void addDateProperty())}
           onDatabaseSettings={setSettings}
           onBoardGroup={edit ? () => ensureBoardGroup(edit, m) : undefined}
+          onExport={info && info.level !== 'none' && (currentUser()?.role !== 'guest' || info.level === 'full') ? () => setExporting(true) : undefined}
         />
+        {exporting && (
+          <ExportDialog
+            target={{ database: db, ...(state.view ? { view: state.view.id } : {}), ...(link ? { link } : {}) }}
+            onClose={() => setExporting(false)}
+          />
+        )}
         {settings && (
           <DatabaseSettings
             anchor={settings}

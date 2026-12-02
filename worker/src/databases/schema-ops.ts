@@ -24,6 +24,8 @@ import {
   type Schema,
   type StatusConfig,
   isObj,
+  SEARCHED_TYPES,
+  searchPropsText,
   TEMPLATE_ME,
   TEMPLATE_NOW,
   TEMPLATE_TODAY,
@@ -154,7 +156,7 @@ type Work = {
 type DbRead = { id: string; schema: string; views: string; layout: string | null; version: number; title: string; trashed_at: number | null; locked: number; r: number; uid_prefix?: string | null; schema_version?: number };
 /** An account; `listable`: 1 when the actor may list it (list-users' set, P4-R64). */
 type UserRead = { id: string; name: string; email: string; listable: number | null };
-type RowRead = PageRowOut;
+type RowRead = PageRowOut & { search_props?: string | null };
 /** A row as the ops change it: its stored values (`props`), and the columns automatic and computed properties read. */
 type RowWork = Omit<RowRead, 'props' | 'computed'> & { props: Record<string, unknown>; computed: Record<string, unknown>; before: string; num?: number };
 
@@ -254,6 +256,12 @@ export async function updateSchema(
     // Removed options leave the rows' cells (I3): an options edit reads the rows.
     if (o.op === 'update' && 'options' in cfg) needRows = true;
     if (o.op === 'delete' || o.op === 'change_type') reshapes = true;
+    // A text value search reads leaves search_props with its property (Plan 6 F11): the rows are read
+    // to rewrite it (an uncached schema cannot tell the type, so they are read then too).
+    if (o.op === 'delete') {
+      const known = cache.get(dbId)?.schema.properties.find((p) => p.id === o.id);
+      if (!known || SEARCHED_TYPES.has(known.type)) needRows = true;
+    }
     // Switching two-way on fills the partner from every row's links; off may clear a partner
     // within this database, and drops one elsewhere (its dependants' rollups are repaired).
     if (o.op === 'update' && o.two_way !== undefined) {
@@ -299,7 +307,7 @@ export async function updateSchema(
   if (needRows) {
     at.rows = extra.length;
     extra.push(
-      d1.prepare(`SELECT ${ROW_COLUMNS} FROM pages WHERE parent_id = ?1 AND kind = 'row'`).bind(dbId),
+      d1.prepare(`SELECT ${ROW_COLUMNS}, search_props FROM pages WHERE parent_id = ?1 AND kind = 'row'`).bind(dbId),
     );
   }
   if (retyped.length > 0) {
@@ -489,12 +497,15 @@ export async function updateSchema(
     const ordered = numbered.sort(([ia, a], [ib, b]) => a.created_at - b.created_at || (ia < ib ? -1 : ia > ib ? 1 : 0));
     ordered.forEach(([, r], i) => (r.num = i + 1));
   }
-  const rowWrites: [string, { p?: Record<string, unknown>; n?: number }][] = [];
+  const rowWrites: [string, { p?: Record<string, unknown>; n?: number; sp?: string | null }][] = [];
   for (const [id, r] of rows) {
-    const out: { p?: Record<string, unknown>; n?: number } = {};
+    const out: { p?: Record<string, unknown>; n?: number; sp?: string | null } = {};
     if (JSON.stringify(r.props) !== r.before) out.p = r.props;
     if (r.num !== undefined) out.n = r.num;
-    if (out.p || out.n !== undefined) rowWrites.push([id, out]);
+    // Search's copy of the text values follows the new values and schema (Plan 6 F11).
+    const sp = searchPropsText(A.schema, r.props) || null;
+    if (sp !== (r.search_props ?? null)) out.sp = sp;
+    if (out.p || out.n !== undefined || out.sp !== undefined) rowWrites.push([id, out]);
   }
 
   const written = [...work.values()].filter(
@@ -544,6 +555,7 @@ export async function updateSchema(
            props = CASE WHEN json_type(j.value, '$.p') IS NULL THEN props ELSE json_extract(j.value, '$.p') END,
            unique_num = CASE WHEN json_type(j.value, '$.n') IS NULL THEN unique_num ELSE j.value ->> '$.n' END,
            props_edited_at = CASE WHEN json_type(j.value, '$.p') IS NULL THEN props_edited_at ELSE ?5 END,
+           search_props = CASE WHEN json_type(j.value, '$.sp') IS NULL THEN search_props ELSE j.value ->> '$.sp' END,
            dbv = (SELECT version FROM databases WHERE page_id = ?1)
          FROM json_each(?4) j WHERE pages.id = j.key AND +pages.parent_id = ?1 AND +pages.kind = 'row' AND ${guard}`,
         chunk, now,

@@ -53,8 +53,8 @@ export const pageJson = (p: string, rank: string, uid: string) =>
   `json_insert(${treePageJson(p, rank, uid, visiblePageSql(uid))}, '$.cover', ${p}.cover, '$.locked', json(CASE WHEN ${p}.locked THEN 'true' ELSE 'false' END))`;
 
 /**
- * A page as GET /api/pages/:id and PATCH answer it: pageJson plus the view options (font,
- * small_text, full_width), the body's own edit time and editor (content_edited_*, else the
+ * A page as GET /api/pages/:id and PATCH answer it: pageJson plus the view and comment options (font,
+ * comments_top, comments_inline, small_text, full_width), the body's own edit time and editor (content_edited_*, else the
  * creation: the value an AI passes back as if_unchanged_since), trashed_at and `template` (a
  * database template's page, Plan 6 Task 8). A trashed page whose parent is in the trash too also
  * names that parent (`trashed_parent`, Plan 6 Task 13: only the top page is restored or deleted,
@@ -62,7 +62,7 @@ export const pageJson = (p: string, rank: string, uid: string) =>
  * live page or a trash root has no such key. The subquery runs only for a trashed page.
  */
 export const pageDetailJson = (p: string, rank: string, uid: string) =>
-  `json_patch(json_insert(${pageJson(p, rank, uid)}, '$.font', ${p}.font,
+  `json_patch(json_insert(${pageJson(p, rank, uid)}, '$.font', ${p}.font, '$.comments_top', ${p}.comments_top, '$.comments_inline', ${p}.comments_inline,
      '$.small_text', json(CASE WHEN ${p}.small_text THEN 'true' ELSE 'false' END),
      '$.full_width', json(CASE WHEN ${p}.full_width THEN 'true' ELSE 'false' END),
      '$.edited_at', COALESCE(${p}.content_edited_at, ${p}.created_at), '$.edited_by', COALESCE(${p}.content_edited_by, ${p}.created_by),

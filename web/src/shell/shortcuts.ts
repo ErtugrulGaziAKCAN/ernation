@@ -2,10 +2,11 @@ import { letterOf, type KeyLike, type Platform } from '../editor/shortcuts';
 
 // The shell's own keys (Plan 3 Task 11), as a pure mapping from a key event to an action;
 // Shell.tsx runs the action. ⌘ on a Mac, Ctrl elsewhere, like the editor's keys (none of these
-// is an editor key, web/test/shell-shortcuts.test.ts checks it). Zoom stays the browser's or the
-// desktop View menu's; ⌘P and ⌘K belong to search (Plan 6). The desktop app's menu claims none
-// of these keys (desktop/src/menu.js), so they reach the page there too; ⌘N reaches only the
-// desktop app (the browser keeps it for a new window).
+// is an editor key, web/test/shell-shortcuts.test.ts checks it, except ⌘K: the editor's link key
+// takes it first while text is selected and stops it there, F38). Zoom stays the browser's or the
+// desktop View menu's. The desktop app's menu claims none of these keys (desktop/src/menu.js), so
+// they reach the page there too; ⌘N reaches only the desktop app (the browser keeps it for a new
+// window). ⌘P and ⌘K are kept from the browser (print, its own search box).
 
 export type ShellAction =
   | 'copyLink' // ⌘L: the page's link to the clipboard
@@ -14,7 +15,8 @@ export type ShellAction =
   | 'forward' // ⌘]
   | 'parent' // ⌘⇧U: the parent page
   | 'newPage' // ⌘N: a new private page at the top
-  | 'toggleTheme'; // ⌘⇧L: light ↔ dark
+  | 'toggleTheme' // ⌘⇧L: light ↔ dark
+  | 'search'; // ⌘P and ⌘K: opens or closes the quick find (Plan 6 Task 2)
 
 /** The shell action of a key event, or null when it is not one of ours. */
 export function shellShortcut(e: KeyLike, platform: Platform): ShellAction | null {
@@ -36,11 +38,12 @@ export function shellShortcut(e: KeyLike, platform: Platform): ShellAction | nul
   if (letter === 'l') return 'copyLink';
   if (letter === 'f') return 'find';
   if (letter === 'n') return 'newPage';
+  if (letter === 'p' || letter === 'k') return 'search';
   return null;
 }
 
-/** Actions a held key does not repeat: one page per press of ⌘N, one step per ⌘[ / ⌘] / ⌘⇧U. */
-const ONCE = new Set<ShellAction>(['newPage', 'back', 'forward', 'parent']);
+/** Actions a held key does not repeat: one page per press of ⌘N, one step per ⌘[ / ⌘] / ⌘⇧U, one toggle of the search per ⌘K. */
+const ONCE = new Set<ShellAction>(['newPage', 'back', 'forward', 'parent', 'search']);
 
 /** True when a key repeat of `action` (the key held down) must do nothing (it is still kept from the browser). */
 export const ignoresRepeat = (action: ShellAction, e: { repeat?: boolean }): boolean => !!e.repeat && ONCE.has(action);
@@ -51,3 +54,18 @@ export const ignoresRepeat = (action: ShellAction, e: { repeat?: boolean }): boo
  * takes the focus out of it.
  */
 export const modalOpen = (doc: Document): boolean => !!doc.querySelector('[aria-modal="true"]');
+
+/**
+ * True when the quick find may not open now (fix round 2, N1): a modal is on screen that does not
+ * allow it (`data-search-over`: the center peek, Ayarlar, the teamspace windows and the search
+ * itself), such as a confirmation, the formula or row-layout editor or the image viewer, or the
+ * version history is open (`data-search-blocks`). A pick would leave the page and drop their work.
+ */
+export const searchBlocked = (doc: Document): boolean => !!doc.querySelector('[aria-modal="true"]:not([data-search-over]), [data-search-blocks]');
+
+/**
+ * True when a modal dialog keeps `action` from running. ⌘P / ⌘K open the quick find over the page,
+ * the center peek, Ayarlar and the teamspace windows (a later layer, so one Escape closes it alone)
+ * and nowhere else (searchBlocked); Shell keeps them from the browser either way (F38).
+ */
+export const modalBlocks = (action: ShellAction, doc: Document): boolean => (action === 'search' ? searchBlocked(doc) : modalOpen(doc));

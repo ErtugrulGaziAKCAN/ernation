@@ -5,7 +5,7 @@ import type { Workspace } from '../src/databases/workspace-do';
 import type { Env } from '../src/env';
 import { dbHelpers, json, ops as dbOps, pid, query, refusal, rows as dbRows } from './db-helpers';
 import { ok as mcpOk, refused as mcpRefused } from './mcp-helpers';
-import { bootstrapOwner, countingDb, createTeamspace, insertPage, mintToken, newUser, ORIGIN, send, type Who } from './helpers';
+import { bootstrapOwner, countingDb, createTeamspace, insertPage, mintToken, newUser, ORIGIN, send, aclInvariantViolations, type Who } from './helpers';
 import type { PageRoom } from '../src/rooms/page-room';
 import { connectRoom, until, type RoomClient } from './room-client';
 
@@ -944,4 +944,10 @@ describe('fix round 3 (copies keep template content page by page)', () => {
     const usedNested = (await childrenOf(usedInner)).find((p) => p.template === 1)!.id as string;
     await refusesOthers((await childrenOf(usedNested))[0].id as string);
   });
+});
+
+// Last in the file, after every write above (template copies, rows made from templates): the ACL
+// invariant the search `in` walk relies on (P6-R62).
+it('leaves every page under a page or database on its parent’s ACL or its own c:<id>', async () => {
+  expect(await aclInvariantViolations()).toEqual([]);
 });

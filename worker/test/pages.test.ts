@@ -3,7 +3,7 @@ import { normalizeForSearch } from '@ernation/shared';
 import { beforeAll, describe, expect, it } from 'vitest';
 import { levelOn } from '../src/acl/acl';
 import worker from '../src/index';
-import { aclOf, bootstrapOwner, createTeamspace, FORBIDDEN, grantsOf, insertPage, newUser, NOT_FOUND, send, type Who } from './helpers';
+import { aclOf, bootstrapOwner, createTeamspace, FORBIDDEN, grantsOf, insertPage, newUser, NOT_FOUND, send, aclInvariantViolations, type Who } from './helpers';
 import { connectRoom, until } from './room-client';
 import { room } from '../src/rooms/page-room';
 
@@ -633,7 +633,7 @@ describe('page tree', () => {
 describe('page options (Plan 3 Task 5)', () => {
   type Detail = PageOut & {
     cover: string | null; locked: boolean; font: string; small_text: boolean; full_width: boolean;
-    edited_at: number; edited_by: string | null; trashed_at: number | null;
+    comments_top: string; comments_inline: string; edited_at: number; edited_by: string | null; trashed_at: number | null;
   };
   const changeCount = async () => (await env.DB.prepare('SELECT COUNT(*) AS n FROM changes').first<{ n: number }>())!.n;
   const seq = async () => (await env.DB.prepare(`SELECT value FROM meta WHERE key = 'seq'`).first<{ value: string }>())!.value;
@@ -646,7 +646,7 @@ describe('page options (Plan 3 Task 5)', () => {
     const d = r.body.page as Detail;
     expect(d).toEqual({
       ...page, level: 'full', cover: 'gradient:2', locked: true, font: 'default', small_text: false, full_width: false,
-      edited_at: expect.any(Number), edited_by: alice.id, trashed_at: null, template: false,
+      comments_top: 'show', comments_inline: 'margin', edited_at: expect.any(Number), edited_by: alice.id, trashed_at: null, template: false,
     });
     // edited_at is the body's own edit time: a page whose body was never edited shows its creation.
     const created = await env.DB.prepare('SELECT created_at FROM pages WHERE id = ?').bind(page.id).first<{ created_at: number }>();
@@ -717,7 +717,7 @@ describe('page options (Plan 3 Task 5)', () => {
   it('an older meta (a reordered waitUntil) never replaces a newer one', async () => {
     const page = await create(alice, inTs(), { title: 'Sıra' });
     const stub = await room(env as never, page.id);
-    const meta = (font: string) => ({ cover: null, locked: false, font, small_text: false, full_width: false });
+    const meta = (font: string) => ({ cover: null, locked: false, font, small_text: false, full_width: false, comments_top: 'show' as const, comments_inline: 'margin' as const });
     await stub.pageMeta({ ...meta('serif'), at: 200 });
     await stub.pageMeta({ ...meta('mono'), at: 100 });
     const late = await connectRoom(page.id, { cookie: bob.cookie });
@@ -735,7 +735,7 @@ describe('page options (Plan 3 Task 5)', () => {
       expect((await patch(alice, page.id, { font: 'serif', small_text: true })).status).toBe(200);
       await until(() => client.custom.some((m) => m.type === 'meta'), 3000, 'the meta message');
       expect(client.custom.filter((m) => m.type === 'meta')).toEqual([
-        { type: 'meta', cover: null, locked: false, font: 'serif', small_text: true, full_width: false },
+        { type: 'meta', cover: null, locked: false, font: 'serif', small_text: true, full_width: false, comments_top: 'show', comments_inline: 'margin' },
       ]);
       expect((await patch(alice, page.id, { title: 'Yalnız başlık' })).status).toBe(200);
       expect((await patch(alice, page.id, { locked: true })).status).toBe(200);
@@ -791,4 +791,9 @@ describe('page icons and covers (Plan 3 Task 9)', () => {
     }
     expect((await patch(alice, page.id, { cover: null })).body.page.cover).toBeNull();
   });
+});
+
+// Last in the file, after every write above: the ACL invariant the search `in` walk relies on (P6-R62).
+it('leaves every page under a page or database on its parent’s ACL or its own c:<id>', async () => {
+  expect(await aclInvariantViolations()).toEqual([]);
 });

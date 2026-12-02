@@ -1,4 +1,4 @@
-import { deriveClientKey, newSalt, type CalcFunction, type Computed, type FType, type FullView, type RowLayout, type RowMove, type Schema, type ViewOp } from '@ernation/shared';
+import { deriveClientKey, newSalt, type CalcFunction, type SearchInput, type SearchResult, type Computed, type FType, type FullView, type RowLayout, type RowMove, type Schema, type ViewOp } from '@ernation/shared';
 import { messages, serverError } from './i18n';
 import type { HistoryRow } from './history/storage';
 
@@ -242,6 +242,18 @@ export type TemplateInfo = { id: string; title: string; icon: string | null; pos
 export type TemplateUse = { template?: string | null; view?: string | null; values?: Record<string, unknown>; after?: string | null; tz: string };
 
 /** GET /api/link-preview: `url` is the address asked for; image and icon are absolute http(s) addresses or null. */
+/** POST /api/export/plan rows (Plan 6 Task 9). */
+export type ExportPlanPage = { id: string; parent_id: string | null; kind: 'page' | 'database' | 'row'; title: string; icon: string | null };
+/** POST /api/databases/:id/export: CSV lines without the header, the header on the first call only. */
+export type ExportCsvAnswer = {
+  header: string[] | null;
+  csv: string;
+  /** `has_body`: the row's body holds something; `has_pages`: a page the reader can see is under it. */
+  rows: { id: string; title: string; has_body: boolean; has_pages: boolean }[];
+  next_cursor: string | null;
+  /** Rows changed since the cursor: the answer starts the database again (header included). */
+  restarted?: true;
+};
 export type LinkPreview = { url: string; title: string | null; description: string | null; image: string | null; icon: string | null };
 
 export class ApiError extends Error {
@@ -293,8 +305,19 @@ export const CREATE_TIMEOUT_MS = 20_000;
 /** ApiError code of a request that gave up waiting (CREATE_TIMEOUT_MS), before or while its answer was read. */
 export const TIMED_OUT = 'timed_out';
 
-async function request<T>(method: string, path: string, body?: unknown, opts: { timeoutMs?: number; timedOut?: string } = {}): Promise<T> {
-  const signal = opts.timeoutMs ? AbortSignal.timeout(opts.timeoutMs) : undefined;
+/**
+ * `signal`: the caller stops it on purpose ("İptal", Plan 6 Tasks 2 and 9): the abort goes up as it
+ * is. `timeoutMs`: it gives up by itself (TIMED_OUT, with `timedOut` as its message).
+ */
+async function request<T>(
+  method: string,
+  path: string,
+  body?: unknown,
+  signal?: AbortSignal,
+  opts: { timeoutMs?: number; timedOut?: string } = {},
+): Promise<T> {
+  const timer = opts.timeoutMs ? AbortSignal.timeout(opts.timeoutMs) : undefined;
+  const both = timer && signal ? AbortSignal.any([signal, timer]) : (timer ?? signal);
   const gaveUp = () => new ApiError(0, opts.timedOut ?? messages().timedOut, TIMED_OUT);
   let res: Response;
   try {
@@ -303,18 +326,21 @@ async function request<T>(method: string, path: string, body?: unknown, opts: { 
       credentials: 'same-origin',
       headers: body !== undefined ? { 'content-type': 'application/json' } : undefined,
       body: body !== undefined ? JSON.stringify(body) : undefined,
-      ...(signal ? { signal } : {}),
+      ...(both ? { signal: both } : {}),
     });
-  } catch {
-    if (signal?.aborted) throw gaveUp();
+  } catch (e) {
+    // Stopped on purpose ("İptal"): the abort goes up as it is.
+    if (signal?.aborted) throw e;
+    if (timer?.aborted) throw gaveUp();
     throw new ApiError(0, messages().offline);
   }
   let data: unknown = null;
   try {
     data = await res.json();
-  } catch {
+  } catch (e) {
+    if (signal?.aborted) throw e;
     // Given up while the answer was being read: a timeout, never an empty success.
-    if (signal?.aborted) throw gaveUp();
+    if (timer?.aborted) throw gaveUp();
     // an empty or non-JSON body: only the status speaks
   }
   if (!res.ok) {
@@ -358,7 +384,7 @@ export const api = {
   linkPreview: (url: string) => request<LinkPreview>('GET', `/api/link-preview?url=${encodeURIComponent(url)}`),
   changes: (since: number) => request<Changes>('GET', `/api/changes?since=${since}`),
   createPage: (parent: ParentRef, opts: { title?: string; icon?: string; after?: After; subpage_block?: boolean } = {}) =>
-    request<{ page: PageFull }>('POST', '/api/pages', { parent, ...opts }, { timeoutMs: CREATE_TIMEOUT_MS, timedOut: messages().pageMayExist }).then((r) => r.page),
+    request<{ page: PageFull }>('POST', '/api/pages', { parent, ...opts }, undefined, { timeoutMs: CREATE_TIMEOUT_MS, timedOut: messages().pageMayExist }).then((r) => r.page),
   getPage: (id: string) => request<{ page: PageDetail }>('GET', `/api/pages/${id}`).then((r) => r.page),
   /** PUT /api/pages/:id/content: replace or append the body (blocks in BlockNote JSON, or ErNation markdown). */
   putContent: (id: string, body: { mode: 'replace' | 'append'; blocks?: unknown[]; markdown?: string }) =>
@@ -373,7 +399,9 @@ export const api = {
       (r): PageFull & { rewrite_incomplete?: true } => (r.rewrite_incomplete ? { ...r.page, rewrite_incomplete: true } : r.page),
     ),
   trashPage: (id: string) => request<unknown>('DELETE', `/api/pages/${id}`),
-  restorePage: (id: string) => request<unknown>('POST', `/api/pages/${id}/restore`, {}),
+  /** `subpageBlock: false`: the caller put the page's subpage block back itself (the editor's ⌘Z); the server then adds none. */
+  restorePage: (id: string, opts: { subpageBlock?: boolean } = {}) =>
+    request<unknown>('POST', `/api/pages/${id}/restore`, opts.subpageBlock === false ? { subpage_block: false } : {}),
   trash: () => request<{ pages: TrashPage[] }>('GET', '/api/trash').then((r) => r.pages),
   /** "Kalıcı olarak sil": a trashed page and its subtree, for good (404 page_not_found, 409 not_in_trash, 413 purge_too_large). */
   purgePage: (id: string) => request<{ ok: true; pages: number }>('DELETE', `/api/trash/${id}`),
@@ -386,6 +414,8 @@ export const api = {
   deleteShare: (id: string, principal: string) => request<{ ok: true }>('DELETE', `/api/pages/${id}/share/${encodeURIComponent(principal)}`),
   resetShare: (id: string) => request<{ ok: true }>('POST', `/api/pages/${id}/share/reset`, {}),
   users: () => request<{ users: Person[] }>('GET', '/api/users').then((r) => r.users),
+  /** POST /api/search (Plan 6 Task 1): pages, databases and rows the caller can see whose title, body or values match. */
+  search: (input: SearchInput, signal?: AbortSignal) => request<SearchResult>('POST', '/api/search', input, signal),
   managedUsers: () => request<{ users: ManagedPerson[] }>('GET', '/api/users/manage').then((r) => r.users),
   patchUser: (id: string, fields: UserPatch) => request<{ user: Person & { disabled: boolean } }>('PATCH', `/api/users/${id}`, fields).then((r) => r.user),
   invites: () => request<{ invites: PendingInvite[] }>('GET', '/api/invites').then((r) => r.invites),
@@ -430,7 +460,7 @@ export const api = {
     request<{ created: number }>('POST', `/api/databases/${id}/rows/import`, { rows }),
   queryDatabase: (id: string, body: QueryBody) => request<QueryResult>('POST', `/api/databases/${id}/query`, body),
   createRows: (id: string, rows: NewRow[]) =>
-    request<{ rows: DbRow[] }>('POST', `/api/databases/${id}/rows`, { rows }, rows.length === 1 ? { timeoutMs: CREATE_TIMEOUT_MS, timedOut: messages().rowMayExist } : {}).then((r) => r.rows),
+    request<{ rows: DbRow[] }>('POST', `/api/databases/${id}/rows`, { rows }, undefined, rows.length === 1 ? { timeoutMs: CREATE_TIMEOUT_MS, timedOut: messages().rowMayExist } : {}).then((r) => r.rows),
   // Database templates (Plan 6 Task 8): writes need the web session.
   /** The database's templates in order and its default (`view` on the database). */
   templates: (id: string) => request<{ templates: TemplateInfo[]; default_template: string | null }>('GET', `/api/databases/${id}/templates`),
@@ -442,7 +472,7 @@ export const api = {
     request<{ default_template?: string | null; views?: StoredView[]; views_version?: number }>('PUT', `/api/databases/${id}/default-template`, view ? { template, view } : { template }),
   /** One row made from a template ("Yeni" and every "+"). */
   rowsFromTemplate: (id: string, body: TemplateUse) =>
-    request<{ rows: DbRow[] }>('POST', `/api/databases/${id}/rows/from-template`, body, { timeoutMs: CREATE_TIMEOUT_MS, timedOut: messages().rowMayExist }).then((r) => r.rows),
+    request<{ rows: DbRow[] }>('POST', `/api/databases/${id}/rows/from-template`, body, undefined, { timeoutMs: CREATE_TIMEOUT_MS, timedOut: messages().rowMayExist }).then((r) => r.rows),
   /** A template applied to an empty row page (409 row_not_empty). */
   applyTemplate: (rowId: string, template: string, tz: string) => request<{ row: DbRow }>('POST', `/api/pages/${rowId}/apply-template`, { template, tz }).then((r) => r.row),
   /** A form view's answers as a new row (Plan 5 Task 8): only its id comes back. */
@@ -494,4 +524,27 @@ export const api = {
     request<{ row: DbRow }>('PATCH', `/api/pages/${id}/properties`, ifUnchangedSince == null ? { values } : { values, if_unchanged_since: ifUnchangedSince }).then((r) => r.row),
   /** A row address (`GOREV-12`) → the row's id; 404 when the caller cannot see it. */
   resolve: (ref: string) => request<{ id: string }>('GET', `/api/resolve/${encodeURIComponent(ref)}`).then((r) => r.id),
+  /** Export (Plan 6 Task 9; the web session only): what web/src/io/export-run.ts builds files from. */
+  export: {
+    /** The root and (with `subpages`) the live descendants the caller sees, breadth-first (≤ 5,000: 413 export_too_large). */
+    plan: (root: string, subpages: boolean, signal?: AbortSignal) =>
+      request<{ pages: ExportPlanPage[] }>('POST', '/api/export/plan', { root, subpages }, signal).then((r) => r.pages),
+    /** The pages under ≤ 1,000 rows (those a CSV call flagged `has_pages`). */
+    planRows: (roots: string[], signal?: AbortSignal) =>
+      request<{ pages: ExportPlanPage[] }>('POST', '/api/export/plan', { roots }, signal).then((r) => r.pages),
+    /** Bodies (`content`: the blocks) of ≤ 50 pages in id order, ≤ 1.5 MB a call; `next`: the first id left. Ids the caller cannot see are absent. */
+    pages: (ids: string[], signal?: AbortSignal) =>
+      request<{ pages: { id: string; title: string; content: unknown[] | null }[]; next: string | null }>('POST', '/api/export/pages', { ids }, signal),
+    /** Which of ≤ 1,000 ids the caller can see. */
+    visible: (ids: string[], signal?: AbortSignal) => request<{ visible: string[] }>('POST', '/api/export/visible', { ids }, signal).then((r) => r.visible),
+    /** 1,000 rows of a database as CSV lines (the header with the first call). */
+    csv: (db: string, body: { view?: string; link?: string; cursor?: string; stale_ok?: boolean; tz: string; locale: 'tr' | 'en' }, signal?: AbortSignal) =>
+      request<ExportCsvAnswer>('POST', `/api/databases/${db}/export`, body, signal),
+    /** A file's bytes (GET /api/files/…); a refusal or a network failure throws. */
+    file: async (url: string, signal?: AbortSignal) => {
+      const res = await fetch(url, { credentials: 'same-origin', ...(signal ? { signal } : {}) });
+      if (!res.ok) throw new ApiError(res.status, messages().unexpected);
+      return new Uint8Array(await res.arrayBuffer());
+    },
+  },
 };

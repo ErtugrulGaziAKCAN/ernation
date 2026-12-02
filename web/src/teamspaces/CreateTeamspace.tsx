@@ -30,7 +30,7 @@ export function CreateTeamspace({ onClose }: { onClose: () => void }) {
   };
 
   return (
-    <Modal label={m.teamspace.create} onClose={onClose} className="narrow">
+    <Modal label={m.teamspace.create} onClose={onClose} className="narrow" searchOver>
       <form className="modal-body ts-form" onSubmit={(e) => void submit(e)}>
         <label className="field">
           <span className="field-label">{m.teamspace.name}</span>

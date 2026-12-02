@@ -17,9 +17,11 @@ export type Connection = { id: string; label: string };
 /**
  * The caller: `via` says which credential proved it (the web session, an
  * access token or an OAuth connection of the MCP connector); `tokenLabel` names
- * an access token; `connection` is set for both kinds of agent.
+ * an access token; `connection` is set for both kinds of agent. `inbox_seq`
+ * moves with every notification the person gets (Plan 6 Task 3), read with the
+ * credential, so a poll learns of new Inbox items without another read.
  */
-export type AuthUser = StatusUser & { via: 'session' | 'token' | 'oauth'; tokenLabel?: string; connection?: Connection };
+export type AuthUser = StatusUser & { via: 'session' | 'token' | 'oauth'; tokenLabel?: string; connection?: Connection; inbox_seq: number };
 
 /**
  * An agent: an access token or an OAuth connection. Agents cannot mint or
@@ -77,7 +79,7 @@ export function sessionToken(c: Context): string | null {
  * days when it was last moved over an hour ago (`slid` then says the cookie must be re-sent).
  * One D1 round trip. Disabled users and expired sessions give null.
  */
-async function sessionLookup(db: D1Database, hash: string): Promise<{ user: StatusUser | null; slid: boolean }> {
+async function sessionLookup(db: D1Database, hash: string): Promise<{ user: (StatusUser & { inbox_seq: number }) | null; slid: boolean }> {
   const now = Date.now();
   const [slide, found] = await db.batch([
     db.prepare(
@@ -86,11 +88,11 @@ async function sessionLookup(db: D1Database, hash: string): Promise<{ user: Stat
          AND user_id IN (SELECT id FROM users WHERE disabled_at IS NULL)`,
     ).bind(hash, now, now + SESSION_MS, now - SLIDE_AFTER_MS),
     db.prepare(
-      `SELECT u.id, u.email, u.name, u.role, u.status FROM sessions s JOIN users u ON u.id = s.user_id
+      `SELECT u.id, u.email, u.name, u.role, u.status, u.inbox_seq FROM sessions s JOIN users u ON u.id = s.user_id
        WHERE s.token_hash = ?1 AND s.expires_at > ?2 AND u.disabled_at IS NULL`,
     ).bind(hash, now),
   ]);
-  const user = (found?.results[0] as StatusUser | undefined) ?? null;
+  const user = (found?.results[0] as (StatusUser & { inbox_seq: number }) | undefined) ?? null;
   return { user, slid: user !== null && (slide?.meta.changes ?? 0) > 0 };
 }
 
@@ -103,7 +105,7 @@ export async function userFromSessionHash(db: D1Database, hash: string): Promise
 }
 
 /** The signed-in user from session token `token`; re-sends the cookie when the session slid. */
-async function userFromSession(c: Context<AppEnv>, token: string): Promise<StatusUser | null> {
+async function userFromSession(c: Context<AppEnv>, token: string): Promise<(StatusUser & { inbox_seq: number }) | null> {
   const { user, slid } = await sessionLookup(c.env.DB, await sha256Hex(token));
   if (slid) setSessionCookie(c, token);
   return user;
@@ -136,11 +138,11 @@ export async function userFromTokenHash(db: D1Database, hash: string): Promise<A
          AND user_id IN (SELECT id FROM users WHERE disabled_at IS NULL)`,
     ).bind(hash, now, now - USED_AFTER_MS),
     db.prepare(
-      `SELECT u.id, u.email, u.name, u.role, u.status, t.label, t.id AS token_id FROM api_tokens t JOIN users u ON u.id = t.user_id
+      `SELECT u.id, u.email, u.name, u.role, u.status, u.inbox_seq, t.label, t.id AS token_id FROM api_tokens t JOIN users u ON u.id = t.user_id
        WHERE t.token_hash = ?1 AND t.revoked_at IS NULL AND u.disabled_at IS NULL`,
     ).bind(hash),
   ]);
-  const row = found?.results[0] as (StatusUser & { label: string; token_id: string | null }) | undefined;
+  const row = found?.results[0] as (StatusUser & { inbox_seq: number; label: string; token_id: string | null }) | undefined;
   if (!row) return null;
   const { label, token_id, ...user } = row;
   return { ...user, via: 'token', tokenLabel: label, ...(token_id ? { connection: { id: `t:${token_id}`, label } } : {}) };
