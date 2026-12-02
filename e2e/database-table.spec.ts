@@ -129,6 +129,8 @@ test('Büyük tablo: the scrollbar dragged to the middle reads that window in on
   const asked: string[] = [];
   const count = (r: Request) => void (isQuery(big)(r) && asked.push(r.url()));
   owner.on('request', count);
+  // The table spans its 3,000 rows (33 px each) before the scrollbar is dragged.
+  await expect.poll(() => owner.getByTestId('page-view').evaluate((el) => el.scrollHeight)).toBeGreaterThan(90_000);
   // Straight to the middle of 3,000 rows, as a dragged scrollbar does.
   await owner.getByTestId('page-view').evaluate((el) => (el.scrollTop = el.scrollHeight / 2));
   const placeholdersInView = () =>
@@ -139,11 +141,11 @@ test('Büyük tablo: the scrollbar dragged to the middle reads that window in on
         return b.bottom > view.top && b.top < view.bottom;
       }).length;
     });
+  // The rows drawn are those of the middle, and none in view is a placeholder.
+  const firstDrawn = async () => Number((await dataRows(owner).first().locator('th[data-property="title"] [data-testid="db-cell-value"]').innerText()).replace('Satır ', ''));
+  await expect.poll(firstDrawn, { timeout: 15_000 }).toBeGreaterThan(1300);
+  expect(await firstDrawn()).toBeLessThan(1700);
   await expect.poll(placeholdersInView, { timeout: 15_000 }).toBe(0);
-  // The rows drawn are those of the middle.
-  const shown = Number((await dataRows(owner).first().locator('th[data-property="title"] [data-testid="db-cell-value"]').innerText()).replace('Satır ', ''));
-  expect(shown).toBeGreaterThan(1300);
-  expect(shown).toBeLessThan(1700);
   await networkQuiet(owner);
   owner.off('request', count);
   // Before: the pages from the first one up to row 1,500 one after another (about 15 here, 50 on 10,000 rows).
