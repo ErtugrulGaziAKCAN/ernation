@@ -30,6 +30,11 @@ export interface Env {
   WORKSPACE_TZ?: string;
   /** How long a live database socket stays open before the Workspace DO closes it (ms; 3,600,000 when unset, P4-R43). */
   DB_LIVE_MAX_MS?: string;
+  /**
+   * SHA-256 (lowercase hex) of the backup key `erb_…` (Worker secret, Plan 9). Unset: the backup
+   * door (`/api/backup`) does not exist and answers as an unknown route.
+   */
+  BACKUP_KEY_SHA256?: string;
 }
 
 export type AppEnv = { Bindings: Env; Variables: { user?: AuthUser } };

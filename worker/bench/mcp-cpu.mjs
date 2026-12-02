@@ -134,7 +134,10 @@ const workspaceStub = {
   exportCsv: async () => ({ ok: true, value: dbAnswers.csv }),
 };
 const WORKSPACE = { idFromName: (n) => n, get: () => workspaceStub };
-const env = { DB, OAUTH_KV: KV, BOOTSTRAP_SECRET: 'bench-bootstrap', PAGE_ROOM, WORKSPACE };
+// The backup door (Plan 9 Task 1): a key made for this run; the Worker holds only its SHA-256.
+const backupKey = `erb_${Buffer.from(crypto.getRandomValues(new Uint8Array(32))).toString('base64url')}`;
+const BACKUP_KEY_SHA256 = Buffer.from(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(backupKey))).toString('hex');
+const env = { DB, OAUTH_KV: KV, BOOTSTRAP_SECRET: 'bench-bootstrap', PAGE_ROOM, WORKSPACE, BACKUP_KEY_SHA256 };
 const ctx = () => ({ waitUntil() {}, passThroughOnException() {}, props: {} });
 const ORIGIN = 'https://ernation.bench';
 const call = (path, init = {}) => app.fetch(new Request(ORIGIN + path, init), { ...env }, ctx());
@@ -261,6 +264,25 @@ dbAnswers.csv = JSON.stringify({
   if (first.pages.length !== 3 || first.next === null || bytes < 1_000_000 || bytes > 2_000_000) throw new Error(`the export pages case answers ${first.pages.length} bodies, ${bytes} bytes`);
   console.log(`export pages case: ${first.pages.length} bodies, ${bytes} bytes`);
 }
+// Backup door (Plan 9 Task 1): 12 pages of ~150 KB of Turkish text after the pages above, so one rows answer
+// stops at 1,500,000 bytes; and a piece of the 1.7 MB body (500,000 source bytes, 1 MB of hex).
+const backupAfter = sql.prepare('SELECT MAX(rid) AS r FROM pages').get().r;
+for (let i = 0; i < 12; i++) {
+  sql.prepare(`INSERT INTO pages (id, parent_id, parent_kind, space_kind, space_id, acl_id, title, search_title, search_body, content_md, position, created_by, created_at, edited_by, edited_at)
+    VALUES (?1, ?2, 'teamspace', 'teamspace', ?2, 't:' || ?2, ?3, '', '', ?4, ?5, 'x', 1, 'x', 1)`).run(crypto.randomUUID(), ts, `Yedek ${i}`, `Yedek ${i} ${'çalışma ğüş öç '.repeat(7_000)}`, `y${i}`);
+}
+const bigRid = sql.prepare('SELECT rid FROM pages WHERE id = ?').get(bigPage).rid;
+const backup = (path) => call(path, { headers: { authorization: `Bearer ${backupKey}` } });
+{
+  const res = await backup(`/api/backup/rows/pages?after=${backupAfter}`);
+  const text = await res.text();
+  const bytes = new TextEncoder().encode(text).length;
+  const rows = JSON.parse(text).rows.length;
+  if (res.status !== 200 || rows < 5 || rows >= 12 || bytes < 1_200_000 || bytes > 1_500_000) throw new Error(`the backup rows case answers ${res.status}, ${rows} rows, ${bytes} bytes`);
+  console.log(`backup rows case: ${rows} rows, ${bytes} bytes`);
+  const piece = await backup(`/api/backup/cell/pages/content_md?key=${bigRid}&offset=500000`);
+  if (piece.status !== 200 || (await piece.text()).length !== 1_000_000) throw new Error('the backup cell case does not answer a 500,000-byte piece');
+}
 const rowProps = (i) => ({ Durum: 'Sürüyor', Etiketler: ['acil', 'yeni'], Tarih: '2026-12-05', Sorumlu: ['owner@bench.test'], Puan: i, Telefon: '+90 555', Proje: [`${ORIGIN}/p/${projeler}`] });
 
 let rpcId = 1;
@@ -335,6 +357,9 @@ const scenarios = [
   ['POST /api/export/pages (1.5 MB answer)', () => call('/api/export/pages', json('POST', { ids: exportPages }, { cookie }))],
   ['POST /api/export/visible (1,000 ids)', () => call('/api/export/visible', json('POST', { ids: visibleIds }, { cookie }))],
   ['POST /api/databases/:id/export (DO stubbed with 1,000 recorded CSV lines)', () => call(`/api/databases/${gorevler}/export`, json('POST', { tz: 'Europe/Istanbul', locale: 'tr', cursor: 'eyJkIjoieCIsIm8iOjEwMDAsInYiOjd9' }, { cookie }))],
+  // Plan 9 Task 1: the backup door; D1 builds the answer, the Worker joins strings (schema lookup + window = 2 D1 calls).
+  ['backup rows 1.5 MB', () => backup(`/api/backup/rows/pages?after=${backupAfter}`)],
+  ['backup cell piece', () => backup(`/api/backup/cell/pages/content_md?key=${bigRid}&offset=500000`)],
   // P5-R85: the largest grouped answer (1000 groups + 100 rows, ~150 KB) through the JSON-RPC answer.
   ['query grouped by exact title (1000 of 10,000 groups; DO stubbed)', () => {
     workspaceStub.query = async () => ({ ok: true, value: dbAnswers.grouped });

@@ -237,6 +237,10 @@ export const ERRORS = {
   invalid_reaction: 'Tepki geçersiz.',
   export_too_large: 'Dışa aktarmak için çok büyük: en çok {max} sayfa.',
   export_not_allowed: 'Misafirler yalnız tam erişimleri olan sayfaları dışa aktarabilir.',
+
+  // Backup (Plan 9: worker/src/backup)
+  backup_key_invalid: 'Yedek anahtarı geçersiz.',
+  backup_table_unknown: 'Bu tablo yedeklenmiyor.',
 } satisfies Record<string, string>;
 
 export type ErrorCode = keyof typeof ERRORS;

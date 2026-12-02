@@ -22,6 +22,12 @@ regex = '''\bern_[A-Za-z0-9_\-]{43}(?:[^A-Za-z0-9_\-]|$)'''
 keywords = ["ern_"]
 
 [[rules]]
+id = "ernation-backup-key"
+description = "ErNation backup key (erb_ + base64url of 32 bytes)"
+regex = '''\berb_[A-Za-z0-9_\-]{43}(?:[^A-Za-z0-9_\-]|$)'''
+keywords = ["erb_"]
+
+[[rules]]
 id = "generic-high-entropy"
 description = "High-entropy value assigned to a secret-looking name"
 regex = '''(?i)(?:secret|token|password|api[_-]?key)["']?\s*[:=]\s*["'][A-Za-z0-9+/_\-]{24,}["']'''

@@ -235,6 +235,10 @@ export const en: Messages = {
     export_too_large: 'Too large to export: at most {max} pages.',
     export_not_allowed: 'Guests can export only pages they have full access to.',
 
+    // Backup
+    backup_key_invalid: 'The backup key isn’t valid.',
+    backup_table_unknown: 'This table isn’t backed up.',
+
     // Databases: schema and values
     invalid_schema: 'The property definition isn’t valid.',
     property_not_found: 'Property not found.',
