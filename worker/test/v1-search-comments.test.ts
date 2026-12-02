@@ -621,8 +621,11 @@ describe('review round 3: the empty-query keyset cursor (N1)', () => {
   const dbs: string[] = [];
   const excluded: Record<'template' | 'trashed' | 'row', string> = { template: '', trashed: '', row: '' };
 
-  /** Every page of the list from `start`, `page_size` 20: the ids in order and how many calls. */
-  async function walk(body: Record<string, unknown>, start?: string) {
+  /**
+   * The list from `start`, `page_size` 20, to its end or for at most `max` calls (the rest of the file's
+   * workspace holds thousands of older pages): the ids in order and how many calls.
+   */
+  async function walk(body: Record<string, unknown>, start?: string, max = 400) {
     const ids: string[] = [];
     let cursor: string | null | undefined = start;
     let calls = 0;
@@ -631,8 +634,7 @@ describe('review round 3: the empty-query keyset cursor (N1)', () => {
       ids.push(...out.results.map((r: { id: string }) => r.id));
       cursor = out.next_cursor;
       calls++;
-      if (calls > 400) throw new Error('no end');
-    } while (cursor);
+    } while (cursor && calls < max);
     return { ids, calls };
   }
 
@@ -657,7 +659,9 @@ describe('review round 3: the empty-query keyset cursor (N1)', () => {
   });
 
   it('120 pages sharing one edited_at come once each, newest-first by id, with no skip and no repeat (pages of 20)', async () => {
-    const { ids } = await walk({});
+    // 8 pages of 20: the 122 of the group, then older pages.
+    const { ids } = await walk({}, undefined, 8);
+    expect(ids).toHaveLength(160);
     const group = ids.slice(0, tie.length + dbs.length);
     expect(new Set(group)).toEqual(new Set([...tie, ...dbs]));
     expect(new Set(ids).size).toBe(ids.length);
@@ -675,11 +679,11 @@ describe('review round 3: the empty-query keyset cursor (N1)', () => {
   });
 
   it("kinds: filter page walks the 120 pages without the databases; filter data_source gives the 2 databases first", async () => {
-    const pages = await walk({ filter: { property: 'object', value: 'page' } });
+    const pages = await walk({ filter: { property: 'object', value: 'page' } }, undefined, 7);
     expect(new Set(pages.ids.slice(0, tie.length))).toEqual(new Set(tie));
     expect(new Set(pages.ids).size).toBe(pages.ids.length);
     for (const id of [...dbs, ...Object.values(excluded)]) expect(pages.ids).not.toContain(id);
-    const sources = await walk({ filter: { property: 'object', value: 'data_source' } });
+    const sources = await walk({ filter: { property: 'object', value: 'data_source' } }, undefined, 3);
     expect(sources.ids.slice(0, 2)).toEqual([...dbs].sort().reverse());
     for (const id of [...tie, ...Object.values(excluded)]) expect(sources.ids).not.toContain(id);
   });
