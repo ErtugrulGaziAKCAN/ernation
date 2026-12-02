@@ -463,6 +463,15 @@ async function account(page: Page, ctx: Ctx, button: string, dialog: string) {
   await expect(page.getByRole('dialog', { name: dialog })).toBeVisible();
 }
 
+/** The sidebar's "İçe aktar" window (Plan 6 Task 10), on the start page. */
+async function importDialog(page: Page, { m }: Ctx) {
+  await app(page, '/');
+  await navButton(page, m.importer.entry).click();
+  const dialog = page.getByTestId('import-dialog');
+  await expect(dialog.getByTestId('import-target')).toHaveText(m.importer.private);
+  return dialog;
+}
+
 async function hoverButton(page: Page, row: ReturnType<typeof pageRow>, label: string) {
   await row.hover();
   await row.getByRole('button', { name: label, exact: true }).click();
@@ -2489,4 +2498,53 @@ export const SCREENS: Screen[] = [
   },
   { name: 'guest-shell', who: 'guest', open: (page, { seed }) => seededPage(page, seed, 'shared') },
   { name: 'guest-settings', who: 'guest', open: async (page, ctx) => void (await settings(page, ctx, 'account', 'settings-account')) },
+  // ---- import (Plan 6 Task 10) ----
+  { name: 'import-dialog', who: 'owner', open: async (page, ctx) => void (await importDialog(page, ctx)) },
+  {
+    name: 'import-target',
+    who: 'owner',
+    ellipsis: PICKER_ELLIPSIS,
+    open: async (page, ctx) => {
+      const dialog = await importDialog(page, ctx);
+      await dialog.getByTestId('import-target').click();
+      await expect(page.getByRole('dialog', { name: ctx.m.importer.where }).getByRole('option').first()).toBeVisible();
+    },
+  },
+  {
+    name: 'csv-mapping',
+    who: 'owner',
+    ellipsis: [...SHELL_ELLIPSIS, '.csv-mapping-name'],
+    open: async (page, ctx) => {
+      await viewSettings(page, ctx);
+      await page.getByRole('menuitem', { name: ctx.m.importer.merge }).click();
+      // Choosing the file only reads its header: nothing is written until "İçe aktar".
+      await page.getByTestId('import-file').setInputFiles({ name: 'ekler.csv', mimeType: 'text/csv', buffer: Buffer.from('Ad,Durum,Fazla sütun\nYeni,Sürüyor,x\n') });
+      await expect(page.getByTestId('csv-unmatched')).toBeVisible();
+    },
+  },
+  {
+    // The summary of a two-file import with one failure; the writes are answered here, so nothing is made.
+    name: 'import-summary',
+    who: 'owner',
+    expected: [/^413 PUT \/api\/pages\/[0-9a-f-]+\/content$/],
+    open: async (page, ctx) => {
+      const dialog = await importDialog(page, ctx);
+      let made = 0;
+      await page.route('**/api/pages', (route) =>
+        route.request().method() === 'POST' ? route.fulfill({ status: 201, json: { page: { id: `00000000-0000-4000-8000-00000000000${++made}` } } }) : route.fallback(),
+      );
+      await page.route(/\/api\/pages\/[0-9a-f-]+(\/content)?$/, (route) => {
+        const req = route.request();
+        if (req.method() === 'DELETE') return route.fulfill({ status: 200, json: { ok: true } });
+        if (req.method() !== 'PUT') return route.fallback();
+        return req.url().endsWith('2/content') ? route.fulfill({ status: 413, json: { error: 'x', code: 'page_content_full' } }) : route.fulfill({ status: 200, json: { edited_at: 1 } });
+      });
+      await dialog.getByTestId('import-file').setInputFiles([
+        { name: 'Toplantı notları.md', mimeType: 'text/markdown', buffer: Buffer.from('# Gündem\n- bütçe\n') },
+        { name: 'Çok uzun bir dosya adı ile gelen notlar.md', mimeType: 'text/markdown', buffer: Buffer.from('Uzun içerik\n') },
+      ]);
+      await expect(dialog.getByTestId('import-summary')).toContainText(ctx.m.importer.pages(1));
+      await expect(dialog.getByTestId('import-problems')).toContainText(ctx.m.importer.tooLargeForPage);
+    },
+  },
 ];

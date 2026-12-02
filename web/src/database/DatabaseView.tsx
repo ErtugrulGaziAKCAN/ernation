@@ -28,6 +28,7 @@ import { Gallery } from './gallery/Gallery';
 import { Table } from './Table';
 import { viewProperties } from './views/PropertiesPanel';
 import { Toolbar } from './views/Toolbar';
+import { openImport } from '../io/import-ui';
 import { viewLabel } from './views/ViewTabs';
 import { ExportDialog } from '../io/ExportDialog';
 import { currentUser } from '../me';
@@ -335,6 +336,7 @@ export function DatabaseView({
           onDatabaseSettings={setSettings}
           onBoardGroup={edit ? () => ensureBoardGroup(edit, m) : undefined}
           onExport={info && info.level !== 'none' && (currentUser()?.role !== 'guest' || info.level === 'full') ? () => setExporting(true) : undefined}
+          onMergeCsv={canAddRows ? () => openImport({ target: null, merge: { id: db, schema: info.schema } }) : undefined}
         />
         {exporting && (
           <ExportDialog

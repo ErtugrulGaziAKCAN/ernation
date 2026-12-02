@@ -458,6 +458,9 @@ export const api = {
   /** Up to 200 rows at the end of a database (a table turned into one; 413 import_too_large, 429 import_limited). */
   importRows: (id: string, rows: { title: string; values?: Record<string, unknown> }[]) =>
     request<{ created: number }>('POST', `/api/databases/${id}/rows/import`, { rows }),
+  /** A CSV's rows as text cells (Plan 6 Task 10): `columns[i]` is the property cell i fills ('title', or null to skip); the server converts each cell. */
+  importCells: (id: string, columns: (string | null)[], cells: string[][]) =>
+    request<{ created: number; problems: ImportProblem[] }>('POST', `/api/databases/${id}/rows/import`, { columns, cells }),
   queryDatabase: (id: string, body: QueryBody) => request<QueryResult>('POST', `/api/databases/${id}/query`, body),
   createRows: (id: string, rows: NewRow[]) =>
     request<{ rows: DbRow[] }>('POST', `/api/databases/${id}/rows`, { rows }, undefined, rows.length === 1 ? { timeoutMs: CREATE_TIMEOUT_MS, timedOut: messages().rowMayExist } : {}).then((r) => r.rows),
@@ -548,3 +551,6 @@ export const api = {
     },
   },
 };
+
+/** A cell the server could not convert (left empty) or cut (rows/import text-cell form; row and column in the call). */
+export type ImportProblem = { row: number; column: number; code: 'invalid_property_value' | 'cut' };

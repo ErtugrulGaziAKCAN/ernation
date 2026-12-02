@@ -1,5 +1,5 @@
 import { boardGroupProperty, type Filter, type FullView, type PropertyDef, type Schema, type Sort, type ViewOp, type ViewType } from '@ernation/shared';
-import { ArrowUpDown, ChevronDown, Database, Download, Ellipsis, Link, ListChecks, ListFilter, Plus, Rows3, SlidersHorizontal } from 'lucide-react';
+import { ArrowUpDown, ChevronDown, Database, Download, Ellipsis, Import, Link, ListChecks, ListFilter, Plus, Rows3, SlidersHorizontal } from 'lucide-react';
 import { useMemo, useState } from 'react';
 import { errorText, useT } from '../../i18n';
 import { MenuItem, Popover } from '../../ui/Popover';
@@ -71,6 +71,8 @@ export function Toolbar(props: {
   onBoardGroup?(): Promise<string | null>;
   /** "Dışa aktar" (Plan 6 Task 9): the export window for this view; absent when the reader may not export. */
   onExport?(): void;
+  /** "CSV ile birleştir" (Plan 6 Task 10, `edit_content`): a CSV's rows added to this database. */
+  onMergeCsv?(): void;
 }) {
   const m = useT();
   const mv = m.database.views;
@@ -286,6 +288,16 @@ export function Toolbar(props: {
               onSelect={() => {
                 setSettings(null);
                 props.onExport!();
+              }}
+            />
+          )}
+          {props.onMergeCsv && (
+            <MenuItem
+              icon={<Import size={16} />}
+              label={m.importer.merge}
+              onSelect={() => {
+                setSettings(null);
+                props.onMergeCsv!();
               }}
             />
           )}

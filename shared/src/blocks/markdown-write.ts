@@ -226,9 +226,17 @@ function writeBlock(b: Block, depth: number, out: string[], number: number | und
   }
 }
 
+/** A table written as GFM rows: any line after it that holds a `|` would be read as one more row. */
+const gfmTable = (b: Block) => b.type === 'table' && !Array.isArray(b.content) && b.content?.type === 'tableContent' && isGfm(b.content);
+
 function writeList(blocks: Block[], depth: number, out: string[]): void {
   let prev: number | null = null;
+  let afterGfm = false;
   for (const b of blocks) {
+    // A blank line ends a GFM table (the reader skips it): the next block, a table or a line with a
+    // `|`, is never read as more of its rows (Task 10 re-review N1).
+    if (afterGfm) out.push('');
+    afterGfm = gfmTable(b);
     let number: number | undefined;
     if (b.type === 'numberedListItem') {
       number = typeof b.props.start === 'number' ? b.props.start : prev === null ? 1 : prev + 1;
