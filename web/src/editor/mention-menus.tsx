@@ -21,8 +21,8 @@ import { PageIcon } from '../page/PageIcon';
 const PEOPLE_TTL = 60_000;
 let people: { at: number; list: Promise<Person[]> } | null = null;
 
-/** The people list, fetched at most once a minute. */
-function peopleList(): Promise<Person[]> {
+/** The people list (GET /api/users: the people this reader may list), fetched at most once a minute. */
+export function peopleList(): Promise<Person[]> {
   if (!people || Date.now() - people.at > PEOPLE_TTL) {
     const list = api.users().catch(() => {
       people = null;
@@ -67,8 +67,8 @@ function pageEntry(editor: AnyEditor, m: Messages, p: TreePage, heading?: string
   };
 }
 
-/** The "@" rows: people, pages, dates (each group under its heading). */
-async function atEntries(editor: AnyEditor, m: Messages, query: string): Promise<MenuEntry[]> {
+/** The "@" rows: people, pages, dates (each group under its heading); in a comment people and pages only. */
+async function atEntries(editor: AnyEditor, m: Messages, query: string, withDates = true): Promise<MenuEntry[]> {
   const q = normalizeForSearch(query.trim());
   const out: MenuEntry[] = [];
   // Names that start with the query first ("üye" → "Üye Kişi" before "Yeni Üye Kişi").
@@ -87,6 +87,7 @@ async function atEntries(editor: AnyEditor, m: Messages, query: string): Promise
     }),
   );
   pagesFor(q, 6).forEach((p, i) => out.push(pageEntry(editor, m, p, i === 0 ? m.editor.mention.pages : undefined)));
+  if (!withDates) return out;
   const t = m.editor.mention;
   const dates = [
     { id: 'today', title: t.today, date: isoDay(0), aliases: tr_en('today') },
@@ -125,7 +126,11 @@ function pageLinkEntries(editor: AnyEditor, m: Messages, query: string): MenuEnt
   return pagesFor(q, 12).map((p, i) => pageEntry(editor, m, p, i === 0 ? m.editor.mention.linkToPage : undefined));
 }
 
-export function MentionMenus() {
+/**
+ * The page body's "@" and "[[" menus; `comment`: the comment editors' "@" menu (Plan 6 Task 4),
+ * people and pages only (a mention of a person notifies them; comments/CommentEditor.tsx).
+ */
+export function MentionMenus({ comment = false }: { comment?: boolean }) {
   const editor = useBlockNoteEditor() as unknown as AnyEditor;
   const m = useT();
   const List = useMemo(
@@ -142,12 +147,14 @@ export function MentionMenus() {
       },
     [m],
   );
-  const at = useMemo(() => (query: string) => atEntries(editor, m, query), [editor, m]);
+  const at = useMemo(() => (query: string) => atEntries(editor, m, query, !comment), [editor, m, comment]);
   const links = useMemo(() => async (query: string) => pageLinkEntries(editor, m, query), [editor, m]);
   return (
     <>
       <SuggestionMenuController triggerCharacter="@" getItems={at} suggestionMenuComponent={List} onItemClick={(item: MenuEntry) => item.run()} floatingUIOptions={FLOATING_LAYER} />
-      <SuggestionMenuController triggerCharacter="[[" getItems={links} suggestionMenuComponent={PageList} onItemClick={(item: MenuEntry) => item.run()} floatingUIOptions={FLOATING_LAYER} />
+      {!comment && (
+        <SuggestionMenuController triggerCharacter="[[" getItems={links} suggestionMenuComponent={PageList} onItemClick={(item: MenuEntry) => item.run()} floatingUIOptions={FLOATING_LAYER} />
+      )}
     </>
   );
 }

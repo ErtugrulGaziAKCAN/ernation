@@ -1,6 +1,6 @@
 import { SideMenuExtension, SuggestionMenu } from '@blocknote/core/extensions';
 import { useBlockNoteEditor, useComponentsContext, useExtension, useExtensionState } from '@blocknote/react';
-import { ChevronRight, Copy, CornerUpRight, FileText, GripVertical, Link, Link2, MousePointerClick, Palette, Plus, Repeat2, Table2, Trash2 } from 'lucide-react';
+import { ChevronRight, Copy, CornerUpRight, FileText, GripVertical, Link, Link2, MessageSquare, MousePointerClick, Palette, Plus, Repeat2, Table2, Trash2 } from 'lucide-react';
 import { api } from '../api';
 import { errorText } from '../i18n';
 import { refreshTree, treeModel } from '../shell/tree-store';
@@ -39,7 +39,8 @@ import { currentPlatform, shortcutLabel } from './shortcuts';
 // and width items. Plan 5 Task 10: a table adds "Veritabanına dönüştür"; an inline database's
 // block "Tam sayfaya çevir"; a full-page database's subpage block "Satır içine çevir"; a database
 // block outside its database's page "Bağlantılı görünüme çevir". Typing in the search lists every action, turn-into type and colour that
-// matches. Each action reads the block when it runs (actions.ts). The side menu in the left
+// matches. Plan 6 Task 4 adds "Yorum" for a reader who may comment (a text block's text, or the
+// block itself: comments/anchors.ts). Each action reads the block when it runs (actions.ts). The side menu in the left
 // gutter shows "+" (on an empty line it opens the slash menu, else it adds a block below) and
 // the handle, which drags the block (with Alt/Option held, a copy stays behind).
 
@@ -192,6 +193,10 @@ export function BlockMenu({ editor, blockId, anchor, onClose }: { editor: AnyEdi
           ...(block.type === 'button' ? [{ key: 'editButton', label: t.editButton, icon: <MousePointerClick size={16} />, run: () => openButtonSettings(editor, block.id) }] : []),
         ]
       : [];
+  // "Yorum" (Plan 6 Task 4): also for a reader who may comment but not edit.
+  const comment: Action | null = host?.comments?.can()
+    ? { key: 'comment', label: m.comments.comment, icon: <MessageSquare size={16} />, hint: shortcutLabel(platform, { mod: true, shift: true, key: 'M' }), run: () => host.comments!.onBlock(blockId) }
+    : null;
   const turnable = canTurnInto(block);
   const colorful = hasColors(editor, block);
   const q = normalizeForSearch(query.trim());
@@ -200,6 +205,7 @@ export function BlockMenu({ editor, blockId, anchor, onClose }: { editor: AnyEdi
   const found: Action[] = q
     ? [
         ...actions,
+        ...(comment ? [comment] : []),
         ...extra,
         ...(turnable ? TURN_INTO.map((k) => ({ key: `turn-${k}`, label: turnIntoTitle(m, k), hint: t.turnInto, icon: <Repeat2 size={16} />, run: () => turnInto(editor, blockId, k) })) : []),
         ...(colorful
@@ -260,7 +266,7 @@ export function BlockMenu({ editor, blockId, anchor, onClose }: { editor: AnyEdi
         found.length === 0 ? (
           <div className="menu-empty">{t.noResults}</div>
         ) : (
-          found.filter((a) => editable || a.key === 'copyLink').map((a) => <MenuItem key={a.key} icon={a.icon} label={a.label} hint={a.hint} onSelect={done(a.run)} />)
+          found.filter((a) => editable || a.key === 'copyLink' || a.key === 'comment').map((a) => <MenuItem key={a.key} icon={a.icon} label={a.label} hint={a.hint} onSelect={done(a.run)} />)
         )
       ) : (
         <>
@@ -272,6 +278,7 @@ export function BlockMenu({ editor, blockId, anchor, onClose }: { editor: AnyEdi
           {extra.map((a) => (
             <MenuItem key={a.key} icon={a.icon} label={a.label} onSelect={done(a.run)} />
           ))}
+          {comment && <MenuItem icon={comment.icon} label={comment.label} hint={comment.hint} onSelect={done(comment.run)} />}
           <MenuItem icon={<Link size={16} />} label={t.copyLink} hint={actions[2]!.hint} onSelect={done(actions[2]!.run)} />
           {actions[3] && <MenuItem icon={<CornerUpRight size={16} />} label={t.moveTo} hint={actions[3].hint} onSelect={() => (onClose(), actions[3]!.run())} />}
           {editable && colorful && (

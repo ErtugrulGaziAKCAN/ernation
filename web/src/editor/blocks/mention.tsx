@@ -27,7 +27,7 @@ export function relativeDay(date: string, now = new Date()): -1 | 0 | 1 | null {
 }
 
 /** A date mention: "Dün", "Bugün" or "Yarın" for those days (as Notion's relative words), else the date. */
-function DateMention({ date }: { date: string }) {
+export function DateMention({ date }: { date: string }) {
   const locale = useLocale();
   const m = useT().editor.mention;
   const rel = relativeDay(date);

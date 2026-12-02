@@ -1,5 +1,6 @@
 import { TableCellMergeButton, useBlockNoteEditor, useComponentsContext, useEditorState } from '@blocknote/react';
-import { AlignCenter, AlignLeft, AlignRight, Bold, ChevronDown, Code, Captions, Download, Italic, Link, Radical, Replace, Strikethrough, TextQuote, Underline } from 'lucide-react';
+import { AlignCenter, AlignLeft, AlignRight, Bold, ChevronDown, Code, Captions, Download, Italic, Link, MessageSquare, Radical, Replace, SmilePlus, Strikethrough, TextQuote, Underline } from 'lucide-react';
+import { selectionInOneBlock } from '../comments/anchors';
 import { useT } from '../i18n';
 import { editorHost, turnIntoKeyOf, type AnyEditor } from './actions';
 import { turnIntoTitle } from './BlockMenu';
@@ -12,10 +13,12 @@ import { currentPlatform, shortcutLabel } from './shortcuts';
 // Renk (A), whose menu lists the last used colour first; ⌘⇧H applies it again. Over selected
 // table cells BlockNote's merge button stays. The menus of
 // Dönüştür, Bağlantı and Renk are drawn by PageEditor (EditorPopups.tsx), so they stay open when
-// the toolbar hides as focus leaves the text. Comments join in Plan 6.
+// the toolbar hides as focus leaves the text. Plan 6 Task 4 adds "Yorum" (⌘⇧M) and "Tepki ekle"
+// for a reader who may comment, only while the selection is inside one block (parity "tek blok
+// içinde"); a reader who may comment but not edit gets a toolbar of those two alone.
 // Over a selected file block (image, video, audio, file, PDF) it shows that block's buttons
 // instead (Task 9): Başlık, Değiştir, İndir, and for an image Sola hizala / Ortala / Sağa hizala,
-// Alternatif metin and Bağlantı ekle.
+// Alternatif metin and Bağlantı ekle; and "Yorum" on the block (Plan 6 Task 4).
 
 const STYLES = [
   { style: 'bold', icon: Bold, key: 'B', shift: false },
@@ -53,16 +56,51 @@ export function Toolbar() {
         align: first && typeof first.props.textAlignment === 'string' ? first.props.textAlignment : 'left',
         alt: first && typeof first.props.alt === 'string' ? first.props.alt : '',
         mediaLink: first && typeof first.props.link === 'string' ? first.props.link : '',
+        oneBlock: selectionInOneBlock(e.prosemirrorState.selection),
       };
     },
   });
-  if (!editor.isEditable) return null;
   const host = editorHost(editor);
+  const comments = host?.comments?.can() ? host.comments : null;
   const ids = state.ids.split(' ').filter(Boolean);
+  // "Yorum" and "Tepki ekle" on text selected inside one block.
+  const commentButtons = comments && state.oneBlock && (
+    <>
+      <Components.FormattingToolbar.Button
+        className="bn-button ern-toolbar-comment"
+        label={m.comments.comment}
+        mainTooltip={m.comments.comment}
+        secondaryTooltip={shortcutLabel(platform, { mod: true, shift: true, key: 'M' })}
+        icon={<MessageSquare size={16} />}
+        onClick={() => comments.onSelection()}
+      >
+        <span className="ern-toolbar-comment-label">{m.comments.comment}</span>
+      </Components.FormattingToolbar.Button>
+      <Components.FormattingToolbar.Button className="bn-button" label={m.comments.addReaction} mainTooltip={m.comments.addReaction} icon={<SmilePlus size={16} />} onClick={(e) => comments.react(rectOf(e))} />
+    </>
+  );
+  if (!editor.isEditable) {
+    // Reading with the comment right: the comment buttons alone (a media block: "Yorum" on it).
+    if (!comments) return null;
+    if (state.media) {
+      return (
+        <Components.FormattingToolbar.Root className="bn-toolbar bn-formatting-toolbar ern-toolbar" aria-label={t.label}>
+          <Components.FormattingToolbar.Button className="bn-button" label={m.comments.comment} mainTooltip={m.comments.comment} icon={<MessageSquare size={16} />} onClick={() => comments.onBlock(ids[0]!)} />
+        </Components.FormattingToolbar.Root>
+      );
+    }
+    if (!commentButtons) return null;
+    return (
+      <Components.FormattingToolbar.Root className="bn-toolbar bn-formatting-toolbar ern-toolbar" aria-label={t.label}>
+        {commentButtons}
+      </Components.FormattingToolbar.Root>
+    );
+  }
   if (state.media) return <MediaToolbar state={state as MediaState} id={ids[0]!} />;
 
   return (
     <Components.FormattingToolbar.Root className="bn-toolbar bn-formatting-toolbar ern-toolbar" aria-label={t.label}>
+      {commentButtons}
       {/* Selected table cells: BlockNote's "Hücreleri birleştir" (shown only for a mergeable selection). */}
       <TableCellMergeButton />
       {state.type && (
@@ -147,6 +185,7 @@ function MediaToolbar({ state, id }: { state: MediaState; id: string }) {
   const m = useT();
   const t = m.editor.media;
   const host = editorHost(editor);
+  const comments = host?.comments?.can() ? host.comments : null;
   const image = state.media === 'image';
   const url = mediaSrc(state.url);
   const text = (prop: 'caption' | 'alt' | 'link') => (e: { currentTarget: EventTarget | null }) => host?.openToolbarMenu({ kind: 'mediaText', prop, blockId: id, anchor: rectOf(e) });
@@ -169,6 +208,7 @@ function MediaToolbar({ state, id }: { state: MediaState; id: string }) {
       {image && <Components.FormattingToolbar.Button className="bn-button" label={t.addLink} mainTooltip={t.addLink} icon={<Link size={16} />} isSelected={!!state.mediaLink} onClick={text('link')} />}
       <Components.FormattingToolbar.Button className="bn-button" label={t.replace} mainTooltip={t.replace} icon={<Replace size={16} />} onClick={() => openFilePanel(editor, id)} />
       {url && <Components.FormattingToolbar.Button className="bn-button" label={t.download} mainTooltip={t.download} icon={<Download size={16} />} onClick={() => downloadFile(url, state.name)} />}
+      {comments && <Components.FormattingToolbar.Button className="bn-button" label={m.comments.comment} mainTooltip={m.comments.comment} icon={<MessageSquare size={16} />} onClick={() => comments.onBlock(id)} />}
     </Components.FormattingToolbar.Root>
   );
 }

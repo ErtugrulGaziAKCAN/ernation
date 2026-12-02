@@ -729,10 +729,51 @@ test('seed the sweep workspace', async ({ browser }) => {
     ].join('\n\n'),
   );
   await apiIn(owner, 'PUT', `/api/pages/${buttonPage}/share`, { principal: GUEST.email, level: 'view' });
+  // Comments (Plan 6 Task 4): "Yorumlu sayfa" with an inline thread made in the editor (the owner's
+  // comment on "toplantı", the member's reply and their 👍 on it) and an image with a block thread;
+  // the guest may view it (the viewer's screen).
+  const commentsPage = await page({ kind: 'teamspace', id: genel }, TITLES.commentsPage, '💬');
+  const commentImage = await uploadIn(owner, commentsPage, 'pano.png', 'image/png', pngBytes(320, 180, [180, 140, 90]));
+  await write(commentsPage, ['Yorumlu toplantı notları burada duruyor.', `<image src="${commentImage}" name="pano.png" caption="Proje panosu" width="320"/>`, 'Son satır.'].join('\n\n'));
+  await owner.goto(`/p/${commentsPage}`);
+  await expect(owner.getByTestId('page-editor')).toHaveAttribute('data-synced', 'true', { timeout: 15_000 });
+  const firstLine = owner.getByTestId('editor-body').locator('.bn-inline-content', { hasText: 'Yorumlu toplantı' }).first();
+  await firstLine.click();
+  await firstLine.evaluate((el) => {
+    const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
+    for (let n = walker.nextNode(); n; n = walker.nextNode()) {
+      const i = n.textContent!.indexOf('toplantı');
+      if (i < 0) continue;
+      const r = document.createRange();
+      r.setStart(n, i);
+      r.setEnd(n, i + 'toplantı'.length);
+      getSelection()!.removeAllRanges();
+      getSelection()!.addRange(r);
+      return;
+    }
+  });
+  await owner.locator('.ern-toolbar').getByRole('button', { name: 'Yorum', exact: true }).click();
+  await owner.getByTestId('comment-composer').locator('[contenteditable="true"]').click();
+  await owner.keyboard.type('Toplantı tarihini netleştirelim.');
+  await owner.keyboard.press('Enter');
+  const mark = owner.getByTestId('editor-body').locator('.bn-thread-mark', { hasText: 'toplantı' }).first();
+  await expect(mark).toBeVisible({ timeout: 10_000 });
+  const inlineThread = (await mark.getAttribute('data-bn-thread-id'))!;
+  const commentBody = (text: string) => [{ type: 'paragraph', content: [{ type: 'text', text, styles: {} }] }];
+  const threads = `/api/pages/${commentsPage}/threads`;
+  await apiIn(member, 'POST', `${threads}/${inlineThread}/comments`, { comment: { body: commentBody('Perşembe uygun mu?') } });
+  const opened = await apiIn<{ thread: { comments: { id: string }[] } }>(owner, 'GET', `${threads}/${inlineThread}`);
+  await apiIn(member, 'POST', `${threads}/${inlineThread}/comments/${opened.thread.comments[0]!.id}/reactions`, { emoji: '👍' });
+  const commentBlocks = JSON.parse((await apiIn<{ content: string }>(owner, 'GET', `/api/pages/${commentsPage}/content?format=json`)).content) as { id: string; type: string }[];
+  const imageBlock = commentBlocks.find((b) => b.type === 'image')!.id;
+  await apiIn(owner, 'POST', threads, { initialComment: { body: commentBody('Bu görsel kapakta kullanılsın.') }, metadata: { anchor: 'block', block: imageBlock } });
+  await apiIn(owner, 'PUT', `/api/pages/${commentsPage}/share`, { principal: GUEST.email, level: 'view' });
+  const commentsScratch = await page({ kind: 'teamspace', id: genel }, TITLES.commentsScratch);
+  await write(commentsScratch, 'Çözülecek cümle burada duruyor.');
   const dbs = await seedDatabases(owner, genel, priv, memberId);
   const inline = await seedInline(owner, genel, closed, dbs.tasks);
   const seed: Seed = {
-    clientId, redirect: REDIRECT, genel, closed, tree, child, plan, long, privatePage, shared, editor, locked, allBlocks, menus, media, history, historyEmpty, buttonPage, ...dbs, ...inline,
+    clientId, redirect: REDIRECT, genel, closed, tree, child, plan, long, privatePage, shared, editor, locked, allBlocks, menus, media, history, historyEmpty, buttonPage, commentsPage, commentsScratch, ...dbs, ...inline,
   };
   writeFileSync(SEED_FILE, JSON.stringify(seed, null, 2));
   await Promise.all([ctx.close(), memberCtx.close(), guestCtx.close()]);

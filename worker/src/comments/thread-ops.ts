@@ -123,8 +123,13 @@ const plain = (t: Y.XmlText) => (t.toDelta() as { insert: unknown }[]).map((d) =
  * (the same content element, whose parent is a `blockContainer` of the body) and the range is not
  * empty: its Y.XmlText segments, the quote (≤ MAX_QUOTE_CHARS) and the block's id. Else null.
  */
-function textRange(doc: Y.Doc, selection: unknown): Range | null {
+export function textRange(doc: Y.Doc, selection: unknown): Range | null {
   if (!isObj(selection)) return null;
+  // The body's root type first: a room just loaded from storage holds it as a plain shared type
+  // until it is asked for as a fragment, and that first ask makes a new XmlFragment (Yjs re-parents
+  // the old one's children to it). Asked only after the walk below, the root the walk reaches
+  // would be the old instance and every first comment after a load would be refused.
+  const fragment = doc.getXmlFragment(FRAGMENT);
   const abs = (json: unknown) => {
     if (!isObj(json)) return null;
     try {
@@ -143,7 +148,7 @@ function textRange(doc: Y.Doc, selection: unknown): Range | null {
   if (!(container instanceof Y.XmlElement) || container.nodeName !== 'blockContainer') return null;
   let root: unknown = container;
   while (root instanceof Y.AbstractType && root._item) root = root._item.parent;
-  if (root !== doc.getXmlFragment(FRAGMENT)) return null;
+  if (root !== fragment) return null;
   const children = content.toArray();
   const pos = (p: { text: Y.XmlText; index: number }) => ({ ...p, child: children.indexOf(p.text) });
   let [start, end] = [pos(a), pos(h)];

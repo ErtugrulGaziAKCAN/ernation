@@ -1,12 +1,13 @@
 import { env, runInDurableObject } from 'cloudflare:test';
 import {
-  commentMarkKey, FRAGMENT, MAX_THREADS_MAP_BYTES, MAX_THREADS_PER_PAGE, readBlocks, THREADS_MAP, threadToY, yToThread,
+  commentMarkKey, FRAGMENT, MAX_THREADS_MAP_BYTES, MAX_THREADS_PER_PAGE, readBlocks, THREADS_MAP, threadToY, writeBlocks, yToThread,
   type Block, type Level, type ThreadData,
 } from '@ernation/shared';
 import { beforeAll, describe, expect, it } from 'vitest';
 import * as Y from 'yjs';
 import { userFromTokenHash } from '../src/auth/session';
 import type { Env } from '../src/env';
+import { textRange } from '../src/comments/thread-ops';
 import { purgeTrash } from '../src/pages/write';
 import type { PageRoom } from '../src/rooms/page-room';
 import { dbHelpers, ops, pid, rows } from './db-helpers';
@@ -222,6 +223,22 @@ describe('creating, replying and the live room', () => {
     expect(after).toEqual([{ insert: 'Birinci paragraf metni' }]);
     await until(() => JSON.stringify(textsOf(client.doc)[0]!.toDelta()) === JSON.stringify(after), 3000, 'the unmarked text in the editor');
     client.close();
+  });
+});
+
+describe('a room just loaded from storage (Plan 6 Task 4)', () => {
+  it('places the first text comment: the body fragment is asked for before the range is walked', () => {
+    // A room's document after onLoad: the stored state applied, its body not yet asked for as a
+    // fragment (no one has read it). The editor's first comment on the page must still be placed.
+    const source = new Y.Doc();
+    writeBlocks(source, [para('Yeniden yüklenen odanın metni')], 'replace');
+    const loaded = new Y.Doc();
+    Y.applyUpdate(loaded, Y.encodeStateAsUpdate(source));
+    const text = textsOf(source)[0]!;
+    const rel = (i: number) => JSON.parse(JSON.stringify(Y.createRelativePositionFromTypeIndex(text, i)));
+    const range = textRange(loaded, { anchor: rel(0), head: rel(7) });
+    expect(range?.quote).toBe('Yeniden');
+    expect(range?.segments).toHaveLength(1);
   });
 });
 

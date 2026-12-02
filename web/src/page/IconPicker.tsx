@@ -140,7 +140,8 @@ export function IconPicker(props: {
   );
 }
 
-function EmojiPanel({ m, hasIcon, onPick }: { m: Messages; hasIcon: boolean; onPick: (v: string | null) => void }) {
+/** The emoji tab: search, the grid by category, "Rastgele" (and "Kaldır" when `hasIcon`). Also the text reactions' picker (Plan 6 Task 4, F41). */
+export function EmojiPanel({ m, hasIcon, onPick }: { m: Messages; hasIcon: boolean; onPick: (v: string | null) => void }) {
   const locale = useLocale();
   const [data, setData] = useState<FrimousseEmojiData | null>(null);
   const [query, setQuery] = useState('');

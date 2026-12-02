@@ -17,6 +17,7 @@ import {
   type AnyEditor,
   type TurnIntoKey,
 } from './actions';
+import { selectionInOneBlock } from '../comments/anchors';
 import { fillCells } from './blocks/table-ops';
 import { markPlainPaste } from './paste';
 import { isBlockSelection, selectCurrentBlock, selectedBlocks } from './selection';
@@ -145,6 +146,13 @@ function run(editor: AnyEditor, view: EditorView, cmd: EditorShortcut, event: Ke
       const end = view2?.coordsAtPos(sel.to);
       const anchor = start && end ? new DOMRect(start.left, start.top, Math.max(0, end.right - start.left), end.bottom - start.top) : new DOMRect();
       host.openToolbarMenu({ kind: 'link', anchor });
+      return true;
+    }
+    case 'comment': {
+      // ⌘⇧M: the composer for the selected text; across blocks (or with nothing selected) nothing happens.
+      const comments = host?.comments;
+      if (!comments?.can()) return false;
+      if (selectionInOneBlock(sel)) comments.onSelection();
       return true;
     }
     case 'pastePlain':

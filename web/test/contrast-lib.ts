@@ -141,6 +141,16 @@ for (const t of ['button-bg', 'button-bg-hover']) {
   add(`button block: text on ${t}`, 'text', t, TEXT);
   add(`button block: icon-secondary on ${t}`, 'icon-secondary', t, LARGE);
 }
+// Comments in the editor (Plan 6 Task 4): commented text and links in it on the open and the
+// selected highlight; the block badge and the reaction chips (text-secondary on bg, text on the
+// highlight when the reader reacted); the underline is a UI part against the page.
+for (const t of ['comment-bg', 'comment-bg-active']) {
+  add(`commented text: text on ${t} over bg`, 'text', ['bg', t], TEXT);
+  add(`commented link: link on ${t} over bg`, 'link', ['bg', t], TEXT);
+}
+add('comment underline vs bg', 'comment-underline', 'bg', LARGE);
+add('block comment badge and reaction chip: text-secondary on bg', 'text-secondary', 'bg', TEXT);
+add('own reaction chip: text on comment-bg over bg', 'text', ['bg', 'comment-bg'], TEXT);
 add('database empty and restricted values: text-tertiary on bg', 'text-tertiary', 'bg', TEXT);
 add('database header and property names: text-secondary on bg', 'text-secondary', 'bg', TEXT);
 add('database formula error: danger-text on bg', 'danger-text', 'bg', TEXT);
