@@ -167,3 +167,10 @@
   opacity: 0;
   pointer-events: none;
 }
+
+/* The text a new comment is being written on, while the composer has the focus: BlockNote paints
+   it with the system highlight (dark text on a saturated blue, 2.7:1 in Chromium); here it takes
+   the selected thread's colour, as Notion shows text being commented on (contrast-lib.ts). */
+.ern-editor [data-show-selection] {
+  background-color: var(--comment-bg-active);
+}

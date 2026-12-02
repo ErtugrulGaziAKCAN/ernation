@@ -1,8 +1,21 @@
 import type { BlockNoteEditor } from '@blocknote/core';
 import { BlockNoteView, components as mantineComponents } from '@blocknote/mantine';
 import { FormattingToolbar, FormattingToolbarController, getFormattingToolbarItems } from '@blocknote/react';
+import { PopoverTarget } from '@mantine/core';
 import { Paperclip } from 'lucide-react';
-import { forwardRef, useEffect, useRef, useState, type ComponentProps, type ComponentType, type FocusEvent, type Ref } from 'react';
+import {
+  cloneElement,
+  forwardRef,
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+  type ComponentProps,
+  type ComponentType,
+  type FocusEvent,
+  type ReactElement,
+  type Ref,
+} from 'react';
 import { useT } from '../i18n';
 import { useResolvedTheme } from '../theme';
 import { toast } from '../ui/toast';
@@ -63,10 +76,35 @@ function AttachButton({ editor, pageId }: { editor: AnyEditor; pageId: string })
   );
 }
 
+/** The attributes TipTap had for a comment editor's body before it was named (a function or an object). */
+const baseAttributes = new WeakMap<object, unknown>();
+
+/**
+ * Names a comment editor's body: TipTap gives it role="textbox", which needs a name. A box one
+ * writes in is named as its empty text reads ("Yorum ekle", "Yanıtla", "Yorumu düzenle"), a
+ * comment that only shows is "Yorum". BlockNote makes these editors itself, so the name goes in
+ * through TipTap's options (kept on a later mount and on an editable switch).
+ */
+function useCommentEditorName(editor: AnyEditor, editable: boolean) {
+  const m = useT();
+  useEffect(() => {
+    const placeholder = (editor.dictionary.placeholders as { emptyDocument?: string }).emptyDocument;
+    const label = (editable && placeholder ? placeholder : m.comments.comment).replace(/(…|\.\.\.)$/, '').trim();
+    const tiptap = editor._tiptapEditor;
+    const props = tiptap.options.editorProps ?? {};
+    if (!baseAttributes.has(tiptap)) baseAttributes.set(tiptap, props.attributes);
+    const base = baseAttributes.get(tiptap) as typeof props.attributes;
+    const attributes: typeof props.attributes =
+      typeof base === 'function' ? (state) => ({ ...base(state), 'aria-label': label }) : { ...base, 'aria-label': label };
+    tiptap.setOptions({ editorProps: { ...props, attributes } });
+  }, [editor, editable, m]);
+}
+
 export function CommentBodyEditor(props: { className?: string; autoFocus?: boolean; onFocus?: (e: FocusEvent) => void; onBlur?: (e: FocusEvent) => void; editor: AnyEditor; editable: boolean }) {
   const { editor, editable } = props;
   const pageId = useEditorPage();
   const theme = useResolvedTheme();
+  useCommentEditorName(editor, editable);
   // BlockNote makes the comment editors itself (with no upload hook): pasted and dropped files upload as the comment's.
   useEffect(() => {
     if (!pageId) return;
@@ -119,9 +157,50 @@ const NamedToolbarButton = forwardRef<HTMLButtonElement, ToolbarButtonProps>(fun
   return <MantineToolbarButton {...props} label={name} ref={ref} />;
 });
 
-/** The components of BlockNote's comment UI: Mantine's, with our comment editor body and named action buttons. */
+type TargetProps = { children: ReactElement<{ ref?: Ref<HTMLElement> }>; 'aria-haspopup'?: string; 'aria-expanded'?: boolean; 'aria-controls'?: string } & Record<string, unknown>;
+
+/**
+ * What Mantine's Popover.Target clones in a comment popover's trigger. BlockNote's emoji picker
+ * ("Tepki ekle", the reactions' "+") wraps its control in a plain div, and the target's
+ * aria-haspopup / aria-expanded / aria-controls on a div with no role are not allowed (they name
+ * nothing a reader can press). They go on the button inside instead; the reactions' "+" is a chip
+ * (a checkbox), which takes none and keeps its own name. The div keeps the target's id, which
+ * names the picker.
+ */
+const PopoverTargetRelay = forwardRef<HTMLElement, TargetProps>(function PopoverTargetRelay(props, ref) {
+  const { children, 'aria-haspopup': haspopup, 'aria-expanded': expanded, 'aria-controls': controls, ...rest } = props;
+  const own = useRef<HTMLElement | null>(null);
+  useLayoutEffect(() => {
+    const button = own.current?.querySelector('button');
+    if (!button) return;
+    const put = (name: string, value: unknown) => (value === undefined ? button.removeAttribute(name) : button.setAttribute(name, String(value)));
+    put('aria-haspopup', haspopup);
+    put('aria-expanded', expanded);
+    put('aria-controls', controls);
+  }, [haspopup, expanded, controls]);
+  const setRef = (el: HTMLElement | null) => {
+    own.current = el;
+    if (typeof ref === 'function') ref(el);
+    else if (ref) ref.current = el;
+  };
+  return cloneElement(children as ReactElement<Record<string, unknown>>, { ...rest, ref: setRef });
+});
+
+function CommentPopoverTrigger({ children }: { children: ReactElement<{ ref?: Ref<HTMLElement> }> }) {
+  return (
+    <PopoverTarget>
+      <PopoverTargetRelay>{children}</PopoverTargetRelay>
+    </PopoverTarget>
+  );
+}
+
+/** The components of BlockNote's comment UI: Mantine's, with our comment editor body, named action buttons and popover triggers that name no div. */
 export const commentComponents = {
   ...mantineComponents,
-  Generic: { ...mantineComponents.Generic, Toolbar: { ...mantineComponents.Generic.Toolbar, Button: NamedToolbarButton as typeof mantineComponents.Generic.Toolbar.Button } },
+  Generic: {
+    ...mantineComponents.Generic,
+    Toolbar: { ...mantineComponents.Generic.Toolbar, Button: NamedToolbarButton as typeof mantineComponents.Generic.Toolbar.Button },
+    Popover: { ...mantineComponents.Generic.Popover, Trigger: CommentPopoverTrigger as typeof mantineComponents.Generic.Popover.Trigger },
+  },
   Comments: { ...mantineComponents.Comments, Editor: CommentBodyEditor },
 } as typeof mantineComponents;
