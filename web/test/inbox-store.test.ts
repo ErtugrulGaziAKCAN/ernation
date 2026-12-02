@@ -75,6 +75,84 @@ describe('the count', () => {
   });
 });
 
+describe('the badge equals the panel (review I1)', () => {
+  it('a failed count after a rise is read again on the next changes answer, without a rise', async () => {
+    let fail = true;
+    const count = vi.fn(async () => (fail ? Promise.reject(new Error('503')) : 3));
+    const { store } = harness(undefined, { count });
+    store.onInboxSeq(1);
+    store.onInboxSeq(2);
+    await flush();
+    expect(store.unread()).toBe(0);
+    fail = false;
+    store.onInboxSeq(2); // the same number: read again because the last one failed
+    await flush();
+    expect(store.unread()).toBe(3);
+    const calls = count.mock.calls.length;
+    store.onInboxSeq(2); // now fresh: nothing
+    await flush();
+    expect(count).toHaveBeenCalledTimes(calls);
+  });
+
+  it('a count read across a local action is dropped and read again on the next answer', async () => {
+    let release: (n: number) => void = () => {};
+    const count = vi.fn(() => new Promise<number>((r) => (release = r)));
+    const { store } = harness(undefined, { count });
+    await store.open('inbox', false);
+    store.onInboxSeq(1);
+    await store.setRead(['a'], true); // the action happens while the count is out
+    release(2);
+    await flush();
+    expect(store.unread()).toBe(1); // the optimistic value stands
+    store.onInboxSeq(1);
+    expect(count).toHaveBeenCalledTimes(2);
+  });
+
+  it('a tree reload that may hide or show pages reads the count and the open list again', async () => {
+    const { deps, store } = harness();
+    await store.start();
+    store.onMasking();
+    await flush();
+    expect(deps.count).toHaveBeenCalledTimes(2);
+    expect(deps.list).not.toHaveBeenCalled();
+    await store.open('inbox', false);
+    store.onMasking();
+    await flush();
+    expect(deps.list).toHaveBeenCalledTimes(2);
+  });
+
+  it("an action answering the next number needs no refetch in this window; one that skipped a number does", async () => {
+    let next = 6;
+    const { deps, store } = harness(undefined, { read: vi.fn(async () => ({ ok: true, inbox: next })) });
+    store.onInboxSeq(5);
+    await flush();
+    const counts = (deps.count as ReturnType<typeof vi.fn>).mock.calls.length;
+    await store.setRead(['a'], true);
+    store.onInboxSeq(6); // the poll sees our own bump only
+    await flush();
+    expect(deps.count).toHaveBeenCalledTimes(counts);
+    next = 8; // a notification came between: 7 was someone else's
+    await store.setRead(['b'], true);
+    store.onInboxSeq(8);
+    await flush();
+    expect(deps.count).toHaveBeenCalledTimes(counts + 1);
+  });
+
+  it('a list read across a local action does not stay loading; the next answer reads it again', async () => {
+    let release: (p: InboxPage) => void = () => {};
+    const list = vi.fn(() => new Promise<InboxPage>((r) => (release = r)));
+    const { store } = harness(undefined, { list });
+    store.onInboxSeq(1); // the baseline (the panel is closed: the count only)
+    const opening = store.open('inbox', false);
+    void store.markAllRead();
+    release({ items: [item('a')], unread: 1, next_cursor: null });
+    await opening;
+    expect(store.get().list!.loading).toBe(false);
+    store.onInboxSeq(1); // no rise, but the dropped list is read again
+    expect(list).toHaveBeenCalledTimes(2);
+  });
+});
+
 describe('actions', () => {
   it('mark read shows at once and lowers the count; the server is told the ids', async () => {
     const { deps, store } = harness();

@@ -35,19 +35,31 @@ const VISIBLE = `p.trashed_at IS NULL
   AND instr(',' || (SELECT COALESCE(hu.prefs ->> '$.inbox_hidden', '') FROM users hu WHERE hu.id = ?1) || ',', ',' || n.kind || ',') = 0
   AND +p.acl_id IN (SELECT acl_id FROM my_acl)`;
 
+/** Unread rows the count walks at most, visible or not (review Minor 1): a reader cut off from a busy page pays for no more. */
+export const COUNT_RAW_SCAN = 300;
+
 /**
  * The reader's visible unread items, newest first, at most COUNT_SCAN of them (the count's scan),
  * walked through `notifications_unread` (0027: unread, unarchived rows only), so read items left in
- * the Inbox cost nothing here.
+ * the Inbox cost nothing here; and among the newest COUNT_RAW_SCAN unread rows only, so hidden ones
+ * cannot make it walk further. The cap can only make the count smaller (when more than 200 of the
+ * newest 300 unread rows are hidden), and a smaller count says nothing about what is hidden.
  */
 const UNREAD_COUNT = `(SELECT COUNT(*) FROM (
-    SELECT 1 FROM notifications n INDEXED BY notifications_unread JOIN pages p ON p.id = n.page_id
-    WHERE n.user_id = ?1 AND n.archived_at IS NULL AND n.read_at IS NULL AND ${VISIBLE}
-    ORDER BY n.created_at DESC LIMIT ${COUNT_SCAN}))`;
+    SELECT 1 FROM (
+      SELECT n.page_id, n.thread_id, n.kind, n.created_at FROM notifications n INDEXED BY notifications_unread
+      WHERE n.user_id = ?1 AND n.archived_at IS NULL AND n.read_at IS NULL
+      ORDER BY n.created_at DESC LIMIT ${COUNT_RAW_SCAN}) n
+    JOIN pages p ON p.id = n.page_id
+    WHERE ${VISIBLE}
+    LIMIT ${COUNT_SCAN}))`;
+
+/** The count's statement (one D1 call), for its query-plan test. */
+export const INBOX_COUNT_SQL = `WITH my_acl AS MATERIALIZED (${myAclsSql('?1')}) SELECT ${UNREAD_COUNT} AS n`;
 
 /** GET /api/inbox/count for user `uid`: `{ unread }` (same rules as the list, not archived). One D1 call. */
 export async function inboxCount(db: D1Database, uid: string): Promise<number> {
-  const row = await db.prepare(`WITH my_acl AS MATERIALIZED (${myAclsSql('?1')}) SELECT ${UNREAD_COUNT} AS n`).bind(uid).first<{ n: number }>();
+  const row = await db.prepare(INBOX_COUNT_SQL).bind(uid).first<{ n: number }>();
   return row?.n ?? 0;
 }
 
@@ -95,16 +107,29 @@ const ITEM_JSON = `json_object('id', k.id, 'kind', k.kind,
  * a hidden item never shortens a page. One D1 call.
  */
 export async function inboxList(db: D1Database, uid: string, view: InboxView, unreadOnly: boolean, cursor: Cursor | null): Promise<string> {
+  const binds: unknown[] = cursor ? [uid, cursor.a, cursor.c, cursor.r] : [uid];
+  const row = await db.prepare(inboxListSql(view, unreadOnly, cursor !== null)).bind(...binds).first<{ items: string; next: string | null; unread: number }>();
+  return `{"items":${row?.items ?? '[]'},"unread":${row?.unread ?? 0},"next_cursor":${JSON.stringify(row?.next ?? null)}}`;
+}
+
+/**
+ * The list's statement (?1 the reader; with a cursor ?2..?4 its parts). The Inbox's unread-only
+ * list walks `notifications_unread` (0027; the same created_at-then-rowid order, so its cursor is
+ * the same): read items left in the Inbox cost it nothing (review I2; desktop notifications read
+ * this list on every rise).
+ */
+export function inboxListSql(view: InboxView, unreadOnly: boolean, hasCursor: boolean): string {
   const archive = view === 'archive';
+  const index = !archive && unreadOnly ? 'INDEXED BY notifications_unread' : '';
   // The order of `notifications_user` (user_id, archived_at, created_at, then the rowid), walked backwards.
   const order = archive ? 'n.archived_at DESC, n.created_at DESC, n.rowid DESC' : 'n.created_at DESC, n.rowid DESC';
-  const after = !cursor ? '' : archive
+  const after = !hasCursor ? '' : archive
     ? 'AND n.archived_at <= ?2 AND (n.archived_at, n.created_at, n.rowid) < (?2, ?3, ?4)'
     : 'AND n.created_at <= ?3 AND (n.created_at, n.rowid) < (?3, ?4)';
   // The INBOX_PAGE + 1 picked rows are read once, in order (a co-routine: a materialized table or
   // an ORDER BY in the aggregate would be read again, and D1 counts every read): the arrays follow
   // the co-routine's order (the only loop around the LEFT JOINs), and the extra last item is removed.
-  const sql = `WITH my_acl AS MATERIALIZED (${myAclsSql('?1')})
+  return `WITH my_acl AS MATERIALIZED (${myAclsSql('?1')})
     SELECT CASE WHEN g.n > ${INBOX_PAGE} THEN json_remove(g.items, '$[${INBOX_PAGE}]') ELSE g.items END AS items,
            CASE WHEN g.n > ${INBOX_PAGE} THEN g.cursors ->> '$[${INBOX_PAGE - 1}]' END AS next,
            ${UNREAD_COUNT} AS unread
@@ -115,7 +140,7 @@ export async function inboxList(db: D1Database, uid: string, view: InboxView, un
         SELECT n.rowid AS rid, n.id, n.kind, n.page_id, n.thread_id, n.comment_id, n.block_id, n.property_id, n.actor_id, n.snippet,
                n.created_at, n.read_at, n.archived_at, p.title AS p_title, p.icon AS p_icon, p.kind AS p_kind,
                p.parent_id AS p_parent, p.parent_kind AS p_parent_kind, p.acl_id AS p_acl, p.template AS p_template, p.under_template AS p_under
-        FROM notifications n JOIN pages p ON p.id = n.page_id
+        FROM notifications n ${index} JOIN pages p ON p.id = n.page_id
         WHERE n.user_id = ?1 AND n.archived_at IS ${archive ? 'NOT ' : ''}NULL ${unreadOnly ? 'AND n.read_at IS NULL' : ''} ${after}
           AND ${VISIBLE}
         ORDER BY ${order} LIMIT ${INBOX_PAGE + 1}) k
@@ -123,9 +148,6 @@ export async function inboxList(db: D1Database, uid: string, view: InboxView, un
       LEFT JOIN comment_threads t ON t.id = k.thread_id
       LEFT JOIN pages pv ON k.p_parent_kind IN ('page', 'database') AND pv.id = k.p_parent AND pv.trashed_at IS NULL
         AND +pv.acl_id IN (SELECT acl_id FROM my_acl)) g`;
-  const binds: unknown[] = cursor ? [uid, cursor.a, cursor.c, cursor.r] : [uid];
-  const row = await db.prepare(sql).bind(...binds).first<{ items: string; next: string | null; unread: number }>();
-  return `{"items":${row?.items ?? '[]'},"unread":${row?.unread ?? 0},"next_cursor":${JSON.stringify(row?.next ?? null)}}`;
 }
 
 /** The ids of a read or archive call: 1..MAX_IDS UUIDs, or a 400. */
@@ -134,40 +156,58 @@ export function parseIds(v: unknown): string[] {
   return [...new Set(v as string[])];
 }
 
-/** The caller's `inbox_seq` moves: their other windows refetch the Inbox on their next poll. */
-const bump = (db: D1Database, uid: string) => db.prepare('UPDATE users SET inbox_seq = inbox_seq + 1 WHERE id = ?1').bind(uid);
+/** The caller's `inbox_seq` moves (their other windows refetch the Inbox on their next poll); it answers the new number. */
+const bump = (db: D1Database, uid: string) => db.prepare('UPDATE users SET inbox_seq = inbox_seq + 1 WHERE id = ?1 RETURNING inbox_seq').bind(uid);
+
+/** The caller's rows a scoped action changes: only items they can see now, in the Inbox (review Minor 2). */
+const visibleIds = (where: string) => `id IN (SELECT n.id FROM notifications n JOIN pages p ON p.id = n.page_id
+  WHERE n.user_id = ?1 AND n.archived_at IS NULL ${where} AND ${VISIBLE})`;
+
+/** Runs `stmt` and the bump in one batch; the caller's new `inbox_seq`. */
+async function withBump(db: D1Database, uid: string, stmt: D1PreparedStatement): Promise<number> {
+  const results = await db.batch<{ inbox_seq: number }>([stmt, bump(db, uid)]);
+  return results.at(-1)?.results[0]?.inbox_seq ?? 0;
+}
 
 /**
  * POST /api/inbox/read: `ids` (the caller's rows among them) marked read or unread, or `all`
- * (every unread, unarchived row of theirs) marked read. Only rows that change are written; no
- * `changes` row; the caller's `inbox_seq` moves. One D1 call.
+ * (every unread item they can see now in the Inbox: a hidden one keeps its state for when it
+ * shows again) marked read. Only rows that change are written; no `changes` row; the caller's
+ * `inbox_seq` moves, and the answer carries it (the acting window needs no refetch). One D1 call.
  */
-export async function markRead(db: D1Database, uid: string, target: { ids: string[]; read: boolean } | { all: true }, now: number): Promise<void> {
+export async function markRead(db: D1Database, uid: string, target: { ids: string[]; read: boolean } | { all: true }, now: number): Promise<number> {
   const read = 'ids' in target ? target.read : true;
   const set = read ? 'read_at = ?2' : 'read_at = NULL';
   const stmt = 'ids' in target
     ? db.prepare(`UPDATE notifications SET ${set} WHERE user_id = ?1 AND id IN (SELECT value FROM json_each(?3)) AND read_at IS ${read ? '' : 'NOT '}NULL`)
       .bind(uid, now, JSON.stringify(target.ids))
-    : db.prepare(`UPDATE notifications SET read_at = ?2 WHERE user_id = ?1 AND archived_at IS NULL AND read_at IS NULL`).bind(uid, now);
-  await db.batch([stmt, bump(db, uid)]);
+    : db.prepare(`WITH my_acl AS MATERIALIZED (${myAclsSql('?1')})
+        UPDATE notifications SET read_at = ?2 WHERE user_id = ?1 AND archived_at IS NULL AND read_at IS NULL AND ${visibleIds('AND n.read_at IS NULL')}`).bind(uid, now);
+  return withBump(db, uid, stmt);
 }
 
 /**
- * POST /api/inbox/archive: `ids` archived or brought back, or `scope` 'read' (every read,
- * unarchived row) / 'all' (every unarchived row) archived. Same rules as markRead.
+ * POST /api/inbox/archive: `ids` archived or brought back, or `scope` 'read' (every read item the
+ * caller can see in the Inbox) / 'all' (every item they can see there) archived. Same rules as
+ * markRead.
  */
-export async function markArchived(db: D1Database, uid: string, target: { ids: string[]; archived: boolean } | { scope: 'read' | 'all' }, now: number): Promise<void> {
+export async function markArchived(db: D1Database, uid: string, target: { ids: string[]; archived: boolean } | { scope: 'read' | 'all' }, now: number): Promise<number> {
   const archived = 'ids' in target ? target.archived : true;
   const set = archived ? 'archived_at = ?2' : 'archived_at = NULL';
+  const readOnly = 'scope' in target && target.scope === 'read' ? 'AND n.read_at IS NOT NULL' : '';
   const stmt = 'ids' in target
     ? db.prepare(`UPDATE notifications SET ${set} WHERE user_id = ?1 AND id IN (SELECT value FROM json_each(?3)) AND archived_at IS ${archived ? '' : 'NOT '}NULL`)
       .bind(uid, now, JSON.stringify(target.ids))
-    : db.prepare(`UPDATE notifications SET archived_at = ?2 WHERE user_id = ?1 AND archived_at IS NULL ${target.scope === 'read' ? 'AND read_at IS NOT NULL' : ''}`).bind(uid, now);
-  await db.batch([stmt, bump(db, uid)]);
+    : db.prepare(`WITH my_acl AS MATERIALIZED (${myAclsSql('?1')})
+        UPDATE notifications SET archived_at = ?2 WHERE user_id = ?1 AND archived_at IS NULL AND ${visibleIds(readOnly)}`).bind(uid, now);
+  return withBump(db, uid, stmt);
 }
 
-/** Daily cron (F48): notifications archived more than ARCHIVE_KEEP_MS ago are deleted. One D1 call. */
+/**
+ * Daily cron (F48): notifications archived more than ARCHIVE_KEEP_MS ago are deleted. One D1 call,
+ * through `notifications_archived` (0027): it reads the old archived rows, not the table.
+ */
 export async function purgeArchivedNotifications(db: D1Database, now: number): Promise<number> {
-  const r = await db.prepare('DELETE FROM notifications WHERE archived_at IS NOT NULL AND archived_at < ?1').bind(now - ARCHIVE_KEEP_MS).run();
+  const r = await db.prepare('DELETE FROM notifications INDEXED BY notifications_archived WHERE archived_at IS NOT NULL AND archived_at < ?1').bind(now - ARCHIVE_KEEP_MS).run();
   return r.meta.changes ?? 0;
 }

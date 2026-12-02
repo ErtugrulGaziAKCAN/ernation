@@ -13,8 +13,9 @@ import { toast } from '../ui/toast';
 export type InboxDeps = {
   list(view: InboxView, unreadOnly: boolean, cursor?: string | null): Promise<InboxPage>;
   count(): Promise<number>;
-  read(body: { ids: string[]; read: boolean } | { all: true; read: true }): Promise<unknown>;
-  archive(body: { ids: string[]; archived: boolean } | { scope: 'read' | 'all'; archived: true }): Promise<unknown>;
+  /** The answers carry the caller's new Inbox sequence (`inbox`). */
+  read(body: { ids: string[]; read: boolean } | { all: true; read: true }): Promise<{ inbox?: number } | unknown>;
+  archive(body: { ids: string[]; archived: boolean } | { scope: 'read' | 'all'; archived: true }): Promise<{ inbox?: number } | unknown>;
   now(): number;
   /** A failed action's notice (the app's toast). */
   toast?(text: string): void;
@@ -42,10 +43,18 @@ export type InboxStore = {
   start(): Promise<void>;
   /** The caller's Inbox sequence from a changes answer: a rise refetches the count (and the open list). */
   onInboxSeq(n: number): void;
+  /**
+   * What the reader may see changed (a tree reload after a trash, restore, move or access change):
+   * the count, and the list while the panel is open, are read again. Those never move the
+   * sequence: the server masks at read time.
+   */
+  onMasking(): void;
   /** Calls `cb` on every rise of the sequence (desktop notifications); returns the unsubscribe. */
   onRise(cb: () => void): () => void;
-  /** The newest unread Inbox items, read now (not kept in the store). */
+  /** The newest unread Inbox items, read now (not kept in the store; `notifications_unread` on the server). */
   peekUnread(): Promise<InboxItem[]>;
+  /** The server time of the newest Inbox item (0 when there is none): desktop notifications' baseline. */
+  newestAt(): Promise<number>;
   /** The panel shows `view`: its first page is read. */
   open(view: InboxView, unreadOnly: boolean): Promise<void>;
   /** The panel closed: rises no longer read the list. */
@@ -64,6 +73,9 @@ export function createInboxStore(deps: InboxDeps): InboxStore {
   let seq: number | null = null;
   let counting: Promise<void> | null = null;
   let countAgain = false;
+  /** The last count or list read failed or was dropped: the next changes answer reads it again, risen or not. */
+  let countStale = false;
+  let listStale = false;
   /** Bumped by every local change, so an answer read before it does not overwrite it. */
   let epoch = 0;
   const listeners = new Set<() => void>();
@@ -87,9 +99,12 @@ export function createInboxStore(deps: InboxDeps): InboxStore {
           const at = epoch;
           try {
             const n = await deps.count();
-            if (at === epoch) set({ ...state, unread: n });
+            if (at === epoch) {
+              countStale = false;
+              set({ ...state, unread: n });
+            } else countStale = true; // read across a local action: read again on the next poll
           } catch {
-            // the next rise or the next start reads it again
+            countStale = true; // the next changes answer reads it again
           }
         } while (countAgain);
       } finally {
@@ -108,21 +123,37 @@ export function createInboxStore(deps: InboxDeps): InboxStore {
     try {
       const page = await deps.list(view, unreadOnly, null);
       const cur = state.list;
-      if (!cur || cur.view !== view || cur.unreadOnly !== unreadOnly || at !== epoch) return;
+      if (!cur || cur.view !== view || cur.unreadOnly !== unreadOnly) return;
+      if (at !== epoch) {
+        // Read across a local action: not shown (it may predate it), read again on the next poll.
+        listStale = true;
+        setList({ loading: false });
+        return;
+      }
+      listStale = false;
+      countStale = false;
       set({ unread: page.unread, list: { ...cur, items: page.items, next: page.next_cursor, loading: false, error: null } });
     } catch (e) {
+      listStale = true;
       const cur = state.list;
       if (cur && cur.view === view && cur.unreadOnly === unreadOnly) setList({ loading: false, error: (e as Error).message });
     }
   };
 
-  /** Shows `change` at once; when `send` fails, the state before it comes back with a toast. */
+  /**
+   * Shows `change` at once; when `send` fails, the state before it comes back with a toast. The
+   * answer's sequence becomes the baseline when only this action moved it (one above the last one
+   * seen), so this window does not read again what it already shows (review Minor 4); anything
+   * else (a notification came meanwhile) is left to the next poll.
+   */
   async function optimistic(change: (s: InboxState) => InboxState, send: () => Promise<unknown>) {
     const before = state;
     epoch++;
     set(change(state));
     try {
-      await send();
+      const answer = (await send()) as { inbox?: unknown } | null | undefined;
+      const k = answer?.inbox;
+      if (typeof k === 'number' && seq !== null && k === seq + 1) seq = k;
     } catch {
       epoch++;
       set(before);
@@ -151,7 +182,12 @@ export function createInboxStore(deps: InboxDeps): InboxStore {
     },
     start: () => refreshCount(),
     onInboxSeq(n) {
-      if (seq !== null && n <= seq) return;
+      if (seq !== null && n <= seq) {
+        // No rise, but a read that failed or was dropped is read again now (review I1).
+        if (countStale) void refreshCount();
+        if (listStale && state.list) void loadFirst();
+        return;
+      }
       // The first number is the baseline; a notification may have come between the start's count
       // and this answer, so it reads the count too.
       seq = n;
@@ -159,11 +195,16 @@ export function createInboxStore(deps: InboxDeps): InboxStore {
       if (state.list) void loadFirst();
       for (const cb of risers) cb();
     },
+    onMasking() {
+      void refreshCount();
+      if (state.list) void loadFirst();
+    },
     onRise(cb) {
       risers.add(cb);
       return () => risers.delete(cb);
     },
     peekUnread: () => deps.list('inbox', true, null).then((p) => p.items),
+    newestAt: () => deps.list('inbox', false, null).then((p) => p.items[0]?.created_at ?? 0),
     async open(view, unreadOnly) {
       const keep = state.list && state.list.view === view && state.list.unreadOnly === unreadOnly ? state.list.items : null;
       set({ ...state, list: { view, unreadOnly, items: keep, next: null, loading: true, error: null } });
@@ -180,7 +221,11 @@ export function createInboxStore(deps: InboxDeps): InboxStore {
       try {
         const page = await deps.list(view, unreadOnly, next);
         const cur = state.list;
-        if (!cur || cur.view !== view || cur.unreadOnly !== unreadOnly || cur.next !== next) return;
+        if (!cur || cur.view !== view || cur.unreadOnly !== unreadOnly) return;
+        if (cur.next !== next) {
+          setList({ loading: false });
+          return;
+        }
         const have = new Set((cur.items ?? []).map((i) => i.id));
         set({ unread: page.unread, list: { ...cur, items: [...(cur.items ?? []), ...page.items.filter((i) => !have.has(i.id))], next: page.next_cursor, loading: false } });
       } catch (e) {
@@ -221,6 +266,8 @@ export function createInboxStore(deps: InboxDeps): InboxStore {
     },
     reset() {
       seq = null;
+      countStale = false;
+      listStale = false;
       epoch++;
       set({ unread: 0, list: null });
     },

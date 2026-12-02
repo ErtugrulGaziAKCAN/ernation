@@ -3,7 +3,7 @@ import type { Level } from '@ernation/shared';
 import { beforeAll, describe, expect, it } from 'vitest';
 import worker from '../src/index';
 import type { Env } from '../src/env';
-import { COUNT_SCAN, INBOX_PAGE } from '../src/inbox/inbox';
+import { COUNT_RAW_SCAN, COUNT_SCAN, INBOX_COUNT_SQL, INBOX_PAGE, inboxListSql } from '../src/inbox/inbox';
 import { dbHelpers, json, pid, refusal, rows } from './db-helpers';
 import { bootstrapOwner, countingDb, createTeamspace, insertPage, mintToken, newUser, ORIGIN, send, type Who } from './helpers';
 
@@ -48,10 +48,11 @@ async function count(who: Who): Promise<number> {
   expect(res.status).toBe(200);
   return ((await res.json()) as { unread: number }).unread;
 }
+/** A read or archive call that must succeed: it answers the caller's new inbox_seq (review Minor 4). */
 async function post(who: Who, path: string, body: unknown) {
   const res = await send('POST', `/api/inbox${path}`, who, body);
   expect(res.status, await res.clone().text()).toBe(200);
-  expect(await res.json()).toEqual({ ok: true });
+  expect(await res.json()).toEqual({ ok: true, inbox: await seqOf(who) });
 }
 const seqOf = async (who: Who) => (await e.DB.prepare('SELECT inbox_seq FROM users WHERE id = ?').bind(who.id).first<number>('inbox_seq'))!;
 const clear = (who: Who) => e.DB.prepare('DELETE FROM notifications WHERE user_id = ?').bind(who.id).run();
@@ -82,6 +83,12 @@ async function rowsOf(path: string, who: Who) {
   await waitOnExecutionContext(ctx);
   expect(res.status).toBe(200);
   return { rows: counting.rowsRead(), calls: counting.calls(), body: (await res.json()) as any };
+}
+
+/** Gives `who` a level on page `page`'s own ACL (null: takes it away). */
+async function shareOf(page: string, who: Who, level: Level | null) {
+  if (level) await e.DB.prepare(`INSERT INTO acl_grants (acl_id, principal, level) VALUES (?1, ?2, ?3) ON CONFLICT (acl_id, principal) DO UPDATE SET level = excluded.level`).bind(`c:${page}`, `u:${who.id}`, level).run();
+  else await e.DB.prepare('DELETE FROM acl_grants WHERE acl_id = ?1 AND principal = ?2').bind(`c:${page}`, `u:${who.id}`).run();
 }
 
 const text = (t: string) => ({ type: 'text', text: t, styles: {} });
@@ -214,11 +221,6 @@ describe('actions', () => {
 });
 
 describe('masking at read time', () => {
-  async function shareOf(page: string, who: Who, level: Level | null) {
-    if (level) await e.DB.prepare(`INSERT INTO acl_grants (acl_id, principal, level) VALUES (?1, ?2, ?3) ON CONFLICT (acl_id, principal) DO UPDATE SET level = excluded.level`).bind(`c:${page}`, `u:${who.id}`, level).run();
-    else await e.DB.prepare('DELETE FROM acl_grants WHERE acl_id = ?1 AND principal = ?2').bind(`c:${page}`, `u:${who.id}`).run();
-  }
-
   it('an item on a page the member lost access to is neither listed nor counted; it returns with the access', async () => {
     await clear(bea);
     const seen = await pageFor([[bea, 'view']]);
@@ -261,6 +263,55 @@ describe('masking at read time', () => {
     expect(await count(bea)).toBe(0);
     expect((await send('POST', `/api/pages/${page}/restore`, owner, {})).status).toBe(200);
     expect((await list(bea)).items.map((i) => i.page.id)).toEqual([page]);
+    expect(await count(bea)).toBe(1);
+  });
+
+  it('an item leaves with the teamspace membership, a move into a closed teamspace and an archived teamspace; each comes back (review Minor 9)', async () => {
+    await clear(bea);
+    // Bea is a member of a closed teamspace; a notification on one of its pages.
+    const team = await createTeamspace(owner, `Kapalı ${crypto.randomUUID().slice(0, 6)}`, 'closed');
+    expect((await send('POST', `/api/teamspaces/${team}/members`, owner, { user_id: bea.id, role: 'member' })).status).toBeLessThan(300);
+    const inTeam = await insertPage({ title: 'Ekip sayfası', createdBy: owner.id, teamspace: team });
+    await notice(bea, inTeam);
+    const shown = async () => ({ items: (await list(bea)).items.map((i) => i.page.id), unread: await count(bea) });
+    expect(await shown()).toEqual({ items: [inTeam], unread: 1 });
+    // Membership removed → hidden; back → shown.
+    expect((await send('DELETE', `/api/teamspaces/${team}/members/${bea.id}`, owner)).status).toBeLessThan(300);
+    expect(await shown()).toEqual({ items: [], unread: 0 });
+    expect((await send('POST', `/api/teamspaces/${team}/members`, owner, { user_id: bea.id, role: 'member' })).status).toBeLessThan(300);
+    expect(await shown()).toEqual({ items: [inTeam], unread: 1 });
+    // The teamspace archived → hidden; restored → shown.
+    expect((await send('POST', `/api/teamspaces/${team}/archive`, owner, {})).status).toBeLessThan(300);
+    expect(await shown()).toEqual({ items: [], unread: 0 });
+    expect((await send('POST', `/api/teamspaces/${team}/restore`, owner, {})).status).toBeLessThan(300);
+    expect(await shown()).toEqual({ items: [inTeam], unread: 1 });
+    // A page Bea sees, moved into a closed teamspace she is not in → hidden; moved back → shown.
+    const open = await createTeamspace(owner, `Açık ${crypto.randomUUID().slice(0, 6)}`, 'open');
+    const closed = await createTeamspace(owner, `Gizli ${crypto.randomUUID().slice(0, 6)}`, 'closed');
+    const moving = await insertPage({ title: 'Taşınan', createdBy: owner.id, teamspace: open });
+    await notice(bea, moving, { at: Date.now() + 1 });
+    expect((await shown()).items).toContain(moving);
+    const move = (to: string) => send('POST', `/api/pages/${moving}/move`, owner, { parent: { kind: 'teamspace', id: to } });
+    expect((await move(closed)).status, 'move into the closed teamspace').toBeLessThan(300);
+    expect(await shown()).toEqual({ items: [inTeam], unread: 1 });
+    expect((await move(open)).status).toBeLessThan(300);
+    expect((await shown()).items).toEqual([moving, inTeam]);
+  });
+
+  it('"mark all read" and the scoped archives leave items the reader cannot see as they were (review Minor 2)', async () => {
+    await clear(bea);
+    const seen = await pageFor([[bea, 'view']]);
+    const lost = await pageFor([[bea, 'view']]);
+    await notice(bea, seen, { at: 2 });
+    const hiddenId = await notice(bea, lost, { at: 1 });
+    await shareOf(lost, bea, null);
+    await post(bea, '/read', { all: true, read: true });
+    await post(bea, '/archive', { scope: 'all', archived: true });
+    const row = await e.DB.prepare('SELECT read_at, archived_at FROM notifications WHERE id = ?').bind(hiddenId).first();
+    expect(row).toEqual({ read_at: null, archived_at: null });
+    // Access back: it shows unread, in the Inbox.
+    await shareOf(lost, bea, 'view');
+    expect((await list(bea)).items.map((i) => [i.id, i.read])).toEqual([[hiddenId, false]]);
     expect(await count(bea)).toBe(1);
   });
 
@@ -358,11 +409,63 @@ describe('cost', () => {
     // (unread already 0) the list is ~200.
     console.log(`inbox list, 50 of 80 items: ${r.rows} rows read, ${r.calls} D1 call(s)`);
     expect(r.calls).toBe(2);
-    expect(r.rows).toBeLessThanOrEqual(450);
+    expect(r.rows).toBeLessThanOrEqual(Math.ceil(LIST_ROWS * 1.05));
     await post(bea, '/read', { all: true, read: true });
     const read = await rowsOf('/api/inbox', bea);
     console.log(`inbox list, 50 of 80 read items: ${read.rows} rows read`);
     expect(read.rows).toBeLessThanOrEqual(300);
+  });
+
+  it('the unread-only list walks notifications_unread: read history adds no rows (review I2)', async () => {
+    await clear(bea);
+    const page = await pageFor([[bea, 'view']]);
+    await notices(bea, page, 80, 50_000_000);
+    const without = await rowsOf('/api/inbox?unread=1', bea);
+    expect(without.body.items).toHaveLength(INBOX_PAGE);
+    // 300 read items, newer than every unread one, left in the Inbox.
+    await notices(bea, page, 300, 60_000_000, { read: true });
+    const withRead = await rowsOf('/api/inbox?unread=1', bea);
+    expect(withRead.body).toEqual(without.body);
+    expect(withRead.rows).toBe(without.rows);
+    // Its next page too, and the plan says so.
+    const second = await rowsOf(`/api/inbox?unread=1&cursor=${without.body.next_cursor}`, bea);
+    expect(second.body.items).toHaveLength(30);
+    console.log(`inbox unread-only list, 50 of 80 unread with 300 read: ${withRead.rows} rows read`);
+    expect(withRead.rows).toBeLessThanOrEqual(Math.ceil(UNREAD_LIST_ROWS * 1.05));
+  });
+
+  it('the plans: the unread-only list and the count use notifications_unread, the cron purge notifications_archived', async () => {
+    const plan = async (sql: string, binds: unknown[]) =>
+      (await e.DB.prepare(`EXPLAIN QUERY PLAN ${sql}`).bind(...binds).all<{ detail: string }>()).results.map((r) => r.detail);
+    const unread = await plan(inboxListSql('inbox', true, false), [bea.id]);
+    expect(unread.some((d) => /SEARCH n USING INDEX notifications_unread/.test(d))).toBe(true);
+    expect(unread.some((d) => /notifications_user/.test(d))).toBe(false);
+    const unreadPaged = await plan(inboxListSql('inbox', true, true), [bea.id, null, 1, 1]);
+    expect(unreadPaged.some((d) => /SEARCH n USING INDEX notifications_unread \(user_id=\? AND created_at<\?\)/.test(d))).toBe(true);
+    // Every page keeps the index order: no sort of the picked rows.
+    for (const p of [unread, unreadPaged, await plan(inboxListSql('inbox', false, false), [bea.id])]) {
+      expect(p.some((d) => /TEMP B-TREE FOR ORDER BY|TEMP B-TREE FOR LAST TERM/.test(d))).toBe(false);
+    }
+    expect((await plan(INBOX_COUNT_SQL, [bea.id])).some((d) => /notifications_unread/.test(d))).toBe(true);
+    const purge = await plan('DELETE FROM notifications INDEXED BY notifications_archived WHERE archived_at IS NOT NULL AND archived_at < ?1', [1]);
+    expect(purge.join(' ')).toMatch(/notifications_archived/);
+  });
+
+  it('the count walks at most the newest 300 unread rows, hidden or not (review Minor 1)', async () => {
+    await clear(bea);
+    const seen = await pageFor([[bea, 'view']]);
+    const lost = await pageFor([[bea, 'view']]);
+    await notices(bea, seen, 10, 70_000_000);
+    await notices(bea, lost, 1000, 80_000_000);
+    await shareOf(lost, bea, null);
+    const r = await rowsOf('/api/inbox/count', bea);
+    // The 300 newest are all hidden: the badge says nothing (a cut-off reader's busy page costs
+    // the same as 300 rows, not 1,000).
+    expect(r.body).toEqual({ unread: 0 });
+    console.log(`inbox count over 1,000 hidden unread: ${r.rows} rows read`);
+    expect(r.rows).toBeLessThanOrEqual(3 * COUNT_RAW_SCAN + 40);
+    await e.DB.prepare('DELETE FROM notifications WHERE user_id = ?1 AND page_id = ?2').bind(bea.id, lost).run();
+    expect(await count(bea)).toBe(10);
   });
 
   it('the idle /api/changes poll still reads 5 rows and returns inbox, also when seq is unchanged', async () => {
@@ -390,3 +493,7 @@ it('the cron deletes notifications archived 181 days ago and keeps one archived 
   expect(left.sort()).toEqual([kept, live].sort());
   expect(left).not.toContain(old);
 });
+
+/** Measured rows read (spec §12), pinned at ×1.05: GET /api/inbox, 50 of 80 unread; ?unread=1 with 300 read items. Both scale with the reader's ACL set (here ~30 ACLs, read three times; measured 2026-12-02, fix round 1). */
+const LIST_ROWS = 446;
+const UNREAD_LIST_ROWS = 452;

@@ -42,24 +42,24 @@ async function body(c: Context<AppEnv>) {
   return jsonBody(c, MAX_BODY);
 }
 
-/** POST /api/inbox/read { ids?, all?: true, read } → { ok: true }. `all` marks every unread item read. */
+/** POST /api/inbox/read { ids?, all?: true, read } → { ok: true, inbox } (the caller's new inbox_seq). `all` marks every unread item read. */
 inbox.post('/read', async (c) => {
   const me = await reader(c);
   const b = await body(c);
   if (typeof b.read !== 'boolean') fail(400, 'invalid_request');
   const all = b.all === true && b.ids === undefined;
   if (all ? b.read !== true : b.all !== undefined || b.ids === undefined) fail(400, 'invalid_request');
-  await markRead(c.env.DB, me.id, all ? { all: true } : { ids: parseIds(b.ids), read: b.read }, Date.now());
-  return c.json({ ok: true });
+  const inboxSeq = await markRead(c.env.DB, me.id, all ? { all: true } : { ids: parseIds(b.ids), read: b.read }, Date.now());
+  return c.json({ ok: true, inbox: inboxSeq });
 });
 
-/** POST /api/inbox/archive { ids?, scope?: 'read' | 'all', archived } → { ok: true }. A scope archives. */
+/** POST /api/inbox/archive { ids?, scope?: 'read' | 'all', archived } → { ok: true, inbox }. A scope archives. */
 inbox.post('/archive', async (c) => {
   const me = await reader(c);
   const b = await body(c);
   if (typeof b.archived !== 'boolean') fail(400, 'invalid_request');
   const scope = b.scope === 'read' || b.scope === 'all' ? b.scope : null;
   if (scope ? b.ids !== undefined || b.archived !== true : b.scope !== undefined || b.ids === undefined) fail(400, 'invalid_request');
-  await markArchived(c.env.DB, me.id, scope ? { scope } : { ids: parseIds(b.ids), archived: b.archived }, Date.now());
-  return c.json({ ok: true });
+  const inboxSeq = await markArchived(c.env.DB, me.id, scope ? { scope } : { ids: parseIds(b.ids), archived: b.archived }, Date.now());
+  return c.json({ ok: true, inbox: inboxSeq });
 });

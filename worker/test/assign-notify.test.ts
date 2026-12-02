@@ -118,6 +118,9 @@ describe('writers that never notify', () => {
       // An import (both forms of Task 10 send their rows here).
       const imp = await send('POST', `/api/databases/${db}/rows/import`, ali, { rows: [{ title: 'İçe', values: { [s]: [bea.id] } }] });
       expect(imp.status, await imp.clone().text()).toBe(201);
+      // Task 10's CSV form (cells as text): the person is named by email, and told nothing either.
+      const csv = await send('POST', `/api/databases/${db}/rows/import`, ali, { columns: ['title', s], cells: [['CSV', 'bea@atama.test']] });
+      expect(csv.status, await csv.clone().text()).toBe(201);
       // A row duplicate.
       expect((await send('POST', `/api/databases/${db}/rows/${row!.id}/duplicate`, ali, {})).status).toBe(201);
       // A version restore that brings Bea back.

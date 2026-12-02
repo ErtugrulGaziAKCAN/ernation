@@ -28,6 +28,11 @@ export const FOCUSED_MS = 10_000;
 /** Change-log pages one poll reads back to back while they hold only silent kinds (1,000 changes each). */
 export const MAX_PAGES_PER_POLL = 20;
 export const TREE_SILENT_KINDS: ReadonlySet<string> = new Set(['row', 'schema', 'computed']);
+/**
+ * Change kinds that can change what the reader may see (Plan 6 Task 7, review I1): the Inbox masks
+ * at read time, so its count and open list are read again after them (they move no Inbox sequence).
+ */
+export const MASKING_KINDS: ReadonlySet<string> = new Set(['move', 'trash', 'restore', 'gone', 'acl']);
 export const BLURRED_MS = 60_000;
 export const MAX_BACKOFF_MS = 120_000;
 
@@ -54,6 +59,11 @@ export type SyncDeps = {
   onActivityChange(cb: () => void): () => void;
   /** The caller's Inbox sequence of every changes answer (Plan 6 Task 7). */
   onInbox?(n: number): void;
+  /**
+   * The tree was read again after a change that can hide or show pages (MASKING_KINDS, a new
+   * epoch) or after an own write (`refresh`): the Inbox reads its count again.
+   */
+  onMasking?(): void;
   /** The desktop shell: a hidden window polls every BLURRED_MS instead of not at all (P6-R3). */
   desktop?: boolean;
   random?: () => number;
@@ -127,7 +137,9 @@ export function createTreeSync(deps: SyncDeps): TreeSync {
           const r = await deps.fetchChanges(cursor.seq);
           if (typeof r.inbox === 'number') deps.onInbox?.(r.inbox);
           if (r.epoch !== cursor.epoch || r.changes.some((ch) => !TREE_SILENT_KINDS.has(ch.kind))) {
+            const masking = r.epoch !== cursor.epoch || r.changes.some((ch) => MASKING_KINDS.has(ch.kind));
             await loadTree();
+            if (masking) deps.onMasking?.();
             break;
           }
           cursor.seq = Math.max(cursor.seq, r.seq);
@@ -189,6 +201,8 @@ export function createTreeSync(deps: SyncDeps): TreeSync {
     },
     async refresh() {
       await loadTree();
+      // An own write (a trash, share or move among them) may hide or show Inbox items.
+      deps.onMasking?.();
       // The tree is as new as it gets: the next poll waits a full interval again.
       if (!ticking) scheduleNext();
     },

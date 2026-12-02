@@ -89,6 +89,55 @@ export function notifyCommentSql(db: D1Database, n: CommentNotice): D1PreparedSt
   ];
 }
 
+export type EditNotice = {
+  pageId: string;
+  threadId: string;
+  commentId: string;
+  actor: string;
+  /** User ids the edited comment mentions (each once). */
+  mentions: string[];
+  /** User ids it mentioned before the edit, when the room's map knows them (else null). */
+  before: string[] | null;
+  snippet: string;
+  /** The batch's time: the edit's `edited_at`. */
+  now: number;
+};
+
+/**
+ * The notifications of people an edit of comment `commentId` newly mentions (P6-R74, as Notion
+ * does), placed in the batch right after the statement that writes the edited body. A person is
+ * told (kind `mention`, with the thread, so the Inbox opens it) when
+ * - the edit mentions them and the body before it did not (when the map knew it), and they have no
+ *   notification of this comment at all (read, archived or not: re-adding a removed mention, or
+ *   toggling it edit after edit, tells nobody twice);
+ * - `recipientsSql` keeps them (live page, rank ≥ view, active, not the actor);
+ * - they have no unread, unarchived `mention` on that page (the dedupe of `noticeStatements`);
+ * - the actor's hourly budget (NOTICES_PER_HOUR, counted from `notifications_actor`) has room;
+ * and only when this batch wrote the edit (its `edited_at` is `now` and the body the new one), so a
+ * retry or a refused edit tells nobody. Then `inbox_seq` moves for each person told. No statement
+ * when nobody is newly mentioned.
+ */
+export function notifyEditSql(db: D1Database, n: EditNotice, bodyJson: string): D1PreparedStatement[] {
+  const before = new Set(n.before ?? []);
+  const fresh = [...new Set(n.mentions)].filter((u) => !before.has(u));
+  if (fresh.length === 0) return [];
+  const params = [n.pageId, n.threadId, n.commentId, n.actor, JSON.stringify(fresh), n.now, snippetOf(n.snippet), bodyJson, n.now - HOUR_MS];
+  const landed = 'EXISTS (SELECT 1 FROM comments WHERE id = ?3 AND thread_id = ?2 AND author_id = ?4 AND edited_at = ?6 AND body = ?8 AND deleted_at IS NULL)';
+  return [
+    prep(db, `INSERT INTO notifications (id, user_id, kind, page_id, thread_id, comment_id, block_id, property_id, actor_id, snippet, created_at)
+       SELECT ${UUID_V4_SQL}, r.user_id, 'mention', ?1, ?2, ?3, t.block_id, t.property_id, ?4, ?7, ?6
+       FROM comment_threads t, (${recipientsSql('?1', '?5', '?4')}) r
+       WHERE t.id = ?2 AND t.page_id = ?1 AND t.deleted_at IS NULL AND ${landed}
+         AND NOT EXISTS (SELECT 1 FROM notifications x WHERE x.comment_id = ?3 AND x.user_id = r.user_id)
+         AND NOT EXISTS (SELECT 1 FROM notifications x WHERE x.user_id = r.user_id AND x.archived_at IS NULL AND x.page_id = ?1
+           AND x.kind = 'mention' AND x.read_at IS NULL)
+       LIMIT max(0, ${NOTICES_PER_HOUR} - (SELECT COUNT(*) FROM notifications b WHERE b.actor_id = ?4 AND b.created_at > ?9 AND b.thread_id IS NULL))`, params),
+    prep(db, `UPDATE users SET inbox_seq = inbox_seq + 1 WHERE id IN (
+       SELECT nt.user_id FROM notifications nt WHERE nt.user_id IN (SELECT value FROM json_each(?5))
+         AND nt.archived_at IS NULL AND nt.created_at = ?6 AND nt.comment_id = ?3)`, params),
+  ];
+}
+
 /** A statement bound to the parameters its SQL uses (`?1` … the highest it names). */
 function prep(db: D1Database, sql: string, params: unknown[]): D1PreparedStatement {
   let max = 0;

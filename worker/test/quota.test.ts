@@ -889,7 +889,10 @@ describe('D1 rows of a CSV import (Plan 6 Task 10, spec §12)', () => {
     // Measured (after Tasks 1 and 8): cells 2,657 read, 1,802 written; rows form 2,651 and 1,802 (each new row's insert
     // and change row with their index entries, and the permission rule the guard evaluates per row).
     // The cells form adds only the people the importer may list (refStatements' agent read).
-    expect(warm.read).toBeLessThanOrEqual(2_700);
+    // Merged with Task 6 (Task 7 fix round 1): cells 2,885, rows form 2,858. 0024's `pages.backlinks`
+    // column CHECK reads one row per inserted page (measured: the same column without its CHECK
+    // reads 2,687, as before).
+    expect(warm.read).toBeLessThanOrEqual(2_950);
     // The difference is the people the importer may list: one row per account here.
     const accounts = (await env.DB.prepare('SELECT COUNT(*) AS n FROM users').first<number>('n'))!;
     expect(warm.read - plain.read).toBeLessThanOrEqual(accounts + 5);

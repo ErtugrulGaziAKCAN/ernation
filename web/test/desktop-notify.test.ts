@@ -2,7 +2,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { InboxItem } from '../src/api';
 import { setLocale } from '../src/i18n';
-import { desktopNotify, shouldNotify, type NotifyState } from '../src/inbox/desktop-notify';
+import { desktopNotify, shouldNotify, startDesktopNotifications, type NotifyState } from '../src/inbox/desktop-notify';
+import type { InboxStore } from '../src/inbox/inbox-store';
 
 // System notifications for new Inbox items (Plan 6 Task 7, P6-R3, F28): only in the desktop
 // shell, only while its window is unfocused, only for items created after the app started, once
@@ -75,5 +76,51 @@ describe('desktopNotify', () => {
     made[1]!.n.onclick!();
     expect(focus).toHaveBeenCalledTimes(1);
     expect(opened).toEqual(['a', 'b']);
+  });
+});
+
+describe('startDesktopNotifications (review Minor 9)', () => {
+  const titles: string[] = [];
+  beforeEach(() => {
+    setLocale('tr');
+    titles.length = 0;
+    vi.stubGlobal('Notification', class {
+      onclick = null;
+      close() {}
+      constructor(title: string) {
+        titles.push(title);
+      }
+    });
+  });
+  afterEach(() => vi.unstubAllGlobals());
+
+  /** A store whose rises the test fires; its unread items and newest time are the test's. */
+  function fakeStore(newest: number, unread: InboxItem[][]) {
+    let rise: () => void = () => {};
+    const peeks = vi.fn(async () => unread.shift() ?? []);
+    const store = { onRise: (cb: () => void) => ((rise = cb), () => (rise = () => {})), peekUnread: peeks, newestAt: async () => newest } as unknown as InboxStore;
+    return { store, peeks, rise: async () => (rise(), await flush()) };
+  }
+  const flush = async () => {
+    for (let i = 0; i < 10; i++) await Promise.resolve();
+  };
+
+  it('on a rise while unfocused, items newer than the newest at start (server time) are notified, once; focused or outside the shell, none', async () => {
+    let focused = false;
+    const f = fakeStore(5000, [[item('old', 5000), item('new', 5001)], [item('new', 5001), item('next', 6000)], [item('later', 7000)]]);
+    const stop = startDesktopNotifications(f.store, { desktop: true, hasFocus: () => focused });
+    await f.rise();
+    expect(titles).toEqual(['Ali · Plan']);
+    await f.rise();
+    expect(titles).toHaveLength(2); // "new" again is not repeated; "next" is
+    focused = true;
+    await f.rise();
+    expect(titles).toHaveLength(2);
+    expect(f.peeks).toHaveBeenCalledTimes(2); // focused: not even read
+    stop();
+    const web = fakeStore(0, [[item('x', 1)]]);
+    startDesktopNotifications(web.store, { desktop: false, hasFocus: () => false });
+    await web.rise();
+    expect(web.peeks).not.toHaveBeenCalled();
   });
 });

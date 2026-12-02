@@ -1,5 +1,5 @@
 import { Archive, ArchiveRestore, Check, CircleDot } from 'lucide-react';
-import { useState, type KeyboardEvent, type ReactNode } from 'react';
+import { useEffect, useState, type KeyboardEvent, type ReactNode } from 'react';
 import { api, type InboxItem as Item } from '../api';
 import { useLocale, useT, type Locale } from '../i18n';
 import { Avatar } from '../ui/Avatar';
@@ -35,6 +35,8 @@ export function InboxItemRow({ item, now }: { item: Item; now: number }) {
   const [draft, setDraft] = useState('');
   const [sending, setSending] = useState(false);
   const [resolved, setResolved] = useState(item.resolved);
+  // A refreshed item (someone reopened or resolved the thread) wins over what this row last showed.
+  useEffect(() => setResolved(item.resolved), [item.resolved]);
   const actor = item.actor.name || m.inbox.someone;
   const lines = m.inbox.lines;
   // The sentence with the actor's name set apart (the strings hold the name inline).

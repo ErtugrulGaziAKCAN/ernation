@@ -367,6 +367,61 @@ describe('notifications', () => {
   });
 });
 
+describe('an edit tells the people it newly mentions (P6-R74)', () => {
+  const edit = (who: Who, page: string, t: string, c: string, content: unknown) => call(who, 'PUT', path(page, `/${t}/comments/${c}`), { comment: { body: content } });
+
+  it('adding a mention notifies that person once (with the thread); people mentioned before, a removed and re-added mention, and a no-op edit notify nobody', async () => {
+    const page = await pageFor([[ali, 'comment'], [bea, 'view'], [cem, 'view']]);
+    const t = await created(ali, page, { content: body(text('Plan '), mention(cem, 'Cem')) });
+    const c = t.comments[0]!.id;
+    const [b0, c0] = [await seqOf(bea), await seqOf(cem)];
+    expect((await edit(ali, page, t.id, c, body(text('Plan '), mention(cem, 'Cem'), text(' ve '), mention(bea, 'Bea')))).status).toBe(200);
+    expect(await noticesOf(bea, page)).toEqual([{ kind: 'mention', actor_id: ali.id, snippet: 'Plan Cem ve Bea', thread_id: t.id, comment_id: c }]);
+    expect([await seqOf(bea), await seqOf(cem)]).toEqual([b0 + 1, c0]);
+    expect((await noticesOf(cem, page)).map((n) => n.kind)).toEqual(['mention']);
+    // Bea read it; her mention removed, then added back: no second row.
+    await e.DB.prepare('UPDATE notifications SET read_at = 1 WHERE user_id = ?').bind(bea.id).run();
+    expect((await edit(ali, page, t.id, c, body(text('Plan '), mention(cem, 'Cem')))).status).toBe(200);
+    expect((await edit(ali, page, t.id, c, body(text('Plan yine '), mention(cem, 'Cem'), mention(bea, 'Bea')))).status).toBe(200);
+    expect((await noticesOf(bea, page)).length).toBe(1);
+    expect(await seqOf(bea)).toBe(b0 + 1);
+  });
+
+  it('the dedupe and the hourly budget apply; nobody without access, and nothing for a refused edit', async () => {
+    const page = await pageFor([[ali, 'comment'], [bea, 'view'], [cem, 'comment']]);
+    // Bea already has an unread mention on this page: an edit naming her adds nothing.
+    const first = await created(cem, page, { content: body(mention(bea, 'Bea')) });
+    expect((await noticesOf(bea, page)).length).toBe(1);
+    const t = await created(ali, page);
+    const c = t.comments[0]!.id;
+    expect((await edit(ali, page, t.id, c, body(mention(bea, 'Bea')))).status).toBe(200);
+    expect((await noticesOf(bea, page)).length).toBe(1);
+    // Someone who cannot see the page (dan) is never told.
+    expect((await edit(ali, page, t.id, c, body(mention(bea, 'Bea'), mention(dan, 'Dan')))).status).toBe(200);
+    expect(await noticesOf(dan, page)).toEqual([]);
+    // Another person's comment cannot be edited: nothing written.
+    const before = await count('SELECT COUNT(*) AS n FROM notifications WHERE page_id = ?', page);
+    expect((await edit(cem, page, t.id, c, body(mention(owner, 'Sahip')))).status).toBe(403);
+    expect(await count('SELECT COUNT(*) AS n FROM notifications WHERE page_id = ?', page)).toBe(before);
+    // The actor has used up the hour's budget (200 body mentions, assignments and shares): no row.
+    await e.DB.prepare('UPDATE notifications SET read_at = 1 WHERE user_id = ?').bind(bea.id).run();
+    const now = Date.now();
+    await e.DB.prepare(
+      `WITH RECURSIVE k(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM k WHERE i < 200)
+       INSERT INTO notifications (id, user_id, kind, page_id, actor_id, created_at, read_at)
+       SELECT lower(hex(randomblob(16))), ?1, 'share', ?2, ?3, ?4, ?4 FROM k`,
+    ).bind(owner.id, page, ali.id, now).run();
+    const t2 = await created(ali, page);
+    expect((await edit(ali, page, t2.id, t2.comments[0]!.id, body(mention(bea, 'Bea')))).status).toBe(200);
+    expect((await noticesOf(bea, page)).map((n) => n.comment_id)).toEqual([first.comments[0]!.id]);
+    // With the budget back, the next comment's edit naming her tells her (the budget was the reason).
+    await e.DB.prepare('DELETE FROM notifications WHERE actor_id = ? AND kind = ?').bind(ali.id, 'share').run();
+    const t3 = await created(ali, page);
+    expect((await edit(ali, page, t3.id, t3.comments[0]!.id, body(mention(bea, 'Bea')))).status).toBe(200);
+    expect((await noticesOf(bea, page)).map((n) => n.comment_id)).toEqual([first.comments[0]!.id, t3.comments[0]!.id]);
+  });
+});
+
 describe('the room is the only writer of threads (F2, fix round 1)', () => {
   /** The room document's client id, its next clock and its whole state. */
   const roomDoc = (page: string) =>

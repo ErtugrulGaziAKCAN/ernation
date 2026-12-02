@@ -57,6 +57,7 @@ export function startTreeSync(): () => void {
   const mine = createTreeSync({
     desktop,
     onInbox: (n) => inbox.onInboxSeq(n),
+    onMasking: () => inbox.onMasking(),
     fetchTree: async () => {
       try {
         return await api.tree();

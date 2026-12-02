@@ -564,8 +564,9 @@ export const api = {
     list: (view: InboxView, unreadOnly: boolean, cursor?: string | null) =>
       request<InboxPage>('GET', `/api/inbox?view=${view}&unread=${unreadOnly ? 1 : 0}${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ''}`),
     count: () => request<{ unread: number }>('GET', '/api/inbox/count').then((r) => r.unread),
-    read: (body: { ids: string[]; read: boolean } | { all: true; read: true }) => request<{ ok: true }>('POST', '/api/inbox/read', body),
-    archive: (body: { ids: string[]; archived: boolean } | { scope: 'read' | 'all'; archived: true }) => request<{ ok: true }>('POST', '/api/inbox/archive', body),
+    /** Both answer the caller's new Inbox sequence (`inbox`). */
+    read: (body: { ids: string[]; read: boolean } | { all: true; read: true }) => request<{ ok: true; inbox: number }>('POST', '/api/inbox/read', body),
+    archive: (body: { ids: string[]; archived: boolean } | { scope: 'read' | 'all'; archived: true }) => request<{ ok: true; inbox: number }>('POST', '/api/inbox/archive', body),
   },
   /**
    * The comment thread routes the Inbox uses (Plan 6 Task 3, `/api/pages/:id/threads`): a reply, a

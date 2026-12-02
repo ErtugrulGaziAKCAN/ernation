@@ -123,7 +123,7 @@ async function importCells(ctx: RowsCtx, by: Caller, dbId: string, input: unknow
   };
   const build = (db: DbCache, refs: Refs, locked: boolean) => ({ rows: cellRows(db, refs, columns, cells, ctx.computer.tz, locked, report), convert: cellValue });
   // `raw` only sizes the call: the rows are built from the cells once the database is read.
-  const r = await createRows(ctx, by, dbId, cells.map(() => ({})), { max: IMPORT_MAX_ROWS, count: true, maxLinked: IMPORT_MAX_LINKED_ROWS, build });
+  const r = await createRows(ctx, by, dbId, cells.map(() => ({})), { max: IMPORT_MAX_ROWS, count: true, maxLinked: IMPORT_MAX_LINKED_ROWS, build, quiet: true });
   if (!r.ok) return r;
   return ok(`{"created":${cells.length},"problems":${JSON.stringify(problems)}}`);
 }

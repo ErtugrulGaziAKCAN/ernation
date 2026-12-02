@@ -327,4 +327,22 @@ describe('the Inbox sequence and the desktop shell (Plan 6 Task 7, P6-R3)', () =
     expect(desktop.deps.fetchChanges).toHaveBeenCalledTimes(2);
     desktop.sync.stop();
   });
+
+  it('a trash, restore, move or access change and an own write tell onMasking; a title change does not (review I1)', async () => {
+    const answers: Changes[] = [];
+    const fetchChanges = vi.fn(async (since: number) => answers.shift() ?? noChanges(since));
+    let masked = 0;
+    const h = harness({ fetchChanges, fetchTree: vi.fn(async () => tree(10)), onMasking: () => masked++ });
+    h.sync.start();
+    await flush();
+    answers.push({ epoch: 'e1', seq: 11, more: false, changes: [{ seq: 11, page_id: 'p', kind: 'update' }] });
+    await vi.advanceTimersByTimeAsync(FOCUSED_MS);
+    expect(masked).toBe(0);
+    answers.push({ epoch: 'e1', seq: 12, more: false, changes: [{ seq: 12, page_id: 'p', kind: 'acl' }] });
+    await vi.advanceTimersByTimeAsync(FOCUSED_MS);
+    expect(masked).toBe(1);
+    await h.sync.refresh();
+    expect(masked).toBe(2);
+    h.sync.stop();
+  });
 });
