@@ -712,6 +712,8 @@ function valueByName(prop: PropertyDef, value: unknown, names: NamedValues): unk
       if (value === 'me') return value;
       const id = value.trim().toLowerCase();
       if (UUID.test(id)) return id;
+      // Without read_user_email no email names anyone: refused as a missing capability (no email → identity oracle).
+      if (!names.emailsAllowed && value.includes('@')) return stop(refuse(403, 'capability_missing', { capability: 'read_user_email' }));
       // Only people the reader may list (list-users' set): any other email answers as an unknown one.
       return names.emails.get(value.trim().toLowerCase()) ?? stop(refuse(400, 'invalid_filter', named(prop.name)));
     }
@@ -725,8 +727,11 @@ function valueByName(prop: PropertyDef, value: unknown, names: NamedValues): unk
   }
 }
 
-/** What an agent's filter values name, looked up in the query's read batch: emails and row addresses → ids. */
-type NamedValues = { emails: Map<string, string>; addresses: Map<string, string> };
+/**
+ * What an agent's filter values name, looked up in the query's read batch: emails and row addresses
+ * → ids. `emailsAllowed` false: a caller without `read_user_email` names no one by email (rereview-2 m12).
+ */
+type NamedValues = { emails: Map<string, string>; addresses: Map<string, string>; emailsAllowed: boolean };
 
 /** The strings of a filter's condition values (bounded by the filter's own limits). */
 function filterStrings(f: unknown, out: string[] = [], depth = 0): string[] {
@@ -742,7 +747,8 @@ function filterStrings(f: unknown, out: string[] = [], depth = 0): string[] {
  */
 function namedValueStatements(d1: D1Database, by: Caller, filter: unknown): { stmts: D1PreparedStatement[]; read: (res: D1Result[]) => NamedValues } {
   const strings = filterStrings(filter);
-  const emails = [...new Set(strings.filter((v) => v.includes('@')).map((v) => v.toLowerCase()))];
+  const emailsAllowed = by.emails !== false;
+  const emails = emailsAllowed ? [...new Set(strings.filter((v) => v.includes('@')).map((v) => v.toLowerCase()))] : [];
   const addresses = [...new Set(strings.flatMap((v) => addressOf(v) ?? []))];
   const stmts: D1PreparedStatement[] = [];
   if (emails.length) {
@@ -753,7 +759,7 @@ function namedValueStatements(d1: D1Database, by: Caller, filter: unknown): { st
     stmts,
     read: (res) => {
       let at = 0;
-      const out: NamedValues = { emails: new Map(), addresses: new Map() };
+      const out: NamedValues = { emails: new Map(), addresses: new Map(), emailsAllowed };
       if (emails.length) for (const u of (res[at++]?.results ?? []) as { id: string; email: string }[]) out.emails.set(u.email.toLowerCase(), u.id);
       if (addresses.length) for (const r of (res[at++]?.results ?? []) as AddressRow[]) out.addresses.set(r.a, r.id);
       return out;
@@ -1000,7 +1006,7 @@ async function matchQuery(ctx: RowsCtx, by: Caller, dbId: string, input: unknown
   // answer only names, unless the active accounts name them.
   const knownPeople = before && !agent ? [...emailsReadOf(store, before.rows.values()), ...vis.unnamed(personIdsOf(before.schema, before.rows.values()))] : [];
   // An agent's filter values (emails, row addresses) are looked up in the same batch.
-  const named = paging.byName ? namedValueStatements(ctx.d1, by, input.filter) : { stmts: [], read: () => ({ emails: new Map(), addresses: new Map() }) };
+  const named = paging.byName ? namedValueStatements(ctx.d1, by, input.filter) : { stmts: [], read: () => ({ emails: new Map(), addresses: new Map(), emailsAllowed: by.emails !== false }) };
   // A linked block's view set (the Worker checked the link belongs to this database and the reader sees its host).
   const linkStmt = paging.link ? [ctx.d1.prepare('SELECT views FROM linked_views WHERE id = ?1 AND database_id = ?2 AND deleted_at IS NULL').bind(paging.link, dbId)] : [];
   // An agent reads emails only of the people it may list (P4-R65): that set rides in the batch too.

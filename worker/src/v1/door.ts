@@ -41,6 +41,7 @@ export const v1Door: MiddlewareHandler<AppEnv> = async (c, next) => {
   // A token row without a public id (none exist: 0003 came before any token) cannot be named as Notion's bot user.
   if (!user || !user.connection) fail(401, 'session_required');
   if (user.status === 'pending') fail(403, 'account_pending');
+  if (c.env.AUTH_PROOF) c.env.AUTH_PROOF.proven = true; // the rate limit may trust this token now
   c.set('user', user);
   c.set('lang', (c.req.header('accept-language') ?? '').trim().toLowerCase().startsWith('en') ? 'en' : 'tr');
   await next();

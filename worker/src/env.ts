@@ -35,6 +35,12 @@ export interface Env {
    * OAuth connection on /v1, /api and /mcp; web sessions are not limited (spec §7, P7-R34).
    */
   API_LIMIT: RateLimit;
+  /**
+   * Set per request by the rate limit (rate-limit.ts): whoever authenticates the request's
+   * credential (requireUser, the /v1 door, /mcp) sets `proven`, and only then does the limiter
+   * count the credential as one that proves someone (review m1). Not a binding.
+   */
+  AUTH_PROOF?: { proven: boolean };
 }
 
 /** `lang` is set by the /v1 door from Accept-Language (Notion-shaped labels such as an inaccessible page's). */

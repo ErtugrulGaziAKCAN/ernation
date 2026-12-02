@@ -520,13 +520,23 @@ function peopleFor(refs: Refs, current: unknown): { id: string; name: string; em
   return kept.length ? [...refs.accounts, ...kept.map((id) => ({ id, name: '', email: id }))] : refs.accounts;
 }
 
-/** An agent's values (MCP); a date with Z or an offset is kept in the workspace's zone `tz` (P5-R75). */
+/** A person named by email in an agent's people value (anything but an id, a `{ id }` or empty). */
+const namesByEmail = (raw: unknown): boolean =>
+  (Array.isArray(raw) ? raw : [raw]).some((x) => typeof x === 'string' && x.includes('@') && !UUID.test(x.trim().toLowerCase()));
+
+/**
+ * An agent's values (MCP); a date with Z or an offset is kept in the workspace's zone `tz` (P5-R75).
+ * A caller without `read_user_email` (`by.emails === false`) may not name a person by email: 403
+ * `capability_missing {read_user_email}`, as any missing capability (rereview-2 m12).
+ */
 const agentValue =
-  (origin: string, tz: string): Convert =>
-  (prop, raw, refs, current) =>
-    fromAgentValue(prop, prop.type === 'relation' ? withAddresses(raw, refs.addresses) : raw, {
+  (origin: string, tz: string, by: Caller): Convert =>
+  (prop, raw, refs, current) => {
+    if (by.emails === false && prop.type === 'people' && namesByEmail(raw)) stop(refuse(403, 'capability_missing', { capability: 'read_user_email' }));
+    return fromAgentValue(prop, prop.type === 'relation' ? withAddresses(raw, refs.addresses) : raw, {
       newId: randomId, users: prop.type === 'people' ? peopleFor(refs, current) : refs.accounts, optionsByName: new Map(), titles: new Map(), origin, tz,
     });
+  };
 
 /**
  * Writes `input` (property id → value; 'title' writes the page title) over `values` of a row of
@@ -813,7 +823,7 @@ export function createRows(
     const refs = refsOf(res);
     if (opts.agent) learnAccounts(ctx, refs);
     if (opts.form) inputs.splice(0, inputs.length, opts.form.row(db, refs, access.r));
-    let convert: Convert = opts.agent ? agentValue(opts.agent.origin, ctx.computer.tz) : storedValue;
+    let convert: Convert = opts.agent ? agentValue(opts.agent.origin, ctx.computer.tz, by) : storedValue;
     if (opts.build) {
       const built = opts.build(db, refs, !!access.locked);
       inputs.splice(0, inputs.length, ...built.rows);
@@ -1054,7 +1064,7 @@ export function writeValues(
     const draft = new SchemaDraft(db);
     const relations: { prop: PropertyDef; before: string[]; after: string[] }[] = [];
     const input = agent ? idKeyed(db.schema, raw) : raw;
-    const applied = applyValues(draft, row, input, refs, relations, agent ? agentValue(agent.origin, ctx.computer.tz) : storedValue);
+    const applied = applyValues(draft, row, input, refs, relations, agent ? agentValue(agent.origin, ctx.computer.tz, by) : storedValue);
     const now = Date.now();
     const txn: Txn = { by, now, guard: WRITE_GUARD, subject: rowId, staged: new Map(), schemas: new Map(), uid: new Map() };
     const valuesChanged = JSON.stringify(applied.values) !== JSON.stringify(row.values);
