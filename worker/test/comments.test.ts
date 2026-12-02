@@ -242,6 +242,78 @@ describe('a room just loaded from storage (Plan 6 Task 4)', () => {
   });
 });
 
+describe('table cells take text comments (F42; Plan 6 Task 4 I2)', () => {
+  it('a selection inside one cell is placed on that cell, anchored to the table; one spanning two cells is refused', async () => {
+    const page = await pageFor([[ali, 'comment'], [owner, 'full']]);
+    const cell = (t: string) => ({ type: 'tableCell', props: { backgroundColor: 'default', textColor: 'default', textAlignment: 'left', colspan: 1, rowspan: 1 }, content: [{ type: 'text', text: t, styles: {} }] });
+    const table = {
+      id: crypto.randomUUID(), type: 'table', props: { textColor: 'default' }, children: [],
+      content: { type: 'tableContent', columnWidths: [null, null], rows: [{ cells: [cell('Bütçe kalemi'), cell('Tutar')] }] },
+    } as unknown as Block;
+    expect((await send('PUT', `/api/pages/${page}/content`, owner, { mode: 'replace', blocks: [para('Önce'), table] })).status).toBe(200);
+    const rels = await runInDurableObject(roomOf(page), (inst: PageRoom) => {
+      const texts = textsOf(inst.document);
+      const rel = (t: Y.XmlText, i: number) => JSON.parse(JSON.stringify(Y.createRelativePositionFromTypeIndex(t, i)));
+      // [0] is the paragraph's text, [1] and [2] the two cells'.
+      return { cellA: [rel(texts[1]!, 0), rel(texts[1]!, 5)], across: [rel(texts[1]!, 2), rel(texts[2]!, 2)] };
+    });
+    const t = await created(ali, page, { metadata: { anchor: 'text', quote: '' } });
+    const across = await call(ali, 'POST', path(page, `/${t.id}/addToDocument`), { selection: { yjs: { anchor: rels.across[0], head: rels.across[1] } } });
+    expect(across).toMatchObject({ status: 400, body: { code: 'comment_range_invalid' } });
+    const res = await call(ali, 'POST', path(page, `/${t.id}/addToDocument`), { selection: { yjs: { anchor: rels.cellA[0], head: rels.cellA[1] } } });
+    expect(res.status, JSON.stringify(res.body)).toBe(200);
+    expect(res.body.metadata).toEqual({ anchor: 'text', quote: 'Bütçe' });
+    const [row] = await rowsOf('SELECT quote, block_id FROM comment_threads WHERE id = ?', t.id);
+    expect(row).toEqual({ quote: 'Bütçe', block_id: table.id });
+    const delta = await runInDurableObject(roomOf(page), (inst: PageRoom) => textsOf(inst.document)[1]!.toDelta());
+    expect(delta).toEqual([{ insert: 'Bütçe', attributes: { [commentMarkKey(t.id)]: { orphan: false, threadId: t.id } } }, { insert: ' kalemi' }]);
+  });
+});
+
+describe('the comment mark follows the thread (Plan 6 Task 4, I4)', () => {
+  it('resolve marks the text orphaned and re-open unmarks it, in the thread\'s own transaction; a soft-deleted thread is orphaned too', async () => {
+    const page = await pageFor([[ali, 'comment'], [owner, 'full']]);
+    expect((await send('PUT', `/api/pages/${page}/content`, owner, { mode: 'replace', blocks: [para('Çözülecek metin burada')] })).status).toBe(200);
+    const sel = await runInDurableObject(roomOf(page), (inst: PageRoom) => {
+      const t = textsOf(inst.document)[0]!;
+      const rel = (i: number) => JSON.parse(JSON.stringify(Y.createRelativePositionFromTypeIndex(t, i)));
+      return { anchor: rel(0), head: rel(9) };
+    });
+    const t = await created(ali, page, { metadata: { anchor: 'text', quote: '' } });
+    expect((await call(ali, 'POST', path(page, `/${t.id}/addToDocument`), { selection: { yjs: sel } })).status).toBe(200);
+    const marks = () =>
+      runInDurableObject(roomOf(page), (inst: PageRoom) => {
+        const delta = textsOf(inst.document)[0]!.toDelta() as { insert: string; attributes?: Record<string, unknown> }[];
+        // One body change per thread op: what a watcher's update would carry.
+        return { delta, text: delta.map((d) => d.insert).join('') };
+      });
+    const mark = (orphan: boolean) => [{ insert: 'Çözülecek', attributes: { [commentMarkKey(t.id, orphan)]: { orphan, threadId: t.id } } }, { insert: ' metin burada' }];
+    expect((await marks()).delta).toEqual(mark(false));
+    // An editor watching the room gets the resolve as one update holding both the body's mark and the map.
+    const client = await connectRoom(page, { cookie: owner.cookie });
+    await client.synced;
+    let updates = 0;
+    client.doc.on('update', () => updates++);
+    expect((await call(ali, 'POST', path(page, `/${t.id}/resolve`))).status).toBe(200);
+    expect((await marks()).delta).toEqual(mark(true));
+    await until(() => JSON.stringify(textsOf(client.doc)[0]!.toDelta()) === JSON.stringify(mark(true)), 3000, 'the orphaned mark in the editor');
+    expect(updates).toBe(1);
+    expect(((client.doc.getMap(THREADS_MAP).get(t.id) as Y.Map<unknown>).get('resolved'))).toBe(true);
+    expect((await call(ali, 'POST', path(page, `/${t.id}/unresolve`))).status).toBe(200);
+    expect((await marks()).delta).toEqual(mark(false));
+    // A reply changes no mark.
+    expect((await reply(ali, page, t.id)).status).toBe(200);
+    expect((await marks()).delta).toEqual(mark(false));
+    // The last comment deleted softly: the thread is deleted, its text orphaned.
+    const first = t.comments[0]!.id;
+    const second = ((await mapOf(page))[t.id] as { comments: { id: string }[] }).comments[1]!.id;
+    expect((await call(owner, 'DELETE', path(page, `/${t.id}/comments/${second}?soft=true`))).status).toBe(200);
+    expect((await call(owner, 'DELETE', path(page, `/${t.id}/comments/${first}?soft=true`))).status).toBe(200);
+    expect((await marks()).delta).toEqual(mark(true));
+    client.close();
+  });
+});
+
 describe('rights (BlockNote DefaultThreadStoreAuth, editor = edit_content)', () => {
   it('a viewer cannot comment (403); a commenter replies, reacts and resolves but cannot delete the thread; an edit_content user can', async () => {
     const page = await pageFor([[ali, 'comment'], [bea, 'comment'], [cem, 'view'], [dan, 'edit_content']]);
@@ -776,6 +848,9 @@ describe('where comments may go', () => {
       const t = await created(dan, page);
       expect(await reply(ali, page, t.id), column).toMatchObject({ status: 403, body: { code: 'forbidden' } });
       expect((await reply(dan, page, t.id)).status, column).toBe(200);
+      // The page detail says so, so the editor hides the comment controls from ali (Plan 6 Task 4, I3).
+      const detail = (await call(ali, 'GET', `/api/pages/${page}`)).body.page as { template: boolean; under_template: boolean };
+      expect([detail.template, detail.under_template], column).toEqual([column === 'template', column === 'under_template']);
     }
   });
 

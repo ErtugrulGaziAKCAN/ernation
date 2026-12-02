@@ -73,13 +73,17 @@ describe('threads in Yjs: BlockNote 0.57.0 golden shapes', () => {
       },
     });
     const threadId = 'd3f9e5c4-6b78-4a90-9c23-456789abcdef';
-    const mark = schema.marks[CommentMark.name]!.create({ orphan: false, threadId });
-    const pm = schema.node('doc', null, [schema.node('paragraph', null, [schema.text('yorumlu metin', [mark])])]);
-    const frag = new Y.Doc().getXmlFragment('prosemirror');
-    prosemirrorToYXmlFragment(pm, frag);
-    const text = (frag.get(0) as Y.XmlElement).get(0) as Y.XmlText;
-    const [run] = text.toDelta() as { insert: string; attributes: Record<string, unknown> }[];
-    expect(Object.keys(run!.attributes)).toEqual([commentMarkKey(threadId)]);
-    expect(run!.attributes[commentMarkKey(threadId)]).toEqual({ orphan: false, threadId });
+    // Open, and orphaned (a resolved or deleted thread: the room sets it itself, Plan 6 Task 4 I4).
+    for (const orphan of [false, true]) {
+      const mark = schema.marks[CommentMark.name]!.create({ orphan, threadId });
+      const pm = schema.node('doc', null, [schema.node('paragraph', null, [schema.text('yorumlu metin', [mark])])]);
+      const frag = new Y.Doc().getXmlFragment('prosemirror');
+      prosemirrorToYXmlFragment(pm, frag);
+      const text = (frag.get(0) as Y.XmlElement).get(0) as Y.XmlText;
+      const [run] = text.toDelta() as { insert: string; attributes: Record<string, unknown> }[];
+      expect(Object.keys(run!.attributes)).toEqual([commentMarkKey(threadId, orphan)]);
+      expect(run!.attributes[commentMarkKey(threadId, orphan)]).toEqual({ orphan, threadId });
+    }
+    expect(commentMarkKey(threadId, true)).not.toBe(commentMarkKey(threadId));
   });
 });

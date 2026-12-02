@@ -108,16 +108,20 @@ export function yToThread(m: Y.Map<unknown>): ThreadData {
   return t;
 }
 
-/** The comment mark's attributes for thread `threadId` (BlockNote's CommentMark: orphan, then threadId). */
-export const COMMENT_MARK_ATTRS = (threadId: string) => ({ orphan: false, threadId });
+/**
+ * The comment mark's attributes for thread `threadId` (BlockNote's CommentMark: orphan, then
+ * threadId). `orphan`: the thread is resolved or deleted (BlockNote draws no highlight), which the
+ * room sets itself so no editor rewrites the body to say so (Plan 6 Task 4, I4).
+ */
+export const COMMENT_MARK_ATTRS = (threadId: string, orphan = false) => ({ orphan, threadId });
 
 /**
  * The formatting key y-prosemirror stores the comment mark of thread `threadId` under: the mark
  * may overlap others (`excludes: ''`), so its name carries the hash of the mark's JSON
  * (`comment--` + hashOfJSON({ type, attrs })).
  */
-export function commentMarkKey(threadId: string): string {
-  const digest = sha256.digest(buf.encodeAny({ type: 'comment', attrs: COMMENT_MARK_ATTRS(threadId) }));
+export function commentMarkKey(threadId: string, orphan = false): string {
+  const digest = sha256.digest(buf.encodeAny({ type: 'comment', attrs: COMMENT_MARK_ATTRS(threadId, orphan) }));
   // y-prosemirror's _convolute: fold the digest into 6 bytes.
   for (let i = 6; i < digest.length; i++) digest[i % 6] = digest[i % 6]! ^ digest[i]!;
   return `comment--${buf.toBase64(digest.slice(0, 6))}`;

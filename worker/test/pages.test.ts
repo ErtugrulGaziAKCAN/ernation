@@ -624,7 +624,7 @@ describe('page options (Plan 3 Task 5)', () => {
     const d = r.body.page as Detail;
     expect(d).toEqual({
       ...page, level: 'full', cover: 'gradient:2', locked: true, font: 'default', small_text: false, full_width: false,
-      comments_top: 'show', comments_inline: 'margin', edited_at: expect.any(Number), edited_by: alice.id, trashed_at: null, template: false,
+      comments_top: 'show', comments_inline: 'margin', edited_at: expect.any(Number), edited_by: alice.id, trashed_at: null, template: false, under_template: false,
     });
     // edited_at is the body's own edit time: a page whose body was never edited shows its creation.
     const created = await env.DB.prepare('SELECT created_at FROM pages WHERE id = ?').bind(page.id).first<{ created_at: number }>();

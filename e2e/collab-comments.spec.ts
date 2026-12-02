@@ -1,5 +1,5 @@
 import { expect, test, type BrowserContext, type Page } from '@playwright/test';
-import { apiIn, createWatch, MEMBER, OWNER, signInViaUi } from './helpers';
+import { apiIn, createWatch, MEMBER, OWNER, signInViaUi, uploadIn } from './helpers';
 
 // Plan 6 Task 4: comments in the editor, in two browsers (owner and member; a guest joins for
 // the author's name). Text comments from the selection toolbar's "Yorum" and ⌘⇧M (only inside
@@ -37,22 +37,34 @@ const floatingThread = (page: Page) => page.getByTestId('comment-thread').first(
 const blockOf = (page: Page, text: string) =>
   bodyOf(page).locator('.bn-block-outer', { has: page.locator(`> .bn-block > .bn-block-content:has-text("${text}"), > .bn-block > .react-renderer > .bn-block-content:has-text("${text}")`) });
 
-/** Records the close code of every WebSocket of the page (the room closes a socket that writes threads with 4400). */
+/**
+ * Records the close code of every WebSocket of the page (the room closes a socket that writes
+ * threads with 4400) and counts the document updates the page sends (y-protocols: a sync message,
+ * 0, of kind update, 2), to see that a thread change makes no editor write the body (I4).
+ */
 async function recordCloses(page: Page) {
   await page.addInitScript(() => {
-    const codes: number[] = [];
-    (window as unknown as { __wsCloses: number[] }).__wsCloses = codes;
+    const w = window as unknown as { __wsCloses: number[]; __wsUpdates: number };
+    w.__wsCloses = [];
+    w.__wsUpdates = 0;
     const Base = window.WebSocket;
     class Recording extends Base {
       constructor(url: string | URL, protocols?: string | string[]) {
         super(url, protocols);
-        super.addEventListener('close', (e) => codes.push((e as CloseEvent).code));
+        super.addEventListener('close', (e) => w.__wsCloses.push((e as CloseEvent).code));
+      }
+      override send(data: string | ArrayBufferLike | Blob | ArrayBufferView) {
+        const bytes = data instanceof ArrayBuffer ? new Uint8Array(data) : ArrayBuffer.isView(data) ? new Uint8Array(data.buffer, data.byteOffset, data.byteLength) : null;
+        if (bytes && bytes[0] === 0 && bytes[1] === 2) w.__wsUpdates++;
+        super.send(data);
       }
     }
     window.WebSocket = Recording as typeof WebSocket;
   });
 }
 const closes = (page: Page) => page.evaluate(() => (window as unknown as { __wsCloses?: number[] }).__wsCloses ?? []);
+const bodyUpdates = (page: Page) => page.evaluate(() => (window as unknown as { __wsUpdates?: number }).__wsUpdates ?? 0);
+const live = (page: Page) => page.getByTestId('comment-live');
 
 async function newPage(title: string, parent = ts): Promise<string> {
   return (await apiIn<{ page: { id: string } }>(owner, 'POST', '/api/pages', { parent: { kind: 'teamspace', id: parent }, title })).page.id;
@@ -227,11 +239,14 @@ test('reply, react 👍, resolve; re-open from the thread menu', async () => {
   await picker.locator('[frimousse-emoji], [data-frimousse-emoji], button', { hasText: '👍' }).first().click();
   await expect(ownerComment.locator('.bn-comment-reaction', { hasText: '👍' })).toContainText('1');
   await expect.poll(async () => (await threadOf(owner, main, first)).comments[0]!.reactions.map((r) => r.emoji.replace('\uFE0F', ''))).toEqual(['👍']);
-  // Resolve: the text is no longer drawn as commented, and the thread stays open, resolved.
+  // Resolve: the text is no longer drawn as commented, and the thread stays open, resolved. The
+  // room orphans the mark itself (I4): the owner's editor, which did nothing, sends no body update.
+  const before = await bodyUpdates(owner);
   await ownerComment.hover();
   await ownerComment.getByRole('button', { name: 'Çöz' }).click();
   await expect(marked(member, 'notları')).toHaveCount(0);
   await expect(marked(owner, 'notları')).toHaveCount(0);
+  await expect(live(member)).toContainText(`${MEMBER.name} çözdü`);
   const resolved = member.locator(`[data-testid="comment-thread"][data-thread-id="${first}"]`);
   await expect(resolved).toHaveAttribute('data-resolved', 'true');
   await expect(resolved).toContainText(`${MEMBER.name} çözdü`);
@@ -242,7 +257,36 @@ test('reply, react 👍, resolve; re-open from the thread menu', async () => {
   await expect(marked(member, 'notları')).toBeVisible();
   await expect(marked(owner, 'notları')).toBeVisible();
   expect((await threadOf(owner, main, first)).resolved).toBe(false);
+  await owner.waitForTimeout(1_000);
+  expect(await bodyUpdates(owner), 'the owner wrote nothing for the resolve and the re-open').toBe(before);
   await member.keyboard.press('Escape');
+});
+
+test('deleting a reply asks in the app\'s window; focus stays in the thread and the deletion is announced', async () => {
+  // By its thread (the member's cursor may sit inside the word and split it).
+  await bodyOf(owner).locator(`.bn-thread-mark[data-bn-thread-id="${first}"]`).first().click();
+  const thread = floatingThread(owner);
+  const reply = thread.locator('.bn-thread-comment', { hasText: 'Tamam, yarın bakarım' });
+  const remove = async () => {
+    // The actions show on hover: a fresh pointer entry (the confirm window took the pointer last time).
+    await thread.locator('.bn-thread-comment').first().hover();
+    await reply.hover();
+    await reply.getByRole('button', { name: 'Diğer işlemler' }).click();
+    await owner.getByRole('menuitem', { name: 'Sil', exact: true }).click();
+  };
+  await remove();
+  const confirm = owner.getByRole('dialog', { name: 'Bu yorum silinsin mi?' });
+  await expect(confirm).toBeVisible();
+  await confirm.getByRole('button', { name: 'Vazgeç' }).click();
+  await expect(confirm).toHaveCount(0);
+  await expect(reply).toBeVisible();
+  await remove();
+  await confirm.getByRole('button', { name: 'Sil', exact: true }).click();
+  await expect(reply).toHaveCount(0);
+  await expect(live(owner)).toContainText('Yorum silindi');
+  await expect.poll(() => thread.evaluate((el) => el.contains(document.activeElement))).toBe(true);
+  expect((await threadOf(owner, main, first)).comments.map((c) => c.id)).toHaveLength(1);
+  await owner.keyboard.press('Escape');
 });
 
 test('@ in a comment lists people; the sent comment shows the mention chip', async () => {
@@ -386,7 +430,8 @@ let commentPage = '';
 
 test('a commenter (comment level) comments but cannot type in the page', async () => {
   commentPage = await newPage('Yorum izni', closedTs);
-  await write(commentPage, ['Yorumcunun satırı burada.', 'Diğer satır.'].join('\n\n'));
+  const picture = await uploadIn(owner, commentPage, 'kroki.png', 'image/png', PNG);
+  await write(commentPage, ['Yorumcunun satırı burada.', 'Diğer satır.', `<image src="${picture}" name="kroki.png" width="200"/>`].join('\n\n'));
   await apiIn(owner, 'PUT', `/api/pages/${commentPage}/share`, { principal: `u:${memberId}`, level: 'comment' });
   await open(member, commentPage);
   await expect(bodyOf(member)).toHaveAttribute('contenteditable', 'false');
@@ -404,6 +449,34 @@ test('a commenter (comment level) comments but cannot type in the page', async (
   await member.keyboard.type('yazı');
   await expect(bodyOf(owner)).not.toContainText('yazı');
   await expect(bodyOf(member)).not.toContainText('yazı');
+});
+
+test('a commenter comments on an image block with the keyboard alone (badge 1); a text block offers "Yorum" on hover', async () => {
+  await open(member, commentPage);
+  // Hovering a text block shows its "Yorum" (no block menu on a page the reader cannot edit).
+  await blockOf(member, 'Diğer satır').locator('.bn-block-content').hover();
+  await expect(member.getByRole('button', { name: 'Yorum: Metin' })).toBeVisible();
+  // Keyboard only from the text on: Tab reaches the image's "Yorum", which opens the composer.
+  await blockOf(member, 'Diğer satır').locator('.bn-inline-content').click();
+  await member.mouse.move(2, 2);
+  const button = member.getByRole('button', { name: 'Yorum: Görsel' });
+  for (let i = 0; i < 40 && !(await button.evaluate((el) => el === document.activeElement)); i++) await member.keyboard.press('Tab');
+  await expect(button).toBeFocused();
+  await expect(button).toBeVisible();
+  await member.keyboard.press('Enter');
+  const popover = member.getByTestId('block-comment-popover');
+  await expect(popover.getByTestId('block-comment-composer').locator('[contenteditable="true"]')).toBeFocused();
+  await member.keyboard.type('Krokideki ölçü yanlış');
+  await member.keyboard.press('Enter');
+  // Posted: the badge says 1, focus stays in the popover (the new thread's reply box), and it is announced.
+  const badge = member.getByTestId('block-comment-badge');
+  await expect(badge).toHaveText('1');
+  await expect(badge).toHaveAccessibleName('1 yorum: Görsel');
+  await expect(popover.getByTestId('comment-thread')).toContainText('Krokideki ölçü yanlış');
+  await expect.poll(() => popover.evaluate((el) => el.contains(document.activeElement))).toBe(true);
+  await expect(live(member)).toContainText('Yorum gönderildi');
+  await member.keyboard.press('Escape');
+  await expect(owner.getByTestId('block-comment-badge')).toHaveText('1');
 });
 
 test('a viewer sees threads and no composer or "Yorum" button', async () => {
@@ -426,6 +499,35 @@ test('a viewer sees threads and no composer or "Yorum" button', async () => {
   await member.waitForTimeout(300);
   await expect(member.locator('.bn-side-menu .ern-side-handle')).toHaveCount(0);
   await expect(member.getByRole('button', { name: 'Yorum', exact: true })).toHaveCount(0);
+});
+
+test('a word in a table cell takes a text comment, anchored to the table (F42)', async () => {
+  const id = await newPage('Tablolu sayfa');
+  await write(id, ['Bütçe tablosu:', '| Kalem | Tutar |', '| --- | --- |', '| Kira gideri | 1200 |'].join('\n'));
+  await open(owner, id);
+  await open(member, id);
+  const cell = bodyOf(owner).locator('.bn-block-content[data-content-type="table"] td, .bn-block-content[data-content-type="table"] th', { hasText: 'Kira gideri' }).first();
+  await cell.click();
+  await cell.evaluate((el) => {
+    const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
+    for (let n = walker.nextNode(); n; n = walker.nextNode()) {
+      const i = n.textContent!.indexOf('gideri');
+      if (i < 0) continue;
+      const r = document.createRange();
+      r.setStart(n, i);
+      r.setEnd(n, i + 'gideri'.length);
+      getSelection()!.removeAllRanges();
+      getSelection()!.addRange(r);
+      return;
+    }
+  });
+  await expect.poll(() => owner.evaluate(() => getSelection()?.toString())).toBe('gideri');
+  await toolbar(owner).getByRole('button', { name: 'Yorum', exact: true }).click();
+  await sendComment(owner, 'Kira artacak');
+  await expect(marked(owner, 'gideri')).toBeVisible();
+  await expect(marked(member, 'gideri')).toBeVisible({ timeout: 2_000 });
+  const t = await threadOf(owner, id, await threadIdOf(owner, 'gideri'));
+  expect(t.quote).toBe('gideri');
 });
 
 test('"Tepki ekle" on a selection shows a 👍 chip; the other browser\'s click makes it 2', async () => {

@@ -7,7 +7,6 @@ import './editor.css';
 import { SideMenuExtension } from '@blocknote/core/extensions';
 import type { CollaborationUser } from '@blocknote/core/yjs';
 import { BlockNoteView } from '@blocknote/mantine';
-import { CommentsExtension } from '@blocknote/core/comments';
 import {
   ComponentsContext,
   EmojiPickerController,
@@ -23,9 +22,12 @@ import { api, type PageDetail, type TreePage } from '../api';
 import { bodyCommentTarget, selectBlockText, startTextComment } from '../comments/anchors';
 import { BlockComments, type BlockCommentsOpen } from '../comments/BlockComments';
 import { commentComponents } from '../comments/CommentEditor';
-import { CommentThread, TextComposer } from '../comments/CommentThread';
+import { CommentThread, focusAfterDelete, TextComposer } from '../comments/CommentThread';
 import { ReactionChips } from '../comments/ReactionChips';
-import { commentRole, ErnThreadStore, ErnThreadStoreAuth, makeResolveUsers } from '../comments/thread-store';
+import { ErnThreadStore, ErnThreadStoreAuth, makeResolveUsers, pageCommentRole } from '../comments/thread-store';
+import { CommentFeedback, confirmDelete } from '../comments/feedback';
+import { CommentsExtension } from '@blocknote/core/comments';
+import type { ThreadMeta } from '@ernation/shared';
 import '../comments/comments.css';
 import { useLocale, useT } from '../i18n';
 import { currentUser } from '../me';
@@ -155,11 +157,6 @@ export default function PageEditor({ page, detail, editable }: { page: TreePage;
   return <LiveEditor key={page.id} room={room} pageId={page.id} editable={editable} detail={detail} />;
 }
 
-/** Whether this reader may comment on the page now: `comment` and up (`edit` on a template), a live page with a body, a room that did not end. Locked pages take comments (Notion). */
-function commentsAllowed(detail: PageDetail, ended: boolean): boolean {
-  return commentRole(detail.level, !!detail.template) !== 'view' && detail.trashed_at === null && detail.kind !== 'database' && !ended;
-}
-
 function LiveEditor({ room, pageId, editable, detail }: { room: Room; pageId: string; editable: boolean; detail: PageDetail }) {
   const m = useT();
   const locale = useLocale();
@@ -174,13 +171,27 @@ function LiveEditor({ room, pageId, editable, detail }: { room: Room; pageId: st
   const me = currentUser();
   const history = useMemo(() => createHistoryStorage(pageId, { live: room.doc }), [pageId, room]);
   // The comment threads (Plan 6 Task 4): the editor is made again only when this reader's comment right changes.
-  const role = commentRole(detail.level, !!detail.template);
-  const threadStore = useMemo(
-    () => new ErnThreadStore(pageId, room.threads, new ErnThreadStoreAuth(me?.id ?? '', role), api.threads),
-    [pageId, room, me?.id, role],
-  );
+  // P6-R68: on a template or a page under one only `edit` comments; a trashed page takes none.
+  const role = pageCommentRole(detail);
+  const created = useRef<AnyEditor | null>(null);
+  const threadStore = useMemo(() => {
+    let store: ErnThreadStore | null = null;
+    const onDeleted = (threadId: string, commentId: string | null, meta: ThreadMeta | null) =>
+      store && focusAfterDelete(store, () => created.current?.focus())(threadId, commentId, meta);
+    // The confirm window takes the pointer, which dismisses BlockNote's floating thread: the thread
+    // that was open is open again once the question is answered (focus then goes back into it).
+    const confirm = async (question: string) => {
+      const ext = created.current?.getExtension(CommentsExtension);
+      const open = ext?.store.state.selectedThreadId;
+      const yes = await confirmDelete(question);
+      if (open && ext && store?.getThreads().has(open)) ext.selectThread(open, false);
+      return yes;
+    };
+    store = new ErnThreadStore(pageId, room.threads, new ErnThreadStoreAuth(me?.id ?? '', role), api.threads, { onDeleted, confirm });
+    return store;
+  }, [pageId, room, me?.id, role]);
   const resolveUsers = useMemo(() => makeResolveUsers(() => threadStore.getThreads(), peopleList), [threadStore]);
-  const canComment = commentsAllowed(detail, !!state.room.ended);
+  const canComment = pageCommentRole(detail, !!state.room.ended) !== 'view';
   const canCommentNow = useRef(canComment);
   canCommentNow.current = canComment;
   // Block comments' popover (BlockComments.tsx): the block whose threads are open, or that takes a new one.
@@ -188,7 +199,6 @@ function LiveEditor({ room, pageId, editable, detail }: { room: Room; pageId: st
   // A file dropped or pasted into the page: BlockNote makes its block and drops a failed upload's
   // error, so the hook says it (the server code's text) and takes the empty block away. The file
   // panel reports its own uploads (`panelUploads`).
-  const created = useRef<AnyEditor | null>(null);
   const upload = useCallback(
     async (file: File, blockId?: string) => {
       try {
@@ -263,7 +273,6 @@ function LiveEditor({ room, pageId, editable, detail }: { room: Room; pageId: st
     return () => void setEditorHost(ed, null);
   }, [editor, pageId]);
 
-  useKeepResolvedThreadOpen(editor as unknown as AnyEditor, threadStore);
 
   useBlockAnchor(editor as unknown as AnyEditor, synced);
 
@@ -329,6 +338,7 @@ function LiveEditor({ room, pageId, editable, detail }: { room: Room; pageId: st
             <BlockComments editor={editor as unknown as AnyEditor} body={body} open={blockComments} onOpen={setBlockComments} />
             <ReactionChips editor={editor as unknown as AnyEditor} body={body} />
           </ComponentsContext.Provider>
+          <CommentFeedback />
         </BlockNoteView>
         <EditorPopups editor={editor as unknown as AnyEditor} pageId={pageId} popup={popup} onClose={closePopup} />
         <ConversionStatus />
@@ -338,42 +348,6 @@ function LiveEditor({ room, pageId, editable, detail }: { room: Room; pageId: st
       <BlockPresence marks={marks} />
     </div>
   );
-}
-
-/**
- * Resolving the thread open beside its text keeps it open, now resolved (its "Yeniden aç" at hand):
- * BlockNote deselects a thread whose text stops being commented, and a resolved thread's text is
- * not. Only the thread that was open and unresolved is selected again; closing a resolved thread
- * closes it.
- */
-function useKeepResolvedThreadOpen(editor: AnyEditor, store: ErnThreadStore) {
-  useEffect(() => {
-    const ext = editor.getExtension(CommentsExtension);
-    if (!ext) return;
-    let open: { id: string; resolved: boolean } | null = null;
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    const off = ext.store.subscribe(() => {
-      const id = ext.store.state.selectedThreadId;
-      if (id) {
-        if (open?.id !== id) open = { id, resolved: store.getThreads().get(id)?.resolved ?? false };
-        return;
-      }
-      const was = open;
-      open = null;
-      const now = was ? store.getThreads().get(was.id) : undefined;
-      if (was && !was.resolved && now?.resolved && !now.deletedAt) {
-        clearTimeout(timer);
-        timer = setTimeout(() => {
-          ext.selectThread(was.id, false);
-          open = { id: was.id, resolved: true };
-        });
-      }
-    });
-    return () => {
-      clearTimeout(timer);
-      off();
-    };
-  }, [editor, store]);
 }
 
 /** A body with no content: every block an empty paragraph without children. */

@@ -33,11 +33,11 @@ export function findBodyBlock(blocks: readonly BodyBlock[], id: string): BodyBlo
 }
 
 /**
- * Where a comment on block `id` of the page body goes: its text (a block with text content that
- * is not empty; a table's cells cannot hold one, see below) or the block itself; null when the
- * block is not in the body (a button template's block, or one a collaborator just deleted).
- * Table cells: the room places text comments only in a block's own inline content, so a table
- * takes a block comment from the block menu.
+ * Where a comment on block `id` of the page body goes (the block menu's "Yorum"): its text (a
+ * block with text content that is not empty) or the block itself; null when the block is not in
+ * the body (a button template's block, or one a collaborator just deleted). A table takes a block
+ * comment here, since the menu has no single cell to pick; a cell's text takes a text comment from
+ * the selection toolbar and ⌘⇧M (selectionInOneBlock).
  */
 export function bodyCommentTarget(blocks: readonly BodyBlock[], specs: Record<string, { content: string }>, id: string): CommentAnchorKind | null {
   const block = findBodyBlock(blocks, id);
@@ -48,23 +48,32 @@ export function bodyCommentTarget(blocks: readonly BodyBlock[], specs: Record<st
 }
 
 /**
- * Whether the selection is text inside one block's own inline content (parity "tek blok içinde"):
- * not empty, start and end in the same text block, which is a block's content (not a table cell).
- * The room places a text comment only there; "Yorum" and ⌘⇧M offer it only then.
+ * Whether the selection is text inside one block's own inline content (parity "tek blok içinde"),
+ * or inside one table cell (F42: tables anchor as text; the room accepts a cell's paragraph whose
+ * parents are cell → row → table → blockContainer and anchors the thread to the table block):
+ * not empty, start and end in the same text block. "Yorum" and ⌘⇧M offer a comment only then.
  */
 export function selectionInOneBlock(selection: Selection): boolean {
   if (selection.empty) return false;
   const { $from, $to } = selection;
   if (!$from.sameParent($to) || !$from.parent.isTextblock || $from.depth < 1) return false;
-  return $from.node($from.depth - 1).type.name === 'blockContainer';
+  const name = (up: number) => ($from.depth - up >= 0 ? $from.node($from.depth - up).type.name : '');
+  if ($from.parent.type.name === 'tableParagraph') {
+    return ['tableCell', 'tableHeader'].includes(name(1)) && name(2) === 'tableRow' && name(3) === 'table' && name(4) === 'blockContainer';
+  }
+  return name(1) === 'blockContainer';
 }
 
 /** The comments extension as the entry points use it (looked up by its key, "comments"). */
 type CommentsExt = {
   startPendingComment(): void;
+  store: { state: { threadPositions: Map<string, { from: number; to: number }> } };
   threadStore: {
+    auth: { canAddReaction(comment: never, emoji?: string): boolean };
+    getThreads(): Map<string, { id: string; resolved: boolean; deletedAt?: Date; metadata: unknown; comments: { id: string; reactions: { emoji: string; userIds: string[] }[] }[] }>;
     createThread(o: { initialComment: { body: unknown }; metadata: unknown; reaction: string }): Promise<{ id: string }>;
     addThreadToDocument?(o: { threadId: string; selection: { anchor: number; head: number }; editor: AnyEditor }): Promise<void>;
+    addReaction(o: { threadId: string; commentId: string; emoji: string }): Promise<void>;
   };
 };
 const commentsOf = (editor: AnyEditor) => editor.getExtension('comments') as CommentsExt | undefined;
@@ -101,8 +110,21 @@ export function startTextComment(editor: AnyEditor): void {
  * (F41). A refusal is the store's toast.
  */
 export async function reactToText(editor: AnyEditor, selection: { anchor: number; head: number }, emoji: string): Promise<void> {
-  const store = commentsOf(editor)?.threadStore;
-  if (!store?.addThreadToDocument) return;
+  const ext = commentsOf(editor);
+  const store = ext?.threadStore;
+  if (!ext || !store?.addThreadToDocument) return;
+  // A reaction on exactly the text another reaction is on joins it (one chip, its count), instead of a second thread.
+  const from = Math.min(selection.anchor, selection.head);
+  const to = Math.max(selection.anchor, selection.head);
+  for (const t of store.getThreads().values()) {
+    const at = ext.store.state.threadPositions.get(t.id);
+    const first = t.comments[0];
+    if (!at || !first || at.from !== from || at.to !== to || t.resolved || t.deletedAt) continue;
+    if ((t.metadata as { reaction_only?: boolean } | undefined)?.reaction_only !== true) continue;
+    if (!store.auth.canAddReaction(first as never, emoji)) return;
+    await store.addReaction({ threadId: t.id, commentId: first.id, emoji }).catch(() => undefined);
+    return;
+  }
   try {
     const thread = await store.createThread({ initialComment: { body: [] }, metadata: { anchor: 'text', quote: '', reaction_only: true }, reaction: emoji });
     await store.addThreadToDocument({ threadId: thread.id, selection, editor });

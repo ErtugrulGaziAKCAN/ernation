@@ -118,10 +118,30 @@ type Range = { segments: { text: Y.XmlText; from: number; to: number }[]; quote:
 /** Plain text of a run of Y.XmlText (formatting and embeds dropped). */
 const plain = (t: Y.XmlText) => (t.toDelta() as { insert: unknown }[]).map((d) => (typeof d.insert === 'string' ? d.insert : ' ')).join('');
 
+const isElement = (v: unknown, ...names: string[]): v is Y.XmlElement => v instanceof Y.XmlElement && names.includes(v.nodeName);
+
+/**
+ * The `blockContainer` whose text `content` is: its own inline content (the content element's
+ * parent), or one cell of a table (F42: tables anchor as text; Plan 6 Task 4 I2): a `tableParagraph`
+ * whose parents are exactly cell (`tableCell` | `tableHeader`) → `tableRow` → `table` →
+ * `blockContainer`. Anything else: null.
+ */
+function blockOfContent(content: Y.XmlElement): Y.XmlElement | null {
+  if (content.nodeName !== 'tableParagraph') return isElement(content.parent, 'blockContainer') ? content.parent : null;
+  const cell = content.parent;
+  if (!isElement(cell, 'tableCell', 'tableHeader')) return null;
+  const row = cell.parent;
+  if (!isElement(row, 'tableRow')) return null;
+  const table = row.parent;
+  if (!isElement(table, 'table')) return null;
+  return isElement(table.parent, 'blockContainer') ? table.parent : null;
+}
+
 /**
  * The text between two Y.RelativePosition JSONs, when both lie in the inline content of one block
- * (the same content element, whose parent is a `blockContainer` of the body) and the range is not
- * empty: its Y.XmlText segments, the quote (≤ MAX_QUOTE_CHARS) and the block's id. Else null.
+ * (the same content element, whose parent is a `blockContainer` of the body, or one table cell's
+ * paragraph: blockOfContent) and the range is not empty: its Y.XmlText segments, the quote
+ * (≤ MAX_QUOTE_CHARS) and the block's id (a cell's: its table's). Else null.
  */
 export function textRange(doc: Y.Doc, selection: unknown): Range | null {
   if (!isObj(selection)) return null;
@@ -144,8 +164,8 @@ export function textRange(doc: Y.Doc, selection: unknown): Range | null {
   if (!a || !h) return null;
   const content = a.text.parent;
   if (!(content instanceof Y.XmlElement) || h.text.parent !== content) return null;
-  const container = content.parent;
-  if (!(container instanceof Y.XmlElement) || container.nodeName !== 'blockContainer') return null;
+  const container = blockOfContent(content);
+  if (!container) return null;
   let root: unknown = container;
   while (root instanceof Y.AbstractType && root._item) root = root._item.parent;
   if (root !== fragment) return null;
@@ -647,15 +667,20 @@ const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b)
  * marked, reactions and the resolve state copied; `edited`'s body is copied when it differs.
  */
 function reconcile(map: Y.Map<Y.Map<unknown>>, threadId: string, st: Stored | null, now: number, opts: { edited?: string } = {}): void {
+  // The body's marks change first: an editor applies this transaction's body change before it reads
+  // the threads (Yjs calls the deep observers in the order the types changed), so it finds every
+  // mark already as BlockNote would set it and writes nothing to the body itself (I4).
   if (!st) {
     if (map.has(threadId)) {
-      map.delete(threadId);
       if (map.doc) unmark(map.doc, threadId);
+      map.delete(threadId);
     }
     return;
   }
   const { quote: _quote, ...data } = st;
   const y = map.get(threadId);
+  const orphan = st.resolved || !!st.deletedAt;
+  if (y && map.doc && (y.get('resolved') === true || y.get('deletedAt') !== undefined) !== orphan) markOrphan(map.doc, threadId, orphan);
   if (!y) {
     map.set(threadId, threadToY(data));
     return;
@@ -702,9 +727,9 @@ function reconcile(map: Y.Map<Y.Map<unknown>>, threadId: string, st: Stored | nu
   });
 }
 
-/** Removes thread `threadId`'s comment mark from every text of the body (the thread is gone). */
-function unmark(doc: Y.Doc, threadId: string): void {
-  const key = commentMarkKey(threadId);
+/** Calls `fn` with every run of the body's text that carries thread `threadId`'s comment mark (open or orphaned). */
+function eachMarkRun(doc: Y.Doc, threadId: string, fn: (text: Y.XmlText, from: number, len: number) => void): void {
+  const keys = [commentMarkKey(threadId, false), commentMarkKey(threadId, true)];
   const stack: (Y.XmlElement | Y.XmlFragment)[] = [doc.getXmlFragment(FRAGMENT)];
   while (stack.length > 0) {
     for (const c of stack.pop()!.toArray()) {
@@ -714,11 +739,27 @@ function unmark(doc: Y.Doc, threadId: string): void {
         let at = 0;
         for (const d of c.toDelta() as { insert: unknown; attributes?: Record<string, unknown> }[]) {
           const len = typeof d.insert === 'string' ? d.insert.length : 1;
-          if (d.attributes && key in d.attributes) runs.push([at, len]);
+          if (d.attributes && keys.some((k) => k in d.attributes!)) runs.push([at, len]);
           at += len;
         }
-        for (const [from, len] of runs) c.format(from, len, { [key]: null });
+        for (const [from, len] of runs) fn(c, from, len);
       }
     }
   }
+}
+
+/** Removes thread `threadId`'s comment mark from every text of the body (the thread is gone). */
+function unmark(doc: Y.Doc, threadId: string): void {
+  const off = { [commentMarkKey(threadId, false)]: null, [commentMarkKey(threadId, true)]: null };
+  eachMarkRun(doc, threadId, (text, from, len) => text.format(from, len, off));
+}
+
+/**
+ * Sets the `orphan` attribute of thread `threadId`'s comment mark (resolved or deleted: true), as
+ * BlockNote's CommentsExtension would in every editor (Plan 6 Task 4, I4): the room does it in the
+ * thread's own transaction, so no editor writes the body for a thread change.
+ */
+function markOrphan(doc: Y.Doc, threadId: string, orphan: boolean): void {
+  const attrs = { [commentMarkKey(threadId, !orphan)]: null, [commentMarkKey(threadId, orphan)]: COMMENT_MARK_ATTRS(threadId, orphan) };
+  eachMarkRun(doc, threadId, (text, from, len) => text.format(from, len, attrs));
 }

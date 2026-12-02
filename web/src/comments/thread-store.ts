@@ -5,7 +5,9 @@ import { absolutePositionToRelativePosition, ySyncPluginKey } from 'y-prosemirro
 import * as Y from 'yjs';
 import type { Person, ThreadsApi, ThreadWire } from '../api';
 import { errorText, messages } from '../i18n';
+import { currentUser } from '../me';
 import { toast } from '../ui/toast';
+import { announce, confirmDelete } from './feedback';
 
 // The page's comment threads for BlockNote's comments (Plan 6 Task 4): reads come from the room's
 // `threads` map (YjsThreadStoreBase; the room is its only writer, F2), and every write goes to the
@@ -63,6 +65,17 @@ export function commentRole(level: Level, template = false): 'view' | 'comment' 
   return atLeast(level, 'comment') ? 'comment' : 'view';
 }
 
+/**
+ * The reader's comment right on an open page (its detail): their level's role, `edit` on a template
+ * or a page under one (P6-R68: `template` or `under_template`), nothing on a trashed page or a
+ * database, or once the room ended. Locked pages take comments (Notion). The web app always writes
+ * with the web session, which the thread routes require.
+ */
+export function pageCommentRole(detail: { level: Level; template?: boolean; under_template?: boolean; trashed_at: number | null; kind: string }, ended = false): 'view' | 'comment' | 'editor' {
+  if (detail.trashed_at !== null || detail.kind === 'database' || ended) return 'view';
+  return commentRole(detail.level, !!detail.template || !!detail.under_template);
+}
+
 /** BlockNote's `auth` for the reader: DefaultThreadStoreAuth's rules, nothing at all below `comment`. */
 export const commentAuth = (userId: string, level: Level, template = false) => new ErnThreadStoreAuth(userId, commentRole(level, template));
 
@@ -97,20 +110,24 @@ function shownComment(c: CommentData): CommentData {
 const shown = (t: ThreadData): ThreadData => ({ ...t, comments: t.comments.map(shownComment) });
 
 export type ThreadStoreOptions = {
-  /** Asks before a comment is deleted ("Bu yorum silinsin mi?"); `window.confirm` by default, as BlockNote's own discard question. */
-  confirm?: (message: string) => boolean;
+  /** Asks before a comment or a thread is deleted ("Bu yorum silinsin mi?"): the app's confirm window by default (feedback.tsx). */
+  confirm?: (message: string) => Promise<boolean>;
+  /** After a delete went through: where focus goes next (CommentThread.tsx). `commentId` null: the whole thread; `meta` its anchor. */
+  onDeleted?: (threadId: string, commentId: string | null, meta: ThreadMeta | null) => void;
 };
 
 export class ErnThreadStore extends YjsThreadStoreBase {
   private readonly pageId: string;
   private readonly request: ThreadsApi;
-  private readonly confirm: (message: string) => boolean;
+  private readonly confirm: (message: string) => Promise<boolean>;
+  private readonly onDeleted: (threadId: string, commentId: string | null, meta: ThreadMeta | null) => void;
 
   constructor(pageId: string, threads: Y.Map<unknown>, auth: ErnThreadStoreAuth | DefaultThreadStoreAuth, request: ThreadsApi, opts: ThreadStoreOptions = {}) {
     super(threads, auth);
     this.pageId = pageId;
     this.request = request;
-    this.confirm = opts.confirm ?? ((message) => window.confirm(message));
+    this.confirm = opts.confirm ?? confirmDelete;
+    this.onDeleted = opts.onDeleted ?? (() => undefined);
   }
 
   /** Runs a request; a refusal is a toast with the server's text, and the promise rejects. */
@@ -147,6 +164,7 @@ export class ErnThreadStore extends YjsThreadStoreBase {
         ...(options.reaction ? { reaction: options.reaction } : {}),
       }),
     );
+    if (!options.reaction) announce(messages().comments.posted);
     return threadFromWire(wire);
   }
 
@@ -156,12 +174,21 @@ export class ErnThreadStore extends YjsThreadStoreBase {
     if (!binding) throw new Error('The editor is not bound to the room');
     const rel = (pos: number) => Y.relativePositionToJSON(absolutePositionToRelativePosition(pos, binding.type, binding.mapping));
     const { anchor, head } = options.selection;
-    await this.send(() => this.request.addToDocument(this.pageId, options.threadId, { prosemirror: { anchor, head }, yjs: { anchor: rel(anchor), head: rel(head) } }));
+    try {
+      await this.send(() => this.request.addToDocument(this.pageId, options.threadId, { prosemirror: { anchor, head }, yjs: { anchor: rel(anchor), head: rel(head) } }));
+    } catch (e) {
+      // The thread was made but cannot be placed (the text went meanwhile): an editor takes it away
+      // again, so no unplaced thread stays behind (review M1; a commenter's stays, the room's rule).
+      const thread = this.threadsYMap.has(options.threadId) ? this.getThread(options.threadId) : null;
+      if (thread && this.auth.canDeleteThread(thread)) await this.request.deleteThread(this.pageId, options.threadId).catch(() => undefined);
+      throw e;
+    }
   };
 
   async addComment(options: { comment: { body: CommentBody; metadata?: unknown }; threadId: string }): Promise<CommentData> {
     const id = crypto.randomUUID();
     const thread = threadFromWire(await this.send(() => this.request.add(this.pageId, options.threadId, { id, comment: { body: options.comment.body } })));
+    announce(messages().comments.posted);
     return thread.comments.find((c) => c.id === id) ?? thread.comments[thread.comments.length - 1]!;
   }
 
@@ -175,23 +202,32 @@ export class ErnThreadStore extends YjsThreadStoreBase {
    * removed.
    */
   async deleteComment(options: { threadId: string; commentId: string; softDelete?: boolean }): Promise<void> {
-    if (!this.confirm(messages().comments.deleteConfirm)) return;
+    if (!(await this.confirm(messages().comments.deleteConfirm))) return;
     const thread = this.threadsYMap.has(options.threadId) ? this.getThread(options.threadId) : null;
     const at = thread ? thread.comments.findIndex((c) => c.id === options.commentId) : -1;
     const soft = options.softDelete ?? (thread !== null && at === 0 && thread.comments.slice(1).some((c) => !c.deletedAt));
     await this.send(() => this.request.deleteComment(this.pageId, options.threadId, options.commentId, soft));
+    announce(messages().comments.deletedNotice);
+    this.onDeleted(options.threadId, options.commentId, (thread?.metadata as ThreadMeta | undefined) ?? null);
   }
 
+  /** "Diziyi sil": the whole thread, after "Bu yorum dizisi silinsin mi?". */
   async deleteThread(options: { threadId: string }): Promise<void> {
+    if (!(await this.confirm(messages().comments.deleteThreadConfirm))) return;
+    const meta = this.threadsYMap.has(options.threadId) ? (this.getThread(options.threadId).metadata as ThreadMeta) : null;
     await this.send(() => this.request.deleteThread(this.pageId, options.threadId));
+    announce(messages().comments.threadDeleted);
+    this.onDeleted(options.threadId, null, meta);
   }
 
   async resolveThread(options: { threadId: string }): Promise<void> {
     await this.send(() => this.request.resolve(this.pageId, options.threadId));
+    announce(messages().comments.resolvedBy(currentUser()?.name ?? messages().comments.someone));
   }
 
   async unresolveThread(options: { threadId: string }): Promise<void> {
     await this.send(() => this.request.unresolve(this.pageId, options.threadId));
+    announce(messages().comments.reopened);
   }
 
   async addReaction(options: { threadId: string; commentId: string; emoji: string }): Promise<void> {

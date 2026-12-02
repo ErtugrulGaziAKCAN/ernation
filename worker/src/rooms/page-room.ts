@@ -309,6 +309,9 @@ export class PageRoom extends YServer {
         at += c.data.byteLength;
       }
       Y.applyUpdate(this.document, state, LOAD);
+      // The body as the fragment it is, once (Plan 6 Task 4, M8): the first `getXmlFragment` makes a
+      // new instance of a loaded share, so every later walk up to the root reaches this one.
+      this.document.getXmlFragment(FRAGMENT);
       this.docBytes = state.byteLength;
       this.grownBytes = 0;
       // Nothing pending may survive a load: Yjs would send it to every client in the room's state,

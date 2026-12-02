@@ -1628,6 +1628,14 @@ export const tr = {
     uploading: 'Yükleniyor…',
     hiddenPerson: 'Erişilemeyen kişi',
     someone: 'Bir kişi',
+    keep: 'Vazgeç',
+    deleteThreadConfirm: 'Bu yorum dizisi silinsin mi?',
+    posted: 'Yorum gönderildi',
+    deletedNotice: 'Yorum silindi',
+    threadDeleted: 'Yorum dizisi silindi',
+    reopened: 'Yorum yeniden açıldı',
+    commentOn: (label: string) => `Yorum: ${label}`,
+    countOn: (n: number, label: string) => `${n} yorum: ${label}`,
   },
   /** The update bar of the desktop app (desktop/src/updates.js downloads the new version). */
   desktopUpdate: {

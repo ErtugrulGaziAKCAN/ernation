@@ -7,7 +7,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { ySyncPluginKey } from 'y-prosemirror';
 import * as Y from 'yjs';
 import { ApiError, type ThreadsApi, type ThreadWire } from '../src/api';
-import { commentAuth, ErnThreadStore, makeResolveUsers } from '../src/comments/thread-store';
+import { commentAuth, ErnThreadStore, makeResolveUsers, pageCommentRole } from '../src/comments/thread-store';
 import { messages } from '../src/i18n';
 
 const toast = vi.hoisted(() => vi.fn());
@@ -173,7 +173,7 @@ describe('ErnThreadStore', () => {
     request.deleteComment.mockResolvedValue(wire(thread.id, []));
     let answer = false;
     const asked: string[] = [];
-    const store = new ErnThreadStore(PAGE, threads, commentAuth(ANA, 'edit_content'), routes(request), { confirm: (q) => (asked.push(q), answer) });
+    const store = new ErnThreadStore(PAGE, threads, commentAuth(ANA, 'edit_content'), routes(request), { confirm: async (q) => (asked.push(q), answer) });
     await store.deleteComment({ threadId: thread.id, commentId: thread.comments[0]!.id });
     expect(asked).toEqual([messages().comments.deleteConfirm]);
     expect(request.deleteComment).not.toHaveBeenCalled();
@@ -190,5 +190,36 @@ describe('ErnThreadStore', () => {
     expect(JSON.stringify(read.body)).toContain(messages().comments.deleted);
     const auth = commentAuth(ANA, 'edit_content');
     expect([auth.canUpdateComment(read), auth.canDeleteComment(read), auth.canAddReaction(read)]).toEqual([false, false, false]);
+  });
+
+  it('a page under a template takes comments only with edit, like the template itself (P6-R68); a trashed page or a database none', () => {
+    const page = { kind: 'page', trashed_at: null };
+    expect(pageCommentRole({ ...page, level: 'comment' })).toBe('comment');
+    expect(pageCommentRole({ ...page, level: 'edit_content' })).toBe('editor');
+    for (const flag of [{ template: true }, { under_template: true }]) {
+      expect(pageCommentRole({ ...page, ...flag, level: 'comment' })).toBe('view');
+      expect(pageCommentRole({ ...page, ...flag, level: 'edit_content' })).toBe('view');
+      expect(pageCommentRole({ ...page, ...flag, level: 'edit' })).toBe('editor');
+    }
+    expect(pageCommentRole({ ...page, level: 'full', trashed_at: 1 })).toBe('view');
+    expect(pageCommentRole({ kind: 'database', trashed_at: null, level: 'full' })).toBe('view');
+    expect(pageCommentRole({ ...page, level: 'full' }, true)).toBe('view');
+  });
+
+  it('"Diziyi sil" asks first; a delete that went through says where focus goes', async () => {
+    const { threads, thread } = seeded();
+    const request = fakeApi();
+    request.deleteThread.mockResolvedValue(wire(thread.id, []));
+    const answers = [false, true];
+    const deleted: unknown[] = [];
+    const store = new ErnThreadStore(PAGE, threads, commentAuth(ANA, 'edit_content'), routes(request), {
+      confirm: async () => answers.shift()!,
+      onDeleted: (...args) => void deleted.push(args),
+    });
+    await store.deleteThread({ threadId: thread.id });
+    expect(request.deleteThread).not.toHaveBeenCalled();
+    await store.deleteThread({ threadId: thread.id });
+    expect(request.deleteThread).toHaveBeenCalledWith(PAGE, thread.id);
+    expect(deleted).toEqual([[thread.id, null, { anchor: 'page' }]]);
   });
 });

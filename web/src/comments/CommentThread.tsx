@@ -114,3 +114,36 @@ export function TextComposer(props: Parameters<typeof FloatingComposer>[0]) {
     </div>
   );
 }
+
+/**
+ * Where focus goes after a delete (I6), once the room's map shows it: the thread's reply box (or
+ * its menu) when the thread is still there; else a block thread's badge, else its "Yorum" button;
+ * else the page's text (where the commented text was).
+ */
+export function focusAfterDelete(store: { getThreads(): Map<string, ThreadData>; subscribe(cb: () => void): () => void }, focusText: () => void) {
+  return (threadId: string, commentId: string | null, meta: { anchor: string; block?: string } | null) => {
+    const gone = () => {
+      const t = store.getThreads().get(threadId);
+      if (!t) return true;
+      return commentId !== null && !t.comments.some((c) => c.id === commentId && !c.deletedAt);
+    };
+    const go = () =>
+      requestAnimationFrame(() => {
+        const thread = document.querySelector(`[data-testid="comment-thread"][data-thread-id="${threadId}"]`);
+        const inThread = thread?.querySelector<HTMLElement>('.bn-thread-composer [contenteditable="true"]') ?? thread?.querySelector<HTMLElement>('.ern-thread-menu-button');
+        if (inThread) return inThread.focus();
+        const block = meta?.anchor === 'block' ? meta.block : undefined;
+        const near = block ? document.querySelector<HTMLElement>(`[data-testid="block-comment-badge"][data-block-id="${block}"], [data-testid="block-comment-add"][data-block-id="${block}"]`) : null;
+        if (near) return near.focus();
+        focusText();
+      });
+    if (gone()) return go();
+    const off = store.subscribe(() => {
+      if (!gone()) return;
+      off();
+      clearTimeout(stop);
+      go();
+    });
+    const stop = setTimeout(off, 5000);
+  };
+}

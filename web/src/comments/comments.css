@@ -25,6 +25,14 @@
   height: 0;
   pointer-events: none;
 }
+.ern-reaction-line {
+  position: absolute;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin-top: 2px;
+  pointer-events: none;
+}
 .ern-block-comment-badge,
 .ern-reaction-chip {
   position: absolute;
@@ -45,13 +53,15 @@
   pointer-events: auto;
 }
 .ern-block-comment-badge:hover,
-.ern-reaction-chip:hover:not(:disabled) {
+.ern-reaction-chip:hover:not([aria-disabled='true']) {
   background: var(--button-hover);
 }
 .ern-block-comment-badge[aria-expanded='true'] {
   color: var(--text);
 }
 .ern-reaction-chip {
+  position: static;
+  margin-top: 0;
   border-radius: 12px;
   font-size: 13px;
 }
@@ -60,7 +70,7 @@
   background: var(--comment-bg);
   color: var(--text);
 }
-.ern-reaction-chip:disabled {
+.ern-reaction-chip[aria-disabled='true'] {
   cursor: default;
 }
 
@@ -125,4 +135,46 @@
 .ern-block-composer .bn-thread {
   box-shadow: none;
   border: 1px solid var(--border);
+}
+
+/* A reader's "Yorum" on a block (fix round 1, I1): at the block's right edge on hover; a block that
+   takes block comments keeps it as a tab stop, shown while focused. */
+.ern-block-comment-add {
+  position: absolute;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 24px;
+  margin-top: 2px;
+  padding: 0 6px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-control);
+  background: var(--bg);
+  color: var(--text-secondary);
+  font-size: 12px;
+  line-height: 1;
+  white-space: nowrap;
+  cursor: pointer;
+  pointer-events: auto;
+}
+.ern-block-comment-add:hover {
+  background: var(--button-hover);
+}
+.ern-block-comment-add[data-shown='false']:not(:focus-visible) {
+  opacity: 0;
+  pointer-events: none;
+}
+
+.primary-button.ern-danger {
+  background: var(--danger);
+}
+
+/* Said to screen readers only (the comments' live region). */
+.ern-sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
 }

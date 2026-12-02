@@ -3,6 +3,7 @@ import { SuggestionMenuController, useBlockNoteEditor, type SuggestionMenuProps 
 import { Calendar, CalendarDays, FileText } from 'lucide-react';
 import { useMemo } from 'react';
 import { api, type Person, type TreePage } from '../api';
+import { currentUser } from '../me';
 import { useT, type Messages } from '../i18n';
 import { en } from '../i18n/en';
 import { tr } from '../i18n/tr';
@@ -19,16 +20,17 @@ import { PageIcon } from '../page/PageIcon';
 // Reminders are Aşama 2; mention notifications come with Plan 6.
 
 const PEOPLE_TTL = 60_000;
-let people: { at: number; list: Promise<Person[]> } | null = null;
+let people: { at: number; reader: string; list: Promise<Person[]> } | null = null;
 
-/** The people list (GET /api/users: the people this reader may list), fetched at most once a minute. */
+/** The people list (GET /api/users: the people this reader may list), fetched at most once a minute, and again for another account. */
 export function peopleList(): Promise<Person[]> {
-  if (!people || Date.now() - people.at > PEOPLE_TTL) {
+  const reader = currentUser()?.id ?? '';
+  if (!people || people.reader !== reader || Date.now() - people.at > PEOPLE_TTL) {
     const list = api.users().catch(() => {
       people = null;
       return [] as Person[];
     });
-    people = { at: Date.now(), list };
+    people = { at: Date.now(), reader, list };
   }
   return people.list;
 }
