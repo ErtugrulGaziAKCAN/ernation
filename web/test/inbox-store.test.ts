@@ -138,6 +138,29 @@ describe('the badge equals the panel (review I1)', () => {
     expect(deps.count).toHaveBeenCalledTimes(counts + 1);
   });
 
+  it('at the 100 cap an own action reads the count again instead of counting down from "99+" (review N1)', async () => {
+    const unread = Array.from({ length: 3 }, (_, i) => item(`u${i}`));
+    let server = 100;
+    const count = vi.fn(async () => server);
+    const { store } = harness({ items: unread, unread: 100, next_cursor: 'c' }, { count, read: vi.fn(async () => ({ ok: true, inbox: 6 })) });
+    store.onInboxSeq(5);
+    await flush();
+    await store.open('inbox', false);
+    expect(store.unread()).toBe(100);
+    const before = count.mock.calls.length;
+    await store.setRead(['u0'], true); // 150 unread on the server: still 100 after it
+    await flush();
+    expect(count).toHaveBeenCalledTimes(before + 1);
+    expect(store.unread()).toBe(100);
+    // Below the cap the answer's number is taken and nothing is read.
+    server = 40;
+    await store.start();
+    const below = count.mock.calls.length;
+    await store.setRead(['u1'], true);
+    await flush();
+    expect(count).toHaveBeenCalledTimes(below);
+  });
+
   it('a list read across a local action does not stay loading; the next answer reads it again', async () => {
     let release: (p: InboxPage) => void = () => {};
     const list = vi.fn(() => new Promise<InboxPage>((r) => (release = r)));

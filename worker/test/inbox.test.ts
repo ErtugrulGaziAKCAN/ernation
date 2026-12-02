@@ -468,6 +468,30 @@ describe('cost', () => {
     expect(await count(bea)).toBe(10);
   });
 
+  it('the desktop peek walks at most the newest 300 unread rows, hidden or not (review N3)', async () => {
+    await clear(bea);
+    const seen = await pageFor([[bea, 'view']]);
+    const lost = await pageFor([[bea, 'view']]);
+    await notices(bea, seen, 10, 90_000_000);
+    const plain = await rowsOf('/api/inbox?view=inbox&unread=1&peek=1', bea);
+    expect(plain.body.items).toHaveLength(10);
+    await notices(bea, lost, 1000, 95_000_000);
+    await shareOf(lost, bea, null);
+    const r = await rowsOf('/api/inbox?view=inbox&unread=1&peek=1', bea);
+    // The newest 300 unread rows are all hidden: nothing to notify, at a cost that 700 more hidden rows do not raise.
+    expect(r.body.items).toEqual([]);
+    console.log(`inbox peek over 1,000 hidden unread: ${r.rows} rows read`);
+    expect(r.rows).toBeLessThanOrEqual(Math.ceil(PEEK_HIDDEN_ROWS * 1.05));
+    await notices(bea, lost, 700, 99_000_000);
+    expect((await rowsOf('/api/inbox?view=inbox&unread=1&peek=1', bea)).rows).toBe(r.rows);
+    const plan = (await e.DB.prepare(`EXPLAIN QUERY PLAN ${inboxListSql('inbox', true, false, true)}`).bind(bea.id).all<{ detail: string }>()).results.map((x) => x.detail);
+    expect(plan.some((d) => /notifications_unread/.test(d))).toBe(true);
+    for (const q of ['?peek=1', '?view=archive&unread=1&peek=1', '?unread=1&peek=2', '?unread=1&peek=1&cursor=1.1']) {
+      expect(await refusal(await send('GET', `/api/inbox${q}`, bea))).toEqual({ status: 400, code: 'invalid_request' });
+    }
+    await e.DB.prepare('DELETE FROM notifications WHERE user_id = ?1 AND page_id = ?2').bind(bea.id, lost).run();
+  });
+
   it('the idle /api/changes poll still reads 5 rows and returns inbox, also when seq is unchanged', async () => {
     const since = Number(await e.DB.prepare(`SELECT value FROM meta WHERE key = 'seq'`).first('value'));
     const before = await rowsOf(`/api/changes?since=${since}`, bea);
@@ -497,3 +521,5 @@ it('the cron deletes notifications archived 181 days ago and keeps one archived 
 /** Measured rows read (spec §12), pinned at ×1.05: GET /api/inbox, 50 of 80 unread; ?unread=1 with 300 read items. Both scale with the reader's ACL set (here ~30 ACLs, read three times; measured 2026-12-02, fix round 1). */
 const LIST_ROWS = 446;
 const UNREAD_LIST_ROWS = 452;
+/** The desktop peek over 1,000 hidden unread rows (fix round 2): its raw walk and its count each stop at 300 rows (measured 2026-12-02). */
+const PEEK_HIDDEN_ROWS = 1352;

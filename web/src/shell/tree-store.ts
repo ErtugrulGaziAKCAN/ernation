@@ -27,10 +27,13 @@ export const treeModel = (): Model | null => state.model;
 /** The workspace settings of the latest tree (the per-file upload limit); null while loading. */
 export const treeWorkspace = () => state.tree?.workspace ?? null;
 
-/** Refetch the tree now (after an own write). */
-export async function refreshTree(): Promise<void> {
+/**
+ * Refetch the tree now (after an own write). `masking`: the write can hide or show pages (trash,
+ * restore, move, share, membership): the Inbox's count is read again too.
+ */
+export async function refreshTree(opts: { masking?: boolean } = {}): Promise<void> {
   try {
-    await sync?.refresh();
+    await sync?.refresh(opts);
   } catch (e) {
     if (!state.tree) set({ ...state, status: 'error', error: (e as Error).message });
   }

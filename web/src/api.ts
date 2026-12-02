@@ -564,6 +564,8 @@ export const api = {
     list: (view: InboxView, unreadOnly: boolean, cursor?: string | null) =>
       request<InboxPage>('GET', `/api/inbox?view=${view}&unread=${unreadOnly ? 1 : 0}${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ''}`),
     count: () => request<{ unread: number }>('GET', '/api/inbox/count').then((r) => r.unread),
+    /** The newest unread items among the newest 300 unread rows (desktop notifications; no cursor). */
+    peek: () => request<InboxPage>('GET', '/api/inbox?view=inbox&unread=1&peek=1'),
     /** Both answer the caller's new Inbox sequence (`inbox`). */
     read: (body: { ids: string[]; read: boolean } | { all: true; read: true }) => request<{ ok: true; inbox: number }>('POST', '/api/inbox/read', body),
     archive: (body: { ids: string[]; archived: boolean } | { scope: 'read' | 'all'; archived: true }) => request<{ ok: true; inbox: number }>('POST', '/api/inbox/archive', body),

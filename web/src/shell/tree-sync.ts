@@ -72,8 +72,12 @@ export type SyncDeps = {
 export type TreeSync = {
   start(): void;
   stop(): void;
-  /** Refetch now (after an own write); calls made while one runs share one follow-up fetch. */
-  refresh(): Promise<void>;
+  /**
+   * Refetch now (after an own write); calls made while one runs share one follow-up fetch.
+   * `masking`: the write can hide or show pages (a trash, restore, move, share or membership
+   * change), so the Inbox reads its count again (review N4: a create, rename or favorite does not).
+   */
+  refresh(opts?: { masking?: boolean }): Promise<void>;
 };
 
 export function createTreeSync(deps: SyncDeps): TreeSync {
@@ -199,10 +203,9 @@ export function createTreeSync(deps: SyncDeps): TreeSync {
       stopActivity?.();
       stopActivity = null;
     },
-    async refresh() {
+    async refresh(opts = {}) {
       await loadTree();
-      // An own write (a trash, share or move among them) may hide or show Inbox items.
-      deps.onMasking?.();
+      if (opts.masking) deps.onMasking?.();
       // The tree is as new as it gets: the next poll waits a full interval again.
       if (!ticking) scheduleNext();
     },

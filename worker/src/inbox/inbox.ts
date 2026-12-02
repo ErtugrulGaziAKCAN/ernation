@@ -106,9 +106,9 @@ const ITEM_JSON = `json_object('id', k.id, 'kind', k.kind,
  * once INBOX_PAGE + 1 visible items are found (the extra one says whether a next page exists), so
  * a hidden item never shortens a page. One D1 call.
  */
-export async function inboxList(db: D1Database, uid: string, view: InboxView, unreadOnly: boolean, cursor: Cursor | null): Promise<string> {
+export async function inboxList(db: D1Database, uid: string, view: InboxView, unreadOnly: boolean, cursor: Cursor | null, peek = false): Promise<string> {
   const binds: unknown[] = cursor ? [uid, cursor.a, cursor.c, cursor.r] : [uid];
-  const row = await db.prepare(inboxListSql(view, unreadOnly, cursor !== null)).bind(...binds).first<{ items: string; next: string | null; unread: number }>();
+  const row = await db.prepare(inboxListSql(view, unreadOnly, cursor !== null, peek)).bind(...binds).first<{ items: string; next: string | null; unread: number }>();
   return `{"items":${row?.items ?? '[]'},"unread":${row?.unread ?? 0},"next_cursor":${JSON.stringify(row?.next ?? null)}}`;
 }
 
@@ -118,11 +118,19 @@ export async function inboxList(db: D1Database, uid: string, view: InboxView, un
  * the same): read items left in the Inbox cost it nothing (review I2; desktop notifications read
  * this list on every rise).
  */
-export function inboxListSql(view: InboxView, unreadOnly: boolean, hasCursor: boolean): string {
+export function inboxListSql(view: InboxView, unreadOnly: boolean, hasCursor: boolean, peek = false): string {
   const archive = view === 'archive';
   const index = !archive && unreadOnly ? 'INDEXED BY notifications_unread' : '';
+  // The peek (desktop notifications, review N3): the newest COUNT_RAW_SCAN unread rows, hidden or
+  // not, then masked, so a reader cut off from busy pages pays for no more; it only feeds
+  // notifications, where a short answer is harmless. No cursor.
+  const source = peek
+    ? `(SELECT n.rowid AS rid, n.* FROM notifications n INDEXED BY notifications_unread
+         WHERE n.user_id = ?1 AND n.archived_at IS NULL AND n.read_at IS NULL ORDER BY n.created_at DESC, n.rowid DESC LIMIT ${COUNT_RAW_SCAN}) n`
+    : `notifications n ${index}`;
+  const rowid = peek ? 'n.rid' : 'n.rowid';
   // The order of `notifications_user` (user_id, archived_at, created_at, then the rowid), walked backwards.
-  const order = archive ? 'n.archived_at DESC, n.created_at DESC, n.rowid DESC' : 'n.created_at DESC, n.rowid DESC';
+  const order = archive ? `n.archived_at DESC, n.created_at DESC, ${rowid} DESC` : `n.created_at DESC, ${rowid} DESC`;
   const after = !hasCursor ? '' : archive
     ? 'AND n.archived_at <= ?2 AND (n.archived_at, n.created_at, n.rowid) < (?2, ?3, ?4)'
     : 'AND n.created_at <= ?3 AND (n.created_at, n.rowid) < (?3, ?4)';
@@ -137,10 +145,10 @@ export function inboxListSql(view: InboxView, unreadOnly: boolean, hasCursor: bo
       SELECT COUNT(*) AS n, json_group_array(json(${ITEM_JSON})) AS items,
              json_group_array(${archive ? `k.archived_at || '.' || ` : ''}k.created_at || '.' || k.rid) AS cursors
       FROM (
-        SELECT n.rowid AS rid, n.id, n.kind, n.page_id, n.thread_id, n.comment_id, n.block_id, n.property_id, n.actor_id, n.snippet,
+        SELECT ${rowid} AS rid, n.id, n.kind, n.page_id, n.thread_id, n.comment_id, n.block_id, n.property_id, n.actor_id, n.snippet,
                n.created_at, n.read_at, n.archived_at, p.title AS p_title, p.icon AS p_icon, p.kind AS p_kind,
                p.parent_id AS p_parent, p.parent_kind AS p_parent_kind, p.acl_id AS p_acl, p.template AS p_template, p.under_template AS p_under
-        FROM notifications n ${index} JOIN pages p ON p.id = n.page_id
+        FROM ${source} JOIN pages p ON p.id = n.page_id
         WHERE n.user_id = ?1 AND n.archived_at IS ${archive ? 'NOT ' : ''}NULL ${unreadOnly ? 'AND n.read_at IS NULL' : ''} ${after}
           AND ${VISIBLE}
         ORDER BY ${order} LIMIT ${INBOX_PAGE + 1}) k

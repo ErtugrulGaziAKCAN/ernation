@@ -48,7 +48,7 @@ export function ShareMenu({ anchor, page, meId, onClose }: { anchor: Anchor; pag
       ok = false;
       toast((e as Error).message || m.unexpected);
     }
-    await Promise.all([load(), refreshTree()]);
+    await Promise.all([load(), refreshTree({ masking: true })]);
     return ok;
   };
 

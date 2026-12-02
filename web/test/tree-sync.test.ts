@@ -328,7 +328,7 @@ describe('the Inbox sequence and the desktop shell (Plan 6 Task 7, P6-R3)', () =
     desktop.sync.stop();
   });
 
-  it('a trash, restore, move or access change and an own write tell onMasking; a title change does not (review I1)', async () => {
+  it('a trash, restore, move or access change and an own masking write tell onMasking; a title change and an own plain write do not (review I1, N4)', async () => {
     const answers: Changes[] = [];
     const fetchChanges = vi.fn(async (since: number) => answers.shift() ?? noChanges(since));
     let masked = 0;
@@ -341,7 +341,9 @@ describe('the Inbox sequence and the desktop shell (Plan 6 Task 7, P6-R3)', () =
     answers.push({ epoch: 'e1', seq: 12, more: false, changes: [{ seq: 12, page_id: 'p', kind: 'acl' }] });
     await vi.advanceTimersByTimeAsync(FOCUSED_MS);
     expect(masked).toBe(1);
-    await h.sync.refresh();
+    await h.sync.refresh(); // a create, rename or favorite
+    expect(masked).toBe(1);
+    await h.sync.refresh({ masking: true }); // a trash, share, move or membership change
     expect(masked).toBe(2);
     h.sync.stop();
   });

@@ -105,6 +105,26 @@ describe('startDesktopNotifications (review Minor 9)', () => {
     for (let i = 0; i < 10; i++) await Promise.resolve();
   };
 
+  it('a failed baseline read is tried again on the next rise (review N2)', async () => {
+    let fail = true;
+    const peeks = vi.fn(async () => [item('n', 9000)]);
+    let rise: () => void = () => {};
+    const store = {
+      onRise: (cb: () => void) => ((rise = cb), () => {}),
+      peekUnread: peeks,
+      newestAt: vi.fn(async () => (fail ? Promise.reject(new Error('offline')) : 5000)),
+    } as unknown as InboxStore;
+    startDesktopNotifications(store, { desktop: true, hasFocus: () => false });
+    await flush();
+    rise();
+    await flush();
+    expect(titles).toEqual([]); // no baseline yet: nothing is new
+    fail = false;
+    rise();
+    await flush();
+    expect(titles).toEqual(['Ali · Plan']);
+  });
+
   it('on a rise while unfocused, items newer than the newest at start (server time) are notified, once; focused or outside the shell, none', async () => {
     let focused = false;
     const f = fakeStore(5000, [[item('old', 5000), item('new', 5001)], [item('new', 5001), item('next', 6000)], [item('later', 7000)]]);

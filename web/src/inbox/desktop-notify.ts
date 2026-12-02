@@ -46,13 +46,17 @@ export function startDesktopNotifications(store: InboxStore = inbox, env: { desk
   if (!env.desktop) return () => {};
   const state: NotifyState = { desktop: true, focused: env.hasFocus(), startedAt: Number.MAX_SAFE_INTEGER, shown: new Set() };
   let stopped = false;
-  // Until the baseline is read, nothing is new (an unread item from before the start is not notified).
-  const baseline = store.newestAt().then(
-    (t) => void (state.startedAt = t),
-    () => void (state.startedAt = Number.MAX_SAFE_INTEGER),
-  );
+  // Until the baseline is read, nothing is new (an unread item from before the start is not
+  // notified); a failed read is tried again on the next rise (review N2).
+  let baseline: Promise<boolean> | null = null;
+  const loadBaseline = () =>
+    (baseline ??= store.newestAt().then(
+      (t) => ((state.startedAt = t), true),
+      () => ((baseline = null), false),
+    ));
+  void loadBaseline();
   const check = async () => {
-    await baseline;
+    if (!(await loadBaseline())) return;
     if (stopped || env.hasFocus()) return;
     try {
       const items = await store.peekUnread();

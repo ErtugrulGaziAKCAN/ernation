@@ -21,14 +21,19 @@ async function reader(c: Context<AppEnv>): Promise<AuthUser> {
 
 const jsonText = (c: Context<AppEnv>, text: string) => c.body(text, 200, { 'content-type': 'application/json; charset=UTF-8', 'cache-control': 'no-store' });
 
-/** GET /api/inbox?view=inbox|archive&unread=0|1&cursor= → { items, unread, next_cursor }. */
+/** GET /api/inbox?view=inbox|archive&unread=0|1&cursor=&peek=0|1 → { items, unread, next_cursor }. */
 inbox.get('/', async (c) => {
   const me = await reader(c);
   const view = (c.req.query('view') ?? 'inbox') as InboxView;
   if (view !== 'inbox' && view !== 'archive') fail(400, 'invalid_request');
   const unread = c.req.query('unread') ?? '0';
   if (unread !== '0' && unread !== '1') fail(400, 'invalid_request');
-  return jsonText(c, await inboxList(c.env.DB, me.id, view, unread === '1', parseCursor(view, c.req.query('cursor'))));
+  // `peek=1` (desktop notifications, review N3): the unread Inbox's first page among the newest
+  // 300 unread rows only; never with a cursor.
+  const peek = c.req.query('peek') ?? '0';
+  if (peek !== '0' && peek !== '1') fail(400, 'invalid_request');
+  if (peek === '1' && (view !== 'inbox' || unread !== '1' || c.req.query('cursor'))) fail(400, 'invalid_request');
+  return jsonText(c, await inboxList(c.env.DB, me.id, view, unread === '1', parseCursor(view, c.req.query('cursor')), peek === '1'));
 });
 
 /** GET /api/inbox/count → { unread } (at most COUNT_SCAN). */

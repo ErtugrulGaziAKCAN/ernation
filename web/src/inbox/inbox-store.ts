@@ -10,8 +10,13 @@ import { toast } from '../ui/toast';
 // opens, and again on a rise while it is open. Read and archive actions show at once and roll back
 // with a toast when the server refuses. Dependencies are passed in, so the store is unit tested.
 
+/** The most the server's count says (COUNT_SCAN): the badge shows "99+" from there. */
+export const COUNT_CAP = 100;
+
 export type InboxDeps = {
   list(view: InboxView, unreadOnly: boolean, cursor?: string | null): Promise<InboxPage>;
+  /** The newest unread items for desktop notifications: the server walks at most its newest 300 unread rows (review N3). */
+  peek?(): Promise<InboxPage>;
   count(): Promise<number>;
   /** The answers carry the caller's new Inbox sequence (`inbox`). */
   read(body: { ids: string[]; read: boolean } | { all: true; read: true }): Promise<{ inbox?: number } | unknown>;
@@ -153,7 +158,11 @@ export function createInboxStore(deps: InboxDeps): InboxStore {
     try {
       const answer = (await send()) as { inbox?: unknown } | null | undefined;
       const k = answer?.inbox;
-      if (typeof k === 'number' && seq !== null && k === seq + 1) seq = k;
+      if (typeof k === 'number' && seq !== null && k === seq + 1) {
+        seq = k;
+        // At the cap the local arithmetic is wrong (100 means "100 or more"): read the count (review N1).
+        if (before.unread >= COUNT_CAP) void refreshCount();
+      }
     } catch {
       epoch++;
       set(before);
@@ -203,7 +212,7 @@ export function createInboxStore(deps: InboxDeps): InboxStore {
       risers.add(cb);
       return () => risers.delete(cb);
     },
-    peekUnread: () => deps.list('inbox', true, null).then((p) => p.items),
+    peekUnread: () => (deps.peek ? deps.peek() : deps.list('inbox', true, null)).then((p) => p.items),
     newestAt: () => deps.list('inbox', false, null).then((p) => p.items[0]?.created_at ?? 0),
     async open(view, unreadOnly) {
       const keep = state.list && state.list.view === view && state.list.unreadOnly === unreadOnly ? state.list.items : null;
@@ -277,6 +286,7 @@ export function createInboxStore(deps: InboxDeps): InboxStore {
 /** The app's Inbox. */
 export const inbox = createInboxStore({
   list: (view, unreadOnly, cursor) => api.inbox.list(view, unreadOnly, cursor),
+  peek: () => api.inbox.peek(),
   count: () => api.inbox.count(),
   read: (body) => api.inbox.read(body),
   archive: (body) => api.inbox.archive(body),
