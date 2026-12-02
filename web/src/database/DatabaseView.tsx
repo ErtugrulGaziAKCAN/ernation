@@ -3,6 +3,7 @@ import { EMBEDDED_LOAD_LIMIT, type FullView } from '@ernation/shared';
 import { api, ApiError, type DatabaseInfo, type LinkedViews } from '../api';
 import { errorText, messages, useLocale, useT } from '../i18n';
 import { toast } from '../ui/toast';
+import { startTypeAhead } from '../ui/type-ahead';
 import { closeHistory, useHistoryOpen, usePageState } from '../page/page-state';
 import { navigate, useRoute } from '../router';
 import { openPage } from '../shell/actions';
@@ -263,8 +264,18 @@ export function DatabaseView({
   const canAddRows = live && CONTENT.has(info.level);
   const historyAllowed = !embedded && live && (info.level === 'edit' || info.level === 'full');
   const addRow = async (init?: { values?: Record<string, unknown>; group?: string; sub_group?: string; template?: string | 'none' }) => {
+    // A table's new row opens its title cell. Keys typed while the row is being made go there, as in
+    // Notion, never to what still has the focus: in a page's body that is the page's editor, so
+    // they would land in the page around the database (Plan 6 Task 13, ui/type-ahead.ts).
+    const typed =
+      state.view?.type === 'table'
+        ? startTypeAhead({ target: (el) => el.classList.contains('db-cell-input') && !!viewRoot.current?.contains(el) })
+        : null;
     const row = await store.addRow(undefined, init);
-    if (row) setFresh(row.id);
+    if (!row) return typed?.stop();
+    setFresh(row.id);
+    // The cell takes the focus (and the kept keys) on its first render; never hold the keys longer.
+    if (typed) setTimeout(() => typed.stop(), 3000);
   };
   /**
    * A row opened ("Aç", Space on its title, a board card or a list line, Task 6; a gallery card, Task
