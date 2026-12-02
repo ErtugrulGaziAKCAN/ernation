@@ -151,7 +151,11 @@ export type DbState = {
   /** The sub-groups of a sub-grouped view, and whether the chart caps cut groups or sub-groups (Task 7). */
   subGroups: QueryGroup[];
   groupsTruncated: boolean;
+  /** With `groupsTruncated`: how many groups the server had before its cut (a board's "N grup daha", P5-R84). */
+  groupsTotal: number | null;
   subGroupsTruncated: boolean;
+  /** With `subGroupsTruncated`: how many sub-groups (swimlanes) the server had before its cut (P5-R85). */
+  subGroupsTotal: number | null;
   /** The view's calculations over every row its filter and search keep. */
   calculations: Record<string, Computed>;
   /** Names of people the answer names whom the reader cannot list (never their emails, F29). */
@@ -638,9 +642,11 @@ export function createDbStore(dbId: string, deps: DbDeps, source?: ViewSource): 
   let people: Record<string, string> = {};
   let subGroups: QueryGroup[] = [];
   let groupsTruncated = false;
+  let groupsTotal: number | null = null;
   /** Moves each time the groups' counts come from the server: a local count change after a write skips when one came meanwhile (review M2). */
   let countsRead = 0;
   let subGroupsTruncated = false;
+  let subGroupsTotal: number | null = null;
   /** The rendered window (F4); the first page until the view says otherwise. */
   let win: [number, number] = [0, PAGE_SIZE - 1];
   let readingStale = false;
@@ -694,7 +700,7 @@ export function createDbStore(dbId: string, deps: DbDeps, source?: ViewSource): 
 
   let state: DbState = {
     status, info, rows: [], total: 0, hasMore: false, loadingMore: false, error: null, stale: false, seenVersion: 0,
-    views: [], view: null, draft: null, search: '', searchApplied: '', groups: [], subGroups: [], groupsTruncated: false, subGroupsTruncated: false, calculations: {}, people: {}, staleRows, gap: null,
+    views: [], view: null, draft: null, search: '', searchApplied: '', groups: [], subGroups: [], groupsTruncated: false, groupsTotal: null, subGroupsTruncated: false, subGroupsTotal: null, calculations: {}, people: {}, staleRows, gap: null,
     calendarWindow: null, noDate: null,
   };
   const listeners = new Set<() => void>();
@@ -811,7 +817,7 @@ export function createDbStore(dbId: string, deps: DbDeps, source?: ViewSource): 
     const range = calendarRange();
     state = {
       status, info, rows: shown(), total, hasMore: cursor !== null, loadingMore, error, stale, seenVersion: Math.max(seen, info?.schema_version ?? 0),
-      views: views(), view: activeView(), draft: currentDraft(), search, searchApplied, groups: shownGroups('group'), subGroups: shownGroups('sub_group'), groupsTruncated, subGroupsTruncated, calculations, people, staleRows, gap,
+      views: views(), view: activeView(), draft: currentDraft(), search, searchApplied, groups: shownGroups('group'), subGroups: shownGroups('sub_group'), groupsTruncated, groupsTotal, subGroupsTruncated, subGroupsTotal, calculations, people, staleRows, gap,
       calendarWindow: range && { from: range.from, to: range.to },
       noDate: range && noDate ? { rows: withPending(noDate.rows), total: noDate.total, hasMore: noDate.cursor !== null } : null,
     };
@@ -921,10 +927,16 @@ export function createDbStore(dbId: string, deps: DbDeps, source?: ViewSource): 
 
   /** Per board column: how many of its first cards the last read gave in their place (review M3). */
   const inPlace = new Map<string, number>();
-  /** Each board column's next cursor: after the cards it holds, while it holds fewer than its count. */
+  /**
+   * Each board column's next cursor. A column holding only the cards the per-group read gave keeps
+   * the server's own cursor (its per-group caps may give a column fewer cards than asked, P5-R84);
+   * one holding more (cards it loaded, kept through a notice) continues after them, while it holds
+   * fewer than its count.
+   */
   const columnCursors = (list: QueryGroup[], v: number): QueryGroup[] =>
     list.map((x) => {
       const held = confirmed.filter((r) => r.group === x.key).length;
+      if (x.next_cursor !== undefined && held <= (inPlace.get(x.key) ?? 0)) return x;
       return { ...x, next_cursor: held < x.count ? cursorAt(dbId, held, v, x.key) : null };
     });
 
@@ -996,7 +1008,9 @@ export function createDbStore(dbId: string, deps: DbDeps, source?: ViewSource): 
       people = result.people ?? {};
       subGroups = result.sub_groups ?? [];
       groupsTruncated = result.groups_truncated === true;
+      groupsTotal = groupsTruncated ? (result.groups_total ?? null) : null;
       subGroupsTruncated = result.sub_groups_truncated === true;
+      subGroupsTotal = subGroupsTruncated ? (result.sub_groups_total ?? null) : null;
     };
     if (perGroup && result.groups) {
       // Cards a column loaded beyond its first ones (`loadMore(group)`) stay (Task 3 review M2): read

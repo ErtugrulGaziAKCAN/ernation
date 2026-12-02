@@ -17,6 +17,8 @@ import { hiddenViewIdsSql, linkJsonSql, maskViewsIn } from './views';
 const MAX_BODY = 65_536;
 /** A block id in a host body. */
 const MAX_BLOCK_ID = 100;
+/** A block id as editors make them (UUIDs, nanoids): one JSON never escapes, so the cleanup finds it (final review M5). */
+const BLOCK_ID = /^[A-Za-z0-9_-]{1,100}$/;
 
 const body = (c: Context<AppEnv>) => {
   requireJson(c);
@@ -61,7 +63,7 @@ linkedViews.post('/', async (c) => {
   const me = await requireUser(c);
   const { host, block, database, copy_from: copyFrom } = await body(c);
   if (typeof host !== 'string' || typeof database !== 'string' || !UUID.test(host) || !UUID.test(database)) fail(404, 'page_not_found');
-  if (typeof block !== 'string' || block.length < 1 || block.length > MAX_BLOCK_ID) fail(400, 'invalid_request');
+  if (typeof block !== 'string' || !BLOCK_ID.test(block)) fail(400, 'invalid_request');
   if (!(copyFrom === undefined || copyFrom === null || (typeof copyFrom === 'string' && UUID.test(copyFrom)))) fail(400, 'invalid_request');
   const input = { host, block, database, ...(typeof copyFrom === 'string' ? { copy_from: copyFrom } : {}) };
   return jsonText(c, unwrap(await workspace(c.env).createLinkedView(callerOf(me), input)), 201);

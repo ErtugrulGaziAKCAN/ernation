@@ -409,6 +409,12 @@ export function DatabaseView({
             onOpenRow={openRow}
           />
         )}
+        {/* A grouped table, list or gallery past its 1000 groups (P5-R85); the board says its own. */}
+        {!version && state.groupsTruncated && !['board', 'chart', 'calendar', 'form'].includes(state.view?.type ?? '') && (
+          <p className="db-empty-note" role="note" data-testid="db-groups-truncated">
+            {m.database.views.moreGroups(Math.max(0, (state.groupsTotal ?? state.groups.length) - state.groups.length))}
+          </p>
+        )}
         {!version && searching && state.status === 'ready' && state.rows.length === 0 && (
           <p className="db-empty-note db-search-empty" data-testid="db-search-empty">
             {m.database.views.emptySearch}

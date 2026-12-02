@@ -18,7 +18,8 @@
 // Plan 5 Task 1 adds view writes: the DO's PATCH views, the Worker's PATCH views (DO stubbed) and
 // GET /api/linked-views/:id (D1 only). Task 2 adds a board query (search, 3 calculations, a status
 // group, 25 rows per column), a 500-row ids query, 50-row moves in the DO and the Worker's move and
-// linked-view query routes (DO stubbed).
+// linked-view query routes (DO stubbed). P5-R84/R85 add 10,000 rows grouped by the exact title: a
+// grouped table (1000 of 10,000 groups) and swimlanes (50 of 10,000), in the DO and through the Worker.
 //
 // Usage: node worker/bench/db-cpu.mjs [--runs 10]
 import { build } from 'esbuild';
@@ -386,4 +387,45 @@ for (let i = 0; i < Math.max(RUNS, 30); i++) {
 }
 const wq = median(samples.map((s) => s.ms));
 report('Worker: POST …/query with link (DO stubbed, board answer)', samples, `estimate on Workers ${(wq + samples[0].d1).toFixed(1)} ms`);
+
+// P5-R84/R85 group caps on 10,000 rows with distinct titles: a grouped table by the exact title
+// (1000 of 10,000 groups, 100 rows), a board by status with swimlanes by the exact title (50 of
+// 10,000 lanes, ≤ 500 cards), and the Worker passing the largest answer through.
+const BIG = 10_000;
+const big = await newDb('On bin', [{ name: 'Durum', type: 'status' }]);
+const bigDurum = pid(JSON.parse(sql.prepare('SELECT schema FROM databases WHERE page_id = ?').get(big).schema), 'Durum');
+sql.prepare(
+  `WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < ?2)
+   INSERT INTO pages (id, parent_id, parent_kind, kind, space_kind, space_id, acl_id, title, search_title, search_body, position, created_by, created_at, edited_by, edited_at, props)
+   SELECT lower(hex(randomblob(4)) || '-' || hex(randomblob(2)) || '-4' || substr(hex(randomblob(2)), 2) || '-a' || substr(hex(randomblob(2)), 2) || '-' || hex(randomblob(6))),
+          d.id, 'database', 'row', d.space_kind, d.space_id, d.acl_id, 'Kart ' || i, 'kart ' || i, '', 'a' || printf('%05d', i), ?3, 1764000000000 + i, ?3, 1764000000000 + i,
+          json_object(?4, CASE i % 3 WHEN 0 THEN ?5 WHEN 1 THEN ?6 ELSE ?7 END)
+   FROM n, pages d WHERE d.id = ?1`,
+).run(big, BIG, caller.id, bigDurum.id, opt(bigDurum, 0), opt(bigDurum, 1), opt(bigDurum, 2));
+const tableInput = { group_by: { property: 'title', by: 'exact' }, page_size: 100, tz: 'Europe/Istanbul', locale: 'tr', week_start: 'monday' };
+const lanesInput = { group_by: { property: bigDurum.id }, sub_group_by: { property: 'title', by: 'exact' }, per_group: 25, tz: 'Europe/Istanbul', locale: 'tr', week_start: 'monday' };
+const capped = {};
+for (const [name, body, check] of [
+  ['grouped table by exact title (1000 of 10,000 groups, 100 rows)', tableInput, (a) => a.groups.length === 1000 && a.groups_total === BIG && a.rows.length === 100],
+  ['board by status, swimlanes by exact title (50 of 10,000 lanes)', lanesInput, (a) => a.sub_groups.length === 50 && a.sub_groups_total === BIG && a.rows.length <= 500],
+]) {
+  await inst.query(caller, big, body, { level: 'full' });
+  samples = [];
+  for (let i = 0; i < RUNS; i++) samples.push(await measure(() => inst.query(caller, big, body, { level: 'full' })));
+  const a = JSON.parse(samples[0].r.value);
+  if (!check(a)) throw new Error(`unexpected capped answer: ${name}`);
+  capped[name] = samples[0].r.value;
+  report(`DO: warm ${name}`, samples, `${(samples[0].r.value.length / 1024).toFixed(0)} KB answer`);
+  const capEnv = { ...env, WORKSPACE: { idFromName: (n) => n, get: () => ({ query: async () => ({ ok: true, value: capped[name] }) }) } };
+  samples = [];
+  for (let i = 0; i < Math.max(RUNS, 30); i++) {
+    samples.push(await measure(async () => {
+      const res = await call(`/api/databases/${big}/query`, json('POST', body, { cookie }), capEnv);
+      if (res.status !== 200) throw new Error(`capped query: ${res.status} ${await res.text()}`);
+      await res.text();
+    }));
+  }
+  const wc = median(samples.map((s) => s.ms));
+  report(`Worker: POST …/query, ${name} (DO stubbed)`, samples, `estimate on Workers ${(wc + samples[0].d1).toFixed(1)} ms`);
+}
 console.table(rows);

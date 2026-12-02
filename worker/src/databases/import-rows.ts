@@ -21,6 +21,13 @@ export const IMPORT_BODY_BYTES = 60 * 1024;
  * plain row writes have none either, carried to the final review).
  */
 export const IMPORT_ROWS_PER_HOUR = 15_000;
+/**
+ * Other rows one import call's relations may change (two-way partners; final review M2, as
+ * FORM_MAX_LINKED_ROWS caps a form's submission): one a row on average. A partner row writes about
+ * 7 D1 rows, so the largest call stays near 200 × 9 + 200 × 7 ≈ 3,200 rows, about a fifth of the
+ * hourly budget; more → 400 invalid_property_value naming the relation, nothing written.
+ */
+export const IMPORT_MAX_LINKED_ROWS = 200;
 
 /**
  * Workspace.importRows: `rows` (`{ title, values? }`, values by property id as POST …/rows takes
@@ -38,6 +45,6 @@ export async function importRows(ctx: RowsCtx, by: Caller, dbId: string, rows: u
     // Only these fields: never `after` or an icon (the rows go at the end, in order).
     clean.push(values === undefined ? { title } : { title, values: values as Record<string, unknown> });
   }
-  const r = await createRows(ctx, by, dbId, clean, { max: IMPORT_MAX_ROWS, count: true });
+  const r = await createRows(ctx, by, dbId, clean, { max: IMPORT_MAX_ROWS, count: true, maxLinked: IMPORT_MAX_LINKED_ROWS });
   return r;
 }

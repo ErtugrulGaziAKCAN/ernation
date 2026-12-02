@@ -20,14 +20,17 @@ export const isCleanupDay = (now: number) => new Date(now).getUTCDay() === 1;
 /**
  * Deletes, at most `limit`, the `linked_views` rows soft-deleted over a day ago and those older
  * than a day whose host page's body no longer holds their block (`"id":"<block>"` in
- * `content_json`; a page with no body holds none). The number deleted.
+ * `content_json`). Only a D1 copy written after the link was made can tell (final review M5): a
+ * host whose copy is older, or that has none (a frozen room, a failing copy), keeps its links.
+ * Block ids are `[A-Za-z0-9_-]` (linked.ts), so the JSON never escapes them. The number deleted.
  */
 export async function cleanupLinkedViews(env: Pick<Env, 'DB'>, now: number, limit = LINKED_CLEANUP_LIMIT): Promise<number> {
   const r = await env.DB.prepare(
     `DELETE FROM linked_views WHERE id IN (
        SELECT l.id FROM linked_views l
        WHERE (l.deleted_at IS NOT NULL AND l.deleted_at < ?1)
-          OR (l.created_at < ?1 AND NOT EXISTS (SELECT 1 FROM pages h WHERE h.id = l.host_id AND instr(h.content_json, '"id":"' || l.block_id || '"') > 0))
+          OR (l.created_at < ?1 AND NOT EXISTS (SELECT 1 FROM pages h WHERE h.id = l.host_id
+                AND (instr(h.content_json, '"id":"' || l.block_id || '"') > 0 OR COALESCE(h.content_edited_at, 0) < l.created_at)))
        LIMIT ?2)`,
   )
     .bind(now - LINKED_CLEANUP_GRACE_MS, limit)

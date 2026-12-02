@@ -122,7 +122,11 @@ export type QueryResult = {
   calculations?: Record<string, Computed>;
   /** More groups (sub-groups) were left than `max_groups` (`max_sub_groups`): the rest and their rows are cut. */
   groups_truncated?: true;
+  /** With `groups_truncated`: how many groups there were before the cut (of the reader's masked rows, after the view's hidden groups). */
+  groups_total?: number;
   sub_groups_truncated?: true;
+  /** With `sub_groups_truncated`: how many sub-groups there were before the cut. */
+  sub_groups_total?: number;
 };
 
 /** Board columns and table groups as a view sets them (views `GroupSettings`; repeated here so the query layer does not import views). */
@@ -153,12 +157,23 @@ export const MAX_SEARCH_CHARS = 200;
 /** Groups and sub-groups a query may cap itself to (a chart: "200 grup, 50 alt grup"). */
 export const MAX_GROUPS = 200;
 export const MAX_SUB_GROUPS = 50;
+/**
+ * Groups a grouped query answers when it asks no cap and reads no `per_group` (a grouped table,
+ * list or gallery, MCP `query`; P5-R85): the rest are cut (`groups_truncated`, `groups_total`).
+ * Sub-groups (board swimlanes) default to MAX_SUB_GROUPS.
+ */
+export const DEFAULT_MAX_GROUPS = 1000;
 /** Days a calendar window may hold (a month grid is 42, Plan 5 Task 13). */
 export const MAX_RANGE_DAYS = 62;
 /** Rows one `range` query may answer (F4: a calendar window is one call). */
 export const MAX_RANGE_PAGE_SIZE = 500;
 /** Rows per group of a board's first read (`per_group`). */
 export const MAX_PER_GROUP = 100;
+/**
+ * Entries one `per_group` read may answer across all its groups (P5-R84, F4): the per-group size
+ * shrinks to fit (`perGroupSize`), and such a read caps its groups at MAX_GROUPS unless it asks fewer.
+ */
+export const MAX_PER_GROUP_ROWS = 500;
 
 export const MAX_FILTER_DEPTH = 3;
 export const MAX_CONDITIONS = 100;

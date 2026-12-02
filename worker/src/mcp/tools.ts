@@ -665,7 +665,7 @@ const queryTool: ToolDef<z.ZodObject<{
   name: 'query',
   title: 'Query a database',
   description:
-    'The rows of a database you can see, filtered, sorted and grouped, at most 100 per call (`page_size`; then `next_cursor`, passed back as `cursor`). Name properties, options and people by name or email, as fetch shows them. Each row comes with `id`, `url`, `title`, `properties` by name, `hidden_pages` (relation targets you cannot see) and `properties_edited_at`; `total` counts every match. Use for "list/find/count tasks where…". / Türkçe: Veritabanının görebildiğiniz satırlarını süzer, sıralar, gruplar (alan ve seçenek adlarıyla); en çok 100 satır, devamı next_cursor ile.',
+    'The rows of a database you can see, filtered, sorted and grouped, at most 100 per call (`page_size`; then `next_cursor`, passed back as `cursor`). Name properties, options and people by name or email, as fetch shows them. Each row comes with `id`, `url`, `title`, `properties` by name, `hidden_pages` (relation targets you cannot see) and `properties_edited_at`; `total` counts every match; with `group_by` at most 1000 groups (`groups_truncated`, `groups_total` and a `note` when more were cut). Use for "list/find/count tasks where…". / Türkçe: Veritabanının görebildiğiniz satırlarını süzer, sıralar, gruplar (alan ve seçenek adlarıyla); en çok 100 satır, devamı next_cursor ile.',
   inputSchema: z.object({
     database: PAGE_ID,
     filter: z

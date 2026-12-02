@@ -1,4 +1,4 @@
-import { MAX_MARKDOWN_CHARS, type Block } from '@ernation/shared';
+import { MAX_MARKDOWN_CHARS, parseTag, type Block } from '@ernation/shared';
 import { HTTPException } from 'hono/http-exception';
 import { checkLevel, pageAccess, type PageInfo } from '../acl/acl';
 import { errorBody, fail } from '../auth/http';
@@ -22,15 +22,15 @@ export type ContentInput = { mode: 'replace' | 'append'; markdown?: string; bloc
  * The databases named by inline database tags (`<database id="…"/>`, no `link`) in ErNation
  * markdown: each one's block is that database itself (F13), so a write may hold it only in the
  * database's parent page (`writeContentWithPage` checks which; the rest are dropped, never created).
+ * Tags are read as the markdown parser reads them (`parseTag`: any case, either quote; final review M4).
  */
 export function refTagIds(markdown: string): string[] {
-  if (!markdown.includes('<database')) return [];
+  if (!/<database/i.test(markdown)) return [];
   const ids = new Set<string>();
-  for (const m of markdown.matchAll(/<database\b([^>]*)\/?>/g)) {
-    const attrs = m[1] ?? '';
-    if (/\blink\s*=\s*"[^"]+"/.test(attrs)) continue;
-    const id = /\bid\s*=\s*"([^"]*)"/.exec(attrs)?.[1];
-    if (id) ids.add(id);
+  for (const m of markdown.matchAll(/<database\b/gi)) {
+    const tag = parseTag(markdown, m.index);
+    if (!tag || tag.name !== 'database' || tag.attrs.link) continue;
+    if (tag.attrs.id) ids.add(tag.attrs.id);
   }
   return [...ids].slice(0, 500);
 }

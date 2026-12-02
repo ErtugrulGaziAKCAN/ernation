@@ -1142,6 +1142,8 @@ export const tr = {
       loadLimit: 'Yükleme sınırı',
       all: 'Tümü',
       emptySearch: 'Aramanızla eşleşen satır yok.',
+      /** Ours (P5-R85): a grouped table, list or gallery shows its first 1000 groups; the rest are named by count. */
+      moreGroups: (n: number) => `${n} grup daha gösterilmiyor. Görünüm ilk 1000 grubu gösterir; diğerleri için görünümü süzün ya da grupları gizleyin.`,
       /** Accessible names and counts (ours). */
       views: 'Görünümler',
       tabMenu: (name: string) => `“${name}” görünümünün seçenekleri`,
@@ -1392,6 +1394,11 @@ export const tr = {
       columnCalc: 'Sütun hesabı',
       none: 'Yok',
       hiddenGroups: 'Gizli gruplar',
+      /** Ours (P5-R84): a board shows its first 200 groups; the rest are named by count. */
+      moreGroups: (n: number) => `${n} grup daha`,
+      moreGroupsHint: 'Pano ilk 200 grubu gösterir. Diğerleri için görünümü süzün ya da grupları gizleyin.',
+      /** Ours (P5-R85): swimlanes stop at 50. */
+      moreLanes: (n: number) => `${n} kulvar daha gösterilmiyor. Pano ilk 50 kulvarı gösterir; diğerleri için görünümü süzün ya da kulvarları gizleyin.`,
       newPage: 'Yeni sayfa',
       noGroup: 'Grup yok',
       ungrouped: 'Bu pano gruplanmadı. Gruplamak için bir alan seçin.',

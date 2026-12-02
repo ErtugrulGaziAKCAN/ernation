@@ -206,6 +206,13 @@ dbAnswers = {
   written: JSON.stringify({ row: agentRow(3) }),
   // Workspace.duplicatePages' answer: the copy's page JSON and where it is (Plan 4 Task 9).
   duplicated: JSON.stringify({ page: { ...pageRow(1), kind: 'page', parent_id: ts, parent_kind: 'teamspace', cover: null, locked: false }, parent: { kind: 'teamspace', id: ts } }),
+  // P5-R85: grouped by the exact title of 10,000 rows, the DO answers its first 1000 groups.
+  grouped: JSON.stringify({
+    version: 7, total: 1000, rows: Array.from({ length: 100 }, (_, i) => ({ ...agentRow(i), group: `Görev ${i}: raporu gözden geçir` })),
+    groups: Array.from({ length: 1000 }, (_, i) => ({ key: `Görev ${i}: raporu gözden geçir`, value: `Görev ${i}: raporu gözden geçir`, count: 1 })),
+    groups_truncated: true, groups_total: 10000, note: 'Only the first 1000 of 10000 groups are listed. Their rows are left out; filter the query to reach the others.',
+    next_cursor: 'eyJkIjoieCIsIm8iOjEwMCwidiI6N30',
+  }),
 };
 const rowProps = (i) => ({ Durum: 'Sürüyor', Etiketler: ['acil', 'yeni'], Tarih: '2026-12-05', Sorumlu: ['owner@bench.test'], Puan: i, Telefon: '+90 555', Proje: [`${ORIGIN}/p/${projeler}`] });
 
@@ -258,6 +265,11 @@ const scenarios = [
   ['move-pages ×3 under GOREV-1 (one address lookup)', 'moveRow'],
   // Plan 4 Task 9: the Worker resolves the id and passes the DO's JSON through.
   ['duplicate-page (DO stubbed)', () => mcp('tools/call', { name: 'duplicate-page', arguments: { id: gorevRow } })],
+  // P5-R85: the largest grouped answer (1000 groups + 100 rows, ~150 KB) through the JSON-RPC answer.
+  ['query grouped by exact title (1000 of 10,000 groups; DO stubbed)', () => {
+    workspaceStub.query = async () => ({ ok: true, value: dbAnswers.grouped });
+    return mcp('tools/call', { name: 'query', arguments: { database: gorevler, group_by: { property: 'Ad', by: 'exact' } } });
+  }],
 ];
 
 const rows = [];

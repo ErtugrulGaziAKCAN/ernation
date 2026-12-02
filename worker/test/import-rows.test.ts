@@ -2,7 +2,7 @@ import { env, runInDurableObject } from 'cloudflare:test';
 import { beforeAll, describe, expect, it } from 'vitest';
 import type { Env } from '../src/env';
 import type { Workspace } from '../src/databases/workspace-do';
-import { dbHelpers, json, pid, query, refusal } from './db-helpers';
+import { dbHelpers, json, ops, pid, query, refusal, rows as dbRows } from './db-helpers';
 import { bootstrapOwner, createTeamspace, newUser, send, type Who } from './helpers';
 
 // Row imports (Plan 5 Task 10, F14): a table turned into a database sends its rows to
@@ -126,5 +126,40 @@ describe('POST /api/databases/:id/rows/import', () => {
     // About 9 per row: the page row and its index entries, its change row and its index entries.
     expect(written).toBeLessThanOrEqual(9200);
     expect(written).toBeLessThan(15_000);
+  });
+});
+
+describe('import and the database lock (final review M1)', () => {
+  it('an import that adds options to a locked database → 409 page_locked, nothing written; known options import', async () => {
+    const { id, schema } = await newDb(ali, 'Kilitli aktarım', [{ name: 'Tür', type: 'select', config: { options: [{ name: 'Kitap' }] } }]);
+    const tur = pid(schema, 'Tür');
+    expect((await send('PATCH', `/api/pages/${id}`, ali, { locked: true })).status).toBe(200);
+    expect(await refusal(await importRows(ali, id, [{ title: 'A', values: { [tur]: { name: 'Kitap' } } }, { title: 'B', values: { [tur]: { name: 'Dergi' } } }]))).toEqual({ status: 409, code: 'page_locked' });
+    expect((await query(ali, id)).total).toBe(0);
+    const res = await importRows(ali, id, [{ title: 'A', values: { [tur]: { name: 'Kitap' } } }]);
+    expect(res.status, await res.clone().text()).toBe(201);
+    expect((await query(ali, id)).total).toBe(1);
+  });
+});
+
+describe('import and two-way relations (final review M2)', () => {
+  it('an import call changing more than 200 partner rows is refused and writes nothing; 200 pass with their mirrors', async () => {
+    const kayitlar = await newDb(ali, 'Aktarım kayıtları');
+    const targets = (await dbRows(ali, kayitlar.id, Array.from({ length: 202 }, (_, i) => ({ title: `Kayıt ${i + 1}` })))).map((r) => r.id as string);
+    const { id } = await newDb(ali, 'İlişkili aktarım');
+    const bagli = pid(await ops(ali, id, [{ op: 'add', property: { name: 'Bağlı', type: 'relation', config: { target: kayitlar.id }, two_way: true, partner_name: 'Aktarılanlar' } }]), 'Bağlı');
+    const partnerRows = async () =>
+      (await e.DB.prepare(`SELECT COUNT(*) AS n FROM pages WHERE parent_id = ? AND props <> '{}' AND props IS NOT NULL`).bind(kayitlar.id).first<number>('n'))!;
+    const version = await e.DB.prepare('SELECT version FROM databases WHERE page_id = ?').bind(kayitlar.id).first<number>('version');
+    // 101 rows, two partners each: 202 other rows.
+    const over = Array.from({ length: 101 }, (_, i) => ({ title: `S${i}`, values: { [bagli]: [targets[2 * i]!, targets[2 * i + 1]!] } }));
+    expect(await refusal(await importRows(ali, id, over))).toEqual({ status: 400, code: 'invalid_property_value', params: { property: 'Bağlı' } });
+    expect((await query(ali, id)).total).toBe(0);
+    expect(await partnerRows()).toBe(0);
+    expect(await e.DB.prepare('SELECT version FROM databases WHERE page_id = ?').bind(kayitlar.id).first<number>('version')).toBe(version);
+    // 100 rows, two each: exactly 200 partners pass, each with its mirror.
+    const res = await importRows(ali, id, over.slice(0, 100));
+    expect(res.status, await res.clone().text()).toBe(201);
+    expect(await partnerRows()).toBe(200);
   });
 });

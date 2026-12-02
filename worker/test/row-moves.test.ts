@@ -302,6 +302,20 @@ describe('row moves', () => {
     expect(await stored(db)).toEqual(before);
   });
 
+  it('a locked database: moves still write values, and a move never adds an option (final review M1)', async () => {
+    const { id: db, schema } = await newDb(ali, 'Kilitli pano', [{ name: 'Etiket', type: 'select', config: { options: [{ name: 'Mavi' }, { name: 'Yeşil' }] } }]);
+    const etiket = pid(schema, 'Etiket');
+    const [mavi, yesil] = optionsOf(schema, 'Etiket').map((o) => o.id) as [string, string];
+    const [a] = await rows<Row>(ali, db, [{ title: 'A', values: { [etiket]: mavi } }]);
+    expect((await send('PATCH', `/api/pages/${db}`, ali, { locked: true })).status).toBe(200);
+    const [out] = await moved(ali, db, [{ id: a!.id, group: { property: etiket, from: mavi, to: yesil } }]);
+    expect(out!.values[etiket]).toBe(yesil);
+    // A column that is no option is refused, and the schema stays as it was.
+    const before = await e.DB.prepare('SELECT schema FROM databases WHERE page_id = ?').bind(db).first<string>('schema');
+    expect((await move(ali, db, [{ id: a!.id, group: { property: etiket, from: yesil, to: 'Sarı' } }])).status).toBe(400);
+    expect(await e.DB.prepare('SELECT schema FROM databases WHERE page_id = ?').bind(db).first<string>('schema')).toBe(before);
+  });
+
   it("a move logs one 'row' change per moved row and sends one changed notice", async () => {
     const { id: db } = await newDb(ali, 'Günlük');
     const made = await rows<Row>(ali, db, ['A', 'B', 'C', 'D'].map((title) => ({ title })));

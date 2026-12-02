@@ -481,6 +481,12 @@ export function Board(props: {
               />
             );
           })}
+          {state.groupsTruncated && (
+            <div className="board-truncated" data-testid="board-groups-truncated" role="note" title={mb.moreGroupsHint}>
+              <div className="board-hidden-title">{mb.moreGroups(Math.max(0, (state.groupsTotal ?? columns.length) - columns.length))}</div>
+              <p className="board-truncated-hint">{mb.moreGroupsHint}</p>
+            </div>
+          )}
           {hiddenKeys.length > 0 && (
             <div className="board-hidden" data-testid="board-hidden-groups">
               <div className="board-hidden-title">{mb.hiddenGroups}</div>
@@ -543,6 +549,11 @@ export function Board(props: {
               </section>
             );
           })}
+          {subGrouping && state.subGroupsTruncated && (
+            <p className="board-truncated-hint board-lanes-truncated" role="note" data-testid="board-lanes-truncated">
+              {mb.moreLanes(Math.max(0, (state.subGroupsTotal ?? state.subGroups.length) - state.subGroups.length))}
+            </p>
+          )}
           {subGrouping && columns.some((c) => c.next_cursor) && (
             <div className="board-lane-row board-more-row">
               {columns.map((c) => (

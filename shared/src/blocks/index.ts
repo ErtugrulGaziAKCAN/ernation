@@ -22,5 +22,6 @@ export type { Block, InlineContent, InlineEquation, Link, Mention, PmNode, Style
 export { blocksToPmDoc, pmDocToBlocks } from './pm';
 export { copyFragment, hasSubpageBlock, readBlocks, removeSubpageBlocks, swapRefBlocks, writeBlocks } from './yjs';
 export { blocksToMarkdown, markdownToBlocks } from './markdown';
+export { parseTag } from './markdown-inline';
 export { blocksToText } from './text';
 export { parseBlocks, parseInline, structureProblem } from './validate';

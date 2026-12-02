@@ -4,7 +4,10 @@ import {
   calculate,
   encodeCursor,
   matchesSearch,
+  MAX_GROUPS,
+  MAX_PER_GROUP_ROWS,
   pagePerGroup,
+  perGroupSize,
   runQuery,
   validateQuery,
   type QueryCtx,
@@ -233,6 +236,19 @@ describe('group settings, per-group paging and caps', () => {
     expect(tags.groups!.map((g) => g.key)).toEqual(['tag-bos', 'tag-yazi', 'tag-tasa', '']);
   });
 
+  it('whole-set calculations leave out the rows of hidden groups, as the entries do (final review M3)', () => {
+    const q = { group_by: { property: P.durum.id } };
+    const all = run(q, { calculations: { title: 'count', [P.sayi.id]: 'sum' } });
+    const hid = run(q, { calculations: { title: 'count', [P.sayi.id]: 'sum' }, group_settings: settings({ hidden: ['st-basla'] }) });
+    // Başlanmadı holds Toplantı notları (10) and Taslak (20).
+    expect(all.calculations![P.sayi.id]).toEqual(n(42));
+    expect(hid.calculations![P.sayi.id]).toEqual(n(12));
+    expect(hid.calculations!.title).toEqual(n(new Set(hid.entries.map((e) => e.row.id)).size));
+    // A multi-group row counts once while one of its groups is shown.
+    const tags = run({ group_by: { property: P.etiketler.id } }, { calculations: { title: 'count' }, group_settings: settings({ hidden: ['tag-tasa'] }) });
+    expect(tags.calculations!.title).toEqual(n(new Set(tags.entries.map((e) => e.row.id)).size));
+  });
+
   it("per_group 2 returns two rows per group with each group's next_cursor", () => {
     const r = run({ group_by: { property: P.durum.id, by: 'group' } });
     const paged = pagePerGroup(r, 2, (key, offset) => encodeCursor(DB, offset, 9, key));
@@ -247,6 +263,29 @@ describe('group settings, per-group paging and caps', () => {
       ['complete', 2, null],
     ]);
     expect(JSON.parse(atob(paged.groups[1]!.next_cursor!.replace(/-/g, '+').replace(/_/g, '/')))).toEqual({ d: DB, o: 2, v: 9, g: 'in_progress' });
+  });
+
+  it('per_group answers at most MAX_PER_GROUP_ROWS entries: the per-group size shrinks with the number of groups (P5-R84)', () => {
+    // 300 groups (exact titles), 2 rows each: per_group 100 would answer 600 entries.
+    const many: QueryRow[] = [];
+    for (let i = 0; i < 600; i++) many.push({ ...ROWS[0]!, id: `r-${i}`, title: `Kart ${String(i % 300).padStart(3, '0')}`, values: {}, computed: {} });
+    const v = validateQuery(SCHEMA, { group_by: { property: 'title', by: 'exact' } });
+    if (!v.ok) throw new Error(JSON.stringify(v));
+    const r = runQuery(SCHEMA, many, v.query, ctx(), { max_groups: MAX_GROUPS });
+    expect(r.groups).toHaveLength(MAX_GROUPS);
+    expect(r.groups_truncated).toBe(true);
+    expect(r.groups_total).toBe(300);
+    const paged = pagePerGroup(r, 100, (key, offset) => `${key}@${offset}`);
+    expect(paged.entries.length).toBeLessThanOrEqual(MAX_PER_GROUP_ROWS);
+    expect(perGroupSize(100, MAX_GROUPS)).toBe(2);
+    // Each group still pages on from where its first rows stop.
+    expect(paged.groups.every((g) => g.next_cursor === null)).toBe(true);
+    const fewer = pagePerGroup(r, 1, (key, offset) => `${key}@${offset}`);
+    expect(fewer.entries).toHaveLength(MAX_GROUPS);
+    expect(fewer.groups[0]!.next_cursor).toBe(`${fewer.groups[0]!.key}@1`);
+    // Few groups keep the asked size.
+    expect(perGroupSize(25, 4)).toBe(25);
+    expect(perGroupSize(100, 7)).toBe(71);
   });
 
   it('max_groups 3 truncates and sets groups_truncated', () => {
@@ -264,6 +303,9 @@ describe('group settings, per-group paging and caps', () => {
     const sub = run({ group_by: { property: P.durum.id, by: 'group' }, sub_group_by: { property: P.etiketler.id } }, { max_sub_groups: 2 });
     expect(sub.sub_groups!.map((g) => g.key)).toEqual(['tag-tasa', 'tag-yazi']);
     expect(sub.sub_groups_truncated).toBe(true);
+    expect(sub.sub_groups_total).toBe(4);
+    // A cap that cuts nothing gives what no cap gives (P5-R85 defaults stay cheap).
+    expect(run(q, { max_groups: 1000, max_sub_groups: 50 })).toEqual(run(q));
   });
 });
 

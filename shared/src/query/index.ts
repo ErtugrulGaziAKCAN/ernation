@@ -3,7 +3,7 @@
 // in-view search, calculations, group settings and row moves.
 export * from './types';
 export { RELATIVE_DAYS, type RelativeDay, type WeekStart } from '../database/dates';
-export { groupSlice, pagePerGroup, runQuery, validateQuery, type QueryCheck } from './run';
+export { groupSlice, pagePerGroup, perGroupSize, runQuery, validateQuery, type QueryCheck } from './run';
 export { cursorJson, encodeCursor } from './cursor';
 // The order of a view's sorts, for a client placing a changed row where the sort puts it (a sorted board, Plan 5 Task 6).
 export { rowComparator } from './sort';

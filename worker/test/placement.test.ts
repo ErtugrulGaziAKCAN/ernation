@@ -238,4 +238,13 @@ describe('content writes with database tags (REST and MCP update-page, F13)', ()
     expect(await refs(parent)).toHaveLength(2);
     expect(await e.DB.prepare('SELECT COUNT(*) AS n FROM linked_views').first<number>('n')).toBe(links);
   });
+
+  it('tags in any case and with single quotes are read as the parser reads them (final review M4)', async () => {
+    const { id } = await inlineDb(ali, 'Büyük harf');
+    const elsewhere = await pageFor([[ali, 'full']]);
+    for (const md of [`<DATABASE id='${id}'/>`, `<Database ID="${id}" />`, `<database id=${id}>`]) {
+      expect((await send('PUT', `/api/pages/${elsewhere}/content`, ali, { mode: 'replace', markdown: `Önce\n${md}\nSonra` })).status).toBe(200);
+      expect(await refs(elsewhere)).toEqual([]);
+    }
+  });
 });

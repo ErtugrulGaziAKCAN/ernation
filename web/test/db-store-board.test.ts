@@ -120,6 +120,96 @@ describe('a board in the store', () => {
     ten.store.stop();
   });
 
+  it("keeps the server's group cap: groups_truncated with the total, fewer cards a column, and each column loads on (P5-R84)", async () => {
+    // 300 columns of 3 cards: the server answers 200 columns and 2 cards each (500 rows a call at most).
+    const order = Array.from({ length: 300 }, (_, i) => `g${String(i).padStart(3, '0')}`);
+    const rows = order.flatMap((key) => [0, 1, 2].map((j) => row(`${key}-${j}`, { durum: key })));
+    const server = boardServer(() => rows, (r) => [r.values.durum as string], order);
+    const capped = vi.fn(async (body: QueryBody): Promise<QueryResult> => {
+      if (body.per_group === undefined) return server.fn(body);
+      const per = Math.max(1, Math.min(body.per_group, Math.floor(500 / 200)));
+      const full = await server.fn({ ...body, per_group: per });
+      const kept = new Set(order.slice(0, 200));
+      return { ...full, rows: full.rows.filter((r) => kept.has(r.group!)), groups: full.groups!.filter((g) => kept.has(g.key)), groups_truncated: true, groups_total: 300 };
+    });
+    const { store } = open(boardView(), { ...server, fn: capped });
+    store.start();
+    await flush();
+    expect(server.sent[0]!.per_group).toBe(2);
+    expect(capped.mock.calls[0]![0].per_group).toBe(25);
+    const state = store.getState();
+    expect(state.groupsTruncated).toBe(true);
+    expect(state.groupsTotal).toBe(300);
+    expect(state.groups).toHaveLength(200);
+    expect(state.rows).toHaveLength(400);
+    // A column goes on from the cards the server gave, by its own cursor.
+    await store.loadMore('g007');
+    expect(server.sent.at(-1)).toMatchObject({ group: 'g007' });
+    expect(columnOf(store.getState().rows, 'g007')).toEqual(['g007-0', 'g007-1', 'g007-2']);
+    expect(store.getState().groups.find((g) => g.key === 'g007')!.next_cursor).toBeNull();
+    store.stop();
+  });
+
+  it("a notice on a capped board re-reads the shown cards first, holds every card once, and keeps the server's cut (P5-R83 I2 with P5-R84)", async () => {
+    const order = Array.from({ length: 300 }, (_, i) => `g${String(i).padStart(3, '0')}`);
+    const rows = order.flatMap((key) => [0, 1, 2].map((j) => row(`${key}-${j}`, { durum: key, sayi: 0 })));
+    const server = boardServer(() => rows, (r) => [r.values.durum as string], order);
+    const capped = vi.fn(async (body: QueryBody): Promise<QueryResult> => {
+      if (body.per_group === undefined) return server.fn(body);
+      const per = Math.max(1, Math.min(body.per_group, Math.floor(500 / 200)));
+      const full = await server.fn({ ...body, per_group: per });
+      const kept = new Set(order.slice(0, 200));
+      return { ...full, rows: full.rows.filter((r) => kept.has(r.group!)), groups: full.groups!.filter((g) => kept.has(g.key)), groups_truncated: true, groups_total: 300 };
+    });
+    const { store, notice } = open(boardView(), { ...server, fn: capped });
+    store.start();
+    await flush();
+    // The reader loads the rest of g010 and looks at its last card.
+    await store.loadMore('g010');
+    expect(columnOf(store.getState().rows, 'g010')).toEqual(['g010-0', 'g010-1', 'g010-2']);
+    store.showRows(['g010-2']);
+    await flush();
+    const edited = rows.find((r) => r.id === 'g010-2')!;
+    edited.values = { ...edited.values, sayi: 5 };
+    edited.props_edited_at = 900;
+    notice();
+    await vi.advanceTimersByTimeAsync(300);
+    await flush();
+    const state = store.getState();
+    // The server's cut stands: 200 columns, the total of 300 groups, every card held once.
+    expect(state.groups).toHaveLength(200);
+    expect(state.groupsTotal).toBe(300);
+    const ids = state.rows.map((r) => r.id);
+    expect(new Set(ids).size).toBe(ids.length);
+    expect(columnOf(state.rows, 'g010')).toEqual(['g010-0', 'g010-1', 'g010-2']);
+    expect(state.rows.find((r) => r.id === 'g010-2')!.values.sayi).toBe(5);
+    expect(state.staleRows.has('g010-2')).toBe(false);
+    // Each column's paging follows the server's per-group cursor: g000 goes on from the card it gave.
+    await store.loadMore('g000');
+    expect(columnOf(store.getState().rows, 'g000')).toEqual(['g000-0', 'g000-1', 'g000-2']);
+    store.stop();
+  });
+
+  it('keeps the server\'s swimlane and table group caps with their totals (P5-R85)', async () => {
+    const rows = [row('a', { durum: 'bsl', etiket: ['x'] }), row('b', { durum: 'tmm', etiket: ['y'] })];
+    const server = boardServer(() => rows, (r) => [r.values.durum as string], ['bsl', 'tmm']);
+    const flagged = vi.fn(async (body: QueryBody): Promise<QueryResult> => ({
+      ...(await server.fn(body)), sub_groups: [{ key: 'x', count: 1 }], sub_groups_truncated: true, sub_groups_total: 75, groups_truncated: true, groups_total: 1200,
+    }));
+    const lanes = open(boardView({ sub_group_by: { property: 'etiket' } } as Partial<StoredView>), { ...server, fn: flagged });
+    lanes.store.start();
+    await flush();
+    expect(lanes.store.getState()).toMatchObject({ subGroupsTruncated: true, subGroupsTotal: 75, groupsTruncated: true, groupsTotal: 1200 });
+    lanes.store.stop();
+    // A grouped table: the same flags, no per-group read.
+    const table = open({ id: 'v1', name: 'Tablo', type: 'table', group_by: { property: 'durum' } } as StoredView, { ...server, fn: flagged });
+    table.store.start();
+    await flush();
+    expect(flagged.mock.calls.at(-1)![0].per_group).toBeUndefined();
+    expect(table.store.getState()).toMatchObject({ groupsTruncated: true, groupsTotal: 1200 });
+    table.store.stop();
+  });
+
   it('rows a column loaded survive the next notice re-read, within F4 (≤ 3 queries, ≤ 300 rows), and the column goes on after them (Task 3 M2)', async () => {
     const rows = Array.from({ length: 160 }, (_, i) => row(`r${i}`, { durum: i < 150 ? 'bsl' : 'tmm' }));
     const server = boardServer(() => rows, (r) => [r.values.durum as string], ['bsl', 'tmm']);
