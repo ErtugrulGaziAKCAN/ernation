@@ -711,6 +711,12 @@ test('seed the sweep workspace', async ({ browser }) => {
   await write(history, ['# Haftalık rapor', 'İkinci sürüm: gözden geçirildi.', 'Yeni eklenen satır.'].join('\n\n'));
   await expect.poll(versions, { timeout: 20_000 }).toBe(2);
   const historyEmpty = await page({ kind: 'teamspace', id: genel }, TITLES.historyEmpty);
+  // A page in the trash with its sub-page (Plan 6 Task 13): the trash banner, and the sub-page's "parent is in the trash".
+  const trashedPage = await page({ kind: 'teamspace', id: genel }, TITLES.trashedPage);
+  await write(trashedPage, 'Bu not çöp kutusuna taşındı.');
+  const trashedChild = await page({ kind: 'page', id: trashedPage }, TITLES.trashedChild);
+  await write(trashedChild, 'Üst sayfasıyla birlikte çöp kutusunda.');
+  await apiIn(owner, 'DELETE', `/api/pages/${trashedPage}`);
   // The button block (Plan 6 Task 11): a page with the button "Toplantı notu" whose template holds a heading, a
   // to-do and an image of this page; the guest may view it (its button shows disabled).
   const buttonPage = await page({ kind: 'teamspace', id: genel }, TITLES.buttonPage, '📝');
@@ -732,7 +738,7 @@ test('seed the sweep workspace', async ({ browser }) => {
   const dbs = await seedDatabases(owner, genel, priv, memberId);
   const inline = await seedInline(owner, genel, closed, dbs.tasks);
   const seed: Seed = {
-    clientId, redirect: REDIRECT, genel, closed, tree, child, plan, long, privatePage, shared, editor, locked, allBlocks, menus, media, history, historyEmpty, buttonPage, ...dbs, ...inline,
+    clientId, redirect: REDIRECT, genel, closed, tree, child, plan, long, privatePage, shared, editor, locked, allBlocks, menus, media, history, historyEmpty, trashedPage, trashedChild, buttonPage, ...dbs, ...inline,
   };
   writeFileSync(SEED_FILE, JSON.stringify(seed, null, 2));
   await Promise.all([ctx.close(), memberCtx.close(), guestCtx.close()]);
