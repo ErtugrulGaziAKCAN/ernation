@@ -19,8 +19,12 @@ const REQUEST_TIMEOUT_MS = 60_000;
 /** Notion's own error text, kept short in our messages. */
 const MAX_NOTION_MESSAGE = 300;
 
-/** `/v1/…` with path segments of letters, digits, `_` and `-`, and an optional query string. */
-const READ_PATH = /^\/v1(?:\/[A-Za-z0-9_-]+)+\/?(?:\?[A-Za-z0-9_\-.~%=&+]*)?$/;
+/**
+ * `/v1/…` with path segments of letters, digits, `_`, `-` and `%XX` (Notion's property ids arrive
+ * percent-encoded, `%3AUPp`), and an optional query string. A path the URL parser would rewrite
+ * (`%2e%2e`) is refused in `allowedUrl`.
+ */
+const READ_PATH = /^\/v1(?:\/(?:[A-Za-z0-9_-]|%[0-9A-Fa-f]{2})+)+\/?(?:\?[A-Za-z0-9_\-.~%=&+]*)?$/;
 /** The data-source query, with an optional query string (`filter_properties`). */
 const QUERY_PATH = /^\/v1\/data_sources\/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\/query(?:\?[A-Za-z0-9_\-.~%=&+]*)?$/;
 
@@ -208,6 +212,8 @@ function allowedUrl(method: string, path: string): string | null {
     if (path !== '/v1/search' && !QUERY_PATH.test(path)) return null;
   } else return null;
   const url = new URL(NOTION_ORIGIN + path);
+  // A dot segment hidden as `%2e` is resolved by the parser: only the path exactly as written may go.
+  if (url.pathname !== path.split('?')[0]) return null;
   return url.origin === NOTION_ORIGIN && url.pathname.startsWith('/v1/') ? url.href : null;
 }
 

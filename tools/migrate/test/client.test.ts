@@ -90,6 +90,15 @@ describe('NotionClient', () => {
     expect(calls).toHaveLength(0);
   });
 
+  it('a percent-encoded property id is a read; a dot segment hidden as %2e is refused (Task 7)', async () => {
+    const { client, calls, run } = harness();
+    expect(await codeOf(client.request('GET', '/v1/pages/x/properties/%2e%2e/%2E%2E/users'))).toBe('notion_write_refused');
+    expect(await codeOf(client.request('GET', '/v1/pages/%2e/properties'))).toBe('notion_write_refused');
+    expect(calls).toHaveLength(0);
+    await run(client.get('/v1/pages/abc/properties/%3AUPp'));
+    expect(calls.map((c) => c.url)).toEqual(['https://api.notion.com/v1/pages/abc/properties/%3AUPp']);
+  });
+
   it('the three reads reach api.notion.com', async () => {
     const { client, calls, run } = harness();
     await run(client.get('/v1/blocks/abc/children?page_size=100'));
