@@ -23,6 +23,10 @@ export default defineConfig({
     locale: 'tr-TR',
   },
   // shell.spec.ts bootstraps the workspace (owner, member, the Genel teamspace); share.spec.ts and settings.spec.ts sign those people in.
+  // shell → share → settings → i18n → mcp → signup is one chain: each step builds on the people and settings the step before
+  // it left. editor and database hang off its end and do not depend on each other (every file of theirs makes its own
+  // teamspace), so they are the leaves CI shards: `--shard=i/n` runs a project's dependencies in full in every shard and splits
+  // only the projects nothing depends on (.github/workflows/ci.yml). A new spec project depends on 'signup' to be sharded too.
   projects: [
     { name: 'shell', testMatch: 'shell.spec.ts', use: { ...devices['Desktop Chrome'], viewport: { width: 1280, height: 800 } } },
     { name: 'share', testMatch: 'share.spec.ts', dependencies: ['shell'], use: { ...devices['Desktop Chrome'], viewport: { width: 1280, height: 800 } } },
@@ -36,8 +40,9 @@ export default defineConfig({
     { name: 'signup', testMatch: 'signup.spec.ts', dependencies: ['mcp'], use: { ...devices['Desktop Chrome'], viewport: { width: 1280, height: 800 } } },
     // editor*.spec.ts (plan 3): the live page editor with two people (owner and member) in two browsers.
     { name: 'editor', testMatch: /editor.*\.spec\.ts/, dependencies: ['signup'], use: { ...devices['Desktop Chrome'], viewport: { width: 1280, height: 800 } } },
-    // database*.spec.ts (plan 4, P4-R26): databases, versions and duplicates, after the editor's specs.
-    { name: 'database', testMatch: /database.*\.spec\.ts/, dependencies: ['editor'], use: { ...devices['Desktop Chrome'], viewport: { width: 1280, height: 800 } } },
+    // database*.spec.ts (plan 4, P4-R26): databases, versions and duplicates. In one unsharded run they still follow the
+    // editor's specs (projects run in this order); they need nothing of them.
+    { name: 'database', testMatch: /database.*\.spec\.ts/, dependencies: ['signup'], use: { ...devices['Desktop Chrome'], viewport: { width: 1280, height: 800 } } },
   ],
   webServer: {
     command: 'node e2e/serve.mjs',
