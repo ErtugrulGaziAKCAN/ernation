@@ -249,6 +249,11 @@ export const ERRORS = {
   invalid_reaction: 'Tepki geçersiz.',
   export_too_large: 'Dışa aktarmak için çok büyük: en çok {max} sayfa.',
   export_not_allowed: 'Misafirler yalnız tam erişimleri olan sayfaları dışa aktarabilir.',
+
+  // Notion import (Plan 8: worker/src/import)
+  import_key_invalid: 'İçe aktarma anahtarı geçersiz ya da süresi dolmuş.',
+  invalid_import_record: 'İçe aktarma kaydı geçersiz.',
+  placeholder_not_shareable: 'Bu kişinin henüz hesabı yok; önce davet edin.',
 } satisfies Record<string, string>;
 
 export type ErrorCode = keyof typeof ERRORS;

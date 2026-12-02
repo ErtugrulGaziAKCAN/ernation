@@ -3,6 +3,7 @@ import { getCookie } from 'hono/cookie';
 import type { AppEnv } from '../env';
 import { decodeBase64url, fromBase64url, randomToken, sha256, textEqual, toBase64url } from './crypto';
 import type { GoogleRefusal } from '@ernation/shared';
+import { placeholderIdSql } from '../import/users';
 import { cleanName, normalizeEmail, type Role } from './http';
 import { ACTIVE_USERS, BOOTSTRAP, claimInviteForNewUser } from './invites';
 import { authPage, cancelledPage, cancelLookup, desktopRefusal, setDesktopFlowCookie } from './desktop';
@@ -154,13 +155,15 @@ google.get('/callback', async (c) => {
 
   const db = c.env.DB;
   const now = Date.now();
-  const [jwksRow, userRes, inviteRes, cancelRes] = await db.batch<Record<string, unknown>>([
+  const [jwksRow, userRes, placeholderRes, inviteRes, cancelRes] = await db.batch<Record<string, unknown>>([
     db.prepare('SELECT value FROM meta WHERE key = ?').bind(JWKS_META),
     db.prepare('SELECT id, email, name, role, google_sub, disabled_at, status, signup_via FROM users WHERE email = ?').bind(email),
+    // A placeholder waiting for this email (Notion import): a first sign-in claims it in place.
+    db.prepare(placeholderIdSql('?1')).bind(email),
     // Several live invites for one email: the widest role wins (a later guest
     // invite must not downgrade a pending member invite), then the newest.
     db.prepare(
-      `SELECT token_hash, page_id FROM invites
+      `SELECT token_hash, page_id, role FROM invites
        WHERE email = ?1 AND used_at IS NULL AND expires_at > ?2
          AND (created_by <> ?3 OR NOT EXISTS (${ACTIVE_USERS}))
        ORDER BY CASE role WHEN 'owner' THEN 0 WHEN 'membership_admin' THEN 1 WHEN 'member' THEN 2 ELSE 3 END,
@@ -219,10 +222,12 @@ google.get('/callback', async (c) => {
     if (inserted?.meta.changes !== 1) return refuse('google-hesap-farkli');
     sessionToken = session.token;
   } else {
-    const inv = inviteRes?.results[0] as { token_hash: string; page_id: string | null } | undefined;
+    const inv = inviteRes?.results[0] as { token_hash: string; page_id: string | null; role: Role } | undefined;
+    const placeholderId = (placeholderRes?.results[0] as { id: string } | undefined)?.id ?? null;
     const name = cleanName(claims.name) ?? cleanName(email.slice(0, email.indexOf('@'))) ?? email;
     if (!inv) {
-      // No account and no invite: self sign-up, a pending account (spec §7).
+      // No account and no invite: self sign-up, a pending account (spec §7); a placeholder
+      // waiting for the email becomes that pending request (createPendingUser).
       const p = await createPendingUser(
         db,
         { email, name, pwSalt: null, pwHash: null, googleSub: sub, via: 'google' },
@@ -232,7 +237,12 @@ google.get('/callback', async (c) => {
       if (!p.ok) return refuse(p.reason === 'closed' ? 'kayit-kapali' : p.reason === 'limited' ? 'kayit-sinirli' : 'google-hesap-farkli');
       sessionToken = p.sessionToken;
     } else {
-      const r = await claimInviteForNewUser(db, { hash: inv.token_hash, email, pageId: inv.page_id }, { name, pwSalt: null, pwHash: null, googleSub: sub }, now);
+      const r = await claimInviteForNewUser(
+        db,
+        { hash: inv.token_hash, email, role: inv.role, pageId: inv.page_id, placeholderId },
+        { name, pwSalt: null, pwHash: null, googleSub: sub },
+        now,
+      );
       if (!r.ok) return refuse(r.reason === 'sub_taken' ? 'google-hesap-farkli' : 'davet-kullanilmis');
       sessionToken = r.sessionToken;
     }

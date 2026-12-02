@@ -129,6 +129,8 @@ const ROWS: readonly Row[] = [
   ['GET', '/api/inbox/count', READ],
   ['POST', '/api/inbox/read', WRITE],
   ['POST', '/api/inbox/archive', WRITE],
+  // The Notion import (Plan 8): its data routes take the import key only (import/door.ts), never a token.
+  ['POST', '/api/import/users', NONE],
 ];
 
 /** A route as an anchored pattern over the decoded path. */

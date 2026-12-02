@@ -1,4 +1,6 @@
 import { bumpSeq, changeRows } from '../changes';
+import { claimPlaceholder, placeholderIdSql } from '../import/users';
+import type { Role } from './http';
 import { ACTIVE_USERS, BOOTSTRAP, claimInviteForNewUser } from './invites';
 import { newSession } from './session';
 
@@ -39,7 +41,11 @@ export type PendingResult =
   /** invite_link: a password sign-up for an email with a live invite (only Google, or the link, may use it). */
   | { ok: false; reason: 'closed' | 'limited' | 'exists' | 'sub_taken' | 'invite_link' };
 
-type Facts = { open: number; pending: number; mine: number; exists: number; inv_hash: string | null; inv_page: string | null };
+type Facts = {
+  open: number; pending: number; mine: number; exists: number; inv_hash: string | null; inv_page: string | null; inv_role: Role | null;
+  /** The placeholder waiting for this email (Notion import): the new account claims it in place. */
+  ph_id: string | null;
+};
 
 /**
  * Create the account for `input.email`. A live invite (any letter case already
@@ -47,27 +53,27 @@ type Facts = { open: number; pending: number; mine: number; exists: number; inv_
  * the account is active, for a Google sign-up only; a password sign-up for that
  * email is refused (invite_link). Otherwise a pending guest is created, if
  * sign-up is open, an active owner exists and neither the per-address daily cap
- * nor the pending cap is reached. Reads in one D1 call, writes in one batch
- * whose inserts re-check the limits and append a `workspace` change (admins'
- * request badge refreshes).
+ * nor the pending cap is reached. A placeholder waiting for the email (Notion
+ * import) is claimed in place of the insert: the request keeps its id, and the
+ * owner's approval (or rejection, which turns it back) decides. Reads in one D1
+ * call, writes in one batch whose inserts re-check the limits and append a
+ * `workspace` change (admins' request badge refreshes).
  */
 export async function createPendingUser(db: D1Database, input: PendingInput, ip: string, now = Date.now()): Promise<PendingResult> {
   const day = dayOf(now);
   const key = `signup:${ip}`;
+  const invite = (col: string) => `(SELECT ${col} FROM invites WHERE email = ?1 AND used_at IS NULL AND expires_at > ?4
+            AND (created_by <> ?5 OR NOT EXISTS (${ACTIVE_USERS}))
+          ORDER BY CASE role WHEN 'owner' THEN 0 WHEN 'membership_admin' THEN 1 WHEN 'member' THEN 2 ELSE 3 END,
+                   expires_at DESC, token_hash LIMIT 1)`;
   const facts = await db
     .prepare(
       `SELECT ${ACCEPTS} AS open,
          (SELECT COUNT(*) FROM users WHERE status = 'pending') AS pending,
          COALESCE((SELECT n FROM register_quota WHERE day = ?2 AND key = ?3), 0) AS mine,
          EXISTS (SELECT 1 FROM users WHERE email = ?1) AS exists_,
-         (SELECT token_hash FROM invites WHERE email = ?1 AND used_at IS NULL AND expires_at > ?4
-            AND (created_by <> ?5 OR NOT EXISTS (${ACTIVE_USERS}))
-          ORDER BY CASE role WHEN 'owner' THEN 0 WHEN 'membership_admin' THEN 1 WHEN 'member' THEN 2 ELSE 3 END,
-                   expires_at DESC, token_hash LIMIT 1) AS inv_hash,
-         (SELECT page_id FROM invites WHERE email = ?1 AND used_at IS NULL AND expires_at > ?4
-            AND (created_by <> ?5 OR NOT EXISTS (${ACTIVE_USERS}))
-          ORDER BY CASE role WHEN 'owner' THEN 0 WHEN 'membership_admin' THEN 1 WHEN 'member' THEN 2 ELSE 3 END,
-                   expires_at DESC, token_hash LIMIT 1) AS inv_page`,
+         ${invite('token_hash')} AS inv_hash, ${invite('page_id')} AS inv_page, ${invite('role')} AS inv_role,
+         (${placeholderIdSql('?1')}) AS ph_id`,
     )
     .bind(input.email, day, key, now, BOOTSTRAP)
     .first<Facts & { exists_: number }>();
@@ -79,7 +85,7 @@ export async function createPendingUser(db: D1Database, input: PendingInput, ip:
     if (input.via === 'password') return { ok: false, reason: 'invite_link' };
     const r = await claimInviteForNewUser(
       db,
-      { hash: facts.inv_hash, email: input.email, pageId: facts.inv_page },
+      { hash: facts.inv_hash, email: input.email, role: facts.inv_role ?? 'guest', pageId: facts.inv_page, placeholderId: facts.ph_id },
       { name: input.name, pwSalt: input.pwSalt, pwHash: input.pwHash, googleSub: input.googleSub },
       now,
     );
@@ -91,35 +97,47 @@ export async function createPendingUser(db: D1Database, input: PendingInput, ip:
   if (!facts.open) return { ok: false, reason: 'closed' };
   if (facts.pending >= MAX_PENDING || facts.mine >= SIGNUP_PER_IP) return { ok: false, reason: 'limited' };
 
-  const userId = crypto.randomUUID();
+  const userId = facts.ph_id ?? crypto.randomUUID();
   const session = await newSession(db, userId, 'web', now);
+  // The limits are checked again in the write, so racing sign-ups cannot pass them together (from ?n on).
+  const limits = (n: number) => `${ACCEPTS}
+             AND (SELECT COUNT(*) FROM users WHERE status = 'pending') < ?${n}
+             AND COALESCE((SELECT n FROM register_quota WHERE day = ?${n + 1} AND key = ?${n + 2}), 0) < ?${n + 3}`;
+  const create = facts.ph_id
+    ? claimPlaceholder(
+        db,
+        { id: userId, email: input.email, role: 'guest', status: 'pending', pwSalt: input.pwSalt, pwHash: input.pwHash, googleSub: input.googleSub, via: input.via, now },
+        limits(10),
+        [MAX_PENDING, day, key, SIGNUP_PER_IP],
+      )
+    : [
+        db
+          .prepare(
+            `INSERT INTO users (id, email, name, role, pw_salt, pw_hash, google_sub, created_at, status, signup_via)
+             SELECT ?1, ?2, ?3, 'guest', ?4, ?5, ?6, ?7, 'pending', ?8 WHERE ${limits(9)}`,
+          )
+          .bind(userId, input.email, input.name, input.pwSalt, input.pwHash, input.googleSub, now, input.via, MAX_PENDING, day, key, SIGNUP_PER_IP),
+      ];
+  // The account this request made: a new row, or the placeholder it claimed (no longer one).
+  const made = (u: number) => `EXISTS (SELECT 1 FROM users WHERE id = ?${u} AND placeholder = 0)`;
   let results: D1Result[];
   try {
     results = await db.batch([
-      // The limits are checked again here, so racing sign-ups cannot pass them together.
+      ...create,
       db
         .prepare(
-          `INSERT INTO users (id, email, name, role, pw_salt, pw_hash, google_sub, created_at, status, signup_via)
-           SELECT ?1, ?2, ?3, 'guest', ?4, ?5, ?6, ?7, 'pending', ?8
-           WHERE ${ACCEPTS}
-             AND (SELECT COUNT(*) FROM users WHERE status = 'pending') < ?9
-             AND COALESCE((SELECT n FROM register_quota WHERE day = ?10 AND key = ?11), 0) < ?12`,
-        )
-        .bind(userId, input.email, input.name, input.pwSalt, input.pwHash, input.googleSub, now, input.via, MAX_PENDING, day, key, SIGNUP_PER_IP),
-      db
-        .prepare(
-          `INSERT INTO register_quota (day, key, n) SELECT ?1, ?2, 1 WHERE EXISTS (SELECT 1 FROM users WHERE id = ?3)
+          `INSERT INTO register_quota (day, key, n) SELECT ?1, ?2, 1 WHERE ${made(3)}
            ON CONFLICT (day, key) DO UPDATE SET n = n + 1`,
         )
         .bind(day, key, userId),
       db
         .prepare(
           `INSERT INTO sessions (token_hash, user_id, created_at, expires_at, last_seen_at, client)
-           SELECT ?1, ?2, ?3, ?4, ?3, 'web' WHERE EXISTS (SELECT 1 FROM users WHERE id = ?2)`,
+           SELECT ?1, ?2, ?3, ?4, ?3, 'web' WHERE ${made(2)}`,
         )
         .bind(session.hash, userId, now, session.expiresAt),
       // A new request: admins' clients refetch the tree (pending_signups badge).
-      changeRows(db, { id: userId }, now, [['', 'workspace', 'w']], 'EXISTS (SELECT 1 FROM users WHERE id = ?1)', [userId]),
+      changeRows(db, { id: userId }, now, [['', 'workspace', 'w']], made(1), [userId]),
       bumpSeq(db),
     ]);
   } catch (e) {

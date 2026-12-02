@@ -243,6 +243,11 @@ export const en: Messages = {
     export_too_large: 'Too large to export: at most {max} pages.',
     export_not_allowed: 'Guests can export only pages they have full access to.',
 
+    // Notion import
+    import_key_invalid: 'The import key is invalid or has expired.',
+    invalid_import_record: 'An import record is not valid.',
+    placeholder_not_shareable: 'This person has no account yet; invite them first.',
+
     // Databases: schema and values
     invalid_schema: 'The property definition isn’t valid.',
     property_not_found: 'Property not found.',
@@ -533,6 +538,16 @@ export const en: Messages = {
     rejected: (name: string) => `The request from ${name} was rejected.`,
     rejectTitle: 'Reject this request?',
     rejectText: (name: string, email: string) => `The account created for ${name} (${email}) is deleted. They can send a new request if they want.`,
+    rejectClaimText: (name: string, email: string) =>
+      `The request from ${name} (${email}) is rejected. The person from the Notion import is not deleted; they stay named in the content, without an account.`,
+    claimsImported: 'Takes over a person from the import',
+    // People from the import (Notion)
+    importedPeople: 'People from the import',
+    importedPeopleHint:
+      'People named in the content moved from Notion who have no account yet. When the person you invite joins with the same email, they take over this entry; their name in the content stays with them.',
+    inviteImported: 'Invite',
+    inviteImportedOf: (name: string) => `Invite ${name}`,
+    noImportedEmail: 'No email',
     pendingRequests: (n: number) => `${n} pending join ${n === 1 ? 'request' : 'requests'}`,
     noMembers: 'No one matches this search.',
     noGuests: 'No guests.',
