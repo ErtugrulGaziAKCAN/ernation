@@ -447,6 +447,22 @@ describe('url and files values name only pages the writer sees', () => {
     expect(fromNotionValue(P.url!, { url: null })).toEqual({ ok: true, value: null });
   });
 
+  it('a url or files address of an unseen page, file or peeked row reads as absent, and is never counted (read matches write)', () => {
+    const dashless = HIDDEN_PAGE.replace(/-/g, '');
+    for (const url of [`/p/${HIDDEN_PAGE}`, `https://ernation.example./p/${dashless}`, `/api/files/${HIDDEN_PAGE}/${FILE}`, `/p/${ROWS.other}?peek=${HIDDEN_PAGE}`]) {
+      expect(toNotionValue(P.url!, url, CTX), url).toEqual({ id: 'adres001', type: 'url', url: null });
+      expect(fromNotionValue(P.url!, { url }, W), url).toMatchObject(refused);
+      expect(JSON.stringify(toNotionValue(P.files!, [{ name: 'gizli', url }, { name: 'açık', url: 'https://ornek.test/a.png' }], CTX))).not.toMatch(new RegExp(`${HIDDEN_PAGE}|${dashless}|gizli`));
+    }
+    expect(toNotionValue(P.files!, [{ name: 'gizli', url: `/api/files/${HIDDEN_PAGE}/${FILE}` }, { name: 'kendi', url: `/api/files/${ROWS.self}/${FILE}` }], CTX)).toEqual({
+      id: 'dosya001',
+      type: 'files',
+      files: [{ name: 'kendi', type: 'file', file: { url: `${ORIGIN}/api/files/${ROWS.self}/${FILE}`, expiry_time: '2026-12-02T09:00:00.000Z' } }],
+    });
+    expect(toNotionValue(P.url!, `/p/${ROWS.other}?peek=${ROWS.third}`, CTX)).toMatchObject({ url: `/p/${ROWS.other}?peek=${ROWS.third}` });
+    expect(fromNotionValue(P.url!, { url: `/p/${ROWS.other}?peek=${ROWS.third}` }, W)).toEqual({ ok: true, value: `/p/${ROWS.other}?peek=${ROWS.third}` });
+  });
+
   it('a file of an unseen page, or an external address of one, is refused', () => {
     const files = (f: unknown) => fromNotionValue(P.files!, { files: [f] }, W);
     expect(files({ name: 'a', type: 'file', file: { url: `${ORIGIN}/api/files/${HIDDEN_PAGE}/${FILE}` } })).toMatchObject(refused);

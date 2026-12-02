@@ -13,7 +13,7 @@ import { dateKind, isTimeZone, parseDateValue } from '../database/values';
 import { instantOf, pointInstant } from '../database/dates';
 import { isHiddenValue, rollupKind } from '../query/filter';
 import type { InlineContent, Link } from '../blocks/types';
-import { filePageOfHref, ownPathOf, pageOfHref, uuidOf, workspaceHost } from './ids';
+import { filePageOfHref, ownPathOf, unseenHref, uuidOf, workspaceHost } from './ids';
 import { notionType, typeFromNotion } from './properties';
 import {
   fromRichText,
@@ -136,6 +136,8 @@ function typedItem(target: PropertyDef, c: Computed, ctx: NotionCtx): Record<str
     case 'rich_text':
       return c.t === 'text' ? item(toRichText(c.s ?? inlineOf(c.v), ctx)) : null;
     case 'url':
+      if (c.t !== 'text') return null;
+      return unseenHref(c.v, ctx.origin, ctx.visible) ? [] : item(c.v);
     case 'email':
     case 'phone':
       return c.t === 'text' ? item(c.v) : null;
@@ -237,15 +239,18 @@ export function toNotionValue(prop: PropertyDef, value: unknown, ctx: NotionCtx)
       return out(list.map((id) => ({ id })), { has_more });
     }
     case 'files':
+      // A file whose address names a page or row the reader cannot see is left out (never counted).
       return out(
         (Array.isArray(v) ? v : []).flatMap((f) => {
-          if (!isObj(f) || typeof f.name !== 'string' || typeof f.url !== 'string') return [];
+          if (!isObj(f) || typeof f.name !== 'string' || typeof f.url !== 'string' || unseenHref(f.url, ctx.origin, ctx.visible)) return [];
           return [OWN_FILE.test(f.url) ? { name: f.name, type: 'file', file: notionFile(f.url, ctx) } : { name: f.name, type: 'external', external: { url: f.url } }];
         }),
       );
     case 'checkbox':
       return out(v === true);
     case 'url':
+      // An address of a page or row the reader cannot see reads as no address, as it is refused on write.
+      return out(typeof v === 'string' && v !== '' && !unseenHref(v, ctx.origin, ctx.visible) ? v : null);
     case 'email':
     case 'phone':
       return out(typeof v === 'string' && v !== '' ? v : null);
@@ -327,8 +332,7 @@ function writerView(ctx: Partial<NotionWriteCtx>): { visible(id: string): boolea
  */
 function seenAddress(href: string, ctx: Partial<NotionWriteCtx>): void {
   const view = writerView(ctx) ?? bad();
-  const page = pageOfHref(href, view.origin) ?? filePageOfHref(href, view.origin);
-  if (page !== null && !view.visible(page)) bad();
+  if (unseenHref(href, view.origin, view.visible)) bad();
 }
 
 /** A title's rich text as text: placeholders and references read as their text. */

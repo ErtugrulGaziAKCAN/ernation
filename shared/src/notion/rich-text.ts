@@ -20,7 +20,7 @@ import type { Schema } from '../database/types';
 import { dateKind, isScriptUrl } from '../database/values';
 import { instantOf, isoPoint } from '../database/dates';
 import { utcMinute } from '../database/display';
-import { ownAddress, ownPathOf, pageOfHref, uuidOf, workspaceHost } from './ids';
+import { ownAddress, ownPathOf, unseenHref, uuidOf, workspaceHost } from './ids';
 import { bad, Invalid } from './util';
 
 export const MAX_TEXT_OBJECT_CHARS = 2000;
@@ -131,8 +131,8 @@ export function toRichText(inline: InlineContent[], ctx: NotionCtx): NotionRichT
         out.push(...textObjects(i.text, annotationsOf(i.styles), null));
         break;
       case 'link': {
-        const page = pageOfHref(i.href, origin);
-        if (page !== null && !ctx.visible(page)) {
+        // A page, a file of a page or a peeked row the reader cannot see: never named.
+        if (unseenHref(i.href, origin, ctx.visible)) {
           // Only its text, never the page (Plan 6 F1); every run of it carries the same placeholder.
           const n = hidden++;
           const runs = i.content.length ? i.content : [{ type: 'text', text: '', styles: {} } as StyledText];
@@ -309,8 +309,7 @@ function hiddenRefsOf(stored: unknown, ctx: MergeCtx): StoredRef[] {
     if (!isObj(i)) continue;
     if (i.type === 'mention' && i.props?.kind === 'page' && !ctx.visible(i.props.id)) out.push({ item: i, mention: true, text: '' });
     else if (i.type === 'link' && typeof i.href === 'string') {
-      const page = pageOfHref(i.href, ctx.origin);
-      if (page !== null && !ctx.visible(page)) out.push({ item: i, mention: false, text: (i.content ?? []).map((c) => c.text).join('') });
+      if (unseenHref(i.href, ctx.origin, ctx.visible)) out.push({ item: i, mention: false, text: (i.content ?? []).map((c) => c.text).join('') });
     }
   }
   return out;
@@ -318,13 +317,10 @@ function hiddenRefsOf(stored: unknown, ctx: MergeCtx): StoredRef[] {
 
 export type MergeResult = { ok: true; inline: InlineContent[] } | { ok: false; code: 'hidden_reference_changed' };
 
-/** Whether a written item is a new reference to a page the writer cannot see (a page mention, or a link to one of this workspace's pages). */
+/** Whether a written item is a new reference to a page or row the writer cannot see (a page mention, or a link naming one: refsOfHref). */
 function unseenTarget(i: InlineContent, ctx: MergeCtx): boolean {
   if (i.type === 'mention') return i.props.kind === 'page' && !ctx.visible(i.props.id);
-  if (i.type === 'link') {
-    const page = pageOfHref(i.href, ctx.origin);
-    return page !== null && !ctx.visible(page);
-  }
+  if (i.type === 'link') return unseenHref(i.href, ctx.origin, ctx.visible);
   return false;
 }
 

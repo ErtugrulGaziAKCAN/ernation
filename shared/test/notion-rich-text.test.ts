@@ -279,6 +279,14 @@ describe('every spelling of an address of this workspace is one page (read and w
     // From a page (/p/<current>): a bare id and ../p/ name the page too.
     HIDDEN_PAGE,
     `../p/${HIDDEN_PAGE}`,
+    // Undashed ids (the router and parseRef take them) and DNS's trailing root dot.
+    `/p/${HIDDEN_PAGE.replace(/-/g, '')}`,
+    `https://ernation.example./p/${HIDDEN_PAGE}`,
+    // A file of the page, and the page peeked as a row over a visible database.
+    `/api/files/${HIDDEN_PAGE}/f0000000-0000-4000-8000-000000000001`,
+    `${ORIGIN}/api/files/${HIDDEN_PAGE.replace(/-/g, '')}/f0000000000040008000000000000001`,
+    `/p/${ROWS.other}?v=1&peek=${HIDDEN_PAGE}`,
+    `?peek=${HIDDEN_PAGE.replace(/-/g, '').toUpperCase()}`,
   ];
 
   for (const href of SPELLINGS) {
@@ -289,6 +297,18 @@ describe('every spelling of an address of this workspace is one page (read and w
       expect(r.ok && mergeHiddenRefs(null, r.inline, M)).toEqual({ ok: false, code: 'hidden_reference_changed' });
     });
   }
+
+  it('visible files and peeked rows read as their canonical addresses', () => {
+    const out = toRichText(
+      [
+        { type: 'link', href: `/p/${ROWS.other.replace(/-/g, '')}?peek=${ROWS.third}`, content: [run('a') as never] },
+        { type: 'link', href: `https://ernation.example./api/files/${ROWS.self}/f0000000000040008000000000000001`, content: [run('b') as never] },
+      ],
+      CTX,
+    );
+    expect(out.map((o) => o.href)).toEqual([`${ORIGIN}/p/${ROWS.other}?peek=${ROWS.third}`, `${ORIGIN}/api/files/${ROWS.self}/f0000000-0000-4000-8000-000000000001`]);
+    expect(out.map((o) => o.$hidden)).toEqual([undefined, undefined]);
+  });
 
   it('a visible page in any spelling reads as its canonical address; another site is an outside link', () => {
     const out = toRichText(
