@@ -1,6 +1,8 @@
+import { ALL_CAPABILITIES, isCapability, type Capability } from '@ernation/shared';
 import type { Context } from 'hono';
 import { getCookie } from 'hono/cookie';
 import type { AppEnv } from '../env';
+import { apiCapability } from '../v1/api-capability';
 import { fromBase64url, randomToken, sha256Hex } from './crypto';
 import { fail, type Role } from './http';
 
@@ -20,8 +22,34 @@ export type Connection = { id: string; label: string };
  * an access token; `connection` is set for both kinds of agent. `inbox_seq`
  * moves with every notification the person gets (Plan 6 Task 3), read with the
  * credential, so a poll learns of new Inbox items without another read.
+ * `capabilities` are what the credential may do with the person's rights (Plan 7 Task 1): an
+ * access token's own list (api_tokens.capabilities), every capability for the web session and an
+ * OAuth connection (spec §8: OAuth stays unscoped).
  */
-export type AuthUser = StatusUser & { via: 'session' | 'token' | 'oauth'; tokenLabel?: string; connection?: Connection; inbox_seq: number };
+export type AuthUser = StatusUser & {
+  via: 'session' | 'token' | 'oauth';
+  tokenLabel?: string;
+  connection?: Connection;
+  inbox_seq: number;
+  capabilities: readonly Capability[];
+};
+
+export const hasCapability = (me: AuthUser, cap: Capability): boolean => me.capabilities.includes(cap);
+
+/** A 403 `capability_missing {capability}` unless the caller's credential holds `cap`. */
+export function requireCapability(me: AuthUser, cap: Capability): void {
+  if (!hasCapability(me, cap)) fail(403, 'capability_missing', { params: { capability: cap } });
+}
+
+/** A token's stored capability list (JSON text); anything unreadable holds none. */
+function parseCapabilities(text: string): Capability[] {
+  try {
+    const v: unknown = JSON.parse(text);
+    return Array.isArray(v) ? v.filter(isCapability) : [];
+  } catch {
+    return [];
+  }
+}
 
 /**
  * An agent: an access token or an OAuth connection. Agents cannot mint or
@@ -138,14 +166,20 @@ export async function userFromTokenHash(db: D1Database, hash: string): Promise<A
          AND user_id IN (SELECT id FROM users WHERE disabled_at IS NULL)`,
     ).bind(hash, now, now - USED_AFTER_MS),
     db.prepare(
-      `SELECT u.id, u.email, u.name, u.role, u.status, u.inbox_seq, t.label, t.id AS token_id FROM api_tokens t JOIN users u ON u.id = t.user_id
+      `SELECT u.id, u.email, u.name, u.role, u.status, u.inbox_seq, t.label, t.id AS token_id, t.capabilities FROM api_tokens t JOIN users u ON u.id = t.user_id
        WHERE t.token_hash = ?1 AND t.revoked_at IS NULL AND u.disabled_at IS NULL`,
     ).bind(hash),
   ]);
-  const row = found?.results[0] as (StatusUser & { inbox_seq: number; label: string; token_id: string | null }) | undefined;
+  const row = found?.results[0] as (StatusUser & { inbox_seq: number; label: string; token_id: string | null; capabilities: string }) | undefined;
   if (!row) return null;
-  const { label, token_id, ...user } = row;
-  return { ...user, via: 'token', tokenLabel: label, ...(token_id ? { connection: { id: `t:${token_id}`, label } } : {}) };
+  const { label, token_id, capabilities, ...user } = row;
+  return {
+    ...user,
+    via: 'token',
+    tokenLabel: label,
+    capabilities: parseCapabilities(capabilities),
+    ...(token_id ? { connection: { id: `t:${token_id}`, label } } : {}),
+  };
 }
 
 /**
@@ -153,14 +187,16 @@ export async function userFromTokenHash(db: D1Database, hash: string): Promise<A
  * by @cloudflare/workers-oauth-provider). It is bound to the /mcp resource, so
  * the REST API refuses it (403) instead of reading it as a session.
  */
-const OAUTH_BEARER = /^[Bb][Ee][Aa][Rr][Ee][Rr][\t ]+[^\s:]+:[^\s:]+:[^\s:]+$/;
+export const OAUTH_BEARER = /^[Bb][Ee][Aa][Rr][Ee][Rr][\t ]+[^\s:]+:[^\s:]+:[^\s:]+$/;
 
 /**
  * The caller, or a 401. A well-formed `Authorization: Bearer ern_…` header is
  * the only credential then considered (a bad token never falls back to the
  * cookie); a malformed Authorization header is a 401 too. A pending account
  * (waiting for the owner's approval) is a 403 `account_pending` unless the
- * route opts in with `allowPending` (only /auth/me and logout do).
+ * route opts in with `allowPending` (only /auth/me and logout do). An access token on `/api/*`
+ * must hold every capability `apiCapability` lists for the route, else 403 `capability_missing`
+ * (the first one it lacks; P7-R18).
  */
 export async function requireUser(c: Context<AppEnv>, opts: { allowPending?: boolean } = {}): Promise<AuthUser> {
   const cached = c.get('user');
@@ -177,10 +213,17 @@ export async function requireUser(c: Context<AppEnv>, opts: { allowPending?: boo
   } else {
     const token = sessionToken(c);
     const s = token ? await userFromSession(c, token) : null;
-    user = s && { ...s, via: 'session' };
+    user = s && { ...s, via: 'session', capabilities: ALL_CAPABILITIES };
   }
   if (!user) fail(401, 'session_required');
   if (user.status === 'pending' && !opts.allowPending) fail(403, 'account_pending');
+  // The rate limit may now count this credential as one that authenticates (rate-limit.ts).
+  if (user.via === 'token' && user.status === 'active' && c.env.AUTH_PROOF) c.env.AUTH_PROOF.proven = true;
+  if (user.via === 'token' && c.req.path.startsWith('/api/')) {
+    const granted = user.capabilities;
+    const missing = apiCapability(c.req.method, c.req.path).find((cap) => !granted.includes(cap));
+    if (missing) fail(403, 'capability_missing', { params: { capability: missing } });
+  }
   c.set('user', user);
   return user;
 }

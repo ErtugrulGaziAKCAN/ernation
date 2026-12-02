@@ -104,6 +104,8 @@ export const tr = {
   },
 
   sidebar: {
+    /** The badge of a page the open Notion import made (Plan 8 Task 1). */
+    importing: 'Taşınıyor',
     workspaceMenu: 'Çalışma alanı menüsü',
     newPage: 'Yeni sayfa',
     search: 'Ara',
@@ -167,6 +169,31 @@ export const tr = {
       workspace: 'Genel',
       people: 'Kişiler',
       teamspaces: "Teamspace'ler",
+      import: "Notion'dan taşıma",
+    },
+    /** Ayarlar › Çalışma alanı › Notion'dan taşıma (Plan 8 Task 1; the owner only). */
+    importer: {
+      hint: "Notion çalışma alanını taşıma aracı (tools/migrate) bu anahtarla yükler. Taşıma bir kez yapılır; Notion'dan gelen sayfalar taşıma bitene kadar salt okunur olur.",
+      none: 'Taşıma başlatılmadı.',
+      open: 'Taşıma sürüyor.',
+      closing: 'Taşımanın bitirilmesi yarım kaldı; yeniden bitirin.',
+      closed: 'Taşıma tamamlandı.',
+      start: 'Taşımayı başlat',
+      startConfirm: "Notion'dan gelen sayfalar taşıma bitene kadar salt okunur olur; çalışma alanının geri kalanı kullanılabilir.",
+      key: 'İçe aktarma anahtarı',
+      keyOnce: 'Bu anahtarı şimdi kopyalayın; bir daha gösterilmez. {date} tarihine kadar geçerli.',
+      keyHint: "Anahtarı Anahtar Zinciri'ne kaydet: {command}",
+      copyKey: 'Anahtarı kopyala',
+      keyCopied: 'Anahtar kopyalandı.',
+      newKey: 'Yeni anahtar',
+      newKeyDone: 'Yeni anahtar oluşturuldu; eskisi artık çalışmıyor.',
+      finish: 'Taşımayı bitir',
+      finishConfirm: "Bitirince Notion'dan gelen sayfalar düzenlenebilir olur ve içe aktarma bir daha açılamaz.",
+      finished: "Taşıma bitti; Notion'dan gelen sayfalar artık düzenlenebilir.",
+      counts: 'Taşınanlar',
+      kinds: { users: 'Kişi', teamspaces: "Teamspace", pages: 'Sayfa', databases: 'Veritabanı', rows: 'Satır', threads: 'Yorum dizisi', files: 'Dosya' },
+      locked: 'Salt okunur sayfa',
+      bytes: 'Dosya boyutu',
     },
     // Hesabım
     profile: 'Profil',
@@ -233,6 +260,23 @@ export const tr = {
     created: (d: string) => `Oluşturuldu: ${d}`,
     lastUsed: (d: string) => `Son kullanım: ${d}`,
     neverUsed: 'Hiç kullanılmadı',
+    // Erişim anahtarının yetenekleri (Notion'un adları ve gruplaması)
+    capabilities: 'Yetenekler',
+    capabilitiesHint: 'Anahtar yalnız seçtiğiniz işleri yapar; hiçbir zaman sizin izinlerinizin ötesine geçmez.',
+    capabilityGroups: { content: 'İçerik', comments: 'Yorumlar', users: 'Kullanıcı bilgisi' },
+    capabilityNames: {
+      read_content: 'İçerik okuma',
+      update_content: 'İçerik güncelleme',
+      insert_content: 'İçerik ekleme',
+      read_comments: 'Yorum okuma',
+      insert_comments: 'Yorum ekleme',
+    },
+    userInfo: { none: 'Yok', no_email: 'E-postasız', with_email: 'E-postalı' },
+    capabilitiesNone: 'En az bir yetenek seçin.',
+    capabilitiesAll: 'Tüm yetenekler',
+    capabilitiesReadOnly: 'Salt okunur',
+    capabilitiesUserInfo: 'Kullanıcı bilgisi',
+    capabilitiesUserEmail: 'Kullanıcı bilgisi (e-postalı)',
     // Bağlantılar → Bağlı uygulamalar (OAuth ile bağlanan AI uygulamaları)
     connectedApps: 'Bağlı uygulamalar',
     connectedAppsHint: 'Claude gibi uygulamalar ErNation’a “İzin ver” ile bağlanır ve sizin izinlerinizle çalışır. Kaldırdığınız uygulamanın erişimi hemen biter.',
@@ -292,6 +336,16 @@ export const tr = {
     rejected: (name: string) => `${name} için gelen istek reddedildi.`,
     rejectTitle: 'İstek reddedilsin mi?',
     rejectText: (name: string, email: string) => `${name} (${email}) için oluşturulan hesap silinir. Kişi isterse yeniden istek gönderebilir.`,
+    rejectClaimText: (name: string, email: string) =>
+      `${name} (${email}) isteği reddedilir. Notion’dan gelen kişi kaydı silinmez; içerikteki adıyla hesapsız kalır.`,
+    claimsImported: 'Taşımadan gelen kişiyi üstlenir',
+    // Taşımadan gelen kişiler (Notion içe aktarması)
+    importedPeople: 'Taşımadan gelen kişiler',
+    importedPeopleHint:
+      'Notion’dan taşınan içerikte adı geçen, henüz hesabı olmayan kişiler. Davet ettiğiniz kişi aynı e-postayla katılınca bu kaydı üstlenir; içerikteki adı onunla kalır.',
+    inviteImported: 'Davet et',
+    inviteImportedOf: (name: string) => `Davet et: ${name}`,
+    noImportedEmail: 'E-postası yok',
     pendingRequests: (n: number) => `${n} bekleyen katılma isteği`,
     noMembers: 'Bu aramayla eşleşen kimse yok.',
     noGuests: 'Misafir yok.',
@@ -598,6 +652,8 @@ export const tr = {
     noAccess: 'Bu sayfaya erişiminiz kalmadı.',
     deleted: 'Bu sayfa kalıcı olarak silindi.',
     locked: 'Bu sayfa kilitli.',
+    /** A page, database or row the open Notion import made (Plan 8 Task 1). */
+    imported: "Bu sayfa Notion'dan taşınıyor; taşıma bitene kadar salt okunur.",
     unlockForMe: 'Bana aç',
     unlockForEveryone: 'Herkese aç',
     /** The lock banner of a database page (Plan 5 Task 9, F32). */

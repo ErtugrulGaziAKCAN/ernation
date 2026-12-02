@@ -1,8 +1,9 @@
 import { DurableObject } from 'cloudflare:workers';
-import type { Level, Schema } from '@ernation/shared';
+import { IMPORT_MAX_BATCH_BYTES, type Level, type Schema } from '@ernation/shared';
 import type { Writer } from '../changes';
 import type { Env } from '../env';
-import { DbCacheStore, type DbCache, type Ensured } from './cache';
+import { DbCacheStore, rowOf, type DbCache, type Ensured } from './cache';
+import { applyImport, batchRefusal, IMPORT_TAKE_BYTES, parseLines, readLines, type CacheNews } from '../import/apply';
 import { Computer, FORMULA_CALL_STEPS, workspaceZone } from './compute';
 import { acceptLive, expireLive, liveMaxMs, nextExpiry, notify } from './live';
 import { actorView, exportRows, presentAgentRows, presentRows, queryRows, readRows } from './query';
@@ -55,6 +56,8 @@ const HOUR_MS = 3_600_000;
 const incomplete = (yes: boolean) => (yes ? ',"rewrite_incomplete":true' : '');
 /** Failed alarm retries before the DO stops retrying; the recompute stays pending until the next schema change (P4-R61 N4). */
 export const RETRY_MAX_TRIES = 8;
+/** Imported databases a close reads and snapshots at a time (the cache is trimmed between, P8-R73). */
+const IMPORT_CLOSE_CHUNK = 4;
 
 /**
  * The one Workspace Durable Object (spec §3, "tek"; `workspace(env)`): every database write goes
@@ -99,12 +102,22 @@ export class Workspace extends DurableObject {
   importRowsPerHour = IMPORT_ROWS_PER_HOUR;
   /** D1 rows a person's form submissions may write in an hour (FORM_ROWS_PER_HOUR, P5-R69). */
   formRowsPerHour = FORM_ROWS_PER_HOUR;
+  /** The next importClose calls that fail before doing anything (tests of a close retried, P8-R73). */
+  importCloseFailures = 0;
   /** The formula steps each call may spend across its rows (FORMULA_CALL_STEPS, P4-R83; tests lower it). */
   callSteps = FORMULA_CALL_STEPS;
   /** Bytes of page bodies one backfill step reads (BACKFILL_BATCH_BYTES; tests lower it). */
   backfillBatchBytes = BACKFILL_BATCH_BYTES;
   /** The wait between two backfill steps (BACKFILL_STEP_MS; tests raise it to step by hand). */
   backfillStepMs = BACKFILL_STEP_MS;
+  /**
+   * The record bytes an import call takes before it defers the rest (F29). Counted in bytes, not
+   * time (P8-R82: Workers' clock does not move while the DO computes); IMPORT_TAKE_BYTES (1 MB) in
+   * production (P8-R85), so the cap fires; tests change it.
+   */
+  importTakeBytes = IMPORT_TAKE_BYTES;
+  /** Tests only: the key of a record that fails after its plan is built (the `internal` refusal's rollback). */
+  importFault: string | null = null;
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env as never);
@@ -418,12 +431,12 @@ export class Workspace extends DurableObject {
 
   /** POST /api/linked-views (views.ts): the link of a database block, idempotent on (host, block). Answers `{ link }`. */
   createLinkedView(by: Caller, input: NewLink): Promise<DbResult<string>> {
-    return this.lock(() => createLinkedView(this.d1, by, input));
+    return this.lock(() => createLinkedView(this.d1, by, input, this.cache));
   }
 
   /** DELETE /api/linked-views/:id (views.ts): a linked view block deleted in the editor soft-deletes its own row (F15, P5-R77). */
   deleteLinkedView(by: Caller, linkId: string, at: { block: string; host: string }): Promise<DbResult<string>> {
-    return this.lock(() => deleteLinkedView(this.d1, by, linkId, at));
+    return this.lock(() => deleteLinkedView(this.d1, by, linkId, at, this.cache));
   }
 
   /**
@@ -431,7 +444,7 @@ export class Workspace extends DurableObject {
    * back; its ref block in the parent's body changes type through the parent's room.
    */
   inline(by: Caller, dbId: string, inline: boolean): Promise<DbResult<{ inline: boolean }>> {
-    return this.lock(() => placeDatabase(this.env as unknown as Env, this.d1, by, dbId, inline));
+    return this.lock(() => placeDatabase(this.env as unknown as Env, this.d1, by, dbId, inline, this.cache));
   }
 
   /**
@@ -987,6 +1000,122 @@ export class Workspace extends DurableObject {
     }
     this.cache.trim(this.cache.component(changed));
     return { databases: changed.length, pending: false };
+  }
+
+  /**
+   * The close of Notion import run `runId` (Plan 8 Task 1, F8), after its D1 batch cleared
+   * `pages.import_run`: the marker leaves this cache (every cached database and row of the run), the
+   * open tables of the run's databases hear of it, and each imported database gets one baseline
+   * version (history `format = 'database'`, F9: the import wrote none while it ran), credited to the
+   * run's owner. The run's databases come from `import_items` (D1 no longer marks them). Rooms learn
+   * at their next access recheck (ROOM_RECHECK_MS). Answers how many databases and versions.
+   * Safe to run again (the close's retry, P8-R73): a database whose last version is its current one
+   * gets none, and the databases are read and snapshotted a few at a time, the cache trimmed between.
+   */
+  async importClose(runId: string): Promise<{ databases: number; versions: number }> {
+    if (this.importCloseFailures > 0) {
+      this.importCloseFailures--;
+      throw new Error('importClose failed (test)');
+    }
+    return this.lock(async () => {
+      for (const db of this.cache.all()) {
+        if (db.page.import_run === runId) db.page.import_run = null;
+        for (const row of db.rows.values()) if (row.import_run === runId) delete row.import_run;
+      }
+      const found = await this.d1
+        .prepare(`SELECT i.target_id AS id, r.created_by AS owner FROM import_items i JOIN import_runs r ON r.id = i.run_id WHERE i.run_id = ?1 AND i.kind = 'database'`)
+        .bind(runId)
+        .all<{ id: string; owner: string }>();
+      const ids = found.results.map((r) => r.id);
+      if (ids.length === 0) return { databases: 0, versions: 0 };
+      const ctx = this.rowsCtx();
+      const owner = found.results[0]!.owner;
+      const sql = this.ctx.storage.sql;
+      let versions = 0;
+      for (let i = 0; i < ids.length; i += IMPORT_CLOSE_CHUNK) {
+        const chunk = ids.slice(i, i + IMPORT_CLOSE_CHUNK);
+        const before = new Map(chunk.map((id) => [id, lastSnapshotVersion(sql, id)]));
+        const done = await writeSnapshots(ctx, sql, chunk.map((id) => ({ id, actors: [owner] })), Date.now(), this.snapshotMaxBytes);
+        for (const [id, v] of done) {
+          if (v === null) continue;
+          if (before.get(id) !== v) versions++;
+          markSnapshotted(sql, id, v);
+        }
+        for (const id of chunk) {
+          const v = this.cache.get(id)?.version;
+          if (v !== undefined) notify(this.ctx, id, 'changed', v);
+        }
+        this.cache.trim(new Set());
+      }
+      return { databases: ids.length, versions };
+    });
+  }
+
+  /**
+   * POST /api/import/batch (Plan 8 Task 3, import/apply.ts): the import records of run `runId` as
+   * NDJSON, the request body stream as the Worker received it (F41: the Worker never reads it). The
+   * stream is read and its lines parsed, with page bodies' markdown and search text made, before the
+   * lock (the team's database work waits only for the reads, checks and write: P8-R82); more than
+   * IMPORT_MAX_BATCH_BYTES, IMPORT_MAX_RECORDS lines or IMPORT_MAX_STATEMENTS estimated statements is
+   * 413 import_batch_too_large. The one write path that skips the import lock (`guardWritable`): the
+   * import key is the only writer of imported content. No `reconcile`, no `noteWrites` (F9): the
+   * cache takes the written rows in place, `computed` waits for settle (Task 4), and no database
+   * version is scheduled. Answers the batch's JSON (`ImportAnswer`).
+   */
+  async importBatch(runId: string, body: ReadableStream<Uint8Array>): Promise<DbResult<string>> {
+    const started = Date.now();
+    const raw = await readLines(body);
+    if (raw === null) return refuse(413, 'import_batch_too_large', { max: IMPORT_MAX_BATCH_BYTES });
+    const lines = parseLines(raw);
+    const tooLarge = batchRefusal(lines);
+    if (tooLarge) return tooLarge;
+    return this.lock(async () => {
+      const r = await applyImport(this.d1, runId, lines, { started, takeBytes: this.importTakeBytes, fault: this.importFault });
+      if (!r.ok) return r;
+      this.learnImport(runId, r.news);
+      return ok(JSON.stringify(r.answer));
+    });
+  }
+
+  /**
+   * What an import batch wrote, into the cache without a recompute (F9): a cached database whose
+   * version was the one the batch read takes its written rows in place (their `computed` as cached:
+   * D1's is untouched) and the new version, so the next `ensure` reads nothing of them and no
+   * catch-up computes them before settle; a database whose schema was written leaves the cache (its
+   * relation edges follow). Open tables of the written databases hear of it.
+   */
+  private learnImport(runId: string, news: CacheNews): void {
+    for (const [id, schema] of news.schemas) {
+      this.cache.evict(id);
+      this.cache.setTargets(id, schema);
+    }
+    for (const [id, rows] of news.rows) {
+      const db = this.cache.get(id);
+      const v = news.versions.get(id);
+      if (!db || !v || v.before === null || db.version !== v.before) continue;
+      for (const c of rows.written) {
+        // A row inserted under a trashed database is in the trash: no live row of the cache.
+        if (c.tr !== null) {
+          this.cache.dropRow(db, c.id);
+          continue;
+        }
+        const old = db.rows.get(c.id);
+        const row = rowOf(
+          {
+            id: c.id, title: c.title, icon: c.icon, cover: c.cover, position: c.position, created_at: c.ca, created_by: c.cb, edited_at: c.ea, edited_by: c.eb,
+            unique_num: c.n, props: c.props, computed: null, acl_id: c.acl_id, props_edited_at: c.pe, trashed_at: null, dbv: v.after, locked: c.locked,
+            template: 0, import_run: runId,
+          },
+          db.schema,
+        );
+        this.cache.setRow(db, old ? { ...row, computed: old.computed } : row);
+      }
+      for (const t of rows.trashed) this.cache.dropRow(db, t);
+      db.version = v.after;
+      db.next_unique_id = v.next;
+    }
+    for (const [id, v] of news.versions) if (v.after > 0) notify(this.ctx, id, news.schemas.has(id) ? 'schema' : 'changed', v.after);
+    this.cache.trim(new Set());
   }
 
   /**

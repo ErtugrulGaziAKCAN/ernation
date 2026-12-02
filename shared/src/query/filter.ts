@@ -2,8 +2,8 @@
 // property type, and matching. Text conditions compare normalizeForSearch forms; dates compare
 // calendar days as the viewer sees them; negative conditions (does_not_equal, does_not_contain)
 // are the opposite of the positive ones, so an empty value meets them. A date condition value with
-// a time and a zone is an instant (P7-R10/F3): it is compared in epoch ms with the instant of a
-// created or edited time, or of a timed date value.
+// a time is an instant (P7-R10/F3; UTC without a zone, as Notion reads it): it is compared in epoch
+// ms with the instant of a created or edited time, or of a timed date value.
 import { MAX_TEXT_CHARS, STATUS_GROUPS, type Computed, type FType, type Option, type PropertyDef, type StatusConfig } from '../database';
 import { inlineText } from '../database/display';
 import { charCount, isObj } from '../database/schema';
@@ -499,7 +499,7 @@ function compare(s: number, e: number, condition: ConditionName, x: number): boo
 }
 
 /**
- * A condition's date value as an instant (a date-time with a zone) or a day; null when it is
+ * A condition's date value as an instant (a date-time, UTC without a zone) or a day; null when it is
  * neither (a masked id, a malformed value). An instant met by a cell without one (a day value)
  * reads as its day in the viewer's zone.
  */

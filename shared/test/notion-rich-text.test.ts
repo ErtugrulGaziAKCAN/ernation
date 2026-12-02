@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { InlineContent } from '../src/blocks/types';
-import { fromRichText, MAX_RICH_TEXT_ITEMS, MAX_TEXT_OBJECT_CHARS, toRichText } from '../src/notion';
+import { fromRichText, MAX_RICH_TEXT_ITEMS, MAX_TEXT_OBJECT_CHARS, mergeHiddenRefs, toRichText } from '../src/notion';
 import { CTX, HIDDEN_PAGE, ORIGIN, PEOPLE, ROWS } from './fixtures/notion-objects';
 
 // Plan 7 Task 2: rich text both ways. Text objects hold at most 2,000 characters (Notion's limit):
@@ -75,7 +75,8 @@ describe('toRichText', () => {
   it('a mention of a hidden page renders "Erişilemeyen sayfa" with no id or href', () => {
     const mention: InlineContent = { type: 'mention', props: { kind: 'page', id: HIDDEN_PAGE, date: '', label: 'Gizli plan' }, content: undefined };
     const tr = toRichText([mention], CTX);
-    expect(tr).toEqual([{ type: 'text', text: { content: 'Erişilemeyen sayfa', link: null }, annotations: plain, plain_text: 'Erişilemeyen sayfa', href: null }]);
+    // `$hidden`: the placeholder of the value's first hidden reference (P7-R52), never the page.
+    expect(tr).toEqual([{ type: 'text', text: { content: 'Erişilemeyen sayfa', link: null }, annotations: plain, plain_text: 'Erişilemeyen sayfa', href: null, $hidden: 0 }]);
     const en = toRichText([mention], { ...CTX, lang: 'en' });
     expect(en[0]!.plain_text).toBe('Inaccessible page');
     for (const out of [tr, en]) {
@@ -92,9 +93,26 @@ describe('toRichText', () => {
       ],
       CTX,
     );
-    expect(out[0]).toEqual({ type: 'text', text: { content: 'gizli', link: null }, annotations: plain, plain_text: 'gizli', href: null });
+    expect(out[0]).toEqual({ type: 'text', text: { content: 'gizli', link: null }, annotations: plain, plain_text: 'gizli', href: null, $hidden: 0 });
     expect(out[1]!.href).toBe(`${ORIGIN}/p/${ROWS.other}`);
     expect(JSON.stringify(out)).not.toContain(HIDDEN_PAGE);
+  });
+
+  it('a page link keeps its anchor; only a relative or own-origin /p/ link is a page of this workspace', () => {
+    const out = toRichText(
+      [
+        { type: 'link', href: `/p/${ROWS.other}#blok-1`, content: [run('çapa') as never] },
+        { type: 'link', href: `${ORIGIN}/p/${HIDDEN_PAGE}?x=1`, content: [run('kendi') as never] },
+        { type: 'link', href: `https://github.com/p/${HIDDEN_PAGE}`, content: [run('dış') as never] },
+      ],
+      CTX,
+    );
+    expect(out.map((o) => o.href)).toEqual([`${ORIGIN}/p/${ROWS.other}#blok-1`, null, `https://github.com/p/${HIDDEN_PAGE}`]);
+    expect(out.map((o) => o.$hidden)).toEqual([undefined, 0, undefined]);
+  });
+
+  it('a run with a text and a background colour reads as its text colour (Notion holds one)', () => {
+    expect(toRichText([run('iki renk', { textColor: 'red', backgroundColor: 'yellow' })], CTX)[0]!.annotations.color).toBe('red');
   });
 });
 
@@ -131,6 +149,23 @@ describe('fromRichText', () => {
     });
   });
 
+  it('lenient: mention kinds ErNation cannot hold become their text or link (Plan 8)', () => {
+    const items = [
+      { type: 'mention', mention: { type: 'link_preview', link_preview: { url: 'https://ornek.test/p' } }, plain_text: 'https://ornek.test/p' },
+      { type: 'mention', mention: { type: 'template_mention', template_mention: { type: 'template_mention_date' } }, plain_text: '@Today' },
+      { type: 'mention', mention: { type: 'custom_emoji', custom_emoji: { id: 'e1', name: 'logo' } }, plain_text: ':logo:' },
+    ];
+    expect(fromRichText(items)).toEqual({ ok: false, code: 'invalid_rich_text' });
+    expect(fromRichText(items, { lenient: true })).toEqual({
+      ok: true,
+      inline: [
+        { type: 'link', href: 'https://ornek.test/p', content: [{ type: 'text', text: 'https://ornek.test/p', styles: {} }] },
+        { type: 'text', text: '@Today', styles: {} },
+        { type: 'text', text: ':logo:', styles: {} },
+      ],
+    });
+  });
+
   it('refuses malformed items, unknown colours and script links', () => {
     for (const bad of [
       'metin',
@@ -140,9 +175,154 @@ describe('fromRichText', () => {
       [{ text: { content: 'a', link: { url: 'javascript:alert(1)' } } }],
       [{ mention: { user: { id: 'me' } } }],
       [{ mention: { link_preview: { url: 'https://ornek.test' } } }],
+      [{ text: { content: 'a', link: { url: 'https://ornek.test' } }, $hidden: 0 }],
+      [{ text: { content: 'a' }, $hidden: -1 }],
       [{}],
     ]) {
       expect(fromRichText(bad), JSON.stringify(bad)).toEqual({ ok: false, code: 'invalid_rich_text' });
     }
+  });
+});
+
+describe('hidden references survive a read and a write (P7-R52)', () => {
+  const mention = (id: string, label: string): InlineContent => ({ type: 'mention', props: { kind: 'page', id, date: '', label }, content: undefined });
+  const link = (href: string, ...texts: string[]): InlineContent => ({ type: 'link', href, content: texts.map((t) => run(t) as never) });
+  const STORED: InlineContent[] = [
+    run('Önce '),
+    mention(HIDDEN_PAGE, 'Gizli plan'),
+    run(', sonra '),
+    link(`/p/${HIDDEN_PAGE}`, 'gizli ', 'bağ'),
+    run(' ve '),
+    mention(ROWS.other, 'Diğer'),
+  ];
+  const M = { visible: CTX.visible, origin: ORIGIN };
+  /** A read written back through fromRichText, as an agent echoes it. */
+  const echo = (edit: (items: Record<string, unknown>[]) => unknown[] = (x) => x) => {
+    const read = JSON.parse(JSON.stringify(toRichText(STORED, CTX))) as Record<string, unknown>[];
+    const r = fromRichText(edit(read));
+    if (!r.ok) throw new Error(JSON.stringify(r));
+    return mergeHiddenRefs(STORED, r.inline, M);
+  };
+
+  it('a round trip keeps the hidden mention and the hidden link', () => {
+    const read = toRichText(STORED, CTX);
+    expect(JSON.stringify(read)).not.toContain(HIDDEN_PAGE);
+    expect(read.filter((o) => o.$hidden !== undefined).map((o) => [o.$hidden, o.plain_text])).toEqual([[0, 'Erişilemeyen sayfa'], [1, 'gizli '], [1, 'bağ']]);
+    expect(echo()).toEqual({ ok: true, inline: STORED });
+  });
+
+  it('editing the visible text around a placeholder is allowed', () => {
+    const out = echo((items) => [{ text: { content: 'Başta ' } }, ...items.slice(1, 5), { text: { content: ' — ve son' } }]);
+    expect(out).toEqual({ ok: true, inline: [run('Başta '), STORED[1], STORED[2], STORED[3], run(' — ve son')] });
+  });
+
+  it('deleting a placeholder is refused', () => {
+    expect(echo((items) => items.filter((o) => o.$hidden !== 0))).toEqual({ ok: false, code: 'hidden_reference_changed' });
+    expect(echo((items) => items.filter((o) => o.$hidden !== 1))).toEqual({ ok: false, code: 'hidden_reference_changed' });
+  });
+
+  it('moving, editing or forging a placeholder is refused', () => {
+    const changed = { ok: false, code: 'hidden_reference_changed' };
+    // Moved: the link's placeholder before the mention's.
+    expect(echo((items) => [items[2], items[3], items[1], ...items.slice(4)])).toEqual(changed);
+    // Edited: the link's text, the mention's label.
+    expect(echo((items) => items.map((o) => (o.$hidden === 1 && o.plain_text === 'bağ' ? { ...o, text: { content: 'başka', link: null } } : o)))).toEqual(changed);
+    expect(echo((items) => items.map((o) => (o.$hidden === 0 ? { ...o, text: { content: 'Başka sayfa', link: null } } : o)))).toEqual(changed);
+    // Forged: a placeholder over a value that holds no hidden reference.
+    const r = fromRichText([{ text: { content: 'Erişilemeyen sayfa' }, $hidden: 0 }]);
+    expect(r.ok && mergeHiddenRefs([run('düz')], r.inline, M)).toEqual(changed);
+  });
+
+  it('a new mention of, or link to, a page the writer cannot see is refused (as Notion refuses it)', () => {
+    const changed = { ok: false, code: 'hidden_reference_changed' };
+    const write = (items: unknown[], stored: unknown = null) => {
+      const r = fromRichText(items);
+      if (!r.ok) throw new Error(JSON.stringify(r));
+      return mergeHiddenRefs(stored, r.inline, M);
+    };
+    expect(write([{ mention: { page: { id: HIDDEN_PAGE } }, plain_text: 'Sahte başlık' }])).toEqual(changed);
+    expect(write([{ text: { content: 'bağ', link: { url: `/p/${HIDDEN_PAGE}` } } }])).toEqual(changed);
+    expect(write([{ text: { content: 'bağ', link: { url: `${ORIGIN}/p/${HIDDEN_PAGE}#x` } } }])).toEqual(changed);
+    // Next to the stored one's placeholder too: the placeholder brings back only what was stored.
+    expect(echo((items) => [...items, { mention: { page: { id: HIDDEN_PAGE } } }])).toEqual(changed);
+    // A page the writer sees, and a /p/ address on another site, are fine.
+    expect(write([{ mention: { page: { id: ROWS.other } } }])).toMatchObject({ ok: true });
+    expect(write([{ text: { content: 'dış', link: { url: `https://github.com/p/${HIDDEN_PAGE}` } } }])).toMatchObject({ ok: true });
+  });
+
+  it('only the marked form is a placeholder: the label as text is text', () => {
+    const label = fromRichText([{ text: { content: 'Erişilemeyen sayfa' } }]);
+    expect(label).toEqual({ ok: true, inline: [run('Erişilemeyen sayfa')] });
+    // A marker dropped (a client rebuilt the object from plain_text): the hidden mention is gone, so refused.
+    expect(label.ok && mergeHiddenRefs([mention(HIDDEN_PAGE, 'Gizli')], label.inline, M)).toEqual({ ok: false, code: 'hidden_reference_changed' });
+    expect(label.ok && mergeHiddenRefs(null, label.inline, M)).toEqual({ ok: true, inline: [run('Erişilemeyen sayfa')] });
+    // Literal label text before a hidden mention does not take its place: an unchanged echo goes through.
+    const stored = [run('Erişilemeyen sayfa'), run(' x '), mention(HIDDEN_PAGE, 'Gizli')];
+    const r = fromRichText(JSON.parse(JSON.stringify(toRichText(stored, CTX))));
+    expect(r.ok && mergeHiddenRefs(stored, r.inline, M)).toEqual({ ok: true, inline: stored });
+  });
+});
+
+describe('every spelling of an address of this workspace is one page (read and write agree)', () => {
+  const M = { visible: CTX.visible, origin: ORIGIN };
+  const SPELLINGS = [
+    `/p/${HIDDEN_PAGE}`,
+    `//ernation.example/p/${HIDDEN_PAGE}`,
+    `p/${HIDDEN_PAGE}`,
+    `/x/../p/${HIDDEN_PAGE}`,
+    `/./p/${HIDDEN_PAGE}`,
+    `\\p\\${HIDDEN_PAGE}`,
+    `   /p/${HIDDEN_PAGE}`,
+    `http://ernation.example/p/${HIDDEN_PAGE}`,
+    `https://ERNATION.example:443/p/${HIDDEN_PAGE.toUpperCase()}/`,
+    `/%70/${HIDDEN_PAGE}#b`,
+    // From a page (/p/<current>): a bare id and ../p/ name the page too.
+    HIDDEN_PAGE,
+    `../p/${HIDDEN_PAGE}`,
+    // Undashed ids (the router and parseRef take them) and DNS's trailing root dot.
+    `/p/${HIDDEN_PAGE.replace(/-/g, '')}`,
+    `https://ernation.example./p/${HIDDEN_PAGE}`,
+    // A file of the page, and the page peeked as a row over a visible database.
+    `/api/files/${HIDDEN_PAGE}/f0000000-0000-4000-8000-000000000001`,
+    `${ORIGIN}/api/files/${HIDDEN_PAGE.replace(/-/g, '')}/f0000000000040008000000000000001`,
+    `/p/${ROWS.other}?v=1&peek=${HIDDEN_PAGE}`,
+    `?peek=${HIDDEN_PAGE.replace(/-/g, '').toUpperCase()}`,
+  ];
+
+  for (const href of SPELLINGS) {
+    it(`${JSON.stringify(href)}: read with no id and no href, written refused`, () => {
+      const read = toRichText([{ type: 'link', href, content: [run('bağ') as never] }], CTX);
+      expect(read).toEqual([{ type: 'text', text: { content: 'bağ', link: null }, annotations: plain, plain_text: 'bağ', href: null, $hidden: 0 }]);
+      const r = fromRichText([{ text: { content: 'bağ', link: { url: href } } }]);
+      expect(r.ok && mergeHiddenRefs(null, r.inline, M)).toEqual({ ok: false, code: 'hidden_reference_changed' });
+    });
+  }
+
+  it('visible files and peeked rows read as their canonical addresses', () => {
+    const out = toRichText(
+      [
+        { type: 'link', href: `/p/${ROWS.other.replace(/-/g, '')}?peek=${ROWS.third}`, content: [run('a') as never] },
+        { type: 'link', href: `https://ernation.example./api/files/${ROWS.self}/f0000000000040008000000000000001`, content: [run('b') as never] },
+      ],
+      CTX,
+    );
+    expect(out.map((o) => o.href)).toEqual([`${ORIGIN}/p/${ROWS.other}?peek=${ROWS.third}`, `${ORIGIN}/api/files/${ROWS.self}/f0000000-0000-4000-8000-000000000001`]);
+    expect(out.map((o) => o.$hidden)).toEqual([undefined, undefined]);
+  });
+
+  it('a visible page in any spelling reads as its canonical address; another site is an outside link', () => {
+    const out = toRichText(
+      [
+        { type: 'link', href: `//ernation.example/x/../p/${ROWS.other}?a=1#b`, content: [run('a') as never] },
+        { type: 'link', href: `https://ernation.example.evil.test/p/${HIDDEN_PAGE}`, content: [run('b') as never] },
+      ],
+      CTX,
+    );
+    expect(out.map((o) => o.href)).toEqual([`${ORIGIN}/p/${ROWS.other}?a=1#b`, `https://ernation.example.evil.test/p/${HIDDEN_PAGE}`]);
+  });
+
+  it('an empty or unusable origin fails closed', () => {
+    const r = fromRichText([{ text: { content: 'düz' } }]);
+    for (const origin of ['', 'ernation.example', 'javascript:x']) expect(r.ok && mergeHiddenRefs(null, r.inline, { visible: CTX.visible, origin })).toEqual({ ok: false, code: 'hidden_reference_changed' });
   });
 });

@@ -1,0 +1,163 @@
+import { fillParams } from '@ernation/shared';
+import { useCallback, useEffect, useState } from 'react';
+import { api, type ImportKey, type ImportStatus } from '../api';
+import { ConfirmDialog } from '../database/ConfirmDialog';
+import { errorText, formatDate, useT } from '../i18n';
+import { toast } from '../ui/toast';
+import { CopyField } from './CopyField';
+import { SettingRow, SettingsHeading } from './SettingsParts';
+
+// Ayarlar › Çalışma alanı › Notion'dan taşıma (Plan 8 Task 1; the owner only, spec §11): start the
+// one import run (its key shown once, with the Keychain command the migration tool reads it with),
+// what it has moved so far, a new key (the older ones stop working), and the end of the move, after
+// which the pages that came from Notion are editable and the import never opens again.
+
+const KEYCHAIN = 'security add-generic-password -s ernation-migrate-import -a ernation -w';
+const KINDS = ['users', 'teamspaces', 'pages', 'databases', 'rows', 'threads', 'files'] as const;
+
+const megabytes = (n: number) => `${(n / 1_048_576).toLocaleString(undefined, { maximumFractionDigits: 1 })} MB`;
+
+export function ImportPanel() {
+  const m = useT();
+  const t = m.settings.importer;
+  const [status, setStatus] = useState<ImportStatus | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [fresh, setFresh] = useState<ImportKey | null>(null);
+  const [confirm, setConfirm] = useState<'start' | 'finish' | null>(null);
+  const [busy, setBusy] = useState(false);
+
+  const load = useCallback(async () => {
+    try {
+      setStatus(await api.importStatus());
+      setError(null);
+    } catch (e) {
+      setError(errorText(e));
+    }
+  }, []);
+  useEffect(() => {
+    void load();
+  }, [load]);
+
+  const run = status?.run ?? null;
+  const newKey = async () => {
+    if (!run || busy) return;
+    setBusy(true);
+    try {
+      setFresh(await api.newImportKey(run.id));
+      toast(t.newKeyDone);
+    } catch (e) {
+      toast(errorText(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <div className="settings-page" data-testid="settings-import">
+      <SettingsHeading>{m.settings.tabs.import}</SettingsHeading>
+      <p className="settings-row-hint">{t.hint}</p>
+      {error && (
+        <p className="form-error" role="alert">
+          {error}
+        </p>
+      )}
+      {status && (
+        <p className="settings-import-state" data-testid="import-state">
+          {run === null ? t.none : run.state === 'open' ? t.open : run.state === 'closing' ? t.closing : t.closed}
+        </p>
+      )}
+      {status && run === null && (
+        <div className="settings-import-actions">
+          <button type="button" className="primary-button small" onClick={() => setConfirm('start')}>
+            {t.start}
+          </button>
+        </div>
+      )}
+      {fresh && (
+        <>
+          <CopyField
+            label={t.key}
+            value={fresh.key}
+            copyLabel={t.copyKey}
+            copied={t.keyCopied}
+            note={fillParams(t.keyOnce, { date: formatDate(fresh.key_expires_at, { dateStyle: 'medium' }) })}
+            testId="import-key"
+          />
+          <p className="settings-row-hint">
+            {t.keyHint.split('{command}')[0]}
+            <code className="settings-import-command">{KEYCHAIN}</code>
+            {t.keyHint.split('{command}')[1]}
+          </p>
+        </>
+      )}
+      {status && run !== null && (
+        <>
+          <SettingsHeading>{t.counts}</SettingsHeading>
+          <div className="settings-import-counts" data-testid="import-counts">
+            {KINDS.map((k) => (
+              <SettingRow key={k} label={t.kinds[k]}>
+                <span className="settings-import-value">{status.counts[k].toLocaleString()}</span>
+              </SettingRow>
+            ))}
+            <SettingRow label={t.bytes}>
+              <span className="settings-import-value">{megabytes(status.files_bytes)}</span>
+            </SettingRow>
+            {run.state === 'open' && (
+              <SettingRow label={t.locked}>
+                <span className="settings-import-value">{status.locked_pages.toLocaleString()}</span>
+              </SettingRow>
+            )}
+          </div>
+        </>
+      )}
+      {(run?.state === 'open' || run?.state === 'closing') && (
+        <div className="settings-import-actions">
+          {run.state === 'open' && (
+            <button type="button" className="secondary-button small" disabled={busy} onClick={() => void newKey()}>
+              {t.newKey}
+            </button>
+          )}
+          <button type="button" className="primary-button small" disabled={busy} onClick={() => setConfirm('finish')}>
+            {t.finish}
+          </button>
+        </div>
+      )}
+      {confirm === 'start' && (
+        <ConfirmDialog
+          label={t.start}
+          text={t.startConfirm}
+          action={t.start}
+          onCancel={() => setConfirm(null)}
+          onConfirm={async () => {
+            const opened = await api.openImport();
+            setFresh({ key: opened.key, key_expires_at: opened.key_expires_at });
+            setConfirm(null);
+            await load();
+          }}
+        />
+      )}
+      {confirm === 'finish' && run && (
+        <ConfirmDialog
+          label={t.finish}
+          text={t.finishConfirm}
+          action={t.finish}
+          danger
+          onCancel={() => setConfirm(null)}
+          onConfirm={async () => {
+            try {
+              await api.closeImport(run.id);
+            } catch (e) {
+              // A step that failed leaves the run closing: the panel says so, and finishing again completes it.
+              await load();
+              throw e;
+            }
+            setFresh(null);
+            setConfirm(null);
+            toast(t.finished);
+            await load();
+          }}
+        />
+      )}
+    </div>
+  );
+}

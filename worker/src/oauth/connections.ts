@@ -1,4 +1,5 @@
 import { Hono } from 'hono';
+import { ALL_CAPABILITIES } from '@ernation/shared';
 import { cleanLabel, fail } from '../auth/http';
 import { isAgent, requireUser, type AuthUser, type StatusUser, type User } from '../auth/session';
 import type { AppEnv } from '../env';
@@ -47,7 +48,7 @@ export async function userFromGrant(db: D1Database, userId: string, grantId: str
   const row = found?.results[0] as (StatusUser & { inbox_seq: number; client_name: string }) | undefined;
   if (!row) return null;
   const { client_name, ...user } = row;
-  return { ...user, via: 'oauth', connection: { id: `o:${grantId}`, label: connectionLabel(client_name) } };
+  return { ...user, via: 'oauth', capabilities: ALL_CAPABILITIES, connection: { id: `o:${grantId}`, label: connectionLabel(client_name) } };
 }
 
 /**

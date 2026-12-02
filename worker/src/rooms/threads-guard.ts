@@ -1,5 +1,6 @@
 import { THREADS_MAP } from '@ernation/shared';
 import * as decoding from 'lib0/decoding';
+import * as encoding from 'lib0/encoding';
 import * as Y from 'yjs';
 
 // The page room is the only writer of the `threads` map (F2): comment threads change through
@@ -188,4 +189,63 @@ export function clearPending(doc: Y.Doc): boolean {
   store.pendingStructs = null;
   store.pendingDs = null;
   return true;
+}
+
+/**
+ * `update` (a Yjs v1 update whose items `doc` holds: one the room just applied, or its own state)
+ * as a connection without the `read_comments` capability may receive it (Plan 7 Task 1, P7-R51):
+ * every item under the `threads` root becomes a GC struct of the same id and length, so the
+ * client's clocks stay gap-free (Yjs reads it as content already collected) but no thread, comment
+ * body or author reaches it. An item the room cannot place is hidden too. Deletions pass as they
+ * are (they carry clocks, no content). The update itself is returned when it holds no thread item.
+ */
+export function withoutThreads(doc: Y.Doc, update: Uint8Array): Uint8Array {
+  const threads = doc.share.get(THREADS_MAP);
+  if (!threads) return update;
+  const store = doc.store;
+  const hiddenItem = (item: Y.Item): boolean => {
+    if (item.id.clock >= Y.getState(store, item.id.client)) return true;
+    const held = Y.getItem(store, item.id) as Struct;
+    if (!(held instanceof Y.Item)) return true;
+    let t: unknown = held.parent;
+    while (t instanceof Y.AbstractType) {
+      if (t === threads) return true;
+      if (t._item === null) return false;
+      t = t._item.parent;
+    }
+    return true;
+  };
+  const { structs, ds } = Y.decodeUpdate(update);
+  const byClient = new Map<number, Struct[]>();
+  let hidden = false;
+  for (const s of structs as Struct[]) {
+    let list = byClient.get(s.id.client);
+    if (!list) byClient.set(s.id.client, (list = []));
+    if (s instanceof Y.Item && hiddenItem(s)) {
+      list.push(new Y.GC(s.id, s.length));
+      hidden = true;
+    } else list.push(s);
+  }
+  if (!hidden) return update;
+  const encoder = new Y.UpdateEncoderV1();
+  const rest = encoder.restEncoder;
+  encoding.writeVarUint(rest, byClient.size);
+  for (const [client, list] of byClient) {
+    list.sort((a, b) => a.id.clock - b.id.clock);
+    encoding.writeVarUint(rest, list.length);
+    encoder.writeClient(client);
+    encoding.writeVarUint(rest, list[0]!.id.clock);
+    for (const s of list) s.write(encoder, 0);
+  }
+  encoding.writeVarUint(rest, ds.clients.size);
+  for (const [client, ranges] of ds.clients) {
+    encoder.resetDsCurVal();
+    encoding.writeVarUint(rest, client);
+    encoding.writeVarUint(rest, ranges.length);
+    for (const r of ranges) {
+      encoder.writeDsClock(r.clock);
+      encoder.writeDsLen(r.len);
+    }
+  }
+  return encoder.toUint8Array();
 }

@@ -103,6 +103,7 @@ export function databaseStatements(db: D1Database, me: AuthUser, id: string, hos
               'in_page', json(CASE WHEN p.parent_kind = 'page' AND p.parent_id = ?3
                 AND EXISTS (SELECT 1 FROM pages hp WHERE hp.id = ?3 AND ${rankOnPageSql('hp', '?2')} > 0) THEN 'true' ELSE 'false' END),
               'trashed', json(CASE WHEN p.trashed_at IS NULL THEN 'false' ELSE 'true' END),
+              'imported', json(CASE WHEN p.import_run IS NULL THEN 'false' ELSE 'true' END),
               'schema', json(d.schema), 'views', json(d.views), 'layout', json(d.layout),
               'version', d.version, 'schema_version', d.schema_version, 'views_version', d.views_version) AS j
        FROM pages p JOIN databases d ON d.page_id = p.id WHERE p.id = ?1 AND p.kind = 'database'`,
@@ -468,7 +469,8 @@ databases.post('/:id/query', async (c) => {
     c.env.DB.prepare(`SELECT l.database_id, ${rankOnPageSql('h', '?2')} AS hr FROM linked_views l JOIN pages h ON h.id = l.host_id WHERE l.id = ?1 AND l.deleted_at IS NULL`).bind(link, me.id),
   ];
   const { access, extra } = await pageAccess(c.env.DB, me, id, linkStmt);
-  const { page, level } = checkLevel(access, 'view');
+  // A read: the reader's level without the import cap (P8-R74); rows of imported content answer at view (rowOut).
+  const { page, readLevel: level } = checkLevel(access, 'view');
   if (page.kind !== 'database') fail(400, 'not_a_database');
   if (link !== null) {
     const l = extra[0]?.results[0] as { database_id: string; hr: number } | undefined;
@@ -494,7 +496,8 @@ databases.post('/:id/export', async (c) => {
     c.env.DB.prepare(`SELECT l.database_id, ${rankOnPageSql('h', '?2')} AS hr FROM linked_views l JOIN pages h ON h.id = l.host_id WHERE l.id = ?1 AND l.deleted_at IS NULL`).bind(link, me.id),
   ];
   const { access, extra } = await pageAccess(c.env.DB, me, id, linkStmt);
-  const { page, level } = checkLevel(access, 'view');
+  // A read: the reader's level without the import cap (P8-R74); rows of imported content answer at view (rowOut).
+  const { page, readLevel: level } = checkLevel(access, 'view');
   if (page.kind !== 'database') fail(400, 'not_a_database');
   if (link !== null) {
     const l = extra[0]?.results[0] as { database_id: string; hr: number } | undefined;

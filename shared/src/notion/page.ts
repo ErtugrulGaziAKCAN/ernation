@@ -5,6 +5,7 @@
 import type { InlineContent } from '../blocks/types';
 import type { PropertyDef, Schema } from '../database/types';
 import { toRichText, type NotionCtx } from './rich-text';
+import { UUID_PART } from './util';
 import { notionFile, toNotionValue } from './values';
 
 /** A database row as the Workspace DO holds it. `hidden`: per property, how many related items the reader cannot see (never shown). */
@@ -43,7 +44,6 @@ export type PageMeta = {
   title: string;
 };
 
-const UUID_PART = '[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}';
 /** An uploaded file as a page icon or cover stores it (`file:<page>/<file>`) or a value holds it (`/api/files/<page>/<file>`). */
 const FILE_REF = new RegExp(`^(?:file:|/api/files/)(${UUID_PART}/${UUID_PART})$`);
 /** An emoji icon (pictographs, flags, keycaps), not a word. */
@@ -76,7 +76,7 @@ function parentOf(meta: PageMeta, ctx: NotionCtx): Record<string, unknown> {
 }
 
 /** The value toNotionValue takes for `prop` of `row`: a page column, a computed result or a stored value. */
-function rowValue(prop: PropertyDef, row: NotionRowInput): unknown {
+export function rowValue(prop: PropertyDef, row: NotionRowInput): unknown {
   switch (prop.type) {
     case 'title': return row.title;
     case 'created_time': return row.created_at;
@@ -101,7 +101,9 @@ export function toNotionPage(p: { row?: NotionRowInput; meta: PageMeta }, schema
   const keep = (prop: { id: string; name: string }) => !wanted || wanted.has(prop.id) || wanted.has(prop.name);
   const properties: Record<string, unknown> = {};
   if (row && schema) {
-    for (const prop of schema.properties) if (keep(prop)) properties[prop.name] = toNotionValue(prop, rowValue(prop, row), ctx);
+    // The row's own schema types its rollups' items (with ctx.schemaOf for the related databases).
+    const vctx = { ...ctx, schema };
+    for (const prop of schema.properties) if (keep(prop)) properties[prop.name] = toNotionValue(prop, rowValue(prop, row), vctx);
   } else if (keep({ id: 'title', name: 'title' })) {
     const title: InlineContent[] = row ? row.title : meta.title ? [{ type: 'text', text: meta.title, styles: {} }] : [];
     properties.title = { id: 'title', type: 'title', title: toRichText(title, ctx) };

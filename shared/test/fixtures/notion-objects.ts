@@ -98,6 +98,7 @@ export const CTX: NotionCtx = {
   visible: (id) => id !== HIDDEN_DB && id !== HIDDEN_PAGE,
   userName: (id) => NAMES[id] ?? null,
   formulaTypes: new Map([['iki00001', 'number']]),
+  schemaOf: (db) => (db === DB ? SCHEMA : null),
 };
 
 export const ROW: NotionRowInput = {

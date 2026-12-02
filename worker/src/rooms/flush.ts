@@ -6,7 +6,7 @@ import type { RoomClock } from './schedule';
  * search body, as UTF-8) stay within MAX_CONTENT_JSON_BYTES, leaving the rest for the row's
  * other fields.
  */
-function rowFits(columns: string[]): boolean {
+export function rowFits(columns: string[]): boolean {
   const chars = columns.reduce((n, s) => n + s.length, 0);
   if (chars > MAX_CONTENT_JSON_BYTES) return false;
   if (chars * 3 <= MAX_CONTENT_JSON_BYTES) return true; // a UTF-16 unit is at most 3 UTF-8 bytes

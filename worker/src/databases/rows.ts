@@ -31,6 +31,7 @@ import type { Computer, Overlay } from './compute';
 import { mirror } from './relations';
 import { ok, refuse, type DbResult } from './result';
 import { chunks } from './schema-ops';
+import { guardWritable, isImportLocked } from '../import/lock';
 import type { Caller } from './stub';
 
 // Database rows (spec §4, Plan 4 Task 6), inside the Workspace DO's lock: create rows, write
@@ -211,8 +212,12 @@ export const stop = (result: ReturnType<typeof refuse>): never => {
   throw new Refused(result);
 };
 
-/** The row as the API answers it (values filtered to the schema's stored and computed properties). */
-export function rowOut(db: DbCache, row: CachedRow, level: Level, schema: Schema = db.schema): RowOut {
+/**
+ * The row as the API answers it (values filtered to the schema's stored and computed properties). A
+ * row of the open import run's database answers at most `view` (Plan 8 F6): the tables show it read-only.
+ */
+export function rowOut(db: DbCache, row: CachedRow, given: Level, schema: Schema = db.schema): RowOut {
+  const level = isImportLocked(row) && isImportLocked(db.page) && given !== 'none' ? 'view' : given;
   const values: Record<string, unknown> = {};
   for (const p of schema.properties) {
     if (p.type === 'formula' || p.type === 'rollup') {
@@ -239,7 +244,8 @@ function idsIn(values: Iterable<unknown>, extra: Iterable<unknown> = []): string
 
 type PageRef = { id: string; parent_id: string | null; kind: string; trashed_at: number | null; acl_id: string; r: number; template?: number };
 /** The subject page as the DO checks it: the caller's rank (the per-row form of pageAccess, acl.ts). */
-type Access = { id: string; kind: string; parent_id: string | null; trashed_at: number | null; locked: number; r: number; template?: number };
+/** `import_run`: the open Notion import run that made the page (Plan 8): read-only (`r` is capped at view). */
+type Access = { id: string; kind: string; parent_id: string | null; trashed_at: number | null; locked: number; r: number; template?: number; import_run: string | null };
 
 /**
  * One read batch: the subject page with the caller's rank on it, `others`, the relation edges
@@ -258,7 +264,7 @@ export async function read(ctx: RowsCtx, by: Caller, pageId: string, seed: strin
   const edgeStmt = needEdges ? [store.edgesStatement(d1)] : [];
   const aclStmt = acls.length ? [aclRanksStatement(d1, by, acls)] : [];
   const res = await d1.batch([
-    d1.prepare(`SELECT p.id, p.kind, p.parent_id, p.trashed_at, p.locked, p.template, ${rankOnPageSql('p', '?2')} AS r FROM pages p WHERE p.id = ?1`).bind(pageId, by.id),
+    d1.prepare(`SELECT p.id, p.kind, p.parent_id, p.trashed_at, p.locked, p.template, p.import_run, ${rankOnPageSql('p', '?2')} AS r FROM pages p WHERE p.id = ?1`).bind(pageId, by.id),
     ...others, ...edgeStmt, ...usersStmt, ...aclStmt, ...ens.stmts,
   ]);
   const access = (res[0]?.results[0] as Access | undefined) ?? null;
@@ -341,8 +347,12 @@ export function setUsers(ctx: RowsCtx, r: D1Result | undefined): void {
   ctx.usersAt.active = new Set(list.filter((u) => u.active === 1).map((u) => u.id));
 }
 
-/** The account names, and whether each account is active (enabled, not pending): read every USERS_TTL_MS. */
-export const USERS_SQL = `SELECT id, name, email, (disabled_at IS NULL AND status = 'active') AS active FROM users`;
+/**
+ * The account names, and whether each account is active (enabled, not pending): read every
+ * USERS_TTL_MS. A placeholder of the Notion import is named, never active, and its email reads as
+ * empty (its own is a made-up `@placeholder.invalid` one; import/users.ts).
+ */
+export const USERS_SQL = `SELECT id, name, CASE WHEN placeholder = 1 THEN '' ELSE email END AS email, (disabled_at IS NULL AND status = 'active') AS active FROM users`;
 
 /** Ensures every database linked to `dbIds` that the first read did not cover (one more batch only when needed). */
 export async function complete(ctx: RowsCtx, ensured: Ensured, done: Set<string>, dbIds: string[]): Promise<Set<string>> {
@@ -520,13 +530,23 @@ function peopleFor(refs: Refs, current: unknown): { id: string; name: string; em
   return kept.length ? [...refs.accounts, ...kept.map((id) => ({ id, name: '', email: id }))] : refs.accounts;
 }
 
-/** An agent's values (MCP); a date with Z or an offset is kept in the workspace's zone `tz` (P5-R75). */
+/** A person named by email in an agent's people value (anything but an id, a `{ id }` or empty). */
+const namesByEmail = (raw: unknown): boolean =>
+  (Array.isArray(raw) ? raw : [raw]).some((x) => typeof x === 'string' && x.includes('@') && !UUID.test(x.trim().toLowerCase()));
+
+/**
+ * An agent's values (MCP); a date with Z or an offset is kept in the workspace's zone `tz` (P5-R75).
+ * A caller without `read_user_email` (`by.emails === false`) may not name a person by email: 403
+ * `capability_missing {read_user_email}`, as any missing capability (rereview-2 m12).
+ */
 const agentValue =
-  (origin: string, tz: string): Convert =>
-  (prop, raw, refs, current) =>
-    fromAgentValue(prop, prop.type === 'relation' ? withAddresses(raw, refs.addresses) : raw, {
+  (origin: string, tz: string, by: Caller): Convert =>
+  (prop, raw, refs, current) => {
+    if (by.emails === false && prop.type === 'people' && namesByEmail(raw)) stop(refuse(403, 'capability_missing', { capability: 'read_user_email' }));
+    return fromAgentValue(prop, prop.type === 'relation' ? withAddresses(raw, refs.addresses) : raw, {
       newId: randomId, users: prop.type === 'people' ? peopleFor(refs, current) : refs.accounts, optionsByName: new Map(), titles: new Map(), origin, tz,
     });
+  };
 
 /**
  * Writes `input` (property id → value; 'title' writes the page title) over `values` of a row of
@@ -804,6 +824,8 @@ export function createRows(
     });
     if (!access || access.r <= 0 || access.trashed_at !== null) return refuse(404, 'page_not_found');
     if (access.kind !== 'database') return refuse(400, 'not_a_database');
+    const imported = guardWritable(ctx.store, [dbId], [], [access]);
+    if (imported) return imported;
     if (access.r < (opts.form?.minRank ?? EDIT_CONTENT)) return refuse(403, 'forbidden');
     const full = await complete(ctx, ensured, comp, [dbId]);
     const db = ctx.store.get(dbId);
@@ -813,7 +835,7 @@ export function createRows(
     const refs = refsOf(res);
     if (opts.agent) learnAccounts(ctx, refs);
     if (opts.form) inputs.splice(0, inputs.length, opts.form.row(db, refs, access.r));
-    let convert: Convert = opts.agent ? agentValue(opts.agent.origin, ctx.computer.tz) : storedValue;
+    let convert: Convert = opts.agent ? agentValue(opts.agent.origin, ctx.computer.tz, by) : storedValue;
     if (opts.build) {
       const built = opts.build(db, refs, !!access.locked);
       inputs.splice(0, inputs.length, ...built.rows);
@@ -1025,7 +1047,7 @@ export function writeValues(
     const others = refStatements(ctx.d1, by, refIds, relKeys === null || relKeys.length ? { row: rowId, props: relKeys } : undefined, opts.agent ? { addresses: named.addresses } : undefined, people);
     const acls = cached ? answerAcls(ctx.store, [{ row: cached.row, schema: cached.db.schema }], refIds, cached.row.acl_id) : [];
     const { access, others: res, ensured, comp, ranks } = await read(ctx, by, rowId, cached ? [cached.db.id] : [], others, acls, { users: opts.agent !== undefined });
-    const refusal = rowRefusal(access);
+    const refusal = rowRefusal(access, ctx.store);
     if (refusal) return refusal;
     const dbId = access!.parent_id!;
     const full = await complete(ctx, ensured, comp, [dbId]);
@@ -1054,7 +1076,7 @@ export function writeValues(
     const draft = new SchemaDraft(db);
     const relations: { prop: PropertyDef; before: string[]; after: string[] }[] = [];
     const input = agent ? idKeyed(db.schema, raw) : raw;
-    const applied = applyValues(draft, row, input, refs, relations, agent ? agentValue(agent.origin, ctx.computer.tz) : storedValue);
+    const applied = applyValues(draft, row, input, refs, relations, agent ? agentValue(agent.origin, ctx.computer.tz, by) : storedValue);
     const now = Date.now();
     const txn: Txn = { by, now, guard: WRITE_GUARD, subject: rowId, staged: new Map(), schemas: new Map(), uid: new Map() };
     const valuesChanged = JSON.stringify(applied.values) !== JSON.stringify(row.values);
@@ -1077,9 +1099,11 @@ export function writeValues(
 }
 
 /** 404 when invisible or trashed, 400 for a page that is not a row, 403 below edit_content, 409 when locked. */
-function rowRefusal(access: Access | null) {
+function rowRefusal(access: Access | null, store: DbCacheStore) {
   if (!access || access.r <= 0 || access.trashed_at !== null) return refuse(404, 'page_not_found');
   if (access.kind !== 'row' || !access.parent_id) return refuse(400, 'not_a_row');
+  const locked = guardWritable(store, [access.parent_id], [access.id], [access]);
+  if (locked) return locked;
   if (access.r < EDIT_CONTENT) return refuse(403, 'forbidden');
   if (access.locked) return refuse(409, 'page_locked');
   return null;
@@ -1137,6 +1161,10 @@ type CommitOut = { pages: string[] };
  */
 export async function commit(ctx: RowsCtx, txn: Txn, changed: Map<string, Set<string>>, stale: Map<string, Set<string>>, comp: Set<string>): Promise<DbResult<CommitOut>> {
   const { store, computer, d1 } = ctx;
+  // The import lock (Plan 8 F6): no row of the open import run is written, its database gains no
+  // row or option, and no relation mirrors into it (a staged partner row), whoever's op staged it.
+  const locked = guardWritable(store, [...[...txn.staged.values()].map((s) => s.db), ...txn.schemas.keys()], txn.staged.keys());
+  if (locked) return locked;
   // Values the run reads from other rows bring those rows' touched sets along: make them known first.
   computer.touchAll(comp);
   // Rows in the trash are written but are no row of any database: formulas never see them.

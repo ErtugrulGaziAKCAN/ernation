@@ -112,6 +112,14 @@ export const en: Messages = {
     token_limit: 'You can have at most {max} active access tokens.',
     token_not_found: 'Access token not found.',
     token_self_only: 'An access token can only delete itself; log in for the others.',
+    capability_missing: 'This access token lacks the capability for this action ({capability}).',
+    invalid_capabilities: 'The capability list is invalid.',
+    rate_limited: 'Too many requests. Try again in a minute.',
+
+    // Notion-shaped REST API (/v1)
+    missing_version: 'The Notion-Version header is required.',
+    unsupported_version: 'This Notion-Version is not supported; 2025-09-03 or later is required.',
+    invalid_request_url: 'There is no such API address.',
 
     // AI connections (MCP connector, OAuth)
     connector_only: 'This connection only works in the AI connector (/mcp).',
@@ -235,6 +243,11 @@ export const en: Messages = {
     export_too_large: 'Too large to export: at most {max} pages.',
     export_not_allowed: 'Guests can export only pages they have full access to.',
 
+    // Notion import
+    import_key_invalid: 'The import key is invalid or has expired.',
+    invalid_import_record: 'An import record is not valid: {reason}.',
+    placeholder_not_shareable: 'This person has no account yet; invite them first.',
+
     // Databases: schema and values
     invalid_schema: 'The property definition isn’t valid.',
     property_not_found: 'Property not found.',
@@ -247,6 +260,7 @@ export const en: Messages = {
     invalid_status_option: '“{option}” isn’t one of this status property’s options.',
     text_too_long: 'A text piece can have at most {max} characters.',
     invalid_rich_text: 'The rich text isn’t valid.',
+    hidden_reference_changed: '“{property}” refers to a page you can’t see; keep its “Inaccessible page” placeholders unchanged and in the same order.',
     rollup_of_rollup: 'A rollup can’t summarize another rollup.',
     unique_id_exists: 'This database already has an ID property.',
     invalid_unique_id_prefix: 'The prefix must start with a capital letter and have at most 10 letters and digits.',
@@ -278,6 +292,16 @@ export const en: Messages = {
     form_required: '“{property}” is a required question.',
     form_unknown_question: '“{property}” is not one of this form’s questions.',
     form_rate_limited: 'Too many responses were submitted. Try again a little later.',
+    import_session_required: 'Only the owner’s browser session can start the import.',
+    import_open: 'An import is already open.',
+    import_closed: 'The import is finished; it can’t be opened again.',
+    import_locked: 'This content is being moved from Notion; it is read-only until the move is finished.',
+    import_step_pending: 'This import step is not available in this version yet.',
+    import_target_exists: 'A page with this id was made in ErNation; the import does not change it.',
+    import_target_purged: 'This id was deleted for good in ErNation; the import does not create it again.',
+    import_parent_forbidden: 'This record’s parent does not belong to this import.',
+    import_batch_too_large: 'The import batch is too large ({max}).',
+    import_move_cycle: 'This move would put a page under itself.',
   },
   signup: {
     title: 'Create an account',
@@ -320,6 +344,7 @@ export const en: Messages = {
   },
 
   sidebar: {
+    importing: 'Moving',
     workspaceMenu: 'Workspace menu',
     newPage: 'New page',
     search: 'Search',
@@ -383,6 +408,30 @@ export const en: Messages = {
       workspace: 'General',
       people: 'People',
       teamspaces: 'Teamspaces',
+      import: 'Import from Notion',
+    },
+    importer: {
+      hint: 'The migration tool (tools/migrate) loads the Notion workspace with this key. The import happens once; pages that come from Notion stay read-only until it is finished.',
+      none: 'No import has been started.',
+      open: 'The import is in progress.',
+      closing: 'Finishing the import did not complete; finish it again.',
+      closed: 'The import is finished.',
+      start: 'Start the import',
+      startConfirm: 'Pages that come from Notion stay read-only until the import is finished; the rest of the workspace stays usable.',
+      key: 'Import key',
+      keyOnce: 'Copy this key now; it won’t be shown again. Valid until {date}.',
+      keyHint: 'Save the key in the Keychain: {command}',
+      copyKey: 'Copy key',
+      keyCopied: 'Key copied.',
+      newKey: 'New key',
+      newKeyDone: 'A new key was created; the old one no longer works.',
+      finish: 'Finish the import',
+      finishConfirm: 'Once finished, pages that came from Notion become editable and the import can’t be opened again.',
+      finished: 'The import is finished; pages that came from Notion are editable now.',
+      counts: 'Imported',
+      kinds: { users: 'People', teamspaces: 'Teamspaces', pages: 'Pages', databases: 'Databases', rows: 'Rows', threads: 'Comment threads', files: 'Files' },
+      locked: 'Read-only pages',
+      bytes: 'File size',
     },
     // My account
     profile: 'Profile',
@@ -448,6 +497,23 @@ export const en: Messages = {
     created: (d: string) => `Created: ${d}`,
     lastUsed: (d: string) => `Last used: ${d}`,
     neverUsed: 'Never used',
+    // Access token capabilities (Notion's names and grouping)
+    capabilities: 'Capabilities',
+    capabilitiesHint: 'The token does only what you select, and never more than your own permissions allow.',
+    capabilityGroups: { content: 'Content', comments: 'Comments', users: 'User information' },
+    capabilityNames: {
+      read_content: 'Read content',
+      update_content: 'Update content',
+      insert_content: 'Insert content',
+      read_comments: 'Read comments',
+      insert_comments: 'Insert comments',
+    },
+    userInfo: { none: 'None', no_email: 'Without email', with_email: 'With email' },
+    capabilitiesNone: 'Choose at least one capability.',
+    capabilitiesAll: 'All capabilities',
+    capabilitiesReadOnly: 'Read-only',
+    capabilitiesUserInfo: 'User information',
+    capabilitiesUserEmail: 'User information (with email)',
     // Connections → Connected apps (AI apps connected through OAuth)
     connectedApps: 'Connected apps',
     connectedAppsHint: 'Apps like Claude connect to ErNation when you choose “Allow” and work with your permissions. Removing an app ends its access at once.',
@@ -507,6 +573,16 @@ export const en: Messages = {
     rejected: (name: string) => `The request from ${name} was rejected.`,
     rejectTitle: 'Reject this request?',
     rejectText: (name: string, email: string) => `The account created for ${name} (${email}) is deleted. They can send a new request if they want.`,
+    rejectClaimText: (name: string, email: string) =>
+      `The request from ${name} (${email}) is rejected. The person from the Notion import is not deleted; they stay named in the content, without an account.`,
+    claimsImported: 'Takes over a person from the import',
+    // People from the import (Notion)
+    importedPeople: 'People from the import',
+    importedPeopleHint:
+      'People named in the content moved from Notion who have no account yet. When the person you invite joins with the same email, they take over this entry; their name in the content stays with them.',
+    inviteImported: 'Invite',
+    inviteImportedOf: (name: string) => `Invite ${name}`,
+    noImportedEmail: 'No email',
     pendingRequests: (n: number) => `${n} pending join ${n === 1 ? 'request' : 'requests'}`,
     noMembers: 'No one matches this search.',
     noGuests: 'No guests.',
@@ -802,6 +878,7 @@ export const en: Messages = {
     noAccess: 'You no longer have access to this page.',
     deleted: 'This page was deleted for good.',
     locked: 'This page is locked.',
+    imported: 'This page is being moved from Notion; it is read-only until the move is finished.',
     unlockForMe: 'Unlock for me',
     unlockForEveryone: 'Unlock for everyone',
     databaseLocked: 'This database is locked. Views and properties can’t be changed; rows stay editable.',

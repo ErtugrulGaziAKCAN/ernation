@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { canToggleDisabled, filterPeople, passwordProblem, roleChoices, splitPeople, timeZoneOptions, workspaceLabel } from '../src/settings/settings-model';
+import { canToggleDisabled, filterPeople, passwordProblem, roleChoices, settingsTabAllowed, splitPeople, timeZoneOptions, workspaceLabel } from '../src/settings/settings-model';
 
 const p = (id: string, name: string, role: 'owner' | 'membership_admin' | 'member' | 'guest', disabled = false) => ({
   id, name, email: `${id}@x.test`, role, disabled, pages: [],
@@ -58,5 +58,18 @@ describe('settings-model', () => {
     expect(workspaceLabel(null)).toBe('ErNation');
     expect(workspaceLabel('  ')).toBe('ErNation');
     expect(workspaceLabel('Ekip Alanı')).toBe('Ekip Alanı');
+  });
+});
+
+describe('settings sections by role', () => {
+  it('Genel and Notion’dan taşıma are the owner’s; Kişiler and Teamspace’ler every non-guest’s (Plan 8 Task 1)', () => {
+    expect(settingsTabAllowed('import', 'owner')).toBe(true);
+    for (const role of ['membership_admin', 'member', 'guest'] as const) {
+      expect(settingsTabAllowed('import', role)).toBe(false);
+      expect(settingsTabAllowed('workspace', role)).toBe(false);
+      expect(settingsTabAllowed('account', role)).toBe(true);
+    }
+    expect(settingsTabAllowed('people', 'member')).toBe(true);
+    expect(settingsTabAllowed('people', 'guest')).toBe(false);
   });
 });

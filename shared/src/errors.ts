@@ -62,6 +62,14 @@ export const ERRORS = {
   token_limit: 'En fazla {max} etkin erişim anahtarı olabilir.',
   token_not_found: 'Erişim anahtarı bulunamadı.',
   token_self_only: 'Bir erişim anahtarı yalnız kendini silebilir; diğerleri için oturum açın.',
+  capability_missing: 'Bu erişim anahtarının bu işlem için yeteneği yok ({capability}).',
+  invalid_capabilities: 'Yetenek listesi geçersiz.',
+  rate_limited: 'Çok fazla istek. Bir dakika sonra yeniden deneyin.',
+
+  // Notion-shaped REST API (/v1)
+  missing_version: 'Notion-Version başlığı gerekli.',
+  unsupported_version: 'Bu Notion-Version desteklenmiyor; 2025-09-03 ya da sonrası gerekli.',
+  invalid_request_url: 'Böyle bir API adresi yok.',
 
   // AI connections (MCP connector, OAuth)
   connector_only: 'Bu bağlantı yalnız AI bağlayıcısında (/mcp) geçerli.',
@@ -170,6 +178,7 @@ export const ERRORS = {
   // Notion-shaped rich text (shared/src/notion)
   text_too_long: 'Bir metin parçası en çok {max} karakter olabilir.',
   invalid_rich_text: 'Zengin metin geçersiz.',
+  hidden_reference_changed: '“{property}” göremediğiniz bir sayfaya başvuruyor; “Erişilemeyen sayfa” yer tutucularını aynı sırada ve değiştirmeden bırakın.',
   rollup_of_rollup: "Roll-up başka bir roll-up'ı özetleyemez.",
   unique_id_exists: 'Bu veritabanında zaten bir kimlik alanı var.',
   invalid_unique_id_prefix: 'Önek büyük harfle başlamalı; en çok 10 harf ve rakam.',
@@ -209,6 +218,20 @@ export const ERRORS = {
   form_unknown_question: '“{property}” bu formun sorularından biri değil.',
   form_rate_limited: 'Çok fazla yanıt gönderildi. Biraz sonra yeniden deneyin.',
 
+  // The Notion import (Plan 8 Task 1: worker/src/import)
+  import_key_invalid: 'İçe aktarma anahtarı geçersiz ya da süresi dolmuş.',
+  import_session_required: 'Taşıma yalnız sahibin tarayıcı oturumuyla başlatılır.',
+  import_open: 'Açık bir taşıma zaten var.',
+  import_closed: 'Taşıma tamamlandı; içe aktarma yeniden açılamaz.',
+  import_locked: 'Bu içerik Notion\'dan taşınıyor; taşıma bitene kadar salt okunur.',
+  import_step_pending: 'Bu taşıma adımı bu sürümde henüz yok.',
+  // Import batches (Plan 8 Task 3: worker/src/import/apply.ts); the first three are per-record result codes.
+  import_target_exists: 'Bu kimlikte ErNation\'da oluşturulmuş bir sayfa var; taşıma onu değiştirmez.',
+  import_target_purged: 'Bu kimlik ErNation\'da kalıcı olarak silindi; taşıma onu yeniden oluşturmaz.',
+  import_parent_forbidden: 'Bu kaydın üst öğesi bu taşımaya ait değil.',
+  import_batch_too_large: 'İçe aktarma parçası çok büyük ({max}).',
+  import_move_cycle: 'Bu taşıma bir sayfayı kendi altına taşırdı.',
+
   // Database templates (Plan 6 Task 8)
   template_not_found: 'Şablon bulunamadı.',
   template_limit: 'Bir veritabanında en çok {max} şablon olabilir.',
@@ -240,6 +263,10 @@ export const ERRORS = {
   invalid_reaction: 'Tepki geçersiz.',
   export_too_large: 'Dışa aktarmak için çok büyük: en çok {max} sayfa.',
   export_not_allowed: 'Misafirler yalnız tam erişimleri olan sayfaları dışa aktarabilir.',
+
+  // Notion import (Plan 8: worker/src/import)
+  invalid_import_record: 'İçe aktarma kaydı geçersiz: {reason}.',
+  placeholder_not_shareable: 'Bu kişinin henüz hesabı yok; önce davet edin.',
 } satisfies Record<string, string>;
 
 export type ErrorCode = keyof typeof ERRORS;

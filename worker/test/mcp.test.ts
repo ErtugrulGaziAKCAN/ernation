@@ -4,7 +4,7 @@ import { runTool, TOOL_NAMES } from '../src/mcp/tools';
 import type { AuthUser } from '../src/auth/session';
 import { bootstrapOwner, countingDb, createTeamspace, insertPage, mintToken, newUser, ORIGIN, send, UUID_V4, type Who } from './helpers';
 import { call, initialize, ok, refused, rpc } from './mcp-helpers';
-import { blocksToMarkdown, blocksToText, markdownToBlocks, readBlocks, writeBlocks, type Block } from '@ernation/shared';
+import { ALL_CAPABILITIES, blocksToMarkdown, blocksToText, markdownToBlocks, readBlocks, writeBlocks, type Block } from '@ernation/shared';
 import type { Env } from '../src/env';
 import { connectRoom, until } from './room-client';
 
@@ -123,6 +123,57 @@ describe('connection and discovery', () => {
     expect((await ok(t2, 'get-self')).id).toBe(someone.id);
     await env.DB.prepare('UPDATE users SET disabled_at = ? WHERE id = ?').bind(Date.now(), someone.id).run();
     expect((await rpc(t2, 'tools/list')).status).toBe(401);
+  });
+});
+
+describe('token capabilities (Plan 7 Task 1)', () => {
+  async function tokenWith(who: Who, capabilities: string[]) {
+    const res = await send('POST', '/api/tokens', who, { label: 'Yetenekli', capabilities });
+    expect(res.status).toBe(200);
+    return ((await res.json()) as { token: string }).token;
+  }
+
+  it('a read_content-only token calls fetch and search but create-pages and duplicate-page answer capability_missing', async () => {
+    const page = (await ok(memberToken, 'create-pages', { parent: { type: 'teamspace', id: genel }, pages: [{ title: 'Yetenek denemesi' }] })).pages[0].id;
+    const reader = await tokenWith(member, ['read_content']);
+    expect((await ok(reader, 'fetch', { id: page })).title).toBe('Yetenek denemesi');
+    expect((await ok(reader, 'search', { query: 'Yetenek denemesi' })).results.map((r: { id: string }) => r.id)).toContain(page);
+    expect(await refused(reader, 'create-pages', { parent: { type: 'private' }, pages: [{ title: 'Yazılamaz' }] })).toBe('capability_missing');
+    const dup = await call(reader, 'duplicate-page', { id: page });
+    expect(dup.data.error).toMatchObject({ code: 'capability_missing', status: 403, params: { capability: 'insert_content' } });
+    expect(await refused(reader, 'update-page', { id: page, title: 'Değişmez' })).toBe('capability_missing');
+    expect(await refused(reader, 'list-users')).toBe('capability_missing');
+    // tools/list is the same for every token.
+    const listed = (await rpc(reader, 'tools/list')).body.result.tools.map((t: { name: string }) => t.name);
+    expect(listed.sort()).toEqual([...EXPECTED_TOOLS].sort());
+  });
+
+  it('get-teamspace, get-share and get-self show no email without read_user_email; get-self needs no capability (P7-R51)', async () => {
+    const blind = await tokenWith(member, ['read_content']);
+    const ts = await ok(blind, 'get-teamspace', { id: genel });
+    expect(ts.members.length).toBeGreaterThan(0);
+    for (const m of ts.members) expect(m).not.toHaveProperty('email');
+    expect((await ok(memberToken, 'get-teamspace', { id: genel })).members.some((m: { email?: string }) => m.email === 'member@mcp.test')).toBe(true);
+    const page = (await ok(memberToken, 'create-pages', { parent: { type: 'private' }, pages: [{ title: 'Davetli sayfa' }] })).pages[0].id;
+    expect((await send('PUT', `/api/pages/${page}/share`, member, { principal: 'davetli@disari.test', level: 'view' })).status).toBe(200);
+    const share = await ok(blind, 'get-share', { id: page });
+    expect(share.pending).toEqual([{ id: expect.any(String), level: 'view' }]);
+    expect((await ok(memberToken, 'get-share', { id: page })).pending).toEqual([{ id: expect.any(String), email: 'davetli@disari.test', level: 'view' }]);
+    const self = await ok(await tokenWith(member, ['insert_content']), 'get-self');
+    expect(self).toEqual({ id: member.id, name: expect.any(String), role: 'member', connection: 'Yetenekli' });
+    expect((await ok(memberToken, 'get-self')).email).toBe('member@mcp.test');
+  });
+
+  it('an insert-only token creates but cannot edit; list-users shows emails only with read_user_email', async () => {
+    const inserter = await tokenWith(member, ['insert_content']);
+    const made = (await ok(inserter, 'create-pages', { parent: { type: 'private' }, pages: [{ title: 'Yalnız ekleme' }] })).pages[0].id;
+    expect(await refused(inserter, 'update-page', { id: made, title: 'Değişmez' })).toBe('capability_missing');
+    expect(await refused(inserter, 'fetch', { id: made })).toBe('capability_missing');
+    const people = await ok(await tokenWith(member, ['read_user_info']), 'list-users');
+    expect(people.users.length).toBeGreaterThan(0);
+    for (const u of people.users) expect(u).not.toHaveProperty('email');
+    const withEmail = await ok(await tokenWith(member, ['read_user_info', 'read_user_email']), 'list-users');
+    expect(withEmail.users.map((u: { email: string }) => u.email)).toContain('member@mcp.test');
   });
 });
 
@@ -484,7 +535,7 @@ describe('page content', () => {
     });
     return { ns, calls: () => calls };
   }
-  const memberMe = (): AuthUser => ({ id: member.id, email: 'member@mcp.test', name: 'Üye', role: 'member', status: 'active', inbox_seq: 0, via: 'token', connection: { id: `t:${crypto.randomUUID()}`, label: 'Sayım' } });
+  const memberMe = (): AuthUser => ({ id: member.id, email: 'member@mcp.test', name: 'Üye', role: 'member', status: 'active', inbox_seq: 0, capabilities: ALL_CAPABILITIES, via: 'token', connection: { id: `t:${crypto.randomUUID()}`, label: 'Sayım' } });
 
   it('create-pages with 20 bodies under a page calls the rooms at most 22 times (free plan: 50 subrequests)', async () => {
     const parent = await newPage('Yirmi alt');
@@ -709,7 +760,7 @@ describe('databases (Plan 4 Task 8)', () => {
         return typeof v === 'function' ? v.bind(target) : v;
       },
     });
-    const me: AuthUser = { id: member.id, email: 'member@mcp.test', name: 'Üye', role: 'member', status: 'active', inbox_seq: 0, via: 'token', connection: { id: `t:${crypto.randomUUID()}`, label: 'Stub' } };
+    const me: AuthUser = { id: member.id, email: 'member@mcp.test', name: 'Üye', role: 'member', status: 'active', inbox_seq: 0, capabilities: ALL_CAPABILITIES, via: 'token', connection: { id: `t:${crypto.randomUUID()}`, label: 'Stub' } };
     const filter = { and: [{ property: 'Durum', condition: 'equals', value: 'Sürüyor' }, { property: 'Etiketler', condition: 'contains', value: 'acil' }] };
     const out = await runTool(
       { db, me, origin: ORIGIN, env: { ...(env as unknown as Env), DB: db, WORKSPACE: { idFromName: () => 'w', get: () => stub } as never }, waitUntil: () => {} },
@@ -1053,7 +1104,7 @@ describe('databases (Plan 4 Task 8)', () => {
 
   it('create-database plans its subrequests and refuses up front over budget; a failure after it exists names what it wrote (I3)', async () => {
     const meCtx = (budget?: number) => ({
-      db: env.DB, me: { id: member.id, email: 'member@mcp.test', name: 'Üye', role: 'member', status: 'active', inbox_seq: 0, via: 'token', connection: { id: 't:x', label: 'Bütçe' } } as AuthUser,
+      db: env.DB, me: { id: member.id, email: 'member@mcp.test', name: 'Üye', role: 'member', status: 'active', inbox_seq: 0, capabilities: ALL_CAPABILITIES, via: 'token', connection: { id: 't:x', label: 'Bütçe' } } as AuthUser,
       origin: ORIGIN, env: env as unknown as Env, waitUntil: () => {}, ...(budget !== undefined ? { budget } : {}),
     });
     const args = {
@@ -1118,6 +1169,54 @@ describe('databases (Plan 4 Task 8)', () => {
     });
     expect(await refused(memberToken, 'query', { database: gorevler(), filter: { property: 'Sorumlu', condition: 'contains', value: 'kimse@mcp.test' } })).toBe('invalid_filter');
   });
+
+  it('without read_user_email, fetch and query read people as {id, name}, never an email (P7-R51)', async () => {
+    const res = await send('POST', '/api/tokens', member, { label: 'E-postasız', capabilities: ['read_content', 'read_user_info'] });
+    const blind = ((await res.json()) as { token: string }).token;
+    const [row] = await newRows(memberToken, [{ title: 'E-postasız satır', properties: { Sorumlu: ['member@mcp.test'] } }]);
+    const shown = await ok(blind, 'fetch', { id: row!.id });
+    expect(shown.properties.Sorumlu).toEqual([{ id: member.id, name: expect.any(String) }]);
+    const q = await ok(blind, 'query', { database: gorevler(), filter: { property: 'Ad', condition: 'equals', value: 'E-postasız satır' }, group_by: { property: 'Sorumlu' } });
+    expect(q.rows[0].properties.Sorumlu).toEqual([{ id: member.id, name: expect.any(String) }]);
+    // (Test names hold the email after "Kişi "; the email itself is never a value or key.)
+    expect(JSON.stringify(q)).not.toContain('"member@mcp.test"');
+    expect(JSON.stringify(shown)).not.toContain('"member@mcp.test"');
+    expect(q.groups).toEqual([{ key: member.id, value: expect.any(String), count: 1 }]);
+    // With read_user_email the same reads show the email.
+    expect((await ok(memberToken, 'fetch', { id: row!.id })).properties.Sorumlu).toEqual(['member@mcp.test']);
+
+    // A formula's email() is an email too (rereview I3a): a token that may edit the schema adds one and still reads none.
+    const editor = ((await (await send('POST', '/api/tokens', member, {
+      label: 'E-postasız düzenleyici', capabilities: ['read_content', 'update_content', 'insert_content', 'read_user_info'],
+    })).json()) as { token: string }).token;
+    await ok(editor, 'update-database', { id: gorevler(), changes: [{ add: { name: 'Sorumlu e-posta', type: 'formula', expression: 'prop("Sorumlu").map(current.email()).join(",")' } }] });
+    expect((await ok(editor, 'fetch', { id: row!.id })).properties['Sorumlu e-posta']).toEqual({ error: 'restricted' });
+    const fq = await ok(editor, 'query', { database: gorevler(), filter: { property: 'Ad', condition: 'equals', value: 'E-postasız satır' } });
+    expect(fq.rows[0].properties['Sorumlu e-posta']).toEqual({ error: 'restricted' });
+    expect(JSON.stringify(fq)).not.toContain('"member@mcp.test"');
+    const rest = await send('GET', `/api/pages/${row!.id}/properties`, null, undefined, { authorization: `Bearer ${editor}` });
+    expect(rest.status).toBe(200);
+    const restText = await rest.text();
+    expect(restText).not.toContain('member@mcp.test"');
+    expect(restText).toContain('"restricted"');
+    // A token with read_user_email reads the formula's email.
+    expect((await ok(memberToken, 'fetch', { id: row!.id })).properties['Sorumlu e-posta']).toBe('member@mcp.test');
+
+    // Naming a person by email is refused as a missing capability, in a filter and in a write (rereview-2 m12):
+    // a guessed email would otherwise answer with that person's id and name.
+    for (const email of ['member@mcp.test', 'kimse@mcp.test']) {
+      const f = await call(editor, 'query', { database: gorevler(), filter: { property: 'Sorumlu', condition: 'contains', value: email } });
+      expect(f.data.error).toMatchObject({ code: 'capability_missing', status: 403, params: { capability: 'read_user_email' } });
+      const w = await call(editor, 'update-page', { id: row!.id, properties: { Sorumlu: [email] } });
+      expect(w.data.error).toMatchObject({ code: 'capability_missing', status: 403, params: { capability: 'read_user_email' } });
+    }
+    // By id both still work.
+    expect((await ok(editor, 'query', { database: gorevler(), filter: { property: 'Sorumlu', condition: 'contains', value: member.id } })).rows.map((r: { id: string }) => r.id)).toContain(row!.id);
+    await ok(editor, 'update-page', { id: row!.id, properties: { Sorumlu: [member.id] } });
+    expect(await refused(memberToken, 'query', { database: gorevler(), filter: { property: 'Sorumlu', condition: 'contains', value: 'kimse@mcp.test' } })).toBe('invalid_filter');
+    await ok(memberToken, 'update-database', { id: gorevler(), changes: [{ delete: 'Sorumlu e-posta' }] });
+    await ok(memberToken, 'trash-page', { id: row!.id });
+  });
 });
 
 describe('read cost per tool (spec §12)', () => {
@@ -1127,7 +1226,7 @@ describe('read cost per tool (spec §12)', () => {
     const someone = (await env.DB.prepare(`SELECT id FROM pages WHERE parent_id = ? LIMIT 1`).bind(lots).first<{ id: string }>())!.id;
     const mine = (await env.DB.prepare(`SELECT id FROM pages WHERE parent_id = ? AND created_by = ? AND trashed_at IS NULL LIMIT 1`).bind(genel, member.id)
       .first<{ id: string }>())!.id;
-    const me: AuthUser = { id: member.id, email: 'member@mcp.test', name: 'Üye', role: 'member', status: 'active', inbox_seq: 0, via: 'token', connection: { id: `t:${crypto.randomUUID()}`, label: 'Ölçüm' } };
+    const me: AuthUser = { id: member.id, email: 'member@mcp.test', name: 'Üye', role: 'member', status: 'active', inbox_seq: 0, capabilities: ALL_CAPABILITIES, via: 'token', connection: { id: `t:${crypto.randomUUID()}`, label: 'Ölçüm' } };
     const measure = async (name: string, args: Record<string, unknown>) => {
       const counting = countingDb(env.DB);
       const out = await runTool({ db: counting.db, me, origin: ORIGIN, env: { ...(env as unknown as Env), DB: counting.db }, waitUntil: () => {} }, name, args);
@@ -1186,7 +1285,7 @@ describe('search is bounded and never crowded out by hidden pages', () => {
               ?3, ?2, ?2, ?3, ?4, ?5 || ' ' || i, lower(?5) || ' ' || i, '', 'a' || printf('%05d', i), ?6, 1, ?6, 1 FROM n`,
     ).bind(count, kind, space, acl, prefix, createdBy).run();
   }
-  const me = (): AuthUser => ({ id: member.id, email: 'member@mcp.test', name: 'Üye', role: 'member', status: 'active', inbox_seq: 0, via: 'token', connection: { id: `t:${crypto.randomUUID()}`, label: 'Ölçüm' } });
+  const me = (): AuthUser => ({ id: member.id, email: 'member@mcp.test', name: 'Üye', role: 'member', status: 'active', inbox_seq: 0, capabilities: ALL_CAPABILITIES, via: 'token', connection: { id: `t:${crypto.randomUUID()}`, label: 'Ölçüm' } });
 
   it('refuses queries too short to be bounded: one letter, two letters alone, only one-letter words', async () => {
     for (const query of ['a', 'ab', 'İş', 'a b c', '🧪']) expect(await refused(memberToken, 'search', { query }), query).toBe('search_too_short');

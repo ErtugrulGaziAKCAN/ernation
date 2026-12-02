@@ -114,12 +114,21 @@ export class Visibility {
    */
   private named: ReadonlySet<string> | null = null;
 
-  /** `self`: the reader, who may always list themselves (list-users' set): their own email needs no lookup (P4-R69 I1). */
+  /** No email may be shown to this reader (an access token without `read_user_email`, P7-R51). */
+  private readonly noEmails: boolean;
+
+  /**
+   * `by`: the reader, who may always list themselves (list-users' set): their own email needs no
+   * lookup (P4-R69 I1). A reader without `read_user_email` (`by.emails === false`) may read no
+   * email at all: every value that read one (a formula's `email()`) is `restricted`, as for a
+   * person they may not list.
+   */
   constructor(
     private readonly store: DbCacheStore,
-    self?: string,
+    by: Caller,
   ) {
-    if (self !== undefined) this.people.set(self, true);
+    this.people.set(by.id, true);
+    this.noEmails = by.emails === false;
   }
 
   /** The rank an access check already gave (the Worker's, or the DO's own on the subject row). */
@@ -208,6 +217,7 @@ export class Visibility {
   masks(entry: string): boolean {
     const person = emailReadOf(entry);
     if (person === null) return this.hidden(entry);
+    if (this.noEmails) return true;
     return !(this.everyone ? this.everyone.has(person) : this.people.get(person) === true);
   }
 
@@ -431,7 +441,7 @@ export async function presentRows(
   people: KnownPeople,
 ): Promise<RowOut[]> {
   ctx.computer.touchAll(ctx.store.component([db.id]));
-  const vis = new Visibility(ctx.store, by.id);
+  const vis = new Visibility(ctx.store, by);
   vis.vouch(vouched.acl, vouched.rank);
   vis.know(known);
   vis.knowPeople(people);
@@ -456,7 +466,7 @@ export async function presentAgentRows(
 ): Promise<Record<string, unknown>[]> {
   const comp = ctx.store.component([db.id]);
   ctx.computer.touchAll(comp);
-  const vis = new Visibility(ctx.store, by.id);
+  const vis = new Visibility(ctx.store, by);
   vis.vouch(vouched.acl, vouched.rank);
   vis.know(known);
   // As presentRows: on a warm cache the write's read batch looked every rank up, and the account
@@ -479,9 +489,13 @@ export async function presentAgentRows(
   // The whole listable set: the emails values read need no lookup (P4-R67).
   vis.listAll(people ?? new Set());
   const titles = titlesOf(ctx.store, vis, comp);
-  const actx: AgentCtx = { locale: 'en', tz: ctx.computer.tz, now: Date.now(), users: ctx.computer.users, titles, origin, listable: people ?? new Set() };
+  const actx: AgentCtx = { locale: 'en', tz: ctx.computer.tz, now: Date.now(), users: ctx.computer.users, titles, origin, listable: emailsShown(by, people ?? new Set()) };
   return rows.map((r) => agentRow(db, mask(vis, ctx.store, schema, r), levelOf(vis.rank(r.acl_id)), schema, null, actx));
 }
+
+/** Whom an agent read shows as an email: the listable people, or no one for a caller without `read_user_email` (P7-R51; everyone reads as `{ id, name }`). */
+const NO_ONE: ReadonlySet<string> = new Set();
+const emailsShown = (by: Caller, listable: ReadonlySet<string>): ReadonlySet<string> => (by.emails === false ? NO_ONE : listable);
 
 /** The ids of the people the reader may list (list-users' set): whom an agent read shows as emails (P4-R65). */
 function listableStatement(d1: D1Database, by: Caller): D1PreparedStatement {
@@ -569,7 +583,7 @@ async function load(
  */
 export function actorView(ctx: RowsCtx, by: Caller, dbId: string): ActorView {
   const { store, computer } = ctx;
-  const vis = new Visibility(store, by.id);
+  const vis = new Visibility(store, by);
   let batch: ReturnType<typeof readBatch> | null = null;
   /** Every row ACL of the cached databases linked to this one (P4-R70: what a conversion into options may reach). */
   const linkedAcls = () => [...store.component([dbId])].flatMap((id) => [...(store.get(id)?.rows.values() ?? [])].map((r) => r.acl_id));
@@ -698,6 +712,8 @@ function valueByName(prop: PropertyDef, value: unknown, names: NamedValues): unk
       if (value === 'me') return value;
       const id = value.trim().toLowerCase();
       if (UUID.test(id)) return id;
+      // Without read_user_email no email names anyone: refused as a missing capability (no email → identity oracle).
+      if (!names.emailsAllowed && value.includes('@')) return stop(refuse(403, 'capability_missing', { capability: 'read_user_email' }));
       // Only people the reader may list (list-users' set): any other email answers as an unknown one.
       return names.emails.get(value.trim().toLowerCase()) ?? stop(refuse(400, 'invalid_filter', named(prop.name)));
     }
@@ -711,8 +727,11 @@ function valueByName(prop: PropertyDef, value: unknown, names: NamedValues): unk
   }
 }
 
-/** What an agent's filter values name, looked up in the query's read batch: emails and row addresses → ids. */
-type NamedValues = { emails: Map<string, string>; addresses: Map<string, string> };
+/**
+ * What an agent's filter values name, looked up in the query's read batch: emails and row addresses
+ * → ids. `emailsAllowed` false: a caller without `read_user_email` names no one by email (rereview-2 m12).
+ */
+type NamedValues = { emails: Map<string, string>; addresses: Map<string, string>; emailsAllowed: boolean };
 
 /** The strings of a filter's condition values (bounded by the filter's own limits). */
 function filterStrings(f: unknown, out: string[] = [], depth = 0): string[] {
@@ -728,7 +747,8 @@ function filterStrings(f: unknown, out: string[] = [], depth = 0): string[] {
  */
 function namedValueStatements(d1: D1Database, by: Caller, filter: unknown): { stmts: D1PreparedStatement[]; read: (res: D1Result[]) => NamedValues } {
   const strings = filterStrings(filter);
-  const emails = [...new Set(strings.filter((v) => v.includes('@')).map((v) => v.toLowerCase()))];
+  const emailsAllowed = by.emails !== false;
+  const emails = emailsAllowed ? [...new Set(strings.filter((v) => v.includes('@')).map((v) => v.toLowerCase()))] : [];
   const addresses = [...new Set(strings.flatMap((v) => addressOf(v) ?? []))];
   const stmts: D1PreparedStatement[] = [];
   if (emails.length) {
@@ -739,7 +759,7 @@ function namedValueStatements(d1: D1Database, by: Caller, filter: unknown): { st
     stmts,
     read: (res) => {
       let at = 0;
-      const out: NamedValues = { emails: new Map(), addresses: new Map() };
+      const out: NamedValues = { emails: new Map(), addresses: new Map(), emailsAllowed };
       if (emails.length) for (const u of (res[at++]?.results ?? []) as { id: string; email: string }[]) out.emails.set(u.email.toLowerCase(), u.id);
       if (addresses.length) for (const r of (res[at++]?.results ?? []) as AddressRow[]) out.addresses.set(r.a, r.id);
       return out;
@@ -970,7 +990,7 @@ async function matchQuery(ctx: RowsCtx, by: Caller, dbId: string, input: unknown
   const common = commonOf(input, ctx.computer.tz);
   const weekStart = (input.week_start ?? 'monday') as WeekStart;
   const { store, computer } = ctx;
-  const vis = new Visibility(store, by.id);
+  const vis = new Visibility(store, by);
   // A member's or admin's listable set is every active account, which the DO reads with the account
   // names (USERS_TTL_MS): the people the answer names need no lookup (Task 5 review M1). A guest's
   // set follows the grants of the pages they see, so a guest's are asked.
@@ -986,7 +1006,7 @@ async function matchQuery(ctx: RowsCtx, by: Caller, dbId: string, input: unknown
   // answer only names, unless the active accounts name them.
   const knownPeople = before && !agent ? [...emailsReadOf(store, before.rows.values()), ...vis.unnamed(personIdsOf(before.schema, before.rows.values()))] : [];
   // An agent's filter values (emails, row addresses) are looked up in the same batch.
-  const named = paging.byName ? namedValueStatements(ctx.d1, by, input.filter) : { stmts: [], read: () => ({ emails: new Map(), addresses: new Map() }) };
+  const named = paging.byName ? namedValueStatements(ctx.d1, by, input.filter) : { stmts: [], read: () => ({ emails: new Map(), addresses: new Map(), emailsAllowed: by.emails !== false }) };
   // A linked block's view set (the Worker checked the link belongs to this database and the reader sees its host).
   const linkStmt = paging.link ? [ctx.d1.prepare('SELECT views FROM linked_views WHERE id = ?1 AND database_id = ?2 AND deleted_at IS NULL').bind(paging.link, dbId)] : [];
   // An agent reads emails only of the people it may list (P4-R65): that set rides in the batch too.
@@ -1093,7 +1113,7 @@ export function queryRows(ctx: RowsCtx, by: Caller, dbId: string, input: unknown
       page = slice.entries;
       next = slice.more ? encodeCursor(dbId, paging.offset + size, db.version, paging.group) : null;
     }
-    const actx: AgentCtx = { locale: common.locale, tz: common.tz, now, users: computer.users, titles, origin: common.origin, ...(listable ? { listable } : {}) };
+    const actx: AgentCtx = { locale: common.locale, tz: common.tz, now, users: computer.users, titles, origin: common.origin, ...(listable ? { listable: emailsShown(by, listable) } : {}) };
     // Group keys as an agent reads values (option names, emails, page links), else the engine's.
     let typeEnv: TypeEnv | null = null;
     const kindOf = (prop: PropertyDef | undefined): KeyKind => {
@@ -1275,6 +1295,16 @@ function groupTitles(
   return out;
 }
 
+/** Names of the people `rows` name that the reader may not list (a row read's `people`, F29, P4-R65). */
+function namesOf(schema: Schema, rows: CachedRow[], vis: Visibility, users: ReadonlyMap<string, { name: string }>): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const id of personIdsOf(schema, rows)) {
+    const u = users.get(id);
+    if (u && !vis.listable(id)) out[id] = u.name;
+  }
+  return out;
+}
+
 /**
  * Names of the people a query's answer names that the reader may not list (F29, P4-R65): person
  * group keys (people, author and person-valued computed groupings) and the person values of the
@@ -1326,7 +1356,7 @@ export function readRows(
     const { store, computer, d1 } = ctx;
     const wanted = [...new Set(ids as string[])].filter((id) => UUID.test(id));
     if (wanted.length === 0) return refuse(404, 'page_not_found');
-    const vis = new Visibility(store, by.id);
+    const vis = new Visibility(store, by);
     // `db` (rows/read, F19): rows of other databases are never loaded, read or computed (review I1).
     const ours = (dbId: string | null | undefined) => opts.db === undefined || dbId === opts.db;
     const cached = wanted.flatMap((id) => store.findRow(id) ?? []).filter((c) => ours(c.db.id));
@@ -1379,8 +1409,12 @@ export function readRows(
     }
     const acls = new Set<string>();
     const people = new Set<string>();
+    // A member's or admin's listable set is the active accounts the DO holds; a guest's people are
+    // asked, so the answer can name the ones they may not list (F29, as a query does).
+    if (by.role !== 'guest' && ctx.usersAt.active) vis.nameFrom(ctx.usersAt.active);
     for (const p of picked) {
       for (const id of emailsReadOf(store, [p.row], p.override ? new Map([[p.row.id, p.override]]) : undefined)) people.add(id);
+      if (!agent) for (const id of vis.unnamed(personIdsOf(p.db.schema, [p.row]))) people.add(id);
       acls.add(p.db.page.acl_id);
       for (const t of targetsOf(p.db.schema)) {
         const acl = store.get(t)?.page.acl_id;
@@ -1404,11 +1438,13 @@ export function readRows(
     }
     const db = first.db;
     const titles = titlesOf(store, vis, comp);
-    const actx: AgentCtx = { locale: common.locale, tz: common.tz, now, users: computer.users, titles, origin: common.origin, ...(listable ? { listable } : {}) };
+    const actx: AgentCtx = { locale: common.locale, tz: common.tz, now, users: computer.users, titles, origin: common.origin, ...(listable ? { listable: emailsShown(by, listable) } : {}) };
+    const shownRows: CachedRow[] = [];
     const out = visible
       .filter((p) => p.db.id === db.id)
       .map((p) => {
         const s = mask(vis, store, db.schema, p.row, p.override);
+        shownRows.push(s.row);
         const level = levelOf(vis.rank(p.row.acl_id));
         return common.format === 'agent' ? agentRow(db, s, level, db.schema, null, actx) : idsRow(db, s, level, db.schema, null);
       });
@@ -1417,7 +1453,12 @@ export function readRows(
     const database = { id: db.id, title: vis.rank(db.page.acl_id) > 0 ? db.page.title : null, schema, layout: db.layout };
     const shown = out as { values: Record<string, unknown> }[];
     const targets = common.format === 'ids' ? seenTargets(store, db.schema, schema, shown) : null;
-    const related = common.format === 'ids' ? { titles: relatedTitles(db.schema, shown, titles), ...(targets ? { relation_targets: targets } : {}) } : {};
+    // `people`: names of the people the rows name whom the reader may not list (placeholders of the
+    // Notion import, people who left), as a query's answer has them.
+    const related =
+      common.format === 'ids'
+        ? { titles: relatedTitles(db.schema, shown, titles), people: namesOf(db.schema, shownRows, vis, computer.users), ...(targets ? { relation_targets: targets } : {}) }
+        : {};
     return ok(JSON.stringify(opts.one ? { database, row: out[0], ...related } : { database, rows: out, ...related }));
   });
 }

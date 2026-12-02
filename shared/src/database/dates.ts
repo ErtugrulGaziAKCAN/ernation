@@ -126,10 +126,14 @@ export function relativeDay(name: RelativeDay, today: number): number {
 }
 
 // Instants (P7-R10/F3): a date-time with a zone names one moment, which filters compare in epoch
-// ms; a day (or a floating `YYYY-MM-DDTHH:mm`) keeps the day semantics above.
-const INSTANT = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})(?::(\d{2})(?:\.(\d{1,3}))?)?(Z|[+-]\d{2}:\d{2})$/;
+// ms; a day keeps the day semantics above. As in Notion, a time without a zone (`THH:mm` or
+// `THH:mm:ss`) is UTC, and any number of fraction digits is read to the millisecond.
+const INSTANT = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})(?::(\d{2})(?:\.(\d+))?)?(Z|[+-]\d{2}:\d{2})?$/;
 
-/** Epoch ms of `YYYY-MM-DDTHH:mm[:ss[.sss]](Z|±hh:mm)`; null for anything else (a day, a time without a zone, a date that does not exist). */
+/**
+ * Epoch ms of `YYYY-MM-DDTHH:mm[:ss[.fff…]][Z|±hh:mm]`, a time without a zone read as UTC; null
+ * for anything else (a day, a date or time that does not exist).
+ */
 export function instantOf(s: unknown): number | null {
   if (typeof s !== 'string') return null;
   const m = INSTANT.exec(s);
@@ -137,14 +141,14 @@ export function instantOf(s: unknown): number | null {
   const y = +m[1]!, mo = +m[2]!, d = +m[3]!, h = +m[4]!, mi = +m[5]!;
   const sec = m[6] === undefined ? 0 : +m[6];
   if (mo < 1 || mo > 12 || d < 1 || d > daysInMonth(y, mo) || h > 23 || mi > 59 || sec > 59) return null;
-  const zone = m[8]!;
+  const zone = m[8] ?? 'Z';
   let offset = 0;
   if (zone !== 'Z') {
     const oh = +zone.slice(1, 3), om = +zone.slice(4, 6);
     if (oh > 23 || om > 59) return null;
     offset = (zone[0] === '-' ? -1 : 1) * (oh * 60 + om);
   }
-  const ms = m[7] === undefined ? 0 : +m[7].padEnd(3, '0');
+  const ms = m[7] === undefined ? 0 : +m[7].slice(0, 3).padEnd(3, '0');
   return utcMs(y, mo, d, h, mi) + sec * 1000 + ms - offset * 60_000;
 }
 

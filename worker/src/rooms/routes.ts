@@ -2,9 +2,10 @@ import { Hono } from 'hono';
 import { pageAccess } from '../acl/acl';
 import { sha256Hex } from '../auth/crypto';
 import { fail } from '../auth/http';
-import { bearerToken, requireUser, sessionToken } from '../auth/session';
+import { bearerToken, hasCapability, requireUser, sessionToken } from '../auth/session';
 import type { AppEnv } from '../env';
 import { IDENTITY_HEADER, identityHeader, roomWrite, type RoomIdentity } from './access';
+import { isImportLocked } from '../import/lock';
 import { room } from './page-room';
 
 // The live editor's WebSocket (spec §9): GET /api/rooms/:id upgrades to the page's room after
@@ -48,7 +49,14 @@ rooms.get('/:id', async (c) => {
   const identity: RoomIdentity = {
     uid: me.id,
     name: me.name,
-    write: roomWrite(access.level, access.page.trashed_at !== null, !!access.page.template || !!access.page.under_template, me.via === 'token' ? 'token' : 'session'),
+    // A token without update_content reads the live page only (Plan 7 Task 1; also on every recheck, access.ts).
+    write:
+      (me.via !== 'token' || hasCapability(me, 'update_content')) &&
+      roomWrite(access.level, access.page.trashed_at !== null, !!access.page.template || !!access.page.under_template, me.via === 'token' ? 'token' : 'session')
+      // A page of the open import run is read-only (Plan 8 F6); the room's rechecks read it capped at view.
+      && !isImportLocked(access.page),
+    // Without read_comments the room sends this socket no comment threads (P7-R51).
+    comments: me.via !== 'token' || hasCapability(me, 'read_comments'),
     credential: { kind: me.via === 'token' ? 'token' : 'session', hash: await sha256Hex(token) },
     checkedAt: Date.now(),
   };

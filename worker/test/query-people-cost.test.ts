@@ -74,7 +74,7 @@ describe('naming people from the active accounts (Task 5 review M1)', () => {
   const reader = 'b0000000-0000-4000-8000-0000000000ff';
 
   it('names an active account without asking, never an inactive one; an email is still asked', () => {
-    const vis = new Visibility({} as never, reader);
+    const vis = new Visibility({} as never, { id: reader, role: 'member' });
     vis.nameFrom(new Set([A]));
     expect(vis.unnamed([A, B])).toEqual([]);
     expect([vis.listable(A), vis.listable(B)]).toEqual([true, false]);
@@ -83,8 +83,18 @@ describe('naming people from the active accounts (Task 5 review M1)', () => {
     expect(vis.masks(emailEntry(A))).toBe(true);
   });
 
+  it('a reader without read_user_email reads no email, not even their own (P7-R51)', () => {
+    const vis = new Visibility({} as never, { id: reader, role: 'member', emails: false });
+    vis.listAll(new Set([A, reader]));
+    expect(vis.masks(emailEntry(A))).toBe(true);
+    expect(vis.masks(emailEntry(reader))).toBe(true);
+    const full = new Visibility({} as never, { id: reader, role: 'member' });
+    full.listAll(new Set([A, reader]));
+    expect([full.masks(emailEntry(A)), full.masks(emailEntry(reader))]).toEqual([false, false]);
+  });
+
   it('without the active accounts (a guest, or before the DO read them) every person is asked', () => {
-    const vis = new Visibility({} as never, reader);
+    const vis = new Visibility({} as never, { id: reader, role: 'member' });
     expect(vis.unnamed([A, B])).toEqual([A, B]);
     expect(vis.listable(A)).toBe(false);
   });

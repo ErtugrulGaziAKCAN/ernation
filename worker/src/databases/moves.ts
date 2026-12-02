@@ -9,7 +9,7 @@ import {
   type PropertyDef,
   type RowMove,
 } from '@ernation/shared';
-import { rankOnPageSql, UUID } from '../acl/acl';
+import { aclRankSql, rankOnPageSql, UUID } from '../acl/acl';
 import { isRow, parentItemOf, type CachedRow } from './cache';
 import { ok, refuse, type DbResult } from './result';
 import {
@@ -38,6 +38,7 @@ import {
   type RowsCtx,
   type Txn,
 } from './rows';
+import { guardWritable } from '../import/lock';
 import type { Caller } from './stub';
 
 // Row moves (Plan 5 Task 2, F23), inside the Workspace DO's lock: POST /api/databases/:id/rows/move.
@@ -62,7 +63,7 @@ type RowAccess = { id: string; kind: string; parent_id: string | null; trashed_a
 const movedSql = (where = '1') =>
   `WITH mr AS MATERIALIZED (SELECT p.id, p.kind, p.parent_id, p.trashed_at, p.locked, p.acl_id, p.space_kind, p.space_id, p.template FROM pages p
      WHERE p.id IN (SELECT value FROM json_each(?1)) AND ${where}),
-   mt AS (SELECT t.acl_id, t.space_kind, t.space_id, ${rankOnPageSql('t', '?2')} AS r FROM (SELECT DISTINCT acl_id, space_kind, space_id FROM mr) t)`;
+   mt AS (SELECT t.acl_id, t.space_kind, t.space_id, ${aclRankSql('t', '?2')} AS r FROM (SELECT DISTINCT acl_id, space_kind, space_id FROM mr) t)`;
 
 const groupOf = (v: unknown): RowMove['group'] => {
   if (v === undefined) return undefined;
@@ -136,6 +137,9 @@ export function moveRows(ctx: RowsCtx, by: Caller, dbId: string, raw: unknown): 
     const dbAccess = r.access;
     if (!dbAccess || dbAccess.r <= 0 || dbAccess.trashed_at !== null) return refuse(404, 'page_not_found');
     if (dbAccess.kind !== 'database') return refuse(400, 'not_a_database');
+    // Rows of the open import run's database (Plan 8 F6); their per-ACL ranks are not capped.
+    const imported = guardWritable(ctx.store, [dbId], ids, [dbAccess]);
+    if (imported) return imported;
     // The statement's rows, then its (ACL, space) triples with their rank, joined here (a join in SQL read more).
     type Part = Omit<RowAccess, 'r' | 'id'> & { id: string | null; space_kind: string; space_id: string; r: number | null };
     const parts = (r.others[0]?.results ?? []) as Part[];

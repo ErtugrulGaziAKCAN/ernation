@@ -21,6 +21,10 @@
 // linked-view query routes (DO stubbed). P5-R84/R85 add 10,000 rows grouped by the exact title: a
 // grouped table (1000 of 10,000 groups) and swimlanes (50 of 10,000), in the DO and through the Worker.
 //
+// Plan 8 Task 3 adds Notion import batches: the DO applying 13 rows or 13 pages with ~130 KB bodies
+// (and the same batch again, all unchanged), and the Worker's POST /api/import/batch with a 1.9 MB
+// body and the DO stubbed (the body stream is handed on unread).
+//
 // Plan 6 Task 10 adds a CSV import: POST …/rows/import with 200 rows in the text-cell form (ten
 // typed columns, 49 KB of body) in the DO, and through the Worker with the DO stubbed (the Worker
 // parses the body to check its shape and passes it on).
@@ -468,4 +472,91 @@ for (let i = 0; i < Math.max(RUNS, 30); i++) {
 }
 const wi = median(samples.map((s) => s.ms));
 report('Worker: POST …/rows/import, 200 rows text-cell form (DO stubbed)', samples, `estimate on Workers ${(wi + samples[0].d1).toFixed(1)} ms`);
+
+// Notion import batches (Plan 8 Task 3): Workspace.importBatch applying records, and the Worker's
+// POST /api/import/batch with the DO stubbed (it hands the body stream on unread, F41).
+const runId = crypto.randomUUID();
+const importKey = `eri_${b64(32)}`;
+const keyHash = Buffer.from(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(importKey))).toString('hex');
+sql.prepare(`INSERT INTO import_runs (id, state, created_by, created_at) VALUES (?1, 'open', ?2, ?3)`).run(runId, caller.id, Date.now());
+// The owner is a Notion person the import mapped (Task 2): people values name only such people (P8-R82).
+sql.prepare(`UPDATE users SET source = ?2 WHERE id = ?1`).run(caller.id, `notion:${crypto.randomUUID()}`);
+sql.prepare(`INSERT INTO import_keys (key_hash, run_id, created_at, expires_at) VALUES (?1, ?2, ?3, ?4)`).run(keyHash, runId, Date.now(), Date.now() + 86_400_000);
+const hex64 = () => Buffer.from(crypto.getRandomValues(new Uint8Array(32))).toString('hex');
+const T = 1_764_000_000_000;
+const metaOf = (id, title, i = 0) => ({ id, title, icon: null, cover: null, position: `a${'0123456789ABCDEFGHIJ'[i]}`, created_by: caller.id, created_at: T + i, edited_by: caller.id, edited_at: T + i, locked: false, hash: hex64() });
+const ndjson = (records) => records.map((r) => JSON.stringify(r)).join('\n') + '\n';
+const streamOf = (text) => new Response(text).body;
+const importTs = crypto.randomUUID();
+const importDb = crypto.randomUUID();
+const ops = [{ id: 'a', name: 'Açık' }, { id: 'b', name: 'Sürüyor' }, { id: 'c', name: 'Bitti' }].map((o) => ({ id: `n${Buffer.from(o.name).toString('hex').padEnd(32, '0').slice(0, 32)}`, name: o.name, color: 'default' }));
+const setup = [
+  { kind: 'teamspace', id: importTs, source_id: importTs, mode: 'new', name: 'Taşınan', icon: null, access: 'open', is_default: false, members: [{ user: caller.id, role: 'owner' }], hash: hex64() },
+  {
+    kind: 'database', ...metaOf(importDb, 'Görevler'), parent: { kind: 'teamspace', id: importTs }, acl: 'inherit', data_source_id: crypto.randomUUID(), inline: false,
+    schema: { properties: [
+      { id: 'title', type: 'title', name: 'Ad' },
+      { id: 'durum', type: 'status', name: 'Durum', config: { options: ops, groups: [{ id: 'to_do', option_ids: [ops[0].id] }, { id: 'in_progress', option_ids: [ops[1].id] }, { id: 'complete', option_ids: [ops[2].id] }], default: ops[0].id } },
+      { id: 'puan', type: 'number', name: 'Puan' }, { id: 'tarih', type: 'date', name: 'Tarih' }, { id: 'not', type: 'rich_text', name: 'Not' },
+      { id: 'kisi', type: 'people', name: 'Sorumlu' }, { id: 'no', type: 'unique_id', name: 'No', config: { prefix: 'IMP' } },
+    ], sub_items: null },
+    views: [{ id: crypto.randomUUID(), name: '', type: 'table' }], uid_prefix: 'IMP', next_unique_id: 1, content: null,
+  },
+];
+// The cost of a whole batch of up to 2 MB is measured: the production cap (1 MB taken per call, P8-R85) is lifted here.
+inst.importTakeBytes = 2_000_000;
+const setupAnswer = JSON.parse(ok(await inst.importBatch(runId, streamOf(ndjson(setup))), 'import setup'));
+if (setupAnswer.applied !== 2) throw new Error(`import setup: ${JSON.stringify(setupAnswer.results)}`);
+let uniq = 0;
+const rowBatch = () => Array.from({ length: 13 }, (_, i) => ({
+  kind: 'row', ...metaOf(crypto.randomUUID(), `Görev ${++uniq}`, i), db: importDb, unique_num: uniq,
+  props: { durum: ops[i % 3].id, puan: i, tarih: { start: '2026-12-01', end: null, tz: null }, not: [{ type: 'text', text: `Not ${i}: ${'açıklama '.repeat(20)}`, styles: {} }], kisi: [caller.id] },
+  content: null,
+}));
+const paragraph = (text) => ({ id: crypto.randomUUID(), type: 'paragraph', props: {}, content: [{ type: 'text', text, styles: {} }], children: [] });
+const pageBatch = () => Array.from({ length: 13 }, (_, i) => ({
+  kind: 'page', ...metaOf(crypto.randomUUID(), `Sayfa ${++uniq}`, i), parent: { kind: 'teamspace', id: importTs }, acl: 'inherit',
+  content: Array.from({ length: 120 }, (_, k) => paragraph(`Paragraf ${k}: ${'içerik metni '.repeat(75)}`)),
+}));
+const importStats = {};
+for (const [name, make] of [['13 rows, 6 values each', rowBatch], ['13 pages, ~130 KB bodies', pageBatch]]) {
+  samples = [];
+  let text = '';
+  for (let i = 0; i < RUNS; i++) {
+    text = ndjson(make());
+    const body = text;
+    samples.push(await measure(async () => {
+      const r = await inst.importBatch(runId, streamOf(body));
+      const a = JSON.parse(ok(r, 'import'));
+      if (a.applied !== 13) throw new Error(`import: ${JSON.stringify(a.results.slice(0, 2))}`);
+      importStats[name] = { subrequests: a.subrequests };
+      return r;
+    }));
+  }
+  // D1 rows read and written are measured on the real D1 (worker/test/import-batch.test.ts): this stand-in does not count writes.
+  report(`DO: import batch, ${name}`, samples, `${(Buffer.byteLength(text) / 1024).toFixed(0)} KB body, ${importStats[name].subrequests} D1 calls`);
+  // The same batch again: every record unchanged (hash), nothing written.
+  samples = [];
+  for (let i = 0; i < RUNS; i++) samples.push(await measure(() => inst.importBatch(runId, streamOf(text))));
+  report(`DO: import batch again (all unchanged), ${name}`, samples, `${JSON.parse(samples[0].r.value).unchanged} unchanged, no write batch`);
+}
+// The Worker: a 1.9 MB batch (the largest a batch holds), DO stubbed.
+const bigBatch = ndjson(Array.from({ length: 13 }, (_, i) => ({
+  kind: 'page', ...metaOf(crypto.randomUUID(), 'Büyük', i), parent: { kind: 'teamspace', id: importTs }, acl: 'inherit',
+  content: Array.from({ length: 145 }, (_, k) => paragraph(`Paragraf ${k}: ${'x'.repeat(900)}`)),
+})));
+if (Buffer.byteLength(bigBatch) < 1_800_000 || Buffer.byteLength(bigBatch) > 2_000_000) throw new Error(`big batch ${Buffer.byteLength(bigBatch)} bytes`);
+const batchEnv = { ...env, WORKSPACE: { idFromName: (n) => n, get: () => ({ importBatch: async () => ({ ok: true, value: '{"applied":13}' }) }) } };
+samples = [];
+for (let i = 0; i < Math.max(RUNS, 30); i++) {
+  samples.push(await measure(async () => {
+    const res = await call('/api/import/batch', {
+      method: 'POST', headers: { 'content-type': 'application/x-ndjson', authorization: `Bearer ${importKey}`, 'content-length': String(Buffer.byteLength(bigBatch)) }, body: bigBatch, duplex: 'half',
+    }, batchEnv);
+    if (res.status !== 200) throw new Error(`import route: ${res.status} ${await res.text()}`);
+    await res.text();
+  }));
+}
+const wb = median(samples.map((s) => s.ms));
+report('Worker: POST /api/import/batch, 1.9 MB body (DO stubbed)', samples, `estimate on Workers ${(wb + samples[0].d1).toFixed(1)} ms`);
 console.table(rows);

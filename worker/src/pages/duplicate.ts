@@ -23,6 +23,7 @@ import { ok, refuse, type DbResult } from '../databases/result';
 import { chunks } from '../databases/schema-ops';
 import type { Caller } from '../databases/stub';
 import { pageJson } from './tree';
+import { guardWritable } from '../import/lock';
 import { teamspaceWriteSql, templateRoomOfParentStmt, UNDER_TEMPLATE_SQL } from './write';
 
 // Duplicating pages (spec §4, Plan 4 Task 9; P4-R7, P4-R12, P4-R21; parity §2.5 "Sayfayı
@@ -525,6 +526,8 @@ export type SubRow = {
 type RootRow = {
   id: string; kind: string; parent_id: string; parent_kind: string; trashed_at: number | null; r: number; can: number; prev: string | null; next: string | null; title: string;
   inline: number | null;
+  /** The open Notion import run that made it (Plan 8 F6): never duplicated while it runs. */
+  import_run: string | null;
   /** The copy lands in a template's tree (P6-R68). */
   under_tpl: number | null;
 };
@@ -545,7 +548,7 @@ const siblingRightSql = (r: string) => `(CASE ${r}.parent_kind
 function readStatements(d1: D1Database, by: Caller, rootId: string, after: string | null, max: number): D1PreparedStatement[] {
   return [
     d1.prepare(
-      `SELECT r.id, r.kind, r.parent_id, r.parent_kind, r.trashed_at, r.title, ${rankOnPageSql('r', '?2')} AS r, ${siblingRightSql('r')} AS can,
+      `SELECT r.id, r.kind, r.parent_id, r.parent_kind, r.trashed_at, r.title, r.import_run, ${rankOnPageSql('r', '?2')} AS r, ${siblingRightSql('r')} AS can,
          (SELECT d.inline FROM databases d WHERE d.page_id = r.id) AS inline,
          (SELECT ${UNDER_TEMPLATE_SQL('ut')} FROM pages ut WHERE ut.id = r.parent_id AND r.parent_kind IN ('page', 'database')) AS under_tpl,
          a.position AS prev, (SELECT MIN(s.position) FROM pages s WHERE s.parent_id = r.parent_id AND s.trashed_at IS NULL AND s.position > a.position) AS next
@@ -847,6 +850,8 @@ export async function duplicatePages(
   if (!root || root.r <= 0 || root.trashed_at !== null) return refuse(404, 'page_not_found');
   if (opts.database && root.kind !== 'database') return refuse(400, 'not_a_database');
   if (root.kind === 'row') return { row: true };
+  const locked = guardWritable(store, [], [], [root]);
+  if (locked) return locked;
   if (!root.can) return refuse(403, 'forbidden');
   // A copy inside a template's tree is template content (P6-R68): never an agent's.
   if (root.under_tpl && by.connection) return refuse(403, 'account_session_required');

@@ -1,3 +1,4 @@
+import { ALL_CAPABILITIES, validateCapabilities } from '@ernation/shared';
 import { Hono } from 'hono';
 import type { AppEnv } from '../env';
 import { randomToken, sha256Hex } from './crypto';
@@ -24,23 +25,33 @@ tokens.post('/', async (c) => {
   if (isAgent(me)) fail(403, 'token_session_required');
   const b = await jsonBody(c, MAX_BODY);
   const label = cleanLabel(b.label, MAX_LABEL) ?? fail(400, 'token_label_length', { params: { max: MAX_LABEL } });
+  // Notion's capability names (Plan 7 Task 1); omitted: every capability, as before.
+  let caps = ALL_CAPABILITIES;
+  if (b.capabilities !== undefined) {
+    const v = validateCapabilities(b.capabilities);
+    if (!v.ok) fail(400, 'invalid_capabilities');
+    caps = v.caps;
+  }
   const token = `ern_${randomToken()}`;
   const id = crypto.randomUUID();
   const r = await c.env.DB.prepare(
-    `INSERT INTO api_tokens (token_hash, user_id, label, created_at, id)
-     SELECT ?1, ?2, ?3, ?4, ?5
+    `INSERT INTO api_tokens (token_hash, user_id, label, created_at, id, capabilities)
+     SELECT ?1, ?2, ?3, ?4, ?5, ?7
      WHERE (SELECT COUNT(*) FROM api_tokens WHERE user_id = ?2 AND revoked_at IS NULL) < ?6`,
-  ).bind(await sha256Hex(token), me.id, label, Date.now(), id, MAX_ACTIVE).run();
+  ).bind(await sha256Hex(token), me.id, label, Date.now(), id, MAX_ACTIVE, JSON.stringify(caps)).run();
   if (!r.meta.changes) fail(409, 'token_limit', { params: { max: MAX_ACTIVE } });
   return c.json({ token, id });
 });
 
 tokens.get('/', async (c) => {
   const me = await requireUser(c);
-  const { results } = await c.env.DB.prepare(
-    'SELECT id, label, created_at, last_used_at FROM api_tokens WHERE user_id = ? AND revoked_at IS NULL AND id IS NOT NULL ORDER BY created_at DESC',
-  ).bind(me.id).all();
-  return c.json(results);
+  // D1 builds the list (capabilities stay JSON arrays without a parse here).
+  const row = await c.env.DB.prepare(
+    `SELECT json_group_array(json_object('id', id, 'label', label, 'created_at', created_at, 'last_used_at', last_used_at,
+       'capabilities', json(capabilities)) ORDER BY created_at DESC, id) AS list
+     FROM api_tokens WHERE user_id = ? AND revoked_at IS NULL AND id IS NOT NULL`,
+  ).bind(me.id).first<{ list: string }>();
+  return c.body(row?.list ?? '[]', 200, { 'content-type': 'application/json; charset=UTF-8' });
 });
 
 tokens.delete('/:id', async (c) => {

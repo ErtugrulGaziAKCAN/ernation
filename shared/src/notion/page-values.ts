@@ -45,6 +45,13 @@ function itemValues(items: object[], type: string): unknown[] {
   return items.map((i) => (isObj(i) && i[type] !== undefined ? i[type] : bad()));
 }
 
+/**
+ * Epoch ms of a time written with an offset (`Z` or `±hh:mm`); null without one. instantOf reads a
+ * zoneless time as UTC (P7, as Notion's filters do), but a stored value written without an offset
+ * keeps its wall time, in its named zone or floating.
+ */
+const zonedInstant = (s: string) => (/(?:Z|[+-]\d{2}:\d{2})$/.test(s) ? instantOf(s) : null);
+
 /** `YYYY-MM-DDTHH:mm` of a written time, without seconds or offset. */
 const wallOf = (s: string) => /^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2})/.exec(s)?.[1] ?? null;
 
@@ -59,7 +66,7 @@ function readDate(v: unknown, tz: string): DateValue | null {
     return { start, end, tz: null };
   }
   const named = typeof v.time_zone === 'string' && isTimeZone(v.time_zone) ? v.time_zone : null;
-  const ms = instantOf(start);
+  const ms = zonedInstant(start);
   if (ms === null) {
     // A time without an offset is read as written: in its named zone, else floating.
     const wall = wallOf(start) ?? bad();
@@ -69,7 +76,7 @@ function readDate(v: unknown, tz: string): DateValue | null {
   }
   // The written wall time is the workspace zone's at that instant: the offset is the zone's.
   const zone = named ?? (zonedValue(ms, tz).start === wallOf(start) ? tz : 'UTC');
-  const endMs = end === null ? null : instantOf(end) ?? bad();
+  const endMs = end === null ? null : zonedInstant(end) ?? bad();
   return { start: zonedValue(ms, zone).start, end: endMs === null ? null : zonedValue(endMs, zone).start, tz: zone };
 }
 
